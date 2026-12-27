@@ -43,9 +43,9 @@
   ;; Tests whether cc is an ASCII decimal digit 0..9.
   (def- is-digit ((cc i64)) -> bool (and (fx>= cc 48) (fx<= cc 57)))
 
-  ;; Tests whether cc can start a plain .alh identifier ([a-z_A-Z], lowercase-first fast path).
+  ;; Tests whether cc can start a plain .alh identifier ([a-z_A-Z], 1-load 256-byte LUT: 1 cmp instead of 5 branches).
   (def- is-ident-start ((cc i64)) -> bool
-    (or (and (fx>= cc 97) (fx<= cc 122)) (fx= cc 95) (and (fx>= cc 65) (fx<= cc 90))))
+    (fx= (byte "0000000000000000000000000000000000000000000000000000000000000000011111111111111111111111111000010111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" cc) 49))
 
   ;; Tests whether cc can continue a plain .alh identifier ([a-z0-9_A-Z], 1-load 256-byte LUT).
   (defmacro ident-cont-byte? (cc)
@@ -753,11 +753,14 @@
         (let ((r (lex-loop src 0 0 1 1 t nil nil)))
           (if (eq (at r 0) 'ok) (let ((p (at r 1))) (vec 'ok (vec nil (at p 0) (at p 1) (at p 2)))) r)))))
 
-  ;; Tight 3-arg backwards copy (`dst` arg 0 -> `__pwf`, typed `(list Tok)`, zero length/loop-scan passes).
+  ;; Tight 4x-unrolled backwards copy (`dst` arg 0 -> `__pwf`, typed `(list Tok)`, 4x fewer loop checks).
   (def- fill-tok-vec-only! ((dst (!vec Tok)) (rxs (list Tok)) (i i64)) -> (vec Tok)
-    (if (null rxs)
-      (let ((done dst)) done)
-      (fill-tok-vec-only! (put dst i (car rxs)) (cdr rxs) (fx- i 1))))
+    (cond
+      ((fx>= i 3)
+       (let* ((t0 (car rxs)) (r1 (cdr rxs)) (t1 (car r1)) (r2 (cdr r1)) (t2 (car r2)) (r3 (cdr r2)) (t3 (car r3)))
+         (fill-tok-vec-only! (put (put (put (put dst i t0) (fx- i 1) t1) (fx- i 2) t2) (fx- i 3) t3) (cdr r3) (fx- i 4))))
+      ((null rxs) (let ((done dst)) done))
+      (t (fill-tok-vec-only! (put dst i (car rxs)) (cdr rxs) (fx- i 1)))))
 
   ;; Converts non-empty reversed token list `(eof-tok . prev)` of known count `cnt` directly into `(vec Tok)` in 1 pass.
   (def- rev-list->tok-vec ((rtoks (list Tok)) (cnt i64)) -> (vec Tok)

@@ -295,23 +295,26 @@
       ((fx<= k 40) (strbuf-push-slice! sb "                                        " 0 k))
       (t (push-spaces-sb! (strbuf-push-str! sb "                                        ") (fx- k 40)))))
 
-  ;; Inline macro pushing optional leading space + 0..4B atom directly into affine !strbuf (`emit-flat-list-sb` stays 0-call).
+  ;; Inline macro pushing optional leading space + 0..4B atom directly into affine !strbuf (`stringp` narrows `pa--p` for inline loads).
   (defmacro push-atom-inline! (sb-e p-e pn-e add-sp-e)
-    `(let* (((pa--sb !strbuf) ,sb-e) ((pa--p str) ,p-e) (pa--n ,pn-e))
-       (cond
-         ((not ,add-sp-e)
-          (cond ((fx= pa--n 1) (strbuf-push-byte! pa--sb (byte pa--p 0)))
-                ((fx= pa--n 2) (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)))
-                ((fx= pa--n 3) (strbuf-push-byte! (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)) (byte pa--p 2)))
-                ((fx= pa--n 4) (strbuf-push-u32! pa--sb (bytes-u32-at pa--p 0)))
-                ((fx= pa--n 0) pa--sb)
-                (t (strbuf-push-str! pa--sb pa--p))))
-         ((fx= pa--n 1) (strbuf-push-u16! pa--sb (fxor 32 (fxshl (byte pa--p 0) 8))))
-         ((fx= pa--n 3) (strbuf-push-u32! pa--sb (fxor 32 (fxor (fxshl (bytes-u16-at pa--p 0) 8) (fxshl (byte pa--p 2) 24)))))
-         ((fx= pa--n 2) (strbuf-push-u16! (strbuf-push-byte! pa--sb 32) (bytes-u16-at pa--p 0)))
-         ((fx= pa--n 4) (strbuf-push-u32! (strbuf-push-byte! pa--sb 32) (bytes-u32-at pa--p 0)))
-         ((fx= pa--n 0) (strbuf-push-byte! pa--sb 32))
-         (t (strbuf-push-str! (strbuf-push-byte! pa--sb 32) pa--p)))))
+    `(let* (((pa--sb !strbuf) ,sb-e) ((pa--p str) ,p-e))
+       (if (stringp pa--p)
+         (let ((pa--n ,pn-e))
+           (cond
+             ((not ,add-sp-e)
+              (cond ((fx= pa--n 1) (strbuf-push-byte! pa--sb (byte pa--p 0)))
+                    ((fx= pa--n 2) (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)))
+                    ((fx= pa--n 3) (strbuf-push-byte! (strbuf-push-u16! pa--sb (bytes-u16-at pa--p 0)) (byte pa--p 2)))
+                    ((fx= pa--n 4) (strbuf-push-u32! pa--sb (bytes-u32-at pa--p 0)))
+                    ((fx= pa--n 0) pa--sb)
+                    (t (strbuf-push-str! pa--sb pa--p))))
+             ((fx= pa--n 1) (strbuf-push-u16! pa--sb (fxor 32 (fxshl (byte pa--p 0) 8))))
+             ((fx= pa--n 3) (strbuf-push-u32! pa--sb (fxor 32 (fxor (fxshl (bytes-u16-at pa--p 0) 8) (fxshl (byte pa--p 2) 24)))))
+             ((fx= pa--n 2) (strbuf-push-u16! (strbuf-push-byte! pa--sb 32) (bytes-u16-at pa--p 0)))
+             ((fx= pa--n 4) (strbuf-push-u32! (strbuf-push-byte! pa--sb 32) (bytes-u32-at pa--p 0)))
+             ((fx= pa--n 0) (strbuf-push-byte! pa--sb 32))
+             (t (strbuf-push-str! (strbuf-push-byte! pa--sb 32) pa--p))))
+         pa--sb)))
 
   ;; Pushes optional leading space + short/general atom string directly into affine !strbuf (`sb` arg 0 -> `__pwf`).
   (def- push-atom-sb! ((sb !strbuf) (p str) (pn i64) (add-sp bool)) -> !strbuf
@@ -329,12 +332,12 @@
          (let ((b (byte k 0)))
            (or (fx= b 68) (fx= b 76) (fx= b 67) (fx= b 85) (fx= b 78)))))
 
-  ;; True iff 1-based position (l, c) is valid in line index idx.
+  ;; True iff 1-based position (l, c) is valid in unboxed `i64-vec` line index idx.
   (def- valid-pos-p ((idx (vec any)) (l i64) (c i64)) -> bool
     (let ((cnt (vec-ref idx 2)))
       (and (fx>= l 1) (fx<= l cnt) (fx<= l 1073741824)
            (fx>= c 1) (fx<= c 1073741824)
-           (let (((lens (vec i64)) (vec-ref idx 1))) (fx<= c (fx+ (vec-ref lens (fx- l 1)) 1))))))
+           (let (((lens i64-vec) (vec-ref idx 1))) (fx<= c (fx+ (i64-vec-ref lens (fx- l 1)) 1))))))
 
   ;; True iff s contains at least one byte other than CR/LF.
   (def- has-non-nl-p ((s str) (i i64) (n i64)) -> bool
@@ -355,13 +358,13 @@
         ((eq k 'raw) (let ((rs (vec-ref p 0))) (has-non-nl-p rs 0 (len rs))))
         (t t))))
 
-  ;; True iff 1-based span `(l0, c0) < (l1, c1)` is valid inside line index `idx` (single-line 1-lookup fast path).
+  ;; True iff 1-based span `(l0, c0) < (l1, c1)` is valid inside unboxed `i64-vec` line index `idx` (single-line 1-load fast path).
   (def- valid-span-p ((idx (vec any)) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
     (if (and (fx= l0 l1) (fx< c0 c1))
       (let ((cnt (vec-ref idx 2)))
         (and (fx>= l0 1) (fx<= l0 cnt) (fx<= l0 1073741824)
              (fx>= c0 1) (fx<= c1 1073741824)
-             (let (((lens (vec i64)) (vec-ref idx 1))) (fx<= c1 (fx+ (vec-ref lens (fx- l0 1)) 1)))))
+             (let (((lens i64-vec) (vec-ref idx 1))) (fx<= c1 (fx+ (i64-vec-ref lens (fx- l0 1)) 1)))))
       (and (span-lt l0 c0 l1 c1) (valid-pos-p idx l0 c0) (valid-pos-p idx l1 c1))))
 
   ;; True iff node has a valid map-kind, valid positive .alh span in src-idx, and positive emitted width.
@@ -1018,7 +1021,7 @@
   ;; Emits an EmitDoc to formatted .aln text and a validated ALMAP1 SourceMap: (vec aln-text smap).
   (def emit-program ((doc any) (src-path str) (gen-path str) (src-bytes str)) -> any
     (bind ((aln-text str) (rcnt i64) (raw-rows list))
-          (emit-doc-run doc (smap/build-line-index src-bytes) (fx+ (string-length src-bytes) 1024))
+          (emit-doc-run doc (smap/build-line-index-i64 src-bytes) (fx+ (string-length src-bytes) 1024))
       (vec aln-text (smap/mk-source-map src-path gen-path (smap/sha256-hex aln-text)
                                         (smap/sha256-hex src-bytes) (vec-ref doc 3)
                                         (finalize-rows raw-rows rcnt))))))

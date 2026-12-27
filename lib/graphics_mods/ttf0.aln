@@ -143,24 +143,18 @@
 
   ;; Clamps any TtfLimits (including raw make-ttflimits) to hard security ceilings without polymorphic dispatch.
   (def- clamp-ttf-limits ((lim TtfLimits)) -> TtfLimits
-    (make-ttflimits
-      (_cu/clamp-cap (ttflimits-max-file-bytes lim) 67108864)
-      (_cu/clamp-cap (ttflimits-max-tables lim) 1024)
-      (_cu/clamp-cap (ttflimits-max-glyphs lim) 65536)
-      (_cu/clamp-cap (ttflimits-max-contours lim) 16384)
-      (_cu/clamp-cap (ttflimits-max-points lim) 262144)
-      (_cu/clamp-cap (ttflimits-max-compound-depth lim) 32)
-      (_cu/clamp-cap (ttflimits-max-components lim) 1024)))
+    (make-ttflimits (_cu/clamp-cap (ttflimits-max-file-bytes lim) 67108864) (_cu/clamp-cap (ttflimits-max-tables lim) 1024)
+                    (_cu/clamp-cap (ttflimits-max-glyphs lim) 65536) (_cu/clamp-cap (ttflimits-max-contours lim) 16384)
+                    (_cu/clamp-cap (ttflimits-max-points lim) 262144) (_cu/clamp-cap (ttflimits-max-compound-depth lim) 32)
+                    (_cu/clamp-cap (ttflimits-max-components lim) 1024)))
 
   ;; Parses and validates TrueType (.ttf) SFNT bytes under explicit TtfLimits without raising.
   (def- ttf-parse-opts ((data str) (lim TtfLimits)) -> (res/Result TtfFont str)
     (let* ((clim (clamp-ttf-limits lim)) (flen (len data)))
-      (if (or (fx> flen (ttflimits-max-file-bytes clim)) (fx< flen 12))
-        (res/Err "ttf: invalid SFNT header")
+      (if (or (fx> flen (ttflimits-max-file-bytes clim)) (fx< flen 12)) (res/Err "ttf: invalid SFNT header")
         (let ((sfnt (u32b data 0)) (ntab (u16b data 4)))
-          (if (or (not (or (fx= sfnt 65536) (fx= sfnt 1953658213)))
-                  (fx<= ntab 0) (fx> ntab (ttflimits-max-tables clim))
-                  (fx> (fx+ 12 (fxshl ntab 4)) flen))
+          (if (or (not (or (fx= sfnt 65536) (fx= sfnt 1953658213))) (fx<= ntab 0)
+                  (fx> ntab (ttflimits-max-tables clim)) (fx> (fx+ 12 (fxshl ntab 4)) flen))
             (res/Err "ttf: invalid SFNT header")
             (match (scan-tables data flen 0 ntab (i64-vec-make 16 -1))
               ((res/Err er) (res/Err er))
@@ -314,75 +308,47 @@
     (font-with-fb font (clamp-fb-chain fb 7 (ttffont-num-glyphs font))))
 
   ;; Typed leaf fallback resolution result (unboxed gid + f64 scale, zero cons boxing).
-  (struct LeafGlyph
-    (font TtfFont)
-    (gid i64)
-    (sc f64))
+  (struct LeafGlyph (font TtfFont) (gid i64) (sc f64))
 
   ;; Resolve fallback font leaf and scale factor step-by-step (O(1) stack, depth <= 8, bit-exact multi-hop scale).
   (def- glyph-leaf-step ((font TtfFont) (gid i64) (sc f64) (rem i64)) -> LeafGlyph
-    (let ((fb (ttffont-fallback font))
-          (ng (ttffont-num-glyphs font)))
+    (let ((fb (ttffont-fallback font)) (ng (ttffont-num-glyphs font)))
       (if (and (fx> rem 0) (fx>= gid ng) (not (null fb)))
-        (glyph-leaf-step fb (fx- gid ng)
-                         (f64/ (f64* sc (f64 (ttffont-units-per-em font))) (f64 (ttffont-units-per-em fb)))
-                         (fx- rem 1))
+        (glyph-leaf-step fb (fx- gid ng) (f64/ (f64* sc (f64 (ttffont-units-per-em font))) (f64 (ttffont-units-per-em fb))) (fx- rem 1))
         (make-leafglyph font gid sc))))
 
   ;; Binary searches cmap Format 4 endCode array for the first segment with endCode >= cp.
   (def- cmap4-bsearch ((data str) (end-base i64) (cp i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (ec (bytes-u16be-at data (fx+ end-base (fxshl mid 1)))))
-        (if (fx< ec cp)
-          (cmap4-bsearch data end-base cp (fx+ mid 1) hi)
-          (cmap4-bsearch data end-base cp lo mid)))))
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (ec (bytes-u16be-at data (fx+ end-base (fxshl mid 1)))))
+        (if (fx< ec cp) (cmap4-bsearch data end-base cp (fx+ mid 1) hi) (cmap4-bsearch data end-base cp lo mid)))))
 
   ;; Looks up BMP codepoint cp in a validated cmap Format 4 subtable.
   (def- cmap4-lookup ((data str) (sub i64) (cend i64) (ng i64) (cp i64)) -> i64
-    (if (or (fx< cp 0) (fx> cp 65535))
-      0
-      (let* ((segx2 (u16b data (fx+ sub 6)))
-             (segc (fxshr segx2 1))
-             (end-base (fx+ sub 14))
-             (idx (cmap4-bsearch data end-base cp 0 segc)))
-        (if (fx>= idx segc)
-          0
-          (let* ((st-base (fx+ (fx+ end-base segx2) 2))
-                 (dl-base (fx+ st-base segx2))
-                 (ro-base (fx+ dl-base segx2))
-                 (off2 (fxshl idx 1))
-                 (sc (u16b data (fx+ st-base off2))))
-            (if (fx< cp sc)
-              0
-              (let ((delta (i16be data (fx+ dl-base off2)))
-                    (ro (u16b data (fx+ ro-base off2))))
+    (if (or (fx< cp 0) (fx> cp 65535)) 0
+      (let* ((segx2 (u16b data (fx+ sub 6))) (segc (fxshr segx2 1))
+             (end-base (fx+ sub 14)) (idx (cmap4-bsearch data end-base cp 0 segc)))
+        (if (fx>= idx segc) 0
+          (let* ((st-base (fx+ (fx+ end-base segx2) 2)) (dl-base (fx+ st-base segx2))
+                 (ro-base (fx+ dl-base segx2)) (off2 (fxshl idx 1)) (sc (u16b data (fx+ st-base off2))))
+            (if (fx< cp sc) 0
+              (let ((delta (i16be data (fx+ dl-base off2))) (ro (u16b data (fx+ ro-base off2))))
                 (if (fx= ro 0)
-                  (let ((gid (fxand (fx+ cp delta) 65535)))
-                    (if (fx< gid ng) gid 0))
+                  (let ((gid (fxand (fx+ cp delta) 65535))) (if (fx< gid ng) gid 0))
                   (let ((gaddr (fx+ (fx+ (fx+ ro-base off2) ro) (fxshl (fx- cp sc) 1))))
-                    (if (or (fx< gaddr sub) (fx> (fx+ gaddr 2) cend))
-                      0
+                    (if (or (fx< gaddr sub) (fx> (fx+ gaddr 2) cend)) 0
                       (let ((raw (u16b data gaddr)))
-                        (if (fx= raw 0)
-                          0
-                          (let ((gid (fxand (fx+ raw delta) 65535)))
-                            (if (fx< gid ng) gid 0))))))))))))))
+                        (if (fx= raw 0) 0
+                          (let ((gid (fxand (fx+ raw delta) 65535))) (if (fx< gid ng) gid 0))))))))))))))
 
   ;; Binary searches cmap Format 12 groups for codepoint cp.
   (def- cmap12-bsearch ((data str) (base i64) (cp i64) (lo i64) (hi i64) (ng i64)) -> i64
-    (if (fx>= lo hi)
-      0
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (rec (fx+ base (fx* mid 12)))
-             (sc (bytes-u32be-at data rec))
-             (ec (bytes-u32be-at data (fx+ rec 4))))
-        (cond
-          ((fx< cp sc) (cmap12-bsearch data base cp lo mid ng))
-          ((fx> cp ec) (cmap12-bsearch data base cp (fx+ mid 1) hi ng))
-          (t (let ((gid (fx+ (bytes-u32be-at data (fx+ rec 8)) (fx- cp sc))))
-               (if (fx< gid ng) gid 0)))))))
+    (if (fx>= lo hi) 0
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (rec (fx+ base (fx* mid 12)))
+             (sc (bytes-u32be-at data rec)) (ec (bytes-u32be-at data (fx+ rec 4))))
+        (cond ((fx< cp sc) (cmap12-bsearch data base cp lo mid ng))
+              ((fx> cp ec) (cmap12-bsearch data base cp (fx+ mid 1) hi ng))
+              (t (let ((gid (fx+ (bytes-u32be-at data (fx+ rec 8)) (fx- cp sc)))) (if (fx< gid ng) gid 0)))))))
 
   ;; Maps a codepoint to a glyph ID in font's own cmap only (0 = unmapped).
   (def- glyph-id-own ((font TtfFont) (codepoint i64)) -> i64
@@ -456,49 +422,36 @@
 
   ;; Lower-bound binary search over Format 0 kern pairs for first index with pair-key >= key.
   (def- kern-lb ((data str) (base i64) (key i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (k (bytes-u32be-at data (fx+ base (fx* mid 6)))))
-        (if (fx< k key)
-          (kern-lb data base key (fx+ mid 1) hi)
-          (kern-lb data base key lo mid)))))
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (k (bytes-u32be-at data (fx+ base (fx* mid 6)))))
+        (if (fx< k key) (kern-lb data base key (fx+ mid 1) hi) (kern-lb data base key lo mid)))))
 
   ;; Looks up Format 0 kern value for key = (left << 16) | right in [lo..hi) using 1-branch lower-bound search.
   (def- kern-lookup-range ((data str) (base i64) (lo i64) (hi i64) (key i64)) -> i64
-    (if (fx>= lo hi)
-      0
+    (if (fx>= lo hi) 0
       (let ((idx (kern-lb data base key lo hi)))
-        (if (fx>= idx hi)
-          0
+        (if (fx>= idx hi) 0
           (let ((rec (fx+ base (fx* idx 6))))
             (if (fx= (bytes-u32be-at data rec) key)
-              (let ((u (bytes-u16be-at data (fx+ rec 4))))
-                (if (fx>= u 32768) (fx- u 65536) u))
+              (let ((u (bytes-u16be-at data (fx+ rec 4)))) (if (fx>= u 32768) (fx- u 65536) u))
               0))))))
 
   ;; Looks up Format 0 kern value for key = (left << 16) | right in [0..hi).
-  (def- kern-lookup ((data str) (base i64) (hi i64) (key i64)) -> i64
-    (kern-lookup-range data base 0 hi key))
+  (def- kern-lookup ((data str) (base i64) (hi i64) (key i64)) -> i64 (kern-lookup-range data base 0 hi key))
 
   ;; Returns kerning adjustment in font units for glyph pair (left-gid, right-gid) from Format 0 kern table.
   (def- ttf-kern-advance ((font TtfFont) (left-gid i64) (right-gid i64)) -> i64
-    (let ((koff (ttffont-kern-off font))
-          (np (ttffont-kern-npairs font))
-          (ng (ttffont-num-glyphs font)))
+    (let ((koff (ttffont-kern-off font)) (np (ttffont-kern-npairs font)) (ng (ttffont-num-glyphs font)))
       (if (or (fx< koff 0) (fx<= np 0) (fx>= left-gid ng) (fx>= right-gid ng)
               (fx< left-gid 0) (fx> left-gid 65535) (fx< right-gid 0) (fx> right-gid 65535))
         0
-        (let ((kidx (ttffont-kern-idx font))
-              (key (fxor (fxshl left-gid 16) right-gid)))
+        (let ((kidx (ttffont-kern-idx font)) (key (fxor (fxshl left-gid 16) right-gid)))
           (cond
             ((and (not (null kidx)) (fx< left-gid 128))
-             (if (fx< right-gid 128)
-               (kidx-kern-fast kidx left-gid right-gid)
+             (if (fx< right-gid 128) (kidx-kern-fast kidx left-gid right-gid)
                (let ((span (i32-vec-ref kidx (fx+ 16512 left-gid))))
                  (if (fx= span 0) 0 (kern-lookup-range (ttffont-data font) koff (fxand span 32767) (fxshr span 15) key)))))
-            ((or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
-             0)
+            ((or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font))) 0)
             (t (kern-lookup (ttffont-data font) koff np key)))))))
 
   ;; Reads adjacent `[off0, off1]` byte offsets of glyph `gid` inside `glyf` in one fused `loca` load (`u32be` / `u64be`).
@@ -630,23 +583,25 @@
         (emit-contour-pts xy flags (fxor yoff (fxshl (if on1 (fx- c1 1) c1) 20)) (if on0 (fx+ c0 1) c0)
                           a b c d e f sx sy nil 0.0 0.0 (rp/path-move-to p sx sy)))))
 
-  ;; Axis-aligned contour emitter (skips `b=0, c=0, aa` checks & saves 5 TLS spills/contour).
-  (def- emit-contours-aa ((data str) (ep-base i64) (xy &i32-vec) (flags &u8-vec) (yoff i64)
-                          (a f64) (d f64) (e f64) (f f64) (ci i64) (nc i64) (c0 i64) (p rp/Path)) -> rp/Path
-    (if (fx>= ci nc) p
-      (let* ((c1 (bytes-u16be-at data (fx+ ep-base (fxshl ci 1))))
-             (p1 (if (fx< c1 c0) p
-                   (let* ((x0 (f64+ (f64* a (f64 (i32-vec-ref xy (fx+ 1 c0)))) e))
-                          (y0 (f64+ (f64* d (f64 (i32-vec-ref xy (fx+ yoff c0)))) f))
-                          (on0 (not (fx= (fxand (u8-vec-ref flags (fx+ c0 4)) 1) 0)))
-                          (on1 (and (not on0) (not (fx= (fxand (u8-vec-ref flags (fx+ c1 4)) 1) 0))))
-                          (x1 (if on0 0.0 (f64+ (f64* a (f64 (i32-vec-ref xy (fx+ 1 c1)))) e)))
-                          (y1 (if on0 0.0 (f64+ (f64* d (f64 (i32-vec-ref xy (fx+ yoff c1)))) f)))
-                          (sx (cond (on0 x0) (on1 x1) (t (f64* 0.5 (f64+ x0 x1)))))
-                          (sy (cond (on0 y0) (on1 y1) (t (f64* 0.5 (f64+ y0 y1))))))
-                     (emit-contour-pts-aa xy flags (fxor yoff (fxshl (if on1 (fx- c1 1) c1) 20)) (if on0 (fx+ c0 1) c0)
-                                          a d e f sx sy nil 0.0 0.0 (rp/path-move-to p sx sy))))))
-        (emit-contours-aa data ep-base xy flags yoff a d e f (fx+ ci 1) nc (fx+ c1 1) p1))))
+  ;; Axis-aligned contour emitter (6 GPRs: `epy = ep-base | (yoff << 28)`, `cic = ci | (nc << 16) | (c0 << 32)`; 0 TLS spills).
+  (def- emit-contours-aa ((data str) (xy &i32-vec) (flags &u8-vec) (epy i64) (cic i64) (p rp/Path)
+                          (a f64) (d f64) (e f64) (f f64)) -> rp/Path
+    (let ((ci (fxand cic 65535)) (nc (fxand (fxshr cic 16) 65535)))
+      (if (fx>= ci nc) p
+        (let* ((ep-base (fxand epy 268435455)) (yoff (fxshr epy 28)) (c0 (fxshr cic 32))
+               (c1 (bytes-u16be-at data (fx+ ep-base (fxshl ci 1))))
+               (p1 (if (fx< c1 c0) p
+                     (let* ((x0 (f64+ (f64* a (f64 (i32-vec-ref xy (fx+ 1 c0)))) e))
+                            (y0 (f64+ (f64* d (f64 (i32-vec-ref xy (fx+ yoff c0)))) f))
+                            (on0 (not (fx= (fxand (u8-vec-ref flags (fx+ c0 4)) 1) 0)))
+                            (on1 (and (not on0) (not (fx= (fxand (u8-vec-ref flags (fx+ c1 4)) 1) 0))))
+                            (x1 (if on0 0.0 (f64+ (f64* a (f64 (i32-vec-ref xy (fx+ 1 c1)))) e)))
+                            (y1 (if on0 0.0 (f64+ (f64* d (f64 (i32-vec-ref xy (fx+ yoff c1)))) f)))
+                            (sx (cond (on0 x0) (on1 x1) (t (f64* 0.5 (f64+ x0 x1)))))
+                            (sy (cond (on0 y0) (on1 y1) (t (f64* 0.5 (f64+ y0 y1))))))
+                       (emit-contour-pts-aa xy flags (fxor yoff (fxshl (if on1 (fx- c1 1) c1) 20)) (if on0 (fx+ c0 1) c0)
+                                            a d e f sx sy nil 0.0 0.0 (rp/path-move-to p sx sy))))))
+          (emit-contours-aa data xy flags epy (fxor (fx+ ci 1) (fxor (fxshl nc 16) (fxshl (fx+ c1 1) 32))) p1 a d e f)))))
 
   ;; Emits all contours 0..nc-1 of a simple glyph onto p under general 2D affine transform.
   (def- emit-contours ((data str) (ep-base i64) (xy &i32-vec) (flags &u8-vec) (yoff i64)
@@ -692,7 +647,7 @@
                                     (aa (and (f64= b 0.0) (f64= c 0.0) (not (f64= e 0.0)) (not (f64= f 0.0)))))
                                (res/Ok (make-glyphdecodeout
                                          (if aa
-                                           (emit-contours-aa data ep-base xy2 fl (fx+ npts 1) a d e f 0 nc 0 p)
+                                           (emit-contours-aa data xy2 fl (fxor ep-base (fxshl (fx+ npts 1) 28)) (fxshl nc 16) p a d e f)
                                            (emit-contours data ep-base xy2 fl (fx+ npts 1) a b c d e f 0 nc 0 p))
                                          rem-comps (fx- rem-pts npts))))))))))))))))))
 
@@ -709,12 +664,7 @@
                 (fx+ pos need))))))
 
   ;; Explicit continuation frame for O(1)-stack compound glyph decoding.
-  (struct CompFrame
-    (pos i64)
-    (gend i64)
-    (mt m/Matrix)
-    (depth i64)
-    (visited (list i64)))
+  (struct CompFrame (pos i64) (gend i64) (mt m/Matrix) (depth i64) (visited (list i64)))
 
   ;; Single direct self-tail-recursive glyph decoder (mode 0=enter gid, 1=step component, 2=return to parent; O(1) stack).
   (def- decode-glyph-loop ((font TtfFont) (mode i64) (gid i64) (pos i64) (gend i64) (mt m/Matrix)
@@ -811,86 +761,44 @@
 
   ;; Cold non-ASCII/out-of-kidx helper for `measure-loop-fast` (keeps hot loop 6 GPRs + 2 XMMs, 0 TLS spills).
   (def- measure-step-slow ((font TtfFont) (text str) (pos i64) (n i64) (prev-gid i64) (kidx (? i32-vec))) -> (values i64 i64 i64 i64)
-    (let* ((u (utf8-next-pk text pos n))
-           (g0 (glyph-id-own font (fxand u 16777215)))
-           (ng (ttffont-num-glyphs font))
-           (gid (if (or (fx< g0 0) (fx>= g0 ng)) 0 g0))
-           (npos (fx+ pos (fxshr u 24)))
-           (data (ttffont-data font))
-           (knp (ttffont-kern-npairs font))
+    (let* ((u (utf8-next-pk text pos n)) (g0 (glyph-id-own font (fxand u 16777215))) (ng (ttffont-num-glyphs font))
+           (gid (if (or (fx< g0 0) (fx>= g0 ng)) 0 g0)) (npos (fx+ pos (fxshr u 24)))
+           (data (ttffont-data font)) (knp (ttffont-kern-npairs font))
            (k-u (if (and (fx>= prev-gid 0) (fx> knp 0))
                   (if (and (not (null kidx)) (fx< prev-gid 128))
-                    (if (fx< gid 128)
-                      (kidx-kern-fast kidx prev-gid gid)
+                    (if (fx< gid 128) (kidx-kern-fast kidx prev-gid gid)
                       (let ((span (i32-vec-ref kidx (fx+ 16512 prev-gid))))
-                        (if (fx= span 0) 0
-                          (kern-lookup-range data (ttffont-kern-off font) (fxand span 32767) (fxshr span 15)
-                                             (fxor (fxshl prev-gid 16) gid)))))
+                        (if (fx= span 0) 0 (kern-lookup-range data (ttffont-kern-off font) (fxand span 32767) (fxshr span 15) (fxor (fxshl prev-gid 16) gid)))))
                     (let ((key (fxor (fxshl prev-gid 16) gid)))
-                      (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
-                        0
+                      (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font))) 0
                         (kern-lookup-range data (ttffont-kern-off font) 0 knp key))))
                   0))
            (nhm1 (fx- (ttffont-num-hmetrics font) 1))
-           (adv-u (if (and (not (null kidx)) (fx< gid 128))
-                    (kidx-adv kidx gid)
+           (adv-u (if (and (not (null kidx)) (fx< gid 128)) (kidx-adv kidx gid)
                     (u16b data (fx+ (ttffont-hmtx-off font) (fxshl (if (fx<= gid nhm1) gid nhm1) 2))))))
       (values npos gid k-u adv-u)))
 
-  ;; 6-GPR + 2-XMM hoisted-field UTF-8 measurement loop for power-of-2 upem fonts (zero TLS spills; 4-byte ASCII SWAR
-  ;; unroll preserving bit-exact per-character IEEE-754 rounding order; bit 50 of `cmap-pk` = has-kern).
+  ;; 6-GPR + 2-XMM hoisted-field UTF-8 measurement loop for power-of-2 upem fonts (bit-exact `f64`; ASCII runs hit `measure-ascii-f64*`).
   (def- measure-loop-fast ((font TtfFont) (text str) (pos i64) (prev-gid i64)
                            (cmap-pk i64) (kidx (? i32-vec)) (sc f64) (pen f64)) -> f64
     (let ((n (len text)))
-      (if (fx>= pos n)
-        pen
-        (let* ((fsc (fxand cmap-pk 65535))
-               (fec0 (fxand (fxshr cmap-pk 16) 65535))
-               (fec (if (fx< fec0 127) fec0 127))
-               (fd (fx- (fxand (fxshr cmap-pk 32) 131071) 65536))
-               (hk (not (fx= (fxand cmap-pk 1125899906842624) 0)))
-               (sw4 (and (fx<= (fx+ pos 4) n) (fx<= fsc fec) (fx>= (fx+ fsc fd) 0) (fx< (fx+ fec fd) 128)))
-               (w (if sw4 (bytes-u32-at text pos) 0))
-               (lo (if sw4 (fx- (fxor w 2155905152) (fx* fsc 16843009)) 0))
-               (hi (if sw4 (fx+ w (fx* (fx- 127 fec) 16843009)) 0)))
-          (if (and (not (null kidx)) sw4 (fx= (fxand (fxor w (fxor hi (fxxor lo -1))) 2155905152) 0))
-            (let ((g0 (fx+ (fxand w 255) fd)) (g1 (fx+ (fxand (fxshr w 8) 255) fd))
-                  (g2 (fx+ (fxand (fxshr w 16) 255) fd)) (g3 (fx+ (fxshr w 24) fd)))
-              (if (not hk)
-                (let* ((p0 (f64+ pen (f64* (f64 (i32-vec-ref kidx g0)) sc)))
-                       (p1 (f64+ p0 (f64* (f64 (i32-vec-ref kidx g1)) sc)))
-                       (p2 (f64+ p1 (f64* (f64 (i32-vec-ref kidx g2)) sc))))
-                  (measure-loop-fast font text (fx+ pos 4) g3 cmap-pk kidx sc (f64+ p2 (f64* (f64 (i32-vec-ref kidx g3)) sc))))
-                (let* ((a0 (i32-vec-ref kidx (fx+ 16384 g0)))
-                       (k0 (cond ((fx< prev-gid 0) 0)
-                                 ((fx< prev-gid 128) (fx- (i32-vec-ref kidx (fxor (fxshl prev-gid 7) g0)) a0))
-                                 (t (let ((key (fxor (fxshl prev-gid 16) g0)))
-                                      (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
-                                        0 (kern-lookup-range (ttffont-data font) (ttffont-kern-off font) 0 (ttffont-kern-npairs font) key))))))
-                       (p0 (f64+ (if (fx= k0 0) pen (f64+ pen (f64* (f64 k0) sc))) (f64* (f64 a0) sc)))
-                       (a1 (i32-vec-ref kidx (fx+ 16384 g1))) (k1 (fx- (i32-vec-ref kidx (fxor (fxshl g0 7) g1)) a1))
-                       (p1 (f64+ (if (fx= k1 0) p0 (f64+ p0 (f64* (f64 k1) sc))) (f64* (f64 a1) sc)))
-                       (a2 (i32-vec-ref kidx (fx+ 16384 g2))) (k2 (fx- (i32-vec-ref kidx (fxor (fxshl g1 7) g2)) a2))
-                       (p2 (f64+ (if (fx= k2 0) p1 (f64+ p1 (f64* (f64 k2) sc))) (f64* (f64 a2) sc)))
-                       (a3 (i32-vec-ref kidx (fx+ 16384 g3))) (k3 (fx- (i32-vec-ref kidx (fxor (fxshl g2 7) g3)) a3))
-                       (p3 (f64+ (if (fx= k3 0) p2 (f64+ p2 (f64* (f64 k3) sc))) (f64* (f64 a3) sc))))
-                  (measure-loop-fast font text (fx+ pos 4) g3 cmap-pk kidx sc p3))))
-            (let ((b0 (if sw4 (fxand w 255) (byte text pos))))
-              (if (and (not (null kidx)) (fx>= b0 fsc) (fx<= b0 fec) (fx>= (fx+ b0 fd) 0) (fx< (fx+ b0 fd) 128))
-                (let* ((gid (fx+ b0 fd))
-                       (adv-u (i32-vec-ref kidx (if hk (fx+ 16384 gid) gid)))
-                       (k-u (if (and hk (fx>= prev-gid 0))
-                              (if (fx< prev-gid 128)
-                                (fx- (i32-vec-ref kidx (fxor (fxshl prev-gid 7) gid)) adv-u)
-                                (let ((key (fxor (fxshl prev-gid 16) gid)))
-                                  (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font)))
-                                    0 (kern-lookup-range (ttffont-data font) (ttffont-kern-off font) 0 (ttffont-kern-npairs font) key))))
-                              0))
-                       (pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc)))))
-                  (measure-loop-fast font text (fx+ pos 1) gid cmap-pk kidx sc (f64+ pen1 (f64* (f64 adv-u) sc))))
-                (bind ((npos i64) (gid1 i64) (k-u i64) (adv-u i64)) (measure-step-slow font text pos n prev-gid kidx)
-                  (let ((pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc)))))
-                    (measure-loop-fast font text npos gid1 cmap-pk kidx sc (f64+ pen1 (f64* (f64 adv-u) sc))))))))))))
+      (if (fx>= pos n) pen
+        (let* ((fsc (fxand cmap-pk 65535)) (fec0 (fxand (fxshr cmap-pk 16) 65535)) (fec (if (fx< fec0 127) fec0 127))
+               (fd (fx- (fxand (fxshr cmap-pk 32) 131071) 65536)) (hk (not (fx= (fxand cmap-pk 1125899906842624) 0)))
+               (b0 (byte text pos)))
+          (if (and (not (null kidx)) (fx>= b0 fsc) (fx<= b0 fec) (fx>= (fx+ b0 fd) 0) (fx< (fx+ b0 fd) 128))
+            (let* ((gid (fx+ b0 fd)) (adv-u (i32-vec-ref kidx (if hk (fx+ 16384 gid) gid)))
+                   (k-u (if (and hk (fx>= prev-gid 0))
+                          (if (fx< prev-gid 128) (fx- (i32-vec-ref kidx (fxor (fxshl prev-gid 7) gid)) adv-u)
+                            (let ((key (fxor (fxshl prev-gid 16) gid)))
+                              (if (or (fx< key (ttffont-kern-min-key font)) (fx> key (ttffont-kern-max-key font))) 0
+                                (kern-lookup-range (ttffont-data font) (ttffont-kern-off font) 0 (ttffont-kern-npairs font) key))))
+                          0))
+                   (pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc)))))
+              (measure-loop-fast font text (fx+ pos 1) gid cmap-pk kidx sc (f64+ pen1 (f64* (f64 adv-u) sc))))
+            (bind ((npos i64) (gid1 i64) (k-u i64) (adv-u i64)) (measure-step-slow font text pos n prev-gid kidx)
+              (let ((pen1 (if (fx= k-u 0) pen (f64+ pen (f64* (f64 k-u) sc)))))
+                (measure-loop-fast font text npos gid1 cmap-pk kidx sc (f64+ pen1 (f64* (f64 adv-u) sc))))))))))
 
   ;; Accumulates horizontal advance width of UTF-8 text in pixels including Format 0 kerning (zero struct alloc).
   (def- measure-loop ((font TtfFont) (text str) (pos i64) (n i64) (px-size f64) (sc f64) (prev-gid i64) (pen f64)) -> f64
@@ -935,9 +843,55 @@
                                  (fx+ acc (i32-vec-ref kidx (fxand (fxor (fxshl (fxand prev 127) 7) gid) 16383)))))
             (fxor pos (fxor (fxshl prev 17) (fxshl (fx+ acc 2147483648) 25))))))))
 
-  ;; 8-byte u64 SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts: reuses `lo = (w|0x80..)-fsc`
-  ;; plus single `g0_off = fsc+fd` splat (3 splats total, 0 bounds checks in loop); returns `pos | (acc << 17)`.
+  ;; 16-byte (2x u64) + 8-byte SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts:
+  ;; combines both range tests into 1 branch per 16 bytes (0 bounds checks); returns `pos | (acc << 17)`.
   (def- measure-ascii-nokern ((text str) (kidx i32-vec) (pos i64) (epk i64) (acc i64)) -> i64
+    (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
+           (fec (fxand (fxshr epk 24) 127)) (goff (fxand (fxshr epk 31) 127))
+           (c80 9259542123273814144) (s-fsc (u64* fsc 72340172838076673))
+           (s-hi (u64* (fx- 127 fec) 72340172838076673)) (s-go (u64* goff 72340172838076673)))
+      (if (fx<= (fx+ pos 16) n)
+        (let* ((w1 (bytes-u64-at text (fx+ pos 8))) (w0 (bytes-u64-at text pos))
+               (lo0 (u64- (u64-or w0 c80) s-fsc)) (hi0 (u64+ w0 s-hi))
+               (lo1 (u64- (u64-or w1 c80) s-fsc)) (hi1 (u64+ w1 s-hi))
+               (bad (u64-or (u64-or w0 (u64-or hi0 (u64-not lo0))) (u64-or w1 (u64-or hi1 (u64-not lo1))))))
+          (if (u64= (u64-and bad c80) 0)
+            (let* ((gw0 (u64+ lo0 s-go)) (gw1 (u64+ lo1 s-go))
+                   (a0 (u64->i64 (u64-and gw0 4294967295))) (a1 (u64->i64 (u64-shr gw0 32)))
+                   (b0 (u64->i64 (u64-and gw1 4294967295))) (b1 (u64->i64 (u64-shr gw1 32)))
+                   (x0 (if (fixnump a0) a0 0)) (x1 (if (fixnump a1) a1 0))
+                   (y0 (if (fixnump b0) b0 0)) (y1 (if (fixnump b1) b1 0))
+                   (s0 (fx+ (fx+ (i32-vec-ref kidx (fxand x0 127)) (i32-vec-ref kidx (fxand (fxshr x0 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr x0 16) 127)) (i32-vec-ref kidx (fxand (fxshr x0 24) 127)))))
+                   (s1 (fx+ (fx+ (i32-vec-ref kidx (fxand x1 127)) (i32-vec-ref kidx (fxand (fxshr x1 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr x1 16) 127)) (i32-vec-ref kidx (fxand (fxshr x1 24) 127)))))
+                   (s2 (fx+ (fx+ (i32-vec-ref kidx (fxand y0 127)) (i32-vec-ref kidx (fxand (fxshr y0 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr y0 16) 127)) (i32-vec-ref kidx (fxand (fxshr y0 24) 127)))))
+                   (s3 (fx+ (fx+ (i32-vec-ref kidx (fxand y1 127)) (i32-vec-ref kidx (fxand (fxshr y1 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr y1 16) 127)) (i32-vec-ref kidx (fxand (fxshr y1 24) 127))))))
+              (measure-ascii-nokern text kidx (fx+ pos 16) epk (fx+ acc (fx+ (fx+ s0 s1) (fx+ s2 s3)))))
+            (let ((b0 (byte text pos)))
+              (if (and (fx>= b0 fsc) (fx<= b0 fec))
+                (measure-ascii-nokern text kidx (fx+ pos 1) epk (fx+ acc (i32-vec-ref kidx (fxand (fx+ (fx- b0 fsc) goff) 127))))
+                (fxor pos (fxshl acc 17))))))
+        (let* ((ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0)))
+               (lo (u64- (u64-or w c80) s-fsc)) (hi (u64+ w s-hi)))
+          (if (and ok8 (u64= (u64-and (u64-or w (u64-or hi (u64-not lo))) c80) 0))
+            (let* ((gw (u64+ lo s-go))
+                   (l0 (u64->i64 (u64-and gw 4294967295))) (h0 (u64->i64 (u64-shr gw 32)))
+                   (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0))
+                   (s0 (fx+ (fx+ (i32-vec-ref kidx (fxand lw 127)) (i32-vec-ref kidx (fxand (fxshr lw 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr lw 16) 127)) (i32-vec-ref kidx (fxand (fxshr lw 24) 127)))))
+                   (s1 (fx+ (fx+ (i32-vec-ref kidx (fxand hw 127)) (i32-vec-ref kidx (fxand (fxshr hw 8) 127)))
+                            (fx+ (i32-vec-ref kidx (fxand (fxshr hw 16) 127)) (i32-vec-ref kidx (fxand (fxshr hw 24) 127))))))
+              (measure-ascii-nokern text kidx (fx+ pos 8) epk (fx+ acc (fx+ s0 s1))))
+            (let ((b0 (if (fx< pos n) (byte text pos) -1)))
+              (if (and (fx>= b0 fsc) (fx<= b0 fec))
+                (measure-ascii-nokern text kidx (fx+ pos 1) epk (fx+ acc (i32-vec-ref kidx (fxand (fx+ (fx- b0 fsc) goff) 127))))
+                (fxor pos (fxshl acc 17)))))))))
+
+  ;; Call-free 0-spill 8-byte u64 SWAR leaf loop for non-exact `px-size` kernless ASCII (`0` bounds checks, bit-exact `f64`).
+  (def- measure-ascii-f64-nk ((text str) (kidx i32-vec) (pos i64) (epk i64) (sc f64) (pen f64)) -> (values i64 f64)
     (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
            (fec (fxand (fxshr epk 24) 127)) (goff (fxand (fxshr epk 31) 127))
            (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0)))
@@ -948,19 +902,58 @@
         (let* ((gw (u64+ lo (u64* goff 72340172838076673)))
                (l0 (u64->i64 (u64-and gw 4294967295))) (h0 (u64->i64 (u64-shr gw 32)))
                (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0))
-               (s0 (fx+ (fx+ (i32-vec-ref kidx (fxand lw 127))
-                             (i32-vec-ref kidx (fxand (fxshr lw 8) 127)))
-                        (fx+ (i32-vec-ref kidx (fxand (fxshr lw 16) 127))
-                             (i32-vec-ref kidx (fxand (fxshr lw 24) 127)))))
-               (s1 (fx+ (fx+ (i32-vec-ref kidx (fxand hw 127))
-                             (i32-vec-ref kidx (fxand (fxshr hw 8) 127)))
-                        (fx+ (i32-vec-ref kidx (fxand (fxshr hw 16) 127))
-                             (i32-vec-ref kidx (fxand (fxshr hw 24) 127))))))
-          (measure-ascii-nokern text kidx (fx+ pos 8) epk (fx+ acc (fx+ s0 s1))))
+               (p0 (f64+ pen (f64* (f64 (i32-vec-ref kidx (fxand lw 127))) sc)))
+               (p1 (f64+ p0 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr lw 8) 127))) sc)))
+               (p2 (f64+ p1 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr lw 16) 127))) sc)))
+               (p3 (f64+ p2 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr lw 24) 127))) sc)))
+               (p4 (f64+ p3 (f64* (f64 (i32-vec-ref kidx (fxand hw 127))) sc)))
+               (p5 (f64+ p4 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr hw 8) 127))) sc)))
+               (p6 (f64+ p5 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr hw 16) 127))) sc)))
+               (p7 (f64+ p6 (f64* (f64 (i32-vec-ref kidx (fxand (fxshr hw 24) 127))) sc))))
+          (measure-ascii-f64-nk text kidx (fx+ pos 8) epk sc p7))
         (let ((b0 (if (fx< pos n) (byte text pos) -1)))
           (if (and (fx>= b0 fsc) (fx<= b0 fec))
-            (measure-ascii-nokern text kidx (fx+ pos 1) epk (fx+ acc (i32-vec-ref kidx (fxand (fx+ (fx- b0 fsc) goff) 127))))
-            (fxor pos (fxshl acc 17)))))))
+            (measure-ascii-f64-nk text kidx (fx+ pos 1) epk sc
+                                  (f64+ pen (f64* (f64 (i32-vec-ref kidx (fxand (fx+ (fx- b0 fsc) goff) 127))) sc)))
+            (values pos pen))))))
+
+  ;; Call-free 0-spill 8-byte u64 SWAR leaf loop for non-exact `px-size` kerned ASCII (`0` bounds checks, bit-exact `f64`).
+  (def- measure-ascii-f64 ((text str) (kidx i32-vec) (pos i64) (epk i64) (prev i64) (sc f64) (pen f64))
+    -> (values i64 i64 f64)
+    (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
+           (fec (fxand (fxshr epk 24) 127)) (goff (fxand (fxshr epk 31) 127))
+           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0))) (c80 9259542123273814144)
+           (lo (u64- (u64-or w c80) (u64* fsc 72340172838076673))) (hi (u64+ w (u64* (fx- 127 fec) 72340172838076673))))
+      (if (and ok8 (u64= (u64-and (u64-or w (u64-or hi (u64-not lo))) c80) 0))
+        (let* ((gw (u64+ lo (u64* goff 72340172838076673)))
+               (l0 (u64->i64 (u64-and gw 4294967295))) (h0 (u64->i64 (u64-shr gw 32)))
+               (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0)) (p0g (fxand prev 127))
+               (g0 (fxand lw 127)) (g1 (fxand (fxshr lw 8) 127)) (g2 (fxand (fxshr lw 16) 127)) (g3 (fxand (fxshr lw 24) 127))
+               (g4 (fxand hw 127)) (g5 (fxand (fxshr hw 8) 127)) (g6 (fxand (fxshr hw 16) 127)) (g7 (fxand (fxshr hw 24) 127))
+               (a0 (i32-vec-ref kidx (fx+ 16384 g0))) (k0 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl p0g 7) g0) 16383)) a0))
+               (p0 (f64+ (if (fx= k0 0) pen (f64+ pen (f64* (f64 k0) sc))) (f64* (f64 a0) sc)))
+               (a1 (i32-vec-ref kidx (fx+ 16384 g1))) (k1 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g0 7) g1) 16383)) a1))
+               (p1 (f64+ (if (fx= k1 0) p0 (f64+ p0 (f64* (f64 k1) sc))) (f64* (f64 a1) sc)))
+               (a2 (i32-vec-ref kidx (fx+ 16384 g2))) (k2 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g1 7) g2) 16383)) a2))
+               (p2 (f64+ (if (fx= k2 0) p1 (f64+ p1 (f64* (f64 k2) sc))) (f64* (f64 a2) sc)))
+               (a3 (i32-vec-ref kidx (fx+ 16384 g3))) (k3 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g2 7) g3) 16383)) a3))
+               (p3 (f64+ (if (fx= k3 0) p2 (f64+ p2 (f64* (f64 k3) sc))) (f64* (f64 a3) sc)))
+               (a4 (i32-vec-ref kidx (fx+ 16384 g4))) (k4 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g3 7) g4) 16383)) a4))
+               (p4 (f64+ (if (fx= k4 0) p3 (f64+ p3 (f64* (f64 k4) sc))) (f64* (f64 a4) sc)))
+               (a5 (i32-vec-ref kidx (fx+ 16384 g5))) (k5 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g4 7) g5) 16383)) a5))
+               (p5 (f64+ (if (fx= k5 0) p4 (f64+ p4 (f64* (f64 k5) sc))) (f64* (f64 a5) sc)))
+               (a6 (i32-vec-ref kidx (fx+ 16384 g6))) (k6 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g5 7) g6) 16383)) a6))
+               (p6 (f64+ (if (fx= k6 0) p5 (f64+ p5 (f64* (f64 k6) sc))) (f64* (f64 a6) sc)))
+               (a7 (i32-vec-ref kidx (fx+ 16384 g7))) (k7 (fx- (i32-vec-ref kidx (fxand (fxor (fxshl g6 7) g7) 16383)) a7))
+               (p7 (f64+ (if (fx= k7 0) p6 (f64+ p6 (f64* (f64 k7) sc))) (f64* (f64 a7) sc))))
+          (measure-ascii-f64 text kidx (fx+ pos 8) epk g7 sc p7))
+        (let ((b0 (if (fx< pos n) (byte text pos) -1)))
+          (if (and (fx>= b0 fsc) (fx<= b0 fec))
+            (let* ((g (fxand (fx+ (fx- b0 fsc) goff) 127)) (a (i32-vec-ref kidx (fx+ 16384 g)))
+                   (k (fx- (i32-vec-ref kidx (fxand (fxor (fxshl (fxand prev 127) 7) g) 16383)) a)))
+              (measure-ascii-f64 text kidx (fx+ pos 1) epk g sc
+                                 (f64+ (if (fx= k 0) pen (f64+ pen (f64* (f64 k) sc))) (f64* (f64 a) sc))))
+            (values pos prev pen))))))
 
   ;; Compact 6-GPR zero-f64 exact binary-scaled UTF-8 loop: 1-lookup inline ASCII, >=16B SWAR jump, `measure-step-slow` non-ASCII.
   (def- measure-utf8-exact ((font TtfFont) (text str) (pos i64) (prev i64) (acc i64) (epk i64)) -> i64
@@ -999,27 +992,40 @@
           (let* ((cmap-pk (ttffont-cmap-pk font)) (kidx (ttffont-kern-idx font))
                  (fsc (fxand cmap-pk 65535)) (fec0 (fxand (fxshr cmap-pk 16) 65535)) (fec (if (fx< fec0 127) fec0 127))
                  (fd (fx- (fxshr cmap-pk 32) 65536)) (p4 (f64* px-size 4.0))
-                 (exact-ok (and (fx<= n 65536) (fx<= fsc fec) (fx>= (fx+ fsc fd) 0) (fx< (fx+ fec fd) 128)
-                                (f64> p4 0.9) (f64< p4 65537.0) (f64= (f64-floor p4) p4)))
+                 (ascii-ok (and (fx<= n 65536) (fx<= fsc fec) (fx>= (fx+ fsc fd) 0) (fx< (fx+ fec fd) 128)))
+                 (exact-ok (and ascii-ok (f64> p4 0.9) (f64< p4 65537.0) (f64= (f64-floor p4) p4)))
                  (goff (fxand (fx+ fsc fd) 127))
                  (epk (fxor n (fxor (fxshl fsc 17) (fxor (fxshl fec 24) (fxshl goff 31))))))
-            (if (and exact-ok (not (null kidx)))
-              (let* ((res (cond
-                            ((fx= knp 0)
-                             (let ((r0 (measure-ascii-nokern text kidx 0 epk 0)))
-                               (fxor (fxand r0 131071) (fxor (fxshl 128 17) (fxshl (fx+ (fxshr r0 17) 2147483648) 25)))))
-                            ((fx> n 0)
-                             (let ((b0 (byte text 0)))
-                               (if (and (fx>= b0 fsc) (fx<= b0 fec))
-                                 (let ((g0 (fx+ b0 fd)))
-                                   (measure-ascii-int text kidx 1 epk g0 (i32-vec-ref kidx (fx+ 16384 g0))))
-                                 (fxor (fxshl 128 17) (fxshl 2147483648 25)))))
-                            (t (fxor (fxshl 128 17) (fxshl 2147483648 25)))))
-                     (p1 (fxand res 131071)) (acc0 (fx- (fxshr res 25) 2147483648)))
-                (if (fx>= p1 n) (f64* (f64 acc0) sc)
-                  (let ((pg1 (fxand (fxshr res 17) 255)))
-                    (f64* (f64 (measure-utf8-exact font text p1 (if (fx= pg1 128) -1 pg1) acc0
-                                                   (if (fx> knp 0) (fxor epk 274877906944) epk))) sc))))
+            (if (and ascii-ok (not (null kidx)))
+              (cond
+                (exact-ok
+                 (let* ((res (cond
+                               ((fx= knp 0)
+                                (let ((r0 (measure-ascii-nokern text kidx 0 epk 0)))
+                                  (fxor (fxand r0 131071) (fxor (fxshl 128 17) (fxshl (fx+ (fxshr r0 17) 2147483648) 25)))))
+                               ((fx> n 0)
+                                (let ((b0 (byte text 0)))
+                                  (if (and (fx>= b0 fsc) (fx<= b0 fec))
+                                    (let ((g0 (fx+ b0 fd)))
+                                      (measure-ascii-int text kidx 1 epk g0 (i32-vec-ref kidx (fx+ 16384 g0))))
+                                    (fxor (fxshl 128 17) (fxshl 2147483648 25)))))
+                               (t (fxor (fxshl 128 17) (fxshl 2147483648 25)))))
+                        (p1 (fxand res 131071)) (acc0 (fx- (fxshr res 25) 2147483648)))
+                   (if (fx>= p1 n) (f64* (f64 acc0) sc)
+                     (let ((pg1 (fxand (fxshr res 17) 255)))
+                       (f64* (f64 (measure-utf8-exact font text p1 (if (fx= pg1 128) -1 pg1) acc0
+                                                      (if (fx> knp 0) (fxor epk 274877906944) epk))) sc)))))
+                ((fx= knp 0)
+                 (bind ((p1 i64) (pen1 f64)) (measure-ascii-f64-nk text kidx 0 epk sc 0.0)
+                   (if (fx>= p1 n) pen1 (measure-loop-fast font text p1 -1 cmap-pk kidx sc pen1))))
+                ((and (fx> n 0) (let ((b0 (byte text 0))) (and (fx>= b0 fsc) (fx<= b0 fec))))
+                 (let ((g0 (fx+ (byte text 0) fd)))
+                   (bind ((p1 i64) (pg1 i64) (pen1 f64))
+                         (measure-ascii-f64 text kidx 1 epk g0 sc (f64* (f64 (i32-vec-ref kidx (fx+ 16384 g0))) sc))
+                     (if (fx>= p1 n) pen1
+                       (measure-loop-fast font text p1 pg1 (fxor cmap-pk 1125899906842624) kidx sc pen1)))))
+                (t (measure-loop-fast font text 0 -1
+                                      (if (fx> knp 0) (fxor cmap-pk 1125899906842624) cmap-pk) kidx sc 0.0)))
               (measure-loop-fast font text 0 -1
                                  (if (fx> knp 0) (fxor cmap-pk 1125899906842624) cmap-pk) kidx sc 0.0)))
           (measure-loop font text 0 n px-size sc -1 0.0)))))
@@ -1100,7 +1106,7 @@
                                         (if (fx< (i32-vec-ref xy2 0) 0) (res/Err "ttf: invalid simple glyph")
                                           (let* ((aa (and (not (f64= gx 0.0)) (not (f64= y 0.0))))
                                                  (p2 (if aa
-                                                       (emit-contours-aa data ep-base xy2 fl1 (fx+ npts 1) sc (f64- 0.0 sc) gx y 0 nc 0 p)
+                                                       (emit-contours-aa data xy2 fl1 (fxor ep-base (fxshl (fx+ npts 1) 28)) (fxshl nc 16) p sc (f64- 0.0 sc) gx y)
                                                        (emit-contours data ep-base xy2 fl1 (fx+ npts 1) sc 0.0 0.0 (f64- 0.0 sc) gx y 0 nc 0 p)))
                                                  (adv (if (and (not (null kidx)) (fx< gid 128))
                                                         (kidx-adv kidx gid)
@@ -1165,9 +1171,9 @@
   ;; Absolute value of `v`.
   (def- q12-abs ((v i64)) -> i64 (if (fx< v 0) (fx- 0 v) v))
 
-  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth (cold path: out-of-line v-at/v-set! keeps Wasm compact).
+  ;; Copy `src[i..n)` into `dst` for Q12 edge buffer growth (`dst` arg 0 -> `__pwf` NOGC).
   (def- q12-copy! ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) dst (q12-copy! (v-set! dst i (v-at src i)) src (fx+ i 1) n)))
+    (if (fx>= i n) dst (q12-copy! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; Non-acyclic cold fallback clamp for out-of-range Q12 coordinates (`|cur| >= 2^20` or `|v| >= 2^26`).
   (def- q12-coord-1 ((cur i64) (m i64) (off2 i64)) -> i64
@@ -1333,8 +1339,8 @@
   (def- q12-close! ((ed !i64-vec) (cx i64) (cy i64) (sx i64) (sy i64)) -> !i64-vec
     (if (or (not (fx= cx sx)) (not (fx= cy sy))) (q12-push-edge! ed cx cy sx sy) ed))
 
-  ;; Walk pre-transformed Q12 contour points `[i .. end]` emitting edges directly into `ed` (`ed` arg 0 -> `__pwf`;
-  ;; passes packed `oxy` directly to 6-GPR `q12-quad!` without TLS spills or redundant unpacking).
+  ;; Walk pre-transformed Q12 contour points `[i .. end]` emitting edges directly into `ed` (`ed` arg 0 -> `__pwf` NOGC;
+  ;; keeps `cx`/`cy` unpacked in registers and passes packed `oxy` directly to 6-GPR `q12-quad!`).
   (def- q12-contour-pts! ((ed !i64-vec) (xy &i32-vec) (yend i64) (i i64)
                           (sxy i64) (cx i64) (cy i64) (oxy i64)) -> !i64-vec
     (if (fx> i (fxshr yend 20))
@@ -1352,36 +1358,37 @@
              (q12-contour-pts! ed1 xy yend (fx+ i 1) sxy mx my (fxor (fxshl (fx+ px 67108864) 28) (fx+ py 67108864)))))
           (t (q12-contour-pts! ed xy yend (fx+ i 1) sxy cx cy (fxor (fxshl (fx+ px 67108864) 28) (fx+ py 67108864))))))))
 
-  ;; Emit all contours `c .. nc-1` reading endPtsOfContours directly from `data[ep-base..)` (`ed` arg 0 -> `__pwf`).
-  (def- q12-contours-raw! ((ed !i64-vec) (data str) (ep-base i64) (xy &i32-vec) (yoff i64)
-                           (c i64) (nc i64) (c0 i64)) -> !i64-vec
-    (if (fx>= c nc) ed
-      (let* ((c1 (bytes-u16be-at data (fx+ ep-base (fxshl c 1))))
-             ((ed1 !i64-vec)
-              (if (fx< c1 c0) ed
-                (let* ((y0 (i32-vec-ref xy (fx+ yoff c0))) (xv0 (i32-vec-ref xy (fx+ 1 c0)))
-                       (x0 (fxshr xv0 1)) (on0 (not (fx= (fxand xv0 1) 0)))
-                       (xv1 (if on0 0 (i32-vec-ref xy (fx+ 1 c1))))
-                       (on1 (and (not on0) (not (fx= (fxand xv1 1) 0))))
-                       (y1 (if on0 0 (i32-vec-ref xy (fx+ yoff c1)))) (x1 (if on0 0 (fxshr xv1 1)))
-                       (sx (cond (on0 x0) (on1 x1) (t (fxshr (fx+ x0 x1) 1))))
-                       (sy (cond (on0 y0) (on1 y1) (t (fxshr (fx+ y0 y1) 1))))
-                       (i1 (if on1 (fx- c1 1) c1))
-                       (sxy (fxor (fxshl (fx+ sx 67108864) 28) (fx+ sy 67108864))))
-                  (q12-contour-pts! ed xy (fxor yoff (fxshl i1 20)) (if on0 (fx+ c0 1) c0) sxy sx sy -1)))))
-        (q12-contours-raw! ed1 data ep-base xy yoff (fx+ c 1) nc (fx+ c1 1)))))
+  ;; Emit all contours `c .. nc-1` reading endPtsOfContours directly from `data[ep-base..)` (6 GPRs: 0 TLS spills, `__pwf` NOGC).
+  (def- q12-contours-raw! ((ed !i64-vec) (data str) (xy &i32-vec) (epy i64) (cnc i64) (c0 i64)) -> !i64-vec
+    (let ((c (fxand cnc 65535)) (nc (fxshr cnc 16)))
+      (if (fx>= c nc) ed
+        (let* ((ep-base (fxand epy 268435455)) (yoff (fxshr epy 28))
+               (c1 (bytes-u16be-at data (fx+ ep-base (fxshl c 1))))
+               ((ed1 !i64-vec)
+                (if (fx< c1 c0) ed
+                  (let* ((y0 (i32-vec-ref xy (fx+ yoff c0))) (xv0 (i32-vec-ref xy (fx+ 1 c0)))
+                         (x0 (fxshr xv0 1)) (on0 (not (fx= (fxand xv0 1) 0)))
+                         (xv1 (if on0 0 (i32-vec-ref xy (fx+ 1 c1))))
+                         (on1 (and (not on0) (not (fx= (fxand xv1 1) 0))))
+                         (y1 (if on0 0 (i32-vec-ref xy (fx+ yoff c1)))) (x1 (if on0 0 (fxshr xv1 1)))
+                         (sx (cond (on0 x0) (on1 x1) (t (fxshr (fx+ x0 x1) 1))))
+                         (sy (cond (on0 y0) (on1 y1) (t (fxshr (fx+ y0 y1) 1))))
+                         (i1 (if on1 (fx- c1 1) c1))
+                         (sxy (fxor (fxshl (fx+ sx 67108864) 28) (fx+ sy 67108864))))
+                    (q12-contour-pts! ed xy (fxor yoff (fxshl i1 20)) (if on0 (fx+ c0 1) c0) sxy sx sy -1)))))
+          (q12-contours-raw! ed1 data xy epy (fx+ cnc 1) (fx+ c1 1))))))
 
   ;; Runs NOGC `__pwf` `q12-contours-raw!`, doubling `ed` (up to 65541) and retrying cleanly only on rare overflow (`ed[0] < 0`).
   (def- q12-run-contours! ((ed !i64-vec) (data str) (ep-base i64) (xy &i32-vec) (yoff i64) (nc i64)) -> !i64-vec
     (let* ((saved (i64-vec-ref ed 0))
-           ((ed1 !i64-vec) (q12-contours-raw! ed data ep-base xy yoff 0 nc 0)))
+           ((ed1 !i64-vec) (q12-contours-raw! ed data xy (fxor ep-base (fxshl yoff 28)) (fxshl nc 16) 0)))
       (if (fx>= (i64-vec-ref ed1 0) 0)
         ed1
         (let* ((nc0 (fxshl (i64-vec-len ed1) 1))
                (ncap (if (fx> nc0 65541) 65541 nc0))
                ((ed2 !i64-vec) (i64-vec-make ncap 0))
                ((ed3 !i64-vec) (if (fx> saved 5) (q12-copy! ed2 ed1 0 saved) ed2)))
-          (q12-run-contours! (v-set! ed3 0 saved) data ep-base xy yoff nc)))))
+          (q12-run-contours! (i64-vec-set ed3 0 saved) data ep-base xy yoff nc)))))
 
   ;; Shared simple-glyph Q12 point decoder: validates endPts, decodes flags + coords into `xy` with `xy[0] = npts` (`< 0` on error).
   (def- q12-decode-xy! ((font TtfFont) (goff i64) (gend i64) (nc i64)
