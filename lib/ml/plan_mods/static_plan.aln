@@ -2,7 +2,6 @@
 
 (module ml.static_plan
   (import str :as s)
-  (import common_util :as _cu)
   (import ml.autograd :as ag)
   (import ml.exec_rt :as xrt)
   (import ml.infer_model :as mdl)
@@ -18,7 +17,8 @@
           capture-train-step-plan! run-train-step-plan! free-train-step-plan!
           DecodePlan decodeplan-p decodeplan-id
           capture-decode-plan! run-decode-plan! run-decode-greedy! read-decode-token! free-decode-plan!
-          attach-decode-plan! decode-plan-eligible-p exec-decode-step!)
+          attach-decode-plan! decode-plan-eligible-p exec-decode-step!
+          build-decode-meta exec-plan-decode-greedy-rpc!)
 
   ;; Holds the bound session, compiled program and symbolic parameter layout (no weights owned).
   (struct TrainStepPlan (sess rt/RtSession) (program xrt/RtPlan) (keys (list str))
@@ -424,6 +424,34 @@
       (let ((v (string-to-number (car ws))))
         (if (and (fixnump v) (fx>= v 0)) (parse-ids (cdr ws) (cons v acc)) nil))))
 
+  ;; Appends space-prefixed decimal i64 values directly into affine !strbuf.
+  (def- sb-push-sp-ints! ((sb !strbuf) (xs (list i64))) -> !strbuf
+    (if (null xs) sb (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! sb 32) (car xs)) (cdr xs))))
+
+  ;; Executes PLAN_DECODE_GREEDY with direct !strbuf wire formatting for a raw plan-id, metadata handle,
+  ;; and KV pool lists, returning (ok . (status . tokens)) or (err . msg).
+  (def exec-plan-decode-greedy-rpc! ((sess rt/RtSession) (plan-id i64) (metadata-h i64)
+                                     (ks (list i64)) (vs (list i64)) (n i64) (block-size i64)
+                                     (stop-ids (list i64))) -> (pair sym any) (!io !net !try)
+    (let* ((kv (kv-bindings ks vs nil))
+           (nkv (length kv)) (nst (length stop-ids))
+           ((s0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new (fx+ 80 (fx* 12 (fx+ nkv nst))))
+                                                             "PLAN_DECODE_GREEDY ") plan-id))
+           ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! s0 32) n) 32)
+                                           block-size))
+           ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! s1 32) metadata-h)
+                                                              32) nkv))
+           ((s3 !strbuf) (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! (sb-push-sp-ints! s2 kv) 32) nst)
+                                           stop-ids))
+           (r (rt/rt-rpc sess (strbuf-to-str s3))))
+      (if (eq (car r) 'err) r
+        (let* ((ws (s/split-ws (cdr r)))
+               (status (if (null ws) nil (string-to-number (car ws))))
+               (ids (if (fx< (length ws) 2) nil (parse-ids (cdr (cdr ws)) nil))))
+          (if (or (not (fixnump status)) (null ws) (fx< (length ws) 2) (and (null ids) (fx> (length ws) 2)))
+            (cons 'err (cat "malformed PLAN_DECODE_GREEDY reply: " (cdr r)))
+            (cons 'ok (cons status (if (null ids) nil ids))))))))
+
   ;; Greedily decodes up to n tokens inside the daemon (PLAN_DECODE_GREEDY) with no client round trip between
   ;; steps. metadata-h holds the first step's [token, pos, page, offset, block-table...] and is advanced in
   ;; place. Returns (ok . (status . tokens)): status 0 = n tokens, 1 = a stop id ended the run, 2 = the next
@@ -433,19 +461,8 @@
     (if (or (fx< metadata-h 1) (fx< n 1) (not (fx= (length ks) (decodeplan-layers plan)))
             (not (fx= (length vs) (decodeplan-layers plan))))
       (cons 'err "invalid static greedy decode bindings")
-      (let* ((kv (kv-bindings ks vs nil))
-             (line (string-join (append (list "PLAN_DECODE_GREEDY" (str (decodeplan-id plan)) (str n) (str block-size)
-                                              (str metadata-h) (str (length kv)))
-                                        (append (_cu/join-ints-loop kv nil) (cons (str (length stop-ids)) (_cu/join-ints-loop stop-ids nil))))
-                                " "))
-             (r (rt/rt-rpc (decodeplan-sess plan) line)))
-        (if (eq (car r) 'err) r
-          (let* ((ws (s/split-ws (cdr r)))
-                 (status (if (null ws) nil (string-to-number (car ws))))
-                 (ids (if (fx< (length ws) 2) nil (parse-ids (cdr (cdr ws)) nil))))
-            (if (or (not (fixnump status)) (null ws) (fx< (length ws) 2) (and (null ids) (fx> (length ws) 2)))
-              (cons 'err (cat "malformed PLAN_DECODE_GREEDY reply: " (cdr r)))
-              (cons 'ok (cons status (if (null ids) nil ids)))))))))
+      (exec-plan-decode-greedy-rpc! (decodeplan-sess plan) (decodeplan-id plan) metadata-h ks vs n block-size
+                                    stop-ids)))
 
   ;; Converts a fallback logits download to the neutral eager sampler's input.
   (def- logits-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
@@ -523,7 +540,7 @@
         (fill-bt-meta v2 rest (fx+ dst 1) end))))
 
   ;; Builds the packed i32 metadata vector [tok, pos, phys, off, bt[0..width-1]].
-  (def- build-decode-meta ((tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)) (width i64)) -> i32-vec
+  (def build-decode-meta ((tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)) (width i64)) -> i32-vec
     (let* (((v0 !i32-vec) (i32-vec-make (fx+ 4 width) -1))
            ((v1 !i32-vec) (put v0 0 tok))
            ((v2 !i32-vec) (put v1 1 pos))
