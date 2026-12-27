@@ -202,6 +202,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - PNG thumbnails and `media-probe` now honour an orientation tag (`eXIf`) stored after the image data, as
   the full decode does. The search skips other chunks by length and type, inside the existing limits.
+- AArch64 `alien-ir-verify` now passes `lib/acr_quic_pqc.aln`, `lib/image.aln`, and `lib/num/rational.aln` at `-O1`
+  and `-O2`. The evidence producer keeps each merged multi-value epilogue's own clear instruction and never anchors a
+  value to a reserved heap register. The verifier keeps names both select arms share when it renames, extends, or drops
+  a name, lets only the identity-class root's checked reload name a bare tag-0 frame word, ignores only constant
+  anchors that fused onto a neighbour's select, and carries a tag-test fact across an exact `and -8`. No verifier
+  invariant changed. A wrong-polarity select, a stale entry root or a copy anchor offered as a root, and a heap select
+  arm renamed as a raw parameter all still fail.
 - **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
   RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
   every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees

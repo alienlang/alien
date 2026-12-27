@@ -1723,7 +1723,7 @@
     ((and (eq (car term) 'ret) (pairp rev-pref) (equal (car rev-pref) '(str-x 31 28 224))
           (pairp (cdr rev-pref)) (eq (car (cadr rev-pref)) 'adr-ldr-x) (equal (nth 1 (cadr rev-pref)) 0)
           (xa-be-a64-peep-epi-const-lbl-p (nth 2 (cadr rev-pref))))
-     (list 2 nil (list term (cadr rev-pref) '(str-x 31 28 224))))
+     (list 2 nil (list term (cadr rev-pref) (car rev-pref))))
     ((and (eq (car term) 'ret) (pairp rev-pref) (eq (car (car rev-pref)) 'adr-ldr-x)
           (equal (nth 1 (car rev-pref)) 0) (xa-be-a64-peep-epi-const-lbl-p (nth 2 (car rev-pref))))
      (list 1 nil (list term (car rev-pref))))
@@ -1777,6 +1777,9 @@
                  (put plan-m key (list 'dual l0 l1)))))))))))
 
 ;; Rewrite duplicate framed/MV return & tail-call epilogues and `rt_val_t` return tails using pre-assigned `plan-m`.
+;; The merged copy keeps this block's own MV-clear instruction object (`clr-ins`): a quoted clear would be the
+;; constant-pooled object the tail stubs already hold, so the dump evidence owner match (by object identity)
+;; would jump to those stubs and misown every instruction this pass creates after the merge label.
 (def- xa-be-a64-peep-epi-rw (xs plan-m (emitted-m !map) acc chg has-mv)
   (if (null xs)
     (cons chg (reverse acc))
@@ -1791,6 +1794,7 @@
                    (key (nth 2 mt))
                    (seq (cdr key))
                    (base-core (xa-obj-bss-drop acc n))
+                   (clr-ins (if has-clr (car base-core) nil))
                    (base-clr (if has-clr (cdr base-core) base-core))
                    (pk (nth 0 plan))
                    (l0 (nth 1 plan))
@@ -1799,7 +1803,7 @@
                 ((eq pk 'clr-only)
                  (if done
                    (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-clr) t has-mv)
-                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons '(str-x 31 28 224) (xa-cl2 'lbl l0 base-clr))))))
+                   (let ((acc1 (cons ins (xa-rev-prepend seq (cons clr-ins (xa-cl2 'lbl l0 base-clr))))))
                      (xa-be-a64-peep-epi-rw (cdr xs) plan-m (put emitted-m key t) acc1 t has-mv))))
                 ((eq pk 'core-only)
                  (if done
@@ -1818,7 +1822,7 @@
                       (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l1 base-core) t has-mv))
                      (done (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (xa-cl2 'b l0 base-clr) t has-mv))
                      (t
-                      (let ((acc1 (cons ins (xa-rev-prepend seq (xa-cl2 'lbl l1 (cons '(str-x 31 28 224) (xa-cl2 'lbl l0 base-clr)))))))
+                      (let ((acc1 (cons ins (xa-rev-prepend seq (xa-cl2 'lbl l1 (cons clr-ins (xa-cl2 'lbl l0 base-clr)))))))
                         (xa-be-a64-peep-epi-rw (cdr xs) plan-m (put emitted-m key t) acc1 t has-mv))))))))))
         (xa-be-a64-peep-epi-rw (cdr xs) plan-m emitted-m (cons ins acc) chg has-mv)))))
 

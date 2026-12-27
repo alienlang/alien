@@ -461,6 +461,10 @@
                       "lib/num/dsp_spectral.aln"
                       "lib/os/net_radio_mods/net_wpan.aln"
                       "lib/asn1.aln"
+                      ;; Merged MV epilogue ownership, shared select arms, reload naming, and scheduled constant anchors.
+                      "lib/acr_quic_pqc.aln"
+                      ;; A tag test split by an in-place exact and -8 before its compare and select.
+                      "lib/image.aln"
                       ;; jc-vm-capped: `tst-bm depth` split from its `bcond` by a rematerialized constant.
                       "lib/jtools/json_par.aln"))
          ;; os.vfs/child-names: caller proves `dir` a string on a register copied to rbx before the tag test.

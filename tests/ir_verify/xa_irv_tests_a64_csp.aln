@@ -1546,19 +1546,206 @@
         '(use) '(calls (12 (air 0 2 main) 1)))
       fname (xav-csp-t2 (val i64) (val) legacy))))
 
+;; Build an A-CSP dump for a tag test split by an in-place exact `and -8`: the `"eq"` select keeps the guarded word
+;; only when it was already a fixnum (positive), while `"ne"` keeps it exactly when it was not (negative).
+(def- xav-a64-csp-tag0-and8-dump ((fname str) (bad-p bool)) -> list
+  (xav-csp-v2-dump "a64-tag0-and8"
+    ((list 'func (string-to-symbol fname) '((a val) (x val)) '-> '(val) '(attrs)
+       '(block entry ((a val) (x val))
+         (= (b i64) (l.val.bits x)) (= (t1 i64) (l.and b (i 7))) (= (m i64) (l.and b (i -8)))
+         (= (r val) (call.rt (sym rt_b_cons) a a)) (ret r))))
+    (xav-csp-ev-fn fname 2 32 t
+      (xav-csp-mk-fn fname
+        (list 'gc2 '(and-bm 2 1 0 2) '(and-bm 1 1 61 60) '(cmp-i 2 0)
+          (list 'csel 1 1 31 (if bad-p "ne" "eq")) '(stur-x 1 29 -24) '(mov-rr 1 0) '(bl "rt_b_cons")))
+      nil
+      (list 'csp-v1 2 7
+        (list 'imap (list 'fn fname) '(0 0 main 8 8) '(0 1 main 8 9) '(0 2 main 9 13) '(0 3 main 13 15) '(0 4 main 15 19))
+        '(def ("a" ((main -2 0)) "x0") ("x" ((main -2 0)) "x1") ("t1" ((main 8 0)) "x2")
+              ("m" ((main 9 0)) "x1") ("r" ((main 14 0)) "x0"))
+        '(use) '(calls (14 (air 0 3 main) 1)))
+      fname (xav-csp-t2 (val val) (val) legacy))))
+
 ;; Positive A-CSP fixtures for `l.select`/`l.shl` tag0 propagation and `f0` preservation on loop-phi edge renames.
 (def- xav-a64-csp-pos-tag0-cases () -> list
   (list
     (list "a64-csp-pos-tag0-lselect-phi" nil (xav-a64-csp-tag0-sel-dump "xfn_t0sel_p" nil))
-    (list "a64-csp-pos-tag0-lshl-masked" nil (xav-a64-csp-tag0-shl-dump "xfn_t0shl_p" nil))))
+    (list "a64-csp-pos-tag0-lshl-masked" nil (xav-a64-csp-tag0-shl-dump "xfn_t0shl_p" nil))
+    (list "a64-csp-pos-tag0-and8-guard" nil (xav-a64-csp-tag0-and8-dump "xfn_t0a8_p" nil))))
 
-;; Negative A-CSP fixtures proving unproven `l.select` heap-val arms and unmasked `l.shl` raw i64s are still rejected.
+;; Direct A-CSP token pins for the two shapes a dump fixture cannot isolate cleanly, each carried through the
+;; safepoint checks it must trip. A reload anchor may upgrade only a bare `tag0` word to `(f0 . _)`: `gcok`, `(e . 19)`,
+;; `(k . 5)`, a nil-scrubbed `(k . 7)` and every other unnamed word keep their token, as does a slot an earlier anchor
+;; rewrote after the copy. A `csel` rename or kill must also reach both arms, whether the name was shared or sat in
+;; one arm alone, because a shared name is exactly what the root and availability checks read.
+(def- xav-a64-csp-tok-unit-err () -> (? str)
+  (let* ((vt (map "a" "val" "b" "val" "m" "i64" "p" "val" "x" "val" "y" "val" "z" "i64"))
+         (gcs (map "a" t "b" t "p" t "x" t "y" t))
+         (st-of (lambda ((off i64) tok) -> vec (put (xav-a64-csp-st-entry) 64 (put (map) off tok))))
+         (reloaded (lambda ((off i64) tok tk) -> any
+                     (let ((st (funcall st-of off tok)))
+                       (get (at (xav-a64-csp-name-reload-src (put st 2 tk) st (list 'ldur-x 2 29 off) 2 tk tok t) 64) off))))
+         (same (lambda ((off i64) tok tk) -> bool (equal (funcall reloaded off tok tk) tok)))
+         (refused (and (funcall same -32 'gcok '(v . "z")) (funcall same -32 '(e . 19) '(v . "z"))
+                       (funcall same -32 '(k . 5) '(v . "y")) (funcall same -24 '(k . 7) '(v . "y"))
+                       (funcall same -32 'fxk '(v . "z")) (funcall same -32 'ni '(v . "z"))
+                       (funcall same -32 '(ni . 3) '(v . "z")) (funcall same -32 '(e . 0) '(v . "y"))
+                       (funcall same -32 '(k . 8) '(f0 . "m")) (funcall same -32 'tag0 '(v . "z"))
+                       (funcall same -32 'tag0 '(w . "y")) (funcall same -32 'unk '(f0 . "m"))
+                       (funcall same -32 'stale '(f0 . "m")) (funcall same -32 'dp '(f0 . "m"))))
+         (staled (lambda ((off i64) tok) -> any (get (at (xav-a64-csp-stale (funcall st-of off tok) vt 2 (map)) 64) off)))
+         (over (let ((st (funcall st-of -32 'tag0)))
+                 (get (at (xav-a64-csp-name-reload-src (put (funcall st-of -32 'gcok) 2 '(f0 . "m")) st '(ldur-x 2 29 -32) 2 '(f0 . "m") 'tag0 t) 64) -32)))
+         (shared '(csel (v "a" "p") (w "b" "p")))
+         (one-arm '(csel (v "a" "p") (w . "b")))
+         (tos (map "p" t))
+         (ren-shared (xav-a64-csp-ren-tok shared (map) (map) tos gcs))
+         (ren-one (xav-a64-csp-ren-tok one-arm (map) (map) tos gcs))
+         (ren-add (xav-a64-csp-ren-tok '(csel (v . "x") (w "x" "y")) (map "x" (list "p")) (map) (map) gcs))
+         (rooted (put (funcall st-of -24 ren-shared) 23 '(v . "p")))
+         (killed (xav-a64-csp-kill (put (funcall st-of -32 one-arm) 23 shared) "p" gcs))
+         (bare '(csel (v . "a") (w . "b"))))
+    (cond
+      ((not refused) "A64 csp unit: a reload anchor renamed a word that was not bare tag0 under an f0 anchor")
+      ((not (equal (funcall reloaded -32 'tag0 '(f0 . "m")) '(f0 . "m")))
+       "A64 csp unit: a bare tag0 reload word did not take its f0 anchor")
+      ((not (and (eq (funcall staled -32 (funcall reloaded -32 'gcok '(v . "z"))) 'stale)
+                 (eq (funcall staled -32 (funcall reloaded -32 '(e . 19) '(v . "z"))) 'stale)
+                 (eq over 'gcok) (eq (funcall staled -32 over) 'stale)))
+       "A64 csp unit: a reload anchor hid a heap pointer from the safepoint stale pass")
+      ((not (and (equal (xav-a64-csp-gc-word-bad (funcall reloaded -32 '(k . 5) '(v . "y")) vt (map)) "the raw constant 5")
+                 (not (xav-a64-csp-tok-has-p (funcall reloaded -24 '(k . 7) '(v . "y")) "y"))))
+       "A64 csp unit: a reload anchor forged a val root from a constant or a nil-scrubbed GC slot")
+      ((not (and (equal ren-shared bare) (equal ren-one bare)
+                 (not (xav-a64-csp-tok-has-p ren-shared "p")) (null (xav-a64-csp-held-tok-names ren-shared))
+                 (xav-a64-csp-tok-has-p ren-add "p")))
+       "A64 csp unit: an edge rename left a redefined parameter in a csel arm")
+      ((not (stringp (xav-a64-csp-r1-err rooted 11 '(("p" . "val")) 2 (map) gcs (map))))
+       "A64 csp unit: the previous iteration's csel parameter rooted the new one at a safepoint")
+      ((not (and (equal (at killed 23) bare) (equal (get (at killed 64) -32) bare)
+                 (equal (xav-a64-csp-kill-tok '(csel (v . "p") (w . "b")) "p" gcs) '(csel gcok (w . "b")))
+                 (xav-a64-csp-stale-tok-p (xav-a64-csp-kill-tok '(csel (v . "p") (w . "b")) "p" gcs) vt (map))
+                 (equal (xav-a64-csp-kill-tok '(csel (f0 . "p") (w . "b")) "p" gcs) '(csel tag0 (w . "b")))
+                 (eq (xav-a64-csp-kill-tok shared "z" gcs) shared)))
+       "A64 csp unit: a def-anchor kill left the redefined name in a csel arm or lost its pointer fact")
+      ((not (let ((st (funcall st-of -24 'tag0)))
+              (eq (get (at (xav-a64-csp-name-reload-src (put st 2 '(f0 . "y")) st '(ldur-x 2 29 -24) 2 '(f0 . "y") 'tag0 nil) 64) -24)
+                  'tag0)))
+       "A64 csp unit: a copy reload anchor named an unrelated bare tag0 GC slot")
+      ((not (and (equal (xav-a64-csp-tok-add '(csel (v . "y") (f0 . "y")) "z" gcs) '(csel (v "y" "z") (f0 "y" "z")))
+                 (xav-a64-csp-stale-tok-p (xav-a64-csp-tok-add '(csel (v . "y") (f0 . "y")) "z" gcs) vt (map))
+                 (equal (xav-a64-csp-tok-add '(csel gcok (f0 . "y")) "z" gcs) '(csel gcok (f0 "y" "z")))
+                 (xav-a64-csp-stale-tok-p (xav-a64-csp-tok-add '(csel gcok (f0 . "y")) "z" gcs) vt (map))))
+       "A64 csp unit: adding a raw i64 parameter to a csel erased a heap arm")
+      (t nil))))
+
+;; Build an A-CSP dump whose `z` anchor reloads the entry root `(e . 20)` from a raw slot, then reads that slot again
+;; after a cold call. Naming the slot after the raw `z` would keep the dangling pointer usable across the safepoint.
+(def- xav-a64-csp-reload-root-dump ((fname str)) -> list
+  (xav-csp-v2-dump "a64-reload-root"
+    ((list 'func (string-to-symbol fname) '((a val) (n i64)) '-> '(val) '(attrs)
+       '(block entry ((a val) (n i64))
+         (= (z i64) (l.and n (i 5))) (= (r val) (call.rt (sym rt_b_cons) a a)) (ret r))))
+    (xav-csp-ev-fn fname 2 48 t
+      (xav-csp-mk-fn fname
+        '(gc2-48 (stur-x 20 29 -32) (ldur-x 2 29 -32) (mov-rr 1 0) (bl "rt_b_cons")
+          (ldur-x 3 29 -32) (and-bm 3 3 0 0)))
+      nil
+      (list 'csp-v1 2 7
+        (list 'imap (list 'fn fname) '(0 0 main 8 10) '(0 1 main 10 12) '(0 2 main 12 18))
+        '(def ("a" ((main -2 0)) "x0") ("n" ((main -2 0)) "x1") ("z" ((main 9 0)) "x2")
+              ("r" ((main 11 0)) "x0"))
+        '(use) '(calls (11 (air 0 1 main) 1)))
+      fname (xav-csp-t2 (val i64) (val) legacy))))
+
+;; Build an A-CSP dump whose `val` anchor `y` reloads a nil-scrubbed counted GC slot and then relies on that slot to
+;; root `y` across a cold call. The slot holds nil throughout, so the anchor may not turn it into a root for `y`.
+(def- xav-a64-csp-reload-nil-dump ((fname str)) -> list
+  (xav-csp-v2-dump "a64-reload-nil"
+    ((list 'func (string-to-symbol fname) '((a val) (n i64)) '-> '(val) '(attrs)
+       '(block entry ((a val) (n i64))
+         (= (y val) (l.load (type val) a (i 8))) (= (r val) (call.rt (sym rt_b_cons) a a))
+         (= (r2 val) (call.rt (sym rt_b_cons) y y)) (ret r2))))
+    (xav-csp-ev-fn fname 2 48 t
+      (xav-csp-mk-fn fname
+        '(gc2-48 (ldur-x 2 29 -24) (mov-rr 1 0) (bl "rt_b_cons")
+          (ldur-x 0 29 -24) (mov-rr 1 0) (bl "rt_b_cons")))
+      nil
+      (list 'csp-v1 2 7
+        (list 'imap (list 'fn fname) '(0 0 main 8 9) '(0 1 main 9 11) '(0 2 main 11 14) '(0 3 main 14 18))
+        '(def ("a" ((main -2 0)) "x0") ("n" ((main -2 0)) "x1") ("y" ((main 8 0)) "x2")
+              ("r" ((main 10 0)) "x0") ("r2" ((main 13 0)) "x0"))
+        '(use) '(calls (10 (air 0 1 main) 1) (13 (air 0 2 main) 1)))
+      fname (xav-csp-t2 (val i64) (val) legacy))))
+
+;; Build an A-CSP dump whose `l.val.bits` copy anchor `b` of the unrooted heap `val` `y` reloads an unrelated bare
+;; `tag0` counted GC slot while `y` itself stays only in caller-saved `x2`, and then relies on that slot across a
+;; cold call. Only the root's own
+;; anchor may name its spilled word, so the copy may not forge an `(f0 . "y")` root in a slot that never held `y`.
+(def- xav-a64-csp-reload-copy-dump ((fname str)) -> list
+  (xav-csp-v2-dump "a64-reload-copy"
+    ((list 'func (string-to-symbol fname) '((a val) (n i64)) '-> '(val) '(attrs)
+       '(block entry ((a val) (n i64))
+         (= (y val) (l.load (type val) a (i 8))) (= (b i64) (l.val.bits y))
+         (= (r val) (call.rt (sym rt_b_cons) a a)) (= (r2 val) (call.rt (sym rt_b_cons) y y)) (ret r2))))
+    (xav-csp-ev-fn fname 2 48 t
+      (xav-csp-mk-fn fname
+        '(gc2-48 (ldur-x 2 0 8) (and-bm 3 1 61 60) (stur-x 3 29 -24) (ldur-x 3 29 -24) (movz 3 0 0)
+          (mov-rr 1 0) (bl "rt_b_cons") (ldur-x 0 29 -24) (mov-rr 1 0) (bl "rt_b_cons")))
+      nil
+      (list 'csp-v1 2 7
+        (list 'imap (list 'fn fname) '(0 0 main 8 9) '(0 1 main 9 13) '(0 2 main 13 15)
+              '(0 3 main 15 18) '(0 4 main 18 22))
+        '(def ("a" ((main -2 0)) "x0") ("n" ((main -2 0)) "x1") ("y" ((main 8 0)) "x2")
+              ("b" ((main 11 0)) "x3") ("r" ((main 14 0)) "x0") ("r2" ((main 17 0)) "x0"))
+        '(use) '(calls (14 (air 0 2 main) 1) (17 (air 0 3 main) 1)))
+      fname (xav-csp-t2 (val i64) (val) legacy))))
+
+;; Build an A-CSP dump whose edge passes the `l.val.bits` copy `b` of heap `val` `y` into the raw `i64` parameter `p`
+;; in `x23`, where both arms of a `csel` name `y` (the root copy in `x19` and the `f0` copy anchor). Adding `p` must
+;; keep `y` in both arms, so the cold call stales `x23` and reading it for `z` is a dangling pointer use.
+(def- xav-a64-csp-csel-raw-param-dump ((fname str)) -> list
+  (xav-csp-v2-dump "a64-csel-raw-param"
+    ((list 'func (string-to-symbol fname) '((a val) (n i64)) '-> '(val) '(attrs)
+       '(block entry ((a val) (n i64))
+         (= (y val) (l.load (type val) a (i 8))) (= (b i64) (l.val.bits y)) (jump mrg b))
+       '(block mrg ((p i64))
+         (= (r val) (call.rt (sym rt_b_cons) a a)) (= (z i64) (l.and p (i 7))) (ret y))))
+    (xav-csp-ev-fn fname 2 48 t
+      (xav-csp-mk-fn fname
+        '(raw (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48) (movz 16 2 0) (stp-off 19 16 29 -2)
+          (movz 16 7 0) (stur-x 16 29 -24) (stur-x 23 29 -40) (ldur-x 19 0 8) (and-bm 3 1 61 60)
+          (stur-x 3 29 -24) (ldur-x 2 29 -24) (cmp-i 1 0) (csel 23 19 2 "eq") (b ".Lmrg")
+          (lbl ".Lmrg") (mov-rr 1 0) (bl "rt_b_cons") (and-bm 3 23 0 2) (mov-rr 0 19)
+          (ldur-x 19 29 -16) (ldur-x 23 29 -40) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      nil
+      (list 'csp-v1 2 7
+        (list 'imap (list 'fn fname) '(0 0 main 9 10) '(0 1 main 10 15) '(0 2 main 15 16)
+              '(1 0 main 16 19) '(1 1 main 19 20) '(1 2 main 20 26))
+        '(def ("a" ((main -2 0)) "x0") ("n" ((main -2 0)) "x1") ("p" ((main -2 0)) "x23")
+              ("y" ((main 9 0)) "x19") ("b" ((main 12 0)) "x2") ("r" ((main 18 0)) "x0")
+              ("z" ((main 19 0)) "x3"))
+        '(use) '(calls (18 (air 1 0 main) 1)))
+      fname (xav-csp-t2 (val i64) (val) legacy))))
+
+;; Negative A-CSP fixtures proving unproven `l.select` heap-val arms, unmasked `l.shl` raw i64s and reload anchors
+;; that would hide staleness or forge a root are all still rejected.
 (def- xav-a64-csp-neg-tag0-cases () -> list
   (list
     (list "a64-csp-neg-tag0-lselect-heap-arm" nil (xav-a64-csp-tag0-sel-dump "xfn_t0sel_n" t)
       "val mr live across a cold safepoint is in no root register or GC slot")
     (list "a64-csp-neg-tag0-lshl-raw-gcslot" nil (xav-a64-csp-tag0-shl-dump "xfn_t0shl_n" t)
-      "stores the raw i64 value s into a GC slot")))
+      "stores the raw i64 value s into a GC slot")
+    (list "a64-csp-neg-tag0-and8-wrong-polarity" nil (xav-a64-csp-tag0-and8-dump "xfn_t0a8_n" t)
+      "stores the raw i64 value m into a GC slot")
+    (list "a64-csp-neg-reload-entry-root-raw" nil (xav-a64-csp-reload-root-dump "xfn_rldroot_n")
+      "read after a safepoint left it stale")
+    (list "a64-csp-neg-reload-nil-gc-slot" nil (xav-a64-csp-reload-nil-dump "xfn_rldnil_n")
+      "val y live across a cold safepoint is in no root register or GC slot")
+    (list "a64-csp-neg-reload-val-bits-copy-tag0" nil (xav-a64-csp-reload-copy-dump "xfn_rldcopy_n")
+      "val y live across a cold safepoint is in no root register or GC slot")
+    (list "a64-csp-neg-csel-raw-i64-param" nil (xav-a64-csp-csel-raw-param-dump "xfn_cselraw_n")
+      "x23 read after a safepoint left it stale")))
 
 ;; Positive A-CSP/GC fixture for legitimate 64-bit `hw = 3` tagged fixnum constants (`movz`/`movk`) in GC slots and roots.
 (def- xav-a64-csp-pos-movw-cases () -> list
@@ -2342,7 +2529,7 @@
 ;; Run the real-dump csp fixtures (xav-a64-csp-real-cases), `xb-step`/`gpr-write-mask` unit
 ;; pins, and compiler-vs-verifier 1:1 parity suite under Tier A with `--strict-binding`.
 (def- xav-a64-csp-run-real ((comp str) (td str) (rt-a list)) -> any (!fs !exec !try)
-  (let ((ue (xav-a64-csp-xb-unit-err)))
+  (let ((ue (or (xav-a64-csp-xb-unit-err) (xav-a64-csp-tok-unit-err))))
     (if (not (null ue))
       ue
       (let ((pc (xav-a64-csp-parity-loop comp (xav-a64-csp-parity-cases) 0)))
