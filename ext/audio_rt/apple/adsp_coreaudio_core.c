@@ -15,8 +15,21 @@ _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
                    offsetof(struct adsp_ca_buffer, num_channels) == 0 &&
                    offsetof(struct adsp_ca_buffer, data_byte_size) == 4 &&
                    offsetof(struct adsp_ca_buffer, data) == 8 &&
-                   ADSP_CA_MAX_CHANS == 32u && ADSP_CA_OK == 0 && ADSP_CA_ERR_PARAM == -50,
+                   ADSP_DEFAULT_H_MAX == 4096u && ADSP_CA_MAX_CHANS == 32u && ADSP_CA_OK == 0 &&
+                   ADSP_CA_ERR_PARAM == -50 && ADSP_CA_ERR_TOO_MANY_FRAMES == -10874,
                "adsp_coreaudio_core ABI layout/constant mismatch");
+#define CTX(field, offset) ADSP_OFFSET(ca_ctx, field, offset)
+_Static_assert(
+  ADSP_SHIM_LAYOUT && sizeof(struct adsp_ca_ctx) == 280 && CTX(gate, 0) && CTX(h_max, 12) &&
+  CTX(speaker_chans, 16) && CTX(input_chans, 20) && CTX(output_chans, 24) && CTX(has_validity_bus, 28) &&
+  CTX(sample_rate, 32) && CTX(vt, 40) && CTX(slab, 184) && CTX(max_frames, 192) && CTX(zero_in_buf, 200) &&
+  CTX(validity_buf, 208) && CTX(extra_out_buf, 216) && CTX(extra_out_chans, 224) &&
+  CTX(last_frame0_gap, 248) && CTX(stats, 256) && sizeof(struct adsp_ca_manager) == 208 &&
+  ADSP_OFFSET(ca_manager, ops, 0) && ADSP_OFFSET(ca_manager, h_max, 180) &&
+  ADSP_OFFSET(ca_manager, speaker_chans, 184) && ADSP_OFFSET(ca_manager, has_validity_bus, 188) &&
+  ADSP_OFFSET(ca_manager, quiesce_timeout_ns, 192) && sizeof(struct adsp_ca_platform_ops) == 32,
+  "mobile shim leaf layout mismatch");
+#undef CTX
 
 struct adsp_ca_ctx *adsp_ca_ctx_create(const struct adsp_kernel_vtable *vt, void *slab,
                                        uint32_t sample_rate, uint32_t h_max,
@@ -24,19 +37,16 @@ struct adsp_ca_ctx *adsp_ca_ctx_create(const struct adsp_kernel_vtable *vt, void
                                        struct adsp_shim_stats *stats) {
   if (!adsp_validate_kernel_vtable(vt, h_max) || !slab) return NULL;
   uint32_t ci = vt->channels_in(), co = vt->channels_out();
-  if (!adsp_s_sh_core_cfg_ok((int64_t)ci, (int64_t)co, (int64_t)speaker_chans,
-                             (int64_t)(has_validity_bus != 0u), (int64_t)sample_rate)) return NULL;
+  if (!adsp_s_sh_core_cfg_ok(ci, co, speaker_chans,
+        (int64_t)(has_validity_bus != 0u), sample_rate)) return NULL;
   struct adsp_ca_ctx *ctx = (struct adsp_ca_ctx *)calloc(1u, sizeof(*ctx));
   if (!ctx) return NULL;
-  adsp_gate_init(&ctx->gate);
-  ctx->h_max = h_max; ctx->speaker_chans = speaker_chans;
-  ctx->input_chans = ci; ctx->output_chans = co;
-  ctx->has_validity_bus = has_validity_bus ? 1u : 0u;
-  ctx->sample_rate = sample_rate; ctx->vt = *vt; ctx->slab = slab;
-  ctx->max_frames = vt->max_frames(); ctx->stats = stats;
+  (void)adsp_s_sh_ca_ctx_init((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),
+        adsp_pack_u32(h_max, speaker_chans), adsp_pack_u32(ci, co),
+        adsp_pack_u32(has_validity_bus, sample_rate), (int64_t)(uintptr_t)slab,
+        vt->max_frames(), (int64_t)(uintptr_t)stats);
   ctx->zero_in_buf = (float *)calloc((size_t)h_max, sizeof(float));
   ctx->validity_buf = (float *)calloc((size_t)h_max, sizeof(float));
-  ctx->extra_out_chans = co - speaker_chans;
   size_t extra_n = (ctx->extra_out_chans > 0u) ? ((size_t)ctx->extra_out_chans * (size_t)h_max) : 1u;
   ctx->extra_out_buf = (float *)calloc(extra_n, sizeof(float));
   if (!ctx->zero_in_buf || !ctx->validity_buf || !ctx->extra_out_buf) { adsp_ca_ctx_destroy(ctx); return NULL; }
@@ -49,20 +59,20 @@ void adsp_ca_ctx_destroy(struct adsp_ca_ctx *ctx) {
 }
 
 static int64_t ca_check_list(const struct adsp_ca_buffer_list *bl, uint32_t want, uint32_t frames, int64_t mode) {
-  if (!bl || !bl->buffers) return adsp_s_sh_ca_bufs_check(NULL, 0, -1, (int64_t)want, (int64_t)frames, mode);
+  if (!bl || !bl->buffers) return adsp_s_sh_ca_bufs_check(NULL, 0, -1, want, frames, mode);
   int64_t nb = (int64_t)bl->num_buffers;
-  return adsp_s_sh_ca_bufs_check((const uint8_t *)bl->buffers, nb * 16, nb, (int64_t)want, (int64_t)frames, mode);
+  return adsp_s_sh_ca_bufs_check((const uint8_t *)bl->buffers, nb * 16, nb, want, frames, mode);
 }
 
 static void ca_zero_valid(struct adsp_ca_buffer_list *io_data, uint32_t frames, uint32_t max_bufs) {
   uint32_t mask = (uint32_t)ca_check_list(io_data, max_bufs, frames, 2);
   for (uint32_t c = 0u; mask != 0u; c++, mask >>= 1)
-    if (mask & 1u) (void)adsp_s_sh_zero_u32((uint32_t *)io_data->buffers[c].data, 0, (int64_t)frames);
+    if (mask & 1u) (void)adsp_s_sh_zero_u32((uint32_t *)io_data->buffers[c].data, 0, frames);
 }
 
 static void ca_zero_range(struct adsp_ca_buffer_list *io_data, uint32_t spk_ch, uint32_t start, uint32_t frames) {
   for (uint32_t c = 0u; c < spk_ch; c++)
-    (void)adsp_s_sh_zero_u32((uint32_t *)io_data->buffers[c].data, (int64_t)start, (int64_t)(frames - start));
+    (void)adsp_s_sh_zero_u32((uint32_t *)io_data->buffers[c].data, start, (int64_t)(frames - start));
 }
 
 static inline void ca_hook(struct adsp_ca_ctx *ctx, uint32_t stage) {
@@ -84,36 +94,23 @@ int32_t adsp_ca_render_callback(struct adsp_ca_ctx *ctx, uint32_t *action_flags,
                               : (int32_t)ca_check_list(io_data, ctx->speaker_chans, frames, 0);
   int took_gap = 0;
   enum adsp_gate_decision dec = adsp_gate_try_enter(&ctx->gate, &took_gap);
-  if (dec == ADSP_GATE_HELD) {
-    if (ctx->stats) {
-      adsp_stat_inc(&ctx->stats->callbacks_rejected_held);
-      if (oversized) adsp_stat_inc(&ctx->stats->callbacks_oversized);
-      else if (val_err != ADSP_CA_OK) adsp_stat_inc(&ctx->stats->callbacks_bad_buffers);
+  int64_t act = adsp_s_sh_ca_cb_gate((uint8_t *)ctx->stats, ctx->stats ? sizeof(*ctx->stats) : 0,
+        dec, oversized, val_err);
+  if (act != 0) {
+    if (act == 3) ca_zero_valid(io_data, frames, ctx->speaker_chans);
+    if (act == 4) {
+      ca_zero_range(io_data, ctx->speaker_chans, 0u, frames);
+      if (action_flags) *action_flags |= ADSP_CA_ACTION_OUTPUT_IS_SILENCE;
     }
     ca_hook(ctx, ADSP_CA_HOOK_AFTER_REJECT); ADSP_RT_SCOPE_LEAVE();
-    return (val_err != ADSP_CA_OK) ? val_err : ADSP_CA_ERR_CANNOT_DO;
+    if (act == 1) return (val_err != ADSP_CA_OK) ? val_err : ADSP_CA_ERR_CANNOT_DO;
+    if (act == 2) return ADSP_CA_ERR_TOO_MANY_FRAMES;
+    return (act == 3) ? val_err : ADSP_CA_OK;
   }
-  if (dec == ADSP_GATE_CLOSED) {
-    if (ctx->stats) adsp_stat_inc(&ctx->stats->callbacks_rejected_closed);
-    if (oversized) {
-      if (ctx->stats) adsp_stat_inc(&ctx->stats->callbacks_oversized);
-      ca_hook(ctx, ADSP_CA_HOOK_AFTER_REJECT); ADSP_RT_SCOPE_LEAVE(); return ADSP_CA_ERR_TOO_MANY_FRAMES;
-    }
-    if (val_err != ADSP_CA_OK) {
-      if (ctx->stats) adsp_stat_inc(&ctx->stats->callbacks_bad_buffers);
-      ca_zero_valid(io_data, frames, ctx->speaker_chans);
-      ca_hook(ctx, ADSP_CA_HOOK_AFTER_REJECT); ADSP_RT_SCOPE_LEAVE(); return val_err;
-    }
-    ca_zero_range(io_data, ctx->speaker_chans, 0u, frames);
-    if (action_flags) *action_flags |= ADSP_CA_ACTION_OUTPUT_IS_SILENCE;
-    ca_hook(ctx, ADSP_CA_HOOK_AFTER_REJECT); ADSP_RT_SCOPE_LEAVE(); return ADSP_CA_OK;
-  }
-
-  if (ctx->stats) adsp_stat_inc(&ctx->stats->callbacks_admitted);
   ca_hook(ctx, ADSP_CA_HOOK_AFTER_ADMIT);
   int64_t ts_ok = ts ? (int64_t)(ts->flags & ADSP_CA_TS_SAMPLE_TIME_VALID) : 0;
   int ts_jump = (int)adsp_s_sh_ca_ts_step(&ctx->last_sample_time, &ctx->last_frames, &ctx->ts_baseline_valid, ts_ok,
-                                              ts_ok ? ts->sample_time : 0.0, (int64_t)frames);
+        ts_ok ? ts->sample_time : 0.0, frames);
   if (ts_jump && ctx->stats) adsp_stat_inc(&ctx->stats->ts_discontinuities);
   if (val_err != ADSP_CA_OK) {
     if (ctx->stats) adsp_stat_inc(oversized ? &ctx->stats->callbacks_oversized : &ctx->stats->callbacks_bad_buffers);
@@ -129,30 +126,28 @@ int32_t adsp_ca_render_callback(struct adsp_ca_ctx *ctx, uint32_t *action_flags,
   }
   if (ctx->stats) adsp_shim_stats_record_frames(ctx->stats, frames);
   int frame0_gap = (took_gap || ts_jump) ? 1 : 0;
-  uint32_t ci = ctx->input_chans, co = ctx->output_chans;
+  uint32_t ci = ctx->input_chans;
   uint32_t audio_in = ctx->has_validity_bus ? (ci - 1u) : ci;
   int cap_ok = ctx->has_validity_bus ? (int)ca_check_list(in_opt, audio_in, frames, 1) : 1;
-  if (ctx->has_validity_bus) {
-    if (!cap_ok) { frame0_gap = 1; adsp_gate_mark_gap(&ctx->gate); }
-    (void)adsp_s_sh_val_fill((uint32_t *)(void *)ctx->validity_buf, (int64_t)frames,
-                             !cap_ok ? 0 : (frame0_gap ? 2 : 1));
-  }
-  ctx->last_frame0_gap = (uint32_t)frame0_gap;
-  if (frame0_gap && ctx->stats) adsp_stat_inc(&ctx->stats->gap_frames_marked);
+  if (ctx->has_validity_bus && !cap_ok) adsp_gate_mark_gap(&ctx->gate);
+  (void)adsp_s_sh_core_val_prep((uint8_t *)ctx, sizeof(*ctx), (uint8_t *)ctx->stats,
+        ctx->stats ? sizeof(*ctx->stats) : 0,
+        (uint32_t *)(void *)ctx->validity_buf, frames,
+        ctx->has_validity_bus | (cap_ok << 1) | (frame0_gap << 2),
+        offsetof(struct adsp_ca_ctx, last_frame0_gap));
 
   uint32_t in_mask = (cap_ok && audio_in > 0u) ? (uint32_t)ca_check_list(in_opt, audio_in, frames, 2) : 0u;
+  const uint8_t *in_bufs = (in_opt && in_opt->buffers) ? (const uint8_t *)in_opt->buffers : NULL;
+  int64_t in_len = in_bufs ? (int64_t)in_opt->num_buffers * 16 : 0;
   const float *in_ptrs[ADSP_CA_MAX_CHANS];
   float *out_ptrs[ADSP_CA_MAX_CHANS];
   uint32_t off = 0u;
   while (off < frames) {
     uint32_t rem = frames - off, chunk = (rem > ctx->max_frames) ? ctx->max_frames : rem;
-    for (uint32_t c = 0u; c < audio_in; c++)
-      in_ptrs[c] = (in_mask & (1u << c)) ? ((const float *)in_opt->buffers[c].data + off) : ctx->zero_in_buf;
-    if (ctx->has_validity_bus) in_ptrs[audio_in] = ctx->validity_buf + off;
-    for (uint32_t c = 0u; c < ctx->speaker_chans; c++) out_ptrs[c] = (float *)io_data->buffers[c].data + off;
-    if (co > ctx->speaker_chans)
-      (void)adsp_s_sh_fill_ptrs((uint64_t *)(void *)out_ptrs, (int64_t)(uintptr_t)(ctx->extra_out_buf + off),
-                                (int64_t)(co - ctx->speaker_chans), (int64_t)ctx->h_max * 4, (int64_t)ctx->speaker_chans);
+    (void)adsp_s_sh_ca_chunk_ptrs((const uint8_t *)ctx, sizeof(*ctx), in_bufs, in_len,
+        (const uint8_t *)io_data->buffers, (int64_t)io_data->num_buffers * 16,
+        (uint64_t *)(void *)in_ptrs, (uint64_t *)(void *)out_ptrs,
+        adsp_pack_u32(off, in_mask));
     if (ctx->vt.process(ctx->slab, (ci > 0u) ? in_ptrs : NULL, out_ptrs, chunk) != ADSP_OK) {
       if (ctx->stats) adsp_stat_inc(&ctx->stats->chunk_errors);
       ca_zero_range(io_data, ctx->speaker_chans, off, frames);
@@ -177,14 +172,11 @@ void adsp_ca_manager_init(struct adsp_ca_manager *mgr, const struct adsp_ca_plat
                           uint32_t h_max, uint32_t speaker_chans, uint32_t has_validity_bus,
                           uint64_t quiesce_timeout_ns) {
   if (!mgr) return;
-  memset(mgr, 0, sizeof(*mgr));
-  if (ops) mgr->ops = *ops;
+  (void)adsp_s_sh_ca_mgr_init((uint8_t *)mgr, sizeof(*mgr), (const uint8_t *)ops,
+        ops ? sizeof(*ops) : 0, adsp_pack_u32(h_max, speaker_chans),
+        has_validity_bus, quiesce_timeout_ns);
   adsp_producer_gate_init(&mgr->prod_gate);
   adsp_shim_stats_init(&mgr->stats);
-  mgr->h_max = (h_max > 0u) ? h_max : ADSP_DEFAULT_H_MAX;
-  mgr->speaker_chans = speaker_chans;
-  mgr->has_validity_bus = has_validity_bus ? 1u : 0u;
-  mgr->quiesce_timeout_ns = (quiesce_timeout_ns > 0u) ? quiesce_timeout_ns : 500000000ull;
 }
 
 static int ca_teardown_active(struct adsp_ca_manager *mgr) {
@@ -208,8 +200,8 @@ int adsp_ca_manager_start_or_restart(struct adsp_ca_manager *mgr, const struct a
   if (had_active) { int trc = ca_teardown_active(mgr); if (trc != 0) return trc; }
 
   uint32_t nb = vt->slab_bytes(), na = vt->slab_align();
-  if (!adsp_s_sh_slab_reusable((int64_t)(uintptr_t)mgr->slab, (int64_t)mgr->slab_bytes,
-                               (int64_t)mgr->slab_align, (int64_t)nb, (int64_t)na)) {
+  if (!adsp_s_sh_slab_reusable((int64_t)(uintptr_t)mgr->slab, mgr->slab_bytes,
+                               mgr->slab_align, nb, na)) {
     if (mgr->slab) {
       adsp_slab_free(mgr->slab, mgr->slab_bytes, mgr->slab_mlocked);
       mgr->slab = NULL; mgr->slab_bytes = mgr->slab_align = 0u; mgr->slab_mlocked = 0;

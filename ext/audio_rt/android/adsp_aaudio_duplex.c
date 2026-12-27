@@ -19,6 +19,19 @@ _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
                    offsetof(struct adsp_spsc_fifo, mask) == 16 &&
                    ADSP_DEFAULT_H_MAX == 4096u && ADSP_AA_MAX_CHANS == 32u,
                "adsp_aaudio_duplex ABI layout/constant mismatch");
+#define CTX(field, offset) ADSP_OFFSET(aa_duplex_ctx, field, offset)
+_Static_assert(
+  ADSP_SHIM_LAYOUT && sizeof(struct adsp_aa_duplex_ctx) == 400 && CTX(gate, 0) && CTX(teardown_req, 12) &&
+  CTX(h_max, 16) && CTX(cap_chans, 20) && CTX(far_chans, 24) && CTX(spk_chans, 28) && CTX(send_chans, 32) &&
+  CTX(input_capacity, 36) && CTX(fifo_low_water, 40) && CTX(fifo_high_water, 44) && CTX(vt, 48) &&
+  CTX(slab, 192) && CTX(max_frames, 200) && CTX(sample_rate, 204) && CTX(in_stream, 208) &&
+  CTX(in_ops, 216) && CTX(cap_fifo, 248) && CTX(far_fifo, 256) && CTX(send_fifo, 264) && CTX(cap_buf, 288) &&
+  CTX(far_buf, 304) && CTX(val_buf, 312) && CTX(spk_buf, 320) && CTX(send_buf, 328) && CTX(stats, 368) &&
+  CTX(acct, 376) && sizeof(struct adsp_aa_input_ops) == 32 && sizeof(struct adsp_aa_duplex_account) == 112 &&
+  ADSP_OFFSET(aa_duplex_account, zero_filled_frames, 32) &&
+  ADSP_OFFSET(aa_duplex_account, far_end_underflows, 80),
+  "mobile shim leaf layout mismatch");
+#undef CTX
 
 static inline void aa_dup_add(uint64_t *p, uint64_t d) {
   if (p && d > 0u) adsp_stat_add(p, d);
@@ -28,8 +41,8 @@ static int aa_dup_fifo_ok(const struct adsp_spsc_fifo *f, uint32_t chans, uint32
   if (!f) return 0;
   uint32_t wr = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE);
   uint32_t rd = __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
-  return (int)adsp_s_sh_fifo_ok((const uint8_t *)f, (int64_t)sizeof(*f), (int64_t)chans,
-                                (int64_t)((uint64_t)wr | ((uint64_t)rd << 32)), (int64_t)lo, (int64_t)hi);
+  return (int)adsp_s_sh_fifo_ok((const uint8_t *)f, sizeof(*f), chans,
+        adsp_pack_u32(wr, rd), lo, hi);
 }
 
 static inline int32_t duplex_stop(struct adsp_aa_duplex_ctx *ctx) {
@@ -50,23 +63,21 @@ int adsp_aa_duplex_ctx_init(struct adsp_aa_duplex_ctx *ctx, const struct adsp_ke
   uint64_t dims = (uint64_t)(cap_chans & 255u) | ((uint64_t)(far_chans & 255u) << 8) |
                   ((uint64_t)(spk_chans & 255u) << 16) | ((uint64_t)(send_chans & 255u) << 24);
   if ((cap_chans | far_chans | spk_chans | send_chans) > 255u) return -1;
-  uint64_t vt_io = (uint64_t)vt->channels_in() | ((uint64_t)vt->channels_out() << 32);
-  if (!adsp_s_sh_duplex_cfg_ok((int64_t)dims, (int64_t)vt_io, (int64_t)h_max, (int64_t)sample_rate, (int64_t)input_capacity))
+  int64_t vt_io = adsp_pack_u32(vt->channels_in(), vt->channels_out());
+  if (!adsp_s_sh_duplex_cfg_ok(dims, vt_io, h_max, sample_rate, input_capacity))
     return -1;
   if (cap_fifo == far_fifo || cap_fifo == send_fifo || far_fifo == send_fifo ||
       !aa_dup_fifo_ok(cap_fifo, cap_chans, fifo_low_water, fifo_high_water) ||
       !aa_dup_fifo_ok(far_fifo, far_chans, 0u, 0u) || !aa_dup_fifo_ok(send_fifo, send_chans, 0u, 0u)) return -1;
 
-  memset(ctx, 0, sizeof(*ctx));
-  adsp_gate_init(&ctx->gate);
-  ctx->h_max = h_max; ctx->cap_chans = cap_chans; ctx->far_chans = far_chans;
-  ctx->spk_chans = spk_chans; ctx->send_chans = send_chans;
-  ctx->input_capacity = (input_capacity > 0u) ? input_capacity : h_max;
-  ctx->fifo_low_water = fifo_low_water; ctx->fifo_high_water = fifo_high_water;
-  ctx->vt = *vt; ctx->slab = slab; ctx->max_frames = vt->max_frames(); ctx->sample_rate = sample_rate;
-  ctx->in_stream = in_stream; ctx->in_ops = *in_ops;
-  ctx->cap_fifo = cap_fifo; ctx->far_fifo = far_fifo; ctx->send_fifo = send_fifo;
-  ctx->stats = stats; ctx->acct = acct;
+  uint64_t px[7] = {(uintptr_t)slab, (uintptr_t)in_stream, (uintptr_t)cap_fifo,
+                    (uintptr_t)far_fifo, (uintptr_t)send_fifo, (uintptr_t)stats,
+                    (uintptr_t)acct};
+  (void)adsp_s_sh_aa_dup_ctx_init((uint8_t *)ctx, sizeof(*ctx), (const uint8_t *)vt, sizeof(*vt),
+        (const uint8_t *)in_ops, sizeof(*in_ops), px, dims,
+        adsp_pack_u32(h_max, input_capacity),
+        adsp_pack_u32(fifo_low_water, fifo_high_water),
+        adsp_pack_u32(vt->max_frames(), sample_rate));
 
   ctx->read_ilv_buf = (float *)calloc((size_t)cap_chans * h_max, sizeof(float));
   ctx->cap_ilv_buf  = (float *)calloc((size_t)cap_chans * h_max, sizeof(float));
@@ -133,18 +144,15 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio
     ADSP_RT_SCOPE_LEAVE(); return r;
   }
   uint32_t h_max = ctx->h_max;
-  int val_err = (int)adsp_s_sh_aa_validate_cb((int64_t)num_frames, (int64_t)h_max, (int64_t)(uintptr_t)audio_data);
+  int val_err = (int)adsp_s_sh_aa_validate_cb(num_frames, h_max, (int64_t)(uintptr_t)audio_data);
   int took_gap = 0;
   enum adsp_gate_decision enter = adsp_gate_try_enter(&ctx->gate, &took_gap);
-  if (enter == ADSP_GATE_HELD) {
-    if (ctx->stats) aa_dup_add(&ctx->stats->callbacks_rejected_held, 1u);
-    int32_t r = duplex_stop(ctx); ADSP_RT_SCOPE_LEAVE(); return r;
-  }
-  if (enter == ADSP_GATE_CLOSED) {
-    if (ctx->stats) aa_dup_add(&ctx->stats->callbacks_rejected_closed, 1u);
-    if (val_err != 0) { int32_t r = duplex_stop(ctx); ADSP_RT_SCOPE_LEAVE(); return r; }
-    if (num_frames > 0) (void)adsp_s_sh_zero_u32((uint32_t *)audio_data, 0, (int64_t)num_frames * (int64_t)ctx->spk_chans);
-    ADSP_RT_SCOPE_LEAVE(); return ADSP_AA_CONTINUE;
+  int64_t act = adsp_s_sh_aa_dup_cb_gate((uint8_t *)ctx->stats, ctx->stats ? sizeof(*ctx->stats) : 0,
+        (uint32_t *)audio_data, enter, val_err,
+        adsp_pack_u32(num_frames > 0 ? num_frames : 0, ctx->spk_chans));
+  if (act != 0) {
+    int32_t r = (act == 1) ? duplex_stop(ctx) : ADSP_AA_CONTINUE;
+    ADSP_RT_SCOPE_LEAVE(); return r;
   }
   if (val_err != 0) {
     adsp_gate_mark_gap(&ctx->gate);
@@ -178,7 +186,7 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio
   if (!input_disconn && ctx->in_ops.get_xrun_count) {
     int32_t xc = ctx->in_ops.get_xrun_count(ctx->in_ops.user, ctx->in_stream);
     uint64_t xst = (uint64_t)(uint32_t)ctx->last_xrun_count | ((uint64_t)ctx->have_xrun_baseline << 32);
-    int64_t delta = adsp_s_sh_aa_dup_xrun_step(&xst, (int64_t)xc);
+    int64_t delta = adsp_s_sh_aa_dup_xrun_step(&xst, xc);
     ctx->last_xrun_count = (int32_t)(uint32_t)xst; ctx->have_xrun_baseline = (uint32_t)(xst >> 32);
     if (delta > 0) {
       if (ctx->acct) { aa_dup_add(&ctx->acct->resync_events, 1u); aa_dup_add(&ctx->acct->xrun_delta_sum, (uint64_t)delta); }
@@ -188,9 +196,9 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio
 
   uint32_t ch = ctx->cap_chans;
   if (input_disconn) {
-    (void)adsp_s_sh_zero_u32((uint32_t *)(void *)ctx->cap_ilv_buf, 0, (int64_t)frames * (int64_t)ch);
-    (void)adsp_s_sh_val_fill((uint32_t *)(void *)ctx->val_buf, (int64_t)frames, 0);
-    if (ctx->acct) aa_dup_add(&ctx->acct->zero_filled_frames, frames);
+    (void)adsp_s_sh_aa_dup_cap_disconn((uint32_t *)(void *)ctx->cap_ilv_buf, (uint32_t *)(void *)ctx->val_buf,
+        (uint8_t *)ctx->acct, ctx->acct ? sizeof(*ctx->acct) : 0,
+        adsp_pack_u32(frames, ch));
   } else {
     int64_t plan = adsp_s_sh_aa_dup_plan((int64_t)((uint64_t)ctx->fifo_low_water | ((uint64_t)ctx->fifo_high_water << 32)),
                                          (int64_t)adsp_fifo_avail_read(ctx->cap_fifo), (int64_t)frames, (int64_t)ctx->has_last_cap_fr);
@@ -202,66 +210,52 @@ int32_t adsp_aa_duplex_data_callback(struct adsp_aa_duplex_ctx *ctx, void *audio
     }
     if (plan & 2) {
       (void)adsp_s_sh_copy_u32((uint32_t *)(void *)ctx->cap_ilv_buf, 0,
-                               (const uint32_t *)(const void *)ctx->last_cap_fr, 0, (int64_t)ch);
+        (const uint32_t *)(const void *)ctx->last_cap_fr, 0, ch);
       out_pos = 1u;
       if (ctx->acct) aa_dup_add(&ctx->acct->repeated_frames, 1u);
     }
     uint32_t got = adsp_fifo_pop(ctx->cap_fifo, ctx->cap_ilv_buf + (size_t)out_pos * ch, (uint32_t)((uint64_t)plan >> 32));
-    if (got > 0u) {
-      (void)adsp_s_sh_copy_u32((uint32_t *)(void *)ctx->last_cap_fr, 0,
-                               (const uint32_t *)(const void *)ctx->cap_ilv_buf,
-                               (int64_t)(out_pos + got - 1u) * (int64_t)ch, (int64_t)ch);
-      ctx->has_last_cap_fr = 1u;
-    }
-    uint32_t end_pos = out_pos + got;
-    if (end_pos < frames) {
-      (void)adsp_s_sh_zero_u32((uint32_t *)(void *)ctx->cap_ilv_buf, (int64_t)end_pos * (int64_t)ch,
-                               (int64_t)(frames - end_pos) * (int64_t)ch);
-      if (ctx->acct) aa_dup_add(&ctx->acct->zero_filled_frames, frames - end_pos);
-    }
-    ctx->pending_next_gap = (uint32_t)adsp_s_sh_aa_dup_val_finish(
-        (uint32_t *)(void *)ctx->val_buf, (int64_t)out_pos, (int64_t)got, (int64_t)frames, (int64_t)ctx->pending_next_gap);
+    int64_t fin = adsp_s_sh_aa_dup_cap_finish(
+        (uint32_t *)(void *)ctx->cap_ilv_buf, (uint32_t *)(void *)ctx->last_cap_fr,
+        (uint32_t *)(void *)ctx->val_buf, (uint8_t *)ctx->acct, ctx->acct ? (int64_t)sizeof(*ctx->acct) : 0,
+        adsp_pack_u32(frames, got), adsp_pack_u32(out_pos, ch),
+        (int64_t)ctx->pending_next_gap);
+    if (fin >= 2) ctx->has_last_cap_fr = 1u;
+    ctx->pending_next_gap = (uint32_t)(fin & 1);
   }
   if (ctx->acct) aa_dup_add(&ctx->acct->handoff_frames, frames);
 
   (void)adsp_s_sh_deinterleave((uint32_t *)(void *)ctx->cap_buf, (const uint32_t *)(const void *)ctx->cap_ilv_buf,
-                               (int64_t)ch | ((int64_t)h_max << 32), (int64_t)frames);
+        adsp_pack_u32(ch, h_max), frames);
   uint32_t got_far = adsp_fifo_pop(ctx->far_fifo, ctx->far_ilv_buf, frames);
-  if (got_far < frames) {
-    uint32_t miss = frames - got_far;
-    if (ctx->acct) aa_dup_add(&ctx->acct->far_end_underflows, miss);
-    (void)adsp_s_sh_zero_u32((uint32_t *)(void *)ctx->far_ilv_buf, (int64_t)got_far * (int64_t)ctx->far_chans,
-                             (int64_t)miss * (int64_t)ctx->far_chans);
-  }
-  (void)adsp_s_sh_deinterleave((uint32_t *)(void *)ctx->far_buf, (const uint32_t *)(const void *)ctx->far_ilv_buf,
-                               (int64_t)ctx->far_chans | ((int64_t)h_max << 32), (int64_t)frames);
+  (void)adsp_s_sh_dup_far_finish((uint32_t *)(void *)ctx->far_ilv_buf, (uint32_t *)(void *)ctx->far_buf,
+        (uint8_t *)ctx->acct, ctx->acct ? sizeof(*ctx->acct) : 0,
+        adsp_pack_u32(frames, got_far),
+        adsp_pack_u32(ctx->far_chans, h_max),
+        offsetof(struct adsp_aa_duplex_account, far_end_underflows));
 
   uint32_t done = 0u;
   const float *in_ptrs[ADSP_AA_MAX_CHANS];
   float *out_ptrs[ADSP_AA_MAX_CHANS];
-  int64_t p_stride = (int64_t)h_max * 4;
   while (done < frames) {
     uint32_t chunk = (frames - done > ctx->max_frames) ? ctx->max_frames : (frames - done);
-    (void)adsp_s_sh_fill_ptrs((uint64_t *)(void *)in_ptrs, (int64_t)(uintptr_t)(ctx->cap_buf + done), (int64_t)ch, p_stride, 0);
-    (void)adsp_s_sh_fill_ptrs((uint64_t *)(void *)in_ptrs, (int64_t)(uintptr_t)(ctx->far_buf + done), (int64_t)ctx->far_chans, p_stride, (int64_t)ch);
-    in_ptrs[ch + ctx->far_chans] = ctx->val_buf + done;
-    (void)adsp_s_sh_fill_ptrs((uint64_t *)(void *)out_ptrs, (int64_t)(uintptr_t)(ctx->spk_buf + done), (int64_t)ctx->spk_chans, p_stride, 0);
-    (void)adsp_s_sh_fill_ptrs((uint64_t *)(void *)out_ptrs, (int64_t)(uintptr_t)(ctx->send_buf + done), (int64_t)ctx->send_chans, p_stride, (int64_t)ctx->spk_chans);
+    (void)adsp_s_sh_aa_dup_chunk_ptrs((const uint8_t *)ctx, sizeof(*ctx), (uint64_t *)(void *)in_ptrs,
+        (uint64_t *)(void *)out_ptrs, done);
     if (ctx->acct) aa_dup_add(&ctx->acct->kernel_attempted_frames, chunk);
     if (ctx->vt.process(ctx->slab, in_ptrs, out_ptrs, chunk) != 0) {
       adsp_gate_mark_gap(&ctx->gate);
       if (ctx->stats) aa_dup_add(&ctx->stats->chunk_errors, 1u);
       for (uint32_t c = 0u; c < ctx->spk_chans; c++)
-        (void)adsp_s_sh_zero_u32((uint32_t *)(void *)(ctx->spk_buf + (size_t)c * h_max), (int64_t)done, (int64_t)(frames - done));
+        (void)adsp_s_sh_zero_u32((uint32_t *)(void *)(ctx->spk_buf + (size_t)c * h_max), done, (int64_t)(frames - done));
       break;
     }
     done += chunk;
   }
   (void)adsp_s_sh_interleave((uint32_t *)audio_data, (const uint32_t *)(const void *)ctx->spk_buf,
-                             (int64_t)ctx->spk_chans | ((int64_t)h_max << 32), (int64_t)frames);
+        adsp_pack_u32(ctx->spk_chans, h_max), frames);
   if (done > 0u) {
     (void)adsp_s_sh_interleave((uint32_t *)(void *)ctx->send_ilv_buf, (const uint32_t *)(const void *)ctx->send_buf,
-                               (int64_t)ctx->send_chans | ((int64_t)h_max << 32), (int64_t)done);
+        adsp_pack_u32(ctx->send_chans, h_max), done);
     uint32_t pushed = adsp_fifo_push(ctx->send_fifo, ctx->send_ilv_buf, done);
     if (pushed < done && ctx->acct) aa_dup_add(&ctx->acct->send_drops, done - pushed);
   }

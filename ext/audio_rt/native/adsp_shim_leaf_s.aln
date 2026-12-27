@@ -441,3 +441,314 @@
     (ptr-put-u32! last_fr 0 (bit-and frames 4294967295))
     (ptr-put-u32! base_ok 0 1)
     (return jump)))
+
+;;; Mobile shim state, gate-decision, and callback-prep leaves. The C boundaries keep every
+;;; synchronization atomic (gate CAS, teardown, FIFO indices), function-pointer call, allocation,
+;;; and SDK call; these leaves own the plain state around those points. Struct offsets are pinned
+;;; by _Static_assert in each C shim that passes the struct, and relaxed telemetry counters keep
+;;; their C memory order. An absent stats or account slice has length 0 and records nothing.
+
+;; Add a positive delta to the relaxed u64 telemetry counter at byte offset off, when present.
+(def- sh-stat-add ((st (slice u8 mut)) (off i64) (d i64)) -> i64
+  (if (or (< (len st) (+ off 8)) (<= d 0)) (return 0))
+  (let ((_p i64 (atomic-xadd-u64! st off d :relaxed))) (return 0)))
+
+;; Record an AAudio callback validation error (1=oversized@32, otherwise bad buffers@40).
+(def- sh-aa-val-err ((st (slice u8 mut)) (ve i64)) -> i64
+  (if (= ve 0) (return 0))
+  (return (call-leaf sh-stat-add st (if (= ve 1) 32 40) 1)))
+
+;; Initialize struct adsp_gate at offset 0 in CLOSED state (word=C, ready=0, ever_opened=0);
+;; the context is not shared yet, so plain stores precede the C release publication.
+(def- sh-gate-init ((s (slice u8 mut))) -> i64
+  (put-u32! s 0 2) (put-u32! s 4 0) (put-u32! s 8 0) (return 0))
+
+;; Low 32 bits of a packed pair.
+(def- sh-lo ((x i64)) -> i64 (return (bit-and x 4294967295)))
+
+;; Fill a zeroed struct adsp_aa_ctx (264 B): gate, dims, kernel vtable@40, slab and stats.
+;; Pairs are h_max|speaker<<32, ci|co<<32, and has_validity|sample_rate<<32.
+(def adsp_s_sh_aa_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> i64
+  (if (or (< (len ctx) 264) (< (len vt) 144)) (return -1))
+  (let ((_g i64 (call-leaf sh-gate-init ctx)))
+    (put-u32! ctx 12 0)
+    (put-u32! ctx 16 (call-leaf sh-lo h_spk)) (put-u32! ctx 20 (shr h_spk 32))
+    (put-u32! ctx 24 (call-leaf sh-lo ci_co)) (put-u32! ctx 28 (shr ci_co 32))
+    (put-u32! ctx 32 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
+    (slice-memmove! ctx 40 vt 0 144)
+    (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 (call-leaf sh-lo max_fr))
+    (put-u32! ctx 196 (shr val_sr 32)) (put-u64! ctx 240 stats_addr)
+    (return 0)))
+
+;; Fill a zeroed struct adsp_ca_ctx (280 B) with the same packs as the AAudio context,
+;; including extra_out_chans@224 = channels_out - speaker_chans.
+(def adsp_s_sh_ca_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (h_spk i64) (ci_co i64) (val_sr i64) (slab_addr i64) (max_fr i64) (stats_addr i64)) -> i64
+  (if (or (< (len ctx) 280) (< (len vt) 144)) (return -1))
+  (let ((_g i64 (call-leaf sh-gate-init ctx)))
+    (put-u32! ctx 12 (call-leaf sh-lo h_spk)) (put-u32! ctx 16 (shr h_spk 32))
+    (put-u32! ctx 20 (call-leaf sh-lo ci_co)) (put-u32! ctx 24 (shr ci_co 32))
+    (put-u32! ctx 28 (if (!= (call-leaf sh-lo val_sr) 0) 1 0))
+    (put-u32! ctx 32 (shr val_sr 32))
+    (slice-memmove! ctx 40 vt 0 144)
+    (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 (call-leaf sh-lo max_fr))
+    (put-u32! ctx 224 (- (shr ci_co 32) (shr h_spk 32))) (put-u64! ctx 256 stats_addr)
+    (return 0)))
+
+;; Zero struct adsp_aa_manager (288 B), copy platform ops@0 when present, and apply the
+;; h_max|speaker<<32, validity, and timeout defaults; C then initializes the gates and stats.
+(def adsp_s_sh_aa_mgr_init ((mgr (slice u8 mut)) (ops (slice u8)) (h_spk i64) (has_val i64) (quiesce i64) (stop_wait i64)) -> i64
+  (if (< (len mgr) 288) (return -1))
+  (slice-memset! mgr 0 0 288)
+  (if (>= (len ops) 64) (slice-memmove! mgr 0 ops 0 64))
+  (put-u32! mgr 252 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
+  (put-u32! mgr 256 (shr h_spk 32))
+  (put-u32! mgr 260 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
+  (put-u64! mgr 264 (if (!= quiesce 0) quiesce 500000000))
+  (put-u64! mgr 272 (if (!= stop_wait 0) stop_wait 1000000000))
+  (return 0))
+
+;; Zero struct adsp_ca_manager (208 B), copy platform ops@0 when present, and apply the
+;; h_max|speaker<<32, validity, and quiescence defaults; C then initializes the gates and stats.
+(def adsp_s_sh_ca_mgr_init ((mgr (slice u8 mut)) (ops (slice u8)) (h_spk i64) (has_val i64) (quiesce i64)) -> i64
+  (if (< (len mgr) 208) (return -1))
+  (slice-memset! mgr 0 0 208)
+  (if (>= (len ops) 32) (slice-memmove! mgr 0 ops 0 32))
+  (put-u32! mgr 180 (if (> (call-leaf sh-lo h_spk) 0) (call-leaf sh-lo h_spk) 4096))
+  (put-u32! mgr 184 (shr h_spk 32))
+  (put-u32! mgr 188 (if (!= (call-leaf sh-lo has_val) 0) 1 0))
+  (put-u64! mgr 192 (if (!= quiesce 0) quiesce 500000000))
+  (return 0))
+
+;; Zero struct adsp_aa_duplex_ctx (400 B) and fill gate, dims (cap|far<<8|spk<<16|send<<24),
+;; watermarks, vtable@48, input ops@216, and pointers. ptrs is slab, in_stream, cap/far/send
+;; FIFOs, stats, account; pairs are h_max|input_capacity<<32, low|high<<32, max_frames|rate<<32.
+(def adsp_s_sh_aa_dup_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (in_ops (slice u8)) (ptrs (ptr u64)) (dims i64) (h_incap i64) (lo_hi i64) (mf_sr i64)) -> i64
+  (if (or (< (len ctx) 400) (< (len vt) 144) (< (len in_ops) 32) (ptr-null? ptrs)) (return -1))
+  (slice-memset! ctx 0 0 400)
+  (let* ((_g i64 (call-leaf sh-gate-init ctx)) (h_max i64 (call-leaf sh-lo h_incap))
+         (in_cap i64 (shr h_incap 32)))
+    (put-u32! ctx 16 h_max)
+    (put-u32! ctx 20 (bit-and dims 255)) (put-u32! ctx 24 (bit-and (shr dims 8) 255))
+    (put-u32! ctx 28 (bit-and (shr dims 16) 255)) (put-u32! ctx 32 (bit-and (shr dims 24) 255))
+    (put-u32! ctx 36 (if (> in_cap 0) in_cap h_max))
+    (put-u32! ctx 40 (call-leaf sh-lo lo_hi)) (put-u32! ctx 44 (shr lo_hi 32))
+    (slice-memmove! ctx 48 vt 0 144)
+    (put-u64! ctx 192 (ptr-load-u64 ptrs 0))
+    (put-u32! ctx 200 (call-leaf sh-lo mf_sr)) (put-u32! ctx 204 (shr mf_sr 32))
+    (put-u64! ctx 208 (ptr-load-u64 ptrs 1))
+    (slice-memmove! ctx 216 in_ops 0 32)
+    (put-u64! ctx 248 (ptr-load-u64 ptrs 2)) (put-u64! ctx 256 (ptr-load-u64 ptrs 3))
+    (put-u64! ctx 264 (ptr-load-u64 ptrs 4)) (put-u64! ctx 368 (ptr-load-u64 ptrs 5))
+    (put-u64! ctx 376 (ptr-load-u64 ptrs 6))
+    (return 0)))
+
+;; Zero struct adsp_ca_duplex_ctx (320 B) and fill gate, dims (cap|far<<8|spk<<16|send<<24),
+;; vtable@40, and pointers. ptrs is slab, pull_capture, pull_user, far/send FIFOs, stats,
+;; duplex stats; the pair is h_max|max_frames<<32 beside the sample rate.
+(def adsp_s_sh_ca_dup_ctx_init ((ctx (slice u8 mut)) (vt (slice u8)) (ptrs (ptr u64)) (dims i64) (h_mf i64) (sr i64)) -> i64
+  (if (or (< (len ctx) 320) (< (len vt) 144) (ptr-null? ptrs)) (return -1))
+  (slice-memset! ctx 0 0 320)
+  (let ((_g i64 (call-leaf sh-gate-init ctx)))
+    (put-u32! ctx 12 (call-leaf sh-lo h_mf))
+    (put-u32! ctx 16 (bit-and dims 255)) (put-u32! ctx 20 (bit-and (shr dims 8) 255))
+    (put-u32! ctx 24 (bit-and (shr dims 16) 255)) (put-u32! ctx 28 (bit-and (shr dims 24) 255))
+    (put-u32! ctx 32 (call-leaf sh-lo sr))
+    (slice-memmove! ctx 40 vt 0 144)
+    (put-u64! ctx 184 (ptr-load-u64 ptrs 0)) (put-u32! ctx 192 (shr h_mf 32))
+    (put-u64! ctx 200 (ptr-load-u64 ptrs 1)) (put-u64! ctx 208 (ptr-load-u64 ptrs 2))
+    (put-u64! ctx 216 (ptr-load-u64 ptrs 3)) (put-u64! ctx 224 (ptr-load-u64 ptrs 4))
+    (put-u64! ctx 304 (ptr-load-u64 ptrs 5)) (put-u64! ctx 312 (ptr-load-u64 ptrs 6))
+    (return 0)))
+
+;; Act on the C gate decision (0=admitted, 1=held, 2=closed) for the AAudio core callback:
+;; record telemetry and silence a valid closed block. Returns 0=proceed, 1=stop, 2=continue;
+;; fr_spk is valid frames (0 on a validation error) | speaker_chans<<32.
+(def adsp_s_sh_aa_cb_gate ((st (slice u8 mut)) (audio (ptr u32 mut)) (dec i64) (ve i64) (fr_spk i64)) -> i64
+  (if (= dec 1)
+    (let* ((_a i64 (call-leaf sh-stat-add st 24 1)) (_b i64 (call-leaf sh-aa-val-err st ve)))
+      (return 1)))
+  (if (= dec 2)
+    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+      (if (!= ve 0) (let ((_b i64 (call-leaf sh-aa-val-err st ve))) (return 1)))
+      (let ((_z i64 (call-leaf adsp_s_sh_zero_u32 audio 0 (* (call-leaf sh-lo fr_spk) (shr fr_spk 32)))))
+        (return 2))))
+  (let ((_a i64 (call-leaf sh-stat-add st 0 1))) (return 0)))
+
+;; Act on the C gate decision for the AAudio duplex callback, whose admitted counter is
+;; recorded only after rendering and whose rejects do not record the validation error.
+;; Returns 0=proceed, 1=stop, 2=continue; fr_spk is num_frames clamped at 0 | speaker<<32.
+(def adsp_s_sh_aa_dup_cb_gate ((st (slice u8 mut)) (audio (ptr u32 mut)) (dec i64) (ve i64) (fr_spk i64)) -> i64
+  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st 24 1))) (return 1)))
+  (if (= dec 2)
+    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+      (if (!= ve 0) (return 1))
+      (let ((_z i64 (call-leaf adsp_s_sh_zero_u32 audio 0 (* (call-leaf sh-lo fr_spk) (shr fr_spk 32)))))
+        (return 2))))
+  (return 0))
+
+;; Record telemetry for the CoreAudio core gate decision. C still silences buffers through
+;; their data pointers. Returns 0=proceed, 1=held, 2=closed oversized, 3=closed bad, 4=closed ok.
+(def adsp_s_sh_ca_cb_gate ((st (slice u8 mut)) (dec i64) (oversized i64) (val_err i64)) -> i64
+  (if (= dec 1)
+    (let ((_a i64 (call-leaf sh-stat-add st 24 1)))
+      (let ((_b i64 (call-leaf sh-stat-add st (if (!= oversized 0) 32 40)
+                               (if (or (!= oversized 0) (!= val_err 0)) 1 0))))
+        (return 1))))
+  (if (= dec 2)
+    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+      (if (!= oversized 0) (let ((_b i64 (call-leaf sh-stat-add st 32 1))) (return 2)))
+      (if (!= val_err 0) (let ((_b i64 (call-leaf sh-stat-add st 40 1))) (return 3)))
+      (return 4)))
+  (let ((_a i64 (call-leaf sh-stat-add st 0 1))) (return 0)))
+
+;; Record telemetry for the CoreAudio duplex gate decision, whose admitted counter is
+;; recorded only after rendering. Returns 0=proceed, 1=held, 2=closed too many,
+;; 3=closed bad, 4=closed ok; val_err uses the CoreAudio OSStatus values.
+(def adsp_s_sh_ca_dup_cb_gate ((st (slice u8 mut)) (dec i64) (val_err i64)) -> i64
+  (if (= dec 1) (let ((_a i64 (call-leaf sh-stat-add st 24 1))) (return 1)))
+  (if (= dec 2)
+    (let ((_a i64 (call-leaf sh-stat-add st 16 1)))
+      (if (= val_err -10874) (return 2))
+      (return (if (!= val_err 0) 3 4))))
+  (return 0))
+
+;; Fill the capture-validity bus and frame-0 diagnostic for a core callback. flags bit 0 is
+;; has_validity, bit 1 capture usable, bit 2 the incoming frame-0 gap; C marks the gate gap
+;; first when capture is unusable. Returns the final frame-0 gap.
+(def adsp_s_sh_core_val_prep ((ctx (slice u8 mut)) (st (slice u8 mut)) (val (ptr u32 mut)) (frames i64) (flags i64) (last_off i64)) -> i64
+  (let* ((has i64 (bit-and flags 1))
+         (cap_ok i64 (bit-and (shr flags 1) 1))
+         (gap i64 (bit-and (shr flags 2) 1)))
+    (if (and (!= has 0) (= cap_ok 0)) (set! gap 1))
+    (if (!= has 0)
+      (call-leaf adsp_s_sh_val_fill
+        val
+        frames
+        (cond
+          ((= cap_ok 0) 0)
+          ((!= gap 0) 2)
+          (t 1))))
+    (if (>= (len ctx) (+ last_off 4)) (put-u32! ctx last_off gap))
+    (let ((_a i64 (call-leaf sh-stat-add st 64 gap))) (return gap))))
+
+;; Prepare one planar AAudio core chunk: deinterleave usable capture or point at zeros,
+;; then fill input (with validity last) and output channel tables from the context.
+;; off_chunk is frame offset | chunk<<32.
+(def adsp_s_sh_aa_chunk_prep ((ctx (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (planar_in (ptr u32 mut)) (in_inter (ptr u32)) (off_chunk i64) (cap_ok i64)) -> i64
+  (if (< (len ctx) 264) (return -1))
+  (let* ((h_max i64 (load-u32 ctx 16)) (ci i64 (load-u32 ctx 24)) (co i64 (load-u32 ctx 28))
+         (has i64 (load-u32 ctx 32)) (audio_in i64 (if (!= has 0) (- ci 1) ci))
+         (off i64 (call-leaf sh-lo off_chunk)) (chunk i64 (shr off_chunk 32)))
+    (if (> audio_in 0)
+      (if (!= cap_ok 0)
+        (progn
+          (call-leaf adsp_s_sh_deinterleave planar_in in_inter
+                     (bit-or audio_in (shl h_max 32)) (bit-or chunk (shl off 32)))
+          (call-leaf adsp_s_sh_fill_ptrs in_ptrs (load-u64 ctx 216) audio_in (* h_max 4) 0))
+        (call-leaf adsp_s_sh_fill_ptrs in_ptrs (load-u64 ctx 200) audio_in 0 0)))
+    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (load-u64 ctx 208) (* off 4))))
+    (return (call-leaf adsp_s_sh_fill_ptrs out_ptrs (load-u64 ctx 224) co (* h_max 4) 0))))
+
+;; Fill CoreAudio core channel tables for one chunk from 16-byte buffer descriptors,
+;; using zeros for input channels outside in_mask and scratch for non-speaker outputs.
+;; off_mask is frame offset | in_mask<<32; an absent input list has length 0.
+(def adsp_s_sh_ca_chunk_ptrs ((ctx (slice u8)) (in_bufs (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (off_mask i64)) -> i64
+  (if (< (len ctx) 280) (return -1))
+  (let* ((h_max i64 (load-u32 ctx 12)) (spk i64 (load-u32 ctx 16)) (ci i64 (load-u32 ctx 20))
+         (co i64 (load-u32 ctx 24)) (has i64 (load-u32 ctx 28))
+         (audio_in i64 (if (!= has 0) (- ci 1) ci))
+         (off i64 (call-leaf sh-lo off_mask)) (mask i64 (shr off_mask 32)) (c i64 0))
+    (while (< c audio_in)
+      (ptr-put-u64! in_ptrs c
+                    (if (!= (bit-and mask (shl 1 c)) 0)
+                      (+ (load-u64 in_bufs (+ (* c 16) 8)) (* off 4))
+                      (load-u64 ctx 200)))
+      (set! c (+ c 1)))
+    (if (!= has 0) (ptr-put-u64! in_ptrs audio_in (+ (load-u64 ctx 208) (* off 4))))
+    (set! c 0)
+    (while (< c spk)
+      (ptr-put-u64! out_ptrs c (+ (load-u64 io_bufs (+ (* c 16) 8)) (* off 4)))
+      (set! c (+ c 1)))
+    (if (> co spk)
+      (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 216) (* off 4))
+                 (- co spk) (* h_max 4) spk))
+    (return 0)))
+
+;; Fill the five-bus AAudio duplex channel tables at frame done from the context scratch.
+(def adsp_s_sh_aa_dup_chunk_ptrs ((ctx (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (done i64)) -> i64
+  (if (< (len ctx) 400) (return -1))
+  (let* ((stride i64 (* (load-u32 ctx 16) 4)) (cap i64 (load-u32 ctx 20)) (far i64 (load-u32 ctx 24))
+         (spk i64 (load-u32 ctx 28)) (snd i64 (load-u32 ctx 32)) (b i64 (* done 4))
+         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 288) b) cap stride 0))
+         (_c i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 304) b) far stride cap))
+         (_d i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 320) b) spk stride 0))
+         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 328) b) snd stride spk)))
+    (ptr-put-u64! in_ptrs (+ cap far) (+ (load-u64 ctx 312) b))
+    (return 0)))
+
+;; Fill the five-bus CoreAudio duplex tables at frame done; speaker channels come from
+;; the 16-byte output buffer descriptors and the rest from context scratch.
+(def adsp_s_sh_ca_dup_chunk_ptrs ((ctx (slice u8)) (io_bufs (slice u8)) (in_ptrs (ptr u64 mut)) (out_ptrs (ptr u64 mut)) (done i64)) -> i64
+  (if (< (len ctx) 320) (return -1))
+  (let* ((stride i64 (* (load-u32 ctx 12) 4)) (cap i64 (load-u32 ctx 16)) (far i64 (load-u32 ctx 20))
+         (spk i64 (load-u32 ctx 24)) (snd i64 (load-u32 ctx 28)) (b i64 (* done 4)) (c i64 0)
+         (_a i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 232) b) cap stride 0))
+         (_d i64 (call-leaf adsp_s_sh_fill_ptrs in_ptrs (+ (load-u64 ctx 240) b) far stride cap))
+         (_e i64 (call-leaf adsp_s_sh_fill_ptrs out_ptrs (+ (load-u64 ctx 264) b) snd stride spk)))
+    (ptr-put-u64! in_ptrs (+ cap far) (+ (load-u64 ctx 256) b))
+    (while (< c spk)
+      (ptr-put-u64! out_ptrs c (+ (load-u64 io_bufs (+ (* c 16) 8)) b))
+      (set! c (+ c 1)))
+    (return 0)))
+
+;; Finish a duplex far-end block after the C FIFO pop: count and zero an underflow tail,
+;; then deinterleave. Pairs are frames|got<<32 and chans|h_max<<32; off is the counter offset.
+(def adsp_s_sh_dup_far_finish ((ilv (ptr u32 mut)) (planar (ptr u32 mut)) (acct (slice u8 mut)) (fr_got i64) (ch_h i64) (off i64)) -> i64
+  (let* ((frames i64 (call-leaf sh-lo fr_got)) (got i64 (shr fr_got 32))
+         (chans i64 (call-leaf sh-lo ch_h)))
+    (if (< got frames)
+      (progn
+        (call-leaf sh-stat-add acct off (- frames got))
+        (call-leaf adsp_s_sh_zero_u32 ilv (* got chans) (* (- frames got) chans))))
+    (return (call-leaf adsp_s_sh_deinterleave planar ilv ch_h frames))))
+
+;; Finish AAudio duplex capture assembly after the C FIFO pops: remember the last fresh
+;; frame, count and zero a short tail, and finish validity. Pairs are frames|got<<32 and
+;; out_pos|chans<<32. Returns pending_next_gap, plus 2 when a fresh frame was remembered.
+(def adsp_s_sh_aa_dup_cap_finish ((ilv (ptr u32 mut)) (last (ptr u32 mut)) (val (ptr u32 mut)) (acct (slice u8 mut)) (fr_got i64) (pos_ch i64) (pend i64)) -> i64
+  (let* ((frames i64 (call-leaf sh-lo fr_got)) (got i64 (shr fr_got 32))
+         (out_pos i64 (call-leaf sh-lo pos_ch)) (ch i64 (shr pos_ch 32))
+         (end_pos i64 (+ out_pos got)))
+    (if (> got 0) (call-leaf adsp_s_sh_copy_u32 last 0 ilv (* (- end_pos 1) ch) ch))
+    (if (< end_pos frames)
+      (progn
+        (call-leaf adsp_s_sh_zero_u32 ilv (* end_pos ch) (* (- frames end_pos) ch))
+        (call-leaf sh-stat-add acct 32 (- frames end_pos))))
+    (let ((pg i64 (call-leaf adsp_s_sh_aa_dup_val_finish val out_pos got frames pend)))
+      (return (+ pg (if (> got 0) 2 0))))))
+
+;; Assemble a disconnected AAudio duplex capture block: zeros, all-invalid validity,
+;; and the zero-filled account. fr_ch is frames|chans<<32.
+(def adsp_s_sh_aa_dup_cap_disconn ((ilv (ptr u32 mut)) (val (ptr u32 mut)) (acct (slice u8 mut)) (fr_ch i64)) -> i64
+  (let* ((frames i64 (call-leaf sh-lo fr_ch))
+         (_z i64 (call-leaf adsp_s_sh_zero_u32 ilv 0 (* frames (shr fr_ch 32))))
+         (_v i64 (call-leaf adsp_s_sh_val_fill val frames 0)))
+    (return (call-leaf sh-stat-add acct 32 frames))))
+
+;; Count valid and invalid frames in a rendered CoreAudio duplex block into duplex
+;; stats (valid@32, invalid@40) when present.
+(def adsp_s_sh_ca_dup_send_acct ((val (ptr u32)) (dstats (slice u8 mut)) (done i64)) -> i64
+  (if (< (len dstats) 48) (return 0))
+  (let* ((vf i64 (call-leaf adsp_s_sh_val_count val done))
+         (_a i64 (call-leaf sh-stat-add dstats 32 vf)))
+    (return (call-leaf sh-stat-add dstats 40 (- done vf)))))
+
+;; Fill the fallback struct adsp_aa_stream_info (36 B, already zeroed by C) used when
+;; no platform open operation exists: PCM float, requested rate and channels, and a
+;; buffer capacity capped at 512 frames. req_spk is requested rate|speaker<<32.
+(def adsp_s_sh_aa_default_info ((info (slice u8 mut)) (req_spk i64) (h_max i64)) -> i64
+  (if (< (len info) 36) (return -1))
+  (put-u32! info 0 2) (put-u32! info 4 (call-leaf sh-lo req_spk))
+  (put-u32! info 8 (shr req_spk 32))
+  (put-u32! info 24 (if (< h_max 512) h_max 512))
+  (return 0))

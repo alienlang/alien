@@ -1,0 +1,328 @@
+;;; Direct C-ABI tests of the mobile shim leaves, linked by native_shim_test.aln.
+;;; Byte offsets are pinned against the C structs by the production shims.
+
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+
+(extern-c aa-init "adsp_s_sh_aa_ctx_init"
+  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr i64) (slab i64) (mf i64) (stats i64)) -> i64)
+(extern-c ca-init "adsp_s_sh_ca_ctx_init"
+  ((ctx c-ptr) (size i64) (vt c-ptr) (vs i64) (hs i64) (io i64) (vr i64) (slab i64) (mf i64) (stats i64)) -> i64)
+(extern-c aa-mgr "adsp_s_sh_aa_mgr_init" ((mgr c-ptr) (n i64) (ops c-ptr) (os i64) (hs i64) (v i64) (q i64) (w i64)) -> i64)
+(extern-c ca-mgr "adsp_s_sh_ca_mgr_init" ((mgr c-ptr) (n i64) (ops c-ptr) (os i64) (hs i64) (v i64) (q i64)) -> i64)
+(extern-c aa-dup-init "adsp_s_sh_aa_dup_ctx_init"
+  ((ctx c-ptr) (n i64) (vt c-ptr) (vs i64) (ops c-ptr) (os i64) (p c-ptr) (dims i64) (hc i64) (lh i64) (mr i64)) -> i64)
+(extern-c ca-dup-init "adsp_s_sh_ca_dup_ctx_init"
+  ((ctx c-ptr) (n i64) (vt c-ptr) (vs i64) (p c-ptr) (dims i64) (hm i64) (rate i64)) -> i64)
+
+(extern-c aa-gate "adsp_s_sh_aa_cb_gate" ((st c-ptr) (n i64) (audio c-ptr) (dec i64) (err i64) (fs i64)) -> i64)
+(extern-c aa-dup-gate "adsp_s_sh_aa_dup_cb_gate" ((st c-ptr) (n i64) (audio c-ptr) (dec i64) (err i64) (fs i64)) -> i64)
+(extern-c ca-gate "adsp_s_sh_ca_cb_gate" ((st c-ptr) (n i64) (dec i64) (oversize i64) (err i64)) -> i64)
+(extern-c ca-dup-gate "adsp_s_sh_ca_dup_cb_gate" ((st c-ptr) (n i64) (dec i64) (err i64)) -> i64)
+(extern-c core-valid "adsp_s_sh_core_val_prep"
+  ((ctx c-ptr) (n i64) (st c-ptr) (sn i64) (val c-ptr) (frames i64) (flags i64) (diag i64)) -> i64)
+
+(extern-c aa-chunk "adsp_s_sh_aa_chunk_prep" ((ctx c-ptr) (n i64) (in c-ptr) (out c-ptr) (planar c-ptr) (ilv c-ptr) (fc i64) (ok i64)) -> i64)
+(extern-c ca-chunk "adsp_s_sh_ca_chunk_ptrs" ((ctx c-ptr) (n i64) (ib c-ptr) (ni i64) (ob c-ptr) (no i64) (in c-ptr) (out c-ptr) (fm i64)) -> i64)
+(extern-c aa-dup-chunk "adsp_s_sh_aa_dup_chunk_ptrs" ((ctx c-ptr) (n i64) (in c-ptr) (out c-ptr) (done i64)) -> i64)
+(extern-c ca-dup-chunk "adsp_s_sh_ca_dup_chunk_ptrs" ((ctx c-ptr) (n i64) (ob c-ptr) (no i64) (in c-ptr) (out c-ptr) (done i64)) -> i64)
+
+(extern-c far-finish "adsp_s_sh_dup_far_finish" ((ilv c-ptr) (pl c-ptr) (st c-ptr) (n i64) (fg i64) (ch i64) (off i64)) -> i64)
+(extern-c cap-finish "adsp_s_sh_aa_dup_cap_finish" ((ilv c-ptr) (last c-ptr) (v c-ptr) (st c-ptr) (n i64) (fg i64) (pc i64) (pend i64)) -> i64)
+(extern-c cap-disconnect "adsp_s_sh_aa_dup_cap_disconn" ((ilv c-ptr) (v c-ptr) (st c-ptr) (n i64) (fc i64)) -> i64)
+(extern-c send-account "adsp_s_sh_ca_dup_send_acct" ((v c-ptr) (st c-ptr) (n i64) (done i64)) -> i64)
+(extern-c default-info "adsp_s_sh_aa_default_info" ((info c-ptr) (n i64) (rs i64) (h i64)) -> i64)
+
+;; Pack fixtures that fit Alien i64. The runner's C caller covers bit 31 of the high word.
+(def- pack ((lo i64) (hi i64)) -> i64
+  (fx+ lo (fxshl hi 32)))
+
+;; Write or compare sequential words, including the sentinels beyond each output.
+(def- write32 ((p int) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i32 p 0 (car xs)) (write32 (+ p 4) (cdr xs)))))
+
+(def- words32? ((p int) (xs (list i64))) -> bool !ffi
+  (or (null xs) (and (= (ffi-read-u32 p 0) (car xs)) (words32? (+ p 4) (cdr xs)))))
+
+(def- words64? ((p int) (xs (list int))) -> bool !ffi
+  (or (null xs) (and (= (ffi-read-i64 p 0) (car xs)) (words64? (+ p 8) (cdr xs)))))
+
+;; Write expected fields into a reference image built independently of the leaf.
+(def- fields32 ((p int) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i32 p (car xs) (car (cdr xs))) (fields32 p (cdr (cdr xs))))))
+
+(def- fields64 ((p int) (xs (list int))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i64 p (car xs) (car (cdr xs))) (fields64 p (cdr (cdr xs))))))
+
+(def- check ((ok bool) (label str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] mobile shim leaf: " label)) 1)))
+
+;; Core contexts copy the vtable, normalize validity, and preserve both packed words.
+;; Poisoned gate and teardown fields exercise sh-gate-init, and bit 31 exercises sh-lo.
+(def- core-inits ((ctx int) (ref int) (vt int)) -> i64 (!ffi !io)
+  (let* ((hs (pack 64 2)) (io (pack 2147483649 4)) (vr (pack 2147483648 96000)))
+    (ffi-memset vt 37 144)
+    (ffi-memset ctx 90 288) (ffi-memset ref 90 288)
+    (let ((short (and (= (aa-init ctx 263 vt 144 hs io vr 111 32 222) -1)
+                      (= (ca-init ctx 280 vt 143 hs io vr 111 32 222) -1)
+                      (= (compare ctx ref 288) 0))))
+      (fields32 ref (list 0 2 4 0 8 0 12 0 16 64 20 2 24 2147483649 28 4 32 1 192 32 196 96000))
+      (fields64 ref (list 184 111 240 222))
+      (ffi-memset (+ ref 40) 37 144)
+      (let ((aa (check (and short (= (aa-init ctx 264 vt 144 hs io vr 111 32 222) 0)
+                            (= (compare ctx ref 288) 0)) "AAudio core init and short slices")))
+        (ffi-memset ctx 90 288) (ffi-memset ref 90 288)
+        (fields32 ref (list 0 2 4 0 8 0 12 64 16 2 20 2147483649 24 4 28 1 32 96000 192 32 224 2))
+        (fields64 ref (list 184 111 256 222))
+        (ffi-memset (+ ref 40) 37 144)
+        (fx+ aa (check (and (= (ca-init ctx 280 vt 144 hs io vr 111 32 222) 0)
+                            (= (compare ctx ref 288) 0)) "CoreAudio core init and extra outputs"))))))
+
+;; AAudio and CoreAudio manager defaults, explicit timeouts, copy extent and absent ops.
+(def- managers ((mgr int) (ref int) (ops int)) -> i64 (!ffi !io)
+  (ffi-memset ops 61 64)
+  (ffi-memset mgr 90 296) (ffi-memset ref 90 296)
+  (let ((short (and (= (aa-mgr mgr 287 ops 64 (pack 0 3) 7 0 0) -1)
+                    (= (ca-mgr mgr 207 ops 32 (pack 0 3) 7 0) -1)
+                    (= (compare mgr ref 296) 0))))
+    (ffi-memset ref 0 288) (ffi-memset ref 61 64)
+    (fields32 ref (list 252 4096 256 3 260 1))
+    (fields64 ref (list 264 500000000 272 1000000000))
+    (let ((aa (check (and short (= (aa-mgr mgr 288 ops 64 (pack 0 3) 7 0 0) 0)
+                         (= (compare mgr ref 296) 0)) "AAudio manager defaults and ops copy")))
+      (ffi-memset mgr 90 296) (ffi-memset ref 90 296) (ffi-memset ref 0 208)
+      (fields32 ref (list 180 73 184 17 188 1)) (ffi-write-i64 ref 192 701)
+      (let ((ca (check (and (= (ca-mgr mgr 208 0 0 (pack 73 17) 1 701) 0)
+                           (= (compare mgr ref 296) 0)) "CoreAudio manager explicit configuration")))
+        (fx+ aa (fx+ ca
+          (check (and (= (ca-mgr mgr 208 ops 32 (pack 0 2) 0 0) 0)
+                      (= (compare mgr ops 32) 0) (= (ffi-read-i64 mgr 32) 0)
+                      (= (ffi-read-u32 mgr 180) 4096) (= (ffi-read-u32 mgr 184) 2)
+                      (= (ffi-read-u32 mgr 188) 0) (= (ffi-read-i64 mgr 192) 500000000)
+                      (= (aa-mgr mgr 288 0 0 (pack 511 4) 0 91 123) 0)
+                      (= (ffi-read-i64 mgr 0) 0) (words32? (+ mgr 252) (list 511 4 0))
+                      (words64? (+ mgr 264) (list 91 123)))
+                 "manager explicit AAudio timeouts and CoreAudio defaults")))))))
+
+;; Distinct bus sizes and pointers catch swapped fields. Compare all bytes, including padding.
+(def- duplex-inits ((ctx int) (ref int) (vt int) (ops int) (p int)) -> i64 (!ffi !io)
+  (ffi-memset vt 37 144) (ffi-memset ops 61 32)
+  (fields64 p (list 0 11 8 22 16 33 24 44 32 55 40 66 48 77))
+  (ffi-memset ctx 90 408) (ffi-memset ref 90 408)
+  (let* ((dims 67305985)
+         (lh (pack 9 128))
+         (mr (pack 13 44101))
+         (short (and (= (aa-dup-init ctx 400 vt 144 ops 31 p dims 64 lh mr) -1)
+                     (= (ca-dup-init ctx 320 vt 144 0 dims mr 44100) -1)
+                     (= (compare ctx ref 408) 0))))
+    (ffi-memset ref 0 400) (ffi-memset (+ ref 48) 37 144) (ffi-memset (+ ref 216) 61 32)
+    (fields32 ref (list 0 2 16 64 20 1 24 2 28 3 32 4 36 64 40 9 44 128 200 13 204 44101))
+    (fields64 ref (list 192 11 208 22 248 33 256 44 264 55 368 66 376 77))
+    (let ((aa (check (and short (= (aa-dup-init ctx 400 vt 144 ops 32 p dims 64 lh mr) 0)
+                         (= (compare ctx ref 408) 0)
+                         (= (aa-dup-init ctx 400 vt 144 ops 32 p dims (pack 64 128) lh mr) 0)
+                         (= (ffi-read-u32 ctx 36) 128)) "AAudio duplex init and capacity fallback")))
+      (ffi-memset ctx 90 408) (ffi-memset ref 90 408)
+      (ffi-memset ref 0 320) (ffi-memset (+ ref 40) 37 144)
+      (fields32 ref (list 0 2 12 64 16 1 20 2 24 3 28 4 32 44100 192 13))
+      (fields64 ref (list 184 11 200 22 208 33 216 44 224 55 304 66 312 77))
+      (fx+ aa (check (and (= (ca-dup-init ctx 320 vt 144 p dims (pack 64 13) 44100) 0)
+                          (= (compare ctx ref 408) 0)) "CoreAudio duplex init and pull routing")))))
+
+;; Build the reference gate response from the public callback contract. AAudio core alone
+;; counts held/closed validation errors. Only a valid closed block can be silenced.
+(def- aa-gate-case ((st int) (audio int) (frames i64) (dec i64) (err i64) (duplex bool)) -> bool !ffi
+  (ffi-memset st 0 96) (ffi-memset audio 90 128)
+  (let* ((n (if (and (= dec 2) (= err 0)) (* frames 2) 0))
+         (act (cond ((= dec 0) 0) ((and (= dec 2) (= err 0)) 2) (t 1)))
+         (r (if duplex (aa-dup-gate st 96 audio dec err (pack frames 2)) (aa-gate st 96 audio dec err (pack frames 2)))))
+    (and (= r act)
+         (words64? st (list (if (and (= dec 0) (not duplex)) 1 0) 0 (if (= dec 2) 1 0) (if (= dec 1) 1 0)
+                            (if (and (not duplex) (not (= dec 0)) (= err 1)) 1 0)
+                            (if (and (not duplex) (not (= dec 0)) (= err 2)) 1 0) 0 0 0 0 0 0))
+         (silence-span? audio n 0))))
+
+;; Check the entire audio area so an accidental extra write also fails.
+(def- silence-span? ((p int) (n i64) (i i64)) -> bool !ffi
+  (or (= i 32) (and (= (ffi-read-u32 p (fx* i 4)) (if (< i n) 0 1515870810))
+                   (silence-span? p n (fx+ i 1)))))
+
+;; Each CoreAudio gate decision sees success, bad buffers, and oversized requests.
+(def- ca-gate-case ((st int) (dec i64) (err i64) (duplex bool)) -> bool !ffi
+  (ffi-memset st 0 96)
+  (let* ((big (= err -10874))
+         (act (cond ((= dec 0) 0) ((= dec 1) 1) (big 2) ((= err -50) 3) (t 4)))
+         (r (if duplex (ca-dup-gate st 96 dec err) (ca-gate st 96 dec (if big 1 0) err))))
+    (and (= r act)
+         (words64? st (list (if (and (= dec 0) (not duplex)) 1 0) 0 (if (= dec 2) 1 0) (if (= dec 1) 1 0)
+                            (if (and (not duplex) (not (= dec 0)) big) 1 0)
+                            (if (and (not duplex) (not (= dec 0)) (= err -50)) 1 0) 0 0 0 0 0 0)))))
+
+;; Vary frame count, including zero, across every AAudio gate and validation combination.
+(def- aa-gate-frames ((st int) (audio int) (dec i64) (err i64) (frames (list i64))) -> i64 (!ffi !io)
+  (if (null frames)
+    0
+    (+ (check (aa-gate-case st audio (car frames) dec err nil) "AAudio core gate")
+       (check (aa-gate-case st audio (car frames) dec err t) "AAudio duplex gate")
+       (aa-gate-frames st audio dec err (cdr frames)))))
+
+;; Cover the cross product of three gate decisions and three validation outcomes.
+(def- gate-cases ((st int) (audio int) (i i64)) -> i64 (!ffi !io)
+  (if (= i 9)
+    0
+    (let* ((dec (fx/ i 3)) (err (fxmod i 3))
+           (status (cond ((= err 1) -10874) ((= err 2) -50) (t 0))))
+      (+ (aa-gate-frames st audio dec err (list 0 1 3 15))
+         (check (ca-gate-case st dec status nil) "CoreAudio core gate")
+         (check (ca-gate-case st dec status t) "CoreAudio duplex gate")
+         (gate-cases st audio (fx+ i 1))))))
+
+;; Cover every combination of the three validity flags and preserve the audio sentinel.
+(def- validity-cases ((ctx int) (st int) (audio int) (flags i64)) -> i64 (!ffi !io)
+  (if (= flags 8)
+    0
+    (progn
+      (ffi-memset audio 90 16) (ffi-memset st 0 96) (ffi-memset ctx 90 264)
+      (let* ((has (= (fxmod flags 2) 1)) (usable (>= (fxmod flags 4) 2))
+             (gap (or (>= flags 4) (and has (not usable))))
+             (last (if gap 1 0)) (first (if (and usable (not gap)) 1065353216 0))
+             (rest (if usable 1065353216 0)))
+        (fx+ (check (and (= (core-valid ctx 264 st 96 audio 3 flags 232) last)
+                         (= (ffi-read-u32 ctx 232) last) (= (ffi-read-i64 st 64) last)
+                         (words32? audio (if has (list first rest rest 1515870810)
+                                             (list 1515870810 1515870810 1515870810 1515870810))))
+                    "core validity, gap diagnostic and tally")
+             (validity-cases ctx st audio (fx+ flags 1)))))))
+
+;; A telemetry write requires the whole counter to be present.
+(def- gates-and-validity ((ctx int) (st int) (audio int)) -> i64 (!ffi !io)
+  (let ((gates (gate-cases st audio 0)) (validity (validity-cases ctx st audio 0)))
+    (ffi-memset st 0 96)
+    (ffi-write-i32 ctx 232 77)
+    (+ gates validity (check (and (= (aa-gate st 39 audio 1 1 0) 1)
+                                  (= (ffi-read-i64 st 24) 1) (= (ffi-read-i64 st 32) 0)
+                                  (= (aa-gate st 40 audio 1 1 0) 1)
+                                  (= (ffi-read-i64 st 24) 2) (= (ffi-read-i64 st 32) 1)
+                                  (= (aa-gate 0 0 audio 1 2 0) 1)
+                                  (= (core-valid ctx 232 0 0 audio 0 4 232) 1)
+                                  (= (ffi-read-u32 ctx 232) 77))
+                            "short and absent telemetry slices"))))
+
+;; AAudio uses the source chunk offset for deinterleave, validity and planar output stride.
+(def- aa-chunks ((ctx int) (ins int) (outs int) (planar int) (ilv int)) -> i64 (!ffi !io)
+  (fields32 ctx (list 16 8 24 3 28 3 32 1))
+  (fields64 ctx (list 200 1000 208 2000 216 planar 224 3000))
+  (ffi-memset planar 90 64)
+  (write32 ilv (list 1 2 3 4 5 6 7 8 9 10))
+  (ffi-memset ins 0 32) (ffi-memset outs 0 32)
+  (check (and (= (aa-chunk ctx 263 ins outs planar ilv (pack 2 3) 1) -1)
+              (= (aa-chunk ctx 264 ins outs planar ilv (pack 2 3) 1) 0)
+              (words32? planar (list 5 7 9 1515870810))
+              (words32? (+ planar 32) (list 6 8 10 1515870810))
+              (words64? ins (list planar (+ planar 32) 2008 0))
+              (words64? outs (list 3000 3032 3064 0))
+              (= (aa-chunk ctx 264 ins outs planar 0 (pack 3 2) 0) 0)
+              (words64? ins (list 1000 1000 2012 0)))
+         "AAudio planar chunk with and without capture"))
+
+;; Check a sparse capture mask, zero substitution, and split speaker/scratch offsets.
+(def- ca-chunks ((ctx int) (ins int) (outs int) (ib int) (ob int)) -> i64 (!ffi !io)
+  (fields32 ctx (list 12 8 16 2 20 32 24 4 28 0))
+  (fields64 ctx (list 200 1000 208 2000 216 3000))
+  (fields64 ib (list 8 4000 440 5000))
+  (fields64 ob (list 8 6000 24 7000))
+  (ffi-memset ins 0 264) (ffi-memset outs 0 40)
+  (check (and (= (ca-chunk ctx 279 ib 512 ob 32 ins outs (pack 3 134217729)) -1)
+              (= (ca-chunk ctx 280 ib 512 ob 32 ins outs (pack 3 134217729)) 0)
+              (words64? ins (list 4012 1000 1000)) (words64? (+ ins 208) (list 1000 5012 1000 1000 1000 1000 0))
+              (words64? outs (list 6012 7012 3012 3044 0))
+              (progn (fields32 ctx (list 20 3 28 1))
+                     (= (ca-chunk ctx 280 0 0 ob 32 ins outs (pack 2 0)) 0))
+              (words64? ins (list 1000 1000 2008)))
+         "CoreAudio capture mask, validity and extra outputs"))
+
+;; Nonzero frame offsets on each bus distinguish the scratch bases from the current chunk.
+(def- duplex-chunks ((ctx int) (ins int) (outs int) (ob int)) -> i64 (!ffi !io)
+  (fields32 ctx (list 16 8 20 2 24 1 28 2 32 2))
+  (fields64 ctx (list 288 1000 304 2000 312 3000 320 4000 328 5000))
+  (ffi-memset ins 0 40) (ffi-memset outs 0 40)
+  (let ((aa (check (and (= (aa-dup-chunk ctx 399 ins outs 3) -1)
+                       (= (aa-dup-chunk ctx 400 ins outs 3) 0)
+                       (words64? ins (list 1012 1044 2012 3012 0))
+                       (words64? outs (list 4012 4044 5012 5044 0))) "AAudio duplex five-bus offsets")))
+    (fields32 ctx (list 12 8 16 2 20 1 24 2 28 2))
+    (fields64 ctx (list 232 1000 240 2000 256 3000 264 5000))
+    (fields64 ob (list 8 6000 24 7000))
+    (fx+ aa (check (and (= (ca-dup-chunk ctx 319 ob 32 ins outs 5) -1)
+                        (= (ca-dup-chunk ctx 320 ob 32 ins outs 5) 0)
+                        (words64? ins (list 1020 1052 2020 3020 0))
+                        (words64? outs (list 6020 7020 5020 5052 0))) "CoreAudio duplex five-bus offsets"))))
+
+;; Check short tails, remembered frames, disconnection, and validity with seeded counters.
+(def- finish-blocks ((ilv int) (planar int) (st int) (last int) (val int)) -> i64 (!ffi !io)
+  (ffi-memset st 0 112) (ffi-memset planar 90 40)
+  (write32 ilv (list 11 21 12 22 13 23 14 24 99))
+  (ffi-write-i64 st 80 7)
+  (let ((far (check (and (= (far-finish ilv planar st 112 (pack 4 2) (pack 2 5) 80) 0)
+                         (words32? ilv (list 11 21 12 22 0 0 0 0 99))
+                         (words32? planar (list 11 12 0 0 1515870810 21 22 0 0 1515870810))
+                         (= (ffi-read-i64 st 80) 9)
+                         (= (far-finish ilv planar st 112 (pack 4 4) (pack 2 5) 80) 0)
+                         (= (ffi-read-i64 st 80) 9))
+                    "duplex far-end tail, layout and underflow tally")))
+    (write32 ilv (list 11 21 12 22 13 23 14 24 99))
+    (write32 val (list 0 99 99 99 99)) (ffi-write-i64 st 32 5)
+    (let ((cap (check (and (= (cap-finish ilv last val st 112 (pack 4 2) (pack 1 2) 1) 3)
+                           (words32? last (list 13 23))
+                           (words32? ilv (list 11 21 12 22 13 23 0 0 99))
+                           (words32? val (list 0 0 1065353216 0 99)) (= (ffi-read-i64 st 32) 6)
+                           (= (cap-finish ilv last val 0 0 (pack 1 0) (pack 1 2) 1) 1)
+                           (words32? last (list 13 23))
+                           (= (cap-finish ilv last val 0 0 (pack 1 1) (pack 0 2) 0) 2)
+                           (words32? last (list 11 21)))
+                      "AAudio capture fresh frames, repeat, and pending gap")))
+      (write32 val (list 99 99 99 99 99))
+      (fx+ far (fx+ cap
+        (check (and (= (cap-disconnect ilv val st 112 (pack 4 2)) 0)
+                    (words32? ilv (list 0 0 0 0 0 0 0 0 99))
+                    (words32? val (list 0 0 0 0 99)) (= (ffi-read-i64 st 32) 10)
+                    (= (cap-disconnect ilv val 0 0 (pack 0 2)) 0)
+                    (= (ffi-read-i64 st 32) 10)) "AAudio disconnected capture"))))))
+
+;; Count f32 validity at its exact threshold and preserve untouched info fields.
+(def- account-and-info ((st int) (val int) (info int) (ref int)) -> i64 (!ffi !io)
+  (ffi-memset st 0 56) (fields64 st (list 32 5 40 7 48 97))
+  (write32 val (list 0 1056964608 1056964609 1065353216 3212836864 2143289344))
+  (let ((ca (check (and (= (send-account val st 47 6) 0) (words64? (+ st 32) (list 5 7 97))
+                       (= (send-account val st 48 6) 0) (words64? (+ st 32) (list 7 11 97))
+                       (= (send-account 0 st 48 0) 0) (words64? (+ st 32) (list 7 11 97)))
+                  "CoreAudio valid and invalid frames")))
+    (ffi-memset info 90 40) (ffi-memset ref 90 40)
+    (let* ((rs (pack 48001 3))
+           (short (and (= (default-info info 35 rs 511) -1) (= (compare info ref 40) 0))))
+      (fields32 ref (list 0 2 4 48001 8 3 24 511))
+      (fx+ ca (check (and short (= (default-info info 36 rs 511) 0) (= (compare info ref 40) 0)
+                          (= (default-info info 36 rs 512) 0) (= (ffi-read-u32 info 24) 512)
+                          (= (default-info info 36 rs 513) 0) (= (ffi-read-u32 info 24) 512))
+                     "AAudio fallback stream info and capacity clamp")))))
+
+;; Reuse isolated, aligned scratch regions. Each check owns the bytes it reads.
+(def- run-leaves ((p int)) -> i64 (!ffi !io)
+  (let* ((ref (+ p 512)) (vt (+ p 1024)) (ops (+ p 1280)) (ptrs (+ p 1408))
+         (st (+ p 1536)) (ilv (+ p 1664)) (pl (+ p 1792)) (last (+ p 1920)) (val (+ p 1952))
+         (ins (+ p 2048)) (outs (+ p 2368)) (ib (+ p 2496)) (ob (+ p 3072))
+         (a (core-inits p ref vt)) (b (managers p ref ops)) (c (duplex-inits p ref vt ops ptrs))
+         (d (gates-and-validity p st ilv)) (e (aa-chunks p ins outs pl ilv))
+         (f (ca-chunks p ins outs ib ob)) (g (duplex-chunks p ins outs ob))
+         (h (finish-blocks ilv pl st last val)) (i (account-and-info st val p ref)))
+    (+ a b c d e f g h i)))
+
+(def main () -> i64 (!ffi !io)
+  (let ((p (alloc 1 3200)))
+    (if (= p 0)
+      (check nil "scratch allocation")
+      (let ((rc (run-leaves p)))
+        (release p)
+        (if (= rc 0) (print "[OK] mobile shim leaf ABI and behavior"))
+        (if (= rc 0) 0 1)))))
