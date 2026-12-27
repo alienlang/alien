@@ -1,7 +1,7 @@
 ;;; tests/ml/core/regressions/m12_bh3_dist_ckpt_ag_test.aln -- Regression tests for ML-BH3 bug hunt
 ;;; Covers autograd, optim, dist, ckpt, trainer, and rt_dist.h fixes.
 ;;; Run from repo root:
-;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m12_bh3_dist_ckpt_ag_test.aln --run main
+;;;   ./build/alien -O1 --lib-dir lib --file tests/ml/core/regressions/m12_bh3_dist_ckpt_ag_test.aln --run xa-cli-main
 
 (import str :as s)
 (import sh :as sh)
@@ -524,3 +524,9 @@
     (print (cat "active_handles=" (str leaked) " fails=" (str fails)))
     (tk/finish! (and (fx= fails 0) (fx= leaked 0)) "M12_BH3_ALL_TESTS_PASSED"
                 (cat "M12_BH3_FAILED: " (str fails) " failed cases, " (str leaked) " leaked handles"))))
+
+;; Script entry point for the CPU suite; B12 compiles its mock drivers with cc, so no cc is a whole-suite skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (if (null (sh/which "cc"))
+    (progn (tk/skip-suite! "m12_bh3_dist_ckpt_ag_test" "cc not found") 0)
+    (main)))
