@@ -44,6 +44,7 @@
           raftlogimpl-pk raftlogimpl-lt raftlogimpl-snap raftlogimpl-blocks raftlogimpl-cur-block raftlogimpl-tail make-raftlogimpl
           logentryimpl-term logentryimpl-index logentryimpl-kind-b logentryimpl-data make-logentryimpl
           raft-log-commit-one raft-log-commit-last raft-log-tail-meta raft-log-slice raft-log-slice-bytes
+          LogChunk raft-log-chunk-at raft-log-chunk-entry
           raft-log-append-one raft-log-append-list raft-log-truncate-from raft-log-find-first-term raft-log-find-last-term
           raft-log-recompute-peers raft-log-last-conf-index raft-log-compact raft-log-apply-entries
           raft-encode-state raft-decode-state raft-encode-rpc raft-decode-rpc)
@@ -456,21 +457,19 @@
   (def raft-peers-contains ((peers (list i64)) (id i64)) -> bool
     (cond ((null peers) nil) ((fx= (car peers) id) t) ((fx> (car peers) id) nil) (t (raft-peers-contains (cdr peers) id))))
 
-  ;; Tail-recursive sorted peer insertion preserving orig when id is already present.
-  (def- peers-add-loop ((orig (list i64)) (ps (list i64)) (id i64) (acc (list i64))) -> (list i64)
-    (cond ((null ps) (_cu/rev-onto acc (list id))) ((fx= (car ps) id) orig)
-          ((fx< id (car ps)) (_cu/rev-onto acc (cons id ps))) (t (peers-add-loop orig (cdr ps) id (cons (car ps) acc)))))
+  ;; Tail-recursive sorted peer edit preserving orig when an insertion or removal changes nothing.
+  (def- peers-edit-loop ((orig (list i64)) (ps (list i64)) (id i64) (add? bool) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ps) (if add? (_cu/rev-onto acc (list id)) orig))
+      ((fx= (car ps) id) (if add? orig (_cu/rev-onto acc (cdr ps))))
+      ((fx< id (car ps)) (if add? (_cu/rev-onto acc (cons id ps)) orig))
+      (t (peers-edit-loop orig (cdr ps) id add? (cons (car ps) acc)))))
 
   ;; Insert id into a sorted peer list in O(1) stack (no-op if already present).
-  (def raft-peers-add ((peers (list i64)) (id i64)) -> (list i64) (peers-add-loop peers peers id nil))
-
-  ;; Tail-recursive sorted peer removal preserving orig when id is absent.
-  (def- peers-rem-loop ((orig (list i64)) (ps (list i64)) (id i64) (acc (list i64))) -> (list i64)
-    (cond ((null ps) orig) ((fx= (car ps) id) (_cu/rev-onto acc (cdr ps)))
-          ((fx> (car ps) id) orig) (t (peers-rem-loop orig (cdr ps) id (cons (car ps) acc)))))
+  (def raft-peers-add ((peers (list i64)) (id i64)) -> (list i64) (peers-edit-loop peers peers id t nil))
 
   ;; Remove id from a sorted peer list in O(1) stack (no-op if absent).
-  (def raft-peers-remove ((peers (list i64)) (id i64)) -> (list i64) (peers-rem-loop peers peers id nil))
+  (def raft-peers-remove ((peers (list i64)) (id i64)) -> (list i64) (peers-edit-loop peers peers id nil nil))
 
   ;; Apply a single-server ConfChange to peers, refusing invalid or empty configurations.
   (def raft-apply-conf-change ((peers (list i64)) (cc ConfChange) (max-peers i64)) -> (r/Result (list i64) str)
@@ -490,10 +489,17 @@
   ;; Compacted replicated log operations (32-entry columnar LogChunks)
   ;; ---------------------------------------------------------------------------
 
-  ;; Read LogChunk at chunk index ci from 2-level block spine (32 chunks = 1024 entries per block).
-  (def- chunk-at-raw ((blocks (vec (vec LogChunk))) (cb (vec LogChunk)) (ci i64)) -> LogChunk
-    (let ((bi (fxshr ci 5)))
-      (vec-ref (if (fx< bi (len blocks)) (vec-ref blocks bi) cb) (fxand ci 31))))
+  ;; Inline LogChunk read at chunk index ci from the 2-level block spine (32 chunks = 1024 entries per block).
+  (defmacro chunk-at-raw (blocks cb ci)
+    `(let* ((blocks# ,blocks) (cb# ,cb) (ci# ,ci) (bi# (fxshr ci# 5)))
+       (vec-ref (if (fx< bi# (len blocks#)) (vec-ref blocks# bi#) cb#) (fxand ci# 31))))
+
+  ;; Resolve a full chunk by its zero-based slot, returning nil for a tail or raw log.
+  (def raft-log-chunk-at ((lg RaftLog) (slot i64)) -> (? LogChunk)
+    (let ((ci (fxshr slot 5)))
+      (if (and (fx>= ci 0) (fx< ci (fxshr (raftlogimpl-pk lg) 14)))
+        (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) ci)
+        nil)))
 
   ;; Read exact term at in-chunk offset off (0..31), using O(1) const-term fast path when uniform.
   (def- chunk-term ((ch LogChunk) (off i64)) -> i64
@@ -502,7 +508,7 @@
 
   ;; Reconstruct LogEntry at in-chunk offset off (0..31) and 1-based log index idx.
   ;; uniform-len == -18 packs 32 reversed 16-byte EntryNormal payloads contiguously in data.
-  (def- chunk-entry ((ch LogChunk) (off i64) (idx i64)) -> LogEntry
+  (def raft-log-chunk-entry ((ch LogChunk) (off i64) (idx i64)) -> LogEntry
     (let ((ct (logchunk-const-term ch))
           (ul (logchunk-uniform-len ch)))
       (cond
@@ -534,7 +540,7 @@
     (if (fx>= slot bc)
       (let ((tl (raftlogimpl-tail lg)) (ri (fx- (fx- cnt 1) slot)))
         (cond ((fx= ri 0) (car tl)) ((fx= ri 1) (cadr tl)) (t (nth ri tl))))
-      (chunk-entry (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr slot 5)) (fxand slot 31) idx)))
+      (raft-log-chunk-entry (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr slot 5)) (fxand slot 31) idx)))
 
   ;; Term at 0-based slot of lg (callers keep slot in [0, count)); index-free for wrapped snapshot parity.
   (def- log-slot-term ((lg RaftLog) (slot i64)) -> i64
@@ -658,7 +664,7 @@
              (p1 (bytes-u56-at d 7)))
         (pack-u16-loop (cdr es) (strbuf-push-u16! (strbuf-push-u56! (strbuf-push-u56! sb p0) p1) p2)))))
 
-  ;; Pack 32 uniform-length EntryNormal payloads into one contiguous strbuf.
+  ;; Pack 32 uniform-length EntryNormal payloads into one contiguous strbuf (bulk push-str copy per payload).
   (def- pack-ustr-loop ((es (list LogEntry)) (sb !strbuf)) -> str
     (if (null es) (strbuf-to-str sb) (pack-ustr-loop (cdr es) (strbuf-push-str! sb (logentryimpl-data (car es))))))
 
@@ -856,45 +862,48 @@
   (def raft-log-append-list ((lg RaftLog) (es (list LogEntry))) -> RaftLog
     (if (null es) lg (raft-log-append-list (raft-log-append-one lg (car es)) (cdr es))))
 
-  ;; Collect entries from 0-based slot hi down to lo (inclusive) into ascending list order.
-  (def- slice-rev-loop ((lg RaftLog) (si1 i64) (lo i64) (hi i64) (acc (list LogEntry))) -> (list LogEntry)
-    (if (fx< hi lo)
-      acc
-      (slice-rev-loop lg si1 lo (fx- hi 1) (cons (log-slot-entry lg hi (fx+ si1 hi)) acc))))
+  ;; Collect chunk slots [i..end) within rem; a negative next slot means the budget stopped it.
+  (def- slice-chunk-bytes ((ch LogChunk) (si1 i64) (i i64) (end i64) (rem i64) (acc (list LogEntry)))
+    -> (values i64 i64 (list LogEntry))
+    (if (fx>= i end) (values i rem acc)
+      (let* ((e (raft-log-chunk-entry ch (fxand i 31) (fx+ si1 i))) (cost (fx+ 21 (len (logentryimpl-data e)))))
+        (if (fx> cost rem) (values -1 rem acc)
+          (slice-chunk-bytes ch si1 (fx+ i 1) end (fx- rem cost) (cons e acc))))))
 
-  ;; Return up to max-n uncompacted entries starting at from-idx.
-  (def raft-log-slice ((lg RaftLog) (from-idx i64) (max-n i64)) -> (list LogEntry)
-    (let ((si (raftlog-snap-index lg))
-          (cnt (log-eff-count lg)))
-      (if (or (fx<= max-n 0) (fx<= from-idx si))
-        nil
-        (let ((d (fx- from-idx si)))
-          (if (or (fx<= d 0) (fx> d cnt))
-            nil
-            (let* ((start (fx- d 1))
-                   (avail (fx- cnt start))
-                   (take (if (fx< max-n avail) max-n avail)))
-              (if (fx= take 1)
-                (list (log-slot-entry lg start from-idx))
-                (slice-rev-loop lg (fx+ si 1) start (fx- (fx+ start take) 1) nil))))))))
+  ;; Collect entries from slot i up to end within rem, resolving each full chunk from the spine only once.
+  (def- slice-bytes-loop ((lg RaftLog) (si1 i64) (bc i64) (i i64) (end i64) (rem i64) (acc (list LogEntry))) -> (list LogEntry)
+    (cond
+      ((fx>= i end) (reverse acc))
+      ((fx< i bc)
+       (let* ((seg-end (let ((ce (fx+ (fxand i -32) 32))) (if (fx< ce end) ce end)))
+              (ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))))
+         (bind ((i2 i64) (rem2 i64) (acc2 (list LogEntry))) (slice-chunk-bytes ch si1 i seg-end rem acc)
+           (if (fx< i2 0) (reverse acc2) (slice-bytes-loop lg si1 bc i2 end rem2 acc2)))))
+      (t
+       (let* ((e (log-slot-entry lg i (fx+ si1 i))) (cost (fx+ 21 (len (logentryimpl-data e)))))
+         (if (fx> cost rem) (reverse acc)
+           (slice-bytes-loop lg si1 bc (fx+ i 1) end (fx- rem cost) (cons e acc)))))))
 
-  ;; Collect entries from slot i up to end (exclusive) within byte budget rem, always keeping at least one entry.
-  (def- slice-bytes-loop ((lg RaftLog) (si1 i64) (i i64) (end i64) (rem i64) (acc (list LogEntry))) -> (list LogEntry)
-    (if (fx>= i end) (reverse acc)
-      (let* ((e (log-slot-entry lg i (fx+ si1 i))) (cost (fx+ 21 (len (logentry-data e)))))
-        (if (and (pairp acc) (fx> cost rem)) (reverse acc)
-          (slice-bytes-loop lg si1 (fx+ i 1) end (if (fx<= rem cost) 0 (fx- rem cost)) (cons e acc))))))
-
-  ;; Return up to max-n uncompacted entries starting at from-idx whose encoded wire size fits in max-bytes,
-  ;; always returning at least 1 entry when one exists at from-idx.
-  (def raft-log-slice-bytes ((lg RaftLog) (from-idx i64) (max-n i64) (max-bytes i64)) -> (list LogEntry)
+  ;; Shared bounds and chunk-segment collection for both public slice forms.
+  (def- log-slice-impl ((lg RaftLog) (from-idx i64) (max-n i64) (rem i64)) -> (list LogEntry)
     (let ((si (raftlog-snap-index lg)) (cnt (log-eff-count lg)))
       (if (or (fx<= max-n 0) (fx<= from-idx si)) nil
         (let ((d (fx- from-idx si)))
           (if (or (fx<= d 0) (fx> d cnt)) nil
-            (let* ((start (fx- d 1)) (avail (fx- cnt start)) (take (if (fx< max-n avail) max-n avail)))
-              (if (fx= take 1) (list (log-slot-entry lg start from-idx))
-                (slice-bytes-loop lg (fx+ si 1) start (fx+ start take) (if (fx< max-bytes 0) 0 max-bytes) nil))))))))
+            (let* ((start (fx- d 1)) (avail (fx- cnt start)) (take (if (fx< max-n avail) max-n avail))
+                   (first (log-slot-entry lg start from-idx)) (acc (list first)))
+              (if (fx= take 1) acc
+                (slice-bytes-loop lg (fx+ si 1) (log-chunked-bc lg cnt) d (fx+ start take)
+                                  (fx- rem (fx+ 21 (len (logentryimpl-data first)))) acc))))))))
+
+  ;; Return up to max-n uncompacted entries. The largest fixnum exceeds the wire size of any stored log.
+  (def raft-log-slice ((lg RaftLog) (from-idx i64) (max-n i64)) -> (list LogEntry)
+    (log-slice-impl lg from-idx max-n (raft-fixnum-max)))
+
+  ;; Return up to max-n uncompacted entries starting at from-idx whose encoded wire size fits in max-bytes,
+  ;; always returning at least 1 entry when one exists at from-idx.
+  (def raft-log-slice-bytes ((lg RaftLog) (from-idx i64) (max-n i64) (max-bytes i64)) -> (list LogEntry)
+    (log-slice-impl lg from-idx max-n (if (fx< max-bytes 0) 0 max-bytes)))
 
   ;; Rebuild a fresh pvec holding slots [i, end) from pv.
   (def- copy-pvec-range ((pv (pvec LogEntry)) (i i64) (end i64) (dst (pvec LogEntry))) -> (pvec LogEntry)
@@ -906,7 +915,7 @@
 
   ;; Unpack slots [i..end) of chunk ch into a reversed tail list.
   (def- unpack-chunk-prefix ((ch LogChunk) (base-idx i64) (i i64) (end i64) (acc (list LogEntry))) -> (list LogEntry)
-    (if (fx>= i end) acc (unpack-chunk-prefix ch base-idx (fx+ i 1) end (cons (chunk-entry ch i (fx+ base-idx i)) acc))))
+    (if (fx>= i end) acc (unpack-chunk-prefix ch base-idx (fx+ i 1) end (cons (raft-log-chunk-entry ch i (fx+ base-idx i)) acc))))
 
   ;; Truncate chunked RaftLog down to keep entries (0 < keep < cnt), reclaiming dead blocks and chunks.
   (def- truncate-chunked ((si0 i64) (sn LogSnap) (cnt i64) (bc i64) (blks (vec (vec LogChunk)))
@@ -958,54 +967,73 @@
                                      (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (raftlogimpl-tail lg) (fx- d 1)))))))
         (truncate-raw lg sn from-idx))))
 
-  ;; Walk backward from slot i while entry term equals target-term to find earliest index.
-  (def- first-term-loop ((lg RaftLog) (si i64) (i i64) (target-term i64)) -> i64
-    (if (or (fx<= i 0) (not (fx= (log-slot-term lg (fx- i 1)) target-term)))
-      (fx+ si (fx+ i 1)) (first-term-loop lg si (fx- i 1) target-term)))
+  ;; Number of entries in full 32-entry chunks (0 for a raw log, so scans keep their slot-by-slot path).
+  (def- log-chunked-bc ((lg RaftLog) (cnt i64)) -> i64
+    (let ((pk (raftlogimpl-pk lg))) (if (fx>= pk 0) (fx- cnt (fxand (fxshr pk 3) 63)) 0)))
 
-  ;; Find the earliest uncompacted index <= from-idx whose term equals target-term.
+  ;; Walk backward from slot i while entry term equals target-term, skipping a whole constant-term chunk in O(1).
+  (def- first-term-loop ((lg RaftLog) (si i64) (bc i64) (i i64) (target-term i64)) -> i64
+    (if (fx<= i 0)
+      (fx+ si (fx+ i 1))
+      (let* ((prev (fx- i 1))
+             (ct (if (fx<= i bc)
+                   (logchunk-const-term (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr prev 5))) 0)))
+        (cond
+          ((and (fx> ct 0) (fx= ct target-term)) (first-term-loop lg si bc (fxand prev -32) target-term))
+          ((and (fx<= ct 0) (fx= (log-slot-term lg prev) target-term)) (first-term-loop lg si bc prev target-term))
+          (t (fx+ si (fx+ i 1)))))))
+
+  ;; Find the earliest uncompacted index <= from-idx whose term equals target-term (O(chunks) on constant-term chunks).
   (def raft-log-find-first-term ((lg RaftLog) (from-idx i64) (target-term i64)) -> i64
     (let ((si (raftlog-snap-index lg)) (cnt (log-eff-count lg)))
       (if (fx<= from-idx si) (fx+ si 1)
-        (let ((d (fx- from-idx si))) (if (or (fx<= d 0) (fx> d cnt)) (fx+ si 1) (first-term-loop lg si (fx- d 1) target-term))))))
+        (let ((d (fx- from-idx si)))
+          (if (or (fx<= d 0) (fx> d cnt)) (fx+ si 1)
+            (first-term-loop lg si (log-chunked-bc lg cnt) (fx- d 1) target-term))))))
 
-  ;; Walk backward from slot i searching for target-term without allocating LogEntry records.
-  (def- last-term-scan ((lg RaftLog) (si i64) (st i64) (i i64) (target-term i64)) -> i64
-    (if (fx< i 0) (if (and (fx> si 0) (fx= st target-term)) si -1)
-      (let ((tm (log-slot-term lg i)))
-        (cond ((fx= tm target-term) (fx+ si (fx+ i 1))) ((fx< tm target-term) -1)
-              (t (last-term-scan lg si st (fx- i 1) target-term))))))
+  ;; Walk backward from slot i searching for target-term without allocating, skipping constant-term chunks in O(1).
+  (def- last-term-scan ((lg RaftLog) (si i64) (st i64) (bc i64) (i i64) (target-term i64)) -> i64
+    (if (fx< i 0)
+      (if (and (fx> si 0) (fx= st target-term)) si -1)
+      (let ((ct (if (fx< i bc)
+                  (logchunk-const-term (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))) 0)))
+        (if (and (fx> ct 0) (fx> ct target-term))
+          (last-term-scan lg si st bc (fx- (fxand i -32) 1) target-term)
+          (let ((tm (if (fx> ct 0) ct (log-slot-term lg i))))
+            (cond ((fx= tm target-term) (fx+ si (fx+ i 1))) ((fx< tm target-term) -1)
+                  (t (last-term-scan lg si st bc (fx- i 1) target-term))))))))
 
-  ;; Find the highest index in lg whose term equals target-term, or -1 if absent.
+  ;; Find the highest index in lg whose term equals target-term, or -1 if absent (O(chunks) on constant-term chunks).
   (def raft-log-find-last-term ((lg RaftLog) (target-term i64)) -> i64
-    (last-term-scan lg (raftlog-snap-index lg) (raftlog-snap-term lg) (fx- (log-eff-count lg) 1) target-term))
+    (let ((cnt (log-eff-count lg)))
+      (last-term-scan lg (raftlog-snap-index lg) (raftlog-snap-term lg) (log-chunked-bc lg cnt) (fx- cnt 1) target-term)))
 
   ;; Replay EntryConfChange records from slot i up to end (O(1) skip per all-Normal 32-entry chunk; inlines decode+apply).
-  (def- replay-conf-loop ((lg RaftLog) (si1 i64) (bc i64) (i i64) (end i64) (peers (list i64)) (max-p i64)) -> (r/Result (list i64) str)
-    (cond
-      ((fx>= i end) (r/Ok peers))
-      ((and (fx< i bc) (not (fx= (logchunk-uniform-len (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))) -1)))
-       (replay-conf-loop lg si1 bc (fx+ (fxand i -32) 32) end peers max-p))
-      (t
-       (let* ((e (if (fx< i bc)
-                   (let ((ch (chunk-at-raw (raftlogimpl-blocks lg) (raftlogimpl-cur-block lg) (fxshr i 5))) (off (fxand i 31)))
-                     (if (fx= (fxand (i32-vec-ref (logchunk-offs ch) off) 3) 1) (chunk-entry ch off (fx+ si1 i)) nil))
-                   (let ((e0 (log-slot-entry lg i (fx+ si1 i)))) (if (fx= (logentryimpl-kind-b e0) 1) e0 nil)))))
-         (if (null e)
-           (replay-conf-loop lg si1 bc (fx+ i 1) end peers max-p)
-           (match (raft-decode-conf-change (logentryimpl-data e))
-             ((r/Err err) (r/Err err))
-             ((r/Ok cc)
-              (match (raft-apply-conf-change peers cc max-p)
+  (def- replay-conf-loop ((lg RaftLog) (si1 i64) (i i64) (end i64) (peers (list i64)) (max-p i64)) -> (r/Result (list i64) str)
+    (if (fx>= i end) (r/Ok peers)
+      (let ((ch (raft-log-chunk-at lg i)))
+        (if (and (not (null ch)) (not (fx= (logchunk-uniform-len ch) -1)))
+          (replay-conf-loop lg si1 (fx+ (fxand i -32) 32) end peers max-p)
+          (let ((e (if (null ch)
+                     (let ((e0 (log-slot-entry lg i (fx+ si1 i))))
+                       (if (fx= (logentryimpl-kind-b e0) 1) e0 nil))
+                     (let ((off (fxand i 31)))
+                       (if (fx= (fxand (i32-vec-ref (logchunk-offs ch) off) 3) 1)
+                         (raft-log-chunk-entry ch off (fx+ si1 i)) nil)))))
+            (if (null e)
+              (replay-conf-loop lg si1 (fx+ i 1) end peers max-p)
+              (match (raft-decode-conf-change (logentryimpl-data e))
                 ((r/Err err) (r/Err err))
-                ((r/Ok peers2) (replay-conf-loop lg si1 bc (fx+ i 1) end peers2 max-p))))))))))
+                ((r/Ok cc)
+                 (match (raft-apply-conf-change peers cc max-p)
+                   ((r/Err err) (r/Err err))
+                   ((r/Ok peers2) (replay-conf-loop lg si1 (fx+ i 1) end peers2 max-p)))))))))))
 
   ;; Recompute active cluster peers at min(up-to-idx, last-index) from snap-peers and log entries (O(chunks)).
   (def raft-log-recompute-peers ((lg RaftLog) (up-to-idx i64) (max-peers i64)) -> (r/Result (list i64) str)
-    (let* ((pk (raftlogimpl-pk lg)) (si (raftlog-snap-index lg)) (cnt (log-eff-count lg))
-           (bc (if (fx>= pk 0) (fx- cnt (fxand (fxshr pk 3) 63)) 0))
+    (let* ((si (raftlog-snap-index lg)) (cnt (log-eff-count lg))
            (end (if (fx<= up-to-idx si) 0 (let ((k (fx- up-to-idx si))) (if (or (fx<= k 0) (fx> k cnt)) cnt k)))))
-      (replay-conf-loop lg (fx+ si 1) bc 0 end (raftlog-snap-peers lg) max-peers)))
+      (replay-conf-loop lg (fx+ si 1) 0 end (raftlog-snap-peers lg) max-peers)))
 
   ;; Scan backward from slot i for latest EntryConfChange (O(1) skip per all-Normal 32-entry chunk, O(1) <=31 tail).
   (def- last-conf-loop ((lg RaftLog) (si i64) (bc i64) (i i64)) -> i64
@@ -1022,9 +1050,8 @@
 
   ;; Return the index of the latest uncompacted EntryConfChange, or snap-index if none (O(chunks)).
   (def raft-log-last-conf-index ((lg RaftLog)) -> i64
-    (let* ((pk (raftlogimpl-pk lg)) (cnt (log-eff-count lg))
-           (bc (if (fx>= pk 0) (fx- cnt (fxand (fxshr pk 3) 63)) 0)))
-      (last-conf-loop lg (raftlog-snap-index lg) bc (fx- cnt 1))))
+    (let ((cnt (log-eff-count lg)))
+      (last-conf-loop lg (raftlog-snap-index lg) (log-chunked-bc lg cnt) (fx- cnt 1))))
 
   ;; Append retained suffix entries [i..end) from old-lg into fresh compacted log dst.
   (def- compact-copy-loop ((old-lg RaftLog) (si1 i64) (i i64) (end i64) (dst RaftLog)) -> RaftLog
@@ -1538,7 +1565,20 @@
                ((sb3 !strbuf) (if (fx= dl 0) sb2 (strbuf-push-str! sb2 d))))
           (r/Ok (strbuf-to-str (strbuf-push-u32! sb3 crc)))))))
 
-  ;; AppendEntries request encoder: zero-bias ARFast GF(2) 16B & var-len fast paths + unpacked 1-entry gen + slow fallback.
+  ;; Cold AppendEntries request encoder for ARFull, multi-entry, and fast-path misses.
+  (def- encode-append-req-cold ((from i64) (to i64) (req AppendReq) (lim RaftLimits)) -> (r/Result str str)
+    (match req
+      ((ARFast tl seq es)
+       (let ((tm (fxand tl 1073741823)) (pli (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)))
+         (if (and (pairp es) (null (cdr es)))
+           (encode-append-req-gen from to tm (fxshr tl 30) pli tm pli seq es (car es) lim)
+           (encode-append-req-slow from to tm (fxshr tl 30) pli tm pli seq es lim (lim-rpc-bytes lim)))))
+      ((ARFull tm lid pli plt lc seq es)
+       (if (and (pairp es) (null (cdr es)))
+         (encode-append-req-gen from to tm lid pli plt lc seq es (car es) lim)
+         (encode-append-req-slow from to tm lid pli plt lc seq es lim (lim-rpc-bytes lim))))))
+
+  ;; AppendEntries request encoder: zero-bias ARFast GF(2) 16B & var-len fast paths, with every miss in the cold encoder.
   (def- encode-append-req ((from i64) (to i64) (req AppendReq) (lim RaftLimits)) -> (r/Result str str)
     (match req
       ((ARFast tl seq es)
@@ -1558,13 +1598,9 @@
                    (encode-req-emit-16 ftm pli seq d
                      (crc-req113-bytes-inline tbl from to tm (fxand pli 255) (fxand (fxshr pli 8) 255) (fxshr pli 16) d 0))
                    (encode-append-req-var tbl ftm pli seq d dl)))
-               (encode-append-req-gen from to tm lid pli tm pli seq es e lim)))
-           (let ((pli (if (pairp es) (fx- (logentryimpl-index (car es)) 1) 0)))
-             (encode-append-req-slow from to tm lid pli tm pli seq es lim (lim-rpc-bytes lim))))))
-      ((ARFull tm lid pli plt lc seq es)
-       (if (and (pairp es) (null (cdr es)))
-         (encode-append-req-gen from to tm lid pli plt lc seq es (car es) lim)
-         (encode-append-req-slow from to tm lid pli plt lc seq es lim (lim-rpc-bytes lim))))))
+               (encode-append-req-cold from to req lim)))
+           (encode-append-req-cold from to req lim))))
+      (_ (encode-append-req-cold from to req lim))))
 
   ;; Cold validation/error path for AppendEntries response encoding (unpacked scalar args, direct strbuf-new push chain).
   (def- encode-append-resp-slow ((from i64) (to i64) (tm i64) (ok bool) (mi i64) (ct i64) (ci i64) (seq i64) (max-rb i64))
@@ -1605,7 +1641,19 @@
     (encode-resp-emit (fxor from (fxor (fxshl to 8) (fxor (fxshl tm 16) (fxshl mi 24)))) seq
                       (crc-resp-gf2 tbl from to tm mi seq)))
 
-  ;; Tight AppendEntries response encoder: GF(2) fast path for BOTH zero-bias ASFast AND positive ct==ci==0 ASFull.
+  ;; Cold AppendEntries response encoder for ASFull and fast-path misses.
+  (def- encode-append-resp-cold ((from i64) (to i64) (resp AppendResp) (lim RaftLimits)) -> (r/Result str str)
+    (let ((tbl (raftlimitsimpl-crc-tbl lim)) (max-rb (raftlimitsimpl-max-rpc-bytes lim)))
+      (match resp
+        ((ASFast tmi seq)
+         (encode-append-resp-slow from to (fxand tmi 67108863) t (fxshr tmi 26) 0 0 seq (lim-rpc-bytes lim)))
+        ((ASFull tm ok mi ct ci seq)
+         (if (and ok (fx>= max-rb 69) (fx>= (i32-vec-len tbl) 7168) (fx> tm 0) (fx= (fxor ct ci) 0)
+                  (fx= (fxshr (fxor from (fxor to tm)) 8) 0) (fx= (fxshr (fxor mi seq) 24) 0))
+           (encode-resp-seq tbl from to tm mi seq)
+           (encode-append-resp-slow from to tm ok mi ct ci seq (lim-rpc-bytes lim)))))))
+
+  ;; Tight AppendEntries response encoder: GF(2) fast path for zero-bias ASFast, with ASFull and misses in the cold encoder.
   (def- encode-append-resp ((from i64) (to i64) (resp AppendResp) (lim RaftLimits)) -> (r/Result str str)
     (let ((tbl (raftlimitsimpl-crc-tbl lim)) (max-rb (raftlimitsimpl-max-rpc-bytes lim)))
       (match resp
@@ -1617,12 +1665,8 @@
                (encode-resp-emit (fxor from (fxor (fxshl to 8) (fxor (fxshl tm 16) (fxshl mi 24)))) mi
                                  (crc-resp-fast6-inline tbl from to tm mi))
                (encode-resp-seq tbl from to tm mi seq))
-             (encode-append-resp-slow from to tm t mi 0 0 seq (lim-rpc-bytes lim)))))
-        ((ASFull tm ok mi ct ci seq)
-         (if (and ok (fx>= max-rb 69) (fx>= (i32-vec-len tbl) 7168) (fx> tm 0) (fx= (fxor ct ci) 0)
-                  (fx= (fxshr (fxor from (fxor to tm)) 8) 0) (fx= (fxshr (fxor mi seq) 24) 0))
-           (encode-resp-seq tbl from to tm mi seq)
-           (encode-append-resp-slow from to tm ok mi ct ci seq (lim-rpc-bytes lim)))))))
+             (encode-append-resp-cold from to resp lim))))
+        (_ (encode-append-resp-cold from to resp lim)))))
 
   ;; Encode an InstallSnapshot request frame under RaftLimits (hoists len ps/data so pwf proof stays intact).
   (def- encode-snap-req ((from i64) (to i64) (req InstallSnapReq) (lim RaftLimits)) -> (r/Result str str)
@@ -1834,7 +1878,7 @@
 
   ;; Zero-STLF, 1-bounds-check, zero-spill GF(2) CRC-32 decoder for 69B AppendResp (tail-calls 1-arg decode-resp-ok-69).
   (def- decode-append-resp-gf2 ((raw str) (lim RaftLimits) (tbl i32-vec)) -> (r/Result RaftRpc str)
-    (if (and (fx>= (len raw) 69) (fx= (byte raw 32) 1) (fx= (bytes-u16-at raw 61) 0) (fx= (bytes-u16-at raw 63) 0))
+    (if (and (fx>= (len raw) 69) (fx= (byte raw 32) 1) (fx= (bytes-u32-at raw 61) 0))
       (let* ((w8 (bytes-u64-at raw 8)) (w16 (bytes-u64-at raw 16)) (w24 (bytes-u64-at raw 24))
              (w33 (bytes-u64-at raw 33)) (w41 (bytes-u64-at raw 41)) (w49 (bytes-u64-at raw 49))
              (seq (bytes-u32-at raw 57))
@@ -1905,7 +1949,7 @@
             (decode-rpc-general raw end 1281 lim)))
         (decode-rpc-general raw end 1281 lim))))
 
-  ;; Decode a CRC-32 framed binary RPC under RaftLimits (magic checked first; zero-STLF direct cmpb flags check on hot Append frames).
+  ;; Decode a CRC-32 framed binary RPC under RaftLimits (magic checked first; one u32 header load covers version, kind, and zero flags on hot Append frames).
   (def raft-decode-rpc ((raw str) (lim RaftLimits)) -> (r/Result RaftRpc str)
     (let ((n (len raw)))
       (cond
@@ -1913,10 +1957,10 @@
         ((fx< n 28) (decode-rpc-err -2))
         ((not (fx= (bytes-u32-at raw 0) 1347569234)) (decode-rpc-err -3))
         (t
-         (let ((h4 (bytes-u16-at raw 4)))
+         (let ((h4 (bytes-u32-at raw 4)))
            (cond
-             ((and (fx= h4 1281) (fx>= n 101) (fx< n 65637) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+             ((and (fx= h4 1281) (fx>= n 101) (fx< n 65637))
               (decode-append-req-gf2 raw (fx- n 4) lim (raftlimitsimpl-crc-tbl lim)))
-             ((and (fx= n 69) (fx= h4 1537) (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
+             ((and (fx= n 69) (fx= h4 1537))
               (decode-append-resp-gf2 raw lim (raftlimitsimpl-crc-tbl lim)))
-             (t (decode-rpc-general raw (fx- n 4) (bytes-u32-at raw 4) lim)))))))))
+             (t (decode-rpc-general raw (fx- n 4) h4 lim)))))))))
