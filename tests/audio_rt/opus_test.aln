@@ -899,7 +899,8 @@
        ((res/Ok _) nil)))))
 
 ;; Fill `n` frames of a test signal that starts at frame `off` (silence before 0): a slowly pulsing voice-like chord (`0`), a chord
-;; with a 10 kHz tone (`1`) or a 10 ms double chirp every 2293 frames from 432 on (`2`). Only the chords differ between channels.
+;; with a 10 kHz tone (`1`), a 10 ms double chirp every 2293 frames from 432 on (`2`) or `1` with another phase of the high tone in
+;; the right channel (`3`), or quiet white noise that differs between the channels (`4`). The chirps are the same in both.
 (def- gen-level-pcm ((n i64) (ch i64) (kind i64) (off i64) (i i64) (dst !f64-vec)) -> f64-vec
   (if (fx>= i (fx* n ch))
     dst
@@ -914,10 +915,13 @@
                        (f64+ (f64* 0.09 (mp/sin (f64+ ph (f64* p 0.01832595714594))))
                              (f64+ (f64* 0.06 (mp/sin (f64+ ph (f64* p 0.05497787143782))))
                                    (f64* 0.025 (mp/sin (f64* p 0.12828170002158)))))))
-                ((fx= kind 1)
+                ((or (fx= kind 1) (fx= kind 3))
                  (f64+ (f64* 0.12 (mp/sin (f64+ ph (f64* p 0.05759586531581))))
                        (f64+ (f64* 0.04 (mp/sin (f64* p 0.21598449493430)))
-                             (f64* 0.04 (mp/sin (f64* p 1.33517687777566))))))
+                             (f64* 0.04 (mp/sin (f64+ (if (fx= kind 3) (f64* 4.0 ph) 0.0) (f64* p 1.33517687777566)))))))
+                ((fx= kind 4)
+                 (let* ((a (fxmod (fx+ (fx* k 7919) (fx+ 17 (fx* 4001 (fxmod i ch)))) 65521)) (b (fxmod (fx* a a) 65521)))
+                   (f64* 0.005 (f64- (f64/ (f64 (fxmod (fx+ (fx* b a) k) 65521)) 32760.0) 1.0))))
                 ((fx>= u 480) 0.0)
                 (t
                  (let* ((t (f64 u)) (w (mp/sin (f64* 0.006544984694978736 (f64+ t 0.5)))))
@@ -1040,20 +1044,33 @@
            (fx<= (iabs-diff (chirp-lag out ch c 0 hi0 hi1 -9 0.0) want) 1)
            (chirps-late-p out ch (fx+ c 1) want lo0 lo1 hi0 hi1))))
 
-;; True when the bands `lo0..lo1` and `hi0..hi1` Hz both come out `want` samples late, give or take 1, and `opus-encoder-delay` says so.
+;; True when both chirps in a stream of `enc` come out `want` samples late, give or take 1, and `opus-encoder-delay` says so.
+(def- stream-late-p ((enc opus/OpusEncoder) (ch i64) (nsam i64) (want i64) (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
+  (match (opus/opus-decoder-new ch)
+    ((res/Err _) nil)
+    ((res/Ok dec)
+     (let ((out (chirp-roundtrip enc dec ch nsam 0 (fx/ 2880 nsam) lo0 lo1 hi0 hi1 (f64-vec-make (fx* 2880 ch) 0.0))))
+       (and (fx= (f64-vec-len out) (fx* 2880 ch))
+            (fx= (opus/opus-encoder-delay enc) want)
+            (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) want)
+            (chirps-late-p out ch 0 want lo0 lo1 hi0 hi1))))))
+
+;; `stream-late-p` for a new encoder.
 (def- check-delay ((mode toc/OpusMode) (bw toc/OpusBw) (ch i64) (nsam i64) (br i64) (want i64)
                    (lo0 f64) (lo1 f64) (hi0 f64) (hi1 f64)) -> bool
   (match (opus/opus-encoder-new ch mode bw br)
     ((res/Err _) nil)
+    ((res/Ok enc) (stream-late-p enc ch nsam want lo0 lo1 hi0 hi1))))
+
+;; `check-delay` after a reset of a stream that started in mode `m0` with bandwidth `b0` and changed to `m1` and `b1`. `want` is the delay
+;; of the start. The bands suit wideband and narrowband voice.
+(def- check-reset-delay ((m0 toc/OpusMode) (b0 toc/OpusBw) (m1 toc/OpusMode) (b1 toc/OpusBw) (ch i64) (want i64)) -> bool
+  (match (opus/opus-encoder-new ch m0 b0 48000)
+    ((res/Err _) nil)
     ((res/Ok enc)
-     (match (opus/opus-decoder-new ch)
+     (match (opus/opus-encoder-switch enc m1 b1 64000)
        ((res/Err _) nil)
-       ((res/Ok dec)
-        (let ((out (chirp-roundtrip enc dec ch nsam 0 (fx/ 2880 nsam) lo0 lo1 hi0 hi1 (f64-vec-make (fx* 2880 ch) 0.0))))
-          (and (fx= (f64-vec-len out) (fx* 2880 ch))
-               (fx= (opus/opus-encoder-delay enc) want)
-               (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) want)
-               (chirps-late-p out ch 0 want lo0 lo1 hi0 hi1))))))))
+       ((res/Ok e1) (stream-late-p (opus/opus-encoder-reset e1) ch 960 want 300.0 1200.0 500.0 1500.0))))))
 
 ;; A reset Hybrid encoder forgets its input: after a loud frame it codes silence like a new one.
 (def- check-hybrid-reset ((ch i64)) -> bool
@@ -1092,7 +1109,11 @@
        (check-delay (toc/ModeSilk) (toc/BwNb) 2 480 64000 307 300.0 1200.0 500.0 1500.0)
        (check-delay (toc/ModeSilk) (toc/BwMb) 1 960 24000 312 300.0 1500.0 1000.0 2500.0)
        (check-delay (toc/ModeSilk) (toc/BwWb) 1 480 32000 312 500.0 2000.0 2000.0 4000.0)
-       (check-delay (toc/ModeSilk) (toc/BwWb) 2 960 48000 312 500.0 2000.0 2000.0 4000.0)))
+       (check-delay (toc/ModeSilk) (toc/BwWb) 2 960 48000 312 500.0 2000.0 2000.0 4000.0)
+       (check-reset-delay (toc/ModeSilk) (toc/BwNb) (toc/ModeSilk) (toc/BwNb) 1 307)
+       (check-reset-delay (toc/ModeSilk) (toc/BwWb) (toc/ModeSilk) (toc/BwWb) 2 312)
+       (check-reset-delay (toc/ModeHybrid) (toc/BwFb) (toc/ModeSilk) (toc/BwWb) 1 120)
+       (check-reset-delay (toc/ModeSilk) (toc/BwWb) (toc/ModeHybrid) (toc/BwSwb) 2 312)))
 
 ;; Encode the PCM `blocks` of `nsam` frames in order and return the packets, or nil on an error.
 (def- celt-packets ((enc opus/OpusEncoder) (blocks (list f64-vec)) (nsam i64) (acc (list str))) -> (list str)
@@ -1182,6 +1203,167 @@
          (equal (celt-digest 2 960 64000 (list late) 0) "3325276eca8058fd56ef7322155d15150e246917321caaea7d9c5c3641d304b8")
          (equal (celt-digest 2 960 64000 (list right) 0) "845bfbfef0fd66b3a1fc6820afd2493b44ce62092a9d8907495fe7cf718283b7") (equal (celt-digest 1 960 64000 (list first) 0) "9435cb7d54397d53349ef5525f07e5f2d67f64bd90f78974b4075fbd790ce5e7")
          (equal (celt-digest 2 960 64000 (list last-right) 0) "60837e79cf98296fa7339c9c38cb0fddf7bb5dfc07d5d381ccb541b84326a55a"))))
+
+;; One part of a stream with changing settings: three frames of `nsam`, each with at most `max-err` times the input energy as error.
+(struct SwitchStep
+  (mode toc/OpusMode)
+  (bw toc/OpusBw)
+  (rate i64)
+  (nsam i64)
+  (max-err f64))
+
+;; Encode and decode `n` frames of the test chord from frame `at` on and check the error of each against the input `delay` samples
+;; earlier. Returns the encoder and decoder after them, or nil.
+(def- switch-frames ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (st SwitchStep) (at i64) (delay i64) (n i64))
+  -> (? (pair opus/OpusEncoder opus/OpusDecoder))
+  (if (fx= n 0)
+    (cons enc dec)
+    (let* ((nsam (switchstep-nsam st)) (tot (fx* nsam ch)))
+      (match (opus/opus-encode-packet enc (gen-level-pcm nsam ch 3 at 0 (f64-vec-make tot 0.0)) nsam)
+        ((res/Err _) nil)
+        ((res/Ok ep)
+         (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
+           ((res/Err _) nil)
+           ((res/Ok dp)
+            (bind (e-in _out e-diff)
+              (energies (gen-level-pcm nsam ch 3 (fx- at delay) 0 (f64-vec-make tot 0.0)) (opus/opusdecodedpacket-samples dp)
+                        0 tot 0.0 0.0 0.0)
+              (if (or (and (fx> at 1000) (f64> e-diff (f64* (switchstep-max-err st) e-in)))
+                      ;; CELT packets fill their bitrate.
+                      (and (equal (toc/mode-name (switchstep-mode st)) "celt")
+                           (not (fx= (len (opus/opusencodedpacket-bytes ep)) (fx+ 1 (fx/ (fx* (switchstep-rate st) nsam) 384000))))))
+                nil
+                (switch-frames (opus/opusencodedpacket-encoder ep) (opus/opusdecodedpacket-decoder dp) ch st (fx+ at nsam) delay
+                               (fx- n 1)))))))))))
+
+;; Run all `steps` in one stream from frame `at` on. The delay must stay `delay`.
+(def- switch-steps ((enc opus/OpusEncoder) (dec opus/OpusDecoder) (ch i64) (steps (list SwitchStep)) (at i64) (delay i64)) -> bool
+  (if (null steps)
+    (fx= (opus/opus-encoder-delay (opus/opus-encoder-reset enc)) delay)
+    (let ((st (car steps)))
+      (match (opus/opus-encoder-switch enc (switchstep-mode st) (switchstep-bw st) (switchstep-rate st))
+        ((res/Err _) nil)
+        ((res/Ok e1)
+         (let ((r (switch-frames e1 dec ch st at delay 3)))
+           (if (or (null r) (not (fx= (opus/opus-encoder-delay e1) delay)))
+             nil
+             (switch-steps (car r) (cdr r) ch (cdr steps) (fx+ at (fx* 3 (switchstep-nsam st))) delay))))))))
+
+;; Start a stream with the first step and run all of them.
+(def- check-switches ((ch i64) (delay i64) (steps (list SwitchStep))) -> bool
+  (let ((st (car steps)))
+    (match (opus/opus-encoder-new ch (switchstep-mode st) (switchstep-bw st) (switchstep-rate st))
+      ((res/Err _) nil)
+      ((res/Ok enc)
+       (match (opus/opus-decoder-new ch)
+         ((res/Err _) nil)
+         ((res/Ok dec) (switch-steps enc dec ch steps 0 delay)))))))
+
+;; True when a stream refuses to change from one setting to the other, with exactly `want`.
+(def- refuses-switch ((m0 toc/OpusMode) (b0 toc/OpusBw) (m1 toc/OpusMode) (b1 toc/OpusBw) (rate i64) (want str)) -> bool
+  (match (opus/opus-encoder-new 1 m0 b0 24000)
+    ((res/Err _) nil)
+    ((res/Ok enc)
+     (match (opus/opus-encoder-switch enc m1 b1 rate) ((res/Err e) (equal e want)) ((res/Ok _) nil)))))
+
+;; Encode three blocks of test signal `kind` for each step from frame `at` on and return all packets, or nil on an error.
+(def- switch-packets ((enc opus/OpusEncoder) (ch i64) (kind i64) (steps (list SwitchStep)) (at i64) (k i64) (acc (list str))) -> (list str)
+  (cond
+    ((null steps) (reverse acc))
+    ((fx= k 3) (switch-packets enc ch kind (cdr steps) at 0 acc))
+    (t
+     (let* ((st (car steps)) (nsam (switchstep-nsam st)))
+       (match (if (fx= k 0) (opus/opus-encoder-switch enc (switchstep-mode st) (switchstep-bw st) (switchstep-rate st)) (res/Ok enc))
+         ((res/Err _) nil)
+         ((res/Ok e1)
+          (match (opus/opus-encode-packet e1 (gen-level-pcm nsam ch kind at 0 (f64-vec-make (fx* nsam ch) 0.0)) nsam)
+            ((res/Err _) nil)
+            ((res/Ok ep)
+             (switch-packets (opus/opusencodedpacket-encoder ep) ch kind steps (fx+ at nsam) (fx+ k 1)
+                             (cons (opus/opusencodedpacket-bytes ep) acc))))))))))
+
+;; Digest of the packets of a stream that goes through `steps`.
+(def- switch-digest ((ch i64) (kind i64) (steps (list SwitchStep))) -> str
+  (let ((st (car steps)))
+    (match (opus/opus-encoder-new ch (switchstep-mode st) (switchstep-bw st) (switchstep-rate st))
+      ((res/Err _) "")
+      ((res/Ok enc) (cr/sha256-hex (bytes-concat (switch-packets enc ch kind steps 0 0 nil)))))))
+
+;; Packets for the 20 ms PCM `blocks` after a change of `enc` to another setting and back, or nil on an error.
+(def- detour-packets ((enc opus/OpusEncoder) (mode toc/OpusMode) (bw toc/OpusBw) (blocks (list f64-vec))) -> (list str)
+  (match (opus/opus-encoder-switch enc mode bw 24000)
+    ((res/Err _) nil)
+    ((res/Ok away)
+     (match (opus/opus-encoder-switch away (opus/opusencoder-mode enc) (opus/opusencoder-bw enc) (opus/opusencoder-bitrate enc))
+       ((res/Err _) nil)
+       ((res/Ok back) (celt-packets back blocks 960 nil))))))
+
+;; True when a stream in one setting keeps its bytes although it changes to the other and back between two packets.
+(def- no-trace-p ((ch i64) (m0 toc/OpusMode) (b0 toc/OpusBw) (m1 toc/OpusMode) (b1 toc/OpusBw)) -> bool
+  (let ((pcm (gen-level-pcm 960 ch 3 0 0 (f64-vec-make (fx* 960 ch) 0.0))))
+    (match (opus/opus-encoder-new ch m0 b0 64000)
+      ((res/Err _) nil)
+      ((res/Ok enc)
+       (match (opus/opus-encode-packet enc pcm 960)
+         ((res/Err _) nil)
+         ((res/Ok ep)
+          (let* ((e1 (opus/opusencodedpacket-encoder ep))
+                 (want (celt-packets e1 (list pcm pcm) 960 nil)))
+            (and (fx= (length want) 2)
+                 (equal (bytes-concat want) (bytes-concat (detour-packets e1 m1 b1 (list pcm pcm))))))))))))
+
+;; Settings that no packet had leave no trace in the stream, because decoders never saw them.
+(def- check-switch-detours () -> bool
+  (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+    (and (no-trace-p 1 c (toc/BwFb) c (toc/BwNb)) (no-trace-p 2 c (toc/BwFb) c (toc/BwWb))
+         (no-trace-p 2 h (toc/BwFb) h (toc/BwSwb)) (no-trace-p 1 h (toc/BwFb) s (toc/BwWb))
+         (no-trace-p 2 s (toc/BwWb) h (toc/BwFb)))))
+
+;; Packets of streams with changing settings, pinned: every kind of change in mono or stereo, and bitrates of each voice bandwidth.
+(def- check-switch-digests () -> bool
+  (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+    (and (equal (switch-digest 1 3 (list (make-switchstep s (toc/BwWb) 32000 960 0.0) (make-switchstep h (toc/BwFb) 64000 960 0.0)
+                                       (make-switchstep s (toc/BwWb) 16000 480 0.0) (make-switchstep h (toc/BwSwb) 48000 960 0.0)))
+                "4253d84b7f6dab4d1697aacdae1fc08765af92aa37234f576f154f44b8b2d71c")
+         (equal (switch-digest 2 3 (list (make-switchstep h (toc/BwFb) 96000 960 0.0) (make-switchstep s (toc/BwWb) 40000 960 0.0)
+                                       (make-switchstep h (toc/BwSwb) 80000 480 0.0) (make-switchstep h (toc/BwFb) 96000 960 0.0)))
+                "2d76a8f4bc6500c621b36c6fe5ec2dae0649129e43ab1c0c4ed9b91cb56972af")
+         (equal (switch-digest 2 4 (list (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwSwb) 96000 960 0.0)
+                                       (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwNb) 48000 480 0.0)
+                                       (make-switchstep c (toc/BwFb) 128000 960 0.0) (make-switchstep c (toc/BwFb) 32000 240 0.0)))
+                "871599084313580f37d3fa2b996de1ec0460bd11a225af4f1a2b6c86fd8c6d89")
+         (equal (switch-digest 1 3 (list (make-switchstep s (toc/BwNb) 12000 960 0.0) (make-switchstep s (toc/BwNb) 24000 480 0.0)))
+                "fd304afaa2d901fd3d37eda302ee6bb5ac41ed857f3c4cc502a154482100a4fe")
+         (equal (switch-digest 2 3 (list (make-switchstep s (toc/BwMb) 40000 960 0.0) (make-switchstep s (toc/BwMb) 20000 960 0.0)))
+                "1686212a088dc0167bc964820a13f5fc990499ff781827f414fe9978e095ceab"))))
+
+;; Settings change inside a stream without a jump in time or a click: wideband voice and Hybrid in both directions, from either start,
+;; bandwidth of Hybrid and CELT, frame size and bitrate. Voice loses the 10 kHz tone (9 percent of the energy). Other changes are refused.
+(def- check-encoder-switch () -> bool
+  (let ((s (toc/ModeSilk)) (h (toc/ModeHybrid)) (c (toc/ModeCelt)))
+    (and (check-switches 1 312 (list (make-switchstep s (toc/BwWb) 32000 960 0.1) (make-switchstep h (toc/BwFb) 64000 960 0.006)
+                                     (make-switchstep s (toc/BwWb) 20000 480 0.1) (make-switchstep h (toc/BwSwb) 48000 480 0.012)
+                                     (make-switchstep h (toc/BwFb) 80000 960 0.002)))
+         (check-switches 2 312 (list (make-switchstep s (toc/BwWb) 40000 960 0.1) (make-switchstep h (toc/BwFb) 96000 960 0.0092)
+                                     (make-switchstep s (toc/BwWb) 32000 480 0.1) (make-switchstep h (toc/BwSwb) 80000 480 0.016)
+                                     (make-switchstep h (toc/BwFb) 128000 960 0.003)))
+         (check-switches 1 120 (list (make-switchstep h (toc/BwFb) 64000 960 0.002) (make-switchstep s (toc/BwWb) 32000 480 0.1)
+                                     (make-switchstep h (toc/BwFb) 64000 480 0.019) (make-switchstep h (toc/BwSwb) 48000 960 0.002)))
+         (check-switches 1 120 (list (make-switchstep c (toc/BwFb) 96000 960 0.004) (make-switchstep c (toc/BwFb) 32000 960 0.25)
+                                     (make-switchstep c (toc/BwNb) 32000 480 0.1) (make-switchstep c (toc/BwFb) 96000 240 0.045)
+                                     (make-switchstep c (toc/BwWb) 64000 960 0.1)))
+         (refuses-switch s (toc/BwWb) c (toc/BwFb) 64000 "opus: a stream can't change from silk wb to celt fb. Start a new stream.")
+         (refuses-switch c (toc/BwFb) h (toc/BwFb) 64000 "opus: a stream can't change from celt fb to hybrid fb. Start a new stream.")
+         (refuses-switch h (toc/BwFb) c (toc/BwFb) 64000 "opus: a stream can't change from hybrid fb to celt fb. Start a new stream.")
+         (refuses-switch s (toc/BwNb) s (toc/BwWb) 24000 "opus: a stream can't change from silk nb to silk wb. Start a new stream.")
+         (refuses-switch h (toc/BwFb) s (toc/BwMb) 24000 "opus: a stream can't change from hybrid fb to silk mb. Start a new stream.")
+         (refuses-switch s (toc/BwMb) h (toc/BwSwb) 48000 "opus: a stream can't change from silk mb to hybrid swb. Start a new stream.")
+         (refuses-switch h (toc/BwFb) h (toc/BwWb) 48000 "opus: the mode doesn't have this bandwidth")
+         (refuses-switch c (toc/BwFb) c (toc/BwFb) 5999 "opus: bitrate out of 6000..510000 bps")
+         (refuses-switch c (toc/BwFb) c (toc/BwFb) 510001 "opus: bitrate out of 6000..510000 bps")
+         (not (refuses-switch c (toc/BwFb) c (toc/BwFb) 6000 "opus: bitrate out of 6000..510000 bps"))
+         (not (refuses-switch c (toc/BwFb) c (toc/BwFb) 510000 "opus: bitrate out of 6000..510000 bps"))
+         (check-switch-detours) (check-switch-digests))))
 
 ;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
 (def- check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
@@ -1357,6 +1539,7 @@
          (check-silk-levels)
          (check-encoder-delays)
          (check-celt-silence)
+         (check-encoder-switch)
          (check-silk-packet-hashes)
          multi-ogg-ok
          ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.
@@ -1419,6 +1602,8 @@
                                (fx= (f64-vec-len dpcm) 0)
                                (fx= (len ebytes) 0)
                                (fx= (cdec/celtdecstate-channels (cdec/celt-dec-reset (cdec/make-celtdecstate -3 ef ef ef ef ef ef 0 0 0.0 0.0 0 0 0 0 (ct/celt-tables-new)))) 1)
+                               (fx= (cenc/celtencstate-channels (cenc/celt-enc-limit-bands fe 13)) 1)
+                               (fx= (cenc/celtencstate-channels (cenc/celt-enc-prime (cenc/make-celtencstate 3 ef ef ef 0 (ct/celt-tables-new)) z480)) 1)
                                (fx= (cenc/celtencstate-channels (cenc/celt-enc-reset (cenc/make-celtencstate -3 ef ef ef 0 (ct/celt-tables-new)))) 1))))))))
            (and crc-safe head-safe mux-safe rc-forged-ok silk-guard-ok celt-guard-ok
                 (test-rc-fast-guards) (test-opus-codec-regressions))))))

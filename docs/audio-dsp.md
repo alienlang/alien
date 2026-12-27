@@ -168,7 +168,7 @@
     Packet and Ogg encoding return an error when a frame exceeds its payload budget. The error gives the
     budget in bytes and, when available for that frame duration, the bitrate at which the next payload size
     starts. The frame may still fail to fit at that rate. A refused frame leaves the input encoder unchanged.
-    Changing the bitrate requires a fresh encoder.
+    `opus-encoder-switch` changes the bitrate of a running stream.
   - **Timing of Ogg Opus files:** measured with short tone sweeps at 48 kHz, in files of 1 to 48,000 samples, 10 and 20 ms
     packets, mono and stereo, 6 to 128 kbit/s. `test-group-7-ogg-align` in
     [`opus_test.aln`](../tests/audio_rt/opus_test.aln) keeps a small part of this as a regression test.
@@ -179,11 +179,21 @@
     - Not an error of the files: the voice decoder's resampler delays high sounds more than low ones, as in `libopus`.
       Compared with its delay at 500 Hz, it adds 10 samples at about 2.97 kHz in narrowband, 4.92 kHz in mediumband and
       6.95 kHz in wideband, and more above.
-  - **Encoder delay:** `opus-encoder-delay` returns the total delay of an encoder and any decoder in 48 kHz samples: 120 for
-    CELT and hybrid, 312 for voice and 307 for narrowband voice. `opus-encode-ogg` writes it as the pre-skip.
-  - **Changing the mode inside a stream isn't supported yet.** An encoder keeps one mode. When the packets of a new encoder
-    continue a stream, the audio jumps by about 4 ms (192 samples) between voice and the other two modes, and the change
-    from CELT to voice leaves a gap of about 1 ms. CELT and hybrid have the same delay.
+  - **Encoder delay:** `opus-encoder-delay` returns the total delay of an encoder and any decoder in 48 kHz samples: 120 for a
+    stream that starts in CELT or hybrid mode, 312 for voice and 307 for narrowband voice. It stays when the settings change.
+    `opus-encode-ogg` writes it as the pre-skip.
+  - **Changing settings inside a stream:** `opus-encoder-switch` returns the encoder with a new mode, bandwidth and bitrate for the
+    next packets, or an error. The delay of the stream stays, and any decoder plays on without a gap. Only packets count: a
+    setting that is replaced before the next packet leaves no trace.
+    - Every mode can change its bitrate. CELT and hybrid can also change their bandwidth, and wideband voice can change to
+      hybrid and back. The frame size needs no switch: it is an argument of each `opus-encode-packet` call.
+    - Refused with an error: any other bandwidth of voice, and changes between CELT and the other two modes (they need
+      redundancy frames, RFC 6716 section 4.5). The channel count is fixed. All of these need a new stream.
+    - Starting a new encoder instead, even only for another bitrate, makes a click: the error reaches the level of the sound or
+      more for some milliseconds. Between voice and the other modes the audio also jumps by 192 samples (4 ms).
+    - Measured in 1,568 switches decoded with `libopus` 1.4: compared with the worse of the same two settings without a switch, the
+      largest error within 40 ms was 0.5 dB lower in the median and at most 5 dB higher. In a silent pause a switch to hybrid
+      leaves noise below -65 dBFS from 16 kbit/s on, and up to -54 dBFS at 6 kbit/s in stereo.
 - **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_mods/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_mods/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_mods/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against [`lib/num/fft.aln`](../lib/num/fft.aln) in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).

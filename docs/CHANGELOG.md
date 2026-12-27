@@ -658,8 +658,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Opus music files that start with silence now start silent:** the first 10 to 50 ms held faint noise, mostly at low bitrates. Nothing
   needs to be done unless the noise disturbs you. The packets of leading silence change, and sometimes packets with sound after
   it (mostly the first 30 ms, in rare cases for seconds), nearly always with the same or a smaller error than before.
-- `opus-encoder-delay` gives the delay of an Opus encoder, for programs that write their own files. [Changing the mode inside a
-  stream](audio-dsp.md) isn't supported yet.
+- `opus-encoder-delay` gives the delay of an Opus encoder, for programs that write their own files.
+- **Opus streams can change their settings without a click:** `opus-encoder-switch` changes the bitrate, the bandwidth of music and hybrid,
+  and wideband voice to hybrid and back, while the stream goes on. Until now only a new encoder could do that, and it clicked even
+  for another bitrate. Changes it [can't make](audio-dsp.md) return an error. Existing files need nothing.
 - **Win64 large-buffer parity test:**
   [`win64_large_buf_mem_parity_test.aln`](../tests/multi_target/platforms/win64_large_buf_mem_parity_test.aln) runs one
   program on Linux and Win64 at `-O1` and `-O2`. It allocates 3.5 GB in blocks of 16 MiB and more under a 160 MiB heap
