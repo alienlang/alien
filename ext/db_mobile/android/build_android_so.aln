@@ -4,6 +4,7 @@
 ;;; Prints [SKIP] and exits 0 when Android NDK is absent or adm_core.h is not yet present.
 ;;; Usage: ./ext/db_mobile/android/build_android_so.aln [--profile local|core|search|full] [--with-seal] [--api 26..99] [--out path/libaliendb_mobile.so]
 
+(import android_so :as aso)
 (import devtools.mod_path :as mp)
 (import cli :as cli)
 (import sh :as sh)
@@ -108,7 +109,13 @@
         (print-err (cat "[FAIL] build_android_so: " label ": " (cat (at r 1) (at r 2))))
         1))))
 
-;; Link compiled objects into libaliendb_mobile.so with JNI-only symbol visibility and atomic rename.
+;; The bytes of the linked library, or "" when it isn't a regular file that can be read, which the check refuses too.
+(def- read-lib ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (if (sh/file-p path) (read-file path) ""))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; Link compiled objects into libaliendb_mobile.so with JNI-only symbol visibility, check what the linker wrote, and
+;; put it in place by atomic rename. A library that fails the check gets the output's name with .refused added, for
+;; someone to look at, and the previous one stays.
 (def- link-android-so ((wd str) (ndk-clang str) (profile str) (api str) (with-seal bool)
                        (out-so str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((out-parent (sh/dirname out-so))
@@ -129,20 +136,26 @@
                                       "-Wl,-z,relro" "-Wl,-z,now" "-Wl,--gc-sections"
                                       "-Wl,--as-needed" "-Wl,--build-id=sha1" "-o" tmp-so)
                                 (append objs (list "-lm" "-llog"))))
-              (rl (run-step "link libaliendb_mobile.so" link-cmd)))
-         (if (not (fx= rl 0))
-           (progn (sh/rm-rf tmp-so) rl)
-           (let ((rn (xa-try (lambda () (sys-rename tmp-so out-so)))))
-             (if (try-ok-val-p rn)
-               (progn
-                 (print (cat "[PASS] built " out-so " (profile=" profile ", seal="
-                             (if with-seal "1" "0") ", abi=arm64-v8a, api=" api
-                             ", max-page-size=16384)"))
-                 0)
-               (progn
-                 (sh/rm-rf tmp-so)
-                 (print-err (cat "[FAIL] build_android_so: rename failed for " out-so))
-                 1)))))))))
+              (rl (run-step "link libaliendb_mobile.so" link-cmd))
+              (kept (cat out-so ".refused"))
+              (bad (if (fx= rl 0) (aso/android-so-error (read-lib tmp-so) "Java_com_alien_dbmobile_" nil) nil)))
+         (cond
+           ((not (fx= rl 0)) (sh/rm-rf tmp-so) rl)
+           ((not (null bad))
+            (print-err (cat "[FAIL] build_android_so: the linked library " bad
+                            (if (try-ok-val-p (xa-try (lambda () (sys-rename tmp-so kept)))) (cat "; it is kept as " kept)
+                              (progn (sh/rm-rf tmp-so) ""))))
+            1)
+           ((try-ok-val-p (xa-try (lambda () (sys-rename tmp-so out-so))))
+            (sys-unlink kept)
+            (print (cat "[PASS] built " out-so " (profile=" profile ", seal="
+                        (if with-seal "1" "0") ", abi=arm64-v8a, api=" api
+                        ", max-page-size=16384)"))
+            0)
+           (t
+            (sh/rm-rf tmp-so)
+            (print-err (cat "[FAIL] build_android_so: rename failed for " out-so))
+            1)))))))
 
 ;; Compile Alien objects, C core/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
 ;; In a default build only the engine brings an Alien runtime (--with-seal adds a second one); the host codec and every

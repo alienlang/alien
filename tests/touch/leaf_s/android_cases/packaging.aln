@@ -1,5 +1,7 @@
 ;;; Android APK, Studio, and CMake packaging checks and JNI export audits.
 (module android_cases.packaging
+  (import android_so_image :as asi)
+  (import android_so_link :as asl)
   (import linker_args :as la)
   (import sh :as sh)
   (import str :as s)
@@ -317,7 +319,7 @@
   ;; am_android_leaf_jni.c with -mno-outline-atomics and links am_android_leaf_s. The probe below then builds just
   ;; that wrapper and leaf the same way, freestanding, so `--no-undefined` proves the class-cache compare-exchange
   ;; needs no __aarch64_cas8_acq_rel; it is not the full NDK DSO, which only check-apk-export can build.
-  (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
+  (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((out (sh/path-join wd "studio"))
            (pk (run-cli root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
                                    "--name" "LeafWire")))
@@ -367,8 +369,24 @@
                   (log-fail (cat "test_android_leaf_s Studio freestanding wrapper+leaf probe:\n" (at c2 2))))
                  ((not (equal od ""))
                   (log-fail (cat "test_android_leaf_s Studio wrapper+leaf objects: " od)))
-                 (t (check-exports re so t
-                      "Studio CMake wiring + freestanding wrapper+leaf AArch64 --no-undefined, unstripped objects"))))))))
+                 (t (chain-ok! (check-exports re so t
+                                 "Studio CMake wiring + freestanding wrapper+leaf AArch64 --no-undefined, unstripped objects")
+                               (check-real-link "generated Studio CMake" wd (cmake-link-args cm (cat main "/cpp"))
+                                                (cat main "/cpp/alientouch.map") nil "")))))))))
+
+  ;; The link options of the generated CMakeLists.txt as one command line, with its source directory filled in.
+  (def- cmake-link-args ((cm (list str)) (dir str)) -> (list str)
+    (let ((l (line-with cm "target_link_options(alientouch ")))
+      (append (list "cc" "-shared") (s/split-ws (s/replace-all (s/replace-all l ")" "") "${CMAKE_CURRENT_SOURCE_DIR}" dir)))))
+
+  ;; Recorded link options, run by the real clang and ld.lld on a stub, must make a library that touch_cli's check accepts,
+  ;; and must stop doing so when one of the settings is undone. also is what may export besides JNI names.
+  (def- check-real-link ((what str) (wd str) (args (? (list str))) (map-p str) (also (list str)) (soname str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (alh/find-tool "clang")) (lld (alh/find-tool "ld.lld")))
+      (if (or (null cc) (null lld)) (log-skip (cat "(" what " link options under the real linker): clang or ld.lld not found"))
+        (let ((bad (if (null args) "no link command" (asl/link-check (cons cc lld) wd args map-p "Java_com_alien_touch_" also soname))))
+          (gate! (equal bad "") (cat "(" what " link options: 16 KiB pages, no executable stack and only the listed exports, from the real linker)")
+                 (cat "test_android_leaf_s " what " link options under the real linker: " bad))))))
 
   ;; Configure the generated Studio CMake itself, both the Gradle way and through CMake's built-in Android
   ;; support: arm64-v8a flags every compile command, and x86_64 is refused before the flag or objects are used.
@@ -410,7 +428,9 @@
 
   ;; One stand-in Android tool. It records every command line, copies a version script it's handed (and fails
   ;; when that file isn't there, which is how a wrong name shows up), and writes the output each real tool
-  ;; would. llvm-strip replaces the library's contents, so a test can tell the stripped copy from the other one.
+  ;; would. The library is a copy of the file AM_FAKE_SO names, and llvm-strip puts the one with .stripped behind that name
+  ;; in its place, so the CLI reads a real ELF file and a test can tell the two apart. When that name ends in .locked, nobody
+  ;; can read the library, and when it ends in .fifo, the library is a pipe.
   ;; zipalign writes the archive AM_FAKE_APK names and apksigner passes it on, so the CLI checks a real archive.
   (def- fake-android-tool () -> str
     (cat "#!/bin/sh\n"
@@ -422,7 +442,8 @@
          "  case $prev in -o|--out|--file|--output) out=$a ;; esac\n"
          "  prev=$a\n  last=$a\ndone\n"
          "case $name in\n"
-         "  llvm-strip) printf stripped > \"$last\" ;;\n"
+         "  llvm-strip) cp \"$AM_FAKE_SO.stripped\" \"$last\" ;;\n"
+         "  *-clang) case $AM_FAKE_SO in *.fifo) mkfifo \"$out\" ;; *.locked) cp \"$AM_FAKE_SO\" \"$out\" && chmod 0 \"$out\" ;; *) cp \"$AM_FAKE_SO\" \"$out\" ;; esac ;;\n"
          "  zipalign) [ \"$1\" = -c ] || cp \"$AM_FAKE_APK\" \"$last\" ;;\n"
          "  apksigner) [ -z \"$out\" ] || cp \"$last\" \"$out\" ;;\n"
          "  aapt2) prev=; for a in \"$@\"; do [ \"$prev\" != --manifest ] || cp \"$a\" \"$AM_FAKE_LOG.xml\"; prev=$a; done ;;\n"
@@ -453,15 +474,25 @@
            (la/sections-ok args)
            (la/link-ok args (cat dir "/alien_touch_jni.map")
                        (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--no-undefined"
-                             "L:--soname" "L:libalien_touch_jni.so"
+                             "L:--soname=libalien_touch_jni.so"
                              "-DALIEN_TOUCH_ANDROID_EMBED_AOT" "-DALIEN_TOUCH_RELEASE")
                        (list "max-page-size=16384")))))
 
+  ;; One APK build of PulseFeed into out with the stand-in toolchain in env, started through the command wrap, with
+  ;; flags added.
+  (def- fake-apk-run ((root str) (env (list (pair str str))) (wrap (list str)) (flags (list str)) (out str)) -> (tuple i64 str str) !exec
+    (sh/exec-env env (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root)
+                             (append wrap (append (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                                                        "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out) flags))) ""))
+
   ;; One release APK build of PulseFeed into out, with the stand-in toolchain in env.
   (def- fake-apk-build ((root str) (env (list (pair str str))) (out str)) -> (tuple i64 str str) !exec
-    (sh/exec-env env (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "build/alien-run"
-                           "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
-                           "examples/touch/pulse_feed.aln" "--target" "android-apk" "--release" "--out" out) ""))
+    (fake-apk-run root env nil (list "--release") out))
+
+  ;; The linked library of a stand-in build, with names exported. stripped is the copy that llvm-strip leaves.
+  (def- fake-so ((names (list str)) (stripped bool)) -> str
+    (cat (asi/so-with (append (list "Java_com_alien_touch_AlienJniBridge_nativeCreate" "am_jni_register_aot_vtable") names))
+         (if stripped "" "symbols")))
 
   ;; Install the stand-in SDK, NDK and JDK under base, and return the environment a build needs, or nil.
   (def- fake-android-env ((base str)) -> (? (list (pair str str))) (!fs !fs-ro !exec)
@@ -474,26 +505,26 @@
                        (sh/mkdir-p (sh/path-join sdk "platforms/android-35"))
                        (write-file (sh/path-join sdk "platforms/android-35/android.jar") "platform")
                        (write-file ks "keystore")
+                       (write-file (sh/path-join base "linked.so") (fake-so nil nil))
+                       (write-file (sh/path-join base "linked.so.stripped") (fake-so nil t))
                        (write-file nm "#!/bin/sh\necho '0000 T Java_com_alien_touch_AlienJniBridge_nativeCreate'\n")
                        (= (at (sh/exec-cmd (list "chmod" "+x" nm) "") 0) 0))))
       (if ready
         (list (cons "ANDROID_HOME" sdk) (cons "ANDROID_NDK_HOME" ndk) (cons "JAVA_HOME" jdk)
               (cons "TOUCH_LLVM_NM" nm) (cons "TOUCH_KEYSTORE" ks) (cons "TOUCH_KEY_ALIAS" "release")
-              (cons "TOUCH_STORE_PASS" "stand-in") (cons "AM_FAKE_LOG" (sh/path-join base "tools.log"))
+              (cons "TOUCH_STORE_PASS" "stand-in") (cons "TOUCH_DEBUG_KEYSTORE" ks)
+              (cons "AM_FAKE_SO" (sh/path-join base "linked.so")) (cons "AM_FAKE_LOG" (sh/path-join base "tools.log"))
               (cons "AM_FAKE_APK" (sh/path-join base "aligned.apk")))
         nil)))
 
-  ;; One release APK build under strace, which fails every rename touching victim with EIO and writes the
+  ;; One APK build under strace, which fails every rename touching victim with EIO and writes the
   ;; trace to trace-p. That is the failure a caller can't arrange with directories or permissions, and it's
   ;; the one that used to leave new symbols beside an old APK.
-  (def- fake-apk-build-failing-rename ((root str) (env (list (pair str str))) (out str) (victim str) (trace-p str))
+  (def- fake-apk-build-failing-rename ((root str) (env (list (pair str str))) (flags (list str)) (out str) (victim str) (trace-p str))
       -> (tuple i64 str str) !exec
-    (sh/exec-env env (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "strace" "-f"
-                           "--quiet=all" "-o" trace-p "-P" victim "-e" "inject=renameat:error=EIO"
-                           "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
-                           "examples/touch/pulse_feed.aln" "--target" "android-apk" "--release" "--out" out) ""))
+    (fake-apk-run root env (list "strace" "-f" "--quiet=all" "-o" trace-p "-P" victim "-e" "inject=renameat:error=EIO") flags out))
 
-  ;; True when one trace line shows the injected EIO on a rename whose destination is victim. Without this a
+  ;; True when one trace line shows the injected EIO on a rename that names victim. Without this a
   ;; strace that never started the CLI, because an option was wrong, would leave the old pair in place and
   ;; the test would call that a rollback.
   (def- injected-rename-p ((lines (list str)) (victim str)) -> bool
@@ -505,24 +536,23 @@
              (injected-rename-p (cdr lines) victim))))
 
   ;; A previous release pair in out, then a build whose rename of victim-name fails. The build must fail and
-  ;; both previous files must still be exactly what they were.
-  (def- check-rename-failure ((root str) (fenv (list (pair str str))) (base str) (name str) (victim-name str))
+  ;; both previous files must still be exactly what they were, with nothing else beside them.
+  (def- check-rename-failure ((root str) (fenv (list (pair str str))) (flags (list str)) (base str) (name str) (victim-name str))
       -> i64 (!io !fs !fs-ro !exec)
     (let* ((out (sh/path-join base name)) (apk (sh/path-join out "app.apk"))
            (syms (sh/path-join out "libalien_touch_jni.so.unstripped")))
       (sh/mkdir-p out)
       (write-file apk "previous-apk") (write-file syms "previous-symbols")
       (let* ((victim (sh/path-join out victim-name)) (trace-p (cat out ".trace"))
-             (r (fake-apk-build-failing-rename root fenv out victim trace-p))
+             (r (fake-apk-build-failing-rename root fenv flags out victim trace-p))
              (trace (if (sh/file-p trace-p) (read-file trace-p) "")))
         (gate! (and (not (= (at r 0) 0))
                     (injected-rename-p (s/split-lines trace) victim)
-                    (or (s/contains (at r 2) (cat "cannot publish " victim))
-                        (s/contains (at r 1) (cat "cannot publish " victim)))
+                    (s/contains (at r 2) "cannot publish ") (s/contains (at r 2) victim) (equal (pair-listing out) "app.apk+symbols")
                     (equal (if (sh/file-p apk) (read-file apk) "") "previous-apk")
                     (equal (if (sh/file-p syms) (read-file syms) "") "previous-symbols"))
-               (cat "(EIO renaming " victim-name ": the previous APK and symbols both survive)")
-               (cat "test_android_leaf_s rename failure " victim-name ": rc=" (str (at r 0)) " " (at r 1) (at r 2)
+               (cat "(EIO renaming " victim-name (if (null flags) " in a debug build" "") ": the previous APK and symbols both survive)")
+               (cat "test_android_leaf_s rename failure " name ": rc=" (str (at r 0)) " " (at r 1) (at r 2)
                     " apk=" (if (sh/file-p apk) (read-file apk) "<gone>")
                     " syms=" (if (sh/file-p syms) (read-file syms) "<gone>") " trace=" trace)))))
 
@@ -530,8 +560,180 @@
   (def- check-rename-failures ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
     (if (null (alh/find-tool "strace"))
       (progn (print "[SKIP] test_android_leaf_s (APK pair rename failures): strace not found") 1)
-      (chain-ok! (check-rename-failure root fenv base "out-eio-symbols" "libalien_touch_jni.so.unstripped")
-                 (check-rename-failure root fenv base "out-eio-apk" "app.apk"))))
+      (chain-ok! (check-rename-failure root fenv (list "--release") base "out-eio-symbols" "libalien_touch_jni.so.unstripped")
+                 (check-rename-failure root fenv (list "--release") base "out-eio-apk" "app.apk")
+                 (check-rename-failure root fenv nil base "out-eio-debug-apk" "app.apk")
+                 (check-debug-order root fenv base) (check-unlocked-debug root fenv base) (check-lock-held root fenv base))))
+
+  ;; The first line that contains needle, or "".
+  (def- line-containing ((ls (list str)) (needle str)) -> str
+    (cond ((null ls) "") ((s/contains (car ls) needle) (car ls)) (t (line-containing (cdr ls) needle))))
+
+  ;; A debug build over a release pair that can't remove the old symbols: it must say so and fail, although the new APK is
+  ;; there. The trace also shows that nothing touched the symbols before the APK had been renamed into place, which is what
+  ;; keeps them beside the release APK when the build is killed.
+  (def- check-debug-order ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base "out-eio-debug-symbols")) (apk (sh/path-join out "app.apk"))
+           (syms (sh/path-join out "libalien_touch_jni.so.unstripped")) (trace-p (cat out ".trace")))
+      (sh/mkdir-p out)
+      (write-file apk "previous-apk") (write-file syms "previous-symbols")
+      (let* ((r (fake-apk-run root fenv (list "strace" "-f" "--quiet=all" "-o" trace-p "-P" syms "-P" apk "-e" "signal=none" "-e" "trace=/rename|unlink"
+                                              "-e" (cat "inject=/unlink:error=EIO")) nil out))
+             (trace (if (sh/file-p trace-p) (s/split-lines (read-file trace-p)) nil)))
+        (gate! (and (= (at r 0) 1) (s/contains (at r 2) (cat "published " apk ", but cannot remove " syms))
+                    (equal (pair-listing out) "app.apk+symbols") (equal (read-file syms) "previous-symbols")
+                    (not (equal (read-file apk) "previous-apk"))
+                    (s/contains (line-containing trace "(") (cat "\"" apk "\"")) (s/contains (line-containing trace "(") "rename")
+                    (s/contains (line-containing trace "unlink") (cat "\"" syms "\"")) (s/contains (line-containing trace "unlink") "INJECTED"))
+               "(EIO removing the symbols in a debug build: it fails and says so, and the APK went first)"
+               (cat "test_android_leaf_s debug order: rc=" (str (at r 0)) " " (at r 2) " left=" (pair-listing out) " trace=" (string-join trace "\n"))))))
+
+  ;; Names in out joined by +, with symbols for the long name of the unstripped library.
+  (def- pair-listing ((out str)) -> str !exec
+    (s/replace-all (string-join (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" out) "") 1)) "+")
+                   "libalien_touch_jni.so.unstripped" "symbols"))
+
+  ;; A build into base/name, prepared by the shell script prep from a previous pair ($1 is the folder), must fail, say why,
+  ;; and leave the folder as it was, except that it keeps a copy of refused, the library it wouldn't pack, when that isn't
+  ;; "". A folder that can't be searched has to stop the build before it runs any tool. Returns "" or what went wrong.
+  (def- refused-build ((root str) (fenv (list (pair str str))) (flags (list str)) (base str) (name str) (prep str) (why str) (refused str)) -> str
+      (!fs !fs-ro !exec)
+    (let ((out (sh/path-join base name)))
+      (sh/mkdir-p out)
+      (write-file (sh/path-join out "app.apk") "previous-apk")
+      (write-file (sh/path-join out "libalien_touch_jni.so.unstripped") "previous-symbols")
+      (sh/exec-cmd (list "sh" "-c" prep "sh" out) "")
+      (let* ((before (pair-state out)) (ran (tool-calls fenv "")) (r (fake-apk-run root fenv nil flags out)) (kept-p (sh/path-join out "libalien_touch_jni.so.refused"))
+             (kept (at (sh/exec-cmd (list "cat" kept-p) "") 1)) (_ (sh/exec-cmd (list "rm" "-f" kept-p) "")) (after (pair-state out)))
+        (sh/exec-cmd (list "chmod" "-R" "u+rwx" out) "")
+        (if (and (= (at r 0) 1) (s/contains (at r 2) why) (equal before after) (equal kept refused)
+                 (or (not (equal why "cannot look into ")) (equal (tool-calls fenv "") ran)) (s/contains (pair-listing out) "app.apk+symbols")
+                 (not (s/contains (pair-listing out) ".mobile"))) ""
+          (cat name ": rc=" (str (at r 0)) " " (at r 2) " expected '" why "'\nbefore " before "\nafter " after "\n")))))
+
+  ;; What the stand-in tools of environment fenv have recorded so far. The last AM_FAKE_LOG in it counts, and path is the
+  ;; one found up to here.
+  (def- tool-calls ((fenv (list (pair str str))) (path str)) -> str !fs-ro
+    (cond ((pairp fenv) (tool-calls (cdr fenv) (if (equal (car (car fenv)) "AM_FAKE_LOG") (cdr (car fenv)) path))) ((sh/file-p path) (read-file path)) (t "")))
+
+  ;; Type, mode, size, link target and name of everything in out.
+  (def- pair-state ((out str)) -> str !exec
+    (at (sh/exec-cmd (list "find" out "-mindepth" "1" "-printf" "%y %m %s %l %f;") "") 1))
+
+  ;; What a release build says when it can't replace the previous pair, and what both builds say when the linker's result is
+  ;; wrong. The release library is good before llvm-strip and bad after it, so the check has to read the one that ships.
+  (def- check-fake-refusals ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((bad-p (sh/path-join base "bad.so")) (rel (list "--release")) (bad-env (append fenv (list (cons "AM_FAKE_SO" bad-p))))
+           (user (not (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0")))
+           (_1 (write-file bad-p (fake-so nil nil)))
+           ;; One letter from our prefix, so a check for "Java_" would let it pass.
+           (_2 (write-file (cat bad-p ".stripped") (fake-so (list "Java_com_alien_touchs_x") t)))
+           (link "mv \"$1/app.apk\" \"$1.real\"; ln -s \"$1.real\" \"$1/app.apk\"") (folder "rm \"$1/app.apk\"; mkdir \"$1/app.apk\"")
+           (sfolder "rm \"$1/\"*.unstripped; mkdir \"$1/libalien_touch_jni.so.unstripped\"")
+           (r1 (cat (refused-build root bad-env rel base "no-export" "true"
+                                   "the linked library exports Java_com_alien_touchs_x, which is not a Java_com_alien_touch_* name; it is kept as "
+                                   (fake-so (list "Java_com_alien_touchs_x") t))
+                    (refused-build root fenv rel base "no-link" link "app.apk is a symbolic link" "")
+                    (refused-build root fenv rel base "no-folder" folder "app.apk is a folder" "")
+                    (refused-build root fenv rel base "no-syms-folder" sfolder "libalien_touch_jni.so.unstripped is a folder" "")
+                    (refused-build root fenv nil base "no-debug-link" link "app.apk is a symbolic link" "")
+                    (refused-build root fenv nil base "no-debug-folder" folder "app.apk is a folder" "")
+                    (refused-build root fenv nil base "no-debug-syms-folder" sfolder "libalien_touch_jni.so.unstripped is a folder" "")))
+           (r2 (if user (cat (refused-build root fenv rel base "no-copy" "chmod 0 \"$1/\"*.unstripped" "cannot copy " "")
+                             (refused-build root fenv rel base "no-write" "chmod 555 \"$1\"" "cannot create a file in " "")
+                             (refused-build root fenv nil base "no-debug-write" "chmod 555 \"$1\"" "cannot create a file in " "")
+                             (refused-build root fenv rel base "no-search" "chmod 444 \"$1\"" "cannot look into " "")
+                             (refused-build root fenv nil base "no-debug-search" "chmod 444 \"$1\"" "cannot look into " "")) ""))
+           (pages (asi/so-image 4096 0 6 (list (asi/make-dynsym "Java_com_alien_touch_x" 18 0 1))))
+           (_3 (write-file bad-p pages)) (_4 (write-file (cat bad-p ".locked") pages))
+           (r3 (cat (refused-build root bad-env nil base "no-debug-pages" "true" "the linked library has a LOAD segment that 16 KiB pages cannot map" pages)
+                    (refused-build root (append fenv (list (cons "AM_FAKE_SO" (cat bad-p ".none")))) nil base "no-debug-library" "true"
+                                   "the linked library is not a readable ELF file" "")
+                    (refused-build root (append fenv (list (cons "AM_FAKE_SO" (cat bad-p ".fifo")))) nil base "no-debug-pipe" "true"
+                                   "the linked library is not a readable ELF file" "")
+                    (if user (refused-build root (append fenv (list (cons "AM_FAKE_SO" (cat bad-p ".locked")))) nil base "no-debug-unreadable" "true"
+                                            "the linked library is not a readable ELF file" "") ""))))
+      (if user nil (print "[SKIP] test_android_leaf_s (APK pair in an unwritable folder): running as root"))
+      (gate! (equal (cat r1 r2 r3) "") "(stand-in APK refusals name their cause and keep the previous pair)"
+             (cat "test_android_leaf_s stand-in APK refusals:\n" r1 r2 r3))))
+
+  ;; A debug build into the folder of a release build replaces the APK and removes the symbols, which described the other
+  ;; one. Into a folder without them it says nothing about symbols. A link to itself in their place goes too, and so does the
+  ;; library that an earlier build refused.
+  (def- check-fake-debug ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base "out-debug")) (_ (sh/mkdir-p out))
+           (r1 (fake-apk-run root fenv nil nil out)) (l1 (pair-listing out))
+           (_1 (write-file (sh/path-join out "libalien_touch_jni.so.unstripped") "previous-symbols"))
+           (_2 (write-file (sh/path-join out "app.apk") "previous-apk"))
+           (r2 (fake-apk-run root fenv nil nil out)) (l2 (pair-listing out))
+           (_3 (sh/exec-cmd (list "ln" "-s" "libalien_touch_jni.so.unstripped" (sh/path-join out "libalien_touch_jni.so.unstripped")) ""))
+           (_4 (write-file (sh/path-join out "libalien_touch_jni.so.refused") "earlier"))
+           (r3 (fake-apk-run root fenv nil nil out)) (l3 (pair-listing out)))
+      (gate! (and (= (at r1 0) 0) (= (at r2 0) 0) (= (at r3 0) 0) (equal l3 "app.apk") (equal l1 "app.apk") (equal l2 "app.apk") (not (s/contains (at r1 1) "removed "))
+                  (s/contains (at r2 1) (cat "removed " out "/libalien_touch_jni.so.unstripped"))
+                  (not (equal (read-file (sh/path-join out "app.apk")) "previous-apk")))
+             "(stand-in debug APK over a release pair: no symbols of another build stay beside it)"
+             (cat "test_android_leaf_s stand-in debug APK: " l1 " then " l2 " then " l3 "\n" (at r1 1) (at r1 2) (at r2 1) (at r2 2) (at r3 2)))))
+
+  ;; Wait until the listing of out has needle in it, or doesn't, for n tenths of a second at most.
+  (def- await-listing ((out str) (needle str) (there bool) (n i64)) -> bool !exec
+    (cond ((eq (s/contains (pair-listing out) needle) there) t) ((<= n 0) nil)
+          (t (progn (sh/exec-cmd (list "sleep" "0.1") "") (await-listing out needle there (- n 1))))))
+
+  ;; A debug build that can't lock the folder must warn, and must still see symbols that a release build puts there while the
+  ;; APK is copied. strace refuses the lock and holds every rename and removal back for two seconds. The test writes the
+  ;; symbols during the first of them, and removes them itself during the second, which must not count as a failure.
+  (def- check-unlocked-debug ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base "out-unlocked-debug")) (apk (sh/path-join out "app.apk")) (syms (sh/path-join out "libalien_touch_jni.so.unstripped"))
+           (_ (sh/mkdir-p out))
+           (_1 (fake-apk-run root fenv (list "sh" "-c" "{ \"$@\" > \"$0.log\" 2>&1; echo $? > \"$0.rc\"; } > /dev/null 2>&1 < /dev/null &" out
+                                             "strace" "-f" "--quiet=all" "-o" "/dev/null" "-P" syms "-P" apk "-P" out "-e" "signal=none" "-e" "trace=/rename|unlink|flock"
+                                             "-e" "inject=flock:error=ENOLCK" "-e" "inject=/rename|unlink:delay_enter=2000000") nil out))
+           (staged (await-listing out ".mobile." t 1200)) (_2 (write-file syms "other-symbols"))
+           (moved (await-listing out ".mobile." nil 600)) (_3 (sh/exec-cmd (list "sleep" "0.7") "")) (seen (sh/file-p syms)) (_4 (sys-unlink syms))
+           (rc (s/trim (await-text (cat out ".rc") "" 600))) (log (await-text (cat out ".log") "" 0)))
+      (gate! (and staged moved seen (equal rc "0") (equal (pair-listing out) "app.apk") (s/contains log (cat "warning: cannot lock " out))
+                  (s/contains log (cat "removed " syms)))
+             "(debug APK in a folder that can't be locked: it warns, and removes symbols that arrived during the copy)"
+             (cat "test_android_leaf_s unlocked debug: rc=" rc " left=" (pair-listing out) " " log))))
+
+  ;; A build must hold the lock from before it stages its files until they are in place. strace holds the rename of the APK
+  ;; back for two seconds. Meanwhile nobody else may get the lock, and afterwards it must be free.
+  (def- check-lock-held ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base "out-lock-held")) (apk (sh/path-join out "app.apk")) (_ (sh/mkdir-p out)) (fd (fd-open out 0 0)) (can (fd-flock fd 6)) (_u (fd-flock fd 8)))
+      (if (< can 0) (progn (fd-close fd) (log-skip "(lock held while publishing): this folder can't be locked"))
+        (let* ((_1 (fake-apk-run root fenv (list "sh" "-c" "{ \"$@\" > \"$0.log\" 2>&1; echo $? > \"$0.rc\"; } > /dev/null 2>&1 < /dev/null &" out
+                                                 "strace" "-f" "--quiet=all" "-o" "/dev/null" "-P" apk "-e" "signal=none" "-e" "inject=renameat:delay_enter=2000000") nil out))
+               (staged (await-listing out ".mobile." t 1200)) (during (fd-flock fd 6)) (early (sh/file-p apk))
+               (rc (s/trim (await-text (cat out ".rc") "" 600))) (after (fd-flock fd 6)) (_2 (fd-close fd)))
+          (gate! (and staged (= during -11) (not early) (equal rc "0") (= after 0))
+                 "(a build holds the lock on its output folder until its APK is in place)"
+                 (cat "test_android_leaf_s lock held: during=" (str during) " early=" (if early "t" "nil") " rc=" rc " after=" (str after) " " (await-text (cat out ".log") "" 0)))))))
+
+  ;; Text of the file at path once it isn't empty, or "" after n tenths of a second.
+  (def- await-text ((path str) (needle str) (n i64)) -> str (!fs-ro !exec)
+    (let ((text (if (sh/file-p path) (read-file path) "")))
+      (if (or (<= n 0) (and (> (len text) 0) (s/contains text needle))) text
+        (progn (sh/exec-cmd (list "sleep" "0.1") "") (await-text path needle (- n 1))))))
+
+  ;; A build must not publish while another one does. The test holds a shared lock on the output folder, which only a request
+  ;; for an exclusive one has to wait for, starts a build, and once
+  ;; that has verified its APK, waits another two seconds: the old APK must still be there. Then it writes a release pair, as
+  ;; a release build that finished meanwhile would, and lets go. The build must replace both files of that pair, a debug
+  ;; one by removing the symbols.
+  (def- check-publish-lock ((root str) (fenv (list (pair str str))) (base str) (name str) (flags (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base name)) (apk (sh/path-join out "app.apk")) (syms (sh/path-join out "libalien_touch_jni.so.unstripped"))
+           (_ (sh/mkdir-p out)) (_1 (write-file apk "previous-apk")) (fd (fd-open out 0 0)))
+      (if (< (fd-flock fd 5) 0) (progn (fd-close fd) (log-skip (cat "(" name "): this folder can't be locked")))
+        (let* ((r (fake-apk-run root (append fenv (list (cons "AM_FAKE_LOG" (cat out ".tools"))))
+                                (list "sh" "-c" "{ \"$@\" > \"$0.log\" 2>&1; echo $? > \"$0.rc\"; } > /dev/null 2>&1 < /dev/null &" out) flags out))
+               (ran (await-text (cat out ".tools") "\nverify\n" 1200)) (_2 (sh/exec-cmd (list "sleep" "2") ""))
+               (held (read-file apk)) (_3 (write-file syms "other-symbols")) (_4 (write-file apk "other-apk")) (_5 (fd-close fd))
+               (rc (s/trim (await-text (cat out ".rc") "" 600))) (left (pair-listing out)) (now (read-file apk)))
+          (gate! (and (= (at r 0) 0) (s/contains ran "\nverify\n") (equal held "previous-apk") (equal rc "0") (not (equal now "other-apk")) (not (equal now "previous-apk"))
+                      (if (null flags) (equal left "app.apk") (and (equal left "app.apk+symbols") (equal (read-file syms) (fake-so nil nil)))))
+                 (cat "(" name ": a build waits while another one publishes into the same folder)")
+                 (cat "test_android_leaf_s " name ": rc=" rc " held=" held " left=" left " " (await-text (cat out ".log") "" 0)))))))
 
   ;; Build a release APK against a stand-in SDK, NDK and JDK, twice. Nothing really links, so the recorded
   ;; compiler line is the evidence: it has to carry section collection, visibility and per-function sections,
@@ -558,16 +760,18 @@
       (let* ((r2 (if (= (at r1 0) 0) (fake-apk-build root fenv out2) r1))
              (_1 (write-file (sh/path-join base "aligned.apk") (funcall lib 8)))
              (r3 (if (= (at r1 0) 0) (fake-apk-build root fenv out) r1))
-            (_2 (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
+             (_2 (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
              (xml (if (sh/file-p (cat log-p ".xml")) (read-file (cat log-p ".xml")) ""))
              (syms (sh/path-join out "libalien_touch_jni.so.unstripped"))
+             ;; check-apk-jar replays the jar calls in tools.log, so the builds below record theirs elsewhere.
+             (menv (append fenv (list (cons "AM_FAKE_LOG" (sh/path-join base "more-tools.log")))))
              (built (gate! (and (not (null fenv)) (= (at r1 0) 0) (sh/file-p (sh/path-join out "app.apk"))
-                   (equal (if (sh/file-p syms) (read-file syms) "") "fake-aarch64-linux-android29-clang")
+                   (equal (if (sh/file-p syms) (read-file syms) "") (fake-so nil nil))
                    (not (null strip-args)) (la/arg-in "--strip-unneeded" strip-args)
                    (equal map-t (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
                                      "    am_jni_register_aot_vtable;\n  local:\n    *;\n};\n"))
                    (not (null cc-args)) (apk-link-ok cc-args)
-                   (la/selfcheck)
+                   (la/selfcheck) (asl/options-selfcheck)
                    (not (= (at r2 0) 0))
                    (= (at r3 0) 1) (s/contains (at r3 2) "is compressed") (equal (read-file (sh/path-join out "app.apk")) (funcall lib 0))
                    (s/contains xml "android:extractNativeLibs=\"false\"")
@@ -576,8 +780,10 @@
                    "path and a compressed library keep the old pair)")
               (cat "test_android_leaf_s stand-in release APK:\n" (at r1 1) (at r1 2) "\nlog=" log-t "\nmap=" map-t
                    "\nblocked rc=" (str (at r2 0)) " " (at r2 2) "\ncompressed rc=" (str (at r3 0)) " " (at r3 2) "\nxml=" xml))))
-        (if (< built 0) built (let ((rc (check-rename-failures root fenv base)))
-                                (if (< rc 0) -1 (+ built rc)))))))
+        (chain-ok! built (check-real-link "release APK" base cc-args (cat log-p ".map") (list "am_jni_register_aot_vtable") "libalien_touch_jni.so")
+                   (check-fake-refusals root menv base) (check-fake-debug root menv base)
+                   (check-publish-lock root menv base "publish-lock-debug" nil) (check-publish-lock root menv base "publish-lock-release" (list "--release"))
+                   (check-rename-failures root menv base)))))
 
   ;; The argument lists of the recorded jar --update calls, without the words of drop.
   (def- jar-cmds ((calls (list (list str))) (drop (list str))) -> (list (list str))

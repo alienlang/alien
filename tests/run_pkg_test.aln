@@ -5387,8 +5387,10 @@
       (ra run-modes "swiss_map_r1 --strict-types --caps none" "tests/core/swiss_map_r1_test.aln" strict "ALL_TESTS_PASSED swiss_map_r1" all)
       (rat run-pure-a64 "swiss_map_r1" "tests/core/swiss_map_r1_test.aln")
       (rat run-pure-wasm32-compact "swiss_map_r1" "tests/core/swiss_map_r1_test.aln")))
-    ;; Section binfmt: zero-caps strict compiles of all 6 modules, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
-    (sec "binfmt" '((rat run-pdf-compiles ("binfmt_wire" "elf" "dwarf_line" "macho" "pe" "binfmt"))
+    ;; Section binfmt: zero-caps strict compiles of the 6 modules and android_so, pure conformance suite, hostile+fuzz suite, and live GNU oracle across all modes and AArch64.
+    (sec "binfmt" '((rat run-pdf-compiles ("binfmt_wire" "elf" "dwarf_line" "macho" "pe" "binfmt" "android_so"))
+      (ra run-modes "android_so --strict-types --caps none" "tests/stdlib/codec/android_so_test.aln"
+        ("--strict-types" "--caps" "none" "--lib-dir" "tests/tooling") "ANDROID_SO_OK ALL_TESTS_PASSED" all)
       (ra run-modes "binfmt --strict-types --caps none" "tests/stdlib/codec/binfmt_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "binfmt" "tests/stdlib/codec/binfmt_test.aln")
       (ra run-modes "binfmt_hostile --strict-types --caps io,try" "tests/stdlib/codec/binfmt_hostile_test.aln" ("--strict-types" "--caps" "io,try")

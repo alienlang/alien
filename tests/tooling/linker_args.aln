@@ -3,8 +3,10 @@
 ;;; A substring search over a joined command line isn't evidence about a linker flag. It accepts
 ;;; --gc-sections-typo, it misses a later --no-gc-sections, and it can't see that -Wl,-O1,--no-gc-sections
 ;;; or a second -Xlinker --version-script changes what the linker does. This module keeps every argument
-;;; whole, expands -Wl comma lists and -Xlinker pairs into single linker arguments, and then answers
-;;; questions about that expanded sequence.
+;;; whole, expands -Wl comma lists, -Xlinker and --for-linker values and a bare -z into single linker arguments,
+;;; and then answers questions about that expanded sequence. A response file or a configuration file holds
+;;; arguments that no log shows, so a call that names one fails every check. What the linker wrote is a separate question, which
+;;; android_so_link asks of a real link with the same arguments.
 ;;;
 ;;; Only tests use it, so it lives with the shared test helpers; import it with --lib-dir tests/tooling.
 ;;; Recorded logs put each call behind a line that reads ==CALL==, followed by the tool name and one
@@ -13,7 +15,7 @@
 
 (module linker_args
   (import str :as s)
-  (export arg-calls call-with call-with-suffix expand arg-in flag-kept version-scripts link-ok sections-ok selfcheck arg-after arg-ending)
+  (export arg-calls call-with call-with-suffix expand linker-view opaque-p arg-in flag-kept version-scripts link-ok sections-ok selfcheck arg-after arg-ending)
 
   ;; True when arg is one of args, whole.
   (def arg-in ((arg str) (args (list str))) -> bool
@@ -56,27 +58,37 @@
   ;; One linker argument with its dashes made canonical. lld obeys -no-gc-sections just as happily as
   ;; --no-gc-sections, and clang passes either on, so a check that only knew two dashes would miss the
   ;; spelling that cancels collection. Short options (-z, -O1, -lm) keep their one dash, because their
-  ;; names hold no hyphen; a value joined to -z may hold one, and -soname is the one long name that holds none.
+  ;; names hold no hyphen; a value joined to -z may hold one, and -soname is the long name here that holds none.
   (def- canon ((a str)) -> str
     (if (and (s/starts-with a "-") (not (s/starts-with a "--")) (not (s/starts-with a "-z")) (fx> (len a) 2)
-             (or (s/contains (sub a 1 (len a)) "-") (equal a "-soname")))
+             (or (s/contains (sub a 1 (len a)) "-") (equal a "-soname") (s/starts-with a "-soname=")))
       (cat "-" a)
       a))
 
-  ;; Linker arguments from one -Wl comma list, each prefixed, in order.
+  ;; Linker arguments from one -Wl comma list, each prefixed, in order. The driver drops empty parts, so
+  ;; -Wl,-z,,now is -z now.
   (def- wl-args ((parts (list str))) -> (list str)
-    (if (null parts) nil (cons (cat "L:" (canon (car parts))) (wl-args (cdr parts)))))
+    (cond ((null parts) nil)
+          ((equal (car parts) "") (wl-args (cdr parts)))
+          (t (cons (cat "L:" (canon (car parts))) (wl-args (cdr parts))))))
 
-  ;; One invocation with -Wl lists and -Xlinker pairs expanded into single linker arguments.
-  ;; -Xlinker at the end of a line has no argument to take, so it stays as it was and matches nothing.
+  ;; True for the driver flags that hand the next argument to the linker as it is.
+  (def- pass-flag-p ((a str)) -> bool (or (equal a "-Xlinker") (equal a "--for-linker")))
+
+  ;; One invocation with -Wl lists, -Xlinker and --for-linker values and bare -z pairs expanded into single linker
+  ;; arguments. The driver hands -z and the next argument, whatever it looks like, to the linker in place. A flag at
+  ;; the end of a line has no argument to take, so it stays as it was and matches nothing.
   (def expand ((args (list str))) -> (list str)
     (if (null args)
       nil
       (let ((a (car args)))
         (cond ((s/starts-with a "-Wl,")
                (append (wl-args (s/split-str (sub a 4 (len a)) ",")) (expand (cdr args))))
-              ((and (equal a "-Xlinker") (pairp (cdr args)))
+              ((s/starts-with a "--for-linker=") (cons (cat "L:" (canon (sub a 13 (len a)))) (expand (cdr args))))
+              ((and (pass-flag-p a) (pairp (cdr args)))
                (cons (cat "L:" (canon (car (cdr args)))) (expand (cdr (cdr args)))))
+              ((and (equal a "-z") (pairp (cdr args)))
+               (cons "L:-z" (cons (cat "L:" (car (cdr args))) (expand (cdr (cdr args))))))
               (t (cons a (expand (cdr args))))))))
 
   ;; True when no argument is one of cancels, and none starts with prefix ("" checks no prefix).
@@ -108,27 +120,67 @@
                      (version-scripts (cdr (cdr args)))))
               (t (version-scripts (cdr args)))))))
 
-  ;; True when every required argument appears whole.
-  (def- all-in ((args (list str)) (required (list str))) -> bool
-    (or (null required) (and (arg-in (car required) args) (all-in args (cdr required)))))
+  ;; What argument a of a linker-view decides, or "" when nothing here can undo it. Arguments that decide the same thing
+  ;; undo each other, and the last one wins: --as-needed and --no-as-needed, every --build-id, every soname, the ways to
+  ;; treat undefined symbols, and -DX, -DX=1 and -UX. --pop-state brings back an earlier --no-as-needed.
+  (def- decides ((a str)) -> str
+    (cond ((s/starts-with a "L:--soname=") "soname")
+          ((s/starts-with a "L:--build-id") "build-id")
+          ((arg-in a (list "L:--as-needed" "L:--no-as-needed" "L:--pop-state")) "as-needed")
+          ((or (arg-in a (list "L:--no-undefined" "L:-zdefs" "L:-zundefs")) (s/starts-with a "L:--unresolved-symbols")) "undefined")
+          ((or (s/starts-with a "-D") (s/starts-with a "-U"))
+           (let ((eq (string-find a "=" 0))) (cat "-D" (sub a 2 (if (fx< eq 0) (len a) eq)))))
+          (t "")))
 
-  ;; The -z operands of an expanded call in order, joined or as -z and its value.
+  ;; The last argument that decides what, or "".
+  (def- last-word ((args (list str)) (what str) (found str)) -> str
+    (if (null args) found (last-word (cdr args) what (if (equal (decides (car args)) what) (car args) found))))
+
+  ;; True when every required argument appears whole and none after it undoes it.
+  (def- all-kept ((args (list str)) (required (list str))) -> bool
+    (or (null required)
+        (let ((what (decides (car required))))
+          (and (if (equal what "") (arg-in (car required) args) (equal (last-word args what "") (car required)))
+               (all-kept args (cdr required))))))
+
+  ;; Linker arguments that no library here may be linked with, wherever they stand. The first five take symbols out, which
+  ;; crash reports need, and the others let undefined symbols pass, whatever --no-undefined says.
+  (def- never () -> (list str)
+    (list "-s" "L:-s" "L:-S" "L:--strip-all" "L:--strip-debug" "L:--warn-unresolved-symbols" "L:--noinhibit-exec"))
+
+  ;; The arguments of an expanded call that do (linker t) or don't (linker nil) reach the linker, in order.
+  (def- side ((args (list str)) (linker bool)) -> (list str)
+    (cond ((null args) nil)
+          ((eq (s/starts-with (car args) "L:") linker) (cons (car args) (side (cdr args) linker)))
+          (t (side (cdr args) linker))))
+
+  ;; Arguments with each -z, soname, -D and -U and its operand joined, so that an operand can't pass for a flag and a
+  ;; setting has one spelling. -h is the short name of --soname.
+  (def- join ((args (list str))) -> (list str)
+    (if (null args) nil
+      (let* ((a (car args)) (more (cdr args)) (next (if (null more) "" (car more)))
+             (to (cond ((or (equal a "-D") (equal a "-U") (equal a "L:-z")) a) ((or (equal a "L:--soname") (equal a "L:-h")) "L:--soname=") (t ""))))
+        (cond ((and (not (equal to "")) (pairp more)) (cons (cat to (if (s/starts-with a "L:") (sub next 2 (len next)) next)) (join (cdr more))))
+              ((and (s/starts-with a "L:-h") (fx> (len a) 4)) (cons (cat "L:--soname=" (sub a 4 (len a))) (join more)))
+              (t (cons a (join more)))))))
+
+  ;; An expanded call as the two programs see it: the compiler's arguments, then the linker's. The driver takes
+  ;; its own arguments out of the line, so -Wl,-z -O2 -Wl,now still gives the linker -z now.
+  (def linker-view ((args (list str))) -> (list str) (append (join (side args nil)) (join (side args t))))
+
+  ;; The -z operands of a linker-view in order.
   (def- z-operands ((args (list str))) -> (list str)
     (cond ((null args) nil)
-          ((and (equal (car args) "L:-z") (pairp (cdr args)))
-           (cons (z-bare (car (cdr args))) (z-operands (cdr (cdr args)))))
           ((s/starts-with (car args) "L:-z") (cons (sub (car args) 4 (len (car args))) (z-operands (cdr args))))
           (t (z-operands (cdr args)))))
 
-  ;; A -z operand without the mark of a linker argument.
-  (def- z-bare ((a str)) -> str (if (s/starts-with a "L:") (sub a 2 (len a)) a))
-
-  ;; The setting that a -z operand decides: lazy and now share one, noX belongs to X, and a value follows its =.
+  ;; The setting that a -z operand decides: lazy and now share one, so do the three that decide the GNU_STACK
+  ;; header, noX belongs to X, and a value follows its =.
   (def- z-key ((v str)) -> str
     (let ((eq (string-find v "=" 0)))
       (cond ((fx>= eq 0) (sub v 0 eq))
             ((or (equal v "lazy") (equal v "now")) "now")
-            ((equal v "execstack") "noexecstack")
+            ((or (equal v "execstack") (equal v "nognustack")) "noexecstack")
             ((equal v "norelro") "relro")
             (t v))))
 
@@ -136,15 +188,24 @@
   (def- z-last ((ops (list str)) (key str) (found str)) -> str
     (if (null ops) found (z-last (cdr ops) key (if (equal (z-key (car ops)) key) (car ops) found))))
 
+  ;; True when an expanded call names a response file, for the driver or the linker, or a driver configuration file.
+  (def opaque-p ((args (list str))) -> bool
+    (and (pairp args)
+         (or (s/starts-with (car args) "@") (s/starts-with (car args) "L:@") (s/starts-with (car args) "--config")
+             (opaque-p (cdr args)))))
+
   ;; The shared verdict for a release shared library: section collection that nothing later cancels,
-  ;; exactly one version script and it is the intended path, and every caller-named argument present.
+  ;; exactly one version script and it is the intended path, no option of never, and every caller-named argument and -z
+  ;; value there with nothing later that undoes it. A caller writes a soname as L:--soname=NAME.
   ;; Compiler section flags are the caller's to require, because a build may compile its C in a separate
   ;; call from the one that links.
   (def link-ok ((args (list str)) (script str) (required (list str)) (z-values (list str))) -> bool
-    (let ((xs (expand args)))
-      (and (flag-kept xs "L:--gc-sections" (list "L:--no-gc-sections") "")
+    (let ((xs (linker-view (expand args))))
+      (and (not (opaque-p (expand args)))
+           (flag-kept xs "L:--gc-sections" (list "L:--no-gc-sections") "")
            (equal (version-scripts xs) (list script))
-           (all-in xs required)
+           (none-cancel xs (never) "")
+           (all-kept xs required)
            (all-z (z-operands xs) z-values))))
 
   ;; True when every -z value reaches the linker and no later -z undoes it.
@@ -155,9 +216,70 @@
   ;; True when compiler section flags survive to the end of a call, with hidden visibility.
   (def sections-ok ((args (list str))) -> bool
     (let ((xs (expand args)))
-      (and (flag-kept xs "-ffunction-sections" (list "-fno-function-sections") "")
+      (and (not (opaque-p xs))
+           (flag-kept xs "-ffunction-sections" (list "-fno-function-sections") "")
            (flag-kept xs "-fdata-sections" (list "-fno-data-sections") "")
            (flag-kept xs "-fvisibility=hidden" nil "-fvisibility="))))
+
+  ;; True when good, plus extra, still has a 16 KiB page size, no executable stack and immediate binding.
+  (def- z-kept ((good (list str)) (extra (list str))) -> bool
+    (link-ok (append good extra) "/x/a.map" nil (list "max-page-size=16384" "noexecstack" "now")))
+
+  ;; The -z rows: a bare pair, a pair split around a compiler argument, and the ways to lose the stack header.
+  (def- z-selfcheck ((good (list str))) -> bool
+    (and (z-kept good nil)
+         (z-kept good (list "-z" "max-page-size=4096" "-Wl,-z" "-O2" "-Wl,max-page-size=16384"))
+         (z-kept (list "cc" "-Wl,--gc-sections" "-Wl,--version-script=/x/a.map" "-z" "now" "-z" "noexecstack"
+                       "-z" "max-page-size=16384") nil)
+         ;; The operand of a bare -z is taken as it is, so this asks for the unknown keyword -Wl,-z,lazy.
+         (z-kept good (list "-z" "-Wl,-z,lazy"))
+         (z-kept good (list "-O2" "-z"))
+         (not (z-kept good (list "-z" "max-page-size=4096")))
+         (not (z-kept good (list "-Wl,-z" "-O2" "-Wl,max-page-size=4096")))
+         (not (z-kept good (list "-Xlinker" "-z" "-g" "-Xlinker" "max-page-size=4096")))
+         (not (z-kept good (list "-Wl,-z,,max-page-size=4096")))
+         (not (z-kept good (list "-Wl,-z," "-Wl,,max-page-size=4096")))
+         (z-kept good (list "-Wl,-z,,max-page-size=4096" "-Wl,,-z,max-page-size=16384,"))
+         (not (z-kept good (list "--for-linker=-zlazy")))
+         (not (z-kept good (list "--for-linker" "-z" "--for-linker=max-page-size=4096")))
+         (not (z-kept good (list "--for-linker=-no-gc-sections")))
+         (z-kept good (list "--for-linker" "-znow"))
+         (not (z-kept good (list "@more.txt")))
+         (not (z-kept good (list "-Wl,@more.txt")))
+         (not (z-kept good (list "-Xlinker" "-z" "-Xlinker" "@more.txt")))
+         (not (z-kept good (list "--config=more.cfg")))
+         (not (z-kept good (list "--config" "more.cfg")))
+         (not (z-kept good (list "-z" "lazy")))
+         (not (z-kept good (list "-z" "execstack")))
+         (not (z-kept good (list "-z" "nognustack")))
+         (not (z-kept good (list "-Wl,-z,nognustack")))
+         (z-kept good (list "-Wl,-z,nognustack" "-z" "noexecstack"))
+         ;; Here --gc-sections is an operand of -z, which the linker ignores, and not a flag.
+         (not (link-ok (list "cc" "-Wl,-z" "-O2" "-Wl,--gc-sections" "-Wl,--version-script=/x/a.map") "/x/a.map" nil nil))
+         (not (link-ok (append good (list "-Wl,--version-script" "-O2" "-Wl,/x/b.map")) "/x/a.map" nil nil))))
+
+  ;; True when good, plus extra, still has everything the packagers require besides section collection and the script.
+  (def- all-required ((good (list str)) (extra (list str))) -> bool
+    (link-ok (append good extra) "/x/a.map" (list "-shared" "L:--as-needed" "L:--build-id=sha1" "L:--soname=libx.so" "L:--no-undefined" "-DX") (list "relro")))
+  (def- none-required ((good (list str)) (extras (list (list str)))) -> bool
+    (or (null extras) (and (not (all-required good (car extras))) (none-required good (cdr extras)))))
+
+  ;; The rows for later options that undo a required one, in the spellings that the driver and the linker take.
+  (def- undo-selfcheck ((good (list str))) -> bool
+    (and (all-required good nil)
+         ;; Undone and set again, or set twice.
+         (all-required good (list "-Wl,--no-as-needed" "-Wl,-as-needed" "-Wl,--build-id=none,--build-id=sha1" "-Wl,-soname=liby.so" "-Wl,-h,libx.so"
+                                  "-Wl,-z,norelro,-z,relro" "-UX" "-D" "X" "-Wl,-z,undefs" "-Wl,--no-undefined"))
+         (all-required good (list "-Wl,-hlibx.so" "-DXY=2" "-UY" "-Xlinker" "-soname" "-Xlinker" "libx.so"))
+         ;; Here -s is the operand of -z.
+         (all-required good (list "-Wl,-z,-s"))
+         (none-required good
+           (list (list "-Wl,--no-as-needed") (list "-Wl,-no-as-needed") (list "-Xlinker" "--no-as-needed") (list "-Wl,--push-state,--pop-state")
+                 (list "-Wl,--build-id=none") (list "-Wl,-build-id=none") (list "-Wl,--build-id") (list "-Wl,--build-id=md5")
+                 (list "-Wl,-soname,libevil.so") (list "-Wl,-soname=libevil.so") (list "-Wl,--soname=libevil.so") (list "-Wl,-h,libevil.so") (list "-Wl,-hlibevil.so")
+                 (list "-Wl,--unresolved-symbols=ignore-all") (list "-Wl,-unresolved-symbols" "-Wl,ignore-all") (list "-z" "undefs") (list "-Wl,--warn-unresolved-symbols")
+                 (list "-Wl,-noinhibit-exec") (list "-s") (list "-Wl,-s") (list "-Wl,-S") (list "-Wl,--strip-all") (list "-Wl,-strip-debug") (list "-Xlinker" "--strip-debug")
+                 (list "-UX") (list "-U" "X") (list "-DX=0") (list "-D" "X=0") (list "-Wl,-z,norelro")))))
 
   ;; The predicate on the spellings that used to slip past a substring search. Tests assert this beside
   ;; their real call, so a helper that stops expanding -Wl lists fails where it's used.
@@ -179,7 +301,8 @@
            (not (link-ok (append good (list "-Wl,-no-undefined")) "/x/a.map"
                          (list "L:--undefined-never") nil))
            (link-ok (list "cc" "-Wl,-gc-sections" "-Wl,-version-script=/x/a.map" "-Wl,-soname,libx.so")
-                    "/x/a.map" (list "L:--soname" "L:libx.so") nil)
+                    "/x/a.map" (list "L:--soname=libx.so") nil)
+           (undo-selfcheck (append good (list "-Wl,--as-needed" "-Wl,--build-id=sha1" "-Wl,-soname,libx.so" "-Wl,--no-undefined" "-DX" "-Wl,-z,relro")))
            (link-ok (append good (list "-Wl,-zmax-page-size=16384")) "/x/a.map" nil (list "max-page-size=16384"))
            (link-ok (append good (list "-Xlinker" "-zmax-page-size=16384")) "/x/a.map" nil
                     (list "max-page-size=16384"))
@@ -188,9 +311,11 @@
            (not (link-ok (append good (list "-Wl,-z,max-page-size=16384" "-Wl,-z,max-page-size=4096"))
                          "/x/a.map" nil (list "max-page-size=16384")))
            (not (link-ok (append good (list "-Wl,-z,lazy")) "/x/a.map" nil (list "now")))
+           (z-selfcheck (append good (list "-Wl,-z,max-page-size=16384" "-Wl,-z,noexecstack")))
            (sections-ok (list "cc" "-ffunction-sections" "-fdata-sections" "-fvisibility=hidden"))
            (not (sections-ok (list "cc" "-ffunction-sections" "-fdata-sections-typo" "-fvisibility=hidden")))
            (not (sections-ok (list "cc" "-ffunction-sections" "-fdata-sections" "-fvisibility=hidden"
                                    "-fno-function-sections")))
            (not (sections-ok (list "cc" "-ffunction-sections" "-fdata-sections" "-fvisibility=hidden"
-                                   "-fvisibility=default")))))))
+                                   "-fvisibility=default")))
+           (not (sections-ok (list "cc" "-ffunction-sections" "-fdata-sections" "-fvisibility=hidden" "@more.txt")))))))

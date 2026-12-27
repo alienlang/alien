@@ -4,9 +4,11 @@
 ;;; - fails if an object, archive or version script named on its command line does not exist;
 ;;; - appends its command line to FAKE_LOG one argument per line, so a test can check the flags a packager passed;
 ;;; - checks any C sources with the host compiler, using only their include, define, language and warning flags;
-;;; - creates an empty file for the output named after -o, -output or the ar mode `rcs`.
+;;; - creates the output named after -o, -output or the ar mode `rcs`: a copy of the library FAKE_SO for a .so, because
+;;;   the packager reads what the linker wrote, and an empty file for anything else.
 ;;; It never links or emits code, so it cannot show that a real toolchain accepts the result.
-;;; Environment: FAKE_CC is the host compiler and FAKE_INC is one more include directory, for jni.h.
+;;; Environment: FAKE_CC is the host compiler, FAKE_INC is one more include directory, for jni.h, FAKE_SO is a library, and
+;;; FAKE_MODE, when it is set, is the mode of its copy.
 
 (import sh :as sh)
 (import str :as s)
@@ -47,7 +49,8 @@
   (let* ((gone (missing (Job-inputs j))) (why (if (equal gone "") (check-sources j) (cat "fake_sdk_tool: no such input: " gone))))
     (cond ((not (equal why "")) (progn (print-err why) 1))
           ((equal (Job-out j) "") 0)
-          (t (progn (write-file (Job-out j) "") 0)))))
+          (t (progn (write-file (Job-out j) (if (s/ends-with (Job-out j) ".so") (read-file (or (sh/getenv "FAKE_SO") "/dev/null")) ""))
+                    (if (and (s/ends-with (Job-out j) ".so") (sh/getenv "FAKE_MODE")) (sh/exec-cmd (list "chmod" (or (sh/getenv "FAKE_MODE") "") (Job-out j)) "") nil) 0)))))
 
 ;; Appends this invocation to FAKE_LOG, one argument per line behind a marker, when the test asked for a log.
 ;; A packager that drops a linker flag or names the wrong version script is only visible here, because

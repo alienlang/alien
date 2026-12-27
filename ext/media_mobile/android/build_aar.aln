@@ -7,7 +7,8 @@
 ;;;                      nativeEncode, nativeProbe, nativeDecodeRegion, nativeDecodeThumbnail,
 ;;;                      and nativeExtractMeta).
 ;;; Objects and generated C headers go to build/obj, so jniLibs holds only the .so that ships.
-;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
+;;; Links with -Wl,-z,max-page-size=16384, then checks the page alignment, stack header and exports of the library the
+;;; linker wrote. A library that fails goes to build/obj with .refused added to its name. Prints [SKIP] and exits 0 when Android NDK is absent.
 ;;; Only the JNI names export. The Alien engine gets per-function sections and the C gets function and data
 ;;; sections, so --gc-sections drops what the JNI surface never reaches, backtrace table included. The engine
 ;;; stays at -O1. On the decode profile -Os was 30-34% smaller stripped and -O2 was 41-43% larger, measured
@@ -23,8 +24,22 @@
 ;;;   3. jar cf alien-media.aar -C <stage> .
 ;;;   4. Run instrumented CheckJNI smoke test on Android 15 emulator/device.
 
+(import android_so :as aso)
 (import sh :as sh)
 (import str :as s)
+
+;; The bytes of the linked library, or "" when it isn't a regular file that can be read, which the check refuses too.
+(def- read-lib ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (if (sh/file-p path) (read-file path) ""))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; True when the linked library is one Android can load, with only the JNI names exported. Otherwise says why and
+;; moves it to kept, so that nothing packages it and someone can look at it. If it can't be moved, it is removed.
+(def- library-ok ((so str) (kept str)) -> bool (!io !fs !fs-ro !try)
+  (let ((bad (aso/android-so-error (read-lib so) "Java_dev_alien_media_" nil)))
+    (sys-unlink kept)
+    (or (null bad)
+        (progn (print-err (cat "build_aar: the linked library " bad (if (sys-rename so kept) (cat "; it is kept as " kept)
+                                                                                (progn (sys-unlink so) (cat "; it can't be kept as " kept ", so it is removed"))))) nil))))
 
 ;; Returns trimmed stdout of a shell expression, or empty string on failure.
 (def- sh-out ((cmd str)) -> str !exec
@@ -40,7 +55,7 @@
   (progn (sh/mkdir-p (cat dir "/build")) (write-file (cat dir "/build/proguard.txt") (read-file (cat dir "/consumer-rules.pro"))) t))
 
 ;; Entrypoint: checks NDK availability, compiles aarch64 Alien .o + Alien-S leaf .o + amm_core.c + amm_jni.c into 16 KiB-aligned .so.
-(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io)
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((ndk-cc (find-ndk-clang))
          (args (cdr (sys-argv)))
          (profile (if (and (pairp args) (equal (car args) "full")) "1" "0"))
@@ -87,11 +102,12 @@
                                              "ext/media_mobile/core/amm_core.c"
                                              "ext/media_mobile/android/jni/amm_jni.c"
                                              a-obj s-obj "-lm" "-o" so-out) "")))
-                  (if (= (at r2 0) 0)
-                    (progn
+                  (cond
+                    ((not (= (at r2 0) 0)) (print "build_aar: NDK link failed") 1)
+                    ((not (library-ok so-out (cat obj-dir "/libalien_media_jni.so.refused"))) 1)
+                    (t
                       (print (cat "Built " so-out))
                       (if (null (sh/which "kotlinc"))
                         (print "[SKIP] build_aar: kotlinc/Android SDK not found; skipping classes.jar + .aar packaging")
                         (print "Note: stage classes.jar + AndroidManifest.xml + proguard.txt + jniLibs/arm64-v8a/libalien_media_jni.so (as jni/arm64-v8a) into alien-media.aar"))
-                      0)
-                    (progn (print "build_aar: NDK link failed") 1)))))))))))
+                      0)))))))))))
