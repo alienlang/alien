@@ -736,7 +736,8 @@ ep)32 0 40 0)($x13 kind($x11(!= p 0)(call-void\"rt_acr_upb_accept_clear_locked\"
 266240))(if(u> p 1)(if(== kind 2)(call-void\"rt_acr_udp_free_fifo\"p)(sys-void munmap p($x6 p 0)))))))"))
 
 ;; Return the splice routines: rt_acr_tcp_xfer op 2's relay, which first hands the source's
-;; completion-path bytes over and disarms its RECV so splice(2) never skips or races them.
+;; completion-path bytes over and disarms its RECV so splice(2) never skips or races them. Apple has no splice(2), so
+;; there the entry refuses every relay, even of zero bytes, before it opens a pipe or touches either stream.
 (def- xa-acr-upb-splice-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_upb_relay\"(($x7 th fd sh stg n stp))i64($x9(off 0 tmo_ms($x6 stp 0))(while(< off n)(
@@ -756,9 +757,10 @@ stg want stp)))($x11(or(== rc -1000)(== rc -105))(if(==(load-acq i64(i64->ptr ep
 continue))(if(== rc -2000)(ret tot(if(or(==(call\"rt_acr_tcp_fd_live_p\"sh)0)(==(call
 \"rt_acr_tcp_fd_live_p\"th)0))2 1)))(if(<= rc 0)(ret tot 2))($x13(call\"rt_acr_upb_relay\"th fd sh stg rc
 stp)(ret tot 2))($x23 tot rc)))(ret tot 1)))(routine\"rt_acr_tcp_splice_impl\"(($x7 th fd sh sfd cnt
-tmo_ms))i64($x9(stp(ptr->i64(alloca 24))dl(call\"rt_acr_xfer_deadline\"tmo_ms))($x3(i64->ptr stp)0 tmo_ms
-8 dl)(let-mv((pre i64)(pst i64))(call\"rt_acr_upb_splice_pre\"th fd sh sfd cnt stp)($x12 pst(ret(if(== pst
-1)pre -1)))($x45 stp 16 pre)(ret(call\"rt_acr_upb_splice_pipe\"th fd sh sfd cnt stp)))))(routine
+tmo_ms))i64(impl(apple(ret -1))(portable($x9(stp(ptr->i64(alloca 24))dl(call\"rt_acr_xfer_deadline\"tmo_ms
+))($x3(i64->ptr stp)0 tmo_ms 8 dl)(let-mv((pre i64)(pst i64))(call\"rt_acr_upb_splice_pre\"th fd sh sfd cnt
+stp)($x12 pst(ret(if(== pst 1)pre -1)))($x45 stp 16 pre)(ret(call\"rt_acr_upb_splice_pipe\"th fd sh sfd cnt
+stp)))))))(routine
 \"rt_acr_upb_splice_pipe\"(($x7 th fd sh sfd cnt stp))i64($x8(pfds(ptr->i64(alloca 8))tmo_ms($x6 stp 0)
 deadline($x6 stp 8)act(call\"rt_acr_current_actor\")prc(sys pipe2 pfds 526336))($x14(< prc 0)-1)($x9(pr(
 $x29(i64->ptr pfds)0)pw($x29(i64->ptr pfds)4)tot($x6 stp 16)inpipe 0 eof 0 ok 1)(while(!= ok 0)(if(==(call

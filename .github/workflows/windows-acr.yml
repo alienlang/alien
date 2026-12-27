@@ -77,6 +77,9 @@ jobs:
             tests/acr/memory/t15_small_stack_deep_equal.aln
             tests/acr/memory/t16_guard_headroom.aln
             tests/acr/memory/t27_large_frame_stack_guard.aln
+            tests/acr/io_uring/t56_acr_io_uring_reactor.aln
+            tests/acr/io_uring/t60_acr_uring_pbuf.aln
+            tests/acr/io_uring/t66_acr_uring_p2.aln
           )
           for src in "${sources[@]}"; do
             name=$(basename "$src" .aln)

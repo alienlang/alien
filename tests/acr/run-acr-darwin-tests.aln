@@ -51,22 +51,22 @@
     ((equal name "t08_reject_hook_first_class") "first-class value")
     (t "")))
 
-;; Document fixtures that cannot run natively without Linux facilities or Darwin cli-args support.
+;; Document fixtures that cannot run natively: their default run needs Linux facilities or a flag Darwin lacks.
 (def- native-limit ((name str)) -> str
   (cond
     ((equal name "t20_acr_dist_nodes") "dirty I/O isolation check requires /proc/self/stat")
     ((equal name "t20_acr_hardening_regress") "/proc/self/stat CPU and /proc/self/fd sampling")
-    ((equal name "t31_acr_slab_sim") "Linux-only parent harness; --core and --timer-reuse require Darwin cli-args support")
+    ((equal name "t31_acr_slab_sim") "Linux-only parent harness; this runner never starts --core or --timer-reuse")
     ((equal name "t38_acr_quic_h3") "QUIC CPU-budget checks read /proc/self/stat")
     ((equal name "t44_acr_linear_send") "requires Linux RSS accounting and large-buffer moves; small copy fallback covered by t61")
     ((equal name "t45_acr_hot_reload") "idle CPU regression requires /proc/self/stat")
     ((equal name "t46_acr_rt_qos") "uses Linux /proc and affinity and requires unsupported Darwin --acr-rt-qos tier")
-    ((equal name "t50_acr_fanout_stack_detach") "Linux-only parent harness; --relocate and --batch require Darwin cli-args support")
+    ((equal name "t50_acr_fanout_stack_detach") "Linux-only parent harness; this runner never starts --relocate or --batch")
     ((equal name "t54_acr_dio_hol_isolation") "dirty-pool accounting reads /proc/self/{stat,maps,fd}")
     ((equal name "t56_acr_https_security") "mailbox-cap harness reads /proc/self/environ")
     (t "")))
 
-;; Identify portable fixtures that run with defaults because Darwin cannot read cli-args yet.
+;; Identify portable fixtures that take arguments but run with their defaults here; cell-args passes some only to t61.
 (def- default-args-p ((name str)) -> bool
   (member name (list "t02_cpu_hog_fairness" "t07_multicore_mn_scale" "t09_work_stealing"
                      "t10_pool_fsgsbase_churn" "t11_dirty_io_nonblocking")))
@@ -92,6 +92,11 @@
       ((equal name "t61_acr_darwin_kqueue")
        (list (cons "ALIEN_ACR_REACTORS" "4") (cons "ALIEN_ACR_IO_URING" "0") (cons "ALIEN_ACR_TC_CACHE" "2")))
       (t nil))))
+
+;; Tell t61, which Linux and Apple share, to expect Apple's splice results. Mach-O programs read arguments after --; if
+;; this one were lost, t61 would expect Linux results and fail.
+(def- cell-args ((name str)) -> StrList
+  (if (equal name "t61_acr_darwin_kqueue") (list "--" "apple") nil))
 
 ;; Apply a GNU timeout to the entire child process group; never run fixtures unbounded.
 (def- timed ((cfg Config) (secs i64) (env (list (pair str str))) (argv StrList)) (!fs-ro !exec)
@@ -119,7 +124,7 @@
 (def- run-cell ((counts Tally) (cfg Config) (name str) (tag str) (bin str) (worker str)) -> Tally (!io !fs-ro !exec)
   (let* ((label (cat tag " W=" worker))
          (marker (cat "PASS " name))
-         (r (timed cfg (get cfg "run-timeout") (cell-env name worker) (list bin)))
+         (r (timed cfg (get cfg "run-timeout") (cell-env name worker) (cons bin (cell-args name))))
          (lines (s/split-lines (at r 1)))
          (partial (record-subskips counts label lines)))
     (cond
@@ -176,7 +181,7 @@
                      ((member name (list "t21_acr_tls_https" "t24_acr_kill_handles_http_regress" "t33_acr_otp_ets_wss" "t58_acr_http_crown"))
                       (record counts 2 name "descriptor census requires /proc/self/fd; running other checks"))
                      ((default-args-p name)
-                      (record counts 2 name "Darwin cli-args unavailable; running fixture defaults without argument overrides"))
+                      (record counts 2 name "this runner passes no arguments; running fixture defaults"))
                      (t counts))))
         (run-tier (run-tier start cfg work name "-O1") cfg work name "-O2")))))
 

@@ -5,7 +5,16 @@
 (module acr_test_helpers
   (import acr_pure_helpers :only (env-scan tok-at))
   (export first-int read-status-kb exec-file-p nul-str env-of private-exec-p find-qemu env-get env-get-direct minflt now-ms
-          ms-since spin-until check-ok self-exec-prefix)
+          ms-since spin-until check-ok self-exec-prefix windows-acr-p)
+
+  ;; Hook stub that only the Windows ACR runtime answers with t (see lib/acr_net.aln).
+  (def- __acr_rt_dns_local_only () -> bool !io
+    (let ((_t (sys-time-ns)))
+      (if (fx= _t 0) t nil)))
+
+  ;; True in a Windows ACR build, for fixtures whose expectations differ there.
+  (def windows-acr-p () -> bool !io
+    (__acr_rt_dns_local_only))
 
   ;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
   (def first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
@@ -72,9 +81,9 @@
       (env-scan env (cat name "=") 0 (len env))))
 
   ;; Like env-get-direct, but nil when /proc/self/environ does not exist (no /proc mounted). The stat only guards a
-  ;; missing file: any other read failure still raises.
-  (def env-get ((name str)) -> (? str) !fs-ro
-    (if (null (sys-stat "/proc/self/environ")) nil (env-get-direct name)))
+  ;; missing file: any other read failure still raises. Always nil on Windows, where Wine shows the Linux host's file.
+  (def env-get ((name str)) -> (? str) (!io !fs-ro)
+    (if (or (windows-acr-p) (null (sys-stat "/proc/self/environ"))) nil (env-get-direct name)))
 
   ;; Minor page faults of this process (/proc/self/stat field 10), or -1 when the stat line has no ") " after the comm;
   ;; the file is read directly, so a read failure raises.

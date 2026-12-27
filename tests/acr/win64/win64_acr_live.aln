@@ -1156,8 +1156,10 @@
 
 ;; Skip lines a named case may report from inside itself, by prefix. Windows may refuse symbolic links, and the
 ;; link directory this runner builds holds neither a hard link nor a junction, so the file programs say so. The port
-;; sharing case may skip the takeover only when the runner told it that Wine refuses one. Every other case may report
-;; none, and neither may these say anything else.
+;; sharing case may skip the takeover only when the runner told it that Wine refuses one. The reactor suites from Linux
+;; leave out splice, ring checks and descriptor counts that need /proc. The IPv6 skips of t66 are missing on purpose:
+;; like win64_winsock_reactor, this suite needs IPv6 loopback and fails without it. Every other case may report none,
+;; and neither may these say anything else.
 (def- child-skip-prefixes ((name str) (args (list str))) -> (list str)
   (cond
     ((equal name "stock/files") '("[SKIP] no hard link" "[SKIP] no link " "[SKIP] no file links"))
@@ -1165,6 +1167,12 @@
      '("[SKIP] win64_dirty_cancel links: cannot create them"))
     ((and (equal name "winsock/port-sharing") (equal (nth 2 args) "no"))
      '("[SKIP] win64_port_sharing takeover: this system refuses SO_REUSEADDR on every listening port"))
+    ((equal name "t56/w1") '("[SKIP] t56 descriptor leak check: /proc/self/fd unavailable"))
+    ((equal name "t60/w1")
+     '("[SKIP] t60 splice relay: Windows has no splice(2)" "[SKIP] t60 descriptor leak check: /proc/self/fd unavailable"))
+    ((equal name "t66/w1")
+     '("[SKIP] t66 descriptor leak check: /proc/self/fd unavailable" "[SKIP] t66 busy issuer: needs at least two ring shards"
+       "[SKIP] t66 multiwaiter terminal: no capable io_uring ring"))
     (t nil)))
 
 ;; True when line starts with one of prefixes.
@@ -1317,6 +1325,8 @@
       (plain "winsock/loopback-w8-budget1" net '("loopback") (sched 8 1 64 0) 90000 net-ok)
       (plain "winsock/edges-w1" net '("edges") (sched 1 0 0 0) 90000 edges-ok)
       (plain "winsock/edges-w8-budget1" net '("edges") (sched 8 1 64 0) 90000 edges-ok)
+      (plain "winsock/linux-only-w2" net '("linux-only") (sched 2 0 0 0) 60000
+        "PASS win64_winsock_reactor: mode=linux-only probe=-38 shards=0 splice=nil\n")
       ;; Without the injected errors this mode must fail, or it would prove nothing about them.
       (make-LiveCase "winsock/faults-normal-build" net '("faults") (sched 1 0 0 0) 90000 1 ""
         "LispError: win64_winsock_reactor FAIL: packet after two resets: 4 bytes from 127.0.0.1\n*" 'plain 0)
@@ -1324,6 +1334,30 @@
         "PASS win64_winsock_reactor: mode=half-close sent=16777227\n" "" 'peer 0)
       (make-LiveCase "winsock/port-sharing" "win64_port_sharing.exe" (list "@ports" "@ports-tried" takeover) (sched 2 0 0 0) 60000 0
         "PASS win64_port_sharing: listeners=2 http=8 refused=192 together=8\n" "" 'ports 0))))
+
+;; Phases t66 reports before its result.
+(def- t66-phases () -> str
+  (cat "t66 phase burst\nt66 phase prequeued\nt66 phase reuseport\nt66 phase reuseport6\nt66 phase churn\n"
+       "t66 phase timeout-kill\nt66 phase mixed\nt66 phase large\nt66 phase http\nt66 phase backlog\n"
+       "t66 phase busy issuer\nt66 phase multiwaiter\n"))
+
+;; Socket suites written for the Linux reactor. Without io_uring they run the shared paths and every ring counter is
+;; zero. One worker, because with more Wine often loses a connection when sockets close at the same time. Wine also shows
+;; them the /proc of the Linux host, so they must pass as well when that shell exports ALIEN_ACR_IO_URING=1.
+(def- reactor-cases () -> (list LiveCase)
+  (list
+    (plain "t56/w1" "t56_acr_io_uring_reactor.exe" nil (sched 1 0 0 0) 60000
+      (cat "PASS t56_acr_io_uring_reactor: backend=winsock ring_shards=0 multishot_shards=0 defer_shards=0 foreign_cancels=0 "
+           "uring_probe=-38 tcp_bytes=321356 reuseport_bytes=642732 http_keepalive_reqs=56 udp_bytes=480 "
+           "deadline_slowest_ms=# close_wakes=3 kill_wakes=2 batch_cancel=300 stress_cancel=1024\n"))
+    (plain "t60/w1" "t60_acr_uring_pbuf.exe" nil (sched 1 0 0 0) 150000
+      (cat "PASS t60_acr_uring_pbuf pbuf=off rings=0 buffers=0 recv_arms=0 send_ops=0 buffers_cycled=0 enobufs=0 "
+           "echo_bytes=10568448 large=3 churn=200 edges=5 splice=0 kills=20 http_reqs=9600\n"))
+    (plain "t66/w1" "t66_acr_uring_p2.exe" nil (sched 1 0 0 0) 150000
+      (cat (t66-phases) "PASS t66_acr_uring_p2: ring_shards=0 require=0 burst_bytes=592192 prequeued_bytes=8488 "
+           "reuseport_bytes=313072 churn=48 kills=3 mixed_bytes=9376 large=2 http_reqs=56 backlog=600 stall_ms=0 "
+           "multiwaiter=0 stats mode25=0 cap36=0 arms27=0 cqes28=0 ready29=0 rearms30=0 cancels31=0 live32=0 "
+           "alloc_fail33=0 combined34=0 sqes35=0 term38=0\n"))))
 
 ;; Wave 3: portable suites that build for Windows unchanged. Timings are numbers, everything else is exact.
 (def- shared-cases () -> (list LiveCase)
@@ -1420,7 +1454,11 @@
 (def- clean-env () -> (list (pair str str))
   (list (cons "ALIEN_ACR_STACK_KB" "") (cons "ALIEN_ACR_MAX_LIVE" "") (cons "ALIEN_ACR_MAX_MBOX" "")
         (cons "ALIEN_ACR_WORK_STEAL" "") (cons "ALIEN_ACR_DIRTY_WORKERS" "") (cons "ALIEN_ACR_NURSERY_MAX" "")
-        (cons "ALIEN_ACR_TEST_HOOKS" "") (cons "ALIEN_ACR_REACTOR_SPIN" "") (cons "ALIEN_ACR_POOL_CAP" "")))
+        (cons "ALIEN_ACR_TEST_HOOKS" "") (cons "ALIEN_ACR_REACTOR_SPIN" "") (cons "ALIEN_ACR_POOL_CAP" "")
+        (cons "ALIEN_ACR_IO_URING" "") (cons "ALIEN_ACR_IO_URING_DEFER" "") (cons "ALIEN_ACR_URING_BATCH" "")
+        (cons "T56_REQUIRE_URING" "") (cons "T56_REQUIRE_DEFER" "") (cons "T56_REQUIRE_MULTI" "") (cons "T56_MIGRATE" "")
+        (cons "T56_PROBE_ONLY" "") (cons "T60_REQUIRE_PBUF" "") (cons "T60_EXPECT_PBUF" "") (cons "T60_RETIRE" "")
+        (cons "T66_REQUIRE_ACCEPT" "") (cons "T66_STRESS_RETIRE" "") (cons "T66_STALLED_CLOSE" "")))
 
 ;; Fill in placeholders with this run's paths, executable, and port.
 (def- fill-args ((args (list str)) (dir str) (exe str) (port i64) (acc (list str))) -> (list str)
@@ -2051,7 +2089,7 @@
   (wal-error-mode 32771)
   (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path))
          (takeover (takeover-answer (takeover-control) (wine-p) (LiveOpts-need-takeover opts)))
-         (cs (append (port-cases takeover) (append (injected-cases) (shared-cases))))
+         (cs (append (port-cases takeover) (append (injected-cases) (append (shared-cases) (reactor-cases)))))
          (expected (length cs)))
     (print-summary stage root)
     (self-check exe root)

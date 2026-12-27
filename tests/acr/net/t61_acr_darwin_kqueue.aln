@@ -1,6 +1,7 @@
 ;;; ACR socket readiness and slab regression, shared by kqueue and epoll.
 ;;; Run with ALIEN_ACR_REACTORS=4 ALIEN_ACR_IO_URING=0 ALIEN_ACR_TC_CACHE=2
 ;;; to exercise dedicated reactor shards and force receive-park detachment.
+;;; The argument after -- names the target, linux (the default) or apple; run-acr-darwin-tests.aln passes apple.
 
 (import acr_net :as net)
 (import acr_http :as http)
@@ -258,13 +259,43 @@
     (check "small-vector send returns the original data" (equal (send p payload) (i64-vec-make 100 73)))
     (check "linear receiver finished" (eq (reply) 'linear-copied))))
 
+;; One connected loopback pair (client . server).
+(def- stream-pair ((lfd i64) (port i64)) -> (pair i64 i64) !io
+  (let ((c (socket (net/acr-tcp-connect-opt "127.0.0.1" port 5000) "relay connect")))
+    (cons c (socket (net/acr-tcp-accept-opt lfd 5000) "relay accept"))))
+
+;; A relay of zero bytes between live streams returns 0 on Linux, with or without io_uring. Apple has no splice(2), so
+;; there it returns nil like every other relay. Either way the source keeps its bytes.
+(def- test-splice ((linux bool)) -> bool !io
+  (let* ((lp (listener))
+         (src (stream-pair (car lp) (cdr lp)))
+         (dst (stream-pair (car lp) (cdr lp)))
+         (relay (lambda ((n i64)) -> (? i64) (net/acr-net-splice (cdr src) (cdr dst) n 5000))))
+    (check "relay source write" (equal (net/acr-tcp-write-opt (car src) "kept" 5000) 4))
+    (check (if linux "zero-byte relay on linux" "zero-byte relay on apple") (equal (relay 0) (if linux 0 nil)))
+    (check "relay to itself" (null (net/acr-net-splice (cdr src) (cdr src) 0 5000)))
+    (check "unsupported relay" (or linux (null (relay 4))))
+    (read-pattern (cdr src) "kept" 0)
+    (check "relay closes" (and (net/acr-tcp-close (car src)) (net/acr-tcp-close (cdr src)) (net/acr-tcp-close (car dst))
+                               (net/acr-tcp-close (cdr dst)) (net/acr-tcp-close (car lp))))
+    (check "zero-byte relay of closed streams" (null (relay 0)))))
+
+;; Whether the caller expects Linux results. An unknown target is an error, never a guess from the host.
+(def- linux-target-p ((args (list str))) -> bool
+  (cond
+    ((or (null args) (equal args (list "linux"))) t)
+    ((equal args (list "apple")) nil)
+    (t (error "t61: expected -- linux or -- apple"))))
+
 ;; Exercise readiness, shard kicks, deadline conversion and slab reuse through public ACR APIs.
 (def xa-cli-main () -> i64 (!io !actors !dyn)
-  (test-timeout-and-close)
-  (test-write-and-fin)
+  (let ((linux (linux-target-p (cli-args))))
+    (test-timeout-and-close)
+    (test-write-and-fin)
+    (test-splice linux))
   (echo-waves 4)
   (test-http)
   (slab-waves 3)
   (test-linear-fallback)
-  (print "PASS t61_acr_darwin_kqueue: timeout local-close backpressure FIN echo HTTP-keepalive slabs linear-fallback")
+  (print "PASS t61_acr_darwin_kqueue: timeout local-close backpressure FIN splice echo HTTP-keepalive slabs linear-fallback")
   0)

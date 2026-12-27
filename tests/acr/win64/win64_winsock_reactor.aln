@@ -1,8 +1,9 @@
 ;;; tests/acr/win64/win64_winsock_reactor.aln -- Wave 5 loopback TCP and UDP checks for the Windows ACR port.
-;;; Usage: win64_winsock_reactor.exe -- loopback | edges | half-close <port>
+;;; Usage: win64_winsock_reactor.exe -- loopback | edges | linux-only | half-close <port>
 ;;;        a build with injected Winsock errors -- faults
 ;;;   loopback    many sockets, binds, streams, datagrams, kills and names, with both ends inside this process
 ;;;   edges       stale and wrong-kind handles, expired waiters, mixed readers, packet limits, DNS replies, slot reuse
+;;;   linux-only  the io_uring queries and splice, which must report "not available" instead of raising
 ;;;   faults      Winsock errors that loopback never raises. Needs a runtime whose Winsock calls recognize the payloads
 ;;;               below. The normal build must fail it
 ;;;   half-close  connect to a raw peer that shuts down its sending side, reads nothing for a while and then
@@ -1003,6 +1004,29 @@
     (print "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200")
     0))
 
+;; Windows has neither io_uring nor splice(2). The queries must answer like a Linux kernel without io_uring, before and
+;; after the reactor starts, and a refused relay must leave both streams as they were.
+(def- run-linux-only () -> i64 !io
+  (let ((queries (lambda ((when str)) -> bool
+                   (check (cat "ring probe " when) (equal (acr_net/acr-net-uring-probe) -38))
+                   (check (cat "ring count " when) (equal (acr_net/acr-net-uring-shards) 0)))))
+    (queries "before any socket")
+    (let ((src (stream-pair)) (dst (stream-pair)))
+      (queries "with a running reactor")
+      (write-all (car src) "kept")
+      (check "relay of live streams" (null (acr_net/acr-net-splice (cdr src) (cdr dst) 4 10000)))
+      (check "relay of no bytes" (null (acr_net/acr-net-splice (cdr src) (cdr dst) 0 10000)))
+      (check "relay to the end" (null (acr_net/acr-net-splice (cdr src) (cdr dst) -1 -1)))
+      (check "bytes stay in the source" (equal (read-exact (cdr src) 4 nil) "kept"))
+      (check "nothing reaches the target" (null (acr_net/acr-tcp-read (car dst) 4 50)))
+      (write-all (cdr dst) "alive")
+      (check "target still carries data" (equal (read-exact (car dst) 5 nil) "alive"))
+      (check "closes" (and (acr_net/acr-tcp-close (car src)) (acr_net/acr-tcp-close (cdr src))
+                           (acr_net/acr-tcp-close (car dst)) (acr_net/acr-tcp-close (cdr dst))))
+      (check "relay of closed streams" (null (acr_net/acr-net-splice (cdr src) (cdr dst) 4 10000))))
+    (print "PASS win64_winsock_reactor: mode=linux-only probe=-38 shards=0 splice=nil")
+    0))
+
 ;; The peer's FIN ends only its own sending side. Reads report it at once and every later write must arrive.
 ;; The last write is one byte because of Wine: it reports a short send as complete, queues the rest in this process and
 ;; loses it if the process exits first. One byte cannot be sent short, and Wine takes it only once that queue is empty.
@@ -1023,6 +1047,7 @@
     (cond
       ((and (fx= n 1) (equal mode "loopback")) (run-loopback))
       ((and (fx= n 1) (equal mode "edges")) (run-edges))
+      ((and (fx= n 1) (equal mode "linux-only")) (run-linux-only))
       ((and (fx= n 1) (equal mode "faults")) (run-faults))
       ((and (fx= n 2) (equal mode "half-close")) (run-half-close (int (nth 1 av))))
-      (t (error "win64_winsock_reactor: expected -- loopback, edges, faults, or half-close <port>")))))
+      (t (error "win64_winsock_reactor: expected -- loopback, edges, linux-only, faults, or half-close <port>")))))
