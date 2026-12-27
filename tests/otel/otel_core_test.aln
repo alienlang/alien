@@ -557,6 +557,13 @@
          (pb-l (pw/otel-pb-encode-logs-request res-obj sc-obj (vec lg1 lg2) ""))
          (js-l (pj/otel-json-encode-logs-request res-obj sc-obj (vec lg1 lg2) "")))
     (and
+      (chk "met-instrument-name-syntax"
+        (and (not (is-ok (met/otel-meter-register-counter (met/otel-meter-new) "9lives" "" "1" 1)))
+             (not (is-ok (met/otel-meter-register-counter (met/otel-meter-new) "bad name" "" "1" 1)))
+             (not (is-ok (met/otel-meter-register-gauge (met/otel-meter-new) "bad!" "" "1")))
+             (not (is-ok (met/otel-meter-register-gauge (met/otel-meter-new) (rep-str "a" 256 (strbuf-new 256)) "" "1")))
+             (is-ok (met/otel-meter-register-counter (met/otel-meter-new) "A9_b.c-d/e" "" "1" 1))
+             (is-ok (met/otel-meter-register-gauge (met/otel-meter-new) (rep-str "a" 255 (strbuf-new 255)) "" "1"))))
       (chk "met-counter-reject-neg" (not (is-ok (met/otel-meter-record-num m5 "req.cnt" a0 -1.0))))
       (chk "met-hist-reject-unsorted" (not (is-ok (met/otel-explicit-hist-new (vec 5.0 2.0)))))
       (chk "met-hist-reject-over-128" (not (is-ok (met/otel-explicit-hist-new (vec-make 129 1.0)))))

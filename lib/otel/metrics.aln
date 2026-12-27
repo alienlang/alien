@@ -602,12 +602,28 @@
   ;; Construct an empty OtelMeter.
   (def otel-meter-new () -> OtelMeter (make-otelmeter (map)))
 
-  ;; Register an instrument inside meter, enforcing <= 256 instruments and non-empty unique names.
+  ;; True iff s[i..n) holds only instrument-name tail bytes: alphanumeric, "_", ".", "-", or "/".
+  (def- instrument-name-tail-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                 (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 46) (fx= b 45) (fx= b 47))
+             (instrument-name-tail-p s (fx+ i 1) n)))))
+
+  ;; True iff nm matches ALPHA 0*254 ("_" / "." / "-" / "/" / ALPHA / DIGIT), the instrument name syntax.
+  (def- instrument-name-p ((nm str)) -> bool
+    (let ((n (len nm)))
+      (and (fx>= n 1) (fx<= n 255)
+           (let ((b (byte nm 0))) (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+           (instrument-name-tail-p nm 1 n))))
+
+  ;; Register an instrument inside meter, enforcing <= 256 instruments and valid unique names.
   (def- register-inst ((m OtelMeter) (inst MetricInstrument)) -> (res/Result OtelMeter str)
     (let* ((im (otelmeter-instruments m))
            (nm (metricinstrument-name inst)))
       (cond
-        ((or (fx= (len nm) 0) (fx> (len nm) 255)) (res/Err "otel: invalid metric instrument name"))
+        ((not (instrument-name-p nm)) (res/Err "otel: invalid metric instrument name"))
         ((has im nm) (res/Err "otel: duplicate metric instrument name"))
         ((fx>= (len im) 256) (res/Err "otel: meter exceeds 256 instrument cap"))
         (t (res/Ok (make-otelmeter (put im nm inst)))))))
