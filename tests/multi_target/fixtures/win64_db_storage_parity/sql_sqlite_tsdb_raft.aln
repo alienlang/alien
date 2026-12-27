@@ -1,0 +1,257 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/sql_sqlite_tsdb_raft.aln
+;;; Exercises store.sql (full relational SQLite-compatible SQL engine + transactions/rollback/CTEs/joins/aggregates/errors),
+;;; sqlite_checked (100B header + Page-1 B-tree validator & canonical encoder + corruption rejection),
+;;; store.sqlite & store.sqlite_wal (real C SQLite 3.34 binary DB & WAL overlay recovery, overflow, UTF-16BE, WITHOUT ROWID),
+;;; store.tsdb (Gorilla time-series chunks, analytics, CRC-32 snapshot codec), and store.raft_log (RFST/RFRP binary codecs).
+
+(import result :as res)
+(import db.types :as dbt)
+(import store.sql :as sql)
+(import store.sqlite :as sq)
+(import store.sqlite_record :as sv)
+(import store.sqlite_wal :as sw)
+(import sqlite_checked :as sqc)
+(import store.tsdb :as tsdb)
+(import store.tsdb_index :as tix)
+(import store.tsdb_gorilla :as g)
+(import store.raft_log :as rlog)
+(import emit :as em)
+
+;; Execute SQL statement(s) and unwrap the resulting SqlRun, raising on unexpected error.
+(def- sql-must ((db sql/SqlDb) (stmt str)) -> sql/SqlRun
+  (match (sql/sql-exec db stmt)
+    ((res/Ok run) run)
+    ((res/Err e) (error (cat "sql error: " e)))))
+
+;; Render all rows of a SqlResult as deterministic pipe/semicolon text.
+(def- render-sql-row ((row (vec sql/SqlValue)) (i i64) (acc str)) -> str
+  (if (fx>= i (len row)) acc
+    (render-sql-row row (fx+ i 1)
+      (cat acc (if (fx= i 0) "" "|") (sql/sql-render-value (at row i))))))
+
+(def- render-sql-rows ((rows (list (vec sql/SqlValue))) (acc str)) -> str
+  (if (null rows) acc
+    (render-sql-rows (cdr rows) (cat acc (if (equal acc "") "" ";") (render-sql-row (car rows) 0 "")))))
+
+;; Read the actual error text and fail if a negative test unexpectedly succeeds.
+(def- (sql-error a) ((result (res/Result a str))) -> str
+  (match result ((res/Err e) e) ((res/Ok _) (error "expected SQL error"))))
+
+;; Section 1: store.sql DDL, DML, indexes, joins, GROUP BY, CTEs, transactions, rollback, error paths.
+(def- run-sql () -> i64 !io
+  (let* ((r0 (sql-must (sql/sql-open)
+               (cat "CREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL); "
+                    "CREATE TABLE emp (id INTEGER PRIMARY KEY, dept_id INTEGER NOT NULL, name TEXT NOT NULL, sal REAL DEFAULT 0.0); "
+                    "CREATE INDEX idx_emp_dept ON emp(dept_id); "
+                    "INSERT INTO dept VALUES (1, 'eng'), (2, 'ops'), (3, 'hr'); "
+                    "INSERT INTO emp VALUES (10, 1, 'alice', 120.5), (11, 1, 'bob', 150.0), "
+                    "(12, 2, 'carol', 95.25), (13, 2, 'dave', 105.75), (14, 3, 'eve', NULL);")))
+         (db1 (sql/sqlrun-db r0))
+         ;; Transaction rollback must leave database untouched.
+         (r-rb (sql-must db1 "BEGIN; INSERT INTO emp VALUES (99, 1, 'ghost', 999.0); DELETE FROM emp WHERE id = 10; ROLLBACK;"))
+         (db2 (sql/sqlrun-db r-rb))
+         ;; Parameterized query + CTE + LEFT JOIN + GROUP BY + ORDER BY.
+         (q-res (match (sql/sql-exec-params db2
+                         (cat "WITH hi AS (SELECT dept_id, COUNT(*) AS cnt, SUM(sal) AS tot FROM emp GROUP BY dept_id) "
+                              "SELECT d.name, COALESCE(hi.cnt, 0), COALESCE(hi.tot, 0.0) "
+                              "FROM dept d LEFT JOIN hi ON d.id = hi.dept_id "
+                              "WHERE d.id >= ?1 ORDER BY d.id ASC")
+                         (vec (sql/sql-int 1)))
+                  ((res/Ok run) (car (sql/sqlrun-results run)))
+                  ((res/Err e) (error (cat "sql param query failed: " e)))))
+         (q-txt (render-sql-rows (sql/sqlresult-rows q-res) ""))
+         ;; Compound SELECT (EXCEPT).
+         (q-cmp (match (sql/sql-query db2 "SELECT id FROM dept EXCEPT SELECT dept_id FROM emp WHERE sal IS NOT NULL ORDER BY id")
+                  ((res/Ok r) (render-sql-rows (sql/sqlresult-rows r) ""))
+                  ((res/Err e) (error e))))
+         ;; Error paths: division by zero, UNIQUE violation, NOT NULL violation, syntax error.
+         (e-div0 (sql-error (sql/sql-query db2 "SELECT 10 / 0")))
+         (e-uniq (sql-error (sql/sql-exec db2 "INSERT INTO dept VALUES (9, 'eng')")))
+         (e-null (sql-error (sql/sql-exec db2 "INSERT INTO emp(id, dept_id, name) VALUES (20, 1, NULL)")))
+         (e-syn (sql-error (sql/sql-exec db2 "SELECT FROM WHERE"))))
+    (em/emit-ok "sql.rollback-clean" (not (sql/sql-in-transaction db2)))
+    (em/emit-ok "sql.join-cte-agg"
+      (equal q-txt "T:656e67|I:2|R:270.5;T:6f7073|I:2|R:201.0;T:6872|I:1|R:0.0"))
+    (em/emit-ok "sql.compound-except" (equal q-cmp "I:3"))
+    (em/emit-ok "sql.error-paths" (and (equal e-div0 "sql: division by zero")
+           (equal e-uniq "sql: UNIQUE constraint failed: dept.name")
+           (equal e-null "sql: NOT NULL constraint failed: emp.name")
+           (equal e-syn "sql: near \"FROM\": syntax error")))
+    (em/emit-kv "sql.summary" (cat q-txt " // " q-cmp))
+    (em/emit-kv "sql.errors" (cat e-div0 " | " e-uniq " | " e-null " | " e-syn))
+    4))
+
+;; Copy a u8-vec of length n from string s.
+(def- str-to-u8 ((s str) (i i64) (dst !u8-vec)) -> !u8-vec
+  (if (fx>= i (len s)) dst
+    (str-to-u8 s (fx+ i 1) (u8-vec-set dst i (byte s i)))))
+
+;; Section 2: sqlite_checked canonical encoder + validator + corruption rejection.
+(def- run-sqlite-checked () -> i64 !io
+  (let* ((sz (sqc/sqlite-encode-empty-size 4096))
+         ((buf !u8-vec) (sqc/sqlite-encode-empty-into 4096 (u8-vec-make sz 0) 0))
+         (rc-ok (sqc/sqlite-validate buf 0 sz 0 65536 1024 4096))
+         (raw (bytes-from-tvec buf 0 sz))
+         ((bad-magic !u8-vec) (u8-vec-set (str-to-u8 raw 0 (u8-vec-make sz 0)) 0 88))
+         (rc-magic (sqc/sqlite-validate bad-magic 0 sz 0 65536 1024 4096))
+         ((bad-ps !u8-vec) (u8-vec-set (u8-vec-set (str-to-u8 raw 0 (u8-vec-make sz 0)) 16 1) 17 3))
+         (rc-ps (sqc/sqlite-validate bad-ps 0 sz 0 65536 1024 4096))
+         ((trunc !u8-vec) (u8-vec-make 64 0))
+         (rc-trunc (sqc/sqlite-validate trunc 0 64 0 65536 1024 4096)))
+    (em/emit-ok "sqc.canonical-ok" (and (fx= sz 4096) (fx= rc-ok 4096)))
+    (em/emit-ok "sqc.reject-corrupt" (and (fx= rc-magic -2) (fx= rc-ps -3) (fx= rc-trunc -2)))
+    (em/emit-kv "sqc.crc" (cat (str sz) ":" (str (dbt/crc32c raw)) ":" (str rc-magic) ":" (str rc-ps)))
+    2))
+
+;; Format a list of SqliteRow into a deterministic text digest.
+(def- fmt-sq-val ((v sv/SqliteValue)) -> str
+  (match v
+    ((sv/SqlNull) "N")
+    ((sv/SqlInt n) (cat "I:" (str n)))
+    ((sv/SqlReal r) (cat "R:" (str (f64->bits r))))
+    ((sv/SqlText tx) (cat "T:" (em/hex-of tx)))
+    ((sv/SqlBlob b) (cat "B:" (str (len b)) ":" (em/hex-of b)))))
+
+(def- fmt-sq-vals ((vs (vec sv/SqliteValue)) (i i64) (acc str)) -> str
+  (if (fx>= i (len vs)) acc
+    (fmt-sq-vals vs (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (fmt-sq-val (at vs i))))))
+
+(def- fmt-sq-rows ((rs (list sv/SqliteRow)) (acc str)) -> str
+  (if (null rs) acc
+    (let* ((r (car rs))
+           (rid (if (null (sv/sqliterow-rowid r)) "-" (str (sv/sqliterow-rowid r)))))
+      (fmt-sq-rows (cdr rs) (cat acc (if (equal acc "") "" ";") rid "=" (fmt-sq-vals (sv/sqliterow-values r) 0 ""))))))
+
+;; Section 3: store.sqlite + store.sqlite_wal on real C SQLite 3.34 binary files from disk.
+(def- run-sqlite-files ((sdir str)) -> i64 (!io !fs-ro)
+  (let* ((fix-b (read-file (cat sdir "/fixture.db")))
+         (wal-db-b (read-file (cat sdir "/wal.db")))
+         (wal-b (read-file (cat sdir "/wal.db-wal")))
+         (u16-b (read-file (cat sdir "/utf16be.db")))
+         (db-fix (match (sq/sqlite-open fix-b) ((res/Ok d) d) ((res/Err e) (error e))))
+         (t-rows (match (sq/sqlite-scan-table db-fix "t") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (w-rows (match (sq/sqlite-scan-table db-fix "w") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (r100 (match (sq/sqlite-get-rowid db-fix "t" 100) ((res/Ok r) r) ((res/Err e) (error e))))
+         (db-wal-only (match (sq/sqlite-open wal-db-b) ((res/Ok d) d) ((res/Err e) (error e))))
+         (db-wal-ovl (match (sq/sqlite-open-with-wal wal-db-b wal-b) ((res/Ok d) d) ((res/Err e) (error e))))
+         (k-base (match (sq/sqlite-scan-table db-wal-only "k") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (k-ovl (match (sq/sqlite-scan-table db-wal-ovl "k") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (wi (sq/sqlite-wal-info db-wal-ovl))
+         (db-u16 (match (sq/sqlite-open u16-b) ((res/Ok d) d) ((res/Err e) (error e))))
+         (s-rows (match (sq/sqlite-scan-table db-u16 "s") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         ;; Error path: corrupt header magic must return Err.
+         (bad-open (sq/sqlite-open (em/flip-byte fix-b 0)))
+         ;; Error path: corrupt WAL checksum stops overlay recovery at earlier valid commit.
+         (bad-wal-db (match (sq/sqlite-open-with-wal wal-db-b (em/flip-byte wal-b 100)) ((res/Ok d) d) ((res/Err e) (error e))))
+         (bad-wi (sq/sqlite-wal-info bad-wal-db))
+         (k-bad (match (sq/sqlite-scan-table bad-wal-db "k") ((res/Ok rs) rs) ((res/Err e) (error e))))
+         (t-digest (fmt-sq-rows t-rows ""))
+         (w-digest (fmt-sq-rows w-rows ""))
+         (k-digest (fmt-sq-rows k-ovl ""))
+         (s-digest (fmt-sq-rows s-rows "")))
+    (em/emit-ok "sqlite.fixture-scan" (and (fx= (len t-rows) 43) (not (null r100)) (pairp w-rows)))
+    (em/emit-ok "sqlite.wal-overlay"
+      (and (fx= (len k-base) 1) (fx= (len k-ovl) 3) (sw/walinfo-valid wi)
+           (fx< (sw/walinfo-committed-frames wi) (sw/walinfo-frames wi))))
+    (em/emit-ok "sqlite.utf16be" (and (equal (sq/sqlite-encoding-name db-u16) "UTF-16be") (pairp s-rows)))
+    (em/emit-ok "sqlite.error-paths" (and (res/err-p bad-open) (fx< (sw/walinfo-committed-frames bad-wi) (sw/walinfo-committed-frames wi))))
+    (em/emit-digest "sqlite.t" t-digest)
+    (em/emit-digest "sqlite.w" w-digest)
+    (em/emit-digest "sqlite.k.base" (fmt-sq-rows k-base ""))
+    (em/emit-digest "sqlite.k.overlay" k-digest)
+    (em/emit-digest "sqlite.k.corrupt-wal" (fmt-sq-rows k-bad ""))
+    (em/emit-digest "sqlite.utf16be" s-digest)
+    (if (null r100) (error "expected SQLite row 100")
+      (em/emit-digest "sqlite.row100" (fmt-sq-rows (list r100) "")))
+    (em/emit-kv "sqlite.wal-info"
+      (cat (str (sw/walinfo-frames wi)) ":" (str (sw/walinfo-valid-frames wi)) ":" (str (sw/walinfo-committed-frames wi)) ":" (str (sw/walinfo-committed-frames bad-wi))))
+    4))
+
+;; Append n deterministic Gorilla samples to TSDB series labels.
+(def- fill-tsdb ((db tsdb/Tsdb) (lbls (list (pair str str))) (i i64) (n i64) (base f64)) -> tsdb/Tsdb
+  (if (fx>= i n) db
+    (let* ((ts (fx+ 1000 (fx* i 10)))
+           (v (f64+ base (f64* (f64 i) 1.25))))
+      (match (tsdb/tsdb-append db lbls ts v)
+        ((res/Ok db2) (fill-tsdb db2 lbls (fx+ i 1) n base))
+        ((res/Err e) (error e))))))
+
+;; Preserve every timestamp and the exact 64-bit sample value.
+(def- ts-samples ((ts i64-vec) (vs f64-vec) (i i64) (acc str)) -> str
+  (if (fx>= i (len ts)) acc
+    (ts-samples ts vs (fx+ i 1)
+      (cat acc (str (i64-vec-ref ts i)) ":" (str (f64->bits (f64-vec-ref vs i))) ";"))))
+
+;; Render ordered series with their labels and all samples.
+(def- ts-series ((xs (list tsdb/SeriesData)) (acc str)) -> str
+  (if (null xs) acc
+    (let* ((x (car xs)) (samples (tsdb/seriesdata-samples x))
+           (labels (tix/labels-key (tsdb/seriesdata-labels x))))
+      (ts-series (cdr xs)
+        (cat acc (em/hex-of labels) "[" (ts-samples (g/samples-ts samples) (g/samples-vals samples) 0 "") "]")))))
+
+;; Section 4: store.tsdb Gorilla chunks, PromQL matchers, downsampling, group-by, CRC-32 snapshot codec.
+(def- run-tsdb () -> i64 !io
+  (let* ((opts (tsdb/make-tsdboptions 16 1000 (tsdb/tsdboptions-limits (tsdb/default-options)) 0))
+         (d0 (tsdb/tsdb-new-with opts))
+         (d1 (fill-tsdb d0 (list (cons "__name__" "req_total") (cons "host" "a") (cons "env" "prod")) 0 40 10.0))
+         (d2 (fill-tsdb d1 (list (cons "__name__" "req_total") (cons "host" "b") (cons "env" "prod")) 0 40 25.5))
+         (d3 (match (tsdb/tsdb-flush d2) ((res/Ok d) d) ((res/Err e) (error e))))
+         (snap-b (match (tsdb/tsdb-encode d3) ((res/Ok b) b) ((res/Err e) (error e))))
+         (dec-ok (tsdb/tsdb-decode snap-b opts))
+         (dec-bad (tsdb/tsdb-decode (em/flip-byte snap-b (fx- (len snap-b) 2)) opts))
+         (ms (list (tix/matcher-eq "env" "prod")))
+         (rng (match (tsdb/tsdb-range d3 ms 1000 1390) ((res/Ok xs) xs) ((res/Err e) (error e))))
+         (ds (match (tsdb/tsdb-downsample d3 ms 1000 1390 100 'avg) ((res/Ok xs) xs) ((res/Err e) (error e))))
+         (gb (match (tsdb/tsdb-group-by rng (list "env") 'sum) ((res/Ok xs) xs) ((res/Err e) (error e)))))
+    (em/emit-ok "tsdb.encode-decode"
+      (and (fx= (tsdb/tsdb-series-count d3) 2) (fx= (tsdb/tsdb-sample-count d3) 80)
+           (match dec-ok ((res/Ok d) (and (fx= (tsdb/tsdb-sample-count d) 80) (equal (res/result-unwrap-or (tsdb/tsdb-encode d) "") snap-b))) ((res/Err _) nil))
+           (res/err-p dec-bad)))
+    (em/emit-ok "tsdb.queries" (and (fx= (len rng) 2) (fx= (len ds) 2) (fx= (len gb) 1)))
+    (em/emit-kv "tsdb.range" (ts-series rng ""))
+    (em/emit-kv "tsdb.downsample" (ts-series ds ""))
+    (em/emit-kv "tsdb.group" (ts-series gb ""))
+    (em/emit-digest "tsdb.snap" snap-b)
+    2))
+
+;; Section 5: store.raft_log append/truncate/compact + RFST/RFRP CRC-32 binary codecs + corruption rejection.
+(def- run-raft-log () -> i64 !io
+  (let* ((lim (rlog/raft-default-limits))
+         (lg0 (rlog/raft-log-empty (list 1 2 3)))
+         (e1 (rlog/make-logentry 1 1 (rlog/EntryNormal) "set k1=v1"))
+         (e2 (rlog/make-logentry 1 2 (rlog/EntryNormal) "set k2=v2"))
+         (e3 (rlog/make-logentry 2 3 (rlog/EntryNoop) ""))
+         (e4 (rlog/make-logentry 2 4 (rlog/EntryNormal) "set k4=v4"))
+         (lg1 (rlog/raft-log-append-list lg0 (list e1 e2 e3 e4)))
+         (lg2 (rlog/raft-log-truncate-from lg1 4))
+         (lg3 (rlog/raft-log-compact lg2 2 1 "snap-state-2" (list 1 2 3)))
+         (ps (rlog/make-persistentstate 1 2 1 lg3))
+         (st-b (match (rlog/raft-encode-state ps lim) ((res/Ok b) b) ((res/Err e) (error e))))
+         (st-dec (rlog/raft-decode-state st-b lim))
+         (st-bad (rlog/raft-decode-state (em/flip-byte st-b (fx- (len st-b) 1)) lim))
+         (rpc (rlog/make-raftrpc 1 2 (rlog/BodyVoteReq (rlog/make-votereq 2 1 3 2))))
+         (rpc-b (match (rlog/raft-encode-rpc rpc lim) ((res/Ok b) b) ((res/Err e) (error e))))
+         (rpc-dec (rlog/raft-decode-rpc rpc-b lim))
+         (rpc-bad (rlog/raft-decode-rpc (em/flip-byte rpc-b 6) lim)))
+    (em/emit-ok "raft.log-compact" (and (fx= (rlog/raftlog-snap-index lg3) 2) (fx= (rlog/raftlog-count lg3) 1)))
+    (em/emit-ok "raft.state-codec" (and (match st-dec
+             ((res/Ok state) (equal (rlog/raft-encode-state state lim) (res/Ok st-b)))
+             ((res/Err _) nil))
+           (res/err-p st-bad)))
+    (em/emit-ok "raft.rpc-codec" (and (match rpc-dec
+             ((res/Ok msg) (equal (rlog/raft-encode-rpc msg lim) (res/Ok rpc-b)))
+             ((res/Err _) nil))
+           (res/err-p rpc-bad)))
+    (em/emit-hex "raft.state" st-b)
+    (em/emit-hex "raft.rpc" rpc-b)
+    3))
+
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((sdir (car (cli-args)))
+         (c1 (run-sql))
+         (c2 (run-sqlite-checked))
+         (c3 (run-sqlite-files sdir))
+         (c4 (run-tsdb))
+         (c5 (run-raft-log)))
+    (em/emit-finish "sql_sqlite_tsdb_raft" (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 c5)))))))

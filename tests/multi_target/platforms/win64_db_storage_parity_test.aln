@@ -1,0 +1,571 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_db_storage_parity_test.aln -- Win64 vs Linux bit-for-bit DB & storage parity
+;;; Compiles five embedded database/storage fixtures for Linux x64 and Win64 at both -O1 and -O2:
+;;;   1. codec_wal_btree: db.types (LE codecs, 61-bit checked math, Castagnoli CRC32C), db.rowpack, db.btree
+;;;      (OrdTree AVL & IntOrdTree packed B+Tree), db.wal (ADBM/ADBC/ADBW frame codec, replay FSM, torn-tail,
+;;;      wal-salvage), and db.cidx (composite keys).
+;;;   2. mvcc_ssi_branch_aql: db.store (MVCC, ColSegment SIMD sums, FCW SI), db.ssi (Cahill SSI SQLSTATE 40001),
+;;;      db.branch (O(1) fork/diff/3-way merge), db.aql, db.sql_render, db.jsonb, db.fts/db.fts_codec, db.backup_enc.
+;;;   3. sql_sqlite_tsdb_raft: store.sql (relational SQLite-compatible SQL engine), sqlite_checked, store.sqlite &
+;;;      store.sqlite_wal (real C SQLite 3.34 binary files & WAL overlay), store.tsdb, and store.raft_log.
+;;;   4. pager_disk: live on-disk db.pager 4 KiB slotted-page B+Tree splits/merges/eviction/range scans, sync=1
+;;;      FlushFileBuffers/fdatasync, physiological WAL crash recovery & torn-tail truncation, CRC/corrupt faults,
+;;;      byte-for-byte pager.db and pager.wal parity, and bidirectional Linux <-> Win64 binary file roundtrip.
+;;;   5. storage_wal_disk: live on-disk db.storage & db.pitr multi-epoch checkpoints, Windows atomic temp-file +
+;;;      MoveFileExW rename over MANIFEST, torn-WAL epoch rollover, binary NUL/CRLF/ftruncate/error semantics,
+;;;      hot backup & PITR, byte-for-byte MANIFEST/ckpt/wal parity, and bidirectional Linux <-> Win64 roundtrip.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_db_storage_parity_test.aln [--no-skip]
+;;; Env:
+;;;   WIN64_LINK (wrapper `<obj> <exe>`) or LLD_LINK / lld-link on PATH with WIN64_IMPORT_LIBS / WIN64_LIBS / MinGW.
+;;;   WIN64_RUN, ALIEN_WINE, WINE (runner, else wine/wine64 on PATH), WINESERVER, WINEPREFIX (private if unset),
+;;;   ALIEN_MT_JOBS (parallel compilers, clamped to 1..4), TMPDIR, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP, CI.
+
+(import pe :as pe)
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe mingw-import-libs no-skip-mode-p rd-u16 rd-u32 which-or-empty tally3-check tally3-skip-reason))
+
+(type Run (tuple i64 str str))
+(type Vars (list (pair str (? str))))
+(type Job (tuple str (list str) (list (pair str str)) (? str) (? i64)))
+
+(struct Env (dir str) (link (list str)) (why str) (run str) (server str) (vars Vars) (own-wine bool) (jobs i64))
+(struct Build (name str) (opt str) (win bool))
+
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_db_storage_parity")
+(def- prog-names () -> (list str)
+  (list "sql_sqlite_tsdb_raft" "mvcc_ssi_branch_aql" "codec_wal_btree" "storage_wal_disk" "pager_disk"))
+(def- disk-progs () -> (list str) (list "pager_disk" "storage_wal_disk"))
+
+;; ---- Tool Discovery ----
+
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (cond ((equal name "") "") ((s/contains name "/") (or (sh/abs-path (first-exe (list name))) "")) (t (which-or-empty name))))
+
+(def- first-set ((vars (list str))) -> str !exec
+  (if (null vars) "" (let ((v (env-or (car vars) ""))) (if (equal v "") (first-set (cdr vars)) v))))
+
+(def- wrong-tools ((vars (list str))) -> (list str) (!fs-ro !exec)
+  (if (null vars) nil
+    (let ((v (env-or (car vars) "")) (more (wrong-tools (cdr vars))))
+      (if (or (equal v "") (not (equal (tool v) ""))) more (cons (cat (car vars) " names " v ", which is not a program") more)))))
+
+(def- missing-files ((label str) (fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil
+    (let ((more (missing-files label (cdr fs))))
+      (if (sh/file-p (car fs)) more (cons (cat label " names " (car fs) ", which is not a file") more)))))
+
+(def- libs-from-dir ((dir str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (cat dir "/lib" (car names) ".a") (libs-from-dir dir (cdr names)))))
+
+;; Required import archives for the direct linker.
+(def- required-libs () -> (list str) (list "kernel32" "ws2_32" "bcrypt" "synchronization"))
+
+(def- wrong-names () -> (list str) (!fs-ro !exec)
+  (let* ((wlibs (env-or "WIN64_LIBS" ""))
+         (dir-err (cond
+                    ((equal wlibs "") nil)
+                    ((not (sh/dir-p wlibs)) (list (cat "WIN64_LIBS names " wlibs ", which is not a directory")))
+                    (t (missing-files "WIN64_LIBS" (libs-from-dir wlibs (required-libs)))))))
+    (append (wrong-tools (list "WIN64_LINK" "LLD_LINK" "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER"))
+      (append (missing-files "WIN64_IMPORT_LIBS" (s/split-ws (env-or "WIN64_IMPORT_LIBS" ""))) dir-err))))
+
+(def- find-runner () -> str (!fs-ro !exec)
+  (let ((v (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE"))))
+    (if (equal v "") (let ((w (tool "wine"))) (if (equal w "") (tool "wine64") w)) (tool v))))
+
+(def- find-server ((run str)) -> str (!fs-ro !exec)
+  (if (equal run "") ""
+    (let ((given (env-or "WINESERVER" "")))
+      (if (not (equal given "")) (tool given)
+        (first-exe (list (cat (sh/dirname run) "/wineserver")
+                         (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver")
+                         (which-or-empty "wineserver")
+                         "/usr/lib/wine/wineserver"))))))
+
+(def- find-linker () -> (pair (list str) str) (!fs-ro !exec)
+  (let ((wrapper (env-or "WIN64_LINK" "")))
+    (if (not (equal wrapper "")) (cons (list (tool wrapper)) "")
+      (let* ((lld (tool (env-or "LLD_LINK" "lld-link")))
+             (given (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))
+             (wdir (env-or "WIN64_LIBS" ""))
+             (req (required-libs))
+             (libs (cond
+                     ((equal lld "") nil)
+                     ((pairp given) given)
+                     ((not (equal wdir ""))
+                      (let ((cand (libs-from-dir wdir req)))
+                        (if (null (missing-files "WIN64_LIBS" cand)) cand nil)))
+                     (t (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") req nil)))))
+        (cond ((equal lld "") (cons nil "WIN64_LINK or lld-link not found"))
+              ((null libs) (cons nil "Win64 import libraries not found"))
+              (t (cons (append (append (list lld)
+                    (if (s/starts-with (sh/basename (or (sh/realpath lld) lld)) "lld") (list "-flavor" "link") nil)
+                    (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608")) libs) "")))))))
+
+(def- job-count () -> i64 (!fs-ro !exec)
+  (let* ((j (env-or "ALIEN_MT_JOBS" "")) (n (if (equal j "") (or (sh/nproc) 2) (int j))))
+    (cond ((fx< n 1) 1) ((fx> n 4) 4) (t n))))
+
+;; ---- Byte Comparison & Negative Controls ----
+
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+    ((or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i)
+    (t (first-diff a b (fx+ i 1)))))
+
+(def- ascii-slice ((text str) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (let ((c (byte text i)))
+      (cat (if (and (fx>= c 32) (fx< c 127)) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c))))
+           (ascii-slice text (fx+ i 1) n)))))
+
+(def- around ((text str) (i i64)) -> str
+  (let ((n (len text)))
+    (ascii-slice text (if (fx< i 48) 0 (fx- i 48)) (if (fx> (fx+ i 48) n) n (fx+ i 48)))))
+
+;; Exact byte-for-byte equality for complete fixture outputs (must end with "\ncomplete\n").
+(def- same-output? ((want str) (got str)) -> bool
+  (and (fx> (len want) 0) (fx= (first-diff want got 0) -1) (s/ends-with got "\ncomplete\n")))
+
+;; Exact byte-for-byte equality for raw binary database files (non-empty).
+(def- same-bytes? ((want str) (got str)) -> bool
+  (and (fx> (len want) 0) (fx= (first-diff want got 0) -1)))
+
+;; Flip byte at pos inside s (used for live tampered-output negative controls).
+(def- flip-byte ((s str) (pos i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte (fxxor (byte s pos) 1)) (sub s (fx+ pos 1) (len s))))
+
+;; Negative control proving the comparator catches byte flips, CRLF drift, truncation, missing sentinel, and empty text.
+(def- comparator-neg-ok () -> bool
+  (let ((good "ok check1\nk=123\nPASS demo\ncomplete\n"))
+    (and (same-output? good good)
+         (not (same-output? good (flip-byte good 12)))
+         (not (same-output? good "ok check1\r\nk=123\r\nPASS demo\r\ncomplete\r\n"))
+         (not (same-output? good (sub good 0 (fx- (len good) 1))))
+         (not (same-output? "ok check1\n" "ok check1\n"))
+         (not (same-output? "" ""))
+         (same-bytes? "ABCD" "ABCD")
+         (not (same-bytes? "ABCD" (flip-byte "ABCD" 2)))
+         (not (same-bytes? "" "")))))
+
+;; ---- COFF & PE Validation ----
+
+(def- symbols-has-main? ((syms (vec pe/PeCoffSym)) (i i64) (nsecs i64)) -> bool
+  (if (fx>= i (len syms)) nil
+    (let* ((sym (at syms i)) (sec (pe/pecoffsym-section-number sym)))
+      (or (and (fx> sec 0) (fx<= sec nsecs) (equal (pe/pecoffsym-name sym) "main"))
+          (symbols-has-main? syms (fx+ i 1) nsecs)))))
+
+(def- amd64-coff? ((obj str)) -> bool
+  (match (pe/pe-parse-coff-obj obj)
+    ((r/Err _) nil)
+    ((r/Ok f)
+     (let* ((h (pe/pefile-coff f)) (secs (pe/pefile-sections f))
+            (syms (pe/pecoffheader-symtab-ptr h)) (nsyms (pe/pecoffheader-num-syms h))
+            (strs (fx+ syms (fx* nsyms 18))))
+       (and (fx= (pe/pecoffheader-machine h) 34404) (fx> syms 0) (fx> (len secs) 0)
+            (fx<= (fx+ strs 4) (len obj)) (fx= (fx+ strs (rd-u32 obj strs)) (len obj))
+            (symbols-has-main? (pe/pefile-coff-syms f) 0 (len secs)))))))
+
+(def- amd64-exe? ((img str)) -> bool
+  (match (pe/pe-parse img)
+    ((r/Err _) nil)
+    ((r/Ok f)
+     (match (pe/pefile-opt f)
+       ((r/None) nil)
+       ((r/Some o)
+        (let ((h (pe/pefile-coff f)))
+          (and (fx= (pe/pecoffheader-machine h) 34404)
+               (fx= (fxand (pe/pecoffheader-characteristics h) 8194) 2)
+               (pe/peoptheader-is-pe32-plus o)
+               (fx> (pe/peoptheader-entry-rva o) 0))))))))
+
+(def- missing-syms ((raw str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (missing-syms raw (cdr names) (if (s/contains raw (cat (car names) (bytes-byte 0))) acc (cons (car names) acc)))))
+
+(def- found-any ((raw str) (names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (found-any raw (cdr names) (if (s/contains raw (car names)) (cons (car names) acc) acc))))
+
+(def- no-crt-dlls? ((exe-raw str)) -> bool
+  (let ((lo (bytes-ascii-downcase exe-raw)))
+    (and (s/contains lo "kernel32.dll")
+         (null (found-any lo (list "msvcr" "ucrtbase" "vcruntime" "api-ms-win-crt-") nil)))))
+
+;; ---- Build, Link, and Run Helpers ----
+
+(def- build-label ((b Build)) -> str
+  (cat (if (build-win b) "Win64 " "Linux ") (build-opt b) " " (build-name b)))
+
+(def- build-path ((e Env) (b Build) (ext str)) -> str
+  (cat (env-dir e) "/" (build-name b) (build-opt b) (if (build-win b) "-win" "-linux") ext))
+
+(def- all-builds ((names (list str)) (opt str) (win bool)) -> (list Build)
+  (if (null names) nil (cons (make-build (car names) opt win) (all-builds (cdr names) opt win))))
+
+;; Mark the timeout itself so the supervisor can terminate its whole process group.
+(def- mark ((e Env)) -> (pair str str) (cons "ALIEN_PARITY_DIR" (env-dir e)))
+
+(def- compile-jobs ((e Env) (bs (list Build))) -> (list Job)
+  (if (null bs) nil
+    (let* ((b (car bs))
+           (src (cat (fixtures) "/" (build-name b) ".aln"))
+           (cmd (append (list "./build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (build-opt b) "--file" src)
+                  (if (build-win b)
+                    (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (build-path e b ".obj"))
+                    (list "--bin" (build-path e b ".bin")))))
+           (vars (list (mark e) (cons "TMPDIR" (env-dir e)) (cons "ALIEN_POOL_MAX_WORKERS" "1"))))
+      (cons (vec (build-label b) (append (list "timeout" "-k" "5" "300") cmd) vars nil nil) (compile-jobs e (cdr bs))))))
+
+(def- tail-text ((text str)) -> str
+  (let ((n (len text))) (if (fx> n 1600) (sub text (fx- n 1600) n) text)))
+
+(def- check-run ((st (list i64)) (label str) (r Run)) -> (list i64) !io
+  (let ((ok (fx= (at r 0) 0)))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " " (tail-text (cat (at r 1) (at r 2))))))
+    (tally3-check st label ok)))
+
+(def- check-same ((st (list i64)) (label str) (want str) (r Run)) -> (list i64) !io
+  (let* ((rc (at r 0)) (got (at r 1)) (err (at r 2))
+         (ok (and (fx= rc 0) (equal err "") (same-output? want got))))
+    (if ok nil
+      (let ((i (first-diff want got 0)))
+        (print (cat "    rc=" (str rc) " stderr=" (tail-text err)))
+        (if (fx>= i 0)
+          (print (cat "    first-diff@" (str i) "\n    want: " (around want i) "\n    got:  " (around got i)))
+          (print "    incomplete output (missing sentinel)"))))
+    (tally3-check st label ok)))
+
+(def- check-file-parity ((st (list i64)) (label str) (p-linux str) (p-win str)) -> (list i64) (!io !fs-ro !try)
+  (let* ((bl (sh/read-file-or p-linux ""))
+         (bw (sh/read-file-or p-win ""))
+         (ok (same-bytes? bl bw)))
+    (if ok nil
+      (let ((i (first-diff bl bw 0)))
+        (print (cat "    file mismatch: linux=" (str (len bl)) "B win64=" (str (len bw)) "B diff@" (str i)))))
+    (tally3-check st label ok)))
+
+;; Run a command with output/stderr captured via files to prevent Wine wineserver pipe-hold hangs.
+(def- run-captured ((e Env) (vars Vars) (secs i64) (tag str) (cmd (list str))) -> Run (!fs-ro !exec !try)
+  (let* ((out (cat (env-dir e) "/" tag ".out"))
+         (err (cat (env-dir e) "/" tag ".err"))
+         (sh-cmd (append (list "/bin/sh" "-c"
+                           "s=$1 out=$2 err=$3; shift 3; exec timeout -k 5 \"$s\" \"$@\" </dev/null >\"$out\" 2>\"$err\""
+                           "sh" (str secs) out err)
+                         cmd))
+         (r (sh/exec-env (cons (mark e) vars) sh-cmd "")))
+    (vec (at r 0) (sh/read-file-or out "") (cat (at r 2) (sh/read-file-or err "")))))
+
+(def- link-exe ((e Env) (b Build)) -> Run (!fs-ro !exec !try)
+  (let* ((obj (build-path e b ".obj"))
+         (exe (build-path e b ".exe"))
+         (link (env-link e))
+         (cmd (append link (if (null (cdr link)) (list obj exe) (list (cat "/out:" exe) obj)))))
+    (run-captured e nil 120 (cat "ld-" (build-name b) (build-opt b)) cmd)))
+
+;; Run a fixture on Linux or Wine, returning (rc stdout stderr).
+(def- exec-fixture ((e Env) (b Build) (tag str) (args (list str))) -> Run (!fs-ro !exec !try)
+  (let* ((cmd (if (build-win b)
+                (append (list (env-run e) (build-path e b ".exe")) (if (null args) nil (cons "--" args)))
+                (append (list (build-path e b ".bin")) (if (null args) nil (cons "--" args)))))
+         (vars (if (build-win b) (env-vars e) nil)))
+    (run-captured e vars 180 tag cmd)))
+
+;; Copy a directory recursively so bidirectional import verification never mutates the original exported DB.
+(def- copy-dir ((e Env) (src str) (dst str) (tag str)) -> Run (!fs-ro !exec !try)
+  (run-captured e nil 60 (cat "copy-" tag) (list "cp" "-R" "--" src dst)))
+
+;; Arguments for running fixture `name` with scratch workdir `wdir`.
+(def- fixture-args ((name str) (wdir str)) -> (list str)
+  (cond
+    ((equal name "sql_sqlite_tsdb_raft") (list "tests/data/sqlite"))
+    ((or (equal name "pager_disk") (equal name "storage_wal_disk")) (list "write" wdir))
+    (t nil)))
+
+;; ---- Checking Loops ----
+
+(def- check-compiled ((st (list i64)) (e Env) (bs (list Build)) (rs (list (tuple str i64 str str i64)))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (res (car rs))
+           (st1 (check-run st (cat (build-label b) " compiles") (vec (at res 1) (at res 2) (at res 3)))))
+      (if (not (build-win b))
+        (check-compiled st1 e (cdr bs) (cdr rs))
+        (let* ((obj-raw (sh/read-file-or (build-path e b ".obj") ""))
+               (st2 (tally3-check st1 (cat (build-label b) " is valid AMD64 COFF") (amd64-coff? obj-raw)))
+               (st3 (if (member (build-name b) (disk-progs))
+                      (let ((miss (missing-syms obj-raw (list "CreateFileW" "FlushFileBuffers" "SetFilePointerEx") nil)))
+                        (tally3-check st2 (cat (build-label b) " imports Win32 file/sync APIs (missing " (str miss) ")") (null miss)))
+                      st2))
+               (st4 (if (equal (build-name b) "storage_wal_disk")
+                      (let ((miss (missing-syms obj-raw (list "MoveFileExW" "DeleteFileW") nil)))
+                        (tally3-check st3 (cat (build-label b) " imports Win32 MoveFileExW/DeleteFileW (missing " (str miss) ")") (null miss)))
+                      st3)))
+          (check-compiled st4 e (cdr bs) (cdr rs)))))))
+
+(def- workdir-of ((e Env) (b Build)) -> str
+  (cat (env-dir e) "/work-" (build-name b) (build-opt b) (if (build-win b) "-win" "-linux")))
+
+(def- run-linux-refs ((st (list i64)) (e Env) (bs (list Build)) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs !fs-ro !exec !try)
+  (if (null bs) (cons st acc)
+    (let* ((b (car bs))
+           (wdir (workdir-of e b))
+           (_mk (sh/mkdir-p wdir))
+           (r (exec-fixture e b (cat "run-l1-" (build-name b)) (fixture-args (build-name b) wdir)))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (same-output? (at r 1) (at r 1))))
+           (st1 (check-same st (cat (build-label b) " passes all invariants") (at r 1) r)))
+      (run-linux-refs st1 e (cdr bs) (if ok (put acc (build-name b) (at r 1)) acc)))))
+
+(def- check-linux-o2 ((st (list i64)) (e Env) (bs (list Build)) (wants (map str str))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null bs) st
+    (let* ((b (car bs))
+           (wdir (workdir-of e b))
+           (_mk (sh/mkdir-p wdir))
+           (r (exec-fixture e b (cat "run-l2-" (build-name b)) (fixture-args (build-name b) wdir)))
+           (st1 (check-same st (cat (build-label b) " matches Linux -O1 byte-for-byte") (get-or wants (build-name b) "") r)))
+      (check-linux-o2 st1 e (cdr bs) wants))))
+
+(def- check-win-link-and-run ((st (list i64)) (e Env) (bs (list Build)) (wants (map str str))) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null bs) st
+    (let* ((b (car bs))
+           (lr (link-exe e b))
+           (linked (fx= (at lr 0) 0))
+           (st1 (check-run st (cat (build-label b) " links") lr)))
+      (if (not linked)
+        (check-win-link-and-run st1 e (cdr bs) wants)
+        (let* ((exe-raw (sh/read-file-or (build-path e b ".exe") ""))
+               (st2 (tally3-check st1 (cat (build-label b) " is valid AMD64 PE32+ with zero CRT DLLs")
+                      (and (amd64-exe? exe-raw) (no-crt-dlls? exe-raw))))
+               (wdir (workdir-of e b))
+               (_mk (sh/mkdir-p wdir))
+               (rr (exec-fixture e b (cat "run-w-" (build-name b) (build-opt b)) (fixture-args (build-name b) wdir)))
+               (st3 (check-same st2 (cat (build-label b) " matches Linux byte-for-byte under Wine") (get-or wants (build-name b) "") rr)))
+          (check-win-link-and-run st3 e (cdr bs) wants))))))
+
+;; Copy an export before invoking its reader, and report the copy failure through the same result.
+(def- import-fixture ((e Env) (b Build) (src str) (tag str)) -> Run (!fs-ro !exec !try)
+  (let* ((dst (cat (env-dir e) "/" tag))
+         (cp (copy-dir e src dst tag)))
+    (if (fx= (at cp 0) 0)
+      (exec-fixture e b tag (list "verify-import" dst))
+      (vec (at cp 0) (at cp 1) (cat "cp -R " src ": " (at cp 2))))))
+
+;; Require a successful Linux baseline before comparing the two cross-platform imports.
+(def- check-imports ((st (list i64)) (e Env) (bl Build) (bw Build) (xl str) (xw str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((name (cat (build-opt bl) " " (build-name bl)))
+         (tag (cat "imp-" (build-name bl) (build-opt bl)))
+         (base (import-fixture e bl xl (cat tag "-ll")))
+         (want (at base 1))
+         (st1 (check-same st (cat name " Linux import baseline") want base)))
+    (if (fx> (nth 1 st1) (nth 1 st)) st1
+      (let* ((lw (import-fixture e bw xl (cat tag "-lw")))
+             (st2 (check-same st1 (cat name " Linux->Win64 roundtrip matches baseline") want lw))
+             (wl (import-fixture e bl xw (cat tag "-wl"))))
+        (check-same st2 (cat name " Win64->Linux roundtrip matches baseline") want wl)))))
+
+;; Check bit-for-bit on-disk binary DB files and bidirectional Linux <-> Win64 binary file roundtrip at opt.
+(def- check-disk-roundtrip ((st (list i64)) (e Env) (opt str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((pl (make-build "pager_disk" opt nil))
+         (pw (make-build "pager_disk" opt t))
+         (sl (make-build "storage_wal_disk" opt nil))
+         (sw (make-build "storage_wal_disk" opt t))
+         (pl-exp (cat (workdir-of e pl) "/export"))
+         (pw-exp (cat (workdir-of e pw) "/export"))
+         (sl-exp (cat (workdir-of e sl) "/export"))
+         (sw-exp (cat (workdir-of e sw) "/export"))
+         ;; 1. Exact binary file equality: Linux-written vs Win64-written DB files.
+         (st1 (check-file-parity st (cat "Win64 " opt " pager.db matches Linux byte-for-byte")
+                (cat pl-exp "/pager.db") (cat pw-exp "/pager.db")))
+         (st2 (check-file-parity st1 (cat "Win64 " opt " MANIFEST matches Linux byte-for-byte")
+                (cat sl-exp "/MANIFEST") (cat sw-exp "/MANIFEST")))
+         (st3 (check-file-parity st2 (cat "Win64 " opt " ckpt.3.adbc matches Linux byte-for-byte")
+                (cat sl-exp "/ckpt.3.adbc") (cat sw-exp "/ckpt.3.adbc")))
+         (st4 (check-file-parity st3 (cat "Win64 " opt " wal.3.adbw matches Linux byte-for-byte")
+                (cat sl-exp "/wal.3.adbw") (cat sw-exp "/wal.3.adbw")))
+         ;; 2. Live tampered binary file negative control (1-byte flip in pager.db MUST fail same-bytes?).
+         (pdb-raw (sh/read-file-or (cat pl-exp "/pager.db") ""))
+         (st5 (tally3-check st4 (cat "negative control " opt ": 1-byte flip in real pager.db fails parity")
+                (and (fx> (len pdb-raw) 128) (not (same-bytes? pdb-raw (flip-byte pdb-raw 64))))))
+         (st6 (check-file-parity st5 (cat "Win64 " opt " pager.wal matches Linux byte-for-byte")
+                (cat pl-exp "/pager.wal") (cat pw-exp "/pager.wal")))
+         (st7 (check-imports st6 e pl pw pl-exp pw-exp)))
+    (check-imports st7 e sl sw sl-exp sw-exp)))
+
+;; Check Linux -O1 vs Linux -O2 on-disk binary DB file parity (runs even without Wine).
+(def- check-linux-disk-parity ((st (list i64)) (e Env)) -> (list i64) (!io !fs-ro !try)
+  (let* ((p1 (cat (workdir-of e (make-build "pager_disk" "-O1" nil)) "/export"))
+         (p2 (cat (workdir-of e (make-build "pager_disk" "-O2" nil)) "/export"))
+         (s1 (cat (workdir-of e (make-build "storage_wal_disk" "-O1" nil)) "/export"))
+         (s2 (cat (workdir-of e (make-build "storage_wal_disk" "-O2" nil)) "/export"))
+         (st1 (check-file-parity st "Linux -O2 pager.db matches Linux -O1 byte-for-byte" (cat p1 "/pager.db") (cat p2 "/pager.db")))
+         (wal (check-file-parity st1 "Linux -O2 pager.wal matches Linux -O1 byte-for-byte" (cat p1 "/pager.wal") (cat p2 "/pager.wal")))
+         (st2 (check-file-parity wal "Linux -O2 MANIFEST matches Linux -O1 byte-for-byte" (cat s1 "/MANIFEST") (cat s2 "/MANIFEST")))
+         (st3 (check-file-parity st2 "Linux -O2 ckpt.3.adbc matches Linux -O1 byte-for-byte" (cat s1 "/ckpt.3.adbc") (cat s2 "/ckpt.3.adbc"))))
+    (check-file-parity st3 "Linux -O2 wal.3.adbw matches Linux -O1 byte-for-byte" (cat s1 "/wal.3.adbw") (cat s2 "/wal.3.adbw"))))
+
+;; A detached supervisor watches the suite and alien-run. On cancellation it ends marked timeout groups
+;; before stopping Wine. The private prefix survives a failed stop because it is beside scratch.
+(def- supervisor () -> str
+  (cat "trap '' HUP INT TERM PIPE\nunset ALIEN_PARITY_DIR\nsuite=$1 parent=$2 dir=$3 prefix=$4 server=$5 why= done=\n"
+       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
+       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
+       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
+       "watch() { while alive \"$suite\" && [ ! -e \"$1\" ]; do called || kill -KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
+       "ours() { for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ); do p=${e#/proc/}; p=${p%/environ}\n"
+       "  case $(cat \"/proc/$p/comm\" 2>/dev/null) in timeout | sh) echo \"$p\" ;; esac; done; }\n"
+       "server() { WINEARCH=win64 WINEPREFIX=$prefix timeout -k 5 20 \"$server\" \"$1\" >/dev/null 2>&1; }\n"
+       "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return; server -k; k=$?; server -w; w=$?\n"
+       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" ;; esac\n"
+       "  [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; }\n"
+       "called && sleep 0.3 && called && echo watching\nexec >/dev/null\nwatch \"$dir/stop\"\n"
+       "if alive \"$suite\"; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\" && done=1; fi\n"
+       "watch ''\n"
+       "n=0; while [ $n -lt 200 ]; do p=$(ours); [ -n \"$p\" ] || break; kill -TERM $p 2>/dev/null; sleep 0.3; n=$((n+1)); done\n"
+       "if [ -z \"$done\" ]; then stop; fi; [ -d \"$dir\" ] && say=$why\nrm -rf -- \"$dir\"\n"
+       "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
+
+;; Process that started this one, or "" without /proc.
+(def- parent-pid () -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
+    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
+
+;; Create the prefix, then start the supervisor of this process and its parent `caller` for it and a scratch directory, and
+;; wait for its line. The parent is what it was when the suite began: a suite whose alien-run was killed since then has another
+;; parent, and the supervisor kills it here, before it can start Wine. When the prefix cannot be created, there is no supervisor
+;; that could remove what is in its place. `setsid`, where there is one, gives the supervisor a session of its own and `timeout`
+;; a process group, so that no signal for the group of the suite reaches it. Its error outputs are those of the suite and of the
+;; parent. To open a pipe that nobody reads would wait forever, so each is opened for reading too at first, and `command` keeps
+;; the shell alive when the process has just ended.
+(def- supervise ((caller str) (dir str) (prefix str) (server str)) -> nil !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "{ exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
+                                                  "command exec 5<>\"/proc/$5/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
+                                                  "own=setsid; command -v setsid >/dev/null || own='timeout 12000'; "
+                                                  "[ -z \"$3\" ] || mkdir -m 700 -- \"$3\" || exit 1; "
+                                                  "{ $own /bin/sh -c \"$1\" sh $PPID \"$5\" \"$2\" \"$3\" \"$4\" </dev/null 2>&3 3>&4 4>&- & } | read -r _")
+                           "sh" (supervisor) dir prefix server caller) "")))
+    (if (fx= (at r 0) 0) nil (error (cat "cannot start the supervisor: " (if (equal (at r 2) "") "it does not see the suite" (at r 2)))))))
+
+;; Wait for the shutdown report, allowing both bounded wineserver calls to finish.
+(def- stop-wine ((dir str)) -> str (!fs-ro !exec !try)
+  (progn
+    (sh/exec-cmd (list "/bin/sh" "-c" (cat ": >\"$1/stop\"; n=0; until [ -e \"$1/stopped\" ] || [ ! -d \"$1\" ] || [ $n -ge 280 ]; do sleep 0.2; n=$((n+1)); done")
+                   "sh" dir) "")
+    (sh/read-file-or (cat dir "/stopped") "no answer from the supervisor")))
+
+;; Stop Wine directly on hosts without /proc, preserving the prefix on failure.
+(def- stop-wine-direct ((e Env) (prefix str)) -> str (!fs-ro !exec)
+  (let* ((srv (env-server e))
+         (k (at (sh/exec-timeout 25 (env-vars e) (list srv "-k") "") 0))
+         (w (at (sh/exec-timeout 25 (env-vars e) (list srv "-w") "") 0)))
+    (if (and (or (fx= k 0) (fx= k 1)) (fx= w 0)) (sh/rm-rf prefix) nil)
+    (if (sh/dir-p prefix)
+      (cat "kept Wine prefix " prefix ": wineserver -k rc=" (str k) ", -w rc=" (str w))
+      "")))
+
+;; Run the full parity suite inside scratch dir.
+(def- run-suite ((e Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (prog-names))
+         (l1 (all-builds names "-O1" nil))
+         (l2 (all-builds names "-O2" nil))
+         (w1 (all-builds names "-O1" t))
+         (w2 (all-builds names "-O2" t))
+         (all (append w2 l2 w1 l1))
+         (st0 (tally3-check (list 0 0 0) "negative control: comparator rejects byte-flip, CRLF, truncation, empty" (comparator-neg-ok)))
+         (compiled (sh/run-parallel (env-jobs e) (compile-jobs e all)))
+         (st1 (check-compiled st0 e all compiled))
+         ;; Negative control on a real compiled Win64 object: wrong machine / truncation must fail amd64-coff?.
+         (sample-obj (sh/read-file-or (build-path e (car w1) ".obj") ""))
+         (st2 (tally3-check st1 "negative control: COFF validator rejects truncated and non-AMD64 objects"
+                (and (amd64-coff? sample-obj)
+                     (not (amd64-coff? (sub sample-obj 0 20)))
+                     (not (amd64-coff? (cat (bytes-byte 76) (bytes-byte 1) (sub sample-obj 2 (len sample-obj))))))))
+         ;; Run Linux -O1 reference suite and verify Linux -O2 matches byte-for-byte.
+         (ref (run-linux-refs st2 e l1 (map)))
+         (wants (cdr ref))
+         ;; Live negative control on real Linux -O1 output: flipping 1 byte MUST fail same-output?.
+         (sample-out (get-or wants "codec_wal_btree" ""))
+         (st3 (tally3-check (car ref) "negative control: 1-byte flip in real fixture output fails parity"
+                (and (same-output? sample-out sample-out)
+                     (not (same-output? sample-out (flip-byte sample-out 10))))))
+         (st4 (check-linux-disk-parity (check-linux-o2 st3 e l2 wants) e)))
+    (cond
+      ((null (env-link e)) (tally3-skip-reason st4 "Win64 link, Wine execution, and binary file parity" (env-why e)))
+      ((equal (env-run e) "") (tally3-skip-reason st4 "Win64 Wine execution and binary file parity" "Wine not found"))
+      (t
+       (let* ((boot (if (env-own-wine e)
+                      (run-captured e (env-vars e) 120 "wine-boot" (list (env-run e) "cmd" "/c" "exit 0"))
+                      (vec 0 "" "")))
+              (started (if (env-own-wine e) (check-run st4 "private Wine prefix starts" boot) st4)))
+         (if (not (fx= (at boot 0) 0)) started
+           (let* ((st5 (check-win-link-and-run started e (append w1 w2) wants))
+                  (st6 (check-disk-roundtrip st5 e "-O1")))
+             (check-disk-roundtrip st6 e "-O2"))))))))
+
+;; Run inside scratch with a parent watcher where /proc is available.
+(def- run-in-dir ((caller str) (dir str) (link (pair (list str) str)) (run str) (server str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((given-pfx (env-or "WINEPREFIX" ""))
+         (own (and (equal given-pfx "") (pairp (car link)) (not (equal run ""))))
+         (prefix (if own (cat dir "-wine") ""))
+         (pfx
+           (cond
+             (own prefix)
+             ((equal given-pfx "") "")
+             (t (sh/path-join (sh/cwd) given-pfx))))
+         (vars (list (cons "WINEPREFIX" pfx) (cons "WINEARCH" "win64") (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+         (e (make-env dir (car link) (cdr link) run server vars own (job-count)))
+         (watched (not (equal caller ""))))
+    (if watched (supervise caller dir prefix server) nil)
+    (let* ((st (match (r/from-try (xa-try (lambda () -> (list i64) (run-suite e))))
+                 ((r/Ok done) done)
+                 ((r/Err why) (tally3-check (list 0 0 0) (cat "suite aborted with error: " why) nil))))
+           (why (cond (watched (stop-wine dir))
+                      ((and own (sh/dir-p prefix)) (stop-wine-direct e prefix))
+                      (t ""))))
+      (if (or own (not (equal why "")))
+        (tally3-check st (cat "private wineserver cleanup" (if (equal why "") "" (cat ": " why))) (equal why ""))
+        st))))
+
+;; Strict skip policy:
+;; - explicit --no-skip or ALIEN_REQUIRE_WINE != "0" always fails on any skip;
+;; - ALIEN_NO_SKIP / CI=1 fails on skip unless hosted Linux CI (CI=true) lacks linker or Wine.
+(def- strict-p ((link (pair (list str) str)) (run str)) -> bool (!io !exec)
+  (let ((hosted (and (equal (env-or "CI" "") "true") (or (null (car link)) (equal run "")))))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0"))
+        (and (no-skip-mode-p) (not hosted)))))
+
+(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
+
+(def- finish ((st (list i64)) (refused bool)) -> i64 !io
+  (let* ((skipped (fx> (nth 2 st) 0)) (bad (or refused (fx> (nth 1 st) 0))))
+    (print (cat "=== win64_db_storage_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
+             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((caller (parent-pid)) (args (cdr (sys-argv))))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip"))))
+       (print-err "usage: win64_db_storage_parity_test.aln [--no-skip]") 2)
+      ((and (not (equal caller "")) (not (equal (env-or "ALIEN_SCRIPT_PATH" "") ""))
+            (not (s/contains (str (sys-readlink (cat "/proc/" caller "/exe"))) "/alien-run")))
+       (print-err "alien-run ended before the suite started") 1)
+      (t
+       (let* ((wrong (wrong-names))
+              (link (if (null wrong) (find-linker) (cons nil "")))
+              (run (find-runner))
+              (server (find-server run))
+              (st (cond
+                    ((pairp wrong) (check-names (list 0 0 0) wrong))
+                    ((and (pairp (car link)) (not (equal run "")) (equal server "") (equal (env-or "WINEPREFIX" "") ""))
+                     (tally3-check (list 0 0 0) "private Wine prefix needs wineserver" nil))
+                    (t (sh/with-temp-dir "alien-win64-db-storage"
+                         (lambda ((dir str)) -> (list i64)
+                           (run-in-dir caller (sh/path-join (sh/cwd) dir) link run server))))))
+              (refused (and (fx> (nth 2 st) 0) (strict-p link run))))
+         (if refused (print "  [FAIL] skipped checks are not allowed here (--no-skip)") nil)
+         (finish st refused))))))

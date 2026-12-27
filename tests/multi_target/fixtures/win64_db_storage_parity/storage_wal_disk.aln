@@ -1,0 +1,268 @@
+;;; tests/multi_target/fixtures/win64_db_storage_parity/storage_wal_disk.aln
+;;; Live on-disk db.storage & db.pitr parity fixture: epoch rollover E -> E+1, atomic temp-file + MoveFileExW
+;;; sys-rename over existing MANIFEST, WAL append/replay/torn-tail automatic epoch rollover, binary file I/O
+;;; with NUL & CRLF/LF bytes, fdatasync/FlushFileBuffers, ftruncate, error paths, online hot backup & PITR,
+;;; and bidirectional cross-platform binary file roundtrip (Linux <-> Win64).
+;;; Modes:
+;;;   write <workdir>
+;;;   verify-import <import-dir>
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import db.pitr :as pitr)
+(import emit :as em)
+
+(def- kv-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "accounts" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "name" 'str nil "")
+          (dbt/make-coldef "bal" 'i64 nil ""))
+    (list (dbt/make-indexdef "idx_name" "name" nil)
+          (dbt/make-indexdef "idx_bal" "bal" t))
+    'wal))
+
+(def- mk-acct ((id i64) (name str) (bal i64)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText name) (dbt/DbInt bal))))
+
+;; Apply a list of TxnOps inside a DbTxn.
+(def- apply-ops ((tx st/DbTxn) (ops (list st/TxnOp))) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+  (if (null ops) (res/Ok (cons tx t))
+    (match (car ops)
+      ((st/TxnSchemaReg sc)
+       (match (st/db-txn-create-table tx sc) ((res/Err e) (res/Err e)) ((res/Ok t2) (apply-ops t2 (cdr ops)))))
+      ((st/TxnPut tid _ r)
+       (match (st/db-txn-put tx tid r) ((res/Err e) (res/Err e)) ((res/Ok t2) (apply-ops t2 (cdr ops)))))
+      ((st/TxnDel tid pk)
+       (match (st/db-txn-del tx tid pk) ((res/Err e) (res/Err e)) ((res/Ok t2) (apply-ops t2 (cdr ops))))))))
+
+;; Execute ops on DiskDb or raise on error.
+(def- ddb-must-ops ((ddb stor/DiskDb) (ops (list st/TxnOp))) -> stor/DiskDb (!fs !try)
+  (match (stor/disk-db-exec-txn ddb (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (apply-ops tx ops)))
+    ((res/Ok pr) (car pr))
+    ((res/Err e) (error (cat "ddb txn failed: " (dbt/db-err-msg e))))))
+
+;; Extract a balance or fail if a row that should be present cannot be read.
+(def- bal-of ((snap st/DbSnap) (pk i64)) -> i64
+  (match (at (dbt/dbrow-vals (em/must-db (st/db-snap-get snap 1 pk))) 2)
+    ((dbt/DbInt n) n)
+    (_ (error "expected integer balance"))))
+
+;; Section 1: DiskDb create, txns, multi-epoch checkpoints (1->2->3), post-checkpoint WAL tail, reopen & binary digests.
+(def- run-diskdb ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((db0 (match (stor/disk-db-create dir "w69diskuuid01234" (stor/DurableWalBuffered) 0 65536)
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db1 (ddb-must-ops db0 (list (st/TxnSchemaReg (kv-schema))
+                                      (st/TxnPut 1 1 (mk-acct 1 "alice" 1000))
+                                      (st/TxnPut 1 2 (mk-acct 2 "bob" 2000)))))
+         ;; Checkpoint 1: epoch 1 -> 2 (exercises atomic rename over MANIFEST).
+         (db2 (match (stor/disk-db-checkpoint db1) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db3 (ddb-must-ops db2 (list (st/TxnPut 1 3 (mk-acct 3 "carol" 3500))
+                                      (st/TxnPut 1 1 (mk-acct 1 "alice" 1250)))))
+         ;; Checkpoint 2: epoch 2 -> 3 (second rename over existing MANIFEST).
+         (db4 (match (stor/disk-db-checkpoint db3) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; Append post-checkpoint WAL transaction in epoch 3 (delete bob, add dave).
+         (db5 (ddb-must-ops db4 (list (st/TxnDel 1 2) (st/TxnPut 1 4 (mk-acct 4 "dave" 4400)))))
+         (_c1 (stor/disk-db-close db5))
+         ;; Reopen from disk and verify checkpoint + WAL replay.
+         (db6 (match (stor/disk-db-open-mode dir 0 65536 (stor/DurableWalBuffered))
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (sn (stor/diskdb-snap db6))
+         (ep (stor/diskdb-epoch db6))
+         (cnt (st/db-snap-count sn 1))
+         (b1 (bal-of sn 1)) (b3 (bal-of sn 3)) (b4 (bal-of sn 4))
+         (b2 (st/db-snap-get sn 1 2))
+         (idx-hi (st/db-index-range sn 1 "idx_bal" (dbt/DbInt 3000) (dbt/DbInt 5000) 10))
+         (_c2 (stor/disk-db-close db6))
+         (man-b (read-file (cat dir "/MANIFEST")))
+         (ckpt-b (read-file (cat dir "/ckpt.3.adbc")))
+         (wal-b (read-file (cat dir "/wal.3.adbw"))))
+    (em/emit-ok "diskdb.epoch-rollover" (and (fx= ep 3) (fx= cnt 3)))
+    (em/emit-ok "diskdb.reopen-values" (and (fx= b1 1250) (match b2 ((res/Err (dbt/DbErrNotFound msg)) (equal msg "pk not found: 2")) (_ nil)) (fx= b3 3500) (fx= b4 4400) (fx= (len idx-hi) 2)))
+    (em/emit-kv "diskdb.reopen" (cat (str ep) ":" (str cnt) ":" (str b1) ":" (str b3) ":" (str b4)))
+    (em/emit-kv "diskdb.index-range" (em/db-rows idx-hi ""))
+    (em/emit-kv "diskdb.files"
+      (cat (str (len man-b)) ":" (em/hex-of man-b) ":"
+           (str (len ckpt-b)) ":" (str (em/fnv61 ckpt-b)) ":"
+           (str (len wal-b)) ":" (str (em/fnv61 wal-b))))
+    2))
+
+;; Section 2: Torn WAL tail on disk -> automatic epoch rollover E -> E+1 on open.
+(def- run-torn-rollover ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((db0 (match (stor/disk-db-create dir "w69tornuuid01234" (stor/DurableWalBuffered) 0 65536)
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db1 (ddb-must-ops db0 (list (st/TxnSchemaReg (kv-schema))
+                                      (st/TxnPut 1 1 (mk-acct 1 "x" 100))
+                                      (st/TxnPut 1 2 (mk-acct 2 "y" 200)))))
+         (db2 (ddb-must-ops db1 (list (st/TxnPut 1 3 (mk-acct 3 "z" 300)))))
+         (_c1 (stor/disk-db-close db2))
+         (wpath (cat dir "/wal.1.adbw"))
+         (w0 (read-file wpath))
+         ;; Append partial torn bytes after last valid commit.
+         (wrote (bytes-write-file (cat w0 "PARTIAL-TORN-FRAME-BYTES") wpath 420))
+         (db3 (match (stor/disk-db-open-mode dir 0 65536 (stor/DurableWalBuffered))
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (ep (stor/diskdb-epoch db3))
+         (sn (stor/diskdb-snap db3))
+         (cnt (st/db-snap-count sn 1))
+         (bals (list (bal-of sn 1) (bal-of sn 2) (bal-of sn 3)))
+         (_c2 (stor/disk-db-close db3)))
+    (em/emit-ok "diskdb.torn-wal-rollover" (and wrote (fx= ep 2) (fx= cnt 3) (equal bals (list 100 200 300))))
+    (em/emit-kv "diskdb.torn" (cat (str ep) ":" (str cnt) ":" (str bals)))
+    1))
+
+;; Section 3: Windows atomic rename, temp-file, fsync/fdatasync, ftruncate, binary NUL/CRLF roundtrip & error paths.
+(def- run-fs-semantics ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((_mk (sys-mkdir dir))
+         (p-dst (cat dir "/state.bin"))
+         (p-tmp (cat dir "/state.tmp"))
+         (payload1 (cat "HDR" (bytes-byte 0) (bytes-byte 13) (bytes-byte 10) "LF\n" (bytes-byte 255) (bytes-byte 0) "END-V1"))
+         (payload2 (cat "HDR" (bytes-byte 0) (bytes-byte 13) (bytes-byte 10) "LF\n" (bytes-byte 254) (bytes-byte 0) "REPLACED-V2-LONGER"))
+         ;; Write v1, fsync, close.
+         (fd1 (fd-open p-dst 6 420))
+         (nw1 (fd-pwrite fd1 payload1 0))
+         (fs1 (fd-fdatasync fd1))
+         (cl1 (fd-close fd1))
+         ;; Write v2 into temp file, fsync, close, then atomically rename over existing p-dst.
+         (fd2 (fd-open p-tmp 6 420))
+         (nw2 (fd-pwrite fd2 payload2 0))
+         (fs2 (fd-fdatasync fd2))
+         (cl2 (fd-close fd2))
+         (rn (sys-rename p-tmp p-dst))
+         (got2 (read-file p-dst))
+         ;; Truncate p-dst down to 12 bytes and re-read.
+         (fd3 (fd-open p-dst 2 420))
+         (tr (fd-ftruncate fd3 12))
+         (fs3 (fd-fdatasync fd3))
+         (cl3 (fd-close fd3))
+         (got-tr (read-file p-dst))
+         ;; Error paths: open missing read-only, rename missing, unlink missing.
+         (fd-miss (fd-open (cat dir "/does-not-exist") 0 0))
+         (rn-miss (sys-rename (cat dir "/no-src") (cat dir "/no-dst")))
+         (ul-miss (sys-unlink (cat dir "/no-file"))))
+    (em/emit-ok "fs.atomic-rename-replace"
+      (and (fx>= fd1 0) (fx= nw1 (len payload1)) (fx= fs1 0) (fx= cl1 0)
+           (fx>= fd2 0) (fx= nw2 (len payload2)) (fx= fs2 0) (fx= cl2 0)
+           rn (equal got2 payload2) (null (sys-stat p-tmp))))
+    (em/emit-ok "fs.binary-ftruncate"
+      (and (fx>= fd3 0) (fx= tr 0) (fx= fs3 0) (fx= cl3 0) (fx= (len got-tr) 12) (equal got-tr (sub payload2 0 12))))
+    (em/emit-ok "fs.error-paths" (and (fx< fd-miss 0) (not rn-miss) (not ul-miss)))
+    (em/emit-hex "fs.renamed" got2)
+    (em/emit-hex "fs.trunc" got-tr)
+    3))
+
+;; Atomically write `data` to `dir/name` via temp file + fdatasync + sys-rename.
+(def- write-atomic ((dir str) (name str) (data str)) -> bool (!fs !try)
+  (let* ((tmp (cat dir "/" name ".tmp"))
+         (dst (cat dir "/" name))
+         (fd (fd-open tmp 6 420))
+         (nw (if (fx>= fd 0) (fd-pwrite fd data 0) -1))
+         (fs (if (fx>= fd 0) (fd-fdatasync fd) -1))
+         (cl (if (fx>= fd 0) (fd-close fd) -1)))
+    (and (fx>= fd 0) (fx= nw (len data)) (fx= fs 0) (fx= cl 0) (sys-rename tmp dst))))
+
+;; Section 4: db.pitr APIT/APIA/APWS binary codecs, disk backup/archive verify, LSN/TS restore & CRC tamper reject.
+(def- run-pitr ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((_mk (sys-mkdir dir))
+         (d-live (cat dir "/live"))
+         (d-bak (cat dir "/backup"))
+         (d-arc (cat dir "/archive"))
+         (_mkb (sys-mkdir d-bak))
+         (_mka (sys-mkdir d-arc))
+         (uuid "w69pitruuid01234")
+         (db0 (match (stor/disk-db-create d-live uuid (stor/DurableWalBuffered) 0 65536)
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (db1 (ddb-must-ops db0 (list (st/TxnSchemaReg (kv-schema))
+                                      (st/TxnPut 1 1 (mk-acct 1 "alice" 100)))))
+         (snap0 (stor/diskdb-snap db1))
+         ;; Encode APIT v1 backup snapshot & manifest and write atomically to d-bak.
+         (snap-bs (match (wal/ckpt-encode snap0 1) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (bak-m (pitr/make-pitrmanifest 1 uuid 1 (st/dbsnap-lsn snap0) (st/dbsnap-tx-id snap0)
+                  1000 (len snap-bs) (dbt/crc32c snap-bs) nil))
+         (bak-m-bs (match (pitr/pitr-manifest-encode bak-m) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (w-bak (and (write-atomic d-bak "base.snap" snap-bs) (write-atomic d-bak "manifest.apit" bak-m-bs)))
+         (vbak1 (pitr/pitr-verify-backup d-bak))
+         ;; Build 2 post-backup WAL records (at ts=2000 and ts=3000) and write APWS segment + APIA archive index.
+         (ops-a (list (st/TxnPut 1 1 (mk-acct 1 "alice" 250)) (st/TxnPut 1 2 (mk-acct 2 "bob" 50))))
+         (rec-a (match (pitr/pitr-make-txn-record snap0 2000 ops-a) ((res/Ok r) r) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (eng-a (st/make-dbengine snap0 nil 0 (map) 1 nil 0))
+         (snap1 (match (st/db-exec-txn eng-a (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr) (apply-ops tx ops-a)))
+                  ((res/Ok pr) (st/dbengine-snap (at pr 0))) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (ops-b (list (st/TxnPut 1 1 (mk-acct 1 "alice" 999))))
+         (rec-b (match (pitr/pitr-make-txn-record snap1 3000 ops-b) ((res/Ok r) r) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (seg-pr (match (pitr/pitr-encode-wal-seg uuid 1 1 (list rec-a rec-b))
+                   ((res/Ok p) p) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (seg-ent (car seg-pr))
+         (seg-bs (cdr seg-pr))
+         (arc-idx (pitr/make-pitrarchiveindex 1 uuid (list seg-ent)))
+         (arc-idx-bs (match (pitr/pitr-archive-index-encode arc-idx) ((res/Ok b) b) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (w-arc (and (write-atomic d-arc (pitr/pitrsegentry-file-name seg-ent) seg-bs)
+                     (write-atomic d-arc "archive.apia" arc-idx-bs)))
+         (varc (pitr/pitr-verify-archive d-arc uuid))
+         ;; Restore to ts=2500 -> includes rec-a (alice=250, bob=50), excludes rec-b (alice=999)!
+         (rst-mid (match (pitr/pitr-restore-to-ts d-bak d-arc 2500)
+                    ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; Restore by exact LSN of rec-a -> matches ts=2500 restore!
+         (rst-lsn (match (pitr/pitr-restore-to-lsn d-bak d-arc (pitr/pitrtxnrecord-end-lsn rec-a))
+                    ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         ;; Restore latest -> includes rec-b (alice=999)!
+         (rst-lat (match (pitr/pitr-restore d-bak d-arc (pitr/PitrTargetLatest))
+                    ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_c1 (stor/disk-db-close db1))
+         ;; Corrupt backup snapshot file -> verify-backup MUST fail!
+         (b-snap-path (cat d-bak "/base.snap"))
+         (b-snap-raw (read-file b-snap-path))
+         (_wb (bytes-write-file (em/flip-byte b-snap-raw 24) b-snap-path 420))
+         (vbak-bad (pitr/pitr-verify-backup d-bak)))
+    (em/emit-ok "pitr.verify-ok" (and w-bak w-arc (res/ok-p vbak1) (res/ok-p varc)))
+    (em/emit-ok "pitr.restore-ts-lsn-exact"
+      (and (fx= (bal-of rst-mid 1) 250) (fx= (bal-of rst-mid 2) 50)
+           (fx= (bal-of rst-lsn 1) 250) (fx= (bal-of rst-lsn 2) 50)))
+    (em/emit-ok "pitr.restore-latest" (fx= (bal-of rst-lat 1) 999))
+    (em/emit-ok "pitr.corrupt-backup-reject" (res/err-p vbak-bad))
+    (em/emit-kv "pitr.bals"
+      (cat (str (bal-of rst-mid 1)) ":" (str (bal-of rst-mid 2)) ":" (str (bal-of rst-lat 1))
+           ":" (str (em/fnv61 bak-m-bs)) ":" (str (em/fnv61 seg-bs))))
+    4))
+
+;; Mode `verify-import`: open a DiskDb directory created by the other OS, verify rows + WAL replay, add txn + checkpoint.
+(def- run-verify-import ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((db0 (match (stor/disk-db-open-mode dir 0 65536 (stor/DurableWalBuffered))
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (sn0 (stor/diskdb-snap db0))
+         (ep0 (stor/diskdb-epoch db0))
+         (ok0 (and (fx= ep0 3) (fx= (st/db-snap-count sn0 1) 3)
+                   (fx= (bal-of sn0 1) 1250) (match (st/db-snap-get sn0 1 2) ((res/Err (dbt/DbErrNotFound msg)) (equal msg "pk not found: 2")) (_ nil))
+                   (fx= (bal-of sn0 3) 3500) (fx= (bal-of sn0 4) 4400)))
+         ;; Write a new transaction and checkpoint (epoch 3 -> 4 over the other OS's MANIFEST!).
+         (db1 (ddb-must-ops db0 (list (st/TxnPut 1 5 (mk-acct 5 "erin" 5555)))))
+         (db2 (match (stor/disk-db-checkpoint db1) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_c1 (stor/disk-db-close db2))
+         (db3 (match (stor/disk-db-open-mode dir 0 65536 (stor/DurableWalBuffered))
+                ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e)))))
+         (sn1 (stor/diskdb-snap db3))
+         (ep1 (stor/diskdb-epoch db3))
+         (b5 (bal-of sn1 5))
+         (_c2 (stor/disk-db-close db3))
+         (man-b (read-file (cat dir "/MANIFEST")))
+         (ckpt-b (read-file (cat dir "/ckpt.4.adbc"))))
+    (em/emit-ok "diskdb.import-verified" ok0)
+    (em/emit-ok "diskdb.import-rollover" (and (fx= ep1 4) (fx= (st/db-snap-count sn1 1) 4) (fx= b5 5555)))
+    (em/emit-kv "diskdb.import"
+      (cat (str ep1) ":" (str b5) ":" (str (len man-b)) ":" (em/hex-of man-b) ":" (str (len ckpt-b)) ":" (str (em/fnv61 ckpt-b))))
+    (em/emit-finish "storage_wal_disk_import" 2)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((args (cli-args))
+         (mode (car args))
+         (dir (nth 1 args)))
+    (if (equal mode "verify-import")
+      (run-verify-import dir)
+      (let* ((_mk (sys-mkdir dir))
+             (c1 (run-diskdb (cat dir "/export")))
+             (c2 (run-torn-rollover (cat dir "/torn")))
+             (c3 (run-fs-semantics (cat dir "/fsops")))
+             (c4 (run-pitr (cat dir "/pitr"))))
+        (em/emit-finish "storage_wal_disk" (fx+ c1 (fx+ c2 (fx+ c3 c4))))))))
