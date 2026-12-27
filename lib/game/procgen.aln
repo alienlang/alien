@@ -20,35 +20,26 @@
       (let ((k (idx x y)))
         (and (fx< k (len cells)) (fx= (u8-vec-ref cells k) 0)))))
 
-  ;; Build outer border walls (1) in-place into affine !u8-vec c.
-  (def- fill-border ((c !u8-vec) (i i64)) -> !u8-vec
-    (if (fx>= i 187) c
-      (let* ((x (fxmod i 11)) (y (fx/ i 11))
-             (wall (if (or (fx= x 0) (fx= x 10) (fx= y 0) (fx= y 16)) 1 0)))
-        (fill-border (u8-vec-set c i wall) (fx+ i 1)))))
+  ;; Fill rows y..14 of an all-wall sector in place, one RNG draw per cell (x, y) with x in 2..8; w holds cells 1..8 as
+  ;; bytes. The spine (columns 1, 5, 9 and row 8) stays open whatever the draw says.
+  (def- scatter-rows ((c !u8-vec) (x i64) (y i64) (w i64) (rng i64) (density i64)) -> (values u8-vec i64)
+    (cond
+      ((fx> x 8)
+       (scatter-rows (open-row c y (if (fx= y 8) 0 (fxand w -4294967297))) 2 (fx+ y 1) 0 rng density))
+      ((fx> y 14) (values c rng))
+      (t
+       ;; Even columns of even rows get 35 points more density, so corridor rows and columns stay navigable.
+       ;; The sign bit of roll - lim places the wall without an unpredictable branch.
+       (let* ((r1 (gcore/ag-rng-next rng))
+              (lim (if (fx= (fxand (fxor x y) 1) 0) (fx+ density 35) density)))
+         (scatter-rows c (fx+ x 1) y
+                       (fxor w (fxshl (fxand (fxshr (fx- (fxmod r1 100) lim) 60) 1) (fxshl (fx- x 1) 3)))
+                       r1 density)))))
 
-  ;; Carve guaranteed open lane along x=1, y=15, x=9, y=1 and center cross x=5, y=8 in-place.
-  (def- carve-spine ((c !u8-vec) (i i64)) -> u8-vec
-    (if (fx>= i 187) c
-      (let ((x (fxmod i 11)) (y (fx/ i 11)))
-        (if (and (fx> x 0) (fx< x 10) (fx> y 0) (fx< y 16)
-                 (or (fx= x 1) (fx= x 9) (fx= x 5) (fx= y 1) (fx= y 8) (fx= y 15)))
-          (carve-spine (u8-vec-set c i 0) (fx+ i 1))
-          (carve-spine c (fx+ i 1))))))
-
-  ;; Scatter interior crystal pillars in-place and carve the guaranteed spine before freezing.
-  (def- scatter-and-carve ((c !u8-vec) (i i64) (rng i64) (density i64)) -> (values u8-vec i64)
-    (if (fx>= i 187) (values (carve-spine c 0) rng)
-      (let* ((x (fxmod i 11)) (y (fx/ i 11)))
-        (if (or (fx<= x 1) (fx>= x 9) (fx<= y 1) (fx>= y 15))
-          (scatter-and-carve c (fx+ i 1) rng density)
-          ;; Keep alternating corridor rows/cols mostly navigable for snappy dash gameplay
-          (let* ((r1 (gcore/ag-rng-next rng))
-                 (roll (fxmod r1 100))
-                 (on-grid (and (fx= (fxand x 1) 0) (fx= (fxand y 1) 0)))
-                 (blk (or (and on-grid (fx< roll (fx+ density 35)))
-                          (and (not on-grid) (fx< roll density)))))
-            (scatter-and-carve (if blk (u8-vec-set c i 1) c) (fx+ i 1) r1 density))))))
+  ;; Store interior cells 1..8 of row y from the bytes of w and open cell 9; cells 0 and 10 keep their border wall.
+  (def- open-row ((c !u8-vec) (y i64) (w i64)) -> !u8-vec
+    (let ((k (idx 1 y)))
+      (u8-vec-set (u8-vec-set-u64 c k w) (fx+ k 8) 0)))
 
   ;; Explicit 32-bit unsigned wrapping multiply `(a * b) mod 2^32` via 16-bit halves.
   (def- u32-mul ((a i64) (b i64)) -> i64
@@ -60,21 +51,16 @@
            (mid (fx+ (fx* ahi blo) (fx* alo bhi))))
       (fxand (fx+ lo (fxshl (fxand mid 65535) 16)) 4294967295)))
 
-  ;; Generate an 11x17 sector (187 bytes: 0=open floor, 1=neon crystal wall) with guaranteed
-  ;; query.pathfind_grid A* connectivity between player spawn (1, 15) and Warp Portal (9, 1).
+  ;; Generate an 11x17 sector (187 bytes: 0=open floor, 1=neon crystal wall). The open spine always joins player
+  ;; spawn (1, 15) to Warp Portal (9, 1) along column 1 and row 1, so no search is needed.
   (def procgen-sector ((seed i64) (sector-num i64)) -> (values u8-vec i64)
-    (let* ((sec-cl
-             (cond
-               ((fx< sector-num 0) 0)
-               ((fx> sector-num 10000) 10000)
-               (t sector-num)))
-           (s0 (fxand (fxxor (fxand seed 4294967295) (u32-mul sector-num 2654435761)) 4294967295))
-           (r0 (if (fx= s0 0) 2463534242 s0))
-           (density (let ((d (fx+ 14 (fx* sec-cl 2)))) (if (fx> d 34) 34 d)))
-           ((c0 !u8-vec) (fill-border (u8-vec-make 187 0) 0)))
-      (mv-let (c2 r1) (scatter-and-carve c0 0 r0 density)
-        (let ((ok (gp/grid-bfs-reachable? 11 17 c2 1 15 9 1)))
-          (values (if ok c2 (carve-spine (fill-border (u8-vec-make 187 0) 0) 0)) r1)))))
+    (let* ((s0 (fxand (fxxor (fxand seed 4294967295) (u32-mul sector-num 2654435761)) 4294967295))
+           (density (cond
+                      ((fx< sector-num 0) 14)
+                      ((fx> sector-num 10) 34)
+                      (t (fx+ 14 (fx* sector-num 2)))))
+           ((c0 !u8-vec) (open-row (open-row (u8-vec-make 187 1) 1 0) 15 0)))
+      (scatter-rows c0 2 2 0 (if (fx= s0 0) 2463534242 s0) density)))
 
   ;; Compute next cardinal step (dx, dy) from (sx, sy) toward (tx, ty) using exact shortest-path BFS.
   (def procgen-next-step ((cells u8-vec) (sx i64) (sy i64) (tx i64) (ty i64)) -> (values i64 i64)
