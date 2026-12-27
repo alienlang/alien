@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The embedding tokenizer can now apply Unicode NFC, and it stays off unless a caller asks for it. `qwen-tok-load`, which the served programs call, doesn't normalize, so their token IDs haven't moved, and a new loader takes the setting from the caller. The program that serves a checkpoint decides the setting. With the option on, one comparison against the Hugging Face library reading a Qwen3-8B `tokenizer.json` matched every ID across 120,000 random strings, and that result says nothing about other checkpoints. Added tokens such as `<|endoftext|>` stay ordinary text here in both settings, unlike in the reference. The option costs about one nanosecond per text when it's off, since the encoder is chosen at load; when it's on, longer ASCII, French-style documents and long CJK stay within 1.03x, while tiny ASCII texts cost 1.09x to 1.16x in instructions and text where nearly every word carries an accent runs about 1.09x to 1.12x when it's short and 1.06x to 1.09x when it's long.
 - **LayerNorm backward test:** The fused autograd suite no longer expects a backward hint on LayerNorm,
   which has had its own packed backward operation for a while, and the whole suite passes again. The
   LayerNorm cases now check the graph the derivative actually builds, one packed backward that every

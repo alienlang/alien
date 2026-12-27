@@ -5,11 +5,19 @@
 ;;; - Exact Qwen2/Qwen3 pre-tokenizer with inline ASCII word fast-path + full Unicode Hugging Face regex fallback
 ;;; - Zero-repack packed LE u32 output (qwen-tok-encode-batch-packed)
 ;;; - Chunked 16-way parallel pmap-vec with shared per-chunk post-regex exact piece memo!
+;;;
+;;; Normalization is a property of the loaded tokenizer, and it is off unless the caller turns
+;;; it on at load. qwen-tok-load, which every served program here calls, keeps encoding the text
+;;; as it arrives. The program that serves a checkpoint decides the setting. Nothing here reads
+;;; added tokens either: the rank file carries ordinary tokens only, so a literal
+;;; "<|endoftext|>" stays ordinary text in both settings and the callers keep appending special
+;;; IDs themselves.
 
 (module embed_tok
-  (export QwenTok make-qwentok qwentok-model qwentok-eos-id
+  (export QwenTok make-qwentok qwentok-model qwentok-eos-id qwentok-normalizer
+          TokNormalizer NoNormalizer NfcNormalizer
           decode-cp-at
-          qwen-tok-load qwen-tok-encode qwen-tok-encode-batch
+          qwen-tok-load qwen-tok-load-with-normalizer qwen-tok-encode qwen-tok-encode-batch
           qwen-tok-encode-with-eos qwen-tok-encode-batch-packed qwen-tok-encode-vec-serial)
   (import result :as res)
   (import bpe :as bpe)
@@ -17,11 +25,39 @@
   (import bpe_pretok :as pre)
   (import bpe_merge :as merge)
   (import unicode_utf8 :as utf)
+  (import unicode_norm :as unorm)
 
-  (struct QwenTok
-    (model bpe/BpeModel)
-    (eos-id i64)
-    (cache (map str i32-vec)))
+  ;; What a loaded tokenizer does to a text before it splits it into pieces. NoNormalizer encodes
+  ;; the bytes as they arrive, which is what qwen-tok-load has always done; NfcNormalizer first
+  ;; puts the whole text into Unicode NFC, for a caller that knows its checkpoint asks for it.
+  (data TokNormalizer (NoNormalizer) (NfcNormalizer))
+
+  ;; The setting is the shape of the value itself, chosen when a loader builds it. That way a
+  ;; tokenizer with normalization off runs the encoder it always ran, with no flag to test on
+  ;; the way into a text, and a batch decides which chunk encoder to use once for the batch.
+  (data QwenTok
+    (PlainTok (model bpe/BpeModel) (eos-id i64) (cache (map str i32-vec)))
+    (NfcTok (model bpe/BpeModel) (eos-id i64) (cache (map str i32-vec))))
+
+  ;; The constructor callers have always had, with normalization off.
+  (def make-qwentok ((model bpe/BpeModel) (eos-id i64) (cache (map str i32-vec))) -> QwenTok
+    (PlainTok model eos-id cache))
+
+  ;; Builds the variant a loader's setting asks for.
+  (def- make-qwentok-with ((model bpe/BpeModel) (eos-id i64) (norm TokNormalizer)) -> QwenTok
+    (match norm
+      ((NoNormalizer) (PlainTok model eos-id (map)))
+      ((NfcNormalizer) (NfcTok model eos-id (map)))))
+
+  ;; The rank model, the end-of-text id and the setting a tokenizer carries.
+  (def qwentok-model ((tok QwenTok)) -> bpe/BpeModel
+    (match tok ((PlainTok m _ _) m) ((NfcTok m _ _) m)))
+
+  (def qwentok-eos-id ((tok QwenTok)) -> i64
+    (match tok ((PlainTok _ e _) e) ((NfcTok _ e _) e)))
+
+  (def qwentok-normalizer ((tok QwenTok)) -> TokNormalizer
+    (match tok ((PlainTok _ _ _) (NoNormalizer)) ((NfcTok _ _ _) (NfcNormalizer))))
 
   ;; Note: in Alien, `fxor` is bitwise OR (so (fxor b 32) folds ASCII uppercase A..Z to lowercase a..z).
   (def- ascii-letter? ((b i64)) -> bool
@@ -98,6 +134,22 @@
                  (encode-loop-memo m s j n (strbuf-push-str! out packed)
                    (if (fx< (len memo) 8192) (put memo piece packed) memo))))))))))
 
+  ;; NFC for one text, on the whole of it, before the pre-tokenizer splits anything and before
+  ;; the piece memo sees it. That order matters: a combining mark is its own piece under the
+  ;; Qwen regex, so normalizing piece by piece would never join an "e" and U+0301, and a memo
+  ;; keyed on unnormalized pieces would serve the old IDs back. The library returns a text
+  ;; itself, with no allocation and no copy, when its quick check says nothing changes, and it
+  ;; rejects ill-formed UTF-8 outright, so a text holding any invalid byte keeps exactly the
+  ;; IDs it gets with normalization off. The same fallback covers its other refusal, a result
+  ;; past the runtime's 64 MiB string limit. Only the NFC encoders call this, so a plain
+  ;; tokenizer never reaches it.
+  (defmacro encode-nfc-memo (m s memo)
+    `(let* ((s# ,s)
+            (t# (match (unorm/normalize s# 0)
+                  ((res/Ok r#) r#)
+                  ((res/Err _) s#))))
+       (encode-loop-memo ,m t# 0 (len t#) (strbuf-new (fx+ 64 (len t#))) ,memo)))
+
   ;; Truncate packed LE u32 bytes to (max-len - 1) tokens and append eos-id as 4 LE bytes!
   (def- append-eos-packed ((raw str) (eos-id i64) (max-len i64)) -> str
     (if (fx<= max-len 0)
@@ -109,7 +161,8 @@
         (strbuf-to-str
           (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len keep) 4)) keep) eos-id)))))
 
-  ;; Encode a slice [start, end) of texts sharing ONE piece memo across the whole chunk!
+  ;; Encode a slice [start, end) of texts sharing ONE piece memo across the whole chunk! This is
+  ;; the encoder a plain tokenizer runs, unchanged from before normalization existed.
   (def- encode-chunk-packed ((m bpe/BpeModel) (eos-id i64) (max-len i64)
                              (texts (vec str)) (i i64) (end i64)
                              (memo (map str str)) (acc (list str))) -> (list str)
@@ -121,6 +174,17 @@
              (memo2 (cdr pm))
              (with-eos (append-eos-packed raw eos-id max-len)))
         (encode-chunk-packed m eos-id max-len texts (fx+ i 1) end memo2 (cons with-eos acc)))))
+
+  ;; The same chunk for an NFC tokenizer, where each text is normalized whole before its memo.
+  (def- encode-chunk-nfc ((m bpe/BpeModel) (eos-id i64) (max-len i64)
+                          (texts (vec str)) (i i64) (end i64)
+                          (memo (map str str)) (acc (list str))) -> (list str)
+    (if (fx>= i end) (reverse acc)
+      (let* ((pm (encode-nfc-memo m (at texts i) memo))
+             (raw (car pm))
+             (memo2 (cdr pm))
+             (with-eos (append-eos-packed raw eos-id max-len)))
+        (encode-chunk-nfc m eos-id max-len texts (fx+ i 1) end memo2 (cons with-eos acc)))))
 
   (def- make-chunk-ranges ((n i64) (nchunks i64) (c i64) (acc (list (pair i64 i64))))
     -> (vec (pair i64 i64))
@@ -136,43 +200,71 @@
   (def- rev-prepend ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
 
-  ;; Loads Qwen3 tiktoken rank table.
+  ;; Reads a Qwen3 tiktoken rank table. The file holds ordinary tokens only, so the model it
+  ;; gives back has no added tokens for any loader to honour.
+  (def- load-ranks ((tiktoken-path str)) -> (res/Result bpe/BpeModel str) !fs-ro
+    (bpe/bpe-load-tiktoken (read-file tiktoken-path) (pre/Raw) (bpe/bpe-default-limits)))
+
+  ;; Loads Qwen3 tiktoken rank table with the caller's normalizer, for a caller that has read the
+  ;; checkpoint it serves.
+  (def qwen-tok-load-with-normalizer ((tiktoken-path str) (eos-id i64) (norm TokNormalizer))
+    -> (res/Result QwenTok str) !fs-ro
+    (match (load-ranks tiktoken-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok m) (res/Ok (make-qwentok-with m eos-id norm)))))
+
+  ;; Loads Qwen3 tiktoken rank table. This is the loader the served programs call, and it doesn't
+  ;; normalize, so their token IDs don't depend on what sits next to the rank file.
   (def qwen-tok-load ((tiktoken-path str) (eos-id i64)) -> (res/Result QwenTok str) !fs-ro
-    (let* ((raw (read-file tiktoken-path))
-           (lim (bpe/bpe-default-limits)))
-      (match (bpe/bpe-load-tiktoken raw (pre/Raw) lim)
-        ((res/Err e) (res/Err e))
-        ((res/Ok m) (res/Ok (make-qwentok m eos-id (map)))))))
+    (qwen-tok-load-with-normalizer tiktoken-path eos-id (NoNormalizer)))
+
+  ;; The chunked batch, written once and expanded for each chunk encoder, so a batch picks its
+  ;; encoder when it starts and no text inside it is asked again.
+  (defmacro batch-packed-with (chunk m eos texts max-len)
+    `(let ((n# (len ,texts)))
+       (if (fx<= n# 4)
+         (apply vec (,chunk ,m ,eos ,max-len ,texts 0 n# (map) nil))
+         (let* ((nchunks# (if (fx< n# 16) n# 16))
+                (ranges# (make-chunk-ranges n# nchunks# 0 nil))
+                (parts# (pmap-vec (lambda ((rg (pair i64 i64))) -> (list str)
+                                    (,chunk ,m ,eos ,max-len ,texts (car rg) (cdr rg) (map) nil))
+                                  ranges#)))
+           (flatten-lists parts# 0 (len parts#) nil)))))
 
   ;; Encodes one UTF-8 string into exact Qwen3 token IDs (i32-vec).
   (def qwen-tok-encode ((tok QwenTok) (s str)) -> (res/Result i32-vec str)
-    (let* ((n (len s))
-           (pm (encode-loop-memo (qwentok-model tok) s 0 n (strbuf-new (fx+ 64 n)) (map))))
-      (res/Ok (merge/packed-to-ids (car pm)))))
+    (match tok
+      ((PlainTok m _ _)
+       (let* ((n (len s))
+              (pm (encode-loop-memo m s 0 n (strbuf-new (fx+ 64 n)) (map))))
+         (res/Ok (merge/packed-to-ids (car pm)))))
+      ((NfcTok m _ _)
+       (res/Ok (merge/packed-to-ids (car (encode-nfc-memo m s (map))))))))
 
   ;; Encodes and appends profile EOS token.
   (def qwen-tok-encode-with-eos ((tok QwenTok) (s str) (max-len i64)) -> (res/Result i32-vec str)
-    (let* ((n (len s))
-           (pm (encode-loop-memo (qwentok-model tok) s 0 n (strbuf-new (fx+ 64 n)) (map))))
-      (res/Ok (merge/packed-to-ids (append-eos-packed (car pm) (qwentok-eos-id tok) max-len)))))
+    (match tok
+      ((PlainTok m eos _)
+       (let* ((n (len s))
+              (pm (encode-loop-memo m s 0 n (strbuf-new (fx+ 64 n)) (map))))
+         (res/Ok (merge/packed-to-ids (append-eos-packed (car pm) eos max-len)))))
+      ((NfcTok m eos _)
+       (res/Ok (merge/packed-to-ids
+                 (append-eos-packed (car (encode-nfc-memo m s (map))) eos max-len))))))
 
   ;; Single-thread fast path for ACR HTTP workers (zero pmap-vec barrier; ACR already runs 16-32 workers in parallel!).
   (def qwen-tok-encode-vec-serial ((tok QwenTok) (texts (vec str)) (max-len i64)) -> (vec str)
-    (apply vec (encode-chunk-packed (qwentok-model tok) (qwentok-eos-id tok) max-len texts 0 (len texts) (map) nil)))
+    (match tok
+      ((PlainTok m eos _)
+       (apply vec (encode-chunk-packed m eos max-len texts 0 (len texts) (map) nil)))
+      ((NfcTok m eos _)
+       (apply vec (encode-chunk-nfc m eos max-len texts 0 (len texts) (map) nil)))))
 
   ;; Parallel chunked batch tokenization returning PACKED LE u32 byte strings directly (ZERO i32-vec repack!).
   (def qwen-tok-encode-batch-packed ((tok QwenTok) (texts (vec str)) (max-len i64)) -> (vec str)
-    (let ((n (len texts)))
-      (if (fx<= n 4)
-        (apply vec (encode-chunk-packed (qwentok-model tok) (qwentok-eos-id tok) max-len texts 0 n (map) nil))
-        (let* ((nchunks (if (fx< n 16) n 16))
-               (ranges (make-chunk-ranges n nchunks 0 nil))
-               (m (qwentok-model tok))
-               (eos (qwentok-eos-id tok))
-               (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (list str)
-                                  (encode-chunk-packed m eos max-len texts (car rg) (cdr rg) (map) nil))
-                                ranges)))
-          (flatten-lists parts 0 (len parts) nil)))))
+    (match tok
+      ((PlainTok m eos _) (batch-packed-with encode-chunk-packed m eos texts max-len))
+      ((NfcTok m eos _) (batch-packed-with encode-chunk-nfc m eos texts max-len))))
 
   ;; Legacy i32-vec batch wrapper
   (def qwen-tok-encode-batch ((tok QwenTok) (texts (vec str)) (max-len i64))
