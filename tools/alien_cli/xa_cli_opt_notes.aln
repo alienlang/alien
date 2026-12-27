@@ -2664,7 +2664,8 @@
   (if (not (xac-on-active-p opts)) (cons t opts)
     (let ((vr (xac-on-phase-a-validate opts compiler self-dir nil nil)))
       (if (null (car vr)) vr (cons t opts)))))
-;; Lexically normalize absolute path `p` (matching `xa-dw-norm-path` for exact `--debug-prefix-map` parity).
+;; Lexically normalize absolute path `p` like `xa-dw-norm-path`, for exact `--debug-prefix-map` parity. POSIX paths only:
+;; the CLI makes every path absolute against a POSIX working directory first.
 (def- xac-on-norm-abs ((p str)) -> str
   (if (or (fx= (len p) 0) (not (fx= (at p 0) 47))) p
     (let ((segs (xac-on-norm-segs p 1 (len p) nil)))
@@ -2681,9 +2682,10 @@
 (def- xac-on-norm-join ((segs xac-StrList) (acc xac-StrList)) -> xac-StrList
   (if (null segs) (reverse acc) (xac-on-norm-join (cdr segs) (cons (car segs) (cons "/" acc)))))
 ;; Pre-apply user `--debug-prefix-map` `(old . new)` rules (resolving relative `old` against `cwd` just like `xa-dw-display`)!
+;; As there, a file mapped to nothing keeps its last name.
 (def- xac-on-apply-pfx-maps ((p0 str) (cwd str) (maps list)) -> str
-  (let ((p (xac-on-norm-abs p0)))
-    (xac-on-apply-pfx-loop p cwd maps)))
+  (let* ((p (xac-on-norm-abs p0)) (q (xac-on-apply-pfx-loop p cwd maps)))
+    (if (equal q "") (sub p (fx+ (xac-last-slash p (fx- (len p) 1)) 1) (len p)) q)))
 ;; First-match prefix replacement matching `xa-dw-map-path` byte-for-byte.
 (def- xac-on-apply-pfx-loop ((p str) (cwd str) (maps list)) -> str
   (if (null maps) p

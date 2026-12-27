@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln -- Win64 COFF static-quote DAG & native -g DWARF parity tests
+;;; tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln -- Win64 COFF static-quote DAG, native -g DWARF parity and Windows prefix map tests
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/p4_win64_quotes_dwarf_test.aln
-;;; Env: ALIEN_REPO (checkout root, default cwd), TMPDIR (scratch parent), LLVM_READOBJ / LLVM_OBJDUMP / LLVM_DWARFDUMP.
+;;; Env: ALIEN_REPO (checkout root, default cwd), TMPDIR (scratch parent), LLVM_READOBJ / LLVM_OBJDUMP / LLVM_DWARFDUMP / READELF.
 
 (import sh :as sh)
 (import str :as s)
@@ -534,7 +534,292 @@
     (add-res c0 (add-res c1 (add-res c2 (add-res c3 (add-res c4
       (add-res c5 (add-res c6 (add-res c7 (add-res c8 (add-res c9 c10))))))))))))
 
-;; Entry point: run Win64 COFF static-quote DAG and native -g DWARF verification suites.
+;; One `-g` path case: label, compilation directory, program source, prefix maps, and the two names to be written.
+(struct MapCase (label str) (dir str) (src str) (maps (list (pair str str))) (dir1 str) (src1 str))
+
+;; Windows cases of the prefix maps: drives, UNC shares, both separators, boundaries and relative old prefixes.
+(def- win-map-cases () -> (list MapCase)
+  (list
+    (make-mapcase "drive root" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\" "/src/")) "/src/" "/src/sub/a.aln")
+    (make-mapcase "drive root with /" "T:\\" "T:\\sub\\a.aln" (list (cons "T:/" "/src/")) "/src/" "/src/sub/a.aln")
+    (make-mapcase "bare drive" "T:/" "T:/sub/a.aln" (list (cons "T:" "/src")) "/src" "/src/sub/a.aln")
+    (make-mapcase "mixed separators and dots" "T:\\wd/x\\.." "T:/wd\\\\sub/./x\\..\\a.aln" (list (cons "T:\\wd/" "/src")) "/src" "/src/sub/a.aln")
+    (make-mapcase "drive letter case" "t:\\wd" "t:\\wd\\a.aln" (list (cons "T:\\wd" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "directory case differs" "T:\\Wd" "T:\\Wd\\a.aln" (list (cons "T:\\wd" "/src")) "T:\\Wd" "T:\\Wd\\a.aln")
+    (make-mapcase "other drive" "C:\\wd" "C:\\wd\\a.aln" (list (cons "T:\\" "/src")) "C:\\wd" "C:\\wd\\a.aln")
+    (make-mapcase "sub is not sub2" "T:\\" "T:\\sub2\\a.aln" (list (cons "T:\\sub" "/src/sub")) "T:\\" "T:\\sub2\\a.aln")
+    (make-mapcase "sub\\ is not sub2" "T:\\" "T:\\sub2\\a.aln" (list (cons "T:\\sub\\" "/src/sub/")) "T:\\" "T:\\sub2\\a.aln")
+    (make-mapcase "directory" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\sub" "/src/sub")) "T:\\" "/src/sub/a.aln")
+    (make-mapcase "directory with trailing \\" "T:\\sub" "T:\\sub\\a.aln" (list (cons "T:\\sub\\" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "directory with trailing /" "T:\\sub\\" "T:\\sub\\a.aln" (list (cons "T:/sub/" "/src/")) "/src/" "/src/a.aln")
+    (make-mapcase "whole file" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\sub\\a.aln" "/x.aln")) "T:\\" "/x.aln")
+    (make-mapcase "first match wins" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\sub2" "/no") (cons "T:\\sub" "/one") (cons "T:\\" "/two")) "/two" "/one/a.aln")
+    (make-mapcase "first match wins over a longer one" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\" "/one") (cons "T:\\sub" "/two")) "/one" "/one/sub/a.aln")
+    (make-mapcase "to a drive" "T:\\" "T:\\sub\\x\\a.aln" (list (cons "T:\\sub" "D:\\src\\")) "T:\\" "D:\\src\\x\\a.aln")
+    (make-mapcase "to a drive with /" "T:\\" "T:\\sub\\x\\a.aln" (list (cons "T:\\" "D:/src")) "D:/src" "D:/src/sub/x/a.aln")
+    (make-mapcase "to a drive with / and trailing \\" "T:\\wd" "T:\\wd\\sub\\a.aln" (list (cons "T:\\wd" "D:/src\\")) "D:/src\\" "D:/src/sub/a.aln")
+    (make-mapcase "to a share with trailing /" "T:\\wd" "T:\\wd\\sub\\a.aln" (list (cons "T:\\wd" "\\\\srv\\share/")) "\\\\srv\\share/" "\\\\srv\\share/sub/a.aln")
+    (make-mapcase "to a relative directory with trailing \\" "T:\\wd" "T:\\wd\\sub\\a.aln" (list (cons "T:\\wd" "out\\")) "out\\" "out\\sub\\a.aln")
+    (make-mapcase "to a POSIX name ending in \\" "T:\\wd" "T:\\wd\\f.aln" (list (cons "T:/wd" "/dst/a\\")) "/dst/a\\" "/dst/a\\/f.aln")
+    (make-mapcase "to ." "T:\\wd" "T:\\wd\\sub\\a.aln" (list (cons "T:\\wd" ".")) "." "./sub/a.aln")
+    (make-mapcase "to nothing" "T:\\wd" "T:\\wd\\sub\\a.aln" (list (cons "T:\\wd" "")) "" "/sub/a.aln")
+    (make-mapcase "whole file to nothing keeps its name" "T:\\" "T:\\sub\\a.aln" (list (cons "T:\\sub\\a.aln" "")) "T:\\" "a.aln")
+    (make-mapcase "whole file of a share to nothing keeps its name" "\\\\srv\\share" "\\/srv/share/a.aln" (list (cons "\\\\srv\\share\\a.aln" "")) "\\\\srv\\share" "a.aln")
+    (make-mapcase "share to nothing" "\\\\srv\\share" "\\\\srv\\share\\a.aln" (list (cons "\\\\srv\\share\\" "")) "" "/a.aln")
+    (make-mapcase "source that is a drive, to nothing" "T:\\wd" "T:\\" (list (cons "T:\\" "")) "/wd" "T:\\")
+    (make-mapcase ".. stops at the drive" "T:\\.." "T:\\..\\..\\a.aln" (list (cons "T:\\" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "relative old prefixes" "T:\\wd" "T:\\lib\\a.aln" (list (cons "." "/src") (cons "../lib" "/lib")) "/src" "/lib/a.aln")
+    (make-mapcase "old prefix from the drive root" "T:\\wd" "T:\\lib\\a.aln" (list (cons "\\lib" "/lib")) "T:\\wd" "/lib/a.aln")
+    (make-mapcase "T:lib is relative" "T:\\wd" "T:\\wd\\T:lib\\a.aln" (list (cons "T:lib" "/lib")) "T:\\wd" "/lib/a.aln")
+    (make-mapcase "T:lib is not T:\\lib" "T:\\" "T:\\lib\\a.aln" (list (cons "T:lib" "/no")) "T:\\" "T:\\lib\\a.aln")
+    (make-mapcase "source T:a.aln is relative" "T:\\" "T:a.aln" (list (cons "T:\\" "/src")) "/src" "T:a.aln")
+    (make-mapcase "no map" "T:/" "T:/sub\\a.aln" nil "T:\\" "T:\\sub\\a.aln")
+    (make-mapcase "share" "\\\\srv\\share" "\\\\srv\\share\\sub\\a.aln" (list (cons "\\\\srv\\share\\" "/src/")) "/src/" "/src/sub/a.aln")
+    (make-mapcase "share with /" "\\\\srv\\share\\" "\\\\srv\\share/sub/a.aln" (list (cons "\\\\srv/share" "/src")) "/src" "/src/sub/a.aln")
+    (make-mapcase "source starts with \\/" "\\\\srv\\share" "\\/srv/share/a.aln" (list (cons "\\\\srv\\share" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "old prefix starts with \\/" "\\\\srv\\share" "\\\\srv\\share\\a.aln" (list (cons "\\/srv/share" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "directory starts with \\/, no map" "\\/srv\\share/" "\\/srv/share\\a.aln" nil "\\\\srv\\share" "\\\\srv\\share\\a.aln")
+    (make-mapcase "old prefix starts with \\/ in a POSIX directory" "/w" "\\\\srv\\share\\a.aln" (list (cons "\\/srv\\share" "/src")) "/w" "/src/a.aln")
+    (make-mapcase "source starts with \\/ below a drive directory" "C:\\wd" "\\/srv/share/a.aln" (list (cons "\\\\srv\\share" "/src")) "C:\\wd" "/src/a.aln")
+    (make-mapcase "share is not share2" "\\\\srv\\share" "\\\\srv\\share2\\a.aln" (list (cons "\\\\srv\\share" "/src")) "/src" "\\\\srv\\share2\\a.aln")
+    (make-mapcase ".. stops at the share" "\\\\srv\\share\\wd" "\\\\srv\\share\\..\\..\\a.aln" (list (cons "\\\\srv\\share" "/src")) "/src/wd" "/src/a.aln")
+    (make-mapcase ".. stops at a share after \\\\" "\\\\srv\\\\share\\.." "\\\\srv\\\\share\\..\\..\\a.aln" nil "\\\\srv\\share" "\\\\srv\\share\\a.aln")
+    (make-mapcase "share after \\\\" "\\\\srv\\/\\share\\wd" "\\\\srv\\\\share\\..\\..\\a.aln" (list (cons "\\\\srv\\share" "/src")) "/src/wd" "/src/a.aln")
+    (make-mapcase "server" "\\\\srv\\one" "\\\\srv\\two\\a.aln" (list (cons "\\\\srv" "/src")) "/src/one" "/src/two/a.aln")
+    (make-mapcase "old prefix from the share root" "\\\\srv\\share\\wd" "\\\\srv\\share\\lib\\a.aln" (list (cons "\\lib" "/lib")) "\\\\srv\\share\\wd" "/lib/a.aln")
+    (make-mapcase "POSIX compilation directory" "/w" "T:\\sub\\a.aln" (list (cons "T:\\sub" "/src")) "/w" "/src/a.aln")))
+
+;; Windows cases with an extended prefix: `\\?\X:\` and `\\?\UNC\server\share` keep their form, their root and its `\`.
+(def- ext-map-cases () -> (list MapCase)
+  (list
+    (make-mapcase "drive alone keeps its \\" "\\\\?\\T:\\" "\\\\?\\T:\\sub\\a.aln" nil "\\\\?\\T:\\" "\\\\?\\T:\\sub\\a.aln")
+    (make-mapcase "drive letter case and separators" "\\\\?\\t:" "\\\\?/t:/sub\\\\a.aln" nil "\\\\?\\T:\\" "\\\\?\\T:\\sub\\a.aln")
+    (make-mapcase ".. stops at the drive" "\\\\?\\T:\\.." "\\\\?\\T:\\..\\..\\..\\a.aln" nil "\\\\?\\T:\\" "\\\\?\\T:\\a.aln")
+    (make-mapcase "drive map" "\\\\?\\T:\\" "\\\\?\\T:\\sub\\a.aln" (list (cons "\\\\?\\T:\\" "/src/")) "/src/" "/src/sub/a.aln")
+    (make-mapcase "whole file to nothing keeps its name" "\\\\?\\T:\\" "\\\\?\\T:\\sub\\a.aln" (list (cons "\\\\?\\T:\\sub\\a.aln" "")) "\\\\?\\T:\\" "a.aln")
+    (make-mapcase "bare drive map" "\\\\?\\T:\\" "\\\\?\\T:\\..\\a.aln" (list (cons "\\\\?\\t:" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "T:\\ is another prefix" "\\\\?\\T:\\" "\\\\?\\T:\\a.aln" (list (cons "T:\\" "/no")) "\\\\?\\T:\\" "\\\\?\\T:\\a.aln")
+    (make-mapcase "relative old prefixes" "\\\\?\\T:\\wd" "\\\\?\\T:\\lib\\a.aln" (list (cons "." "/src") (cons "\\lib" "/lib")) "/src" "/lib/a.aln")
+    (make-mapcase "to a drive" "T:\\wd" "T:\\wd\\a.aln" (list (cons "T:\\wd" "\\\\?\\D:\\")) "\\\\?\\D:\\" "\\\\?\\D:\\a.aln")
+    (make-mapcase "volume" "\\\\?\\Volume{1a}\\" "\\\\?\\Volume{1a}\\..\\..\\a.aln" nil "\\\\?\\Volume{1a}\\" "\\\\?\\Volume{1a}\\a.aln")
+    (make-mapcase ".. stops at the share" "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\..\\..\\..\\..\\a.aln" nil "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\a.aln")
+    (make-mapcase "share after \\\\, unc in lower case" "\\\\?\\unc\\srv\\\\share\\.." "\\\\?\\Unc\\\\srv\\share\\..\\..\\a.aln" nil "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\a.aln")
+    (make-mapcase "share alone gets its \\" "\\\\?\\UNC\\srv\\share" "\\\\?\\UNC\\srv\\share\\\\sub\\a.aln" nil "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\sub\\a.aln")
+    (make-mapcase "share map with and without \\" "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\sub\\a.aln" (list (cons "\\\\?\\UNC\\srv\\share" "/src")) "/src" "/src/sub/a.aln")
+    (make-mapcase "prefix starts with \\/" "\\/?/T:/" "\\/?/T:/sub/a.aln" (list (cons "\\/?/T:/sub" "/src")) "\\\\?\\T:\\" "/src/a.aln")
+    (make-mapcase "share named .. stays" "\\\\?\\UNC\\srv\\..\\" "\\\\?\\UNC\\srv\\..\\a.aln" (list (cons "\\\\?\\UNC" "/src")) "/src/srv/.." "/src/srv/../a.aln")
+    (make-mapcase "device named . stays" "\\\\?\\." "\\\\?\\.\\a.aln" (list (cons "\\\\?" "/src")) "/src/." "/src/./a.aln")
+    (make-mapcase "server map" "\\\\?\\UNC\\srv\\one\\" "\\\\?\\UNC\\srv\\two\\a.aln" (list (cons "\\\\?\\UNC\\srv" "/src")) "/src/one" "/src/two/a.aln")
+    (make-mapcase "server is not server2" "\\\\?\\UNC\\srv2\\one\\" "\\\\?\\UNC\\srv2\\two\\a.aln" (list (cons "\\\\?\\UNC\\srv" "/no")) "\\\\?\\UNC\\srv2\\one\\" "\\\\?\\UNC\\srv2\\two\\a.aln")
+    (make-mapcase "bare \\\\? is \\\\?\\" "\\\\?" "\\\\?\\T:\\a.aln" (list (cons "\\\\?" "/src")) "/src" "/src/T:/a.aln")
+    (make-mapcase "bare \\\\? as directory" "\\\\?" "\\\\?\\" nil "\\\\?\\" "\\\\?\\")
+    (make-mapcase "share map" "\\\\?\\UNC\\srv\\share\\wd" "\\\\?\\UNC\\srv\\share\\..\\..\\a.aln" (list (cons "\\\\?\\UNC\\srv\\share\\" "/src/")) "/src/wd" "/src/a.aln")
+    (make-mapcase "share is not share2" "\\\\?\\UNC\\srv\\share" "\\\\?\\UNC\\srv\\share2\\a.aln" (list (cons "\\\\?\\UNC\\srv\\share" "/src")) "/src" "\\\\?\\UNC\\srv\\share2\\a.aln")
+    (make-mapcase "old prefix from the share root" "\\\\?\\UNC\\srv\\share\\wd" "\\\\?\\UNC\\srv\\share\\lib\\a.aln" (list (cons "\\lib" "/lib")) "\\\\?\\UNC\\srv\\share\\wd" "/lib/a.aln")))
+
+;; POSIX cases: a `\` or a drive form inside a POSIX path is part of a name.
+(def- posix-map-cases () -> (list MapCase)
+  (list
+    (make-mapcase "root" "/" "/sub/a.aln" (list (cons "/" "/src/")) "/src/" "/src/sub/a.aln")
+    (make-mapcase "sub is not sub2" "/w/" "/w/sub2/./a.aln" (list (cons "/w/sub/" "/src")) "/w" "/w/sub2/a.aln")
+    (make-mapcase "relative old prefixes" "/w/wd" "/w/lib/a.aln" (list (cons "." "/src") (cons "../lib" "/lib/")) "/src" "/lib/a.aln")
+    (make-mapcase "first match wins over a longer one" "/w" "/w/sub/a.aln" (list (cons "/w" "/one") (cons "/w/sub" "/two")) "/one" "/one/sub/a.aln")
+    (make-mapcase "to a name ending in \\" "/w" "/w/f.aln" (list (cons "/w" "/dst/a\\")) "/dst/a\\" "/dst/a\\/f.aln")
+    (make-mapcase "\\ is no boundary" "/w" "/w/a\\b.aln" (list (cons "/w/a" "/no")) "/w" "/w/a\\b.aln")
+    (make-mapcase "\\ stays in the mapped rest" "/w" "/w/a\\b/c\\d.aln" (list (cons "/w" "/src")) "/src" "/src/a\\b/c\\d.aln")
+    (make-mapcase "\\ at the end of a prefix" "/w" "/w/a\\/b.aln" (list (cons "a\\" "/src")) "/w" "/src/b.aln")
+    (make-mapcase "directory named C:" "/w" "/w/C:/x/a.aln" (list (cons "C:/x" "/src")) "/w" "/src/a.aln")
+    (make-mapcase "file named like a Windows path" "/w" "/w/T:\\sub\\a.aln" (list (cons "T:\\sub" "/no")) "/w" "/w/T:\\sub\\a.aln")
+    (make-mapcase "// is not a share" "//srv/share" "//srv/share/a.aln" (list (cons "/srv/share" "/src")) "/src" "/src/a.aln")
+    (make-mapcase "/\\ is not a share" "/\\srv/share" "/\\srv/share/a.aln" (list (cons "\\\\srv\\share" "/no")) "/\\srv/share" "/\\srv/share/a.aln")
+    (make-mapcase "directory named \\" "/w" "/w/\\/srv/a.aln" (list (cons "\\/srv" "/src")) "/w" "/src/a.aln")
+    (make-mapcase "to a drive" "/w" "/w/sub/a.aln" (list (cons "/w" "D:\\src")) "D:\\src" "D:\\src/sub/a.aln")
+    (make-mapcase "relative source" "/w" "T:a.aln" (list (cons "/w" "/src")) "/src" "T:a.aln")
+    (make-mapcase "directory to nothing" "/w" "/w/sub/a.aln" (list (cons "/w/" "")) "" "/sub/a.aln")
+    (make-mapcase "whole file to nothing keeps its name" "/w" "/w/sub/a\\b.aln" (list (cons "sub/a\\b.aln" "")) "/w" "a\\b.aln")
+    (make-mapcase "source \\/srv/share/a.aln is relative" "/w" "\\/srv/share/a.aln" nil "/w" "\\/srv/share/a.aln")
+    (make-mapcase "source \\/srv/share/a.aln is no share" "/w" "\\/srv/share/a.aln" (list (cons "\\\\srv\\share" "/no") (cons "\\/srv/share" "/no")) "/w" "\\/srv/share/a.aln")))
+
+;; Run `xa-dw-display` of the built compiler on the `-g` description `spec`, passed as its one argument, and compare its printed result with `want`.
+(def- chk-display ((comp str) (label str) (spec any) (want vec)) -> (list i64) (!io !exec)
+  (let ((r (sh/exec-cmd (list comp "--call" "xa-dw-display" "--args" (cat "(" (str spec) ")")) "")))
+    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) (str want))) label (cat "want " (str want) ", got " (s/trim (cat (at r 1) (at r 2)))))))
+
+;; Check every case of one path form, reporting each.
+(def- test-map-cases ((comp str) (form str) (cases (list MapCase)) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (null cases) acc
+    (let ((c (car cases)))
+      (test-map-cases comp form (cdr cases)
+        (add-res acc
+          (chk-display comp (cat "prefix map, " form ": " (mapcase-label c)) (list (mapcase-dir c) (list (mapcase-src c)) nil (mapcase-maps c) nil)
+            (vec (mapcase-dir1 c) (list (mapcase-src1 c)) "." nil)))))))
+
+;; One runtime source case: label, runtime root, runtime sources (a path or `(snapshot . path)`), and the names to be written.
+(struct RtCase (label str) (root str) (paths (list any)) (want (list str)))
+
+;; Runtime sources are named relative to the checkout root with `/`, whatever the form of that root. `..` cannot leave it
+;; unseen: a Windows path outside the root is written whole, in normal form.
+(def- rt-cases () -> (list RtCase)
+  (list
+    (make-rtcase "below a Windows root" "C:\\al\\" (list "c:/al\\src\\air/x.aln" (cons "T:\\snap\\0.aln" "C:\\al\\src\\y.aln") "C:\\al2\\z.aln")
+      (list "src/air/x.aln" "src/y.aln" "C:\\al2\\z.aln"))
+    (make-rtcase ".. out of a drive directory" "T:/al" (list "T:/al/../al2/z.aln" "T:/al/x/../../../z.aln" "T:/al/../al/src/x.aln" "T:/al/..")
+      (list "T:\\al2\\z.aln" "T:\\z.aln" "src/x.aln" "T:\\"))
+    (make-rtcase ".. at a drive root" "T:\\" (list "T:/../src/x.aln" "t:\\src\\y.aln" "D:/src/../z.aln") (list "src/x.aln" "src/y.aln" "D:\\z.aln"))
+    (make-rtcase ".. out of a share directory" "\\\\srv\\share\\al"
+      (list "\\\\srv\\share\\al/../al2\\z.aln" "\\\\srv\\share\\al/..\\..\\..\\z.aln" "\\\\srv\\\\share\\al\\src\\x.aln")
+      (list "\\\\srv\\share\\al2\\z.aln" "\\\\srv\\share\\z.aln" "src/x.aln"))
+    (make-rtcase ".. at a share root" "\\\\srv\\share" (list "\\\\srv\\share/../../src/x.aln" "\\\\srv\\share/../share2/z.aln" "\\\\srv\\share2/./z.aln")
+      (list "src/x.aln" "share2/z.aln" "\\\\srv\\share2\\z.aln"))
+    (make-rtcase "extended drive root" "\\\\?\\T:\\al" (list "\\\\?\\t:\\al\\src\\x.aln" "\\\\?\\T:\\al/../al2/z.aln" "T:\\al\\src\\y.aln")
+      (list "src/x.aln" "\\\\?\\T:\\al2\\z.aln" "T:\\al\\src\\y.aln"))
+    (make-rtcase "extended share root" "\\\\?\\UNC\\srv\\share\\" (list "\\\\?\\UNC\\srv\\share\\..\\..\\src\\x.aln" "\\\\?\\UNC\\srv\\share2\\z.aln")
+      (list "src/x.aln" "\\\\?\\UNC\\srv\\share2\\z.aln"))
+    (make-rtcase "extended share root itself" "\\\\?\\UNC\\srv\\share" (list "\\\\?\\UNC\\srv\\share" "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\x.aln")
+      (list "\\\\?\\UNC\\srv\\share\\" "\\\\?\\UNC\\srv\\share\\" "x.aln"))
+    (make-rtcase "bare \\\\? root" "\\\\?" (list "\\\\?" "\\\\?\\" "\\\\?/" "\\\\?\\T:\\x.aln") (list "\\\\?\\" "\\\\?\\" "\\\\?\\" "T:/x.aln"))
+    (make-rtcase "bare \\\\?\\ root" "\\\\?\\" (list "\\\\?" "\\\\?\\" "\\\\?/" "\\\\?\\T:\\x.aln") (list "\\\\?\\" "\\\\?\\" "\\\\?\\" "T:/x.aln"))
+    (make-rtcase "names . and .. below \\\\?" "\\\\?" (list "\\\\?\\." "\\\\?\\..\\x.aln" "\\\\?\\T:\\x.aln") (list "." "../x.aln" "T:/x.aln"))
+    (make-rtcase "below a POSIX root" "/al" (list "/al/src/x.aln" "/al\\src/y.aln" "/al2/./z.aln" "T:/al/../z.aln" "/al/")
+      (list "src/x.aln" "/al\\src/y.aln" "/al2/./z.aln" "T:\\z.aln" "/al/"))
+    (make-rtcase "\\/ below a share root" "\\\\srv\\share" (list "\\/srv/share/src/x.aln" "\\/srv/share2/z.aln") (list "src/x.aln" "\\\\srv\\share2\\z.aln"))
+    (make-rtcase "\\/ is relative in a POSIX directory" "\\/srv/share" (list "\\/srv/share/src/x.aln" "\\/srv/./y.aln") (list "src/x.aln" "\\/srv/./y.aln"))))
+
+;; Check every case of the runtime sources, reporting each.
+(def- test-rt-cases ((comp str) (cases (list RtCase)) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (null cases) acc
+    (let ((c (car cases)))
+      (test-rt-cases comp (cdr cases)
+        (add-res acc
+          (chk-display comp (cat "runtime sources: " (rtcase-label c)) (list "/w" nil (rtcase-paths c) nil (rtcase-root c)) (vec "/w" nil "." (rtcase-want c))))))))
+
+;; All runtime source cases, then a root covered by a map.
+(def- test-map-runtime ((comp str)) -> (list i64) (!io !exec)
+  (test-rt-cases comp (rt-cases)
+    (chk-display comp "mapped Windows runtime root" (list "T:\\wd" nil (list "C:\\al\\src\\x.aln") (list (cons "C:\\al" "/al")) "C:\\al")
+      (vec "T:\\wd" nil "/al" (list "src/x.aln")))))
+
+;; Least time in ms of `n` runs of `xa-dw-display` on `spec`, or -1 when a run does not print `want`.
+(def- display-ms ((comp str) (spec str) (want str) (n i64) (best i64)) -> i64 (!io !exec)
+  (if (fx<= n 0) best
+    (let ((r (sh/exec-timed (list comp "--call" "xa-dw-display" "--args" spec) "")))
+      (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want))
+        (display-ms comp spec want (fx- n 1) (if (or (fx< best 0) (fx< (at r 3) best)) (at r 3) best))
+        -1))))
+
+;; `n` equal maps `(old . "/n")`.
+(def- same-maps ((old str) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (same-maps old (fx- n 1) (cons (cons old "/n") acc))))
+
+;; Time in ms of `xa-dw-display` with 2000 maps of `old` that match nothing, `root` being compilation directory and runtime root.
+(def- map-scan-ms ((comp str) (root str) (old str)) -> i64 (!io !exec)
+  (display-ms comp (cat "(" (str (list root nil nil (same-maps old 2000 nil) root)) ")") (str (vec root nil "." nil)) 5 -1))
+
+;; 2000 maps against a root of 40000 bytes. Maps of the start of the server name (`near`) fail at the separator after it
+;; and must cost no more than maps that fail at the first byte of the name (`far`): reading the root again for each map
+;; takes more than ten times as long. The unloaded gap is hundreds of ms, so the margin only absorbs a busy host.
+(def- test-map-scan ((comp str) (label str) (pre str)) -> (list i64) (!io !exec)
+  (let* ((root (cat pre (s/repeat "s" 40000) "\\share\\wd"))
+         (far (map-scan-ms comp root (cat pre "z")))
+         (near (map-scan-ms comp root (cat pre "s"))))
+    (chk (and (fx>= far 0) (fx>= near 0) (fx<= near (fx+ (fx* 2 far) 60)))
+      (cat "prefix map, " label ": many maps of the start of a long server name are read in linear time")
+      (cat "near " (str near) " ms, far " (str far) " ms"))))
+
+;; Bytes of `dir`/map.o, built in `dir` with the `--debug-*` arguments `flags`, or the error text.
+(def- dbg-obj ((comp str) (dir str) (tgt str) (flags (list str))) -> str (!fs !exec)
+  (let* ((obj (cat dir "/map.o")) (_ (sh/rm-rf obj))
+         (r (sh/exec-in-dir dir nil (append (list comp "--call" "xa-compile-air-obj-cli" "--" "--target" tgt "--file" "sub/a.aln" "--out-obj" obj) flags) "")))
+    (if (and (fx= (at r 0) 0) (sh/file-p obj)) (read-file obj) (cat "error: " (at r 1) (at r 2)))))
+
+;; Object bytes of a `-g` build of `src` run in `dir`, or the error text.
+(def- map-obj ((comp str) (dir str) (tgt str) (wd str) (src str) (pmap str)) -> str (!fs !exec)
+  (dbg-obj comp dir tgt (list "--debug-comp-dir" wd "--debug-src" src "--debug-map" pmap)))
+
+;; For every target, a build with Windows paths writes the same object as one with POSIX paths. The files with Windows
+;; names exist here too, so both sides read the same source lines. A map splits at its first `=`, which TMPDIR may hold, so
+;; the map of `dir` is written `.=`. The unreadable pair names a directory that is not in `dir`, so no file of the host counts.
+(def- test-map-objects ((comp str) (dir str) (tgts (list str)) (acc (list i64))) -> (list i64) (!io !fs !exec)
+  (if (null tgts) acc
+    (let* ((tgt (car tgts))
+           (want (map-obj comp dir tgt dir (cat dir "/sub/a.aln") ".=/src/"))
+           (root (map-obj comp dir tgt (cat dir "/none") (cat dir "/none/sub/a.aln") ".=/src/"))
+           (drive (list (map-obj comp dir tgt "T:\\" "T:\\sub\\a.aln" "T:\\=/src/") (map-obj comp dir tgt "T:\\" "T:\\sub\\a.aln" "T:/=/src/")
+                        (map-obj comp dir tgt "t:/" "T:/sub/a.aln" "T:\\=/src/")))
+           (share (list (map-obj comp dir tgt "\\\\srv\\share" "\\\\srv\\share\\sub\\a.aln" "\\\\srv\\share\\=/src/")
+                        (map-obj comp dir tgt "\\\\srv\\share" "\\/srv/share/sub/a.aln" "\\\\srv\\share=/src/")
+                        (map-obj comp dir tgt "\\\\srv\\share" "\\\\srv\\share\\sub\\a.aln" "\\/srv/share=/src/")))
+           (missing (map-obj comp dir tgt "Q:\\" "Q:\\sub\\a.aln" "Q:\\=/src/"))
+           (named (and (s/contains want "/src/sub/a.aln") (s/contains root "/src/sub/a.aln") (not (s/contains want dir)) (not (s/contains root dir)))))
+      (test-map-objects comp dir (cdr tgts)
+        (add-res acc
+          (add-res
+            (chk (and named (equal drive (list want want want)) (equal share (list want want want)))
+              (cat tgt " -g: drive and UNC paths mapped to /src give the bytes of a POSIX build")
+              (cat "sizes " (str (len want)) " " (str (len (car drive))) " " (str (len (car share)))))
+            (chk (and named (equal missing root) (not (equal root want)))
+              (cat tgt " -g: same bytes when the source cannot be read") (cat "sizes " (str (len root)) " " (str (len missing))))))))))
+
+;; The compilation directory in an object keeps the `\` at the end of an extended share, with or without one in the flag.
+(def- test-ext-comp-dir ((comp str) (dir str)) -> (list i64) (!io !fs !exec)
+  (let* ((root "\\\\?\\UNC\\srv\\share")
+         (a (map-obj comp dir "x86-64-linux" (cat root "\\") "/x/a.aln" "/x=/src"))
+         (b (map-obj comp dir "x86-64-linux" root "/x/a.aln" "/x=/src")))
+    (chk (and (s/contains a "/src/a.aln") (s/contains a (cat root "\\")) (equal a b))
+      "DW_AT_comp_dir of an extended share ends in \\" (cat "sizes " (str (len a)) " " (str (len b))))))
+
+;; True when `text` contains every string of `wants`.
+(def- contains-all-p ((text str) (wants (list str))) -> bool
+  (or (null wants) (and (s/contains text (car wants)) (contains-all-p text (cdr wants)))))
+
+;; Check that readelf reads the debug info of an x86-64 ELF object built with `flags` without a warning and prints every text of `wants`.
+(def- chk-readelf ((comp str) (dir str) (readelf str) (label str) (flags (list str)) (wants (list str))) -> (list i64) (!io !fs !exec)
+  (if (equal readelf "") (skp label "readelf not found")
+    (let* ((b (dbg-obj comp dir "x86-64-linux" (cons "--debug-comp-dir" flags)))
+           (r (sh/exec-cmd (list readelf "-W" "--debug-dump=info,rawline" (cat dir "/map.o")) "")))
+      (chk (and (fx= (at r 0) 0) (equal (at r 2) "") (contains-all-p (at r 1) wants))
+        label (cat "size " (str (len b)) ", rc " (str (at r 0)) " " (s/trim (at r 2)))))))
+
+;; Names in whole objects as readelf reads them. An empty name would end the file table of the line program early.
+(def- test-map-readelf ((comp str) (dir str) (readelf str)) -> (list i64) (!io !fs !exec)
+  (add-res (add-res
+    (add-res
+      (chk-readelf comp dir readelf "readelf: source \\/srv/share/a.aln under a map of \\\\srv\\share"
+        (list "\\\\srv\\share" "--debug-src" "\\/srv/share/a.aln" "--debug-map" "\\\\srv\\share=/src") (list "): /src/a.aln\n" "): /src\n" "\t/src/a.aln\n"))
+      (chk-readelf comp dir readelf "readelf: source \\\\srv\\share\\a.aln under a map of \\/srv/share"
+        (list "\\\\srv\\share" "--debug-src" "\\\\srv\\share\\a.aln" "--debug-map" "\\/srv/share=/src") (list "): /src/a.aln\n" "): /src\n" "\t/src/a.aln\n")))
+    (add-res
+      (chk-readelf comp dir readelf "readelf: runtime source \\\\?\\. below \\\\? is named ."
+        (list "/w" "--debug-src" "/w/a.aln" "--debug-rt-root" "\\\\?" "--debug-rt" "\\\\?\\." "--debug-rt" "\\\\?\\T:\\x.aln")
+        (list "  1\t0\t0\t0\t.\n  2\t0\t0\t0\tT:/x.aln\n  3\t0\t0\t0\t<alien-runtime>\n"))
+      (chk-readelf comp dir readelf "readelf: \\\\?\\UNC\\srv\\..\\a.aln keeps srv and .. under a map of \\\\?\\UNC"
+        (list "/w" "--debug-src" "\\\\?\\UNC\\srv\\..\\a.aln" "--debug-map" "\\\\?\\UNC=/src") (list "): /src/srv/../a.aln\n" "\t/src/srv/../a.aln\n"))))
+    (add-res
+      (add-res
+        (chk-readelf comp dir readelf "readelf: a file of a share mapped to nothing is named a.aln"
+          (list "\\\\srv\\share" "--debug-src" "\\/srv/share/a.aln" "--debug-map" "\\\\srv\\share\\a.aln=") (list "): a.aln\n" "): \\\\srv\\share\n" "  1\t0\t0\t0\ta.aln\n"))
+        (chk-readelf comp dir readelf "readelf: a share mapped to nothing leaves /a.aln"
+          (list "\\\\srv\\share" "--debug-src" "\\/srv/share/a.aln" "--debug-map" "\\\\srv\\share\\=") (list "): /a.aln\n" "  1\t0\t0\t0\t/a.aln\n")))
+      (add-res
+        (chk-readelf comp dir readelf "readelf: a POSIX file mapped to nothing is named a.aln"
+          (list "/w" "--debug-src" "/w/a.aln" "--debug-src" "/w/b.aln" "--debug-map" "/w/a.aln=")
+          (list "): a.aln\n" "): /w\n" "  1\t0\t0\t0\ta.aln\n  2\t0\t0\t0\t/w/b.aln\n"))
+        (chk-readelf comp dir readelf "readelf: source \\/srv/share/a.aln in /w is written unchanged"
+          (list "/w" "--debug-src" "\\/srv/share/a.aln") (list "): \\/srv/share/a.aln\n" "): /w\n" "  1\t0\t0\t0\t\\/srv/share/a.aln\n"))))))
+
+;; Prefix maps for Windows and POSIX paths: the written names, then whole objects.
+(def test-debug-maps ((comp str) (readelf str) (scratch str)) -> (list i64) (!io !fs !exec)
+  (let* ((dir (cat scratch "/maps")) (text "(def add2 (x y) (+ x y))\n\n(def main () (add2 20 22))\n"))
+    (sh/mkdir-p (cat dir "/sub")) (sh/mkdir-p (cat dir "/T:/sub")) (sh/mkdir-p (cat dir "/\\/srv/share/sub"))
+    (write-file (cat dir "/sub/a.aln") text) (write-file (cat dir "/T:/sub/a.aln") text)
+    (write-file (cat dir "/T:\\sub\\a.aln") text) (write-file (cat dir "/\\\\srv\\share\\sub\\a.aln") text)
+    (write-file (cat dir "/\\/srv/share/sub/a.aln") text)
+    (test-map-objects comp dir (list "x86_64-pc-windows-msvc" "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "wasm32")
+      (test-map-cases comp "POSIX" (posix-map-cases) (test-map-cases comp "extended" (ext-map-cases)
+        (test-map-cases comp "Windows" (win-map-cases)
+          (add-res (test-map-readelf comp dir readelf) (add-res (test-ext-comp-dir comp dir) (add-res (test-map-scan comp "share" "\\\\") (add-res (test-map-scan comp "extended share" "\\\\?\\UNC\\") (test-map-runtime comp)))))))))))
+
+;; Entry point: run Win64 COFF static-quote DAG, native -g DWARF and prefix map suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
   (let* ((cwd (sh/cwd))
          (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
@@ -552,7 +837,8 @@
     (let* ((r1 (test-static-quotes alien readobj objdump repo scratch))
            (r2 (test-win64-hardening alien comp readobj scratch))
            (r3 (test-dwarf alien readobj dwdump lld wine repo scratch))
-           (tot (add-res r1 (add-res r2 r3))))
+           (r4 (test-debug-maps comp (first-exe (list (sh/getenv "READELF") (sh/which "readelf"))) scratch))
+           (tot (add-res r1 (add-res r2 (add-res r3 r4)))))
       (sh/exec-cmd (list "rm" "-rf" scratch) "")
       (print (cat "=== SUMMARY: PASS=" (str (nth 0 tot)) " FAIL=" (str (nth 1 tot)) " SKIP=" (str (nth 2 tot)) " ==="))
       (if (fx> (nth 1 tot) 0) 1 0))))

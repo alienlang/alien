@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Prefix maps for Windows debug paths:** `-g` prefix maps now apply to drive paths (`T:\sub\a.aln`, `T:/sub/a.aln`),
+  UNC paths and their `\\?\` forms, on every target. They were taken for relative paths, so `T:\=/src/` matched nothing
+  and the object kept the Windows path. It now has the same bytes as the object of a POSIX build, and runtime sources
+  below a Windows checkout are named relative to it. POSIX paths give the same bytes as before, with two exceptions
+  where an empty name broke the file table: a map of a whole source file to nothing (`/w/a.aln=`) now writes `a.aln`,
+  and `--debug-rt-root /al --debug-rt /al/` now writes `/al/`.
+  This concerns the `--debug-*` flags of the compiler driver; the packaged Windows compiler still refuses `-g`. See the
+  [rules for Windows paths](debug-info.md#7-paths--reproducible-builds---debug-prefix-map).
 - **Dual-arch P1-B Batch-2A Core RecSys certification vs official PyTorch cu128 wheel `2.11.0+cu128`:** Replaced
   the provisional `2.17.0a0` eager-only offline-host scorecards across all 5 Batch-2A JSONs
   (`results_a100_p1b_b2a_pure_aln.json`, `results_h100_recsys_{cross,mmoe,loss}.json`,
