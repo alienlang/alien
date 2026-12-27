@@ -1,0 +1,566 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_parity_harness_self_test.aln -- the shared Win64 parity harness does what it says
+;;; Checks tests/multi_target/win64_parity_harness.aln: that its object, program and output checks accept good input and reject
+;;; damaged copies, that it finds tools and refuses unusable variables, and that it leaves no process and no file behind when a
+;;; suite ends, fails, or is stopped by a signal. Small scripts stand in for Wine, its server and the linker, so all of this runs
+;;; on every host. With a linker and Wine, real programs are linked, run, compared and cancelled too.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_parity_harness_self_test.aln [--no-skip]
+;;; Without Wine or a linker, only the part with real Windows programs is skipped. With --no-skip that is an error, as in every suite
+;;; of the harness. The suite starts copies of itself with `--child <mode>`, see `child`.
+;;; Env: as for the harness.
+
+(import mt_test_helpers :only (all-substr-p count-substr enc-u16 rd-u16 rd-u32 tally3-check tally3-skip tally3-skip-reason zero-bytes))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Name of this suite.
+(def- suite-name () -> str "win64_parity_harness_self")
+
+;; This file, below the checkout.
+(def- this-file () -> str "tests/multi_target/win64_parity/win64_parity_harness_self_test.aln")
+
+;; ---- Objects and programs ----
+
+;; Eight little-endian bytes of a value below 2^31.
+(def- u64 ((v i64)) -> str (cat (bytes-u32 v) (zero-bytes 4)))
+
+;; Smallest object: four code bytes with one relocation, `main`, an undefined symbol of at most 8 bytes, an empty string table.
+(def- tiny-coff ((undefined str)) -> str
+  (cat (enc-u16 34404) (enc-u16 1) (zero-bytes 4) (bytes-u32 74) (bytes-u32 2) (zero-bytes 4) ".text" (zero-bytes 11) (bytes-u32 4) (bytes-u32 60) (bytes-u32 64)
+       (zero-bytes 4) (enc-u16 1) (zero-bytes 2) (bytes-u32 1610612768) (zero-bytes 4) (zero-bytes 8) (enc-u16 4) "main" (zero-bytes 8) (enc-u16 1) (enc-u16 32) (enc-u16 2)
+       undefined (zero-bytes (fx- 14 (len undefined))) (enc-u16 32) (enc-u16 2) (bytes-u32 4)))
+
+;; Small console program: 512 bytes of headers and one section at 0x1000 with `xor eax, eax; ret`. It imports nothing.
+(def- tiny-exe () -> str
+  (cat "MZ" (zero-bytes 58) (bytes-u32 64) "PE" (zero-bytes 2) (enc-u16 34404) (enc-u16 1) (zero-bytes 12) (enc-u16 240) (enc-u16 35)
+       ;; Optional header at 88: code size, entry 104, base, alignments 120 and 124, versions, image size 144, header size 148.
+       (enc-u16 523) (enc-u16 14) (bytes-u32 512) (zero-bytes 8) (bytes-u32 4096) (bytes-u32 4096) (bytes-u32 1073741824) (bytes-u32 1) (bytes-u32 4096) (bytes-u32 512)
+       (enc-u16 6) (zero-bytes 6) (enc-u16 6) (zero-bytes 6) (bytes-u32 8192) (bytes-u32 512) (zero-bytes 4) (enc-u16 3) (enc-u16 256)
+       (u64 1048576) (u64 4096) (u64 1048576) (u64 4096) (zero-bytes 4) (bytes-u32 16) (zero-bytes 128)
+       ;; Section header at 328: size and address in memory 336 and 340, in the file 344 and 348, flags 364.
+       ".text" (zero-bytes 3) (bytes-u32 512) (bytes-u32 4096) (bytes-u32 512) (bytes-u32 512) (zero-bytes 12) (bytes-u32 1610612768) (zero-bytes 144)
+       (bytes-byte 49) (bytes-byte 192) (bytes-byte 195) (zero-bytes 509)))
+
+;; Text with the bytes at offset i replaced by those of new.
+(def- patch ((text str) (i i64) (new str)) -> str (cat (sub text 0 i) new (sub text (fx+ i (len new)) (len text))))
+
+;; Copies of text, each with one of the given 32-bit values at its offset.
+(def- patches ((text str) (changes (list (pair i64 i64)))) -> (list str)
+  (if (null changes) nil (cons (patch text (car (car changes)) (bytes-u32 (cdr (car changes)))) (patches text (cdr changes)))))
+
+;; tiny-exe with an import table (directory 1, at 208) at 768 in the file that names one DLL, of at most 31 bytes, and its function Sleep.
+;; The parts are the descriptor, one pointer at 832, the name of the DLL at 864, and that of the function at 928.
+(def- importing ((dll str)) -> str
+  (patch (patch (patch (patch (patch (tiny-exe) 208 (cat (bytes-u32 4352) (bytes-u32 40))) 768 (cat (bytes-u32 4416) (zero-bytes 8) (bytes-u32 4448) (bytes-u32 4416)))
+           832 (u64 4512)) 864 dll) 930 "Sleep"))
+
+;; Offset of the first section header from i on that has relocations.
+(def- reloc-header ((obj str) (i i64)) -> i64 (if (fx> (rd-u16 obj (fx+ i 32)) 0) i (reloc-header obj (fx+ i 40))))
+
+;; Damaged copies of an object: empty, a header alone, cut after the symbols and by one byte, one byte too long, relocations outside the file, a
+;; relocation of an absent symbol, zeroed symbols, no symbol table, other machines, and no `main`.
+(def- damaged ((obj str)) -> (list str)
+  (let* ((syms (rd-u32 obj 8)) (size (fx* (rd-u32 obj 12) 18)) (h (reloc-header obj 20)) (n (len obj)))
+    (list "" (sub obj 0 20) (sub obj 0 (fx+ syms size)) (sub obj 0 (fx- n 1)) (cat obj "x") (patch obj (fx+ h 24) (bytes-u32 4294967295))
+      (patch obj (fx+ (rd-u32 obj (fx+ h 24)) 4) (bytes-u32 (rd-u32 obj 12))) (patch obj syms (zero-bytes size)) (patch obj 8 (zero-bytes 8))
+      (patch obj 0 (enc-u16 332)) (patch obj 0 (enc-u16 43620)) (s/replace-all obj (cat "main" (zero-bytes 4)) (cat "mine" (zero-bytes 4))))))
+
+;; True when ok? gives the answer want for every text.
+(def- all? ((ok? (fn (str) bool)) (want bool) (texts (list str))) -> bool
+  (or (null texts) (and (eq (funcall ok? (car texts)) want) (all? ok? want (cdr texts)))))
+
+;; The object check must accept a whole object and reject every damaged copy.
+(def- coff-check-ok ((obj str)) -> bool (and (h/amd64-coff? obj) (all? h/amd64-coff? nil (damaged obj))))
+
+;; Each copy of tiny-coff has one fault that only one test of a section can see: data (size 36, place 40) that begins in the headers, or
+;; ends in the relocations of a section without any (count 52) or in the symbols; a relocation (offset 64) whose four bytes end behind the
+;; section or begin there; and flags (56) without code. The last relocation that fits, and data up to the symbols, are good.
+(def- section-check-ok () -> bool
+  (let* ((good (tiny-coff "Sleep")) (bare (patch good 52 (enc-u16 0))))
+    (and (all? h/amd64-coff? t (cons bare (append (patches good (list (cons 36 14) (cons 56 32))) (patches bare (list (cons 36 14))))))
+         (all? h/amd64-coff? t (patches (patch good 36 (bytes-u32 14)) (list (cons 64 10))))
+         (all? h/amd64-coff? nil (append (patches good (list (cons 36 15) (cons 40 59) (cons 64 1) (cons 64 4) (cons 64 4294967295) (cons 56 1610612736) (cons 56 1073741888)))
+                                         (patches bare (list (cons 36 15) (cons 36 4294967295) (cons 40 59) (cons 40 71) (cons 40 0) (cons 36 0))))))))
+
+;; Objects may leave only Windows functions undefined, under their names or as pointers to them, and nothing of a C runtime.
+(def- undefined-check-ok () -> bool
+  (and (all? h/amd64-coff? t (list (tiny-coff "Sleep") (tiny-coff "recv") (tiny-coff "__imp_Hi")))
+       (all? h/amd64-coff? nil (list (tiny-coff "malloc") (tiny-coff "printf") (tiny-coff "__imp_fo") (tiny-coff "_exit") (tiny-coff "?new@@") (tiny-coff "")))))
+
+;; The program check must accept a program, also when the names of its DLLs are in another case. It must reject an empty file, a cut
+;; one, an object, another machine, a DLL, a C runtime in any case, and bad entry points (104), section flags (364), alignments
+;; (120, 124), image and header sizes (144, 148) and places of the section (340, 344, 348). It must reject import tables that are
+;; absent (208, 212), outside the file, zeroed (768) or without functions (832), and anything in the directory of delayed imports
+;; (304, 308), whether that leads to a table or not.
+(def- exe-check-ok () -> bool
+  (let ((good (importing "KERNEL32.dll")))
+    (and (all? h/amd64-exe? t (list good (importing "WS2_32.dll") (importing "kernel32.dll") (importing "KERNEL32.DLL") (importing "Bcrypt.DLL") (importing "API-MS-Win-Core-Synch-L1-2-0")))
+         (all? h/amd64-exe? nil (list (importing "msvcrt.dll") (importing "MSVCRT.DLL") (importing "ucrtbase.dll") (importing "VCRUNTIME140.dll") (importing "kernel32.dll.x")))
+         (all? h/amd64-exe? nil (list "" (sub good 0 (fx- (len good) 1)) (tiny-coff "Sleep") (patch good 68 (enc-u16 43620)) (patch good 86 (enc-u16 8227)) (patch good 88 (enc-u16 267))))
+         (all? h/amd64-exe? nil (list (tiny-exe) (patch good 768 (zero-bytes 20)) (patch good 832 (zero-bytes 8)) (patch good 208 (zero-bytes 8))))
+         (all? h/amd64-exe? nil
+           (patches good
+             (list (cons 104 0) (cons 104 512) (cons 104 4608) (cons 104 8192) (cons 364 1073741856)
+               (cons 120 0) (cons 120 256) (cons 120 6144) (cons 120 8192) (cons 124 0) (cons 124 256) (cons 124 768) (cons 124 8192)
+               (cons 144 0) (cons 144 4096) (cons 144 8191) (cons 144 12288) (cons 148 0) (cons 148 367) (cons 148 1024) (cons 340 8192) (cons 348 256) (cons 344 511)
+               (cons 208 0) (cons 208 1048576) (cons 212 0) (cons 304 4352) (cons 304 4294967295) (cons 308 64)))))))
+
+;; `importing` with sections aligned to unit bytes in memory, less than a page, and to 512 in the file, where the only section is at
+;; offset place. The addresses in the headers and in the import table move with it.
+(def- low ((unit i64) (place i64)) -> str
+  (let* ((exe (importing "KERNEL32.dll")) (moved (lambda ((to i64)) -> i64 (fx+ unit to)))
+         (body (patch (patch (sub exe 512 1024) 256 (cat (bytes-u32 (moved 320)) (zero-bytes 8) (bytes-u32 (moved 352)) (bytes-u32 (moved 320)))) 320 (u64 (moved 416))))
+         (heads (patch (patch (patch (patch (sub exe 0 512) 104 (bytes-u32 unit)) 120 (bytes-u32 unit)) 144 (bytes-u32 (fx+ unit (if (fx> unit 512) unit 512)))) 208 (bytes-u32 (moved 256)))))
+    (cat (patch (patch heads 340 (bytes-u32 unit)) 348 (bytes-u32 place)) (zero-bytes (fx- place 512)) body)))
+
+;; Each of these programs has one fault that only one test can see. Below a page, a section must have the same place in the file as
+;; in memory, and the alignment in memory must be that in the file. With headers of 1024 bytes, data at 512 lies in them. A
+;; program needs the flag of an executable file (2 in 86), and its entry section that of executable memory (536870912 in 364).
+(def- image-check-ok () -> bool
+  (let ((good (importing "KERNEL32.dll")))
+    (and (all? h/amd64-exe? t (list (low 512 512) (patch good 86 (enc-u16 34)) (patch good 364 (bytes-u32 536870912))))
+         (all? h/amd64-exe? nil (list (low 512 1024) (low 1024 1024) (low 2048 2048) (patch good 86 (enc-u16 33)) (patch good 148 (bytes-u32 1024))))
+         (all? h/amd64-exe? nil (patches good (list (cons 364 1073741856) (cons 364 3221225472) (cons 364 32) (cons 344 1024) (cons 348 1024) (cons 348 0)))))))
+
+;; ---- Outputs and policy ----
+
+;; The comparison must see a changed byte, a CRLF line end, a cut, and equal outputs that are cut or empty, each at its offset.
+(def- comparator-ok () -> bool !io
+  (let ((good "a = 1\ncomplete\n"))
+    (and (h/same-bytes? good good) (all? (lambda ((x str)) -> bool (h/same-bytes? good x)) nil (list "" "a = 2\ncomplete\n" "a = 1\r\ncomplete\n" "a = 1\ncomplete"))
+         (not (h/same-bytes? "a = 1\n" "a = 1\n")) (not (h/same-bytes? "" "")) (h/same? good good)
+         (fx= (h/first-diff good good 0) -1) (fx= (h/first-diff good "a = 2\ncomplete\n" 0) 4) (fx= (h/first-diff good "a = 1\r\ncomplete\n" 0) 5)
+         (fx= (h/first-diff "a" good 0) 1) (fx= (h/first-diff "" "" 0) -1)
+         (equal (h/around "ab\r\n" 2) "ab\\0d\\0a") (fx= (len (h/around (zero-bytes 500) 250)) 360) (equal (h/around "" 0) ""))))
+
+;; The negative control must hold for a real output and must not for one that is empty, short, incomplete or not ended.
+(def- tamper-check-ok () -> bool
+  (let ((long (cat (s/repeat "value = 1\r\n" 20) "complete\n")))
+    (and (all? h/tampered-ok t (list long (s/replace-all long "\r" "")))
+         (all? h/tampered-ok nil (list "" "\n" "x" "\ncomplete\n" "a = 1\ncomplete\n" (sub long 0 (fx- (len long) 1)) (s/repeat "value = 1\n" 20))))))
+
+;; True when each row (flag require no-skip ci expected) agrees with the policy for a missing tool.
+(def- policy-ok ((rows (list (list any)))) -> bool
+  (or (null rows)
+      (let ((r (car rows))) (and (eq (h/skips-fatal? (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-ok (cdr rows))))))
+
+;; Rows for policy-ok. Only CI=true exempts a missing tool from ALIEN_NO_SKIP, and it never overrides an explicit request.
+(def- policy-rows () -> (list (list any))
+  (list (list nil "" "" "" nil) (list t "" "" "true" t) (list t "0" "0" "" t) (list nil "1" "" "true" t) (list nil "0" "1" "true" nil) (list nil "" "1" "" t)
+    (list nil "" "1" "1" t) (list nil "" "" "1" t) (list nil "" "0" "true" nil) (list nil "" "1" "false" t) (list nil "false" "false" "false" nil)))
+
+;; True when each row (value of ALIEN_MT_JOBS, processors, expected) agrees with the number of compilers.
+(def- jobs-ok ((rows (list (list any)))) -> bool
+  (or (null rows) (let ((r (car rows))) (and (fx= (h/job-count (nth 0 r) (nth 1 r)) (nth 2 r)) (jobs-ok (cdr rows))))))
+
+;; Rows for jobs-ok. More suites beside each other mean fewer compilers in each.
+(def- jobs-rows () -> (list (list any))
+  (list (list "" 64 4) (list "" 2 2) (list "" 0 1) (list "1" 64 4) (list "1" 3 3) (list "2" 64 2) (list "2" 1 1) (list "3" 64 1) (list "4" 64 1) (list "16" 64 1)
+    (list "0" 64 1) (list "-2" 64 1) (list "x" 64 1) (list "99999999999999999999" 64 1)))
+
+;; ---- Copies of this suite ----
+
+;; What a copy does, by mode. The runner that it gets is a stand-in or Wine, and `exe` is the program for it.
+;; - probe: print what the harness finds, and what a command sees.
+;; - hold: run exe, which does not end. compile: the same for a compiler.
+;; - broken: compile a wrong program from the directory exe for both targets. talk: see `check-talk`. lines: see `check-lines`.
+;; - leave: commands leave processes behind, see `check-leave`. Then as hold, if there is an exe.
+;; - boom, zero, skip, strict, fail, pass: raise an error, or return these counts, with --no-skip for strict.
+;; - usage: bad arguments. lacks: print what a suite does without Wine.
+(def- child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (cond
+    ((equal mode "lacks")
+     (progn (print (cat "refuse=" (str (h/refuse "x" nil "" (h/make-tools "" "" (list "ld") nil "wine" "") (h/strict? nil))) " flag=" (str (h/strict? (list "--no-skip"))))) 0))
+    (t
+     (h/suite-main "win64_child_parity" (cond ((equal mode "usage") (list "--bogus")) ((equal mode "strict") (list "--no-skip")) (t nil)) 100
+       (lambda ((env h/Env) (tools h/Tools)) -> (list i64)
+         (let ((vars (h/wine-vars env tools)) (base (cat (h/env-dir env) "/hold")))
+           (cond
+             ((equal mode "probe")
+              (progn
+                (print (cat "runner=" (h/tools-runner tools) "\nserver=" (h/tools-server tools) "\nlinker=" (string-join (h/tools-linker tools) " ")
+                         "\nlibs=" (string-join (h/tools-libs tools) " ") "\njobs=" (str (h/compilers)) "\nmissing=" (h/missing tools)))
+                (print (at (h/run-file env vars 20 base (list "/bin/sh" "-c" "echo \"seen=$ALIEN_PARITY_MARK|$WINEARCH|$TMPDIR|$WINEPREFIX|$WINESERVER|$(wc -c)|$(ls -d \"$WINEPREFIX\")\"")) 1))
+                (list 1 0 0)))
+             ((equal mode "hold") (progn (h/run-file env vars 90 base (list (h/tools-runner tools) exe)) (list 1 0 0)))
+             ((equal mode "leave") (check-leave (list 0 0 0) env (if (equal exe "") nil (list (h/tools-runner tools) exe)) vars))
+             ((equal mode "compile") (progn (h/compile-all env "fix" (h/builds (list "slow" "slower") "-O1" t)) (list 1 0 0)))
+             ((equal mode "broken") (let ((bs (append (h/builds (list "bad") "-O1" t) (h/builds (list "bad") "-O2" nil)))) (h/check-compiled (list 0 0 0) env bs (h/compile-all env exe bs))))
+             ((equal mode "talk") (check-talk (list 0 0 0) env))
+             ((equal mode "lines") (check-lines (list 0 0 0) env tools))
+             ((equal mode "boom") (error "boom"))
+             ((equal mode "zero") (list 0 0 0))
+             (t (cond ((member mode (list "skip" "strict")) (list 1 0 1)) ((equal mode "fail") (list 1 1 0)) (t (list 1 0 0)))))))))))
+
+;; Run a command that starts `sleep` with an empty environment below the command `before`, adds its number to the file `list` in the site, and
+;; then does `then`; returns its exit code.
+(def- leave ((env h/Env) (list-file str) (before str) (then str)) -> i64 (!fs-ro !exec !try)
+  (at (h/run-file env nil 90 (cat (h/env-dir env) "/left") (list "/bin/sh" "-c" (cat before " env -i sleep 600 & echo $! >>\"$1\"; " then) "sh" list-file)) 0))
+
+;; Leave a process that ignores SIGTERM of a command that ends, one of a command whose `timeout` is killed, and a helper in a session of
+;; its own. All must still be there. Then run cmd, if any.
+(def- check-leave ((st (list i64)) (env h/Env) (cmd (list str)) (vars h/Vars)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((ended (leave env "bin/left" "trap '' TERM;" ":")) (killed (leave env "bin/left" "" "kill -s KILL $PPID")) (apart (leave env "bin/apart" "setsid" ":"))
+         (st1 (tally3-check st "two commands ended and one was killed" (and (fx= ended 0) (fx= killed 137) (fx= apart 0))))
+         (st2 (h/check-run st1 "each left a process" (h/run-file env vars 20 (cat (h/env-dir env) "/alive") (list "/bin/sh" "-c" "set -- $(cat bin/left bin/apart); [ $# -eq 3 ] && kill -0 $1 && kill -0 $2 && kill -0 $3")))))
+    (if (null cmd) st2 (h/check-run st2 "the program ends" (h/run-file env vars 90 (cat (h/env-dir env) "/hold") cmd)))))
+
+;; One build with this tag, linker options, arguments and exit code, and with a compiler flag.
+(def- special ((opt str) (win bool) (tag str) (linking (list str)) (args (list str)) (rc i64)) -> (list h/Build)
+  (h/with-more (h/builds (list "talk") opt win) (h/make-more tag (list "--fast") linking args rc)))
+
+;; Run bin/talk, which does what its argument says. `long` writes long texts to both outputs and gives 3, `warn` writes an error
+;; and gives 0, and `good` writes only its output. An error or a wrong exit code must hide the output. A number is the exit code:
+;; 124 and 137 must be refused also when they are expected, but not 125.
+(def- check-talk ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((out (lambda ((arg str) (rc i64)) -> str
+               (let ((b (car (special "-O1" nil arg nil (list arg "two words") rc)))) (sh/cp-file "bin/talk" (h/file-of env b ".exe")) (h/output env b nil nil)))))
+    (tally3-check
+      (tally3-check
+        (tally3-check (tally3-check (tally3-check st "a time limit is no expected failure" (and (equal (out "124" 124) "") (equal (out "137" 137) "") (s/ends-with (out "125" 125) "exit code 125\ncomplete\n"))) "good" (and (equal (out "good" 0) "good,two words,2\ncomplete\n") (equal (out "good" 3) "")))
+          "an unexpected error" (equal (out "warn" 0) ""))
+        "a failure" (and (equal (out "long" 0) "") (equal (out "long" 4) "")))
+      "an expected failure"
+      (let ((text (out "long" 3))) (and (s/starts-with text "first\nxxx") (s/ends-with text "xxxerrors:\nlast\n\nexit code 3\ncomplete\n"))))))
+
+;; Compile and link with stand-ins, and print their command lines with DIR for the scratch directory. The compiler writes
+;; objects that are no objects. The linker writes a program, which must be a new one each time, or no program with the option
+;; /junk.
+(def- check-lines ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((good (special "-O2" t "+good" (list "/debug") nil 0)) (junk (special "-O1" t "+junk" (list "/junk") nil 0)) (linux (h/builds (list "talk") "-O2" nil)) (bs (append good junk linux))
+         (show (lambda ((b h/Build) (suffix str)) -> nil (print (s/replace-all (sh/read-file-or (h/file-of env b suffix) "") (h/env-dir env) "DIR"))))
+         (st1 (h/check-compiled st env bs (h/compile-all env "fix" bs))) (st2 (h/link-all st1 env (append good junk) tools)))
+    (show (car good) ".cc.out")
+    (show (car junk) ".cc.out")
+    (show (car linux) ".cc.out")
+    (show (car good) ".ld.out")
+    (print "again")
+    (h/link-all st2 env good tools)))
+
+;; Variables of a copy: only the given ones, and a script cache of its own, because its TMPDIR must stay empty.
+(def- child-vars ((env h/Env) (vars h/Vars)) -> h/Vars
+  (append (map-nil (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WINEPREFIX" "WIN64_LINK" "LLD_LINK" "WIN64_IMPORT_LIBS" "WIN64_LIBS" "ALIEN_REQUIRE_WINE" "ALIEN_NO_SKIP"
+                     "CI" "ALIEN_MT_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH"))
+          (list (cons "ALIEN_SCRIPT_CACHE" (cat (h/env-dir env) "/cache"))) vars))
+
+;; Each name with nil, to unset it.
+(def- map-nil ((names (list str))) -> h/Vars (if (null names) nil (cons (cons (car names) nil) (map-nil (cdr names)))))
+
+;; Directory of the stand-ins, in which the copies run, so that relative paths count from there.
+(def- site ((env h/Env)) -> str (cat (h/env-dir env) "/site"))
+
+;; Command that starts a copy of this suite with the given arguments.
+(def- copy ((args (list str))) -> (list str) !fs-ro
+  (let ((root (or (sh/cwd) "")))
+    (append (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/tests/multi_target") (cat root "/" (this-file))) args)))
+
+;; Run a command, which starts a copy of this suite, in the site with a relative TMPDIR.
+(def- run-copy ((env h/Env) (vars h/Vars) (tmp str) (cmd (list str))) -> h/Run (!fs-ro !exec !try)
+  (h/run-file env (child-vars env vars) 60 (cat (h/env-dir env) "/copy")
+    (append (list "/bin/sh" "-c" "cd \"$1\" && export TMPDIR=\"$2\" && shift 2 && exec \"$@\"" "sh" (site env) tmp) cmd)))
+
+;; Check that such a command gives this exit code, prints these texts, and leaves its TMPDIR empty.
+(def- check-command ((st (list i64)) (env h/Env) (name str) (vars h/Vars) (cmd (list str)) (rc i64) (texts (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (run-copy env vars "./tmp" cmd)) (out (cat (at r 1) (at r 2))) (left (sys-readdir (cat (site env) "/tmp")))
+         (ok (and (fx= (at r 0) rc) (all-substr-p out texts) (fx= (len left) 0))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " left " (str left) " " out)))
+    (tally3-check st name ok)))
+
+;; check-command for a copy with these arguments.
+(def- check-copy ((st (list i64)) (env h/Env) (name str) (vars h/Vars) (args (list str)) (rc i64) (texts (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (check-command st env name vars (copy args) rc texts))
+
+;; Scripts and files that stand in for Windows tools, below the site. `wine` stays. `server` logs what it is asked and gives the
+;; two exit codes in its name for -k and -w. `link` and `lld-link` copy a small program and write their arguments, as `alien`
+;; does. `plain` has the commands of PATH without Wine and a linker. `linux` runs the Linux build beside the program. `solo` holds a runner without a server, and `slow` a `mktemp` that
+;; says that it runs and takes two seconds. `helper` leaves a process of its own behind.
+(def- make-site ((env h/Env)) -> i64 (!fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/tmp"))
+    (sh/mkdir-p (cat (site env) "/line\nfeed"))
+    (write-file (cat (h/env-dir env) "/tiny.exe") (importing "KERNEL32.dll"))
+    (at (sh/exec-cmd (list "/bin/sh" "-c"
+                       (cat "cd \"$1\" || exit 1; mkdir bin solo slow libs sdk empty part build fix plain\n"
+                            "IFS=:; for d in $PATH; do ln -s \"$d\"/* plain; done 2>/dev/null; unset IFS; rm -f plain/wine plain/wine64 plain/lld-link plain/x86_64-w64-mingw32-gcc\n"
+                            "for n in kernel32 ws2_32 bcrypt synchronization; do : >libs/lib$n.a; : >sdk/$n.lib; done; : >part/libkernel32.a; : >file\n"
+                            "for kw in 0-0 1-0 124-0 0-1 2-0 0-124; do printf '#!/bin/sh\\necho \"$1 $WINEPREFIX\" >>\"${0%%/*}/log\"\\n[ \"$1\" = -k ] && exit %s\\nexit %s\\n' ${kw%-*} ${kw#*-} >bin/server$kw; done\n"
+                            "cp bin/server0-0 bin/wineserver\n"
+                            "printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\necho started\\nexec sleep 600\\n' >bin/wine; cp bin/wine solo\n"
+                            "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\necho \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
+                            "printf '#!/bin/sh\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
+                            "printf '#!/bin/sh\\necho \"ld $*\"\\nfor a; do case $a in /out:*) out=${a#*:} ;; esac; done\\ncase $* in */junk*) echo junk >\"$out\" ;; *) cp \"${0%%/*}/../../tiny.exe\" \"$out\" ;; esac\\n' >bin/lld-link\n"
+                            "printf '#!/bin/sh\\nexe=${1%%-win.exe}-linux.exe; shift; exec \"$exe\" \"$@\"\\n' >bin/linux; printf '#!/bin/sh\\n\"${1%%-win.exe}-linux.exe\" | sed \"s/$/\\r/\"\\n' >bin/crlf\n"
+                            "printf '#!/bin/sh\\nsetsid /bin/sh -c \"sleep 600; :\" >/dev/null 2>&1 & echo $! >\"${0%%/*}/helper.pid\"\\n' >bin/helper\n"
+                            "printf '#!/bin/sh\\ncase $1 in\\n  long) echo first; head -c 9000 /dev/zero | tr \"\\\\0\" x; echo last >&2; exit 3 ;;\\n  1*) echo late; exit $1 ;;\\n  warn) echo careful >&2 ;;\\nesac\\necho \"$1,$2,$#\"\\necho complete\\n' >bin/talk\n"
+                            "printf '#!/bin/sh\\nPATH=${PATH#*:}\\ncase $* in *win64_child*) : >\"${0%%/*}/../bin/gap\"; sleep 2 ;; esac\\nexec mktemp \"$@\"\\n' >slow/mktemp\n"
+                            "chmod 700 bin/* solo/* slow/* build/alien")
+                       "sh" (site env)) "") 0)))
+
+;; Variables that select the stand-ins by relative paths, with this server.
+(def- stand-ins ((server str)) -> h/Vars
+  (list (cons "WIN64_RUN" "./bin/wine") (cons "WINESERVER" (cat "bin/" server)) (cons "WIN64_LINK" "./bin/link")))
+
+;; Check that a copy refuses each variable, which has this value and gives this message.
+(def- check-wrong ((st (list i64)) (env h/Env) (rows (list (tuple str str str)))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null rows) st
+    (let* ((r (car rows)) (line (cat (at r 0) " names " (at r 1) (at r 2))))
+      (check-wrong (check-copy st env (cat "error: " line) (list (cons (at r 0) (at r 1))) (list "--child" "pass") 1 (list "[FAIL] win64_child_parity: " line)) env (cdr rows)))))
+
+;; A runner without a server is enough for a given prefix, whose server the harness does not stop.
+(def- check-lone ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (check-copy st env "a given prefix needs no Wine server"
+    (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "WINEPREFIX" "./new")) (list "--child" "probe") 0
+    (list (cat "runner=" (site env) "/solo/wine\n") "missing=\n" "PASS=1 FAIL=0 SKIP=0")))
+
+;; Check the command lines of compilers and linker, and that a bad object, a bad program and an old program are seen.
+(def- check-line-texts ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (check-copy st env "compilers and linker get every option, and a bad object, a bad program and an old program are seen"
+    (list (cons "WIN64_RUN" "bin/wine") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "libs")) (list "--child" "lines") 1
+    (list "\ncc --lib-dir lib --lib-dir fix -O2 --fast --file fix/talk.aln --target win64 --out-obj DIR/talk+good-O2-win.obj\n"
+      "\ncc --lib-dir lib --lib-dir fix -O1 --fast --file fix/talk.aln --target win64 --out-obj DIR/talk+junk-O1-win.obj\n"
+      "\ncc --lib-dir lib --lib-dir fix -O2 --file fix/talk.aln --bin DIR/talk-O2-linux.exe\n"
+      (cat "\nld -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608 /debug /out:DIR/talk+good-O2-win.exe DIR/talk+good-O2-win.obj "
+           "libs/libkernel32.a libs/libws2_32.a libs/libbcrypt.a libs/libsynchronization.a\n")
+      "[FAIL] Win64 -O2 talk+good is an AMD64 COFF object" "[PASS] Win64 -O2 talk+good is an AMD64 program" "[FAIL] Win64 -O1 talk+junk is an AMD64 program"
+      "\nagain\n  [PASS] Win64 -O2 talk+good links\n  [FAIL] Win64 -O2 talk+good is an AMD64 program" "PASS=8 FAIL=4 SKIP=0")))
+
+;; Check that tools are found, that relative paths become absolute, and how variables and missing tools end a suite.
+(def- check-tools ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((here (site env)) (probe (list "--child" "probe")) (lacks (list "--child" "lacks"))
+         (st1 (check-copy st env "relative TMPDIR, WINEPREFIX and tools become absolute, and commands get neither the mark nor input"
+                (list (cons "WINE" "./bin/wine") (cons "WINESERVER" "./bin/server1-0") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "./libs") (cons "WINEPREFIX" "./new") (cons "ALIEN_MT_JOBS" "4"))
+                probe 0
+                (list (cat "runner=" here "/./bin/wine\n") (cat "server=" here "/./bin/server1-0\n") (cat "linker=" here "/bin/lld-link -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608\n") "libs=./libs/libkernel32.a "
+                  "jobs=1\n" "missing=\n" (cat "seen=|win64|" here "/tmp/alien-") (cat "|" here "/new|" here "/./bin/server1-0|0|" here "/new\n"))))
+         (st2 (check-copy st1 env "a private prefix is beside the scratch directory, and the server beside the runner is found"
+                (list (cons "ALIEN_WINE" "bin/wine") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "sdk") (cons "WINEPREFIX" "")) probe 0
+                (list (cat "server=" here "/bin/wineserver\n") "libs=sdk/kernel32.lib " "-wine||0|" "[PASS] the private Wine server stops")))
+         (st3 (check-wrong (check-lone (check-line-texts st2 env) env) env
+                (list (vec "WIN64_RUN" "./none" ", which is not a program") (vec "ALIEN_WINE" "./file" ", which is not a program") (vec "WINE" "no-such-wine" ", which is not a program")
+                  (vec "WINESERVER" "./none" ", which is not a program") (vec "WIN64_LINK" "./empty" ", which is not a program") (vec "LLD_LINK" "./none" ", which is not a program")
+                  (vec "WIN64_IMPORT_LIBS" "./none.a" ", which is not a file") (vec "WIN64_LIBS" "./none" ", which is not a directory")
+                  (vec "WIN64_LIBS" "./empty" ", which has no import library for kernel32, ws2_32, bcrypt, synchronization")
+                  (vec "WIN64_LIBS" "./part" ", which has no import library for ws2_32, bcrypt, synchronization") (vec "WINEPREFIX" "./file" ", which is not a directory"))))
+         (gone (run-copy env nil "./gone" (copy (list "--child" "pass"))))
+         (st4 (tally3-check st3 "error: TMPDIR names a missing directory" (and (fx= (at gone 0) 1) (s/contains (at gone 2) "TMPDIR names ./gone, which is not a directory"))))
+         (feed (run-copy env nil "./line\nfeed" (copy (list "--child" "pass")))) (st4 (tally3-check st4 "error: TMPDIR has a line feed" (and (fx= (at feed 0) 1) (s/contains (at feed 2) "TMPDIR names a path with a line feed"))))
+         (require (cons "ALIEN_REQUIRE_WINE" "1")) (st5 (check-copy st4 env "bad usage gives 2 also with ALIEN_REQUIRE_WINE" (list require) (list "--child" "usage") 2 (list "usage: win64_child_parity_test.aln [--no-skip]")))
+         (st6 (check-copy st5 env "bad usage of this suite gives 2 also with ALIEN_REQUIRE_WINE" (list require) (list "--bogus") 2 (list "usage: win64_parity_harness_self_test.aln [--no-skip]")))
+         (st7 (check-copy st6 env "ALIEN_REQUIRE_WINE makes missing Wine an error" (list require (cons "CI" "true")) lacks 0 (list "refuse=1 flag=t" "wine not found, and skips are not allowed here")))
+         (st8 (check-copy st7 env "ALIEN_NO_SKIP makes missing Wine an error" (list (cons "ALIEN_NO_SKIP" "1")) lacks 0 (list "refuse=1 flag=t"))))
+    (check-hosted (check-copy st8 env "hosted CI without Wine keeps its skip" (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true")) lacks 0 (list "refuse=-1 flag=t")) env)))
+
+;; In hosted CI, a suite whose body returns only its Linux checks must say that a Windows tool is missing, and count that once.
+(def- check-hosted ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((vars (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true") (cons "PATH" (cat (site env) "/plain")))) (line "[SKIP] linking and running Windows programs: ")
+         (st1 (check-copy st env "Linux checks alone are a skip without a linker" (cons (cons "WIN64_RUN" "bin/wine") vars) (list "--child" "pass") 0 (list (cat line "WIN64_LINK or lld-link not found") "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS")))
+         (st2 (check-copy st1 env "Linux checks alone are a skip without Wine" (cons (cons "WIN64_LINK" "bin/link") vars) (list "--child" "pass") 0 (list (cat line "wine not found") "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS"))))
+    (check-copy st2 env "a missing tool is named beside another skip, which is not counted twice" vars (list "--child" "skip") 0
+      (list "[NOTE] no Windows program ran: WIN64_LINK or lld-link not found" "PASS=1 FAIL=0 SKIP=1" "PASSED-WITH-SKIPS"))))
+
+;; ---- Commands ----
+
+;; Check run-file and the time limits. A background child would hold a pipe open, but holds a file here. A command and its child that
+;; both ignore SIGTERM must be gone when the time is over.
+(def- check-commands ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((base (cat (h/env-dir env) "/cmd")) (sh1 (lambda ((secs i64) (script str)) -> h/Run (h/run-file env nil secs base (list "/bin/sh" "-c" script "sh" base))))
+         (r1 (sh1 20 "test -c /dev/stdin && printf out; printf err >&2; exit 7")) (t0 (sys-wall-seconds)) (r2 (sh1 20 "sleep 9 & echo done")) (t1 (sys-wall-seconds))
+         (r3 (sh1 1 "trap '' TERM; sleep 60 & echo $! >\"$1.pid\"; wait; sleep 60")) (t2 (sys-wall-seconds)) (gone (sh1 20 "! kill -0 $(cat \"$1.pid\")"))
+         (late (h/make-env "" (h/env-dir env) "" nil t2)) (r4 (h/run-file late nil 20 base (list "/bin/sh" "-c" "echo ran")))
+         (st1 (tally3-check st "a command gives its exit code, output and errors, and reads from no pipe" (equal r1 (vec 7 "out" "err"))))
+         (st2 (tally3-check st1 "a background child does not hold a command open" (and (equal r2 (vec 0 "done\n" "")) (fx< (fx- t1 t0) 7))))
+         (st3 (tally3-check st2 "a command that ignores SIGTERM is killed with its child when the time is over" (and (fx= (at r3 0) 137) (fx< (fx- t2 t1) 5) (fx= (at gone 0) 0)))))
+    (tally3-check st3 "no command starts after the budget" (equal r4 (vec 124 "" "no time left\n")))))
+
+;; ---- Supervisor ----
+
+;; True when a prefix is removed exactly when `-w` of its server gives 0, for a server that gives k for -k and w for -w (kw is
+;; "k-w"). With an empty caller, as without /proc, there is no supervisor, and that must not cost the time to wait for one.
+(def- stops? ((env h/Env) (caller str) (kw str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server" kw)) (base (cat (h/env-dir env) "/stop" kw))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server))) (prefix (cat dir "-wine")) (log (cat (site env) "/bin/log")) (t0 (sys-wall-seconds)))
+    (sh/rm-rf log)
+    (if (equal caller "") (sh/mkdir-p prefix) nil)
+    (let* ((there (sh/dir-p prefix)) (why (h/stop-wine (h/make-env caller dir prefix t 0) server)))
+      (and there (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n")) (fx< (fx- (sys-wall-seconds) t0) 20)
+           (if (s/ends-with kw "-0") (and (equal why "") (not (sh/dir-p prefix)))
+             (and (equal why (cat "kept Wine prefix " prefix ": wineserver -w rc=" (if (equal kw "0-1") "1" "124"))) (sh/dir-p prefix)))))))
+
+;; Shell program with the arguments: supervisor program and a new directory. It gives the supervisor a stand-in for the suite, a
+;; server that fails, and an error output that nobody reads.
+;; - Its parent is killed: the supervisor must end the stand-in, remove its scratch directory, keep the prefix and name it on descriptor 3.
+;;   It must spare a process group that the list of groups names with another start time or another session, and end a process that has
+;;   the mark but is not in the list, as a command that is just starting.
+;; - The process that it gets as the parent lives but is not the parent, as when the number of a dead one was used again: the
+;;   supervisor must end the stand-in and make no directory.
+;; - The start time is another, as when the number of the suite was used again: it must not touch the process, and make no directory.
+(def- orphan-script () -> str
+  (cat "begin() { mkdir -- \"$1\" || exit 1; /bin/sh -c 'sleep 600 & echo $! >\"$1\"; wait' sh \"$1/pid\" & parent=$!\n"
+       "  until [ -s \"$1/pid\" ]; do sleep 0.1; done; pid=$(cat \"$1/pid\"); born=$(sed 's/.*) //' /proc/$pid/stat | cut -d ' ' -f 20); }\n"
+       "guard() { /bin/sh -c \"$1\" sh $pid \"$3\" \"$4\" \"$2/x.XXXXXX\" own false 2>&1 >\"$2/line\" 3>\"$2/log\" | :; }\n"
+       "nothing() { [ \"$(cat \"$1/line\")\" = '' ] && ! ls -d \"$1\"/x.* 2>/dev/null; }\n"
+       "begin \"$2\"; guard \"$1\" \"$2\" $born $parent & job=$!; until [ -s \"$2/line\" ]; do sleep 0.1; done; dir=$(cat \"$2/line\"); [ -d \"$dir\" ] && [ -d \"$dir-wine\" ] || exit 2\n"
+       "timeout 60 sleep 60 & by=$!; until kill -s 0 -- \"-$by\" 2>/dev/null; do sleep 0.1; done; set -- \"$1\" \"$2\" $(sed 's/.*) //' /proc/$by/stat | cut -d ' ' -f 4,20)\n"
+       "printf '%s\\n' \"$by $(($4-1)) $3\" \"$by $4 $(($3+1))\" >\"$dir/pgids.txt\"; ALIEN_PARITY_MARK=${pid}x$born sleep 50 & early=$!\n"
+       "kill -KILL $parent; wait $job; [ ! -e \"$dir\" ] && [ -d \"$dir-wine\" ] && ! kill -0 $pid 2>/dev/null && grep -F \"kept Wine prefix $dir-wine:\" \"$2/log\" || exit 3\n"
+       "kill -s 0 -- \"-$by\" && kill $by || exit 6; wait $early; [ $? -eq 137 ] || exit 7\n"
+       "begin \"$2-other\"; guard \"$1\" \"$2-other\" $born $$; ! kill -0 $pid 2>/dev/null && nothing \"$2-other\" || exit 4\n"
+       "begin \"$2-reused\"; guard \"$1\" \"$2-reused\" $((born-1)) $parent; kill -0 $pid && nothing \"$2-reused\" || exit 5\nkill $pid\n"))
+
+;; Shell program with the arguments: site and TMPDIR of a copy that has ended. Its supervisor must end, but not the process that
+;; bin/helper left in a session of its own. The pattern does not match the `grep` that has it as an argument.
+(def- helper-script () -> str
+  (cat "n=0; while grep -lsz \"$1/$2/[a]lien-\" /proc/[0-9]*/cmdline; do [ $n -lt 50 ] || exit 2; sleep 0.2; n=$((n+1)); done\n"
+       "p=$(cat \"$1/bin/helper.pid\"); kill -0 \"$p\" && kill -s KILL -- \"-$p\"\n"))
+
+;; Shell program with the arguments: site, name of a new directory in it for TMPDIR, signal, when to send it, whether the prefix
+;; stays, and the command of the copy. It starts the copy, sends the signal to it, or to its process group for `group-<signal>`,
+;; and checks that no process, no supervisor and no file is left, long before the 90 seconds that a command of the copy has.
+;; Commands are known by their mark, and what they started by its TMPDIR, or by its number in bin/left when it has no environment. The
+;; process in bin/apart has a session of its own and must survive. `gap` is when the supervisor makes the scratch
+;; directory, which slow/mktemp delays. The runner must not start after that. `early` is as soon as there is a scratch
+;; directory. Otherwise the signal comes when a command runs, which has printed `started`. For the signal `none` the copy ends by
+;; itself. For `supervisor` that is killed instead of the copy, which must then fail by itself within 30 seconds, less than the
+;; time for which it would wait for an answer, and must have stopped its Wine server.
+(def- cancel-script () -> str
+  (cat "cd \"$1\" && mkdir -- \"$2\" || exit 1; tmp=$(pwd -P)/$2 sig=${3#group-} to=${3%\"${3#group-}\"} when=$4 keep=$5; export TMPDIR=\"./$2\"; shift 5; rm -f bin/started bin/gap bin/left bin/apart\n"
+       "marked() { for q in $(grep -lszF \"TMPDIR=$tmp/\" /proc/[0-9]*/environ); do grep -lszE '^ALIEN_PARITY_MARK=[0-9]+x[0-9]+$' \"$q\"; done; }\n"
+       "live() { [ ! -e \"$1\" ] || while read -r q; do grep -lsE '[)] [^ZXx] [^)]*$' \"/proc/$q/stat\"; done <\"$1\"; }\nfiles() { ls -A \"$tmp\"; }\n"
+       "left() { live bin/left; grep -lszF \"TMPDIR=$tmp/\" /proc/[0-9]*/environ; grep -lsz \"$tmp/[a]lien-\" /proc/[0-9]*/cmdline; files | { [ $keep = no ] && cat || grep -v -- '-wine$'; }; }\n"
+       "ready() { case $when in gap) [ -e bin/gap ] ;; early) [ -n \"$(files)\" ] ;; *) grep -qs started \"$tmp\"/*/*.out ;; esac >/dev/null 2>&1; }\n"
+       "\"$@\" & p=$!\nuntil [ $sig = none ] || ready; do kill -0 $p 2>/dev/null || { echo 'ended too early'; exit 1; }; sleep 0.01; done\n"
+       "[ $when != running ] || [ $sig = none ] || [ -n \"$(marked)\" ] || { echo 'no marked process'; kill $p; exit 1; }\n[ $when != gap ] || [ -z \"$(files)\" ] || { echo 'the directory is there already'; kill $p; exit 1; }\n"
+       "case $sig in TERM) want=143 ;; INT) want=130 ;; KILL) want=137 ;; none) want=0 ;; *) want=1 ;; esac; t=$(date +%s)\n"
+       "case $sig in none) ;; supervisor) read -r q s <\"$(echo \"$tmp\"/*/supervisor)\"; kill -s KILL \"$q\" ;; *) kill -s $sig -- \"${to:+-}$p\" ;; esac; wait $p; rc=$?; [ $rc -eq $want ] || { echo \"rc=$rc after $sig\"; exit 1; }\n"
+       "[ $sig != supervisor ] || { s=$(($(date +%s) - t)); [ $s -lt 30 ] || { echo \"it took $s seconds\"; exit 1; }; }\n"
+       "n=0; while [ -n \"$(left)\" ]; do [ $n -lt 100 ] || { echo \"left: $(left)\"; exit 1; }; sleep 0.2; n=$((n+1)); done\n"
+       "[ ! -e bin/left ] || { [ $(($(wc -l <bin/left))) -eq 2 ] && [ -n \"$(live bin/apart)\" ] && kill -s KILL $(cat bin/apart); } || { echo 'the helper in a session of its own is gone'; exit 1; }\n"
+       "[ $keep = no ] || [ -d \"$(echo \"$tmp\"/*-wine)\" ] || { echo 'the prefix is gone'; exit 1; }\n"
+       "[ $when != gap ] || [ ! -e bin/started ] || { echo 'the runner started after the signal'; exit 1; }\n"))
+
+;; Check cancel-script for a copy with this name, signal, moment, server and mode, below the command `before`.
+(def- check-cancel ((st (list i64)) (env h/Env) (name str) (sig str) (when str) (vars h/Vars) (before (list str)) (args (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((keep (s/contains name "keeps")) (tmp (s/replace-all name " " "-")) (base (cat (h/env-dir env) "/" tmp))
+         (r (h/run-file env (child-vars env vars) 120 base (append (list "/bin/sh" "-c" (cancel-script) "sh" (site env) tmp sig when (if keep "yes" "no")) before (copy (cons "--child" args)))))
+         (st1 (h/check-run st (cat "cancelled: " name) r)))
+    (if keep (tally3-check st1 (cat "named: " name) (s/contains (cat (at r 1) (at r 2)) (cat "kept Wine prefix " (site env) "/" tmp "/alien-"))) st1)))
+
+;; Check how a suite ends, by the counts of its body.
+(def- check-ends ((st (list i64)) (env h/Env) (vars h/Vars)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((stopped "[PASS] the private Wine server stops")
+         (st1 (check-copy st env "a suite that raises an error fails and its Wine stops" vars (list "--child" "boom") 1 (list "[FAIL] the suite stopped with an error: boom" stopped "FAILED")))
+         (st2 (check-copy st1 env "a suite that checks nothing fails, although its Wine stops" vars (list "--child" "zero") 1 (list "[FAIL] the suite checks something" stopped "PASS=1 FAIL=1 SKIP=0" "FAILED")))
+         (st3 (check-copy st2 env "a suite that checks nothing fails without Wine too" nil (list "--child" "zero") 1 (list "[FAIL] the suite checks something" "FAILED")))
+         (st4 (check-copy st3 env "a suite with a skip passes and says so" nil (list "--child" "skip") 0 (list "PASSED-WITH-SKIPS")))
+         (st5 (check-copy st4 env "a skip in the suite fails with --no-skip" vars (list "--child" "strict") 1 (list "PASS=2 FAIL=0 SKIP=1" "skips are not allowed here" "FAILED")))
+         (st6 (check-copy st5 env "a skip in the suite fails with ALIEN_REQUIRE_WINE" (cons (cons "ALIEN_REQUIRE_WINE" "1") vars) (list "--child" "skip") 1 (list "skips are not allowed here" "FAILED"))))
+    (check-copy st6 env "a suite with a failure fails" nil (list "--child" "fail") 1 (list "PASS=1 FAIL=1 SKIP=" "FAILED"))))
+
+;; Check that a suite refuses to start when alien-run is gone, but not when a script has started it as a compiled program. This
+;; program is such a suite: `env` hides the variable from its parent in the first case.
+(def- check-parents ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((cmd (list (str (sys-readlink "/proc/self/exe")) "--child" "pass")) (script "/gone/wrapper.aln"))
+    (check-command (check-command st env "a suite whose alien-run is gone does not start" nil (append (list "env" (cat "ALIEN_SCRIPT_PATH=" script)) cmd) 1 (list "alien-run ended before the suite started"))
+      env "a compiled suite that a script starts runs" (list (cons "ALIEN_SCRIPT_PATH" script)) cmd 0 (list "PASS="))))
+
+;; Check that a signal ends a copy and everything that it started, and that Wine is stopped as it should.
+(def- check-supervisor ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((me (h/env-caller env)) (dir (h/env-dir env)) (hold (list "hold" "x.exe")) (now (list "env" "--default-signal=INT")) (group (append now (list "timeout" "90"))) (vars (stand-ins "server0-0")) (slow (cons (cons "PATH" (cat (site env) "/slow:" (sh/getenv-or "PATH" "/usr/bin:/bin"))) vars))
+         (all (lambda ((caller str)) -> bool (and (stops? env caller "0-0") (stops? env caller "1-0") (stops? env caller "124-0") (stops? env caller "2-0") (stops? env caller "0-1") (stops? env caller "0-124"))))
+         (st1 (tally3-check st "without /proc, a prefix is removed exactly when `wineserver -w` succeeds" (all ""))) (st4 (check-ends st1 env vars)))
+    (if (equal me "") (tally3-skip-reason st4 "the supervisor" "/proc not found")
+      (let* ((st5 (check-parents (tally3-check st4 "the supervisor removes a prefix exactly when `wineserver -w` succeeds" (all me)) env))
+             (st6 (h/check-run st5 "the supervisor ends a suite that lost its parent, names the prefix that it keeps, and spares a later process"
+                    (h/run-file env nil 60 (cat dir "/orphan-run") (list "/bin/sh" "-c" (orphan-script) "sh" (h/supervisor-script) (cat dir "/orphan")))))
+             (st7 (h/check-run (check-copy st6 env "a runner may leave a helper behind" (cons (cons "WIN64_RUN" "bin/helper") (cdr vars)) (cons "--child" hold) 0 (list "PASS=2"))
+                    "a helper in a session of its own survives the suite" (h/run-file env nil 30 (cat dir "/helper-run") (list "/bin/sh" "-c" (helper-script) "sh" (site env) "tmp"))))
+             (st8 (check-cancel st7 env "SIGTERM for alien-run" "TERM" "running" vars nil hold)) (st9 (check-cancel st8 env "SIGINT for alien-run" "INT" "running" vars now hold))
+             (st10 (check-cancel st9 env "SIGKILL for alien-run" "KILL" "running" vars nil hold)) (st11 (check-cancel st10 env "SIGTERM through timeout" "TERM" "running" vars (list "timeout" "-k" "5" "90") hold))
+             (st12 (check-cancel st11 env "SIGTERM before there is a scratch directory" "TERM" "gap" slow nil hold)) (st13 (check-cancel st12 env "SIGINT for the group before there is a scratch directory" "group-INT" "gap" slow group hold))
+             (st14 (check-cancel st13 env "SIGINT for the group as soon as there is a scratch directory" "group-INT" "early" vars group hold)) (st15 (check-cancel st14 env "SIGTERM while compiling" "TERM" "running" vars nil (list "compile"))))
+        (check-left (check-cancel st15 env "SIGTERM keeps the prefix of a server that stays" "TERM" "running" (stand-ins "server0-1") nil hold) env)))))
+
+;; Check that processes which commands left in their groups end with the suite, and that a suite whose supervisor is killed fails
+;; soon and does all of its work.
+(def- check-left ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((vars (stand-ins "server0-0")) (log (cat (site env) "/bin/log")) (leave (list "leave" "x.exe"))
+         (st1 (check-cancel st env "nothing, and processes that commands left end with the suite" "none" "running" vars nil (list "leave")))
+         (st2 (check-cancel st1 env "SIGTERM after commands left processes" "TERM" "running" vars nil leave)) (st3 (check-cancel st2 env "SIGKILL after commands left processes" "KILL" "running" vars nil leave))
+         (gone (sh/rm-rf log)) (st4 (check-cancel st3 env "the supervisor after commands left processes" "supervisor" "running" vars nil leave))
+         (st5 (tally3-check st4 "a suite without its supervisor stops its Wine server itself" (and gone (s/contains (sh/read-file-or log "") "-w ") (s/contains (sh/read-file-or log "") "-k ")))))
+    (check-cancel (check-cancel st5 env "the supervisor while compiling" "supervisor" "running" vars nil (list "compile"))
+      env "the supervisor keeps the prefix of a server that stays" "supervisor" "running" (stand-ins "server0-1") nil (list "hold" "x.exe"))))
+
+;; ---- Real programs ----
+
+;; Check that a failed compiler or program shows what it wrote. The compiler names the error and its place, once for each target.
+(def- check-messages ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((fix (cat (h/env-dir env) "/wrong")) (error-text "LispError: Unbound variable: no-such-function\n"))
+    (sh/mkdir-p fix)
+    (write-file (cat fix "/bad.aln") "(def xa-cli-main () -> i64 !io (progn (print \"x\") (no-such-function 7)))\n")
+    (let* ((r (h/run-file env (child-vars env nil) 60 (cat (h/env-dir env) "/copy") (copy (list "--child" "broken" fix)))) (out (at r 1))
+           (ok (and (fx= (at r 0) 1) (fx= (count-substr out error-text) 2) (fx= (count-substr out (cat "--> " fix "/bad.aln:1:")) 2)
+                    (all-substr-p out (list "[FAIL] Win64 -O1 bad compiles" "[FAIL] Linux -O2 bad compiles")))))
+      (if ok nil (print (cat "    rc=" (str (at r 0)) " " out (at r 2))))
+      (check-copy (tally3-check st "a failed compiler shows its error for both targets" ok) env "an error or a wrong exit code hides an output, and a failed program shows how its output and errors begin and end" nil (list "--child" "talk") 0
+        (list "    rc=3 first\nxxx" "xxx\n    ...\nxxx" "xxxlast\n" "    rc=0 warn,two words,2\ncomplete\ncareful\n")))))
+
+;; Builds of a small program, and of one that prints its arguments and must fail.
+(def- both ((opt str) (win bool)) -> (list h/Build)
+  (append (h/builds (list "tiny") opt win) (h/with-more (h/builds (list "wrong") opt win) (h/make-more "+args" nil nil (list "one" "two words") 3))))
+
+;; Remove the programs of these builds.
+(def- remove-programs ((env h/Env) (bs (list h/Build))) -> bool (!fs-ro !exec)
+  (or (null bs) (and (sh/rm-rf (h/file-of env (car bs) ".exe")) (remove-programs env (cdr bs)))))
+
+;; Compile small programs for both targets and one that waits, run them through stand-ins, then with real tools if there are any.
+(def- check-programs ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((fix (cat (h/env-dir env) "/fix")) (l1 (both "-O1" nil)) (l2 (both "-O2" nil)) (wins (append (both "-O1" t) (both "-O2" t)))
+         (held (h/builds (list "hold") "-O1" t)) (all (append l1 l2 wins held)) (bin (cat (site env) "/bin/")))
+    (sh/mkdir-p fix)
+    (write-file (cat fix "/tiny.aln") (cat ";; Sum of the squares below n.\n(def sum ((n i64) (acc i64)) -> i64 (if (fx= n 0) acc (sum (fx- n 1) (fx+ acc (fx* n n)))))\n"
+                                           "(def xa-cli-main () -> i64 !io (progn (print (cat \"sum = \" (str (sum 1000 0)))) (print \"" (s/repeat "text " 12) "\") (print \"complete\") 0))\n"))
+    (write-file (cat fix "/wrong.aln") "(def xa-cli-main () -> i64 !io (progn (print (string-join (cdr (sys-argv)) \"|\")) (print-err \"wrong input\") 3))\n")
+    (write-file (cat fix "/hold.aln") "(def xa-cli-main () -> i64 (!io !actors) (progn (write-stdout \"started\\n\") (recv-match ((:after 80000) 0))))\n")
+    (let* ((st1 (h/check-compiled st env all (h/compile-all env fix all))) (obj (sh/read-file-or (h/file-of env (car wins) ".obj") ""))
+           (st2 (tally3-check st1 "the object check sees damage in a compiled object" (and (not (equal obj "")) (coff-check-ok obj))))
+           (differ (not (equal obj (sh/read-file-or (h/file-of env (nth 2 wins) ".obj") ""))))
+           (ref (h/references (tally3-check st2 "-O1 and -O2 give different objects" differ) env l1 (map))) (want (get-or (cdr ref) "tiny" ""))
+           (failed (equal (get-or (cdr ref) "wrong+args" "") "one|two words\nerrors:\nwrong input\n\nexit code 3\ncomplete\n"))
+           (st3 (tally3-check (car ref) "a changed copy of a real output is not equal" (and (h/tampered-ok want) (s/starts-with want "sum = 333833500\n"))))
+           (st4 (h/check-outputs (tally3-check st3 "arguments, errors and exit code of a program that must fail are compared" failed) env l2 nil nil (cdr ref)))
+           (st5 (h/link-all st4 env wins (h/make-tools "" "" (list (cat bin "link")) nil "" ""))) (st6 (h/check-outputs st5 env wins nil (list (cat bin "linux")) (cdr ref)))
+           (crlf (h/output env (car wins) nil (list (cat bin "crlf")))) (st7 (tally3-check st6 "a runner that writes CRLF line ends is seen" (fx= (h/first-diff want crlf 0) 15)))
+           (lacks (h/missing tools)))
+      (if (not (equal lacks "")) (tally3-skip st7 "linking, running and cancelling real Windows programs" lacks)
+        (progn
+          (print "  Now with the real linker and Wine:")
+          (remove-programs env wins)
+          (let* ((st8 (h/link-all st7 env (append wins held) tools)) (st9 (h/check-outputs st8 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref))))
+            (cond ((equal (h/env-caller env) "") st9)
+              ((equal (h/tools-server tools) "") (tally3-skip st9 "cancelling while Wine runs" "wineserver"))
+              (t (let ((vars (list (cons "WIN64_RUN" (h/tools-runner tools)) (cons "WINESERVER" (h/tools-server tools)) (cons "WIN64_LINK" (cat bin "link")))) (args (list "leave" (h/file-of env (car held) ".exe"))))
+                (check-cancel (check-cancel st9 env "SIGTERM while Wine runs" "TERM" "running" vars nil args) env "the supervisor while Wine runs" "supervisor" "running" vars nil args))))))))))
+
+;; ---- Suite ----
+
+;; All checks, the quick ones first.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st0 (tally3-check (list 0 0 0) "the comparison sees a changed byte, a line end and a cut" (comparator-ok)))
+         (st1 (tally3-check st0 "the negative control needs a complete output" (tamper-check-ok)))
+         (st2 (tally3-check st1 "the object check sees another machine, cuts, and bad symbols and relocations" (coff-check-ok (tiny-coff "Sleep"))))
+         (st2 (tally3-check st2 "the object check sees each fault of a section by itself" (section-check-ok)))
+         (st3 (tally3-check st2 "the object check allows only Windows functions to be undefined" (undefined-check-ok)))
+         (st4 (tally3-check st3 "the program check sees a cut, a C runtime, and bad sizes, alignments and entry points" (exe-check-ok)))
+         (st4 (tally3-check st4 "the program check sees each fault of the headers and sections by itself" (image-check-ok)))
+         (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
+         (st6 (tally3-check st5 "more suites beside each other mean fewer compilers in each" (jobs-ok (jobs-rows))))
+         (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
+    (check-programs (check-supervisor (check-tools (check-messages (check-commands st7 env) env) env) env) env tools)))
+
+;; Exit code as for every suite of the harness, or that of a copy.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx>= (len args) 2) (equal (car args) "--child")) (child (nth 1 args) (if (null (cdr (cdr args))) "" (nth 2 args)))
+      (h/suite-main (suite-name) args 520 suite))))
