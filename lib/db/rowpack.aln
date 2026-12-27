@@ -559,6 +559,10 @@
   ;; Transparent alias so defrowpack-generated schema validators compile without extra imports at the call site.
   (type RowPackTableSchema dbt/TableSchema)
 
+  ;; True when schema column type ct matches defrowpack expected type wt ('str and 'text both denote DbText).
+  (def- rp-col-type-eq ((ct sym) (wt sym)) -> bool
+    (or (eq ct wt) (and (or (eq ct 'str) (eq ct 'text)) (or (eq wt 'str) (eq wt 'text)))))
+
   ;; Verify that schema columns match expected positional (name . type) specs in order, failing closed on swaps/mismatches.
   (def- rp-validate-cols-loop ((cols (list dbt/ColDef)) (want (list (pair str sym))) (idx i64)) -> (res/Result bool str)
     (cond
@@ -571,7 +575,7 @@
          (cond
            ((not (equal cn wn))
             (res/Err (cat "rowpack: schema column " (str idx) " name mismatch (schema=" cn ", defrowpack=" wn ")")))
-           ((not (eq ct wt))
+           ((not (rp-col-type-eq ct wt))
             (res/Err (cat "rowpack: schema column " (str idx) " type mismatch (schema=" (str ct) ", defrowpack=" (str wt) ")")))
            (t (rp-validate-cols-loop (cdr cols) (cdr want) (fx+ idx 1))))))))
 

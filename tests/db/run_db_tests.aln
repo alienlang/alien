@@ -10,6 +10,7 @@
 (import fixtures.chaos_disk :as cd)
 (import db.sql_render :as sr)
 (import db.dsl :as dsl)
+(import db.rowpack :as rp)
 (import db.storage :as stor)
 (import acr_crdt :as crdt)
 
@@ -26,6 +27,7 @@
 
 (dsl/defquery-pk q-get-account Account "id")
 (dsl/defquery-sum-ge q-sum-rich Account "balance")
+(rp/defrowpack Account (id i64 :expose) (owner str :expose) (balance i64 :expose) (tier i64 :expose))
 
 ;; Test helper asserting cond is true or printing label and returning nil.
 (def- chk ((name str) (cond-ok bool)) -> bool !io
@@ -1500,6 +1502,25 @@
          (chk "colseg-r4-8-mutants-and-n129-tail" ok-r4-muts)
          (chk "colseg-r3-early-ovf-o1-1m" ok-eo))))
 
+;; Verify defrowpack validate-<Name>-schema accepts the 'str schema of dsl/deftable and a hand-built 'text schema,
+;; while still rejecting mismatched column types.
+(def- test-rowpack-schema-str-compat () -> bool !io
+  (let* ((sc-text (dbt/make-tableschema 1 "Account" 1 "id"
+                    (list (dbt/make-coldef "id" 'i64 nil "")
+                          (dbt/make-coldef "owner" 'text nil "")
+                          (dbt/make-coldef "balance" 'i64 nil "")
+                          (dbt/make-coldef "tier" 'i64 nil ""))
+                    nil 'raft))
+         (sc-bad (dbt/make-tableschema 1 "Account" 1 "id"
+                   (list (dbt/make-coldef "id" 'i64 nil "")
+                         (dbt/make-coldef "owner" 'i64 nil "")
+                         (dbt/make-coldef "balance" 'i64 nil "")
+                         (dbt/make-coldef "tier" 'i64 nil ""))
+                   nil 'raft)))
+    (and (chk "rowpack-validate-schema-accepts-deftable-str" (res/ok-p (validate-account-schema (account-schema))))
+         (chk "rowpack-validate-schema-accepts-text" (res/ok-p (validate-account-schema sc-text)))
+         (chk "rowpack-validate-schema-rejects-type-mismatch" (res/err-p (validate-account-schema sc-bad))))))
+
 ;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing the summary; returns 0 on pass and fails closed (nonzero
 ;; exit via tk/finish!) otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1521,6 +1542,7 @@
          (t15 (test-colseg-simd-fast-paths))
          (t15b (test-colseg-edge-and-mutants))
          (t15c (test-colseg-r3-mutants-and-guards))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c)))
+         (t16 (test-rowpack-schema-str-compat))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c t16)))
     (tk/finish! all "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED" "AlienDB M0+Tier2+mmap+uring suite had failures"))
 )
