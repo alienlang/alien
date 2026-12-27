@@ -68,6 +68,10 @@
   (defmacro fin? (x)
     `(f64< (f64- ,x ,x) 1.0))
 
+  ;; Checks two lanes with one branch. Subtracting each lane from itself avoids overflow.
+  (defmacro fin2? (a b)
+    `(f64< (f64+ (f64- ,a ,a) (f64- ,b ,b)) 1.0))
+
   ;; Body-only inline product respecting zero-seed inactivity.
   (defmacro prod-i (c s)
     `(let ((pi-s ,s)) (if (f64= pi-s 0.0) 0.0 (f64* ,c pi-s))))
@@ -594,7 +598,7 @@
     (let ((a (dual-val x)) (d (dual-dot x)))
       (if (and (f64< (f64* a a) 490000.0) (fin? d))
         (let ((v (math/exp a)))
-          (if (f64= d 0.0) (make-dual v 0.0) (make-dual v (f64* v d))))
+          (make-dual v (prod-i v d)))
         (dual-exp-slow a d))))
   ;; Rejects nonpositive inputs before evaluating the logarithm, using direct d/v so subnormals never overflow.
   (def dual-log ((x Dual)) -> Dual
@@ -904,26 +908,24 @@
     (if (fx= i n) out
       (dual-seed-basis x basis (fx+ i 1) n (put out i (make-dual (f64-vec-ref x i) (if (fx= i basis) 1.0 0.0))))))
 
-  ;; Seeds a dense directional derivative input vector.
-  (def- dual-seed-dir ((x f64-vec) (dir f64-vec) (i i64) (n i64) (out (!vec Dual))) -> (vec Dual)
+  ;; Copies dense primal and tangent seeds into duals, returning nil on a nonfinite lane.
+  (def- dual-seed-dir ((x f64-vec) (dir f64-vec) (i i64) (n i64) (out (!vec Dual))) -> (? (vec Dual))
     (if (fx= i n) out
-      (dual-seed-dir x dir (fx+ i 1) n (put out i (make-dual (f64-vec-ref x i) (f64-vec-ref dir i))))))
+      (let ((v (f64-vec-ref x i)) (d (f64-vec-ref dir i)))
+        (if (fin2? v d)
+          (dual-seed-dir x dir (fx+ i 1) n (put out i (make-dual v d)))
+          nil))))
 
   ;; Allocates exactly one checked basis-seeded input vector.
   (def- dual-input-basis ((x f64-vec) (basis i64)) -> (vec Dual)
     (let ((n (f64-vec-len x)))
       (dual-seed-basis x basis 0 n (vec-make n (make-dual 0.0 0.0)))))
 
-  ;; Allocates exactly one checked direction-seeded input vector.
-  (def- dual-input-dir ((x f64-vec) (dir f64-vec)) -> (vec Dual)
-    (let ((n (f64-vec-len x)))
-      (dual-seed-dir x dir 0 n (vec-make n (make-dual 0.0 0.0)))))
-
   ;; Fuses finiteness checking and primal extraction into one pass over callback outputs.
   (def- unpack-val-checked ((y (vec Dual)) (i i64) (m i64) (out !f64-vec)) -> (res/Result f64-vec str)
     (if (fx= i m) (res/Ok out)
       (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
-        (if (and (fin? v) (fin? t0))
+        (if (fin2? v t0)
           (unpack-val-checked y (fx+ i 1) m (f64-vec-set out i v))
           (res/Err "autodiff: invalid callback output")))))
 
@@ -931,19 +933,24 @@
   (def- unpack-jvp-checked ((y (vec Dual)) (i i64) (m i64) (vals !f64-vec) (tang !f64-vec)) -> (res/Result AdJvp str)
     (if (fx= i m) (res/Ok (make-adjvp vals tang))
       (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
-        (if (and (fin? v) (fin? t0))
+        (if (fin2? v t0)
           (unpack-jvp-checked y (fx+ i 1) m (f64-vec-set vals i v) (f64-vec-set tang i t0))
           (res/Err "autodiff: invalid callback output")))))
 
-  ;; One callback computes both the primal vector and its directional derivative.
+  ;; One callback computes the primal and directional derivative.
+  ;; Preflight large seeds to keep allocation bounded on invalid input.
   (def ad-jvp ((f DualVecFn) (x f64-vec) (direction f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result AdJvp str)
-    (if (not (and (r/ad-shape? limits (len x) m) (fx= (len x) (len direction))
-                  (r/ad-finite-vec? x) (r/ad-finite-vec? direction)))
-      (res/Err "autodiff: invalid JVP dimensions, limits, or seeds")
-      (let ((y (f (dual-input-dir x direction))))
-        (if (fx= (len y) m)
-          (unpack-jvp-checked y 0 m (f64-vec-make m 0.0) (f64-vec-make m 0.0))
-          (res/Err "autodiff: invalid callback output")))))
+    (let* ((n (f64-vec-len x))
+           (seed (if (and (fx= n (f64-vec-len direction)) (r/ad-shape? limits n m)
+                         (or (fx<= n 64) (and (r/ad-finite-vec? x) (r/ad-finite-vec? direction))))
+                   (dual-seed-dir x direction 0 n (vec-make n (make-dual 0.0 0.0)))
+                   nil)))
+      (if (null seed)
+        (res/Err "autodiff: invalid JVP dimensions, limits, or seeds")
+        (let ((y (f seed)))
+          (if (fx= (len y) m)
+            (unpack-jvp-checked y 0 m (f64-vec-make m 0.0) (f64-vec-make m 0.0))
+            (res/Err "autodiff: invalid callback output"))))))
 
   ;; Evaluates residuals without forming a Jacobian, for a primal-only trial point.
   (def ad-fwd-eval ((f DualVecFn) (x f64-vec) (m i64) (limits r/AdLimits)) -> (res/Result f64-vec str)
@@ -973,7 +980,7 @@
                       (primal !f64-vec) (out !f64-vec)) -> (res/Result AdJacobian str)
     (if (fx= i m) (columns f x base 1 m n primal out)
       (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
-        (if (and (fin? v) (fin? t0))
+        (if (fin2? v t0)
           (scatter-col0 f x base y (fx+ i 1) m n (fx+ pos n) (f64-vec-set primal i v) (f64-vec-set out pos t0))
           (res/Err "autodiff: invalid callback output")))))
 
@@ -982,7 +989,7 @@
                      (out !f64-vec)) -> !f64-vec
     (if (fx= i m) out
       (let* ((d (at y i)) (v (dual-val d)) (t0 (dual-dot d)))
-        (if (and (fin? v) (fin? t0))
+        (if (fin2? v t0)
           (scatter-col y (fx+ i 1) m n (fx+ pos n) (f64-vec-set out pos t0))
           (f64-vec-make 0 0.0)))))
 
