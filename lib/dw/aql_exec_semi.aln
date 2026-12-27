@@ -230,10 +230,6 @@
            (_ nil))))
       (_ nil)))
 
-  ;; Return (len . has-null) for a filtered selection over col.
-  (def- bits-sel-info ((col c/DwColChunk) (sel c/DwSelVec)) -> (pair i64 bool)
-    (let ((n (c/dwselvec-len sel))) (cons n (sel-has-null-p (c/dw-col-valid col) (c/dwselvec-idx sel) 0 n))))
-
   ;; Fold filtered work items [lo..hi) into a partial bitset (self-tail, O(1) Wasm32 stack).
   ;; @opt-hot
   (def- bits-work-lp ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kc i64) (bmin i64) (bmax i64)
@@ -256,9 +252,10 @@
            (match (es/dw-filter-chunk-all sc ch spred)
              ((res/Err e) (res/Err e))
              ((res/Ok sel)
-              (let* ((si (bits-sel-info col sel)) (n (car si)))
-                (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n) (or hn (cdr si))
-                              (put-bits-col col (c/dwselvec-idx sel) bmin bmax n ws))))))))))
+              (let ((n (c/dwselvec-len sel)) (idx (c/dwselvec-idx sel)))
+                (bits-work-lp sc work kc bmin bmax (fx+ lo 1) hi (fx+ nr n)
+                              (or hn (sel-has-null-p (c/dw-col-valid col) idx 0 n))
+                              (put-bits-col col idx bmin bmax n ws))))))))))
 
   ;; Streaming partial bitset of key column kc over filtered build work[lo..hi), clipped to [bmin..bmax].
   (def dw-semi-bits-slice ((sc s/DwSchema) (work (pvec (pair c/DwChunk (? p/DwPred)))) (kc i64)

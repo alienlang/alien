@@ -693,6 +693,25 @@
 (def- mk-2p-f64 ((a0 f64) (a1 f64) (b0 f64)) -> str
   (bytes-concat (list (mk-v1-plain-ph 16 16 2) (lef64 a0) (lef64 a1) (mk-v1-plain-ph 8 8 1) (lef64 b0))))
 
+;; Build a V1 optional PLAIN page with five bit-packed definition groups for 33 rows.
+(def- mk-bitpacked-i32 ((last-byte i64)) -> str
+  (let* ((defs (cat (bytes-byte 11) (bytes-u32 4294967295) (bytes-byte last-byte)))
+         (body (cat (bytes-u32 (len defs)) defs (bytes-from-tvec (i32-vec-make 33 7) 0 33)))
+         (n (len body)))
+    (cat (mk-v1-plain-ph n n 33) body)))
+
+;; Check a complete word of levels followed by a partial group and reject a NULL or truncated payload.
+(def- test-bitpacked-optional-page () -> bool !io
+  (let* ((leaf (pqm/make-leaf (list "x") 0 1 0 1 0 (pqm/NoLogical) -1 -1))
+         (raw (mk-bitpacked-i32 1))
+         (n (len raw))
+         (ch (pqm/make-chunk leaf 0 33 4 n 4 -1 n (pqm/no-stats) nil -1))
+         (vals (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) raw ch 33)))
+    (check "packed definition levels and partial tail"
+      (and (not (null vals)) (fx= (i32-vec-len vals) 33) (fx= (i32-vec-ref vals 32) 7)
+           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (mk-bitpacked-i32 0) ch 33))
+           (null (pff/dw-pq-fast-decode-plain-i32 (s/DwI32) (sub raw 0 (fx- n 1)) ch 33))))))
+
 ;; Multi-page V1 PLAIN round-trip + lockstep streaming + hostile multi-page bomb/overflow regressions.
 (def- test-multipage-plain-and-hostile () -> bool (!io)
   (let* ((lf32 (pqm/make-leaf (list "x") 0 1 0 0 0 (pqm/NoLogical) -1 -1))
@@ -1622,7 +1641,7 @@
                         (test-count-distinct-rgs dir) (test-narrow-i64 dir) (test-narrow-fallback dir)
                         (test-meta-infinity) (test-star-extreme-keys) (test-neon-codec-guards)
                         (test-q6-repeated-float-bounds dir) (test-footer-num-rows-mismatch dir)
-                        (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile)
+                        (test-r487-zone-and-dict dir) (test-multipage-plain-and-hostile) (test-bitpacked-optional-page)
                         (test-parquet-q6-worker-parity dir) (test-q1-q6-streaming-guards)
                         (test-footer-opt-pad-and-bounds dir) (test-par-oob-guards)
                         (test-parquet-dict-str-bomb) (test-fast-plan-oob-guards)

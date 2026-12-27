@@ -537,17 +537,19 @@
   (def- cd-topn-last ((xs (list (pair i64 i64)))) -> (pair i64 i64)
     (if (null (cdr xs)) (car xs) (cd-topn-last (cdr xs))))
 
-  ;; Scan one deduplicated partition table keeping only Top-kcap unboxed (cd . gk) pairs (SIMD16 msb16 skip).
+  ;; Cache the last ranked pair once the list fills so rejected candidates need no list walk.
   (def- cd-topn-scan-lp ((gks i64-vec) (gus u8-vec) (gcds i64-vec) (i i64) (cap i64)
-                         (kcap i64) (cnt i64) (best (list (pair i64 i64)))) -> (list (pair i64 i64))
+                         (kcap i64) (cnt i64) (best (list (pair i64 i64))) (worst (? (pair i64 i64))))
+                         -> (list (pair i64 i64))
     (let ((j (au/dw-swiss-next-occ gus i cap)))
       (if (fx>= j cap) best
         (let ((cd (i64-vec-ref gcds j)) (gk (i64-vec-ref gks j)))
-          (if (or (fx< cnt kcap)
-                  (let ((w (cd-topn-last best))) (cd-topn-better-p cd gk (car w) (cdr w))))
-            (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
-                             (cd-topn-ins cd gk best kcap))
-            (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap cnt best))))))
+          (if (or (null worst) (cd-topn-better-p cd gk (car worst) (cdr worst)))
+            (let* ((n (if (fx< cnt kcap) (fx+ cnt 1) kcap))
+                   (next (cd-topn-ins cd gk best kcap)))
+              (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap n next
+                               (if (fx= n kcap) (cd-topn-last next) nil)))
+            (cd-topn-scan-lp gks gus gcds (fx+ j 1) cap kcap cnt best worst))))))
 
   ;; Box only the <= kcap surviving Top-K (cd . gk) pairs into 4-column DwVal rows.
   (def- cd-topn-box-lp ((xs (list (pair i64 i64))) (mn0 i64) (mn1 i64) (s1 i64) (mn2 i64) (s2 i64)
@@ -572,7 +574,7 @@
         (if (or (fx= cap 0) (not (dedup-st-ok-p st nil)))
           nil
           (let ((best (cd-topn-scan-lp (dwcdraw-g-keys st) (dwcdraw-g-used st) (dwcdraw-g-cd st)
-                                       0 cap kcap 0 nil)))
+                                       0 cap kcap 0 nil nil)))
             (cd-topn-box-lp best mn0 mn1 s1 mn2 s2 nil))))))
 
   ;; Frozen context for zero-materialization INNER + ANTI + 3-key ChunkI32 COUNT(DISTINCT) flat extraction (Q16!).
@@ -797,21 +799,22 @@
   (def- topk-f64-last ((xs (list (pair i64 f64)))) -> f64
     (if (null (cdr xs)) (cdr (car xs)) (topk-f64-last (cdr xs))))
 
-  (def- scan-1r-ch ((lkv i64-vec) (pkv i64-vec) (vv f64-vec) (rkv i64) (th f64) (i i64) (n i64)
-                    (kcap i64) (cnt i64) (best (list (pair i64 f64)))) -> (? (pair i64 (list (pair i64 f64))))
+  ;; Keep the cutoff across rows so equal or lower scores leave the stable result untouched.
+  (def- scan-1r-ch ((lkv i64-vec) (pkv i64-vec) (vv f64-vec) (rkv i64) (i i64) (n i64)
+                    (kcap i64) (cnt i64) (best (list (pair i64 f64))) (cutoff f64)) -> (? (pair i64 (list (pair i64 f64))))
     (cond
       ((fx>= i n) (cons cnt best))
       ((fx= (i64-vec-ref lkv i) rkv)
        (let ((v (f64-vec-ref vv i)))
          (cond
            ((not (f64= v v)) nil)
-           ((f64> v th)
-            (if (or (fx< cnt kcap) (f64> v (topk-f64-last best)))
-              (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap (if (fx< cnt kcap) (fx+ cnt 1) kcap)
-                          (topk-f64-ins (i64-vec-ref pkv i) v best kcap))
-              (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best)))
-           (t (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best)))))
-      (t (scan-1r-ch lkv pkv vv rkv th (fx+ i 1) n kcap cnt best))))
+           ((f64> v cutoff)
+            (let* ((n-best (if (fx< cnt kcap) (fx+ cnt 1) kcap))
+                   (next (topk-f64-ins (i64-vec-ref pkv i) v best kcap)))
+              (scan-1r-ch lkv pkv vv rkv (fx+ i 1) n kcap n-best next
+                          (if (fx= n-best kcap) (topk-f64-last next) cutoff))))
+           (t (scan-1r-ch lkv pkv vv rkv (fx+ i 1) n kcap cnt best cutoff)))))
+      (t (scan-1r-ch lkv pkv vv rkv (fx+ i 1) n kcap cnt best cutoff))))
 
   (def- scan-1r-chs ((chs (pvec c/DwChunk)) (ci i64) (nc i64) (lk i64) (pk i64) (vc i64) (rkv i64) (th f64)
                      (kcap i64) (cnt i64) (best (list (pair i64 f64)))) -> (? (list (pair i64 f64)))
@@ -823,7 +826,8 @@
              ((c/ChunkI64 pkv nil)
               (match (pvec-ref cols vc)
                 ((c/ChunkF64 vv nil)
-                 (let ((pr (scan-1r-ch lkv pkv vv rkv th 0 (c/dwchunk-rows ch) kcap cnt best)))
+                 (let ((pr (scan-1r-ch lkv pkv vv rkv 0 (c/dwchunk-rows ch) kcap cnt best
+                                       (if (fx= cnt kcap) (topk-f64-last best) th))))
                    (if (null pr) nil (scan-1r-chs chs (fx+ ci 1) nc lk pk vc rkv th kcap (car pr) (cdr pr)))))
                 (_ nil)))
              (_ nil)))

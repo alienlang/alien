@@ -41,6 +41,18 @@
 (def- reject ((label str) (aql-str str) (prefix str)) -> bool
   (th/reject-got label aql-str (q-in (cat-tabs) aql-str) prefix))
 
+;; Check run boundaries, unknown escapes and raw byte preservation in AQL literals.
+(def- string-literals () -> bool
+  (and (match (aql/dw-aql-parse-sexp "\"\"")
+         ((res/Ok (aql/SStr x)) (equal x ""))
+         (_ nil))
+       (match (aql/dw-aql-parse-sexp (cat "\"\\qhello\\n\\t\\\"\\\\world" (bytes-byte 0) "\""))
+         ((res/Ok (aql/SStr x)) (equal x (cat "qhello\n\t\"\\world" (bytes-byte 0))))
+         (_ nil))
+       (match (aql/dw-aql-parse-sexp "\"unfinished\\")
+         ((res/Err e) (equal (s/dw-err-msg e) "corrupt: unterminated AQL string literal"))
+         (_ nil))))
+
 ;; Hash join of l and r (n right columns) on the same key columns ks on both sides, with no residual predicate.
 (def- hj ((kind p/DwJoinKind) (cfg s/DwExecConfig) (l (list (pvec s/DwVal))) (r (list (pvec s/DwVal))) (n i64)
           (ks (pvec i64))) -> (res/Result (list (pvec s/DwVal)) s/DwErr)
@@ -1256,7 +1268,7 @@
     ok-q6))
 
 (def main () -> str
-  (if (and (binder) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
+  (if (and (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)
            (r1103-dw-codec-and-schema-regress) (csv-dec64-bytes-roundtrip-ok)

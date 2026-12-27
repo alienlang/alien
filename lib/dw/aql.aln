@@ -149,15 +149,26 @@
       ((fx= (byte src i) 59) (skip-ws-comm src (skip-line src (fx+ i 1) n) n))
       (t i)))
 
+  ;; Copy ordinary bytes in runs, saving literal fragments only at escapes.
+  (def- parse-str-runs ((src str) (i i64) (n i64) (start i64) (acc (list str))) -> (res/Result SexpOut s/DwErr)
+    (if (fx>= i n)
+      (res/Err (s/DwErrCorrupt "unterminated AQL string literal"))
+      (let ((b (byte src i)))
+        (cond
+          ((fx= b 34)
+           (let* ((run (sub src start i))
+                  (out (if (null acc) run (bytes-concat (reverse (cons run acc))))))
+             (res/Ok (make-sexpout (SStr out) (fx+ i 1)))))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (let* ((j (fx+ i 2)) (nb (byte src (fx+ i 1)))
+                  (ch (cond ((fx= nb 110) "\n") ((fx= nb 116) "\t") ((fx= nb 34) "\"") ((fx= nb 92) "\\") (t (sub src (fx+ i 1) j))))
+                  (parts (if (fx= start i) acc (cons (sub src start i) acc))))
+             (parse-str-runs src j n j (cons ch parts))))
+          (t (parse-str-runs src (fx+ i 1) n start acc))))))
+
+  ;; Start scanning a literal immediately after its opening quote.
   (def- parse-str-lp ((src str) (i i64) (n i64) (acc (list str))) -> (res/Result SexpOut s/DwErr)
-    (cond
-      ((fx>= i n) (res/Err (s/DwErrCorrupt "unterminated AQL string literal")))
-      ((fx= (byte src i) 34) (res/Ok (make-sexpout (SStr (bytes-concat (reverse acc))) (fx+ i 1))))
-      ((and (fx= (byte src i) 92) (fx< (fx+ i 1) n))
-       (let* ((nb (byte src (fx+ i 1)))
-              (ch (cond ((fx= nb 110) "\n") ((fx= nb 116) "\t") ((fx= nb 34) "\"") ((fx= nb 92) "\\") (t (sub src (fx+ i 1) (fx+ i 2))))))
-         (parse-str-lp src (fx+ i 2) n (cons ch acc))))
-      (t (parse-str-lp src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc)))))
+    (parse-str-runs src i n i acc))
 
   (def- scan-atom ((src str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (delim-p (byte src i))) i (scan-atom src (fx+ i 1) n)))
@@ -264,14 +275,16 @@
 
   (struct ColEnv (names (pvec str)) (quals (pvec str)))
 
+  ;; Build the column environment with one normalized qualifier per table reference.
   (def- colenv-from-table ((tname str) (tbl c/DwTable)) -> ColEnv
     (let* ((cols (s/dwschema-cols (c/dwtable-schema tbl))) (n (pvec-len cols)))
-      (colenv-add-lp tname cols 0 n (pvec-empty) (pvec-empty))))
+      (colenv-add-lp (if (fx= n 0) tname (string-downcase tname)) cols 0 n (pvec-empty) (pvec-empty))))
 
+  ;; Append each normalized column name and its qualified spelling.
   (def- colenv-add-lp ((tname str) (cols (pvec s/DwColDef)) (i i64) (n i64) (ns (pvec str)) (qs (pvec str))) -> ColEnv
     (if (fx>= i n) (make-colenv ns qs)
       (let ((cn (string-downcase (s/dwcoldef-name (pvec-ref cols i)))))
-        (colenv-add-lp tname cols (fx+ i 1) n (pvec-push ns cn) (pvec-push qs (cat (string-downcase tname) "." cn))))))
+        (colenv-add-lp tname cols (fx+ i 1) n (pvec-push ns cn) (pvec-push qs (cat tname "." cn))))))
 
   (def- colenv-merge ((a ColEnv) (b ColEnv)) -> ColEnv
     (colenv-merge-lp (colenv-names b) (colenv-quals b) 0 (pvec-len (colenv-names b)) (colenv-names a) (colenv-quals a)))
