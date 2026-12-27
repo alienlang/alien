@@ -244,22 +244,28 @@
                              (pipe/redirectstate-cur-method rs)
                              (pipe/redirectstate-cur-body rs))))
 
+  ;; Shared cold non-candidate redirect decision (non-acyclic & ret-sroa-opaque: keeps 1 copy).
+  (def- not-followed ((reason str)) -> Http1RedirectDecision
+    (cond ((fx< (len reason) 0) (at (vec (make-http1redirectdecision nil 0 reason "" nil "" "" nil)) 0))
+          ((fx< (len reason) -1) (not-followed reason))
+          (t (make-http1redirectdecision nil 0 reason "" nil "" "" nil))))
+
   ;; Classify a parsed 3xx response head for redirect candidacy under Section 6.4 and os-net-redirect-step.
   (def os-net-http1-classify-redirect-head ((head abi/NetResponseHead)
                                             (rctx Http1RedirectCtx)) -> Http1RedirectDecision
     (let ((st (abi/netresponsehead-status head)))
       (if (or (not (http1redirectctx-enabled rctx)) (fx<= (http1redirectctx-redirect-limit rctx) 0)
               (fx< st 300) (fx> st 399))
-        (make-http1redirectdecision nil 0 "redirect_not_followed" "" nil "" "" nil)
+        (not-followed "redirect_not_followed")
         (let* ((loc-p (find-location-loop (abi/netresponsehead-headers head) 0 ""))
                (loc-cnt (car loc-p)) (loc-val (cdr loc-p)))
           (if (or (not (fx= loc-cnt 1)) (fx> (len loc-val) 8192))
-            (make-http1redirectdecision nil 0 "redirect_not_followed: location" "" nil "" "" nil)
+            (not-followed "redirect_not_followed: location")
             (match (url/os-net-url-parse loc-val)
-              ((res/Err _) (make-http1redirectdecision nil 0 "redirect_not_followed: location" "" nil "" "" nil))
+              ((res/Err _) (not-followed "redirect_not_followed: location"))
               ((res/Ok next-pu)
                (if (not (fx= (url/parsedurl-scheme-bit next-pu) 1))
-                 (make-http1redirectdecision nil 0 "redirect_not_followed: location" "" nil "" "" nil)
+                 (not-followed "redirect_not_followed: location")
                  (let* ((same-orig (and (http1redirectctx-chain-same-origin rctx)
                                         (equal (url/parsedurl-origin next-pu)
                                                (http1redirectctx-orig-origin rctx))))
@@ -276,7 +282,7 @@
                                 (url/parsedurl-scheme-bit next-pu)
                                 (b01 same-orig) st safe-m has-b)))
                    (if (fx= step 0)
-                     (make-http1redirectdecision nil 0 "redirect_not_followed" "" nil "" "" nil)
+                     (not-followed "redirect_not_followed")
                      (make-http1redirectdecision t step "" (url/parsedurl-canonical next-pu)
                                                  next-pu next-m next-b same-orig)))))))))))
 

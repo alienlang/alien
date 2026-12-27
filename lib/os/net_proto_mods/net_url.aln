@@ -41,10 +41,6 @@
   (def- ascii-digit-p ((c i64)) -> bool
     (and (fx>= c 48) (fx<= c 57)))
 
-  ;; True iff byte c is lowercase ASCII alpha 'a'..'z'.
-  (def- ascii-lower-p ((c i64)) -> bool
-    (and (fx>= c 97) (fx<= c 122)))
-
   ;; True iff byte c is lowercase hex digit '0'..'9' or 'a'..'f'.
   (def- ascii-lower-hex-p ((c i64)) -> bool
     (or (ascii-digit-p c) (and (fx>= c 97) (fx<= c 102))))
@@ -222,42 +218,33 @@
           (let ((nv (fx+ (fx* acc 10) (fx- c 48))))
             (if (fx> nv max-v) -1 (parse-dec-loop s (fx+ i 1) end nv max-v)))))))
 
-  ;; True iff s[start..end) is a strict dotted-quad IPv4 literal (non-acyclic, zero allocations).
-  (def- ipv4-range-valid-p ((s str) (start i64) (end i64)) -> bool
+  ;; Parse strict dotted-quad IPv4 in s[start..end) into packed o0<<24|o1<<16|o2<<8|o3, or -1 (non-acyclic).
+  (def- parse-v4-packed ((s str) (start i64) (end i64)) -> i64
     (let ((slen (fx- end start)))
       (cond
-        ((fx< (len s) 0) (ipv4-range-valid-p s start end))
-        ((or (fx< slen 7) (fx> slen 15) (not (ascii-digit-p (byte s start)))) nil)
+        ((fx< (len s) 0) (parse-v4-packed s start end))
+        ((or (fx< slen 7) (fx> slen 15) (not (ascii-digit-p (byte s start)))) -1)
         (t
          (let ((d1 (find-byte s start end 46)))
-           (if (fx< d1 0) nil
+           (if (fx< d1 0) -1
              (let ((d2 (find-byte s (fx+ d1 1) end 46)))
-               (if (fx< d2 0) nil
+               (if (fx< d2 0) -1
                  (let ((d3 (find-byte s (fx+ d2 1) end 46)))
-                   (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) end 46) 0)) nil
-                     (and (fx>= (parse-v4-octet s start d1) 0)
-                          (fx>= (parse-v4-octet s (fx+ d1 1) d2) 0)
-                          (fx>= (parse-v4-octet s (fx+ d2 1) d3) 0)
-                          (fx>= (parse-v4-octet s (fx+ d3 1) end) 0))))))))))))
+                   (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) end 46) 0)) -1
+                     (let ((o0 (parse-v4-octet s start d1)) (o1 (parse-v4-octet s (fx+ d1 1) d2))
+                           (o2 (parse-v4-octet s (fx+ d2 1) d3)) (o3 (parse-v4-octet s (fx+ d3 1) end)))
+                       (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0)) -1
+                         (fxor (fxshl o0 24) (fxor (fxshl o1 16) (fxor (fxshl o2 8) o3)))))))))))))))
 
-  ;; Parse strict dotted-quad IPv4 literal into a 4-element list of octets 0..255 (non-acyclic).
+  ;; True iff s[start..end) is a strict dotted-quad IPv4 literal (zero allocations).
+  (def- ipv4-range-valid-p ((s str) (start i64) (end i64)) -> bool
+    (fx>= (parse-v4-packed s start end) 0))
+
+  ;; Parse strict dotted-quad IPv4 literal into a 4-element list of octets 0..255.
   (def os-net-parse-ipv4 ((s str)) -> (res/Result (list i64) str)
-    (let ((n (len s)))
-      (cond
-        ((fx< n 0) (os-net-parse-ipv4 s))
-        ((or (fx< n 7) (fx> n 15) (not (ascii-digit-p (byte s 0)))) (uerr "ERR_ARG: invalid ipv4"))
-        (t
-         (let ((d1 (find-byte s 0 n 46)))
-           (if (fx< d1 0) (uerr "ERR_ARG: invalid ipv4")
-             (let ((d2 (find-byte s (fx+ d1 1) n 46)))
-               (if (fx< d2 0) (uerr "ERR_ARG: invalid ipv4")
-                 (let ((d3 (find-byte s (fx+ d2 1) n 46)))
-                   (if (or (fx< d3 0) (fx>= (find-byte s (fx+ d3 1) n 46) 0)) (uerr "ERR_ARG: invalid ipv4")
-                     (let ((o0 (parse-v4-octet s 0 d1)) (o1 (parse-v4-octet s (fx+ d1 1) d2))
-                           (o2 (parse-v4-octet s (fx+ d2 1) d3)) (o3 (parse-v4-octet s (fx+ d3 1) n)))
-                       (if (or (fx< o0 0) (fx< o1 0) (fx< o2 0) (fx< o3 0))
-                         (uerr "ERR_ARG: invalid ipv4")
-                         (res/Ok (list o0 o1 o2 o3))))))))))))))
+    (let ((v (parse-v4-packed s 0 (len s))))
+      (if (fx< v 0) (uerr "ERR_ARG: invalid ipv4")
+        (res/Ok (list (fxshr v 24) (fxand (fxshr v 16) 255) (fxand (fxshr v 8) 255) (fxand v 255))))))
 
   ;; Format 4 IPv4 octets as canonical dotted decimal string.
   (def os-net-format-ipv4 ((o0 i64) (o1 i64) (o2 i64) (o3 i64)) -> str
@@ -265,21 +252,20 @@
 
   ;; Convert dotted-quad IPv4 string to 4 raw bytes.
   (def os-net-ipv4-to-bytes ((s str)) -> (res/Result str str)
-    (let ((r (os-net-parse-ipv4 s)))
-      (if (res/err-p r)
-        (res/Err (res/err-err r))
-        (let* ((os (res/ok-val r))
-               ((sb !strbuf) (strbuf-new 4))
-               ((sb !strbuf) (strbuf-push-byte! sb (car os)))
-               ((sb !strbuf) (strbuf-push-byte! sb (car (cdr os))))
-               ((sb !strbuf) (strbuf-push-byte! sb (car (cdr (cdr os)))))
-               ((sb !strbuf) (strbuf-push-byte! sb (car (cdr (cdr (cdr os)))))))
+    (let ((v (parse-v4-packed s 0 (len s))))
+      (if (fx< v 0)
+        (uerr "ERR_ARG: invalid ipv4")
+        (let* (((sb !strbuf) (strbuf-new 4))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxshr v 24)))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+               ((sb !strbuf) (strbuf-push-byte! sb (fxand v 255))))
           (res/Ok (strbuf-to-str sb))))))
 
   ;; Convert 4 raw IPv4 bytes to dotted-quad string.
   (def os-net-bytes-to-ipv4 ((raw str)) -> (res/Result str str)
     (if (not (fx= (len raw) 4))
-      (res/Err "ERR_ARG: ipv4 raw bytes must be length 4")
+      (uerr "ERR_ARG: ipv4 raw bytes must be length 4")
       (res/Ok (os-net-format-ipv4 (byte raw 0) (byte raw 1) (byte raw 2) (byte raw 3)))))
 
   ;; ---------------------------------------------------------------------------
@@ -305,16 +291,12 @@
 
   ;; Parse colon-separated hextets in s[i..end) (non-empty) into a list; returns Err on invalid.
   (def- parse-v6-side ((s str) (i i64) (end i64) (acc (list i64))) -> (res/Result (list i64) str)
-    (let ((col (find-byte s i end 58)))
-      (if (fx< col 0)
-        (let ((v (parse-v6-hextet s i end)))
-          (if (fx< v 0)
-            (res/Err "ERR_ARG: invalid ipv6 hextet")
-            (res/Ok (reverse (cons v acc)))))
-        (let ((v (parse-v6-hextet s i col)))
-          (if (fx< v 0)
-            (res/Err "ERR_ARG: invalid ipv6 hextet")
-            (parse-v6-side s (fx+ col 1) end (cons v acc)))))))
+    (let* ((col (find-byte s i end 58))
+           (v (parse-v6-hextet s i (if (fx< col 0) end col))))
+      (cond
+        ((fx< v 0) (uerr "ERR_ARG: invalid ipv6 hextet"))
+        ((fx< col 0) (res/Ok (reverse (cons v acc))))
+        (t (parse-v6-side s (fx+ col 1) end (cons v acc))))))
 
   ;; Find index of "::" in s, or -1 if absent.
   (def- find-double-colon ((s str) (i i64) (n i64)) -> i64
@@ -403,12 +385,9 @@
       ((fx< (len s) 0) (parse-v6-mapped s))
       ((not (str-starts-with s "::ffff:")) (uerr "ERR_ARG: not v4-mapped ipv6"))
       (t
-       (let ((r (os-net-parse-ipv4 (sub s 7 (len s)))))
-         (if (res/err-p r) (uerr "ERR_ARG: invalid v4-mapped ipv6")
-           (let* ((os (res/ok-val r)) (o0 (car os)) (o1 (car (cdr os)))
-                  (o2 (car (cdr (cdr os)))) (o3 (car (cdr (cdr (cdr os)))))
-                  (h6 (fxor (fxshl o0 8) o1)) (h7 (fxor (fxshl o2 8) o3)))
-             (res/Ok (list 0 0 0 0 0 65535 h6 h7))))))))
+       (let ((v (parse-v4-packed s 7 (len s))))
+         (if (fx< v 0) (uerr "ERR_ARG: invalid v4-mapped ipv6")
+           (res/Ok (list 0 0 0 0 0 65535 (fxshr v 16) (fxand v 65535))))))))
 
   ;; Parse unbracketed RFC 5952 canonical IPv6 literal (no zone ID) into 8 hextets (non-acyclic).
   (def os-net-parse-ipv6-canonical ((s str)) -> (res/Result (list i64) str)
@@ -461,50 +440,20 @@
   ;; Convert 16 raw big-endian IPv6 bytes into RFC 5952 canonical string form.
   (def os-net-bytes-to-ipv6 ((bs str)) -> (res/Result str str)
     (if (not (fx= (len bs) 16))
-      (res/Err "ERR_ARG: ipv6 bytes must be 16 B")
-      (let* ((h0 (fxor (fxshl (byte bs 0) 8) (byte bs 1)))
-             (h1 (fxor (fxshl (byte bs 2) 8) (byte bs 3)))
-             (h2 (fxor (fxshl (byte bs 4) 8) (byte bs 5)))
-             (h3 (fxor (fxshl (byte bs 6) 8) (byte bs 7)))
-             (h4 (fxor (fxshl (byte bs 8) 8) (byte bs 9)))
-             (h5 (fxor (fxshl (byte bs 10) 8) (byte bs 11)))
-             (h6 (fxor (fxshl (byte bs 12) 8) (byte bs 13)))
-             (h7 (fxor (fxshl (byte bs 14) 8) (byte bs 15))))
+      (uerr "ERR_ARG: ipv6 bytes must be 16 B")
+      (let* ((h0 (bytes-u16be-at bs 0))
+             (h1 (bytes-u16be-at bs 2))
+             (h2 (bytes-u16be-at bs 4))
+             (h3 (bytes-u16be-at bs 6))
+             (h4 (bytes-u16be-at bs 8))
+             (h5 (bytes-u16be-at bs 10))
+             (h6 (bytes-u16be-at bs 12))
+             (h7 (bytes-u16be-at bs 14)))
         (res/Ok (os-net-format-ipv6-canonical (list h0 h1 h2 h3 h4 h5 h6 h7))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Canonical DNS name & special-use name denylist (section 5.1)
   ;; ---------------------------------------------------------------------------
-
-  ;; True iff every byte in s[start..end) is an ASCII digit.
-  (def- all-digits-p ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (and (ascii-digit-p (byte s i)) (all-digits-p s (fx+ i 1) end))))
-
-  ;; Validate one lowercase LDH label in s[start..end): 1..63 bytes, [a-z0-9-], no leading/trailing '-'.
-  (def- ldh-label-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((c (byte s i)))
-        (if (or (ascii-lower-p c) (ascii-digit-p c) (fx= c 45))
-          (ldh-label-loop s (fx+ i 1) end)
-          nil))))
-
-  ;; True iff s[start..end) is a valid lowercase LDH label.
-  (def- valid-ldh-label-p ((s str) (start i64) (end i64)) -> bool
-    (let ((slen (fx- end start)))
-      (and (fx>= slen 1) (fx<= slen 63)
-           (not (fx= (byte s start) 45))
-           (not (fx= (byte s (fx- end 1)) 45))
-           (ldh-label-loop s start end))))
-
-  ;; Validate final DNS label: must not be all digits and must not begin with "0x".
-  (def- valid-final-label-p ((s str) (start i64) (end i64)) -> bool
-    (let ((slen (fx- end start)))
-      (and (valid-ldh-label-p s start end)
-           (not (all-digits-p s start end))
-           (not (and (fx>= slen 2) (fx= (byte s start) 48) (fx= (byte s (fx+ start 1)) 120))))))
 
   ;; Single-pass canonical DNS name scanner (1..253 B, valid LDH labels, final label not all-digits / "0x*").
   (def- scan-canon-dns ((s str) (i i64) (n i64) (lstart i64) (all-dig bool)) -> bool
@@ -711,7 +660,6 @@
             (hk (os-net-host-pattern-kind host)))
         (cond
           ((or (fx= pk 0) (fx< hk 1) (fx> hk 3)) nil)
-          ((fx= pk 5) t)
           ((fx<= pk 3) (equal pat host))
           ((fx= pk 4)
            (if (not (fx= hk 1))
