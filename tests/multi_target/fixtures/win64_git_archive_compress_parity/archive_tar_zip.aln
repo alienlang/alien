@@ -1,0 +1,239 @@
+;;; POSIX USTAR/PAX tar, tar.gz, PKZIP stored/deflate, tar_checked, and zip_checked parity fixture.
+
+(import result :as res)
+(import compress.archive :as arc)
+(import tar_checked :as tarc)
+(import zip_checked :as zipc)
+(import ga_show :as g)
+
+;; Format and assert every unpacked ArchiveEntry against the original expected entry list.
+(def- check-entries ((tag str) (got (list arc/ArchiveEntry)) (want (list arc/ArchiveEntry)) (check-mtime bool)) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((or (null got) (null want)) (error (cat "[FAIL] " tag ": entry count mismatch")))
+    (t
+     (let* ((a (car got)) (b (car want))
+            (pa (arc/archiveentry-path a)) (pb (arc/archiveentry-path b))
+            (ka (arc/archiveentry-kind a)) (kb (arc/archiveentry-kind b))
+            (da (arc/archiveentry-data a)) (db (arc/archiveentry-data b))
+            (ma (arc/archiveentry-mode a)) (mb (arc/archiveentry-mode b))
+            (ta (arc/archiveentry-mtime a)) (tb (arc/archiveentry-mtime b)))
+       (g/verify (cat tag " path " pb) (equal pa pb))
+       (g/verify (cat tag " kind " pb) (eq ka kb))
+       (g/verify (cat tag " data " pb) (equal da db))
+       (g/verify (cat tag " mode " pb) (fx= ma mb))
+       (if check-mtime (g/verify (cat tag " mtime " pb) (fx= ta tb)) t)
+       (cat (g/line-kv (cat tag " " pa)
+              (cat (str ka) " m=" (str ma) " t=" (str ta) " " (g/digest-str da)))
+            (check-entries tag (cdr got) (cdr want) check-mtime))))))
+
+;; Sum total payload bytes across a tar archive using zero-copy tar-unpack-fold.
+(def- fold-tar-bytes ((raw str)) -> i64
+  (g/must "tar-unpack-fold"
+    (arc/tar-unpack-fold raw 0
+      (lambda ((acc i64) (e arc/TarSliceEntry)) -> i64
+        (fx+ acc (arc/tarsliceentry-len e))))))
+
+;; Verify every TarSliceEntry slice matches the unpacked ArchiveEntry payload.
+(def- check-slices ((raw str) (sl (list arc/TarSliceEntry)) (want (list arc/ArchiveEntry))) -> bool
+  (cond
+    ((and (null sl) (null want)) t)
+    ((or (null sl) (null want)) nil)
+    (t
+     (let* ((s (car sl)) (w (car want))
+            (off (arc/tarsliceentry-off s)) (n (arc/tarsliceentry-len s))
+            (chunk (sub raw off (fx+ off n))))
+       (and (equal (arc/tarsliceentry-path s) (arc/archiveentry-path w))
+            (eq (arc/tarsliceentry-kind s) (arc/archiveentry-kind w))
+            (equal chunk (arc/archiveentry-data w))
+            (check-slices raw (cdr sl) (cdr want)))))))
+
+;; Build nested USTAR entries covering dirs, empty files, CRLF/NUL/0x1a binary, repetitive, incompressible, and >100B USTAR split path.
+(def- ustar-entries () -> (list arc/ArchiveEntry)
+  (let* ((tricky (g/binary-tricky-bytes))
+         (rep (g/make-repetitive 400))
+         (noise (g/make-noise 314159265 32768))
+         (ustar-long "pkg/modules/sub1/sub2/sub3/sub4/sub5/sub6/sub7/sub8/sub9/deep_nested_ustar_prefix_split_payload_file.dat"))
+    (list
+      (arc/archive-dir-meta "dir" 493 1700000000)
+      (arc/archive-dir-meta "dir/sub" 493 1700000001)
+      (arc/archive-file-meta "top.txt" "hello win64 archive parity\r\nline 2\n" 420 1700000002)
+      (arc/archive-file-meta "dir/empty.bin" "" 420 1700000003)
+      (arc/archive-file-meta "dir/sub/tricky.bin" tricky 420 1700000004)
+      (arc/archive-file-meta "dir/sub/run.sh" "#!/bin/sh\necho ok\n" 493 1700000005)
+      (arc/archive-file-meta "a/b/c/rep.dat" rep 420 1700000006)
+      (arc/archive-file-meta "a/b/c/rand.dat" noise 420 1700000007)
+      (arc/archive-file-meta ustar-long (cat "ustar-prefix-split:" tricky) 420 1700000008))))
+
+;; Build PAX extended entries (>255B nested path + large mtime).
+(def- pax-entries () -> (list arc/ArchiveEntry)
+  (let* ((seg "segment_with_thirty_characters/")
+         (deep (cat "pax/" seg seg seg seg seg seg seg seg "leaf_over_255_bytes_path.bin")))
+    (list
+      (arc/archive-file-meta deep (g/binary-tricky-bytes) 420 9000000000)
+      (arc/archive-file-meta "pax/short.txt" "after-pax-entry\n" 420 1700000099))))
+
+;; Sum unsigned bytes in the fixed-size TAR header, with spaces in the checksum field.
+(def- tar-header-sum ((hdr str) (i i64) (sum i64)) -> i64
+  (if (fx= i (len hdr)) sum (tar-header-sum hdr (fx+ i 1) (fx+ sum (byte hdr i)))))
+
+;; Encode the six octal digits of a USTAR header checksum.
+(def- tar-checksum-digits ((sum i64) (digits i64)) -> str
+  (if (fx= digits 0) ""
+    (cat (tar-checksum-digits (fxshr sum 3) (fx- digits 1)) (bytes-byte (fx+ 48 (fxand sum 7))))))
+
+;; A checksummed USTAR header declaring zero or one byte.
+(def- tar-header ((path str) (size-digit str)) -> str
+  (let* ((nul (bytes-byte 0))
+         (hdr (cat path (g/repeat-bytes nul (fx- 100 (len path)))
+                   "0000644" nul "0000000" nul "0000000" nul
+                   "0000000000" size-digit nul "00000000000" nul "        " "0"
+                   (g/repeat-bytes nul 100) "ustar" nul "00" (g/repeat-bytes nul 247))))
+    (cat (sub hdr 0 148) (tar-checksum-digits (tar-header-sum hdr 0 0) 6) nul " " (sub hdr 156 512))))
+
+;; The second member has a name and checksum but lacks its declared byte and all EOF blocks.
+(def- tar-headers-only ((path str)) -> str
+  (cat (tar-header "safe-prefix.txt" "0") (tar-header path "1")))
+
+;; A single ZIP central-directory record and EOCD. There is no local header or file data.
+(def- zip-directory-only ((path str)) -> str
+  (let* ((nul (bytes-byte 0))
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-new 96) 33639248))
+         ((sb !strbuf) (strbuf-push-u32! sb 1310740)) ;; made by/required version 2.0
+         ((sb !strbuf) (strbuf-push-str! sb (g/repeat-bytes nul 12))) ;; flags through CRC
+         ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb 1) 1)) ;; stored byte lengths
+         ((sb !strbuf) (strbuf-push-u16! sb (len path)))
+         ((sb !strbuf) (strbuf-push-str! sb (g/repeat-bytes nul 16))) ;; extras through local offset
+         ((sb !strbuf) (strbuf-push-str! sb path))
+         ((sb !strbuf) (strbuf-push-u64! sb 101010256)) ;; EOCD signature and zero disk numbers
+         ((sb !strbuf) (strbuf-push-u32! sb 65537)) ;; one entry on this disk and overall
+         ((sb !strbuf) (strbuf-push-u32! sb (fx+ 46 (len path))))
+         ((sb !strbuf) (strbuf-push-u32! sb 0))) ;; central-directory offset
+    (strbuf-to-str (strbuf-push-u16! sb 0))))
+
+;; Require the exact rejection so unrelated header or truncation errors cannot pass.
+(def- check-rejection ((label str) (r (res/Result (list arc/ArchiveEntry) str)) (expected str)) -> str
+  (match r
+    ((res/Ok _) (error (cat "[FAIL] " label ": unexpectedly accepted")))
+    ((res/Err e)
+     (if (equal e expected) (g/line-kv label e)
+       (error (cat "[FAIL] " label ": " e " (expected " expected ")"))))))
+
+;; Exercise unpack-time pathname validation before the parser reaches missing file data.
+(def- check-unpack-path ((path str) (reason str)) -> str
+  (let ((expected (cat "archive: unsafe path: " reason ": " path)))
+    (cat (check-rejection "tar-unpack-path" (arc/tar-unpack (tar-headers-only path)) expected)
+         (check-rejection "zip-unpack-path" (arc/zip-unpack (zip-directory-only path)) expected))))
+
+;; Safe-path controls must reach the missing data checks on the same metadata.
+(def- check-unpack-paths () -> str
+  (cat (check-rejection "tar-headers-only control" (arc/tar-unpack (tar-headers-only "safe.txt"))
+         "archive: tar truncated entry payload")
+       (check-rejection "zip-directory-only control" (arc/zip-unpack (zip-directory-only "safe.txt"))
+         "archive: zip local header out of bounds")
+       (check-unpack-path "../escape.txt" "traversal segment")
+       (check-unpack-path "/etc/passwd" "leading slash or backslash")
+       (check-unpack-path "foo\\..\\bar" "backslash in path")
+       (check-unpack-path "C:evil.txt" "drive prefix")))
+
+;; Two small files distinguish the per-entry, aggregate, and entry-count limits.
+(def- check-unpack-limits () -> str
+  (let* ((entries (list (arc/archive-file "a.txt" "abcd") (arc/archive-file "b.txt" "efg")))
+         (tar (g/must "tar limits fixture" (arc/tar-pack entries)))
+         (zip (g/must "zip limits fixture" (arc/zip-pack-opts entries (arc/make-zippackopts (arc/zip-method-deflate) 6 ""))))
+         (exact (arc/make-archiveunpackopts 2 4 7 t))
+         (entry (arc/make-archiveunpackopts 2 3 7 t))
+         (total (arc/make-archiveunpackopts 2 4 6 t))
+         (count (arc/make-archiveunpackopts 1 4 7 t))
+         (entry-error "archive: entry size exceeds max-entry-bytes")
+         (total-error "archive: total size exceeds max-total-bytes")
+         (count-error "archive: entry count exceeds max-entries"))
+    (cat (check-entries "tar at byte limits" (g/must "tar at limits" (arc/tar-unpack-opts tar exact)) entries t)
+         (check-entries "zip at byte limits" (g/must "zip at limits" (arc/zip-unpack-opts zip exact)) entries nil)
+         (check-rejection "tar entry limit" (arc/tar-unpack-opts tar entry) entry-error)
+         (check-rejection "zip entry limit" (arc/zip-unpack-opts zip entry) entry-error)
+         (check-rejection "tar total limit" (arc/tar-unpack-opts tar total) total-error)
+         (check-rejection "zip total limit" (arc/zip-unpack-opts zip total) total-error)
+         (check-rejection "tar count limit" (arc/tar-unpack-opts tar count) count-error)
+         (check-rejection "zip count limit" (arc/zip-unpack-opts zip count) count-error))))
+
+;; Exercise TAR, TAR.GZ, PAX, tar_checked, disk binary roundtrips, and corrupt-input rejection.
+(def- check-tar () -> str (!fs !fs-ro)
+  (let* ((ents (ustar-entries))
+         (tar-raw (g/must "tar-pack" (arc/tar-pack ents)))
+         (tgz-raw (g/must "targz-pack" (arc/targz-pack-level ents 6)))
+         (d-tar (g/disk-roundtrip "tar-disk" "nested_ustar.tar" tar-raw))
+         (d-tgz (g/disk-roundtrip "tgz-disk" "nested_ustar.tar.gz" tgz-raw))
+         (tar-back-bytes (read-file "nested_ustar.tar"))
+         (tgz-back-bytes (read-file "nested_ustar.tar.gz"))
+         (tar-vrc (tarc/tar-validate (g/str->u8-vec tar-back-bytes) 0 (len tar-back-bytes) 0 64 1048576 4194304))
+         (unp-tar (g/must "tar-unpack" (arc/tar-unpack tar-back-bytes)))
+         (unp-tgz (g/must "targz-unpack" (arc/targz-unpack tgz-back-bytes)))
+         (slices (g/must "tar-unpack-slices" (arc/tar-unpack-slices tar-back-bytes)))
+         (folded (fold-tar-bytes tar-back-bytes))
+         ;; PAX archive
+         (pents (pax-entries))
+         (pax-raw (g/must "tar-pack pax" (arc/tar-pack pents)))
+         (d-pax (g/disk-roundtrip "pax-disk" "nested_pax.tar" pax-raw))
+         (pax-vrc (tarc/tar-validate (g/str->u8-vec pax-raw) 0 (len pax-raw) (tarc/FLAG-ALLOW-PAX) 64 1048576 4194304))
+         (unp-pax (g/must "tar-unpack pax" (arc/tar-unpack pax-raw)))
+         (corrupt (cat (sub tar-raw 0 200) (bytes-byte (fxxor (byte tar-raw 200) 255)) (sub tar-raw 201 (len tar-raw))))
+         (corrupt-err (match (arc/tar-unpack corrupt) ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (corrupt-vrc (tarc/tar-validate (g/str->u8-vec corrupt) 0 (len corrupt) 0 64 1048576 4194304)))
+    (g/verify "tar_checked ustar ok" (fx= tar-vrc (len tar-back-bytes)))
+    (g/verify "tar slices match" (check-slices tar-back-bytes slices ents))
+    (g/verify "tar_checked pax ok" (fx= pax-vrc (len pax-raw)))
+    (g/verify "tar corrupt rejected" (not (equal corrupt-err "unexpected-ok")))
+    (g/verify "tar_checked rejects corrupt" (fx< corrupt-vrc 0))
+    (cat (g/digest-line "tar-ustar" tar-raw)
+         (g/digest-line "targz-ustar" tgz-raw)
+         (g/digest-line "tar-pax" pax-raw)
+         (g/line-kv "tar-fold-bytes" (str folded))
+         (g/line-kv "tar-checked-rc" (cat (str tar-vrc) "/" (str pax-vrc) "/" (str corrupt-vrc)))
+         (check-entries "tar-unp" unp-tar ents t)
+         (check-entries "tgz-unp" unp-tgz ents t)
+         (check-entries "pax-unp" unp-pax pents t)
+         (g/line-kv "tar-corrupt-err" corrupt-err)
+         d-tar d-tgz d-pax)))
+
+;; Exercise PKZIP STORED and DEFLATE packing, disk binary roundtrips, zip_checked, comments, and corrupt-input rejection.
+(def- check-zip () -> str (!fs !fs-ro)
+  (let* ((ents (ustar-entries))
+         (comment "win64-linux-bit-exact-zip-comment")
+         (opts-stored (arc/make-zippackopts (arc/zip-method-stored) 0 comment))
+         (opts-def1 (arc/make-zippackopts (arc/zip-method-deflate) 1 comment))
+         (opts-def6 (arc/make-zippackopts (arc/zip-method-deflate) 6 comment))
+         (z-stored (g/must "zip-pack stored" (arc/zip-pack-opts ents opts-stored)))
+         (z-def1 (g/must "zip-pack def1" (arc/zip-pack-opts ents opts-def1)))
+         (z-def6 (g/must "zip-pack def6" (arc/zip-pack-opts ents opts-def6)))
+         (d-st (g/disk-roundtrip "zip-stored-disk" "nested_stored.zip" z-stored))
+         (d-d6 (g/disk-roundtrip "zip-def6-disk" "nested_def6.zip" z-def6))
+         (st-back (read-file "nested_stored.zip"))
+         (d6-back (read-file "nested_def6.zip"))
+         (v-st (zipc/zip-validate-archive (g/str->u8-vec st-back) 0 (len st-back) (zipc/FLAG-STORED-ONLY) 64 4194304 2000))
+         (v-d6 (zipc/zip-validate-archive (g/str->u8-vec d6-back) 0 (len d6-back) 0 64 4194304 2000))
+         (unp-st (g/must "zip-unpack stored" (arc/zip-unpack st-back)))
+         (unp-d1 (g/must "zip-unpack def1" (arc/zip-unpack z-def1)))
+         (unp-d6 (g/must "zip-unpack def6" (arc/zip-unpack d6-back)))
+         (got-cmt (g/must "zip-comment" (arc/zip-comment d6-back)))
+         ;; Flip a byte in the first non-empty file payload inside the stored zip to verify CRC mismatch detection.
+         (bad-pos (fxshr (len st-back) 2))
+         (bad-zip (cat (sub st-back 0 bad-pos) (bytes-byte (fxxor (byte st-back bad-pos) 255)) (sub st-back (fx+ bad-pos 1) (len st-back))))
+         (bad-err (match (arc/zip-unpack bad-zip) ((res/Err m) m) ((res/Ok _) "unexpected-ok"))))
+    (g/verify "zip_checked stored ok" (fx= v-st (len st-back)))
+    (g/verify "zip_checked deflate ok" (fx= v-d6 (len d6-back)))
+    (g/verify "zip comment match" (equal got-cmt comment))
+    (g/verify "zip corrupt rejected" (not (equal bad-err "unexpected-ok")))
+    (cat (g/digest-line "zip-stored" z-stored)
+         (g/digest-line "zip-def1" z-def1)
+         (g/digest-line "zip-def6" z-def6)
+         (g/line-kv "zip-checked-rc" (cat (str v-st) "/" (str v-d6)))
+         (g/line-kv "zip-comment" got-cmt)
+         (check-entries "zip-st" unp-st ents nil)
+         (check-entries "zip-d1" unp-d1 ents nil)
+         (check-entries "zip-d6" unp-d6 ents nil)
+         (g/line-kv "zip-corrupt-err" bad-err)
+         d-st d-d6)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (g/finish (cat (check-tar) (check-zip) (check-unpack-paths) (check-unpack-limits))))

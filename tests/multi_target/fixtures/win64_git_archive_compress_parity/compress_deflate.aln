@@ -1,0 +1,153 @@
+;;; Deflate, zlib, gzip, streaming inflate, and gzip_checked parity fixture.
+
+(import result :as res)
+(import deflate :as z)
+(import deflate_stream :as ds)
+(import inflate_stream :as infs)
+(import gzip_checked :as gzc)
+(import ga_show :as g)
+
+;; Verify incremental crc32-update and adler32-update match one-shot over split boundaries.
+(def- check-checksums ((items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items))) (n (len data)) (mid (fxshr n 1))
+           (c-all (z/crc32 data))
+           (c-inc (z/crc32-update (z/crc32-update 0 (sub data 0 mid)) (sub data mid n)))
+           (a-all (z/adler32 data))
+           (a-inc (z/adler32-update (z/adler32-update 1 (sub data 0 mid)) (sub data mid n))))
+      (g/verify (cat "crc32-inc " name) (fx= c-all c-inc))
+      (g/verify (cat "adler32-inc " name) (fx= a-all a-inc))
+      (cat (g/line-kv (cat "crc32 " name) (str c-all))
+           (g/line-kv (cat "adler32 " name) (str a-all))
+           (check-checksums (cdr items))))))
+
+;; Roundtrip raw deflate across levels for one corpus entry.
+(def- check-raw-levels ((name str) (data str) (levels (list i64))) -> str
+  (if (null levels) ""
+    (let* ((lv (car levels)) (tag (cat "deflate-L" (str lv) " " name))
+           (wire (z/deflate-compress-level data lv))
+           (back (g/must tag (z/deflate-decompress wire))))
+      (g/verify (cat tag " roundtrip") (equal back data))
+      (cat (g/digest-line tag wire) (check-raw-levels name data (cdr levels))))))
+
+;; Roundtrip raw deflate, zlib, gzip, and checked framing across every corpus buffer.
+(def- check-corpus ((items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items)))
+           (raw-lines (check-raw-levels name data (list 0 1 6 9)))
+           (z1 (z/zlib-compress-level data 1))
+           (z6 (z/zlib-compress data))
+           (g1 (z/gzip-compress-level data 1))
+           (g6 (z/gzip-compress data))
+           (zb1 (g/must (cat "zlib-L1 " name) (z/zlib-decompress z1)))
+           (zb6 (g/must (cat "zlib-L6 " name) (z/zlib-decompress z6)))
+           (gb1 (g/must (cat "gzip-L1 " name) (z/gzip-decompress g1)))
+           (gb6 (g/must (cat "gzip-L6 " name) (z/gzip-decompress g6)))
+           (zv (gzc/zlib-validate (g/str->u8-vec z6) 0 (len z6) 0))
+           (gv (gzc/gzip-validate-single (g/str->u8-vec g6) 0 (len g6) 0 1024 1024 1048576 2000)))
+      (g/verify (cat "zlib-L1 rt " name) (equal zb1 data))
+      (g/verify (cat "zlib-L6 rt " name) (equal zb6 data))
+      (g/verify (cat "gzip-L1 rt " name) (equal gb1 data))
+      (g/verify (cat "gzip-L6 rt " name) (equal gb6 data))
+      (g/verify (cat "zlib-checked " name) (fx> zv 0))
+      (g/verify (cat "gzip-checked " name) (fx> gv 0))
+      (cat raw-lines
+           (g/digest-line (cat "zlib-L1 " name) z1)
+           (g/digest-line (cat "zlib-L6 " name) z6)
+           (g/digest-line (cat "gzip-L1 " name) g1)
+           (g/digest-line (cat "gzip-L6 " name) g6)
+           (g/line-kv (cat "checked-rc " name) (cat (str zv) "/" (str gv)))
+           (check-corpus (cdr items))))))
+
+;; Build sliced intervals of stride bytes across [0..n).
+(def- make-slices ((pos i64) (n i64) (stride i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= pos n) (reverse acc)
+    (let ((hi (if (fx> (fx+ pos stride) n) n (fx+ pos stride))))
+      (make-slices hi n stride (cons (cons pos hi) acc)))))
+
+;; Push all bytes of an immutable u8-vec page into sb.
+(def- push-u8-page ((pg u8-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb (push-u8-page pg (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref pg i)))))
+
+;; Join vec of u8-vec pages returned by zlib-stream-inflate-chunks into one string.
+(def- join-pages ((pages (vec u8-vec)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len pages)) (strbuf-to-str sb)
+    (let* ((pg (at pages i)) (n (u8-vec-len pg)))
+      (join-pages pages (fx+ i 1) (push-u8-page pg 0 n sb)))))
+
+;; Drive inflate-stream-step! across fixed input chunk sizes and max-chunk output caps.
+(def- drive-inflate-stream ((st infs/InflateStream) (raw str) (pos i64) (in-step i64) (out-step i64) (sb !strbuf)) -> str
+  (if (infs/inflate-stream-done-p st)
+    (strbuf-to-str sb)
+    (let* ((n (len raw))
+           (hi (if (fx> (fx+ pos in-step) n) n (fx+ pos in-step)))
+           (chunk (sub raw pos hi))
+           ((st1 infs/InflateStream) (infs/inflate-stream-step! st chunk 0 out-step)))
+      (match (infs/inflate-stream-out st1)
+        ((res/Err _) (error "[FAIL] inflate-stream error"))
+        ((res/Ok step)
+         (let* ((bs (match step ((infs/InflateStep b _ _) b)))
+                (used (match step ((infs/InflateStep _ c _) c)))
+                (done (match step ((infs/InflateStep _ _ d) d)))
+                ((sb1 !strbuf) (strbuf-push-str! sb bs)))
+           (if done (strbuf-to-str sb1)
+             (drive-inflate-stream st1 raw (fx+ pos used) in-step out-step sb1))))))))
+
+;; Exercise gzip options, concatenated gzip streams, -into! APIs, streaming inflaters, and error paths.
+(def- check-advanced ((items (list (pair str str)))) -> str (!fs !fs-ro)
+  (let* ((tricky (g/binary-tricky-bytes))
+         (struct-big (g/make-structured 350))
+         (opts (z/make-gzipopts "sample.bin" "win64-parity" (cat "EX" (bytes-byte 2) (bytes-byte 0) "OK") 1700000123 t))
+         (gz-opts (g/must "gzip-opts" (z/gzip-compress-opts tricky 6 opts)))
+         (gz-opts-back (g/must "gzip-opts-dec" (z/gzip-decompress gz-opts)))
+         (gz-cat (cat (z/gzip-compress tricky) (z/gzip-compress struct-big)))
+         (gz-cat-back (g/must "gzip-concat" (z/gzip-decompress gz-cat)))
+         ;; -into! zero-alloc buffer paths
+         ((dst-c !u8-vec) (z/deflate-compress-into! tricky 6 (u8-vec-make (fx+ (len tricky) 128) 0)))
+         (clen (z/deflate-into-len dst-c))
+         (cwire (bytes-from-tvec dst-c 0 clen))
+         ((dst-d !u8-vec) (z/deflate-decompress-into! cwire (u8-vec-make (fx+ (len tricky) 328) 0) (fx+ (len tricky) 64)))
+         (dlen (z/deflate-into-len dst-d))
+         (dback (bytes-from-tvec dst-d 0 dlen))
+         ;; Streaming zlib chunks (odd slice stride 13)
+         (zwire (z/zlib-compress struct-big))
+         (slices (make-slices 0 (len zwire) 13 nil))
+         (zres (g/must "zlib-stream-chunks" (ds/zlib-stream-inflate-chunks zwire slices (fx+ (len struct-big) 1024) 65536)))
+         (zstream-back (join-pages (car zres) 0 (strbuf-new (cdr zres))))
+         ;; Streaming raw inflate (odd input step 7, output step 19)
+         (rwire (z/deflate-compress-level tricky 6))
+         (istream-back (drive-inflate-stream (infs/inflate-stream-init 65536 1000000 64) rwire 0 7 19 (strbuf-new (len tricky))))
+         ;; Error / security checks
+         (bad-gz (cat (sub gz-opts 0 (fx- (len gz-opts) 1)) (bytes-byte (fxxor (byte gz-opts (fx- (len gz-opts) 1)) 1))))
+         (bad-gz-rc (match (z/gzip-decompress bad-gz) ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (lim-rc (match (z/zlib-decompress-limit zwire 16) ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (single-rc (match (z/gzip-decompress-single gz-cat 1048576 64)
+                      ((res/Err (z/DeflateTrailing)) "trailing")
+                      ((res/Err _) "other-err")
+                      ((res/Ok _) "unexpected-ok")))
+         (bad-checked (gzc/gzip-validate-single (g/str->u8-vec "not-gzip-data-at-all") 0 20 0 64 64 1024 10))
+         ;; Binary file I/O roundtrip on Windows/Linux disk
+         (d1 (g/disk-roundtrip "gz-opts-file" "sample.bin.gz" gz-opts))
+         (d2 (g/disk-roundtrip "zlib-file" "struct.zlib" zwire)))
+    (g/verify "gzip-opts roundtrip" (equal gz-opts-back tricky))
+    (g/verify "gzip-concat roundtrip" (equal gz-cat-back (cat tricky struct-big)))
+    (g/verify "deflate-into! roundtrip" (equal dback tricky))
+    (g/verify "zlib-stream-chunks roundtrip" (equal zstream-back struct-big))
+    (g/verify "inflate-stream roundtrip" (equal istream-back tricky))
+    (g/verify "bad-gz rejected" (not (equal bad-gz-rc "unexpected-ok")))
+    (g/verify "limit rejected" (not (equal lim-rc "unexpected-ok")))
+    (g/verify "single trailing rejected" (equal single-rc "trailing"))
+    (g/verify "gzip_checked rejects junk" (fx< bad-checked 0))
+    (cat (g/digest-line "gzip-opts" gz-opts)
+         (g/digest-line "gzip-concat" gz-cat)
+         (g/digest-line "deflate-into" cwire)
+         (g/line-kv "zlib-stream-len" (str (cdr zres)))
+         (g/line-kv "bad-gz-err" bad-gz-rc)
+         (g/line-kv "limit-err" lim-rc)
+         (g/line-kv "single-err" single-rc)
+         (g/line-kv "checked-bad-rc" (str bad-checked))
+         d1 d2)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((items (g/corpus-items)))
+    (g/finish (cat (check-checksums items) (check-corpus items) (check-advanced items)))))

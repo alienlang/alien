@@ -1,0 +1,164 @@
+;;; Zstd, LZ4, Snappy, Bzip2, XZ, and Brotli parity fixture (with *_checked validators and disk binary I/O).
+
+(import result :as res)
+(import zstd :as zst)
+(import zstd_checked :as zstc)
+(import lz4 :as lz4)
+(import lz4_checked :as lz4c)
+(import compress.snappy :as snap)
+(import compress.bzip2 :as bz2)
+(import compress.xz :as xz)
+(import brotli :as br)
+(import ga_show :as g)
+
+;; Check Zstd across levels for one corpus entry.
+(def- zstd-levels ((name str) (data str) (levels (list i64))) -> str
+  (if (null levels) ""
+    (let* ((lv (car levels)) (tag (cat "zstd-L" (str lv) " " name))
+           (wire (g/must tag (zst/compress-level data lv)))
+           (back (g/must (cat tag " dec") (zst/decompress wire)))
+           (vrc (zstc/zstd-validate (g/str->u8-vec wire) 0 (len wire) 0 16777216 16777216 64)))
+      (g/verify (cat tag " roundtrip") (equal back data))
+      (g/verify (cat tag " checked") (fx> vrc 0))
+      (cat (g/digest-line tag wire) (zstd-levels name data (cdr levels))))))
+
+;; Copy a borrowed &u8-vec slice [pos..end) into an immutable string.
+(def- u8-slice-loop ((v &u8-vec) (pos i64) (end i64) (sb !strbuf)) -> str
+  (if (fx>= pos end) (strbuf-to-str sb)
+    (u8-slice-loop v (fx+ pos 1) end (strbuf-push-byte! sb (u8-vec-ref v pos)))))
+
+(def- u8-slice->str ((v &u8-vec) (off i64) (n i64)) -> str
+  (u8-slice-loop v off (fx+ off n) (strbuf-new n)))
+
+;; Zstd corpus + CCtx/ZCtx reuse + error rejections + disk binary I/O.
+(def- check-zstd ((items (list (pair str str)))) -> str (!fs !fs-ro)
+  (let* ((body (check-zstd-items items))
+         (tricky (g/binary-tricky-bytes))
+         (rep (g/make-repetitive 400))
+         (noise (g/make-noise 424242 20000))
+         ;; Context reuse across three distinct payloads must match stateless compress-level byte-for-byte.
+         ((cc0 zst/CCtx) (zst/make-cctx 3))
+         ((cc1 zst/CCtx) (zst/compress-into-cctx! cc0 tricky 0 (len tricky) 3))
+         (w1 (u8-slice->str (zst/cctx-output cc1) 0 (zst/cctx-compressed-len cc1)))
+         ((cc2 zst/CCtx) (zst/compress-into-cctx! cc1 rep 0 (len rep) 3))
+         (w2 (u8-slice->str (zst/cctx-output cc2) 0 (zst/cctx-compressed-len cc2)))
+         ((cc3 zst/CCtx) (zst/compress-into-cctx! cc2 noise 0 (len noise) 3))
+         (w3 (u8-slice->str (zst/cctx-output cc3) 0 (zst/cctx-compressed-len cc3)))
+         ((zc0 zst/ZCtx) (zst/make-zctx 65536))
+         ((zc1 zst/ZCtx) (zst/decompress-into-zctx! zc0 w1))
+         (b1 (u8-slice->str (zst/zctx-output zc1) 0 (zst/zctx-decoded-len zc1)))
+         ((zc2 zst/ZCtx) (zst/decompress-into-zctx! zc1 w2))
+         (b2 (u8-slice->str (zst/zctx-output zc2) 0 (zst/zctx-decoded-len zc2)))
+         ((zc3 zst/ZCtx) (zst/decompress-into-zctx! zc2 w3))
+         (b3 (u8-slice->str (zst/zctx-output zc3) 0 (zst/zctx-decoded-len zc3)))
+         (bad-magic (match (zst/decompress "not-zstd-frame") ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (bad-trunc (match (zst/decompress (sub w2 0 (fx- (len w2) 3))) ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (bad-checked (zstc/zstd-validate (g/str->u8-vec "bad-frame") 0 9 0 1048576 1048576 16))
+         (d1 (g/disk-roundtrip "zstd-file" "rep.zst" w2)))
+    (g/verify "zstd zctx reuse 1" (equal b1 tricky))
+    (g/verify "zstd zctx reuse 2" (equal b2 rep))
+    (g/verify "zstd zctx reuse 3" (equal b3 noise))
+    (g/verify "zstd cctx==stateless" (equal w2 (g/must "stateless" (zst/compress-level rep 3))))
+    (g/verify "zstd bad magic" (not (equal bad-magic "unexpected-ok")))
+    (g/verify "zstd bad trunc" (not (equal bad-trunc "unexpected-ok")))
+    (g/verify "zstd checked bad" (fx< bad-checked 0))
+    (cat body
+         (g/digest-line "zstd-cctx-w1" w1)
+         (g/digest-line "zstd-cctx-w2" w2)
+         (g/digest-line "zstd-cctx-w3" w3)
+         (g/line-kv "zstd-bad-magic" bad-magic)
+         (g/line-kv "zstd-bad-trunc" bad-trunc)
+         (g/line-kv "zstd-checked-bad" (str bad-checked))
+         d1)))
+
+(def- check-zstd-items ((items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items)))
+           (xh (str (zst/xxh64 data)))
+           (lvs (list 1 3 6 13)))
+      (cat (g/line-kv (cat "xxh64 " name) xh)
+           (zstd-levels name data lvs)
+           (check-zstd-items (cdr items))))))
+
+;; LZ4 block + checked canonical frame + frame-decompress + disk binary I/O.
+(def- check-lz4-items ((items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items)))
+           (xh (lz4/xxh32 data))
+           (blk (g/must (cat "lz4-blk " name) (lz4/block-compress data)))
+           (back (g/must (cat "lz4-blk-dec " name) (lz4/block-decompress blk)))
+           ;; Canonical uncompressed LZ4 frame via lz4_checked, validated & decoded by lz4/frame-decompress.
+           (u8 (g/str->u8-vec data))
+           (fsz (lz4c/lz4-encode-uncomp-size (len data)))
+           ((fdst !u8-vec) (lz4c/lz4-encode-uncomp-into u8 0 (len data) (u8-vec-make fsz 0) 0))
+           (fstr (g/u8-vec->str fdst fsz))
+           (vrc (lz4c/lz4-validate-frame (g/str->u8-vec fstr) 0 fsz 0 1048576 32))
+           (fback (g/must (cat "lz4-frame-dec " name) (lz4/frame-decompress fstr))))
+      (g/verify (cat "lz4 block rt " name) (equal back data))
+      (g/verify (cat "lz4 checked frame " name) (fx= vrc fsz))
+      (g/verify (cat "lz4 frame rt " name) (equal fback data))
+      (cat (g/line-kv (cat "xxh32 " name) (str xh))
+           (g/digest-line (cat "lz4-blk " name) blk)
+           (g/digest-line (cat "lz4-frm " name) fstr)
+           (check-lz4-items (cdr items))))))
+
+(def- check-lz4 ((items (list (pair str str)))) -> str (!fs !fs-ro)
+  (let* ((body (check-lz4-items items))
+         (tricky (g/binary-tricky-bytes))
+         (blk (g/must "lz4-disk-blk" (lz4/block-compress tricky)))
+         (bad-blk (match (lz4/block-decompress (cat (bytes-byte 20) "a" (bytes-byte 0) (bytes-byte 0) (bytes-byte 80) "bcdef"))
+                    ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (bad-frm (match (lz4/frame-decompress (cat (bytes-byte 4) (bytes-byte 34) (bytes-byte 77) (bytes-byte 24) (bytes-byte 96) (bytes-byte 64) (bytes-byte 0)))
+                    ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (d1 (g/disk-roundtrip "lz4-file" "tricky.lz4blk" blk)))
+    (g/verify "lz4 bad blk" (not (equal bad-blk "unexpected-ok")))
+    (g/verify "lz4 bad frm" (not (equal bad-frm "unexpected-ok")))
+    (cat body (g/line-kv "lz4-bad-blk" bad-blk) (g/line-kv "lz4-bad-frm" bad-frm) d1)))
+
+;; Snappy raw + framed across all corpus items.
+(def- check-snappy ((items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items)))
+           (raw (g/must (cat "snappy " name) (snap/compress data)))
+           (back (g/must (cat "snappy-dec " name) (snap/decompress raw)))
+           (frm (g/must (cat "snappy-frm " name) (snap/compress-framed data)))
+           (fback (g/must (cat "snappy-frm-dec " name) (snap/decompress-framed frm))))
+      (g/verify (cat "snappy rt " name) (equal back data))
+      (g/verify (cat "snappy-frm rt " name) (equal fback data))
+      (cat (g/digest-line (cat "snappy-raw " name) raw)
+           (g/digest-line (cat "snappy-frm " name) frm)
+           (check-snappy (cdr items))))))
+
+;; Bzip2, XZ, and Brotli across focused representative buffers (fast under Wine).
+(def- check-extra-codecs () -> str
+  (let* ((dict (g/must "brotli-dict" (br/brotli-dict-load)))
+         (cases (list
+                  (cons "empty" "")
+                  (cons "binary" (g/binary-tricky-bytes))
+                  (cons "repetitive" (g/make-repetitive 120))
+                  (cons "structured" (g/make-structured 150))
+                  (cons "incompressible" (g/make-noise 777777 8192)))))
+    (check-extra-loop dict cases)))
+
+(def- check-extra-loop ((dict br/BrotliDict) (items (list (pair str str)))) -> str
+  (if (null items) ""
+    (let* ((name (car (car items))) (data (cdr (car items)))
+           (bz (g/must (cat "bzip2 " name) (bz2/bzip2-encode data)))
+           (bzb (g/must (cat "bzip2-dec " name) (bz2/bzip2-decode bz)))
+           (xzw (g/must (cat "xz " name) (xz/xz-encode data)))
+           (xzb (g/must (cat "xz-dec " name) (xz/xz-decode xzw)))
+           (brw (g/must (cat "brotli " name) (br/brotli-compress data)))
+           (brb (match (br/brotli-decompress-limits dict brw 1048576 16777216)
+                  ((br/BrotliOk out) out)
+                  (_ (error (cat "[FAIL] brotli-dec " name))))))
+      (g/verify (cat "bzip2 rt " name) (equal bzb data))
+      (g/verify (cat "xz rt " name) (equal xzb data))
+      (g/verify (cat "brotli rt " name) (equal brb data))
+      (cat (g/digest-line (cat "bzip2 " name) bz)
+           (g/digest-line (cat "xz " name) xzw)
+           (g/digest-line (cat "brotli " name) brw)
+           (check-extra-loop dict (cdr items))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((items (g/corpus-items)))
+    (g/finish (cat (check-zstd items) (check-lz4 items) (check-snappy items) (check-extra-codecs)))))

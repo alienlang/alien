@@ -1,0 +1,667 @@
+;;; Pure-Alien Git (obj, pack, index, rev, fs) and text.diff parity fixture,
+;;; including on-disk binary .git repository materialization and mmap/read verification.
+
+(import result :as res)
+(import deflate :as zlib)
+(import crypto_hash :as ch)
+(import text.diff :as df)
+(import git.git_obj :as obj)
+(import git.git_pack :as pk)
+(import git.git_index :as ix)
+(import git.git_rev :as rev)
+(import git.git :as g)
+(import git.git_fs :as gfs)
+(import ga_show :as s)
+
+;; ---- Binary encoding helpers for synthetic Git objects, packfiles, indices, and DIRC ----
+
+(def- push-be16 ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+(def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+(def- push-be64 ((sb !strbuf) (v i64)) -> !strbuf
+  (push-be32 (push-be32 sb (fxshr v 32)) (fxand v 4294967295)))
+
+(def- push-leb128 ((sb !strbuf) (v i64)) -> !strbuf
+  (let ((lo (fxand v 127)) (rest (fxshr v 7)))
+    (if (fx= rest 0) (strbuf-push-byte! sb lo)
+      (push-leb128 (strbuf-push-byte! sb (fxor lo 128)) rest))))
+
+(def- encode-pack-hdr ((tcode i64) (sz i64)) -> str
+  (let* ((b0 (fxor (fxshl (fxand tcode 7) 4) (fxand sz 15)))
+         (rest (fxshr sz 4)))
+    (if (fx= rest 0) (bytes-byte b0)
+      (strbuf-to-str (push-leb128 (strbuf-push-byte! (strbuf-new 10) (fxor b0 128)) rest)))))
+
+(def- encode-ofs-bytes ((v i64) (acc (list i64))) -> (list i64)
+  (let ((rem (fx- (fxshr v 7) 1)))
+    (if (fx< rem 0) acc (encode-ofs-bytes rem (cons (fxor (fxand rem 127) 128) acc)))))
+
+(def- push-byte-list ((sb !strbuf) (bs (list i64))) -> !strbuf
+  (if (null bs) sb (push-byte-list (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+(def- encode-ofs-delta ((neg i64)) -> str
+  (strbuf-to-str (push-byte-list (strbuf-new 10) (encode-ofs-bytes neg (list (fxand neg 127))))))
+
+(def- make-loose ((kind obj/GitObjType) (body str)) -> str
+  (zlib/zlib-compress (cat (obj/obj-type-name kind) " " (str (len body)) (bytes-byte 0) body)))
+
+(def- make-tree-entry ((mode-ascii str) (name str) (oid20 str)) -> str
+  (cat mode-ascii " " name (bytes-byte 0) oid20))
+
+(def- make-delta ((src-sz i64) (dst-sz i64) (ops str)) -> str
+  (let* (((sb0 !strbuf) (push-leb128 (strbuf-new (fx+ 16 (len ops))) src-sz))
+         ((sb1 !strbuf) (push-leb128 sb0 dst-sz)))
+    (strbuf-to-str (strbuf-push-str! sb1 ops))))
+
+(def- delta-copy-op ((cp-off i64) (cp-sz i64)) -> str
+  (let* ((sz-enc (if (fx= cp-sz 65536) 0 cp-sz))
+         (b0 (fxand cp-off 255)) (b1 (fxand (fxshr cp-off 8) 255))
+         (b2 (fxand (fxshr cp-off 16) 255)) (b3 (fxand (fxshr cp-off 24) 255))
+         (s0 (fxand sz-enc 255)) (s1 (fxand (fxshr sz-enc 8) 255)) (s2 (fxand (fxshr sz-enc 16) 255))
+         (cmd (fxor 128
+                    (fxor (if (fx= b0 0) 0 1)
+                          (fxor (if (fx= b1 0) 0 2)
+                                (fxor (if (fx= b2 0) 0 4)
+                                      (fxor (if (fx= b3 0) 0 8)
+                                            (fxor (if (fx= s0 0) 0 16)
+                                                  (fxor (if (fx= s1 0) 0 32)
+                                                        (if (fx= s2 0) 0 64)))))))))
+         ((sb !strbuf) (strbuf-push-byte! (strbuf-new 8) cmd))
+         ((sb !strbuf) (if (fx= b0 0) sb (strbuf-push-byte! sb b0)))
+         ((sb !strbuf) (if (fx= b1 0) sb (strbuf-push-byte! sb b1)))
+         ((sb !strbuf) (if (fx= b2 0) sb (strbuf-push-byte! sb b2)))
+         ((sb !strbuf) (if (fx= b3 0) sb (strbuf-push-byte! sb b3)))
+         ((sb !strbuf) (if (fx= s0 0) sb (strbuf-push-byte! sb s0)))
+         ((sb !strbuf) (if (fx= s1 0) sb (strbuf-push-byte! sb s1)))
+         ((sb !strbuf) (if (fx= s2 0) sb (strbuf-push-byte! sb s2))))
+    (strbuf-to-str sb)))
+
+(def- delta-ins-op ((lit str)) -> str (cat (bytes-byte (len lit)) lit))
+
+(def- insert-idx-row ((row (tuple str i64 i64)) (rows (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
+  (cond
+    ((null rows) (list row))
+    ((fx< (g/oid-compare (at row 0) (at (car rows) 0)) 0) (cons row rows))
+    (t (cons (car rows) (insert-idx-row row (cdr rows))))))
+
+(def- sort-idx-rows ((rows (list (tuple str i64 i64))) (acc (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
+  (if (null rows) acc (sort-idx-rows (cdr rows) (insert-idx-row (car rows) acc))))
+
+(def- count-le-byte ((rows (list (tuple str i64 i64))) (b i64) (acc i64)) -> i64
+  (cond
+    ((null rows) acc)
+    ((fx<= (byte (at (car rows) 0) 0) b) (count-le-byte (cdr rows) b (fx+ acc 1)))
+    (t acc)))
+
+(def- push-fanout ((sb !strbuf) (rows (list (tuple str i64 i64))) (b i64)) -> !strbuf
+  (if (fx= b 256) sb (push-fanout (push-be32 sb (count-le-byte rows b 0)) rows (fx+ b 1))))
+
+(def- push-idx-oids ((sb !strbuf) (rows (list (tuple str i64 i64)))) -> !strbuf
+  (if (null rows) sb (push-idx-oids (strbuf-push-str! sb (at (car rows) 0)) (cdr rows))))
+
+(def- push-idx-crcs ((sb !strbuf) (rows (list (tuple str i64 i64)))) -> !strbuf
+  (if (null rows) sb (push-idx-crcs (push-be32 sb (at (car rows) 1)) (cdr rows))))
+
+(def- push-idx-off32 ((sb !strbuf) (rows (list (tuple str i64 i64))) (idx i64) (force64 bool)) -> !strbuf
+  (if (null rows) sb
+    (push-idx-off32 (push-be32 sb (if force64 (fxor 2147483648 idx) (at (car rows) 2))) (cdr rows) (fx+ idx 1) force64)))
+
+(def- push-idx-off64 ((sb !strbuf) (rows (list (tuple str i64 i64)))) -> !strbuf
+  (if (null rows) sb (push-idx-off64 (push-be64 sb (at (car rows) 2)) (cdr rows))))
+
+(def- build-idx-v2 ((rows-in (list (tuple str i64 i64))) (pack-sha str) (force64 bool)) -> str
+  (let* ((rows (sort-idx-rows rows-in nil))
+         ((sb !strbuf) (strbuf-new 2048))
+         ((sb !strbuf) (push-be32 sb 4285812579))
+         ((sb !strbuf) (push-be32 sb 2))
+         ((sb !strbuf) (push-fanout sb rows 0))
+         ((sb !strbuf) (push-idx-oids sb rows))
+         ((sb !strbuf) (push-idx-crcs sb rows))
+         ((sb !strbuf) (push-idx-off32 sb rows 0 force64))
+         ((sb !strbuf) (if force64 (push-idx-off64 sb rows) sb))
+         ((sb !strbuf) (strbuf-push-str! sb pack-sha))
+         (body (strbuf-to-str sb)))
+    (cat body (ch/sha1 body))))
+
+(def- finish-pack ((cnt i64) (entries-raw str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 32 (len entries-raw))))
+         ((sb !strbuf) (strbuf-push-str! sb "PACK"))
+         ((sb !strbuf) (push-be32 sb 2))
+         ((sb !strbuf) (push-be32 sb cnt))
+         ((sb !strbuf) (strbuf-push-str! sb entries-raw))
+         (body (strbuf-to-str sb)))
+    (cat body (ch/sha1 body))))
+
+(def- push-nuls ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-nuls (strbuf-push-byte! sb 0) (fx- n 1))))
+
+(def- make-dirc-entry ((mode i64) (oid20 str) (stage i64) (assume bool)
+                       (ext bool) (skip-wt bool) (ita bool) (name str)) -> str
+  (let* ((nlen (len name))
+         (flags (fxor (fxor (if assume 32768 0) (if ext 16384 0))
+                      (fxor (fxshl (fxand stage 3) 12) (if (fx< nlen 4095) nlen 4095))))
+         (ext-flags (fxor (if skip-wt 16384 0) (if ita 8192 0)))
+         (hdr-len (if ext 64 62))
+         (raw-len (fx+ (fx+ hdr-len nlen) 1))
+         (pad-total (fxand (fx+ raw-len 7) -8))
+         (nuls (fx- pad-total (fx+ hdr-len nlen)))
+         ((sb !strbuf) (strbuf-new pad-total))
+         ((sb !strbuf) (push-be32 sb 1700000001))
+         ((sb !strbuf) (push-be32 sb 123))
+         ((sb !strbuf) (push-be32 sb 1700000002))
+         ((sb !strbuf) (push-be32 sb 456))
+         ((sb !strbuf) (push-be32 sb 1))
+         ((sb !strbuf) (push-be32 sb 2))
+         ((sb !strbuf) (push-be32 sb mode))
+         ((sb !strbuf) (push-be32 sb 1000))
+         ((sb !strbuf) (push-be32 sb 1000))
+         ((sb !strbuf) (push-be32 sb 42))
+         ((sb !strbuf) (strbuf-push-str! sb oid20))
+         ((sb !strbuf) (push-be16 sb flags))
+         ((sb !strbuf) (if ext (push-be16 sb ext-flags) sb))
+         ((sb !strbuf) (strbuf-push-str! sb name))
+         ((sb !strbuf) (push-nuls sb nuls)))
+    (strbuf-to-str sb)))
+
+(def- finish-index ((ver i64) (cnt i64) (body str) (ext str)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ 32 (fx+ (len body) (len ext)))))
+         ((sb !strbuf) (strbuf-push-str! sb "DIRC"))
+         ((sb !strbuf) (push-be32 sb ver))
+         ((sb !strbuf) (push-be32 sb cnt))
+         ((sb !strbuf) (strbuf-push-str! sb body))
+         ((sb !strbuf) (strbuf-push-str! sb ext))
+         (pre (strbuf-to-str sb)))
+    (cat pre (ch/sha1 pre))))
+
+(def- push-parent-lines ((sb !strbuf) (parents (list str))) -> !strbuf
+  (if (null parents) sb
+    (let* (((s1 !strbuf) (strbuf-push-str! sb "parent "))
+           ((s2 !strbuf) (obj/oid-push-hex! s1 (car parents)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 10)))
+      (push-parent-lines s3 (cdr parents)))))
+
+(def- mk-commit-body ((tree-oid str) (parents (list str)) (ts i64) (msg str)) -> str
+  (let* (((sb !strbuf) (strbuf-new 256))
+         ((sb !strbuf) (strbuf-push-str! sb "tree "))
+         ((sb !strbuf) (obj/oid-push-hex! sb tree-oid))
+         ((sb !strbuf) (strbuf-push-byte! sb 10))
+         ((sb !strbuf) (push-parent-lines sb parents))
+         ((sb !strbuf) (strbuf-push-str! sb "author Dev <d@example.org> "))
+         ((sb !strbuf) (strbuf-push-i64! sb ts))
+         ((sb !strbuf) (strbuf-push-str! sb " +0000\ncommitter Dev <d@example.org> "))
+         ((sb !strbuf) (strbuf-push-i64! sb ts))
+         ((sb !strbuf) (strbuf-push-str! sb " +0000\n\n"))
+         ((sb !strbuf) (strbuf-push-str! sb msg)))
+    (strbuf-to-str sb)))
+
+;; Lexicographic byte comparison and string sort for deterministic ref/OID reporting.
+(def- str-lt-at? ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) nil)
+    ((fx>= i (len a)) t)
+    ((fx>= i (len b)) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-at? a b (fx+ i 1)))))
+
+(def- insert-str ((x str) (xs (list str))) -> (list str)
+  (cond ((null xs) (list x)) ((str-lt-at? x (car xs) 0) (cons x xs)) (t (cons (car xs) (insert-str x (cdr xs))))))
+
+(def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (sort-strs (cdr xs) (insert-str (car xs) acc))))
+
+(def- oids->hex-csv ((xs (list str))) -> str
+  (if (null xs) ""
+    (cat (g/oid-to-hex (car xs)) (if (null (cdr xs)) "" ",") (oids->hex-csv (cdr xs)))))
+
+(def- fmt-refs ((m (map str str)) (ks (list str))) -> str
+  (if (null ks) ""
+    (cat (car ks) "=" (g/oid-to-hex (get m (car ks))) ";" (fmt-refs m (cdr ks)))))
+
+(def- fmt-tree-diffs ((ds (list rev/GitTreeDiffEntry))) -> str
+  (if (null ds) ""
+    (let ((d (car ds)))
+      (cat (str (rev/gittreediffentry-status d)) ":" (rev/gittreediffentry-path d) ":"
+           (str (rev/gittreediffentry-old-mode d)) "->" (str (rev/gittreediffentry-new-mode d)) ":"
+           (g/oid-to-hex (rev/gittreediffentry-old-oid d)) "->"
+           (g/oid-to-hex (rev/gittreediffentry-new-oid d)) ";"
+           (fmt-tree-diffs (cdr ds))))))
+
+;; ---- Part A: Pure text.diff (Myers, patience, GNU, unified apply/reverse, 3-way merge) ----
+
+(def- check-diff () -> str
+  (let* ((a (cat "alpha\r\nbeta\r\ngamma\ncommon" (bytes-byte 0) "nul\ntail-no-eol"))
+         (b (cat "alpha\r\nbeta-mod\r\ngamma\ninserted\ncommon" (bytes-byte 0) "nul\ntail-changed"))
+         (dm (s/must "diff-myers" (df/diff-lines a b)))
+         (u (s/must "unified-format" (df/unified-format "a/f.txt" "b/f.txt" a b)))
+         (parsed (s/must "unified-parse" (df/unified-parse u)))
+         (applied (s/must "unified-apply" (df/unified-apply a u)))
+         (reverted (s/must "unified-apply-reverse" (df/unified-apply-reverse b u)))
+         (dist (df/diff-distance dm))
+         ;; 3-way merge: clean and conflict
+         (base "L1\nL2\nL3\nL4\nL5\n")
+         (ours-clean "L1-ours\nL2\nL3\nL4\nL5\n")
+         (theirs-clean "L1\nL2\nL3\nL4\nL5-theirs\n")
+         (m-clean (s/must "merge3 clean" (df/merge3 base ours-clean theirs-clean)))
+         (m-clean-txt (s/must "merge3-format clean" (df/merge3-format m-clean nil "ours" "base" "theirs")))
+         (ours-conf "L1\nL2\nL3-ours\nL4\nL5\n")
+         (theirs-conf "L1\nL2\nL3-theirs\nL4\nL5\n")
+         (m-conf (s/must "merge3 conflict" (df/merge3 base ours-conf theirs-conf)))
+         (m-conf-txt (s/must "merge3-format conflict" (df/merge3-format m-conf t "ours" "base" "theirs"))))
+    (s/verify "unified apply exact" (equal applied b))
+    (s/verify "unified reverse exact" (equal reverted a))
+    (s/verify "merge3 clean flag" (and (df/merge3-clean m-clean) (fx= (df/merge3-conflicts m-clean) 0)))
+    (s/verify "merge3 clean text" (equal m-clean-txt "L1-ours\nL2\nL3\nL4\nL5-theirs\n"))
+    (s/verify "merge3 conflict flag" (and (not (df/merge3-clean m-conf)) (fx= (df/merge3-conflicts m-conf) 1)))
+    (cat (s/line-kv "diff-dist" (str dist))
+         (s/line-kv "diff-hunks" (str (len (df/patch-hunks parsed))))
+         (s/digest-line "diff-unified" u)
+         (s/digest-line "merge3-clean" m-clean-txt)
+         (s/digest-line "merge3-conflict" m-conf-txt))))
+
+;; Compare and replay edit scripts on inputs that distinguish the algorithms.
+(def- check-diff-variants ((label str) (a str) (b str) (alternate df/Diff)
+                           (myers-distance i64) (alternate-distance i64)) -> str
+  (let* ((myers (s/must "diff-myers" (df/diff-lines a b)))
+         (mp (s/must "myers patch" (df/diff-to-patch myers "a" "b" 3)))
+         (ap (s/must "alternate patch" (df/diff-to-patch alternate "a" "b" 3)))
+         (mw (s/must "myers render" (df/unified-render mp 10000)))
+         (aw (s/must "alternate render" (df/unified-render ap 10000))))
+    (s/verify (cat label " differs from Myers") (not (equal mw aw)))
+    (s/verify (cat label " expected distances")
+      (and (fx= (df/diff-distance myers) myers-distance)
+           (fx= (df/diff-distance alternate) alternate-distance)))
+    (s/verify (cat label " replays")
+      (equal (s/must "apply alternate edits" (df/diff-apply-edits alternate)) b))
+    (cat (s/digest-line (cat label "-myers") mw) (s/digest-line label aw))))
+
+;; Unique anchors and GNU's discarded repeated line each change the edit script.
+(def- check-diff-algorithms () -> str
+  (let ((pa "a\nb\na\nc\n") (pb "c\na\nb\na\n")
+        (ga (s/repeat-bytes "w0\n" 6)) (gb "w1\nw1\nw1\nw1\nw0\nw1\nw1\nw1\n"))
+    (cat (check-diff-variants "diff-patience" pa pb (s/must "patience" (df/diff-lines-patience pa pb)) 2 6)
+         (check-diff-variants "diff-gnu" ga gb (s/must "GNU" (df/diff-lines-gnu-with (df/default-limits) 3 ga gb)) 12 14))))
+
+;; ---- Part B & C: Pure GitStore + On-Disk Windows Binary .git Repository via git.git_fs ----
+
+;; Ensure a directory exists (ignores EEXIST on rerun).
+(def- ensure-dir ((p str)) -> nil (!fs !fs-ro !try)
+  (progn (xa-try (lambda () -> i64 (progn (sys-mkdir p) 0))) nil))
+
+;; Write one loose object under repo/.git/objects/xx/yyyy...
+(def- write-loose-disk ((root str) (oid20 str) (loose-bytes str)) -> nil (!fs !fs-ro !try)
+  (let* ((hx (g/oid-to-hex oid20))
+         (d (cat root "/.git/objects/" (sub hx 0 2)))
+         (p (cat d "/" (sub hx 2 40))))
+    (ensure-dir d)
+    (write-file p loose-bytes)))
+
+;; Print full SHA-256 and verify every reconstructed byte of the 64KiB copy.
+(def- check-delta64k () -> str
+  (let* ((chunk "0123456789abcdef")
+         (big-base (s/repeat-bytes chunk 4100))
+         (delta (make-delta (len big-base) 65539 (cat (delta-copy-op 0 65536) (delta-ins-op "END"))))
+         (out (s/must "apply-delta 64k" (g/apply-delta big-base delta 100000))))
+    (s/verify "delta64k exact" (equal out (cat (s/repeat-bytes chunk 4096) "END")))
+    (s/digest-line "git-delta64k" out)))
+
+;; Compare parsed objects byte-for-byte and print their metadata and content digests in wire/request order.
+(def- check-objects ((label str) (got (list obj/GitObject)) (want (list obj/GitObject))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((or (null got) (null want)) (error (cat "[FAIL] " label ": wrong object count")))
+    (t
+     (let* ((a (car got)) (b (car want))
+            (kind (obj/gitobject-kind a)) (oid (obj/gitobject-oid a))
+            (size (obj/gitobject-size a)) (data (obj/gitobject-data a)))
+       (s/verify label
+         (and (obj/obj-type-eq? kind (obj/gitobject-kind b))
+              (equal oid (obj/gitobject-oid b))
+              (fx= size (obj/gitobject-size b))
+              (equal data (obj/gitobject-data b))))
+       (cat (s/line-kv label (cat (obj/obj-type-name kind) " " (g/oid-to-hex oid) " size=" (str size) " " (s/digest-str data)))
+            (check-objects label (cdr got) (cdr want)))))))
+
+;; Check every parsed pack index row against its wire values.
+(def- check-idx-rows ((label str) (idx pk/GitIdx) (rows (list (tuple str i64 i64))) (i i64)) -> str
+  (if (null rows) ""
+    (let* ((row (car rows))
+           (oid (s/must "idx OID" (pk/idx-oid-at idx i)))
+           (crc (s/must "idx CRC" (pk/idx-crc-at idx i)))
+           (off (s/must "idx offset" (pk/idx-offset-at idx i)))
+           (found (s/must "idx find offset" (pk/idx-find-offset idx oid))))
+      (s/verify label
+        (and (equal oid (at row 0)) (fx= crc (at row 1)) (fx= off (at row 2))
+             (match found ((res/Some v) (fx= v off)) ((res/None) nil))))
+      (cat (s/line-kv label (cat (g/oid-to-hex oid) " crc=" (str crc) " offset=" (str off)))
+           (check-idx-rows label idx (cdr rows) (fx+ i 1))))))
+
+;; Parse and enumerate .idx rows in OID order, including the decoded offsets.
+(def- check-idx ((label str) (raw str) (rows (list (tuple str i64 i64)))) -> str
+  (let ((idx (s/must label (pk/idx-parse raw))))
+    (s/verify (cat label " count") (fx= (pk/gitidx-count idx) (len rows)))
+    (cat (s/line-kv (cat label "-checksums")
+           (cat (g/oid-to-hex (pk/gitidx-pack-checksum idx)) " " (g/oid-to-hex (pk/gitidx-idx-checksum idx))))
+         (check-idx-rows label idx (sort-idx-rows rows nil) 0))))
+
+;; An index-only test exercises both halves of a 64-bit offset without making a multi-GiB pack.
+(def- check-large-idx ((pack-sha str) (oid str) (crc i64)) -> str
+  (let ((rows (list (vec oid crc 4294967419))))
+    (check-idx "git-idx-large" (build-idx-v2 rows pack-sha t) rows)))
+
+;; Pack fixture shared by the pure store and filesystem checks.
+(struct PackFixture (pack pk/GitPack) (idx str) (base obj/GitObject) (ofs obj/GitObject) (ref obj/GitObject))
+
+;; Build a pack v2 with a base blob, an OFS_DELTA, and a REF_DELTA.
+(def- check-pack () -> (pair PackFixture str)
+  (let* ((p-base (cat "PackBase line1\r\nline2" (bytes-byte 0) (bytes-byte 26) "\ncommon-tail-payload\n"))
+         (p-d1 (cat "PackBase line1\r\nOFS-delta-v1" (bytes-byte 0) (bytes-byte 26) "\ncommon-tail-payload\n"))
+         (p-d2 (cat "PackBase line1\r\nOFS-delta-v1" (bytes-byte 0) (bytes-byte 26) "\nREF-delta-v2-end\n"))
+         (pb-oid (g/git-hash-object (obj/GitBlob) p-base))
+         (pd1-oid (g/git-hash-object (obj/GitBlob) p-d1))
+         (pd2-oid (g/git-hash-object (obj/GitBlob) p-d2))
+         (delta1 (make-delta (len p-base) (len p-d1)
+                   (cat (delta-copy-op 0 16) (delta-ins-op "OFS-delta-v1") (delta-copy-op 21 23))))
+         (delta2 (make-delta (len p-d1) (len p-d2)
+                   (cat (delta-copy-op 0 31) (delta-ins-op "REF-delta-v2-end\n"))))
+         (e0 (cat (encode-pack-hdr 3 (len p-base)) (zlib/zlib-compress p-base)))
+         (off0 12)
+         (off1 (fx+ off0 (len e0)))
+         (e1 (cat (encode-pack-hdr 6 (len delta1)) (encode-ofs-delta (fx- off1 off0)) (zlib/zlib-compress delta1)))
+         (off2 (fx+ off1 (len e1)))
+         (e2 (cat (encode-pack-hdr 7 (len delta2)) pd1-oid (zlib/zlib-compress delta2)))
+         (pack-raw (finish-pack 3 (cat e0 e1 e2)))
+         (pack-sha (sub pack-raw (fx- (len pack-raw) 20) (len pack-raw)))
+         (rows (list (vec pb-oid (zlib/crc32 e0) off0)
+                     (vec pd1-oid (zlib/crc32 e1) off1)
+                     (vec pd2-oid (zlib/crc32 e2) off2)))
+         (idx32-raw (build-idx-v2 rows pack-sha nil))
+         (idx64-raw (build-idx-v2 rows pack-sha t))
+         (pk32 (s/must "pack-open 32" (g/pack-open pack-raw idx32-raw)))
+         (pk64 (s/must "pack-open 64" (g/pack-open pack-raw idx64-raw)))
+         (pk-entries (s/must "pack-list-entries" (g/pack-list-entries pack-raw)))
+         (rd-d2-32 (s/must "pack-read d2 32" (g/pack-read-object pk32 pd2-oid)))
+         (rd-d2-64 (s/must "pack-read d2 64" (g/pack-read-object pk64 pd2-oid)))
+         (base (obj/make-gitobject (obj/GitBlob) pb-oid (len p-base) p-base))
+         (ofs (obj/make-gitobject (obj/GitBlob) pd1-oid (len p-d1) p-d1))
+         (ref (obj/make-gitobject (obj/GitBlob) pd2-oid (len p-d2) p-d2))
+         (bad-pack (match (g/pack-parse-header (cat (sub pack-raw 0 (fx- (len pack-raw) 1)) "X"))
+                     ((res/Err m) m) ((res/Ok _) "unexpected-ok")))
+         (bad-idx (match (g/idx-parse (cat (sub idx32-raw 0 (fx- (len idx32-raw) 1)) "X"))
+                    ((res/Err m) m) ((res/Ok _) "unexpected-ok"))))
+    (s/verify "bad pack rejected" (not (equal bad-pack "unexpected-ok")))
+    (s/verify "bad idx rejected" (not (equal bad-idx "unexpected-ok")))
+    (cons (make-packfixture pk32 idx32-raw base ofs ref)
+          (cat (check-idx "git-idx-32" idx32-raw rows)
+               (check-idx "git-idx-64" idx64-raw rows)
+               (check-large-idx pack-sha pb-oid (zlib/crc32 e0))
+               (s/digest-line "git-pack-v2" pack-raw)
+               (check-objects "git-pack-entry" pk-entries (list base ofs ref))
+               (check-objects "git-pack-reads" (list rd-d2-32 rd-d2-64) (list ref ref))
+               (s/line-kv "git-bad-pack" bad-pack)
+               (s/line-kv "git-bad-idx" bad-idx)))))
+
+;; Render all fields in a parsed DIRC entry for both parity and the filesystem comparison.
+(def- index-entry-text ((e ix/GitIndexEntry)) -> str
+  (cat (ix/gitindexentry-name e) " mode=" (str (ix/gitindexentry-mode e))
+       "/" (ix/gitindexentry-mode-str e) " stage=" (str (ix/gitindexentry-stage e))
+       " flags=" (str (ix/gitindexentry-flags e)) " assume-valid=" (str (ix/gitindexentry-assume-valid e))
+       " skip-worktree=" (str (ix/gitindexentry-skip-worktree e)) " intent-to-add=" (str (ix/gitindexentry-intent-to-add e))
+       " oid=" (g/oid-to-hex (ix/gitindexentry-oid e))
+       " ctime=" (str (ix/gitindexentry-ctime-sec e)) "/" (str (ix/gitindexentry-ctime-nsec e))
+       " mtime=" (str (ix/gitindexentry-mtime-sec e)) "/" (str (ix/gitindexentry-mtime-nsec e))
+       " dev=" (str (ix/gitindexentry-dev e)) " ino=" (str (ix/gitindexentry-ino e))
+       " uid=" (str (ix/gitindexentry-uid e)) " gid=" (str (ix/gitindexentry-gid e))
+       " size=" (str (ix/gitindexentry-file-size e))))
+
+;; Print each entry in parser order.
+(def- index-entries-text ((label str) (entries (list ix/GitIndexEntry))) -> str
+  (if (null entries) ""
+    (cat (s/line-kv label (index-entry-text (car entries)))
+         (index-entries-text label (cdr entries)))))
+
+;; Serialize the parsed version, entry count, extension directory and checksum.
+(def- index-header-text ((idx ix/GitIndex)) -> str
+  (cat (str (ix/gitindex-version idx)) " " (str (ix/gitindex-entry-count idx))
+       " " (str (ix/gitindex-extensions idx)) " " (g/oid-to-hex (ix/gitindex-checksum idx))))
+
+;; Include the parsed index header and extension directory along with its entries.
+(def- index-text ((label str) (idx ix/GitIndex)) -> str
+  (cat (s/line-kv (cat label "-header") (index-header-text idx))
+       (index-entries-text label (ix/gitindex-entries idx))))
+
+;; Compare complete serialized entry fields pairwise, including order.
+(def- same-index-entries? ((got (list ix/GitIndexEntry)) (want (list ix/GitIndexEntry))) -> bool
+  (cond
+    ((and (null got) (null want)) t)
+    ((or (null got) (null want)) nil)
+    (t (and (equal (index-entry-text (car got)) (index-entry-text (car want)))
+            (same-index-entries? (cdr got) (cdr want))))))
+
+;; Produce expected index entries directly from the fixture values, without the wire parser.
+(def- expected-index-entry ((name str) (oid str) (mode i64) (mode-str str) (flags i64)
+                            (stage i64) (assume bool) (skip-wt bool) (ita bool)) -> ix/GitIndexEntry
+  (ix/make-gitindexentry 1700000001 123 1700000002 456 1 2 mode mode-str 1000 1000 42 oid flags stage assume skip-wt ita name))
+
+;; Exercise DIRC v2 and v3 and compare each mmap-read v2 entry with the pure parser.
+(def- check-indexes ((root str) (repo gfs/GitFsRepo) (hello str) (tricky str) (packed str)) -> str (!fs !fs-ro !try)
+  (let* ((v2-ents (cat (make-dirc-entry 33188 hello 0 nil nil nil nil "a.txt")
+                       (make-dirc-entry 33261 tricky 1 t nil nil nil "bin/run.sh")
+                       (make-dirc-entry 33188 packed 0 nil nil nil nil "packed/delta2.bin")))
+         (tree-ext (cat "TREE" (strbuf-to-str (push-be32 (strbuf-new 4) 4)) "ext4"))
+         (dirc-v2 (finish-index 2 3 v2-ents tree-ext))
+         (v3-ents (cat (make-dirc-entry 33188 hello 0 nil t t nil "skip.txt")
+                       (make-dirc-entry 33188 tricky 0 nil t nil t "ita.txt")))
+         (dirc-v3 (finish-index 3 2 v3-ents ""))
+         (idx-v2 (s/must "index-parse v2" (ix/index-parse dirc-v2)))
+         (idx-v3 (s/must "index-parse v3" (ix/index-parse dirc-v3)))
+         (v2-want (list (expected-index-entry "a.txt" hello 33188 "100644" 5 0 nil nil nil)
+                        (expected-index-entry "bin/run.sh" tricky 33261 "100755" 36874 1 t nil nil)
+                        (expected-index-entry "packed/delta2.bin" packed 33188 "100644" 17 0 nil nil nil)))
+         (skip (expected-index-entry "skip.txt" hello 33188 "100644" 16392 0 nil t nil))
+         (ita (expected-index-entry "ita.txt" tricky 33188 "100644" 16391 0 nil nil t))
+         (v3-want (list skip ita))
+         (found-skip (ix/index-find-entry idx-v3 "skip.txt"))
+         (found-ita (ix/index-find-entry idx-v3 "ita.txt"))
+         (_ (write-file (cat root "/.git/index") dirc-v2))
+         (fs-index (s/must "fs-read-index" (gfs/git-fs-read-index repo)))
+         (bad-dirc (match (ix/index-parse (cat (sub dirc-v2 0 (fx- (len dirc-v2) 1)) "Z"))
+                     ((res/Err m) m) ((res/Ok _) "unexpected-ok"))))
+    (s/verify "index v2 header"
+      (and (fx= (ix/gitindex-version idx-v2) 2) (fx= (ix/gitindex-entry-count idx-v2) 3)
+           (equal (ix/gitindex-extensions idx-v2) (list (cons "TREE" 4)))
+           (equal (ix/gitindex-checksum idx-v2) (sub dirc-v2 (fx- (len dirc-v2) 20) (len dirc-v2)))))
+    (s/verify "index v3 header"
+      (and (fx= (ix/gitindex-version idx-v3) 3) (fx= (ix/gitindex-entry-count idx-v3) 2)
+           (null (ix/gitindex-extensions idx-v3))
+           (equal (ix/gitindex-checksum idx-v3) (sub dirc-v3 (fx- (len dirc-v3) 20) (len dirc-v3)))))
+    (s/verify "index v2 decoded entries" (same-index-entries? (ix/gitindex-entries idx-v2) v2-want))
+    (s/verify "index v3 decoded entries" (same-index-entries? (ix/gitindex-entries idx-v3) v3-want))
+    (s/verify "index v3 lookup"
+      (and (not (null found-skip)) (equal (index-entry-text found-skip) (index-entry-text skip))
+           (not (null found-ita)) (equal (index-entry-text found-ita) (index-entry-text ita))))
+    (s/verify "fs index equals pure index"
+      (and (same-index-entries? (ix/gitindex-entries fs-index) (ix/gitindex-entries idx-v2))
+           (equal (index-header-text fs-index) (index-header-text idx-v2))))
+    (s/verify "bad dirc rejected" (not (equal bad-dirc "unexpected-ok")))
+    (let ((v2 (index-text "git-dirc-v2" idx-v2)) (v3 (index-text "git-dirc-v3" idx-v3)))
+      (cat (s/digest-line "git-dirc-v2-parsed" v2) v2
+           (s/digest-line "git-dirc-v3-parsed" v3) v3
+           (index-text "git-fs-dirc-v2" fs-index)
+           (s/line-kv "git-bad-dirc" bad-dirc)))))
+
+;; Populate the filesystem and pure store with exactly the same compressed bytes.
+(def- put-disk-obj ((root str) (st rev/GitStore) (kind obj/GitObjType) (body str))
+    -> (pair str rev/GitStore) (!fs !fs-ro !try)
+  (let ((oid (g/git-hash-object kind body))
+        (loose (make-loose kind body)))
+    (write-loose-disk root oid loose)
+    (cons oid (g/store-add-loose st oid loose))))
+
+;; Commit and tree OIDs used by the graph queries.
+(struct Graph (store rev/GitStore) (root str) (left str) (right str) (merge1 str) (merge2 str)
+              (top str) (tag str) (tree1 str) (tree2 str))
+
+;; Build the loose-object DAG with two competing merge bases.
+(def- build-graph ((root str) (pack PackFixture) (tricky-blob str)) -> Graph (!fs !fs-ro !try)
+  (let* ((st0 (g/store-add-pack (g/store-new (g/default-limits)) (packfixture-pack pack)))
+         (pb-oid (obj/gitobject-oid (packfixture-base pack)))
+         (pd2-oid (obj/gitobject-oid (packfixture-ref pack)))
+         (r-b1 (put-disk-obj root st0 (obj/GitBlob) "line1\nline2\n"))
+         (b1 (car r-b1)) (st1 (cdr r-b1))
+         (r-b2 (put-disk-obj root st1 (obj/GitBlob) "line1\nline2-win64\nline3\n"))
+         (b2 (car r-b2)) (st2 (cdr r-b2))
+         (r-tr (put-disk-obj root st2 (obj/GitBlob) tricky-blob))
+         (btr (car r-tr)) (st3 (cdr r-tr))
+         (r-sub (put-disk-obj root st3 (obj/GitTree)
+                  (cat (make-tree-entry "100644" "delta2.bin" pd2-oid)
+                       (make-tree-entry "100644" "tricky.bin" btr))))
+         (sub-t (car r-sub)) (st4 (cdr r-sub))
+         (r-t1 (put-disk-obj root st4 (obj/GitTree)
+                 (cat (make-tree-entry "100644" "a.txt" b1)
+                      (make-tree-entry "40000" "sub" sub-t))))
+         (t1 (car r-t1)) (st5 (cdr r-t1))
+         (r-t2 (put-disk-obj root st5 (obj/GitTree)
+                 (cat (make-tree-entry "100644" "a.txt" b2)
+                      (make-tree-entry "100755" "new.sh" pb-oid)
+                      (make-tree-entry "40000" "sub" sub-t))))
+         (t2 (car r-t2)) (st6 (cdr r-t2))
+         (r-c0 (put-disk-obj root st6 (obj/GitCommit) (mk-commit-body t1 nil 100 "root\n")))
+         (c0 (car r-c0)) (st7 (cdr r-c0))
+         (r-c1 (put-disk-obj root st7 (obj/GitCommit) (mk-commit-body t1 (list c0) 200 "left\n")))
+         (c1 (car r-c1)) (st8 (cdr r-c1))
+         (r-c2 (put-disk-obj root st8 (obj/GitCommit) (mk-commit-body t2 (list c0) 200 "right\n")))
+         (c2 (car r-c2)) (st9 (cdr r-c2))
+         (r-m1 (put-disk-obj root st9 (obj/GitCommit) (mk-commit-body t1 (list c1 c2) 300 "merge1\n")))
+         (m1 (car r-m1)) (st10 (cdr r-m1))
+         (r-m2 (put-disk-obj root st10 (obj/GitCommit) (mk-commit-body t2 (list c2 c1) 300 "merge2\n")))
+         (m2 (car r-m2)) (st11 (cdr r-m2))
+         (r-top (put-disk-obj root st11 (obj/GitCommit) (mk-commit-body t2 (list m1 m2) 400 "top\n")))
+         (top (car r-top)) (st12 (cdr r-top))
+         (r-tag (put-disk-obj root st12 (obj/GitTag)
+                  (cat "object " (g/oid-to-hex top) "\ntype commit\ntag v1.0\ntagger Dev <d@x> 401 +0000\n\nRel 1.0\n")))
+         (tag-oid (car r-tag)) (st13 (cdr r-tag)))
+    (make-graph st13 c0 c1 c2 m1 m2 top tag-oid t1 t2)))
+
+;; Initialize the binary repository, add the DAG and pack, and write the mixed loose/packed refs.
+(def- build-repo ((root str) (pack PackFixture) (tricky-blob str)) -> Graph (!fs !fs-ro !try)
+  (ensure-dir root)
+  (ensure-dir (cat root "/.git"))
+  (ensure-dir (cat root "/.git/objects"))
+  (ensure-dir (cat root "/.git/objects/pack"))
+  (ensure-dir (cat root "/.git/refs"))
+  (ensure-dir (cat root "/.git/refs/heads"))
+  (ensure-dir (cat root "/.git/refs/tags"))
+  (let* ((graph (build-graph root pack tricky-blob))
+         (top (g/oid-to-hex (graph-top graph)))
+         (archive (packfixture-pack pack))
+         (pack-path (cat root "/.git/objects/pack/pack-" (g/oid-to-hex (pk/gitpack-checksum archive)))))
+    (write-file (cat root "/.git/HEAD") "ref: refs/heads/main\n")
+    (write-file (cat root "/.git/refs/heads/main") (cat top "\n"))
+    (write-file (cat root "/.git/packed-refs")
+      (cat "# pack-refs with: peeled fully-peeled sorted\n"
+           (g/oid-to-hex (graph-left graph)) " refs/heads/left\n"
+           (g/oid-to-hex (graph-tag graph)) " refs/tags/v1.0\n^" top "\n"))
+    (write-file (cat pack-path ".pack") (pk/gitpack-raw archive))
+    (write-file (cat pack-path ".idx") (packfixture-idx pack))
+    graph))
+
+;; Compare graph queries through the pure and filesystem stores.
+(def- check-revisions ((repo gfs/GitFsRepo) (graph Graph)) -> str (!fs-ro !try)
+  (let* ((st (graph-store graph))
+         (top (graph-top graph)) (tag (graph-tag graph))
+         (m1 (graph-merge1 graph)) (m2 (graph-merge2 graph))
+         (c0 (graph-root graph)) (c1 (graph-left graph)) (c2 (graph-right graph))
+         (t1 (graph-tree1 graph)) (t2 (graph-tree2 graph))
+         (date (s/must "store-rev-list" (g/store-rev-list st (list tag))))
+         (topo (s/must "store-rev-list-topo" (g/store-rev-list-topo st (list top))))
+         (mb-simple (s/must "merge-base c1 c2" (g/store-merge-base st c1 c2)))
+         (mb-cc (s/must "merge-base m1 m2" (g/store-merge-base st m1 m2)))
+         (ls (g/format-ls-tree-all (s/must "ls-tree -r" (g/store-ls-tree-recursive st top))))
+         (diffs (fmt-tree-diffs (s/must "diff-trees" (g/store-diff-trees st t1 t2))))
+         (udiff (s/must "diff-trees-unified" (g/store-diff-trees-unified st t1 t2)))
+         (fs-date (s/must "fs-rev-list" (gfs/git-fs-rev-list repo (list tag))))
+         (fs-topo (s/must "fs-rev-list-topo" (gfs/git-fs-rev-list-topo repo (list top))))
+         (fs-anc-t (s/must "fs-is-anc true" (gfs/git-fs-is-ancestor? repo c0 top)))
+         (fs-anc-f (s/must "fs-is-anc false" (gfs/git-fs-is-ancestor? repo top c0)))
+         (fs-mb-cc (s/must "fs-merge-base cc" (gfs/git-fs-merge-base repo m1 m2)))
+         (fs-ls (g/format-ls-tree-all (s/must "fs-ls-tree-r" (gfs/git-fs-ls-tree-recursive repo top))))
+         (fs-diffs (fmt-tree-diffs (s/must "fs-diff-trees" (gfs/git-fs-diff-trees repo t1 t2))))
+         (fs-udiff (s/must "fs-diff-trees-unified" (gfs/git-fs-diff-trees-unified repo t1 t2))))
+    (s/verify "fs rev-list == pure" (equal fs-date date))
+    (s/verify "fs rev-topo == pure" (equal fs-topo topo))
+    (s/verify "fs is-anc" (and fs-anc-t (not fs-anc-f)))
+    (s/verify "fs merge-base == pure"
+      (and (equal mb-simple (list c0))
+           (equal (sort-strs mb-cc nil) (sort-strs (list c1 c2) nil))
+           (equal fs-mb-cc mb-cc)))
+    (s/verify "fs ls-tree == pure" (equal fs-ls ls))
+    (s/verify "fs diff-trees == pure" (equal fs-diffs diffs))
+    (s/verify "fs unified diff == pure" (equal fs-udiff udiff))
+    (cat (s/line-kv "git-rev-date" (oids->hex-csv fs-date))
+         (s/line-kv "git-rev-topo" (oids->hex-csv fs-topo))
+         (s/line-kv "git-is-ancestor" (cat (str fs-anc-t) "/" (str fs-anc-f)))
+         (s/line-kv "git-mb-simple" (oids->hex-csv mb-simple))
+         (s/line-kv "git-mb-cc" (oids->hex-csv fs-mb-cc))
+         (s/digest-line "git-ls-tree" fs-ls)
+         (s/line-kv "git-tree-diff" fs-diffs)
+         (s/digest-line "git-unified-diff" fs-udiff))))
+
+;; Check ref resolution and ordered loose/packed object batches, including a repeated request.
+(def- check-repo-objects ((repo gfs/GitFsRepo) (graph Graph) (pack PackFixture) (tricky-blob str)) -> str (!fs-ro !try)
+  (let* ((b1 "line1\nline2\n")
+         (b1-oid (g/git-hash-object (obj/GitBlob) b1))
+         (tricky-oid (g/git-hash-object (obj/GitBlob) tricky-blob))
+         (tricky (obj/make-gitobject (obj/GitBlob) tricky-oid (len tricky-blob) tricky-blob))
+         (loose (obj/make-gitobject (obj/GitBlob) b1-oid (len b1) b1))
+         (base (packfixture-base pack)) (ofs (packfixture-ofs pack)) (ref (packfixture-ref pack))
+         (want (list loose tricky base ofs ref loose))
+         (oids (list b1-oid tricky-oid (obj/gitobject-oid base) (obj/gitobject-oid ofs) (obj/gitobject-oid ref) b1-oid))
+         (batch (s/must "cat-file-batch" (g/store-cat-file-batch (graph-store graph) oids)))
+         (fs-batch (s/must "fs-cat-file-batch" (gfs/git-fs-cat-file-batch repo oids)))
+         (head (s/must "fs-resolve-head" (gfs/git-fs-resolve-head repo)))
+         (tag (s/must "fs-resolve-rev v1.0" (gfs/git-fs-resolve-rev repo "refs/tags/v1.0")))
+         (refs (s/must "fs-list-refs" (gfs/git-fs-list-refs repo)))
+         (loose-read (s/must "fs-read-obj loose" (gfs/git-fs-read-object repo tricky-oid)))
+         (pack-read (s/must "fs-read-obj packed" (gfs/git-fs-read-object repo (obj/gitobject-oid ref)))))
+    (s/verify "fs HEAD == top" (equal head (graph-top graph)))
+    (s/verify "fs tag == tag-oid" (equal tag (graph-tag graph)))
+    (cat (s/line-kv "git-fs-head" (g/oid-to-hex head))
+         (s/line-kv "git-fs-tag" (g/oid-to-hex tag))
+         (s/line-kv "git-fs-refs" (fmt-refs refs (sort-strs (map-keys refs) nil)))
+         (check-objects "git-batch" batch want)
+         (check-objects "git-fs-batch" fs-batch want)
+         (check-objects "git-fs-reads" (list loose-read pack-read) (list tricky ref)))))
+
+;; Exercise synthetic objects, packs, indices, and the materialized repository.
+(def- check-git-all () -> str (!fs !fs-ro !try)
+  (let* ((root "gitrepo")
+         (empty (g/git-hash-object (obj/GitBlob) ""))
+         (hello (g/git-hash-object (obj/GitBlob) "hello world\n"))
+         (tricky (s/binary-tricky-bytes))
+         (tricky-oid (g/git-hash-object (obj/GitBlob) tricky))
+         (sha256-tricky (g/git-hash-object-sha256 (obj/GitBlob) tricky))
+         (pack-check (check-pack))
+         (pack (car pack-check))
+         (graph (build-repo root pack tricky))
+         (opened (s/must "git-open-repo" (gfs/git-open-repo root)))
+         (repo (s/must "git-fs-preload-packs" (gfs/git-fs-preload-packs opened))))
+    (s/verify "empty blob sha1" (equal (g/oid-to-hex empty) "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"))
+    (s/verify "hello blob sha1" (equal (g/oid-to-hex hello) "3b18e512dba79e4c8300dd08aeb37f8e728b8dad"))
+    (cat (s/line-kv "git-tricky-sha1" (g/oid-to-hex tricky-oid))
+         (s/line-kv "git-tricky-sha256" (g/oid-to-hex sha256-tricky))
+         (check-delta64k)
+         (cdr pack-check)
+         (check-indexes root repo hello tricky-oid (obj/gitobject-oid (packfixture-ref pack)))
+         (check-repo-objects repo graph pack tricky)
+         (check-revisions repo graph))))
+
+;; Emit the transcript only after all checks pass.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (s/finish (cat (check-diff) (check-diff-algorithms) (check-git-all))))

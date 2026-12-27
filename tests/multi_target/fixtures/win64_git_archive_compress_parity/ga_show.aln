@@ -1,0 +1,147 @@
+;;; Deterministic corpus generators, digest formatting, and binary file roundtrip helpers
+;;; for win64_git_archive_compress_parity_test.aln.
+
+(module ga_show
+  (export must verify digest-str digest-line line-kv repeat-bytes all-256-bytes
+          binary-tricky-bytes make-noise make-repetitive make-structured corpus-items
+          str->u8-vec u8-vec->str disk-roundtrip finish)
+  (import result :as res)
+  (import crypto_hash :as ch)
+
+  ;; Unwrap a Result that must succeed, raising a labeled diagnostic on Err.
+  (def (must a) ((label str) (r (res/Result a str))) -> a
+    (match r
+      ((res/Ok v) v)
+      ((res/Err e) (error (cat "[FAIL] " label ": " e)))))
+
+  ;; Assert a boolean condition, raising a labeled diagnostic on failure.
+  (def verify ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "[FAIL] " label))))
+
+  ;; Map 4-bit nibble to lowercase ASCII hex byte code.
+  (def- hex-nib ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Append raw bytes s[i..n) as lowercase hex into sb.
+  (def- hex-push ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((b (byte s i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (hex-nib (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nib (fxand b 15)))))
+        (hex-push s2 s (fx+ i 1) n))))
+
+  ;; Compact length + SHA-256 hex digest of an arbitrary binary byte string.
+  (def digest-str ((data str)) -> str
+    (let ((raw (ch/digest data)))
+      (cat (str (len data)) ":" (strbuf-to-str (hex-push (strbuf-new 64) raw 0 (len raw))))))
+
+  ;; One named digest line.
+  (def digest-line ((label str) (data str)) -> str
+    (cat label " = " (digest-str data) "\n"))
+
+  ;; One named key=value line.
+  (def line-kv ((label str) (val str)) -> str
+    (cat label " = " val "\n"))
+
+  ;; Append s k times into sb.
+  (def- rep-loop ((s str) (k i64) (sb !strbuf)) -> !strbuf
+    (if (fx<= k 0) sb (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Repeat byte string s exactly k times.
+  (def repeat-bytes ((s str) (k i64)) -> str
+    (let ((n (len s)))
+      (cond
+        ((or (fx<= k 0) (fx= n 0)) "")
+        ((fx= n 1) (bytes-from-tvec (u8-vec-make k (byte s 0)) 0 k))
+        (t (strbuf-to-str (rep-loop s k (strbuf-new (fx* n k))))))))
+
+  ;; Fill sb with bytes lo..hi inclusive.
+  (def- range-loop ((i i64) (hi i64) (sb !strbuf)) -> !strbuf
+    (if (fx> i hi) sb (range-loop (fx+ i 1) hi (strbuf-push-byte! sb i))))
+
+  ;; Exact 256-byte sequence containing every byte value 0x00..0xFF.
+  (def all-256-bytes () -> str
+    (strbuf-to-str (range-loop 0 255 (strbuf-new 256))))
+
+  ;; Small binary buffer exercising NUL, Ctrl-Z (0x1A), CR, LF, CRLF, backslashes, and high bytes.
+  (def binary-tricky-bytes () -> str
+    (cat "hdr" (bytes-byte 0) "ctrlz" (bytes-byte 26) "crlf\r\nlf\ncr\r"
+         "C:\\win64\\bin\\data.pak" (bytes-byte 0) (all-256-bytes) (bytes-byte 255) (bytes-byte 26)))
+
+  ;; Deterministic 31-bit xorshift incompressible byte buffer of length n.
+  (def- noise-loop ((n i64) (x i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+             (b (fxxor a (fxshr a 17)))
+             (c (fxand (fxxor b (fxshl b 5)) 2147483647)))
+        (noise-loop (fx- n 1) c (strbuf-push-byte! sb (fxand c 255))))))
+
+  (def make-noise ((seed i64) (n i64)) -> str
+    (noise-loop n seed (strbuf-new n)))
+
+  ;; Repetitive buffer with periodic mutations so both RLE and long-distance matches trigger.
+  (def- rep-mut-loop ((i i64) (blocks i64) (chunk str) (sb !strbuf)) -> str
+    (if (fx>= i blocks)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (strbuf-push-str! sb chunk))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fx* i 37) 255)))
+             ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fx+ i 13) 255))))
+        (rep-mut-loop (fx+ i 1) blocks chunk s3))))
+
+  (def make-repetitive ((blocks i64)) -> str
+    (let ((chunk (cat "ALIEN-WIN64-PARITY-BLOCK-00000000000000000000000000000000"
+                      (bytes-byte 0) (bytes-byte 26) "\r\n"
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")))
+      (rep-mut-loop 0 blocks chunk (strbuf-new (fx* blocks (fx+ (len chunk) 2))))))
+
+  ;; Structured source-like text with repeated tokens, numbers, CRLF/LF mix, and varied indentation.
+  (def- struct-loop ((i i64) (rows i64) (sb !strbuf)) -> str
+    (if (fx>= i rows)
+      (strbuf-to-str sb)
+      (let* ((eol (if (fx= (fxand i 3) 0) "\r\n" "\n"))
+             (row (cat "record id=" (str i) " path=pkg/mod" (str (fxmod i 11))
+                       "/file_" (str (fxmod (fx* i 7) 23)) ".aln hash="
+                       (str (fxand (fx* (fx+ i 19) 2654435761) 1073741823))
+                       " status=" (if (fx= (fxand i 1) 0) "ok" "sync") eol)))
+        (struct-loop (fx+ i 1) rows (strbuf-push-str! sb row)))))
+
+  (def make-structured ((rows i64)) -> str
+    (struct-loop 0 rows (strbuf-new (fx* rows 88))))
+
+  ;; Standard multi-class buffer corpus: empty, 1B, tiny binary, small text, repetitive 64KiB,
+  ;; structured 39,413 bytes, incompressible 48 KiB, and a large multi-block buffer.
+  (def corpus-items () -> (list (pair str str))
+    (list
+      (cons "empty" "")
+      (cons "one" (bytes-byte 26))
+      (cons "binary" (binary-tricky-bytes))
+      (cons "small" "Alien pure codec parity on Linux and Win64!\r\nSecond line.\n")
+      (cons "repetitive" (make-repetitive 520))
+      (cons "structured" (make-structured 600))
+      (cons "incompressible" (make-noise 135792468 49152))
+      (cons "large" (cat (make-repetitive 900) (make-noise 987654321 49152)))))
+
+  ;; Copy string s into an immutable u8-vec for *_checked validators.
+  (def- copy-str-u8 ((dst !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n) dst (copy-str-u8 (u8-vec-set dst i (byte s i)) s (fx+ i 1) n)))
+
+  (def str->u8-vec ((s str)) -> u8-vec
+    (let ((n (len s)))
+      (copy-str-u8 (u8-vec-make n 0) s 0 n)))
+
+  ;; Freeze a u8-vec slice [0..n) into a string.
+  (def u8-vec->str ((v !u8-vec) (n i64)) -> str
+    (bytes-from-tvec v 0 n))
+
+  ;; Write raw binary bytes to path, read them back via read-file, and verify byte-for-byte identity.
+  (def disk-roundtrip ((label str) (path str) (data str)) -> str (!fs !fs-ro)
+    (progn
+      (write-file path data)
+      (let ((back (read-file path)))
+        (verify (cat label " disk binary roundtrip") (equal back data))
+        (digest-line (cat label " disk") back))))
+
+  ;; Emit all recorded deterministic lines followed by the completion marker.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
