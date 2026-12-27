@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100/B300 ML/RecSys/Tabular/GBDT SVGs.
 ;;;
-;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/ml/:
+;;; Emits up to 88 responsive Light/Dark panel SVGs under docs/assets/bench/ml/ (ml-recsys-* in ml/recsys/,
+;;; ml-tabular-* in ml/tabular/, and the rest directly in ml/; write mode creates those dirs on fresh --root runs):
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results/results_a100_recsys_cross.json
@@ -768,7 +769,7 @@
     (let ((ok (equal (str (get (at arr i) "parity")) "PASS")))
       (count-parity-pass arr (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
-;; Writes atomically (refusing symlinks) or checks one (path . svg) pair, returning t on match/write or nil on error/drift.
+;; Creates the output dir, then writes atomically (refusing symlinks), or checks one (path . svg) pair; t on match/write, nil on error/drift.
 (def- sync-one! ((path str) (content str) (check-p bool)) -> bool (!io !fs !fs-ro !try)
   (cond
     ((sh/symlink-p path) nil)
@@ -934,5 +935,5 @@
          (sync-all! pairs check-p)
          (print (if check-p
                   (cat "[OK] All " (str ntot) " A100/H100/B300 ML/RecSys/Tabular SVG charts are up to date.")
-                  (cat "[OK] Generated " (str ntot) " A100/H100/B300 ML/RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/ml/.")))
+                  (cat "[OK] Generated " (str ntot) " A100/H100/B300 ML/RecSys/Tabular Light/Dark SVG charts under docs/assets/bench/ml/ (with ml/recsys/ and ml/tabular/).")))
          0)))))

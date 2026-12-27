@@ -2575,7 +2575,7 @@
                (list "docs/assets/bench/touch/touch-clean-aot-light.svg" "docs/assets/bench/touch/touch-clean-aot-dark.svg")))
          (g7 (fresh-gen-ok-p alien-run env-base (sh/path-join tdir "fresh-recsys") "tools/scripts/gen-recsys-svgs.aln"
                (list "bench/ml/results/results_a100_recsys.json")
-               (list "docs/assets/bench/ml/ml-recsys-1-light.svg" "docs/assets/bench/ml/ml-recsys-1-dark.svg" "docs/assets/bench/ml/ml-recsys-2-light.svg" "docs/assets/bench/ml/ml-recsys-2-dark.svg" "docs/assets/bench/ml/ml-recsys-3-light.svg" "docs/assets/bench/ml/ml-recsys-3-dark.svg" "docs/assets/bench/ml/ml-recsys-4-light.svg" "docs/assets/bench/ml/ml-recsys-4-dark.svg")))
+               (list "docs/assets/bench/ml/recsys/ml-recsys-1-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-1-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-2-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-2-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-3-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-3-dark.svg" "docs/assets/bench/ml/recsys/ml-recsys-4-light.svg" "docs/assets/bench/ml/recsys/ml-recsys-4-dark.svg")))
          (gif-out (sh/path-join tdir "fresh-gif/docs/assets/showcases/touch-iteration-combined.gif"))
          (r-gif (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln" "--combine"
                                             "--top" "docs/assets/showcases/touch-iteration-ios.gif"
@@ -2647,21 +2647,21 @@
       nil)))
 
 
-;; Verify gen-recsys-svgs --check fails closed when RecSys SVGs exist at their emit-pair path (docs/assets/bench/ml/) but the
+;; Verify gen-recsys-svgs --check fails closed when RecSys SVGs exist at their emit-pair path (docs/assets/bench/ml/recsys/) but the
 ;; source JSON is absent, while a stray flat docs/assets/bench/ copy (not an emit-pair output path) does not trip the guard.
 (def- run-recsys-missing-json-guard-group ((alien-run str) (tdir str) (env-base (list any)) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((r-ml (sh/path-join tdir "recsys_guard_ml"))
          (r-flat (sh/path-join tdir "recsys_guard_flat"))
-         (_m1 (sh/mkdir-p (sh/path-join r-ml "docs/assets/bench/ml")))
+         (_m1 (sh/mkdir-p (sh/path-join r-ml "docs/assets/bench/ml/recsys")))
          (_m2 (sh/mkdir-p (sh/path-join r-flat "docs/assets/bench")))
-         (_w1 (write-file (sh/path-join r-ml "docs/assets/bench/ml/ml-recsys-1-light.svg") "<svg/>\n"))
+         (_w1 (write-file (sh/path-join r-ml "docs/assets/bench/ml/recsys/ml-recsys-1-light.svg") "<svg/>\n"))
          (_w2 (write-file (sh/path-join r-flat "docs/assets/bench/ml-recsys-1-light.svg") "<svg/>\n"))
          (r1 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-ml)))
          (r2 (run-tools-script alien-run env-base "tools/scripts/gen-recsys-svgs.aln" (list "--check" "--root" r-flat))))
     (chk (and (not (fx= (at r1 0) 0))
               (s/contains (cat (at r1 1) (at r1 2)) "missing source JSON bench/ml/results/results_a100_recsys.json")
               (fx= (at r2 0) 0))
-         "gen-recsys-svgs --check fails closed on docs/assets/bench/ml/ml-recsys-1-light.svg without its source JSON" fail)))
+         "gen-recsys-svgs --check fails closed on docs/assets/bench/ml/recsys/ml-recsys-1-light.svg without its source JSON" fail)))
 
 ;; Verify --help/-h (exit 0) and fail-closed unknown flag / positional rejection (exit 2) across tools/scripts/*.aln.
 (def- run-scripts-cli-hardening-group ((alien-run str) (env-base (list any)) (fail i64)) -> i64 (!io !exec)
