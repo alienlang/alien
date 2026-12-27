@@ -148,52 +148,50 @@
   ;; Fixed workspace offsets inside work (!i32-vec)
   ;; ---------------------------------------------------------------------------
   ;; 0..15: control, 16..331: F_OFF (316), 336..655: TBL_OFF (654=dummy 0-bit dist; 336..431 also scratch during split tally),
-  ;; 656..943: LL_OFF, 944..975: DL_OFF, 976..1295: unused, 1296..1615: ITEMS_OFF, 1616..1647: CLL_OFF,
-  ;; 1664..1682: code-length codes, 1696..1951: CNT_OFF, 1952..2239: KV_OFF, 2240..2527: TMP_OFF,
-  ;; 2528..3679: TV_OFF, 3680..4255: DV_OFF, 4256..4287: BL_OFF, 4288..4303: NC_OFF, 4608..: SYM_OFF.
+  ;; 656..975: LL_OFF (then the distance lengths and two stoppers for the RLE pass), 976..1007: DL_OFF, 1008..1295: LL_SYMS,
+  ;; 1296..1615: ITEMS_OFF, 1616..1647: CLL_OFF, 1664..1682: code-length codes, 1696..1951: CNT_OFF, 1952..2239: KV_OFF,
+  ;; 2240..2527: TMP_OFF (CL_SYMS), 2528..3103: TV_OFF, 3104..3679: PAR_OFF, 4256/4304/4352: BL_OFF (LL, DL, CL; 48 each),
+  ;; 4400..4415: NC_OFF, 4480..4511: DL_SYMS, 4608..: SYM_OFF.
   ;; Split-token blocks also use 1952..2463 for sym9 counts before planning, and 1952..2495 for sym9 and distance
   ;; codewords after it (see sym9-slots!).
 
-  ;; Zeroes w[i..end) in place (4x unrolled, 0-BCE).
+  ;; Zeroes w[i..end), a range zero-range! has checked. The vectorizer turns this one-slot loop into wide stores.
+  (def- zero-go! ((w !i32-vec) (i i64) (end i64)) -> !i32-vec
+    (if (fx>= i end) w
+      (zero-go! (i32-vec-set w i 0) (fx+ i 1) end)))
+
+  ;; Zeroes w[i..end) in place. A range that is empty or not inside w leaves w as it is.
   (def zero-range! ((w !i32-vec) (i i64) (end i64)) -> !i32-vec
-    (cond
-      ((or (fx< i 0) (fx>= i end) (fx> end (i32-vec-len w))) w)
-      ((fx<= (fx+ i 4) end)
-       (zero-range! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w i 0) (fx+ i 1) 0) (fx+ i 2) 0) (fx+ i 3) 0)
-                    (fx+ i 4) end))
-      (t (zero-range! (i32-vec-set w i 0) (fx+ i 1) end))))
+    (if (or (fx< i 0) (fx>= i end) (fx> end (i32-vec-len w))) w (zero-go! w i end)))
 
-  ;; Tallies one unified signed 32-bit token v (raw literal 0..255 >= 0, or negative match) into w[16..331].
-  (defmacro sym-f-step-u8! (w v)
-    `(let ((__v ,v))
-       (if (fx>= __v 0)
-         (let* ((__lp (fx+ 16 __v)) (__lc (fx+ (i32-vec-ref ,w __lp) 1)))
-           (i32-vec-set ,w __lp __lc))
-         (let* ((__lp (fx+ 16 (fxand (fxshr __v 23) 511)))
-                (__dp (fx+ 302 (fxand (fxshr __v 13) 31)))
-                (__lc (fx+ (i32-vec-ref ,w __lp) 1))
-                ((__wa !i32-vec) (i32-vec-set ,w __lp __lc))
-                (__dc (fx+ (i32-vec-ref __wa __dp) 1)))
-           (i32-vec-set __wa __dp __dc)))))
+  ;; Tallies one unified signed 32-bit token v into the symbol counts w[16..] and the distance bank at w[bank..]. It takes
+  ;; no branch, because literals and matches alternate close to at random. The sign gives the shift, 23 for a match and 0
+  ;; for a literal, which lands in distance slot 0.
+  (defmacro sym-f-step-u8! (w v bank)
+    `(let* ((v# ,v) (lp# (fx+ 16 (fxand (fxshr v# (fxand (fxshr v# 40) 23)) 511)))
+            (dp# (fx+ ,bank (fxand (fxshr v# 13) 31)))
+            ((w# !i32-vec) (i32-vec-set ,w lp# (fxand (fx+ (i32-vec-ref ,w lp#) 1) 134217727))))
+       (i32-vec-set w# dp# (fxand (fx+ (i32-vec-ref w# dp#) 1) 134217727))))
 
-  ;; 4-way unrolled frequency tally for unified signed 32-bit tokens over w[i..end) into w[16..331].
+  ;; Counts literal v, known not to be a match.
+  (defmacro lit-inc! (w v)
+    `(let ((lp# (fx+ 16 (fxand ,v 255)))) (i32-vec-set ,w lp# (fx+ (i32-vec-ref ,w lp#) 1))))
+
+  ;; 4-way unrolled frequency tally for unified signed 32-bit tokens over w[i..end), with one distance bank per lane. Four
+  ;; literals in a row skip the distance counts, since long literal runs do predict well.
   (def- tally-syms-u8! ((w !i32-vec) (i i64) (end i64)) -> !i32-vec
     (cond
+      ((or (fx< i 0) (fx>= i end) (fx> end (i32-vec-len w)) (fx< (i32-vec-len w) 4608)) w)
       ((fx<= (fx+ i 4) end)
-       (let ((v0 (i32-vec-ref w i)) (v1 (i32-vec-ref w (fx+ i 1)))
-             (v2 (i32-vec-ref w (fx+ i 2))) (v3 (i32-vec-ref w (fx+ i 3))))
-         (if (fx>= (fxor v0 (fxor v1 (fxor v2 v3))) 0)
-           (let* ((p0 (fx+ 16 v0)) ((w1 !i32-vec) (i32-vec-set w p0 (fx+ (i32-vec-ref w p0) 1)))
-                  (p1 (fx+ 16 v1)) ((w2 !i32-vec) (i32-vec-set w1 p1 (fx+ (i32-vec-ref w1 p1) 1)))
-                  (p2 (fx+ 16 v2)) ((w3 !i32-vec) (i32-vec-set w2 p2 (fx+ (i32-vec-ref w2 p2) 1)))
-                  (p3 (fx+ 16 v3)))
-             (tally-syms-u8! (i32-vec-set w3 p3 (fx+ (i32-vec-ref w3 p3) 1)) (fx+ i 4) end))
-           (let* (((w1 !i32-vec) (sym-f-step-u8! w v0))
-                  ((w2 !i32-vec) (sym-f-step-u8! w1 v1))
-                  ((w3 !i32-vec) (sym-f-step-u8! w2 v2)))
-             (tally-syms-u8! (sym-f-step-u8! w3 v3) (fx+ i 4) end)))))
-      ((fx>= i end) w)
-      (t (let ((v (i32-vec-ref w i))) (tally-syms-u8! (sym-f-step-u8! w v) (fx+ i 1) end)))))
+       (let* ((v0 (i32-vec-ref w i)) (v1 (i32-vec-ref w (fx+ i 1)))
+              (v2 (i32-vec-ref w (fx+ i 2))) (v3 (i32-vec-ref w (fx+ i 3))))
+         (if (fx>= (fxor (fxor v0 v1) (fxor v2 v3)) 0)
+           (let* (((w1 !i32-vec) (lit-inc! w v0)) ((w2 !i32-vec) (lit-inc! w1 v1)) ((w3 !i32-vec) (lit-inc! w2 v2)))
+             (tally-syms-u8! (lit-inc! w3 v3) (fx+ i 4) end))
+           (let* (((w1 !i32-vec) (sym-f-step-u8! w v0 302)) ((w2 !i32-vec) (sym-f-step-u8! w1 v1 336))
+                  ((w3 !i32-vec) (sym-f-step-u8! w2 v2 368)))
+             (tally-syms-u8! (sym-f-step-u8! w3 v3 400) (fx+ i 4) end)))))
+      (t (let ((v (i32-vec-ref w i))) (tally-syms-u8! (sym-f-step-u8! w v 302) (fx+ i 1) end)))))
 
   ;; Tallies one legacy token (0..255 literal or bit-30-tagged match) into w[16..331].
   (def- tally-syms-legacy! ((w !i32-vec) (i i64) (end i64)) -> !i32-vec
@@ -275,272 +273,228 @@
   ;; O(k) in-place Huffman code length builder
   ;; ---------------------------------------------------------------------------
 
-  ;; Collects nonzero frequencies w[foff..foff+m) as (freq<<9)|sym into KV_OFF(1952..), storing (k|maxf<<10) at w[15].
-  (def- hz-collect! ((w !i32-vec) (foff i64) (i i64) (m i64) (k i64) (maxf i64)) -> !i32-vec
-    (if (fx>= i m) (i32-vec-set w 15 (fxor k (fxshl maxf 10)))
-      (let ((c (i32-vec-ref w (fx+ foff i))))
-        (if (fx> c 0)
-          (hz-collect! (i32-vec-set w (fx+ 1952 k) (fxor (fxshl c 9) i)) foff (fx+ i 1) m (fx+ k 1) (imax maxf c))
-          (hz-collect! w foff (fx+ i 1) m k maxf)))))
+  ;; Collects the nonzero frequencies w[foff..foff+m) as (freq<<9)|sym at w[p..] in symbol order and zeroes w[dst..dst+m).
+  ;; Stores the final p in w[15] and the OR of all frequencies << 9 in w[14], where a
+  ;; frequency too large for its entry is out of i32 range and traps. The store is unconditional and only p moves on a
+  ;; nonzero count, so sparse alphabets cost no branch misses.
+  (def- hz-collect! ((w !i32-vec) (foff i64) (dst i64) (i i64) (m i64) (p i64) (all i64)) -> !i32-vec
+    (if (fx>= i m) (i32-vec-set (i32-vec-set w 15 p) 14 (fxshl all 9))
+      (let* ((c (i32-vec-ref w (fx+ foff i)))
+             ((w1 !i32-vec) (i32-vec-set w p (fxand (fxor (fxshl c 9) i) 2147483647))))
+        (hz-collect! (i32-vec-set w1 (fx+ dst i) 0) foff dst (fx+ i 1) m (fx- p (fxshr (fx- 0 c) 59)) (fxor all c)))))
 
-  ;; Pads KV_OFF(1952..) to at least two symbols so every generated Huffman code is Kraft-complete.
-  (def- hz-pad! ((w !i32-vec)) -> !i32-vec
-    (let* ((st (i32-vec-ref w 15)) (k (fxand st 1023)))
+  ;; Pads w[syms..] to two symbols of ascending index so every Huffman code is Kraft-complete. Padding weighs nothing.
+  (def- hz-pad! ((w !i32-vec) (syms i64)) -> !i32-vec
+    (let* ((k (fx- (i32-vec-ref w 15) syms)) (e (if (fx= k 0) 0 (i32-vec-ref w syms))))
       (cond
-        ((fx= k 0) (i32-vec-set (i32-vec-set (i32-vec-set w 1952 512) 1953 513) 15 (fxor 2 (fxshl 1 10))))
-        ((fx= k 1)
-         (let ((s0 (fxand (i32-vec-ref w 1952) 511)))
-           (i32-vec-set (i32-vec-set w 1953 (if (fx= s0 0) 513 512)) 15 (fxor 2 (fxand st -1024)))))
-        (t w))))
+        ((fx>= k 2) w)
+        ((fx= (fxand e 511) 0) (i32-vec-set (i32-vec-set (i32-vec-set w syms e) (fx+ syms 1) 1) 15 (fx+ syms 2)))
+        (t (i32-vec-set (i32-vec-set (i32-vec-set w syms 0) (fx+ syms 1) e) 15 (fx+ syms 2))))))
 
-  ;; Shifts elements right by gap while greater than key and inserts key into w[base..].
-  (def- hz-ins! ((w !i32-vec) (base i64) (j i64) (gap i64) (key i64)) -> !i32-vec
-    (if (fx< j 0) (i32-vec-set w (fx+ base (fx+ j gap)) key)
-      (let ((v (i32-vec-ref w (fx+ base j))))
-        (if (fx> v key)
-          (hz-ins! (i32-vec-set w (fx+ base (fx+ j gap)) v) base (fx- j gap) gap key)
-          (i32-vec-set w (fx+ base (fx+ j gap)) key)))))
+  ;; Shifts sorted w[1952..1952+j] right while greater than key and inserts key.
+  (def- hz-ins! ((w !i32-vec) (p i64) (key i64)) -> !i32-vec
+    (let ((v (if (fx< p 1952) -1 (i32-vec-ref w p))))
+      (if (fx> v key)
+        (hz-ins! (i32-vec-set w (fx+ p 1) v) (fx- p 1) key)
+        (i32-vec-set w (fx+ p 1) key))))
 
-  ;; Runs one Shell/insertion-sort pass with stride gap over w[base+i..base+k).
-  (def- hz-gap! ((w !i32-vec) (base i64) (i i64) (k i64) (gap i64)) -> !i32-vec
+  ;; Insertion-sorts w[src+i..src+k) into KV_OFF(1952..).
+  (def- hz-small! ((w !i32-vec) (src i64) (i i64) (k i64)) -> !i32-vec
     (if (fx>= i k) w
-      (let ((key (i32-vec-ref w (fx+ base i))))
-        (hz-gap! (hz-ins! w base (fx- i gap) gap key) base (fx+ i 1) k gap))))
+      (let ((key (i32-vec-ref w (fx+ src i)))) (hz-small! (hz-ins! w (fx+ 1951 i) key) src (fx+ i 1) k))))
 
   ;; Counts 8-bit radix bucket keys from w[src..src+k) into CNT_OFF(1696..).
-  (def- rdx-cnt! ((w !i32-vec) (src i64) (i i64) (k i64) (shift i64)) -> !i32-vec
-    (if (fx>= i k) w
-      (let* ((p (fx+ 1696 (fxand (fxshr (i32-vec-ref w (fx+ src i)) shift) 255))) (c (fx+ (i32-vec-ref w p) 1)))
-        (rdx-cnt! (i32-vec-set w p c) src (fx+ i 1) k shift))))
+  (def- rdx-cnt! ((w !i32-vec) (i i64) (end i64) (shift i64)) -> !i32-vec
+    (if (fx>= i end) w
+      (let ((p (fx+ 1696 (fxand (fxshr (i32-vec-ref w i) shift) 255))))
+        (rdx-cnt! (i32-vec-set w p (fx+ (i32-vec-ref w p) 1)) (fx+ i 1) end shift))))
 
-  ;; Converts bucket counts w[1696..1696+nb) into exclusive prefix sums in place.
-  (def- rdx-pref! ((w !i32-vec) (i i64) (nb i64) (acc i64)) -> !i32-vec
-    (if (fx>= i nb) w
-      (let* ((p (fx+ 1696 i)) (c (i32-vec-ref w p)))
-        (rdx-pref! (i32-vec-set w p acc) (fx+ i 1) nb (fx+ acc c)))))
+  ;; Converts bucket counts w[p..end) into positions from acc in place.
+  (def- rdx-pref! ((w !i32-vec) (p i64) (end i64) (acc i64)) -> !i32-vec
+    (if (fx>= p end) w
+      (let ((c (i32-vec-ref w p))) (rdx-pref! (i32-vec-set w p acc) (fx+ p 1) end (fx+ acc c)))))
 
-  ;; Stably scatters w[src..src+k) into w[dst..dst+k) using exclusive bucket offsets at CNT_OFF(1696..).
-  (def- rdx-scat! ((w !i32-vec) (src i64) (dst i64) (i i64) (k i64) (shift i64)) -> !i32-vec
-    (if (fx>= i k) w
-      (let* ((key (i32-vec-ref w (fx+ src i))) (p (fx+ 1696 (fxand (fxshr key shift) 255)))
-             (pos (i32-vec-ref w p)) ((w1 !i32-vec) (i32-vec-set w p (fx+ pos 1))))
-        (rdx-scat! (i32-vec-set w1 (fx+ dst pos) key) src dst (fx+ i 1) k shift))))
+  ;; Stably scatters w[i..end) to the bucket positions in CNT_OFF(1696..).
+  (def- rdx-scat! ((w !i32-vec) (i i64) (end i64) (shift i64)) -> !i32-vec
+    (if (fx>= i end) w
+      (let* ((key (i32-vec-ref w i)) (p (fx+ 1696 (fxand (fxshr key shift) 255)))
+             (pos (i32-vec-ref w p)))
+        (rdx-scat! (i32-vec-set (i32-vec-set w p (fx+ pos 1)) pos key) (fx+ i 1) end shift))))
 
-  ;; Stable O(k) radix/counting sort (Shell fallback for maxf >= 65536) of w[1952..1952+k) ascending.
-  (def- hz-sort! ((w !i32-vec) (k i64) (maxf i64)) -> !i32-vec
+  ;; One stable counting pass from w[src..src+k) to w[dst..dst+k) over the digit at shift, with digits at most top.
+  (def- rdx-pass! ((w !i32-vec) (src i64) (dst i64) (k i64) (shift i64) (top i64)) -> !i32-vec
+    (let ((end (fx+ 1697 (imin top 255))))
+      (rdx-scat! (rdx-pref! (rdx-cnt! (zero-range! w 1696 end) src (fx+ src k) shift) 1696 end dst) src (fx+ src k) shift)))
+
+  ;; Sorts w[src..src+k) into KV_OFF(1952..) ascending, leaving the source in symbol order for huff-codes!. Runs only as
+  ;; many radix passes as the bits in all, the OR of the frequencies, call for.
+  (def- hz-sort! ((w !i32-vec) (src i64) (k i64) (all i64)) -> !i32-vec
     (cond
-      ((fx<= k 32) (hz-gap! w 1952 1 k 1))
-      ((fx< maxf 65536)
-       (let* ((hi-nb (fx+ (fxshr maxf 8) 1))
-              ((w1 !i32-vec) (rdx-scat! (rdx-pref! (rdx-cnt! (zero-range! w 1696 1952) 1952 0 k 9) 0 256 0) 1952 2240 0 k 9)))
-         (rdx-scat! (rdx-pref! (rdx-cnt! (zero-range! w1 1696 (fx+ 1696 hi-nb)) 2240 0 k 17) 0 hi-nb 0) 2240 1952 0 k 17)))
-      (t (let* (((w1 !i32-vec) (if (fx> k 57) (hz-gap! w 1952 57 k 57) w))
-                ((w2 !i32-vec) (if (fx> k 23) (hz-gap! w1 1952 23 k 23) w1))
-                ((w3 !i32-vec) (if (fx> k 10) (hz-gap! w2 1952 10 k 10) w2))
-                ((w4 !i32-vec) (if (fx> k 4) (hz-gap! w3 1952 4 k 4) w3)))
-           (hz-gap! w4 1952 1 k 1)))))
+      ((fx<= k 32) (hz-small! w src 0 k))
+      ((fx< all 256) (rdx-pass! w src 1952 k 9 all))
+      ((fx< all 65536) (rdx-pass! (rdx-pass! w src 2240 k 9 255) 2240 1952 k 17 (fxshr all 8)))
+      (t (rdx-pass! (rdx-pass! (rdx-pass! w src 1952 k 9 255) 1952 2240 k 17 255) 2240 1952 k 25 (fxshr all 16)))))
 
-  ;; 0-BCE two-queue O(m) Huffman tree merge inside TV_OFF(2528..), recording parent indices at [2m+id] (0 boxed bools, 0 double loads!).
-  ;; Leaf weights come straight from the sorted KV_OFF entries, so no pass copies them into TV_OFF first.
+  ;; Weight of leaf i in KV_OFF, or a stopper past the last one.
+  (defmacro leaf-wt (w i m)
+    `(if (fx< ,i ,m) (fxshr (i32-vec-ref ,w (fx+ 1952 (fxand ,i 511))) 9) 2147483647))
+
+  ;; Records nx as the parent of node i.
+  (defmacro node-par! (w i nx) `(i32-vec-set ,w (fx+ 3104 (fxand ,i 1023)) (fxand ,nx 1023)))
+
+  ;; Appends node nx of weight v with a stopper behind it.
+  (defmacro node-put! (w nx v)
+    `(i32-vec-set (i32-vec-set ,w (fx+ 2528 (fxand ,nx 1023)) ,v) (fx+ 2529 (fxand ,nx 1023)) 2147483647))
+
+  ;; Two-queue O(m) Huffman merge of the sorted leaves KV_OFF[i1..m) and the nodes TV_OFF[i2..nx), where leaves win ties.
+  ;; Node ids m..2m-2 have weights in TV_OFF(2528..) and parents in PAR_OFF(3104..); no leaf needs a parent. The slot after
+  ;; the newest node holds a stopper, so an empty node queue needs no test.
   (def- hz-merge! ((w !i32-vec) (m i64) (i1 i64) (i2 i64) (nx i64)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 4608) (fx>= nx (fx- (fxshl m 1) 1)))
-      w
-      (let* ((poff (fx+ 2528 (fxshl (fxand m 511) 1)))
-             (v1 (if (fx< i1 m) (fxshr (i32-vec-ref w (fx+ 1952 (fxand i1 1023))) 9) 2147483647))
-             (v2 (if (fx< i2 nx) (i32-vec-ref w (fx+ 2528 (fxand i2 1023))) 2147483647)))
+    (if (or (fx< (i32-vec-len w) 4608) (fx< i1 0) (fx< i2 0) (fx< nx 0) (fx>= nx (fx- (fxshl m 1) 1))) w
+      (let ((v1 (leaf-wt w i1 m)) (v2 (i32-vec-ref w (fx+ 2528 (fxand i2 1023)))))
         (if (fx<= v1 v2)
-          (let* ((j1 (fx+ i1 1))
-                 (u1 (if (fx< j1 m) (fxshr (i32-vec-ref w (fx+ 1952 (fxand j1 1023))) 9) 2147483647)))
+          (let ((u1 (leaf-wt w (fx+ i1 1) m)))
             (if (fx<= u1 v2)
-              (let* (((w1 !i32-vec) (i32-vec-set w (fx+ 2528 (fxand nx 1023)) (fx+ v1 u1)))
-                     ((w2 !i32-vec) (i32-vec-set w1 (fx+ poff (fxand i1 1023)) nx)))
-                (hz-merge! (i32-vec-set w2 (fx+ poff (fxand j1 1023)) nx) m (fx+ j1 1) i2 (fx+ nx 1)))
-              (let* (((w1 !i32-vec) (i32-vec-set w (fx+ 2528 (fxand nx 1023)) (fx+ v1 v2)))
-                     ((w2 !i32-vec) (i32-vec-set w1 (fx+ poff (fxand i1 1023)) nx)))
-                (hz-merge! (i32-vec-set w2 (fx+ poff (fxand i2 1023)) nx) m j1 (fx+ i2 1) (fx+ nx 1)))))
-          (let* ((j2 (fx+ i2 1))
-                 (u2 (if (fx< j2 nx) (i32-vec-ref w (fx+ 2528 (fxand j2 1023))) 2147483647)))
+              (hz-merge! (node-put! w nx (fx+ v1 u1)) m (fx+ i1 2) i2 (fx+ nx 1))
+              (hz-merge! (node-put! (node-par! w i2 nx) nx (fx+ v1 v2)) m (fx+ i1 1) (fx+ i2 1) (fx+ nx 1))))
+          (let ((u2 (i32-vec-ref w (fx+ 2529 (fxand i2 1023)))))
             (if (fx<= v1 u2)
-              (let* (((w1 !i32-vec) (i32-vec-set w (fx+ 2528 (fxand nx 1023)) (fx+ v2 v1)))
-                     ((w2 !i32-vec) (i32-vec-set w1 (fx+ poff (fxand i2 1023)) nx)))
-                (hz-merge! (i32-vec-set w2 (fx+ poff (fxand i1 1023)) nx) m (fx+ i1 1) j2 (fx+ nx 1)))
-              (let* (((w1 !i32-vec) (i32-vec-set w (fx+ 2528 (fxand nx 1023)) (fx+ v2 u2)))
-                     ((w2 !i32-vec) (i32-vec-set w1 (fx+ poff (fxand i2 1023)) nx)))
-                (hz-merge! (i32-vec-set w2 (fx+ poff (fxand j2 1023)) nx) m i1 (fx+ j2 1) (fx+ nx 1)))))))))
+              (hz-merge! (node-put! (node-par! w i2 nx) nx (fx+ v2 v1)) m (fx+ i1 1) (fx+ i2 1) (fx+ nx 1))
+              (hz-merge! (node-put! (node-par! (node-par! w i2 nx) (fx+ i2 1) nx) nx (fx+ v2 u2)) m i1 (fx+ i2 2) (fx+ nx 1))))))))
 
-  ;; Computes node depths in DV_OFF(3680..) top-down from root (2m - 2), leaving the max leaf depth in w[15].
-  (def- hz-depth! ((w !i32-vec) (m i64) (id i64) (mx i64)) -> !i32-vec
-    (if (fx< id 0) (i32-vec-set w 15 mx)
-      (let* ((par (i32-vec-ref w (fx+ (fx+ 2528 (fxshl m 1)) id))) (d (fx+ (i32-vec-ref w (fx+ 3680 par)) 1)))
-        (hz-depth! (i32-vec-set w (fx+ 3680 id) d) m (fx- id 1) (if (and (fx< id m) (fx> d mx)) d mx)))))
+  ;; Counts leaves per depth into w[bl+1..] and leaves the max depth in w[15]. Depths never rise with the node id, so
+  ;; level d is the run of ids down from hi whose parents are at least lo, and it has 2 * (nodes above) - (nodes) leaves.
+  (def- hz-levels! ((w !i32-vec) (m i64) (bl i64) (id i64) (hi i64) (lo i64) (d i64) (up i64)) -> !i32-vec
+    (if (and (fx>= id m) (fx>= (i32-vec-ref w (fx+ 3104 id)) lo))
+      (hz-levels! w m bl (fx- id 1) hi lo d up)
+      (let* ((c (fx- hi id)) ((w1 !i32-vec) (i32-vec-set w (fx+ bl d) (fx- (fxshl up 1) c))))
+        (if (fx= c 0) (i32-vec-set w1 15 d)
+          (hz-levels! w1 m bl id id (fx+ id 1) (fx+ d 1) c)))))
 
-  ;; Assigns unconstrained leaf depths from DV_OFF[0..k) to symbol slots w[dst + sym].
-  (def- hz-assign! ((w !i32-vec) (dst i64) (j i64) (k i64)) -> !i32-vec
-    (if (fx>= j k) w
-      (let ((sym (fxand (i32-vec-ref w (fx+ 1952 j)) 511)) (d (i32-vec-ref w (fx+ 3680 j))))
-        (hz-assign! (i32-vec-set w (fx+ dst sym) d) dst (fx+ j 1) k))))
+  ;; Folds the counts of depths d..1 at w[bl..] into depth lmax and stores the Kraft sum excess in w[15].
+  (def- hz-clamp-bl! ((w !i32-vec) (bl i64) (d i64) (lmax i64) (ov i64)) -> !i32-vec
+    (let ((c (i32-vec-ref w (fx+ bl d))))
+      (cond
+        ((fx<= d 0) (i32-vec-set w 15 ov))
+        ((fx> d lmax)
+         (let (((w1 !i32-vec) (i32-vec-set w (fx+ bl d) 0)))
+           (hz-clamp-bl! (i32-vec-set w1 (fx+ bl lmax) (fx+ (i32-vec-ref w1 (fx+ bl lmax)) c)) bl (fx- d 1) lmax ov)))
+        (t (hz-clamp-bl! w bl (fx- d 1) lmax (fx+ ov (fxshl c (fx- lmax d))))))))
 
-  ;; Counts clamped depths min(dv[j], lmax) into BL_OFF(4256..) and stores Kraft sum at w[4256].
-  (def- hz-clamp-bl! ((w !i32-vec) (j i64) (k i64) (lmax i64) (kraft i64)) -> !i32-vec
-    (if (fx>= j k) (i32-vec-set w 4256 kraft)
-      (let* ((d (imin (i32-vec-ref w (fx+ 3680 j)) lmax)) (p (fx+ 4256 d)) (c (fx+ (i32-vec-ref w p) 1)))
-        (hz-clamp-bl! (i32-vec-set w p c) (fx+ j 1) k lmax (fx+ kraft (fxshl 1 (fx- lmax d)))))))
-
-  ;; Restores exact Kraft completeness (sum == 2^lmax) in ov unit steps in BL_OFF(4256..).
-  (def- hz-fix-ov! ((w !i32-vec) (lmax i64) (ov i64) (b i64)) -> !i32-vec
+  ;; Restores exact Kraft completeness (sum == 2^lmax) in ov unit steps in the counts at w[bl..].
+  (def- hz-fix-ov! ((w !i32-vec) (bl i64) (lmax i64) (ov i64) (b i64)) -> !i32-vec
     (cond
       ((fx<= ov 0) w)
-      ((and (fx> b 1) (fx= (i32-vec-ref w (fx+ 4256 b)) 0)) (hz-fix-ov! w lmax ov (fx- b 1)))
-      (t (let* ((pb (fx+ 4256 b)) (pbp (fx+ pb 1)) (pl (fx+ 4256 lmax))
+      ((and (fx> b 1) (fx= (i32-vec-ref w (fx+ bl b)) 0)) (hz-fix-ov! w bl lmax ov (fx- b 1)))
+      (t (let* ((pb (fx+ bl b)) (pbp (fx+ pb 1)) (pl (fx+ bl lmax))
                 (cb (fx- (i32-vec-ref w pb) 1)) ((w1 !i32-vec) (i32-vec-set w pb cb))
                 (cbp (fx+ (i32-vec-ref w1 pbp) 2)) ((w2 !i32-vec) (i32-vec-set w1 pbp cbp))
                 (cl (fx- (i32-vec-ref w2 pl) 1)))
-           (hz-fix-ov! (i32-vec-set w2 pl cl) lmax (fx- ov 1) (fx- lmax 1))))))
+           (hz-fix-ov! (i32-vec-set w2 pl cl) bl lmax (fx- ov 1) (fx- lmax 1))))))
 
-  ;; Assigns bounded lengths from BL_OFF[lmax..1] to ascending-frequency symbols KV_OFF[0..k) into w[dst..].
-  (def- hz-assign-bl! ((w !i32-vec) (dst i64) (d i64) (rem i64) (j i64) (k i64)) -> !i32-vec
+  ;; Assigns the lengths counted at w[bl..], longest first, to the ascending weights KV_OFF[j..k) in w[dst..], and leaves
+  ;; the total bit cost in w[15]. That i32 slot fits any histogram of up to 2^27 symbols, since no code is longer than 15
+  ;; bits. Encoder blocks hold at most 2^17, and a larger cost traps instead of wrapping.
+  (def- hz-assign-bl! ((w !i32-vec) (dst i64) (bl i64) (d i64) (rem i64) (j i64) (k i64) (acc i64)) -> !i32-vec
     (cond
-      ((fx>= j k) w)
-      ((fx<= rem 0) (let* ((d1 (fx- d 1)) (c1 (i32-vec-ref w (fx+ 4256 d1)))) (hz-assign-bl! w dst d1 c1 j k)))
-      (t (let ((sym (fxand (i32-vec-ref w (fx+ 1952 j)) 511)))
-           (hz-assign-bl! (i32-vec-set w (fx+ dst sym) d) dst d (fx- rem 1) (fx+ j 1) k)))))
+      ((fx>= j k) (i32-vec-set w 15 acc))
+      ((fx<= rem 0) (let ((c (i32-vec-ref w (fx+ bl (fx- d 1))))) (hz-assign-bl! w dst bl (fx- d 1) c j k acc)))
+      (t (let ((e (i32-vec-ref w (fx+ 1952 j))))
+           (hz-assign-bl! (i32-vec-set w (fx+ dst (fxand e 511)) d) dst bl d (fx- rem 1) (fx+ j 1) k
+                          (fx+ acc (fx* (fxshr e 9) d)))))))
 
-  ;; Builds length-limited (<= lmax) Huffman code lengths for w[foff..foff+m) into w[dst..dst+m) in place.
-  (def- huff-lens! ((w !i32-vec) (foff i64) (m i64) (lmax i64) (dst i64)) -> !i32-vec
-    (let* (((w1 !i32-vec) (hz-pad! (hz-collect! w foff 0 m 0 0)))
-           (st (i32-vec-ref w1 15)) (k (fxand st 1023)) (maxf (fxshr st 10))
-           ((w2 !i32-vec) (hz-sort! w1 k maxf))
-           ((w3 !i32-vec) (hz-merge! w2 k 0 k k))
-           ((w4 !i32-vec) (hz-depth! (i32-vec-set w3 (fx+ 3680 (fx- (fxshl k 1) 2)) 0) k (fx- (fxshl k 1) 3) 0))
-           ((w5 !i32-vec) (zero-range! w4 dst (fx+ dst m))))
-      (if (fx> (i32-vec-ref w5 15) lmax)
-        (let* (((w6 !i32-vec) (hz-clamp-bl! (zero-range! w5 4256 (fx+ 4257 lmax)) 0 k lmax 0))
-               (ov (fx- (i32-vec-ref w6 4256) (fxshl 1 lmax)))
-               ((w7 !i32-vec) (hz-fix-ov! w6 lmax ov (fx- lmax 1)))
-               (rem0 (i32-vec-ref w7 (fx+ 4256 lmax))))
-          (hz-assign-bl! w7 dst lmax rem0 0 k))
-        (hz-assign! w5 dst 0 k))))
+  ;; Builds length-limited (<= lmax) Huffman code lengths for w[foff..foff+m) into w[dst..dst+m) in place. Leaves the used
+  ;; symbols in w[syms..], their number in w[bl], the count per length in w[bl+1..], and the total bit cost in w[15].
+  (def- huff-lens! ((w !i32-vec) (foff i64) (m i64) (lmax i64) (dst i64) (syms i64) (bl i64)) -> !i32-vec
+    (let* (((w1 !i32-vec) (hz-pad! (hz-collect! w foff dst 0 m syms 0) syms))
+           (k (fx- (i32-vec-ref w1 15) syms)) (all (fxshr (i32-vec-ref w1 14) 9)) (r (fx- (fxshl k 1) 2))
+           ((w2 !i32-vec) (hz-sort! w1 syms k all))
+           ((w3 !i32-vec) (hz-merge! (i32-vec-set w2 (fx+ 2528 k) 2147483647) k 0 k k))
+           ((w4 !i32-vec) (i32-vec-set (zero-range! w3 bl (fx+ bl 48)) bl k))
+           ((w5 !i32-vec) (hz-levels! w4 k bl (fx- r 1) (fx- r 1) r 1 1))
+           (dm (i32-vec-ref w5 15)))
+      (hz-assign-bl! (if (fx<= dm lmax) w5
+                       (let* (((w6 !i32-vec) (hz-clamp-bl! w5 bl dm lmax (fx- 0 (fxshl 1 lmax)))) (ov (i32-vec-ref w6 15)))
+                         (hz-fix-ov! w6 bl lmax ov (fx- lmax 1))))
+                     dst bl (fx+ (imin dm lmax) 1) 0 0 k 0)))
 
-  ;; Counts code lengths w[loff..loff+m) per bit length into BL_OFF(4256..4271).
-  (def- hc-count! ((w !i32-vec) (loff i64) (i i64) (m i64)) -> !i32-vec
-    (if (fx>= i m) w
-      (let* ((p (fx+ 4256 (i32-vec-ref w (fx+ loff i)))) (c (fx+ (i32-vec-ref w p) 1)))
-        (hc-count! (i32-vec-set w p c) loff (fx+ i 1) m))))
-
-  ;; Computes first canonical code per bit length 1..15 into w[dst+1..dst+15].
-  (def- hc-next! ((w !i32-vec) (dst i64) (l i64) (code i64)) -> !i32-vec
+  ;; Computes the first canonical code per bit length 1..15 from the counts at w[bl..] into NC_OFF(4400..).
+  (def- hc-next! ((w !i32-vec) (bl i64) (l i64) (code i64)) -> !i32-vec
     (if (fx> l 15) w
-      (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref w (fx+ 4256 (fx- l 1))))) 1)))
-        (hc-next! (i32-vec-set w (fx+ dst l) cd) dst (fx+ l 1) cd))))
+      (let ((c (i32-vec-ref w (fx+ bl l))))
+        (hc-next! (i32-vec-set w (fx+ 4400 l) code) bl (fx+ l 1) (fxshl (fx+ code c) 1)))))
 
-  ;; Assigns bit-reversed canonical codes for w[loff..loff+m) into w[out..out+m), counting the next code per
-  ;; length in NC_OFF(4288..). Every mode writes the packed emitter entry directly, with mode 0
-  ;; (code-length), 1 (literal/length) and 2 (distance) differing only in where the extra bit count comes from.
-  (def- hc-assign! ((w !i32-vec) (loff i64) (s i64) (m i64) (out i64) (mode i64)) -> !i32-vec
-    (if (fx>= s m) w
-      (let ((l (i32-vec-ref w (fx+ loff s))))
-        (if (fx= l 0) (hc-assign! (i32-vec-set w (fx+ out s) 0) loff (fx+ s 1) m out mode)
-          (let* ((cd (i32-vec-ref w (fx+ 4288 l))) ((w1 !i32-vec) (i32-vec-set w (fx+ 4288 l) (fx+ cd 1)))
-                 (e (fxor (fxshl (rev15 cd l) 4) l))
-                 (x (cond ((fx= mode 0) (cl-extra s))
-                          ((fx= mode 2) (if (fx< s 30) (dist-ex s) 0))
-                          ((and (fx>= s 257) (fx< s 286)) (len-ex (fx- s 257)))
-                          (t 0)))
-                 (v (fxor (fxshl e 5) (fx+ l x))))
-            (hc-assign! (i32-vec-set w1 (fx+ out s) v) loff (fx+ s 1) m out mode))))))
+  ;; Packs code cd of l bits with x extra bits as an emitter entry: reversed code << 9 | l << 5 | (l + x).
+  (defmacro hc-pack (cd l x)
+    `(let ((l# ,l)) (fxor (fxshl (fxor (fxshl (rev15 ,cd l#) 4) l#) 5) (fx+ l# ,x))))
 
-  ;; Builds canonical Huffman codes from w[loff..loff+m) into w[out..out+m) in place. hc-next! writes the NC_OFF
-  ;; counters and hc-assign! writes every code slot, zero-length symbols included, so nothing needs clearing.
-  (def- huff-codes! ((w !i32-vec) (loff i64) (m i64) (out i64) (mode i64)) -> !i32-vec
-    (let* (((w1 !i32-vec) (hc-count! (zero-range! w 4256 4272) loff 0 m))
-           ((w2 !i32-vec) (hc-next! w1 4288 1 0)))
-      (hc-assign! w2 loff 0 m out mode)))
+  ;; Gives each used symbol w[i..end) its next canonical code of length w[loff + sym] and stores the packed entry at
+  ;; w[out + sym]. Mode 0 is the code-length alphabet, 1 literal/length and 2 distance, which differ only in extra bits.
+  (def- hc-assign! ((w !i32-vec) (i i64) (end i64) (loff i64) (out i64) (mode i64)) -> !i32-vec
+    (if (fx>= i end) w
+      (let* ((s (fxand (i32-vec-ref w i) 511)) (l (i32-vec-ref w (fx+ loff s))) (cd (i32-vec-ref w (fx+ 4400 l)))
+             (x (cond ((fx= mode 1) (if (fx< s 257) 0 (len-ex (fx- s 257)))) ((fx= mode 2) (dist-ex s)) (t (cl-extra s)))))
+        (hc-assign! (i32-vec-set (i32-vec-set w (fx+ 4400 l) (fx+ cd 1)) (fx+ out s) (hc-pack cd l x))
+                    (fx+ i 1) end loff out mode))))
 
-  ;; Fills RFC 1951 fixed literal/length (288) and distance (32) code lengths into LL_OFF and DL_OFF.
-  (def- fill-fixed-lens! ((w !i32-vec) (i i64)) -> !i32-vec
-    (cond
-      ((fx< i 288) (fill-fixed-lens! (i32-vec-set w (fx+ 656 i) (cond ((fx< i 144) 8) ((fx< i 256) 9) ((fx< i 280) 7) (t 8))) (fx+ i 1)))
-      ((fx< i 320) (fill-fixed-lens! (i32-vec-set w (fx+ 944 (fx- i 288)) 5) (fx+ i 1)))
-      (t w)))
+  ;; Builds the packed canonical Huffman code table w[out..out+m) from the lengths, symbols and counts huff-lens! left.
+  (def- huff-codes! ((w !i32-vec) (loff i64) (m i64) (syms i64) (bl i64) (out i64) (mode i64)) -> !i32-vec
+    (let ((end (fx+ syms (i32-vec-ref w bl))))
+      (hc-assign! (hc-next! (zero-range! w out (fx+ out m)) bl 1 0) syms end loff out mode)))
 
-  ;; Bit cost of literal/length symbols s..end-1 (end <= 286) under lengths at LL_OFF(656..).
-  (def- ll-bits-cost ((w &i32-vec) (s i64) (end i64) (acc i64)) -> i64
-    (if (fx>= s end) acc
-      (let ((c (i32-vec-ref w (fx+ 16 s))))
-        (ll-bits-cost w (fx+ s 1) end
-          (if (fx= c 0) acc
-            (fx+ acc (fx* c (if (fx< s 257) (i32-vec-ref w (fx+ 656 s))
-                              (fx+ (i32-vec-ref w (fx+ 656 s)) (len-ex (fx- s 257)))))))))))
+  ;; Fills the RFC 1951 fixed literal/length (288) and distance (30) entries of TBL_OFF(336..).
+  (def- fixed-codes! ((w !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i 318) w
+      (fixed-codes! (i32-vec-set w (fx+ 336 i)
+                      (cond ((fx< i 144) (hc-pack (fx+ i 48) 8 0))
+                            ((fx< i 256) (hc-pack (fx+ i 256) 9 0))
+                            ((fx< i 280) (hc-pack (fx- i 256) 7 (if (fx= i 256) 0 (len-ex (fx- i 257)))))
+                            ((fx< i 288) (hc-pack (fx- i 88) 8 (if (fx< i 286) (len-ex (fx- i 257)) 0)))
+                            (t (hc-pack (fx- i 288) 5 (dist-ex (fx- i 288))))))
+                    (fx+ i 1))))
 
-  ;; Bit cost of distance symbols 0..29 (freqs at 302..331) under lengths at DL_OFF(944..).
-  (def- dl-bits-cost ((w &i32-vec) (s i64) (acc i64)) -> i64
-    (if (fx>= s 30) acc
-      (let ((c (i32-vec-ref w (fx+ 302 s))))
-        (dl-bits-cost w (fx+ s 1)
-          (if (fx= c 0) acc (fx+ acc (fx* c (fx+ (i32-vec-ref w (fx+ 944 s)) (dist-ex s)))))))))
+  ;; Sum of w[i..end).
+  (def- sum-range ((w &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc (sum-range w (fx+ i 1) end (fx+ acc (i32-vec-ref w i)))))
 
-  ;; Bit cost of frequencies F_OFF(16..331) under the RFC 1951 fixed Huffman code.
-  (def- fixed-bits-cost ((w &i32-vec) (i i64) (end i64) (acc i64)) -> i64
+  ;; Total extra bits of the codes i..end-1 counted at w[off + i], where code i carries (i >> sh) - 1 of them.
+  (def- extra-cost ((w &i32-vec) (off i64) (sh i64) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc
-      (let ((c (i32-vec-ref w (fx+ 16 i))))
-        (fixed-bits-cost w (fx+ i 1) end
-          (if (fx= c 0) acc
-            (fx+ acc (fx* c (cond ((fx< i 144) 8) ((fx< i 256) 9) ((fx= i 256) 7)
-                                  ((fx< i 280) (fx+ 7 (len-ex (fx- i 257))))
-                                  ((fx< i 286) (fx+ 8 (len-ex (fx- i 257))))
-                                  (t (fx+ 5 (dist-ex (fx- i 286))))))))))))
+      (extra-cost w off sh (fx+ i 1) end (fx+ acc (fx* (i32-vec-ref w (fx+ off i)) (fx- (fxshr i sh) 1))))))
 
   ;; Index of the last nonzero entry in w[off..off+i], or -1 when all are zero.
   (def- last-nz ((w &i32-vec) (off i64) (i i64)) -> i64
     (cond ((fx< i 0) -1) ((fx> (i32-vec-ref w (fx+ off i)) 0) i) (t (last-nz w off (fx- i 1)))))
 
-  ;; The i-th transmitted code length: LL_OFF(656..) for i < nlen, then DL_OFF(944..). Reading the two
-  ;; alphabets where they already sit saves the planner a copy of both before the RLE pass.
-  (defmacro len-at (w i nlen)
-    `(i32-vec-ref ,w (if (fx< ,i ,nlen) (fx+ 656 ,i) (fx+ 944 (fx- ,i ,nlen)))))
+  ;; Number of consecutive entries equal to x from w[p] on, at most cap.
+  (def- run-len ((w &i32-vec) (p i64) (x i64) (r i64) (cap i64)) -> i64
+    (if (and (fx< r cap) (fx= (i32-vec-ref w (fx+ p r)) x)) (run-len w p x (fx+ r 1) cap) r))
 
-  ;; Number of consecutive transmitted lengths from i equal to x.
-  (def- run-len ((w &i32-vec) (i i64) (n i64) (nlen i64) (x i64) (r i64)) -> i64
-    (if (and (fx< i n) (fx= (len-at w i nlen) x)) (run-len w (fx+ i 1) n nlen x (fx+ r 1)) r))
+  ;; Copies w[src..src+n) down to w[dst..] and writes two stoppers after it.
+  (def- join-lens! ((w !i32-vec) (dst i64) (src i64) (n i64)) -> !i32-vec
+    (if (fx<= n 0) (i32-vec-set (i32-vec-set w dst -1) (fx+ dst 1) -2)
+      (join-lens! (i32-vec-set w dst (i32-vec-ref w src)) (fx+ dst 1) (fx+ src 1) (fx- n 1))))
 
-  ;; Stores one RLE item v at ITEMS_OFF(1296+ni) and tallies its symbol into CNT_OFF(1696..1714), so the
-  ;; planner never walks the items again just to count them.
-  (def- rle-put! ((w !i32-vec) (ni i64) (v i64)) -> !i32-vec
-    (let* (((w1 !i32-vec) (i32-vec-set w (fx+ 1296 ni) v)) (p (fx+ 1696 (fxand v 31))))
-      (i32-vec-set w1 p (fx+ (i32-vec-ref w1 p) 1))))
+  ;; Stores RLE item v at ITEMS_OFF(1296+ni) and tallies its symbol into CNT_OFF(1696..1714).
+  (defmacro rle-put! (w ni v)
+    `(let* ((v# ,v) (q# (fx+ 1696 (fxand v# 31))) ((w# !i32-vec) (i32-vec-set ,w (fx+ 1296 ,ni) v#)))
+       (i32-vec-set w# q# (fx+ (i32-vec-ref w# q#) 1))))
 
-  ;; Emits RLE items for r copies of length x into ITEMS_OFF(1296+ni..), storing final ni in w[9].
-  (def- rle-run! ((w !i32-vec) (ni i64) (x i64) (r i64) (first bool)) -> !i32-vec
-    (cond
-      ((fx<= r 0) (i32-vec-set w 9 ni))
-      ((fx= x 0)
-       (cond
-         ((fx>= r 11) (let ((k (imin r 138))) (rle-run! (rle-put! w ni (fxor 18 (fxshl (fx- k 11) 5))) (fx+ ni 1) x (fx- r k) nil)))
-         ((fx>= r 3) (i32-vec-set (rle-put! w ni (fxor 17 (fxshl (fx- r 3) 5))) 9 (fx+ ni 1)))
-         (t (rle-run! (rle-put! w ni 0) (fx+ ni 1) x (fx- r 1) nil))))
-      (first (rle-run! (rle-put! w ni x) (fx+ ni 1) x (fx- r 1) nil))
-      ((fx>= r 3) (let ((k (imin r 6))) (rle-run! (rle-put! w ni (fxor 16 (fxshl (fx- k 3) 5))) (fx+ ni 1) x (fx- r k) nil)))
-      (t (rle-run! (rle-put! w ni x) (fx+ ni 1) x (fx- r 1) nil))))
-
-  ;; Run-length encodes the n transmitted lengths into ITEMS_OFF(1296..), storing item count in w[9]. The caller zeroes
-  ;; CNT_OFF(1696..1714) first, because rle-put! tallies each item there as it goes.
-  (def- rle-lens! ((w !i32-vec) (i i64) (n i64) (nlen i64) (ni i64)) -> !i32-vec
-    (if (fx>= i n) (i32-vec-set w 9 ni)
-      (let* ((x (len-at w i nlen)) (r (run-len w (fx+ i 1) n nlen x 1))
-             ((w1 !i32-vec) (rle-run! w ni x r t)) (ni1 (i32-vec-ref w1 9)))
-        (rle-lens! w1 (fx+ i r) n nlen ni1))))
+  ;; Run-length encodes the transmitted lengths w[p..end) into ITEMS_OFF(1296..), storing the item count in w[9]. A repeat
+  ;; needs three equal lengths that are zero or repeat the one before, and anything else is sent as it is.
+  (def- rle-lens! ((w !i32-vec) (p i64) (end i64) (ni i64) (prev i64)) -> !i32-vec
+    (if (fx>= p end) (i32-vec-set w 9 ni)
+      (let ((x (i32-vec-ref w p)))
+        (if (fx= (fxor (fxor (fx- x (i32-vec-ref w (fx+ p 1))) (fx- x (i32-vec-ref w (fx+ p 2)))) (fx* x (fx- x prev))) 0)
+          (let* ((r (run-len w p x 3 (if (fx= x 0) 138 6)))
+                 (v (cond ((fx> x 0) (fxor 16 (fxshl (fx- r 3) 5))) ((fx< r 11) (fxor 17 (fxshl (fx- r 3) 5)))
+                          (t (fxor 18 (fxshl (fx- r 11) 5))))))
+            (rle-lens! (rle-put! w ni v) (fx+ p r) end (fx+ ni 1) x))
+          (rle-lens! (rle-put! w ni x) (fx+ p 1) end (fx+ ni 1) x)))))
 
   ;; Extra bits carried by code-length symbol sym (16: 2, 17: 3, 18: 7).
   (def- cl-extra ((sym i64)) -> i64
     (cond ((fx= sym 16) 2) ((fx= sym 17) 3) ((fx= sym 18) 7) (t 0)))
-
-  ;; Total bit cost of the RLE items under code-length lengths CLL_OFF(1616..), summed over the 19 symbols from
-  ;; the frequencies rle-put! left in CNT_OFF(1696..1714). huff-lens! keeps those intact here, since an alphabet
-  ;; this small takes the insertion sort and never uses CNT_OFF for radix buckets.
-  (def- items-bits-cost ((w &i32-vec) (s i64) (acc i64)) -> i64
-    (if (fx>= s 19) acc
-      (items-bits-cost w (fx+ s 1)
-                       (fx+ acc (fx* (i32-vec-ref w (fx+ 1696 s)) (fx+ (i32-vec-ref w (fx+ 1616 s)) (cl-extra s)))))))
 
   ;; Number of code-length code lengths transmitted in cl-order (4..19).
   (def- cl-count ((w &i32-vec) (j i64)) -> i64
@@ -566,7 +520,7 @@
       (let ((c (i32-vec-ref w i)))
         (lits-sampled-incomp? w (fx+ i 1) (fx+ sc c) (fx+ sc2 (fx* c c))))))
 
-  ;; Returns max literal code length from the per-length counts huff-codes! just left in BL_OFF(4256..4271) for
+  ;; Returns max literal code length from the per-length counts huff-lens! left in BL_OFF(4257..4271) for
   ;; LL_OFF[0..256]. The end-of-block symbol 256 is in those counts, so a length held only by it does not count.
   (def- max-lit-len ((w &i32-vec) (l i64)) -> i64
     (cond ((fx<= l 1) l)
@@ -582,31 +536,33 @@
       (if (and all-lits (fx> raw 0) (fx<= raw 65535) (lits-provably-incomp? w2 16 65536 0))
         (if (fx< ns 0) (huff-plan-core! w2 0 bs be all-lits fin) (i32-vec-set (i32-vec-set w2 5 fbit) 14 0))
         (let* ((sbits (fx+ (fx* 8 raw) (fx* 40 (imax 1 (fx/ (fx+ raw 65534) 65535)))))
-               (fbits (fx+ 3 (fixed-bits-cost w2 0 (if all-lits 257 316) 0)))
-               ((w3 !i32-vec) (huff-lens! w2 16 (if all-lits 257 286) 15 656))
-               (lbits (ll-bits-cost w3 0 (if all-lits 257 286) 0)))
+               ((w3 !i32-vec) (huff-lens! w2 16 (if all-lits 257 286) 15 656 1008 4256))
+               (xbits (if all-lits 0 (extra-cost w3 302 1 4 30 (extra-cost w3 273 2 8 28 0))))
+               (lbits (fx+ (i32-vec-ref w3 15) xbits))
+               (nsym (i32-vec-ref w3 (fx+ 2526 (fxshl (i32-vec-ref w3 4256) 1))))
+               (fbits (fx+ (fx+ 3 (fxshl nsym 3))
+                           (fx+ (fx- (sum-range w3 160 272 0) (sum-range w3 272 (if all-lits 273 296) 0))
+                                (fx+ xbits (if all-lits 0 (fx* 5 (sum-range w3 302 332 0))))))))
           (if (and (fx<= sbits fbits) (fx<= sbits (fx+ lbits 45)))
             (i32-vec-set (i32-vec-set w3 5 fbit) 14 0)
-            (let* (((w4 !i32-vec) (if all-lits (i32-vec-set w3 944 0) (huff-lens! w3 302 30 15 944)))
-                   (db0 (if all-lits lbits (fx+ lbits (dl-bits-cost w4 0 0))))
+            (let* (((w4 !i32-vec) (if all-lits (i32-vec-set (i32-vec-set w3 976 0) 15 0) (huff-lens! w3 302 30 15 976 4480 4304)))
+                   (db0 (fx+ lbits (i32-vec-ref w4 15)))
                    (nlen (if all-lits 257 (imax 257 (fx+ (last-nz w4 656 285) 1))))
-                   (ndist (if all-lits 1 (imax 1 (fx+ (last-nz w4 944 29) 1))))
-                   ((w5 !i32-vec) (zero-range! w4 1696 1715))
-                   ((w6 !i32-vec) (rle-lens! w5 0 (fx+ nlen ndist) nlen 0))
-                   ((w8 !i32-vec) (huff-lens! w6 1696 19 7 1616))
+                   (ndist (if all-lits 1 (imax 1 (fx+ (last-nz w4 976 29) 1))))
+                   ((w5 !i32-vec) (join-lens! (zero-range! w4 1696 1715) (fx+ 656 nlen) 976 ndist))
+                   ((w6 !i32-vec) (rle-lens! w5 656 (fx+ 656 (fx+ nlen ndist)) 0 -1))
+                   ((w8 !i32-vec) (huff-lens! w6 1696 19 7 1616 2240 4352))
                    (ncl (cl-count w8 19))
-                   (dbits (fx+ (fx+ 3 (fx+ (fx+ 14 (fx* 3 ncl)) (items-bits-cost w8 0 0))) db0)))
+                   (cbits (fx+ (i32-vec-ref w8 15)
+                               (fx+ (fx* 2 (i32-vec-ref w8 1712)) (fx+ (fx* 3 (i32-vec-ref w8 1713)) (fx* 7 (i32-vec-ref w8 1714))))))
+                   (dbits (fx+ (fx+ 17 (fx* 3 ncl)) (fx+ cbits db0))))
               (cond
                 ((and (fx<= sbits fbits) (fx<= sbits dbits)) (i32-vec-set (i32-vec-set w8 5 fbit) 14 0))
                 ((fx<= fbits dbits)
-                 (let* (((w9 !i32-vec) (fill-fixed-lens! w8 0))
-                        ((wa !i32-vec) (huff-codes! w9 656 288 336 1))
-                        ((wb !i32-vec) (i32-vec-set (huff-codes! wa 944 32 624 2) 654 0)))
-                   (i32-vec-set (i32-vec-set (i32-vec-set wb 5 (fxor 1 fbit)) 14 fbits) 15 9)))
-                (t (let* (((w9 !i32-vec) (huff-codes! w8 1616 19 1664 0))
-                          ((wa !i32-vec) (huff-codes! w9 656 nlen 336 1))
-                          ((wb !i32-vec) (if all-lits (i32-vec-set wa 654 0)
-                                           (i32-vec-set (huff-codes! wa 944 30 624 2) 654 0)))
+                 (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (fixed-codes! w8 0) 654 0) 5 (fxor 1 fbit)) 14 fbits) 15 9))
+                (t (let* (((w9 !i32-vec) (huff-codes! w8 1616 19 2240 4352 1664 0))
+                          ((wa !i32-vec) (huff-codes! w9 656 nlen 1008 4256 336 1))
+                          ((wb !i32-vec) (i32-vec-set (if all-lits wa (huff-codes! wa 976 30 4480 4304 624 2)) 654 0))
                           ((wc !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set wb 6 nlen) 7 ndist) 8 ncl))
                           (ml (if all-lits (max-lit-len wc 15) 15)))
                      (i32-vec-set (i32-vec-set (i32-vec-set wc 5 (fxor 2 fbit)) 14 dbits) 15 ml))))))))))
@@ -664,6 +620,12 @@
                 (dp (fx+ 302 (fxand (fxshr v 13) 31))))
            (tally-utoks-split! toks (i32-vec-set w1 dp (fxand (fx+ (i32-vec-ref w1 dp) 1) 134217727)) (fx+ k 1) end4 ns)))))
 
+  ;; Tallies ns unified tokens at w[4608..] into zeroed w[16..431]. Distance slot 0 also took literals, so its count is
+  ;; what the other distances leave of the matches.
+  (def- tally-toks! ((w !i32-vec) (ns i64)) -> !i32-vec
+    (let (((w1 !i32-vec) (merge-dist-banks! (tally-syms-u8! w 4608 (fx+ 4608 ns)) 0)))
+      (i32-vec-set w1 302 (fx- (sum-range w1 273 302 0) (sum-range w1 303 332 0)))))
+
   ;; Plans block [bs, be) with ns in [0..32767] split tokens read from toks[0..ns) into 18 KiB planner hw.
   ;; Split token (signed i32): sym9 << 23 | di << 13 | dex; literal b has sym9 = b and di = 30, a match has sym9 = 253 + ln.
   (def huff-plan-utoks-split! ((toks &i32-vec) (hw !i32-vec) (ns i64) (bs i64) (be i64) (fin bool)) -> !i32-vec
@@ -692,8 +654,8 @@
           (if (and (fx<= raw 65535) (lits-sampled-incomp? w1 16 0 0))
             (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w1 5 (if fin 16 0)) 10 ns) 11 bs) 12 be) 13 1) 14 0)
             (huff-plan-core! w1 ns bs be t fin)))
-        (let* (((w0 !i32-vec) (i32-vec-set (zero-range! w 16 332) 272 1))
-               ((w1 !i32-vec) (if all-lits (tally-raw-exact! s bs be w0) (tally-syms-u8! w0 4608 (fx+ 4608 ns)))))
+        (let* (((w0 !i32-vec) (i32-vec-set (zero-range! w 16 (if all-lits 332 432)) 272 1))
+               ((w1 !i32-vec) (if all-lits (tally-raw-exact! s bs be w0) (tally-toks! w0 ns))))
           (huff-plan-core! w1 ns bs be all-lits fin)))))
 
   ;; Plans block [bs, be) with ns legacy tokens (0..255 literals, bit-30-tagged match-sym words) in w[4608..].
@@ -778,26 +740,6 @@
     `(let ((__c (u8-vec-len ,out)))
        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 ,out (fx- __c 16) ,i) (fx- __c 12) (fxand ,bb 255)) (fx- __c 8) (fxand ,bc 7)) (fx- __c 4) ,opos)))
 
-  ;; Scalar tail fallback for emit-syms-u8! (handles final < 4 tokens and stores trailer metadata).
-  (def- emit-syms-tail! ((w &i32-vec) (i i64) (end i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (if (fx>= i end)
-      (u8-put-hdr! out opos bb bc)
-      (let ((v (i32-vec-ref w i)))
-        (if (fx>= v 0)
-          (let* ((e0 (i32-vec-ref w (fx+ 336 (fxand v 255))))
-                 (b1 (fxor bb (fxshl (fxshr e0 9) bc))) (c1 (fx+ bc (fxand e0 31))) (nb (fxshr c1 3)))
-            (emit-syms-tail! w (fx+ i 1) end (u8-vec-set-u32 out opos b1)
-                             (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7)))
-          (let* ((le (i32-vec-ref w (fx+ 336 (fxand (fxshr v 23) 511))))
-                 (lb (u64-or (u64 (fxshr le 9)) (u64-shl (u64 (fxand (fxshr v 18) 31)) (fxand (fxshr le 5) 15))))
-                 (de (i32-vec-ref w (fx+ 624 (fxand (fxshr v 13) 31))))
-                 (db (u64-or (u64 (fxshr de 9)) (u64-shl (u64 (fxand v 8191)) (fxand (fxshr de 5) 15))))
-                 (ll (fxand le 31))
-                 (b2 (u64-or (u64 bb) (u64-shl (u64-or lb (u64-shl db ll)) bc)))
-                 (c2 (fx+ bc (fx+ ll (fxand de 31)))) (nb (fxshr c2 3)))
-            (emit-syms-tail! w (fx+ i 1) end (u8-vec-set-u64 out opos b2)
-                             (fx+ opos nb) (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxand c2 7)))))))
-
   ;; Helper macro for emit-syms-fast! to write one u64 bit-burst and tail-recurse with untagged i/opos.
   (defmacro sym-step-u64! (w i adv end4 out opos bb bc bits nbits olim)
     `(let* ((__b (u64-or (u64 ,bb) (u64-shl ,bits ,bc)))
@@ -845,18 +787,31 @@
                  (md (u64-or lb (u64-shl db ll))))
             (sym-step-u64! w i 1 end4 out opos bb bc md nm olim))))))
 
+  ;; Scalar tail for emit-syms-u8!, one token per store and no branch on its kind, because literals and matches alternate
+  ;; close to at random. A literal has no length extra bits, and its distance entry and extra bits are masked to nothing.
+  ;; Stores trailer metadata at the end.
+  (def- emit-syms-tail! ((w &i32-vec) (i i64) (end i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx>= i end)
+      (u8-put-hdr! out opos bb bc)
+      (let* ((v (i32-vec-ref w i)) (lit (if (fx< v 0) 0 v))
+             (le (i32-vec-ref w (fx+ 336 (fxand (fxor (fxshr v 23) lit) 511)))) (ll (fxand le 31))
+             (de (fxand (i32-vec-ref w (fx+ 624 (fxand (fxshr v 13) 31))) (fxshr v 40)))
+             (lb (u64-or (u64 (fxshr le 9)) (u64-shl (u64 (fxand (fxshr v 18) 31)) (fxand (fxshr le 5) 15))))
+             (db (u64-or (u64 (fxshr de 9)) (u64-shl (u64 (fxand (fx- v lit) 8191)) (fxand (fxshr de 5) 15)))))
+        (split-put (u64-or bb 0) bc (u64-or lb (u64-shl db ll)) (fx+ ll (fxand de 31)) out opos b1 c1 p1 o1
+          (emit-syms-tail! w (fx+ i 1) end o1 p1 (u64-fx b1 255) c1)))))
+
   ;; Entry wrapper for unified token serializer: proves len(w), end4 and olim once for 0-BCE emit-syms-fast!.
   (def- emit-syms-u8! ((w &i32-vec) (ie i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
     (let* ((i (fxand ie 1048575)) (end (fxshr ie 20))
            (wl (i32-vec-len w)) (end-cl (if (fx< end wl) end wl))
-           (end4 (fx- end-cl 4)) (olim (fx- (u8-vec-len out) 32))
-           ((o1 !u8-vec) (if (and (fx>= wl 848) (fx< end-cl 1048576) (fx>= olim 0) (fx>= opos 0) (fx>= end4 0) (fx<= end4 (fx- wl 4)) (fx<= i end4))
-                           (emit-syms-fast! w i end4 out opos bb (fxand bc 7) olim)
-                           (u8-put-exit! out i opos bb bc)))
-           (c (u8-vec-len o1))
-           (i1 (u8-vec-u32-at o1 (fx- c 16))) (bb1 (u8-vec-u32-at o1 (fx- c 12)))
-           (bc1 (u8-vec-u32-at o1 (fx- c 8))) (op1 (u8-vec-u32-at o1 (fx- c 4))))
-      (emit-syms-tail! w i1 end-cl o1 op1 bb1 bc1)))
+           (end4 (fx- end-cl 4)) (olim (fx- (u8-vec-len out) 32)))
+      (if (or (fx< wl 848) (fx>= end-cl 1048576) (fx< olim 0) (fx< opos 0) (fx< end4 0) (fx> end4 (fx- wl 4)) (fx> i end4))
+        (emit-syms-tail! w i end-cl out opos bb bc)
+        (let* (((o1 !u8-vec) (emit-syms-fast! w i end4 out opos bb (fxand bc 7) olim)) (c (u8-vec-len o1))
+               (i1 (u8-vec-u32-at o1 (fx- c 16))) (bb1 (u8-vec-u32-at o1 (fx- c 12)))
+               (bc1 (u8-vec-u32-at o1 (fx- c 8))) (op1 (u8-vec-u32-at o1 (fx- c 4))))
+          (emit-syms-tail! w i1 end-cl o1 op1 bb1 bc1)))))
 
   ;; Scalar tail fallback for raw-byte serializers (handles final bytes and stores trailer metadata).
   (def- emit-raw-tail! ((s str) (w &i32-vec) (i i64) (end i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -1057,34 +1012,36 @@
             (,p1 (fx+ ,p (fxand (fxshr t# 3) 7))) (,b1 (u64-shr w# (fxand t# 56))) (,c1 (fxand t# 7)))
        ,body))
 
-  ;; Pairwise 4x split token serializer: flushes pair 0+1 before decoding pair 2+3 (100% call-free leaf, halved register pressure!).
+  ;; Writes two split tokens (bits, raw count) with a store each and resumes the 4x loop at token k. Taken when the pair
+  ;; does not fit in 64 bits with the pending ones, which is rare.
+  (defmacro split-two (m n m1 n1 k out opos bb bc)
+    `(split-put ,bb ,bc ,m ,n ,out ,opos b# c# p# o#
+       (split-put b# c# ,m1 ,n1 o# p# d# e# q# r#
+         (emit-utoks-split-fast! toks hw ,k end4 r# (fxand q# 4294967295) (u64-fx d# 255) e# olim))))
+
+  ;; 4x split token serializer with one u64 store per pair. It flushes pair 0+1 before decoding pair 2+3, which halves the
+  ;; register pressure. emit-planned-utoks-split! proves end4 and olim once.
   (def- emit-utoks-split-fast! ((toks &i32-vec) (hw &i32-vec) (k i64) (end4 i64) (out !u8-vec)
                                 (opos i64) (bb i64) (bc i64) (olim i64)) -> !u8-vec
     (if (or (fx< k 0) (fx> k end4) (fx< opos 0) (fx> opos olim)) (u8-put-exit! out k opos bb bc)
-      (let ((k0 (fxand k 32764)))
-        (split-code (i32-vec-ref toks k0) m0 n0
-          (split-code (i32-vec-ref toks (fx+ k0 1)) m1 n1
-            (let ((ca (fx+ (fx+ bc n0) n1)))
-              (if (fx= (fxand ca 192) 0)
-                (let* ((ba (u64-or (u64-or bb 0) (u64-shl (u64-or m0 (u64-shl m1 n0)) bc)))
-                       ((o1 !u8-vec) (u8-vec-set-u64 out opos ba))
-                       (op1 (fx+ opos (fxand (fxshr ca 3) 7))) (b1 (u64-shr ba (fxand ca 56))) (c1 (fxand ca 7)))
-                  (split-code (i32-vec-ref toks (fx+ k0 2)) m2 n2
-                    (split-code (i32-vec-ref toks (fx+ k0 3)) m3 n3
-                      (let ((cb (fx+ (fx+ c1 n2) n3)))
-                        (if (fx= (fxand cb 192) 0)
-                          (let* ((b2 (u64-or b1 (u64-shl (u64-or m2 (u64-shl m3 n2)) c1))) ((o2 !u8-vec) (u8-vec-set-u64 o1 op1 b2)))
-                            (emit-utoks-split-fast! toks hw (fx+ k0 4) end4 o2 (fxand (fx+ op1 (fxand (fxshr cb 3) 7)) 4294967295) (u64-fx (u64-shr b2 (fxand cb 56)) 255) (fxand cb 7) olim))
-                          (split-put b1 c1 m2 n2 o1 op1 b2 c2 p2 o2
-                            (split-put b2 c2 m3 n3 o2 p2 b3 c3 p3 o3
-                              (emit-utoks-split-fast! toks hw (fx+ k0 4) end4 o3 (fxand p3 4294967295) (u64-fx b3 255) c3 olim))))))))
-                (split-put (u64-or bb 0) bc m0 n0 out opos b0 c0 p0 o0
-                  (split-put b0 c0 m1 n1 o0 p0 b1 c1 p1 o1
-                    (split-code (i32-vec-ref toks (fx+ k0 2)) m2 n2
-                      (split-code (i32-vec-ref toks (fx+ k0 3)) m3 n3
-                        (split-put b1 c1 m2 n2 o1 p1 b2 c2 p2 o2
-                          (split-put b2 c2 m3 n3 o2 p2 b3 c3 p3 o3
-                            (emit-utoks-split-fast! toks hw (fx+ k0 4) end4 o3 (fxand p3 4294967295) (u64-fx b3 255) c3 olim))))))))))))))
+      (split-code (i32-vec-ref toks (fxand k 32766)) m0 n0
+        (split-code (i32-vec-ref toks (fx+ (fxand k 32766) 1)) m1 n1
+          (let ((ca (fx+ (fx+ bc n0) n1)))
+            (if (fx= (fxand ca 192) 0)
+              (let* ((ba (u64-or (u64-or bb 0) (u64-shl (u64-or m0 (u64-shl m1 n0)) bc)))
+                     ((o1 !u8-vec) (u8-vec-set-u64 out opos ba))
+                     (op1 (fx+ opos (fxand (fxshr ca 3) 7))) (b1 (u64-shr ba (fxand ca 56))) (c1 (fxand ca 7)))
+                (split-code (i32-vec-ref toks (fxand (fx+ k 2) 32766)) m2 n2
+                  (split-code (i32-vec-ref toks (fx+ (fxand (fx+ k 2) 32766) 1)) m3 n3
+                    (let ((cb (fx+ (fx+ c1 n2) n3)))
+                      (if (fx= (fxand cb 192) 0)
+                        (let* ((b2 (u64-or b1 (u64-shl (u64-or m2 (u64-shl m3 n2)) c1)))
+                               ((o2 !u8-vec) (u8-vec-set-u64 o1 op1 b2)))
+                          (emit-utoks-split-fast! toks hw (fx+ k 4) end4 o2
+                                                  (fxand (fx+ op1 (fxand (fxshr cb 3) 7)) 4294967295)
+                                                  (u64-fx (u64-shr b2 (fxand cb 56)) 255) (fxand cb 7) olim))
+                        (split-two m2 n2 m3 n3 (fx+ k 4) o1 op1 b1 c1))))))
+              (split-two m0 n0 m1 n1 (fx+ k 2) out opos (u64-or bb 0) bc)))))))
 
   ;; Scalar tail fallback for split unified tokens in toks[k..ns).
   (def- emit-utoks-split-tail! ((toks &i32-vec) (hw &i32-vec) (k i64) (ns i64)
