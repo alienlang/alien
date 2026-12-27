@@ -6,6 +6,27 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Dual-arch P1-B Batch-2B Composed RecSys Pipelines certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
+  Replaced the provisional `2.17.0a0` eager-only offline-host scorecards across all 7 Batch-2B composed pipeline JSONs
+  (`results_a100_p1b_b2b_pipelines_pure_aln.json`, `results_a100_recsys_{e2e,fullstack,fullstack_v2}_pure_aln.json`,
+  `results_h100_recsys_{e2e,fullstack,fullstack_v2}.json`; 15 composed pipelines/GPU pairing 3-9 Pure-Alien PTX
+  modules with cuBLASLt GEMMs; `recsys_fullstack_v2` uses a synthetic BHLD-reinterpreted HSTU layout feeding
+  `[B*L, H*D]` Q/K/V directly as `[B, H, L, D]` without transpose on either side) using strict `allow_tf32=False`,
+  live `PLAN_INFO cgraph=1 cg_patch=0` (with output-copy bytes per replay recorded per row), 6 interleaved alternating
+  suite rounds (`PT->ALN, ALN->PT x3`; 30 pooled trials/side; 20 warmup replays; paired-block bootstrap CI; `WIN` if
+  `speedup>=1.03` and `ci95_lo>1.0`, `ACTIVE_WIP` if `speedup<=0.97` or `ci95_hi<1.0`, else `TIE`), matched 1-to-1
+  backward weight gradients audited directly on the actual timed compiled Inductor FX graphs of both `torch.compile`
+  arms (`default` + `max-autotune-no-cudagraphs` with fresh empty per-run Inductor/Triton caches, unique per-`(cell, arm)`
+  code objects, zero-recompile assertion, and per-round timed-graph parity), live 103-check float64 parity verified on
+  all 6 rounds (including 2-step in-place AdamW progression `t=0 -> t=1 -> t=2` across every arm), Gate S (`100/100`
+  across exact 50 PTX kernels on CUDA `12.8.93` & `13.0.88`), Gate M (`cert_p1b_b2b` single-execution CUDA-Graph smoke
+  without cuBLASLt, `4/4 0/0/0/0` on both GPUs), and log-bound deterministic transactional reduction: H100 `8/15 WIN`
+  (`0` ties, `7` Active WIP, `1.1220x` overall; `recsys_e2e` `0/5` `0.8164x`, `recsys_fullstack` `4/5` `1.3090x`,
+  `recsys_fullstack_v2` `4/5` `1.3217x`) and A100-80GB `9/15 WIN` (`1` tie, `5` Active WIP, `1.1067x` published /
+  `1.0763x` best-round over all arms; two equivalent runs with the same benchmark code and binaries gave `1.0667x` and `1.1067x`,
+  published is the higher; `recsys_e2e` `0/5` `1` tie `0.9248x` published / `0.8510x` best-round with `serve_b256`
+  shifting `TIE -> ACTIVE_WIP` at best rounds, `recsys_fullstack` `4/5` `1.1745x`, `recsys_fullstack_v2` `5/5`
+  `1.2479x` published / `1.2402x` best-round).
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that

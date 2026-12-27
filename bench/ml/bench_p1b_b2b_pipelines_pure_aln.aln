@@ -3,11 +3,11 @@
 ;;; Pure-Alien Tier P1-B Batch 2B Pipeline Benchmark & Live Binary Parity Driver (15 cells across 3 suites:
 ;;; recsys_e2e [5], recsys_fullstack [5], recsys_fullstack_v2 [5]).
 ;;;
-;;; Composes up to 9 Pure-Alien PTX modules inside one single PLAN_CREATE CUDA Graph per cell with
-;;; auto-detected target arch, O(1) amortized rt/rt-kernel-load-ptx loading, PLAN_CG_PATCH + queued
-;;; async CUDA-Graph replay timed via on-device CUDA events (ml.cuda_streams), exact PLAN_INFO
-;;; dcap=0 / drep assertions, O(n) BFPRT median & linear-interpolated p95, and full whole-tensor
-;;; binary output dumps for post-replay float64 parity verification.
+;;; Composes 3 to 9 Pure-Alien PTX modules (3-4 recsys_e2e, 5-6 recsys_fullstack, 7-9 recsys_fullstack_v2)
+;;; inside one single PLAN_CREATE CUDA Graph per cell with auto-detected target arch, O(1) amortized
+;;; rt/rt-kernel-load-ptx loading, strict CG_PATCH=0 queued async CUDA-Graph replay timed via on-device
+;;; CUDA events (ml.cuda_streams), exact PLAN_INFO dcap=0 / drep assertions, O(n) BFPRT median &
+;;; linear-interpolated p95, and full whole-tensor binary output dumps for post-replay float64 parity.
 
 (import str :as s)
 (import sh :as sh)
@@ -28,7 +28,7 @@
   (if (eq (car r) 'ok) (cdr r) (error (cat "FATAL [" who "]: " (str (cdr r))))))
 
 (def- known-flag? ((k str)) -> bool
-  (or (equal k "--data") (equal k "--out") (equal k "--warmup") (equal k "--trials") (equal k "--reps")))
+  (or (equal k "--data") (equal k "--out") (equal k "--warmup") (equal k "--trials") (equal k "--reps") (equal k "--dump")))
 
 (def- parse-cli-args ((args (list str)) (acc (map str str)) (seen (map str bool))) -> (map str str)
   (cond
@@ -270,16 +270,14 @@
       (let* ((st (fx+ idx (len pat))) (en (scan-uint-end info st (len info))))
         (if (fx<= en st) -1 (int (sub info st en)))))))
 
-(def- enable-cg-patch! ((sess rt/RtSession) (pid i64)) -> i64 (!io !net !try)
-  (let ((_ (must (rt/rt-rpc sess (cat "PLAN_CG_PATCH " (str pid) " 1")) "cg-patch"))) 0))
-
 (def- snap-cgraph! ((sess rt/RtSession) (pid i64) (lbl str)) -> (pair i64 i64) (!io !net !try)
   (let* ((info (str (must (rt/rt-rpc sess (cat "PLAN_INFO " (str pid))) (cat "pinfo:" lbl))))
          (cg (parse-info-int info "cgraph"))
+         (cp (parse-info-int info "cg_patch"))
          (cap (parse-info-int info "captures"))
          (rep (parse-info-int info "replays")))
-    (if (or (not (fx= cg 1)) (fx< cap 1) (fx< rep 0))
-      (error (cat "FATAL [" lbl "]: plan not captured as CUDA-Graph: " info))
+    (if (or (not (fx= cg 1)) (not (fx= cp 0)) (fx< cap 1) (fx< rep 0))
+      (error (cat "FATAL [" lbl "]: expected cgraph=1 cg_patch=0, got: " info))
       (cons cap rep))))
 
 (def- assert-cgraph-delta! ((sess rt/RtSession) (pid i64) (before (pair i64 i64)) (want-replays i64) (lbl str)) -> i64 (!io !net !try)
@@ -309,7 +307,8 @@
 
 (def- row-json ((suite str) (cell str) (arch str) (backend str) (trials i64) (reps i64) (samples (list f64))) -> str
   (cat "{\"suite\":\"" suite "\",\"cell\":\"" cell "\",\"arch\":\"" arch
-       "\",\"kernel_backend\":\"" backend "\",\"trials\":" (str trials) ",\"reps\":" (str reps)
+       "\",\"kernel_backend\":\"" backend "\",\"graph_mechanism\":\"plan_info_cgraph\","
+       "\"plan_info_checked\":true,\"cgraph\":1,\"cg_patch\":0,\"trials\":" (str trials) ",\"reps\":" (str reps)
        ",\"median_us\":" (str (median-f64 samples)) ",\"p95_us\":" (str (p95-f64 samples))
        ",\"samples_us\":" (json-f64-arr samples) "}"))
 
@@ -322,12 +321,12 @@
       (t "sm_80"))))
 
 ;; ============================================================================
-;; Suite 1: recsys_e2e (4-Module Composed Pipeline, 5 cells: 3 serve + 2 train)
+;; Suite 1: recsys_e2e (3 serve / 4 train PTX modules, 5 cells: 3 serve + 2 train)
 ;; ============================================================================
 
 (def- run-e2e-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
                      (cell str) (b-req i64) (l-seq i64) (train bool)
-                     (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+                     (warm i64) (trials i64) (reps i64) (dump-p bool)) -> str (!io !fs !fs-ro !net !try)
   (let* ((cdir (cat data-dir "/" cell))
          (n (fx* b-req l-seq))
          (d-raw 48) (d-ple 384) (rank 64) (nh 4) (dh 64) (d-attn 256) (nt 8)
@@ -406,7 +405,6 @@
          (outs (car plan-pair)) (onames (car (cdr plan-pair))) (all-lines (cdr (cdr plan-pair)))
          (n-in (if train 18 15))
          (pid (must (rt/rt-plan-create sess n-in outs all-lines) (cat "pc:" cell)))
-         (_cp (enable-cg-patch! sess pid))
          ;; Upload binary inputs
          (in-base (list
                     (upload-bin! sess (cat cdir "/x_raw.bin") "bf16" 2)
@@ -435,25 +433,28 @@
          (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
          (samples (car tr)) (fin-o (cdr tr))
          (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
-         ;; Dedicated post-capture single replay into brand-new output buffers (zero stale data).
-         (p0 (snap-cgraph! sess pid (cat cell ":par0")))
-         (par-o (must (rt/rt-plan-run sess pid in-hs nil) (cat cell ":par-run")))
-         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
-         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
-         (_ (dump-named! sess cdir onames par-o))
+         ;; Dedicated post-capture single replay (CG_PATCH=0, reusing bound fin-o buffers) when dump-p is true.
+         (par-o (if dump-p
+                  (let* ((p0 (snap-cgraph! sess pid (cat cell ":par0")))
+                         (po (must (rt/rt-plan-run sess pid in-hs fin-o) (cat cell ":par-run")))
+                         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
+                         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
+                         (_ (dump-named! sess cdir onames po)))
+                    po)
+                  fin-o))
          (backend (cat arch "_ptx+cublaslt")))
-    (free-all! sess (append in-hs (append fin-o par-o)))
+    (free-all! sess (append in-hs par-o))
     (must (rt/rt-plan-free sess pid) "pf")
     (print (cat "  [recsys_e2e] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
     (row-json "recsys_e2e" cell arch backend trials reps samples)))
 
 ;; ============================================================================
-;; Suite 2: recsys_fullstack (6-Module Composed Pipeline, 5 cells: 3 serve + 2 train)
+;; Suite 2: recsys_fullstack (5 serve / 6 train PTX modules, 5 cells: 3 serve + 2 train)
 ;; ============================================================================
 
 (def- run-fullstack-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
                            (cell str) (b-req i64) (l-seq i64) (train bool)
-                           (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+                           (warm i64) (trials i64) (reps i64) (dump-p bool)) -> str (!io !fs !fs-ro !net !try)
   (let* ((cdir (cat data-dir "/" cell))
          (n (fx* b-req l-seq))
          (t-emb 26) (d-emb 64) (pool 4) (rows-pt 16384) (tot-rows (fx* t-emb rows-pt))
@@ -550,20 +551,26 @@
                                  "d_out" (eref r-ddcn)) k-dcn))
                     (fwd-k (length l3))
                     (l15 (rebase-tail (drop-n (rc/rcplan-lines p-dcn-t) fwd-k) fwd-k off3 off15 nil))
-                    (o-dfus (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 1) fwd-k))) (off16 (fx+ off15 (length l15)))
+                    (o-dfus (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 1) fwd-k)))
+                    (o-du0  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 2) fwd-k)))
+                    (o-dv0  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 3) fwd-k)))
+                    (o-db0  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 4) fwd-k)))
+                    (o-du1  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 5) fwd-k)))
+                    (o-dv1  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 6) fwd-k)))
+                    (o-db1  (fx+ off15 (fx- (at (rc/rcplan-out-regs p-dcn-t) 7) fwd-k)))
+                    (off16 (fx+ off15 (length l15)))
                     (r-demb off16) (off17 (fx+ off16 1))
                     (l16 (list (cat "LT_GEMM none " (rref o-dfus) " p:3 none " (str n) " " (str d-sparse) " " (str d-ple) " 0 1")))
                     (p-rse-b (rse/rse-bwd-scatter-plan-build c-rse
                                (put (put (put (map) "d_out" (eref r-demb)) "indices" "p:1") "offsets" "p:2") k-rse))
                     (l17 (rebase-lines (rse/rseplan-lines p-rse-b) off17 nil))
                     (o-dwemb (fx+ off17 (at (rse/rseplan-out-regs p-rse-b) 0))))
-               (cons (list o-loss r-dwh o-dwemb)
-                     (cons (list "loss" "d_wh" "d_w_emb")
+               (cons (list o-loss r-dwh o-dwemb o-du0 o-dv0 o-db0 o-du1 o-dv1 o-db1)
+                     (cons (list "loss" "d_wh" "d_w_emb" "d_u0" "d_v0" "d_b0" "d_u1" "d_v1" "d_b1")
                            (append fwd-lines (append l9 (append l10 (append l11 (append l12 (append l13 (append l14 (append l15 (append l16 l17))))))))))))))
          (outs (car plan-pair)) (onames (car (cdr plan-pair))) (all-lines (cdr (cdr plan-pair)))
          (n-in (if train 24 21))
          (pid (must (rt/rt-plan-create sess n-in outs all-lines) (cat "pc:" cell)))
-         (_cp (enable-cg-patch! sess pid))
          (in-base (list
                     (upload-bin! sess (cat cdir "/emb_w.bin") "bf16" 2)
                     (upload-bin! sess (cat cdir "/emb_idx.bin") "i32" 4)
@@ -597,25 +604,31 @@
          (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
          (samples (car tr)) (fin-o (cdr tr))
          (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
-         ;; Dedicated post-capture single replay into brand-new output buffers (zero stale data).
-         (p0 (snap-cgraph! sess pid (cat cell ":par0")))
-         (par-o (must (rt/rt-plan-run sess pid in-hs nil) (cat cell ":par-run")))
-         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
-         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
-         (_ (dump-named! sess cdir onames par-o))
+         ;; Dedicated post-capture single replay (CG_PATCH=0, reusing bound fin-o buffers) when dump-p is true.
+         (par-o (if dump-p
+                  (let* ((p0 (snap-cgraph! sess pid (cat cell ":par0")))
+                         (po (must (rt/rt-plan-run sess pid in-hs fin-o) (cat cell ":par-run")))
+                         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
+                         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
+                         (_ (dump-named! sess cdir onames po)))
+                    po)
+                  fin-o))
          (backend (cat arch "_ptx+cublaslt")))
-    (free-all! sess (append in-hs (append fin-o par-o)))
+    (free-all! sess (append in-hs par-o))
     (must (rt/rt-plan-free sess pid) "pf")
     (print (cat "  [recsys_fullstack] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
     (row-json "recsys_fullstack" cell arch backend trials reps samples)))
 
 ;; ============================================================================
-;; Suite 3: recsys_fullstack_v2 (9-Module Composed Pipeline, 5 cells: 3 serve + 2 train)
+;; Suite 3: recsys_fullstack_v2 (7 serve / 9 train PTX modules, 5 cells: 3 serve + 2 train)
+;; Note on HSTU layout: this suite uses a synthetic BHLD-reinterpreted composition where
+;; both Alien and PyTorch feed the contiguous [B*L, H*D] Q/K/V projection output directly
+;; as [B, H, L, D] with no [B, L, H, D] <-> [B, H, L, D] transpose on either side.
 ;; ============================================================================
 
 (def- run-fullstack-v2-cell! ((sess rt/RtSession) (ev0 i64) (ev1 i64) (arch str) (data-dir str)
                               (cell str) (b-req i64) (l-seq i64) (train bool)
-                              (warm i64) (trials i64) (reps i64)) -> str (!io !fs !fs-ro !net !try)
+                              (warm i64) (trials i64) (reps i64) (dump-p bool)) -> str (!io !fs !fs-ro !net !try)
   (let* ((cdir (cat data-dir "/" cell))
          (n (fx* b-req l-seq))
          (t-emb 26) (d-emb 64) (pool 4) (rows-pt 16384) (tot-rows (fx* t-emb rows-pt))
@@ -728,7 +741,9 @@
                     (p-flnb (fln/fln-bwd-plan-build c-fln
                               (put (put (put (put (map) "d_out" (eref r-dln)) "h" (eref o-fln-h)) "gamma" "p:19") "rstd" (eref o-fln-rs)) k-fln))
                     (l21 (rebase-lines (fln/flnplan-lines p-flnb) off21 nil))
-                    (o-dhstu (fx+ off21 (at (fln/flnplan-out-regs p-flnb) 0))) (off22 (fx+ off21 (length l21)))
+                    (o-dhstu (fx+ off21 (at (fln/flnplan-out-regs p-flnb) 0)))
+                    (o-dlng  (fx+ off21 (at (fln/flnplan-out-regs p-flnb) 1)))
+                    (off22 (fx+ off21 (length l21)))
                     ;; Zero-recompute HSTU bwd (drop first 2 forward lines)
                     (p-hstut (hstu/hstu-train-plan-build c-hstu
                                (put (put (put (put (put (put (map) "q" (eref r-q)) "k" (eref r-k)) "v" (eref r-v))
@@ -754,7 +769,14 @@
                                 "d_out" (eref r-ddcn)) k-dcn))
                     (d-fk (length l4))
                     (l24 (rebase-tail (drop-n (rc/rcplan-lines p-dcnt) d-fk) d-fk off4 off24 nil))
-                    (o-dfus (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 1) d-fk))) (off25 (fx+ off24 (length l24)))
+                    (o-dfus (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 1) d-fk)))
+                    (o-du0  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 2) d-fk)))
+                    (o-dv0  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 3) d-fk)))
+                    (o-db0  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 4) d-fk)))
+                    (o-du1  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 5) d-fk)))
+                    (o-dv1  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 6) d-fk)))
+                    (o-db1  (fx+ off24 (fx- (at (rc/rcplan-out-regs p-dcnt) 7) d-fk)))
+                    (off25 (fx+ off24 (length l24)))
                     (r-demb off25) (off26 (fx+ off25 1))
                     (l25 (list (cat "LT_GEMM none " (rref o-dfus) " p:3 none " (str n) " " (str d-sparse) " " (str d-ple) " 0 1")))
                     (p-rseb (rse/rse-bwd-scatter-plan-build c-rse
@@ -767,15 +789,14 @@
                                "m" "p:29") "v" "p:30") "ctrl" "p:31") "state" "p:32") "w_bf16" "p:20") k-faw))
                     (l27 (rebase-lines (faw/fawplan-lines p-faw) off27 nil))
                     (o-opt (fx+ off27 (at (faw/fawplan-out-regs p-faw) 0))))
-               (cons (list o-loss r-dwh o-dwemb r-dwgu o-opt)
-                     (cons (list "loss" "d_wh" "d_w_emb" "d_wgu" "step_ctx")
+               (cons (list o-loss r-dwh o-dwemb r-dwgu o-opt o-du0 o-dv0 o-db0 o-du1 o-dv1 o-db1 o-dlng)
+                     (cons (list "loss" "d_wh" "d_w_emb" "d_wgu" "step_ctx" "d_u0" "d_v0" "d_b0" "d_u1" "d_v1" "d_b1" "d_ln_g")
                            (append fwd-lines (append l14 (append l15 (append l16 (append l17 (append l18
                            (append l19 (append l20 (append l21 (append l22 (append l23 (append l24
                            (append l25 (append l26 l27)))))))))))))))))))
          (outs (car plan-pair)) (onames (car (cdr plan-pair))) (all-lines (cdr (cdr plan-pair)))
          (n-in (if train 33 25))
          (pid (must (rt/rt-plan-create sess n-in outs all-lines) (cat "pc:" cell)))
-         (_cp (enable-cg-patch! sess pid))
          (h-wgu (upload-bin! sess (cat cdir "/w_gu.bin") "bf16" 2))
          (in-base (list
                     (upload-bin! sess (cat cdir "/emb_w.bin") "bf16" 2)
@@ -820,44 +841,64 @@
          (tr (time-trials! sess ev0 ev1 pid in-hs w-o reps 0 trials nil))
          (samples (car tr)) (fin-o (cdr tr))
          (_v (assert-cgraph-delta! sess pid b0 (fx* trials reps) cell))
-         ;; Dedicated post-capture single-replay parity check:
-         ;; For stateful train cells, reset bound weights/moments/step in-place to exact t=0 via COPY_INTO,
-         ;; execute exactly 1 CUDA-Graph replay (dcap=0, drep=1), verify state.t==1.0, and dump outputs + state.
-         (_rst (if train
-                 (let* ((rw0 (upload-bin! sess (cat cdir "/w_gu.bin") "bf16" 2))
-                        (rp0 (upload-bin! sess (cat cdir "/p_m.bin") "f32" 4))
-                        (rm0 (upload-bin! sess (cat cdir "/m_m.bin") "f32" 4))
-                        (rv0 (upload-bin! sess (cat cdir "/v_m.bin") "f32" 4))
-                        (rs0 (upload-bin! sess (cat cdir "/state.bin") "f64" 8))
-                        (_c1 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rw0) " " (str h-wgu))) "rst-wgu"))
-                        (_c2 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rp0) " " (str (at in-hs 28)))) "rst-pm"))
-                        (_c3 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rm0) " " (str (at in-hs 29)))) "rst-mm"))
-                        (_c4 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rv0) " " (str (at in-hs 30)))) "rst-vm"))
-                        (_c5 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rs0) " " (str (at in-hs 32)))) "rst-st"))
-                        (_sy (must (rt/rt-sync sess) "rst-sync")))
-                   (free-all! sess (list rw0 rp0 rm0 rv0 rs0)))
-                 0))
-         (p0 (snap-cgraph! sess pid (cat cell ":par0")))
-         (par-o (must (rt/rt-plan-run sess pid in-hs nil) (cat cell ":par-run")))
-         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
-         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
-         (_chk-t (if train
-                   (let* ((st-v (must (rt/rt-download-f64 sess (at in-hs 32)) "dl-state"))
-                          (t1 (f64-vec-ref st-v 0)))
-                     (if (not (f64= t1 1.0))
-                       (error (cat "FATAL: " cell " expected step-1 state.t=1.0 after replay, got " (str t1)))
-                       0))
-                   0))
-         (_ (if train
-              (progn
-                (dump-named! sess cdir (list "loss" "d_wh" "d_w_emb" "d_wgu")
-                             (list (at par-o 0) (at par-o 1) (at par-o 2) (at par-o 3)))
-                (dump-bin! sess (cat cdir "/alien_w_gu_updated.bin") h-wgu)
-                (dump-bin! sess (cat cdir "/alien_p_m_updated.bin") (at in-hs 28))
-                (dump-bin! sess (cat cdir "/alien_m_m_updated.bin") (at in-hs 29)))
-              (dump-named! sess cdir onames par-o)))
+         ;; Dedicated post-capture single-replay parity check (CG_PATCH=0, reusing bound fin-o) when dump-p is true.
+         (par-o (if dump-p
+                  (let* ((_rst (if train
+                                 (let* ((rw0 (upload-bin! sess (cat cdir "/w_gu.bin") "bf16" 2))
+                                        (rp0 (upload-bin! sess (cat cdir "/p_m.bin") "f32" 4))
+                                        (rm0 (upload-bin! sess (cat cdir "/m_m.bin") "f32" 4))
+                                        (rv0 (upload-bin! sess (cat cdir "/v_m.bin") "f32" 4))
+                                        (rs0 (upload-bin! sess (cat cdir "/state.bin") "f64" 8))
+                                        (_c1 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rw0) " " (str h-wgu))) "rst-wgu"))
+                                        (_c2 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rp0) " " (str (at in-hs 28)))) "rst-pm"))
+                                        (_c3 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rm0) " " (str (at in-hs 29)))) "rst-mm"))
+                                        (_c4 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rv0) " " (str (at in-hs 30)))) "rst-vm"))
+                                        (_c5 (must (rt/rt-rpc sess (cat "COPY_INTO " (str rs0) " " (str (at in-hs 32)))) "rst-st"))
+                                        (_sy (must (rt/rt-sync sess) "rst-sync")))
+                                   (free-all! sess (list rw0 rp0 rm0 rv0 rs0)))
+                                 0))
+                         (p0 (snap-cgraph! sess pid (cat cell ":par0")))
+                         (po (must (rt/rt-plan-run sess pid in-hs fin-o) (cat cell ":par-run")))
+                         (_sp (must (rt/rt-sync sess) (cat cell ":par-sync")))
+                         (_vp (assert-cgraph-delta! sess pid p0 1 (cat cell ":par")))
+                         (_chk-t (if train
+                                   (let* ((st-v (must (rt/rt-download-f64 sess (at in-hs 32)) "dl-state"))
+                                          (t1 (f64-vec-ref st-v 0)))
+                                     (if (not (f64= t1 1.0))
+                                       (error (cat "FATAL: " cell " expected step-1 state.t=1.0 after replay, got " (str t1)))
+                                       0))
+                                   0))
+                         (po-fin (if train
+                                   (let* ((_d1 (progn
+                                                 (dump-named! sess cdir onames po)
+                                                 (dump-bin! sess (cat cdir "/alien_w_gu_updated.bin") h-wgu)
+                                                 (dump-bin! sess (cat cdir "/alien_p_m_updated.bin") (at in-hs 28))
+                                                 (dump-bin! sess (cat cdir "/alien_m_m_updated.bin") (at in-hs 29))
+                                                 (dump-bin! sess (cat cdir "/alien_v_m_updated.bin") (at in-hs 30))
+                                                 (dump-bin! sess (cat cdir "/alien_state_s1.bin") (at in-hs 32))))
+                                          ;; Step-2 replay without reset to verify multi-step in-place AdamW progression (t=1 -> t=2).
+                                          (p2-0 (snap-cgraph! sess pid (cat cell ":par2-0")))
+                                          (po2 (must (rt/rt-plan-run sess pid in-hs po) (cat cell ":par2-run")))
+                                          (_sp2 (must (rt/rt-sync sess) (cat cell ":par2-sync")))
+                                          (_vp2 (assert-cgraph-delta! sess pid p2-0 1 (cat cell ":par2")))
+                                          (st-v2 (must (rt/rt-download-f64 sess (at in-hs 32)) "dl-state2"))
+                                          (t2 (f64-vec-ref st-v2 0))
+                                          (_chk-t2 (if (not (f64= t2 2.0))
+                                                     (error (cat "FATAL: " cell " expected step-2 state.t=2.0 after 2nd replay, got " (str t2)))
+                                                     0))
+                                          (_d2 (progn
+                                                 (dump-bin! sess (cat cdir "/alien_step_ctx_s2.bin") (at po2 4))
+                                                 (dump-bin! sess (cat cdir "/alien_w_gu_updated_s2.bin") h-wgu)
+                                                 (dump-bin! sess (cat cdir "/alien_p_m_updated_s2.bin") (at in-hs 28))
+                                                 (dump-bin! sess (cat cdir "/alien_m_m_updated_s2.bin") (at in-hs 29))
+                                                 (dump-bin! sess (cat cdir "/alien_v_m_updated_s2.bin") (at in-hs 30))
+                                                 (dump-bin! sess (cat cdir "/alien_state_s2.bin") (at in-hs 32)))))
+                                     po2)
+                                   (progn (dump-named! sess cdir onames po) po))))
+                    po-fin)
+                  fin-o))
          (backend (cat arch "_ptx+cublaslt")))
-    (free-all! sess (append in-hs (append fin-o par-o)))
+    (free-all! sess (append in-hs par-o))
     (must (rt/rt-plan-free sess pid) "pf")
     (print (cat "  [recsys_fullstack_v2] " cell " (" backend "): median=" (str (median-f64 samples)) " us"))
     (row-json "recsys_fullstack_v2" cell arch backend trials reps samples)))
@@ -867,12 +908,14 @@
          (data-dir (map-get-or kv "--data" ""))
          (out-path (map-get-or kv "--out" ""))
          (warm (parse-uint "--warmup" (map-get-or kv "--warmup" "10")))
-         (trials (parse-uint "--trials" (map-get-or kv "--trials" "15")))
+         (trials (parse-uint "--trials" (map-get-or kv "--trials" "5")))
          (reps (parse-uint "--reps" (map-get-or kv "--reps" "20")))
+         (dump-i (parse-uint "--dump" (map-get-or kv "--dump" "1")))
+         (dump-p (fx= dump-i 1))
          (_chk1 (if (or (equal data-dir "") (equal out-path ""))
                   (error "FATAL: --data <dir> and --out <json> are required") 0))
-         (_chk2 (if (or (fx< warm 1) (fx< trials 1) (fx< reps 1))
-                  (error "FATAL: --warmup, --trials, and --reps must be >= 1") 0))
+         (_chk2 (if (or (fx< warm 1) (fx< trials 1) (fx< reps 1) (and (not (fx= dump-i 0)) (not (fx= dump-i 1))))
+                  (error "FATAL: --warmup, --trials, --reps must be >= 1 and --dump in 0..1") 0))
          (rt-bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
          (sess (must (rt/rt-start rt-bin "cuda") "rt-start"))
          (_fi (rt/rt-enable-fast-ipc! sess))
@@ -883,23 +926,23 @@
          (ev1 (must (cs/event-create! sess) "ev1-mk"))
          (rows (list
                  ;; Suite 1: recsys_e2e (5 cells)
-                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b16_l20_t8_bf16"  16  20 nil warm trials reps)
-                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b64_l20_t8_bf16"  64  20 nil warm trials reps)
-                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b256_l20_t8_bf16" 256 20 nil warm trials reps)
-                 (run-e2e-cell! sess ev0 ev1 arch data-dir "train_b256_l20_t8_bf16" 256 20 t   warm trials reps)
-                 (run-e2e-cell! sess ev0 ev1 arch data-dir "train_b512_l20_t8_bf16" 512 20 t   warm trials reps)
+                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b16_l20_t8_bf16"  16  20 nil warm trials reps dump-p)
+                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b64_l20_t8_bf16"  64  20 nil warm trials reps dump-p)
+                 (run-e2e-cell! sess ev0 ev1 arch data-dir "serve_b256_l20_t8_bf16" 256 20 nil warm trials reps dump-p)
+                 (run-e2e-cell! sess ev0 ev1 arch data-dir "train_b256_l20_t8_bf16" 256 20 t   warm trials reps dump-p)
+                 (run-e2e-cell! sess ev0 ev1 arch data-dir "train_b512_l20_t8_bf16" 512 20 t   warm trials reps dump-p)
                  ;; Suite 2: recsys_fullstack (5 cells)
-                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b16_l20_t26_mmoe8"  16  20 nil warm trials reps)
-                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b64_l20_t26_mmoe8"  64  20 nil warm trials reps)
-                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b256_l20_t26_mmoe8" 256 20 nil warm trials reps)
-                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_train_b128_l20_t26_mmoe8" 128 20 t   warm trials reps)
-                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_train_b256_l20_t26_mmoe8" 256 20 t   warm trials reps)
+                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b16_l20_t26_mmoe8"  16  20 nil warm trials reps dump-p)
+                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b64_l20_t26_mmoe8"  64  20 nil warm trials reps dump-p)
+                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_serve_b256_l20_t26_mmoe8" 256 20 nil warm trials reps dump-p)
+                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_train_b128_l20_t26_mmoe8" 128 20 t   warm trials reps dump-p)
+                 (run-fullstack-cell! sess ev0 ev1 arch data-dir "fullstack_train_b256_l20_t26_mmoe8" 256 20 t   warm trials reps dump-p)
                  ;; Suite 3: recsys_fullstack_v2 (5 cells)
-                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b16_l64_hstu_swiglu"  16  64 nil warm trials reps)
-                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b64_l64_hstu_swiglu"  64  64 nil warm trials reps)
-                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b128_l64_hstu_swiglu" 128 64 nil warm trials reps)
-                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_train_b32_l64_hstu_adamw"   32  64 t   warm trials reps)
-                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_train_b64_l64_hstu_adamw"   64  64 t   warm trials reps)))
+                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b16_l64_hstu_swiglu"  16  64 nil warm trials reps dump-p)
+                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b64_l64_hstu_swiglu"  64  64 nil warm trials reps dump-p)
+                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_serve_b128_l64_hstu_swiglu" 128 64 nil warm trials reps dump-p)
+                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_train_b32_l64_hstu_adamw"   32  64 t   warm trials reps dump-p)
+                 (run-fullstack-v2-cell! sess ev0 ev1 arch data-dir "fullstack_v2_train_b64_l64_hstu_adamw"   64  64 t   warm trials reps dump-p)))
          (_ed0 (must (cs/event-free! sess ev0) "ev0-rm"))
          (_ed1 (must (cs/event-free! sess ev1) "ev1-rm"))
          (info (must (rt/rt-info sess) "info-end"))
