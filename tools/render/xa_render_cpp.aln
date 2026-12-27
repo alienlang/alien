@@ -932,8 +932,16 @@
       (lambda (x) (fx> (len x) 0)))
     " && "))
 
+;; Collect the C++ names of an impl's members.
+(def- xar-cpp-impl-member-names (ds cm kw (acc xar-StrSet)) -> xar-StrSet
+  (if (null ds)
+    acc
+    (bind (_sym raw _tps) (xar-split-fn-hdr (cadr (car ds)))
+      (xar-cpp-impl-member-names (cdr ds) cm kw (put acc (xar-cpp-fn-name-for raw cm kw) t)))))
+
 ;; Render a Wave-T9C impl in C++20: each member becomes a plain overload of the trait method; a
 ;; top-level impl for an inline module's trait reopens that namespace so `m::cmp` finds the overload.
+;; Members that were already declared above the concept must not repeat a default template argument.
 (def xar-cpp-render-impl-env (f env stbl)
   (if (xar-t15-impl-p f env stbl)
     (xar-t15-cpp-render-impl f env stbl)
@@ -946,7 +954,10 @@
            (wraps (if (null (xar-trait-form-of tkey stbl))
                     (xar-cpp-impl-bool-wraps f (xar-impl-members f) tkey env stbl nil)
                     ""))
-           (defs (xar-cpp-render-impl-defs (xar-cpp-impl-members-named f tkey env stbl) env stbl nil))
+           (members (xar-cpp-impl-members-named f tkey env stbl))
+           (declared (and (not (null (xar-trait-form-of tkey stbl))) (or (null cm) (equal cm tmod))))
+           (defs (xar-cpp-render-impl-defs members env (if declared (put stbl "__cpp_fwd_fns" (xar-cpp-impl-member-names members cm kw (map))) stbl)
+                   nil))
            (body (cat "// " (xar-cpp-sanitize-comment (cat "Alien impl (" cname " " (xar-ty-expr-label ty) ")") nil) "\n"
                    (if (xar-impl-param-p f)
                      (cat "// requires: " (xar-cpp-sanitize-comment (xar-cpp-cons-note (xar-impl-cons f) stbl kw) nil)
