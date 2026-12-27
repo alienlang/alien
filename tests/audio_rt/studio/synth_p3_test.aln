@@ -43,6 +43,7 @@
 (import audio_rt.midi_ump :as mu)
 (import audio_rt_test_helpers :only (hex32 hex64))
 (import audio_rt_host_helpers :only (repo-root))
+(import audio_rt_ref_helpers :only (poke setp))
 
 ;; Abort with diagnostic message if `ok` is false.
 (def- need ((ok bool) (msg str)) -> bool
@@ -324,12 +325,60 @@
 
 ;; ---- 3. 0-ULP Cross-Backend Parity (sched, C11, x64 AVX2, A64 NEON, Wasm32 Node+Bun) ----
 
-;; Deterministic rational audio input signal (128 samples) matching C and JS drivers bit-for-bit.
-(def- det-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+;; Generate a deterministic bipolar signal with a configurable amplitude.
+(def- scaled-det-sig ((n i64) (off i64) (i i64) (scale f64) (acc (list f64))) -> (list f64)
   (if (fx>= i n) (reverse acc)
     (let* ((m (fx- (fx* 2 (fxmod (fx+ (fx* (fx+ i off) 7) 3) 16)) 15))
-           (v (fe/f32-round (f64* (f64 m) 0.04))))
-      (det-sig n off (fx+ i 1) (cons v acc)))))
+           (v (fe/f32-round (f64* (f64 m) scale))))
+      (scaled-det-sig n off (fx+ i 1) scale (cons v acc)))))
+
+;; Generate the standard cross-backend parity input matching the C and JS drivers bit-for-bit.
+(def- det-sig ((n i64) (off i64) (i i64) (acc (list f64))) -> (list f64)
+  (scaled-det-sig n off i 0.04 acc))
+
+;; Hash exact ladder output after invalid input and state, then test the near-zero flush from a cold start.
+(def- zdf-edge-hash ((p sc/Program)) -> int
+  (let* ((init (ok-st (sc/sched-init p (sc/sched-empty p) 48000) "zdf init"))
+         (params (setp p init (list (cons 0 18000.0) (cons 1 3.85) (cons 2 4.0) (cons 3 0.625))))
+         (tiny (fe/f32-of-bits 226492415))
+         (threshold (fe/f32-of-bits 226492416))
+         (big (fe/f32-of-bits 2139095039))
+         (inf (fe/f32-of-bits 2139095040))
+         (neg-inf (fe/f32-of-bits 4286578688))
+         (nan (fe/nan-c))
+         (bad-state (poke params "zdf_st" 0 (list nan inf 0.0 0.0 neg-inf big 0.0 0.0
+                                               tiny (f64- 0.0 tiny) 0.0 0.0 4.0 -4.0 0.0 0.0)))
+         (in-l (list tiny threshold (f64- 0.0 threshold) nan inf neg-inf big -4.0 4.0 0.25 -0.125 0.0))
+         (in-r (reverse in-l))
+         (edge (sc/sched-process p bad-state (list in-l in-r) (len in-l)))
+         (st (sc/schedout-state edge))
+         (short (sc/sched-process p st (list (cdr in-l) in-r) (len in-l)))
+         (large (sc/sched-process p st (list in-l in-r) 129))
+         (_status (need (and (fx= (sc/schedout-status edge) (sc/ADSP-OK))
+                             (fx= (sc/schedout-status short) (sc/ADSP-ERR-ARG))
+                             (fx= (sc/schedout-status large) (sc/ADSP-ERR-ARG))
+                             (fx= (sc/schedstate-pos st) (len in-l))
+                             (fx= (sc/schedstate-pos (sc/schedout-state short)) (len in-l))
+                             (fx= (sc/schedstate-pos (sc/schedout-state large)) (len in-l)))
+                    "zdf frame validation status or sample position"))
+         (full (sc/sched-process p (sc/schedout-state short)
+                                  (list (det-sig 128 0 0 nil) (det-sig 128 5 0 nil)) 128))
+         (edge-outs (sc/schedout-outs edge))
+         (full-outs (sc/schedout-outs full))
+         (_full (need (and (fx= (sc/schedout-status full) (sc/ADSP-OK))
+                           (fx= (len (car full-outs)) 128) (fx= (len (nth 1 full-outs)) 128))
+                  "zdf full block after rejected short input"))
+         (quiet-state (ok-st (sc/sched-param-set p params 2 1.0) "zdf quiet drive"))
+         (quiet-l (scaled-det-sig 128 0 0 (f64* threshold 0.25) nil))
+         (quiet-r (scaled-det-sig 128 3 0 (f64* threshold 0.5) nil))
+         (quiet (sc/sched-process p quiet-state (list quiet-l quiet-r) 128))
+         (quiet-outs (sc/schedout-outs quiet))
+         (_quiet (need (and (fx= (sc/schedout-status quiet) (sc/ADSP-OK))
+                            (fx= (len (car quiet-outs)) 128) (fx= (len (nth 1 quiet-outs)) 128))
+                   "zdf quiet block"))
+         (h-edge (fnv64-lr 14695981039346656037 (car edge-outs) (nth 1 edge-outs)))
+         (h-full (fnv64-lr h-edge (car full-outs) (nth 1 full-outs))))
+    (fnv64-lr h-full (car quiet-outs) (nth 1 quiet-outs))))
 
 ;; Run the exact 6-kernel parity workload in `audio_rt.sched` and return the 16-char FNV-1a 64-bit hex hash.
 (def- sched-parity-hash ((pfm sc/Program) (pwt sc/Program) (pgr sc/Program)
@@ -1053,6 +1102,9 @@
          (_v6 (verify-kernel-all-backends "shimmer_delay" psh ush))
          (_t1 (test-tape-sat-spec ptp))
          (_t2 (test-dsp-invariants pfm pwt pgr pzd ptp psh))
+         ;; Golden hashes from the scheduler before removing the redundant ZDF iterate clamps.
+         (_z1 (need (= (zdf-edge-hash pzd) 13431914656339623148) "fused ZDF edge samples changed"))
+         (_z2 (need (= (zdf-edge-hash uzd) 11913049274973411562) "unfused ZDF edge samples changed"))
          (_m1 (test-midi1-parser))
          (_m2 (test-ump-parser))
          (_m3 (test-mpe-allocator)))
