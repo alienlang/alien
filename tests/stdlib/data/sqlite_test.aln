@@ -280,6 +280,12 @@
          (check "default negative on text" (text? (dflt "a TEXT DEFAULT -7") "-7"))
          (check "default blob" (match (dflt "a DEFAULT x'00ff'") ((sv/SqlBlob b) (equal b (hx "00ff"))) (_ nil)))
          (check "default true" (int? (dflt "a DEFAULT TRUE") 1))
+         ;; Old rows read by SQLite 3.46.1: only TEXT affinity changes the storage class of TRUE and FALSE.
+         (check "default true and false take the column affinity"
+                (and (text? (dflt "a TEXT DEFAULT TRUE") "1") (text? (dflt "a VARCHAR(5) DEFAULT false") "0")
+                     (text? (dflt "a TEXT DEFAULT (+true)") "1") (text? (dflt "a TEXT DEFAULT (-(TRUE))") "-1")
+                     (text? (dflt "a TEXT DEFAULT 'TRUE'") "TRUE") (int? (dflt "a BLOB DEFAULT FALSE") 0)
+                     (int? (dflt "a NUMERIC DEFAULT TRUE") 1) (int? (dflt "a INTEGER DEFAULT (FALSE)") 0)))
          (check "default null" (null? (dflt "a DEFAULT NULL")))
          (check "default expression is not folded" (null? (dflt "a DEFAULT (1 + 2)")))
          (check "default number under blob affinity" (real? (dflt "a DEFAULT 1e2") 100.0))
