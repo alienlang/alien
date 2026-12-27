@@ -497,7 +497,7 @@
                 (cat "(def adc-ct ((tag i64) (a i64) (b i64) (c i64)) -> i64\n"
                      "  (let* ((lo (u64+ a b)) (cy (u64-add-carry a b))\n"
                      "         (hi (u64+ (u64+ c b) cy)))\n"
-                     "    (if (u64= hi 0) 1 2)))\n"
+                     "    (if (u64= hi 0) tag 2)))\n"
                      "(def main () -> i64 (!io) (print (str (adc-ct 0 1 2 3))) 0)\n")))
          (lf-p (join-path dir "cabi_leaf_sink.aln"))
          (lf-o (join-path dir "cabi_leaf_sink.o"))
