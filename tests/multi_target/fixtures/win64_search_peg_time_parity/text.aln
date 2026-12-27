@@ -1,0 +1,78 @@
+;;; Difference, text index, replicated text and sketch cases for win64_search_peg_time_parity_test.aln.
+
+(import query.sketch :as sk)
+(import radix_sort :as radix)
+(import store.crdt_rga :as rga)
+(import str :as s)
+(import text.aho_corasick :as ac)
+(import text.diff :as d)
+(import text.fm_index :as fm)
+(import text.fst :as fst)
+(import text.merge3 :as m3)
+(import text.rope :as rope)
+(import text.suffix_array :as sa)
+(import text.textidx_myers :as myers)
+(import text.textidx_sais :as sais)
+(import wp_show :as w)
+
+;; Append lines i to n.
+(def- put-lines! ((b !strbuf) (i i64) (n i64) (edit i64) (salt str)) -> !strbuf
+  (if (fx>= i n) b
+    (let* (((b1 !strbuf) (strbuf-push-str! (strbuf-push-str! b "line ") (str (fxmod (fx* i 37) 101))))
+           ((b2 !strbuf) (if (fx= (fxmod i edit) 3) (strbuf-push-str! b1 salt) b1)))
+      (put-lines! (strbuf-push-str! b2 (if (fx= (fxmod i 9) 0) "\r\n" "\n")) (fx+ i 1) n edit salt))))
+
+;; n generated lines; every edit-th line differs with salt, and every ninth ends in CRLF.
+(def- text-lines ((n i64) (edit i64) (salt str)) -> str (strbuf-to-str (put-lines! (strbuf-new 4096) 0 n edit salt)))
+
+;; Longest-common-subsequence differences, patches and three-way merges, where CR is data.
+(def- diff-cases () -> str
+  (let* ((a (text-lines 400 1000 "")) (b (text-lines 400 40 " changed")) (c (text-lines 400 55 " theirs"))
+         (patch (w/must (d/unified-format "a/x" "b/x" a b))))
+    (cat (w/check "diff distance" (d/diff-distance (w/must (d/diff-lines "a\nb\nc\na\nb\nb\na\n" "c\nb\na\nb\na\nc\n"))) 5)
+      (w/line "unified" patch) (w/check "patch applies" (w/must (d/unified-apply a patch)) b) (w/check "patch reverses" (w/must (d/unified-apply-reverse b patch)) a)
+      (w/line "line ends" (d/unified-format "a" "b" "x\ny\n" "x\r\ny")) (w/line "patience" (d/diff-lines-patience a b))
+      (w/line "words" (d/diff-words "one two\r\nthree" "one  2\r\nthree four")) (w/line "merge" (m3/merge3 a b c))
+      (w/line "merge conflict" (m3/merge3-with (m3/merge3-opts 'diff3 'none) "a\r\nb\r\nc\r\n" "a\r\nB\r\nc\r\n" "a\r\nbb\r\nc\r\n"))
+      (w/line "merge chunks" (d/merge3-format (w/must (d/merge3 "1\n2\n3\n" "1\nx\n3\n" "1\ny\n3\n4\n")) t "ours" "base" "theirs")))))
+
+;; Suffix arrays, FM index, multi-pattern automata, transducers and edit distance over one text.
+(def- index-cases () -> str
+  (let* ((text (cat (text-lines 200 17 (w/utf8 (list 8364))) (bytes-byte 0) "tail")) (sfx (w/must (sa/sa-build text))) (idx (w/must (fm/fm-build text)))
+         (auto (w/must (ac/ac-compile (list "line 1" "ine" "1\r\n" (w/utf8 (list 8364)) "tail")))) (lim (sais/textidx-default-limits))
+         (keys (w/must (fst/fst-build (vec (cons "caf" 1) (cons "cafe" 2) (cons (cat "caf" (w/utf8 (list 233))) 3) (cons "winding" 4) (cons "windows" 5))))))
+    (cat (w/line "suffix order" (sa/sa-order sfx)) (w/line "common prefixes" (sa/sa-lcp sfx)) (w/line "repeated text" (sa/sa-longest-repeated-substring sfx))
+      (w/line "fm wire" (fm/fm-encode idx)) (w/line "fm locate" (fm/fm-locate idx "line 7")) (w/check "fm count" (fm/fm-count idx "line 7") (sa/sa-count sfx "line 7"))
+      (w/line "patterns" (ac/ac-find-leftmost-longest auto text)) (w/line "replaced" (ac/ac-replace-all auto text (vec "L" "" "|" "E" "T")))
+      (w/line "transducer" (list (fst/fst-prefix keys "caf") (fst/fst-fuzzy-search keys "windos" 2)))
+      (w/check "levenshtein" (w/must (myers/textidx-myers-distance "intention" "execution" lim)) 5)
+      (w/line "approximate" (myers/textidx-myers-search text "lime 77 changed" 8 lim)) (w/line "alignment" (myers/textidx-myers-traceback "abcdefg" "bxdf" 6 lim)))))
+
+;; Persistent text, replicated text, probabilistic sketches and sorts.
+(def- structure-cases () -> str
+  (let* ((r (w/must (rope/rope-insert (w/must (rope/rope-from-str (text-lines 300 13 (w/utf8 (list 128512))))) 700 "\r\ninserted\r\n"))) (keys (i64-vec-from-list (w/ints 99 3000 1000000)))
+         (doc (w/must (rga/rga-insert (w/must (rga/rga-new 1)) 0 "hello\r\n"))) (peer (w/must (rga/rga-apply-op (w/must (rga/rga-new 2)) (cdr doc))))
+         (left (car (w/must (rga/rga-insert (car doc) 5 " left")))) (right (car (w/must (rga/rga-delete (car (w/must (rga/rga-insert peer 5 " right"))) 0 2))))
+         (joined (w/must (rga/rga-merge left right))) (hll (w/must (sk/hll-add-range (w/must (sk/hll-new 10 7)) 0 5000)))
+         (cms (w/must (sk/cms-add-range (w/must (sk/cms-new 0.01 0.01 42)) 0 500))) (td (sample (w/must (sk/td-new 50)) (w/ints 3 500 1000))))
+    (cat (w/line "rope" (list (rope/rope-len r) (rope/rope-char-len r) (rope/rope-line-count r) (rope/rope-line r 90) (rope/rope-byte->line-col r 706) (rope/rope-chunks r)))
+      (w/check "replicas agree" (rga/rga-text joined) (rga/rga-text (w/must (rga/rga-merge right left)))) (w/line "replica" (list (rga/rga-text joined) (rga/rga-digest joined)))
+      (w/line "hyperloglog" (vec (sk/hll-count hll) (w/must (sk/hll-serialize hll)))) (w/line "count-min" (vec (sk/cms-estimate cms 77) cms))
+      (w/line "quantiles" (vec (sk/td-quantile td 0.5) (sk/td-quantile td 0.99) td)) (w/line "bloom" (sk/bloom-serialize (w/must (sk/bloom-add (w/must (sk/bloom-new 100 0.01 5)) "caf\r\n"))))
+      (w/line "sorted" (radix/radix-sort-i64 keys)) (w/line "sort order" (radix/radix-argsort-i64 keys)))))
+
+;; Add every value to a t-digest.
+(def- sample ((td f64-vec) (xs (list i64))) -> f64-vec
+  (if (null xs) td (sample (w/must (sk/td-add td (f64/ (f64 (car xs)) 7.0))) (cdr xs))))
+
+;; Parallel searches of the same kinds of index, which agree with one thread. Below 2048 patterns or 64 KiB of text, the
+;; libraries do not start the pool.
+(def- parallel-cases () -> str
+  (let* ((text (text-lines 20000 17 "x")) (idx (w/must (fm/fm-build text))) (auto (w/must (ac/ac-compile (list "line 1" "9x"))))
+         (patterns (apply vec (s/split-ws (s/repeat "line 7 9x 1 " 512)))))
+    (cat (w/check "parallel fm" (w/must (fm/fm-count-batch-par idx patterns 4)) (w/must (fm/fm-count-batch-par idx patterns 1)))
+      (w/check "parallel patterns" (w/must (ac/ac-count-par auto text 4)) (w/must (ac/ac-count-par auto text 1))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (diff-cases) (index-cases) (structure-cases) (parallel-cases))))

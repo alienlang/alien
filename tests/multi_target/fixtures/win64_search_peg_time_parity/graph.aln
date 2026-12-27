@@ -1,0 +1,131 @@
+;;; Graph, path and history cases for win64_search_peg_time_parity_test.aln.
+
+(import db.graph :as edges)
+(import game.grid_path :as step)
+(import game.procgen :as procgen)
+(import git.git_obj :as obj)
+(import git.git_rev :as rev)
+(import query.graph :as g)
+(import query.graph_cent :as cent)
+(import query.graph_comm :as comm)
+(import query.graph_spectral :as spectral)
+(import query.pathfind :as pf)
+(import result :as res)
+(import str :as s)
+(import wp_show :as w)
+
+;; Weighted edges from one node to another.
+(type Edges (list (tuple i64 i64 i64)))
+
+;; Generated directed edges with weights in [1, 1000], in order after those in acc.
+(def- arcs ((us (list i64)) (vs (list i64)) (ws (list i64)) (acc Edges)) -> Edges
+  (if (null us) (reverse acc)
+    (arcs (cdr us) (cdr vs) (cdr ws) (cons (vec (car us) (car vs) (fx+ 1 (car ws))) acc))))
+
+;; Edges i -> i + 9 and i -> 3i + 2, all distinct and without cycles, in order after those in acc.
+(def- acyclic ((i i64) (n i64) (acc Edges)) -> Edges
+  (if (fx>= (fx+ i 9) n) (reverse acc)
+    (let ((near (cons (vec i (fx+ i 9) 1) acc)) (far (fx+ (fx* 3 i) 2)))
+      (acyclic (fx+ i 1) n (if (fx< far n) (cons (vec i far 2) near) near)))))
+
+;; Edges of two groups of k nodes that are joined only by the edge 0 -> k. Inside a group every pair has an edge.
+(def- two-groups ((i i64) (j i64) (k i64) (acc Edges)) -> Edges
+  (cond ((fx>= i k) (reverse (cons (vec 0 k 1) acc)))
+        ((fx>= j k) (two-groups (fx+ i 1) (fx+ i 2) k acc))
+        (t (two-groups i (fx+ j 1) k (cons (vec (fx+ k i) (fx+ k j) 1) (cons (vec i j 1) acc))))))
+
+;; Element k of every edge, in order after those in acc.
+(def- ends ((es Edges) (k i64) (acc (list i64))) -> (list i64)
+  (if (null es) (reverse acc) (ends (cdr es) k (cons (at (car es) k) acc))))
+
+;; Undirected graph of n nodes without weights.
+(def- analytics ((n i64) (es Edges)) -> comm/AnalyticsGraph
+  (w/must (comm/graph-build n (i32-vec-from-list (ends es 0 nil)) (i32-vec-from-list (ends es 1 nil)) (f64-vec-make 0 0.0) t (comm/graph-default-limits))))
+
+;; v with elements i to n set to x.
+(def- fill ((v !i32-vec) (i i64) (n i64) (x i64)) -> !i32-vec
+  (if (fx>= i n) v (fill (i32-vec-set v i x) (fx+ i 1) n x)))
+
+;; Shortest paths, order, components, spanning tree, matching and flow on a graph of 3000 nodes and 15000 edges.
+(def- graph-cases () -> str
+  (let* ((n 3000) (es (arcs (w/ints 11 15000 n) (w/ints 23 15000 n) (w/ints 37 15000 1000) nil))
+         (dg (w/must (g/graph-directed n es))) (ug (w/must (g/graph-undirected n es))) (paths (w/must (g/graph-dijkstra dg 0)))
+         (neg (w/must (g/graph-directed 4 (list (vec 0 1 5) (vec 1 2 -3) (vec 2 3 1) (vec 0 3 4)))))
+         (loop (w/must (g/graph-directed 3 (list (vec 0 1 1) (vec 1 2 -2) (vec 2 0 0))))))
+    (cat (w/line "bfs" (g/graph-bfs dg 0)) (w/line "dijkstra" paths) (w/line "path" (g/graph-reconstruct-path paths 2999))
+      (w/check "bellman-ford agrees" (equal (g/paths-distances (w/must (g/graph-bellman-ford dg 0))) (g/paths-distances paths)) t)
+      (w/line "negative weights" (g/graph-bellman-ford neg 0)) (w/line "negative cycle" (g/graph-bellman-ford loop 0))
+      (w/line "topological order" (g/graph-topo-sort-vec (w/must (g/graph-directed 2000 (acyclic 0 2000 nil)))))
+      (w/line "topological cycle" (g/graph-topo-sort loop)) (w/line "components" (g/graph-tarjan-scc-mins dg))
+      (w/line "spanning tree" (let ((t0 (w/must (g/graph-kruskal-mst ug)))) (list (g/mst-weight t0) (g/mst-component-count t0) (g/mst-edges t0))))
+      (w/line "matching" (g/graph-bipartite-matching 5 5 (list (vec 0 0) (vec 0 1) (vec 1 0) (vec 2 1) (vec 2 2) (vec 3 2) (vec 4 4))))
+      (w/check "flow" (at (g/flow-value (w/must (g/graph-dinic-max-flow 6 (list (vec 0 1 16) (vec 0 2 13) (vec 1 2 10) (vec 2 1 4) (vec 1 3 12) (vec 3 2 9)
+                                                                         (vec 2 4 14) (vec 4 3 7) (vec 3 5 20) (vec 4 5 4)) 0 5))) 0) 23))))
+
+;; Floating-point graph measures, which must match to the last bit. The iterations must converge. For the spectral ones
+;; that takes a graph with a wide gap between its eigenvalues, and the best cut of that graph separates its two groups.
+(def- analytics-cases () -> str
+  (let ((a (analytics 400 (acyclic 0 400 nil))) (pair (analytics 24 (two-groups 0 1 12 nil))))
+    (cat (w/line "pagerank" (w/ok (cent/graph-pagerank a 0.85 1.0e-10 200))) (w/line "hits" (w/ok (cent/graph-hits a 1.0e-9 200)))
+      (w/line "betweenness" (w/ok (cent/graph-betweenness a nil 1))) (w/line "closeness" (w/ok (cent/graph-closeness a nil 1)))
+      (w/line "triangles" (w/ok (comm/graph-triangles a))) (w/line "k-core" (w/ok (comm/graph-kcore a))) (w/line "louvain" (w/ok (comm/graph-louvain a 10 20 t)))
+      (w/line "fiedler" (w/ok (spectral/graph-fiedler pair 1.0e-9 2000)))
+      (let* ((labels (spectral/cut-labels (w/must (spectral/graph-sweep-cut pair 1.0e-9 2000)))) (side (i32-vec-ref labels 0)))
+        (w/check "spectral cut" labels (fill (i32-vec-make 24 (fx- 1 side)) 0 12 side))))))
+
+;; Ends of the two-way streets of a town of 30 by 30 crossings, in order after those in acc; far selects the second end.
+(def- streets ((i i64) (far bool) (acc (list i64))) -> (list i64)
+  (if (fx>= i 900) (reverse acc)
+    (let ((east (if (fx= (fxmod i 30) 29) i (fx+ i 1))) (south (if (fx>= i 870) i (fx+ i 30))))
+      (streets (fx+ i 1) far
+        (if far (cons i (cons south (cons i (cons east acc)))) (cons south (cons i (cons east (cons i acc)))))))))
+
+;; Grid and road search.
+(def- path-cases () -> str
+  (let* ((grid (w/must (pf/grid-from-str "........\r\n.####.#.\r\n.#....#.\r\n.#.####.\r\n.#......\r\n...###..\r\n")))
+         (ws (i64-vec-from-list (w/ints 47 3600 900)))
+         (road (w/must (pf/road-build 900 (i32-vec-from-list (streets 0 nil nil)) (i32-vec-from-list (streets 0 t nil)) ws))) (ch (w/must (pf/ch-build road))) (p (w/must (pf/road-dijkstra road 3 777))))
+    (bind ((cells u8-vec) (_n i64)) (procgen/procgen-sector 2024 3)
+      (bind ((found bool) (x i64) (y i64)) (step/grid-bfs-next-step (procgen/SECTOR_W) (procgen/SECTOR_H) cells 5 15 5 1)
+        (cat (w/line "a-star" (pf/grid-astar grid 0 0 3 2)) (w/line "jump points" (pf/grid-jps grid 0 0 3 2)) (w/line "theta-star" (pf/grid-theta-star grid 0 0 7 5))
+          (w/line "road" p) (w/line "contraction" (pf/ch-query ch 3 777))
+          (w/check "road costs agree" (list (pf/roadpath-cost-i64 (w/must (pf/road-bidir-shortest-path road 3 777))) (pf/roadpath-cost-i64 (w/must (pf/ch-query ch 3 777))))
+            (list (pf/roadpath-cost-i64 p) (pf/roadpath-cost-i64 p)))
+          (w/line "sector" cells) (w/line "sector step" (list found x y)))))))
+
+;; Associations with inverse edges in the database graph.
+(def- association-cases () -> str
+  (let* ((s0 (edges/graph-register-inverse (edges/graph-empty) 'follows 'followed-by))
+         (s1 (edges/graph-edge-add (edges/graph-edge-add (edges/graph-edge-add s0 1 'follows 2 -5 "a\r\n") 1 'follows 3 9 "") 2 'follows 4 7 "z"))
+         (s2 (edges/graph-edge-del s1 1 'follows 3)))
+    (cat (w/line "edges" (edges/graph-edge-range s1 1 'follows 0 10)) (w/line "inverse edges" (edges/graph-edge-range s2 4 'followed-by 0 10))
+      (w/check "edge counts" (list (edges/graph-edge-count s1 1 'follows) (edges/graph-edge-count s2 1 'follows) (edges/graph-edge-count s2 3 'followed-by)) (list 2 1 0)))))
+
+;; Store a commit with the given parents and time in a map from object name to object.
+(def- commit ((st (map str obj/GitObject)) (parents (list str)) (secs i64)) -> (pair (map str obj/GitObject) str)
+  (let* ((who (cat "A <a@example.org> " (str secs) " +0000\n"))
+         (body (cat "tree " (s/repeat "0" 40) "\n" (parent-lines parents) "author " who "committer " who "\nmessage\r\n"))
+         (oid (obj/git-hash-object (obj/GitCommit) body)))
+    (cons (put st oid (obj/make-gitobject (obj/GitCommit) oid (len body) body)) oid)))
+
+;; One header line for each parent.
+(def- parent-lines ((ps (list str))) -> str
+  (if (null ps) "" (cat "parent " (obj/oid-to-hex (car ps)) "\n" (parent-lines (cdr ps)))))
+
+;; Commit walks and merge bases of a history with two merges and clock skew.
+(def- history-cases () -> str
+  (let* ((a (commit (map) nil 100)) (b (commit (car a) (list (cdr a)) 300)) (c (commit (car b) (list (cdr a)) 200)) (d1 (commit (car c) (list (cdr b) (cdr c)) 50))
+         (e (commit (car d1) (list (cdr c)) 400)) (f (commit (car e) (list (cdr d1) (cdr e)) 500)) (st (car f)) (lim (obj/default-limits))
+         (load (lambda ((m (map str obj/GitObject)) (oid str)) -> (res/Result (pair obj/GitObject (map str obj/GitObject)) str)
+                 (if (has m oid) (res/Ok (cons (get m oid) m)) (res/Err "missing object"))))
+         (names (lambda ((r (res/Result (pair (list str) (map str obj/GitObject)) str))) -> any (match r ((res/Ok p) (hexes (car p))) ((res/Err m) m)))))
+    (cat (w/line "history by date" (names (rev/revwalk-date-with st (list (cdr f)) lim load)))
+      (w/line "history topological" (names (rev/revwalk-topo-with st (list (cdr f)) lim load)))
+      (w/check "merge base" (names (rev/merge-base-with st (cdr d1) (cdr e) lim load)) (list (obj/oid-to-hex (cdr c)))))))
+
+;; Hexadecimal object names.
+(def- hexes ((xs (list str))) -> (list str) (if (null xs) nil (cons (obj/oid-to-hex (car xs)) (hexes (cdr xs)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (graph-cases) (analytics-cases) (path-cases) (association-cases) (history-cases))))
