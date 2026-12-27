@@ -4,6 +4,7 @@
   (import result :as res)
   (import base32 :as b32)
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import x509_crypto :as xc)
   (import webauth_jwks :as jwks)
   (import json :as json)
@@ -606,14 +607,14 @@
     (match (jwt-sign-input "HS256" key payload)
       ((res/Err e) (res/Err e))
       ((res/Ok input)
-       (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 (wa-narrow key) input)))))))
+       (res/Ok (cat input "." (b64/base64url-nopad-encode-ct (crypto/hmac-sha256 (wa-narrow key) input)))))))
 
   ;; Sign a compact JWT with a caller-selected HS512 secret (zero Ed25519 link edges).
   (def (jwt-sign-hs512 a b) ((key a) (payload b)) -> (res/Result str str)
     (match (jwt-sign-input "HS512" key payload)
       ((res/Err e) (res/Err e))
       ((res/Ok input)
-       (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha512 (wa-narrow key) input)))))))
+       (res/Ok (cat input "." (b64/base64url-nopad-encode-ct (crypto/hmac-sha512 (wa-narrow key) input)))))))
 
   ;; Sign a compact EdDSA JWT with a raw Ed25519 seed (zero HMAC-SHA256/HMAC-SHA512 link edges).
   (def (jwt-sign-ed25519 a b) ((seed a) (payload b)) -> (res/Result str str)
@@ -713,9 +714,8 @@
              (values -1 0 "expected three nonempty JWT segments"))
             ((not (jwt-header-slice-p token d1 algorithm))
              (values -1 0 "invalid JOSE header or algorithm mismatch"))
-            (t (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
-                 ((res/Err _e) (values -1 0 "invalid JWT signature encoding"))
-                 ((res/Ok sig) (values d1 d2 sig)))))))
+            (t (let ((sig (b64/base64url-nopad-decode-ct (sub token (fx+ d2 1) end))))
+                 (if (null sig) (values -1 0 "invalid JWT signature encoding") (values d1 d2 sig)))))))
 
   ;; Verify compact HS256 JWT without referencing HS512 or Ed25519 implementations.
   (def- jwt-compact-hs256 ((key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)

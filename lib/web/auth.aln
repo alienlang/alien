@@ -18,6 +18,7 @@
 
   (import result :as res)
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import json :as json)
   (import jwt_checked :as jwtc)
   (import webauth :as webauth)
@@ -130,7 +131,7 @@
            (if (not (and (car parsed) (mapp claims) (null (jwt-registered-err claims nil nil))))
              (res/Err "auth-jwt: invalid JWT claims object")
              (let ((input (cat (jwt-hs256-hdr-b64) "." (crypto/base64url-nopad-encode payload-json))))
-               (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret input)))))))))))
+               (res/Ok (cat input "." (b64/base64url-nopad-encode-ct (crypto/hmac-sha256 secret input)))))))))))
 
   ;; Strictly verify a compact HS256 JWT: 3 nonempty canonical base64url segments, the header and secret policies
   ;; shared with webauth, constant-time HMAC-SHA256 before payload decoding, Lean-verified jwt_checked claims JSON
@@ -150,12 +151,13 @@
          (res/Err "auth-jwt: expected three nonempty JWT segments"))
         ((not (jwt-hs256-header-ok-p token d1)) (res/Err "auth-jwt: invalid JOSE header"))
         (t
-         (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) n))
-           ((res/Err _) (res/Err "auth-jwt: invalid JWT signature encoding"))
-           ((res/Ok sig)
-            (if (not (and (fx= (len sig) 32)
-                          (auth-ct-eq (crypto/hmac-sha256 secret (sub token 0 d2)) sig)))
-              (res/Err "auth-jwt: JWT signature mismatch")
+         (let ((sig (b64/base64url-nopad-decode-ct (sub token (fx+ d2 1) n))))
+           (cond
+             ((null sig) (res/Err "auth-jwt: invalid JWT signature encoding"))
+             ((not (and (fx= (len sig) 32)
+                        (auth-ct-eq (crypto/hmac-sha256 secret (sub token 0 d2)) sig)))
+              (res/Err "auth-jwt: JWT signature mismatch"))
+             (t
               (match (crypto/base64url-nopad-decode (sub token (fx+ d1 1) d2))
                 ((res/Err _) (res/Err "auth-jwt: invalid JWT payload encoding"))
                 ((res/Ok payload)
@@ -210,9 +212,9 @@
       ((or (fx< (len nonce) 16) (fx> (len nonce) 1024))
        (res/Err "csrf: nonce must be 16..1024 bytes"))
       (t
-       (let* ((nb64 (crypto/base64url-nopad-encode nonce))
+       (let* ((nb64 (b64/base64url-nopad-encode-ct nonce))
               (mac (csrf-compute-mac secret session-id nb64))
-              (mb64 (crypto/base64url-nopad-encode mac)))
+              (mb64 (b64/base64url-nopad-encode-ct mac)))
          (res/Ok (cat nb64 "." mb64))))))
 
   ;; Authenticate the request token before testing equality with the cookie, so a bad request tag cannot
@@ -231,17 +233,11 @@
                 (mb64 (sub req-tok (fx+ dot 1) n)))
             (if (not (fx= (len mb64) 43))
               nil
-              (match (crypto/base64url-nopad-decode nb64)
-                ((res/Err _) nil)
-                ((res/Ok raw-nonce)
-                 (if (or (fx< (len raw-nonce) 16) (fx> (len raw-nonce) 1024))
-                   nil
-                   (match (crypto/base64url-nopad-decode mb64)
-                     ((res/Err _) nil)
-                     ((res/Ok raw-mac)
-                      (and (fx= (len raw-mac) 32)
-                           (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64))
-                           (auth-ct-eq cookie-tok req-tok)))))))))))))
+              (let ((raw-nonce (b64/base64url-nopad-decode-ct nb64)) (raw-mac (b64/base64url-nopad-decode-ct mb64)))
+                (and (not (null raw-nonce)) (not (null raw-mac))
+                     (fx>= (len raw-nonce) 16) (fx<= (len raw-nonce) 1024) (fx= (len raw-mac) 32)
+                     (auth-ct-eq raw-mac (csrf-compute-mac secret session-id nb64))
+                     (auth-ct-eq cookie-tok req-tok)))))))))
 
   ;; True iff method is in the strict CSRF safe-method allowlist (GET, HEAD, OPTIONS).
   (def csrf-safe-method-p ((method str)) -> bool
