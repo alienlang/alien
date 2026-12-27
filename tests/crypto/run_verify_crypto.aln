@@ -171,11 +171,15 @@
     ((s/contains (car lines) marker) t)
     (t (has-marker (cdr lines) marker))))
 
+;; True when some line of lines starts with [FAIL].
+(def- has-fail-line ((lines (list str))) -> bool
+  (and (not (null lines)) (or (s/starts-with (s/trim (car lines)) "[FAIL]") (has-fail-line (cdr lines)))))
+
 ;; Records a skip line for a check whose tool is missing and prints it.
 (def- skip ((g Gate) (ln str)) -> Gate !io
   (progn (print ln) (add-skip g ln)))
 
-;; Runs one step: argv must exit 0 and, when marker is non-empty, print it; its skips are recorded. A run that exits
+;; Runs one step: argv must exit 0, print no [FAIL] line and, when marker is non-empty, print it; its skips are recorded. A run that exits
 ;; 0 without its marker but printed a [SKIP] anywhere and no [FAIL] is recorded as a step-level skip.
 (def- step ((g Gate) (label str) (argv (list str)) (marker str)) -> Gate (!io !exec)
   (let* ((_ (print (cat "[verify-crypto] " label)))
@@ -184,6 +188,7 @@
          (rc0 (fx= (run-rc r) 0))
          (g2 (add-skips g lines)))
     (cond
+      ((and rc0 (has-fail-line lines)) (verdict g2 nil (cat label " (exit 0 with a [FAIL] line)")))
       ((and rc0 (or (equal marker "") (has-marker lines marker))) (verdict g2 t label))
       ((and rc0 (has-marker lines "[SKIP]") (not (has-marker lines "[FAIL]")))
        (skip g2 (cat "[SKIP] " label ": skipped by the driver (see its [SKIP] lines)")))

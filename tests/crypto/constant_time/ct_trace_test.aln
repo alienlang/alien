@@ -291,6 +291,13 @@
   (let* ((src (sh/read-file-or "lib/crypto_p256.aln" "")) (from "'combinv (list (vm/ecc-w 1 'invn ") (k (string-find src from 0)))
     (if (fx< k 0) "" (cat (sub src 0 k) "'combinv (list (vm/ecc-w 0 'invn " (sub src (fx+ k (len from)) (len src))))))
 
+;; Library file path with the one occurrence of from replaced by to.
+(def- lib-with ((path str) (from str) (to str)) -> str (!fs-ro !try)
+  (let* ((src (sh/read-file-or path "")) (k (string-find src from 0)))
+    (if (or (fx< k 0) (fx>= (string-find src from (fx+ k 1)) 0))
+      (error (cat "ct_trace: not found exactly once in " path ": " from))
+      (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; Jobs: one process per check, so that they run in parallel
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -325,11 +332,12 @@
 
 ;; Run the job named kind on op in its own directory and return its verdict line.
 (def- job ((kind str) (id i64) (qemu str) (root str) (dir str)) -> str (!fs-ro !exec !try)
-  (let ((o2 (cat root "/o2")) (os (cat root "/os")) (mut (cat root "/mut")))
+  (let ((o2 (cat root "/o2")) (os (cat root "/os")) (mut (cat root "/mut")) (lim (cat root "/lim")))
     (cond
       ((equal kind "o2") (blocks-job qemu o2 dir "-O2" nil (op-of id (ops))))
       ((equal kind "portable") (blocks-job qemu o2 dir "-O2 portable" t (op-of id (ops))))
       ((equal kind "os") (blocks-job qemu os dir "-Os" nil (op-of id (ops))))
+      ((equal kind "limit") (blocks-job qemu lim dir "-O2, output limit lowered," nil (op-of id (ops))))
       ((equal kind "regs") (regs-job qemu o2 dir (op-of id (ops))))
       ((equal kind "sanity")
        (verdict (equal (tr-out (trace qemu o2 dir "a" 80 1 nil nil)) "1") "guest: valid ciphertext gives the shared secret, tampered one does not"))
@@ -355,7 +363,7 @@
   (let ((ids (op-ids (ops))))
     (jobs-for "regs" (reg-ops) (jobs-for "o2" (list 30) (jobs-for "portable" (list 30) (jobs-for "os" (list 30)
       (jobs-for "sanity" (list 0) (jobs-for "o2" (but30 ids) (jobs-for "portable" (but30 ids) (jobs-for "os" (but30 ids)
-        (list (cons "damage" 0) (cons "early" 0) (cons "index" 0) (cons "divisor" 0) (cons "vartime" 0))))))))))))
+        (list (cons "limit" 36) (cons "limit" 37) (cons "damage" 0) (cons "early" 0) (cons "index" 0) (cons "divisor" 0) (cons "vartime" 0))))))))))))
 
 ;; ids without ML-DSA signing (30), which starts early because it is long.
 (def- but30 ((ids (list i64))) -> (list i64)
@@ -382,12 +390,18 @@
   (let* ((mlib (cat root "/mutlib")) (_m (run (list "mkdir" "-p" mlib))) (msrc (p256-vartime))
          (_w (if (equal msrc "") (error "ct_trace: the nonce inversion program was not found in lib/crypto_p256.aln")
                (write-file (cat mlib "/crypto_p256.aln") msrc)))
-         (bs (sh/run-parallel 3 (list (vec "o2" (build-argv "-O2" nil (cat root "/o2")) nil nil 600)
+         ;; Decoders that take the path for output over the size limit: the bad character must not show there either.
+         (llib (cat root "/limlib")) (_l (run (list "mkdir" "-p" llib)))
+         (_c (write-file (cat llib "/crypto.aln") (lib-with "lib/crypto.aln" "(fx<= n 134217728)" "(fx<= n 16)")))
+         (_b (write-file (cat llib "/base64.aln") (lib-with "lib/algorithms_mods/base64.aln" "(if (fx<= size 67108864)" "(if (fx<= size 8)")))
+         (bs (sh/run-parallel 4 (list (vec "o2" (build-argv "-O2" nil (cat root "/o2")) nil nil 600)
                                       (vec "os" (build-argv "-Os" nil (cat root "/os")) nil nil 600)
-                                      (vec "mut" (build-argv "-O2" (list "--lib-dir" mlib) (cat root "/mut")) nil nil 600)))))
+                                      (vec "mut" (build-argv "-O2" (list "--lib-dir" mlib) (cat root "/mut")) nil nil 600)
+                                      (vec "lim" (build-argv "-O2" (list "--lib-dir" llib) (cat root "/lim")) nil nil 600)))))
     (if (not (all-zero bs))
       (error (cat "ct_trace: guest build failed: " (str bs)))
-      (tally (sh/run-parallel 8 (job-specs (all-jobs) 0 self qemu root)) (cons 0 0)))))
+      (let* ((js (all-jobs)) (r (tally (sh/run-parallel 8 (job-specs js 0 self qemu root)) (cons 0 0))))
+        (if (fx= (cdr r) (len js)) r (error (cat "ct_trace: " (str (cdr r)) " results for " (str (len js)) " jobs")))))))
 
 ;; True when every worker-pool result has exit status 0.
 (def- all-zero ((rs (list (vec any)))) -> bool

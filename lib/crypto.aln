@@ -194,12 +194,25 @@
       ((hex-bad? bad) (res/Err "crypto: invalid hex character"))
       (t (res/Ok (strbuf-to-str sb)))))
 
-  ;; Decode an even-length ASCII hexadecimal string (upper or lower case) to raw bytes.
+  ;; Negative when one of the hex digits s[i..n), an even number, is invalid.
+  (def- hex-scan ((s str) (i i64) (n i64) (bad i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 4) n) (hex-scan s (fx+ i 4) n (fxor bad (hex-dec4 (bytes-u32-at s i)))))
+      ((fx< i n) (hex-scan s (fx+ i 2) n (fxor bad (hex-dec4 (fxor (bytes-u16-at s i) 808452096)))))
+      (t bad)))
+
+  ;; Decode an even-length ASCII hexadecimal string (upper or lower case) to raw bytes. Raises when valid input would give
+  ;; more than the 64 MiB string limit.
   (def hex-decode ((hex str)) -> (res/Result str str)
     (let ((n (len hex)))
-      (if (not (fx= (fxand n 1) 0))
-        (res/Err "crypto: hex string must have even length")
-        (hex-decode-loop hex 0 n 0 (strbuf-new (fxshr n 1))))))
+      (cond
+        ((not (fx= (fxand n 1) 0))
+         (res/Err "crypto: hex string must have even length"))
+        ((fx<= n 134217728)
+         (hex-decode-loop hex 0 n 0 (strbuf-new (fxshr n 1))))
+        ((hex-bad? (hex-scan hex 0 n 0))
+         (res/Err "crypto: invalid hex character"))
+        (t (b64-limit-error)))))
 
   ;; Standard RFC 4648 Section 4 Base64 alphabet table.
   (def- b64-std-alphabet () -> str

@@ -3,6 +3,9 @@
 ;;; preserves all 8 intentional wrong-type traps through both `apply` and direct dynamic calls.
 
 (import crypto_mlkem_ntt :as ntt)
+(import crypto :as c)
+(import base64 :as b64)
+(import result :as res)
 
 ;; Hide the static type of a literal so gradual mode exercises the builtin runtime tag guard.
 (def- dyn ((x any)) -> any x)
@@ -18,6 +21,40 @@
 ;; Assert boolean condition ok with diagnostic label.
 (def- assert-true ((label str) (ok bool)) -> bool
   (if ok t (error (cat "first-class crypto check failed: " label))))
+
+;; n bytes 'A' and then tail. Unlike `cat`, a buffer may hold more than 64 MiB.
+(def- fill-a ((sb !strbuf) (n i64)) -> !strbuf
+  (cond ((fx>= n 8) (fill-a (strbuf-push-str! sb "AAAAAAAA") (fx- n 8))) ((fx> n 0) (fill-a (strbuf-push-byte! sb 65) (fx- n 1))) (t sb)))
+(def- as ((n i64) (tail str)) -> str (strbuf-to-str (strbuf-push-str! (fill-a (strbuf-new (fx+ n (len tail))) n) tail)))
+
+;; Length of a decoded value, -1 for a rejected one.
+(def- ok-len ((x (res/Result str str))) -> i64 (match x ((res/Ok v) (len v)) ((res/Err _) -1)))
+(def- opt-len ((x (? str))) -> i64 (if (null x) -1 (len x)))
+
+;; Assert that thunk raises the string-limit error.
+(def- assert-limit ((label str) (thunk (fn () str))) -> bool (!try !dyn)
+  (assert-fails label "String length limit exceeded (limit 67108864 bytes)" thunk))
+
+;; The codecs of keys give exactly 64 MiB of output and raise for one step more; invalid input is rejected at any size.
+(def- test-codec-limits () -> bool (!try !dyn)
+  (progn
+    (assert-true "hex-encode at the limit" (fx= (len (c/hex-encode (as 33554432 ""))) 67108864))
+    (assert-limit "hex-encode over the limit" (lambda () -> str (str (len (c/hex-encode (as 33554433 ""))))))
+    (assert-true "hex-decode at the limit" (fx= (ok-len (c/hex-decode (as 134217728 ""))) 67108864))
+    (assert-limit "hex-decode over the limit" (lambda () -> str (str (ok-len (c/hex-decode (as 134217730 ""))))))
+    (assert-true "hex-decode over the limit, bad last digit" (fx= (ok-len (c/hex-decode (as 134217729 "x"))) -1))
+    (assert-true "hex-decode over the limit, bad digit in the main loop" (fx= (ok-len (c/hex-decode (as 134217725 "x0000"))) -1))
+    (assert-true "base64-encode-ct at the limit" (fx= (len (b64/base64-encode-ct (as 50331648 ""))) 67108864))
+    (assert-limit "base64-encode-ct over the limit" (lambda () -> str (str (len (b64/base64-encode-ct (as 50331649 ""))))))
+    (assert-true "base64-decode-ct at the limit" (fx= (opt-len (b64/base64-decode-ct (as 89478486 "=="))) 67108864))
+    (assert-limit "base64-decode-ct over the limit, one pad" (lambda () -> str (str (opt-len (b64/base64-decode-ct (as 89478487 "="))))))
+    (assert-limit "base64-decode-ct over the limit" (lambda () -> str (str (opt-len (b64/base64-decode-ct (as 89478488 ""))))))
+    (assert-true "base64-decode-ct over the limit, bad last character" (fx= (opt-len (b64/base64-decode-ct (as 89478487 "."))) -1))
+    (assert-true "base64-decode-ct over the limit, unused bits" (fx= (opt-len (b64/base64-decode-ct (as 89478486 "B="))) -1))
+    (assert-true "base64-decode-ct over the limit, bad character in the body" (fx= (opt-len (b64/base64-decode-ct (as 89478479 ".AAAAAAAA"))) -1))
+    (assert-true "PEM encoders agree past the encoder limit"
+      (let ((x (as 50331649 "")))
+        (equal (strbuf-to-str (b64/base64-encode-pem-ct-into! x (strbuf-new 64))) (strbuf-to-str (b64/base64-encode-pem-into! x (strbuf-new 64))))))))
 
 ;; Verify first-class closure (`funcall` + `apply`) support for all 18 newly wired @crypto builtins plus `sys-random-bytes`.
 (def- test-crypto-first-class-18 () -> bool (!fs-ro !dyn)
@@ -145,6 +182,7 @@
       (assert-fails "cbc-dec-bad-len" "multiple of 16"
         (lambda () -> str (bytes-aes256-cbc-decrypt k32 k16 "abc"))))
     (test-crypto-first-class-18)
+    (test-codec-limits)
     "PASS CRYPTO-BUILTIN-GUARDS: 10 apply + 10 direct dynamic wrong-type traps + 5 bounds traps + 21 first-class @crypto closures"))
 
 ;; Entry point printing the verification banner when invoked as a standalone binary.

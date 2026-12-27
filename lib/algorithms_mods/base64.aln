@@ -494,16 +494,15 @@
       (if (fx> n 50331648) (limit-error)
         (strbuf-to-str (ct-enc-loop (strbuf-new (fx* 4 (fx/ (fx+ n 2) 3))) data 0 n)))))
 
-  ;; Append b64[i..] to out as 64-column lines.
-  (def- ct-push-lines ((out !strbuf) (b64 str) (i i64)) -> !strbuf
-    (let ((n (len b64)))
-      (if (fx>= i n) out
-        (let ((e (if (fx< (fx+ i 64) n) (fx+ i 64) n)))
-          (ct-push-lines (strbuf-push-byte! (strbuf-push-slice! out b64 i e) 10) b64 e)))))
+  ;; Append s[i..n) to out as 64-column lines, 48 bytes each.
+  (def- ct-enc-lines ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) out
+      (let ((e (if (fx< (fx+ i 48) n) (fx+ i 48) n)))
+        (ct-enc-lines (strbuf-push-byte! (ct-enc-loop out s i e) 10) s e n))))
 
-  ;; Constant-time counterpart of base64-encode-pem-into!: 64-column lines, each ended by LF.
+  ;; Constant-time counterpart of base64-encode-pem-into!: 64-column lines, each ended by LF. Like it, without a limit.
   (def base64-encode-pem-ct-into! ((s str) (out !strbuf)) -> !strbuf
-    (ct-push-lines out (base64-encode-ct s) 0))
+    (ct-enc-lines out s 0 (len s)))
 
   ;; True when a PEM label marks secret bytes (any private key), so its characters need the constant-time codec.
   (def pem-secret-label? ((label str)) -> bool
@@ -538,14 +537,24 @@
          (let (((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
            (if (ct-bad? (fxor bad (fx- 0 (fxand w 65535)))) nil (strbuf-to-str o)))))))
 
-  ;; Constant-time strict decoding of padded standard Base64 (canonical, no whitespace); nil when invalid.
+  ;; Negative when a character of the groups s[i..end) is not in the alphabet.
+  (def- ct-scan ((s str) (i i64) (end i64) (bad i64)) -> i64
+    (if (fx>= i end) bad
+      (ct-scan s (fx+ i 4) end
+        (fxor bad (fxor (fxor (ct-val (byte s i)) (ct-val (byte s (fx+ i 1)))) (fxor (ct-val (byte s (fx+ i 2))) (ct-val (byte s (fx+ i 3)))))))))
+
+  ;; Constant-time strict decoding of padded standard Base64 (canonical, no whitespace); nil when invalid. Raises when
+  ;; valid input would give more than the 64 MiB string limit, as base64-decode does.
   (def base64-decode-ct ((s str)) -> (? str)
     (let ((n (len s)))
       (cond
         ((fx= n 0) "")
         ((not (fx= (fxand n 3) 0)) nil)
-        (t (let ((pad (ct-pad s n)))
-             (ct-dec-loop (strbuf-new (fx- (fx* 3 (fxshr n 2)) pad)) s 0 (fx- n 4) pad 0))))))
+        (t (let* ((pad (ct-pad s n)) (size (fx- (fx* 3 (fxshr n 2)) pad)) (end (fx- n 4)))
+             (if (fx<= size 67108864) (ct-dec-loop (strbuf-new size) s 0 end pad 0)
+               ;; Scan everything before the one verdict, so its timing does not show where a bad character is.
+               (let ((last (ct-dec-loop (strbuf-new 3) s end end pad (ct-scan s 0 end 0))))
+                 (if (null last) nil (limit-error)))))))))
 
   ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
   (def base64-encode ((data str)) -> str (encode-std data))
