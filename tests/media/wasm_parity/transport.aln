@@ -1,0 +1,299 @@
+;;; Native, WASI and web probe builds, transcript transport and engine validation.
+
+(module wasm_parity.transport
+  (import sh :as sh)
+  (import str :as s)
+  (import wasm_parity.probes :only (probe-hex-prelude))
+  (export step! clear-step! pinned-node-ver pinned-bun-ver wasi-probe-src web-probe-src js-harness-src
+          check-engine run-native-probe build-wasm build-wasm-strict any-engine-ok? run-on-engines
+          finish-check find-hex64 run-all-probes run-neg-selftest)
+
+  ;; Records step in the serial chain's own file under the private step directory a parallel parent
+  ;; assigned this section, when it assigned one, so the parent can say which probe was running after its
+  ;; 1,500 s kill. Wasm parity runs one probe at a time, so it shares the runner's "main" worker; parallel
+  ;; suite children own separate files. The entry point removes the file when the suite ends. Returns 0.
+  (def step! ((step str)) -> i64 (!fs !exec)
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+      (if (and (stringp d) (fx> (len d) 0))
+        (progn (write-file (sh/path-join d "main.step") (cat step "\n")) 0)
+        0)))
+
+  ;; Removes the serial chain's step file because this suite ended. Returns 0.
+  (def clear-step! () -> i64 (!fs !fs-ro !exec)
+    (let ((d (sh/getenv "ALIEN_PKG_STEP_DIR")))
+      (if (and (stringp d) (fx> (len d) 0)) (progn (sh/rm-rf (sh/path-join d "main.step")) 0) 0)))
+
+  ;; Pinned Node version (Addendum Section 7).
+  (def pinned-node-ver () -> str "v24.19.0")
+
+  ;; Pinned Bun version (Addendum Section 7).
+  (def pinned-bun-ver () -> str "1.3.11")
+  ;; Returns true iff detected version matches pinned exact version (rejects even same-minor wrong-patch).
+  (def- version-exact? ((got str) (want str)) -> bool
+    (equal (s/trim got) want))
+  ;; Writes native / wasm32-wasi probe source that prints canonical MEDIA_WASM_PARITY <tag> <64-hex>\n.
+  (def wasi-probe-src ((tag str) (imps str) (expr str)) -> str
+    (cat imps (probe-hex-prelude)
+         "(def main () -> i64 !io\n"
+         "  (let ((rec (cat \"MEDIA_WASM_PARITY " tag " \" (psha " expr "))))\n"
+         "    (print rec) 0))\n"))
+
+  ;; Writes wasm32-web probe source exporting main () -> i32, transcript_ptr () -> i32, transcript_len () -> i32.
+  ;; Runs expr ONCE in get-ptr (not 3x across main/get-ptr/get-len) so large soak probes never repeat OOM-prone allocations.
+  (def web-probe-src ((tag str) (imps str) (expr str)) -> str
+    (let ((rec-len (fx+ 84 (len tag))))
+      (cat imps (probe-hex-prelude)
+           "(def- make-rec () -> str\n"
+           "  (cat \"MEDIA_WASM_PARITY " tag " \" (psha " expr ") \"\\n\"))\n"
+           "(def main () -> i64 0)\n"
+           "(def get-ptr () -> i64 !ffi\n"
+           "  (let* ((rec (make-rec)) (n (len rec)) (p (ffi-alloc-buf n)))\n"
+           "    (ffi-write-bytes p n rec) p))\n"
+           "(def get-len () -> i64 " (str rec-len) ")\n"
+           "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+           "(export-c \"transcript_len\" get-len () -> i32)\n")))
+
+  ;; Strict fail-closed JS harness verifying WASI fd_write verbatim capture & wasm32-web memory slice AFTER execution
+  ;; against the probe-specific max-pages cap (argv[5], default 4096).
+  (def js-harness-src () -> str
+    (cat "const fs = require('fs');\n"
+         "const mode = process.argv[2], file = process.argv[3], want = process.argv[4];\n"
+         "const maxPages = process.argv[5] ? parseInt(process.argv[5], 10) : 4096;\n"
+         "const MAX_BYTES = maxPages * 65536;\n"
+         "const mod = new WebAssembly.Module(fs.readFileSync(file));\n"
+         "let got = '';\n"
+         "if (mode === 'wasm32-web') {\n"
+         "  const inst = new WebAssembly.Instance(mod, {});\n"
+         "  const rc = inst.exports.main();\n"
+         "  if (rc !== 0) { console.error('web main rc=' + rc); process.exit(1); }\n"
+         "  const ptr = inst.exports.transcript_ptr() | 0;\n"
+         "  const len = inst.exports.transcript_len() | 0;\n"
+         "  if (typeof inst.exports.alien_exit_code === 'function' && inst.exports.alien_exit_code() !== 0) {\n"
+         "    console.error('web alien_exit_code=' + inst.exports.alien_exit_code()); process.exit(1);\n"
+         "  }\n"
+         "  if (typeof inst.exports.alien_last_error === 'function' && inst.exports.alien_last_error() !== 0) {\n"
+         "    console.error('web alien_last_error=' + inst.exports.alien_last_error()); process.exit(1);\n"
+         "  }\n"
+         "  const mem = inst.exports.memory;\n"
+         "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('web mem cap exceeded: ' + (mem ? mem.buffer.byteLength : 0) + ' > ' + MAX_BYTES); process.exit(1); }\n"
+         "  if (ptr < 0 || len <= 0 || len > 256 || len > mem.buffer.byteLength - ptr) {\n"
+         "    console.error('web invalid slice ptr=' + ptr + ' len=' + len);\n"
+         "    process.exit(1);\n"
+         "  }\n"
+         "  got = new TextDecoder('utf-8', { fatal: true }).decode(mem.buffer.slice(ptr, ptr + len));\n"
+         "} else if (mode === 'wasm32-wasi') {\n"
+         "  let mem = null, code = 0, chunks = [];\n"
+         "  const imp = { wasi_snapshot_preview1: {\n"
+         "    fd_write(fd, iovs, iovs_len, nwritten) {\n"
+         "      const dv = new DataView(mem.buffer);\n"
+         "      let total = 0;\n"
+         "      for (let k = 0; k < iovs_len; k++) {\n"
+         "        const p = dv.getUint32(iovs + k * 8, true);\n"
+         "        const l = dv.getUint32(iovs + k * 8 + 4, true);\n"
+         "        if (fd === 1) chunks.push(new Uint8Array(mem.buffer.slice(p, p + l)));\n"
+         "        total += l;\n"
+         "      }\n"
+         "      dv.setUint32(nwritten, total, true);\n"
+         "      return 0;\n"
+         "    },\n"
+         "    fd_read() { return 0; },\n"
+         "    clock_time_get(a, b, p) { new DataView(mem.buffer).setBigUint64(p, 0n, true); return 0; },\n"
+         "    proc_exit(c) { code = c; throw { exit: c }; }\n"
+         "  }};\n"
+         "  const inst = new WebAssembly.Instance(mod, imp);\n"
+         "  mem = inst.exports.memory;\n"
+         "  try { inst.exports._start(); } catch (e) { if (!e || e.exit === undefined) throw e; }\n"
+         "  if (code !== 0) { console.error('wasi proc_exit=' + code); process.exit(1); }\n"
+         "  if (!mem || mem.buffer.byteLength > MAX_BYTES) { console.error('wasi mem cap exceeded'); process.exit(1); }\n"
+         "  let tot = 0; for (const c of chunks) tot += c.length;\n"
+         "  const all = new Uint8Array(tot); let off = 0;\n"
+         "  for (const c of chunks) { all.set(c, off); off += c.length; }\n"
+         "  got = new TextDecoder('utf-8', { fatal: true }).decode(all);\n"
+         "} else { console.error('bad mode'); process.exit(2); }\n"
+         "if (got !== want + '\\n') {\n"
+         "  console.error('transcript mismatch: want=' + JSON.stringify(want + '\\n') + ' got=' + JSON.stringify(got));\n"
+         "  process.exit(1);\n"
+         "}\n"
+         "console.log(got.trimEnd());\n"))
+
+  ;; Checks one engine binary ("node" or "bun") against its pinned exact version.
+  ;; Returns (status . bin-path) where status is "ok", "skip", or "fail".
+  (def check-engine ((name str) (want-ver str) (req-rt bool)) -> (pair str str) (!io !fs-ro !exec)
+    (let ((bin (sh/which name)))
+      (if (null bin)
+        (if req-rt
+          (progn (print (cat "[FAIL] wasm32 engine " name ": not found (--require-wasm-rt)")) (cons "fail" ""))
+          (progn (print (cat "[SKIP] wasm32 engine " name ": not found")) (cons "skip" "")))
+        (let* ((r (sh/exec-cmd (list bin "--version") ""))
+               (ver (s/trim (at r 1))))
+          (if (and (= (at r 0) 0) (version-exact? ver want-ver))
+            (cons "ok" bin)
+            (progn (print (cat "[FAIL] wasm32 engine " name ": version mismatch, want " want-ver ", got " ver))
+                   (cons "fail" "")))))))
+
+  ;; Builds and runs the native x86-64 -O2 reference for one probe, returning its single transcript line or "".
+  (def run-native-probe ((alien str) (tmp str) (tag str) (src-path str)) -> str (!fs !fs-ro !exec)
+    (let* ((bin (sh/path-join tmp (cat "nat_" tag)))
+           (_ (sh/rm-rf bin))
+           (b (sh/exec-cmd (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" src-path "--bin" bin) "")))
+      (if (not (= (at b 0) 0))
+        ""
+        (let ((r (sh/exec-cmd (list bin "--call" "main") "")))
+          (if (= (at r 0) 0)
+            (let* ((out (at r 1))
+                   (nl (bytes-find-byte out 0 10)))
+              (s/trim (if (fx< nl 0) out (sub out 0 nl))))
+            "")))))
+
+  ;; Compiles an Alien source file to a Wasm32 object with common flags plus caller-supplied extra flags.
+  (def build-wasm ((alien str) (target str) (src str) (out str) (extra (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list alien "--target" target "--lib-dir" "lib")
+                         (append extra (list "--file" src "--out-obj" out)))
+                 ""))
+
+  ;; Compiles a strict-typed Wasm32 module with explicit linear-memory page and capability limits.
+  (def build-wasm-strict ((alien str) (target str) (pages str) (caps str) (src str) (out str)
+                           (extra (list str))) -> (tuple i64 str str) !exec
+    (build-wasm alien target src out
+                (append (list "--wasm-max-pages" pages "--strict-types" "--caps" caps) extra)))
+
+  ;; Returns true iff at least one of the Node or Bun engine checks succeeded.
+  (def any-engine-ok? ((node-st (pair str str)) (bun-st (pair str str))) -> bool
+    (or (equal (car node-st) "ok") (equal (car bun-st) "ok")))
+
+  ;; Runs one JS command on a single verified engine; prints diagnostic and returns 1 on failure, else 0.
+  (def- run-on-engine ((eng (pair str str)) (args (list str)) (fail-label str) (both-out bool)) -> i64 (!io !exec)
+    (if (not (equal (car eng) "ok"))
+      0
+      (let ((r (sh/exec-cmd (cons (cdr eng) args) "")))
+        (if (= (at r 0) 0)
+          0
+          (let ((msg (if both-out (s/trim (cat (at r 2) (at r 1))) (s/trim (at r 2)))))
+            (progn (print (cat "[FAIL] " fail-label ": " msg)) 1))))))
+
+  ;; Runs the same JS command args on both Node and Bun (when ok), returning total failure count.
+  (def run-on-engines ((node-st (pair str str)) (bun-st (pair str str)) (args (list str))
+                        (fail-pre str) (fail-post str) (both-out bool)) -> i64 (!io !exec)
+    (+ (run-on-engine node-st args (cat fail-pre "node" fail-post) both-out)
+       (run-on-engine bun-st args (cat fail-pre "bun" fail-post) both-out)))
+
+  ;; Prints pass-msg and returns 0 when tot is 0, otherwise returns tot unchanged.
+  (def finish-check ((tot i64) (pass-msg str)) -> i64 !io
+    (if (= tot 0) (progn (print pass-msg) 0) tot))
+
+  ;; Returns the first trimmed 64-character hex digest line in xs, or "" if none is found.
+  (def find-hex64 ((xs (list str))) -> str
+    (cond
+      ((null xs) "")
+      ((= (len (s/trim (car xs))) 64) (s/trim (car xs)))
+      (t (find-hex64 (cdr xs)))))
+
+  ;; All 4 (target simd) cells.
+  (def- wasm-cells () -> (list (list str))
+    (list (list "wasm32-wasi" "simd") (list "wasm32-wasi" "nosimd")
+          (list "wasm32-web" "simd") (list "wasm32-web" "nosimd")))
+
+  ;; Builds and verifies one probe across all 4 cells on Node and Bun; returns failure count.
+  (def- run-probe-cells ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                         (tag str) (wasi-src str) (web-src str) (want str) (cells (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cells)
+      0
+      (let* ((cell (car cells))
+             (target (nth 0 cell))
+             (simd (equal (nth 1 cell) "simd"))
+             (src (if (equal target "wasm32-wasi") wasi-src web-src))
+             (caps (if (equal target "wasm32-wasi") "io" "ffi"))
+             (out (sh/path-join tmp (cat "p_" tag "_" target "_" (nth 1 cell) ".wasm")))
+             (_ (sh/rm-rf out))
+             (extra (cond (simd nil)
+                          ((equal tag "webp_w9_encode") (list "--wasm-no-simd" "--wasm-no-tail-call"))
+                          (t (list "--wasm-no-simd"))))
+             (b (build-wasm-strict alien target "4096" caps src out extra))
+             (f0 (if (and (= (at b 0) 0) (sh/file-p out))
+                   (run-on-engines node-st bun-st (list js target out want) "wasm32 " (cat " " target " " out) nil)
+                   (progn (print (cat "[FAIL] wasm32 build " tag " " target " " (nth 1 cell) ": " (s/trim (cat (at b 2) (at b 1))))) 1))))
+        (+ f0 (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (cdr cells))))))
+
+  ;; Runs all 39 promoted probes; returns total failure count.
+  (def run-all-probes ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
+                        (ps (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null ps)
+      0
+      (let* ((p (car ps))
+             (tag (nth 0 p))
+             (_ (step! (cat "media wasm32 probe " tag)))
+             (imps (nth 1 p))
+             (expr (nth 2 p))
+             (pinned (nth 3 p))
+             (wasi-src (sh/path-join tmp (cat "src_wasi_" tag ".aln")))
+             (web-src (sh/path-join tmp (cat "src_web_" tag ".aln")))
+             (_ (write-file wasi-src (wasi-probe-src tag imps expr)))
+             (_ (write-file web-src (web-probe-src tag imps expr)))
+             (nat (run-native-probe alien tmp tag wasi-src))
+             (want (cat "MEDIA_WASM_PARITY " tag " " pinned))
+             (f-nat (cond
+                      ((fx= (len nat) 0)
+                       (progn (print (cat "[FAIL] wasm32 native ref " tag ": failed")) 1))
+                      ((not (equal nat want))
+                       (progn (print (cat "[FAIL] wasm32 pinned digest " tag ": want=" want " got=" nat)) 1))
+                      (t 0)))
+             (f-cells (if (= f-nat 0)
+                        (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (wasm-cells))
+                        0))
+             (both-ok (and (equal (car node-st) "ok") (equal (car bun-st) "ok")))
+             (_ (cond
+                  ((> (+ f-nat f-cells) 0) nil)
+                  (both-ok (print (cat "[PASS] " want)))
+                  (t (print (cat "[SKIP] wasm32 runtime parity " tag ": one or more JS engines absent (build-only verified)"))))))
+        (+ (+ f-nat f-cells) (run-all-probes alien tmp js node-st bun-st (cdr ps))))))
+
+  ;; Checks an explicit engine binary path against its pinned version.
+  (def- check-engine-bin ((name str) (bin str) (want-ver str)) -> bool (!exec)
+    (let* ((r (sh/exec-cmd (list bin "--version") ""))
+           (ver (s/trim (at r 1))))
+      (and (= (at r 0) 0) (version-exact? ver want-ver))))
+
+  ;; Executes one negative transport self-test case (build wasm, run harness, verify exit 1 and stderr substring).
+  (def- run-neg-case ((alien str) (tmp str) (js str) (rt-bin str)
+                      (stem str) (target str) (caps str) (src-code str) (want str) (diag str)) -> bool (!fs !exec)
+    (let* ((src (sh/path-join tmp (cat stem ".aln")))
+           (wasm (sh/path-join tmp (cat stem ".wasm")))
+           (_ (write-file src src-code))
+           (b (build-wasm-strict alien target "4096" caps src wasm nil))
+           (r (sh/exec-cmd (list rt-bin js target wasm want) "")))
+      (and (= (at b 0) 0) (= (at r 0) 1) (s/contains (at r 2) diag))))
+
+  ;; Automated 4-case negative transport & version self-test (Addendum Section 9).
+  ;; Falls back from node to bun; prints [SKIP] (never [PASS]) if neither engine is present; checks exact diagnostics.
+  (def run-neg-selftest ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
+    (let* ((stub (sh/path-join tmp "fake_node_badver.sh"))
+           (_ (write-file stub "#!/bin/sh\necho v24.19.1\n"))
+           (_ (sh/exec-cmd (list "chmod" "+x" stub) ""))
+           ;; 1) Live wrong-patch engine stub rejection through check-engine-bin
+           (ok1 (and (not (check-engine-bin "node" stub (pinned-node-ver)))
+                     (not (version-exact? "1.3.12" (pinned-bun-ver)))))
+           (rt-bin (cond ((equal (car node-st) "ok") (cdr node-st))
+                         ((equal (car bun-st) "ok") (cdr bun-st))
+                         (t ""))))
+      (if (fx= (len rt-bin) 0)
+        (if ok1
+          (progn (print "[SKIP] wasm32 negative transport self-tests (cases 2-4): no node/bun runtime found") (list 0 1))
+          (progn (print "[FAIL] wasm32 negative self-test case 1 (wrong-patch version stub accepted)") (list 1 0)))
+        (let* ((mk-web (lambda ((ptr-def str))
+                         (cat "(def main () -> i64 0)\n" ptr-def
+                              "(def get-len () -> i64 27)\n"
+                              "(export-c \"transcript_ptr\" get-ptr () -> i32)\n"
+                              "(export-c \"transcript_len\" get-len () -> i32)\n")))
+               (ok2 (run-neg-case alien tmp js rt-bin "neg_wasi" "wasm32-wasi" "io"
+                                  "(def main () -> i64 !io (print \"MEDIA_WASM_PARITY bad 0000\") 0)\n"
+                                  "MEDIA_WASM_PARITY bad ffff" "transcript mismatch"))
+               (ok3 (run-neg-case alien tmp js rt-bin "neg_web1" "wasm32-web" "ffi"
+                                  (mk-web "(def get-ptr () -> i64 !ffi (let* ((s \"MEDIA_WASM_PARITY bad 0000\\n\") (p (ffi-alloc-buf (len s)))) (ffi-write-bytes p (len s) s) p))\n")
+                                  "MEDIA_WASM_PARITY bad ffff" "transcript mismatch"))
+               (ok4 (run-neg-case alien tmp js rt-bin "neg_web2" "wasm32-web" "none"
+                                  (mk-web "(def get-ptr () -> i64 -54)\n")
+                                  "MEDIA_WASM_PARITY bad 0000" "web invalid slice ptr=-54")))
+          (if (and ok1 ok2 ok3 ok4)
+            (progn (print "[PASS] wasm32 negative transport/version self-tests: cases=4") (list 0 0))
+            (progn (print (cat "[FAIL] wasm32 negative self-tests: ok1=" (str ok1) " ok2=" (str ok2)
+                               " ok3=" (str ok3) " ok4=" (str ok4))) (list 1 0))))))))
