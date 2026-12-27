@@ -1,9 +1,10 @@
 ;;; Match finder and block parser for RFC 8878 levels 10 to 19: lazy up to 15 and optimal from 16.
 ;;;
 ;;; Rows keep the 31 latest positions per six-byte hash behind SIMD tags and serve ordinary data at levels 13 to 15.
-;;; Binary trees find the longest match anywhere in the window. Levels 16 to 19 use them, levels 13 to 15 after a block
-;;; with long matches, and levels 10 to 12 for frames that compress.zstd_comp hands over because they consist of long
-;;; matches. From level 13 on, positions enter the trees unsorted, and the first search of their bucket sorts them.
+;;; Binary trees find the longest match anywhere in the window. Levels 16 to 19 use them, as do levels 13 to 15 after a
+;;; block with long matches or on highly repetitive frames, which a probe of the first block recognizes. Levels 10 to 12
+;;; serve frames that compress.zstd_comp hands over because they consist of long matches, with the deferred trees at
+;;; level 12 when the same probe fires. Deferred positions enter unsorted, and their bucket's first search sorts them.
 ;;;
 ;;; All state lives in the match-table region of the shared encoder context, addressed as 32-bit lanes, so a warm
 ;;; context parses frames without allocating. Table cells hold `index = position + bias`. Each frame starts above every
@@ -34,8 +35,8 @@
           ((eq name 'nmask) 49) ((eq name 'kmask) 50) ((eq name 'longb) 51) ((eq name 'np) 52)
           ((eq name 'onceb) 53) ((eq name 'tmask) 54) ((eq name 'near) 55) ((eq name 'tree) 56)
           ((eq name 'layout) 57) ((eq name 'tnext) 58) ((eq name 'rnext) 59) ((eq name 'ldepth) 60)
-          ((eq name 'cnext) 61) ((eq name 'pe) 62) ((eq name 'chunked) 63) ((eq name 'floor) 174720)
-          ((eq name 'pd) 174721)
+          ((eq name 'pe) 62) ((eq name 'chunked) 63) ((eq name 'floor) 174720)
+          ((eq name 'pd) 174721) ((eq name 'lout) 174722) ((eq name 'lend) 174723) ((eq name 'stack) 174724) ((eq name 'sleft) 174725) ((eq name 'prune) 174726) ((eq name 'gapst) 174727)
           (t (error "zstd_comp_opt: unknown slot"))))
 
   ;; First lane of each fixed region: prices, symbol counts, match scratch, DP nodes, sequences, then the tree.
@@ -291,8 +292,7 @@
         (hash-ahead! s (cell-set (cell-set ws hc h) (fx+ hc 1) (row-tag2 w)) (fx+ p 1) end (fxxor acc z)))))
 
   ;; Makes the cached hash of position p valid.
-  (def- hash-batch! ((s str) (ws !u8-vec) (p i64)) -> !u8-vec
-    (let* ((e0 (fx+ p 4)) (il (hget ws ilim)) (e (if (fx< e0 il) e0 il))) (hash-ahead! s (hset ws hnext e) p e 0)))
+  (defmacro hash-batch! (s ws p) `(let* ((hp ,p) (e0 (fx+ hp 4)) (il (hget ,ws ilim)) (e (if (fx< e0 il) e0 il))) (hash-ahead! ,s (hset ,ws hnext e) hp e 0)))
 
   ;; Records every `step`-th position of s[p..end).
   (def- row-fill! ((s str) (ws !u8-vec) (p i64) (end i64) (step i64)) -> !u8-vec
@@ -414,7 +414,7 @@
       (row-lazy! s (hset (hset w3 sqb (region seq)) floor (if (fx= key 8) 150994943 67108863)) pos (region seq))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Deferred binary trees and lazy parser (levels 13-15)
+  ;; Deferred binary trees, lazy parser and optimal searches (levels 12-19)
   ;; ---------------------------------------------------------------------------
 
   ;; Second lane of a tree node whose position is chained to its bucket but not yet sorted into the tree. A search
@@ -434,17 +434,17 @@
     (if (fx< (fx- end p) 64) (dt-chain! s ws p end 1) (dt-chain! s (dt-chain! s ws p (fx- end 16) 2) (fx- end 16) end 1)))
 
   ;; Follows the pending chain from m, at most `left` nodes, and links it backwards through the second lanes, so
-  ;; sorting can start at the oldest. Returns with that node (or 0) in slot 'dend and the unused part of `left` in slot
-  ;; 'flen. A longer chain is cut off.
+  ;; sorting can start at the oldest. Returns with that node (or 0) in slot 'stack and the unused part of `left` in slot
+  ;; 'sleft, which the dynamic program does not use. A longer chain is cut off.
   (def- dt-stack! ((ws !u8-vec) (m i64) (prev i64) (left i64)) -> !u8-vec
     (if (fx< m (hget ws lo))
-      (hset (hset ws dend prev) flen left)
+      (hset (hset ws stack prev) sleft left)
       (let ((nd (fx+ (hget ws tree) (fxshl (fxand m (hget ws tmask)) 1))))
         (cond
           ((not (fx= (cell ws (fx+ nd 1)) (unsorted)))
-           (hset (hset ws dend prev) flen left))
+           (hset (hset ws stack prev) sleft left))
           ((fx<= left 1)
-           (hset (hset (cell-set (cell-set ws nd 0) (fx+ nd 1) 0) dend prev) flen left))
+           (hset (hset (cell-set (cell-set ws nd 0) (fx+ nd 1) 0) stack prev) sleft left))
           (t
            (let ((nx (cell ws nd))) (dt-stack! (cell-set ws (fx+ nd 1) prev) nx m (fx- left 1))))))))
 
@@ -506,23 +506,25 @@
                ((fx< m (hget w0 lo)) 0)
                ((fx= (cell w0 (fx+ (dt-node w0 m) 1)) (unsorted)) 1)
                (t 0)))
-           ((w1 !u8-vec) (if (fx= pend 0) (hset w0 dend 0) (dt-stack! w0 m 0 depth)))
-           (old (hget w1 dend))
-           (left (hget w1 flen))
+           ((w1 !u8-vec) (if (fx= pend 0) (hset w0 stack 0) (dt-stack! w0 m 0 depth)))
+           (old (hget w1 stack))
+           (left (hget w1 sleft))
            ((w2 !u8-vec) (if (fx= old 0) w1 (let* ((on (dt-node w1 old)) (o1 (cell w1 on)) (o2 (cell w1 (fx+ on 1)))) (dt-sort! s w1 old o1 o2 left left on (fx+ on 1) 0 0))))
            (tmask (hget w2 tmask))
            (nd (fx+ (hget w2 tree) (fxshl (fxand idx tmask) 1)))
            (cap (hget w2 cap))
            (room (fx- (fx- (hget w2 fend) p) 8))
            (lo (hget w2 lo)))
-      (bt-walk! s (hset (cell-set w2 h idx) tnext (fx+ p 1)) p m nd (fx+ nd 1) 0 0 depth best out lo (if (fx< cap room) cap room) bias tmask)))
+      (bt-walk! s (hset (cell-set w2 h idx) tnext (if (fx> n0 (fx+ p 1)) n0 (fx+ p 1))) p m nd (fx+ nd 1) 0 0 depth best out lo (if (fx< cap room) cap room) bias tmask)))
 
-  ;; Best match at p, repeats included, with its saving in 'blen, 'bov and 'bgain.
+  ;; Best match at p, repeats included, with its saving in 'blen, 'bov and 'bgain. The tree lists only matches that
+  ;; could beat a repeat or the pending match, which leaves `pick-best!` little to scan without changing its choice.
   (def- dt-best! ((s str) (ws !u8-vec) (p i64) (anchor i64) (bend i64) (depth i64) (pend i64)) -> !u8-vec
     (let* ((lc (hget ws lc)) (maxl (fx- bend p)) (a (if (fx= p anchor) (hget ws r2) (hget ws r1))) (b (if (fx= p anchor) (hget ws r3) (hget ws r2)))
            (la (if (same4? s ws p a) (mlen s p (fx- p a) 4 maxl) 0)) (lb (if (same4? s ws p b) (mlen s p (fx- p b) 4 maxl) 0))
-           (up (fx> lb la)) (len (if up lb la)) (d (if up b a)) (g (fx- (fx* len lc) 112))
-           ((w1 !u8-vec) (if (or (fx>= pend (hget ws nice)) (fx>= len (hget ws nice))) (hset ws out (region scratch)) (dt-find! s ws p depth (region scratch) 3))) (end (hget w1 out)))
+           (up (fx> lb la)) (len (if up lb la)) (d (if up b a)) (g (fx- (fx* len lc) 112)) (want (if (fx> len pend) len pend))
+           (b0 (cond ((fx<= want 11) 3) ((fx> (fx- want 8) (fx- (hget ws cap) 8)) (fx- (hget ws cap) 8)) (t (fx- want 8))))
+           ((w1 !u8-vec) (if (or (fx>= pend (hget ws nice)) (fx>= len (hget ws nice))) (hset ws out (region scratch)) (dt-find! s ws p depth (region scratch) b0))) (end (hget w1 out)))
       (if (and (fx> end (region scratch)) (fx>= (cell w1 (fx- end 2)) (hget w1 cap)))
         (let ((l2 (mlen s p (fx- p (cell w1 (fx- end 1))) (hget w1 cap) maxl)))
           (pick-best! (cell-set w1 (fx- end 2) l2) (region scratch) end lc maxl (if (fx> g 0) len 0) d (if (fx> g 0) g 0)))
@@ -534,7 +536,7 @@
       ((and (fx> len 0) (or (fx= tries 0) (fx>= p (hget ws ilim))))
        (let* ((st (back-up s cp d anchor (hget ws fstart))) (end (fx+ cp len)) (n0 (hget ws tnext)) (n1 (fx- (fx- end d) 8))
               ((w1 !u8-vec) (put-seq! ws sq (fx- st anchor) d (fx- end st))))
-         (dt-lazy! s (cond ((fx> (hget w1 sparse) 0) (hset w1 tnext (fx- end 1))) ((fx> n1 n0) (hset w1 tnext n1)) (t w1)) end end bend (fx+ sq 3) 0 0 0 0 0)))
+         (dt-lazy! s (cond ((fx> (hget w1 sparse) 0) (hset w1 tnext (if (fx> n0 (fx- end 1)) n0 (fx- end 1)))) ((fx> n1 n0) (hset w1 tnext n1)) (t w1)) end end bend (fx+ sq 3) 0 0 0 0 0)))
       ((fx>= p (hget ws ilim)) (lazy-end! ws anchor bend sq 0))
       (t (let* ((depth (hget ws ldepth)) (lazy (hget ws lazy)) ((w1 !u8-vec) (dt-best! s ws p anchor bend depth len))
                 (l1 (hget w1 blen)) (d1 (hget w1 bov)) (g1 (hget w1 bgain)))
@@ -552,11 +554,16 @@
            (nm (fx- (fxshl 1 (fxand (fxshr (hget ws layout) 8) 255)) 1)))
       (hset (hset (hset (hset (hset (hset ws hnext 0) bend bend) nmask nm) lo (if (fx> wlo flo) wlo flo)) tmask tm) ilim ilim)))
 
-  ;; Lazy parse of one block over the deferred trees. A sparse parse leaves the inside of matches out of the trees and
-  ;; walks them only a few nodes deep.
+  ;; Lazy parse of one block over the deferred trees, first chaining any history another parser left unindexed, since
+  ;; a tree that starts empty finds short matches and pays for far more searches. A sparse parse leaves match insides
+  ;; out, walks little and stops searching sooner; level 12 walks deeper, because its trees start empty at the handover.
   (def- dt-block! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64) (sparse bool)) -> !u8-vec
-    (let ((depth (if sparse 12 (hget ws depth))))
-      (dt-lazy! s (hset (hset (hset (dt-ready! ws bend (scan-end pos bend ilim)) sqb (region seq)) sparse (if sparse 1 0)) ldepth depth) pos pos bend (region seq) 0 0 0 0 0)))
+    (let* ((d0 (hget ws depth)) (lv (hget ws level)) (depth (if sparse (if (fx= lv 12) 24 12) d0))
+           (nc (cond ((not sparse) 124) ((fx<= lv 14) 56) (t 64)))
+           ((w1 !u8-vec) (dt-ready! ws bend (scan-end pos bend ilim)))
+           (n00 (hget w1 tnext)) (n0 (let ((wstart (fx- (hget w1 lo) (hget w1 bias)))) (if (fx> wstart n00) wstart n00))) (last (fx- (hget w1 fend) 8)) (upto (if (fx< pos last) pos last))
+           ((w2 !u8-vec) (hset (if (fx< n0 upto) (dt-cover! s w1 n0 upto) w1) tnext (if (fx> n00 pos) n00 pos))))
+      (dt-lazy! s (hset (hset (hset (hset (hset w2 sqb (region seq)) sparse (if sparse 1 0)) ldepth depth) nice nc) cap (cond ((not sparse) 256) ((fx= lv 12) 64) (t 128))) pos pos bend (region seq) 0 0 0 0 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Eager binary trees and lazy parser (levels 10-12, for data with long matches)
@@ -644,26 +651,53 @@
     (let ((miss (hget ws miss)))
       (lazy-scan! s (hset (dt-ready! ws bend ilim) sqb (region seq)) pos pos bend ilim (region seq) miss pos 0 0 0 0)))
 
+  ;; Level 12 block. The frame keeps the first choice in slot 'chunked, because the two trees do not share an index:
+  ;; highly repetitive data needs the deferred trees to find its templates, and the rest keeps the cheap eager ones.
+  (def- l12-block! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64)) -> !u8-vec
+    (let ((mode (hget ws chunked)))
+      (cond ((fx= mode 1) (dt-block! s ws pos bend ilim t))
+            ((or (fx= mode 2) (fx< (fx- bend pos) 32768)) (tree-block! s (hset ws chunked 2) pos bend ilim))
+            (t (let (((w1 !u8-vec) (repetitive! s ws pos)))
+                 (if (fx= (hget w1 touch) 1) (dt-block! s (hset w1 chunked 1) pos bend ilim t)
+                   (tree-block! s (hset w1 chunked 2) pos bend ilim)))))))
+
   ;; Lazy parse of one block.
   (def- lazy-block! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64)) -> !u8-vec
-    (if (fx<= (hget ws level) 12) (tree-block! s ws pos bend ilim) (deep-block! s ws pos bend ilim)))
+    (cond ((fx<= (hget ws level) 11) (tree-block! s ws pos bend ilim)) ((fx= (hget ws level) 12) (l12-block! s ws pos bend ilim)) (t (deep-block! s ws pos bend ilim))))
 
-  ;; The same from level 13 on: rows, or deferred trees after a block with many long matches. The two do not share what
-  ;; they have indexed, so noise and a few huge matches leave the choice at the rows.
+  ;; Lane of the first-block probe table for position p. The table borrows the idle DP node region.
+  (defmacro probe-at (s p) `(fx+ (region node) (fxand (fx-of (u64-shr (mix6 (bytes-u64-at ,s ,p)) 48)) 8191)))
+
+  ;; Records every fourth position of a match the probe took.
+  (def- probe-fill! ((s str) (ws !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (if (fx>= p end) ws (probe-fill! s (cell-set ws (probe-at s p) (fx+ p 1)) (fx+ p 4) end)))
+
+  ;; Greedy latest-match probe of s[p..end), leaving the matched byte count in slot 'touch. Ordinary data covers most of
+  ;; a sample this way only when its matches are long and nearly everywhere, which is where the trees beat the rows.
+  (def- probe! ((s str) (ws !u8-vec) (p i64) (end i64) (matched i64)) -> !u8-vec
+    (if (fx>= p (fx- end 8)) (hset ws touch matched)
+      (let* ((h (probe-at s p)) (idx (cell ws h)) ((w1 !u8-vec) (cell-set ws h (fx+ p 1))) (q (fx- idx 1))
+             (l (if (and (fx> idx 0) (fx< q p) (fx= (bytes-u32-at s p) (bytes-u32-at s q))) (mlen s p q 4 (fx- end p)) 0)))
+        (if (fx>= l 6)
+          (let* ((e0 (fx+ p l)) (fe (if (fx< e0 (fx- end 8)) e0 (fx- end 8))))
+            (probe! s (probe-fill! s w1 (fx+ p 4) fe) e0 end (fx+ matched l)))
+          (probe! s w1 (fx+ p 1) end matched)))))
+
+  ;; Probes the first 16 KiB at pos, leaving the verdict in slot 'touch.
+  (def- repetitive! ((s str) (ws !u8-vec) (pos i64)) -> !u8-vec
+    (let (((w1 !u8-vec) (probe! s (u8-vec-fill ws (lane-at (region node)) 32768 0) pos (fx+ pos 16384) 0)))
+      (hset w1 touch (if (fx>= (hget w1 touch) 14746) 1 0))))
+
+  ;; The same from level 13 on: rows, or deferred trees after a block with many long matches. A first block whose probe
+  ;; covers nine tenths of its sample goes straight to the trees, with a sequence count that keeps gap positions out of
+  ;; them, while noise and a few huge matches leave the choice at the rows.
   (def- deep-block! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64)) -> !u8-vec
-    (let ((few (long-seqs? ws 28)) (many (not (long-seqs? ws 56))))
-      (if (and few (fx>= (hget ws nseq) 512)) (dt-block! s ws pos bend ilim many)
-        (row-block! s (hset ws gap 1) pos bend ilim few))))
-
-  ;; Clears count lanes [i, end).
-  (def- zero-lanes! ((ws !u8-vec) (i i64) (end i64)) -> !u8-vec
-    (if (fx>= i end) ws (zero-lanes! (cell-set ws i 0) (fx+ i 1) end)))
-
-  ;; Counts every 31st byte of s[p..end) into the scratch histogram. The odd stride visits every record column.
-  (def- sample-hist! ((s str) (ws !u8-vec) (p i64) (end i64)) -> !u8-vec
-    (if (fx>= p end) ws
-      (let* ((k (fx+ (region scratch) (byte s p))) (n (fx+ (cell ws k) 1)))
-        (sample-hist! s (cell-set ws k n) (fx+ p 31) end))))
+    (let* ((few (long-seqs? ws 28)) (many (not (long-seqs? ws 56))) (gap (if (fx= (hget ws level) 15) 1 2)))
+      (cond ((and few (fx>= (hget ws nseq) 512)) (dt-block! s ws pos bend ilim many))
+            ((and (fx= pos (hget ws fstart)) (fx>= (fx- bend pos) 65536))
+             (let (((w1 !u8-vec) (repetitive! s ws pos)))
+               (if (fx= (hget w1 touch) 1) (dt-block! s (hset w1 nseq 3000) pos bend ilim t) (row-block! s (hset w1 gap gap) pos bend ilim few))))
+            (t (row-block! s (hset ws gap gap) pos bend ilim few)))))
 
   ;; Sum of n * log2(n) over the scratch histogram, in 1/256 bits.
   (def- hist-nlogn ((ws &u8-vec) (i i64) (acc i64)) -> i64
@@ -674,7 +708,7 @@
   ;; Sets 'lc to the sampled order-0 entropy of s[p..end) in 1/16 bits per byte, at least one bit. Below 3.25 bits a
   ;; short far match costs more than its literals, so the tree is then keyed by seven bytes instead of `key`.
   (def- estimate-lc! ((s str) (ws !u8-vec) (p i64) (end i64)) -> !u8-vec
-    (let* (((w1 !u8-vec) (sample-hist! s (zero-lanes! ws (region scratch) (fx+ (region scratch) 256)) p end))
+    (let* (((w1 !u8-vec) (count-bytes! s (wipe! ws (region scratch) (fx+ (region scratch) 256)) p end (region scratch) 31))
            (n (fx+ (fx/ (fx- (fx- end p) 1) 31) 1))
            (h (fx/ (fx- (fx* n (log2-q8 n)) (hist-nlogn w1 0 0)) (fxshl n 4))))
       (hset (hset w1 lc (if (fx< h 16) 16 h)) key (if (and (fx< h 52) (fx> n 1024)) 8 24))))
@@ -698,49 +732,45 @@
                                     42 42 42 42 42 42 42 42) (fx- (if (fx< m 48) m (fx+ 36 (fxshr m 2))) 32)))
             (t (fx+ 36 (hb m))))))
 
-  ;; Extra bits carried by a literal-length code.
-  (def- ll-extra ((c i64)) -> i64
-    (cond ((fx< c 16) 0) ((fx< c 25) (vec-ref #(1 1 1 1 2 2 3 3 4) (fx- c 16))) (t (fx- c 19))))
+  ;; Extra bits carried by a length code whose extra bits start at code `a` and grow from there.
+  (def- len-extra ((c i64) (a i64)) -> i64
+    (cond ((fx< c a) 0) ((fx< (fx- c a) (if (fx= a 16) 9 11)) (vec-ref #(1 1 1 1 2 2 3 3 4 4 5) (fx- c a))) (t (fx- c (if (fx= a 16) 19 36)))))
 
-  ;; Extra bits carried by a match-length code.
-  (def- ml-extra ((c i64)) -> i64
-    (cond ((fx< c 32) 0) ((fx< c 43) (vec-ref #(1 1 1 1 2 2 3 3 4 4 5) (fx- c 32))) (t (fx- c 36))))
-
-  ;; Adds the literals s[p..end) to the literal histogram.
-  (def- count-lits! ((s str) (ws !u8-vec) (p i64) (end i64)) -> !u8-vec
+  ;; Adds s[p..end) to the histogram at lane base, every step bytes.
+  (def- count-bytes! ((s str) (ws !u8-vec) (p i64) (end i64) (base i64) (step i64)) -> !u8-vec
     (if (fx>= p end) ws
-      (let* ((k (fx+ (region nlit) (byte s p))) (n (fx+ (cell ws k) 1)))
-        (count-lits! s (cell-set ws k n) (fx+ p 1) end))))
+      (let* ((k (fx+ base (byte s p))) (n (fx+ (cell ws k) 1)))
+        (count-bytes! s (cell-set ws k n) (fx+ p step) end base step))))
 
   ;; Adds one to a count lane.
   (defmacro bump (ws k) `(let* ((bk ,k) (bn (fx+ (cell ,ws bk) 1))) (cell-set ,ws bk bn)))
 
   ;; Counts the literals and codes of sequence lanes [sq, end) starting at source position p.
   (def- count-seqs! ((s str) (ws !u8-vec) (sq i64) (end i64) (p i64) (bend i64)) -> !u8-vec
-    (if (fx>= sq end) (count-lits! s ws p bend)
+    (if (fx>= sq end) (count-bytes! s ws p bend (region nlit) 1)
       (let* ((ll (cell ws sq)) (ov (cell ws (fx+ sq 1))) (ml (cell ws (fx+ sq 2)))
-             ((w1 !u8-vec) (count-lits! s ws p (fx+ p ll)))
+             ((w1 !u8-vec) (count-bytes! s ws p (fx+ p ll) (region nlit) 1))
              ((w2 !u8-vec) (bump w1 (fx+ (region nll) (ll-code ll))))
              ((w3 !u8-vec) (bump w2 (fx+ (region nof) (hb ov))))
              ((w4 !u8-vec) (bump w3 (fx+ (region nml) (ml-code ml)))))
         (count-seqs! s w4 (fx+ sq 3) end (fx+ p (fx+ ll ml)) bend))))
 
   ;; Sum of lanes [i, end).
-  (def- sum-lanes ((ws &u8-vec) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc (sum-lanes ws (fx+ i 1) end (fx+ acc (cell ws i)))))
+  (defmacro sum-lanes (ws i end acc) `(sum-step ,ws ,i ,end ,acc 1))
+  ;; As above, every step lanes.
+  (def- sum-step ((ws &u8-vec) (i i64) (end i64) (acc i64) (step i64)) -> i64
+    (if (fx>= i end) acc (sum-step ws (fx+ i step) end (fx+ acc (cell ws i)) step)))
 
-  ;; Prices literals from their histogram in 1/256 bits; no Huffman code is shorter than one bit.
-  (def- price-lits! ((ws !u8-vec) (i i64) (total i64)) -> !u8-vec
-    (if (fx= i 256) ws
-      (let* ((c (fx- total (log2-q8 (fx+ (cell ws (fx+ (region nlit) i)) 1)))))
-        (price-lits! (cell-set ws (fx+ (region litp) i) (if (fx< c 256) 256 c)) (fx+ i 1) total))))
+  ;; Smallest of n lanes.
+  (def- min-lanes ((ws &u8-vec) (i i64) (n i64) (best i64)) -> i64
+    (if (fx<= n 0) best (let ((v (cell ws i))) (min-lanes ws (fx+ i 1) (fx- n 1) (if (fx< v best) v best)))))
 
   ;; Prices the codes counted at lanes src[0..n) into dst[0..n): entropy plus the extra bits of `kind`
   ;; (0 literal length, 1 offset, 2 match length).
   (def- price-codes! ((ws !u8-vec) (src i64) (dst i64) (i i64) (n i64) (total i64) (kind i64)) -> !u8-vec
     (if (fx= i n) ws
-      (let* ((x (cond ((fx= kind 0) (ll-extra i)) ((fx= kind 1) i) (t (ml-extra i))))
-             (c (fx+ (fxshl x 8) (fx- total (log2-q8 (fx+ (cell ws (fx+ src i)) 1))))))
+      (let* ((x (cond ((fx= kind 0) (len-extra i 16)) ((fx= kind 1) i) ((fx= kind 2) (len-extra i 32)) (t 0)))
+             (c0 (fx+ (fxshl x 8) (fx- total (log2-q8 (fx+ (cell ws (fx+ src i)) 1))))) (c (if (and (fx= kind 3) (fx< c0 256)) 256 c0)))
         (price-codes! (cell-set ws (fx+ dst i) c) src dst (fx+ i 1) n total kind))))
 
   ;; Expands code prices to one price per literal length 0..255 and per match length 3..511.
@@ -751,18 +781,13 @@
              ((w1 !u8-vec) (cell-set ws (fx+ (region llp) (fxand i 255)) a)))
         (price-lengths! (cell-set w1 (fx+ (region mlp) i) b) (fx+ i 1)))))
 
-  ;; Smallest of n lanes.
-  (def- min-lanes ((ws &u8-vec) (i i64) (n i64) (best i64)) -> i64
-    (if (fx<= n 0) best
-      (let ((v (cell ws i))) (min-lanes ws (fx+ i 1) (fx- n 1) (if (fx< v best) v best)))))
-
   ;; Rebuilds every price table from the current counts.
   (def- build-prices! ((ws !u8-vec)) -> !u8-vec
     (let* ((tl (log2-q8 (fx+ 256 (sum-lanes ws (region nlit) (fx+ (region nlit) 256) 0))))
            (ta (log2-q8 (fx+ 36 (sum-lanes ws (region nll) (fx+ (region nll) 36) 0))))
            (tb (log2-q8 (fx+ 32 (sum-lanes ws (region nof) (fx+ (region nof) 32) 0))))
            (tc (log2-q8 (fx+ 53 (sum-lanes ws (region nml) (fx+ (region nml) 53) 0))))
-           ((w1 !u8-vec) (price-lits! ws 0 tl))
+           ((w1 !u8-vec) (price-codes! ws (region nlit) (region litp) 0 256 tl 3))
            ((w2 !u8-vec) (price-codes! w1 (region nll) (region llc) 0 36 ta 0))
            ((w3 !u8-vec) (price-codes! w2 (region nof) (region ofp) 0 32 tb 1))
            ((w4 !u8-vec) (price-codes! w3 (region nml) (region mlc) 0 53 tc 2)))
@@ -791,41 +816,8 @@
   ;; Optimal parser: match collection
   ;; ---------------------------------------------------------------------------
 
-  ;; Writes v to lanes [i, end).
-  (def- fill-lanes! ((ws !u8-vec) (i i64) (end i64) (v i64)) -> !u8-vec
-    (if (fx>= i end) ws (fill-lanes! (cell-set ws i v) (fx+ i 1) end v)))
-
   ;; Copies n lanes from src to dst.
-  (def- copy-lanes! ((ws !u8-vec) (src i64) (dst i64) (n i64)) -> !u8-vec
-    (if (fx<= n 0) ws
-      (let ((v (cell ws src)))
-        (copy-lanes! (cell-set ws dst v) (fx+ src 1) (fx+ dst 1) (fx- n 1)))))
-
-  ;; Loads the bucket, the root node and the root's text for positions [p, end) of the trees. The loads do not depend on
-  ;; each other, so a batch waits for memory about once.
-  (def- tree-touch ((s str) (ws &u8-vec) (p i64) (end i64) (acc i64)) -> i64
-    (if (fx>= p end) acc
-      (let* ((m (cell ws (bucket-of ws (bytes-u64-at s p)))))
-        (if (fx< m (hget ws lo)) (tree-touch s ws (fx+ p 1) end acc)
-          (tree-touch s ws (fx+ p 1) end (fxxor acc (fxxor (cell ws (dt-node ws m)) (byte s (fx- m (hget ws bias))))))))))
-
-  ;; Lists the latest four-byte match of p, unless short matches cannot pay in this block, then the longer ones in the
-  ;; trees.
-  (def- near-tree! ((s str) (ws !u8-vec) (p i64) (depth i64) (out i64) (cap0 i64)) -> !u8-vec
-    (let* ((na (near-at ws (bytes-u64-at s p)))
-           (idx (u8-vec-u32-at ws na))
-           (room (fx- (hget ws bend) p))
-           (cap (if (fx< cap0 room) cap0 room))
-           (q (if (fx< idx (hget ws lo)) p (fx- idx (hget ws bias))))
-           (ix (fx+ p (hget ws bias)))
-           (l
-             (if (and (fx= (bytes-u32-at s q) (bytes-u32-at s p))
-                   (fx< q p)
-                   (fx= (hget ws key) 24))
-               (mlen s p q 4 cap)
-               3))
-           ((w1 !u8-vec) (u8-vec-set-u32 ws na ix)))
-      (dt-find! s (if (fx> l 3) (cell-set (cell-set w1 out l) (fx+ out 1) (fx- p q)) w1) p depth (if (fx> l 3) (fx+ out 2) out) l)))
+  (def- copy-lanes! ((ws !u8-vec) (src i64) (dst i64) (n i64)) -> !u8-vec (u8-vec-copy ws (lane-at dst) ws (lane-at src) (fxshl n 2)))
 
   ;; True when the last parsed block averaged more than n bytes per sequence. Long matches need the trees, which find
   ;; the longest one anywhere in the window. The rows are faster and lose little on everything else.
@@ -834,57 +826,10 @@
   ;; Lane of the list head of position p: one word that holds the start and the end of its list.
   (defmacro head-of (mh p) `(fx+ ,mh (fxshl ,p 1)))
 
-  ;; Gives the skipped positions [k, kend) the matches of the last searched one, whose list is [i0, i1), cut by the
-  ;; distance `by` between them. Slot 'out receives the end of the lists.
-  (def- shift-lists! ((ws !u8-vec) (mh i64) (i0 i64) (i1 i64) (k i64) (kend i64) (by i64) (o i64)) -> !u8-vec
-    (if (fx>= k kend) (hset ws out o)
-      (let* (((w1 !u8-vec) (shift-list! ws i0 i1 by o)) (o1 (hget w1 out)))
-        (shift-lists! (pair-set w1 (head-of mh k) (fxor o (fxshl o1 32))) mh i0 i1 (fx+ k 1) kend (fx+ by 1) o1))))
-
-  ;; Copies the pairs of [i, i1) that keep four bytes after losing `by` to lane o. Slot 'out receives their end.
-  (def- shift-list! ((ws !u8-vec) (i i64) (i1 i64) (by i64) (o i64)) -> !u8-vec
-    (if (fx>= i i1) (hset ws out o)
-      (let ((l (fx- (cell ws i) by)) (d (cell ws (fx+ i 1))))
-        (if (fx< l 4) (shift-list! ws (fx+ i 2) i1 by o) (shift-list! (cell-set (cell-set ws o l) (fx+ o 1) d) (fx+ i 2) i1 by (fx+ o 2))))))
-
   ;; Ends the list at lane i and beyond with its first match of `most` bytes or more, shortened to `most`. Slot 'out
   ;; receives its end. Lengths must rise along a list, and later matches of a cut one would only add distance.
   (def- cut-list! ((ws !u8-vec) (i i64) (most i64)) -> !u8-vec
     (if (fx< (cell ws i) most) (cut-list! ws (fx+ i 2) most) (hset (cell-set ws i most) out (fx+ i 2))))
-
-  ;; Lists the tree matches of the positions in s[p..stop) from lane `out` and records the first position after them in
-  ;; slot 'cnext. Slot 'pe holds the end of the previous longest match: a long match that does not pass it brings
-  ;; nothing new, so the search strides on and skipped positions inherit shortened matches. Slot 'pd holds its distance:
-  ;; a match at the same distance ends there too and is not measured again. Every position in s[p..stop) has two lanes
-  ;; of the list area reserved, so `out` + 2 * (stop - p) never passes `oend`: `depth` shrinks to what the rest of the area
-  ;; holds, down to 0 (the four-byte match alone), and skipped positions stay empty when their lists would not fit.
-  (def- collect! ((s str) (ws !u8-vec) (p i64) (stop i64) (mh i64) (out i64) (oend i64) (depth i64) (miss i64)) -> !u8-vec
-    (cond
-      ((fx>= p stop) (hset (hset ws cnext p) miss miss))
-      ((fx>= p (hget ws hnext))
-       (let* ((e0 (fx+ p 8)) (e (if (fx< e0 stop) e0 stop)) (z (tree-touch s ws p e 0))) (collect! s (hset (hset ws touch z) hnext e) p stop mh out oend depth miss)))
-      (t
-      (let* ((room (fxshr (fx- (fx- oend out) (fxshl (fx- stop p) 1)) 1)) (cap (hget ws cap)) (maxl (fx- (hget ws bend) p)) (pe (hget ws pe)) (nice (hget ws nice))
-             ((w0 !u8-vec) (near-tree! s ws p (cond ((fx< room 1) 0) ((fx< room 2) 1) ((fx< room depth) (fx- room 1)) (t depth)) out cap))
-             (o0 (hget w0 out)) ((w1 !u8-vec) (if (and (fx> o0 out) (fx> (cell w0 (fx- o0 2)) maxl)) (cut-list! w0 out maxl) w0))
-             (o1 (hget w1 out)))
-        (if (fx= o1 out)
-          (let* ((m1 (if (fx< miss 8192) (fx+ miss 1) miss)) (e0 (fx+ (fx+ p 1) (fxshr miss 9))) (e (if (fx< e0 stop) e0 stop)))
-            (collect! s (hset (fill-lanes! w1 (head-of mh p) (head-of mh e) 0) pe p) e stop mh out oend depth m1))
-          (let* ((l0 (cell w1 (fx- o1 2))) (d (cell w1 (fx- o1 1))) (l1 (cond ((fx>= l0 maxl) maxl) ((fx< l0 cap) l0) ((and (fx= d (hget w1 pd)) (fx< p pe)) (fx- pe p)) (t (mlen s p (fx- p d) cap maxl))))
-                 (e0 (fx+ p (cond ((fx>= l1 nice) 8) ((and (fx>= l1 24) (fx<= (fx+ p l1) pe)) 2) (t 1)))) (e (if (fx< e0 stop) e0 stop))
-                 ((w2 !u8-vec) (pair-set (hset (hset (hset (cell-set w1 (fx- o1 2) l1) pd d) pe (fx+ p l1)) out o1) (head-of mh p) (fxor out (fxshl o1 32))))
-                 ((w3 !u8-vec) (cond ((fx= e (fx+ p 1)) w2) ((or (long-seqs? w2 28) (fx> (fx+ o1 (fx* (fx- (fx- e p) 1) (fx- o1 out))) (fx- oend (fxshl (fx- stop e) 1)))) (fill-lanes! w2 (head-of mh (fx+ p 1)) (head-of mh e) 0)) (t (shift-lists! w2 mh out o1 (fx+ p 1) e 1 o1)))) (o2 (hget w3 out)))
-            (collect! s w3 e stop mh o2 oend depth 0)))))))
-
-  ;; Makes sure that the matches of the next DP window at a are listed. Lists are made 4096 positions at a time in two
-  ;; alternating halves of the list area, which keeps them in the cache until they are used.
-  (def- list-ahead! ((s str) (ws !u8-vec) (a i64) (pos i64) (ilim i64) (mh i64)) -> !u8-vec
-    (let* ((p (hget ws cnext)) (need0 (fx+ a 4096)) (need (if (fx< need0 ilim) need0 ilim)))
-      (if (fx>= p need) ws
-        (let* ((c (fxshr (fx- p pos) 12)) (stop0 (fx+ pos (fxshl (fx+ c 1) 12))) (stop (if (fx< stop0 ilim) stop0 ilim))
-               (out (fx+ (hget ws mlist) (fx* (fxand c 1) 786432))) (depth (hget ws ldepth)) (miss (hget ws miss)))
-          (list-ahead! s (collect! s ws p stop mh out (fx+ out 786432) depth miss) a pos ilim mh)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Optimal parser: forward dynamic program
@@ -981,7 +926,7 @@
     (let* ((nb (node-at cur)) (price (cell ws nb)) (ll (cell ws (fx+ nb 1))) (last (hget ws dlast)))
       (cond
         ((and (fx= cur last) (fx> cur 0)) (hset (settle-node ws nb cur ll) dend cur))
-        ((and (fx> cur 0) (fx>= price (fx+ (cell ws (node-at last)) 512))) (dp-visit! s (settle-node ws nb cur ll) a (fx+ cur 1) bend ilim mh))
+        ((and (fx> cur 0) (fx>= price (fx+ (cell ws (node-at last)) 128))) (dp-visit! s (settle-node ws nb cur ll) a (fx+ cur 1) bend ilim mh))
         ((fx>= (fx+ a cur) ilim)
          (if (fx= cur 0) (hset ws dend 0)
            (dp-visit! s (offer-lit! (settle-node ws nb cur ll) nb (byte s (fx+ a cur)) price ll) a (fx+ cur 1) bend ilim mh)))
@@ -990,7 +935,7 @@
                                 (r1 (cell w2 (fx+ nb 4))) (r2 (cell w2 (fx+ nb 5))) (r3 (cell w2 (fx+ nb 6)))
                 (base (fx+ price (if (fx= ll 0) (cell w2 (region llp)) (hget w2 llmin))))
                 (da (if (fx= ll 0) r2 r1)) (db (if (fx= ll 0) r3 r2)) (dc (if (fx= ll 0) (fx- r1 1) r3))
-                ((w6 !u8-vec) (if (and (fx> cur 0) (fx<= (cell w2 (fx+ nb 8)) (fx+ price 48))) w2 (dp-offers! s w2 p cur base mh da db dc))))
+                ((w6 !u8-vec) (if (and (fx> cur 0) (fx<= (cell w2 (fx+ nb 8)) (fx+ price (hget w2 prune)))) w2 (dp-offers! s w2 p cur base mh da db dc))))
            (cond
              ((fx> (hget w6 flen) 0) (hset w6 dend cur))
              ((fx> cur 0) (dp-visit! s w6 a (fx+ cur 1) bend ilim mh))
@@ -1009,6 +954,32 @@
   (defmacro same3? (s ws p d)
     `(and (fx= (fxand (fxxor (bytes-u32-at ,s ,p) (bytes-u32-at ,s (fx- ,p ,d))) 16777215) 0) (fx> ,d 0)))
 
+
+  ;; Lists the latest four-byte match of p and the longer tree matches there, inserting p into both tables. A nonzero
+  ;; 'gapst first chains the positions since the last search at that stride. Every tree here is deferred, so gap
+  ;; positions join the unsorted chain and the search below sorts them; eager walks never touch these trees.
+  (def- eager-tree! ((s str) (ws0 !u8-vec) (p i64) (depth i64) (out i64) (cap0 i64)) -> !u8-vec
+    (let* ((n0 (hget ws0 tnext)) (gst (hget ws0 gapst)) ((ws !u8-vec) (cond ((and (fx> gst 0) (fx< n0 p)) (dt-chain! s ws0 n0 p gst)) ((and (fx> (hget ws0 miss) 32) (fx< n0 p)) (dt-cover! s ws0 n0 p)) (t ws0))) (na (near-at ws (bytes-u64-at s p))) (idx (u8-vec-u32-at ws na)) (room (fx- (hget ws bend) p))
+           (cap (if (fx< cap0 room) cap0 room)) (q (if (fx< idx (hget ws lo)) p (fx- idx (hget ws bias))))
+           (ix (fx+ p (hget ws bias)))
+           (l (if (and (fx= (bytes-u32-at s q) (bytes-u32-at s p)) (fx< q p) (fx= (hget ws key) 24)) (mlen s p q 4 cap) 3))
+           ((w1 !u8-vec) (u8-vec-set-u32 (if (fx> l 3) (cell-set (cell-set ws out l) (fx+ out 1) (fx- p q)) ws) na ix))
+           )
+      (dt-find! s (hset w1 tnext p) p depth (if (fx> l 3) (fx+ out 2) out) l)))
+
+  ;; Searches p on demand and caches its list, unless a miss or long-match stride covers p or the trees have passed it
+  ;; in an earlier pricing pass. The guard keeps room for the near pair, one pair per tree node and four lanes to
+  ;; spare, so a search can never write past the list area into the saved parse that follows it.
+  (def- search-list! ((s str) (ws !u8-vec) (p i64) (mh i64)) -> !u8-vec
+    (let* ((out (hget ws lout)) (depth (hget ws ldepth)))
+      (if (or (fx< p (hget ws np)) (fx< p (hget ws tnext)) (fx> (fx+ out (fx+ (fxshl depth 1) 8)) (hget ws lend))) ws
+        (let* ((gst (hget ws gapst)) (cap (hget ws cap)) (maxl (fx- (hget ws bend) p)) (pe (hget ws pe)) (miss (hget ws miss)) ((w0 !u8-vec) (eager-tree! s ws p depth out cap)) (o0 (hget w0 out)) ((w1 !u8-vec) (if (and (fx> o0 out) (fx> (cell w0 (fx- o0 2)) maxl)) (cut-list! w0 out maxl) w0)) (o1 (hget w1 out)))
+          (if (fx= o1 out)
+            (pair-set (hset (hset w1 miss (if (fx< miss 8192) (fx+ miss 1) miss)) np (fx+ (fx+ p 1) (fxshr miss 6))) (head-of mh p) (fxor out (fxshl out 32)))
+            (let* ((l0 (cell w1 (fx- o1 2))) (d (cell w1 (fx- o1 1)))
+                   (l1 (cond ((fx>= l0 maxl) maxl) ((fx< l0 cap) l0) ((and (fx= d (hget w1 pd)) (fx< p pe)) (fx- pe p)) (t (mlen s p (fx- p d) cap maxl)))))
+              (pair-set (hset (hset (hset (hset (hset (cell-set w1 (fx- o1 2) l1) pd d) pe (fx+ p l1)) miss 0) lout o1) np (if (and (fx>= l1 32) (fx= gst 0)) (fx+ p 4) p)) (head-of mh p) (fxor out (fxshl o1 32)))))))))
+
   ;; Offers the repeats (offset values 1 to 3 stand for distances da, db and dc) and every listed match of p at node
   ;; cur.
   (def- dp-offers! ((s str) (ws !u8-vec) (p i64) (cur i64) (base i64) (mh i64) (da i64) (db i64) (dc i64)) -> !u8-vec
@@ -1017,17 +988,18 @@
            ((w1 !u8-vec) (if (and (fx<= da back) (same3? s ws p da)) (offer-rep! s ws p cur (fxor (fxshl da 2) 1) base maxl) ws))
            ((w2 !u8-vec) (if (and (fx<= db back) (same3? s ws p db)) (offer-rep! s w1 p cur (fxor (fxshl db 2) 2) base maxl) w1))
            ((w3 !u8-vec) (if (and (fx<= dc back) (same3? s ws p dc)) (offer-rep! s w2 p cur (fxor (fxshl dc 2) 3) base maxl) w2))
-           (ends (pair w3 (head-of mh p)))
+           ((w4 !u8-vec) (if (fx= (pair w3 (head-of mh p)) 0) (search-list! s w3 p mh) w3))
+           (ends (pair w4 (head-of mh p)))
            (i0 (fxand ends 4294967295))
            (i1 (fxshr ends 32)))
       (if (fx= i0 i1)
-        w3
-        (let ((top (cell w3 (fx- i1 2))))
-          (if (and (fx< top (hget w3 nice))
+        w4
+        (let ((top (cell w4 (fx- i1 2))))
+          (if (and (fx< top (hget w4 nice))
                 (fx<= top maxl)
                 (fx< (fx+ cur top) 4096))
-            (offer-list! (reach w3 (fx+ cur top)) i0 i1 (node-at (fx+ cur 3)) 3 0 0 base)
-            (offer-long! w3 i0 i1 cur 3 base maxl))))))
+            (offer-list! (reach w4 (fx+ cur top)) i0 i1 (node-at (fx+ cur 3)) 3 0 0 base)
+            (offer-long! w4 i0 i1 cur 3 base maxl))))))
 
   ;; Counts the matches on the best path ending at node i.
   (def- path-len ((ws &u8-vec) (i i64) (n i64)) -> i64
@@ -1047,7 +1019,7 @@
       (let* ((r1 (hget ws r1)) (r2 (hget ws r2)) (r3 (hget ws r3)) (n0 (region node))
              ((w1 !u8-vec) (pair-set (pair-set ws n0 (fxor 65536 (fxshl ll 32))) (fx+ n0 2) 0))
              ((w2 !u8-vec) (cell-set (cell-set (cell-set w1 (fx+ n0 4) r1) (fx+ n0 5) r2) (fx+ n0 6) r3))
-             ((w3 !u8-vec) (dp-visit! s (hset (hset (if (fx= (hget w2 chunked) 0) w2 (list-ahead! s w2 a pos ilim mh)) dlast 0) flen 0) a 0 bend ilim mh))
+             ((w3 !u8-vec) (dp-visit! s (hset (hset w2 dlast 0) flen 0) a 0 bend ilim mh))
              (e (hget w3 dend)) (fl (hget w3 flen)))
         (if (and (fx= e 0) (fx= fl 0))
           (dp-block! s w3 (fx+ a 1) (fx+ ll 1) sq bend ilim mh pos)
@@ -1068,33 +1040,24 @@
     (hset (hset (hset ws r1 a) r2 b) r3 (if (fx= c 0) 1073741824 c)))
 
   ;; Restores the repeat offsets from before the last block.
-  (def opt-restore-reps! ((ws !u8-vec)) -> !u8-vec
-    (let ((a (hget ws s1)) (b (hget ws s2)) (c (hget ws s3)))
-      (hset (hset (hset ws r1 a) r2 b) r3 c)))
+  (def opt-restore-reps! ((ws !u8-vec)) -> !u8-vec (copy-lanes! ws 14 11 3))
 
   ;; Re-prices the block from the counts of its last parse and returns with the exact cost of that parse in 'work.
-  (def- settle! ((ws !u8-vec)) -> !u8-vec
-    (let* (((w1 !u8-vec) (build-prices! ws)) (c (block-cost w1))) (hset w1 work c)))
+  (defmacro settle! (ws) `(let* (((sw1 !u8-vec) (build-prices! ,ws)) (sc (block-cost sw1))) (hset sw1 work sc)))
 
   ;; Parses the block once under the current prices into the sequence buffer at `sqb`, then counts the result.
   (def- dp-pass! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64) (mh i64) (sqb i64)) -> !u8-vec
     (let* (((w1 !u8-vec) (dp-block! s (hset (opt-restore-reps! ws) sqb sqb) pos 0 sqb bend ilim mh pos))
            (end (fx+ sqb (fx* 3 (hget w1 nseq)))))
-      (count-seqs! s (zero-lanes! w1 (region nlit) (fx+ (region nml) 53)) sqb end pos bend)))
+      (count-seqs! s (wipe! w1 (region nlit) (fx+ (region nml) 53)) sqb end pos bend)))
 
   ;; Copies the parse summary (nseq, last, sqb and repeats) and symbol counts between the live lanes and `at`.
   (def- save-parse! ((ws !u8-vec) (at i64)) -> !u8-vec
-    (let* ((a (hget ws nseq)) (b (hget ws last)) (c (hget ws sqb)) (r1 (hget ws r1)) (r2 (hget ws r2)) (r3 (hget ws r3))
-           ((w1 !u8-vec) (cell-set (cell-set (cell-set ws at a) (fx+ at 1) b) (fx+ at 2) c))
-           ((w2 !u8-vec) (cell-set (cell-set (cell-set w1 (fx+ at 3) r1) (fx+ at 4) r2) (fx+ at 5) r3)))
-      (copy-lanes! w2 (region nlit) (fx+ at 8) 377)))
+    (let ((c (hget ws sqb))) (copy-lanes! (cell-set (copy-lanes! ws 10 at 8) (fx+ at 8) c) (region nlit) (fx+ at 16) 377)))
 
   ;; Restores a parse saved by `save-parse!`.
   (def- load-parse! ((ws !u8-vec) (at i64)) -> !u8-vec
-    (let* ((a (cell ws at)) (b (cell ws (fx+ at 1))) (c (cell ws (fx+ at 2)))
-           (r1 (cell ws (fx+ at 3))) (r2 (cell ws (fx+ at 4))) (r3 (cell ws (fx+ at 5)))
-           ((w1 !u8-vec) (hset (hset (hset ws nseq a) last b) sqb c)))
-      (copy-lanes! (hset (hset (hset w1 r1 r1) r2 r2) r3 r3) (fx+ at 8) (region nlit) 377)))
+    (let ((c (cell ws (fx+ at 8)))) (copy-lanes! (hset (copy-lanes! ws at 10 8) sqb c) (fx+ at 16) (region nlit) 377)))
 
   ;; Scales n price lanes by 5/8.
   (def- discount! ((ws !u8-vec) (i i64) (n i64)) -> !u8-vec
@@ -1103,14 +1066,13 @@
 
   ;; Makes the last of several passes an exploratory one with new offsets priced low. A new offset can pay off over
   ;; many later repeats, which a search with one state per position cannot see on its own.
-  (def- explore! ((ws !u8-vec) (n i64)) -> !u8-vec
-    (if (fx= n 2) (discount! ws (fx+ (region ofp) 2) 30) ws))
+  (defmacro explore! (ws n) `(let ((en ,n)) (if (fx= en 2) (discount! ,ws (fx+ (region ofp) 2) 30) ,ws)))
 
   ;; Runs `n` pricing passes over the cached matches and keeps the cheapest parse, whose cost so far is `best` and
   ;; whose summary is at `save`. Re-pricing is not monotone, so the last pass is not always the best one.
   (def- dp-passes! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64) (mh i64) (n i64) (best i64) (save i64)) -> !u8-vec
     (if (fx<= n 0) (load-parse! ws save)
-      (let* ((kept (cell ws (fx+ save 2)))
+      (let* ((kept (cell ws (fx+ save 8)))
              (sqb (if (and (fx< best 2147483647) (fx= kept (region seq))) (fx+ save 1024) (region seq)))
              ((w1 !u8-vec) (settle! (dp-pass! s ws pos bend ilim mh sqb))) (c (hget w1 work)))
         (if (fx< c best)
@@ -1124,7 +1086,7 @@
            (end (fx+ (region seq) (fx* 3 (hget w1 nseq)))) (n (fx- bend pos))
            (bias (fx+ (hget w1 bias) n))
            ((w2 !u8-vec) (hset (hset (hset (hset (opt-restore-reps! w1) bias bias) base (fx+ pos bias)) miss 0) rnext pos))
-           ((w3 !u8-vec) (count-seqs! s (zero-lanes! w2 (region nlit) (fx+ (region nml) 53)) (region seq) end pos bend)))
+           ((w3 !u8-vec) (count-seqs! s (wipe! w2 (region nlit) (fx+ (region nml) 53)) (region seq) end pos bend)))
       (copy-lanes! w3 (region nlit) save 377)))
 
   ;; Optimal parse of the first block. Pricing converges to a local optimum, so a flat prior and the counts of a lazy
@@ -1140,17 +1102,23 @@
   (def- next-depth ((ws &u8-vec) (depth i64)) -> i64
     (if (fx< (fxshl (sum-lanes ws (fx+ (region nof) 14) (fx+ (region nof) 32) 0) 8) (hget ws nseq)) (fxshr (fx+ depth 3) 2) depth))
 
-  ;; Optimal parse of one block. Extra pricing passes only pay on data with long matches: they run while the
-  ;; exploratory one keeps winning, and every second block probes again. Several passes share one listing of the whole
-  ;; block, and a single pass lists matches just ahead of the parser.
+  ;; How cheap the next DP node may be before a position is not searched, in 1/256 bits. High-entropy blocks have
+  ;; many short sequences, so searching inside their matches buys little, while the highest levels keep the old care.
+  (def- prune-of ((lv i64) (lc i64)) -> i64
+    (if (fx>= lv 19) 48
+      (vec-ref #(64 160 320 56 96 192 64 96 160) (fx+ (fx* 3 (fx- lv 16)) (cond ((fx>= lc 88) 2) ((fx>= lc 78) 1) (t 0))))))
+
+  ;; Optimal parse of one block. The parser searches a position only when it can use the matches there and caches the
+  ;; list for later pricing passes, because most positions sit inside a match the program has already priced. Extra
+  ;; passes only pay on data with long matches: they run while the exploratory one keeps winning, and every second
+  ;; block probes again. Levels 18 and 19 also index some positions between searches on ordinary blocks.
   (def- opt-block! ((s str) (ws !u8-vec) (pos i64) (bend i64) (ilim i64)) -> !u8-vec
-    (let* ((mh (fx- (hget ws mhead) (fxshl pos 1))) (ml (hget ws mlist)) (at (fx- pos (hget ws fstart))) (first (fx= at 0)) (miss (hget ws miss))
-           (save (fx+ ml 1572864)) (lazy (fx+ save 512))
+    (let* ((hd (hget ws mhead)) (mh (fx- hd (fxshl pos 1))) (ml (hget ws mlist)) (at (fx- pos (hget ws fstart))) (first (fx= at 0)) (save (fx+ ml 1572864)) (lazy (fx+ save 512))
            ((w0 !u8-vec) (estimate-lc! s ws pos bend)) ((w1 !u8-vec) (if first (lazy-seed! s w0 pos bend ilim lazy) w0))
            (long (long-seqs? w1 28)) (n (if (and long (or (fx= (fxand (fxshr at 17) 1) 1) (fx= (hget w1 won) 1))) (hget w1 passes) 1))
-           (full (if long (fx* 2 (hget w1 depth)) (hget w1 depth))) (depth (if first full (next-depth w1 full))) (whole (or first (fx> n 1)))
-           ((w2 !u8-vec) (hset (hset (hset (hset (hset (dt-ready! w1 bend ilim) ldepth depth) pe pos) cnext pos) hnext 0) chunked (if whole 0 1)))
-           ((w3 !u8-vec) (if whole (collect! s w2 pos ilim mh ml save depth miss) w2)))
+           (full (if long (fx* 2 (hget w1 depth)) (hget w1 depth))) (d0 (if first full (next-depth w1 full))) (lcv (hget w1 lc)) (lvv (hget w1 level)) (depth (cond ((and (fx>= lcv 88) (fx<= lvv 17)) 12) (t d0))) (pr (prune-of lvv lcv))
+           ((w2 !u8-vec) (hset (hset (hset (hset (hset (dt-ready! w1 bend ilim) ldepth depth) pe pos) hnext 0) chunked 0) gapst (if long 0 (cond ((fx>= lvv 19) 4) ((fx= lvv 18) 8) (t 0)))))
+           ((w3 !u8-vec) (hset (hset (hset (hset (wipe! w2 hd (fx+ hd (fxshl (fx- bend pos) 1))) lout ml) lend save) np pos) prune pr)))
       (cond (first (first-block! s w3 pos bend ilim mh save lazy))
             ((fx= n 1) (dp-pass! s (build-prices! w3) pos bend ilim mh (region seq)))
             (t (dp-passes! s (build-prices! w3) pos bend ilim mh n 2147483647 save)))))
@@ -1164,15 +1132,9 @@
 
   ;; Search shape of each level: tree depth, length cap, lazy tries, pricing passes, sufficient length.
   (def- level-shape ((lv i64)) -> i64
-    (cond ((fx<= lv 10) (shape 2 48 3 0 16))
-          ((fx= lv 11) (shape 2 64 3 0 16))
-          ((fx= lv 12) (shape 3 64 3 0 24))
-          ((fx= lv 13) (shape 24 1024 2 0 100))
-          ((fx= lv 14) (shape 28 1024 2 0 100))
-          ((fx= lv 15) (shape 32 1024 2 0 124))
-          ((fx= lv 16) (shape 10 256 3 1 32))
-          ((fx= lv 17) (shape 12 256 3 2 32))
-          ((fx= lv 18) (shape 20 256 3 2 48))
+    (cond ((fx<= lv 10) (shape 2 48 3 0 16)) ((fx= lv 11) (shape 2 64 3 0 16)) ((fx= lv 12) (shape 3 64 3 0 24))
+          ((fx= lv 13) (shape 24 1024 2 0 100)) ((fx= lv 14) (shape 28 1024 2 0 100)) ((fx= lv 15) (shape 32 1024 2 0 124))
+          ((fx= lv 16) (shape 20 256 3 1 32)) ((fx= lv 17) (shape 24 256 3 2 32)) ((fx= lv 18) (shape 32 256 3 2 48))
           (t (shape 28 256 3 2 56))))
 
   ;; Largest table logs of each level: row entries | four-byte table << 8 | tree nodes << 16 | tree hash << 24.
@@ -1185,11 +1147,21 @@
   (def- log-for ((n i64) (lo i64) (hi i64)) -> i64
     (if (or (fx>= lo hi) (fx> (fxshl 1 lo) n)) lo (log-for n (fx+ lo 1) hi)))
 
-  ;; Table logs of a level for frames up to `size` bytes, packed like `level-logs`.
+  ;; Clamps a table log to the layouts the lane arithmetic supports.
+  (def- clamp-log ((x i64) (hi i64)) -> i64 (cond ((fx< x 10) 10) ((fx> x hi) hi) (t x)))
+
+  ;; Table logs of a level for frames up to `size` bytes, packed like `level-logs`. Levels 12 to 15 keep their rows and
+  ;; tree hash a few logs below the frame: tables sized for the whole frame mostly hold empty lines, and every random
+  ;; probe then misses the cache. The offsets move with the frame, so larger frames still get larger tables.
   (def- table-logs ((level i64) (size i64)) -> i64
-    (let ((lg (level-logs level)))
-      (fxor (fxor (log-for size 10 (fxand lg 255)) (fxshl (log-for size 10 (fxand (fxshr lg 8) 255)) 8))
-            (fxor (fxshl (log-for size 10 (fxand (fxshr lg 16) 255)) 16) (fxshl (log-for size 10 (fxshr lg 24)) 24)))))
+    (let* ((lg (level-logs level)) (slog (log-for size 10 24)) (bt (clamp-log slog (fxand (fxshr lg 16) 255))))
+      (if (or (fx< level 12) (fx> level 15))
+        (fxor (fxor (clamp-log slog (fxand lg 255)) (fxshl (clamp-log slog (fxand (fxshr lg 8) 255)) 8))
+              (fxor (fxshl bt 16) (fxshl (if (fx>= level 16) (clamp-log (fx- slog 5) 20) (clamp-log slog (fxshr lg 24))) 24)))
+        (let* ((rl (if (fx= level 12) 10 (clamp-log (fx- slog (cond ((fx= level 13) 2) ((fx= level 14) 1) (t 0))) 22)))
+               (nl (if (fx= level 12) 10 (clamp-log (fx- slog (if (fx= level 13) 6 5)) 16)))
+               (hl (clamp-log (fx- slog (cond ((fx<= level 13) 5) ((fx= level 14) 4) (t 3))) 20)))
+          (fxor (fxor rl (fxshl nl 8)) (fxor (fxshl bt 16) (fxshl hl 24)))))))
 
   ;; First lane of the four-byte table, the trees, the tree hash and the lists, given the table logs.
   (defmacro near-lane (lg) `(fx+ (region rows) (fx* 3 (fxshl 1 (fx- (fxand ,lg 255) 1)))))
@@ -1238,26 +1210,20 @@
                                       lazy (fxand (fxshr sh 24) 15)) passes (fxand (fxshr sh 28) 15)))
            ((w4 !u8-vec) (hset (hset (hset (hset w3 fstart fstart) fend fend) win (if (fx< win 8388608) win 8388608)) hash hash))
            ((w5 !u8-vec) (hset (hset (hset (hset w4 mhead lists) mlist (fx+ lists 262160)) level level) miss 0))
-           ((w6 !u8-vec) (hset (hset (hset w5 nice (fxshr sh 32)) won 0) gap 2))
+           ((w6 !u8-vec) (hset (hset (hset (hset w5 nice (fxshr sh 32)) won 0) gap 2) chunked 0))
            ((w7 !u8-vec) (hset (hset (hset (hset (hset w6 hmask (fx- (fxshl 1 (fxshr lg 24)) 1)) near near) tree tree) tnext fstart) rnext fstart)))
       (if (fx>= fend 2147000000) (error "zstd_comp_opt: frame too long")
         (hset (hset (hset (hset w7 nseq 65536) r1 1) r2 4) r3 8))))
-
-  ;; Counts s[p..end) byte by byte into the scratch histogram.
-  (def- count-raw! ((s str) (ws !u8-vec) (p i64) (end i64)) -> !u8-vec
-    (if (fx>= p end) ws
-      (let* ((k (fx+ (region scratch) (byte s p))) (n (fx+ (cell ws k) 1)))
-        (count-raw! s (cell-set ws k n) (fx+ p 1) end))))
 
   ;; Drops the sequences of a sparse parse that saves less than its table headers cost (about 40 bytes) against coding
   ;; the whole block as literals. Dense parses always pay off, so only sparse ones are measured.
   (def- trim-parse! ((s str) (ws !u8-vec) (pos i64) (bend i64)) -> !u8-vec
     (let* ((k (hget ws nseq)) (sqb (hget ws sqb)) (n (fx- bend pos)))
       (if (or (fx= k 0) (fx> (fxshl k 7) n)) ws
-        (let* (((w1 !u8-vec) (count-raw! s (zero-lanes! ws (region scratch) (fx+ (region scratch) 256)) pos bend))
+        (let* (((w1 !u8-vec) (count-bytes! s (wipe! ws (region scratch) (fx+ (region scratch) 256)) pos bend (region scratch) 1))
                (raw0 (fx- (fx* n (log2-q8 n)) (hist-nlogn w1 0 0)))
                (raw (if (fx> raw0 (fxshl n 8)) raw0 (fxshl n 8)))
-               ((w2 !u8-vec) (count-seqs! s (zero-lanes! w1 (region nlit) (fx+ (region nml) 53)) sqb (fx+ sqb (fx* k 3)) pos bend))
+               ((w2 !u8-vec) (count-seqs! s (wipe! w1 (region nlit) (fx+ (region nml) 53)) sqb (fx+ sqb (fx* k 3)) pos bend))
                ((w3 !u8-vec) (settle! w2)))
           (if (fx< (fx+ (hget w3 work) 81920) raw) w3
             (opt-restore-reps! (hset (hset w3 nseq 0) last n)))))))
@@ -1268,11 +1234,10 @@
       ((or (fx< pos (hget ws fstart)) (fx> bend (hget ws fend)) (fx> pos bend) (fx> (fx- bend pos) 131072))
       (error "zstd_comp_opt: block outside the frame or above 128 KiB"))
       ((fx= pos bend)
-       (let ((a (hget ws r1)) (b (hget ws r2)) (c (hget ws r3)))
-         (ctx/cctx-set-scan! (hset (hset (hset (hset (hset ws s1 a) s2 b) s3 c) nseq 0) last 0) 0 0)))
-      (t (let* ((a (hget ws r1)) (b (hget ws r2)) (c (hget ws r3)) (opt (fx>= (hget ws level) 16))
+       (ctx/cctx-set-scan! (hset (hset (copy-lanes! ws 11 14 3) nseq 0) last 0) 0 0))
+      (t (let* ((opt (fx>= (hget ws level) 16))
              (flim (fx- (hget ws fend) 16)) (ilim0 (if (fx< bend flim) bend flim)) (ilim (if (fx< ilim0 pos) pos ilim0))
-             ((w1 !u8-vec) (hset (hset (hset ws s1 a) s2 b) s3 c))
+             ((w1 !u8-vec) (copy-lanes! ws 11 14 3))
              ((w2 !u8-vec) (if opt (opt-block! s w1 pos bend ilim) (lazy-block! s (estimate-lc! s w1 pos bend) pos bend ilim)))
              (top (fx+ bend (hget w2 bias))))
         (export-parse! (trim-parse! s (hset w2 top top) pos bend) s pos bend)))))
@@ -1285,11 +1250,7 @@
              (oc (hb ov)) ((w2 !u8-vec) (u8-vec-set-u64 w1 wp (ctx/pack-seq (u64 ll) (u64 (fx- ml 3)) (u64 oc) (u64 (fx- ov (fxshl 1 oc)))))))
         (export-loop! w2 s (fx+ sq 3) end (fx+ q ml) bend (fx+ op ll) (fx+ wp 8)))))
 
-  ;; Sum of the literal lengths of sequence lanes [sq, end).
-  (def- sum-ll ((ws &u8-vec) (sq i64) (end i64) (acc i64)) -> i64
-    (if (fx>= sq end) acc (sum-ll ws (fx+ sq 3) end (fx+ acc (cell ws sq)))))
-
   ;; Hands the parse to the entropy stage: sequence words, literals and both counts.
   (def- export-parse! ((ws !u8-vec) (s str) (pos i64) (bend i64)) -> !u8-vec
-    (let* ((sqb (hget ws sqb)) (n (hget ws nseq)) (end (fx+ sqb (fx* 3 n))) (k (sum-ll ws sqb end (hget ws last))))
+    (let* ((sqb (hget ws sqb)) (n (hget ws nseq)) (end (fx+ sqb (fx* 3 n))) (k (sum-step ws sqb end (hget ws last) 3)))
       (export-loop! (ctx/cctx-set-scan! ws n k) s sqb end pos bend (ctx/lit-base) (ctx/seq-base)))))
