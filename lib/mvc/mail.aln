@@ -10,6 +10,7 @@
   (import web.types :as wt)
   (import web.html :as html)
   (import webauth :as url)
+  (import base64 :as b64)
   (import crypto :as crypto)
   (import acr_net :as net)
   (export MailTransport SmtpTransport HttpApiTransport MemoryPreviewTransport
@@ -122,8 +123,8 @@
   (def- smtp-login ((c wire/ServiceConn) (u str) (p str) (dl i64)) -> (? SmtpReply) !io
     (let ((r (command c "AUTH LOGIN" dl)))
       (if (and r (fx= (smtpreply-code r) 334))
-        (let ((r2 (command (smtpreply-conn r) (crypto/base64-encode u) dl)))
-          (if (and r2 (fx= (smtpreply-code r2) 334)) (command (smtpreply-conn r2) (crypto/base64-encode p) dl) r2)) r)))
+        (let ((r2 (command (smtpreply-conn r) (b64/base64-encode-ct u) dl)))
+          (if (and r2 (fx= (smtpreply-code r2) 334)) (command (smtpreply-conn r2) (b64/base64-encode-ct p) dl) r2)) r)))
 
   ;; Do not send a DATA terminator until transparency encoding and final-line normalization are complete.
   (def- smtp-data ((c wire/ServiceConn) (s str) (dl i64) (attempt i64)) -> job/JobExecOutcome (!io !fs-ro)
@@ -159,7 +160,7 @@
       -> job/JobExecOutcome (!io !fs-ro)
     (let ((r (match auth
                ((SmtpAuthNone) (make-smtpreply c 235))
-               ((SmtpAuthPlain u p) (command c (cat "AUTH PLAIN " (crypto/base64-encode (cat (bytes-byte 0) u (bytes-byte 0) p))) dl))
+               ((SmtpAuthPlain u p) (command c (cat "AUTH PLAIN " (b64/base64-encode-ct (cat (bytes-byte 0) u (bytes-byte 0) p))) dl))
                ((SmtpAuthLogin u p) (smtp-login c u p dl)))))
       (if (and r (fx= (smtpreply-code r) 235))
         (smtp-envelope (smtpreply-conn r) msg bytes dl attempt) (smtp-failure r attempt))))

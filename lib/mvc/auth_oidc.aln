@@ -21,6 +21,7 @@
 
   (import result :as res)
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import json :as json)
   (import uri :as uri)
   (import web.auth :as wauth)
@@ -147,19 +148,65 @@
              (res/Err "oidc: iss mismatch")
              (res/Ok (oidc/oidccallback-code cb))))))))
 
-  ;; Standard base64 alphabet byte for a 6-bit value.
-  (def- b64-char ((v i64)) -> str
-    (bytes-byte (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (fxand v 63))))
+  ;; Percent-encoding of the client secret without the general URI encoder. Written so that branches and memory
+  ;; addresses do not depend on the secret text. The static check in oidc_secret_ct_test.aln reads compiler dumps at -O1
+  ;; and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped
+  ;; code, and -Os is not covered. This is no guarantee about timing. Treated as public: the length of the secret, the
+  ;; number of escaped characters in each block of 128 (the length of the request shows their sum) and the verdict. Only
+  ;; `sec-public` makes them so, and the check replaces it.
+  (def- sec-public ((x i64)) -> i64 x)
 
-  ;; Padded standard base64 of s[i..] (the RFC 7617 Basic credentials encoding; not a cryptographic operation).
-  (def- b64-loop ((s str) (i i64) (acc (list str))) -> str
-    (let ((n (fx- (len s) i)))
-      (if (fx<= n 0) (bytes-concat (reverse acc))
-        (let* ((b0 (byte s i)) (b1 (if (fx> n 1) (byte s (fx+ i 1)) 0)) (b2 (if (fx> n 2) (byte s (fx+ i 2)) 0))
-               (w (fxor (fxshl b0 16) (fxor (fxshl b1 8) b2))))
-          (b64-loop s (fx+ i 3)
-            (cons (cat (b64-char (fxshr w 18)) (b64-char (fxshr w 12)) (if (fx> n 1) (b64-char (fxshr w 6)) "=")
-                       (if (fx> n 2) (b64-char w) "=")) acc))))))
+  ;; -1 when lo <= c <= hi, else 0.
+  (def- sec-in ((c i64) (lo i64) (hi i64)) -> i64 (fxxor (fxshr (fxor (fx- c lo) (fx- hi c)) 60) -1))
+
+  ;; -1 when c is sent as one byte: letters, digits, '-', '.', '_', and '~' (URI components) or '*' and space (forms).
+  (def- sec-single ((c i64) (form? bool)) -> i64
+    (fxor (fxor (fxor (sec-in c 97 122) (sec-in c 65 90)) (fxor (sec-in c 48 57) (sec-in c 45 46)))
+          (fxor (sec-in c 95 95) (if form? (fxor (sec-in c 42 42) (sec-in c 32 32)) (sec-in c 126 126)))))
+
+  ;; Upper-case hex digit of v.
+  (def- sec-hex ((v i64)) -> i64 (fx+ (fx+ v 48) (fxand (fxshr (fx- 9 v) 60) 7)))
+
+  ;; Encoded size of s[i..n) added to acc. A NUL byte, which has no encoding here, counts as more than any limit up to
+  ;; 65,539 (covers all callers).
+  (def- sec-size ((s str) (i i64) (n i64) (form? bool) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((c (byte s i)))
+        (sec-size s (fx+ i 1) n form?
+          (fx+ acc (fx+ (fx- 3 (fxand (sec-single c form?) 2)) (fxand (sec-in c 0 0) 65537)))))))
+
+  ;; Byte t of the encoding of s[i..n), whose character i starts at byte pos; found by a scan of every character.
+  (def- sec-byte ((s str) (i i64) (n i64) (form? bool) (t i64) (pos i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((c (byte s i)) (one (sec-single c form?)) (esc (fxxor one -1)) (d (fx- t pos))
+             (ch (fxxor c (fxand (sec-in c 32 32) (fxxor c 43))))
+             (b (fxor (fxand (sec-in d 0 0) (fxor (fxand one ch) (fxand esc 37)))
+                      (fxand esc (fxor (fxand (sec-in d 1 1) (sec-hex (fxshr c 4)))
+                                       (fxand (sec-in d 2 2) (sec-hex (fxand c 15))))))))
+        (sec-byte s (fx+ i 1) n form? t (fx+ pos (fx- 3 (fxand one 2))) (fxor acc b)))))
+
+  ;; Append bytes t..m-1 of the encoding of s[i..n).
+  (def- sec-push ((out !strbuf) (s str) (i i64) (n i64) (form? bool) (t i64) (m i64)) -> !strbuf
+    (if (fx>= t m) out
+      (sec-push (strbuf-push-byte! out (sec-byte s i n form? t 0 0)) s i n form? (fx+ t 1) m)))
+
+  ;; Encode s[i..) block by block.
+  (def- sec-blocks ((out !strbuf) (s str) (i i64) (form? bool)) -> str
+    (if (fx>= i (len s)) (strbuf-to-str out)
+      (let ((n (if (fx< (fx+ i 128) (len s)) (fx+ i 128) (len s))))
+        (sec-blocks (sec-push out s i n form? 0 (sec-public (sec-size s i n form? 0))) s n form?))))
+
+  ;; Encoding of a secret, or nil when it holds a NUL byte or needs more than limit bytes.
+  (def- sec-encode ((s str) (form? bool) (limit i64)) -> (? str)
+    (cond ((fx> (len s) limit) nil)
+          ((fx< (sec-public (fxshr (fx- limit (sec-size s 0 (len s) form? 0)) 60)) 0) nil)
+          (t (sec-blocks (strbuf-new (fx* 3 (len s))) s 0 form?))))
+
+  ;; "Basic " and the Base64 of id ":" secret, both already percent-encoded.
+  (def- basic-value ((id str) (secret str)) -> str
+    (cat "Basic " (b64/base64-encode-ct
+                    (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new (fx+ (len id) (fx+ (len secret) 1))) id) 58)
+                                                     secret)))))
 
   ;; Authorization header value for ClientSecretBasic: both parts non-empty and percent-encoded first (RFC 6749 s2.3.1).
   (def oidc-basic-auth ((id str) (secret str)) -> (res/Result str str)
@@ -167,9 +214,10 @@
       (res/Err "oidc: empty basic auth credentials")
       (match (uri/uri-encode-component id)
         ((res/Err e) (res/Err e))
-        ((res/Ok a) (match (uri/uri-encode-component secret)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok b) (res/Ok (cat "Basic " (b64-loop (cat a ":" b) 0 nil)))))))))
+        ((res/Ok a)
+         (let ((b (sec-encode secret nil 65536)))
+           (if (null b) (res/Err "uri: invalid component or output exceeds 65536 bytes")
+             (res/Ok (basic-value a b))))))))
 
   ;; Token request (headers . form body) with the client authentication; cred-scope is set by the caller whenever
   ;; the body carries a client secret. Refuses empty code, invalid PKCE verifier, or empty client secret.
@@ -189,7 +237,7 @@
               ((res/Ok h) (form-body (list ct (cons "authorization" h)) base))))
            ((ClientSecretPost s)
             (if (fx= (len s) 0) (res/Err "oidc: empty client secret")
-              (form-body (list ct) (append base (list (cons "client_id" cid) (cons "client_secret" s))))))
+              (form-body-secret (list ct) (append base (list (cons "client_id" cid))) s)))
            ((ClientPublic) (form-body (list ct) (append base (list (cons "client_id" cid))))))))))
 
   ;; Form-encode the body pairs.
@@ -197,6 +245,16 @@
     (match (uri/uri-query-encode kvs 'form)
       ((res/Err e) (res/Err e))
       ((res/Ok b) (res/Ok (cons hs b)))))
+
+  ;; Form-encode the body pairs, then the client secret as the last field.
+  (def- form-body-secret ((hs (list (pair str str))) (kvs (list (pair str str))) (secret str))
+      -> (res/Result (pair (list (pair str str)) str) str)
+    (match (uri/uri-query-encode kvs 'form)
+      ((res/Err e) (res/Err e))
+      ((res/Ok b)
+       (let* ((head (cat b "&client_secret=")) (enc (sec-encode secret t (fx- 65536 (len head)))))
+         (if (null enc) (res/Err "uri: invalid query pairs or output exceeds 65536 bytes")
+           (res/Ok (cons hs (cat head enc))))))))
 
   ;; The ID token of a token endpoint response.
   (def oidc-token-id-token ((body str)) -> (res/Result str str)
