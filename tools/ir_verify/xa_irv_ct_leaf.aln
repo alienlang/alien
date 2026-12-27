@@ -12,6 +12,9 @@
 ;;;   3. every load/store base and index is public (stack offsets, public pointers, bounded public counters);
 ;;;   4. at every `ret` no vector register (xmm/ymm halves, v0..v31) and no stack cell of the frame holds secret data.
 ;;;      The ECC arithmetic policy also requires all general-purpose registers and flags to be free of secret data.
+;;; Trust model: the audit judges binaries that this repository's own compiler built. It is there to catch mistakes in code
+;;; generation and in hand-written leaves, so it takes symbol names, the ELF entry point and the leaf policies below at
+;;; their word. It is not a defence against a hostile binary, which could satisfy these checks and still leak.
 ;;; Abstract values (i64, kind = v & 7): 1 P(ub) public with unsigned bound ub (v = 1 + 8 (ub + 1), 0 = unbounded),
 ;;; 6 NZ public and known nonzero (from a cbz/cbnz edge; dropped by moves and memory),
 ;;; 2 S secret, 3 C pointer to a public context struct (its fields load as P), 4 X stack pointer at an unknown
@@ -1088,19 +1091,6 @@
         (let ((nw (xcl-sjoin old st (fx> vis 64))))
           (if (xcl-seq nw old) cx1 (put (put cx1 "st" (put sts j nw)) "wl" (cons j (get cx1 "wl")))))))))
 
-;; Check that no branch can enter a verdict sequence after its first instruction.
-(def xcl-verdict-linear ((lo i64) (hi i64) leaders)
-  (or (fx> lo hi) (and (not (has leaders lo)) (xcl-verdict-linear (fx+ lo 1) hi leaders))))
-
-;; The AArch64 ChaCha verdict must test both tag words from ctx+56. Pin the contiguous six-word sequence
-;; (tag pointer load, two tag loads, two XORs, ORR); the only variable encoding is the CBZ target.
-(def xcl-cc-verdict (cx (i i64) ins st (key i64))
-  (let ((sig (get cx "cc-verdict")) (off (fx- (at ins 11) 24)))
-    (or (null sig)
-      (and (fx>= off 0) (fx= key 8) (fx= (at ins 9) 10) (fx= (xcl-rv st 15) 3)
-        (xcl-verdict-linear (fx- i 5) i (get cx "lead"))
-        (string-eq-at (get cx "code") (fx+ (get cx "base") off) sig)))))
-
 ;; Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
 ;; Rejects secret (2), call-clobbered/undefined (15), and secret verdict (22/30) operands fail-closed.
 (def xcl-cond-chk (cx (i i64) ins st prev)
@@ -1114,9 +1104,9 @@
          (let ((cls (at ins 9)))
            (and (not (has (get cx "lead") i))
                 (if (equal (get cx "arch") "aarch64") (or (fx= cls 10) (fx= cls 11)) (or (fx= cls 5) (fx= cls 6)))))
-         (xcl-cc-verdict cx i ins st key))
+         (null (get cx "unreviewed")))
        (cons (put cx "vd" (put (get cx "vd") i t)) t))
-      (t (cons (xcl-err cx i "conditional branch on secret data") nil)))))
+      (t (cons (xcl-err cx i (cat "conditional branch on secret data" (let ((u (get cx "unreviewed"))) (if (null u) "" u)))) nil)))))
 
 ;; Conditional branch at i: count a verdict on this path (failing when one path takes more than the declared number,
 ;; e.g. a verdict inside an early-exit compare loop), then propagate both refined edges (or check external shim edge).
@@ -1339,6 +1329,7 @@
         (t
          (let* ((r (cond
                      ((fx= op 18) (xcl-shim-step-call st ins cx))
+                     ((fx>= op 25) (xcl-step-parts st (at ins 10) (get cx "av") nil))
                      ((fx>= op 19) (xcl-shim-step-op st ins i cx))
                      (t (xcl-step st ins (get cx "av")))))
                 (cm (get cx "catch-map"))
@@ -1397,6 +1388,22 @@
 (def xcl-resolve (im om (n i64) (addr i64) (i i64) lead errs)
   (xcl-resolve-ex im om n addr i lead errs "" (vec 2 0) nil))
 
+;; Where a composite AArch64 op (slot 10 lists its parts) is modeled in a leaf of `size` bytes and policy kind pk: a
+;; post-index pair load (25) in HW leaves; a literal load (26) only in probes, only from the runtime's envp slot (the
+;; "envp" entry of asym, see `xcl-envp-slot`) and with all 8 bytes outside the leaf.
+(def xcl-parts-ok-p (ins (pk i64) (addr i64) (size i64) asym) -> bool
+  (if (fx= (at ins 1) 25)
+    (fx< pk 4)
+    (let ((tgt (fx+ (at ins 11) (at ins 9))))
+      (and (fx= (at ins 1) 26) (fx= pk 0) (or (fx<= tgt -8) (fx>= tgt size))
+           (not (null asym)) (equal (get asym "envp") (fx+ addr tgt))))))
+
+;; Transfer of a composite op: its parts in order, each through the ordinary single-instruction rules.
+(def xcl-step-parts (st parts av errs)
+  (if (null parts) (cons st errs)
+    (let ((r (xcl-step st (car parts) av)))
+      (xcl-step-parts (car r) (cdr parts) av (xav-append-fast errs (cdr r))))))
+
 ;; Policy- and symbol-aware branch/call resolver.
 (def xcl-resolve-ex (im om (n i64) (addr i64) (i i64) lead errs (arch str) pol asym)
   (if (fx>= i n) (vec im lead errs)
@@ -1405,9 +1412,10 @@
            (ti (if br (get om (fx- (at ins 5) addr)) nil))
            (lead1 (if (or br (fx= op 6)) (put lead (fx+ i 1) t) lead)))
       (cond
-        ((and (fx< pk 4) (fx>= op 19))
+        ((if (fx>= op 25) (not (xcl-parts-ok-p ins pk addr (fx* 4 n) asym)) (and (fx< pk 4) (fx>= op 19)))
          (xcl-resolve-ex im om n addr (fx+ i 1) lead1
-           (cons (cat "+0x" (xcl-hex (at ins 11)) " " (at ins 6) ": forbidden or unmodeled instruction") errs)
+           (cons (cat "+0x" (xcl-hex (at ins 11)) " " (at ins 6) ": forbidden or unmodeled instruction"
+                   (let ((v (if (and (fx= op 26) (not (null asym))) (get asym "envp") nil))) (if (stringp v) v ""))) errs)
            arch pol asym))
         ((fx= op 18)
          (let* ((tnm (if (null asym) nil (get asym (at ins 5))))
@@ -1459,7 +1467,7 @@
                  ("rt_aead_aes256_cbc_hw" 1 0 (1 2 3 4 5 6 7 8 9))
                  ("rt_aead_chacha20_block_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-blk)
                  ("rt_aead_chacha20_xor_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-xor)
-                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1 strict-cc)
+                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1) ("rt_aead_chacha20_avx2" 1 1 (sha256 a64-chacha20-poly1305))
                  ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
                  ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0))
                '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
@@ -1479,9 +1487,9 @@
       (t (let ((p (xcl-policy-find tbl name)))
            (if (null p) (xcl-shim-policy-with arch name smap) p))))))
 
-;; Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
-;; probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
-;; pointer arguments with the ECC register and flag scrub.
+;; Policy of a known leaf: (vec kind max-verdicts [(sha256 hash...) of a pinned leaf, or GPR wipe list]), or nil
+;; for unknown symbols. Kind 0 is a probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer
+;; arguments, and 3 is pointer arguments with the ECC register and flag scrub.
 (def xcl-policy ((arch str) (name str))
   (xcl-policy-with arch name nil nil))
 
@@ -1574,7 +1582,8 @@
          (pk (at pol 0))
          (r (xcl-resolve-ex (at d 0) (at d 1) n addr 0 (put (map) 0 t) (at d 3) arch pol asym))
          (rc (xcl-shim-check-relas relas sym-shndx (at r 0) (at d 1) n addr size arch pk asym))
-         (r-errs (xav-append-fast (at rc 2) (at r 2)))
+         (pin-p (and (fx< pk 4) (fx> (len pol) 2) (xcl-pinned-p (at pol 2))))
+         (r-errs (xav-append-fast (if pin-p (xcl-pin-rela-errs relas sym-shndx addr size arch) nil) (xav-append-fast (at rc 2) (at r 2))))
          (lead (xcl-add-leaders (at r 1) (at rc 1)))
          (av (xcl-av-pol arch pol))
          (ctxk (if (equal arch "aarch64") 0 7))
@@ -1602,9 +1611,8 @@
                         (t nil))))
          (st0 (xcl-init-st (at av 0) init-regs))
          (extra (if (and (fx< pk 4) (fx> (len pol) 2)) (at pol 2) nil))
-         (strict-cc (eq extra 'strict-cc))
-         (cc-sig (if strict-cc (xcl-unhex "ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa" 0 nil) nil))
-         (cx0 (xcl-cx-new (list "cc-verdict" cc-sig "wipe-gprs" (if strict-cc nil extra)
+         (unrev (if pin-p (xcl-unreviewed (sub code p (fx+ p size)) arch (xcl-pin-of (at pol 2))) nil))
+         (cx0 (xcl-cx-new (list "unreviewed" unrev "wipe-gprs" (if pin-p nil extra)
                             "code" code "base" p "addr" addr "asym" asym "catch-map" (at rc 0)
                             "ins" (at r 0) "n" n "lead" lead "st" (put (map) 0 st0) "vis" (map) "wl" (list 0)
                             "errs" nil "eset" (map) "vd" (map) "seen" (map) "exits" 0 "pol" pol "av" av "arch" arch "sym" sym "size" size)
@@ -2487,7 +2495,8 @@
                  (dyn (xcl-shim-discover-dyn s arch syms et-rel relas smap0 sec-asym asym-all))
                  (smap (at dyn 0))
                  (dyn-names (at dyn 1))
-                 (asym-arg (if et-rel sec-asym asym-all))
+                 (envp (xcl-envp-slot s arch syms))
+                 (asym-arg (cond (et-rel sec-asym) ((null envp) asym-all) (t (put asym-all "envp" envp))))
                  (r (if (null want)
                       (xcl-run-syms s arch syms relas et-rel
                         (xav-append-fast (xcl-known-leaves arch) dyn-names) nil t 0 emap smap asym-arg)

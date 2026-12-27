@@ -719,7 +719,7 @@
     "    mcp(dec,pt,n);\n"
     "    if(ps(sf,key,klen,iv,12,aad,(i64)al,dec,(i64)n,dec,(i64)(n+16),dec+n,16)!=(i64)n||!meq(dec,ct,n)||!meq(dec+n,tag,16))return 12;\n"
     "    if(po(of,key,klen,iv,12,aad,(i64)al,dec,(i64)n,dec+n,16,dec,(i64)(n+16))!=(i64)n||!meq(dec,pt,n))return 13;\n"
-    "    if(n==17){mcp(bt,tag,16);bt[0]^=1;mset(dec,0x5a,40);mset(dec+1,0xcc,17);\n"
+    "    if(n==17)for(int b=0;b<16;b++){mcp(bt,tag,16);bt[b]^=1;mset(dec,0x5a,40);mset(dec+1,0xcc,17);\n"
     "      if(po(of,key,klen,iv,12,aad,(i64)al,ct,17,bt,16,dec+1,17)!=-2||dec[0]!=0x5a||dec[18]!=0x5a)return 14;\n"
     "      for(int j=0;j<17;j++)if(dec[1+j]!=0)return 15;}\n"
     "  }\n"

@@ -1,0 +1,358 @@
+;;; ============================================================================
+;;; Section 13c.2: what the leaf audit takes on trust (reviewed leaves, the environment pointer slot)
+;;; ============================================================================
+;;; Data flow cannot show two facts that `xa_irv_ct_leaf.aln` relies on: that the one secret-dependent branch of an AEAD open
+;;; leaf tests the authentication tag, and that the word a hardware probe loads at a fixed address is the public environment
+;;; pointer. This file pins the first to reviewed code by hash and ties the second to `_start` and a scan of the code. Both
+;;; follow the trust model stated there: they catch mistakes of our own compiler, not a hostile binary.
+
+;;; ---------------------------------------------------------------------------
+;;; Reviewed leaves
+;;; ---------------------------------------------------------------------------
+
+;; SHA-256 of every reviewed build of a pinned leaf. Its accept/reject branch is allowed in these exact instructions alone;
+;; every other leaf check still runs on it. What shows that the branch tests the tag is review, plus tests that run the leaf
+;; and check known answers and forged tags. After an intended change to a leaf:
+;;   1. review the new machine code of every build of it, and check that the builds do the same work;
+;;   2. run the tests named next to it and read their output: they skip parts and still exit 0 when qemu-aarch64, clang or
+;;      ld.lld is missing, and a skipped part shows nothing about its build;
+;;   3. replace all hashes of the leaf, not only the one the error printed, and leave none of the old ones.
+(def xcl-reviewed ((leaf sym)) -> (list str)
+  (case leaf
+    ;; Executables, then objects and what is linked from them; they differ only in seven adjacent loads or stores that
+    ;; executables merge into pairs. Tests, on AArch64: tests/crypto/chacha_otk_paths_test.aln and a64_simd_crypto_test.aln
+    ;; (executables), cabi_zero_copy_test.aln (objects).
+    ((a64-chacha20-poly1305)
+     (list "0e8dec9ec6aa526fb7ca4592a57ca75bfe18d5e45120187d9cd9e7ccc00dc7b8" "5f077465a2e77d9039f087132a864574b66afc34aefdeb808bcd1190ac3591f9"))
+    (else nil)))
+
+;; True when the third policy element x pins the leaf: `(sha256 leaf-or-hash...)`, whether or not the leaf name is known.
+(def xcl-pinned-p (x) -> bool (and (pairp x) (eq (car x) 'sha256)))
+
+;; Reviewed hashes named by a pin; an unknown name has none, so no build of the leaf passes.
+(def xcl-pin-of (x) -> (list str)
+  (cond ((null (cdr x)) nil) ((stringp (cadr x)) (cdr x)) (t (xcl-reviewed (cadr x)))))
+
+;; Nil when leaf bytes `code`, less the padding that aligns the next function, hash to one of `ok`, else what to do about it.
+(def xcl-unreviewed ((code str) (arch str) (ok (list str)))
+  (let ((hx (xcl-hex-bytes (sha256 (xcl-trim-nops code arch)) 0 nil)))
+    (if (member hx ok) nil
+      (cat " (this is not a reviewed build of the leaf: SHA-256 " hx "; if the change is intended, follow the steps at xcl-reviewed)"))))
+
+;; Code without its trailing AArch64 NOP words. x86-64 leaves are hashed whole.
+(def- xcl-trim-nops ((code str) (arch str)) -> str
+  (let ((n (fx- (len code) 4)))
+    (if (and (equal arch "aarch64") (fx>= n 0) (fx= (bytes-u32-at code n) 3573751839)) (xcl-trim-nops (sub code 0 n) arch) code)))
+
+;; Lower-case hex of the bytes of s from i.
+(def- xcl-hex-bytes ((s str) (i i64) acc) -> str
+  (if (fx>= i (len s)) (bytes-concat (reverse acc))
+    (xcl-hex-bytes s (fx+ i 1) (cons (cat (xcl-hex (fxshr (at s i) 4)) (xcl-hex (fxand (at s i) 15))) acc))))
+
+;; Errors for relocations of an ET_REL object that patch any byte of a pinned leaf: the linker would change hashed code.
+(def xcl-pin-rela-errs (rel-info (shndx i64) (addr i64) (size i64) (arch str)) -> (list str)
+  (let ((rs (if (and (vecp rel-info) (fx= (at rel-info 0) 1) (mapp (at rel-info 1))) (get (at rel-info 1) shndx) nil)))
+    (if (not (vecp rs)) nil
+      (xcl-pin-rela-loop rs (xcl-rela-lower-bound rs 0 (len rs) (fx- addr 7)) (fx- addr 0) (fx+ addr size) arch))))
+
+;; First relocation from index i on that overlaps [lo, hi), as a one-element error list.
+(def- xcl-pin-rela-loop (rs (i i64) (lo i64) (hi i64) (arch str)) -> (list str)
+  (if (or (fx>= i (len rs)) (fx>= (at (at rs i) 0) hi)) nil
+    (let ((o (at (at rs i) 0)))
+      (if (fx> (fx+ o (xcl-rela-patch-width arch (at (at rs i) 1))) lo)
+        (list (cat "+0x" (xcl-hex (xcl-max 0 (fx- o lo))) ": relocation inside a leaf that is pinned by hash (the linker would change reviewed code)"))
+        (xcl-pin-rela-loop rs (fx+ i 1) lo hi arch)))))
+
+;;; ---------------------------------------------------------------------------
+;;; The environment pointer slot
+;;; ---------------------------------------------------------------------------
+
+;; Address of the runtime slot holding the process environment pointer in an AArch64 executable s, nil when `_start` does
+;; not name one, or a message when other code may write it. No data symbol names the slot, so it is taken from `_start`
+;; (which must be the ELF entry point): the slot is where the straight-line entry code stores envp = sp + 8 + 8 * (argc + 1),
+;; computed from the initial stack the Linux ABI defines. `xcl-slot-ref` then checks that nothing else writes it.
+(def xcl-envp-slot ((s str) (arch str) syms)
+  (let* ((e (get syms "_start"))
+         (r (if (and (equal arch "aarch64") (vecp e) (fx= (bytes-u16-at s 16) 2) (equal (bytes-u64-at s 24) (at e 1)))
+              (xcl-envp-scan s (at e 0) (at e 1) (xcl-min 16 (fx/ (at e 2) 4)) (put (map) 31 (cons 'sp 0)))
+              nil))
+         (x (if (null r) -1 (xcl-slot-ref-secs s (car r) (cdr r) 0))))
+    (cond ((null r) nil) ((fx< x 0) (car r)) (t (cat " (the envp slot may also be written by the code at 0x" (xcl-hex x) ")")))))
+
+;; Walk at most k entry instructions at file offset p, address pc. r maps a register to (kind . n): sp + n, argc + n,
+;; envp, or the pc-relative address n. Returns (slot . address of the storing instruction); any other instruction, or a
+;; store elsewhere, ends the walk with nil.
+(def- xcl-envp-scan ((s str) (p i64) (pc i64) (k i64) r)
+  (if (fx<= k 0) nil
+    (let* ((w (bytes-u32-at s p)) (d (fxand w 31)) (a (get r (xcl-ab w 5 5))) (b (get r (xcl-ab w 16 5))) (i12 (xcl-ab w 10 12))
+           (rel (xcl-adr-v w pc))
+           (st (and (fx= (fxand w 4290772992) 4177526784) (pairp a) (eq (car a) 'pc)))
+           (v (cond
+                ((fx= (fxand w 4294967264) 4181722080) (cons 'argc 0))                                     ; ldr xd, [sp]
+                ((and (fx= (fxand w 4290772992) 2432696320) (pairp a)) (cons (car a) (fx+ (cdr a) i12)))   ; add xd, xn, #imm
+                ((and (fx= (fxand w 4292934656) 2332036096) (equal a (cons 'sp 8)) (equal b (cons 'argc 1)))
+                 (cons 'envp 0))                                                                           ; add xd, xn, xm, lsl #3
+                ((not (null rel)) (cons 'pc rel))
+                (t nil))))
+      (cond
+        ((and st (equal (get r d) (cons 'envp 0))) (cons (fx+ (cdr a) (fx* 8 i12)) pc))                   ; str xd, [xn, #imm]
+        (st (xcl-envp-scan s (fx+ p 4) (fx+ pc 4) (fx- k 1) r))
+        ((or (null v) (fx= d 31)) nil)
+        (t (xcl-envp-scan s (fx+ p 4) (fx+ pc 4) (fx- k 1) (put r d v)))))))
+
+;; Address held by xd after `adr` / `adrp` word w at pc, or nil for any other instruction.
+(def- xcl-adr-v ((w i64) (pc i64))
+  (let ((rel (fxor (fxshl (xcl-asx (xcl-ab w 5 19) 19) 2) (xcl-ab w 29 2))) (k (fxand w 2667577344)))
+    (cond ((fx= k 268435456) (fx+ pc rel)) ((fx= k 2415919104) (fx+ (fxand pc -4096) (fxshl rel 12))) (t nil))))
+
+;; `xcl-slot-ref` over every executable section from i on (0 when one lies outside the file).
+(def- xcl-slot-ref-secs ((s str) (slot i64) (ok i64) (i i64)) -> i64
+  (if (fx>= i (bytes-u16-at s 60)) -1
+    (let* ((sh (xcl-shdr s (bytes-u64-at s 40) i))
+           (x (cond ((fx= (fxand (at sh 1) 4) 0) -1) ((fx> (fx+ (at sh 3) (at sh 4)) (len s)) 0)
+                    (t (xcl-slot-ref s (at sh 3) (at sh 2) (fx/ (at sh 4) 4) slot ok (map))))))
+      (if (fx< x 0) (xcl-slot-ref-secs s slot ok (fx+ i 1)) x))))
+
+;; Address of the first of n instructions at file offset p, address pc, that may write the 8-byte slot, or -1; `_start`'s own
+;; store at `ok` is exempt. r maps a register to the link-time address it holds, built by adr / adrp and followed in address
+;; order. Such an address may only be used in the ways `xcl-slot-step` lists; every other instruction that reads it fails.
+;; Not seen, because the address is then no longer known at link time, or not known here:
+;;   - an address computed from two registers (an index, csel, an offset or address built by movz / movk), or by a store
+;;     with a register offset;
+;;   - an address that has been in memory (a literal pool included) or in a vector register, that another function received
+;;     or returned, or that stayed in x0..x7 over a call;
+;;   - an address that reaches its use on another path than address order: after b, br, ret or brk, or at a label that the
+;;     code above reaches with a different value in the register;
+;;   - writes by the kernel, and by code outside the executable sections of the file.
+(def- xcl-slot-ref ((s str) (p i64) (pc i64) (n i64) (slot i64) (ok i64) r) -> i64
+  (if (fx<= n 0) -1
+    (let* ((w (bytes-u32-at s p))
+           (nx (cond ((fx= (fx+ pc 4) ok) (xcl-ldr-self (fxand w 31))) ((fx> n 1) (bytes-u32-at s (fx+ p 4))) (t 0)))
+           (r1 (if (fx= pc ok) r (xcl-slot-step w pc nx slot r))))
+      (if (null r1) pc (xcl-slot-ref s (fx+ p 4) (fx+ pc 4) (fx- n 1) slot ok r1)))))
+
+;; The word `ldr xd, [xd]`.
+(def- xcl-ldr-self ((d i64)) -> i64 (fx+ 4181721088 (fx* 33 d)))
+
+;; Record in r that xd holds address v (nil = unknown). The slot's own address is accepted only when the next word nx loads
+;; through it into the same register, so it never lives longer; nil otherwise.
+(def- xcl-slot-put (r (d i64) v (nx i64) (slot i64))
+  (if (and (not (null v)) (fx>= v slot) (fx< v (fx+ slot 8)) (not (fx= nx (xcl-ldr-self d)))) nil (put r d v)))
+
+;; r after word w at pc (next word nx), or nil when w uses a tracked address in a way not listed here:
+;;   - add, sub, and, orr, eor with an immediate (flag-setting or not) and 64-bit mov: the result is computed;
+;;   - loads and stores that `xcl-slot-ls` knows, when they cannot write the slot;
+;;   - uses that give no address: compares, cbz / tbz, being stored as data, arithmetic with a second register.
+(def- xcl-slot-step ((w i64) (pc i64) (nx i64) (slot i64) r)
+  (let* ((cls (xcl-ab w 25 4)) (d (fxand w 31)) (rn (xcl-ab w 5 5)) (rm (xcl-ab w 16 5)) (c (get r rn)) (m (get r rm)))
+    (cond
+      ((fx< cls 4) nil)
+      ((fx= (fxand cls 14) 8) (xcl-slot-imm w pc nx slot r))
+      ((fx= (fxand cls 14) 10)
+       (cond
+         ;; b, br, ret, brk: what follows is reached from elsewhere.
+         ((or (fx= (fxand w 4227858432) 335544320) (fx= (fxand w 4292870175) 3558866944)
+              (and (fx= (fxand w 4261412864) 3590324224) (not (fx= (fxand w 4294966303) 3594452992))))
+          (map))
+         ;; bl, blr: the callee may return a value in any of x0..x7.
+         ((or (fx= (fxand w 4227858432) 2483027968) (fx= (fxand w 4294966303) 3594452992)) (xcl-forget r 7))
+         ((not (fx= (fxand w 4290772992) 3573547008)) r)
+         ((fx= (xcl-ab w 21 1) 1) (put r d nil))                        ; mrs
+         (t (if (null (get r d)) r nil))))                              ; msr, dc, ic
+      ((fx= (fxand cls 5) 4) (xcl-slot-ls w slot r))
+      ((fx= (fxand cls 7) 7) (if (xcl-simd-gpr-p w) (put r d nil) r))
+      ((fx= (fxand w 4292935648) 2852127712) (if (fx= d 31) r (xcl-slot-put r d m nx slot)))
+      ((or (fx= d 31) (fx= (fxand w 534773760) 440401920)) r)            ; cmp, tst, ccmp
+      ((fx= (fxand w 534773760) 444596224) (put r d nil))              ; csel: one of two values
+      ;; One operand and xzr, or one operand alone: still a link-time address, in a form not followed.
+      ((or (and (not (null c)) (or (fx= rm 31) (fx= (fxand w 2145386496) 1522532352))) (and (not (null m)) (fx= rn 31))
+           (and (fx= (xcl-ab w 24 5) 27) (or (fx= rn 31) (fx= rm 31)) (not (null (get r (xcl-ab w 10 5))))))
+       nil)
+      (t (put r d nil)))))
+
+;; True when SIMD / FP word w writes a general register: umov, smov, and fcvt* or fmov to one (integer or fixed-point form).
+(def- xcl-simd-gpr-p ((w i64)) -> bool
+  (let ((o (xcl-ab w 16 3)))
+    (or (fx= (fxand w 3219188736) 234892288)
+        (and (or (fx= (fxand w 2132868096) 505413632) (fx= (fxand w 2132803584) 503316480)) (not (fx= o 2)) (not (fx= o 3)) (not (fx= o 7))))))
+
+;; r without registers 0..n.
+(def- xcl-forget (r (n i64)) (if (fx< n 0) r (xcl-forget (put r n nil) (fx- n 1))))
+
+;; `xcl-slot-step` for data processing with an immediate. An address in a form not followed (32-bit, movk, bitfield, extr,
+;; tagged add) or moved to sp fails.
+(def- xcl-slot-imm ((w i64) (pc i64) (nx i64) (slot i64) r)
+  (let* ((k (xcl-ab w 23 3)) (d (fxand w 31)) (c (get r (xcl-ab w 5 5))) (opc (xcl-ab w 29 2)) (a (xcl-adr-v w pc))
+         (v (cond
+              ((not (null a)) a)
+              ;; movk, bfm: xd is an input too.
+              ((or (fx= k 5) (and (fx= k 6) (fx= opc 1) (null c))) (if (and (or (fx= k 6) (fx= opc 3)) (not (null (get r d)))) 'bad nil))
+              ((and (fx= k 7) (not (null (get r (xcl-ab w 16 5))))) 'bad)
+              ((null c) nil)
+              ((fx= (xcl-ab w 31 1) 0) 'bad)
+              ((fx= k 2) (let ((i (fxshl (xcl-ab w 10 12) (fx* 12 (xcl-ab w 22 1))))) (if (fx< opc 2) (fx+ c i) (fx- c i))))
+              ((fx= k 4)
+               (let ((i (xcl-bm-mask (xcl-ab w 22 1) (xcl-ab w 16 6) (xcl-ab w 10 6) 0 0)))
+                 (cond ((fx= opc 1) (fxor c i)) ((fx= opc 2) (fxxor c i)) (t (fxand c i)))))
+              (t 'bad))))
+    (cond
+      ((eq v 'bad) nil)
+      ;; A page base is no use of what lies at offset 0 of the page, even if that is the slot.
+      ((fx< d 31) (if (and (not (null a)) (fx= (xcl-ab w 31 1) 1)) (put r d v) (xcl-slot-put r d v nx slot)))
+      ((or (null v) (not (null a)) (fx= opc 3) (and (fx= k 2) (fx= opc 1))) r)
+      (t nil))))
+
+;; Bits 0..59 of the logical immediate (n, immr, imms), from bit i on.
+(def- xcl-bm-mask ((n i64) (immr i64) (imms i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i 60) acc (xcl-bm-mask n immr imms (fx+ i 1) (if (xca-bm-bit n immr imms i) (fxor acc (fxshl 1 i)) acc))))
+
+;; `xcl-slot-step` for loads and stores. A tracked base is accepted with an immediate offset and no writeback, for ordered,
+;; exclusive and atomic accesses at the base itself, and with a register offset; a store must miss the slot.
+(def- xcl-slot-ls ((w i64) (slot i64) r)
+  (let* ((c (get r (xcl-ab w 5 5))) (d (fxand w 31)) (v (xcl-ab w 26 1)) (sz (xcl-ab w 30 2)) (opc (xcl-ab w 22 2)) (g (fxand w 989855744))
+         (sc (if (fx= (fx+ v (fxshr opc 1)) 2) 4 sz)) (st (fx= (if (fx= v 1) (fxand opc 1) opc) 0)) (rt (if (or (fx= v 1) st (and (fx= sz 3) (fx= opc 2))) 31 d))
+         (ps (cond ((fx= v 1) (fx+ 2 sz)) ((fx= sz 2) 3) (t 2))) (l (fx= (fxand opc 1) 1))
+         ;; (vec offset width store-p loaded-register loaded-register), or nil for every other form.
+         (f (cond
+              ((fx= g 402653184) (vec 0 0 nil (if (or (fx= v 1) (fx= sz 3)) 31 d) 31))
+              ((fx= g 956301312) (vec (fxshl (xcl-ab w 10 12) sc) (fxshl 1 sc) st rt 31))
+              ((fx= (fxand w 991955968) 939524096) (vec (xcl-asx (xcl-ab w 12 9) 9) (fxshl 1 sc) st rt 31))
+              ((fx= (fxand w 991955968) 941623296) (vec 0 0 nil rt 31))                      ; indexed: see `xcl-slot-ref`
+              ((and (fx= (fxand w 998244352) 687865856) (not (and st (fx= sz 1) (fx= v 0))))    ; not stgp
+               (vec (fxshl (xcl-asx (xcl-ab w 15 7) 7) ps) (fxshl 2 ps) (not l) (if (and l (fx= v 0)) d 31) (if (and l (fx= v 0)) (xcl-ab w 10 5) 31)))
+              ;; Exclusive, ordered and compare-and-swap (which also stores when bit 22 is set), then the other atomics.
+              ((fx= (fxand w 1056964608) 134217728)
+               (let ((cas (and (fx= (xcl-ab w 21 1) 1) (or (fx>= opc 2) (fx< sz 2)))))
+                 (vec 0 16 (or cas (not l)) (cond (cas (xcl-ab w 16 5)) (l d) ((fx< opc 2) (xcl-ab w 16 5)) (t 31)) 31)))
+              ((fx= (fxand w 1059064832) 941621248) (vec 0 8 t d 31))
+              (t nil))))
+    (cond
+      ;; memset, memcpy and tag stores also address memory through xd and xm.
+      ((and (null f) (or (not (null c)) (and (fx= g 419430400) (or (not (null (get r d))) (not (null (get r (xcl-ab w 16 5)))))))) nil)
+      ;; A load with writeback, off a base that is not tracked, still overwrites its targets.
+      ((null f)
+       (cond
+         ((fx= v 1) r)
+         ((fx= (fxand w 973078528) 671088640) (if l (put (put r d nil) (xcl-ab w 10 5) nil) r))
+         ((and (fx= g 939524096) (not st)) (put r d nil))
+         (t r)))
+      ((and (not (null c)) (not (fx= g 402653184)) (at f 2) (fx< (fx+ c (at f 0)) (fx+ slot 8)) (fx> (fx+ (fx+ c (at f 0)) (at f 1)) slot)) nil)
+      (t (put (put r (at f 3) nil) (at f 4) nil)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Self-tests
+;;; ---------------------------------------------------------------------------
+
+;; Self-test of the pinned leaf rule: the reviewed hash admits the accept/reject branch, nothing else. A small leaf passes
+;; under its own hash with or without alignment NOPs after it, fails under the shipped hashes or after any change, and its
+;; other leaks are found even with a matching hash.
+(def xcl-pin-selftest-ok-p () -> bool
+  (let* ((aud (lambda ((hx str) pol) -> str
+                (let* ((c (xcl-unhex hx 0 nil)) (r (xcl-audit c 0 (len c) 4194304 "aarch64" "rt_aead_chacha20_avx2" pol)))
+                  (if (at r 0) "pass" (str (at r 1))))))
+         (run (lambda ((hx str) (as str)) -> str
+                (aud hx (if (equal as "") (xcl-policy "aarch64" "rt_aead_chacha20_avx2")
+                          (vec 1 1 (list 'sha256 (xcl-hex-bytes (sha256 (xcl-unhex as 0 nil)) 0 nil)))))))
+         (says (lambda ((s str) (w str)) -> bool (fx>= (string-find s w 0) 0))) (own (lambda ((h str)) -> str (run h h))) (fix "follow the steps at xcl-reviewed")
+         (a "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c0035fd6"))
+    (and (equal (own a) "pass") (says (run a "") fix) (says (run a "") "conditional branch on secret data") (says (run (cat "1f2003d5 " a) a) fix)
+         (equal (run (cat a " 1f2003d5 1f2003d5") a) "pass")
+         (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 260000b4 c0035fd6") "conditional branch on secret data")
+         (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c16966f8 c0035fd6") "secret-indexed memory access")
+         (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c001c03d c0035fd6") "secret left in v0")
+         (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 68ffffb4 c0035fd6") "more than the declared 1")
+         (null (xcl-unreviewed "abc" "x86-64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+         (fx= (len (xcl-reviewed 'a64-chacha20-poly1305)) 2) (not (xcl-pinned-p '(1 2 3)))
+         ;; An unknown or missing pin name must not switch the check off.
+         (says (aud a (vec 1 1 '(sha256 no-such-leaf))) fix) (says (aud a (vec 1 1 '(sha256))) fix))))
+
+;; Self-test of the envp slot rule: the entry code that names the slot (ADR and ADRP forms) and variants storing something
+;; else, then probe literals that hit the slot, miss it, overlap the leaf, or sit in a leaf that is not a probe.
+(def- xcl-envp-selftest-ok-p () -> bool
+  (let* ((slot (lambda ((hx str)) -> any (let* ((c (xcl-unhex hx 0 nil)) (r (xcl-envp-scan c 0 4194720 (fx/ (len c) 4) (put (map) 31 (cons 'sp 0))))) (if (null r) nil (car r)))))
+         (pre "f30340f9 f4230091 90ce1d10 130200f9 90ce1d10 140200f9 ")
+         (lit (lambda ((nm str) (hx str) (off i64)) -> bool
+                (let ((c (xcl-unhex hx 0 nil)))
+                  (not (null (at (xcl-audit-ex c 0 (len c) 4194304 "aarch64" nm (xcl-policy "aarch64" nm)
+                                   (put (map) "envp" (fx+ 4194304 off)) nil -1) 0))))))
+         (pb "rt_aead_hw_probe"))
+    (and (equal (slot (cat pre "60060091 800e008b 50ce1d10 000200f9")) 4438920)
+         (equal (slot (cat pre "60060091 800e008b d00100f0 10222e91 000200f9")) 4438920)
+         (equal (slot "f30340f9 f4230091 60060091 800e008b d00100f0 00c605f9") 4438920)
+         (null (slot (cat pre "60020091 800e008b 50ce1d10 000200f9"))) (null (slot (cat pre "60060091 800a008b 50ce1d10 000200f9")))
+         (null (slot (cat pre "60060091 800e008b 50ce1d10 140200f9"))) (null (slot (cat pre "00000094 60060091 800e008b 50ce1d10 000200f9")))
+         (null (slot "f30740f9 f4230091 60060091 800e008b 50ce1d10 000200f9")) (null (slot "f30340f9 f4430091 60060091 800e008b 50ce1d10 000200f9"))
+         (lit pb "09800058 290000b4 c0035fd6" 4096) (not (lit pb "09800058 290000b4 c0035fd6" 4104))
+         (lit pb "c9ffff58 c0035fd6" -8) (not (lit pb "e9ffff58 c0035fd6" -4))
+         (lit pb "49000058 c0035fd6" 8) (not (lit pb "29000058 c0035fd6" 4)) (not (lit pb "09800018 c0035fd6" 4096))
+         (not (lit "rt_sha256_blocks_shani" "09800058 c0035fd6" 4096)))))
+
+;; Small ELF image for the self-tests: _text_ at file offset 448, then .strtab, .symtab `sm` and .rela.text `rl` (either may be
+;; empty). Section addresses are 4194304 + offset in an executable (et 2) and 0 in an object (et 1).
+(def- xcl-pin-st-elf ((et i64) (ent i64) (tx str) (sm str) (rl str)) -> str
+  (let* ((w2 xcl-st-u16) (w4 xcl-st-u32) (w8 (lambda ((v i64)) -> str (xcl-st-u64 v nil))) (z (bytes-byte 0)) (st (cat z "_start" z "other" z))
+         (o1 (fx+ 448 (len tx))) (o2 (fx+ o1 (len st))) (o3 (fx+ o2 (len sm))) (n (fx+ o3 (len rl)))
+         (sec (lambda ((ty i64) (fl i64) (o i64) (k i64) (lk i64) (es i64)) -> str
+                (cat (w4 0) (w4 ty) (w8 fl) (w8 (if (or (fx= fl 0) (fx= et 1)) 0 (fx+ 4194304 o))) (w8 o) (w8 k) (w4 lk) (w4 (if (fx= ty 4) 1 0)) (w8 8) (w8 es)))))
+    (cat (bytes-byte 127) "ELF" (w2 258) (bytes-byte 1) (xcl-st-z 9) (w2 et) (w2 183) (w4 1) (w8 ent) (w8 64) (w8 128) (w4 0) (w2 64) (w2 56) (w2 1) (w2 64)
+      (w2 5) (w2 0) (w4 1) (w4 5) (w8 0) (w8 4194304) (w8 4194304) (w8 n) (w8 n) (w8 65536) (xcl-st-z 72) (sec 1 6 448 (len tx) 0 0) (sec 3 0 o1 (len st) 0 0)
+      (sec (if (fx= (len sm) 0) 1 2) 0 o2 (len sm) 2 24) (sec (if (fx= (len rl) 0) 1 4) 0 o3 (len rl) 3 24) tx st sm rl)))
+
+;; Symbol table with the null entry and one function per (name-offset value size) row; name 1 is "_start", 8 is "other".
+(def- xcl-pin-st-syms (rows) -> str
+  (cat (xcl-st-z 24) (bytes-concat (xcl-mapl (lambda ((r list)) -> str
+                                          (cat (xcl-st-u32 (car r)) (xcl-st-u16 2) (xcl-st-u16 1) (xcl-st-u64 (nth 1 r) nil) (xcl-st-u64 (nth 2 r) nil))) rows))))
+
+;; Self-test of `xcl-envp-slot` on ELF images whose entry code (address 4194752) stores envp, then runs `tail`. A wrong entry
+;; point, missing, duplicate or stripped symbols and ET_REL name no slot; a tail that may write the slot fails.
+(def xcl-envp-elf-selftest-ok-p () -> bool
+  (let* ((e 4194752)
+         (slot (lambda ((et i64) (ent i64) (rows list) (tail str)) -> any
+                 (let* ((tx (xcl-unhex (cat "f30340f9f423009190ce1d10130200f990ce1d10140200f960060091800e008b50ce1d10000200f9c0035fd6" tail) 0 nil))
+                        (s (xcl-pin-st-elf et ent tx (if (null rows) "" (xcl-pin-st-syms rows)) "")) (r (xcl-elf s)))
+                   (if (stringp r) 'unreadable (xcl-envp-slot s (at r 0) (at r 1))))))
+         (all (lambda ((good bool) (xs (list str))) -> bool
+                (xav-list-fold (lambda ((a bool) (x str)) -> bool
+                                 (and a (let ((r (slot 2 e (list (list 1 e 40)) x))) (if good (equal r 4438952) (stringp r))))) t xs))))
+    (and (equal (slot 2 e (list (list 1 e 40)) "") 4438952) (null (slot 2 (fx+ e 4) (list (list 1 e 40)) "")) (null (slot 2 e (list (list 8 e 40)) ""))
+         (null (slot 2 e (list (list 1 e 40) (list 1 (fx+ e 4) 40)) "")) (eq (slot 2 e nil "") 'unreadable) (null (slot 1 0 (list (list 1 0 40)) ""))
+         ;; Accepted: loads through the slot, exact offsets around it, tagging, compares, and accesses to its neighbours.
+         (all t (list "e1cd1d10210040f9a2cd1d58" "c10100f021a02e91210040f9c30100f063d445f9" "61cd1d10200400f9200c00f9220840f9239040a9"
+                     "61cd1d10410040f9200800f9" "61cd1d10c0035fd6200800f9" "61ce1d1020fcdfc820fc9fc820fc5fc820fc02c8"
+                     "61cd1d10a1031ff83f0002eb3f0840f222084092230440b2210000b4240c058b2600879a" "a1311d10206822f82068623840682138"
+                     "61cd1d10010080d2200800f9" "61cd1d1001000094610840a9200800f9" "61cd1d10200880f9" "a0cd1d100100009400fc48d3"
+                     "a0cd1d10000020d401e87bd3" "a2cd1d1042009f9a" "61cd1d1022fce0c82300e0f8228020f824cd1d1085187fc8"
+                     ;; The register is overwritten: from a vector register, or by a load with writeback.
+                     "a1cd1d100100669e21f874d3" "a1cd1d10213c040e610c7cb3" "a1cd1d100100789e200400f9"
+                     "a1cd1d10410441f8200400f9" "a1cd1d104304c1a8200400f9" "a1cd1d10430440a9200400f9"
+                     ;; An indexed store near the slot, as into a table next to it.
+                     "c00100f0036822f8"))
+         ;; The slot at the start of a page: ADRP alone gives its address, which its neighbours use too.
+         (fx= (xcl-slot-ref (xcl-unhex "c10100f0220440f9220800f9230040f9" 0 nil) 0 4194304 4 4435968 0 (map)) -1)
+         (xav-list-fold (lambda ((a bool) (x str)) -> bool (and a (fx> (xcl-slot-ref (xcl-unhex x 0 nil) 0 4194304 (fx/ (len x) 8) 4435968 0 (map)) 0))) t
+           (list "c10100f0200000f9" "c10100f0e20301aa" "c10100f021000091200000f9"))
+         ;; Rejected: a store in every addressing form, the slot's address built by every followed operation, and unlisted uses.
+         (all nil (list "e1cd1d10200000f9" "e1cd1d101f2003d5210040f9" "e1cd1d10220040f9" "61cd1d10200800f9" "c10100f021a02e91200000f9"
+                       "c10100f020d405f9" "61cd1d10228c00a9" "61ce1d10213000d120000039" "21cd1d10208400ad" "c1cd1d70200000b8" "21c61d10208c0ff8"
+                       "e1dd1d102008a0a9" "21be1d1020881fa8" "21c61d1020880ff8" "20ce1d10018c1ff8" "a1cd1d10208400f8" "e1cb1d1020709f4c"
+                       "a1cd1d10208440f8" "c1cd1d10228020f8" "c1cd1d1022fce0c8" "c1cd1d103f00e0b8" "a1cd1d10200823c8" "e1cd1d1020fc9fc8"
+                       "c1cd1d1020fc03c8" "e1cc1d10218000b1200000f9" "e1ce1d10218000f1200000f9" "e1b11d10210879b2200000f9" "e1b11d10210879d2200000f9"
+                       "e1cd1d7021f07d92200000f9" "a1cd1d1021740bd5" "a1cd1d10e20301aa400400f9" "a1cd1d1021001f8b200400f9" "a1cd1d10e20701aa"
+                       "a1cd1d1021200011" "a1cd1d10010080f2" "a1cd1d1021fc40d3" "a1cd1d10219c40d3" "a1cd1d103f000091" "a1cd1d10210cc0da"
+                       "c00100f0036822f801d405f9" "a0cd1d10036862f8010400f9" "a1cd1d104104c13c200400f9" "a1cd1d104100c03d200400f9" "a1cd1d10410080f9200400f9"
+                       "2150bf04" "a9cd1d1001000094200500f9" "b3cd1d1040003fd6600600f9" "a1cd1d10200000b4200400f9"
+                       ;; The same register number, but the address stays; then caspa, setp, cpyfp, stgp, bfc and extr.
+                       "a1cd1d104100679e200400f9" "a1cd1d104100629e200400f9" "a1cd1d10418440fc200400f9" "a1cd1d10418400f8200400f9"
+                       "a0cd1d10047c6248" "a0cd1d102004c219" "a0cd1d1040040119" "a0cd1d10020c0069" "a0cd1d10e01b56b3" "a1cd1d106200c193")))))
+
+;; Self-test of the relocation rule on ELF objects: a pinned leaf at .text + 8 passes with relocations that end before it or
+;; start after it, and fails with one on its first, an inner or its last word, or one that reaches into it.
+(def xcl-pin-rela-selftest-ok-p () -> bool
+  (let* ((leaf (xcl-unhex "ef0300aaee1d40f9c61d40a9080106ca290107ca080109aa280000b4c0035fd6" 0 nil)) (nop (xcl-unhex "1f2003d5 1f2003d5" 0 nil)) (n (len leaf))
+         (pol (vec 1 1 (list 'sha256 (xcl-hex-bytes (sha256 leaf) 0 nil))))
+         (run (lambda ((off i64) (ty i64)) -> i64
+                (let* ((s (xcl-pin-st-elf 1 0 (cat nop leaf nop) (xcl-pin-st-syms (list (list 1 8 n))) (cat (xcl-st-u64 off nil) (xcl-st-u32 ty) (xcl-st-u32 1) (xcl-st-u64 0 nil))))
+                       (pe (xcl-elf s)) (e (get (at pe 1) "_start"))
+                       (r (xcl-audit-ex s (at e 0) (at e 2) (at e 1) "aarch64" "_start" pol (map) (at pe 2) 1)))
+                  (cond ((at r 0) 1) ((xcl-errs-has (at r 1) "pinned by hash") 0) (t -1))))))
+    (and (fx= (run 4 277) 1) (fx= (run (fx+ 8 n) 277) 1) (fx= (run 8 277) 0) (fx= (run 20 277) 0) (fx= (run (fx+ 4 n) 277) 0) (fx= (run 4 257) 0))))

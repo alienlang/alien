@@ -124,6 +124,12 @@
   (let ((r (xct-mk (xct-s old) (xct-kz old) (xct-ko old) nil (or (fx<= imm 4095) (fx>= imm 61440)) nil nil)))
     (if (fx<= imm 32767) (xct-with-nn r) r)))
 
+;; movk into bits 0..47 giving r: bits 48..63 of old are kept, and they alone decide its sign and whether it is a
+;; signed 61-bit (bits 60..63 agree) or 60-bit (bits 59..63 agree) value, so those facts of old carry over.
+(def- xca-movk-low (r old)
+  (let* ((r1 (if (xct-fx old) (put r 4 t) r)) (r2 (if (xct-f60 old) (put r1 14 t) r1)))
+    (if (xct-nn old) (xct-with-nn r2) r2)))
+
 ;; Public value of a wide constant u (any integer, read as the signed 64-bit register value it denotes): exact when
 ;; that value is a fixnum, else only its low 16 bits lo.
 (def xca-wide-av (u (lo i64))
@@ -155,11 +161,36 @@
                   ((eq op 'movz) (xca-wide-av u (if (fx= hw 0) imm 0)))
                   ((eq op 'movn) (xca-wide-av (- -1 u) (if (fx= hw 0) (fxxor imm 65535) 65535)))
                   ((and (fx= hw 0) (xct-hz old)) (xca-keep-rs (xct-const imm) old))
-                  ((fx= hw 0) (xca-keep-rs (xct-mk (xct-s old) (fxxor imm 65535) imm nil nil nil nil) old))
+                  ((fx= hw 0) (xca-keep-rs (xca-movk-low (xct-mk (xct-s old) (fxxor imm 65535) imm nil nil nil nil) old) old))
                   ((xct-known-p old) (xca-keep-rs (xca-wide-av (+ (xct-ko old) u) (xct-ko old)) old))
                   ((fx= hw 3) (xca-keep-rs (xca-movk-top old imm) old))
-                  (t (xca-keep-rs (xct-mk (xct-s old) (xct-kz old) (xct-ko old) nil nil nil nil) old)))))
+                  (t (xca-keep-rs (xca-movk-low (xct-mk (xct-s old) (xct-kz old) (xct-ko old) nil nil nil nil) old) old)))))
         (values c (xca-wz st d r (xcb-fresh idx)) 0 nil)))))
+
+;; Self-test of the facts kept across movk: a constant built by patching the low halfwords of another constant stays a
+;; fixnum, while a patched top halfword, an out-of-range constant and a secret keep their own class and taint. The
+;; 60-bit fact is pinned on both sides of 2^59 and -2^59, where the 61-bit fact holds either way.
+(def xca-movk-selftest-ok-p () -> bool
+  (let* ((run (lambda (self av xs)
+                (if (null xs) av
+                  (bind (_c st _k _x)
+                    (xca-step-movw (map) (xca-wz (vec (map) (map) nil (map)) 16 av nil) (car xs) 0)
+                    (self self (xca-rz st 16) (cdr xs))))))
+         (v (run run (xct-pub) '((movz 16 44410 0) (movk 16 30250 1) (movk 16 20560 2) (movk 16 3 3))))
+         (low '((movk 16 32850 0) (movk 16 49155 1) (movk 16 53060 2)))
+         (w (run run v low))
+         (f60s (lambda ((op sym) (imm i64)) -> (list bool)
+                 (let ((x (run run (xct-pub) (list (list op 16 imm 3) '(movk 16 7 1)))) (y (run run (xct-pub) (list (list op 16 imm 3) '(movk 16 7 0)))))
+                   (list (and (not (null (xct-fx x))) (not (null (xct-fx y)))) (not (null (xct-f60 x))) (not (null (xct-f60 y)))))))
+         (top (run run w '((movk 16 4096 3))))
+         (neg (run run (run run w '((movk 16 65535 3))) low))
+         (sec (run run (xct-sec) low)))
+    (and (xct-fx w) (xct-nn w) (null (xct-s w)) (fx= (xct-ko w) 32850) (null (xct-f60 w))
+         (equal (f60s 'movz 2047) '(t t t)) (equal (f60s 'movz 2048) '(t nil nil))
+         (equal (f60s 'movn 2047) '(t t t)) (equal (f60s 'movn 2048) '(t nil nil))
+         (null (xct-fx top)) (null (xct-fx (run run top low))) (null (xct-f60 (run run top low)))
+         (xct-fx neg) (null (xct-nn neg))
+         (xct-s sec) (null (xct-fx sec)) (null (xct-nn sec)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Integer data processing
