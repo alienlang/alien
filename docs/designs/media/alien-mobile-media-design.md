@@ -6,7 +6,7 @@ Wave-gated reviewed addenda: PNG Phase P2 + deflate (W4), camera filter/YUV/admi
 
 ## 0. Scope and Ownership
 
-- **Owned:** `lib/image_mods/png*.aln`, `lib/webp_mods/webp*.aln`, `lib/image*.aln`, new `lib/media_*.aln`, `lib/image_mods/gif_quant.aln` (maintenance only), `tests/media/`, `tests/data/media/`, `bench/media/`, `bench/verify/media/`, and media stdlib tests ([`png_test.aln`](../../../tests/stdlib/media/png_test.aln), [`image_test.aln`](../../../tests/stdlib/media/image_test.aln) , [`image_scale_test.aln`](../../../tests/stdlib/media/image_scale_test.aln) ,
+- **Owned:** `lib/image_mods/png*.aln`, `lib/webp_mods/webp*.aln`, `lib/image*.aln`, new `lib/media_mods/media_*.aln`, `lib/image_mods/gif_quant.aln` (maintenance only), `tests/media/`, `tests/data/media/`, `bench/media/`, `bench/verify/media/`, and media stdlib tests ([`png_test.aln`](../../../tests/stdlib/media/png_test.aln), [`image_test.aln`](../../../tests/stdlib/media/image_test.aln) , [`image_scale_test.aln`](../../../tests/stdlib/media/image_scale_test.aln) ,
   [`gif_webp_test.aln`](../../../tests/stdlib/media/gif_webp_test.aln) , [`gif_webp_hostile_test.aln`](../../../tests/stdlib/media/gif_webp_hostile_test.aln) ).
 - **Kept stable:** Downstream consumers (`jpeg`, `gif*`, `bmp`, `qr.qr_render`, `raster`, `raytrace`, `vision.*`, `browser`). Untouched: `src/`, `lib/touch/`, `ext/touch/`, `lib/browser/`, `lib/compressors_mods/deflate.aln` (hand-off in Section 6.4), crypto.
 - **Announced shared wiring:** `Makefile` (`MEDIA_LEAN_FILES`, `VERIFY_DOMAIN_FILES`, `test-media`, `bench-media` ), [`tests/run_pkg_test.aln`](../../../tests/run_pkg_test.aln) , [`tools/xa_run_tests_lib.aln`](../../../tools/xa_run_tests_lib.aln) , [`tools/scripts/check-test-hygiene.aln`](../../../tools/scripts/check-test-hygiene.aln) , [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) ,
@@ -57,13 +57,13 @@ Directional throughput vs libyuv (reused dest / fresh alloc): bilinear 1080p->72
 
 ## 4. Architecture
 
-- **4.1 Frame model (`lib/media_frame.aln`):** Backing `vec` of `u8-vec` + validated plane descriptors (`rgba8`, `bgra8`, `rgba8-premul` [from `premultiply` only], `rgb8`, `gray8`, `nv12`, `nv21`, `i420`, `yuv420-888` strides 1/2). Single validating constructor `frame-make` checks `FrameLimits`, plane spans, non-overlapping Y/U/V intervals, and slot union budget. `PipelineLimits` bounds working bytes & work units. `img/Image`
+- **4.1 Frame model (`lib/media_mods/media_frame.aln`):** Backing `vec` of `u8-vec` + validated plane descriptors (`rgba8`, `bgra8`, `rgba8-premul` [from `premultiply` only], `rgb8`, `gray8`, `nv12`, `nv21`, `i420`, `yuv420-888` strides 1/2). Single validating constructor `frame-make` checks `FrameLimits`, plane spans, non-overlapping Y/U/V intervals, and slot union budget. `PipelineLimits` bounds working bytes & work units. `img/Image`
   conversions live in `media_image` so Wasm32 pipeline builds avoid importing `image`.
 - **4.2-4.3 PNG decode Phase P1 (W2) & Phase P2 (W4 addendum):** W2 keeps inflate unchanged ([`zlib-inflate-png-slices`](../../../lib/image_mods/png_zlib.aln#L1620), [`zlib-decompress-budget`](../../../lib/compressors_mods/deflate.aln#L1610) , [`lib/image_mods/png.aln`](../../../lib/image_mods/png.aln) , [`lib/image_mods/png_zlib.aln`](../../../lib/image_mods/png_zlib.aln) , [`lib/store/crdt_rga.aln`](../../../lib/store/crdt_rga.aln) parity), validates `PngSpec` & `png-expected-bytes`, specializes `bpp 1..4` with
   `strbuf-push-u32!/u16!`, 4-lane SWAR Up/Average, branchless Paeth, image-level palette & 256-entry sub-byte LUTs, and immediate Adam7 scatter. W4 adds incremental streaming inflate (separate 32 KiB filtered-byte history) only if `>= 10%` faster on 12 MP.
 - **4.4-4.5 WebP (W7-W9 addenda):** W7 unifies VP8L color-cache + multi-group Huffman fast loop, exact pre-allocation Huffman table bounds (CVE-2023-4863 class), and 12 MP support; W8 specifies RFC 6386 VP8 lossy decoder (bit-exact YUV + pinned C RGB), RFC 9649 container, `ALPH`, and bounded animation fold; W9 specifies staged VP8L & PNG encoders.
 
-### 4.6 Camera pipeline (`lib/media_*.aln`, Wave 5)
+### 4.6 Camera pipeline (`lib/media_mods/media_*.aln`, Wave 5)
 
 All arithmetic is integer-exact:
 

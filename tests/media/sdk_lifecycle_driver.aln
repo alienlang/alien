@@ -1,5 +1,5 @@
 ;;; tests/media/sdk_lifecycle_driver.aln -- Explores every schedule of the media SDK worker lifecycle.
-;;; Links the shipped amm_s_step leaf of lib/media_core_leaf_s.aln and plays the C11 driver loop of amm_core.c around it.
+;;; Links the shipped amm_s_step leaf of lib/media_mods/media_core_leaf_s.aln and plays the C11 driver loop of amm_core.c around it.
 ;;; Covers every mix of up to three submitters with one or two calls each and up to two shutdown callers, and one worker. A
 ;;; mutex region is one atomic action, and a waiter may also wake without a signal. Every reachable world is visited once.
 ;;; Checked in every world: a submitter that got the slot has its own command run exactly once, no other command runs, the

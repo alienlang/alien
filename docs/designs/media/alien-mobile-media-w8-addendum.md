@@ -3,11 +3,11 @@
 - **Status:** approved (v10), unanimous 3/3 adversarial design review (0C/0H/0M).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 1.2 G4, 4.5, 5 H1, 6.5 R6, 7.1 to 7.4, 8, 9.1 to 9.5, 10.2 W8, 10.3). "libwebp" below always means pinned `libwebp 1.6.0`.
 - **Baseline (`bench/media/results.json`, x86-64 directional):** `vp8-decode/photo1080_q75` (1920x1080 Q75, `put-webp-lossy` in [`bench/media/media_arms.aln`](../../../bench/media/media_arms.aln)): libwebp median `17.97 ms` (`8,294,400` RGBA8 bytes). [`lib/webp_mods/webp_lossless.aln`](../../../lib/webp_mods/webp_lossless.aln) decodes simple `VP8L` only (rejects `VP8 `, `ANIM`, `ANMF` in `find-chunk`, `lib/webp_mods/webp_lossless_decode.aln`).
-- **Scope:** pure `lib/` (`lib/webp_mods/webp_vp8_*.aln`, `lib/webp_mods/webp.aln`), additive `(rem_lut, rem_work)` entry points in `lib/webp_mods/webp_transform.aln`/`lib/webp_mods/webp_pixels.aln`, scalar helpers in [`lib/media_geom.aln`](../../../lib/media_geom.aln), H1 dispatch in `lib/media_decode_core.aln`, Lean in `bench/verify/media/MediaProofs.lean` + [`bench/verify/media/MediaContract.txt`](../../../bench/verify/media/MediaContract.txt), tests in `tests/media/`, bench in `bench/media/`. Zero `src/` edits.
+- **Scope:** pure `lib/` (`lib/webp_mods/webp_vp8_*.aln`, `lib/webp_mods/webp.aln`), additive `(rem_lut, rem_work)` entry points in `lib/webp_mods/webp_transform.aln`/`lib/webp_mods/webp_pixels.aln`, scalar helpers in [`lib/media_geom.aln`](../../../lib/media_geom.aln), H1 dispatch in `lib/media_mods/media_decode_core.aln`, Lean in `bench/verify/media/MediaProofs.lean` + [`bench/verify/media/MediaContract.txt`](../../../bench/verify/media/MediaContract.txt), tests in `tests/media/`, bench in `bench/media/`. Zero `src/` edits.
 
 ## 1. Modular File Architecture & Size Caps
 
-- Wave R0 caps (`lib/*.aln <= 2,000` LOC, every `def`/`def-` `<= 150` LOC, zero ratchet entries or waivers), `--caps none --strict-types`. Core `lib/webp_mods/webp_vp8_*.aln` import zero `image` or pool-using modules; `img/Image` wrappers (`lib/webp_mods/webp.aln`, `lib/media_decode.aln`) pass parity on `wasm32-wasi`/`wasm32-web` via landed R6 serial lowering (Design Section 6.5).
+- Wave R0 caps (`lib/*.aln <= 2,000` LOC, every `def`/`def-` `<= 150` LOC, zero ratchet entries or waivers), `--caps none --strict-types`. Core `lib/webp_mods/webp_vp8_*.aln` import zero `image` or pool-using modules; `img/Image` wrappers (`lib/webp_mods/webp.aln`, `lib/media_mods/media_decode.aln`) pass parity on `wasm32-wasi`/`wasm32-web` via landed R6 serial lowering (Design Section 6.5).
 - Modules: `lib/webp_mods/webp_vp8_bool.aln` (~220 LOC, Section 2.1), `lib/webp_mods/webp_vp8_tables.aln` (~320, Section 2.2), `lib/webp_mods/webp_vp8_pred.aln` (~450, Section 3.1), `lib/webp_mods/webp_vp8_loop.aln` (~380, Section 3.2), `lib/webp_mods/webp_vp8_decode.aln` (~650, Section 4), `lib/webp_mods/webp_vp8_yuv.aln` (~320, Section 5, plus optional nearest-chroma mode), `lib/webp_mods/webp.aln` (~680, Section 6).
 - **Zero breakage & deferred browser migration:** `lib/webp_mods/webp_lossless.aln` keeps exact signatures and simple-`VP8L`-only behavior (`webp-lossless-decode`, `webp-lossless-decode-opts`). Migrating `lib/browser/decode.aln` and `lib/browser/web_imgdec_core.aln` to `webp-decode-opts` is deferred to the AlienBrowser owner (Design Section 5).
 
@@ -117,9 +117,9 @@
 - Locked by an exhaustive `256 x 256` `(src_a, dst_a)` bit-exact test vs libwebp `WebPAnimDecoder` before landing.
 - **Copy-on-yield:** the private affine `!u8-vec` canvas is cloned into a fresh immutable `img/Image` in `WebpFrame` before each `fold (acc frame)` call, so yielded frames have zero aliasing or FBIP hazards.
 
-## 7. H1 `lib/media_decode.aln` Integration
+## 7. H1 `lib/media_mods/media_decode.aln` Integration
 
-- `decode-image-raster-limits-only` switches `'webp` from `webp_lossless/webp-lossless-decode-opts` to `webp/webp-decode-opts` (lossy, lossless, `VP8X` + `ALPH`, animation frame 0) under the caller's `MediaLimits` raster and input caps; `webp` builds on `wasm32` under R6, keeping `lib/media_decode.aln` `wasm32`-clean.
+- `decode-image-raster-limits-only` switches `'webp` from `webp_lossless/webp-lossless-decode-opts` to `webp/webp-decode-opts` (lossy, lossless, `VP8X` + `ALPH`, animation frame 0) under the caller's `MediaLimits` raster and input caps; `webp` builds on `wasm32` under R6, keeping `lib/media_mods/media_decode.aln` `wasm32`-clean.
 - Bounded `decode-image` and `thumbnail` stay **fail-closed** (`(res/Err "media: unsupported-budget")`) for `'webp` in Wave 8: per Design Sections 5 H1 and 7.2, only a reviewed per-format admission bound proving peak live bytes and work (VP8 aligned YUV planes, MB contexts, loop filter buffers, VP8L/ALPH Huffman tables, ANMF canvases), validated under R7, lifts it.
 
 ## 8. Safety, Totality, Memory & Work Admission, and Lean 4 Proof Plan

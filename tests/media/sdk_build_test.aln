@@ -330,7 +330,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (or (sh/cwd) ".")) (cc (or (sh/which "gcc") "")) (target (host-target)))
     (cond
-      ((not (sh/file-p (cat root "/lib/media_core_leaf_s.aln"))) (progn (print-err "sdk_build_test: run from the repository root") 2))
+      ((not (sh/file-p (cat root "/lib/media_mods/media_core_leaf_s.aln"))) (progn (print-err "sdk_build_test: run from the repository root") 2))
       ((or (equal cc "") (equal target ""))
        (progn (print "[SKIP] sdk_build_test: gcc or a supported native host not found") (print "SDK_BUILD_TEST_OK") 0))
       (t (let ((fails (sh/with-temp-dir "amm-sdk-build" (lambda ((tmp str)) -> i64 (run-all root tmp cc target)))))

@@ -43,7 +43,7 @@
          (rest (if (pairp args) (cdr args) nil))
          (alien-bin (if (pairp rest) (car rest) "build/alien")))
     (sh/mkdir-p out-dir)
-    (let ((r1 (build-one alien-bin "lib/media_ffi_decode_wasm.aln" (cat out-dir "/alien_media_decode.wasm"))))
+    (let ((r1 (build-one alien-bin "lib/media_mods/media_ffi_decode_wasm.aln" (cat out-dir "/alien_media_decode.wasm"))))
       (if (not (fx= r1 0))
         r1
-        (build-one alien-bin "lib/media_ffi_full_wasm.aln" (cat out-dir "/alien_media_full.wasm"))))))
+        (build-one alien-bin "lib/media_mods/media_ffi_full_wasm.aln" (cat out-dir "/alien_media_full.wasm"))))))

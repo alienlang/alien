@@ -13,7 +13,7 @@ Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) 
 
 ---
 
-## 1. Exact Integer Filter Formulas (`lib/media_filter.aln`)
+## 1. Exact Integer Filter Formulas (`lib/media_mods/media_filter.aln`)
 
 - Stages take straight-alpha `rgba8` (4 B/px) or `rgb8` (3 B/px); `rgba8-premul`, `bgra8`, `gray8`, and YUV are rejected with a typed format error before any allocation or write. Alpha (`A`) is copied unchanged. Every stage quantizes RGB to `0..255` at its output; fusion keeps the same per-stage quantization points, so it never alters output bytes.
 - All arithmetic is exact 61-bit signed fixnums (`i64`, no `f64`). Helpers:
@@ -45,7 +45,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_pipeline.aln`)
+## 2. Versioned Camera Presets and G5 Benchmark Specification (H2, `lib/media_mods/media_pipeline.aln`)
 
 - `MEDIA_PRESET_VERSION = 1`. Preset IDs match `[a-z0-9-]` with length `1..64` (a strict subset of [`bridge-valid-id?`](../../../lib/touch/bridges.aln#L85)), so every ID passes `mediabridgecfg-filter-chain` validation in `bridge-media-spec` (`touch.bridge.media.v1`). Unknown IDs return a typed preset error.
   - **`none`:** `()` (identity; straight-alpha validation still rejects `rgba8-premul` and YUV).
@@ -63,7 +63,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 3. Frame Limits and Explicit Premultiplication (`lib/media_frame.aln`)
+## 3. Frame Limits and Explicit Premultiplication (`lib/media_mods/media_frame.aln`)
 
 - **Clamped limit constructors** (raw `FrameLimits` / `PipelineLimits` constructors are module-private):
   - `frame-limits ((max-w i64) (max-h i64) (max-px i64) (max-bytes i64)) -> FrameLimits`: clamps to `[0, cap]` with caps `1,048,576`, `1,048,576`, `1,073,741,824`, `8,589,934,592` (as `image-limits`); `frame-default-limits` = `(16384, 16384, 67108864, 268435456)`.
@@ -75,7 +75,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 4. Public `media_yuv` Entry Points, Equations, and Admission (`lib/media_yuv.aln`)
+## 4. Public `media_yuv` Entry Points, Equations, and Admission (`lib/media_mods/media_yuv.aln`)
 
 ### 4.1 Modes, independent rational specification, and exact integer equations
 
@@ -109,7 +109,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 
 ---
 
-## 5. Per-Format Admission Bounds and H1/H3 Policy (`lib/media_decode.aln`)
+## 5. Per-Format Admission Bounds and H1/H3 Policy (`lib/media_mods/media_decode.aln`)
 
 ### 5.1 Conservative allocation size-class accounting and separate checked sentinels
 
@@ -133,7 +133,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
 - **2. Conservative phase-max peak live working bytes (independent inflate and reconstruction routes):** `n_pages = (S + 32767) >> 15` (both routes), `raw_rb = raw_row_bytes(w, ct, bd)`, `out_rb = w * out-ch * (out-depth >> 3)`.
   - **Parser metadata & IDAT span lists (`B_meta`, held across inflate and reconstruction):** `B_meta = cap_align(3 * plte-n) + (if has-trns and ct = 3 then cap_align(plte-n) else 0) + 144 * idat-count + 1024` (`plte` and `trns-alpha` `u8-vec`s, three `48`-byte cells per IDAT for `(cons (cons off end) list)` plus the `reverse` copy in `lib/image_mods/png_decode.aln` line 211, `PngSt`/`PngSpec`).
   - **One-shot inflate route** (`S <= 67,108,864` and `tot-idat <= 67,108,864`): admission charges `B_join_peak = 2 * cap_align(max(32, tot-idat))` for multiple nonempty IDAT spans, or `cap_align(tot-idat)` for one span; `B_joined = cap_align(tot-idat)` in either case. The decoder itself reuses the original buffer and offsets for one span. For multiple spans it requests `tot-idat` bytes plus up to four padding bytes before joining them.
-    - The admission model ([`png-inflate-bytes`](../../../lib/media_decode_core.aln#L167)) budgets a hypothetical output buffer starting at `init = max(32, min(S, 4096))`, with `sb_cap = pow2_cap(init, max(32, S))`. Its direct-path estimate is `B_direct = B_joined + cap_align(sb_cap) + cap_align(max(sb_cap >> 1, S)) + 65536`. These are budget terms, not a description of the current inflater's allocations.
+    - The admission model ([`png-inflate-bytes`](../../../lib/media_mods/media_decode_core.aln#L167)) budgets a hypothetical output buffer starting at `init = max(32, min(S, 4096))`, with `sb_cap = pow2_cap(init, max(32, S))`. Its direct-path estimate is `B_direct = B_joined + cap_align(sb_cap) + cap_align(max(sb_cap >> 1, S)) + 65536`. These are budget terms, not a description of the current inflater's allocations.
     - The one-shot inflater ([`zlib-inflate-oneshot`](../../../lib/image_mods/png_zlib.aln#L1587)) first tries a direct byte-vector decode. If it falls back to pages, it may also flatten them into a string. The model therefore includes `B_fallback = B_joined + B_pages + cap_align(S) + 65536`, and takes `B_inf = max(B_join_peak, B_direct, B_fallback)`; `B_inf_live = cap_align(S)`.
   - **Large chunked inflate route** (`S > 67,108,864` or `tot-idat > 67,108,864`): require `nonempty-idat-count <= 33,554,432` (else `"png: IDAT packed-span limit exceeded"`); `B_pack = 2 * cap_align(8 * nonempty-idat-count)` (`starts` + `ends`, live through the trailer check).
     - `B_pages = n_pages * cap_align(32768) + cap_align(8 * n_pages) + 96 * n_pages` (32 KiB pages, `(vec u8-vec)` spine, `acc` + `reverse acc` in `infc-done`); `B_inf = B_pack + B_pages + 131072` (Huffman tables, 32 KiB scratch page, `InfCDone`/`Cctx`); `B_inf_live = B_pages`.
@@ -188,7 +188,7 @@ Out-of-range parameters return a typed parameter error; formulas apply to `c in 
   - `B <= 126` plus that cap keep `rt_b_pmap_vec` on its direct pool or sequential fallback ([`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_air_rt_w2_par_pool.aln#L73)); results transfer via [`rt_w2p_xf_small_msg`](../../../src/air/rt/xa_air_rt_w2_par_tcp.aln#L185) (`totb <= 4048`) or `rt_w2p_xf_pack_medium` (`4048 < totb < 1,048,576`). Bands of 64 KiB or more instead move as LOS slabs ([`rt_w1s_worker_slab_alloc`](../../../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1495) or [`rt_w2p_xf_leaf_snapshot`](../../../src/air/rt/xa_air_rt_w2_par_tcp.aln#L91)) when the caller's [zero-copy floor](../../internals.md#zero-copy-borrowed-fork-join-parallelism) allows it.
   - Outputs `> ~125 MiB` (up to `256 MiB`) use serial `media_pipeline`.
 - **Allocation-free band span computation & shared preflight debit:** before allocating tap tables, each band's source span `[sy0_b, sy1_b)` comes from allocation-free `media_geom` helpers (`bilinear-x0` / `bilinear-x1` or `area-tap-start` / `area-tap-end` on `y0_b` and `y1_b - 1`), debiting `8` units per band from `rem_work` (Section 5.1) before each `b = 0..B-1`, so huge `B` fails before the crossing iteration.
-- **No-resize YUV band slicing (superseding [Design Section 4.6](alien-mobile-media-design.md#46-camera-pipeline-libmedia_aln-wave-5) even-boundary rule):** without resize, band `b` reads shared read-only Y and chroma at `(x, y)` and `(x >> 1, y >> 1)` for `y in [y0_b, y1_b)` (zero duplicate rows); with resize, `media_yuv` converts only `[sy0_b, sy1_b)`. Direct read-only chroma reads supersede Design Section 4.6's even-row 4:2:0 boundary rule so all executors share one band plan and charge.
+- **No-resize YUV band slicing (superseding [Design Section 4.6](alien-mobile-media-design.md#46-camera-pipeline-libmedia_modsmedia_aln-wave-5) even-boundary rule):** without resize, band `b` reads shared read-only Y and chroma at `(x, y)` and `(x >> 1, y >> 1)` for `y in [y0_b, y1_b)` (zero duplicate rows); with resize, `media_yuv` converts only `[sy0_b, sy1_b)`. Direct read-only chroma reads supersede Design Section 4.6's even-row 4:2:0 boundary rule so all executors share one band plan and charge.
 - **Parity contract:** whenever two band plans or executors both admit a call, output bytes are bit-identical; admission depends only on inputs, limits, executor, and `B`, never on runtime worker count.
 
 ### 6.2 Stock-pool transfer backing-capacity function (`xfer_cap`)
