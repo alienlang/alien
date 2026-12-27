@@ -26,45 +26,51 @@
   (def reflect-pad-indices ((n i64) (pad-l i64) (pad-r i64)) -> (list i64)
     (rev-range-i64 1 pad-l (fwd-range-i64 n (rev-range-i64 (fx- (fx- n pad-r) 1) pad-r nil))))
 
-  ;; Builds strided im2col indices [o*stride + k] for 1D convolution output length lout.
-  (def conv1d-stride-ids ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (acc (list i64))) -> (list i64)
+  ;; Inner tail loop for conv1d-stride-ids with hoisted row base = o * stride.
+  (def- conv1d-stride-go ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (base i64)
+                          (acc (list i64))) -> (list i64)
     (cond
       ((fx>= o lout) (reverse acc))
-      ((fx>= k ks) (conv1d-stride-ids (fx+ o 1) lout 0 ks stride acc))
-      (t (conv1d-stride-ids o lout (fx+ k 1) ks stride (cons (fx+ (fx* o stride) k) acc)))))
+      ((fx>= k ks) (conv1d-stride-go (fx+ o 1) lout 0 ks stride (fx+ base stride) acc))
+      (t (conv1d-stride-go o lout (fx+ k 1) ks stride base (cons (fx+ base k) acc)))))
+
+  ;; Builds strided im2col indices [o*stride + k] for 1D convolution output length lout.
+  (def conv1d-stride-ids ((o i64) (lout i64) (k i64) (ks i64) (stride i64) (acc (list i64))) -> (list i64)
+    (conv1d-stride-go o lout k ks stride (fx* o stride) acc))
 
   ;; Returns t iff x, w, and optional bias are all live runtime-backed tensors (enabling O(1) fused CPU dispatch).
   (def rt-cpu-args-p ((x ten/Tensor) (w ten/Tensor) (b-opt (? ten/Tensor))) -> bool
     (and (ten/tensor-is-rt-p x) (ten/tensor-is-rt-p w)
          (or (null b-opt) (ten/tensor-is-rt-p b-opt))))
 
-  ;; Multiplies all elements of integer list xs onto acc.
-  (def- prod-i64 ((xs (list i64)) (acc i64)) -> i64
-    (if (null xs) acc (prod-i64 (cdr xs) (fx* acc (car xs)))))
+  ;; Multiplies the first n elements of integer list xs onto acc without allocating a prefix list.
+  (def- prod-prefix-i64 ((xs (list i64)) (n i64) (acc i64)) -> i64
+    (if (or (fx<= n 0) (null xs)) acc (prod-prefix-i64 (cdr xs) (fx- n 1) (fx* acc (car xs)))))
 
-  ;; Tail-recursively collects the first n elements of xs onto acc.
-  (def- take-i64-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-i64-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
+  ;; Returns t iff the first n elements of xs all equal 1 without allocating a prefix list.
+  (def- prefix-all-ones-p ((xs (list i64)) (n i64)) -> bool
+    (cond
+      ((or (fx<= n 0) (null xs)) t)
+      ((fx= (car xs) 1) (prefix-all-ones-p (cdr xs) (fx- n 1)))
+      (t nil)))
 
-  ;; Returns the first n elements of xs in O(1) stack.
-  (def- take-i64 ((xs (list i64)) (n i64)) -> (list i64)
-    (take-i64-go xs n nil))
+  ;; Returns t iff the first n elements of a and b are elementwise equal without allocating lists.
+  (def- prefix-i64-eq-p ((a (list i64)) (b (list i64)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((or (null a) (null b)) (and (null a) (null b)))
+      ((fx= (car a) (car b)) (prefix-i64-eq-p (cdr a) (cdr b) (fx- n 1)))
+      (t nil)))
 
-  ;; Drops the first n elements of xs.
-  (def- drop-i64 ((xs (list i64)) (n i64)) -> (list i64)
-    (if (or (fx<= n 0) (null xs)) xs (drop-i64 (cdr xs) (fx- n 1))))
-
-  ;; Returns t iff every element in xs equals 1.
-  (def- all-ones-p ((xs (list i64))) -> bool
-    (cond ((null xs) t) ((fx= (car xs) 1) (all-ones-p (cdr xs))) (t nil)))
+  ;; Returns the last element of a non-empty i64 list (0 if empty).
+  (def- last-i64 ((xs (list i64))) -> i64
+    (cond ((null xs) 0) ((null (cdr xs)) (car xs)) (t (last-i64 (cdr xs)))))
 
   ;; Returns (verb inputs args) for CPU_PAD_1D when eligible (non-empty f32/f64), else nil.
   (def pad-1d-fuse-spec ((x ten/Tensor) (pad-l i64) (pad-r i64) (is-refl bool)) -> any
     (let* ((dt (ten/tensor-dtype x))
-           (sh (ten/tensor-shape x))
-           (rk (length sh))
-           (n (_cu/nth-i64 sh (fx- rk 1)))
-           (numel (ten/tensor-numel x)))
+           (numel (ten/tensor-numel x))
+           (n (last-i64 (ten/tensor-shape x))))
       (if (and (or (eq dt 'f32) (eq dt 'f64)) (fx> numel 0) (fx> n 0))
         (list 'pad-1d (list x) (list (fx/ numel n) n pad-l pad-r is-refl))
         nil)))
@@ -87,46 +93,45 @@
     (let* ((dt (ten/tensor-dtype x))
            (xsh (ten/tensor-shape x))
            (csh (ten/tensor-shape c))
-           (ssh (ten/tensor-shape s))
-           (rk (length xsh))
-           (seq (_cu/nth-i64 xsh (fx- rk 2)))
-           (d (_cu/nth-i64 xsh (fx- rk 1)))
-           (hd (fxshr d 1))
-           (numel (ten/tensor-numel x)))
+           (ssh (ten/tensor-shape s)))
       (if (not (and (or (eq dt 'f32) (eq dt 'f64)) (eq (ten/tensor-dtype c) dt) (eq (ten/tensor-dtype s) dt)
-                    (fx> numel 0) (fx> seq 0) (fx> hd 0) (_cu/cpu-shape-eq csh ssh)))
+                    (_cu/cpu-shape-eq csh ssh)))
         nil
-        (let* ((outer (fx/ numel (fx* seq d)))
-               (crk (length csh))
-               (lead-x (take-i64 xsh (fx- rk 2)))
-               (c-last2 (if (fx>= crk 2) (drop-i64 csh (fx- crk 2)) nil))
-               (c-lead (if (fx>= crk 2) (take-i64 csh (fx- crk 2)) nil)))
-          (cond
-            ((not (and (fx>= crk 2) (fx<= crk rk)
-                       (fx= (car c-last2) seq) (fx= (cadr c-last2) hd)))
-             nil)
-            ((all-ones-p c-lead)
-             (list 'rope-interleaved (list x c s) (list outer seq hd 0)))
-            ((and (fx= crk rk) (_cu/cpu-shape-eq c-lead lead-x))
-             (list 'rope-interleaved (list x c s) (list outer seq hd (fx* seq hd))))
-            (t nil))))))
+        (let* ((rk (length xsh))
+               (seq (_cu/nth-i64 xsh (fx- rk 2)))
+               (d (_cu/nth-i64 xsh (fx- rk 1)))
+               (hd (fxshr d 1))
+               (numel (ten/tensor-numel x)))
+          (if (not (and (fx> numel 0) (fx> seq 0) (fx> hd 0)))
+            nil
+            (let* ((crk (length csh))
+                   (clead-n (fx- crk 2))
+                   (outer (fx/ numel (fx* seq d))))
+              (cond
+                ((not (and (fx>= crk 2) (fx<= crk rk)
+                           (fx= (_cu/nth-i64 csh clead-n) seq)
+                           (fx= (_cu/nth-i64 csh (fx- crk 1)) hd)))
+                 nil)
+                ((prefix-all-ones-p csh clead-n)
+                 (list 'rope-interleaved (list x c s) (list outer seq hd 0)))
+                ((and (fx= crk rk) (prefix-i64-eq-p csh xsh clead-n))
+                 (list 'rope-interleaved (list x c s) (list outer seq hd (fx* seq hd))))
+                (t nil))))))))
 
   ;; Computes (b-bh-st b-sq-st b-sk-st) for bias tensor broadcasting into [lead..., Sq, Sk], or nil if non-strided.
-  (def- sdpa-bias-strides ((bsh (list i64)) (q-lead (list i64)) (sq i64) (sk i64)) -> any
+  (def- sdpa-bias-strides ((bsh (list i64)) (qsh (list i64)) (lrk i64) (sq i64) (sk i64)) -> any
     (let* ((brk (length bsh))
-           (lrk (length q-lead))
            (rk (fx+ lrk 2)))
       (if (fx> brk rk) nil
-        (let* ((pad-n (fx- rk brk))
-               (b-lead (if (fx> brk 2) (take-i64 bsh (fx- brk 2)) nil))
-               (b-sq (cond ((fx>= brk 2) (_cu/nth-i64 bsh (fx- brk 2))) (t 1)))
-               (b-sk (cond ((fx>= brk 1) (_cu/nth-i64 bsh (fx- brk 1))) (t 1)))
+        (let* ((b-sq (if (fx>= brk 2) (_cu/nth-i64 bsh (fx- brk 2)) 1))
+               (b-sk (if (fx>= brk 1) (_cu/nth-i64 bsh (fx- brk 1)) 1))
                (bsk-st (if (fx= b-sk 1) 0 1))
-               (bsq-st (if (fx= b-sq 1) 0 b-sk)))
+               (bsq-st (if (fx= b-sq 1) 0 b-sk))
+               (blead-n (if (fx> brk 2) (fx- brk 2) 0)))
           (cond
             ((not (and (or (fx= b-sq 1) (fx= b-sq sq)) (or (fx= b-sk 1) (fx= b-sk sk)))) nil)
-            ((all-ones-p b-lead) (list 0 bsq-st bsk-st))
-            ((and (fx= pad-n 0) (_cu/cpu-shape-eq b-lead q-lead))
+            ((prefix-all-ones-p bsh blead-n) (list 0 bsq-st bsk-st))
+            ((and (fx= brk rk) (prefix-i64-eq-p bsh qsh blead-n))
              (list (fx* b-sq b-sk) bsq-st bsk-st))
             (t nil))))))
 
@@ -142,10 +147,10 @@
                     (fx> (ten/tensor-numel qw) 0) (fx> (ten/tensor-numel kw) 0)
                     (_cu/cpu-shape-eq ksh vsh)))
         nil
-        (let* ((q-lead (take-i64 qsh (fx- rk 2)))
-               (bh (prod-i64 q-lead 1))
-               (sq (_cu/nth-i64 qsh (fx- rk 2)))
-               (sk (_cu/nth-i64 ksh (fx- rk 2)))
+        (let* ((lrk (fx- rk 2))
+               (bh (prod-prefix-i64 qsh lrk 1))
+               (sq (_cu/nth-i64 qsh lrk))
+               (sk (_cu/nth-i64 ksh lrk))
                (d (_cu/nth-i64 qsh (fx- rk 1)))
                (sc (if (eq dt 'f32) (num/f32-round scale) scale)))
           (cond
@@ -156,7 +161,7 @@
              (list 'sdpa-fwd (list qw kw vw) (list bh sq sk d causal sc)))
             ((not (eq (ten/tensor-dtype bias-opt) dt)) nil)
             (t
-             (let ((st (sdpa-bias-strides (ten/tensor-shape bias-opt) q-lead sq sk)))
+             (let ((st (sdpa-bias-strides (ten/tensor-shape bias-opt) qsh lrk sq sk)))
                (if (null st) nil
                  (list 'sdpa-bias-fwd (list qw kw vw bias-opt)
                        (list bh sq sk d causal sc (car st) (cadr st) (car (cddr st))))))))))))

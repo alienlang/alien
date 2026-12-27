@@ -171,11 +171,10 @@
   (def- format-cpu-fused-direct ((verb sym) (refs (list any)) (args (list any))) -> any
     (cond
       ((eq verb 'gemm-epi)
-       (let ((r0 (car refs)) (r1 (cadr refs)) (r2 (car (cddr refs))) (r3 (cadr (cddr refs)))
-             (m (car args)) (n (cadr args)) (k (car (cddr args)))
-             (ta (cadr (cddr args))) (tb (car (cddr (cddr args)))))
-         (cat "GEMM_EPI none " r0 " " r1 " " (opt-ref-str r2 "none") " " (opt-ref-str r3 "none")
-              " " (str m) " " (str n) " " (str k) (if ta " 1" " 0") (if tb " 1" " 0"))))
+       (let ((r2 (cddr refs)) (a2 (cddr args)))
+         (cat "GEMM_EPI none " (car refs) " " (cadr refs) " " (opt-ref-str (car r2) "none") " "
+              (opt-ref-str (cadr r2) "none") " " (str (car args)) " " (str (cadr args)) " " (str (car a2))
+              (if (cadr a2) " 1" " 0") (if (car (cddr a2)) " 1" " 0"))))
       ((eq verb 'linear-bias)
        (let ((r0 (car refs)) (r1 (cadr refs)) (r2 (car (cddr refs)))
              (m (car args)) (n (cadr args)) (k (car (cddr args))))
@@ -189,8 +188,7 @@
          (cat "CPU_ADAMW_PARAM " (car refs) " " (cadr refs) " " (car (cddr refs))
               " " (ew/fmt-f64-hex (car args)) " " (ew/fmt-f64-hex (cadr args))
               " " (ew/fmt-f64-hex (car a2)) " " (ew/fmt-f64-hex (cadr a2)) " " (ew/fmt-f64-hex (car (cddr a2))))))
-      ((eq verb 'sum-sq-f64)
-       (cat "CPU_SUM_SQ_F64 " (car refs)))
+      ((eq verb 'sum-sq-f64) (cat "CPU_SUM_SQ_F64 " (car refs)))
       ((eq verb 'rmsnorm-fwd)
        (cat "CPU_RMSNORM_FWD " (car refs) " " (cadr refs) " "
             (str (car args)) " " (str (cadr args)) " " (ew/fmt-f64-hex (car (cddr args)))))
@@ -224,8 +222,7 @@
               (car refs) " " (str (car args)) " " (str (cadr args)) " "
               (str (car a2)) " " (str (cadr a2)) " " (str (car a4)) " " (ew/fmt-f64-hex (cadr a4)))))
       ((eq verb 'ce-fwd)
-       (cat "CPU_CE_FWD " (car refs) " " (cadr refs) " "
-            (str (car args)) " " (str (cadr args)) " " (str (car (cddr args)))))
+       (cat "CPU_CE_FWD " (car refs) " " (cadr refs) " " (str (car args)) " " (str (cadr args)) " " (str (car (cddr args)))))
       ((eq verb 'ce-bwd)
        (cat "CPU_CE_BWD " (car refs) " " (cadr refs) " " (car (cddr refs)) " "
             (str (car args)) " " (str (cadr args)) " " (str (car (cddr args)))))
@@ -311,7 +308,17 @@
                                     (list g scaled wg cexp coef one-t ratio max-t denom eps-t))
                               nil))))))))))))))
 
-  ;; Filters nil placeholders out of a CpuFusion input list to collect tensors needing lowering.
+  ;; Casts a verified non-nil tensor list without allocating a copy.
+  (def- as-tensor-list ((xs any)) -> (list ten/Tensor) xs)
+
+  ;; Returns t iff any element of optional tensor list ts is nil.
+  (def- any-nil-tensor-p ((ts (list (? ten/Tensor)))) -> bool
+    (cond
+      ((null ts) nil)
+      ((null (car ts)) t)
+      (t (any-nil-tensor-p (cdr ts)))))
+
+  ;; Filters nil placeholders out of a CpuFusion input list (zero-alloc when all inputs are non-nil).
   (def- non-nil-tensors ((ts (list (? ten/Tensor))) (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (null ts)
       (reverse acc)
@@ -689,6 +696,14 @@
        (cpu-memo-put-pairs (cpu-memo-put memo lo hi (cadr bind-val)) (cddr bind-val)))
       (t (cpu-memo-put memo lo hi bind-val))))
 
+  ;; Returns t iff the first n elements of a and b are equal without allocating prefix lists.
+  (def- prefix-i64-eq-p ((a (list i64)) (b (list i64)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) t)
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (prefix-i64-eq-p (cdr a) (cdr b) (fx- n 1)))
+      (t nil)))
+
   ;; Pops one completed frame, returning (values err memo-bind ops1 nr1) without recursing into DFS.
   (def- cpu-step-pop ((x ten/Tensor) (info any) (ops (list str)) (nr i64)
                       (memo (&map i64 any)) (fb CpuFallback)) -> (values (? str) any (list str) i64)
@@ -762,7 +777,8 @@
                    (ops/make-cpufusion verb (list (car hins) (car clip-hit) (cadr clip-hit))
                                        (list (car (cddr clip-hit)) (cadr hargs)))
                    hint0))
-           (kids (non-nil-tensors (ops/cpufusion-inputs hint) nil)))
+           (f-ins (ops/cpufusion-inputs hint))
+           (kids (if (any-nil-tensor-p f-ins) (non-nil-tensors f-ins nil) (as-tensor-list f-ins))))
       (if (null kids)
         ;; Every input is nil here, so the inputs list doubles as one absent ref per input slot.
         (let ((line (format-cpu-fused-fast (ops/cpufusion-verb hint) (ops/cpufusion-inputs hint)
@@ -800,7 +816,7 @@
                                           (ten/tensor-numel tn) 0 (shf/fast-contiguous-strides sh-t))))
           (values 'done (fast-reg-ref nr) nil (cons line ops) (fx+ nr 1) temp-hs)))))
 
-  ;; Builds a push step for matmul/bmm, folding unlowered last-2-dims transpose views into gemm-trans flags.
+  ;; Builds a push step for matmul/bmm, checking transpose structure before any shape scan or memo lookup.
   (def- cpu-step-visit-matmul ((inputs (list ten/Tensor)) (ops (list str)) (nr i64)
                                (memo (&map i64 any)) (temp-hs (list i64)))
       -> (values sym any (list ten/Tensor) (list str) i64 (list i64))
@@ -808,27 +824,32 @@
            (b (cadr inputs))
            (ar (ten/tensor-rank a))
            (br (ten/tensor-rank b))
-           (matched (and (fx= ar br)
-                         (equal (ew/list-take-i64 (ten/tensor-shape a) (fx- ar 2))
-                                (ew/list-take-i64 (ten/tensor-shape b) (fx- br 2)))))
-           (sa (if (and matched (not (cpu-memo-has memo a))) (cpu-last2-transpose-cand a ar) nil))
-           (sb (if (and (or matched (fx= br 2)) (not (cpu-memo-has memo b))) (cpu-last2-transpose-cand b br) nil))
+           (sa0 (cpu-last2-transpose-cand a ar))
+           (sb0 (cpu-last2-transpose-cand b br))
+           (matched (and (or (not (null sa0)) (not (null sb0))) (fx= ar br)
+                         (or (fx<= ar 2)
+                             (prefix-i64-eq-p (ten/tensor-shape a) (ten/tensor-shape b) (fx- ar 2)))))
+           (sa (if (and (not (null sa0)) matched (not (cpu-memo-has memo a))) sa0 nil))
+           (sb (if (and (not (null sb0)) (or matched (fx= br 2)) (not (cpu-memo-has memo b))) sb0 nil))
            (plain (and (null sa) (null sb)))
            (eff (if plain inputs (list (if (null sa) a sa) (if (null sb) b sb)))))
       (values 'push (if plain nil (cons 'gemm-trans (cons (not (null sa)) (cons (not (null sb)) eff))))
               eff ops nr temp-hs)))
 
-  ;; Builds a push step for elementwise binary/where ops, unwrapping unlowered expanded scalar operands.
+  ;; Builds a push step for elementwise binary/where ops, checking expand structure before memo lookup.
   (def- cpu-step-visit-ew ((tn ten/Tensor) (op sym) (inputs (list ten/Tensor)) (ops (list str)) (nr i64)
                            (memo (&map i64 any)) (temp-hs (list i64)))
       -> (values sym any (list ten/Tensor) (list str) i64 (list i64))
     (let* ((ternary (eq op 'where))
            (a0 (car inputs))
            (b0 (cadr inputs))
-           (c0 (if ternary (at inputs 2) nil))
-           (sa (if (not (cpu-memo-has memo a0)) (cpu-expanded-scalar-cand a0) nil))
-           (sb (if (not (cpu-memo-has memo b0)) (cpu-expanded-scalar-cand b0) nil))
-           (sc (if (and ternary (not (cpu-memo-has memo c0))) (cpu-expanded-scalar-cand c0) nil))
+           (c0 (if ternary (car (cddr inputs)) nil))
+           (sa0 (cpu-expanded-scalar-cand a0))
+           (sb0 (cpu-expanded-scalar-cand b0))
+           (sc0 (if ternary (cpu-expanded-scalar-cand c0) nil))
+           (sa (if (and (not (null sa0)) (not (cpu-memo-has memo a0))) sa0 nil))
+           (sb (if (and (not (null sb0)) (not (cpu-memo-has memo b0))) sb0 nil))
+           (sc (if (and (not (null sc0)) (not (cpu-memo-has memo c0))) sc0 nil))
            (ew (if (and (or (not (null sa)) (not (null sb)) (not (null sc)))
                         (let ((n (ten/tensor-numel tn)))
                           (and (fx> n 1) (not (and (eq (ten/tensor-dtype tn) 'f64) (fx> n 8192))))))

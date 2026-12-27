@@ -73,18 +73,18 @@
             ((all-ident-chars-p s 0 n) s)
             (t (sanitize-loop s (fx- n 1) n nil)))))
 
-  ;; Emit low nibbles first so the list is already in display order.
+  ;; Packs n uppercase ASCII hex bytes of low nibbles of u into a little-endian fixnum word (zero heap alloc).
   ;; @opt-hot
-  (def- hex8 ((u i64) (n i64) (acc (list str))) -> str
-    (if (fx= n 0) (bytes-concat acc)
+  (def- hex8 ((u i64) (n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc
       (let ((d (fxand u 15)))
-        (hex8 (fxshr u 4) (fx- n 1) (cons (sub "0123456789ABCDEF" d (fx+ d 1)) acc)))))
+        (hex8 (fxshr u 4) (fx- n 1) (fxor (fxshl acc 8) (if (fx< d 10) (fx+ 48 d) (fx+ 55 d)))))))
 
   ;; Formats an unsigned 32-bit integer (fixnum or BigInt) as an 8-character uppercase hex string.
   (def- u32-to-hex8 ((v any)) -> str
     (let ((u (if (fixnump v) (fxand v 4294967295)
                (let ((m (mod v 4294967296))) (if (< m 0) (+ m 4294967296) m)))))
-      (hex8 u 8 nil)))
+      (cat (bytes-u32 (hex8 (fxshr u 16) 4 0)) (bytes-u32 (hex8 u 4 0)))))
 
   ;; Normalizes a raw integer (fixnum or BigInt) or U64 limb pair into a canonical U64 limb pair.
   (def- to-u64-val ((v any)) -> (pair i64 i64)
@@ -147,10 +147,11 @@
         ((or (eq tag 'e-lit) (eq tag 'e-var) (eq tag 'e-coord) (eq tag 'e-slice-len) (eq tag 'e-slice-aligned) (eq tag 'e-tmp)) nil)
         ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
          (expr-has-shfl-p (nth 3 e)))
-        ((eq tag 'e-binop) (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
+        ((or (eq tag 'e-binop) (eq tag 'e-atomic-add))
+         (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
         ((or (eq tag 'e-fma) (eq tag 'e-select))
          (or (expr-has-shfl-p (nth 2 e)) (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e))))
-        ((eq tag 'e-atomic-add) (or (expr-has-shfl-p (nth 3 e)) (expr-has-shfl-p (nth 4 e)))) (t nil))))
+        (t nil))))
 
   ;; Returns t iff a simple (non-control-flow) statement contains a warp shuffle.
   (def- simple-stmt-has-shfl-p ((s any)) -> bool
@@ -190,7 +191,7 @@
         (if (eq (car r) 'err) r (collect-locals-stmts (cdr ss) param-names (car (cdr r)) (cdr (cdr r)))))))
 
   ;; Collects all parameter names (scalar and slice) into a lookup map.
-  (def- collect-param-names ((ps (list any)) (m any)) -> any
+  (def- collect-param-names ((ps (list any)) (m (!map str bool))) -> any
     (if (null ps) m (collect-param-names (cdr ps) (put m (ir/girparam-name (car ps)) t))))
 
   ;; --- Emitter state and line/temp management ---
@@ -245,29 +246,36 @@
   (def- alloc-tmp ((st CState) (prefix str)) -> (pair str CState)
     (let ((n (cstate-n-tmp st))) (cons (cat prefix (str n)) (cstate-with-n-tmp st (fx+ n 1)))))
 
-  ;; Allocates a fresh C label name for lane-done jumps.
-  (def- alloc-lbl ((st CState)) -> (pair str CState)
-    (let ((n (cstate-n-lbl st))) (cons (cat "_lane_done_" (str n)) (cstate-with-n-lbl st (fx+ n 1)))))
+  ;; Updates the loop fields and appends its emitted text in a single CState copy.
+  (def- loop-state ((st CState) (open bool) (lbl str) (nl i64) (ind i64) (frag str)) -> CState
+    (make-cstate (cstate-bx st) (cstate-by st) (cstate-bz st) (cstate-bdim st)
+                 (cstate-n-tmp st) nl open lbl nil ind
+                 (cstate-param-cnames st) (cstate-slice-cnames st) (cstate-smem-cnames st)
+                 (cstate-smem-counts st) (cstate-local-cnames st) (cons frag (cstate-lines st))
+                 (cstate-checked st)))
 
-  ;; Opens a coalesced work-item loop if not already inside one.
+  ;; Opens a coalesced work-item loop if not already inside one in a single CState allocation.
   (def- ensure-loop-open ((st CState)) -> CState
     (if (cstate-in-loop st) st
-      (let* ((rl (alloc-lbl st))
-             (lbl (car rl)) (st1 (cdr rl))
-             (st2 (emit-line st1 (cat "for (uint32_t _tid = 0u; _tid < " (str (cstate-bdim st1)) "u; ++_tid) {")))
-             (st3 (push-indent st2)) (st4 (emit-line st3 "if (!_done[_tid]) {")) (st5 (push-indent st4)))
-        (cstate-with-loop-ret-used (cstate-with-loop-lbl (cstate-with-in-loop st5 t) lbl) nil))))
+      (let* ((nl (cstate-n-lbl st))
+             (lbl (cat "_lane_done_" (str nl)))
+             (ind (cstate-indent st))
+             (p0 (make-indent ind ""))
+             (p1 (make-indent (fx+ ind 2) ""))
+             (frag (cat p0 "for (uint32_t _tid = 0u; _tid < " (str (cstate-bdim st)) "u; ++_tid) {\n"
+                        p1 "if (!_done[_tid]) {\n")))
+        (loop-state st t lbl (fx+ nl 1) (fx+ ind 4) frag))))
 
-  ;; Closes the currently open coalesced work-item loop, emitting a jump target if needed.
+  ;; Closes the currently open coalesced work-item loop in a single CState allocation.
   (def- ensure-loop-closed ((st CState)) -> CState
     (if (not (cstate-in-loop st)) st
-      (let* ((st1 (pop-indent st))
-             (st2 (emit-line st1 "}"))
-             (st3 (if (cstate-loop-ret-used st2)
-                    (emit-line st2 (cat (cstate-loop-lbl st2) ": ;"))
-                    st2))
-             (st4 (pop-indent st3)) (st5 (emit-line st4 "}")))
-        (cstate-with-loop-ret-used (cstate-with-loop-lbl (cstate-with-in-loop st5 nil) "") nil))))
+      (let* ((ind (cstate-indent st))
+             (p1 (make-indent (fx- ind 2) ""))
+             (p0 (make-indent (fx- ind 4) ""))
+             (frag (if (cstate-loop-ret-used st)
+                     (cat p1 "}\n" p1 (cstate-loop-lbl st) ": ;\n" p0 "}\n")
+                     (cat p1 "}\n" p0 "}\n"))))
+        (loop-state st nil "" (cstate-n-lbl st) (fx- ind 4) frag))))
 
   ;; --- Expression lowering (inside an active _tid context) ---
 
@@ -590,40 +598,34 @@
                           p0 "}\n")))
           (cons 'ok (cons (list 'e-tmp ty obuf) (cstate-with-indent (emit-raw st10 tail) ind)))))))
 
-  ;; Hoists all warp-shuffle subexpressions out of e at uniform level, returning (ok (e2 . st2)).
+  ;; Visits operands of a shuffle-containing expression once in source order.
+  (def- hoist-shfl-expr-go ((st CState) (e any)) -> (pair sym any)
+    (let* ((tag (ir/expr-tag e))
+           (fields (cdr e))
+           (ty (car fields))
+           (args (cdr fields)))
+      (cond
+        ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
+         (with-ok-st ((v st1 (hoist-shfl-expr-go st (car args)))
+                      (d st2 (hoist-shfl-expr-go st1 (cadr args))))
+           (emit-hoisted-shfl st2 tag ty v d)))
+        ((or (eq tag 'e-unop) (eq tag 'e-cast) (eq tag 'e-load-global) (eq tag 'e-load-shared))
+         (with-ok-st ((a st1 (hoist-shfl-expr-go st (cadr args))))
+           (cons 'ok (cons (list tag ty (car args) a) st1))))
+        ((or (eq tag 'e-binop) (eq tag 'e-atomic-add))
+         (with-ok-st ((a st1 (hoist-shfl-expr-go st (cadr args)))
+                      (b st2 (hoist-shfl-expr-go st1 (car (cddr args)))))
+           (cons 'ok (cons (list tag ty (car args) a b) st2))))
+        ((or (eq tag 'e-fma) (eq tag 'e-select))
+         (with-ok-st ((a st1 (hoist-shfl-expr-go st (car args)))
+                      (b st2 (hoist-shfl-expr-go st1 (cadr args)))
+                      (c st3 (hoist-shfl-expr-go st2 (car (cddr args)))))
+           (cons 'ok (cons (list tag ty a b c) st3))))
+        (t (cons 'ok (cons e st))))))
+
+  ;; Skips reconstruction when the expression contains no warp shuffle.
   (def- hoist-shfl-expr ((st CState) (e any)) -> (pair sym any)
-    (if (not (expr-has-shfl-p e)) (cons 'ok (cons e st))
-      (let ((tag (ir/expr-tag e))
-            (ty (ir/expr-ty e)))
-        (cond
-          ((or (eq tag 'e-shfl-down) (eq tag 'e-shfl-xor))
-           (with-ok-st ((v2 st1 (hoist-shfl-expr st (nth 2 e))) (d2 st2 (hoist-shfl-expr st1 (nth 3 e))))
-             (emit-hoisted-shfl st2 tag ty v2 d2)))
-          ((eq tag 'e-unop)
-           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e)))) (cons 'ok (cons (ir/e-unop ty (nth 2 e) a2) st1))))
-          ((eq tag 'e-binop)
-           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e))) (b2 st2 (hoist-shfl-expr st1 (nth 4 e))))
-             (cons 'ok (cons (ir/e-binop ty (nth 2 e) a2 b2) st2))))
-          ((eq tag 'e-fma)
-           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 2 e)))
-                        (b2 st2 (hoist-shfl-expr st1 (nth 3 e))) (c2 st3 (hoist-shfl-expr st2 (nth 4 e))))
-             (cons 'ok (cons (ir/e-fma ty a2 b2 c2) st3))))
-          ((eq tag 'e-cast)
-           (with-ok-st ((a2 st1 (hoist-shfl-expr st (nth 3 e)))) (cons 'ok (cons (ir/e-cast ty (nth 2 e) a2) st1))))
-          ((eq tag 'e-select)
-           (with-ok-st ((c2 st1 (hoist-shfl-expr st (nth 2 e)))
-                        (t2 st2 (hoist-shfl-expr st1 (nth 3 e))) (f2 st3 (hoist-shfl-expr st2 (nth 4 e))))
-             (cons 'ok (cons (ir/e-select ty c2 t2 f2) st3))))
-          ((eq tag 'e-load-global)
-           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e))))
-             (cons 'ok (cons (ir/e-load-global ty (nth 2 e) i2) st1))))
-          ((eq tag 'e-load-shared)
-           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e))))
-             (cons 'ok (cons (ir/e-load-shared ty (nth 2 e) i2) st1))))
-          ((eq tag 'e-atomic-add)
-           (with-ok-st ((i2 st1 (hoist-shfl-expr st (nth 3 e))) (v2 st2 (hoist-shfl-expr st1 (nth 4 e))))
-             (cons 'ok (cons (ir/e-atomic-add ty (nth 2 e) i2 v2) st2))))
-          (t (cons 'ok (cons e st)))))))
+    (if (expr-has-shfl-p e) (hoist-shfl-expr-go st e) (cons 'ok (cons e st))))
 
   ;; --- Statement emission (divergent inside _tid loop and uniform coalesced level) ---
 
@@ -1309,7 +1311,8 @@
            (cons 'err "emit-c11: shared memory array count must be positive"))
           (t
            (let* ((bdim (fx* (fx* bx by) bz))
-                  (param-names (collect-param-names (ir/girkernel-params k) (map)))
+                  ((p0 (!map str bool)) (make-map))
+                  (param-names (collect-param-names (ir/girkernel-params k) p0))
                   (locs-r (collect-locals-stmts (ir/girkernel-body k) param-names (map) nil)))
              (if (eq (car locs-r) 'err) locs-r
                (let* ((locs (reverse (cdr (cdr locs-r))))
