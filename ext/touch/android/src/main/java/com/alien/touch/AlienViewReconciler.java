@@ -220,9 +220,6 @@ public final class AlienViewReconciler {
         return validatePatch(bytes, (bytes != null) ? bytes.length : 0, displayScaleQ4);
     }
 
-    /* Pass-1 op tape: am_and_s_ambp emits [flags, viewEpoch, frameSeq, opCount] then per op word 0 =
-     * opcode | small << 8 | primary id << 32 plus 0..8 operand words (<= 9 words per op and <= 4 bytes of tape
-     * per wire byte, so min(length / 2 + 8, 4 + 9 * opCount) words always suffice). */
     private static final int TAPE_RETAIN_WORDS = 1 << 16;
     private long[] tapeScratch = new long[256];
 
@@ -233,37 +230,33 @@ public final class AlienViewReconciler {
                 || length > AmProtocol.AM_PATCH_BUF_BYTES) {
             throw new PatchValidationException("Invalid AMBP buffer length");
         }
-        /* Header + freshness first (O(1), into the retained scratch) so a malformed or huge packet never sizes
-         * the tape; then size it tightly from the validated opCount. */
-        int rc = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMBP_HDR, bytes, length, tapeScratch, null,
-            displayScaleQ4, committedViewEpoch, committedFrameSeq, 0L);
-        int words = (rc < 0) ? 0 : Math.min((length >> 1) + 8, 4 + 9 * rc);
-        long[] tape = (tapeScratch.length >= words) ? tapeScratch : new long[words];
-        if (words <= TAPE_RETAIN_WORDS) tapeScratch = tape;
-        if (rc >= 0) {
-            rc = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMBP, bytes, length, tape, null, profile,
+        long[] tape = tapeScratch;
+        for (boolean retry = false; ; retry = true) {
+            int rc = AlienJniBridge.leafCall(AlienJniBridge.LEAF_AMBP_RETRY, bytes, length, tape, null, profile,
                 displayScaleQ4, committedViewEpoch, committedFrameSeq);
+            if (rc >= 0) return tape;
+            // The native header gate returns MIN_VALUE + required words before touching an undersized tape.
+            int words = rc - Integer.MIN_VALUE;
+            if (retry || words <= tape.length || words > length) {
+                throw new PatchValidationException("AMBP wire validation failed (reason " + ((-rc) & 0xFF)
+                    + ", op " + ((-rc) >>> 8) + ")");
+            }
+            tape = new long[words];
+            if (words <= TAPE_RETAIN_WORDS) tapeScratch = tape;
         }
-        if (rc < 0) {
-            throw new PatchValidationException("AMBP wire validation failed (reason " + ((-rc) & 0xFF)
-                + ", op " + ((-rc) >>> 8) + ")");
-        }
-        return tape;
     }
 
     /** Check a live scroll surface or a lazy jump. Reject missing dispatch even outside AlienTouchHost. */
     static boolean scrollOk(int kind, long content, int extent, long target, long seq, long jump, long restore) {
         long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_SCROLL_OK, kind, content, extent, target, seq, jump, restore);
-        if ((v & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SCROLL_OK (op 29)");
+        AlienJniBridge.requireLeaf((v & 1024L) != 0, "LEAF_SCROLL_OK (op 29)");
         return (v & 1L) != 0L;
     }
 
     /** Require the high-word validity bit even for no-op properties and standalone reconciler calls. */
     static long stagePlan(int mode, int profile, int kind, int prop, int val, int prior, int nativeState) {
         long plan = AlienJniBridge.leaf(AlienJniBridge.LEAF_STAGE, mode, profile, kind, prop, val, prior, nativeState);
-        if ((plan & (1024L << 32)) == 0) {
-            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_STAGE (op 30)");
-        }
+        AlienJniBridge.requireLeaf((plan & (1024L << 32)) != 0, "LEAF_STAGE (op 30)");
         return plan;
     }
 

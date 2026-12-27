@@ -1,5 +1,6 @@
 package com.alien.touch;
 
+import static com.alien.touch.AlienJniBridge.*;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.util.Set;
@@ -76,17 +77,18 @@ public final class AlienTouchHost implements AutoCloseable {
     public AlienTouchHost(int hostPolicyMask, AlienViewBackend backend, int slabTier, int profile) {
         if (backend == null) throw new IllegalArgumentException("backend must not be null");
         if (!AmProtocol.isValidProfile(profile)) throw new IllegalArgumentException("Invalid profile: " + profile);
-        /* Fail closed before am_app_create on a stale prebuilt leaf: its op 26 returns 0, never valid bit 1024. */
-        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_COMMIT, 0L, 0L) >> 32) & 1024L) == 0L) {
-            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
-        }
-        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L) >> 32) & 1024L) == 0L) {
-            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
-        }
+        requireLeaf((leaf(LEAF_COMMIT, 0, 0) & (1024L << 32)) != 0, "LEAF_COMMIT (op 26)");
+        requireLeaf((leaf(LEAF_SETTLE, 0, 0) & (1024L << 32)) != 0, "LEAF_SETTLE (op 27)");
         trackPlan(0, 0, 0L, 0L);
         AlienViewReconciler.scrollOk(0, 0, 0, 0, 0, 0, 0);
         AlienViewReconciler.stagePlan(0, profile, 0, 0, 0, 0, 0);
         AlienViewReconciler.treeOk(0, 0, 0, 0, 0, 0, 0);
+        // Zero-op AMBP v1 FULL_RESET, then an ASCII ID past the legacy JNI cap.
+        byte[] packet = {'A', 'M', 'B', 'P', 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+        requireLeaf(leafCall(LEAF_AMBP_RETRY, packet, packet.length, new long[4], null,
+            profile, AmProtocol.AM_SCALE_Q4_MIN, 0, 0) == 0, "LEAF_AMBP_RETRY (op 18)");
+        requireLeaf(leafUri(new String(new char[2049]).replace('\0', 'a'), 8) == 1,
+            "streamed ASCII identifiers (URI mode 8)");
         this.instanceGen = NEXT_INSTANCE_GEN.getAndIncrement();
         this.deepLinkQueue = new AlienDeepLinkQueue(this.instanceGen, null);
         this.ownerThread = Thread.currentThread();
@@ -336,9 +338,7 @@ public final class AlienTouchHost implements AutoCloseable {
             reconciler.getCommittedViewEpoch(), origin, (c == null) ? -1L : c.kind, (c == null) ? 0L
             : (kind == AmProtocol.EV_SCROLL) ? c.scrollGen : (kind == AmProtocol.EV_TOGGLE) ? (c.checked ? 1L : 0L)
             : c.textRev, x);
-        if ((v & (1024L << 32)) == 0L) {
-            throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_SETTLE (op 27)");
-        }
+        requireLeaf((v & (1024L << 32)) != 0, "LEAF_SETTLE (op 27)");
         return v;
     }
 
@@ -738,7 +738,7 @@ public final class AlienTouchHost implements AutoCloseable {
             | (closeRequested ? 4 : 0) | (deepLinkQueue.isMounted() ? 8 : 0), rc, codeEpoch, activeCodeEpoch,
             reconciler.getCommittedViewEpoch(), 0L, 0L);
         long a = v >> 32;
-        if ((a & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_COMMIT (op 26)");
+        requireLeaf((a & 1024L) != 0, "LEAF_COMMIT (op 26)");
         if ((a & 1L) != 0L) lastApplyError = (RuntimeException) failure;
         if ((a & 2L) != 0L) cleanupFailedApply(null, false, 0L);
         if ((a & 4L) != 0L && !closeRequested && autoRecoverOnApplyFailure
@@ -778,7 +778,7 @@ public final class AlienTouchHost implements AutoCloseable {
     /** am_and_s_track: reset samples (1), restore the window (2), accept text (4); even no-ops carry bit 1024. */
     private static long trackPlan(int kind, int flags, long live, long prior) {
         long v = AlienJniBridge.leaf(AlienJniBridge.LEAF_TRACK, kind, flags, live, prior, 0L, 0L, 0L);
-        if ((v & 1024L) == 0L) throw new IllegalStateException("Stale am_android_leaf_s: no LEAF_TRACK (op 28)");
+        requireLeaf((v & 1024L) != 0, "LEAF_TRACK (op 28)");
         return v;
     }
 

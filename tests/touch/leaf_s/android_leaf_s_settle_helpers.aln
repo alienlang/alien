@@ -968,10 +968,7 @@
           (vec "settle origin epoch dropped" "reconciler.getCommittedViewEpoch(), origin, (c" "origin, origin, (c"
                "scroll view epoch move")
           (vec "settle stale check dropped"
-               (cat "        if ((v & (1024L << 32)) == 0L) {\n"
-                    "            throw new IllegalStateException(\"Stale"
-                    " am_android_leaf_s: no LEAF_SETTLE (op 27)\");\n"
-                    "        }\n"
+               (cat "        requireLeaf((v & (1024L << 32)) != 0, \"LEAF_SETTLE (op 27)\");\n"
                     "        return v;\n") "        return v;\n" "stale leaf settle")
           (vec "insets commit dropped" "        if ((a & 1L) != 0L) {\n            AlienInsetsTracker.Env committed"
                "        if ((a & 1L) == 7L) {\n            AlienInsetsTracker.Env committed" "insets committed")
@@ -1039,11 +1036,7 @@
                "int status = (g == AmProtocol.AM_OK) ? dispatchAdmitted(AmProtocol.EV_TOGGLE, null) : g;"
                "int status = dispatchAdmitted(AmProtocol.EV_TOGGLE, null);" "stale toggle restored")
           (vec "op 27 create probe dropped"
-               (cat "        if (((AlienJniBridge.leaf(AlienJniBridge.LEAF_SETTLE, 0L, 0L) >> 32) & 1024L) == 0L) {\n"
-                    "            throw new IllegalStateException(\"Stale"
-                    " am_android_leaf_s: no LEAF_SETTLE (op 27)\");\n"
-                    "        }\n"
-                    "        trackPlan(0,") "        trackPlan(0," "stale leaf rejected at create")
+               (alh/stale-op-probe "LEAF_SETTLE" "27") "" "stale leaf rejected at create")
           (vec "discard picks a cleanup failure" "abort ? null : (cause instanceof Error) ? cause"
                "(cause instanceof Error) ? cause" "cleanup precedence [2, 0, 0] true")
           (vec "discard e1 suppressed after clearAll" (cat (settle-e1-java) (settle-clear-java))
