@@ -89,9 +89,58 @@
           ((fx<= ms 0) (require nil (cat label ": left behind: " (string-join left ", "))))
           (t (tool! (list "sleep" "0.05")) (clean-compile c (fx- ms 50) label)))))
 
-;; Words that start the command. The time limit ends a program that hangs.
+;; Words that start the command. LC_ALL=C is the one locale every host has, so a bash or strace wrapper around the
+;; command cannot add a setlocale warning to the exact stderr a check expects; check-comma-locale covers the rest.
 (def- start-words ((c Ctx)) -> StrList
-  (append (list "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=en_DK.utf8" (cat "TMPDIR=" (in-dir c "tmp"))) (ctx-cmd c)))
+  (append (list "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C" (cat "TMPDIR=" (in-dir c "tmp"))) (ctx-cmd c)))
+
+;; True when name really uses a comma decimal point and UTF-8 charmap. The probe must also succeed quietly,
+;; so a name that locale -a lists but setlocale cannot load, and warns about, never reaches the benchmark.
+(def- comma-utf8-locale-p ((name str)) -> bool !exec
+  (let ((r (sh/exec-cmd (list "env" (cat "LC_ALL=" name) "locale" "decimal_point" "charmap") "")))
+    (and (fx= (at r 0) 0) (equal (at r 1) ",\nUTF-8\n") (equal (at r 2) ""))))
+
+;; True when name is a whole line of the locale listing and really is a comma-decimal UTF-8 locale.
+(def- listed-comma-utf8-p ((installed str) (name str)) -> bool !exec
+  (and (fx>= (string-find installed (cat "\n" name "\n") 0) 0) (comma-utf8-locale-p name)))
+
+;; First candidate that listed-comma-utf8-p accepts, or "".
+(def- first-comma-locale ((installed str) (candidates StrList)) -> str !exec
+  (cond ((null candidates) "")
+        ((listed-comma-utf8-p installed (car candidates)) (car candidates))
+        (t (first-comma-locale installed (cdr candidates)))))
+
+;; Whole lines of s from byte i, in order after the earlier lines that acc holds reversed. A final line
+;; without its newline still counts, and a blank line stays in the list for the caller to skip.
+(def- locale-lines ((s str) (i i64) (acc StrList)) -> StrList
+  (if (fx>= i (len s)) (reverse acc)
+    (let ((j (string-find s "\n" i)))
+      (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (locale-lines s (fx+ j 1) (cons (sub s i j) acc))))))
+
+;; First listed locale that skipped does not name and whose actual decimal point and charmap are "," and
+;; UTF-8, or "". Probing the charmap directly catches valid names like fr_FR.UTF8 while rejecting ISO-8859-1
+;; comma locales, and stops at the first hit.
+(def- first-remaining-comma-locale ((entries StrList) (skipped StrList)) -> str !exec
+  (if (null entries) ""
+    (let ((name (car entries)))
+      (if (and (not (equal name "")) (null (member name skipped)) (comma-utf8-locale-p name))
+        name
+        (first-remaining-comma-locale (cdr entries) skipped)))))
+
+;; An installed UTF-8 locale whose decimal point is a comma, or "". en_DK comes first because its messages
+;; are English, which is what the former hardcoded locale gave every run, and de_DE comes next. A host with
+;; neither still gets the remaining lines probed in listing order by actual decimal_point and charmap, so
+;; only a host with no comma-decimal UTF-8 locale at all skips the check.
+(def- comma-locale () -> str !exec
+  (let ((r (sh/exec-cmd (list "env" "LC_ALL=C" "locale" "-a") "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+      (let* ((preferred (list "en_DK.utf8" "en_DK.UTF-8" "de_DE.utf8" "de_DE.UTF-8"))
+             (name (first-comma-locale (cat "\n" (at r 1) "\n") preferred)))
+        (if (equal name "")
+          (first-remaining-comma-locale (locale-lines (at r 1) 0 nil)
+                                        (append preferred (list "C" "POSIX" "C.utf8" "C.UTF-8")))
+          name))
+      "")))
 
 ;; Run the command in a directory, after which nothing may be left.
 (def- invoke ((c Ctx) (cwd str) (args StrList)) -> Result (!fs-ro !exec !try)
@@ -208,6 +257,21 @@
       (tool! (list "rm" "-rf" "--" pbin (in-dir c "path_ok.json"))))
     (tool! (list "rm" "--" (in-dir c "out.json") (in-dir c "new.json")))
     t))
+
+;; A comma-decimal locale changes nothing: progress lines and the JSON report keep their decimal point, the
+;; timestamp stays ISO 8601, and usage and errors stay exact. Only the benchmark gets the locale, never a wrapper.
+(def- check-comma-locale ((c Ctx)) -> bool (!io !fs !exec !try)
+  (let ((name (comma-locale)))
+    (if (equal name "")
+      (progn (print "[SKIP] comma-decimal locale: no comma-decimal UTF-8 locale in locale -a") t)
+      (let ((k (under c (list "env" (cat "LC_ALL=" name)))))
+        (expect k (ctx-dir c) nil 2 ""
+          (cat (core/usage-text) "\nbench_spec_decode.aln: error: "
+               "the following arguments are required: --engine, --port, --launch-cmd, --out\n"))
+        (complete k (ctx-dir c) "" "locale.json" (list "--ref-json" (in-dir c "ref.json")) "" "")
+        (fails k (bench-args c "exit" "no.json" nil) "ERROR: server exited early with status 7")
+        (tool! (list "rm" "--" (in-dir c "locale.json")))
+        t))))
 
 ;; Servers that end early or cannot start, and a port that another server uses.
 (def- check-early-exits ((c Ctx) (runner Ctx)) -> bool (!fs !exec !try)
@@ -1418,6 +1482,7 @@
     (check-usage c "/" (usage-cases c))
     (check-usage runner (ctx-repo c) (usage-cases c))
     (check-runs c runner)
+    (check-comma-locale c)
     (check-early-exits c runner)
     (check-signals c runner)
     (check-responses c)
