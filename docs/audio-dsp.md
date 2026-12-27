@@ -273,6 +273,9 @@ build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --
   --out-obj <out>/adsp_aaudio_core_leaf_s.o --emit-header <out>/adsp_aaudio_core_leaf_s.h
 aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
   -c ext/audio_rt/android/adsp_aaudio_core.c -o <out>/adsp_aaudio_core.o
+build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/clap/adsp_clap_leaf_s.aln \
+  --out-obj <out>/adsp_clap_leaf_s.o --emit-header <out>/adsp_clap_leaf_s.h
 
 # Linux periodic runner only. Link this object alongside adsp_shim_leaf_s.o.
 build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
@@ -400,9 +403,12 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_legacy_mods/web_audio_dsp.aln`](../lib/browser/web_legacy_mods/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
-    linked with both `adsp_native_leaf_s.o` and the hidden Typed Alien-S
+    linked with `adsp_native_leaf_s.o`, the hidden Typed Alien-S
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) event-decode and unboxed `f64`
-    clamp/MIDI-pitch/sample-rate leaves, compiled with `--allow-fp-simd`), Apple AUv3 adapter
+    clamp/MIDI-pitch/sample-rate leaves (compiled with `--allow-fp-simd`), and its own
+    [`adsp_clap_leaf_s.aln`](../ext/audio_rt/clap/adsp_clap_leaf_s.aln) bounds, note-off drain, batch
+    transitions and event scheduling, with C handling callbacks, shared atomics, audio copies, allocation,
+    and text conversion), Apple AUv3 adapter
     (`ext/audio_rt/apple/adsp_auv3.{h,m}`). Compiling `adsp_auv3.m` requires the generated
     `adsp_auv3_objc_leaf_s.h` on the include path and linking requires `adsp_auv3_objc_leaf_s.o`
     from [the wrapper leaf](../ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln). AUv3 also uses the
@@ -414,7 +420,25 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
     SDK-facing adapter on macOS 26.6 / Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock
     symbols on the audio thread. The Windows WASAPI exclusive/shared shim is in
     `ext/audio_rt/windows/adsp_wasapi.{h,c}`.
-  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves and gate steps in `adsp_os_media_gate_leaf_s.aln` with `--allow-fp-simd`, and the small callback unit, which now only supplies stack buffers and invokes hooks and kernels because Typed Alien-S has no indirect C calls), AlienBrowser (`lib/browser/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
+    Chunk zero fetches prefix headers in host order and dispatches its events inline. Single-chunk
+    calls skip the timestamp cache. For split blocks, the adapter stores clamped times in a 1 KiB
+    stack array. The second chunk builds a bounded 2 KiB queue of deferred indices, ordered by
+    chunk and then original index. Monotone chunk numbers need no sort. Unsorted input uses
+    in-place heapsort. One leaf call per later chunk advances the queue, and the adapter asks
+    the host for a deferred header again only in its due chunk.
+
+    Each shape processed 4,096 stereo frames through a copying kernel with parameter events
+    spread evenly over the block. The GCC 14.4.1 and Clang 23.1.3 `-O2` runs used 25 interleaved
+    rounds on unpinned x86-64 Linux with matching callback checksums. Median per process call,
+    original C to Typed Alien-S:
+    - 0 events / 1 chunks: GCC 2.7824 to 2.7837 us (+0.05%), Clang 2.7799 to 2.7755 us (-0.16%).
+    - 16 events / 1 chunks: GCC 3.1051 to 3.1295 us (+0.79%), Clang 3.1080 to 3.1145 us (+0.21%).
+    - 16 events / 64 chunks: GCC 4.7246 to 3.7769 us (-20.06%), Clang 4.8058 to 4.1033 us (-14.62%).
+    - 32 events / 16 chunks: GCC 3.5404 to 3.0180 us (-14.76%), Clang 3.4193 to 3.0929 us (-9.55%).
+    - 256 events / 1 chunks: GCC 7.7516 to 8.3814 us (+8.12%), Clang 7.7154 to 7.9701 us (+3.30%).
+    - 256 events / 4 chunks: GCC 8.6822 to 8.8309 us (+1.71%), Clang 8.2832 to 8.7754 us (+5.94%).
+    - 256 events / 64 chunks: GCC 40.1904 to 9.7933 us (-75.63%), Clang 35.2432 to 10.4293 us (-70.41%).
+  - Strictly opt-in zero-core-bloat bridges for AlienOS (`ext/audio_rt/native/adsp_os_media_gate.{h,c}`, `adsp_os_media_state.als`, and `lib/audio_rt/os_media_bridge.aln` with a Boehm-fenced seqlock and revocation-safe 4-slot SPSC ring; embedders link the state exports without `--hidden`, the hidden v128 block leaves and gate steps in `adsp_os_media_gate_leaf_s.aln` with `--allow-fp-simd`, and the small callback unit, which now only supplies stack buffers and invokes hooks and kernels because Typed Alien-S has no indirect C calls), AlienBrowser (`lib/browser/web_legacy_mods/web_audio_dsp.aln` lowering `AudioContext` subgraphs into audited Wasm32 modules), and AlienGames ([`examples/games/spatial_audio_demo.aln`](../examples/games/spatial_audio_demo.aln)).
 - **Web AudioWorklet ([`ext/audio_rt/web/`](../ext/audio_rt/web/README.md))**: COOP/COEP `SharedArrayBuffer`
   and MessagePort single-grant processors (`adsp_processor.mjs`) with zero-GC dual-slot latency-compensated
   raised-cosine hot-swap and shared-mode SAB event mirroring, main-thread retirement controller, and
@@ -444,7 +468,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (84 suites: 39 pure and 45 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (86 suites: 39 pure and 47 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself
