@@ -1447,6 +1447,30 @@
   (->> tl
     (ckb "sql_lex 0..33B SWAR ident/case/$/UTF-8 boundary & lane isolation" (sql-swar-loop 0))))
 
+;; Regression: raw (SqlReal NaN) entering sql-exec-params, sql-exec-each-params, and sql-bulk-insert normalizes to NULL.
+(def- t-nan-params ((tl Tally)) -> Tally
+  (let* ((nan (sql/SqlReal (f64/ 0.0 0.0)))
+         (ps (vec nan nan))
+         (st (sql/sql-exec-each-params (sql/sql-open) "SELECT ?1 = ?2, ?1 IS ?2" ps))
+         (r2 (if (fx= (len (sql/sqlsteps-error st)) 0)
+               (render-rows (sql/sqlresult-rows (car (sql/sqlsteps-results st))) nil)
+               (cat "ERR: " (sql/sqlsteps-error st))))
+         (db0 (match (sql/sql-exec (sql/sql-open) "CREATE TABLE t (a)") ((r/Ok run) (sql/sqlrun-db run)) ((r/Err _e) (sql/sql-open))))
+         (rows (list (vec nan) (vec (sql/sql-real 1.0)) (vec (sql/sql-int 2)) (vec (sql/sql-null))))
+         (db1 (match (sql/sql-bulk-insert db0 "t" rows) ((r/Ok d) d) ((r/Err _e) db0)))
+         (dba0 (match (sql/sql-exec (sql/sql-open) "CREATE TABLE ta (ci INTEGER, cr REAL, ct TEXT, cn NUMERIC, cb BLOB)")
+                 ((r/Ok run) (sql/sqlrun-db run)) ((r/Err _e) (sql/sql-open))))
+         (dba1 (match (sql/sql-bulk-insert dba0 "ta" (list (vec nan nan nan nan nan))) ((r/Ok d) d) ((r/Err _e) dba0))))
+    (->> tl
+      (ck "nan params normalize to NULL across =/IS/IN/CASE/<=/ >=" "NULL, 1, NULL, 2, NULL, NULL"
+          (qp "SELECT ?1 = ?2, ?1 IS ?2, ?1 IN (?2), CASE ?1 WHEN ?2 THEN 1 ELSE 2 END, ?1 <= ?2, ?1 >= ?2" ps))
+      (ck "nan exec-each-params normalizes to NULL" "NULL, 1" r2)
+      (ck "nan bulk-insert WHERE 0 < a matches a > 0" "2, 2"
+          (qdb db1 "SELECT (SELECT count(*) FROM t WHERE 0 < a), (SELECT count(*) FROM t WHERE a > 0)"))
+      (ck "nan bulk-insert stores NULL" "2" (qdb db1 "SELECT count(*) FROM t WHERE a IS NULL"))
+      (ck "nan bulk-insert across all 5 column affinities stores NULL" "NULL, NULL, NULL, NULL, NULL"
+          (qdb dba1 "SELECT ci, cr, ct, cn, cb FROM ta")))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -1483,7 +1507,8 @@
               (t-review-r16)
               (t-security-dos)
               (t-wasm-stack)
-              (t-swar-bounds))))
+              (t-swar-bounds)
+              (t-nan-params))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
