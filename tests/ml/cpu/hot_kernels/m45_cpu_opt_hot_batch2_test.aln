@@ -95,7 +95,7 @@
              (list "ml.recsys/expand-offsets-loop" "ml.recsys/hstu-offsets-max-len"
                    "ml.recsys/hstu-toeplitz-idx" "ml.recsys/lengths-to-offsets-loop"
                    "ml.recsys/repeat-bag-id" "ml.recsys/singleton-offsets-p")
-             nil)))
+             t)))
 
 ;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
 (def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)

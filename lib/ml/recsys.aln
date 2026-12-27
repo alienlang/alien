@@ -201,31 +201,36 @@
       acc
       (repeat-bag-id b (fx- k 1) (cons b acc))))
 
-  ;; Returns true when the remaining offsets assign exactly one input to every bag.
+  ;; Checks forward offsets for one input per bag.
   ;; @opt-hot
   (def- singleton-offsets-p ((rest (list i64)) (i i64)) -> bool
     (or (null rest)
         (and (fx= (car rest) i) (singleton-offsets-p (cdr rest) (fx+ i 1)))))
 
-  ;; Builds reversed bag-ids and per-bag safe counts, checking bounds before allocating each segment.
+  ;; Checks reversed offsets for one input per bag.
+  (def- singleton-offsets-desc-p ((rest (list i64)) (i i64)) -> bool
+    (or (null rest)
+        (and (fx= (car rest) i) (singleton-offsets-desc-p (cdr rest) (fx- i 1)))))
+
+  ;; Walks the offsets backwards so the bag IDs and safe counts need no reversal.
   ;; @opt-hot
-  (def- expand-offsets-loop ((prev i64) (rest (list i64)) (b i64) (total i64)
+  (def- expand-offsets-loop ((cur i64) (rest (list i64)) (b i64)
                              (bag-acc (list i64)) (cnt-acc (list f64))) -> (pair (list i64) (list f64))
     (if (null rest)
-      (cons (reverse bag-acc) (reverse cnt-acc))
-      (let ((cur (car rest)))
-        (if (or (fx< cur prev) (fx> cur total))
+      (cons bag-acc cnt-acc)
+      (let ((prev (car rest)))
+        (if (or (fx< prev 0) (fx> prev cur))
           (error "jagged-bag-from-offsets: offsets must be non-decreasing and within values")
           (let* ((seg-len (fx- cur prev))
                  (bag-acc1 (repeat-bag-id b seg-len bag-acc))
                  (safe-cnt (if (fx> seg-len 0) (f64 seg-len) 1.0)))
-            (expand-offsets-loop cur (cdr rest) (fx+ b 1) total bag-acc1 (cons safe-cnt cnt-acc)))))))
+            (expand-offsets-loop prev (cdr rest) (fx- b 1) bag-acc1 (cons safe-cnt cnt-acc)))))))
 
-  ;; Converts a list of non-negative per-bag lengths into a monotonic offsets list starting at 0.
+  ;; Converts non-negative bag lengths into reversed cumulative offsets ending at 0.
   ;; @opt-hot
   (def- lengths-to-offsets-loop ((lens (list i64)) (cur i64) (acc (list i64))) -> (list i64)
     (if (null lens)
-      (reverse acc)
+      acc
       (let ((l (car lens)))
         (if (or (fx< l 0) (fx> l (fx- 1152921504606846975 cur)))
           (error "jagged-bag-from-lengths: invalid or overflowing bag length")
@@ -233,6 +238,31 @@
             (lengths-to-offsets-loop (cdr lens) nxt (cons nxt acc)))))))
 
   ;; JaggedBag constructors and EmbeddingBag / EmbeddingBagCollection
+
+  ;; Builds bag tensors from forward or reversed offsets with a checked initial zero.
+  (def- jagged-bag-build ((offsets (list i64)) (values (list i64))
+                          (weights-opt (? (list f64))) (reversed-p bool)) -> JaggedBag
+    (let* ((b (fx- (len offsets) 1))
+           (total-len (if reversed-p (car offsets) (last-i64 offsets)))
+           (val-len (len values)))
+      (cond
+        ((not (fx= total-len val-len))
+         (error "jagged-bag-from-offsets: last offset must equal length of values"))
+        ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
+         (error "jagged-bag-from-offsets: weights length must equal values length"))
+        (t
+         (let* ((val-t (ten/tensor-from-i64-list (list val-len) values))
+                (w-t (if (null weights-opt) nil (ten/tensor-from-f32-list (list val-len 1) weights-opt))))
+           (if (and (fx= b val-len)
+                    (if reversed-p
+                      (singleton-offsets-desc-p (cdr offsets) (fx- b 1))
+                      (singleton-offsets-p (cdr offsets) 1)))
+             (make-jaggedbag b val-t (ten/tensor-arange b 'i64) (ten/tensor-ones (list b 1) 'f32) w-t)
+             (let* ((rev (if reversed-p offsets (reverse offsets)))
+                    (expanded (expand-offsets-loop total-len (cdr rev) (fx- b 1) nil nil)))
+               (make-jaggedbag b val-t
+                 (ten/tensor-from-i64-list (list val-len) (car expanded))
+                 (ten/tensor-from-f32-list (list b 1) (cdr expanded)) w-t))))))))
 
   ;; Builds a validated JaggedBag from monotonic CSR offsets (length B+1), flat values (length L), and optional weights.
   (def jagged-bag-from-offsets ((offsets (list i64)) (values (list i64))
@@ -242,31 +272,12 @@
        (error "jagged-bag-from-offsets: offsets must be non-empty"))
       ((not (fx= (car offsets) 0))
        (error "jagged-bag-from-offsets: first offset must be 0"))
-      (t
-       (let* ((b (fx- (len offsets) 1))
-              (total-len (last-i64 offsets))
-              (val-len (len values)))
-         (cond
-           ((not (fx= total-len val-len))
-            (error "jagged-bag-from-offsets: last offset must equal length of values"))
-           ((and (not (null weights-opt)) (not (fx= (len weights-opt) val-len)))
-            (error "jagged-bag-from-offsets: weights length must equal values length"))
-           (t
-            (let* ((val-t (ten/tensor-from-i64-list (list val-len) values))
-                   (w-t (if (null weights-opt)
-                          nil
-                          (ten/tensor-from-f32-list (list val-len 1) weights-opt))))
-              (if (and (fx= b val-len) (singleton-offsets-p (cdr offsets) 1))
-                (make-jaggedbag b val-t (ten/tensor-arange b 'i64) (ten/tensor-ones (list b 1) 'f32) w-t)
-                (let ((expanded (expand-offsets-loop 0 (cdr offsets) 0 val-len nil nil)))
-                  (make-jaggedbag b val-t
-                    (ten/tensor-from-i64-list (list val-len) (car expanded))
-                    (ten/tensor-from-f32-list (list b 1) (cdr expanded)) w-t))))))))))
+      (t (jagged-bag-build offsets values weights-opt nil))))
 
   ;; Builds a validated JaggedBag from per-bag lengths (length B), flat values (length L), and optional weights.
   (def jagged-bag-from-lengths ((lengths (list i64)) (values (list i64))
                                 (weights-opt (? (list f64)))) -> JaggedBag
-    (jagged-bag-from-offsets (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt))
+    (jagged-bag-build (lengths-to-offsets-loop lengths 0 '(0)) values weights-opt t))
 
   ;; Recognizes the identity bag routing emitted by the CSR singleton constructor.
   (def- identity-bag-ids-p ((bids ten/Tensor) (b i64)) -> bool
@@ -443,14 +454,38 @@
                                (t (ops/t-mean weighted nil nil)))))
            (cast-if-needed reduced dt))))))
 
-  ;; Rejects invalid concrete weights before building the metric graph.
-  (def- check-entropy-weight-list ((xs (list any)) (dt sym)) -> bool
+  ;; Rejects negative or non-finite weights before building the metric graph.
+  (def- check-entropy-weight ((v f64)) -> bool
+    (if (and (num/f64-ge v 0.0) (num/f64-finite-p v))
+      t
+      (error "normalized-entropy: weights must be non-negative and finite")))
+
+  ;; Checks non-packed and strided weights in their logical order.
+  (def- check-entropy-weight-list ((xs (list any))) -> bool
     (if (null xs) t
       (let* ((x (car xs))
-             (v (cond ((f64p x) x) ((null x) 0.0) ((eq x t) 1.0) (t (f64 x)))))
-        (if (and (num/f64-ge v 0.0) (num/f64-finite-p (round-float-dtype dt v)))
-          (check-entropy-weight-list (cdr xs) dt)
-          (error "normalized-entropy: weights must be non-negative and finite")))))
+             (v (cond ((f64p x) x) ((null x) 0.0) ((eq x t) 1.0) (t (f64 x))))
+             (_ (check-entropy-weight v)))
+        (check-entropy-weight-list (cdr xs)))))
+
+  ;; Scans packed weights with typed floating-point loads and no intermediate list.
+  (defmacro def-weight-scan (name ty ref)
+    `(def- ,name ((v ,ty) (i i64) (n i64)) -> bool
+       (if (fx>= i n) t
+         (let ((_ (check-entropy-weight (,ref v i))))
+           (,name v (fx+ i 1) n)))))
+
+  (def-weight-scan check-entropy-weights-f32 f32-vec f32-vec-ref)
+  (def-weight-scan check-entropy-weights-f64 f64-vec f64-vec-ref)
+
+  ;; Scans whole packed host buffers directly and uses logical tensor order for other layouts.
+  (def- check-entropy-weights ((w ten/Tensor)) -> bool
+    (let ((v (cadr (ten/tensor-storage w))) (n (ten/tensor-numel w)) (dt (ten/tensor-dtype w))
+          (whole-p (and (fx= (ten/tensor-offset w) 0) (ten/tensor-contiguous-p w))))
+      (cond
+        ((and whole-p (eq dt 'f32) (f32-vecp v) (fx= (f32-vec-len v) n)) (check-entropy-weights-f32 v 0 n))
+        ((and whole-p (eq dt 'f64) (f64-vecp v) (fx= (f64-vec-len v) n)) (check-entropy-weights-f64 v 0 n))
+        (t (check-entropy-weight-list (ten/tensor-to-list w))))))
 
   ;; Checks opaque weights in the tensor graph; no host download is required.
   (def- invalid-entropy-weight-p ((input ten/Tensor) (narrowed ten/Tensor)) -> ten/Tensor
@@ -480,7 +515,7 @@
        (let* ((dt (ten/tensor-dtype logits))
               (host-weights (if (null weights-opt) nil
                               (and (ten/tensor-is-pure-p weights-opt)
-                                   (check-entropy-weight-list (ten/tensor-to-list weights-opt) 'f64))))
+                                   (check-entropy-weights weights-opt))))
               (x64 (cast-if-needed logits 'f64)) (tgt (cast-if-needed targets 'f64))
               (w (if (null weights-opt) nil (cast-if-needed weights-opt 'f64)))
               (eps64 (ten/tensor-scalar-f64 eps)) (one64 (ten/tensor-scalar-f64 1.0))
@@ -609,17 +644,25 @@
                                  (ops/t-div sq-sum (ten/tensor-full '() dt (f64 width))))))
                 (ops/t-add s0 row-mean)))))))))
 
+  ;; Initializes accumulator leaves with elementwise or rowwise shapes.
+  (def- adagrad-initial-sums ((params any) (init-acc f64) (rowwise-p bool) (who str)) -> any
+    (ag/tree-map
+      (lambda ((p ten/Tensor)) -> ten/Tensor
+        (let* ((dt (accum-dtype p))
+               (_ (check-finite-dtype who "init-acc" dt init-acc))
+               (shape (ten/tensor-shape p)))
+          (ten/tensor-full (if rowwise-p (rowwise-acc-shape shape) shape) dt init-acc)))
+      params))
+
+  ;; Checks the initial accumulator before visiting leaves.
+  (def- adagrad-init-state ((params any) (init-acc f64) (rowwise-p bool) (who str)) -> AdagradState
+    (if (or (not (num/f64-finite-p init-acc)) (f64< init-acc 0.0))
+      (error (cat who ": init-acc must be finite and non-negative"))
+      (make-adagradstate 0 (adagrad-initial-sums params init-acc rowwise-p who))))
+
   ;; Initializes RowWiseAdagrad state with a (..., 1) scalar accumulator per row for rank >= 2 tensors.
   (def rowwise-adagrad-init ((params any) (init-acc f64)) -> AdagradState
-    (if (or (not (num/f64-finite-p init-acc)) (f64< init-acc 0.0))
-      (error "rowwise-adagrad-init: init-acc must be finite and non-negative")
-      (let ((sums (ag/tree-map
-                    (lambda ((p ten/Tensor)) -> ten/Tensor
-                      (let* ((dt (accum-dtype p))
-                             (_ (check-finite-dtype "rowwise-adagrad-init" "init-acc" dt init-acc)))
-                        (ten/tensor-full (rowwise-acc-shape (ten/tensor-shape p)) dt init-acc)))
-                    params)))
-        (make-adagradstate 0 sums))))
+    (adagrad-init-state params init-acc t "rowwise-adagrad-init"))
 
   ;; Fused RowWiseAdagrad leaf update: validates dtype/shape invariants and uses single C11 AVX-512F zero-row-skipping ops on non-empty 2D f32/f64 tables.
   (def- rwa-step-leaf ((p ten/Tensor) (g ten/Tensor) (s ten/Tensor)
@@ -730,15 +773,7 @@
 
   ;; Initializes elementwise Adagrad state with accumulators matching each parameter shape.
   (def adagrad-init ((params any) (init-acc f64)) -> AdagradState
-    (if (or (not (num/f64-finite-p init-acc)) (f64< init-acc 0.0))
-      (error "adagrad-init: init-acc must be finite and non-negative")
-      (let ((sums (ag/tree-map
-                    (lambda ((p ten/Tensor)) -> ten/Tensor
-                      (let* ((dt (accum-dtype p))
-                             (_ (check-finite-dtype "adagrad-init" "init-acc" dt init-acc)))
-                        (ten/tensor-full (ten/tensor-shape p) dt init-acc)))
-                    params)))
-        (make-adagradstate 0 sums))))
+    (adagrad-init-state params init-acc nil "adagrad-init"))
 
   ;; Read-only check returning t iff string-keyed maps pm/gm/sm have identical keys, all tensors, and valid accum shapes/dtypes.
   (def- ada-flat-ok-p ((ks (list any)) (pm any) (gm any) (sm any)) -> bool
@@ -753,16 +788,57 @@
               nil))
           nil))))
 
+  ;; Accumulates one checked Adagrad leaf in the gradient dtype.
+  (def- ada-accumulate ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (ops/t-add (cast-if-needed s (ten/tensor-dtype g)) (ops/t-mul g g)))
+
+  ;; Checks accumulator geometry before an Adagrad update of arbitrary PyTrees.
+  (def- ada-checked-sum ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+    (cond
+      ((not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
+       (error "adagrad-step: accumulator shape must match the parameter shape"))
+      ((not (float-dtype-p (ten/tensor-dtype s)))
+       (error "adagrad-step: accumulator must have floating-point dtype"))
+      (t (ada-accumulate s g))))
+
+  ;; Computes the update in the accumulation dtype.
+  (def- ada-delta ((g ten/Tensor) (s ten/Tensor) (clr f64) (eps f64)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype g))
+           (std (ops/t-add (ops/t-sqrt s) (ten/tensor-full '() dt eps))))
+      (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
+
+  ;; Applies the delta before casting back to the parameter dtype.
+  (def- ada-update ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
+    (cast-if-needed (ops/t-sub (cast-if-needed p (ten/tensor-dtype delta)) delta)
+                    (ten/tensor-dtype p)))
+
+  ;; Aligns all gradients and applies coupled weight decay before checking any accumulator leaves.
+  (def- optimizer-tree-grads ((who str) (params any) (grads any) (lr f64) (wd f64) (eps f64)) -> any
+    (ag/tree-map2
+      (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
+        (optimizer-grad who p g lr wd eps))
+      params grads))
+
+  ;; Computes the delta tree after all accumulators have been checked.
+  (def- ada-tree-deltas ((grads any) (sums any) (clr f64) (eps f64)) -> any
+    (ag/tree-map2 (lambda ((g ten/Tensor) (s ten/Tensor)) -> ten/Tensor (ada-delta g s clr eps)) grads sums))
+
+  ;; Stages gradient, accumulator, and parameter checks in the original PyTree traversal order.
+  (def- ada-tree-step ((params any) (grads any) (sums any) (step i64)
+                       (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any AdagradState)
+    (let* ((eff-grads (optimizer-tree-grads "adagrad-step" params grads lr wd eps))
+           (new-sums (ag/tree-map2 ada-checked-sum sums eff-grads))
+           (step-delta (ada-tree-deltas eff-grads new-sums clr eps))
+           (new-params (ag/tree-map2 ada-update params step-delta)))
+      (cons new-params (make-adagradstate (fx+ step 1) new-sums))))
+
   ;; Single-pass affine !map fast path for flat string-keyed Adagrad tensor maps in canonical (map-keys p) order.
   (def- ada-flat-loop ((ks (list any)) (pm any) (gm any) (sm any) (np (!map any any)) (ns (!map any any))
                        (lr f64) (clr f64) (wd f64) (eps f64)) -> (pair any any)
     (if (null ks) (cons np ns)
       (let* ((k (car ks)) (p (get pm k)) (g1 (optimizer-grad "adagrad-step" p (get gm k) lr wd eps))
-             (dt (ten/tensor-dtype g1))
-             (s1 (ops/t-add (cast-if-needed (get sm k) dt) (ops/t-mul g1 g1)))
-             (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps)))
-             (delta (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g1 std)))
-             (p2 (cast-if-needed (ops/t-sub (cast-if-needed p dt) delta) (ten/tensor-dtype p))))
+             (s1 (ada-accumulate (get sm k) g1))
+             (p2 (ada-update p (ada-delta g1 s1 clr eps))))
         (ada-flat-loop (cdr ks) pm gm sm (put np k p2) (put ns k s1) lr clr wd eps))))
 
   ;; Performs one PyTorch-exact elementwise Adagrad step, returning (new-params . new-state).
@@ -779,32 +855,7 @@
         (let* (((np0 (!map any any)) (make-map)) ((ns0 (!map any any)) (make-map))
                (upd (ada-flat-loop ks params grads sums np0 ns0 lr clr weight-decay eps)))
           (cons (car upd) (make-adagradstate (fx+ step 1) (cdr upd))))
-      (let* ((eff-grads (ag/tree-map2
-                          (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                            (optimizer-grad "adagrad-step" p g lr weight-decay eps))
-                          params grads))
-             (new-sums (ag/tree-map2
-                         (lambda ((s ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                           (cond
-                             ((not (equal (ten/tensor-shape s) (ten/tensor-shape g)))
-                              (error "adagrad-step: accumulator shape must match the parameter shape"))
-                             ((not (float-dtype-p (ten/tensor-dtype s)))
-                              (error "adagrad-step: accumulator must have floating-point dtype"))
-                             (t (let ((dt (ten/tensor-dtype g)))
-                                  (ops/t-add (cast-if-needed s dt) (ops/t-mul g g))))))
-                         sums eff-grads))
-             (step-delta (ag/tree-map2
-                           (lambda ((g ten/Tensor) (s1 ten/Tensor)) -> ten/Tensor
-                             (let* ((dt (ten/tensor-dtype g))
-                                    (std (ops/t-add (ops/t-sqrt s1) (ten/tensor-full '() dt eps))))
-                               (ops/t-mul (ten/tensor-full '() dt clr) (ops/t-div g std))))
-                           eff-grads new-sums))
-             (new-params (ag/tree-map2
-                           (lambda ((p ten/Tensor) (delta ten/Tensor)) -> ten/Tensor
-                             (cast-if-needed (ops/t-sub (cast-if-needed p (ten/tensor-dtype delta)) delta)
-                                             (ten/tensor-dtype p)))
-                           params step-delta)))
-        (cons new-params (make-adagradstate (fx+ step 1) new-sums))))))
+        (ada-tree-step params grads sums step lr clr weight-decay eps))))
 
   ;; Performs one PyTorch-exact Adam step (coupled L2 weight decay applied to gradients before moments).
   (def adam-step ((params any) (grads any) (state opt/AdamState)
@@ -824,10 +875,7 @@
         ((or (not (num/f64-finite-p weight-decay)) (not (num/f64-ge weight-decay 0.0)))
          (error "adam-step: weight-decay must be finite and non-negative"))
         (t
-         (let ((eff-grads (ag/tree-map2
-                            (lambda ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-                              (optimizer-grad "adam-step" p g lr weight-decay eps))
-                            params grads)))
+         (let ((eff-grads (optimizer-tree-grads "adam-step" params grads lr weight-decay eps)))
            (opt/adamw-step params eff-grads state lr beta1 beta2 eps 0.0))))))
 
   ;; DLRM (Deep Learning Recommendation Model)
@@ -1301,13 +1349,28 @@
          (ten/t-contiguous bias))
         (t nil))))
 
-  ;; Builds the (S, S) i64 Toeplitz index map i - j + S - 1 (row-major) in reverse without reversing.
-  ;; @opt-hot
-  (def- hstu-toeplitz-idx ((i i64) (j i64) (s i64) (acc (list i64))) -> (list i64)
+  ;; Builds Toeplitz indices beyond the packed-vector element limit.
+  (def- hstu-toeplitz-list ((i i64) (j i64) (s i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx< i 0) acc)
-      ((fx< j 0) (hstu-toeplitz-idx (fx- i 1) (fx- s 1) s acc))
-      (t (hstu-toeplitz-idx i (fx- j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+      ((fx< j 0) (hstu-toeplitz-list (fx- i 1) (fx- s 1) s acc))
+      (t (hstu-toeplitz-list i (fx- j 1) s (cons (fx+ (fx- i j) (fx- s 1)) acc)))))
+
+  ;; Writes each Toeplitz row as descending indices ending at its row number.
+  ;; @opt-hot
+  (def- hstu-toeplitz-idx ((row i64) (idx i64) (s i64) (pos i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (cond
+      ((fx= pos n) dst)
+      ((fx< idx row) (hstu-toeplitz-idx (fx+ row 1) (fx+ row s) s pos n dst))
+      (t (hstu-toeplitz-idx row (fx- idx 1) s (fx+ pos 1) n (i64-vec-set dst pos idx)))))
+
+  ;; Uses a packed staging vector up to floor(sqrt(33554432)), the square index map capacity.
+  (def- hstu-toeplitz-indices ((s i64)) -> ten/Tensor
+    (let ((shape (list s s)))
+      (if (fx<= s 5792)
+        (let ((n (fx* s s)))
+          (ten/tensor-from-i64-vec shape (hstu-toeplitz-idx 0 (fx- s 1) s 0 n (i64-vec-make n 0))))
+        (ten/tensor-from-i64-list shape (hstu-toeplitz-list (fx- s 1) (fx- s 1) s nil)))))
 
   ;; Returns the composed-path bias: a Toeplitz (1|H, 2*S - 1) bias (any rank-2 bias other than (S, S))
   ;; is expanded differentiably into the dense (1, 1|H, S, S) bias the fused kernel applies, so the
@@ -1318,7 +1381,7 @@
                (not (and (fx= (car bsh) s) (fx= (_cu/nth-i64 bsh 1) s)))
                (or (fx= (car bsh) 1) (fx= (car bsh) h))
                (fx= (_cu/nth-i64 bsh 1) (fx- (fx* 2 s) 1)))
-        (let* ((ids (ten/tensor-from-i64-list (list s s) (hstu-toeplitz-idx (fx- s 1) (fx- s 1) s nil)))
+        (let* ((ids (hstu-toeplitz-indices s))
                (g (ops/t-embedding (ten/t-contiguous (ten/t-transpose bias 0 1)) ids)))
           (ten/t-reshape (ten/t-contiguous (ten/t-permute g '(2 0 1))) (list 1 (car bsh) s s)))
         bias)))
@@ -1469,13 +1532,24 @@
          (hstucfg-causal-p cfg) (fx= (hstucfg-qk-dim cfg) (hstucfg-v-dim cfg))
          (null attn-mask-opt) (or (null rel-bias-opt) (not (null fast-bias)))))
 
-  ;; Folds the max segment length over CSR offsets, or returns -1 when offsets break the fused-op contract (offsets[0] = 0, non-decreasing, offsets[B] = L).
+  ;; Scans offsets in logical order when they are materialized from a view.
+  (def- hstu-offsets-list-max ((xs (list any)) (prev i64) (mx i64) (l i64)) -> i64
+    (if (null xs)
+      (if (fx= prev l) mx -1)
+      (let ((cur (car xs)))
+        (if (fx< cur prev) -1
+          (let ((gap (fx- cur prev)))
+            (hstu-offsets-list-max (cdr xs) cur (if (fx> gap mx) gap mx) l))))))
+
+  ;; Scans contiguous integer offsets without materializing a list, returning -1 for invalid geometry.
   ;; @opt-hot
-  (def- hstu-offsets-max-len ((xs (list any)) (prev i64) (mx i64) (l i64)) -> i64
-    (cond
-      ((null xs) (if (fx= prev l) mx -1))
-      ((fx< (car xs) prev) -1)
-      (t (hstu-offsets-max-len (cdr xs) (car xs) (if (fx> (fx- (car xs) prev) mx) (fx- (car xs) prev) mx) l))))
+  (def- hstu-offsets-max-len ((buf any) (i i64) (n i64) (prev i64) (mx i64) (l i64)) -> i64
+    (if (fx>= i n)
+      (if (fx= prev l) mx -1)
+      (let ((cur (pvec-ref buf i)))
+        (if (fx< cur prev) -1
+          (let ((gap (fx- cur prev)))
+            (hstu-offsets-max-len buf (fx+ i 1) n cur (if (fx> gap mx) gap mx) l))))))
 
   ;; Classifies host-visible offsets for the no-pad path: the max segment length when offsets are a
   ;; realized in-process tensor satisfying the fused-op contract, max-s + 1 when they are realized but
@@ -1485,11 +1559,16 @@
       ((not (ten/tensor-is-pure-p offsets)) -1)
       ((not (or (eq (ten/tensor-dtype offsets) 'i64) (eq (ten/tensor-dtype offsets) 'i32))) (fx+ max-s 1))
       (t
-       (let ((xs (ten/tensor-to-list offsets)))
-         (if (and (pairp xs) (fx= (car xs) 0))
-           (let ((mx (hstu-offsets-max-len (cdr xs) 0 0 l)))
-             (if (fx< mx 0) (fx+ max-s 1) mx))
-           (fx+ max-s 1))))))
+       (let* ((buf (cadr (ten/tensor-storage offsets)))
+              (n (ten/tensor-numel offsets))
+              (mx (if (and (fx> n 0) (pvecp buf) (fx= (pvec-len buf) n)
+                           (fx= (ten/tensor-offset offsets) 0) (ten/tensor-contiguous-p offsets))
+                    (if (fx= (pvec-ref buf 0) 0) (hstu-offsets-max-len buf 1 n 0 0 l) -1)
+                    (let ((xs (ten/tensor-to-list offsets)))
+                      (if (and (pairp xs) (fx= (car xs) 0))
+                        (hstu-offsets-list-max (cdr xs) 0 0 l)
+                        -1)))))
+         (if (fx< mx 0) (fx+ max-s 1) mx)))))
 
   ;; Returns a (L, 1) f32 row mask equal to 1 for rows at within-sequence position < max-s and 0 for the rows jagged_to_padded truncates (built with the same ops, so it matches the padded path exactly).
   (def- hstu-jagged-trunc-mask ((offsets ten/Tensor) (l i64) (max-s i64)) -> ten/Tensor
