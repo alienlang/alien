@@ -1,5 +1,5 @@
 ;;; lib/os/svc_mods/vfs_cap.aln -- Pure-Alien deterministic in-memory capability-scoped VFS.
-;;; Composes os.vfs with strict path bounds (<= 512B, seg <= 64B, depth <= 16), revocable
+;;; Enforces strict canonical path bounds (<= 512B, seg <= 64B, depth <= 16), revocable
 ;;; epoch/foreground-bound VfsCap tokens, per-app /apps/<slug> isolation, reusable and single-use
 ;;; /shared grants, RO /system policy, saturating quotas, atomic rename, and scoped SHA-256 hashes.
 ;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
@@ -52,7 +52,6 @@
     vfs-mkdir vfs-delete vfs-rename)
 
   (import crypto :as cr)
-  (import os.vfs :as ovfs)
 
   ;; Error codes, path/node/byte quota bounds, node/sort enums, and canonical root prefixes.
   (def VFS-OK () -> i64 0)
@@ -106,13 +105,29 @@
     (focus-epoch i64) (foreground-app str) (grants (list VfsGrant)))
   (struct VfsOnceResult (result VfsResult) (policy VfsAuthPolicy) (consumed-grant-id i64))
 
-  ;; 56-bit FNV-1a digest, error labels, saturating math, and byte-level string utilities.
-  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+  ;; 56-bit FNV-1a digest (4-byte unrolled loop + scalar tail), error labels, saturating math, and byte utils.
+  (def- str-fnv56-tail ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
     (if (fx>= i n) (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
       (let* ((b (byte s i))
              (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))
              (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))
-        (str-fnv56-loop s (fx+ i 1) n x1 x2))))
+        (str-fnv56-tail s (fx+ i 1) n x1 x2))))
+  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+    (if (fx> (fx+ i 4) n) (str-fnv56-tail s i n h1 h2)
+      (let* ((w (bytes-u32-at s i))
+             (b0 (fxand w 255))
+             (a1 (fxand (fx* (fxxor h1 b0) 16777619) 4294967295))
+             (a2 (fxand (fx* (fxxor h2 (fx+ b0 17)) 16777619) 4294967295))
+             (b1 (fxand (fxshr w 8) 255))
+             (c1 (fxand (fx* (fxxor a1 b1) 16777619) 4294967295))
+             (c2 (fxand (fx* (fxxor a2 (fx+ b1 17)) 16777619) 4294967295))
+             (b2 (fxand (fxshr w 16) 255))
+             (d1 (fxand (fx* (fxxor c1 b2) 16777619) 4294967295))
+             (d2 (fxand (fx* (fxxor c2 (fx+ b2 17)) 16777619) 4294967295))
+             (b3 (fxshr w 24))
+             (e1 (fxand (fx* (fxxor d1 b3) 16777619) 4294967295))
+             (e2 (fxand (fx* (fxxor d2 (fx+ b3 17)) 16777619) 4294967295)))
+        (str-fnv56-loop s (fx+ i 4) n e1 e2))))
   (def- str-fnv1a-56 ((s str)) -> i64 (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
   (def vfs-err-name ((code i64)) -> str
     (cond ((fx= code 0) "OK") ((fx= code 1) "INVALID PATH") ((fx= code 2) "CAP DENIED")
@@ -124,65 +139,125 @@
   (def- sat-add-nonneg ((a i64) (b i64)) -> i64
     (let ((a0 (max-i64 0 a)) (b0 (max-i64 0 b)) (hi (VFS-FX-MAX)))
       (cond ((or (fx>= a0 hi) (fx>= b0 hi) (fx> a0 (fx- hi b0))) hi) (t (fx+ a0 b0)))))
-  (def- str-cmp-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
+  ;; Scalar tail byte compare after 8-byte prefix skip.
+  (def- str-cmp-tail ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
     (cond ((and (fx>= i na) (fx>= i nb)) 0) ((fx>= i na) -1) ((fx>= i nb) 1)
           (t (let ((ca (byte a i)) (cb (byte b i)))
-               (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (str-cmp-loop a b (fx+ i 1) na nb)))))))
-  (def- str-cmp ((a str) (b str)) -> i64 (str-cmp-loop a b 0 (len a) (len b)))
-  (def- str-starts-with-loop ((s str) (p str) (i i64) (np i64)) -> bool
-    (cond ((fx>= i np) t) ((not (fx= (byte s i) (byte p i))) nil)
-          (t (str-starts-with-loop s p (fx+ i 1) np))))
+               (cond ((fx< ca cb) -1) ((fx> ca cb) 1) (t (str-cmp-tail a b (fx+ i 1) na nb)))))))
+  ;; Skip matching 8-byte words before scalar mismatch resolution (zero i64-ctz).
+  (def- str-cmp-words ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
+    (if (and (fx<= (fx+ i 8) m) (u64= (bytes-u64-at a i) (bytes-u64-at b i)))
+      (str-cmp-words a b (fx+ i 8) m na nb)
+      (str-cmp-tail a b i na nb)))
+  (def- str-cmp ((a str) (b str)) -> i64
+    (let ((na (len a)) (nb (len b)))
+      (cond
+        ((and (fx= na 0) (fx= nb 0)) 0)
+        ((fx= na 0) -1)
+        ((fx= nb 0) 1)
+        (t (let ((c0 (byte a 0)) (d0 (byte b 0)))
+             (cond ((fx< c0 d0) -1)
+                   ((fx> c0 d0) 1)
+                   (t (let ((m (if (fx< na nb) na nb)))
+                        (if (fx>= m 8) (str-cmp-words a b 0 m na nb) (str-cmp-tail a b 1 na nb))))))))))
   (def- str-starts-with ((s str) (p str)) -> bool
-    (let ((np (len p))) (and (fx<= np (len s)) (str-starts-with-loop s p 0 np))))
+    (and (fx<= (len p) (len s)) (string-eq-at s 0 p)))
+  ;; True when p starts with dir + "/" without allocating a concatenated prefix string.
+  (def- starts-with-dir-slash? ((p str) (dir str) (dn i64)) -> bool
+    (and (fx> (len p) dn) (fx= (byte p dn) 47) (string-eq-at p 0 dir)))
   (def- path-byte-ok? ((c i64)) -> bool (and (fx>= c 32) (fx<= c 126) (not (fx= c 92))))
-  (def- app-slug-byte-ok? ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122)) (fx= c 45) (fx= c 95)))
+  (def- word4-path-ok? ((w i64)) -> bool
+    (and (fx= (fxand (fxor w (fx+ w 16843009)) 2155905152) 0)
+         (fx= (fxand (fxor (fxxor (fx+ w 1616928864) 2155905152)
+                           (fx- (fxxor w 1549556828) 16843009)) 2155905152) 0)))
+  ;; 8-byte unrolled carry-free SWAR validator for exact printable non-backslash set [32..126] \ {'\'}.
   (def- scan-path-bytes ((raw str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((not (path-byte-ok? (byte raw i))) nil) (t (scan-path-bytes raw (fx+ i 1) n))))
+    (cond
+      ((fx>= i n) t)
+      ((fx<= (fx+ i 8) n)
+       (if (and (word4-path-ok? (bytes-u32-at raw i))
+                (word4-path-ok? (bytes-u32-at raw (fx+ i 4))))
+         (scan-path-bytes raw (fx+ i 8) n)
+         nil))
+      ((fx<= (fx+ i 4) n)
+       (if (word4-path-ok? (bytes-u32-at raw i)) (scan-path-bytes raw (fx+ i 4) n) nil))
+      ((not (path-byte-ok? (byte raw i))) nil)
+      (t (scan-path-bytes raw (fx+ i 1) n))))
+  ;; Branchless 78-byte LUT for exact slug bytes [45..122] ({'-',[0-9],[A-Z],'_',[a-z]}).
+  (def- scan-app-slug-lut ((raw str) (i i64) (n i64) (lut str)) -> bool
+    (if (fx>= i n) t
+      (let ((c (byte raw i)))
+        (if (and (fx>= c 45) (fx<= c 122) (fx= (byte lut (fx- c 45)) 49))
+          (scan-app-slug-lut raw (fx+ i 1) n lut)
+          nil))))
   (def- scan-app-slug-bytes ((raw str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((not (app-slug-byte-ok? (byte raw i))) nil)
-          (t (scan-app-slug-bytes raw (fx+ i 1) n))))
+    (scan-app-slug-lut raw i n
+      "100111111111100000001111111111111111111111111100001011111111111111111111111111"))
 
   ;; Strict fail-closed path canonicalization, namespace predicates, and path manipulation.
   (def vfs-app-id-valid? ((app-id str)) -> bool
     (let ((n (len app-id)))
       (and (fx>= n 5) (fx<= n (VFS-MAX-SEG-BYTES))
-           (str-starts-with app-id "app.") (scan-app-slug-bytes app-id 4 n))))
+           (fx= (bytes-u32-at app-id 0) 779120737) (scan-app-slug-bytes app-id 4 n))))
   (def vfs-app-root ((app-id str)) -> str
     (if (vfs-app-id-valid? app-id) (cat "/apps/" (sub app-id 4 (len app-id))) ""))
-  (def- mobile-seg-bounds-ok? ((raw str) (seg-start i64) (i i64) (n i64) (depth i64)) -> bool
-    (cond
-      ((fx> depth (VFS-MAX-PATH-DEPTH)) nil)
-      ((fx>= i n)
-       (and (fx<= (fx- n seg-start) (VFS-MAX-SEG-BYTES))
-            (not (fx= (byte raw seg-start) 32)) (not (fx= (byte raw (fx- n 1)) 32))))
-      ((fx= (byte raw i) 47)
-       (if (or (fx> (fx- i seg-start) (VFS-MAX-SEG-BYTES))
-               (fx= (byte raw seg-start) 32) (fx= (byte raw (fx- i 1)) 32)) nil
-         (mobile-seg-bounds-ok? raw (fx+ i 1) (fx+ i 1) n (fx+ depth 1))))
-      (t (mobile-seg-bounds-ok? raw seg-start (fx+ i 1) n depth))))
+  ;; O(segments) memchr-driven segment length, depth, dot-segment, and leading/trailing space validator.
+  (def- vfs-seg-scan ((raw str) (seg-start i64) (n i64) (depth i64)) -> bool
+    (let* ((sl (bytes-find-byte raw seg-start 47))
+           (end (if (fx< sl 0) n sl))
+           (slen (fx- end seg-start)))
+      (if (and (fx> slen 0) (fx<= slen (VFS-MAX-SEG-BYTES))
+               (not (fx= (byte raw seg-start) 32))
+               (not (fx= (byte raw (fx- end 1)) 32))
+               (or (fx> slen 2) (not (fx= (byte raw seg-start) 46))
+                   (and (fx= slen 2) (not (fx= (byte raw (fx+ seg-start 1)) 46)))))
+        (if (fx< sl 0) t
+          (and (fx< depth (VFS-MAX-PATH-DEPTH))
+               (vfs-seg-scan raw (fx+ sl 1) n (fx+ depth 1))))
+        nil)))
   (def vfs-path-valid? ((raw str)) -> bool
     (let ((n (len raw)))
-      (and (fx<= n (VFS-MAX-PATH-BYTES)) (ovfs/os-vfs-canon-p raw)
-           (or (fx= n 1) (mobile-seg-bounds-ok? raw 1 1 n 1)))))
+      (and (fx>= n 1) (fx<= n (VFS-MAX-PATH-BYTES)) (fx= (byte raw 0) 47)
+           (or (fx= n 1) (and (vfs-seg-scan raw 1 n 1) (scan-path-bytes raw 1 n))))))
   (def vfs-canonicalize-path ((raw str)) -> str (if (vfs-path-valid? raw) raw ""))
+  ;; Segment-exact containment on canonical paths without re-validating either argument.
+  (def- under-canon? ((root str) (p str)) -> bool
+    (let ((rn (len root)) (pn (len p)))
+      (or (fx= rn 1)
+          (and (or (fx= pn rn) (and (fx> pn rn) (fx= (byte p rn) 47)))
+               (string-eq-at p 0 root)))))
+  (def- path-is-system-canon? ((p str)) -> bool (under-canon? "/system" p))
+  (def- path-is-shared-canon? ((p str)) -> bool (under-canon? "/shared" p))
+  (def- path-is-apps-canon? ((p str)) -> bool (under-canon? "/apps" p))
+  ;; Compare p[pi..pi+k) against aid[ai..ai+k) without substring allocation.
+  (def- bytes-range-eq? ((p str) (pi i64) (aid str) (ai i64) (rem i64)) -> bool
+    (cond ((fx<= rem 0) t)
+          ((not (fx= (byte p pi) (byte aid ai))) nil)
+          (t (bytes-range-eq? p (fx+ pi 1) aid (fx+ ai 1) (fx- rem 1)))))
+  ;; Zero-alloc check that valid /apps/<slug>... path p is owned by validated app-id "app.<slug>".
+  (def- path-owner-eq-canon? ((p str) (aid str)) -> bool
+    (let* ((pn (len p)) (an (len aid)) (slen (fx- an 4)) (end (fx+ 6 slen)))
+      (and (fx>= pn end) (fx> slen 0) (string-eq-at p 0 "/apps/")
+           (or (fx= pn end) (fx= (byte p end) 47))
+           (bytes-range-eq? p 6 aid 4 slen))))
   (def vfs-path-within? ((root-prefix str) (target str)) -> bool
-    (and (vfs-path-valid? root-prefix) (vfs-path-valid? target) (ovfs/os-vfs-under-p target root-prefix)))
+    (and (fx>= (len root-prefix) 1) (fx>= (len target) 1)
+         (under-canon? root-prefix target)
+         (vfs-path-valid? root-prefix) (vfs-path-valid? target)))
   (def vfs-path-is-system? ((p str)) -> bool
-    (if (not (vfs-path-valid? p)) nil
-      (let ((pol (ovfs/os-vfs-new (map) (list (VFS-SYSTEM-ROOT)) 0 0 0)))
-        (if (null pol) (ovfs/os-vfs-under-p p (VFS-SYSTEM-ROOT)) (ovfs/os-vfs-immutable-p pol p)))))
+    (and (path-is-system-canon? p) (vfs-path-valid? p)))
   (def vfs-path-is-shared? ((p str)) -> bool
-    (and (vfs-path-valid? p) (ovfs/os-vfs-under-p p (VFS-SHARED-ROOT))))
+    (and (path-is-shared-canon? p) (vfs-path-valid? p)))
   (def vfs-path-is-apps? ((p str)) -> bool
-    (and (vfs-path-valid? p) (ovfs/os-vfs-under-p p (VFS-APPS-ROOT))))
+    (and (path-is-apps-canon? p) (vfs-path-valid? p)))
   (def- next-slash ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) n) ((fx= (byte s i) 47) i) (t (next-slash s (fx+ i 1) n))))
+    (let ((sl (bytes-find-byte s i 47))) (if (fx< sl 0) n sl)))
   (def vfs-path-app-owner ((p str)) -> str
-    (if (and (vfs-path-valid? p) (str-starts-with p "/apps/"))
-      (let ((cand (cat "app." (sub p 6 (next-slash p 6 (len p))))))
-        (if (vfs-app-id-valid? cand) cand "")) ""))
+    (if (and (str-starts-with p "/apps/") (vfs-path-valid? p))
+      (let* ((end (next-slash p 6 (len p))) (slen (fx- end 6)))
+        (if (and (fx>= slen 1) (fx<= (fx+ slen 4) (VFS-MAX-SEG-BYTES))
+                 (scan-app-slug-bytes p 6 end))
+          (cat "app." (sub p 6 end)) "")) ""))
   (def- last-slash ((p str) (i i64)) -> i64
     (cond ((fx< i 0) -1) ((fx= (byte p i) 47) i) (t (last-slash p (fx- i 1)))))
   (def vfs-parent-path ((p str)) -> str
@@ -192,8 +267,10 @@
     (let ((n (len p)))
       (if (fx<= n 1) "/" (let ((idx (last-slash p (fx- n 1)))) (if (fx< idx 0) p (sub p (fx+ idx 1) n))))))
   (def vfs-join ((dir str) (name str)) -> str
-    (let ((joined (ovfs/os-vfs-join dir name)))
-      (if (and (not (equal joined "")) (vfs-path-valid? joined)) joined "")))
+    (if (and (fx> (len name) 0) (not (fx= (byte name 0) 47)) (vfs-path-valid? dir))
+      (let ((joined (if (fx= (len dir) 1) (cat "/" name) (cat dir "/" name))))
+        (if (vfs-path-valid? joined) joined ""))
+      ""))
 
   ;; Epoch-bound VfsCap validation, minting, and live VfsAuthPolicy / grant checks.
   (def- invalid-cap-sentinel () -> VfsCap (make-VfsCap "" "" "" nil -1 -1 -1 0 0))
@@ -201,14 +278,14 @@
     (let ((n (len cid))) (and (fx> n 0) (fx<= n 128) (scan-path-bytes cid 0 n))))
   (def vfs-cap-valid? ((cap VfsCap)) -> bool
     (let ((root (vfscap-root-prefix cap)) (aid (vfscap-app-id cap)))
-      (and (cap-id-valid? (vfscap-cap-id cap)) (vfs-app-id-valid? aid) (vfs-path-valid? root)
-           (not (equal root "/apps"))
-           (or (not (vfs-path-is-apps? root)) (equal (vfs-path-app-owner root) aid))
-           (or (not (vfs-path-is-shared? root)) (fx> (vfscap-grant-id cap) 0))
-           (fx>= (vfscap-max-quota-bytes cap) 0) (fx<= (vfscap-max-quota-bytes cap) (VFS-MAX-GLOBAL-BYTES))
+      (and (fx>= (vfscap-max-quota-bytes cap) 0) (fx<= (vfscap-max-quota-bytes cap) (VFS-MAX-GLOBAL-BYTES))
            (fx>= (vfscap-max-nodes cap) 0) (fx<= (vfscap-max-nodes cap) (VFS-MAX-PER-CAP-NODES))
            (fx>= (vfscap-grant-id cap) 0) (fx>= (vfscap-session-epoch cap) 1)
-           (fx>= (vfscap-focus-epoch cap) 1))))
+           (fx>= (vfscap-focus-epoch cap) 1)
+           (cap-id-valid? (vfscap-cap-id cap)) (vfs-app-id-valid? aid) (vfs-path-valid? root)
+           (not (equal root "/apps"))
+           (or (not (path-is-apps-canon? root)) (path-owner-eq-canon? root aid))
+           (or (not (path-is-shared-canon? root)) (fx> (vfscap-grant-id cap) 0)))))
   (def- make-validated-cap ((cap-id str) (app-id str) (root-prefix str) (writable bool)
                             (max-quota-bytes i64) (max-nodes i64) (grant-id i64)
                             (session-epoch i64) (focus-epoch i64)) -> VfsCap
@@ -222,9 +299,9 @@
                                 (sep i64) (fep i64)) -> bool
     (if (null gs) nil
       (let ((g (car gs)))
-        (if (and (vfsgrant-active g) (fx= (vfsgrant-grant-id g) grant-id)
-                 (equal (vfsgrant-app-id g) app-id) (vfsgrant-reusable g)
-                 (fx= (vfsgrant-session-epoch g) sep) (fx= (vfsgrant-focus-epoch g) fep)) t
+        (if (and (fx= (vfsgrant-grant-id g) grant-id) (vfsgrant-active g)
+                 (vfsgrant-reusable g) (fx= (vfsgrant-session-epoch g) sep)
+                 (fx= (vfsgrant-focus-epoch g) fep) (equal (vfsgrant-app-id g) app-id)) t
           (auth-grant-active-loop (cdr gs) app-id grant-id sep fep)))))
   (def- auth-has-live-grant? ((auth-st VfsAuthPolicy) (app-id str) (grant-id i64)
                               (sep i64) (fep i64)) -> bool
@@ -237,8 +314,8 @@
     (if (null gs) (cons found (reverse acc))
       (let ((g (car gs)))
         (if (and (fx= found 0) (vfsgrant-active g) (not (vfsgrant-reusable g))
-                 (fx> (vfsgrant-grant-id g) 0) (equal (vfsgrant-app-id g) app-id)
-                 (fx= (vfsgrant-session-epoch g) sep) (fx= (vfsgrant-focus-epoch g) fep))
+                 (fx> (vfsgrant-grant-id g) 0) (fx= (vfsgrant-session-epoch g) sep)
+                 (fx= (vfsgrant-focus-epoch g) fep) (equal (vfsgrant-app-id g) app-id))
           (consume-once-loop (cdr gs) app-id sep fep (vfsgrant-grant-id g)
                              (cons (vfsgrant-with-active g nil) acc))
           (consume-once-loop (cdr gs) app-id sep fep found (cons g acc))))))
@@ -262,6 +339,26 @@
       (invalid-cap-sentinel)
       (make-validated-cap cap-id app-id (VFS-SYSTEM-ROOT) nil 0 0 0
                           (vfsauthpolicy-session-epoch auth-st) (vfsauthpolicy-focus-epoch auth-st))))
+  ;; Check already-validated cap against already-validated canonical target path.
+  (def- cap-allows-canon? ((cap VfsCap) (target str)) -> i64
+    (cond
+      ((or (not (under-canon? (vfscap-root-prefix cap) target)) (equal target "/apps")
+           (and (path-is-apps-canon? target) (not (path-owner-eq-canon? target (vfscap-app-id cap)))))
+       (VFS-ERR-CAP-DENIED))
+      ((and (path-is-shared-canon? target) (fx<= (vfscap-grant-id cap) 0)) (VFS-ERR-AUTH-DENIED))
+      (t (VFS-OK))))
+  ;; Check already-validated cap against an unvalidated path string (e.g. from VfsState nodes).
+  (def- cap-allows-checked? ((cap VfsCap) (target str)) -> i64
+    (if (not (vfs-path-valid? target)) (VFS-ERR-INVALID-PATH) (cap-allows-canon? cap target)))
+  ;; Check live auth policy epochs/foreground/grant for an already-validated cap.
+  (def- cap-auth-policy-ok? ((auth-st VfsAuthPolicy) (cap VfsCap)) -> bool
+    (let ((aid (vfscap-app-id cap)) (sep (vfscap-session-epoch cap))
+          (fep (vfscap-focus-epoch cap)) (gid (vfscap-grant-id cap)))
+      (and (auth-fg-ok? auth-st aid)
+           (fx= sep (vfsauthpolicy-session-epoch auth-st))
+           (fx= fep (vfsauthpolicy-focus-epoch auth-st))
+           (or (fx<= gid 0)
+               (auth-grant-active-loop (vfsauthpolicy-grants auth-st) aid gid sep fep)))))
   (def vfs-cap-auth-check ((auth-st VfsAuthPolicy) (cap VfsCap) (target str)) -> i64
     (cond
       ((not (vfs-cap-valid? cap)) (VFS-ERR-INVALID-CAP))
@@ -270,95 +367,117 @@
            (not (fx= (vfscap-session-epoch cap) (vfsauthpolicy-session-epoch auth-st)))
            (not (fx= (vfscap-focus-epoch cap) (vfsauthpolicy-focus-epoch auth-st))))
        (VFS-ERR-AUTH-DENIED))
-      ((or (not (vfs-path-within? (vfscap-root-prefix cap) target)) (equal target "/apps")
-           (and (vfs-path-is-apps? target) (not (equal (vfs-path-app-owner target) (vfscap-app-id cap)))))
+      ((or (not (under-canon? (vfscap-root-prefix cap) target)) (equal target "/apps")
+           (and (path-is-apps-canon? target) (not (path-owner-eq-canon? target (vfscap-app-id cap)))))
        (VFS-ERR-CAP-DENIED))
-      ((and (or (vfs-path-is-shared? target) (fx> (vfscap-grant-id cap) 0))
-            (not (auth-has-live-grant? auth-st (vfscap-app-id cap) (vfscap-grant-id cap)
-                                       (vfscap-session-epoch cap) (vfscap-focus-epoch cap))))
+      ((and (or (path-is-shared-canon? target) (fx> (vfscap-grant-id cap) 0))
+            (not (and (fx> (vfscap-grant-id cap) 0)
+                      (auth-grant-active-loop (vfsauthpolicy-grants auth-st) (vfscap-app-id cap)
+                                              (vfscap-grant-id cap) (vfscap-session-epoch cap)
+                                              (vfscap-focus-epoch cap)))))
        (VFS-ERR-AUTH-DENIED))
       (t (VFS-OK))))
   (def vfs-cap-allows-path? ((cap VfsCap) (target str)) -> i64
     (cond
       ((not (vfs-cap-valid? cap)) (VFS-ERR-INVALID-CAP))
       ((not (vfs-path-valid? target)) (VFS-ERR-INVALID-PATH))
-      ((or (not (vfs-path-within? (vfscap-root-prefix cap) target)) (equal target "/apps")
-           (and (vfs-path-is-apps? target) (not (equal (vfs-path-app-owner target) (vfscap-app-id cap)))))
-       (VFS-ERR-CAP-DENIED))
-      ((and (vfs-path-is-shared? target) (fx<= (vfscap-grant-id cap) 0)) (VFS-ERR-AUTH-DENIED))
-      (t (VFS-OK))))
+      (t (cap-allows-canon? cap target))))
 
   ;; Quota accounting, sorted node vector ops, canonical manifests, and scoped/global state hashes.
   (def- raw-node-cost ((p str) (payload-bytes i64)) -> i64
     (sat-add-nonneg (VFS-NODE-META-BYTES) (sat-add-nonneg (len p) (max-i64 0 payload-bytes))))
   (def vfs-node-cost ((nd VfsNode)) -> i64
     (raw-node-cost (vfsnode-path nd) (max-i64 (max-i64 0 (vfsnode-size nd)) (len (vfsnode-content nd)))))
-  (def- len-pref ((s str)) -> str (cat (str (len s)) ":" s))
-  (def- format-manifest-line ((nd VfsNode)) -> str
-    (cat (len-pref (vfsnode-path nd)) "|" (len-pref (vfsnode-name nd)) "|"
-         (str (vfsnode-kind nd)) "|" (if (vfsnode-read-only nd) "R" "W") "|"
-         (str (vfsnode-size nd)) "|" (len-pref (vfsnode-digest nd)) "\n"))
+  ;; Append "<len>:<s>" directly into affine !strbuf without temporary string allocations.
+  (def- push-lp! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! sb (len s)) 58) s))
   (def- manifest-loop ((nodes (vec VfsNode)) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (manifest-loop nodes (fx+ i 1) n (strbuf-push-str! sb (format-manifest-line (at nodes i))))))
+      (let* ((nd (at nodes i))
+             ((s1 !strbuf) (strbuf-push-byte! (push-lp! sb (vfsnode-path nd)) 124))
+             ((s2 !strbuf) (strbuf-push-byte! (push-lp! s1 (vfsnode-name nd)) 124))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (vfsnode-kind nd)) 124))
+             ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s3 (if (vfsnode-read-only nd) 82 87)) 124))
+             ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s4 (vfsnode-size nd)) 124))
+             ((s6 !strbuf) (strbuf-push-byte! (push-lp! s5 (vfsnode-digest nd)) 10)))
+        (manifest-loop nodes (fx+ i 1) n s6))))
   (def- compute-tree-digest ((nodes (vec VfsNode))) -> str
     (cr/sha256-hex (manifest-loop nodes 0 (len nodes) (strbuf-new 512))))
   (def- make-state-sorted ((nodes (vec VfsNode)) (mtime i64)) -> VfsState
     (make-VfsState nodes (compute-tree-digest nodes) mtime))
   (def- make-dir-node ((p str) (ro bool) (mtime i64)) -> VfsNode
     (make-VfsNode p (vfs-base-name p) (NODE-DIR) ro "" 0
-                  (cr/sha256-hex (cat "dir:" (len-pref p))) mtime))
+                  (cr/sha256-hex (strbuf-to-str (push-lp! (strbuf-push-str! (strbuf-new 64) "dir:") p))) mtime))
   (def- make-file-node ((p str) (ro bool) (content str) (mtime i64)) -> VfsNode
     (make-VfsNode p (vfs-base-name p) (NODE-FILE) ro content (len content)
                   (cr/sha256-hex content) mtime))
-  (def- list-to-node-vec-fill ((xs (list VfsNode)) (i i64) (v (!vec VfsNode))) -> (vec VfsNode)
-    (if (null xs) v (list-to-node-vec-fill (cdr xs) (fx+ i 1) (vec-set v i (car xs)))))
   (def- list-to-node-vec ((xs (list VfsNode))) -> (vec VfsNode)
-    (if (null xs) (vec) (list-to-node-vec-fill xs 0 (vec-make (len xs) (car xs)))))
-  (def- rev-list-to-node-vec-fill ((xs (list VfsNode)) (i i64) (v (!vec VfsNode))) -> (vec VfsNode)
-    (if (null xs) v (rev-list-to-node-vec-fill (cdr xs) (fx- i 1) (vec-set v i (car xs)))))
+    (if (null xs) (vec) (apply vec xs)))
   (def- rev-list-to-node-vec ((xs (list VfsNode))) -> (vec VfsNode)
-    (if (null xs) (vec) (rev-list-to-node-vec-fill xs (fx- (len xs) 1) (vec-make (len xs) (car xs)))))
+    (if (null xs) (vec) (apply vec (reverse xs))))
   (def- bsearch-node-idx ((nodes (vec VfsNode)) (p str) (lo i64) (hi i64)) -> i64
     (if (fx> lo hi) -1
       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (c (str-cmp p (vfsnode-path (at nodes mid)))))
         (cond ((fx= c 0) mid) ((fx< c 0) (bsearch-node-idx nodes p lo (fx- mid 1)))
               (t (bsearch-node-idx nodes p (fx+ mid 1) hi))))))
+  ;; Lower-bound binary search returning smallest index in [lo..hi] with nodes[i].path >= p.
+  (def- bsearch-lb ((nodes (vec VfsNode)) (p str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (c (str-cmp (vfsnode-path (at nodes mid)) p)))
+        (if (fx< c 0) (bsearch-lb nodes p (fx+ mid 1) hi) (bsearch-lb nodes p lo mid)))))
   (def- find-node ((st VfsState) (p str)) -> (? VfsNode)
     (let* ((nodes (vfsstate-nodes st)) (idx (bsearch-node-idx nodes p 0 (fx- (len nodes) 1))))
       (if (fx< idx 0) nil (at nodes idx))))
-  (def- upsert-sorted-loop ((nodes (vec VfsNode)) (nd VfsNode) (i i64) (n i64)
-                            (placed bool) (acc (list VfsNode))) -> (list VfsNode)
-    (if (fx>= i n) (if placed acc (cons nd acc))
-      (let* ((cur (at nodes i)) (c (if placed 1 (str-cmp (vfsnode-path nd) (vfsnode-path cur)))))
-        (cond ((and (not placed) (fx= c 0)) (upsert-sorted-loop nodes nd (fx+ i 1) n t (cons nd acc)))
-              ((and (not placed) (fx< c 0)) (upsert-sorted-loop nodes nd (fx+ i 1) n t (cons cur (cons nd acc))))
-              (t (upsert-sorted-loop nodes nd (fx+ i 1) n placed (cons cur acc)))))))
+  ;; O(log n) binary search + block-copy upsert into sorted node vector (zero cons cells, zero vec-set).
   (def- upsert-node ((nodes (vec VfsNode)) (nd VfsNode)) -> (vec VfsNode)
-    (rev-list-to-node-vec (upsert-sorted-loop nodes nd 0 (len nodes) nil nil)))
-  (def- remove-node-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64) (acc (list VfsNode))) -> (list VfsNode)
+    (let* ((n (len nodes)) (p (vfsnode-path nd)) (pos (bsearch-lb nodes p 0 n))
+           (rep (and (fx< pos n) (equal (vfsnode-path (at nodes pos)) p)))
+           (tail-start (if rep (fx+ pos 1) pos))
+           (head (if (fx= pos 0) (vec nd) (vec-push (vec-sub nodes 0 pos) nd))))
+      (if (fx>= tail-start n) head (vec-append head (vec-sub nodes tail-start n)))))
+  ;; Remove node at known index idx via two block copies (zero cons cells, zero vec-set).
+  (def- remove-node-at ((nodes (vec VfsNode)) (idx i64)) -> (vec VfsNode)
+    (let ((n (len nodes)))
+      (cond ((or (fx< idx 0) (fx>= idx n)) nodes)
+            ((fx= idx 0) (vec-sub nodes 1 n))
+            ((fx= (fx+ idx 1) n) (vec-sub nodes 0 idx))
+            (t (vec-append (vec-sub nodes 0 idx) (vec-sub nodes (fx+ idx 1) n))))))
+  ;; True when any index other than skip-idx holds path p (handles duplicate hand-built VfsState).
+  (def- has-other-path-match? ((nodes (vec VfsNode)) (p str) (skip-idx i64) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((and (not (fx= i skip-idx)) (equal (vfsnode-path (at nodes i)) p)) t)
+          (t (has-other-path-match? nodes p skip-idx (fx+ i 1) n))))
+  ;; Fallback filter dropping every node with path p (exact parity on duplicate VfsState).
+  (def- remove-node-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64)
+                          (acc (list VfsNode))) -> (list VfsNode)
     (cond ((fx>= i n) acc)
           ((equal (vfsnode-path (at nodes i)) p) (remove-node-loop nodes p (fx+ i 1) n acc))
           (t (remove-node-loop nodes p (fx+ i 1) n (cons (at nodes i) acc)))))
-  (def- remove-node ((nodes (vec VfsNode)) (p str)) -> (vec VfsNode)
-    (rev-list-to-node-vec (remove-node-loop nodes p 0 (len nodes) nil)))
-  (def- has-children-loop ((nodes (vec VfsNode)) (prefix str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil) ((str-starts-with (vfsnode-path (at nodes i)) prefix) t)
-          (t (has-children-loop nodes prefix (fx+ i 1) n))))
+  ;; Fast block-copy remove on unique paths; drops all matching entries on duplicate states.
+  (def- remove-node ((nodes (vec VfsNode)) (p str) (idx i64)) -> (vec VfsNode)
+    (let ((n (len nodes)))
+      (if (has-other-path-match? nodes p idx 0 n)
+        (rev-list-to-node-vec (remove-node-loop nodes p 0 n nil))
+        (remove-node-at nodes idx))))
+  (def- has-children-loop ((nodes (vec VfsNode)) (dir str) (dn i64) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil)
+          ((starts-with-dir-slash? (vfsnode-path (at nodes i)) dir dn) t)
+          (t (has-children-loop nodes dir dn (fx+ i 1) n))))
   (def- dir-has-children? ((st VfsState) (dir-path str)) -> bool
     (let ((nodes (vfsstate-nodes st)))
       (if (equal dir-path "/") (fx> (len nodes) 1)
-        (has-children-loop nodes (cat dir-path "/") 0 (len nodes)))))
+        (has-children-loop nodes dir-path (len dir-path) 0 (len nodes)))))
   (def- global-bytes-loop ((nodes (vec VfsNode)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (global-bytes-loop nodes (fx+ i 1) n (sat-add-nonneg acc (vfs-node-cost (at nodes i))))))
   (def vfs-global-used-bytes ((st VfsState)) -> i64
     (let ((nodes (vfsstate-nodes st))) (global-bytes-loop nodes 0 (len nodes) 0)))
+  ;; Note: (not (valid p)) OR ((valid p) AND (under root p)) === (under root p) OR (not (valid p)).
   (def- used-bytes-loop ((nodes (vec VfsNode)) (root-prefix str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let* ((nd (at nodes i)) (p (vfsnode-path nd)))
         (used-bytes-loop nodes root-prefix (fx+ i 1) n
-          (if (or (not (vfs-path-valid? p)) (vfs-path-within? root-prefix p))
+          (if (or (under-canon? root-prefix p) (not (vfs-path-valid? p)))
             (sat-add-nonneg acc (vfs-node-cost nd)) acc)))))
   (def vfs-used-bytes ((st VfsState) (root-prefix str)) -> i64
     (if (not (vfs-path-valid? root-prefix))
@@ -368,11 +487,20 @@
     (if (fx>= i n) acc
       (let ((p (vfsnode-path (at nodes i))))
         (cap-nodes-loop nodes root-prefix (fx+ i 1) n
-          (if (or (not (vfs-path-valid? p)) (vfs-path-within? root-prefix p)) (fx+ acc 1) acc)))))
+          (if (or (under-canon? root-prefix p) (not (vfs-path-valid? p))) (fx+ acc 1) acc)))))
   (def vfs-cap-node-count ((st VfsState) (root-prefix str)) -> i64
     (let ((nodes (vfsstate-nodes st)))
       (if (not (vfs-path-valid? root-prefix)) (fx+ (len nodes) 1)
         (cap-nodes-loop nodes root-prefix 0 (len nodes) 0))))
+  ;; Single-pass computation of (cap-node-count, cap-used-bytes, global-used-bytes) for valid root.
+  (def- cap-quota-stats-loop ((nodes (vec VfsNode)) (root str) (i i64) (n i64)
+                              (cnt i64) (cb i64) (gb i64)) -> (values i64 i64 i64)
+    (if (fx>= i n) (values cnt cb gb)
+      (let* ((nd (at nodes i)) (p (vfsnode-path nd)) (cost (vfs-node-cost nd))
+             (gb1 (sat-add-nonneg gb cost)))
+        (if (or (under-canon? root p) (not (vfs-path-valid? p)))
+          (cap-quota-stats-loop nodes root (fx+ i 1) n (fx+ cnt 1) (sat-add-nonneg cb cost) gb1)
+          (cap-quota-stats-loop nodes root (fx+ i 1) n cnt cb gb1)))))
   (def vfs-tree-digest ((st VfsState)) -> str (vfsstate-tree-digest st))
   (def- vfs-redacted-empty () -> VfsState (make-state-sorted (vec) 0))
   (def- collect-scoped-nodes-loop ((nodes (vec VfsNode)) (cap VfsCap) (i i64) (n i64)
@@ -380,7 +508,7 @@
     (if (fx>= i n) acc
       (let ((nd (at nodes i)))
         (collect-scoped-nodes-loop nodes cap (fx+ i 1) n
-          (if (fx= (vfs-cap-allows-path? cap (vfsnode-path nd)) (VFS-OK)) (cons nd acc) acc)))))
+          (if (fx= (cap-allows-checked? cap (vfsnode-path nd)) (VFS-OK)) (cons nd acc) acc)))))
   (def vfs-scoped-state ((st VfsState) (cap VfsCap)) -> VfsState
     (if (not (vfs-cap-valid? cap)) (vfs-redacted-empty)
       (let ((nodes (vfsstate-nodes st)))
@@ -390,42 +518,55 @@
       (vfsstate-tree-digest (vfs-scoped-state st cap))))
   (def- state-hash-mtime-loop ((nodes (vec VfsNode)) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
-      (let ((nd (at nodes i)))
-        (state-hash-mtime-loop nodes (fx+ i 1) n
-          (strbuf-push-str! sb (cat (len-pref (vfsnode-path nd)) "@" (str (vfsnode-mtime-ms nd)) ";"))))))
+      (let* ((nd (at nodes i))
+             ((s1 !strbuf) (strbuf-push-byte! (push-lp! sb (vfsnode-path nd)) 64))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (vfsnode-mtime-ms nd)) 59)))
+        (state-hash-mtime-loop nodes (fx+ i 1) n s2))))
   (def vfs-state-hash ((st VfsState)) -> i64
-    (let ((nodes (vfsstate-nodes st)))
-      (str-fnv1a-56
-        (cat (len-pref (vfsstate-tree-digest st)) "|" (str (len nodes)) "|"
-             (str (vfsstate-next-mtime-ms st)) "|"
-             (len-pref (state-hash-mtime-loop nodes 0 (len nodes) (strbuf-new 256)))))))
+    (let* ((nodes (vfsstate-nodes st))
+           (mt-s (state-hash-mtime-loop nodes 0 (len nodes) (strbuf-new 256)))
+           ((s1 !strbuf) (strbuf-push-byte! (push-lp! (strbuf-new 384) (vfsstate-tree-digest st)) 124))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (len nodes)) 124))
+           ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (vfsstate-next-mtime-ms st)) 124)))
+      (str-fnv1a-56 (strbuf-to-str (push-lp! s3 mt-s)))))
   (def vfs-scoped-state-hash ((st VfsState) (cap VfsCap)) -> i64
     (if (not (vfs-cap-valid? cap)) (str-fnv1a-56 "invalid-cap")
-      (let* ((sc (vfs-scoped-state st cap)) (nodes (vfsstate-nodes sc)))
-        (str-fnv1a-56
-          (cat (len-pref (vfsstate-tree-digest sc)) "|" (str (len nodes)) "|"
-               (len-pref (state-hash-mtime-loop nodes 0 (len nodes) (strbuf-new 128))))))))
+      (let* ((sc (vfs-scoped-state st cap)) (nodes (vfsstate-nodes sc))
+             (mt-s (state-hash-mtime-loop nodes 0 (len nodes) (strbuf-new 128)))
+             ((s1 !strbuf) (strbuf-push-byte! (push-lp! (strbuf-new 256) (vfsstate-tree-digest sc)) 124))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (len nodes)) 124)))
+        (str-fnv1a-56 (strbuf-to-str (push-lp! s2 mt-s))))))
   (def- serialize-grants-loop ((gs (list VfsGrant)) (sb !strbuf)) -> str
     (if (null gs) (strbuf-to-str sb)
-      (let ((g (car gs)))
-        (serialize-grants-loop (cdr gs)
-          (strbuf-push-str! sb (cat (str (vfsgrant-grant-id g)) "," (len-pref (vfsgrant-app-id g)) ","
-                                    (if (vfsgrant-reusable g) "2," "1,") (str (vfsgrant-focus-epoch g)) ","
-                                    (str (vfsgrant-session-epoch g)) ","
-                                    (if (vfsgrant-active g) "A1;" "A0;")))))))
+      (let* ((g (car gs))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb (vfsgrant-grant-id g)) 44))
+             ((s2 !strbuf) (strbuf-push-str! (push-lp! s1 (vfsgrant-app-id g))
+                                             (if (vfsgrant-reusable g) ",2," ",1,")))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (vfsgrant-focus-epoch g)) 44))
+             ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 (vfsgrant-session-epoch g))
+                                             (if (vfsgrant-active g) ",A1;" ",A0;"))))
+        (serialize-grants-loop (cdr gs) s4))))
   (def vfs-auth-digest ((auth-st VfsAuthPolicy) (cap VfsCap)) -> str
-    (let ((chk (if (vfs-cap-valid? cap) (vfs-cap-auth-check auth-st cap (vfscap-root-prefix cap))
-                 (VFS-ERR-INVALID-CAP))))
-      (cr/sha256-hex
-        (cat (len-pref (vfscap-cap-id cap)) "|" (len-pref (vfscap-app-id cap)) "|"
-             (len-pref (vfscap-root-prefix cap)) "|" (if (vfscap-writable cap) "W" "R") "|"
-             (str (vfscap-max-quota-bytes cap)) "|" (str (vfscap-max-nodes cap)) "|"
-             (str (vfscap-grant-id cap)) "|" (str (vfscap-session-epoch cap)) "|"
-             (str (vfscap-focus-epoch cap)) "|" (if (vfsauthpolicy-locked auth-st) "L1" "L0") "|"
-             (if (vfsauthpolicy-revocation-pending auth-st) "P1" "P0") "|"
-             (str (vfsauthpolicy-session-epoch auth-st)) "|" (str (vfsauthpolicy-focus-epoch auth-st)) "|"
-             (len-pref (vfsauthpolicy-foreground-app auth-st)) "|" (str chk) "|"
-             (len-pref (serialize-grants-loop (vfsauthpolicy-grants auth-st) (strbuf-new 128)))))))
+    (let* ((chk (cond ((not (vfs-cap-valid? cap)) (VFS-ERR-INVALID-CAP))
+                      ((cap-auth-policy-ok? auth-st cap) (VFS-OK))
+                      (t (VFS-ERR-AUTH-DENIED))))
+           (gs-s (serialize-grants-loop (vfsauthpolicy-grants auth-st) (strbuf-new 128)))
+           ((s1 !strbuf) (strbuf-push-byte! (push-lp! (strbuf-new 384) (vfscap-cap-id cap)) 124))
+           ((s2 !strbuf) (strbuf-push-byte! (push-lp! s1 (vfscap-app-id cap)) 124))
+           ((s3 !strbuf) (strbuf-push-byte! (push-lp! s2 (vfscap-root-prefix cap)) 124))
+           ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s3 (if (vfscap-writable cap) 87 82)) 124))
+           ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s4 (vfscap-max-quota-bytes cap)) 124))
+           ((s6 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s5 (vfscap-max-nodes cap)) 124))
+           ((s7 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s6 (vfscap-grant-id cap)) 124))
+           ((s8 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s7 (vfscap-session-epoch cap)) 124))
+           ((s9 !strbuf) (strbuf-push-str! (strbuf-push-i64! s8 (vfscap-focus-epoch cap))
+                                           (if (vfsauthpolicy-locked auth-st) "|L1|" "|L0|")))
+           ((s10 !strbuf) (strbuf-push-str! s9 (if (vfsauthpolicy-revocation-pending auth-st) "P1|" "P0|")))
+           ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s10 (vfsauthpolicy-session-epoch auth-st)) 124))
+           ((s12 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s11 (vfsauthpolicy-focus-epoch auth-st)) 124))
+           ((s13 !strbuf) (strbuf-push-byte! (push-lp! s12 (vfsauthpolicy-foreground-app auth-st)) 124))
+           ((s14 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s13 chk) 124)))
+      (cr/sha256-hex (strbuf-to-str (push-lp! s14 gs-s)))))
 
   ;; O(n log n) constant-stack bottom-up merge sort and scoped result constructors.
   (def- node-before? ((a VfsNode) (b VfsNode) (sort-mode i64)) -> bool
@@ -458,13 +599,21 @@
     (let ((n (len nodes)))
       (if (fx<= n 1) nodes
         (list-to-node-vec (merge-all-runs (vec-to-runs-loop nodes (fx- n 1) nil) sort-mode)))))
-  (def- collect-children-loop ((nodes (vec VfsNode)) (cap VfsCap) (dir-path str) (i i64) (n i64)
-                               (acc (list VfsNode))) -> (list VfsNode)
+  ;; True when p is a direct child of canonical directory dir-path (zero parent-path allocation).
+  (def- is-direct-child? ((p str) (dir-path str) (dn i64)) -> bool
+    (let ((pn (len p)))
+      (if (fx= dn 1)
+        (and (fx> pn 1) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 1 47) 0))
+        (and (fx> pn (fx+ dn 1)) (fx= (byte p dn) 47) (string-eq-at p 0 dir-path)
+             (fx< (bytes-find-byte p (fx+ dn 1) 47) 0)))))
+  ;; Full-vector zero-alloc direct-child scan (preserves exact parity on unsorted hand-built states).
+  (def- collect-children-loop ((nodes (vec VfsNode)) (cap VfsCap) (dir-path str) (dn i64) (i i64)
+                               (n i64) (acc (list VfsNode))) -> (list VfsNode)
     (if (fx>= i n) acc
       (let* ((nd (at nodes i)) (p (vfsnode-path nd)))
-        (collect-children-loop nodes cap dir-path (fx+ i 1) n
-          (if (and (not (equal p "/")) (equal (vfs-parent-path p) dir-path)
-                   (fx= (vfs-cap-allows-path? cap p) (VFS-OK))) (cons nd acc) acc)))))
+        (collect-children-loop nodes cap dir-path dn (fx+ i 1) n
+          (if (and (is-direct-child? p dir-path dn) (fx= (cap-allows-checked? cap p) (VFS-OK)))
+            (cons nd acc) acc)))))
   (def- res-err-empty ((code i64)) -> VfsResult
     (make-VfsResult nil code (vfs-err-name code) (vfs-redacted-empty) nil (vec) ""))
   (def- res-err-scoped-authed ((st VfsState) (cap VfsCap) (auth-ok bool) (code i64)) -> VfsResult
@@ -474,8 +623,7 @@
       (make-VfsResult nil code (vfs-err-name code) redacted nil (vec) "")))
   (def- res-err-scoped ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap) (code i64)) -> VfsResult
     (let ((auth-ok (and (not (fx= code (VFS-ERR-INVALID-CAP))) (not (fx= code (VFS-ERR-AUTH-DENIED)))
-                        (vfs-cap-valid? cap)
-                        (fx= (vfs-cap-auth-check auth-st cap (vfscap-root-prefix cap)) (VFS-OK)))))
+                        (vfs-cap-valid? cap) (cap-auth-policy-ok? auth-st cap))))
       (res-err-scoped-authed st cap auth-ok code)))
   (def- res-ok ((st VfsState) (nd (? VfsNode)) (entries (vec VfsNode)) (text str)) -> VfsResult
     (make-VfsResult t (VFS-OK) "OK" st nd entries text))
@@ -515,7 +663,7 @@
   (def- write-cap-check ((auth-st VfsAuthPolicy) (cap VfsCap) (path str)) -> i64
     (let ((chk (vfs-cap-auth-check auth-st cap path)))
       (cond ((not (fx= chk (VFS-OK))) chk)
-            ((or (vfs-path-is-system? path) (not (vfscap-writable cap))) (VFS-ERR-READ-ONLY))
+            ((or (path-is-system-canon? path) (not (vfscap-writable cap))) (VFS-ERR-READ-ONLY))
             (t (VFS-OK)))))
   (def vfs-stat ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap) (path str)) -> VfsResult
     (let ((chk (vfs-cap-auth-check auth-st cap path)))
@@ -526,11 +674,15 @@
                  (dir-path str) (sort-mode i64)) -> VfsResult
     (let ((chk (vfs-cap-auth-check auth-st cap dir-path)))
       (if (not (fx= chk (VFS-OK))) (res-err-scoped st auth-st cap chk)
-        (let ((nd (find-node st dir-path)))
-          (cond ((null nd) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
-                ((not (fx= (vfsnode-kind nd) (NODE-DIR))) (res-err-scoped st auth-st cap (VFS-ERR-NOT-A-DIR)))
-                (t (let* ((nodes (vfsstate-nodes st))
-                          (kids (rev-list-to-node-vec (collect-children-loop nodes cap dir-path 0 (len nodes) nil))))
+        (let* ((nodes (vfsstate-nodes st)) (n (len nodes))
+               (idx (bsearch-node-idx nodes dir-path 0 (fx- n 1))))
+          (cond ((fx< idx 0) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
+                ((not (fx= (vfsnode-kind (at nodes idx)) (NODE-DIR)))
+                 (res-err-scoped st auth-st cap (VFS-ERR-NOT-A-DIR)))
+                (t (let* ((nd (at nodes idx))
+                          (kids (rev-list-to-node-vec
+                                  (collect-children-loop nodes cap dir-path (len dir-path)
+                                                         0 n nil))))
                      (res-ok st nd (sort-node-vec kids sort-mode) ""))))))))
   (def- read-node-checked ((st VfsState) (path str)) -> VfsResult
     (let ((nd (find-node st path)))
@@ -545,13 +697,13 @@
   (def- write-body-checked ((st VfsState) (root-prefix str) (max-quota i64) (max-nodes i64)
                             (path str) (content str) (exclusive bool)) -> VfsResult
     (cond
-      ((vfs-path-is-system? path) (res-err-empty (VFS-ERR-READ-ONLY)))
+      ((path-is-system-canon? path) (res-err-empty (VFS-ERR-READ-ONLY)))
       ((equal path "/") (res-err-empty (VFS-ERR-NOT-A-FILE)))
       ((fx> (len content) (VFS-MAX-FILE-BYTES)) (res-err-empty (VFS-ERR-QUOTA-EXCEEDED)))
       (t (let* ((parent-p (vfs-parent-path path)) (parent (find-node st parent-p))
                 (existing (find-node st path)))
            (cond
-             ((and (null existing) (not (vfs-path-within? root-prefix parent-p)))
+             ((and (null existing) (not (under-canon? root-prefix parent-p)))
               (res-err-empty (VFS-ERR-CAP-DENIED)))
              ((null parent) (res-err-empty (VFS-ERR-NOT-FOUND)))
              ((not (fx= (vfsnode-kind parent) (NODE-DIR))) (res-err-empty (VFS-ERR-NOT-A-DIR)))
@@ -560,20 +712,29 @@
              ((and (not (null existing)) (not (fx= (vfsnode-kind existing) (NODE-FILE))))
               (res-err-empty (VFS-ERR-NOT-A-FILE)))
              ((and (not (null existing)) (vfsnode-read-only existing)) (res-err-empty (VFS-ERR-READ-ONLY)))
-             ((and (null existing) (or (fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES))
-                                       (fx>= (vfs-cap-node-count st root-prefix) max-nodes)))
+             ((and (null existing) (fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES)))
               (res-err-empty (VFS-ERR-NODE-LIMIT)))
              (t (let* ((old-cost (if (null existing) 0 (vfs-node-cost existing)))
                        (new-cost (raw-node-cost path (len content)))
                        (non-inc? (and (not (null existing)) (fx<= new-cost old-cost)))
                        (delta (if non-inc? 0 (fx- new-cost old-cost))))
-                  (if (and (not non-inc?)
-                           (or (fx> (sat-add-nonneg (vfs-used-bytes st root-prefix) delta) max-quota)
-                               (fx> (sat-add-nonneg (vfs-global-used-bytes st) delta) (VFS-MAX-GLOBAL-BYTES))))
-                    (res-err-empty (VFS-ERR-QUOTA-EXCEEDED))
+                  (if (and non-inc? (not (null existing)))
                     (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-file-node path nil content mt)))
                       (res-ok (make-state-sorted (upsert-node (vfsstate-nodes st) nd) (fx+ mt 1))
-                              nd (vec) content))))))))))
+                              nd (vec) content))
+                    (let ((nodes (vfsstate-nodes st)))
+                      (bind (cap-cnt cap-used glob-used)
+                        (cap-quota-stats-loop nodes root-prefix 0 (len nodes) 0 0 0)
+                        (cond
+                          ((and (null existing) (fx>= cap-cnt max-nodes))
+                           (res-err-empty (VFS-ERR-NODE-LIMIT)))
+                          ((and (not non-inc?)
+                                (or (fx> (sat-add-nonneg cap-used delta) max-quota)
+                                    (fx> (sat-add-nonneg glob-used delta) (VFS-MAX-GLOBAL-BYTES))))
+                           (res-err-empty (VFS-ERR-QUOTA-EXCEEDED)))
+                          (t (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-file-node path nil content mt)))
+                               (res-ok (make-state-sorted (upsert-node nodes nd) (fx+ mt 1))
+                                       nd (vec) content))))))))))))))
   (def- write-impl ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap)
                     (path str) (content str) (exclusive bool)) -> VfsResult
     (let ((chk (write-cap-check auth-st cap path)))
@@ -592,7 +753,7 @@
       ((not (vfs-path-valid? path)) (make-VfsOnceResult (res-err-empty (VFS-ERR-INVALID-PATH)) auth-st 0))
       ((or (not (vfs-app-id-valid? app-id)) (not (auth-fg-ok? auth-st app-id)))
        (make-VfsOnceResult (res-err-empty (VFS-ERR-AUTH-DENIED)) auth-st 0))
-      ((not (vfs-path-is-shared? path)) (make-VfsOnceResult (res-err-empty (VFS-ERR-CAP-DENIED)) auth-st 0))
+      ((not (path-is-shared-canon? path)) (make-VfsOnceResult (res-err-empty (VFS-ERR-CAP-DENIED)) auth-st 0))
       (t (let* ((cr (consume-once-loop (vfsauthpolicy-grants auth-st) app-id
                                        (vfsauthpolicy-session-epoch auth-st)
                                        (vfsauthpolicy-focus-epoch auth-st) 0 nil))
@@ -610,7 +771,7 @@
        (make-VfsOnceResult (res-err-empty (VFS-ERR-INVALID-CAP)) auth-st 0))
       ((or (not (vfs-app-id-valid? app-id)) (not (auth-fg-ok? auth-st app-id)))
        (make-VfsOnceResult (res-err-empty (VFS-ERR-AUTH-DENIED)) auth-st 0))
-      ((not (vfs-path-is-shared? path)) (make-VfsOnceResult (res-err-empty (VFS-ERR-CAP-DENIED)) auth-st 0))
+      ((not (path-is-shared-canon? path)) (make-VfsOnceResult (res-err-empty (VFS-ERR-CAP-DENIED)) auth-st 0))
       (t (let* ((cr (consume-once-loop (vfsauthpolicy-grants auth-st) app-id
                                        (vfsauthpolicy-session-epoch auth-st)
                                        (vfsauthpolicy-focus-epoch auth-st) 0 nil))
@@ -628,99 +789,102 @@
                   (root (vfscap-root-prefix cap)))
              (cond
                ((not (null (find-node st path))) (res-err-scoped st auth-st cap (VFS-ERR-ALREADY-EXISTS)))
-               ((not (vfs-path-within? root parent-p)) (res-err-scoped st auth-st cap (VFS-ERR-CAP-DENIED)))
+               ((not (under-canon? root parent-p)) (res-err-scoped st auth-st cap (VFS-ERR-CAP-DENIED)))
                ((null parent) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
                ((not (fx= (vfsnode-kind parent) (NODE-DIR))) (res-err-scoped st auth-st cap (VFS-ERR-NOT-A-DIR)))
                ((vfsnode-read-only parent) (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
-               ((or (fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES))
-                    (fx>= (vfs-cap-node-count st root) (vfscap-max-nodes cap)))
+               ((fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES))
                 (res-err-scoped st auth-st cap (VFS-ERR-NODE-LIMIT)))
-               (t (let ((add-cost (raw-node-cost path 0)))
-                    (if (or (fx> (sat-add-nonneg (vfs-used-bytes st root) add-cost) (vfscap-max-quota-bytes cap))
-                            (fx> (sat-add-nonneg (vfs-global-used-bytes st) add-cost) (VFS-MAX-GLOBAL-BYTES)))
-                      (res-err-scoped st auth-st cap (VFS-ERR-QUOTA-EXCEEDED))
-                      (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-dir-node path nil mt)))
-                        (res-ok (make-state-sorted (upsert-node (vfsstate-nodes st) nd) (fx+ mt 1))
-                                nd (vec) "")))))))))))
+               (t (let ((nodes (vfsstate-nodes st)) (add-cost (raw-node-cost path 0)))
+                    (bind (cap-cnt cap-used glob-used)
+                      (cap-quota-stats-loop nodes root 0 (len nodes) 0 0 0)
+                      (cond
+                        ((fx>= cap-cnt (vfscap-max-nodes cap))
+                         (res-err-scoped st auth-st cap (VFS-ERR-NODE-LIMIT)))
+                        ((or (fx> (sat-add-nonneg cap-used add-cost) (vfscap-max-quota-bytes cap))
+                             (fx> (sat-add-nonneg glob-used add-cost) (VFS-MAX-GLOBAL-BYTES)))
+                         (res-err-scoped st auth-st cap (VFS-ERR-QUOTA-EXCEEDED)))
+                        (t (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-dir-node path nil mt)))
+                             (res-ok (make-state-sorted (upsert-node nodes nd) (fx+ mt 1))
+                                     nd (vec) "")))))))))))))
   (def vfs-delete ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap) (path str)) -> VfsResult
     (let ((chk (write-cap-check auth-st cap path)))
       (cond
         ((not (fx= chk (VFS-OK))) (res-err-scoped st auth-st cap chk))
         ((equal path "/") (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
         ((equal path (vfscap-root-prefix cap)) (res-err-scoped st auth-st cap (VFS-ERR-CAP-DENIED)))
-        (t (let ((nd (find-node st path)) (parent (find-node st (vfs-parent-path path))))
-             (cond
-               ((null nd) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
-               ((or (vfsnode-read-only nd) (and (not (null parent)) (vfsnode-read-only parent)))
-                (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
-               ((and (fx= (vfsnode-kind nd) (NODE-DIR)) (dir-has-children? st path))
-                (res-err-scoped st auth-st cap (VFS-ERR-DIR-NOT-EMPTY)))
-               (t (let ((mt (vfsstate-next-mtime-ms st)))
-                    (res-ok (make-state-sorted (remove-node (vfsstate-nodes st) path) (fx+ mt 1))
-                            nd (vec) "")))))))))
+        (t (let* ((nodes (vfsstate-nodes st)) (idx (bsearch-node-idx nodes path 0 (fx- (len nodes) 1))))
+             (if (fx< idx 0) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND))
+               (let ((nd (at nodes idx)) (parent (find-node st (vfs-parent-path path))))
+                 (cond
+                   ((or (vfsnode-read-only nd) (and (not (null parent)) (vfsnode-read-only parent)))
+                    (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
+                   ((and (fx= (vfsnode-kind nd) (NODE-DIR)) (dir-has-children? st path))
+                    (res-err-scoped st auth-st cap (VFS-ERR-DIR-NOT-EMPTY)))
+                   (t (let ((mt (vfsstate-next-mtime-ms st)))
+                        (res-ok (make-state-sorted (remove-node nodes path idx) (fx+ mt 1))
+                                nd (vec) "")))))))))))
 
   ;; Atomic descendant-validated O(n log n + g) rename helpers and vfs-rename entrypoint.
-  (def- subtree-has-ro-loop ((nodes (vec VfsNode)) (src-pfx str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil)
-          ((and (str-starts-with (vfsnode-path (at nodes i)) src-pfx) (vfsnode-read-only (at nodes i))) t)
-          (t (subtree-has-ro-loop nodes src-pfx (fx+ i 1) n))))
-  (def- validate-renamed-paths-loop ((sorted (vec VfsNode)) (cap VfsCap) (src str) (src-pfx str)
-                                     (dst str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) (VFS-OK)
-      (let ((p (vfsnode-path (at sorted i))))
-        (if (str-starts-with p src-pfx)
-          (let* ((np (cat dst (sub p (len src) (len p)))) (chk (vfs-cap-allows-path? cap np)))
-            (cond ((not (fx= chk (VFS-OK))) chk)
-                  ((vfs-path-is-system? np) (VFS-ERR-READ-ONLY))
-                  ((fx>= (bsearch-node-idx sorted np 0 (fx- n 1)) 0) (VFS-ERR-ALREADY-EXISTS))
-                  (t (validate-renamed-paths-loop sorted cap src src-pfx dst (fx+ i 1) n))))
-          (validate-renamed-paths-loop sorted cap src src-pfx dst (fx+ i 1) n)))))
-  (def- rename-delta-loop ((nodes (vec VfsNode)) (src str) (src-pfx str) (dst str)
-                           (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n) acc
-      (let ((p (vfsnode-path (at nodes i))))
-        (rename-delta-loop nodes src src-pfx dst (fx+ i 1) n
-          (if (or (equal p src) (str-starts-with p src-pfx)) (fx+ acc (fx- (len dst) (len src))) acc)))))
+  ;; Single pass checking subtree RO, validating moved descendant paths, and accumulating byte delta.
+  (def- rename-scan-loop ((sorted (vec VfsNode)) (cap VfsCap) (src str) (sn i64) (dst str)
+                          (i i64) (n i64) (delta i64) (first-err i64)) -> (values i64 i64)
+    (if (fx>= i n) (values first-err delta)
+      (let* ((nd (at sorted i)) (p (vfsnode-path nd)))
+        (cond
+          ((equal p src)
+           (rename-scan-loop sorted cap src sn dst (fx+ i 1) n (fx+ delta (fx- (len dst) sn)) first-err))
+          ((starts-with-dir-slash? p src sn)
+           (if (vfsnode-read-only nd) (values (VFS-ERR-READ-ONLY) 0)
+             (let* ((np (cat dst (sub p sn (len p))))
+                    (err1 (if (not (fx= first-err (VFS-OK))) first-err
+                            (let ((chk (cap-allows-checked? cap np)))
+                              (cond ((not (fx= chk (VFS-OK))) chk)
+                                    ((path-is-system-canon? np) (VFS-ERR-READ-ONLY))
+                                    ((fx>= (bsearch-node-idx sorted np 0 (fx- n 1)) 0)
+                                     (VFS-ERR-ALREADY-EXISTS))
+                                    (t (VFS-OK)))))))
+               (rename-scan-loop sorted cap src sn dst (fx+ i 1) n
+                                 (fx+ delta (fx- (len dst) sn)) err1))))
+          (t (rename-scan-loop sorted cap src sn dst (fx+ i 1) n delta first-err))))))
   (def- retag-node ((nd VfsNode) (np str) (mtime i64)) -> VfsNode
     (if (fx= (vfsnode-kind nd) (NODE-DIR))
       (make-dir-node np (vfsnode-read-only nd) mtime)
       (make-file-node np (vfsnode-read-only nd) (vfsnode-content nd) mtime)))
-  (def- rewrite-split-nodes ((nodes (vec VfsNode)) (src str) (src-pfx str) (dst str) (mtime i64)
+  (def- rewrite-split-nodes ((nodes (vec VfsNode)) (src str) (sn i64) (dst str) (mtime i64)
                              (i i64) (kept (list VfsNode)) (moved (list VfsNode)))
                              -> (pair (list VfsNode) (list VfsNode))
     (if (fx< i 0) (cons kept moved)
       (let* ((nd (at nodes i)) (p (vfsnode-path nd)))
         (cond
           ((equal p src)
-           (rewrite-split-nodes nodes src src-pfx dst mtime (fx- i 1) kept
+           (rewrite-split-nodes nodes src sn dst mtime (fx- i 1) kept
                                 (cons (retag-node nd dst mtime) moved)))
-          ((str-starts-with p src-pfx)
-           (rewrite-split-nodes nodes src src-pfx dst mtime (fx- i 1) kept
-                                (cons (retag-node nd (cat dst (sub p (len src) (len p))) mtime) moved)))
-          (t (rewrite-split-nodes nodes src src-pfx dst mtime (fx- i 1) (cons nd kept) moved))))))
+          ((starts-with-dir-slash? p src sn)
+           (rewrite-split-nodes nodes src sn dst mtime (fx- i 1) kept
+                                (cons (retag-node nd (cat dst (sub p sn (len p))) mtime) moved)))
+          (t (rewrite-split-nodes nodes src sn dst mtime (fx- i 1) (cons nd kept) moved))))))
   (def vfs-rename ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap)
                    (src-path str) (dst-path str)) -> VfsResult
     (let* ((cap-ok (vfs-cap-valid? cap))
-           (root-chk (if cap-ok (vfs-cap-auth-check auth-st cap (vfscap-root-prefix cap))
-                       (VFS-ERR-INVALID-CAP)))
-           (auth-ok (fx= root-chk (VFS-OK)))
+           (auth-ok (and cap-ok (cap-auth-policy-ok? auth-st cap)))
            (chk1 (cond ((not cap-ok) (VFS-ERR-INVALID-CAP))
                        ((not (vfs-path-valid? src-path)) (VFS-ERR-INVALID-PATH))
-                       ((not auth-ok) root-chk)
-                       (t (vfs-cap-allows-path? cap src-path))))
-           (chk2 (if (fx= chk1 (VFS-OK)) (vfs-cap-allows-path? cap dst-path) chk1)))
+                       ((not auth-ok) (VFS-ERR-AUTH-DENIED))
+                       (t (cap-allows-canon? cap src-path))))
+           (chk2 (if (fx= chk1 (VFS-OK)) (cap-allows-checked? cap dst-path) chk1)))
       (cond
         ((not (fx= chk1 (VFS-OK))) (res-err-scoped-authed st cap auth-ok chk1))
         ((not (fx= chk2 (VFS-OK))) (res-err-scoped-authed st cap auth-ok chk2))
-        ((or (vfs-path-is-system? src-path) (vfs-path-is-system? dst-path)
+        ((or (path-is-system-canon? src-path) (path-is-system-canon? dst-path)
              (not (vfscap-writable cap)) (equal src-path "/") (equal dst-path "/"))
          (res-err-scoped-authed st cap auth-ok (VFS-ERR-READ-ONLY)))
         ((or (equal src-path (vfscap-root-prefix cap)) (equal dst-path (vfscap-root-prefix cap)))
          (res-err-scoped-authed st cap auth-ok (VFS-ERR-CAP-DENIED)))
         ((equal src-path dst-path) (res-err-scoped-authed st cap auth-ok (VFS-ERR-ALREADY-EXISTS)))
-        ((str-starts-with dst-path (cat src-path "/"))
+        ((starts-with-dir-slash? dst-path src-path (len src-path))
          (res-err-scoped-authed st cap auth-ok (VFS-ERR-INVALID-PATH)))
-        (t (let* ((nodes (vfsstate-nodes st)) (n (len nodes)) (src-pfx (cat src-path "/"))
+        (t (let* ((nodes (vfsstate-nodes st)) (n (len nodes)) (sn (len src-path))
                   (src-nd (find-node st src-path)) (dst-nd (find-node st dst-path))
                   (src-par (find-node st (vfs-parent-path src-path)))
                   (dst-par (find-node st (vfs-parent-path dst-path))))
@@ -731,19 +895,20 @@
                ((not (fx= (vfsnode-kind dst-par) (NODE-DIR)))
                 (res-err-scoped-authed st cap auth-ok (VFS-ERR-NOT-A-DIR)))
                ((or (vfsnode-read-only src-nd) (and (not (null src-par)) (vfsnode-read-only src-par))
-                    (vfsnode-read-only dst-par) (subtree-has-ro-loop nodes src-pfx 0 n))
+                    (vfsnode-read-only dst-par))
                 (res-err-scoped-authed st cap auth-ok (VFS-ERR-READ-ONLY)))
-               (t (let ((dchk (validate-renamed-paths-loop nodes cap src-path src-pfx dst-path 0 n)))
+               (t (bind (dchk delta) (rename-scan-loop nodes cap src-path sn dst-path 0 n 0 (VFS-OK))
                     (if (not (fx= dchk (VFS-OK))) (res-err-scoped-authed st cap auth-ok dchk)
-                      (let ((delta (rename-delta-loop nodes src-path src-pfx dst-path 0 n 0)))
-                        (if (and (fx> delta 0)
-                                 (or (fx> (sat-add-nonneg (vfs-used-bytes st (vfscap-root-prefix cap)) delta)
-                                          (vfscap-max-quota-bytes cap))
-                                     (fx> (sat-add-nonneg (vfs-global-used-bytes st) delta)
-                                          (VFS-MAX-GLOBAL-BYTES))))
+                      (let ((quota-err
+                              (if (fx<= delta 0) nil
+                                (bind (_cnt cap-used glob-used)
+                                  (cap-quota-stats-loop nodes (vfscap-root-prefix cap) 0 n 0 0 0)
+                                  (or (fx> (sat-add-nonneg cap-used delta) (vfscap-max-quota-bytes cap))
+                                      (fx> (sat-add-nonneg glob-used delta) (VFS-MAX-GLOBAL-BYTES)))))))
+                        (if quota-err
                           (res-err-scoped-authed st cap auth-ok (VFS-ERR-QUOTA-EXCEEDED))
                           (let* ((mt (vfsstate-next-mtime-ms st))
-                                 (sp (rewrite-split-nodes nodes src-path src-pfx dst-path mt (fx- n 1) nil nil))
+                                 (sp (rewrite-split-nodes nodes src-path sn dst-path mt (fx- n 1) nil nil))
                                  (st1 (make-state-sorted
                                         (list-to-node-vec (merge-two-lists (car sp) (cdr sp) -1 nil))
                                         (fx+ mt 1))))

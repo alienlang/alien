@@ -206,43 +206,70 @@
   (def- op-res ((reg PkgRegistry) (code i64) (msg str)) -> PkgOpResult
     (make-PkgOpResult reg code msg nil))
 
-  ;; Generic list lookup, predicates, removal, and mapping helpers.
-  (def- (find-by a) ((xs (list a)) (pred (fn (a) bool !pure))) -> (? a)
-    (cond ((null xs) nil) ((funcall pred (car xs)) (car xs)) (t (find-by (cdr xs) pred))))
-  (def- (any-by? a) ((xs (list a)) (pred (fn (a) bool !pure))) -> bool
-    (not (null (find-by xs pred))))
-  (def- (all-by? a) ((xs (list a)) (pred (fn (a) bool !pure))) -> bool
-    (or (null xs) (and (funcall pred (car xs)) (all-by? (cdr xs) pred))))
-  (def- (remove-by-loop a) ((xs (list a)) (pred (fn (a) bool !pure)) (acc (list a))) -> (list a)
-    (cond
-      ((null xs) (reverse acc))
-      ((funcall pred (car xs)) (remove-by-loop (cdr xs) pred acc))
-      (t (remove-by-loop (cdr xs) pred (cons (car xs) acc)))))
-  (def- (remove-by a) ((xs (list a)) (pred (fn (a) bool !pure))) -> (list a)
-    (remove-by-loop xs pred nil))
-  (def- (map-to-strs a) ((xs (list a)) (f (fn (a) str !pure)) (acc (list str))) -> (list str)
-    (if (null xs) acc (map-to-strs (cdr xs) f (cons (funcall f (car xs)) acc))))
+  ;; Direct self-tail-recursive list lookup, membership, and removal helpers (zero closures).
+  (def- str-in-list? ((target str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal target (car xs)) t) (t (str-in-list? target (cdr xs)))))
+  (def- keyring-lookup-loop ((ks (list TrustedKey)) (key-id str)) -> (? TrustedKey)
+    (cond ((null ks) nil) ((equal (trustedkey-key-id (car ks)) key-id) (car ks))
+          (t (keyring-lookup-loop (cdr ks) key-id))))
+  (def- keyring-find-by-pub ((ks (list TrustedKey)) (pub str)) -> (? TrustedKey)
+    (cond ((null ks) nil) ((c/ct-eq (trustedkey-ed25519-pub (car ks)) pub) (car ks))
+          (t (keyring-find-by-pub (cdr ks) pub))))
+  (def- keyring-remove-loop ((ks (list TrustedKey)) (key-id str) (acc (list TrustedKey))) -> (list TrustedKey)
+    (cond ((null ks) (reverse acc))
+          ((equal (trustedkey-key-id (car ks)) key-id) (keyring-remove-loop (cdr ks) key-id acc))
+          (t (keyring-remove-loop (cdr ks) key-id (cons (car ks) acc)))))
+  (def- lookup-installed-loop ((xs (list InstalledApp)) (app-id str)) -> (? InstalledApp)
+    (cond ((null xs) nil) ((equal (installedapp-app-id (car xs)) app-id) (car xs))
+          (t (lookup-installed-loop (cdr xs) app-id))))
+  (def- installed-remove-loop ((xs (list InstalledApp)) (app-id str) (acc (list InstalledApp))) -> (list InstalledApp)
+    (cond ((null xs) (reverse acc))
+          ((equal (installedapp-app-id (car xs)) app-id) (installed-remove-loop (cdr xs) app-id acc))
+          (t (installed-remove-loop (cdr xs) app-id (cons (car xs) acc)))))
+  (def- lookup-gen-loop ((xs (list GenRecord)) (app-id str)) -> (? GenRecord)
+    (cond ((null xs) nil) ((equal (genrecord-app-id (car xs)) app-id) (car xs))
+          (t (lookup-gen-loop (cdr xs) app-id))))
+  (def- gen-remove-loop ((xs (list GenRecord)) (app-id str) (acc (list GenRecord))) -> (list GenRecord)
+    (cond ((null xs) (reverse acc))
+          ((equal (genrecord-app-id (car xs)) app-id) (gen-remove-loop (cdr xs) app-id acc))
+          (t (gen-remove-loop (cdr xs) app-id (cons (car xs) acc)))))
 
-  ;; Dual-lane 56-bit FNV-1a digest over byte string s.
-  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+  ;; Dual-lane 56-bit FNV-1a digest over byte string s (4-byte unrolled loop + scalar tail).
+  (def- str-fnv56-tail ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
     (if (fx>= i n)
       (fxor (fxshl (fxand h2 16777215) 32) (fxand h1 4294967295))
       (let* ((b (byte s i))
              (x1 (fxand (fx* (fxxor h1 b) 16777619) 4294967295))
              (x2 (fxand (fx* (fxxor h2 (fx+ b 17)) 16777619) 4294967295)))
-        (str-fnv56-loop s (fx+ i 1) n x1 x2))))
+        (str-fnv56-tail s (fx+ i 1) n x1 x2))))
+  (def- str-fnv56-loop ((s str) (i i64) (n i64) (h1 i64) (h2 i64)) -> i64
+    (if (fx> (fx+ i 4) n) (str-fnv56-tail s i n h1 h2)
+      (let* ((w (bytes-u32-at s i))
+             (b0 (fxand w 255))
+             (a1 (fxand (fx* (fxxor h1 b0) 16777619) 4294967295))
+             (a2 (fxand (fx* (fxxor h2 (fx+ b0 17)) 16777619) 4294967295))
+             (b1 (fxand (fxshr w 8) 255))
+             (c1 (fxand (fx* (fxxor a1 b1) 16777619) 4294967295))
+             (c2 (fxand (fx* (fxxor a2 (fx+ b1 17)) 16777619) 4294967295))
+             (b2 (fxand (fxshr w 16) 255))
+             (d1 (fxand (fx* (fxxor c1 b2) 16777619) 4294967295))
+             (d2 (fxand (fx* (fxxor c2 (fx+ b2 17)) 16777619) 4294967295))
+             (b3 (fxshr w 24))
+             (e1 (fxand (fx* (fxxor d1 b3) 16777619) 4294967295))
+             (e2 (fxand (fx* (fxxor d2 (fx+ b3 17)) 16777619) 4294967295)))
+        (str-fnv56-loop s (fx+ i 4) n e1 e2))))
   (def- str-fnv1a-56 ((s str)) -> i64 (str-fnv56-loop s 0 (len s) 2166136261 2463534242))
 
-  ;; Capability bit mappings, labels, slot index, saturating teardown epoch, and epoch-vector masking.
+  ;; Capability bit mappings, labels, slot index, saturating teardown epoch, and 5-slot vec updates.
   (def- cap-bit-index ((cap-bit i64)) -> i64
     (cond ((fx= cap-bit 1) 0) ((fx= cap-bit 2) 1) ((fx= cap-bit 4) 2)
           ((fx= cap-bit 8) 3) ((fx= cap-bit 16) 4) (t -1)))
   (def pkg-cap-name ((cap-bit i64)) -> str
-    (let ((i (cap-bit-index cap-bit)))
-      (if (fx< i 0) "Unknown" (at (vec "Storage" "Camera" "Microphone" "Network" "Location") i))))
+    (cond ((fx= cap-bit 1) "Storage") ((fx= cap-bit 2) "Camera") ((fx= cap-bit 4) "Microphone")
+          ((fx= cap-bit 8) "Network") ((fx= cap-bit 16) "Location") (t "Unknown")))
   (def pkg-cap-short-label ((cap-bit i64)) -> str
-    (let ((i (cap-bit-index cap-bit)))
-      (if (fx< i 0) "???" (at (vec "STOR" "CAM" "MIC" "NET" "LOC") i))))
+    (cond ((fx= cap-bit 1) "STOR") ((fx= cap-bit 2) "CAM") ((fx= cap-bit 4) "MIC")
+          ((fx= cap-bit 8) "NET") ((fx= cap-bit 16) "LOC") (t "???")))
   (def pkg-single-cap-bit? ((cap-bit i64)) -> bool (fx>= (cap-bit-index cap-bit) 0))
   (def pkg-cap-bit->auth-kind ((cap-bit i64)) -> i64
     (let ((i (cap-bit-index cap-bit))) (if (fx< i 0) 0 (fx+ i 1))))
@@ -250,48 +277,82 @@
     (if (and (fx>= cap-kind 1) (fx<= cap-kind 5)) (fxshl 1 (fx- cap-kind 1)) 0))
   (def- inc-sat-epoch ((v i64)) -> i64
     (cond ((fx< v 0) (PKG-MAX-EPOCH)) ((fx< v (PKG-MAX-EPOCH)) (fx+ v 1)) (t (PKG-MAX-EPOCH))))
-  (def- mask-cap-epochs ((eps (vec i64)) (keep-mask i64) (i i64)) -> (vec i64)
-    (if (fx>= i 5) eps
-      (mask-cap-epochs (if (fx= (fxand keep-mask (fxshl 1 i)) 0) (vec-set eps i 0) eps)
-                       keep-mask (fx+ i 1))))
+  ;; Update one slot of a 5-element i64 vector in one allocation (zero vec-set calls).
+  (def- vec5-set ((v (vec i64)) (idx i64) (val i64)) -> (vec i64)
+    (vec (if (fx= idx 0) val (at v 0)) (if (fx= idx 1) val (at v 1))
+         (if (fx= idx 2) val (at v 2)) (if (fx= idx 3) val (at v 3))
+         (if (fx= idx 4) val (at v 4))))
+  ;; Mask a 5-element epoch/grant vector against keep-mask in one allocation (zero vec-set calls).
+  (def- mask-cap-epochs ((eps (vec i64)) (keep-mask i64)) -> (vec i64)
+    (vec (if (fx= (fxand keep-mask 1) 0) 0 (at eps 0))
+         (if (fx= (fxand keep-mask 2) 0) 0 (at eps 1))
+         (if (fx= (fxand keep-mask 4) 0) 0 (at eps 2))
+         (if (fx= (fxand keep-mask 8) 0) 0 (at eps 3))
+         (if (fx= (fxand keep-mask 16) 0) 0 (at eps 4))))
 
   ;; ASCII character, reverse-DNS app-id, signer-id, label, and SHA-256 hex digest validators.
   (def- lower-alpha? ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
   (def- ascii-digit? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
   (def- lower-hex? ((b i64)) -> bool (or (ascii-digit? b) (and (fx>= b 97) (fx<= b 102))))
   (def- lower-alnum? ((b i64)) -> bool (or (lower-alpha? b) (ascii-digit? b)))
-  (def- app-id-loop ((s str) (i i64) (n i64) (seg-len i64) (dots i64) (prev i64)) -> bool
-    (if (fx>= i n)
+  ;; Tight scalar app-id scan (avoids 4-byte alpha SWAR miss stalls on digit/dash/dot-heavy IDs).
+  (def- app-id-loop ((s str) (i i64) (end i64) (seg-len i64) (dots i64) (prev i64)) -> bool
+    (if (fx>= i end)
       (and (fx>= dots 1) (fx> seg-len 0) (not (fx= prev 45)) (not (fx= prev 46)))
       (let ((b (byte s i)))
         (cond
+          ((lower-alnum? b) (app-id-loop s (fx+ i 1) end (fx+ seg-len 1) dots b))
           ((fx= b 46)
            (if (or (fx= seg-len 0) (fx= prev 45) (fx= prev 46)) nil
-             (app-id-loop s (fx+ i 1) n 0 (fx+ dots 1) b)))
-          ((fx= b 45) (if (fx= seg-len 0) nil (app-id-loop s (fx+ i 1) n (fx+ seg-len 1) dots b)))
-          ((lower-alnum? b) (app-id-loop s (fx+ i 1) n (fx+ seg-len 1) dots b))
+             (app-id-loop s (fx+ i 1) end 0 (fx+ dots 1) b)))
+          ((fx= b 45) (if (fx= seg-len 0) nil (app-id-loop s (fx+ i 1) end (fx+ seg-len 1) dots b)))
           (t nil)))))
-  (def pkg-valid-app-id? ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 3) (fx<= n (PKG-MAX-APP-ID-LEN)) (lower-alpha? (byte s 0))
-           (app-id-loop s 0 n 0 0 0))))
+  (def- valid-app-id-range? ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (and (fx>= n 3) (fx<= n (PKG-MAX-APP-ID-LEN))
+           (let ((b0 (byte s start)))
+             (and (lower-alpha? b0) (app-id-loop s (fx+ start 1) end 1 0 b0))))))
+  (def pkg-valid-app-id? ((s str)) -> bool (valid-app-id-range? s 0 (len s)))
   (def pkg-reserved-app-id? ((app-id str)) -> bool
-    (and (fx>= (len app-id) 4) (equal (sub app-id 0 4) "app.")))
-  (def- signer-id-loop ((s str) (i i64) (n i64) (prev i64)) -> bool
-    (if (fx>= i n) t
+    (and (fx>= (len app-id) 4) (string-eq-at app-id 0 "app.")))
+  ;; Tight scalar signer-id scan (avoids 4-byte alpha SWAR miss stalls on digit/dash/dot-heavy IDs).
+  (def- signer-id-loop ((s str) (i i64) (end i64) (prev i64)) -> bool
+    (if (fx>= i end) t
       (let ((b (byte s i)))
-        (if (and (not (and (fx= b 46) (fx= prev 46)))
-                 (or (lower-alnum? b) (fx= b 45) (fx= b 46) (fx= b 95)))
-          (signer-id-loop s (fx+ i 1) n b)
-          nil))))
-  (def pkg-valid-signer-id? ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx>= n 1) (fx<= n (PKG-MAX-SIGNER-ID-LEN)) (lower-alnum? (byte s 0))
-           (signer-id-loop s 0 n 0))))
+        (cond
+          ((lower-alnum? b) (signer-id-loop s (fx+ i 1) end b))
+          ((or (fx= b 45) (fx= b 95)) (signer-id-loop s (fx+ i 1) end b))
+          ((and (fx= b 46) (not (fx= prev 46))) (signer-id-loop s (fx+ i 1) end b))
+          (t nil)))))
+  (def- valid-signer-id-range? ((s str) (start i64) (end i64)) -> bool
+    (let ((n (fx- end start)))
+      (and (fx>= n 1) (fx<= n (PKG-MAX-SIGNER-ID-LEN))
+           (let ((b0 (byte s start)))
+             (and (lower-alnum? b0) (signer-id-loop s (fx+ start 1) end b0))))))
+  (def pkg-valid-signer-id? ((s str)) -> bool (valid-signer-id-range? s 0 (len s)))
   (def pkg-valid-label? ((s str)) -> bool
     (let ((n (len s))) (and (fx>= n 1) (fx<= n (PKG-MAX-LABEL-LEN)) (bc/bpk-printable-p s))))
-  (def- hex-all-lower? ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((lower-hex? (byte s i)) (hex-all-lower? s (fx+ i 1) n)) (t nil)))
+  ;; True when all 4 bytes of LE u32 word w are lowercase hex [0-9a-f] (carry-free fixnum SWAR).
+  (def- word4-lower-hex? ((w i64)) -> bool
+    (and (fx= (fxand w 2155905152) 0)
+         (fx= (fxand (fxor (fxand (fx+ w 1347440720) (fxxor (fx+ w 1179010630) -1))
+                           (fxand (fx+ w 522133279) (fxxor (fx+ w 421075225) -1)))
+                     2155905152) 2155905152)))
+  ;; 8-byte unrolled carry-free fixnum SWAR lowercase hex validator with scalar tail (zero i64-ctz).
+  (def- hex-lower-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx<= (fx+ i 8) end)
+       (if (and (word4-lower-hex? (bytes-u32-at s i))
+                (word4-lower-hex? (bytes-u32-at s (fx+ i 4))))
+         (hex-lower-loop s (fx+ i 8) end)
+         nil))
+      ((fx<= (fx+ i 4) end)
+       (if (word4-lower-hex? (bytes-u32-at s i)) (hex-lower-loop s (fx+ i 4) end) nil))
+      ((lower-hex? (byte s i)) (hex-lower-loop s (fx+ i 1) end))
+      (t nil)))
+  (def- hex-all-lower? ((s str) (start i64) (end i64)) -> bool
+    (or (fx>= start end) (and (lower-hex? (byte s start)) (hex-lower-loop s start end))))
   (def pkg-digest-hex-valid? ((s str)) -> bool (and (fx= (len s) 64) (hex-all-lower? s 0 64)))
   (def pkg-payload-sha256-hex ((payload str)) -> str (c/sha256-hex payload))
   (def pkg-payload-digest-bytes ((hex-digest str)) -> (res/Result str str)
@@ -313,63 +374,84 @@
         ((not (pkg-valid-signer-id? (pkgmanifest-signer-key-id m))) (PKG-ERR-UNTRUSTED-SIGNER))
         (t (PKG-OK)))))
   (def pkg-manifest-encode ((m PkgManifest)) -> str
-    (cat "AM-PKG-V1\n"
-         "app-id=" (pkgmanifest-app-id m) "\n"
-         "version-code=" (str (pkgmanifest-version-code m)) "\n"
-         "abi-rev=" (str (pkgmanifest-abi-rev m)) "\n"
-         "requested-caps=" (str (pkgmanifest-requested-caps m)) "\n"
-         "storage-quota-bytes=" (str (pkgmanifest-storage-quota-bytes m)) "\n"
-         "payload-sha256=" (pkgmanifest-payload-sha256 m) "\n"
-         "signer-key-id=" (pkgmanifest-signer-key-id m)))
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "AM-PKG-V1\napp-id="))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! s0 (pkgmanifest-app-id m)) "\nversion-code="))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 (pkgmanifest-version-code m)) "\nabi-rev="))
+           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! s2 (pkgmanifest-abi-rev m)) "\nrequested-caps="))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 (pkgmanifest-requested-caps m)) "\nstorage-quota-bytes="))
+           ((s5 !strbuf) (strbuf-push-str! (strbuf-push-i64! s4 (pkgmanifest-storage-quota-bytes m)) "\npayload-sha256="))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! s5 (pkgmanifest-payload-sha256 m)) "\nsigner-key-id=")))
+      (strbuf-to-str (strbuf-push-str! s6 (pkgmanifest-signer-key-id m)))))
   (def pkg-manifest-digest-hex ((m PkgManifest)) -> str (c/sha256-hex (pkg-manifest-encode m)))
-  (def- split-lf-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
-    (cond
-      ((fx>= i n) (res/Ok (reverse (cons (sub s start n) acc))))
-      ((or (fx= (byte s i) 0) (fx= (byte s i) 13)) (res/Err "control byte forbidden in manifest"))
-      ((fx= (byte s i) 10) (split-lf-loop s (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
-      (t (split-lf-loop s (fx+ i 1) start n acc))))
-  (def- parse-kv-line ((line str) (pfx str)) -> (? str)
-    (let ((plen (len pfx)) (llen (len line)))
-      (if (or (fx< llen plen) (not (equal (sub line 0 plen) pfx))) nil (sub line plen llen))))
-  (def- parse-u64-loop ((s str) (i i64) (n i64) (acc i64) (max-v i64)) -> i64
-    (if (fx>= i n) acc
-      (let ((b (byte s i)))
-        (if (not (ascii-digit? b)) -1
-          (let ((d (fx- b 48)))
-            (if (or (fx> d max-v) (fx> acc (/ (fx- max-v d) 10))) -1
-              (parse-u64-loop s (fx+ i 1) n (fx+ (fx* acc 10) d) max-v)))))))
-  (def- parse-canonical-int ((s str) (max-v i64)) -> i64
-    (let ((n (len s)))
-      (if (or (fx< max-v 0) (fx= n 0) (fx> n 16) (and (fx> n 1) (fx= (byte s 0) 48))) -1
-        (parse-u64-loop s 0 n 0 max-v))))
-  (def pkg-manifest-parse ((text str)) -> (res/Result PkgManifest i64)
-    (if (or (fx= (len text) 0) (fx> (len text) (PKG-MAX-MANIFEST-BYTES)))
+  ;; Zero-division canonical unsigned decimal parser over s[start..end) bounded by max-v <= 2^32-1.
+  (def- parse-u32-range-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (parse-u32-range-loop s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+  (def- parse-canon-int-range ((s str) (start i64) (end i64) (max-v i64)) -> i64
+    (let ((n (fx- end start)))
+      (if (or (fx<= n 0) (fx> n 10) (and (fx> n 1) (fx= (byte s start) 48))) -1
+        (let ((v (parse-u32-range-loop s start end 0)))
+          (if (or (fx< v 0) (fx> v max-v)) -1 v)))))
+  ;; Preserve exact CR/NUL-before-field-error precedence without scanning valid manifests for CR/NUL.
+  (def- manifest-field-err ((text str) (code i64)) -> (res/Result PkgManifest i64)
+    (if (or (fx>= (bytes-find-byte text 0 0) 0) (fx>= (bytes-find-byte text 0 13) 0))
       (res/Err (PKG-ERR-MANIFEST-PARSE))
-      (match (split-lf-loop text 0 0 (len text) nil)
-        ((res/Err _) (res/Err (PKG-ERR-MANIFEST-PARSE)))
-        ((res/Ok lines)
-         (if (or (not (fx= (length lines) 8)) (not (equal (at lines 0) "AM-PKG-V1")))
-           (res/Err (PKG-ERR-MANIFEST-PARSE))
-           (let ((aid (parse-kv-line (at lines 1) "app-id="))
-                 (v-s (parse-kv-line (at lines 2) "version-code="))
-                 (a-s (parse-kv-line (at lines 3) "abi-rev="))
-                 (c-s (parse-kv-line (at lines 4) "requested-caps="))
-                 (q-s (parse-kv-line (at lines 5) "storage-quota-bytes="))
-                 (dig (parse-kv-line (at lines 6) "payload-sha256="))
-                 (sid (parse-kv-line (at lines 7) "signer-key-id=")))
-             (if (or (null aid) (null v-s) (null a-s) (null c-s) (null q-s) (null dig) (null sid))
-               (res/Err (PKG-ERR-MANIFEST-PARSE))
-               (let* ((m (make-PkgManifest aid
-                           (parse-canonical-int v-s (PKG-MAX-VERSION-CODE))
-                           (parse-canonical-int a-s (PKG-ABI-MAX))
-                           (parse-canonical-int c-s (PKG-CAP-ALL-VALID))
-                           (parse-canonical-int q-s (PKG-MAX-QUOTA-BYTES))
-                           dig sid))
-                      (vc (pkg-manifest-validate m)))
-                 (cond
-                   ((not (fx= vc (PKG-OK))) (res/Err vc))
-                   ((not (equal (pkg-manifest-encode m) text)) (res/Err (PKG-ERR-MANIFEST-PARSE)))
-                   (t (res/Ok m)))))))))))
+      (res/Err code)))
+  (def pkg-manifest-parse ((text str)) -> (res/Result PkgManifest i64)
+    (let ((n (len text)))
+      (if (or (fx< n 100) (fx> n (PKG-MAX-MANIFEST-BYTES)) (not (string-eq-at text 0 "AM-PKG-V1\n")))
+        (res/Err (PKG-ERR-MANIFEST-PARSE))
+        (let* ((nl1 (bytes-find-byte text 10 10))
+               (p2 (fx+ nl1 1))
+               (nl2 (if (fx>= nl1 17) (bytes-find-byte text p2 10) -1))
+               (p3 (fx+ nl2 1))
+               (nl3 (if (fx>= nl2 (fx+ p2 13)) (bytes-find-byte text p3 10) -1))
+               (p4 (fx+ nl3 1))
+               (nl4 (if (fx>= nl3 (fx+ p3 8)) (bytes-find-byte text p4 10) -1))
+               (p5 (fx+ nl4 1))
+               (nl5 (if (fx>= nl4 (fx+ p4 15)) (bytes-find-byte text p5 10) -1))
+               (p6 (fx+ nl5 1))
+               (nl6 (if (fx>= nl5 (fx+ p5 20)) (bytes-find-byte text p6 10) -1))
+               (p7 (fx+ nl6 1)))
+          (cond
+            ((or (fx< nl6 (fx+ p6 15)) (fx< n (fx+ p7 14))
+                 (fx>= (bytes-find-byte text p7 10) 0)
+                 (not (string-eq-at text 10 "app-id="))
+                 (not (string-eq-at text p2 "version-code="))
+                 (not (string-eq-at text p3 "abi-rev="))
+                 (not (string-eq-at text p4 "requested-caps="))
+                 (not (string-eq-at text p5 "storage-quota-bytes="))
+                 (not (string-eq-at text p6 "payload-sha256="))
+                 (not (string-eq-at text p7 "signer-key-id=")))
+             (res/Err (PKG-ERR-MANIFEST-PARSE)))
+            ((not (valid-app-id-range? text 17 nl1))
+             (manifest-field-err text (PKG-ERR-INVALID-APP-ID)))
+            (t
+             (let ((ver (parse-canon-int-range text (fx+ p2 13) nl2 (PKG-MAX-VERSION-CODE))))
+               (if (fx< ver 1)
+                 (manifest-field-err text (PKG-ERR-INVALID-VERSION))
+                 (let ((abi (if (and (fx= (PKG-ABI-MIN) 1) (fx= (PKG-ABI-MAX) 1)
+                                     (fx= (fx- nl3 (fx+ p3 8)) 1) (fx= (byte text (fx+ p3 8)) 49))
+                              1
+                              (parse-canon-int-range text (fx+ p3 8) nl3 (PKG-ABI-MAX)))))
+                   (if (fx< abi (PKG-ABI-MIN))
+                     (manifest-field-err text (PKG-ERR-INVALID-ABI))
+                     (let ((caps (parse-canon-int-range text (fx+ p4 15) nl4 (PKG-CAP-ALL-VALID))))
+                       (if (fx< caps 0)
+                         (manifest-field-err text (PKG-ERR-INVALID-CAPS))
+                         (let ((quota (parse-canon-int-range text (fx+ p5 20) nl5 (PKG-MAX-QUOTA-BYTES))))
+                           (cond
+                             ((fx< quota 0) (manifest-field-err text (PKG-ERR-INVALID-QUOTA)))
+                             ((or (not (fx= (fx- nl6 (fx+ p6 15)) 64))
+                                  (not (hex-all-lower? text (fx+ p6 15) nl6)))
+                              (manifest-field-err text (PKG-ERR-INVALID-DIGEST)))
+                             ((not (valid-signer-id-range? text (fx+ p7 14) n))
+                              (manifest-field-err text (PKG-ERR-UNTRUSTED-SIGNER)))
+                             (t (res/Ok (make-PkgManifest (sub text 17 nl1) ver abi caps quota
+                                                          (sub text (fx+ p6 15) nl6)
+                                                          (sub text (fx+ p7 14) n))))))))))))))))))
   (def pkg-manifest-signing-bytes ((m PkgManifest)) -> str
     (c/sha256 (cat "AM-PKG-SIG-V1|" (pkg-manifest-encode m))))
   (def pkg-sign-manifest-ed25519 ((seed str) (m PkgManifest)) -> (res/Result str str)
@@ -388,11 +470,14 @@
         (t nil))))
 
   ;; Hybrid Ed25519+ML-DSA-65 AOSTS1 statement, key-set validation, and upstream os.pkg_install wrappers.
+  (def- manifest-stmt-hybrid-enc ((kind i64) (m-enc str) (pub-pin str)
+                                  (thr-pub i64) (dev-class i64) (lineage-id str)) -> str
+    (bc/bpk-stmt kind
+      (c/sha256 (cat "AM-PKG-HYBRID-V1|" m-enc "|" (c/hex-encode pub-pin) "|"
+                     (str thr-pub) "|" (str dev-class) "|" (c/hex-encode lineage-id)))))
   (def pkg-manifest-stmt-hybrid ((kind i64) (m PkgManifest) (pub-pin str)
                                  (thr-pub i64) (dev-class i64) (lineage-id str)) -> str
-    (bc/bpk-stmt kind
-      (c/sha256 (cat "AM-PKG-HYBRID-V1|" (pkg-manifest-encode m) "|" (c/hex-encode pub-pin) "|"
-                     (str thr-pub) "|" (str dev-class) "|" (c/hex-encode lineage-id)))))
+    (manifest-stmt-hybrid-enc kind (pkg-manifest-encode m) pub-pin thr-pub dev-class lineage-id))
   (def pkg-prepare-sig-keys ((ks (list bc/TrustKey))) -> (res/Result (list opkg/PkgSigKey) str)
     (opkg/pkg-sig-prepare-list ks))
   (def pkg-pub-set-digest ((thr i64) (ks (list bc/TrustKey))) -> (res/Result str str)
@@ -411,25 +496,24 @@
   (def- key-list-bounded? ((ks (list bc/TrustKey))) -> bool
     (key-list-bounded-loop ks 0 (PKG-MAX-HYBRID-KEYS)))
   (def- all-keys-have-role? ((ks (list bc/TrustKey)) (role i64)) -> bool
-    (all-by? ks (lambda ((k bc/TrustKey)) -> bool (fx= (bc/trustkey-role k) role))))
+    (or (null ks) (and (fx= (bc/trustkey-role (car ks)) role) (all-keys-have-role? (cdr ks) role))))
   (def- tk-shares-key? ((a bc/TrustKey) (b bc/TrustKey)) -> bool
     (or (c/ct-eq (bc/trustkey-key-id a) (bc/trustkey-key-id b))
         (c/ct-eq (bc/trustkey-ed-pk a) (bc/trustkey-ed-pk b))
         (c/ct-eq (bc/trustkey-mldsa-pk a) (bc/trustkey-mldsa-pk b))))
+  (def- key-overlaps-list? ((ka bc/TrustKey) (b (list bc/TrustKey))) -> bool
+    (and (not (null b)) (or (tk-shares-key? ka (car b)) (key-overlaps-list? ka (cdr b)))))
   (def- key-sets-overlap? ((a (list bc/TrustKey)) (b (list bc/TrustKey))) -> bool
-    (any-by? a (lambda ((ka bc/TrustKey)) -> bool
-                 (any-by? b (lambda ((kb bc/TrustKey)) -> bool (tk-shares-key? ka kb))))))
+    (and (not (null a)) (or (key-overlaps-list? (car a) b) (key-sets-overlap? (cdr a) b))))
   (def- key-list-has-ed-pk? ((ks (list bc/TrustKey)) (ed-pk str)) -> bool
-    (any-by? ks (lambda ((k bc/TrustKey)) -> bool (c/ct-eq (bc/trustkey-ed-pk k) ed-pk))))
+    (and (not (null ks)) (or (c/ct-eq (bc/trustkey-ed-pk (car ks)) ed-pk) (key-list-has-ed-pk? (cdr ks) ed-pk))))
   (def- legacy-single-key-match? ((ks (list bc/TrustKey)) (thr i64) (pinned-ed str)) -> bool
     (and (fx= thr 1) (not (null ks)) (null (cdr ks)) (c/ct-eq (bc/trustkey-ed-pk (car ks)) pinned-ed)))
-  (def- str-in-list? ((target str) (xs (list str))) -> bool
-    (any-by? xs (lambda ((s str)) -> bool (equal target s))))
   (def- sig-entries-has-kid? ((es (list bc/SigEntry)) (kid str)) -> bool
-    (any-by? es (lambda ((e bc/SigEntry)) -> bool (c/ct-eq (bc/sigentry-key-id e) kid))))
+    (and (not (null es)) (or (c/ct-eq (bc/sigentry-key-id (car es)) kid) (sig-entries-has-kid? (cdr es) kid))))
   (def pkg-verify-manifest-hybrid ((reg PkgRegistry) (pub-keys (list bc/TrustKey)) (thr-pub i64)
                                    (m PkgManifest) (store-sigblock str) (pub-sigblock str)) -> i64
-    (match (verify-manifest-hybrid-full reg pub-keys thr-pub m store-sigblock pub-sigblock)
+    (match (verify-manifest-hybrid-full reg pub-keys thr-pub m "" store-sigblock pub-sigblock)
       ((res/Ok _) (PKG-OK))
       ((res/Err err-code) err-code)))
   (def pkg-rotation-cert-encode ((cert opkg/PubRotationCert)) -> (res/Result str str)
@@ -450,17 +534,20 @@
   ;; Registry init, write-once STORE trust policy, keyring queries, and revocation helpers.
   (def pkg-registry-init () -> PkgRegistry (make-PkgRegistry nil nil nil 0 0 nil))
   (def pkg-keyring-lookup ((reg PkgRegistry) (key-id str)) -> (? TrustedKey)
-    (find-by (pkgregistry-keyring reg) (lambda ((k TrustedKey)) -> bool (equal (trustedkey-key-id k) key-id))))
-  (def- keyring-find-by-pub ((ks (list TrustedKey)) (pub str)) -> (? TrustedKey)
-    (find-by ks (lambda ((k TrustedKey)) -> bool (c/ct-eq (trustedkey-ed25519-pub k) pub))))
+    (keyring-lookup-loop (pkgregistry-keyring reg) key-id))
+  (def- key-list-in-keyring-loop ((kr (list TrustedKey)) (ks (list bc/TrustKey))) -> bool
+    (and (not (null ks))
+         (or (not (null (keyring-find-by-pub kr (bc/trustkey-ed-pk (car ks)))))
+             (key-list-in-keyring-loop kr (cdr ks)))))
   (def- key-list-in-keyring? ((reg PkgRegistry) (ks (list bc/TrustKey))) -> bool
-    (let ((kr (pkgregistry-keyring reg)))
-      (any-by? ks (lambda ((k bc/TrustKey)) -> bool (not (null (keyring-find-by-pub kr (bc/trustkey-ed-pk k))))))))
+    (key-list-in-keyring-loop (pkgregistry-keyring reg) ks))
+  (def- key-list-has-revoked-loop ((kr (list TrustedKey)) (ks (list bc/TrustKey))) -> bool
+    (if (null ks) nil
+      (let ((tk (keyring-find-by-pub kr (bc/trustkey-ed-pk (car ks)))))
+        (if (and (not (null tk)) (trustedkey-revoked tk)) t
+          (key-list-has-revoked-loop kr (cdr ks))))))
   (def- key-list-has-revoked? ((reg PkgRegistry) (ks (list bc/TrustKey))) -> bool
-    (let ((kr (pkgregistry-keyring reg)))
-      (any-by? ks (lambda ((k bc/TrustKey)) -> bool
-                    (let ((tk (keyring-find-by-pub kr (bc/trustkey-ed-pk k))))
-                      (and (not (null tk)) (trustedkey-revoked tk)))))))
+    (key-list-has-revoked-loop (pkgregistry-keyring reg) ks))
   (def pkg-registry-set-trust-policy ((reg PkgRegistry) (store-keys (list bc/TrustKey))
                                       (thr-store i64) (dev-class i64) (lineage-id str)) -> PkgOpResult
     (cond
@@ -503,28 +590,36 @@
           (let ((tk (keyring-find-by-pub (pkgregistry-keyring reg) (bc/trustkey-ed-pk k))))
             (verified-signer-ids-loop reg (cdr ks) es (if (null tk) acc (cons (trustedkey-key-id tk) acc))))
           (verified-signer-ids-loop reg (cdr ks) es acc)))))
-  (def- signer-status-code ((reg PkgRegistry) (signer-id str)) -> i64
-    (let ((tk (pkg-keyring-lookup reg signer-id)))
+  (def- signer-status-code ((kr (list TrustedKey)) (signer-id str)) -> i64
+    (let ((tk (keyring-lookup-loop kr signer-id)))
       (cond ((null tk) (PKG-ERR-UNTRUSTED-SIGNER)) ((trustedkey-revoked tk) (PKG-ERR-REVOKED-SIGNER)) (t (PKG-OK)))))
-  (def- signers-status-loop ((reg PkgRegistry) (sids (list str)) (missing bool)) -> i64
+  ;; Check co-signers skipping primary (already checked) while keeping revoked > untrusted > ok precedence.
+  (def- cosigners-status-loop ((kr (list TrustedKey)) (primary str) (sids (list str)) (missing bool)) -> i64
     (if (null sids)
       (if missing (PKG-ERR-UNTRUSTED-SIGNER) (PKG-OK))
-      (let ((sc (signer-status-code reg (car sids))))
-        (cond
-          ((fx= sc (PKG-ERR-REVOKED-SIGNER)) (PKG-ERR-REVOKED-SIGNER))
-          ((fx= sc (PKG-ERR-UNTRUSTED-SIGNER)) (signers-status-loop reg (cdr sids) t))
-          (t (signers-status-loop reg (cdr sids) missing))))))
+      (let ((sid (car sids)))
+        (if (equal sid primary)
+          (cosigners-status-loop kr primary (cdr sids) missing)
+          (let ((sc (signer-status-code kr sid)))
+            (cond
+              ((fx= sc (PKG-ERR-REVOKED-SIGNER)) (PKG-ERR-REVOKED-SIGNER))
+              ((fx= sc (PKG-ERR-UNTRUSTED-SIGNER)) (cosigners-status-loop kr primary (cdr sids) t))
+              (t (cosigners-status-loop kr primary (cdr sids) missing))))))))
   (def- app-signers-status-code ((reg PkgRegistry) (app InstalledApp)) -> i64
-    (let* ((primary (installedapp-signer-key-id app))
-           (co (installedapp-payload-signer-ids app)))
-      (signers-status-loop reg (if (str-in-list? primary co) co (cons primary co)) nil)))
+    (let* ((kr (pkgregistry-keyring reg))
+           (primary (installedapp-signer-key-id app))
+           (sc0 (signer-status-code kr primary)))
+      (if (fx= sc0 (PKG-ERR-REVOKED-SIGNER))
+        (PKG-ERR-REVOKED-SIGNER)
+        (cosigners-status-loop kr primary (installedapp-payload-signer-ids app)
+                               (fx= sc0 (PKG-ERR-UNTRUSTED-SIGNER))))))
   (def- app-signers-active? ((reg PkgRegistry) (app InstalledApp)) -> bool
     (fx= (app-signers-status-code reg app) (PKG-OK)))
   (def- store-policy-has-ed-pk? ((reg PkgRegistry) (ed25519-pub str)) -> bool
     (let ((tp (pkgregistry-trust-policy reg)))
       (and (not (null tp)) (key-list-has-ed-pk? (storetrustpolicy-store-keys tp) ed25519-pub))))
   (def- keyring-remove ((ks (list TrustedKey)) (key-id str)) -> (list TrustedKey)
-    (remove-by ks (lambda ((k TrustedKey)) -> bool (equal (trustedkey-key-id k) key-id))))
+    (keyring-remove-loop ks key-id nil))
 
   ;; Add a trusted Ed25519 root public key (blocks overwrites, pubkey aliases, store-root overlap, overflow).
   (def pkg-keyring-add ((reg PkgRegistry) (key-id str) (ed25519-pub str) (label str)) -> PkgOpResult
@@ -578,10 +673,10 @@
 
   ;; Installed-app and persistent GenRecord lookup, removal, and upsert helpers.
   (def pkg-lookup-installed ((reg PkgRegistry) (app-id str)) -> (? InstalledApp)
-    (find-by (pkgregistry-installed reg) (lambda ((a InstalledApp)) -> bool (equal (installedapp-app-id a) app-id))))
+    (lookup-installed-loop (pkgregistry-installed reg) app-id))
   (def pkg-installed-count ((reg PkgRegistry)) -> i64 (length (pkgregistry-installed reg)))
   (def pkg-lookup-gen-record ((reg PkgRegistry) (app-id str)) -> (? GenRecord)
-    (find-by (pkgregistry-gen-history reg) (lambda ((g GenRecord)) -> bool (equal (genrecord-app-id g) app-id))))
+    (lookup-gen-loop (pkgregistry-gen-history reg) app-id))
   (def pkg-lookup-gen ((reg PkgRegistry) (app-id str)) -> i64
     (let ((rec (pkg-lookup-gen-record reg app-id))) (if (null rec) 0 (genrecord-last-install-gen rec))))
   (def pkg-app-reg-state ((reg PkgRegistry) (app-id str)) -> i64
@@ -589,11 +684,11 @@
           ((not (null (pkg-lookup-gen-record reg app-id))) (PKG-REG-RETIRED))
           (t (PKG-REG-NONE))))
   (def- installed-remove ((xs (list InstalledApp)) (app-id str)) -> (list InstalledApp)
-    (remove-by xs (lambda ((a InstalledApp)) -> bool (equal (installedapp-app-id a) app-id))))
+    (installed-remove-loop xs app-id nil))
   (def- put-installed ((reg PkgRegistry) (app InstalledApp)) -> (list InstalledApp)
     (cons app (installed-remove (pkgregistry-installed reg) (installedapp-app-id app))))
   (def- gen-remove ((xs (list GenRecord)) (app-id str)) -> (list GenRecord)
-    (remove-by xs (lambda ((g GenRecord)) -> bool (equal (genrecord-app-id g) app-id))))
+    (gen-remove-loop xs app-id nil))
   (def- gen-put ((xs (list GenRecord)) (app-id str) (new-gen i64) (max-ver i64)
                  (sid str) (spub str) (max-gid i64) (mdig str)
                  (rot-seq i64) (pub-pin str) (member-ids (list str))) -> (list GenRecord)
@@ -612,7 +707,9 @@
   (def- canonical-gen-signer ((reg PkgRegistry) (member-ids (list str)) (fallback-tk TrustedKey)) -> TrustedKey
     (let ((sorted (sort-str-list member-ids)))
       (if (null sorted) fallback-tk
-        (let ((tk (pkg-keyring-lookup reg (car sorted)))) (if (null tk) fallback-tk tk)))))
+        (let ((first-id (car sorted)))
+          (if (equal first-id (trustedkey-key-id fallback-tk)) fallback-tk
+            (let ((tk (pkg-keyring-lookup reg first-id))) (if (null tk) fallback-tk tk)))))))
   (def- check-hybrid-pin ((prev-rec (? GenRecord)) (new-pub-pin str)) -> i64
     (if (null prev-rec) (PKG-OK)
       (let ((prev-pin (genrecord-pub-pin prev-rec)))
@@ -621,12 +718,11 @@
           ((fx= (len new-pub-pin) 0) (PKG-ERR-BAD-SIGNATURE))
           ((not (c/ct-eq prev-pin new-pub-pin)) (PKG-ERR-SIGNER-MISMATCH))
           (t (PKG-OK))))))
-  (def- commit-fresh-or-reinstall ((reg PkgRegistry) (m PkgManifest) (tk TrustedKey)
+  (def- commit-fresh-or-reinstall ((reg PkgRegistry) (m PkgManifest) (m-enc str) (tk TrustedKey)
                                    (prev-rec (? GenRecord)) (new-pub-pin str)
                                    (payload-sids (list str)) (member-ids (list str))) -> PkgOpResult
     (let* ((aid (pkgmanifest-app-id m)) (ver (pkgmanifest-version-code m))
            (sid (pkgmanifest-signer-key-id m)) (spub (trustedkey-ed25519-pub tk))
-           (mdig (pkg-manifest-digest-hex m))
            (prev-g (if (null prev-rec) 0 (genrecord-last-install-gen prev-rec)))
            (prev-gid (if (null prev-rec) 0 (genrecord-max-used-grant-id prev-rec)))
            (prev-rot (if (null prev-rec) 0 (genrecord-rot-seq prev-rec)))
@@ -638,37 +734,40 @@
          (op-res reg (PKG-ERR-SIGNER-MISMATCH) "signer pinning mismatch on reinstall"))
         ((and (not (null prev-rec)) (fx< ver (genrecord-max-version-code prev-rec)))
          (op-res reg (PKG-ERR-ROLLBACK) "cross-uninstall anti-rollback rejected downgrade"))
-        ((and (not (null prev-rec)) (fx= ver (genrecord-max-version-code prev-rec))
-              (not (c/ct-eq mdig (genrecord-last-manifest-digest prev-rec))))
-         (op-res reg (PKG-ERR-ROLLBACK) "same-version reinstall manifest digest mismatch"))
-        ((fx>= (length (pkgregistry-installed reg)) (PKG-MAX-INSTALLED-APPS))
-         (op-res reg (PKG-ERR-REGISTRY-FULL) "installed app limit reached"))
-        ((and (null prev-rec) (fx>= (length (pkgregistry-gen-history reg)) (PKG-MAX-HISTORY)))
-         (op-res reg (PKG-ERR-REGISTRY-FULL) "rollback history capacity reached"))
-        ((or (fx< g-max 0) (fx>= g-max (PKG-MAX-EPOCH)))
-         (op-res reg (PKG-ERR-EPOCH-EXHAUSTED) "install-gen ceiling exhausted"))
         (t
-         (let* ((new-gen (fx+ g-max 1))
-                (max-v (if (and (not (null prev-rec)) (fx> (genrecord-max-version-code prev-rec) ver))
-                         (genrecord-max-version-code prev-rec) ver))
-                (gen-tk (canonical-gen-signer reg member-ids tk))
-                (app (make-InstalledApp aid ver (pkgmanifest-abi-rev m) (pkgmanifest-requested-caps m)
-                                        0 0 (pkgmanifest-storage-quota-bytes m) 0
-                                        (pkgmanifest-payload-sha256 m) sid new-gen
-                                        (vec 0 0 0 0 0) (vec 0 0 0 0 0) (sort-str-list payload-sids)))
-                (gh1 (gen-put (pkgregistry-gen-history reg) aid new-gen max-v
-                              (trustedkey-key-id gen-tk) (trustedkey-ed25519-pub gen-tk)
-                              prev-gid mdig prev-rot new-pub-pin member-ids)))
-           (op-res (upd-reg reg :installed (cons app (pkgregistry-installed reg))
-                                :gen-history gh1 :global-install-gen new-gen)
-                   (PKG-OK) "installed"))))))
-  (def- commit-upgrade ((reg PkgRegistry) (m PkgManifest) (tk TrustedKey)
+         (let ((mdig (c/sha256-hex m-enc)))
+           (cond
+             ((and (not (null prev-rec)) (fx= ver (genrecord-max-version-code prev-rec))
+                   (not (c/ct-eq mdig (genrecord-last-manifest-digest prev-rec))))
+              (op-res reg (PKG-ERR-ROLLBACK) "same-version reinstall manifest digest mismatch"))
+             ((fx>= (length (pkgregistry-installed reg)) (PKG-MAX-INSTALLED-APPS))
+              (op-res reg (PKG-ERR-REGISTRY-FULL) "installed app limit reached"))
+             ((and (null prev-rec) (fx>= (length (pkgregistry-gen-history reg)) (PKG-MAX-HISTORY)))
+              (op-res reg (PKG-ERR-REGISTRY-FULL) "rollback history capacity reached"))
+             ((or (fx< g-max 0) (fx>= g-max (PKG-MAX-EPOCH)))
+              (op-res reg (PKG-ERR-EPOCH-EXHAUSTED) "install-gen ceiling exhausted"))
+             (t
+              (let* ((new-gen (fx+ g-max 1))
+                     (max-v (if (and (not (null prev-rec)) (fx> (genrecord-max-version-code prev-rec) ver))
+                              (genrecord-max-version-code prev-rec) ver))
+                     (gen-tk (canonical-gen-signer reg member-ids tk))
+                     (app (make-InstalledApp aid ver (pkgmanifest-abi-rev m) (pkgmanifest-requested-caps m)
+                                             0 0 (pkgmanifest-storage-quota-bytes m) 0
+                                             (pkgmanifest-payload-sha256 m) sid new-gen
+                                             (vec 0 0 0 0 0) (vec 0 0 0 0 0) (sort-str-list payload-sids)))
+                     (gh1 (gen-put (pkgregistry-gen-history reg) aid new-gen max-v
+                                   (trustedkey-key-id gen-tk) (trustedkey-ed25519-pub gen-tk)
+                                   prev-gid mdig prev-rot new-pub-pin member-ids)))
+                (op-res (upd-reg reg :installed (cons app (pkgregistry-installed reg))
+                                     :gen-history gh1 :global-install-gen new-gen)
+                        (PKG-OK) "installed")))))))))
+  (def- commit-upgrade ((reg PkgRegistry) (m PkgManifest) (m-enc str) (tk TrustedKey)
                         (existing InstalledApp) (prev-rec (? GenRecord))
                         (new-pub-pin str) (payload-sids (list str)) (member-ids (list str))) -> PkgOpResult
     (let ((aid (pkgmanifest-app-id m)) (ver (pkgmanifest-version-code m))
           (req-caps (pkgmanifest-requested-caps m)) (quota (pkgmanifest-storage-quota-bytes m))
           (sid (pkgmanifest-signer-key-id m)) (spub (trustedkey-ed25519-pub tk))
-          (mdig (pkg-manifest-digest-hex m)) (old-used (installedapp-quota-used-bytes existing))
+          (old-used (installedapp-quota-used-bytes existing))
           (prev-gid (if (null prev-rec) 0 (genrecord-max-used-grant-id prev-rec)))
           (prev-rot (if (null prev-rec) 0 (genrecord-rot-seq prev-rec)))
           (pin-code (check-hybrid-pin prev-rec new-pub-pin)))
@@ -685,11 +784,12 @@
          (let* ((kept-caps (fxand (installedapp-granted-caps existing) req-caps))
                 (cur-gen (installedapp-install-gen existing))
                 (gen-tk (canonical-gen-signer reg member-ids tk))
+                (mdig (c/sha256-hex m-enc))
                 (app (make-InstalledApp aid ver (pkgmanifest-abi-rev m) req-caps kept-caps
                                         (installedapp-consent-epoch existing) quota old-used
                                         (pkgmanifest-payload-sha256 m) sid cur-gen
-                                        (mask-cap-epochs (installedapp-cap-epochs existing) kept-caps 0)
-                                        (mask-cap-epochs (installedapp-cap-grant-ids existing) kept-caps 0)
+                                        (mask-cap-epochs (installedapp-cap-epochs existing) kept-caps)
+                                        (mask-cap-epochs (installedapp-cap-grant-ids existing) kept-caps)
                                         (sort-str-list payload-sids)))
                 (gh1 (gen-put (pkgregistry-gen-history reg) aid cur-gen ver
                               (trustedkey-key-id gen-tk) (trustedkey-ed25519-pub gen-tk)
@@ -710,7 +810,7 @@
              (cond
                ((null tk) (op-res reg (PKG-ERR-UNTRUSTED-SIGNER) "untrusted signer key-id"))
                ((trustedkey-revoked tk) (op-res reg (PKG-ERR-REVOKED-SIGNER) "signer key-id is revoked"))
-               ((not (pkg-verify-ed25519 tk (pkg-manifest-signing-bytes m) signature))
+               ((not (pkg-verify-ed25519 tk (c/sha256 (cat "AM-PKG-SIG-V1|" manifest-text)) signature))
                 (op-res reg (PKG-ERR-BAD-SIGNATURE) "manifest signature verification failed"))
                ((not (payload-hash-ok? payload (pkgmanifest-payload-sha256 m)))
                 (op-res reg (PKG-ERR-PAYLOAD-HASH-MISMATCH) "payload SHA-256 digest mismatch"))
@@ -719,12 +819,12 @@
                       (prev-rec (pkg-lookup-gen-record reg (pkgmanifest-app-id m)))
                       (sids (list (pkgmanifest-signer-key-id m))))
                   (if (null existing)
-                    (commit-fresh-or-reinstall reg m tk prev-rec "" sids sids)
-                    (commit-upgrade reg m tk existing prev-rec "" sids sids)))))))))))
+                    (commit-fresh-or-reinstall reg m manifest-text tk prev-rec "" sids sids)
+                    (commit-upgrade reg m manifest-text tk existing prev-rec "" sids sids)))))))))))
 
   ;; Shared strict dual-role hybrid verifier used by both pkg-verify-manifest-hybrid and pkg-install-hybrid.
   (def- verify-manifest-hybrid-full ((reg PkgRegistry) (pub-keys (list bc/TrustKey))
-                                     (thr-pub i64) (m PkgManifest) (store-sigblock str)
+                                     (thr-pub i64) (m PkgManifest) (m-enc-opt str) (store-sigblock str)
                                      (pub-sigblock str)) -> (res/Result (tuple str (list str) (list str) TrustedKey) i64)
     (let ((tp (pkgregistry-trust-policy reg)) (vc (pkg-manifest-validate m)))
       (cond
@@ -762,11 +862,12 @@
                      (if (or (res/err-p sk-r) (res/err-p pk-r) (res/err-p pin-r))
                        (res/Err (PKG-ERR-BAD-SIGNATURE))
                        (let* ((pub-pin (res/ok-val pin-r))
+                              (m-enc (if (fx> (len m-enc-opt) 0) m-enc-opt (pkg-manifest-encode m)))
                               (sv (pkg-verify-stmt-sigs (res/ok-val sk-r) (PKG-ROLE-STORE)
-                                    (pkg-manifest-stmt-hybrid (PKG-KIND-APP-STORE) m pub-pin thr-pub dev-class lineage-id)
+                                    (manifest-stmt-hybrid-enc (PKG-KIND-APP-STORE) m-enc pub-pin thr-pub dev-class lineage-id)
                                     store-sigblock thr-store))
                               (pv (pkg-verify-stmt-sigs (res/ok-val pk-r) (PKG-ROLE-PUBLISHER)
-                                    (pkg-manifest-stmt-hybrid (PKG-KIND-APP-PUB) m pub-pin thr-pub dev-class lineage-id)
+                                    (manifest-stmt-hybrid-enc (PKG-KIND-APP-PUB) m-enc pub-pin thr-pub dev-class lineage-id)
                                     pub-sigblock thr-pub))
                               (es-r (bc/bpk-sigblock-decode pub-sigblock)))
                          (if (or (res/err-p sv) (res/err-p pv) (res/err-p es-r))
@@ -786,7 +887,7 @@
       (match (pkg-manifest-parse manifest-text)
         ((res/Err err-code) (op-res reg err-code "manifest parse/validation failed"))
         ((res/Ok m)
-         (match (verify-manifest-hybrid-full reg pub-keys thr-pub m store-sigblock pub-sigblock)
+         (match (verify-manifest-hybrid-full reg pub-keys thr-pub m manifest-text store-sigblock pub-sigblock)
            ((res/Err err-code) (op-res reg err-code "hybrid manifest verification failed"))
            ((res/Ok v)
             (let* ((aid (pkgmanifest-app-id m)) (prev-rec (pkg-lookup-gen-record reg aid))
@@ -800,8 +901,8 @@
                 (t
                  (let ((existing (pkg-lookup-installed reg aid)))
                    (if (null existing)
-                     (commit-fresh-or-reinstall reg m tk prev-rec new-pin payload-sids member-ids)
-                     (commit-upgrade reg m tk existing prev-rec new-pin payload-sids member-ids))))))))))))
+                     (commit-fresh-or-reinstall reg m manifest-text tk prev-rec new-pin payload-sids member-ids)
+                     (commit-upgrade reg m manifest-text tk existing prev-rec new-pin payload-sids member-ids))))))))))))
 
   ;; Rotate app-id's future update authority using a tri-signed AOSPR1 certificate against StoreTrustPolicy.
   (def pkg-rotate-publisher-key ((reg PkgRegistry) (app-id str)
@@ -904,73 +1005,79 @@
                                :gen-history gh1 :global-install-gen bumped-gen :consent-epoch ep1)
                   (PKG-OK) "uninstalled and sandbox cleaned")))))
 
-  ;; Exact active PkgAuthGrant matching and authority verification helpers.
-  (def- grant-matches? ((g PkgAuthGrant) (app-id str) (cap-kind i64)
-                         (gid i64) (fep i64) (sep i64)) -> bool
-    (and (pkgauthgrant-active g)
-         (fx= (pkgauthgrant-grant-id g) gid)
-         (equal (pkgauthgrant-app-id g) app-id)
-         (fx= (pkgauthgrant-cap-kind g) cap-kind)
-         (fx= (pkgauthgrant-focus-epoch g) fep)
-         (fx= (pkgauthgrant-session-epoch g) sep)))
+  ;; Direct zero-closure PkgAuthGrant matching and authority verification helpers.
+  (def- find-grant-loop ((gs (list PkgAuthGrant)) (app-id str) (cap-kind i64)
+                         (gid i64) (fep i64) (sep i64)) -> (? PkgAuthGrant)
+    (if (null gs) nil
+      (let ((g (car gs)))
+        (if (and (fx= (pkgauthgrant-grant-id g) gid)
+                 (pkgauthgrant-active g)
+                 (fx= (pkgauthgrant-cap-kind g) cap-kind)
+                 (fx= (pkgauthgrant-focus-epoch g) fep)
+                 (fx= (pkgauthgrant-session-epoch g) sep)
+                 (equal (pkgauthgrant-app-id g) app-id))
+          g
+          (find-grant-loop (cdr gs) app-id cap-kind gid fep sep)))))
   (def- find-exact-live-auth-grant ((ast PkgAuthPolicy) (app-id str) (cap-kind i64)
                                     (grant-id i64) (min-gid i64)) -> (? PkgAuthGrant)
     (if (or (pkgauthpolicy-locked ast) (pkgauthpolicy-revocation-pending ast)
             (fx<= grant-id 0) (fx<= grant-id min-gid))
       nil
-      (let ((fep (pkgauthpolicy-focus-epoch ast)) (sep (pkgauthpolicy-session-epoch ast)))
-        (find-by (pkgauthpolicy-grants ast)
-          (lambda ((g PkgAuthGrant)) -> bool (grant-matches? g app-id cap-kind grant-id fep sep))))))
+      (find-grant-loop (pkgauthpolicy-grants ast) app-id cap-kind grant-id
+                       (pkgauthpolicy-focus-epoch ast) (pkgauthpolicy-session-epoch ast))))
   (def- auth-has-exact-grant? ((ast PkgAuthPolicy) (app-id str) (cap-kind i64)
                                (gid i64) (fep i64) (sep i64)) -> bool
     (and (not (pkgauthpolicy-locked ast)) (not (pkgauthpolicy-revocation-pending ast))
          (fx> gid 0) (fx= fep (pkgauthpolicy-focus-epoch ast)) (fx= sep (pkgauthpolicy-session-epoch ast))
-         (any-by? (pkgauthpolicy-grants ast)
-           (lambda ((g PkgAuthGrant)) -> bool (grant-matches? g app-id cap-kind gid fep sep)))))
+         (not (null (find-grant-loop (pkgauthpolicy-grants ast) app-id cap-kind gid fep sep)))))
 
   ;; Grant one declared capability bit bound to exact live PkgAuthGrant and advancing consent-epoch.
   (def pkg-grant-cap ((reg PkgRegistry) (ast PkgAuthPolicy) (app-id str)
                       (cap-bit i64) (grant-id i64) (consent-epoch i64)) -> PkgOpResult
-    (let* ((existing (pkg-lookup-installed reg app-id))
-           (prev-rec (pkg-lookup-gen-record reg app-id))
-           (min-gid (if (null prev-rec) 0 (genrecord-max-used-grant-id prev-rec)))
-           (auth-kind (pkg-cap-bit->auth-kind cap-bit))
-           (live-g (if (fx= auth-kind 0) nil (find-exact-live-auth-grant ast app-id auth-kind grant-id min-gid))))
+    (let ((idx (cap-bit-index cap-bit)))
       (cond
-        ((not (pkg-single-cap-bit? cap-bit))
-         (op-res reg (PKG-ERR-INVALID-CAPS) "cap-bit must be one valid capability bit"))
+        ((fx< idx 0) (op-res reg (PKG-ERR-INVALID-CAPS) "cap-bit must be one valid capability bit"))
         ((or (fx<= consent-epoch 0) (fx> consent-epoch (PKG-MAX-EPOCH))
              (fx<= consent-epoch (pkgregistry-consent-epoch reg)))
          (op-res reg (PKG-ERR-INVALID-CONSENT) "consent-epoch out of bounds or not advancing"))
-        ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
-        ((not (fx= (app-signers-status-code reg existing) (PKG-OK)))
-         (op-res reg (app-signers-status-code reg existing) "app signer key is missing or revoked"))
-        ((fx= (fxand (installedapp-requested-caps existing) cap-bit) 0)
-         (op-res reg (PKG-ERR-CAP-NOT-DECLARED) "capability not declared in manifest"))
-        ((null live-g)
-         (op-res reg (PKG-ERR-AUTHORITY-DENIED)
-                 "P4 authority locked, pending revocation, or lacks exact fresh grant-id"))
         (t
-         (let* ((idx (cap-bit-index cap-bit))
-                (gid (pkgauthgrant-grant-id live-g))
-                (app1 (upd-app existing
-                        :granted-caps (fxor (installedapp-granted-caps existing) cap-bit)
-                        :consent-epoch consent-epoch
-                        :cap-epochs (vec-set (installedapp-cap-epochs existing) idx consent-epoch)
-                        :cap-grant-ids (vec-set (installedapp-cap-grant-ids existing) idx gid)))
-                (gh1 (if (null prev-rec)
-                       (let ((tk (pkg-keyring-lookup reg (installedapp-signer-key-id existing))))
-                         (gen-put (pkgregistry-gen-history reg) app-id (installedapp-install-gen existing)
-                                  (installedapp-version-code existing) (installedapp-signer-key-id existing)
-                                  (if (null tk) "" (trustedkey-ed25519-pub tk)) gid "" 0 ""
-                                  (installedapp-payload-signer-ids existing)))
-                       (cons (genrecord-with-max-used-grant-id prev-rec gid)
-                             (gen-remove (pkgregistry-gen-history reg) app-id))))
-                (r1 (upd-reg reg :installed (put-installed reg app1)
-                                 :gen-history gh1 :consent-epoch consent-epoch))
-                (hdl (make-CapHandle app-id cap-bit (installedapp-install-gen existing) consent-epoch
-                                     gid (pkgauthgrant-focus-epoch live-g) (pkgauthgrant-session-epoch live-g))))
-           (make-PkgOpResult r1 (PKG-OK) "capability granted" hdl))))))
+         (let ((existing (pkg-lookup-installed reg app-id)))
+           (if (null existing)
+             (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed")
+             (let ((sc (app-signers-status-code reg existing)))
+               (cond
+                 ((not (fx= sc (PKG-OK))) (op-res reg sc "app signer key is missing or revoked"))
+                 ((fx= (fxand (installedapp-requested-caps existing) cap-bit) 0)
+                  (op-res reg (PKG-ERR-CAP-NOT-DECLARED) "capability not declared in manifest"))
+                 (t
+                  (let* ((prev-rec (pkg-lookup-gen-record reg app-id))
+                         (min-gid (if (null prev-rec) 0 (genrecord-max-used-grant-id prev-rec)))
+                         (live-g (find-exact-live-auth-grant ast app-id (fx+ idx 1) grant-id min-gid)))
+                    (if (null live-g)
+                      (op-res reg (PKG-ERR-AUTHORITY-DENIED)
+                              "P4 authority locked, pending revocation, or lacks exact fresh grant-id")
+                      (let* ((gid (pkgauthgrant-grant-id live-g))
+                             (app1 (upd-app existing
+                                     :granted-caps (fxor (installedapp-granted-caps existing) cap-bit)
+                                     :consent-epoch consent-epoch
+                                     :cap-epochs (vec5-set (installedapp-cap-epochs existing) idx consent-epoch)
+                                     :cap-grant-ids (vec5-set (installedapp-cap-grant-ids existing) idx gid)))
+                             (gh1 (if (null prev-rec)
+                                    (let ((tk (pkg-keyring-lookup reg (installedapp-signer-key-id existing))))
+                                      (gen-put (pkgregistry-gen-history reg) app-id
+                                               (installedapp-install-gen existing)
+                                               (installedapp-version-code existing)
+                                               (installedapp-signer-key-id existing)
+                                               (if (null tk) "" (trustedkey-ed25519-pub tk)) gid "" 0 ""
+                                               (installedapp-payload-signer-ids existing)))
+                                    (cons (genrecord-with-max-used-grant-id prev-rec gid)
+                                          (gen-remove (pkgregistry-gen-history reg) app-id))))
+                             (r1 (upd-reg reg :installed (put-installed reg app1)
+                                              :gen-history gh1 :consent-epoch consent-epoch))
+                             (hdl (make-CapHandle app-id cap-bit (installedapp-install-gen existing)
+                                                  consent-epoch gid (pkgauthgrant-focus-epoch live-g)
+                                                  (pkgauthgrant-session-epoch live-g))))
+                        (make-PkgOpResult r1 (PKG-OK) "capability granted" hdl)))))))))))))
 
   ;; Sync an exact live PkgAuthPolicy CAP-* grant-id into the sandbox registry.
   (def pkg-sync-grant-from-authority ((reg PkgRegistry) (ast PkgAuthPolicy) (app-id str)
@@ -982,96 +1089,133 @@
 
   ;; Revoke one or more capability bits, immediately invalidating handles while keeping max-used-grant-id.
   (def pkg-revoke-cap ((reg PkgRegistry) (app-id str) (cap-mask i64)) -> PkgOpResult
-    (let ((existing (pkg-lookup-installed reg app-id)))
-      (cond
-        ((or (fx<= cap-mask 0) (not (fx= (fxand cap-mask (PKG-CAP-ALL-VALID)) cap-mask)))
-         (op-res reg (PKG-ERR-INVALID-CAPS) "invalid capability bitmask"))
-        ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
-        (t
-         (let* ((new-granted (fxand (installedapp-granted-caps existing) (fxxor (PKG-CAP-ALL-VALID) cap-mask)))
-                (ep1 (inc-sat-epoch (pkgregistry-consent-epoch reg)))
-                (app1 (upd-app existing
-                        :granted-caps new-granted :consent-epoch ep1
-                        :cap-epochs (mask-cap-epochs (installedapp-cap-epochs existing) new-granted 0)
-                        :cap-grant-ids (mask-cap-epochs (installedapp-cap-grant-ids existing) new-granted 0))))
-           (op-res (upd-reg reg :installed (put-installed reg app1) :consent-epoch ep1)
-                   (PKG-OK) "capability revoked"))))))
+    (cond
+      ((or (fx<= cap-mask 0) (not (fx= (fxand cap-mask (PKG-CAP-ALL-VALID)) cap-mask)))
+       (op-res reg (PKG-ERR-INVALID-CAPS) "invalid capability bitmask"))
+      (t
+       (let ((existing (pkg-lookup-installed reg app-id)))
+         (if (null existing)
+           (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed")
+           (let* ((new-granted (fxand (installedapp-granted-caps existing) (fxxor (PKG-CAP-ALL-VALID) cap-mask)))
+                  (ep1 (inc-sat-epoch (pkgregistry-consent-epoch reg)))
+                  (app1 (upd-app existing
+                          :granted-caps new-granted :consent-epoch ep1
+                          :cap-epochs (mask-cap-epochs (installedapp-cap-epochs existing) new-granted)
+                          :cap-grant-ids (mask-cap-epochs (installedapp-cap-grant-ids existing) new-granted))))
+             (op-res (upd-reg reg :installed (put-installed reg app1) :consent-epoch ep1)
+                     (PKG-OK) "capability revoked")))))))
 
   ;; Capability queries and CapHandle enforcement against registry, signers, caller, and authority.
   (def pkg-has-cap? ((reg PkgRegistry) (app-id str) (cap-bit i64)) -> bool
-    (let ((app (pkg-lookup-installed reg app-id)))
-      (and (not (null app)) (app-signers-active? reg app) (pkg-single-cap-bit? cap-bit)
-           (not (fx= (fxand (installedapp-requested-caps app) cap-bit) 0))
-           (not (fx= (fxand (installedapp-granted-caps app) cap-bit) 0)))))
+    (and (pkg-single-cap-bit? cap-bit)
+         (let ((app (pkg-lookup-installed reg app-id)))
+           (and (not (null app))
+                (not (fx= (fxand (installedapp-requested-caps app) cap-bit) 0))
+                (not (fx= (fxand (installedapp-granted-caps app) cap-bit) 0))
+                (app-signers-active? reg app)))))
   (def pkg-has-authorized-cap? ((reg PkgRegistry) (ast PkgAuthPolicy) (app-id str) (cap-bit i64)) -> bool
-    (let ((app (pkg-lookup-installed reg app-id)) (idx (cap-bit-index cap-bit)))
-      (and (not (null app)) (fx>= idx 0) (pkg-has-cap? reg app-id cap-bit)
-           (auth-has-exact-grant? ast app-id (pkg-cap-bit->auth-kind cap-bit)
-                                  (at (installedapp-cap-grant-ids app) idx)
-                                  (pkgauthpolicy-focus-epoch ast) (pkgauthpolicy-session-epoch ast)))))
+    (let ((idx (cap-bit-index cap-bit)))
+      (and (fx>= idx 0) (not (pkgauthpolicy-locked ast)) (not (pkgauthpolicy-revocation-pending ast))
+           (let ((app (pkg-lookup-installed reg app-id)))
+             (and (not (null app))
+                  (not (fx= (fxand (installedapp-requested-caps app) cap-bit) 0))
+                  (not (fx= (fxand (installedapp-granted-caps app) cap-bit) 0))
+                  (let ((gid (at (installedapp-cap-grant-ids app) idx)))
+                    (and (fx> gid 0)
+                         (not (null (find-grant-loop (pkgauthpolicy-grants ast) app-id (fx+ idx 1) gid
+                                                     (pkgauthpolicy-focus-epoch ast)
+                                                     (pkgauthpolicy-session-epoch ast))))
+                         (app-signers-active? reg app))))))))
   (def pkg-check-cap-handle ((reg PkgRegistry) (ast PkgAuthPolicy)
                              (caller-app-id str) (caller-install-gen i64) (h CapHandle)) -> i64
-    (let* ((app (pkg-lookup-installed reg (caphandle-app-id h)))
-           (bit (caphandle-cap-bit h)) (idx (cap-bit-index bit)))
+    (let* ((bit (caphandle-cap-bit h)) (idx (cap-bit-index bit)))
       (cond
         ((fx< idx 0) (PKG-ERR-INVALID-CAPS))
         ((or (pkgauthpolicy-locked ast) (pkgauthpolicy-revocation-pending ast)) (PKG-ERR-AUTHORITY-DENIED))
-        ((or (null app) (not (equal caller-app-id (caphandle-app-id h)))) (PKG-ERR-STALE-HANDLE))
-        ((not (fx= caller-install-gen (installedapp-install-gen app))) (PKG-ERR-GEN-MISMATCH))
-        ((not (fx= (caphandle-install-gen h) (installedapp-install-gen app))) (PKG-ERR-STALE-HANDLE))
-        ((not (fx= (app-signers-status-code reg app) (PKG-OK))) (app-signers-status-code reg app))
-        ((fx= (fxand (installedapp-requested-caps app) bit) 0) (PKG-ERR-CAP-NOT-DECLARED))
-        ((or (fx= (fxand (installedapp-granted-caps app) bit) 0)
-             (fx<= (caphandle-consent-epoch h) 0)
-             (not (fx= (caphandle-consent-epoch h) (at (installedapp-cap-epochs app) idx)))
-             (fx<= (caphandle-grant-id h) 0)
-             (not (fx= (caphandle-grant-id h) (at (installedapp-cap-grant-ids app) idx))))
-         (PKG-ERR-STALE-HANDLE))
-        ((not (auth-has-exact-grant? ast caller-app-id (pkg-cap-bit->auth-kind bit)
-                                     (caphandle-grant-id h) (caphandle-focus-epoch h)
-                                     (caphandle-session-epoch h)))
-         (PKG-ERR-AUTHORITY-DENIED))
-        (t (PKG-OK)))))
+        ((not (equal caller-app-id (caphandle-app-id h))) (PKG-ERR-STALE-HANDLE))
+        (t
+         (let ((app (pkg-lookup-installed reg caller-app-id)))
+           (cond
+             ((null app) (PKG-ERR-STALE-HANDLE))
+             ((not (fx= caller-install-gen (installedapp-install-gen app))) (PKG-ERR-GEN-MISMATCH))
+             ((not (fx= (caphandle-install-gen h) (installedapp-install-gen app))) (PKG-ERR-STALE-HANDLE))
+             (t
+              (let ((sc (app-signers-status-code reg app)))
+                (cond
+                  ((not (fx= sc (PKG-OK))) sc)
+                  ((fx= (fxand (installedapp-requested-caps app) bit) 0) (PKG-ERR-CAP-NOT-DECLARED))
+                  ((or (fx= (fxand (installedapp-granted-caps app) bit) 0)
+                       (fx<= (caphandle-consent-epoch h) 0)
+                       (not (fx= (caphandle-consent-epoch h) (at (installedapp-cap-epochs app) idx)))
+                       (fx<= (caphandle-grant-id h) 0)
+                       (not (fx= (caphandle-grant-id h) (at (installedapp-cap-grant-ids app) idx))))
+                   (PKG-ERR-STALE-HANDLE))
+                  ((not (auth-has-exact-grant? ast caller-app-id (fx+ idx 1)
+                                               (caphandle-grant-id h) (caphandle-focus-epoch h)
+                                               (caphandle-session-epoch h)))
+                   (PKG-ERR-AUTHORITY-DENIED))
+                  (t (PKG-OK)))))))))))
   (def pkg-handle-valid? ((reg PkgRegistry) (ast PkgAuthPolicy)
                           (caller-app-id str) (caller-install-gen i64) (h CapHandle)) -> bool
     (fx= (pkg-check-cap-handle reg ast caller-app-id caller-install-gen h) (PKG-OK)))
 
   ;; Generation-bound storage quota charge and release operations.
   (def pkg-charge-quota ((reg PkgRegistry) (app-id str) (install-gen i64) (delta-bytes i64)) -> PkgOpResult
-    (let ((existing (pkg-lookup-installed reg app-id)))
-      (cond
-        ((fx< delta-bytes 0) (op-res reg (PKG-ERR-INVALID-QUOTA) "negative quota charge"))
-        ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
-        ((not (fx= install-gen (installedapp-install-gen existing)))
-         (op-res reg (PKG-ERR-GEN-MISMATCH) "stale install-gen on quota charge"))
-        ((not (fx= (app-signers-status-code reg existing) (PKG-OK)))
-         (op-res reg (app-signers-status-code reg existing) "app signer key is missing or revoked"))
-        ((fx> delta-bytes (fx- (installedapp-storage-quota-bytes existing) (installedapp-quota-used-bytes existing)))
-         (op-res reg (PKG-ERR-QUOTA-EXCEEDED) "sandbox storage quota exceeded"))
-        (t
-         (let ((app1 (installedapp-with-quota-used-bytes existing
-                       (fx+ (installedapp-quota-used-bytes existing) delta-bytes))))
-           (op-res (pkgregistry-with-installed reg (put-installed reg app1)) (PKG-OK) "quota charged"))))))
+    (if (fx< delta-bytes 0)
+      (op-res reg (PKG-ERR-INVALID-QUOTA) "negative quota charge")
+      (let ((existing (pkg-lookup-installed reg app-id)))
+        (cond
+          ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
+          ((not (fx= install-gen (installedapp-install-gen existing)))
+           (op-res reg (PKG-ERR-GEN-MISMATCH) "stale install-gen on quota charge"))
+          (t
+           (let ((sc (app-signers-status-code reg existing)))
+             (cond
+               ((not (fx= sc (PKG-OK))) (op-res reg sc "app signer key is missing or revoked"))
+               ((fx> delta-bytes (fx- (installedapp-storage-quota-bytes existing) (installedapp-quota-used-bytes existing)))
+                (op-res reg (PKG-ERR-QUOTA-EXCEEDED) "sandbox storage quota exceeded"))
+               (t
+                (let ((app1 (installedapp-with-quota-used-bytes existing
+                              (fx+ (installedapp-quota-used-bytes existing) delta-bytes))))
+                  (op-res (pkgregistry-with-installed reg (put-installed reg app1)) (PKG-OK) "quota charged"))))))))))
   (def pkg-release-quota ((reg PkgRegistry) (app-id str) (install-gen i64) (delta-bytes i64)) -> PkgOpResult
-    (let ((existing (pkg-lookup-installed reg app-id)))
-      (cond
-        ((fx< delta-bytes 0) (op-res reg (PKG-ERR-INVALID-QUOTA) "negative quota release"))
-        ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
-        ((not (fx= install-gen (installedapp-install-gen existing)))
-         (op-res reg (PKG-ERR-GEN-MISMATCH) "stale install-gen on quota release"))
-        (t
-         (let* ((cur (installedapp-quota-used-bytes existing))
-                (app1 (installedapp-with-quota-used-bytes existing (if (fx>= delta-bytes cur) 0 (fx- cur delta-bytes)))))
-           (op-res (pkgregistry-with-installed reg (put-installed reg app1)) (PKG-OK) "quota released"))))))
+    (if (fx< delta-bytes 0)
+      (op-res reg (PKG-ERR-INVALID-QUOTA) "negative quota release")
+      (let ((existing (pkg-lookup-installed reg app-id)))
+        (cond
+          ((null existing) (op-res reg (PKG-ERR-NOT-INSTALLED) "app-id is not installed"))
+          ((not (fx= install-gen (installedapp-install-gen existing)))
+           (op-res reg (PKG-ERR-GEN-MISMATCH) "stale install-gen on quota release"))
+          (t
+           (let* ((cur (installedapp-quota-used-bytes existing))
+                  (app1 (installedapp-with-quota-used-bytes existing (if (fx>= delta-bytes cur) 0 (fx- cur delta-bytes)))))
+             (op-res (pkgregistry-with-installed reg (put-installed reg app1)) (PKG-OK) "quota released")))))))
 
-  ;; Tail-recursive bottom-up O(n log n) string merge sort using os.boot_codec byte order.
+  ;; Tail-recursive bottom-up O(n log n) string merge sort using fast 8-byte-skip ASCII byte order.
+  (def- str-lt-tail ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i nb) nil) ((fx>= i na) t)
+          (t (let ((ca (byte a i)) (cb (byte b i)))
+               (cond ((fx< ca cb) t) ((fx> ca cb) nil) (t (str-lt-tail a b (fx+ i 1) na nb)))))))
+  (def- str-lt-words ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> bool
+    (if (and (fx<= (fx+ i 8) m) (u64= (bytes-u64-at a i) (bytes-u64-at b i)))
+      (str-lt-words a b (fx+ i 8) m na nb)
+      (str-lt-tail a b i na nb)))
+  (def- str-lt? ((a str) (b str)) -> bool
+    (let ((na (len a)) (nb (len b)))
+      (cond
+        ((fx= nb 0) nil)
+        ((fx= na 0) t)
+        (t (let ((c0 (byte a 0)) (d0 (byte b 0)))
+             (cond ((fx< c0 d0) t) ((fx> c0 d0) nil)
+                   (t (let ((m (if (fx< na nb) na nb)))
+                        (if (fx>= m 8) (str-lt-words a b 0 m na nb) (str-lt-tail a b 1 na nb))))))))))
   (def- rev-append-str ((rev (list str)) (tail (list str))) -> (list str)
     (if (null rev) tail (rev-append-str (cdr rev) (cons (car rev) tail))))
   (def- merge-sorted-loop ((a (list str)) (b (list str)) (rev (list str))) -> (list str)
     (cond
       ((null a) (rev-append-str rev b))
       ((null b) (rev-append-str rev a))
-      ((bc/bpk-bytes-lt-p (car b) (car a)) (merge-sorted-loop a (cdr b) (cons (car b) rev)))
+      ((str-lt? (car b) (car a)) (merge-sorted-loop a (cdr b) (cons (car b) rev)))
       (t (merge-sorted-loop (cdr a) b (cons (car a) rev)))))
   (def- wrap-singletons ((xs (list str)) (acc (list (list str)))) -> (list (list str))
     (if (null xs) (reverse acc) (wrap-singletons (cdr xs) (cons (list (car xs)) acc))))
@@ -1089,60 +1233,100 @@
   (def- push-lp-list ((xs (list str)) (sep1 i64) (sep2 i64) (sb !strbuf)) -> !strbuf
     (if (null xs) sb
       (let* ((item (car xs))
-             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! sb (str (len item))) sep1))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb (len item)) sep1))
              ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 item) sep2)))
         (push-lp-list (cdr xs) sep1 sep2 s2))))
-  (def- canon-id-list ((xs (list str))) -> str
-    (strbuf-to-str (push-lp-list (sort-str-list xs) 47 44 (strbuf-new 32))))
-  (def- vec5-csv ((v (vec i64))) -> str
-    (cat (str (at v 0)) "," (str (at v 1)) "," (str (at v 2)) "," (str (at v 3)) "," (str (at v 4))))
+  (def- push-vec5-csv! ((sb !strbuf) (v (vec i64))) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! sb (at v 0)) 44))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (at v 1)) 44))
+           ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (at v 2)) 44))
+           ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s3 (at v 3)) 44)))
+      (strbuf-push-i64! s4 (at v 4))))
+  ;; Convert 4-bit nibble 0..15 to lowercase ASCII hex byte without LUT register pressure.
+  (def- hex-nib ((d i64)) -> i64 (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
+  ;; Stream lowercase hex directly into !strbuf (2 bytes -> 1 u32 store; zero temp strings).
+  (def- push-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx>= i n) sb)
+      ((fx<= (fx+ i 2) n)
+       (let* ((b0 (byte s i)) (b1 (byte s (fx+ i 1)))
+              (w (fxor (hex-nib (fxshr b0 4))
+                       (fxor (fxshl (hex-nib (fxand b0 15)) 8)
+                             (fxor (fxshl (hex-nib (fxshr b1 4)) 16)
+                                   (fxshl (hex-nib (fxand b1 15)) 24))))))
+         (push-hex-loop s (fx+ i 2) n (strbuf-push-u32! sb w))))
+      (t (let ((b0 (byte s i)))
+           (strbuf-push-u16! sb (fxor (hex-nib (fxshr b0 4)) (fxshl (hex-nib (fxand b0 15)) 8)))))))
+  (def- push-hex! ((sb !strbuf) (s str)) -> !strbuf
+    (let ((n (len s))) (if (fx= n 0) sb (push-hex-loop s 0 n sb))))
+  (def- canon-keys-loop ((xs (list TrustedKey)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let* ((k (car xs)) (lbl (trustedkey-label k))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 128) (trustedkey-key-id k)) 58))
+             ((s2 !strbuf) (strbuf-push-byte! (push-hex! s1 (trustedkey-ed25519-pub k)) 58))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-byte! s2 (if (trustedkey-revoked k) 82 65)) 58))
+             ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s3 (len lbl)) 58)))
+        (canon-keys-loop (cdr xs) (cons (strbuf-to-str (strbuf-push-str! s4 lbl)) acc)))))
+  (def- canon-apps-loop ((xs (list InstalledApp)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let* ((a (car xs))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 256) (installedapp-app-id a)) 58))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (installedapp-version-code a)) 58))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (installedapp-abi-rev a)) 58))
+             ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s3 (installedapp-requested-caps a)) 58))
+             ((s5 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s4 (installedapp-granted-caps a)) 58))
+             ((s6 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s5 (installedapp-consent-epoch a)) 58))
+             ((s7 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s6 (installedapp-storage-quota-bytes a)) 58))
+             ((s8 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s7 (installedapp-quota-used-bytes a)) 58))
+             ((s9 !strbuf) (strbuf-push-byte! (strbuf-push-str! s8 (installedapp-payload-sha256 a)) 58))
+             ((s10 !strbuf) (strbuf-push-byte! (strbuf-push-str! s9 (installedapp-signer-key-id a)) 58))
+             ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s10 (installedapp-install-gen a)) 58))
+             ((s12 !strbuf) (strbuf-push-byte! (push-vec5-csv! s11 (installedapp-cap-epochs a)) 58))
+             ((s13 !strbuf) (strbuf-push-byte! (push-vec5-csv! s12 (installedapp-cap-grant-ids a)) 58)))
+        (canon-apps-loop (cdr xs)
+          (cons (strbuf-to-str (push-lp-list (sort-str-list (installedapp-payload-signer-ids a)) 47 44 s13)) acc)))))
+  (def- canon-gens-loop ((xs (list GenRecord)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let* ((g (car xs))
+             ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 256) (genrecord-app-id g)) 58))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (genrecord-last-install-gen g)) 58))
+             ((s3 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s2 (genrecord-max-version-code g)) 58))
+             ((s4 !strbuf) (strbuf-push-byte! (strbuf-push-str! s3 (genrecord-signer-key-id g)) 58))
+             ((s5 !strbuf) (strbuf-push-byte! (push-hex! s4 (genrecord-signer-pub g)) 58))
+             ((s6 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s5 (genrecord-max-used-grant-id g)) 58))
+             ((s7 !strbuf) (strbuf-push-byte! (strbuf-push-str! s6 (genrecord-last-manifest-digest g)) 58))
+             ((s8 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s7 (genrecord-rot-seq g)) 58))
+             ((s9 !strbuf) (strbuf-push-byte! (push-hex! s8 (genrecord-pub-pin g)) 58)))
+        (canon-gens-loop (cdr xs)
+          (cons (strbuf-to-str (push-lp-list (sort-str-list (genrecord-member-key-ids g)) 47 44 s9)) acc)))))
+  (def- canon-store-keys-loop ((xs (list bc/TrustKey)) (acc (list str))) -> (list str)
+    (if (null xs) acc
+      (let* ((k (car xs))
+             ((s1 !strbuf) (strbuf-push-byte! (push-hex! (strbuf-new 256) (bc/trustkey-key-id k)) 58))
+             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 (bc/trustkey-role k)) 58))
+             ((s3 !strbuf) (strbuf-push-byte! (push-hex! s2 (bc/trustkey-ed-pk k)) 58)))
+        (canon-store-keys-loop (cdr xs)
+          (cons (strbuf-to-str (push-hex! s3 (bc/trustkey-mldsa-pk k))) acc)))))
   (def- pkg-registry-canon ((reg PkgRegistry)) -> str
-    (let* ((ks (sort-str-list (map-to-strs (pkgregistry-keyring reg)
-                 (lambda ((k TrustedKey)) -> str
-                   (let ((lbl (trustedkey-label k)))
-                     (cat (trustedkey-key-id k) ":" (c/hex-encode (trustedkey-ed25519-pub k)) ":"
-                          (if (trustedkey-revoked k) "R" "A") ":" (str (len lbl)) ":" lbl)))
-                 nil)))
-           (is (sort-str-list (map-to-strs (pkgregistry-installed reg)
-                 (lambda ((a InstalledApp)) -> str
-                   (cat (installedapp-app-id a) ":" (str (installedapp-version-code a)) ":"
-                        (str (installedapp-abi-rev a)) ":" (str (installedapp-requested-caps a)) ":"
-                        (str (installedapp-granted-caps a)) ":" (str (installedapp-consent-epoch a)) ":"
-                        (str (installedapp-storage-quota-bytes a)) ":" (str (installedapp-quota-used-bytes a)) ":"
-                        (installedapp-payload-sha256 a) ":" (installedapp-signer-key-id a) ":"
-                        (str (installedapp-install-gen a)) ":" (vec5-csv (installedapp-cap-epochs a)) ":"
-                        (vec5-csv (installedapp-cap-grant-ids a)) ":"
-                        (canon-id-list (installedapp-payload-signer-ids a))))
-                 nil)))
-           (gs (sort-str-list (map-to-strs (pkgregistry-gen-history reg)
-                 (lambda ((g GenRecord)) -> str
-                   (cat (genrecord-app-id g) ":" (str (genrecord-last-install-gen g)) ":"
-                        (str (genrecord-max-version-code g)) ":" (genrecord-signer-key-id g) ":"
-                        (c/hex-encode (genrecord-signer-pub g)) ":" (str (genrecord-max-used-grant-id g)) ":"
-                        (genrecord-last-manifest-digest g) ":" (str (genrecord-rot-seq g)) ":"
-                        (c/hex-encode (genrecord-pub-pin g)) ":" (canon-id-list (genrecord-member-key-ids g))))
-                 nil)))
+    (let* ((ks (sort-str-list (canon-keys-loop (pkgregistry-keyring reg) nil)))
+           (is (sort-str-list (canon-apps-loop (pkgregistry-installed reg) nil)))
+           (gs (sort-str-list (canon-gens-loop (pkgregistry-gen-history reg) nil)))
            (tp (pkgregistry-trust-policy reg))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new 512)
-                           (cat "AM-PKG-REG-V5|" (str (pkgregistry-global-install-gen reg)) "|"
-                                (str (pkgregistry-consent-epoch reg)) "|K:")))
-           ((sb !strbuf) (strbuf-push-str! (push-lp-list ks 58 59 sb) "|I:"))
-           ((sb !strbuf) (strbuf-push-str! (push-lp-list is 58 59 sb) "|G:"))
-           ((sb !strbuf) (push-lp-list gs 58 59 sb))
-           ((sb !strbuf)
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 512) "AM-PKG-REG-V5|"))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s0 (pkgregistry-global-install-gen reg)) 124))
+           ((s2 !strbuf) (strbuf-push-str! (strbuf-push-i64! s1 (pkgregistry-consent-epoch reg)) "|K:"))
+           ((s3 !strbuf) (strbuf-push-str! (push-lp-list ks 58 59 s2) "|I:"))
+           ((s4 !strbuf) (strbuf-push-str! (push-lp-list is 58 59 s3) "|G:"))
+           ((s5 !strbuf) (push-lp-list gs 58 59 s4))
+           ((s6 !strbuf)
             (if (null tp)
-              (strbuf-push-str! sb "|P:NONE")
-              (let ((sks (sort-str-list (map-to-strs (storetrustpolicy-store-keys tp)
-                           (lambda ((k bc/TrustKey)) -> str
-                             (cat (c/hex-encode (bc/trustkey-key-id k)) ":" (str (bc/trustkey-role k)) ":"
-                                  (c/hex-encode (bc/trustkey-ed-pk k)) ":"
-                                  (c/hex-encode (bc/trustkey-mldsa-pk k))))
-                           nil))))
-                (push-lp-list sks 58 59
-                  (strbuf-push-str! sb
-                    (cat "|P:" (str (storetrustpolicy-store-threshold tp)) ":"
-                         (str (storetrustpolicy-device-class tp)) ":"
-                         (c/hex-encode (storetrustpolicy-lineage-id tp)) ":")))))))
-      (strbuf-to-str sb)))
+              (strbuf-push-str! s5 "|P:NONE")
+              (let* ((sks (sort-str-list (canon-store-keys-loop (storetrustpolicy-store-keys tp) nil)))
+                     ((p1 !strbuf) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! s5 "|P:")
+                                                       (storetrustpolicy-store-threshold tp)) 58))
+                     ((p2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! p1 (storetrustpolicy-device-class tp)) 58))
+                     ((p3 !strbuf) (strbuf-push-byte! (push-hex! p2 (storetrustpolicy-lineage-id tp)) 58)))
+                (push-lp-list sks 58 59 p3)))))
+      (strbuf-to-str s6)))
   (def pkg-registry-hash ((reg PkgRegistry)) -> str (c/sha256-hex (pkg-registry-canon reg)))
   (def pkg-registry-hash-56 ((reg PkgRegistry)) -> i64 (str-fnv1a-56 (pkg-registry-canon reg))))
