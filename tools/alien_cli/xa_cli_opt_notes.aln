@@ -2372,18 +2372,42 @@
 ;; True when any line of `out` begins with exact Apple linker banner prefix `pfx`.
 (def- xac-on-line-pfx-p ((out str) (pfx str)) -> bool
   (xac-on-line-pfx-at out pfx 0))
-;; Verify Apple host linker is genuine Apple `ld64` / `ld-prime` (requires exit 0 AND line-anchored `@(#)PROGRAM:ld` signature!).
+;; True when `s` starts with any needle in `ns` (`pfx`), or contains any of them otherwise.
+(def- xac-on-ld-any-p ((s str) (ns xac-StrList) (pfx bool)) -> bool
+  (and (pairp ns) (or (if pfx (xac-starts-with-p s (car ns)) (fx>= (string-find s (car ns) 0) 0)) (xac-on-ld-any-p s (cdr ns) pfx))))
+;; Scan one stream for exit 1 as `(clean count diagnostic-after-banner quiet)`; search tabs stay under their header.
+(def- xac-on-ld-scan ((ls xac-StrList) (b bool) (search bool) (ok bool) (n i64) (d bool) (q bool)) -> any
+  (if (null ls) (list ok n d q)
+    (let* ((raw (car ls)) (m (len raw)) (s (if (and (fx> m 0) (fx= (at raw (fx- m 1)) 13)) (sub raw 0 (fx- m 1)) raw))
+           (tab (and (fx> (len s) 0) (fx= (at s 0) 9))) (diag (equal s "ld: no object files specified"))
+           (trailer (xac-str-list-contains-p (list "clang: error: linker command failed with exit code 1" "collect2: error: ld returned 1 exit status"
+                                                   "clang: error: linker command failed with exit code 1 (use -v to see invocation)") s))
+           (tail (or (equal s "") (xac-starts-with-p s "ld: warning:") trailer)))
+      (xac-on-ld-scan (cdr ls) (or b (xac-on-ld-any-p s (list "@(#)PROGRAM:ld  PROJECT:ld64-" "@(#)PROGRAM:ld PROJECT:ld64-"
+        "@(#)PROGRAM:ld  PROJECT:dyld-" "@(#)PROGRAM:ld PROJECT:dyld-" "@(#)PROGRAM:ld  PROJECT:ld-" "@(#)PROGRAM:ld PROJECT:ld-") t))
+        (cond ((or (equal s "Library search paths:") (equal s "Framework search paths:")) t) (tab search) (t nil))
+        (and ok (or (fx= n 0) tail) (or diag (fx< (string-find s "ld:" 0) 0) (xac-starts-with-p s "ld: warning:"))
+             (or (fx< (string-find s "error:" 0) 0) trailer)
+             (or (and search tab) (not (xac-on-ld-any-p s (list "mold" "LLD" "GNU ld" "GNU gold" "ld.lld" "ld64.lld") nil))))
+        (if diag (fx+ n 1) n) (or d (and b diag)) (and q tail)))))
+;; True for ld-prime's no-input exit 1, with the diagnostic on one stream and only quiet lines on the other.
+(def- xac-on-ld-no-input-p ((so str) (se str)) -> bool
+  (let ((a (xac-on-ld-scan (xac-on-split-lf so 0 (len so) nil) nil nil t 0 nil t)) (b (xac-on-ld-scan (xac-on-split-lf se 0 (len se) nil) nil nil t 0 nil t)))
+    (and (car a) (car b) (fx= (fx+ (nth 1 a) (nth 1 b)) 1) (or (and (nth 2 a) (nth 3 b)) (and (nth 2 b) (nth 3 a))))))
+;; Verify Apple host linker through `cc` itself. Exit 0 keeps the original rule exactly, and exit 1 adds only
+;; ld-prime's narrow no-input case above; the real `-dependency_info` file still goes through the strict parser.
 (def- xac-on-verify-apple-ld ((cc str)) -> bool !exec
   (let* ((ex (sys-exec (list cc "-Xlinker" "-v") ""))
          (out (cat (cadr ex) "\n" (nth 2 ex))))
-    (and (fx= (car ex) 0)
-         (not (fx>= (string-find out "mold" 0) 0))
-         (not (fx>= (string-find out "LLD" 0) 0))
-         (not (fx>= (string-find out "GNU ld" 0) 0))
-         (or (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld64-")
-             (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:dyld-")
-             (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld-")
-             (xac-on-line-pfx-p out "@(#)PROGRAM:ld PROJECT:ld-")))))
+    (or (and (fx= (car ex) 0)
+             (not (fx>= (string-find out "mold" 0) 0))
+             (not (fx>= (string-find out "LLD" 0) 0))
+             (not (fx>= (string-find out "GNU ld" 0) 0))
+             (or (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld64-")
+                 (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:dyld-")
+                 (xac-on-line-pfx-p out "@(#)PROGRAM:ld  PROJECT:ld-")
+                 (xac-on-line-pfx-p out "@(#)PROGRAM:ld PROJECT:ld-")))
+        (and (fx= (car ex) 1) (xac-on-ld-no-input-p (cadr ex) (nth 2 ex))))))
 ;; Append comma-safe `-Xlinker` dependency-file flags onto host link argv `lcmd`, returning `(cons t (cons new-cmd dep-path))` or `(cons nil err)`.
 (def xac-on-attach-link-depfile ((opts xac-Opts) (link-tool str) (lcmd xac-StrList) (tmp-dir str)) -> (xac-Result any) !exec
   (cond

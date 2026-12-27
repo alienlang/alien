@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Apple `ld-prime` works with `--opt-notes` again ([#57](https://github.com/alienlang/alien/issues/57)):**
+  The probe validates the linker's `-Xlinker -v` banner and exit-1 no-objects message, because `ld-prime`
+  prints an Apple banner before exiting 1 with `ld: no object files specified` when it gets no inputs.
+  Exit 0 keeps its original rule exactly. At exit 1, one stream must carry a one-space or two-space
+  `ld64`, `dyld` or `ld` banner before that exact line. Other `ld:` lines may only be warnings, and only
+  empty lines, warnings and the usual exit-code-1 trailer may follow the diagnostic or appear on the
+  other stream. Foreign linker names stay refused outside search-path tab lines. Paths containing
+  foreign linker names such as `mold` or `LLD` at exit 0 remain refused as on `main`, which is
+  pre-existing behavior outside issue #57.
 - **RecSys E2E step from a prepared command list:** An Alien-S leaf now lists the driver commands of a step once, and C only
   submits them for every device: 0.63x to 0.88x of the CPU time to submit the commands, 0.77x to 0.98x for a whole FP8 step,
   on a driver that does nothing. Checkpoint
