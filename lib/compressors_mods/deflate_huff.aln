@@ -699,18 +699,19 @@
   ;; Reads pending trailing bit value (0..255) from the trailer of an encoder !u8-vec.
   (def u8-next-bb ((out &u8-vec)) -> i64 (u8-vec-u32-at out (fx- (u8-vec-len out) 12)))
 
-  ;; Copies v[off..off+rem) in <= 64 MiB chunks into sb and returns the combined string.
-  (def- tvec->str-chunks ((v u8-vec) (off i64) (rem i64) (sb !strbuf)) -> str
-    (if (fx<= rem 0)
-      (strbuf-to-str sb)
-      (let ((k (imin rem 67108864)))
-        (tvec->str-chunks v (fx+ off k) (fx- rem k) (strbuf-push-str! sb (bytes-from-tvec v off k))))))
+  ;; Copies v[off..off+rem) in <= 64 MiB chunks without taking ownership of v. Each temporary can freeze in place.
+  (def- tvec->str-chunks ((v &u8-vec) (off i64) (rem i64) (sb !strbuf)) -> !strbuf
+    (let* ((k (imin rem 67108864))
+           ((buf !u8-vec) (u8-vec-copy (u8-vec-make (fx+ k 1) 0) 0 v off k))
+           ((next !strbuf) (strbuf-push-str! sb (bytes-from-tvec buf 0 k))))
+      (if (fx= rem k) next
+        (tvec->str-chunks v (fx+ off k) (fx- rem k) next))))
 
-  ;; Freezes affine !u8-vec v[0..n) to str via zero-copy FBIP <= 64 MiB, or chunked strbuf copy > 64 MiB.
+  ;; Freezes the owned prefix in place when possible. The large-copy branch must only borrow v.
   (def tvec->str ((v !u8-vec) (n i64)) -> str
     (if (fx<= n 67108864)
       (if (fx<= n 0) "" (bytes-from-tvec v 0 n))
-      (tvec->str-chunks v 0 n (strbuf-new n))))
+      (strbuf-to-str (tvec->str-chunks v 0 n (strbuf-new n)))))
 
   ;; Emits stored blocks over s[a..b) directly into pre-sized affine !u8-vec out.
   (def- emit-stored-go! ((s str) (a i64) (b i64) (out !u8-vec) (opos i64) (bb i64) (bc i64) (fin bool) (emp u8-vec)) -> !u8-vec
@@ -957,25 +958,22 @@
       (emit-dyn-items-hdr! w 0 o1 (fx+ opos (fxshr c1 3))
                            (if (fx>= c1 64) 0 (u64-fx (u64-shr b1 (fxand c1 56)) 255)) (fxand c1 7))))
 
-  ;; Emits the planned block header after sizing out for need bytes. Callers that already know the whole
-  ;; block's worst case pass it here, so a tight buffer grows at most once and only by what they asked for.
-  (def- emit-hdr-need! ((s str) (w &i32-vec) (out !u8-vec) (opos i64) (bb i64) (bc i64) (need i64)) -> !u8-vec
-    (let* ((mf (i32-vec-ref w 5)) (mode (fxand mf 3)) (fin (not (fx= (fxand mf 16) 0))) (dyn (fx= mode 2)))
-      (if (fx= mode 0)
-        (emit-stored-u8! s (i32-vec-ref w 11) (i32-vec-ref w 12) out opos bb bc fin)
-        (let* ((hdr (fxor (fxxor (if fin 1 0) (fxshl mode 1))
-                          (if dyn
-                            (dyn-hdr-bits w)
-                            0)))
-               (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc (if dyn 17 3))) (nb (fxshr c1 3))
-               ((o0 !u8-vec) (ensure-u8! out opos need))
-               ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1))
-               (op1 (fx+ opos nb)) (bb1 (fxshr b1 (fxshl nb 3))) (bc1 (fxand c1 7)))
-          (if dyn (emit-dyn-cll-hdr! w o1 op1 bb1 bc1) (u8-put-hdr! o1 op1 bb1 bc1))))))
+  ;; Reserves need bytes and writes a fixed or dynamic header. Stored blocks are dispatched by the caller.
+  (def- emit-huff-hdr! ((w &i32-vec) (out !u8-vec) (opos i64) (bb i64) (bc i64) (need i64) (mf i64)) -> !u8-vec
+    (let* ((mode (fxand mf 3)) (dyn (fx= mode 2))
+           (hdr (fxor (fxor (fxand (fxshr mf 4) 1) (fxshl mode 1)) (if dyn (dyn-hdr-bits w) 0)))
+           (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc (if dyn 17 3))) (nb (fxshr c1 3))
+           ((o0 !u8-vec) (ensure-u8! out opos need))
+           ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1))
+           (op1 (fx+ opos nb)) (bb1 (fxshr b1 (fxshl nb 3))) (bc1 (fxand c1 7)))
+      (if dyn (emit-dyn-cll-hdr! w o1 op1 bb1 bc1) (u8-put-hdr! o1 op1 bb1 bc1))))
 
   ;; Emits only the planned block header (or entire stored block if mode==0) into pre-sized out; trailer holds (opos, bb, bc).
   (def emit-hdr-u8! ((s str) (w &i32-vec) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (emit-hdr-need! s w out opos bb bc (fx+ (fxshr (i32-vec-ref w 14) 3) 64)))
+    (let ((mf (i32-vec-ref w 5)))
+      (if (fx= (fxand mf 3) 0)
+        (emit-stored-u8! s (i32-vec-ref w 11) (i32-vec-ref w 12) out opos bb bc (not (fx= (fxand mf 16) 0)))
+        (emit-huff-hdr! w out opos bb bc (fx+ (fxshr (i32-vec-ref w 14) 3) 64) mf))))
 
   ;; Compact branchless serializer for unified tokens in w[4608..4608+ns) (small/tail L1 blocks; deflate_dp uses emit-utoks-split-fast!).
   (def- emit-utoks-tail! ((w &i32-vec) (k i64) (ns i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -1102,7 +1100,7 @@
                        ((not raw-all) (fx+ (fxshr (i32-vec-ref w 14) 3) 16))
                        ((fx= mode 2) (fx+ (fxshr (fx* raw-n (i32-vec-ref w 15)) 3) 256))
                        (t (fx+ (fxshr (fx* raw-n 9) 3) 64))))
-               ((o2 !u8-vec) (emit-hdr-need! s w out opos bb bc need))
+               ((o2 !u8-vec) (emit-huff-hdr! w out opos bb bc need mf))
                (op2 (u8-written o2)) (bb2 (u8-next-bb o2)) (bc2 (u8-next-bc o2))
                ((o3 !u8-vec)
                 (emit-eob-u8! w

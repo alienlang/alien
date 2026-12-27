@@ -6,6 +6,7 @@
 
   (import result :as res)
   (import deflate_enc :as denc)
+  (import deflate_huff :as huff)
 
   ;; Non-acyclic, ret-sroa-opaque Result Err builder (prevents -Os inlining and caller ret-sroa cloning).
   (def- (err-r a) ((msg str)) -> (res/Result a str)
@@ -332,12 +333,11 @@
                        (u8-vec-make (if (fx= fmode 0) 1 rb) 0)
                        (u8-vec-make plen 0) (u8-vec-make plen 0) emit-y0 y0 y1))))
 
-  ;; Filters all h scanlines into pre-sized !u8-vec out and finalizes L0 PNG or freezes filtered scanlines.
+  ;; Filters all h scanlines and finalizes L0 PNG or freezes the owned scanline prefix.
   (def- filter-all-rows ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                         (bpp i64) (fmode i64) (h i64)) -> str
-    (let* ((l0? (fx= (u8-vec-ref out 0) 137))
-           ((o1 !u8-vec) (filter-range! out bytes chunks crows rb bpp fmode (if l0? -1 0) 0 h)))
-      (if l0? (finish-png-l0! o1) (bytes-from-tvec o1 0 (fx* h (fx+ rb 1))))))
+                         (bpp i64) (fmode i64) (h i64) (y0 i64)) -> str
+    (let (((o1 !u8-vec) (filter-range! out bytes chunks crows rb bpp fmode y0 0 h)))
+      (if (fx< y0 0) (finish-png-l0! o1) (huff/tvec->str o1 (fx* h (fx+ rb 1))))))
 
   ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
   (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -432,8 +432,9 @@
                     (if (fx> total 67108864)
                       (err-r "png: encoded PNG exceeds 64 MiB string limit")
                       (res/Ok (cons -1 (filter-all-rows (init-png-l0-buf! w h depth ct raw-len zlen total)
-                                                        bytes chunks crows rb bpp fmode h))))))
-                 (t (res/Ok (cons ct (filter-all-rows (u8-vec-make (fx* h raw-row) 0) bytes chunks crows rb bpp fmode h)))))))))))
+                                                        bytes chunks crows rb bpp fmode h -1))))))
+                 ;; Include a terminator byte so the filtered scanlines can freeze in place.
+                 (t (res/Ok (cons ct (filter-all-rows (u8-vec-make (fx+ 1 (fx* h raw-row)) 0) bytes chunks crows rb bpp fmode h 0)))))))))))
 
   ;; Encodes an image buffer to PNG bytes (<= 64 MiB) with adaptive row filtering and Z_FILTERED deflate (level 0..9).
   ;; Calls zlib-compress-png-filtered directly so tree-shaking drops non-filtered deflate encoders in media FFI bundles.
