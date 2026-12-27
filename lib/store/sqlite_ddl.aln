@@ -11,6 +11,7 @@
   (import result :as res)
   (import store.sqlite_record :as r)
   (import store.sqlite_num :as n)
+  (import store.sqlite_hdr :as h)
 
   ;; One SQL token: kind (1 bare word, 2 quoted identifier, 3 string, 4 integer, 5 float, 6 blob literal,
   ;; 7 operator, 8 illegal), its decoded text and its byte span in the source.
@@ -110,22 +111,44 @@
            (quoted-esc s (fx+ k 2) q sb1)))
         (t (values (fx+ k 1) (sub s i k))))))
 
+  ;; Scans a run of digits with optional single underscores between digits.
+  (def- scan-number-digits ((s str) (i i64) (n i64) (kind i64)) -> i64
+    (let ((e (scan-swar s i n kind)))
+      (if (and (fx> e i) (fx< (fx+ e 1) n) (fx= (byte s e) 95)
+               (let ((c (byte s (fx+ e 1))))
+                 (if (fx= kind 2) (hex? c) (and (fx>= c 48) (fx<= c 57)))))
+        (scan-number-digits s (fx+ e 1) n kind)
+        e)))
+
+  ;; Copies numeric token text without the separators, leaving the source span intact.
+  (def- number-text-loop ((s str) (i i64) (sep i64) (end i64) (out !strbuf)) -> str
+    (if (fx< sep 0)
+      (strbuf-to-str (strbuf-push-slice! out s i end))
+      (number-text-loop s (fx+ sep 1) (find-byte-win s (fx+ sep 1) end 95) end
+                        (strbuf-push-slice! out s i sep))))
+
+  ;; Clean literals use a single slice. Separators are removed only from numeric tokens.
+  (def- number-text ((s str) (i i64) (e i64)) -> str
+    (let ((sep (find-byte-win s i e 95)))
+      (if (fx< sep 0) (sub s i e) (number-text-loop s i sep e (strbuf-new (fx- e i))))))
+
   ;; End of an exponent starting at b ("e" or "E", optional sign, at least one digit), else b.
-  (def- exponent-end ((s str) (b i64) (n i64)) -> i64
+  (def- exponent-end ((s str) (b i64) (n i64) (separators bool)) -> i64
     (if (not (and (fx< b n) (fx= (fxor (byte s b) 32) 101)))
       b
       (let* ((b1 (fx+ b 1))
-             (k (if (and (fx< b1 n) (let ((sg (byte s b1))) (or (fx= sg 43) (fx= sg 45)))) (fx+ b 2) b1)))
-        (if (and (fx< k n) (let ((c (byte s k))) (and (fx>= c 48) (fx<= c 57)))) (scan-swar s k n 1) b))))
+             (k (if (and (fx< b1 n) (let ((sg (byte s b1))) (or (fx= sg 43) (fx= sg 45)))) (fx+ b 2) b1))
+             (e (if separators (scan-number-digits s k n 1) (scan-swar s k n 1))))
+        (if (fx> e k) e b))))
 
   ;; End of a numeric literal at i and whether it is a float (decimal point or exponent).
   (def- number-end ((s str) (i i64) (n i64)) -> (values i64 bool)
     (if (and (fx= (byte s i) 48) (fx< (fx+ i 2) n) (fx= (fxor (byte s (fx+ i 1)) 32) 120)
              (hex? (byte s (fx+ i 2))))
-      (values (scan-swar s (fx+ i 2) n 2) nil)
-      (let* ((a (scan-swar s i n 1))
-             (b (if (and (fx< a n) (fx= (byte s a) 46)) (scan-swar s (fx+ a 1) n 1) a))
-             (c (exponent-end s b n)))
+      (values (scan-number-digits s (fx+ i 2) n 2) nil)
+      (let* ((a (scan-number-digits s i n 1))
+             (b (if (and (fx< a n) (fx= (byte s a) 46)) (scan-number-digits s (fx+ a 1) n 1) a))
+             (c (exponent-end s b n t)))
         (values c (not (fx= c a))))))
 
   ;; Operator string at i: zero-alloc static literals for hot DDL punctuation, slice for rare/2-byte ops.
@@ -155,7 +178,7 @@
          (bind ((e i64) (fl bool)) (number-end s i n)
            (if (and (fx< e n) (id-char? (byte s e)))
              (make-tok 8 "" i (scan-swar s (fx+ e 1) n 0))
-             (make-tok (if fl 5 4) (sub s i e) i e))))
+             (make-tok (if fl 5 4) (number-text s i e) i e))))
         ((or (fx= c 34) (fx= c 96) (fx= c 39) (fx= c 91))
          (bind ((e i64) (txt str)) (quoted s i1 n (if (fx= c 91) 93 c) (not (fx= c 91)))
            (cond ((fx< e 0) (make-tok 8 "" i n)) ((fx= c 39) (make-tok 3 txt i e)) (t (make-tok 2 txt i e)))))
@@ -578,7 +601,7 @@
                          (frac (and (fx< d1 b) (fx= (byte s d1) 46)))
                          (d2 (if frac (scan-swar s (fx+ d1 1) b 1) d1))
                          (ndig (fx+ (fx- d1 sg) (if frac (fx- d2 (fx+ d1 1)) 0)))
-                         (e2 (exponent-end s d2 b)))
+                         (e2 (exponent-end s d2 b nil)))
                     (cond
                       ((or (fx= ndig 0) (not (fx= e2 b))) nil)
                       ((and (not frac) (fx= e2 d2) (fx= d1 (fx+ p 1)) (fx= sig 19)
@@ -640,13 +663,29 @@
       (blob-of s (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
       (strbuf-to-str out)))
 
-  ;; Value of a numeric literal token (negated when neg) before affinity: a small integer is exact,
-  ;; anything else keeps its token text (with a leading '-') as SQLite does.
+  ;; True for a token with SQLite's hexadecimal integer prefix.
+  (def- hex-literal? ((s str)) -> bool
+    (and (fx> (len s) 2) (fx= (byte s 0) 48) (fx= (fxor (byte s 1) 32) 120)))
+
+  ;; Reads up to eight validated hexadecimal digits as an unsigned 32-bit half.
+  (def- hex-half ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (hex-half s (fx+ i 1) end (fxor (fxshl acc 4) (hex-nib (byte s i))))))
+
+  ;; Folds up to sixteen significant hex digits as one signed 64-bit SQL integer.
+  (def- wide-hex-literal ((s str)) -> (? r/SqliteValue)
+    (let* ((n (len s)) (i (skip-zeros8 s 2 n)) (mid (if (fx> (fx- n i) 8) (fx- n 8) i)))
+      (if (or (fx> (fx- n i) 16) (not (fx= (scan-swar s i n 2) n))) nil
+        (r/SqlInt (h/int64-of (hex-half s i mid 0) (hex-half s mid n 0))))))
+
+  ;; Value of a numeric literal token (negated when neg, never for hex) before affinity: small and 64-bit
+  ;; hex integers are exact, other literals (also hex above 64 bits) keep their token text as SQLite does.
   (def- number-literal ((tk Tok) (neg bool)) -> r/SqliteValue
-    (let ((small (if (fx= (tok-kind tk) 4) (int32-token (tok-text tk)) -1)))
-      (if (fx< small 0)
-        (r/SqlText (cat (if neg "-" "") (tok-text tk)))
-        (r/SqlInt (if neg (fx- 0 small) small)))))
+    (let* ((s (tok-text tk)) (integer (fx= (tok-kind tk) 4))
+           (small (if integer (int32-token s) -1)))
+      (cond ((fx>= small 0) (r/SqlInt (if neg (fx- 0 small) small)))
+            (t (or (and integer (hex-literal? s) (wide-hex-literal s))
+                   (r/SqlText (cat (if neg "-" "") s)))))))
 
   ;; Splits DEFAULT tokens into the operand of a chain of '(' and unary signs, the signs innermost first
   ;; and the number of parentheses (-1 when the operand is not followed by exactly as many ')').
@@ -688,10 +727,12 @@
 
   ;; Value of DEFAULT tokens ts under affinity aff as sqlite3ValueFromExpr folds them: a literal, possibly
   ;; inside parentheses and unary signs. nil when SQLite does not fold the expression to a constant.
+  ;; A '-' joins a decimal literal before the affinity applies, but negates the finished value of a hex one.
   (def- fold-default ((ts (list Tok)) (aff i64)) -> (? r/SqliteValue)
     (bind ((tk (? Tok)) (signs (list Tok)) (opens i64)) (sign-chain ts 0 nil)
       (cond ((or (null tk) (fx< opens 0)) nil)
-            ((and (pairp signs) (next-op1? signs 45) (let ((k (tok-kind tk))) (or (fx= k 4) (fx= k 5))))
+            ((and (pairp signs) (next-op1? signs 45) (let ((k (tok-kind tk))) (or (fx= k 4) (fx= k 5)))
+                  (not (hex-literal? (tok-text tk))))
              (negate-outward (cdr signs) (operand-value tk t nil aff) aff))
             (t (negate-outward signs (operand-value tk nil (and (fx= opens 0) (null signs)) aff) aff)))))
 

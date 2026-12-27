@@ -107,10 +107,17 @@
 (def- ref-hex? ((b i64)) -> bool
   (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
 
-;; Scalar reference decimal-digit run end in s[i..n).
+;; Scalar reference for one ASCII decimal digit.
+(def- ref-digit? ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; Scalar reference decimal-digit run end, including one underscore between adjacent digits.
 (def- ref-scan-dig ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))))
-    (ref-scan-dig s (fx+ i 1) n)
+  (if (and (fx< i n) (ref-digit? (byte s i)))
+    (let ((next (fx+ i 1)))
+      (ref-scan-dig s (if (and (fx< (fx+ next 1) n) (fx= (byte s next) 95)
+                              (ref-digit? (byte s (fx+ next 1))))
+                        (fx+ next 1) next) n))
     i))
 
 ;; Scalar reference id-char run end in s[i..n).
