@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ml.md">Guide</a> · <a href="docs/ml-serve.md">AlienServe</a> · <a href="docs/ml-embed.md">AlienEmbed</a> · <a href="docs/ml-fsm.md">AlienFSM</a> · <a href="docs/ml-vlm.md">AlienVLM</a> · <a href="docs/ml-diffusion.md">AlienDiffusion</a> · <a href="docs/designs/ml/alien-moe-design.md">AlienMoE</a> · <a href="docs/ml-recsys.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,388</strong> public Lean proofs.
+      • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,462</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -564,7 +564,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - CPU RecSys (`39/39`), MiniGPT training, GPT-2 decode, and GEMM vs PyTorch oneDNN/`torch.compile`: **1.2x-2.7x** faster
 - **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/designs/ml/alien-p1b-pure-aln-design.md) · [Verification](docs/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
   - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX manifest headers in `ext/`/`lib/`, enforced by `make check-pure-aln-gpu`, zero `torch.compile` warmup; [`A100`](bench/ml/results_a100_pr1_ops.json) | [`H100 provisional`](bench/ml/results_h100_pr1_ops.json) | [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
-  - **1,388** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
+  - **1,462** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/ml-overview-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/ml-overview-1-light.svg"><img src="docs/assets/bench/ml-overview-1-light.svg" alt="Alien-ML inference speedup vs JAX, ONNX Runtime, vLLM, SGLang, llama.cpp and PyTorch" width="390"></picture>

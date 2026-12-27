@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 686" width="390" height="686" role="img" aria-label="LLM Inference vs OSS Frameworks">
   <title>LLM Inference vs OSS Frameworks</title>
-  <desc>Geomean speedup, min-max range, (n) cells. 1x A100*, synthetic | 171/171 faster: PyTorch (60) 1.51x [1.05x-4.32x], JAX (30) 1.17x [1.03x-1.64x], ONNX Runtime (21) 1.20x [1.08x-1.46x], vLLM (15) 1.55x [1.12x-4.09x], llama.cpp (45) 2.06x [1.09x-5.59x]. 1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch (45) 1.28x [0.89x-4.04x]. 4x A100* live tok/s, 70B+235B | 12/12: SGLang (6) 1.20x [1.14x-1.37x], vLLM (6) 1.28x [1.15x-1.52x]. AMD Genoa CPU, GGUF Q4_0 and Q8_0: llama.cpp decode (6) 1.34x [1.06x-1.76x], llama.cpp prefill (6) 2.59x [1.86x-3.97x].</desc>
+  <desc>Geomean speedup, min-max range, (n) cells. 1x A100*, synthetic | 171/171 faster: PyTorch (60) 1.51x [1.05x-4.32x], JAX (30) 1.17x [1.03x-1.64x], ONNX Runtime (21) 1.20x [1.08x-1.46x], vLLM (15) 1.55x [1.12x-4.09x], llama.cpp (45) 2.06x [1.09x-5.59x]. 1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch (45) 1.30x [0.986x-3.98x]. 4x A100* live tok/s, 70B+235B | 12/12: SGLang (6) 1.20x [1.14x-1.37x], vLLM (6) 1.28x [1.15x-1.52x]. AMD Genoa CPU, GGUF Q4_0 and Q8_0: llama.cpp decode (6) 1.34x [1.06x-1.76x], llama.cpp prefill (6) 2.59x [1.86x-3.97x].</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="682.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">LLM Inference vs OSS Frameworks</text>
@@ -45,10 +45,10 @@
   <line x1="16.0" y1="273.0" x2="370.0" y2="273.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="290.0" font-size="13.0" font-style="italic" fill="#94a3b8">1x H100, synthetic fixed-KV forward pass | WIP</text>
   <text x="16.0" y="312.0" font-size="14.5" font-weight="600" fill="#f0f6fc">Fastest PyTorch (45)</text>
-  <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#94a3b8">0.89x-4.04x</text>
-  <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.28x</text>
+  <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#94a3b8">0.986x-3.98x</text>
+  <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.30x</text>
   <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="319.0" width="174.3" height="11.0" rx="4" fill="#f59e0b"/>
+  <rect x="16.0" y="319.0" width="178.3" height="11.0" rx="4" fill="#f59e0b"/>
   <rect x="150.7" y="317.0" width="4.0" height="15.0" fill="#161b22"/>
   <rect x="151.7" y="317.0" width="2.0" height="15.0" fill="#94a3b8"/>
   <line x1="16.0" y1="335.0" x2="370.0" y2="335.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
@@ -89,6 +89,6 @@
   <text x="16.0" y="594.0" font-size="13.0" fill="#94a3b8">p99 ITL vs SGLang: 0.69x-0.72x (slower, WIP)</text>
   <text x="16.0" y="611.0" font-size="13.0" fill="#94a3b8">p99.9 vs vLLM: 11.0x-19.3x; both 32 clients</text>
   <rect x="16.0" y="622.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
-  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">H100 45/45 vs native PT, 29W/10T/6L vs best</text>
+  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">H100 45/45 vs native PT, 41W/4T/0L vs best</text>
   <text x="193.0" y="659.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">WIP: close trailing cells, broaden lead</text>
 </svg>
