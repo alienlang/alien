@@ -898,7 +898,7 @@
 (def- run-jsonschema-wasi-strict ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64)
     (!io !fs !exec)
   (let* ((file "tests/stdlib/formats/jsonschema_test.aln")
-         (mk "ALL_TESTS_PASSED (1730 checks, sha256 054094694dc56cccbff48e49ba29cf6264201a51ca69e9cfcda17de0c3f7f4c7)")
+         (mk "ALL_TESTS_PASSED (1745 checks, sha256 2872513e2db8694757339a4e6f88c054135e114266dbb8df2f56fadda4124c83)")
          (node (sh/sys-which "node"))
          (wsrc (sh/path-join tmp-dir "jsonschema_wasi_strict.aln"))
          (wout (sh/path-join tmp-dir "jsonschema_wasi_strict.wasm"))

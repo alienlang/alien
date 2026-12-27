@@ -216,7 +216,12 @@
                                                   (no "'.'") (no "'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.com'")))
     (scf "ip" "{'anyOf': [{'format': 'ipv4'}, {'format': 'ipv6'}]}" (list (ok "'192.168.0.1'") (ok "'::1'") (ok "'::ffff:192.168.0.1'") (no "'087.10.0.1'") (no "'12345::'") (no "'fe80::a%eth1'")))
     (scf "uri" "{'format': 'uri'}" (list (ok "'http://foo.bar/?baz=qux#quux'") (ok "'urn:oasis:names:specification:docbook:dtd:xml:4.1.2'") (ok "'http://087.10.0.1/'")
-                                        (no "'//foo.bar/?baz=qux#quux'") (no "'abc'") (no "'http:// shouldfail.com'")))
+                                        (no "'//foo.bar/?baz=qux#quux'") (no "'abc'") (no "'http:// shouldfail.com'")
+                                        (ok "'http://%E4%BE%8B.%E3%83%86/'") (ok "'http://0x7f.1/'") (ok "'http://u@a.0x1:80/p'") (no "'http://a.0x1:x/'")
+                                        (no "'http://a.%zz/'") (no "'http://%E4%BE%8B/%0'")))
+    (scf "iri" "{'format': 'iri'}" (list (ok "'http://\\u4f8b\\u3048.\\u30c6\\u30b9\\u30c8/'") (ok "'http://u@\\u4e2d.\\u4e2d:80/a?b#c'") (ok "'http://\\u00e9.fr/'")
+                                        (no "'http://\\u4e2d.\\u4e2d:x/'") (no "'http://\\u4e2d \\u4e2d/'") (no "'//\\u4e2d.\\u4e2d/'")))
+    (scf "iri-reference" "{'format': 'iri-reference'}" (list (ok "'//\\u4e2d.\\u4e2d/x'") (ok "'\\u00e9/a:b'") (no "'\\u00e9:a'")))
     (scf "uri-reference" "{'format': 'uri-reference'}" (list (ok "'/abc'") (ok "'#frag'") (no "'\\\\\\\\WINDOWS\\\\fileshare'")))
     (scf "uuid" "{'format': 'uuid'}" (list (ok "'2EB8AA08-AA98-11EA-B4AA-73B441D16380'") (ok "'2eb8aa08-aa98-11ea-b4aa-73b441d16380'") (no "'2eb8aa08-aa98-11ea-b4aa-73b441d1638'") (no "'2eb8aa08aa9811eab4aa73b441d16380'")))
     (scf "json-pointer" "{'format': 'json-pointer'}" (list (ok "''") (ok "'/foo/bar~0/baz~1/%a'") (no "'/foo/bar~'") (no "'foo'")))
@@ -812,7 +817,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; SHA-256 of every pinned result; identical on -O1, -O2, GC64K and AArch64.
-(def- expected-digest () -> str "054094694dc56cccbff48e49ba29cf6264201a51ca69e9cfcda17de0c3f7f4c7")
+(def- expected-digest () -> str "2872513e2db8694757339a4e6f88c054135e114266dbb8df2f56fadda4124c83")
 
 ;; Joins failure labels.
 (def- join-fails ((xs (list str))) -> str
