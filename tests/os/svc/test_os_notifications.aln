@@ -185,11 +185,44 @@
                   "watermarks survive clear-all")))
     14))
 
+;; Build s repeated n times for length-limit cases.
+(def- rep-str ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Test text sanitizing at every word offset and length limit, and dismissed rows in a caller-built list.
+(def- test-sanitize-and-dismissed () -> i64
+  (let* ((bidi (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174))) (a20 "abcdefghijklmnopqrst")
+         (_ (need (and (equal (n/notif-sanitize-text a20 20) a20) (equal (n/notif-sanitize-text a20 19) (sub a20 0 19))
+                       (equal (n/notif-sanitize-text a20 0) "") (equal (n/notif-sanitize-text "" 5) "")
+                       (equal (n/notif-sanitize-text " ~" 9) " ~"))
+                  "clean text kept or cut at the limit"))
+         (_ (need (sanitize-offsets? a20 bidi 0) "one rejected span at each offset"))
+         (cut (cat (bytes-byte 226) (bytes-byte 128)))
+         (_ (need (equal (n/notif-sanitize-text (cat (bytes-byte 226) "~~" bidi cut "-" cut) 64) "~~-")
+                  "truncated and look-alike sequences drop only their own bytes"))
+         (_ (need (equal (n/notif-sanitize-text (cat a20 (bytes-byte 200) a20) 22) (cat a20 "ab"))
+                  "limit counts kept bytes only"))
+         (row (lambda ((id i64) (gone bool)) (n/make-Notification id "app" "inbox" "T" "B" 1 id nil gone)))
+         (st (n/make-NotifCenterState (list (row 5 nil) (row 4 t) (row 3 nil)) (n/qs-init) (n/quiet-hours-init) nil
+                                      nil nil nil 5 5))
+         (nx (n/notif-enqueue st 6 "app" "T" "B" 1 6 nil))
+         (_ (need (and (= (n/notif-active-count st) 2) (= (n/notif-total-count st) 3)
+                       (= (n/notif-total-count nx) 3) (= (len (n/notif-active-list nx)) 3))
+                  "enqueue drops dismissed rows")))
+    5))
+
+;; Splice bidi, a control byte and DEL into s at offset i and expect plain s back, for every offset.
+(def- sanitize-offsets? ((s str) (bidi str) (i i64)) -> bool
+  (if (fx> i (len s)) t
+    (let ((hd (sub s 0 i)) (tl (sub s i (len s))))
+      (and (equal (n/notif-sanitize-text (cat hd bidi tl) 64) s) (equal (n/notif-sanitize-text (cat hd (bytes-byte 31) tl) 64) s)
+           (equal (n/notif-sanitize-text (cat hd (bytes-byte 127) tl) 64) s) (sanitize-offsets? s bidi (fx+ i 1))))))
+
 ;; Run all os.notifications tests and print canonical pass marker.
 (def main () -> i64 !io
   (let* ((c1 (test-policy-and-quick-settings))
          (c2 (test-queue-filtering-and-redaction))
-         (tot (+ c1 c2)))
+         (cx (test-sanitize-and-dismissed))
+         (tot (+ cx (+ c1 c2))))
     (progn
       (print (cat "OS_NOTIFICATIONS_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")

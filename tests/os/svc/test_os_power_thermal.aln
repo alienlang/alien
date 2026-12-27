@@ -351,6 +351,28 @@
                   "regressive timestamp 1000 after 2000 rejected on app & system acquire")))
     8))
 
+;; Test that ticks keep live locks in order, drop expired ones, and keep the device lock latched.
+(def- test-tick-expiry-and-latch () -> i64
+  (let* ((s0 (pt/pt-sync-policy (pt/pt-init) nil nil))
+         (acq (lambda ((st pt/PowerThermalState) (own str) (ttl i64)) (pt/ptresult-state (pt/pt-acquire-wakelock st own "t" ttl 0))))
+         (s1 (acq (acq (acq s0 "a" 1000) "b" 5000) "c" 1000))
+         (at-ms (lambda ((st pt/PowerThermalState) (ts i64)) (pt/ptresult-state (pt/pt-tick st ts))))
+         (_ (need (and (equal (pt/powerthermalstate-wakelocks (at-ms s1 999)) (pt/powerthermalstate-wakelocks s1))
+                       (= (pt/pt-wakelock-count (at-ms s1 1000)) 1) (pt/pt-has-wakelock? (at-ms s1 1000) "b")
+                       (= (pt/pt-wakelock-count (at-ms s1 5000)) 0))
+                  "locks expire exactly at their deadline"))
+         (sl (at-ms s0 120000))
+         (wk (pt/ptresult-state (pt/pt-on-user-activity sl 120001)))
+         (_ (need (and (= (pt/powerthermalstate-power-state sl) (pt/PWR-DEEP-SLEEP)) (pt/powerthermalstate-device-locked sl)
+                       (= (pt/powerthermalstate-power-state wk) (pt/PWR-ACTIVE)) (pt/powerthermalstate-device-locked wk)
+                       (= (pt/powerthermalstate-last-activity-ms wk) 120001))
+                  "deep sleep locks the device and waking keeps it locked"))
+         (rq (pt/ptresult-state (pt/pt-request-power-state s0 (pt/PWR-DEEP-SLEEP) 10)))
+         (_ (need (and (pt/powerthermalstate-device-locked rq) (= (pt/powerthermalstate-now-ms rq) 10)
+                       (= (pt/powerthermalstate-last-activity-ms rq) 0))
+                  "requested deep sleep locks without counting as activity")))
+    3))
+
 ;; Run all os.power_thermal tests and print canonical pass marker.
 (def main () -> i64 !io
   (let* ((c1 (test-thermal-and-policy))
@@ -358,7 +380,8 @@
          (c3 (test-broker-wakelocks-and-idle))
          (c4 (test-round1-regressions))
          (c5 (test-budget-window-reclamation))
-         (tot (+ c1 (+ c2 (+ c3 (+ c4 c5))))))
+         (cx (test-tick-expiry-and-latch))
+         (tot (+ cx (+ c1 (+ c2 (+ c3 (+ c4 c5)))))))
     (progn
       (print (cat "OS_POWER_THERMAL_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")

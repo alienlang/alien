@@ -297,6 +297,74 @@
                   "negative wall-clock engine-init (-70000 ms) rings 23:59 alarm cleanly at -30000 ms")))
     9))
 
+;; Add n overlapping recurring and one-off events around March 2026.
+(def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
+  (if (fx>= i n) st
+    (add-mixed-events
+      (cal/event-add st (cat "E" (str i)) 2026 (fx+ 2 (mod i 3)) (fx+ 1 (mod (fx* i 5) 31))
+                     (fx* 30 (mod (fx* i 7) 40)) (fx+ 75 (fx* 30 (mod (fx* i 7) 40)))
+                     (mod (/ i 3) 3) (mod (fx* i 11) 128) (fx= (mod i 4) 0) 2026 (fx+ 3 (mod (/ i 4) 2))
+                     (fx+ 1 (mod i 16)) i)
+      (fx+ i 1) n)))
+
+;; Month expansion, conflicts and counts of 2026-03 must equal the per-day queries from day d on.
+(def- month-matches-days? ((st cal/ClockCalEngine) (occs (list cal/DayOccurrence))
+                           (cs (list cal/EventConflict)) (cnts (vec i64)) (d i64)) -> bool
+  (if (fx> d 31) (and (null occs) (null cs))
+    (let* ((evs (cal/cal-events-on-day st 2026 3 d)) (day-cs (cal/cal-day-conflicts st 2026 3 d)))
+      (and (fx= (at cnts (fx- d 1)) (len evs)) (fx= (cal/cal-day-event-count st 2026 3 d) (len evs))
+           (month-matches-days? st (drop-day occs evs) (drop-prefix cs day-cs) cnts (fx+ d 1))))))
+
+;; Strip occurrences matching evs in order; a mismatch leaves an entry that fails the final null check.
+(def- drop-day ((occs (list cal/DayOccurrence)) (evs (list cal/CalEvent))) -> (list cal/DayOccurrence)
+  (cond ((null evs) occs) ((null occs) (error "test_os_calendar FAIL: month expansion too short"))
+        ((fx= (cal/dayoccurrence-event-id (car occs)) (cal/calevent-id (car evs))) (drop-day (cdr occs) (cdr evs)))
+        (t (error "test_os_calendar FAIL: month expansion order differs"))))
+
+;; Titles of evs must lead occs in the same order.
+(def- same-titles? ((occs (list cal/DayOccurrence)) (evs (list cal/CalEvent))) -> bool
+  (or (null evs) (and (equal (cal/dayoccurrence-title (car occs)) (cal/calevent-title (car evs)))
+                      (same-titles? (cdr occs) (cdr evs)))))
+
+;; Strip the conflicts pre from the front of cs.
+(def- drop-prefix ((cs (list cal/EventConflict)) (pre (list cal/EventConflict))) -> (list cal/EventConflict)
+  (cond ((null pre) cs)
+        ((and (not (null cs)) (equal (car cs) (car pre))) (drop-prefix (cdr cs) (cdr pre)))
+        (t (error "test_os_calendar FAIL: month conflicts differ"))))
+
+;; Test month sweeps against per-day queries, tick reuse, and Euclidean division at the i64 limits.
+(def- test-month-sweeps-and-ticks () -> i64
+  (let* ((e0 (cal/engine-init (cal/datetime-to-epoch-ms 2026 3 1 6 0 0 0) 1000))
+         (st (add-mixed-events e0 0 60))
+         (ok-month? (lambda ((s cal/ClockCalEngine)) (month-matches-days? s (cal/cal-expand-month s 2026 3)
+                      (cal/cal-conflicts-in-month s 2026 3) (cal/cal-month-day-counts s 2026 3) 1)))
+         (_ (need (ok-month? st) "month sweeps match per-day queries"))
+         ;; A caller-built store that repeats (start, id) keys keeps the per-day order.
+         (ev (lambda ((title str) (day i64)) (cal/make-CalEvent 7 title day 60 90 0 0 nil 0 0)))
+         (dup (cal/make-ClockCalEngine t 0 0 0 0 0 9 (vec) (vec) (cal/clockcalengine-stopwatch e0)
+                (vec (ev "a" 20515) (ev "b" 20516) (ev "c" 20515) (ev "d" 20515) (ev "e" 20516) (ev "f" 20515))))
+         (_ (need (and (ok-month? dup)
+                       (same-titles? (cal/cal-expand-month dup 2026 3) (cal/cal-events-on-day dup 2026 3 3)))
+                  "duplicate keys keep per-day order"))
+         ;; Alarms that do not fire leave the alarm list unchanged; only the due one changes.
+         (a1 (cal/alarm-add (cal/alarm-add (cal/alarm-add e0 6 5 127 "A") 9 0 127 "B") 7 1 127 "C"))
+         (a2 (cal/engine-tick a1 (cal/datetime-to-epoch-ms 2026 3 1 6 1 0 0) 61000))
+         (a3 (cal/engine-tick a2 (cal/datetime-to-epoch-ms 2026 3 1 6 5 0 0) 301000))
+         (_ (need (and (equal (cal/clockcalengine-alarms a1) (cal/clockcalengine-alarms a2))
+                       (cal/alarm-ringing (at (cal/clockcalengine-alarms a3) 0))
+                       (equal (at (cal/clockcalengine-alarms a1) 1) (at (cal/clockcalengine-alarms a3) 1)))
+                  "tick changes only the due alarm"))
+         ;; After the offset change 07:01 is due locally, but a bad wall sample must not evaluate it.
+         (tz (cal/engine-set-tz-offset a2 60))
+         (a4 (cal/engine-tick tz (fx+ (cal/MAX-TS-MS) 1) 400000))
+         (_ (need (and (= (cal/clockcalengine-rejected-regressions a4) 1) (= (cal/alarm-ringing-count a4) 0))
+                  "invalid wall clock scans no alarm day"))
+         (lo -1152921504606846976)
+         (_ (need (and (= (cal/fmod lo 7) 6) (= (cal/fmod lo 1) 0) (= (cal/fdiv lo 1) lo) (= (cal/fdiv -1 7) -1)
+                       (= (cal/fmod 1152921504606846975 1152921504606846975) 0) (= (cal/fmod 5 0) 0))
+                  "Euclidean division at the i64 limits")))
+    5))
+
 ;; Run all os.calendar tests and print canonical pass marker.
 (def main () -> i64 !io
   (let* ((c1 (test-gregorian-math))
@@ -304,7 +372,8 @@
          (c3 (test-timers-and-stopwatch))
          (c4 (test-events-conflicts-and-hash))
          (c5 (test-round1-regressions))
-         (tot (+ c1 (+ c2 (+ c3 (+ c4 c5))))))
+         (cx (test-month-sweeps-and-ticks))
+         (tot (+ cx (+ c1 (+ c2 (+ c3 (+ c4 c5)))))))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")

@@ -128,10 +128,24 @@
           ((and (fx>= fg 1) (fx<= fg 8))
            (fx+ (if bold (ATTR-BRIGHT-BASE) (ATTR-FG-BASE)) (fx- fg 1)))
           (t (if bold (ATTR-BOLD-DEFAULT) (ATTR-DEFAULT)))))
-  (def- repeat-byte-loop ((sb !strbuf) (b i64) (n i64)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+  ;; Append n copies of byte b, seven at a time through packed word w.
+  (def- push-rep! ((sb !strbuf) (b i64) (w i64) (n i64)) -> !strbuf
+    (cond ((fx>= n 7) (push-rep! (strbuf-push-u56! sb w) b w (fx- n 7)))
+          ((fx<= n 0) sb)
+          (t (push-rep! (strbuf-push-byte! sb b) b w (fx- n 1)))))
   (def- repeat-byte ((b i64) (n i64)) -> str
-    (if (fx<= n 0) "" (repeat-byte-loop (strbuf-new n) b n)))
+    (if (fx<= n 0) "" (strbuf-to-str (push-rep! (strbuf-new n) b (fx* b 282578800148737) n))))
+  ;; First index in s[i..n) holding a byte outside printable ASCII 32..126, or n, scanning 7-byte words.
+  ;; Carries and borrows only move upward, so the lowest flagged lane is always exact.
+  (def- run-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 7) n)
+       (let* ((w (bytes-u56-at s i))
+              (m (fxand (fxor w (fxor (fx+ w 282578800148737) (fx- w 9042521604759584))) 36170086419038336)))
+         (if (fx= m 0) (run-end s (fx+ i 7) n) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((and (fx< i n) (fx>= (byte s i) 32) (fx<= (byte s i) 126))
+       (run-end s (fx+ i 1) n))
+      (t i)))
 
   ;; Ring buffer, cell/row inspection, state updaters, init, resize, and scrollback navigation.
   (def- empty-line () -> VtLine (make-VtLine "" ""))
@@ -149,14 +163,17 @@
              (cols (vt100state-cols st)) (txt (vtline-text ln)) (ats (vtline-attrs ln)))
         (if (and (fx<= (len txt) cols) (fx<= (len ats) cols)) ln
           (make-VtLine (sub txt 0 (mini (len txt) cols)) (sub ats 0 (mini (len ats) cols)))))))
+  ;; Unclipped line behind a visible cell, or a blank line when the cell lies outside the grid.
+  (def- cell-line ((st Vt100State) (row i64) (col i64)) -> VtLine
+    (vt100-line-at st (if (or (fx>= col (vt100state-cols st)) (fx< row 0)
+                              (fx>= row (vt100state-view-rows st))) -1
+                        (fx+ (vt100state-screen-top st) row))))
   (def vt100-cell-char ((st Vt100State) (row i64) (col i64)) -> i64
-    (if (or (fx< col 0) (fx>= col (vt100state-cols st))) 32
-      (let ((txt (vtline-text (vt100-screen-line-at st row))))
-        (if (fx>= col (len txt)) 32 (byte txt col)))))
+    (let ((txt (vtline-text (cell-line st row col))))
+      (if (or (fx< col 0) (fx>= col (len txt))) 32 (byte txt col))))
   (def vt100-cell-attr ((st Vt100State) (row i64) (col i64)) -> i64
-    (if (or (fx< col 0) (fx>= col (vt100state-cols st))) (ATTR-DEFAULT)
-      (let ((ats (vtline-attrs (vt100-screen-line-at st row))))
-        (if (fx>= col (len ats)) (ATTR-DEFAULT) (byte ats col)))))
+    (let ((ats (vtline-attrs (cell-line st row col))))
+      (if (or (fx< col 0) (fx>= col (len ats))) (ATTR-DEFAULT) (byte ats col))))
   (def- max-scroll-raw ((stop i64) (crow i64) (rows i64)) -> i64
     (maxi stop (fx- (fx+ stop crow) (fx- (maxi 1 rows) 1))))
   (def vt100-max-scroll-for ((st Vt100State) (grid-rows i64)) -> i64
@@ -164,29 +181,35 @@
   (def vt100-max-scroll ((st Vt100State)) -> i64 (vt100-max-scroll-for st (vt100state-view-rows st)))
   (def- with-grid ((st Vt100State) (ring (vec VtLine)) (head i64) (cnt i64) (tot i64)
                    (stop i64) (crow i64) (ccol i64) (soff i64)) -> Vt100State
-    (vt100state-with-scroll-offset
-      (vt100state-with-cursor-col
-        (vt100state-with-cursor-row
-          (vt100state-with-screen-top
-            (vt100state-with-total-lines
-              (vt100state-with-ring-count
-                (vt100state-with-ring-head (vt100state-with-ring st ring) head) cnt) tot) stop)
-          crow) ccol) soff))
+    (make-Vt100State ring head cnt tot (vt100state-cols st) (vt100state-view-rows st) stop crow ccol soff
+                     (vt100state-fg-color st) (vt100state-bold st) (vt100state-esc-state st)
+                     (vt100state-esc-buf st) (vt100state-esc-drain-len st) (vt100state-input-buf st)
+                     (vt100state-input-cursor st) (vt100state-history st) (vt100state-hist-pos st)
+                     (vt100state-hist-saved st)))
+  ;; Replace attributes and parser state together, reusing st when the parser is already idle and unchanged.
+  (def- with-parser ((st Vt100State) (fg i64) (bold bool) (es i64) (eb str) (dl i64)) -> Vt100State
+    (make-Vt100State (vt100state-ring st) (vt100state-ring-head st) (vt100state-ring-count st)
+                     (vt100state-total-lines st) (vt100state-cols st) (vt100state-view-rows st)
+                     (vt100state-screen-top st) (vt100state-cursor-row st) (vt100state-cursor-col st)
+                     (vt100state-scroll-offset st) fg bold es eb dl (vt100state-input-buf st)
+                     (vt100state-input-cursor st) (vt100state-history st) (vt100state-hist-pos st)
+                     (vt100state-hist-saved st)))
   (def- set-esc ((st Vt100State) (es i64) (eb str) (dl i64)) -> Vt100State
-    (vt100state-with-esc-drain-len (vt100state-with-esc-buf (vt100state-with-esc-state st es) eb) dl))
+    (if (and (fx= es (vt100state-esc-state st)) (fx= dl (vt100state-esc-drain-len st))
+             (fx= (len eb) 0) (fx= (len (vt100state-esc-buf st)) 0)) st
+      (with-parser st (vt100state-fg-color st) (vt100state-bold st) es eb dl)))
   (def- set-cursor-pos ((st Vt100State) (r0 i64) (c0 i64)) -> Vt100State
-    (vt100state-with-scroll-offset
-      (vt100state-with-cursor-col (vt100state-with-cursor-row st r0) c0)
-      (clampi (vt100state-scroll-offset st) 0
-              (max-scroll-raw (vt100state-screen-top st) r0 (vt100state-view-rows st)))))
+    (with-grid st (vt100state-ring st) (vt100state-ring-head st) (vt100state-ring-count st)
+               (vt100state-total-lines st) (vt100state-screen-top st) r0 c0
+               (clampi (vt100state-scroll-offset st) 0
+                       (max-scroll-raw (vt100state-screen-top st) r0 (vt100state-view-rows st)))))
   (def- with-editor ((st Vt100State) (ibuf str) (icur i64) (hist (vec str))
                      (hpos i64) (hsaved str) (soff i64)) -> Vt100State
-    (vt100state-with-scroll-offset
-      (vt100state-with-hist-saved
-        (vt100state-with-hist-pos
-          (vt100state-with-history
-            (vt100state-with-input-cursor (vt100state-with-input-buf st ibuf) icur) hist)
-          hpos) hsaved) soff))
+    (make-Vt100State (vt100state-ring st) (vt100state-ring-head st) (vt100state-ring-count st)
+                     (vt100state-total-lines st) (vt100state-cols st) (vt100state-view-rows st)
+                     (vt100state-screen-top st) (vt100state-cursor-row st) (vt100state-cursor-col st) soff
+                     (vt100state-fg-color st) (vt100state-bold st) (vt100state-esc-state st)
+                     (vt100state-esc-buf st) (vt100state-esc-drain-len st) ibuf icur hist hpos hsaved))
 
   (def vt100-init-sized ((cols i64) (rows i64)) -> Vt100State
     (make-Vt100State (alloc-ring) 0 1 1 (clampi cols 1 (VT-MAX-COLS)) (clampi rows 1 (VT-MAX-ROWS))
@@ -200,19 +223,14 @@
            (ncrow (clampi (fx- cur-li nstop) 0 (fx- vrows 1)))
            (nccol (clampi (vt100state-cursor-col st) 0 ncols))
            (nsoff (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw nstop ncrow vrows))))
-      (vt100state-with-scroll-offset
-        (vt100state-with-cursor-col
-          (vt100state-with-cursor-row
-            (vt100state-with-screen-top
-              (vt100state-with-view-rows (vt100state-with-cols st ncols) vrows) nstop)
-            ncrow) nccol) nsoff)))
+      (with-grid (vt100state-with-view-rows (vt100state-with-cols st ncols) vrows)
+                 (vt100state-ring st) (vt100state-ring-head st) (vt100state-ring-count st)
+                 (vt100state-total-lines st) nstop ncrow nccol nsoff)))
   (def vt100-set-view-rows ((st Vt100State) (rows i64)) -> Vt100State
     (vt100-resize st (vt100state-cols st) rows))
   (def vt100-clear ((st Vt100State)) -> Vt100State
-    (vt100state-with-scroll-offset
-      (vt100state-with-cursor-col
-        (vt100state-with-cursor-row
-          (vt100state-with-screen-top st (vt100state-ring-count st)) 0) 0) 0))
+    (with-grid st (vt100state-ring st) (vt100state-ring-head st) (vt100state-ring-count st)
+               (vt100state-total-lines st) (vt100state-ring-count st) 0 0 0))
   (def vt100-scroll-up ((st Vt100State) (delta i64)) -> Vt100State
     (if (fx<= delta 0) st
       (let* ((mx (vt100-max-scroll st)) (cur (clampi (vt100state-scroll-offset st) 0 mx)))
@@ -224,21 +242,26 @@
   (def vt100-scroll-to-bottom ((st Vt100State)) -> Vt100State (vt100state-with-scroll-offset st 0))
 
   ;; Ring-buffer mutation, cell writing, display/line erasing, and tab handling.
-  (def- append-blank-line ((st Vt100State)) -> Vt100State
-    (let* ((ring (vt100state-ring st)) (head (vt100state-ring-head st))
-           (cnt (vt100state-ring-count st)) (tot (fx+ (vt100state-total-lines st) 1))
-           (vrows (vt100state-view-rows st)) (stop (vt100state-screen-top st))
-           (crow (vt100state-cursor-row st)))
-      (if (fx< cnt (VT-MAX-LINES))
-        (with-grid st (vec-set ring (mod (fx+ head cnt) (VT-MAX-LINES)) (empty-line))
-                   head (fx+ cnt 1) tot stop crow (vt100state-cursor-col st)
-                   (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw stop crow vrows)))
-        (let ((nstop (maxi 0 (fx- stop 1))))
-          (with-grid st (vec-set ring head (empty-line)) (mod (fx+ head 1) (VT-MAX-LINES))
-                     cnt tot nstop crow (vt100state-cursor-col st)
-                     (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw nstop crow vrows)))))))
+  ;; Ring with one line blanked (idx wraps), left uncopied when that line is already blank.
+  (def- blank-slot ((ring (vec VtLine)) (idx i64)) -> (vec VtLine)
+    (let* ((slot (mod idx (VT-MAX-LINES))) (ln (at ring slot)))
+      (if (fx= (fx+ (len (vtline-text ln)) (len (vtline-attrs ln))) 0) ring (vec-set ring slot (empty-line)))))
+  ;; Append one blank line, evicting the oldest when full, then move the screen top by dtop and the cursor
+  ;; to (crow1, ccol1), clamping the scroll offset after each of the two steps. When clear? is nil the ring
+  ;; slot keeps stale cells, so the caller must overwrite that line before publishing the state.
+  (def- append-blank-line ((st Vt100State) (dtop i64) (crow1 i64) (ccol1 i64) (clear? bool)) -> Vt100State
+    (let* ((head (vt100state-ring-head st)) (cnt (vt100state-ring-count st)) (vrows (vt100state-view-rows st))
+           (room? (fx< cnt (VT-MAX-LINES)))
+           (stop (if room? (vt100state-screen-top st) (maxi 0 (fx- (vt100state-screen-top st) 1))))
+           (soff (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw stop (vt100state-cursor-row st) vrows))))
+      (with-grid st (if clear? (blank-slot (vt100state-ring st) (if room? (fx+ head cnt) head)) (vt100state-ring st))
+                 (if room? head (mod (fx+ head 1) (VT-MAX-LINES))) (if room? (fx+ cnt 1) cnt)
+                 (fx+ (vt100state-total-lines st) 1) (fx+ stop dtop) crow1 ccol1
+                 (clampi soff 0 (max-scroll-raw (fx+ stop dtop) crow1 vrows)))))
   (def- append-n-blank-lines-loop ((st Vt100State) (n i64)) -> Vt100State
-    (if (fx<= n 0) st (append-n-blank-lines-loop (append-blank-line st) (fx- n 1))))
+    (if (fx<= n 0) st
+      (append-n-blank-lines-loop
+        (append-blank-line st 0 (vt100state-cursor-row st) (vt100state-cursor-col st) t) (fx- n 1))))
   (def- append-n-blank-lines ((st Vt100State) (n i64)) -> Vt100State
     (cond
       ((fx<= n 0) st)
@@ -251,82 +274,130 @@
                     (clampi (vt100state-scroll-offset st) 0
                             (max-scroll-raw nstop crow (vt100state-view-rows st))))))
       (t (append-n-blank-lines-loop st n))))
+  ;; Blank lines missing below screen row `row`.
+  (def- rows-needed ((st Vt100State) (row i64)) -> i64
+    (fx+ (fx- (fx+ (vt100state-screen-top st) row) (vt100state-ring-count st)) 1))
   (def- ensure-screen-row ((st Vt100State) (row i64)) -> Vt100State
-    (let ((need (fx+ (fx- (fx+ (vt100state-screen-top st) row) (vt100state-ring-count st)) 1)))
-      (if (fx<= need 0) st (append-n-blank-lines st need))))
-  (def- put-cell-in-line ((ln VtLine) (col i64) (cols i64) (ch i64) (attr i64)) -> VtLine
-    (let* ((txt (vtline-text ln)) (ats (vtline-attrs ln)) (n (len txt))
-           (ch-s (repeat-byte ch 1)) (at-s (repeat-byte attr 1)))
+    (append-n-blank-lines st (rows-needed st row)))
+  ;; Overwrite cells from col of ln with run and its attributes, padding any gap past the line end.
+  (def- put-run-in-line ((ln VtLine) (col i64) (run str) (at-s str)) -> VtLine
+    (let* ((txt (vtline-text ln)) (ats (vtline-attrs ln)) (n (len txt)) (e (fx+ col (len run))))
       (cond
-        ((or (fx< col 0) (fx>= col cols)) ln)
-        ((fx< col n) (make-VtLine (cat (sub txt 0 col) ch-s (sub txt (fx+ col 1) n))
-                                  (cat (sub ats 0 col) at-s (sub ats (fx+ col 1) n))))
-        ((fx= col n) (make-VtLine (cat txt ch-s) (cat ats at-s)))
-        (t (let ((pad (fx- col n)))
-             (make-VtLine (cat txt (repeat-byte 32 pad) ch-s)
-                          (cat ats (repeat-byte (ATTR-DEFAULT) pad) at-s)))))))
-  (def- term-newline ((st Vt100State)) -> Vt100State
-    (let* ((vrows (vt100state-view-rows st)) (next-row (fx+ (vt100state-cursor-row st) 1)))
-      (if (fx< next-row vrows)
-        (set-cursor-pos (ensure-screen-row st next-row) next-row 0)
-        (let* ((s1 (ensure-screen-row st vrows)) (nstop (fx+ (vt100state-screen-top s1) 1)))
-          (set-cursor-pos (vt100state-with-screen-top s1 nstop) (fx- vrows 1) 0)))))
-  (def- term-put-printable ((st Vt100State) (ch i64)) -> Vt100State
-    (let* ((cols (vt100state-cols st))
-           (s0 (if (fx>= (vt100state-cursor-col st) cols) (term-newline st) st))
+        ((fx> col n) (let ((pad (fx- col n)))
+                       (make-VtLine (cat txt (repeat-byte 32 pad) run)
+                                    (cat ats (repeat-byte (ATTR-DEFAULT) pad) at-s))))
+        ((fx= n 0) (make-VtLine run (if (fx= (len ats) 0) at-s (cat ats at-s))))
+        ((fx= col n) (make-VtLine (cat txt run) (cat ats at-s)))
+        (t (make-VtLine (cat (sub txt 0 col) run (sub txt e n)) (cat (sub ats 0 col) at-s (sub ats e n)))))))
+  ;; Line feed to column 0. When clear? is nil and exactly one line is missing, that line is left stale.
+  (def- term-newline ((st Vt100State) (clear? bool)) -> Vt100State
+    (let* ((vrows (vt100state-view-rows st)) (row (mini vrows (fx+ (vt100state-cursor-row st) 1)))
+           (dtop (if (fx< row vrows) 0 1)))
+      (if (fx= (rows-needed st row) 1) (append-blank-line st dtop (fx- row dtop) 0 clear?)
+        (let ((s1 (ensure-screen-row st row)))
+          (set-cursor-pos (vt100state-with-screen-top s1 (fx+ (vt100state-screen-top s1) dtop)) (fx- row dtop) 0)))))
+  ;; CSI parameter scanning, SGR folding, and complete-sequence detection over buffer spans.
+  (def- parse-csi-num-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end) acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-csi-num-loop s (fx+ i 1) end (mini (fx+ (fx* acc 10) (fx- c 48)) 9999)) acc))))
+  (def- parse-csi-num ((s str) (lo i64) (hi i64) (def-val i64)) -> i64
+    (if (fx>= lo hi) def-val (parse-csi-num-loop s lo hi 0)))
+  (def- find-semi ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte s i) 59) i) (t (find-semi s (fx+ i 1) n))))
+  ;; Foreground after one SGR code (unknown codes keep fg).
+  (def- sgr-fg ((fg i64) (code i64)) -> i64
+    (cond ((or (fx= code 0) (fx= code 39)) 0)
+          ((and (fx>= code 30) (fx<= code 37)) (fx- code 29))
+          ((and (fx>= code 90) (fx<= code 97)) (fx- code 81))
+          (t fg)))
+  (def- skip-sgr-params ((buf str) (i i64) (n i64) (count i64)) -> i64
+    (if (or (fx<= count 0) (fx>= i n)) i
+      (let ((sep (find-semi buf i n)))
+        (if (fx>= sep n) n (skip-sgr-params buf (fx+ sep 1) n (fx- count 1))))))
+  ;; Fold SGR codes buf[i..n) into the foreground and bold attributes.
+  (def- sgr-loop ((fg i64) (bold bool) (buf str) (i i64) (n i64)) -> (values i64 bool)
+    (if (fx> i n) (values fg bold)
+      (let* ((sep (find-semi buf i n)) (code (parse-csi-num buf i sep 0)))
+        (if (and (or (fx= code 38) (fx= code 48) (fx= code 58)) (fx< sep n))
+          (let* ((sub-i (fx+ sep 1)) (mode (parse-csi-num buf sub-i (find-semi buf sub-i n) -1))
+                 (after (cond ((fx= mode 5) (skip-sgr-params buf sub-i n 2))
+                              ((fx= mode 2) (skip-sgr-params buf sub-i n 4)) (t sub-i))))
+            (sgr-loop fg bold buf (if (fx>= after n) (fx+ n 1) after) n))
+          (sgr-loop (sgr-fg fg code) (cond ((fx= code 1) t) ((or (fx= code 0) (fx= code 22)) nil) (t bold))
+                    buf (fx+ sep 1) n)))))
+  ;; End of the digit and semicolon parameter span of s[i..n).
+  (def- csi-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 59) (not (fx= (byte s i) 58)))
+      (csi-end s (fx+ i 1) n) i))
+  ;; Final byte index of a whole CSI sequence starting at s[i] with at most VT-ESC-MAX plain parameter
+  ;; bytes, or -1 when s[i..n) starts anything else (including split, overlong or malformed sequences).
+  (def- csi-final ((s str) (i i64) (n i64)) -> i64
+    (let ((lo (fx+ i 2)))
+      (if (or (fx>= lo n) (not (fx= (byte s i) 27)) (not (fx= (byte s (fx+ i 1)) 91))) -1
+        (let ((e (csi-end s (if (and (fx>= (byte s lo) 60) (fx<= (byte s lo) 63)) (fx+ lo 1) lo)
+                          (mini n (fx+ lo (fx+ (VT-ESC-MAX) 1))))))
+          (if (and (fx< e n) (fx<= (fx- e lo) (VT-ESC-MAX)) (fx>= (byte s e) 64) (fx<= (byte s e) 126)) e -1)))))
+  ;; Collect one row of printable cells from s[i] on across embedded SGR sequences until room runs out or
+  ;; another control byte appears; returns the resume index, attributes, and the collected cells.
+  (def- gather-row ((s str) (i i64) (room i64) (fg i64) (bold bool)
+                    (tx !strbuf) (ats !strbuf)) -> (values i64 i64 bool str str)
+    (let* ((e (run-end s i (mini (len s) (fx+ i room)))) (k (fx- e i)) (a (make-attr-byte fg bold))
+           ((tx1 !strbuf) (strbuf-push-slice! tx s i e))
+           ((ats1 !strbuf) (push-rep! ats a (fx* a 282578800148737) k))
+           (f (if (fx< k room) (csi-final s e (len s)) -1)))
+      (if (and (fx>= f 0) (fx= (byte s f) 109) (or (fx= f (fx+ e 2)) (fx< (byte s (fx+ e 2)) 60)))
+        (bind ((fg1 i64) (bold1 bool)) (sgr-loop fg bold s (fx+ e 2) f)
+          (gather-row s (fx+ f 1) (fx- room k) fg1 bold1 tx1 ats1))
+        (values e fg bold (strbuf-to-str tx1) (strbuf-to-str ats1)))))
+  ;; Write one row segment of printable cells from s[i] (which must be printable), first starting a new line
+  ;; when nl? is set or the cursor sits past the right margin, and return the resume index. Embedded SGR and
+  ;; a closing CR fold in only when sgr? is set. Malformed caller-built states advance by single cells.
+  (def- term-put-row ((st Vt100State) (s str) (i i64) (n i64) (sgr? bool) (nl0? bool)) -> (values Vt100State i64)
+    (let* ((cols (vt100state-cols st)) (nl? (or nl0? (fx>= (vt100state-cursor-col st) cols)))
+           (fresh? (and nl? (fx> (vt100state-screen-top st) 0)
+                        (fx= (rows-needed st (mini (vt100state-view-rows st) (fx+ (vt100state-cursor-row st) 1))) 1)))
+           (s0 (if nl? (term-newline st (not fresh?)) st))
            (crow (vt100state-cursor-row s0)) (s1 (ensure-screen-row s0 crow))
-           (slot (ring-slot s1 (fx+ (vt100state-screen-top s1) crow)))
-           (col (vt100state-cursor-col s1))
-           (upd (put-cell-in-line (at (vt100state-ring s1) slot) col cols ch
-                                  (make-attr-byte (vt100state-fg-color s1) (vt100state-bold s1)))))
-      (vt100state-with-cursor-col (vt100state-with-ring s1 (vec-set (vt100state-ring s1) slot upd))
-                                  (fx+ col 1))))
-  (def- clear-lines-loop ((ring (vec VtLine)) (head i64) (i i64) (end i64)) -> (vec VtLine)
-    (if (fx>= i end) ring
-      (clear-lines-loop (vec-set ring (mod (fx+ head i) (VT-MAX-LINES)) (empty-line)) head (fx+ i 1) end)))
+           (ring (vt100state-ring s1)) (li (fx+ (vt100state-screen-top s1) crow)) (slot (ring-slot s1 li))
+           (ln (if fresh? (empty-line) (at ring slot)))
+           (col (vt100state-cursor-col s1)) (in? (and (fx>= col 0) (fx< col cols)))
+           (room (if (and in? (fx< li (vt100state-ring-count s1))
+                          (fx= (len (vtline-text ln)) (len (vtline-attrs ln)))) (fx- cols col) 1))
+           (fg0 (vt100state-fg-color s1)) (bold0 (vt100state-bold s1))
+           (e (run-end s (fx+ i 1) (mini n (fx+ i room)))))
+      (bind ((j i64) (fg i64) (bold bool) (run str) (ats str))
+            (if (and sgr? (fx< e n) (fx< (fx- e i) room) (fx= (byte s e) 27)
+                     (fx= (vt100state-esc-drain-len s1) 0) (fx= (len (vt100state-esc-buf s1)) 0))
+              (gather-row s i room fg0 bold0 (strbuf-new room) (strbuf-new room))
+              (values e fg0 bold0 (sub s i e) (repeat-byte (make-attr-byte fg0 bold0) (fx- e i))))
+        (let ((cr? (and sgr? (fx< j n) (fx= (byte s j) 13)))
+              (soff (vt100state-scroll-offset s1)) (vrows (vt100state-view-rows s1)))
+          (values (make-Vt100State
+                    (vec-set ring slot (if in? (put-run-in-line ln col run ats) ln))
+                    (vt100state-ring-head s1) (vt100state-ring-count s1) (vt100state-total-lines s1) cols
+                    vrows (vt100state-screen-top s1) crow (if cr? 0 (fx+ col (len run)))
+                    (if cr? (clampi soff 0 (max-scroll-raw (vt100state-screen-top s1) crow vrows)) soff)
+                    fg bold (vt100state-esc-state s1) (vt100state-esc-buf s1) (vt100state-esc-drain-len s1)
+                    (vt100state-input-buf s1) (vt100state-input-cursor s1) (vt100state-history s1)
+                    (vt100state-hist-pos s1) (vt100state-hist-saved s1))
+                  (if cr? (fx+ j 1) j))))))
+  ;; Ring with logical lines i..end-1 blanked.
+  (def- clear-lines ((ring (vec VtLine)) (head i64) (i i64) (end i64)) -> (vec VtLine)
+    (if (fx>= i end) ring (clear-lines (blank-slot ring (fx+ head i)) head (fx+ i 1) end)))
   (def- blank-prefix-line ((ln VtLine) (col i64)) -> VtLine
-    (let* ((txt (vtline-text ln)) (ats (vtline-attrs ln)) (n (len txt)) (end-c (mini (fx+ col 1) n)))
-      (make-VtLine (cat (repeat-byte 32 end-c) (sub txt end-c n))
-                   (cat (repeat-byte (ATTR-DEFAULT) end-c) (sub ats end-c n)))))
+    (let ((e (mini (fx+ col 1) (len (vtline-text ln)))))
+      (cond ((fx= (len (vtline-text ln)) 0) (empty-line)) ((fx<= e 0) ln)
+        (t (put-run-in-line ln 0 (repeat-byte 32 e) (repeat-byte (ATTR-DEFAULT) e))))))
+  ;; Replace one ring slot.
+  (def- with-line ((st Vt100State) (slot i64) (ln VtLine)) -> Vt100State
+    (vt100state-with-ring st (vec-set (vt100state-ring st) slot ln)))
   (def- term-erase-display-all ((st Vt100State)) -> Vt100State
-    (let* ((stop (vt100state-screen-top st))
-           (vis-end (mini (vt100state-ring-count st) (fx+ stop (vt100state-view-rows st)))))
-      (if (fx>= stop vis-end) st
-        (vt100state-with-ring st (clear-lines-loop (vt100state-ring st) (vt100state-ring-head st) stop vis-end)))))
-  (def- term-clear-to-bos ((st Vt100State)) -> Vt100State
-    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
-           (cur-li (fx+ stop (vt100state-cursor-row st))) (clear-end (mini cnt cur-li))
-           (r1 (if (fx< stop clear-end)
-                 (clear-lines-loop (vt100state-ring st) (vt100state-ring-head st) stop clear-end)
-                 (vt100state-ring st)))
-           (r2 (if (fx>= cur-li cnt) r1
-                 (let ((slot (ring-slot st cur-li)))
-                   (vec-set r1 slot (blank-prefix-line (at r1 slot) (vt100state-cursor-col st)))))))
-      (vt100state-with-ring st r2)))
-  (def- term-erase-scrollback ((st Vt100State)) -> Vt100State
-    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
-           (head (vt100state-ring-head st)) (crow (vt100state-cursor-row st))
-           (ccol (vt100state-cursor-col st)) (vrows (vt100state-view-rows st)))
-      (cond
-        ((fx<= stop 0)
-         (vt100state-with-scroll-offset (vt100state-with-screen-top st 0)
-           (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw 0 crow vrows))))
-        ((fx>= stop cnt)
-         (with-grid st (alloc-ring) 0 1 (vt100state-total-lines st) 0 crow ccol 0))
-        (t (with-grid st (clear-lines-loop (vt100state-ring st) head 0 stop)
-                      (mod (fx+ head stop) (VT-MAX-LINES)) (fx- cnt stop)
-                      (vt100state-total-lines st) 0 crow ccol
-                      (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw 0 crow vrows)))))))
-  (def- term-clear-to-eos ((st Vt100State)) -> Vt100State
-    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
-           (cur-li (fx+ stop (vt100state-cursor-row st)))
-           (vis-end (mini cnt (fx+ stop (vt100state-view-rows st)))))
-      (if (fx>= cur-li cnt) st
-        (let* ((slot (ring-slot st cur-li)) (ln (at (vt100state-ring st) slot))
-               (col (mini (vt100state-cursor-col st) (len (vtline-text ln))))
-               (r1 (vec-set (vt100state-ring st) slot
-                            (make-VtLine (sub (vtline-text ln) 0 col) (sub (vtline-attrs ln) 0 col)))))
-          (vt100state-with-ring st (clear-lines-loop r1 (vt100state-ring-head st) (fx+ cur-li 1) vis-end))))))
+    (let ((stop (vt100state-screen-top st)))
+      (vt100state-with-ring st
+        (clear-lines (vt100state-ring st) (vt100state-ring-head st) stop
+                     (mini (vt100state-ring-count st) (fx+ stop (vt100state-view-rows st)))))))
   (def- term-clear-line ((st Vt100State) (mode i64)) -> Vt100State
     (let ((cur-li (fx+ (vt100state-screen-top st) (vt100state-cursor-row st))))
       (if (fx>= cur-li (vt100state-ring-count st)) st
@@ -337,89 +408,74 @@
                                           (make-VtLine (sub txt 0 col) (sub ats 0 col))))
                           ((fx= mode 1) (blank-prefix-line ln (vt100state-cursor-col st)))
                           (t ln))))
-          (vt100state-with-ring st (vec-set (vt100state-ring st) slot upd))))))
+          (with-line st slot upd)))))
+  (def- term-clear-to-bos ((st Vt100State)) -> Vt100State
+    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
+           (cur-li (fx+ stop (vt100state-cursor-row st)))
+           (s1 (vt100state-with-ring st
+                 (clear-lines (vt100state-ring st) (vt100state-ring-head st) stop (mini cnt cur-li)))))
+      (if (fx>= cur-li cnt) s1 (term-clear-line s1 1))))
+  (def- term-erase-scrollback ((st Vt100State)) -> Vt100State
+    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
+           (head (vt100state-ring-head st)) (crow (vt100state-cursor-row st))
+           (ccol (vt100state-cursor-col st)) (vrows (vt100state-view-rows st)))
+      (cond
+        ((fx<= stop 0)
+         (with-grid st (vt100state-ring st) head cnt (vt100state-total-lines st) 0 crow ccol
+                    (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw 0 crow vrows))))
+        ((fx>= stop cnt)
+         (with-grid st (alloc-ring) 0 1 (vt100state-total-lines st) 0 crow ccol 0))
+        (t (with-grid st (clear-lines (vt100state-ring st) head 0 stop)
+                      (mod (fx+ head stop) (VT-MAX-LINES)) (fx- cnt stop)
+                      (vt100state-total-lines st) 0 crow ccol
+                      (clampi (vt100state-scroll-offset st) 0 (max-scroll-raw 0 crow vrows)))))))
+  (def- term-clear-to-eos ((st Vt100State)) -> Vt100State
+    (let* ((stop (vt100state-screen-top st)) (cnt (vt100state-ring-count st))
+           (cur-li (fx+ stop (vt100state-cursor-row st))))
+      (if (fx>= cur-li cnt) st
+        (let ((s1 (term-clear-line st 0)))
+          (vt100state-with-ring s1
+            (clear-lines (vt100state-ring s1) (vt100state-ring-head s1) (fx+ cur-li 1)
+                         (mini cnt (fx+ stop (vt100state-view-rows st)))))))))
   (def- term-tab ((st Vt100State)) -> Vt100State
     (let ((col (vt100state-cursor-col st)) (cols (vt100state-cols st)))
       (if (fx>= col cols) st
         (let* ((next-col (mini (fx* (fx+ (/ col (VT-TAB-WIDTH)) 1) (VT-TAB-WIDTH)) (fx- cols 1)))
                (crow (vt100state-cursor-row st)) (s1 (ensure-screen-row st crow))
                (slot (ring-slot s1 (fx+ (vt100state-screen-top s1) crow)))
-               (ln (at (vt100state-ring s1) slot)) (cur-len (len (vtline-text ln)))
-               (upd (if (fx> next-col cur-len)
-                      (let ((pad (fx- next-col cur-len)))
-                        (make-VtLine (cat (vtline-text ln) (repeat-byte 32 pad))
-                                     (cat (vtline-attrs ln) (repeat-byte (ATTR-DEFAULT) pad))))
-                      ln)))
-          (vt100state-with-cursor-col (vt100state-with-ring s1 (vec-set (vt100state-ring s1) slot upd))
-                                      next-col)))))
+               (ln (at (vt100state-ring s1) slot)))
+          (vt100state-with-cursor-col
+            (if (fx<= next-col (len (vtline-text ln))) s1 (with-line s1 slot (put-run-in-line ln next-col "" "")))
+            next-col)))))
 
   ;; Bounded total ANSI/VT100 CSI, SGR, C0, OSC, DCS, and intermediate escape stream parser.
-  (def- parse-csi-num-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end) acc
-      (let ((c (byte s i)))
-        (if (and (fx>= c 48) (fx<= c 57))
-          (parse-csi-num-loop s (fx+ i 1) end (mini (fx+ (fx* acc 10) (fx- c 48)) 9999)) acc))))
-  (def- parse-csi-num ((s str) (lo i64) (hi i64) (def-val i64)) -> i64
-    (if (fx>= lo hi) def-val (parse-csi-num-loop s lo hi 0)))
-  (def- find-semi ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) n) ((fx= (byte s i) 59) i) (t (find-semi s (fx+ i 1) n))))
-  (def- apply-sgr-code ((st Vt100State) (code i64)) -> Vt100State
-    (cond ((fx= code 0) (vt100state-with-bold (vt100state-with-fg-color st 0) nil))
-          ((fx= code 1) (vt100state-with-bold st t))
-          ((fx= code 22) (vt100state-with-bold st nil))
-          ((and (fx>= code 30) (fx<= code 37)) (vt100state-with-fg-color st (fx+ (fx- code 30) 1)))
-          ((fx= code 39) (vt100state-with-fg-color st 0))
-          ((and (fx>= code 90) (fx<= code 97)) (vt100state-with-fg-color st (fx+ (fx- code 90) 9)))
-          (t st)))
-  (def- skip-sgr-params ((buf str) (i i64) (n i64) (count i64)) -> i64
-    (if (or (fx<= count 0) (fx>= i n)) i
-      (let ((sep (find-semi buf i n)))
-        (if (fx>= sep n) n (skip-sgr-params buf (fx+ sep 1) n (fx- count 1))))))
-  (def- apply-sgr-loop ((st Vt100State) (buf str) (i i64) (n i64)) -> Vt100State
-    (let* ((sep (find-semi buf i n)) (code (parse-csi-num buf i sep 0)))
-      (if (and (or (fx= code 38) (fx= code 48) (fx= code 58)) (fx< sep n))
-        (let* ((sub-i (fx+ sep 1)) (mode (parse-csi-num buf sub-i (find-semi buf sub-i n) -1))
-               (after (cond ((fx= mode 5) (skip-sgr-params buf sub-i n 2))
-                            ((fx= mode 2) (skip-sgr-params buf sub-i n 4)) (t sub-i))))
-          (if (fx>= after n) st (apply-sgr-loop st buf after n)))
-        (let ((s1 (apply-sgr-code st code)))
-          (if (fx>= sep n) s1 (apply-sgr-loop s1 buf (fx+ sep 1) n))))))
-  (def- dispatch-csi ((st Vt100State) (params str) (final i64)) -> Vt100State
-    (let* ((s0 (set-esc st (ESC-NONE) "" 0)) (n (len params)) (cols (vt100state-cols s0))
-           (vrows0 (vt100state-view-rows s0))
-           (p1 (parse-csi-num params 0 (find-semi params 0 n) 0)))
-      (cond
-        ((and (fx> n 0) (fx>= (byte params 0) 60) (fx<= (byte params 0) 63)) s0)
-        ((fx= final 74)
-         (cond ((fx= p1 0) (term-clear-to-eos s0)) ((fx= p1 1) (term-clear-to-bos s0))
-               ((fx= p1 2) (term-erase-display-all s0)) ((fx= p1 3) (term-erase-scrollback s0)) (t s0)))
-        ((fx= final 75) (term-clear-line s0 p1))
-        ((or (fx= final 72) (fx= final 102))
-         (let* ((sep (find-semi params 0 n)) (row1 (parse-csi-num params 0 sep 1))
-                (col1 (if (fx< sep n) (parse-csi-num params (fx+ sep 1) (find-semi params (fx+ sep 1) n) 1) 1)))
-           (set-cursor-pos s0 (clampi (fx- row1 1) 0 (fx- vrows0 1)) (clampi (fx- col1 1) 0 (fx- cols 1)))))
-        ((or (fx= final 65) (fx= final 66))
-         (let ((d (maxi 1 (parse-csi-num params 0 (find-semi params 0 n) 1))))
-           (set-cursor-pos s0
-             (clampi (if (fx= final 65) (fx- (vt100state-cursor-row s0) d) (fx+ (vt100state-cursor-row s0) d))
-                     0 (fx- vrows0 1))
-             (mini (vt100state-cursor-col s0) (fx- cols 1)))))
-        ((fx= final 67)
-         (let* ((cur-c (vt100state-cursor-col s0))
-                (d (maxi 1 (parse-csi-num params 0 (find-semi params 0 n) 1))))
-           (set-cursor-pos s0 (vt100state-cursor-row s0)
-                           (if (fx>= cur-c cols) cur-c (clampi (fx+ cur-c d) 0 (fx- cols 1))))))
-        ((fx= final 68)
-         (let ((d (maxi 1 (parse-csi-num params 0 (find-semi params 0 n) 1))))
-           (set-cursor-pos s0 (vt100state-cursor-row s0)
-                           (clampi (fx- (mini (vt100state-cursor-col s0) (fx- cols 1)) d) 0 (fx- cols 1)))))
-        ((fx= final 109)
-         (if (fx= n 0) (vt100state-with-bold (vt100state-with-fg-color s0 0) nil)
-           (apply-sgr-loop s0 params 0 n)))
-        (t s0))))
+  ;; Run one complete control sequence whose parameters are buf[lo..n).
+  (def- dispatch-csi ((st Vt100State) (buf str) (lo i64) (n i64) (final i64)) -> Vt100State
+    (if (and (fx= final 109) (or (fx= lo n) (fx< (byte buf lo) 60)))
+      (bind ((fg i64) (bold bool)) (sgr-loop (vt100state-fg-color st) (vt100state-bold st) buf lo n)
+        (with-parser st fg bold (ESC-NONE) "" 0))
+      (let* ((s0 (set-esc st (ESC-NONE) "" 0)) (cols (vt100state-cols s0)) (vrows0 (vt100state-view-rows s0))
+             (sep (find-semi buf lo n)) (p1 (parse-csi-num buf lo sep 0))
+             (crow (vt100state-cursor-row s0)) (ccol (vt100state-cursor-col s0)) (d (maxi 1 p1)))
+        (cond
+          ((and (fx> n lo) (fx>= (byte buf lo) 60) (fx<= (byte buf lo) 63)) s0)
+          ((fx= final 74)
+           (cond ((fx= p1 0) (term-clear-to-eos s0)) ((fx= p1 1) (term-clear-to-bos s0))
+                 ((fx= p1 2) (term-erase-display-all s0)) ((fx= p1 3) (term-erase-scrollback s0)) (t s0)))
+          ((fx= final 75) (term-clear-line s0 p1))
+          ((or (fx= final 72) (fx= final 102))
+           (let ((col1 (if (fx< sep n) (parse-csi-num buf (fx+ sep 1) (find-semi buf (fx+ sep 1) n) 1) 1)))
+             (set-cursor-pos s0 (clampi (fx- d 1) 0 (fx- vrows0 1)) (clampi (fx- col1 1) 0 (fx- cols 1)))))
+          ((or (fx= final 65) (fx= final 66))
+           (set-cursor-pos s0 (clampi (if (fx= final 65) (fx- crow d) (fx+ crow d)) 0 (fx- vrows0 1))
+                           (mini ccol (fx- cols 1))))
+          ((fx= final 67)
+           (set-cursor-pos s0 crow (if (fx>= ccol cols) ccol (clampi (fx+ ccol d) 0 (fx- cols 1)))))
+          ((fx= final 68) (set-cursor-pos s0 crow (clampi (fx- (mini ccol (fx- cols 1)) d) 0 (fx- cols 1))))
+          (t s0)))))
   (def- exec-c0 ((st Vt100State) (b i64)) -> Vt100State
     (cond ((fx= b 13) (set-cursor-pos st (vt100state-cursor-row st) 0))
-          ((fx= b 10) (term-newline st))
+          ((fx= b 10) (term-newline st t))
           ((fx= b 8) (set-cursor-pos st (vt100state-cursor-row st)
                        (maxi 0 (fx- (mini (vt100state-cursor-col st) (fx- (vt100state-cols st) 1)) 1))))
           ((fx= b 9) (term-tab st))
@@ -441,11 +497,11 @@
         ((or (and (fx>= b 48) (fx<= b 57)) (fx= b 59)
              (and (fx= (len eb) 0) (fx>= b 60) (fx<= b 63)))
          (if (fx< (len eb) (VT-ESC-MAX))
-           (set-esc st (ESC-CSI) (cat eb (repeat-byte b 1)) (vt100state-esc-drain-len st))
+           (set-esc st (ESC-CSI) (cat eb (bytes-byte b)) (vt100state-esc-drain-len st))
            (set-esc st (ESC-CSI-IGNORE) "" 1)))
         ((or (and (fx>= b 32) (fx<= b 47)) (fx= b 58) (and (fx>= b 60) (fx<= b 63)))
          (set-esc st (ESC-CSI-IGNORE) "" 1))
-        ((and (fx>= b 64) (fx<= b 126)) (dispatch-csi st eb b))
+        ((and (fx>= b 64) (fx<= b 126)) (dispatch-csi st eb 0 (len eb) b))
         (t (set-esc st (ESC-NONE) "" 0)))))
   (def- handle-esc-drain ((st Vt100State) (es i64) (b i64)) -> Vt100State
     (let ((dl (vt100state-esc-drain-len st)) (dl1 (mini (fx+ (vt100state-esc-drain-len st) 1) (VT-DRAIN-MAX))))
@@ -467,30 +523,53 @@
                  ((fx= b 27) (set-esc st es "" dl1))
                  (t (set-esc st (if osc? (ESC-OSC) (ESC-DCS)) "" dl1)))))
         (t (set-esc st (ESC-NONE) "" 0)))))
-  (def- write-byte ((st Vt100State) (b i64)) -> Vt100State
-    (let ((es (vt100state-esc-state st)))
-      (cond
-        ((fx= es (ESC-NONE))
-         (cond ((fx= b 27) (set-esc st (ESC-SEEN) "" 0))
-               ((and (fx>= b 0) (fx<= b 31)) (exec-c0 st b))
-               ((and (fx>= b 32) (fx<= b 126)) (term-put-printable st b))
-               (t st)))
-        ((fx= es (ESC-SEEN)) (handle-esc-seen st b))
-        ((fx= es (ESC-CSI)) (handle-esc-csi st b))
-        (t (handle-esc-drain st es b)))))
+  (def- write-byte ((st Vt100State) (es i64) (b i64)) -> Vt100State
+    (cond
+      ((fx= es (ESC-NONE))
+       (cond ((fx= b 27) (set-esc st (ESC-SEEN) "" 0))
+             ((and (fx>= b 0) (fx<= b 31)) (exec-c0 st b))
+             (t st)))
+      ((fx= es (ESC-SEEN)) (handle-esc-seen st b))
+      ((fx= es (ESC-CSI)) (handle-esc-csi st b))
+      (t (handle-esc-drain st es b))))
+  ;; Bulk paths cover printable runs, multi-byte printable OSC/DCS payload, and whole in-buffer CSI sequences with
+  ;; plain parameters. Ignored high bytes in ESC-NONE skip straight ahead, and single-byte OSC/control bytes step inline.
   (def- write-str-loop ((st Vt100State) (s str) (i i64) (n i64)) -> Vt100State
-    (if (fx>= i n) st (write-str-loop (write-byte st (byte s i)) s (fx+ i 1) n)))
+    (if (fx>= i n) st
+      (let* ((b (byte s i)) (es (vt100state-esc-state st)))
+        (cond
+          ((fx= es (ESC-NONE))
+           (cond
+             ((and (fx>= b 32) (fx<= b 126))
+              (bind ((s1 Vt100State) (j i64)) (term-put-row st s i n t nil) (write-str-loop s1 s j n)))
+             ((fx> b 126) (write-str-loop st s (fx+ i 1) n))
+             ((fx= b 27)
+              (let ((f (csi-final s i n)))
+                (if (fx>= f 0)
+                  (write-str-loop (dispatch-csi st s (fx+ i 2) f (byte s f)) s (fx+ f 1) n)
+                  (write-str-loop (set-esc st (ESC-SEEN) "" 0) s (fx+ i 1) n))))
+             ((and (fx= b 10) (fx> (vt100state-cols st) 0) (fx< (fx+ i 1) n)
+                   (fx>= (byte s (fx+ i 1)) 32) (fx<= (byte s (fx+ i 1)) 126))
+              (bind ((s1 Vt100State) (j i64)) (term-put-row st s (fx+ i 1) n t t) (write-str-loop s1 s j n)))
+             (t (write-str-loop (exec-c0 st b) s (fx+ i 1) n))))
+          ((and (or (fx= es (ESC-OSC)) (fx= es (ESC-DCS)))
+                (fx>= b 32) (fx<= b 126) (fx< (fx+ i 1) n)
+                (fx>= (byte s (fx+ i 1)) 32) (fx<= (byte s (fx+ i 1)) 126))
+           (let ((e (run-end s (fx+ i 2) n)))
+             (write-str-loop (set-esc st es "" (mini (fx+ (vt100state-esc-drain-len st) (fx- e i)) (VT-DRAIN-MAX)))
+                             s e n)))
+          (t (write-str-loop (write-byte st es b) s (fx+ i 1) n))))))
   (def vt100-write-str ((st Vt100State) (s str)) -> Vt100State (write-str-loop st s 0 (len s)))
   (def vt100-write-line ((st Vt100State) (s str)) -> Vt100State
     (vt100-write-str (vt100-write-str st s) "\n"))
   (def- write-literal-loop ((st Vt100State) (s str) (i i64) (n i64)) -> Vt100State
-    (if (fx>= i n) st
-      (let ((c (byte s i)))
-        (write-literal-loop (if (and (fx>= c 32) (fx<= c 126)) (term-put-printable st c) st)
-                            s (fx+ i 1) n))))
+    (cond ((fx>= i n) st)
+          ((and (fx>= (byte s i) 32) (fx<= (byte s i) 126))
+           (bind ((s1 Vt100State) (j i64)) (term-put-row st s i n nil nil) (write-literal-loop s1 s j n)))
+          (t (write-literal-loop st s (fx+ i 1) n))))
   (def vt100-write-literal ((st Vt100State) (s str)) -> Vt100State (write-literal-loop st s 0 (len s)))
   (def vt100-write-literal-line ((st Vt100State) (s str)) -> Vt100State
-    (term-newline (vt100-write-literal st s)))
+    (term-newline (vt100-write-literal st s) t))
 
   ;; Interactive line editor, bounded 64-entry FIFO command history, and key dispatch.
   (def- copy-str-vec ((src (vec str)) (i i64) (n i64) (acc (vec str))) -> (vec str)
@@ -498,20 +577,18 @@
   (def- history-push-vec ((h (vec str)) (cmd str)) -> (vec str)
     (let ((n (len h))) (vec-push (if (fx< n (VT-MAX-HISTORY)) h (copy-str-vec h 1 n (vec))) cmd)))
   (def- set-ibuf ((st Vt100State) (buf str) (cur i64)) -> Vt100State
-    (vt100state-with-scroll-offset (vt100state-with-input-cursor (vt100state-with-input-buf st buf) cur) 0))
-  (def- set-icur ((st Vt100State) (cur i64)) -> Vt100State
-    (vt100state-with-scroll-offset (vt100state-with-input-cursor st cur) 0))
+    (with-editor st buf cur (vt100state-history st) (vt100state-hist-pos st) (vt100state-hist-saved st) 0))
+  (def- set-icur ((st Vt100State) (cur i64)) -> Vt100State (set-ibuf st (vt100state-input-buf st) cur))
   (def vt100-history-push ((st Vt100State) (cmd str)) -> Vt100State
     (let ((trimmed (trim-ascii (sanitize-ascii cmd (VT-MAX-INPUT)))))
       (if (fx= (len trimmed) 0) st
-        (vt100state-with-hist-saved
-          (vt100state-with-hist-pos
-            (vt100state-with-history st (history-push-vec (vt100state-history st) trimmed)) -1) ""))))
+        (with-editor st (vt100state-input-buf st) (vt100state-input-cursor st)
+                     (history-push-vec (vt100state-history st) trimmed) -1 "" (vt100state-scroll-offset st)))))
   (def vt100-input-char ((st Vt100State) (ch i64)) -> Vt100State
     (let* ((buf (vt100state-input-buf st)) (n (len buf)))
       (if (or (fx< ch 32) (fx> ch 126) (fx>= n (VT-MAX-INPUT))) st
         (let ((cur (clampi (vt100state-input-cursor st) 0 n)))
-          (set-ibuf st (cat (sub buf 0 cur) (repeat-byte ch 1) (sub buf cur n)) (fx+ cur 1))))))
+          (set-ibuf st (cat (sub buf 0 cur) (bytes-byte ch) (sub buf cur n)) (fx+ cur 1))))))
   (def vt100-input-backspace ((st Vt100State)) -> Vt100State
     (let* ((buf (vt100state-input-buf st)) (n (len buf)) (cur (clampi (vt100state-input-cursor st) 0 n)))
       (if (fx<= cur 0) st (set-ibuf st (cat (sub buf 0 (fx- cur 1)) (sub buf cur n)) (fx- cur 1)))))
@@ -572,13 +649,14 @@
 
   ;; Canonical state serialization and deterministic SHA-256 / 56-bit FNV-1a replay digests.
   (def- lp ((s str)) -> str (cat (str (len s)) ":" s ";"))
+  (def- push-lp! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb (str (len s))) 58) s) 59))
   (def- ser-lines-loop! ((sb !strbuf) (st Vt100State) (i i64) (cnt i64)) -> !strbuf
     (if (fx>= i cnt) sb
       (let ((ln (vt100-line-at st i)))
-        (ser-lines-loop! (strbuf-push-str! sb (cat (lp (vtline-text ln)) (lp (vtline-attrs ln))))
-                         st (fx+ i 1) cnt))))
+        (ser-lines-loop! (push-lp! (push-lp! sb (vtline-text ln)) (vtline-attrs ln)) st (fx+ i 1) cnt))))
   (def- ser-vec-loop! ((sb !strbuf) (v (vec str)) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n) sb (ser-vec-loop! (strbuf-push-str! sb (lp (at v i))) v (fx+ i 1) n)))
+    (if (fx>= i n) sb (ser-vec-loop! (push-lp! sb (at v i)) v (fx+ i 1) n)))
   (def vt100-serialize-state ((st Vt100State)) -> str
     (let* ((cnt (vt100state-ring-count st)) (h (vt100state-history st))
            (hdr (cat "VT100-STATE-V1|" (str cnt) "|" (str (vt100state-total-lines st)) "|"

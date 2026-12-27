@@ -215,12 +215,59 @@
                   "deterministic SHA-256 and FNV-1a state hashes")))
     7))
 
+;; Write s one byte at a time, so every sequence is split across calls.
+(def- write-bytewise ((st vt/Vt100State) (s str) (i i64)) -> vt/Vt100State
+  (if (fx>= i (len s)) st
+    (write-bytewise (vt/vt100-write-str st (sub s i (fx+ i 1))) s (fx+ i 1))))
+
+;; Bulk writes and bytewise writes of s must agree on the whole serialized state for one geometry.
+(def- need-split-parity ((cols i64) (rows i64) (s str) (msg str)) -> bool
+  (need (equal (vt/vt100-serialize-state (vt/vt100-write-str (vt/vt100-init-sized cols rows) s))
+               (vt/vt100-serialize-state (write-bytewise (vt/vt100-init-sized cols rows) s 0)))
+        msg))
+
+;; Test that bulk run, SGR, CR/LF, drain and CSI paths match the per-byte parser at every boundary.
+(def- test-bulk-write-parity () -> i64
+  (let* ((e (esc))
+         (z61 (rep-char "0" 61 "")) (z62 (cat z61 "0")) (z63 (cat z62 "0"))
+         (mixed (cat "row one " e "[1;32mok" e "[0m tail\r\nab" e "[31mcd\re" e "[7;93mfg\n\nx\ty"
+                     (bytes-byte 8) "z" (bytes-byte 127) "~" (bytes-byte 128) "w" (bytes-byte 255) "\n"
+                     e "[38;5;196;34mwide run past the right margin of the screen" e "[2;3Hq" e "[K" e "[1J"
+                     e "[?25l" e "[>1c" e "[=5m" e "[1:2m" e "[ q" e "(B" e "]0;ti tle" (bytes-byte 7) "after"
+                     e "P1$q" (bytes-byte 10) "payload" e "\\" e "[3J" e "[J" e "[99;999H!" e "[" z62 "31mA"
+                     e "[" z63 "32mB" e "[;mC" e "[;;33mD" e "[m;E" e "[31rF" e "[1;32~G"))
+         (_ (need-split-parity 80 24 mixed "bulk parity 80x24"))
+         (_ (need-split-parity 7 3 mixed "bulk parity 7x3 with wraps"))
+         (_ (need-split-parity 1 1 mixed "bulk parity 1x1"))
+         (_ (need-split-parity 256 128 (cat mixed mixed) "bulk parity 256x128"))
+         (_ (need-split-parity 9 4 (rep-char mixed 6 "") "bulk parity with a full scrollback ring"))
+         ;; Exact right margin: the wrap stays pending until the next printable byte, also across SGR.
+         (sm (vt/vt100-write-str (vt/vt100-init-sized 4 2) (cat "abcd" e "[31m")))
+         (_ (need (and (= (vt/vt100state-cursor-col sm) 4) (= (vt/vt100state-cursor-row sm) 0)
+                       (= (vt/vt100state-fg-color sm) 2))
+                  "pending wrap at the margin keeps the cursor and applies SGR"))
+         ;; The parameter cap admits 64 bytes and rejects 65.
+         (s64 (vt/vt100-write-str (vt/vt100-init) (cat e "[" z62 "31mA")))
+         (s65 (vt/vt100-write-str (vt/vt100-init) (cat e "[" z63 "31mA")))
+         (_ (need (and (= (vt/vt100state-fg-color s64) 2) (= (vt/vt100state-fg-color s65) 0)
+                       (equal (vt/vt100-line-text-at s65 0) "A"))
+                  "64-byte CSI applies and 65-byte CSI is ignored"))
+         ;; The OSC drain counter saturates at 256 however the payload is chunked.
+         (dr (vt/vt100-write-str (vt/vt100-init) (cat e "]" (rep-char "p" 255 ""))))
+         (_ (need (and (= (vt/vt100state-esc-drain-len dr) 255)
+                       (= (vt/vt100state-esc-drain-len (vt/vt100-write-str dr "qrs")) 256))
+                  "OSC drain length counts and saturates"))
+         (_ (need (= (vt/vt100-state-hash (vt/vt100-write-str (vt/vt100-init-sized 7 3) mixed)) 19828658557868520)
+                  "mixed stream keeps its pinned state hash")))
+    10))
+
 ;; Run all os.vt100 tests and print canonical pass marker.
 (def main () -> i64 !io
   (let* ((c1 (test-csi-sgr-and-drains))
          (c2 (test-scrollback-ring-and-resize))
          (c3 (test-line-editor-history-and-hash))
-         (tot (+ c1 (+ c2 c3))))
+         (cx (test-bulk-write-parity))
+         (tot (+ cx (+ c1 (+ c2 c3)))))
     (progn
       (print (cat "OS_VT100_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")

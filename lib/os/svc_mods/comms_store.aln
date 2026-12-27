@@ -246,18 +246,17 @@
                      (if (and hp (fx<= tn 1)) ""
                        (canon-phone-loop tr (if hp 1 0) tn hp nil 0 0 0 (strbuf-new tn))))))))))))
 
-  ;; Case-insensitive ASCII prefix and substring search helpers.
-  (def- match-ci-at ((hay str) (pos i64) (pat str) (j i64) (pn i64)) -> bool
-    (cond ((fx>= j pn) t)
-          ((not (fx= (lower-byte (byte hay (fx+ pos j))) (lower-byte (byte pat j)))) nil)
-          (t (match-ci-at hay pos pat (fx+ j 1) pn))))
-  (def- starts-with-ci? ((hay str) (pat str)) -> bool
-    (let ((pn (len pat))) (and (fx<= pn (len hay)) (match-ci-at hay 0 pat 0 pn))))
-  (def- contains-ci-loop ((hay str) (i i64) (hn i64) (pat str) (pn i64)) -> bool
-    (cond ((fx> (fx+ i pn) hn) nil) ((match-ci-at hay i pat 0 pn) t)
-          (t (contains-ci-loop hay (fx+ i 1) hn pat pn))))
-  (def- contains-ci? ((hay str) (pat str)) -> bool
-    (let ((pn (len pat))) (if (fx= pn 0) t (contains-ci-loop hay 0 (len hay) pat pn))))
+  ;; Case-insensitive ASCII match of lowercase pat[j..] against hay at pos (caller keeps pos + len in range).
+  (def- match-ci-at ((hay str) (pos i64) (pat str) (j i64)) -> bool
+    (cond ((fx>= j (len pat)) t)
+          ((not (fx= (lower-byte (byte hay pos)) (byte pat j))) nil)
+          (t (match-ci-at hay (fx+ pos 1) pat (fx+ j 1)))))
+  ;; First match of nonempty lowercase pat (first byte b0) in hay at i..last, or -1; 0 marks a prefix match.
+  (def- find-ci ((hay str) (i i64) (last i64) (b0 i64) (pat str)) -> i64
+    (cond ((fx> i last) -1)
+          ((and (fx= (lower-byte (byte hay i)) b0) (match-ci-at hay i pat 0)) i)
+          (t (find-ci hay (fx+ i 1) last b0 pat))))
+  (def- rank-ci ((hay str) (pat str)) -> i64 (find-ci hay 0 (fx- (len hay) (len pat)) (byte pat 0) pat))
 
   ;; Key validity, hex decoding, key derivation, HMAC-SHA256-CTR encryption, and EtM/thread MACs.
   (def- store-key-ok? ((st CommsStore)) -> bool
@@ -660,11 +659,10 @@
   (def- search-contacts-loop ((cs (vec Contact)) (q str) (i i64)
                               (pref (vec Contact)) (subs (vec Contact))) -> (vec Contact)
     (if (fx>= i (len cs)) (vec-concat-contacts pref subs 0)
-      (let* ((c (at cs i)) (nm (contact-name c)) (hd (contact-handle c)))
+      (let* ((c (at cs i)) (rn (rank-ci (contact-name c) q)) (rh (if (fx= rn 0) 0 (rank-ci (contact-handle c) q))))
         (cond
-          ((or (starts-with-ci? nm q) (starts-with-ci? hd q))
-           (search-contacts-loop cs q (fx+ i 1) (vec-push pref c) subs))
-          ((or (contains-ci? nm q) (contains-ci? hd q) (contains-ci? (contact-note c) q))
+          ((or (fx= rn 0) (fx= rh 0)) (search-contacts-loop cs q (fx+ i 1) (vec-push pref c) subs))
+          ((or (fx> rn 0) (fx> rh 0) (fx>= (rank-ci (contact-note c) q) 0))
            (search-contacts-loop cs q (fx+ i 1) pref (vec-push subs c)))
           (t (search-contacts-loop cs q (fx+ i 1) pref subs))))))
   (def- fav-first-loop ((cs (vec Contact)) (i i64)
@@ -682,7 +680,7 @@
          (err-res st (ERR-INVALID-INPUT) "contacts: invalid search query"))
         (t (let ((tq (trim-spaces query)) (cs (commsstore-contacts st)))
              (ok-res st (if (equal tq "") (fav-first-loop cs 0 (vec) (vec))
-                          (search-contacts-loop cs tq 0 (vec) (vec)))))))))
+                          (search-contacts-loop cs (lower-str tq) 0 (vec) (vec)))))))))
 
   ;; Independent outbound/inbound quota counters and authenticated message append helper.
   (def- msgs-has-outbound? ((msgs (vec Message)) (i i64)) -> bool

@@ -232,12 +232,40 @@
                   "(t, t) visible canon consent-fenced with precedence over locked")))
     16))
 
+;; Contact ids of a successful search, joined with commas in result order.
+(def- search-ids ((st cs/CommsStore) (q str)) -> str
+  (let ((r (cs/comms-contacts-search st (cs/CAP-ALL) q)))
+    (if (cs/commsresult-ok r) (join-ids (cs/commsresult-val r) 0 "") (cat "err" (str (cs/commsresult-err-code r))))))
+
+;; Join contact ids i.. with commas.
+(def- join-ids ((v (vec cs/Contact)) (i i64) (acc str)) -> str
+  (if (fx>= i (len v)) acc
+    (join-ids v (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (str (cs/contact-id (at v i)))))))
+
+;; Test search ranking: prefixes first, then interior and note matches, case-insensitively on letters only.
+(def- test-search-ranking () -> i64
+  (let* ((mk (lambda ((st cs/CommsStore) (nm str) (hd str) (nt str) (ts i64))
+               (cs/commsresult-store (cs/comms-contact-create st (cs/CAP-ALL) nm hd nt ts))))
+         (s1 (mk (cs/comms-store-init) "Bob Alba" "@bob" "likes ALPHA" 1000))
+         (s2 (mk s1 "ALBERT" "@z9" "x" 1001))
+         (s3 (mk s2 "aab" "@alb.er" "" 1002))
+         (_ (need (and (equal (search-ids s3 "aLb") "2,1,3") (equal (search-ids s3 "@ALB") "3")
+                       (equal (search-ids s3 "alpha") "1") (equal (search-ids s3 "AB") "3")
+                       (equal (search-ids s3 "albertx") "") (equal (search-ids s3 " bob ") "1"))
+                  "prefix, interior, note and miss ranking"))
+         ;; '@' (64), '[' (91), and '`' (96) must not fold with letters or each other.
+         (_ (need (and (equal (search-ids s3 "`z9") "") (equal (search-ids s3 "[") "") (equal (search-ids s3 "") "1,2,3")
+                       (equal (search-ids s3 (bytes-byte 9)) (cat "err" (str (cs/ERR-INVALID-INPUT)))))
+                  "only letters fold")))
+    2))
+
 ;; Execute all os.comms_store headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-handles-and-contacts))
          (b (test-messages-fsm-redaction-and-rotation))
-         (c (test-four-state-consent-lock-fence)))
+         (c (test-four-state-consent-lock-fence))
+         (d (test-search-ranking)))
     (progn
-      (print (cat "test_os_comms_store: " (str (+ a b c)) " checks passed"))
+      (print (cat "test_os_comms_store: " (str (+ (+ a b c) d)) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))

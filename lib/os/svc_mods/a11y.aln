@@ -91,13 +91,6 @@
   (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- max2 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; Convert bounded integer pixel coordinate px into 24.8 fixed-point (px * 256).
-  (def- fp256-from-px ((px i64)) -> i64
-    (cond
-      ((fx> px 4503599627370495) 1152921504606846975)
-      ((fx< px -4503599627370496) -1152921504606846976)
-      (t (fxshl px 8))))
-
   ;; Encode raw digest bytes s[i..n) into lowercase hex in sb and return 64-char SHA-256 hex.
   (def- hex-nib ((n i64)) -> i64 (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
   (def- bytes-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -171,10 +164,17 @@
       ((fx= (byte s lo) 32) (trim-spaces s (fx+ lo 1) hi))
       ((fx= (byte s (fx- hi 1)) 32) (trim-spaces s lo (fx- hi 1)))
       (t (sub s lo hi))))
+  ;; True when s[i..n) is printable ASCII with only single interior spaces, so cleaning would copy it as is.
+  (def- clean-ascii? ((s str) (i i64) (n i64) (prev-sp bool)) -> bool
+    (if (fx>= i n) (not prev-sp)
+      (let ((b (byte s i)))
+        (and (fx<= b 126) (if prev-sp (fx> b 32) (fx>= b 32)) (clean-ascii? s (fx+ i 1) n (fx= b 32))))))
   (def- clean-text ((raw str)) -> str
-    (let* ((end (min2 (len raw) (TEXT-MAX-SCAN)))
-           (out (sanitize-utf8 raw 0 end 0 t (strbuf-new (min2 end (TEXT-MAX-BYTES))))))
-      (trim-spaces out 0 (len out))))
+    (let ((n (len raw)))
+      (if (and (fx<= n (TEXT-MAX-BYTES)) (or (fx= n 0) (clean-ascii? raw 0 n t))) raw
+        (let* ((end (min2 n (TEXT-MAX-SCAN)))
+               (out (sanitize-utf8 raw 0 end 0 t (strbuf-new (min2 end (TEXT-MAX-BYTES))))))
+          (trim-spaces out 0 (len out))))))
   (def- clean-label ((raw str)) -> str
     (let ((cleaned (clean-text raw)))
       (if (and (fx> (len raw) 0) (equal cleaned "")) "unlabeled" cleaned)))
@@ -189,7 +189,8 @@
                       (t (clean-label (a11ynode-label nd)))))
            (hnt (if (or masked cbtn cdlg) "" (clean-text (a11ynode-hint nd))))
            (flg (if masked (fxor (a11ynode-flags nd) (FLAG-SENSITIVE-MASKED)) (a11ynode-flags nd))))
-      (a11ynode-with-flags (a11ynode-with-hint (a11ynode-with-label nd lbl) hnt) flg)))
+      (make-A11yNode (a11ynode-id nd) (a11ynode-parent-id nd) role lbl hnt (a11ynode-x nd) (a11ynode-y nd)
+                     (a11ynode-w nd) (a11ynode-h nd) flg (a11ynode-action-id nd))))
 
   ;; Validate node-local fields, bounding ids to [1, 2^53 - 1] and action ids to [0, 2^53 - 1].
   (def- valid-node? ((nd A11yNode)) -> bool
@@ -303,7 +304,7 @@
           (t (bind-consent-entries entries (fx+ i 1) dialog b allows denies))))))
 
   ;; Validate unique ids, root, and parent-before-child links; resolve ancestry in one pass.
-  (def- build-entries ((nodes (vec A11yNode)) (i i64) (index (map i64 i64))
+  (def- build-entries ((nodes (vec A11yNode)) (i i64) (index (!map i64 i64))
                        (entries (!vec TreeEntry)) (dialog i64) (vp-w i64) (vp-h i64)
                        (prompt (? ConsentPromptSpec))) -> (? A11yTree)
     (if (fx= i (len nodes))
@@ -318,12 +319,12 @@
                (if (null bound) nil (make-A11yTree bound index dialog -1 vp-w vp-h binding)))))))
       (let* ((nd (at nodes i)) (id (a11ynode-id nd)) (pid (a11ynode-parent-id nd))
              (root (fx= (a11ynode-role nd) (ROLE-ROOT)))
-             (modal (fx= (a11ynode-role nd) (ROLE-CONSENT-DIALOG))))
+             (modal (fx= (a11ynode-role nd) (ROLE-CONSENT-DIALOG))) (pi (map-get-or index pid -1)))
         (if (or (not (valid-node? nd)) (has index id)
-                (if (fx= i 0) (or (not root) (not (fx= pid 0))) (or root (not (has index pid))))
+                (if (fx= i 0) (or (not root) (not (fx= pid 0))) (or root (fx< pi 0)))
                 (and modal (fx>= dialog 0)))
           nil
-          (let* ((parent (if root nil (at entries (get index pid))))
+          (let* ((parent (if root nil (at entries pi)))
                  (in-dialog (or modal (and (not (null parent)) (treeentry-in-dialog parent))))
                  (clean (clean-node nd (and (not (null parent)) (private-node? (treeentry-node parent))))))
             (build-entries nodes (fx+ i 1) (put index id i)
@@ -400,35 +401,30 @@
         (let ((i (get index id))) (if (focusable-at? tree i) (a11ytree-with-focus tree i) tree))
         tree)))
 
-  ;; Exact 24.8 fixed-point hit-testing resolved front to back so children win over parents.
+  ;; Hit-testing resolved front to back so children win over parents. Node edges are whole pixels, so the
+  ;; floored pixel of a 24.8 point decides exactly.
   (def- hit? ((nd A11yNode) (x i64) (y i64)) -> bool
-    (and (fx>= x (fp256-from-px (a11ynode-x nd)))
-         (fx>= y (fp256-from-px (a11ynode-y nd)))
-         (fx< x (fp256-from-px (fx+ (a11ynode-x nd) (a11ynode-w nd))))
-         (fx< y (fp256-from-px (fx+ (a11ynode-y nd) (a11ynode-h nd))))))
+    (and (fx>= x (a11ynode-x nd)) (fx< x (fx+ (a11ynode-x nd) (a11ynode-w nd)))
+         (fx>= y (a11ynode-y nd)) (fx< y (fx+ (a11ynode-y nd) (a11ynode-h nd)))))
   (def- focus-hit ((tree A11yTree) (x i64) (y i64) (i i64)) -> A11yTree
     (cond
       ((fx< i 0) tree)
-      ((and (focusable-at? tree i) (hit? (treeentry-node (at (a11ytree-entries tree) i)) x y))
+      ((and (hit? (treeentry-node (at (a11ytree-entries tree) i)) x y) (focusable-at? tree i))
        (a11ytree-with-focus tree i))
       (t (focus-hit tree x y (fx- i 1)))))
 
   ;; Explore by touch/pointer in the live viewport (clipped to the modal dialog rect when present).
   (def a11y-focus-at-fp256 ((tree A11yTree) (x i64) (y i64)) -> A11yTree
-    (let ((dlg (a11ytree-dialog tree)))
-      (if (and (fx>= x 0) (fx>= y 0)
-               (fx< x (fp256-from-px (a11ytree-viewport-w tree)))
-               (fx< y (fp256-from-px (a11ytree-viewport-h tree)))
-               (or (fx< dlg 0) (hit? (treeentry-node (at (a11ytree-entries tree) dlg)) x y)))
-        (focus-hit tree x y (fx- (a11y-node-count tree) 1))
+    (let ((dlg (a11ytree-dialog tree)) (px (fxshr x 8)) (py (fxshr y 8)))
+      (if (and (fx>= x 0) (fx>= y 0) (fx< px (a11ytree-viewport-w tree)) (fx< py (a11ytree-viewport-h tree))
+               (or (fx< dlg 0) (hit? (treeentry-node (at (a11ytree-entries tree) dlg)) px py)))
+        (focus-hit tree px py (fx- (a11y-node-count tree) 1))
         tree)))
 
   ;; Role words for speech and stable JSON with explicit matching and neutral fallback.
   (def- role-name ((role i64)) -> str
-    (if (and (fx>= role 0) (fx< role 9))
-      (at (vec "root" "button" "text" "heading" "list item" "text input"
-               "consent dialog" "consent button" "pin key") role)
-      "unknown"))
+    (case role (0 "root") (1 "button") (2 "text") (3 "heading") (4 "list item") (5 "text input")
+      (6 "consent dialog") (7 "consent button") (8 "pin key") (else "unknown")))
 
   ;; Build one sanitized speech announcement, or empty string when unfocused. No spoken log is kept.
   (def a11y-announce-focused ((tree A11yTree)) -> str
@@ -499,10 +495,12 @@
             nil)))))
 
   ;; Serialize one public node to canonical JSON and emit public scene order omitting private nodes.
+  ;; JSON string for s, skipping the escaper for the common empty hint.
+  (def- quote-label ((s str)) -> str (if (fx= (len s) 0) "\"\"" (json/quote-str s)))
   (def- node-json ((nd A11yNode)) -> str
     (cat "{\"id\":" (str (a11ynode-id nd)) ",\"parentId\":" (str (a11ynode-parent-id nd))
-         ",\"role\":" (json/quote-str (role-name (a11ynode-role nd)))
-         ",\"label\":" (json/quote-str (a11ynode-label nd)) ",\"hint\":" (json/quote-str (a11ynode-hint nd))
+         ",\"role\":\"" (role-name (a11ynode-role nd))
+         "\",\"label\":" (quote-label (a11ynode-label nd)) ",\"hint\":" (quote-label (a11ynode-hint nd))
          ",\"bounds\":[" (str (a11ynode-x nd)) "," (str (a11ynode-y nd)) ","
          (str (a11ynode-w nd)) "," (str (a11ynode-h nd)) "],\"flags\":" (str (a11ynode-flags nd))
          ",\"actionId\":" (str (a11ynode-action-id nd)) "}"))
@@ -524,5 +522,6 @@
                           "," (json/quote-str (promptbinding-content-digest b)) "]")))
            (prefix (cat "{\"version\":1,\"viewport\":[" (str (a11ytree-viewport-w tree)) ","
                         (str (a11ytree-viewport-h tree)) "],\"focus\":" focus ",\"prompt\":" prompt ",\"nodes\":[")))
-      (nodes-json (a11ytree-entries tree) 0 0 (strbuf-push-str! (strbuf-new 256) prefix))))
+      (nodes-json (a11ytree-entries tree) 0 0
+        (strbuf-push-str! (strbuf-new (fx+ 256 (fx* (a11y-node-count tree) 192))) prefix))))
   (def a11y-state-digest ((tree A11yTree)) -> str (sha256-hex (a11y-export-json tree))))

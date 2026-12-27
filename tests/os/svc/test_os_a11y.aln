@@ -195,12 +195,45 @@
                           "reason-quoted mismatch rejected by binding-matches-policy?")))
             5))))))
 
+;; Announcement of a lone focusable text node with the given label (role word "text").
+(def- speak-label ((label str)) -> str
+  (let ((tr (a11y/a11y-build-tree
+              (vec (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "" "" 0 0 100 100 0 0)
+                   (a11y/make-A11yNode 2 1 (a11y/ROLE-TEXT) label "" 10 20 30 40 3 0)) 100 100 nil)))
+    (if (null tr) "nil" (a11y/a11y-announce-focused (a11y/a11y-focus-next tr)))))
+
+;; Build a string of n copies of s.
+(def- rep-str ((s str) (n i64) (acc str)) -> str (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+;; Test label cleaning shapes and exact fractional hit-test edges.
+(def- test-clean-labels-and-hit-edges () -> i64
+  (let* ((_ (need (and (equal (speak-label "Save file") "Save file, text") (equal (speak-label "") "text")
+                       (equal (speak-label " Save") "Save, text") (equal (speak-label "Save ") "Save, text")
+                       (equal (speak-label "Save  file") "Save file, text") (equal (speak-label "a\tb") "a b, text")
+                       (equal (speak-label (cat "a" (bytes-byte 127) "b")) "ab, text")
+                       (equal (speak-label " ") "unlabeled, text"))
+                  "label whitespace and control cleaning"))
+         (a256 (rep-str "abcd" 64 ""))
+         (_ (need (and (equal (speak-label a256) (cat a256 ", text")) (equal (speak-label (cat a256 "x")) (cat a256 ", text")))
+                  "256-byte label limit"))
+         (tr (a11y/a11y-build-tree
+               (vec (a11y/make-A11yNode 1 0 (a11y/ROLE-ROOT) "" "" 0 0 100 100 0 0)
+                    (a11y/make-A11yNode 2 1 (a11y/ROLE-BUTTON) "B" "" 10 20 30 40 3 0)) 100 100 nil)))
+    (if (null tr) (error "test_os_a11y FAIL: hit tree builds")
+      (let* ((hit (lambda ((x i64) (y i64)) (a11y/a11y-focused-id (a11y/a11y-focus-at-fp256 tr x y))))
+             (_ (need (and (= (hit 2560 5120) 2) (= (hit 2559 5120) 0) (= (hit 2560 5119) 0) (= (hit 10239 15359) 2)
+                           (= (hit 10240 15359) 0) (= (hit 10239 15360) 0) (= (hit -1 5120) 0)
+                           (= (hit 1152921504606846975 5120) 0))
+                      "24.8 hit edges are half open")))
+        3))))
+
 ;; Run all os.a11y tests and print canonical pass marker.
 (def main () -> i64 !io
   (let* ((c1 (test-tree-focus-and-masking))
          (c2 (test-parameterized-consent))
          (c3 (test-round1-regressions))
-         (tot (+ c1 (+ c2 c3))))
+         (cx (test-clean-labels-and-hit-edges))
+         (tot (+ cx (+ c1 (+ c2 c3)))))
     (progn
       (print (cat "OS_A11Y_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
