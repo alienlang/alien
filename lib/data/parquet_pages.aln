@@ -356,11 +356,12 @@
           ((fx< q 0) -1)
           ((fx= ft 0) q)
           ((or (fx= ft 1) (fx= ft 2)) (tc-skip-flat-struct s q end fid (fx- rem 1)))
-          ((fx= ft 3) (if (fx>= q end) -1 (tc-skip-flat-struct s (fx+ q 1) end fid (fx- rem 1))))
-          ((fx= ft 4) (let ((q2 (tc-skip-var s q end 0 3 3))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
-          ((fx= ft 5) (let ((q2 (tc-skip-var s q end 0 5 15))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
-          ((fx= ft 6) (let ((q2 (tc-skip-var s q end 0 10 1))) (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
-          ((fx= ft 7) (if (fx> (fx+ q 8) end) -1 (tc-skip-flat-struct s (fx+ q 8) end fid (fx- rem 1))))
+          ((or (fx= ft 3) (fx= ft 7))
+           (let ((q2 (fx+ q (if (fx= ft 3) 1 8)))) (if (fx> q2 end) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
+          ((and (fx>= ft 4) (fx<= ft 6))
+           (let ((q2 (tc-skip-var s q end 0 (cond ((fx= ft 4) 3) ((fx= ft 5) 5) (t 10))
+                                  (cond ((fx= ft 4) 3) ((fx= ft 5) 15) (t 1)))))
+             (if (fx< q2 0) -1 (tc-skip-flat-struct s q2 end fid (fx- rem 1)))))
           ((fx= ft 8)
            (bind ((q2 i64) (n i64)) (tc-uvar s q end 0 0)
              (if (or (fx< q2 0) (fx> n (fx- end q2))) -1 (tc-skip-flat-struct s (fx+ q2 n) end fid (fx- rem 1)))))
@@ -395,21 +396,13 @@
         ((and (fx= fid 1) (fx= ft 5))
          (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
            (if (fx< q2 0) (values -1 0 0) (fast-v2-hdr s q2 end fid v rows (fxor seen 1) comp))))
-        ((and (fx= fid 2) (fx= ft 5))
-         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
-           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 2) comp))))
         ((and (fx= fid 3) (fx= ft 5))
          (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
            (if (fx< q2 0) (values -1 0 0) (fast-v2-hdr s q2 end fid n v (fxor seen 4) comp))))
-        ((and (fx= fid 4) (fx= ft 5))
+        ((and (or (fx= fid 2) (fx= fid 4) (fx= fid 5) (fx= fid 6)) (fx= ft 5))
          (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
-           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 8) comp))))
-        ((and (fx= fid 5) (fx= ft 5))
-         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
-           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 16) comp))))
-        ((and (fx= fid 6) (fx= ft 5))
-         (bind ((q2 i64) (v i64)) (tc-pos-zz s q end)
-           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0) (fast-v2-hdr s q2 end fid n rows (fxor seen 32) comp))))
+           (if (or (fx< q2 0) (not (fx= v 0))) (values -1 0 0)
+             (fast-v2-hdr s q2 end fid n rows (fxor seen (fxshl 1 (fx- fid 1))) comp))))
         ((and (fx= fid 7) (or (fx= ft 1) (fx= ft 2)))
          (fast-v2-hdr s q end fid n rows seen (if (fx= ft 1) 1 0)))
         ((and (fx= fid 8) (fx= ft 12))
@@ -449,13 +442,21 @@
       (let ((sp (car xs)))
         (spans-comp-bytes (cdr xs) (fx+ acc (fx- (plainspan-e sp) (plainspan-q sp)))))))
 
+  ;; True when raw PLAIN bytes can hold n values of width tw (tw 0 is BYTE_ARRAY, at least a length each).
+  (def- plain-raw-ok? ((raw i64) (n i64) (tw i64)) -> bool
+    (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw))))
+
+  ;; Bytes a plain plan charges: inflated pages plus 8 bytes per entry (one more offset per byte-array page).
+  (def- plan-need ((inf i64) (cnt i64) (pages i64) (tw i64)) -> i64
+    (fx+ inf (fx* 8 (if (fx= tw 0) (fx+ cnt pages) cnt))))
+
   ;; Zero-alloc scan of all required PLAIN page headers across codecs 0 (UNCOMPRESSED), 1 (SNAPPY), 6 (ZSTD), 7 (LZ4_RAW),
   ;; handling both V1 and V2 pages (including V2 is_compressed=false pages) with exact budget and expansion-bomb checks.
   (def- scan-plain-lp ((s str) (p i64) (end i64) (cnt i64) (tw i64) (codec i64) (pmax i64) (rmax i64)
                        (entries i64) (pages i64) (raw-tot i64) (inf-tot i64) (mx-raw i64) (acc (list PlainSpan))) -> (? PlainPlan)
     (cond
       ((or (fx= p end) (and (fx= entries cnt) (pairp acc)))
-       (let ((need (fx+ inf-tot (fx* 8 (if (fx= tw 0) (fx+ cnt pages) cnt)))))
+       (let ((need (plan-need inf-tot cnt pages tw)))
          (if (and (fx= entries cnt) (pairp acc) (fx<= need rmax) (fx<= raw-tot (w/string-limit)))
            (make-plainplan (reverse acc) cnt raw-tot mx-raw (make-budget need pages cnt))
            nil)))
@@ -481,7 +482,7 @@
                               (or (fx= mg 4247762216) (fx= (fxand mg 4294967280) 407710288)))))
                       ((fx= codec 7) (fx<= raw (fx* 255 size)))
                       (t nil)))
-                  (tw-ok (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw)))))
+                  (tw-ok (plain-raw-ok? raw n tw)))
              (if (or (fx> raw (w/string-limit)) (not size-ok) (not tw-ok) (fx> (fx+ inf-tot inf) rmax))
                nil
                (scan-plain-lp s e end cnt tw codec pmax rmax (fx+ entries n) (fx+ pages 1)
@@ -522,14 +523,14 @@
         ((not (and (or (fx= kind 0) (fx= kind 3)) (match sub-h ((tc/Fields _m) t) (_ nil)) (crc? s q e h))) -1)
         ((fx= kind 0)
          (let ((n (m/i32-field sub-h 1)) (enc (m/i32-field sub-h 2)))
-           (if (and (fx> n 0) (fx= enc 0) (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw)))) n -1)))
+           (if (and (fx> n 0) (fx= enc 0) (plain-raw-ok? raw n tw)) n -1)))
         (t
          (let ((n (m/i32-field sub-h 1)) (nulls (m/i32-field sub-h 2)) (rows (m/i32-field sub-h 3))
                (enc (m/i32-field sub-h 4)) (dl (m/i32-field sub-h 5)) (rl (m/i32-field sub-h 6))
                (co (match (tc/field sub-h 7) ((tc/Missing) 1) ((tc/Flag z) (if z 1 0)) (_ -1))))
            (if (and (fx> n 0) (fx= nulls 0) (fx>= rows 0) (fx<= rows n) (fx= enc 0)
                     (fx= dl 0) (fx= rl 0) (fx= co 1)
-                    (if (fx= tw 0) (fx>= raw (fxshl n 2)) (fx= raw (fx* n tw))))
+                    (plain-raw-ok? raw n tw))
              n -1))))))
 
   ;; Validated Snappy header scan summary (raw-tot is total decompressed bytes across all pages).
@@ -541,7 +542,7 @@
                          (entries i64) (pages i64) (raw-tot i64) (acc (list SnappySpan))) -> (? SpHdrs)
     (cond
       ((or (fx= p end) (and (fx= entries cnt) (pairp acc)))
-       (let ((need (fx+ raw-tot (fx* 8 (if (fx= tw 0) (fx+ cnt pages) cnt)))))
+       (let ((need (plan-need raw-tot cnt pages tw)))
          (if (and (fx= entries cnt) (pairp acc) (fx<= need rmax) (fx<= raw-tot (w/string-limit)))
            (make-sphdrs pages need raw-tot (reverse acc)) nil)))
       ((or (fx> entries cnt) (fx>= pages pmax)) nil)
