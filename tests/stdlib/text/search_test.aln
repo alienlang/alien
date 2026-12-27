@@ -191,7 +191,7 @@
       (and (check-bmw-one-q idx (cdr pr))
            (check-bmw-queries idx vocab vlen (fx+ i 1) nq (car pr))))))
 
-;; Verifies Block-Max WAND exact top-k equivalence over 1,200 docs and 220 1..8-term queries.
+;; Verifies Block-Max WAND exact top-k equivalence over 1,200 docs and 220 queries, plus a filtered known term.
 (def- test-bmw-equivalence? () -> bool
   (let* ((vlen 250)
          (vocab (make-vocab 0 vlen nil))
@@ -205,7 +205,8 @@
               (match (bm25/bm25-search-filter idx "w0 w1 w5 w12" 10 even-p)
                 ((res/Err _e) nil)
                 ((res/Ok fh)
-                 (and (fx= (len fh) 10) (all-even-hits? fh))))))))))
+                 (and (fx= (len fh) 10) (all-even-hits? fh)))))
+            (test-bm25-one-term-filtered?))))))
 
 ;; True iff every Bm25Hit has an even doc-id.
 (def- all-even-hits? ((xs (list bm25/Bm25Hit))) -> bool
@@ -213,6 +214,79 @@
     ((null xs) t)
     ((not (fx= (fxand (bm25/bm25hit-id (car xs)) 1) 0)) nil)
     (t (all-even-hits? (cdr xs)))))
+
+;; Inserts hit into xs in score-descending order, breaking exact score ties by ascending doc-id.
+(def- insert-ref-bm25-hit ((hit bm25/Bm25Hit) (xs (list bm25/Bm25Hit))) -> (list bm25/Bm25Hit)
+  (cond
+    ((null xs) (list hit))
+    ((or (f64> (bm25/bm25hit-score hit) (bm25/bm25hit-score (car xs)))
+         (and (f64= (bm25/bm25hit-score hit) (bm25/bm25hit-score (car xs)))
+              (fx< (bm25/bm25hit-id hit) (bm25/bm25hit-id (car xs)))))
+     (cons hit xs))
+    (t (cons (car xs) (insert-ref-bm25-hit hit (cdr xs))))))
+
+;; Scores every visible doc with the naive oracle and ranks positive hits without production search.
+(def- ref-filtered-bm25-hits ((qtoks (list str)) (tdocs (vec (list str))) (n i64) (avg-dl f64) (k1 f64) (b f64)
+                              (filt (fn (i64) bool)) (d i64) (acc (list bm25/Bm25Hit))) -> (list bm25/Bm25Hit)
+  (cond
+    ((fx>= d n) acc)
+    ((not (funcall filt d)) (ref-filtered-bm25-hits qtoks tdocs n avg-dl k1 b filt (fx+ d 1) acc))
+    (t
+     (let* ((dtoks (vec-ref tdocs d))
+            (sc (ref-bm25-loop qtoks tdocs n avg-dl dtoks (len dtoks) k1 b 0.0)))
+       (ref-filtered-bm25-hits qtoks tdocs n avg-dl k1 b filt (fx+ d 1)
+                               (if (f64> sc 0.0) (insert-ref-bm25-hit (bm25/make-bm25hit d sc) acc) acc))))))
+
+;; Takes at most k hits from the naive oracle ranking.
+(def- take-ref-bm25-hits ((xs (list bm25/Bm25Hit)) (k i64) (acc (list bm25/Bm25Hit))) -> (list bm25/Bm25Hit)
+  (if (or (null xs) (fx<= k 0)) (reverse acc) (take-ref-bm25-hits (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+;; Makes one ordinary garden doc; docs 0..159 hold the query term and the rest give it a normal idf.
+(def- one-term-filtered-doc ((i i64)) -> str
+  (cond
+    ((fx>= i 160) "meadow lane stone river hill garden")
+    ;; The middle posting block scores uniformly low, so a full heap can prune it at k=8.
+    ((and (fx>= i 64) (fx< i 128)) "orchard meadow lane stone river hill")
+    ;; Odd leaders are hidden by the filter, while docs 130 and 146 are the visible tied leaders.
+    ((or (fx= (fxand i 1) 1) (member i (list 130 146))) "orchard orchard orchard orchard meadow lane")
+    ((member i (list 10 42 154)) "orchard orchard orchard meadow lane stone")
+    ((fx= i 26) "orchard orchard orchard meadow lane stone river hill garden valley stream field")
+    ((member i (list 50 62)) "orchard orchard meadow lane stone river hill garden valley stream field bridge")
+    ((member i (list 4 18 34 58 138)) "orchard orchard meadow lane stone river")
+    (t "orchard meadow lane stone river hill")))
+
+;; Builds the fixed corpus for filtered single-term search.
+(def- one-term-filtered-docs ((i i64) (n i64) (acc (list str))) -> (vec str)
+  (if (fx>= i n) (apply vec (reverse acc)) (one-term-filtered-docs (fx+ i 1) n (cons (one-term-filtered-doc i) acc))))
+
+;; Requires filtered search at k to match the naive ranking's scores, order, and pinned visible doc-ids.
+(def- check-one-term-filtered-k? ((idx bm25/Bm25Index) (q str) (ranked (list bm25/Bm25Hit))
+                                  (filt (fn (i64) bool)) (k i64) (want (list i64))) -> bool
+  (match (bm25/bm25-search-filter idx q k filt)
+    ((res/Ok hits) (and (bm25-hits-eq? hits (take-ref-bm25-hits ranked k nil)) (equal (bm25-ids hits nil) want)))
+    (_ nil)))
+
+;; Covers filtered search for one known term across three posting blocks, with excluded leaders and exact
+;; ties at both cutoffs; k=8 prunes the low-scoring middle block, while k=12 has to scan it.
+(def test-bm25-one-term-filtered? () -> bool
+  (let* ((docs (one-term-filtered-docs 0 200 nil))
+         (cfg (bm25/default-bm25-config))
+         (even-p (lambda ((d i64)) -> bool (fx= (fxand d 1) 0))))
+    (match (bm25/bm25-build-cfg docs cfg)
+      ((res/Err _e) nil)
+      ((res/Ok idx)
+       (let* ((n (vec-len docs))
+              (to (bm25/bm25config-tok-opts cfg))
+              (tdocs (tok-all-docs docs to 0 n nil))
+              (avg-dl (f64/ (f64 (ref-tot-toks tdocs 0 n 0)) (f64 n)))
+              (ranked (ref-filtered-bm25-hits (bm25/tokenize-opts "orchard" to) tdocs n avg-dl
+                                              (bm25/bm25config-k1 cfg) (bm25/bm25config-b cfg) even-p 0 nil))
+              (tid (bm25/bm25-lookup-term idx "orchard")))
+         (and (fx>= tid 0)
+              (fx= (bm25/bm25-term-df idx tid) 160)
+              (check-one-term-filtered-k? idx "orchard" ranked even-p 8 (list 130 146 10 42 154 4 18 34))
+              (check-one-term-filtered-k? idx "orchard" ranked even-p 12
+                                          (list 130 146 10 42 154 4 18 34 58 138 26 50))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; BM25 feature suite: Unicode, stemmer, phrase, boolean, prefix, fuzzy, codec
