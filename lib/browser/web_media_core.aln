@@ -72,30 +72,20 @@
                       (t (strbuf-push-str! s0 "&quot;")))))
               (xml-esc-go s (fx+ p 1) n in-attr cap s1)))))))
 
-  ;; Zero-alloc ASCII case-insensitive equality of s[0..n) against lowercase ASCII literal pat[0..n).
-  (def- ci-eq? ((s str) (pat str) (k i64) (n i64)) -> bool
-    (cond
-      ((fx>= k n) t)
-      ((let ((b (byte s k)) (p (byte pat k)))
-         (or (fx= b p) (and (fx>= p 97) (fx<= p 122) (fx= (fxor b 32) p))))
-       (ci-eq? s pat (fx+ k 1) n))
-      (t nil)))
-
+  ;; True for `on*` handlers and namespace declarations, which are dropped from serialized SVG.
   (def- unsafe-svg-attr? ((k str)) -> bool
     (let ((n (len k)))
       (cond
         ((fx< n 2) nil)
         ((and (fx= (fxor (byte k 0) 32) 111) (fx= (fxor (byte k 1) 32) 110)) t)
-        ((fx= n 5) (ci-eq? k "xmlns" 0 5))
-        ((fx= n 11) (ci-eq? k "xmlns:xlink" 0 11))
+        ((fx= n 5) (_cu/ci-match? k 0 "xmlns" 0 5))
+        ((fx= n 11) (_cu/ci-match? k 0 "xmlns:xlink" 0 11))
         (t nil))))
 
+  ;; True for elements that could run script or embed HTML.
   (def- unsafe-svg-tag? ((tg str)) -> bool
     (let ((n (len tg)))
-      (cond
-        ((fx= n 6) (ci-eq? tg "script" 0 6))
-        ((fx= n 13) (ci-eq? tg "foreignobject" 0 13))
-        (t nil))))
+      (or (and (fx= n 6) (_cu/ci-match? tg 0 "script" 0 6)) (and (fx= n 13) (_cu/ci-match? tg 0 "foreignobject" 0 13)))))
 
   ;; Shared single-attribute serializer (` k="v"`).
   (def- ser-attr! ((sb !strbuf) (k str) (v str) (cap i64)) -> !strbuf
@@ -112,6 +102,14 @@
         (ser-map-attrs attrs (cdr ks) cap
           (if (unsafe-svg-attr? k) sb (ser-attr! sb k (get attrs k) cap))))))
 
+  ;; Append `</tg>`.
+  (def- close-tag! ((sb !strbuf) (tg str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "</") tg) 62))
+
+  ;; Finished markup, or `""` when it is empty or was cut off at `cap` bytes.
+  (def- ser-done ((sb !strbuf) (cap i64)) -> str
+    (let ((n (strbuf-len sb))) (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))
+
   ;; Explicit stack frame for strictly self-tail-recursive LegacyNode SVG serialization (O(1) stack).
   (struct LegSerFrame (tag str) (rest (list lh/LegacyNode)))
 
@@ -121,11 +119,8 @@
       ((null ks)
        (if (null stk)
          sb
-         (let* ((fr (car stk))
-                ((s1 !strbuf) (strbuf-push-str! sb "</"))
-                ((s2 !strbuf) (strbuf-push-str! s1 (legserframe-tag fr)))
-                ((s3 !strbuf) (strbuf-push-byte! s2 62)))
-           (ser-legacy-iter (legserframe-rest fr) (cdr stk) (fx- depth 1) cap s3))))
+         (let ((fr (car stk)))
+           (ser-legacy-iter (legserframe-rest fr) (cdr stk) (fx- depth 1) cap (close-tag! sb (legserframe-tag fr))))))
       ((fx> depth 64) (ser-legacy-iter nil stk depth cap sb))
       (t
        (let* ((nd (car ks)) (rst (cdr ks)) (tg (lh/legacynode-tag nd)))
@@ -148,11 +143,7 @@
 
   (def web-serialize-svg-node ((nd lh/LegacyNode) (max-bytes i64)) -> str
     (let ((cap (_cu/clampi max-bytes 0 262144)))
-      (if (fx<= cap 0)
-        ""
-        (let* (((sb !strbuf) (ser-legacy-iter (list nd) nil 0 cap (strbuf-new 256)))
-               (n (strbuf-len sb)))
-          (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))))
+      (if (fx<= cap 0) "" (ser-done (ser-legacy-iter (list nd) nil 0 cap (strbuf-new 256)) cap))))
 
   (def- ser-h5-attrs ((ps (list (pair str str))) (cap i64) (sb !strbuf)) -> !strbuf
     (if (or (null ps) (fx>= (strbuf-len sb) cap))
@@ -170,11 +161,8 @@
       ((null ks)
        (if (null stk)
          sb
-         (let* ((fr (car stk))
-                ((s1 !strbuf) (strbuf-push-str! sb "</"))
-                ((s2 !strbuf) (strbuf-push-str! s1 (h5serframe-tag fr)))
-                ((s3 !strbuf) (strbuf-push-byte! s2 62)))
-           (ser-h5-iter doc (h5serframe-rest fr) (cdr stk) (fx- depth 1) cap s3))))
+         (let ((fr (car stk)))
+           (ser-h5-iter doc (h5serframe-rest fr) (cdr stk) (fx- depth 1) cap (close-tag! sb (h5serframe-tag fr))))))
       ((fx> depth 64) (ser-h5-iter doc nil stk depth cap sb))
       (t
        (let* ((nid (car ks)) (rst (cdr ks)) (kd (h5/html-node-kind doc nid)))
@@ -199,11 +187,7 @@
 
   (def web-serialize-h5-svg ((doc h5/HtmlDoc) (nid i64) (max-bytes i64)) -> str
     (let ((cap (_cu/clampi max-bytes 0 262144)))
-      (if (or (fx<= cap 0) (fx< nid 0))
-        ""
-        (let* (((sb !strbuf) (ser-h5-iter doc (list nid) nil 0 cap (strbuf-new 256)))
-               (n (strbuf-len sb)))
-          (if (or (fx= n 0) (fx>= n cap)) "" (strbuf-to-str sb))))))
+      (if (or (fx<= cap 0) (fx< nid 0)) "" (ser-done (ser-h5-iter doc (list nid) nil 0 cap (strbuf-new 256)) cap))))
 
   ;; Stream each inline payload into the response without an intermediate escaped copy.
   (def- inl-items-go ((doc h5/HtmlDoc) (ds (list wmc/InlineMediaDesc)) (first bool) (sb !strbuf)) -> str

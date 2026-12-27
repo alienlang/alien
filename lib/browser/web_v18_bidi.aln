@@ -6,7 +6,7 @@
 ;;; (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`).
 
 (module browser.web_v18_bidi
-  (export BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic FltState v18-flt-add v18-flt-q v18-flt-band-h emit-run! v18-strip-shy)
+  (export BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic FltState v18-flt-add v18-flt-q v18-flt-band-h emit-run! v18-strip-shy)
 
   (import browser.verify_sec_v18 :as vs18)
   (import browser.limits :as lim)
@@ -14,23 +14,12 @@
   (import html5_ent :as h5e)
   (import common_util :as _cu)
 
-  ;; Out-of-line list head/tail and pair field reads (deduplicates inline Wasm32 `-O1` shape guards and loop-tail copies).
-  (def- (hd a) ((xs (list a))) -> a (if (eq xs "") (hd xs) (car xs)))
-  (def- (tl a) ((xs (list a))) -> (list a) (if (eq xs "") (tl xs) (cdr xs)))
-  (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
-  (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-
   ;; Compact UAX #9 class constants.
   (def- BIDI-CLS-L () -> i64 0)
   (def- BIDI-CLS-R () -> i64 1)
   (def- BIDI-CLS-AL () -> i64 2)
   (def- BIDI-CLS-EN () -> i64 3)
   (def- BIDI-CLS-AN () -> i64 4)
-  (def- BIDI-CLS-PDF () -> i64 16)
-  (def- BIDI-CLS-LRI () -> i64 17)
-  (def- BIDI-CLS-RLI () -> i64 18)
-  (def- BIDI-CLS-FSI () -> i64 19)
-  (def- BIDI-CLS-PDI () -> i64 20)
 
   ;; Packed BiDi status stack entry: `level:0..7 | kind:8..9 (0=EMBED, 1=OVERRIDE, 2=ISOLATE) | ovr:10..11`.
   (type BidiEntry i64)
@@ -108,7 +97,7 @@
       (if (null es)
         st
         (let* ((fl (bidistack-scope-floor st))
-               (lv (bidientry-level (hd es)))
+               (lv (bidientry-level (lim/lim-hd es)))
                (nxt (if rtl (fxor (fx+ lv 1) 1) (fxand (fx+ lv 2) -2)))
                (iov (bidistack-iov st)))
           (if (and (fx<= iov 0) (fx>= 0 (bidistack-eov st)) (fx<= nxt 125))
@@ -121,40 +110,34 @@
   (def- v18-bidi-push-isolate ((st BidiStack) (rtl bool)) -> BidiStack
     (push-lvl st rtl 2 0))
 
-  ;; Internal PDF pop avoiding exported entry guards on intra-module calls.
-  (def- pop-pdf-go ((st BidiStack)) -> BidiStack
+  ;; PDF only pops non-isolate entries strictly above `scope_floor`; never leaks past `scope_floor` or an isolate.
+  (def- v18-bidi-pop-pdf ((st BidiStack)) -> BidiStack
     (let ((e0 (bidistack-eov st))) (cond
       ((fx> (bidistack-iov st) 0) st)
       ((fx> e0 0)
        (make-bidistack (bidistack-entries st) (bidistack-scope-floor st) (fx- e0 1) 0))
       (t
        (let ((es (bidistack-entries st)))
-         (if (and (not (null es)) (fx> (len es) (bidistack-scope-floor st)) (not (fx= (bidientry-kind (hd es)) 2)))
-           (make-bidistack (kd es) (bidistack-scope-floor st) 0 0)
+         (if (and (not (null es)) (fx> (len es) (bidistack-scope-floor st)) (not (fx= (bidientry-kind (lim/lim-hd es)) 2)))
+           (make-bidistack (lim/lim-kd es) (bidistack-scope-floor st) 0 0)
            st))))))
-
-  ;; PDF only pops non-isolate entries strictly above `scope_floor`; never leaks past `scope_floor` or an isolate.
-  (def- v18-bidi-pop-pdf ((st BidiStack)) -> BidiStack (pop-pdf-go st))
 
   ;; Pop through nearest isolate strictly above `floor`, returning `orig` unchanged if none exists.
   (def- pop-to-iso ((es (list BidiEntry)) (floor i64) (orig (list BidiEntry))) -> (list BidiEntry)
     (cond
       ((or (null es) (fx<= (len es) floor)) orig)
-      ((fx= (bidientry-kind (hd es)) 2) (tl es))
-      (t (pop-to-iso (tl es) floor orig))))
-
-  ;; Internal PDI pop avoiding exported entry guards on intra-module calls.
-  (def- pop-pdi-go ((st BidiStack)) -> BidiStack
-    (if (fx> (bidistack-iov st) 0)
-      (make-bidistack (bidistack-entries st) (bidistack-scope-floor st) (bidistack-eov st) (fx- (bidistack-iov st) 1))
-      (let* ((fl (bidistack-scope-floor st)) (es (bidistack-entries st)) (es1 (pop-to-iso es fl es)))
-        (if (eq es1 es) st (make-bidistack es1 fl 0 0)))))
+      ((fx= (bidientry-kind (lim/lim-hd es)) 2) (lim/lim-tl es))
+      (t (pop-to-iso (lim/lim-tl es) floor orig))))
 
   ;; PDI decrements `iov` or pops back through the nearest isolate strictly above `scope_floor`.
-  (def- v18-bidi-pop-pdi ((st BidiStack)) -> BidiStack (pop-pdi-go st))
+  (def- v18-bidi-pop-pdi ((st BidiStack)) -> BidiStack
+    (let ((iov (bidistack-iov st))) (if (fx> iov 0)
+      (make-bidistack (bidistack-entries st) (bidistack-scope-floor st) (bidistack-eov st) (fx- iov 1))
+      (let* ((fl (bidistack-scope-floor st)) (es (bidistack-entries st)) (es1 (pop-to-iso es fl es)))
+        (if (eq es1 es) st (make-bidistack es1 fl 0 0))))))
 
   (def- unwind-to-floor ((es (list BidiEntry)) (fl i64)) -> (list BidiEntry)
-    (if (or (null es) (null (tl es)) (fx<= (len es) fl)) es (unwind-to-floor (tl es) fl)))
+    (if (or (null es) (null (lim/lim-tl es)) (fx<= (len es) fl)) es (unwind-to-floor (lim/lim-tl es) fl)))
 
   ;; Close an inline element scope: unwind stack to exact `scope_floor` and restore parent counters
   ;; (enforced via extracted Lean Contract #86 `sec-bidi-rtl-v18-ok`; fails closed to base stack on invalid args).
@@ -186,9 +169,6 @@ stop-pdi?))))))
       ((fx>= cnt 16384) (cons (lim/lim-rev->vec acc) t))
       (t (let ((r (w17/v17-cp-next s i n))) (decode-cps-pair s (cdr r) n (fx+ cnt 1) (cons (car r) acc))))))
 
-  (def- decode-cps-go ((s str) (i i64) (n i64) (cnt i64) (acc (list i64))) -> (vec i64)
-    (ka (decode-cps-pair s i n cnt acc)))
-
   (def- compute-fsi-dirs-go ((cps (vec i64)) (i i64) (n i64) (stk (list i64)) (out !u8-vec)) -> u8-vec
     (if (fx>= i n)
       out
@@ -196,37 +176,38 @@ stop-pdi?))))))
              (e0 (fx+ i 1)))
         (cond
 ((inr? cls 17 19) (compute-fsi-dirs-go cps e0 n (cons (if (fx= cls 19) i -1) stk) out))
-((fx= cls 20) (compute-fsi-dirs-go cps e0 n (if (not (null stk)) (tl stk) nil) out))
-((and (not (null stk)) (fx>= (hd stk) 0) (fx<= cls 2))
-(compute-fsi-dirs-go cps e0 n (cons -1 (tl stk)) (if (fx= cls 0) out (u8-vec-set out (hd stk) 1))))
+((fx= cls 20) (compute-fsi-dirs-go cps e0 n (if (not (null stk)) (lim/lim-tl stk) nil) out))
+((and (not (null stk)) (fx>= (lim/lim-hd stk) 0) (fx<= cls 2))
+(compute-fsi-dirs-go cps e0 n (cons -1 (lim/lim-tl stk)) (if (fx= cls 0) out (u8-vec-set out (lim/lim-hd stk) 1))))
 (t (compute-fsi-dirs-go cps e0 n stk out))))))
 
   (def- resolve-go ((cps (vec i64)) (i i64) (n i64) (st BidiStack) (fsi-dirs (? u8-vec)) (acc (list i64))) -> (vec i64)
     (if (fx>= i n)
       (lim/lim-rev->vec acc)
-      (let* ((cls (v18-bidi-class (w17/v17-vi cps i))) (top (hd (bidistack-entries st)))
-             (lv (bidientry-level top)) (fd (if (and (null fsi-dirs) (fx= cls 19)) (compute-fsi-dirs-go cps i n nil (u8-vec-make n 0)) fsi-dirs))
-              (ovr (bidientry-ovr top))
-             (st1 (cond ((inr? cls 12 15)
-                         (let ((rtl (fx= (fxand cls 1) 1)) )
-                           (push-lvl st rtl (if (fx>= cls 14) 1 0) (if (fx>= cls 14) (if rtl 2 1) 0))))
-                        ((fx= cls 16) (pop-pdf-go st))
-                        ((inr? cls 17 19)
-                         (push-lvl st (if (fx= cls 19) (and (not (null fd)) (fx= (u8-vec-ref fd i) 1)) (fx= cls 18)) 2 0))
-                        ((fx= cls 20) (pop-pdi-go st))
-                        (t st)))
+      (let* ((cls (v18-bidi-class (w17/v17-vi cps i))) (top (lim/lim-hd (bidistack-entries st)))
+             (lv (bidientry-level top)) (ovr (bidientry-ovr top))
              (rlv (if (fx>= cls 12) lv
                     (let* ((eff (cond ((fx= ovr 1) 0) ((fx= ovr 2) 1) (t cls))) (odd? (fx= (fxand lv 1) 1))
                            (r0 (let ((e0 (not odd?))) (cond ((and e0 (or (fx= eff 1) (fx= eff 2))) (fx+ lv 1))
                                      ((and e0 (fx= eff 4)) (fx+ lv 2))
                                      ((and odd? (or (fx= eff 0) (fx= eff 3) (fx= eff 4))) (fx+ lv 1))
                                      (t lv)))))
-                      (if (fx<= r0 127) r0 127)))))
-        (resolve-go cps (fx+ i 1) n st1 fd (cons rlv acc)))))
+                      (if (fx<= r0 127) r0 127))))
+             (fd (if (and (null fsi-dirs) (fx= cls 19)) (compute-fsi-dirs-go cps i n nil (u8-vec-make n 0)) fsi-dirs)))
+        (resolve-go cps (fx+ i 1) n
+          (cond ((inr? cls 12 15)
+                 (let ((rtl (fx= (fxand cls 1) 1)))
+                   (push-lvl st rtl (if (fx>= cls 14) 1 0) (if (fx>= cls 14) (if rtl 2 1) 0))))
+                ((fx= cls 16) (v18-bidi-pop-pdf st))
+                ((inr? cls 17 19)
+                 (push-lvl st (if (fx= cls 19) (and (not (null fd)) (fx= (u8-vec-ref fd i) 1)) (fx= cls 18)) 2 0))
+                ((fx= cls 20) (v18-bidi-pop-pdi st))
+                (t st))
+          fd (cons rlv acc)))))
 
   ;; Resolve per-codepoint embedding levels for UTF-8 string `s` (bounded to 16,384 codepoints).
   (def- v18-bidi-resolve-levels ((s str) (base-rtl bool)) -> (vec i64)
-    (let ((cps (decode-cps-go s 0 (len s) 0 nil)))
+    (let ((cps (lim/lim-ka (decode-cps-pair s 0 (len s) 0 nil))))
       (resolve-go cps 0 (len cps) (v18-bidi-stack-new base-rtl) nil nil)))
 
   ;; Clamp caller-supplied bidi level to [0, 127] so L2 passes stay strictly O(127 * runs) bounded.
@@ -246,10 +227,10 @@ stop-pdi?))))))
   ;; pushing `(reverse seg)` onto `out` reverses `seg` exactly once in final visual order).
   (def- rev-sub-at ((rs (list BidiRun)) (lv i64) (seg (list BidiRun)) (out (list BidiRun))) -> (list BidiRun)
     (if (not (null rs))
-      (let ((r (hd rs)))
+      (let ((r (lim/lim-hd rs)))
         (if (fx< (bidirundata-level r) lv)
-          (rev-sub-at (tl rs) lv nil (cons r (lim/lim-rev-cat seg out)))
-          (rev-sub-at (tl rs) lv (cons r seg) out)))
+          (rev-sub-at (lim/lim-tl rs) lv nil (cons r (lim/lim-rev-cat seg out)))
+          (rev-sub-at (lim/lim-tl rs) lv (cons r seg) out)))
       (lim/lim-rv (lim/lim-rev-cat seg out))))
 
   (def- l2-pass-go ((rs (list BidiRun)) (lv i64) (min-odd i64)) -> (list BidiRun)
@@ -258,8 +239,8 @@ stop-pdi?))))))
   ;; Single-pass max level (`0..7`) and min odd level (`8..15`) across `BidiRun` list `xs`.
   (def- runs-minmax ((xs (list BidiRun)) (mx i64) (mo i64)) -> i64
     (if (null xs) (fxor mx (fxshl mo 8))
-      (let ((l (bidirundata-level (hd xs))))
-        (runs-minmax (tl xs) (if (fx> l mx) l mx) (if (and (fx= (fxand l 1) 1) (fx< l mo)) l mo)))))
+      (let ((l (bidirundata-level (lim/lim-hd xs))))
+        (runs-minmax (lim/lim-tl xs) (if (fx> l mx) l mx) (if (and (fx= (fxand l 1) 1) (fx< l mo)) l mo)))))
 
   ;; Group contiguous level runs and apply UAX #9 L2 subrange reversals from max level down to min odd level.
   (def- v18-bidi-reorder-runs ((lvs (vec i64))) -> (list BidiRun)
@@ -283,8 +264,8 @@ stop-pdi?))))))
   (def- emit-runs! ((cps (vec i64)) (rs (list BidiRun)) (sb !strbuf)) -> str
     (if (null rs)
       (strbuf-to-str sb)
-      (let* ((r (hd rs)) (en (bidirundata-end r)) (st (bidirundata-start r)) (odd? (fx= (fxand (bidirundata-level r) 1) 1)))
-        (emit-runs! cps (tl rs)
+      (let* ((r (lim/lim-hd rs)) (en (bidirundata-end r)) (st (bidirundata-start r)) (odd? (fx= (fxand (bidirundata-level r) 1) 1)))
+        (emit-runs! cps (lim/lim-tl rs)
           (emit-run! cps (if odd? (fx- en 1) st) (if odd? (fx- st 1) en) (if (not odd?) 1 -1) sb)))))
 
   ;; Visual-order UTF-8 text via bounded UAX #9 BiDi (zero-alloc O(n) fast path for pure ASCII LTR;
@@ -294,12 +275,10 @@ stop-pdi?))))))
     (let ((n (len s)))
       (if (or (fx= n 0) (and (not base-rtl) (fx< (bytes-find-non-ascii s 0) 0)))
         s
-        (let* ((dp (decode-cps-pair s 0 n 0 nil))
-               (cps (ka dp))
-               )
+        (let ((dp (decode-cps-pair s 0 n 0 nil)))
           (if (cdr dp)
             s
-            (let* (
+            (let* ((cps (lim/lim-ka dp))
                    (lvs (resolve-go cps 0 (len cps) (v18-bidi-stack-new (or base-rtl (first-strong-rtl-go cps 0 (len cps) 0 nil))) nil nil))
                    (runs (v18-bidi-reorder-runs lvs)))
               (emit-runs! cps runs (strbuf-new n))))))))
@@ -332,9 +311,8 @@ stop-pdi?))))))
 
   ;; Presentation form of letter `cp` (form 0 isolated, 1 final, 2 initial, 3 medial).
   (def- ar-form ((cp i64) (form i64)) -> i64
-    (let* ((ov (fx- (lim/lim-b-at (ar-off-tbl) (fx- cp 1569)) 48)) (off (if (fx= ov 0) 0 (fx- (fxshl ov 1) 1)))
-           )
-      (cond ((and (fx= off 0) (not (fx= (fx- (lim/lim-b-at (ar-jt-tbl) (fx- cp 1569)) 48) 1))) cp)
+    (let* ((ix (fx- cp 1569)) (ov (fx- (lim/lim-b-at (ar-off-tbl) ix) 48)) (off (if (fx= ov 0) 0 (fx- (fxshl ov 1) 1))))
+      (cond ((and (fx= off 0) (not (fx= (fx- (lim/lim-b-at (ar-jt-tbl) ix) 48) 1))) cp)
             ((and (fx>= form 2) (fx= cp 1609)) (fx+ 64486 form))
             (t (fx+ 65152 (fx+ off form))))))
 
@@ -365,7 +343,7 @@ stop-pdi?))))))
     (if (not (v18-has-arabic? s))
       s
       (let* ((dp (decode-cps-pair s 0 (len s) 0 nil)) )
-        (if (cdr dp) s (shape-go (ka dp) 0 (len (car dp)) -1 (strbuf-new (fx+ (len s) 8)))))))
+        (if (cdr dp) s (shape-go (lim/lim-ka dp) 0 (len (car dp)) -1 (strbuf-new (fx+ (len s) 8)))))))
   ;; --- Pure `i64` CSS 2.1 Multi-Band Float Exclusion & Margin Collapse Helpers (ZERO `vs18` refs) ---
   ;; Pack two signed 28-bit integers `(a, b)` into one `i64`.
   (def- p2 ((a i64) (b i64)) -> i64 (fxor (fxand (fx+ a 268435456) 536870911) (fxshl (fx+ b 268435456) 29)))
@@ -452,22 +430,21 @@ stop-pdi?))))))
     (let ((r0 (fx+ fx fw)))
       (if (fx>= y my)
         (flt-clear-res fx r0 w side y)
-        (let* ((t1 (fltstate-t1 fs)) (inf 2147483647) (any? (and (fx= side 0) (fx<= w 0)))
-               (w1 (if (fx= side 0) (_cu/imin w fw) w))
+        (let* ((t1 (fltstate-t1 fs)) (inf 2147483647) (w1 (if (fx= side 0) (_cu/imin w fw) w))
                (gl0 (_cu/clampi (fx+ (fx- r0 w1) 1048576) 0 inf)) (gr0 (_cu/clampi (fx- 536870912 (fx+ fx w1)) 0 inf))
                (wide? (fx> w fw)) (glc (if (and wide? (fx= side 1)) 48577 gl0)) (grc (if (and wide? (fx= side 2)) 535870913 gr0))
                (gbc (if (or (and (fx= side 1) (fx< fx -999999)) (and (fx= side 2) (fx> r0 999999))) inf
                       (_cu/imax glc (_cu/imax grc (_cu/clampi (fx- 537919488 w1) 0 inf)))))
-               (ye (if (fx<= fuel 0) (_cu/imax y (fltstate-mtop fs)) y)) (qy00 (_cu/clampi (fx+ ye 1048576) 0 1073741823)) (qa (if any? qy00 (seg-row t1 0 1073741824 qy00 0 glc grc gbc 2048)))
+               (ye (if (fx<= fuel 0) (_cu/imax y (fltstate-mtop fs)) y)) (qy00 (_cu/clampi (fx+ ye 1048576) 0 1073741823)) (qa (if (and (fx= side 0) (fx<= w 0)) qy00 (seg-row t1 0 1073741824 qy00 0 glc grc gbc 2048)))
                (y1 (if (fx< qa 0) my (fx- qa 1048576))))
           (if (fx>= y1 my)
             (flt-clear-res fx r0 w side my)
             (let* ((qy1 (_cu/clampi (fx+ qa qh) (fx+ qa 1) 1073741824))
-                   (lv (seg-q0 t1 qa qy1 -1 nil)) (rv (seg-q0 t1 qa qy1 -1 t))
-                   (ll (flt-edge lv nil)) (rl (flt-edge rv t)) (le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)))
+                   (lv (seg-q0 t1 qa qy1 -1 nil)) (ll (flt-edge lv nil))
+                   (rv (seg-q0 t1 qa qy1 -1 t)) (rl (flt-edge rv t)) (re0 (_cu/imin rl r0)))
               (if (flt-ok? ll rl fx r0 w side)
-                (cons (p2 le (_cu/imax re0 le)) (p2 (if (fx= side 2) (fx- re0 w) le) y1))
-                (let* ((lb? (and (fx> lv 0) (not (flt-ok? ll 1000000 fx r0 w side)))) (rb? (and (fx> rv 0) (not (flt-ok? -1000000 rl fx r0 w side))))
+                (let ((le (_cu/imax ll fx))) (cons (p2 le (_cu/imax re0 le)) (p2 (if (fx= side 2) (fx- re0 w) le) y1)))
+                (let* ((rb? (and (fx> rv 0) (not (flt-ok? -1000000 rl fx r0 w side)))) (lb? (and (fx> lv 0) (not (flt-ok? ll 1000000 fx r0 w side))))
                        (jb (if (or lb? rb?) (_cu/imax (if lb? (flt-blk t1 qa qy1 lv glc nil) -1) (if rb? (flt-blk t1 qa qy1 rv grc t) -1))
                              (flt-blk2 t1 qa qy1 lv rv gbc))))
                   (flt-band-go fs (if (and (fx< jb 0) (fx<= fuel 0)) my (_cu/imax (fx+ y1 1) (fx- (fx+ jb 1) 1048576))) qh fx fw w side my (fx- fuel 128))))))))))
