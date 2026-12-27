@@ -14,6 +14,7 @@
 ;;; Positive canaries prove each audit can fail. Usage: test_kernel_builds.aln [--fast|--full] SCRATCH_DIR
 
 (import sh :as sh)
+(import harness.mlm_a64_audit :as a64)
 (import test_kernel_asm :as ka)
 (import test_fp_symbols :as fp)
 (import str :as s)
@@ -36,13 +37,6 @@
         (cons "ext/ml_mobile/ampk_ffi.c" "") (cons "ext/ml_mobile/ampk_wasm.c" "")
         (cons "ext/ml_mobile/ampk_wasi.c" "") (cons "ext/ml_mobile/ampk_metal_meta.c" "")
         (cons "ext/ml_mobile/ampk_whisper.c" "") (cons "ext/ml_mobile/ampk_fenv.c" "")))
-
-;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
-;; Makefile: MLM_ISA for baseline units, MLM_ISA_DOTPROD for DotProd, and MLM_ISA_I8MM for I8MM (Section 7.1).
-(def- unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
-  (tc/mk-flags cnd (cond ((equal feat "dotprod+i8mm") "MLM_ISA_I8MM")
-                         ((equal feat "dotprod") "MLM_ISA_DOTPROD")
-                         (t "MLM_ISA"))))
 
 ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include paths.
 (def- base-flags () -> (list str) !fs-ro (tc/prod-flags))
@@ -128,25 +122,11 @@
 
 ;; A target's compile flags for a unit: its triple and the unit's production architecture flags.
 (def- with-features ((tgt-flags (list str)) (feat str)) -> (list str) !fs-ro
-  (cons (car tgt-flags) (unit-isa (car (cdr tgt-flags)) feat)))
-
-;; Compile src to assembly at s-path with cc and flags: the result #(rc out err).
-(def- to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !fs-ro !exec)
-  (sh/exec-cmd (cons cc (append flags (list "-S" src "-o" s-path))) ""))
-
-;; Reassemble s-path (directives stripped) with the allowed feature flags: the result #(rc out err).
-(def- reassemble ((cc str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
-  (let ((clean (cat s-path ".clean.s")))
-    (write-file clean (string-join (ka/strip-arch (s/split-lines (read-file s-path))) "\n"))
-    (sh/exec-cmd (cons cc (append flags (list "-c" "-x" "assembler" clean "-o" (cat dir "/reasm.o")))) "")))
-
-;; Both assemblers enforce the dispatch features, independently of each unit's production compile flags.
-(def- audit-march ((feat str)) -> str
-  (if (equal feat "") "-march=armv8-a" (cat "-march=armv8-a+" feat)))
+  (cons (car tgt-flags) (a64/unit-isa (car (cdr tgt-flags)) feat)))
 
 ;; Clang also needs the target triple and a generic CPU to avoid platform-specific defaults.
 (def- audit-flags ((tgt (pair str (list str))) (feat str)) -> (list str)
-  (list (car (cdr tgt)) "-mcpu=generic" (audit-march feat)))
+  (list (car (cdr tgt)) "-mcpu=generic" (a64/audit-march feat)))
 
 ;; True when a raw compiler-output line is exactly the marker clang prints to open an inline assembly region (//APP
 ;; or ; InlineAsm Start per asm statement, a Start of file scope inline assembly comment for file-scope asm). The
@@ -256,12 +236,12 @@
          (s-path (cat dir (cat "/" (cat (car tgt) (cat opt (cat "-" (cat (sh/basename (car u)) ".s")))))))
          (su-path (cat (sub s-path 0 (fx- (len s-path) 2)) ".su"))
          (extra (unit-audit-extra (car u) opt t))
-         (c (to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons
+         (c (a64/to-asm cl (append (base-flags) (append flags (cons opt (cons "-nostdlibinc" (cons
              "-fno-preserve-as-comments" extra)))))
                     (car u) s-path)))
     (if (not (fx= (at c 0) 0))
       (progn (print-err (cat "[FAIL] ISA audit " (cat label (cat ": compile: " (at c 2))))) 1)
-      (let* ((r (reassemble cl (audit-flags tgt (cdr u)) s-path dir))
+      (let* ((r (a64/reassemble cl (audit-flags tgt (cdr u)) s-path dir))
              (lines (s/split-lines (read-file s-path)))
              (banned (ka/count-insns lines (ka/a64-banned)))
              (raw (ka/count-raw-in-text lines t))
@@ -321,17 +301,17 @@
   (let* ((src (cat dir "/canary.c"))
          (_ (write-file src (canary-src)))
          (feat-s (cat dir "/canary-feat.s"))
-         (c1 (to-asm cl (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-O2" "-ffreestanding") src
+         (c1 (a64/to-asm cl (list "--target=aarch64-linux-gnu" "-march=armv8.2-a+dotprod" "-O2" "-ffreestanding") src
              feat-s))
-         (r1 (if (fx= (at c1 0) 0) (reassemble cl (list "--target=aarch64-linux-gnu" "-march=armv8-a") feat-s dir) (vec
+         (r1 (if (fx= (at c1 0) 0) (a64/reassemble cl (list "--target=aarch64-linux-gnu" "-march=armv8-a") feat-s dir) (vec
              0 "" "")))
          (i8-s (cat dir "/canary-i8mm.s"))
          (_ (write-file i8-s "    .text\n    smmla v0.4s, v1.16b, v2.16b\n    ret\n"))
-         (r-i8 (reassemble cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a+dotprod") i8-s dir))
+         (r-i8 (a64/reassemble cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a+dotprod") i8-s dir))
          (fma-c (cat dir "/canary-fma.c")) (fma-s (cat dir "/canary-fma.s"))
          (_fc (write-file fma-c "float ampk_fma_c(float a, float b, float c) { return a * b + c; }\n"))
          (ff (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-O2" "-ffreestanding" "-ffp-contract=fast"))
-         (c2 (to-asm cl ff fma-c fma-s))
+         (c2 (a64/to-asm cl ff fma-c fma-s))
          (fused (if (fx= (at c2 0) 0) (ka/count-insns (s/split-lines (read-file fma-s)) (ka/a64-banned)) 0))
          (feat-ok (and (fx= (at c1 0) 0) (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "dotprod")
                        (s/contains (at r1 2) "lse") (not (fx= (at r-i8 0) 0))))
@@ -689,7 +669,7 @@
          (_ (write-file src
              "__attribute__((section(\".hot\"))) int f(int a) { __asm__ volatile(\".inst 0x1ac04000\"); return a; }\n"))
          (s-path (cat src ".s"))
-         (c (to-asm cl (list "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc") src s-path))
+         (c (a64/to-asm cl (list "--target=aarch64-linux-gnu" "-O2" "-nostdlibinc") src s-path))
          (raw (if (fx= (at c 0) 0) (ka/count-raw-in-text (s/split-lines (read-file s-path)) nil) 0))
          (od (find-a64-objdump (sh/sys-which "objdump")))
          (obj (cat dir "/canary_hot.c.o"))
@@ -735,7 +715,7 @@
          (fma-n (ka/count-insns ls (ka/a64-banned)))
          (semi-path (cat dir "/canary-semi-arch.s"))
          (_ (write-file semi-path "    .text\n    nop; .arch_extension lse\n    ldaddal x0, x1, [x2]\n    ret\n"))
-         (semi-r (reassemble cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a") semi-path dir))
+         (semi-r (a64/reassemble cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a") semi-path dir))
          (unk-s (cat dir "/canary-unk.s"))
          (_ (write-file unk-s (cat ".text\n" (cat (string-join (reassemblable (list
              "       0: 00000000     \t<unknown>") nil) "\n") "\n"))))
@@ -747,7 +727,7 @@
              "float f(float a) {\n#if defined(__ANDROID__)\n    __asm__ volatile(\".fill 1, 4, 0x1f000000\");\n"
                                  "#else\n    __asm__ volatile(\".word 0x1f000000\");\n#endif\n    return a;\n}\n")))
          (s-path (cat src ".s"))
-         (c (to-asm cl (list "--target=aarch64-linux-android29" "-O2" "-nostdlibinc") src s-path))
+         (c (a64/to-asm cl (list "--target=aarch64-linux-android29" "-O2" "-nostdlibinc") src s-path))
          (word-n (if (fx= (at c 0) 0) (ka/count-raw-in-text (s/split-lines (read-file s-path)) t) 0))
          (od (find-a64-objdump (sh/sys-which "objdump")))
          (obj (cat src ".o"))
@@ -770,7 +750,7 @@
 ;; Compile one inline-asm C snippet for triple and check whether the assembly audit catches it (when want-raw is
 ;; true, both the inline-asm allowlist and raw-directive scan must fire; otherwise the allowlist must fire).
 (def- asm-trick-caught-p ((cl str) (triple str) (src str) (s-path str) (want-raw bool)) -> bool (!io !fs !fs-ro !exec)
-  (let ((c (to-asm cl (list (cat "--target=" triple) "-mcpu=generic" "-march=armv8-a" "-O2" "-nostdlibinc"
+  (let ((c (a64/to-asm cl (list (cat "--target=" triple) "-mcpu=generic" "-march=armv8-a" "-O2" "-nostdlibinc"
       "-fno-preserve-as-comments")
                     src s-path)))
     (if (not (fx= (at c 0) 0))
@@ -850,7 +830,7 @@
                         (asm-trick-caught-p cl "arm64-apple-ios15" spoof-lb-c (cat spoof-lb-c ".ios.s") nil)
                         (asm-trick-caught-p cl "arm64-apple-ios15" spoof-st-c (cat spoof-st-c ".ios.s") nil)))
          (fenv-s (cat fenv-c ".s"))
-         (fc (to-asm cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a" "-O2" "-nostdlibinc"
+         (fc (a64/to-asm cl (list "--target=aarch64-linux-gnu" "-mcpu=generic" "-march=armv8-a" "-O2" "-nostdlibinc"
              "-fno-preserve-as-comments")
                      fenv-c fenv-s))
          (fenv-ls (if (fx= (at fc 0) 0) (s/split-lines (read-file fenv-s)) nil))
@@ -880,7 +860,7 @@
                                    (custom-section-canary cl dir))
                               (audit-all cl (a64-targets) opts dir))
                          (cross-decoded-scan cl opts dir)))
-             (gcc-fails (run-a64-gcc-audit opts dir)))
+             (gcc-fails (a64/run-a64-gcc-audit (units) opts dir)))
         (if (fx= (fails-of fails) 0)
           (print (cat "[PASS] AArch64 ISA audit: " (cat (str (len (units))) (cat " units x " (cat (str (len
               (a64-targets)))
@@ -889,72 +869,6 @@
           nil)
         (fx+ (ka/stack-call-canary) (fx+ fails gcc-fails))))))
 
-;; An AArch64 GCC: $AARCH64_CC when it is a GCC, else aarch64-linux-gnu-gcc on PATH, else the host gcc when
-;; gcc -dumpmachine reports aarch64; nil otherwise.
-(def- find-a64-gcc () -> (? str) (!io !fs-ro !exec)
-  (let ((env (sh/getenv "AARCH64_CC")) (cross (sh/which "aarch64-linux-gnu-gcc")) (gc (sh/sys-which "gcc")))
-    (cond
-      ((and (stringp env) (sh/exec-p env) (s/contains (sh/basename env) "gcc")) env)
-      ((not (null cross)) cross)
-      ((and (not (null gc)) (s/starts-with (at (sh/exec-cmd (list gc "-dumpmachine") "") 1) "aarch64")) gc)
-      (t nil))))
-
-;; Ask the same GCC driver which GAS it invoked, not a possibly unrelated host assembler on PATH.
-(def- gas-diagnostic ((gcc str) (src str) (dir str) (feat str)) -> str !exec
-  (let* ((r (sh/exec-cmd (list gcc "-Wa,--version" "-c" src "-o" (cat dir "/gas-version.o")) ""))
-         (lines (s/split-lines (cat (at r 1) (at r 2)))))
-    (cat "positive " (audit-march feat) " failed with " (if (pairp lines) (car lines) "unknown assembler")
-         "; GNU as before 2.42 may reject narrow DotProd/I8MM flags. Use binutils 2.42 or newer.\n")))
-
-;; Test one instruction both ways through the real stripping and GAS path. A broken tool must not pass.
-(def- gcc-feature-canary ((gcc str) (dir str) (directive str) (insn str) (base str) (feat str)) -> i64
-  (!io !fs !fs-ro !exec)
-  (let* ((op (car (s/split-ws insn))) (src (cat dir "/gcc-" op ".s"))
-         (_ (write-file src (cat ".text\n\t" directive "\n\t" insn "\n")))
-         (allow (reassemble gcc (list (audit-march feat)) src dir))
-         (deny (reassemble gcc (list (audit-march base)) src dir)))
-    (if (and (fx= (at allow 0) 0) (not (fx= (at deny 0) 0)) (s/contains (at deny 2) (cat op " ")))
-      (progn (print (cat "[PASS] AArch64 GCC ISA canary: " op " rejected at " (audit-march base))) 0)
-      (let ((hint (if (and (not (fx= (at allow 0) 0)) (s/contains feat "dotprod"))
-                    (gas-diagnostic gcc src dir feat) "")))
-        (print-err (cat "[FAIL] AArch64 GCC ISA canary: " op ": " hint (at allow 2) (at deny 2))) 1))))
-
-;; GCC emits GAS syntax (including sign-extended movi and unaligned prfm) that Clang MC may reject.
-(def- run-a64-gcc-audit ((opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((gcc (find-a64-gcc)))
-    (if (null gcc)
-      (skip "AArch64 GCC ISA audit: aarch64-linux-gnu-gcc not found (set AARCH64_CC)")
-      (let* ((dot (gcc-feature-canary gcc dir ".arch armv8.2-a+dotprod" "sdot v0.4s,v1.16b,v2.16b" "" "dotprod"))
-             (lse (gcc-feature-canary gcc dir ".arch_extension lse" "ldaddal x0,x1,[x2]" "" "lse"))
-             (i8 (gcc-feature-canary gcc dir ".cpu generic+i8mm" "smmla v0.4s,v1.16b,v2.16b" "dotprod" "dotprod+i8mm"))
-             (fails (fx+ (fx+ dot lse) (fx+ i8 (gcc-units gcc (units) opts dir)))))
-        (if (fx= fails 0) (print "[PASS] AArch64 GCC ISA audit: baseline ARMv8-A only, no fused multiply-add") nil)
-        fails))))
-
-;; Compile each unit with the AArch64 GCC, then reassemble and scan it as audit-a64 does.
-(def- gcc-units ((gcc str) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null us)
-    0
-    (fx+ (gcc-unit-opts gcc (car us) opts dir) (gcc-units gcc (cdr us) opts dir))))
-
-;; One unit at every level with the AArch64 GCC.
-(def- gcc-unit-opts ((gcc str) (u (pair str str)) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (if (null opts)
-    0
-    (let* ((s-path (cat dir (cat "/gcc" (cat (car opts) (cat "-" (cat (sh/basename (car u)) ".s"))))))
-           (extra (if (s/contains (car u) "fenv") (list "-frounding-math") nil))
-           (c (to-asm gcc (append (base-flags) (append (unit-isa "aarch64" (cdr u)) (cons (car opts) extra))) (car u)
-               s-path))
-           (r (if (fx= (at c 0) 0) (reassemble gcc (list (audit-march (cdr u))) s-path dir) c))
-           (banned (if (fx= (at c 0) 0) (let ((ls (s/split-lines (read-file s-path)))) (fx+ (ka/count-insns ls
-               (ka/a64-banned)) (ka/count-raw-in-text ls t))) 0))
-           (bad (or (not (fx= (at r 0) 0)) (fx> banned 0))))
-      (if bad
-        (print-err (cat "[FAIL] AArch64 GCC ISA audit " (cat (car u) (cat (car opts) (cat ": " (if (fx> banned 0)
-                        (cat (str banned) " raw .inst, fused multiply-add or estimate instructions") (at r 2)))))))
-        nil)
-      (fx+ (if bad 1 0) (gcc-unit-opts gcc u (cdr opts) dir)))))
-
 ;; Scan one compiler's x86-64-v3 output of every unit for fused multiply-adds; returns the failure count.
 (def- x64-units ((cc str) (us (list (pair str str))) (opt str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (if (null us)
@@ -962,7 +876,7 @@
     (let* ((s-path (cat dir (cat "/x64-" (cat (sh/basename cc) (cat opt (cat "-" (cat (sh/basename (car (car us)))
         ".s")))))))
            (tgt (if (s/contains (sh/basename cc) "clang") (list "--target=x86_64-linux-gnu" "-nostdlibinc") nil))
-           (c (to-asm cc (append (base-flags) (append tgt (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
+           (c (a64/to-asm cc (append (base-flags) (append tgt (list "-march=x86-64-v3" opt))) (car (car us)) s-path))
            (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0))
            (bad (or (not (fx= (at c 0) 0)) (fx> n 0))))
       (if bad
@@ -980,7 +894,7 @@
                    0
                    (let* ((f-c (cat dir "/x64-canary.c")) (s-path (cat dir "/x64-canary.s"))
                           (_fw (write-file f-c "float ampk_fma_c(float a, float b, float c) { return a * b + c; }\n"))
-                          (c (to-asm cl (list "--target=x86_64-linux-gnu" "-nostdlibinc" "-std=c11" "-O2"
+                          (c (a64/to-asm cl (list "--target=x86_64-linux-gnu" "-nostdlibinc" "-std=c11" "-O2"
                                               "-march=x86-64-v3" "-ffp-contract=fast") f-c s-path))
                           (n (if (fx= (at c 0) 0) (ka/count-x64-fma (s/split-lines (read-file s-path))) 0)))
                      (if (fx> n 0)
@@ -1820,7 +1734,7 @@
            (o (cat dir (cat "/fp-" (cat (sh/basename (car u)) ".o"))))
            (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math")) ((cold-unit-p (car u)) (mk-flags ""
                "MLM_COLD_FLAGS")) (t nil)))
-           (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (unit-isa "aarch64"
+           (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (a64/unit-isa "aarch64"
                (cdr u)))
                                   (append extra (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))
                            "")))

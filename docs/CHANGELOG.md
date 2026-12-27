@@ -264,6 +264,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   drains the ready batch under one reactor turn.
 - Win64 ACR descriptors now support positional reads and writes without moving the sequential file
   cursor, and read-only mappings retain their length and contents after the descriptor closes.
+- The ML mobile AArch64 GCC ISA audit uses GCC's freestanding headers when the cross-libc sysroot is missing.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S
