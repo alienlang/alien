@@ -1,0 +1,258 @@
+;;; Shared assertions and builders for synthetic and embedded JPEG fixtures.
+(module jpeg_thumb.fixtures
+  (export check-all! check-errs! check-work-errs! run-cases! for-vals! jpg-stream def-fx check unwrap-ok check-err
+          check-work-err check-err-sub check-err-sub-no-work check-img-dims check-frame-dims rep-byte u8-bytes
+          bytes-of rep-str b64-decode-chunks img-sha256-hex i64v3 i32v4 rd-s16-le inject-jpeg-exif fill-pattern!
+          make-test-jpeg jpg-seg jpg-dqt16 jpg-dht jpg-dht-1 jpg-dht-list jpg-sof jpg-sos jpg-dri jpg-std-tables
+          jpg-std-hdr build-custom-sof-jpeg build-3scan-jpeg build-444-scans-jpeg)
+
+  (import base64 :as b64)
+  (import result :as res)
+  (import image :as img)
+  (import jpeg_enc :as jenc)
+  (import media_frame :as mf)
+
+  ;; ===========================================================================
+  ;; Hygienic Macros & Core Assertion / Fixture Helpers
+  ;; ===========================================================================
+
+  ;; Runs a sequence of (cond msg) assertions via check.
+  (defmacro check-all! (&rest rows) `(run-cases! check ,@rows))
+
+  ;; Runs a sequence of (result-expr msg) Err assertions via check-err.
+  (defmacro check-errs! (&rest rows) `(run-cases! check-err ,@rows))
+
+  ;; Runs a sequence of (result-expr msg) work-budget Err assertions via check-work-err.
+  (defmacro check-work-errs! (&rest rows) `(run-cases! check-work-err ,@rows))
+
+  ;; Applies fn to each argument-list row in rows sequentially.
+  (defmacro run-cases! (fn &rest rows)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(,fn ,@(car xs)) (self self (cdr xs)))))))
+      `(progn ,@(go go rows))))
+
+  ;; Unrolls body once per compile-time value in vals bound to var.
+  (defmacro for-vals! (var vals &rest body)
+    (let* ((go (lambda (self xs)
+                 (if (null xs) nil
+                   (cons `(let ((,var ,(car xs))) ,@body) (self self (cdr xs)))))))
+      `(progn ,@(go go vals))))
+
+  ;; Wraps JPEG segments and entropy payloads between SOI (0xFFD8) and EOI (0xFFD9).
+  (defmacro jpg-stream (&rest parts)
+    `(cat (bytes-of '(255 216)) ,@parts (bytes-of '(255 217))))
+
+  ;; Defines an embedded Base64-encoded binary JPEG fixture (zero !fs-ro for Wasm32 compatibility).
+  (defmacro def-fx (name &rest chunks)
+    `(def- ,name () -> str (b64-decode-chunks (list ,@chunks))))
+
+  ;; Asserts cond is true or aborts with diagnostic message.
+  (def check ((ok bool) (msg str)) -> i64 (!io)
+    (if ok 0 (error (cat "FAIL: " msg))))
+
+  ;; Unwraps (res/Ok v) or aborts with msg.
+  (def (unwrap-ok a) ((r (res/Result a str)) (msg str)) -> a (!io)
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL " msg ": " e)))))
+
+  ;; Asserts r is (res/Err _).
+  (def (check-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r ((res/Ok _) (error (cat "FAIL expected Err: " msg))) ((res/Err _) 0)))
+
+  ;; Asserts r failed with exact "jpeg: work budget exceeded" error.
+  (def (check-work-err a) ((r (res/Result a str)) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Err e) (check (equal e "jpeg: work budget exceeded") (cat msg " work err, got: " e)))
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail with work budget exceeded")))))
+
+  ;; Asserts r failed with an error containing want-sub.
+  (def (check-err-sub a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e) (check (fx>= (string-find e want 0) 0) (cat msg ", got: " e)))))
+
+  ;; Asserts r failed with an error containing want-sub and NOT "work budget".
+  (def (check-err-sub-no-work a) ((r (res/Result a str)) (want str) (msg str)) -> i64 (!io)
+    (match r
+      ((res/Ok _) (error (cat "FAIL: " msg " must fail")))
+      ((res/Err e)
+       (check (and (fx>= (string-find e want 0) 0) (fx< (string-find e "work budget" 0) 0))
+              (cat msg ", got: " e)))))
+
+  ;; Asserts decoded Image matches expected width, height, and (when exp-ch > 0) channel count.
+  (def check-img-dims ((im img/Image) (w i64) (h i64) (ch i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (img/image-width im) w) (fx= (img/image-height im) h)
+                (or (fx<= ch 0) (fx= (img/image-channels im) ch))) msg))
+
+  ;; Asserts thumbnail Frame matches expected width and height.
+  (def check-frame-dims ((fr mf/Frame) (w i64) (h i64) (msg str)) -> i64 (!io)
+    (check (and (fx= (mf/frame-width fr) w) (fx= (mf/frame-height fr) h)) msg))
+
+  ;; ===========================================================================
+  ;; Binary, Vector, Base64, Hash, and Synthetic JPEG Segment Builders
+  ;; ===========================================================================
+
+  ;; Encodes unsigned 16-bit big-endian integer.
+  (def- u16be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  ;; Encodes unsigned 16-bit little-endian integer.
+  (def- u16le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encodes unsigned 32-bit little-endian integer.
+  (def- u32le ((v i64)) -> str
+    (cat (u16le (fxand v 65535)) (u16le (fxand (fxshr v 16) 65535))))
+
+  ;; Returns n copies of byte b as a binary string.
+  (def rep-byte ((n i64) (b i64)) -> str
+    (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+  ;; Copies full u8-vec contents into a binary string for exact byte equality or hashing.
+  (def u8-bytes ((v u8-vec)) -> str
+    (bytes-from-tvec v 0 (u8-vec-len v)))
+
+  ;; Builds a byte string from a list of byte integers 0..255.
+  (def bytes-of ((bs (list i64))) -> str
+    (bytes-of-loop bs (strbuf-new (len bs))))
+
+  ;; Appends byte integers from bs into affine strbuf sb.
+  (def- bytes-of-loop ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs) (strbuf-to-str sb) (bytes-of-loop (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Repeats string s exactly k times into affine strbuf.
+  (def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+  ;; Decodes a list of RFC 4648 Base64 chunks into raw bytes (zero !fs-ro for Wasm32 compatibility).
+  (def b64-decode-chunks ((cs (list str))) -> str
+    (match (b64/base64-decode (bytes-concat cs))
+      ((res/Ok s) s)
+      ((res/Err e) (error (cat "FAIL b64 fixture decode: " e)))))
+
+  ;; Converts first n bytes of binary string s to lowercase hex in O(N) via strbuf.
+  (def- hex-str-sb! ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (h "0123456789abcdef")
+             ((s1 !strbuf) (strbuf-push-byte! sb (byte h (fxshr b 4)))))
+        (hex-str-sb! s (fx+ i 1) n (strbuf-push-byte! s1 (byte h (fxand b 15)))))))
+
+  ;; Computes lowercase hex digest of the first nbytes bytes of SHA-256 over an Image's pixels.
+  (def img-sha256-hex ((im img/Image) (nbytes i64)) -> str
+    (hex-str-sb! (sha256 (u8-bytes (img/image-bytes im))) 0 nbytes (strbuf-new (fxshl nbytes 1))))
+
+  ;; Builds a 3-element i64-vec for geometry/admission unit tests.
+  (def i64v3 ((a i64) (b i64) (c i64)) -> i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 a) 1 b) 2 c))
+
+  ;; Builds a 4-element i32-vec for helper unit tests.
+  (def i32v4 ((a i64) (b i64) (c i64) (d i64)) -> i32-vec
+    (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 0 a) 1 b) 2 c) 3 d))
+
+  ;; Reads a little-endian signed 16-bit integer from u8-vec v at byte offset o.
+  (def rd-s16-le ((v u8-vec) (o i64)) -> i64
+    (let ((u (fxor (u8-vec-ref v o) (fxshl (u8-vec-ref v (fx+ o 1)) 8))))
+      (if (fx>= u 32768) (fx- u 65536) u)))
+
+  ;; Builds a minimal 26-byte little-endian TIFF IFD0 orientation payload (1..8).
+  (def- make-exif-tiff ((ori i64)) -> str
+    (cat "II" (u16le 42) (u32le 8) (u16le 1) (u16le 274) (u16le 3) (u32le 1) (u16le ori) (u16le 0) (u32le 0)))
+
+  ;; Injects an EXIF APP1 orientation segment directly after SOI of an encoded JPEG.
+  (def inject-jpeg-exif ((jpg-bytes str) (ori i64)) -> str
+    (let ((body (cat "Exif" (bytes-byte 0) (bytes-byte 0) (make-exif-tiff ori))))
+      (cat (sub jpg-bytes 0 2) (jpg-seg 225 body) (sub jpg-bytes 2 (len jpg-bytes)))))
+
+  ;; Fills a non-flat RGB8 or Gray8 color gradient test pattern into affine dst.
+  (def fill-pattern! ((w i64) (h i64) (ch i64) (x i64) (y i64) (dst !u8-vec)) -> u8-vec
+    (cond
+      ((fx>= y h) dst)
+      ((fx>= x w) (fill-pattern! w h ch 0 (fx+ y 1) dst))
+      (t (let* ((off (fx* (fx+ (fx* y w) x) ch))
+                (r (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))
+           (if (fx= ch 1)
+             (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set dst off r))
+             (let* ((g (fxand (fx+ (fx* x 3) (fx* y 9)) 255))
+                    (b (fxand (fx+ 40 (fx* (fx+ x (fx* y 2)) 6)) 255))
+                    ((d1 !u8-vec) (u8-vec-set dst off r))
+                    ((d2 !u8-vec) (u8-vec-set d1 (fx+ off 1) g)))
+               (fill-pattern! w h ch (fx+ x 1) y (u8-vec-set d2 (fx+ off 2) b))))))))
+
+  ;; Encodes a synthetic RGB8 or Gray8 Image as JPEG with given subsampling ('y420, 'y444, 'gray).
+  (def make-test-jpeg ((w i64) (h i64) (ch i64) (sub-sym sym)) -> str (!io)
+    (let* ((pix (fill-pattern! w h ch 0 0 (u8-vec-make (fx* (fx* w h) ch) 0)))
+           (im (unwrap-ok (img/image-make w h ch 8 pix) "image-make"))
+           (opts (jenc/jpegencopts-with-subsampling (jenc/jpegencopts-with-quality (jenc/jpeg-enc-default-opts) 90) sub-sym)))
+      (unwrap-ok (jenc/jpeg-encode-opts im opts) "jpeg-encode-opts")))
+
+  ;; Builds a JPEG marker segment (0xFF mk len16 body).
+  (def jpg-seg ((mk i64) (body str)) -> str
+    (cat (bytes-byte 255) (bytes-byte mk) (u16be (fx+ 2 (len body))) body))
+
+  ;; Standard 8-bit quantization table 0 filled with q=16.
+  (def jpg-dqt16 () -> str
+    (jpg-seg 219 (cat (bytes-byte 0) (rep-byte 64 16))))
+
+  ;; Builds a DHT segment with class/id tc-th, leading bit-length counts (zero-padded to 16), and symbols.
+  (def jpg-dht ((tc-th i64) (counts (list i64)) (vals (list i64))) -> str
+    (jpg-seg 196 (cat (bytes-byte tc-th) (bytes-of counts) (rep-byte (fx- 16 (len counts)) 0) (bytes-of vals))))
+
+  ;; Builds a minimal 1-symbol DHT segment mapping '0' -> 0 for class/id tc-th.
+  (def jpg-dht-1 ((tc-th i64)) -> str (jpg-dht tc-th '(1) '(0)))
+
+  ;; Concatenates minimal 1-symbol DHT segments for every class/id in ids.
+  (def jpg-dht-list ((ids (list i64)) (sb !strbuf)) -> str
+    (if (null ids) (strbuf-to-str sb) (jpg-dht-list (cdr ids) (strbuf-push-str! sb (jpg-dht-1 (car ids))))))
+
+  ;; Builds an 8-bit SOF segment (192=SOF0, 194=SOF2) for dimensions w x h and component descriptor bytes.
+  (def jpg-sof ((mk i64) (w i64) (h i64) (comps (list i64))) -> str
+    (jpg-seg mk (cat (bytes-byte 8) (u16be h) (u16be w) (bytes-of comps))))
+
+  ;; Builds an SOS segment from raw component/spectral bytes.
+  (def jpg-sos ((bs (list i64))) -> str (jpg-seg 218 (bytes-of bs)))
+
+  ;; Builds a DRI restart-interval segment.
+  (def jpg-dri ((n i64)) -> str (jpg-seg 221 (u16be n)))
+
+  ;; Standard DQT(q=16) + 1-sym DC DHT (and optional 1-sym AC DHT when ac? is true), without SOI.
+  (def jpg-std-tables ((ac? bool)) -> str
+    (cat (jpg-dqt16) (jpg-dht-1 0) (if ac? (jpg-dht-1 16) "")))
+
+  ;; Standard minimal SOI + DQT(q=16) + 1-sym DC DHT (and optional AC DHT when ac? is true).
+  (def jpg-std-hdr ((ac? bool)) -> str
+    (cat (bytes-of '(255 216)) (jpg-std-tables ac?)))
+
+  ;; Builds a minimal valid JPEG with arbitrary SOF marker (192=SOF0, 194=SOF2), per-comp sampling factors, and scan spec.
+  (def build-custom-sof-jpeg ((sof-mk i64) (w i64) (h i64) (nf i64)
+                               (h0 i64) (v0 i64) (h1 i64) (v1 i64) (h2 i64) (v2 i64)) -> str
+    (let* ((comps (cond
+                    ((fx= nf 1) (list 1 1 (fxor (fxshl h0 4) v0) 0))
+                    ((fx= nf 3) (list 3 1 (fxor (fxshl h0 4) v0) 0 2 (fxor (fxshl h1 4) v1) 0 3 (fxor (fxshl h2 4) v2) 0))
+                    (t '(4 1 17 0 2 17 0 3 17 0 4 17 0))))
+           (sof (jpg-sof sof-mk w h comps))
+           (mh (if (fx> h0 h1) h0 h1)) (mv (if (fx> v0 v1) v0 v1))
+           (mcols (fx/ (fx+ w (fx- (fxshl mh 3) 1)) (fxshl mh 3)))
+           (mrows (fx/ (fx+ h (fx- (fxshl mv 3) 1)) (fxshl mv 3)))
+           (blks-per-mcu (cond ((fx= nf 1) (fx* h0 v0)) ((fx= nf 3) (fx+ (fx* h0 v0) (fx+ (fx* h1 v1) (fx* h2 v2)))) (t 4)))
+           (tot-bits (fx* (fx* mcols mrows) (fx* blks-per-mcu (if (fx= sof-mk 194) 1 2))))
+           (nb (fx+ (fx/ (fx+ tot-bits 7) 8) 2))
+           (sos-comps (cond ((fx= nf 1) (bytes-of '(1 0))) ((fx= nf 3) (bytes-of '(1 0 2 0 3 0))) (t (bytes-of '(1 0 2 0 3 0 4 0)))))
+           (sos (jpg-seg 218 (cat (bytes-byte nf) sos-comps (bytes-byte 0)
+                                  (bytes-byte (if (fx= sof-mk 194) 0 63)) (bytes-byte 0)))))
+      (cat (jpg-std-hdr t) sof sos (rep-byte nb 0) (bytes-of '(255 217)))))
+
+  ;; Builds a valid 3-scan non-interleaved SOF0 JPEG with Y sampling byte yhv (68=4x4, 17=1x1) and 1x1 chroma.
+  (def build-3scan-jpeg ((w i64) (h i64) (yhv i64)) -> str
+    (let ((sof (jpg-sof 192 w h (list 3 1 yhv 0 2 17 0 3 17 0)))
+          (ent (rep-byte 32 0)))
+      (cat (jpg-std-hdr t) sof (jpg-sos '(1 1 0 0 63 0)) ent (jpg-sos '(1 2 0 0 63 0)) ent
+           (jpg-sos '(1 3 0 0 63 0)) ent (bytes-of '(255 217)))))
+
+  ;; Builds a valid baseline 4:4:4 JPEG with 1 or 2 custom SOS scans and zeroed entropy payloads.
+  (def build-444-scans-jpeg ((w i64) (h i64) (s1 (list i64)) (e1-mult i64) (s2 (list i64))) -> str
+    (let* ((sof (jpg-sof 192 w h '(3 1 17 0 2 17 0 3 17 0)))
+           (blks (fx* (fx/ (fx+ w 7) 8) (fx/ (fx+ h 7) 8)))
+           (ent1 (rep-byte (fx+ (fx* blks e1-mult) 4) 0))
+           (scan2 (if (null s2) "" (cat (jpg-sos s2) (rep-byte (fx+ blks 4) 0)))))
+      (cat (jpg-std-hdr t) sof (jpg-sos s1) ent1 scan2 (bytes-of '(255 217))))))
