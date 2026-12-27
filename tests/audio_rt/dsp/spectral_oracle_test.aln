@@ -257,6 +257,12 @@
          (rb (run-wasm-engine "bun" tdir want)))
     (if (and (fx= rn 0) (fx= rb 0)) 0 1)))
 
+;; Invalid STFT sizes must produce the public diagnostic at each supported-range boundary.
+(def- check-stft-size-error ((n i64)) -> bool !try
+  (let ((caught (xa-try (lambda () (nsp/stft-ola-program n nil)))))
+    (and (eq (at caught 0) 'err)
+         (equal (at caught 1) "audio_rt.nodes_spectral: stft-ola requires n in {64, 128, 256, 512, 1024, 2048, 4096}"))))
+
 ;; Verify `w4-conv-ir-tables`, `w4-conv-reverb-table-program`, `stft-ola-program`, and `logmel-program` reject invalid/wrapping sizes.
 (def- check-w4-nparts-guard () -> bool !try
   (let* ((z (f64-vec-make 16 0.0))
@@ -267,12 +273,15 @@
          (e5 (not (eq (at (xa-try (lambda () (nsp/w4-conv-ir-tables z z 8937376004704241))) 0) 'ok)))
          (e6 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "wrap" 576460752303423489 nil))) 0) 'ok)))
          (e7 (not (eq (at (xa-try (lambda () (nsp/w4-conv-reverb-table-program "big" 16385 nil))) 0) 'ok)))
-         (e8 (not (eq (at (xa-try (lambda () (nsp/stft-ola-program 1 nil))) 0) 'ok)))
-         (e9 (not (eq (at (xa-try (lambda () (nsp/stft-ola-program 0 nil))) 0) 'ok)))
          (e10 (not (eq (at (xa-try (lambda () (nsp/logmel-program 32 16 8 16000 0.0 8000.0 nil))) 0) 'ok)))
          (e11 (not (eq (at (xa-try (lambda () (nsp/logmel-program 8192 256 40 16000 0.0 8000.0 nil))) 0) 'ok)))
          (e12 (eq (at (xa-try (lambda () (nsp/logmel-program 64 32 8 16000 0.0 8000.0 nil))) 0) 'ok)))
-    (and e1 e2 e3 e4 e5 e6 e7 e8 e9 e10 e11 e12)))
+    (and e1 e2 e3 e4 e5 e6 e7 e10 e11 e12
+         (check-stft-size-error 0)
+         (check-stft-size-error 1)
+         (check-stft-size-error 63)
+         (check-stft-size-error 65)
+         (check-stft-size-error 4097))))
 
 ;; Main entry point.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
