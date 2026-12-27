@@ -1230,6 +1230,22 @@
       (check (equal (ref-text-hex (cat h1 "x\n")) "ERR") "OID followed by a letter rejected")
       (check (equal (ref-text-hex (cat (sub h1 0 39) "\tx\n")) "ERR") "39 hex digits rejected"))))
 
+;; Two merge bases, where a skewed commit hides the newer one behind an old date: the newest base must still come first.
+;; `git merge-base --all` prints new then old for this graph.
+(def- test-merge-base-date-order () -> bool
+  (let* ((p0 (put-obj (g/store-new (g/default-limits)) (obj/GitTree) ""))
+         (tr (car p0))
+         (po (put-obj (cdr p0) (obj/GitCommit) (mk-commit-body tr nil 1700000100 "old")))
+         (pn (put-obj (cdr po) (obj/GitCommit) (mk-commit-body tr nil 1700000200 "new")))
+         (old (car po)) (new (car pn))
+         (px (put-obj (cdr pn) (obj/GitCommit) (mk-commit-body tr (list new) 1700000050 "x")))
+         (py (put-obj (cdr px) (obj/GitCommit) (mk-commit-body tr (list new) 1700000040 "y")))
+         (pa (put-obj (cdr py) (obj/GitCommit) (mk-commit-body tr (list old (car px)) 1700000951 "a")))
+         (pb (put-obj (cdr pa) (obj/GitCommit) (mk-commit-body tr (list old (car py)) 1700000953 "b"))))
+    (check (match (g/store-merge-base (cdr pb) (car pa) (car pb))
+             ((res/Ok bs) (equal bs (list new old)))
+             ((res/Err _) nil)) "merge-base lists the newest base first under clock skew")))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1245,6 +1261,7 @@
            (test-wasm32-o1-stack-and-delta-hint)
            (test-r1103-obj-bounds-and-commit-parity)
            (test-index-skip-hash)
-           (test-ref-text-trailing-data))
+           (test-ref-text-trailing-data)
+           (test-merge-base-date-order))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))
