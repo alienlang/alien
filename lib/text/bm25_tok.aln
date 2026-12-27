@@ -11,7 +11,7 @@
           ascii-alnum? ascii-lower
           hash-ascii-slice hash-bytes-str
           eq-ascii-lower-u8? eq-str-slice? eq-ascii-lower-str?
-          cmp-u8-slices cmp-str-slice
+          cmp-u8-slices cmp-str-slice cmp-str-loop
           slice-lower-ascii stopword? stem-english normalize-token
           tokenize tokenize-opts)
   (import result :as res)
@@ -240,7 +240,7 @@
       (cmp-u8-loop buf sa ea sb eb)))
 
   ;; Lexicographic byte comparison loop of slice s[a0..a1) against string q[qi..qn) using 8B u64 words + ctz extract.
-  (def- cmp-str-loop ((s str) (a0 i64) (a1 i64) (q str) (qi i64) (qn i64)) -> i64
+  (def cmp-str-loop ((s str) (a0 i64) (a1 i64) (q str) (qi i64) (qn i64)) -> i64
     (cond
       ((and (fx<= 8 (fx- a1 a0)) (fx<= 8 (fx- qn qi)))
        (let* ((wa (bytes-u64-at s a0))

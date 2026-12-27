@@ -195,32 +195,16 @@
            ((fx> da db) (merge-or a (cdr b) (cons (car b) acc)))
            (t (merge-or (cdr a) (cdr b) (cons (cons da (f64+ (cdr (car a)) (cdr (car b)))) acc))))))))
 
-  ;; Ascending merge-intersection of two sorted (doc-id . score) lists, summing scores on matches.
-  (def- merge-and ((a (list (pair i64 f64))) (b (list (pair i64 f64)))
+  ;; Intersects two ascending (doc-id . score) lists, summing the scores, or with not? removes the docs of b from a.
+  (def- merge-and ((a (list (pair i64 f64))) (b (list (pair i64 f64))) (not? bool)
                    (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((or (null a) (null b)) (reverse acc))
-      (t
-       (let ((da (car (car a)))
-             (db (car (car b))))
-         (cond
-           ((fx< da db) (merge-and (cdr a) b acc))
-           ((fx> da db) (merge-and a (cdr b) acc))
-           (t (merge-and (cdr a) (cdr b) (cons (cons da (f64+ (cdr (car a)) (cdr (car b)))) acc))))))))
-
-  ;; Ascending merge-difference removing any doc-id present in excl from incl.
-  (def- merge-not ((incl (list (pair i64 f64))) (excl (list (pair i64 f64)))
-                   (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((null incl) (reverse acc))
-      ((null excl) (rev-onto acc incl))
-      (t
-       (let ((da (car (car incl)))
-             (db (car (car excl))))
-         (cond
-           ((fx< da db) (merge-not (cdr incl) excl (cons (car incl) acc)))
-           ((fx> da db) (merge-not incl (cdr excl) acc))
-           (t (merge-not (cdr incl) (cdr excl) acc)))))))
+    (if (or (null a) (null b))
+      (rev-onto acc (if not? a nil))
+      (let ((da (car (car a))) (db (car (car b))))
+        (cond
+          ((fx< da db) (merge-and (cdr a) b not? (if not? (cons (car a) acc) acc)))
+          ((fx> da db) (merge-and a (cdr b) not? acc))
+          (t (merge-and (cdr a) (cdr b) not? (if not? acc (cons (cons da (f64+ (cdr (car a)) (cdr (car b)))) acc))))))))
 
   ;; Unions sorted xs with postings pp=(p1<<28)|p directly, scoring each posting once with no intermediate list.
   (def- merge-or-post ((xs (list (pair i64 f64))) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec)
@@ -242,41 +226,61 @@
                                                   (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))))
                                    acc)))))))))
 
-  ;; Intersects sorted xs with postings pp=(p1<<28)|p directly, so non-matching postings are never scored or allocated.
+  ;; First posting index after p whose doc-id is at least d. Checks the neighbour, then gallops over long gaps.
+  (def- next-post-ge ((pdocs i32-vec) (p i64) (p1 i64) (d i64)) -> i64
+    (let ((q (fx+ p 1)))
+      (if (or (fx>= q p1) (fx>= (i32-vec-ref pdocs q) d)) q (bmw/gallop-blk-ge pdocs (fx+ q 1) 1 p1 d))))
+
+  ;; Keeps the docs of sorted xs that postings pp=(p1<<28)|p contain, adding their scores, or with not? the docs that they
+  ;; do not contain. Other postings are never scored or allocated, and runs of them are skipped by galloping.
   (def- merge-and-post ((xs (list (pair i64 f64))) (pdocs i32-vec) (ptfs i32-vec) (dnorms f64-vec)
-                        (pp i64) (ik1 f64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                        (pp i64) (ik1 f64) (not? bool) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (let* ((p1 (fxshr pp 28)) (p (fx- pp (fxshl p1 28))))
       (if (or (null xs) (fx>= p p1))
-        (reverse acc)
+        (rev-onto acc (if not? xs nil))
         (let ((da (car (car xs))) (d (i32-vec-ref pdocs p)))
           (cond
-            ((fx< da d) (merge-and-post (cdr xs) pdocs ptfs dnorms pp ik1 acc))
-            ((fx> da d) (merge-and-post xs pdocs ptfs dnorms (fx+ pp 1) ik1 acc))
+            ((fx< da d) (merge-and-post (cdr xs) pdocs ptfs dnorms pp ik1 not? (if not? (cons (car xs) acc) acc)))
+            ((fx> da d)
+             (merge-and-post xs pdocs ptfs dnorms (fx+ pp (fx- (next-post-ge pdocs p p1 da) p)) ik1 not? acc))
+            (not? (merge-and-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1 not? acc))
             (t
-             (merge-and-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1
+             (merge-and-post (cdr xs) pdocs ptfs dnorms (fx+ pp 1) ik1 not?
                              (cons (cons d (f64+ (cdr (car xs))
                                                   (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs p) (f64-vec-ref dnorms d))))
                                    acc))))))))
 
-  ;; Merges one term's postings into xs (or? selects union, otherwise intersection), leaving xs unchanged or empty for an invalid tid.
-  (def- merge-tid ((idx Bm25Index) (tid i64) (qtf i64) (or? bool) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+  ;; Merges one term's postings into xs. Mode 0 intersects, 1 unites and 2 subtracts. An invalid tid has no postings.
+  (def- merge-tid ((idx Bm25Index) (tid i64) (qtf i64) (mode i64) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (fx< tid 0) (fx>= tid (core/bm25index-num-terms idx)))
-      (if or? xs nil)
+      (if (fx= mode 0) nil xs)
       (let* ((po (core/bm25index-term-post-off idx))
              (pp (fx+ (fxshl (i32-vec-ref po (fx+ tid 1)) 28) (i32-vec-ref po tid)))
-             (ik1 (f64* (f64 qtf) (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid)))
+             (ik1 (core/term-weight (core/bm25index-term-idf-k1 idx) tid qtf))
              (pdocs (core/bm25index-post-docs idx))
              (ptfs (core/bm25index-post-tfs idx))
              (dnorms (core/bm25index-doc-norms idx)))
-        (if or?
+        (if (fx= mode 1)
           (merge-or-post xs pdocs ptfs dnorms pp ik1 nil)
-          (merge-and-post xs pdocs ptfs dnorms pp ik1 nil)))))
+          (merge-and-post xs pdocs ptfs dnorms pp ik1 (fx= mode 2) nil)))))
+
+  ;; Merges the postings of every term in qts into xs, one by one, with a merge-tid mode.
+  (def- merge-terms ((idx Bm25Index) (qts (list (pair i64 i64))) (mode i64) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (null qts) xs
+      (merge-terms idx (cdr qts) mode (merge-tid idx (car (car qts)) (cdr (car qts)) mode xs))))
+
+  ;; Subtracts one posting list directly, or unions several exclusions before traversing the included hits once.
+  (def- subtract-terms ((idx Bm25Index) (qts (list (pair i64 i64))) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((or (null qts) (null xs)) xs)
+      ((null (cdr qts)) (merge-tid idx (car (car qts)) (cdr (car qts)) 2 xs))
+      (t (merge-and xs (eval-or-terms idx qts) t nil))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Exact Phrase Search ("foo bar baz") using CSR position postings
+  ;; Conjunctions: Boolean AND and exact phrases ("foo bar baz") over CSR postings
   ;; ---------------------------------------------------------------------------
 
-  ;; Finds an exact value in a sorted posting or position span.
+  ;; Finds an exact value in a sorted position span.
   (def- posting-exact ((xs i32-vec) (lo i64) (hi i64) (target i64)) -> i64
     (if (fx>= lo hi)
       -1
@@ -287,80 +291,95 @@
           ((fx< v target) (posting-exact xs (fx+ mid 1) hi target))
           (t (posting-exact xs lo mid target))))))
 
-  ;; Checks whether positions p0 + step exist in each subsequent posting index of rest-pidxs.
-  (def- phrase-chain-at? ((ppo i32-vec) (ppos i32-vec) (p0 i64) (step i64) (rest-pidxs (list i64))) -> bool
-    (if (null rest-pidxs)
-      t
-      (let* ((pi (car rest-pidxs))
-             (q0 (i32-vec-ref ppo pi))
-             (q1 (i32-vec-ref ppo (fx+ pi 1))))
-        (and (fx>= (posting-exact ppos q0 q1 (fx+ p0 step)) 0)
-             (phrase-chain-at? ppo ppos p0 (fx+ step 1) (cdr rest-pidxs))))))
-
-  ;; Scans all positions of the first phrase term in doc d looking for an exact consecutive phrase match.
-  (def- doc-has-phrase? ((ppo i32-vec) (ppos i32-vec) (q i64) (qe i64) (rest-pidxs (list i64))) -> bool
+  ;; True iff some position at index w or later of term 0 is followed by terms ti.. at consecutive positions.
+  (def- phrase-at? ((ppo i32-vec) (ppos i32-vec) (cur &i32-vec) (q i64) (w i64) (ti i64)) -> bool
     (cond
-      ((fx>= q qe) nil)
-      ((phrase-chain-at? ppo ppos (i32-vec-ref ppos q) 1 rest-pidxs) t)
-      (t (doc-has-phrase? ppo ppos (fx+ q 1) qe rest-pidxs))))
+      ((fx>= w (i32-vec-ref ppo (fx+ (i32-vec-ref cur 0) 1))) nil)
+      ((fx>= ti q) t)
+      (t (let ((pi (i32-vec-ref cur ti)))
+           (if (fx>= (posting-exact ppos (i32-vec-ref ppo pi) (i32-vec-ref ppo (fx+ pi 1)) (fx+ (i32-vec-ref ppos w) ti)) 0)
+             (phrase-at? ppo ppos cur q w (fx+ ti 1))
+             (phrase-at? ppo ppos cur q (fx+ w 1) 1))))))
 
-  ;; Walks the phrase terms backward so cons produces posting indices in phrase order.
-  (def- phrase-doc-pidxs ((po i32-vec) (pdocs i32-vec) (tids (list i64)) (d i64) (acc (list i64))) -> (? (list i64))
-    (if (null tids)
-      acc
-      (let* ((tid (car tids))
-             (pi (posting-exact pdocs (i32-vec-ref po tid) (i32-vec-ref po (fx+ tid 1)) d)))
-        (if (fx< pi 0) nil (phrase-doc-pidxs po pdocs (cdr tids) d (cons pi acc))))))
+  ;; Sums the scores of the aligned postings in term order, so the floating-point result does not depend on the lead.
+  (def- conj-score ((ptfs i32-vec) (idf-k1s f64-vec) (qts (list (pair i64 i64))) (cur &i32-vec) (ti i64) (dnorm f64) (acc f64)) -> f64
+    (if (null qts) acc
+      (let ((ik1 (core/term-weight idf-k1s (car (car qts)) (cdr (car qts)))))
+        (conj-score ptfs idf-k1s (cdr qts) cur (fx+ ti 1) dnorm
+                    (f64+ acc (core/bm25-term-score-raw ik1 (i32-vec-ref ptfs (i32-vec-ref cur ti)) dnorm))))))
 
-  ;; Scores document d for a phrase given resolved posting indices pidxs.
-  (def- score-phrase-doc ((idx Bm25Index) (tids (list i64)) (pidxs (list i64)) (dnorm f64) (acc f64)) -> f64
-    (if (null tids)
-      acc
-      (let* ((tid (car tids))
-             (pi (car pidxs))
-             (tf (i32-vec-ref (core/bm25index-post-tfs idx) pi))
-             (ik1 (f64-vec-ref (core/bm25index-term-idf-k1 idx) tid))
-             (sc (core/bm25-term-score-raw ik1 tf dnorm)))
-        (score-phrase-doc idx (cdr tids) (cdr pidxs) dnorm (f64+ acc sc)))))
+  ;; Advances postings a (at doc da) and b (at doc db) to their next common doc, returned as (a << 30) | b, or -1 at an
+  ;; end. The doc-ids stay in registers, so interleaved lists cost one load per step. If even the fourth posting ahead is
+  ;; too low, the gap is long enough to gallop.
+  (def- align2 ((pdocs i32-vec) (a i64) (ae i64) (b i64) (be i64) (da i64) (db i64)) -> i64
+    (cond
+      ((fx< da db)
+       (let* ((a4 (fx+ a 4)) (na (if (and (fx< a4 ae) (fx< (i32-vec-ref pdocs a4) db)) (next-post-ge pdocs a4 ae db) (fx+ a 1))))
+         (if (fx>= na ae) -1 (align2 pdocs na ae b be (i32-vec-ref pdocs na) db))))
+      ((fx< db da)
+       (let* ((b4 (fx+ b 4)) (nb (if (and (fx< b4 be) (fx< (i32-vec-ref pdocs b4) da)) (next-post-ge pdocs b4 be da) (fx+ b 1))))
+         (if (fx>= nb be) -1 (align2 pdocs a ae nb be da (i32-vec-ref pdocs nb)))))
+      (t (fxor (fxshl a 30) b))))
 
-  ;; Resolves phrase tokens to ordered term-ids; returns nil if any token is absent from vocab.
-  (def- resolve-phrase-tids ((idx Bm25Index) (toks (list str)) (acc (list i64))) -> (? (list i64))
+  ;; The state cur of a conjunction of q terms holds their q cursors, then one result lane, then the q ends of their
+  ;; postings. This advances cursors ti.. to doc d. The result lane then tells the next step: d if all of them reached it,
+  ;; a later doc that the next match cannot precede, or -1 if a term has no more postings.
+  (def- align-rest ((pdocs i32-vec) (q i64) (cur !i32-vec) (ti i64) (d i64)) -> !i32-vec
+    (if (fx>= ti q) (i32-vec-set cur q d)
+      (let* ((p0 (i32-vec-ref cur ti)) (pe (i32-vec-ref cur (fx+ (fx+ q 1) ti)))
+             (p (if (fx>= (i32-vec-ref pdocs p0) d) p0 (next-post-ge pdocs p0 pe d))))
+        (if (fx>= p pe) (i32-vec-set cur q -1)
+          (let ((v (i32-vec-ref pdocs p)) ((cur1 !i32-vec) (i32-vec-set cur ti p)))
+            (if (fx= v d) (align-rest pdocs q cur1 (fx+ ti 1) d) (i32-vec-set cur1 q v)))))))
+
+  ;; Collects ascending (doc-id . score) matches of all q terms in qts. Term lead is the rarest and proposes documents; sec
+  ;; is another term (or lead again for one term), and lp and sp are their postings, which end at le and se. Cursors only
+  ;; move forward, by galloping, so rare terms skip most of a common term's postings.
+  (def- conj-loop ((idx Bm25Index) (pdocs i32-vec) (qts (list (pair i64 i64))) (phrase bool) (q i64) (lead i64)
+                   (cur !i32-vec) (lp i64) (le i64) (sp i64) (se i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (let ((m (if (fx>= lp le) -1 (align2 pdocs lp le sp se (i32-vec-ref pdocs lp) (i32-vec-ref pdocs sp)))))
+      (if (fx< m 0) (reverse acc)
+        (let* ((a (fxshr m 30)) (b (fxand m 1073741823)) (d (i32-vec-ref pdocs a))
+               ((cur1 !i32-vec) (align-rest pdocs q (i32-vec-set (i32-vec-set cur lead a) (second-term lead q) b) (if (fx<= q 2) q 0) d))
+               (v (i32-vec-ref cur1 q)))
+          (cond
+            ((fx< v 0) (reverse acc))
+            ((fx> v d) (conj-loop idx pdocs qts phrase q lead cur1 (next-post-ge pdocs a le v) le b se acc))
+            (t
+             (let* ((ppo (core/bm25index-post-pos-off idx))
+                    (nacc (if (or (not phrase) (phrase-at? ppo (core/bm25index-post-pos idx) cur1 q (i32-vec-ref ppo (i32-vec-ref cur1 0)) 1))
+                            (cons (cons d (conj-score (core/bm25index-post-tfs idx) (core/bm25index-term-idf-k1 idx) qts cur1 0
+                                                      (f64-vec-ref (core/bm25index-doc-norms idx) d) 0.0)) acc)
+                            acc)))
+               (conj-loop idx pdocs qts phrase q lead cur1 (fx+ a 1) le b se nacc))))))))
+
+  ;; A term other than lead, if there is one.
+  (def- second-term ((lead i64) (q i64)) -> i64 (if (and (fx= lead 0) (fx> q 1)) 1 0))
+
+  ;; Fills in the cursors and ends of terms ti.. for align-rest, and the position of the rarest term in the result lane.
+  (def- conj-start ((po i32-vec) (qts (list (pair i64 i64))) (q i64) (ti i64) (best-df i64) (cur !i32-vec)) -> !i32-vec
+    (if (null qts) cur
+      (let* ((tid (car (car qts))) (p (i32-vec-ref po tid)) (pe (i32-vec-ref po (fx+ tid 1))) (df (fx- pe p))
+             ((c1 !i32-vec) (i32-vec-set (i32-vec-set cur ti p) (fx+ (fx+ q 1) ti) pe)))
+        (if (fx< df best-df) (conj-start po (cdr qts) q (fx+ ti 1) df (i32-vec-set c1 q ti))
+          (conj-start po (cdr qts) q (fx+ ti 1) best-df c1)))))
+
+  ;; Evaluates the conjunction of nonempty qts, whose terms all have postings, into ascending (doc-id . score) pairs.
+  (def- eval-conj ((idx Bm25Index) (qts (list (pair i64 i64))) (phrase bool)) -> (list (pair i64 f64))
+    (let* ((q (len qts))
+           ((cur !i32-vec) (conj-start (core/bm25index-term-post-off idx) qts q 0 1152921504606846975 (i32-vec-make (fx+ (fxshl q 1) 1) 0)))
+           (lead (i32-vec-ref cur q)) (sec (second-term lead q)) (e (fx+ q 1))
+           (lp (i32-vec-ref cur lead)) (le (i32-vec-ref cur (fx+ e lead))) (sp (i32-vec-ref cur sec)) (se (i32-vec-ref cur (fx+ e sec))))
+      (conj-loop idx (core/bm25index-post-docs idx) qts phrase q lead cur lp le sp se nil)))
+
+  ;; Resolves phrase tokens to (term-id . 1) in phrase order; returns nil if any token is absent from vocab.
+  (def- resolve-phrase-tids ((idx Bm25Index) (toks (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null toks)
       (reverse acc)
       (let ((tid (core/bm25-lookup-term idx (car toks))))
         (if (or (fx< tid 0) (fx<= (core/bm25-term-df idx tid) 0))
           nil
-          (resolve-phrase-tids idx (cdr toks) (cons tid acc))))))
-
-  ;; Finds the rarest term id in tids to drive candidate document iteration.
-  (def- rarest-tid ((idx Bm25Index) (tids (list i64)) (best-tid i64) (best-df i64)) -> i64
-    (if (null tids)
-      best-tid
-      (let* ((tid (car tids))
-             (df (core/bm25-term-df idx tid)))
-        (if (fx< df best-df)
-          (rarest-tid idx (cdr tids) tid df)
-          (rarest-tid idx (cdr tids) best-tid best-df)))))
-
-  ;; Collects ascending (doc-id . score) pairs matching exact phrase tids by driving from rarest term.
-  (def- phrase-eval-loop ((idx Bm25Index) (tids (list i64)) (rev-tids (list i64)) (p i64) (p1 i64)
-                          (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (fx>= p p1)
-      (reverse acc)
-      (let* ((pdocs (core/bm25index-post-docs idx))
-             (d (i32-vec-ref pdocs p))
-             (pidxs (phrase-doc-pidxs (core/bm25index-term-post-off idx) pdocs rev-tids d nil)))
-        (if (null pidxs)
-          (phrase-eval-loop idx tids rev-tids (fx+ p 1) p1 acc)
-          (let* ((ppo (core/bm25index-post-pos-off idx))
-                 (ppos (core/bm25index-post-pos idx))
-                 (pi0 (car pidxs))
-                 (q0 (i32-vec-ref ppo pi0))
-                 (q1 (i32-vec-ref ppo (fx+ pi0 1))))
-            (if (doc-has-phrase? ppo ppos q0 q1 (cdr pidxs))
-              (let ((sc (score-phrase-doc idx tids pidxs (f64-vec-ref (core/bm25index-doc-norms idx) d) 0.0)))
-                (phrase-eval-loop idx tids rev-tids (fx+ p 1) p1 (cons (cons d sc) acc)))
-              (phrase-eval-loop idx tids rev-tids (fx+ p 1) p1 acc)))))))
+          (resolve-phrase-tids idx (cdr toks) (cons (cons tid 1) acc))))))
 
   ;; Evaluates an exact phrase query into ascending (doc-id . score) pairs.
   (def- eval-phrase-scored ((idx Bm25Index) (phrase str)) -> (res/Result (list (pair i64 f64)) str)
@@ -378,16 +397,12 @@
               (res/Err "bm25: phrase exceeds max-query-terms limit"))
              ((null (cdr toks))
               (let ((tid (core/bm25-lookup-term idx (car toks))))
-                (res/Ok (if (fx< tid 0) nil (merge-tid idx tid 1 t nil)))))
+                (res/Ok (merge-tid idx tid 1 1 nil))))
              ((fx= (i32-vec-len (core/bm25index-post-pos-off idx)) 0)
               (res/Err "bm25: phrase search requires index built with store-positions"))
              (t
-              (let ((tids (resolve-phrase-tids idx toks nil)))
-                (if (null tids)
-                  (res/Ok nil)
-                  (let* ((rtid (rarest-tid idx (cdr tids) (car tids) (core/bm25-term-df idx (car tids))))
-                         (po (core/bm25index-term-post-off idx)))
-                    (res/Ok (phrase-eval-loop idx tids (reverse tids) (i32-vec-ref po rtid) (i32-vec-ref po (fx+ rtid 1)) nil))))))))))))
+              (let ((qts (resolve-phrase-tids idx toks nil)))
+                (res/Ok (if (null qts) nil (eval-conj idx qts t)))))))))))
 
   ;; Searches idx for documents containing the exact consecutive token phrase, ranked by BM25.
   (def bm25-search-phrase ((idx Bm25Index) (phrase str) (k i64)) -> (res/Result (list Bm25Hit) str)
@@ -506,22 +521,32 @@
   (def edit-distance-bounded ((a str) (b str) (max-d i64)) -> i64
     (edit-dist-slice a b 0 (len b) max-d))
 
+  ;; Edit distance between a[i..] and b[j..je) if it is at most k, else some value above k. Equal leading bytes never cost
+  ;; anything, so only a mismatch branches, and the remaining lengths rule out most of its three edits (k is at most 2).
+  (def- near-dist ((a str) (i i64) (b str) (j i64) (je i64) (k i64)) -> i64
+    (let ((ra (fx- (len a) i)) (rb (fx- je j)))
+      (cond
+        ((or (fx<= ra 0) (fx<= rb 0)) (fx+ ra rb))
+        ((fx= (byte a i) (byte b j)) (near-dist a (fx+ i 1) b (fx+ j 1) je k))
+        ((fx<= k 0) 1)
+        (t (let* ((k1 (fx- k 1)) (d (fx- ra rb))
+                  (x (if (and (fx<= d k1) (fx<= (fx- 0 k1) d)) (near-dist a (fx+ i 1) b (fx+ j 1) je k1) k))
+                  (y (if (fx> d (fx- 0 k1)) (near-dist a (fx+ i 1) b j je k1) k))
+                  (z (if (fx< d k1) (near-dist a i b (fx+ j 1) je k1) k)))
+             (fx+ 1 (lim/min-i64 x (lim/min-i64 y z))))))))
+
   ;; Scans vocabulary collecting (tid . dist) pairs with edit distance <= max-d (length-pruned).
-  (def- fuzzy-scan-vocab ((idx Bm25Index) (q str) (qlen i64) (max-d i64) (tid i64) (nt i64)
+  (def- fuzzy-scan-vocab ((to i32-vec) (tb str) (q str) (max-d i64) (tid i64) (nt i64)
                           (cap i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (fx>= tid nt) (fx<= cap 0))
       (reverse acc)
-      (let* ((to (core/bm25index-term-offs idx))
-             (t0 (i32-vec-ref to tid))
+      (let* ((t0 (i32-vec-ref to tid))
              (t1 (i32-vec-ref to (fx+ tid 1)))
-             (wlen (fx- t1 t0))
-             (diff (if (fx>= wlen qlen) (fx- wlen qlen) (fx- qlen wlen))))
-        (if (fx> diff max-d)
-          (fuzzy-scan-vocab idx q qlen max-d (fx+ tid 1) nt cap acc)
-          (let ((d (edit-dist-slice q (core/bm25index-term-bytes idx) t0 wlen max-d)))
-            (if (fx<= d max-d)
-              (fuzzy-scan-vocab idx q qlen max-d (fx+ tid 1) nt (fx- cap 1) (cons (cons tid d) acc))
-              (fuzzy-scan-vocab idx q qlen max-d (fx+ tid 1) nt cap acc)))))))
+             (diff (fx- (fx- t1 t0) (len q)))
+             (d (if (or (fx> diff max-d) (fx< diff (fx- 0 max-d))) 3 (near-dist q 0 tb t0 t1 max-d))))
+        (if (fx<= d max-d)
+          (fuzzy-scan-vocab to tb q max-d (fx+ tid 1) nt (fx- cap 1) (cons (cons tid d) acc))
+          (fuzzy-scan-vocab to tb q max-d (fx+ tid 1) nt cap acc)))))
 
   ;; Finds vocabulary term ids within edit distance max-dist (0..2) of term, returning (tid . edit-dist) pairs.
   (def bm25-fuzzy-terms ((idx Bm25Index) (term str) (max-dist i64) (max-expansions i64)) -> (list (pair i64 i64))
@@ -531,8 +556,8 @@
            (cap (lim/clamp-i64 max-expansions 0 (lim/searchlimits-max-query-terms (core/bm25config-limits cfg)))))
       (if (or (null toks) (fx<= cap 0) (fx= (core/bm25index-num-terms idx) 0))
         nil
-        (let ((q (car toks)))
-          (fuzzy-scan-vocab idx q (len q) md 0 (core/bm25index-num-terms idx) cap nil)))))
+        (fuzzy-scan-vocab (core/bm25index-term-offs idx) (core/bm25index-term-bytes idx) (car toks) md
+                          0 (core/bm25index-num-terms idx) cap nil))))
 
   ;; Converts (tid . edit-dist) list into weighted (tid . weight) pairs favoring exact matches.
   (def- fuzzy-to-qts ((ms (list (pair i64 i64))) (max-d i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
@@ -556,34 +581,18 @@
   ;; Direct Boolean AND / NOT search & Structured Bm25Query AST + Query Parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Intersects all terms in qts into ascending (doc-id . score) pairs.
-  (def- eval-and-terms ((idx Bm25Index) (qts (list (pair i64 i64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (or (null qts) (null acc))
-      acc
-      (eval-and-terms idx (cdr qts) (merge-tid idx (car (car qts)) (cdr (car qts)) nil acc))))
-
   ;; Boolean AND search: returns top-k docs containing EVERY term in query, ranked by exact BM25.
   (def bm25-search-and ((idx Bm25Index) (query str) (k i64)) -> (res/Result (list Bm25Hit) str)
     (let* ((cfg (core/bm25index-cfg idx))
            (sl (core/bm25config-limits cfg)))
       (if (fx> (len query) (lim/searchlimits-max-query-bytes sl))
         (res/Err "bm25: query exceeds max-query-bytes limit")
-        (let ((raw-toks (tok/tokenize-opts query (core/bm25config-tok-opts cfg))))
-          (cond
-            ((null raw-toks) (res/Ok nil))
-            ((fx> (len raw-toks) (lim/searchlimits-max-query-terms sl))
-             (res/Err "bm25: query exceeds max-query-terms limit"))
-            (t
-             (match (bmw/extract-query-terms idx query)
-               ((res/Err e) (res/Err e))
-               ((res/Ok qts)
-                 (cond
-                   ((not (all-tokens-known? idx raw-toks)) (res/Ok nil))
-                   ((null qts) (res/Ok nil))
-                   (t
-                    (let* ((first (merge-tid idx (car (car qts)) (cdr (car qts)) t nil))
-                           (matched (eval-and-terms idx (cdr qts) first)))
-                      (res/Ok (bmw/topk-rank-scored matched k (core/bm25index-num-docs idx) nil)))))))))))))
+        (let ((toks (tok/tokenize-opts query (core/bm25config-tok-opts cfg))))
+          (match (bmw/group-terms idx toks (lim/searchlimits-max-query-terms sl))
+            ((res/Err e) (res/Err e))
+            ((res/Ok qts)
+             (res/Ok (if (or (null qts) (not (all-tokens-known? idx toks))) nil
+                       (bmw/topk-rank-scored (eval-conj idx qts nil) k (core/bm25index-num-docs idx) nil)))))))))
 
   ;; True iff every normalized token in toks exists in idx with df > 0.
   (def- all-tokens-known? ((idx Bm25Index) (toks (list str))) -> bool
@@ -603,16 +612,13 @@
          ((res/Ok exc-qts)
           (if (null inc-qts)
             (res/Ok nil)
-            (let* ((inc (eval-or-terms idx inc-qts nil))
-                   (exc (eval-or-terms idx exc-qts nil))
-                   (kept (merge-not inc exc nil)))
+            (let ((kept (subtract-terms idx exc-qts (eval-or-terms idx inc-qts))))
               (res/Ok (bmw/topk-rank-scored kept k (core/bm25index-num-docs idx) nil)))))))))
 
   ;; Evaluates union of (tid . qtf) terms into ascending (doc-id . score) pairs.
-  (def- eval-or-terms ((idx Bm25Index) (qts (list (pair i64 i64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null qts)
-      acc
-      (eval-or-terms idx (cdr qts) (merge-tid idx (car (car qts)) (cdr (car qts)) t acc))))
+  (def- eval-or-terms ((idx Bm25Index) (qts (list (pair i64 i64)))) -> (list (pair i64 f64))
+    (let ((xs (if (or (null qts) (null (cdr qts))) nil (bmw/accum-union idx qts))))
+      (if (null xs) (merge-terms idx qts 1 nil) xs)))
 
   ;; Structured Boolean + Phrase + Prefix + Fuzzy query AST.
   (data Bm25Query
@@ -628,92 +634,97 @@
   (def- all-docs-unit ((i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (fx<= i 0) acc (let ((d (fx- i 1))) (all-docs-unit d (cons (cons d 1.0) acc)))))
 
-  ;; Merges a QTerm clause into acc. A clause resolving to one known term merges postings directly, which
-  ;; keeps the floating-point sum order; a multi-term clause first sums its own terms, exactly as before.
-  (def- merge-term-clause ((idx Bm25Index) (s str) (or? bool)
-                           (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) str)
-    (match (bmw/extract-query-terms idx s)
-      ((res/Err e) (res/Err e))
-      ((res/Ok qts)
-       (res/Ok (cond
-                 ((null qts) (if or? acc nil))
-                 ((null (cdr qts)) (merge-tid idx (car (car qts)) (cdr (car qts)) or? acc))
-                 (or? (merge-or acc (eval-or-terms idx qts nil) nil))
-                 (t (merge-and acc (eval-or-terms idx qts nil) nil)))))))
+  ;; Weighted terms whose union matches a QTerm, QPrefix or QFuzzy clause at depth. For any other clause, or beyond the
+  ;; depth limit, the only pair has term id -1, and eval-query-scored has to evaluate the clause.
+  (def- query-terms ((idx Bm25Index) (q Bm25Query) (depth i64)) -> (res/Result (list (pair i64 i64)) str)
+    (if (fx> depth 32) (res/Ok '((-1 . 0)))
+      (match q
+        ((QTerm s) (bmw/extract-query-terms idx s))
+        ((QPrefix pref) (res/Ok (tids-to-qts (bm25-prefix-terms idx pref 64) nil)))
+        ((QFuzzy s md) (let ((d (lim/clamp-i64 md 0 2))) (res/Ok (fuzzy-to-qts (bm25-fuzzy-terms idx s d 64) d nil))))
+        (_ (res/Ok '((-1 . 0)))))))
 
-  ;; Evaluates positive and negated clauses of a QAnd node cleanly.
-  (def- eval-and-clauses ((idx Bm25Index) (cs (list Bm25Query)) (depth i64)
-                          (pos-started bool) (pos-acc (list (pair i64 f64)))
-                          (neg-acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) str)
-    (if (null cs)
-      (let ((base (if pos-started pos-acc (all-docs-unit (core/bm25index-num-docs idx) nil))))
-        (res/Ok (if (null neg-acc) base (merge-not base neg-acc nil))))
-      (match (car cs)
-        ((QNot inner)
-         (match (eval-query-scored idx inner (fx+ depth 1))
-           ((res/Err e) (res/Err e))
-           ((res/Ok xs) (eval-and-clauses idx (cdr cs) depth pos-started pos-acc (merge-or neg-acc xs nil)))))
-        (other
-         (match (match other
-                  ((QTerm ts) (if (and pos-started (fx< depth 32))
-                                (merge-term-clause idx ts nil pos-acc)
-                                (eval-query-scored idx other (fx+ depth 1))))
-                  (_ (eval-query-scored idx other (fx+ depth 1))))
-           ((res/Err e) (res/Err e))
-           ((res/Ok xs)
-            (eval-and-clauses idx (cdr cs) depth t
-                              (if (and pos-started (not (match other ((QTerm _) (fx< depth 32)) (_ nil))))
-                                (merge-and pos-acc xs nil)
-                                xs)
-                              neg-acc)))))))
+  ;; Evaluates a clause at depth, given its nonempty query-terms.
+  (def- eval-clause ((idx Bm25Index) (c Bm25Query) (depth i64) (ts (list (pair i64 i64)))) -> (res/Result (list (pair i64 f64)) str)
+    (if (fx< (car (car ts)) 0) (eval-query-scored idx c depth) (res/Ok (eval-or-terms idx ts))))
 
-  ;; Evaluates clauses of a QOr node cleanly.
+  ;; Merges the terms collected in qts, newest first, into acc.
+  (def- or-terms-into ((idx Bm25Index) (acc (list (pair i64 f64))) (qts (list (pair i64 i64)))) -> (list (pair i64 f64))
+    (if (null qts) acc
+      (let ((ts (if (null (cdr qts)) qts (reverse qts))))
+        (if (null acc) (eval-or-terms idx ts) (merge-terms idx ts 1 acc)))))
+
+  ;; Evaluates the clauses of a QOr node. Clauses that expand to one term collect in qts (newest first) and are merged into
+  ;; acc together, in clause order, which keeps the floating-point sum order.
   (def- eval-or-clauses ((idx Bm25Index) (cs (list Bm25Query)) (depth i64)
-                         (acc (list (pair i64 f64)))) -> (res/Result (list (pair i64 f64)) str)
+                         (acc (list (pair i64 f64))) (qts (list (pair i64 i64)))) -> (res/Result (list (pair i64 f64)) str)
     (if (null cs)
-      (res/Ok acc)
-      (match (match (car cs)
-               ((QTerm ts) (if (fx< depth 32)
-                             (merge-term-clause idx ts t acc)
-                             (eval-query-scored idx (car cs) (fx+ depth 1))))
-               (_ (eval-query-scored idx (car cs) (fx+ depth 1))))
+      (res/Ok (or-terms-into idx acc qts))
+      (match (query-terms idx (car cs) (fx+ depth 1))
         ((res/Err e) (res/Err e))
-        ((res/Ok xs)
-         (eval-or-clauses idx (cdr cs) depth
-                          (if (match (car cs) ((QTerm _) (fx< depth 32)) (_ nil)) xs (merge-or acc xs nil)))))))
+        ((res/Ok ts)
+         (cond
+           ((null ts) (eval-or-clauses idx (cdr cs) depth acc qts))
+           ((and (null (cdr ts)) (fx>= (car (car ts)) 0)) (eval-or-clauses idx (cdr cs) depth acc (cons (car ts) qts)))
+           (t (match (eval-clause idx (car cs) (fx+ depth 1) ts)
+                ((res/Err e) (res/Err e))
+                ((res/Ok xs) (eval-or-clauses idx (cdr cs) depth (merge-or (or-terms-into idx acc qts) xs nil) nil)))))))))
+
+  ;; Intersects acc, once started, with the terms collected in qts, newest first.
+  (def- and-terms-into ((idx Bm25Index) (started bool) (acc (list (pair i64 f64))) (qts (list (pair i64 i64)))) -> (list (pair i64 f64))
+    (cond ((null qts) acc) (started (merge-terms idx (reverse qts) 0 acc))
+          ((null (cdr qts)) (merge-terms idx qts 1 nil)) (t (eval-conj idx (reverse qts) nil))))
+
+  ;; Evaluates the clauses of a QAnd node. Clauses that expand to one term collect in qts (newest first) and are combined
+  ;; together, in clause order. The negated clauses collect in neg, or in neg-qts if they expand to one term, and are
+  ;; subtracted at the end. So a common term's postings are materialized only when nothing narrows them down.
+  (def- eval-and-clauses ((idx Bm25Index) (cs (list Bm25Query)) (depth i64)
+                          (started bool) (acc (list (pair i64 f64))) (qts (list (pair i64 i64)))
+                          (neg (list (pair i64 f64))) (neg-qts (list (pair i64 i64)))) -> (res/Result (list (pair i64 f64)) str)
+    (if (null cs)
+      (res/Ok (merge-and (subtract-terms idx neg-qts
+                                      (if (or started (pairp qts)) (and-terms-into idx started acc qts)
+                                        (all-docs-unit (core/bm25index-num-docs idx) nil)))
+                         neg t nil))
+      (let* ((not? (match (car cs) ((QNot _) t) (_ nil))) (c (match (car cs) ((QNot q) q) (other other))))
+        (match (query-terms idx c (fx+ depth 1))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ts)
+           (if (and (pairp ts) (null (cdr ts)) (fx>= (car (car ts)) 0))
+             (if not?
+               (eval-and-clauses idx (cdr cs) depth started acc qts neg (cons (car ts) neg-qts))
+               (eval-and-clauses idx (cdr cs) depth started acc (cons (car ts) qts) neg neg-qts))
+             (match (if (null ts) (res/Ok nil) (eval-clause idx c (fx+ depth 1) ts))
+               ((res/Err e) (res/Err e))
+               ((res/Ok xs)
+                (if not?
+                  (eval-and-clauses idx (cdr cs) depth started acc qts (merge-or neg xs nil) neg-qts)
+                  (eval-and-clauses idx (cdr cs) depth t
+                    (if (or (null xs) (not (or started (pairp qts)))) xs (merge-and (and-terms-into idx started acc qts) xs nil nil))
+                    nil neg neg-qts))))))))))
 
   ;; Evaluates a Bm25Query AST node into ascending (doc-id . score) pairs (depth-bounded at 32).
   (def- eval-query-scored ((idx Bm25Index) (q Bm25Query) (depth i64)) -> (res/Result (list (pair i64 f64)) str)
     (if (fx> depth 32)
       (res/Err "bm25: query AST exceeds max nesting depth")
       (match q
-        ((QTerm s) (merge-term-clause idx s t nil))
         ((QPhrase p) (eval-phrase-scored idx p))
-        ((QPrefix pref)
-         (let ((tids (bm25-prefix-terms idx pref 64)))
-           (res/Ok (eval-or-terms idx (tids-to-qts tids nil) nil))))
-        ((QFuzzy s md)
-         (let* ((d (lim/clamp-i64 md 0 2))
-                (ms (bm25-fuzzy-terms idx s d 64)))
-           (res/Ok (eval-or-terms idx (fuzzy-to-qts ms d nil) nil))))
-        ((QAnd cs)
-         (if (null cs) (res/Ok nil) (eval-and-clauses idx cs depth nil nil nil)))
-        ((QOr cs) (eval-or-clauses idx cs depth nil))
+        ((QAnd cs) (if (null cs) (res/Ok nil) (eval-and-clauses idx cs depth nil nil nil nil nil)))
+        ((QOr cs) (eval-or-clauses idx cs depth nil nil))
         ((QNot inner)
          (match (eval-query-scored idx inner (fx+ depth 1))
            ((res/Err e) (res/Err e))
-           ((res/Ok exc) (res/Ok (merge-not (all-docs-unit (core/bm25index-num-docs idx) nil) exc nil))))))))
+           ((res/Ok exc) (res/Ok (merge-and (all-docs-unit (core/bm25index-num-docs idx) nil) exc t nil)))))
+        (_ (match (query-terms idx q depth)
+             ((res/Err e) (res/Err e))
+             ((res/Ok qts) (res/Ok (eval-or-terms idx qts))))))))
 
-  ;; Pushes QOr child clauses onto the iterative AST limit-checking worklist at depth d.
-  (def- push-or-work ((cs (list Bm25Query)) (d i64) (work (list (pair Bm25Query i64)))) -> (list (pair Bm25Query i64))
-    (if (null cs) work (push-or-work (cdr cs) d (cons (cons (car cs) d) work))))
-
-  ;; Pushes QAnd child clauses onto the worklist, matching eval-and-clauses QNot unwrapping depth.
-  (def- push-and-work ((cs (list Bm25Query)) (d i64) (work (list (pair Bm25Query i64)))) -> (list (pair Bm25Query i64))
-    (if (null cs)
-      work
-      (let ((c (match (car cs) ((QNot inner) inner) (other other))))
-        (push-and-work (cdr cs) d (cons (cons c d) work)))))
+  ;; Pushes child clauses onto the iterative AST limit-checking worklist at depth d. A QAnd evaluates a QNot clause without
+  ;; an extra level, so and? unwraps it.
+  (def- push-work ((cs (list Bm25Query)) (d i64) (and? bool) (work (list (pair Bm25Query i64)))) -> (list (pair Bm25Query i64))
+    (if (null cs) work
+      (let ((c (if and? (match (car cs) ((QNot inner) inner) (other other)) (car cs))))
+        (push-work (cdr cs) d and? (cons (cons c d) work)))))
 
   ;; Enforces AST nesting depth <= 32 and total leaf clause count <= max-query-terms in O(1) stack.
   (def- check-bool-limits ((work (list (pair Bm25Query i64))) (cnt i64) (max-t i64)) -> (res/Result bool str)
@@ -726,8 +737,8 @@
         (if (fx> d 32)
           (res/Err "bm25: query AST exceeds max nesting depth")
           (match q
-            ((QAnd cs) (check-bool-limits (push-and-work cs (fx+ d 1) rest) cnt max-t))
-            ((QOr cs) (check-bool-limits (push-or-work cs (fx+ d 1) rest) cnt max-t))
+            ((QAnd cs) (check-bool-limits (push-work cs (fx+ d 1) t rest) cnt max-t))
+            ((QOr cs) (check-bool-limits (push-work cs (fx+ d 1) nil rest) cnt max-t))
             ((QNot inner) (check-bool-limits (cons (cons inner (fx+ d 1)) rest) cnt max-t))
             (_ (let ((n1 (fx+ cnt 1)))
                  (if (fx> n1 max-t)
@@ -849,17 +860,12 @@
 
   ;; Parses AND-connected terms (explicit AND or adjacent NOT clause).
   (def- parse-and-tail ((lhs (list Bm25Query)) (ts (list QTok)) (depth i64)) -> (res/Result (pair Bm25Query (list QTok)) str)
-    (cond
-      ((and (pairp ts) (match (car ts) ((TAnd) t) (_ nil)))
-       (match (parse-unary (cdr ts) depth)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pr) (parse-and-tail (cons (car pr) lhs) (cdr pr) depth))))
-      ((and (pairp ts) (match (car ts) ((TNot) t) (_ nil)))
-       (match (parse-unary ts depth)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pr) (parse-and-tail (cons (car pr) lhs) (cdr pr) depth))))
-      (t
-       (res/Ok (cons (if (null (cdr lhs)) (car lhs) (QAnd (reverse lhs))) ts)))))
+    (let ((r (if (null ts) nil (match (car ts) ((TAnd) (parse-unary (cdr ts) depth)) ((TNot) (parse-unary ts depth)) (_ nil)))))
+      (if (null r)
+        (res/Ok (cons (if (null (cdr lhs)) (car lhs) (QAnd (reverse lhs))) ts))
+        (match r
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr) (parse-and-tail (cons (car pr) lhs) (cdr pr) depth))))))
 
   ;; Entry point for AND precedence level.
   (def- parse-and ((ts (list QTok)) (depth i64)) -> (res/Result (pair Bm25Query (list QTok)) str)
@@ -867,29 +873,15 @@
       ((res/Err e) (res/Err e))
       ((res/Ok pr) (parse-and-tail (list (car pr)) (cdr pr) depth))))
 
-  ;; True if next token can start an implicit OR term.
-  (def- starts-term? ((ts (list QTok))) -> bool
-    (if (null ts)
-      nil
-      (match (car ts)
-        ((TPhrase _) t)
-        ((TWord _) t)
-        ((TLParen) t)
-        (_ nil))))
-
   ;; Parses OR-connected terms (explicit OR or implicit space-separated OR).
   (def- parse-or-tail ((lhs (list Bm25Query)) (ts (list QTok)) (depth i64)) -> (res/Result (pair Bm25Query (list QTok)) str)
-    (cond
-      ((and (pairp ts) (match (car ts) ((TOr) t) (_ nil)))
-       (match (parse-and (cdr ts) depth)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pr) (parse-or-tail (cons (car pr) lhs) (cdr pr) depth))))
-      ((starts-term? ts)
-       (match (parse-and ts depth)
-         ((res/Err e) (res/Err e))
-         ((res/Ok pr) (parse-or-tail (cons (car pr) lhs) (cdr pr) depth))))
-      (t
-       (res/Ok (cons (if (null (cdr lhs)) (car lhs) (QOr (reverse lhs))) ts)))))
+    (let ((r (if (null ts) nil
+               (match (car ts) ((TOr) (parse-and (cdr ts) depth)) ((TAnd) nil) ((TNot) nil) ((TRParen) nil) (_ (parse-and ts depth))))))
+      (if (null r)
+        (res/Ok (cons (if (null (cdr lhs)) (car lhs) (QOr (reverse lhs))) ts))
+        (match r
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr) (parse-or-tail (cons (car pr) lhs) (cdr pr) depth))))))
 
   ;; Entry point for OR precedence level.
   (def- parse-or ((ts (list QTok)) (depth i64)) -> (res/Result (pair Bm25Query (list QTok)) str)

@@ -8,7 +8,7 @@
           bm25config-k1 bm25config-b bm25config-tok-opts bm25config-store-positions bm25config-limits
           bm25config-with-k1 bm25config-with-b bm25config-with-tok-opts
           bm25config-with-store-positions bm25config-with-limits
-          default-bm25-config bm25-config bm25-validate-config
+          default-bm25-config bm25-config config-error bm25-validate-config
           Bm25Hit make-bm25hit bm25hit-p bm25hit-id bm25hit-score
           Bm25Index make-bm25index bm25index-p
           bm25index-cfg bm25index-num-docs bm25index-num-terms bm25index-num-postings
@@ -20,9 +20,9 @@
           bm25index-post-pos-off bm25index-post-pos
           bm25index-term-blk-off bm25index-blk-max-doc bm25index-blk-max-tf bm25index-blk-max-score
           bm25index-blk-max-q bm25index-term-max-q
-          bmw-block-size bm25-idf bm25-term-score-raw
+          bmw-block-size bm25-idf bm25-term-score-raw term-weight
           bm25-term-at bm25-term-df bm25-lookup-term bm25-lookup-ascii-slice
-          build-derived-index
+          fill-idfs build-derived-index
           bm25-encode bm25-encode-limits bm25-decode bm25-decode-limits)
   (import result :as res)
   (import common_util :as _cu)
@@ -85,22 +85,23 @@
   (def bm25-config ((k1 f64) (b f64) (tok-opts tok/TokOpts)) -> Bm25Config
     (make-bm25config k1 b tok-opts t (lim/default-search-limits)))
 
-  ;; Validates BM25 hyperparameters and sanitizes limits, returning Ok normalized config or Err.
-  (def bm25-validate-config ((cfg Bm25Config)) -> (res/Result Bm25Config str)
+  ;; Error message for invalid BM25 hyperparameters or token bounds in cfg, or "" if they are valid.
+  (def config-error ((cfg Bm25Config)) -> str
     (let* ((k1 (bm25config-k1 cfg))
            (b (bm25config-b cfg))
            (to (bm25config-tok-opts cfg))
            (mn (tok/tokopts-min-len to))
            (mx (tok/tokopts-max-token-len to)))
       (cond
-        ((or (not (lim/f64-finite? k1)) (f64< k1 0.0) (f64> k1 1000000.0))
-         (res/Err "bm25: k1 must be finite in [0, 1e6]"))
-        ((or (not (lim/f64-finite? b)) (f64< b 0.0) (f64> b 1.0))
-         (res/Err "bm25: b must be finite and in [0, 1]"))
-        ((or (fx< mn 1) (fx< mx mn) (fx> mx 4096))
-         (res/Err "bm25: invalid token length bounds"))
-        (t
-         (res/Ok (bm25config-with-limits cfg (lim/sanitize-limits (bm25config-limits cfg))))))))
+        ((or (not (lim/f64-finite? k1)) (f64< k1 0.0) (f64> k1 1000000.0)) "bm25: k1 must be finite in [0, 1e6]")
+        ((or (not (lim/f64-finite? b)) (f64< b 0.0) (f64> b 1.0)) "bm25: b must be finite and in [0, 1]")
+        ((or (fx< mn 1) (fx< mx mn) (fx> mx 4096)) "bm25: invalid token length bounds")
+        (t ""))))
+
+  ;; Validates BM25 hyperparameters and sanitizes limits, returning Ok normalized config or Err.
+  (def bm25-validate-config ((cfg Bm25Config)) -> (res/Result Bm25Config str)
+    (let ((e (config-error cfg)))
+      (if (fx> (len e) 0) (res/Err e) (res/Ok (bm25config-with-limits cfg (lim/sanitize-limits (bm25config-limits cfg)))))))
 
   ;; Exact non-negative Lucene/Okapi BM25 IDF: ln(1 + (N - df + 0.5) / (df + 0.5)), 0.0 when df > n or invalid.
   (def bm25-idf ((n i64) (df i64)) -> f64
@@ -117,6 +118,11 @@
   (def bm25-term-score-raw ((idf-k1 f64) (tf i64) (doc-norm f64)) -> f64
     (let ((ftf (f64 tf)))
       (f64/ (f64* idf-k1 ftf) (f64+ ftf doc-norm))))
+
+  ;; Effective idf*(k1+1) of term tid with query frequency qtf, given idf-k1s = term-idf-k1. The fixnum add tells the
+  ;; compiler that a qtf read from a pair is an integer, which keeps the string-to-number runtime out of small binaries.
+  (defmacro term-weight (idf-k1s tid qtf)
+    `(f64* (f64 (fx+ ,qtf 0)) (f64-vec-ref ,idf-k1s ,tid)))
 
   ;; Returns the vocabulary term string for valid dense term id tid ("" if out of range).
   (def bm25-term-at ((idx Bm25Index) (tid i64)) -> str
@@ -214,16 +220,12 @@
              ((out1 !i32-vec) (i32-vec-set out tid acc)))
         (fill-blk-offs po (fx+ tid 1) nt (fx+ acc nb) out1))))
 
-  ;; Computes term-idf[tid] and term-idf-k1[tid] for all terms.
-  (def- fill-idf-loop ((nd i64) (k1p1 f64) (po i32-vec) (tid i64) (nt i64)
-                       (idfs !f64-vec) (ik1s !f64-vec)) -> (pair f64-vec f64-vec)
-    (if (fx>= tid nt)
-      (cons idfs ik1s)
-      (let* ((df (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))
-             (idf (bm25-idf nd df))
-             ((idfs1 !f64-vec) (f64-vec-set idfs tid idf))
-             ((ik1s1 !f64-vec) (f64-vec-set ik1s tid (f64* idf k1p1))))
-        (fill-idf-loop nd k1p1 po (fx+ tid 1) nt idfs1 ik1s1))))
+  ;; Computes the IDF of every term, given its posting offsets po, and that IDF times k1p1.
+  (def fill-idfs ((nd i64) (k1p1 f64) (po i32-vec) (tid i64) (idfs !f64-vec) (ik1s !f64-vec)) -> (values f64-vec f64-vec)
+    (if (fx>= tid (f64-vec-len idfs))
+      (values idfs ik1s)
+      (let ((idf (bm25-idf nd (fx- (i32-vec-ref po (fx+ tid 1)) (i32-vec-ref po tid)))))
+        (fill-idfs nd k1p1 po (fx+ tid 1) (f64-vec-set idfs tid idf) (f64-vec-set ik1s tid (f64* idf k1p1))))))
 
   ;; Quantizes a non-negative f64 upper bound upward to fixed-point Q14 (scale 16384) for sound integer BMW pruning.
   (def- quant-upper-q14 ((x f64)) -> i64
@@ -301,30 +303,26 @@
            (scale (if (f64> avg-dl 0.0) (f64/ (f64* k1 b) avg-dl) 0.0))
            (dnorms (fill-doc-norms doc-lens 0 num-docs base scale (lim/f64-vec-zeros num-docs)))
            (ht (build-vocab-ht term-bytes term-offs num-terms))
-           (idfp (fill-idf-loop num-docs (f64+ k1 1.0) term-post-off 0 num-terms
-                                (lim/f64-vec-zeros num-terms) (lim/f64-vec-zeros num-terms)))
-           (idfs (car idfp))
-           (ik1s (cdr idfp))
            (bo (fill-blk-offs term-post-off 0 num-terms 0 (i32-vec-make (fx+ num-terms 1) 0)))
            (nblks (i32-vec-ref bo num-terms)))
-      (bind ((bdoc i32-vec) (btf i32-vec) (bsc f64-vec) (bq i32-vec) (tmax f64-vec) (tmq i32-vec))
-            (fill-derived-blks term-post-off post-docs post-tfs dnorms ik1s num-terms -1 0 0 0 0.0 0.0
-                               (i32-vec-make nblks 0) (i32-vec-make nblks 0) (lim/f64-vec-zeros nblks)
-                               (i32-vec-make nblks 0) (lim/f64-vec-zeros num-terms) (i32-vec-make num-terms 0))
-        (make-bm25index cfg num-docs num-terms (i32-vec-len post-docs) (i32-vec-len post-pos)
-                        total-tokens avg-dl doc-lens dnorms term-bytes term-offs ht
-                        idfs ik1s tmax term-post-off post-docs post-tfs post-pos-off post-pos
-                        bo bdoc btf bsc bq tmq))))
+      (bind ((idfs f64-vec) (ik1s f64-vec))
+            (fill-idfs num-docs (f64+ k1 1.0) term-post-off 0 (lim/f64-vec-zeros num-terms) (lim/f64-vec-zeros num-terms))
+        (bind ((bdoc i32-vec) (btf i32-vec) (bsc f64-vec) (bq i32-vec) (tmax f64-vec) (tmq i32-vec))
+              (fill-derived-blks term-post-off post-docs post-tfs dnorms ik1s num-terms -1 0 0 0 0.0 0.0
+                                 (i32-vec-make nblks 0) (i32-vec-make nblks 0) (lim/f64-vec-zeros nblks)
+                                 (i32-vec-make nblks 0) (lim/f64-vec-zeros num-terms) (i32-vec-make num-terms 0))
+          (make-bm25index cfg num-docs num-terms (i32-vec-len post-docs) (i32-vec-len post-pos)
+                          total-tokens avg-dl doc-lens dnorms term-bytes term-offs ht
+                          idfs ik1s tmax term-post-off post-docs post-tfs post-pos-off post-pos
+                          bo bdoc btf bsc bq tmq)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Binary index serialization and hardened deserialization ("ABM2" v1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Appends all n u32 lanes of v into sb in little-endian order.
-  (def- push-i32-vec! ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (push-i32-vec! v (fx+ i 1) n (strbuf-push-u32! sb (lim/i32-to-u32 (i32-vec-ref v i))))))
+  ;; Appends the first n lanes of v to sb as little-endian u32 words.
+  (def- push-i32-vec! ((v i32-vec) (n i64) (sb !strbuf)) -> !strbuf
+    (strbuf-push-str! sb (bytes-from-tvec v 0 n)))
 
   ;; Appends an IEEE-754 f64 as 8 little-endian bytes via exact lo/hi u32 words.
   (def- push-f64-le! ((x f64) (sb !strbuf)) -> !strbuf
@@ -379,15 +377,14 @@
                ((sb !strbuf) (strbuf-push-u32! sb (len (bm25index-term-bytes idx))))
                ((sb !strbuf) (strbuf-push-u64! sb (bm25index-total-tokens idx)))
                ((sb !strbuf) (strbuf-push-str! sb (bm25index-term-bytes idx)))
-               ((sb !strbuf) (push-i32-vec! (bm25index-term-offs idx) 0 (fx+ (bm25index-num-terms idx) 1) sb))
-               ((sb !strbuf) (push-i32-vec! (bm25index-doc-lens idx) 0 (bm25index-num-docs idx) sb))
-               ((sb !strbuf) (push-i32-vec! (bm25index-term-post-off idx) 0 (fx+ (bm25index-num-terms idx) 1) sb))
-               ((sb !strbuf) (push-i32-vec! (bm25index-post-docs idx) 0 (bm25index-num-postings idx) sb))
-               ((sb !strbuf) (push-i32-vec! (bm25index-post-tfs idx) 0 (bm25index-num-postings idx) sb))
+               ((sb !strbuf) (push-i32-vec! (bm25index-term-offs idx) (fx+ (bm25index-num-terms idx) 1) sb))
+               ((sb !strbuf) (push-i32-vec! (bm25index-doc-lens idx) (bm25index-num-docs idx) sb))
+               ((sb !strbuf) (push-i32-vec! (bm25index-term-post-off idx) (fx+ (bm25index-num-terms idx) 1) sb))
+               ((sb !strbuf) (push-i32-vec! (bm25index-post-docs idx) (bm25index-num-postings idx) sb))
+               ((sb !strbuf) (push-i32-vec! (bm25index-post-tfs idx) (bm25index-num-postings idx) sb))
                ((sb !strbuf) (if has-pos
-                               (let (((sb1 !strbuf) (push-i32-vec! (bm25index-post-pos-off idx) 0
-                                                                   (fx+ (bm25index-num-postings idx) 1) sb)))
-                                 (push-i32-vec! (bm25index-post-pos idx) 0 (bm25index-num-positions idx) sb1))
+                               (let (((sb1 !strbuf) (push-i32-vec! (bm25index-post-pos-off idx) (fx+ (bm25index-num-postings idx) 1) sb)))
+                                 (push-i32-vec! (bm25index-post-pos idx) (bm25index-num-positions idx) sb1))
                                sb)))
           (res/Ok (strbuf-to-str sb))))))
 
@@ -399,15 +396,14 @@
   (def- read-f64-le ((s str) (off i64)) -> f64
     (bc/bits-to-f64 (cons (bytes-u32-at s off) (bytes-u32-at s (fx+ off 4)))))
 
-  ;; Reads n u32 integers at off in s into out, validating each is in [0, 2^31 - 1].
-  (def- read-nonneg-i32-vec ((s str) (off i64) (i i64) (n i64) (out !i32-vec)) -> (res/Result i32-vec str)
-    (if (fx>= i n)
-      (res/Ok out)
-      (let ((v (bytes-u32-at s (fx+ off (fxshl i 2)))))
-        (if (fx>= v 2147483648)
-          (res/Err "bm25: negative or oversized u32 field")
-          (let (((out1 !i32-vec) (i32-vec-set out i v)))
-            (read-nonneg-i32-vec s off (fx+ i 1) n out1))))))
+  ;; True iff some lane of v[i..] is negative; acc is the OR of the lanes before i.
+  (def- any-negative? ((v i32-vec) (i i64) (acc i64)) -> bool
+    (if (fx>= i (i32-vec-len v)) (fx< acc 0) (any-negative? v (fx+ i 1) (fxor acc (i32-vec-ref v i)))))
+
+  ;; Copies n u32 integers at off in s, validating that each is in [0, 2^31 - 1].
+  (def- read-nonneg-i32-vec ((s str) (off i64) (n i64)) -> (res/Result i32-vec str)
+    (let ((v (bytes-to-i32-vec s off n)))
+      (if (any-negative? v 0 0) (res/Err "bm25: negative or oversized u32 field") (res/Ok v))))
 
   ;; Validates term-offs: offs[0]==0, strictly increasing, offs[nt]==tblen, and strictly sorted distinct terms.
   (def- validate-terms ((tb str) (to i32-vec) (nt i64) (tblen i64) (i i64)) -> (res/Result bool str)
@@ -427,7 +423,7 @@
              (p2 (i32-vec-ref to (fx+ i 1))))
          (cond
            ((or (fx<= p2 p1) (fx> p2 tblen)) (res/Err "bm25: invalid term offsets"))
-           ((not (fx< (tok/cmp-str-slice tb p0 p1 (sub tb p1 p2)) 0))
+           ((not (fx< (tok/cmp-str-loop tb p0 p1 tb p1 p2) 0))
             (res/Err "bm25: vocabulary terms are not strictly sorted"))
            (t (validate-terms tb to nt tblen (fx+ i 1))))))))
 
@@ -485,7 +481,8 @@
              (tf (i32-vec-ref ptfs p)))
          (if (or (fx< q1 q0) (fx> q1 npos) (not (fx= (fx- q1 q0) tf)))
            (res/Err "bm25: post-pos-off does not match tf")
-           (match (validate-pos-span ppos q0 q1 -1)
+           ;; One position alone is always in order, and most postings have just one.
+           (match (if (fx= tf 1) (res/Ok t) (validate-pos-span ppos q0 q1 -1))
              ((res/Err e) (res/Err e))
              ((res/Ok _) (validate-all-positions ppo ppos ptfs np npos (fx+ p 1)))))))))
 
@@ -501,13 +498,13 @@
            (off-pt (fx+ off-pd (fxshl np 2)))
            (off-ppo (fx+ off-pt (fxshl np 2)))
            (off-pp (if has-pos (fx+ off-ppo (fxshl (fx+ np 1) 2)) off-ppo)))
-      (match (read-nonneg-i32-vec data off-to 0 (fx+ nt 1) (i32-vec-make (fx+ nt 1) 0))
+      (match (read-nonneg-i32-vec data off-to (fx+ nt 1))
         ((res/Err e) (res/Err e))
         ((res/Ok to)
          (match (validate-terms tb to nt tblen 0)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (match (read-nonneg-i32-vec data off-dl 0 nd (i32-vec-make nd 0))
+            (match (read-nonneg-i32-vec data off-dl nd)
               ((res/Err e) (res/Err e))
               ((res/Ok dl)
                (match (validate-doc-lens dl 0 nd 0 tot-tok)
@@ -520,13 +517,13 @@
                               (npos i64) (tot-tok i64) (tb str) (to i32-vec) (dl i32-vec)
                               (off-po i64) (off-pd i64) (off-pt i64) (off-ppo i64) (off-pp i64))
                               -> (res/Result Bm25Index str)
-    (match (read-nonneg-i32-vec data off-po 0 (fx+ nt 1) (i32-vec-make (fx+ nt 1) 0))
+    (match (read-nonneg-i32-vec data off-po (fx+ nt 1))
       ((res/Err e) (res/Err e))
       ((res/Ok po)
-       (match (read-nonneg-i32-vec data off-pd 0 np (i32-vec-make np 0))
+       (match (read-nonneg-i32-vec data off-pd np)
          ((res/Err e) (res/Err e))
          ((res/Ok pd)
-          (match (read-nonneg-i32-vec data off-pt 0 np (i32-vec-make np 0))
+          (match (read-nonneg-i32-vec data off-pt np)
             ((res/Err e) (res/Err e))
             ((res/Ok pt)
              (match (validate-all-postings po pd pt nd nt np 0)
@@ -534,10 +531,10 @@
                ((res/Ok _)
                 (if (not has-pos)
                   (res/Ok (build-derived-index cfg nd nt tot-tok dl tb to po pd pt (i32-vec-make 0 0) (i32-vec-make 0 0)))
-                  (match (read-nonneg-i32-vec data off-ppo 0 (fx+ np 1) (i32-vec-make (fx+ np 1) 0))
+                  (match (read-nonneg-i32-vec data off-ppo (fx+ np 1))
                     ((res/Err e) (res/Err e))
                     ((res/Ok ppo)
-                     (match (read-nonneg-i32-vec data off-pp 0 npos (i32-vec-make npos 0))
+                     (match (read-nonneg-i32-vec data off-pp npos)
                        ((res/Err e) (res/Err e))
                        ((res/Ok ppos)
                         (match (validate-all-positions ppo ppos pt np npos 0)

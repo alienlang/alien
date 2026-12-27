@@ -502,6 +502,120 @@
                       (equal (bt/slice-lower-ascii "ABC" 5 2) ""))))
     (and h2-ok h3-ok l1-ok np2-ok idf-ok slice-ok grow-ok cu-ok tok-ok)))
 
+;; ---------------------------------------------------------------------------
+;; Query plans against the exhaustive engine
+;; ---------------------------------------------------------------------------
+
+;; Word i of a 40-word vocabulary whose term ids follow the word numbers.
+(def- plan-word ((i i64)) -> str (cat "w" (bytes-byte (fx+ 48 (fx/ i 10))) (bytes-byte (fx+ 48 (fxmod i 10)))))
+
+;; Appends n words, picked more often from the low numbers, each followed by a space.
+(def- plan-doc ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let* ((y (next-rand x)) (a (pick y 40)) (b (pick (next-rand (fx+ y 1)) 40)))
+      (plan-doc (next-rand (fx+ y 7)) (fx- n 1) (strbuf-push-str! (strbuf-push-str! sb (plan-word (fxshr (fx* a b) 5))) " ")))))
+
+;; Fills out with 700 documents of 0 to 24 words. Each starts with a space, so " word " finds whole words.
+(def- plan-docs ((i i64) (out (!vec str))) -> (vec str)
+  (if (fx>= i (len out)) out
+    (plan-docs (fx+ i 1) (vec-set out i (plan-doc (fx* (fx+ i 1) 7919) (fxmod i 25) (strbuf-push-str! (strbuf-new 128) " "))))))
+
+;; True iff doc contains each text of need (none of ban), padded with spaces.
+(def- plan-has? ((doc str) (need (list str)) (want bool)) -> bool
+  (or (null need)
+      (and (equal want (fx>= (string-find doc (cat " " (car need) " ") 0) 0)) (plan-has? doc (cdr need) want))))
+
+;; First k hits whose documents contain every text of need and none of ban.
+(def- plan-keep ((hs (list bm25/Bm25Hit)) (docs (vec str)) (need (list str)) (ban (list str)) (k i64) (out (list bm25/Bm25Hit)))
+                 -> (list bm25/Bm25Hit)
+  (if (or (null hs) (fx<= k 0)) (reverse out)
+    (let ((d (at docs (bm25/bm25hit-id (car hs)))))
+      (if (and (plan-has? d need t) (plan-has? d ban nil)) (plan-keep (cdr hs) docs need ban (fx- k 1) (cons (car hs) out))
+        (plan-keep (cdr hs) docs need ban k out)))))
+
+;; True iff got holds the same documents with bit-identical scores in the same order.
+(def- plan-same? ((got (res/Result (list bm25/Bm25Hit) str)) (want (list bm25/Bm25Hit))) -> bool
+  (match got ((res/Err _) nil) ((res/Ok hs) (plan-eq? hs want))))
+
+;; Compares two hit lists.
+(def- plan-eq? ((a (list bm25/Bm25Hit)) (b (list bm25/Bm25Hit))) -> bool
+  (if (or (null a) (null b)) (and (null a) (null b))
+    (and (fx= (bm25/bm25hit-id (car a)) (bm25/bm25hit-id (car b))) (f64= (bm25/bm25hit-score (car a)) (bm25/bm25hit-score (car b)))
+         (plan-eq? (cdr a) (cdr b)))))
+
+;; Joins words with sep.
+(def- plan-join ((ws (list str)) (sep str)) -> str
+  (if (null (cdr ws)) (car ws) (cat (car ws) sep (plan-join (cdr ws) sep))))
+
+;; Words i, i + step, ... below 40, n at most, in ascending order.
+(def- plan-words ((i i64) (step i64) (n i64)) -> (list str)
+  (if (or (fx>= i 40) (fx<= n 0)) nil (cons (plan-word i) (plan-words (fx+ i step) step (fx- n 1)))))
+
+;; For first words i and up: conjunctions (cursors), phrases, boolean queries, and unions of 2 to 12 words (accumulator and
+;; Block-Max WAND) must return exactly what the exhaustive engine does, restricted by plain text search in the documents.
+(def- plan-loop? ((idx bm25c/Bm25Index) (docs (vec str)) (i i64)) -> bool
+  (if (fx>= i 38) t
+    (let* ((k (if (fx= (fxand i 1) 0) 5 1000)) (a (plan-word i)) (b (plan-word (fx+ i 1))) (c (plan-word (fxmod (fx* i 7) 40)))
+           (ab (list a b)) (abc (plan-words i 2 3)) (many (plan-words (fxshr i 2) 3 (fx+ 2 (fxmod i 11))))
+           (all (lambda ((ws (list str))) -> (list bm25/Bm25Hit)
+                  (match (bm25/bm25-search-exhaustive idx (plan-join ws " ") 1000) ((res/Ok hs) hs) ((res/Err e) (error e)))))
+           (hab (funcall all ab)))
+      (and (plan-same? (bm25/bm25-search idx (plan-join many " ") k) (plan-keep (funcall all many) docs nil nil k nil))
+           (plan-same? (bm25/bm25-query idx (plan-join many " OR ") k) (plan-keep (funcall all many) docs nil nil k nil))
+           (plan-same? (bm25/bm25-search-and idx (plan-join abc " ") k) (plan-keep (funcall all abc) docs abc nil k nil))
+           (plan-same? (bm25/bm25-query idx (cat a " AND " b) k) (plan-keep hab docs ab nil k nil))
+           (plan-same? (bm25/bm25-query idx (cat a " AND nosuchword") k) nil)
+           (plan-same? (bm25/bm25-search-phrase idx (cat b " " a) k) (plan-keep hab docs (list (cat b " " a)) nil k nil))
+           (plan-same? (bm25/bm25-query idx (cat "(" a " OR " b " OR nosuchword) NOT " c) k) (plan-keep hab docs nil (list c) k nil))
+           (plan-same? (bm25/bm25-query idx (cat a " NOT \"" c " " a "\" NOT (" b " OR nosuchword OR " b ")") k)
+                       (plan-keep (funcall all (list a)) docs nil (list b (cat c " " a)) k nil))
+           (plan-same? (bm25/bm25-search-not idx (plan-join ab " ") (cat c " nosuchword") k) (plan-keep hab docs nil (list c) k nil))
+           (plan-same? (bm25/bm25-search-not idx (plan-join ab " ") (cat c " w39") k) (plan-keep hab docs nil (list c "w39") k nil))
+           (plan-same? (bm25/bm25-query idx (cat "(" a " OR " b ") NOT " c " NOT w39") k)
+                       (plan-keep hab docs nil (list c "w39") k nil))
+           (plan-loop? idx docs (fx+ i 1))))))
+
+;; Runs those checks over one index.
+(def- test-query-plans? () -> bool
+  (let ((docs (plan-docs 0 (vec-make 700 ""))))
+    (match (bm25/bm25-build docs) ((res/Err _) nil)
+      ((res/Ok idx)
+       ;; The last word of a snapshot is a position; the decoder checks the sign of a whole array at once.
+       (let ((wire (match (bm25/bm25-encode idx) ((res/Ok s) s) ((res/Err e) e))))
+         (and (plan-loop? idx docs 0)
+              (bm25-err? (patch32 wire (fx- (len wire) 4) 2147483648) "negative or oversized")
+              (bm25-err? (patch32 wire (fx- (len wire) 400) 4294967295) "negative or oversized")))))))
+
+;; Exact suffixes must still match after the last allowed edit. A second mismatch must be rejected.
+(def- test-fuzzy-budget? () -> bool
+  (match (bm25/bm25-build (vec "abcdef xbcdef abxdef abcdf abxcdef abxyef xybcdef"))
+    ((res/Err _) nil)
+    ((res/Ok idx)
+     (let ((tid (bm25/bm25-lookup-term idx "abcdef")))
+       (and (equal (bm25/bm25-fuzzy-terms idx "abcdef" 0 16) (list (cons tid 0)))
+            (equal (bm25/bm25-fuzzy-terms idx "abcdef" 1 16)
+              (list (cons tid 0)
+                    (cons (bm25/bm25-lookup-term idx "abcdf") 1)
+                    (cons (bm25/bm25-lookup-term idx "abxcdef") 1)
+                    (cons (bm25/bm25-lookup-term idx "abxdef") 1)
+                    (cons (bm25/bm25-lookup-term idx "xbcdef") 1))))))))
+
+;; Adds enough distinct short terms to grow the initial 1,024-slot hash table.
+(def- rehash-docs ((i i64) (docs (!vec str))) -> (vec str)
+  (if (fx= i 514) docs
+    (rehash-docs (fx+ i 1) (vec-set docs i (cat "w" (str i))))))
+
+;; The same long term seen before and after rehash must keep one vocabulary entry and both postings.
+(def- test-long-term-rehash? () -> bool
+  (let* ((word "abcdefghijklmnopq")
+         (docs (rehash-docs 1 (vec-set (vec-set (vec-make 515 "") 0 word) 514 word))))
+    (match (bm25/bm25-build docs)
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (let ((tid (bm25/bm25-lookup-term idx word)))
+         (and (fx>= tid 0) (fx= (bm25/bm25index-num-terms idx) 514)
+              (fx= (bm25/bm25-term-df idx tid) 2)))))))
+
 ;; Main entry point (optional CLI args: iterations [seed [bound-ms]], default 4000, 20261206, 25).
 (def main () -> str (!io !try)
   (let* ((args (cli-args))
@@ -515,6 +629,9 @@
       ((not (test-hostile-hnsw?)) "FAIL: hostile hnsw")
       ((not (test-hostile-api?)) "FAIL: hostile api")
       ((not (test-review-hostile-regressions?)) "FAIL: review hostile regressions (H2/H3/L1)")
+      ((not (test-query-plans?)) "FAIL: query plans differ from the exhaustive engine")
+      ((not (test-fuzzy-budget?)) "FAIL: fuzzy edit budget")
+      ((not (test-long-term-rehash?)) "FAIL: long term rehash")
       ((not (sweep-prefix bw nil (len bw))) "FAIL: bm25 truncation sweep")
       ((not (sweep-prefix hw t (len hw))) "FAIL: hnsw truncation sweep")
       ((not (run-fuzz? n seed bound)) "FAIL: mutation fuzzer")
