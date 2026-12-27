@@ -163,7 +163,7 @@
         (t (r/None)))))
 
   ;; Decompress an ELF SHF_COMPRESSED (0x800) section (ELFCOMPRESS_ZLIB = 1, ELFCOMPRESS_ZSTD = 2) under max-bytes.
-  (def- decompress-elf-chdr ((raw str) (is64 bool) (be bool) (max-bytes i64)) -> (r/Result str str)
+  (def- decompress-elf-chdr ((raw str) (is64 bool) (be bool) (max-bytes i64)) -> (r/Result (r/Option str) str)
     (let ((hdr-sz (if is64 24 12))
           (cap (if (fx> max-bytes 67108864) 67108864 max-bytes)))
       (if (fx< (len raw) hdr-sz)
@@ -177,13 +177,13 @@
                (match (dfl/zlib-decompress-limit pay csz)
                  ((r/Err e) (r/Err (cat "elf: zlib section decode failed: " e)))
                  ((r/Ok out)
-                  (if (fx= (len out) csz) (r/Ok out) (r/Err "elf: zlib section size mismatch"))))))
+                  (if (fx= (len out) csz) (r/Ok (r/Some out)) (r/Err "elf: zlib section size mismatch"))))))
             ((fx= ctyp 2)
              (let ((pay (sub raw hdr-sz (len raw))))
                (match (zstd/decompress-limits pay csz 8388608)
                  ((r/Err e) (r/Err (cat "elf: zstd section decode failed: " e)))
                  ((r/Ok out)
-                  (if (fx= (len out) csz) (r/Ok out) (r/Err "elf: zstd section size mismatch"))))))
+                  (if (fx= (len out) csz) (r/Ok (r/Some out)) (r/Err "elf: zstd section size mismatch"))))))
             (t (r/Err (cat "elf: unsupported SHF_COMPRESSED algorithm " (str ctyp)))))))))
 
   ;; Extract an ELF section's bytes, transparently inflating SHF_COMPRESSED sections within max-bytes.
@@ -192,7 +192,7 @@
     (match (elf/elf-section-by-name ef name)
       ((r/None) (r/Ok (r/None)))
       ((r/Some sh)
-       (match (elf/elf-section-bytes s ef name)
+       (match (elf/elf-shdr-bytes s sh)
          ((r/None) (r/Ok (r/None)))
          ((r/Some raw)
           (if (not (elf/elf-section-compressed-p sh))
@@ -200,9 +200,7 @@
             (let* ((eh (elf/elffile-ehdr ef))
                    (is64 (fx= (elf/elfehdr-class eh) 2))
                    (be (fx= (elf/elfehdr-data eh) 2)))
-              (match (decompress-elf-chdr raw is64 be max-bytes)
-                ((r/Err e) (r/Err e))
-                ((r/Ok out) (r/Ok (r/Some out)))))))))))
+              (decompress-elf-chdr raw is64 be max-bytes))))))))
 
   ;; One decoded .debug_line relocation: field offset, field width in bytes, and the value to store.
   (struct DebugRela

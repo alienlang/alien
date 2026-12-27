@@ -262,7 +262,6 @@
              (segnm (w/read-fixed-cstr s (fx+ o 16) 16))
              (addr (w/u64-at s (fx+ o 32) be))
              (sz (w/u64-at s (fx+ o 40) be))
-             (sz-fit (w/u64-fit-at s (fx+ o 40) be))
              (off (w/u32-at s (fx+ o 48) be))
              (aln (w/u32-at s (fx+ o 52) be))
              (reloff (w/u32-at s (fx+ o 56) be))
@@ -270,7 +269,7 @@
              (flags (w/u32-at s (fx+ o 64) be))
              (zf (zerofill-sect? flags)))
         (cond
-          ((and (not zf) (> sz 0) (fx> off 0) (or (fx< sz-fit 0) (not (w/fits? off sz-fit (len s)))))
+          ((and (not zf) (> sz 0) (fx> off 0) (or (not (fixnump sz)) (not (w/fits? off sz (len s)))))
            (r/Err "macho: section_64 file span out of bounds"))
           ((and (fx> nreloc 0) (not (w/table-fits? reloff nreloc 8 (len s))))
            (r/Err "macho: section_64 relocation table out of bounds"))
@@ -305,30 +304,28 @@
              ((r/Ok sects)
               (r/Ok (make-machosegment64 segnm vmaddr vmsize fileoff filesize maxprot initprot nsects flags sects)))))))))
 
-  ;; Parse 16-byte nlist_64 entries i..cnt from LC_SYMTAB using StrPool interning + byte budget.
+  ;; Fill the bounded nlist_64 vector in wire order with per-table string interning.
   (def- parse-nlist-loop ((s str) (base i64) (be bool) (st-off i64) (st-end i64) (max-str i64)
-                          (i i64) (cnt i64) (pool w/StrPool) (acc (list MachoSym)))
+                          (i i64) (cnt i64) (pool w/StrPool) (out (!vec MachoSym)))
     -> (r/Result (pair (vec MachoSym) w/StrPool) str)
     (if (fx>= i cnt)
-      (r/Ok (cons (w/list-to-vec (reverse acc)) pool))
+      (r/Ok (cons out pool))
       (let* ((o (fx+ base (fx* i 16)))
              (strx (w/u32-at s o be))
-             (nty (byte s (fx+ o 4)))
-             (nsec (byte s (fx+ o 5)))
-             (ndesc (w/u16-at s (fx+ o 6) be))
-             (nval (w/u64-at s (fx+ o 8) be)))
-        (if (fx= strx 0)
+             (meta (bytes-u32-at s (fx+ o 4)))
+             (nty (fxand meta 255))
+             (nsec (fxand (fxshr meta 8) 255))
+             (ndesc (if be (fxor (fxand (fxshr meta 8) 65280) (fxshr meta 24)) (fxshr meta 16)))
+             (nval (w/u64-at s (fx+ o 8) be))
+             (hit (if (fx= strx 0) "" (get (w/strpool-cache pool) strx))))
+        (if (not (null hit))
           (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt pool
-            (cons (make-machosym i 0 "" nty nsec ndesc nval) acc))
-          (let ((hit (get (w/strpool-cache pool) strx)))
-            (if (not (null hit))
-              (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt pool
-                (cons (make-machosym i strx hit nty nsec ndesc nval) acc))
-              (match (w/strpool-read-cstr pool s st-off st-end strx max-str)
-                ((r/Err e) (r/Err e))
-                ((r/Ok pr)
-                 (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt (cdr pr)
-                   (cons (make-machosym i strx (car pr) nty nsec ndesc nval) acc))))))))))
+            (vec-set out i (make-machosym i strx hit nty nsec ndesc nval)))
+          (match (w/strpool-read-cstr pool s st-off st-end strx max-str)
+            ((r/Err e) (r/Err e))
+            ((r/Ok pr)
+             (parse-nlist-loop s base be st-off st-end max-str (fx+ i 1) cnt (cdr pr)
+               (vec-set out i (make-machosym i strx (car pr) nty nsec ndesc nval)))))))))
 
   ;; Parse an LC_SYMTAB command at pos, enforcing max-syms and StrPool byte budget before allocation.
   (def- parse-symtab ((s str) (pos i64) (cmdsize i64) (be bool) (lim w/BinfmtLimits) (pool w/StrPool))
@@ -345,7 +342,7 @@
           ((not (w/table-fits? symoff nsyms 16 (len s))) (r/Err "macho: LC_SYMTAB nlist_64 table out of bounds"))
           ((not (w/fits? stroff strsize (len s))) (r/Err "macho: LC_SYMTAB string table out of bounds"))
           (t (parse-nlist-loop s symoff be stroff (fx+ stroff strsize) (w/binfmtlimits-max-str-len lim)
-               0 nsyms (w/strpool-reset-cache pool) nil))))))
+               0 nsyms (w/strpool-reset-cache pool) (vec-make nsyms (make-machosym 0 0 "" 0 0 0 0))))))))
 
   ;; Parse an LC_LOAD_DYLIB (or ID/WEAK/REEXPORT/LAZY variant) load command at pos, charging StrPool.
   (def- parse-dylib ((s str) (cmd i64) (pos i64) (cmdsize i64) (be bool) (max-str i64) (pool w/StrPool))

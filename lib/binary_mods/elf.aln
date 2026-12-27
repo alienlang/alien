@@ -34,7 +34,7 @@
           elffile-relas elffile-dynamic elffile-notes elffile-interp
           ElfAddrIndex make-elfaddrindex elfaddrindex-p elfaddrindex-syms elfaddrindex-max-ends
           elf-parse-ehdr elf-parse elf-parse-opts elf-parse-lenient elf-parse-lenient-opts
-          elf-section-by-name elf-section-bytes elf-section-compressed-p elf-build-id
+          elf-section-by-name elf-section-bytes elf-shdr-bytes elf-section-compressed-p elf-build-id
           elf-needed elf-soname elf-rpath elf-runpath elf-vaddr-to-offset
           elf-build-sym-index elf-build-sym-index-arch elf-build-addr-index
           elf-addr-index-lookup elf-addr-index-lookup-nearest
@@ -201,7 +201,7 @@
     (let ((n (len s)))
       (cond
         ((fx< n 16) (r/Err "elf: truncated identification header"))
-        ((not (and (fx= (byte s 0) 127) (fx= (byte s 1) 69) (fx= (byte s 2) 76) (fx= (byte s 3) 70)))
+        ((not (fx= (bytes-u32-at s 0) 1179403647))
          (r/Err "elf: invalid magic"))
         (t
          (let ((cls (byte s 4))
@@ -319,7 +319,6 @@
            (addr (if (fx= cls 2) (w/u64-at s (fx+ o 16) be) (w/u32-at s (fx+ o 12) be)))
            (off (if (fx= cls 2) (w/u64-fit-at s (fx+ o 24) be) (w/u32-at s (fx+ o 16) be)))
            (sz (if (fx= cls 2) (w/u64-at s (fx+ o 32) be) (w/u32-at s (fx+ o 20) be)))
-           (sz-fit (if (fx= cls 2) (w/u64-fit-at s (fx+ o 32) be) (w/u32-at s (fx+ o 20) be)))
            (lnk (if (fx= cls 2) (w/u32-at s (fx+ o 40) be) (w/u32-at s (fx+ o 24) be)))
            (inf (if (fx= cls 2) (w/u32-at s (fx+ o 44) be) (w/u32-at s (fx+ o 28) be)))
            (aln (if (fx= cls 2) (w/u64-at s (fx+ o 48) be) (w/u32-at s (fx+ o 32) be)))
@@ -327,7 +326,7 @@
            (file-backed (not (or (fx= typ 0) (fx= typ 8)))))
       (cond
         ((or (fx< off 0) (fx< esz 0)) (r/Err "elf: section offset or entsize exceeds fixnum"))
-        ((and file-backed (or (fx< sz-fit 0) (not (w/fits? off sz-fit n))))
+        ((and file-backed (or (not (fixnump sz)) (not (w/fits? off sz n))))
          (r/Err "elf: section file span out of bounds"))
         ((not has-str) (r/Ok (cons (make-elfshdr idx noff "" typ flg addr off sz lnk inf aln esz) pool)))
         (t
@@ -400,38 +399,37 @@
           (r/Some sh)
           (find-xshndx shdrs sym-shidx (fx+ i 1))))))
 
-  ;; Parse symbol entries i..cnt from an ELF64 symbol section with per-table StrPool interning and byte budget.
+  ;; Fill the bounded symbol vector in wire order with per-table string interning.
   (def- parse-symtab-loop ((s str) (base i64) (ent i64) (i i64) (cnt i64) (be bool)
                            (st-off i64) (st-end i64) (has-x bool) (xoff i64) (max-str i64)
-                           (pool w/StrPool) (acc (list ElfSym)))
+                           (pool w/StrPool) (out (!vec ElfSym)))
     -> (r/Result (pair (vec ElfSym) w/StrPool) str)
     (if (fx>= i cnt)
-      (r/Ok (cons (w/list-to-vec (reverse acc)) pool))
+      (r/Ok (cons out pool))
       (let* ((o (fx+ base (fx* i ent)))
              (noff (if be (bytes-u32be-at s o) (bytes-u32-at s o)))
-             (info (byte s (fx+ o 4)))
-             (other (byte s (fx+ o 5)))
-             (raw-sh (if be (bytes-u16be-at s (fx+ o 6)) (bytes-u16-at s (fx+ o 6))))
+             (meta (bytes-u32-at s (fx+ o 4)))
+             (info (fxand meta 255))
+             (other (fxand (fxshr meta 8) 255))
+             (raw-sh (if be (fxor (fxand (fxshr meta 8) 65280) (fxshr meta 24)) (fxshr meta 16)))
              (val (w/u64-at s (fx+ o 8) be))
              (sz (w/u64-at s (fx+ o 16) be)))
         (if (and (fx= raw-sh 65535) (not has-x))
           (r/Err "elf: SHN_XINDEX without matching SHT_SYMTAB_SHNDX")
           (let* ((shndx (if (fx= raw-sh 65535) (w/u32-at s (fx+ xoff (fx* i 4)) be) raw-sh))
                  (spec (and (not (fx= raw-sh 65535)) (or (fx= raw-sh 0) (fx>= raw-sh 65280))))
-                 (st-len (fx- st-end st-off)))
-            (if (and (fx= noff 0) (fx= st-len 0))
+                 (hit (if (fx= noff 0)
+                        (if (fx= st-off st-end) "" nil)
+                        (get (w/strpool-cache pool) noff))))
+            (if (not (null hit))
               (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str pool
-                (cons (make-elfsym i 0 "" info (fxshr info 4) (fxand info 15) other shndx spec val sz) acc))
-              (let ((hit (if (fx= noff 0) nil (get (w/strpool-cache pool) noff))))
-                (if (not (null hit))
-                  (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str pool
-                    (cons (make-elfsym i noff hit info (fxshr info 4) (fxand info 15) other shndx spec val sz) acc))
-                  (match (w/strpool-read-cstr pool s st-off st-end noff max-str)
-                    ((r/Err e) (r/Err e))
-                    ((r/Ok pr)
-                     (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str (cdr pr)
-                       (cons (make-elfsym i noff (car pr) info (fxshr info 4) (fxand info 15) other
-                               shndx spec val sz) acc))))))))))))
+                (vec-set out i (make-elfsym i noff hit info (fxshr info 4) (fxand info 15) other shndx spec val sz)))
+              (match (w/strpool-read-cstr pool s st-off st-end noff max-str)
+                ((r/Err e) (r/Err e))
+                ((r/Ok pr)
+                 (parse-symtab-loop s base ent (fx+ i 1) cnt be st-off st-end has-x xoff max-str (cdr pr)
+                   (vec-set out i (make-elfsym i noff (car pr) info (fxshr info 4) (fxand info 15) other
+                           shndx spec val sz)))))))))))
 
   ;; Narrow an exact integer x to a non-negative 61-bit fixnum, or -1 if negative or outside fixnum range.
   (def- fit-i64 ((x int)) -> i64
@@ -442,6 +440,13 @@
     (if (or (fx= (elfshdr-type sh) 0) (fx= (elfshdr-type sh) 8))
       -1
       (fit-i64 (elfshdr-size sh))))
+
+  ;; Allocate the symbol vector after the clamped count and both table extents have been checked.
+  (def- parse-symtab ((s str) (off i64) (ent i64) (cnt i64) (be bool)
+                     (st-off i64) (st-end i64) (has-x bool) (xoff i64) (max-str i64) (pool w/StrPool))
+    -> (r/Result (pair (vec ElfSym) w/StrPool) str)
+    (parse-symtab-loop s off ent 0 cnt be st-off st-end has-x xoff max-str pool
+      (vec-make cnt (make-elfsym 0 0 "" 0 0 0 0 0 nil 0 0))))
 
   ;; Validate and parse one ELF64 SHT_SYMTAB or SHT_DYNSYM section, returning (syms . updated-pool).
   (def- parse-sym-section ((s str) (shdrs (vec ElfShdr)) (sh ElfShdr) (be bool) (budget i64)
@@ -471,14 +476,14 @@
              (t
               (match (find-xshndx shdrs (elfshdr-index sh) 0)
                 ((r/None)
-                 (parse-symtab-loop s off ent 0 cnt be st-off (fx+ st-off st-sz) nil 0 max-str p0 nil))
+                 (parse-symtab s off ent cnt be st-off (fx+ st-off st-sz) nil 0 max-str p0))
                 ((r/Some xsh)
                  (let ((xoff (elfshdr-offset xsh))
                        (xsz (shdr-file-size xsh))
                        (xent (elfshdr-entsize xsh)))
                    (if (or (fx< xsz 0) (not (fx= xent 4)) (not (w/table-fits? xoff cnt 4 (fx+ xoff xsz))))
                      (r/Err "elf: SHT_SYMTAB_SHNDX table truncated or invalid")
-                     (parse-symtab-loop s off ent 0 cnt be st-off (fx+ st-off st-sz) t xoff max-str p0 nil))))))))))))
+                     (parse-symtab s off ent cnt be st-off (fx+ st-off st-sz) t xoff max-str p0))))))))))))
 
   ;; Scan section headers for SHT_SYMTAB (type 2) and SHT_DYNSYM (type 11) and parse both under max-syms & StrPool.
   (def- parse-all-syms ((s str) (shdrs (vec ElfShdr)) (be bool) (lim w/BinfmtLimits)
@@ -942,10 +947,13 @@
   (def elf-section-bytes ((s str) (elf ElfFile) (name str)) -> (r/Option str)
     (match (elf-section-by-name elf name)
       ((r/None) (r/None))
-      ((r/Some sh)
-       (let ((off (elfshdr-offset sh))
-             (sz (shdr-file-size sh)))
-         (if (and (fx>= sz 0) (w/fits? off sz (len s))) (r/Some (sub s off (fx+ off sz))) (r/None))))))
+      ((r/Some sh) (elf-shdr-bytes s sh))))
+
+  ;; Extract raw bytes for an already located header after checking its file span.
+  (def elf-shdr-bytes ((s str) (sh ElfShdr)) -> (r/Option str)
+    (let ((off (elfshdr-offset sh))
+          (sz (shdr-file-size sh)))
+      (if (w/fits? off sz (len s)) (r/Some (sub s off (fx+ off sz))) (r/None))))
 
   ;; Return the lowercase hex NT_GNU_BUILD_ID (owner "GNU", type 3), or None if absent.
   (def elf-build-id ((elf ElfFile)) -> (r/Option str)

@@ -589,33 +589,30 @@
 
   ;; Register-carried line-number program interpreter (O(1) DW_LNE_define_file)
 
-  ;; Skip k ULEB128 operands for an unknown standard opcode.
-  (def- skip-ulebs ((s str) (p i64) (end i64) (k i64)) -> (r/Result i64 str)
+  ;; Skip k ULEB128 operands, returning -1 and the error text on a decode failure.
+  (def- skip-ulebs ((s str) (p i64) (end i64) (k i64)) -> (values i64 str)
     (if (fx<= k 0)
-      (r/Ok p)
+      (values p "")
       (match (w/read-uleb128 s p end)
-        ((r/Err e) (r/Err e))
+        ((r/Err e) (values -1 e))
         ((r/Ok pr) (skip-ulebs s (cdr pr) end (fx- k 1))))))
 
-  ;; Guarded line increment preventing silent 61-bit fixnum wraparound.
-  (def- safe-add-line ((line i64) (delta i64)) -> (r/Result i64 str)
-    (let ((nl (+ line delta)))
-      (if (or (not (fixnump nl)) (> nl 1152921504606846000) (< nl -1152921504606846000))
-        (r/Err "dwarf: line number overflow")
-        (r/Ok (int nl)))))
+  ;; Keep the interpreter's line register in range, with headroom for a byte-sized opcode's delta.
+  (def- line-in-range? ((line i64)) -> bool
+    (and (fx<= -1152921504606846000 line) (fx<= line 1152921504606846000)))
 
   ;; Append a dynamically defined file (DW_LNE_define_file) to hdr's O(1) pvec tables with cached path join.
-  (def- add-defined-file ((hdr LineHdr) (fr FileRec) (bud DwBudget)) -> (r/Result (pair LineHdr DwBudget) str)
+  (def- add-defined-file ((hdr LineHdr) (fr FileRec) (bud DwBudget)) -> (values LineHdr DwBudget str)
     (let* ((dirs (linehdr-dirs hdr))
            (di (fx- (filerec-dir-idx fr) 1))
            (dir (if (and (fx>= di 0) (fx< di (len dirs))) (at dirs di) "")))
       (match (join-path-cached di dir (filerec-name fr) (linehdr-join-cache hdr) bud)
-        ((r/Err e) (r/Err e))
+        ((r/Err e) (values hdr bud e))
         ((r/Ok t3)
          (let* ((h1 (linehdr-with-dyn-files hdr (pvec-push (linehdr-dyn-files hdr) (at t3 0))))
                 (h2 (linehdr-with-dyn-dirs h1 (pvec-push (linehdr-dyn-dirs h1) dir)))
                 (h3 (linehdr-with-join-cache h2 (at t3 1))))
-           (r/Ok (cons h3 (at t3 2))))))))
+           (values h3 (at t3 2) ""))))))
 
   ;; Updated state-machine registers returned by cold extended/standard opcode helpers so exec-prog stays self-tail-recursive.
   (struct ProgStep (hdr LineHdr) (p i64) (addr int) (op-idx i64) (file i64) (line i64) (col i64)
@@ -666,11 +663,11 @@
                         (match (parse-file-v4-one s arg-p eend (w/binfmtlimits-max-str-len lim) bud)
                           ((r/Err e) (r/Err e))
                           ((r/Ok ft)
-                           (match (add-defined-file hdr (at ft 0) (at ft 2))
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok hpr)
-                              (r/Ok (make-progstep (car hpr) eend addr op-idx
-                                      file line col is-stmt pro-end epi-beg isa disc rows rcnt (cdr hpr)))))))))))
+                           (bind (h b err) (add-defined-file hdr (at ft 0) (at ft 2))
+                             (if (fx> (len err) 0)
+                               (r/Err err)
+                               (r/Ok (make-progstep h eend addr op-idx
+                                       file line col is-stmt pro-end epi-beg isa disc rows rcnt b))))))))))
                  ((4)
                   (match (w/read-uleb128-u32 s arg-p eend)
                     ((r/Err e) (r/Err e))
@@ -696,14 +693,14 @@
               (r/Ok (make-progstep hdr (cdr pr) (car ao) (cdr ao) file line col is-stmt pro-end epi-beg
                       isa disc rows rcnt bud))))))
         ((3)
-         (match (w/read-sleb128 s p end)
-           ((r/Err e) (r/Err e))
-           ((r/Ok pr)
-            (let ((nl (+ line (car pr))))
-              (if (or (not (fixnump nl)) (> nl 1152921504606846000) (< nl -1152921504606846000))
-                (r/Err "dwarf: line number overflow")
-                (r/Ok (make-progstep hdr (cdr pr) addr op-idx file (int nl) col is-stmt pro-end epi-beg
-                        isa disc rows rcnt bud)))))))
+         (bind (delta np err) (w/read-sleb128-values s p end)
+           (if (fx< np 0)
+             (r/Err err)
+             (let ((nl (+ line delta)))
+               (if (or (not (fixnump nl)) (not (line-in-range? nl)))
+                 (r/Err "dwarf: line number overflow")
+                 (r/Ok (make-progstep hdr np addr op-idx file (int nl) col is-stmt pro-end epi-beg
+                         isa disc rows rcnt bud)))))))
         ((4)
          (match (w/read-uleb128-u32 s p end)
            ((r/Err e) (r/Err e))
@@ -731,17 +728,16 @@
          (let* ((sl (linehdr-std-lens hdr))
                 (idx (fx- op 1))
                 (nargs (if (and (fx>= idx 0) (fx< idx (i64-vec-len sl))) (i64-vec-ref sl idx) 0)))
-           (match (skip-ulebs s p end nargs)
-             ((r/Err e) (r/Err e))
-             ((r/Ok np)
-              (r/Ok (make-progstep hdr np addr op-idx file line col is-stmt pro-end epi-beg
-                      isa disc rows rcnt bud)))))))))
+           (bind (np err) (skip-ulebs s p end nargs)
+             (if (fx< np 0)
+               (r/Err err)
+               (r/Ok (make-progstep hdr np addr op-idx file line col is-stmt pro-end epi-beg
+                       isa disc rows rcnt bud)))))))))
 
   ;; Hot self-tail-recursive state-machine interpreter (zero LineState/path allocations per hot opcode; O(1) Wasm32 stack).
   (def- exec-prog ((ctx LineCtx) (hdr LineHdr) (p i64) (end i64) (addr int) (op-idx i64)
                    (file i64) (line i64) (col i64) (is-stmt bool) (pro-end bool) (epi-beg bool)
-                   (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget))
-    -> (r/Result ProgRes str)
+                   (isa i64) (disc i64) (rows (list DwarfLineEntry)) (rcnt i64) (bud DwBudget)) -> (r/Result ProgRes str)
     (if (fx>= p end)
       (r/Ok (make-progres rows rcnt bud))
       (let* ((s (linectx-dl ctx))
@@ -756,23 +752,26 @@
                     (lr (linehdr-line-range hdr))
                     (op-adv (fx/ adj lr))
                     (linc (fx+ (linehdr-line-base hdr) (fxmod adj lr)))
-                    (mi (linehdr-min-inst hdr)))
-               (match (safe-add-line line linc)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok l2)
-                  (if (fx= (linehdr-max-ops hdr) 1)
-                    (let* ((a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
-                                 (fx+ addr (fx* op-adv mi))
-                                 (+ addr (* op-adv mi))))
-                           (row (make-dwarflineentry a2 (lookup-rfile hdr file) (lookup-rdir hdr file)
-                                  file l2 col is-stmt nil pro-end epi-beg isa disc)))
-                      (exec-prog ctx hdr np end a2 0 file l2 col is-stmt nil nil isa 0
-                        (cons row rows) (fx+ rcnt 1) bud))
-                    (let* ((ao (advance-pc-slow hdr addr op-idx op-adv))
-                           (row (make-dwarflineentry (car ao) (lookup-rfile hdr file) (lookup-rdir hdr file)
-                                  file l2 col is-stmt nil pro-end epi-beg isa disc)))
-                      (exec-prog ctx hdr np end (car ao) (cdr ao) file l2 col is-stmt nil nil isa 0
-                        (cons row rows) (fx+ rcnt 1) bud))))))))
+                    (mi (linehdr-min-inst hdr))
+                    ;; The line range has 975 units of headroom and linc is at most 381 in magnitude.
+                    (l2 (fx+ line linc)))
+               (cond
+                 ((not (line-in-range? l2))
+                  (r/Err "dwarf: line number overflow"))
+                 ((fx= (linehdr-max-ops hdr) 1)
+                  (let* ((a2 (if (and (fixnump addr) (fx< addr 576460752303423488))
+                               (fx+ addr (fx* op-adv mi))
+                               (+ addr (* op-adv mi))))
+                         (row (make-dwarflineentry a2 (lookup-rfile hdr file) (lookup-rdir hdr file)
+                                file l2 col is-stmt nil pro-end epi-beg isa disc)))
+                    (exec-prog ctx hdr np end a2 0 file l2 col is-stmt nil nil isa 0
+                      (cons row rows) (fx+ rcnt 1) bud)))
+                 (t
+                  (let* ((ao (advance-pc-slow hdr addr op-idx op-adv))
+                         (row (make-dwarflineentry (car ao) (lookup-rfile hdr file) (lookup-rdir hdr file)
+                                file l2 col is-stmt nil pro-end epi-beg isa disc)))
+                    (exec-prog ctx hdr np end (car ao) (cdr ao) file l2 col is-stmt nil nil isa 0
+                      (cons row rows) (fx+ rcnt 1) bud)))))))
           ((fx= op 0)
            (match (exec-ext ctx hdr np end addr op-idx file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)
              ((r/Err e) (r/Err e))
@@ -796,11 +795,11 @@
              (exec-prog ctx hdr (fx+ np 1) end a2 0 file line col is-stmt pro-end epi-beg isa disc rows rcnt bud)))
           ((and (fx= op 3) (fx< np end) (fx< (byte s np) 128))
            (let* ((b (byte s np))
-                  (d (if (fx>= b 64) (fx- b 128) b)))
-             (match (safe-add-line line d)
-               ((r/Err e) (r/Err e))
-               ((r/Ok l2)
-                (exec-prog ctx hdr (fx+ np 1) end addr op-idx file l2 col is-stmt pro-end epi-beg isa disc rows rcnt bud)))))
+                  (d (if (fx>= b 64) (fx- b 128) b))
+                  (l2 (fx+ line d)))
+             (if (line-in-range? l2)
+               (exec-prog ctx hdr (fx+ np 1) end addr op-idx file l2 col is-stmt pro-end epi-beg isa disc rows rcnt bud)
+               (r/Err "dwarf: line number overflow"))))
           ((and (fx= op 4) (fx< np end) (fx< (byte s np) 128))
            (exec-prog ctx hdr (fx+ np 1) end addr op-idx (byte s np) line col is-stmt pro-end epi-beg isa disc rows rcnt bud))
           ((and (fx= op 5) (fx< np end) (fx< (byte s np) 128))
@@ -842,23 +841,20 @@
       ((fx= (byte s p) 0) (all-zeros? s (fx+ p 1) end))
       (t nil)))
 
-  ;; Convert one CU's sequential DwarfLineEntry rows into half-open address ranges (resetting at CU end).
-  (def- build-cu-ranges ((xs (list DwarfLineEntry)) (prev (r/Option DwarfLineEntry)) (acc (list DwarfLineRange)))
+  ;; Emit ranges for adjacent rows in one CU, skipping pairs that cross a sequence boundary.
+  (def- build-cu-ranges ((xs (list DwarfLineEntry)) (acc (list DwarfLineRange)))
     -> (list DwarfLineRange)
-    (if (null xs)
+    (if (or (null xs) (null (cdr xs)))
       acc
       (let* ((cur (car xs))
-             (acc2 (match prev
-                     ((r/None) acc)
-                     ((r/Some p)
-                      (if (> (dwarflineentry-addr cur) (dwarflineentry-addr p))
-                        (cons (make-dwarflinerange (dwarflineentry-addr p) (dwarflineentry-addr cur)
-                                (dwarflineentry-file p) (dwarflineentry-line p) (dwarflineentry-column p)
-                                (dwarflineentry-is-stmt p))
-                              acc)
-                        acc))))
-             (next-prev (if (dwarflineentry-end-seq cur) (r/None) (r/Some cur))))
-        (build-cu-ranges (cdr xs) next-prev acc2))))
+             (tail (cdr xs))
+             (lo (dwarflineentry-addr cur))
+             (hi (dwarflineentry-addr (car tail))))
+        (build-cu-ranges tail
+          (if (and (not (dwarflineentry-end-seq cur)) (< lo hi))
+            (cons (make-dwarflinerange lo hi (dwarflineentry-file cur) (dwarflineentry-line cur)
+                    (dwarflineentry-column cur) (dwarflineentry-is-stmt cur)) acc)
+            acc)))))
 
   ;; Prepend elements of xs onto tail (reversing xs onto tail).
   (def- rev-prepend-rows ((xs (list DwarfLineEntry)) (tail (list DwarfLineEntry))) -> (list DwarfLineEntry)
@@ -888,7 +884,7 @@
                   ((r/Err e) (r/Err e))
                   ((r/Ok pr)
                    (let* ((cu-rows-fwd (reverse (progres-rows pr)))
-                          (ranges2 (build-cu-ranges cu-rows-fwd (r/None) ranges))
+                          (ranges2 (build-cu-ranges cu-rows-fwd ranges))
                           (rows2 (rev-prepend-rows cu-rows-fwd rows)))
                      (parse-units ctx uend (fx+ units 1) rows2 ranges2 (progres-rcnt pr) (progres-bud pr)))))))))))))
 
