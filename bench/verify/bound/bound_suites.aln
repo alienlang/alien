@@ -75,7 +75,7 @@
         (list (boundary "tests/dw/dw_zone_prune_boundary_test.aln" "tests/dw" "\"PASS dw_zone_prune_boundary_test 2851530 predicates, 748 spans\"")
               (bj/make-Native "tests/dw/dw_wide_domain_test.aln" (list "--lib-dir" "tests/dw" "--strict-types")
                 (list "\"PASS dw_wide_domain_test 224 queries, 11629 answers at zone edges\""))) (list "dw.column/dw-zone-may-match" "dw.column/dw-zone-all-in-p" "dw.query_dsl/dw-zone-all-in-range" "dw.exec_stream/q1-zone-prune-p" "dw.aql_exec_vec/outside-key-range-p")
-        (list "dw.schema/dw-val-null-p") (list "lib/dw/query_dsl.aln" "lib/dw/exec_stream.aln" "lib/dw/aql_exec_vec.aln") (list "IntZone" "FltZone" "StrZone"))))
+        (list "dw.schema/dw-val-null-p") (list "lib/dw/query_dsl.aln" "lib/dw/exec_stream.aln" "lib/dw/aql_exec_mods/aql_exec_vec.aln") (list "IntZone" "FltZone" "StrZone"))))
 
   ;; Suite named nm, or nil.
   (def find-suite ((xs (list Suite)) (nm str)) -> (? Suite)

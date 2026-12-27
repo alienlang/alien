@@ -7,6 +7,7 @@
 ;;;   ./bench/verify/bound/check-bound-callers.aln [--suite NAME] [--self-test]
 (import sh :as sh)
 (import str :as s)
+(import devtools.mod_path :as mp)
 (import live_callers :as lc)
 (import bound_callers :as bc)
 (import bound_judge :as bj)
@@ -69,7 +70,7 @@
              (wrappers-seen (cdr xs) (if ok bad (fx+ bad 1)))))))
 ;; Take one name out of the header of the zone proof: the function must be reported.
 (def- readers-seen () -> i64 (!io !fs-ro !exec !try)
-  (let* ((su (bu/find-suite (bu/suites) "dw-zone")) (es (if (null su) nil (unnamed-in su "`meta-agg-one`"))) (ok (and (fx= (len es) 1) (s/contains (car es) "meta-agg-one in lib/dw/aql_exec_util.aln"))))
+  (let* ((su (bu/find-suite (bu/suites) "dw-zone")) (es (if (null su) nil (unnamed-in su "`meta-agg-one`"))) (ok (and (fx= (len es) 1) (s/contains (car es) "meta-agg-one in lib/dw/aql_exec_mods/aql_exec_util.aln"))))
     (progn (if ok (print "[PASS] noticed: a zone reader that the proof file does not name") (print-err (cat "[FAIL] not noticed: unnamed zone reader: " (string-join es "; ")))) (if ok 0 1))))
 (def- wrappers () -> (list (pair str str))
   (list (cons "db-protocol" "quorum-p in lib/db/acr_dist_alnr_node.aln") (cons "mvc-guard" "cs-for-create in lib/mvc/changeset.aln")
@@ -130,10 +131,11 @@
       (break-rows idx su tmp (cdr rs)
         (if (eq (car r) 'root) (break-root idx su tmp (sub nm (fx+ (s/last-index-of nm "/") 1) (len nm)) (cddr r) (map) acc) acc)))))
 
-;; Suite whose sources define the module of a group of rows.
+;; Suite whose sources define the module of a group of rows. A topic folder is not part of a module name, so each file
+;; is matched by the flat path its module name spells.
 (def- suite-of ((sus (list bu/Suite)) (m str)) -> (? bu/Suite)
   (cond ((null sus) nil) ((or (pairp (member m (bu/Suite-modules (car sus)))) (has-module-p (all-files (car sus)) (cat "/" (s/replace-all m "." "/") ".aln"))) (car sus)) (t (suite-of (cdr sus) m))))
-(def- has-module-p ((files (list str)) (end str)) -> bool (and (pairp files) (or (s/ends-with (car files) end) (has-module-p (cdr files) end))))
+(def- has-module-p ((files (list str)) (end str)) -> bool (and (pairp files) (or (s/ends-with (mp/flat-path (car files)) end) (has-module-p (cdr files) end))))
 ;; Break the calls of every group of rows.
 (def- break-all ((idx lc/Index) (groups any) (tmp str) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
   (if (not (pairp groups)) acc
