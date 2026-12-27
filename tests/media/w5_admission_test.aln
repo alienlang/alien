@@ -715,6 +715,26 @@
             (fx= (mpar/par-default-bands 1 100 4) 16))
        "par-default-bands-61bit-wrap" errs))
 
+;; Stores every 16-bit value in big-endian order, so both byte positions vary.
+(def- fill-u16-samples! ((src !u8-vec) (v i64)) -> !u8-vec
+  (if (fx= v 65536)
+    src
+    (let ((le (fxor (fxshl (fxand v 255) 8) (fxshr v 8))))
+      (fill-u16-samples! (u8-vec-set-u16 src (fxshl v 1) le) (fx+ v 1)))))
+
+;; Compares each output byte with nearest-integer division by 257.
+(def- check-u16-samples ((dst u8-vec) (v i64)) -> bool
+  (or (fx= v 65536)
+      (and (fx= (u8-vec-ref dst v) (fx/ (fx+ v 128) 257))
+           (check-u16-samples dst (fx+ v 1)))))
+
+;; Starts the paired loop at an odd index and leaves one scalar sample at the end.
+(def- test-downsample-16 ((errs (list str))) -> (list str)
+  (let* ((src (fill-u16-samples! (u8-vec-make 131072 0) 0))
+         (dst (mrow/downsample-16-to-8! (u8-vec-make 65536 173) src 1 65536)))
+    (chk (and (fx= (u8-vec-ref dst 0) 173) (check-u16-samples dst 1))
+         "downsample-16-paired-rounding-and-tail" errs)))
+
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)
   (let* ((e0 (test-png-admission nil))
@@ -723,7 +743,8 @@
          (e3 (test-w6-admission-bounds e2))
          (e4 (test-lut2d-fusion-admission e3))
          (e5 (test-wide-area-resize-plan e4))
-         (errs (test-par-default-bands-overflow e5)))
+         (e6 (test-par-default-bands-overflow e5))
+         (errs (test-downsample-16 e6)))
     (if (null errs)
       "MEDIA_W5_ADMISSION_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))

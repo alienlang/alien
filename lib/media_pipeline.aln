@@ -583,6 +583,13 @@
              ((d1 !u8-vec) (mrow/copy-span! dst off bv 0 blen)))
         (assemble-list! (cdr xs) (fx+ off blen) d1))))
 
+  ;; Executes each serial band directly into its disjoint range of the packed output.
+  (def- exec-serial-bands! ((plan PipePlan) (b i64) (bands i64) (rb i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= b bands)
+      dst
+      (let ((off (fx* rb (band-y0 b (pipeplan-dst-h plan) bands))))
+        (exec-serial-bands! plan (fx+ b 1) bands rb (exec-band-into! plan b dst off)))))
+
   ;; Runs camera pipeline serially with explicit band count B in [1, dst_h].
   (def pipeline-run-bands ((src mf/Frame) (spec PipeSpec) (bands i64)
                            (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
@@ -591,13 +598,16 @@
       ((res/Ok plan)
        (let* ((dst-w (pipeplan-dst-w plan))
               (dst-h (pipeplan-dst-h plan))
-              (tot (fx* dst-h (fx* dst-w (pipeplan-pipe-ch plan)))))
-         (if (fx= bands 1)
-           (let (((out !u8-vec) (exec-band-into! plan 0 (u8-vec-make tot 0) 0)))
-             (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim))
-           (let* ((blist (run-serial-bands-go plan 0 bands nil))
-                  ((out !u8-vec) (assemble-list! blist 0 (u8-vec-make tot 0))))
-             (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim)))))))
+              (rb (fx* dst-w (pipeplan-pipe-ch plan)))
+              (tot (fx* dst-h rb))
+              ((out !u8-vec)
+               (cond
+                 ((fx= bands 1) (exec-band-into! plan 0 (u8-vec-make tot 0) 0))
+                 ((fx<= tot 33554432) (exec-serial-bands! plan 0 bands rb (u8-vec-make tot 0)))
+                 (t
+                  (let ((blist (run-serial-bands-go plan 0 bands nil)))
+                    (assemble-list! blist 0 (u8-vec-make tot 0)))))))
+         (mf/frame-make-packed dst-w dst-h (pipeplan-out-fmt plan) out flim)))))
 
   ;; Runs camera pipeline serially with B = 1.
   (def pipeline-run ((src mf/Frame) (spec PipeSpec)
