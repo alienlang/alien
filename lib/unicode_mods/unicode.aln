@@ -395,10 +395,10 @@
   (def- cluster-cols ((first i64) (ri bool) (vs bool) (amb i64)) -> i64
     (cond
       ((fx< first 0) 0)
+      ((and vs (emoji? first)) 2)
       ((and (fx>= first 32) (fx< first 127)) 1)
       ((fx= first 65533) amb)
       ((and ri (ri? first)) 2)
-      ((and vs (emoji? first)) 2)
       (t (let ((w (width-class first))) (if (fx= w 3) amb w)))))
 
   ;; True when all 7 bytes of w = (bytes-u56-at s i) are printable ASCII 0x20..0x7E.
