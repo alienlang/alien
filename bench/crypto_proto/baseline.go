@@ -38,28 +38,25 @@ func hkdfSHA256_32(salt, ikm []byte, info string) [32]byte {
 	return hmacSHA256(prk[:], buf)
 }
 
-func x25519Base(priv []byte) []byte {
+// x25519Key loads a private key once. Go computes its public key at the same time.
+func x25519Key(priv []byte) *ecdh.PrivateKey {
 	k, err := ecdh.X25519().NewPrivateKey(priv)
 	if err != nil {
 		panic(err)
 	}
-	return k.PublicKey().Bytes()
+	return k
 }
 
-func x25519DH(priv, pub []byte) []byte {
-	k, err := ecdh.X25519().NewPrivateKey(priv)
-	if err != nil {
-		panic(err)
-	}
+func x25519DH(k *ecdh.PrivateKey, pub []byte) []byte {
 	p, err := ecdh.X25519().NewPublicKey(pub)
 	if err != nil {
 		panic(err)
 	}
-	sh, err := k.ECDH(p)
+	s, err := k.ECDH(p)
 	if err != nil {
 		panic(err)
 	}
-	return sh
+	return s
 }
 
 // ---------- BLAKE2b & Argon2id ----------
@@ -550,34 +547,38 @@ func (ss *noiseSS) decHash(ct []byte) []byte {
 	return out
 }
 
-func noiseXXHandshake(isPr, isPu, rsPr, rsPu, iePr, rePr []byte) (noiseCS, noiseCS, [32]byte) {
+// noiseXXHandshake takes loaded static keys and loads each ephemeral key once.
+func noiseXXHandshake(is, rs *ecdh.PrivateKey, iePr, rePr []byte) (noiseCS, noiseCS, [32]byte) {
 	const proto = "Noise_XX_25519_ChaChaPoly_SHA256"
 	var I, R noiseSS
 	copy(I.h[:], proto); copy(I.ck[:], proto)
 	copy(R.h[:], proto); copy(R.ck[:], proto)
 	I.mixHash([]byte("bench")); R.mixHash([]byte("bench"))
-	iePu := x25519Base(iePr)
+	isPu, rsPu := is.PublicKey().Bytes(), rs.PublicKey().Bytes()
+	ie := x25519Key(iePr)
+	iePu := ie.PublicKey().Bytes()
 	// msg 0
 	I.mixHash(iePu); m0p := I.encHash(nil)
 	R.mixHash(iePu); R.decHash(m0p)
 	// msg 1
-	rePu := x25519Base(rePr)
+	re := x25519Key(rePr)
+	rePu := re.PublicKey().Bytes()
 	R.mixHash(rePu)
-	R.mixKey(x25519DH(rePr, iePu))
+	R.mixKey(x25519DH(re, iePu))
 	s1 := R.encHash(rsPu)
-	R.mixKey(x25519DH(rsPr, iePu))
+	R.mixKey(x25519DH(rs, iePu))
 	p1 := R.encHash(nil)
 	I.mixHash(rePu)
-	I.mixKey(x25519DH(iePr, rePu))
+	I.mixKey(x25519DH(ie, rePu))
 	rrs := I.decHash(s1)
-	I.mixKey(x25519DH(iePr, rrs))
+	I.mixKey(x25519DH(ie, rrs))
 	I.decHash(p1)
 	// msg 2
 	s2 := I.encHash(isPu)
-	I.mixKey(x25519DH(isPr, rePu))
+	I.mixKey(x25519DH(is, rePu))
 	p2 := I.encHash(nil)
 	ris := R.decHash(s2)
-	R.mixKey(x25519DH(rePr, ris))
+	R.mixKey(x25519DH(re, ris))
 	R.decHash(p2)
 	k1, _ := noiseHKDF2(I.ck[:], nil)
 	k2, _ := noiseHKDF2(R.ck[:], nil)
@@ -588,8 +589,9 @@ func noiseXXHandshake(isPr, isPu, rsPr, rsPu, iePr, rePr []byte) (noiseCS, noise
 var b64np = base64.RawStdEncoding
 
 func ageEncrypt(recPub, pt, fk, ephSec, pnonce []byte) []byte {
-	ephPub := x25519Base(ephSec)
-	sh := x25519DH(ephSec, recPub)
+	eph := x25519Key(ephSec)
+	ephPub := eph.PublicKey().Bytes()
+	sh := x25519DH(eph, recPub)
 	salt := append(append([]byte(nil), ephPub...), recPub...)
 	wk := hkdfSHA256_32(salt, sh, "age-encryption.org/v1/X25519")
 	var wrapped [32]byte
@@ -631,14 +633,14 @@ func ageEncrypt(recPub, pt, fk, ephSec, pnonce []byte) []byte {
 	return out[:pos]
 }
 
-func ageDecrypt(idSec, idPub, ct []byte) []byte {
+func ageDecrypt(id *ecdh.PrivateKey, ct []byte) []byte {
 	s := string(ct[:256])
 	lines := strings.SplitN(s, "\n", 5)
 	ephPub, _ := b64np.DecodeString(strings.TrimPrefix(lines[1], "-> X25519 "))
 	wrapped, _ := b64np.DecodeString(lines[2])
 	mac, _ := b64np.DecodeString(strings.TrimPrefix(lines[3], "--- "))
-	sh := x25519DH(idSec, ephPub)
-	salt := append(append([]byte(nil), ephPub...), idPub...)
+	sh := x25519DH(id, ephPub)
+	salt := append(append([]byte(nil), ephPub...), id.PublicKey().Bytes()...)
 	wk := hkdfSHA256_32(salt, sh, "age-encryption.org/v1/X25519")
 	var z12 [12]byte
 	var fk [16]byte
@@ -704,12 +706,11 @@ func main() {
 	case "verify":
 		a1 := argon2id("correct horse battery staple", "0123456789abcdef", 65536, 1, 1)
 		a4 := argon2id("correct horse battery staple", "0123456789abcdef", 65536, 1, 4)
-		isPr, rsPr, iePr, rePr := key32(1), key32(2), key32(3), key32(4)
-		isPu, rsPu := x25519Base(isPr), x25519Base(rsPr)
+		is, rs, iePr, rePr := x25519Key(key32(1)), x25519Key(key32(2)), key32(3), key32(4)
 		var isend, rrecv noiseCS
 		var h [32]byte
 		for i := 0; i < 10; i++ {
-			isend, rrecv, h = noiseXXHandshake(isPr, isPu, rsPr, rsPu, iePr, rePr)
+			isend, rrecv, h = noiseXXHandshake(is, rs, iePr, rePr)
 		}
 		pt10 := makePayload10m()
 		ctbuf, ptbuf := make([]byte, 65528), make([]byte, 65512)
@@ -723,10 +724,10 @@ func main() {
 		}
 		comb := append(append([]byte(nil), ctbuf...), ptbuf...)
 		nth := sha256.Sum256(comb)
-		ap, ae, afk, an := key32(10), key32(11), key32(12)[:16], key32(13)[:16]
-		apu := x25519Base(ap)
+		ap, ae, afk, an := x25519Key(key32(10)), key32(11), key32(12)[:16], key32(13)[:16]
+		apu := ap.PublicKey().Bytes()
 		actBytes := ageEncrypt(apu, pt10, afk, ae, an)
-		aptBytes := ageDecrypt(ap, apu, actBytes)
+		aptBytes := ageDecrypt(ap, actBytes)
 		hEnc := sha256.Sum256(actBytes)
 		hDec := sha256.Sum256(aptBytes)
 		fmt.Printf("argon2_p1=%s\nargon2_p4=%s\nnoise_hs=%s\nnoise_tr=%s\nage_enc=%s\nage_dec=%s\n",
@@ -741,16 +742,15 @@ func main() {
 		_ = argon2id("correct horse battery staple", "0123456789abcdef", 65536, 1, 4)
 		fmt.Printf("%.3f\n", float64(time.Since(t0).Nanoseconds())/1e6)
 	case "noise_hs":
-		isPr, rsPr, iePr, rePr := key32(1), key32(2), key32(3), key32(4)
-		isPu, rsPu := x25519Base(isPr), x25519Base(rsPr)
+		is, rs, iePr, rePr := x25519Key(key32(1)), x25519Key(key32(2)), key32(3), key32(4)
 		t0 := time.Now()
 		for i := 0; i < 1000; i++ {
-			noiseXXHandshake(isPr, isPu, rsPr, rsPu, iePr, rePr)
+			noiseXXHandshake(is, rs, iePr, rePr)
 		}
 		fmt.Printf("%.3f\n", float64(time.Since(t0).Nanoseconds())/1e6)
 	case "noise_tr":
-		isPr, rsPr, iePr, rePr := key32(1), key32(2), key32(3), key32(4)
-		isend, rrecv, _ := noiseXXHandshake(isPr, x25519Base(isPr), rsPr, x25519Base(rsPr), iePr, rePr)
+		is, rs, iePr, rePr := x25519Key(key32(1)), x25519Key(key32(2)), key32(3), key32(4)
+		isend, rrecv, _ := noiseXXHandshake(is, rs, iePr, rePr)
 		pt10 := makePayload10m()
 		ctbuf, ptbuf := make([]byte, 65528), make([]byte, 65512)
 		t0 := time.Now()
@@ -764,19 +764,19 @@ func main() {
 		}
 		fmt.Printf("%.3f\n", float64(time.Since(t0).Nanoseconds())/1e6)
 	case "age_enc":
-		ap, ae, afk, an := key32(10), key32(11), key32(12)[:16], key32(13)[:16]
-		apu := x25519Base(ap)
+		ap, ae, afk, an := x25519Key(key32(10)), key32(11), key32(12)[:16], key32(13)[:16]
+		apu := ap.PublicKey().Bytes()
 		pt10 := makePayload10m()
 		t0 := time.Now()
 		_ = ageEncrypt(apu, pt10, afk, ae, an)
 		fmt.Printf("%.3f\n", float64(time.Since(t0).Nanoseconds())/1e6)
 	case "age_dec":
-		ap, ae, afk, an := key32(10), key32(11), key32(12)[:16], key32(13)[:16]
-		apu := x25519Base(ap)
+		ap, ae, afk, an := x25519Key(key32(10)), key32(11), key32(12)[:16], key32(13)[:16]
+		apu := ap.PublicKey().Bytes()
 		pt10 := makePayload10m()
 		ct := ageEncrypt(apu, pt10, afk, ae, an)
 		t0 := time.Now()
-		_ = ageDecrypt(ap, apu, ct)
+		_ = ageDecrypt(ap, ct)
 		fmt.Printf("%.3f\n", float64(time.Since(t0).Nanoseconds())/1e6)
 	}
 }

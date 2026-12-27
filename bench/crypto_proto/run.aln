@@ -1,8 +1,16 @@
 #!/usr/bin/env alien-run
-;;; bench/crypto_proto/run.aln -- Pinned, interleaved, SHA-256-verified 5-language benchmark
+;;; bench/crypto_proto/run.aln -- Pinned, interleaved, SHA-256-verified benchmark
 ;;; for Argon2id (64 MiB p=1/p=4), Noise_XX_25519_ChaChaPoly_SHA256 (1,000 handshakes + 10 MiB transport),
-;;; and age v1 X25519 (10 MiB encrypt + decrypt): Alien -O2 vs C -O3 (ASan+UBSan checked) vs Go vs Node vs Python.
+;;; and age v1 X25519 (10 MiB encrypt + decrypt): Alien -O2 vs OpenSSL (libcrypto EVP) vs our own portable C -O3 (ASan+UBSan
+;;; checked, no hand-written vector instructions) vs Go vs Node (OpenSSL) vs Python. Go's standard library has no Argon2,
+;;; BLAKE2b or ChaCha20-Poly1305, so the Go arm holds its own portable code for them.
+;;; Every arm loads a static X25519 key once, before the clock, and an ephemeral key once per handshake or file. One exception
+;;; is to Alien's disadvantage: its age functions take keys as text only, so decryption parses the identity and derives its
+;;; public key inside the clock, and encryption parses the recipient.
+;;; Both age workloads run once per process, so they include the first use of their 10 MiB output buffer in every arm.
 ;;; Usage: ./bench/crypto_proto/run.aln <scratch-dir> <cpu0,cpu1,cpu2,cpu3> [rounds]
+;;; Before and after the rounds a process started like the arms reads back which CPUs it may use. If these are not the
+;;; requested ones, the report says NOT PINNED.
 
 (import sh :as sh)
 (import str :as s)
@@ -25,13 +33,14 @@
       (s/trim (at r 1))
       (error (cat "benchmark command failed: " (str argv) "\n" (at r 1) (at r 2))))))
 
-;; Resolved tool executables for all five benchmark arms and timing/affinity helpers.
-(struct Tools (alien str) (c str) (go str) (node str) (python str) (taskset str) (uptime str))
+;; Resolved tool executables for all six benchmark arms and timing/affinity helpers.
+(struct Tools (alien str) (openssl str) (c str) (go str) (node str) (python str) (taskset str) (uptime str))
 
 ;; Build argv for one arm and workload action.
 (def- arm-argv ((t Tools) (arm str) (act str)) -> (list str)
   (cond
     ((equal arm "alien") (list (tools-alien t) "--call" "main" "--args" (cat "(\"" act "\")")))
+    ((equal arm "openssl") (list (tools-openssl t) act))
     ((equal arm "c") (list (tools-c t) act))
     ((equal arm "go") (list (tools-go t) act))
     ((equal arm "node") (list (tools-node t) "bench/crypto_proto/baseline.mjs" act))
@@ -40,6 +49,38 @@
 ;; Run one arm pinned to cpus via taskset and return trimmed stdout.
 (def- run-arm ((t Tools) (arm str) (cpus str) (act str)) -> str !exec
   (step (append (list (tools-taskset t) "-c" cpus) (arm-argv t arm act))))
+
+;; CPU number of p in its plain form, or nil: spaces and leading zeros are refused, as taskset would refuse some of them later.
+(def- cpu-num ((p str)) -> (? i64)
+  (let ((n (s/parse-uint p)))
+    (if (and (not (null n)) (equal (str n) p)) n nil)))
+
+;; Parse comma-separated CPU numbers and a-b ranges into an ascending list of CPUs, or nil if the text is malformed.
+(def- cpu-range ((a i64) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx> a b) acc (cpu-range a (fx- b 1) (cons b acc))))
+(def- cpu-list ((parts (list str)) (acc (list i64))) -> (list i64)
+  (if (null parts)
+    acc
+    (let* ((p (car parts))
+           (d (string-find p "-" 0))
+           (a (cpu-num (if (fx> d 0) (sub p 0 d) p)))
+           (b (if (fx> d 0) (cpu-num (sub p (fx+ d 1) (len p))) a)))
+      (if (or (null a) (null b)) nil (cpu-list (cdr parts) (append (cpu-range a b nil) acc))))))
+
+;; True when x is in xs.
+(def- has-cpu ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (has-cpu x (cdr xs)))))
+
+;; True when xs has no CPU twice and every one of its CPUs is in ys.
+(def- distinct-in ((xs (list i64)) (ys (list i64))) -> bool
+  (or (null xs) (and (not (has-cpu (car xs) (cdr xs))) (has-cpu (car xs) ys) (distinct-in (cdr xs) ys))))
+
+;; True when a process started with taskset -c cpus may use exactly these CPUs. Some containers accept taskset and ignore it.
+(def- pinned-p ((taskset str) (cpus str)) -> bool !exec
+  (let* ((raw (step (list taskset "-c" cpus "grep" "Cpus_allowed_list:" "/proc/self/status")))
+         (got (cpu-list (s/split-str (s/trim (sub raw (fx+ (string-find raw ":" 0) 1) (len raw))) ",") nil))
+         (want (cpu-list (s/split-str cpus ",") nil)))
+    (and (fx= (len got) (len want)) (distinct-in want got))))
 
 ;; Strip surrounding Lisp string quotes if present (Alien --call main prints a quoted string).
 (def- unquote-str ((raw str)) -> str
@@ -107,42 +148,65 @@
     out
     (run-rounds t (rotate arms) one four (fx+ r 1) n-rounds (sample-round t arms one four r out))))
 
-;; Format one non-negative f64 ms value rounded to 1 decimal place for Markdown tables.
-(def- fmt-ms ((v f64)) -> str
-  (let* ((t10 (int (f64+ (f64* v 10.0) 0.5)))
-         (wh (fx/ t10 10))
-         (fr (fx- t10 (fx* wh 10))))
-    (cat (str wh) "." (str fr))))
+;; Interquartile range of xs in percent of its median (nearest ranks).
+(def- iqr-pct ((xs (list f64))) -> f64
+  (let* ((sv (s/sort-f64s xs)) (n (len sv)))
+    (f64* 100.0 (f64/ (f64- (nth (fxshr (fx* 3 (fx- n 1)) 2) sv) (nth (fxshr (fx- n 1) 2) sv)) (stat/median-f64 sv)))))
 
-;; Print one Markdown row of median ms values across all 6 workloads for arm a.
-(def- print-row ((a str) (out Samples)) -> bool !io
-  (let ((m1 (stat/median-f64 (get-or out (cat a "-argon2_p1") nil)))
-        (m2 (stat/median-f64 (get-or out (cat a "-argon2_p4") nil)))
-        (m3 (stat/median-f64 (get-or out (cat a "-noise_hs") nil)))
-        (m4 (stat/median-f64 (get-or out (cat a "-noise_tr") nil)))
-        (m5 (stat/median-f64 (get-or out (cat a "-age_enc") nil)))
-        (m6 (stat/median-f64 (get-or out (cat a "-age_dec") nil))))
-    (print (cat "| " a " | " (fmt-ms m1) " | " (fmt-ms m2) " | " (fmt-ms m3)
-                " | " (fmt-ms m4) " | " (fmt-ms m5) " | " (fmt-ms m6) " |"))
-    t))
+;; Report name of an arm.
+(def- arm-label ((a str)) -> str
+  (cond
+    ((equal a "openssl") "OpenSSL")
+    ((equal a "c") "our own portable C")
+    ((equal a "go") "Go")
+    ((equal a "node") "Node (OpenSSL)")
+    ((equal a "python") "Python (1 round)")
+    (t "Alien")))
 
-;; Print all Markdown table rows for arms.
-(def- print-rows ((arms (list str)) (out Samples)) -> bool !io
-  (if (null arms) t (progn (print-row (car arms) out) (print-rows (cdr arms) out))))
+;; Print the median, spread and ratio to Alien of every arm for workload w. A ratio above 1 means that Alien is faster.
+(def- print-arms ((arms (list str)) (w str) (alien-ms f64) (out Samples)) -> bool !io
+  (if (null arms)
+    t
+    (let* ((a (car arms))
+           (xs (get-or out (cat a "-" w) nil))
+           (m (stat/median-f64 xs)))
+      (print (cat "  - " (arm-label a) ": " (s/fmt-f64-1 m) " ms (IQR " (s/fmt-f64-1 (iqr-pct xs)) "%)"
+                  (if (equal a "alien") "" (cat ", Alien " (s/fmt-f64-2 (f64/ m alien-ms)) "x"))))
+      (print-arms (cdr arms) w alien-ms out))))
 
-;; Run ASan+UBSan check on bench/crypto_proto/baseline.c when a sanitizing C compiler is available.
-(def- check-c-san ((dir str) (cpus str) (taskset str)) -> bool (!io !fs-ro !exec)
-  (let ((san-cc (sp/san-cc-or-skip! 'asan-ubsan nil "baseline.c ASan+UBSan")))
+;; Print one list per workload.
+(def- print-workloads ((ws (list str)) (arms (list str)) (out Samples)) -> bool !io
+  (if (null ws)
+    t
+    (progn
+      (print (cat "- " (car ws) ":"))
+      (print-arms arms (car ws) (stat/median-f64 (get-or out (cat "alien-" (car ws)) nil)) out)
+      (print-workloads (cdr ws) arms out))))
+
+;; Run the C arm src, linked with libs, under ASan+UBSan when a sanitizing C compiler is available.
+(def- check-c-san ((dir str) (cpus str) (taskset str) (src str) (libs (list str))) -> bool (!io !fs-ro !exec)
+  (let ((san-cc (sp/san-cc-or-skip! 'asan-ubsan nil (cat src " ASan+UBSan"))))
     (if (null san-cc)
       t
       (let* ((bin (sh/path-join dir "c-san"))
              (flags (sp/sanitizer-flags 'asan-ubsan))
              (argv (append (list san-cc "-std=c11" "-O1" "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror" "-pthread")
-                     (append flags (list "bench/crypto_proto/baseline.c" "-o" bin)))))
+                     (append flags (append (list (cat "bench/crypto_proto/" src) "-o" bin) libs)))))
         (step argv)
         (let ((_v (step (list taskset "-c" cpus bin "verify"))))
-          (print (cat "[PASS] baseline.c ASan+UBSan verify clean (" san-cc ")"))
+          (print (cat "[PASS] " src " ASan+UBSan verify clean (" san-cc ")"))
           t)))))
+
+;; Build the OpenSSL arm at path oo. False, with a [SKIP] line, when it does not build (no headers, or OpenSSL before 3.2, which
+;; has no Argon2id) or when the installed libcrypto has no Argon2id.
+(def- openssl-arm-p ((gcc str) (oo str)) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "bench/crypto_proto/baseline_openssl.c" "-o" oo "-lcrypto") "")))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (progn (print (cat "[SKIP] crypto_proto OpenSSL arm does not build (needs OpenSSL 3.2 or later):\n" (at r 1) (at r 2))) nil))
+      ((not (equal (s/trim (step (list oo "features"))) "argon2id"))
+       (progn (print "[SKIP] crypto_proto OpenSSL arm: this libcrypto has no Argon2id") nil))
+      (t t))))
 
 ;; Build available arms, require 6/6 SHA-256 parity, and run interleaved benchmarks.
 (def- run-bench ((dir str) (one str) (four str) (n-rounds i64) (gcc str) (go str) (node str)
@@ -150,6 +214,7 @@
   (let* ((ov (sh/getenv "ALIEN_BIN"))
          (alien (if (and (stringp ov) (fx> (len ov) 0)) ov "build/alien"))
          (aa (sh/path-join dir "alien-arm"))
+         (oo (sh/path-join dir "openssl-arm"))
          (cc (sh/path-join dir "c-arm"))
          (gg (sh/path-join dir "go-arm")))
     (if (not (sh/exec-p alien))
@@ -160,22 +225,26 @@
         (step (list gcc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-pthread"
                     "bench/crypto_proto/baseline.c" "-o" cc))
         (step (list go "build" "-o" gg "bench/crypto_proto/baseline.go"))
-        (check-c-san dir four taskset)
-        (let* ((tools (make-tools aa cc gg node python taskset uptime))
-               (fast-arms (if (equal node "") (list "alien" "c" "go") (list "alien" "c" "go" "node")))
+        (check-c-san dir four taskset "baseline.c" nil)
+        (let* ((tools (make-tools aa oo cc gg node python taskset uptime))
+               (ossl (openssl-arm-p gcc oo))
+               (_san (if ossl (check-c-san dir four taskset "baseline_openssl.c" (list "-lcrypto")) nil))
+               (fast-arms (append (if ossl (list "alien" "openssl") (list "alien")) (append (list "c" "go") (if (equal node "") nil (list "node")))))
                (all-arms (append fast-arms (list "python")))
                (u0 (step (list uptime)))
+               (p0 (and (pinned-p taskset one) (pinned-p taskset four)))
                (_ver (verify-arms tools all-arms four ""))
                (s0 (run-rounds tools fast-arms one four 1 n-rounds (map)))
                (s1 (sample-round tools (list "python") one four 1 s0))
+               (p1 (and (pinned-p taskset one) (pinned-p taskset four)))
                (u1 (step (list uptime))))
           (print "")
           (print (cat "Start uptime: " u0))
           (print (cat "End uptime:   " u1))
-          (print (cat "Affinity: 1c=" one "; 4c=" four "; rounds=" (str n-rounds) " (python: 1 full unscaled round)"))
-          (print "| Arm | Argon2id 64MiB p=1 (ms) | Argon2id 64MiB p=4 (ms) | Noise XX 1k HS (ms) | Noise 10MiB enc+dec (ms) | age 10MiB enc (ms) | age 10MiB dec (ms) |")
-          (print "| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
-          (print-rows all-arms s1)
+          (print (cat (if (and p0 p1) "Pinned: " "NOT PINNED, although taskset reported success. Requested: ")
+                      "CPU " one " for one thread, CPUs " four " for argon2_p4"))
+          (print (cat (if ossl (cat "OpenSSL " (run-arm tools "openssl" one "version") ", ") "") (str n-rounds) " rounds, medians:"))
+          (print-workloads (list "argon2_p1" "argon2_p4" "noise_hs" "noise_tr" "age_enc" "age_dec") all-arms s1)
           0)))))
 
 ;; Probe the optional Node arm by feature, since older releases lack the Argon2 KDF.
@@ -195,6 +264,7 @@
       (let* ((dir (car args))
              (cpus (car (cdr args)))
              (comma (string-find cpus "," 0))
+             (want (if (fx>= (string-find cpus "-" 0) 0) nil (cpu-list (s/split-str cpus ",") nil)))
              (rounds-arg (if (fx= nargs 3) (s/parse-uint (car (cdr (cdr args)))) 5))
              (n-rounds (if (or (null rounds-arg) (fx< rounds-arg 1)) 5 rounds-arg))
              (gcc (lookup "CC" "gcc"))
@@ -204,8 +274,9 @@
              (taskset (sh/which "taskset"))
              (uptime (sh/which "uptime")))
         (cond
-          ((or (not (sh/dir-p dir)) (fx<= comma 0))
-           (progn (print "usage: ./bench/crypto_proto/run.aln <existing-scratch-dir> <cpu0,cpu1,cpu2,cpu3> [rounds]") 2))
+          ((or (not (sh/dir-p dir)) (not (fx= (len want) 4)) (not (distinct-in want want)))
+           (progn (print "usage: ./bench/crypto_proto/run.aln <existing-scratch-dir> <cpu0,cpu1,cpu2,cpu3> [rounds]")
+                  (print "       four different CPU numbers") 2))
           ((or (null gcc) (null go) (null python) (null taskset) (null uptime))
            (progn (print "[SKIP] crypto_proto benchmark needs gcc, go, python3, taskset, and uptime") 0))
           (t (run-bench (sh/abs-path dir) (sub cpus 0 comma) cpus n-rounds gcc go (node-argon2 node) python taskset uptime)))))))

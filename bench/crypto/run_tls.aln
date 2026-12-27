@@ -238,14 +238,14 @@
           (check-verify (all-workloads) ma mo)
           (print "[VERIFY] PASS: the verified and the timed iteration counts of all 11 workloads match. Last ciphertext and tag are identical for 2 QUIC and 1 Noise workloads, the decrypted plaintext for 4 TLS record workloads.")
           (let* ((samples (run-rounds ts cpu abin obin 1 n-rounds (map)))
-                 (wins (report-rows (all-workloads) samples 0))
                  (bad (int (sum-of (get-or samples (unpinned-key) nil) 0.0)))
+                 (_pin (print (if (fx= bad 0)
+                     (cat "Pinned: every timed process could run on CPU " cpu " only")
+                     (cat "NOT PINNED: " (str bad) " timed processes could run on other CPUs than " cpu ", although taskset reported success"))))
+                 (wins (report-rows (all-workloads) samples 0))
                  (ls (log-sum (all-workloads) samples 0.0)))
             (print (cat "\nGeometric mean Alien/openssl: " (round4 (math/f64-exp (f64/ ls 11.0))) "x over 11 workloads (sum of ln = "
                         (round4 ls) ")"))
-            (print (if (fx= bad 0)
-                     (cat "Pinned: every timed process could run on CPU " cpu " only")
-                     (cat "NOT PINNED: " (str bad) " timed processes could run on other CPUs than " cpu ", although taskset reported success")))
             (if (fx= nargs 4)
               (progn
                 (write-file (nth 3 args)
