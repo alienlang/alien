@@ -414,6 +414,7 @@
                           "bench/ml/cuda_h100_oss_fw_decode_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_fa3_v2_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_b3_ptx.aln"
+                          "bench/ml/infer/cuda_h100_oss_fw_b4_ptx.aln"
                           "bench/ml/cuda_h100_oss_fw_ptx.aln"
                           "bench/ml/bench_h100_oss_frameworks_pure_aln.aln"
                           riv-rel))
@@ -574,17 +575,18 @@
 ;; Returns exact canonical Pure-Alien attention backend for (arch, cell).
 (def- expected-attn-backend ((arch str) (mname str) (cname str)) -> str
   (cond
-    ((equal cname "b1") "pure_alien_flash_decode_fast")
-    ((or (equal cname "b8") (equal cname "b32")) "pure_alien_flash_decode_tc_gqa")
-    ((and (or (equal arch "sm_90") (equal arch "sm_90a")) (or (equal mname "llama3_3b") (equal mname "llama3_8b")) (equal cname "s512")) "pure_alien_flash_prefill_bc128_wgmma")
-    ((or (equal arch "sm_90") (equal arch "sm_90a")) "pure_alien_flash_prefill_rope64_wgmma")
+    ((or (equal cname "b1") (equal cname "b8") (equal cname "b32")) "pure_alien_flash_decode_tc_gqa")
+    ((and (or (equal arch "sm_90") (equal arch "sm_90a")) (equal cname "s128")) "pure_alien_flash_prefill_br128_rope_wgmma")
+    ((or (equal arch "sm_90") (equal arch "sm_90a")) "pure_alien_flash_prefill_qkv64_wgmma")
     (t "pure_alien_flash_prefill_br32_br64")))
 
 ;; Returns canonical in-repo cuBLASLt tuning policy (list tune_min_hits bf16_sweep prep_caches_int).
 (def- expected-lt-policy ((use-lt bool) (prec str) (m i64)) -> (list i64)
   (cond
     ((not use-lt) (list 2 0 0))
-    ((and (equal prec "bf16") (fx>= m 512)) (list 2 0 0))
+    ((and (equal prec "bf16") (fx>= m 512)) (list 1000000 0 0))
+    ((and (equal prec "bf16") (fx= m 32)) (list 1 1 0))
+    ((equal prec "bf16") (list 2 0 0))
     (t (list 1 1 1))))
 
 ;; Validates one Alien subpair JSON + single-read output binary; returns (med t0 t1 ybytes fix-sha attn-be gemm-be).
