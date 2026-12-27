@@ -2,24 +2,34 @@
  * ONLY under #ifdef CAPSTONE_W1_TESTS so release unified.elf has ZERO test symbols).
  * Packet/ticket/banner builders, consent minting, polling/reap/B3/B4 loops, and FSM drivers for
  * Modes 154/161/162/177/178/179/184/191/192/2107 live in dual-arch MIR-verified Typed Alien-S
- * modules capstone_kt_w3_s.als and capstone_kt_w3b_s.als. */
+ * modules capstone_kt_w3_s.als and capstone_kt_w3b_s.als, and the pure decoding and result
+ * packing this executor needs lives in kcapstone_w3fs_leaves.aln. What's left here is effects:
+ * spawns, IPC, spinlocks, atomics and hardware. */
+#define KT_SL(x) ((u8 *)&(x)), (i64)sizeof(x)
+
+/* BEGIN w3fs layout lock: kabi stays self-consistent when a field moves, so KT_F
+ * (offset + member size) binds every leaf field to it; KT_SZ locks plain buffers. */
+#define KT_F(t, f, o, n) \
+  _Static_assert(offsetof(struct t, f) == o && sizeof(((struct t *)0)->f) == n, "kt_w3fs drift")
+#define KT_SZ(x, n) _Static_assert(sizeof(x) == n, "kt_w3fs drift")
+KT_F(w3_ctx, r, 0, 256); KT_F(w3_ctx, a, 256, 64); KT_F(w3_ctx, res, 320, 48);
+_Static_assert(sizeof(u64) == 8 && U_HEAP == 1074790400ull &&
+                   sizeof(struct w3_ctx) == 1352 && sizeof st == 8192 && ST_LEN == 8192 &&
+                   ST_DOM(1) == 256 && D_CTX + F_RDI * 8 == 152 && D_CTX + F_RIP * 8 == 216 &&
+                   D_CTX + F_RSP * 8 == 240,
+               "kt_w3fs drift");
+/* END w3fs layout lock */
 
 /* Ring-3 CAP-B4 SYSCALL stub (x64_entry_emit.aln, x64_r3_bench.o). */
 extern const u8 r3_ks_bench_start[];
 extern const u8 r3_ks_bench_end[];
 
+/* o takes the reply page, error, outcome and stage; both callers want the page. */
 static i64 w3_rpc_env(unsigned src_s, u64 ep_cap, u32 expect_src, u16 op, u64 cap32_h, const u8 *pl,
-                      u16 plen, u64 op_id, u64 *out_pva, u32 *out_err, u64 *out_outcome,
-                      u64 *out_stage, u64 timeout_ms) {
-  u64 tx_va = U_HEAP + 102ull * PG, tok = 0, out[3] = {0xffffu, 0xffffu, 0xffffu};
-  if (out_pva)
-    *out_pva = 0;
-  if (out_err)
-    *out_err = 0xffffu;
-  if (out_outcome)
-    *out_outcome = 0xffffu;
-  if (out_stage)
-    *out_stage = 0xffffu;
+                      u16 plen, u64 op_id, u64 o[4], u64 timeout_ms) {
+  u64 tok = 0, out[3], tx_va;
+  KT_SZ(out, 24);
+  tx_va = (u64)kt_w3fs_rpc_init(o, 32, KT_SL(out));
   (void)sys_mem_cap(src_s, SYS_MEM_UNMAP, tx_va, 1);
   if (sys_mem_cap(src_s, SYS_MEM_ALLOC_PAGES, tx_va, 1) != 1)
     return -1;
@@ -47,16 +57,7 @@ static i64 w3_rpc_env(unsigned src_s, u64 ep_cap, u32 expect_src, u16 op, u64 ca
     int cok = pva && dom_copy_from_user(src_s, renv, pva, sizeof renv);
     if (kt_w3_rpc_reply((u8 *)out, sizeof out, renv, sizeof renv, rep, (i64)rdx, (i64)rtok,
                         (i64)tok, expect_src, pva ? 1 : 0, cok)) {
-      if (out_err)
-        *out_err = (u32)out[0];
-      if (out_outcome)
-        *out_outcome = out[1];
-      if (out_stage)
-        *out_stage = out[2];
-      if (out_pva)
-        *out_pva = pva;
-      else if (pva)
-        (void)sys_mem_cap(src_s, SYS_MEM_UNMAP, pva, 1);
+      kt_w3fs_rpc_reply_pack(o, 32, KT_SL(out), (i64)pva);
       return rep;
     }
     if (pva)
@@ -70,8 +71,8 @@ static void w3_req(int ok, const char *tag) {
     test_fail(tag, -1);
 }
 
-static void w3_boot_core_svcs(unsigned *out_init, int *out_blk, int *out_nic, int *out_files,
-                              unsigned *out_disp) {
+/* b takes init, block, NIC, Files and display, with -1 for a service this mode lacks. */
+static void w3_boot_core_svcs(i64 b[5]) {
   unsigned init_s = w1_spawn_parked(DOM_INIT, -1);
   w3_req(spawn_from_snapshot(DOM_BLK_DRV, (int)init_s) >= 0, "w3_blk_spawn");
   w3_req(!g_wave3_mode || spawn_from_snapshot(DOM_NIC_DRV, (int)init_s) >= 0, "w3_nic_spawn");
@@ -86,16 +87,7 @@ static void w3_boot_core_svcs(unsigned *out_init, int *out_blk, int *out_nic, in
   unsigned disp_s = w1_spawn_parked(DOM_DISPLAY, (int)init_s);
   __atomic_store_n(&doms[disp_s].svc_ready, 1u, __ATOMIC_SEQ_CST);
   __atomic_store_n(&doms[disp_s].ready_ver, 1ull, __ATOMIC_SEQ_CST);
-  if (out_init)
-    *out_init = init_s;
-  if (out_blk)
-    *out_blk = blk_s;
-  if (out_nic)
-    *out_nic = nic_s;
-  if (out_files)
-    *out_files = files_s;
-  if (out_disp)
-    *out_disp = disp_s;
+  kt_w3fs_boot_set(b, 40, init_s, blk_s, nic_s, files_s, disp_s);
 }
 
 /* Executes ACT_CAP_LOCK_OP (act == 8) primitive spinlock/syscall/hardware trap ops. */
@@ -170,11 +162,7 @@ static void w3_exec_cap_lock_op(struct w3_ctx *c) {
         __atomic_store_n(&g_b3_pf_watch_slot, (int)slot, __ATOMIC_RELEASE);
       }
       u64 srf = spin_lock_irqsave(&sched_lock);
-      p64(st, ST_DOM(slot) + D_CTX + F_RIP * 8, c->a[3]);
-      if (c->a[1] == 3) {
-        p64(st, ST_DOM(slot) + D_CTX + F_RDI * 8, c->a[4]);
-        p64(st, ST_DOM(slot) + D_CTX + F_RSP * 8, c->a[5]);
-      }
+      kt_w3fs_w3_trap_ctx(KT_SL(st), KT_SL(*c));
       __atomic_store_n((u32 *)(st + ST_DOM(slot) + D_STATE), DS_RUNNABLE, __ATOMIC_SEQ_CST);
       spin_unlock_irqrestore(&sched_lock, srf);
       for (unsigned k = 1; k < ncpu; ++k)
@@ -258,9 +246,7 @@ static void w3_exec_nb_test_op(struct w3_ctx *c) {
 _Noreturn void capstone_run_w3_test(u64 mode) {
   static struct w3_ctx c;
   static u8 pbuf[4096];
-  memset(&c, 0, sizeof c);
-  c.r[1] = mode;
-  int part_b = (mode == 177 || mode == 184 || mode == 191), mint = 0;
+  int part_b = (int)kt_w3fs_w3_init(KT_SL(c), (i64)mode), mint = 0;
   for (;;) {
     i64 act =
         mint
@@ -289,30 +275,24 @@ _Noreturn void capstone_run_w3_test(u64 mode) {
       print((const char *)c.banner);
       poweroff(0);
     } else if (act == 2) {
-      unsigned is = 0, ds = 0;
-      int bs = -1, ns = -1, fs = -1;
-      w3_boot_core_svcs(&is, &bs, &ns, &fs, &ds);
-      c.r[2] = is;
-      c.r[3] = (u64)bs;
-      c.r[4] = (u64)ns;
-      c.r[5] = (u64)fs;
-      c.r[6] = ds;
+      i64 b[5];
+      KT_SZ(b, 40);
+      w3_boot_core_svcs(b);
+      kt_w3fs_w3_boot_pack(KT_SL(c), KT_SL(b));
     } else if (act == 3) {
       c.res[0] = w1_spawn_parked((u32)c.a[0], (int)c.a[1]);
     } else if (act == 5) {
-      u32 err = 0;
-      u16 plen = (u16)(c.a[5] & 0xffffu);
-      c.res[0] = (u64)w3_rpc_env((unsigned)c.a[0], c.a[1], (u32)c.a[2], (u16)c.a[3], c.a[4],
-                                 plen ? c.buf : 0, plen, c.a[6], &c.res[4], &err, &c.res[2],
-                                 &c.res[3], c.a[7]);
-      c.res[1] = err;
+      u64 o[4];
+      KT_SZ(o, 32);
+      u16 plen = (u16)kt_w3fs_w3_plen(KT_SL(c));
+      i64 rep = w3_rpc_env((unsigned)c.a[0], c.a[1], (u32)c.a[2], (u16)c.a[3], c.a[4],
+                           plen ? c.buf : 0, plen, c.a[6], o, c.a[7]);
+      kt_w3fs_w3_rpc_pack(KT_SL(c), KT_SL(o), rep);
     } else if (act == 6) {
       u8 *p = c.a[6] == 4096 ? pbuf : ((u8 *)&c + c.a[6]);
       if (c.a[4] == 7) {
-        u64 clen = (u64)(r3_ks_bench_end - r3_ks_bench_start);
-        c.res[0] = clen;
-        if (clen > 0 && clen <= PG) {
-          memcpy(pa_ptr(c.a[2]), r3_ks_bench_start, (size_t)clen);
+        if (kt_w3fs_w3_bench_admit(KT_SL(c), (i64)(r3_ks_bench_end - r3_ks_bench_start))) {
+          memcpy(pa_ptr(c.a[2]), r3_ks_bench_start, (size_t)c.res[0]);
           memcpy(pa_ptr(c.a[3]), c.buf, 96);
         }
       } else if (c.a[4] == 8)

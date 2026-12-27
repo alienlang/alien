@@ -69,6 +69,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   same run had been hiding a plan-count mismatch behind that failure: compiler commit `1a0d6948` gave
   `u64_hash_16` a frame (99 instructions vs 70 unframed before), so the kernels check now expects four
   framed bodies instead of three.
+- The Wave-3 and AlienFS live-test executors in AlienOS `unified_x64` now keep only their effects in C
+  (744 to 701 lines across `kcapstone_w3_tests.inc` and `kcapstone_fs_tests.inc`, layout locks included).
+  Lock-order and fault-injection plans, the Section 2.2 authority snapshot copies, script frame building,
+  slot selection and the quiescence checks moved to 30 Typed Alien-S leaves that both targets verify under
+  `--strict-unpriv`. Compile-time `_Static_assert`s beside the C calls pin every structured offset those
+  leaves hard-code, and the parity suite compiles the locks against the live kabi tables, covers the lock
+  transition over every held and wanted pair, and kills twelve planted faults. Every test assertion stayed
+  where it was, and the release image still carries none of these symbols. The live KVM modes were skipped
+  on the KVM-less build host, which had no `/dev/kvm`, so this entry doesn't claim they ran.
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that

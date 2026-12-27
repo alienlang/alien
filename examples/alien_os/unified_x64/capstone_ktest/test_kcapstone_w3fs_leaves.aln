@@ -1,0 +1,183 @@
+#!/usr/bin/env alien-run
+;; Parity and mutation checks for kcapstone_w3fs_leaves.aln, the pure half of the Wave-3 and
+;; AlienFS live-test executors. Both targets compile with --alien-s --verify-ir and then face
+;; alien-ir-verify --strict-unpriv against the emitted object, so a privileged instruction or an
+;; unchecked call can't slip in unnoticed. The x86-64 object then runs against the C it replaced:
+;; the lock transition over all 65,536 held/wanted pairs, every fault kind in both settings, the
+;; authority snapshot under all sixteen lock masks, and exact buffers for the frames and checks.
+;; Twelve planted faults have to die as well, because a suite that can't fail isn't evidence.
+;; The C executors' layout locks get compiled here in their exact source text, against headers
+;; rendered from the live kabi tables, and a self-consistent meta/resv swap has to fail them.
+;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/capstone_ktest/test_kcapstone_w3fs_leaves.aln [WORKDIR]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Where the module under test lives.
+(def- leaf-src () -> str "examples/alien_os/unified_x64/capstone_ktest/kcapstone_w3fs_leaves.aln")
+
+;; Runs a bounded command and returns its exec vector.
+(def- run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 180 nil argv ""))
+
+;; Requires a command to succeed, showing what it said when it doesn't.
+(def- run-ok ((argv (list str))) -> bool (!fs-ro !exec !io)
+  (let ((r (run argv)))
+    (if (fx= (at r 0) 0) t
+      (progn (print-err (cat "FAIL: " (str argv) "\n" (at r 1) (at r 2))) nil))))
+
+;; Compiles one leaf source for one target and verifies the MIR strictly against the object.
+;; The function count is anchored, so losing a leaf to dead-code or a rename fails here.
+(def- compile-strict ((src str) (work str) (stem str) (target str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((o (cat work "/" stem ".o")) (mir (cat work "/" stem ".mir")))
+    (and (run-ok (list "build/alien" "--target" target "--alien-s" "-Os" "--verify-ir" "--file" src
+                       "--out-obj" o "--emit-mir" mir "--emit-header" (cat work "/leaves.h")))
+         (let ((r (run (list "build/alien-ir-verify" "--strict-unpriv" "--target" target
+                             "--air-file" mir "--obj-file" o))))
+           (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "IR-VERIFY PASS (")
+                    (s/contains (at r 1) " mir_fns=30 "))
+             (progn (print (cat "W3FS-LEAVES-MIR[" stem "]: " (s/trim (at r 1)))) t)
+             (progn (print-err (cat "FAIL: strict MIR for " stem ": " (at r 1) (at r 2))) nil))))))
+
+;; Links the harness against one x86-64 leaf object and runs it, returning the exec vector.
+(def- run-harness ((work str) (cc str) (stem str)) -> (vec any) (!fs-ro !exec !io)
+  (if (run-ok (list cc "-O1" "-Wall" "-Wextra" "-I" work (cat work "/h.c") (cat work "/" stem ".o")
+                    "-o" (cat work "/h-" stem)))
+    (run (list (cat work "/h-" stem)))
+    (vec 1 "" "harness link failed")))
+
+;; Exact layout-lock text from one C executor, or "" when its markers have gone missing.
+(def- layout-lock ((path str)) -> str !fs-ro
+  (let* ((text (read-file path))
+         (b (string-find text "/* BEGIN w3fs layout lock" 0))
+         (e (if (fx< b 0) -1 (string-find text "/* END w3fs layout lock */" b))))
+    (if (or (fx< b 0) (fx< e 0)) "" (sub text b e))))
+
+;; True when one C probe compiles cleanly with the rendered headers on its include path.
+(def- layout-compiles ((work str) (cc str) (name str) (text str)) -> bool (!fs-ro !fs !exec)
+  (let ((path (cat work "/" name ".c")))
+    (progn
+      (write-file path text)
+      (fx= (at (run (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-I" work path)) 0) 0))))
+
+;; Renders the live kabi headers, then proves both directions of the leaf layout lock. The
+;; swapped kt_afs_kb updates kabi's own offsets too, so that header compiles by itself; only
+;; the locks beside the C calls know that meta and resv aren't where the leaves put them.
+(def- layout-check ((work str) (cc str)) -> bool (!fs-ro !fs !exec !io)
+  (let ((emit (cat work "/emit-abi.aln")))
+    (write-file emit
+      (cat "(import kabi_spec :as abi)\n"
+           "(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)\n"
+           "  (progn (abi/emit-abi-headers (car (cdr (sys-argv)))) 0))\n"))
+    (if (not (run-ok (list "build/alien-run" "--lib-dir" "lib" "--lib-dir"
+                           "examples/alien_os/unified_x64" emit work)))
+      nil
+      (let* ((k (read-file (cat work "/kernel_abi.h")))
+             (dir "examples/alien_os/unified_x64/capstone_ktest/")
+             (locks (cat (layout-lock (cat dir "kcapstone_w3_tests.inc"))
+                         (layout-lock (cat dir "kcapstone_fs_tests.inc"))))
+             (pre "#define CAPSTONE_W1_TESTS 1\n")
+             (stubs (cat "extern struct afs_meta g_afs_meta;\nextern struct afs_resv g_afs_resv;\n"
+                         "extern u64 g_space_mut_owner_gen[4];\n#define AFS_SP_LEN 36\n"))
+             (decl "  struct afs_meta meta;\n  struct afs_resv resv;\n")
+             (swap-decl "  struct afs_resv resv;\n  struct afs_meta meta;\n")
+             (swapped (s/replace-all
+                        (s/replace-all
+                          (s/replace-all k decl swap-decl)
+                          "offsetof(struct kt_afs_kb, meta) == 1200"
+                          "offsetof(struct kt_afs_kb, meta) == 1384")
+                        "offsetof(struct kt_afs_kb, resv) == 1296"
+                        "offsetof(struct kt_afs_kb, resv) == 1200"))
+             (found (and (fx> (len locks) 0) (s/contains locks "KT_F(kt_afs_kb, meta, 1200, 96)")
+                         (s/contains locks "KT_F(kt_afs_kb, resv, 1296, 184)")
+                         (s/contains k decl) (not (equal swapped k))))
+             (good (and found (layout-compiles work cc "layout-good" (cat pre k stubs locks))))
+             (alone (and found (layout-compiles work cc "layout-swapped-alone" (cat pre swapped stubs))))
+             (rejected (and found
+                             (not (layout-compiles work cc "layout-swapped" (cat pre swapped stubs locks))))))
+        (if (and good alone rejected)
+          (progn (print "W3FS-LAYOUT: live kabi locks pass, self-consistent meta/resv swap rejected") t)
+          (progn
+            (print-err (cat "FAIL: layout lock good=" (str good) " swapped-alone=" (str alone)
+                            " swapped-rejected=" (str rejected)))
+            nil))))))
+
+;; The planted faults, each one a single decision the harness is supposed to pin down.
+(def- mutants () -> (list (list str))
+  (list (list "lock-low-bit" "(- 256 add)" "(- 255 add)")
+        (list "rpc-page" "(* 102 4096)" "(* 101 4096)")
+        (list "fault-mask-marker" "(bit-or 256 (shr v 16))" "(bit-or 512 (shr v 16))")
+        (list "fault-mask-sar" "(bit-or 256 (shr v 16))" "(bit-or 256 (sar v 16))")
+        (list "blk-slot-mask" "(shl (bit-and (load-u64 sl 32) 255) 32)" "(shl (load-u64 sl 32) 32)")
+        (list "ticket-dst-mask" "(bit-and (shr a2 8) 255)" "(bit-and (shr a2 8) 127)")
+        (list "kb-out-permit" "(bit-and held 4)" "(bit-and held 8)")
+        (list "kb-in-epochs" "(slice-memcpy! kb 1480 sp 0 36)" "(slice-memcpy! kb 1480 sp 0 32)")
+        (list "auth-frame-step" "(= w 3) 248" "(= w 3) 240")
+        (list "pop-width" "dst 64 src 8 56" "dst 64 src 8 48")
+        (list "quiesced-running" "(!= stv 2)" "(!= stv 3)")
+        (list "recv-sequence" "(u> seq fold)" "(u>= seq fold)")))
+
+;; Plants one fault, rebuilds, and requires the parity harness to reject it. A fault whose
+;; text isn't in the source any more is a failure too, not a silent pass.
+(def- mutant-dies ((work str) (cc str) (src str) (m (list str))) -> bool (!fs-ro !fs !exec !io)
+  (let* ((name (nth 0 m))
+         (text (s/replace-all src (nth 1 m) (nth 2 m)))
+         (path (cat work "/m-" name ".aln")))
+    (cond
+      ((equal text src)
+       (progn (print-err (cat "FAIL: mutant " name " doesn't match the source any more")) nil))
+      (t
+       (write-file path text)
+       (if (not (compile-strict path work (cat "m-" name) "x86-64-none")) nil
+         (let ((r (run-harness work cc (cat "m-" name))))
+           (if (and (not (fx= (at r 0) 0)) (s/contains (at r 1) "W3FS-LEAVES: passed="))
+             (progn (print (cat "W3FS-MUTANT KILLED " name)) t)
+             (progn (print-err (cat "FAIL: mutant " name " survived: " (at r 1) (at r 2))) nil))))))))
+
+;; Runs every planted fault in turn.
+(def- mutants-loop ((work str) (cc str) (src str) (ms (list (list str))) (ok bool)) -> bool
+  (!fs-ro !fs !exec !io)
+  (if (null ms) ok
+    (mutants-loop work cc src (cdr ms) (and (mutant-dies work cc src (car ms)) ok))))
+
+;; Hosted C harness: the original lock and fault decisions, plus exact expected buffers.
+(def- harness () -> str
+  (cat
+    "#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include \"leaves.h\"\ntypedef uint64_t u64; typedef int64_t i64; typedef uint8_t u8;\nstatic long np=0,nf=0;\n#define CK(x) do{ if(x) np++; else { nf++; if(nf<20) printf(\"FAIL %d %s\\n\",__LINE__,#x); } }while(0)\nstatic u64 W(const void*p,long o){u64 v;memcpy(&v,(const char*)p+o,8);return v;}\nstatic void P(void*p,long o,u64 v){memcpy((char*)p+o,&v,8);}\nstatic int all(const unsigned char*p,long a,long b,int v){for(long i=a;i<b;i++)if(p[i]!=v)return 0;return 1;}\n/* The C this replaced, for the one decision with a small enough input space to cover outright. */\nstatic i64 ref_lock(u8 h,u8 w){\n  u8 add=(u8)(w&~h),drop=(u8)(h&~w);\n  if(add) drop|=(u8)(h&(u8)(~((add&(u8)-add)-1u)));\n  h&=(u8)~drop; add=(u8)(w&~h);\n  return drop|(add<<8);\n}\nint main(void){\n"
+    "  for(int h=0;h<256;h++)for(int w=0;w<256;w++)CK(kt_w3fs_lock_plan(h,w)==ref_lock((u8)h,(u8)w));\n  /* Fault plans against the original branches, over every kind and both settings. */\n  u64 fvs[6]={0,1,0x12345678ull,0xffffffffffffull,0xab0007ull,0x8000000000000007ull};\n  for(int fk=0;fk<10;fk++)for(int i=0;i<6;i++)for(int on=0;on<2;on++){\n    u64 d[3]={9,9,9},v=on?fvs[i]:0,e[3]={0,0,0};\n    if(fk==1||fk==7){e[0]=1;e[1]=v&0xffffu;e[2]=(fk==7&&on)?(0x100u|(v>>16)):0;}\n    else if(fk>=2&&fk<=4){e[0]=2;e[1]=fk==2?1:(u64)(fk+1);e[2]=v;}\n    else if(fk==5||fk==6){e[0]=(u64)fk;e[1]=(u64)on;}\n    CK(kt_w3fs_fault_plan((u8*)d,24,fk,(i64)fvs[i],on)==(i64)e[0]);\n    CK(!memcmp(d,e,24));\n  }\n  { u64 a[16]={0},d[4];\n    kt_w3fs_fault_act((u8*)d,32,(u8*)a,128); CK(d[0]==2&&d[1]==0&&d[2]==0);\n    a[2]=5; kt_w3fs_fault_act((u8*)d,32,(u8*)a,128); CK(d[0]==2&&d[1]==5&&d[2]==1);\n"
+    "    a[3]=0x1ab; kt_w3fs_fault_act((u8*)d,32,(u8*)a,128); CK(d[0]==7&&d[1]==(5|(0xabull<<16))&&d[2]==1);\n    a[2]=0; kt_w3fs_fault_act((u8*)d,32,(u8*)a,128); CK(d[0]==7&&d[2]==1);\n  }\n  /* RPC seeding and packing, including a send that never left. */\n  { u64 o[4],out[3],a[16];\n    memset(o,0x5a,sizeof o);memset(out,0x5a,sizeof out);\n    CK(kt_w3fs_rpc_init((u8*)o,32,(u8*)out,24)==(i64)(0x40100000ull+102ull*4096));\n    CK(o[0]==0&&o[1]==0xffff&&o[2]==0xffff&&o[3]==0xffff);\n    CK(out[0]==0xffff&&out[1]==0xffff&&out[2]==0xffff);\n    out[0]=0x123456789ull;out[1]=7;out[2]=8;\n    kt_w3fs_rpc_reply_pack((u8*)o,32,(u8*)out,24,0x4000);\n    CK(o[0]==0x4000&&o[1]==0x23456789ull&&o[2]==7&&o[3]==8);\n    memset(a,0,sizeof a);\n    kt_w3fs_afs_rpc_pack((u8*)a,128,(u8*)o,32,-11,50,60,70);\n    CK(a[8]==0x10000+11&&a[9]==0&&a[10]==0&&a[11]==50&&a[12]==60&&a[13]==70);\n"
+    "    kt_w3fs_afs_rpc_pack((u8*)a,128,(u8*)o,32,(i64)((0x12345ull<<32)|9),51,61,71);\n    CK(a[8]==o[1]&&a[9]==7&&a[10]==0x2345&&a[11]==51&&a[12]==61&&a[13]==71);\n  }\n  /* Wave-3 context: mode routing, service slots, action decoding and trap context. */\n  { static unsigned char c[1352]; i64 b[5]; u64 o[4]={0x4000,3,4,5};\n    int modes[10]={154,161,162,177,178,179,184,191,192,2107};\n    for(int i=0;i<10;i++){ memset(c,0x5a,sizeof c);\n      CK(kt_w3fs_w3_init(c,sizeof c,modes[i])==(modes[i]==177||modes[i]==184||modes[i]==191));\n      CK(W(c,8)==(u64)modes[i]&&all(c,16,1352,0)&&W(c,0)==0); }\n    kt_w3fs_boot_set((u8*)b,40,1,2,-1,4,5);\n    CK(b[0]==1&&b[1]==2&&b[2]==-1&&b[3]==4&&b[4]==5);\n    kt_w3fs_w3_boot_pack(c,sizeof c,(u8*)b,40);\n    CK(W(c,16)==1&&W(c,24)==2&&W(c,32)==~(u64)0&&W(c,40)==4&&W(c,48)==5);\n    P(c,296,0xabcde); CK(kt_w3fs_w3_plen(c,sizeof c)==0xbcde);\n"
+    "    kt_w3fs_w3_rpc_pack(c,sizeof c,(u8*)o,32,-11);\n    CK(W(c,320)==(u64)-11&&W(c,328)==3&&W(c,336)==4&&W(c,344)==5&&W(c,352)==0x4000);\n    i64 lens[6]={0,1,4096,4097,-1,2048}; int admit[6]={0,1,1,0,0,1};\n    for(int i=0;i<6;i++){CK(kt_w3fs_w3_bench_admit(c,sizeof c,lens[i])==admit[i]);CK(W(c,320)==(u64)lens[i]);}\n    static unsigned char st[8192]; memset(st,0x5a,sizeof st);\n    P(c,264,0);P(c,272,3);P(c,280,0x1111);P(c,288,0x2222);P(c,296,0x3333);\n    CK(kt_w3fs_w3_trap_ctx(st,sizeof st,c,sizeof c)==3);\n    CK(W(st,3*256+216)==0x1111&&W(st,3*256+152)==0x5a5a5a5a5a5a5a5aull);\n    P(c,264,3); kt_w3fs_w3_trap_ctx(st,sizeof st,c,sizeof c);\n    CK(W(st,3*256+152)==0x2222&&W(st,3*256+240)==0x3333&&W(st,2*256+216)==0x5a5a5a5a5a5a5a5aull);\n  }\n  /* AlienFS frames, snapshot copies under every lock combination that matters, and slots. */\n"
+    "  { static unsigned char sts[1536],acts[768],kb[2032];\n    memset(sts,0x5a,sizeof sts);memset(acts,0x5a,sizeof acts);memset(kb,0x5a,sizeof kb);\n    kt_w3fs_afs_init(sts,sizeof sts,acts,sizeof acts,kb,sizeof kb,193,1,4);\n    CK(W(sts,0)==193&&W(sts,16)==1&&W(sts,24)==4&&all(sts,32,1536,0));\n    CK(all(acts,0,768,0)&&all(kb,0,2032,0));\n    i64 sl[5]={1,2,3,-1,40};\n    kt_w3fs_kb_scalars(kb,sizeof kb,(u8*)sl,40,77,88,99,5,6,0xdead);\n    CK(W(kb,944)==77&&W(kb,952)==88&&W(kb,960)==99);\n    CK(W(kb,968)==(1ull|(2ull<<8)|(3ull<<16)|(255ull<<24)|(40ull<<32)));\n    CK(W(kb,976)==(5ull|(6ull<<8)|(0xdeadull<<32)));\n    sl[4]=-1; kt_w3fs_kb_scalars(kb,sizeof kb,(u8*)sl,40,77,88,99,5,6,0xdead);\n    CK(W(kb,968)==(1ull|(2ull<<8)|(3ull<<16)|(255ull<<24)|(255ull<<32)));\n    unsigned char meta[96],resv[184],sp[36],mo[32],ep[512];\n    for(int held=0;held<16;held++){\n      memset(kb,0,sizeof kb);\n      for(int i=0;i<96;i++)meta[i]=(u8)(i+1);\n      for(int i=0;i<184;i++)resv[i]=(u8)(i+2);\n      for(int i=0;i<36;i++)sp[i]=(u8)(i+3);\n"
+    "      for(int i=0;i<32;i++)mo[i]=(u8)(i+4);\n      for(int i=0;i<512;i++)ep[i]=(u8)(i+5);\n      kt_w3fs_kb_in(kb,sizeof kb,meta,96,resv,184,sp,36,mo,32,ep,512,held);\n      CK(!memcmp(kb+1200,meta,96)&&!memcmp(kb+1296,resv,184)&&!memcmp(kb+1480,sp,36));\n      CK(all(kb,1516,1520,0));\n      CK(((held&2)!=0)==(!memcmp(kb+880,mo,32)&&!memcmp(kb+1520,ep,512)));\n      if(!(held&2)) CK(all(kb,880,912,0)&&all(kb,1520,2032,0));\n      /* Writing back needs frame_lock, and the epochs and owners need permit_lock too. */\n      unsigned char m2[96]={0},r2[184]={0},s2[36]={0},o2[32]={0},e2[512]={0};\n      for(int i=0;i<2032;i++)kb[i]=(u8)(i*7+1);\n      CK(kt_w3fs_kb_out(kb,sizeof kb,m2,96,r2,184,s2,36,o2,32,e2,512,held)==((held&2)!=0));\n      if(held&2){ CK(!memcmp(m2,kb+1200,96)&&!memcmp(r2,kb+1296,184)&&!memcmp(e2,kb+1520,512));\n"
+    "        CK(((held&4)!=0)==(!memcmp(s2,kb+1480,36)&&!memcmp(o2,kb+880,32)));\n        if(!(held&4)) CK(all(s2,0,36,0)&&all(o2,0,32,0)); }\n      else CK(all(m2,0,96,0)&&all(r2,0,184,0)&&all(e2,0,512,0)&&all(s2,0,36,0)&&all(o2,0,32,0));\n    }\n    u64 a[16]; unsigned char pl[4096],fr[256],dst[128];\n    for(int i=0;i<4096;i++)pl[i]=(u8)(i+9);\n    for(int i=0;i<16;i++)a[i]=(u64)(100+i);\n    memset(fr,0x5a,sizeof fr);\n    CK(kt_w3fs_afs_push(fr,256,(u8*)a,128,pl,sizeof pl,6)==0);\n    CK(W(fr,0)==900&&!memcmp(fr+16,a+1,48)&&!memcmp(fr+96,pl,64)&&all(fr,160,256,0));\n    a[1]=3; a[2]=4242; memset(fr,0x5a,sizeof fr);\n    CK(kt_w3fs_afs_push(fr,256,(u8*)a,128,pl,sizeof pl,11)==3);\n    CK(W(fr,248)==4242&&W(fr,0)==0&&!memcmp(fr+16,a+3,40)&&all(fr,96,160,0));\n    a[1]=2|(1ull<<8); memset(fr,0x5a,sizeof fr);\n    CK(kt_w3fs_afs_push(fr,256,(u8*)a,128,pl,sizeof pl,11)==2);\n"
+    "    CK(W(fr,0)==4242&&!memcmp(fr+96,pl,64));\n    memset(dst,0,sizeof dst); kt_w3fs_afs_pop(dst,128,(u8*)a,128);\n    CK(all(dst,0,64,0)&&!memcmp(dst+64,a+1,56)&&all(dst,120,128,0));\n    i64 t[5]={10,11,12,13,14};\n    memset(a,0,sizeof a);\n    for(u64 i=0;i<8;i++){a[1]=i;CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,0)==t[i<3?i:0]);}\n    for(u64 i=0;i<24;i++){a[2]=i;\n      CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,1)==(i>=16?(i64)i-16:t[i<5?i:0]));}\n    a[4]=(u64)-2; CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,2)==10);\n    a[4]=(u64)-1; CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,2)==-1);\n    a[4]=0; CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,3)==13);\n    for(u64 i=1;i<=5;i++){a[4]=i;CK(kt_w3fs_afs_slot((u8*)a,128,(u8*)t,40,3)==t[i-1]);}\n    i64 b[5]={1,2,-1,4,5},s2[5]={0,0,9,-1,-1};\n    memset(a,0,sizeof a); kt_w3fs_afs_boot_pack((u8*)a,128,(u8*)s2,40,(u8*)b,40);\n"
+    "    CK(s2[0]==1&&s2[1]==5&&s2[2]==9&&s2[3]==4&&s2[4]==2&&a[8]==4);\n    a[2]=2; kt_w3fs_afs_spawn_pack((u8*)a,128,(u8*)s2,40,12); CK(s2[2]==12&&a[8]==12);\n    a[2]=3; kt_w3fs_afs_spawn_pack((u8*)a,128,(u8*)s2,40,13); CK(s2[3]==4&&a[8]==13);\n    a[2]=3;a[3]=1; CK(kt_w3fs_afs_ready_note((u8*)a,128,(u8*)s2,40,7)==1); CK(s2[3]==7&&a[8]==7);\n    CK(kt_w3fs_afs_ready_note((u8*)a,128,(u8*)s2,40,-1)==0); CK(s2[3]==7&&a[8]==(u64)-1);\n    a[2]=40;a[3]=0; CK(kt_w3fs_afs_ready_note((u8*)a,128,(u8*)s2,40,8)==0); CK(s2[4]==8);\n    a[2]=2; kt_w3fs_afs_ready_note((u8*)a,128,(u8*)s2,40,9); CK(s2[3]==7&&s2[4]==8);\n  }\n  /* Authority decoding and the quiescence checks. */\n  { u64 a[16]={0},d[8];\n    a[1]=2;a[2]=17; kt_w3fs_auth_ticket((u8*)d,64,(u8*)a,128,555);\n    CK(d[0]==17&&d[1]==555&&d[2]==1);\n    a[2]=17|(1ull<<32); kt_w3fs_auth_ticket((u8*)d,64,(u8*)a,128,555);\n"
+    "    CK(d[0]==17&&d[1]==0&&d[2]==0);\n    a[1]=3;a[2]=4|(6ull<<8)|(0ull<<16); kt_w3fs_auth_ticket((u8*)d,64,(u8*)a,128,555);\n    CK((i64)d[0]==-1&&d[1]==6&&d[2]==4&&d[3]==0);\n    a[2]=4|(6ull<<8)|(12ull<<16)|(1ull<<32); kt_w3fs_auth_ticket((u8*)d,64,(u8*)a,128,555);\n    CK(d[0]==11&&d[1]==6&&d[2]==4&&d[3]==1);\n    a[2]=0x94|(0xc6ull<<8)|(12ull<<16)|(1ull<<32); kt_w3fs_auth_ticket((u8*)d,64,(u8*)a,128,555);\n    CK(d[0]==11&&d[1]==0xc6&&d[2]==0x94&&d[3]==1);\n    memset(a,0,sizeof a); a[2]=(u64)-1;a[4]=(u64)-1;\n    u64 masks[5]={0,3,1ull<<63|3,1ull<<62|3,(3ull<<62)|0x123456789ull}; int ops[5]={0,3,1,2,1};\n    for(int i=0;i<5;i++){a[3]=masks[i];kt_w3fs_cut1_plan((u8*)d,64,(u8*)a,128);\n      CK(d[0]==0&&d[4]==(u64)ops[i]&&d[5]==(masks[i]&0xffffffffull)&&d[6]==0);}\n    a[2]=0xab0145;a[3]=0;a[4]=0x123456789ull; kt_w3fs_cut1_plan((u8*)d,64,(u8*)a,128);\n    CK(d[0]==1&&d[1]==0x45&&d[2]==1&&d[3]==0xab&&d[6]==1&&d[7]==0x23456789ull);\n    a[2]=7; kt_w3fs_cut1_plan((u8*)d,64,(u8*)a,128); CK(d[1]==7&&d[2]==0);\n    memset(a,0,sizeof a);\n"
+    "    kt_w3fs_recv_check((u8*)a,128,-1,13,4,4,4,5); CK(a[8]==1&&a[9]==13&&a[10]==1);\n    kt_w3fs_recv_check((u8*)a,128,2,13,4,4,4,4); CK(a[8]==0&&a[10]==0);\n    kt_w3fs_recv_check((u8*)a,128,-1,0,4,3,4,9); CK(a[10]==0);\n    kt_w3fs_recv_check((u8*)a,128,-1,0,4,4,3,9); CK(a[10]==0);\n    kt_w3fs_deferred_check((u8*)a,128,-1,-1,0); CK(a[8]==1);\n    kt_w3fs_deferred_check((u8*)a,128,3,-1,0); CK(a[8]==0);\n    kt_w3fs_deferred_check((u8*)a,128,-1,3,0); CK(a[8]==0);\n    kt_w3fs_deferred_check((u8*)a,128,-1,-1,1); CK(a[8]==0);\n    static unsigned char st[8192]; memset(st,0,sizeof st);\n    for(int c=0;c<4;c++)P(st,4096+c*256,(u64)(20+c));\n    for(int stv=0;stv<8;stv++){kt_w3fs_dom_quiesced((u8*)a,128,st,sizeof st,7,stv,4);\n      CK(a[8]==(u64)(stv!=2&&stv!=1)&&a[9]==((u64)stv<<8));}\n    P(st,4096+3*256,7);\n"
+    "    kt_w3fs_dom_quiesced((u8*)a,128,st,sizeof st,7,4,4); CK(a[8]==0&&a[9]==((4ull<<8)|1));\n    kt_w3fs_dom_quiesced((u8*)a,128,st,sizeof st,7,4,3); CK(a[8]==1&&a[9]==(4ull<<8));\n    unsigned char ring[528]={0};\n    kt_w3fs_clock_pack((u8*)a,128,ring,sizeof ring,1234,3000); CK(a[8]==1234&&a[9]==3000&&a[10]==0);\n    ring[4]=1; kt_w3fs_clock_pack((u8*)a,128,ring,sizeof ring,1235,3000); CK(a[10]==1);\n    kt_w3fs_gen_pack((u8*)a,128,1,2,3,4,5);\n    CK(a[8]==1&&a[9]==2&&a[10]==3&&a[11]==4&&a[12]==5);\n  }\n  printf(\"W3FS-LEAVES: passed=%ld failed=%ld\\n\",np,nf);\n  return nf?1:0;\n}\n\n"))
+
+;; Verifies both targets, runs parity on the x86-64 object, then kills every planted fault.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) (sh/mktemp-dir "w3fs_leaves_test")))
+         (cc (sh/which "cc")))
+    (cond
+      ((null cc) (progn (print "[SKIP] w3fs_leaves: cc not found") 77))
+      (t
+       (sh/mkdir-p work)
+       (write-file (cat work "/h.c") (harness))
+       (let ((ok (and (layout-check work cc)
+                      (compile-strict (leaf-src) work "x64" "x86-64-none")
+                      (compile-strict (leaf-src) work "a64" "aarch64-none"))))
+         (if (not ok) 1
+           (let* ((r (run-harness work cc "x64"))
+                  (parity (and (fx= (at r 0) 0) (s/contains (at r 1) "failed=0"))))
+             (print (s/trim (at r 1)))
+             (cond
+               ((not parity) (progn (print-err (cat "FAIL: parity: " (at r 2))) 1))
+               ((mutants-loop work cc (read-file (leaf-src)) (mutants) t)
+                (progn (print "W3FS-LEAVES: mutants=12 killed=12 mir=30/30 x64+a64 strict-unpriv")
+                       (if (null args) (sh/rm-rf work))
+                       0))
+               (t 1)))))))))
