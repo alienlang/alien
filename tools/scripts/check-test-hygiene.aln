@@ -4,7 +4,8 @@
 ;;; ACR registry wiring (every entry of the registry's fixture folders a regular, wired .aln, every registered stem
 ;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete
 ;;; non-duplicate Makefile verify: prerequisites.
-;;; Also: tests/multicore suites and their make target, and identical multi-target CI copies.
+;;; Also: tests/multicore suites and their make target, identical multi-target CI copies, and the native
+;;; Windows host workflow with the live runner that only a Windows machine can run.
 ;;; Run from the repository root with --lib-dir lib --lib-dir tests/acr: the ACR folder rules come from
 ;;; tests/acr/acr_fixture_registry.aln.
 
@@ -2282,6 +2283,72 @@
                 (t ""))))
     (if (equal err "") 0 (report-diags "Makefile test-multicore" (list err)))))
 
+;; How many lines of a workflow are exactly want, ignoring indentation.
+(def- yml-line-count ((lines (list str)) (want str) (n i64)) -> i64
+  (if (null lines) n (yml-line-count (cdr lines) want (if (equal (s/trim (car lines)) want) (fx+ n 1) n))))
+
+;; Report a workflow line that is not there exactly once. A comment about a step is not the step.
+(def- check-yml-line ((rel str) (lines (list str)) (want str) (what str) (fails i64)) -> i64 !io
+  (if (fx= (yml-line-count lines want 0) 1) fails
+    (progn (print-err (cat "[FAIL] " rel ": must " what " exactly once")) (fx+ fails 1))))
+
+;; Pin the native host launch and the checks that turn its captured output into a CI result.
+(def- check-win64-host-log ((rel str) (lines (list str)) (fails i64)) -> i64 !io
+  (->> fails
+    (check-yml-line rel
+      lines
+      "$start = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PWD 'stage/win64_host_live.exe'))"
+      "select the live runner executable")
+    (check-yml-line rel
+      lines
+      "if (-not $process.Start()) { throw 'Could not start win64_host_live.exe' }"
+      "run the live runner")
+    (check-yml-line rel
+      lines
+      "if ($code -ne 0 -or $stderrBytes -ne 0) { return $false }"
+      "reject nonzero exit status and stderr")
+    (check-yml-line rel
+      lines
+      "if ($last -lt 0 -or -not [string]::Equals($lines[$last], $summary, [StringComparison]::Ordinal)) { return $false }"
+      "require the exact summary on the last line")
+    (check-yml-line rel
+      lines
+      "return ($passes -eq $expected -and $selfChecks -eq 1)"
+      "reconcile the exact pass and self-check counts")
+    (check-yml-line rel
+      lines
+      "if (-not (Test-LiveLog $lines $stderrBytes $code 43)) {"
+      "require the real log to account for all 43 cases")
+    (check-yml-line rel
+      lines
+      "throw \"Native host suite failed (exit $code, $stderrBytes stderr bytes, expected 43 passes and the self-check)\""
+      "throw when the real log fails the gate")))
+
+;; Check the native Windows host workflow: its two triggers, the cross-build, the hidden manifest in the
+;; bundle, the runner it builds from a real file, both matrix linkers, and the run and result gate. The runner name
+;; does not end in _test.aln, because only a Windows machine can run it, so nothing else in this gate would
+;; notice it going away. This compares lines of text; it does not follow shell code or step conditions.
+(def- check-win64-host ((root str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((rel ".github/workflows/windows-host.yml")
+         (runner "tests/multi_target/platforms/win64_host_live.aln")
+         (text (if (fx= (acr-fmt root rel) 32768) (sh/read-file-or (sh/path-join root rel) "") "")))
+    (cond
+      ((equal text "")
+       (progn (print-err (cat "[FAIL] " rel ": missing, unreadable or not a regular file")) (fx+ fails 1)))
+      ((not (fx= (acr-fmt root runner) 32768))
+       (progn (print-err (cat "[FAIL] " runner ": missing or not a regular file")) (fx+ fails 1)))
+      (t
+       (let* ((lines (s/split-lines text))
+              (built (yml-args lines "--file " " --out-obj stage/win64_host_live.obj" nil))
+              (f1 (if (equal built (list runner)) fails
+                    (progn (print-err (cat "[FAIL] " rel ": must build win64_host_live exactly once as the live runner")) (fx+ fails 1)))))
+         (check-win64-host-log rel lines
+           (check-yml-line rel lines "linker: [msvc, lld]" "link the tools with both linkers"
+             (check-yml-line rel lines "include-hidden-files: true" "keep the hidden host manifest in the bundle"
+               (check-yml-line rel lines "make NO_CACHE=1 windows-host" "run make NO_CACHE=1 windows-host"
+                 (check-yml-line rel lines "workflow_dispatch:" "allow a manual run"
+                   (check-yml-line rel lines "branches: ['win-host-live-*']" "run on win-host-live-* branches" f1)))))))))))
+
 ;; The live workflow and its reviewed template must be regular files with identical bytes.
 (def- check-ci-parity ((root str)) -> i64 (!io !fs-ro !try)
   (let* ((live ".github/workflows/multi-target.yml") (tmpl "tools/ci/multi-target.yml")
@@ -2347,7 +2414,7 @@
                                    (check-ml-mobile-recipe (s/split-lines mk))))))
              (f9 (fx+ (fx+ f8 (check-multicore-tests root))
                       (fx+ (check-multicore-recipe (s/split-lines mk))
-                           (check-ci-parity root)))))
+                           (check-win64-host root (check-ci-parity root))))))
         (if (fx= f9 0)
           (progn
             (print (cat "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, "

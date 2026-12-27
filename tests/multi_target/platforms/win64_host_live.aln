@@ -1,0 +1,784 @@
+;;; tests/multi_target/platforms/win64_host_live.aln -- Native Windows runner for the Windows host toolchain.
+;;; A stock Windows program: cross-compile with --target win64 and link without a CRT, as
+;;; .github/workflows/windows-host.yml does. It then drives the real alien.exe, alien-run.exe, alien-fmt.exe and
+;;; alien-compiler.exe of an installed tree, never a stand-in compiler or linker.
+;;; Usage: win64_host_live.exe -- <stage directory holding alien/bin, alien/lib and alien/VERSION>
+;;; Environment: WIN64_HOST_LINK_EXE and WIN64_HOST_LLD_LINK hold the absolute paths of link.exe and
+;;; lld-link.exe, LIB points at the Windows SDK and MSVC import libraries, and the optional WIN64_HOST_*
+;;; description variables appear in the summary. The runner fails when a required setting is missing,
+;;; because a suite that silently drops a linker proves less than it says.
+;;; Exit status: 0 when every check passed, 1 otherwise.
+;;;
+;;; The Windows driver has no --self-test: its closed option set refuses one with status 2, and the
+;;; formatter's self-test needs a POSIX host. The runner pins both refusals and replaces them with real
+;;; script and formatting runs. Each child gets its own capture directory and deadline through
+;;; CreateProcessW, and the runner first checks itself on children that are known to fail.
+
+(import str :as s)
+
+(extern-c whl-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c whl-wc "WideCharToMultiByte" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (fallback c-ptr) (used c-ptr)) -> i32)
+(extern-c whl-module "GetModuleFileNameW" ((image c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c whl-full "GetFullPathNameW" ((path c-ptr) (cap u32) (buf c-ptr) (leaf c-ptr)) -> u32)
+(extern-c whl-getenv "GetEnvironmentVariableW" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c whl-setenv "SetEnvironmentVariableW" ((name c-ptr) (value c-ptr)) -> i32)
+(extern-c whl-cpus "GetActiveProcessorCount" ((group u32)) -> u32)
+(extern-c whl-error "GetLastError" () -> u32)
+;; Signed handle results, so that INVALID_HANDLE_VALUE is exactly -1.
+(extern-c whl-open "CreateFileW" ((name c-ptr) (access u32) (share u32) (sa c-ptr) (disp u32) (flags u32) (template c-ptr)) -> i64)
+(extern-c whl-attrs "GetFileAttributesW" ((name c-ptr)) -> u32)
+(extern-c whl-mkdir "CreateDirectoryW" ((name c-ptr) (sa c-ptr)) -> i32)
+(extern-c whl-seek "SetFilePointerEx" ((handle i64) (distance i64) (pos c-ptr) (method u32)) -> i32)
+(extern-c whl-read "ReadFile" ((handle i64) (buf c-ptr) (size u32) (got c-ptr) (overlapped c-ptr)) -> i32)
+(extern-c whl-write "WriteFile" ((handle i64) (buf c-ptr) (size u32) (got c-ptr) (overlapped c-ptr)) -> i32)
+(extern-c whl-close "CloseHandle" ((handle i64)) -> i32)
+(extern-c whl-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
+(extern-c whl-wait "WaitForSingleObject" ((handle i64) (ms u32)) -> u32)
+(extern-c whl-kill "TerminateProcess" ((process i64) (code u32)) -> i32)
+(extern-c whl-code "GetExitCodeProcess" ((process i64) (code c-ptr)) -> i32)
+(extern-c whl-sleep "Sleep" ((ms u32)) -> void)
+
+;; What happened to a child. ended is exit, timeout, broken or unstarted, and note is an error of the
+;; runner's own side, such as a CreateProcessW failure.
+(struct LiveRun (ended sym) (code i64) (out str) (err str) (note str) (ms i64))
+
+;; Paths of one suite run, all absolute and spelled with slashes inside the runner. The tools themselves
+;; receive native spellings with a drive letter and backslashes, because that is what a user types.
+(struct Rig (stage str) (bin str) (work str) (spaces str) (msvc str) (lld str))
+
+;; One program that alien.exe compiles to an object. libs are --lib-dir directories in command-line order,
+;; and a program with file output gets a fresh data path for every linked executable.
+(struct Program (name str) (src str) (opt str) (libs (list str)) (code i64) (out str) (file bool))
+
+;;; Win32 values -------------------------------------------------------------------------------------------
+
+;; Size of every shared scratch buffer: 32767 UTF-16 units and a terminator.
+(def- wide-bytes () -> i64 65536)
+
+;; Strict UTF-8 to UTF-16. An embedded NUL would silently truncate a path or command line.
+(def- to-wide ((s str) (dst int)) -> bool !ffi
+  (and (fx< (bytes-find-byte s 0 0) 0) (fx> (whl-mb 65001 8 s -1 dst 32767) 0)))
+
+;; Run f with s converted to UTF-16, always releasing the buffer. Unconvertible text is a runner error.
+(def- (with-wide a !e) ((s str) (f (fn (int) a !e))) -> a (!ffi !e)
+  (let ((w (ffi-alloc-buf (wide-bytes))))
+    (unwind-protect
+      (if (to-wide s w) (f w) (error (cat "cannot convert to UTF-16: " s)))
+      (ffi-free-buf w (wide-bytes)))))
+
+;; UTF-8 text of n UTF-16 units, or of a terminated string when n is -1.
+(def- from-wide ((w int) (n i64)) -> str !ffi
+  (let* ((buf (ffi-alloc-buf 131072)) (m (whl-wc 65001 0 w n buf 131072 0 0))
+         (s (if (fx> m 0) (ffi-read-str buf (if (fx< n 0) (fx- m 1) m)) "")))
+    (ffi-free-buf buf 131072)
+    s))
+
+;; Native spelling of an internal path.
+(def- native ((s str)) -> str (s/replace-all s "/" "\\"))
+
+;; Internal spelling of a Windows path.
+(def- slashes ((s str)) -> str (s/replace-all s "\\" "/"))
+
+;; Environment value, or "" when it is unset or empty.
+(def- env-value ((name str)) -> str !ffi
+  (with-wide name
+    (lambda ((key int))
+      (let* ((buf (ffi-alloc-buf (wide-bytes))) (n (whl-getenv key buf 32768))
+             (s (if (and (fx> n 0) (fx< n 32768)) (from-wide buf n) "")))
+        (ffi-free-buf buf (wide-bytes))
+        s))))
+
+;; Environment value, or fallback when it is unset or empty.
+(def- env-or ((name str) (fallback str)) -> str !ffi
+  (let ((s (env-value name))) (if (equal s "") fallback s)))
+
+;; Set one variable for this process and every later child. An empty value removes it.
+(def- env-set ((name str) (value str)) -> bool !ffi
+  (with-wide name
+    (lambda ((key int))
+      (if (equal value "") (progn (whl-setenv key 0) t)
+        (with-wide value (lambda ((v int)) (fx> (whl-setenv key v) 0)))))))
+
+;; Fail the whole run on a broken runner assumption.
+(def- check-that ((label str) ok) -> bool
+  (if ok t (error (cat "win64_host_live: " label))))
+
+;; Full Windows form of path, with slashes. Windows, not this runner, decides what a relative name means.
+(def- full-path ((path str)) -> str !ffi
+  (let* ((buf (ffi-alloc-buf (wide-bytes)))
+         (n (with-wide (native path) (lambda ((w int)) (whl-full w 32768 buf 0))))
+         (s (if (and (fx> n 0) (fx< n 32768)) (slashes (from-wide buf n)) "")))
+    (ffi-free-buf buf (wide-bytes))
+    (if (equal s "") (error (cat "GetFullPathNameW failed for " path)) s)))
+
+;; Path of this executable, for the self-check children.
+(def- own-path () -> str !ffi
+  (let* ((buf (ffi-alloc-buf (wide-bytes))) (n (whl-module 0 buf 32768)) (s (from-wide buf n)))
+    (ffi-free-buf buf (wide-bytes))
+    (if (and (fx> n 0) (fx< n 32768)) (slashes s) (error "GetModuleFileNameW failed"))))
+
+;; INVALID_FILE_ATTRIBUTES is all ones.
+(def- exists-p ((path str)) -> bool !ffi
+  (with-wide (native path) (lambda ((w int)) (not (fx= (whl-attrs w) 4294967295)))))
+
+;; True for an existing path that is not a directory.
+(def- file-p ((path str)) -> bool !ffi
+  (with-wide (native path)
+    (lambda ((w int)) (let ((a (whl-attrs w))) (and (not (fx= a 4294967295)) (fx= (fxand a 16) 0))))))
+
+;; Create one new directory. An existing one could hold files from an earlier run.
+(def- new-dir ((path str)) -> str !ffi
+  (if (with-wide (native path) (lambda ((w int)) (fx> (whl-mkdir w 0) 0))) path
+    (error (cat "cannot create directory " path ", error " (str (whl-error))))))
+
+;;; Child processes ----------------------------------------------------------------------------------------
+
+;; Microsoft C quoting: backslashes count only before a quote or the closing quote, where each must be doubled.
+(def- quote-arg ((s str) (i i64) (run i64) (sb !strbuf)) -> !strbuf
+  (cond
+    ((fx= i (len s)) (strbuf-push-byte! (strbuf-push-str! sb (sub s (fx- i run) i)) 34))
+    ((fx= (byte s i) 34)
+     (quote-arg s (fx+ i 1) 0 (strbuf-push-str! (strbuf-push-str! sb (sub s (fx- i run) i)) "\\\"")))
+    (t (quote-arg s (fx+ i 1) (if (fx= (byte s i) 92) (fx+ run 1) 0) (strbuf-push-byte! sb (byte s i))))))
+
+;; Program name and arguments, always quoted, so that empty arguments and trailing backslashes survive.
+(def- command-line ((args (list str)) (sep str) (sb !strbuf)) -> str
+  (if (null args) (strbuf-to-str sb)
+    (command-line (cdr args) " \"" (quote-arg (car args) 0 0 (strbuf-push-str! sb sep)))))
+
+;; SECURITY_ATTRIBUTES that let a child inherit the handle.
+(def- (with-inherit a !e) ((f (fn (int) a !e))) -> a (!ffi !e)
+  (let ((sa (ffi-alloc-buf 24)))
+    (ffi-write-i32 sa 0 24)
+    (ffi-write-i32 sa 16 1)
+    (let ((r (f sa)))
+      (ffi-free-buf sa 24)
+      r)))
+
+;; Create or truncate a capture file, readable here and writable by the child.
+(def- capture-file ((path str)) -> i64 !ffi
+  (let ((h (with-inherit (lambda ((sa int)) (with-wide (native path) (lambda ((w int)) (whl-open w 3221225472 3 sa 2 128 0)))))))
+    (if (fx= h -1) (error (cat "cannot create " path ", error " (str (whl-error)))) h)))
+
+;; Inheritable read handle on NUL, so that no child waits for the runner's own input.
+(def- null-input () -> i64 !ffi
+  (with-inherit (lambda ((sa int)) (with-wide "NUL" (lambda ((w int)) (whl-open w 2147483648 3 sa 3 0 0))))))
+
+;; Inheritable handle at the start of a new file with these contents, or NUL when there is no input.
+(def- child-input ((dir str) (text str)) -> i64 !ffi
+  (if (equal text "") (null-input)
+    (let* ((h (capture-file (cat dir "/stdin.txt"))) (n (len text)) (buf (ffi-alloc-buf (fx+ n 8))) (data (ffi-ptr-add buf 8)))
+      (ffi-write-bytes data n text)
+      (check-that "cannot write stdin.txt" (and (fx> (whl-write h data n buf 0) 0) (fx= (ffi-read-i32 buf 0) n)))
+      (ffi-free-buf buf (fx+ n 8))
+      (whl-seek h 0 0 0)
+      h)))
+
+;; Start args[0] in cwd with three explicit handles. Returns the process handle, or a negative Windows
+;; error. Offsets are those of STARTUPINFOW (104 bytes) and PROCESS_INFORMATION (24) on Win64.
+(def- start-child ((args (list str)) (cwd str) (in i64) (out i64) (err i64)) -> i64 !ffi
+  (let* ((si (ffi-alloc-buf 128)) (pi (ffi-ptr-add si 104)))
+    (ffi-write-i32 si 0 104)
+    (ffi-write-i32 si 60 256)
+    (ffi-write-i64 si 80 in)
+    (ffi-write-i64 si 88 out)
+    (ffi-write-i64 si 96 err)
+    (let* ((ok (with-wide (native (car args))
+                 (lambda ((app int))
+                   (with-wide (command-line (cons (native (car args)) (cdr args)) "\"" (strbuf-new 256))
+                     (lambda ((cmd int))
+                       (with-wide (native cwd)
+                         (lambda ((dir int))
+                           (if (fx> (whl-create app cmd 0 0 1 0 0 dir si pi) 0) 0 (fx- 0 (whl-error))))))))))
+           (proc (ffi-read-i64 pi 0)))
+      (if (fx= ok 0) (whl-close (ffi-read-i64 pi 8)) nil)
+      (ffi-free-buf si 128)
+      (if (fx= ok 0) proc ok))))
+
+;; Read a handle to its end or to a cap that keeps a runaway child from filling memory.
+(def- read-all ((h i64) (left i64) (buf int) (acc (list str))) -> str !ffi
+  (let* ((ok (fx> (whl-read h buf 65536 (ffi-ptr-add buf 65536) 0) 0)) (n (if ok (ffi-read-i32 buf 65536) 0)))
+    (if (or (fx<= n 0) (fx<= left 0)) (bytes-concat (reverse acc))
+      (read-all h (fx- left n) buf (cons (ffi-read-str buf n) acc)))))
+
+;; Contents of a capture file. The child shared this handle's position, so rewind first.
+(def- read-capture ((h i64)) -> str !ffi
+  (whl-seek h 0 0 0)
+  (let* ((buf (ffi-alloc-buf 65544)) (s (read-all h 4194304 buf nil)))
+    (ffi-free-buf buf 65544)
+    (whl-close h)
+    s))
+
+;; Run one child with input, captures and a deadline. A child that reaches the deadline is killed, and
+;; its captures still come back, because they usually say where it stopped. Killing the driver cannot
+;; kill a compiler or linker that the driver started; the job timeout bounds that case.
+(def- run-child ((rig Rig) (id str) (args (list str)) (cwd str) (input str) (ms i64)) -> LiveRun (!io !ffi)
+  (let* ((dir (new-dir (cat (rig-work rig) "/capture/" id))) (in (child-input dir input))
+         (out (capture-file (cat dir "/stdout.txt"))) (err (capture-file (cat dir "/stderr.txt")))
+         (start (sys-time-ns)) (proc (start-child args cwd in out err)))
+    (whl-close in)
+    (if (fx< proc 0)
+      (progn (whl-close out) (whl-close err)
+        (make-LiveRun 'unstarted 0 "" "" (cat "CreateProcessW error " (str (fx- 0 proc))) 0))
+      (let* ((w (whl-wait proc ms)) (ended (cond ((fx= w 0) 'exit) ((fx= w 258) 'timeout) (t 'broken))))
+        (if (eq ended 'exit) nil (progn (whl-kill proc 1) (whl-wait proc 10000)))
+        (let* ((buf (ffi-alloc-buf 8)) (ok (fx> (whl-code proc buf) 0)) (code (fxand (ffi-read-i32 buf 0) 4294967295)))
+          (ffi-free-buf buf 8)
+          (whl-close proc)
+          (make-LiveRun (if ok ended 'broken) code (read-capture out) (read-capture err) ""
+            (fx/ (fx- (sys-time-ns) start) 1000000)))))))
+
+;;; Verdicts -----------------------------------------------------------------------------------------------
+
+;; Passed and failed counts of a list of checks.
+(def- tally ((xs (list (tuple i64 i64))) (p i64) (f i64)) -> (tuple i64 i64)
+  (if (null xs) (vec p f) (tally (cdr xs) (fx+ p (at (car xs) 0)) (fx+ f (at (car xs) 1)))))
+
+;; Tally of checks.
+(def- checks ((xs (list (tuple i64 i64)))) -> (tuple i64 i64) (tally xs 0 0))
+
+;; One named check. The detail appears only after a failure.
+(def- check ((label str) (ok bool) (detail str)) -> (tuple i64 i64) !io
+  (if ok (progn (print (cat "[PASS] " label)) (vec 1 0))
+    (progn (print (cat "[FAIL] " label (if (equal detail "") "" (cat ": " detail)))) (vec 0 1))))
+
+;; A bounded excerpt, so that one runaway child cannot bury the rest of the log.
+(def- excerpt ((label str) (s str)) -> str
+  (if (equal s "") ""
+    (cat "\n  " label ": " (if (fx> (len s) 2000) (cat (sub s 0 2000) " ...") s))))
+
+;; Why a run is not exactly this exit status and these streams, or "".
+(def- verdict ((r LiveRun) (code i64) (out str) (err str)) -> str
+  (cond
+    ((eq (LiveRun-ended r) 'unstarted) (LiveRun-note r))
+    ((eq (LiveRun-ended r) 'timeout) (cat "timeout after " (str (LiveRun-ms r)) " ms"))
+    ((not (eq (LiveRun-ended r) 'exit)) "the runner lost track of the child")
+    ((not (fx= (LiveRun-code r) code)) (cat "exit status " (str (LiveRun-code r)) ", expected " (str code)))
+    ((not (equal (LiveRun-out r) out)) "unexpected standard output")
+    ((not (equal (LiveRun-err r) err)) "unexpected standard error")
+    (t "")))
+
+;; Detail for a failed run: the verdict and both captures.
+(def- run-detail ((r LiveRun) (why str)) -> str
+  (cat why " (" (str (LiveRun-ms r)) " ms)" (excerpt "stdout" (LiveRun-out r)) (excerpt "stderr" (LiveRun-err r))))
+
+;; Check a run against an exact status and exact streams.
+(def- expect ((label str) (r LiveRun) (code i64) (out str) (err str)) -> (tuple i64 i64) !io
+  (let ((why (verdict r code out err)))
+    (check (cat label " (" (str (LiveRun-ms r)) " ms)") (equal why "") (run-detail r why))))
+
+;; True when text contains every needle.
+(def- has-all-p ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (s/contains text (car needles)) (has-all-p text (cdr needles)))))
+
+;; Check a run whose wording may grow, such as help text, by its status and the lines that matter.
+(def- expect-has ((label str) (r LiveRun) (code i64) (needles (list str))) -> (tuple i64 i64) !io
+  (let ((why (cond
+               ((not (eq (LiveRun-ended r) 'exit)) (verdict r code (LiveRun-out r) (LiveRun-err r)))
+               ((not (fx= (LiveRun-code r) code)) (cat "exit status " (str (LiveRun-code r)) ", expected " (str code)))
+               ((not (has-all-p (LiveRun-out r) needles)) "standard output is missing an expected line")
+               ((not (equal (LiveRun-err r) "")) "unexpected standard error")
+               (t ""))))
+    (check (cat label " (" (str (LiveRun-ms r)) " ms)") (equal why "") (run-detail r why))))
+
+;; Contents of a file, or "" when there is none. A missing output is a failed check, not a stopped suite.
+(def- read-or ((path str)) -> str (!fs-ro !ffi)
+  (if (file-p path) (read-file path) ""))
+
+;; COFF object for AMD64.
+(def- coff-p ((path str)) -> bool (!fs-ro !ffi)
+  (let ((b (read-or path))) (and (fx> (len b) 20) (fx= (bytes-u16-at b 0) 34404))))
+
+;; PE program for AMD64. The offset of its header, `PE` and two zero bytes, is at byte 60.
+(def- pe-p ((path str)) -> bool (!fs-ro !ffi)
+  (let* ((b (read-or path)) (n (len b)) (h (if (and (fx> n 64) (equal (sub b 0 2) "MZ")) (bytes-u32-at b 60) n)))
+    (and (fx< (fx+ h 6) n) (fx= (bytes-u32-at b h) 17744) (fx= (bytes-u16-at b (fx+ h 4)) 34404))))
+
+;; Exact line that the driver prints for a finished file.
+(def- built-line ((path str)) -> str (!fs-ro !ffi)
+  (cat "Built " path " (" (str (len (read-or path))) " B, target=x86-64-pc-windows-msvc)\n"))
+
+;; Tool of the installed tree by short name.
+(def- tool ((rig Rig) (name str)) -> str (cat (rig-bin rig) "/" name ".exe"))
+
+;; Run a tool from the directory with spaces, with no input and a generous deadline for a first launch.
+(def- run-tool ((rig Rig) (id str) (args (list str))) -> LiveRun (!io !ffi)
+  (run-child rig id args (rig-spaces rig) "" 180000))
+
+;;; Sources ------------------------------------------------------------------------------------------------
+
+;; Pure computation that also reads the installed library, because no --lib-dir names it.
+(def- compute-src () -> str
+  (cat "(import str :as s)\n"
+       "(def- fib ((n i64) (a i64) (b i64)) -> i64 (if (fx<= n 0) a (fib (fx- n 1) b (fx+ a b))))\n"
+       "(def- churn ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (len (list n n n))))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (print (cat \"compute:\" (str (fib 30 0 1)) \":\" (str (churn 100000 0)) \":\" (str (f64+ 1.5 2.25)) \":\" (s/trim \"  ok  \")))\n"
+       "  7)\n"))
+
+;; File and environment input and output. The library environment helper starts a POSIX program, so this
+;; program asks Windows directly.
+(def- io-src () -> str
+  (cat "(extern-c probe-env \"GetEnvironmentVariableA\" ((name c-str) (buf c-ptr) (cap u32)) -> u32)\n"
+       "(def- env-value () -> str !ffi\n"
+       "  (let* ((buf (ffi-alloc-buf 256)) (n (probe-env \"WIN64_HOST_PROBE\" buf 256)) (s (if (fx> n 0) (ffi-read-str buf n) \"\")))\n"
+       "    (ffi-free-buf buf 256)\n"
+       "    s))\n"
+       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)\n"
+       "  (let ((path (nth 1 (sys-argv))))\n"
+       "    (write-file path \"hello\")\n"
+       "    (append-file path \" windows\")\n"
+       "    (print (cat \"io:\" (read-file path) \":\" (str (car (sys-stat path))) \":\" (env-value)))\n"
+       "    3))\n"))
+
+;; Module in a library directory with spaces.
+(def- probe-src () -> str
+  (cat "(module host_probe\n"
+       "  (export answer label)\n"
+       "  (def answer ((n i64)) -> i64 (fx+ (fx* n 6) 12))\n"
+       "  (def label () -> str \"host-probe\"))\n"))
+
+;; A program of three modules: itself, host_probe from the first --lib-dir and str from the second.
+(def- multi-src () -> str
+  (cat "(import host_probe :as p)\n"
+       "(import str :as s)\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (print (cat \"multi:\" (p/label) \":\" (str (p/answer 5)) \":\" (s/trim \"  ok  \")))\n"
+       "  5)\n"))
+
+;; Actor program for the --acr driver path, its shadow-stack linking included.
+(def- actor-src () -> str
+  (cat "(def- echo-actor ((parent pid)) !actors (send parent (recv)))\n"
+       "(def xa-cli-main () -> i64 (!io !actors)\n"
+       "  (let* ((me (self)) (p (spawn echo-actor (list me))))\n"
+       "    (send p (list 'ping 42))\n"
+       "    (print (cat \"actor:\" (format-sexp (recv))))\n"
+       "    0))\n"))
+
+;; Script for alien-run.exe. It shows its arguments, its input and the path that the runner gave it.
+(def- script-src () -> str
+  (cat "(extern-c probe-env \"GetEnvironmentVariableW\" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)\n"
+       "(extern-c probe-mb \"MultiByteToWideChar\" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)\n"
+       "(extern-c probe-wc \"WideCharToMultiByte\" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (fallback c-ptr) (used c-ptr)) -> i32)\n"
+       "(def- same-wide ((a int) (b int) (off i64) (end i64)) -> bool !ffi\n"
+       "  (or (fx= off end) (and (fx= (ffi-read-u16 a off) (ffi-read-u16 b off)) (same-wide a b (fx+ off 2) end))))\n"
+       "(def- env-value () -> str !ffi\n"
+       "  (let ((wide (ffi-alloc-buf 65536)) (round (ffi-alloc-buf 65536)) (utf8 (ffi-alloc-buf 131072)))\n"
+       "    (unwind-protect\n"
+       "      (progn\n"
+       "        (if (fx<= (probe-mb 65001 8 \"ALIEN_SCRIPT_PATH\" -1 round 32768) 0) (error \"cannot encode environment name\") nil)\n"
+       "        (let ((n (probe-env round wide 32768)))\n"
+       "          (if (not (and (fx> n 0) (fx< n 32768) (fx= (ffi-read-u16 wide (fx* n 2)) 0)))\n"
+       "            (error \"cannot read ALIEN_SCRIPT_PATH as UTF-16\") nil)\n"
+       "          (let ((m (probe-wc 65001 128 wide n utf8 131072 0 0)))\n"
+       "            (if (not (and (fx> m 0) (fx<= m 131072))) (error \"cannot convert ALIEN_SCRIPT_PATH to UTF-8\") nil)\n"
+       "            (let ((s (ffi-read-str utf8 m)))\n"
+       "              (if (and (fx= (len s) m) (fx= (probe-mb 65001 8 s m round 32768) n) (same-wide wide round 0 (fx* n 2)))\n"
+       "                s (error \"ALIEN_SCRIPT_PATH failed the UTF-8 round trip\"))))))\n"
+       "      (ffi-free-buf utf8 131072) (ffi-free-buf round 65536) (ffi-free-buf wide 65536))))\n"
+       "(def- show ((xs (list str))) -> i64 !io\n"
+       "  (if (null xs) 0 (progn (print (cat \"[\" (car xs) \"]\")) (show (cdr xs)))))\n"
+       "(def xa-cli-main () -> i64 (!io !ffi)\n"
+       "  (print (cat \"script:\" (env-value)))\n"
+       "  (show (cdr (sys-argv)))\n"
+       "  (print (cat \"in:\" (read-line)))\n"
+       "  37)\n"))
+
+;; Source without formatting, and the same source after it, both with line-feed endings.
+(def- fmt-raw () -> str "(def main () !io\n (print \"HI\")\n    0)\n")
+(def- fmt-nice () -> str "(def main () !io\n  (print \"HI\")\n  0)\n")
+
+;; The same text with CRLF endings. The formatter rewrites the code and keeps every ending it found.
+(def- crlf ((s str)) -> str (s/replace-all s "\n" "\r\n"))
+
+;; Directory below the work root with a UTF-8 e-acute (C3 A9).
+(def- unicode-dir ((rig Rig)) -> str
+  (cat (rig-work rig) "/caf" (bytes-byte 195) (bytes-byte 169) " dir"))
+
+;; Write every source before a tool runs, so that no check depends on an earlier one for its input.
+(def- write-sources ((rig Rig)) -> bool (!fs !ffi)
+  (let ((d (rig-spaces rig)) (libs (cat (rig-spaces rig) "/lib dir")))
+    (new-dir libs)
+    (new-dir (unicode-dir rig))
+    (write-file (cat d "/compute.aln") (compute-src))
+    (write-file (cat d "/io.aln") (io-src))
+    (write-file (cat d "/multi.aln") (multi-src))
+    (write-file (cat d "/actor.aln") (actor-src))
+    (write-file (cat d "/script.aln") (script-src))
+    (write-file (cat libs "/host_probe.aln") (probe-src))
+    (write-file (cat (unicode-dir rig) "/compute.aln") (compute-src))
+    (write-file (cat (unicode-dir rig) "/script.aln") (script-src))
+    (write-file (cat d "/bad.aln") "(import absent_host_module)\n(def xa-cli-main () -> i64 0)\n")
+    t))
+
+;;; The tools themselves -----------------------------------------------------------------------------------
+
+;; Installed files, version and help, plus the two self-tests that Windows cannot offer.
+(def- check-surface ((rig Rig)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((names (list "alien" "alien-run" "alien-fmt" "alien-compiler"))
+         (present (and (file-p (tool rig "alien")) (file-p (tool rig "alien-run")) (file-p (tool rig "alien-fmt"))
+                       (file-p (tool rig "alien-compiler")) (file-p (cat (rig-stage rig) "/alien/lib/str.aln"))
+                       (equal (read-or (cat (rig-stage rig) "/alien/VERSION")) "v0.0.0-rc.0\n")))
+         (version (run-tool rig "version" (list (tool rig "alien") "--version")))
+         (help (run-tool rig "alien-help" (list (tool rig "alien") "--help")))
+         (run-help (run-tool rig "run-help" (list (tool rig "alien-run") "--help")))
+         (self (run-tool rig "run-self-test" (list (tool rig "alien-run") "--self-test")))
+         (fmt-self (run-tool rig "fmt-self-test" (list (tool rig "alien-fmt") "--self-test")))
+         (compiler (run-tool rig "compiler-refusal"
+                     (list (tool rig "alien-compiler") "--call" "xa-compile-air-m4b-elf-packed" "--" "--target" "x86-64-pc-windows-msvc"))))
+    (checks
+      (list (check "the installed tree holds the four tools, the library and VERSION" present (string-join names ", "))
+            (expect "alien --version prints the package tag" version 0 "alien v0.0.0-rc.0\n" "")
+            (expect-has "alien --help" help 0
+              (list "Usage: alien --file <app.aln>" "--out-obj" "--link-exe" "--lib-dir" "--acr" "Native Windows x64 compiler driver"))
+            (expect-has "alien-run --help" run-help 0 (list "Usage: alien-run" "--lib-dir" "Compile, link and run one script"))
+            ;; There is no Windows self-test to pass. Claiming one would make the first real run red for a
+            ;; reason that has nothing to do with Windows, so the suite pins the refusal and runs scripts.
+            (expect "alien-run --self-test is refused, because the driver option set is closed" self 2 ""
+              "alien-run: unsupported option: --self-test\n")
+            (expect "alien-fmt --self-test needs a POSIX host" fmt-self 2 "" "alien-fmt: --self-test needs a POSIX host\n")
+            (expect "alien-compiler offers only the two driver entries" compiler 2 ""
+              "alien-compiler: --call xa-compile-air-m4b-elf-packed is not available on a Windows host\n")))))
+
+;;; Compiling, linking and running -------------------------------------------------------------------------
+
+;; --lib-dir options in command-line order.
+(def- lib-options ((dirs (list str)) (acc (list str))) -> (list str)
+  (if (null dirs) (reverse acc)
+    (lib-options (cdr dirs) (cons (native (car dirs)) (cons "--lib-dir" acc)))))
+
+;; Object of a program, beside its source in the directory with spaces.
+(def- program-obj ((rig Rig) (p Program)) -> str (cat (rig-spaces rig) "/" (Program-name p) ".obj"))
+
+;; Compile one program with alien.exe, which starts alien-compiler.exe beside it. No SDK is involved, so
+;; this check stands even when a linker is what fails later.
+(def- check-compile ((rig Rig) (p Program)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((obj (program-obj rig p))
+         (r (run-tool rig (cat (Program-name p) "-compile")
+              (append (list (tool rig "alien") "--file" (native (Program-src p)))
+                      (lib-options (Program-libs p) nil)
+                      (list (Program-opt p) "--out-obj" (native obj)))))
+         (why (verdict r 0 (built-line obj) "")))
+    (check (cat "alien.exe compiles " (Program-name p) " at " (Program-opt p) " (" (str (LiveRun-ms r)) " ms)")
+      (and (equal why "") (coff-p obj))
+      (run-detail r (if (equal why "") "the object is not AMD64 COFF" why)))))
+
+;; The two supported manual recipes. link.exe starts the program at main without a C runtime and with the
+;; driver's 8 MiB stack, while lld-link uses the static console CRT, as the multi-target guide documents.
+(def- link-args ((rig Rig) (variant str) (obj str) (exe str)) -> (list str)
+  (let ((libs (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib")))
+    (if (equal variant "msvc")
+      (append (list (rig-msvc rig) "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608"
+                    (cat "/out:" (native exe)) (native obj))
+              libs)
+      (append (list (rig-lld rig) "/nologo" "/subsystem:console" (cat "/out:" (native exe)) (native obj)) libs (list "libcmt.lib")))))
+
+;; Link one object with one linker and run the program. Linker wording varies by version, so the link
+;; check is its status and an AMD64 program; the program's own streams and status are exact.
+(def- check-linked ((rig Rig) (p Program) (variant str) (linker str)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((name (Program-name p)) (exe (cat (rig-spaces rig) "/" name "-" variant ".exe"))
+         (data (cat (rig-spaces rig) "/" name "-" variant " data.txt"))
+         (l (run-tool rig (cat name "-" variant "-link") (link-args rig variant (program-obj rig p) exe)))
+         (linked (and (eq (LiveRun-ended l) 'exit) (fx= (LiveRun-code l) 0) (pe-p exe))))
+    (if (not linked)
+      (check (cat linker " links " name " and the program runs") nil (run-detail l "the linker wrote no AMD64 program"))
+      (let* ((r (run-child rig (cat name "-" variant "-run")
+                  (cons exe (if (Program-file p) (list (native data)) nil)) (rig-spaces rig) "" 60000))
+             (why (verdict r (Program-code p) (Program-out p) ""))
+             (kept (or (not (Program-file p)) (equal (read-or data) "hello windows"))))
+        (check (cat linker " links " name " and the program runs (" (str (LiveRun-ms r)) " ms)")
+          (and (equal why "") kept)
+          (run-detail r (if (equal why "") "the data file does not hold what the program wrote" why)))))))
+
+;; One program with both linkers.
+(def- check-program ((rig Rig) (p Program)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (checks (list (check-compile rig p)
+                (check-linked rig p "msvc" "link.exe (MSVC, no CRT)")
+                (check-linked rig p "lld" "lld-link.exe (static CRT)"))))
+
+;; The three stock programs. Their sources, objects, programs and data files all live in a directory with
+;; spaces, and every path reaches a tool with its drive letter and backslashes.
+(def- check-programs ((rig Rig)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let ((d (rig-spaces rig)))
+    (checks
+      (list (check-program rig (make-Program "compute" (cat d "/compute.aln") "-O2" nil 7 "compute:832040:300000:3.75:ok\n" nil))
+            (check-program rig (make-Program "io" (cat d "/io.aln") "-O1" nil 3 "io:hello windows:13:host-probe-value\n" t))
+            (check-program rig (make-Program "multi" (cat d "/multi.aln") "-O2"
+                                 (list (cat d "/lib dir") (cat (rig-stage rig) "/alien/lib")) 5 "multi:host-probe:42:ok\n" nil))))))
+
+;; The compiler on its own, with the exact arguments of the driver contract. The driver bundles io.aln
+;; alone, because it imports nothing, so the two objects must agree byte for byte.
+(def- check-compiler ((rig Rig)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((d (rig-spaces rig)) (obj (cat d "/io-direct.obj"))
+         (r (run-tool rig "compiler-direct"
+              (list (tool rig "alien-compiler") "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc"
+                    "-O1" "--file" (native (cat d "/io.aln")) "--out-obj" (native obj))))
+         (why (verdict r 0 "" "")))
+    (check (cat "alien-compiler.exe writes the driver's object byte for byte (" (str (LiveRun-ms r)) " ms)")
+      (and (equal why "") (coff-p obj) (equal (read-or obj) (read-or (cat d "/io.obj"))))
+      (run-detail r (if (equal why "") "the direct object differs from the driver's" why)))))
+
+;; Run f with ALIEN_LINKER naming one linker, which is how a user chooses between them.
+(def- (with-linker a !e) ((path str) (f (fn () a !e))) -> a (!ffi !e)
+  (env-set "ALIEN_LINKER" (native path))
+  (let ((r (f)))
+    (env-set "ALIEN_LINKER" "")
+    r))
+
+;; The driver's own link. It uses one recipe for both linkers, without a C runtime, which differs from the
+;; manual lld-link recipe above; an actor program adds shadow-stack compatibility and synchronization.lib.
+(def- check-driver-link ((rig Rig) (variant str) (path str) (acr bool)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((name (if acr "actor" "compute")) (exe (cat (rig-spaces rig) "/" name "-driver-" variant ".exe"))
+         (label (cat "alien.exe " (if acr "--acr " "") "--link-exe with " variant " and the program runs"))
+         (l (with-linker path
+              (lambda ()
+                (run-tool rig (cat name "-driver-" variant "-link")
+                  (append (list (tool rig "alien")) (if acr (list "--acr") nil)
+                          (list "--file" (native (cat (rig-spaces rig) "/" name ".aln")) "--link-exe" (native exe)))))))
+         (why (verdict l 0 (built-line exe) "")))
+    (if (not (and (equal why "") (pe-p exe)))
+      (check label nil (run-detail l (if (equal why "") "the driver wrote no AMD64 program" why)))
+      (let ((r (run-child rig (cat name "-driver-" variant "-run") (list exe) (rig-spaces rig) "" 60000)))
+        (expect (cat label " (" (str (LiveRun-ms l)) " ms to build)") r (if acr 0 7)
+          (if acr "actor:(ping 42)\n" "compute:832040:300000:3.75:ok\n") "")))))
+
+;; alien-run.exe with one linker: arguments that quoting usually loses, input, ALIEN_SCRIPT_PATH and the
+;; script's own exit status.
+(def- check-run-script ((rig Rig) (id str) (variant str) (path str) (src str)) -> (tuple i64 i64) (!io !ffi)
+  (let* ((args (list "a b" "" "--help" "ends in \\"))
+         (r (with-linker path
+              (lambda ()
+                (run-child rig id (append (list (tool rig "alien-run") (native src)) args) (rig-spaces rig) "typed line\n" 180000)))))
+    (expect (cat "alien-run.exe with " variant " passes arguments, input and status") r 37
+      (cat "script:" (native src) "\n[a b]\n[]\n[--help]\n[ends in \\]\nin:typed line\n") "")))
+
+;;; Paths and refusals -------------------------------------------------------------------------------------
+
+;; A collected exit status belongs to a naturally exited child.
+(def- exited-with-p ((r LiveRun) (code i64)) -> bool
+  (and (eq (LiveRun-ended r) 'exit) (fx= (LiveRun-code r) code)))
+
+;; These refusals include details that can vary, so require the relevant diagnostic.
+(def- refused-p ((r LiveRun) (needle str)) -> bool
+  (and (exited-with-p r 1) (s/contains (LiveRun-err r) needle)))
+
+;; Spellings of one source that Windows reads in its own way, and inputs that no build may replace.
+(def- check-paths ((rig Rig)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((d (rig-spaces rig)) (obj (cat d "/compute.obj")) (rel (cat d "/relative.obj")) (dot (cat d "/dotdot.obj"))
+         (uni (cat (unicode-dir rig) "/compute.obj"))
+         (a (run-child rig "path-relative"
+              (list (tool rig "alien") "--file" "compute.aln" "-O2" "--out-obj" "relative.obj") d "" 180000))
+         (b (run-tool rig "path-dotdot"
+              (list (tool rig "alien") "--file" (cat d "/../work dir/compute.aln") "-O2" "--out-obj" dot)))
+         (c (run-tool rig "path-unicode"
+              (list (tool rig "alien") "--file" (native (cat (unicode-dir rig) "/compute.aln")) "-O2"
+                    "--out-obj" (native uni)))))
+    (checks
+      (list (check "a relative source and output follow the working directory"
+              (and (equal (verdict a 0 (built-line rel) "") "") (equal (read-or rel) (read-or obj)))
+              (run-detail a "the relative object differs"))
+            (check "a forward-slash drive path with .. names the same source"
+              (and (equal (verdict b 0 (built-line dot) "") "") (equal (read-or dot) (read-or obj)))
+              (run-detail b "the .. object differs"))
+            (check "a non-ASCII directory with spaces"
+              (and (equal (verdict c 0 (built-line uni) "") "") (equal (read-or uni) (read-or obj)))
+              (run-detail c "the non-ASCII object differs"))
+            (check-run-script rig "script-unicode" "link.exe and a non-ASCII script path" (rig-msvc rig)
+              (cat (unicode-dir rig) "/script.aln"))))))
+
+;; Refusals that keep a real installation and a real source intact.
+(def- check-refusals ((rig Rig)) -> (tuple i64 i64) (!io !fs-ro !ffi)
+  (let* ((d (rig-spaces rig)) (inside (cat (rig-stage rig) "/alien/lib/host-live.obj")) (before (read-or (cat d "/compute.aln")))
+         (a (run-tool rig "refuse-installation"
+              (list (tool rig "alien") "--file" (native (cat d "/compute.aln")) "--out-obj" (native inside))))
+         (b (run-tool rig "refuse-source"
+              (list (tool rig "alien") "--file" (native (cat d "/compute.aln"))
+                    "--out-obj" (native (cat (rig-work rig) "/WORK DIR/COMPUTE.ALN")))))
+         (c (run-tool rig "refuse-module"
+              (list (tool rig "alien") "--file" (native (cat d "/bad.aln")) "--out-obj" (native (cat d "/bad.obj")))))
+         (e (run-tool rig "refuse-option"
+              (list (tool rig "alien") "--file" (native (cat d "/compute.aln")) "--caps" "none"))))
+    (checks
+      (list (check "an output inside the installation is refused and not created"
+              (and (equal (verdict a 1 "" (cat "alien: output is inside the Alien installation: " inside "\n")) "")
+                   (not (exists-p inside)))
+              (run-detail a (verdict a 1 "" (cat "alien: output is inside the Alien installation: " inside "\n"))))
+            (check "the source under another case is not an output"
+              (and (refused-p b "would overwrite an input")
+                   (equal (read-or (cat d "/compute.aln")) before))
+              (run-detail b "the source was accepted as an output, or it changed"))
+            (check "a missing module names itself"
+              (refused-p c "absent_host_module")
+              (run-detail c "the compiler accepted a missing module"))
+            (expect "an unsupported option exits 2" e 2 "" "alien: unsupported option: --caps\n")))))
+
+;;; The formatter ------------------------------------------------------------------------------------------
+
+;; One --check run, whose message names the path exactly as the user spelled it.
+(def- fmt-check ((rig Rig) (id str) (path str)) -> LiveRun (!io !ffi)
+  (run-tool rig id (list (tool rig "alien-fmt") "--check" (native path))))
+
+;; Report of a file that needs formatting.
+(def- diff-line ((path str)) -> str (cat "[DIFF] " (native path) "\n"))
+
+;; A completed in-place write must succeed without a diagnostic.
+(def- fmt-write-ok-p ((r LiveRun)) -> bool
+  (and (exited-with-p r 0) (equal (LiveRun-err r) "")))
+
+;; Formatting one file in place and checking it again: the round trip, with its endings kept.
+(def- check-fmt-file ((rig Rig) (name str) (raw str) (nice str)) -> (tuple i64 i64) (!io !fs !fs-ro !ffi)
+  (let* ((path (cat (rig-spaces rig) "/" name ".aln")) (_w (write-file path raw))
+         (before (fmt-check rig (cat name "-check-before") path))
+         (wrote (run-tool rig (cat name "-write") (list (tool rig "alien-fmt") "-i" (native path))))
+         (once (read-or path))
+         (after (fmt-check rig (cat name "-check-after") path))
+         (again (run-tool rig (cat name "-write-again") (list (tool rig "alien-fmt") "-i" (native path)))))
+    (checks
+      (list (expect (cat "alien-fmt --check reports " name) before 1 (diff-line path)
+              "alien-fmt --check: 1 file(s) need formatting\n")
+            (check (cat "alien-fmt -i rewrites " name " and a second run changes nothing")
+              (and (fmt-write-ok-p wrote) (fmt-write-ok-p again)
+                   (equal once nice) (equal (read-or path) once))
+              (cat (run-detail wrote "first rewrite") "\n" (run-detail again "second rewrite")
+                   (excerpt "first file" once) (excerpt "final file" (read-or path))))
+            (expect (cat "alien-fmt --check accepts " name " afterwards") after 0 "" "")))))
+
+;; Line feeds, CRLF and a file that mixes them, plus the formatter's standard output and a non-ASCII name.
+(def- check-fmt ((rig Rig)) -> (tuple i64 i64) (!io !fs !fs-ro !ffi)
+  (let* ((mixed-raw (cat "(def main () !io\r\n" " (print \"HI\")\n" "    0)\r\n"))
+         (mixed-nice (cat "(def main () !io\r\n" "  (print \"HI\")\n" "  0)\r\n"))
+         (clean (cat (rig-spaces rig) "/fmt-clean.aln")) (_a (write-file clean (fmt-nice)))
+         (uni (cat (unicode-dir rig) "/fmt.aln")) (_b (write-file uni (crlf (fmt-raw))))
+         (ok (fmt-check rig "fmt-clean-check" clean))
+         (u (fmt-check rig "fmt-unicode-check" uni))
+         (printed (run-tool rig "fmt-crlf-stdout" (list (tool rig "alien-fmt") (native uni)))))
+    (checks
+      (list (expect "alien-fmt --check accepts a formatted file in a directory with spaces" ok 0 "" "")
+            (check-fmt-file rig "fmt-lf" (fmt-raw) (fmt-nice))
+            (check-fmt-file rig "fmt-crlf" (crlf (fmt-raw)) (crlf (fmt-nice)))
+            (check-fmt-file rig "fmt-mixed" mixed-raw mixed-nice)
+            (expect "alien-fmt --check names a non-ASCII path with backslashes and its drive letter" u 1
+              (diff-line uni) "alien-fmt --check: 1 file(s) need formatting\n")
+            (expect "alien-fmt keeps CRLF endings on standard output" printed 0 (crlf (fmt-nice)) "")))))
+
+;;; Self-check ---------------------------------------------------------------------------------------------
+
+;; Bodies of the self-check children, which run this same executable.
+(def- self-child ((kind str) (rest (list str))) -> i64 (!io !ffi)
+  (cond
+    ((equal kind "ok") (print "child ok") 0)
+    ((equal kind "code") (print "child code") 7)
+    ((equal kind "err") (print "child err") (print-err "diagnostic") 0)
+    ((equal kind "hang") (print "child hang") (whl-sleep 60000) 0)
+    ((equal kind "args") (print (cat "child args " (string-join rest "|"))) 0)
+    (t 9)))
+
+;; One self-check: the verdict on a known child must be the one the suite relies on.
+(def- self-case ((rig Rig) (id str) (args (list str)) (ms i64) (code i64) (out str) (want str)) -> bool (!io !ffi)
+  (let* ((r (run-child rig id args (rig-work rig) "" ms)) (why (verdict r code out "")))
+    (check-that (cat "self-check " id " gave '" why "', expected '" want "'")
+      (if (equal want "") (equal why "") (s/starts-with why want)))))
+
+;; Exercise the predicates that deliberately allow variable output, including the status a killed child can carry.
+(def- self-check-verdicts () -> bool
+  (check-that "self-check rejected a clean formatter write"
+    (fmt-write-ok-p (make-LiveRun 'exit 0 "" "" "" 0)))
+  (check-that "self-check accepted an unstarted formatter write"
+    (not (fmt-write-ok-p (make-LiveRun 'unstarted 0 "" "" "CreateProcessW error" 0))))
+  (check-that "self-check accepted a formatter diagnostic"
+    (not (fmt-write-ok-p (make-LiveRun 'exit 0 "" "diagnostic" "" 0))))
+  (check-that "self-check accepted a failing formatter write"
+    (not (fmt-write-ok-p (make-LiveRun 'exit 1 "" "" "" 0))))
+  (check-that "self-check rejected a normal refusal"
+    (refused-p (make-LiveRun 'exit 1 "" "absent_host_module" "" 0) "absent_host_module"))
+  (check-that "self-check accepted a timed-out refusal"
+    (not (refused-p (make-LiveRun 'timeout 1 "" "absent_host_module" "" 1500) "absent_host_module"))))
+
+;; Each way to fail must be caught, and a clean child accepted, before any result can be trusted. A runner
+;; that accepted a wrong status or a wrong line would report a green suite for a broken toolchain.
+(def- self-check ((rig Rig)) -> i64 (!io !ffi)
+  (let* ((exe (own-path)) (kid (lambda ((kind str)) (list exe "--" "--child" kind)))
+         (tricky (list "two words" "" "q\"q" "ends in \\" "a\\\"b")))
+    (self-case rig "self-clean" (kid "ok") 30000 0 "child ok\n" "")
+    (self-case rig "self-status" (kid "code") 30000 0 "child code\n" "exit status 7, expected 0")
+    (self-case rig "self-output" (kid "ok") 30000 0 "child wrong\n" "unexpected standard output")
+    (self-case rig "self-short" (kid "ok") 30000 0 "child ok" "unexpected standard output")
+    (self-case rig "self-stderr" (kid "err") 30000 0 "child err\n" "unexpected standard error")
+    (self-case rig "self-timeout" (kid "hang") 1500 0 "child done\n" "timeout after")
+    (self-case rig "self-args" (append (kid "args") tricky) 30000 0 (cat "child args " (string-join tricky "|") "\n") "")
+    (self-case rig "self-missing" (list (cat (rig-work rig) "/no-such-program.exe")) 30000 0 "" "CreateProcessW error")
+    (self-check-verdicts)
+    (print "[PASS] runner self-check (8 children, 4 verdict faults)")
+    8))
+
+;;; The suite ------------------------------------------------------------------------------------------------
+
+;; Windows version from the shared page that every process maps at this fixed address. Version APIs answer
+;; according to the caller's manifest, and this program has none.
+(def- os-text () -> str !ffi
+  (cat "Windows " (str (ffi-read-i32 2147353196 0)) "." (str (ffi-read-i32 2147353200 0)) " build "
+       (str (fxand (ffi-read-i32 2147353184 0) 65535))))
+
+;; Everything needed to reproduce or compare a run.
+(def- print-summary ((rig Rig)) -> bool (!io !ffi)
+  (print (cat "win64_host_live: " (os-text) ", " (str (whl-cpus 65535)) " processors, "
+              (env-or "PROCESSOR_IDENTIFIER" "unknown CPU")))
+  (print (cat "  image:    " (env-or "ImageOS" "local") " " (env-value "ImageVersion")))
+  (print (cat "  tools:    " (env-or "WIN64_HOST_TOOLS_LINKER" "not recorded")))
+  (print (cat "  link.exe: " (native (rig-msvc rig))))
+  (print (cat "  lld-link: " (native (rig-lld rig))))
+  (print (cat "  sdk:      " (env-or "WIN64_HOST_SDK" "not recorded")))
+  (print (cat "  build:    " (env-or "WIN64_HOST_BUILD" "not recorded")))
+  (print (cat "  stage:    " (rig-stage rig)))
+  (print (cat "  work:     " (rig-work rig)))
+  t)
+
+;; A required absolute program path from the environment.
+(def- required-program ((name str)) -> str !ffi
+  (let ((s (slashes (env-value name))))
+    (if (and (fx> (len s) 3) (fx= (byte s 1) 58) (fx= (byte s 2) 47) (file-p s)) s
+      (error (cat name " must hold the absolute path of an existing program, not '" s "'")))))
+
+;; Run every check, then print totals. The work directory is new and outside the installation, because the
+;; driver refuses to write inside its own tree and an earlier run must not supply an output.
+(def- run-suite ((stage0 str)) -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((stage (full-path stage0)) (work (new-dir (cat stage "/host-live-" (str (sys-time-ns)))))
+         (spaces (new-dir (cat work "/work dir")))
+         (rig (make-Rig stage (cat stage "/alien/bin") work spaces
+                (required-program "WIN64_HOST_LINK_EXE") (required-program "WIN64_HOST_LLD_LINK"))))
+    (new-dir (cat work "/capture"))
+    (check-that "LIB must point at the Windows SDK and MSVC import libraries" (not (equal (env-value "LIB") "")))
+    (env-set "ALIEN_LINKER" "")
+    (env-set "ALIEN_SCRIPT_PATH" "")
+    (env-set "WIN64_HOST_PROBE" "host-probe-value")
+    (print-summary rig)
+    (self-check rig)
+    (write-sources rig)
+    (let ((r (checks
+               (list (check-surface rig)
+                     (check-programs rig)
+                     (check-compiler rig)
+                     (check-driver-link rig "link.exe" (rig-msvc rig) nil)
+                     (check-driver-link rig "lld-link.exe" (rig-lld rig) nil)
+                     (check-driver-link rig "link.exe" (rig-msvc rig) t)
+                     (check-driver-link rig "lld-link.exe" (rig-lld rig) t)
+                     (check-run-script rig "script-msvc" "link.exe" (rig-msvc rig) (cat (rig-spaces rig) "/script.aln"))
+                     (check-run-script rig "script-lld" "lld-link.exe" (rig-lld rig) (cat (rig-spaces rig) "/script.aln"))
+                     (check-paths rig)
+                     (check-refusals rig)
+                     (check-fmt rig)))))
+      (print (cat (if (and (fx= (at r 1) 0) (fx> (at r 0) 0)) "PASSED" "FAILED") " win64_host_live: "
+                  (str (at r 0)) " passed, " (str (at r 1)) " failed"))
+      (if (and (fx= (at r 1) 0) (fx> (at r 0) 0)) 0 1))))
+
+;; First of xs, or "".
+(def- head-or ((xs (list str))) -> str (if (pairp xs) (car xs) ""))
+
+;; Dispatch between the suite and a self-check child.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi)
+  (let ((av (cli-args)))
+    (cond
+      ((null av) (error "win64_host_live: expected -- <stage directory>"))
+      ((equal (car av) "--child") (self-child (head-or (cdr av)) (if (pairp (cdr av)) (cdr (cdr av)) nil)))
+      ((pairp (cdr av)) (error (cat "win64_host_live: unknown option " (nth 1 av))))
+      (t (run-suite (car av))))))

@@ -1033,6 +1033,8 @@ The compiler object is built by a temporary compiler that optimizes 2,048 functi
 
 [`win64_native_host_test.aln`](../tests/multi_target/platforms/win64_native_host_test.aln) checks the adaptation and, with Wine, the tools. [`win64_host_builder_test.aln`](../tests/multi_target/platforms/win64_host_builder_test.aln) compares programs built in parts with the same programs built whole.
 
+**Checking it on Windows:** [`.github/workflows/windows-host.yml`](../.github/workflows/windows-host.yml) runs only when someone starts it or pushes a `win-host-live-*` branch. A Linux job runs `make windows-host`, checks the staged copy against `.alien-windows-host`, and ships the objects with the library and the runner. A Windows job then links the four tools with each of `link.exe` and `lld-link.exe` in turn, and [`win64_host_live.aln`](../tests/multi_target/platforms/win64_host_live.aln) drives them there. It compiles computation, file and environment, and multi-module programs to objects, links each object with both linkers, runs stock and actor programs that the driver linked itself, runs scripts with their arguments and input, and formats line-feed, CRLF and mixed files in directories whose names hold spaces. The suite first checks its own verdicts on children that are known to fail, and it requires an exact pass count. There is no `alien-run.exe --self-test` in it, because the closed driver option set refuses one with status 2; the runner pins that refusal instead.
+
 ## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
 
 Save the Alien library as `calc.aln`:
