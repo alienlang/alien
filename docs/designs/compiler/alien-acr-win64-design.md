@@ -27,11 +27,11 @@ before release. The mechanisms and tests below are proposals, not results.
 
 - Support local spawn, preemption, selective receive, timers, links, monitors,
   supervision, futures and structured parallelism. Include sharded
-  [string ETS](../../../lib/acr_ets.aln) and [packed integer ETS](../../../lib/acr_ets_i64.aln).
-  Preserve [references](../../../lib/acr_ref.aln), `rt_acr_make_ref`,
+  [string ETS](../../../lib/acr_mods/acr_ets.aln) and [packed integer ETS](../../../lib/acr_mods/acr_ets_i64.aln).
+  Preserve [references](../../../lib/acr_mods/acr_ref.aln), `rt_acr_make_ref`,
   `rt_acr_pid_alive`, `rt_acr_sys_time_ns`, hash seeding, mutable vector
   ownership and expiry by timed receive. No substitute process-global table.
-- Support the file subset below and nonblocking [ACR networking](../../../lib/acr_net.aln):
+- Support the file subset below and nonblocking [ACR networking](../../../lib/acr_mods/acr_net.aln):
   TCP listen, connect, accept, string write, read, peer address, owner CAS
   and close; UDP bind, send-to, receive-from and close; monotonic time.
   Include IPv4 and IPv6. Reject reuse-port, sendfile, splice, UDP batch

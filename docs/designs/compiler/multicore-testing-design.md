@@ -151,10 +151,10 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
 [`src/acr/xa_acr_dirty_io_pool.aln`](../../../src/acr/xa_acr_dirty_io_pool.aln),
 [`src/acr/xa_acr_reactor_core.aln`](../../../src/acr/xa_acr_reactor_core.aln),
 [`src/acr/xa_acr_reactor_uring.aln`](../../../src/acr/xa_acr_reactor_uring.aln),
-[`lib/acr_ets.aln`](../../../lib/acr_ets.aln),
+[`lib/acr_mods/acr_ets.aln`](../../../lib/acr_mods/acr_ets.aln),
 [`lib/acr_supervisor.aln`](../../../lib/acr_supervisor.aln),
-[`lib/acr_reload.aln`](../../../lib/acr_reload.aln),
-[`lib/acr_cluster.aln`](../../../lib/acr_cluster.aln).
+[`lib/acr_mods/acr_reload.aln`](../../../lib/acr_mods/acr_reload.aln),
+[`lib/acr_mods/acr_cluster.aln`](../../../lib/acr_mods/acr_cluster.aln).
 
 - **Split Chase-Lev Deque and Remote Inbox Stealing (`[existing]` `t09`, `t72`; `[extend]` W1/W3):**
   - Real structures: fixed 256-slot Split Chase-Lev deque (`CL_TOP` +127936, `CL_SPLIT` +128000,
@@ -208,7 +208,7 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
     - Local monitors (`xa_acr_links.aln`): simultaneous bidirectional `link`/`unlink` + crash
       (AB-BA lock-order check), `monitor` vs exit race (`DOWN` or `noproc`), `ALIEN_ACR_TEST_HOOKS=1`
       (`test_mon_fail`, `lid_seed` ID wraparound).
-    - Remote monitors (`lib/acr_cluster.aln`, `t30_acr_dist_v2.aln`): reference-bearing monitors;
+    - Remote monitors (`lib/acr_mods/acr_cluster.aln`, `t30_acr_dist_v2.aln`): reference-bearing monitors;
       successful `demonitor` MUST suppress subsequent notification, while an exit winning the
       race delivers at most ONE notification; connection loss delivers `:noconnection` (verifying
       exact ref, PID, connection generation, and reconnect/stale-notice suppression).
@@ -219,8 +219,8 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
 - **ETS Shards, Timers, and Versioned Behavior Reload (`[existing]` `t33`, `t45`; `[extend]`
   W1/W2):**
   - Real structures: `EtsTable` (string keys) and `EtsI64Table` (packed `i64` keys) implemented
-    as actor-owned sharded open-addressed hash tables (`lib/acr_ets.aln`), paired with an affine
-    single-owner 5-level TTL wheel (`lib/acr_ets_wheel.aln`); `lib/acr_reload.aln` provides
+    as actor-owned sharded open-addressed hash tables (`lib/acr_mods/acr_ets.aln`), paired with an affine
+    single-owner 5-level TTL wheel (`lib/acr_mods/acr_ets_wheel.aln`); `lib/acr_mods/acr_reload.aln` provides
     actor-level GenServer versioned behavior migration with XAO1/XAO7 validation, FIFO call
     queuing, and rollback (building on `t33_acr_otp_ets_wss.aln` and `t45_acr_hot_reload.aln`).
   - Edge cases: concurrent multi-client rehash, tombstone churn, TTL expiry racing with

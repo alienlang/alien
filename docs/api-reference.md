@@ -2421,7 +2421,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
 
 Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
 
-- [`acr_net`](../lib/acr_net.aln) (`!io`; peer lookup also requires `!net` under `--caps`):
+- [`acr_net`](../lib/acr_mods/acr_net.aln) (`!io`; peer lookup also requires `!net` under `--caps`):
   - `acr-tcp-peer-addr(fd)` returns `"127.0.0.1:54321"` / `"[::1]:54321"` or `nil`.
   - `acr-signal-arm()` opts a standalone ACR process into SIGINT/SIGTERM; `acr-signal-wait(timeout-ms)` returns `2` or `15` (or `nil` on timeout/error; `0` polls, `< 0` waits indefinitely).
 - [`acr_ws`](../lib/acr_ws.aln):
@@ -2444,7 +2444,7 @@ Compile with `--acr --lib-dir lib`. These are imports, not additional builtins:
     `client-phys-key`, `client-traceparent-header`.
   - **Circuit breaker & gate transitions:** `Breaker`/`Probe` (`breaker-new`, `breaker-admit`, `breaker-record`, `breaker-tick`, `breaker-outcome-of`) and pure gate state (`gate-state-new`, `gate-reserve`, `gate-cancel`, `gate-handoff-call`, `gate-release-dead-resv`, `gate-assign-worker`, `gate-hop-admit`, `gate-hop-done`, `gate-free`, `gate-wedge-worker`, `gate-reap-dead-wedged`, `gate-tick`).
   - **ACR shell:** `client-start(cfg, ca)` (`!io !actors !fs-ro !try`), `client-request(c, req)` (`!io !actors !fs-ro !try`), `client-stop(c, deadline-ms)` (idempotent drain, `!io !actors !try`), `client-stats(c)` (`!io !actors`), and env-gated `client-start-with-hooks` (`ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`).
-- [`acr_cluster`](../lib/acr_cluster.aln):
+- [`acr_cluster`](../lib/acr_mods/acr_cluster.aln):
   - `cluster-start(node-id, port)`, `cluster-reg-pid`, `cluster-connect(cluster, peer-node-id, host, peer-port, peer-reg-pid)`, `cluster-register`, `cluster-whereis`, `cluster-unregister`, `cluster-nodes`, and `cluster-stop` (uses authenticated actor transport, not TLS).
   - Separate pinned TLS API: `cluster-tls-listen`, `cluster-tls-connect-pinned` (32-byte Ed25519 pin), `cluster-tls-send` (pass updated connection to next call), `cluster-tls-close`.
 

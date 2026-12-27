@@ -3314,7 +3314,7 @@ When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or 
 
 Under `--acr`, blocking sockets and filesystem builtins never stall scheduler worker threads:
 
-- **IPv4/IPv6 TCP & UDP ([`lib/acr_net.aln`](../lib/acr_net.aln))**: `(import acr_net)` exposes `acr-tcp-*`, `acr-udp-*`, DNS, and zero-copy `sendfile`/`splice` transfers, backed by an owned 4,096-slot handle table, `MSG_NOSIGNAL`, and per-worker Linux `epoll` shards (with dedicated fallback reactors, opt-in `io_uring` via `ALIEN_ACR_IO_URING=1`, and `kqueue` on Apple targets; dual-arch x86-64 and AArch64).
+- **IPv4/IPv6 TCP & UDP ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln))**: `(import acr_net)` exposes `acr-tcp-*`, `acr-udp-*`, DNS, and zero-copy `sendfile`/`splice` transfers, backed by an owned 4,096-slot handle table, `MSG_NOSIGNAL`, and per-worker Linux `epoll` shards (with dedicated fallback reactors, opt-in `io_uring` via `ALIEN_ACR_IO_URING=1`, and `kqueue` on Apple targets; dual-arch x86-64 and AArch64).
 - **Unix domain sockets (`unix-*`)**: All 8 `AF_UNIX` builtins (`unix-listen`, `unix-connect`, `unix-accept`, `unix-read-line`, `unix-read-line-bounded`, `unix-write`, `unix-write-bounded`, `unix-close`) are multiplexed non-blockingly through the same reactor.
 - **Dirty I/O file operations**: `read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, and `sys-unlink` park the calling green actor in `ST_WAITING_IO` (state 5) and offload syscalls to a bounded dirty I/O OS thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default 2, range 1..16).
 

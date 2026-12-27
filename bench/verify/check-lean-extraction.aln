@@ -664,7 +664,7 @@
               "lib/acr_h2_hpack.aln" "lib/acr_h3.aln" "lib/acr_http.aln" "lib/acr_http_client.aln"
               "lib/acr_http_parse.aln" "lib/acr_http_pool.aln" "lib/acr_otp.aln" "lib/acr_quic.aln"
               "lib/acr_quic_cc.aln" "lib/acr_quic_crypto.aln" "lib/acr_quic_tx.aln" "lib/acr_quic_wire.aln"
-              "lib/acr_raft.aln" "lib/acr_raft_store.aln" "lib/acr_raft_wire.aln" "lib/acr_session.aln"
+              "lib/acr_raft.aln" "lib/acr_mods/acr_raft_store.aln" "lib/acr_raft_wire.aln" "lib/acr_session.aln"
               "lib/acr_supervisor.aln" "lib/acr_swim.aln" "lib/acr_tls_msg.aln" "lib/acr_ws_wire.aln"
               "lib/web/proto.aln" "bench/verify/acr/acr_roots.txt"))
       (list "bench/verify/acr/AcrRaftProof.lean" "bench/verify/acr/AcrH2FlowProof.lean"

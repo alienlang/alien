@@ -2461,7 +2461,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Fixed AArch64 `rt_crc32_ieee_raw` hardware dispatch (`f & 2` PMULL gate), added inline `<= 64 B` CRC32C and direct `rt_adler32_hw` tailcalls, and vectorized AArch64 PAL `rt_lib_ffi_{find_byte,memeq,memcpy,memset}` and `rt_mut_bytes_{fill,copy_from}` while shrinking compiler RW `.bss` by 7.1 KiB (`+0 B` AArch64 `-Os`).
   - Added `tests/multi_target/aarch64/a64_rt_io_fd_test.aln` verifying cross-target parity across `-O1`, `-O2 --verify-ir`, `-Os`, `GC64K`, seekable/pipe stdin, and `ALIEN_A64_CRC32=0 ALIEN_NO_HW_MEDIA=1` SW fallback.
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
-  [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
+  [`acr_ets`](../lib/acr_mods/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
   partial count. Compare results with `equal`, not `fx=`. ETS tables also survive overloaded clients,
   and killing an actor blocked in `force` or on a socket now ends it promptly.
 
