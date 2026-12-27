@@ -66,7 +66,7 @@
       lo32
       0))
 
-  ;; Exact canonical-unchanged predicate used by ag_restore to reject -0.0 and NaN/Inf.
+  ;; True for finite binary64 values with two valid u32 halves, excluding negative zero.
   (def agmp-sanitize-f64-unchanged? ((hi32 i64) (lo32 i64)) -> bool
     (and (agmp-f64-finite? hi32)
          (agmp-u32? lo32)

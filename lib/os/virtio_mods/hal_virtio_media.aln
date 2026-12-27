@@ -269,7 +269,6 @@
     (if (or (fx< off 0) (fx> off (fx- (len s) 4))) -1 (bytes-u32-at s off)))
   (def le-read-i32 ((s str) (off i64)) -> i64
     (let ((u (le-read-u32 s off))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
-  (def- sat-inc ((q i64)) -> i64 (if (fx>= q (FX-MAX)) (FX-MAX) (fx+ q 1)))
   ;; Round a bounded nonnegative ratio to nearest. At a tie only an odd quotient rounds up.
   (def- round-half-even ((num i64) (den i64)) -> i64
     (let* ((q (fx/ num den)) (r (fx- num (fx* q den))))
