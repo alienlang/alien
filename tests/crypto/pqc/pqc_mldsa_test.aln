@@ -209,6 +209,11 @@
 (def- matrix-at-q-agrees () -> bool
   (key-matrix-agrees (cat (bytes-byte 54) (bytes-byte 92) (repeat-byte 1950 0))))
 
+;; A rho with a candidate equal to q - 1, the largest one to accept, among the last two coefficients of an entry, which are
+;; always taken one at a time: candidate 255 of row 3, column 1, after one rejection.
+(def- matrix-below-q-agrees () -> bool
+  (key-matrix-agrees (cat (bytes-byte 158) (bytes-byte 64) (repeat-byte 1950 0))))
+
 ;; A hint of 0 leaves the high part alone, at r and every step after it: verification skips use-hint then.
 (def- zero-hint-p ((r i64) (step i64) (g i64)) -> bool
   (or (fx>= r 8380417) (and (fx= (n/use-hint 0 r g) (n/high-bits r g)) (zero-hint-p (fx+ r step) step g))))
@@ -408,7 +413,7 @@
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (random-agree 0 400) (sparse-agree 0 400) (nibbles-agree 0 (noise 7 512)) (distances-agree 0)
-         (matrices-agree 0 20) (matrix-at-q-agrees) (zero-hint-p 0 61 95232) (zero-hint-p 0 61 261888) (zero-hint-p 8380416 1 95232) (zero-hint-p 8380416 1 261888)
+         (matrices-agree 0 20) (matrix-at-q-agrees) (matrix-below-q-agrees) (zero-hint-p 0 61 95232) (zero-hint-p 0 61 261888) (zero-hint-p 8380416 1 95232) (zero-hint-p 8380416 1 261888)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 -7) 2 7) -1)
