@@ -1,0 +1,273 @@
+;;; tests/ml/recsys/recsys_e2e_trace_driver.aln -- Recording CUDA, cuBLASLt and NCCL driver for alien-recsys-e2e, built as one
+;;; shared library by m18_recsys_e2e_ffi_test.aln.
+;;;
+;;; Every call appends one line with its arguments to the file $RS_TRACE. Call number $RS_FAIL (from 1) returns 999 without any
+;;; effect. Device memory is host memory at a fixed address for each device, and host blocks are logged by number, so traces do
+;;; not depend on the address space layout. The fixed addresses are below 2 GiB, which AddressSanitizer leaves to the program and
+;;; a position-independent engine leaves free. If one is taken, the driver stops and maps nothing over it.
+;;; Uploads and downloads log a checksum of the bytes, launches log every kernel parameter at its declared width. A module only
+;;; has the kernels that its PTX defines, and a launch needs a kernel and a stream of the current context.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-open "open" ((path c-ptr) (flags i32) (mode u32)) -> i32)
+(extern-c c-write "write" ((fd i32) (p c-str) (n u64)) -> i64)
+(extern-c c-exit "_exit" ((code i32)) -> void)
+(extern-c c-atoi "atoi" ((s c-ptr)) -> i32)
+(extern-c c-mmap "mmap" ((addr c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-malloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-str)) -> i32)
+(extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
+
+;; Fixed block with the driver state: 0 calls, 8 failing call, 16 trace fd, 24 last handle number, 32 current context,
+;; 64 + 16 i: address and size of host block i (128 blocks), 4096 + 16 n: context and data of handle number n below 4096. The
+;; data are the kernels of a module as a bit set, or the index of a function's kernel.
+(def- st () -> int 268435456)
+
+;; Ends the program with status 98. A library has no handler for error.
+(def- stop! ((msg str)) -> int !ffi
+  (let ((line (cat "trace driver: " msg "\n"))) (c-write 2 line (len line)) (c-exit 98) 0))
+
+;; Maps n zeroed bytes at the free address p (PROT_READ | PROT_WRITE; private, anonymous, no reserve, MAP_FIXED_NOREPLACE).
+(def- map-at! ((p int) (n int)) -> int !ffi
+  (if (= (c-mmap p n 3 1064994 -1 0) p) p (stop! (cat "address " (str p) " is taken; build the engine with -fPIE -pie"))))
+
+;; Kernels in handle order, each with the byte widths of its parameters.
+(def- kernels () -> (list (pair str str))
+  '(("rs_hash" . "8844") ("rs_input" . "88884444444444") ("rs_pack" . "88444") ("rs_norm" . "8888444") ("rs_loss_grad" . "888844")
+    ("rs_adam" . "888888844") ("rs_power" . "8") ("rs_links" . "8884444") ("rs_sparse_grad" . "88884444444")
+    ("rs_adagrad" . "8888844") ("rs_amax" . "884") ("rs_quant" . "8884444") ("rs_unscale" . "8884")))
+
+;; Appends one line to the trace.
+(def- log! ((txt str)) -> bool !ffi
+  (let ((line (cat txt "\n"))) (c-write (ffi-read-i32 (st) 16) line (len line)) t))
+
+;; Joins numbers with blanks.
+(def- nums ((xs (list int))) -> str (if (null xs) "" (cat (str (car xs)) (if (null (cdr xs)) "" " ") (nums (cdr xs)))))
+
+;; Logs a call and counts it. True when it must fail.
+(def- call! ((name str) (args str)) -> bool !ffi
+  (let ((n (+ (ffi-read-u64 (st) 0) 1)))
+    (ffi-write-u64 (st) 0 n)
+    (log! (cat (str n) " " name " " args))
+    (= n (ffi-read-u64 (st) 8))))
+
+;; Returns a new handle of the given kind that belongs to the current context.
+(def- handle! ((kind i64) (data i64)) -> i64 !ffi
+  (let ((n (fx+ (ffi-read-i64 (st) 24) 1)))
+    (if (fx< n 4096) 0 (stop! "too many handles"))
+    (ffi-write-u64 (st) 24 n)
+    (ffi-write-u64 (st) (fx+ 4096 (fx* n 16)) (ffi-read-u64 (st) 32))
+    (ffi-write-u64 (st) (fx+ 4104 (fx* n 16)) data)
+    (fx+ (fx* kind 4096) n)))
+
+;; Data of handle h, or -1 if h is not a handle of this kind in the current context.
+(def- handle-data ((kind i64) (h int)) -> i64 !ffi
+  (let ((n (- h (* kind 4096))))
+    (if (and (> n 0) (<= n (ffi-read-u64 (st) 24)) (= (ffi-read-u64 (st) (fx+ 4096 (fx* (small n) 16))) (ffi-read-u64 (st) 32)))
+      (ffi-read-i64 (st) (fx+ 4104 (fx* (small n) 16)))
+      -1)))
+
+;; Runs body and returns 0, or returns 999 when this call must fail.
+(defmacro drv (name args &rest body) `(if (call! ,name ,args) 999 (progn ,@body 0)))
+
+;; Narrows a count or index.
+(def- small ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; Order-dependent checksum of n bytes.
+(def- sum-bytes ((p int) (i i64) (n i64) (h i64)) -> i64 !ffi
+  (cond ((fx>= i n) h)
+        ((fx<= (fx+ i 4) n) (sum-bytes p (fx+ i 4) n (fxand (fx+ (fx* h 31) (ffi-read-u32 p i)) 1099511627775)))
+        (t (sum-bytes p (fx+ i 1) n (fxand (fx+ (fx* h 31) (ffi-read-u8 p i)) 1099511627775)))))
+
+;; Number of the host block that holds p and the offset in it, as "b1+16"; other pointers print as "?".
+(def- host-name ((p int) (i i64)) -> str !ffi
+  (if (fx= i 128) "?"
+    (let ((off (- p (ffi-read-u64 (st) (fx+ 64 (fx* i 16))))))
+      (if (and (>= off 0) (< off (ffi-read-u64 (st) (fx+ 72 (fx* i 16))))) (cat "b" (str i) "+" (str off))
+        (host-name p (fx+ i 1))))))
+
+;; Stores a new host block of n bytes in the first free place.
+(def- host-add! ((p int) (n int) (i i64)) -> bool !ffi
+  (if (= (ffi-read-u64 (st) (fx+ 64 (fx* i 16))) 0)
+    (progn (ffi-write-u64 (st) (fx+ 64 (fx* i 16)) p) (ffi-write-u64 (st) (fx+ 72 (fx* i 16)) n) t)
+    (host-add! p n (fx+ i 1))))
+
+;; Forgets a host block.
+(def- host-del! ((p int) (i i64)) -> bool !ffi
+  (cond ((fx= i 128) nil)
+        ((= (ffi-read-u64 (st) (fx+ 64 (fx* i 16))) p)
+         (ffi-write-u64 (st) (fx+ 64 (fx* i 16)) 0) (ffi-write-u64 (st) (fx+ 72 (fx* i 16)) 0) t)
+        (t (host-del! p (fx+ i 1)))))
+
+;; ---------------------------------------------------------------------------
+;; CUDA driver
+;; ---------------------------------------------------------------------------
+
+;; Maps the state and opens the trace on the first call.
+(def cu-init ((flags int)) -> int !ffi
+  (map-at! (st) 69632)
+  (ffi-write-i32 (st) 16 (c-open (c-getenv "RS_TRACE") 577 420))
+  (let ((f (c-getenv "RS_FAIL"))) (if (= f 0) nil (ffi-write-u64 (st) 8 (c-atoi f))))
+  (drv "cuInit" (nums (list flags))))
+(export-c "cuInit" cu-init ((flags u32)) -> i32)
+
+(def cu-device ((out int) (i int)) -> int !ffi (drv "cuDeviceGet" (nums (list i)) (ffi-write-i32 out 0 (+ i 100))))
+(export-c "cuDeviceGet" cu-device ((out c-ptr) (i i32)) -> i32)
+
+;; Compute capability 9.0 for device 0 to 7 and 8.0 for the others (attributes 75 and 76).
+(def cu-attr ((out int) (a int) (d int)) -> int !ffi
+  (drv "cuDeviceGetAttribute" (nums (list a d)) (ffi-write-i32 out 0 (if (= a 75) (if (< d 108) 9 8) 0))))
+(export-c "cuDeviceGetAttribute" cu-attr ((out c-ptr) (a i32) (d i32)) -> i32)
+
+(def cu-retain ((out int) (d int)) -> int !ffi (drv "cuDevicePrimaryCtxRetain" (nums (list d)) (ffi-write-u64 out 0 (+ 65536 d))))
+(export-c "cuDevicePrimaryCtxRetain" cu-retain ((out c-ptr) (d i32)) -> i32)
+
+(def cu-current ((c int)) -> int !ffi (drv "cuCtxSetCurrent" (nums (list c)) (ffi-write-u64 (st) 32 c)))
+(export-c "cuCtxSetCurrent" cu-current ((c c-ptr)) -> i32)
+
+;; Entry points that take only integers or handles and have no result.
+(defmacro plain! (sym name &rest tys)
+  (let* ((ps (list 'a 'b 'c 'd)) (go (lambda (self f xs ys) (if (null ys) nil (cons (f (car xs) (car ys)) (self self f (cdr xs) (cdr ys))))))
+         (vs (go go (lambda (x y) x) ps tys)) (ds (go go (lambda (x y) (list x 'int)) ps tys)) (cs (go go (lambda (x y) (list x y)) ps tys)))
+    `(progn (def ,name ,ds -> int !ffi (drv ,sym (nums (list ,@vs))))
+            (export-c ,sym ,name ,cs -> i32))))
+(plain! "cuDevicePrimaryCtxRelease_v2" cu-release i32)
+(plain! "cuCtxSynchronize" cu-sync-ctx)
+(plain! "cuStreamDestroy_v2" cu-stream-destroy c-ptr)
+(plain! "cuStreamSynchronize" cu-sync c-ptr)
+(plain! "cuEventDestroy_v2" cu-event-destroy c-ptr)
+(plain! "cuEventRecord" cu-record c-ptr c-ptr)
+(plain! "cuStreamWaitEvent" cu-wait c-ptr c-ptr u32)
+(plain! "cuModuleUnload" cu-unload c-ptr)
+(plain! "cuStreamBeginCapture_v2" cu-capture c-ptr i32)
+(plain! "cuGraphDestroy" cu-graph-destroy c-ptr)
+(plain! "cuGraphExecDestroy" cu-exec-destroy c-ptr)
+(plain! "cuGraphLaunch" cu-replay c-ptr c-ptr)
+(plain! "cublasLtDestroy" lt-destroy c-ptr)
+(plain! "cublasLtMatmulDescDestroy" lt-op-destroy c-ptr)
+(plain! "cublasLtMatrixLayoutDestroy" lt-layout-destroy c-ptr)
+(plain! "cublasLtMatmulPreferenceDestroy" lt-pref-destroy c-ptr)
+(plain! "ncclCommDestroy" nccl-destroy c-ptr)
+(plain! "ncclCommAbort" nccl-abort c-ptr)
+(plain! "ncclGroupStart" nccl-start)
+(plain! "ncclGroupEnd" nccl-end)
+
+;; Entry points that store a new handle through their first argument.
+(defmacro maker! (sym name kind &rest tys)
+  (let* ((ps (list 'a 'b 'c 'd)) (go (lambda (self f xs ys) (if (null ys) nil (cons (f (car xs) (car ys)) (self self f (cdr xs) (cdr ys))))))
+         (vs (go go (lambda (x y) x) ps tys)) (ds (go go (lambda (x y) (list x 'int)) ps tys)) (cs (go go (lambda (x y) (list x y)) ps tys)))
+    `(progn (def ,name ((out int) ,@ds) -> int !ffi
+              (drv ,sym (nums (list ,@vs)) (ffi-write-u64 out 0 (handle! ,kind 0))))
+            (export-c ,sym ,name ((out c-ptr) ,@cs) -> i32))))
+(maker! "cuStreamCreate" cu-stream 1 u32)
+(maker! "cuEventCreate" cu-event 2 u32)
+(maker! "cublasLtCreate" lt-create 3)
+(maker! "cublasLtMatmulDescCreate" lt-op 4 i32 i32)
+(maker! "cublasLtMatrixLayoutCreate" lt-layout 5 i32 u64 u64 i64)
+(maker! "cublasLtMatmulPreferenceCreate" lt-pref 6)
+(maker! "cuGraphInstantiateWithFlags" cu-instantiate 7 c-ptr u64)
+
+(def cu-end-capture ((s int) (out int)) -> int !ffi (drv "cuStreamEndCapture" (nums (list s)) (ffi-write-u64 out 0 (handle! 8 0))))
+(export-c "cuStreamEndCapture" cu-end-capture ((s c-ptr) (out c-ptr)) -> i32)
+
+;; Device memory at 512 MiB plus 32 MiB per device of the current context; one block of up to 32 MiB for each.
+(def cu-alloc ((out int) (n int)) -> int !ffi
+  (cond ((call! "cuMemAlloc_v2" (nums (list n))) 999)
+        ((> n 33554432) 2)
+        (t (ffi-write-u64 out 0 (map-at! (+ 536870912 (* 33554432 (- (ffi-read-u64 (st) 32) 65636))) n)) 0)))
+(export-c "cuMemAlloc_v2" cu-alloc ((out c-ptr) (n u64)) -> i32)
+(plain! "cuMemFree_v2" cu-free u64)
+
+(def cu-alloc-host ((out int) (n int) (flags int)) -> int !ffi
+  (drv "cuMemHostAlloc" (nums (list n flags))
+    (let ((p (c-malloc n 1))) (host-add! p n 0) (ffi-write-u64 out 0 p))))
+(export-c "cuMemHostAlloc" cu-alloc-host ((out c-ptr) (n u64) (flags u32)) -> i32)
+(def cu-free-host ((p int)) -> int !ffi (drv "cuMemFreeHost" (host-name p 0) (host-del! p 0) (c-free p)))
+(export-c "cuMemFreeHost" cu-free-host ((p c-ptr)) -> i32)
+
+(def cu-memset ((p int) (v int) (n int) (s int)) -> int !ffi (drv "cuMemsetD32Async" (nums (list p v n s))))
+(export-c "cuMemsetD32Async" cu-memset ((p u64) (v u32) (n u64) (s c-ptr)) -> i32)
+
+;; Copies log a checksum of the source.
+(def cu-upload ((d int) (h int) (n int)) -> int !ffi
+  (drv "cuMemcpyHtoD_v2" (nums (list d n (sum-bytes h 0 (small n) 1))) (c-memcpy d h n)))
+(export-c "cuMemcpyHtoD_v2" cu-upload ((d c-ptr) (h c-ptr) (n u64)) -> i32)
+(def cu-download ((h int) (d int) (n int)) -> int !ffi (drv "cuMemcpyDtoH_v2" (nums (list d n)) (c-memcpy h d n)))
+(export-c "cuMemcpyDtoH_v2" cu-download ((h c-ptr) (d c-ptr) (n u64)) -> i32)
+(def cu-h2d ((d int) (h int) (n int) (s int)) -> int !ffi
+  (drv "cuMemcpyHtoDAsync_v2" (cat (nums (list d n s (sum-bytes h 0 (small n) 1))) " " (host-name h 0)) (c-memcpy d h n)))
+(export-c "cuMemcpyHtoDAsync_v2" cu-h2d ((d c-ptr) (h c-ptr) (n u64) (s c-ptr)) -> i32)
+(def cu-d2h ((h int) (d int) (n int) (s int)) -> int !ffi
+  (drv "cuMemcpyDtoHAsync_v2" (cat (nums (list d n s)) " " (host-name h 0)) (c-memcpy h d n)))
+(export-c "cuMemcpyDtoHAsync_v2" cu-d2h ((h c-ptr) (d c-ptr) (n u64) (s c-ptr)) -> i32)
+
+;; Bit set of the kernels from index i on that the PTX text at p defines.
+(def- ptx-kernels ((p int) (ks (list (pair str str))) (i i64)) -> i64 !ffi
+  (if (null ks) 0
+    (fx+ (if (= (c-strstr p (cat ".entry " (car (car ks)) "(")) 0) 0 (fxshl 1 i)) (ptx-kernels p (cdr ks) (fx+ i 1)))))
+(def cu-module ((out int) (ptx int) (n int) (o int) (v int)) -> int !ffi
+  (let ((ks (ptx-kernels ptx (kernels) 0)) (sm80 (if (= (c-strstr ptx ".target sm_80\n") 0) 0 1)))
+    (drv "cuModuleLoadDataEx" (nums (list n o v ks sm80)) (ffi-write-u64 out 0 (handle! 9 ks)))))
+(export-c "cuModuleLoadDataEx" cu-module ((out c-ptr) (ptx c-ptr) (n u32) (o c-ptr) (v c-ptr)) -> i32)
+
+;; Index of the kernel named by the C string p.
+(def- kernel-index ((p int) (ks (list (pair str str))) (i i64)) -> i64 !ffi
+  (cond ((null ks) -1) ((= (c-strcmp p (car (car ks))) 0) i) (t (kernel-index p (cdr ks) (fx+ i 1)))))
+(def cu-function ((out int) (m int) (name int)) -> int !ffi
+  (let ((k (kernel-index name (kernels) 0)) (ks (handle-data 9 m)))
+    (cond ((call! "cuModuleGetFunction" (nums (list m k))) 999)
+          ((or (fx< k 0) (fx< ks 0) (fx= (fxand ks (fxshl 1 k)) 0)) 500)
+          (t (ffi-write-u64 out 0 (handle! 10 k)) 0))))
+(export-c "cuModuleGetFunction" cu-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)
+
+;; Kernel parameters i.. at their widths.
+(def- params ((args int) (ws str) (i i64)) -> (list int) !ffi
+  (if (fx= i (len ws)) nil
+    (let ((p (ffi-read-u64 args (fx* i 8))))
+      (cons (if (fx= (byte ws i) 56) (ffi-read-u64 p 0) (ffi-read-u32 p 0)) (params args ws (fx+ i 1))))))
+(def cu-launch ((f int) (gx int) (gy int) (gz int) (bx int) (by int) (bz int) (sm int) (s int) (args int) (extra int)) -> int !ffi
+  (let ((i (handle-data 10 f)))
+    (if (or (fx< i 0) (fx< (handle-data 1 s) 0)) (progn (call! "cuLaunchKernel" (cat "refused " (nums (list f s)))) 400)
+      (let ((k (nth i (kernels))))
+        (drv "cuLaunchKernel" (cat (car k) " " (nums (list f gx gy gz bx by bz sm s extra)) " : " (nums (params args (cdr k) 0))))))))
+(export-c "cuLaunchKernel" cu-launch
+  ((f c-ptr) (gx u32) (gy u32) (gz u32) (bx u32) (by u32) (bz u32) (sm u32) (s c-ptr) (args c-ptr) (extra c-ptr)) -> i32)
+
+;; ---------------------------------------------------------------------------
+;; cuBLASLt and NCCL
+;; ---------------------------------------------------------------------------
+
+(def lt-op-set ((o int) (a int) (p int) (n int)) -> int !ffi (drv "cublasLtMatmulDescSetAttribute" (nums (list o a (ffi-read-i32 p 0) n))))
+(export-c "cublasLtMatmulDescSetAttribute" lt-op-set ((o c-ptr) (a i32) (p c-ptr) (n u64)) -> i32)
+(def lt-pref-set ((o int) (a int) (p int) (n int)) -> int !ffi
+  (drv "cublasLtMatmulPreferenceSetAttribute" (nums (list o a (ffi-read-u64 p 0) n))))
+(export-c "cublasLtMatmulPreferenceSetAttribute" lt-pref-set ((o c-ptr) (a i32) (p c-ptr) (n u64)) -> i32)
+
+;; Two candidates: the first has a bad state, the second is valid and holds a new handle and 4096 bytes of workspace.
+(def lt-heuristic ((lt int) (o int) (a int) (b int) (c int) (d int) (pref int) (want int) (out int) (count int)) -> int !ffi
+  (drv "cublasLtMatmulAlgoGetHeuristic" (nums (list lt o a b c d pref want))
+    (ffi-memset out 0 192)
+    (ffi-write-i32 out 72 1)
+    (ffi-write-u64 out 96 (handle! 11 0))
+    (ffi-write-u64 out 160 4096)
+    (ffi-write-i32 count 0 2)))
+(export-c "cublasLtMatmulAlgoGetHeuristic" lt-heuristic
+  ((lt c-ptr) (o c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (pref c-ptr) (want i32) (out c-ptr) (count c-ptr)) -> i32)
+
+(def lt-matmul ((lt int) (o int) (alpha int) (a int) (la int) (b int) (lb int) (beta int) (c int) (lc int) (d int) (ld int) (algo int)
+                (ws int) (n int) (s int)) -> int !ffi
+  (drv "cublasLtMatmul" (nums (list lt o (ffi-read-u32 alpha 0) a la b lb (ffi-read-u32 beta 0) c lc d ld (ffi-read-u64 algo 0) ws n s))))
+(export-c "cublasLtMatmul" lt-matmul
+  ((lt c-ptr) (o c-ptr) (alpha c-ptr) (a c-ptr) (la c-ptr) (b c-ptr) (lb c-ptr) (beta c-ptr) (c c-ptr) (lc c-ptr) (d c-ptr) (ld c-ptr)
+   (algo c-ptr) (ws c-ptr) (n u64) (s c-ptr)) -> i32)
+
+;; Device numbers, then one communicator for each.
+(def- i32s ((p int) (i i64) (n i64)) -> (list int) !ffi (if (fx= i n) nil (cons (ffi-read-i32 p (fx* i 4)) (i32s p (fx+ i 1) n))))
+(def- comms! ((out int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (progn (ffi-write-u64 out (fx* i 8) (handle! 12 0)) (comms! out (fx+ i 1) n))))
+(def nccl-init ((out int) (n i64) (devs int)) -> int !ffi (drv "ncclCommInitAll" (nums (i32s devs 0 n)) (comms! out 0 n)))
+(export-c "ncclCommInitAll" nccl-init ((out c-ptr) (n i32) (devs c-ptr)) -> i32)
+(def nccl-reduce ((a int) (b int) (n int) (ty int) (op int) (comm int) (s int)) -> int !ffi (drv "ncclAllReduce" (nums (list a b n ty op comm s))))
+(export-c "ncclAllReduce" nccl-reduce ((a c-ptr) (b c-ptr) (n u64) (ty i32) (op i32) (comm c-ptr) (s c-ptr)) -> i32)

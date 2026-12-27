@@ -23,6 +23,11 @@
 
 typedef struct { size_t at[RT_DW_COLUMNS], bytes; } DwLayout;
 typedef struct { uint8_t *data; size_t sparse_ids, uhm_ids; } DwHost;
+typedef struct {
+    DwLayout input, output, stage;
+    size_t dense, sparse_rows, uhm_rows, uhm_cells, labels;
+    unsigned offset_width;
+} DwPlan;
 typedef struct { uint64_t options, indices, host_ring, slab_ring, stage; } DwAllocSizes;
 typedef struct { uint64_t copy[3][RT_DW_COLUMNS], a[22]; uint32_t blk[4]; } DwCudaSubmitPlan;
 enum { OUT_FREE, OUT_FILL, OUT_READY, OUT_LEASED, OUT_FAULTED };
@@ -80,19 +85,20 @@ struct rt_dw_stream {
     rt_dw_stream_config_t cfg;
     DwHost host[RT_DW_HOST_SLOTS];
     DwOutput output[RT_DW_SLAB_SLOTS];
-    DwLayout input_layout, output_layout, stage_layout;
-    size_t dense, sparse_rows, uhm_rows, uhm_cells, labels;
-    unsigned offset_width;
+    DwPlan plan;
     uint8_t *scratch, *indices, *options;
     void *host_ring, *cpu_slabs;
     int cancel[2];
     pthread_mutex_t mutex;
     pthread_cond_t change;
     pthread_t producer, uploader;
+    /* Queue block of the leaves, up to the end; under mutex. */
     uint64_t produced, host_done, published, acquired;
     int32_t input_status, final_status;
     bool started, have_producer, have_uploader, stopping, input_ended, finished, cuda_faulted;
 };
+enum { DW_QUEUE = offsetof(rt_dw_stream_t, produced) };
+static void *dw_queue(rt_dw_stream_t *st) { return (uint8_t *)st + DW_QUEUE; }
 
 /* Freestanding zero-UND Alien leaves (ext/ml/kernels/rt_dw_stream_leaves.aln). */
 extern uint32_t dw_fs_dense_bits(uint32_t xb, uint32_t mb, uint32_t ib);
@@ -144,34 +150,20 @@ _Static_assert(sizeof(RtDlPtrArg) == 24 && offsetof(RtDlPtrArg, numel) == 8 && o
                offsetof(rt_dw_gpu_slab_t, sequence) == 16 && offsetof(rt_dw_gpu_slab_t, d_dense_bf16) == 24 &&
                offsetof(rt_dw_gpu_slab_t, d_weights) == 64 && offsetof(rt_dw_gpu_slab_t, offsets) == 72 &&
                offsetof(rt_dw_gpu_slab_t, args) == 120 && offsetof(rt_dw_gpu_slab_t, backend) == 264, "slab layout");
-_Static_assert(offsetof(rt_dw_stream_t, output_layout) - offsetof(rt_dw_stream_t, input_layout) == 64 &&
-               offsetof(rt_dw_stream_t, stage_layout) - offsetof(rt_dw_stream_t, input_layout) == 128 &&
-               offsetof(rt_dw_stream_t, dense) - offsetof(rt_dw_stream_t, input_layout) == 192 &&
-               offsetof(rt_dw_stream_t, sparse_rows) - offsetof(rt_dw_stream_t, input_layout) == 200 &&
-               offsetof(rt_dw_stream_t, uhm_rows) - offsetof(rt_dw_stream_t, input_layout) == 208 &&
-               offsetof(rt_dw_stream_t, uhm_cells) - offsetof(rt_dw_stream_t, input_layout) == 216 &&
-               offsetof(rt_dw_stream_t, labels) - offsetof(rt_dw_stream_t, input_layout) == 224 &&
-               offsetof(rt_dw_stream_t, offset_width) - offsetof(rt_dw_stream_t, input_layout) == 232 &&
-               offsetof(rt_dw_stream_t, scratch) - offsetof(rt_dw_stream_t, input_layout) >= 240 &&
-               offsetof(rt_dw_stream_t, host_done) - offsetof(rt_dw_stream_t, produced) == 8 &&
-               offsetof(rt_dw_stream_t, published) - offsetof(rt_dw_stream_t, produced) == 16 &&
-               offsetof(rt_dw_stream_t, acquired) - offsetof(rt_dw_stream_t, produced) == 24 &&
-               offsetof(rt_dw_stream_t, input_status) - offsetof(rt_dw_stream_t, produced) == 32 &&
-               offsetof(rt_dw_stream_t, final_status) - offsetof(rt_dw_stream_t, produced) == 36 &&
-               offsetof(rt_dw_stream_t, started) - offsetof(rt_dw_stream_t, produced) == 40 &&
-               offsetof(rt_dw_stream_t, stopping) - offsetof(rt_dw_stream_t, produced) == 43 &&
-               offsetof(rt_dw_stream_t, input_ended) - offsetof(rt_dw_stream_t, produced) == 44 &&
-               offsetof(rt_dw_stream_t, finished) - offsetof(rt_dw_stream_t, produced) == 45 &&
-               offsetof(rt_dw_stream_t, cuda_faulted) - offsetof(rt_dw_stream_t, produced) == 46, "plan/queue layout");
+_Static_assert(sizeof(DwPlan) == 240 && offsetof(DwPlan, output) == 64 && offsetof(DwPlan, stage) == 128 &&
+               offsetof(DwPlan, dense) == 192 && offsetof(DwPlan, sparse_rows) == 200 && offsetof(DwPlan, uhm_rows) == 208 &&
+               offsetof(DwPlan, uhm_cells) == 216 && offsetof(DwPlan, labels) == 224 && offsetof(DwPlan, offset_width) == 232 &&
+               offsetof(rt_dw_stream_t, host_done) == DW_QUEUE + 8 && offsetof(rt_dw_stream_t, published) == DW_QUEUE + 16 &&
+               offsetof(rt_dw_stream_t, acquired) == DW_QUEUE + 24 && offsetof(rt_dw_stream_t, input_status) == DW_QUEUE + 32 &&
+               offsetof(rt_dw_stream_t, final_status) == DW_QUEUE + 36 && offsetof(rt_dw_stream_t, started) == DW_QUEUE + 40 &&
+               offsetof(rt_dw_stream_t, stopping) == DW_QUEUE + 43 && offsetof(rt_dw_stream_t, input_ended) == DW_QUEUE + 44 &&
+               offsetof(rt_dw_stream_t, finished) == DW_QUEUE + 45 && offsetof(rt_dw_stream_t, cuda_faulted) == DW_QUEUE + 46,
+               "plan/queue layout");
 _Static_assert(RT_DW_OK == 0 && RT_DW_AGAIN == 1 && RT_DW_EOF == 2 && RT_DW_INVALID == -1 && RT_DW_IO == -2 &&
                RT_DW_FORMAT == -3 && RT_DW_LIMIT == -4 && RT_DW_CUDA_ERROR == -6 && RT_DW_STOPPED == -9 &&
                OUT_FREE == 0 && OUT_FILL == 1 && OUT_LEASED == 3 && OUT_FAULTED == 4 && RT_DW_HEADER_BYTES == 120 &&
                RT_DW_COLUMNS == 7 && RT_DW_ARGS == 6 && RT_DW_HOST_SLOTS == 3 && RT_DW_SLAB_SLOTS == 2 &&
                RT_FFI_F32 == 0 && RT_FFI_I32 == 2 && RT_FFI_I64 == 4 && RT_FFI_BF16 == 8, "ALDW constants");
-
-static void *dw_plan_ptr(rt_dw_stream_t *st) { return (uint8_t *)st + offsetof(rt_dw_stream_t, input_layout); }
-static const void *dw_plan_cptr(const rt_dw_stream_t *st) { return (const uint8_t *)st + offsetof(rt_dw_stream_t, input_layout); }
-static void *dw_queue_ptr(rt_dw_stream_t *st) { return (uint8_t *)st + offsetof(rt_dw_stream_t, produced); }
 
 #include "rt_dw_stream_wire.h"
 
@@ -217,7 +209,7 @@ static void *dw_produce(void *arg) {
     pthread_mutex_lock(&st->mutex);
     for (;;) {
         uint32_t slot = 0;
-        int step = dw_fs_produce_step(dw_queue_ptr(st), &slot);
+        int step = dw_fs_produce_step(dw_queue(st), &slot);
         if (step == 2) { pthread_cond_wait(&st->change, &st->mutex); continue; }
         if (step != 0) { rc = step < 0 ? step : RT_DW_STOPPED; break; }
         DwHost *h = &st->host[slot];
@@ -232,14 +224,14 @@ static void *dw_produce(void *arg) {
             if (rc == RT_DW_OK) continue;
             break;
         }
-        rc = rc == RT_DW_OK ? dw_fs_decode(dw_plan_cptr(st), &st->cfg, st->indices, h, frame, len)
+        rc = rc == RT_DW_OK ? dw_fs_decode(&st->plan, &st->cfg, st->indices, h, frame, len)
                             : dw_fs_norm_cb_rc(rc, 0);
         pthread_mutex_lock(&st->mutex);
-        if (dw_fs_produce_finish(dw_queue_ptr(st), rc, 1)) { dw_notify(st); pthread_mutex_unlock(&st->mutex); return NULL; }
+        if (dw_fs_produce_finish(dw_queue(st), rc, 1)) { dw_notify(st); pthread_mutex_unlock(&st->mutex); return NULL; }
         nonempty = true;
         dw_notify(st);
     }
-    (void)dw_fs_produce_finish(dw_queue_ptr(st), rc, 0);
+    (void)dw_fs_produce_finish(dw_queue(st), rc, 0);
     dw_notify(st);
     pthread_mutex_unlock(&st->mutex);
     return NULL;
@@ -254,16 +246,16 @@ static void *dw_upload(void *arg) {
     pthread_mutex_lock(&st->mutex);
     while (rc == RT_DW_OK) {
         uint64_t meta[3];
-        int step = dw_fs_upload_step(dw_queue_ptr(st), st->output, sizeof(DwOutput), meta);
+        int step = dw_fs_upload_step(dw_queue(st), st->output, sizeof(DwOutput), meta);
         if (step == 2) { pthread_cond_wait(&st->change, &st->mutex); continue; }
         if (step == 3) { rc = st->input_status; break; }
         if (step != 0) break;
         DwHost *h = &st->host[meta[0]];
         DwOutput *o = &st->output[meta[1]];
         pthread_mutex_unlock(&st->mutex);
-        (void)dw_fs_bind_view(dw_plan_cptr(st), st->cfg.sparse_offset_dtype, h, &o->view, meta[2]);
+        (void)dw_fs_bind_view(&st->plan, st->cfg.sparse_offset_dtype, h, &o->view, meta[2]);
         if (gpu) rc = dw_cuda_submit(st, h, o);
-        else (void)dw_fs_cpu_transform(dw_plan_cptr(st), &st->cfg, st->options, h, &o->view);
+        else (void)dw_fs_cpu_transform(&st->plan, &st->cfg, st->options, h, &o->view);
         pthread_mutex_lock(&st->mutex);
         if (rc != RT_DW_OK) break;
         o->state = OUT_READY;
@@ -282,7 +274,7 @@ static void *dw_upload(void *arg) {
         CUcontext ctx;
         if (st->cu.cuCtxPopCurrent(&ctx)) rc = RT_DW_CUDA_ERROR;
     }
-    (void)dw_fs_upload_done(dw_queue_ptr(st), rc);
+    (void)dw_fs_upload_done(dw_queue(st), rc);
     dw_stop(st);
     pthread_mutex_unlock(&st->mutex);
     return NULL;
@@ -328,8 +320,8 @@ int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw
     st->cfg = *config;
     st->source = source;
     DwAllocSizes sz;
-    int rc = dw_fs_plan(dw_plan_ptr(st), config);
-    if (rc == RT_DW_OK) (void)dw_fs_alloc_sizes(dw_plan_cptr(st), config, &sz);
+    int rc = dw_fs_plan(&st->plan, config);
+    if (rc == RT_DW_OK) (void)dw_fs_alloc_sizes(&st->plan, config, &sz);
     if (rc == RT_DW_OK && dw_cancel_pipe(st->cancel)) rc = RT_DW_IO;
     if (rc == RT_DW_OK) rc = dw_setup_host(st, &sz);
     if (rc == RT_DW_OK && config->backend != RT_DW_CPU) {
@@ -346,7 +338,7 @@ int rt_dw_stream_create(rt_dw_stream_t **out, rt_dw_source_t source, const rt_dw
         if (!st->host_ring || !st->cpu_slabs) rc = RT_DW_NOMEM;
     }
     if (rc != RT_DW_OK) { dw_free(st); return rc; }
-    (void)dw_fs_init_slots(dw_plan_cptr(st), st->host_ring, st->cu.slabs ? st->cu.slabs : (uintptr_t)st->cpu_slabs,
+    (void)dw_fs_init_slots(&st->plan, st->host_ring, st->cu.slabs ? st->cu.slabs : (uintptr_t)st->cpu_slabs,
                            st->cfg.backend, st->host, st->output, sizeof(DwOutput));
     *out = st;
     return RT_DW_OK;
@@ -377,11 +369,11 @@ int rt_dw_stream_acquire_gpu_batch(rt_dw_stream_t *st, uint64_t stream, rt_dw_gp
     int lock = pthread_mutex_trylock(&st->mutex);
     if (lock) return lock == EBUSY ? RT_DW_AGAIN : RT_DW_IO;
     uint32_t slot = 0;
-    int rc = dw_fs_acquire_step(dw_queue_ptr(st), &slot);
+    int rc = dw_fs_acquire_step(dw_queue(st), &slot);
     if (rc == RT_DW_OK) {
         if (st->cu.lib && st->cu.cuStreamWaitEvent((CUstream)(uintptr_t)stream, st->output[slot].ready, 0))
             rc = RT_DW_CUDA_ERROR;
-        else (void)dw_fs_acquire_commit(dw_queue_ptr(st), st->output, sizeof(DwOutput), slot, stream, out);
+        else (void)dw_fs_acquire_commit(dw_queue(st), st->output, sizeof(DwOutput), slot, stream, out);
     }
     pthread_mutex_unlock(&st->mutex);
     return rc;
@@ -394,7 +386,7 @@ int rt_dw_stream_release_gpu_batch(rt_dw_stream_t *st, const rt_dw_gpu_slab_t *s
     int rc = RT_DW_INVALID;
     if (dw_fs_release_match(st->output, sizeof(DwOutput), slab, &slot)) {
         int faulted = (st->cu.lib && st->cu.cuEventRecord(st->output[slot].consumed, st->output[slot].compute)) ? 1 : 0;
-        rc = dw_fs_release_commit(dw_queue_ptr(st), st->output, sizeof(DwOutput), slot, faulted);
+        rc = dw_fs_release_commit(dw_queue(st), st->output, sizeof(DwOutput), slot, faulted);
         if (faulted) dw_stop(st);
         else dw_notify(st);
     }

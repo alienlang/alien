@@ -765,6 +765,101 @@
           (fill-ids! buf ids (fx+ ids size) (fill-rows! buf stride labels weights 0 batch seed)))))))
 (export-c "rs_as_synthetic" rs-synthetic ((buf c-ptr) (n i64) (p c-ptr) (plen i64)) -> i64)
 
-;; Model initialization shares the batch generator's integer stream.
-(def rs-random ((x int)) -> i64 (random32 (low-word x)))
-(export-c "rs_as_random" rs-random ((x u64)) -> i64)
+;; ---------------------------------------------------------------------------
+;; Checkpoint state: 16 tensors packed without gaps, in file order
+;; ---------------------------------------------------------------------------
+
+;; Fills one 88-byte tensor record (RsCkMetaRec in ext/ml/rt_recsys_e2e_checkpoint.h) and its u64 arena offset. The two
+;; dtype names start at dt: BF16, then F32.
+(def- tensor! ((metas int) (at int) (k i64) (name i64) (n i64) (dt i64) (bf16 bool) (rank i64) (a i64) (b i64) (c i64) (count i64)
+               (arena int)) -> i64 !ffi
+  (let ((m (ffi-ptr-add metas (fx* k 88))))
+    (ffi-write-u64 m 0 name)
+    (ffi-write-u64 m 8 n)
+    (ffi-write-u64 m 16 (if bf16 dt (fx+ dt 4)))
+    (ffi-write-u64 m 24 (if bf16 4 3))
+    (ffi-write-u64 m 32 rank)
+    (ffi-write-u64 m 40 a)
+    (ffi-write-u64 m 48 b)
+    (ffi-write-u64 m 56 c)
+    (ffi-write-u64 m 64 0)
+    (ffi-write-u64 m 72 (fx* count (if bf16 2 4)))
+    (ffi-write-u64 m 80 1)
+    (ffi-write-u64 at (fxshl k 3) arena)
+    k))
+
+;; Weight, moment, variance and maximum variance of dense layer l, named by the 4 lengths from name on.
+(def- layer-tensors! ((metas int) (at int) (plan int) (l i64) (name i64) (stem i64) (dt i64)) -> i64 !ffi
+  (let* ((p (ffi-ptr-add plan (fx* l 104))) (k (fx+ 4 (fxshl l 2))) (rows (ffi-read-u32 p 0)) (cols (ffi-read-u32 p 4))
+         (words (ffi-read-u32 p 20)) (n0 (fx+ stem 6)) (n1 (fx+ stem 1)) (m (fx+ name n0)) (v (fx+ m n1)))
+    (tensor! metas at k name n0 dt nil 2 rows cols 0 words (ffi-read-u64 p 24))
+    (tensor! metas at (fx+ k 1) m n1 dt nil 2 rows cols 0 words (ffi-read-u64 p 32))
+    (tensor! metas at (fx+ k 2) v n1 dt nil 2 rows cols 0 words (ffi-read-u64 p 40))
+    (tensor! metas at (fx+ k 3) (fx+ v n1) (fx+ stem 4) dt nil 2 rows cols 0 words (ffi-read-u64 p 48))
+    (fx+ (fx+ v n1) (fx+ stem 4))))
+
+;; Describes the checkpoint tensors of a planned model. strs holds the n-byte embedding name; the other names and the dtype
+;; names follow it. Returns the length of strs, or -1 when cap is too small.
+(def rs-tensors ((cfg int) (plan int) (strs int) (cap i64) (n i64) (metas int) (at int)) -> i64 !ffi
+  (let* ((a (text! strs cap (if (fx< n 1) -1 n) "BF16F32embedding.trainingembedding.adagradadam.beta_powers"))
+         (b (text! strs cap a "first.weightfirst.mfirst.vfirst.vmaxsecond.weightsecond.msecond.vsecond.vmax"))
+         (end (text! strs cap b "heads.weightheads.mheads.vheads.vmax"))
+         (tables (ffi-read-u32 cfg 12)) (rows (ffi-read-u32 cfg 16)) (dim (ffi-read-u32 cfg 20)))
+    (if (fx< end 0) -1
+      (progn
+        (tensor! metas at 0 0 n n t 3 tables rows dim (ffi-read-u32 plan 328) (ffi-read-u64 plan 400))
+        (tensor! metas at 1 (fx+ n 7) 18 n nil 3 tables rows dim (ffi-read-u32 plan 328) (ffi-read-u64 plan 408))
+        (tensor! metas at 2 (fx+ n 25) 17 n nil 2 tables rows 0 (ffi-read-u32 plan 324) (ffi-read-u64 plan 416))
+        (tensor! metas at 3 (fx+ n 42) 16 n nil 1 2 0 0 2 (ffi-read-u64 plan 432))
+        (layer-tensors! metas at plan 2
+          (layer-tensors! metas at plan 1 (layer-tensors! metas at plan 0 (fx+ n 58) 6 n) 7 n) 6 n)
+        end))))
+(export-c "rs_as_tensors" rs-tensors
+  ((cfg c-ptr) (plan c-ptr) (strs c-ptr) (cap i64) (n i64) (metas c-ptr) (at c-ptr)) -> i64)
+
+;; Uniform draw in [-0.5, 0.5) from the integer stream; exact in binary32.
+(def- centered ((x i64)) -> f64 (f64- (f64* (f64 (fxshr (random32 x) 8)) 5.9604644775390625e-8) 0.5))
+
+;; Fills embeddings i..n: binary32 values from full on and their nearest BF16 values at the start of buf.
+(def- fill-embeddings! ((buf int) (full i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) (fx+ seed n)
+    (let ((b (f64->f32-bits (f64* (f32-bits->f64 1036831949) (centered (fx+ seed i))))))
+      (ffi-write-i32 buf (fx+ full (fxshl i 2)) b)
+      (ffi-write-u16 buf (fxshl i 1) (fxshr (fx+ (fx+ b 32767) (fxand (fxshr b 16) 1)) 16))
+      (fill-embeddings! buf full (fx+ i 1) n seed))))
+
+;; Fills words j..cols of one weight row with scaled draws, rounding each product once.
+(def- fill-row! ((buf int) (off i64) (j i64) (cols i64) (scale f64) (seed i64)) -> i64 !ffi
+  (if (fx>= j cols) 0
+    (progn (ffi-write-f32 buf (fx+ off (fxshl j 2)) (f64* scale (centered (fx+ seed j))))
+           (fill-row! buf off (fx+ j 1) cols scale seed))))
+
+;; Fills the used rows of one padded weight matrix; stride is its padded row in bytes. Returns the next seed.
+(def- fill-weights! ((buf int) (off i64) (i i64) (rows i64) (cols i64) (stride i64) (scale f64) (seed i64)) -> i64 !ffi
+  (if (fx>= i rows) seed
+    (progn (fill-row! buf (fx+ off (fx* i stride)) 0 cols scale seed)
+           (fill-weights! buf off (fx+ i 1) rows cols stride scale (fx+ seed cols)))))
+
+;; Rounds to binary32.
+(def- f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Fills the weights of layers l..2 and skips their three optimizer tensors.
+(def- fill-layers! ((cfg int) (plan int) (buf int) (off i64) (l i64) (seed i64)) -> i64 !ffi
+  (if (fx= l 3) 1
+    (let* ((p (ffi-ptr-add plan (fx* l 104))) (cols (ffi-read-u32 p 8))
+           (rows (if (fx= l 0) (ffi-read-u32 plan 312) (ffi-read-u32 cfg (fxshl l 2))))
+           (scale (f32 (f64sqrt (f32 (f64/ 24.0 (f32 (f64+ (f32 (f64 rows)) (f32 (f64 cols)))))))))
+           (next (fill-weights! buf off 0 rows cols (fxshl (ffi-read-u32 p 4) 2) scale seed)))
+      (fill-layers! cfg plan buf (fx+ off (fxshl (ffi-read-u32 p 20) 4)) (fx+ l 1) next))))
+
+;; Fills the zeroed n-byte state with the seeded start: embeddings, both beta powers at 1 (the first step uses beta^1, because
+;; the update advances them before Adam) and the dense weights. Returns 0 when n is not the size of the planned state.
+(def rs-init ((cfg int) (plan int) (buf int) (n i64)) -> i64 !ffi
+  (let* ((embs (ffi-read-u32 plan 328)) (pow (fx+ (fx* embs 6) (fxshl (ffi-read-u32 plan 324) 2)))
+         (words (fx+ (ffi-read-u32 plan 20) (fx+ (ffi-read-u32 plan 124) (ffi-read-u32 plan 228)))))
+    (if (not (fx= n (fx+ (fx+ pow 8) (fxshl words 4)))) 0
+      (let ((seed (fill-embeddings! buf (fxshl embs 1) 0 embs (ffi-read-u32 cfg 28))))
+        (ffi-write-f32 buf pow 1.0)
+        (ffi-write-f32 buf (fx+ pow 4) 1.0)
+        (fill-layers! cfg plan buf (fx+ pow 8) 0 seed)))))
+(export-c "rs_as_init" rs-init ((cfg c-ptr) (plan c-ptr) (buf c-ptr) (n i64)) -> i64)

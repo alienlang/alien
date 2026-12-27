@@ -190,12 +190,12 @@ static bool rs_gemm_prepare(RsApi *a, RsLt lt, RsPref pref, RsGemm *g, uint32_t 
 
 static void *rs_ptr(CUdeviceptr x) { return (void *)(uintptr_t)x; }
 
-static bool rs_gemm_run(RsApi *a, RsLt lt, const RsGemm *g, CUdeviceptr x, CUdeviceptr y,
-                        CUdeviceptr out, CUdeviceptr workspace, CUstream stream) {
+static int rs_gemm_run(RsApi *a, RsLt lt, const RsGemm *g, CUdeviceptr x, CUdeviceptr y,
+                       CUdeviceptr out, CUdeviceptr workspace, CUstream stream) {
     const float alpha = 1.0f, beta = 0.0f;
-    return rs_status("cublasLtMatmul", a->matmul(lt, g->op, &alpha, rs_ptr(x), g->a, rs_ptr(y), g->b,
-                      &beta, rs_ptr(out), g->c, rs_ptr(out), g->c, &g->algo,
-                      rs_ptr(workspace), g->workspace, stream));
+    return a->matmul(lt, g->op, &alpha, rs_ptr(x), g->a, rs_ptr(y), g->b,
+                     &beta, rs_ptr(out), g->c, rs_ptr(out), g->c, &g->algo,
+                     rs_ptr(workspace), g->workspace, stream);
 }
 
 #endif

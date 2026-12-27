@@ -8,7 +8,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
-#include <stdint.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +44,15 @@ _Static_assert(offsetof(RsConfig, batch) == 32 && offsetof(RsConfig, steps) == 3
                offsetof(RsConfig, train) == 232 && offsetof(RsConfig, fp8) == 233 && offsetof(RsConfig, graph) == 234 &&
                offsetof(RsConfig, self_test) == 235 && offsetof(RsConfig, help) == 236, "rs_option ABI");
 
+/* Opens a regular file for reading; a FIFO or device neither blocks nor matches. */
+static inline FILE *rs_open_regular(const char *path) {
+    struct stat st;
+    int fd = path ? open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC) : -1;
+    FILE *f = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? fdopen(fd, "rb") : NULL;
+    if (!f && fd >= 0) close(fd);
+    return f;
+}
+
 static inline bool rs_cfg_json(const char *p, RsConfig *cfg) {
     RsCfgJsonOut jo;
     if (!rse_as_cfg_parse_json((const uint8_t *)p, (int64_t)strlen(p), (uint8_t *)&jo, (int64_t)sizeof(jo))) return false;
@@ -61,11 +70,8 @@ static inline bool rs_cfg_json(const char *p, RsConfig *cfg) {
 }
 
 static inline bool rs_cfg_spec(const char *path, RsConfig *cfg) {
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return false;
-    struct stat st;
-    FILE *f = (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? fdopen(fd, "rb") : NULL;
-    if (!f) { close(fd); return false; }
+    FILE *f = rs_open_regular(path);
+    if (!f) return false;
     char buf[8193]; size_t len = fread(buf, 1, sizeof(buf), f); bool ok = false;
     if (len < sizeof(buf) && !ferror(f) && !memchr(buf, 0, len)) { buf[len] = '\0'; ok = rs_cfg_json(buf, cfg); }
     return fclose(f) == 0 && ok;
@@ -91,18 +97,6 @@ static inline bool rs_config(int argc, char **argv, RsConfig *cfg) {
     }
     if (!rs_valid_steps(c.steps, c.warmup)) return false;
     *cfg = c; return true;
-}
-
-static inline bool rs_config_test(void) {
-    RsConfig c;
-    char *args[] = {"recsys", "--mode=serve", "--gpus", "2,0", "--batch=16", "--cuda-graph=1", "--dtype=bf16"};
-    char *bad[] = {"recsys", "--gpus=0,0"}, *ovf[] = {"recsys", "--warmup=4294967295", "--steps=1"};
-    return rs_config(0, NULL, &c) && c.dense == 63 && c.batch == 8 &&
-           rs_config(7, args, &c) && !c.train && c.graph && !c.fp8 && c.batch == 16 &&
-           c.gpu_count == 2 && c.gpus[0] == 2 && c.gpus[1] == 0 && !rs_config(2, bad, &c) && !rs_config(3, ovf, &c) &&
-           rs_cfg_json("{\"dense\":64,\"dense_mean\":-1.25e-1}", &c) && c.dense == 64 && c.dense_mean == -0.125f &&
-           !rs_cfg_json("{\"dense\":64,\"dense\":65}", &c) && !rs_cfg_json("{\"dim\":01}", &c) &&
-           !rs_cfg_json("{\"unknown\":1}", &c) && !rs_cfg_json("{\"lr\":1,}", &c);
 }
 
 static inline void rs_usage(FILE *f) {

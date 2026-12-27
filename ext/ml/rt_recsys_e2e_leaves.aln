@@ -538,6 +538,32 @@
           (set! i (+ i 1)))
         (return 1)))
 
+    ;; Validates the packed host state data against its 16 tensor records metas (88 B each, bytes at +72): the BF16 and
+    ;; FP32 embeddings agree, every scalar is finite with the sign and range its use needs, and every layer is consistent.
+    (def rs_as_state_valid ((metas (slice u8)) (data (slice u8))) -> i64
+      (if (!= (len metas) 1408) (return 0))
+      (let ((k i64 0) (off i64 0) (n0 i64 (load-u64 metas 72)))
+        (while (< k 16)
+          (let ((n i64 (load-u64 metas (+ (* k 88) 72))))
+            (if (or (< n 0) (> n (- (len data) off))) (return 0))
+            (if (= k 1)
+              (progn (if (!= n (* n0 2)) (return 0))
+                     (slice-sub emb data 0 n0) (slice-sub full data off n)
+                     (if (= (call-leaf rs_as_state_check_emb emb full) 0) (return 0))))
+            (if (> k 1)
+              (progn (slice-sub part data off n)
+                     (if (= (call-leaf rs_as_state_check_f32 part (if (= k 2) 1 (if (= k 3) 2 0))) 0) (return 0))))
+            (if (and (>= k 7) (= (bit-and k 3) 3))
+              (let ((wo i64 (- off (* n 3))) (vo i64 (- off n)))
+                (if (or (< wo 0) (!= n (load-u64 metas (- (* k 88) 192))) (!= n (load-u64 metas (- (* k 88) 104)))
+                        (!= n (load-u64 metas (- (* k 88) 16))))
+                  (return 0))
+                (slice-sub w data wo n) (slice-sub v data vo n) (slice-sub vm data off n)
+                (if (= (call-leaf rs_as_state_check_layer w v vm) 0) (return 0))))
+            (set! off (+ off n)))
+          (set! k (+ k 1)))
+        (return (if (= off (len data)) 1 0))))
+
    ))
 
 ;; GPU workspace and pinned input layout.
@@ -834,7 +860,133 @@
           (return (+ p 7)))))
    ))
 
+;; One step as a list of driver commands (RsCmd in ext/ml/rt_cuda_recsys_e2e.h) and its parameter words.
+(def xa-rs-step ()
+  '(
+    ;; Writes command i (20 B) of q with n parameter words: u32 op (index of its error label in C), fn, grid, block and the
+    ;; index of its first word in wb. The next command starts after these words. Returns their byte offset in wb. A 4-byte
+    ;; kernel parameter is the low half of its word.
+    (def rs_as_cmd ((q (slice u8 mut)) (i i64) (n i64) (op i64) (fn i64) (grid i64) (block i64)) -> i64
+      (let* ((o i64 (* i 20)) (at i64 (load-u32 q (+ o 16))))
+        (put-u32! q o op) (put-u32! q (+ o 4) fn) (put-u32! q (+ o 8) grid) (put-u32! q (+ o 12) block)
+        (put-u32! q (+ o 36) (+ at n))
+        (return (shl at 3))))
+
+    ;; Writes a launch of fn with k parameter words over n items in blocks of 128 threads.
+    (def rs_as_run ((q (slice u8 mut)) (i i64) (k i64) (fn i64) (n i64)) -> i64
+      (return (call-leaf rs_as_cmd q i k 0 fn (shr (+ n 127) 7) 128)))
+
+    ;; Stores four words at o; returns the offset after them. Words past the last parameter are padding, which the next
+    ;; command overwrites.
+    (def rs_as_w4 ((wb (slice u8 mut)) (o i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (put-u64! wb o a) (put-u64! wb (+ o 8) b) (put-u64! wb (+ o 16) c) (put-u64! wb (+ o 24) d)
+      (return (+ o 32)))
+
+    ;; Queues Swish/LayerNorm of the layer at lo, or its gradient from grad when back = 1.
+    (def rs_as_norm ((q (slice u8 mut)) (wb (slice u8 mut)) (i i64) (p (slice u8)) (lo i64) (ar i64) (batch i64) (grad i64) (back i64)) -> i64
+      (let ((o i64 (call-leaf rs_as_cmd q i 7 1 3 batch 32)))
+        (set! o (call-leaf rs_as_w4 wb o (+ ar (load-u64 p (+ lo 72))) (+ ar (load-u64 p (+ lo (if (= back 0) 80 96))))
+                           grad (+ ar (load-u64 p (+ lo 88)))))
+        (call-leaf rs_as_w4 wb o (load-u32 p (+ lo 8)) (load-u32 p (+ lo 4)) back 0)
+        (return (+ i 1))))
+
+    ;; Queues the FP8 GEMM of layer li: both ranges, both E4M3 copies, the product and its scale.
+    (def rs_as_fp8 ((q (slice u8 mut)) (wb (slice u8 mut)) (i i64) (p (slice u8)) (li i64) (ar i64) (batch i64) (x i64)) -> i64
+      (let* ((lo i64 (* li 104)) (w i64 (+ ar (load-u64 p (+ lo 56)))) (out i64 (+ ar (load-u64 p (+ lo 72))))
+             (ma i64 (+ ar (load-u64 p 504))) (mb i64 (+ ar (load-u64 p 512)))
+             (qa i64 (+ ar (load-u64 p 520))) (qb i64 (+ ar (load-u64 p 528)))
+             (nx i64 (load-u32 p (+ lo 12))) (ny i64 (load-u32 p (+ lo 16))) (nw i64 (load-u32 p (+ lo 20)))
+             (k i64 (load-u32 p lo)) (n i64 (load-u32 p (+ lo 4))))
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q i 3 5 0 0 0) ma 0 1 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q (+ i 1) 3 6 0 0 0) mb 0 1 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 2) 3 10 nx) x ma nx 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 3) 3 10 nw) w mb nw 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 4) 7 11 nx) x qa ma nx) k batch 0 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 5) 7 11 nw) w qb mb nw) n k 1 0)
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q (+ i 6) 4 4 li 0 0) qb qa out (+ ar (load-u64 p 392)))
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 7) 4 12 ny) out ma mb ny)
+        (return (+ i 8))))
+
+    ;; Queues hashing, the input gather and the three layers. cw: dense, tables, rows, dim, pool, batch, then the f32 bits
+    ;; of the mean, 1/std, the learning rate and the sparse learning rate.
+    (def rs_as_forward ((q (slice u8 mut)) (wb (slice u8 mut)) (p (slice u8)) (cw (slice u8)) (ar i64) (fp8 i64)) -> i64
+      (let* ((raw i64 (+ ar (load-u64 p 360))) (buckets i64 (+ ar (load-u64 p 456))) (x i64 (+ ar (load-u64 p 448)))
+             (ids i64 (load-u32 p 320)) (nx i64 (load-u32 p 12)) (batch i64 (load-u32 cw 20)) (i i64 2) (li i64 0) (o i64 0))
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_run q 0 4 0 ids) (+ raw (load-u64 p 384)) buckets ids (load-u32 cw 8))
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q 1 14 1 nx) raw buckets (+ ar (load-u64 p 400)) x))
+        (set! o (call-leaf rs_as_w4 wb o nx (load-u32 p 0) (load-u32 cw 0) (load-u32 cw 12)))
+        (set! o (call-leaf rs_as_w4 wb o (load-u32 p 312) (load-u32 cw 8) batch (load-u32 cw 16)))
+        (put-u64! wb o (load-u32 cw 24)) (put-u64! wb (+ o 8) (load-u32 cw 28))
+        (while (< li 3)
+          (let* ((lo i64 (* li 104)) (w i64 (+ ar (load-u64 p (+ lo 56)))) (nw i64 (load-u32 p (+ lo 20))))
+            (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q i 5 2 nw) (+ ar (load-u64 p (+ lo 24))) w nw (load-u32 p (+ lo 8))))
+            (put-u64! wb o (load-u32 p (+ lo 4)))
+            (if (!= fp8 0) (set! i (call-leaf rs_as_fp8 q wb (+ i 1) p li ar batch x))
+              (progn (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q (+ i 1) 4 4 (+ 3 li) 0 0) w x (+ ar (load-u64 p (+ lo 72)))
+                                (+ ar (load-u64 p 392)))
+                     (set! i (+ i 2))))
+            (if (< li 2)
+              (progn (set! x (+ ar (load-u64 p (+ lo 80)))) (set! i (call-leaf rs_as_norm q wb i p lo ar batch 0 0)))))
+          (set! li (+ li 1)))
+        (return i)))
+
+    ;; Queues the loss gradient, both GEMMs of every layer from the last one back, and the sparse embedding gradient.
+    (def rs_as_backward ((q (slice u8 mut)) (wb (slice u8 mut)) (i0 i64) (p (slice u8)) (cw (slice u8)) (ar i64)) -> i64
+      (let* ((raw i64 (+ ar (load-u64 p 360))) (dy i64 (+ ar (load-u64 p 304))) (dx i64 (+ ar (load-u64 p 464)))
+             (ws i64 (+ ar (load-u64 p 392))) (head i64 (+ ar (load-u64 p 472))) (links i64 (+ ar (load-u64 p 480)))
+             (rows i64 (load-u32 cw 8)) (dim i64 (load-u32 cw 12)) (pool i64 (load-u32 cw 16)) (batch i64 (load-u32 cw 20))
+             (bags i64 (load-u32 p 316)) (embs i64 (load-u32 p 328)) (i i64 (+ i0 1)) (li i64 2) (o i64 0))
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q i0 6 4 batch) (+ ar (load-u64 p 280)) (+ raw (load-u64 p 368))
+                           (+ raw (load-u64 p 376)) dy))
+        (put-u64! wb o batch) (put-u64! wb (+ o 8) (load-u32 p 212))
+        (while (>= li 0)
+          (let* ((lo i64 (* li 104)) (prev i64 (- lo 104)))
+            (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q i 4 4 (+ 6 li) 0 0) dy
+                       (+ ar (if (= li 0) (load-u64 p 448) (load-u64 p (+ prev 80)))) (+ ar (load-u64 p (+ lo 64))) ws)
+            (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q (+ i 1) 4 4 (+ 9 li) 0 0) (+ ar (load-u64 p (+ lo 56))) dy dx ws)
+            (set! i (+ i 2))
+            (if (> li 0)
+              (progn (set! dy (+ ar (load-u64 p (+ prev 96)))) (set! i (call-leaf rs_as_norm q wb i p prev ar batch dx 1)))))
+          (set! li (- li 1)))
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q i 3 7 0 0 0) head 4294967295 (load-u32 p 324) 0)
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 1) 7 7 bags) (+ ar (load-u64 p 456)) head links bags))
+        (call-leaf rs_as_w4 wb o batch pool rows 0)
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 2) 11 8 embs) head links dx (+ ar (load-u64 p 424))))
+        (set! o (call-leaf rs_as_w4 wb o embs dim rows pool))
+        (call-leaf rs_as_w4 wb o batch (load-u32 cw 0) (load-u32 p 0) 0)
+        (return (+ i 3))))
+
+    ;; Queues the optimizer: clear the error word, advance the beta powers with one thread, then dense Adam over all layers
+    ;; and sparse Adagrad over the embedding rows.
+    (def rs_as_update ((q (slice u8 mut)) (wb (slice u8 mut)) (i i64) (p (slice u8)) (cw (slice u8)) (ar i64)) -> i64
+      (let* ((power i64 (+ ar (load-u64 p 432))) (err i64 (+ ar (load-u64 p 440))) (n i64 (load-u32 p 340))
+             (rows i64 (load-u32 p 324)) (o i64 0))
+        (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q i 3 8 0 0 0) err 0 1 0)
+        (put-u64! wb (call-leaf rs_as_cmd q (+ i 1) 1 3 6 1 1) power)
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_run q (+ i 2) 9 5 n) (+ ar (load-u64 p 24)) (+ ar (load-u64 p 488))
+                           (+ ar (load-u64 p 32)) (+ ar (load-u64 p 40))))
+        (set! o (call-leaf rs_as_w4 wb o (+ ar (load-u64 p 48)) power err n))
+        (put-u64! wb o (load-u32 cw 32))
+        (set! o (call-leaf rs_as_w4 wb (call-leaf rs_as_cmd q (+ i 3) 7 2 9 rows 32) (+ ar (load-u64 p 400)) (+ ar (load-u64 p 408))
+                           (+ ar (load-u64 p 424)) (+ ar (load-u64 p 416))))
+        (call-leaf rs_as_w4 wb o err (load-u32 cw 12) (load-u32 cw 36) 0)
+        (return (+ i 4))))
+
+    ;; Fills q (49 commands of 20 B) and the parameter words wb with the step of the device whose arena starts at ar. ends gets
+    ;; the command counts after the forward pass, the backward pass and the update; serving has only the first. The command
+    ;; after the last one holds the number of words. Only wb depends on ar. Returns 1, or 0 on a wrong size.
+    (def rs_as_step ((p (slice u8)) (cw (slice u8)) (ar i64) (fp8 i64) (train i64) (q (slice u8 mut)) (wb (slice u8 mut))
+                     (ends (slice u8 mut))) -> i64
+      (if (or (!= (len p) 536) (!= (len cw) 40) (!= (len q) 980) (!= (len wb) 1920) (!= (len ends) 12)) (return 0))
+      (put-u32! q 16 0)
+      (let* ((a i64 (call-leaf rs_as_forward q wb p cw ar fp8))
+             (b i64 (if (= train 0) a (call-leaf rs_as_backward q wb a p cw ar)))
+             (c i64 (if (= train 0) a (call-leaf rs_as_update q wb b p cw ar))))
+        (put-u32! ends 0 a) (put-u32! ends 4 b) (put-u32! ends 8 c)
+        (return 1)))
+   ))
+
 ;; The same quoted entry is built by the executable and both ABI harnesses.
 (def xa-rs-e2e-leaves-src ()
   (append (xa-rs-sha-state) (xa-rs-sha-buffer) (xa-rs-sha-blocks) (xa-rs-sha-stream)
-          (xa-rs-shard) (xa-rs-state) (xa-rs-layout) (xa-rs-fixtures) (xa-rs-embedding)))
+          (xa-rs-shard) (xa-rs-state) (xa-rs-layout) (xa-rs-fixtures) (xa-rs-embedding) (xa-rs-step)))

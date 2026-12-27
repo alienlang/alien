@@ -15,16 +15,21 @@
  * Swish/LayerNorm layers, followed by three task heads in one matrix. The model
  * does not interpret sequence columns or a production architecture spec. */
 enum { RS_LAYERS = 3, RS_TASKS = 3, RS_CLASSES = 7, RS_OUTPUTS = 2 + RS_CLASSES };
-enum { RS_RING = 3, RS_ALIGN = 256, RS_BLOCK = 128, RS_MAX_GPU = 32 };
-enum { RS_WEIGHT, RS_MOMENT, RS_VAR, RS_MAXVAR, RS_WEIGHT_FIELDS };
-enum { RS_HASH, RS_IN, RS_PACK, RS_NORM, RS_LOSS, RS_ADAM, RS_POWER, RS_LINKS, RS_SGRAD, RS_ADAGRAD, RS_KERNELS };
-enum { RS_AMAX, RS_QUANT, RS_UNSCALE, RS_FP8_KERNELS };
+enum { RS_RING = 3, RS_MAX_GPU = 32 };
+enum { RS_WEIGHT_FIELDS = 4, RS_CHECKPOINT_TENSORS = 4 + RS_LAYERS * RS_WEIGHT_FIELDS };
+enum { RS_KERNELS = 10, RS_FP8_KERNELS = 3 };
+enum { RS_GEMM_FP8, RS_GEMM_FORWARD, RS_GEMM_DW, RS_GEMM_DX, RS_GEMMS }; /* kinds, RS_LAYERS each */
 
-static const char *const rs_kernel_names[RS_KERNELS] = {
+/* In the kernel numbering of rs_as_step (rt_recsys_e2e_leaves.aln), FP8 module last. */
+static const char *const rs_kernel_names[RS_KERNELS + RS_FP8_KERNELS] = {
     "rs_hash", "rs_input", "rs_pack", "rs_norm", "rs_loss_grad", "rs_adam", "rs_power", "rs_links",
-    "rs_sparse_grad", "rs_adagrad"
+    "rs_sparse_grad", "rs_adagrad", "rs_amax", "rs_quant", "rs_unscale"
 };
-static const char *const rs_fp8_names[RS_FP8_KERNELS] = {"rs_amax", "rs_quant", "rs_unscale"};
+
+/* One driver command of a step: a launch, a cuBLASLt product or a cuMemsetD32Async. at is its first parameter word. */
+enum { RS_OP_GEMM = 4, RS_CMDS = 48, RS_WORDS = 240, RS_ADDRS = 64 }; /* a step has up to 42 addresses */
+#define RS_ARENA (UINT64_C(1) << 62) /* above every arena offset and every other parameter */
+typedef struct { uint32_t op, fn, grid, block, at; } RsCmd;
 
 typedef struct {
     uint32_t k, n, width, nx, ny, nw;
@@ -46,32 +51,38 @@ typedef struct {
     CUevent grad_ready, reduced;
     CUdeviceptr arena;
     CUmodule module, fp8_module;
-    CUfunction fn[RS_KERNELS], fp8_fn[RS_FP8_KERNELS];
+    CUfunction fn[RS_KERNELS + RS_FP8_KERNELS];
     CUgraphExec graph;
     RsLt lt;
     RsPref pref;
-    RsGemm forward[RS_LAYERS], fp8_forward[RS_LAYERS], dw[RS_LAYERS], dx[RS_LAYERS];
+    RsGemm gemm[RS_GEMMS * RS_LAYERS];
     unsigned char *ring[RS_RING];
     void *output;
     bool fp8;
 } RsRank;
 
 typedef struct {
-    RsApi api;
     RsPlan plan;
-    RsRank rank[RS_MAX_GPU];
+    RsApi api; /* rs_run clears from here to the ranks in use */
     ncclComm_t comm[RS_MAX_GPU];
     bool fp8, failed;
+    uint32_t addrs;   /* number of different addresses in a step */
+    uint32_t ends[3]; /* commands up to the end of the forward pass, backward pass and update */
+    RsRank rank[RS_MAX_GPU];
+    RsCmd queue[RS_CMDS + 1]; /* the step of every device; the command after the last one ends the words */
+    uint64_t offs[RS_ADDRS], now[RS_ADDRS]; /* the addresses in the arena, and on the submitting device */
+    uint64_t words[RS_WORDS]; /* parameter words; an address is an offset in the arena plus RS_ARENA */
+    void *args[RS_WORDS];     /* where each parameter word is: in words, or in now for an address */
 } RsEngine;
 
-/* Regular Alien PRNG (rt_recsys_math_leaves.aln); arena, BF16 and state checks in rt_recsys_e2e_leaves.aln. */
-extern int64_t rs_as_random(int64_t x);
-extern int64_t rs_as_bf16(int64_t bits);
+/* Checkpoint state in regular Alien (rt_recsys_math_leaves.aln); arena plan, step commands and state checks in
+ * rt_recsys_e2e_leaves.aln. */
+extern int64_t rs_as_tensors(const RsConfig *c, const RsPlan *p, char *strs, int64_t cap, int64_t n, RsCkMetaRec *metas, uint64_t *at);
+extern int64_t rs_as_init(const RsConfig *c, const RsPlan *p, uint8_t *data, int64_t n);
 extern int64_t rs_as_plan(const uint8_t *cw, int64_t cw_len, uint8_t *plan, int64_t plen);
-extern int64_t rs_as_state_check_emb(const uint8_t *emb, int64_t elen, const uint8_t *full, int64_t flen);
-extern int64_t rs_as_state_check_f32(const uint8_t *buf, int64_t blen, int64_t mode);
-extern int64_t rs_as_state_check_layer(const uint8_t *w, int64_t wl, const uint8_t *v, int64_t vl,
-                                       const uint8_t *vm, int64_t vml);
+extern int64_t rs_as_state_valid(const uint8_t *metas, int64_t mlen, const uint8_t *data, int64_t n);
+extern int64_t rs_as_step(const uint8_t *p, int64_t plen, const uint8_t *cw, int64_t cwlen, int64_t arena, int64_t fp8,
+                          int64_t train, uint8_t *queue, int64_t qlen, uint8_t *words, int64_t wlen, uint8_t *ends, int64_t elen);
 extern int64_t rs_as_emb_name(const uint8_t *params, int64_t plen, uint8_t *dst, int64_t dlen);
 
 _Static_assert(sizeof(RsLayer) == 104u && offsetof(RsLayer, k) == 0u && offsetof(RsLayer, nw) == 20u &&
@@ -79,6 +90,7 @@ _Static_assert(sizeof(RsLayer) == 104u && offsetof(RsLayer, k) == 0u && offsetof
 _Static_assert(sizeof(RsPlan) == 536u && offsetof(RsPlan, input_width) == 312u && offsetof(RsPlan, dense_words) == 340u &&
                offsetof(RsPlan, bytes) == 344u && offsetof(RsPlan, workspace) == 392u && offsetof(RsPlan, emb) == 400u &&
                offsetof(RsPlan, links) == 480u && offsetof(RsPlan, grads) == 488u && offsetof(RsPlan, fp8_b) == 528u, "RsPlan ABI pin");
+_Static_assert(sizeof(RsCmd) == 20u && offsetof(RsCmd, at) == 16u && sizeof(((RsEngine *)0)->queue) == 980u && RS_WORDS == 240, "RsCmd ABI pin");
 
 static inline bool rs_plan(RsPlan *p, const RsConfig *c) {
     float inv = 1.0f / c->dense_std;
@@ -92,9 +104,62 @@ static inline bool rs_plan(RsPlan *p, const RsConfig *c) {
 
 static CUdeviceptr rs_at(const RsRank *r, size_t offset) { return r->arena + offset; }
 
-static bool rs_launch(RsApi *a, RsRank *r, CUfunction fn, uint32_t n, void **args) {
-    return rs_status("cuLaunchKernel", a->launch(fn, (n + RS_BLOCK - 1) / RS_BLOCK, 1, 1,
-                                                RS_BLOCK, 1, 1, 0, r->compute, args, NULL));
+/* Lists the commands of a step. All devices share them: the plan, the model and the FP8 choice are fixed once the arenas
+ * exist, and only the arena address differs. */
+static bool rs_queue_build(RsEngine *e, const RsConfig *c) {
+    uint32_t cw[10] = {c->dense, c->tables, c->rows, c->dim, c->pool, c->batch};
+    const float f[4] = {c->dense_mean, 1.0f / c->dense_std, c->lr, c->sparse_lr};
+    memcpy(&cw[6], f, sizeof(f));
+    if (!rs_as_step((const uint8_t *)&e->plan, (int64_t)sizeof(e->plan), (const uint8_t *)cw, (int64_t)sizeof(cw), RS_ARENA, e->fp8,
+                    c->train, (uint8_t *)e->queue, (int64_t)sizeof(e->queue), (uint8_t *)e->words, (int64_t)sizeof(e->words),
+                    (uint8_t *)e->ends, (int64_t)sizeof(e->ends))) return false;
+    unsigned char slot[128] = {0}; /* hash table: place in offs plus 1 */
+    for (uint32_t i = 0; i < e->queue[e->ends[2]].at; ++i) {
+        uint64_t off = e->words[i] - RS_ARENA;
+        e->args[i] = &e->words[i];
+        if (e->words[i] < RS_ARENA) continue;
+        unsigned h = (unsigned)((off * UINT64_C(0x9E3779B97F4A7C15)) >> 57);
+        while (slot[h] && e->offs[slot[h] - 1] != off) h = (h + 1) & 127;
+        if (!slot[h]) {
+            if (e->addrs == RS_ADDRS) return false;
+            e->offs[e->addrs++] = off;
+            slot[h] = (unsigned char)e->addrs;
+        }
+        e->args[i] = &e->now[slot[h] - 1];
+    }
+    return true;
+}
+
+static uint64_t rs_word(const void *p) { return *(const uint64_t *)p; }
+
+/* Submits commands from..to on the compute stream of r; op names the call in an error. */
+static bool rs_queue_run(RsEngine *e, const RsRank *r, uint32_t from, uint32_t to) {
+    static const char *const calls[] = {
+        "cuLaunchKernel", "rs_norm", "rs_adagrad",
+        "a->launch(r->fn[RS_POWER], 1, 1, 1, 1, 1, 1, 0, r->compute, (void *[]){&power}, NULL)", "cublasLtMatmul",
+        "a->memset32(ma, 0, 1, r->compute)", "a->memset32(mb, 0, 1, r->compute)",
+        "a->memset32(head, UINT32_MAX, p->rows, r->compute)", "a->memset32(error, 0, 1, r->compute)"
+    };
+    RsApi *a = &e->api;
+    for (uint32_t i = 0; i < e->addrs; i += 4) /* whole groups of 4, RS_ADDRS is a multiple */
+        for (uint32_t k = i; k < i + 4; ++k) e->now[k] = e->offs[k] + r->arena;
+    for (const RsCmd *q = e->queue + from; q < e->queue + to; ++q) {
+        void **v = e->args + q->at;
+        int status;
+        /* Launches come first and each kind goes on by itself: a shared exit made the speed depend on code alignment. */
+        if (q->op < RS_OP_GEMM) {
+            status = a->launch(r->fn[q->fn], q->grid, 1, 1, q->block, 1, 1, 0, r->compute, v, NULL);
+            if (status == 0) continue;
+        } else if (q->op == RS_OP_GEMM) {
+            status = rs_gemm_run(a, r->lt, &r->gemm[q->fn], rs_word(v[0]), rs_word(v[1]), rs_word(v[2]), rs_word(v[3]), r->compute);
+            if (status == 0) continue;
+        } else {
+            status = a->memset32(rs_word(v[0]), (unsigned)rs_word(v[1]), rs_word(v[2]), r->compute);
+            if (status == 0) continue;
+        }
+        return rs_status(calls[q->op], status);
+    }
+    return true;
 }
 
 /* Per-rank prepare: no lazy module/descriptor/workspace reconfiguration during capture. */
@@ -131,9 +196,9 @@ static bool rs_rank_prepare(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan
     RS_CALL(a->pref_set(r->pref, 1, &workspace, sizeof(workspace)));
     for (unsigned i = 0; i < RS_LAYERS; ++i) {
         const RsLayer *l = &p->layers[i];
-        if (!rs_gemm_prepare(a, r->lt, r->pref, &r->forward[i], l->n, c->batch, l->k, false, false, CUDA_R_16BF) ||
-            (c->train && (!rs_gemm_prepare(a, r->lt, r->pref, &r->dw[i], l->n, l->k, c->batch, false, true, CUDA_R_16BF) ||
-                          !rs_gemm_prepare(a, r->lt, r->pref, &r->dx[i], l->k, c->batch, l->n, true, false, CUDA_R_16BF)))) {
+        if (!rs_gemm_prepare(a, r->lt, r->pref, &r->gemm[RS_GEMM_FORWARD * RS_LAYERS + i], l->n, c->batch, l->k, false, false, CUDA_R_16BF) ||
+            (c->train && (!rs_gemm_prepare(a, r->lt, r->pref, &r->gemm[RS_GEMM_DW * RS_LAYERS + i], l->n, l->k, c->batch, false, true, CUDA_R_16BF) ||
+                          !rs_gemm_prepare(a, r->lt, r->pref, &r->gemm[RS_GEMM_DX * RS_LAYERS + i], l->k, c->batch, l->n, true, false, CUDA_R_16BF)))) {
             fprintf(stderr, "no BF16 cuBLASLt algorithm for layer %u on device %u\n", i, c->gpus[rank]);
             return false;
         }
@@ -141,235 +206,65 @@ static bool rs_rank_prepare(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan
     if (c->fp8 && (major > 8 || minor >= 9) && !(c->batch & 15)) {
         r->fp8 = a->module(&r->fp8_module, rs_fp8_ptx, 0, NULL, NULL) == 0;
         for (unsigned i = 0; i < RS_FP8_KERNELS && r->fp8; ++i)
-            r->fp8 = a->function(&r->fp8_fn[i], r->fp8_module, rs_fp8_names[i]) == 0;
+            r->fp8 = a->function(&r->fn[RS_KERNELS + i], r->fp8_module, rs_kernel_names[RS_KERNELS + i]) == 0;
         for (unsigned i = 0; i < RS_LAYERS && r->fp8; ++i) {
             const RsLayer *l = &p->layers[i];
-            r->fp8 = rs_gemm_prepare(a, r->lt, r->pref, &r->fp8_forward[i], l->n, c->batch, l->k,
+            r->fp8 = rs_gemm_prepare(a, r->lt, r->pref, &r->gemm[RS_GEMM_FP8 * RS_LAYERS + i], l->n, c->batch, l->k,
                                      true, false, CUDA_R_8F_E4M3);
         }
     }
     return true;
 }
 
-static inline uint32_t rs_random(uint32_t x) { return (uint32_t)rs_as_random((int64_t)x); }
-static inline float rs_uniform(uint32_t i) { return (float)(rs_random(i) >> 8) * (1.0f / 16777216.0f); }
-static inline uint16_t rs_bf16(float x) {
-    uint32_t bits;
-    memcpy(&bits, &x, sizeof(bits));
-    return (uint16_t)rs_as_bf16((int64_t)bits);
-}
-
-enum { RS_CK_EMBED, RS_CK_EMBED_FP32, RS_CK_EMBED_VAR, RS_CK_POWER, RS_CK_DENSE };
-enum { RS_CHECKPOINT_TENSORS = RS_CK_DENSE + RS_LAYERS * RS_WEIGHT_FIELDS };
-
-static void rs_tensors(RsTensor *t, size_t *offset, const RsConfig *c, const RsPlan *p, const char *arch) {
-    static const char *const names[RS_LAYERS][RS_WEIGHT_FIELDS] = {
-        {"first.weight", "first.m", "first.v", "first.vmax"},
-        {"second.weight", "second.m", "second.v", "second.vmax"},
-        {"heads.weight", "heads.m", "heads.v", "heads.vmax"}
-    };
-    t[RS_CK_EMBED] = (RsTensor){arch, "BF16", 3, {c->tables, c->rows, c->dim}, NULL, (size_t)p->embeddings * 2};
-    t[RS_CK_EMBED_FP32] = (RsTensor){"embedding.training", "F32", 3, {c->tables, c->rows, c->dim},
-                                     NULL, (size_t)p->embeddings * 4};
-    t[RS_CK_EMBED_VAR] = (RsTensor){"embedding.adagrad", "F32", 2, {c->tables, c->rows}, NULL, (size_t)p->rows * 4};
-    t[RS_CK_POWER] = (RsTensor){"adam.beta_powers", "F32", 1, {2}, NULL, 8};
-    offset[RS_CK_EMBED] = p->emb; offset[RS_CK_EMBED_FP32] = p->emb_fp32;
-    offset[RS_CK_EMBED_VAR] = p->emb_var; offset[RS_CK_POWER] = p->power;
-    for (unsigned i = 0; i < RS_LAYERS; ++i) for (unsigned j = 0; j < RS_WEIGHT_FIELDS; ++j) {
-        unsigned k = RS_CK_DENSE + i * RS_WEIGHT_FIELDS + j;
-        const RsLayer *l = &p->layers[i];
-        t[k] = (RsTensor){names[i][j], "F32", 2, {l->k, l->n}, NULL, (size_t)l->nw * 4};
-        offset[k] = l->w[j];
-    }
-}
-
-static void rs_initialize(RsTensor *t, const RsConfig *c, const RsPlan *p) {
-    uint16_t *emb = t[RS_CK_EMBED].data;
-    float *full = t[RS_CK_EMBED_FP32].data;
-    uint32_t at = c->seed;
-    for (uint32_t i = 0; i < p->embeddings; ++i) {
-        full[i] = 0.1f * (rs_uniform(at++) - 0.5f);
-        emb[i] = rs_bf16(full[i]);
-    }
-    float *pow = t[RS_CK_POWER].data;
-    /* rs_update advances these before Adam: the first step uses beta^1. */
-    pow[0] = pow[1] = 1;
-    const uint32_t widths[] = {p->input_width, c->hidden, c->features};
-    for (unsigned i = 0; i < RS_LAYERS; ++i) {
-        const RsLayer *l = &p->layers[i];
-        float *w = t[RS_CK_DENSE + i * RS_WEIGHT_FIELDS].data;
-        float scale = sqrtf(24.0f / ((float)widths[i] + (float)l->width));
-        for (uint32_t k = 0; k < widths[i]; ++k)
-            for (uint32_t j = 0; j < l->width; ++j) w[(size_t)k * l->n + j] = scale * (rs_uniform(at++) - 0.5f);
-    }
-}
-
-/* Numeric invariants are separate from the checkpoint checksum. */
-static inline bool rs_state_valid(const RsTensor *t) {
-    if (!rs_as_state_check_emb(t[RS_CK_EMBED].data, (int64_t)t[RS_CK_EMBED].bytes,
-                               t[RS_CK_EMBED_FP32].data, (int64_t)t[RS_CK_EMBED_FP32].bytes)) return false;
-    for (unsigned k = RS_CK_EMBED_VAR; k < RS_CHECKPOINT_TENSORS; ++k)
-        if (!rs_as_state_check_f32(t[k].data, (int64_t)t[k].bytes, k == RS_CK_EMBED_VAR ? 1 : (k == RS_CK_POWER ? 2 : 0))) return false;
-    for (unsigned l = 0; l < RS_LAYERS; ++l) {
-        const RsTensor *b = t + RS_CK_DENSE + l * RS_WEIGHT_FIELDS;
-        if (!rs_as_state_check_layer(b[RS_WEIGHT].data, (int64_t)b[RS_WEIGHT].bytes, b[RS_VAR].data,
-                                     (int64_t)b[RS_VAR].bytes, b[RS_MAXVAR].data, (int64_t)b[RS_MAXVAR].bytes)) return false;
-    }
-    return true;
-}
-
-static void rs_embedding_name(char *arch, size_t len, const RsConfig *c) {
-    uint32_t p[6] = {c->dense, c->hidden, c->features, c->pool, 0u, 0u};
-    memcpy(&p[4], &c->dense_mean, 4u);
-    memcpy(&p[5], &c->dense_std, 4u);
-    if (rs_as_emb_name((const uint8_t *)p, 24, (uint8_t *)arch, (int64_t)len) < 0 && len > 0) arch[0] = '\0';
+/* Names, sizes and arena offsets of the checkpoint tensors. The model identity is part of the first name. */
+static bool rs_tensors(const RsConfig *c, const RsPlan *p, char strs[320], RsCkMetaRec *metas, uint64_t *at, int64_t *slen) {
+    uint32_t id[6] = {c->dense, c->hidden, c->features, c->pool, 0u, 0u};
+    memcpy(&id[4], &c->dense_mean, 4u);
+    memcpy(&id[5], &c->dense_std, 4u);
+    *slen = rs_as_tensors(c, p, strs, 320, rs_as_emb_name((const uint8_t *)id, 24, (uint8_t *)strs, 120), metas, at);
+    return *slen > 0;
 }
 
 /* Transfer all weight and optimizer tensors. A partial file never reaches HBM. */
 static bool rs_engine_state(RsEngine *e, const RsConfig *c, bool save) {
     const char *path = save ? c->ckpt_save : c->ckpt_load;
-    RsTensor t[RS_CHECKPOINT_TENSORS];
-    size_t offset[RS_CHECKPOINT_TENSORS];
-    char arch[120];
-    rs_embedding_name(arch, sizeof(arch), c);
-    rs_tensors(t, offset, c, &e->plan, arch);
-    bool ok = true;
-    for (unsigned k = 0; k < RS_CHECKPOINT_TENSORS; ++k) {
-        t[k].data = calloc(1, t[k].bytes);
-        if (!t[k].data) ok = false;
-    }
+    RsCkMetaRec t[RS_CHECKPOINT_TENSORS];
+    uint64_t at[RS_CHECKPOINT_TENSORS];
+    char strs[320];
+    int64_t slen;
+    size_t total = 0;
+    bool ok = rs_tensors(c, &e->plan, strs, t, at, &slen);
+    for (unsigned k = 0; ok && k < RS_CHECKPOINT_TENSORS; ++k) total += t[k].bytes;
+    uint8_t *data = ok ? calloc(1, total) : NULL;
+    ok = data != NULL;
     RsApi *a = &e->api;
-    if (ok && save) {
-        RsRank *r = &e->rank[0];
-        ok = rs_status("cuCtxSetCurrent", a->current(r->ctx));
-        for (unsigned k = 0; ok && k < RS_CHECKPOINT_TENSORS; ++k)
-            ok = rs_status("cuMemcpyDtoH", a->download(t[k].data, rs_at(r, offset[k]), t[k].bytes));
-        if (ok) ok = rs_state_valid(t) && rs_checkpoint(path, true, t, RS_CHECKPOINT_TENSORS);
-    } else if (ok) {
-        if (!path) rs_initialize(t, c, &e->plan);
-        else ok = rs_checkpoint(path, false, t, RS_CHECKPOINT_TENSORS) && rs_state_valid(t);
-        for (uint32_t i = 0; ok && i < c->gpu_count; ++i) {
-            RsRank *r = &e->rank[i];
-            if (!(ok = rs_status("cuCtxSetCurrent", a->current(r->ctx)))) break;
-            for (unsigned k = 0; ok && k < RS_CHECKPOINT_TENSORS; ++k)
-                ok = rs_status("cuMemcpyHtoD", a->upload(rs_at(r, offset[k]), t[k].data, t[k].bytes));
-            /* Pageable uploads use the default stream. Explicitly complete
-             * them before nonblocking compute or freeing the host state. */
-            ok = rs_status("cuCtxSynchronize", a->sync_ctx()) && ok;
-        }
+    if (ok && !save) {
+        ok = path ? rs_checkpoint(path, false, t, RS_CHECKPOINT_TENSORS, strs, slen, data) : rs_as_init(c, &e->plan, data, (int64_t)total) != 0;
+        if (path) ok = ok && rs_as_state_valid((const uint8_t *)t, (int64_t)sizeof(t), data, (int64_t)total);
     }
-    for (unsigned k = 0; k < RS_CHECKPOINT_TENSORS; ++k) free(t[k].data);
+    for (uint32_t i = 0; ok && i < (save ? 1u : c->gpu_count); ++i) {
+        RsRank *r = &e->rank[i];
+        if (!(ok = rs_status("cuCtxSetCurrent", a->current(r->ctx)))) break;
+        uint8_t *host = data;
+        for (unsigned k = 0; ok && k < RS_CHECKPOINT_TENSORS; host += t[k++].bytes)
+            ok = save ? rs_status("cuMemcpyDtoH", a->download(host, rs_at(r, at[k]), t[k].bytes))
+                      : rs_status("cuMemcpyHtoD", a->upload(rs_at(r, at[k]), host, t[k].bytes));
+        /* Pageable uploads use the default stream. Explicitly complete
+         * them before nonblocking compute or freeing the host state. */
+        if (!save) ok = rs_status("cuCtxSynchronize", a->sync_ctx()) && ok;
+    }
+    if (save && ok) ok = rs_as_state_valid((const uint8_t *)t, (int64_t)sizeof(t), data, (int64_t)total) &&
+                         rs_checkpoint(path, true, t, RS_CHECKPOINT_TENSORS, strs, slen, data);
+    free(data);
     if (!ok) fprintf(stderr, "could not %s %s\n", save ? "save" : "load", path ? path : "initial weights");
     return ok;
 }
 
-static bool rs_fp8_forward(RsApi *a, RsRank *r, const RsPlan *p, const RsLayer *l,
-                           unsigned layer, uint32_t batch, CUdeviceptr w, CUdeviceptr x, CUdeviceptr out) {
-    CUdeviceptr ma = rs_at(r, p->amax_a), mb = rs_at(r, p->amax_b);
-    CUdeviceptr qa = rs_at(r, p->fp8_a), qb = rs_at(r, p->fp8_b);
-    uint32_t nx = l->nx, nw = l->nw, ny = l->ny, k = l->k, n = l->n, yes = 1, no = 0;
-    RS_CALL(a->memset32(ma, 0, 1, r->compute));
-    RS_CALL(a->memset32(mb, 0, 1, r->compute));
-    return rs_launch(a, r, r->fp8_fn[RS_AMAX], nx, (void *[]){&x, &ma, &nx}) &&
-           rs_launch(a, r, r->fp8_fn[RS_AMAX], nw, (void *[]){&w, &mb, &nw}) &&
-           rs_launch(a, r, r->fp8_fn[RS_QUANT], nx, (void *[]){&x, &qa, &ma, &nx, &k, &batch, &no}) &&
-           rs_launch(a, r, r->fp8_fn[RS_QUANT], nw, (void *[]){&w, &qb, &mb, &nw, &n, &k, &yes}) &&
-           rs_gemm_run(a, r->lt, &r->fp8_forward[layer], qb, qa, out, rs_at(r, p->workspace), r->compute) &&
-           rs_launch(a, r, r->fp8_fn[RS_UNSCALE], ny, (void *[]){&out, &ma, &mb, &ny});
-}
-
-static bool rs_pack(RsApi *a, RsRank *r, CUdeviceptr x, CUdeviceptr y,
-                    uint32_t n, uint32_t width, uint32_t stride) {
-    return rs_launch(a, r, r->fn[RS_PACK], n, (void *[]){&x, &y, &n, &width, &stride});
-}
-
-static bool rs_norm(RsApi *a, RsRank *r, const RsLayer *l, uint32_t batch, CUdeviceptr grad, bool back) {
-    CUdeviceptr x = rs_at(r, l->pre), y = rs_at(r, back ? l->dy : l->act), stats = rs_at(r, l->stats);
-    uint32_t width = l->width, stride = l->n, mode = back;
-    return rs_status("rs_norm", a->launch(r->fn[RS_NORM], batch, 1, 1, 32, 1, 1, 0, r->compute,
-                                          (void *[]){&x, &y, &grad, &stats, &width, &stride, &mode}, NULL));
-}
-
-static bool rs_forward(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) {
-    CUdeviceptr raw = rs_at(r, p->raw), ids = raw + p->id_offset, wemb = rs_at(r, p->emb);
-    CUdeviceptr buckets = rs_at(r, p->buckets);
-    CUdeviceptr x = rs_at(r, p->input), workspace = rs_at(r, p->workspace);
-    uint32_t nx = p->layers[0].nx, k = p->layers[0].k, dense = c->dense, dim = c->dim;
-    uint32_t width = p->input_width, rows = c->rows, batch = c->batch, pool = c->pool;
-    float mean = c->dense_mean, inv = 1.0f / c->dense_std;
-    uint32_t count = p->ids;
-    if (!rs_launch(a, r, r->fn[RS_HASH], count, (void *[]){&ids, &buckets, &count, &rows}) ||
-        !rs_launch(a, r, r->fn[RS_IN], nx, (void *[]){&raw, &buckets, &wemb, &x, &nx, &k, &dense,
-                                                    &dim, &width, &rows, &batch, &pool, &mean, &inv})) return false;
-    for (unsigned i = 0; i < RS_LAYERS; ++i) {
-        const RsLayer *l = &p->layers[i];
-        CUdeviceptr w = rs_at(r, l->packed), out = rs_at(r, l->pre);
-        if (!rs_pack(a, r, rs_at(r, l->w[RS_WEIGHT]), w, l->nw, l->width, l->n)) return false;
-        if (r->fp8) {
-            if (!rs_fp8_forward(a, r, p, l, i, batch, w, x, out)) return false;
-        } else if (!rs_gemm_run(a, r->lt, &r->forward[i], w, x, out, workspace, r->compute)) return false;
-        if (i + 1 < RS_LAYERS) {
-            x = rs_at(r, l->act);
-            if (!rs_norm(a, r, l, batch, 0, false)) return false;
-        }
-    }
-    return true;
-}
-
-static bool rs_backward(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) {
-    const RsLayer *last = &p->layers[RS_LAYERS - 1];
-    CUdeviceptr raw = rs_at(r, p->raw), labels = raw + p->labels, weights = raw + p->weights;
-    CUdeviceptr dy = rs_at(r, last->dy), logits = rs_at(r, last->pre), dx = rs_at(r, p->dx);
-    CUdeviceptr workspace = rs_at(r, p->workspace);
-    uint32_t batch = c->batch, stride = last->n;
-    if (!rs_launch(a, r, r->fn[RS_LOSS], batch, (void *[]){&logits, &labels, &weights, &dy, &batch, &stride})) return false;
-    for (unsigned i = RS_LAYERS; i-- > 0;) {
-        const RsLayer *l = &p->layers[i], *prev = i ? &p->layers[i-1] : NULL;
-        CUdeviceptr x = rs_at(r, prev ? prev->act : p->input);
-        if (!rs_gemm_run(a, r->lt, &r->dw[i], dy, x, rs_at(r, l->g), workspace, r->compute) ||
-            !rs_gemm_run(a, r->lt, &r->dx[i], rs_at(r, l->packed), dy, dx, workspace, r->compute)) return false;
-        if (prev) {
-            dy = rs_at(r, prev->dy);
-            if (!rs_norm(a, r, prev, batch, dx, true)) return false;
-        }
-    }
-    CUdeviceptr ids = rs_at(r, p->buckets), head = rs_at(r, p->head), links = rs_at(r, p->links);
-    CUdeviceptr sg = rs_at(r, p->emb_grad);
-    uint32_t bags = p->bags, rows = c->rows, pool = c->pool, n = p->embeddings, dim = c->dim;
-    uint32_t dense = c->dense, k = p->layers[0].k;
-    RS_CALL(a->memset32(head, UINT32_MAX, p->rows, r->compute));
-    return rs_launch(a, r, r->fn[RS_LINKS], bags, (void *[]){&ids, &head, &links, &bags, &batch, &pool, &rows}) &&
-           rs_launch(a, r, r->fn[RS_SGRAD], n, (void *[]){&head, &links, &dx, &sg, &n, &dim, &rows, &pool,
-                                                       &batch, &dense, &k});
-}
-
-static bool rs_update(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) {
-    CUdeviceptr power = rs_at(r, p->power), error = rs_at(r, p->update_error);
-    RS_CALL(a->memset32(error, 0, 1, r->compute));
-    /* Only one thread may advance the optimizer clock. */
-    RS_CALL(a->launch(r->fn[RS_POWER], 1, 1, 1, 1, 1, 1, 0, r->compute, (void *[]){&power}, NULL));
-    const RsLayer *first = &p->layers[0];
-    CUdeviceptr w = rs_at(r, first->w[RS_WEIGHT]), g = rs_at(r, p->grads), m = rs_at(r, first->w[RS_MOMENT]);
-    CUdeviceptr v = rs_at(r, first->w[RS_VAR]), max = rs_at(r, first->w[RS_MAXVAR]);
-    uint32_t n = p->dense_words;
-    float lr = c->lr;
-    if (!rs_launch(a, r, r->fn[RS_ADAM], n, (void *[]){&w, &g, &m, &v, &max, &power, &error, &n, &lr})) return false;
-    CUdeviceptr full = rs_at(r, p->emb_fp32);
-    w = rs_at(r, p->emb); g = rs_at(r, p->emb_grad); v = rs_at(r, p->emb_var);
-    uint32_t dim = c->dim;
-    lr = c->sparse_lr;
-    return rs_status("rs_adagrad", a->launch(r->fn[RS_ADAGRAD], p->rows, 1, 1, 32, 1, 1, 0, r->compute,
-                                             (void *[]){&w, &full, &g, &v, &error, &dim, &lr}, NULL));
-}
-
-static bool rs_compute(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) {
-    return rs_forward(a, r, c, p) && (!c->train || (rs_backward(a, r, c, p) && rs_update(a, r, c, p)));
-}
-
-static bool rs_capture(RsApi *a, RsRank *r, const RsConfig *c, const RsPlan *p) {
+static bool rs_capture(RsEngine *e, RsRank *r) {
+    RsApi *a = &e->api;
     CUgraph graph = NULL;
     RS_CALL(a->capture(r->compute, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
-    bool ok = rs_compute(a, r, c, p);
+    bool ok = rs_queue_run(e, r, 0, e->ends[2]);
     /* End capture even after a failed launch, before releasing any resources. */
     bool ended = rs_status("cuStreamEndCapture", a->end_capture(r->compute, &graph));
     ok = ok && ended && graph && rs_status("cuGraphInstantiateWithFlags", a->instantiate(&r->graph, graph, 0));
@@ -386,7 +281,7 @@ static bool rs_engine_open(RsEngine *e, const RsConfig *c) {
         if (!rs_rank_prepare(a, &e->rank[i], c, &e->plan, i)) return false;
         e->fp8 = e->fp8 && e->rank[i].fp8;
     }
-    for (uint32_t i = 0; i < c->gpu_count; ++i) e->rank[i].fp8 = e->fp8;
+    if (!rs_queue_build(e, c)) return false;
     if (c->fp8) fprintf(stderr, "%s\n", e->fp8 ? "FP8 forward GEMMs active" : "FP8 unavailable for these devices/shapes; using BF16");
     if (a->nccl) {
         int devices[RS_MAX_GPU];
@@ -401,9 +296,9 @@ static bool rs_engine_open(RsEngine *e, const RsConfig *c) {
          * contention while priming the sparse backward kernels. */
         const RsPlan *p = &e->plan;
         RS_CALL(a->memset32(rs_at(r, p->raw + p->id_offset), UINT32_MAX, (size_t)p->ids * 2, r->compute));
-        if (!rs_forward(a, r, c, p) || (c->train && !rs_backward(a, r, c, p))) return false;
+        if (!rs_queue_run(e, r, 0, e->ends[1])) return false;
         RS_CALL(a->sync(r->compute));
-        if (!rs_capture(a, r, c, &e->plan)) return false;
+        if (!rs_capture(e, r)) return false;
     }
     return true;
 }
@@ -448,16 +343,14 @@ static bool rs_engine_step(RsEngine *e, const RsConfig *c, unsigned slot) {
         RS_CALL(a->current(r->ctx));
         RS_CALL(a->h2d(rs_at(r, p->raw), r->ring[slot], p->batch_bytes, r->compute));
         if (c->graph) { RS_CALL(a->replay(r->graph, r->compute)); }
-        else if (ddp) {
-            if (!rs_forward(a, r, c, p) || !rs_backward(a, r, c, p)) return false;
-        } else if (!rs_compute(a, r, c, p)) return false;
+        else if (!rs_queue_run(e, r, 0, e->ends[ddp ? 1 : 2])) return false;
     }
     if (ddp && !rs_reduce(e, c->gpu_count)) return false;
     for (uint32_t i = 0; i < c->gpu_count; ++i) {
         RsRank *r = &e->rank[i];
         const RsLayer *last = &p->layers[RS_LAYERS - 1];
         RS_CALL(a->current(r->ctx));
-        if (ddp && !rs_update(a, r, c, p)) return false;
+        if (ddp && !rs_queue_run(e, r, e->ends[1], e->ends[2])) return false;
         size_t bytes = (size_t)last->ny * 4;
         RS_CALL(a->d2h(r->output, rs_at(r, last->pre), bytes, r->compute));
         if (c->train) RS_CALL(a->d2h((unsigned char *)r->output + bytes, rs_at(r, p->update_error), 4, r->compute));
@@ -492,10 +385,8 @@ static void rs_engine_close(RsEngine *e, const RsConfig *c) {
         if (r->comm_stream) a->sync(r->comm_stream);
         if (e->comm[i]) a->comm_destroy(e->comm[i]);
         if (r->graph) a->exec_destroy(r->graph);
-        for (unsigned j = 0; j < RS_LAYERS; ++j) {
-            rs_gemm_close(a, &r->fp8_forward[j]); rs_gemm_close(a, &r->forward[j]);
-            rs_gemm_close(a, &r->dw[j]); rs_gemm_close(a, &r->dx[j]);
-        }
+        for (unsigned j = 0; j < RS_LAYERS; ++j)
+            for (unsigned k = 0; k < RS_GEMMS; ++k) rs_gemm_close(a, &r->gemm[k * RS_LAYERS + j]);
         if (r->pref) a->pref_destroy(r->pref);
         if (r->lt) a->lt_destroy(r->lt);
         if (r->fp8_module) a->unload(r->fp8_module);

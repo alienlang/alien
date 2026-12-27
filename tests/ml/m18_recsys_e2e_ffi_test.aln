@@ -5,10 +5,12 @@
 ;;; Verifies zero-UND freestanding leaves, -Wall -Wextra -Werror standalone build, CLI/--run
 ;;; smoke checks, and the full Pure-Alien C-ABI verification suite (metrics, plan, ring, state,
 ;;; ALNCKPT, ALDW, path safety, telemetry sorting/JSON, and embedded PTX entry ABI).
+;;; On Linux it also runs the engine on a recording driver (tests/ml/recsys/recsys_e2e_trace_driver.aln).
 
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import crypto :as cr)
 
 ;; Thin C11 test shim bridging ext/ml/alien_recsys_e2e.c and its headers to Pure-Alien C-ABI.
 (def- recsys-abi-shim-src () -> str
@@ -17,10 +19,15 @@
       "#define main rs_e2e_disabled_main"
       "#include \"alien_recsys_e2e.c\""
       "#undef main"
-      "typedef struct { RsConfig c; RsPlan p; RsTensor t[RS_CHECKPOINT_TENSORS]; size_t off[RS_CHECKPOINT_TENSORS]; char arch[120]; } RsStateBox;"
-      "int32_t rs_shim_config_test(void) { return rs_config_test() ? 1 : 0; }"
-      "int32_t rs_shim_checkpoint_test(const char *dir) { return rs_checkpoint_test(dir) ? 1 : 0; }"
-      "int32_t rs_shim_shard_test(const char *dir) { return rs_shard_test(dir) ? 1 : 0; }"
+      "typedef struct { RsConfig c; RsPlan p; RsCkMetaRec t[RS_CHECKPOINT_TENSORS]; uint64_t at[RS_CHECKPOINT_TENSORS]; char strs[320];"
+      "                 int64_t slen; uint8_t *data; size_t total; } RsStateBox;"
+      "int32_t rs_shim_config(int32_t argc, char **argv, RsConfig *c) { return rs_config(argc, argv, c) ? 1 : 0; }"
+      "int32_t rs_shim_cfg_json(const char *text, RsConfig *c) { return rs_cfg_json(text, c) ? 1 : 0; }"
+      "int32_t rs_shim_checkpoint(const char *path, int32_t save, const RsCkMetaRec *m, uint64_t n, const char *strs, uint64_t slen, void *data) {"
+      "  return rs_checkpoint(path, save != 0, m, n, strs, slen, data) ? 1 : 0;"
+      "}"
+      "void *rs_shim_open(const char *path) { return rs_open_regular(path); }"
+      "int32_t rs_shim_shard_next(void *f, float *x, uint64_t *ids, float *lw) { return (int32_t)rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6); }"
       "int32_t rs_shim_plan_default(uint8_t *plan_out, uint8_t *cfg_out) {"
       "  RsConfig c; RsPlan p = {0};"
       "  if (!rs_config(0, NULL, &c) || !rs_plan(&p, &c)) return 0;"
@@ -33,30 +40,33 @@
       "}"
       "void *rs_shim_state_create(void) {"
       "  RsStateBox *b = (RsStateBox *)calloc(1, sizeof(*b));"
-      "  if (!b || !rs_config(0, NULL, &b->c) || !rs_plan(&b->p, &b->c)) { free(b); return NULL; }"
-      "  rs_embedding_name(b->arch, sizeof(b->arch), &b->c);"
-      "  rs_tensors(b->t, b->off, &b->c, &b->p, b->arch);"
-      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) {"
-      "    b->t[i].data = calloc(1, b->t[i].bytes);"
-      "    if (!b->t[i].data) { for (unsigned j = 0; j < i; ++j) free(b->t[j].data); free(b); return NULL; }"
-      "  }"
-      "  rs_initialize(b->t, &b->c, &b->p); return b;"
+      "  if (!b || !rs_config(0, NULL, &b->c) || !rs_plan(&b->p, &b->c) ||"
+      "      !rs_tensors(&b->c, &b->p, b->strs, b->t, b->at, &b->slen)) { free(b); return NULL; }"
+      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) b->total += b->t[i].bytes;"
+      "  b->data = calloc(1, b->total);"
+      "  if (!b->data || !rs_as_init(&b->c, &b->p, b->data, (int64_t)b->total)) { free(b->data); free(b); return NULL; }"
+      "  return b;"
       "}"
-      "void rs_shim_state_destroy(void *p) {"
-      "  RsStateBox *b = (RsStateBox *)p; if (!b) return;"
-      "  for (unsigned i = 0; i < RS_CHECKPOINT_TENSORS; ++i) free(b->t[i].data);"
-      "  free(b);"
-      "}"
-      "int32_t rs_shim_state_valid(void *p) { return rs_state_valid(((RsStateBox *)p)->t) ? 1 : 0; }"
-      "void *rs_shim_state_tensor_data(void *p, int32_t idx) {"
+      "void rs_shim_state_destroy(void *p) { RsStateBox *b = (RsStateBox *)p; if (b) { free(b->data); free(b); } }"
+      "int32_t rs_shim_state_valid(void *p) {"
       "  RsStateBox *b = (RsStateBox *)p;"
-      "  return (idx >= 0 && idx < RS_CHECKPOINT_TENSORS) ? b->t[idx].data : NULL;"
+      "  return rs_as_state_valid((const uint8_t *)b->t, (int64_t)sizeof(b->t), b->data, (int64_t)b->total) ? 1 : 0;"
+      "}"
+      "int32_t rs_shim_state_resized(void *p, int32_t idx, int32_t by) { /* moves by bytes from tensor idx to the next one */"
+      "  RsStateBox b = *(RsStateBox *)p; b.t[idx].bytes -= (uint64_t)by; b.t[idx + 1].bytes += (uint64_t)by;"
+      "  return rs_as_state_valid((const uint8_t *)b.t, (int64_t)sizeof(b.t), b.data, (int64_t)b.total) ? 1 : 0;"
+      "}"
+      "void *rs_shim_state_tensor_data(void *p, int32_t idx) {"
+      "  RsStateBox *b = (RsStateBox *)p; uint8_t *d = b->data;"
+      "  if (idx < 0 || idx >= RS_CHECKPOINT_TENSORS) return NULL;"
+      "  for (int32_t i = 0; i < idx; ++i) d += b->t[i].bytes;"
+      "  return d;"
       "}"
       "int32_t rs_shim_state_emb_name(void *p, float dm, char *out, size_t cap) {"
-      "  RsStateBox *b = (RsStateBox *)p; RsConfig c = b->c; c.dense_mean = dm;"
-      "  rs_embedding_name(out, cap, &c); return 1;"
+      "  RsStateBox b = *(RsStateBox *)p; b.c.dense_mean = dm;"
+      "  if (!rs_tensors(&b.c, &b.p, b.strs, b.t, b.at, &b.slen) || b.t[0].name_len >= cap) return 0;"
+      "  memcpy(out, b.strs, b.t[0].name_len); out[b.t[0].name_len] = 0; return 1;"
       "}"
-      "uint32_t rs_shim_bf16_u32(uint32_t bits) { float f; memcpy(&f, &bits, 4); return rs_bf16(f); }"
       "int32_t rs_shim_paths_safe(const char *sh, const char *sp, const char *ck, const char *oj) {"
       "  RsConfig c = { .shard = *sh ? sh : NULL, .spec = *sp ? sp : NULL,"
       "                 .ckpt_save = *ck ? ck : NULL, .out_json = *oj ? oj : NULL };"
@@ -64,8 +74,8 @@
       "}"
       "int32_t rs_shim_cfg_spec(const char *path) { RsConfig c = {0}; return rs_cfg_spec(path, &c) ? 1 : 0; }"
       "int32_t rs_shim_ckpt_load_dummy(const char *path) {"
-      "  unsigned char d = 0; RsTensor ft = {\"x\", \"u8\", 1, {1}, &d, 1};"
-      "  return rs_checkpoint(path, false, &ft, 1) ? 1 : 0;"
+      "  unsigned char d = 0; RsCkMetaRec ft = {.name_len = 1, .dtype_off = 1, .dtype_len = 2, .rank = 1, .shape = {1}, .bytes = 1, .has_data = 1};"
+      "  return rs_checkpoint(path, false, &ft, 1, \"xu8\", 3, &d) ? 1 : 0;"
       "}"
       "int32_t rs_shim_link(const char *a, const char *b) { return link(a, b); }"
       "int32_t rs_shim_unlink(const char *p) { return unlink(p); }"
@@ -113,8 +123,8 @@
       "const char *rs_shim_ptx(int32_t fp8) { return fp8 ? rs_fp8_ptx : rs_ptx; }"
       "int32_t rs_shim_kernel_count(int32_t fp8) { return fp8 ? RS_FP8_KERNELS : RS_KERNELS; }"
       "const char *rs_shim_kernel_name(int32_t fp8, int32_t i) {"
-      "  if (fp8) return (i >= 0 && i < RS_FP8_KERNELS) ? rs_fp8_names[i] : NULL;"
-      "  return (i >= 0 && i < RS_KERNELS) ? rs_kernel_names[i] : NULL;"
+      "  if (i < 0 || i >= (fp8 ? RS_FP8_KERNELS : RS_KERNELS)) return NULL;"
+      "  return rs_kernel_names[fp8 ? RS_KERNELS + i : i];"
       "}"
       "double rs_shim_ref_math(int32_t op, double a, double b) {"
       "  (void)b;"
@@ -190,13 +200,15 @@
              (audit-zero-und! "rt_ckpt_e2e_leaves.o" ce-o)
              (audit-zero-und! "rt_c7b_recsys_e2e_leaves.o" c7b-o))))))
 
-;; Builds standalone alien-recsys-e2e (-Wall -Wextra -Werror) and runs bounded CLI / --run smoke checks.
+;; Builds standalone alien-recsys-e2e (-Wall -Wextra -Werror; position-independent on Linux, where the recording driver needs
+;; the low addresses) and runs bounded CLI / --run smoke checks.
 (def- run-standalone-cli-smoke! ((cc-cmd (list str)) (cppf (list str)) (cf (list str))
                                   (ldf (list str)) (ldlibs (list str)) (leaf-o str) (math-o str) (ce-o str) (c7b-o str)
                                   (tsec i64) (tmp str))
     -> bool (!io !fs !fs-ro !exec !try)
   (let* ((bin (sh/path-join tmp "alien-recsys-e2e"))
-         (eff-cf (if (null cf) (list "-O2") cf))
+         (pie (if (equal (ch/host-target) "aarch64-apple-darwin") nil (list "-fPIE" "-pie")))
+         (eff-cf (append (if (null cf) (list "-O2") cf) pie))
          (cmd (append cc-cmd
                       (append cppf
                               (append eff-cf
@@ -236,6 +248,100 @@
            (print "[PASS] standalone alien-recsys-e2e CLI & --run smoke")
            t))))))
 
+;; ---------------------------------------------------------------------------
+;; Driver traces
+;; ---------------------------------------------------------------------------
+
+;; Replaces each @ in args by dir. An argument stays one argument, also when dir contains blanks.
+(def- fill-args ((args (list str)) (dir str)) -> (list str)
+  (if (null args) nil (cons (s/replace-all (car args) "@" dir) (fill-args (cdr args) dir))))
+
+;; Runs the engine in dir on the recording driver there, with the driver call number fail refused (0: none). Returns the exit
+;; status, stderr, trace and saved checkpoint as one text. An @ in args stands for dir.
+(def- trace-run ((bin str) (dir str) (args (list str)) (fail i64)) -> str (!fs !fs-ro !exec)
+  (let ((tr (sh/path-join dir "trace")) (ck (sh/path-join dir "ck")))
+    (sh/rm-rf tr)
+    (sh/rm-rf ck)
+    (let ((r (sh/exec-cmd (append (list "env" (cat "RS_TRACE=" tr) (cat "RS_FAIL=" (str fail)) (cat "LD_LIBRARY_PATH=" dir) bin
+                                        (cat "--ckpt-save=" ck))
+                                  (fill-args args dir))
+                          "")))
+      (cat "rc=" (str (at r 0)) "\n" (s/replace-all (at r 2) dir "T") (if (sh/file-p tr) (read-file tr) "no trace\n")
+           (if (sh/file-p ck) (cr/sha256-hex (read-file ck)) "no checkpoint") "\n"))))
+
+;; Digest of the runs that refuse driver call k..n.
+(def- fail-digest ((bin str) (dir str) (args (list str)) (k i64) (n i64) (acc str)) -> str (!fs !fs-ro !exec)
+  (if (fx> k n) acc
+    (fail-digest bin dir args (fx+ k 1) n (cr/sha256-hex (cat acc (trace-run bin dir args k))))))
+
+;; A model with different sizes, padded sizes and rates, so that a wrong one shows. The mean is not the inverse of the
+;; deviation, and the hidden layers are wider than the input.
+(def- odd-model () -> str
+  (cat "{\"dense\":50,\"hidden\":130,\"features\":40,\"tables\":3,\"rows\":90,\"dim\":20,\"pool\":5,\"lr\":0.002,\"sparse_lr\":0.03,"
+       "\"dense_mean\":0.5,\"dense_std\":4}"))
+
+;; Runs with their arguments and the SHA-256 of the run and of all its runs with one refused driver call. The digests were
+;; taken from the C implementation that built and submitted each launch itself.
+(def- trace-cases () -> (list (list any))
+  '(("train BF16" ("--batch=16" "--steps=2" "--warmup=1")
+     "fca2461ffec7ddfd05ec1e66ee29569af67010285706a5600181e5f343a81c56"
+     "e8e90301f37db9d97ff32f43dfd7e1c511aa3445037493de73435b41b942d12e")
+    ("resume from its checkpoint" ("--batch=16" "--ckpt-load=@/start" "--steps=1")
+     "0a25f7d258b52dc0064fadded0e05ef80eb48ed825b03983bc5a95d7f9911cda"
+     "e70ab8e4c10becb9e6fd5e478846998b3718301a56ba6b4af3ea24ec4ed2a9b4")
+    ("train FP8" ("--batch=16" "--dtype=fp8" "--steps=2")
+     "051cb8299335d3f21d41c201011c4a1a25bdcab4e08bbe3c96e98f7e7a77471a"
+     "e362a3dbc5c17ce56eb1fc83ef9259ada12f665bc24de71fc8a04112b0490cbc")
+    ("train FP8 graph" ("--batch=16" "--dtype=fp8" "--cuda-graph=1" "--steps=1")
+     "8c26b78b904519316dce95deb9ddb5b53e1ffc10c59077d7004860855dee86cf"
+     "6b28ef5a967641e9d4529681f90fc956843d7c025577ce3ca1fc7cf91fabbc92")
+    ("train BF16 on 2 devices" ("--batch=16" "--gpus=3,1" "--steps=1")
+     "189b51f026561812e56e5c4f0007af1968ce79af1583a1e7f27f69fa39e78b80"
+     "763afa0284154f92e94ecfa416f5132f643db7c9c78b61b3e149558e6ba11f3f")
+    ("train FP8 on an SM80 device" ("--batch=16" "--dtype=fp8" "--gpus=9" "--steps=1")
+     "cbebc6e2e7272b8dcb3fa7c6e352ee54c4cf19292628668bdfe2f8a16ea389fb"
+     "2160b8baf2de31780b9b81caa2a873eee16ad80aaefad1eb33bd716415ab688d")
+    ("serve BF16 graph" ("--batch=16" "--mode=serve" "--cuda-graph=1" "--steps=1")
+     "c94ebb030a1e098ea90c3ee6e901be57e9400a2db1fd684c08fd769bb73c53f8"
+     "7330c87d56841175a5e73713085688a17b3b6e90587b46838148912d5da783e8")
+    ("serve FP8 on 2 devices" ("--batch=16" "--mode=serve" "--dtype=fp8" "--gpus=0,1" "--steps=1")
+     "070f3c2154df59fc4ac79ad4655c23245a3dd757372271627d94849d9cdb3ffb"
+     "9244b6637daa8c5c6d13e70e3875ed58a63d5c75bd7c360364b87129feed21e8")
+    ("train BF16 on 2 devices, odd model" ("--batch=176" "--spec=@/odd.json" "--gpus=1,2" "--steps=1")
+     "f3d275a5d9310dae6d5f0a1bdc6bdf159d33b1e79aab6f53a4ae162632d69d79"
+     "1ce288b621cc8726626edf13e38b646fc542e042c67cd3ef9849b6c04c1cde43")
+    ("train FP8, odd model" ("--batch=176" "--spec=@/odd.json" "--dtype=fp8" "--steps=1")
+     "9df6dff04427025469e81f1211759db312d437adce4842ddb41e1e28df86dc38"
+     "4cd0ca4109b26d5359599c97de3a29540a8dae655184f2a61a4e9514fd89fd66")))
+
+;; Runs the cases from cs on; prints and counts mismatches. The checkpoint of the first case stays in dir/start.
+(def- check-traces! ((bin str) (dir str) (cs (list (list any))) (bad i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) bad
+    (let* ((c (car cs)) (name (str (nth 0 c))) (args (nth 1 c)) (one (trace-run bin dir args 0))
+           (_s (if (sh/file-p (sh/path-join dir "start")) t (sh/cp-file (sh/path-join dir "ck") (sh/path-join dir "start"))))
+           (d (cr/sha256-hex one)) (n (length (s/split-lines (read-file (sh/path-join dir "trace")))))
+           (f (fail-digest bin dir args 1 n ""))
+           (ok (and (s/starts-with one "rc=0\n") (equal d (nth 2 c)) (equal f (nth 3 c)))))
+      (if ok (print (cat "[PASS] trace: " name ": " (str n) " driver calls, each also refused once"))
+        (print-err (cat "[FAIL] trace: " name ": run " d ", refused calls " f)))
+      (check-traces! bin dir (cdr cs) (if ok bad (fx+ bad 1))))))
+
+;; Builds the recording driver under the three library names in tmp and compares all traces. RECSYS_TRACE_ENGINE names another
+;; engine to run instead of bin.
+(def- run-trace-checks! ((alien str) (bin str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((dir (sh/path-join tmp "trace")))
+    (if (equal (ch/host-target) "aarch64-apple-darwin")
+      (progn (print "[SKIP] trace: the recording driver needs Linux") t)
+      (let ((so (sh/path-join dir "libcuda.so.1")))
+        (sh/mkdir-p dir)
+        (write-file (sh/path-join dir "odd.json") (odd-model))
+        (and (ch/run-step! "build the recording driver"
+                           (list alien "--lib" "-O2" "--lib-dir" "lib" "--link-shared" so
+                                 "--file" "tests/ml/recsys/recsys_e2e_trace_driver.aln"))
+             (sh/cp-file so (sh/path-join dir "libcublasLt.so.13"))
+             (sh/cp-file so (sh/path-join dir "libnccl.so.2"))
+             (fx= (check-traces! (sh/getenv-or "RECSYS_TRACE_ENGINE" bin) dir (trace-cases) 0) 0))))))
+
 ;; Compiles leaves, standalone binary, and C-ABI suite inside tmp and executes all checks under bounded timeout.
 (def- run-suite! ((cc-cmd (list str)) (alien str) (want-vg bool)
                   (cppf (list str)) (cf (list str)) (ldf (list str)) (ldlibs (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -262,6 +368,7 @@
            ((not (build-and-audit-leaves! alien leaf-o math-o ce-o c7b-o)) nil)
            ((not (run-standalone-cli-smoke! cc-cmd cppf cf ldf ldlibs leaf-o math-o ce-o c7b-o tsec tmp))
             nil)
+           ((not (run-trace-checks! alien (sh/path-join tmp "alien-recsys-e2e") tmp)) nil)
            (t
             (progn
               (sh/mkdir-p scratch)

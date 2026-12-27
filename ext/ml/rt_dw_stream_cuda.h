@@ -98,7 +98,7 @@ static int dw_cuda_submit(rt_dw_stream_t *st, const DwHost *h, DwOutput *o) {
     DwCuda *cu = &st->cu;
     if (o->released && cu->cuStreamWaitEvent(cu->copy, o->consumed, 0)) return RT_DW_CUDA_ERROR;
     DwCudaSubmitPlan p;
-    (void)dw_fs_cuda_submit_plan(dw_plan_cptr(st), &st->cfg, cu->stage, cu->options, h, &o->view, &p);
+    (void)dw_fs_cuda_submit_plan(&st->plan, &st->cfg, cu->stage, cu->options, h, &o->view, &p);
     for (unsigned i = 0; i < RT_DW_COLUMNS; ++i)
         if (p.copy[2][i] &&
             cu->cuMemcpyHtoDAsync(p.copy[0][i], (const void *)(uintptr_t)p.copy[1][i], (size_t)p.copy[2][i], cu->copy))

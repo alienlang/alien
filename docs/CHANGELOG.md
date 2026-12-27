@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **RecSys E2E step from a prepared command list:** An Alien-S leaf now lists the driver commands of a step once, and C only
+  submits them for every device: 0.63x to 0.88x of the CPU time to submit the commands, 0.77x to 0.98x for a whole FP8 step,
+  on a driver that does nothing. Checkpoint
+  tensors, the seeded start and the state checks moved to Alien, and the quick self test keeps one pass over each part. A new
+  test compares driver calls, kernels and their modules, errors and checkpoints with the earlier C code, also with each driver
+  call refused once.
 - The Linux audio real-time tests now keep 44 C lines instead of 124. The interposer driver makes 18 of its 32
   negative calls directly from Alien, and C keeps the 14 whose symbol the fortified headers or the compiler choose.
   The forwarding check now runs all 32 calls outside a callback and compares each result. Reads take 4 bytes of
