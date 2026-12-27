@@ -157,11 +157,28 @@
          (f-res (expect-err "reserved \"app.aln\" fragment name rejected" app res-app inv)))
     (fx+ f-8ok (fx+ f-9cap (fx+ f-9src (fx+ f-dup f-res))))))
 
+;; Compile the guide's first Alien fence with the same fragments a reader uses.
+(def- test-doc-quickstart () -> i64 (!io !fs-ro)
+  (let* ((md (read-file "docs/touch-kit.md"))
+         (open (string-find md "```lisp\n" 0))
+         (start (fx+ open 8))
+         (end (if (fx< open 0) -1 (string-find md "\n```" start))))
+    (if (fx<= end start)
+      (chk nil "missing AlienTouch Kit quickstart fence")
+      (let ((app (sub md start end))
+            (frags (list
+                     (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
+                     (cons "tk_forms.aln" (read-file "lib/touch_kit/mob/tk_forms.aln")))))
+        (match (bun/kit-compile-mob-bundle app frags)
+          ((inc/IncOk _ ambc _ _) (chk (string-eq-at ambc 0 "AMBC") "quickstart AMBC"))
+          ((inc/IncErr _ msg) (chk nil (cat "quickstart: " msg))))))))
+
 ;; Entrypoint executing all bundle admission checks.
 (def xa-cli-main () -> i64 (!io !fs-ro)
   (let ((fails (fx+ (test-admission-rejections)
                     (fx+ (test-pass1-collisions)
-                         (fx+ (test-fragment-cap-and-names) (test-order-and-real-compile))))))
+                         (fx+ (test-fragment-cap-and-names)
+                              (fx+ (test-order-and-real-compile) (test-doc-quickstart)))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_bundle_admission (CAPS/|caps|/#!/prefix/Pass-1/cap<=8/dup/app.aln/8-frag AMBC)") 0)
       (progn (print-err (cat "[FAIL] test_bundle_admission: " (str fails) " failures")) 1))))

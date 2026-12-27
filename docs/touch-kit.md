@@ -117,7 +117,8 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
 
 ## Developer Quickstart: Composing an App with `touch_kit`
 
-Pick only the [`lib/touch_kit/mob/tk_*.aln`](../lib/touch_kit/mob/) fragments your screens need, compose them with [`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L177), and emit either `AMBC v1` mobile bytecode or a static AOT Wasm32 bundle:
+Save the example as `kit_app.aln` in the repository root. It uses the theme and forms
+fragments from [`lib/touch_kit/mob/`](../lib/touch_kit/mob/).
 
 ```lisp
 ;;; Minimal AlienTouch Kit app using tk_theme + tk_forms.
@@ -138,9 +139,21 @@ Pick only the [`lib/touch_kit/mob/tk_*.aln`](../lib/touch_kit/mob/) fragments yo
   (let* ((th (if (State-dark s) (tk-theme-dark) (tk-theme-light)))
          (btn (tk-button 10 (if (State-dark s) "Switch to Light" "Switch to Dark")
                          (TkTheme-accent th) (TkTheme-accent-fg th) t 1))
-         (tog (tk-toggle 11 "Alerts" (State-alerts s) (TkTheme-fg th) 2)))
-    (tk-screen 1 th (vec btn tog))))
+         (tog (tk-toggle 11 (State-alerts s) "Alerts" 2)))
+    (tk-root-box 1 th (vec (v-vstack 2 (default-style) (vec btn tog))))))
 ```
+
+Compile the app and its two fragments together to emit checked AMBC v1 bytecode:
+
+```sh
+cat kit_app.aln lib/touch_kit/mob/tk_theme.aln lib/touch_kit/mob/tk_forms.aln \
+  > /tmp/kit_app_bundle.aln
+./build/alien-run --lib-dir lib examples/touch/emit_bytecode.aln \
+  /tmp/kit_app_bundle.aln /tmp/kit_app.ambc
+```
+
+For a build script that tracks fragments separately, use
+[`kit-compose-mob-modules`](../lib/touch_kit/bundle.aln#L177).
 
 Compile and run the full 4-tab showcase (Feed, Controls Gallery, Sheets/Toasts/Nav, and Device/Offline Data):
 

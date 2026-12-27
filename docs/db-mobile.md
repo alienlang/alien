@@ -145,6 +145,8 @@ Alien drivers emit that target and format numbers through `strfromd`. The build 
 when the host doesn't qualify. The committed search and W7 results above still come from the earlier C drivers, so a
 refresh isn't directly interchangeable with them: document generation inside the bulk-load timer is a little cheaper
 in wall time now, and the compact query records also use much less memory when a run asks for very many queries.
+For the native size rows, put an `objcopy` that supports AArch64 ELF on `PATH`.
+The SVG generator requires those rows, which `size_report.aln` skips if the installed `objcopy` cannot read the objects.
 
 ```bash
 ./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json
@@ -195,7 +197,7 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
     Build native libraries with seal linked using `--with-seal` on `build_xcframework.aln` /
     `build_android_so.aln`.
 
-Reproduce exact per-module size attribution at any time with:
+Reproduce exact per-module size attribution with the same `objcopy` prerequisite:
 
 ```bash
 ./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json
@@ -268,20 +270,24 @@ Reproduce exact per-module size attribution at any time with:
 
 Package directory: [`ext/db_mobile/web/`](../ext/db_mobile/web/) (`package.json`, `index.mjs`, `index.d.ts`, [`worker.mjs`](../ext/db_mobile/web/worker.mjs), [`opfs_adapter.mjs`](../ext/db_mobile/web/opfs_adapter.mjs), `wasm_bridge.mjs`, [`admp_codec.mjs`](../ext/db_mobile/web/admp_codec.mjs)).
 
-Build all four zero-import Wasm profile bundles (`local`, `core`, `search`, `full`) into `ext/db_mobile/web/dist/`:
+From the repository root, build the zero-import Wasm profile bundles into
+`ext/db_mobile/web/dist/`:
 
 ```bash
 ./build/alien-run --lib-dir lib ext/db_mobile/web/build_wasm.aln
 ```
 
-Use from an ES module in a secure context (HTTPS or localhost) with WebAssembly tail calls, Web Locks, and OPFS sync access handles:
+Save this ES module beside the repository's `ext/` directory and load it from a
+page served over HTTPS or localhost. Use a browser with WebAssembly tail calls,
+Web Locks, and OPFS sync access handles. Run the create step once for a new
+database name.
 
 ```js
 import { AlienDBMobile } from './ext/db_mobile/web/index.mjs';
 
-const options = { name: 'notes_app', profile: 'core' };
+const name = 'notes_app';
 await AlienDBMobile.create({
-  ...options, durabilityMode: 'full',
+  name, profile: 'core', durabilityMode: 'full',
   tables: [{
     id: 1n, name: 'notes', version: 1n, pkColumn: 'id',
     columns: [
@@ -290,7 +296,9 @@ await AlienDBMobile.create({
     ],
   }],
 });
-const db = await AlienDBMobile.open({ ...options, requireWritable: true });
+const db = await AlienDBMobile.open({
+  name, profile: 'core', requireWritable: true,
+});
 try {
   const row = { pk: 1n, values: [1n, 'AlienDB Mobile'] };
   await db.write([{ kind: 'upsert', tableId: 1n, row }]);
@@ -304,6 +312,11 @@ try {
 ```
 
 Use `bigint` for signed 61-bit `i64` and unsigned 60-bit `u60` values. The SDK checks both ranges.
+
+For a TypeScript project, install the SDK as a local package
+(`npm install ./ext/db_mobile/web` from the repository root) and use
+`import { AlienDBMobile } from 'alien-db-mobile-web';`. The package export
+supplies the TypeScript declarations.
 
 **Incognito windows.** Chromium keeps OPFS in memory there and evicts it after 10 minutes without file activity.
 The next write then fails with `persist-failed` (Chromium's `InvalidStateError`) and the database is lost, even if
@@ -367,15 +380,26 @@ Build the self-contained iOS device + iOS Simulator + macOS `ios/build/AlienDBMo
 ./ext/db_mobile/ios/build_xcframework.aln --profile search
 ```
 
-Consume from Swift via the dedicated-pthread actor `AlienDB`:
+Use the dedicated-pthread actor `AlienDB` from an async Swift context. The
+example reads raw statistics from an existing `notes_app` database. To provision
+a new database, call `create(name:createRequest:)` with an encoded ADMQ create
+request before opening it.
 
 ```swift
 import AlienDBMobile
 
 let db = try AlienDB()
-let opened = try await db.open(name: "notes_app", requireWritable: true)
-let resp = try await db.execRaw(requestBytes)
-try await db.shutdown()
+do {
+    _ = try await db.open(name: "notes_app", requireWritable: true)
+    let request = try ADMQValue.encodeRequest(
+        opCode: AlienDBOpcode.stats.rawValue, body: .null)
+    let response = try await db.execRaw(request)
+    print(response.count)
+    try await db.shutdown()
+} catch {
+    try? await db.shutdown()
+    throw error
+}
 ```
 
 Storage lives strictly inside the app's private container at `Library/Application Support/AlienDB-Mobile-v1/` with `NSURLIsExcludedFromBackupKey` applied via [`ext/db_mobile/core/adm_apple_hooks.m`](../ext/db_mobile/core/adm_apple_hooks.m).
@@ -388,13 +412,27 @@ Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 
 ./ext/db_mobile/android/build_android_so.aln --profile search --api 26
 ```
 
-Consume from Kotlin coroutines via `com.alien.dbmobile.AlienDB`:
+Use `com.alien.dbmobile.AlienDB` from a Kotlin coroutine. As in the Swift
+example, provision `notes_app` with `create` and an encoded ADMQ create request
+before its first open.
 
 ```kotlin
-val db = AlienDB.create(context)
-val opened = db.open("notes_app", requireWritable = true)
-val resp = db.execRaw(requestBytes)
-db.shutdown()
+import android.content.Context
+import com.alien.dbmobile.AdmqValue
+import com.alien.dbmobile.AlienDB
+import com.alien.dbmobile.AlienDBOp
+
+suspend fun readStats(context: Context) {
+    val db = AlienDB.create(context)
+    try {
+        db.open("notes_app", requireWritable = true)
+        val request = AdmqValue.encodeRequest(AlienDBOp.STATS, AdmqValue.Null)
+        val response = db.execRaw(request)
+        println(response.size)
+    } finally {
+        db.shutdown()
+    }
+}
 ```
 
 Storage lives strictly inside `<Context.dataDir>/no_backup/AlienDB-Mobile-v1/` without invoking `getNoBackupFilesDir()` on the main thread.
@@ -530,13 +568,13 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
     live Mobile Safari WebKit on iOS 26.2 Simulator.
 - **Constant-Time Taint Audits (`alien-ir-verify --ct-check-all`)**: `4/4` checks passing on [`lib/db_mobile/seal.aln`](../lib/db_mobile/seal.aln) and `2/2` on [`lib/db_mobile/seal_key_wasm.aln`](../lib/db_mobile/seal_key_wasm.aln) across Level-A AIR-L and Level-B post-RA MIR (`-O1` and `-O2`).
 - **Formal Proofs (`make verify-db-mobile`)**: 85 public / 295 total Lean 4.36.0 theorems (`0 sorry`, `0 sorryAx`).
-- **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `./tools/scripts/check-test-hygiene.aln`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
+- **Sanitizers & Repo Gates**: `make test-sanitizers` (`UBSan-trap` + Valgrind 0 leaks), `./build/alien-test --only 0`, `make check-test-hygiene`, `./tools/scripts/sync-doc-links.aln --check`, `./build/alien-run --lib-dir lib bench/db_mobile/gen_svgs.aln -- --check`.
 
 ```bash
 make test-db-mobile
 make verify-db-mobile
 make test-sanitizers
 ./build/alien-test --only 0
-./tools/scripts/check-test-hygiene.aln
+make check-test-hygiene
 ./tools/scripts/sync-doc-links.aln --check
 ```

@@ -30,6 +30,7 @@ All commands below run from the repository root after building the Alien toolcha
   ```sh
   ./build/alien-run --lib-dir lib examples/touch/touch_cli.aln dev /tmp/my_touch_app/app.aln
   ```
+  Edit and save `app.aln`, then stop the dev process with Ctrl-C before packaging.
 - **Emit drop-in production packages for iOS, Android, and Web/PWA:**
   ```sh
   ./build/alien-run --lib-dir lib examples/touch/touch_cli.aln pack /tmp/my_touch_app/app.aln \
@@ -161,8 +162,12 @@ Every `touch_cli.aln build` and `touch_cli.aln pack` emits a compact `app.linema
   ```sh
   ./build/alien-run --lib-dir lib examples/touch/touch_cli.aln symbolicate /tmp/orbit_dist/web/app.linemap.tsv 1 0
   ```
-- **Inspect live state, layout boxes, 120 Hz physics, and 64-turn `AmDevTape` history:**
-  - Start `examples/touch/touch_dev_daemon.aln --inspect` during development for the local zero-CDN DevTools HUD (compiled out completely in release builds with `0 B` overhead).
+- **Generate a local DevTools snapshot of the starter app:**
+  ```sh
+  ./build/alien-run --lib-dir lib examples/touch/touch_dev_daemon.aln \
+    /tmp/my_touch_app/app.aln --inspect /tmp/orbit_inspect.html
+  ```
+  Open `/tmp/orbit_inspect.html` in a browser to inspect the generated layout and widget tree.
 
 ## 5. Production Release Checklist
 

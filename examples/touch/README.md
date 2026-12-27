@@ -25,7 +25,19 @@ build/alien-run -O2 examples/touch/touch_cli.aln test --quick
 
 ### Live reload
 
-`dev` requires a Linux `cc` and launches a local headless host with the real mobile runtime and mock UIKit adapter. Edit and save the named source file. The CLI polls its nanosecond mtime and inode at 1 ms intervals, compiles changed source to AMBC in-process, and sends the existing authenticated reload frame. Invalid edits do not replace the running app. Each `patched` line means the host acknowledged a successfully applied patch with a valid HMAC. `compile_us` measures AMBC emission; `detect_to_patch_us` measures detection to verified acknowledgment; `mtime_to_patch_us` estimates save-to-ack time, or reports `unknown` for unusable mtimes. The goals are under 5 ms for emission and under 10 ms end to end for small edits on loopback. Scheduling, app size, and transport can change those numbers. `--once` exits after one applied edit.
+`dev` builds the local Alien transport and launches a headless host that
+mounts checked AMBC with the AlienTouch desktop host. Edit and save the
+named source file. The CLI polls its nanosecond mtime and inode, compiles
+changed source to AMBC in-process, and sends the authenticated reload
+frame. Invalid edits do not replace the running app. Each `patched` line
+means the host acknowledged a successfully applied patch with a valid
+HMAC. `compile_us` measures AMBC emission; `detect_to_patch_us` measures
+detection to verified acknowledgment; `mtime_to_patch_us` estimates
+save-to-ack time, or reports `unknown` for unusable mtimes. The goals are
+under 5 ms for emission and under 10 ms end to end for small edits on
+loopback. Scheduling, app size, and transport can change those numbers.
+`--once` exits after one applied edit. Stop a continuous session with
+Ctrl-C before running the build and test commands.
 
 The CLI listens only on `127.0.0.1`. Use `--port N` for a stable port (the default, `0`, asks the OS for a free port). `--host-bin PATH` launches a custom development executable with arguments `PORT INITIAL_AMBC KEY_FILE` (a relative `PATH` is resolved from the current directory, and the host's standard output is forwarded to the CLI's standard error). The host must start from that AMBC, read the 32 raw bytes of the private key, connect to the CLI, and exit or disconnect when that socket closes. For an independently launched host, use `--key FILE` instead and provision the same 32-byte random key and initial AMBC to both sides. With an Android device, `adb reverse tcp:7331 tcp:7331` makes a CLI listening on port 7331 reachable from the device at `127.0.0.1:7331`; a simulator sharing the host loopback can connect directly. The bundled SDK activities do not open the development socket themselves. USB or simulator use requires a development host implementing this contract.
 
