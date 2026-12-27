@@ -361,7 +361,7 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
   Android arm64, with 29 hidden leaves, no undefined symbols and no dynamic exports. A rendered callback
   spends four direct calls to the new leaves plus one or two per chunk, and the C shell is 12 lines smaller than the
   core it replaced.
-- **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:
+- **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_legacy_mods/web_audio_dsp.aln`](../lib/browser/web_legacy_mods/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
     linked with both `adsp_native_leaf_s.o` and the hidden Typed Alien-S
