@@ -887,7 +887,7 @@
           (if (fx< n 0)
             (if (or (fx< sz 8) (not (fx= (u64->fx (u64-and (bytes-u64-at chunk 0) 4294967295)) 826757972)))
               (dec-err -1)
-              (let ((cnt (u64->fx (u64-and (u64-shr (bytes-u64-at chunk 0) 32) 4294967295))))
+              (let ((cnt (u64->fx (u64-shr (bytes-u64-at chunk 0) 32))))
                 (cond
                   ((fx= cnt 0)
                    (if (fx= sz 8)
@@ -927,21 +927,19 @@
                 (t (dec-go-cold vso tso (car chunks) -1 i 192 0 0 (cdr chunks) 0.0
                                 (bits->f64 (u64-or 0 0)) (bits->f64 (u64-or 16384 0)) stopdf)))))))))
 
-  ;; Rare wu >= 8192 (pt < 3 or step > 57 e.g. chunk.bin) d0+vreuse arm factored as macro to keep gorilla-dec-go <= 150 LOC.
+  ;; Reuse the shifted word for short windows with fewer than three trailing zeros.
   (defmacro dec-wu-rare (vso tso chunk n i p tv d chunks pv maskf winf stopd w0 wu lim8)
     `(if (u64>= ,wu 16384)
        (dec-go-cold ,vso ,tso ,chunk ,n ,i ,p ,tv ,d ,chunks ,pv ,maskf ,winf ,stopd)
-       (let ((step# (u64->w7 (u64-shr ,wu 6)))
-             (pt# (u64->fx (u64-and ,wu 63))))
-         (if (fx<= step# 57)
-           (let* ((t1# (fx+ ,tv ,d))
-                  (nv# (bits->f64 (u64-xor (f64->bits ,pv) (u64-and (u64-shr ,w0 (fx- 3 pt#)) (f64->bits ,maskf))))))
-             (gorilla-dec-go (f64-vec-set ,vso ,i nv#) (i64-vec-set ,tso ,i t1#)
-                             ,chunk ,n (fx+ ,i 1) (fx+ ,p step#) t1# ,d ,chunks nv# ,maskf ,winf ,stopd))
-           (let* ((t1# (fx+ ,tv ,d)) (m# (fx- step# 3))
-                  (nv# (bits->f64 (u64-xor (f64->bits ,pv) (u64-shl (read-u64-inline ,chunk (fx+ ,lim8 8) (fx+ ,p 3) m#) pt#)))))
-             (gorilla-dec-go (f64-vec-set ,vso ,i nv#) (i64-vec-set ,tso ,i t1#)
-                             ,chunk ,n (fx+ ,i 1) (fx+ ,p step#) t1# ,d ,chunks nv# ,maskf ,winf ,stopd))))))
+       (let* ((step# (u64->w7 (u64-shr ,wu 6)))
+              (pt# (u64->fx (u64-and ,wu 63)))
+              (x# (if (fx<= step# 57)
+                    (u64-and (u64-shr ,w0 (fx- 3 pt#)) (f64->bits ,maskf))
+                    (u64-shl (read-u64-inline ,chunk (fx+ ,lim8 8) (fx+ ,p 3) (fx- step# 3)) pt#)))
+              (t1# (fx+ ,tv ,d))
+              (nv# (bits->f64 (u64-xor (f64->bits ,pv) x#))))
+         (gorilla-dec-go (f64-vec-set ,vso ,i nv#) (i64-vec-set ,tso ,i t1#)
+                         ,chunk ,n (fx+ ,i 1) (fx+ ,p step#) t1# ,d ,chunks nv# ,maskf ,winf ,stopd))))
 
   ;; d0+vnew arm ((w0 & 7) == 6) factored as macro to keep gorilla-dec-go <= 150 LOC & <= 288 blocks.
   ;; Safe dgc-peek via read-u64-inline covers ALL sig 1..64 right up to chunk end (0 near-end escapes!).
@@ -971,7 +969,7 @@
         (if (or (fx< ,sz 24) (fx>= ,sz 536870912) (fx< ,i 0)
                 (not (fx= (u64->fx (u64-and (bytes-u64-at ,chunk 0) 4294967295)) 826757972)))
           (dec-go-cold ,vso ,tso ,chunk -1 ,i 192 0 0 ,chunks ,pv ,maskf ,winf ,stopd)
-          (let* ((cnt# (u64->fx (u64-and (u64-shr (bytes-u64-at ,chunk 0) 32) 4294967295)))
+          (let* ((cnt# (u64->fx (u64-shr (bytes-u64-at ,chunk 0) 32)))
                  (n2# (fx+ ,i cnt#))
                  (stop-n# (u64->fx (u64-and (f64->bits ,stopd) 67108863)))
                  (t0u# (bytes-u64-at ,chunk 8)))
@@ -992,8 +990,8 @@
        (t (dec-go-cold ,vso ,tso ,chunk ,n ,i ,p ,tv ,d ,chunks ,pv ,maskf ,winf ,stopd))))
 
   ;; @opt-hot Single-caller ZERO-CALL strictly self-tail-recursive __pwf Gorilla decode loop:
-  ;; - Only 3 top-of-loop branches on the hot path (i<n, bp>=0, bp<lim8); last-8-byte loads fall through cleanly and
-  ;;   truncated/corrupt cursors inject w0=15 (u1=100 escape -> dec-go-cold returns -2) with 0 hot-path lim computation!
+  ;; - While i < n, the cursor starts at a checked nonnegative offset and advances by positive token widths.
+  ;;   Last-word loads handle short tails. A cursor at or past the end enters the cold decoder via w0=15.
   ;; - Inline p=-1 next-chunk transition keeps ALL chunks 1..10,000+ inside 1 loop (O(1) Wasm32 stack at --stack-size=100!).
   (def- gorilla-dec-go ((vso !f64-vec) (tso !i64-vec) (chunk str) (n i64) (i i64) (p i64)
                         (tv i64) (d i64) (chunks (list str)) (pv f64) (maskf f64) (winf f64) (stopd f64)) -> (pair i64 (pair i64-vec f64-vec))
@@ -1003,9 +1001,9 @@
         (dec-chunk-done vso tso chunk (fx+ lim8 8) n i p tv d chunks pv maskf winf stopd)
         (let ((w0
                 (cond
-                  ((and (fx>= bp 0) (fx< bp lim8))
+                  ((fx< bp lim8)
                    (u64-shr (bytes-u64-at chunk bp) (fxand p 7)))
-                  ((or (fx< bp 0) (fx< lim8 16) (fx>= p (fxshl (fx+ lim8 8) 3)))
+                  ((fx>= bp (fx+ lim8 8))
                    (u64-or 15 0))
                   (t
                    (u64-shr (bytes-u64-at chunk lim8) (u64-or (fx- p (fxshl lim8 3)) 0))))))
@@ -1163,23 +1161,23 @@
                  (dec-go-cold vso tso chunk n i (fx+ p 192) tv d nil pv maskf winf (bits->f64 (u64-or n 0)))
                  (run-gorilla-dec-go vso tso chunk n i (fx+ p 192) tv d nil pv maskf winf (bits->f64 (u64-or n 0)))))))))))
 
-  ;; Shared single-chunk header decoder into pre-allocated (v0a, t0a) for gorilla-dec-one and gorilla-dec-one-tail.
+  ;; Both callers allocate equal-length output vectors with room for a checked, positive expect-n.
+  ;; Verify the wire count and payload length before decoding into those vectors.
   (def- dec-one-into ((v0a !f64-vec) (t0a !i64-vec) (chunk str) (expect-n i64)) -> (pair i64 (pair i64-vec f64-vec))
-    (let ((sz (len chunk)))
-      (if (or (fx< sz 24) (fx>= sz 536870912)
-              (not (fx= (u64->fx (u64-and (bytes-u64-at chunk 0) 4294967295)) 826757972)))
+    (let* ((sz (len chunk))
+           (head (if (and (fx>= sz 24) (fx< sz 536870912)) (bytes-u64-at chunk 0) (u64 0))))
+      (if (not (u64= (u64-and head 4294967295) 826757972))
         (dec-err -1)
-        (let ((cnt (u64->fx (u64-and (u64-shr (bytes-u64-at chunk 0) 32) 4294967295)))
-              (t0 (bytes-i64-at chunk 8)))
+        (let ((cnt (u64->fx (u64-shr head 32)))
+              (t0 (u64+ (bytes-u64-at chunk 8) 72057594037927936)))
           (cond
-            ((or (not (fx= cnt expect-n)) (fx< cnt 1) (fx> cnt 33554432)
-                 (fx> cnt (f64-vec-len v0a)) (fx> cnt (i64-vec-len t0a))
+            ((or (not (fx= cnt expect-n))
                  (fx> (fxshl (fx- cnt 1) 1) (fxshl (fx- sz 24) 3)))
              (dec-err -1))
-            ((not (and (fixnump t0) (fx= (fxshr (fx+ (fx+ t0 0) 72057594037927936) 57) 0)))
+            ((u64>= t0 144115188075855872)
              (dec-err 0))
             (t
-             (let* ((t0f (fx+ t0 0)) (v0 (bytes-f64-at chunk 16))
+             (let* ((t0f (fx- (u64->fx t0) 72057594037927936)) (v0 (bytes-f64-at chunk 16))
                     (max-safe (fx- (fxshl (fx- sz 24) 3) 64))
                     ((v1 !f64-vec) (f64-vec-set v0a 0 v0))
                     ((t1 !i64-vec) (i64-vec-set t0a 0 t0f))
