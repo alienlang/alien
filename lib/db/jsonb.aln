@@ -1301,19 +1301,40 @@
                 (kvs (kvs-remove (obj-extract-kvs s (AJNB-ROOT) 0 cnt nil) key nil)))
            (wrap-node (enc-object kvs)))))))
 
-  ;; Tail-recursively descend object path for deletion, then rebuild bottom-up in O(1) stack.
-  (def- del-path-loop ((s str) (off i64) (path (list str)) (frames (list PathFrame))) -> str
-    (if (or (null path) (not (fx= (byte s off) 7)))
-      (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames)
-      (let* ((seg (car path)) (rest (cdr path)) (cnt (bytes-u32-at s (fx+ off 5)))
-             (kvs (obj-extract-kvs s off 0 cnt nil)))
-        (if (null rest)
-          (rebuild-path-frames (enc-object (kvs-remove kvs seg nil)) frames)
-          (let ((voff (node-obj-get s off seg)))
-            (if (fx< voff 0)
-              (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames)
-              (del-path-loop s voff rest (cons (PFObj kvs seg) frames))))))))
+  ;; Tail-recursive prefix scan removing the element at index idx.
+  (def- elems-remove-acc ((xs (list str)) (idx i64) (rev (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse rev))
+      ((fx= idx 0) (rev-append-str rev (cdr xs)))
+      (t (elems-remove-acc (cdr xs) (fx- idx 1) (cons (car xs) rev)))))
 
-  ;; Immutably delete nested path from j (no-op if path absent or forged root) in O(1) stack.
+  ;; Tail-recursively descend a path of object keys and array indexes for deletion, then rebuild bottom-up in
+  ;; O(1) stack. A missing key, a non-integer or out-of-bounds index, or a scalar leaves the node unchanged.
+  (def- del-path-loop ((s str) (off i64) (path (list str)) (frames (list PathFrame))) -> str
+    (if (null path)
+      (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames)
+      (let ((seg (car path)) (rest (cdr path)) (tag (byte s off)))
+        (cond
+          ((fx= tag 7)
+           (let* ((cnt (bytes-u32-at s (fx+ off 5))) (kvs (obj-extract-kvs s off 0 cnt nil)))
+             (if (null rest)
+               (rebuild-path-frames (enc-object (kvs-remove kvs seg nil)) frames)
+               (let ((voff (node-obj-get s off seg)))
+                 (if (fx< voff 0)
+                   (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames)
+                   (del-path-loop s voff rest (cons (PFObj kvs seg) frames)))))))
+          ((fx= tag 6)
+           (let* ((cnt (bytes-u32-at s (fx+ off 5))) (pidx (parse-path-idx seg))
+                  (idx (cond ((null pidx) -1) ((fx< pidx 0) (fx+ cnt pidx)) (t pidx))))
+             (if (or (fx< idx 0) (fx>= idx cnt))
+               (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames)
+               (let ((elems (arr-extract-elems s off 0 cnt nil)))
+                 (if (null rest)
+                   (rebuild-path-frames (enc-array (elems-remove-acc elems idx nil)) frames)
+                   (del-path-loop s (node-arr-get s off idx) rest (cons (PFArr elems idx) frames)))))))
+          (t (rebuild-path-frames (sub s off (fx+ off (node-byte-len s off))) frames))))))
+
+  ;; Immutably delete the field or element at a nested path of object keys and array indexes (negative
+  ;; indexes count from the end), as with PostgreSQL `#-`; no-op if the path is absent or the root is forged.
   (def jsonb-delete-path ((j Jsonb) (path (list str))) -> Jsonb
     (let ((s (jsonb-raw j))) (if (not (jsonb-root-ok? s)) j (wrap-node (del-path-loop s (AJNB-ROOT) path nil))))))
