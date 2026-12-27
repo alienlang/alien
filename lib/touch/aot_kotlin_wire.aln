@@ -4,9 +4,8 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 
 (module touch.aot_kotlin_wire
-  (export emit-kotlin-wire)
-
-  ;; Emit RFC 6234 pure Kotlin SHA-256, schemaHashU64, LE readers, and ByteBuf writer.
+  (export emit-kotlin-wire kotlin-wire-parts)
+  ;; Emit RFC 6234 pure Kotlin SHA-256, schemaHashU64, LE readers, and ByteBuf writer; Emit iterative AMSD v1 descriptor validator and type-table indexer; Emit iterative Schedule-1 amStateConforms;
   (def- kt-wire-sha-buf () -> str
     "\n  private val SHA256_K: IntArray = intArrayOf(
     0x428a2f98, 0x71374491, 0xb5c0fbcf.toInt(), 0xe9b5dba5.toInt(), 0x3956c25b, 0x59f111f1, 0x923f82a4.toInt(), 0xab1c5ed5.toInt(),
@@ -60,11 +59,7 @@
     public fun i64(v: Long) {\n      ensure(8); var i = 0\n      while (i < 8) { buf[size++] = (v ushr (i * 8)).toByte(); i += 1 }\n    }
     public fun bytes(b: ByteArray, off: Int = 0, len: Int = b.size) {\n      if (len == 0) return
       ensure(len); System.arraycopy(b, off, buf, size, len); size += len\n    }
-    public fun toByteArray(): ByteArray = buf.copyOf(size)\n  }\n")
-
-  ;; Emit iterative AMSD v1 descriptor validator and type-table indexer.
-  (def- kt-wire-amsd () -> str
-    "\n  private class AmsdIndex(val d: ByteArray, val types: IntArray, val rootOff: Int)
+    public fun toByteArray(): ByteArray = buf.copyOf(size)\n  }\n\n  private class AmsdIndex(val d: ByteArray, val types: IntArray, val rootOff: Int)
   private class CtorMeta(val nameOff: Int, val fc: Int, val fieldsOff: Int)\n
   private fun sdCheckName(d: ByteArray, pos: Int): Int {\n    if (d.size - pos < 2) return -1\n    val nl = rdU16(d, pos)
     if (nl == 0 || nl > 255 || d.size - pos - 2 < nl) return -1\n    if (!utf8Valid(d, pos + 2, nl)) return -1\n    return pos + 2 + nl\n  }\n
@@ -93,11 +88,7 @@
   private fun sdAdtCtor(d: ByteArray, toff: Int, ctorIdx: Int): CtorMeta? {\n    var pos = sdSkipName(d, toff + 1); val cc = rdU16(d, pos); pos += 2
     if (ctorIdx < 0 || ctorIdx >= cc) return null\n    var c = 0\n    while (c < cc) {
       val noff = pos; pos = sdSkipName(d, pos); val fc = rdU16(d, pos); pos += 2\n      if (c == ctorIdx) return CtorMeta(noff, fc, pos)
-      var j = 0; while (j < fc) { pos = sdSkipTExpr(d, pos); j += 1 }\n      c += 1\n    }\n    return null\n  }\n")
-
-  ;; Emit iterative Schedule-1 amStateConforms.
-  (def- kt-wire-conforms () -> str
-    "\n  private class ConfFrame(val v: AlienVal, val tpos: Int, val depth: Int)\n
+      var j = 0; while (j < fc) { pos = sdSkipTExpr(d, pos); j += 1 }\n      c += 1\n    }\n    return null\n  }\n\n  private class ConfFrame(val v: AlienVal, val tpos: Int, val depth: Int)\n
   public fun amStateConforms(ctx: ExecCtx, state: AlienVal, desc: ByteArray) {\n    val ix = sdBuildIndex(desc)\n    val stack = java.util.ArrayList<ConfFrame>(32)
     stack.add(ConfFrame(state, ix.rootOff, 1))\n    var nodes = 0\n    while (stack.isNotEmpty()) {\n      val fr = stack.removeAt(stack.size - 1)
       if (fr.depth > AMST_MAX_DEPTH) throw AlienTrap(AmStatus.ERR_STATE_TOO_LARGE)\n      nodes += 1
@@ -125,8 +116,7 @@
             while (i < cm.fc) { fpos[i] = pos; pos = sdSkipTExpr(ix.d, pos); i += 1 }\n            i = cm.fc - 1
             while (i >= 0) { stack.add(ConfFrame(so.fields[i], fpos[i], fr.depth + 1)); i -= 1 }\n          }\n        }
         else -> throw AlienTrap(AmStatus.ERR_SCHEMA_MISMATCH)\n      }\n    }\n    ctx.chargeWork(nodes.toLong())\n  }\n")
-
-  ;; Emit iterative Schedule-1 amstEncode.
+  ;; Emit iterative Schedule-1 amstEncode; Emit amstHeader, cursor helpers, and Schedule-2 direct decode startNode helper; Emit iterative Schedule-2 amstDecodeDirect main loop; Emit iterative Schedule-3 amstDecodeAmstVal (exact AmstVal wrapper allocations);
   (def- kt-wire-amst-enc () -> str
     "\n  private class EncTask(val isName: Boolean, val nameOff: Int, val v: AlienVal, val tpos: Int, val depth: Int)\n
   public fun amstEncode(ctx: ExecCtx, state: AlienVal, desc: ByteArray): ByteArray {\n    val ix = sdBuildIndex(desc)
@@ -162,11 +152,7 @@
             out.bytes(ix.d, cm.nameOff, 2 + rdU16(ix.d, cm.nameOff)); out.u16(cm.fc)\n            val fpos = IntArray(cm.fc); var pos = cm.fieldsOff; var i = 0
             while (i < cm.fc) { fpos[i] = pos; pos = sdSkipTExpr(ix.d, pos); i += 1 }\n            i = cm.fc - 1
             while (i >= 0) { stack.add(EncTask(false, 0, so.fields[i], fpos[i], tk.depth + 1)); i -= 1 }\n          }\n        }
-        else -> throw AlienTrap(AmStatus.ERR_SCHEMA_MISMATCH)\n      }\n    }\n    ctx.chargeWork(nodes.toLong())\n    return out.toByteArray()\n  }\n")
-
-  ;; Emit amstHeader, cursor helpers, and Schedule-2 direct decode startNode helper.
-  (def- kt-wire-amst-dec-a () -> str
-    "\n  public class AmstHeader(public val schemaHash: Long, public val desc: ByteArray, public val valuesOff: Int)\n
+        else -> throw AlienTrap(AmStatus.ERR_SCHEMA_MISMATCH)\n      }\n    }\n    ctx.chargeWork(nodes.toLong())\n    return out.toByteArray()\n  }\n\n  public class AmstHeader(public val schemaHash: Long, public val desc: ByteArray, public val valuesOff: Int)\n
   public fun amstHeader(buf: ByteArray): AmstHeader {\n    if (buf.size < 20 || buf.size > AMST_MAX_BYTES) throw AlienTrap(AmStatus.ERR_INVALID)
     if (rdU32(buf, 0) != 0x54534D41L || rdU16(buf, 4) != 1 || rdU16(buf, 6) != 0) throw AlienTrap(AmStatus.ERR_INVALID)
     val sh = rdI64(buf, 8); val dl = rdU32(buf, 16)\n    if (dl > (buf.size - 20).toLong()) throw AlienTrap(AmStatus.ERR_INVALID)
@@ -200,11 +186,7 @@
     if (cur.rem() < 2 || cur.u16() != cm.fc) throw AlienTrap(AmStatus.ERR_SCHEMA_MISMATCH)\n    val stag = ((tidx + 1).toLong() shl 16) or found.toLong()
     if (cm.fc == 0) return mkStruct(ctx, stag, EMPTY_VALS)\n    val fpos = IntArray(cm.fc); var pos = cm.fieldsOff; var i = 0
     while (i < cm.fc) { fpos[i] = pos; pos = sdSkipTExpr(ix.d, pos); i += 1 }
-    frames.add(DecDirectFrame(7, stag, 0, fpos, IntArray(0), depth + 1, Array(cm.fc) { AlienVal.NilVal }, 0))\n    return null\n  }\n")
-
-  ;; Emit iterative Schedule-2 amstDecodeDirect main loop.
-  (def- kt-wire-amst-dec-b () -> str
-    "\n  public fun amstDecodeDirect(ctx: ExecCtx, buf: ByteArray, desc: ByteArray): AlienVal {\n    val hdr = amstHeader(buf)
+    frames.add(DecDirectFrame(7, stag, 0, fpos, IntArray(0), depth + 1, Array(cm.fc) { AlienVal.NilVal }, 0))\n    return null\n  }\n\n  public fun amstDecodeDirect(ctx: ExecCtx, buf: ByteArray, desc: ByteArray): AlienVal {\n    val hdr = amstHeader(buf)
     if (!hdr.desc.contentEquals(desc)) throw AlienTrap(AmStatus.ERR_SCHEMA_MISMATCH)\n    val ix = sdBuildIndex(desc); val cur = InCur(buf, hdr.valuesOff)
     val frames = java.util.ArrayList<DecDirectFrame>(32); var nodes = 0\n    fun startNode(tpos: Int, depth: Int): AlienVal? {
       if (depth > AMST_MAX_DEPTH) throw AlienTrap(AmStatus.ERR_STATE_TOO_LARGE)
@@ -231,11 +213,7 @@
             var acc: AlienVal = AlienVal.NilVal; var i = top.items.size - 1\n            while (i >= 0) { acc = mkPair(ctx, top.items[i], acc); i -= 1 }; acc
           }\n          5 -> mkVec(ctx, top.items)\n          else -> mkStruct(ctx, top.tag, top.items)\n        }
         if (frames.isEmpty()) { rootRes = built } else {\n          val par = frames[frames.size - 1]; par.items[par.idx] = built; par.idx += 1\n        }\n      }
-    }\n    if (cur.pos != buf.size) throw AlienTrap(AmStatus.ERR_INVALID)\n    return rootRes ?: throw AlienTrap(AmStatus.ERR_INVALID)\n  }\n")
-
-  ;; Emit iterative Schedule-3 amstDecodeAmstVal (exact AmstVal wrapper allocations).
-  (def- kt-wire-amst-dec-val () -> str
-    "\n  private class DecGenFrame(\n    val kind: Int, val head0: AlienVal, val head1: AlienVal, val depth: Int,
+    }\n    if (cur.pos != buf.size) throw AlienTrap(AmStatus.ERR_INVALID)\n    return rootRes ?: throw AlienTrap(AmStatus.ERR_INVALID)\n  }\n\n  private class DecGenFrame(\n    val kind: Int, val head0: AlienVal, val head1: AlienVal, val depth: Int,
     val items: Array<AlienVal>, var curFname: AlienVal, var idx: Int\n  )\n
   private fun amstWrap(ctx: ExecCtx, ctor: Int, fs: Array<AlienVal>): AlienVal =\n    mkStruct(ctx, (AMST_TYPE_ID shl 16) or ctor.toLong(), fs)\n
   public fun amstDecodeAmstVal(ctx: ExecCtx, buf: ByteArray): AlienVal {\n    val hdr = amstHeader(buf); val cur = InCur(buf, hdr.valuesOff)
@@ -269,8 +247,7 @@
           par.items[par.idx] = if (par.kind == 6) { val pr = mkPair(ctx, par.curFname, built); par.curFname = AlienVal.NilVal; pr } else built
           par.idx += 1\n        }\n      }\n    }\n    if (cur.pos != buf.size) throw AlienTrap(AmStatus.ERR_INVALID)
     return rootRes ?: throw AlienTrap(AmStatus.ERR_INVALID)\n  }\n")
-
-  ;; Emit AMEV v1 structs, amDeepLinkRouteValid, and amValidImageUri.
+  ;; Emit AMEV v1 structs, amDeepLinkRouteValid, and amValidImageUri; Emit exact amAmevDecodeProfile matching ext/touch/core/am_codec.c:105-290;
   (def- kt-wire-amev () -> str
     "\n  public class AmEvHdr(public val flags: Int, public val viewEpoch: Long, public val lastAppliedFrameSeq: Long, public val eventCount: Int)
   public class AmEvRec(
@@ -299,11 +276,7 @@
     val pLen = n - slash\n    if (pLen == 1) return uri[slash].toInt() == 47\n    if (uri[n - 1].toInt() == 47) return false\n    var pi = slash + 1
     while (pi < n) {\n      val st = pi\n      while (pi < n && uri[pi].toInt() != 47) { if (!pathCh(uri[pi].toInt() and 0xFF)) return false; pi += 1 }
       val sl = pi - st\n      if (sl == 0 || (sl == 1 && uri[st].toInt() == 46) || (sl == 2 && uri[st].toInt() == 46 && uri[st + 1].toInt() == 46)) return false
-      if (pi < n) pi += 1\n    }\n    return true\n  }\n")
-
-  ;; Emit exact amAmevDecodeProfile matching ext/touch/core/am_codec.c:105-290.
-  (def- kt-wire-amev-dec () -> str
-    "\n  private fun amevKindHasStr(k: Int): Boolean = k == 4 || k == 9 || k == 14 || k == 18\n
+      if (pi < n) pi += 1\n    }\n    return true\n  }\n\n  private fun amevKindHasStr(k: Int): Boolean = k == 4 || k == 9 || k == 14 || k == 18\n
   public fun amAmevDecodeProfile(profile: Int, buf: ByteArray): DecodedAmev {
     if (profile !in 0..2 || buf.size < 20 || buf.size > 1048576) throw AlienTrap(AmStatus.ERR_INVALID)
     if (rdU32(buf, 0) != 0x56454D41L || rdU16(buf, 4) != 1) throw AlienTrap(AmStatus.ERR_INVALID)\n    val flags = rdU16(buf, 6)
@@ -366,7 +339,6 @@
     if (kind != 6 && kind != 1 && kind != 13 && aux != 0L) throw AlienTrap(AmStatus.ERR_INVALID)
     val a1u = a1 and 0xFFFFFFFFL; val a3u = a3 and 0xFFFFFFFFL; val a4u = a4 and 0xFFFFFFFFL
     validateAmevRecord(profile, kind, target, handler, a0, a1u, a1u.toInt(), a2, a3u.toInt(), a4u, aux, str)\n  }\n")
-
   ;; Emit persistent 8 MiB AlienTurnRunner and kernel callback bridge.
   (def- kt-wire-runner ((app-name str)) -> str
     (cat "\n  public class KernelCallbacks(
@@ -399,8 +371,7 @@
         return job.resultVal as T\n      } finally { job.lock.unlock() }\n    }\n
     public override fun close() {\n      lock.lock()\n      try { closed = true; queueChanged.signalAll() } finally { lock.unlock() }
       try { worker.join(2000L) } catch (_: InterruptedException) {}\n    }\n  }\n"))
-
-  ;; Emit Layer A persistent wire-ID routing structures and reconciliation logic.
+  ;; Emit Layer A persistent wire-ID routing structures and reconciliation logic; Emit exact C11 1D flex solver and cross-axis line helpers (am_layout.c parity); Emit exact C11 flex justify position and wrapped line placement helpers;
   (def- kt-wire-routing () -> str
     "\n  public class WireNode(
     public val wireId: Long,
@@ -452,11 +423,7 @@
   private fun wireIdentEq(a: WireNode, bKind: Int, bKey: Long, bField: Long, bList: Long, bNat: ByteArray?): Boolean {
     if (a.kind != bKind || a.effectiveKey != bKey) return false\n    if (bKind == 6 && a.fieldId != bField) return false
     if (bKind == 9 && a.listId != bList) return false\n    if (bKind == 12) {\n      val an = a.nativeKind
-      if (an == null || bNat == null) return an == null && bNat == null\n      if (!an.contentEquals(bNat)) return false\n    }\n    return true\n  }\n")
-
-  ;; Emit exact C11 1D flex solver and cross-axis line helpers (am_layout.c parity).
-  (def- kt-wire-flex () -> str
-    "\n  internal class LayNode(val vn: AlienVNode, val kids: List<LayNode>) {\n    var bw: Int = 0; var iw: Int = 0; var w: Int = 0
+      if (an == null || bNat == null) return an == null && bNat == null\n      if (!an.contentEquals(bNat)) return false\n    }\n    return true\n  }\n\n  internal class LayNode(val vn: AlienVNode, val kids: List<LayNode>) {\n    var bw: Int = 0; var iw: Int = 0; var w: Int = 0
     var bh: Int = 0; var ih: Int = 0; var h: Int = 0\n    var wrapLine: Int = 0; var contentH: Long = 0L\n  }\n
   internal fun layCheckQ4(v: Long): Int {\n    if (v < 0L || v > 536870911L) throw AlienTrap(AmStatus.ERR_OVERFLOW)\n    return v.toInt()\n  }\n
   internal fun layCheckXY(x: Long, y: Long) {\n    if (x < -536870912L || x > 536870911L || y < -536870912L || y > 536870911L) throw AlienTrap(AmStatus.ERR_OVERFLOW)
@@ -478,11 +445,7 @@
     if (al == 3) return inner.coerceIn(mn, mx)\n    return kotlin.math.min(intr, inner).coerceIn(mn, mx)\n  }\n
   internal fun layCrossPos(ps: AmLayoutStyle, cs: AmLayoutStyle, inner: Long, size: Long): Long {
     val al = if (cs.alignSelf != 255) cs.alignSelf else ps.alignItems
-    return when (al) { 1 -> java.lang.Math.floorDiv(inner - size, 2L); 2 -> inner - size; else -> 0L }\n  }\n")
-
-  ;; Emit exact C11 flex justify position and wrapped line placement helpers.
-  (def- kt-wire-pos () -> str
-    "\n  internal fun layFlexPositions(sizes: LongArray, inner: Long, gap: Long, justify: Int): LongArray {
+    return when (al) { 1 -> java.lang.Math.floorDiv(inner - size, 2L); 2 -> inner - size; else -> 0L }\n  }\n\n  internal fun layFlexPositions(sizes: LongArray, inner: Long, gap: Long, justify: Int): LongArray {
     val n = sizes.size; val out = LongArray(n); if (n == 0) return out
     var used = gap * (n - 1).toLong(); for (v in sizes) used += v; val left = (inner - used).coerceAtLeast(0L)
     var pos = when (justify) { 1 -> left / 2L; 2 -> left; else -> 0L }\n    if (justify == 3 && n >= 2 && left > 0L) {
@@ -523,8 +486,7 @@
           if (rem > 0L && sz[i] < mx[i]) { sz[i] += 1L; rem -= 1L; prog = true }
           else if (rem < 0L && sz[i] > mn[i]) { sz[i] -= 1L; rem += 1L; prog = true }\n        }\n        if (!prog) break\n      }\n    }
     return IntArray(n) { i -> layCheckQ4(sz[i]) }\n  }\n")
-
-  ;; Emit exact C11 Pass 1 width layout helpers (buildLayTree, layRound1Iw, layAssignW).
+  ;; Emit exact C11 Pass 1 width layout helpers (buildLayTree, layRound1Iw, layAssignW); Emit exact C11 Pass 2 height layout helpers (layRound2Ih, layAssignH, layoutRoot, renumberWireTree); Emit layoutRoot, collectOldLists, and renumberWireTree helpers; Emit Layer A C-arena order helper for lazy list preparation;
   (def- kt-wire-layout () -> str
     "\n  internal fun buildLayTree(vn: AlienVNode): LayNode {\n    val ks = java.util.ArrayList<LayNode>()
     if (vn.kind != 9) for (ch in vn.children) { val cv = (ch as? AlienVal.VNodeVal)?.n; if (cv != null) ks.add(buildLayTree(cv)) }\n    return LayNode(vn, ks)\n  }\n
@@ -551,11 +513,7 @@
         val sub = flexResolve1D(base.copyOfRange(lineStart, cn), mn.copyOfRange(lineStart, cn), mx.copyOfRange(lineStart, cn),
                                 gr.copyOfRange(lineStart, cn), sh.copyOfRange(lineStart, cn), inner.toLong(), s.gapQ4.toLong())
         for (k in sub.indices) ws[lineStart + k] = sub[k]\n        for (i in 0 until cn) layAssignW(nd.kids[i], ws[i])\n      }\n      return\n    }
-    for (c in nd.kids) { val cs = c.vn.style; layAssignW(c, layCrossSize(s, cs, cs.wQ4, c.iw, inner, cs.minWQ4, cs.maxWQ4)) }\n  }\n")
-
-  ;; Emit exact C11 Pass 2 height layout helpers (layRound2Ih, layAssignH, layoutRoot, renumberWireTree).
-  (def- kt-wire-layout-b () -> str
-    "\n  internal fun layRound2Ih(nd: LayNode) {\n    val vn = nd.vn; val s = vn.style; var content = 0L\n    val col = (vn.kind == 1 || vn.kind == 8)
+    for (c in nd.kids) { val cs = c.vn.style; layAssignW(c, layCrossSize(s, cs, cs.wQ4, c.iw, inner, cs.minWQ4, cs.maxWQ4)) }\n  }\n\n  internal fun layRound2Ih(nd: LayNode) {\n    val vn = nd.vn; val s = vn.style; var content = 0L\n    val col = (vn.kind == 1 || vn.kind == 8)
     val wh = (vn.kind == 2 && (s.layoutFlags and 3) != 0 && nd.kids.isNotEmpty())\n    var curLH = 0L; var prevL = 0\n    for (i in nd.kids.indices) {
       val c = nd.kids[i]; layRound2Ih(c); val ch = c.ih.toLong()\n      if (wh) {\n        val ln = c.wrapLine\n        if (i == 0) { prevL = ln; curLH = ch }
         else if (ln != prevL) { content += curLH + (if (prevL > 0) s.gapQ4.toLong() else 0L); prevL = ln; curLH = ch }\n        else if (ch > curLH) curLH = ch
@@ -608,11 +566,7 @@
         for (i in 0 until cn) { val c = nd.kids[i]; val cs = c.vn.style; val l = cCol[i]; layAssignH(c, hs[i], scaleQ4); layCheckXY(s.padLeftQ4.toLong() + cx[l] + layCrossPos(s, cs, csz[l], c.w.toLong()), s.padTopQ4.toLong() + pos[i]) }
       }\n      return\n    }
     for (c in nd.kids) { val cs = c.vn.style; val chh = layCrossSize(s, cs, cs.hQ4, c.ih, ih, cs.minHQ4, cs.maxHQ4); layAssignH(c, chh, scaleQ4); layCheckXY(s.padLeftQ4.toLong() + layCrossPos(s, cs, iw, c.w.toLong()), s.padTopQ4.toLong() + layCrossPos(s, cs, ih.toLong(), chh.toLong())) }
-  }\n")
-
-  ;; Emit layoutRoot, collectOldLists, and renumberWireTree helpers.
-  (def- kt-wire-renumber () -> str
-    "\n  internal fun layoutRoot(vn: AlienVNode, W: Int, H: Int, scaleQ4: Int = 16): LayNode {
+  }\n\n  internal fun layoutRoot(vn: AlienVNode, W: Int, H: Int, scaleQ4: Int = 16): LayNode {
     val nd = buildLayTree(vn); layRound1Iw(nd); layAssignW(nd, W); layRound2Ih(nd); layAssignH(nd, H, scaleQ4); return nd\n  }
   internal fun collectOldLists(wn: WireNode, out: HashMap<Long, WireNode>) {
     if (wn.kind == 9) out[wn.listId] = wn; for (c in wn.children) collectOldLists(c, out)\n  }
@@ -621,16 +575,11 @@
       val wid = nextId; nextId += 1L; val nk = wn.children.map { walk(it) }; val nr = wn.rowChildren.map { walk(it) }
       val nwn = WireNode(wid, wn.vnode, wn.effectiveKey, wn.nativeKind, 0L, 0L, 0L, wn.scrollY, wn.maxScroll, wn.jumpSeq, nk, nr)\n      byId[wid] = nwn; return nwn
     }\n    val nm = oldTree.mainRoot?.let { walk(it) }; val ns = oldTree.screens.map { WireScreen(it.screenId, it.presKind, it.title, walk(it.root)) }
-    return WireTree(nm, ns, byId, nextId)\n  }\n")
-
-  ;; Emit Layer A C-arena order helper for lazy list preparation.
-  (def- kt-wire-arena () -> str
-    "\n  internal class PreparedList(val lw: LazyWinOut, val rows: List<AlienVNode>)\n
+    return WireTree(nm, ns, byId, nextId)\n  }\n\n  internal class PreparedList(val lw: LazyWinOut, val rows: List<AlienVNode>)\n
   internal fun collectArenaOrder(root: LayNode, out: java.util.ArrayList<LayNode>) {\n    val slots = java.util.ArrayList<LayNode>()\n    slots.add(root)
     fun fill(node: LayNode) {\n      val base = slots.size\n      for (k in node.kids) slots.add(k)\n      for (i in 0 until node.kids.size) fill(slots[base + i])
     }\n    fill(root)\n    out.addAll(slots)\n  }\n")
-
-  ;; Emit Layer A persistent wire-ID reconciliation builder.
+  ;; Emit Layer A persistent wire-ID reconciliation builder;
   (def- kt-wire-builder () -> str
     "\n  private class WireBuilder(
     private val fullReset: Boolean, startNextId: Long,
@@ -705,8 +654,7 @@
               if (wireIdentEq(osc.root, sc.root.kind, sc.root.key, sc.root.fieldId, sc.root.listId, vnodeNativeKind(sc.root))) scOld = osc.root\n              break
             }\n          }\n        }\n        newScreens.add(WireScreen(sc.screenId, sc.presKind, sc.title, buildNode(scLays[idx], scOld, null)))\n      }
       return WireTree(newMain, newScreens, byId, nextId)\n    }\n  }\n")
-
-  ;; Emit Layer A HeadlessSession data structures, constructor, and viewport/insets/update helpers.
+  ;; Emit Layer A HeadlessSession data structures, constructor, and viewport/insets/update helpers;
   (def- kt-wire-session-a () -> str
     "\n  public class SampleReq(public val listId: Long, public val rowIndices: LongArray)
   public class SampledRow(public val idx: Long, public val rc: Int, public val vnode: AlienVNode?)
@@ -783,8 +731,7 @@
       val ev = mkStruct(ctx, (EVENT_TYPE_ID shl 16) or r.kind.toLong(), evFs)\n      val res = cb.entryUpdate(ctx, curState, ev)
       val pr = (res as? AlienVal.PairVal)?.p ?: throw AlienTrap(AmStatus.ERR_INVALID)\n      collectEffects(ctx, pr.cdr, idBox, stagedPending, batch)
       amStateConforms(ctx, pr.car, cb.schemaDesc)\n      return pr.car\n    }\n")
-
-  ;; Emit Layer A HeadlessSession row sampling, processEvent, and stepAmev.
+  ;; Emit Layer A HeadlessSession row sampling, processEvent, and stepAmev; Emit HeadlessSession processEvent and atomic migrateFromSnapshot; Emit ATOB v2 VNode field and iterative subtree writers inside AtobSerializer;
   (def- kt-wire-session-b () -> str
     "\n    private fun sampleRequestedRows(reqs: List<SampleReq>, state: AlienVal): List<SampledList> {\n      val lc = if (reqs.size > 16) 16 else reqs.size
       val out = java.util.ArrayList<SampledList>(lc)\n      var i = 0\n      while (i < lc) {\n        val rq = reqs[i]
@@ -847,11 +794,7 @@
         if (fullReset) { committedViewEpoch = nextViewEpoch; nextViewEpoch += 1L; committedFrameSeq = 1L }\n        else { committedFrameSeq += 1L }
         hasTree = true
         TurnOutput(AmStatus.OK, committedViewEpoch, committedCodeEpoch, encodeCommittedAmst(), batch.effects, newWire, sampleRequestedRows(sampleReqs, committedState))
-      } catch (t: AlienTrap) { failOutput(t.code, sampleReqs) }\n    }\n")
-
-  ;; Emit HeadlessSession processEvent and atomic migrateFromSnapshot.
-  (def- kt-wire-session-c () -> str
-    "\n    private fun processEvent(\n      ctx: ExecCtx, r: AmEvRec, allowUi: Boolean, curState: AlienVal, stagedVp: ViewportState,
+      } catch (t: AlienTrap) { failOutput(t.code, sampleReqs) }\n    }\n\n    private fun processEvent(\n      ctx: ExecCtx, r: AmEvRec, allowUi: Boolean, curState: AlienVal, stagedVp: ViewportState,
       idBox: EffectIdBox, stagedPending: MutableSet<PendingAsyncKey>, batch: AmefBatchState,
       stagedEdits: MutableMap<Long, Long>, stagedScrolls: MutableMap<Long, StagedScroll>, stagedSvs: MutableMap<Long, Long>\n    ): AlienVal {\n      when (r.kind) {
         1 -> { admitViewport(stagedVp, r); return curState }\n        13 -> throw AlienTrap(AmStatus.ERR_INVALID)\n        14, 19 -> {
@@ -888,11 +831,7 @@
         TurnOutput(AmStatus.OK, committedViewEpoch, committedCodeEpoch, encodeCommittedAmst(), emptyList(), newWire, sampleRequestedRows(sampleReqs, committedState))
       } catch (t: AlienTrap) { failOutput(t.code, sampleReqs) }\n    }\n
     public fun invalidTurn(): TurnOutput = runner.runSync { failOutput(AmStatus.ERR_INVALID, emptyList()) }\n
-    public override fun close() { runner.close() }\n  }\n")
-
-  ;; Emit ATOB v2 VNode field and iterative subtree writers inside AtobSerializer.
-  (def- kt-wire-atob-a () -> str
-    "\n  public object AtobSerializer {
+    public override fun close() { runner.close() }\n  }\n\n  public object AtobSerializer {
     public const val ENGINE_ID_KOTLIN: Int = 5
     public const val MAX_TURN_BYTES: Int = 16 * 1024 * 1024\n
     private fun writeVNodeFields(out: ByteBuf, wireId: Long, vn: AlienVNode, childCount: Int,
@@ -914,8 +853,7 @@
       while (stack.isNotEmpty()) {\n        val vn = stack.removeAt(stack.size - 1)\n        writeVNodeFields(out, 0L, vn, vn.children.size, 0L, 0L, 0L)
         var i = vn.children.size - 1\n        while (i >= 0) {\n          val cv = (vn.children[i] as? AlienVal.VNodeVal)?.n\n          if (cv != null) stack.add(cv)
           i -= 1\n        }\n      }\n    }\n")
-
-  ;; Emit ATOB v2 turn/trace serializer and ATSC v1 script runner closing AtobSerializer.
+  ;; Emit ATOB v2 turn/trace serializer and ATSC v1 script runner closing AtobSerializer;
   (def- kt-wire-atob-b () -> str
     "\n    public fun serializeTurn(turnIdx: Int, turn: TurnOutput): ByteArray {\n      val b = ByteBuf(512, MAX_TURN_BYTES)
       b.u32(turnIdx.toLong()); b.i32(turn.status)\n      b.u32(turn.viewEpoch); b.u32(turn.codeEpoch)
@@ -947,30 +885,7 @@
           1 -> session.stepAmev(pbytes, reqs)\n          2 -> session.migrateFromSnapshot(pbytes, reqs)\n          else -> session.invalidTurn()\n        }
         turns.add(out)\n        c += 1\n      }\n      if (cur.pos != script.size) throw AlienTrap(AmStatus.ERR_INVALID)\n      return serializeTrace(turns)\n    }
   }\n")
-
-  ;; Emit the complete Kotlin wire, turn engine, ATSC runner, and ATOB serializer body.
-  (def emit-kotlin-wire ((app-name str)) -> str
-    (bytes-concat
-     (list (kt-wire-sha-buf)
-           (kt-wire-amsd)
-           (kt-wire-conforms)
-           (kt-wire-amst-enc)
-           (kt-wire-amst-dec-a)
-           (kt-wire-amst-dec-b)
-           (kt-wire-amst-dec-val)
-           (kt-wire-amev)
-           (kt-wire-amev-dec)
-           (kt-wire-runner app-name)
-           (kt-wire-routing)
-           (kt-wire-flex)
-           (kt-wire-pos)
-           (kt-wire-layout)
-           (kt-wire-layout-b)
-           (kt-wire-renumber)
-           (kt-wire-arena)
-           (kt-wire-builder)
-           (kt-wire-session-a)
-           (kt-wire-session-b)
-           (kt-wire-session-c)
-           (kt-wire-atob-a)
-           (kt-wire-atob-b)))))
+  ;; The complete Kotlin wire body as concat parts, so callers copy it once.
+  (def kotlin-wire-parts ((app-name str)) -> (list str) (list (kt-wire-sha-buf) (kt-wire-amst-enc) (kt-wire-amev) (kt-wire-runner app-name) (kt-wire-routing) (kt-wire-layout) (kt-wire-builder) (kt-wire-session-a) (kt-wire-session-b) (kt-wire-atob-b)))
+  ;; Emit the complete Kotlin wire body as one string.
+  (def emit-kotlin-wire ((app-name str)) -> str (bytes-concat (kotlin-wire-parts app-name))))
