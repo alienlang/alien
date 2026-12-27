@@ -316,19 +316,30 @@
     (let ((v (ball-public (i64-vec-make 257 0) buf (fx- 256 tau) 8 (fx- 256 tau))))
       (if (fx= (i64-vec-ref v 256) 0) (res/Ok v) (res/Err "mldsa: SampleInBall budget exhausted"))))
 
-  ;; Sample a public matrix entry from successive SHAKE128 blocks (three bytes per candidate).
+  ;; Sample a matrix entry from successive SHAKE128 blocks (three bytes per candidate). The matrix comes from rho, which is
+  ;; part of the public key, so branches on its candidates reveal nothing. A candidate is rejected once in about 1,000
+  ;; times, so four are taken at once when all of them fit and are accepted, and one by one otherwise.
   (def- matrix-poly ((a !i64-vec) (o i64) (cnt i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
     (cond
       ((fx= cnt 256) a)
-      ((fx= pos (len buf))
-       (let ((next (sha3/shake128-squeeze-blocks x 1)))
-         (matrix-poly a o cnt next (sha3/xof-out next) 0)))
-      (t
-       (let* ((r (fxor (bytes-u16-at buf pos) (fxshl (fxand (byte buf (fx+ pos 2)) 127) 16)))
-              (next (fx+ pos 3)))
-         (if (fx< r 8380417)
-           (matrix-poly (put a (fx+ o cnt) r) o (fx+ cnt 1) x buf next)
-           (matrix-poly a o cnt x buf next))))))
+      ((and (fx<= cnt 252) (fx<= (fx+ pos 13) (len buf)))
+       (let* ((r0 (fxand (bytes-u32-at buf pos) 8388607)) (r1 (fxand (bytes-u32-at buf (fx+ pos 3)) 8388607))
+              (r2 (fxand (bytes-u32-at buf (fx+ pos 6)) 8388607)) (r3 (fxand (bytes-u32-at buf (fx+ pos 9)) 8388607)))
+         (if (fx< (fxand (fxand (fx- r0 8380417) (fx- r1 8380417)) (fxand (fx- r2 8380417) (fx- r3 8380417))) 0)
+           (let* ((p (fx+ o cnt)) ((a !i64-vec) (put (put a p r0) (fx+ p 1) r1)) ((a !i64-vec) (put (put a (fx+ p 2) r2) (fx+ p 3) r3)))
+             (matrix-poly a o (fx+ cnt 4) x buf (fx+ pos 12)))
+           (matrix-one a o cnt x buf pos))))
+      (t (matrix-one a o cnt x buf pos))))
+
+  ;; One candidate of matrix-poly, from the next block when buf is used up.
+  (def- matrix-one ((a !i64-vec) (o i64) (cnt i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
+    (if (fx= pos (len buf))
+      (let ((next (sha3/shake128-squeeze-blocks x 1)))
+        (matrix-poly a o cnt next (sha3/xof-out next) 0))
+      (let ((r (fxor (bytes-u16-at buf pos) (fxshl (fxand (byte buf (fx+ pos 2)) 127) 16))))
+        (if (fx< r 8380417)
+          (matrix-poly (put a (fx+ o cnt) r) o (fx+ cnt 1) x buf (fx+ pos 3))
+          (matrix-poly a o cnt x buf (fx+ pos 3))))))
 
   ;; Public seed rho || column || row of row-major entry idx = row l + col, clamped to the last of kl entries.
   (def- m-seed ((rho str) (l i64) (kl i64) (idx i64)) -> str
@@ -680,12 +691,14 @@
       acc
       (ct-diff a b (fx+ i 1) end (fxor acc (fxxor (byte a i) (byte b i))))))
 
-  ;; Reconstruct the high parts from the public hint vector.
+  ;; Reconstruct the high parts w1 for verification. Everything here is public: v = A z - c t1 2^d and the hints h follow
+  ;; from the public key, the message and the signature, all of which the verifier gets from outside. So this may branch on
+  ;; h, which is zero except for at most omega of the 1024 to 2048 coefficients, and only those need the low part of v.
   (def- apply-hints ((v !i64-vec) (h i64-vec) (i i64) (end i64) (g i64)) -> !i64-vec
     (if (fx= i end)
       v
-      (let ((x (n/use-hint (i64-vec-ref h i) (n/freeze (i64-vec-ref v i)) g)))
-        (apply-hints (put v i x) h (fx+ i 1) end g))))
+      (let ((r (n/freeze (i64-vec-ref v i))))
+        (apply-hints (put v i (if (fx= (i64-vec-ref h i) 0) (n/high-bits r g) (n/use-hint 1 r g))) h (fx+ i 1) end g))))
 
   ;; A pre-expanded verification key from mldsa-expand-pk: parameter set, pk, tr = H(pk, 64) and the NTT-domain A
   ;; and t1 * 2^d.
