@@ -221,7 +221,8 @@
 
   ;; A pre-expanded decapsulation key (mlkem512/768/1024-expand-dk): its encapsulation key, the decoded
   ;; s-hat and the implicit-rejection secret z. Straight from key generation, s holds e-hat behind s-hat, and its
-  ;; coefficients are in (-q, q) instead of [0, q).
+  ;; coefficients are in (-q, q) instead of [0, q). So the error vector lives as long as this key does, which is as secret as
+  ;; s-hat; it ends with the call that made it (keygen-expanded is private).
   (struct DecapsKey (ekey EncapsKey) (s i64-vec) (z str))
 
   ;; FIPS 203 parameters of module rank k (2 = ML-KEM-512, 3 = ML-KEM-768, else ML-KEM-1024).
