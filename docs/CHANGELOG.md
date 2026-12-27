@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Protobuf checks the full raw-field list shape before sizing and keeps schema token spans at four bytes per token.
 - Typed Alien-S adds an opt-in cached x86-64 FPU profile for relocatable objects, AArch64 FPSIMD state transfer,
   and FP environment save and restore on hosted and freestanding native targets. The integration suite checks
   transfer guards, FP operation ordering, and execution on x86-64 and AArch64. `alien-ir-verify` follows save buffers

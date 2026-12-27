@@ -39,8 +39,8 @@
             (_us# (u64-not (u64+ (u64-xor _l# (swar8-splat 95)) (swar8-splat 127)))))
        (u64-and (u64-or _w# (u64-not (u64-or _al# (u64-or _dg# _us#)))) (swar8-splat 128))))
 
-  ;; Token stream: schema text, start offset of each of n tokens, and offsets of nnl newlines (4 B/token).
-  (struct Toks (src str) (starts i32-vec) (n i64) (nls i32-vec) (nnl i64))
+  ;; Four bytes per token: 24 bits for the start offset and 7 for the width (0 for widths above 127).
+  (struct Toks (src str) (spans i32-vec) (n i64) (nls i32-vec) (nnl i64))
 
   ;; True for an identifier start byte.
   (def- ident-start? ((b i64)) -> bool
@@ -155,25 +155,26 @@
                                             (-2 "unterminated string")
                                             (else "unexpected character"))))))))))
 
-  ;; Second lexer pass: stores start offset of every token into starts.
-  (def- lex-starts ((s str) (i i64) (n i64) (starts !i32-vec) (k i64)) -> !i32-vec
+  ;; Second lexer pass: stores the packed span of each token the count pass accepted.
+  (def- lex-spans ((s str) (i i64) (n i64) (spans !i32-vec) (k i64)) -> !i32-vec
     (if (fx>= i n)
-      starts
+      spans
       (bind ((kind i64) (j i64)) (lex-item s i n)
         (if (fx< kind 4)
-          (lex-starts s j n (put starts k i) (fx+ k 1))
-          (lex-starts s j n starts k)))))
+          (let ((w (fx- j i)))
+            (lex-spans s j n (put spans k (fxor i (if (fx<= w 127) (fxshl w 24) 0))) (fx+ k 1)))
+          (lex-spans s j n spans k)))))
 
   ;; Stores newline byte offsets of s from i into nls.
   (def- nl-fill ((s str) (i i64) (nls !i32-vec) (k i64)) -> !i32-vec
     (let ((j (bytes-find-byte s i 10)))
       (if (fx< j 0) nls (nl-fill s (fx+ j 1) (put nls k j) (fx+ k 1)))))
 
-  ;; Tokenizes .proto text into a 4 B/token stream (16 MiB of text at most).
+  ;; Tokenizes .proto text into 4 B/token spans (16 MiB of text at most).
   (def- lex ((s str)) -> (res/Result Toks str)
     (match (lex-count s 0 (len s) 0 0)
       ((res/Ok c)
-       (res/Ok (make-toks s (lex-starts s 0 (len s) (i32-vec-make (car c) 0) 0) (car c)
+       (res/Ok (make-toks s (lex-spans s 0 (len s) (i32-vec-make (car c) 0) 0) (car c)
                           (nl-fill s 0 (i32-vec-make (cdr c) 0) 0) (cdr c))))
       ((res/Err e) (res/Err e))))
 
@@ -193,43 +194,53 @@
   ;; A grammar step carries the next token and its parsed payload, or a source error.
   (data (Step a) (StepOk (i i64) (val a)) (StepErr (e str)))
 
+  ;; Start offset from a packed token span.
+  (defmacro span-start (span)
+    `(fxand ,span 16777215))
+
   ;; Start offset of token i (the text length for the end token and indices past it).
   (def- tok-start ((ts Toks) (i i64)) -> i64
-    (if (and (fx>= i 0) (fx< i (toks-n ts))) (i32-vec-ref (toks-starts ts) i) (len (toks-src ts))))
+    (if (and (fx>= i 0) (fx< i (toks-n ts))) (span-start (i32-vec-ref (toks-spans ts) i)) (len (toks-src ts))))
 
   ;; Kind of token i (4 for the end token and indices past it), from its first byte.
   (def- tok-kind-at ((ts Toks) (i i64)) -> i64
     (if (or (fx< i 0) (fx>= i (toks-n ts)))
       4
-      (let ((b (byte (toks-src ts) (i32-vec-ref (toks-starts ts) i))))
+      (let ((b (byte (toks-src ts) (span-start (i32-vec-ref (toks-spans ts) i)))))
         (cond
           ((ident-start? b) 0)
           ((and (fx>= b 48) (fx<= b 57)) 1)
           ((or (fx= b 34) (fx= b 39)) 2)
           (t 3)))))
 
-  ;; End offset of the token of kind k starting at p (rescanned; the first pass accepted it).
-  (def- tok-end ((s str) (p i64) (k i64)) -> i64
-    (case k
-      (0 (ident-end s (fx+ p 1) (len s)))
-      (1 (num-end s (fx+ p 1) (len s)))
-      (2 (fx+ (str-end s (fx+ p 1) (len s) (byte s p)) 1))
-      (3 (fx+ p 1))
-      (else p)))
+  ;; End offset of a long non-string token whose width did not fit in the packed span.
+  (def- long-word-end ((s str) (p i64) (b i64)) -> i64
+    (if (ident-start? b) (ident-end s (fx+ p 128) (len s)) (num-end s (fx+ p 1) (len s))))
 
-  ;; Text slice of token i (strips quotes on string literals, "" past end) with zero Tok struct allocation.
+  ;; Closing quote offset for a string token, rescanning only when its width did not fit.
+  (def- quote-end ((s str) (p i64) (w i64) (q i64)) -> i64
+    (if (fx= w 0) (str-end s (fx+ p 1) (len s) q) (fx- (fx+ p w) 1)))
+
+  ;; Text slice of token i (strips quotes on string literals, "" past end) from its packed span.
   (def- tok-text-at ((ts Toks) (i i64)) -> str
-    (let* ((s (toks-src ts)) (k (tok-kind-at ts i)) (p (tok-start ts i)) (e (tok-end s p k)))
-      (if (fx= k 2) (sub s (fx+ p 1) (fx- e 1)) (sub s p e))))
+    (if (or (fx< i 0) (fx>= i (toks-n ts)))
+      ""
+      (let* ((s (toks-src ts)) (span (i32-vec-ref (toks-spans ts) i)) (p (span-start span)) (w (fxshr span 24))
+             (b (byte s p)))
+        (if (or (fx= b 34) (fx= b 39)) (sub s (fx+ p 1) (quote-end s p w b))
+          (sub s p (if (fx= w 0) (long-word-end s p b) (fx+ p w)))))))
 
   ;; True when token i is punctuation or an identifier with exact text (O(1) 1-byte fast path for punctuation).
   (def- tok-is? ((ts Toks) (i i64) (text str)) -> bool
     (if (or (fx< i 0) (fx>= i (toks-n ts)))
       nil
-      (let* ((s (toks-src ts)) (p (i32-vec-ref (toks-starts ts) i)) (b (byte s p)) (tl (len text)))
+      (let* ((s (toks-src ts)) (span (i32-vec-ref (toks-spans ts) i)) (p (span-start span))
+             (b (byte s p)) (tl (len text)) (w (fxshr span 24)))
         (cond
           ((and (fx= tl 1) (not (ident-start? b))) (fx= b (byte text 0)))
-          ((ident-start? b) (and (fx= (fx- (ident-end s (fx+ p 1) (len s)) p) tl) (string-eq-at s p text)))
+          ((ident-start? b)
+           (and (if (fx= w 0) (and (fx> tl 127) (fx= (long-word-end s p b) (fx+ p tl))) (fx= w tl))
+                (string-eq-at s p text)))
           (t nil)))))
 
   ;; Number of newline offsets below p among nls[lo, hi) (sorted ascending).
@@ -292,8 +303,8 @@
   ;; Appends adjacent string literals directly via strbuf-push-slice! (zero per-literal heap allocations).
   (def- p-strs ((ts Toks) (i i64) (sb !strbuf)) -> (Step str)
     (if (fx= (tok-kind-at ts i) 2)
-      (let* ((s (toks-src ts)) (p (i32-vec-ref (toks-starts ts) i))
-             (e (str-end s (fx+ p 1) (len s) (byte s p))))
+      (let* ((s (toks-src ts)) (span (i32-vec-ref (toks-spans ts) i)) (p (span-start span))
+             (e (quote-end s p (fxshr span 24) (byte s p))))
         (p-strs ts (fx+ i 1) (strbuf-push-slice! sb s (fx+ p 1) e)))
       (StepOk i (strbuf-to-str sb))))
 
@@ -553,7 +564,7 @@
   ;; Name of first top-level `package` statement at brace depth 0, or "" when absent or malformed.
   (def- find-pkg ((ts Toks) (i i64) (depth i64) (start bool)) -> str
     (if (fx>= i (toks-n ts)) ""
-      (let ((b (byte (toks-src ts) (i32-vec-ref (toks-starts ts) i))))
+      (let ((b (byte (toks-src ts) (span-start (i32-vec-ref (toks-spans ts) i)))))
         (cond
           ((fx= b 59) (find-pkg ts (fx+ i 1) depth (fx= depth 0)))
           ((fx= b 123) (find-pkg ts (fx+ i 1) (fx+ depth 1) nil))
@@ -568,7 +579,7 @@
   (def- p-file ((ts Toks) (i i64) (st PState) (first bool)) -> (Step PState)
     (cond
       ((fx>= i (toks-n ts)) (StepOk i st))
-      ((fx= (byte (toks-src ts) (i32-vec-ref (toks-starts ts) i)) 59) (p-file ts (fx+ i 1) st first))
+      ((fx= (byte (toks-src ts) (span-start (i32-vec-ref (toks-spans ts) i))) 59) (p-file ts (fx+ i 1) st first))
       ((tok-is? ts i "syntax")
        (cond
          ((not first) (sterr ts i "syntax must be the first statement"))

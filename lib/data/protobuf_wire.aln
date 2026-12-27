@@ -328,26 +328,29 @@
            i)))
       (t i)))
 
+  ;; Appends C-style escaped s[lo..hi) for already-clamped bounds, so dense binary payloads do not re-clamp per byte.
+  (def- cesc-in ((s str) (lo i64) (hi i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= lo hi) sb
+      (let* ((j (cesc-plain-end s lo hi))
+             ((s1 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
+        (if (fx>= j hi) s1
+          (let ((b (byte s j)))
+            (cesc-in s (fx+ j 1) hi
+                       (case b
+                         (10 (strbuf-push-u16! s1 28252))
+                         (13 (strbuf-push-u16! s1 29276))
+                         (9 (strbuf-push-u16! s1 29788))
+                         (34 (strbuf-push-u16! s1 8796))
+                         (39 (strbuf-push-u16! s1 10076))
+                         (92 (strbuf-push-u16! s1 23644))
+                         (else (strbuf-push-u32! s1
+                                 (fxor 92 (fxor (fxshl (fx+ 48 (fxshr b 6)) 8)
+                                                (fxor (fxshl (fx+ 48 (fxand (fxshr b 3) 7)) 16)
+                                                      (fxshl (fx+ 48 (fxand b 7)) 24)))))))))))))
   ;; Appends C-style escaped s[i..n) with clamped bounds via 8B SWAR plain runs and bulk strbuf-push-slice!.
   (def- cesc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (let* ((slen (len s)) (lo (if (fx< i 0) 0 i)) (hi (if (fx> n slen) slen n)))
-      (if (fx>= lo hi) sb
-        (let* ((j (cesc-plain-end s lo hi))
-               ((s1 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb s lo j) sb)))
-          (if (fx>= j hi) s1
-            (let ((b (byte s j)))
-              (cesc-loop s (fx+ j 1) hi
-                         (case b
-                           (10 (strbuf-push-u16! s1 28252))
-                           (13 (strbuf-push-u16! s1 29276))
-                           (9 (strbuf-push-u16! s1 29788))
-                           (34 (strbuf-push-u16! s1 8796))
-                           (39 (strbuf-push-u16! s1 10076))
-                           (92 (strbuf-push-u16! s1 23644))
-                           (else (strbuf-push-u32! s1
-                                   (fxor 92 (fxor (fxshl (fx+ 48 (fxshr b 6)) 8)
-                                                  (fxor (fxshl (fx+ 48 (fxand (fxshr b 3) 7)) 16)
-                                                        (fxshl (fx+ 48 (fxand b 7)) 24))))))))))))))
+      (cesc-in s lo hi sb)))
 
   ;; Double-quoted C-escaped text of bytes via 8B SWAR cesc-loop.
   (def- quoted ((s str)) -> str
@@ -365,13 +368,16 @@
     (if (fx<= n 0) acc
       (strbuf-to-str (strbuf-push-str! (hex-pad-sb v (fxshl (fx- n 1) 2) (strbuf-new (fx+ n (len acc)))) acc))))
 
-  ;; Length of the C-style escape of s[i, n) with clamped bounds via 8B SWAR plain-run skips.
+  ;; Length of the C-style escape of s[lo, hi) for already-clamped bounds via 8B SWAR plain-run skips.
+  (def- esc-len-in ((s str) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= lo hi) acc
+      (let* ((j (cesc-plain-end s lo hi)) (a1 (fx+ acc (fx- j lo))))
+        (if (fx>= j hi) a1
+          (esc-len-in s (fx+ j 1) hi (fx+ a1 (case (byte s j) ((9 10 13 34 39 92) 2) (else 4))))))))
+  ;; Length of the C-style escape of s[i, n) with clamped bounds.
   (def- esc-len ((s str) (i i64) (n i64) (acc i64)) -> i64
     (let* ((slen (len s)) (lo (if (fx< i 0) 0 i)) (hi (if (fx> n slen) slen n)))
-      (if (fx>= lo hi) acc
-        (let* ((j (cesc-plain-end s lo hi)) (a1 (fx+ acc (fx- j lo))))
-          (if (fx>= j hi) a1
-            (esc-len s (fx+ j 1) hi (fx+ a1 (case (byte s j) ((9 10 13 34 39 92) 2) (else 4)))))))))
+      (esc-len-in s lo hi acc)))
 
   ;; Appends the varint length of x and then its bytes via fast word-packed varint.
   (def- put-len-str ((sb !strbuf) (x str)) -> !strbuf
@@ -476,7 +482,7 @@
                (tx-fail-code sb 1)
                (tx-empty-repeat-loop sb (cat ind label " {\n" ind "}\n") k)))))))
 
-  ;; Appends `ind label: "escaped x[off..end)"` with single-pass SWAR fast path for plain ASCII slices.
+  ;; Appends `ind label: "escaped x[off..end)"`, scanning the exact escaped length only near the cap.
   (def- tx-quoted-slice ((cap i64) (sb !strbuf) (ind str) (label str) (x str) (off i64) (end i64)) -> !strbuf
     (let* ((slen (len x))
            (lo
@@ -490,11 +496,17 @@
                ((fx> end slen) slen)
                (t end)))
            (j (cesc-plain-end x lo hi))
-           (el (if (fx= j hi) (fx- hi lo) (esc-len x j hi (fx- j lo))))
-           ((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ el 5)))))
+           (over (fx+ (fx+ (len ind) (len label)) 5))
+           (n0 (strbuf-len sb))
+           ;; Four bytes per input byte bounds every escape, so a slice comfortably under cap needs no exact
+           ;; length scan; near the cap the exact scan still decides, which keeps the error boundary unchanged.
+           ((r !strbuf) (if (and (not (fx= n0 1)) (fx<= n0 cap) (fx<= (fx+ over (fxshl (fx- hi lo) 2)) (fx- cap n0)))
+                          sb
+                          (tx-room cap sb (fx+ over (if (fx= j hi) (fx- hi lo) (esc-len-in x j hi (fx- j lo))))))))
       (if (fx= (strbuf-len r) 1) r
         (let* (((h !strbuf) (strbuf-push-byte! (tx-key r ind label ": ") 34))
-               ((q !strbuf) (if (fx= j hi) (strbuf-push-slice! h x lo hi) (cesc-loop x lo hi h))))
+               ((prefix !strbuf) (if (fx> j lo) (strbuf-push-slice! h x lo j) h))
+               ((q !strbuf) (if (fx= j hi) prefix (cesc-in x j hi prefix))))
           (strbuf-push-u16! q 2594)))))
 
   ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking escaped size against cap first.
