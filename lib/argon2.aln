@@ -1,6 +1,6 @@
 ;;; lib/argon2.aln -- Pure RFC 7693 BLAKE2b and RFC 9106 Argon2d/Argon2i/Argon2id KDF & PHC
 ;;;
-;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; 100% pure (`--caps none --strict-types`).
 ;;; Provides RFC 7693 BLAKE2b (1..64 byte unkeyed/keyed digests and HMAC-BLAKE2b-512),
 ;;; RFC 9106 Argon2d / Argon2i / Argon2id password hashing with zero-GC affine !i32-vec/!i64-vec
 ;;; block compression and pmap-vec multi-lane slice parallelism, strict unpadded standard Base64,
@@ -9,6 +9,7 @@
 (module argon2
   (import result :as res)
   (import crypto :as c)
+  (import base64 :as b64)
   (export blake2b blake2b-keyed blake2b-512 blake2b-hmac
           b64-std-nopad-encode b64-std-nopad-decode
           Argon2Limits make-argon2limits argon2-default-limits argon2-limits
@@ -34,97 +35,47 @@
   (def- pack-i32 ((u i64)) -> i64
     (fxshr (fxshl u 29) 29))
 
-  ;; Standard Base64 alphabet for PHC and age canonical unpadded codecs.
-  (def- b64-alpha () -> str
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-
-  ;; Biased 128-byte inverse table for standard Base64 (valid sextet v stored as v + 48, invalid as 32).
-  (def- b64-dec128 () -> str
-    "                                           n   odefghijklm       0123456789:;<=>?@ABCDEFGHI      JKLMNOPQRSTUVWXYZ[\\]^_`abc     ")
-
-  ;; Decode one byte through the 128-byte biased table, returning 0..63 or -16 if invalid.
-  (def- b64-val ((tbl str) (ch i64)) -> i64
-    (if (fx< ch 128) (fx- (byte tbl ch) 48) -16))
-
-  ;; Encode raw bytes into canonical unpadded standard Base64 inside an affine !strbuf.
-  (def- b64-enc-loop ((s str) (alpha str) (i i64) (n i64) (sb !strbuf)) -> str
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx>= rem 3)
-         (let* ((a (byte s i))
-                (b (byte s (fx+ i 1)))
-                (d (byte s (fx+ i 2)))
-                ((sb1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxshr a 2))))
-                ((sb2 !strbuf) (strbuf-push-byte! sb1 (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4)))))
-                ((sb3 !strbuf) (strbuf-push-byte! sb2 (byte alpha (fxor (fxshl (fxand b 15) 2) (fxshr d 6))))))
-           (b64-enc-loop s alpha (fx+ i 3) n (strbuf-push-byte! sb3 (byte alpha (fxand d 63))))))
-        ((fx= rem 0) (strbuf-to-str sb))
-        ((fx= rem 1)
-         (let* ((a (byte s i))
-                ((sb1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxshr a 2)))))
-           (strbuf-to-str (strbuf-push-byte! sb1 (byte alpha (fxshl (fxand a 3) 4))))))
-        (t
-         (let* ((a (byte s i))
-                (b (byte s (fx+ i 1)))
-                ((sb1 !strbuf) (strbuf-push-byte! sb (byte alpha (fxshr a 2))))
-                ((sb2 !strbuf) (strbuf-push-byte! sb1 (byte alpha (fxor (fxshl (fxand a 3) 4) (fxshr b 4))))))
-           (strbuf-to-str (strbuf-push-byte! sb2 (byte alpha (fxshl (fxand b 15) 2)))))))))
+  ;; A PHC string holds a password hash, so its Base64 fields go through the codec for secrets. Written so that branches
+  ;; and memory addresses do not depend on the secret text. The static check in secret_text_ct_test.aln reads compiler
+  ;; dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same
+  ;; as the shipped code, and -Os is not covered. This is no guarantee about timing. Treated as public: the lengths,
+  ;; whether the text ends in '=' (always an error) and the verdict. Only b64-ends-in-pad and the codec make them so,
+  ;; and the check replaces those steps.
+  ;; True when the last character of s (n = its length, at least 1) is '='.
+  (def- b64-ends-in-pad ((s str) (n i64)) -> bool (fx= (byte s (fx- n 1)) 61))
 
   ;; Encode raw bytes as strict canonical unpadded standard RFC 4648 Base64.
   (def b64-std-nopad-encode ((data str)) -> (res/Result str str)
-    (let* ((n (len data))
-           (full (fx/ n 3))
-           (rem (fx- n (fx* full 3)))
-           (out-len (fx+ (fx* full 4) (if (fx= rem 0) 0 (fx+ rem 1)))))
+    (let ((out-len (b64-unpadded-len (len data))))
       (if (fx> out-len 67108864)
         (res/Err "argon2: base64 output exceeds string limit")
-        (res/Ok (b64-enc-loop data (b64-alpha) 0 n (strbuf-new out-len))))))
+        (let ((text (b64/base64-encode-ct data)))
+          (res/Ok (if (fx= (fxand out-len 3) 0) text
+                    (strbuf-to-str (strbuf-push-slice! (strbuf-new out-len) text 0 out-len))))))))
 
-  ;; Decode full 4-char quanta and the canonical unpadded 0/2/3-char tail into sb.
-  (def- b64-dec-loop ((s str) (tbl str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
-    (let ((rem (fx- n i)))
-      (cond
-        ((fx>= rem 4)
-         (let ((a (b64-val tbl (byte s i)))
-               (b (b64-val tbl (byte s (fx+ i 1))))
-               (d (b64-val tbl (byte s (fx+ i 2))))
-               (e (b64-val tbl (byte s (fx+ i 3)))))
-           (if (fx< (fxor (fxor a b) (fxor d e)) 0)
-             (res/Err "argon2: invalid base64 character")
-             (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl a 2) (fxshr b 4))))
-                    ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxand (fxor (fxshl b 4) (fxshr d 2)) 255))))
-               (b64-dec-loop s tbl (fx+ i 4) n (strbuf-push-byte! sb2 (fxand (fxor (fxshl d 6) e) 255)))))))
-        ((fx= rem 0) (res/Ok (strbuf-to-str sb)))
-        ((fx= rem 2)
-         (let ((a (b64-val tbl (byte s i)))
-               (b (b64-val tbl (byte s (fx+ i 1)))))
-           (cond
-             ((fx< (fxor a b) 0) (res/Err "argon2: invalid base64 character"))
-             ((not (fx= (fxand b 15) 0)) (res/Err "argon2: non-canonical base64 trailing bits"))
-             (t (res/Ok (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl a 2) (fxshr b 4)))))))))
-        (t
-         (let ((a (b64-val tbl (byte s i)))
-               (b (b64-val tbl (byte s (fx+ i 1))))
-               (d (b64-val tbl (byte s (fx+ i 2)))))
-           (cond
-             ((fx< (fxor a (fxor b d)) 0) (res/Err "argon2: invalid base64 character"))
-             ((not (fx= (fxand d 3) 0)) (res/Err "argon2: non-canonical base64 trailing bits"))
-             (t
-              (let* (((sb1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl a 2) (fxshr b 4)))))
-                (res/Ok (strbuf-to-str (strbuf-push-byte! sb1 (fxand (fxor (fxshl b 4) (fxshr d 2)) 255))))))))))))
+  ;; s[i..n) and then the first k characters of tail. A buffer, unlike `cat`, may hold more than 64 MiB, which text that
+  ;; decodes to 64 MiB needs.
+  (def- b64-part ((s str) (i i64) (n i64) (tail str) (k i64)) -> str
+    (strbuf-to-str (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx+ (fx- n i) k)) s i n) tail 0 k)))
 
-  ;; Decode strict canonical unpadded standard RFC 4648 Base64 (rejecting '=' padding and non-zero pad bits).
+  ;; Decode strict canonical unpadded standard RFC 4648 Base64 (rejecting '=' padding and non-zero pad bits). Text that
+  ;; fails is decoded once more in two parts, to tell the errors apart: full groups followed by "AAAA", and the rest with
+  ;; its short last group filled up with 'A' (six zero bits). Neither part ends in '=', so the codec takes a '=' anywhere
+  ;; in the text for a wrong character, not for padding, and both parts stay below its size limit.
   (def b64-std-nopad-decode ((s str)) -> (res/Result str str)
-    (let* ((n (len s))
-           (rem (fxand n 3)))
+    (let* ((n (len s)) (rem (fxand n 3)) (fill (if (fx= rem 0) 0 (fx- 4 rem))))
       (cond
         ((fx= n 0) (res/Ok ""))
         ((fx= rem 1) (res/Err "argon2: invalid base64 length"))
+        ((fx> (fx/ (fx* n 3) 4) 67108864) (res/Err "argon2: base64 decoded output exceeds string limit"))
+        ((b64-ends-in-pad s n) (res/Err "argon2: invalid base64 character"))
         (t
-         (let ((out-len (fx/ (fx* n 3) 4)))
-           (if (fx> out-len 67108864)
-             (res/Err "argon2: base64 decoded output exceeds string limit")
-             (b64-dec-loop s (b64-dec128) 0 n (strbuf-new out-len))))))))
+         (let ((data (b64/base64-decode-ct (if (fx= fill 0) s (b64-part s 0 n "==" fill)))))
+           (if data (res/Ok data)
+             (let* ((half (fx* 4 (fxshr n 3))) (front (b64/base64-decode-ct (b64-part s 0 half "AAAA" 4)))
+                    (back (b64/base64-decode-ct (b64-part s half n "AA" fill))))
+               (res/Err (if (or (null front) (null back)) "argon2: invalid base64 character"
+                          "argon2: non-canonical base64 trailing bits")))))))))
 
   ;; 2. RFC 7693 BLAKE2b (native 64-bit constant-time `bytes-blake2b` builtin)
 

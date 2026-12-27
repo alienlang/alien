@@ -114,7 +114,7 @@
   (cat (bundle (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                      "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
                      "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
-                     "lib/crypto_aes_ct.aln"))
+                     "lib/crypto_aes_ct.aln" "lib/algorithms_mods/base64.aln"))
        (inject (sh/read-file-or "lib/crypto_hpke.aln" "")
                (cat "aes-gcm-verify-tag aes-gcm-open-ctr ct-hpke-extract ct-hpke-expand ct-compute-nonce "
                     "ct-xwing-combine ct-dhkem-eae ct-ghash ct-tag16 ct-tag16-off ct-aes128-gcm-open-verify "
