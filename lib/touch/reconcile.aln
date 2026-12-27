@@ -1553,35 +1553,24 @@
       (let ((op (car ops)))
         (single-ops-to-nps (cdr ops) (cons (make-nodepatch (single-op-nid op) (list op) nil (res/None) nil) acc)))))
 
-  ;; Prepend BpSetFrame list in strictly ascending node-id order onto tail, returning (values ops count).
-  (def- prepend-sorted-frames ((ops (list cod/BpOp)) (max-nid i64) (tail (list cod/BpOp)))
+  ;; Prepend single-op-per-node frame (frame=t) or string-prop ops in strictly ascending
+  ;; node-id order onto tail, returning (values ops count). The per-op descending check and
+  ;; bucket fill stay kind-specialized; only this cold dispatch is shared.
+  (def- prepend-sorted-ops ((ops (list cod/BpOp)) (max-nid i64) (tail (list cod/BpOp)) (frame bool))
     -> (values (list cod/BpOp) i64)
     (cond
       ((null ops) (values tail 0))
       ((null (cdr ops)) (values (cons (car ops) tail) 1))
-      ((match (car ops) ((cod/BpSetFrame nid _ _ _ _) (frames-strictly-desc? (cdr ops) nid)) (_ nil))
+      ((if frame
+         (match (car ops) ((cod/BpSetFrame nid _ _ _ _) (frames-strictly-desc? (cdr ops) nid)) (_ nil))
+         (match (car ops) ((cod/BpSetPropStr nid _ _) (pstrs-strictly-desc? (cdr ops) nid)) (_ nil)))
        (values (rev-append-ops ops tail) (len ops)))
       ((and (> max-nid 0) (<= max-nid 4096))
        (let ((sentinel (cod/BpDestroy 0)))
          (bind ((bks (vec cod/BpOp)) (mn i64) (mx i64) (cnt i64))
-           (fill-frame-buckets ops (vec-make max-nid sentinel) max-nid 0 0)
-           (if (< cnt 0)
-             (values (rev-append-ops (push-step5-rev (sort-nodepatches (single-ops-to-nps ops nil)) nil) tail) (len ops))
-             (collect-op-buckets bks sentinel mx mn tail 0)))))
-      (t (values (rev-append-ops (push-step5-rev (sort-nodepatches (single-ops-to-nps ops nil)) nil) tail) (len ops)))))
-
-  ;; Prepend single-BpSetPropStr list in strictly ascending node-id order onto tail, returning (values ops count).
-  (def- prepend-sorted-pstrs ((ops (list cod/BpOp)) (max-nid i64) (tail (list cod/BpOp)))
-    -> (values (list cod/BpOp) i64)
-    (cond
-      ((null ops) (values tail 0))
-      ((null (cdr ops)) (values (cons (car ops) tail) 1))
-      ((match (car ops) ((cod/BpSetPropStr nid _ _) (pstrs-strictly-desc? (cdr ops) nid)) (_ nil))
-       (values (rev-append-ops ops tail) (len ops)))
-      ((and (> max-nid 0) (<= max-nid 4096))
-       (let ((sentinel (cod/BpDestroy 0)))
-         (bind ((bks (vec cod/BpOp)) (mn i64) (mx i64) (cnt i64))
-           (fill-pstr-buckets ops (vec-make max-nid sentinel) max-nid 0 0)
+           (if frame
+             (fill-frame-buckets ops (vec-make max-nid sentinel) max-nid 0 0)
+             (fill-pstr-buckets ops (vec-make max-nid sentinel) max-nid 0 0))
            (if (< cnt 0)
              (values (rev-append-ops (push-step5-rev (sort-nodepatches (single-ops-to-nps ops nil)) nil) tail) (len ops))
              (collect-op-buckets bks sentinel mx mn tail 0)))))
@@ -1748,10 +1737,10 @@
                    (sorted-nps (if (null raw-nps) nil (sort-nodepatches raw-nps)))
                    (tail7 (if (null sorted-nps) nil (reverse (push-step7-rev sorted-nps nil)))))
               (bind ((tail6 (list cod/BpOp)) (cnt6 i64))
-                (prepend-sorted-frames fops-f max-nid tail7)
+                (prepend-sorted-ops fops-f max-nid tail7 t)
                 (bind ((tail5 (list cod/BpOp)) (cnt5 i64))
                   (cond
-                    ((null raw-nps) (prepend-sorted-pstrs ps5-f max-nid tail6))
+                    ((null raw-nps) (prepend-sorted-ops ps5-f max-nid tail6 nil))
                     ((null ps5-f) (values (rev-append-ops (push-step5-rev sorted-nps nil) tail6) -1))
                     (t
                      (let ((all-nps (sort-nodepatches (single-ops-to-nps ps5-f raw-nps))))

@@ -194,8 +194,7 @@
     (let ((delta (fx- inner size)))
       (cond
         ((fx= align (p/AM-ALIGN-END)) delta)
-        ((fx= align (p/AM-ALIGN-CENTER))
-         (if (fx>= delta 0) (fx/ delta 2) (fx- 0 (fx/ (fx+ (fx- 0 delta) 1) 2))))
+        ((fx= align (p/AM-ALIGN-CENTER)) (fxshr delta 1))
         (t 0))))
 
   ;; Intrinsic text sizing is shared across the three text-bearing controls.
@@ -255,18 +254,22 @@
 
   ;; True iff a LAZY_LIST spec field leaves its am_rt_mk_vnode range (u32 list id >= 1 and jump seq, row count,
   ;; row height, overscan budget, non-negative jump target).
-  (def- lazy-spec-bad? ((sp ui/LazySpec)) -> bool
+  (def- lazy-spec-core-bad? ((sp ui/LazySpec)) -> bool
     (let ((lid (ui/lazyspec-list-id sp))
           (total (ui/lazyspec-total-items sp))
           (item-h (ui/lazyspec-item-h-q4 sp))
           (bov (ui/lazyspec-base-overscan sp))
-          (mov (ui/lazyspec-max-overscan sp))
-          (js (ui/lazyspec-jump-seq sp)))
+          (mov (ui/lazyspec-max-overscan sp)))
       (or (fx<= lid 0) (fx> lid 4294967295) (fx< total 0) (fx> total (p/AM-MAX-LAZY-TOTAL))
           (fx< item-h (p/AM-LAZY-ITEM-H-MIN)) (fx> item-h (p/AM-LAZY-ITEM-H-MAX))
           (fx< bov 0) (fx< mov 0) (fx> bov (p/AM-LAZY-OVERSCAN-MAX)) (fx> mov (p/AM-LAZY-OVERSCAN-MAX))
-          (fx> (fx+ bov mov) (p/AM-LAZY-OVERSCAN-MAX))
-          (fx< (ui/lazyspec-jump-target-y-q4 sp) 0) (fx< js 0) (fx> js 4294967295))))
+          (fx> (fx+ bov mov) (p/AM-LAZY-OVERSCAN-MAX)))))
+
+  ;; lazy-spec-core-bad? plus the jump target and u32 jump seq admission checks.
+  (def- lazy-spec-bad? ((sp ui/LazySpec)) -> bool
+    (let ((js (ui/lazyspec-jump-seq sp)))
+      (or (lazy-spec-core-bad? sp) (fx< (ui/lazyspec-jump-target-y-q4 sp) 0)
+          (fx< js 0) (fx> js 4294967295))))
 
   ;; True iff n's kind-specific spec breaks am_rt_mk_vnode's extra rules: a lazy or scroll spec on any other kind,
   ;; a LAZY_LIST without one, or a field out of range (a SCROLL_VIEW jump needs target >= 0 and a u32 seq).
@@ -611,9 +614,8 @@
              (sid (ui/presententry-screen-id e))
              (pk (ui/presententry-pres-kind e)))
         (cond
-          ((or (fx< sid 0) (fx> sid 4294967295)) (p/AM-ERR-INVALID))
-          ((or (fx< pk (p/AM-PRES-NAV)) (fx> pk (p/AM-PRES-ALERT))) (p/AM-ERR-INVALID))
-          ((fx> (len (ui/presententry-title e)) 65535) (p/AM-ERR-INVALID))
+          ((or (fx< sid 0) (fx> sid 4294967295) (fx< pk (p/AM-PRES-NAV)) (fx> pk (p/AM-PRES-ALERT))
+               (fx> (len (ui/presententry-title e)) 65535)) (p/AM-ERR-INVALID))
           ((has seen sid) (p/AM-ERR-DUP-KEY))
           (t (let ((r (fill-err (ui/presententry-root e) 1 nil agg)))
                (if (fx= (car r) 0) (pres-fill-err (cdr ps) (cdr r) (put seen sid t)) (car r))))))))
@@ -858,19 +860,13 @@
              (w (ui/style-w-q4 st))
              (h (ui/style-h-q4 st))
              (need-m (and (text-kind-p kind) (or (fx< w 0) (fx< h 0)))))
-        (if need-m
-          (let* ((measure (text-metrics n (p/AM-Q4-COORD-MAX) ctx))
-                 (tw (car measure))
-                 (th (cdr measure))
-                 (basis (if (fx>= w 0) w (fx+ (fx+ tw (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st)))))
-            (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
-              (lay-err (p/AM-ERR-OVERFLOW) "")
-              (res/Ok (make-widthplan n basis tw th cplans))))
-          (let* ((content (if (fx= kind (p/AM-VIEW-TOGGLE)) 816 content-w))
+        (bind ((mw i64) (mh i64))
+              (if need-m (let ((m (text-metrics n (p/AM-Q4-COORD-MAX) ctx))) (values (car m) (cdr m))) (values 0 0))
+          (let* ((content (cond (need-m mw) ((fx= kind (p/AM-VIEW-TOGGLE)) 816) (t content-w)))
                  (basis (if (fx>= w 0) w (fx+ (fx+ content (ui/style-pad-left-q4 st)) (ui/style-pad-right-q4 st)))))
             (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
               (lay-err (p/AM-ERR-OVERFLOW) "")
-              (res/Ok (make-widthplan n basis 0 0 cplans))))))))
+              (res/Ok (make-widthplan n basis mw mh cplans))))))))
 
   ;; Shared non-acyclic 7-field WPFrame constructor (1 copy across width-plan-loop sites).
   (def- mk-wpframe ((node ui/VNode) (row bool) (gap i64) (depth i64) (acc i64)
@@ -1019,23 +1015,18 @@
              (inner (max2 0 (fx- w (fx+ (ui/style-pad-left-q4 st) (ui/style-pad-right-q4 st))))))
         (if (null ps)
           (cond
-            ((and (fx= kind (p/AM-VIEW-VSTACK)) (not (null (ui/vnode-children n))))
-             (let* ((cl-h (widthplan-text-w wp))
-                    (cnt (widthplan-text-h wp))
+            ((and (or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK)))
+                  (not (null (ui/vnode-children n))))
+             (let* ((vert (fx= kind (p/AM-VIEW-VSTACK)))
                     (gap (ui/style-gap-q4 st))
-                    (total-gaps (if (fx> cnt 1) (fx* (fx- cnt 1) gap) 0))
-                    (acc-h (fx+ cl-h total-gaps))
-                    (h (ui/style-h-q4 st)))
-               (if (or (fx< gap 0) (fx> total-gaps (p/AM-Q4-COORD-MAX)) (fx> acc-h (p/AM-Q4-COORD-MAX)))
-                 (lay-err (p/AM-ERR-OVERFLOW) "")
-                 (let ((basis (if (fx>= h 0) h (fx+ (fx+ acc-h (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st)))))
-                   (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
-                     (lay-err (p/AM-ERR-OVERFLOW) "")
-                     (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx empty-fv))))))
-            ((and (fx= kind (p/AM-VIEW-HSTACK)) (not (null (ui/vnode-children n))))
-             (let* ((max-h (widthplan-text-w wp)) (h (ui/style-h-q4 st))
-                    (basis (if (fx>= h 0) h (fx+ (fx+ max-h (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st)))))
-               (if (or (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
+                    (cnt (widthplan-text-h wp))
+                    (total-gaps (if (and vert (fx> cnt 1)) (fx* (fx- cnt 1) gap) 0))
+                    (content (fx+ (widthplan-text-w wp) total-gaps))
+                    (h (ui/style-h-q4 st))
+                    (basis (if (fx>= h 0) h (fx+ (fx+ content (ui/style-pad-top-q4 st)) (ui/style-pad-bot-q4 st)))))
+               (if (or (and vert (or (fx< gap 0) (fx> total-gaps (p/AM-Q4-COORD-MAX))
+                                     (fx> content (p/AM-Q4-COORD-MAX))))
+                       (fx< basis 0) (fx> basis (p/AM-Q4-COORD-MAX)))
                  (lay-err (p/AM-ERR-OVERFLOW) "")
                  (plan-heights-loop 1 wp w (make-nodeplan w wp basis nil) stk ctx empty-fv))))
             (t
@@ -1234,9 +1225,8 @@
                               (and (fx> tot-viol 0) (fx> clamped target))
                               (and (fx< tot-viol 0) (fx< clamped target))))
               (base (if freeze-now 0 (i64-vec-ref fv off)))
-              ((v1 !i64-vec) (if freeze-now
-                               (i64-vec-set (fv-set2 fv (fx+ off 6) clamped (if zero-v 1 0) "") (fx+ off 5) 1)
-                               (fv-set2 fv (fx+ off 6) clamped 0 " "))))
+              ((v0 !i64-vec) (fv-set2 fv (fx+ off 6) clamped (if (and freeze-now zero-v) 1 0) ""))
+              ((v1 !i64-vec) (if freeze-now (i64-vec-set v0 (fx+ off 5) 1) v0)))
          (fv-apply-freeze v1 (fx+ off 8) sb tot-viol
                           (if freeze-now (fx+ sf clamped) sf)
                           (if freeze-now su (fx+ su base))
@@ -1247,29 +1237,25 @@
   (def- fv-freeze-loop ((fv !i64-vec) (sb i64) (inner-main i64) (gaps i64) (iters-left i64)) -> !i64-vec
     (let* ((sf (i64-vec-ref fv sb))
            (su (i64-vec-ref fv (fx+ sb 1)))
-           (uc (i64-vec-ref fv (fx+ sb 2))))
-      (if (or (fx<= uc 0) (fx<= iters-left 0))
+           (uc (i64-vec-ref fv (fx+ sb 2)))
+           (rem-free (fx- inner-main (fx+ (fx+ sf su) gaps))))
+      (if (or (fx<= uc 0) (fx<= iters-left 0) (fx= rem-free 0))
         (fv-freeze-all-base fv 0 sb 0)
-        (let ((rem-free (fx- inner-main (fx+ (fx+ sf su) gaps))))
-          (if (fx= rem-free 0)
-            (fv-freeze-all-base fv 0 sb 0)
-            (let* (((v1 !i64-vec) (fv-sum-weights fv 0 sb rem-free 0))
-                   (sum-w (i64-vec-ref v1 (fx+ sb 2))))
-              (if (fx= sum-w 0)
-                (fv-freeze-all-base v1 0 sb 0)
-                (let* (((v2 !i64-vec) (fv-eval-pass v1 0 sb rem-free (abs-i64 rem-free) sum-w 0))
-                       (tot-viol (i64-vec-ref v2 sb))
-                       ((v3 !i64-vec) (fv-apply-freeze v2 0 sb tot-viol 0 0 0)))
-                  (if (fx= tot-viol 0)
-                    (i64-vec-set v3 (fx+ sb 3) 1)
-                    (fv-freeze-loop v3 sb inner-main gaps (fx- iters-left 1)))))))))))
+        (let* (((v1 !i64-vec) (fv-sum-weights fv 0 sb rem-free 0))
+                 (sum-w (i64-vec-ref v1 (fx+ sb 2))))
+            (if (fx= sum-w 0)
+              (fv-freeze-all-base v1 0 sb 0)
+              (let* (((v2 !i64-vec) (fv-eval-pass v1 0 sb rem-free (abs-i64 rem-free) sum-w 0))
+                     (tot-viol (i64-vec-ref v2 sb))
+                     ((v3 !i64-vec) (fv-apply-freeze v2 0 sb tot-viol 0 0 0)))
+                (if (fx= tot-viol 0)
+                  (i64-vec-set v3 (fx+ sb 3) 1)
+                  (fv-freeze-loop v3 sb inner-main gaps (fx- iters-left 1)))))))))
 
   ;; One DOM-order remainder sweep in-place; writes [rem, changed] into scratch[0..1].
   (def- fv-rem-sweep ((fv !i64-vec) (off i64) (sb i64) (rem i64) (changed i64)) -> !i64-vec
     (cond
-      ((or (fx>= off sb) (fx= rem 0))
-       (let (((v1 !i64-vec) (i64-vec-set fv sb rem)))
-         (i64-vec-set v1 (fx+ sb 1) changed)))
+      ((or (fx>= off sb) (fx= rem 0)) (fv-set2 fv sb rem changed ""))
       ((fx= (i64-vec-ref fv (fx+ off 7)) 0)
        (fv-rem-sweep fv (fx+ off 8) sb rem changed))
       (t
@@ -1665,12 +1651,7 @@
              (max-ov (ui/lazyspec-max-overscan sp))
              (scale (layoutctx-display-scale-q4 ctx)))
         (cond
-          ((or (fx<= lid 0) (fx> lid 4294967295) (fx< total 0) (fx> total (p/AM-MAX-LAZY-TOTAL))
-               (fx< item-h (p/AM-LAZY-ITEM-H-MIN)) (fx> item-h (p/AM-LAZY-ITEM-H-MAX))
-               (fx< base-ov 0) (fx< max-ov 0)
-               (fx> base-ov (p/AM-LAZY-OVERSCAN-MAX)) (fx> max-ov (p/AM-LAZY-OVERSCAN-MAX))
-               (fx> (fx+ base-ov max-ov) (p/AM-LAZY-OVERSCAN-MAX)))
-           (lay-err (p/AM-ERR-INVALID) ""))
+          ((lazy-spec-core-bad? sp) (lay-err (p/AM-ERR-INVALID) ""))
           (t
            (let* ((max-rows (p/am-lazy-max-rows scale item-h))
                   (worst-vis (p/am-lazy-worst-vis-rows total h item-h)))
@@ -1908,16 +1889,12 @@
           (t
            (let ((kind (ui/vnode-kind node)) (fr (make-frame x y w h)))
              (cond
-               ((and (fx= kind (p/AM-VIEW-VSTACK)) (null (nodeplan-children plan)) (not (null (ui/vnode-children node))))
-                (match (layout-deferred-vstack plan x y w h ctx "")
-                  ((res/Err e) (lay-err e ""))
-                  ((res/Ok ln) (place-loop 1 job ln stk ctx))))
-               ((and (fx= kind (p/AM-VIEW-HSTACK)) (null (nodeplan-children plan)) (not (null (ui/vnode-children node))))
-                (match (layout-deferred-hstack plan x y w h "")
-                  ((res/Err e) (lay-err e ""))
-                  ((res/Ok ln) (place-loop 1 job ln stk ctx))))
-               ((fx= kind (p/AM-VIEW-LAZY-LIST))
-                (match (layout-lazy-list node x y w h ctx depth "")
+               ((or (and (or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK)))
+                         (null (nodeplan-children plan)) (not (null (ui/vnode-children node))))
+                    (fx= kind (p/AM-VIEW-LAZY-LIST)))
+                (match (cond ((fx= kind (p/AM-VIEW-VSTACK)) (layout-deferred-vstack plan x y w h ctx ""))
+                             ((fx= kind (p/AM-VIEW-HSTACK)) (layout-deferred-hstack plan x y w h ""))
+                             (t (layout-lazy-list node x y w h ctx depth "")))
                   ((res/Err e) (lay-err e ""))
                   ((res/Ok ln) (place-loop 1 job ln stk ctx))))
                ((or (fx= kind (p/AM-VIEW-VSTACK)) (fx= kind (p/AM-VIEW-HSTACK)))

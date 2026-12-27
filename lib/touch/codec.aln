@@ -266,9 +266,8 @@
              (sid (bppresententry-screen-id e))
              (rid (bppresententry-root-node-id e)))
         (cond
-          ((or (< pk 1) (> pk 3)) (res/Err (p/AM-ERR-INVALID)))
-          ((or (not (u32-in-range? sid)) (not (u32-in-range? rid)) (= rid 0)) (res/Err (p/AM-ERR-INVALID)))
-          ((bp-pres-dup? prev sid rid) (res/Err (p/AM-ERR-INVALID)))
+          ((or (< pk 1) (> pk 3) (not (u32-in-range? sid)) (not (u32-in-range? rid)) (= rid 0)
+               (bp-pres-dup? prev sid rid)) (res/Err (p/AM-ERR-INVALID)))
           ((> tlen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           ((not (utf8-valid? title)) (res/Err (p/AM-ERR-UTF8)))
           (t (check-bp-pres-entries (cdr es) (cons e prev) (fx+ (fx+ acc 11) tlen)))))))
@@ -470,8 +469,8 @@
            (ops (ambppacket-ops pkt))
            (n (if (>= n-hint 0) n-hint (len ops))))
       (cond
-        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
-        ((not (= (fxand flags (fx- 0 2)) 0)) (res/Err (p/AM-ERR-INVALID)))
+        ((or (not (p/am-profile-valid-p profile)) (not (= (fxand flags (fx- 0 2)) 0)))
+         (res/Err (p/AM-ERR-INVALID)))
         ((> n (p/AM-MAX-PATCH-OPS)) (res/Err (p/AM-ERR-FRAME-LIMIT)))
         (t
          (let* ((est (fx+ (p/AM-AMBP-HDR-SIZE) (fx* n 20)))
@@ -991,9 +990,8 @@
           ((res/Ok _)
            (let* ((txt (amevrecord-text ev))
                   (slen (len txt))
-                  (rec (bytes-concat (list (wr-u8 (amevrecord-kind ev))
-                                           (wr-u8 0)
-                                           (wr-u16 slen)
+                  (rec (bytes-concat (list (wr-u32 (fxor (fxand (amevrecord-kind ev) 255)
+                                                          (fxshl (fxand slen 65535) 16)))
                                            (wr-u32 (amevrecord-target-node-id ev))
                                            (wr-u32 (amevrecord-handler-id ev))
                                            (wr-u32 (amevrecord-timestamp-ms ev))
@@ -1015,13 +1013,12 @@
            (evs (amevpacket-events pkt))
            (n (len evs)))
       (cond
-        ((not (p/am-profile-valid-p profile)) (res/Err (p/AM-ERR-INVALID)))
-        ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
-        ((> n (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+        ((or (not (p/am-profile-valid-p profile)) (not (= (fxand flags (fx- 0 4)) 0))
+             (> n (p/AM-MAX-EVENTS-PER-BATCH))) (res/Err (p/AM-ERR-INVALID)))
         (t
          (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEV))
-                                        (wr-u16 (p/AM-PROTO-VERSION))
-                                        (wr-u16 flags)
+                                        (wr-u32 (fxor (fxand (p/AM-PROTO-VERSION) 65535)
+                                                      (fxshl (fxand flags 65535) 16)))
                                         (wr-u32 (amevpacket-view-epoch pkt))
                                         (wr-u32 (amevpacket-last-applied-frame-seq pkt))
                                         (wr-u32 n)))))
@@ -1047,8 +1044,7 @@
               (slen (rd-u16 buf (fx+ pos 2)))
               (end (fx+ (fx+ pos (p/AM-AMEV-REC-HDR-SIZE)) slen)))
          (cond
-           ((not (= rsv 0)) (res/Err (p/AM-ERR-INVALID)))
-           ((> end blen) (res/Err (p/AM-ERR-INVALID)))
+           ((or (not (= rsv 0)) (> end blen)) (res/Err (p/AM-ERR-INVALID)))
            (t
             (let* ((txt (sub buf (fx+ pos (p/AM-AMEV-REC-HDR-SIZE)) end))
                    (rec (make-amevrecord kind
@@ -1079,13 +1075,12 @@
               (fseq (rd-u32 buf 12))
               (cnt (rd-u32 buf 16)))
           (cond
-            ((not (= magic (p/AM-MAGIC-AMEV))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= (fxand flags (fx- 0 4)) 0)) (res/Err (p/AM-ERR-INVALID)))
-            ((> cnt (p/AM-MAX-EVENTS-PER-BATCH)) (res/Err (p/AM-ERR-INVALID)))
-            ;; am_amev_decode_profile rejects a count the buffer cannot hold before any record (so a
-            ;; truncated batch is INVALID even when its first record would fail UTF-8 validation).
-            ((> cnt (fx/ (fx- blen (p/AM-AMEV-HDR-SIZE)) (p/AM-AMEV-REC-HDR-SIZE))) (res/Err (p/AM-ERR-INVALID)))
+            ;; The count check also rejects a count the buffer cannot hold before any record, so a
+            ;; truncated batch is INVALID even when its first record would fail UTF-8 validation.
+            ((or (not (= magic (p/AM-MAGIC-AMEV))) (not (= ver (p/AM-PROTO-VERSION)))
+                 (not (= (fxand flags (fx- 0 4)) 0)) (> cnt (p/AM-MAX-EVENTS-PER-BATCH))
+                 (> cnt (fx/ (fx- blen (p/AM-AMEV-HDR-SIZE)) (p/AM-AMEV-REC-HDR-SIZE))))
+             (res/Err (p/AM-ERR-INVALID)))
             (t
              (let-result ((evs (dec-amev-recs-profile profile buf (p/AM-AMEV-HDR-SIZE) blen cnt nil)))
                (res/Ok (make-amevpacket flags vep fseq evs)))))))))
@@ -1122,9 +1117,7 @@
           ((> plen 65535) (res/Err (p/AM-ERR-PAYLOAD-TOO-LARGE)))
           (t
            (let* ((rec (bytes-concat (list (wr-u32 (amefrecord-effect-id e))
-                                           (wr-u8 k)
-                                           (wr-u8 0)
-                                           (wr-u16 plen)
+                                           (wr-u32 (fxor (fxand k 255) (fxshl (fxand plen 65535) 16)))
                                            pay)))
                   (nb (fx+ tot (len rec))))
              (if (> nb 262144)
@@ -1140,8 +1133,7 @@
         ((> n (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
         (t
          (let ((hdr (bytes-concat (list (wr-u32 (p/AM-MAGIC-AMEF))
-                                        (wr-u16 (p/AM-PROTO-VERSION))
-                                        (wr-u16 0)
+                                        (wr-u32 (fxand (p/AM-PROTO-VERSION) 65535))
                                         (wr-u32 (amefpacket-code-epoch pkt))
                                         (wr-u32 n)))))
            (let-result ((parts (enc-amef-recs profile es nil (p/AM-AMEF-HDR-SIZE))))
@@ -1183,9 +1175,8 @@
               (cep (rd-u32 buf 8))
               (cnt (rd-u32 buf 12)))
           (cond
-            ((not (= magic (p/AM-MAGIC-AMEF))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= flags 0)) (res/Err (p/AM-ERR-INVALID)))
+            ((or (not (= magic (p/AM-MAGIC-AMEF))) (not (= ver (p/AM-PROTO-VERSION))) (not (= flags 0)))
+             (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-EFFECTS-LIVE)) (res/Err (p/AM-ERR-EFFECT-CAP)))
             (t
              (let-result ((es (dec-amef-recs profile buf (p/AM-AMEF-HDR-SIZE) blen cnt nil)))
@@ -1241,19 +1232,20 @@
           ((not (utf8-valid? txt)) (res/Err (p/AM-ERR-UTF8)))
           (t
            (let ((chunk (bytes-concat (list (wr-u32 (ammqreq-req-id r))
-                                            (wr-u16 (ammqreq-font-id r))
-                                            (wr-u16 (ammqreq-font-weight r))
+                                            (wr-u32 (fxor (fxand (ammqreq-font-id r) 65535)
+                                                          (fxshl (fxand (ammqreq-font-weight r) 65535) 16)))
                                             (wr-i32 (ammqreq-font-size-q4 r))
                                             (wr-i32 (ammqreq-max-w-q4 r))
-                                            (wr-u16 (ammqreq-max-lines r))
-                                            (wr-u16 tlen)
+                                            (wr-u32 (fxor (fxand (ammqreq-max-lines r) 65535)
+                                                          (fxshl (fxand tlen 65535) 16)))
                                             txt))))
              (enc-ammq-reqs (cdr rs) (cons chunk acc))))))))
 
   ;; Encode the shared 24-byte AMMQ/AMMR v1 header (magic, version, round, pending token, env gen, count).
   (def- amm-hdr ((magic i64) (round i64) (token U64) (gen i64) (n i64)) -> str
-    (bytes-concat (list (wr-u32 magic) (wr-u16 (p/AM-PROTO-VERSION)) (wr-u16 round) (wr-u64 token)
-                        (wr-u32 gen) (wr-u32 n))))
+    (bytes-concat (list (wr-u32 magic)
+                        (wr-u32 (fxor (fxand (p/AM-PROTO-VERSION) 65535) (fxshl (fxand round 65535) 16)))
+                        (wr-u64 token) (wr-u32 gen) (wr-u32 n))))
 
   ;; Encode an AmmqPacket into a byte-exact AMMQ v1 buffer (24-byte aligned header).
   (def encode-ammq ((pkt AmmqPacket)) -> (res/Result str i64)
@@ -1301,8 +1293,8 @@
               (gen (rd-u32 buf 16))
               (cnt (rd-u32 buf 20)))
           (cond
-            ((not (= magic (p/AM-MAGIC-AMMQ))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
+            ((or (not (= magic (p/AM-MAGIC-AMMQ))) (not (= ver (p/AM-PROTO-VERSION))))
+             (res/Err (p/AM-ERR-INVALID)))
             ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-MEASURE-LIMIT)))
             (t
              (let-result ((rs (dec-ammq-reqs buf (p/AM-AMMQ-HDR-SIZE) blen cnt nil)))
@@ -1360,10 +1352,9 @@
               (gen (rd-u32 buf 16))
               (cnt (rd-u32 buf 20)))
           (cond
-            ((not (= magic (p/AM-MAGIC-AMMR))) (res/Err (p/AM-ERR-INVALID)))
-            ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
             ;; am_ammr_parse_header and measures_validate reject an oversized batch and an out-of-range size as INVALID.
-            ((> cnt (p/AM-MAX-MEASURE-BATCH)) (res/Err (p/AM-ERR-INVALID)))
+            ((or (not (= magic (p/AM-MAGIC-AMMR))) (not (= ver (p/AM-PROTO-VERSION)))
+                 (> cnt (p/AM-MAX-MEASURE-BATCH))) (res/Err (p/AM-ERR-INVALID)))
             (t
              (let-result ((rs (dec-ammr-res buf (p/AM-AMMR-HDR-SIZE) blen cnt nil)))
                (res/Ok (make-ammrpacket rnd tok gen rs)))))))))
