@@ -600,11 +600,16 @@
 
   ;; Checks that a constant expression produces exactly one value of type want.
   (def- cexpr-ok ((m WasmModule) (ex i64) (want i64) (gmax i64)) -> str
-    (let ((r (cexpr-type m ex gmax nil)))
-      (cond
-        ((not (fx= (byte r 0) 61)) r)
-        ((equal r (cat "=" (str want))) "")
-        (t (cat "wasm: invalid: type mismatch in constant expression (expected " (vt-name want) ")")))))
+    (let ((s (wasmmodule-bytes m)))
+      ;; Active segments often start at a single i32.const with a one-byte immediate.
+      (if (and (fx= want 127) (fx>= ex 0) (fx< (fx+ ex 2) (len s))
+               (fx= (byte s ex) 65) (fx< (byte s (fx+ ex 1)) 128) (fx= (byte s (fx+ ex 2)) 11))
+        ""
+        (let ((r (cexpr-type m ex gmax nil)))
+          (cond
+            ((not (fx= (byte r 0) 61)) r)
+            ((equal r (cat "=" (str want))) "")
+            (t (cat "wasm: invalid: type mismatch in constant expression (expected " (vt-name want) ")")))))))
 
   ;; Validates every type: Wasm 1.0 allows at most one result and no v128.
   (def- check-types ((m WasmModule) (i i64)) -> str
@@ -799,9 +804,10 @@
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
        (run-hot st# code frames tab0 pc# sp# fp mem dmem fl#)))
 
-  ;; Cold bounce from run-hot using live f1+1 so fuel is never live across the dispatch loop (eliminates 2 spills/op!).
+  ;; Cold bounce from run-hot: re-enters its loop head with the live fuel f1+1 negated, where one shared exit hands the
+  ;; instruction at pc to the outer loop (a compact self tail jump instead of an 8-argument exit call per site).
   (defmacro hot-bounce! ()
-    `(st-exit! st 2 pc sp fp (fx+ f1 1) (fxshr dmem 30) 0))
+    `(hot-at pc st sp (fx- -1 f1)))
 
   ;; Dispatches a 1-arg !i32-vec loop kernel result (m..m+3 = npc, fl_lo, fl_hi, tag); runs fallback when tag==0.
   (defmacro hot-kstep! (expr sp-expr fallback)
@@ -821,46 +827,39 @@
                 (ret# (sref-s s2# (fx+ fp 1))) (cfp# (sref-s s2# (fx+ fp 2))))
             (if (fx< ret# 0) (st-exit! (sput-s s2# fp res#) 0 fp 1 cfp# fl2# (fxshr dmem 30) 0)
               (run-hot (sput-s s2# fp res#) code frames tab0 ret# (fx+ fp 1) cfp# mem (fx+ dmem 1073741824) fl2#))))
-         ((fx= tag# 2) (st-exit! s2# 1 pc sp fp 0 (fxshr dmem 30) 2))
+         ((fx= tag# 2) (hot-at pc s2# sp 0))
          (t (let (((st !i32-vec) s2#)) ,fallback)))))
 
-  ;; Continues outer run with both st and mem updated (10 params: frees 3 GPRs across store-active hot-mem-step!).
+  ;; Packs memory size + 1 (0 without a memory) and the remaining call depth into one word.
+  (defmacro pack-dmem (msz dleft)
+    `(let ((ms# ,msz)) (fxor (if (fx< ms# 0) 0 (fx+ ms# 1)) (fxshl ,dleft 30))))
+  ;; Continues outer run in call-free hot mode (pc encoded as -2 - pc) with both st and mem updated.
   (defmacro run-at-sm (pc st sp mem fuel)
-    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st) ((mem# !i32-vec) ,mem))
-       (run st# ,(sym "px") code pc# sp# fp1 mem# msz fl# depth1)))
+    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st) ((mem# !i32-vec) ,mem))
+       (run st# ,(sym "px") code pc# sp# fp1 mem# dmem1 fl#)))
 
   ;; Continues the outer interpreter loop at pc with updated stack, sp and fuel.
   (defmacro continue-at (pc st sp fuel)
-    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
-       (run st# ,(sym "px") code pc# sp# fp1 mem msz fl# depth1)))
+    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
+       (run st# ,(sym "px") code pc# sp# fp1 mem dmem1 fl#)))
 
-  ;; Continues run in store-active mode (pc = -2 - rpc <= -2) via direct self-tail-call (O(1) stack!).
+  ;; Continues run in store-active mode (pc >= 0) with updated stack, memory, sp and fuel.
   (defmacro mem-at (pc st sp mem fuel)
-    `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
-       (run st# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
-  ;; Single bridge from switch-default exits of store-active mode into run-hot (eliminates switch->entry edges so
-  ;; pwf threads writable proofs on BOTH st & mem in run, while keeping all if-guarded exits as compact 1-line tailcalls!).
-  (def- run-hot-bridge ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64)
-                        (mem &i32-vec) (msz i64) (fuel i64) (depth i64)) -> !i32-vec
-    (run-hot st code (px-frames32 px) (px-tab0 px) pc sp fp mem
-      (fxor (if (fx< msz 0) 0 (fx+ msz 1)) (fxshl (fx- (px-maxdepth px) depth) 30)) fuel))
-
-  ;; Compact exit from if-guarded store-active failures back to run-hot at pc >= 0 (strict O(1) Wasm32 stack!).
-  (defmacro mem-to-hot (pc st sp mem fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
-       (run st# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
-  ;; Switch-default exit from store-active mode via run-hot-bridge (0 switch->entry edge -> unlocks pwf on run!).
-  (defmacro mem-sw-to-hot (pc st sp mem fuel)
-    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st0# !i32-vec) ,st)
-            ((st1# !i32-vec) (run-hot-bridge st0# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
-       (run st1# ,(sym "px") code -1 sp# fp mem# msz fl# depth)))
-  ;; Continues after a scalar/bulk store in store-active mode (hot-mem-step!/hot-mem-hi!), exiting directly on non-mem ops.
+       (run st# ,(sym "px") code pc# sp# fp mem# dmem fl#)))
+  ;; mem-at in the argument order of hot-at, so run-hot's instruction macros serve store-active mode too.
+  (defmacro mem-at4 (pc st sp fuel) `(mem-at ,pc ,st ,sp mem ,fuel))
+  ;; Hands the instruction at pc to run-hot with its fuel restored.
+  (defmacro mem-bounce! () `(mem-at (fx- -2 pc) st sp mem (fx+ f1 1)))
+  ;; Enters run-hot from run with the module's packed frames and table 0 (one call site, so run carries neither vector).
+  (def- run-hot-bridge ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64)
+                        (mem &i32-vec) (dmem i64) (fuel i64)) -> !i32-vec
+    (run-hot st code (px-frames32 px) (px-tab0 px) pc sp fp mem dmem fuel))
+
+  ;; Resumes store-active dispatch after writing memory.
   (defmacro store-at (pc sp mem fuel)
-    `(let* ((pc0# ,pc) (nx# (cref code pc0#))
-            (pc# (if (or (fx= nx# 11) (fx= nx# 16) (fx= nx# 203) (fx= nx# 240)
-                         (and (fx>= nx# 246) (fx<= nx# 249)) (fx= nx# 251) (fx= nx# 253) (fx= nx# 254)) pc0# (fx- -2 pc0#)))
-            (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
-       (run st1 ,(sym "px") code pc# sp# fp1 mem# msz fl# depth1)))
+    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
+       (run st1 ,(sym "px") code pc# sp# fp1 mem# dmem1 fl#)))
 
   ;; Binds names to the top value-stack slots in order as u32 values from !i32-vec st.
   (defmacro with-top (names body)
@@ -869,6 +868,10 @@
                   (reverse acc)
                   (self self (cdr xs) (- k 1) (cons (list (car xs) (list 'sref 'st (list 'fx- 'sp k))) acc))))))
       (list 'let* (go go names (length names) nil) body)))
+
+  ;; Resumes an ordinary local.get in the outer loop (the first instruction of a bounced superinstruction).
+  (defmacro push-local1 ()
+    `(continue-at (fx+ pc1 2) (sput-s st1 sp1 (sref-s st1 (fx+ fp1 (cref code (fx+ pc1 1))))) (fx+ sp1 1) f1))
 
   ;; Stops the interpreter with status (0 returned, 1 trapped), message and the results' base and slot count.
   (def- halt ((st !i32-vec) (mem !i32-vec) (msz i64) (fuel i64) (status i64) (msg str) (base i64) (nres i64)) -> RunOut
@@ -889,29 +892,31 @@
     `(hot-ret-gen! run-hot st code frames tab0 mem fp dmem ,nres-expr ,nls-expr ,sp-expr ,fl-expr ,cold-expr))
   (defmacro hot-tail! ()
     `(hot-tail-gen! hot-at st code frames pc sp fp f1 (hot-bounce!)))
+
+  ;; Relocates zero, one or two branch result slots after consuming any br_if condition.
+  (defmacro hot-branch! ()
+    `(if (and (fx= op 4) (fx= (sref-s st (fx- sp 1)) 0)) (hot-at (fx+ pc 4) st (fx- sp 1) f1)
+       (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (tgt (cref code (fx+ pc 1))) (sp0 (if (fx= op 4) (fx- sp 1) sp)))
+         (cond ((fx= keep 0) (hot-at tgt st dst f1))
+               ((fx= keep 1) (hot-at tgt (sput-s st dst (sref-s st (fx- sp0 1))) (fx+ dst 1) f1))
+               ((fx= keep 2) (hot-at tgt (sput-s (sput-s st (fx+ dst 1) (sref-s st (fx- sp0 1))) dst (sref-s st (fx- sp0 2))) (fx+ dst 2) f1))
+               (t (hot-bounce!))))))
+
   ;; Writes cold-step control metadata (8 slots, 61-bit fuel split lo/hi) into trailing slots of !i32-vec st.
   (def- st-meta! ((st !i32-vec) (status i64) (pc i64) (sp i64) (fp i64) (fuel i64) (depth i64) (code i64)) -> !i32-vec
     (st-exit! st status pc sp fp fuel depth code))
 
-  ;; Dispatches fused local.get + i32.load8_u/i32.load/i64.load (188/229/31, w=1/4/8) inside run-hot with exact fallbacks.
-  (defmacro hot-load-fused! (w)
-    `(if (fx= f1 0) (push-local f1)
+  ;; Dispatches fused local.get + i32/i64.load (229/31) inside run-hot with exact low-fuel & OOB/unaligned fallbacks.
+  (defmacro hot-load-fused! (is64?)
+    `(if (fx= f1 0) (hot-bounce!)
        (let* ((off# (cu32 code (fx+ pc 3))) (la# (cref code (fx+ pc 1)))
               (as# (sref-s st (fx+ fp la#))) (ea# (fx+ (fxand as# 4294967295) off#)))
-         (if (and ,(if (fx= w 1) 't `(fx= (fxand ea# 3) 0)) (fx< (fx+ ea# ,w) (fxand dmem 1073741823)))
-           ,(cond
-              ((fx= w 8) `(let* ((wi# (fxshr ea# 2)) (hi# (i32-vec-ref mem (fx+ wi# 1))) (lo# (i32-vec-ref mem wi#)))
-                            (hot-at (fx+ pc 4) (sput-s (sput-s st (fx+ sp 1) hi#) sp lo#) (fx+ sp 2) (fx- f1 1))))
-              ((fx= w 4) `(hot-at (fx+ pc 4) (sput-s st sp (i32-vec-ref mem (fxshr ea# 2))) (fx+ sp 1) (fx- f1 1)))
-              (t `(hot-at (fx+ pc 4) (sput-s st sp (fxand (fxshr (i32-vec-ref mem (fxshr ea# 2)) (fxshl (fxand ea# 3) 3)) 255)) (fx+ sp 1) (fx- f1 1))))
-           (st-exit! (sput-s st sp as#) 2 (fx+ pc 2) (fx+ sp 1) fp f1 (fxshr dmem 30) 0)))))
-
-  ;; Dispatches fused i64 opcodes 23..30 inside run-hot with exact low-fuel fallback (keeps run-hot <= 150 LOC!).
-  (defmacro hot-i64-fb! (is-c?)
-    (if is-c?
-      `(hot-at (fx+ pc 3) (sput-s (sput-s st (fx+ sp 1) (cref code (fx+ pc 2))) sp (cref code (fx+ pc 1))) (fx+ sp 2) f1)
-      `(let ((o# (fx+ fp (cref code (fx+ pc 1)))))
-         (hot-at (fx+ pc 2) (sput-s (sput-s st (fx+ sp 1) (sref-s st (fx+ o# 1))) sp (sref-s st o#)) (fx+ sp 2) f1))))
+         (if (and (fx= (fxand ea# 3) 0) (fx< (fx+ ea# ,(if is64? 8 4)) (fxand dmem 1073741823)))
+           ,(if is64?
+              `(let* ((w# (fxshr ea# 2)) (hi# (i32-vec-ref mem (fx+ w# 1))) (lo# (i32-vec-ref mem w#)))
+                 (hot-at (fx+ pc 4) (sput-s (sput-s st (fx+ sp 1) hi#) sp lo#) (fx+ sp 2) (fx- f1 1)))
+              `(hot-at (fx+ pc 4) (sput-s st sp (i32-vec-ref mem (fxshr ea# 2))) (fx+ sp 1) (fx- f1 1)))
+           (hot-at (fx+ pc 2) (sput-s st sp as#) (fx+ sp 1) (fx- 0 f1))))))
 
   ;; Reconstructs the 61-bit fuel value stored in trailing metadata slots m+4 (lo) and m+5 (hi).
   (defmacro meta-fuel (st m)
@@ -951,7 +956,7 @@
             (fp2# (sref-s st2# (fx+ m# 3))) (fl2# (meta-fuel st2# m#))
             (d2# (sref-s st2# (fx+ m# 6))) (ec2# (sref-s st2# (fx+ m# 7))))
        (cond
-         ((fx= st-k# 2) (run st2# ,(sym "px") code pc2# sp2# fp2# mem msz fl2# d2#))
+         ((fx= st-k# 2) (run st2# ,(sym "px") code (fx- -2 pc2#) sp2# fp2# mem (pack-dmem msz (fx- (px-maxdepth ,(sym "px")) d2#)) fl2#))
          ((fx= st-k# 0) (halt st2# mem msz fl2# 0 "" pc2# sp2#))
          ((fx= st-k# 1) (trap st2# mem msz fl2# (trap-code-msg ec2# ,op-expr)))
          (t (match (call-host-fn st2# ,(sym "px") sp2# ec2#)
@@ -963,7 +968,7 @@
                       (f4# (sref-s st4# (fx+ m4# 3))) (fl4# (meta-fuel st4# m4#))
                       (d4# (sref-s st4# (fx+ m4# 6))) (e4# (sref-s st4# (fx+ m4# 7))))
                  (cond
-                   ((fx= k4# 2) (run st4# ,(sym "px") code p4# s4# f4# mem msz fl4# d4#))
+                   ((fx= k4# 2) (run st4# ,(sym "px") code (fx- -2 p4#) s4# f4# mem (pack-dmem msz (fx- (px-maxdepth ,(sym "px")) d4#)) fl4#))
                    ((fx= k4# 0) (halt st4# mem msz fl4# 0 "" p4# s4#))
                    (t (trap st4# mem msz fl4# (trap-code-msg e4# ,op-expr)))))))))))
 
@@ -975,11 +980,11 @@
                (continue-at (fx+ pc1 1) (sput-s st1 (fx- sp1 1) -1) sp1 f1)
                (let ((lanes# (fxshl new# 14)))
                  (if (fx<= lanes# (len mem))
-                   (run (sput-s st1 (fx- sp1 1) old#) ,(sym "px") code (fx+ pc1 1) sp1 fp1 mem (fxshl new# 16) f1 depth1)
+                   (run (sput-s st1 (fx- sp1 1) old#) ,(sym "px") code (fx- -3 pc1) sp1 fp1 mem (pack-dmem (fxshl new# 16) (fx- (px-maxdepth ,(sym "px")) depth1)) f1)
                    (let* ((cap# (fxshl (px-maxpages ,(sym "px")) 14))
                           (dbl# (fx* 2 (len mem))) (want# (if (fx> dbl# lanes#) dbl# lanes#)))
-                     (run (sput-s st1 (fx- sp1 1) old#) ,(sym "px") code (fx+ pc1 1) sp1 fp1
-                       (grow-mem mem (if (fx> want# cap#) cap# want#) (fxshr msz 2)) (fxshl new# 16) f1 depth1)))))))
+                     (run (sput-s st1 (fx- sp1 1) old#) ,(sym "px") code (fx- -3 pc1) sp1 fp1
+                       (grow-mem mem (if (fx> want# cap#) cap# want#) (fxshr msz 2)) (pack-dmem (fxshl new# 16) (fx- (px-maxdepth ,(sym "px")) depth1)) f1)))))))
        (223 (let ((ea# (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
               (if (fx> (fx+ ea# 16) msz)
                 (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
@@ -1018,85 +1023,82 @@
   ;; Strictly self-tail-recursive hot dispatch loop (preserves run-hot__pwf with st in %rdi and pc>>3 in %rbx).
   ;; Packing invariant: linear memory is capped at 8,191 pages (536,805,376 B in instantiate-checked / memory.grow),
   ;; so msz1 = msz + 1 stays in [0, 536,805,377] < 2^30 (never collides with bit 30), and dleft <= 536,870,911 < 2^29.
+  ;; Fuel invariant: 0 traps, and -f asks the loop head to bounce to the outer loop with f > 0 units left.
   (def- run-hot ((st !i32-vec) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (pc i64) (sp i64) (fp i64)
                  (mem &i32-vec) (dmem i64) (fuel i64)) -> !i32-vec
     (if (fx<= fuel 0)
-      (st-exit! st 1 pc sp fp fuel (fxshr dmem 30) 2)
+      (st-exit! st (if (fx= fuel 0) 1 2) pc sp fp (fx- 0 fuel) (fxshr dmem 30) 2)
       (let ((f1 (fx- fuel 1)) (op (cref code pc)))
         (case op
-          ((32 190) (push-local f1))
-          (19 (hot-i64-arm! 19 code st pc sp fp f1 hot-at nil (hot-i64-fb! t)))
-          (20 (hot-kstep! (run-arx-dec-loop! st code pc fp (fx+ f1 1)) sp (hot-op20! code st pc sp fp f1 hot-at (push-local f1))))
-          (21 (hot-kstep! (run-tail2-loop! st code frames pc fp (fx+ f1 1)) (fx+ fp 4) (hot-op21! code st pc sp fp f1 hot-at (push-local f1))))
-          (22 (hot-op22! code st pc sp fp f1 hot-at (push-local f1)))
-          (23 (hot-i64-arm! 23 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          (24 (hot-i64-arm! 24 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          (25 (hot-i64-arm! 25 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          ((26 29) (hot-i64-arm! 26 code st pc sp fp f1 hot-at nil (hot-i64-fb! t)))
-          (27 (hot-i64-arm! 27 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          (28 (hot-i64-arm! 28 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          (30 (hot-i64-arm! 30 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
-          (31 (hot-load-fused! 8))
-          (188 (hot-load-fused! 1))
-          (191 (hot-i64-arm! 191 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
+          ((32 56) (push-local f1))
+          (19 (hot-i64-arm! 19 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (23 (hot-i64-arm! 23 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (20 (hot-kstep! (run-arx-dec-loop! st code pc fp (fx+ f1 1)) sp (hot-op20! code st pc sp fp f1 hot-at (hot-bounce!))))
+          (21 (hot-kstep! (run-tail2-loop! st code frames pc fp (fx+ f1 1)) (fx+ fp 4) (hot-op21! code st pc sp fp f1 hot-at (hot-bounce!))))
+          (22 (hot-op22! code st pc sp fp f1 hot-at (hot-bounce!)))
+          (24 (hot-i64-arm! 24 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (25 (hot-i64-arm! 25 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          ((26 29) (hot-i64-arm! 26 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (27 (hot-i64-arm! 27 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (188 (hot-i64-arm! 188 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (28 (hot-i64-arm! 28 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (30 (hot-i64-arm! 30 code st pc sp fp f1 hot-at nil (hot-bounce!)))
+          (31 (hot-load-fused! t))
+          (229 (hot-load-fused! nil))
           (199 (hot-kstep! (run-mem-load-loop! st code mem (fx- (fxand dmem 1073741823) 1) pc fp (fx+ f1 1)) sp
                  (hot-op199! code st mem (fxand dmem 1073741823) pc sp fp f1 hot-at (push-local f1))))
           ((226 227 228 230)
            (if (and (fx= op 226) (fx= (cref code (fx+ pc 4)) 116) (fx= (cref code (fx+ pc 3)) 2)
                     (fx>= f1 17) (fx< (fx+ pc 29) (i32-vec-len code))
                     (fx= (cref code (fx+ pc 10)) 200) (fx= (cref code (fx+ pc 18)) 207) (fx= (cref code (fx+ pc 29)) pc))
-             (hot-bounce!) (hot-fused-at! code st pc sp fp f1 op hot-at (push-local f1))))
-          ((231 232 233 234 235 236) (hot-fused-top! code st pc sp fp f1 op hot-at (push-local f1)))
-          ((237 238) (fused-f64-hot! code pc st sp fp f1 op hot-at))
-          ((239 240) (fused-f32-hot! code pc st sp fp f1 op hot-at))
-          (201 (hot-op201! code st frames tab0 pc sp fp mem dmem f1 (push-local f1) run-hot))
-          (202 (if (fx< f1 2) (push-local f1)
-                 (let ((la (cref code (fx+ pc 1))) (tgt (cref code (fx+ pc 3))))
-                   (hot-ret1! (sref-s st (fx+ fp la)) (cref code (fx+ tgt 2)) (fx- f1 2)))))
-          (203 (hot-kstep! (run-fp-dec-loop! st code pc fp (fx+ f1 1)) sp (f64-chain-hot! code pc st sp fp f1 hot-at)))
+             (hot-bounce!) (hot-fused-at! code st pc sp fp f1 op hot-at (hot-bounce!))))
+          ((231 232 233 234 235 236) (hot-fused-top! code st pc sp fp f1 op hot-at (hot-bounce!)))
+          ((237 238) (fused-f64-hot! code pc st sp fp f1 op hot-at (hot-bounce!)))
+          ((239 240) (fused-f32-hot! code pc st sp fp f1 op hot-at (hot-bounce!)))
+          (201 (hot-op201! code st frames tab0 pc sp fp mem dmem f1 (hot-bounce!) run-hot))
+          (203 (hot-kstep! (run-fp-dec-loop! st code pc fp (fx+ f1 1)) sp (f64-chain-hot! code pc st sp fp f1 hot-at (hot-bounce!))))
           (204 (f32-chain-hot! code pc st sp fp f1 hot-at (hot-bounce!)))
-          (205 (hot-op205! code st pc sp fp f1 hot-at))
-          (206 (hot-binrec-step! (hot-op206! code st pc sp fp f1 hot-at (push-local f1) hot-ret1!)))
-          (207 (hot-op207! code st pc sp fp f1 hot-at (push-local f1)))
-          (241 (if (fx< f1 2) (push-local f1)
+          (205 (hot-op205! code st pc sp fp f1 hot-at (hot-bounce!)))
+          (206 (hot-binrec-step! (hot-op206! code st pc sp fp f1 hot-at (hot-bounce!) hot-ret1!)))
+          (207 (hot-op207! code st pc sp fp f1 hot-at (hot-bounce!)))
+          (241 (if (fx< f1 2) (hot-bounce!)
                  (let ((lb (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1))))
                    (hot-at (fx+ pc 5) (sput st sp (fx+ (sref-s st (fx+ fp la)) (sref-s st (fx+ fp lb)))) (fx+ sp 1) (fx- f1 2)))))
-          (242 (if (fx< f1 4) (push-local f1)
+          (242 (if (fx< f1 4) (hot-bounce!)
                  (let* ((tgt (cref code (fx+ pc 8))) (ld (cref code (fx+ pc 6))) (c (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
                         (v (fxshr (fxshl (fx- (sref-s st (fx+ fp la)) c) 29) 29)))
                    (hot-at (if (fx= v 0) (fx+ pc 9) tgt) (sput-s st (fx+ fp ld) v) sp (fx- f1 4)))))
-          (243 (if (fx< f1 4) (push-local f1)
+          (243 (if (fx< f1 4) (hot-bounce!)
                  (let* ((tgt (cref code (fx+ pc 8))) (ld (cref code (fx+ pc 6))) (c (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
                         (v (fxshr (fxshl (fx+ (sref-s st (fx+ fp la)) c) 29) 29)))
                    (hot-at (if (fx= v 0) (fx+ pc 9) tgt) (sput-s st (fx+ fp ld) v) sp (fx- f1 4)))))
-          (244 (if (fx< f1 3) (push-local f1)
+          (244 (if (fx< f1 3) (hot-bounce!)
                  (let* ((tgt (cref code (fx+ pc 6))) (bop (cref code (fx+ pc 5))) (c (cu32 code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
                         (lt (fx< (sref st (fx+ fp la)) c)))
                    (hot-at (if (fx= bop 5) (if lt tgt (fx+ pc 7)) (if lt (fx+ pc 7) tgt)) st sp (fx- f1 3)))))
-          (245 (if (fx< f1 2) (push-local f1)
+          (245 (if (fx< f1 2) (hot-bounce!)
                  (let ((c (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1))))
                    (hot-at (fx+ pc 5) (sput st sp (fx- (sref-s st (fx+ fp la)) c)) (fx+ sp 1) (fx- f1 2)))))
-          (246 (hot-op246! code st frames tab0 pc sp fp mem dmem f1 (push-local f1) run-hot))
-          (247 (if (fx< f1 1) (push-local f1)
-                 (let ((nls (cref code (fx+ pc 4))) (la (cref code (fx+ pc 1)))) (hot-ret1! (sref-s st (fx+ fp la)) nls (fx- f1 1)))))
-          (248 (let ((canon (cref code (fx+ pc 3))) (idx (cu32 code (fx+ pc 1))))
-                 (if (fx< f1 1) (hot-at (fx+ pc 2) (sput-s st sp (cref code (fx+ pc 1))) (fx+ sp 1) f1)
-                   (hot-call-ind! idx canon (fx+ pc 5) sp (fx- f1 1)
-                     (st-exit! (sput-s st sp (cref code (fx+ pc 1))) 2 (fx+ pc 2) (fx+ sp 1) fp f1 (fxshr dmem 30) 0)))))
-          (249 (let ((v (fxshr (fxshl (fx+ (sref-s st (fx- sp 2)) (sref-s st (fx- sp 1))) 29) 29)))
-                 (if (fx< f1 1) (hot-at (fx+ pc 1) (sput-s st (fx- sp 2) v) (fx- sp 1) f1) (hot-ret1! v (cref code (fx+ pc 3)) (fx- f1 1)))))
-          (250 (if (fx< f1 1) (hot-at (fx+ pc 2) (sput-s st sp (cref code (fx+ pc 1))) (fx+ sp 1) f1)
+          (246 (hot-op246! code st frames tab0 pc sp fp mem dmem f1 (hot-bounce!) run-hot))
+          ((202 247 249)
+           (if (fx< f1 (if (fx= op 202) 2 1)) (hot-bounce!)
+             (let* ((tgt (case op (202 (fx+ (cref code (fx+ pc 3)) 2)) (247 (fx+ pc 4)) (else (fx+ pc 3))))
+                    (v (if (fx= op 249)
+                         (fxshr (fxshl (fx+ (sref-s st (fx- sp 2)) (sref-s st (fx- sp 1))) 29) 29)
+                         (sref-s st (fx+ fp (cref code (fx+ pc 1)))))))
+               (hot-ret1! v (cref code tgt) (fx- f1 (if (fx= op 202) 2 1))))))
+          (250 (if (fx< f1 1) (hot-bounce!)
                  (let ((k (fxand (cref code (fx+ pc 1)) 31)) (a (sref st (fx- sp 1))))
                    (hot-at (fx+ pc 3) (sput st (fx- sp 1) (fxor (fxshl a k) (fxshr a (fx- 32 k)))) sp (fx- f1 1)))))
-          (251 (if (fx< f1 2) (push-local f1)
+          (251 (if (fx< f1 2) (hot-bounce!)
                  (let ((ld (cref code (fx+ pc 4))) (lb (cref code (fx+ pc 1))))
                    (hot-at (fx+ pc 5) (sput-s st (fx+ fp ld) (fxxor (sref-s st (fx- sp 1)) (sref-s st (fx+ fp lb)))) (fx- sp 1) (fx- f1 2)))))
-          (252 (if (fx< f1 2) (push-local f1)
+          (252 (if (fx< f1 2) (hot-bounce!)
                  (let ((c (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1))))
                    (hot-at (fx+ pc 5) (sput-s st sp (fxand (sref-s st (fx+ fp la)) c)) (fx+ sp 1) (fx- f1 2)))))
-          (253 (f64-cvt-binop-hot! code pc st sp fp f1 hot-at (push-local f1)))
+          (253 (f64-cvt-binop-hot! code pc st sp fp f1 hot-at (hot-bounce!)))
           (254 (f32-cvt-binop-hot! code pc st sp fp f1 hot-at (hot-bounce!)))
-          (255 (if (fx< f1 3) (push-local f1)
+          (255 (if (fx< f1 3) (hot-bounce!)
                  (let* ((ld (cref code (fx+ pc 6))) (c (cref code (fx+ pc 3))) (la (cref code (fx+ pc 1)))
                         (v (fxshr (fxshl (fx+ (sref-s st (fx+ fp la)) c) 29) 29)))
                    (hot-at (fx+ pc 7) (sput-s (sput-s st (fx+ fp ld) v) sp v) (fx+ sp 1) (fx- f1 3)))))
@@ -1104,9 +1106,11 @@
                 (if (and (fx= (fxand ea 3) 0) (fx< (fx+ ea 4) (fxand dmem 1073741823)))
                   (hot-at (fx+ pc 2) (sput-s st (fx- sp 1) (i32-vec-ref mem (fxshr ea 2))) sp f1) (hot-bounce!))))
           ((41 44 45 46 47 48 49 50 51 52 53) (hot-load-op! code st mem (fxand dmem 1073741823) pc sp op f1 hot-at (hot-bounce!)))
-          (229 (hot-load-fused! 4))
-          ((37 189) (let* ((o (fx+ fp (cref code (fx+ pc 1)))) (hi (sref-s st (fx+ o 1))) (lo (sref-s st o)))
-                      (hot-at (fx+ pc 2) (sput-s (sput-s st (fx+ sp 1) hi) sp lo) (fx+ sp 2) f1)))
+          (189 (hot-load-addr! t code st mem (fxand dmem 1073741823) pc sp fp f1 hot-at (hot-bounce!)))
+          (190 (hot-load-addr! nil code st mem (fxand dmem 1073741823) pc sp fp f1 hot-at (hot-bounce!)))
+          (191 (if (fx= f1 0) (hot-bounce!) (hot-at (fx+ pc 3) (sput-s st sp (sref-s st (fx+ fp (cref code (fx+ pc 1))))) (fx+ sp 1) (fx- f1 1))))
+          ((37 57) (let* ((o (fx+ fp (cref code (fx+ pc 1)))) (hi (sref-s st (fx+ o 1))) (lo (sref-s st o)))
+                     (hot-at (fx+ pc 2) (sput-s (sput-s st (fx+ sp 1) hi) sp lo) (fx+ sp 2) f1)))
           (33 (hot-at (fx+ pc 2) (sput-s st (fx+ fp (cref code (fx+ pc 1))) (sref-s st (fx- sp 1))) (fx- sp 1) f1))
           (38 (let* ((o (fx+ fp (cref code (fx+ pc 1)))) (hi (sref-s st (fx- sp 1))) (lo (sref-s st (fx- sp 2))))
                 (hot-at (fx+ pc 2) (sput-s (sput-s st (fx+ o 1) hi) o lo) (fx- sp 2) f1)))
@@ -1120,34 +1124,34 @@
           (65 (hot-at (fx+ pc 2) (sput-s st sp (cref code (fx+ pc 1))) (fx+ sp 1) f1))
           (66 (hot-at (fx+ pc 3) (sput-s (sput-s st (fx+ sp 1) (cref code (fx+ pc 2))) sp (cref code (fx+ pc 1))) (fx+ sp 2) f1))
           (2 (hot-at (cref code (fx+ pc 1)) st sp f1))
-          ((3 4)
-           (if (and (fx= op 4) (fx= (sref-s st (fx- sp 1)) 0)) (hot-at (fx+ pc 4) st (fx- sp 1) f1)
-             (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (tgt (cref code (fx+ pc 1))) (sp0 (if (fx= op 4) (fx- sp 1) sp)))
-               (cond ((fx= keep 0) (hot-at tgt st dst f1))
-                     ((fx= keep 1) (hot-at tgt (sput-s st dst (sref-s st (fx- sp0 1))) (fx+ dst 1) f1))
-                     ((fx= keep 2) (hot-at tgt (sput-s (sput-s st (fx+ dst 1) (sref-s st (fx- sp0 1))) dst (sref-s st (fx- sp0 2))) (fx+ dst 2) f1))
-                     (t (hot-bounce!))))))
+          ((3 4) (hot-branch!))
           (5 (hot-at (if (fx= (sref-s st (fx- sp 1)) 0) (fx+ pc 2) (cref code (fx+ pc 1))) st (fx- sp 1) f1))
           (6 (hot-at (if (fx= (sref-s st (fx- sp 1)) 0) (cref code (fx+ pc 1)) (fx+ pc 2)) st (fx- sp 1) f1))
           (7 (hot-br-table! code st pc sp fp f1 hot-at (hot-bounce!)))
-          (10 (let ((nl (cref code (fx+ pc 2))) (nr (cref code (fx+ pc 1)))) (hot-ret! nr nl sp f1 (hot-bounce!))))
+          ((10 18)
+           (let ((sp0 (if (fx= op 18) (fx- sp 1) sp)))
+             (if (and (fx= op 18) (fx= (sref-s st sp0) 0)) (hot-at (fx+ pc 3) st sp0 f1)
+               (hot-ret! (cref code (fx+ pc 1)) (cref code (fx+ pc 2)) sp0 f1 (hot-bounce!)))))
           (11 (hot-call! (cref code (fx+ pc 1)) (fx+ pc 2) sp f1 (hot-bounce!)))
-          (12 (let ((tab (cref code (fx+ pc 2))) (canon (cref code (fx+ pc 1))))
-                (if (fx= tab 0) (hot-call-ind! (sref st (fx- sp 1)) canon (fx+ pc 3) (fx- sp 1) f1 (hot-bounce!)) (hot-bounce!))))
+          ((12 248)
+           (let ((plain (fx= op 12)))
+             (if (if plain (not (fx= (cref code (fx+ pc 2)) 0)) (fx< f1 1)) (hot-bounce!)
+               (hot-call-ind! (if plain (sref st (fx- sp 1)) (cu32 code (fx+ pc 1)))
+                 (cref code (fx+ pc (if plain 1 3))) (fx+ pc (if plain 3 5))
+                 (if plain (fx- sp 1) sp) (if plain f1 (fx- f1 1)) (hot-bounce!)))))
           (13 (hot-tail!))
           (15 (hot-at (fx+ pc 2) st (fx- sp (cref code (fx+ pc 1))) f1))
           (16 (hot-select! code st pc sp f1 hot-at (hot-bounce!)))
-          (18 (if (fx= (sref-s st (fx- sp 1)) 0) (hot-at (fx+ pc 3) st (fx- sp 1) f1)
-                (hot-ret! (cref code (fx+ pc 1)) (cref code (fx+ pc 2)) (fx- sp 1) f1 (hot-bounce!))))
           (63 (hot-at (fx+ pc 1) (sput-s st sp (fxshr (fx- (fxand dmem 1073741823) 1) 16)) (fx+ sp 1) f1))
-          (69 (hot-at (fx+ pc 1) (sput-s st (fx- sp 1) (if (fx= (sref-s st (fx- sp 1)) 0) 1 0)) sp f1))
-          (80 (hot-at (fx+ pc 1) (sput-s st (fx- sp 2) (if (and (fx= (sref-s st (fx- sp 1)) 0) (fx= (sref-s st (fx- sp 2)) 0)) 1 0)) (fx- sp 1) f1))
+          ((69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90)
+           (hot-int-cmp! code st pc sp op f1 hot-at))
           (106 (hot-at (fx+ pc 1) (sput st (fx- sp 2) (fx+ (sref-s st (fx- sp 2)) (sref-s st (fx- sp 1)))) (fx- sp 1) f1))
           (107 (hot-at (fx+ pc 1) (sput st (fx- sp 2) (fx- (sref-s st (fx- sp 2)) (sref-s st (fx- sp 1)))) (fx- sp 1) f1))
-          ((70 71 72 73 74 75 76 77 78 79 108 113 114 115 116 117 118 119 120)
-           (with-top (a b) (hot-at (fx+ pc 1) (sput st (fx- sp 2) (i32-alu! op a b)) (fx- sp 1) f1)))
+          ((108 113 114 115 116 117 118 119 120) (with-top (a b) (hot-at (fx+ pc 1) (sput st (fx- sp 2) (i32-alu! op a b)) (fx- sp 1) f1)))
           ((103 104 105 110 112) (hot-i32-ext! st sp op f1 pc hot-at (hot-bounce!)))
           ((91 92 93 94 95 96 97 98 99 100 101 102) (hot-flt-cmp! st sp op f1 pc hot-at))
+          ((220 221 222 223) (hot-v128! op code st mem (fxand dmem 1073741823) pc sp fp f1 hot-at (hot-bounce!)))
+          ((121 122 123 159 192 193 194 195 196) (hot-unop! st sp op f1 pc hot-at (hot-bounce!)))
           ((139 140 153 154) (hot-flt-unop! st sp op f1 pc hot-at (hot-bounce!)))
           ((146 147 148 149) (f32-binop-hot! st sp op f1 pc hot-at (hot-bounce!)))
           ((160 161 162 163) (f64-binop-hot! st sp op f1 pc hot-at (hot-bounce!)))
@@ -1161,33 +1165,44 @@
                                           (fx- sp 4) (fxxor (sref-s st (fx- sp 4)) (sref-s st (fx- sp 2)))) (fx- sp 2) f1))
           (134 (hot-i64-fast! st sp 134 f1 pc hot-at t))
           (136 (hot-i64-fast! st sp 136 f1 pc hot-at t))
-          ((81 82 83 84 85 86 87 88 89 90 128 130 131 132 135 137 138) (hot-i64-op! st sp op f1 pc hot-at (hot-bounce!)))
+          ((127 128 129 130 131 132 135 137 138) (hot-i64-op! st sp op f1 pc hot-at (hot-bounce!)))
           (167 (hot-at (fx+ pc 1) st (fx- sp 1) f1))
           ((172 173) (hot-at (fx+ pc 1) (sput-s st sp (if (and (fx= op 172) (fx< (sref-s st (fx- sp 1)) 0)) -1 0)) (fx+ sp 1) f1))
-          ((109 111 184)
-           (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
+          ((109 111 184) (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))
 
-  ;; Outer interpreter loop (10 params: frees 3 live GPRs across store-active hot-mem-step!, O(1) Wasm32 stack):
-  ;; delegates hot execution to call-free leaf run-hot__pwf (pc >= 0) and stays in bounce-free store-active mode (pc <= -2).
-  (def- run ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (msz i64) (fuel i64)
-             (depth i64)) -> RunOut
-    (if (fx< pc -1)
+  ;; Outer interpreter loop (O(1) Wasm32 stack). pc >= 0 runs one instruction in store-active mode (hot-mem-step!); pc = -1
+  ;; resumes from the exit record in st; pc <= -2 first runs the call-free leaf run-hot from -2 - pc, then the instruction it bounced.
+  (def- run ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (dmem i64) (fuel i64)) -> RunOut
+    (if (fx>= pc 0)
       (if (fx<= fuel 0)
-        (trap st mem msz fuel "wasm: out of fuel")
-        (hot-mem-step! code st mem msz (fx- -2 pc) sp fp (fx- fuel 1) mem-at mem-to-hot mem-sw-to-hot))
+        (trap st mem (fx- (fxand dmem 1073741823) 1) fuel "wasm: out of fuel")
+        (let ((f1 (fx- fuel 1)) (op (cref code pc)))
+          (hot-mem-step! op code st mem (fxand dmem 1073741823) pc sp fp f1 mem-at mem-at4 (mem-bounce!))))
       (let* ((maxd (px-maxdepth px))
-             ((st1 !i32-vec) (if (fx< pc 0) st (run-hot-bridge st px code pc sp fp mem msz fuel depth)))
+             (msz (fx- (fxand dmem 1073741823) 1))
+             ((st1 !i32-vec) (if (fx= pc -1) st (run-hot-bridge st px code (fx- -2 pc) sp fp mem dmem fuel)))
              (m (fx- (i32-vec-len st1) 8))
-             (ec1 (sref-s st1 (fx+ m 7))) (dl1 (sref-s st1 (fx+ m 6)))
-             (fl1 (meta-fuel st1 m)) (fp1 (sref-s st1 (fx+ m 3)))
-             (sp1 (sref-s st1 (fx+ m 2))) (pc1 (sref-s st1 (fx+ m 1))) (sk (sref-s st1 m)))
+             (ec1 (sref-s st1 (fx+ m 7)))
+             (dl1 (sref-s st1 (fx+ m 6)))
+             (fl1 (meta-fuel st1 m))
+             (fp1 (sref-s st1 (fx+ m 3)))
+             (sp1 (sref-s st1 (fx+ m 2)))
+             (pc1 (sref-s st1 (fx+ m 1)))
+             (sk (sref-s st1 m)))
         (cond
           ((fx= sk 0) (halt st1 mem msz fl1 0 "" pc1 sp1))
           ((fx= sk 1) (trap st1 mem msz fl1 (trap-code-msg ec1 0)))
           (t
-           (let* ((depth1 (fx- maxd dl1)) (f1 (fx- fl1 1))
-                  (op0 (cref code pc1)) (op (if (or (fx= op0 254) (fx= op0 204)) 178 op0)))
+           (let* ((depth1 (fx- maxd dl1))
+                  (dmem1 (fxor (fxand dmem 1073741823) (fxshl dl1 30)))
+                  (f1 (fx- fl1 1))
+                  (op0 (cref code pc1))
+                  (op
+                    (cond
+                      ((fx= op0 226) 226)
+                      ((fx= op0 200) 200)
+                      (t (fused-head op0)))))
              (case op
                (226 (bind ((stpf i64) (i0 i64) (li i64) (w0 i64)) (mem-store-plan code st1 msz pc1 fp1 fl1)
                       (let ((stps (fxand stpf 1073741823)))
@@ -1196,7 +1211,8 @@
                             (run-at-sm (if (fx>= stpf 1073741824) (fx+ pc1 30) pc1)
                                        (sput-s st1 (fx+ fp1 li) (fxshr (fxshl i1 29) 29)) sp1
                                        (run-mem-store-loop! mem code pc1 w0 i0 i1) (fx- fl1 (fx* stps 18))))
-                          (continue-at (fx+ pc1 2) (sput-s st1 sp1 (sref-s st1 (fx+ fp1 (cref code (fx+ pc1 1))))) (fx+ sp1 1) f1)))))
+                          (push-local1)))))
+               (32 (push-local1))
                (200 (hot-op200! code st1 mem msz pc1 sp1 fp1 f1 store-at continue-at))
                ((40 41 44 45 46 47 48 49 50 51 52 53)
                 (let* ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))) (w (mem-width op)))
@@ -1259,10 +1275,7 @@
                (st-meta! (sput st p0 rl) 2 (fx+ pc 1) (fx+ p0 1) fp fuel depth 0)
                (st-meta! (sput (sput st p0 rl) (fx+ p0 1) rh) 2 (fx+ pc 1) (fx+ p0 2) fp fuel depth 0))))))
       ((or (and (fx>= op 167) (fx<= op 196)) (and (fx>= op 208) (fx<= op 215)))
-       (let* ((src1 (or (fx= op 172) (fx= op 187) (fx= op 192) (fx= op 193)
-                        (and (fx>= op 178) (fx<= op 179)) (and (fx>= op 183) (fx<= op 184))
-                        (fx= op 168) (fx= op 169) (fx= op 174) (fx= op 175)
-                        (fx= op 208) (fx= op 209) (fx= op 212) (fx= op 213)))
+       (let* ((src1 (case op ((168 169 172 174 175 178 179 183 184 187 192 193 208 209 212 213) t) (else nil)))
               (a (sref st (fx- sp (if src1 1 2))))
               (b (if src1 0 (sref st (fx- sp 1)))))
          (bind ((err i64) (np i64) (nout i64) (rl i64) (rh i64)) (eval-cvt-op op a b)
@@ -1441,12 +1454,10 @@
                       (fuel i64) (depth i64) (op i64)) -> !i32-vec
     (case op
       (0 (st-meta! st 1 0 0 fp fuel depth 1))
-      (3 (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))))
-           (if (fx< fuel (fxshr keep 6)) (st-meta! st 1 0 0 fp fuel depth 2)
-             (st-meta! (move-slots st (fx- sp keep) dst keep) 2 (cref code (fx+ pc 1)) (fx+ dst keep) fp (fx- fuel (fxshr keep 6)) depth 0))))
-      (4 (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))))
-           (if (fx< fuel (fxshr keep 6)) (st-meta! st 1 0 0 fp fuel depth 2)
-             (st-meta! (move-slots st (fx- (fx- sp 1) keep) dst keep) 2 (cref code (fx+ pc 1)) (fx+ dst keep) fp (fx- fuel (fxshr keep 6)) depth 0))))
+      ((3 4)
+       (let ((dst (fx+ fp (cref code (fx+ pc 3)))) (keep (cref code (fx+ pc 2))) (sp0 (if (fx= op 4) (fx- sp 1) sp)))
+         (if (fx< fuel (fxshr keep 6)) (st-meta! st 1 0 0 fp fuel depth 2)
+           (st-meta! (move-slots st (fx- sp0 keep) dst keep) 2 (cref code (fx+ pc 1)) (fx+ dst keep) fp (fx- fuel (fxshr keep 6)) depth 0))))
       (7 (let* ((n (cref code (fx+ pc 1))) (idx (sref st (fx- sp 1)))
                 (e (fx+ (fx+ pc 4) (fx* 3 (if (fx< idx n) idx n))))
                 (tgt (cref code e)) (keep (cref code (fx+ e 1))) (dst (fx+ fp (cref code (fx+ e 2)))))
@@ -1470,6 +1481,10 @@
                ((fx= op 12) (do-call! st px (fx+ pc 3) (fx- sp 1) fp fuel depth callee nil))
                (t (do-tail! st px (fx- sp 1) fp fuel depth callee (cref code (fx+ pc 3)))))))))
       (13 (do-tail! st px sp fp fuel depth (cref code (fx+ pc 1)) (cref code (fx+ pc 2))))
+      ((37 65 66)
+       (let* ((o (cref code (fx+ pc 1))) (loc (fx= op 37)) (lo (if loc (sref-s st (fx+ fp o)) o))
+              (hi (cond (loc (sref-s st (fx+ (fx+ fp o) 1))) ((fx= op 66) (cref code (fx+ pc 2))) (t 0))))
+         (st-meta! (sput-s (sput-s st (fx+ sp 1) hi) sp lo) 2 (fx+ pc (if (fx= op 66) 3 2)) (fx+ sp (if (fx= op 65) 1 2)) fp fuel depth 0)))
       (16 (let ((c (sref-s st (fx- sp 1))) (n (cref code (fx+ pc 1))))
             (cond
               ((fx= n 1)
@@ -1489,9 +1504,9 @@
             (do-return! st (fx- sp 1) fp fuel depth (cref code (fx+ pc 1)) (cref code (fx+ pc 2)))))
       (63 (st-meta! (sput-s st sp (fxshr msz 16)) 2 (fx+ pc 1) (fx+ sp 1) fp fuel depth 0))
       (217 (st-meta! (sput-s st (fx+ (wcomp-ngslots (px-c px)) (cref code (fx+ pc 1))) 1) 2 (fx+ pc 2) sp fp fuel depth 0))
-      (220 (st-meta! (move-slots st (fx+ fp (cref code (fx+ pc 1))) sp 4) 2 (fx+ pc 2) (fx+ sp 4) fp fuel depth 0))
-      (221 (st-meta! (move-slots st (fx- sp 4) (fx+ fp (cref code (fx+ pc 1))) 4) 2 (fx+ pc 2) (fx- sp 4) fp fuel depth 0))
-      (222 (st-meta! (move-slots st (fx- sp 4) (fx+ fp (cref code (fx+ pc 1))) 4) 2 (fx+ pc 2) sp fp fuel depth 0))
+      ((220 221 222)
+       (let* ((o (fx+ fp (cref code (fx+ pc 1)))) (get (fx= op 220)) (top (if get sp (fx- sp 4))))
+         (st-meta! (move-slots st (if get o top) (if get top o) 4) 2 (fx+ pc 2) (if (fx= op 221) top (fx+ top 4)) fp fuel depth 0)))
       (225 (st-meta! (put4 st sp (cu32 code (fx+ pc 1)) (cu32 code (fx+ pc 2)) (cu32 code (fx+ pc 3)) (cu32 code (fx+ pc 4)))
                      2 (fx+ pc 5) (fx+ sp 4) fp fuel depth 0))
       (256 (st-meta! (move-slots st (fx- sp 2) sp 2) 2 (fx+ pc 1) (fx+ sp 2) fp fuel depth 0))
@@ -1756,10 +1771,10 @@
   (def- invoke-hot-entry ((inst WasmInstance) (px Px) (gs i32-vec) (base i64) (ft FType) (st1 !i32-vec) (en i64) (nls i64) (fuel i64))
     -> (r/Result WasmOutcome str)
     (let* ((imsz (wasminstance-msz inst))
-           (dm0 (fxor (if (fx< imsz 0) 0 (fx+ imsz 1)) (fxshl (fx- (px-maxdepth px) 1) 30)))
+           (dm0 (pack-dmem imsz (fx- (px-maxdepth px) 1)))
            (bnls (fx+ base nls))
            ((st2 !i32-vec) (run-hot (sput-s (sput-s (sput-s st1 (fx- (i32-vec-len st1) 1) (px-maxslots px)) bnls -1) (fx+ bnls 1) -1)
-                             (px-code px) (px-frames32 px) (px-tab0 px) en (fx+ bnls 2) base (wasminstance-mem inst) dm0 fuel))
+                             (px-code px) (px-frames32 px) (px-tab0 px) en (fx+ bnls 2) base (wasminstance-mem inst) dm0 (if (fx< fuel 0) 0 fuel)))
            (mt (fx- (i32-vec-len st2) 8)) (sk (sref-s st2 mt))
            (pc2 (sref-s st2 (fx+ mt 1))) (fl2 (meta-fuel st2 mt)) (ec2 (sref-s st2 (fx+ mt 7))))
       (cond
@@ -1772,19 +1787,16 @@
         ((fx= sk 1) (r/Err (trap-code-msg ec2 0)))
         (t
          (let* ((code (px-code px)) (imem (wasminstance-mem inst)) (msz (wasminstance-msz inst)))
-           (if (and (fx>= pc2 0) (fx= (cref code pc2) 226))
-             (let ((sp2 (sref-s st2 (fx+ mt 2))) (fp2 (sref-s st2 (fx+ mt 3))) (dl2 (sref-s st2 (fx+ mt 6))))
-               (bind ((stpf i64) (i0 i64) (li i64) (w0 i64)) (mem-store-plan code st2 msz pc2 fp2 fl2)
-                 (let ((stps (fxand stpf 1073741823)))
-                   (if (fx> stps 0)
-                     (let* ((i1 (fx+ i0 stps))
-                            ((mem1 !i32-vec) (run-mem-store-loop! (clone-i32-skip imem (fx+ w0 i0) (fx+ w0 i1)) code pc2 w0 i0 i1)))
-                       (invoke-finish inst px gs base ft
-                         (run (sput-s st2 (fx+ fp2 li) (fxshr (fxshl i1 29) 29)) px code
-                              (if (fx>= stpf 1073741824) (fx+ pc2 30) pc2) sp2 fp2 mem1 msz
-                              (fx- fl2 (fx* stps 18)) (fx- (px-maxdepth px) dl2))))
-                     (invoke-finish inst px gs base ft (run st2 px code -1 0 0 (clone-i32-vec imem) msz fl2 0))))))
-             (invoke-finish inst px gs base ft (run st2 px code -1 0 0 (clone-i32-vec imem) msz fl2 0))))))))
+           (bind ((stpf i64) (i0 i64) (li i64) (w0 i64))
+                 (if (fx= (cref code pc2) 226) (mem-store-plan code st2 msz pc2 (sref-s st2 (fx+ mt 3)) fl2) (values 0 0 0 0))
+             (let ((stps (fxand stpf 1073741823)))
+               (invoke-finish inst px gs base ft
+                 (if (fx= stps 0) (run st2 px code -1 0 0 (clone-i32-vec imem) dm0 fl2)
+                   (let* ((sp2 (sref-s st2 (fx+ mt 2))) (fp2 (sref-s st2 (fx+ mt 3))) (dl2 (sref-s st2 (fx+ mt 6))) (i1 (fx+ i0 stps))
+                          ((mem1 !i32-vec) (run-mem-store-loop! (clone-i32-skip imem (fx+ w0 i0) (fx+ w0 i1)) code pc2 w0 i0 i1)))
+                     (run (sput-s st2 (fx+ fp2 li) (fxshr (fxshl i1 29) 29)) px code
+                          (fx- -2 (if (fx>= stpf 1073741824) (fx+ pc2 30) pc2)) sp2 fp2 mem1
+                          (pack-dmem msz dl2) (fx- fl2 (fx* stps 18)))))))))))))
 
   ;; Runs defined function f of inst on a fresh value stack of at least need slots (lazily clones memory only on write).
   (def- invoke-defined ((inst WasmInstance) (f i64) (ft FType) (args (list WasmVal)) (fuel i64) (need i64)) -> (r/Result WasmOutcome str)
@@ -1806,7 +1818,7 @@
                (pc2 (sref-s st2 (fx+ mt 1))) (sp2 (sref-s st2 (fx+ mt 2)))
                (fp2 (sref-s st2 (fx+ mt 3))) (fl2 (meta-fuel st2 mt))
                (d2 (sref-s st2 (fx+ mt 6))) (ec2 (sref-s st2 (fx+ mt 7)))
-               (out (if (fx= sk 2) (run st2 px (px-code px) pc2 sp2 fp2 mem msz fl2 d2)
+               (out (if (fx= sk 2) (run st2 px (px-code px) (fx- -2 pc2) sp2 fp2 mem (pack-dmem msz (fx- (px-maxdepth px) d2)) fl2)
                       (trap st2 mem msz fl2 (trap-code-msg ec2 11)))))
           (invoke-finish inst px gs base ft out)))))
 

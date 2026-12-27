@@ -549,8 +549,15 @@
 
 ;; Structured control flow, branches with values, multi-value and loops.
 (def- control-cases () -> (list Case)
-  (let ((t-i32 (ft (list 127) (list 127))))
+  (let ((t-i32 (ft (list 127) (list 127)))
+        (move-if (fmod0 (list 127) (list 126) nil (append (list 2 126 65 7 65 8) (i64c 4294967298)
+                    (list 32 0 13 0 26 26 26 66 9 11)))))
     (list
+      (mcase "br moves both i64 words" (list 126) (append (list 2 126 65 7 65 8) (i64c 4294967298) (list 12 0 11)) "i64:4294967298")
+      (make-case "br_if moves both i64 words when taken" move-if "f" (list (w/wasm-i32 1)) "i64:4294967298")
+      (make-case "br_if preserves operands when not taken" move-if "f" (list (w/wasm-i32 0)) "i64:9")
+      (mcase "br_table spans compiled code chunks" (list 127)
+        (append (list 2 127 65 42) (i32c 399) (list 14) (uleb 400) (repeat-vt 0 401 nil) (list 11)) "i32:42")
       (mcase "br drops extra operands" (list 127) (append (list 2 127) (i32c 1) (i32c 2) (list 12 0 11)) "i32:2")
       (mcase "br out of two blocks" (list 127) (append (list 2 127 2 127) (i32c 7) (list 12 1 11 26) (i32c 9) (list 11)) "i32:7")
       (make-case "br_if taken" (fmod0 (list 127) (list 127) nil (append (list 2 127) (i32c 5) (list 32 0 13 0 26) (i32c 6) (list 11)))
@@ -1532,6 +1539,139 @@
       (ck "two-parameter export one slot over max-slots" "wasm: call stack exhausted"
         (run-with (w/wasmconfig-with-max-slots (w/wasm-default-config) 5) (add2-mod) (list (w/wasm-i32 3) (w/wasm-i32 4)))))))
 
+;; Sweeps every fuel budget from 0 to two past cost, the exact instruction count of the call: each cut point inside a fused
+;; window must run out of fuel, and from cost on the value and the fuel left must be exact.
+(def- fuel-sweep ((label str) (inst w/WasmInstance) (args (list w/WasmVal)) (want str) (cost i64) (fuel i64) (tl Tally)) -> Tally
+  (if (> fuel (+ cost 2)) tl
+    (let ((got (match (w/wasm-invoke-fuel inst "f" args fuel)
+                 ((r/Ok out) (cat (w/wasm-vals-str (w/wasmoutcome-vals out)) "/" (str (w/wasmoutcome-fuel out))))
+                 ((r/Err e) e))))
+      (fuel-sweep label inst args want cost (+ fuel 1)
+        (ck (cat label " fuel " (str fuel)) (if (< fuel cost) "wasm: out of fuel" (cat want "/" (str (- fuel cost)))) got tl)))))
+
+;; Runs fuel-sweep for (label, module, arguments, value, cost) rows.
+(def- fuel-sweeps ((rows (list (tuple str str (list w/WasmVal) str i64))) (tl Tally)) -> Tally
+  (if (null rows) tl
+    (let ((row (car rows)))
+      (fuel-sweeps (cdr rows) (fuel-sweep (at row 0) (inst-of (at row 1) (map)) (at row 2) (at row 3) (at row 4) 0 tl)))))
+
+;; Module whose loop stores, reads globals, selects, switches, calls and copies vectors, so one run crosses between the
+;; read-only and the store-active interpreter loop at every kind of instruction: f(n) returns a checksum.
+(def- mode-mix-mod () -> str
+  (wmod (list (ft (list 127) (list 127)) (ft (list 127 126) (list 126))) nil (list 0 1) nil (list (list 1 1 2)) nil
+    (list (list 126 1 66 5 11) (list 127 1 65 3 11)) (list (ex "f" 0 0)) -1 nil -1
+    (list
+      (fbody (list 126 123)
+        (flat (list
+          (list 3 64 32 0 65 2 116 32 0 54 2 64) ; loop: mem[64 + 4n] = n
+          (list 32 0 35 0 16 1 36 0) ; g0 = f1(n, g0)
+          (list 32 0 65 4 113 40 2 64 35 1 32 0 65 3 113 27 36 1) ; g1 = select(mem[..], g1, n & 3)
+          (list 2 64 2 64 2 64 32 0 65 3 112 14 2 0 1 2 11 35 1 65 1 106 36 1 11 35 1 65 10 108 36 1 11) ; br_table on n % 3
+          (list 32 0 65 4 108 253 0 2 64 34 2 26 65 128 2 32 2 253 11 2 0) ; v128 copy of mem[64 + 4n ..] to mem[256 ..]
+          (list 65 128 2 35 0 55 3 0) ; i64 store over its low half
+          (list 32 0 65 1 107 34 0 13 0 11)
+          (list 35 0 167 35 1 115 65 132 2 40 2 0 106 65 137 2 45 0 0 106))))
+      (fbody nil (list 32 1 32 0 173 126 66 13 137 32 0 65 1 113 69 4 126 66 7 5 66 254 255 255 255 15 11 124)))
+    nil))
+
+;; f calls a function of 16 i32 parameters (3 fifteen times, then 9, or an i64 when bad) and one of 15.
+(def- wide-call-mod ((bad bool)) -> str
+  (let ((ps (repeat-vt 127 16 nil)))
+    (wmod (list (ft nil (list 127)) (ft ps (list 127)) (ft (repeat-vt 127 15 nil) (list 127))) nil (list 0 1 2) nil nil nil nil
+      (list (ex "f" 0 0)) -1 nil -1
+      (list (fbody nil (append (rep-bytes (list 65 3) 15 nil) (list (if bad 66 65) 9 16 1) (rep-bytes (list 65 2) 15 nil) (list 16 2 106)))
+            (fbody nil (list 32 0 32 15 107)) (fbody nil (list 32 14 65 1 106))) nil)))
+
+;; Call through a two-byte function index: f calls function 130, which adds 1000 to its argument.
+(def- far-call-mod ((idx i64)) -> str
+  (wmod (list (ft (list 127) (list 127))) nil (repeat-vt 0 131 nil) nil nil nil nil (list (ex "f" 0 0)) -1 nil -1
+    (cons (fbody nil (append (list 32 0 16) (uleb idx)))
+      (append (rep-codes (fbody nil (list 32 0)) 129 nil) (list (fbody nil (append (list 32 0) (i32c 1000) (list 106)))))) nil))
+
+;; n copies of one encoded function body.
+(def- rep-codes ((b (list i64)) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (= n 0) acc (rep-codes b (- n 1) (cons b acc))))
+
+;; 131 nested blocks left by one br (op 12) or br_if (op 13) of depth 129, skipping the outermost block's i32.const 7.
+(def- far-br-mod ((op i64)) -> str
+  (fmod0 (list 127) (list 127) nil
+    (append (list 2 64) (rep-bytes (list 2 64) 130 nil) (if (= op 13) (list 32 0) nil) (list op) (uleb 129) (rep-bytes (list 11) 130 nil)
+            (list 65 7 15 11 65 9))))
+
+;; i64 division or remainder op of two parameters.
+(def- div64-mod ((op i64)) -> str
+  (fmod0 (list 126 126) (list 126) nil (list 32 0 32 1 op)))
+
+;; Superinstruction cut points, crossings between the interpreter's two loops, wide and far calls and branches, and
+;; code after an unconditional branch.
+(def- t-modes ((tl Tally)) -> Tally
+  (let* ((a20 (list (w/wasm-i32 20))) (i5 (list (w/wasm-i64 3)))
+         (narrow (fmod (list 127) (list 127) nil (list 32 0 44 0 0 32 0 47 1 0 106)))
+         (wrap (fmod0 (list 126) (list 127) nil (list 32 0 167 32 0 66 32 136 167 107)))
+         (sum64 (fmod0 (list 126) (list 126) (list 126)
+                  (list 2 64 3 64 32 0 80 13 1 32 1 32 0 124 33 1 32 0 66 1 125 33 0 12 0 11 11 32 1)))
+         (abs64 (fmod0 (list 126) (list 126) nil (list 32 0 66 0 83 4 126 66 0 32 0 125 5 32 0 11)))
+         (tail (wmod (list (ft (list 127) (list 126)) (ft (list 126 126 127) (list 126))) nil (list 0 1) nil nil nil nil (list (ex "f" 0 0)) -1 nil -1
+                 (list (fbody nil (list 66 1 66 0 32 0 18 1))
+                       (fbody nil (list 32 2 69 4 64 32 1 15 11 32 0 32 1 124 32 0 32 2 65 1 107 18 1))) nil))
+         (v16 (fmod (list 127) (list 127) (list 123) (list 32 0 253 0 2 0 33 1 65 32 32 1 253 11 2 0 65 36 40 2 0)))
+         (st8 (fmod (list 127 127) (list 127) nil (list 65 0 65 1 54 2 0 32 0 32 1 58 0 0 32 0 45 0 0)))
+         (st64 (fmod (list 127 126) (list 126) nil (list 65 0 65 1 54 2 0 32 0 32 1 55 3 0 32 0 41 3 0)))
+         (alu64 (fmod0 (list 126 126) (list 126) nil (list 32 0 66 5 124 32 1 126 32 1 133)))
+         (neg (list (w/wasm-i64 -7) (w/wasm-i64 2))))
+    (->> tl
+      (fuel-sweeps
+        (list (vec "local.get + load8_s / load16_u" narrow a20 "i32:65280" 6)
+              (vec "i32.const + i32.load, aligned and unaligned" (fmod nil (list 127) nil (list 65 16 40 2 0 65 17 40 0 0 115)) nil "i32:-2079915773" 6)
+              (vec "local.get64 + wrap" wrap (list (w/wasm-i64-hl 3 10)) "i32:7" 8)
+              (vec "local.get + i32.store8 in store-active loop" st8 (list (w/wasm-i32 24) (w/wasm-i32 427)) "i32:171" 9)
+              (vec "local.get64 + i64.store aligned" st64 (list (w/wasm-i32 24) (w/wasm-i64-hl 7 9)) "i64:30064771081" 9)
+              (vec "local.get64 + i64.store unaligned" st64 (list (w/wasm-i32 25) (w/wasm-i64-hl 7 9)) "i64:30064771081" 9)
+              (vec "local.get64 + i64.alu2" alu64 (list (w/wasm-i64 10) (w/wasm-i64 3)) "i64:46" 8)
+              (vec "i64.eqz + br_if loop" sum64 i5 "i64:6" 41)
+              (vec "i64.lt_s + if, taken" abs64 (list (w/wasm-i64 -5)) "i64:5" 9)
+              (vec "i64.lt_s + if, not taken" abs64 (list (w/wasm-i64 5)) "i64:5" 6)
+              (vec "i32.eqz + br_if straight to the return" (fmod0 (list 127) nil nil (list 2 64 32 0 69 13 0 0 11)) (list (w/wasm-i32 0)) "" 4)
+              (vec "return_call of five argument slots" tail (list (w/wasm-i32 4)) "i64:3" 53)
+              (vec "v128 load, set, get, store" v16 (list (w/wasm-i32 16)) "i32:8388480" 9)))
+      (ck "local.get + i32.store8 out of bounds" "wasm: trap: out of bounds memory access"
+        (run-case st8 "f" (list (w/wasm-i32 65536) (w/wasm-i32 7))))
+      (ck "local.get64 + i64.store crossing the end" "wasm: trap: out of bounds memory access"
+        (run-case st64 "f" (list (w/wasm-i32 65529) (w/wasm-i64 7))))
+      (ck "local.get + load8_s out of bounds" "wasm: trap: out of bounds memory access" (out-str (w/wasm-invoke (inst-of narrow (map)) "f" (list (w/wasm-i32 65536)))))
+      (ck "local.get + load16_u crossing the end" "wasm: trap: out of bounds memory access" (out-str (w/wasm-invoke (inst-of narrow (map)) "f" (list (w/wasm-i32 65535)))))
+      (ck "i32.const + i32.load crossing the end" "wasm: trap: out of bounds memory access"
+        (run-case (fmod nil (list 127) nil (append (i32c 65533) (list 40 2 0))) "f" nil))
+      (ck "v128.load at the last 16 bytes" "i32:0" (run-case v16 "f" (list (w/wasm-i32 65520))))
+      (ck "v128.load one byte past the end" "wasm: trap: out of bounds memory access" (run-case v16 "f" (list (w/wasm-i32 65521))))
+      (ck "negative fuel is out of fuel" "wasm: out of fuel" (out-str (w/wasm-invoke-fuel (inst-of abs64 (map)) "f" i5 -50)))
+      (ck "immediates of a fused load are not opcodes" "i32:0"
+        (run-case (fmod nil (list 127) nil (list 65 230 1 65 7 54 0 0 65 193 0 40 0 40)) "f" nil))
+      (ck "i64.div_s -7/2" "i64:-3" (run-case (div64-mod 127) "f" neg))
+      (ck "i64.rem_s -7%2" "i64:-1" (run-case (div64-mod 129) "f" neg))
+      (ck "i64.div_s 7/2" "i64:3" (run-case (div64-mod 127) "f" (list (w/wasm-i64 7) (w/wasm-i64 2))))
+      (ck "i64.rem_s INT64_MIN%-1" "i64:0" (run-case (div64-mod 129) "f" (list (w/wasm-i64-hl 2147483648 0) (w/wasm-i64 -1))))
+      (ck "store-active loop over every kind of instruction" "i32:863096229" (run-case (mode-mix-mod) "f" (list (w/wasm-i32 25))))
+      (ck "store-active loop fuel" "98527" (fuel-left (mode-mix-mod) "f" (list (w/wasm-i32 25)) 100000))
+      (ck-fuel-boundary "store-active loop" (mode-mix-mod) (map) "f" (list (w/wasm-i32 25)) 1473)
+      (ck "calls of 16 and 15 parameters" "i32:-3" (run-case (wide-call-mod nil) "f" nil))
+      (ck "16-parameter call type mismatch" "wasm: invalid: type mismatch: expected i32, got i64 (offset 106) in function 0" (validity (wide-call-mod t) nil))
+      (ck "2-parameter call with an i64 for the first i32" "wasm: invalid: type mismatch: expected i32, got i64 (offset 37) in function 0"
+        (validity (wmod (list (ft nil (list 127)) (ft (list 127 127) (list 127))) nil (list 0 1) nil nil nil nil nil -1 nil -1
+                    (list (fbody nil (list 66 1 65 2 16 1)) (fbody nil (list 32 0))) nil) nil))
+      (ck "two-byte function index" "i32:1005" (run-case (far-call-mod 130) "f" (list (w/wasm-i32 5))))
+      (ck "two-byte function index out of range" "wasm: invalid: unknown function 131 (offset 171) in function 0" (validity (far-call-mod 131) nil))
+      (ck "br of depth 129" "i32:7" (run-case (far-br-mod 12) "f" (list (w/wasm-i32 1))))
+      (ck "br_if of depth 129, taken" "i32:7" (run-case (far-br-mod 13) "f" (list (w/wasm-i32 1))))
+      (ck "else after a then part that branches" "i32:4"
+        (run-case (fmod0 (list 127) (list 127) nil (list 2 127 32 0 4 127 65 3 12 1 5 65 4 11 11)) "f" (list (w/wasm-i32 0))))
+      (ck "typed block closed in dead code" "i32:8"
+        (run-case (fmod0 (list 127) (list 127) nil (list 2 127 65 8 12 0 2 126 0 11 26 11)) "f" (list (w/wasm-i32 0))))
+      (ck "if without else changing the stack in dead code" "wasm: invalid: type mismatch: if without else must not change the stack type (offset 38) in function 0"
+        (validity (fmod0 (list 127) (list 127) nil (list 32 0 4 127 0 11)) nil))
+      (ck "values left on the stack after a dead inner block" "wasm: invalid: type mismatch: values remaining on stack at end of block (offset 37) in function 0"
+        (validity (fmod0 nil nil nil (list 65 1 2 64 0 11)) nil)))))
+
 ;; Returns either the bytes read from the instance or the exact read error.
 (def- memory-text ((inst w/WasmInstance) (address i64) (count i64)) -> str
   (match (w/wasm-memory-read inst address count) ((r/Ok s) s) ((r/Err e) e)))
@@ -1698,6 +1838,7 @@
               (t-review)
               (t-perf)
               (t-super-regress)
+              (t-modes)
               (t-work-bounds)
               (t-wasm-checked-strict))))
     (if (null (tally-fails tl))
