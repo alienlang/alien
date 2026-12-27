@@ -72,41 +72,90 @@
 ;; 2. Parsed Span Tables & O(log S) Atom Lookup
 ;; ============================================================================
 
-;; Parse validated Section-25 `fspan` bytes into `#(offs lens aligns xr0s xrcs flags syms provs)`.
-(def- xal-xaoa-parse-fspans-loop ((bin str) (pos i64) (n i64) os ls as x0 xc fl syms provs) -> vec (if (fx>= pos n)
-    (vec (i64-vec-from-list (reverse os)) (i64-vec-from-list (reverse ls)) (i64-vec-from-list (reverse as))
-         (i64-vec-from-list (reverse x0)) (i64-vec-from-list (reverse xc)) (i64-vec-from-list (reverse fl))
-         (apply vec (reverse syms)) (apply vec (reverse provs)))
-    (let* ((slen (bytes-u32-at bin pos)) (sym (sub bin (fx+ pos 4) (fx+ pos (fx+ 4 slen))))
-           (hp (fx+ pos (fx+ 4 slen))) (f (bytes-u32-at bin (fx+ hp 20)))
-           (pm (vec (not (fx= (fxand f 32) 0)) (sub bin (fx+ hp 24) (fx+ hp 56))
-                    (bytes-u64-at bin (fx+ hp 56)) (bytes-u64-at bin (fx+ hp 64))
-                    (bytes-u64-at bin (fx+ hp 72)) (bytes-u32-at bin (fx+ hp 80)))))
-      (xal-xaoa-parse-fspans-loop bin (fx+ hp 84) n (cons (bytes-u32-at bin hp) os)
-        (cons (bytes-u32-at bin (fx+ hp 4)) ls) (cons (bytes-u32-at bin (fx+ hp 8)) as)
-        (cons (bytes-u32-at bin (fx+ hp 12)) x0) (cons (bytes-u32-at bin (fx+ hp 16)) xc)
-        (cons f fl) (cons sym syms) (cons pm provs)))))
+;; Shared non-provider metadata sentinel for `fspan` records with `has_xis_provider_meta == 0` (zero per-span alloc).
+(def- xal-no-prov-meta () -> vec #(nil))
 
-;; Parse validated Section-26 `dspan` bytes for section `want-sec` (`1=.cdata, 2=.gdata, 3=.mdata`).
-(def- xal-xaoa-parse-dspan-sec ((bin str) (pos i64) (n i64) (want-sec i64) os ls as x0 xc fl) -> vec (cond
-    ((fx>= pos n)
-     (vec (i64-vec-from-list (reverse os)) (i64-vec-from-list (reverse ls)) (i64-vec-from-list (reverse as))
-          (i64-vec-from-list (reverse x0)) (i64-vec-from-list (reverse xc)) (i64-vec-from-list (reverse fl))))
+;; Count validated Section-25 `fspan` records in one allocation-free pass.
+(def- xal-xaoa-count-fspans ((bin str) (pos i64) (n i64) (cnt i64)) -> i64
+  (if (fx>= pos n) cnt (xal-xaoa-count-fspans bin (fx+ (fx+ pos 88) (bytes-u32-at bin pos)) n (fx+ cnt 1))))
+
+;; Fill preallocated Section-25 `fspan` arrays in one pass (zero list consing or reversing).
+(def- xal-xaoa-fill-fspans ((bin str) (pos i64) (n i64) (i i64)
+                            (os !i64-vec) (ls !i64-vec) (as !i64-vec) (x0 !i64-vec) (xc !i64-vec) (fl !i64-vec)
+                            (syms !vec) (provs !vec) (noprov vec)) -> vec
+  (if (fx>= pos n)
+    (vec os ls as x0 xc fl syms provs)
+    (let* ((slen (bytes-u32-at bin pos)) (hp (fx+ pos (fx+ 4 slen))) (f (bytes-u32-at bin (fx+ hp 20)))
+           (sym (sub bin (fx+ pos 4) hp))
+           (pm (if (fx= (fxand f 32) 0) noprov
+                 (vec t (sub bin (fx+ hp 24) (fx+ hp 56))
+                      (bytes-u64-at bin (fx+ hp 56)) (bytes-u64-at bin (fx+ hp 64))
+                      (bytes-u64-at bin (fx+ hp 72)) (bytes-u32-at bin (fx+ hp 80))))))
+      (xal-xaoa-fill-fspans bin (fx+ hp 84) n (fx+ i 1)
+        (i64-vec-set os i (bytes-u32-at bin hp))
+        (i64-vec-set ls i (bytes-u32-at bin (fx+ hp 4)))
+        (i64-vec-set as i (bytes-u32-at bin (fx+ hp 8)))
+        (i64-vec-set x0 i (bytes-u32-at bin (fx+ hp 12)))
+        (i64-vec-set xc i (bytes-u32-at bin (fx+ hp 16)))
+        (i64-vec-set fl i f)
+        (vec-set syms i sym)
+        (vec-set provs i pm) noprov))))
+
+(def- xal-xaoa-parse-fspans ((bin str)) -> vec
+  (let* ((n (len bin)) (k (xal-xaoa-count-fspans bin 0 n 0)))
+    (xal-xaoa-fill-fspans bin 0 n 0 (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0)
+      (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0) (vec-make k "") (vec-make k nil) (xal-no-prov-meta))))
+
+;; Count validated Section-26 `dspan` records per section (`1=.cdata, 2=.gdata, 3=.mdata`) in one pass.
+(def- xal-xaoa-count-dspans ((bin str) (pos i64) (n i64) (n1 i64) (n2 i64) (n3 i64))
+  (if (fx>= pos n) (values n1 n2 n3)
+    (let ((sc (at bin pos)))
+      (xal-xaoa-count-dspans bin (fx+ pos 25) n
+        (if (fx= sc 1) (fx+ n1 1) n1) (if (fx= sc 2) (fx+ n2 1) n2) (if (fx= sc 3) (fx+ n3 1) n3)))))
+
+;; Fill preallocated Section-26 arrays for one target section `want-sec` with zero list consing.
+(def- xal-xaoa-fill-dspan-sec ((bin str) (pos i64) (n i64) (want-sec i64) (i i64)
+                               (os !i64-vec) (ls !i64-vec) (as !i64-vec) (x0 !i64-vec) (xc !i64-vec) (fl !i64-vec)) -> vec
+  (cond
+    ((fx>= pos n) (vec os ls as x0 xc fl))
     ((fx= (at bin pos) want-sec)
-     (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec (cons (bytes-u32-at bin (fx+ pos 1)) os)
-       (cons (bytes-u32-at bin (fx+ pos 5)) ls) (cons (bytes-u32-at bin (fx+ pos 9)) as)
-       (cons (bytes-u32-at bin (fx+ pos 13)) x0) (cons (bytes-u32-at bin (fx+ pos 17)) xc)
-       (cons (bytes-u32-at bin (fx+ pos 21)) fl)))
-    (t (xal-xaoa-parse-dspan-sec bin (fx+ pos 25) n want-sec os ls as x0 xc fl))))
+     (xal-xaoa-fill-dspan-sec bin (fx+ pos 25) n want-sec (fx+ i 1)
+       (i64-vec-set os i (bytes-u32-at bin (fx+ pos 1)))
+       (i64-vec-set ls i (bytes-u32-at bin (fx+ pos 5)))
+       (i64-vec-set as i (bytes-u32-at bin (fx+ pos 9)))
+       (i64-vec-set x0 i (bytes-u32-at bin (fx+ pos 13)))
+       (i64-vec-set xc i (bytes-u32-at bin (fx+ pos 17)))
+       (i64-vec-set fl i (bytes-u32-at bin (fx+ pos 21)))))
+    (t (xal-xaoa-fill-dspan-sec bin (fx+ pos 25) n want-sec i os ls as x0 xc fl))))
 
-;; Parse one object's spans and `rel_syms` table (`nil` spans for legacy objects); returns
-;; `#(sp0 sp1 sp2 sp3 sv256 is-xaoa obj-id)`.
-(def- xal-xaoa-parse-obj-meta ((obj vec)) -> vec (let ((sv (xal-unpack-syms-v256 (at obj 13))))
-    (if (not (xal-obj-xaoa-p obj)) (vec nil nil nil nil sv nil (at obj 0)) (let ((fb (at obj 30)) (db (at obj 31)))
-        (vec (xal-xaoa-parse-fspans-loop fb 0 (len fb) nil nil nil nil nil nil nil nil)
-             (xal-xaoa-parse-dspan-sec db 0 (len db) 1 nil nil nil nil nil nil)
-             (xal-xaoa-parse-dspan-sec db 0 (len db) 2 nil nil nil nil nil nil)
-             (xal-xaoa-parse-dspan-sec db 0 (len db) 3 nil nil nil nil nil nil) sv t (at obj 0))))))
+(def- xal-xaoa-parse-dspan-sec ((bin str) (want-sec i64) (k i64)) -> vec
+  (if (fx= k 0)
+    (vec (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0) (i64-vec-make 0 0))
+    (xal-xaoa-fill-dspan-sec bin 0 (len bin) want-sec 0
+      (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0) (i64-vec-make k 0))))
+
+;; Unpack length-prefixed `rel_syms` directly into one flat `vec` of strings (single-hop O(1) `(at sv tid)`).
+(def- xal-xaoa-count-syms ((bin str) (pos i64) (n i64) (cnt i64)) -> i64
+  (if (fx>= pos n) cnt (xal-xaoa-count-syms bin (fx+ (fx+ pos 4) (bytes-u32-at bin pos)) n (fx+ cnt 1))))
+(def- xal-xaoa-fill-syms ((bin str) (pos i64) (n i64) (i i64) (out !vec)) -> vec
+  (if (fx>= pos n) out
+    (let* ((sl (bytes-u32-at bin pos)) (e (fx+ (fx+ pos 4) sl)))
+      (xal-xaoa-fill-syms bin e n (fx+ i 1) (vec-set out i (sub bin (fx+ pos 4) e))))))
+(def- xal-xaoa-unpack-syms-flat ((bin str)) -> vec
+  (let* ((n (len bin)) (k (xal-xaoa-count-syms bin 0 n 0)))
+    (xal-xaoa-fill-syms bin 0 n 0 (vec-make k ""))))
+
+;; Parse one object's spans and flat `rel_syms` table (`nil` spans for legacy objects); returns
+;; `#(sp0 sp1 sp2 sp3 syms-vec is-xaoa obj-id)`.
+(def- xal-xaoa-parse-obj-meta ((obj vec)) -> vec
+  (let ((sv (xal-xaoa-unpack-syms-flat (at obj 13))))
+    (if (not (xal-obj-xaoa-p obj)) (vec nil nil nil nil sv nil (at obj 0))
+      (let ((fb (at obj 30)) (db (at obj 31)))
+        (bind (n1 n2 n3) (xal-xaoa-count-dspans db 0 (len db) 0 0 0)
+          (vec (xal-xaoa-parse-fspans fb)
+               (xal-xaoa-parse-dspan-sec db 1 n1)
+               (xal-xaoa-parse-dspan-sec db 2 n2)
+               (xal-xaoa-parse-dspan-sec db 3 n3) sv t (at obj 0)))))))
 
 (def- xal-xaoa-parse-all-meta ((iobjs (list xal-IdxObjPair)) (acc xal-VecList)) -> vec
   (if (null iobjs) (apply vec (reverse acc))
@@ -123,46 +172,69 @@
     (let* ((offs (at sp 0)) (lens (at sp 1)) (k (i64-vec-len offs))
            (p (if (and end-ok (fx> off 0)) (xal-xaoa-bsearch offs lens (fx- off 1) 0 k) -1)))
       (if (fx>= p 0) p (xal-xaoa-bsearch offs lens off 0 k)))))
+
+;; Sequential-cursor atom lookup for sorted definition tables (checks `hint` and `hint+1` before falling back to bsearch).
+(def- xal-xaoa-atom-of-hint ((sp any) (off i64) (end-ok bool) (hint i64)) -> i64
+  (if (or (null sp) end-ok) (xal-xaoa-atom-of sp off end-ok)
+    (let* ((offs (at sp 0)) (lens (at sp 1)) (k (i64-vec-len offs)))
+      (cond
+        ((and (fx>= hint 0) (fx< hint k)
+              (let ((so (i64-vec-ref offs hint))) (and (fx>= off so) (fx< off (fx+ so (i64-vec-ref lens hint))))))
+         hint)
+        ((and (fx>= hint 0) (fx< (fx+ hint 1) k)
+              (let ((so (i64-vec-ref offs (fx+ hint 1)))) (and (fx>= off so) (fx< off (fx+ so (i64-vec-ref lens (fx+ hint 1)))))))
+         (fx+ hint 1))
+        (t (xal-xaoa-bsearch offs lens off 0 k))))))
 (def- xal-sp-count ((sp any)) -> i64 (if (null sp) 0 (i64-vec-len (at sp 0))))
 
 ;; ============================================================================
 ;; 3. Phase 1: Pure Symbolic Plan, Full Structural XREL2, EXPORT/BTBL & Section-27 Validation
 ;; ============================================================================
 
-;; True when `sym` is one of the 5 permitted address-only symbolic end-marker sentinels.
-(def- xal-xaoa-end-sentinel-p ((sym str)) -> bool (or (equal sym "user_text_end") (equal sym "rt_static_roots_end")
-      (equal sym "xa_user_globals_end") (equal sym "xa_const_globals_end") (equal sym "xa_mut_globals_end")))
+;; True when `sym` is one of the 5 permitted address-only symbolic end-marker sentinels (fast tail-byte prefilter).
+(def- xal-xaoa-end-sentinel-p ((sym str)) -> bool
+  (let ((n (len sym)))
+    (and (fx>= n 13) (fx= (at sym (fx- n 1)) 100)
+         (or (equal sym "user_text_end") (equal sym "rt_static_roots_end")
+             (equal sym "xa_user_globals_end") (equal sym "xa_const_globals_end") (equal sym "xa_mut_globals_end")))))
 
-;; True when `sym` is a linker-synthesized non-sentinel symbol.
+;; True when `sym` is a linker-synthesized non-sentinel symbol (fast `"xa_"` prefix prefilter).
 (def- xal-xaoa-linker-sym-p ((sym str)) -> bool
-  (or (equal sym "xa_init_program") (equal sym "xa_exports_table") (equal sym "xa_prof_table")
-      (equal sym "xa_bss_base") (equal sym "xa_user_globals_start")
-      (equal sym "xa_const_globals_start") (equal sym "xa_mut_globals_start")))
+  (and (fx>= (len sym) 11) (fx= (at sym 0) 120) (fx= (at sym 1) 97) (fx= (at sym 2) 95)
+       (or (equal sym "xa_init_program") (equal sym "xa_exports_table") (equal sym "xa_prof_table")
+           (equal sym "xa_bss_base") (equal sym "xa_user_globals_start")
+           (equal sym "xa_const_globals_start") (equal sym "xa_mut_globals_start"))))
 
-;; Register packed definitions for `(oi, xaoa-sec)` into `sym-owner` as `#(oi sec off atom-idx atom-off atom-len)`:
-;; legacy owners (`sp = nil`) get derived whole-section bounds `#(oi sec off -2 0 slen)`, unowned XAOA offsets `-1`.
-;; The first definition wins.
-(def- xal-xaoa-reg-sym-defs ((bin str) (pos i64) (n i64) (oi i64) (xsec i64) (sp any) (slen i64) (mp xal-VecMap)) -> xal-VecMap
-  (if (fx>= pos n) mp (let* ((off (bytes-u32-at bin pos)) (nl (bytes-u32-at bin (fx+ pos 4)))
-           (s0 (fx+ pos 8)) (sym (sub bin s0 (fx+ s0 nl))) (nxt (fx+ s0 nl)))
-      (if (has mp sym)
-        (xal-xaoa-reg-sym-defs bin nxt n oi xsec sp slen mp)
-        (let ((ai (if sp (xal-xaoa-atom-of sp off (xal-xaoa-end-sentinel-p sym)) -2)))
+;; Register packed definitions for `(oi, xaoa-sec)` into `sym-owner` as `#(oi sec off atom-idx atom-off atom-len)`,
+;; simultaneously pinning any multiply-defined winner into `dups` so Phase 1 never rescans def tables.
+(def- xal-xaoa-reg-sym-defs ((bin str) (pos i64) (n i64) (oi i64) (xsec i64) (sp any) (slen i64)
+                             (mp xal-VecMap) (dups xal-VecMap) (hint i64))
+  (if (fx>= pos n) (values mp dups)
+    (let* ((off (bytes-u32-at bin pos)) (nl (bytes-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8)) (sym (sub bin s0 (fx+ s0 nl))) (nxt (fx+ s0 nl))
+           (w (get mp sym)))
+      (if (not (null w))
+        (xal-xaoa-reg-sym-defs bin nxt n oi xsec sp slen mp
+          (if (and (fx= (at w 0) oi) (fx= (at w 1) xsec) (fx= (at w 2) off)) dups (put dups sym w)) hint)
+        (let ((ai (if sp (xal-xaoa-atom-of-hint sp off (xal-xaoa-end-sentinel-p sym) hint) -2)))
           (xal-xaoa-reg-sym-defs bin nxt n oi xsec sp slen
             (put mp sym (cond ((fx>= ai 0) (vec oi xsec off ai (i64-vec-ref (at sp 0) ai) (i64-vec-ref (at sp 1) ai)))
-                              ((fx= ai -2) (vec oi xsec off -2 0 slen)) (t (vec oi xsec off -1 0 0))))))))))
+                              ((fx= ai -2) (vec oi xsec off -2 0 slen)) (t (vec oi xsec off -1 0 0))))
+            dups (if (fx>= ai 0) ai hint)))))))
 
 ;; Phase-1 winners in the legacy layout's own precedence: every object's ordinary `.text`/`.cdata`/`.gdata`/`.mdata`
 ;; definitions first (`xclo` = nil), then deferred closures (`xclo` = t) only for still-unresolved symbols.
-(def- xal-xaoa-build-sym-owner ((iobjs (list xal-IdxObjPair)) (metas vec) (mp xal-VecMap) (xclo bool)) -> xal-VecMap
-  (if (null iobjs) mp (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi)) (cl (len (at obj 6))))
-      (xal-xaoa-build-sym-owner (cdr iobjs) metas
-        (if xclo (xal-xaoa-reg-sym-defs (at obj 15) 0 (len (at obj 15)) oi 1 (at mt 1) cl mp)
-          (xal-xaoa-reg-sym-defs (at obj 9) 0 (len (at obj 9)) oi 3 (at mt 3) (len (at obj 5))
-            (xal-xaoa-reg-sym-defs (at obj 8) 0 (len (at obj 8)) oi 2 (at mt 2) (len (at obj 4))
-              (xal-xaoa-reg-sym-defs (at obj 10) 0 (len (at obj 10)) oi 1 (at mt 1) cl
-                (xal-xaoa-reg-sym-defs (at obj 7) 0 (len (at obj 7)) oi 0 (at mt 0) (len (at obj 3)) mp)))))
-        xclo))))
+(def- xal-xaoa-build-sym-owner ((iobjs (list xal-IdxObjPair)) (metas vec) (mp xal-VecMap) (dups xal-VecMap) (xclo bool))
+  (if (null iobjs) (values mp dups)
+    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi)) (cl (len (at obj 6))))
+      (if xclo
+        (bind (mp1 d1) (xal-xaoa-reg-sym-defs (at obj 15) 0 (len (at obj 15)) oi 1 (at mt 1) cl mp dups 0)
+          (xal-xaoa-build-sym-owner (cdr iobjs) metas mp1 d1 xclo))
+        (bind (mp1 d1) (xal-xaoa-reg-sym-defs (at obj 7) 0 (len (at obj 7)) oi 0 (at mt 0) (len (at obj 3)) mp dups 0)
+          (bind (mp2 d2) (xal-xaoa-reg-sym-defs (at obj 10) 0 (len (at obj 10)) oi 1 (at mt 1) cl mp1 d1 0)
+            (bind (mp3 d3) (xal-xaoa-reg-sym-defs (at obj 8) 0 (len (at obj 8)) oi 2 (at mt 2) (len (at obj 4)) mp2 d2 0)
+              (bind (mp4 d4) (xal-xaoa-reg-sym-defs (at obj 9) 0 (len (at obj 9)) oi 3 (at mt 3) (len (at obj 5)) mp3 d3 0)
+                (xal-xaoa-build-sym-owner (cdr iobjs) metas mp4 d4 xclo)))))))))
 
 ;; Verify the Phase-1 winner of exact native provider symbol `nm` (when defined): an XAOA `.text` definition starting
 ;; exactly at the metadata-bearing `fspan` named `nm`, owned by the object whose id is `o<hash8(owner_mod)>_` (the use
@@ -215,19 +287,32 @@
      "executable XREL2 relocation targets a non-.text or misaligned symbol ")
     (t nil)))
 
-;; Validate every Section-28 record of one XAOA object (live AND dead atoms) and precompute each local record's target
-;; atom index (`-1` for symbolic records) so Phase 2 BFS and rebasing never binary-search again.
-(def- xal-xaoa-p1-check-xrel2-obj ((xr str) (pos i64) (n i64) (mt vec) (so xal-VecMap) (oid str) (is-a64 bool)
-                                   (mm xal-StrSet) (mr xal-StrList) (lt xal-IntList))
-  (if (fx>= pos n) (values mm mr nil (i64-vec-from-list (reverse lt))) (let ((tid (bytes-u32-at xr (fx+ pos 8))))
-      (if (fx>= tid 2147483648) (xal-xaoa-p1-check-xrel2-obj xr (fx+ pos 16) n mt so oid is-a64 mm mr
-          (cons (xal-xaoa-atom-of (at mt (fxand (fxshr tid 29) 3)) (fxand tid 536870911) nil) lt))
-        (let* ((sym (xal-v256-ref (at mt 4) tid)) (au (bytes-u32-at xr (fx+ pos 12)))
-               (rc (xal-xaoa-p1-sym-rc sym (at xr (fx+ pos 1)) (if (fx>= au 2147483648) (fx- au 4294967296) au) (get so sym) is-a64))
+;; Pre-resolve every external symbol `tid = 0..k-1` of `sv` against `so` (optionally through `rt-am`) into one flat `vec`.
+(def- xal-xaoa-resolve-own-loop ((sv vec) (i i64) (k i64) (so xal-VecMap) (rt-am any) (out !vec)) -> vec
+  (if (fx>= i k) out
+    (let* ((s0 (at sv i)) (s (if rt-am (or (get rt-am s0) s0) s0)))
+      (xal-xaoa-resolve-own-loop sv (fx+ i 1) k so rt-am (vec-set out i (get so s))))))
+(def- xal-xaoa-resolve-own-vec ((sv vec) (so xal-VecMap) (rt-am any)) -> vec
+  (let ((k (len sv))) (xal-xaoa-resolve-own-loop sv 0 k so rt-am (vec-make k nil))))
+
+;; Validate every Section-28 record of one XAOA object (live AND dead atoms) using pre-resolved `own-v` and fill
+;; preallocated `!i64-vec` `lt` in one pass so Phase 2 BFS and rebasing never binary-search or HAMT-lookup again.
+(def- xal-xaoa-p1-check-xrel2-loop ((xr str) (pos i64) (n i64) (idx i64) (mt vec) (own-v vec) (oid str) (is-a64 bool)
+                                    (mm xal-StrSet) (mr xal-StrList) (lt !i64-vec))
+  (if (fx>= pos n) (values mm mr nil lt)
+    (let ((tid (bytes-u32-at xr (fx+ pos 8))))
+      (if (fx>= tid 2147483648)
+        (xal-xaoa-p1-check-xrel2-loop xr (fx+ pos 16) n (fx+ idx 1) mt own-v oid is-a64 mm mr
+          (i64-vec-set lt idx (xal-xaoa-atom-of (at mt (fxand (fxshr tid 29) 3)) (fxand tid 536870911) nil)))
+        (let* ((sym (at (at mt 4) tid)) (au (bytes-u32-at xr (fx+ pos 12)))
+               (rc (xal-xaoa-p1-sym-rc sym (at xr (fx+ pos 1)) (if (fx>= au 2147483648) (fx- au 4294967296) au) (at own-v tid) is-a64))
                (miss (and (eq rc 'miss) (not (has mm sym)))))
-          (if (stringp rc) (values mm mr (cat "Link error: " rc sym " in " oid) nil)
-            (xal-xaoa-p1-check-xrel2-obj xr (fx+ pos 16) n mt so oid is-a64
-              (if miss (put mm sym t) mm) (if miss (cons sym mr) mr) (cons -1 lt))))))))
+          (if (stringp rc) (values mm mr (cat "Link error: " rc sym " in " oid) lt)
+            (xal-xaoa-p1-check-xrel2-loop xr (fx+ pos 16) n (fx+ idx 1) mt own-v oid is-a64
+              (if miss (put mm sym t) mm) (if miss (cons sym mr) mr) lt)))))))
+(def- xal-xaoa-p1-check-xrel2-obj ((xr str) (mt vec) (own-v vec) (oid str) (is-a64 bool) (mm xal-StrSet) (mr xal-StrList))
+  (let ((n (len xr)))
+    (xal-xaoa-p1-check-xrel2-loop xr 0 n 0 mt own-v oid is-a64 mm mr (i64-vec-make (fxshr n 4) -1))))
 
 ;; Read one EXPORT/BTBL `.cdata` field: `(values ext-sym-or-nil next-pos)` (nil for a LOCAL `u32` offset field).
 (def- xal-xaoa-field-ext ((bin str) (pos i64)) (if (fx= (bytes-u32-at bin pos) 4294967295)
@@ -296,25 +381,27 @@
   (cond ((fx>= i (xal-sp-count sp)) t) ((fx> (i64-vec-ref (at sp 2) i) cap) nil) (t (xal-xaoa-alns-ok-p sp (fx+ i 1) cap))))
 
 (def- xal-xaoa-p1-check-objs ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (is-a64 bool)
-                              (mm xal-StrSet) (mr xal-StrList) (pins xal-VecMap) lts (objv vec) (nm (map i64 i64)))
-  (if (null iobjs) (values mm mr nil pins lts)
+                              (mm xal-StrSet) (mr xal-StrList) (pins xal-VecMap) lts (own-vs !vec) (objv vec) (nm (map i64 i64)))
+  (if (null iobjs) (values mm mr nil pins lts own-vs)
     (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi)) (isym (at obj 1))
            (miss-i (and isym (not (has so isym)) (not (has mm isym))))
            (mm0 (if miss-i (put mm isym t) mm)) (mr0 (if miss-i (cons isym mr) mr)))
       (cond ((and isym (has so isym) (not (xal-xaoa-exec-own-p (get so isym) is-a64)))
-             (values mm0 mr0 (cat "Link error: init hook " isym " is not an executable .text target in " (at obj 0)) pins lts))
+             (values mm0 mr0 (cat "Link error: init hook " isym " is not an executable .text target in " (at obj 0)) pins lts own-vs))
         ((not (at mt 5)) (bind (mm3 mr3 terr nm2) (xal-xaoa-p1-tbls obj oi objv metas so mm0 mr0 nm)
-           (if terr (values mm3 mr3 terr pins lts) (xal-xaoa-p1-check-objs (cdr iobjs) metas so is-a64 mm3 mr3 pins lts objv nm2))))
+           (if terr (values mm3 mr3 terr pins lts own-vs) (xal-xaoa-p1-check-objs (cdr iobjs) metas so is-a64 mm3 mr3 pins lts own-vs objv nm2))))
         ((not (and (xal-xaoa-alns-ok-p (at mt 0) 0 (if is-a64 32 64))
                    (xal-xaoa-alns-ok-p (at mt 2) 0 8) (xal-xaoa-alns-ok-p (at mt 3) 0 8)))
-         (values mm0 mr0 (cat "Link error: XAOA span alignment exceeds its section base alignment in " (at obj 0)) pins lts))
+         (values mm0 mr0 (cat "Link error: XAOA span alignment exceeds its section base alignment in " (at obj 0)) pins lts own-vs))
         (t (bind (pins1 xu-err) (xal-xaoa-verify-xis-use-bin (at obj 32) 0 (len (at obj 32)) metas so pins)
-           (if xu-err (values mm0 mr0 xu-err pins1 lts)
-             (bind (mm1 mr1 xerr lt) (xal-xaoa-p1-check-xrel2-obj (at obj 33) 0 (len (at obj 33)) mt so (at obj 0) is-a64 mm0 mr0 nil)
-               (if xerr (values mm1 mr1 xerr pins1 lts)
-                 (bind (mm3 mr3 terr nm2) (xal-xaoa-p1-tbls obj oi objv metas so mm1 mr1 nm)
-                   (if terr (values mm3 mr3 terr pins1 lts)
-                     (xal-xaoa-p1-check-objs (cdr iobjs) metas so is-a64 mm3 mr3 pins1 (put lts oi lt) objv nm2))))))))))))
+           (if xu-err (values mm0 mr0 xu-err pins1 lts own-vs)
+             (let ((ov (xal-xaoa-resolve-own-vec (at mt 4) so nil)))
+               (bind (mm1 mr1 xerr lt) (xal-xaoa-p1-check-xrel2-obj (at obj 33) mt ov (at obj 0) is-a64 mm0 mr0)
+                 (if xerr (values mm1 mr1 xerr pins1 lts own-vs)
+                   (bind (mm3 mr3 terr nm2) (xal-xaoa-p1-tbls obj oi objv metas so mm1 mr1 nm)
+                     (if terr (values mm3 mr3 terr pins1 lts own-vs)
+                       (xal-xaoa-p1-check-objs (cdr iobjs) metas so is-a64 mm3 mr3 pins1 (put lts oi lt)
+                         (vec-set own-vs oi ov) objv nm2)))))))))))))
 
 (def- xal-xaoa-split-rt ((iobjs (list xal-IdxObjPair)) rt nonrt) (cond
     ((null iobjs) (cons (reverse rt) (reverse nonrt)))
@@ -339,33 +426,25 @@
                  (or (fx< (at a 3) 0) (fx>= (i64-vec-ref (at (at (at metas (at a 0)) (at a 1)) 2) (at a 3)) 8))))
       nil "Link error: rt_static_roots_start/rt_static_roots_end do not form one aligned 8-byte root range inside one indivisible atom")))
 
-;; ONE typed resolved plan: pin the Phase-1 winner of EVERY multiply-defined symbol (COMDAT copies, lazy closures,
-;; Section-27 providers) so neither layout can re-resolve a different duplicate in another registration order.
-(def- xal-xaoa-dup-pins-bin ((bin str) (pos i64) (n i64) (oi i64) (xsec i64) (so xal-VecMap) (pins xal-VecMap)) -> xal-VecMap
-  (if (fx>= pos n) pins (let* ((off (bytes-u32-at bin pos)) (nxt (fx+ (fx+ pos 8) (bytes-u32-at bin (fx+ pos 4))))
-           (sym (sub bin (fx+ pos 8) nxt)) (w (get so sym)))
-      (xal-xaoa-dup-pins-bin bin nxt n oi xsec so
-        (if (and w (not (and (fx= (at w 0) oi) (fx= (at w 1) xsec) (fx= (at w 2) off)))) (put pins sym w) pins)))))
-(def- xal-xaoa-dup-pins ((iobjs (list xal-IdxObjPair)) (so xal-VecMap) (pins xal-VecMap)) -> xal-VecMap
-  (if (null iobjs) pins (let ((oi (car (car iobjs))) (obj (cdr (car iobjs))))
-      (xal-xaoa-dup-pins (cdr iobjs) so (xal-xaoa-dup-pins-bin (at obj 15) 0 (len (at obj 15)) oi 1 so
-          (xal-xaoa-dup-pins-bin (at obj 10) 0 (len (at obj 10)) oi 1 so (xal-xaoa-dup-pins-bin (at obj 9) 0 (len (at obj 9)) oi 3 so
-              (xal-xaoa-dup-pins-bin (at obj 8) 0 (len (at obj 8)) oi 2 so (xal-xaoa-dup-pins-bin (at obj 7) 0 (len (at obj 7)) oi 0 so pins)))))))))
-
 ;; Run full Phase 1 pure symbolic validation across ALL original objects BEFORE compaction; returns
-;; `#(metas sym-owner winner-pins rt-iobjs nonrt-iobjs local-targets)`.
+;; `#(metas sym-owner winner-pins rt-iobjs nonrt-iobjs local-targets own-vs)`.
 (def xal-xaoa-phase1-validate ((iobjs (list xal-IdxObjPair)) (is-a64 bool))
   (let ((err0 (or (xal-detect-otel (xal-strip-idx iobjs nil)) (xal-check-dup-syms iobjs)
                   (xal-verify-uniq-links iobjs) (xal-verify-abi-rels iobjs is-a64)
                   (xal-verify-borrow-links iobjs) (xal-verify-cap-links iobjs))))
-    (if err0 (values nil err0) (let* ((sp (xal-xaoa-split-rt iobjs nil nil)) (ord (append (car sp) (cdr sp)))
-             (metas (xal-xaoa-parse-all-meta iobjs nil)) (so (xal-xaoa-build-sym-owner ord metas (xal-xaoa-build-sym-owner ord metas (map) nil) t)))
-        (cond ((not (has so "_start")) (values nil "Missing entry symbol '_start'"))
-          ((not (xal-xaoa-exec-own-p (get so "_start") is-a64)) (values nil "Link error: entry symbol '_start' is not an executable .text target"))
-          ((xal-xaoa-roots-err so metas) (values nil (xal-xaoa-roots-err so metas)))
-          (t (bind (_mm mr perr pins lts) (xal-xaoa-p1-check-objs ord metas so is-a64 (map) nil (map) (map) (apply vec (xal-strip-idx iobjs nil)) (map))
-            (cond (perr (values nil perr)) ((not (null mr)) (values nil (xal-format-missing (reverse mr))))
-                  (t (values (vec metas so (xal-xaoa-dup-pins ord so pins) (car sp) (cdr sp) lts) nil))))))))))
+    (if err0 (values nil err0)
+      (let* ((sp (xal-xaoa-split-rt iobjs nil nil)) (ord (append (car sp) (cdr sp)))
+             (metas (xal-xaoa-parse-all-meta iobjs nil)))
+        (bind (so0 d0) (xal-xaoa-build-sym-owner ord metas (map) (map) nil)
+          (bind (so dups) (xal-xaoa-build-sym-owner ord metas so0 d0 t)
+            (cond ((not (has so "_start")) (values nil "Missing entry symbol '_start'"))
+              ((not (xal-xaoa-exec-own-p (get so "_start") is-a64)) (values nil "Link error: entry symbol '_start' is not an executable .text target"))
+              ((xal-xaoa-roots-err so metas) (values nil (xal-xaoa-roots-err so metas)))
+              (t (let ((objv (apply vec (xal-strip-idx iobjs nil))))
+                   (bind (_mm mr perr pins lts own-vs)
+                       (xal-xaoa-p1-check-objs ord metas so is-a64 (map) nil dups (map) (vec-make (len metas) nil) objv (map))
+                     (cond (perr (values nil perr)) ((not (null mr)) (values nil (xal-format-missing (reverse mr))))
+                           (t (values (vec metas so pins (car sp) (cdr sp) lts own-vs) nil)))))))))))))
 
 (def- xal-strip-idx ((iobjs (list xal-IdxObjPair)) acc) -> xal-VecList
   (if (null iobjs) (reverse acc) (xal-strip-idx (cdr iobjs) (cons (cdr (car iobjs)) acc))))
@@ -385,7 +464,7 @@
               acc)))))
 
 ;; ============================================================================
-;; 4. Phase 2: O(V + E) Reachability BFS (Dense Ids, Explicit Activation) & Deterministic Span Compaction
+;; 4. Phase 2: O(V + E) Reachability BFS (Flat !u8-vec State, Zero-Alloc Queue) & Deterministic Span Compaction
 ;; ============================================================================
 
 ;; Collision-free dense atom ids: `bs[4*oi + sec]` is the prefix sum of every earlier `(object, section)` span count.
@@ -396,105 +475,273 @@
       (xal-bfs-bases metas (fx+ oi 1) n (fx+ cur c3) (cons (fx+ cur c2) (cons (fx+ cur c1) (cons (fx+ cur c0) (cons cur acc))))))))
 (def- xal-bfs-key ((bs i64-vec) (oi i64) (sec i64) (ai i64)) -> i64 (fx+ (i64-vec-ref bs (fx+ (fxshl oi 2) sec)) ai))
 
-(def- xal-bfs-mark ((bs i64-vec) (oi i64) (sec i64) (ai i64) (vis (map i64 bool)) q) (if (fx< ai 0) (cons vis q)
-    (let ((k (xal-bfs-key bs oi sec ai)))
-      (if (has vis k) (cons vis q) (cons (put vis k t) (cons (vec oi sec ai) q))))))
-(def- xal-bfs-mark-own ((bs i64-vec) (own any) (vis (map i64 bool)) q)
-  (if (null own) (cons vis q) (xal-bfs-mark bs (at own 0) (at own 1) (at own 3) vis q)))
+;; Flat BFS state `!u8-vec` layout:
+;;   [0..4)  q-head (u32), [4..8) q-tail (u32), [8] dyn-done (u8), [9] bitmap-mode (0=byte/atom, 1=1-bit/atom)
+;;   When st[9]==0: [16 .. 16+tot) atom visited flags, [16+tot .. 16+tot+n-objs) object activated flags,
+;;                  [qbase + 8*i] packed u64 `(oi << 26) | (sec << 24) | ai` queue entries.
+;;   When st[9]==1 (large link >200 MiB dense threshold): [16 .. 16+((tot+7)>>3)) 1-bit/atom bitmap + dynamic list worklist.
+(def- xal-bfs-vis-p ((st u8-vec) (k i64)) -> bool
+  (if (fx= (u8-vec-ref st 9) 0)
+    (not (fx= (u8-vec-ref st (fx+ 16 k)) 0))
+    (not (fx= (fxand (u8-vec-ref st (fx+ 16 (fxshr k 3))) (fxshl 1 (fxand k 7))) 0))))
+(def- xal-bfs-mark ((bs i64-vec) (qbase i64) (oi i64) (sec i64) (ai i64) (st !u8-vec)) -> !u8-vec
+  (if (fx< ai 0) st
+    (let* ((k (xal-bfs-key bs oi sec ai)) (vk (fx+ 16 k)))
+      (if (not (fx= (u8-vec-ref st vk) 0)) st
+        (let* ((tl (u8-vec-u32-at st 4))
+               (pk (fxor (fxshl oi 26) (fxor (fxshl sec 24) ai)))
+               ((s1 !u8-vec) (u8-vec-set st vk 1))
+               ((s2 !u8-vec) (u8-vec-set-u56 s1 (fx+ qbase (fxshl tl 3)) pk)))
+          (u8-vec-set-u32 s2 4 (fx+ tl 1)))))))
+(def- xal-bfs-mark-own ((bs i64-vec) (qbase i64) (own any) (st !u8-vec)) -> !u8-vec
+  (if (null own) st (xal-bfs-mark bs qbase (at own 0) (at own 1) (at own 3) st)))
 
-(def- xal-bfs-seed-sec ((bs i64-vec) (oi i64) (sec i64) (sp vec) (mask i64) (i i64) vis q)
-  (if (fx>= i (xal-sp-count sp)) (cons vis q)
-    (let ((r (if (not (fx= (fxand (i64-vec-ref (at sp 5) i) mask) 0)) (xal-bfs-mark bs oi sec i vis q) (cons vis q))))
-      (xal-bfs-seed-sec bs oi sec sp mask (fx+ i 1) (car r) (cdr r)))))
+(def- xal-bfs-seed-sec ((bs i64-vec) (qbase i64) (oi i64) (sec i64) (sp vec) (mask i64) (i i64) (st !u8-vec)) -> !u8-vec
+  (if (fx>= i (xal-sp-count sp)) st
+    (xal-bfs-seed-sec bs qbase oi sec sp mask (fx+ i 1)
+      (if (not (fx= (fxand (i64-vec-ref (at sp 5) i) mask) 0))
+        (xal-bfs-mark bs qbase oi sec i st) st))))
 
-;; Activate object `oi` exactly once (separate `act` state): explicitly root its declared `xa_init_*` hook, every
+;; Activate object `oi` exactly once (`st[actbase + oi]`): explicitly root its declared `xa_init_*` hook, every
 ;; init/top-flagged `fspan`, its declared `xa_top_*` root plus the synthetic init -> freeze -> top edge
-;; (`rt_freeze_const_globals`), and all GC/keep `dspan`s. Returns `#(act vis q)`.
-(def- xal-bfs-activate ((bs i64-vec) (oi i64) (obj vec) (mt vec) (so xal-VecMap) (act (map i64 bool)) vis q)
-  (if (has act oi) (vec act vis q) (let* ((isym (at obj 1)) (top (get so (cat "xa_top_" (at obj 0))))
-           (top-p (and top (fx= (at top 0) oi) (fx>= (at top 3) 0)
-                       (not (fx= (fxand (i64-vec-ref (at (at mt 0) 5) (at top 3)) 2) 0))))
-           (r0 (xal-bfs-mark-own bs (if isym (get so isym) nil) vis q))
-           (r1 (if top-p (xal-bfs-mark-own bs top (car r0) (cdr r0)) r0))
-           (r2 (if top-p (xal-bfs-mark-own bs (get so "rt_freeze_const_globals") (car r1) (cdr r1)) r1))
-           (r3 (xal-bfs-seed-sec bs oi 0 (at mt 0) 3 0 (car r2) (cdr r2)))
-           (r4 (xal-bfs-seed-sec bs oi 1 (at mt 1) 48 0 (car r3) (cdr r3)))
-           (r5 (xal-bfs-seed-sec bs oi 2 (at mt 2) 48 0 (car r4) (cdr r4)))
-           (r6 (xal-bfs-seed-sec bs oi 3 (at mt 3) 48 0 (car r5) (cdr r5))))
-      (vec (put act oi t) (car r6) (cdr r6)))))
+;; (`rt_freeze_const_globals`), and all GC/keep `dspan`s.
+(def- xal-bfs-activate ((bs i64-vec) (actbase i64) (qbase i64) (oi i64) (obj vec) (mt vec) (so xal-VecMap) (st !u8-vec)) -> !u8-vec
+  (let ((ak (fx+ actbase oi)))
+    (if (not (fx= (u8-vec-ref st ak) 0)) st
+      (let* ((isym (at obj 1)) (top (get so (cat "xa_top_" (at obj 0))))
+             (top-p (and top (fx= (at top 0) oi) (fx>= (at top 3) 0)
+                         (not (fx= (fxand (i64-vec-ref (at (at mt 0) 5) (at top 3)) 2) 0))))
+             ((s0 !u8-vec) (u8-vec-set st ak 1))
+             ((s1 !u8-vec) (xal-bfs-mark-own bs qbase (if isym (get so isym) nil) s0))
+             ((s2 !u8-vec) (if top-p (xal-bfs-mark-own bs qbase top s1) s1))
+             ((s3 !u8-vec) (if top-p (xal-bfs-mark-own bs qbase (get so "rt_freeze_const_globals") s2) s2))
+             ((s4 !u8-vec) (xal-bfs-seed-sec bs qbase oi 0 (at mt 0) 3 0 s3))
+             ((s5 !u8-vec) (xal-bfs-seed-sec bs qbase oi 1 (at mt 1) 48 0 s4))
+             ((s6 !u8-vec) (xal-bfs-seed-sec bs qbase oi 2 (at mt 2) 48 0 s5)))
+        (xal-bfs-seed-sec bs qbase oi 3 (at mt 3) 48 0 s6)))))
 
 ;; Seed closure & cstr `.cdata` atoms for `EXPORT` entries (either only when defining `fspan` is rooted, or all when `force-all`).
-(def- xal-bfs-seed-exports ((bs i64-vec) (ebin str) (pos i64) (n i64) (oi i64) (mt vec) (so xal-VecMap) (force-all bool) vis q)
-  (if (fx>= pos n) (cons vis q) (bind (fn p1) (xal-read-str-at ebin pos) (let* ((clo-off (bytes-u32-at ebin p1))
+(def- xal-bfs-seed-exports ((bs i64-vec) (qbase i64) (ebin str) (pos i64) (n i64) (oi i64) (mt vec) (so xal-VecMap) (force-all bool) (st !u8-vec)) -> !u8-vec
+  (if (fx>= pos n) st
+    (bind (fn p1) (xal-read-str-at ebin pos)
+      (let* ((clo-off (bytes-u32-at ebin p1))
              (p2 (if (fx= clo-off 4294967295) (fx+ (fx+ p1 8) (bytes-u32-at ebin (fx+ p1 4))) (fx+ p1 4)))
              (cs-off (bytes-u32-at ebin p2))
              (p3 (if (fx= cs-off 4294967295) (fx+ (fx+ p2 8) (bytes-u32-at ebin (fx+ p2 4))) (fx+ p2 4)))
              (low (string-downcase fn)) (fown (or (get so (cat "xfn:" low)) (get so (cat "xa_fn_" low))))
              (f-root (and fown (fx= (at fown 0) oi) (fx>= (at fown 3) 0)
                           (not (fx= (fxand (i64-vec-ref (at (at mt 0) 5) (at fown 3)) 4) 0)))))
-        (if (not (or force-all f-root)) (xal-bfs-seed-exports bs ebin (fx+ p3 4) n oi mt so force-all vis q)
-          (let* ((r0 (if (and force-all fown) (xal-bfs-mark-own bs fown vis q) (cons vis q)))
-                 (r1 (if (fx= clo-off 4294967295) (xal-bfs-mark-own bs (get so (sub ebin (fx+ p1 8) p2)) (car r0) (cdr r0))
-                       (xal-bfs-mark bs oi 1 (xal-xaoa-atom-of (at mt 1) clo-off nil) (car r0) (cdr r0))))
-                 (r2 (if (fx= cs-off 4294967295) (xal-bfs-mark-own bs (get so (sub ebin (fx+ p2 8) p3)) (car r1) (cdr r1))
-                       (xal-bfs-mark bs oi 1 (xal-xaoa-atom-of (at mt 1) cs-off nil) (car r1) (cdr r1)))))
-            (xal-bfs-seed-exports bs ebin (fx+ p3 4) n oi mt so force-all (car r2) (cdr r2))))))))
+        (if (not (or force-all f-root))
+          (xal-bfs-seed-exports bs qbase ebin (fx+ p3 4) n oi mt so force-all st)
+          (let* (((s0 !u8-vec) (if (and force-all fown) (xal-bfs-mark-own bs qbase fown st) st))
+                 ((s1 !u8-vec) (if (fx= clo-off 4294967295)
+                                 (xal-bfs-mark-own bs qbase (get so (sub ebin (fx+ p1 8) p2)) s0)
+                                 (xal-bfs-mark bs qbase oi 1 (xal-xaoa-atom-of (at mt 1) clo-off nil) s0)))
+                 ((s2 !u8-vec) (if (fx= cs-off 4294967295)
+                                 (xal-bfs-mark-own bs qbase (get so (sub ebin (fx+ p2 8) p3)) s1)
+                                 (xal-bfs-mark bs qbase oi 1 (xal-xaoa-atom-of (at mt 1) cs-off nil) s1))))
+            (xal-bfs-seed-exports bs qbase ebin (fx+ p3 4) n oi mt so force-all s2)))))))
 
 ;; Seed ALL objects' exports into BFS (triggered dynamically when JIT / `rt_w2s_host_export_cached` / dynamic `rt_find_export` is reached).
-(def- xal-bfs-seed-all-exports ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) vis q)
-  (if (null iobjs) (cons vis q) (let* ((oi (car (car iobjs))) (eb (at (cdr (car iobjs)) 14))
-           (r (xal-bfs-seed-exports bs eb 0 (len eb) oi (at metas oi) so t vis q)))
-      (xal-bfs-seed-all-exports (cdr iobjs) metas so bs (car r) (cdr r)))))
+(def- xal-bfs-seed-all-exports ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) (qbase i64) (st !u8-vec)) -> !u8-vec
+  (if (null iobjs) st
+    (let* ((oi (car (car iobjs))) (eb (at (cdr (car iobjs)) 14)))
+      (xal-bfs-seed-all-exports (cdr iobjs) metas so bs qbase
+        (xal-bfs-seed-exports bs qbase eb 0 (len eb) oi (at metas oi) so t st)))))
 
 ;; Seed initial roots from the verified plan: every object's init/top/export/rset/keep-flagged `fspan`s and user exports,
 ;; eager activation (declared init hook, top, and every GC/keep `dspan`) of runtime, init-bearing and `xa_top_*`-bearing
-;; objects, and `_start`. Pure hook-free modules activate when their first atom is reached. Returns `#(act vis q)`.
-(def- xal-bfs-seed-initial ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) act vis q) -> vec
-  (if (null iobjs) (let ((r (xal-bfs-mark-own bs (get so "_start") vis q))) (vec act (car r) (cdr r)))
+;; objects, and `_start`. Pure hook-free modules activate when their first atom is reached.
+(def- xal-bfs-seed-initial ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) (actbase i64) (qbase i64) (st !u8-vec)) -> !u8-vec
+  (if (null iobjs) (xal-bfs-mark-own bs qbase (get so "_start") st)
     (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi))
-           (r0 (xal-bfs-seed-sec bs oi 0 (at mt 0) 31 0 vis q))
-           (a1 (if (or (at obj 2) (at obj 1) (has so (cat "xa_top_" (at obj 0)))) (xal-bfs-activate bs oi obj mt so act (car r0) (cdr r0))
-                 (vec act (car r0) (cdr r0))))
-           (r2 (xal-bfs-seed-exports bs (at obj 14) 0 (len (at obj 14)) oi mt so nil (at a1 1) (at a1 2))))
-      (xal-bfs-seed-initial (cdr iobjs) metas so bs (at a1 0) (car r2) (cdr r2)))))
+           ((s0 !u8-vec) (xal-bfs-seed-sec bs qbase oi 0 (at mt 0) 31 0 st))
+           ((s1 !u8-vec) (if (or (at obj 2) (at obj 1) (has so (cat "xa_top_" (at obj 0))))
+                           (xal-bfs-activate bs actbase qbase oi obj mt so s0) s0))
+           ((s2 !u8-vec) (xal-bfs-seed-exports bs qbase (at obj 14) 0 (len (at obj 14)) oi mt so nil s1)))
+      (xal-bfs-seed-initial (cdr iobjs) metas so bs actbase qbase s2))))
 
 ;; True when reaching symbol `sym` from object `oi` requires keeping all module exports in `xa_exports_table`.
 (def- xal-bfs-triggers-all-exports-p ((sym str) (is-rt bool)) -> bool
-  (or (equal sym "rt_w2s_host_export_cached") (equal sym "rt_cli_run_comp_daemon") (equal sym "rt_b_xa_jit_call")
-      (equal sym "rt_b_xa_jit_sandbox") (equal sym "rt_b_xa_jit_sandbox_isolated")
-      (and (not is-rt) (equal sym "rt_find_export"))))
+  (and (fx>= (len sym) 14) (fx= (at sym 0) 114) (fx= (at sym 1) 116) (fx= (at sym 2) 95)
+       (or (equal sym "rt_w2s_host_export_cached") (equal sym "rt_cli_run_comp_daemon") (equal sym "rt_b_xa_jit_call")
+           (equal sym "rt_b_xa_jit_sandbox") (equal sym "rt_b_xa_jit_sandbox_isolated")
+           (and (not is-rt) (equal sym "rt_find_export")))))
 
-;; Expand all outgoing `XREL2` edges `[j, end)` of one live atom using Phase-1 precomputed local targets `lt`
-;; (with optional `_runtime` alias map `rt-am`).
-(def- xal-bfs-expand-rels ((xr str) (lt i64-vec) (j i64) (end i64) (oi i64) (is-rt bool) (mt vec) (so xal-VecMap) (bs i64-vec)
-                           (rt-am (map str str)) vis q dyn-exp) -> vec
-  (if (fx>= j end) (vec vis q dyn-exp) (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8)))) (if (fx>= tid 2147483648)
-        (let ((r (xal-bfs-mark bs oi (fxand (fxshr tid 29) 3) (i64-vec-ref lt j) vis q)))
-          (xal-bfs-expand-rels xr lt (fx+ j 1) end oi is-rt mt so bs rt-am (car r) (cdr r) dyn-exp))
-        (let* ((s0 (xal-v256-ref (at mt 4) tid)) (s (if is-rt (or (get rt-am s0) s0) s0))
-               (r (xal-bfs-mark-own bs (get so s) vis q)))
-          (xal-bfs-expand-rels xr lt (fx+ j 1) end oi is-rt mt so bs rt-am (car r) (cdr r)
-            (or dyn-exp (xal-bfs-triggers-all-exports-p s is-rt))))))))
+;; Precompute per-symbol dynamic-export trigger flags for one object's `sv` (O(|sv|), avoids per-edge string checks).
+(def- xal-bfs-trig-vec-loop ((sv vec) (i i64) (k i64) (is-rt bool) (rt-am any) (out !u8-vec)) -> u8-vec
+  (if (fx>= i k) out
+    (let* ((s0 (at sv i)) (s (if (and is-rt rt-am) (or (get rt-am s0) s0) s0)))
+      (xal-bfs-trig-vec-loop sv (fx+ i 1) k is-rt rt-am
+        (if (xal-bfs-triggers-all-exports-p s is-rt) (u8-vec-set out i 1) out)))))
+(def- xal-bfs-build-trigs ((iobjs (list xal-IdxObjPair)) (metas vec) (rt-am any) (out !vec)) -> vec
+  (if (null iobjs) out
+    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (sv (at (at metas oi) 4)) (k (len sv)))
+      (xal-bfs-build-trigs (cdr iobjs) metas rt-am
+        (vec-set out oi (xal-bfs-trig-vec-loop sv 0 k (at obj 2) rt-am (u8-vec-make k 0)))))))
 
-;; Main `O(V + E)` worklist; `ctx = #(iobjs obj-v metas sym-owner bases local-targets)`. Returns `#(vis act dyn-done)`.
-(def- xal-bfs-loop (q (vis (map i64 bool)) (act (map i64 bool)) (dyn-done bool) (ctx vec) (rt-am (map str str))) -> vec
-  (if (null q) (vec vis act dyn-done)
-    (let* ((cur (car q)) (oi (at cur 0)) (ai (at cur 2)) (obj (at (at ctx 1) oi)) (mt (at (at ctx 2) oi))
-           (sp (at mt (at cur 1))) (so (at ctx 3)) (bs (at ctx 4))
-           (av (xal-bfs-activate bs oi obj mt so act vis (cdr q))) (xr0 (i64-vec-ref (at sp 3) ai))
-           (er (xal-bfs-expand-rels (at obj 33) (get (at ctx 5) oi) xr0 (fx+ xr0 (i64-vec-ref (at sp 4) ai)) oi (at obj 2) mt so bs
-                 rt-am (at av 1) (at av 2) nil)))
-      (if (and (at er 2) (not dyn-done))
-        (let ((sr (xal-bfs-seed-all-exports (at ctx 0) (at ctx 2) so bs (at er 0) (at er 1))))
-          (xal-bfs-loop (cdr sr) (car sr) (at av 0) t ctx rt-am))
-        (xal-bfs-loop (at er 1) (at er 0) (at av 0) dyn-done ctx rt-am)))))
+;; Remap runtime objects' pre-resolved `own-v` through `rt-am` ONCE before BFS Pass 2 (non-runtime objects share Pass 1's `own-v`).
+(def- xal-bfs-alias-owns ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (rt-am (map str str)) (out !vec)) -> vec
+  (if (null iobjs) out
+    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))))
+      (xal-bfs-alias-owns (cdr iobjs) metas so rt-am
+        (if (at obj 2) (vec-set out oi (xal-xaoa-resolve-own-vec (at (at metas oi) 4) so rt-am)) out)))))
 
-;; Run one complete BFS pass from fresh seeds; returns `#(vis act dyn-done)`.
-(def- xal-bfs-run ((ctx vec) (is-jit bool) (rt-am (map str str))) -> vec
-  (let* ((s0 (xal-bfs-seed-initial (at ctx 0) (at ctx 2) (at ctx 3) (at ctx 4) (map) (map) nil))
-         (s1 (if is-jit (xal-bfs-seed-all-exports (at ctx 0) (at ctx 2) (at ctx 3) (at ctx 4) (at s0 1) (at s0 2))
-               (cons (at s0 1) (at s0 2)))))
-    (xal-bfs-loop (cdr s1) (car s1) (at s0 0) is-jit ctx rt-am)))
+;; Expand all outgoing `XREL2` edges `[j, end)` of one live atom using precomputed `lt`, `own-v`, and `trig-v` (ZERO HAMT lookups!).
+(def- xal-bfs-expand-rels ((xr str) (lt i64-vec) (j i64) (end i64) (oi i64) (own-v vec) (trig-v u8-vec)
+                           (bs i64-vec) (qbase i64) (st !u8-vec)) -> !u8-vec
+  (if (fx>= j end) st
+    (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8))))
+      (if (fx>= tid 2147483648)
+        (xal-bfs-expand-rels xr lt (fx+ j 1) end oi own-v trig-v bs qbase
+          (xal-bfs-mark bs qbase oi (fxand (fxshr tid 29) 3) (i64-vec-ref lt j) st))
+        (let* (((s1 !u8-vec) (xal-bfs-mark-own bs qbase (at own-v tid) st))
+               ((s2 !u8-vec) (if (and (fx= (u8-vec-ref s1 8) 0) (not (fx= (u8-vec-ref trig-v tid) 0)))
+                               (u8-vec-set s1 8 2) s1)))
+          (xal-bfs-expand-rels xr lt (fx+ j 1) end oi own-v trig-v bs qbase s2))))))
+
+;; Main `O(V + E)` worklist over flat `!u8-vec` `st`; `ctx = #(iobjs obj-v metas so bs lts own-vs trigs actbase qbase)`.
+(def- xal-bfs-loop ((ctx vec) (st !u8-vec)) -> !u8-vec
+  (let ((hd (u8-vec-u32-at st 0)) (tl (u8-vec-u32-at st 4)))
+    (if (fx>= hd tl) st
+      (let* ((qbase (at ctx 9)) (pk (u8-vec-u56-at st (fx+ qbase (fxshl hd 3))))
+             (oi (fxshr pk 26)) (sec (fxand (fxshr pk 24) 3)) (ai (fxand pk 16777215))
+             (obj (at (at ctx 1) oi)) (mt (at (at ctx 2) oi)) (sp (at mt sec))
+             (so (at ctx 3)) (bs (at ctx 4)) (xr0 (i64-vec-ref (at sp 3) ai))
+             ((s0 !u8-vec) (u8-vec-set-u32 st 0 (fx+ hd 1)))
+             ((s1 !u8-vec) (xal-bfs-activate bs (at ctx 8) qbase oi obj mt so s0))
+             ((s2 !u8-vec) (xal-bfs-expand-rels (at obj 33) (get (at ctx 5) oi) xr0 (fx+ xr0 (i64-vec-ref (at sp 4) ai))
+                             oi (at (at ctx 6) oi) (at (at ctx 7) oi) bs qbase s1))
+             ((s3 !u8-vec) (if (fx= (u8-vec-ref s2 8) 2)
+                             (xal-bfs-seed-all-exports (at ctx 0) (at ctx 2) so bs qbase (u8-vec-set s2 8 1))
+                             s2)))
+        (xal-bfs-loop ctx s3)))))
+
+;; Large-link fallback (`st-bytes > 200 MiB` or `tot >= 16,777,216` atoms, e.g. 30M+ spans): sparse `(map i64 bool)` BFS (`O(live)` memory) materialized
+;; into a 1-bit/atom bitmap `u8-vec` (`st[9]=1`, 3.75 MiB per 30M spans) with `(oi << 32) | (sec << 30) | ai` packing.
+;; State vector `s = #(vis-map act-map q-list dyn-flag)`.
+(def- xal-bfs-big-mark ((bs i64-vec) (oi i64) (sec i64) (ai i64) (s vec)) -> vec
+  (if (fx< ai 0) s
+    (let ((k (xal-bfs-key bs oi sec ai)) (vm (at s 0)))
+      (if (has vm k) s
+        (vec (put vm k t) (at s 1) (cons (fxor (fxshl oi 32) (fxor (fxshl sec 30) ai)) (at s 2)) (at s 3))))))
+(def- xal-bfs-big-mark-own ((bs i64-vec) (own any) (s vec)) -> vec
+  (if (null own) s (xal-bfs-big-mark bs (at own 0) (at own 1) (at own 3) s)))
+(def- xal-bfs-big-seed-sec ((bs i64-vec) (oi i64) (sec i64) (sp vec) (mask i64) (i i64) (s vec)) -> vec
+  (if (fx>= i (xal-sp-count sp)) s
+    (xal-bfs-big-seed-sec bs oi sec sp mask (fx+ i 1)
+      (if (not (fx= (fxand (i64-vec-ref (at sp 5) i) mask) 0)) (xal-bfs-big-mark bs oi sec i s) s))))
+(def- xal-bfs-big-activate ((bs i64-vec) (oi i64) (obj vec) (mt vec) (so xal-VecMap) (s vec)) -> vec
+  (let ((am (at s 1)))
+    (if (has am oi)
+      s
+      (let* ((isym (at obj 1))
+             (top (get so (cat "xa_top_" (at obj 0))))
+             (top-p (and top (fx= (at top 0) oi) (fx>= (at top 3) 0)
+                         (not (fx= (fxand (i64-vec-ref (at (at mt 0) 5) (at top 3)) 2) 0))))
+             (s0 (vec (at s 0) (put am oi t) (at s 2) (at s 3)))
+             (s1 (xal-bfs-big-mark-own bs (if isym (get so isym) nil) s0))
+             (s2 (if top-p (xal-bfs-big-mark-own bs top s1) s1)))
+        (->> (if top-p (xal-bfs-big-mark-own bs (get so "rt_freeze_const_globals") s2) s2)
+          (xal-bfs-big-seed-sec bs oi 0 (at mt 0) 3 0)
+          (xal-bfs-big-seed-sec bs oi 1 (at mt 1) 48 0)
+          (xal-bfs-big-seed-sec bs oi 2 (at mt 2) 48 0)
+          (xal-bfs-big-seed-sec bs oi 3 (at mt 3) 48 0))))))
+(def- xal-bfs-big-seed-exports ((bs i64-vec) (ebin str) (pos i64) (n i64) (oi i64) (mt vec) (so xal-VecMap) (force-all bool) (s vec)) -> vec
+  (if (fx>= pos n) s
+    (bind (fn p1) (xal-read-str-at ebin pos)
+      (let* ((clo-off (bytes-u32-at ebin p1))
+             (p2 (if (fx= clo-off 4294967295) (fx+ (fx+ p1 8) (bytes-u32-at ebin (fx+ p1 4))) (fx+ p1 4)))
+             (cs-off (bytes-u32-at ebin p2))
+             (p3 (if (fx= cs-off 4294967295) (fx+ (fx+ p2 8) (bytes-u32-at ebin (fx+ p2 4))) (fx+ p2 4)))
+             (low (string-downcase fn)) (fown (or (get so (cat "xfn:" low)) (get so (cat "xa_fn_" low))))
+             (f-root (and fown (fx= (at fown 0) oi) (fx>= (at fown 3) 0)
+                          (not (fx= (fxand (i64-vec-ref (at (at mt 0) 5) (at fown 3)) 4) 0)))))
+        (if (not (or force-all f-root))
+          (xal-bfs-big-seed-exports bs ebin (fx+ p3 4) n oi mt so force-all s)
+          (let* ((s0 (if (and force-all fown) (xal-bfs-big-mark-own bs fown s) s))
+                 (s1 (if (fx= clo-off 4294967295)
+                       (xal-bfs-big-mark-own bs (get so (sub ebin (fx+ p1 8) p2)) s0)
+                       (xal-bfs-big-mark bs oi 1 (xal-xaoa-atom-of (at mt 1) clo-off nil) s0)))
+                 (s2 (if (fx= cs-off 4294967295)
+                       (xal-bfs-big-mark-own bs (get so (sub ebin (fx+ p2 8) p3)) s1)
+                       (xal-bfs-big-mark bs oi 1 (xal-xaoa-atom-of (at mt 1) cs-off nil) s1))))
+            (xal-bfs-big-seed-exports bs ebin (fx+ p3 4) n oi mt so force-all s2)))))))
+(def- xal-bfs-big-seed-all-exports ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) (s vec)) -> vec
+  (if (null iobjs) s
+    (let* ((oi (car (car iobjs))) (eb (at (cdr (car iobjs)) 14)))
+      (xal-bfs-big-seed-all-exports (cdr iobjs) metas so bs (xal-bfs-big-seed-exports bs eb 0 (len eb) oi (at metas oi) so t s)))))
+(def- xal-bfs-big-seed-initial ((iobjs (list xal-IdxObjPair)) (metas vec) (so xal-VecMap) (bs i64-vec) (s vec)) -> vec
+  (if (null iobjs)
+    (xal-bfs-big-mark-own bs (get so "_start") s)
+    (let* ((oi (car (car iobjs)))
+           (obj (cdr (car iobjs)))
+           (mt (at metas oi))
+           (s0 (xal-bfs-big-seed-sec bs oi 0 (at mt 0) 31 0 s)))
+      (->> (if (or (at obj 2) (at obj 1) (has so (cat "xa_top_" (at obj 0)))) (xal-bfs-big-activate bs oi obj mt so s0) s0)
+        (xal-bfs-big-seed-exports bs
+          (at obj 14)
+          0
+          (len (at obj 14))
+          oi
+          mt
+          so
+          nil)
+        (xal-bfs-big-seed-initial (cdr iobjs) metas so bs)))))
+(def- xal-bfs-big-expand-rels ((xr str) (lt i64-vec) (j i64) (end i64) (oi i64) (own-v vec) (trig-v u8-vec)
+                               (bs i64-vec) (s vec)) -> vec
+  (if (fx>= j end) s
+    (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8))))
+      (if (fx>= tid 2147483648)
+        (xal-bfs-big-expand-rels xr lt (fx+ j 1) end oi own-v trig-v bs
+          (xal-bfs-big-mark bs oi (fxand (fxshr tid 29) 3) (i64-vec-ref lt j) s))
+        (let* ((s1 (xal-bfs-big-mark-own bs (at own-v tid) s))
+               (s2 (if (and (fx= (at s1 3) 0) (not (fx= (u8-vec-ref trig-v tid) 0)))
+                     (vec (at s1 0) (at s1 1) (at s1 2) 2) s1)))
+          (xal-bfs-big-expand-rels xr lt (fx+ j 1) end oi own-v trig-v bs s2))))))
+(def- xal-bfs-big-loop ((ctx vec) (s vec)) -> vec
+  (let ((q (at s 2)))
+    (if (null q) s
+      (let* ((pk (car q)) (oi (fxshr pk 32)) (sec (fxand (fxshr pk 30) 3)) (ai (fxand pk 1073741823))
+             (obj (at (at ctx 1) oi)) (mt (at (at ctx 2) oi)) (sp (at mt sec))
+             (so (at ctx 3)) (bs (at ctx 4)) (xr0 (i64-vec-ref (at sp 3) ai))
+             (s0 (vec (at s 0) (at s 1) (cdr q) (at s 3)))
+             (s1 (xal-bfs-big-activate bs oi obj mt so s0))
+             (s2 (xal-bfs-big-expand-rels (at obj 33) (get (at ctx 5) oi) xr0 (fx+ xr0 (i64-vec-ref (at sp 4) ai))
+                   oi (at (at ctx 6) oi) (at (at ctx 7) oi) bs s1))
+             (s3 (if (fx= (at s2 3) 2)
+                   (xal-bfs-big-seed-all-exports (at ctx 0) (at ctx 2) so bs (vec (at s2 0) (at s2 1) (at s2 2) 1))
+                   s2)))
+        (xal-bfs-big-loop ctx s3)))))
+(def- xal-bfs-big-fill-bm ((ks (list i64)) (out !u8-vec)) -> u8-vec
+  (if (null ks) out
+    (let* ((k (car ks)) (bi (fx+ 16 (fxshr k 3))) (bm (fxshl 1 (fxand k 7))))
+      (xal-bfs-big-fill-bm (cdr ks) (u8-vec-set out bi (fxor (u8-vec-ref out bi) bm))))))
+(def- xal-bfs-run-big ((iobjs (list xal-IdxObjPair)) (obj-v vec) (metas vec) (so xal-VecMap) (bs i64-vec)
+                       lts (own-vs vec) (trigs vec) (is-jit bool) (tot i64)) -> u8-vec
+  (let* ((ctx (vec iobjs obj-v metas so bs lts own-vs trigs))
+         (s0 (vec (map) (map) nil (if is-jit 1 0)))
+         (s1 (xal-bfs-big-seed-initial iobjs metas so bs s0))
+         (s2 (if is-jit (xal-bfs-big-seed-all-exports iobjs metas so bs s1) s1))
+         (sf (xal-bfs-big-loop ctx s2))
+         (bbytes (fxshr (fx+ tot 7) 3))
+         ((bm !u8-vec) (u8-vec-set (u8-vec-make (fx+ 16 bbytes) 0) 9 1)))
+    (xal-bfs-big-fill-bm (map-keys (at sf 0)) bm)))
+
+;; Run one complete BFS pass from fresh seeds; returns frozen `u8-vec` queried via `xal-bfs-vis-p`.
+(def- xal-bfs-run ((iobjs (list xal-IdxObjPair)) (obj-v vec) (metas vec) (so xal-VecMap) (bs i64-vec)
+                   lts (own-vs vec) (trigs vec) (is-jit bool)) -> u8-vec
+  (let* ((n-objs (len metas)) (tot (i64-vec-ref bs (fxshl n-objs 2)))
+         (actbase (fx+ 16 tot)) (qbase (fxand (fx+ (fx+ actbase n-objs) 7) -8))
+         (st-bytes (fx+ qbase (fxshl tot 3))))
+    (if (or (fx> st-bytes 200000000) (fx>= tot 16777216))
+      (xal-bfs-run-big iobjs obj-v metas so bs lts own-vs trigs is-jit tot)
+      (let* ((ctx (vec iobjs obj-v metas so bs lts own-vs trigs actbase qbase))
+             ((s0 !u8-vec) (u8-vec-make st-bytes 0))
+             ((s1 !u8-vec) (if is-jit (u8-vec-set s0 8 1) s0))
+             ((s2 !u8-vec) (xal-bfs-seed-initial iobjs metas so bs actbase qbase s1))
+             ((s3 !u8-vec) (if is-jit (xal-bfs-seed-all-exports iobjs metas so bs qbase s2) s2)))
+        (xal-bfs-loop ctx s3)))))
 
 ;; Parallel/JIT/wire/FFI-buffer family prefixes (bit 256): direct -O2's exact `xa-air-rt-ref-uses-par-p` set over `rt_b_`
 ;; names (builtin-closure `rt_clo_` refs normalize to `rt_b_`), plus JIT, wire decoding, ext-bytes and FFI buffers, the
@@ -552,44 +799,84 @@
          (m (if (fx>= (string-find s "slice" 0) 0) (fxor m 8192) m)))
     (if (or (fx>= (string-find s "w2s_sb_common" 0) 0) (xal-par-sym-p n)) (fxor m 256) m)))
 
-(def- xal-live-fam-rels ((xr str) (j i64) (end i64) (sv vec) (m i64)) -> i64 (if (fx>= j end) m
+;; Lazily memoize `xal-live-fam-sym(sv[tid], 0)` in `fc[0..k-1]` (`-1` = uncomputed) while accumulating the live family
+;; mask in `fc[k]`, so each unique external symbol is classified at most once across both Pass 1 and Pass 2.
+(def- xal-live-fam-rels ((xr str) (j i64) (end i64) (sv vec) (k i64) (fc !i64-vec)) -> !i64-vec
+  (if (fx>= j end) fc
     (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8))))
-      (xal-live-fam-rels xr (fx+ j 1) end sv (if (fx>= tid 2147483648) m (xal-live-fam-sym (xal-v256-ref sv tid) m))))))
+      (if (fx>= tid 2147483648)
+        (xal-live-fam-rels xr (fx+ j 1) end sv k fc)
+        (let ((c (i64-vec-ref fc tid)))
+          (if (fx>= c 0)
+            (xal-live-fam-rels xr (fx+ j 1) end sv k (i64-vec-set fc k (fxor (i64-vec-ref fc k) c)))
+            (let* ((b (xal-live-fam-sym (at sv tid) 0))
+                   ((f1 !i64-vec) (i64-vec-set fc tid b)))
+              (xal-live-fam-rels xr (fx+ j 1) end sv k (i64-vec-set f1 k (fxor (i64-vec-ref f1 k) b))))))))))
 
 ;; Scan every live atom of section `sec` (`.text`, `.cdata`, `.gdata` AND `.mdata`) of one non-runtime object.
-(def- xal-live-fam-sec ((xr str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (sv vec) (vis (map i64 bool)) (i i64) (m i64)) -> i64
-  (if (fx>= i (xal-sp-count sp)) m (xal-live-fam-sec xr bs oi sec sp sv vis (fx+ i 1)
-      (if (not (has vis (xal-bfs-key bs oi sec i))) m
-        (let ((r0 (i64-vec-ref (at sp 3) i))) (xal-live-fam-rels xr r0 (fx+ r0 (i64-vec-ref (at sp 4) i)) sv m))))))
+(def- xal-live-fam-sec ((xr str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (sv vec) (vis u8-vec) (i i64) (k i64) (fc !i64-vec)) -> !i64-vec
+  (if (fx>= i (xal-sp-count sp)) fc
+    (xal-live-fam-sec xr bs oi sec sp sv vis (fx+ i 1) k
+      (if (not (xal-bfs-vis-p vis (xal-bfs-key bs oi sec i))) fc
+        (let ((r0 (i64-vec-ref (at sp 3) i))) (xal-live-fam-rels xr r0 (fx+ r0 (i64-vec-ref (at sp 4) i)) sv k fc))))))
 
 ;; Set bit 16384 when any live `EXPORT` (external closure, or kept local closure atom) has nonzero arity, and bit 65536
 ;; when it can serve `--repl-step` (arity 2 or variadic `0xFFFFFFFF`, matching direct `has-repl-p`).
-(def- xal-live-exp-arity ((bin str) (pos i64) (n i64) (bs i64-vec) (oi i64) (sp1 vec) (vis (map i64 bool)) (m i64)) -> i64
+(def- xal-live-exp-arity ((bin str) (pos i64) (n i64) (bs i64-vec) (oi i64) (sp1 vec) (vis u8-vec) (m i64)) -> i64
   (if (fx>= pos n) m (let* ((p1 (fx+ (fx+ pos 4) (bytes-u32-at bin pos))) (co (bytes-u32-at bin p1))
            (p2 (if (fx= co 4294967295) (fx+ (fx+ p1 8) (bytes-u32-at bin (fx+ p1 4))) (fx+ p1 4)))
            (p3 (if (fx= (bytes-u32-at bin p2) 4294967295) (fx+ (fx+ p2 8) (bytes-u32-at bin (fx+ p2 4))) (fx+ p2 4)))
            (ai (if (fx= co 4294967295) -1 (xal-xaoa-atom-of sp1 co nil)))
-           (live (or (fx= co 4294967295) (and (fx>= ai 0) (has vis (xal-bfs-key bs oi 1 ai)))))
+           (live (or (fx= co 4294967295) (and (fx>= ai 0) (xal-bfs-vis-p vis (xal-bfs-key bs oi 1 ai)))))
            (ar (bytes-u32-at bin p3)) (m1 (if (and live (not (fx= ar 0))) (fxor m 16384) m)))
       (xal-live-exp-arity bin (fx+ p3 4) n bs oi sp1 vis (if (and live (or (fx= ar 2) (fx= ar 4294967295))) (fxor m1 65536) m1)))))
 
 ;; True when user function `nm` has a Phase-1 `xfn:`/`xa_fn_` definition winner.
 (def- xal-def-p ((so xal-VecMap) (nm str)) -> bool (or (has so (cat "xfn:" nm)) (has so (cat "xa_fn_" nm))))
 
-;; Pass-1 family mask over all live non-runtime atoms; bit 32768 marks a defined `xa-cli-main`, bits 131072..1048576
-;; OR every unit's header runtime-variant facts (`<< 11`), and 2097152 marks possible external BigInt `--call` arguments
-;; (a live nonzero-arity export without `xa-cli-main`, direct `-O2`'s `no-ext-big-p` complement). Defined
-;; `--compile-daemon` hooks set bit 1024 (direct's `daemon-p` keeps the remembered-set compactor).
-(def- xal-live-fam-objs ((iobjs (list xal-IdxObjPair)) (metas vec) (bs i64-vec) (so xal-VecMap) (vis (map i64 bool)) (m i64)) -> i64
-  (if (null iobjs) (let* ((m0 (if (and (xal-def-p so "xa-daemon-prefix") (xal-def-p so "xa-daemon-compile")) (fxor m 1024) m))
-                          (m1 (if (xal-def-p so "xa-cli-main") (fxor m0 32768) m0)))
-                     (if (and (not (fx= (fxand m1 16384) 0)) (fx= (fxand m1 32768) 0)) (fxor m1 2097152) m1))
-    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi)) (xr (at obj 33)) (sv (at mt 4)))
-      (xal-live-fam-objs (cdr iobjs) metas bs so vis (if (at obj 2) m
+;; Pass-1 family mask over all live non-runtime atoms (returning `(values mask fam-caches)` so Pass 2 reuses every
+;; already-classified `sv[tid]` bitmask without re-running `xal-live-fam-sym`).
+(def- xal-live-fam-objs-p1 ((iobjs (list xal-IdxObjPair)) (metas vec) (bs i64-vec) (so xal-VecMap) (vis u8-vec) (m i64) (fcs !vec))
+  (if (null iobjs)
+    (let* ((m0 (if (and (xal-def-p so "xa-daemon-prefix") (xal-def-p so "xa-daemon-compile")) (fxor m 1024) m))
+           (m1 (if (xal-def-p so "xa-cli-main") (fxor m0 32768) m0)))
+      (values (if (and (not (fx= (fxand m1 16384) 0)) (fx= (fxand m1 32768) 0)) (fxor m1 2097152) m1) fcs))
+    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))))
+      (if (at obj 2)
+        (xal-live-fam-objs-p1 (cdr iobjs) metas bs so vis m fcs)
+        (let* ((mt (at metas oi)) (xr (at obj 33)) (sv (at mt 4)) (k (len sv))
+               ((fc0 !i64-vec) (i64-vec-set (i64-vec-make (fx+ k 1) -1) k (fxor m (fxshl (vec-get-or obj 35 0) 11))))
+               ((fc1 !i64-vec) (xal-live-fam-sec xr bs oi 0 (at mt 0) sv vis 0 k fc0))
+               ((fc2 !i64-vec) (xal-live-fam-sec xr bs oi 1 (at mt 1) sv vis 0 k fc1))
+               ((fc3 !i64-vec) (xal-live-fam-sec xr bs oi 2 (at mt 2) sv vis 0 k fc2))
+               (fc4 (xal-live-fam-sec xr bs oi 3 (at mt 3) sv vis 0 k fc3))
+               (m2 (xal-live-exp-arity (at obj 14) 0 (len (at obj 14)) bs oi (at mt 1) vis (i64-vec-ref fc4 k))))
+          (xal-live-fam-objs-p1 (cdr iobjs) metas bs so vis m2 (vec-set fcs oi fc4)))))))
+
+;; Pass-2 family mask reusing frozen `fcs` from Pass 1 (O(1) array lookup for every cached `tid`).
+(def- xal-live-fam-rels-ro ((xr str) (j i64) (end i64) (sv vec) (fc i64-vec) (m i64)) -> i64
+  (if (fx>= j end) m
+    (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8))))
+      (if (fx>= tid 2147483648)
+        (xal-live-fam-rels-ro xr (fx+ j 1) end sv fc m)
+        (let ((c (i64-vec-ref fc tid)))
+          (xal-live-fam-rels-ro xr (fx+ j 1) end sv fc (fxor m (if (fx>= c 0) c (xal-live-fam-sym (at sv tid) 0)))))))))
+(def- xal-live-fam-sec-ro ((xr str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (sv vec) (vis u8-vec) (fc i64-vec) (i i64) (m i64)) -> i64
+  (if (fx>= i (xal-sp-count sp)) m
+    (xal-live-fam-sec-ro xr bs oi sec sp sv vis fc (fx+ i 1)
+      (if (not (xal-bfs-vis-p vis (xal-bfs-key bs oi sec i))) m
+        (let ((r0 (i64-vec-ref (at sp 3) i))) (xal-live-fam-rels-ro xr r0 (fx+ r0 (i64-vec-ref (at sp 4) i)) sv fc m))))))
+(def- xal-live-fam-objs-p2 ((iobjs (list xal-IdxObjPair)) (metas vec) (bs i64-vec) (so xal-VecMap) (vis u8-vec) (fcs vec) (m i64)) -> i64
+  (if (null iobjs)
+    (let* ((m0 (if (and (xal-def-p so "xa-daemon-prefix") (xal-def-p so "xa-daemon-compile")) (fxor m 1024) m))
+           (m1 (if (xal-def-p so "xa-cli-main") (fxor m0 32768) m0)))
+      (if (and (not (fx= (fxand m1 16384) 0)) (fx= (fxand m1 32768) 0)) (fxor m1 2097152) m1))
+    (let* ((oi (car (car iobjs))) (obj (cdr (car iobjs))) (mt (at metas oi)) (xr (at obj 33)) (sv (at mt 4)) (fc (at fcs oi)))
+      (xal-live-fam-objs-p2 (cdr iobjs) metas bs so vis fcs (if (at obj 2) m
           (xal-live-exp-arity (at obj 14) 0 (len (at obj 14)) bs oi (at mt 1) vis
-            (xal-live-fam-sec xr bs oi 3 (at mt 3) sv vis 0 (xal-live-fam-sec xr bs oi 2 (at mt 2) sv vis 0
-                (xal-live-fam-sec xr bs oi 1 (at mt 1) sv vis 0
-                  (xal-live-fam-sec xr bs oi 0 (at mt 0) sv vis 0 (fxor m (fxshl (vec-get-or obj 35 0) 11))))))))))))
+            (xal-live-fam-sec-ro xr bs oi 3 (at mt 3) sv vis fc 0 (xal-live-fam-sec-ro xr bs oi 2 (at mt 2) sv vis fc 0
+                (xal-live-fam-sec-ro xr bs oi 1 (at mt 1) sv vis fc 0
+                  (xal-live-fam-sec-ro xr bs oi 0 (at mt 0) sv vis fc 0 (fxor m (fxshl (vec-get-or obj 35 0) 11))))))))))))
 
 (def- xal-rt-add-list (ps (fam i64) (so xal-VecMap) (am (map str str))) -> (map str str) (if (null ps) am
     (let ((e (car ps)))
@@ -632,30 +919,41 @@
         (3145728 "rt_w1n_mul_kara_top" "rt_w1n_mul_big64"))
       fam so (map)))))))
 
-;; Compact one section `(oi, sec)` keeping visited atoms in original order with power-of-two alignment, deduplicating
-;; byte-identical relocation-free (`xrc == 0`) atoms carrying exactly the explicit address-insignificant marker
-;; (`flags == 64`) when `dr` is set; a deduplicated atom still raises the section's maximum alignment, so the final base
-;; honors the strongest atom sharing an offset. Returns `#(new-bytes atom-new-off-vec kept-cnt total-cnt max-kept-align)`.
-(def- xal-compact-sec-loop ((raw str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (is-a64 bool) (vis (map i64 bool))
-                            (i i64) (cur i64) (noffs !i64-vec) (chunks xal-StrList) (kept i64) (amax i64)
+;; Compact one section `(oi, sec)` keeping visited atoms in original order with power-of-two alignment into one `!strbuf`
+;; via `strbuf-push-slice!` (zero per-atom substring copies except deduplicated `.cdata` constants).
+;; Returns `#(new-bytes atom-new-off-vec kept-cnt total-cnt max-kept-align)`.
+(def- xal-compact-sec-loop ((raw str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (is-a64 bool) (vis u8-vec)
+                            (i i64) (cur i64) (noffs !i64-vec) (sb !strbuf) (kept i64) (amax i64)
                             (dr bool) (dr-seen (map str i64))) -> vec
   (cond
-    ((fx>= i (xal-sp-count sp)) (vec (if (null chunks) "" (bytes-concat (reverse chunks))) noffs kept (xal-sp-count sp) amax))
-    ((not (has vis (xal-bfs-key bs oi sec i)))
-     (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) cur (i64-vec-set noffs i -1) chunks kept amax dr dr-seen))
+    ((fx>= i (xal-sp-count sp)) (vec (strbuf-to-str sb) noffs kept (xal-sp-count sp) amax))
+    ((not (xal-bfs-vis-p vis (xal-bfs-key bs oi sec i)))
+     (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) cur (i64-vec-set noffs i -1) sb kept amax dr dr-seen))
     (t (let* ((so (i64-vec-ref (at sp 0) i)) (sl (i64-vec-ref (at sp 1) i))
             (aln (let ((a (i64-vec-ref (at sp 2) i))) (if (fx> a 0) a 1)))
             (can-dedup (and dr (fx= (i64-vec-ref (at sp 4) i) 0) (fx= (i64-vec-ref (at sp 5) i) 64)))
-            (blob (sub raw so (fx+ so sl))) (prev (if can-dedup (get dr-seen blob) nil)))
+            (blob (if can-dedup (sub raw so (fx+ so sl)) ""))
+            (prev (if can-dedup (get dr-seen blob) nil)))
        (if (and (not (null prev)) (fx= (fxand prev (fx- aln 1)) 0))
-         (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) cur (i64-vec-set noffs i prev) chunks kept (if (fx> aln amax) aln amax) dr dr-seen)
-         (let* ((pad (xal-align-pad cur aln)) (nbase (fx+ cur pad)) (c1 (cond ((fx<= pad 0) chunks)
-                          ((fx= sec 0) (cons (if is-a64 (xal-a64-nops pad) (xal-nops pad)) chunks))
-                          (t (cons (xal-zeros pad) chunks)))))
-           (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) (fx+ nbase sl) (i64-vec-set noffs i nbase) (cons blob c1)
+         (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) cur (i64-vec-set noffs i prev) sb kept (if (fx> aln amax) aln amax) dr dr-seen)
+         (let* ((pad (xal-align-pad cur aln)) (nbase (fx+ cur pad))
+                ((sb1 !strbuf) (cond ((fx<= pad 0) sb)
+                                 ((fx= sec 0) (strbuf-push-str! sb (if is-a64 (xal-a64-nops pad) (xal-nops pad))))
+                                 (t (strbuf-push-str! sb (xal-zeros pad)))))
+                ((sb2 !strbuf) (if can-dedup (strbuf-push-str! sb1 blob) (strbuf-push-slice! sb1 raw so (fx+ so sl)))))
+           (xal-compact-sec-loop raw bs oi sec sp is-a64 vis (fx+ i 1) (fx+ nbase sl) (i64-vec-set noffs i nbase) sb2
              (fx+ kept 1) (if (fx> aln amax) aln amax) dr (if can-dedup (put dr-seen blob nbase) dr-seen))))))))
+(def- xal-compact-sec-u8 ((raw str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (is-a64 bool) (vis u8-vec) (dr bool)) -> vec
+  (let ((cnt (xal-sp-count sp)))
+    (xal-compact-sec-loop raw bs oi sec sp is-a64 vis 0 0 (i64-vec-make cnt -1)
+      (strbuf-new (if (fx> (len raw) 256) (fxshr (len raw) 1) 64)) 0 1 dr (map))))
+(def- xal-vis-map-to-u8 ((ks (list i64)) (out !u8-vec)) -> u8-vec
+  (if (null ks) out
+    (let ((k (car ks)))
+      (xal-vis-map-to-u8 (cdr ks) (if (and (fx>= k 0) (fx< (fx+ 16 k) (u8-vec-len out))) (u8-vec-set out (fx+ 16 k) 1) out)))))
 (def- xal-compact-sec ((raw str) (bs i64-vec) (oi i64) (sec i64) (sp vec) (is-a64 bool) (vis (map i64 bool)) (dr bool)) -> vec
-  (xal-compact-sec-loop raw bs oi sec sp is-a64 vis 0 0 (i64-vec-make (xal-sp-count sp) -1) nil 0 1 dr (map)))
+  (let ((tot (i64-vec-ref bs (fx- (i64-vec-len bs) 1))))
+    (xal-compact-sec-u8 raw bs oi sec sp is-a64 (xal-vis-map-to-u8 (map-keys vis) (u8-vec-make (fx+ 16 tot) 0)) dr)))
 
 ;; Map an old byte offset `old-off` in `(sp, noffs)` to its compacted offset, or `-1` if dropped; end-marker symbols
 ;; (`end-m = t`) bind to their predecessor atom, so a boundary sentinel maps to exactly `new_off + span_len`.
@@ -663,14 +961,21 @@
   (let ((ai (xal-xaoa-atom-of sp old-off end-m))) (if (or (fx< ai 0) (fx< (i64-vec-ref noffs ai) 0)) -1
       (fx+ (i64-vec-ref noffs ai) (fx- old-off (i64-vec-ref (at sp 0) ai))))))
 
-;; Rebase a packed `[u32 off, u32 slen, sym]*` definition table to compacted offsets, dropping dead atoms' defs.
-(def- xal-rebase-defs-bin ((bin str) (pos i64) (n i64) (sp vec) (noffs i64-vec) (acc xal-StrList)) -> str
-  (if (fx>= pos n) (if (null acc) "" (bytes-concat (reverse acc)))
+;; Rebase a packed `[u32 off, u32 slen, sym]*` definition table directly into one `!strbuf`, dropping dead atoms' defs.
+(def- xal-rebase-defs-loop ((bin str) (pos i64) (n i64) (sp vec) (noffs i64-vec) (hint i64) (sb !strbuf)) -> str
+  (if (fx>= pos n) (strbuf-to-str sb)
     (let* ((off (bytes-u32-at bin pos)) (slen (bytes-u32-at bin (fx+ pos 4)))
-           (s0 (fx+ pos 8)) (sym (sub bin s0 (fx+ s0 slen))) (nxt (fx+ s0 slen))
-           (noff (xal-rebase-off sp noffs off (xal-xaoa-end-sentinel-p sym))))
-      (xal-rebase-defs-bin bin nxt n sp noffs
-        (if (fx>= noff 0) (cons sym (cons (bytes-u32 slen) (cons (bytes-u32 noff) acc))) acc)))))
+           (s0 (fx+ pos 8)) (nxt (fx+ s0 slen))
+           (end-m (and (fx>= slen 13) (fx= (at bin (fx- nxt 1)) 100) (xal-xaoa-end-sentinel-p (sub bin s0 nxt))))
+           (ai (xal-xaoa-atom-of-hint sp off end-m hint))
+           (nb (if (fx>= ai 0) (i64-vec-ref noffs ai) -1))
+           (noff (if (fx>= nb 0) (fx+ nb (fx- off (i64-vec-ref (at sp 0) ai))) -1))
+           ((sb1 !strbuf) (if (fx>= noff 0)
+                            (strbuf-push-slice! (strbuf-push-u32! (strbuf-push-u32! sb noff) slen) bin s0 nxt) sb)))
+      (xal-rebase-defs-loop bin nxt n sp noffs (if (fx>= ai 0) ai hint) sb1))))
+(def- xal-rebase-defs-bin ((bin str) (sp vec) (noffs i64-vec)) -> str
+  (let ((n (len bin)))
+    (if (fx= n 0) "" (xal-rebase-defs-loop bin 0 n sp noffs 0 (strbuf-new (if (fx> n 128) (fxshr n 1) n))))))
 
 ;; Rebase a packed local/external `.cdata` offset field (`u32 off` or `0xFFFFFFFF + str`); returns `(values bytes-or-nil next-pos)`.
 (def- xal-rebase-cdata-field ((bin str) (pos i64) (sp1 vec) (noffs1 i64-vec)) (let ((off (bytes-u32-at bin pos)))
@@ -700,63 +1005,98 @@
     (t (let ((so (i64-vec-ref (at sp0 0) i)) (sl (i64-vec-ref (at sp0 1) i)) (nb (i64-vec-ref noffs0 i)))
          (xal-rebase-ute old-ute sp0 noffs0 (fx+ i 1) (if (and (fx< so old-ute) (fx>= nb 0)) (fx+ nb sl) best))))))
 
-;; Rebase all kept `XREL2` records for one compacted span through Phase-1 local targets `lt`, re-interning symbolic
-;; `tid`s (and applying `rt-am` for `_runtime`). `rs-st` is `(vec old-sv sym-tid-map new-syms-rev next-tid is-rt rt-am)`.
-(def- xal-rebase-xrel2-span ((xr str) (lt i64-vec) (j i64) (end i64) (psec i64) (old-so i64) (new-so i64)
-                             (mt vec) (noffs-v vec) (rs-st vec) (acc xal-StrList))
-  (if (fx>= j end) (values rs-st acc) (let* ((p (fxshl j 4)) (tid (bytes-u32-at xr (fx+ p 8)))
-           (hdr (bytes-concat (list (bytes-u32 (fxor psec (fxshl (at xr (fx+ p 1)) 8))) (bytes-u32 (fx+ new-so (fx- (bytes-u32-at xr (fx+ p 4)) old-so)))))))
+;; Pass 1 of XREL2 rebasing: walk all 4 sections' kept spans in ONE tail-recursive loop, assigning dense new `tid`s into
+;; `!i64-vec` `tmap` (preserving exact first-seen order, applying `rt-am` for `_runtime`) and counting total kept records.
+(def- xal-rebase-xrel2-sym-walk ((xr str) (mt vec) (noffs-v vec) (sec i64) (i i64) (j i64) (end i64)
+                                 (sv vec) (is-rt bool) (rt-am (map str str))
+                                 (smap (map str i64)) (srev xal-StrList) (ntid i64) (nrec i64) (tmap !i64-vec))
+  (cond
+    ((fx< j end)
+     (let ((tid (bytes-u32-at xr (fx+ (fxshl j 4) 8))))
+       (if (or (fx>= tid 2147483648) (fx>= (i64-vec-ref tmap tid) 0))
+         (xal-rebase-xrel2-sym-walk xr mt noffs-v sec i (fx+ j 1) end sv is-rt rt-am smap srev ntid nrec tmap)
+         (let* ((s0 (at sv tid)) (sym (if is-rt (or (get rt-am s0) s0) s0)) (hit (get smap sym)))
+           (if hit
+             (xal-rebase-xrel2-sym-walk xr mt noffs-v sec i (fx+ j 1) end sv is-rt rt-am smap srev ntid nrec (i64-vec-set tmap tid hit))
+             (xal-rebase-xrel2-sym-walk xr mt noffs-v sec i (fx+ j 1) end sv is-rt rt-am (put smap sym ntid) (cons sym srev) (fx+ ntid 1) nrec
+               (i64-vec-set tmap tid ntid)))))))
+    ((fx>= sec 4) (values srev nrec tmap))
+    (t
+     (let ((sp (at mt sec))
+           (noffs (at noffs-v sec)))
+       (cond
+         ((fx>= i (xal-sp-count sp))
+          (xal-rebase-xrel2-sym-walk xr mt noffs-v (fx+ sec 1) 0 0 0 sv is-rt rt-am smap srev ntid nrec tmap))
+         ((fx< (i64-vec-ref noffs i) 0)
+          (xal-rebase-xrel2-sym-walk xr mt noffs-v sec (fx+ i 1) 0 0 sv is-rt rt-am smap srev ntid nrec tmap))
+         (t
+          (let ((xr0 (i64-vec-ref (at sp 3) i)) (xrc (i64-vec-ref (at sp 4) i)))
+            (xal-rebase-xrel2-sym-walk xr mt noffs-v sec (fx+ i 1) xr0 (fx+ xr0 xrc) sv is-rt rt-am smap srev ntid (fx+ nrec xrc) tmap))))))))
+
+;; Pass 2 of XREL2 rebasing: emit every kept 16-byte record directly into one pre-sized `!strbuf` via 4 `strbuf-push-u32!`
+;; writes (zero intermediate allocations, O(1) `tmap[tid]` lookup).
+(def- xal-rebase-xrel2-emit-span ((xr str) (lt i64-vec) (j i64) (end i64) (psec i64) (old-so i64) (new-so i64)
+                                  (mt vec) (noffs-v vec) (tmap i64-vec) (sb !strbuf)) -> !strbuf
+  (if (fx>= j end) sb
+    (let* ((p (fxshl j 4)) (tid (bytes-u32-at xr (fx+ p 8)))
+           (w0 (fxor psec (fxshl (at xr (fx+ p 1)) 8)))
+           (w1 (fx+ new-so (fx- (bytes-u32-at xr (fx+ p 4)) old-so)))
+           (w3 (bytes-u32-at xr (fx+ p 12))))
       (if (fx>= tid 2147483648)
         (let* ((tsec (fxand (fxshr tid 29) 3)) (tai (i64-vec-ref lt j)) (nb (i64-vec-ref (at noffs-v tsec) tai))
                (nroff (fx+ nb (fx- (fxand tid 536870911) (i64-vec-ref (at (at mt tsec) 0) tai)))))
           (if (fx< nb 0) (error "XAOA compaction dropped a live local XREL2 target atom")
-            (xal-rebase-xrel2-span xr lt (fx+ j 1) end psec old-so new-so mt noffs-v rs-st
-              (cons (bytes-concat (list hdr (bytes-u32 (fxor 2147483648 (fxor (fxshl tsec 29) nroff))) (sub xr (fx+ p 12) (fx+ p 16)))) acc))))
-        (let* ((sym0 (xal-v256-ref (at rs-st 0) tid)) (sym (if (at rs-st 4) (or (get (at rs-st 5) sym0) sym0) sym0))
-               (hit (get (at rs-st 1) sym)) (ntid (if hit hit (at rs-st 3)))
-               (rs2 (if hit rs-st (vec (at rs-st 0) (put (at rs-st 1) sym ntid) (cons sym (at rs-st 2)) (fx+ ntid 1) (at rs-st 4) (at rs-st 5)))))
-          (xal-rebase-xrel2-span xr lt (fx+ j 1) end psec old-so new-so mt noffs-v rs2
-            (cons (bytes-concat (list hdr (bytes-u32 ntid) (sub xr (fx+ p 12) (fx+ p 16)))) acc)))))))
-
-(def- xal-rebase-xrel2-sec ((xr str) (lt i64-vec) (psec i64) (sp vec) (noffs i64-vec) (mt vec) (noffs-v vec)
-                            (i i64) (rs-st vec) (acc xal-StrList))
-  (if (fx>= i (xal-sp-count sp)) (values rs-st acc) (let ((nb (i64-vec-ref noffs i))) (if (fx< nb 0)
-        (xal-rebase-xrel2-sec xr lt psec sp noffs mt noffs-v (fx+ i 1) rs-st acc)
+            (xal-rebase-xrel2-emit-span xr lt (fx+ j 1) end psec old-so new-so mt noffs-v tmap
+              (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb w0) w1)
+                                  (fxor 2147483648 (fxor (fxshl tsec 29) nroff))) w3))))
+        (xal-rebase-xrel2-emit-span xr lt (fx+ j 1) end psec old-so new-so mt noffs-v tmap
+          (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb w0) w1)
+                              (i64-vec-ref tmap tid)) w3))))))
+(def- xal-rebase-xrel2-emit-sec ((xr str) (lt i64-vec) (psec i64) (sp vec) (noffs i64-vec) (mt vec) (noffs-v vec)
+                                 (tmap i64-vec) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (xal-sp-count sp)) sb
+    (let ((nb (i64-vec-ref noffs i)))
+      (if (fx< nb 0)
+        (xal-rebase-xrel2-emit-sec xr lt psec sp noffs mt noffs-v tmap (fx+ i 1) sb)
         (let ((xr0 (i64-vec-ref (at sp 3) i)))
-          (bind (rs2 acc2) (xal-rebase-xrel2-span xr lt xr0 (fx+ xr0 (i64-vec-ref (at sp 4) i)) psec (i64-vec-ref (at sp 0) i) nb mt noffs-v rs-st acc)
-            (xal-rebase-xrel2-sec xr lt psec sp noffs mt noffs-v (fx+ i 1) rs2 acc2)))))))
+          (xal-rebase-xrel2-emit-sec xr lt psec sp noffs mt noffs-v tmap (fx+ i 1)
+            (xal-rebase-xrel2-emit-span xr lt xr0 (fx+ xr0 (i64-vec-ref (at sp 4) i)) psec
+              (i64-vec-ref (at sp 0) i) nb mt noffs-v tmap sb)))))))
 
-;; Compact one XAOA object using the Phase-2 BFS `vis` set and link-time `_runtime` alias map `rt-am`; slot 34 of the
-;; compacted object carries the maximum kept `.cdata` atom alignment so Phase 3 aligns that section base to it, and
+;; Compact one XAOA object using the Phase-2 BFS `vis` `u8-vec` and link-time `_runtime` alias map `rt-am`; slot 34 of
+;; the compacted object carries the maximum kept `.cdata` atom alignment so Phase 3 aligns that section base to it, and
 ;; slot 35 keeps the header runtime-variant facts.
-(def- xal-compact-one-obj ((oi i64) (obj vec) (mt vec) (lt i64-vec) (bs i64-vec) (vis (map i64 bool)) (rt-am (map str str))) -> vec
+(def- xal-compact-one-obj ((oi i64) (obj vec) (mt vec) (lt i64-vec) (bs i64-vec) (vis u8-vec) (rt-am (map str str))) -> vec
   (let* ((is-a64 (vec-get-or obj 22 nil)) (sp0 (at mt 0)) (sp1 (at mt 1)) (sp2 (at mt 2)) (sp3 (at mt 3))
-         (c0 (xal-compact-sec (at obj 3) bs oi 0 sp0 is-a64 vis nil))
-         (c1 (xal-compact-sec (at obj 6) bs oi 1 sp1 is-a64 vis t))
-         (c2 (xal-compact-sec (at obj 4) bs oi 2 sp2 is-a64 vis nil))
-         (c3 (xal-compact-sec (at obj 5) bs oi 3 sp3 is-a64 vis nil))
-         (noffs-v (vec (at c0 1) (at c1 1) (at c2 1) (at c3 1))) (rs0 (vec (at mt 4) (map) nil 0 (at obj 2) rt-am)))
-    (bind (rs1 xr-a0) (xal-rebase-xrel2-sec (at obj 33) lt 0 sp0 (at c0 1) mt noffs-v 0 rs0 nil)
-      (bind (rs2 xr-a1) (xal-rebase-xrel2-sec (at obj 33) lt 1 sp1 (at c1 1) mt noffs-v 0 rs1 xr-a0)
-        (bind (rs3 xr-a2) (xal-rebase-xrel2-sec (at obj 33) lt 2 sp2 (at c2 1) mt noffs-v 0 rs2 xr-a1)
-          (bind (rs4 xr-a3) (xal-rebase-xrel2-sec (at obj 33) lt 3 sp3 (at c3 1) mt noffs-v 0 rs3 xr-a2)
-            (let ((srev (at rs4 2)) (isym (at obj 1)))
-              (vec (vec (at obj 0) isym (at obj 2) (at c0 0) (at c2 0) (at c3 0) (at c1 0)
-                        (xal-rebase-defs-bin (at obj 7) 0 (len (at obj 7)) sp0 (at c0 1) nil)
-                        (xal-rebase-defs-bin (at obj 8) 0 (len (at obj 8)) sp2 (at c2 1) nil)
-                        (xal-rebase-defs-bin (at obj 9) 0 (len (at obj 9)) sp3 (at c3 1) nil)
-                        (xal-rebase-defs-bin (at obj 10) 0 (len (at obj 10)) sp1 (at c1 1) nil) "" ""
-                        (if (null srev) "" (xal-pack-syms-loop (reverse srev) nil))
-                        (xal-rebase-exports-bin (at obj 14) 0 (len (at obj 14)) sp1 (at c1 1) nil)
-                        (xal-rebase-defs-bin (at obj 15) 0 (len (at obj 15)) sp1 (at c1 1) nil)
-                        (at obj 16) (at obj 17) (at obj 18) (at obj 19) (at obj 20) (at obj 21) (at obj 22)
-                        (xal-rebase-btbl-bin (at obj 23) 0 (len (at obj 23)) sp1 (at c1 1) nil)
-                        (xal-rebase-ute (at obj 24) sp0 (at c0 1) 0 0)
-                        (at obj 25) (at obj 26) (at obj 27) (at obj 28) (at obj 29) (at obj 30) (at obj 31) (at obj 32)
-                        (if (null xr-a3) "" (bytes-concat (reverse xr-a3))) (at c1 4) (vec-get-or obj 35 0))
-                   (at c0 2) (at c0 3) (fx+ (at c1 2) (fx+ (at c2 2) (at c3 2))) (fx+ (at c1 3) (fx+ (at c2 3) (at c3 3)))))))))))
+         (c0 (xal-compact-sec-u8 (at obj 3) bs oi 0 sp0 is-a64 vis nil))
+         (c1 (xal-compact-sec-u8 (at obj 6) bs oi 1 sp1 is-a64 vis t))
+         (c2 (xal-compact-sec-u8 (at obj 4) bs oi 2 sp2 is-a64 vis nil))
+         (c3 (xal-compact-sec-u8 (at obj 5) bs oi 3 sp3 is-a64 vis nil))
+         (noffs-v (vec (at c0 1) (at c1 1) (at c2 1) (at c3 1)))
+         (xr (at obj 33)) (sv (at mt 4)) (is-rt (at obj 2)))
+    (bind (srev nrec tmap) (xal-rebase-xrel2-sym-walk xr mt noffs-v 0 0 0 0 sv is-rt rt-am (map) nil 0 0 (i64-vec-make (len sv) -1))
+      (let* (((sb0 !strbuf) (strbuf-new (if (fx> nrec 0) (fxshl nrec 4) 16)))
+             ((sb1 !strbuf) (xal-rebase-xrel2-emit-sec xr lt 0 sp0 (at c0 1) mt noffs-v tmap 0 sb0))
+             ((sb2 !strbuf) (xal-rebase-xrel2-emit-sec xr lt 1 sp1 (at c1 1) mt noffs-v tmap 0 sb1))
+             ((sb3 !strbuf) (xal-rebase-xrel2-emit-sec xr lt 2 sp2 (at c2 1) mt noffs-v tmap 0 sb2))
+             ((sb4 !strbuf) (xal-rebase-xrel2-emit-sec xr lt 3 sp3 (at c3 1) mt noffs-v tmap 0 sb3))
+             (isym (at obj 1)))
+        (vec (vec (at obj 0) isym is-rt (at c0 0) (at c2 0) (at c3 0) (at c1 0)
+                  (xal-rebase-defs-bin (at obj 7) sp0 (at c0 1))
+                  (xal-rebase-defs-bin (at obj 8) sp2 (at c2 1))
+                  (xal-rebase-defs-bin (at obj 9) sp3 (at c3 1))
+                  (xal-rebase-defs-bin (at obj 10) sp1 (at c1 1)) "" ""
+                  (if (null srev) "" (xal-pack-syms-loop (reverse srev) nil))
+                  (xal-rebase-exports-bin (at obj 14) 0 (len (at obj 14)) sp1 (at c1 1) nil)
+                  (xal-rebase-defs-bin (at obj 15) sp1 (at c1 1))
+                  (at obj 16) (at obj 17) (at obj 18) (at obj 19) (at obj 20) (at obj 21) (at obj 22)
+                  (xal-rebase-btbl-bin (at obj 23) 0 (len (at obj 23)) sp1 (at c1 1) nil)
+                  (xal-rebase-ute (at obj 24) sp0 (at c0 1) 0 0)
+                  (at obj 25) (at obj 26) (at obj 27) (at obj 28) (at obj 29) (at obj 30) (at obj 31) (at obj 32)
+                  (if (fx= nrec 0) "" (strbuf-to-str sb4)) (at c1 4) (vec-get-or obj 35 0))
+             (at c0 2) (at c0 3) (fx+ (at c1 2) (fx+ (at c2 2) (at c3 2))) (fx+ (at c1 3) (fx+ (at c2 3) (at c3 3))))))))
 
-(def- xal-compact-all-loop ((iobjs (list xal-IdxObjPair)) (metas vec) lts (bs i64-vec) (vis (map i64 bool)) (rt-am (map str str))
+(def- xal-compact-all-loop ((iobjs (list xal-IdxObjPair)) (metas vec) lts (bs i64-vec) (vis u8-vec) (rt-am (map str str))
                             acc (kf i64) (tf i64) (kd i64) (td i64)) -> vec
   (if (null iobjs) (vec (reverse acc) kf tf kd td)
     (let* ((oi (car (car iobjs))) (r (xal-compact-one-obj oi (cdr (car iobjs)) (at metas oi) (get lts oi) bs vis rt-am)))
@@ -771,15 +1111,25 @@
 ;; (an error string in slot 1) when the FINAL live set holds a family bit the alias selection did not see, or a JIT entry
 ;; without a JIT runtime: an applied alias is therefore always justified by the program that is actually linked.
 (def xal-xaoa-phase2-shake ((iobjs (list xal-IdxObjPair)) (plan vec)) -> vec
-  (let* ((metas (at plan 0)) (so (at plan 1)) (lts (at plan 5)) (bs (xal-bfs-bases metas 0 (len metas) 0 nil))
-         (ctx (vec iobjs (apply vec (xal-strip-idx iobjs nil)) metas so bs lts)) (jown (get so "rt_jit_symtab"))
-         (is-jit (and jown (fx> (at jown 5) 16))) (br1 (xal-bfs-run ctx is-jit (map)))
-         (fam1 (if is-jit 0 (xal-live-fam-objs iobjs metas bs so (at br1 0) 0))) (rt-am (if is-jit (map) (xal-live-rt-alias-map fam1 so)))
-         (vis-fin (if (fx= (len rt-am) 0) (at br1 0) (at (xal-bfs-run ctx is-jit rt-am) 0)))
-         (fam2 (if (fx= (len rt-am) 0) fam1 (xal-live-fam-objs iobjs metas bs so vis-fin 0))))
-    (cond ((not (fx= (fxand fam2 268435456) 0)) (vec nil (cat (xal-shake-sel-err-tag) "a live unit references a JIT entry but the runtime is not JIT-capable")))
-          ((not (fx= (fxand fam2 (fxxor fam2 fam1)) 0)) (vec nil (cat (xal-shake-sel-err-tag) "link-time runtime aliases are not closed under the final live set")))
-          (t (xal-compact-all-loop iobjs metas lts bs vis-fin rt-am nil 0 0 0 0)))))
+  (let* ((metas (at plan 0)) (so (at plan 1)) (lts (at plan 5)) (own-vs (at plan 6))
+         (n-objs (len metas)) (bs (xal-bfs-bases metas 0 n-objs 0 nil))
+         (obj-v (apply vec (xal-strip-idx iobjs nil))) (jown (get so "rt_jit_symtab"))
+         (is-jit (and jown (fx> (at jown 5) 16)))
+         (trigs1 (xal-bfs-build-trigs iobjs metas nil (vec-make n-objs nil)))
+         (vis1 (xal-bfs-run iobjs obj-v metas so bs lts own-vs trigs1 is-jit)))
+    (bind (fam1 fcs) (if is-jit (values 0 (vec-make n-objs nil)) (xal-live-fam-objs-p1 iobjs metas bs so vis1 0 (vec-make n-objs nil)))
+      (let* ((rt-am (if is-jit (map) (xal-live-rt-alias-map fam1 so)))
+             (no-am (fx= (len rt-am) 0))
+             (vis-fin (if no-am vis1
+                        (let ((own-vs2 (xal-bfs-alias-owns iobjs metas so rt-am (xal-copy-vec own-vs 0 n-objs (vec-make n-objs nil))))
+                              (trigs2 (xal-bfs-build-trigs iobjs metas rt-am (vec-make n-objs nil))))
+                          (xal-bfs-run iobjs obj-v metas so bs lts own-vs2 trigs2 is-jit))))
+             (fam2 (if no-am fam1 (xal-live-fam-objs-p2 iobjs metas bs so vis-fin fcs 0))))
+        (cond ((not (fx= (fxand fam2 268435456) 0)) (vec nil (cat (xal-shake-sel-err-tag) "a live unit references a JIT entry but the runtime is not JIT-capable")))
+              ((not (fx= (fxand fam2 (fxxor fam2 fam1)) 0)) (vec nil (cat (xal-shake-sel-err-tag) "link-time runtime aliases are not closed under the final live set")))
+              (t (xal-compact-all-loop iobjs metas lts bs vis-fin rt-am nil 0 0 0 0)))))))
+(def- xal-copy-vec ((src vec) (i i64) (n i64) (dst !vec)) -> !vec
+  (if (fx>= i n) dst (xal-copy-vec src (fx+ i 1) n (vec-set dst i (at src i)))))
 
 ;; ============================================================================
 ;; 5. Phase 3: VA Layout, AArch64 Veneers, XREL2 Patching & ELF64 Emission

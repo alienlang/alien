@@ -1,13 +1,10 @@
 ;;; tools/xao_linker/xa_xao_build_b.aln -- Contiguous companion shard split from tools/xao_linker/xa_xao_build.aln.
-
 ;; Parse an ASCII unsigned octal mode string (e.g. "700", "2700", "1777") into an integer, or -1 on invalid input.
 (def- xal-parse-octal-loop ((s str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((c (at s i)))
       (if (and (fx>= c 48) (fx<= c 55)) (xal-parse-octal-loop s (fx+ i 1) n (fx+ (fxshl acc 3) (fx- c 48))) -1))))
-
 ;; Parse a non-empty octal permission string to an integer, returning -1 if malformed.
 (def- xal-parse-octal ((s str)) -> i64
   (if (or (fx= (len s) 0) (fx> (len s) 6)) -1 (xal-parse-octal-loop s 0 (len s) 0)))
-
 ;; Read the current process's effective UID decimal string from `/proc/self/status`, or nil on non-Linux hosts.
 (def- xal-read-proc-euid () -> any (!fs-ro !try) (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
     (if (not (and (eq (at r 0) 'ok) (stringp (at r 1)))) nil (let* ((txt (at r 1)) (n (len txt))
@@ -16,25 +13,20 @@
             (if (or (fx< t1 0) (fx>= (fx+ t1 1) n)) nil (let* ((p1 (fx+ t1 1)) (t2 (bytes-find-byte txt p1 9))
                      (euid (if (fx> t2 p1) (sub txt p1 t2) "")))
                 (if (and (fx> (len euid) 0) (xal-all-digits-slice euid 0 (len euid))) euid nil)))))))))
-
 ;; Collect all ancestor directories of canonical absolute path `p` up to and including `"/"`.
 (def- xal-ancestors-list ((p str) (acc xal-StrList)) -> xal-StrList (if (equal p "/") (reverse (cons "/" acc))
     (let* ((sl (xal-rfind-byte p 47 (fx- (len p) 1))) (par (if (fx<= sl 0) "/" (sub p 0 sl))))
       (xal-ancestors-list par (cons p acc)))))
-
 ;; Join directory `dir` with each child entry name in `names`, returning reversed full paths.
 (def- xal-join-dir-entries ((dir str) (names xal-StrList) (acc xal-StrList)) -> xal-StrList (if (null names)
     (reverse acc) (xal-join-dir-entries dir (cdr names) (cons (xal-path-join dir (car names)) acc))))
-
 ;; Split non-empty `\n`-terminated lines from `/usr/bin/stat` stdout into a list of strings.
 (def- xal-split-stat-lines ((s str) (i i64) (n i64) (acc xal-StrList)) -> xal-StrList (if (fx>= i n) (reverse acc)
     (let* ((nl (bytes-find-byte s i 10)) (end (if (fx< nl 0) n nl)))
       (xal-split-stat-lines s (if (fx< nl 0) n (fx+ nl 1)) n (cons (sub s i end) acc)))))
-
 ;; Take up to `k` elements from `xs`, returning `(cons taken-rev rest)`.
 (def- xal-take-batch ((xs xal-StrList) (k i64) (acc xal-StrList)) -> (pair xal-StrList xal-StrList)
   (if (or (null xs) (fx<= k 0)) (cons (reverse acc) xs) (xal-take-batch (cdr xs) (fx- k 1) (cons (car xs) acc))))
-
 ;; Run `/usr/bin/stat -c '%u|%a|%h|%d:%i:%s:%y:%z:%f|%F' -- ...` directly (no shell) in 1000-path chunks.
 (def- xal-stat-linux-batched ((paths xal-StrList) (acc-rev xal-StrList)) -> any (!fs-ro !exec !try) (if (null paths)
     (reverse acc-rev)
@@ -43,7 +35,6 @@
       (if (not (fx= (car ex) 0)) nil (let* ((out (cadr ex)) (lines (xal-split-stat-lines out 0 (len out) nil)))
           (if (not (fx= (xal-list-len lines) (xal-list-len batch))) nil
             (xal-stat-linux-batched (cdr sp) (xal-rev-append lines acc-rev))))))))
-
 ;; Parse one `%u|%a|%h|%d:%i:%s:%y:%z:%f|%F` stat line into `#(uid mode-str mode-oct nlink sfp ftype)` or nil.
 (def- xal-parse-pf-stat ((ln str)) -> any (let* ((n (len ln)) (p1 (bytes-find-byte ln 0 124))
          (p2 (if (fx> p1 0) (bytes-find-byte ln (fx+ p1 1) 124) -1))
@@ -52,11 +43,9 @@
     (if (or (fx< p4 0) (fx>= (fx+ p4 1) n)) nil (let* ((ms (sub ln (fx+ p1 1) p2)) (mo (xal-parse-octal ms)))
         (if (fx< mo 0) nil
           (vec (sub ln 0 p1) ms mo (sub ln (fx+ p2 1) p3) (sub ln (fx+ p3 1) p4) (sub ln (fx+ p4 1) n)))))))
-
 ;; True when GNU stat `%F` or BSD stat `%HT` describes a regular file (empty or non-empty).
 (def- xal-pf-reg-ftype-p ((ft str)) -> bool
   (or (equal ft "regular file") (equal ft "regular empty file") (equal ft "Regular File")))
-
 ;; Validate `cnt` ancestor stat lines for ownership (`me` or root) and safe permissions; returns `'ok`, `bad-sym`, or `'fallback` (for UPG pgsafe).
 (def- xal-pf-check-ancs ((lines xal-StrList) (cnt i64) (me str) (bad-sym sym)) -> (pair sym xal-StrList) (cond
     ((fx<= cnt 0) (cons 'ok lines)) ((null lines) (cons 'fallback nil))
@@ -66,7 +55,6 @@
          ((or (fx= (fxand (at rec 2) 18) 0) (not (fx= (fxand (at rec 2) 512) 0)))
           (xal-pf-check-ancs (cdr lines) (fx- cnt 1) me bad-sym))
          (t (cons 'fallback nil)))))))
-
 ;; Validate all remaining cache-entry stat lines (regular file, owned by `me`, non-group/world-writable, nlink == 1); a
 ;; symlinked or foreign ENTRY is `'bad-entry`, reported as such rather than blaming the (valid) store directory.
 (def- xal-pf-check-entries ((lines xal-StrList) (me str)) -> sym (if (null lines) 'ok
@@ -74,7 +62,6 @@
               (fx= (fxand (at rec 2) 18) 0) (equal (at rec 3) "1") (xal-pf-reg-ftype-p (at rec 5)))
          (xal-pf-check-entries (cdr lines) me))
         (t 'bad-entry)))))
-
 ;; Validate parsed stat lines for the zero-shell Linux preflight and return `(values status cdir kf sec sinfo comp-sfp)`.
 (def- xal-preflight-linux-verify ((cdir-r str) (kf-r str) (od-r str) (me str) (has-c bool) (nc i64) (nk i64) (no i64) (lines xal-StrList) (rk bool)) (!fs-ro !exec !try)
   (let* ((r-cd (xal-parse-pf-stat (nth 0 lines))) (r-kd (xal-parse-pf-stat (nth 1 lines)))
@@ -105,34 +92,27 @@
                   (if (and (fx= (car mk) 0) (fx> (len (cadr mk)) 1))
                     (values 'ok cdir-r kf-r sec (vec 'stage (xal-trim-trail-lf (cadr mk) (len (cadr mk)))) comp-sfp)
                     (values 'bad-out nil nil nil nil nil))))))))))))
-
 ;; Popcount one lowercase/uppercase ASCII hex nibble for `/proc/self/status` `Cpus_allowed:` masks, or -1 if invalid.
 (def- xal-hex-popcnt ((c i64)) -> i64 (let ((v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
              ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
     (if (fx< v 0) -1 (fx+ (fx+ (fxand v 1) (fxand (fxshr v 1) 1))
            (fx+ (fxand (fxshr v 2) 1) (fxand (fxshr v 3) 1))))))
-
 ;; Count set bits in the `Cpus_allowed:` hex bitmask slice `txt[i..n)`, returning 0 on unexpected characters.
 (def- xal-count-cpus-mask ((txt str) (i i64) (n i64) (acc i64)) -> i64 (if (fx>= i n) acc (let ((c (at txt i))) (cond
         ((or (fx= c 10) (fx= c 13)) acc)
         ((or (fx= c 44) (fx= c 9) (fx= c 32)) (xal-count-cpus-mask txt (fx+ i 1) n acc))
         (t (let ((pc (xal-hex-popcnt c))) (if (fx< pc 0) 0 (xal-count-cpus-mask txt (fx+ i 1) n (fx+ acc pc)))))))))
-
 ;; True when ASCII byte `c` is space, tab, LF, or CR.
 (def- xal-cg-ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
-
 ;; Advance `i` past ASCII spaces and tabs in `txt[i..n)`.
 (def- xal-cg-skip-hws ((txt str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (or (fx= (at txt i) 32) (fx= (at txt i) 9))) (xal-cg-skip-hws txt (fx+ i 1) n) i))
-
 ;; Advance `i` past ASCII whitespace (space, tab, LF, CR) in `txt[i..n)`.
 (def- xal-cg-skip-ws ((txt str) (i i64) (n i64)) -> i64 (if (and (fx< i n) (xal-cg-ws-p (at txt i)))
     (xal-cg-skip-ws txt (fx+ i 1) n)
     i))
-
 ;; True when `txt[i..n)` holds only ASCII whitespace (rejecting malformed trailing tokens).
 (def- xal-cg-trailing-ws-p ((txt str) (i i64) (n i64)) -> bool (fx>= (xal-cg-skip-ws txt i n) n))
-
 ;; Overflow-safe non-negative ASCII integer token parser returning `(cons val end-idx)`.
 ;; Returns `val >= 0` for exact values <= 10^16, `-2` for valid integers > 10^16 (no 61-bit wrap or BigInt), and `-1` if malformed.
 (def xal-parse-u60-tok ((txt str) (i i64) (n i64) (acc i64) (seen bool) (ov bool)) -> (pair i64 i64) (if (fx>= i n)
@@ -141,13 +121,11 @@
            (xal-parse-u60-tok txt (fx+ i 1) n acc t t)
            (xal-parse-u60-tok txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t nil)))
         ((xal-cg-ws-p c) (cons (if seen (if ov -2 acc) -1) i)) (t (cons -1 i))))))
-
 ;; Parse one cgroup memory limit file (`memory.max` or `memory.limit_in_bytes`) as exact bytes (`>= 0`),
 ;; `-2` for valid overflow/unlimited values (> 10^16 bytes), or `-1` for `max`, empty, or malformed text.
 (def xal-parse-cg-mem-bytes ((txt str)) -> i64 (let* ((n (len txt)) (i0 (xal-cg-skip-ws txt 0 n))) (if (fx>= i0 n) -1
       (let* ((pr (xal-parse-u60-tok txt i0 n 0 nil nil)) (v (car pr)))
         (if (and (not (fx= v -1)) (xal-cg-trailing-ws-p txt (cdr pr) n)) v -1)))))
-
 ;; Parse cgroup v2 `cpu.max` (`"<quota|max> <period>"`) into effective integer CPU count `>= 1`, or `-1` if unlimited/invalid.
 ;; Clamps zero or fractional (< 1 CPU) quotas to `1` and rejects period `<= 0` without dividing by zero.
 (def xal-parse-cg2-cpu-max ((txt str)) -> i64 (let* ((n (len txt)) (i0 (xal-cg-skip-ws txt 0 n))) (cond
@@ -160,7 +138,6 @@
                   (pv (car pr)))
              (cond ((or (fx<= pv 0) (not (xal-cg-trailing-ws-p txt (cdr pr) n))) -1) ((fx= qv -2) -1)
                (t (let ((cpus (fx/ qv pv))) (if (fx< cpus 1) 1 cpus)))))))))))
-
 ;; Parse cgroup v1 `cpu.cfs_quota_us` and `cpu.cfs_period_us` texts into effective CPU count `>= 1`, or `-1` if unlimited/invalid.
 ;; Treats negative quotas (e.g. `-1`) and huge overflows as unlimited, clamps `0`/fractional quotas to `1`, and guards `period <= 0`.
 (def xal-parse-cg1-cpu-quota ((qtxt str) (ptxt str)) -> i64 (let* ((qn (len qtxt)) (qi (xal-cg-skip-ws qtxt 0 qn))
@@ -171,29 +148,24 @@
          (cond ((or (fx= qv -1) (fx= qv -2) (not (xal-cg-trailing-ws-p qtxt (cdr qr) qn))) -1)
            ((or (fx<= pv 0) (not (xal-cg-trailing-ws-p ptxt (cdr pr) pn))) -1)
            (t (let ((cpus (fx/ qv pv))) (if (fx< cpus 1) 1 cpus)))))))))
-
 ;; Trim trailing CR and `/` bytes from a cgroup relative path slice.
 (def- xal-cg-trim-end ((s str) (e i64)) -> i64
   (if (and (fx> e 0) (or (fx= (at s (fx- e 1)) 13) (fx= (at s (fx- e 1)) 47))) (xal-cg-trim-end s (fx- e 1)) e))
-
 ;; Sanitize a relative cgroup path from `/proc/self/cgroup` into `""` (root) or `"/..."`, returning nil on traversal/NUL.
 (def xal-cg-sanitize-path ((raw str)) -> (? str) (let* ((e (xal-cg-trim-end raw (len raw))) (p (sub raw 0 e))) (cond
       ((fx= e 0) "") ((not (fx= (at p 0) 47)) nil) ((fx>= (bytes-find-byte p 0 0) 0) nil)
       ((or (equal p "/..") (fx>= (string-find p "/../" 0) 0) (and (fx>= e 3) (string-eq-at p (fx- e 3) "/.."))) nil)
       (t p))))
-
 ;; True when comma-separated cgroup v1 controller list `ctrls[i..n)` contains an exact match for `want`.
 (def- xal-cg-ctrl-has-p ((ctrls str) (i i64) (n i64) (want str)) -> bool (if (fx>= i n) nil
     (let* ((cm (bytes-find-byte ctrls i 44)) (end (if (fx< cm 0) n cm))) (cond
         ((and (fx= (fx- end i) (len want)) (string-eq-at ctrls i want)) t) ((fx< cm 0) nil)
         (t (xal-cg-ctrl-has-p ctrls (fx+ cm 1) n want))))))
-
 ;; Extract the sanitized cgroup v2 (`0::`) relative path from `/proc/self/cgroup` text, or nil if absent/invalid.
 (def xal-cg-find-v2-path ((txt str)) -> (? str) (let ((pos (if (string-eq-at txt 0 "0::") 0
                (let ((p (string-find txt "\n0::" 0))) (if (fx< p 0) -1 (fx+ p 1))))))
     (if (fx< pos 0) nil (let* ((st (fx+ pos 3)) (nl (bytes-find-byte txt st 10)))
         (xal-cg-sanitize-path (sub txt st (if (fx< nl 0) (len txt) nl)))))))
-
 ;; Scan `/proc/self/cgroup` lines `i..n` for a cgroup v1 hierarchy line naming controller `ctrl`, returning its sanitized path or nil.
 (def xal-cg-find-v1-path-loop ((txt str) (i i64) (n i64) (ctrl str)) -> (? str) (if (fx>= i n) nil
     (let* ((nl (bytes-find-byte txt i 10)) (le (if (fx< nl 0) n nl)) (nxt (if (fx< nl 0) n (fx+ nl 1)))
@@ -202,32 +174,26 @@
       (if (and (fx> c2 c1) (fx< c2 le) (not (and (fx= (fx- c1 i) 1) (fx= (at txt i) 48)))
                (xal-cg-ctrl-has-p txt (fx+ c1 1) c2 ctrl))
         (xal-cg-sanitize-path (sub txt (fx+ c2 1) le)) (xal-cg-find-v1-path-loop txt nxt n ctrl)))))
-
 ;; Extract the sanitized cgroup v1 relative path for controller `ctrl` from `/proc/self/cgroup` text, or nil if absent.
 (def xal-cg-find-v1-path ((txt str) (ctrl str)) -> (? str) (xal-cg-find-v1-path-loop txt 0 (len txt) ctrl))
-
 ;; Read one cgroup memory limit file as exact bytes (`>= 0`), or `-1` for `max`, overflow (> 10^16 B), missing, or bad text.
 (def- xal-cg-read-mem-limit ((path str)) -> i64 (!fs-ro !try) (let ((r (xa-try (lambda () (read-file path)))))
     (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (let ((v (xal-parse-cg-mem-bytes (at r 1)))) (if (fx>= v 0) v -1))
       -1)))
-
 ;; Drop the last `/` component of cgroup path `cg`, reaching "" at the root.
 (def- xal-cg-parent ((cg str)) -> str (let ((sl (xal-xif-last-slash cg 0 (len cg) -1)))
     (if (fx<= sl 0) "" (sub cg 0 sl))))
-
 ;; Smallest finite cgroup memory limit (`base + cg + "/" + fname`) from `cg` up to root, or `-1`.
 (def- xal-cg-mem-walk ((base str) (cg str) (fname str) (best i64)) -> i64 (!fs-ro !try)
   (let* ((v (xal-cg-read-mem-limit (cat base cg "/" fname)))
          (nb (if (and (fx>= v 0) (or (fx< best 0) (fx< v best))) v best)))
     (if (equal cg "") nb (xal-cg-mem-walk base (xal-cg-parent cg) fname nb))))
-
 ;; Smallest finite cgroup v2 `cpu.max` CPU count (`>= 1`) from `cg` up to root, or `-1`.
 (def- xal-cg2-cpu-walk ((cg str) (best i64)) -> i64 (!fs-ro !try)
   (let* ((r (xa-try (lambda () (read-file (cat "/sys/fs/cgroup" cg "/cpu.max")))))
          (v (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (xal-parse-cg2-cpu-max (at r 1)) -1))
          (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
     (if (equal cg "") nb (xal-cg2-cpu-walk (xal-cg-parent cg) nb))))
-
 ;; Smallest finite cgroup v1 `cpu.cfs_quota_us` / `cpu.cfs_period_us` CPU count (`>= 1`) from `cg` up to root, or `-1`.
 (def- xal-cg1-cpu-walk ((base str) (cg str) (best i64)) -> i64 (!fs-ro !try)
   (let* ((rq (xa-try (lambda () (read-file (cat base cg "/cpu.cfs_quota_us")))))
@@ -238,7 +204,6 @@
               -1))
          (nb (if (and (fx>= v 1) (or (fx< best 1) (fx< v best))) v best)))
     (if (equal cg "") nb (xal-cg1-cpu-walk base (xal-cg-parent cg) nb))))
-
 ;; Effective `(cons mem-kb cpu-quota)` from cgroup v2 (`memory.max`, `cpu.max`) with cgroup v1 fallback, or `(-1 . -1)`.
 (def- xal-cg-limits () -> (pair i64 i64) (!fs-ro !try) (let ((r (xa-try (lambda () (read-file "/proc/self/cgroup")))))
     (if (not (and (eq (at r 0) 'ok) (stringp (at r 1)))) (cons -1 -1) (let* ((txt (at r 1))
@@ -251,11 +216,9 @@
                        (let ((q0 (xal-cg1-cpu-walk "/sys/fs/cgroup/cpu" cp -1)))
                          (if (fx>= q0 1) q0 (xal-cg1-cpu-walk "/sys/fs/cgroup/cpu,cpuacct" cp -1))))))))
         (cons (if (fx< m1 0) -1 (fx/ m1 1024)) c1)))))
-
 ;; Return the byte offset right after line-anchored `key` in `txt` (at offset 0 or after `\n`), or `-1`.
 (def- xal-find-line-val-pos ((txt str) (key str)) -> i64 (if (string-eq-at txt 0 key) (len key)
     (let ((p (string-find txt (cat "\n" key) 0))) (if (fx< p 0) -1 (fx+ (fx+ p 1) (len key))))))
-
 ;; Pure worker-count computation combining CPU affinity (`ncpu`), host `MemAvailable:` KiB (`avail-kb`, `-2` = >10^16, `-1` = unknown),
 ;; cgroup memory KiB (`cg-mem-kb`, `-1` = none), and cgroup CPU quota (`cg-cpu`, `-1` = none); always returns `1..12`.
 (def xal-compute-default-workers ((ncpu i64) (avail-kb i64) (cg-mem-kb i64) (cg-cpu i64)) -> i64 (let* ((eff-mem (cond
@@ -266,7 +229,6 @@
          (eff-cpu (if (and (fx>= cg-cpu 1) (fx< cg-cpu base-cpu)) cg-cpu base-cpu))
          (res (if (fx> eff-cpu cap) cap eff-cpu)))
     (if (fx< res 1) 1 res)))
-
 ;; Auto-scale default `--workers 0` from `/proc/self/status` `Cpus_allowed:`, `/proc/meminfo` `MemAvailable:`,
 ;; and cgroup v2/v1 CPU & memory limits; always clamped to `1..12` (or `1..4` under < 16 GiB).
 (def xal-default-workers () -> i64 (!fs-ro !try) (let* ((rs (xa-try (lambda () (read-file "/proc/self/status"))))
@@ -282,22 +244,18 @@
                   -1))
          (cg (xal-cg-limits)))
     (xal-compute-default-workers ncpu avail (car cg) (cdr cg))))
-
 ;; Deduplicate path list `xs` preserving first-seen order so `/usr/bin/stat` never stats shared ancestors repeatedly.
 (def- xal-dedup-paths ((xs xal-StrList) (seen xal-StrSet) (acc xal-StrList)) -> xal-StrList (if (null xs)
     (reverse acc)
     (let ((p (car xs))) (if (has seen p) (xal-dedup-paths (cdr xs) seen acc)
         (xal-dedup-paths (cdr xs) (put seen p t) (cons p acc))))))
-
 ;; Zip unique paths `ps` with their `/usr/bin/stat` output lines `ls` into a path -> line map.
 (def- xal-zip-stat-map ((ps xal-StrList) (ls xal-StrList) (acc (map str str))) -> (map str str)
   (if (or (null ps) (null ls)) acc (xal-zip-stat-map (cdr ps) (cdr ls) (put acc (car ps) (car ls)))))
-
 ;; Reconstruct stat lines in exact `all-p` order from deduplicated map `smap` (nil if any lookup fails).
 (def- xal-expand-stat-lines ((ps xal-StrList) (smap (map str str)) (acc xal-StrList)) -> any (if (null ps)
     (reverse acc)
     (let ((ln (get smap (car ps)))) (if (null ln) nil (xal-expand-stat-lines (cdr ps) smap (cons ln acc))))))
-
 ;; ALIEN_XAO_TMP_AGE_MIN as the stale-temp reap script reads it: the value when it is all
 ;; digits, else "60" (unset = nil, whose `len` is 0; empty or non-numeric).
 (def- xal-reap-age ((a any)) -> str
@@ -330,19 +288,20 @@
     (xal-names-gone-p cdir (xal-names-not-in ents (xal-nul-name-set (cadr r) 0 (map)) nil))))
 
 ;; Zero-shell Linux fast-path preflight using one direct deduplicated `/usr/bin/stat` call (plus optional direct `mktemp -d` if `odir` is shared).
-;; With `.tmp_*` entries present, one direct `fbin` find (not the stat batch) vets the entries.
+;; With `.tmp_*` entries present (when `no-reap` is nil), one direct `fbin` find (not the stat batch) vets the entries.
+;; When `no-reap` is true (`--stdlib-cache-verify-ir`), entries are vetted via `/usr/bin/stat` with zero reaping/mutation.
 ;; A cache directory that cannot be listed in full is `'bad-cache`.
 ;; Returns `(values status private-dir key-path secret stage-info comp-sfp)`.
-(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str)
-                                (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)
-                                (fbin str)) (!fs-ro !exec !try)
+(def- xal-preflight-linux-fast-ex ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str)
+                                   (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)
+                                   (no-reap bool) (fbin str)) (!fs-ro !exec !try)
   (let* ((ents (xal-cache-names cdir-r))
          (bad-pfx (or (and (not (equal cdir-r cdir-clean)) (not (null (xal-path-symlink-hit cdir-r))))
                       (not (null (xal-path-symlink-hit raw-kd)))
                       (and (not (equal kdir-r raw-kd)) (not (null (xal-path-symlink-hit kdir-r)))))))
     (cond (bad-pfx (values 'fallback nil nil nil nil nil))
       ((eq ents 'bad-cache) (values 'bad-cache nil nil nil nil nil))
-      (t (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil)
+      (t (bind (need-tmp need-old) (if no-reap (values nil nil) (xal-scan-reap-needs-loop ents nil nil))
           (if (or need-old
                   (and need-tmp
                        (not (xal-pf-entries-find-ok-p fbin cdir-r me
@@ -359,16 +318,22 @@
               (if (null lines) (values 'fallback nil nil nil nil nil)
                 (xal-preflight-linux-verify cdir-r kf-r od-r me has-c
                   (xal-list-len anc-c) (xal-list-len anc-k) (xal-list-len anc-o) lines rk)))))))))
+(def- xal-preflight-linux-fast ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str)
+                                (kf-r str) (od-r str) (comp-r any) (me str) (rk bool)
+                                (fbin str)) (!fs-ro !exec !try)
+  (xal-preflight-linux-fast-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r comp-r me rk nil fbin))
 
 ;; Combined fast-path preflight verifying cache-dir, key-file, cache entries, out-dir ancestors, and optional compiler stat fp.
 ;; Uses direct zero-shell `/usr/bin/stat` on Linux and falls back to the portable POSIX shell script on macOS/reap/UPG cases;
-;; `comp-r = 'fd` (the fd-anchored `--stdlib-cache` route) never reads the key by pathname and returns an empty secret.
+;; `comp-r = 'fd` / `'fd-ro` (the fd-anchored `--stdlib-cache` routes) never read the key by pathname; `'fd-ro` also disables reaping.
 (def- xal-preflight-build-ex (cache-dir out-elf comp-r) (!fs-ro !exec !try)
   (if (or (null cache-dir) (fx= (len cache-dir) 0) (xal-has-bad-ctrl-p cache-dir)
           (not (null (xal-path-symlink-hit cache-dir))))
     (values 'bad-cache nil nil nil nil nil)
     (let* ((env-buf (xal-read-proc-env)) (cdir-clean (xal-strip-trail-slashes cache-dir))
-           (cdir-lst (xal-lstat-or-err cdir-clean)))
+           (cdir-lst (xal-lstat-or-err cdir-clean))
+           (no-reap (eq comp-r 'fd-ro))
+           (rk (and (not (eq comp-r 'fd)) (not no-reap))))
       (cond ((null env-buf) (values 'fallback nil nil nil nil nil))
         ((or (eq cdir-lst 'err) (and cdir-lst (fx= (fxand (nth 2 cdir-lst) 61440) 40960)))
          (values 'bad-cache nil nil nil nil nil))
@@ -389,24 +354,29 @@
                     (null od-r) (null od-st) (not (nth 3 od-st)))
                 (values 'fallback nil nil nil nil nil))
                (t (let ((me (xal-read-proc-euid))) (if (stringp me) (bind (lst ldir lkp lsec lsinfo lcfp)
-                        (xal-preflight-linux-fast cdir-clean cdir-r raw-kd kdir-r kf-r od-r
-                          comp-r me (not (eq comp-r 'fd)) "/usr/bin/find")
+                        (xal-preflight-linux-fast-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r
+                          comp-r me rk no-reap "/usr/bin/find")
                       (if (not (eq lst 'fallback)) (values lst ldir lkp lsec lsinfo lcfp)
-                        (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd)))))
-                    (xal-preflight-build-sh cdir-clean cdir-r raw-kd kdir-r kf-r od-r (not (eq comp-r 'fd))))))))))))))
+                        (xal-preflight-build-sh-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk no-reap)))
+                    (xal-preflight-build-sh-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk no-reap))))))))))))
 
 ;; Single-shell portable preflight fallback (used on macOS/BSD, UPG ancestors, reaping, or concurrent stat races).
-(def- xal-preflight-build-sh ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (rk bool)) (!fs-ro !exec !try)
+(def- xal-preflight-build-sh-ex ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (rk bool) (no-reap bool)) (!fs-ro !exec !try)
   (let ((ents (xal-cache-names cdir-r)))
     (if (eq ents 'bad-cache) (values 'bad-cache nil nil nil nil nil)
-      (xal-preflight-sh-run cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk ents))))
+      (xal-preflight-sh-run-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk no-reap ents))))
+(def- xal-preflight-build-sh ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str) (od-r str) (rk bool)) (!fs-ro !exec !try)
+  (xal-preflight-build-sh-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk nil))
 
 ;; Run the shell preflight over the checked entry list `ents` of `cdir-r`; more than 200
 ;; entries (`_over`: its loop is quadratic) or a vanished entry fall back to
 ;; xal-prepare-cache-dir.
 (def- xal-preflight-sh-run ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str)
                             (od-r str) (rk bool) (ents xal-StrList)) (!fs-ro !exec !try)
-  (bind (need-tmp need-old) (xal-scan-reap-needs-loop ents nil nil) (let* ((script (cat
+  (xal-preflight-sh-run-ex cdir-clean cdir-r raw-kd kdir-r kf-r od-r rk nil ents))
+(def- xal-preflight-sh-run-ex ((cdir-clean str) (cdir-r str) (raw-kd str) (kdir-r str) (kf-r str)
+                               (od-r str) (rk bool) (no-reap bool) (ents xal-StrList)) (!fs-ro !exec !try)
+  (bind (need-tmp need-old) (if no-reap (values nil nil) (xal-scan-reap-needs-loop ents nil nil)) (let* ((script (cat
                "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
                "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; _over=$7; shift 7; "
                ;; in a function: the uid snippet overwrites the positional parameters
@@ -1680,20 +1650,188 @@
     (bytes-concat (list (xal-sc-lp target) (xal-sc-lp tc) (xal-sc-lp o2) (xal-sc-lp fpc)
                         (xal-sc-lp otel) (xal-sc-lp lse) (xal-sc-lp dp)))))
 
-;; Snapshot every manifest source ONCE via bounded fd read into `bdir/snap_<i>.aln`, computing canonical `rel_path` & `obj_id`.
-;; Returns `(values recs-vec err-or-nil)` where each rec is `#(idx orig-path snap-path rel-path obj-id src-sha64 src-bytes is-stdlib anal)`.
-(def- xal-sc-snapshot-sources ((paths xal-StrList) (idx i64) (bdir str) (std-root str) (acc xal-VecList)) (!io !fs !try)
-  (if (null paths) (values (apply vec (reverse acc)) nil) (let* ((orig (car paths))
-           (canon (or (xal-realpath-missing orig) orig)) (src (xal-sc-fd-read-bounded canon 67108864)))
-      (if (null src) (values nil (cat "Cannot read regular source snapshot: " orig))
+;; Ensure lazy snapshot file `snap` exists on disk for stdlib unit `u` before handing it to a compiler subprocess.
+(def- xal-sc-ensure-snap ((bdir str) (u vec) (snap str)) -> bool (!io !fs !try)
+  (if (and (at u 7) (equal snap (at u 2)) (null (sys-lstat snap)))
+    (xal-sc-fd-atomic-write bdir snap (at u 6) 384)
+    t))
+
+;; Encode string list `xs` as `[u32 count][u32 len, bytes]*` into `!strbuf`.
+(def- xal-sc-sana-enc-list ((xs xal-StrList) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb
+    (let ((s (car xs)))
+      (xal-sc-sana-enc-list (cdr xs) (strbuf-push-str! (strbuf-push-u32! sb (len s)) s)))))
+(def- xal-sc-sana-push-list ((xs xal-StrList) (sb !strbuf)) -> !strbuf
+  (xal-sc-sana-enc-list xs (strbuf-push-u32! sb (xal-list-len xs))))
+(def- xal-sc-sana-push-blob ((b str) (sb !strbuf)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-u32! sb (len b)) b))
+(def- xal-sc-sana-enc-tdefs ((ks xal-StrList) (td any) (sb !strbuf)) -> !strbuf
+  (if (null ks) sb
+    (let* ((k (car ks)) (priv (if (equal (get td k) "priv") 1 0)))
+      (xal-sc-sana-enc-tdefs (cdr ks) td (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb priv) (len k)) k)))))
+
+;; Encode `(anal, sum)` into compact `SAN1` binary bytes for HMAC-authenticated per-source caching.
+(def xal-sc-sana-encode ((a vec) (sm vec)) -> str
+  (let* ((flg (fxor (if (at a 5) 1 0)
+                (fxor (if (at a 8) 2 0)
+                  (fxor (if (at a 9) 4 0)
+                    (fxor (if (at a 11) 8 0)
+                      (fxor (if (at a 13) 16 0) (if (at sm 3) 32 0)))))))
+         (tks (map-keys (at a 7)))
+         ((sb0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new 2048) "SAN1") flg))
+         ((sb1 !strbuf) (xal-sc-sana-push-list (map-keys (at a 0)) sb0))
+         ((sb2 !strbuf) (xal-sc-sana-push-list (at a 1) sb1))
+         ((sb3 !strbuf) (xal-sc-sana-push-list (at a 2) sb2))
+         ((sb4 !strbuf) (xal-sc-sana-push-list (map-keys (at a 3)) sb3))
+         ((sb5 !strbuf) (xal-sc-sana-push-list (map-keys (at a 4)) sb4))
+         ((sb6 !strbuf) (xal-sc-sana-push-list (map-keys (at a 6)) sb5))
+         ((sb7 !strbuf) (xal-sc-sana-push-list (map-keys (at a 10)) sb6))
+         ((sb8 !strbuf) (xal-sc-sana-push-list (map-keys (at a 12)) sb7))
+         ((sb9 !strbuf) (xal-sc-sana-enc-tdefs tks (at a 7) (strbuf-push-u32! sb8 (xal-list-len tks))))
+         ((sb10 !strbuf) (xal-sc-sana-push-blob (at sm 4) sb9))
+         ((sb11 !strbuf) (xal-sc-sana-push-blob (at sm 5) sb10))
+         ((sb12 !strbuf) (xal-sc-sana-push-blob (at sm 6) sb11))
+         ((sb13 !strbuf) (xal-sc-sana-push-blob (at sm 7) sb12))
+         ((sb14 !strbuf) (xal-sc-sana-push-blob (at sm 8) sb13))
+         ((sb15 !strbuf) (xal-sc-sana-push-blob (at sm 9) sb14))
+         ((sb16 !strbuf) (xal-sc-sana-push-blob (at sm 10) sb15))
+         ((sb17 !strbuf) (xal-sc-sana-push-blob (at sm 11) sb16)))
+    (strbuf-to-str sb17)))
+
+;; Decode `SAN1` binary helpers returning `#(ok val next-pos)`.
+(def- xal-sc-sana-dec-list-loop ((b str) (pos i64) (n i64) (rem i64) acc) -> vec
+  (cond ((fx<= rem 0) (vec t (reverse acc) pos))
+        ((fx> (fx+ pos 4) n) (vec nil nil pos))
+        (t (let* ((l (bytes-u32-at b pos)) (e (fx+ (fx+ pos 4) l)))
+             (if (or (fx< l 0) (fx> e n)) (vec nil nil pos)
+               (xal-sc-sana-dec-list-loop b e n (fx- rem 1) (cons (sub b (fx+ pos 4) e) acc)))))))
+(def- xal-sc-sana-dec-list ((b str) (pos i64) (n i64)) -> vec
+  (if (fx> (fx+ pos 4) n) (vec nil nil pos)
+    (xal-sc-sana-dec-list-loop b (fx+ pos 4) n (bytes-u32-at b pos) nil)))
+(def- xal-sc-sana-dec-set-loop ((b str) (pos i64) (n i64) (rem i64) (m xal-StrSet)) -> vec
+  (cond ((fx<= rem 0) (vec t m pos))
+        ((fx> (fx+ pos 4) n) (vec nil m pos))
+        (t (let* ((l (bytes-u32-at b pos)) (e (fx+ (fx+ pos 4) l)))
+             (if (or (fx< l 0) (fx> e n)) (vec nil m pos)
+               (xal-sc-sana-dec-set-loop b e n (fx- rem 1) (put m (sub b (fx+ pos 4) e) t)))))))
+(def- xal-sc-sana-dec-set ((b str) (pos i64) (n i64)) -> vec
+  (if (fx> (fx+ pos 4) n) (vec nil (map) pos)
+    (xal-sc-sana-dec-set-loop b (fx+ pos 4) n (bytes-u32-at b pos) (map))))
+(def- xal-sc-sana-dec-tdefs-loop ((b str) (pos i64) (n i64) (rem i64) (m any)) -> vec
+  (cond ((fx<= rem 0) (vec t m pos))
+        ((fx> (fx+ pos 5) n) (vec nil m pos))
+        (t (let* ((pv (at b pos)) (l (bytes-u32-at b (fx+ pos 1))) (e (fx+ (fx+ pos 5) l)))
+             (if (or (and (not (fx= pv 0)) (not (fx= pv 1))) (fx< l 0) (fx> e n)) (vec nil m pos)
+               (xal-sc-sana-dec-tdefs-loop b e n (fx- rem 1) (put m (sub b (fx+ pos 5) e) (if (fx= pv 0) t "priv"))))))))
+(def- xal-sc-sana-dec-tdefs ((b str) (pos i64) (n i64)) -> vec
+  (if (fx> (fx+ pos 4) n) (vec nil (map) pos)
+    (xal-sc-sana-dec-tdefs-loop b (fx+ pos 4) n (bytes-u32-at b pos) (map))))
+(def- xal-sc-sana-dec-blob ((b str) (pos i64) (n i64)) -> vec
+  (if (fx> (fx+ pos 4) n) (vec nil "" pos)
+    (let* ((l (bytes-u32-at b pos)) (e (fx+ (fx+ pos 4) l)))
+      (if (or (fx< l 0) (fx> e n)) (vec nil "" pos) (vec t (sub b (fx+ pos 4) e) e)))))
+
+;; Validate packed inner summary blob `[u32 slen, slen bytes, trail bytes]*` strictly to exact end `n`.
+(def- xal-sc-valid-str-recs-p ((b str) (pos i64) (n i64) (trail i64)) -> bool
+  (cond ((fx= pos n) t)
+        ((fx< (fx- n pos) (fx+ 4 trail)) nil)
+        (t (let ((l (bytes-u32-at b pos)) (avail (fx- (fx- n pos) (fx+ 4 trail))))
+             (if (or (fx< l 0) (fx> l avail)) nil
+               (xal-sc-valid-str-recs-p b (fx+ pos (fx+ (fx+ 4 trail) l)) n trail))))))
+(def- xal-sc-lower-hex-p ((s str) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        (t (let ((c (at s i)))
+             (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))
+               (xal-sc-lower-hex-p s (fx+ i 1) n) nil)))))
+(def- xal-sc-valid-sum-blobs-p ((b0 str) (b1 str) (b2 str) (b3 str) (b4 str) (b5 str) (b6 str) (b7 str)) -> bool
+  (and (xal-sc-valid-str-recs-p b0 0 (len b0) 4)
+       (xal-sc-valid-str-recs-p b1 0 (len b1) 0)
+       (xal-sc-valid-str-recs-p b2 0 (len b2) 0)
+       (or (fx= (len b3) 0) (and (fx= (len b3) 64) (xal-sc-lower-hex-p b3 0 64)))
+       (xal-sc-valid-str-recs-p b4 0 (len b4) 8)
+       (xal-sc-valid-str-recs-p b5 0 (len b5) 8)
+       (xal-sc-valid-str-recs-p b6 0 (len b6) 0)
+       (xal-sc-valid-str-recs-p b7 0 (len b7) 8)))
+
+;; 64 MiB publication size guard matching `xal-sc-prelude-file` and `xal-sc-read-entry`.
+(def xal-sc-sana-can-publish-p ((enc-len i64) (name-len i64)) -> bool
+  (and (fx>= enc-len 0) (fx>= name-len 0) (fx<= (fx+ enc-len (fx+ 72 name-len)) 67108864)))
+
+;; Decode validated `SAN1` payload into `(cons anal sum)`, or nil if truncated or malformed (including inner summary blobs).
+(def xal-sc-sana-decode ((b str) (src-len i64) (src-sha str)) -> any
+  (let ((n (len b)))
+    (if (or (fx< n 8) (not (string-eq-at b 0 "SAN1"))) nil
+      (let* ((flg (bytes-u32-at b 4))
+             (r0 (if (fx= (fxand flg 63) flg) (xal-sc-sana-dec-set b 8 n) (vec nil (map) 0)))
+             (r1 (if (at r0 0) (xal-sc-sana-dec-list b (at r0 2) n) r0))
+             (r2 (if (at r1 0) (xal-sc-sana-dec-list b (at r1 2) n) r1))
+             (r3 (if (at r2 0) (xal-sc-sana-dec-set b (at r2 2) n) r2))
+             (r4 (if (at r3 0) (xal-sc-sana-dec-set b (at r3 2) n) r3))
+             (r5 (if (at r4 0) (xal-sc-sana-dec-set b (at r4 2) n) r4))
+             (r6 (if (at r5 0) (xal-sc-sana-dec-set b (at r5 2) n) r5))
+             (r7 (if (at r6 0) (xal-sc-sana-dec-set b (at r6 2) n) r6))
+             (r8 (if (at r7 0) (xal-sc-sana-dec-tdefs b (at r7 2) n) r7))
+             (b0 (if (at r8 0) (xal-sc-sana-dec-blob b (at r8 2) n) r8))
+             (b1 (if (at b0 0) (xal-sc-sana-dec-blob b (at b0 2) n) b0))
+             (b2 (if (at b1 0) (xal-sc-sana-dec-blob b (at b1 2) n) b1))
+             (b3 (if (at b2 0) (xal-sc-sana-dec-blob b (at b2 2) n) b2))
+             (b4 (if (at b3 0) (xal-sc-sana-dec-blob b (at b3 2) n) b3))
+             (b5 (if (at b4 0) (xal-sc-sana-dec-blob b (at b4 2) n) b4))
+             (b6 (if (at b5 0) (xal-sc-sana-dec-blob b (at b5 2) n) b5))
+             (b7 (if (at b6 0) (xal-sc-sana-dec-blob b (at b6 2) n) b6)))
+        (if (or (not (at b7 0)) (not (fx= (at b7 2) n))
+                (not (xal-sc-valid-sum-blobs-p (at b0 1) (at b1 1) (at b2 1) (at b3 1) (at b4 1) (at b5 1) (at b6 1) (at b7 1))))
+          nil
+          (cons (vec (at r0 1) (at r1 1) (at r2 1) (at r3 1) (at r4 1) (not (fx= (fxand flg 1) 0))
+                     (at r5 1) (at r8 1) (not (fx= (fxand flg 2) 0)) (not (fx= (fxand flg 4) 0))
+                     (at r6 1) (not (fx= (fxand flg 8) 0)) (at r7 1) (not (fx= (fxand flg 16) 0)))
+                (vec src-len 0 (xal-sig-entry-hash src-sha) (not (fx= (fxand flg 32) 0))
+                     (at b0 1) (at b1 1) (at b2 1) (at b3 1) (at b4 1) (at b5 1) (at b6 1) (at b7 1))))))))
+
+;; Load or compute `(anal, sum)` for one unit; stdlib units reuse an HMAC-authenticated `sana_<key>.bin` entry keyed
+;; on `(lnk-sha, src-sha64)` (strictly read-only under `ver-ir = t`; tamper fails closed / falls back via `xal-sc-reject`).
+(def- xal-sc-unit-anal-sum ((src str) (src-sha str) (is-std bool) (sctx vec)) (!io !fs !exec !try)
+  (if (not is-std)
+    (values (xal-sc-analyze-unit-src src) (xal-scan-summary src (len src) 0 src-sha) nil)
+    (let* ((store-dir (at sctx 0)) (secret (at sctx 1)) (lnk-sha (at sctx 2)) (strict (at sctx 3)) (ver-ir (at sctx 4))
+           (nm (cat "sana_" (xal-sha256-hex (cat (xal-sc-lp "ALNXSTD1-SANA") (xal-sc-lp lnk-sha) (xal-sc-lp src-sha))) ".bin"))
+           (r (xal-sc-read-entry secret store-dir nm)) (rej (xal-sc-reject strict nm r)) (hit (xal-sc-ok-payload r)))
+      (cond
+        (rej (values nil nil rej))
+        ((stringp hit)
+         (let ((dec (xal-sc-sana-decode hit (len src) src-sha)))
+           (if dec (values (car dec) (cdr dec) nil)
+             (values nil nil (xal-sc-reject strict nm (vec 'bad "malformed cached source analysis"))))))
+        (t (let ((a (xal-sc-analyze-unit-src src)) (sm (xal-scan-summary src (len src) 0 src-sha)))
+             (if (and (not ver-ir) (eq r 'missing))
+               (let ((enc (xal-sc-sana-encode a sm)))
+                 (if (xal-sc-sana-can-publish-p (len enc) (len nm))
+                   (let ((_w (xal-sc-write-entry secret store-dir nm enc))) nil)
+                   nil))
+               nil)
+             (values a sm nil)))))))
+
+;; Snapshot every manifest source ONCE via bounded fd read (lazily writing stdlib `snap_<i>.aln` only on miss),
+;; computing canonical `rel_path`, `obj_id`, Layer-2 analysis and XSG8 summary.
+;; Returns `(values recs-vec sums-list err-or-nil)`.
+(def- xal-sc-snapshot-sources ((paths xal-StrList) (idx i64) (bdir str) (std-root str) (sctx vec)
+                               (acc xal-VecList) (sacc xal-VecList)) (!io !fs !exec !try)
+  (if (null paths) (values (apply vec (reverse acc)) (reverse sacc) nil)
+    (let* ((orig (car paths)) (canon (or (xal-realpath-missing orig) orig))
+           (src (xal-sc-fd-read-bounded canon 67108864)))
+      (if (null src) (values nil nil (cat "Cannot read regular source snapshot: " orig))
         (let* ((snap (xal-path-join bdir (cat "snap_" (str idx) ".aln")))
                (spfx (if (fx> (len std-root) 0) (cat std-root "/") ""))
                (is-std (and (fx> (len spfx) 0) (fx> (len canon) (len spfx)) (string-eq-at canon 0 spfx)))
-               (rel (if is-std (cat "lib/" (sub canon (len spfx) (len canon))) canon)))
-          (if (not (xal-sc-fd-atomic-write bdir snap src 384))
-            (values nil (cat "Cannot write private source snapshot: " snap))
-            (xal-sc-snapshot-sources (cdr paths) (fx+ idx 1) bdir std-root
-              (cons (vec idx orig snap rel (cat "o" (xal-hash8 rel) "_") (xal-sha256-hex src) src is-std (xal-sc-analyze-unit-src src)) acc))))))))
+               (rel (if is-std (cat "lib/" (sub canon (len spfx) (len canon))) canon))
+               (src-sha (xal-sha256-hex src)))
+          (if (and (not is-std) (not (xal-sc-fd-atomic-write bdir snap src 384)))
+            (values nil nil (cat "Cannot write private source snapshot: " snap))
+            (bind (anal sm aerr) (xal-sc-unit-anal-sum src src-sha is-std sctx)
+              (if aerr (values nil nil aerr)
+                (xal-sc-snapshot-sources (cdr paths) (fx+ idx 1) bdir std-root sctx
+                  (cons (vec idx orig snap rel (cat "o" (xal-hash8 rel) "_") src-sha src is-std anal) acc)
+                  (cons sm sacc))))))))))
 
 ;; Build `mod-name -> unit-idx` map across all snapshot units, indexing EVERY module a unit declares (not only its last).
 (def- xal-sc-build-mod-owners ((urecs vec) (i i64) (n i64) (mp xal-IntMap)) -> xal-IntMap (if (fx>= i n) mp
@@ -1756,7 +1894,7 @@
 
 ;; Build `_runtime.xao10` / `_stdlib.xao10` with the pinned compiler snapshot, reusing a verified container; a rejected
 ;; entry fails closed under strict mode, otherwise it is logged and rebuilt WITHOUT publishing over it.
-(def- xal-sc-ensure-base-xaoa ((store-dir str) (secret str) (comp-snap str) (bdir str) (name str) (entry str)
+(def- xal-sc-ensure-base-xaoa ((store-dir str) (secret any) (comp-snap str) (bdir str) (name str) (entry str)
                                (dd-flags xal-StrList) (no-write bool) (tc-pfx str) (strict bool)) (!io !fs !exec !try)
   (let* ((hit (xal-sc-read-entry secret store-dir name)) (rej (xal-sc-reject strict name hit))) (cond
       (rej (values nil nil rej)) ((xal-sc-ok-payload hit) (values (xal-sc-ok-payload hit) t nil))
@@ -1817,11 +1955,63 @@
         (xal-sc-trim-inert-tail urecs u-anals j)
         m))))
 
-;; Extract or reuse the HMAC-authenticated macro prelude (`pre_<key>.xmp`) of `ord`'s sources into a private file in
-;; `bdir`, returning `(values path-or-nil hit-p err)`. `hdr-p` selects the compiler's header-only prelude mode. Any
-;; integrity/parse rejection fails closed under strict mode or triggers the typed fallback (never silently accepting or
-;; overwriting a tampered entry); `--stdlib-cache-verify-ir` (`ver-ir`) is strictly read-only, and oversized payloads
-;; (`len + 72 + name_len > 64 MiB`) skip persistent publication cleanly while still using the private scratch prelude.
+;; Validate `(xao-pre-types entries)` entries: proper list of `(string nonneg-int)` pairs.
+(def- xal-sc-pre-types-ok-p (xs) -> bool
+  (cond ((null xs) t)
+        ((not (pairp xs)) nil)
+        (t (let ((e (car xs)))
+             (if (and (pairp e) (stringp (car e)) (pairp (cdr e)) (null (cdr (cdr e)))
+                      (numberp (nth 1 e)) (fx>= (nth 1 e) 0))
+               (xal-sc-pre-types-ok-p (cdr xs)) nil)))))
+
+;; Validate `(xao-pre-mods entries)` entries: proper list of 5-element `(str ...)` module metadata lists.
+(def- xal-sc-pre-mods-ok-p (xs) -> bool
+  (cond ((null xs) t)
+        ((not (pairp xs)) nil)
+        (t (let ((e (car xs)))
+             (if (and (pairp e) (xal-xif-proper-list-p e) (fx= (xal-list-len e) 5) (stringp (car e)))
+               (xal-sc-pre-mods-ok-p (cdr xs)) nil)))))
+
+;; Scan parsed prelude items into `#(mnames hdr-txt has-types has-mods has-alias)`, or nil on any unknown/malformed item.
+;; Collects macro names from BOTH `xao-pre-item` `defmacro`s AND `xao-pre-mods` exported macros; preserves exact
+;; `xao-pre-types`/`xao-pre-mods` headers in `hdr-txt` for macro-free header-only XME expansion.
+(def- xal-sc-pre-scan-loop (items hdr-rev (mnames xal-StrSet) (has-types bool) (has-mods bool) (has-alias bool)) -> any
+  (if (null items)
+    (vec mnames (if (null hdr-rev) "" (xal-format-sexp-lines (reverse hdr-rev) nil)) has-types has-mods has-alias)
+    (let ((it (car items)))
+      (if (and (pairp it) (xal-xif-proper-list-p it) (symbolp (car it)))
+        (let ((tag (string-downcase (str (car it)))))
+          (cond
+            ((and (equal tag "xao-pre-types") (pairp (cdr it)) (null (cdr (cdr it))) (xal-sc-pre-types-ok-p (nth 1 it)))
+             (xal-sc-pre-scan-loop (cdr items) (cons it hdr-rev) mnames t has-mods has-alias))
+            ((and (equal tag "xao-pre-mods") (pairp (cdr it)) (null (cdr (cdr it))) (xal-sc-pre-mods-ok-p (nth 1 it)))
+             (xal-sc-pre-scan-loop (cdr items) (cons it hdr-rev) (xal-pre-collect-mods-macs (nth 1 it) mnames) has-types t has-alias))
+            ((and (equal tag "xao-pre-item") (fx= (xal-list-len it) 3))
+             (let ((form (nth 2 it)))
+               (if (and (pairp form) (xal-xif-proper-list-p form) (symbolp (car form)) (pairp (cdr form)) (symbolp (nth 1 form)))
+                 (let ((ft (string-downcase (str (car form)))) (fn (string-downcase (str (nth 1 form)))))
+                   (cond
+                     ((equal ft "defmacro")
+                      (xal-sc-pre-scan-loop (cdr items) hdr-rev (xal-pre-add-mac-name fn mnames) has-types has-mods has-alias))
+                     ((and (or (equal ft "def") (equal ft "def-") (equal ft "defun"))
+                           (fx>= (len fn) 6) (string-eq-at fn 0 "__xam_"))
+                      (xal-sc-pre-scan-loop (cdr items) hdr-rev mnames has-types has-mods has-alias))
+                     (t nil)))
+                 nil)))
+            ((and (equal tag "xao-pre-alias") (fx= (xal-list-len it) 4) (stringp (nth 2 it)))
+             (let ((form (nth 3 it)))
+               (if (and (pairp form) (xal-xif-proper-list-p form) (symbolp (car form))
+                        (let ((ft (string-downcase (str (car form))))) (or (equal ft "def") (equal ft "defun")))
+                        (pairp (cdr form)) (symbolp (nth 1 form)))
+                 (xal-sc-pre-scan-loop (cdr items) hdr-rev mnames has-types has-mods t)
+                 nil)))
+            (t nil)))
+        nil))))
+
+;; Extract or reuse the HMAC-authenticated macro prelude (`pre_<key>.xmp`) of `ord`'s sources, returning
+;; `(values pp-spec hit-p pre-info err)` where `pp-spec` is either nil (empty) or `#(bdir pre-txt target-path)` written
+;; lazily ONCE on demand by `xal-sc-ensure-pre-path`. Any integrity/parse rejection fails closed under strict mode or
+;; triggers the typed fallback; `--stdlib-cache-verify-ir` (`ver-ir`) is strictly read-only.
 (def- xal-sc-prelude-file ((ord xal-IntList) (urecs vec) (comp-snap str) (bdir str) (hdr-p bool) (pctx vec)) (!io !fs !exec !try)
   (let* ((store-dir (at pctx 0))
          (secret (at pctx 1))
@@ -1833,40 +2023,52 @@
          (rej (xal-sc-reject strict name r))
          (hit (xal-sc-ok-payload r)))
     (cond
-      (rej (values nil nil rej))
+      (rej (values nil nil nil rej))
       ((stringp hit)
-       (cond
-         ((fx= (len hit) 0) (values nil t nil))
-         ((not (car (xal-dup-parse hit)))
-          (values nil nil (xal-sc-reject strict name (vec 'bad "malformed cached macro prelude"))))
-         (t
-          (let ((pp (xal-path-join bdir (cat "pre_" (xal-sc-rand-tag) ".xmp"))))
-            (if (xal-sc-fd-atomic-write bdir pp hit 384)
-              (values pp t nil)
-              (values nil nil "Cannot write private macro prelude"))))))
+       (if (fx= (len hit) 0)
+         (values nil t (vec (map) "" nil nil nil) nil)
+         (let ((pr (xal-dup-parse hit)))
+           (if (not (car pr))
+             (values nil nil nil (xal-sc-reject strict name (vec 'bad "malformed cached macro prelude")))
+             (values (vec bdir hit (xal-path-join bdir name)) t (xal-sc-pre-scan-loop (cdr pr) nil (map) nil nil nil) nil)))))
       (t
        (bind (pre-txt perr) (xal-extract-macro-prelude (xal-sc-collect-srcs ord urecs nil nil) comp-snap bdir (xal-sc-rand-tag)
                               (if hdr-p "xa-xao-macro-prelude-hdr-srcs" nil))
          (if perr
-           (values nil nil perr)
+           (values nil nil nil perr)
            (progn
              (if (and (not ver-ir) (eq r 'missing) (fx<= (fx+ (len pre-txt) (fx+ 72 (len name))) 67108864))
                (let ((_w (xal-sc-write-entry secret store-dir name pre-txt))) nil)
                nil)
              (if (fx= (len pre-txt) 0)
-               (values nil nil nil)
-               (let ((pp (xal-path-join bdir (cat "pre_" (xal-sc-rand-tag) ".xmp"))))
-                 (if (xal-sc-fd-atomic-write bdir pp pre-txt 384)
-                   (values pp nil nil)
-                   (values nil nil "Cannot write private macro prelude")))))))))))
+               (values nil nil (vec (map) "" nil nil nil) nil)
+               (let ((pr (xal-dup-parse pre-txt)))
+                 (values (vec bdir pre-txt (xal-path-join bdir name)) nil
+                   (if (car pr) (xal-sc-pre-scan-loop (cdr pr) nil (map) nil nil nil) nil) nil))))))))))
 
-;; Expand raw snapshot `snap` of unit `u` at prelude position `u-pos` against prelude file `pp`; returns `(values path err)`.
-(def- xal-sc-expand-xme ((u vec) (snap str) (pp str) (u-pos i64) (comp-snap str) (bdir str)) (!io !fs !exec !try)
-  (let* ((outp (xal-path-join bdir (cat "xme_" (str (at u 0)) "_" (xal-sc-rand-tag) ".aln")))
-         (ex (sys-exec (list comp-snap "--call" "xa-xao-expand-unit-xme" "--aln-file-arg" snap "--aln-file-arg" pp
-                             "--arg" (str u-pos) "--raw" "--out" outp) "")))
-    (if (fx= (car ex) 0) (values outp nil)
-      (progn (xa-try (lambda () (sys-unlink outp))) (values nil (cat "Macro expansion failed for " (at u 3) ": " (nth 2 ex) (cadr ex)))))))
+;; Materialize lazy prelude spec `#(bdir pre-txt [target-path])` ONCE to a shared private `.xmp` file path when needed.
+;; Repeated calls for the same spec (or string path) reuse the single materialized `.xmp` file without writing copies.
+(def xal-sc-ensure-pre-path (pp) (!io !fs !try)
+  (if (stringp pp)
+    (values pp nil)
+    (let ((p (if (fx>= (vec-len pp) 3) (at pp 2) (xal-path-join (at pp 0) (cat "pre_" (xal-hash16 (at pp 1)) ".xmp")))))
+      (cond
+        ((not (null (sys-lstat p))) (values p nil))
+        ((xal-sc-fd-atomic-write (at pp 0) p (at pp 1) 384) (values p nil))
+        (t (values nil "Cannot write private macro prelude"))))))
+
+;; Expand raw snapshot `snap` of unit `u` at prelude position `u-pos` against prelude spec `pp`; returns `(values path pp-path err)`.
+(def- xal-sc-expand-xme ((u vec) (snap str) pp (u-pos i64) (comp-snap str) (bdir str)) (!io !fs !exec !try)
+  (if (not (xal-sc-ensure-snap bdir u snap))
+    (values nil nil (cat "Cannot write private source snapshot: " snap))
+    (bind (pp-path perr) (xal-sc-ensure-pre-path pp)
+      (if perr (values nil nil perr)
+        (let* ((outp (xal-path-join bdir (cat "xme_" (str (at u 0)) "_" (xal-sc-rand-tag) ".aln")))
+               (ex (sys-exec (list comp-snap "--call" "xa-xao-expand-unit-xme" "--aln-file-arg" snap "--aln-file-arg" pp-path
+                                   "--arg" (str u-pos) "--raw" "--out" outp) "")))
+          (if (fx= (car ex) 0) (values outp pp-path nil)
+            (progn (xa-try (lambda () (sys-unlink outp)))
+                   (values nil pp-path (cat "Macro expansion failed for " (at u 3) ": " (nth 2 ex) (cadr ex))))))))))
 
 ;; Split `k` length-prefixed `<dec_len>:<bytes>\n` fields from `s` (exactly consuming it), or nil when malformed.
 (def- xal-sc-dec ((s str) (i i64) (e i64) (acc i64)) -> i64
@@ -1880,21 +2082,44 @@
 (def- xal-sc-list-to-set (xs m) -> xal-StrSet
   (if (not (pairp xs)) m (xal-sc-list-to-set (cdr xs) (if (stringp (car xs)) (put m (car xs) t) m))))
 
+;; Encode canonical bundle manifest as compact `SMN1` binary (`"SMN1" || blob(rt-fam) || list(pins) || list(psyms)`),
+;; eliminating `parse-lisp` overhead on every warm bundle probe while keeping legacy `(std-man ...)` decoding intact.
+(def xal-sc-enc-bundle-man ((rt-fam str) (pins xal-StrList) (psyms xal-StrSet)) -> str
+  (let* (((sb0 !strbuf) (xal-sc-sana-push-blob rt-fam (strbuf-push-str! (strbuf-new 256) "SMN1")))
+         ((sb1 !strbuf) (xal-sc-sana-push-list pins sb0))
+         ((sb2 !strbuf) (xal-sc-sana-push-list (xal-sort-str-list (map-keys psyms)) sb1)))
+    (strbuf-to-str sb2)))
+(def xal-sc-dec-bundle-man ((b str) (rt-fam str)) -> any
+  (let ((n (len b)))
+    (if (or (fx< n 8) (not (string-eq-at b 0 "SMN1"))) nil
+      (let* ((r0 (xal-sc-sana-dec-blob b 4 n))
+             (r1 (if (and (at r0 0) (equal (at r0 1) rt-fam)) (xal-sc-sana-dec-list b (at r0 2) n) (vec nil nil 0)))
+             (r2 (if (at r1 0) (xal-sc-sana-dec-set b (at r1 2) n) (vec nil (map) 0))))
+        (if (and (at r2 0) (fx= (at r2 2) n)) (cons (at r2 1) (at r1 1)) nil)))))
+
 ;; Typed load of one canonical bundle container `std_<pkey>.bun` (`lp(manifest) lp(xao10) lp(xif1) lp(xis)` under ONE
 ;; HMAC): `'missing`, `(vec 'ok #(xao xif xis post-syms canonical-pins))`, or `(vec 'bad reason)`. The authenticated
-;; manifest `(std-man "canonical" runtime-family-sha256 closure-pins post-syms)` must name the active runtime family.
-(def- xal-sc-try-load-bundle ((secret str) (store-dir str) (pkey str) (rt-fam str)) (!fs !exec !try)
-  (let ((r (xal-sc-read-entry secret store-dir (cat "std_" pkey ".bun")))) (if (not (xal-sc-ok-payload r)) r
-      (let* ((fs (xal-sc-unlp (at r 1) 0 4 nil)) (pr (if fs (xal-dup-parse (car fs)) (cons nil nil)))
-             (f (if (and (car pr) (pairp (cdr pr)) (null (cdr (cdr pr)))) (car (cdr pr)) nil)))
-        (if (not (and (pairp f) (eq (car f) 'std-man) (fx= (xal-list-len f) 5) (equal (nth 1 f) "canonical") (equal (nth 2 f) rt-fam)))
-          (vec 'bad "malformed bundle or runtime family mismatch")
-          (vec 'ok (vec (nth 1 fs) (nth 2 fs) (nth 3 fs) (xal-sc-list-to-set (nth 4 f) (map)) (nth 3 f))))))))
+;; manifest must name the active runtime family.
+(def- xal-sc-try-load-bundle ((secret any) (store-dir str) (pkey str) (rt-fam str)) (!fs !exec !try)
+  (let ((r (xal-sc-read-entry secret store-dir (cat "std_" pkey ".bun"))))
+    (if (not (xal-sc-ok-payload r)) r
+      (let ((fs (xal-sc-unlp (at r 1) 0 4 nil)))
+        (if (null fs) (vec 'bad "malformed bundle or runtime family mismatch")
+          (let ((m (car fs)))
+            (if (and (fx>= (len m) 4) (string-eq-at m 0 "SMN1"))
+              (let ((dm (xal-sc-dec-bundle-man m rt-fam)))
+                (if dm (vec 'ok (vec (nth 1 fs) (nth 2 fs) (nth 3 fs) (car dm) (cdr dm)))
+                  (vec 'bad "malformed bundle or runtime family mismatch")))
+              (let* ((pr (xal-dup-parse m))
+                     (f (if (and (car pr) (pairp (cdr pr)) (null (cdr (cdr pr)))) (car (cdr pr)) nil)))
+                (if (not (and (pairp f) (eq (car f) 'std-man) (fx= (xal-list-len f) 5) (equal (nth 1 f) "canonical") (equal (nth 2 f) rt-fam)))
+                  (vec 'bad "malformed bundle or runtime family mismatch")
+                  (vec 'ok (vec (nth 1 fs) (nth 2 fs) (nth 3 fs) (xal-sc-list-to-set (nth 4 f) (map)) (nth 3 f))))))))))))
 
 ;; Atomically publish ONE canonical bundle container binding the runtime family, exact closure pins, and post-expansion syms.
-(def- xal-sc-publish-bundle ((secret str) (store-dir str) (pkey str) (rt-fam str) (pins any) (xb str) (ib str) (sb str) (psyms xal-StrSet)) -> bool (!io !fs !try)
+(def- xal-sc-publish-bundle ((secret any) (store-dir str) (pkey str) (rt-fam str) (pins any) (xb str) (ib str) (sb str) (psyms xal-StrSet)) -> bool (!io !fs !try)
   (xal-sc-write-entry secret store-dir (cat "std_" pkey ".bun")
-    (bytes-concat (list (xal-sc-lp (format-sexp (list 'std-man "canonical" rt-fam pins (xal-sort-str-list (map-keys psyms)))))
+    (bytes-concat (list (xal-sc-lp (xal-sc-enc-bundle-man rt-fam pins psyms))
                         (xal-sc-lp xb) (xal-sc-lp ib) (xal-sc-lp sb)))))
 
 ;; Run compiler XIF1 extraction (`xa-xao-iface` / `xa-xao-iface-xme`) on one snapshot file `snap`.
@@ -1913,23 +2138,26 @@
   (let* ((ep (xal-path-join bdir (cat "ext_" (xal-sc-rand-tag) ".sexp")))
          (op (xal-path-join bdir (cat "obj_" (xal-sc-rand-tag) ".xao10")))
          (xp (xal-path-join bdir (cat "out_" (xal-sc-rand-tag) ".xis")))
-         (_we (xal-sc-fd-atomic-write bdir ep ext-txt 384))
+         (we (xal-sc-fd-atomic-write bdir ep ext-txt 384))
          (entry (cond ((and (equal target "aarch64-linux") is-xme) "xa-compile-xaoa-a64-xme")
                       ((equal target "aarch64-linux") "xa-compile-xaoa-a64") (is-xme "xa-compile-xaoa-air-x64-xme")
                       (t "xa-compile-xaoa-air-x64")))
          (tc-pfx (xal-tc-get-prefix tc-mode))
          (tc-f (cond ((equal tc-pfx "strict") (list "--strict-types")) ((equal tc-pfx "notc") (list "--no-typecheck")) (t nil)))
          (dd (xal-sc-comp-dd-flags tc-mode is-std-unit owner xp xis-in-path ver-ir))
-         (ex (sys-exec (append (list comp-snap "--call" entry)
-                         (append tc-f (append (list "--aln-file-arg" snap "--arg" obj-id "--aln-file-arg" ep "--raw" "--out" op "--") dd))) "")))
+         (ex (if we (sys-exec (append (list comp-snap "--call" entry)
+                                (append tc-f (append (list "--aln-file-arg" snap "--arg" obj-id "--aln-file-arg" ep "--raw" "--out" op "--") dd))) "")
+               nil)))
     (xa-try (lambda () (sys-unlink ep)))
     ;; A genuine separate-compilation limitation is the compiler's LEADING error class (`LispError: [xif-unsupported] `, never
     ;; reachable by user text: macro errors lead with `Macro expansion error:`); only then does the result lead with the tag.
-    (if (not (fx= (car ex) 0)) (progn (xa-try (lambda () (sys-unlink op))) (xa-try (lambda () (sys-unlink xp)))
-             (values nil nil (cat (if (string-eq-at (nth 2 ex) 0 "LispError: [xif-unsupported] ") "[xif-unsupported] " "") "XAOA compile failed for " owner ": " (nth 2 ex) (cadr ex))))
-      (let ((xb (xal-sc-fd-read-bounded op 67108864)) (sb (or (xal-sc-fd-read-bounded xp 67108864) "")))
-        (xa-try (lambda () (sys-unlink op))) (xa-try (lambda () (sys-unlink xp)))
-        (if (null xb) (values nil nil (cat "Missing XAOA output for " owner)) (values xb sb nil))))))
+    (cond
+      ((null ex) (values nil nil (cat "Cannot write private extern context for " owner ": " ep)))
+      ((not (fx= (car ex) 0)) (progn (xa-try (lambda () (sys-unlink op))) (xa-try (lambda () (sys-unlink xp)))
+             (values nil nil (cat (if (string-eq-at (nth 2 ex) 0 "LispError: [xif-unsupported] ") "[xif-unsupported] " "") "XAOA compile failed for " owner ": " (nth 2 ex) (cadr ex)))))
+      (t (let ((xb (xal-sc-fd-read-bounded op 67108864)) (sb (or (xal-sc-fd-read-bounded xp 67108864) "")))
+           (xa-try (lambda () (sys-unlink op))) (xa-try (lambda () (sys-unlink xp)))
+           (if (null xb) (values nil nil (cat "Missing XAOA output for " owner)) (values xb sb nil)))))))
 
 ;; Count `(xis-leaf ...)` records in concatenated `ALNXIS1` text and Section-27 records across decoded `XAOA` objects.
 (def- xal-sc-count-xis-leaves ((s str) (pos i64) (acc i64)) -> i64 (let ((hit (string-find s "(xis-leaf " pos)))
@@ -2020,53 +2248,209 @@
     (let* ((j (car ord)) (xb (if (fx= j self) "" (map-get-or xis-m j ""))))
       (xal-sc-cat-xis (cdr ord) self xis-m (if (fx> (len xb) 0) (cons xb acc) acc)))))
 
-;; Expand unit `u` for XIF/compile: stdlib units against their canonical closure prelude `cord`, user units against the
-;; shared whole-program prelude `pp-full` (extracted ONCE). Returns `(values eff-snap is-xme post-exp-syms ph pm err-or-nil)`.
-(def- xal-sc-canon-expand-unit ((u vec) (cord xal-IntList) (u-pos i64) (urecs vec) (npub i64) (pp-full any) (comp-snap str) (bdir str) (pctx vec)) (!io !fs !exec !try)
-  (let ((ua (at u 8)))
-    (if (not (xal-sc-unit-needs-xme-p u npub))
-      (values (at u 2) nil (at ua 6) 0 0 nil)
-      (bind (pp ph pm perr)
-        (if (not (at u 7))
-          (values pp-full 0 0 nil)
-          (bind (p hit e) (xal-sc-prelude-file cord urecs comp-snap bdir t pctx)
-            (values p
-              (cond
-                (e 0)
-                (hit 1)
-                (t 0))
-              (cond
-                (e 0)
-                (hit 0)
-                (t 1))
-              e)))
-        (cond (perr (values nil nil nil ph pm perr)) ((null pp) (values (at u 2) nil (at ua 6) ph pm nil))
-          (t (bind (outp eerr) (xal-sc-expand-xme u (at u 2) pp u-pos comp-snap bdir)
-            (let ((etxt (if eerr nil (xal-sc-fd-read-bounded outp 67108864)))) (cond (eerr (values nil nil nil ph pm eerr))
-                ((null etxt) (values nil nil nil ph pm (cat "Missing canonical expanded output for " (at u 3))))
-                (t (let ((pr (xal-dup-parse etxt)))
-                     (values outp t (if (car pr) (xal-sc-collect-syms-loop (cdr pr) (at ua 6)) (at ua 6)) ph pm nil))))))))))))
+;; Strict allowlist synthesizing exact `XIF1` for a non-stdlib `pre-inert` user unit (zero structs/ADTs/traits/impls/
+;; modules/feature-markers/reserved-names/malformed-imports, at most ONE 0-arg scalar-typed `xa-cli-main`/`main`);
+;; returns nil on ANY uncertainty so the real compiler `xa-xao-iface` / `xa-xao-iface-xme` handles it identically.
+(def- xal-sc-inert-scalar-p ((s str)) -> bool
+  (or (equal s "i64") (equal s "f64") (equal s "str") (equal s "bool") (equal s "sym")))
+(def- xal-sc-plain-ident-p (x) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (not (fx= (at s 0) 58)) (not (fx= (at s 0) 32)) (fx< (string-find s "/" 0) 0)))))
+;; Lowercase-only mirror of the compiler's `xa-mod-valid-name-p` / `xa-mod-valid-seg-p`: at most `max-segs` non-empty
+;; `.`-separated segments, each `[a-z_][a-z0-9_-]*`.
+(def- xal-sc-mod-name-loop ((s str) (i i64) (start i64) (segs i64) (max-segs i64)) -> bool
+  (if (fx>= i (len s)) (fx> i start)
+    (let ((c (at s i)))
+      (cond
+        ((fx= c 46) (and (fx> i start) (fx< segs max-segs) (xal-sc-mod-name-loop s (fx+ i 1) (fx+ i 1) (fx+ segs 1) max-segs)))
+        ((or (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx> i start) (or (and (fx>= c 48) (fx<= c 57)) (fx= c 45))))
+         (xal-sc-mod-name-loop s (fx+ i 1) start segs max-segs))
+        (t nil)))))
+;; Provably valid import module name (`max-segs` 8) or alias (`max-segs` 1): 1..64 bytes, never a name the compiler's
+;; `xa-chk-bad-bind-p` reserves (`quote`, or any `__` prefix, a superset of `__xa_`/`__xam_`/`__xat_`).
+(def- xal-sc-import-ident-p (x (max-segs i64)) -> bool
+  (and (symbolp x) (not (null x))
+       (let ((s (str x)))
+         (and (fx> (len s) 0) (fx<= (len s) 64) (not (equal s "quote")) (not (string-eq-at s 0 "__"))
+              (xal-sc-mod-name-loop s 0 0 1 max-segs)))))
+(def- xal-sc-inert-sym-bad-p ((s str)) -> bool
+  (or (fx= (len s) 0) (fx= (at s 0) 32)
+      (equal s "record") (equal s "!record") (equal s "&record")
+      (equal s "dyn") (equal s "!dyn") (equal s "&dyn") (equal s "pack-dyn")
+      (equal s "import") (equal s "module") (equal s "defmacro")
+      (equal s "struct") (equal s "defstruct") (equal s "data") (equal s "newtype")
+      (equal s "type") (equal s "deftype") (equal s "trait") (equal s "impl")
+      (equal s "export") (equal s "export-c") (equal s "extern-c")
+      (equal s "with-span") (equal s "otelsyncoptok") (equal s "!otel")
+      (string-eq-at s 0 "otel-") (string-eq-at s 0 "__xa_") (string-eq-at s 0 "__xam_")
+      (string-eq-at s 0 "__xat_") (string-eq-at s 0 "__struct_")))
+(def- xal-sc-inert-ast-safe-p (stk (bud i64)) -> bool
+  (cond
+    ((fx<= bud 0) nil)
+    ((null stk) t)
+    (t (let ((x (car stk)) (rem (cdr stk)))
+         (cond
+           ((and (symbolp x) (not (null x)))
+            (if (xal-sc-inert-sym-bad-p (string-downcase (str x))) nil (xal-sc-inert-ast-safe-p rem (fx- bud 1))))
+           ((pairp x) (xal-sc-inert-ast-safe-p (cons (car x) (cons (cdr x) rem)) (fx- bud 1)))
+           ((vecp x) nil)
+           (t (xal-sc-inert-ast-safe-p rem (fx- bud 1))))))))
+(def- xal-sc-reserved-def-p ((dn str)) -> bool
+  (or (string-eq-at dn 0 "xa-") (string-eq-at dn 0 "xa_") (string-eq-at dn 0 "rt_")
+      (string-eq-at dn 0 "__") (equal dn "quote") (equal dn "defer") (equal dn "unwind-protect")))
+(def- xal-sc-synth-inert-loop (forms (is-xme bool) (aliases xal-StrSet) entry (rem-forms i64)) -> any
+  (cond
+    ((fx<= rem-forms 0) nil)
+    ((null forms) (cat "XIF1\nT\n" (or entry "")))
+    (t (let* ((f (car forms)) (hd (if (and (pairp f) (xal-xif-proper-list-p f) (symbolp (car f))) (xal-sc-sym-name (car f)) "")))
+         (cond
+           ((equal hd "import")
+            (let* ((fl (xal-list-len f))
+                   (as-p (and (fx= fl 4) (symbolp (nth 2 f)) (equal (str (nth 2 f)) ":as") (xal-sc-import-ident-p (nth 3 f) 1)))
+                   ;; The compiler keys a bare import by its module name, in the same table as explicit aliases.
+                   (al (if as-p (xal-sc-sym-name (nth 3 f)) (xal-sc-sym-name (nth 1 f)))))
+              (if (or is-xme (not (or as-p (fx= fl 2))) (not (xal-sc-import-ident-p (nth 1 f) 8)) (has aliases al))
+                nil
+                (xal-sc-synth-inert-loop (cdr forms) is-xme (put aliases al t) entry (fx- rem-forms 1)))))
+           ((or (equal hd "def-") (equal hd "defun-local"))
+            (if (not (and (fx>= (xal-list-len f) 4) (xal-sc-plain-ident-p (nth 1 f))
+                          (or (null (nth 2 f)) (and (pairp (nth 2 f)) (xal-xif-proper-list-p (nth 2 f))))))
+              nil
+              (let ((dn (xal-sc-sym-name (nth 1 f))))
+                (if (or (xal-sc-reserved-def-p dn) (not (xal-sc-inert-ast-safe-p (list (cdr f)) 100000)))
+                  nil
+                  (xal-sc-synth-inert-loop (cdr forms) is-xme aliases entry (fx- rem-forms 1))))))
+           ((or (equal hd "def") (equal hd "defun"))
+            (let* ((n1 (nth 1 f)) (ps (nth 2 f)) (rest (cdr (cdr (cdr f)))))
+              (if (or (not (null entry))
+                      (not (and (xal-sc-plain-ident-p n1) (null ps)
+                                (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->")
+                                (pairp (cdr rest)) (symbolp (nth 1 rest)) (pairp (cdr (cdr rest)))
+                                (xal-sc-def-has-cap-p f))))
+                nil
+                (let ((dn (xal-sc-sym-name n1)) (rt (xal-sc-sym-name (nth 1 rest))))
+                  (if (or (not (or (equal dn "xa-cli-main") (equal dn "main")))
+                          (not (equal (str n1) dn)) (not (equal (str (nth 1 rest)) rt))
+                          (not (xal-sc-inert-scalar-p rt)) (not (xal-sc-inert-ast-safe-p (list (cdr f)) 100000)))
+                    nil
+                    (xal-sc-synth-inert-loop (cdr forms) is-xme aliases
+                      (cat "S " dn " 0 (def " dn " nil -> " rt " nil)\n") (fx- rem-forms 1)))))))
+           (t nil))))))
+(def xal-sc-synth-inert-xif ((src str) (is-xme bool)) -> any !try
+  (let ((pr (xal-dup-parse src)))
+    (if (car pr) (xal-sc-synth-inert-loop (cdr pr) is-xme (map) nil 4096) nil)))
 
-;; Derive phase-1 XIF1 for every unit (reusing authenticated cached XIF1 on stdlib hits, canonically expanding stdlib
-;; units, expanding user units against the shared whole-program prelude). `lx = #(imap csnaps cxmes cpsyms cxraw ph pm)`.
-(def- xal-sc-load-all-xifs ((urecs vec) (i i64) (n i64) (comp-snap str) (bdir str) (otel-p bool) (probe vec) (npub i64) (pp-full any) (pctx vec) (lx vec)) (!io !fs !exec !try)
-  (if (fx>= i n) (values lx nil) (let* ((u (at urecs i)) (hit (get (at probe 4) i)) (bun (get (at probe 3) i)))
-      (if (stringp hit) (bind (parsed perr) (xal-xif-parse hit)
-          (if perr (values nil (cat "Malformed cached XIF1 for " (at u 3) ": " perr))
-            (xal-sc-load-all-xifs urecs (fx+ i 1) n comp-snap bdir otel-p probe npub pp-full pctx
-              (vec (put (at lx 0) i parsed) (put (at lx 1) i (at u 2)) (at lx 2) (put (at lx 3) i (at bun 3)) (at lx 4) (at lx 5) (at lx 6)))))
-        (let* ((cord (if (at u 7) (get (at probe 2) i) nil)) (cnpub (if (at u 7) (xal-sc-npub cord urecs 0) npub)))
-          (bind (eff-snap is-xme psyms ph pm eerr) (xal-sc-canon-expand-unit u cord (if (at u 7) (fx- (xal-list-len cord) 1) i) urecs cnpub pp-full comp-snap bdir pctx)
-            (if eerr (values nil eerr) (bind (raw xerr) (xal-sc-compile-xif comp-snap bdir eff-snap is-xme otel-p)
-                (if xerr (values nil xerr) (bind (parsed perr) (xal-xif-parse raw)
-                    (if perr (values nil (cat "Malformed XIF1 for " (at u 3) ": " perr))
-                      (xal-sc-load-all-xifs urecs (fx+ i 1) n comp-snap bdir otel-p probe npub pp-full pctx
-                        (vec (put (at lx 0) i parsed) (put (at lx 1) i eff-snap) (if is-xme (put (at lx 2) i t) (at lx 2))
-                             (put (at lx 3) i psyms) (put (at lx 4) i raw) (fx+ (at lx 5) ph) (fx+ (at lx 6) pm))))))))))))))
+;; Fail with `err`, or with the diagnostic an unsynthesized build reports first. The compiler's interface pass also
+;; validates bodies, which synthesis cannot mirror (`x/f` through an undefined alias, a malformed `let`), so once a build
+;; fails this runs the real pass over every synthesized unit `#(u snap is-xme)` (newest first in `syn`), in unit order.
+;; A successful build never pays for it.
+(def- xal-sc-syn-fail (syn (comp-snap str) (bdir str) err) (!io !fs !exec !try)
+  (values nil (xal-sc-syn-err (reverse syn) comp-snap bdir err)))
+(def- xal-sc-syn-err (syn (comp-snap str) (bdir str) err) -> any (!io !fs !exec !try)
+  (if (null syn) err
+    (let ((e (car syn)))
+      (bind (_raw xerr) (if (xal-sc-ensure-snap bdir (at e 0) (at e 1)) (xal-sc-compile-xif comp-snap bdir (at e 1) (at e 2) nil) (values nil nil))
+        (or xerr (xal-sc-syn-err (cdr syn) comp-snap bdir err))))))
+
+;; Strictly conservative check that a unit's symbol set contains zero module/import/trait/impl/macro/decl/internal symbols.
+(def- xal-sc-syms-xme-clean-p ((ks xal-StrList)) -> bool
+  (if (null ks) t
+    (let ((s (car ks)))
+      (if (or (equal s "module") (equal s "import") (equal s "trait") (equal s "impl")
+              (equal s "defmacro") (equal s "macro") (equal s "macroexpand")
+              (equal s "newtype") (equal s "struct") (equal s "defstruct")
+              (equal s "data") (equal s "type") (equal s "deftype")
+              (equal s "record") (equal s "export") (equal s "export-c") (equal s "extern-c")
+              (string-eq-at s 0 "__xa_") (string-eq-at s 0 "__xam_"))
+        nil
+        (xal-sc-syms-xme-clean-p (cdr ks))))))
+
+;; Strictly conservative skip predicate: ONLY true when syntax is valid, zero local/prelude macros, zero `xao-pre-types`/
+;; `xao-pre-mods`/`xao-pre-alias`, zero `module`/`import`/`trait`/`impl`, and zero internal symbols.
+(def- xal-sc-can-skip-xme-p ((u vec) pre-info) -> bool
+  (let ((ua (at u 8)))
+    (and (not (at u 7)) (vecp pre-info)
+         (not (at pre-info 2)) (not (at pre-info 3)) (not (at pre-info 4))
+         (at ua 8) (not (at ua 5)) (null (at ua 1)) (null (at ua 2))
+         (xal-sc-syms-xme-clean-p (map-keys (at ua 6)))
+         (not (xal-unit-uses-pre-macros-p (at u 6) (at pre-info 0))))))
+
+;; Header-only prelude predicate: runs the REAL `xa-xao-expand-unit-xme` against exact `xao-pre-types`+`xao-pre-mods`
+;; when syntax is valid and the unit has zero local/prelude macros and zero `trait`/`impl` declarations.
+(def- xal-sc-can-hdr-xme-p ((u vec) pre-info) -> bool
+  (let ((ua (at u 8)))
+    (and (not (at u 7)) (vecp pre-info) (fx> (len (at pre-info 1)) 0)
+         (at ua 8) (not (at ua 5))
+         (not (has (at ua 6) "trait")) (not (has (at ua 6) "impl"))
+         (not (xal-unit-uses-pre-macros-p (at u 6) (at pre-info 0))))))
+
+;; Expand unit `u` for XIF/compile: stdlib units against their canonical closure prelude `cord`, user units against the
+;; shared whole-program prelude `pp-full` (or header-only `hdr-pp` when macro-free; skipping XME only under the strict
+;; zero-prelude-header/zero-module-import/valid-syntax guard).
+;; Returns `(values eff-snap is-xme post-exp-syms ph pm eff-src pp-pair err-or-nil)` where `pp-pair = (cons pp-full2 hdr-pp2)`.
+(def- xal-sc-canon-expand-unit ((u vec) (cord xal-IntList) (u-pos i64) (urecs vec) (npub i64) pp-full hdr-pp pre-info (comp-snap str) (bdir str) (pctx vec)) (!io !fs !exec !try)
+  (let ((ua (at u 8)) (pp0 (cons pp-full hdr-pp)))
+    (if (or (not (xal-sc-unit-needs-xme-p u npub)) (xal-sc-can-skip-xme-p u pre-info))
+      (values (at u 2) nil (at ua 6) 0 0 (at u 6) pp0 nil)
+      (let ((use-hdr (and (not (at u 7)) (not (null hdr-pp)) (xal-sc-can-hdr-xme-p u pre-info))))
+        (bind (pp ph pm perr)
+          (if (not (at u 7))
+            (values (if use-hdr hdr-pp pp-full) 0 0 nil)
+            (bind (p hit _mn e) (xal-sc-prelude-file cord urecs comp-snap bdir t pctx)
+              (values p (cond (e 0) (hit 1) (t 0)) (cond (e 0) (hit 0) (t 1)) e)))
+          (cond (perr (values nil nil nil ph pm "" pp0 perr))
+                ((null pp) (values (at u 2) nil (at ua 6) ph pm (at u 6) pp0 nil))
+                (t (bind (outp pp-path eerr) (xal-sc-expand-xme u (at u 2) pp u-pos comp-snap bdir)
+                     (let* ((pp-f2 (if (and (not (at u 7)) (not use-hdr) (stringp pp-path)) pp-path pp-full))
+                            (hp2 (if (and use-hdr (stringp pp-path)) pp-path hdr-pp))
+                            (pp2 (cons pp-f2 hp2))
+                            (etxt (if eerr nil (xal-sc-fd-read-bounded outp 67108864))))
+                       (cond (eerr (values nil nil nil ph pm "" pp2 eerr))
+                             ((null etxt) (values nil nil nil ph pm "" pp2 (cat "Missing canonical expanded output for " (at u 3))))
+                             (t (let ((pr (xal-dup-parse etxt)))
+                                  (values outp t (if (car pr) (xal-sc-collect-syms-loop (cdr pr) (at ua 6)) (at ua 6))
+                                          ph pm etxt pp2 nil)))))))))))))
+
+;; Derive phase-1 XIF1 for every unit (reusing authenticated cached XIF1 on stdlib hits, synthesizing exact XIF1 for
+;; pre-inert user units under the strict allowlist, and expanding remaining units against the shared prelude).
+;; `lx = #(imap csnaps cxmes cpsyms cxraw ph pm pp-full syn)`; `syn` lists the synthesized units for `xal-sc-syn-fail`.
+(def- xal-sc-load-all-xifs ((urecs vec) (i i64) (n i64) (comp-snap str) (bdir str) (otel-p bool) (probe vec) (npub i64) pp-full hdr-pp pre-info (pctx vec) (lx vec)) (!io !fs !exec !try)
+  (if (fx>= i n)
+    (values (vec (at lx 0) (at lx 1) (at lx 2) (at lx 3) (at lx 4) (at lx 5) (at lx 6) pp-full (at lx 8)) nil)
+    (let* ((u (at urecs i))
+           (hit (get (at probe 4) i))
+           (bun (get (at probe 3) i)))
+      (if (stringp hit)
+        (bind (parsed perr) (xal-xif-parse hit)
+          (if perr (xal-sc-syn-fail (at lx 8) comp-snap bdir (cat "Malformed cached XIF1 for " (at u 3) ": " perr))
+            (xal-sc-load-all-xifs urecs (fx+ i 1) n comp-snap bdir otel-p probe npub pp-full hdr-pp pre-info pctx
+              (vec (put (at lx 0) i parsed) (put (at lx 1) i (at u 2)) (at lx 2) (put (at lx 3) i (at bun 3)) (at lx 4) (at lx 5) (at lx 6) pp-full (at lx 8)))))
+        (let* ((cord (if (at u 7) (get (at probe 2) i) nil))
+               (cnpub (if (at u 7) (xal-sc-npub cord urecs 0) npub)))
+          (bind (eff-snap is-xme psyms ph pm eff-src pp-pr eerr)
+            (xal-sc-canon-expand-unit u cord (if (at u 7) (fx- (xal-list-len cord) 1) i) urecs cnpub pp-full hdr-pp pre-info comp-snap bdir pctx)
+            (if eerr
+              (xal-sc-syn-fail (at lx 8) comp-snap bdir eerr)
+              (let ((synth (if (and (not otel-p) (not (at u 7)) (xal-sc-unit-pre-inert-p u (at u 8)))
+                             (xal-sc-synth-inert-xif eff-src is-xme) nil)))
+                (bind (raw xerr)
+                  (cond
+                    ((stringp synth) (values synth nil))
+                    ((not (xal-sc-ensure-snap bdir u eff-snap))
+                     (values nil (cat "Cannot write private source snapshot: " eff-snap)))
+                    (t
+                     (xal-sc-compile-xif comp-snap bdir eff-snap is-xme otel-p)))
+                  (if xerr (xal-sc-syn-fail (at lx 8) comp-snap bdir xerr) (bind (parsed perr) (xal-xif-parse raw)
+                      (if perr (xal-sc-syn-fail (at lx 8) comp-snap bdir (cat "Malformed XIF1 for " (at u 3) ": " perr))
+                        (xal-sc-load-all-xifs urecs (fx+ i 1) n comp-snap bdir otel-p probe npub (car pp-pr) (cdr pp-pr) pre-info pctx
+                          (vec (put (at lx 0) i parsed) (put (at lx 1) i eff-snap) (if is-xme (put (at lx 2) i t) (at lx 2))
+                               (put (at lx 3) i psyms) (put (at lx 4) i raw) (fx+ (at lx 5) ph) (fx+ (at lx 6) pm) (car pp-pr)
+                               (if (stringp synth) (cons (vec u eff-snap is-xme) (at lx 8)) (at lx 8))))))))))))))))
 
 ;; Probe canonical bundles for every stdlib unit in topological `order` (`kctx = #(cli comp lnk flags rt-fam)`); returns
 ;; `(values #(pkeys csets cords bundles cxifs -) err)` where any integrity rejection is the typed strict/fallback error.
-(def- xal-sc-probe-bundles ((order xal-IntList) (urecs vec) (mowners xal-IntMap) (kctx vec) (secret str) (store-dir str) (strict bool) (pr vec)) (!io !fs !exec !try)
+(def- xal-sc-probe-bundles ((order xal-IntList) (urecs vec) (mowners xal-IntMap) (kctx vec) (secret any) (store-dir str) (strict bool) (pr vec)) (!io !fs !exec !try)
   (if (null order) (values pr nil) (let ((i (car order)))
       (bind (cset cord) (xal-sc-closure-dfs (list (cons 'visit i)) urecs mowners (map) nil)
         (let* ((pk (xal-sc-prod-key kctx cord urecs)) (r (xal-sc-try-load-bundle secret store-dir pk (at kctx 4)))
@@ -2100,36 +2484,40 @@
         (t
          ;; Canonical-only miss compile strictly in standalone closure(U) context (zero outside units!).
          (let* ((comp-snap (at cfg 0)) (bdir (at cfg 1)) (tc-mode (at cfg 5)) (ver-ir (at cfg 6))
-                (cctx (xal-sc-ext-ctx cord sum-v (at lx 0) n g0 u0 c0 (vec)))
-                (cxis (if no-tc "" (xal-sc-cat-xis cord i xis-m nil)))
-                (cxp (if (fx> (len cxis) 0) (xal-path-join bdir (cat "cxis_" (str i) ".xis")) ""))
-                (_wc (if (fx> (len cxp) 0) (xal-sc-fd-atomic-write bdir cxp cxis 384) nil)))
-           (bind (xb sb cerr)
-               (xal-sc-compile-unit-xaoa comp-snap bdir (or (get (at lx 1) i) (at u 2)) (at u 4) (xal-sc-ext-txt-for i cctx sum-v)
-                 (at cfg 4) tc-mode (has (at lx 2) i) t (at u 3) cxp ver-ir)
-             (if (fx> (len cxp) 0) (xa-try (lambda () (sys-unlink cxp))) nil)
-             (cond
-               ((and cerr (string-eq-at cerr 0 "[xif-unsupported]"))
-                (progn (if ver-ir nil (xal-sc-write-entry (at cfg 3) (at cfg 2) (xal-sc-unsup-key (at cfg 8) cord urecs) cerr))
-                       (values nil (cat "stdlib-cache-bypass: " cerr))))
-               ;; Any other closure-context compile failure downgrades the unit to the private whole-program route.
-               (cerr (progn (print-err (cat "[stdlib-cache] canonical compile of " (at u 3) " failed; compiling privately"))
-                            (xal-sc-resolve-stdlib-units (cdr order) urecs u-anals sum-v lx probe pins-v gc g0 u0 c0 cfg
-                              xao-m xis-m (put l2-fail i t) (vec n-std (at cnt 1) (at cnt 2) (fx+ (at cnt 3) 1) ops))))
-               (t (bind (xif-raw xerr) (if (stringp (get (at lx 4) i)) (values (get (at lx 4) i) nil)
-                                      (xal-sc-compile-xif comp-snap bdir (or (get (at lx 1) i) (at u 2)) (has (at lx 2) i) (fx>= (string-find tc-mode "+otel" 0) 0)))
-                 (if xerr (values nil xerr) (progn (if (not ver-ir)
-                       (let ((_pw (xal-sc-publish-bundle (at cfg 3) (at cfg 2) pk (at cfg 7) cpins xb xif-raw (if no-tc "" sb)
-                                    (or (get (at lx 3) i) (at (at u 8) 6))))) nil)
-                       nil)
-                     (xal-sc-resolve-stdlib-units (cdr order) urecs u-anals sum-v lx probe pins-v gc g0 u0 c0 cfg
-                       (put xao-m i xb) (put xis-m i (if no-tc "" sb)) l2-fail
-                       (vec n-std (at cnt 1) (fx+ (at cnt 2) 1) (at cnt 3) (fx+ ops (xal-list-len cord))))))))))))))))
+                (eff-snap (or (get (at lx 1) i) (at u 2))))
+           (if (not (xal-sc-ensure-snap bdir u eff-snap))
+             (values nil (cat "Cannot write private source snapshot: " eff-snap))
+             (let* ((cctx (xal-sc-ext-ctx cord sum-v (at lx 0) n g0 u0 c0 (vec)))
+                    (cxis (if no-tc "" (xal-sc-cat-xis cord i xis-m nil)))
+                    (cxp (if (fx> (len cxis) 0) (xal-path-join bdir (cat "cxis_" (str i) ".xis")) "")))
+               (if (and (fx> (len cxp) 0) (not (xal-sc-fd-atomic-write bdir cxp cxis 384)))
+                 (values nil (cat "Cannot write private XIS input: " cxp))
+                 (bind (xb sb cerr)
+                     (xal-sc-compile-unit-xaoa comp-snap bdir eff-snap (at u 4) (xal-sc-ext-txt-for i cctx sum-v)
+                       (at cfg 4) tc-mode (has (at lx 2) i) t (at u 3) cxp ver-ir)
+                   (if (fx> (len cxp) 0) (xa-try (lambda () (sys-unlink cxp))) nil)
+                   (cond
+                     ((and cerr (string-eq-at cerr 0 "[xif-unsupported]"))
+                      (progn (if ver-ir nil (xal-sc-write-entry (at cfg 3) (at cfg 2) (xal-sc-unsup-key (at cfg 8) cord urecs) cerr))
+                             (values nil (cat "stdlib-cache-bypass: " cerr))))
+                     ;; Any other closure-context compile failure downgrades the unit to the private whole-program route.
+                     (cerr (progn (print-err (cat "[stdlib-cache] canonical compile of " (at u 3) " failed; compiling privately"))
+                                  (xal-sc-resolve-stdlib-units (cdr order) urecs u-anals sum-v lx probe pins-v gc g0 u0 c0 cfg
+                                    xao-m xis-m (put l2-fail i t) (vec n-std (at cnt 1) (at cnt 2) (fx+ (at cnt 3) 1) ops))))
+                     (t (bind (xif-raw xerr) (if (stringp (get (at lx 4) i)) (values (get (at lx 4) i) nil)
+                                            (xal-sc-compile-xif comp-snap bdir (or (get (at lx 1) i) (at u 2)) (has (at lx 2) i) (fx>= (string-find tc-mode "+otel" 0) 0)))
+                       (if xerr (values nil xerr) (progn (if (not ver-ir)
+                             (let ((_pw (xal-sc-publish-bundle (at cfg 3) (at cfg 2) pk (at cfg 7) cpins xb xif-raw (if no-tc "" sb)
+                                          (or (get (at lx 3) i) (at (at u 8) 6))))) nil)
+                             nil)
+                           (xal-sc-resolve-stdlib-units (cdr order) urecs u-anals sum-v lx probe pins-v gc g0 u0 c0 cfg
+                             (put xao-m i xb) (put xis-m i (if no-tc "" sb)) l2-fail
+                             (vec n-std (at cnt 1) (fx+ (at cnt 2) 1) (at cnt 3) (fx+ ops (xal-list-len cord)))))))))))))))))))
 
 ;; Typed negative cache key (closure producer key without the runtime family) and pre-compile probe: a cached
 ;; `unsup_<key>` for any stdlib closure skips straight to the typed bypass, so repeated bypassed builds cost ~ direct.
 (def- xal-sc-unsup-key ((kctx0 vec) (cord xal-IntList) (urecs vec)) -> str (cat "unsup_" (xal-sc-prod-key kctx0 cord urecs)))
-(def- xal-sc-neg-probe ((order xal-IntList) (urecs vec) (mowners xal-IntMap) (kctx0 vec) (secret str) (store-dir str) (strict bool)) (!io !fs !exec !try)
+(def- xal-sc-neg-probe ((order xal-IntList) (urecs vec) (mowners xal-IntMap) (kctx0 vec) (secret any) (store-dir str) (strict bool)) (!io !fs !exec !try)
   (if (null order) (values nil nil)
     (bind (_v cord) (xal-sc-closure-dfs (list (cons 'visit (car order))) urecs mowners (map) nil)
       (let* ((nm (xal-sc-unsup-key kctx0 cord urecs)) (r (xal-sc-read-entry secret store-dir nm)) (rej (xal-sc-reject strict nm r)))
@@ -2141,15 +2529,25 @@
 ;; active whole-program prelude `pp`, and rebuild its XIF1 from that same expansion (never reusing canonical XME/XIF
 ;; context; never published). Returns `(values #(imap snaps xmes) err)`.
 (def- xal-sc-private-reexpand ((i i64) (n i64) (urecs vec) (xao-m xal-IdxStrMap) (pp any) (npub i64) (comp-snap str) (bdir str) (otel-p bool) (px vec)) (!io !fs !exec !try)
-  (cond ((fx>= i n) (values px nil))
+  (cond
+    ((fx>= i n) (values px nil))
     ((or (has xao-m i) (not (at (at urecs i) 7))) (xal-sc-private-reexpand (fx+ i 1) n urecs xao-m pp npub comp-snap bdir otel-p px))
-    (t (let* ((u (at urecs i)) (xme-p (and (stringp pp) (xal-sc-unit-needs-xme-p u npub))))
-       (bind (snap eerr) (if xme-p (xal-sc-expand-xme u (at u 2) pp i comp-snap bdir) (values (at u 2) nil))
-         (if eerr (values nil eerr) (bind (raw xerr) (xal-sc-compile-xif comp-snap bdir snap xme-p otel-p)
-             (if xerr (values nil xerr) (bind (parsed perr) (xal-xif-parse raw)
-                 (if perr (values nil (cat "Malformed private XIF1 for " (at u 3) ": " perr))
-                   (xal-sc-private-reexpand (fx+ i 1) n urecs xao-m pp npub comp-snap bdir otel-p
-                     (vec (put (at px 0) i parsed) (put (at px 1) i snap) (if xme-p (put (at px 2) i t) (del (at px 2) i))))))))))))))
+    (t
+     (let* ((u (at urecs i))
+            (xme-p (and (not (null pp)) (xal-sc-unit-needs-xme-p u npub))))
+       (bind (snap pp2 eerr)
+         (if xme-p (xal-sc-expand-xme u (at u 2) pp i comp-snap bdir) (values (at u 2) pp nil))
+         (let ((pp-next (if (stringp pp2) pp2 pp)))
+           (cond
+             (eerr (values nil eerr))
+             ((not (xal-sc-ensure-snap bdir u snap))
+              (values nil (cat "Cannot write private source snapshot: " snap)))
+             (t
+              (bind (raw xerr) (xal-sc-compile-xif comp-snap bdir snap xme-p otel-p)
+              (if xerr (values nil xerr) (bind (parsed perr) (xal-xif-parse raw)
+                  (if perr (values nil (cat "Malformed private XIF1 for " (at u 3) ": " perr))
+                    (xal-sc-private-reexpand (fx+ i 1) n urecs xao-m pp-next npub comp-snap bdir otel-p
+                      (vec (put (at px 0) i parsed) (put (at px 1) i snap) (if xme-p (put (at px 2) i t) (del (at px 2) i))))))))))))))))
 
 ;; True when some Layer-2-rejected stdlib unit still needs a prelude expansion.
 (def- xal-sc-need-private-pp-p ((i i64) (n i64) (urecs vec) (xao-m xal-IdxStrMap) (npub i64)) -> bool
@@ -2164,11 +2562,20 @@
 ;; Compile remaining units (user units + Layer-2-bypassed stdlib units) in the precomputed whole-program context `wctx`.
 (def- xal-sc-compile-remaining ((i i64) (n i64) (urecs vec) (px vec) (wctx vec) (sum-v vec) (cfg vec) (all-xis-path str) (nw i64)
                                 (xao-m xal-IdxStrMap) jobs) (!io !fs !exec !actors !try)
-  (cond ((fx< i n) (xal-sc-compile-remaining (fx+ i 1) n urecs px wctx sum-v cfg all-xis-path nw xao-m
-                     (if (has xao-m i) jobs (let ((u (at urecs i)))
-                       (cons (vec i (at cfg 0) (at cfg 1) (or (get (at px 1) i) (at u 2)) (at u 4) (xal-sc-ext-txt-for i wctx sum-v)
-                                  (at cfg 4) (at cfg 5) (has (at px 2) i) (at u 7) (at u 3) all-xis-path (at cfg 6)) jobs)))))
+  (cond ((fx< i n)
+         (if (has xao-m i)
+           (xal-sc-compile-remaining (fx+ i 1) n urecs px wctx sum-v cfg all-xis-path nw xao-m jobs)
+           (let* ((u (at urecs i)) (sn (or (get (at px 1) i) (at u 2))))
+             (if (not (xal-sc-ensure-snap (at cfg 1) u sn))
+               (values nil (cat "Cannot write private source snapshot: " sn))
+               (xal-sc-compile-remaining (fx+ i 1) n urecs px wctx sum-v cfg all-xis-path nw xao-m
+                 (cons (vec i (at cfg 0) (at cfg 1) sn (at u 4) (xal-sc-ext-txt-for i wctx sum-v)
+                            (at cfg 4) (at cfg 5) (has (at px 2) i) (at u 7) (at u 3) all-xis-path (at cfg 6)) jobs))))))
         ((null jobs) (values xao-m nil))
+        ((null (cdr jobs))
+         (let ((j (car jobs)))
+           (bind (xb _sb cerr) (xal-sc-compile-unit-xaoa (at j 1) (at j 2) (at j 3) (at j 4) (at j 5) (at j 6) (at j 7) (at j 8) (at j 9) (at j 10) (at j 11) (at j 12))
+             (values (if cerr xao-m (put xao-m (at j 0) xb)) cerr))))
         (t (let ((k (if (fx< nw (xal-list-len jobs)) (if (fx< nw 1) 1 nw) (xal-list-len jobs))))
              (xal-sc-comp-start (reverse jobs) k nil xao-m)))))
 
@@ -2221,90 +2628,232 @@
 ;; (strict fail-closed / default `stdlib-cache-fallback:` raw route), then the fd-anchored build.
 (def xal-sc-build-manifest ((manifest-path str) (out-elf str) (compiler-bin str) (store-dir0 str)
                             (wb-pair xal-IntPair) (ntgt any) (tc-mode str)) (!io !fs !exec !actors !try)
-  (let ((t-tot0 (sys-time-ns)) (std-root0 (xal-sc-mode-hex-val tc-mode "stdroot"))
-        (cli-bin0 (xal-sc-mode-hex-val tc-mode "clibin")) (strict (xal-sc-mode-has-p tc-mode "stdstrict"))
+  (let ((t-tot0 (sys-time-ns))
+        (std-root0 (xal-sc-mode-hex-val tc-mode "stdroot"))
+        (cli-bin0 (xal-sc-mode-hex-val tc-mode "clibin"))
+        (strict (xal-sc-mode-has-p tc-mode "stdstrict"))
         (ver-ir (xal-sc-mode-has-p tc-mode "stdverir")))
-    (cond ((or (null ntgt) (not (xal-sc-linux-target-p ntgt)))
-       (values nil (cat "--stdlib-cache is supported strictly on x86_64-linux and aarch64-linux, got: " (str ntgt))))
+    (cond
+      ((or (null ntgt) (not (xal-sc-linux-target-p ntgt)))
+   (values nil (cat "--stdlib-cache is supported strictly on x86_64-linux and aarch64-linux, got: " (str ntgt))))
       ((or (null store-dir0) (equal store-dir0 ""))
        (values nil "--stdlib-cache requires a non-empty private directory path"))
-      (t (xal-let-chain (values nil) ((cacc (xal-cache-dir-access-err store-dir0)) (fail-if (xal-sc-fail strict cacc))
-            (bind-ok (upaths merr) (xal-read-manifest manifest-path))
-            (fail-when (null upaths) "Empty manifest for --stdlib-cache")
-            (bind-ok (ialias ierr) (xal-output-input-alias out-elf (cons compiler-bin (cons manifest-path upaths))))
-            (fail-when ialias (cat "XAO output aliases a build input: " ialias))
-            (bind-ok (calias cerr1) (xal-output-cache-alias out-elf store-dir0 nil nil nil)) (fail-if calias)
-            (bind (pstat pdir kp0 _sec sinfo _sfp) (xal-preflight-build-ex store-dir0 out-elf 'fd))
-            (fail-when (eq pstat 'bad-entry)
-              (xal-sc-fail strict "Stdlib cache store entry is a symlink or not a regular single-link EUID-owned file (remove that entry; the store directory itself is valid)"))
-            (store-dir (if (eq pstat 'ok) pdir (xal-prepare-cache-dir store-dir0)))
-            (fail-when (or (eq pstat 'bad-cache) (null store-dir))
-              (xal-sc-fail strict "Stdlib cache store must be a private mode-0700 user-owned non-symlink directory"))
-            (fail-when (eq pstat 'bad-key) (xal-sc-fail strict "Cannot establish private mode-0600 HMAC authentication key outside stdlib cache store"))
-            (fail-when (eq pstat 'bad-out) "Cannot stage output under untrusted directory")
-            (bind (_s kp serr1) (if (stringp kp0) (values nil kp0 nil) (xal-resolve-cache-secret-with-path)))
-            (fail-if (xal-sc-fail strict serr1)))
+      (t
+       (xal-let-chain (values nil)
+         ((cacc (xal-cache-dir-access-err store-dir0))
+           (fail-if (xal-sc-fail strict cacc))
+           (bind-ok (upaths merr) (xal-read-manifest manifest-path))
+           (fail-when (null upaths) "Empty manifest for --stdlib-cache")
+           (bind-ok (ialias ierr) (xal-output-input-alias out-elf (cons compiler-bin (cons manifest-path upaths))))
+           (fail-when ialias (cat "XAO output aliases a build input: " ialias))
+           (bind-ok (calias cerr1) (xal-output-cache-alias out-elf store-dir0 nil nil nil))
+           (fail-if calias)
+           (bind (pstat pdir kp0 _sec sinfo _sfp) (xal-preflight-build-ex store-dir0 out-elf (if ver-ir 'fd-ro 'fd)))
+           (fail-when (eq pstat 'bad-entry)
+             (xal-sc-fail strict "Stdlib cache store entry is a symlink or not a regular single-link EUID-owned file (remove that entry; the store directory itself is valid)"))
+           (store-dir
+             (cond
+               ((eq pstat 'ok) pdir)
+               (ver-ir (xal-prepare-cache-dir-ro store-dir0))
+               (t (xal-prepare-cache-dir store-dir0))))
+           (fail-when (or (eq pstat 'bad-cache) (null store-dir))
+             (xal-sc-fail strict "Stdlib cache store must be a private mode-0700 user-owned non-symlink directory"))
+           (fail-when (eq pstat 'bad-key) (xal-sc-fail strict "Cannot establish private mode-0600 HMAC authentication key outside stdlib cache store"))
+           (fail-when (eq pstat 'bad-out) "Cannot stage output under untrusted directory")
+           (bind (_s kp serr1) (if (stringp kp0) (values nil kp0 nil) (xal-resolve-cache-secret-with-path)))
+           (fail-if (xal-sc-fail strict serr1)))
          (xal-sc-build-anchored upaths out-elf store-dir kp compiler-bin sinfo (if (fx> (len std-root0) 0) (or (xal-realpath-missing std-root0) std-root0) "")
            cli-bin0 ntgt tc-mode strict ver-ir wb-pair t-tot0))))))
 
 ;; True iff opened directory `fd` (consumed, with every ancestor fd this opens) is neither the inode `avoid` (the anchored
 ;; store's `dev:ino`) nor beneath it. The walk follows `openat(fd, "..", O_DIRECTORY|O_NOFOLLOW)` to the root like
-;; `xal-sc-anc-ok-p`, so a symlinked or bind-mounted route into the store is caught by inode identity, not by spelling;
-;; an unopenable directory, an empty `avoid`, or a chain deeper than 64 fails closed.
+;; `xal-sc-anc-ok-p`, so a symlinked or bind-mounted route into the store is caught by inode identity, not by spelling. Only
+;; the inode of `/` ends the walk: a directory bind-mounted onto its own child also equals its parent. A negative `fd`, an
+;; unopenable directory, an empty `avoid`, or a chain deeper than 64 fails closed.
 (def- xal-sc-fd-outside-p ((fd i64) (avoid str) (depth i64)) -> bool (!fs !try)
-  (let* ((st (xal-sc-fstat fd))
-         (bad (or (null st) (fx= (len avoid) 0) (fx>= depth 64) (equal (xal-sc-di st) avoid)))
-         (pfd (if bad -1 (fd-openat fd ".." 576 0))) (ps (xal-sc-fstat pfd))
-         (_c (if (fx>= fd 0) (fd-close fd) 0)))
-    (cond ((or bad (null ps)) (progn (if (fx>= pfd 0) (fd-close pfd) 0) nil))
-          ((equal (xal-sc-di ps) (xal-sc-di st)) (progn (fd-close pfd) t))
-          (t (xal-sc-fd-outside-p pfd avoid (fx+ depth 1))))))
+  (if (fx< fd 0) nil
+    (let* ((st (xal-sc-fstat fd))
+           (bad (or (null st) (fx= (len avoid) 0) (fx>= depth 64) (equal (xal-sc-di st) avoid)))
+           (pfd (if bad -1 (fd-openat fd ".." 576 0))) (ps (xal-sc-fstat pfd)) (_c (fd-close fd)))
+      (cond ((fx< pfd 0) nil)
+            ((null ps) (progn (fd-close pfd) nil))
+            ((and (xal-sc-same-ino-p ps st) (xal-sc-root-ino-p st)) (progn (fd-close pfd) t))
+            (t (xal-sc-fd-outside-p pfd avoid (fx+ depth 1)))))))
 (def- xal-sc-path-outside-p ((path str) (avoid str)) -> bool (!fs !try)
   (xal-sc-fd-outside-p (fd-open path 576 0) avoid 0))
+(def- xal-sc-same-ino-p (a b) -> bool (and (vecp a) (vecp b) (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1))))
+(def- xal-sc-root-ino-p (st) -> bool (!fs !try)
+  (let* ((rfd (fd-open "/" 576 0)) (rs (xal-sc-fstat rfd)) (_c (if (fx>= rfd 0) (fd-close rfd) 0))) (xal-sc-same-ino-p rs st)))
 
-;; True iff a file created in private `dir` can actually execute, proven by running a mode-0700 `#!/bin/sh` probe and
-;; unlinking it again. Mode bits cannot answer this, because a `noexec` mount refuses `execve` -- including through
-;; `/proc/self/fd/<n>`, the handle the pinned compiler runs through -- while the file still looks executable on disk.
-(def- xal-sc-dir-exec-p ((dir str)) -> bool (!io !fs !exec !try)
-  (let* ((p (xal-path-join dir (cat ".exec_probe_" (xal-sc-rand-tag))))
-         (w (xal-sc-fd-atomic-write dir p "#!/bin/sh\nexit 0\n" 448))
-         (r (if w (xa-try (lambda () (sys-exec (list p) ""))) nil))
-         (_u (xa-try (lambda () (sys-unlink p)))))
+;; True iff a file created in pinned private directory fd `dfd` can actually execute, proven by creating a mode-0700
+;; `#!/bin/sh` probe via `fd-openat` on `dfd`, running `/proc/<pid>/fd/<dfd>/<nm>` (parent's open fd so `/bin/sh` can
+;; read its script without re-traversing any parent path), and unlinking via `fd-unlinkat`.
+(def- xal-sc-dir-exec-p ((dfd i64)) -> bool (!io !fs !exec !try)
+  (let* ((pid (if (fx>= dfd 0) (xal-readlink-quiet "/proc/self") nil))
+         (nm (cat ".exec_probe_" (xal-sc-rand-tag)))
+         (fd (if (stringp pid) (fd-openat dfd nm (fxor 1 (fxor 4 (fxor 8 64))) 448) -1))
+         (body "#!/bin/sh\nexit 0\n")
+         (wr (if (fx>= fd 0) (fd-pwrite fd body 0) -1))
+         (_c (if (fx>= fd 0) (fd-close fd) 0))
+         (r (if (fx= wr (len body)) (xa-try (lambda () (sys-exec (list (cat "/proc/" pid "/fd/" (str dfd) "/" nm)) ""))) nil))
+         (_u (if (fx>= fd 0) (fd-unlinkat dfd nm 0) 0)))
     (and r (eq (at r 0) 'ok) (fx= (car (at r 1)) 0))))
 
-;; Try one scratch base for `--stdlib-cache-verify-ir`, returning a private mode-0700 directory or nil. A base that is not
-;; absolute, does not exist, or sits at or under the store is rejected BEFORE anything is created, so the linker's cold verify
-;; build never writes into the store even when `TMPDIR` names it; the created directory is then re-checked by inode (the base
-;; may have been swapped since) and must pass the exec probe, otherwise it is removed and the caller falls through.
-(def- xal-sc-ro-scratch-try ((base any) (avoid str)) -> any (!io !fs !exec !try)
-  (let* ((canon (if (and (stringp base) (xal-abs-path-p base) (not (xal-has-bad-ctrl-p base))) (xal-realpath-missing base) nil))
-         (mk (if (and canon (xal-sc-path-outside-p canon avoid))
-               (xa-try (lambda () (bind (d e) (xal-mktemp-dir-in "xa_sc_build" canon) (vec d e)))) nil))
-         (d (if (and mk (eq (at mk 0) 'ok) (null (at (at mk 1) 1))) (at (at mk 1) 0) nil)))
-    (if (and (stringp d) (xal-sc-path-outside-p d avoid) (xal-sc-dir-exec-p d))
-      d
-      (progn (if (stringp d) (xal-rm-temp-dir d) nil) nil))))
-(def- xal-sc-ro-scratch-loop ((bases (list any)) (avoid str)) -> any (!io !fs !exec !try)
-  (if (null bases) nil (let ((d (xal-sc-ro-scratch-try (car bases) avoid))) (if d d (xal-sc-ro-scratch-loop (cdr bases) avoid)))))
+;; Parse current EUID as a non-negative fixnum, or -1 if unreadable.
+(def- xal-sc-euid-int () -> i64 (!fs-ro !try)
+  (let ((me (xal-read-proc-euid)))
+    (if (and (stringp me) (fx> (len me) 0)) (xal-sc-dec me 0 (len me) 0) -1)))
 
-;; Choose the scratch directory for `--stdlib-cache-verify-ir`: `TMPDIR` when it is usable, else `/tmp`, else `HOME`,
+;; Directory `st` owned by `euid`, and (`-priv-`) mode 0700, or 2700 when a setgid parent passes its group on.
+(def- xal-sc-own-dir-p (st (euid i64)) -> bool (and (vecp st) (fx= (at st 2) euid) (fx= (fxand (at st 3) 61440) 16384)))
+(def- xal-sc-priv-dir-p (st (euid i64)) -> bool (and (xal-sc-own-dir-p st euid) (xal-sc-mode-is-p st 16384 448 1472)))
+;; Set already-opened, inode-verified directory fd `fd` to mode 0700 through `/proc/<pid>/fd/<fd>` with zero name lookup.
+;; There is no `fchmod` builtin, so this forks `/bin/chmod` only when owner bits are missing, and callers re-fstat `fd`.
+(def- xal-sc-chmod700-fd ((fd i64)) -> any (!fs-ro !exec !try)
+  (let ((pid (xal-readlink-quiet "/proc/self")))
+    (if (and (fx>= fd 0) (stringp pid))
+      (xa-try (lambda () (sys-exec (list "/bin/chmod" "0700" (cat "/proc/" pid "/fd/" (str fd))) "")))
+      nil)))
+
+;; Native mode-0700 private temporary directory creation under absolute `base` via `O_DIRECTORY|O_NOFOLLOW` (`576`),
+;; `fd-mkdirat`, `fd-fstatat`, and `fd-openat`; zero forks unless the umask masks owner bits. Returns a pinned handle
+;; `#(path bfd nm dfd dev ino euid)` whose retained descriptors and `(dev, ino, uid)` identity pin every cleanup step without
+;; path reopens or `/bin/rm -rf`. A created directory that fails any check is removed again (while `nm` is still its inode).
+;; Shell-free fallback invoking `/bin/mkdir -m 0700` directly inside already-pinned parent fd `bfd` via `/proc/<pid>/fd`
+;; when the caller's umask masked owner-read (`0400`), with zero `/bin/sh`, zero `PATH` lookup, and zero `$TMPDIR` reopen.
+(def- xal-sc-mktemp-umask-fallback ((bfd i64) (base-clean str) (pfx str) (euid i64)) -> any (!io !fs !exec !try)
+  (let* ((pid (xal-readlink-quiet "/proc/self"))
+         (nm (cat pfx "." (sub (xal-sc-rand-tag) 0 12)))
+         (r (if (stringp pid)
+              (xa-try (lambda ()
+                        (sys-exec (list "/bin/mkdir" "-m" "0700" "--" (cat "/proc/" pid "/fd/" (str bfd) "/" nm)) "")))
+              nil))
+         (ok (and r (eq (at r 0) 'ok) (fx= (car (at r 1)) 0)))
+         (st (if ok (fd-fstatat bfd nm 1) -1))
+         (dfd (if (and ok (xal-sc-own-dir-p st euid)) (fd-openat bfd nm 576 0) -1))
+         (dst (xal-sc-fstat dfd)))
+    (if (and (xal-sc-same-ino-p dst st) (xal-sc-priv-dir-p dst euid))
+      (vec (xal-path-join base-clean nm) bfd nm dfd (at st 0) (at st 1) euid)
+      (progn (if (fx>= dfd 0) (fd-close dfd) 0)
+             (if (and ok (vecp st) (xal-sc-same-ino-p (fd-fstatat bfd nm 1) st)) (fd-unlinkat bfd nm 512) 0)
+             nil))))
+(def- xal-sc-mktemp-try ((bfd i64) (base-clean str) (pfx str) (euid i64) (tries i64)) -> any (!io !fs !exec !try)
+  (if (fx<= tries 0) nil
+    (let* ((nm (cat pfx "." (sub (xal-sc-rand-tag) 0 12)))
+           (rc (fd-mkdirat bfd nm 448)))
+      (cond
+        ((fx= rc -17) (xal-sc-mktemp-try bfd base-clean pfx euid (fx- tries 1)))
+        ((not (fx= rc 0)) nil)
+        (t (let* ((st (fd-fstatat bfd nm 1))
+                  (dfd (if (xal-sc-own-dir-p st euid) (fd-openat bfd nm 576 0) -1))
+                  (dst0 (xal-sc-fstat dfd))
+                  (_m (if (and (xal-sc-same-ino-p dst0 st) (xal-sc-own-dir-p dst0 euid) (not (xal-sc-priv-dir-p dst0 euid)))
+                        (xal-sc-chmod700-fd dfd) nil))
+                  (dst (if _m (xal-sc-fstat dfd) dst0)))
+             (if (and (xal-sc-same-ino-p dst st) (xal-sc-priv-dir-p dst euid))
+               (vec (xal-path-join base-clean nm) bfd nm dfd (at st 0) (at st 1) euid)
+               (let ((unreadable (and (fx< dfd 0) (xal-sc-own-dir-p st euid) (fx= (fxand (at st 3) 256) 0))))
+                 (if (fx>= dfd 0) (fd-close dfd) 0)
+                 (if (or (not (vecp st)) (xal-sc-same-ino-p (fd-fstatat bfd nm 1) st)) (fd-unlinkat bfd nm 512) 0)
+                 (if unreadable (xal-sc-mktemp-umask-fallback bfd base-clean pfx euid) nil)))))))))
+(def xal-sc-mktemp-dir-in ((pfx str) (base str)) (!io !fs !exec !try)
+  (let ((euid (xal-sc-euid-int)))
+    (if (or (fx< euid 0) (fx= (len base) 0) (not (fx= (at base 0) 47)) (xal-has-bad-ctrl-p base))
+      (values nil "Failed to create private temporary directory")
+      (let* ((bc (xal-strip-trail-slashes base))
+             (bfd (fd-open bc 576 0))
+             (h (if (fx>= bfd 0) (xal-sc-mktemp-try bfd bc pfx euid 16) nil)))
+        (if (vecp h) (values h nil)
+          (progn (if (fx>= bfd 0) (fd-close bfd) 0)
+                 (values nil "Failed to create private temporary directory")))))))
+;; Private build dir of a normal build under canonical `$TMPDIR` (which may itself be a symlink; the `O_NOFOLLOW` opener only
+;; ever sees the resolved path, as on the `verify-ir` route), else under canonical `/tmp` when `$TMPDIR` is unusable.
+(def xal-sc-mktemp-dir ((pfx str) (tv any)) (!io !fs !exec !try)
+  (let ((td (if (and (stringp tv) (xal-abs-path-p tv) (not (xal-has-bad-ctrl-p tv))) (xal-realpath-missing tv) nil)))
+    (bind (h _e) (if (stringp td) (xal-sc-mktemp-dir-in pfx td) (values nil nil))
+      (if (vecp h) (values h nil) (xal-sc-mktemp-dir-in pfx (or (xal-realpath-missing "/tmp") "/tmp"))))))
+
+;; Native fd-pinned recursive directory cleanup via `fd-fstatat`, `fd-openat` (`O_DIRECTORY|O_NOFOLLOW`), `fd-readdir`, and
+;; `fd-unlinkat`; never invokes path-based `/bin/rm`. Like `rm -rf`, one entry that cannot be removed never strands its
+;; siblings: the walk goes on and the result is nil. Each level holds one fd, bounded at 64 levels.
+(def- xal-sc-rm-dir-fd ((dfd i64) ents (euid i64) (depth i64) (ok bool)) -> bool (!fs !exec !try)
+  (if (null ents) ok
+    (let* ((nm (car ents)) (st (fd-fstatat dfd nm 1))
+           (r (cond ((not (vecp st)) (fx= st -2))
+                    ((fx= (fxand (at st 3) 61440) 16384) (xal-sc-rm-subdir dfd nm st euid depth))
+                    (t (let ((rc (fd-unlinkat dfd nm 0))) (or (fx= rc 0) (fx= rc -2)))))))
+      (xal-sc-rm-dir-fd dfd (cdr ents) euid depth (and r ok)))))
+;; Empty and remove subdirectory `nm` (state `st`) of `dfd`, restoring owner bits ONLY via open `cfd` (zero name-based
+;; `chmod`). For an unreadable (e.g. mode-0000) owned subdir, try direct inode-checked `rmdir` (removes empty mode-0000
+;; dirs with zero `chmod`); a non-empty unreadable subdir fails closed (`nil`) without stranding siblings.
+(def- xal-sc-rm-subdir ((dfd i64) (nm str) (st vec) (euid i64) (depth i64)) -> bool (!fs !exec !try)
+  (let* ((own (and (fx= (at st 2) euid) (fx< depth 64)))
+         (cfd (if own (fd-openat dfd nm 576 0) -1)))
+    (if (and own (fx< cfd 0))
+      (and (xal-sc-same-ino-p (fd-fstatat dfd nm 1) st) (fx= (fd-unlinkat dfd nm 512) 0))
+      (let* ((cst (xal-sc-fstat cfd))
+             (same (and (xal-sc-same-ino-p cst st) (xal-sc-own-dir-p cst euid)))
+             (_m (if (and same (not (fx= (fxand (at cst 3) 448) 448))) (xal-sc-chmod700-fd cfd) nil))
+             (ents (if same (fd-readdir cfd) -1))
+             (ok (and (or (null ents) (pairp ents)) (xal-sc-rm-dir-fd cfd ents euid (fx+ depth 1) t)))
+             (_c (if (fx>= cfd 0) (fd-close cfd) 0)))
+        (and ok (xal-sc-same-ino-p (fd-fstatat dfd nm 1) st) (fx= (fd-unlinkat dfd nm 512) 0))))))
+;; Remove pinned temp dir `h`, always closing both of its descriptors; nil when its `(dev, ino, euid)` pin no longer matches
+;; (nothing is touched) or when any entry could not be removed.
+(def xal-sc-rm-temp-dir (h) -> bool (!fs !exec !try)
+  (if (not (and (vecp h) (fx>= (vec-len h) 7))) nil
+    (let* ((bfd (at h 1)) (nm (at h 2)) (dfd (at h 3)) (pin (vec (at h 4) (at h 5))) (euid (at h 6))
+           (cst (fd-fstatat bfd nm 1)) (dst (xal-sc-fstat dfd))
+           (pin-ok (and (xal-sc-same-ino-p cst pin) (xal-sc-own-dir-p cst euid) (xal-sc-same-ino-p dst pin) (xal-sc-own-dir-p dst euid)))
+           (_m (if (and pin-ok (not (fx= (fxand (at dst 3) 448) 448))) (xal-sc-chmod700-fd dfd) nil))
+           (ents (if pin-ok (fd-readdir dfd) -1))
+           (body-ok (and (or (null ents) (pairp ents)) (xal-sc-rm-dir-fd dfd ents euid 0 t)))
+           (_cd (if (fx>= dfd 0) (fd-close dfd) 0))
+           (rm-ok (and body-ok (xal-sc-same-ino-p (fd-fstatat bfd nm 1) pin) (fx= (fd-unlinkat bfd nm 512) 0)))
+           (_cb (if (fx>= bfd 0) (fd-close bfd) 0)))
+      rm-ok)))
+
+;; Try one scratch base for `--stdlib-cache-verify-ir`, returning a pinned mode-0700 handle or nil. Opens the base fd ONCE
+;; and verifies it lies outside the store BEFORE creating anything on that same open fd (zero close/reopen TOCTOU).
+(def- xal-sc-ro-scratch-try ((base any) (avoid str)) -> any (!io !fs !exec !try)
+  (let* ((euid (xal-sc-euid-int))
+         (canon (if (and (fx>= euid 0) (stringp base) (xal-abs-path-p base) (not (xal-has-bad-ctrl-p base)))
+                  (xal-realpath-missing base) nil))
+         (bc (if (stringp canon) (xal-strip-trail-slashes canon) nil))
+         (bfd (if (stringp bc) (fd-open bc 576 0) -1))
+         (out-ok (and (fx>= bfd 0) (xal-sc-fd-outside-p (fd-openat bfd "." 576 0) avoid 0)))
+         (h (if out-ok (xal-sc-mktemp-try bfd bc "xa_sc_build" euid 16) nil)))
+    (if (and (vecp h) (xal-sc-fd-outside-p (fd-openat (at h 3) "." 576 0) avoid 0) (xal-sc-dir-exec-p (at h 3)))
+      h
+      (progn
+        (cond
+          ((vecp h) (xal-sc-rm-temp-dir h))
+          ((fx>= bfd 0) (fd-close bfd))
+          (t 0))
+        nil))))
+(def- xal-sc-ro-scratch-loop ((bases (list any)) (avoid str)) -> any (!io !fs !exec !try)
+  (if (null bases) nil (let ((h (xal-sc-ro-scratch-try (car bases) avoid))) (if h h (xal-sc-ro-scratch-loop (cdr bases) avoid)))))
+
+;; Choose the pinned scratch handle for `--stdlib-cache-verify-ir`: `TMPDIR` when it is usable, else `/tmp`, else `HOME`,
 ;; requiring in every case a private directory outside the store inode `avoid` that can execute the pinned compiler
-;; snapshot. Normal builds keep the plain `xal-mktemp-dir` route, so the warm path pays nothing for this.
+;; snapshot. Normal builds keep the plain `xal-sc-mktemp-dir` route, so the warm path pays nothing for this.
 (def- xal-sc-ro-scratch-dir ((avoid str)) -> any (!io !fs !exec !try)
   (xal-sc-ro-scratch-loop (list (xal-getenv "TMPDIR") "/tmp" (xal-getenv "HOME")) avoid))
 
 ;; Fd-anchored build: open the compiler, anchor the verified store directory + HMAC key, pin the compiler snapshot as an
-;; fd execution handle, hash the running linker/CLI images, build in a private temp dir, and close every fd on every path.
-;; A `--stdlib-cache-verify-ir` build gets its scratch dir from `xal-sc-ro-scratch-dir`, because that directory holds the
+;; fd execution handle, hash the running linker/CLI images, build in a pinned private temp dir, and close every fd on every path.
+;; A `--stdlib-cache-verify-ir` build gets its scratch handle from `xal-sc-ro-scratch-dir`, because that directory holds the
 ;; executable compiler snapshot and must therefore sit outside the store on an executable mount. Interface-slice
 ;; limitations (`[xif-unsupported]`) become the typed bypass; the CLI recompiles from raw source.
 (def- xal-sc-build-anchored ((upaths xal-StrList) (out-elf str) (store-path str) (kp any) (compiler-bin str) sinfo (std-root str)
                              (cli-bin0 str) (ntgt str) (tc-mode str) (strict bool) (ver-ir bool) (wb-pair xal-IntPair) (t0 i64)) (!io !fs !exec !actors !try)
   (let* ((canon (or (xal-realpath-missing compiler-bin) compiler-bin)) (cfd (fd-open canon 448 0))
          (an (xal-sc-anchor store-path kp cfd)) (sd (cat "/proc/self/fd/" (str (at an 0))))
-         (bdir (if ver-ir (xal-sc-ro-scratch-dir (xal-sc-di (xal-sc-fstat (at an 0))))
-                 (let ((bdr (xa-try (lambda () (bind (d e) (xal-mktemp-dir "xa_sc_build") (vec d e))))))
-                   (if (and (eq (at bdr 0) 'ok) (null (at (at bdr 1) 1))) (at (at bdr 1) 0) nil))))
+         (bh (if ver-ir (xal-sc-ro-scratch-dir (xal-sc-di (xal-sc-fstat (at an 0))))
+               (let ((bdr (xa-try (lambda () (bind (h e) (xal-sc-mktemp-dir "xa_sc_build" (xal-getenv "TMPDIR")) (vec h e))))))
+                 (if (and (eq (at bdr 0) 'ok) (null (at (at bdr 1) 1))) (at (at bdr 1) 0) nil))))
+         (pid (xal-readlink-quiet "/proc/self"))
+         (bdir (if (and (vecp bh) (stringp pid)) (cat "/proc/" pid "/fd/" (str (at bh 3))) nil))
          (pin (if (at an 3) (vec nil nil -1 (xal-sc-fail strict (at an 3))) (xal-sc-pin-executable sd (at an 1) "compiler" canon cfd (at an 2) strict ver-ir bdir)))
          (_c0 (if (fx>= cfd 0) (fd-close cfd) 0)) (lnk-sha (xal-sc-image-sha "/proc/self/exe"))
          (cli-sha (if (fx> (len cli-bin0) 0) (xal-sc-image-sha cli-bin0) lnk-sha))
@@ -2314,17 +2863,19 @@
                                                           std-root ntgt tc-mode ver-ir wb-pair t0) (vec r e)))))))
          (err0 (if (eq (at tr 0) 'ok) (at (at tr 1) 1) (str (at tr 1))))
          (err (if (and err0 (string-eq-at err0 0 "[xif-unsupported]")) (cat "stdlib-cache-bypass: " err0) err0)))
-    (if (fx>= (at pin 2) 0) (fd-close (at pin 2)) 0) (if bdir (xal-rm-temp-dir bdir) nil) (if (fx>= (at an 0) 0) (fd-close (at an 0)) 0)
+    (if (fx>= (at pin 2) 0) (fd-close (at pin 2)) 0) (if (and (vecp bh) (not (xal-sc-rm-temp-dir bh))) (print-err (cat "[stdlib-cache] cannot completely remove private build dir " (at bh 0))) nil)
+    (if (fx>= (at an 0) 0) (fd-close (at an 0)) 0)
     (if err (xal-fail-staged sinfo err) (values (put (at (at tr 1) 0) 3 store-path) nil))))
 
 ;; Core body executing inside private temp dir `bdir` (always cleaned up by caller); `pin = #(comp-snap comp lnk cli strict)`.
-(def- xal-sc-build-in-bdir ((upaths xal-StrList) (out-elf str) (store-dir str) (secret str) (bdir str) stage-info (pin vec)
+(def- xal-sc-build-in-bdir ((upaths xal-StrList) (out-elf str) (store-dir str) (secret any) (bdir str) stage-info (pin vec)
                             (std-root str) (target str) (tc-mode str) (ver-ir bool) (wb-pair xal-IntPair) (t-tot0 i64)) (!io !fs !exec !actors !try)
-  (xal-let-chain (values nil) ((t-scan0 (sys-time-ns))
+  (xal-let-chain (xal-sc-syn-fail syn comp-snap bdir) ((t-scan0 (sys-time-ns)) (syn nil)
        (comp-snap (at pin 0)) (comp-sha (at pin 1)) (strict (at pin 4))
        (nw (if (fx<= (car wb-pair) 0) (xal-default-workers) (car wb-pair))) (bss (cdr wb-pair))
-       (bind-ok (urecs serr) (xal-sc-snapshot-sources upaths 0 bdir std-root nil)) (n-units (vec-len urecs))
-       (sums (xal-sc-scan-all-sums urecs 0 n-units nil)) (sum-v (apply vec sums))
+       (sctx (vec store-dir secret (at pin 2) strict ver-ir))
+       (bind-ok (urecs sums serr) (xal-sc-snapshot-sources upaths 0 bdir std-root sctx nil nil)) (n-units (vec-len urecs))
+       (sum-v (apply vec sums))
        (u-anals (xal-sc-extract-anals urecs 0 n-units nil)) (mowners (xal-sc-build-mod-owners urecs 0 n-units (map)))
        (risk (map-keys (xal-sc-gen-risk u-anals 0 n-units (at (xal-sc-global-counts u-anals 0 n-units (map) (vec (map) (map) (map) (map) (map))) 0) (map))))
        (fail-when (pairp risk) (cat "stdlib-cache-bypass: top-level macro invocation in " (at (at urecs (car risk)) 3) " may install expansion-time bindings"))
@@ -2357,11 +2908,15 @@
        (all-ord (xal-sc-range-list 0 n-units nil)) (npub (xal-sc-npub all-ord urecs 0))
        (pre-m (xal-sc-trim-inert-tail urecs u-anals n-units))
        (pre-ord (if (fx< pre-m n-units) (xal-sc-range-list 0 pre-m nil) all-ord))
-       (bind-ok (pp-full pp-hit pperr)
-         (if (fx> npub 0) (xal-sc-prelude-file pre-ord urecs comp-snap bdir nil pctx) (values nil nil nil)))
+       (bind-ok (pp-full pp-hit pre-info pperr)
+         (if (fx> npub 0) (xal-sc-prelude-file pre-ord urecs comp-snap bdir nil pctx) (values nil nil nil nil)))
+       (hdr-pp (if (and (vecp pre-info) (fx> (len (at pre-info 1)) 0))
+                 (vec bdir (at pre-info 1) (xal-path-join bdir (cat "hdr_" (xal-hash16 (at pre-info 1)) ".xmp")))
+                 nil))
        (bind-ok (lx xiferr)
-         (xal-sc-load-all-xifs urecs 0 n-units comp-snap bdir otel-p probe npub pp-full pctx
-           (vec (map) (map) (map) (map) (map) (if (and (fx> npub 0) pp-hit) 1 0) (if (and (fx> npub 0) (not pp-hit)) 1 0))))
+         (xal-sc-load-all-xifs urecs 0 n-units comp-snap bdir otel-p probe npub pp-full hdr-pp pre-info pctx
+           (vec (map) (map) (map) (map) (map) (if (and (fx> npub 0) pp-hit) 1 0) (if (and (fx> npub 0) (not pp-hit)) 1 0) pp-full nil)))
+       (pp-full-mat (at lx 7)) (syn (at lx 8))
        (pins-v (xal-dbase-pins (at lx 0) n-units))
        (gc (xal-sc-global-counts u-anals 0 n-units g0 (vec (map) (map) (map) (map) (map))))
        (cfg (vec comp-snap bdir store-dir secret target tc-mode ver-ir rt-fam kctx0))
@@ -2370,8 +2925,8 @@
        (xao-m0 (at sres 0)) (xis-m (at sres 1)) (cnt (at sres 3))
        ;; Layer-2-rejected stdlib units: raw-snapshot re-expansion against the active whole-program prelude + fresh XIF1
        (pp2-need (and (not (fx> npub 0)) (xal-sc-need-private-pp-p 0 n-units urecs xao-m0 npub)))
-       (bind-ok (pp2 pp2-hit pp2err)
-         (if pp2-need (xal-sc-prelude-file pre-ord urecs comp-snap bdir nil pctx) (values pp-full nil nil)))
+       (bind-ok (pp2 pp2-hit _pm2 pp2err)
+         (if pp2-need (xal-sc-prelude-file pre-ord urecs comp-snap bdir nil pctx) (values pp-full-mat nil nil nil)))
        (pre-hits (fx+ (at lx 5) (if (and pp2-need pp2-hit) 1 0)))
        (pre-misses (fx+ (at lx 6) (if (and pp2-need (not pp2-hit)) 1 0)))
        (bind-ok (px pxerr) (xal-sc-private-reexpand 0 n-units urecs xao-m0 pp2 npub comp-snap bdir otel-p (vec (at lx 0) (at lx 1) (at lx 2))))
@@ -2379,7 +2934,8 @@
        (all-xis-txt (if no-tc "" (xal-sc-cat-xis all-ord -1 xis-m nil)))
        (n-xis-leaves (if no-tc 0 (xal-sc-count-xis-leaves all-xis-txt 0 0)))
        (all-xis-path (if (fx> (len all-xis-txt) 0) (xal-path-join bdir "all_stdlib.xis") ""))
-       (_wx (if (fx> (len all-xis-path) 0) (xal-sc-fd-atomic-write bdir all-xis-path all-xis-txt 384) nil))
+       (fail-when (and (fx> (len all-xis-path) 0) (not (xal-sc-fd-atomic-write bdir all-xis-path all-xis-txt 384)))
+         (cat "Cannot write private XIS bundle: " all-xis-path))
        ;; Full-context compilation of user units & Layer-2-bypassed stdlib units in ONE precomputed whole-program context
        (bind-ok (xao-m1 remerr)
          (xal-sc-compile-remaining 0 n-units urecs px (xal-sc-ext-ctx all-ord sum-v (at px 0) n-units g0 u0 c0 (xal-dbase-pins (at px 0) n-units))

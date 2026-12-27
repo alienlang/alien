@@ -1379,28 +1379,32 @@
   (let ((k (fx/ 262144 (fx+ (len dir) 265))))
     (xal-vet-sized sbin bsd dir me names (if (fx< k 1) 1 k) acc)))
 
-;; Vet every entry of cache directory `dir`, then reap stale temps and old-format files:
+;; Vet every entry of cache directory `dir`, then (unless `no-reap` is true) reap stale temps and old-format files:
 ;; each name of a checked listing must be a regular, `me`-owned, non-group/world-writable,
 ;; nlink==1 file, or be gone from a second checked listing (concurrent links rename and
 ;; unlink `.tmp_*` entries at any time). Owner read is not required: an unreadable entry is a
 ;; cache miss that the next write replaces. Reaping is best effort.
-(def- xal-vet-and-reap-p ((sbin str) (bsd bool) (dir str) (me str)) -> bool (!fs-ro !exec)
+(def- xal-vet-and-reap-ex ((sbin str) (bsd bool) (dir str) (me str) (no-reap bool)) -> bool (!fs-ro !exec)
   (let ((names (xal-cache-names dir)))
     (and (not (eq names 'bad-cache))
          (xal-names-gone-p dir (xal-vet-names sbin bsd dir me names nil))
-         (bind (need-tmp need-old) (xal-scan-reap-needs-loop names nil nil)
-           (progn
-             (if (or need-tmp need-old)
-               (sys-exec
-                 (list "/bin/sh" "-c"
-                       (cat "umask 077; LC_ALL=C; export LC_ALL; directory=$1; me=$2; "
-                            (xal-bsd-host-script)
-                            (if need-tmp (xal-reap-stale-tmps-script) "")
-                            (if need-old (xal-reap-old-format-script) ""))
-                       "_" dir me)
-                 "")
-               nil)
-             t)))))
+         (if no-reap
+           t
+           (bind (need-tmp need-old) (xal-scan-reap-needs-loop names nil nil)
+             (progn
+               (if (or need-tmp need-old)
+                 (sys-exec
+                   (list "/bin/sh" "-c"
+                         (cat "umask 077; LC_ALL=C; export LC_ALL; directory=$1; me=$2; "
+                              (xal-bsd-host-script)
+                              (if need-tmp (xal-reap-stale-tmps-script) "")
+                              (if need-old (xal-reap-old-format-script) ""))
+                         "_" dir me)
+                   "")
+                 nil)
+               t))))))
+(def- xal-vet-and-reap-p ((sbin str) (bsd bool) (dir str) (me str)) -> bool (!fs-ro !exec)
+  (xal-vet-and-reap-ex sbin bsd dir me nil))
 
 ;; Split the directory check's report (`B` on a BSD host or `L`, the effective uid, then the
 ;; absolute directory) into `#(bsd uid dir)`; nil when the check failed (`rc`) or is malformed.
@@ -1583,8 +1587,10 @@
              path
              (xal-check-abs-symlink-hit (xal-path-join lcwd p)))))))))
 
-;; Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity, then reap stale temps and legacy cache files.
-(def xal-prepare-cache-dir (path) (!fs-ro !exec !try)
+;; Verify symlink-free prefixes, ancestor ownership/permissions, and 0700 private cache directory integrity;
+;; when `ro-p` is nil, creates the directory if missing and reaps stale temps/legacy files; when `ro-p` is true
+;; (`--stdlib-cache-verify-ir`), never creates, unlinks, or mutates anything inside `path`.
+(def- xal-prepare-cache-dir-ex (path (ro-p bool)) (!fs-ro !exec !try)
   ;; Strip trailing slashes and reject any symlinked prefix (incremental stack walk + logical $PWD) before touching disk.
   (if (or (null path) (fx= (len path) 0) (xal-has-bad-ctrl-p path) (not (null (xal-path-symlink-hit path))))
     nil
@@ -1594,7 +1600,7 @@
         nil
         ;; Every ancestor must resist directory-entry replacement by other users. The script
         ;; prints the xal-parse-dir-report line; only then are the entries vetted, and only a
-        ;; fully vetted directory is ever modified.
+        ;; fully vetted directory is ever modified (and never modified when `ro-p` is true).
         (let* ((check (cat
                         ;; C locale: byte-wise path patterns.
                         "set -eu; umask 077; LC_ALL=C; export LC_ALL; "
@@ -1603,17 +1609,19 @@
                         "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(_rp_m \"$1\"); chk_pfx "
                         "\"$directory\"; "
                         (xal-sh-me-script) (xal-check-ancestors-script)
-                        "[ -d \"$directory\" ] || _mkdir \"$directory\"; chk_pfx "
-                        "\"$directory\"; [ ! -L \"$directory\" ]; "
+                        (if ro-p "[ -d \"$directory\" ]; " "[ -d \"$directory\" ] || _mkdir \"$directory\"; ")
+                        "chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; "
                         "_ds=$(st '%u %a' \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; "
                         "{ [ \"$2\" = 700 ] || [ \"$2\" = 2700 ]; }; "
                         "_os=L; if xp_bsd; then _os=B; fi; "
                         "printf '%s%s%s' \"$_os\" \"$me\" \"$directory\""))
                (res (sys-exec (list "/bin/sh" "-c" check "_" cpath) ""))
                (rep (xal-parse-dir-report (car res) (cadr res))))
-          (if (and rep (xal-vet-and-reap-p "/usr/bin/stat" (at rep 0) (at rep 2) (at rep 1)))
+          (if (and rep (xal-vet-and-reap-ex "/usr/bin/stat" (at rep 0) (at rep 2) (at rep 1) ro-p))
             (at rep 2)
             nil))))))
+(def xal-prepare-cache-dir (path) (!fs-ro !exec !try) (xal-prepare-cache-dir-ex path nil))
+(def xal-prepare-cache-dir-ro (path) (!fs-ro !exec !try) (xal-prepare-cache-dir-ex path t))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Native POSIX Path Canonicalization & Zero-Fork Alias Verification
@@ -2019,9 +2027,11 @@
 
 ;; Native per-read check of an opened store entry (`fd-fstat` of the exact opened inode: zero forks, zero path reopen):
 ;; a regular mode-0600 file owned by the EUID, opened relative to the fd-verified EUID-owned 0700 store (only the EUID or
-;; root can create, link or rename entries there).
-(def- xal-sc-fd-ok-p ((fd i64)) -> bool (!fs-ro !try)
-  (let ((st (xal-sc-fstat fd))) (and (xal-sc-mode-is-p st 32768 384 384) (equal (str (at st 2)) (xal-read-proc-euid)))))
+;; root can create, link or rename entries there). Accepts cached integer `euid` when `>= 0` to avoid re-reading procfs.
+(def- xal-sc-fd-ok-p ((fd i64) (euid i64)) -> bool (!fs-ro !try)
+  (let ((st (xal-sc-fstat fd)))
+    (and (xal-sc-mode-is-p st 32768 384 384)
+         (if (fx>= euid 0) (fx= (at st 2) euid) (equal (str (at st 2)) (xal-read-proc-euid))))))
 
 ;; Validate the ancestors of OPENED directory `fd` (state `st`) through `openat(fd, "..", O_DIRECTORY|O_NOFOLLOW)` walks,
 ;; never re-walking a pathname: each must be a directory owned by the EUID or root, not group/world-writable unless
@@ -2050,29 +2060,45 @@
          (krd (if ok (xa-try (lambda () (fd-pread kfd (at ks 4) 0))) nil))
          (_c (progn (if (fx>= kfd 0) (fd-close kfd) 0) (if (fx>= kd 0) (fd-close kd) 0)))
          (raw (if (and krd (eq (at krd 0) 'ok) (stringp (at krd 1))) (at krd 1) "")) (sec (xal-trim-trail-lf raw (len raw))))
-    (if (and ok (fx>= (len sec) 32)) (vec dfd sec (xal-sc-fp cs) nil me)
+    (if (and ok (fx>= (len sec) 32))
+      (let ((st64 (bytes-hmac-sha256-init sec)))
+        (vec dfd (vec sec (sub st64 0 32) (sub st64 32 64) dfd (at ds 2)) (xal-sc-fp cs) nil me))
       (vec dfd "" "" "Cannot anchor the private stdlib cache store, HMAC key, or compiler through verified file descriptors" me))))
 
-;; Per-artifact HMAC-SHA256 over the domain tag, length-prefixed entry name, and exact payload bytes.
-(def- xal-sc-mac ((secret str) (name str) (payload str)) -> str
-  (xal-bytes-to-hex (hmac-sha256 secret (cat "ALNXSTD2-MAC\n" (xal-sc-lp name) payload))))
+;; Per-artifact HMAC-SHA256 over the domain tag, length-prefixed entry name, and exact payload bytes (zero-copy SHA-NI).
+;; Accepts either a precomputed auth context `#(secret ipad opad dfd euid)` or a raw `secret` string.
+(def- xal-sc-mac ((secret any) (name str) (payload str)) -> str
+  (let* ((ipad (if (vecp secret) (at secret 1) (sub (bytes-hmac-sha256-init secret) 0 32)))
+         (opad (if (vecp secret) (at secret 2) (sub (bytes-hmac-sha256-init secret) 32 64)))
+         (hdr (cat "ALNXSTD2-MAC\n" (xal-sc-lp name)))
+         (inner (bytes-sha256-from-midstate ipad hdr payload 64 32)))
+    (xal-bytes-to-hex (bytes-sha256-from-midstate opad "" inner 64 32))))
 
 ;; Typed authenticated read of one single-file `ALNXSTD2` container (`magic, 64-hex HMAC, payload`): `'missing` (ENOENT),
 ;; `(vec 'ok payload)`, or `(vec 'bad reason)` when present but rejected by type/owner/link/mode/size/HMAC checks.
-(def xal-sc-read-entry ((secret str) (store-dir str) (name str)) (!fs !exec !try)
-  (let ((fd (fd-open (xal-path-join store-dir name) 448 0)))
+(def xal-sc-read-entry ((secret any) (store-dir str) (name str)) (!fs !exec !try)
+  (let* ((dfd (if (vecp secret) (at secret 3) -1))
+         (euid (if (vecp secret) (at secret 4) -1))
+         (fd (if (fx>= dfd 0) (fd-openat dfd name 448 0) (fd-open (xal-path-join store-dir name) 448 0))))
     (if (fx< fd 0)
       (if (fx= fd -2) 'missing (vec 'bad (cat "open failed (errno " (str (fx- 0 fd)) ")")))
       (let* ((sz (fd-size fd))
-             (meta (and (fx>= sz 72) (fx<= sz 67108864) (xal-sc-fd-ok-p fd)))
-             (rd (if meta (xa-try (lambda () (fd-pread fd sz 0))) nil)) (_c (fd-close fd))
-             (raw (if (and rd (eq (at rd 0) 'ok) (stringp (at rd 1)) (fx= (len (at rd 1)) sz)) (at rd 1) nil)))
+             (meta (and (fx>= sz 72) (fx<= sz 67108864) (xal-sc-fd-ok-p fd euid)))
+             (hrd (if meta (xa-try (lambda () (fd-pread fd 72 0))) nil))
+             (hdr (if (and hrd (eq (at hrd 0) 'ok) (stringp (at hrd 1)) (fx= (len (at hrd 1)) 72)) (at hrd 1) nil))
+             (magic-ok (and hdr (string-eq-at hdr 0 "ALNXSTD2")))
+             (plen (fx- sz 72))
+             (prd (cond ((not magic-ok) nil) ((fx= plen 0) (vec 'ok "")) (t (xa-try (lambda () (fd-pread fd plen 72))))))
+             (_c (fd-close fd))
+             (pay (if (and prd (eq (at prd 0) 'ok) (stringp (at prd 1)) (fx= (len (at prd 1)) plen)) (at prd 1) nil)))
         (cond
           ((not meta) (vec 'bad "type/owner/link-count/mode/size check of the opened inode failed"))
-          ((null raw) (vec 'bad "short read"))
-          ((not (and (string-eq-at raw 0 "ALNXSTD2") (xal-sc-ct-eq (sub raw 8 72) (xal-sc-mac secret name (sub raw 72 sz)))))
+          ((null hdr) (vec 'bad "short read"))
+          ((not magic-ok) (vec 'bad "HMAC authentication failed"))
+          ((null pay) (vec 'bad "short read"))
+          ((not (xal-sc-ct-eq (sub hdr 8 72) (xal-sc-mac secret name pay)))
            (vec 'bad "HMAC authentication failed"))
-          (t (vec 'ok (sub raw 72 sz))))))))
+          (t (vec 'ok pay)))))))
 
 ;; Payload of a verified entry, else nil.
 (def xal-sc-ok-payload (r) -> any (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil))
@@ -2104,7 +2130,7 @@
           (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
 
 ;; Atomically publish ONE HMAC-authenticated single-file container (mode 0600) per store key.
-(def xal-sc-write-entry ((secret str) (store-dir str) (name str) (payload str)) -> bool (!io !fs !try)
+(def xal-sc-write-entry ((secret any) (store-dir str) (name str) (payload str)) -> bool (!io !fs !try)
   (xal-sc-fd-atomic-write store-dir (xal-path-join store-dir name) (cat "ALNXSTD2" (xal-sc-mac secret name payload) payload) 384))
 
 ;; FIPS 180-4 SHA-256 initial hash words H0..H7 as the 32-byte little-endian-word midstate `bytes-sha256-compress` resumes.
@@ -2133,7 +2159,12 @@
   (let ((fd (fd-open path 384 0)))
     (if (fx< fd 0) nil
       (let* ((sz (fd-size fd))
-             (d (if (fx< sz 0) nil (xal-sc-stream-loop fd -1 0 sz (xal-sc-sha-iv) "" sz)))
+             (d (cond ((fx< sz 0) nil)
+                      ((fx<= sz 4194304)
+                       (let ((rd (if (fx= sz 0) (vec 'ok "") (xa-try (lambda () (fd-pread fd sz 0))))))
+                         (if (and (eq (at rd 0) 'ok) (stringp (at rd 1)) (fx= (len (at rd 1)) sz))
+                           (xal-bytes-to-hex (bytes-sha256-slice "" (at rd 1) 0 sz)) nil)))
+                      (t (xal-sc-stream-loop fd -1 0 sz (xal-sc-sha-iv) "" sz))))
              (_c (fd-close fd)))
         d))))
 
@@ -2144,11 +2175,13 @@
 ;; route; never silently repaired). On a memo miss, `ver-ir` materializes only into private scratch `bdir` (writing ZERO
 ;; files to `store-dir`), while normal builds publish `_pinsnap_*` and `_pinfp_*` into `store-dir`. Returns
 ;; `#(exec-handle sha64 snap-fd err)`; `/proc/self/fd/<snap-fd>` binds every execution to that verified inode.
-(def xal-sc-pin-executable ((store-dir str) (secret str) (label str) (canon str) (cfd i64) (cfp str) (strict bool) (ver-ir bool) (bdir any)) -> vec (!io !fs !exec !try)
+(def xal-sc-pin-executable ((store-dir str) (secret any) (label str) (canon str) (cfd i64) (cfp str) (strict bool) (ver-ir bool) (bdir any)) -> vec (!io !fs !exec !try)
   (let* ((mname (cat "_pinfp_" (xal-hash16-multi (list "pin-v4" label canon cfp)) ".fp"))
          (hit (xal-sc-read-entry secret store-dir mname)) (rej (xal-sc-reject strict mname hit))
          (memo (let ((m (xal-sc-ok-payload hit))) (if (and m (fx> (len m) 65) (fx= (at m 64) 10)) m nil)))
-         (sfd (if memo (fd-open (xal-path-join store-dir (cat "_pinsnap_" (sub memo 0 64) ".bin")) 448 0) -1)))
+         (dfd (if (vecp secret) (at secret 3) -1))
+         (sname (if memo (cat "_pinsnap_" (sub memo 0 64) ".bin") ""))
+         (sfd (if memo (if (fx>= dfd 0) (fd-openat dfd sname 448 0) (fd-open (xal-path-join store-dir sname) 448 0)) -1)))
     (cond (rej (vec nil nil -1 rej))
       ((null memo) (if ver-ir (xal-sc-pin-materialize-ro bdir cfd strict) (xal-sc-pin-materialize store-dir secret mname cfd strict)))
       ((and (fx>= sfd 0) (equal (xal-sc-fp (xal-sc-fstat sfd)) (sub memo 65 (len memo)))) (vec (cat "/proc/self/fd/" (str sfd)) (sub memo 0 64) sfd nil))
@@ -2184,7 +2217,7 @@
 ;; to the same digest before the authenticated memo records its fingerprint (a fresh publication failing either check is
 ;; unlinked, never left sticky); any other publication failure (for example a filesystem without `RENAME_NOREPLACE`) is the
 ;; same typed outcome, never a hard build error.
-(def- xal-sc-pin-materialize ((store-dir str) (secret str) (mname str) (cfd i64) (strict bool)) -> vec (!io !fs !exec !try)
+(def- xal-sc-pin-materialize ((store-dir str) (secret any) (mname str) (cfd i64) (strict bool)) -> vec (!io !fs !exec !try)
   (let* ((tmp (xal-path-join store-dir (cat ".tmp_pin_" (xal-sc-rand-tag)))) (sz (fd-size cfd))
          (out (if (fx< sz 0) -1 (fd-open tmp (fxor 1 (fxor 4 (fxor 8 64))) 320)))
          (dig (if (fx< out 0) nil (xal-sc-stream-loop cfd out 0 sz (xal-sc-sha-iv) "" sz))) (wdi (xal-sc-di (xal-sc-fstat out)))
