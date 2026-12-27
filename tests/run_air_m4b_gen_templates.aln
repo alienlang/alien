@@ -126,14 +126,19 @@
 (def live-out-allowed-p (host live-out)
   (or (null live-out) (not (equal host "aarch64-apple-darwin"))))
 
+;; Probe sh/exec-p under xa-try so ELOOP/EACCES from sys-stat fail closed as nil instead of raising.
+(def try-exec-p (path) (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> bool (sh/exec-p path)))))
+    (and (eq (at r 0) 'ok) (at r 1))))
+
 ;; Allow executable slash paths containing spaces; reject empty or non-executable multi-token compiler values.
-(def resolve-cc-value (raw) (!fs-ro !exec)
+(def resolve-cc-value (raw) (!fs-ro !exec !try)
   (let ((has-ws (or (not (fx= (string-find raw " " 0) -1)) (not (fx= (string-find raw "\t" 0) -1)))))
     (cond
       ((fx= (len raw) 0) (cons nil "DARWIN_CC/CC is empty"))
       ((not (fx= (string-find raw "/" 0) -1))
        (cond
-         ((sh/exec-p raw) (cons t raw))
+         ((try-exec-p raw) (cons t raw))
          (has-ws (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
          (t (cons nil (cat "compiler not executable: " raw)))))
       (has-ws (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
@@ -141,7 +146,7 @@
            (if (stringp w) (cons t w) (cons nil (cat "compiler not found in PATH: " raw))))))))
 
 ;; Resolve the Darwin C linker driver, preferring DARWIN_CC over CC (matching Makefile).
-(def resolve-darwin-cc () (!fs-ro !exec)
+(def resolve-darwin-cc () (!fs-ro !exec !try)
   (resolve-cc-value (env-nonempty "DARWIN_CC" (env-nonempty "CC" "cc"))))
 
 ;; Minimal Mach-O CLI entrypoint for the Darwin live generator; supports only xa-air-m4b-gen-templates-to.
@@ -163,7 +168,7 @@
     "      (t (progn (print-err \"ERROR: Darwin live generator supports only xa-air-m4b-gen-templates-to\") 2)))))\n"))
 
 ;; Compile and link the live template generator natively on Darwin arm64 Mach-O from one combined source file.
-(def build-live-darwin (comp src tmp out) (!fs-ro !exec)
+(def build-live-darwin (comp src tmp out) (!fs-ro !exec !try)
   (let ((cc-r (resolve-darwin-cc)))
     (if (not (car cc-r))
       (vec 2 "" (cdr cc-r))
@@ -179,7 +184,7 @@
             (if (fx= (at l 0) 0) l (vec (at l 0) "" (cat "link: " (cmd-output l))))))))))
 
 ;; Build the live compiler at out for host from the stubbed source plus the generator.
-(def build-live (comp host stubbed tmp out) (!fs !fs-ro !exec)
+(def build-live (comp host stubbed tmp out) (!fs !fs-ro !exec !try)
   (let ((src (sh/path-join tmp "live.aln"))
         (darwin-p (equal host "aarch64-apple-darwin")))
     (progn
@@ -304,16 +309,20 @@
                      (str bytes) " B total); run make assemble"))
          0)))))
 
-;; Verify resolve-cc-value accepts an executable inside a directory whose path contains spaces.
-(def cc-space-path-ok () (!fs !fs-ro !exec)
+;; Verify resolve-cc-value accepts executable paths with spaces and fails closed on a symlink loop (ELOOP).
+(def cc-space-path-ok () (!fs !fs-ro !exec !try)
   (let ((td (sh/mktemp-dir "cc-space")))
     (if (null td)
       nil
       (let* ((dir (cat td "/dir with space"))
              (bin (cat dir "/cc"))
+             (loop (cat td "/loop"))
              (_mk (sh/mkdir-p dir))
              (_wr (bytes-write-file "#!/bin/sh\nexit 0\n" bin 493))
-             (ok (equal (resolve-cc-value bin) (cons t bin))))
+             (ln (sh/exec-cmd (list "ln" "-s" loop loop) ""))
+             (ok (and (equal (resolve-cc-value bin) (cons t bin))
+                      (fx= (at ln 0) 0)
+                      (not (car (resolve-cc-value loop))))))
         (sh/rm-rf td)
         ok))))
 
@@ -340,7 +349,7 @@
          (ws (parse-lisp (darwin-live-main-src)))
          (wrap-ok (and (pairp ws) (null (cdr ws)))))
     (if (and host-ok live-ok cc-ok wrap-ok)
-      (progn (print "[PASS] run_air_m4b_gen_templates self-test (19 cases)") 0)
+      (progn (print "[PASS] run_air_m4b_gen_templates self-test (20 cases)") 0)
       (progn (print "FAIL: run_air_m4b_gen_templates self-test") 1))))
 
 ;; Validate inputs, generate the regions in a private temp dir, then check or rewrite the shard modules.
