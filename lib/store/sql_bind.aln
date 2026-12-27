@@ -332,10 +332,6 @@
   (def- agg-walk-list ((es (list Expr)) (aa AggAcc)) -> AggAcc
     (if (null es) aa (agg-walk-list (cdr es) (agg-walk (car es) aa))))
 
-  ;; Aggregate calls in e outside subqueries, appended to acc without duplicates.
-  (def- collect-aggs ((e Expr) (acc (list Expr))) -> (list Expr)
-    (collect-aggs-list (list e) acc))
-
   ;; Aggregate calls of a list of expressions appended to acc in first-occurrence order without duplicates, in time
   ;; linear in the calls (a membership map instead of a list search per call).
   (def- collect-aggs-list ((es (list Expr)) (acc (list Expr))) -> (list Expr)
@@ -415,7 +411,7 @@
   (def- (bind-func val) ((e Expr) (cx (Bctx val)) (rem i64)) -> (values (BExpr val) i64)
     (match e
       ((EFunc name args dist star)
-       (let ((ac (agg-code name (length args) star)))
+       (let* ((n (length args)) (ac (agg-code name n star)))
          (cond
            ((fx< ac 0) (fail (cat "wrong number of arguments to function " name "()")))
            ((fx> ac 0)
@@ -423,7 +419,7 @@
               ((Bctx _sc _s _c ok _w _al lv op cm)
                (cond
                  ((not op) (fail (cat "misuse of aggregate: " name "()")))
-                 ((and dist (not (fx= (length args) 1))) (fail "DISTINCT aggregates must have exactly one argument"))
+                 ((and dist (not (fx= n 1))) (fail "DISTINCT aggregates must have exactly one argument"))
                  (t
                   (bind (bargs r1) (bind-list args (cx-opos (cx-aggok cx nil) nil) nil rem)
                     (let* ((od (outer-depth bargs))
@@ -435,8 +431,7 @@
                         (t (values (BOuterAgg 0 e (AggSpec ac bargs dist)) r1))))))))))
            (dist (fail "DISTINCT aggregates must have exactly one argument"))
            (star (fail (cat "wrong number of arguments to function " name "()")))
-           (t (let* ((spec (scalar-spec name))
-                     (n (length args)))
+           (t (let ((spec (scalar-spec name)))
                 (cond
                   ((fx= (at spec 0) 0) (fail (cat "no such function: " name)))
                   ((or (fx< n (at spec 1)) (and (fx>= (at spec 2) 0) (fx> n (at spec 2))))
@@ -452,15 +447,23 @@
       (bind (b r1) (bind-expr (car es) cx rem)
         (bind-list (cdr es) cx (cons b acc) r1))))
 
-  ;; Comparison node with the affinity SQLite applies to both operands.
+  ;; Comparison node with the affinity SQLite applies to both operands. A constant beside a
+  ;; column always ends up on the right, under the mirror operator: both operands are inert, so
+  ;; nothing reorders, and every scan path downstream only has to recognize one shape.
   (def- (mk-cmp val) ((op i64) (a (BExpr val)) (b (BExpr val))) -> (BExpr val)
-    (BCmp op a b (cmp-aff (bexpr-aff a) (bexpr-aff b))))
+    (let ((aff (cmp-aff (bexpr-aff a) (bexpr-aff b))))
+      (match a
+        ((BConst _v) (match b ((BCol _d _i _f) (if (and (fx>= op 7) (fx<= op 12))
+                                                 (BCmp (case op ((9) 11) ((10) 12) ((11) 9) ((12) 10) (else op)) b a aff)
+                                                 (BCmp op a b aff))) (_ (BCmp op a b aff))))
+        (_ (BCmp op a b aff)))))
 
   ;; IN list node; an all-constant list becomes a precomputed key set.
   (def- (mk-inlist val) ((ops (BindOps val)) (x (BExpr val)) (items (list (BExpr val))) (neg bool)) -> (BExpr val)
     (let ((aff (bexpr-aff x)))
       (if (all-const items)
-        (BInSet x (const-keys ops items aff (map)) (any-null-const ops items) (if (null items) 1 0) aff neg)
+        (bind (keys hasnull) (const-keys ops items aff (map) nil)
+          (BInSet x keys hasnull (if (null items) 1 0) aff neg))
         (BInList x items aff neg))))
 
   ;; True when every expression is a constant.
@@ -470,20 +473,17 @@
       ((match (car es) ((BConst _v) t) (_ nil)) (all-const (cdr es)))
       (t nil)))
 
-  ;; True when a constant list holds NULL.
-  (def- (any-null-const val) ((ops (BindOps val)) (es (list (BExpr val)))) -> bool
-    (cond
-      ((null es) nil)
-      ((match (car es) ((BConst v) (funcall (bindops-null-p ops) v)) (_ nil)) t)
-      (t (any-null-const ops (cdr es)))))
-
-  ;; Key set of non-NULL constants after the comparison affinity.
-  (def- (const-keys val) ((ops (BindOps val)) (es (list (BExpr val))) (aff i64) (acc (map val bool))) -> (map val bool)
+  ;; Key set of the non-NULL constants after the comparison affinity, plus whether NULL occurred.
+  (def- (const-keys val) ((ops (BindOps val)) (es (list (BExpr val))) (aff i64) (acc (map val bool)) (hasnull bool))
+    -> (values (map val bool) bool)
     (if (null es)
-      acc
+      (values acc hasnull)
       (match (car es)
-        ((BConst v) (const-keys ops (cdr es) aff (if (funcall (bindops-null-p ops) v) acc (put acc (funcall (bindops-cmp-key ops) v aff) t))))
-        (_ (const-keys ops (cdr es) aff acc)))))
+        ((BConst v)
+         (if (funcall (bindops-null-p ops) v)
+           (const-keys ops (cdr es) aff acc t)
+           (const-keys ops (cdr es) aff (put acc (funcall (bindops-cmp-key ops) v aff) t) hasnull)))
+        (_ (const-keys ops (cdr es) aff acc hasnull)))))
 
   ;; Binds a subquery used as an expression, requiring exactly one column.
   (def- (bind-subquery val) ((q Query) (cx (Bctx val)) (rem i64)) -> (values (Plan val) i64)
@@ -500,10 +500,9 @@
 
   ;; Binds an expression in a context, charging every bound node against the live statement-wide budget rem.
   (def (bind-expr val) ((e Expr) (cx (Bctx val)) (rem i64)) -> (values (BExpr val) i64)
-    (let ((r0 (use-node rem))
-          (ops (cx-ops cx)))
+    (let ((r0 (use-node rem)))
       (match e
-        ((ELit v) (values (BConst (funcall (bindops-literal ops) v)) r0))
+        ((ELit v) (values (BConst (funcall (bindops-literal (cx-ops cx)) v)) r0))
         ((EParam n) (values (BParam n) r0))
         ((ECol qual tbl col) (resolve-col qual tbl col (cx-scopes cx) (cx-alctxs cx) 0 cx r0))
         ((EStar _q _t) (fail "no such column: *"))
@@ -516,7 +515,7 @@
              (values (cond
                        ((fx<= op 5) (BArith op ba bb))
                        ((fx= op 6) (BConcat ba bb))
-                       ((fx= op 13) (if (or (lit-zero-p ops ba) (lit-zero-p ops bb)) (BConst (funcall (bindops-literal ops) (LInt (make-box64 0)))) (BAnd ba bb)))
+                       ((fx= op 13) (let ((ops (cx-ops cx))) (if (or (lit-zero-p ops ba) (lit-zero-p ops bb)) (BConst (funcall (bindops-literal ops) (LInt (make-box64 0)))) (BAnd ba bb))))
                        ((fx= op 14) (BOr ba bb))
                        ((fx= op 23) (mk-cmp 15 ba bb))
                        ((fx= op 24) (mk-cmp 16 ba bb))
@@ -536,7 +535,7 @@
         ((EInList x items neg)
          (bind (bx r1) (bind-expr x cx r0)
            (bind (bis r2) (bind-list items cx nil r1)
-             (values (mk-inlist ops bx bis neg) r2))))
+             (values (mk-inlist (cx-ops cx) bx bis neg) r2))))
         ((EInSel x q neg)
          (bind (bx r1) (bind-expr x cx r0)
            (bind (p r2) (bind-subquery q cx r1)
@@ -772,14 +771,14 @@
             (let* ((r1 (use-nodes rem (scan-cost (fx* 2 rc))))
                    (names (common-cols-jmap lmap srcsr))
                    (r2 (use-nodes r1 (fx* 3 (length names))))
-                   (eqs (using-conds-jmap names lmap srcsr nil))
+                   (eqs (using-conds names nil lmap srcsr nil))
                    (srcsr2 (hide-cols srcsr names)))
               (values eqs srcsr2 (build-unqual-map srcsr2 lmap) r2)))
            ((fx<= (fx* rc nl) 256)
             (let* ((r1 (use-nodes rem (scan-cost (fx* rc nl))))
                    (names (common-cols-direct srcsl srcsr))
                    (r2 (use-nodes r1 (fx* 3 (length names))))
-                   (eqs (using-conds-direct names srcsl srcsr nil))
+                   (eqs (using-conds names srcsl nil srcsr nil))
                    (srcsr2 (hide-cols srcsr names)))
               (values eqs srcsr2 nil r2)))
            (t
@@ -788,7 +787,7 @@
                    (lm0 (build-unqual-map srcsl (map)))
                    (names (common-cols-jmap lm0 srcsr))
                    (r2 (use-nodes r1 (fx* 3 (length names))))
-                   (eqs (using-conds-jmap names lm0 srcsr nil))
+                   (eqs (using-conds names nil lm0 srcsr nil))
                    (srcsr2 (hide-cols srcsr names)))
               (values eqs srcsr2 (build-unqual-map srcsr2 lm0) r2)))))
         ((pairp using)
@@ -797,19 +796,19 @@
            (cond
              (lmap
               (let* ((r2 (use-nodes r1 (scan-cost (fx+ nu rc))))
-                     (eqs (using-conds-jmap using lmap srcsr nil))
+                     (eqs (using-conds using nil lmap srcsr nil))
                      (srcsr2 (hide-cols srcsr using)))
                 (values eqs srcsr2 (build-unqual-map srcsr2 lmap) r2)))
              ((fx<= (fx* nu nl) 1024)
               (let* ((r2 (use-nodes r1 (scan-cost (fx* nu nl))))
-                     (eqs (using-conds-direct using srcsl srcsr nil))
+                     (eqs (using-conds using srcsl nil srcsr nil))
                      (srcsr2 (hide-cols srcsr using)))
                 (values eqs srcsr2 nil r2)))
              (t
               (let* ((lc (sources-col-count srcsl 0))
                      (r2 (use-nodes r1 (scan-cost (fx+ lc (fx+ nu rc)))))
                      (lm0 (build-unqual-map srcsl (map)))
-                     (eqs (using-conds-jmap using lm0 srcsr nil))
+                     (eqs (using-conds using nil lm0 srcsr nil))
                      (srcsr2 (hide-cols srcsr using)))
                 (values eqs srcsr2 (build-unqual-map srcsr2 lm0) r2))))))
         (lmap
@@ -847,28 +846,18 @@
                    (let ((conds (append eqs (split-and-list onb nil))))
                      (values (SrcJoin kind sl sr wl wr nil nil nil conds -1) all (fx+ wl wr) jmap2 r3)))))))))))
 
-  ;; Equality conditions of USING/NATURAL columns via direct Source.colmap lookup (no left-map rebuild).
-  (def- (using-conds-direct val) ((names (list str)) (ls (list Source)) (rs (list Source)) (acc (list (BExpr val)))) -> (list (BExpr val))
+  ;; Equality conditions of USING/NATURAL columns. The left side comes from the incremental
+  ;; lookup map when one exists and from direct Source.colmap lookup otherwise.
+  (def- (using-conds val) ((names (list str)) (ls (list Source)) (lmap (? (map str (list (pair i64 i64)))))
+                           (rs (list Source)) (acc (list (BExpr val)))) -> (list (BExpr val))
     (if (null names)
       (reverse acc)
-      (let ((lm (find-unqual ls (car names) nil))
+      (let ((lm (if lmap (get-or lmap (car names) nil) (find-unqual ls (car names) nil)))
             (rm (find-unqual rs (car names) nil)))
         (if (or (not (pairp lm)) (not (pairp rm)) (pairp (cdr lm)) (pairp (cdr rm)))
           (fail (cat "cannot join using column " (car names) " - column not present in both tables"))
-          (using-conds-direct (cdr names) ls rs
-                              (cons (mk-cmp 7 (BCol 0 (car (car lm)) (cdr (car lm))) (BCol 0 (car (car rm)) (cdr (car rm)))) acc))))))
-
-  ;; Equality conditions of USING/NATURAL columns via incremental left lookup map and direct right lookup.
-  (def- (using-conds-jmap val) ((names (list str)) (lmap (map str (list (pair i64 i64)))) (rs (list Source))
-                          (acc (list (BExpr val)))) -> (list (BExpr val))
-    (if (null names)
-      (reverse acc)
-      (let ((lm (get-or lmap (car names) nil))
-            (rm (find-unqual rs (car names) nil)))
-        (if (or (not (pairp lm)) (not (pairp rm)) (pairp (cdr lm)) (pairp (cdr rm)))
-          (fail (cat "cannot join using column " (car names) " - column not present in both tables"))
-          (using-conds-jmap (cdr names) lmap rs
-                            (cons (mk-cmp 7 (BCol 0 (car (car lm)) (cdr (car lm))) (BCol 0 (car (car rm)) (cdr (car rm)))) acc))))))
+          (using-conds (cdr names) ls lmap rs
+                       (cons (mk-cmp 7 (BCol 0 (car (car lm)) (cdr (car lm))) (BCol 0 (car (car rm)) (cdr (car rm)))) acc))))))
 
   ;; Iterative O(N) / O(1)-stack worklist flattening nested BAnd trees onto reversed accumulator acc.
   (def- (split-and-rev val) ((work (list (BExpr val))) (acc (list (BExpr val)))) -> (list (BExpr val))
@@ -1000,11 +989,11 @@
       (make-keys (reverse (keys-lk k)) (reverse (keys-rk k)) (reverse (keys-ka k)) (reverse (keys-rest k)))
       (let ((c (car conds)))
         (match c
-          ((BCmp op a b aff)
+          ((BCmp 7 a b aff)
            (let ((sa (span-of a))
                  (sb (span-of b)))
              (cond
-               ((or (not (fx= op 7)) (span-sub sa) (span-sub sb) (risky-p ops c)) (extract-keys ops (cdr conds) lw rw (keys-rest-add k c)))
+               ((or (span-sub sa) (span-sub sb) (risky-p ops c)) (extract-keys ops (cdr conds) lw rw (keys-rest-add k c)))
                ((and (fx<= (span-lo sa) (span-hi sa)) (fx< (span-hi sa) lw) (fx>= (span-lo sb) lw) (fx<= (span-lo sb) (span-hi sb)) (fx< (span-hi sb) (fx+ lw rw)))
                 (extract-keys ops (cdr conds) lw rw (make-keys (cons a (keys-lk k)) (cons (shift-cols b (fx- lw)) (keys-rk k)) (cons aff (keys-ka k)) (keys-rest k))))
                ((and (fx<= (span-lo sb) (span-hi sb)) (fx< (span-hi sb) lw) (fx>= (span-lo sa) lw) (fx<= (span-lo sa) (span-hi sa)) (fx< (span-hi sa) (fx+ lw rw)))
@@ -1073,10 +1062,8 @@
        (bind (safe keep) (split-table-conds ops conds nil nil)
          (values (if (pairp safe) (SrcFilter s0 (append fs safe)) s) keep)))
       ((SrcJoin kind l r lw rw _lk _rk _ka jc _p)
-       (let* ((leftc (fit-conds ops conds lw nil))
-              (notleft (unfit-conds ops conds lw nil))
-              (mine (if (fx= kind 2) nil (fit-conds ops notleft (fx+ lw rw) nil)))
-              (rest (if (fx= kind 2) notleft (unfit-conds ops notleft (fx+ lw rw) nil))))
+       (bind (leftc notleft) (partition-fit ops conds lw nil nil)
+         (bind (mine rest) (if (fx= kind 2) (values nil notleft) (partition-fit ops notleft (fx+ lw rw) nil nil))
          (bind (l2 leftover) (push-src ops l leftc)
            (let ((k (extract-keys ops (append jc mine) lw rw (make-keys nil nil nil nil))))
              (if (fx= kind 2)
@@ -1088,27 +1075,27 @@
                    (let ((rem2 (if (null rleft) rem (append rem (shift-right-back rleft lw nil)))))
                      (values (SrcJoin kind l2 r2 lw rw (keys-lk k) (keys-rk k) (keys-ka k) rem2
                                       (probe-col r2 (keys-rk k) (keys-ka k)))
-                             (append leftover rest))))))))))
+                             (append leftover rest)))))))))))
       (_ (values s conds))))
 
   ;; Shifts unpushed right-side conjuncts back by +lw.
   (def- (shift-right-back val) ((cs (list (BExpr val))) (lw i64) (acc (list (BExpr val)))) -> (list (BExpr val))
     (if (null cs) (reverse acc) (shift-right-back (cdr cs) lw (cons (shift-cols (car cs) lw) acc))))
 
-  ;; Conjuncts that can move into a source whose depth-0 columns all lie below w: no subqueries, nothing that can
-  ;; raise on its own, and at least one depth-0 column.
-  (def- (fit-conds val) ((ops (BindOps val)) (cs (list (BExpr val))) (w i64) (acc (list (BExpr val)))) -> (list (BExpr val))
+  ;; Splits conjuncts by cond-fits in one pass, preserving order in both results. Fitting a
+  ;; conjunct costs a column-span walk plus a risk walk, so the complement is never re-examined.
+  (def- (partition-fit val) ((ops (BindOps val)) (cs (list (BExpr val))) (w i64)
+                             (fit (list (BExpr val))) (rest (list (BExpr val))))
+    -> (values (list (BExpr val)) (list (BExpr val)))
     (if (null cs)
-      (reverse acc)
-      (fit-conds ops (cdr cs) w (if (cond-fits ops (car cs) w) (cons (car cs) acc) acc))))
+      (values (reverse fit) (reverse rest))
+      (let ((c (car cs)))
+        (if (cond-fits ops c w)
+          (partition-fit ops (cdr cs) w (cons c fit) rest)
+          (partition-fit ops (cdr cs) w fit (cons c rest))))))
 
-  ;; Conjuncts not selected by fit-conds.
-  (def- (unfit-conds val) ((ops (BindOps val)) (cs (list (BExpr val))) (w i64) (acc (list (BExpr val)))) -> (list (BExpr val))
-    (if (null cs)
-      (reverse acc)
-      (unfit-conds ops (cdr cs) w (if (cond-fits ops (car cs) w) acc (cons (car cs) acc)))))
-
-  ;; True when a conjunct may be pushed below width w (see fit-conds).
+  ;; True when a conjunct may be pushed below width w: no subqueries, nothing that can raise on
+  ;; its own, at least one depth-0 column, and every such column below w.
   (def- (cond-fits val) ((ops (BindOps val)) (c (BExpr val)) (w i64)) -> bool
     (let ((sp (span-of c)))
       (and (not (span-sub sp)) (fx< (span-hi sp) w) (fx<= (span-lo sp) (span-hi sp)) (not (risky-p ops c)))))
@@ -1237,11 +1224,10 @@
        (if (null conds)
          s
          (match (car conds)
-           ((BCmp op a b aff)
+           ((BCmp 7 a b aff)
             (let ((sa (span-of a))
                   (sb (span-of b)))
               (cond
-                ((not (fx= op 7)) (lookup-src ops s (cdr conds)))
                 ((and (lookup-col-p a aff) (not (span-sub sb)) (fx> (span-lo sb) (span-hi sb)) (not (risky-p ops b)))
                  (SrcTable tbl (list b) (bcol-idx a) aff))
                 ((and (lookup-col-p b aff) (not (span-sub sa)) (fx> (span-lo sa) (span-hi sa)) (not (risky-p ops a)))
@@ -1274,7 +1260,7 @@
               (cond
                 ((null srcs) (fail "no tables specified"))
                 ((dup-alias-cols srcs nil) (fail "ambiguous column name: *"))
-                (t (expand-cols (cdr rcs) srcs (star-all srcs acc))))
+                (t (expand-cols (cdr rcs) srcs (star-all-mode srcs nil acc))))
               (let ((ms (sources-named srcs tbl nil)))
                 (cond
                   ((null ms) (fail (cat "no such table: " tbl)))
@@ -1285,10 +1271,6 @@
   ;; Columns of every source in srcs (including hidden USING columns when all), prepended (reversed) to acc.
   (def- star-all-mode ((srcs (list Source)) (all bool) (acc (list ResCol))) -> (list ResCol)
     (if (null srcs) acc (star-all-mode (cdr srcs) all (star-source (car srcs) all acc))))
-
-  ;; Visible columns of every source, prepended (reversed) to acc.
-  (def- star-all ((srcs (list Source)) (acc (list ResCol))) -> (list ResCol)
-    (star-all-mode srcs nil acc))
 
   ;; Columns of one source (hidden USING columns only when all), prepended (reversed) to acc.
   (def- star-source ((s Source) (all bool) (acc (list ResCol))) -> (list ResCol)
@@ -1311,12 +1293,11 @@
       (reverse acc)
       (match (car rcs)
         ((ResCol e alias text named)
-         (let ((nm (cond
-                     (named alias)
-                     ((match e ((ECol _q _t _c) t) (_ nil))
-                      (let ((r (match e ((ECol qual tbl col) (ref-name srcs qual tbl col)) (_ nil))))
-                        (if (null r) (match e ((ECol _q _tbl col) col) (_ text)) r)))
-                     (t text))))
+         (let ((nm (if named
+                     alias
+                     (match e
+                       ((ECol qual tbl col) (let ((r (ref-name srcs qual tbl col))) (if (null r) col r)))
+                       (_ text)))))
            (rc-names (cdr rcs) srcs (cons nm acc)))))))
 
   ;; Affinities of bound expressions.
@@ -1342,7 +1323,7 @@
           ((or (fx< n 1) (fx> n nrc))
            (fail (cat (ordinal k) " GROUP BY term out of range - should be between 1 and " (str nrc))))
           (t (let ((e (match (at rcsv (fx- n 1)) ((ResCol e _a _t _n) e))))
-               (if (pairp (collect-aggs e nil))
+               (if (pairp (collect-aggs-list (list e) nil))
                  (fail "aggregate functions are not allowed in the GROUP BY clause")
                  (bind (b r1) (bind-expr e poscx rem)
                    (bind-groupby (cdr gs) rcsv cx poscx (fx+ k 1) (cons b acc) r1)))))))))
@@ -1437,7 +1418,7 @@
                          (let* ((oreps (exprs-oaggs outs0 nil))
                                 (agg (or (pairp groupby) (has-depth0 oreps)))
                                 (hcx0 (cx-opos (cx-aggok base0 agg) agg))
-                                (hcx (cx-aliases hcx0 rcs)))
+                                (hcx (if (or (pairp having) (pairp order)) (cx-aliases hcx0 rcs) hcx0)))
                            (bind (hv-raw r5) (if (and (pairp having) (null groupby))
                                                (fail "a GROUP BY clause is required before HAVING")
                                                (bind-list having hcx nil r4))
@@ -1449,9 +1430,8 @@
                                         (walk (if (null local-refs) nil
                                                 (reverse (walk-aggs-list having (walk-aggs-list (order-exprs order nil) (walk-aggs-list exprs nil))))))
                                         (ordered (order-agg-refs local-refs walk nil))
-                                        (aggs (refs-exprs ordered nil))
+                                        (parts (refs-parts ordered nil nil)) (aggs (car parts)) (specs (cdr parts))
                                         (agg-idx (expr-index-map aggs 0 (map)))
-                                        (specs (refs-specs ordered nil))
                                         (outs (if (pairp aggs) (patch-exprs outs0 0 width agg-idx nil) outs0))
                                         (hv (if (pairp aggs) (patch-exprs hv0 0 width agg-idx nil) hv0))
                                         (hidden (if (pairp aggs) (patch-exprs hidden0 0 width agg-idx nil) hidden0))
@@ -1521,13 +1501,12 @@
   (def- expr-index-map ((xs (list Expr)) (i i64) (m (map Expr i64))) -> (map Expr i64)
     (if (null xs) m (expr-index-map (cdr xs) (fx+ i 1) (put m (car xs) i))))
 
-  ;; AST expressions of an ordered AggRef list.
-  (def- (refs-exprs val) ((rs (list (AggRef val))) (acc (list Expr))) -> (list Expr)
-    (if (null rs) (reverse acc) (refs-exprs (cdr rs) (cons (match (car rs) ((AggRef _d e _s) e)) acc))))
-
-  ;; Bound AggSpecs of an ordered AggRef list.
-  (def- (refs-specs val) ((rs (list (AggRef val))) (acc (list (AggSpec val)))) -> (list (AggSpec val))
-    (if (null rs) (reverse acc) (refs-specs (cdr rs) (cons (match (car rs) ((AggRef _d _e s) s)) acc))))
+  ;; AST expressions and bound specs of an ordered AggRef list, collected together.
+  (def- (refs-parts val) ((rs (list (AggRef val))) (es (list Expr)) (ss (list (AggSpec val))))
+    -> (pair (list Expr) (list (AggSpec val)))
+    (if (null rs)
+      (cons (reverse es) (reverse ss))
+      (match (car rs) ((AggRef _d e sp) (refs-parts (cdr rs) (cons e es) (cons sp ss))))))
 
   ;; Patches BOuterAgg references targeting outward depth target into BCol slots (width + slot index).
   (def- (patch-expr val) ((e (BExpr val)) (target i64) (width i64) (agg-idx (map Expr i64))) -> (BExpr val)
@@ -1841,20 +1820,20 @@
                (bind (lim r3) (bind-limit limit cx r2)
                  (bind (off r4) (bind-limit offset cx r3)
                    (let* ((extra (append lim off))
-                          (lrep (outward-oaggs (exprs-oaggs extra rep) nil))
-                          (od (plan-odepths-of (list cp) extra)))
-                     (values (Plan (list cp) nil keys lim off (length names) names affs affs lrep od (plan-cost (list cp) extra)) r4)))))
+                          (lrep (outward-oaggs (exprs-oaggs extra rep) nil)))
+                     (bind (od w) (plan-measure (list cp) extra)
+                       (values (Plan (list cp) nil keys lim off (length names) names affs affs lrep od w) r4))))))
              (bind (cp0 names affs _k rcs0 rep0 r2) (bind-core (car cores) cx nil r1)
                (bind (rest rcss laffs reps r3) (bind-cores (cdr cores) cx (length names) nil nil affs rep0 r2)
                  (bind (lim r4) (bind-limit limit cx r3)
                    (bind (off r5) (bind-limit offset cx r4)
                      (let* ((extra (append lim off))
                             (all-cores (cons cp0 rest))
-                            (lrep (outward-oaggs (exprs-oaggs extra reps) nil))
-                            (od (plan-odepths-of all-cores extra)))
-                       (values (Plan all-cores ops (bind-order-compound order (cons rcs0 rcss) (length names) 1 nil) lim off
-                                     (length names) names affs laffs lrep od (plan-cost all-cores extra))
-                               r5))))))))))))
+                            (lrep (outward-oaggs (exprs-oaggs extra reps) nil)))
+                       (bind (od w) (plan-measure all-cores extra)
+                         (values (Plan all-cores ops (bind-order-compound order (cons rcs0 rcss) (length names) 1 nil) lim off
+                                       (length names) names affs laffs lrep od w)
+                                 r5)))))))))))))
 
   ;; Adds a positive outward depth d to acc if not already present.
   (def- add-depth ((d i64) (acc (list i64))) -> (list i64)
@@ -1864,130 +1843,101 @@
   (def- add-depths-shifted ((ds (list i64)) (shift i64) (acc (list i64))) -> (list i64)
     (if (null ds) acc (add-depths-shifted (cdr ds) shift (add-depth (fx- (car ds) shift) acc))))
 
-  ;; Positive outward depths of all escaping references in a plan's cores and LIMIT/OFFSET expressions.
-  (def- (plan-odepths-of val) ((cores (list (CorePlan val))) (extra (list (BExpr val)))) -> (list i64)
-    (cores-odepths cores (exprs-odepths extra nil)))
+  ;; Escaping depths and work weight of a plan from a single walk: the positive outward depths
+  ;; of all escaping references, and one unit per core plus the weights of the subqueries the plan
+  ;; runs (each CTE reference counts that CTE's whole weight). Depths keep the order the separate
+  ;; walk produced, and past 100000 units this raises "query is too complex".
+  (def- (plan-measure val) ((cores (list (CorePlan val))) (extra (list (BExpr val)))) -> (values (list i64) i64)
+    (bind (ds w0) (exprs-measure extra nil 0)
+      (bind (ds2 w) (cores-measure cores ds w0)
+        (if (fx> w 100000) (fail "query is too complex") (values ds2 w)))))
 
-  ;; Escaping depths of cores added to acc.
-  (def- (cores-odepths val) ((cs (list (CorePlan val))) (acc (list i64))) -> (list i64)
+  ;; Measures cores in order, each core's parts in the order depths must accumulate.
+  (def- (cores-measure val) ((cs (list (CorePlan val))) (ds (list i64)) (w i64)) -> (values (list i64) i64)
     (if (null cs)
-      acc
+      (values ds w)
       (match (car cs)
         ((CorePlan src _w wh _a gb specs hv outs _n _d vals)
-         (cores-odepths (cdr cs)
-                        (src-odepths src (exprs-odepths wh (exprs-odepths gb (specs-odepths specs (exprs-odepths hv (exprs-odepths outs (vals-odepths vals acc))))))))))))
+         (bind (d1 w1) (vals-measure vals ds (fx+ w 1))
+           (bind (d2 w2) (exprs-measure outs d1 w1)
+             (bind (d3 w3) (exprs-measure hv d2 w2)
+               (bind (d4 w4) (specs-measure specs d3 w3)
+                 (bind (d5 w5) (exprs-measure gb d4 w4)
+                   (bind (d6 w6) (exprs-measure wh d5 w5)
+                     (bind (d7 w7) (src-measure src d6 w6)
+                       (cores-measure (cdr cs) d7 w7))))))))))))
 
-  ;; Escaping depths of a FROM source (FROM subqueries stay at the same nesting as their enclosing core).
-  (def- (src-odepths val) ((s (Src val)) (acc (list i64))) -> (list i64)
+  ;; Measures a FROM source (FROM subqueries stay at the same nesting as their enclosing core).
+  (def- (src-measure val) ((s (Src val)) (ds (list i64)) (w i64)) -> (values (list i64) i64)
     (match s
-      ((SrcPlan p) (add-depths-shifted (plan-odepths p) 0 acc))
-      ((SrcTable _t lookup _c _a) (exprs-odepths lookup acc))
-      ((SrcFilter s0 fs) (exprs-odepths fs (src-odepths s0 acc)))
+      ((SrcPlan p) (values (add-depths-shifted (plan-odepths p) 0 ds) (fx+ w (plan-weight p))))
+      ((SrcTable _t lookup _c _a) (exprs-measure lookup ds w))
+      ((SrcFilter s0 fs) (bind (d1 w1) (src-measure s0 ds w) (exprs-measure fs d1 w1)))
       ((SrcJoin _k l r _lw _rw lk rk _ka conds _p)
-       (exprs-odepths conds (exprs-odepths rk (exprs-odepths lk (src-odepths r (src-odepths l acc))))))
-      (_ acc)))
+       (bind (d1 w1) (src-measure l ds w)
+         (bind (d2 w2) (src-measure r d1 w1)
+           (bind (d3 w3) (exprs-measure lk d2 w2)
+             (bind (d4 w4) (exprs-measure rk d3 w3) (exprs-measure conds d4 w4))))))
+      (_ (values ds w))))
 
-  ;; Escaping depths of aggregate specifications added to acc.
-  (def- (specs-odepths val) ((ss (list (AggSpec val))) (acc (list i64))) -> (list i64)
-    (if (null ss) acc (match (car ss) ((AggSpec _f args _d) (specs-odepths (cdr ss) (exprs-odepths args acc))))))
+  ;; Measures aggregate specifications in order.
+  (def- (specs-measure val) ((ss (list (AggSpec val))) (ds (list i64)) (w i64)) -> (values (list i64) i64)
+    (if (null ss)
+      (values ds w)
+      (match (car ss)
+        ((AggSpec _f args _d) (bind (d1 w1) (exprs-measure args ds w) (specs-measure (cdr ss) d1 w1))))))
 
-  ;; Escaping depths of VALUES rows added to acc.
-  (def- (vals-odepths val) ((rs (list (list (BExpr val)))) (acc (list i64))) -> (list i64)
-    (if (null rs) acc (vals-odepths (cdr rs) (exprs-odepths (car rs) acc))))
+  ;; Measures VALUES rows in order.
+  (def- (vals-measure val) ((rs (list (list (BExpr val)))) (ds (list i64)) (w i64)) -> (values (list i64) i64)
+    (if (null rs)
+      (values ds w)
+      (bind (d1 w1) (exprs-measure (car rs) ds w) (vals-measure (cdr rs) d1 w1))))
 
-  ;; Escaping depths of a list of bound expressions added to acc.
-  (def- (exprs-odepths val) ((es (list (BExpr val))) (acc (list i64))) -> (list i64)
-    (if (null es) acc (exprs-odepths (cdr es) (expr-odepths (car es) acc))))
+  ;; Measures a list of bound expressions in order.
+  (def- (exprs-measure val) ((es (list (BExpr val))) (ds (list i64)) (w i64)) -> (values (list i64) i64)
+    (if (null es)
+      (values ds w)
+      (bind (d1 w1) (expr-measure (car es) ds w) (exprs-measure (cdr es) d1 w1))))
 
-  ;; Escaping depths (>= 1) of one bound expression added to acc (subquery plans shift inward by 1).
-  (def- (expr-odepths val) ((e (BExpr val)) (acc (list i64))) -> (list i64)
+  ;; Escaping depths (>= 1) and subquery weight of one bound expression; subquery plans shift
+  ;; inward by 1, and their own plans already include anything deeper.
+  (def- (expr-measure val) ((e (BExpr val)) (ds (list i64)) (w i64)) -> (values (list i64) i64)
     (match e
-      ((BCol d _i _a) (add-depth d acc))
+      ((BCol d _i _a) (values (add-depth d ds) w))
       ((BOuterAgg d _e sp)
        (match sp
-         ((AggSpec _f args _dist) (add-depths-shifted (ref-levels-list args 0 nil) (fx- 0 d) acc))))
-      ((BInSub x p _a _g) (add-depths-shifted (plan-odepths p) 1 (expr-odepths x acc)))
-      ((BExists p) (add-depths-shifted (plan-odepths p) 1 acc))
-      ((BScalar p) (add-depths-shifted (plan-odepths p) 1 acc))
-      ((BUn _o x) (expr-odepths x acc))
-      ((BArith _o a b) (expr-odepths b (expr-odepths a acc)))
-      ((BConcat a b) (expr-odepths b (expr-odepths a acc)))
-      ((BBit _o a b) (expr-odepths b (expr-odepths a acc)))
-      ((BCmp _o a b _f) (expr-odepths b (expr-odepths a acc)))
-      ((BAnd a b) (expr-odepths b (expr-odepths a acc)))
-      ((BOr a b) (expr-odepths b (expr-odepths a acc)))
-      ((BNot x) (expr-odepths x acc))
-      ((BIsNull x _g) (expr-odepths x acc))
-      ((BTruth x _w _g) (expr-odepths x acc))
-      ((BBetween x lo hi _a _b _g) (expr-odepths hi (expr-odepths lo (expr-odepths x acc))))
-      ((BInList x items _a _g) (exprs-odepths items (expr-odepths x acc)))
-      ((BInSet x _k _h _m _a _g) (expr-odepths x acc))
-      ((BLike x p esc _g) (exprs-odepths esc (expr-odepths p (expr-odepths x acc))))
-      ((BCase base ws _af ts els) (exprs-odepths els (exprs-odepths ts (exprs-odepths ws (exprs-odepths base acc)))))
-      ((BCast x _a) (expr-odepths x acc))
-      ((BFunc _f args) (exprs-odepths args acc))
-      (_ acc)))
-
-  ;; Work weight of a query: one unit per core plus the weights of the subqueries it runs (each CTE reference counts
-  ;; that CTE's whole weight); past 100000 it raises "query is too complex", stopping self-doubling CTE chains.
-  (def- (plan-cost val) ((cores (list (CorePlan val))) (extra (list (BExpr val)))) -> i64
-    (let ((w (cores-weight cores (exprs-weight extra 0))))
-      (if (fx> w 100000) (fail "query is too complex") w)))
-
-  ;; Weights of cores added to acc.
-  (def- (cores-weight val) ((cs (list (CorePlan val))) (acc i64)) -> i64
-    (if (null cs)
-      acc
-      (match (car cs)
-        ((CorePlan src _w wh _a gb specs hv outs _n _d vals)
-         (cores-weight (cdr cs)
-                       (src-weight src (exprs-weight wh (exprs-weight gb (specs-weight specs (exprs-weight hv (exprs-weight outs (vals-weight vals (fx+ acc 1)))))))))))))
-
-  ;; Weight of the subqueries a FROM clause runs, added to acc.
-  (def- (src-weight val) ((s (Src val)) (acc i64)) -> i64
-    (match s
-      ((SrcPlan p) (fx+ acc (plan-weight p)))
-      ((SrcTable _t lookup _c _a) (exprs-weight lookup acc))
-      ((SrcFilter s0 fs) (exprs-weight fs (src-weight s0 acc)))
-      ((SrcJoin _k l r _lw _rw lk rk _ka conds _p) (exprs-weight conds (exprs-weight rk (exprs-weight lk (src-weight r (src-weight l acc))))))
-      (_ acc)))
-
-  ;; Weight of the subqueries in aggregate arguments, added to acc.
-  (def- (specs-weight val) ((ss (list (AggSpec val))) (acc i64)) -> i64
-    (if (null ss) acc (match (car ss) ((AggSpec _f args _d) (specs-weight (cdr ss) (exprs-weight args acc))))))
-
-  ;; Weight of the subqueries in VALUES rows, added to acc.
-  (def- (vals-weight val) ((rs (list (list (BExpr val)))) (acc i64)) -> i64
-    (if (null rs) acc (vals-weight (cdr rs) (exprs-weight (car rs) acc))))
-
-  ;; Weight of the subqueries in expressions, added to acc.
-  (def- (exprs-weight val) ((es (list (BExpr val))) (acc i64)) -> i64
-    (if (null es) acc (exprs-weight (cdr es) (expr-weight (car es) acc))))
-
-  ;; Weight of the subqueries directly inside one expression (their own plans already include deeper ones).
-  (def- (expr-weight val) ((e (BExpr val)) (acc i64)) -> i64
-    (match e
-      ((BInSub x p _a _g) (expr-weight x (fx+ acc (plan-weight p))))
-      ((BExists p) (fx+ acc (plan-weight p)))
-      ((BScalar p) (fx+ acc (plan-weight p)))
-      ((BUn _o x) (expr-weight x acc))
-      ((BArith _o a b) (expr-weight b (expr-weight a acc)))
-      ((BConcat a b) (expr-weight b (expr-weight a acc)))
-      ((BBit _o a b) (expr-weight b (expr-weight a acc)))
-      ((BCmp _o a b _f) (expr-weight b (expr-weight a acc)))
-      ((BAnd a b) (expr-weight b (expr-weight a acc)))
-      ((BOr a b) (expr-weight b (expr-weight a acc)))
-      ((BNot x) (expr-weight x acc))
-      ((BIsNull x _g) (expr-weight x acc))
-      ((BTruth x _w _g) (expr-weight x acc))
-      ((BBetween x lo hi _a _b _g) (expr-weight hi (expr-weight lo (expr-weight x acc))))
-      ((BInList x items _a _g) (exprs-weight items (expr-weight x acc)))
-      ((BInSet x _k _h _m _a _g) (expr-weight x acc))
-      ((BLike x p esc _g) (exprs-weight esc (expr-weight p (expr-weight x acc))))
-      ((BCase base ws _af ts els) (exprs-weight els (exprs-weight ts (exprs-weight ws (exprs-weight base acc)))))
-      ((BCast x _a) (expr-weight x acc))
-      ((BFunc _f args) (exprs-weight args acc))
-      (_ acc)))
+         ((AggSpec _f args _dist)
+          (values (add-depths-shifted (ref-levels-list args 0 nil) (fx- 0 d) ds) w))))
+      ((BInSub x p _a _g)
+       (bind (d1 w1) (expr-measure x ds w)
+         (values (add-depths-shifted (plan-odepths p) 1 d1) (fx+ w1 (plan-weight p)))))
+      ((BExists p) (values (add-depths-shifted (plan-odepths p) 1 ds) (fx+ w (plan-weight p))))
+      ((BScalar p) (values (add-depths-shifted (plan-odepths p) 1 ds) (fx+ w (plan-weight p))))
+      ((BUn _o x) (expr-measure x ds w))
+      ((BArith _o a b) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BConcat a b) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BBit _o a b) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BCmp _o a b _f) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BAnd a b) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BOr a b) (bind (d1 w1) (expr-measure a ds w) (expr-measure b d1 w1)))
+      ((BNot x) (expr-measure x ds w))
+      ((BIsNull x _g) (expr-measure x ds w))
+      ((BTruth x _w _g) (expr-measure x ds w))
+      ((BBetween x lo hi _a _b _g)
+       (bind (d1 w1) (expr-measure x ds w)
+         (bind (d2 w2) (expr-measure lo d1 w1) (expr-measure hi d2 w2))))
+      ((BInList x items _a _g) (bind (d1 w1) (expr-measure x ds w) (exprs-measure items d1 w1)))
+      ((BInSet x _k _h _m _a _g) (expr-measure x ds w))
+      ((BLike x p esc _g)
+       (bind (d1 w1) (expr-measure x ds w)
+         (bind (d2 w2) (expr-measure p d1 w1) (exprs-measure esc d2 w2))))
+      ((BCase base ws _af ts els)
+       (bind (d1 w1) (exprs-measure base ds w)
+         (bind (d2 w2) (exprs-measure ws d1 w1)
+           (bind (d3 w3) (exprs-measure ts d2 w2) (exprs-measure els d3 w3)))))
+      ((BCast x _a) (expr-measure x ds w))
+      ((BFunc _f args) (exprs-measure args ds w))
+      (_ (values ds w))))
 
   ;; True when a plan references rows or aggregates outside itself (O(1) via precomputed odepths and oaggs).
   (def (esc-plan val) ((p (Plan val))) -> bool
