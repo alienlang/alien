@@ -2512,7 +2512,7 @@
   (objdump-user-has-bt-loop (s/split-lines dis) nil))
 
 ;; Direct positive and negative verifier checks for x86-64 MIR opcodes 277 (`vpcmpgtq`) and 278 (`vpblendvb`).
-;; Verify x86-64 MIR opcode bounds and operand checks for AVX2/VEX ops 257-258, 277-278, 387, 413-420, 447.
+;; Verify x86-64 MIR opcode bounds and operand checks for AVX2/VEX ops 257-258, 277-278, 387, 413-420, 455.
 (def- run-awfy-r17-op277-278-tests () -> bool (!io !fs-ro !exec)
   (fs-mir-suite! "build/alien-compiler" "xa-be-x64-chk-one-inst" " 0 nil"
     (eq "(277 0 1 2)" "nil")
@@ -2525,11 +2525,11 @@
     (has "(387 0 1 -1)" '("invalid AVX2 int operand"))
     (has "(387 0 1 \"bad\")" '("invalid AVX2 int operand"))
     (has "(387 0 1 4611686018427387904)" '("invalid AVX2 int operand"))
-    (has "(4611686018427387904 0 1)" '("0..446"))
+    (has "(4611686018427387904 0 1)" '("0..454"))
     (match "(419 0 1)" '("invalid vex-ym-op operand") '("out of range"))
     (eq "(413 0 1)" "nil")
     (eq "(418 0 1)" "nil")
-    (has "(447 0 1)" '("opcode out of range 0..446"))
+    (has "(455 0 1)" '("opcode out of range 0..454"))
     (match "(420 0 1)" '("invalid rip load operand") '("out of range"))
     (has "(257 0 1 2 4611686018427387904)" '("invalid AVX2 int operand"))
     (has "(258 0 1 4611686018427387904)" '("invalid AVX2 int operand"))))

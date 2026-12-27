@@ -1802,17 +1802,6 @@
 (def xa-air-opt-licm-body-has-p (body (b i64)) -> bool
   (if (i64-vecp body) (xa-dense-bs-test-p body b) (has body b)))
 
-;; Grows a loop body backwards from latches into a flat 32-bit/word `!i64-vec` bitset (zero HAMT allocations).
-(def xa-air-opt-licm-body-bs-wl (wl (bs !i64-vec) preds-m rn) -> !i64-vec
-  (cond
-    ((null wl) bs)
-    ((not (fx= (fxand (i64-vec-ref bs (fxshr (car wl) 5)) (fxshl 1 (fxand (car wl) 31))) 0))
-     (xa-air-opt-licm-body-bs-wl (cdr wl) bs preds-m rn))
-    (t
-     (let ((b (car wl)))
-       (xa-air-opt-licm-body-bs-wl (xa-air-opt-licm-rn-seeds (xa-air-opt-dp-preds-at preds-m b) rn (cdr wl))
-         (xa-dense-bs-set bs b) preds-m rn)))))
-
 ;; Branch descriptor for GVN edge propagation: delegates to `xa-air-opt-gvn-branch` with block-local `lb1` fallback.
 (def xa-air-opt-gvn-branch-ex (term av tests lb1) (let ((b0 (xa-air-opt-gvn-branch term av tests))) (if (not (null b0)) b0 (xa-air-opt-gvn-branch-lb1 term av tests lb1))))
 ;; Describes a branch on a block-local non-CSE'd AIR-L comparison whose key is still live in `av`.

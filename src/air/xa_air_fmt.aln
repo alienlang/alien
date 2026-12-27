@@ -543,7 +543,7 @@
 
 ;; Identifies conversion and broadcast ops that accept an optional leading target-type argument.
 (def- xa-air-parse-opt-width-op-p (op)
-  (or (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc") (equal op "l.bitcast") (equal op "v.broadcast")
+  (or (equal op "l.zext") (equal op "l.sext") (equal op "l.trunc") (equal op "l.bitcast") (equal op "v.bitcast") (equal op "v.broadcast")
     (equal op "v.pack") (equal op "v.packh") (equal op "v.movemask") (equal op "v.widen") (equal op "v.extract")))
 
 ;; Dispatches op-specific argument parsing so bare types, symbols, kinds, facts, and h.case arms normalize cleanly.

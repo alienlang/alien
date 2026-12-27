@@ -2977,13 +2977,3 @@
     (xav-a64-csp-mir-map-eq-join (at a 6) (at b 6))
     (xav-a64-csp-mir-map-eq-join (at a 7) (at b 7))
     (xav-a64-csp-mir-ub-join (at a 8) (at b 8))))
-
-;; Structural equality on MIR `a8` states.
-(def xav-a64-csp-mir-a8-eq-p ((a vec) (b vec)) -> bool
-  (and (fx= (at a 0) (at b 0)) (eq (at a 1) (at b 1)) (eq (at a 2) (at b 2))
-       (fx= (at a 4) (at b 4)) (fx= (at a 5) (at b 5))
-       (fx= (map-len (at a 3)) (map-len (at b 3)))
-       (map-fold (lambda ((ok bool) (k i64) _v) -> bool (and ok (has (at b 3) k))) t (at a 3))
-       (xav-a64-csp-mir-map-eq-p (at a 6) (at b 6))
-       (xav-a64-csp-mir-map-eq-p (at a 7) (at b 7))
-       (xav-a64-csp-mir-map-eq-p (at a 8) (at b 8))))

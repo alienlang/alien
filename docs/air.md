@@ -466,8 +466,17 @@ on `f32`/`f64` where NaN yields `0`, signed comparison on integer lanes, produci
 lane masks), `v.select` (`(v.select mask v_true v_false)` lane-wise blend requiring a canonical all-1s /
 all-0s lane mask of matching lane count and lane byte width, allowing cross-domain masks such as
 `(vec f32 N)` selecting `(vec i32 N)`), `v.movemask` (extracts each lane's MSB into the low `N` bits of an
-`i64`, upper bits zero), `v.reduce`, `v.widen` (low lanes to double width), `v.extract` (one lane) and
-`v.zeroupper` (end of a 256-bit/512-bit region; `vzeroupper` on x86-64, a no-op elsewhere).
+`i64`, upper bits zero), `v.bitcast` (zero-cost 128-bit vector type reinterpretation), `v.duplane` (broadcast
+a compile-time 8/16/32-bit lane across a 16-byte vector), `v.unpacklo` / `v.unpackhi` (interleave low or high
+halves of two matching 16-byte vectors), `v.shuf32` (32-bit lane shuffle of two `(vec f32 4)` inputs using
+compile-time `imm8` `0..255`), `v.swizzle` (dynamic `(vec i8 16)` byte permute with `idx >= 16 -> 0`
+zero-fill), `v.pack.s16` (signed saturating `(vec i32 4)` pair to `(vec i16 8)`), `v.pack.u8` (signed
+`(vec i16 8)` pair to unsigned saturating `(vec i8 16)`), `v.insert` (replace lane `0..3` of `(vec f32|i32 4)`
+with a scalar), `v.mull.lo` / `v.mull.hi` (signed widening multiply of low/high halves: `(vec i16 8) ->
+(vec i32 4)` or `(vec i8 16) -> (vec i16 8)`), `v.umull.lo` / `v.umull.hi` (unsigned widening multiply of
+low/high halves: `(vec i8 16) -> (vec i16 8)`), `v.reduce`, `v.widen` (low lanes to double width), `v.extract`
+(one lane or sub-vector) and `v.zeroupper` (end of a 256-bit/512-bit region; `vzeroupper` on x86-64, a no-op
+elsewhere).
 
 Terminators: `jump B args`, `br c B1 B2`, `switch v (k B)... default`, `ret vals`, the four `tailcall` forms, `trap KIND`, `unreachable`.
 

@@ -883,7 +883,7 @@
            (obids (nth 0 ent))
            (us (reverse (nth 2 ent)))
            (fx-mini (vec blocks bi vt))
-           (ep (xa-air-opt-loop-exit-params us fx-mini taken nil (map)))
+           (ep (xa-air-opt-loop-exit-params us "_lx" fx-mini taken nil (map)))
            (eblk (if (has rm ex-id) (get rm ex-id) (vec-ref blocks ex-id)))
            (en (str (xa-air-blk-name eblk)))
            (rm1 (xa-ovh-subst-blks obids blocks (nth 1 ep) rm))

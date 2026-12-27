@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Typed Alien-S loops and SIMD:** freestanding `-O2` leaves check slice bounds once before an eligible loop instead of on
+  every iteration (64x64 `f32` matrix multiply runs 1.6x faster than `-O1`), with traps, floating-point flags and exceptions
+  unchanged. [Portable `v128` intrinsics](alien-s.md) now cover splat, unpack, shuffle, pack, lane and widening-multiply
+  operations on x86-64, AArch64 and Wasm32.
 - **Faster pure-Alien Zstd sequence decompression (`lib/compressors_mods/zstd_seq.aln`):** On x86-64 (11-round pinned
   interleaved medians on EPYC 9D25), pure-Alien Zstd decompression gains +14.0% on `zstd-19-binary`, +7.2% on
   `int64_col_l3_nocheck`, +3.7% on 9,000-row literal-heavy SQL (`zstd -1`), and +3.3% on `huff_heavy_l1_nocheck`, while

@@ -1,0 +1,515 @@
+;;; src/comp/fs/xa_fs_s3_v128.aln -- Portable Freestanding Typed Alien-S v128 SIMD Intrinsics
+;;; Cross-target parity across x86-64 SSE/SSE2/SSSE3, AArch64 ARMv8 NEON, and Wasm32 SIMD128.
+;;; Stage-0 compliant: pure tail-recursive helpers, zero non-tail self-recursion; xa-s3-v128- namespace.
+
+;;; ============================================================================
+;;; 1. Typed Alien-S Frontend Type Helpers & Expression Expansion
+;;; ============================================================================
+
+;; True when `ty` is any internal Typed Alien-S 128-bit vector type.
+(def xa-s3-v128-ty-p (ty)
+  (or (eq ty 'v128-f32) (eq ty 'v128-f64) (eq ty 'v128-u8)
+      (eq ty 'v128-i16) (eq ty 'v128-i32) (eq ty 'v128-i64)))
+
+;; True when `ty` is an allowed `let`/`let*` vector type annotation.
+(def xa-s3-v128-let-ty-p (ty)
+  (or (eq ty 'v128) (eq ty 'f32x4) (eq ty 'f64x2) (eq ty 'u8x16)
+      (eq ty 'i16x8) (eq ty 'i32x4) (eq ty 'i64x2)))
+
+;; Map internal Typed Alien-S vector type symbol to its routine-v2 `(vec ELEM LANES)` AST form.
+(def xa-s3-v128-v2-ty (ty)
+  (cond
+    ((eq ty 'v128-f32) (list 'vec 'f32 4)) ((eq ty 'v128-f64) (list 'vec 'f64 2))
+    ((eq ty 'v128-u8)  (list 'vec 'i8 16)) ((eq ty 'v128-i16) (list 'vec 'i16 8))
+    ((eq ty 'v128-i32) (list 'vec 'i32 4)) ((eq ty 'v128-i64) (list 'vec 'i64 2))
+    (t ty)))
+
+;; Map `let`/`let*` explicit vector annotation symbol to its internal `v128-*` type symbol, or nil.
+(def xa-s3-v128-let-to-ty (ty-sym)
+  (cond
+    ((eq ty-sym 'f32x4) 'v128-f32) ((eq ty-sym 'f64x2) 'v128-f64)
+    ((eq ty-sym 'u8x16) 'v128-u8)  ((eq ty-sym 'i16x8) 'v128-i16)
+    ((eq ty-sym 'i32x4) 'v128-i32) ((eq ty-sym 'i64x2) 'v128-i64)
+    (t nil)))
+
+;; Map portable `v128` SIMD operator symbol `op` to dense id `0..31`, or `-1`.
+(def- xa-v3-id (op)
+  (if (not (symbolp op)) -1
+    (xa-op-id-str-get (symbol-to-string op)
+      "|v128-splat-i16:0|v128-splat-i32:1|v128-splat-i64:2|v128-splat-f64:3|v128-dup-lane-f32:4|v128-dup-lane-i32:5|v128-dup-lane-i16:6|v128-dup-lane-u8:7|v128-unpacklo-f32:8|v128-unpackhi-f32:9|v128-unpacklo-f64:10|v128-unpackhi-f64:11|v128-unpacklo-i32:12|v128-unpackhi-i32:13|v128-unpacklo-i16:14|v128-unpackhi-i16:15|v128-unpacklo-u8:16|v128-unpackhi-u8:17|v128-mull-lo-i16->i32:18|v128-mull-hi-i16->i32:19|v128-mull-lo-u8->u16:20|v128-mull-hi-u8->u16:21|v128-mull-lo-i8->i16:22|v128-mull-hi-i8->i16:23|v128-shuffle-f32:24|v128-swizzle-u8:25|v128-pack-i32->i16:26|v128-pack-i16->u8:27|v128-extract-f32:28|v128-extract-i32:29|v128-insert-f32:30|v128-insert-i32:31|")))
+
+;; True when `op` is one of the portable `v128` SIMD expression operators.
+(def xa-s3-v128-expr-op-p (op) (fx>= (xa-v3-id op) 0))
+
+;; Expand expression `e` as any 128-bit SIMD vector and coerce it via zero-cost `vbitcast` to internal type `want`.
+(def- xa-v3-arg (e want env fs op)
+  (let* ((typed (xa-air-rt-s-expr-type-pub e env fs)) (actual (car typed)))
+    (if (xa-s3-v128-ty-p actual)
+      (if (eq actual want) (cdr typed) (list 'vbitcast (xa-s3-v128-v2-ty want) (cdr typed)))
+      (error (cat "Alien-S: bad v128 op " (symbol-to-string op))))))
+
+;; Validate compile-time integer literal `k` in `[0, hi]`, returning `k` or failing closed.
+(def- xa-v3-imm (k hi op)
+  (if (and (numberp k) (not (f64p k)) (>= k 0) (<= k hi)) k
+    (error (cat "Alien-S: bad v128 imm " (cat (symbol-to-string op) (cat " 0.." (str hi)))))))
+
+;; Expand any portable `v128` SIMD expression into `(cons ty v2-ast)`.
+(def xa-s3-v128-expand-expr (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)) (id (xa-v3-id op)))
+    (cond
+      ((and (fx= n 2) (fx>= id 0) (fx<= id 3))
+       (let ((vt (case id (0 'v128-i16) (1 'v128-i32) (2 'v128-i64) (else 'v128-f64))))
+         (cons vt (list 'vbcast (xa-s3-v128-v2-ty vt) (xa-air-rt-s-expr (nth 1 x) (if (fx= id 3) 'f64 'i64) env fs)))))
+      ((and (fx= n 3) (fx>= id 4) (fx<= id 7))
+       (let ((vt (case id (4 'v128-f32) (5 'v128-i32) (6 'v128-i16) (else 'v128-u8)))
+             (hi (case id (6 7) (7 15) (else 3))))
+         (cons vt (list 'vduplane (xa-v3-arg (nth 1 x) vt env fs op) (xa-v3-imm (nth 2 x) hi op)))))
+      ((and (fx= n 3) (fx>= id 8) (fx<= id 17))
+       (let* ((v2op (if (fx= (fxand id 1) 0) 'vunpacklo 'vunpackhi))
+              (wty (case (fxshr (fx- id 8) 1) (0 'v128-f32) (1 'v128-f64) (2 'v128-i32) (3 'v128-i16) (else 'v128-u8)))
+              (ta (xa-air-rt-s-expr-type-pub (nth 1 x) env fs)) (tb (xa-air-rt-s-expr-type-pub (nth 2 x) env fs))
+              (_ok (if (and (xa-s3-v128-ty-p (car ta)) (xa-s3-v128-ty-p (car tb))) t
+                     (error (cat "Alien-S: bad v128 op " (symbol-to-string op)))))
+              (vt2 (xa-s3-v128-v2-ty wty))
+              (raw (list v2op (if (eq (car ta) wty) (cdr ta) (list 'vbitcast vt2 (cdr ta)))
+                         (if (eq (car tb) wty) (cdr tb) (list 'vbitcast vt2 (cdr tb))))))
+         (if (and (eq wty 'v128-f64) (eq (car ta) 'v128-f32) (eq (car tb) 'v128-f32))
+           (cons 'v128-f32 (list 'vbitcast (xa-s3-v128-v2-ty 'v128-f32) raw))
+           (cons wty raw))))
+      ((and (fx= n 3) (or (and (fx>= id 18) (fx<= id 23)) (and (fx>= id 25) (fx<= id 27))))
+       (let* ((in-ty (cond ((fx<= id 19) 'v128-i16) ((fx<= id 25) 'v128-u8) ((fx= id 26) 'v128-i32) (t 'v128-i16)))
+              (out-ty (cond ((fx<= id 19) 'v128-i32) ((fx<= id 23) 'v128-i16) ((fx= id 26) 'v128-i16) (t 'v128-u8)))
+              (ao (case id (18 'vmulllo) (19 'vmullhi) (20 'vumulllo) (21 'vumullhi) (22 'vmulllo) (23 'vmullhi)
+                        (25 'vswizzle) (26 'vpacks16) (else 'vpacku8)))
+              (ea (xa-v3-arg (nth 1 x) in-ty env fs op)) (eb (xa-v3-arg (nth 2 x) in-ty env fs op)))
+         (cons out-ty (if (fx<= id 23) (list ao (xa-s3-v128-v2-ty out-ty) ea eb) (list ao ea eb)))))
+      ((and (fx= n 4) (fx= id 24))
+       (cons 'v128-f32 (list 'vshuf32 (xa-v3-arg (nth 1 x) 'v128-f32 env fs op) (xa-v3-arg (nth 2 x) 'v128-f32 env fs op) (xa-v3-imm (nth 3 x) 255 op))))
+      ((and (fx= n 3) (or (fx= id 28) (fx= id 29)))
+       (let* ((f32p (fx= id 28)) (vg (list 'vget (if f32p 'f32 'i32) (xa-v3-arg (nth 1 x) (if f32p 'v128-f32 'v128-i32) env fs op) (xa-v3-imm (nth 2 x) 3 op))))
+         (if f32p (cons 'f32 vg) (cons 'i64 (list 'sext 'i64 vg)))))
+      ((and (fx= n 4) (or (fx= id 30) (fx= id 31)))
+       (let ((vt (if (fx= id 30) 'v128-f32 'v128-i32)))
+         (cons vt (list 'vinsert (xa-s3-v128-v2-ty vt) (xa-v3-arg (nth 1 x) vt env fs op) (xa-v3-imm (nth 2 x) 3 op)
+                        (xa-air-rt-s-expr (nth 3 x) (if (fx= id 30) 'f32 'i64) env fs)))))
+      (t (error (cat "Alien-S: bad v128 op " (symbol-to-string op)))))))
+
+;;; ============================================================================
+;;; 2. Routine-v2 AST -> AIR-L Lowering & AIR-L Verifier / Policy Helpers
+;;; ============================================================================
+
+;; True when routine-v2 AST head string `hd` is a portable `v128` SIMD form.
+(def xa-s3-v128-rt-hd-p (hd)
+  (xa-set-has hd " vbitcast vduplane vunpacklo vunpackhi vshuf32 vswizzle vpacks16 vpacku8 vinsert vmulllo vmullhi vumulllo vumullhi "))
+
+;; Step-eval hook for portable routine-v2 SIMD expression forms.
+(def xa-s3-v128-rt-step (hd form kstk st)
+  (let ((spec
+          (cond
+            ((equal hd "vbitcast") (list 101 (xa-air-rt-parse-ty (nth 1 form)) (list (nth 2 form))))
+            ((equal hd "vduplane") (list 102 (nth 2 form) (list (nth 1 form))))
+            ((or (equal hd "vunpacklo") (equal hd "vunpackhi") (equal hd "vswizzle"))
+             (list 103 (cond ((equal hd "vunpacklo") "v.unpacklo") ((equal hd "vunpackhi") "v.unpackhi") (t "v.swizzle"))
+                   (list (nth 1 form) (nth 2 form))))
+            ((equal hd "vshuf32") (list 104 (nth 3 form) (list (nth 1 form) (nth 2 form))))
+            ((or (equal hd "vpacks16") (equal hd "vpacku8"))
+             (let ((s16 (equal hd "vpacks16")))
+               (list 105 (cons (if s16 "v.pack.s16" "v.pack.u8") (list 'vec (if s16 "i16" "i8") (if s16 8 16)))
+                     (list (nth 1 form) (nth 2 form)))))
+            ((equal hd "vinsert")
+             (list 106 (cons (xa-air-rt-parse-ty (nth 1 form)) (nth 3 form)) (list (nth 2 form) (nth 4 form))))
+            ((or (equal hd "vmulllo") (equal hd "vmullhi") (equal hd "vumulllo") (equal hd "vumullhi"))
+             (list 105 (cons (cond ((equal hd "vmulllo") "v.mull.lo") ((equal hd "vmullhi") "v.mull.hi")
+                                   ((equal hd "vumulllo") "v.umull.lo") (t "v.umull.hi"))
+                             (xa-air-rt-parse-ty (nth 1 form)))
+                   (list (nth 2 form) (nth 3 form))))
+            (t nil))))
+    (if (null spec) nil (xa-air-rt-eval-args (nth 0 spec) (nth 1 spec) (nth 2 spec) nil kstk st))))
+
+;; Finish-expr hook emitting AIR-L instructions for portable `v128` SIMD forms; returns `(cons val-pair st)` or nil.
+(def xa-s3-v128-rt-finish (kind extra vals st)
+  (let ((spec
+          (cond
+            ((not (numberp kind)) nil)
+            ((fx= kind 101) (list extra "v.bitcast" (list (xa-air-top extra) (car (nth 0 vals)))))
+            ((fx= kind 102) (list (cdr (nth 0 vals)) "v.duplane" (list (car (nth 0 vals)) (xa-air-iop extra))))
+            ((fx= kind 103) (list (cdr (nth 0 vals)) extra (list (car (nth 0 vals)) (car (nth 1 vals)))))
+            ((fx= kind 104) (list (cdr (nth 0 vals)) "v.shuf32" (list (car (nth 0 vals)) (car (nth 1 vals)) (xa-air-iop extra))))
+            ((fx= kind 105) (list (cdr extra) (car extra) (list (car (nth 0 vals)) (car (nth 1 vals)))))
+            ((fx= kind 106) (list (car extra) "v.insert" (list (car (nth 0 vals)) (xa-air-iop (cdr extra)) (car (nth 1 vals)))))
+            (t nil))))
+    (if (null spec) nil (xa-air-rt-emit1 "v3_" (nth 0 spec) (nth 1 spec) (nth 2 spec) st))))
+
+;; True when `op` is a portable AIR-L 128-bit vector opcode.
+(def xa-s3-v128-air-op-p (op)
+  (xa-set-has op " v.bitcast v.duplane v.unpacklo v.unpackhi v.shuf32 v.swizzle v.pack.s16 v.pack.u8 v.insert v.mull.lo v.mull.hi v.umull.lo v.umull.hi "))
+
+;; Classify a 128-bit AIR-L vector type: `0`=i8x16, `1`=i16x8, `2`=i32x4, `3`=i64x2, `4`=f32x4, `5`=f64x2, `-1`=other.
+(def- xa-v3-vtag (ty)
+  (if (and (pairp ty) (eq (car ty) 'vec) (pairp (cdr ty)) (pairp (cdr (cdr ty))) (null (cdr (cdr (cdr ty)))))
+    (let ((es (if (stringp (nth 1 ty)) (nth 1 ty) (str (nth 1 ty)))) (n (nth 2 ty)))
+      (cond ((and (equal es "i8") (equal n 16)) 0)  ((and (equal es "i16") (equal n 8)) 1)
+            ((and (equal es "i32") (equal n 4)) 2)  ((and (equal es "i64") (equal n 2)) 3)
+            ((and (equal es "f32") (equal n 4)) 4)  ((and (equal es "f64") (equal n 2)) 5)
+            (t -1)))
+    -1))
+
+;; True when AIR-L type `ty` is any 128-bit SIMD vector type `(vec i8|i16|i32|i64|f32|f64 N)`.
+(def xa-s3-v128-air-ty-p (ty) (fx>= (xa-v3-vtag ty) 0))
+
+;; Integer SSA operands are i64 or, for broadcasts only, the lane type. Float registers must match exactly.
+(def- xa-v3-sc (x ety valtbl broadcast-p)
+  (let ((int-p (xa-air-v-raw-int-type-p ety)) (v (xa-air-v-op-arg1 x))
+        (p2 (and (pairp x) (pairp (cdr x)) (null (cdr (cdr x))))))
+    (cond
+      ((and p2 (eq (car x) 'var))
+       (and (stringp v)
+            (let ((ty (xa-air-v-val-type v valtbl)))
+              (if int-p
+                (or (xa-air-v-type-is-p ty "i64") (and broadcast-p (xa-air-v-type-is-p ty (str ety))))
+                (and (xa-air-v-float-type-p ety) (xa-air-v-type-is-p ty (str ety)))))))
+      (int-p (and p2 (eq (car x) 'imm-i) (numberp v) (not (f64p v))))
+      (t (and (xa-air-v-float-type-p ety) p2 (eq (car x) 'imm-f)
+              (or (f64p v) (numberp v)
+                  (and (stringp v)
+                       (or (xa-std-fl-lit-p v) (xa-air-hex-imm-p v)
+                           (let ((low (string-downcase v)))
+                             (or (equal low "nan") (equal low "inf") (equal low "+inf") (equal low "-inf")))))))))))
+
+;; True when `a` is a well-formed `(imm-i k)` with integer `0 <= k < hi`.
+(def- xa-v3-immi-p (a hi)
+  (and (pairp a) (eq (car a) 'imm-i) (pairp (cdr a)) (null (cdr (cdr a)))
+       (numberp (nth 1 a)) (not (f64p (nth 1 a))) (>= (nth 1 a) 0) (< (nth 1 a) hi)))
+
+;; True when `a` is a well-formed `(imm-type T)` matching `d0-ty`.
+(def- xa-v3-immt-p (a d0-ty)
+  (and (pairp a) (eq (car a) 'imm-type) (pairp (cdr a)) (null (cdr (cdr a)))
+       (xa-air-type-eq-p d0-ty (nth 1 a))))
+
+;; Verify a portable AIR-L `v.*` instruction in `xa-air-verify`; returns updated `errs` list.
+(def xa-s3-v128-verify-air (opstr dsts args valtbl fn-name blk-name src errs)
+  (let* ((d0-ty (if (and (pairp dsts) (null (cdr dsts))) (xa-air-v-param-type (car dsts)) nil))
+         (na (xa-list-len args))
+         (t0 (if (fx>= na 1) (xa-air-v-op-type (nth 0 args) valtbl) nil))
+         (t1 (if (fx>= na 2) (xa-air-v-op-type (nth 1 args) valtbl) nil))
+         (kd (xa-v3-vtag d0-ty)) (k0 (xa-v3-vtag t0)) (k1 (xa-v3-vtag t1))
+         (eq0 (and (fx>= kd 0) (fx= k0 kd))) (eq1 (and (fx>= kd 0) (fx= k1 kd)))
+         (ok
+           (cond
+             ((equal opstr "v.broadcast")
+              (and (xa-air-v-vec-type-p d0-ty)
+                   (or (fx= na 1) (and (fx= na 2) (xa-v3-immt-p (car args) d0-ty)))
+                   (xa-v3-sc (nth (fx- na 1) args) (nth 1 d0-ty) valtbl t)))
+             ((equal opstr "v.bitcast")
+              (and (fx>= kd 0) (fx= na 2) (xa-v3-immt-p (nth 0 args) d0-ty) (fx>= k1 0)))
+             ((equal opstr "v.duplane")
+              (let ((lanes (case kd (0 16) (1 8) ((2 4) 4) (else 0))))
+                (and (fx> lanes 0) (fx= na 2) eq0 (xa-v3-immi-p (nth 1 args) lanes))))
+             ((or (equal opstr "v.unpacklo") (equal opstr "v.unpackhi")) (and (fx= na 2) eq0 eq1))
+             ((equal opstr "v.shuf32") (and (fx= kd 4) (fx= na 3) eq0 eq1 (xa-v3-immi-p (nth 2 args) 256)))
+             ((equal opstr "v.swizzle") (and (fx= kd 0) (fx= na 2) eq0 eq1))
+             ((equal opstr "v.pack.s16") (and (fx= kd 1) (fx= na 2) (fx= k0 2) (fx= k1 2)))
+             ((equal opstr "v.pack.u8") (and (fx= kd 0) (fx= na 2) (fx= k0 1) (fx= k1 1)))
+             ((equal opstr "v.insert")
+              (and (or (fx= kd 2) (fx= kd 4)) (fx= na 3) (xa-v3-immi-p (nth 1 args) 4)
+                   eq0 (xa-v3-sc (nth 2 args) (nth 1 d0-ty) valtbl nil)))
+             ((or (equal opstr "v.mull.lo") (equal opstr "v.mull.hi"))
+              (and (fx= na 2) (or (and (fx= kd 2) (fx= k0 1) (fx= k1 1)) (and (fx= kd 1) (fx= k0 0) (fx= k1 0)))))
+             ((or (equal opstr "v.umull.lo") (equal opstr "v.umull.hi"))
+              (and (fx= kd 1) (fx= na 2) (fx= k0 0) (fx= k1 0)))
+             (t t))))
+    (if ok errs (xa-air-v-push-err errs fn-name blk-name src (cat opstr ": bad operand")))))
+
+;;; ============================================================================
+;;; 3. x86-64 SSE/SSE2/SSSE3 Backend Lowering (Zero .rodata Pools, Alias-Safe)
+;;; ============================================================================
+
+;; Emit a list of x86-64 MIR instructions `xs` onto state `st`.
+(def- xa-v3-x64-emits (xs st)
+  (if (null xs) st (xa-v3-x64-emits (cdr xs) (xa-be-x64-emit (car xs) st))))
+
+;; Save (`sav-p`) or restore (`not sav-p`) a list of `(slot . reg)` XMM temp pairs (tail-recursive, never inlined).
+(def- xa-v3-x64-tmps (sav-p fr pairs st)
+  (if (null pairs) st
+    (let ((slot (car (car pairs))) (reg (cdr (car pairs))))
+      (xa-v3-x64-tmps sav-p fr (cdr pairs)
+        (if sav-p (xa-be-x64-emit-xmm-tmp-save-op fr 98 slot reg st)
+          (xa-be-x64-emit-xmm-tmp-rest-op fr 97 reg slot st))))))
+
+;; Emit `v.bitcast` (`k < 0`) or `v.duplane` (`k >= 0`) on x86-64 into allocated or spilled `d0-xloc`.
+(def- xa-v3-x64-dup (d0-xloc d0-ty src-op k loc-map vmap fr data-map st)
+  (let* ((ety (if (fx< k 0) "i8" (nth 0 (xa-be-x64-vec-info d0-ty))))
+         (dx (xa-be-x64-op-xmm-id d0-xloc)) (sp (fx< dx 0))
+         (rd (if sp (xa-be-x64-pick-xmm-temp fr nil) dx))
+         (ts (if sp (list (cons (xa-be-x64-fr-tmp0 fr) rd)) nil))
+         (s1 (xa-be-x64-load-op-xmm-typed src-op ety rd loc-map vmap fr data-map (xa-v3-x64-tmps t fr ts st)))
+         (ops (cond
+                ((fx< k 0) nil)
+                ((or (equal ety "f32") (equal ety "i32")) (list (list 155 rd rd (fx* k 85))))
+                ((equal ety "i16")
+                 (list (list 155 rd rd (fx* (fxshr k 1) 85)) (list 450 rd rd) (list 155 rd rd (fx* (fxand k 1) 85))))
+                (t
+                 (list (list 155 rd rd (fx* (fxshr k 2) 85)) (list 218 rd rd) (list 450 rd rd)
+                       (list 155 rd rd (fx* (fxand k 3) 85)))))))
+    (xa-v3-x64-tmps nil fr ts (xa-be-x64-store-xmm d0-xloc rd fr (xa-v3-x64-emits ops s1)))))
+
+;; Emit `v.shuf32` (`shufps rd, t1, imm8`) with full spill and `dx == bx` aliasing safety.
+(def- xa-v3-x64-shuf (d0-xloc op-a op-b imm loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc)) (sp (fx< dx 0))
+         (ax (xa-be-x64-v-op-xid op-a loc-map vmap fr)) (bx (xa-be-x64-v-op-xid op-b loc-map vmap fr))
+         (rd (if sp (xa-be-x64-pick-xmm-temp fr (if (fx>= bx 0) (list bx) nil)) dx))
+         (ts0 (if sp (list (cons (xa-be-x64-fr-tmp0 fr) rd)) nil))
+         (s0 (xa-v3-x64-tmps t fr ts0 st))
+         (alias-b (and (fx>= bx 0) (fx= bx rd) (not (equal op-a op-b))))
+         (s2 (if (and (fx>= bx 0) (not alias-b))
+               (->> s0
+                 (xa-be-x64-load-op-xmm-typed op-a "f32" rd loc-map vmap fr data-map)
+                 (xa-be-x64-emit (list 221 rd bx imm)))
+               (let* ((t1 (xa-be-x64-pick-xmm-temp fr (list rd (if (fx>= ax 0) ax -1) (if (fx>= bx 0) bx -1))))
+                      (ts1 (list (cons (xa-be-x64-fr-tmp1 fr) t1))))
+                 (->> (xa-v3-x64-tmps t fr ts1 s0)
+                   (xa-be-x64-load-op-xmm-typed op-b "f32" t1 loc-map vmap fr data-map)
+                   (xa-be-x64-load-op-xmm-typed op-a "f32" rd loc-map vmap fr data-map)
+                   (xa-be-x64-emit (list 221 rd t1 imm))
+                   (xa-v3-x64-tmps nil fr ts1))))))
+    (xa-v3-x64-tmps nil fr ts0 (xa-be-x64-store-xmm d0-xloc rd fr s2))))
+
+;; Emit `v.swizzle` (`paddusb(idx, 0x70) + pshufb`) or widening multiply (`v.mull.*`/`v.umull.*`) on x86-64 using 2 XMM temps.
+(def- xa-v3-x64-bin2 (opstr d0-xloc d0-ty op-a op-b loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-x64-op-xmm-id d0-xloc)) (sp (fx< dx 0))
+         (ax (xa-be-x64-v-op-xid op-a loc-map vmap fr)) (bx (xa-be-x64-v-op-xid op-b loc-map vmap fr))
+         (rd (if sp (xa-be-x64-pick-xmm-temp fr nil) dx))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list rd (if (fx>= ax 0) ax -1) (if (fx>= bx 0) bx -1))))
+         (t2 (xa-be-x64-pick-xmm-temp fr (list rd t1)))
+         (ts0 (if sp (list (cons (xa-be-x64-fr-tmp0 fr) rd)) nil))
+         (ts12 (list (cons (xa-be-x64-fr-tmp1 fr) t1) (cons (xa-be-x64-fr-tmp2 fr) t2)))
+         (s1 (->> (xa-v3-x64-tmps t fr (xa-append-fast ts0 ts12) st)
+               (xa-be-x64-load-op-xmm-typed op-b "i8" t1 loc-map vmap fr data-map)
+               (xa-be-x64-load-op-xmm-typed op-a "i8" rd loc-map vmap fr data-map)))
+         (ops (if (equal opstr "v.swizzle")
+                (list (list 4 11 8102099357864587376) (list 79 t2 11) (list 85 t2 t2) (list 411 t1 t2) (list 156 rd t1))
+                (let ((lo-p (or (equal opstr "v.mull.lo") (equal opstr "v.umull.lo")))
+                      (u-p (or (equal opstr "v.umull.lo") (equal opstr "v.umull.hi")))
+                      (i32-p (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32")))
+                  (cond
+                    (i32-p (list (list 152 t2 rd) (list 453 rd t1) (list 454 t2 t1) (list (if lo-p 450 451) rd t2)))
+                    (u-p (let ((up (if lo-p 218 219))) (list (list 168 t2 t2) (list up rd t2) (list up t1 t2) (list 453 rd t1))))
+                    (t (let ((up (if lo-p 218 219)))
+                         (list (list up rd rd) (list 220 rd 8) (list up t1 t1) (list 220 t1 8) (list 453 rd t1)))))))))
+    (->> (xa-v3-x64-emits ops s1) (xa-v3-x64-tmps nil fr (reverse ts12))
+      (xa-be-x64-store-xmm d0-xloc rd fr) (xa-v3-x64-tmps nil fr ts0))))
+
+;; Emit `v.insert` (`f32` or `i32`, lane `0..3`) on x86-64 using pure baseline SSE/SSE2 `shufps`.
+(def- xa-v3-x64-ins (d0-xloc d0-ty op-v k op-val loc-map vmap fr data-map st)
+  (let* ((f32-p (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f32"))
+         (dx (xa-be-x64-op-xmm-id d0-xloc)) (sp (fx< dx 0))
+         (vx (xa-be-x64-v-op-xid op-v loc-map vmap fr))
+         (valx (if f32-p (xa-be-x64-v-op-xid op-val loc-map vmap fr) -1))
+         (rd (if sp (xa-be-x64-pick-xmm-temp fr nil) dx))
+         (t1 (xa-be-x64-pick-xmm-temp fr (list rd (if (fx>= vx 0) vx -1) (if (fx>= valx 0) valx -1))))
+         (need-t2 (or (fx= k 1) (fx= k 3)))
+         (t2 (if need-t2 (xa-be-x64-pick-xmm-temp fr (list rd t1)) -1))
+         (ts0 (if sp (list (cons (xa-be-x64-fr-tmp0 fr) rd)) nil))
+         (ts12 (let ((p1 (cons (xa-be-x64-fr-tmp1 fr) t1)))
+                 (if need-t2 (list p1 (cons (xa-be-x64-fr-tmp2 fr) t2)) (list p1))))
+         (s2 (xa-v3-x64-tmps t fr (xa-append-fast ts0 ts12) st))
+         (s3 (if f32-p
+               (xa-be-x64-load-op-xmm-typed op-val "f32" t1 loc-map vmap fr data-map s2)
+               (->> s2 (xa-be-x64-load-op-gpr op-val 11 loc-map vmap fr nil data-map)
+                 (xa-be-x64-emit (list 79 t1 11)))))
+         (s4 (xa-be-x64-load-op-xmm-typed op-v (if f32-p "f32" "i32") rd loc-map vmap fr data-map s3))
+         (ops (case k
+                (0 (list (list 221 t1 rd 80) (list 221 t1 rd 232) (list 152 rd t1)))
+                (1 (list (list 152 t2 rd) (list 221 t2 t1 0) (list 221 t2 rd 232) (list 152 rd t2)))
+                (2 (list (list 221 t1 rd 240) (list 221 rd t1 132)))
+                (else (list (list 152 t2 rd) (list 221 t2 t1 10) (list 221 rd t2 132))))))
+    (->> (xa-v3-x64-emits ops s4) (xa-v3-x64-tmps nil fr (reverse ts12))
+      (xa-be-x64-store-xmm d0-xloc rd fr) (xa-v3-x64-tmps nil fr ts0))))
+
+;; Fast register-only x86-64 `v.extract (type i32)` from a 16-byte `(vec i32 4)` (zero `%rsp` mutation).
+(def xa-s3-x64-emit-extract-i32 (src-op k d0-xloc loc-map vmap fr data-map st)
+  (let* ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr))
+         (need-tmp (or (fx< sx 0) (fx>= k 2)))
+         (tx (if need-tmp (xa-be-x64-pick-xmm-temp fr nil) sx))
+         (ts (if need-tmp (list (cons (xa-be-x64-fr-tmp0 fr) tx)) nil))
+         (s0 (xa-v3-x64-tmps t fr ts st))
+         (s0a (if (fx< sx 0) (xa-be-x64-load-op-xmm-typed src-op "i8" tx loc-map vmap fr data-map s0) s0))
+         (ops (let ((sr (if (fx< sx 0) tx sx)))
+                (xa-append-fast (if (fx>= k 2) (list (list 155 tx sr 238) (list 80 11 tx)) (list (list 80 11 sr)))
+                  (if (fx= (fxand k 1) 1) (list (list 36 11 32)) (list (list 34 11 32) (list 36 11 32)))))))
+    (xa-v3-x64-tmps nil fr ts (xa-be-x64-store-gpr d0-xloc 11 (xa-v3-x64-emits ops s0a)))))
+
+;; Top-level x86-64 lowering dispatcher for all portable `v.*` instructions.
+(def xa-s3-v128-x64-emit (opstr args d0-xloc d0-ty loc-map vmap fr data-map st)
+  (cond
+    ((equal opstr "v.bitcast")
+     (xa-v3-x64-dup d0-xloc d0-ty (nth 1 args) -1 loc-map vmap fr data-map st))
+    ((equal opstr "v.duplane")
+     (xa-v3-x64-dup d0-xloc d0-ty (nth 0 args) (xa-air-v-op-arg1 (nth 1 args)) loc-map vmap fr data-map st))
+    ((or (equal opstr "v.unpacklo") (equal opstr "v.unpackhi") (equal opstr "v.pack.s16") (equal opstr "v.pack.u8"))
+     (let ((opc (cond ((equal opstr "v.pack.s16") 222) ((equal opstr "v.pack.u8") 452)
+                      (t (let ((lo-p (equal opstr "v.unpacklo")) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
+                           (cond ((equal ety "f32") (if lo-p 447 448)) ((or (equal ety "f64") (equal ety "i64")) (if lo-p 101 102))
+                                 ((equal ety "i32") (if lo-p 206 449)) ((equal ety "i16") (if lo-p 450 451)) (t (if lo-p 218 219))))))))
+       (xa-be-x64-emit-xmm-binop-ex opc d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st "i8" nil t)))
+    ((equal opstr "v.shuf32")
+     (xa-v3-x64-shuf d0-xloc (nth 0 args) (nth 1 args) (xa-air-v-op-arg1 (nth 2 args)) loc-map vmap fr data-map st))
+    ((equal opstr "v.insert")
+     (xa-v3-x64-ins d0-xloc d0-ty (nth 0 args) (xa-air-v-op-arg1 (nth 1 args)) (nth 2 args) loc-map vmap fr data-map st))
+    ((or (equal opstr "v.swizzle") (equal opstr "v.mull.lo") (equal opstr "v.mull.hi")
+         (equal opstr "v.umull.lo") (equal opstr "v.umull.hi"))
+     (xa-v3-x64-bin2 opstr d0-xloc d0-ty (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
+    (t (error (cat "unsupported v128 op " opstr)))))
+
+;;; ============================================================================
+;;; 4. AArch64 ARMv8 Baseline NEON Backend Lowering (Zero .rodata Pools)
+;;; ============================================================================
+
+;; Emit a 3-reg NEON `mn vd, va, vb` op safely for any register/spilled operands.
+(def- xa-v3-a64-vvv (mn d0-xloc op-a op-b loc-map vmap fr data-map st)
+  (let* ((pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
+         (pb (xa-be-a64-v-src op-b 31 loc-map vmap fr data-map (cdr pa)))
+         (rd (xa-be-a64-v-dst-reg d0-xloc 30)))
+    (xa-be-a64-v-put d0-xloc rd fr (xa-be-a64-e4 mn rd (car pa) (car pb) (cdr pb)))))
+
+;; Emit `v.pack.s16` (`sqxtn`/`sqxtn2`) or `v.pack.u8` (`sqxtun`/`sqxtun2`) on AArch64 (alias- and spill-safe).
+(def- xa-v3-a64-pk (mn1 mn2 d0-xloc op-a op-b loc-map vmap fr data-map st)
+  (let* ((dx (xa-be-a64-op-fpr-id d0-xloc))
+         (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+         (pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st))
+         (rt (if (and (fx>= dx 0) (not (fx= dx bx))) dx 31))
+         (s1 (xa-be-a64-e3 mn1 rt (car pa) (cdr pa)))
+         (pb (xa-be-a64-v-src op-b 30 loc-map vmap fr data-map s1))
+         (s2 (xa-be-a64-e3 mn2 rt (car pb) (cdr pb))))
+    (xa-be-a64-v-put d0-xloc rt fr s2)))
+
+;; Top-level AArch64 NEON lowering dispatcher for all portable `v.*` instructions.
+(def xa-s3-v128-a64-emit (opstr args d0-xloc d0-ty loc-map vmap fr data-map st)
+  (let ((mn3 (cond
+               ((or (equal opstr "v.unpacklo") (equal opstr "v.unpackhi"))
+                (let ((lo-p (equal opstr "v.unpacklo")) (ety (nth 0 (xa-be-x64-vec-info d0-ty))))
+                  (cond ((or (equal ety "f32") (equal ety "i32")) (if lo-p 'v-zip1-s4 'v-zip2-s4))
+                        ((or (equal ety "f64") (equal ety "i64")) (if lo-p 'v-zip1-d 'v-zip2-d))
+                        ((equal ety "i16") (if lo-p 'v-zip1-h8 'v-zip2-h8)) (t (if lo-p 'v-zip1-b16 'v-zip2-b16)))))
+               ((equal opstr "v.swizzle") 'v-tbl1-16b)
+               ((or (equal opstr "v.mull.lo") (equal opstr "v.mull.hi"))
+                (let ((lo-p (equal opstr "v.mull.lo")) (i32-p (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "i32")))
+                  (cond (i32-p (if lo-p 'v-smull-s4 'v-smull2-s4)) (lo-p 'v-smull-h8) (t 'v-smull2-h8))))
+               ((equal opstr "v.umull.lo") 'v-umull-h8) ((equal opstr "v.umull.hi") 'v-umull2-h8)
+               (t nil))))
+    (cond
+      ((not (null mn3)) (xa-v3-a64-vvv mn3 d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st))
+      ((or (equal opstr "v.pack.s16") (equal opstr "v.pack.u8"))
+       (let ((s16 (equal opstr "v.pack.s16")))
+         (xa-v3-a64-pk (if s16 'v-sqxtn-h4 'v-sqxtun-b8) (if s16 'v-sqxtn2-h8 'v-sqxtun2-b16)
+           d0-xloc (nth 0 args) (nth 1 args) loc-map vmap fr data-map st)))
+      ((or (equal opstr "v.bitcast") (equal opstr "v.duplane"))
+       (let* ((bc (equal opstr "v.bitcast"))
+              (ps (xa-be-a64-v-src (nth (if bc 1 0) args) 30 loc-map vmap fr data-map st))
+              (rd (xa-be-a64-v-dst-reg d0-xloc 30))
+              (s1 (if bc (if (fx= rd (car ps)) (cdr ps) (xa-be-a64-e3 'v-mov rd (car ps) (cdr ps)))
+                    (xa-be-a64-e5 'v-dup-elt (xa-be-a64-v-arr-of d0-ty) rd (car ps) (xa-air-v-op-arg1 (nth 1 args)) (cdr ps)))))
+         (xa-be-a64-v-put d0-xloc rd fr s1)))
+      ((equal opstr "v.shuf32")
+       (let* ((op-a (nth 0 args)) (op-b (nth 1 args)) (imm (xa-air-v-op-arg1 (nth 2 args)))
+              (dx (xa-be-a64-op-fpr-id d0-xloc)) (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+              (pa (xa-be-a64-v-src op-a 30 loc-map vmap fr data-map st)) (ra (car pa))
+              (rt (if (and (fx>= dx 0) (not (fx= dx ra)) (not (fx= dx bx))) dx 31))
+              (s1 (->> (cdr pa) (xa-be-a64-e5 'v-dup-elt 's4 rt ra (fxand imm 3))
+                    (xa-be-a64-e5 'v-ins-elt-s rt ra 1 (fxand (fxshr imm 2) 3))))
+              (pb (xa-be-a64-v-src op-b 30 loc-map vmap fr data-map s1)) (rb (car pb))
+              (s2 (->> (cdr pb) (xa-be-a64-e5 'v-ins-elt-s rt rb 2 (fxand (fxshr imm 4) 3))
+                    (xa-be-a64-e5 'v-ins-elt-s rt rb 3 (fxand (fxshr imm 6) 3)))))
+         (xa-be-a64-v-put d0-xloc rt fr s2)))
+      ((equal opstr "v.insert")
+       (let* ((op-v (nth 0 args)) (k (xa-air-v-op-arg1 (nth 1 args))) (op-val (nth 2 args))
+              (f32-p (equal (nth 0 (xa-be-x64-vec-info d0-ty)) "f32"))
+              (dx (xa-be-a64-op-fpr-id d0-xloc)) (valr (if f32-p (xa-be-a64-op-fpr-reg op-val loc-map vmap fr) -1))
+              (pv (xa-be-a64-v-src op-v 30 loc-map vmap fr data-map st)) (rv (car pv))
+              (rt (if (and (fx>= dx 0) (not (fx= dx valr))) dx 30))
+              (s1 (if (fx= rt rv) (cdr pv) (xa-be-a64-e3 'v-mov rt rv (cdr pv))))
+              (s2 (if f32-p
+                    (let* ((rs (if (fx>= valr 0) valr 31))
+                           (sa (if (fx>= valr 0) s1 (xa-be-a64-load-op-fpr-typed op-val "f32" 31 loc-map vmap fr data-map s1))))
+                      (xa-be-a64-e5 'v-ins-elt-s rt rs k 0 sa))
+                    (let* ((sg (xa-be-a64-op-gpr-reg op-val loc-map vmap fr)) (rg (if (fx>= sg 0) sg 16))
+                           (sa (if (fx>= sg 0) s1 (xa-be-a64-load-op-gpr op-val 16 loc-map vmap fr nil data-map s1))))
+                      (->> sa (xa-be-a64-e3 'fmov-sx 31 rg) (xa-be-a64-e5 'v-ins-elt-s rt 31 k 0))))))
+         (xa-be-a64-v-put d0-xloc rt fr s2)))
+      (t (error (cat "unsupported v128 op " opstr))))))
+
+;;; ============================================================================
+;;; 5. Wasm32 SIMD128 Freestanding Backend Lowering
+;;; ============================================================================
+
+;; Append `eb` consecutive byte indices `[base, base + eb)` onto reversed list `acc`.
+(def- xa-v3-wb (base eb i acc)
+  (if (fx>= i eb) acc (xa-v3-wb base eb (fx+ i 1) (cons (fx+ base i) acc))))
+
+;; Build 16-byte `i8x16.shuffle` mask: `dup-p` repeats `[base..base+eb)`, else interleaves `[base..)` and `[16+base..)`.
+(def- xa-v3-wmask (base eb cnt dup-p acc)
+  (if (fx<= cnt 0) (reverse acc)
+    (let ((a1 (xa-v3-wb base eb 0 acc)))
+      (xa-v3-wmask (if dup-p base (fx+ base eb)) eb (fx- cnt 1) dup-p
+        (if dup-p a1 (xa-v3-wb (fx+ 16 base) eb 0 a1))))))
+
+;; Top-level freestanding `wasm32-none` SIMD128 lowering dispatcher for all portable `v.*` instructions.
+(def xa-s3-v128-wasm-emit (op args d0 dt fx acc)
+  (if (not (get fx "allow-fp"))
+    (error (cat "freestanding wasm32-none: " (cat op " requires --allow-fp-simd")))
+    (let* ((a0 (if (equal op "v.bitcast")
+                 (xa-fs-wasm-push-op (nth 1 args) 123 fx acc)
+                 (xa-fs-wasm-push-op (nth 0 args) 123 fx acc)))
+           (a2 (if (or (equal op "v.bitcast") (equal op "v.insert")) a0
+                 (xa-fs-wasm-push-op (if (equal op "v.duplane") (nth 0 args) (nth 1 args)) 123 fx a0)))
+           (res
+             (cond
+               ((equal op "v.bitcast") a0)
+               ((equal op "v.duplane")
+                (let ((vi (xa-be-wasm-vinfo dt)))
+                  (xa-obj-wasm-simd-bytes 13 (xa-v3-wmask (fx* (xa-air-v-op-arg1 (nth 1 args)) (nth 2 vi)) (nth 2 vi) (nth 1 vi) t nil) a2)))
+               ((or (equal op "v.unpacklo") (equal op "v.unpackhi"))
+                (let ((vi (xa-be-wasm-vinfo dt)))
+                  (xa-obj-wasm-simd-bytes 13 (xa-v3-wmask (if (equal op "v.unpacklo") 0 8) (nth 2 vi) (fxshr (nth 1 vi) 1) nil nil) a2)))
+               ((equal op "v.shuf32")
+                (let* ((imm (xa-air-v-op-arg1 (nth 2 args)))
+                       (mask (reverse (xa-v3-wb (fx+ 16 (fx* (fxand (fxshr imm 6) 3) 4)) 4 0
+                                        (xa-v3-wb (fx+ 16 (fx* (fxand (fxshr imm 4) 3) 4)) 4 0
+                                          (xa-v3-wb (fx* (fxand (fxshr imm 2) 3) 4) 4 0
+                                            (xa-v3-wb (fx* (fxand imm 3) 4) 4 0 nil)))))))
+                  (xa-obj-wasm-simd-bytes 13 mask a2)))
+               ((equal op "v.insert")
+                (let ((f32-p (equal (nth 0 (xa-be-wasm-vinfo dt)) "f32")) (k (xa-air-v-op-arg1 (nth 1 args))))
+                  (if f32-p
+                    (xa-obj-wasm-simd-lane 32 k (xa-fs-wasm-push-op (nth 2 args) 125 fx a0))
+                    (xa-obj-wasm-simd-lane 28 k (cons 167 (xa-fs-wasm-push-op (nth 2 args) 126 fx a0))))))
+               (t
+                (let ((code (cond
+                              ((equal op "v.swizzle") 14) ((equal op "v.pack.s16") 133) ((equal op "v.pack.u8") 102)
+                              ((equal op "v.umull.lo") 158) ((equal op "v.umull.hi") 159)
+                              ((equal (nth 0 (xa-be-wasm-vinfo dt)) "i32") (if (equal op "v.mull.lo") 188 189))
+                              ((equal op "v.mull.lo") 156) ((equal op "v.mull.hi") 157)
+                              (t (error (cat "unsupported v128 op " op))))))
+                  (xa-obj-wasm-simd code a2))))))
+      (xa-fs-wasm-set-dst d0 123 fx res))))
+
+;; Encode the 11 ARMv8 NEON opcodes added for portable S3 v128 SIMD, or nil for non-S3 opcodes.
+(def xa-s3-v128-a64-word (op a1 a2 a3 a4)
+  (let ((b (case op
+             (v-zip1-b16 1308637184) (v-zip2-b16 1308653568) (v-zip1-h8 1312831488) (v-zip2-h8 1312847872)
+             (v-umull-h8 773898240)  (v-umull2-h8 1847640064) (v-sqxtn-h4 241256448) (v-sqxtn2-h8 1314998272)
+             (v-sqxtun-b8 773924864) (v-sqxtun2-b16 1847666688)
+             (v-ins-elt-s (fxor 1845756928 (fxor (fxshl (xa-be-a64-chk-u a3 3 "ins-elt dst") 19)
+                                                 (fxshl (xa-be-a64-chk-u a4 3 "ins-elt src") 13))))
+             (else nil))))
+    (if (null b) nil
+      (xa-be-a64-dproc2-word b a1 a2
+        (if (or (eq op 'v-sqxtn-h4) (eq op 'v-sqxtn2-h8) (eq op 'v-sqxtun-b8) (eq op 'v-sqxtun2-b16) (eq op 'v-ins-elt-s)) 0 a3)))))
+
+;; True when AArch64 NEON opcode `op` is a pure-FPR baseline ARMv8 opcode added for portable S3 v128 SIMD.
+(def xa-s3-v128-a64-fp-op-p (op)
+  (case op
+    ((v-zip1-s4 v-zip2-s4 v-zip1-h8 v-zip2-h8 v-zip1-b16 v-zip2-b16 v-tbl1-16b
+      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-umull-h8 v-umull2-h8
+      v-sqxtn-h4 v-sqxtn2-h8 v-sqxtun-b8 v-sqxtun2-b16 v-ins-elt-s) t)
+    (else nil)))

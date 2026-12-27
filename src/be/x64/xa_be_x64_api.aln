@@ -1490,7 +1490,8 @@
          (ir-clean (car fx2-res))
          (cmod-cl (cdr fx2-res))
          (ir-fin (if (or (eq ir-clean ir-dead) (not (eq ir-dead ir-dead0))) ir-clean (xa-be-x64-guard-sink ir-clean cmod-cl)))
-         (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (xa-be-x64-pack-nil-mode cmod1 sz-p rt-p air-l-fn mv-ret-p data-map))))
+         (ir-pk0 (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (xa-be-x64-pack-nil-mode cmod1 sz-p rt-p air-l-fn mv-ret-p data-map))))
+         (ir-pk (if (and noguard-p (not rt-p)) (xa-be-x64-p3-drop-orphans ir-pk0 fr) ir-pk0))
          (se-jmp (if rt-p (xa-be-x64-rt-cold-p fn-lbl) (or (not (xa-cmod-o2-p cmod1)) sz-p)))
          (se (cond
                ((or isr-p leaf-cabi-p has-eh mv-ret-p (fx>= (xa-list-len (xa-air-fn-rets air-l-fn)) 2))

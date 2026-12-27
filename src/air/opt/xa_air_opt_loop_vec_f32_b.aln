@@ -953,7 +953,7 @@
          (hblk-nu (xa-air-mk-blk (xa-air-blk-id hblk) (xa-air-blk-name hblk) (xa-air-blk-params hblk)
                     (xa-air-blk-insts hblk) (xa-air-blk-term hblk) (cons "lv-no-unroll" (xa-air-blk-attrs hblk))))
          (lcssa (if (null us) (cons (put (map) h hblk-nu) taken)
-                  (let* ((ep (xa-air-opt-loop-exit-params us fx taken nil (map))) (eblk (vec-ref blocks ei))
+                  (let* ((ep (xa-air-opt-loop-exit-params us "_lx" fx taken nil (map))) (eblk (vec-ref blocks ei))
                          (rm1 (xa-air-opt-loop-subst-out blocks 0 (vec-len blocks) (vec-ref lp 1) (nth 1 ep) (map)))
                          (e2 (if (has rm1 ei) (get rm1 ei) eblk)))
                     (cons (put (put rm1 ei (xa-air-mk-blk (xa-air-blk-id eblk) en (append (xa-air-blk-params eblk) (nth 0 ep))
