@@ -814,38 +814,52 @@
                              (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
     t2))
 
-;; Build a script from the path functions of tools/alienkey.aln (everything before its entry point) and `main-src`, with
-;; `sys-getcwd` replaced by the string `wd` unless it is empty, and return its output.
+;; Build a script from the path functions of tools/alienkey.aln (everything before its entry point) and `main-src`, with every
+;; `(sys-getcwd)` replaced by the expression `wd` unless it is empty, and return its output (or its exit code when not 0).
 (def- alienkey-path-probe ((td str) (wd str) (main-src str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "tools/alienkey.aln")) (fns (sub src 0 (string-find src "(def xa-cli-main" 0)))
-         (body (if (fx= (len wd) 0) fns (s/replace-all fns "(sys-getcwd)" (cat "\"" (s/replace-all wd "\\" "\\\\") "\""))))
-         (f (sh/path-join td "ak_probe.aln")) (_ (write-file f (cat body main-src)))
+         (f (sh/path-join td "ak_probe.aln")) (_ (write-file f (cat (if (fx= (len wd) 0) fns (s/replace-all fns "(sys-getcwd)" wd)) main-src)))
          (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" f) "")))
-    (cat (at r 1) (at r 2))))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "exit " (str (at r 0)) ": " (at r 2)))))
 
-;; Windows path rules of tools/alienkey.aln, on any host. The link walk splits on `/` only, so with a Windows current directory
-;; every other spelling must be refused before it. On Linux and macOS the same names stay valid.
+;; True when the probe with current directory `wd` prints `want`; prints what it said otherwise.
+(def- alienkey-paths-ok ((td str) (wd str) (main-src str) (want str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((got (alienkey-path-probe td wd main-src)))
+    (or (equal got want) (progn (print-err (cat "  cwd " wd ": " got)) nil))))
+
+;; Path rules of tools/alienkey.aln, on any host. The link walk splits on `/` only and looks at each segment as the end of a path,
+;; so with any current directory that does not start with `/`, or none, spellings that Windows reads differently must be refused
+;; before it. With a Linux or macOS current directory the same names stay valid.
 (def- run-alienkey-windows-path-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "vlt_cli_win_"
     (lambda ((td str)) -> (pair i64 i64)
-      (let* ((paths (cat "(def- b () -> str (bytes-byte 92))\n"
+      (let* ((fns (cat "(def- b () -> str (bytes-byte 92))\n(def- sup ((c i64)) -> str (cat (bytes-byte 194) (bytes-byte c)))\n"
                "(def- odd () -> (list str) (list (cat \"/ws\" (b) \"j\" (b) \"o\") (cat \"/ws/sub\" (b) \"..\" (b) \"s\") (cat (b) \"ws\") (cat (b) (b) \"srv\" (b) \"c\")\n"
-               "  \"C:/ws/f\" \"C:f\" \"/ws/f:stream\" \"//?/C:/ws/j/o\" \"//?/GLOBALROOT/ws/j/o\" \"//srv/share/f\" \"/??/GLOBALROOT/ws/j/o\"))\n"
-               "(def- count ((ps (list str)) (safe i64) (anchored i64)) -> str (!fs-ro !try)\n"
-               "  (if (null ps) (cat (str safe) \" safe, \" (str anchored) \" anchored\")\n"
-               "    (count (cdr ps) (if (safe-path-p (car ps)) (fx+ safe 1) safe) (if (fx= (len (anchor-path (car ps))) 0) anchored (fx+ anchored 1)))))\n"))
-             (show (cat paths "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (cat (count (odd) 0 0) \"; \" (count (list \"/ws/f\" \"/ws/../ws/f\" \"/ws//f\") 0 0))) 0))\n"))
-             (win-want "0 safe, 0 anchored; 3 safe, 3 anchored")
-             (name (cat "a" (bytes-byte 92) "b:c"))
+               "  \"C:/ws/f\" \"C:f\" \"/ws/f:stream\" \"//?/C:/ws/j/o\" \"//?/GLOBALROOT/ws/j/o\" \"//srv/share/f\" \"/??/GLOBALROOT/ws/j/o\"\n"
+               "  \"/ws/j /o\" \" \" \"/ws/j \" \"/ws/j./o\" \"/ws/k.../o\" \"/ws/... /o\" \"/ws/.. /o\" \"/ws/f.\" \"/ws/. ./o\"\n"
+               "  \"/ws/NUL/o\" \"/ws/nul\" \"/ws/Con.txt/o\" \"/aux\" \"/ws/prn .d/o\" \"/ws/COM1/o\" \"/ws/com0.x.y\" \"/ws/LPT9/o\" \"/ws/conIN$/o\" \"/ws/CONOUT$\" \"/ws/clock$/o\"\n"
+               "  (cat \"/ws/com\" (sup 185) \"/o\") (cat \"/ws/LPT\" (sup 178) \".d\") (cat \"/ws/com\" (sup 179))))\n"
+               "(def- fine () -> (list str) (list \"/ws/f\" \"/ws/../ws/f\" \"/ws/./f\" \"/ws//f\" \"/ws/a.b c/.f\" \"/ws/ j/o\" \"/ws/console/o\" \"/ws/com/o\" \"/ws/com10/o\" \"/ws/xnul\" \"/ws/nul-1\"\n"
+               "  (cat \"/ws/com\" (sup 180))))\n"
+               ;; The accepted paths of ps as `safe/anchored`, naming each one that `bad` says must not be there.
+               "(def- run ((ps (list str)) (want bool) (out str)) -> str (!fs-ro !try)\n"
+               "  (if (null ps) out (let ((s (safe-path-p (car ps))) (a (fx> (len (anchor-path (car ps))) 0)))\n"
+               "    (run (cdr ps) want (if (and (eq s want) (eq a want)) out (cat out \" [\" (car ps) \"]\"))))))\n"))
+             (go (lambda ((odd-ok str)) -> str
+                   (cat fns "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (cat \"wrong:\" (run (odd) " odd-ok " \"\") (run (fine) t \"\")"
+                        " \" relative:\" (if (safe-path-p \"ws/f\") \"safe\" \"\") (if (fx> (len (anchor-path \"ws/f\")) 0) \"+anchored\" \"\"))) 0))\n")))
+             (win (funcall go "nil")) (posix (funcall go "t"))
+             (name (cat "a" (bytes-byte 92) "b:c "))
              (_w (write-file (sh/path-join td name) "posix"))
-             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c\") 64 t)"
+             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c \") 64 t)"
                             " ((res/Ok x) x) ((res/Err e) e))) 0))\n"))
-             (t1 (chk t0 (and (fx>= (string-find (alienkey-path-probe td "C:\\ws" show) win-want 0) 0)
-                              (fx>= (string-find (alienkey-path-probe td "\\\\srv\\share" show) win-want 0) 0))
-                   "tools/alienkey.aln on Windows refuses backslash, colon, share, device and NT paths before the link walk")))
-        (chk t1 (and (fx>= (string-find (alienkey-path-probe td "" show) "11 safe, 11 anchored; 3 safe, 3 anchored" 0) 0)
-                     (fx>= (string-find (alienkey-path-probe td "" read-odd) "posix" 0) 0))
-          "tools/alienkey.aln on Linux and macOS still accepts names with backslash and colon")))))
+             (t1 (chk t0 (and (alienkey-paths-ok td "\"C:\\\\ws\"" win "wrong: relative:safe") (alienkey-paths-ok td "\"\\\\\\\\srv\\\\share\"" win "wrong: relative:safe"))
+                   "tools/alienkey.aln on Windows refuses other separators, streams, shares, devices, NT paths, trailing spaces and dots, and relative stores"))
+             (t2 (chk t1 (and (alienkey-paths-ok td "(error \"getcwd failed\")" win "wrong: relative:safe") (alienkey-paths-ok td "\"\"" win "wrong: relative:safe") (alienkey-paths-ok td "\"\\\\??\\\\C:\\\\ws\"" win "wrong: relative:safe")
+                              (alienkey-paths-ok td "\"\\\\Device\\\\HarddiskVolume1\\\\ws\"" win "wrong: relative:safe") (alienkey-paths-ok td "(cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) \":\\\\ws\")" win "wrong: relative:safe"))
+                   "tools/alienkey.aln applies the Windows path rules when the current directory is unreadable or unknown")))
+        (chk t2 (and (alienkey-paths-ok td "" posix "wrong: relative:safe+anchored") (alienkey-paths-ok td "\"/home/u\"" posix "wrong: relative:safe+anchored") (alienkey-paths-ok td "\"/:colon\"" posix "wrong: relative:safe+anchored") (equal (alienkey-path-probe td "" read-odd) "posix"))
+          "tools/alienkey.aln on Linux and macOS still accepts all these names")))))
 
 ;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
 ;; deleted cwd, deep cwd ENAMETOOLONG (>=4094 B), dir target, missing --cat, non-hanging FIFO, and 0600 mode.

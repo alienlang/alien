@@ -105,18 +105,41 @@
         ((let ((c (byte p i))) (or (fx< c 32) (fx= c 127))) t)
         (t (path-ctrl-p p (fx+ i 1) n))))
 
-;; True when Windows, whose current directory is `wd`, could open `p` along a route the link walk below does not see. The walk
-;; splits on `/` only, but Windows also splits on `\`, reads `:` as a drive or stream, and treats a leading `//` (server share or
-;; device) or `/??/` (NT path) as another namespace. The current directory is `X:\...` or `\\...` on Windows and `/...` elsewhere.
-(def- win-refused-p ((p str) (wd str)) -> bool
-  (and (or (string-eq-at wd 0 "\\\\") (and (fx>= (len wd) 2) (not (fx= (byte wd 0) 47)) (fx= (byte wd 1) 58)))
-       (or (fx>= (bytes-find-byte p 0 92) 0) (fx>= (bytes-find-byte p 0 58) 0)
-           (string-eq-at p 0 "//") (string-eq-at p 0 "/??/"))))
+;; True when `b`, a lower-case name without its extension, is a device that Windows finds in every directory.
+(def- win-device-p ((b str)) -> bool
+  (or (equal b "con") (equal b "prn") (equal b "aux") (equal b "nul") (equal b "conin$") (equal b "conout$") (equal b "clock$")
+      (and (or (string-eq-at b 0 "com") (string-eq-at b 0 "lpt"))
+           (or (and (fx= (len b) 4) (fx>= (byte b 3) 48) (fx<= (byte b 3) 57))
+               ;; Superscript 1, 2 and 3 count as digits here (UTF-8 C2 B9, C2 B2, C2 B3).
+               (and (fx= (len b) 5) (fx= (byte b 3) 194) (fx>= (byte b 4) 178) (fx<= (byte b 4) 185) (not (and (fx> (byte b 4) 179) (fx< (byte b 4) 185))))))))
 
-;; `win-refused-p` for the running system; always false on Linux and macOS.
+;; `s` without trailing spaces, from length `n`.
+(def- drop-spaces ((s str) (n i64)) -> str
+  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 32)) (drop-spaces s (fx- n 1)) (sub s 0 n)))
+
+;; True when some segment names one thing at the end of a Windows path and another in the middle. The link walk looks at each
+;; segment as the end of a path, where Windows drops trailing spaces and dots and finds devices; opening a file uses it in the
+;; middle, where a link can really be called `j ` or `NUL`.
+(def- win-seg-refused-p ((segs (list str))) -> bool
+  (if (null segs) nil
+    (let* ((s (car segs)) (n (len s)) (c (byte s (fx- n 1))) (dot (bytes-find-byte s 0 46)) (b (if (fx< dot 0) n dot)))
+      (or (and (or (fx= c 32) (fx= c 46)) (not (equal s ".")) (not (equal s "..")))
+          (win-device-p (bytes-ascii-downcase (drop-spaces s b)))
+          (win-seg-refused-p (cdr segs))))))
+
+;; True when Windows could open `p` along a route that the link walk below does not see. The walk splits on `/` only, but
+;; Windows also splits on `\`, reads `:` as a drive or stream, and treats a leading `//` (server share or device) or `/??/`
+;; (NT path) as another namespace.
+(def- win-spelling-p ((p str)) -> bool
+  (or (fx>= (bytes-find-byte p 0 92) 0) (fx>= (bytes-find-byte p 0 58) 0) (string-eq-at p 0 "//") (string-eq-at p 0 "/??/")
+      (win-seg-refused-p (split-segs p 0 (len p) nil))))
+
+;; `win-spelling-p` unless this is surely not Windows: Linux and macOS report a current directory that starts with `/`, and
+;; Windows never does. An unreadable current directory counts as Windows.
 (def- win-unsafe-p ((p str)) -> bool (!fs-ro !try)
-  (let ((wd (xa-try (lambda () (sys-getcwd)))))
-    (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (win-refused-p p (at wd 1)))))
+  (and (win-spelling-p p)
+       (let ((wd (xa-try (lambda () (sys-getcwd)))))
+         (not (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))))))
 
 (def- safe-path-p ((p str)) -> bool (!fs-ro !try)
   (let ((n (len p)))
