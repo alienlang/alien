@@ -482,7 +482,7 @@
                   (cg/c-if (cg/c-cmp 'eq 'f64 d3 (cg/c-lit 'f64 0.0))
                     (list
                       (cg/c-if (cg/c-cmp 'gt 'f64 s64 (cg/c-lit 'f64 0.0))
-                        (list (cg/c-set "step64" 'f64 (pu/f64-bits 2146435072 0))) nil))
+                        (list (cg/c-set "step64" 'f64 (pu/f64-hex "7FF0000000000000"))) nil))
                     (list (cg/c-set "step64" 'f64 (cg/c-binop 'f64 'div s64 d3))))
                   (cg/c-set "d4" 'f64 (pu/g-fmax64-nan d4 s64))
                   (cg/c-set "q0" 'u64 (cg/c-binop 'u64 'add q0 stride))))))

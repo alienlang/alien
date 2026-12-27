@@ -787,6 +787,28 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   program would make, with replies from a verified zero-GC leaf, and the syscall baseline times raw `getppid` and
   `sched_yield` in a leaf. The layout header for the C twin is rendered at build time and checked against the leaf
   constants, while the twin itself stays in C because it is the rival being measured.
+- **Fixed: wrong 64-bit constants in four CUDA kernels.** Wrong since `75a95ce51f` (2026-12-22), on CUDA only.
+  - Affected: builds of the CUDA ML runtime from the source of `v0.1.0` and `v0.1.1`. The release archives do not contain
+    that runtime.
+  - ALDW batch streaming: positive finite dense features can come out wrong, and sparse ids were hashed to other rows
+    than on the CPU and before that commit. This concerns `aldw-open` in a CUDA session (its `auto` follows the session), and
+    `rt_dw_stream_create` with `RT_DW_CUDA`, or with `RT_DW_AUTO` when the calling thread has a current CUDA context on
+    an `sm_80` or newer device.
+  - The recsys end-to-end program (`alien-recsys-e2e`), training and serving, BF16 and FP8: sparse ids were hashed to
+    other embedding rows.
+  - Tensorwise AdamClippy (V3 with the tensorwise flag): a finite step other than 0 was not limited where its limit is 0,
+    which needs `gamma2 = 0` and either a zero weight or `gamma1 = 0`.
+  - **After this fix ids map to rows as they did before `75a95ce51f`.** Data is affected only where the wrong code was
+    really used:
+    - Embedding tables and models trained with sparse ids that CUDA hashed, even if the training started before. Tables
+      that were only read are unchanged.
+    - Models trained on dense features that CUDA preprocessed.
+    - Models trained with tensorwise AdamClippy on CUDA in the case above.
+    - Such a checkpoint still loads, without a message. Restore one that is known to be unaffected and train again from
+      there. Saving an affected one again does not repair it, and moving rows is no general repair, because ids that
+      shared a row may now need different ones.
+  - A new CPU test runs the emitted PTX, compares it with the CPU path of the runtime, and compares its constants with
+    27 pinned 64-bit operands of the old text.
 - Compiler helpers used by only one module are now private, which removes unused ones from the compiler binary.
 - Fixed an [ACR](acr.md) wake-up race: a worker leaving the napper count now checks its own queues as well as its
   peers' queues before dispatching other work. This lets it pass on a wake when remote inbox work remains queued.

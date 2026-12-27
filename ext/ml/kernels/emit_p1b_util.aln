@@ -5,21 +5,30 @@
 
 (module emit_p1b_util
   (import ptx_emit_cabi :as cg)
-  (export u64-const f32-bits f64-bits strip-ptx-preamble push-c-ptx-macro!
+  (export u64-hex f32-bits f64-hex strip-ptx-preamble push-c-ptx-macro!
           g-idx-u64 g-idx-u32 g-idx-s32 g-bf16-lo g-bf16-hi g-f32-to-bf16-rne-nan
           g-f32-to-f16-rne-nan g-f16-to-f32-nan g-shfl-down-f64 g-fmax64-nan)
 
-  ;; Builds an exact 64-bit unsigned integer literal from high and low 32-bit halves.
-  (def u64-const ((hi i64) (lo i64)) -> any
-    (cg/c-lit 'u64 (cons hi lo)))
+  ;; Value of the upper-case hex digits i to end - 1 of digits, added to acc. Any other character is an error.
+  (def- hex-from ((digits str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let* ((c (byte digits i))
+             (v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
+        (if (fx< v 0) (error (cat "emit_p1b_util: bad hex constant " digits))
+          (hex-from digits (fx+ i 1) end (fx+ (fx* acc 16) v))))))
+
+  ;; Builds a u64 literal from its 16 hex digits, so that constants stand here as in the PTX. c-lit takes (low . high).
+  (def u64-hex ((digits str)) -> any
+    (if (not (fx= (len digits) 16)) (error (cat "emit_p1b_util: bad hex constant " digits))
+      (cg/c-lit 'u64 (cons (hex-from digits 8 16 0) (hex-from digits 0 8 0)))))
 
   ;; Builds an exact IEEE-754 f32 literal from its 32-bit unsigned bit pattern.
   (def f32-bits ((bits i64)) -> any
     (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 bits)))
 
-  ;; Builds an exact IEEE-754 f64 literal from its high and low 32-bit halves.
-  (def f64-bits ((hi i64) (lo i64)) -> any
-    (cg/c-bitcast 'f64 'u64 (cg/c-lit 'u64 (cons hi lo))))
+  ;; Builds an f64 literal from the 16 hex digits of its IEEE-754 bits.
+  (def f64-hex ((digits str)) -> any
+    (cg/c-bitcast 'f64 'u64 (u64-hex digits)))
 
   ;; Finds byte offset right after the k-th newline in s (returns len on EOF).
   (def- after-nth-nl ((s str) (i i64) (n i64) (k i64)) -> i64
