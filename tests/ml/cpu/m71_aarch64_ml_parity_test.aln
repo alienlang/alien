@@ -345,6 +345,8 @@
 (def- suites ((tmp str)) -> (list (list str))
   (list (list "m21_tabular_layers" "tests/ml/recsys/m21_tabular_layers_test.aln" "" "try"
               "M21_TABULAR_LAYERS_OK")
+        (list "m71_tensor_kernels" "tests/ml/cpu/m71_tensor_kernels_probe.aln" "" "io"
+              "M71_TENSOR_KERNELS_OK")
         (list "m71_probe_core" (cat tmp "/probe_core.aln") "" "io,try" "bigo600 ")
         (list "m14_recsys_layers" "tests/ml/recsys/m14_recsys_layers_test.aln" "" "none"
               "M14_RECSYS_LAYERS_OK")

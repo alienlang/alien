@@ -1,0 +1,192 @@
+;;; Bit-exact tensor kernel checks run by the m71 cross-target suite.
+
+(import ml.tensor_kernels :as kern)
+(import ml.math_pure :as mp)
+
+;; Compare binary64 results, including signs of zero and NaN payloads.
+(def- bits= ((a f64) (b f64)) -> bool
+  (u64= (f64->bits a) (f64->bits b)))
+
+;; Exercise signed zeros, subnormals, infinities, and NaNs in packed lanes and tails.
+(def- unary-input ((i i64)) -> f64
+  (case (fxmod i 12)
+    (0 0.0) (1 (bits->f64 9223372036854775808))
+    (2 (bits->f64 1)) (3 (bits->f64 9223372036854775809))
+    (4 (f32-bits->f64 1)) (5 (f32-bits->f64 2147483649))
+    (6 (bits->f64 9218868437227405312)) (7 (bits->f64 18442240474082181120))
+    (8 (bits->f64 9221156137509986304)) (9 (bits->f64 18444876503239065600))
+    (10 (bits->f64 9218868437227405313)) (else -1.25)))
+
+;; Fill both dtypes from the same values to exercise the f32 conversion too.
+(def- unary-data ((i i64) (n i64) (x !f32-vec) (y !f64-vec)) -> vec
+  (if (fx>= i n) (vec x y)
+    (let ((v (unary-input i)))
+      (unary-data (fx+ i 1) n (f32-vec-set x i v) (f64-vec-set y i v)))))
+
+;; The scalar expression is the original negation and ReLU contract.
+(def- check-unary ((src any) (neg any) (relu any) (dt sym) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((x (kern/pure-buf-ref src i))
+           (v (f64* -1.0 x))
+           (v1 (if (eq dt 'f32) (f32-round v) v))
+           (r
+             (cond
+               ((f64> x 0.0) x)
+               ((f64= x x) 0.0)
+               (t x))))
+      (and (bits= (kern/pure-buf-ref neg i) v1)
+           (bits= (kern/pure-buf-ref relu i) r)
+           (check-unary src neg relu dt (fx+ i 1) n)))))
+
+;; Include empty inputs and lengths around vector tails and allocation boundaries.
+(def- unary-cases ((ns (list i64))) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (xy (unary-data 0 n (f32-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (x (at xy 0)) (y (at xy 1)))
+      (and (check-unary x (kern/eval-unary-flat (list x) '(f32 neg))
+                        (kern/eval-relu-flat (list x) '(f32)) 'f32 0 n)
+           (check-unary y (kern/eval-unary-flat (list y) '(f64 neg))
+                        (kern/eval-relu-flat (list y) '(f64)) 'f64 0 n)
+           (unary-cases (cdr ns))))))
+
+;; Load raw signaling NaN lanes without first passing through an f32 store.
+(def- raw-f32-neg= () -> bool
+  (let* ((bytes (u8-vec-from-list '(1 0 128 127 3 0 128 255)))
+         (x (bytes-to-f32-vec bytes 0 2))
+         (out (kern/eval-unary-flat (list x) '(f32 neg))))
+    (and (bits= (f32-vec-ref out 0) (f32-bits->f64 2143289345))
+         (bits= (f32-vec-ref out 1) (f32-bits->f64 4290772995)))))
+
+;; Gather must preserve its existing prefix, duplicates, and source element bits.
+(def- gathered= ((table any) (got any) (rows (list i64)) (d i64) (j i64) (out i64)) -> bool
+  (cond ((null rows) (fx= out (pvec-len got)))
+        ((fx>= j d) (gathered= table got (cdr rows) d 0 out))
+        (t (and (bits= (pvec-ref got out) (kern/pure-buf-ref table (fx+ (fx* (car rows) d) j)))
+                (gathered= table got rows d (fx+ j 1) (fx+ out 1))))))
+
+;; Check empty and odd-width row copies with packed and legacy persistent storage.
+(def- gather-case ((table any) (d i64)) -> bool
+  (let* ((ids (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) 2) 0) 2) 1))
+         (prefix (pvec-push (pvec-empty) 73.0))
+         (out (kern/eval-gather-loop table ids 3 d 0 4 prefix)))
+    (and (bits= (pvec-ref out 0) 73.0)
+         (gathered= table out '(2 0 2 1) d 0 1)
+         (gathered= table (kern/eval-gather-loop table ids 3 d 1 3 prefix) '(0 2) d 0 1))))
+
+;; Sweep row widths below, at, and above the chunk boundaries.
+(def- gather-cases ((ds (list i64))) -> bool
+  (if (null ds) t
+    (let* ((d (car ds)) (n (fx* 3 d))
+           (xy (unary-data 0 n (f32-vec-make n 0.0) (f64-vec-make n 0.0))))
+      (and (gather-case (at xy 0) d) (gather-case (at xy 1) d)
+           (gather-case (kern/pure-buf->pvec (at xy 1)) d)
+           (gather-cases (cdr ds))))))
+
+;; Fill scaled finite inputs and put each non-finite case in its own row.
+(def- row-data ((i i64) (d i64) (n i64) (edge bool) (x !f32-vec)) -> f32-vec
+  (if (fx>= i n) x
+    (let* ((v (f64/ (f64 (fx- (fxmod (fx* i 19) 149) 74)) 2.0))
+           (z (if (and edge (fx= (fxmod i d) 0)) (unary-input (fxmod (fx/ i d) 10)) v)))
+      (row-data (fx+ i 1) d n edge (f32-vec-set x i z)))))
+
+;; Scalar ordered statistics for the LayerNorm reference.
+(def- mean-sum ((x f32-vec) (i i64) (end i64) (s f64)) -> f64
+  (if (fx>= i end) s (mean-sum x (fx+ i 1) end (f64+ s (f32-vec-ref x i)))))
+
+;; Accumulate squared deviations in the same order as the implementation.
+(def- variance-sum ((x f32-vec) (i i64) (end i64) (mu f64) (s f64)) -> f64
+  (if (fx>= i end) s
+    (let ((v (f64- (f32-vec-ref x i) mu)))
+      (variance-sum x (fx+ i 1) end mu (f64+ s (f64* v v))))))
+
+;; Compare each affine output after the sole f32 narrowing.
+(def- norm-row= ((x f32-vec) (y f32-vec) (i i64) (end i64) (mu f64) (inv f64)) -> bool
+  (if (fx>= i end) t
+    (let* ((a (f64* (f64- (f32-vec-ref x i) mu) inv))
+           (b (f32-round (f64+ (f64* a -0.75) 0.125))))
+      (and (bits= (f32-vec-ref y i) b) (norm-row= x y (fx+ i 1) end mu inv)))))
+
+;; Check all complete four-row groups and the remainder.
+(def- norm= ((x f32-vec) (y f32-vec) (i i64) (n i64) (d i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((end (fx+ i d)) (mu (f64/ (mean-sum x i end 0.0) (f64 d)))
+           (var (f64/ (variance-sum x i end mu 0.0) (f64 d)))
+           (inv (f64/ 1.0 (f64sqrt (f64+ var 0.00001)))))
+      (and (norm-row= x y i end mu inv) (norm= x y end n d)))))
+
+;; Preserve the first maximum on ties and the first NaN when present.
+(def- row-max ((x f32-vec) (i i64) (end i64) (mx f64)) -> f64
+  (if (or (fx>= i end) (not (f64= mx mx))) mx
+    (let ((v (f32-vec-ref x i)))
+      (row-max x (fx+ i 1) end (if (or (f64> v mx) (not (f64= v v))) v mx)))))
+
+;; Use the standalone softmax implementation as the reference for each row.
+(def- softmax-ref ((x f32-vec) (i i64) (n i64) (d i64) (dst !f32-vec)) -> f32-vec
+  (if (fx>= i n) dst
+    (let ((end (fx+ i d)))
+      (softmax-ref x end n d (mp/softmax-row-f32v x i (row-max x (fx+ i 1) end (f32-vec-ref x i)) d dst)))))
+
+;; Compare packed outputs by bits, including underflowed exponentials.
+(def- packed= ((x f32-vec) (y f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (bits= (f32-vec-ref x i) (f32-vec-ref y i)) (packed= x y (fx+ i 1) n))))
+
+;; Cover the scalar path, full chunks, and chunk tails with finite and non-finite rows.
+(def- row-case ((m i64) (d i64) (edge bool)) -> bool
+  (let* ((n (fx* m d)) (x (row-data 0 d n edge (f32-vec-make n 0.0)))
+         (w (f32-vec-make d -0.75)) (b (f32-vec-make d 0.125))
+         (ln (kern/eval-ln-fwd (list x w b) (list m d 0.00001)))
+         (sm (kern/eval-pure-fused-op 'softmax-fwd (list x) (list m d))))
+    (and (norm= x ln 0 n d) (packed= sm (softmax-ref x 0 n d (f32-vec-make n 0.0)) 0 n))))
+
+;; Check work that grows across multiple rows and chunks.
+(def- row-cases ((ds (list i64))) -> bool
+  (if (null ds) t
+    (and (row-case 7 (car ds) nil) (row-case 11 (car ds) t) (row-cases (cdr ds)))))
+
+;; Compute one Q.K score in input order and round before scaling.
+(def- score ((q f32-vec) (k f32-vec) (qb i64) (kb i64) (p i64) (acc f64)) -> f64
+  (if (fx= p 5) (f32-round (f64* (f32-round acc) 0.03125))
+    (let* ((x (f32-vec-ref q (fx+ qb p))) (y (f32-vec-ref k (fx+ kb p))))
+      (score q k qb kb (fx+ p 1) (f64+ acc (f64* x y))))))
+
+;; Build seven scores to reach all three SDPA dot loops, including the four-key loop.
+(def- scores ((q f32-vec) (k f32-vec) (qb i64) (j i64) (dst !f32-vec)) -> f32-vec
+  (if (fx= j 7) dst
+    (scores q k qb (fx+ j 1) (f32-vec-set dst j (score q k qb (fx* j 5) 0 0.0)))))
+
+;; Accumulate the weighted values in increasing key order.
+(def- weighted ((p f32-vec) (v f32-vec) (j i64) (c i64) (acc f64)) -> f64
+  (if (fx= j 7) (f32-round acc)
+    (let* ((w (f32-vec-ref p j)) (a (f32-vec-ref v (fx+ (fx* j 3) c))))
+      (weighted p v (fx+ j 1) c (f64+ acc (f64* w a))))))
+
+;; Test several query offsets against the scalar score and value reductions.
+(def- sdpa= ((q f32-vec) (k f32-vec) (v f32-vec) (out f32-vec) (r i64)) -> bool
+  (if (fx= r 3) t
+    (let* ((s (scores q k (fx* r 5) 0 (f32-vec-make 7 0.0)))
+           (p (softmax-ref s 0 7 7 (f32-vec-make 7 0.0)))
+           (i (fx* r 3)))
+      (and (bits= (f32-vec-ref out i) (weighted p v 0 0 0.0))
+           (bits= (f32-vec-ref out (fx+ i 1)) (weighted p v 0 1 0.0))
+           (bits= (f32-vec-ref out (fx+ i 2)) (weighted p v 0 2 0.0))
+           (sdpa= q k v out (fx+ r 1))))))
+
+;; Exercise rectangular attention with an odd head dimension and no key packing.
+(def- sdpa-case () -> bool
+  (let* ((q (row-data 0 5 15 nil (f32-vec-make 15 0.0)))
+         (k (row-data 0 5 35 nil (f32-vec-make 35 0.0)))
+         (v (row-data 0 3 21 nil (f32-vec-make 21 0.0)))
+         (out (kern/eval-sdpa-pure (list q k v) '(1 3 7 5 3 nil 0.03125 nil))))
+    (sdpa= q k v out 0)))
+
+;; Each assertion must pass before emitting the cross-target success marker.
+(def main () -> i64 !io
+  (if (not (unary-cases '(0 1 7 8 9 15 16 17 257 65537))) (error "tensor kernels: unary bits") nil)
+  (if (not (raw-f32-neg=)) (error "tensor kernels: signaling f32 NaN bits") nil)
+  (if (not (gather-cases '(0 1 7 31 32 33 257))) (error "tensor kernels: gather bits or length") nil)
+  (if (not (row-cases '(1 2 47 48 63 64 255 256 257 1025))) (error "tensor kernels: row bits") nil)
+  (if (not (sdpa-case)) (error "tensor kernels: SDPA bits") nil)
+  (print "M71_TENSOR_KERNELS_OK")
+  0)

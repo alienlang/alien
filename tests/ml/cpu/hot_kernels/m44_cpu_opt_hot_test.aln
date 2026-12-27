@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity for CPU ML hot kernels.
-;;; Locks in exact active target sets and 0 target fallbacks across 56 ;; @opt-hot kernels in 17 lib/ml/ modules,
+;;; Locks in exact active target sets and 0 target fallbacks across 62 ;; @opt-hot kernels in 18 lib/ml/ modules,
 ;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
 ;;;
 ;;; Run:
@@ -43,7 +43,7 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 47 ;; @opt-hot CPU ML kernels.
+;; Expected (file expected-targets require-zero-total-bailouts) specs for this batch of CPU ML kernels.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
@@ -58,6 +58,11 @@
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
                    "ml.ensemble_recsys/blend-add-model")
              nil)
+        (vec "lib/ml/tensor_kernels.aln"
+             (list "ml.tensor_kernels/ln-row-sq-f32v" "ml.tensor_kernels/ln-row-sum-f32v"
+                   "ml.tensor_kernels/sdpa-dot4-f32v" "ml.tensor_kernels/tk-sm-div"
+                   "ml.tensor_kernels/tk-sm-pack4" "ml.tensor_kernels/tk-sm-sum4")
+             t)
         (vec "lib/ml/tensor_pr1_kernels.aln"
              (list "ml.tensor_pr1_kernels/ct2d-kw-loop" "ml.tensor_pr1_kernels/istft-pad-raw-win"
                    "ml.tensor_pr1_kernels/istft-unpack-frame")
@@ -937,13 +942,13 @@
     (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
     t))
 
-;; Runs all 56 @opt-hot gates in parallel plus bit-exact differential & golden checks.
+;; Runs all 62 @opt-hot gates in parallel plus bit-exact differential & golden checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 4 jobs))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 56 @opt-hot kernels verified" (fx= tot 56))
+    (chk "exact 62 @opt-hot kernels verified" (fx= tot 62))
     (check-rope-no-boxed-mul!)
     (check-bin-codec-and-runtime)
     (check-philox)
