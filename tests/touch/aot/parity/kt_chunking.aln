@@ -1,0 +1,230 @@
+;;; tests/touch/aot/parity/kt_chunking.aln -- Kotlin method and constant-pool splitting on very large apps, the
+;;; memo of a long helper chain, and the entry point that runs the UI and store regressions with them.
+
+(module parity.kt_chunking
+  (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
+  (import touch.aot_swift :as sw)
+  (import touch.aot_kotlin :as kt)
+  (import touch.fe :as fe)
+  (import parity.assertions)
+  (import parity.probes)
+  (import parity.class_budget)
+  (import parity.ui_store)
+  (export check-mf-chain-memo check-ui-store-regressions)
+
+  ;; Build a 4,500-expression view source verifying Kotlin JVM frame-mode chunk outlining (Sol M8).
+  (def- build-huge-view-exprs ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (build-v-progn-app "0" "" (bytes-concat acc)
+        "  (v-node 4 1 (vec (make-prop 100 (int->str (State-v s)))) nil nil (default-style) nil)")
+      (build-huge-view-exprs (fx- n 1) (cons (cat "  (+ (State-v s) " (str n) ")\n") acc))))
+
+  ;; Build a 300-arm case router (10 exprs/arm) verifying Kotlin JVM if-chain splitting (Sol M1 / Neon k3).
+  (def- build-wide-case-arms ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (cat "(struct State (v i64))\n"
+           "(def init () -> State (make-State 295))\n"
+           "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+           "(def- route ((k i64) (x i64)) -> i64\n  (case k\n"
+           (bytes-concat acc)
+           "    (else (+ x 9999))))\n"
+           "(def view ((s State)) -> VNode (v-text 1 (default-style) (int->str (route (State-v s) 7))))\n")
+      (let ((a (fx- n 1)))
+        (build-wide-case-arms a
+          (cons (cat "    ((" (str a) ") (progn (+ x " (str a) ") (+ (* x 2) " (str a) ") (+ (* x 3) " (str a) ")"
+                     " (+ (* x 4) " (str a) ") (+ (* x 5) " (str a) ") (+ x " (str (fx+ a 10)) ")"
+                     " (+ x " (str (fx+ a 20)) ") (+ x " (str (fx+ a 30)) ") (+ x " (str (fx+ a 40)) ")"
+                     " (+ x " (str (fx+ a 1000)) ")))\n")
+                acc)))))
+
+  ;; Build a 120x63 dense literal-vec view verifying bytecode-weighted chunking (Neon k4).
+  (def- build-dense-vec-lines ((n i64) (nums str) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (build-v-progn-app "1" "" (bytes-concat acc) "  (v-text 1 (default-style) (int->str (State-v s)))")
+      (build-dense-vec-lines (fx- n 1) nums (cons (cat "  (vec-len (vec " nums "))\n") acc))))
+
+  ;; Build a 950x63 self-tail loop (>100 helpers, 2-level chunking) verifying zero illegal continue (Neon k2m).
+  (def- build-huge-tail-lines ((n i64) (nums str) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (cat "(struct State (v i64))\n"
+           "(def init () -> State (make-State 0))\n"
+           "(def- bigloop ((k i64) (acc i64)) -> i64 (if (= k 0) acc (progn\n"
+           (bytes-concat acc)
+           "  (bigloop (- k 1) (+ acc k)))))\n"
+           "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (bigloop 2 (State-v s))) nil))\n"
+           "(def view ((s State)) -> VNode (v-text 1 (default-style) (int->str (State-v s))))\n")
+      (build-huge-tail-lines (fx- n 1) nums (cons (cat "  (vec-len (vec " nums "))\n") acc))))
+
+  ;; Build a 33,000-distinct-i59-literal view (65536..98535, >66k CP slots) verifying JVM CP sharding (Sol M1).
+  (def- build-huge-constpool-lines ((n i64) (acc (list str))) -> str
+    (if (fx<= n 0)
+      (build-v-progn-app "0" "" (bytes-concat acc) "  (v-text 1 (default-style) (int->str (State-v s)))")
+      (let ((b (fx+ 65536 (fx* (fx- n 1) 2))))
+        (build-huge-constpool-lines (fx- n 1) (cons (cat "  (+ " (str b) " " (str (fx+ b 1)) ")\n") acc)))))
+
+  ;; Compile and run one Kotlin JVM chunk-outlining stress fixture under default kotlinc -Werror.
+  (def- run-kt-chunk-case ((work-dir str) (tag str) (app str) (pkg str) (src str)
+                           (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/" tag))
+           (_ (run-ok (list "mkdir" "-p" (cat d "/src")) (cat "mkdir " tag)))
+           (fs (kt/kotlin-ok-files
+                 (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts app pkg nil t 2 63))))
+           (paths (write-kt-non-ui (cat d "/src") fs))
+           (k0 (find-kt-content fs (cat app "Kernel_0.kt")))
+           (_ (need (str-contains? k0 "Kernel_c") (cat tag ": kotlin CP-sharded chunk helper emitted")))
+           (_ (run-ok (append (list kotlinc "-Werror" "-include-runtime") (append paths (list "-d" (cat d "/out.jar"))))
+                      (cat "compile " tag " with default kotlinc -Werror")))
+           (out (run-ok (list java-bin "-jar" (cat d "/out.jar") "--self-test") (cat "run " tag))))
+      (need (str-contains? out "SELF_TEST_OK") (cat tag " self-test missing marker: " out))
+      0))
+
+  ;; Build n discarded distinct string literals inside one helper function body (33k-string pool fixture).
+  (def- build-strpool-stmts ((base i64) (k i64) (acc (list str))) -> str
+    (if (fx<= k 0)
+      (bytes-concat acc)
+      (let ((idx (fx+ base (fx- k 1))))
+        (build-strpool-stmts base (fx- k 1) (cons (cat "  \"s_" (str idx) "\"\n") acc)))))
+
+  ;; Build 16 helper functions x 2,063 distinct string literals (= 33,024 distinct strings, > 69k CP slots unsharded).
+  (def- build-strpool-fns ((fi i64) (acc (list str))) -> str
+    (if (fx<= fi 0)
+      (bytes-concat acc)
+      (let ((idx (fx- fi 1)))
+        (build-strpool-fns idx
+          (cons (cat "(def- sf" (str idx) " ((x i64)) -> str (progn\n"
+                     (build-strpool-stmts (fx* idx 2063) 2063 nil)
+                     "  \"ok_" (str idx) "\"))\n")
+                acc)))))
+
+  ;; Build calls to sf1..sf15 inside view so all 16 functions remain live in MIR-Mob.
+  (def- build-strpool-calls ((fi i64) (acc (list str))) -> str
+    (if (fx<= fi 1)
+      (bytes-concat acc)
+      (let ((idx (fx- fi 1)))
+        (build-strpool-calls idx (cons (cat "  (sf" (str idx) " (State-v s))\n") acc)))))
+
+  ;; Build 33,024-string AMBC-valid app verifying BOTH Kotlin STR_POOL sharding (M1) AND Swift join-strs/strPool (Neon M3).
+  (def- build-huge-strpool-src () -> str
+    (build-v-progn-app "0" (build-strpool-fns 16 nil) (build-strpool-calls 16 nil)
+      "  (v-text 1 (default-style) (sf0 (State-v s)))"))
+
+  ;; Build 200-arm case helper for >170k-line Swift join-strs stack-overflow check (Neon M3).
+  (def- build-case-arms-str ((fi i64) (a i64) (acc (list str))) -> str
+    (if (fx<= a 0)
+      (bytes-concat acc)
+      (let ((k (fx- a 1)))
+        (build-case-arms-str fi k (cons (cat "    ((" (str k) ") \"c_" (str fi) "_" (str k) "\")\n") acc)))))
+
+  ;; Build 165 x 200-arm case functions (>170k emitted Swift lines) to verify O(1) stack in touch.aot_swift/join-strs.
+  (def- build-case-fns-str ((fi i64) (acc (list str))) -> str
+    (if (fx<= fi 0)
+      (cat "(struct State (k i64))\n"
+           (bytes-concat acc)
+           "(def init () -> State (make-State 0))\n"
+           "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+           "(def view ((s State)) -> VNode (v-text 1 (default-style) (cf0 (State-k s))))\n")
+      (let ((idx (fx- fi 1)))
+        (build-case-fns-str idx
+          (cons (cat "(def- cf" (str idx) " ((k i64)) -> str\n  (case k\n"
+                     (build-case-arms-str idx 200 nil)
+                     "    (else \"miss\")))\n")
+                acc)))))
+
+  ;; Verify Kotlin 33k-string STR_POOL sharding (default kotlinc -Werror + bytecode CP gate) AND Swift join-strs O(1) stack + chunked strPool!
+  (def- check-huge-strpool ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/huge_strpool"))
+           (_ (run-ok (list "mkdir" "-p" (cat d "/kt_src") (cat d "/kt_ex") (cat d "/sw")) "mkdir huge_strpool"))
+           (src (build-huge-strpool-src))
+           ;; 1. Kotlin: emits Kernel_s0..Kernel_s8, compiles under default kotlinc -Werror, passes .class bytecode gate, self-tests OK!
+           (kt-fs (kt/kotlin-ok-files
+                    (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "Str33k" "com.parity.str33k" nil t 2 63))))
+           (kt-paths (write-kt-non-ui (cat d "/kt_src") kt-fs))
+           (fac (find-kt-content kt-fs "Str33kKernel.kt"))
+           (_ (need (str-contains? fac "Str33kKernel_s0.initAll(arr)") "33k-string Kotlin STR_POOL must shard into Kernel_s0"))
+           (_ (need (str-contains? fac "Str33kKernel_s8.initAll(arr)") "33k-string Kotlin STR_POOL must shard into Kernel_s8"))
+           (kt-jar (cat d "/str33k.jar"))
+           (_ (run-ok (append (list kotlinc "-Werror" "-include-runtime") (append kt-paths (list "-d" kt-jar)))
+                      "compile 33k-string Kotlin with default kotlinc -Werror"))
+           (_ (check-kotlin-bytecode jar-bin kt-jar (cat d "/kt_ex") "huge_strpool"))
+           (kt-out (run-ok (list java-bin "-jar" kt-jar "--self-test") "run 33k-string Kotlin"))
+           (_ (need (str-contains? kt-out "SELF_TEST_OK") (cat "33k-string Kotlin self-test failed: " kt-out)))
+           ;; 2. Swift: 33k-string app compiles cleanly under swiftc -swift-version 6 with chunked strPool and self-tests OK!
+           (sw-src (sw/swift-ok-src
+                     (sw/aot-compile-swift-src src (nc/make-swiftemitopts "Str33kSw" nil t 2 63))))
+           (_ (need (str-contains? sw-src "initStrChunk_0(&a)") "33k-string Swift must emit chunked strPool"))
+           (sw-file (cat d "/sw/Str33kSw.swift"))
+           (sw-bin (cat d "/sw/str33k_sw"))
+           (_ (write-file sw-file sw-src))
+           (_ (run-ok (list swiftc "-swift-version" "6" "-module-cache-path" (cat work-dir "/sw_mod_cache")
+                            sw-file "-o" sw-bin)
+                      "compile 33k-string Swift 6"))
+           (sw-out (run-ok (list sw-bin "--self-test") "run 33k-string Swift"))
+           (_ (need (str-contains? sw-out "SELF_TEST_OK") (cat "33k-string Swift self-test failed: " sw-out)))
+           ;; 3. Swift Neon M3: >170k emitted Swift lines (165x200 case) emits cleanly with ZERO stack overflow in join-strs!
+           (sw-big (sw/swift-ok-src
+                     (sw/aot-compile-swift-src (build-case-fns-str 165 nil)
+                       (nc/make-swiftemitopts "BigSwLines" nil t 2 63)))))
+      (need (and (> (len sw-big) 4000000) (str-contains? sw-big "func fn_164("))
+            "165x200-case Swift emit did not complete cleanly")
+      0))
+
+  ;; Verify Kotlin JVM 64 KiB chunking + CP sharding (flat, 300-arm case, 120x63 vecs, 2-level tail, 33k Longs, 33k Strings).
+  (def- check-kotlin-huge-method-chunking ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_ (run-kt-chunk-case work-dir "huge_kt_flat" "HugeReg" "com.parity.hugereg"
+                                 (build-huge-view-exprs 4500 nil) kotlinc java-bin))
+           (_ (run-kt-chunk-case work-dir "huge_kt_case" "CaseReg" "com.parity.casereg"
+                                 (build-wide-case-arms 300 nil) kotlinc java-bin))
+           (nums "1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9 1 2 3 4 5 6 7 8 9")
+           (_ (run-kt-chunk-case work-dir "huge_kt_vec" "VecReg" "com.parity.vecreg"
+                                 (build-dense-vec-lines 120 nums nil) kotlinc java-bin))
+           (_ (run-kt-chunk-case work-dir "huge_kt_tail" "TailReg" "com.parity.tailreg"
+                                 (build-huge-tail-lines 950 nums nil) kotlinc java-bin))
+           (_ (run-kt-chunk-case work-dir "huge_kt_cp" "CpReg" "com.parity.cpreg"
+                                 (build-huge-constpool-lines 16500 nil) kotlinc java-bin))
+           (_ (check-huge-strpool work-dir swiftc kotlinc java-bin jar-bin)))
+      0))
+
+  ;; Build "(a0 (hN s)) (a1 (hN s)) ..." bindings for the memoized call-chain probe.
+  (def- mk-chain-binds ((i i64) (n i64) (callee i64)) -> str
+    (if (>= i n) ""
+      (cat (if (= i 0) "" " ") "(a" (str i) " (h" (str callee) " s))"
+           (mk-chain-binds (+ i 1) n callee))))
+
+  ;; Build "a0 a1 ..." child references for the memoized call-chain probe.
+  (def- mk-chain-kids ((i i64) (n i64)) -> str
+    (if (>= i n) ""
+      (cat (if (= i 0) "" " ") "a" (str i) (mk-chain-kids (+ i 1) n))))
+
+  ;; Build a lv..1 helper chain where each level binds k calls to the next level.
+  (def- mk-chain-fns ((lv i64) (k i64)) -> str
+    (if (<= lv 0) ""
+      (cat "(def h" (str lv) " ((s State)) (let* (" (mk-chain-binds 0 k (+ lv 1))
+           ") (v-vstack " (str lv) " (default-style) (vec " (mk-chain-kids 0 k) "))))\n"
+           (mk-chain-fns (- lv 1) k))))
+
+  ;; Verify memoized presentation analysis stays linear on a 7-level x 32-call let* chain (< 2000 ms budget).
+  (def check-mf-chain-memo () -> i64 (!io)
+    (let* ((src (cat "(struct State (x i64))\n(def init () -> State (make-State 0))\n"
+                     "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+                     "(def h7 ((s State)) (v-text 1 (default-style) \"x\"))\n"
+                     (mk-chain-fns 6 32)
+                     "(def view ((s State)) (h1 s))\n"))
+           (mir (fe/fe-ok-mir (fe/fe-compile src)))
+           (t0 (sys-time-ns))
+           (mf (nf/analyze-mir-features mir))
+           (dt (/ (- (sys-time-ns) t0) 1000000))
+           (_ (need (< dt 2000) (cat "mf chain memo exceeded 2s budget: " (str dt) " ms")))
+           (_ (need (not (nf/mirfeatures-has-present mf)) "mf chain memo: no false presentation in MirFeatures"))
+           (ui (find-kt-content (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "MemoChain" "com.shake.mc" t nil 2 63))) "MemoChainUi.kt"))
+           (_ (need (not (str-contains? ui "ModalBottomSheet(")) "mf chain memo: no false presentation"))
+           (_ (need (str-contains? ui "MemoChainFlexBox(") "mf chain memo: retains VStack FlexBox")))
+      0))
+
+  ;; Run checked-in Swift 6 Store + Layout + Kotlin FlexBox/MaxRep/UI/HugeView regression tests.
+  (def check-ui-store-regressions ((work-dir str) (swiftc str) (kotlinc str) (java-bin str) (jar-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_ (check-swift-ui-store-regressions work-dir swiftc))
+           (_ (check-kotlin-ui-store-regressions work-dir kotlinc java-bin))
+           (_ (check-kotlin-huge-method-chunking work-dir swiftc kotlinc java-bin jar-bin)))
+      (print "[PASS] UI/Store regressions: Swift 6 Store+Layout (nil-flex/Flow/min/RTL-2x2/jump-dedup/nested-scroll/33k-str) + Kotlin StateHolder/4500-expr+33k-str sharding/Compose+SlidePane invariants")
+      0)))

@@ -1,0 +1,208 @@
+;;; tests/touch/aot/parity/wire.aln -- AMEV and ATSC inputs and ATOB v2 outputs of the native codegen parity
+;;; suite: encoders, turn scripts, payload extraction, and turn, scroll and envelope checks.
+
+(module parity.wire
+  (import touch.aot_native_common :as nc)
+  (import parity.assertions)
+  (export amev-tap step-one step-tap assert-turn-statuses assert-scroll-checks enc-u32 amev-rec amev-packet
+          atsc-step atsc-migrate atsc-script rd-u32 extract-atob-payload assert-atob-eq iota-list extract-turn0-amst
+          std-mount-amev check-atob-envelope-cases)
+
+  ;; Build an AMEV TAP record for widget wire id wid, handler hid, timestamp ts, and view epoch ve.
+  (def amev-tap ((wid i64) (hid i64) (ts i64) (ve i64)) -> str
+    (amev-rec 2 wid hid ts 0 0 0 ve 0 0 ""))
+
+  ;; Build a single-record ATSC STEP_AMEV command with no sampled lazy rows.
+  (def step-one ((ve i64) (fs i64) (rec str)) -> str
+    (atsc-step (amev-packet 0 ve fs (list rec)) nil))
+
+  ;; Build a single-TAP ATSC STEP_AMEV command with no sampled lazy rows.
+  (def step-tap ((ve i64) (fs i64) (wid i64) (hid i64) (ts i64)) -> str
+    (step-one ve fs (amev-tap wid hid ts ve)))
+
+  ;; Assert a list of (vec turn want msg) turn status checks against an ATOB v2 file.
+  (def assert-turn-statuses ((atob-path str) (rows (list (vec any)))) -> bool !fs-ro
+    (if (null rows)
+      t
+      (let ((r (car rows)))
+        (assert-turn-status atob-path (at r 0) (at r 1) (at r 2))
+        (assert-turn-statuses atob-path (cdr rows)))))
+
+  ;; Assert a list of (vec turn kind want-sy want-max want-jseq msg) scroll checks against an ATOB v2 file.
+  (def assert-scroll-checks ((atob-path str) (rows (list (vec any)))) -> bool !fs-ro
+    (if (null rows)
+      t
+      (let ((r (car rows)))
+        (assert-atob-scroll-committed atob-path (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5))
+        (assert-scroll-checks atob-path (cdr rows)))))
+
+  ;; Encode u16 little-endian as a 2-byte string.
+  (def- enc-u16 ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encode u32 little-endian as a 4-byte string.
+  (def enc-u32 ((v i64)) -> str
+    (cat (enc-u16 (fxand v 65535)) (enc-u16 (fxand (fxshr v 16) 65535))))
+
+  ;; Encode i64 little-endian as an 8-byte string.
+  (def- enc-i64 ((v i64)) -> str
+    (cat (enc-u32 (fxand v 4294967295)) (enc-u32 (fxand (fxshr v 32) 4294967295))))
+
+  ;; Build one 44-byte + str AMEV record.
+  (def amev-rec ((kind i64) (tid i64) (hid i64) (ts i64)
+                  (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                  (aux i64) (txt str)) -> str
+    (bytes-concat
+      (list (bytes-byte (fxand kind 255)) (bytes-byte 0) (enc-u16 (len txt))
+            (enc-u32 tid) (enc-u32 hid) (enc-u32 ts)
+            (enc-i64 a0) (enc-u32 a1) (enc-u32 a2) (enc-u32 a3) (enc-u32 a4)
+            (enc-u32 aux) txt)))
+
+  ;; Build an AMEV v1 packet with header + record list.
+  (def amev-packet ((flags i64) (view-epoch i64) (frame-seq i64) (recs (list str))) -> str
+    (bytes-concat
+      (list "AMEV" (enc-u16 1) (enc-u16 flags) (enc-u32 view-epoch)
+            (enc-u32 frame-seq) (enc-u32 (len recs)) (bytes-concat recs))))
+
+  ;; Helper loop encoding u32 row indices.
+  (def- encode-row-ids ((rows (list i64)) (acc (list str))) -> str
+    (if (null rows)
+      (bytes-concat (reverse acc))
+      (encode-row-ids (cdr rows) (cons (enc-u32 (car rows)) acc))))
+
+  ;; Helper loop encoding each sampled LazyList entry.
+  (def- encode-samples-loop ((lists (list (pair i64 (list i64)))) (acc (list str))) -> str
+    (if (null lists)
+      (bytes-concat (reverse acc))
+      (let* ((entry (car lists))
+             (chunk (cat (enc-u32 (car entry)) (enc-u32 (len (cdr entry)))
+                         (encode-row-ids (cdr entry) nil))))
+        (encode-samples-loop (cdr lists) (cons chunk acc)))))
+
+  ;; Encode sample_lists block for ATSC command: list of (pair list-id (list row-idx)).
+  (def- encode-samples ((lists (list (pair i64 (list i64))))) -> str
+    (cat (enc-u32 (len lists)) (encode-samples-loop lists nil)))
+
+  ;; Build one ATSC STEP_AMEV command entry.
+  (def atsc-step ((amev str) (samples (list (pair i64 (list i64))))) -> str
+    (cat (bytes-byte 1) (enc-u32 (len amev)) amev (encode-samples samples)))
+
+  ;; Build one ATSC MIGRATE_AMST command entry.
+  (def atsc-migrate ((amst str) (samples (list (pair i64 (list i64))))) -> str
+    (cat (bytes-byte 2) (enc-u32 (len amst)) amst (encode-samples samples)))
+
+  ;; Build complete ATSC v1 binary script from command blobs.
+  (def atsc-script ((cmds (list str))) -> str
+    (cat "ATSC" (enc-u32 (len cmds)) (bytes-concat cmds)))
+
+  ;; Read little-endian u32 at offset off in bytes s.
+  (def rd-u32 ((s str) (off i64)) -> i64
+    (fxor (byte s off)
+          (fxor (fxshl (byte s (+ off 1)) 8)
+                (fxor (fxshl (byte s (+ off 2)) 16)
+                      (fxshl (byte s (+ off 3)) 24)))))
+
+  ;; Extract and validate canonical_payload via shared touch.aot_native_common extractor.
+  (def extract-atob-payload ((blob str) (expected-eng i64) (expected-turns i64) (label str)) -> str
+    (match (nc/extract-atob-v2 blob expected-eng expected-turns label)
+      ((nc/AtobOk p) p)
+      ((nc/AtobErr m) (error m))))
+
+  ;; Check whether nc/extract-atob-v2 accepts blob (used by direct negative/positive envelope tests).
+  (def- atob-extract-ok? ((blob str) (expected-eng i64) (expected-turns i64)) -> bool
+    (match (nc/extract-atob-v2 blob expected-eng expected-turns "selftest")
+      ((nc/AtobOk _) t)
+      ((nc/AtobErr _) nil)))
+
+  ;; Locate first byte index where two byte strings differ (or -1 if equal).
+  (def- first-diff-loop ((a str) (b str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) (if (= (len a) (len b)) -1 n))
+      ((not (fx= (byte a i) (byte b i))) i)
+      (t (first-diff-loop a b (fx+ i 1) n))))
+
+  ;; Assert two ATOB canonical payloads are byte-identical.
+  (def assert-atob-eq ((label str) (eng-a str) (pa str) (eng-b str) (pb str)) -> bool
+    (if (equal pa pb)
+      t
+      (let* ((mn (if (< (len pa) (len pb)) (len pa) (len pb)))
+             (pos (first-diff-loop pa pb 0 mn)))
+        (error (cat "test_native_codegen_parity: ATOB mismatch [" label "] "
+                    eng-a " (" (str (len pa)) " B) vs " eng-b " (" (str (len pb)) " B)"
+                    " first diff at byte " (str pos))))))
+
+  ;; Parse signed i32 LE from byte string.
+  (def- rd-i32 ((b str) (off i64)) -> i64
+    (let ((u (rd-u32 b off)))
+      (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Advance to the byte offset of turn `want` inside an ATOB v2 payload.
+  (def- atob-seek-turn ((b str) (pos i64) (cur i64) (want i64)) -> i64
+    (if (= cur want) pos (atob-seek-turn b (nc/atob-skip-turn b pos) (+ cur 1) want)))
+
+  ;; Assert committed ScrollView (kind=8) or LazyList (kind=9) scrollY/maxScroll/jumpSeq on turn `turn-idx`.
+  (def- assert-atob-scroll-committed ((atob-path str) (turn-idx i64) (kind i64)
+                                      (want-sy i64) (want-max i64) (want-jseq i64) (label str)) -> bool !fs-ro
+    (let* ((blob (read-file atob-path))
+           (ver (nc/atob-rd-u16 blob 4))
+           (_ (need (= ver 2) (cat label ": expected ATOB v2, got " (str ver))))
+           (tpos (atob-seek-turn blob 19 0 turn-idx))
+           (mpos (nc/atob-turn-main-pos blob tpos))
+           (_ (need (>= mpos 0) (cat label ": missing main root")))
+           (svpos (nc/atob-find-kind blob mpos 1 kind))
+           (_ (need (>= svpos 0) (cat label ": missing kind=" (str kind))))
+           (sy (nc/atob-rd-u32 blob (+ svpos 106)))
+           (sy-hi (nc/atob-rd-u32 blob (+ svpos 110)))
+           (smax (nc/atob-rd-u32 blob (+ svpos 114)))
+           (smax-hi (nc/atob-rd-u32 blob (+ svpos 118)))
+           (jseq (nc/atob-rd-u32 blob (+ svpos 122))))
+      (need (and (= sy-hi 0) (= sy want-sy) (= smax-hi 0) (= smax want-max) (= jseq want-jseq))
+            (cat label ": expected committed (" (str want-sy) "," (str want-max) "," (str want-jseq)
+                 ") got (" (str sy) "," (str smax) "," (str jseq) ")"))))
+
+  ;; Assert committed ScrollView (kind=8) scrollY/maxScroll/jumpSeq on turn `turn-idx`.
+  (def- assert-atob-sv-committed ((atob-path str) (turn-idx i64) (want-sy i64) (want-max i64) (want-jseq i64) (label str)) -> bool !fs-ro
+    (assert-atob-scroll-committed atob-path turn-idx 8 want-sy want-max want-jseq label))
+
+  ;; Return the signed i32 status code of turn `want-idx` inside an ATOB v2 trace.
+  (def- atob-turn-status ((blob str) (want-idx i64)) -> i64
+    (let* ((ver (nc/atob-rd-u16 blob 4))
+           (_ (need (= ver 2) (cat "atob-turn-status: expected ATOB v2, got " (str ver))))
+           (nturns (nc/atob-rd-u32 blob 7))
+           (_ (need (and (>= want-idx 0) (< want-idx nturns))
+                    (cat "turn index out of range: " (str want-idx))))
+           (tpos (atob-seek-turn blob 19 0 want-idx)))
+      (rd-i32 blob (+ tpos 4))))
+
+  ;; Assert exact turn status in ATOB v2 trace (across already-parity-verified engines).
+  (def- assert-turn-status ((atob-path str) (turn-idx i64) (want i64) (label str)) -> bool !fs-ro
+    (let ((got (atob-turn-status (read-file atob-path) turn-idx)))
+      (need (= got want)
+            (cat label ": turn " (str turn-idx) " expected status " (str want) ", got " (str got)))
+      t))
+
+  ;; Build ascending integer list 0..n-1.
+  (def iota-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (>= i n) (reverse acc) (iota-list (+ i 1) n (cons i acc))))
+
+  ;; Extract turn 0 AMST bytes from a validated ATOB v2 trace file.
+  (def extract-turn0-amst ((atob-path str)) -> str !fs-ro
+    (let* ((pay (extract-atob-payload (read-file atob-path) 2 1 atob-path))
+           (alen (rd-u32 pay 16)))
+      (sub pay 20 (+ 20 alen))))
+
+  ;; Standard initial viewport + insets turn under UI_V1 (390x844 @2x, safe top 59, bot 34).
+  (def std-mount-amev () -> str
+    (amev-packet 0 0 0
+      (list (amev-rec 1 0 0 1 32 6240 13504 944 544 1 "")
+            (amev-rec 13 0 0 1 0 0 0 0 0 1 ""))))
+
+  ;; Verify table of (vec ver turns plen-hi want-ok msg) ATOB v2 envelope acceptance/rejection cases.
+  (def check-atob-envelope-cases ((rows (list (vec any)))) -> bool
+    (if (null rows)
+      t
+      (let* ((r (car rows))
+             (blob (bytes-concat (list "ATOB" (enc-u16 (at r 0)) (bytes-byte 2)
+                                       (enc-u32 (at r 1)) (enc-u32 3) (enc-u32 (at r 2)) "abc"))))
+        (need (equal (atob-extract-ok? blob 2 1) (at r 3)) (at r 4))
+        (check-atob-envelope-cases (cdr rows))))))

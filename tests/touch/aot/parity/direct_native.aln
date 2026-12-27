@@ -1,0 +1,747 @@
+;;; tests/touch/aot/parity/direct_native.aln -- Dead-runtime removal and the Wave 3 direct-native views of the
+;;; native codegen parity suite: soundness probes, apps that must not qualify, and compact Kotlin and Swift
+;;; output.
+
+(module parity.direct_native
+  (import touch.aot_native_common :as nc)
+  (import touch.aot_direct_native :as dn)
+  (import touch.aot_kotlin :as kt)
+  (import touch.native_project :as np)
+  (import str :as s)
+  (import parity.assertions)
+  (import parity.probes)
+  (import parity.kt_chunking)
+  (import parity.wave2)
+  (export check-dead-runtime-shaking check-direct-native-compact-kt)
+
+  ;; Verify lexical-shadowing, parallel-let, dynamic, and ScrollView-only MirFeatures soundness probes.
+  (def- check-shaking-soundness-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dyn-src (lines!
+                      "(struct State (x i64))" "(def init () -> State (make-State 0))"
+                      "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))"
+                      "(def mk-node ((pr (list (pair i64 str))) (bd (list (pair i64 i64))) (st (vec i64))) -> VNode"
+                      "  (v-node 2 1 pr bd nil st nil))"
+                      "(def mk-view ((s State)) (view-tree (mk-node nil nil (default-style)) (make-present 2 1 \"Sh\" (v-text 2 (default-style) \"hi\"))))"
+                      "(def view ((s State)) (mk-view s))"))
+           (dyn-ui (kt-emit-ui-src dyn-src "DynApp" "com.shake.dyn"))
+           (_ (check-subs! dyn-ui
+                (:has "DynAppAttachGestures(" "soundness: dynamic binds retains AttachGestures")
+                (:has "DynAppFlowBox(" "soundness: dynamic style retains FlowBox")
+                (:has "DynAppSlidePaneHost(" "soundness: dynamic props retains SlidePaneHost")
+                (:has "DynAppNavStackHost(" "soundness: helper view-tree NAV retains NavStackHost")
+                (:no "ModalBottomSheet(" "precision: helper view-tree NAV omits ModalBottomSheet")
+                (:has ".graphicsLayer(" "soundness: dynamic props retains graphicsLayer")))
+           ;; Lexical shadowing & parallel-let rebinding probes (H2 regression)
+           (sh-bind-src (aln-noop-app "(x i64)" "(make-State 0)"
+                          "(let* ((bs (vec (make-bind 17 7))) (saved bs) (bs nil)) (v-node 5 1 (vec (make-prop 100 \"Go\")) saved nil (default-style) nil))"
+                          ""))
+           (sh-bind-ui (kt-emit-ui-src sh-bind-src "ShBind" "com.shake.sb"))
+           (sh-bind-sw (sw-emit-ui sh-bind-src "ShBind" 2))
+           (_ (check-subs! sh-bind-ui
+                (:has "ShBindAttachGestures(" "shadow bind retains kt AttachGestures")
+                (:has "ShBindRenderDoubleTapButton(" "shadow bind retains kt DoubleTapButton")))
+           (_ (need (str-contains? sh-bind-sw "ShBindGestureModifier") "shadow bind retains sw GestureModifier"))
+           (par-let-src (aln-noop-app "(x i64)" "(make-State 0)"
+                          "(let ((bs (vec (make-bind 2 9)))) (let ((saved bs) (bs nil)) (v-node 0 1 nil saved nil (default-style) nil)))"
+                          ""))
+           (_ (need (str-contains? (kt-emit-ui-src par-let-src "ParLet" "com.shake.pl") "ParLetAttachGestures(")
+                    "parallel-let swap retains AttachGestures"))
+           (sh-pf-src (aln-noop-app "(x i64)" "(make-State 0)"
+                        (cat "(let* ((ps (vec (make-prop 1 -1) (make-prop 8 128) (make-prop 21 1) (make-prop 103 \"L\"))) "
+                             "(sp ps) (ps nil) (st (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 1)) "
+                             "(ss st) (st (default-style))) (v-node 2 1 sp nil nil ss nil))")
+                        ""))
+           (_ (check-subs! (kt-emit-ui-src sh-pf-src "ShPf" "com.shake.spf")
+                (:has "ShPfFlowBox(" "shadow style retains FlowBox")
+                (:has "ShPfSlidePaneHost(" "shadow prop retains SlidePaneHost")
+                (:has ".graphicsLayer(" "shadow prop retains graphicsLayer")))
+           (sh-pr-src (aln-noop-app "(x i64)" "(make-State 0)"
+                        "(let* ((p (view-tree (v-text 1 (default-style) \"a\") (make-present 1 2 \"Sh\" (v-text 2 (default-style) \"b\")))) (saved p) (p (v-text 3 (default-style) \"c\"))) saved)"
+                        ""))
+           (_ (need (str-contains? (kt-emit-ui-src sh-pr-src "ShPr" "com.shake.spr") "ModalBottomSheet(")
+                    "shadow present retains ModalBottomSheet"))
+           ;; ScrollView-without-LazyList H1 + L2 SlidePaneHost narrowing + live swiftc Store check
+           (sv-src (aln-noop-app "(x i64)" "(make-State 0)" "(v-node 8 1 (vec (make-prop 21 1)) nil nil (default-style) nil)" ""))
+           (sv-ui (kt-emit-ui-src sv-src "SvOnly" "com.shake.sv"))
+           (sv-sw (sw-emit-ui sv-src "SvOnly" 2))
+           (_ (need (not (str-contains? sv-ui "SvOnlySlidePaneHost(")) "L2: ScrollView-only omits SlidePaneHost"))
+           (_ (need (str-contains? sv-sw "func nextScrollMountGen()") "H1: ScrollView-only defines nextScrollMountGen"))
+           (_ (sw-compile-run swiftc d "sv_only"
+                (cat (extract-swift-store-shim sv-sw "SvOnly")
+                     (lines! "" "@main struct SvMain {" "  @MainActor static func main() {"
+                             "    let s = SvOnlyStore(); let g = s.nextScrollMountGen()"
+                             "    precondition(g == 1 && s.snapshot.revision == 1)" "  }" "}"))
+                nil "SvOnly nextScrollMountGen"))
+           ;; Memoized presentation chain + M2 fail-closed custom-hook validation across all paths on Swift 6 & Kotlin JVM
+           (_ (check-mf-chain-memo))
+           (m2-src (lines!
+                     "(struct State (x i64))" "(def init () -> State (make-State 0))"
+                     "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons (make-State (+ (State-x s) 1)) nil))"
+                     "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-text (+ 100 idx) (default-style) \"row\"))"
+                     "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-button 2 (default-style) \"Go\" 1) (v-lazy-list 3 (default-style) 1 5 640 2 4 0 0 0))))"))
+           (_ (check-swift-m2-hook-rejection d m2-src swiftc))
+           (_ (check-kotlin-m2-hook-rejection d m2-src kotlinc java-bin))
+           (_ (check-wave2-m2-probes d swiftc kotlinc java-bin))
+           (_ (check-wave2-r3-probes d swiftc kotlinc java-bin)))
+      0))
+
+  ;; Find ProjectFile content by exact path.
+  (def- find-proj-exact ((fs (list np/ProjectFile)) (path str)) -> str
+    (cond ((null fs) "") ((equal (np/projectfile-path (car fs)) path) (np/projectfile-content (car fs)))
+          (t (find-proj-exact (cdr fs) path))))
+
+  ;; Find ProjectFile content by path suffix.
+  (def- find-proj-suffix ((fs (list np/ProjectFile)) (suf str)) -> str
+    (cond ((null fs) "") ((s/ends-with (np/projectfile-path (car fs)) suf) (np/projectfile-content (car fs)))
+          (t (find-proj-suffix (cdr fs) suf))))
+
+  ;; Convert KotlinFile list to ProjectFile list.
+  (def- kt-to-pfiles ((xs (list kt/KotlinFile)) (acc (list np/ProjectFile))) -> (list np/ProjectFile)
+    (if (null xs) (reverse acc)
+      (kt-to-pfiles (cdr xs) (cons (np/make-projectfile (kt/kotlinfile-path (car xs)) (kt/kotlinfile-content (car xs))) acc))))
+
+  ;; Assert every negative direct-native case fails closed across both Swift and Kotlin emitters.
+  (def- check-w3-neg-cases ((xs (list str)) (i i64)) -> bool
+    (if (null xs) t
+      (let* ((src (car xs))
+             (sw-r (dn/aot-compile-swift-direct-eject src (nc/make-swiftemitopts "Neg" t nil 2 63)))
+             (kt-r (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts "Neg" "com.w3.neg" t nil 2 63))))
+             (kt-u (find-kt-content kt-r "NegUi.kt")))
+        (need (and (null sw-r) (not (str-contains? kt-u "public fun NegDirectView()")))
+              (cat "wave3 neg case " (str i) " must fail closed"))
+        (check-w3-neg-cases (cdr xs) (+ i 1)))))
+
+  ;; Helper: build N-part nested str-cat MIR source expression for Swift/Kotlin linear-time stress test.
+  (def- mk-cat40-expr ((i i64) (n i64) (acc str)) -> str
+    (if (fx>= i n) acc
+      (let ((part (cat "\"" (str i) ":\"")))
+        (mk-cat40-expr (fx+ i 1) n (if (equal acc "") part (cat "(str-cat " acc " " part ")"))))))
+
+  ;; Helper: build N-level binary-tree nested (if ...) inside str-cat for Swift O(N) type-check stress test.
+  (def- mk-nested-if-cat ((d i64)) -> str
+    (if (fx<= d 0) "\"leaf\""
+      (let ((sub (mk-nested-if-cat (fx- d 1))))
+        (cat "(str-cat \"L" (str d) ":\" (if (State-flag s) " sub " " sub "))"))))
+
+  ;; Helper: build N-level nested same-operator (and ...) chain for O(N) flattening test.
+  (def- mk-nested-and ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (mk-nested-and (fx- n 1) (cat "(and (State-flag s) " acc ")"))))
+
+  ;; Helper: build N-part str-cat of a string state field (e.g. 64 copies of a 500-B string for work-limit test).
+  (def- mk-rep-cat ((n i64) (atom str) (acc str)) -> str
+    (if (fx<= n 0) acc (mk-rep-cat (fx- n 1) atom (if (equal acc "") atom (cat "(str-cat " acc " " atom ")")))))
+
+  ;; Repeat string s n times (build large string literal without runtime str-cat).
+  (def- rep-str ((n i64) (s str) (acc (list str))) -> str
+    (if (<= n 0) (bytes-concat acc) (rep-str (- n 1) s (cons s acc))))
+
+  ;; Build flat n-term (or (= (State-s s) "") ...) to legally hit AM_ERR_FUEL in C/AMBC without nesting overflow (Sol L1).
+  (def- mk-streq-or ((n i64) (acc (list str))) -> str
+    (if (<= n 0) (cat "(or " (bytes-concat acc) ")")
+      (mk-streq-or (- n 1) (cons " (= (State-s s) \"\")" acc))))
+
+  ;; Build flat n-term (and (State-flag s) ...) to test boolean-chain cap <= 64 (Sol H2).
+  (def- mk-flat-and ((n i64) (acc (list str))) -> str
+    (if (<= n 0) (cat "(and " (bytes-concat acc) ")")
+      (mk-flat-and (- n 1) (cons " (State-flag s)" acc))))
+
+  ;; Build alternating (or (and ...)) tree of depth d with width w leaves per level to test depth & expr-node caps.
+  (def- mk-alt-bool ((d i64) (w i64) (use-or bool)) -> str
+    (if (<= d 0) "(State-flag s)"
+      (let ((inner (mk-alt-bool (- d 1) w (not use-or)))
+            (op (if use-or "or" "and"))
+            (tail (rep-str (- w 1) " (State-flag s)" nil)))
+        (cat "(" op " " inner tail ")"))))
+
+  ;; Build n sibling v-text nodes with distinct literal keys to test the <= 64 VNode JVM method-size cap (Sol R6).
+  (def- mk-many-vtexts ((n i64) (acc (list str))) -> str
+    (if (<= n 0) (bytes-concat acc)
+      (mk-many-vtexts (- n 1) (cons (cat " (v-text " (str (+ n 10)) " (default-style) \"x\")") acc))))
+
+  ;; Build k right-nested str-cat copies of atom to probe pre-flattening C frame-arena exhaustion (Sol H2b/L1).
+  (def- mk-right-cat ((k i64) (atom str)) -> str
+    (if (<= k 1) atom (cat "(str-cat " atom " " (mk-right-cat (- k 1) atom) ")")))
+
+  ;; Verify Wave-3 Round-2/Round-3/Round-4 audit seals: flat-init whole-State helper, fillMaxWidth/Height/LTR imports,
+  ;; exact two-overload SwiftUI frame(), ZStack stretch, explicit-width LazyColumn, actual-count + non-hiding px-clamped
+  ;; Compose viewport guard, root Text/Spacer stretch, root physical LTR, empty (and) + 64-deep nested (and), and 5-deep binary if-in-str-cat.
+  (def- check-w3-r2-audit-seals ((dd str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* (;; 1. Flat-init whole-State helper + direct field read + ZStack stretch + non-overflowing fixed VStack
+           (fb-src (lines!
+                     "(struct State (cnt i64) (label str))"
+                     "(def- fmt ((st State)) -> str (str-cat (State-label st) (int->str (State-cnt st))))"
+                     "(def init () -> State (make-State 10 \"Count=\"))"
+                     "(def update ((s State) (ev Event)) (cons s nil))"
+                     "(def view ((s State))"
+                     "  (v-box 1 (default-style) (vec"
+                     "    (v-vstack 10 (make-style 3200 3200 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec"
+                     "      (v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (str-cat (fmt s) \":\" (int->str (State-cnt s))))"
+                     "      (v-spacer 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0))"
+                     "      (v-node 3 4 nil nil (vec (v-node 4 5 (vec (make-prop 100 \"fill\") (make-prop 1 4278190335)) nil nil (default-style) nil))"
+                     "        (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) nil))))))"))
+           (fb-kt (kt-emit-ui fb-src "FlatBug" "com.w3.fb"))
+           (fb-ui (find-kt-content fb-kt "FlatBugUi.kt"))
+           (fb-sw0 (dn/aot-compile-swift-direct-eject fb-src (nc/make-swiftemitopts "FlatBug" t nil 2 63)))
+           (fb-sw (if (null fb-sw0) "" fb-sw0))
+           (_ (check-subs! fb-ui
+                (:has-all "wave3 r2/r3 seal: flat-init whole-State + fillMaxWidth/Height + root LTR + ZStack stretch"
+                  "import androidx.compose.foundation.layout.fillMaxWidth"
+                  "import androidx.compose.foundation.layout.fillMaxHeight"
+                  "import androidx.compose.runtime.CompositionLocalProvider"
+                  "import androidx.compose.ui.unit.LayoutDirection"
+                  "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)"
+                  "private data class FlatBugDirectState"
+                  "val _st = remember { FlatBugDirectState("
+                  "val _st_f0 = _st.f0"
+                  "Modifier.fillMaxSize().background(")))
+           (_ (need (not (null fb-sw0)) "wave3 r2/r3/r6 seal: FlatBug Swift eligible"))
+           (_ (check-subs! fb-sw
+                (:both "wave3 r2/r3/r6 seal: SwiftUI exact flexible frame + non-expanding Color.clear spacer + ZStack stretch + root LTR"
+                  ("Color.clear.frame(width: 0, height: 0).frame(maxWidth: .infinity, minHeight: 20, maxHeight: 20, alignment: .topLeading)"
+                   ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("
+                   ".environment(\\.layoutDirection, .leftToRight)")
+                  ("maxWidth: .infinity, height:"))))
+           (_ (run-kt-direct-stub-harness dd "fb_kt" "FlatBug" "com.w3.fb" fb-kt fb-ui
+                "private data class FlatBugDirectState" ""
+                "fun main() { androidx.compose.foundation.text.BasicTextSink.out.clear(); FlatBugDirectView(); val out = androidx.compose.foundation.text.BasicTextSink.out; check(out == listOf(\"Count=10:10\", \"fill\")) { \"got=$out\" } }\n"
+                kotlinc java-bin "wave3 r2 FlatBug"))
+           ;; 2. Explicit-width LazyColumn inside root v-box (C honors child w=200, h=400) + 17-Q4 pixel guard (Sol H1a)
+           (lw-src (aln-noop-app "(n i64)" "(make-State 5)"
+                     "(v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style 3200 6400 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 9 (State-n s) 640 2 2 0 0 0)))"
+                     "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
+           (_ (check-subs! (kt-emit-ui-src lw-src "LazyW" "com.w3.lw")
+                (:both "wave3 r2/r3 seal: explicit-width LazyColumn omits fillMaxWidth()"
+                  ("LazyColumn(modifier = Modifier.width(200.dp).height(400.dp))") ("fillMaxWidth().width("))))
+           (px17-src (aln-noop-app "(n i64)" "(make-State 1000)"
+                       "(v-lazy-list 1 (default-style) 1 (State-n s) 17 0 0 0 0 0)"
+                       "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"))
+           (_ (check-subs! (kt-emit-ui-src px17-src "Pix17" "com.w3.px17")
+                (:has-all "wave3 r4 seal: Compose viewport guard enforces exact Q4 limit + non-hiding px clamp"
+                  "val _rp = (17f / 16f).dp.roundToPx()"
+                  "if (_vh > 4335L || _rp <= 0) { _p = null; _h = 0 }"
+                  "val _cap = (255L * _rp.toLong()).coerceAtMost(_c.maxHeight.toLong()).toInt()"
+                  "layout(_p?.width ?: 0, _h) { _p?.place(0, 0) }")))
+           (pxd-src (aln-noop-app "(flag bool)" "(make-State t)"
+                      "(v-lazy-list 1 (default-style) 1 (if (State-flag s) 3 1000) 17 0 0 0 0 0)"
+                      "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"))
+           (pxd-ui (kt-emit-ui-src pxd-src "PixDyn" "com.w3.pxd"))
+           (pxd-sw0 (dn/aot-compile-swift-direct-eject pxd-src (nc/make-swiftemitopts "PixDyn" t nil 2 63)))
+           (pxd-sw (if (null pxd-sw0) "" pxd-sw0))
+           (_ (check-subs! pxd-ui (:has-all "wave3 r4 seal: dynamic lazy count in Compose guard" "val _v0 = ((if (_st_f0) 3L else 1000L))" "if (_v0 <= 256L)")))
+           (_ (need (not (null pxd-sw0)) "wave3 r4 seal: PixDyn Swift eligible"))
+           (_ (check-subs! pxd-sw (:has-all "wave3 r4 seal: dynamic lazy count in SwiftUI guard" "let _v0 = " "if _v0 <= 256 || (")))
+           ;; 2a. Fixed-height lazy list at exact Q4 boundary (h=4335 = 255*17, total=1000) must NOT hide on .dp px rounding
+           (fx4335-src (aln-noop-app "(n i64)" "(make-State 1000)"
+                         "(v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style 3200 4335 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 17 0 0 0 0 0)))"
+                         "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n"))
+           (fx4335-ui (kt-emit-ui-src fx4335-src "Fix4335" "com.w3.fx4"))
+           (fx4335-sw0 (dn/aot-compile-swift-direct-eject fx4335-src (nc/make-swiftemitopts "Fix4335" t nil 2 63)))
+           (fx4335-sw (if (null fx4335-sw0) "" fx4335-sw0))
+           (_ (check-subs! fx4335-ui
+                (:both "wave3 r5 seal: fixed-height lazy list at exact 255*ih Q4 boundary skips _vh check (no .dp rounding hide)"
+                  ("fun Fix4335DirectView()" "val _rp = (17f / 16f).dp.roundToPx(); if (!_c.hasBoundedHeight || _rp <= 0)")
+                  ("_vh > 4335L"))))
+           (_ (need (and (not (null fx4335-sw0)) (not (str-contains? fx4335-sw "GeometryReader")))
+                    "wave3 r5 seal: fixed-height lazy list Swift omits GeometryReader"))
+           ;; 2b. Root v-text and root v-spacer stretch to full viewport on both Compose & SwiftUI (Opus M1)
+           (rt-src (aln-noop-app "(n i64)" "(make-State 0)"
+                     "(v-node 4 1 (vec (make-prop 100 \"x\") (make-prop 15 1) (make-prop 1 16711935)) nil nil (make-style -1 -1 0 536870911 0 536870911 32 32 32 32 0 0 1 -1 3 0 255 0) nil)" ""))
+           (rt-ui (kt-emit-ui-src rt-src "RootTxt" "com.w3.rt"))
+           (rt-sw0 (dn/aot-compile-swift-direct-eject rt-src (nc/make-swiftemitopts "RootTxt" t nil 2 63)))
+           (rt-sw (if (null rt-sw0) "" rt-sw0))
+           (_ (need (and (str-contains? rt-ui "modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0, 255, 0, 255)).absolutePadding(")
+                         (not (null rt-sw0))
+                         (str-contains? rt-sw ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top).background(Color(.sRGB, red: 0.0 / 255.0, green: 255.0 / 255.0, blue: 0.0 / 255.0, opacity: 255.0 / 255.0))"))
+                    "wave3 r4 seal: root v-text stretches to full screen on Compose & SwiftUI"))
+           (rs-src (aln-noop-app "(n i64)" "(make-State 0)" "(v-node 11 1 (vec (make-prop 1 16711935)) nil nil (default-style) nil)" ""))
+           (rs-ui (kt-emit-ui-src rs-src "RootSp" "com.w3.rs"))
+           (rs-sw0 (dn/aot-compile-swift-direct-eject rs-src (nc/make-swiftemitopts "RootSp" t nil 2 63)))
+           (rs-sw (if (null rs-sw0) "" rs-sw0))
+           (_ (need (and (str-contains? rs-ui "Spacer(modifier = Modifier.fillMaxSize().background(")
+                         (not (null rs-sw0))
+                         (str-contains? rs-sw "Color.clear.frame(width: 0, height: 0).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).background("))
+                    "wave3 r4/r6 seal: root v-spacer stretches to full screen on Compose & SwiftUI"))
+           ;; 2c. Unstretched decorated v-spacer inside fixed al=0 ZStack stays 0x0 on SwiftUI (Opus R6 L1)
+           (dsp-src (aln-noop-app "(n i64)" "(make-State 0)"
+                      "(v-zstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-zstack 2 (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-node 11 3 (vec (make-prop 1 4278190335)) nil nil (default-style) nil)))))"
+                      ""))
+           (dsp-sw0 (dn/aot-compile-swift-direct-eject dsp-src (nc/make-swiftemitopts "DecSp" t nil 2 63)))
+           (dsp-sw (if (null dsp-sw0) "" dsp-sw0))
+           (_ (need (not (null dsp-sw0)) "wave3 r6 seal: DecSp Swift eligible"))
+           (_ (check-subs! dsp-sw
+                (:both "wave3 r6 seal: SwiftUI unstretched decorated v-spacer uses 0x0 Color.clear instead of greedy Spacer()"
+                  ("Color.clear.frame(width: 0, height: 0).background(") ("Spacer()"))))
+           (_ (check-w3-r2-nest-swift dd swiftc)))
+      0))
+
+  ;; Verify Swift 6 exact two-overload frame() + 5-deep binary if-in-str-cat + 63-deep nested (and) + empty (and).
+  (def- check-w3-r2-nest-swift ((dd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((nt-src (aln-noop-app "(flag bool)" "(make-State t)"
+                     (cat "(v-box 1 (default-style) (vec "
+                          "(v-vstack 10 (make-style 3200 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec "
+                          "(v-text 2 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) " (mk-nested-if-cat 5) ") "
+                          "(v-text 3 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (if " (mk-nested-and 63 "(State-flag s)") " \"AND_OK\" \"BAD\")) "
+                          "(v-text 4 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (if (and (and) (and) (State-flag s)) \"EAND_OK\" \"BAD\"))))))")
+                     ""))
+           (nt-sw0 (dn/aot-compile-swift-direct-eject nt-src (nc/make-swiftemitopts "NestT" t nil 2 63)))
+           (nt-sw (if (null nt-sw0) "" nt-sw0))
+           (_ (need (and (not (null nt-sw0)) (str-contains? nt-sw "as Swift.String"))
+                    "wave3 r2/r3/r5 seal: 5-deep binary if-inside-str-cat + 63-deep nested and + empty (and) eligible")))
+      (sw-run-direct-probe swiftc dd "nest_sw" "NestT" nt-sw nil nil (list "-Osize")
+        "@main struct NestSwMain { @MainActor static func main() { _ = NestTDirectView().body; precondition(swOut == [\"L5:L4:L3:L2:L1:leaf\", \"AND_OK\", \"EAND_OK\"], \"got: \\(swOut)\") } }\n"
+        "wave3 r2/r3 NestT")
+      0))
+
+  ;; Verify Wave-3 Round-1 audit seals: canonical style slots, modifier order, 9-weight SwiftUI,
+  ;; verbatim Text, UTF-8 byte equality, str-byte-len, 40-part str-cat, RTL padding, and unspoofable project wrappers.
+  (def- check-w3-r1-audit-seals ((dd str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* (;; A. Unspoofable Swift & Kotlin project wrapper selection (string literals cannot spoof entry).
+           (sp-src (aln-noop-app "(s str)" "(make-State \"public final class SpoofStore:\")"
+                     "(v-text 1 (default-style) (State-s s))" ""))
+           (sp-sw0 (dn/aot-compile-swift-direct-eject sp-src (nc/make-swiftemitopts "Spoof" t nil 2 63)))
+           (sp-sw (if (null sp-sw0) "" sp-sw0))
+           (sp-proj (np/proj-ok-files (np/emit-swift-project "Spoof" sp-sw t nil t)))
+           (sp-app (find-proj-exact sp-proj "Sources/Spoof/SpoofApp.swift"))
+           (_ (need (not (null sp-sw0)) "wave3 seal: Spoof Swift direct-native eligible"))
+           (_ (check-subs! sp-app
+                (:both "wave3 seal: Spoof string literal must not spoof SwiftApp wrapper"
+                  ("SpoofDirectView()") ("SpoofStore("))))
+           (bad-src (lines!
+                      "(struct State (s str))"
+                      "(def init () -> State (make-State \"public fun BadDirectView()\"))"
+                      "(def update ((s State) (ev Event)) (cons (make-State \"x\") nil))"
+                      "(def view ((s State)) (v-text 1 (default-style) (State-s s)))"))
+           (bad-kt (kt-emit-ui bad-src "Bad" "com.w3.bad"))
+           (bad-proj (np/proj-ok-files (np/emit-kotlin-project "Bad" "com.w3.bad" (kt-to-pfiles bad-kt nil) t nil t)))
+           (_ (check-subs! (find-proj-suffix bad-proj "/MainActivity.kt")
+                (:both "wave3 seal: Bad string literal must not spoof Kotlin MainActivity"
+                  ("BadAppEntry()") ("BadDirectView()"))))
+           ;; B. Canonical style slot order (pT/pR/pB/pL/gap), root physical LTR, border-box modifier order,
+           ;; 9-bucket font weights, container alignments, default black color, and bounded fixed-height lazy list (total=50).
+           (sty-src (aln-noop-app "(n i64)" "(make-State 50)"
+                      (lines!
+                        "(v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec"
+                        "  (v-vstack 10 (make-style 3200 3200 0 536870911 0 536870911 16 32 48 64 80 0 1 -1 0 0 255 0) (vec"
+                        "    (v-node 0 2 (vec (make-prop 1 16711935) (make-prop 5 64)) nil (vec"
+                        "      (v-node 4 3 (vec (make-prop 100 \"*bold*\") (make-prop 4 900)) nil nil (default-style) nil))"
+                        "      (make-style 800 800 0 536870911 0 536870911 16 16 16 16 0 0 1 -1 3 0 255) nil)"
+                        "    (v-hstack 4 (make-style -1 480 0 536870911 0 536870911 0 0 0 0 32 0 1 -1 0 0 255 0) (vec"
+                        "      (v-node 4 5 (vec (make-prop 100 \"light\") (make-prop 4 300)) nil nil (default-style) nil)))"
+                        "    (v-lazy-list 6 (make-style 1600 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 12 (State-n s) 160 2 2 0 0 0)))))")
+                      "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n"))
+           (sty-sw0 (dn/aot-compile-swift-direct-eject sty-src (nc/make-swiftemitopts "Sty" t nil 2 63)))
+           (sty-sw (if (null sty-sw0) "" sty-sw0))
+           (sty-ui (kt-emit-ui-src sty-src "Sty" "com.w3.sty"))
+           (_ (need (not (null sty-sw0)) "wave3 seal: Sty Swift direct-native eligible"))
+           (_ (check-subs! sty-sw
+                (:has-all "wave3 seal: Swift canonical style/root-LTR/border-box/alignment/9-weight/verbatim parity"
+                  ".environment(\\.layoutDirection, .leftToRight)"
+                  "VStack(alignment: .leading, spacing: 5)"
+                  "HStack(alignment: .top, spacing: 2)"
+                  "ZStack(alignment: .topLeading)"
+                  ".padding(EdgeInsets(top: 1, leading: 4, bottom: 3, trailing: 2))"
+                  ".padding(EdgeInsets(top: 1, leading: 1, bottom: 1, trailing: 1)).frame(width: 50, height: 50, alignment: .topLeading).background(Color(.sRGB, red: 0.0 / 255.0, green: 255.0 / 255.0, blue: 0.0 / 255.0, opacity: 255.0 / 255.0)).clipShape(RoundedRectangle(cornerRadius: 4))"
+                  "Text(verbatim: \"*bold*\").font(.system(size: 14, weight: .black))"
+                  "Text(verbatim: \"light\").font(.system(size: 14, weight: .light))"
+                  ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)")))
+           (_ (check-subs! sty-ui
+                (:has-all "wave3 seal: Kotlin canonical style/root-LTR/BasicText/bg-before-padding/gap/propagateMinConstraints parity"
+                  ".width(50.dp).height(50.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).background(androidx.compose.ui.graphics.Color(0, 255, 0, 255), androidx.compose.foundation.shape.RoundedCornerShape(4.dp)).absolutePadding(left = 1.dp, top = 1.dp, right = 1.dp, bottom = 1.dp)"
+                  "spacedBy(5.dp)"
+                  ".absolutePadding(left = 4.dp, top = 1.dp, right = 2.dp, bottom = 3.dp)"
+                  "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)"
+                  "androidx.compose.foundation.text.BasicText("
+                  "fontWeight = androidx.compose.ui.text.font.FontWeight(900)"
+                  "propagateMinConstraints = true")))
+           ;; C. Live Swift 6 + host JVM execution of UTF-8 byte equality (NFC vs NFD), str-byte-len,
+           ;; Text(verbatim:) overload (rejecting LocalizedStringKey), and 40-part nested str-cat!
+           (e-nfc (cat (bytes-byte 195) (bytes-byte 169)))
+           (e-nfd (cat "e" (bytes-byte 204) (bytes-byte 129)))
+           (u-src (aln-noop-app "(a str) (b str)" (cat "(make-State \"" e-nfc "\" \"" e-nfd "\")")
+                    (cat "(v-box 1 (default-style) (vec "
+                         "(v-text 2 (default-style) (if (= (State-a s) (State-b s)) \"EQ_BUG\" \"NEQ_OK\")) "
+                         "(v-text 3 (default-style) (int->str (str-byte-len (State-a s)))) "
+                         "(v-text 4 (default-style) " (mk-cat40-expr 0 40 "") ")))")
+                    ""))
+           (u-sw0 (dn/aot-compile-swift-direct-eject u-src (nc/make-swiftemitopts "Utf" t nil 2 63)))
+           (u-sw (if (null u-sw0) "" u-sw0))
+           (_ (need (and (not (null u-sw0)) (str-contains? u-sw ".utf8.elementsEqual("))
+                    "wave3 seal: Swift UTF-8 byte equality + byte-len + 40-part str-cat eligible"))
+           (_ (sw-run-direct-probe swiftc dd "utf_sw" "Utf" u-sw t nil (list "-Osize")
+                (lines! "@main struct UtfSwMain {"
+                        "  @MainActor static func main() {"
+                        "    _ = UtfDirectView().body"
+                        "    precondition(swOut.count == 3 && swOut[0] == \"NEQ_OK\" && swOut[1] == \"2\" && swOut[2].hasPrefix(\"0:1:2:\") && swOut[2].hasSuffix(\"38:39:\"), \"got: \\(swOut)\")"
+                        "  }" "}")
+                "wave3 Utf+cat40 DirectView"))
+           (u-kt (kt-emit-ui u-src "Utf" "com.w3.utf"))
+           (u-ui (find-kt-content u-kt "UtfUi.kt"))
+           (_ (need (not (str-contains? u-ui "toByteArray("))
+                    "wave3 r4 seal: Kotlin UtfDirectView emitted with zero UTF-8 ByteArray allocation for str-byte-len")))
+      (run-kt-direct-stub-harness dd "utf_kt" "Utf" "com.w3.utf" u-kt u-ui
+        "@Composable\npublic fun UtfDirectView()" ""
+        (lines! "fun main() {"
+                "  androidx.compose.foundation.text.BasicTextSink.out.clear()"
+                "  UtfDirectView()"
+                "  val out = androidx.compose.foundation.text.BasicTextSink.out"
+                "  check(out.size == 3 && out[0] == \"NEQ_OK\" && out[1] == \"2\" && out[2].startsWith(\"0:1:2:\") && out[2].endsWith(\"38:39:\")) { \"got=$out\" }"
+                "}")
+        kotlinc java-bin "wave3 Utf+cat40 DirectView")
+      0))
+
+  ;; Verify Wave-3 direct-native lowering: PulseFeed + multi-widget Dash live Kotlin & Swift 6 execution + R1 seals + 12 fail-closed negatives.
+  (def- check-wave3-direct-native ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
+           (ap-src (read-file "examples/alienpic/alienpic.aln"))
+           (pf-sw-dir0 (dn/aot-compile-swift-direct-eject pf-src (nc/make-swiftemitopts "PulseFeed" t nil 2 63)))
+           (pf-sw-dir (if (null pf-sw-dir0) "" pf-sw-dir0))
+           (_ (need (not (null pf-sw-dir0)) "wave3: PulseFeed Swift standalone direct-native eject eligible"))
+           (_ (check-subs! pf-sw-dir
+                (:both "wave3: PulseFeed Swift standalone direct-native eject + runtime viewport guard"
+                  ("// alien-touch-direct-native: standalone"
+                   "public struct PulseFeedDirectView: View"
+                   "public typealias PulseFeedRootView = PulseFeedDirectView"
+                   "Text(verbatim: "
+                   "GeometryReader { _g in"
+                   "<= Swift.Double(163200)"
+                   "ForEach(0..<10000, id: \\.self)"
+                   "alignment: .topLeading")
+                  ("PulseFeedDirectState" "Group {" "public final class PulseFeedStore:" "PulseFeedRuntime"))))
+           (pf-sw-proj (np/proj-ok-files (np/emit-swift-project "PulseFeed" pf-sw-dir t nil t)))
+           (_ (check-subs! (find-proj-exact pf-sw-proj "Sources/PulseFeed/PulseFeedApp.swift")
+                (:both "wave3: PulseFeedApp.swift mounts DirectView without Store"
+                  ("PulseFeedDirectView()") ("PulseFeedStore("))))
+           (pf-kt (kt-emit-ui pf-src "PulseFeed" "com.w3.pf"))
+           (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
+           (pf-kern (find-kt-content pf-kt "PulseFeedKernel.kt"))
+           (_ (check-subs! pf-ui
+                (:both "wave3: PulseFeed Kotlin DirectView BasicText, constant count, direct Constraints, pixel+Q4 viewport guard, root LTR & lazy Kernel"
+                  ("// alien-touch-direct-native: kotlin-ui"
+                   "public fun PulseFeedDirectView()"
+                   "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)"
+                   "PulseFeedKernel.directStr(0)"
+                   "val _rp = 40.dp.roundToPx()"
+                   "if (_vh > 163200L || _rp <= 0) { _p = null; _h = 0 }"
+                   "val _cap = (255L * _rp.toLong()).coerceAtMost(_c.maxHeight.toLong()).toInt()"
+                   "androidx.compose.ui.unit.Constraints(_c.minWidth, _c.maxWidth, _c.minHeight.coerceAtMost(_cap), _cap)"
+                   "layout(_p?.width ?: 0, _h) { _p?.place(0, 0) }"
+                   "items(count = 10000, key = { _i -> _i })"
+                   "androidx.compose.foundation.text.BasicText(text = (PulseFeedKernel.directStr(0) + (_v0).toString()), style = androidx.compose.ui.text.TextStyle(color = androidx.compose.ui.graphics.Color(0, 0, 0, 255), fontSize = 14.sp))"
+                   "propagateMinConstraints = true")
+                  ("_c.copy(" "_st_f0" "PulseFeedDirectState"))))
+           (_ (check-subs! pf-kern
+                (:has-all "wave3: PulseFeed Kernel lazy strPool"
+                  "internal fun directStr(i: Int): String = when (i)"
+                  "@Volatile private var _strPool:")))
+           (pf-kt-proj (np/proj-ok-files (np/emit-kotlin-project "PulseFeed" "com.w3.pf" (kt-to-pfiles pf-kt nil) t nil t)))
+           (_ (check-subs! (find-proj-suffix pf-kt-proj "/MainActivity.kt")
+                (:has-all "wave3: PulseFeed MainActivity mounts DirectView with SDK 35 platform WindowInsets"
+                  "PulseFeedDirectView()" "WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()")))
+           ;; 2. General-purpose multi-widget pure-display Dashboard app compiled & executed live on BOTH host JVM and Swift 6!
+           (dash-src (lines!
+                       "(struct State (cnt i64) (show bool) (title str))"
+                       "(def- fmt-row ((p str) (i i64)) -> str (str-cat p (int->str (+ i 1))))"
+                       "(def init () -> State (let ((n (+ 1 2))) (make-State n t \"Dash\")))"
+                       "(def update ((s State) (ev Event)) (cons s nil))"
+                       "(def view ((s State)) (v-lazy-list 3 (default-style) 7 (State-cnt s) 960 2 2 0 0 5))"
+                       "(def render-row ((s State) (lid i64) (idx i64))"
+                       "  (if (State-show s)"
+                       "    (v-vstack 1 (default-style) (vec"
+                       "      (v-text 10 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (State-title s))"
+                       "      (v-text 11 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (fmt-row \"Item \" idx))))"
+                       "    (v-text idx (default-style) \"Off\")))"))
+           (dash-kt (kt-emit-ui dash-src "Dash" "com.w3.dash"))
+           (dash-ui (find-kt-content dash-kt "DashUi.kt"))
+           (_ (need (> (str-find-idx dash-ui "private data class DashDirectState" 0) 0) "wave3: Dash Kotlin emitted DirectView"))
+           (dd (cat d "/w3_dash"))
+           (_ (run-direct-dash-jvm-harness dd dash-kt dash-ui kotlinc java-bin "wave3 Dash DirectView"))
+           (dash-sw0 (dn/aot-compile-swift-direct-eject dash-src (nc/make-swiftemitopts "Dash" t nil 2 63)))
+           (dash-sw (if (null dash-sw0) "" dash-sw0))
+           (_ (need (and (not (null dash-sw0)) (str-contains? dash-sw "public struct DashDirectView: View"))
+                    "wave3: Dash Swift standalone direct-native eject"))
+           (_ (sw-run-direct-probe swiftc dd "dash_sw" "Dash" dash-sw t t nil
+                "@main struct DashSwMain { @MainActor static func main() { _ = DashDirectView().body; precondition(swOut == [\"Dash\", \"Item 1\", \"Dash\", \"Item 2\", \"Dash\", \"Item 3\"], \"got: \\(swOut)\") } }\n"
+                "wave3 Dash DirectView"))
+           ;; 3. Wave-3 Round-1 & Round-2/Round-3/Round-4 audit seals
+           (_ (check-w3-r1-audit-seals dd swiftc kotlinc java-bin))
+           (_ (check-w3-r2-audit-seals dd swiftc kotlinc java-bin))
+           ;; 4. Fail-closed negative direct-native eligibility tests (32 cases must ALL fall back cleanly!)
+           (_ (check-w3-neg-eligibility ap-src)))
+      0))
+
+  ;; Verify all 32 fail-closed negative direct-native eligibility cases fall back cleanly.
+  (def- check-w3-neg-eligibility ((ap-src str)) -> i64
+    (let* ((_ (need (null (dn/aot-compile-swift-direct-eject ap-src (nc/make-swiftemitopts "AlienPic" t nil 2 63)))
+                    "wave3 neg: AlienPic interactive must fail closed"))
+           (s500 (mk-rep-cat 20 "\"0123456789012345678901234\"" ""))
+           (cat64 (mk-rep-cat 64 "(State-s s)" ""))
+           (s3800 (rep-str 237 "0123456789abcdef" (list "01234567")))
+           (s65520 (rep-str 2047 "0123456789abcdef0123456789abcdef" (list "0123456789abcdef")))
+           (streq250 (mk-streq-or 250 nil))
+           (rcat16 (mk-right-cat 16 "(State-k s)"))
+           (bool65 (mk-flat-and 65 nil))
+           (bool1000 (mk-flat-and 1000 nil))
+           (alt18 (mk-alt-bool 18 2 t))
+           (alt28 (mk-alt-bool 28 64 t))
+           (wide-bool (cat "(or " (rep-str 5 (cat " " (mk-flat-and 64 nil)) nil) ")"))
+           (many65 (mk-many-vtexts 64 nil))
+           (rr-x "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n")
+           (rr-r "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"r\"))\n")
+           (neg-cases
+             (list
+               ;; 0: listId == 0
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-lazy-list 1 (default-style) 0 (State-n s) 640 2 2 0 0 0)" rr-x)
+               ;; 1: non-root explicit fixed height 3000 pt (48000 Q4) with 10-pt (160 Q4) rows -> 301 > 256 -> ERR_VIEWPORT_ROWS
+               (aln-noop-app "(n i64)" "(make-State 1000)" "(v-box 1 (default-style) (vec (v-lazy-list 2 (make-style -1 48000 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 160 2 2 0 0 0)))" rr-x)
+               ;; 2: overscan 40 + 40 = 80 > 64
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-lazy-list 1 (default-style) 1 (State-n s) 640 40 40 0 0 0)" rr-x)
+               ;; 3: negative total
+               (aln-noop-app "(n i64)" "(make-State -1)" "(v-lazy-list 1 (default-style) 1 (State-n s) 640 2 2 0 0 0)" rr-x)
+               ;; 4: nonzero initialIdx
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-lazy-list 1 (default-style) 1 (State-n s) 640 2 2 1 0 0)" rr-x)
+               ;; 5: potential i59 overflow
+               (aln-noop-app "(n i64)" "(make-State 288230376151711743)" "(v-text 1 (default-style) (int->str (+ (State-n s) 1)))" "")
+               ;; 6: duplicate sibling keys
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-box 1 (default-style) (vec (v-text 9 (default-style) \"a\") (v-text 9 (default-style) \"b\")))" "")
+               ;; 7: recursive helper
+               "(struct State (n i64))\n(def- rec ((x i64)) -> i64 (if (= x 0) 0 (rec (- x 1))))\n(def init () -> State (make-State (rec 3)))\n(def update ((s State) (e Event)) (cons s nil))\n(def view ((s State)) (v-text 1 (default-style) (int->str (State-n s))))\n"
+               ;; 8: canonical non-default alignItems=1 (CENTER at slot 14)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 1 0 255 0) (vec (v-text 2 (default-style) \"a\")))" "")
+               ;; 9: runtime-trapping style (slot 14 alignItems=-1, slot 15 justify=160)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-vstack 1 (make-style -1 -1 0 536870911 0 536870911 16 32 48 64 0 0 0 1 -1 160 255 0) (vec (v-text 2 (default-style) \"a\")))" "")
+               ;; 10: empty (or) evaluates to NilVal in runtime -> must fail closed
+               (aln-noop-app "(b bool)" "(make-State (or))" "(v-text 1 (default-style) (if (= (or) nil) \"ok\" \"bad\"))" "")
+               ;; 11: unbounded auto-width VStack(al=3) inside HStack (prevents sibling starvation)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-hstack 1 (default-style) (vec (v-vstack 2 (default-style) (vec (v-text 3 (default-style) \"a\") (v-text 4 (default-style) \"bbbb\"))) (v-text 5 (default-style) \"R\")))" "")
+               ;; 12: auto-sized ZStack(al=3) with children inside VStack (cross-stretch requires 2-pass layout)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-vstack 1 (default-style) (vec (v-zstack 2 (default-style) (vec (v-text 3 (default-style) \"a\")))))" "")
+               ;; 13: canonical per-turn work/arena budget exhaustion via repeated str-cat
+               (aln-noop-app "(s str)" (cat "(make-State " s500 ")") (cat "(v-box 1 (default-style) (vec (v-text 2 (default-style) " cat64 ") (v-text 3 (default-style) " cat64 ") (v-text 4 (default-style) " cat64 ") (v-text 5 (default-style) " cat64 ")))") "")
+               ;; 14 (Opus M1 / Sol H1b): fixed-height root v-lazy-list (C ignores root explicit w/h -> ERR_VIEWPORT_ROWS)
+               (aln-noop-app "(n i64)" "(make-State 1000)" "(v-lazy-list 1 (make-style -1 4080 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 1 (State-n s) 16 0 0 0 0 0)" rr-x)
+               ;; 15 (Opus M2 / Sol M3): non-root auto-height v-lazy-list inside v-vstack (C commits height 0 and 0 rows)
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-vstack 1 (default-style) (vec (v-lazy-list 2 (default-style) 1 (State-n s) 640 0 0 0 0 0)))" rr-x)
+               ;; 16 (Opus M3): multi-child v-hstack with auto-width children (C flex-shrink=1 diverges from Compose Row)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-hstack 1 (default-style) (vec (v-text 2 (default-style) \"long title\") (v-text 3 (default-style) \"R\")))" "")
+               ;; 17 (Opus M3): multi-child v-vstack with auto-height children (C flex-shrink=1 diverges from Compose Column)
+               (aln-noop-app "(n i64)" "(make-State 0)" "(v-vstack 1 (default-style) (vec (v-text 2 (default-style) \"top\") (v-text 3 (default-style) \"bot\")))" "")
+               ;; 18 (Sol H2a/L1): legal flat 250-term (or (= s "") ...) hitting AM_ERR_FUEL in C/AMBC
+               (aln-noop-app "(s str)" (cat "(make-State \"" s65520 "\")") (cat "(v-text 1 (default-style) (if " streq250 " \"bad\" \"ok\"))") "")
+               ;; 19 (Sol H2b/L1): legal 5-row 16-leaf right-nested str-cat hitting AM_ERR_OOM in C/AMBC frame arena before flattening
+               (aln-noop-app "(k str)" (cat "(make-State \"" s3800 "\")") "(v-lazy-list 1 (default-style) 1 5 640 0 0 0 0 0)"
+                             (cat "(def render-row ((s State) (l i64) (i i64)) (v-box i (default-style) (vec (v-text 1 (default-style) " rcat16 ") (v-text 2 (default-style) " rcat16 "))))\n"))
+               ;; 20 (Sol H2): 65-term flat (and ...) exceeds boolean chain cap (prevents kotlinc StackOverflowError)
+               (aln-noop-app "(flag bool)" "(make-State t)" (cat "(v-text 1 (default-style) (if " bool65 " \"ok\" \"bad\"))") "")
+               ;; 21 (Sol H2): 1000-term flat (and ...) falls back cleanly to canonical emitter
+               (aln-noop-app "(flag bool)" "(make-State t)" (cat "(v-text 1 (default-style) (if " bool1000 " \"ok\" \"bad\"))") "")
+               ;; 22 (Sol M3): lazy-list row-root explicit h=1280 (80dp) inside 20dp row (C overrides row root to 20dp + flex-shrink)
+               (aln-noop-app "(n i64)" "(make-State 3)" "(v-lazy-list 1 (default-style) 1 (State-n s) 320 0 0 0 0 0)"
+                             "(def render-row ((s State) (l i64) (i i64)) (v-vstack i (make-style -1 1280 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec (v-text 10 (make-style -1 640 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) \"a\") (v-text 11 (make-style -1 640 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) \"b\"))))\n")
+               ;; 23 (Sol M4): padded v-lazy-list (C places rows at (0,0) with full outer list width)
+               (aln-noop-app "(n i64)" "(make-State 3)" "(v-lazy-list 1 (make-style -1 -1 0 536870911 0 536870911 320 0 0 480 0 0 1 -1 3 0 255 0) 1 (State-n s) 640 0 0 0 0 0)" rr-x)
+               ;; 24 (Sol M5): non-constant str-byte-len fails closed (avoids O(N) Kotlin UTF-8 ByteArray allocation)
+               (aln-noop-app "(b bool)" "(make-State t)" "(v-text 1 (default-style) (int->str (str-byte-len (if (State-b s) \"ab\" \"cde\"))))" "")
+               ;; 25 (Sol R5): 18-deep alternating or/and exceeds strict expression nesting depth <= 16
+               (aln-noop-app "(flag bool)" "(make-State t)" (cat "(v-text 1 (default-style) (if " alt18 " \"ok\" \"bad\"))") "")
+               ;; 26 (Sol R5 H1): 28-deep alternating or/and with 64 leaves/level (1792 ops) falls back cleanly (no kotlinc StackOverflowError)
+               (aln-noop-app "(flag bool)" "(make-State t)" (cat "(v-text 1 (default-style) (if " alt28 " \"ok\" \"bad\"))") "")
+               ;; 27 (Sol R5): wide shallow (or (and 64) x 5) = 320 leaves exceeds single-expr 256-node cap
+               (aln-noop-app "(flag bool)" "(make-State t)" (cat "(v-text 1 (default-style) (if " wide-bool " \"ok\" \"bad\"))") "")
+               ;; 28 (Sol R5): stretched auto-height lazy list inside fixed h=4336 box exceeds 255*17 Q4 limit statically
+               (aln-noop-app "(n i64)" "(make-State 1000)" "(v-box 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-box 2 (make-style 3200 4336 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (vec (v-lazy-list 3 (default-style) 1 (State-n s) 17 0 0 0 0 0)))))"
+                             "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"row\"))\n")
+               ;; 29 (Opus R6 M1): sole auto-width v-lazy-list inside v-hstack has C width 0 (must fail closed)
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-hstack 1 (default-style) (vec (v-lazy-list 2 (default-style) 3 (State-n s) 640 1 1 0 0 0)))" rr-r)
+               ;; 30 (Opus R6 M1): auto-width v-lazy-list inside al=0 v-zstack has C width 0 (must fail closed)
+               (aln-noop-app "(n i64)" "(make-State 5)" "(v-zstack 1 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 0 0 255 0) (vec (v-lazy-list 2 (make-style -1 1600 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) 3 (State-n s) 160 1 1 0 0 0)))" rr-r)
+               ;; 31 (Sol R6 H1): 65-VNode screen exceeds <= 64 VNode cap (prevents JVM 64 KB MethodTooLargeException in DirectView)
+               (aln-noop-app "(n i64)" "(make-State 0)" (cat "(v-box 1 (default-style) (vec" many65 "))") "")))
+           (_ (check-w3-neg-cases neg-cases 0)))
+      0))
+
+  ;; Verify whole-program MirFeatures dead-runtime & dead-UI tree-shaking across PulseFeed, AlienPic compact, and full AlienPic.
+  (def check-dead-runtime-shaking ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/shake_reg"))
+           (_ (run-ok (list "mkdir" "-p" d) "mkdir shake_reg"))
+           (pf-src (read-file "examples/touch/pulse_feed.aln"))
+           (ap-src (read-file "examples/touch/alienpic.aln"))
+           (apf-src (read-file "examples/alienpic/alienpic.aln"))
+           (pf-kt (kt-emit-ui pf-src "PulseFeed" "com.shake.pf"))
+           (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
+           (pf-rt (find-kt-content pf-kt "PulseFeedRuntime.kt"))
+           (pf-sw (sw-emit-ui pf-src "PulseFeed" 2))
+           (ap-ui (kt-emit-ui-src ap-src "AlienPic" "com.shake.ap"))
+           (ap-sw (sw-emit-ui ap-src "AlienPic" 2))
+           (apf-ui (kt-emit-ui-src apf-src "AlienPicFull" "com.shake.apf"))
+           (apf-sw (sw-emit-ui apf-src "AlienPicFull" 2)))
+      ;; 1. PulseFeed: absent unused widgets/gestures/modals; Kotlin Runtime retains HeadlessSession/AtobSerializer for JVM oracles
+      (check-subs! pf-ui
+        (:no-pfx "shake pf kt "
+          "OutlinedTextField(" "ModalBottomSheet(" "AlertDialog(" "PullToRefreshBox("
+          "PulseFeedRenderSwitch(" "PulseFeedNavStackHost(" "PulseFeedSlidePaneHost(" "PulseFeedImageLoader"
+          "PulseFeedFlowBox(" "PulseFeedFlexBox(" "PulseFeedOverlayBox(" "PulseFeedAttachGestures(" ".graphicsLayer(")
+        (:has "LazyColumn(" "keep pf kt LazyColumn")
+        (:no-pfx "wave2: pf kt omits " "snapshotFlow" "WindowInsets.ime" "AlienTurnRunner")
+        (:has "WindowInsets.systemBars" "wave2: noop-update pf kt preserves safe-area WindowInsets.systemBars"))
+      (check-subs! pf-rt
+        (:has "object AtobSerializer" "keep pf kt AtobSerializer for JVM oracle")
+        (:has "class HeadlessSession" "keep pf kt HeadlessSession for JVM oracle"))
+      (check-subs! pf-sw
+        (:no-pfx "shake pf sw "
+          "PulseFeedTextFieldView" "PulseFeedImageLoader" "PulseFeedFlowLayout" "PulseFeedFlexLayout"
+          "PulseFeedOverlayLayout" "PulseFeedGestureModifier" "PulseFeedSlidePaneHost" "runAtscScript(")
+        (:no-pfx "wave2: noop-update pf sw omits " "HeadlessSession" "HostWindowAnchor")
+        (:has "LazyVStack(" "keep pf sw LazyVStack"))
+      ;; 2. Compact AlienPic (examples/touch/alienpic.aln) & Full AlienPic (examples/alienpic/alienpic.aln)
+      (check-subs! ap-ui
+        (:no-pfx "shake ap kt "
+          "OutlinedTextField(" "ModalBottomSheet(" "PullToRefreshBox("
+          "AlienPicRenderSwitch(" "AlienPicFlowBox(" "AlienPicRenderScrollView(")
+        (:has-pfx "keep ap kt " "AlienPicImageLoader" "AlienPicOverlayBox(" "AlienPicFlexBox(" "AlienPicAttachGestures("))
+      (check-subs! ap-sw
+        (:no-pfx "shake ap sw " "AlienPicTextFieldView" "AlienPicFlowLayout" "runAtscScript(")
+        (:has "AlienPicImageLoader" "keep ap sw ImageLoader"))
+      (check-subs! apf-ui
+        (:no-pfx "shake apf kt " "AlienPicFullRenderSwitch(" "AlertDialog(" "AlienPicFullRenderDoubleTapButton(" "snapshotFlow")
+        (:has-pfx "keep apf kt " "OutlinedTextField(" "ModalBottomSheet(" "PullToRefreshBox("))
+      (need (not (str-contains? apf-sw "runAtscScript(")) "shake apf sw runAtscScript")
+      ;; 3. Compile shaken PulseFeed, compact AlienPic, and full AlienPic Swift outputs under swiftc -Osize
+      (write-files! d ("pf.swift" pf-sw) ("ap.swift" ap-sw) ("apf.swift" apf-sw))
+      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/pf.swift") "-o" (cat d "/pf.o")) "swiftc shaken PulseFeed")
+      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/ap.swift") "-o" (cat d "/ap.o")) "swiftc shaken AlienPic compact")
+      (run-ok (list swiftc "-Osize" "-parse-as-library" "-emit-object" (cat d "/apf.swift") "-o" (cat d "/apf.o")) "swiftc shaken AlienPic full")
+      (check-shaking-soundness-probes d swiftc kotlinc java-bin)
+      (check-wave3-direct-native d swiftc kotlinc java-bin)
+      (print "[PASS] dead-runtime shaking: PulseFeed/AlienPic(compact+full) + shadowing/ScrollView-only/M2 custom-hook + Wave-3 direct-native probes OK")
+      0))
+
+  ;; Compile and execute the generated Dash DirectView Kotlin harness against BasicText/TextStyle stubs on the host JVM.
+  (def- run-direct-dash-jvm-harness ((dd str) (dash-kt (list kt/KotlinFile)) (dash-ui str)
+                                     (kotlinc str) (java-bin str) (label str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((sd (cat dd "/src")))
+      (run-ok (list "mkdir" "-p" sd) (cat "mkdir " label))
+      (write-files! sd
+        ("ComposeStubs.kt"
+          "package androidx.compose.foundation.layout"
+          "fun Column(modifier: Any = Unit, content: () -> Unit) { content() }"
+          "fun Row(modifier: Any = Unit, content: () -> Unit) { content() }"
+          "fun Spacer(modifier: Any = Unit) {}")
+        ("ColorStubs.kt"
+          "package androidx.compose.ui.graphics"
+          "class Color(val r: Int, val g: Int, val b: Int, val a: Int)")
+        ("BasicTextStubs.kt"
+          "package androidx.compose.foundation.text"
+          "object BasicTextSink { val out = mutableListOf<String>() }"
+          "fun BasicText(text: String, modifier: Any = Unit, style: Any = Unit, maxLines: Int = Int.MAX_VALUE) { BasicTextSink.out.add(text) }")
+        ("TextStyleStubs.kt"
+          "package androidx.compose.ui.text"
+          "class TextStyle(val color: Any = Unit, val fontSize: Float = 14f, val fontWeight: Any? = null, val textAlign: Any? = null)"))
+      (run-kt-direct-stub-harness dd "src" "Dash" "com.w3.dash" dash-kt dash-ui
+        "private data class DashDirectState"
+        (lines!
+          "class LazyScope { fun items(count: Int, key: (Int) -> Any, itemContent: (Int) -> Unit) { for (i in 0 until count) { key(i); itemContent(i) } } }"
+          "fun LazyColumn(modifier: Modifier = Modifier, content: LazyScope.() -> Unit) { LazyScope().content() }")
+        (lines!
+          "fun main() {"
+          "  check(DashKernel.DEFAULT_UPDATE === DashKernel.DEFAULT_UPDATE)"
+          "  check(DashKernel.directStr(0) == DashKernel.STR_POOL[0].toUtf8String())"
+          "  androidx.compose.foundation.text.BasicTextSink.out.clear()"
+          "  DashDirectView()"
+          "  val rendered = androidx.compose.foundation.text.BasicTextSink.out"
+          "  check(rendered == listOf(\"Dash\", \"Item 1\", \"Dash\", \"Item 2\", \"Dash\", \"Item 3\")) { \"got=$rendered\" }"
+          "}")
+        kotlinc java-bin label)))
+
+  ;; Verify compact Compose DirectView + unified fallback BasicText lowering and run live JVM BasicText harness when kotlinc+java exist.
+  (def check-direct-native-compact-kt ((work-dir str) (kotlinc (? str)) (java-bin (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((pf-src (read-file "examples/touch/pulse_feed.aln"))
+           (pf-kt (kt-emit-ui pf-src "PulseFeed" "com.w3.pf"))
+           (pf-ui (find-kt-content pf-kt "PulseFeedUi.kt"))
+           (pf-proj (np/proj-ok-files (np/emit-kotlin-project "PulseFeed" "com.w3.pf" (kt-to-pfiles pf-kt nil) t nil t)))
+           (pf-act (find-proj-suffix pf-proj "/MainActivity.kt"))
+           (_ (check-subs! pf-ui
+                (:both "compact direct-native Compose: PulseFeed unified BasicText + const count + direct Constraints + row-root elision"
+                  ("// alien-touch-direct-native: kotlin-ui"
+                   "import androidx.compose.foundation.text.BasicText\n"
+                   "import androidx.compose.ui.text.TextStyle\n"
+                   "BasicText(text = PulseFeedFindStrProp(vn, 100), modifier = mod,"
+                   "CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr)"
+                   "androidx.compose.ui.unit.Constraints(_c.minWidth, _c.maxWidth, _c.minHeight.coerceAtMost(_cap), _cap)"
+                   "layout(_p?.width ?: 0, _h) { _p?.place(0, 0) }"
+                   "items(count = 10000, key = { _i -> _i })"
+                   "androidx.compose.foundation.text.BasicText(text = (PulseFeedKernel.directStr(0) + (_v0).toString()), style = androidx.compose.ui.text.TextStyle(color = androidx.compose.ui.graphics.Color(0, 0, 0, 255), fontSize = 14.sp))")
+                  ("import androidx.compose.material3.Text\n" "_c.copy(" "_st_f0" "modifier = Modifier.fillMaxSize(), style ="))))
+           (_ (check-subs! pf-act
+                (:has-all "compact direct-native Compose: PulseFeed MainActivity DirectView + SDK 35 insets"
+                  "PulseFeedDirectView()" "WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()")))
+           (pxd-src (aln-noop-app "(flag bool)" "(make-State t)"
+                      "(v-lazy-list 1 (default-style) 1 (if (State-flag s) 3 1000) 17 0 0 0 0 0)"
+                      "(def render-row ((s State) (l i64) (i i64)) (v-text i (default-style) \"x\"))\n"))
+           (_ (check-subs! (kt-emit-ui-src pxd-src "PixDyn" "com.w3.pxd")
+                (:has-all "compact direct-native Compose: dynamic lazy-list count retains _st_f0 and runtime guard"
+                  "val _st_f0: Boolean = true"
+                  "val _v0 = ((if (_st_f0) 3L else 1000L))"
+                  "items(count = _v0.toInt(), key = { _i -> _i })")))
+           (rt-src (aln-noop-app "(n i64)" "(make-State 0)"
+                     "(v-node 4 1 (vec (make-prop 100 \"x\") (make-prop 4 700) (make-prop 14 2) (make-prop 15 1) (make-prop 1 16711935)) nil nil (default-style) nil)" ""))
+           (_ (need (str-contains? (kt-emit-ui-src rt-src "RootTxt" "com.w3.rt")
+                      "androidx.compose.foundation.text.BasicText(text = RootTxtKernel.directStr(0), modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color(0, 255, 0, 255)), style = androidx.compose.ui.text.TextStyle(color = androidx.compose.ui.graphics.Color(0, 0, 0, 255), fontSize = 14.sp, fontWeight = androidx.compose.ui.text.font.FontWeight(700), textAlign = androidx.compose.ui.text.style.TextAlign.Center), maxLines = 2)")
+                    "compact direct-native Compose: root v-text retains fillMaxSize + full BasicText/TextStyle props"))
+           (dash-src (lines!
+                       "(struct State (cnt i64) (show bool) (title str))"
+                       "(def- fmt-row ((p str) (i i64)) -> str (str-cat p (int->str (+ i 1))))"
+                       "(def init () -> State (let ((n (+ 1 2))) (make-State n t \"Dash\")))"
+                       "(def update ((s State) (ev Event)) (cons s nil))"
+                       "(def view ((s State)) (v-lazy-list 3 (default-style) 7 (State-cnt s) 960 2 2 0 0 5))"
+                       "(def render-row ((s State) (lid i64) (idx i64))"
+                       "  (if (State-show s)"
+                       "    (v-vstack 1 (default-style) (vec"
+                       "      (v-text 10 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (State-title s))"
+                       "      (v-text 11 (make-style -1 320 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 0) (fmt-row \"Item \" idx))))"
+                       "    (v-text idx (default-style) \"Off\")))"))
+           (dash-kt (kt-emit-ui dash-src "Dash" "com.w3.dash"))
+           (dash-ui (find-kt-content dash-kt "DashUi.kt"))
+           (_ (check-subs! dash-ui
+                (:has-all "compact direct-native Compose: lazy-row Column elides fillMaxSize while children keep fillMaxWidth"
+                  "items(count = 3, key = { _i -> _i })"
+                  "androidx.compose.foundation.layout.Column(modifier = Modifier)"
+                  "modifier = Modifier.fillMaxWidth().height(20.dp), style = androidx.compose.ui.text.TextStyle(")))
+           (itxt-src (lines!
+                       "(struct State (n i64))" "(def init () -> State (make-State 0))"
+                       "(def update ((s State) (e Event)) (cons (make-State (+ (State-n s) 1)) nil))"
+                       "(def view ((s State)) (v-node 4 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))"))
+           (_ (check-subs! (kt-emit-ui-src itxt-src "TapTxt" "com.w3.itxt")
+                (:both "unified fallback Compose: interactive text-only app uses BasicText without material3.Text import"
+                  ("import androidx.compose.foundation.text.BasicText\n" "import androidx.compose.ui.text.TextStyle\n"
+                   "BasicText(text = TapTxtFindStrProp(vn, 100), modifier = mod,")
+                  ("import androidx.compose.material3.Text\n"))))
+           (_ (check-subs! (kt-emit-ui-src (read-file "examples/alienpic/alienpic.aln") "AlienPic" "com.w3.ap")
+                (:both "unified fallback Compose: AlienPic fails closed on DirectView and lowers v-text to BasicText"
+                  ("import androidx.compose.foundation.text.BasicText\n" "BasicText(text = AlienPicFindStrProp(vn, 100), modifier = mod,")
+                  ("AlienPicDirectView()"))))
+           (pf-sw (or (dn/aot-compile-swift-direct-eject pf-src (nc/make-swiftemitopts "PulseFeed" t nil 2 63)) ""))
+           (pxd-sw (or (dn/aot-compile-swift-direct-eject pxd-src (nc/make-swiftemitopts "PixDyn" t nil 2 63)) ""))
+           (dash-sw (or (dn/aot-compile-swift-direct-eject dash-src (nc/make-swiftemitopts "Dash" t nil 2 63)) ""))
+           (tac-src (aln-noop-app "(n i64)" "(make-State 0)" "(v-lazy-list 1 (default-style) 1 5 640 0 0 0 0 0)"
+                      "(def render-row ((s State) (l i64) (i i64)) (v-node 4 i (vec (make-prop 100 \"c\") (make-prop 15 1)) nil nil (default-style) nil))\n"))
+           (tar-src (aln-noop-app "(n i64)" "(make-State 0)" "(v-lazy-list 1 (default-style) 1 5 640 0 0 0 0 0)"
+                      "(def render-row ((s State) (l i64) (i i64)) (v-node 4 i (vec (make-prop 100 \"r\") (make-prop 15 2)) nil nil (default-style) nil))\n"))
+           (tac-sw (or (dn/aot-compile-swift-direct-eject tac-src (nc/make-swiftemitopts "RowCtr" t nil 2 63)) ""))
+           (tar-sw (or (dn/aot-compile-swift-direct-eject tar-src (nc/make-swiftemitopts "RowTrl" t nil 2 63)) ""))
+           (_ (check-subs! pf-sw
+                (:both "compact direct-native Swift: PulseFeed elides dead DirectState/Group/inner-frame"
+                  ("public struct PulseFeedDirectView: View" "public init() {}" "ForEach(0..<10000, id: \\.self)")
+                  ("PulseFeedDirectState" "Group {" "opacity: 255.0 / 255.0)).frame(maxWidth: .infinity, maxHeight: .infinity"))))
+           (_ (check-subs! tac-sw (:has-all "compact direct-native Swift: center row-root text alignment" ".multilineTextAlignment(.center)" ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)")))
+           (_ (check-subs! tar-sw (:has-all "compact direct-native Swift: trailing row-root text alignment" ".multilineTextAlignment(.trailing)" ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)")))
+           (_ (check-subs! pxd-sw (:has-all "compact direct-native Swift: PixDyn preserves state and dynamic count" "public struct PixDynDirectState" "ForEach(0..<Swift.Int(_v0), id: \\.self)")))
+           (_ (check-subs! dash-sw (:has-all "compact direct-native Swift: Dash preserves state and Group" "public struct DashDirectState" "ForEach(0..<3, id: \\.self)" "Group {\n"))))
+      (if (and (not (null kotlinc)) (not (null java-bin)))
+        (progn
+          (run-direct-dash-jvm-harness (cat work-dir "/w3_compact_kt") dash-kt dash-ui kotlinc java-bin "compact DirectView harness")
+          (print "[PASS] compact DirectView + unified BasicText Kotlin codegen + live JVM execution")
+          0)
+        (progn
+          (print "[PASS] compact DirectView + unified BasicText Kotlin codegen assertions")
+          (print "[SKIP] compact DirectView live JVM check: kotlinc/java not found")
+          0)))))

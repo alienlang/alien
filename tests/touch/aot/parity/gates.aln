@@ -1,0 +1,332 @@
+;;; tests/touch/aot/parity/gates.aln -- Host-only gates of the native codegen parity suite: compiled-C
+;;; constants, option admission, repeatable output, and the eject tool against swapped, linked or shared output
+;;; paths.
+
+(module parity.gates
+  (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
+  (import touch.codec :as codec)
+  (import result :as res)
+  (import touch.aot_kotlin :as kt)
+  (import touch.native_project :as np)
+  (import touch.fe :as fe)
+  (import sh :as sh)
+  (import str :as s)
+  (import parity.assertions)
+  (import parity.probes)
+  (export check-constants check-admission-gates check-determinism check-eject-security)
+
+  ;; Verify every compiled-C header constant matches lib/touch/aot_native_common.aln.
+  (def check-constants ((oracle-bin str)) -> i64 (!io !exec)
+    (let* ((out (run-ok (list oracle-bin "--print-constants") "oracle --print-constants"))
+           (kv (parse-kv-lines (s/split-lines (s/trim out)) (map))))
+      (check-consts! kv
+        nc/AM-EFFECT-BUF-BYTES nc/AM-TREE-SNAPSHOT-BYTES nc/AM-PATCH-BUF-BYTES nc/AM-STR-MAX-BYTES
+        nc/AM-MAX-FUEL-INSTR nc/AM-MAX-WORK-UNITS nc/AM-AMST-MAX-DEPTH nc/AM-AMST-MAX-NODES
+        nc/AM-AMST-MAX-BYTES nc/AM-PENDING-ASYNC-MAX nc/AM-EVENT-TYPE-ID nc/AM-EVENT-FIELD-COUNT
+        nc/AM-EFFECT-TYPE-ID nc/AM-USER-TYPE-ID-MAX nc/AM-AMST-TYPE-ID nc/AM-BC-MAX-CONSTS
+        nc/AM-BC-MAX-STRS nc/AM-BC-MAX-STR-POOL nc/AM-BC-MAX-FNS nc/AM-BC-MAX-CODE-WORDS
+        nc/AM-BC-MAX-LOCALS nc/AM-BC-MAX-ARITY nc/AM-ROLLOVER-LIMIT nc/AM-MAX-PATCH-OPS)
+      (print "[PASS] compiled-C header constant drift check: 24/24 exact match")
+      0))
+
+  ;; Parse KEY=INT lines into a map.
+  (def- parse-kv-lines ((lines (list str)) (m (map str i64))) -> (map str i64)
+    (if (null lines)
+      m
+      (let* ((ln (s/trim (car lines)))
+             (eq (s/index-of ln "=")))
+        (if (< eq 1)
+          (parse-kv-lines (cdr lines) m)
+          (let* ((k (sub ln 0 eq))
+                 (v (s/parse-int-strict (sub ln (+ eq 1) (len ln)))))
+            (parse-kv-lines (cdr lines) (if (numberp v) (put m k v) m)))))))
+
+  ;; Build deeply nested direct MIR expression to test bounded depth rejection.
+  (def- make-deep-expr ((n i64)) -> fe/MirExpr
+    (if (<= n 0) (fe/MEInt 1) (fe/MENot (make-deep-expr (- n 1)))))
+
+  ;; Return true when a validation result is ValOk / ValErr.
+  (def- val-ok? ((r any)) -> bool
+    (match r ((nc/ValOk) t) (_ nil)))
+
+  (def- val-err? ((r any)) -> bool
+    (match r ((nc/ValErr _ _) t) (_ nil)))
+
+  ;; Verify a table of (vec input want-ok msg) validation cases against predicate f.
+  (def- check-val-table ((f (fn (str) any)) (rows (list (vec any)))) -> bool
+    (if (null rows)
+      t
+      (let ((r (car rows)))
+        (let ((res (f (at r 0))))
+          (need (if (at r 1) (val-ok? res) (val-err? res)) (at r 2)))
+        (check-val-table f (cdr rows)))))
+
+  ;; Verify a table of (vec banner want-major msg) Java major version parser cases.
+  (def- check-java-ver-table ((rows (list (vec any)))) -> bool
+    (if (null rows)
+      t
+      (let ((r (car rows)))
+        (need (= (nc/parse-java-major-version (at r 0)) (at r 1)) (at r 2))
+        (check-java-ver-table (cdr rows)))))
+
+  ;; Verify fail-closed validation on invalid app names, package names, and direct MIR.
+  (def check-admission-gates () -> i64 !io
+    (check-val-table nc/validate-app-name
+      (list (vec "" nil "empty app-name accepted")
+            (vec "1App" nil "digit-start app-name accepted")
+            (vec "class" nil "keyword app-name accepted")
+            (vec "AlienVal" nil "runtime collision app-name accepted")
+            (vec "ValidApp1" t "valid app-name rejected")))
+    (check-val-table nc/validate-package-name
+      (list (vec "single" nil "1-segment package accepted")
+            (vec "java.touch.app" nil "java.* package accepted")
+            (vec "kotlin.touch.app" nil "kotlin.* package accepted")
+            (vec "com.class.app" nil "keyword package accepted")
+            (vec "com.example.myapp" t "valid package rejected")))
+    (need (equal (nc/to-pascal-ident "1Item") "N1Item") "digit-leading pascal ident broken")
+    (need (equal (nc/to-pascal-ident "---") "V") "separator-only pascal ident must be uppercase V")
+    (need (equal (nc/to-camel-ident "---") "v") "separator-only camel ident must be lowercase v")
+    (need (equal (nc/to-pascal-ident "$") "X36") "symbol-leading pascal ident must be uppercase X36")
+    (need (equal (nc/to-camel-ident "$") "x36") "symbol-leading camel ident must be lowercase x36")
+    (need (not (np/validate-rel-path "../escape.kt")) "parent traversal path accepted")
+    (need (not (np/validate-rel-path "/abs/path.kt")) "absolute path accepted")
+    (need (np/validate-rel-path "Sources/App/Main.swift") "valid rel path rejected")
+    ;; Direct-MIR negative admission checks: negative policy mask, over-depth MIR, and (MEVar "_")
+    (need (val-err? (nc/validate-mir-mod (mk-simple-mir (fe/MEInt 0)) 2 -1)) "negative policy mask accepted")
+    (need (val-err? (nc/validate-mir-mod (mk-simple-mir (make-deep-expr 1100)) 2 63)) "over-depth direct MIR accepted")
+    (need (val-err? (nc/validate-mir-mod (mk-simple-mir (fe/MELet (list (fe/make-mirbind "_" (fe/MEInt 1))) (fe/MEVar "_"))) 2 63)) "wildcard MEVar accepted")
+    ;; JDK major version parser checks (quoted JAVA_TOOL_OPTIONS, GA, EA, build suffixes, >18-digit overflow)
+    (check-java-ver-table
+      (list (vec "Picked up JAVA_TOOL_OPTIONS: -Dfoo=\"bar\"\nopenjdk version \"21.0.5\" 2024-10-15" 21
+                 "parse-java-major-version failed with quoted JAVA_TOOL_OPTIONS")
+            (vec "Picked up JAVA_TOOL_OPTIONS: -Daudit.banner=\"openjdk version \"\nopenjdk version \"21.0.5\" 2024-10-15" 21
+                 "parse-java-major-version failed with version-marker in JAVA_TOOL_OPTIONS")
+            (vec "Picked up _JAVA_OPTIONS: -Dx=\"version \\\"8\\\"\"\njava version \"21.0.5\" 2024-10-15" 21
+                 "parse-java-major-version failed with version-8 in _JAVA_OPTIONS")
+            (vec "NOTE: Picked up JDK_JAVA_OPTIONS: -Daudit.banner='openjdk version \"8\"'\nopenjdk version \"21.0.5\" 2024-10-15" 21
+                 "parse-java-major-version failed with NOTE JDK_JAVA_OPTIONS banner")
+            (vec "NOTE: Picked up JDK_JAVA_OPTIONS: -Dbanner='version \"25\"'\nopenjdk version \"17.0.9\" 2023-10-17" 17
+                 "parse-java-major-version misread JDK_JAVA_OPTIONS over JDK 17 banner")
+            (vec "openjdk version \"21-ea\" 2024-03-19" 21 "parse-java-major-version failed on 21-ea")
+            (vec "openjdk version \"21+35\" 2024-03-19" 21 "parse-java-major-version failed on 21+35")
+            (vec "no version header here \"99\"" -1 "parse-java-major-version accepted non-version quoted string")
+            ;; Regression: >18-digit version numbers must not trap with 61-bit i64 overflow.
+            (vec "openjdk version \"999999999999999999999999999999\"" -1
+                 "parse-java-major-version overflowing digits must return -1")
+            (vec "bad version \"999999999999999999999999999999\"\nopenjdk version \"21.0.5\"" 21
+                 "parse-java-major-version must fall through after overflowing line")))
+    ;; Regression: truncated/OOB ATOB v2 binary readers must return -1 instead of trapping OOB.
+    (need (= (nc/atob-rd-u16 "x" 0) -1) "atob-rd-u16 short buffer must return -1")
+    (need (= (nc/atob-rd-u16 "ab" -1) -1) "atob-rd-u16 negative offset must return -1")
+    (need (= (nc/atob-rd-u32 "xxx" 0) -1) "atob-rd-u32 short buffer must return -1")
+    (need (= (nc/atob-skip-turn "short" 0) -1) "atob-skip-turn truncated buffer must return -1")
+    (need (= (nc/atob-turn-main-pos "short" 0) -1) "atob-turn-main-pos truncated buffer must return -1")
+    (need (= (nc/atob-find-kind "short" 0 1 1) -1) "atob-find-kind truncated buffer must return -1")
+    ;; Regression: encode-amsd-desc root state-type depth matches touch.codec/amsd-valid? (max depth 64).
+    (let* ((mk-nested (lambda (self d) (if (fx<= d 0) (fe/MTI59) (fe/MTList (self self (fx- d 1))))))
+           (r63 (nc/encode-amsd-desc nil (mk-nested mk-nested 63)))
+           (r64 (nc/encode-amsd-desc nil (mk-nested mk-nested 64))))
+      (need (match r63 ((res/Ok d) (codec/amsd-valid? d)) ((res/Err _) nil))
+            "encode-amsd-desc 63 nested lists (depth 64) must emit amsd-valid? bytes")
+      (need (match r64 ((res/Err _) t) ((res/Ok _) nil))
+            "encode-amsd-desc 64 nested lists (depth 65) must reject"))
+    ;; R12 Neon L1: direct-MIR duplicate/empty parameter names must be rejected and never trigger noop fast path.
+    (let* ((desc (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 2)))
+           (h8 (sub (sha256 desc) 0 8))
+           (f-init (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 1)))
+           (f-view (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTI59))) (fe/MTVNode)
+                     (fe/MEMkVNode 11 (fe/MEInt 0) (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil))))
+           (mk-u (lambda (p0 p1)
+                   (fe/make-mirmod 0 nil (fe/MTI59) desc h8
+                     (list f-init
+                           (fe/make-mirfn "update" 1 nil
+                             (list (fe/make-mirparam p0 (fe/MTI59)) (fe/make-mirparam p1 (fe/MTEvent)))
+                             (fe/MTPair (fe/MTI59) (fe/MTList (fe/MTEffect)))
+                             (fe/MEPrim "cons" (list (fe/MEVar p0) (fe/MENil))))
+                           f-view)
+                     0 1 2 65535 65535)))
+           (m-dup (mk-u "x" "x"))
+           (m-emp (mk-u "" "ev")))
+      (need (val-err? (nc/validate-mir-mod m-dup 2 0))
+            "direct-MIR duplicate parameter name must be rejected")
+      (need (not (nf/mf-can-noop-fast? (nf/analyze-mir-features m-dup)))
+            "duplicate parameter name in update must never enable noop fast path")
+      (need (val-err? (nc/validate-mir-mod m-emp 2 0))
+            "direct-MIR empty parameter name must be rejected")
+      ;; R13 Neon M1: NamePool per-base suffix cursor preserves exact deterministic names in O(1) amortized time
+      (let* ((p0 (nc/reserved-name-pool (list "AB_2") t))
+             (r1 (nc/alloc-unique-name-m "AB" p0))
+             (r2 (nc/alloc-unique-name-m "AB" (cdr r1)))
+             (r3 (nc/alloc-unique-name-m "AB" (cdr r2))))
+        (need (and (equal (car r1) "AB") (equal (car r2) "AB_3") (equal (car r3) "AB_4"))
+              "NamePool cursor allocates deterministic collision-free suffix names")))
+    (print "[PASS] admission, direct-MIR negative, & path validation tests")
+    0)
+
+  ;; Verify repeated-emit determinism for both Swift and Kotlin backends.
+  (def check-determinism () -> i64 (!io !fs-ro)
+    (let* ((src (read-file "bench/touch/workloads/w1_flex500.aln"))
+           (sw1 (sw-emit-ui src "DetApp" 2))
+           (sw2 (sw-emit-ui src "DetApp" 2))
+           (kt1 (kt-emit-ui src "DetApp" "com.parity.det"))
+           (kt2 (kt-emit-ui src "DetApp" "com.parity.det")))
+      (need (equal sw1 sw2) "Swift emit is non-deterministic")
+      (need (= (len kt1) (len kt2)) "Kotlin emit file count non-deterministic")
+      (need (equal (kt/kotlinfile-content (car kt1)) (kt/kotlinfile-content (car kt2)))
+            "Kotlin emit content non-deterministic")
+      (print "[PASS] repeated-emit byte-exact determinism (Swift + Kotlin)")
+      0))
+
+  ;; Build an alien-run CLI argv for one touch emitter script against the w1_flex500 workload.
+  (def- eject-argv ((script str) (extra (list str))) -> (list str)
+    (append (list "build/alien-run" "--lib-dir" "lib" script "bench/touch/workloads/w1_flex500.aln") extra))
+
+  ;; Verify atomic eject, determinism, no-replace default, --force swap, and symlink/FIFO asset defense.
+  (def check-eject-security ((work-dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/eject_sec"))
+           (assets (cat d "/assets"))
+           (out-sw (cat d "/SwiftProj"))
+           (out-kt (cat d "/KotlinProj"))
+           (sw-scr "examples/touch/emit_swift.aln")
+           (kt-scr "examples/touch/emit_kotlin.aln")
+           (_ (run-ok (list "mkdir" "-p" assets) "mkdir eject_sec"))
+           (_ (write-file (cat assets "/sample.txt") "asset-ok\n"))
+           ;; 1. Swift eject initial publish
+           (_ (run-ok (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--assets-dir" assets))
+                      "emit_swift eject"))
+           (_ (need (sh/file-p (cat out-sw "/Package.swift")) "missing Swift Package.swift"))
+           (_ (need (sh/file-p (cat out-sw "/project.yml")) "missing Swift project.yml"))
+           (_ (need (equal (read-file (cat out-sw "/Sources/FlexDemo/Resources/assets/sample.txt")) "asset-ok\n")
+                    "asset copy failed"))
+           ;; 2. Default no-replace refusal
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject"))
+                             "default eject overwrote existing dir"))
+           ;; 3. --force atomic swap
+           (_ (run-ok (eject-argv sw-scr (list "--out" out-sw "--app-name" "FlexDemo" "--mode" "eject" "--force"))
+                      "emit_swift --force"))
+           ;; 3b. --force MUST refuse symlink target dir, and single-file .swift MUST refuse symlink target file
+           (_ (run-ok (list "ln" "-s" out-sw (cat d "/TargetSym")) "ln -s TargetSym"))
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/TargetSym") "--app-name" "FlexDemo" "--mode" "eject" "--force"))
+                             "--force eject did not reject symlink target"))
+           (_ (write-file (cat d "/victim.txt") "SAFE-ORIG"))
+           (_ (run-ok (list "ln" "-s" (cat d "/victim.txt") (cat d "/Out.swift")) "ln -s Out.swift"))
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/Out.swift") "--app-name" "FlexDemo" "--force"))
+                             "single-file emit_swift followed symlink target"))
+           (_ (need (equal (read-file (cat d "/victim.txt")) "SAFE-ORIG") "symlink victim was modified"))
+           ;; 4. Kotlin eject + symlink/FIFO rejection
+           (_ (run-ok (eject-argv kt-scr (list "--out" out-kt "--app-name" "FlexDemo" "--package" "com.example.flexdemo"
+                                               "--mode" "eject" "--assets-dir" assets))
+                      "emit_kotlin eject"))
+           (_ (need (sh/file-p (cat out-kt "/app/build.gradle.kts")) "missing Kotlin app/build.gradle.kts"))
+           (_ (run-ok (list "ln" "-s" "/etc/hosts" (cat assets "/evil_link")) "ln -s"))
+           (_ (need-cmd-fail (eject-argv kt-scr (list "--out" (cat d "/BadSym") "--app-name" "FlexDemo"
+                                                      "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" assets))
+                             "symlink in --assets-dir was not rejected"))
+           (_ (run-ok (list "rm" "-f" (cat assets "/evil_link")) "rm evil_link"))
+           (_ (run-ok (list "mkfifo" (cat assets "/evil_fifo")) "mkfifo"))
+           (_ (need-cmd-fail (eject-argv kt-scr (list "--out" (cat d "/BadFifo") "--app-name" "FlexDemo"
+                                                      "--package" "com.example.flexdemo" "--mode" "eject" "--assets-dir" assets))
+                             "FIFO in --assets-dir was not rejected"))
+           ;; 5. Active .eject.lock contention refusal (non-blocking flock held by sibling process)
+           (lk-c (lines!
+                   "#include <fcntl.h>"
+                   "#include <sys/file.h>"
+                   "#include <unistd.h>"
+                   "#include <stdio.h>"
+                   "int main(int c, char **v){ if(c<3) return 2; int fd=open(v[1],O_CREAT|O_RDWR,0600);"
+                   "if(fd<0||flock(fd,LOCK_EX|LOCK_NB)!=0) return 3;"
+                   "FILE *f=fopen(v[2],\"w\"); if(f){fputs(\"L\",f);fclose(f);} sleep(3); return 0; }"))
+           (_ (write-file (cat d "/hold_lock.c") lk-c))
+           (_ (run-ok (list "cc" "-std=c11" (cat d "/hold_lock.c") "-o" (cat d "/hold_lock")) "compile hold_lock"))
+           (lk-tgt (cat d "/LockTarget"))
+           (_ (need-cmd-fail
+                (list "sh" "-c"
+                      (cat "\"$1\" \"$4\" \"$3\" & pid=$!; "
+                           "i=0; while [ ! -f \"$3\" ] && [ $i -lt 50 ]; do sleep 0.05; i=$((i+1)); done; "
+                           "build/alien-run --lib-dir lib examples/touch/emit_swift.aln bench/touch/workloads/w1_flex500.aln "
+                           "--out \"$2\" --app-name FlexDemo --mode eject >/dev/null 2>&1; rc=$?; "
+                           "kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; exit $rc")
+                      "_" (cat d "/hold_lock") lk-tgt (cat d "/lock_ready") (cat d "/.LockTarget.eject.lock"))
+                "active .eject.lock contention was not rejected"))
+           (_ (need (not (sh/dir-p lk-tgt)) "lock-contended eject still published target"))
+           ;; 6. Sol M9: atomic openat(O_NOFOLLOW) rejects symlink --assets-dir leaf (both bare and trailing-slash!)
+           (_ (run-ok (list "rm" "-f" (cat assets "/evil_fifo")) "rm evil_fifo"))
+           (_ (run-ok (list "ln" "-s" assets (cat d "/AssetsSym")) "ln -s AssetsSym"))
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym") "--app-name" "FlexDemo"
+                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym")))
+                             "symlink --assets-dir root was not rejected"))
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym2") "--app-name" "FlexDemo"
+                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/")))
+                             "trailing-slash symlink --assets-dir root was not rejected"))
+           (_ (need-cmd-fail (eject-argv sw-scr (list "--out" (cat d "/BadAssetsSym3") "--app-name" "FlexDemo"
+                                                      "--mode" "eject" "--assets-dir" (cat d "/AssetsSym/.")))
+                             "symlink/. --assets-dir root was not rejected"))
+           ;; R22: bare copy-assets . succeeds atomically via open-dir-leaf-nofollow while symlink/. stays rejected
+           (_ (run-ok (list "build/alien" "--lib-dir" "lib" "-O2" "--file"
+                            "examples/touch/native_eject_fs.aln" "--bin" (cat d "/eject_fs_test"))
+                      "compile native_eject_fs.aln"))
+           (_ (run-ok (list "sh" "-c" "cd \"$1\" && \"$2\" copy-assets . \"$3\""
+                            "_" assets (cat d "/eject_fs_test") (cat d "/DotCopy"))
+                      "native_eject_fs copy-assets ."))
+           (_ (need (equal (read-file (cat d "/DotCopy/sample.txt")) "asset-ok\n") "dot asset copy failed"))
+           (_ (check-eject-fs-hardening d (cat d "/eject_fs_test")))
+           ;; 7. Sol L1: touch_cli.aln + emit_swift/emit_kotlin accept profile aliases (ui, wave3-v1, 2)
+           (_ (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                            "bench/touch/workloads/w1_flex500.aln" "--target" "swiftui" "--out" (cat d "/CliSwAlias")
+                            "--app-name" "CliSw" "--profile" "ui" "--mode" "codegen")
+                      "touch_cli swiftui --profile ui alias"))
+           (_ (run-ok (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                            "bench/touch/workloads/w1_flex500.aln" "--target" "compose" "--out" (cat d "/CliKtAlias")
+                            "--app-name" "CliKt" "--package" "com.example.clikt" "--profile" "wave3-v1" "--mode" "codegen")
+                      "touch_cli compose --profile wave3-v1 alias"))
+           (_ (run-ok (eject-argv sw-scr (list "--out" (cat d "/EmitSwNum") "--app-name" "EmitSw" "--profile" "2" "--mode" "codegen"))
+                      "emit_swift --profile 2 alias")))
+      (print "[PASS] atomic eject, no-replace, --force swap, lock contention, symlink/FIFO/TOCTOU asset defense, and CLI profile aliases")
+      0))
+
+  ;; Verify native_eject_fs rejects FIFO/dir publish-file, symlink/FIFO staged publish, and self/nested copy-assets.
+  (def- check-eject-fs-hardening ((d str) (eject-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((hd (cat d "/hardening"))
+           (_ (run-ok (list "mkdir" "-p" (cat hd "/pf_fifo") (cat hd "/pf_dir/sdir")
+                            (cat hd "/pub_sym/sdir") (cat hd "/pub_fifo/sdir")
+                            (cat hd "/cp_self/src") (cat hd "/cp_nest/src"))
+                      "mkdir hardening dirs"))
+           (_ (run-ok (list "mkfifo" (cat hd "/pf_fifo/sfifo")) "mkfifo pf_fifo"))
+           (r-pf-fifo (sh/exec-cmd (list "timeout" "3" eject-bin "publish-file"
+                                         (cat hd "/pf_fifo/sfifo") (cat hd "/pf_fifo/tgt")) ""))
+           (_ (need (and (not (= (at r-pf-fifo 0) 0)) (not (= (at r-pf-fifo 0) 124)))
+                    "publish-file must reject FIFO immediately without deadlocking"))
+           (r-pf-dir (sh/exec-cmd (list eject-bin "publish-file"
+                                        (cat hd "/pf_dir/sdir") (cat hd "/pf_dir/tgt")) ""))
+           (_ (need (and (not (= (at r-pf-dir 0) 0)) (not (sh/dir-p (cat hd "/pf_dir/tgt"))))
+                    "publish-file must reject directory staged_file"))
+           (_ (run-ok (list "ln" "-s" "/etc/passwd" (cat hd "/pub_sym/sdir/evil")) "ln -s pub_sym"))
+           (r-pub-sym (sh/exec-cmd (list eject-bin "publish"
+                                         (cat hd "/pub_sym/sdir") (cat hd "/pub_sym/tgt")) ""))
+           (_ (need (and (not (= (at r-pub-sym 0) 0)) (not (sh/dir-p (cat hd "/pub_sym/tgt"))))
+                    "publish must reject symlink inside staged_dir"))
+           (_ (run-ok (list "mkfifo" (cat hd "/pub_fifo/sdir/evil_fifo")) "mkfifo pub_fifo"))
+           (r-pub-fifo (sh/exec-cmd (list "timeout" "3" eject-bin "publish"
+                                          (cat hd "/pub_fifo/sdir") (cat hd "/pub_fifo/tgt")) ""))
+           (_ (need (and (not (= (at r-pub-fifo 0) 0)) (not (= (at r-pub-fifo 0) 124))
+                         (not (sh/dir-p (cat hd "/pub_fifo/tgt"))))
+                    "publish must reject FIFO inside staged_dir without deadlocking"))
+           (_ (write-file (cat hd "/cp_self/src/a.txt") "x\n"))
+           (_ (need-cmd-fail (list eject-bin "copy-assets" (cat hd "/cp_self/src") (cat hd "/cp_self/src"))
+                             "copy-assets must reject src == dst"))
+           (_ (write-file (cat hd "/cp_nest/src/a.txt") "x\n"))
+           (_ (need-cmd-fail (list eject-bin "copy-assets" (cat hd "/cp_nest/src") (cat hd "/cp_nest/src/sub"))
+                             "copy-assets must reject dst inside src"))
+           (_ (check-subs! (read-file "examples/touch/native_eject_fs_core.aln")
+                (:both "native_eject_fs_core.aln must use dirfd syscalls with zero /proc/self/fd fallbacks"
+                  ("(fd-fstatat " "(fd-renameat2 " "(fd-readdir " "(fd-mkdirat " "(fd-fsync ")
+                  ("/proc/self/fd"))))
+           ;; Deep nested copy-assets goes through fd-mkdirat + fd-readdir at every level
+           (_ (run-ok (list "mkdir" "-p" (cat hd "/cp_deep/src/l1/l2/l3")) "mkdir cp_deep"))
+           (_ (write-file (cat hd "/cp_deep/src/l1/l2/l3/leaf.txt") "deep\n"))
+           (_ (run-ok (list eject-bin "copy-assets" (cat hd "/cp_deep/src") (cat hd "/cp_deep/dst"))
+                      "copy-assets deep nested tree"))
+           (_ (need (equal (read-file (cat hd "/cp_deep/dst/l1/l2/l3/leaf.txt")) "deep\n")
+                    "deep nested copy-assets content mismatch")))
+      0)))
