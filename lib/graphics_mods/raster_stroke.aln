@@ -176,8 +176,7 @@
   ;; Builds a positively-oriented circular fan centered at (cx, cy) from angle a0 to a0+da (da > 0 is CW in Y-down).
   (def- emit-fan ((cx f64) (cy f64) (r f64) (a0 f64) (da f64) (include-center bool)) -> rp/Subpath
     (let* ((ada (m/f64-abs da))
-           (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max r 1.0)))) 2 24))
-           (k (if (fx< k0 2) 2 k0))
+           (k (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max r 1.0)))) 2 24))
            (start (if (f64< da 0.0) (f64+ a0 da) a0))
            (step (f64/ ada (f64 k)))
            (ring (reverse (fan-arc-pts cx cy r start step 0 k nil)))
@@ -574,8 +573,7 @@
   (def- se-fan! ((ebuf !f64-vec) (ecap i64) (cx f64) (cy f64) (r f64) (a0 f64) (da f64)
                  (include-center bool)) -> !f64-vec
     (let* ((ada (m/f64-abs da))
-           (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max r 1.0)))) 2 24))
-           (k (if (fx< k0 2) 2 k0))
+           (k (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max r 1.0)))) 2 24))
            (start (if (f64< da 0.0) (f64+ a0 da) a0))
            (step (f64/ ada (f64 k)))
            (cd (m/f64-cos step))
@@ -604,8 +602,7 @@
           (se-poly4! ebuf ecap vx vy x0 y0 mx my x1 y1))
         (let* ((crs (f64- (f64* s0x s1y) (f64* s0y s1x)))
                (ada (m/f64-atan2 (m/f64-abs crs) dot))
-               (k0 (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2 24))
-               (k (if (fx< k0 2) 2 k0))
+               (k (m/safe-ceil-i64 (f64* ada (f64* 0.5 (f64sqrt (m/f64-max hw 1.0)))) 2 24))
                (step (f64/ ada (f64 k)))
                (cd (m/f64-cos step)) (sd (m/f64-sin step)))
           (se-fan-rot! (se-edge! ebuf ecap vx vy x0 y0) ecap 1 k vx vy cd sd
@@ -778,7 +775,7 @@
     (let ((cnt (f64->int (f64-vec-ref ebuf 0))))
       (cond
         ((fx< cnt 0) (res/Err "raster: stroke edges exceed limit"))
-        ((fx= cnt 0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
+        ((fx= cnt 0) (res/Ok (rp/empty-edges)))
         (t (let* ((x0 (f64-vec-ref ebuf 5)) (y0 (f64-vec-ref ebuf 6))
                   (x1 (f64-vec-ref ebuf 7)) (y1 (f64-vec-ref ebuf 8))
                   (nf0 (f64+ (f64+ (f64- x0 x0) (f64- y0 y0)) (f64+ (f64- x1 x1) (f64- y1 y1))))
@@ -808,7 +805,7 @@
       (cond
         ((or (not (m/f64-finite? w)) (not (m/f64-finite? doff)))
          (res/Err "raster: non-finite stroke parameter"))
-        ((m/f64-le w 0.0) (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0)))
+        ((m/f64-le w 0.0) (res/Ok (rp/empty-edges)))
         (t (let* ((hw (f64* 0.5 w))
                   (cap (strokestyle-cap style))
                   (join (strokestyle-join style))
@@ -834,7 +831,7 @@
                        ((res/Ok pr)
                         (let ((etot (cdr pr)))
                           (if (fx<= etot 0)
-                            (res/Ok (rp/make-edges (f64-vec-make 5 0.0) 0 0.0 0.0 0.0 0.0))
+                            (res/Ok (rp/empty-edges))
                             (let* ((ecap (if (fx< etot max-e) etot max-e))
                                    (alloc-e (if (fx> ecap 0) ecap 0))
                                    ((ebuf !f64-vec) (f64-vec-make (fx+ 5 (fxshl alloc-e 2)) 0.0))

@@ -130,8 +130,9 @@
   (def qr-format-index ((n i64) (copy i64) (i i64)) -> i64
     (cond
       ((fx= copy 0)
-       (cond ((fx< i 6) (fx+ (fx* i n) 8)) ((fx< i 8) (fx+ (fx* (fx+ i 1) n) 8))
-             ((fx= i 8) (fx+ (fx* 8 n) 7)) (t (fx+ (fx* 8 n) (fx- 14 i)))))
+       (if (fx< i 8)
+         (fx+ (fx* (if (fx< i 6) i (fx+ i 1)) n) 8)
+         (fx+ (fx* 8 n) (if (fx= i 8) 7 (fx- 14 i)))))
       ((fx< i 8) (fx+ (fx* 9 n) (fx- -1 i)))
       (t (fx+ (fx* (fx+ (fx- n 15) i) n) 8))))
 
@@ -253,18 +254,11 @@
                      (w1 (and (fx= (fxand pair 255) 0) (fx< i1 cap))))
                 (route-strip (if w1 (i32-vec-set o1 i1 p1) o1) s (fx+ p dy) dy (fx- left 1) (if w1 (fx+ i1 1) i1) nr))))))))
 
-  ;; Enters the two-column serpentine route at the rightmost column pair, bypassing the vertical timing lane.
-  (def- route-cols ((out !i32-vec) (s u8-vec) (n i64) (right i64) (up bool) (i i64)) -> i32-vec
-    (if (fx<= right 0) out
-      (let ((p0 (if up (fx+ (fx* (fx- n 1) n) right) right))
-            (dy (if up (fx- 0 n) n))
-            (nr (fx+ n (fx+ (fxshl right 9) (if up 262144 0)))))
-        (route-strip out s p0 dy n i nr))))
-
   ;; Materializes the layout-derived order of codeword and remainder modules (empty on invalid layout or template).
   (def qr-route ((q QrLayout) (template u8-vec)) -> i32-vec
     (let ((n (qrlayout-size q)) (bits (qrlayout-bits q)))
       (if (or (fx< n 21) (fx> n 177) (fx<= bits 0) (fx> bits (fx* n n))
               (not (fx= (u8-vec-len template) (fx* n n))))
         (i32-vec-make 0 0)
-        (route-cols (i32-vec-make bits 0) template n (fx- n 1) t 0)))))
+        (let ((nr (fx+ (fx+ n (fxshl (fx- n 1) 9)) 262144)))
+          (route-strip (i32-vec-make bits 0) template (fx- (fx* n n) 1) (fx- 0 n) n 0 nr))))))
