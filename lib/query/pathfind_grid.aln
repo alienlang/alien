@@ -386,27 +386,24 @@
   (def- gabs ((x i64)) -> i64
     (if (fx< x 0) (fx- 0 x) x))
 
-  ;; Computes exact scaled integer heuristic from (x, y) to (gx, gy) for hcode 0..3.
+  ;; Computes the scaled integer heuristic, skipping coordinate math for Dijkstra.
   (def- grid-h ((hcode i64) (x i64) (y i64) (gx i64) (gy i64)) -> i64
-    (let ((dx (gabs (fx- x gx))) (dy (gabs (fx- y gy))))
-      (cond
-        ((fx= hcode 0)
-         (let ((mn (if (fx< dx dy) dx dy)) (mx (if (fx> dx dy) dx dy)))
-           (fx+ (fx* mx 93222358) (fx* mn 38613965))))
-        ((fx= hcode 1) (fx* (fx+ dx dy) 93222358))
-        ((fx= hcode 2)
-         (f64->int (f64* (f64sqrt (f64 (fx+ (fx* dx dx) (fx* dy dy)))) 93222358.0)))
-        (t 0))))
+    (if (fx>= hcode 3) 0
+      (let ((dx (gabs (fx- x gx))) (dy (gabs (fx- y gy))))
+        (cond
+          ((fx= hcode 0)
+           (let* ((x-first (fx< dx dy)) (mn (if x-first dx dy)) (mx (if x-first dy dx)))
+             (fx+ (fx* mx 93222358) (fx* mn 38613965))))
+          ((fx= hcode 1) (fx* (fx+ dx dy) 93222358))
+          (t (f64->int (f64* (f64sqrt (f64 (fx+ (fx* dx dx) (fx* dy dy)))) 93222358.0)))))))
 
-  ;; Computes exact IEEE-754 cost directly from consecutive integer step coordinates.
-  (def- sum-grid-steps ((xs i32-vec) (ys i32-vec) (i i64) (n i64) (ncard i64) (ndiag i64)) -> f64
+  ;; Computes exact IEEE-754 cost of a nonempty path, carrying the preceding cell in registers.
+  (def- sum-grid-steps ((xs i32-vec) (ys i32-vec) (i i64) (n i64) (px i64) (py i64) (ndiag i64)) -> f64
     (if (fx>= i n)
-      (f64+ (f64 ncard) (f64* (f64 ndiag) (f64sqrt 2.0)))
-      (let ((dx (gabs (fx- (i32-vec-ref xs i) (i32-vec-ref xs (fx- i 1)))))
-            (dy (gabs (fx- (i32-vec-ref ys i) (i32-vec-ref ys (fx- i 1))))))
-        (if (and (fx> dx 0) (fx> dy 0))
-          (sum-grid-steps xs ys (fx+ i 1) n ncard (fx+ ndiag 1))
-          (sum-grid-steps xs ys (fx+ i 1) n (fx+ ncard 1) ndiag)))))
+      (f64+ (f64 (fx- (fx- n 1) ndiag)) (f64* (f64 ndiag) (f64sqrt 2.0)))
+      (let* ((x (i32-vec-ref xs i)) (y (i32-vec-ref ys i))
+             (d (if (and (not (fx= x px)) (not (fx= y py))) 1 0)))
+        (sum-grid-steps xs ys (fx+ i 1) n x y (fx+ ndiag d)))))
 
   ;; Fills one linear jump segment backward into a coordinate vector in place.
   (def- fill-seg-coord ((v !i32-vec) (val i64) (step i64) (idx i64) (rem i64)) -> !i32-vec
@@ -437,7 +434,7 @@
         ((or (fx< par 0) (fx<= idx 0))
          (let* ((xs-fin (i32-vec-set xs 0 (fx- cx 1)))
                 (ys-fin (i32-vec-set ys 0 (fx- cy 1)))
-                (cost (sum-grid-steps xs-fin ys-fin 1 plen 0 0)))
+                (cost (sum-grid-steps xs-fin ys-fin 1 plen (fx- cx 1) (fx- cy 1) 0)))
            (make-gridpath t cost xs-fin ys-fin exp)))
         ((not (gridqcfg-is-jps cfg))
          (recon-fill cfg ws par (fx- idx 1) plen exp
@@ -464,11 +461,11 @@
 
   ;; Neighbor direction deltas for A* (0..3 cardinal N,S,W,E; 4..7 diagonal NW,NE,SW,SE).
   (def- dir-dx ((d i64)) -> i64
-    (cond ((fx= d 2) -1) ((fx= d 3) 1) ((fx= d 4) -1) ((fx= d 5) 1) ((fx= d 6) -1) ((fx= d 7) 1) (t 0)))
+    (if (fx< d 2) 0 (fx- (fxshl (fxand d 1) 1) 1)))
 
   ;; Neighbor vertical deltas matching dir-dx.
   (def- dir-dy ((d i64)) -> i64
-    (cond ((fx= d 0) -1) ((fx= d 1) 1) ((fx= d 4) -1) ((fx= d 5) -1) ((fx= d 6) 1) ((fx= d 7) 1) (t 0)))
+    (cond ((fx< d 2) (fx- (fxshl d 1) 1)) ((fx< d 4) 0) (t (fx- (fxand d 2) 1))))
 
   ;; Self-tail-recursive 4-ary heap A* fallback engine (single and batch, O(1) Wasm32 stack, compact d=0..7 loop).
   ;; d == -2 seeds batch query cfg.qi, d == -1 pops the next open cell, and 0 <= d < lim expands neighbor direction d.
@@ -609,12 +606,6 @@
           (gpheap-up (f64-vec-set buf (fx+ h0 (fx+ idx 1)) pkv) h0 par kv)
           (f64-vec-set buf (fx+ h0 (fx+ idx 1)) kv)))))
 
-  ;; Leaf-append fast path + 4-ary sift-up on bijectively f64-encoded heap (4 GPR/XMM params, zero TLS spills).
-  (def- gpheap-push-kv ((buf !f64-vec) (h0 i64) (sz i64) (kv f64)) -> !f64-vec
-    (if (and (fx> sz 0) (f64< kv (f64-vec-ref buf (fx+ h0 (fx+ (fxshr (fx- sz 1) 2) 1)))))
-      (gpheap-up buf h0 sz kv)
-      (f64-vec-set buf (fx+ h0 (fx+ sz 1)) kv)))
-
   ;; Cold partial-leaf tail (1..3 children) for 4-ary sift-down so gpheap-dn stays tiny and pwfc-specialized.
   (def- gpheap-dn-tail ((buf !f64-vec) (h0 i64) (idx i64) (c0 i64) (sz i64) (kv f64)) -> !f64-vec
     (let* ((b0 (fx+ h0 (fx+ c0 1))) (k0 (f64-vec-ref buf b0))
@@ -730,7 +721,7 @@
             (f64-vec-set buf (fx+ ms 1) 2.0)
             (let* ((hs (fxshr (fx+ ax ay) 3)) (htie (if (fx> hs 63) 63 hs))
                    ((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set buf nvo ngf) (fx+ nvo 1) mw) h0 (i64->bf64 (fx+ sz 1)))))
-              (gpheap-push-kv b1 h0 sz (kv62-enc nf htie nv))))))))
+              (gpheap-up b1 h0 sz (kv62-enc nf htie nv))))))))
 
   ;; Relaxes one canonical neighbor (nv, dir, ngf, vx, vy) into cur-f stack or bijective heap if improved (buf at param 0!).
   (def- astar-relax-one ((buf !f64-vec) (q AstarQ) (u i64) (nv i64) (dir i64) (vx i64) (vy i64)
@@ -1023,8 +1014,7 @@
       ((fx= p goal) p)
       (t
        (let ((up (u8-vec-ref pad (fx- p s))) (dn (u8-vec-ref pad (fx+ p s))))
-         (if (or (and (not (fx= up-prev 0)) (fx= up 0))
-                 (and (not (fx= dn-prev 0)) (fx= dn 0)))
+         (if (not (fx= (fxor (fxand up-prev (fxxor up 1)) (fxand dn-prev (fxxor dn 1))) 0))
            p
            (jps-jump-h-strict-go pad (fx+ p dx) dx goal s up dn))))))
 
@@ -1054,8 +1044,7 @@
       ((fx= p goal) p)
       (t
        (let ((lv (u8-vec-ref pad (fx- p 1))) (rv (u8-vec-ref pad (fx+ p 1))))
-         (if (or (and (not (fx= l-prev 0)) (fx= lv 0))
-                 (and (not (fx= r-prev 0)) (fx= rv 0)))
+         (if (not (fx= (fxor (fxand l-prev (fxxor lv 1)) (fxand r-prev (fxxor rv 1))) 0))
            p
            (jps-jump-v-strict-go pad (fx+ p ds) ds goal lv rv))))))
 
@@ -1713,56 +1702,34 @@
           (check-goals w h gxs gys (fx+ i 1) k)
           (res/Err "pathfind: flow-field goal out of bounds")))))
 
-  ;; Populates flow-field distance vector from settled padded workspace ws.
-  (def- flow-fill-dist ((ws i64-vec) (s i64) (w i64) (h i64) (x i64) (y i64) (out !f64-vec)) -> !f64-vec
+  ;; Visits each padded cell once to materialize all four flow-field vectors.
+  (def- flow-fill ((ws i64-vec) (s i64) (w i64) (h i64) (x i64) (y i64)
+                   (dist !f64-vec) (dx !i32-vec) (dy !i32-vec) (reach !u8-vec))
+    -> (tuple f64-vec i32-vec i32-vec u8-vec)
     (cond
-      ((fx>= y h) out)
-      ((fx>= x w) (flow-fill-dist ws s w h 0 (fx+ y 1) out))
+      ((fx>= y h) (vec dist dx dy reach))
+      ((fx>= x w) (flow-fill ws s w h 0 (fx+ y 1) dist dx dy reach))
       (t
        (let* ((p (fx+ (fx* (fx+ y 1) s) (fx+ x 1)))
               (po (fxshl p 1))
-              (st (fxshr (i64-vec-ref ws (fx+ po 1)) 25))
-              (val (if (fx= st 2) (f64/ (f64 (i64-vec-ref ws po)) 93222358.0) -1.0)))
-         (flow-fill-dist ws s w h (fx+ x 1) y (f64-vec-set out (fx+ (fx* y w) x) val))))))
-
-  ;; Populates flow-field next-dx or next-dy vectors from settled parent pointers in ws.
-  (def- flow-fill-dir ((ws i64-vec) (s i64) (w i64) (h i64) (x i64) (y i64)
-                       (want-y bool) (out !i32-vec)) -> !i32-vec
-    (cond
-      ((fx>= y h) out)
-      ((fx>= x w) (flow-fill-dir ws s w h 0 (fx+ y 1) want-y out))
-      (t
-       (let* ((p (fx+ (fx* (fx+ y 1) s) (fx+ x 1)))
-              (meta (i64-vec-ref ws (fx+ (fxshl p 1) 1)))
-              (st (fxshr meta 25))
+              (meta (i64-vec-ref ws (fx+ po 1)))
+              (settled (fx= (fxshr meta 25) 2))
               (par (fx- (fxand meta 33554431) 1))
-              (dv (if (and (fx= st 2) (fx>= par 0))
-                    (let* ((py (fx/ par s)) (px (fx- par (fx* py s))))
-                      (if want-y (fx- py (fx+ y 1)) (fx- px (fx+ x 1))))
-                    0)))
-         (flow-fill-dir ws s w h (fx+ x 1) y want-y (i32-vec-set out (fx+ (fx* y w) x) dv))))))
-
-  ;; Populates flow-field reachability tags (0 unreachable/blocked, 1 reachable, 2 goal).
-  (def- flow-fill-reach ((ws i64-vec) (s i64) (w i64) (h i64) (x i64) (y i64) (out !u8-vec)) -> !u8-vec
-    (cond
-      ((fx>= y h) out)
-      ((fx>= x w) (flow-fill-reach ws s w h 0 (fx+ y 1) out))
-      (t
-       (let* ((p (fx+ (fx* (fx+ y 1) s) (fx+ x 1)))
-              (meta (i64-vec-ref ws (fx+ (fxshl p 1) 1)))
-              (st (fxshr meta 25))
-              (par (fx- (fxand meta 33554431) 1))
-              (tag (cond ((not (fx= st 2)) 0) ((fx< par 0) 2) (t 1))))
-         (flow-fill-reach ws s w h (fx+ x 1) y (u8-vec-set out (fx+ (fx* y w) x) tag))))))
+              (tag (cond ((not settled) 0) ((fx< par 0) 2) (t 1)))
+              (val (if settled (f64/ (f64 (i64-vec-ref ws po)) 93222358.0) -1.0))
+              (py (if (fx= tag 1) (fx/ par s) (fx+ y 1)))
+              (px (if (fx= tag 1) (fx- par (fx* py s)) (fx+ x 1)))
+              (i (fx+ (fx* y w) x)))
+         (flow-fill ws s w h (fx+ x 1) y
+           (f64-vec-set dist i val) (i32-vec-set dx i (fx- px (fx+ x 1)))
+           (i32-vec-set dy i (fx- py (fx+ y 1))) (u8-vec-set reach i tag))))))
 
   ;; Materializes an immutable FlowField from settled Dijkstra workspace ws.
   (def- flow-finalize ((ws i64-vec) (s i64) (w i64) (h i64) (diag bool) (cc bool)) -> FlowField
     (let* ((n (fx* w h))
-           (dist (flow-fill-dist ws s w h 0 0 (f64-vec-make n -1.0)))
-           (ndx (flow-fill-dir ws s w h 0 0 nil (i32-vec-make n 0)))
-           (ndy (flow-fill-dir ws s w h 0 0 t (i32-vec-make n 0)))
-           (rch (flow-fill-reach ws s w h 0 0 (u8-vec-make n 0))))
-      (make-flowfield w h diag cc dist ndx ndy rch)))
+           (cells (flow-fill ws s w h 0 0 (f64-vec-make n -1.0)
+                    (i32-vec-make n 0) (i32-vec-make n 0) (u8-vec-make n 0))))
+      (make-flowfield w h diag cc (at cells 0) (at cells 1) (at cells 2) (at cells 3))))
 
   ;; Self-tail-recursive multi-source Dijkstra flow-field loop (zero mutual recursion for O(1) Wasm32 stack).
   ;; d < 0 or d >= lim-d pops the next cell from heap; 0 <= d < lim-d relaxes outward neighbor d of cell u.
@@ -1911,5 +1878,5 @@
                    (res/Ok (no-path 0))
                    (let* ((xs (flow-trace-fill ff xi yi 0 plen nil (i32-vec-make plen 0)))
                           (ys (flow-trace-fill ff xi yi 0 plen t (i32-vec-make plen 0)))
-                          (cost (sum-grid-steps xs ys 1 plen 0 0)))
+                          (cost (sum-grid-steps xs ys 1 plen xi yi 0)))
                      (res/Ok (make-gridpath t cost xs ys 0)))))))))))))

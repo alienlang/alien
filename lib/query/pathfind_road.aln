@@ -477,22 +477,22 @@
   ;; Unidirectional 4-ary Heap Dijkstra (oracle and baseline)
   ;; ---------------------------------------------------------------------------
 
-  ;; Counts vertices along parent chain in ws (stride 2, parent+1 in low 24 bits).
+  ;; Counts vertices along parent chain in ws (stride 2, parent+1 in lane 1).
   (def- road-chain-len ((ws &i64-vec) (cur i64) (steps i64) (max-steps i64)) -> i64
-    (let ((par (fx- (fxand (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 16777215) 1)))
+    (let ((par (fx- (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 1)))
       (if (or (fx< par 0) (fx>= steps max-steps)) (fx+ steps 1)
         (road-chain-len ws par (fx+ steps 1) max-steps))))
 
   ;; Fills vertex ids backward from cur into out[idx..0].
   (def- road-chain-fill-rev ((ws &i64-vec) (cur i64) (out !i32-vec) (idx i64)) -> !i32-vec
-    (let ((par (fx- (fxand (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 16777215) 1)))
-      (if (or (fx< par 0) (fx<= idx 0))
-        (i32-vec-set out idx cur)
-        (road-chain-fill-rev ws par (i32-vec-set out idx cur) (fx- idx 1)))))
+    (let ((par (fx- (i64-vec-ref ws (fx+ (fxshl cur 1) 1)) 1))
+          ((next !i32-vec) (i32-vec-set out idx cur)))
+      (if (or (fx< par 0) (fx<= idx 0)) next
+        (road-chain-fill-rev ws par next (fx- idx 1)))))
 
   ;; Finalizes unidirectional Dijkstra path from an immutable view of ws, reporting true unrounded f64 sum.
   (def- dijkstra-finish ((g RoadGraph) (target i64) (ws &i64-vec) (exp i64)) -> RoadPath
-    (let* ((d (i64-vec-ref ws (fxshl target 1)))
+    (let* ((d (fx+ (i64-vec-ref ws (fxshl target 1)) 288230376151711744))
            (plen (road-chain-len ws target 0 (roadgraph-n g)))
            (nodes (road-chain-fill-rev ws target (i32-vec-make plen 0) (fx- plen 1)))
            (wf (roadgraph-fwd-wf64 g))
@@ -502,24 +502,22 @@
       (make-roadpath t cost d nodes exp)))
 
   ;; Self-tail-recursive 4-ary heap unidirectional Dijkstra loop (zero mutual recursion for O(1) Wasm32 stack).
-  ;; When ei < hi, relaxes outgoing edge ei of u; otherwise pops the next unsettled vertex from heap.
+  ;; Bias open distances by -2^58, below zero even at the n*max-weight bound of 2^57.
+  ;; Unseen (0) and settled (-2^58-1) bracket the open range, so one comparison handles all states.
   (def- dijkstra-loop ((g RoadGraph) (target i64) (u i64) (du i64) (ei i64) (hi i64)
                        (exp i64) (max-exp i64) (ws !i64-vec) (heap !i64-vec)) -> (res/Result RoadPath str)
     (cond
       ((fx< ei hi)
        (let* ((v (i32-vec-ref (roadgraph-fwd-to g) ei))
-              (nd (fx+ du (i64-vec-ref (roadgraph-fwd-w g) ei)))
               (vo (fxshl v 1))
-              (meta (i64-vec-ref ws (fx+ vo 1)))
-              (st (fxshr meta 24)))
+              (nd (fx+ du (i64-vec-ref (roadgraph-fwd-w g) ei))))
          (cond
-           ((or (fx= st 2) (and (fx= st 1) (fx>= nd (i64-vec-ref ws vo))))
+           ((fx>= nd (i64-vec-ref ws vo))
             (dijkstra-loop g target u du (fx+ ei 1) hi exp max-exp ws heap))
            ((fx>= (i64-vec-ref heap 0) 16777214)
             (res/Err "pathfind: heap capacity exceeded"))
            (t
-            (let* (((ws2 !i64-vec) (i64-vec-set (i64-vec-set ws vo nd) (fx+ vo 1)
-                                     (fxor (fxshl 1 24) (fx+ u 1))))
+            (let* (((ws2 !i64-vec) (i64-vec-set (i64-vec-set ws vo nd) (fx+ vo 1) (fx+ u 1)))
                    ((h2 !i64-vec) (lim/heap-push heap nd v)))
               (dijkstra-loop g target u du (fx+ ei 1) hi exp max-exp ws2 h2))))))
       ((fx<= (i64-vec-ref heap 0) 0) (res/Ok (no-road-path exp)))
@@ -527,16 +525,14 @@
        (let* ((nu (i64-vec-ref heap 2))
               ((h1 !i64-vec) (lim/heap-pop heap))
               (uo (fxshl nu 1))
-              (meta (i64-vec-ref ws (fx+ uo 1)))
-              (st (fxshr meta 24)))
+              (ndu (i64-vec-ref ws uo)))
          (cond
-           ((fx= st 2) (dijkstra-loop g target 0 0 0 0 exp max-exp ws h1))
+           ((fx= ndu -288230376151711745) (dijkstra-loop g target 0 0 0 0 exp max-exp ws h1))
            ((fx= nu target) (res/Ok (dijkstra-finish g target ws exp)))
            ((fx>= exp max-exp) (res/Err "pathfind: max-expansions limit exceeded"))
            (t
-            (let* ((ndu (i64-vec-ref ws uo))
-                   (off (roadgraph-fwd-off g))
-                   ((ws1 !i64-vec) (i64-vec-set ws (fx+ uo 1) (fxor (fxshl 2 24) (fxand meta 16777215)))))
+            (let* ((off (roadgraph-fwd-off g))
+                   ((ws1 !i64-vec) (i64-vec-set ws uo -288230376151711745)))
               (dijkstra-loop g target nu ndu (i32-vec-ref off nu) (i32-vec-ref off (fx+ nu 1))
                 (fx+ exp 1) max-exp ws1 h1))))))))
 
@@ -554,8 +550,8 @@
           ((fx= si ti) (res/Ok (trivial-road-path si)))
           (t
            (let* ((so (fxshl si 1))
-                  ((ws !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make (fxshl n 1) 0) so 0) (fx+ so 1) (fxshl 1 24)))
-                  ((heap !i64-vec) (lim/heap-push (lim/heap-new 256) 0 si)))
+                  ((ws !i64-vec) (i64-vec-set (i64-vec-make (fxshl n 1) 0) so -288230376151711744))
+                  ((heap !i64-vec) (lim/heap-push (lim/heap-new 256) -288230376151711744 si)))
              (dijkstra-loop g ti 0 0 0 0 0 (lim/pathlimits-max-expansions limits) ws heap)))))))
 
   ;; Runs unidirectional 4-ary heap Dijkstra from s to t under default limits.
