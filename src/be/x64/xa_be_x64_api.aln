@@ -1355,7 +1355,8 @@
 ;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional
 ;; `sv-m` and `td`, finishing with stack-guard sinking onto the function's frame pushes.
 (def xa-be-x64-emit-fn-body-sv-td (air-l-fn ra-res loc-map vmap fr fn-lbl-map data-map fn-lbl entry-aliases noguard-p blk-lbl-map bmap use-cnt-m bjoin-m emit-ord target clo-self-vids cmod1 sv-m td)
-  (let* ((blks (xa-air-fn-blocks air-l-fn)) (nb (xa-air-v-nblks blks))
+  (let* ((blks (xa-air-fn-blocks air-l-fn))
+         (nb (xa-air-v-nblks blks))
          (fattrs (xa-air-fn-attrs air-l-fn))
          (loop-opt-p (xa-air-v-has-attr-p fattrs "loop-opt"))
          (sz-p (xa-air-v-has-attr-p fattrs "opt-size"))
@@ -1486,7 +1487,8 @@
                  (xa-be-x64-align-backedge-loops (xa-be-x64-tail-merge-mov-tramp (xa-be-x64-strip-dead-push-pop ir-pp)))
                  ir-pp))))
          (fx2-res (if (or isr-p leaf-cabi-p (eq ir-clean1 ir-dead)) (cons ir-clean1 (cdr fx-res)) (xa-be-x64-fix-ext-jcc ir-clean1 fr (cdr fx-res) t)))
-         (ir-clean (car fx2-res)) (cmod-cl (cdr fx2-res))
+         (ir-clean (car fx2-res))
+         (cmod-cl (cdr fx2-res))
          (ir-fin (if (or (eq ir-clean ir-dead) (not (eq ir-dead ir-dead0))) ir-clean (xa-be-x64-guard-sink ir-clean cmod-cl)))
          (ir-pk (if (or isr-p leaf-cabi-p) ir-fin (xa-be-x64-pack-nil-runs-ex ir-fin (xa-be-x64-pack-nil-mode cmod1 sz-p rt-p air-l-fn mv-ret-p data-map))))
          (se-jmp (if rt-p (xa-be-x64-rt-cold-p fn-lbl) (or (not (xa-cmod-o2-p cmod1)) sz-p)))
@@ -1498,8 +1500,9 @@
                (t (let ((se0 (xa-be-x64-share-epilogues ir-pk cmod-cl se-jmp)))
                     (cons (xa-be-x64-p3-dedup-fepi (car se0)) (cdr se0))))))
          (dws (xa-dws-x64-finish-fn (car se) dbg-m fn-lbl air-l-fn loc-map vmap fr (not (eq ir-rcs ir-peep))
-                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead))) (cdr se))))
-    (if (or isr-p leaf-cabi-p has-eh) dws (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
+                (and (not (xa-be-x64-fr-counted-p fr)) (not (xa-be-x64-fr-frameless-p fr)) (not (eq ir-clean0 ir-dead))) (cdr se)))
+         (fin (if (or isr-p leaf-cabi-p has-eh) dws (cons (xa-be-x64-rbp-to-rsp-disp8 (car dws) fr) (cdr dws)))))
+    (if (xa-be-x64-host-strip-p cmod1 rt-p isr-attr-p leaf-cabi-p dbg-m) (cons (xa-be-x64-host-strip (car fin)) (cdr fin)) fin)))
 
 ;; Split a counted frame's IR at the end of its prologue: entry labels, optional stack guard, push rbp,
 ;; mov rbp, rsp, push-i N-TOT, the saved-root pushes ROOTS, exactly N-TOT - |ROOTS| nil pushes, then an optional

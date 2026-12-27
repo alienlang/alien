@@ -45,6 +45,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   EOS filtering with unwind-safe descriptor cleanup, live RPC, slow-latency, and spike coverage in
   `tests/ml/llm/m14_spec_fast_kv_commit_test.aln`, and invalid-separator batch-ref coverage in
   `tests/ml/runtime_leaves/m18_w7_rt_daemon_fs_test.aln`.
+- **Smaller compiler:** The x86-64 compiler host drops unreachable trap pauses and generic loop padding, cutting its text by about 0.7% with byte-identical user output and intact fatal backtraces.
 - Documented why the Web AudioWorklet code in [`ext/audio_rt/web/`](../ext/audio_rt/web/README.md) stays JavaScript
 - **Win64 file, environment, and clock parity:**
   - `sys-readdir` returned `nil` for every directory in stock Win64 programs. It and `sys-readdir-result` now list the

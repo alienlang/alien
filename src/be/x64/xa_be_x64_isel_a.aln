@@ -1743,6 +1743,41 @@
 ;; 2-arg wrapper running dead CSP scrub elimination (`-Os`/per-fn `"opt-size"`/`rt_*`), nil-run packing, and diet.
 (def xa-be-x64-pack-nil-runs-ex (ir mode) (xa-be-x64-pack-nil-runs-ex-impl ir mode))
 
+;; True only for plain compiler-host functions: user, `-O2`/`-Os`, `rt_*`, ISR, C-ABI leaf, and debug code stay whole.
+(def xa-be-x64-host-strip-p (cmod rt-p isr-attr-p leaf-cabi-p dbg-m) -> bool
+  (and (xa-cmod-compiler-host-p cmod) (not (xa-cmod-o2-p cmod)) (not rt-p) (not isr-attr-p) (not leaf-cabi-p) (null dbg-m)))
+
+;; True when MIR `ins` always emits at least one byte (labels and alignment directives may emit none).
+(def- xa-be-x64-host-emits-p (ins) -> bool
+  (let ((op (car ins))) (not (or (fx= op 0) (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)))))
+
+;; One prescan for `xa-be-x64-host-strip`: `(list emitting-count has-short-branch has-tight-align)`.
+(def- xa-be-x64-host-strip-scan (xs (n i64) short-p tight-p)
+  (if (null xs) (list n short-p tight-p)
+    (let ((op (car (car xs))))
+      (xa-be-x64-host-strip-scan (cdr xs) (if (xa-be-x64-host-emits-p (car xs)) (fx+ n 1) n)
+        (or short-p (fx= op 6) (fx= op 8)) (or tight-p (fx= op 191) (fx= op 267))))))
+
+;; Worker for `xa-be-x64-host-strip`: `prev-trap` records an immediately preceding noreturn trap call, and
+;; `left` counts byte-emitting instructions at or after `xs`, so a trailing trap pause stays in place.
+(def- xa-be-x64-host-strip-loop (xs prev-trap (left i64) acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)) (nleft (if (xa-be-x64-host-emits-p ins) (fx- left 1) left)))
+      (if (or (and prev-trap (fx= op 75) (fx> nleft 0)) (fx= op 51))
+        (xa-be-x64-host-strip-loop (cdr xs) nil nleft acc)
+        (xa-be-x64-host-strip-loop (cdr xs)
+          (and (fx= op 9) (xa-be-x64-gcd-noreturn-lbl-p (nth 1 ins))) nleft (cons ins acc))))))
+
+;; Final compiler-host text diet, run after every MIR pass that reads these markers. It drops the unreachable
+;; `(75)` pause that marks a noreturn trap exit and generic `(51)` align16 loop padding, while keeping spin-hint
+;; pauses, tight-loop `(191)`/align64 padding, labels, and every real instruction. A trap pause with no later
+;; byte-emitting instruction stays, because the fatal backtrace scan needs its return address below the code
+;; end when that trap ends the last function. Functions mixing short branches with tight alignment stay whole,
+;; because removing earlier bytes could grow a short branch that spans a retained alignment boundary.
+(def xa-be-x64-host-strip (ir)
+  (let ((sc (xa-be-x64-host-strip-scan ir 0 nil nil)))
+    (if (and (nth 1 sc) (nth 2 sc)) ir (xa-be-x64-host-strip-loop ir nil (nth 0 sc) nil))))
+
 ;; True when `tgt` is a zero-argument noreturn runtime trap symbol safe for per-function cold stub deduplication.
 (def xa-be-x64-zero-arg-trap-p (tgt)
   (and (stringp tgt)
