@@ -2616,10 +2616,6 @@
     (if (fx= (map-len (car cr)) 0) (car cr)
       (xa-air-ptw-ro-tag-map fns (xa-air-pwf-ro2-seed (cdr cr) (car cr) (map) nil)))))
 
-;; True when param list `ps` contains at least one `"i64"` block parameter (`uiv2`-unboxed IV).
-(def- xa-air-r10-has-i64-p (ps) -> bool
-  (and (pairp ps) (or (equal (str (xa-air-v-param-type (car ps))) "i64") (xa-air-r10-has-i64-p (cdr ps)))))
-
 ;; Count unboxed `"i64"` parameters in parameter list `ps`.
 (def- xa-air-r10-cnt-i64-p (ps (acc i64)) -> i64
   (if (null ps) acc (xa-air-r10-cnt-i64-p (cdr ps) (if (equal (str (xa-air-v-param-type (car ps))) "i64") (fx+ acc 1) acc))))

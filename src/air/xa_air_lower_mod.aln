@@ -1035,7 +1035,7 @@
 
 ;; Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
 ;; rec-fields hyps hyp-track called)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
-;; `hyp-track` are the parameter kind hypotheses of xa-cwh-solve, `called` holds the candidates with a recorded direct
+;; `hyp-track` are the parameter kind hypotheses of xa-air-l-cwh-solve-fast, `called` holds the candidates with a recorded direct
 ;; call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
 ;; and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 (def xa-air-l-cw-ctx-set (ctx i v)

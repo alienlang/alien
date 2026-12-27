@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Self-tail loops now keep [`u64`](designs/compiler/alien-u64-design.md) parameters in raw 64-bit registers at any
+  number of parameters and blocks, on every target and at `-Os`. Before, loops above 32 AIR blocks boxed high-bit values
+  on every iteration unless the source masked them to 60 bits. The caller-buffer Inflate kernels drop those masks and run
+  about 3% faster on x86-64 than the masked code, and about 1.6x faster than unmasked code on the old compiler.
+- Fixed a compiler crash on `u64` shifts by a constant of `2^60` or more.
 - **Faster diff and 3-way merge, with lower peak memory on distinct lines:** Myers, patience, GNU and merge
   paths on 100,000-line files run `1.7x` to `2.1x` faster, and unified formatting runs `1.14x` faster. Compact
   Wasm32 peak memory on 20,000 unique lines falls from `96` to `72` pages for unified formatting and from `192`
@@ -37,6 +42,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
   tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are
   unchanged, `INFO` runs about 40% fewer instructions, and the kernel verbs need about 27 KB less stack.
+||||||| parent of 3496021c (perf(compiler,deflate): keep u64 loop parameters unboxed at any parameter count)
 - `(f64 x)` on a multi-value return slot that the callee body proves to be a fixnum now converts inline at `-O1`,
   `-Os`, and `-O2` on every target, instead of calling the generic conversion that links the string-to-number parser.
   String, BigInt, mixed and unproven slots keep the full conversion. The AlienBrowser cold web module no longer links

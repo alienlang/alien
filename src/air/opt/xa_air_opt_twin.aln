@@ -633,20 +633,6 @@
              (sub (xa-air-twin-r2p-pick tv 0 (vec-len tv) nil nil)))
         (if (fx= (xa-list-len sub) (vec-len tv)) nil (cons tv sub))))))
 
-;; Interleave `tv[i..n)` in input order: unbudgeted slots take the next bucket-mapped fn of `sub-out`, budgeted slots
-;; take the next ledger-aware result of `rv` (debiting `gw-m`); returns `(list fns ev gw-m)`.
-(def- xa-air-twin-r2p-weave (fns0 (tv vec) (i i64) (n i64) sub-out (rv vec) (j i64) gw-m acc ev chg)
-  (if (fx>= i n)
-    (list (if chg (reverse acc) fns0) ev gw-m)
-    (let* ((t0 (vec-ref tv i)) (bg0 (nth 1 t0)))
-      (if (null bg0)
-        (xa-air-twin-r2p-weave fns0 tv (fx+ i 1) n (cdr sub-out) rv j gw-m (cons (car sub-out) acc) ev
-          (or chg (not (eq (car sub-out) (nth 0 t0)))))
-        (let* ((r (vec-ref rv j)) (f1 (nth 0 r)) (bg1 (nth 2 r)))
-          (xa-air-twin-r2p-weave fns0 tv (fx+ i 1) n sub-out rv (fx+ j 1)
-            (if (eq bg1 bg0) gw-m (put gw-m (xa-air-fn-name f1) (car bg1)))
-            (cons f1 acc) (xa-on-cat ev (nth 1 r)) (or chg (not (eq f1 (nth 0 t0))))))))))
-
 ;;; ----------------------------------------------------------------------------
 ;;; Section 2: Component A2b -- Sound Post-Round Dead-Callee Pruning
 ;;; ----------------------------------------------------------------------------
@@ -1608,7 +1594,7 @@
         (xa-air-u64p-clean-is is (fx+ i 1) n)))))
 
 ;; Check whether every block `u` in `reg-ids` satisfies `u >= hbid`, not in `irefs`, `clean-blk-p`, and collects back-edges.
-(def- xa-air-u64p-check-reg (reg-ids (hbid i64) hname (blocks vec) irefs beds)
+(def xa-air-u64p-check-reg (reg-ids (hbid i64) hname (blocks vec) irefs beds)
   (if (null reg-ids)
     (cons t beds)
     (let* ((u (car reg-ids)) (blk (vec-ref blocks u)))
@@ -1619,7 +1605,7 @@
           (xa-air-u64p-check-reg (cdr reg-ids) hbid hname blocks irefs beds1))))))
 
 ;; Collect `blk-ref` argument lists targeting `target` inside terminator operands `ops`.
-(def- xa-air-u64p-term-edges-to (ops target acc)
+(def xa-air-u64p-term-edges-to (ops target acc)
   (if (null ops)
     acc
     (let ((o (car ops)))
@@ -1679,31 +1665,28 @@
                     (and (not (null rc)) (nth 1 rc))))))))
 
 ;; Seed direct canonical `u64` producers, non-header join param candidates, and in-region edge map across `reg-ids`.
-(def- xa-air-u64p-scan-reg (reg-ids (hbid i64) (blocks vec) rcc-m cset jcands emap)
+(def xa-air-u64p-scan-reg (reg-ids (hbid i64) (blocks vec) rcc-m cset jcands emap)
   (if (null reg-ids)
     (list cset jcands emap)
     (let* ((u (car reg-ids)) (blk (vec-ref blocks u))
            (cs1 (xa-air-u64p-scan-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) rcc-m cset))
-           (jc1 (if (fx= u hbid) jcands (xa-air-u64p-add-jcands (xa-air-blk-params blk) jcands)))
+           (jc1 (if (fx= u hbid) jcands (xa-air-u64p-scan-is (xa-air-blk-params blk) -1 0 nil jcands)))
            (tm (xa-air-blk-term blk))
            (em1 (if (null tm) emap (cdr (xa-air-hi-term-edges (xa-air-term-args tm) (map) emap)))))
       (xa-air-u64p-scan-reg (cdr reg-ids) hbid blocks rcc-m cs1 jc1 em1))))
 
-;; Add canonical `u64` call destinations from `is[i..n)` into `cset`.
-(def- xa-air-u64p-scan-is ((is vec) (i i64) (n i64) rcc-m cset)
-  (if (fx>= i n)
-    cset
-    (let ((ins (vec-ref is i)))
-      (xa-air-u64p-scan-is is (fx+ i 1) n rcc-m
-        (if (xa-air-u64p-canon-inst-dk-p ins rcc-m) (put cset (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t) cset)))))
-
-;; Add `"val"` parameters of a non-header region block to `jcands`.
-(def- xa-air-u64p-add-jcands (ps jcands)
-  (if (null ps)
-    jcands
-    (let ((p (car ps)))
-      (xa-air-u64p-add-jcands (cdr ps)
-        (if (equal (str (nth 1 p)) "val") (put jcands (nth 0 p) t) jcands)))))
+;; Add canonical `u64` call destinations from `is[i..n)` (`i >= 0`), or `"val"` block params from list `is` (`i < 0`).
+(def- xa-air-u64p-scan-is (is (i i64) (n i64) rcc-m acc)
+  (cond
+    ((fx< i 0)
+     (if (null is) acc
+       (let ((p (car is)))
+         (xa-air-u64p-scan-is (cdr is) -1 0 nil (if (equal (str (nth 1 p)) "val") (put acc (nth 0 p) t) acc)))))
+    ((fx>= i n) acc)
+    (t
+     (let ((ins (vec-ref is i)))
+       (xa-air-u64p-scan-is is (fx+ i 1) n rcc-m
+         (if (xa-air-u64p-canon-inst-dk-p ins rcc-m) (put acc (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t) acc))))))
 
 ;; Bounded BFS from `hbid`: aborts immediately (nil) if any reachable block has `b < hbid` or region exceeds 32 blocks.
 (def- xa-air-u64p-reach-bfs (wl (blocks vec) blkidx (hbid i64) seen)
@@ -1735,79 +1718,68 @@
         (t (xa-air-u64p-mark-back (cdr ops) b blkidx has-back))))))
 
 ;; Single `O(B + E + I)` prescan collecting `(irefs . has-back)` across `blocks[b..nb)`.
-(def- xa-air-u64p-prescan ((blocks vec) (b i64) (nb i64) blkidx irefs has-back)
-  (if (fx>= b nb)
-    (cons irefs has-back)
-    (let* ((blk (vec-ref blocks b))
-           (is (xa-air-blk-insts blk))
-           (ir1 (xa-air-u64p-scan-irefs is 0 (vec-len is) irefs))
-           (tm (xa-air-blk-term blk))
-           (hb1 (if (null tm) has-back (xa-air-u64p-mark-back (xa-air-term-args tm) b blkidx has-back))))
-      (xa-air-u64p-prescan blocks (fx+ b 1) nb blkidx ir1 hb1))))
+(def- xa-air-u64p-prescan ((blocks vec) (b i64) (nb i64) (i i64) blkidx irefs has-back)
+  (cond
+    ((fx>= b nb) (cons irefs has-back))
+    ((fx< i (vec-len (xa-air-blk-insts (vec-ref blocks b))))
+     (xa-air-u64p-prescan blocks b nb (fx+ i 1) blkidx
+       (xa-air-h2l-mark-inst-blkrefs (xa-air-inst-args (vec-ref (xa-air-blk-insts (vec-ref blocks b)) i)) irefs) has-back))
+    (t
+     (let ((tm (xa-air-blk-term (vec-ref blocks b))))
+       (xa-air-u64p-prescan blocks (fx+ b 1) nb 0 blkidx irefs
+         (if (null tm) has-back (xa-air-u64p-mark-back (xa-air-term-args tm) b blkidx has-back)))))))
 
-;; Collect instruction-level `blk-ref` targets across `is[i..n)` into `irefs`.
-(def- xa-air-u64p-scan-irefs ((is vec) (i i64) (n i64) irefs)
-  (if (fx>= i n)
-    irefs
-    (xa-air-u64p-scan-irefs is (fx+ i 1) n (xa-air-h2l-mark-inst-blkrefs (xa-air-inst-args (vec-ref is i)) irefs))))
-
-;; Process one join-block edge `(ps, args)` in parallel (`O(|ps|)`), updating `(jcands rdeps wl)`.
-(def- xa-air-u64p-jedge (ps args cset jcands rdeps wl valtbl blocks dkmap)
-  (if (or (null ps) (null args))
-    (list jcands rdeps wl)
-    (let ((pnm (nth 0 (car ps))) (a (car args)))
-      (if (not (has jcands pnm))
-        (xa-air-u64p-jedge (cdr ps) (cdr args) cset jcands rdeps wl valtbl blocks dkmap)
-        (let ((tg (xa-air-v-op-tag a)))
-          (cond
-            ((not (null (xa-word-u64-const-canon a valtbl blocks dkmap)))
-             (xa-air-u64p-jedge (cdr ps) (cdr args) cset jcands rdeps wl valtbl blocks dkmap))
-            ((and (eq tg 'var) (has cset (xa-air-v-op-arg1 a)))
-             (xa-air-u64p-jedge (cdr ps) (cdr args) cset jcands rdeps wl valtbl blocks dkmap))
-            ((and (eq tg 'var) (has jcands (xa-air-v-op-arg1 a)))
-             (let ((vn (xa-air-v-op-arg1 a)))
-               (xa-air-u64p-jedge (cdr ps) (cdr args) cset jcands (put rdeps vn (cons pnm (get rdeps vn))) wl valtbl blocks dkmap)))
-            (t (xa-air-u64p-jedge (cdr ps) (cdr args) cset (del jcands pnm) rdeps (cons pnm wl) valtbl blocks dkmap))))))))
-
-;; Walk all incoming edges `edges` of one non-header join block.
-(def- xa-air-u64p-jedges (edges ps cset jcands rdeps wl valtbl blocks dkmap)
-  (if (null edges)
-    (list jcands rdeps wl)
-    (let ((r (xa-air-u64p-jedge ps (car edges) cset jcands rdeps wl valtbl blocks dkmap)))
-      (xa-air-u64p-jedges (cdr edges) ps cset (nth 0 r) (nth 1 r) (nth 2 r) valtbl blocks dkmap))))
+;; Process one join-block edge `(ps, args)` across `edges` (`O(|edges| * |ps|)`), updating `(jcands rdeps wl)`.
+(def- xa-air-u64p-jedge (edges ps args ps0 cset jcands rdeps wl valtbl blocks dkmap)
+  (cond
+    ((or (null ps) (null args))
+     (if (null (cdr edges))
+       (list jcands rdeps wl)
+       (xa-air-u64p-jedge (cdr edges) ps0 (cadr edges) ps0 cset jcands rdeps wl valtbl blocks dkmap)))
+    (t
+     (let ((pnm (nth 0 (car ps))) (a (car args)))
+       (if (not (has jcands pnm))
+         (xa-air-u64p-jedge edges (cdr ps) (cdr args) ps0 cset jcands rdeps wl valtbl blocks dkmap)
+         (let ((tg (xa-air-v-op-tag a)))
+           (cond
+             ((not (null (xa-word-u64-const-canon a valtbl blocks dkmap)))
+              (xa-air-u64p-jedge edges (cdr ps) (cdr args) ps0 cset jcands rdeps wl valtbl blocks dkmap))
+             ((and (eq tg 'var) (has cset (xa-air-v-op-arg1 a)))
+              (xa-air-u64p-jedge edges (cdr ps) (cdr args) ps0 cset jcands rdeps wl valtbl blocks dkmap))
+             ((and (eq tg 'var) (has jcands (xa-air-v-op-arg1 a)))
+              (let ((vn (xa-air-v-op-arg1 a)))
+                (xa-air-u64p-jedge edges (cdr ps) (cdr args) ps0 cset jcands (put rdeps vn (cons pnm (get rdeps vn))) wl valtbl blocks dkmap)))
+             (t (xa-air-u64p-jedge edges (cdr ps) (cdr args) ps0 cset (del jcands pnm) rdeps (cons pnm wl) valtbl blocks dkmap)))))))))
 
 ;; Drop all `ps` from `jcands` and enqueue removed names onto `wl`.
 (def- xa-air-u64p-jdrop-ps (ps jcands wl)
   (if (null ps)
     (cons jcands wl)
-    (let ((pn (nth 0 (car ps))))
-      (if (has jcands pn)
-        (xa-air-u64p-jdrop-ps (cdr ps) (del jcands pn) (cons pn wl))
-        (xa-air-u64p-jdrop-ps (cdr ps) jcands wl)))))
+    (let* ((pn (nth 0 (car ps))) (in-p (has jcands pn)))
+      (xa-air-u64p-jdrop-ps (cdr ps) (if in-p (del jcands pn) jcands) (if in-p (cons pn wl) wl)))))
 
 ;; Build reverse-dependency graph and initial invalid worklist for non-header join params in `reg-ids` (`O(B + E_args)`).
 (def- xa-air-u64p-jbuild (reg-ids (hbid i64) (blocks vec) emap cset jcands rdeps wl valtbl dkmap)
-  (if (null reg-ids)
-    (list jcands rdeps wl)
-    (let ((u (car reg-ids)))
-      (if (fx= u hbid)
-        (xa-air-u64p-jbuild (cdr reg-ids) hbid blocks emap cset jcands rdeps wl valtbl dkmap)
-        (let* ((blk (vec-ref blocks u)) (ps (xa-air-blk-params blk)) (edges (get emap (xa-air-blk-name blk))))
-          (if (and (pairp ps) (pairp edges) (xa-air-hi-edges-arity-p edges (xa-list-len ps)))
-            (let ((r (xa-air-u64p-jedges edges ps cset jcands rdeps wl valtbl blocks dkmap)))
-              (xa-air-u64p-jbuild (cdr reg-ids) hbid blocks emap cset (nth 0 r) (nth 1 r) (nth 2 r) valtbl dkmap))
-            (let ((dr (xa-air-u64p-jdrop-ps ps jcands wl)))
-              (xa-air-u64p-jbuild (cdr reg-ids) hbid blocks emap cset (car dr) rdeps (cdr dr) valtbl dkmap))))))))
+  (cond
+    ((null reg-ids) (list jcands rdeps wl))
+    ((fx= (car reg-ids) hbid)
+     (xa-air-u64p-jbuild (cdr reg-ids) hbid blocks emap cset jcands rdeps wl valtbl dkmap))
+    (t
+     (let* ((blk (vec-ref blocks (car reg-ids))) (ps (xa-air-blk-params blk)) (edges (get emap (xa-air-blk-name blk)))
+            (r (if (and (pairp ps) (pairp edges) (xa-air-hi-edges-arity-p edges (xa-list-len ps)))
+                 (xa-air-u64p-jedge edges ps (car edges) ps cset jcands rdeps wl valtbl blocks dkmap)
+                 (let ((dr (xa-air-u64p-jdrop-ps ps jcands wl))) (list (car dr) rdeps (cdr dr))))))
+       (xa-air-u64p-jbuild (cdr reg-ids) hbid blocks emap cset (nth 0 r) (nth 1 r) (nth 2 r) valtbl dkmap)))))
 
 ;; Exact `O(B + E_args)` worklist greatest-fixpoint over non-header join params in `reg-ids` (zero fuel cap).
-(def- xa-air-u64p-jfix (reg-ids (hbid i64) (blocks vec) emap cset jcands valtbl dkmap)
+(def xa-air-u64p-jfix (reg-ids (hbid i64) (blocks vec) emap cset jcands valtbl dkmap)
   (if (fx= (map-len jcands) 0)
     jcands
     (let ((st (xa-air-u64p-jbuild reg-ids hbid blocks emap cset jcands (map) nil valtbl dkmap)))
       (xa-air-hi-drain-wl (nth 2 st) (nth 1 st) (nth 0 st)))))
 
 ;; Build index -> param-name map for `"val"` parameters of `ps`.
-(def- xa-air-u64p-val-pmap (ps (j i64) acc)
+(def xa-air-u64p-val-pmap (ps (j i64) acc)
   (if (null ps)
     acc
     (let ((p (car ps)))
@@ -1832,7 +1804,7 @@
             (t (xa-air-u64p-bedge-scan (cdr args) (fx+ j 1) vpm canon-m valtbl blocks dkmap (put bad-m j t) saw-m))))))))
 
 ;; Scan all back-edges `beds` in `O(|beds| * P)` total (zero `nth`).
-(def- xa-air-u64p-beds-scan (beds (np i64) vpm canon-m valtbl blocks dkmap bad-m saw-m)
+(def xa-air-u64p-beds-scan (beds (np i64) vpm canon-m valtbl blocks dkmap bad-m saw-m)
   (if (null beds)
     (cons bad-m saw-m)
     (let ((args (car beds)))
@@ -1841,34 +1813,24 @@
         (let ((r (xa-air-u64p-bedge-scan args 0 vpm canon-m valtbl blocks dkmap bad-m saw-m)))
           (xa-air-u64p-beds-scan (cdr beds) np vpm canon-m valtbl blocks dkmap (car r) (cdr r)))))))
 
-;; Walk one entry edge `args` linearly (`O(P)`), marking non-canonical slots in `need-m`.
-(def- xa-air-u64p-eedge-scan (args (j i64) (np i64) vpm bad-m saw-m valtbl blocks dkmap need-m)
-  (if (fx>= j np)
-    need-m
-    (let ((a (if (pairp args) (car args) nil))
-          (rem (if (pairp args) (cdr args) nil)))
-      (if (or (not (has vpm j)) (has bad-m j) (not (has saw-m j)) (has need-m j))
-        (xa-air-u64p-eedge-scan rem (fx+ j 1) np vpm bad-m saw-m valtbl blocks dkmap need-m)
-        (let* ((tg (if (null a) nil (xa-air-v-op-tag a)))
-               (nc (or (null a)
-                       (and (null (xa-word-u64-const-canon a valtbl blocks dkmap))
-                            (not (and (eq tg 'var) (xa-word-u64-peel-prod-p (xa-air-v-op-arg1 a) valtbl blocks)))))))
-          (xa-air-u64p-eedge-scan rem (fx+ j 1) np vpm bad-m saw-m valtbl blocks dkmap
-            (if nc (put need-m j t) need-m)))))))
-
-;; Scan all outside entry edges `eeds` in `O(|eeds| * P)` total.
-(def- xa-air-u64p-eeds-scan (eeds (np i64) vpm bad-m saw-m valtbl blocks dkmap need-m)
-  (if (null eeds)
-    need-m
-    (xa-air-u64p-eeds-scan (cdr eeds) np vpm bad-m saw-m valtbl blocks dkmap
-      (xa-air-u64p-eedge-scan (car eeds) 0 np vpm bad-m saw-m valtbl blocks dkmap need-m))))
-
-;; Check whether any index in `ks` has `saw-m[j]`, not `bad-m[j]`, and (`no-eeds` or `need-m[j]`).
-(def- xa-air-u64p-any-ok-k (ks bad-m saw-m no-eeds need-m) -> bool
+;; Walk all outside entry edges `eeds` linearly (`O(|eeds| * P)`), marking non-canonical slots in `need-m`.
+(def- xa-air-u64p-eedge-scan (eeds args (j i64) (np i64) vpm bad-m saw-m valtbl blocks dkmap need-m)
   (cond
-    ((null ks) nil)
-    ((let ((j (car ks))) (and (not (has bad-m j)) (has saw-m j) (or no-eeds (has need-m j)))) t)
-    (t (xa-air-u64p-any-ok-k (cdr ks) bad-m saw-m no-eeds need-m))))
+    ((null eeds) need-m)
+    ((fx>= j np)
+     (let ((r (cdr eeds)))
+       (xa-air-u64p-eedge-scan r (if (pairp r) (car r) nil) 0 np vpm bad-m saw-m valtbl blocks dkmap need-m)))
+    (t
+     (let ((a (if (pairp args) (car args) nil))
+           (rem (if (pairp args) (cdr args) nil)))
+       (if (or (not (has vpm j)) (has bad-m j) (not (has saw-m j)) (has need-m j))
+         (xa-air-u64p-eedge-scan eeds rem (fx+ j 1) np vpm bad-m saw-m valtbl blocks dkmap need-m)
+         (let* ((tg (if (null a) nil (xa-air-v-op-tag a)))
+                (nc (or (null a)
+                        (and (null (xa-word-u64-const-canon a valtbl blocks dkmap))
+                             (not (and (eq tg 'var) (xa-word-u64-peel-prod-p (xa-air-v-op-arg1 a) valtbl blocks)))))))
+           (xa-air-u64p-eedge-scan eeds rem (fx+ j 1) np vpm bad-m saw-m valtbl blocks dkmap
+             (if nc (put need-m j t) need-m))))))))
 
 ;; True when any `"val"` parameter of header `hb` qualifies for peeling (`O((|beds| + |eeds|) * P)`).
 (def- xa-air-u64p-any-param (ps beds eeds canon-m valtbl blocks dkmap) -> bool
@@ -1880,14 +1842,8 @@
         (if (null (car br))
           nil
           (let* ((bad-m (car br)) (saw-m (cdr br))
-                 (need-m (if (null eeds) (map) (xa-air-u64p-eeds-scan eeds np vpm bad-m saw-m valtbl blocks dkmap (map)))))
-            (xa-air-u64p-any-ok-k (map-keys vpm) bad-m saw-m (null eeds) need-m)))))))
-
-;; Build ascending sorted list of block IDs in `reg` across `b..nb-1`.
-(def- xa-air-u64p-reg-list ((b i64) (nb i64) reg acc)
-  (if (fx>= b nb)
-    (reverse acc)
-    (xa-air-u64p-reg-list (fx+ b 1) nb reg (if (has reg b) (cons b acc) acc))))
+                 (need-m (if (null eeds) (map) (xa-air-u64p-eedge-scan eeds (car eeds) 0 np vpm bad-m saw-m valtbl blocks dkmap (map)))))
+            (map-fold (lambda (ok j _v) (or ok (and (not (has bad-m j)) (has saw-m j) (or (null eeds) (has need-m j))))) nil vpm)))))))
 
 ;; Build `(bmap . vmap)` renaming only blocks in `reg-ids`.
 (def- xa-air-u64p-maps (reg-ids (blocks vec) sfx bmap vmap)
@@ -1928,7 +1884,7 @@
     (reverse acc)
     (let* ((blk (vec-ref blocks (car reg-ids)))
            (bn (xa-sb-get-val (xa-air-blk-name blk) bmap))
-           (ps (xa-word-u64-peel-ps (xa-air-blk-params blk) vmap nil))
+           (ps (xa-word-u64-peel-ps (xa-air-blk-params blk) vmap t nil))
            (is (xa-word-u64-peel-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) bmap vmap nil))
            (tm (xa-air-blk-term blk))
            (ntm (if (null tm) nil
@@ -1948,7 +1904,7 @@
              (reg (xa-air-u64p-reach-bfs (list hbid) blocks blkidx hbid (map))))
         (if (or (null reg) (fx< (map-len reg) 1))
           nil
-          (let* ((reg-ids (xa-air-u64p-reg-list 0 nb reg nil))
+          (let* ((reg-ids (xa-air-u64pre-cand-p2j nil 0 nb reg nil nil))
                  (cr (xa-air-u64p-check-reg reg-ids hbid hname blocks irefs nil)))
             (if (or (null (car cr)) (null (cdr cr)))
               nil
@@ -2020,93 +1976,66 @@
 
 ;; Add renamed instruction destinations in `insts[i..n-1]` to `vmap`.
 (def- xa-word-u64-peel-add-is (insts i n sfx vmap)
-  (if (fx>= i n)
-    vmap
+  (if (fx>= i n) vmap
     (xa-word-u64-peel-add-is insts (fx+ i 1) n sfx
       (xa-word-u64-peel-add-ps (xa-air-inst-dsts (vec-ref insts i)) sfx vmap))))
 
-;; Rename peer references inside fact list `fs` through `vmap` (dropping any peer fact whose peer is absent).
-(def- xa-word-u64-peel-facts (fs vmap acc)
+;; Rename peer references inside fact list `fs` through `vmap` (`keep-p` preserves missing peers, nil drops them).
+(def xa-word-u64-peel-facts (fs vmap keep-p acc)
   (if (null fs)
     (reverse acc)
     (let ((f (car fs)))
       (cond
-        ((not (xa-air-fact-peer-p f)) (xa-word-u64-peel-facts (cdr fs) vmap (cons f acc)))
+        ((not (xa-air-fact-peer-p f)) (xa-word-u64-peel-facts (cdr fs) vmap keep-p (cons f acc)))
         ((equal (car f) "len-of")
          (let ((nv (xa-sb-get-val (nth 1 f) vmap)))
-           (xa-word-u64-peel-facts (cdr fs) vmap (if (null nv) acc (cons (list "len-of" nv) acc)))))
-        (t (xa-word-u64-peel-facts (cdr fs) vmap acc))))))
-
-;; Rename a flat operand list (no nested `blk-ref`/`sw-arm`, e.g., `blk-ref` argument list) through `vmap`.
-(def- xa-word-u64-peel-vops (ops vmap acc)
-  (if (null ops)
-    (reverse acc)
-    (let ((o (car ops)))
-      (xa-word-u64-peel-vops (cdr ops) vmap
-        (cons (if (and (pairp o) (eq (car o) 'var))
-                (let ((nv (xa-sb-get-val (nth 1 o) vmap))) (if (null nv) o (xa-air-vop nv)))
-                o)
-              acc)))))
-
-;; Rename one `blk-ref` operand through `bmap`/`vmap` (`full-p` = clone; nil = redirect `e-name` only).
-(def- xa-word-u64-peel-bref (o bmap vmap e-name full-p)
-  (let* ((tn (nth 1 o))
-         (nt (if (or full-p (equal tn e-name)) (xa-sb-get-val tn bmap) tn))
-         (na (if full-p (xa-word-u64-peel-vops (nth 2 o) vmap nil) (nth 2 o))))
-    (list 'blk-ref (if (null nt) tn nt) na)))
+           (xa-word-u64-peel-facts (cdr fs) vmap keep-p
+             (cond ((not (null nv)) (cons (list "len-of" nv) acc)) (keep-p (cons f acc)) (t acc)))))
+        (t (xa-word-u64-peel-facts (cdr fs) vmap keep-p acc))))))
 
 ;; Rename operand list `ops` through `bmap` and `vmap` (`full-p` = clone; nil = redirect `e-name` only).
 (def- xa-word-u64-peel-ops (ops bmap vmap e-name full-p acc)
   (if (null ops)
     (reverse acc)
-    (let ((o (car ops)))
-      (cond
-        ((and full-p (pairp o) (eq (car o) 'var))
-         (let ((nv (xa-sb-get-val (nth 1 o) vmap)))
-           (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p (cons (if (null nv) o (xa-air-vop nv)) acc))))
-        ((and (pairp o) (eq (car o) 'blk-ref))
-         (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p
-           (cons (xa-word-u64-peel-bref o bmap vmap e-name full-p) acc)))
-        ((and (pairp o) (eq (car o) 'sw-arm))
-         (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p
-           (cons (list 'sw-arm (nth 1 o) (xa-word-u64-peel-bref (nth 2 o) bmap vmap e-name full-p)) acc)))
-        (t (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p (cons o acc)))))))
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o)) (b (if (eq tg 'sw-arm) (nth 2 o) o)))
+      (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p
+        (cons (if (or (eq tg 'blk-ref) (eq tg 'sw-arm))
+                (let* ((tn (nth 1 b)) (nt (if (or full-p (equal tn e-name)) (xa-sb-get-val tn bmap) nil))
+                       (nb (list 'blk-ref (if (null nt) tn nt)
+                                 (if full-p (xa-air-u64pre-args (nth 2 b) 0 nil vmap nil) (nth 2 b)))))
+                  (if (eq tg 'sw-arm) (list 'sw-arm (nth 1 o) nb) nb))
+                (car (xa-air-u64pre-args (list o) 0 nil vmap nil)))
+              acc)))))
 
-;; Clone block parameter list `ps` through `vmap`.
-(def- xa-word-u64-peel-ps (ps vmap acc)
+;; Clone block parameter or instruction destination list `ps` through `vmap` (`with-f` = include remapped facts).
+(def- xa-word-u64-peel-ps (ps vmap with-f acc)
   (if (null ps)
     (reverse acc)
-    (let* ((p (car ps)) (nv (xa-sb-get-val (nth 0 p) vmap)))
-      (xa-word-u64-peel-ps (cdr ps) vmap
-        (cons (list (if (null nv) (nth 0 p) nv) (nth 1 p) (xa-word-u64-peel-facts (nth 2 p) vmap nil)) acc)))))
+    (let* ((p (car ps)) (nv (xa-sb-get-val (nth 0 p) vmap)) (nm (if (null nv) (nth 0 p) nv)))
+      (xa-word-u64-peel-ps (cdr ps) vmap with-f
+        (cons (if with-f (list nm (nth 1 p) (xa-word-u64-peel-facts (nth 2 p) vmap nil nil)) (list nm (nth 1 p))) acc)))))
 
 ;; Clone instruction vector `insts[i..n-1]` through `bmap` and `vmap`, returning an instruction list.
 (def- xa-word-u64-peel-is (insts i n bmap vmap acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((ins (vec-ref insts i))
-           (nds (xa-word-u64-peel-ds (xa-air-inst-dsts ins) vmap nil))
+           (nds (xa-word-u64-peel-ps (xa-air-inst-dsts ins) vmap nil nil))
            (nargs (xa-word-u64-peel-ops (xa-air-inst-args ins) bmap vmap "" t nil))
-           (nfs (xa-word-u64-peel-facts (xa-air-inst-facts ins) vmap nil)))
+           (nfs (xa-word-u64-peel-facts (xa-air-inst-facts ins) vmap nil nil)))
       (xa-word-u64-peel-is insts (fx+ i 1) n bmap vmap
         (cons (xa-air-mk-inst nds (xa-air-inst-op ins) nargs nfs (xa-air-inst-src ins) (xa-air-inst-attrs ins)) acc)))))
-
-;; Clone instruction destination list `ds` through `vmap`.
-(def- xa-word-u64-peel-ds (ds vmap acc)
-  (if (null ds)
-    (reverse acc)
-    (let* ((d (car ds)) (nv (xa-sb-get-val (nth 0 d) vmap)))
-      (xa-word-u64-peel-ds (cdr ds) vmap (cons (list (if (null nv) (nth 0 d) nv) (nth 1 d)) acc)))))
 
 ;; Peel 1 entry iteration of a clean single-entry `u64` loop region (generalized across entry guards and join updates).
 (def xa-word-u64-peel-entry (fn dkmap) (xa-air-u64-peel-entry fn dkmap))
 
-;; Generalized Pass A entry peel for any clean single-entry loop region (<= 32 loop blocks) carrying a canonical
-;; `u64` accumulator (including public `def` guarded loops and `if`/`cond` join-updated accumulators).
+;; Generalized Pass A entry peel for any clean single-entry loop region carrying a canonical `u64` accumulator:
+;; tries the zero-clone block-0 preheader first (any block count, `-Os` included), then the <= 32-block clone peel
+;; (never at `-Os`) for public exits.
 (def xa-air-u64-peel-entry (fn dkmap)
-  (let* ((blocks (xa-air-fn-blocks fn)) (nb (if (vecp blocks) (vec-len blocks) 0)))
-    (if (or (fx< nb 1) (fx> nb 96)
-            (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0)))
+    (if (or (fx< nb 1)
             (and (not (null dkmap))
                  (or (xa-sb-has-p "$no-u64" dkmap) (xa-sb-has-p "$no-u64-call" dkmap))))
       fn
@@ -2115,10 +2044,20 @@
                  (not (xa-air-u64r-has-call-blks blocks 0 nb rcc-m)))
           fn
           (let* ((blkidx (xa-air-fn-blkidx fn))
-                 (ps (xa-air-u64p-prescan blocks 0 nb blkidx (map) (map))))
+                 (valtbl (xa-air-fn-valtbl fn))
+                 (ps (xa-air-u64p-prescan blocks 0 nb 0 blkidx (map) (map))))
             (if (fx= (map-len (cdr ps)) 0)
               fn
-              (xa-air-u64p-scan-hdrs fn blocks 0 nb blkidx (xa-air-fn-valtbl fn) (car ps) (cdr ps) dkmap))))))))
+              (let* ((pre (if (has (cdr ps) 0)
+                            (xa-air-u64pre-try-b0 fn blocks nb blkidx valtbl (car ps) dkmap rcc-m)
+                            nil))
+                     (os-p (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size")))
+                (cond
+                  ((and (pairp pre) (car pre)) (cdr pre))
+                  ((or (fx> nb 96) os-p) (if (pairp pre) (cdr pre) fn))
+                  (t
+                   (let ((cp (xa-air-u64p-scan-hdrs fn blocks 0 nb blkidx valtbl (car ps) (cdr ps) dkmap)))
+                     (if (and (eq cp fn) (pairp pre)) (cdr pre) cp))))))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Section 6: Inline `slice-ref` and `slice-u64-at` H2L Lowering
@@ -2178,41 +2117,22 @@
     (xa-sb-get-val (str (xa-air-v-op-arg1 (car args))) rm)
     nil))
 
-;; True when any function in `fns` has forbidden module-wide attrs (`acr-preempt`, `freestanding`, `privileged`).
-(def- xa-air-u64r-mod-forbid-p (fns)
+;; Single-pass module scan returning `(list kind any-bi forbid-p)` where `kind` is `'rcc`, `'call`, `'cons`, or `'none`,
+;; `any-bi` is `t` iff any fn has an `h.is bigint` br, and `forbid-p` is `t` on `acr-preempt`/`freestanding`/`privileged`.
+(def- xa-air-u64r-mod-scan (fns any-cons call-k any-bi forbid-p)
   (if (null fns)
-    nil
-    (let ((at (xa-air-fn-attrs (car fns))))
-      (if (or (xa-air-v-has-attr-p at "acr-preempt")
-              (xa-air-v-has-attr-p at "freestanding")
-              (xa-air-v-has-attr-p at "privileged"))
-        t
-        (xa-air-u64r-mod-forbid-p (cdr fns))))))
-
-;; Single-pass module scan returning `(cons kind any-bi)` where `kind` is `'rcc` (a `-O2` non-`-Os` `mod-local` fn
-;; has a `u64` op), `'call` (some fn has a `u64` call, no `rcc` cand), `'cons` (some fn has a 64-bit consumer but
-;; zero `u64` calls), or `'none` (zero `u64`/consumer ops), and `any-bi` is `t` iff any fn has an `h.is bigint` br.
-(def- xa-air-u64r-mod-scan (fns any-cons any-call any-bi)
-  (if (null fns)
-    (cons (cond (any-call 'call) (any-cons 'cons) (t 'none)) any-bi)
-    (let* ((fn (car fns)) (bs (xa-air-fn-blocks fn)) (nb (if (vecp bs) (vec-len bs) 0))
+    (list (cond (forbid-p 'forbid) ((not (null call-k)) call-k) (any-cons 'cons) (t 'none)) any-bi forbid-p)
+    (let* ((fn (car fns)) (at (xa-air-fn-attrs fn))
+           (fb1 (or forbid-p (xa-air-v-has-attr-p at "acr-preempt")
+                    (xa-air-v-has-attr-p at "freestanding") (xa-air-v-has-attr-p at "privileged")))
+           (bs (xa-air-fn-blocks fn)) (nb (if (vecp bs) (vec-len bs) 0))
            (has-c (and (fx> nb 0) (xa-word-u64-has-cons-blks bs 0 nb)))
-           (has-u (and has-c (xa-word-u64-has-call-blks bs 0 nb))))
-      (if (and has-u
-               (let ((at (xa-air-fn-attrs fn)))
-                 (and (xa-air-v-has-attr-p at "loop-opt")
-                      (xa-air-v-has-attr-p at "mod-local")
-                      (not (xa-air-v-has-attr-p at "opt-size")))))
-        (cons 'rcc t)
-        (let ((bi1 (or any-bi (and (fx>= nb 6) (xa-air-hi-has-bigint-br-p bs 0 nb)))))
-          (xa-air-u64r-mod-scan (cdr fns) (or any-cons has-c) (or any-call has-u) bi1))))))
-
-;; True when every parameter in `ps` has type `"val"`.
-(def- xa-air-u64r-all-val-ps-p (ps)
-  (cond
-    ((null ps) t)
-    ((equal (str (nth 1 (car ps))) "val") (xa-air-u64r-all-val-ps-p (cdr ps)))
-    (t nil)))
+           (has-u (and has-c (xa-word-u64-has-call-blks bs 0 nb)))
+           (rcc1 (and has-u (xa-air-v-has-attr-p at "loop-opt")
+                      (xa-air-v-has-attr-p at "mod-local") (not (xa-air-v-has-attr-p at "opt-size"))))
+           (ck1 (cond ((eq call-k 'rcc) 'rcc) (rcc1 'rcc) (has-u 'call) (t call-k)))
+           (bi1 (or any-bi rcc1 (and (fx>= nb 6) (xa-air-hi-has-bigint-br-p bs 0 nb)))))
+      (xa-air-u64r-mod-scan (cdr fns) (or any-cons has-c) ck1 bi1 fb1))))
 
 ;; True when `blocks[b..nb)` has no handlers, `h.case`/`h.catch`/`h.arena`, `rt_fbip_*`, `tailcall`, or multi-ret.
 (def- xa-air-u64r-body-clean-p ((blocks vec) (b i64) (nb i64)) -> bool
@@ -2229,21 +2149,22 @@
         nil
         (xa-air-u64r-body-clean-p blocks (fx+ b 1) nb)))))
 
-;; Tail-recursive instruction cleanliness check for `u64-rcc` callee candidates.
-(def- xa-air-u64r-is-clean-p ((is vec) (i i64) (n i64)) -> bool
-  (if (fx>= i n)
-    t
-    (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
-           (ds (xa-air-inst-dsts ins))
-           (fbip (and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
-                      (string-eq-at (str (xa-air-v-op-arg1 (car as))) 0 "rt_fbip_"))))
-      (if (or fbip (equal op "h.case") (equal op "h.catch.enter") (equal op "h.catch.exit")
-              (equal op "h.arena.enter") (equal op "h.arena.exit")
-              (and (pairp ds) (pairp (cdr ds)))
-              (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "wproof")))
-              (fx> (map-len (xa-air-h2l-mark-inst-blkrefs as (map))) 0))
-        nil
-        (xa-air-u64r-is-clean-p is (fx+ i 1) n)))))
+;; Tail-recursive instruction cleanliness check (`i >= 0`) or all-`"val"` param check (`i < 0`) for `u64-rcc`.
+(def- xa-air-u64r-is-clean-p (is (i i64) (n i64)) -> bool
+  (cond
+    ((fx< i 0) (or (null is) (and (equal (str (nth 1 (car is))) "val") (xa-air-u64r-is-clean-p (cdr is) -1 0))))
+    ((fx>= i n) t)
+    (t (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+              (ds (xa-air-inst-dsts ins))
+              (fbip (and (equal op "call.rt") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym)
+                         (string-eq-at (str (xa-air-v-op-arg1 (car as))) 0 "rt_fbip_"))))
+         (if (or fbip (equal op "h.case") (equal op "h.catch.enter") (equal op "h.catch.exit")
+                 (equal op "h.arena.enter") (equal op "h.arena.exit")
+                 (and (pairp ds) (pairp (cdr ds)))
+                 (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "wproof")))
+                 (fx> (map-len (xa-air-h2l-mark-inst-blkrefs as (map))) 0))
+           nil
+           (xa-air-u64r-is-clean-p is (fx+ i 1) n))))))
 
 ;; True when function `fn` satisfies all structural closed-world `u64-rcc` callee gates.
 (def- xa-air-u64r-fn-elig-p (fn) -> bool
@@ -2264,7 +2185,7 @@
          (not (xa-air-v-has-attr-p at "wasm-compact")) (not (xa-air-v-has-attr-p at "wproof-body"))
          (not (xa-air-v-has-attr-p at "wproof-calls")) (not (xa-air-v-has-attr-p at "no-loop-vec"))
          (not (xa-air-v-has-attr-p at "poly-eff"))
-         (fx>= np 1) (fx<= np 6) (xa-air-u64r-all-val-ps-p ps)
+         (fx>= np 1) (fx<= np 6) (xa-air-u64r-is-clean-p ps -1 0)
          (pairp rs) (null (cdr rs)) (equal (str (car rs)) "val")
          (vecp bs) (fx> (vec-len bs) 0)
          (xa-word-u64-has-call-blks bs 0 (vec-len bs))
@@ -2282,21 +2203,21 @@
         ((eq (car o) 'sw-arm) (xa-air-u64r-mark-syms (cons (nth 2 o) (cdr ops)) esc))
         (t (xa-air-u64r-mark-syms (cdr ops) esc))))))
 
-;; Scan module `fns` collecting `(list esc-m tcalled-m called-m)` where `esc-m` marks true escapes (closures/call.u/data),
-;; `tcalled-m` marks direct `tailcall` targets (still closed-world for `fip`), and `called-m` marks direct `call` targets.
-(def- xa-air-u64r-scan-refs (fns esc tcalled called)
+;; Scan module `fns` collecting `(list esc-m tcalled-m called-m mv-m)` where `esc-m` marks true escapes (closures/call.u/data),
+;; `tcalled-m` marks direct `tailcall` targets, `called-m` marks direct `call` targets, and `mv-m` marks multi-ret calls.
+(def- xa-air-u64r-scan-refs (fns esc tcalled called mvm)
   (if (null fns)
-    (list esc tcalled called)
+    (list esc tcalled called mvm)
     (let* ((bs (xa-air-fn-blocks (car fns)))
-           (r (xa-air-u64r-scan-refs-blks bs 0 (vec-len bs) esc tcalled called)))
-      (xa-air-u64r-scan-refs (cdr fns) (nth 0 r) (nth 1 r) (nth 2 r)))))
+           (r (xa-air-u64r-scan-refs-blks bs 0 (vec-len bs) esc tcalled called mvm)))
+      (xa-air-u64r-scan-refs (cdr fns) (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)))))
 
 ;; Block loop for `xa-air-u64r-scan-refs`.
-(def- xa-air-u64r-scan-refs-blks ((bs vec) (b i64) (nb i64) esc tcalled called)
+(def- xa-air-u64r-scan-refs-blks ((bs vec) (b i64) (nb i64) esc tcalled called mvm)
   (if (fx>= b nb)
-    (list esc tcalled called)
+    (list esc tcalled called mvm)
     (let* ((blk (vec-ref bs b))
-           (ri (xa-air-u64r-scan-refs-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) esc called))
+           (ri (xa-air-u64r-scan-refs-is (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk)) esc called mvm))
            (tm (xa-air-blk-term blk))
            (top (if (null tm) "" (str (xa-air-term-op tm))))
            (ta (if (null tm) nil (xa-air-term-args tm)))
@@ -2306,21 +2227,21 @@
                  (is-tc (xa-air-u64r-mark-syms (cdr ta) (nth 0 ri)))
                  (t (xa-air-u64r-mark-syms ta (nth 0 ri)))))
            (tc1 (if is-tc (put tcalled (str (xa-air-v-op-arg1 (car ta))) t) tcalled)))
-      (xa-air-u64r-scan-refs-blks bs (fx+ b 1) nb e1 tc1 (nth 1 ri)))))
+      (xa-air-u64r-scan-refs-blks bs (fx+ b 1) nb e1 tc1 (nth 1 ri) (nth 2 ri)))))
 
-;; Instruction loop for `xa-air-u64r-scan-refs`: direct `call` marks callee in `called` (if arity-clean),
+;; Instruction loop for `xa-air-u64r-scan-refs`: direct `call` marks callee in `called` (and `mvm` if multi-ret),
 ;; while any other `imm-sym` occurrence (e.g. `h.clo.new`, `call.u`, non-callee arg) marks `esc`.
-(def- xa-air-u64r-scan-refs-is ((is vec) (i i64) (n i64) esc called)
+(def- xa-air-u64r-scan-refs-is ((is vec) (i i64) (n i64) esc called mvm)
   (if (fx>= i n)
-    (list esc called)
+    (list esc called mvm)
     (let* ((ins (vec-ref is i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
            (ds (xa-air-inst-dsts ins)))
       (if (and (equal op "call") (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
         (let* ((cn (str (xa-air-v-op-arg1 (car as))))
                (e1 (xa-air-u64r-mark-syms (cdr as) esc))
-               (e2 (if (and (pairp ds) (pairp (cdr ds))) (put e1 cn t) e1)))
-          (xa-air-u64r-scan-refs-is is (fx+ i 1) n e2 (put called cn t)))
-        (xa-air-u64r-scan-refs-is is (fx+ i 1) n (xa-air-u64r-mark-syms as esc) called)))))
+               (mv1 (if (and (pairp ds) (pairp (cdr ds))) (put mvm cn t) mvm)))
+          (xa-air-u64r-scan-refs-is is (fx+ i 1) n e1 (put called cn t) mv1))
+        (xa-air-u64r-scan-refs-is is (fx+ i 1) n (xa-air-u64r-mark-syms as esc) called mvm)))))
 
 ;; Seed `esc` with base names of any W13-C verified twin `__air_u_<name>` present in `fns` (and the twin itself)
 ;; so no certified base whose call sites may retarget to its val-typed twin at H2L can become a `u64-rcc` candidate.
@@ -2334,7 +2255,7 @@
           esc)))))
 
 ;; True when `nm` is a W13-C twin, twin-backed base, or caller with retargeted `wproof` sites in `wtbl`.
-(def- xa-air-u64r-wproof-p (nm wtbl) -> bool
+(def xa-air-u64r-wproof-p (nm wtbl) -> bool
   (if (null wtbl)
     nil
     (let ((e (xa-sb-get-val nm wtbl)))
@@ -2353,37 +2274,18 @@
         (xa-air-u64r-collect-cands (cdr fns) esc tcalled called wtbl dkmap (put acc nm (xa-air-h-fold-int-guards-fn fn dkmap)))
         (xa-air-u64r-collect-cands (cdr fns) esc tcalled called wtbl dkmap acc)))))
 
-;; Build node key `nm + "\t" + vnm` for whole-module `fip` worklist maps (AIR identifiers never contain `\t`).
-(def- xa-air-u64r-fkey (nm vnm) (xa-cat3 nm "\t" vnm))
-
-;; True when `fn` is a closed-world non-escaping `mod-local` function eligible for interprocedural `fip` entry seeding.
-(def- xa-air-u64r-fip-elig-p (fn nm esc (blocks vec) (nb i64) irefs) -> bool
-  (let ((at (xa-air-fn-attrs fn)))
-    (and (xa-air-v-has-attr-p at "mod-local")
-         (not (has esc nm))
-         (not (xa-str-in nm "main" "xa_main" "xa-cli-main"))
-         (not (xa-air-v-has-attr-p at "entry"))
-         (not (xa-air-v-has-attr-p at "ffi-export"))
-         (not (xa-air-v-has-attr-p at "leaf-exp"))
-         (fx> nb 0)
-         (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks 0)) "handler"))
-         (not (has irefs (xa-air-blk-name (vec-ref blocks 0)))))))
-
-;; Insert candidate names `ks` of function `nm` into global candidate set `gcands`.
-(def- xa-air-u64r-fip-add-ks (nm ks gcands)
-  (if (null ks)
-    gcands
-    (xa-air-u64r-fip-add-ks nm (cdr ks) (put gcands (xa-air-u64r-fkey nm (car ks)) t))))
-
-;; Insert non-seeded `"val"` entry params `ps` of function `nm` into `gcands`.
-(def- xa-air-u64r-fip-add-eps (nm ps iset gcands)
-  (if (null ps)
-    gcands
-    (let* ((p (car ps)) (pn (nth 0 p)))
-      (xa-air-u64r-fip-add-eps nm (cdr ps) iset
-        (if (and (equal (str (nth 1 p)) "val") (not (has iset pn)))
-          (put gcands (xa-air-u64r-fkey nm pn) t)
-          gcands)))))
+;; Insert candidate names `ks` (when `iset` is nil) or non-seeded `"val"` entry params `ks` (when `iset` is a map) into `gcands`.
+(def- xa-air-u64r-fip-add-gc (nm ks iset gcands)
+  (cond
+    ((null ks) gcands)
+    ((null iset)
+     (xa-air-u64r-fip-add-gc nm (cdr ks) nil (put gcands (xa-cat3 nm "\t" (car ks)) t)))
+    (t
+     (let* ((p (car ks)) (pn (nth 0 p)))
+       (xa-air-u64r-fip-add-gc nm (cdr ks) iset
+         (if (and (equal (str (nth 1 p)) "val") (not (has iset pn)))
+           (put gcands (xa-cat3 nm "\t" pn) t)
+           gcands))))))
 
 ;; Pass 1 of whole-module `fip`: scan each function ONCE (`O(N)`), seeding `finfo`, `ep-ps`, `ep-ar`, and `gcands`.
 (def- xa-air-u64r-fip-seed-fns (fns esc dkmap finfo ep-ps ep-ar gcands)
@@ -2397,10 +2299,16 @@
            (is0 (xa-air-hi-seed-diams ds (xa-air-hi-seed-ps (xa-air-fn-params fn) (map))))
            (sb (xa-air-hi-seed-blks blocks 0 nb emap irefs dkmap is0 (map)))
            (iset (car sb)) (bcands (cdr sb))
-           (gc1 (xa-air-u64r-fip-add-ks nm (map-keys bcands) gcands))
-           (elig (xa-air-u64r-fip-elig-p fn nm esc blocks nb irefs))
+           (gc1 (xa-air-u64r-fip-add-gc nm (map-keys bcands) nil gcands))
+           (at (xa-air-fn-attrs fn))
+           (elig (and (xa-air-v-has-attr-p at "mod-local") (not (has esc nm))
+                      (not (xa-str-in nm "main" "xa_main" "xa-cli-main"))
+                      (not (xa-air-v-has-attr-p at "entry")) (not (xa-air-v-has-attr-p at "ffi-export"))
+                      (not (xa-air-v-has-attr-p at "leaf-exp")) (fx> nb 0)
+                      (not (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks 0)) "handler"))
+                      (not (has irefs (xa-air-blk-name (vec-ref blocks 0))))))
            (fps (xa-air-fn-params fn))
-           (gc2 (if elig (xa-air-u64r-fip-add-eps nm fps iset gc1) gc1)))
+           (gc2 (if elig (xa-air-u64r-fip-add-gc nm fps iset gc1) gc1)))
       (xa-air-u64r-fip-seed-fns (cdr fns) esc dkmap
         (put finfo nm (list blocks nb emap iset cm))
         (if elig (put ep-ps nm fps) ep-ps)
@@ -2415,15 +2323,12 @@
       (cond
         ((eq tg 'imm-i) (list gcands rdeps wl))
         ((eq tg 'var)
-         (let* ((vn (xa-air-v-op-arg1 a)) (rv (xa-air-hi-root-var vn cm 8)))
+         (let* ((vn (xa-air-v-op-arg1 a)) (rv (xa-air-hi-root-var vn cm 8))
+                (kv (xa-cat3 nm "\t" vn)) (kr (xa-cat3 nm "\t" rv)))
            (cond
              ((or (has iset vn) (has iset rv)) (list gcands rdeps wl))
-             ((has gcands (xa-air-u64r-fkey nm vn))
-              (let ((kv (xa-air-u64r-fkey nm vn)))
-                (list gcands (put rdeps kv (cons target-k (get rdeps kv))) wl)))
-             ((has gcands (xa-air-u64r-fkey nm rv))
-              (let ((kr (xa-air-u64r-fkey nm rv)))
-                (list gcands (put rdeps kr (cons target-k (get rdeps kr))) wl)))
+             ((has gcands kv) (list gcands (put rdeps kv (cons target-k (get rdeps kv))) wl))
+             ((has gcands kr) (list gcands (put rdeps kr (cons target-k (get rdeps kr))) wl))
              (t (list (del gcands target-k) rdeps (cons target-k wl))))))
         (t (list (del gcands target-k) rdeps (cons target-k wl)))))))
 
@@ -2431,7 +2336,7 @@
 (def- xa-air-u64r-fip-edge (tgt-nm tgt-ps args src-nm iset cm gcands rdeps wl)
   (if (or (null tgt-ps) (null args))
     (list gcands rdeps wl)
-    (let* ((tk (xa-air-u64r-fkey tgt-nm (nth 0 (car tgt-ps))))
+    (let* ((tk (xa-cat3 tgt-nm "\t" (nth 0 (car tgt-ps))))
            (r (xa-air-u64r-fip-arg (car args) tk src-nm iset cm gcands rdeps wl)))
       (xa-air-u64r-fip-edge tgt-nm (cdr tgt-ps) (cdr args) src-nm iset cm (nth 0 r) (nth 1 r) (nth 2 r)))))
 
@@ -2439,7 +2344,7 @@
 (def- xa-air-u64r-fip-drop-ps (tgt-nm ps gcands wl)
   (if (null ps)
     (cons gcands wl)
-    (let ((tk (xa-air-u64r-fkey tgt-nm (nth 0 (car ps)))))
+    (let ((tk (xa-cat3 tgt-nm "\t" (nth 0 (car ps)))))
       (if (has gcands tk)
         (xa-air-u64r-fip-drop-ps tgt-nm (cdr ps) (del gcands tk) (cons tk wl))
         (xa-air-u64r-fip-drop-ps tgt-nm (cdr ps) gcands wl)))))
@@ -2516,7 +2421,7 @@
     acc
     (let* ((p (car ps)) (pn (nth 0 p))
            (ok (and (equal (str (nth 1 p)) "val")
-                    (or (has iset pn) (has gcands (xa-air-u64r-fkey nm pn))))))
+                    (or (has iset pn) (has gcands (xa-cat3 nm "\t" pn))))))
       (xa-air-u64r-fip-cand-ps nm (cdr ps) (fx+ j 1) iset gcands (if ok (put acc j t) acc)))))
 
 ;; Extract `fip-m` (`nm -> idx-set`) for all candidate names `ks` from converged `gcands`.
@@ -2527,13 +2432,15 @@
            (ps (if (has ep-ps nm) (xa-air-u64r-fip-cand-ps nm (xa-air-fn-params (get cands nm)) 0 (nth 3 fi) gcands (map)) (map))))
       (xa-air-u64r-fip-extract (cdr ks) cands finfo ep-ps gcands (if (fx= (map-len ps) 0) acc (put acc nm ps))))))
 
-;; Exact `O(N)` whole-module worklist greatest-fixpoint for proven-`"int"` entry parameters (including caller entry back-edges).
-(def- xa-air-u64r-fip-solve (fns ks cands esc dkmap)
+;; Exact `O(N)` whole-module worklist greatest-fixpoint for proven-`"int"` entry parameters across `cands` and `b0-cands`.
+(def- xa-air-u64r-fip-solve (fns ks cands b0-cands esc dkmap)
   (let* ((sd (xa-air-u64r-fip-seed-fns fns esc dkmap (map) (map) (map) (map)))
          (finfo (nth 0 sd)) (ep-ps (nth 1 sd)) (ep-ar (nth 2 sd)) (gc0 (nth 3 sd))
          (ed (xa-air-u64r-fip-edges-fns fns finfo ep-ps ep-ar gc0 (map) nil))
          (gc (xa-air-hi-drain-wl (nth 2 ed) (nth 1 ed) (nth 0 ed))))
-    (xa-air-u64r-fip-extract ks cands finfo ep-ps gc (map))))
+    (cons (if (null ks) (map) (xa-air-u64r-fip-extract ks cands finfo ep-ps gc (map)))
+          (if (fx= (map-len b0-cands) 0) (map)
+            (xa-air-u64r-fip-extract (map-keys b0-cands) b0-cands finfo ep-ps gc (map))))))
 
 ;; Pass 1 of linear `ruo` on one caller function: map `dst -> callee` for calls to `cands`, marking bad-arity calls.
 (def- xa-air-u64r-ruo-defs-is ((is vec) (i i64) (n i64) cands d2c bad-c)
@@ -2608,14 +2515,6 @@
            (r2 (if (null tm) r1 (xa-air-u64r-ruo-mark-ops (xa-air-term-args tm) d2c t (car r1) (cdr r1)))))
       (xa-air-u64r-ruo-uses-blks bs (fx+ b 1) nb d2c (car r2) (cdr r2)))))
 
-;; Any candidate call result dst in `dks` with 0 uses marks its callee in `bad-c` (matches R1 `seen` semantics).
-(def- xa-air-u64r-ruo-unused (dks d2c seen-d bad-c)
-  (if (null dks)
-    bad-c
-    (let ((dn (car dks)))
-      (xa-air-u64r-ruo-unused (cdr dks) d2c seen-d
-        (if (has seen-d dn) bad-c (put bad-c (get d2c dn) t))))))
-
 ;; Scan all module functions ONCE (`O(N)`) accumulating `bad-c` for candidates with any non-`u64` or unused call result.
 (def- xa-air-u64r-ruo-fns (fns cands bad-c)
   (if (null fns)
@@ -2626,23 +2525,9 @@
       (if (fx= (map-len d2c) 0)
         (xa-air-u64r-ruo-fns (cdr fns) cands bc1)
         (let* ((ur (xa-air-u64r-ruo-uses-blks bs 0 nb d2c (map) bc1))
-               (bc2 (xa-air-u64r-ruo-unused (map-keys d2c) d2c (car ur) (cdr ur))))
+               (seen-d (car ur))
+               (bc2 (map-fold (lambda (a dn cn) (if (has seen-d dn) a (put a cn t))) (cdr ur) d2c)))
           (xa-air-u64r-ruo-fns (cdr fns) cands bc2))))))
-
-;; Filter `ks` to candidates NOT in `bad-c`.
-(def- xa-air-u64r-ruo-keep (ks bad-c acc)
-  (if (null ks)
-    acc
-    (let ((nm (car ks)))
-      (xa-air-u64r-ruo-keep (cdr ks) bad-c (if (has bad-c nm) acc (put acc nm t))))))
-
-;; Single-pass `O(N)` module-wide `ruo-m` builder (replaces `O(K * N + C * I)` per-candidate rescan).
-(def- xa-air-u64r-build-ruo (ks cands fns)
-  (xa-air-u64r-ruo-keep ks (xa-air-u64r-ruo-fns fns cands (map)) (map)))
-
-;; Node keys for the `u64-rcc` `(pmap, ret-m)` worklist: param node `P\tnm\tj` and return node `R\tnm`.
-(def- xa-air-u64r-pkey (nm (j i64)) (xa-cat4 "P\t" nm "\t" (str j)))
-(def- xa-air-u64r-rkey (nm) (cat "R\t" nm))
 
 ;; Build `pnm -> j` map for candidate entry params whose index is in `fip`.
 (def- xa-air-u64r-build-p2j (ps (j i64) fip acc)
@@ -2652,16 +2537,12 @@
       (if (has fip j) (put acc (nth 0 (car ps)) j) acc))))
 
 ;; Seed initial active node set `{P(nm, j), R(nm)}` across all candidates `ks`.
-(def- xa-air-u64r-sol-seed-ps (nm js active)
-  (if (null js) active (xa-air-u64r-sol-seed-ps nm (cdr js) (put active (xa-air-u64r-pkey nm (car js)) t))))
-
-(def- xa-air-u64r-sol-seed (ks fip-m active)
-  (if (null ks)
-    active
-    (let* ((nm (car ks)) (fip (get fip-m nm))
-           (a1 (put active (xa-air-u64r-rkey nm) t)))
-      (xa-air-u64r-sol-seed (cdr ks) fip-m
-        (if (null fip) a1 (xa-air-u64r-sol-seed-ps nm (map-keys fip) a1))))))
+(def- xa-air-u64r-sol-seed (ks fip-m js nm active)
+  (cond
+    ((pairp js) (xa-air-u64r-sol-seed ks fip-m (cdr js) nm (put active (xa-cat4 "P\t" nm "\t" (str (car js))) t)))
+    ((null ks) active)
+    (t (let* ((cn (car ks)) (fip (get fip-m cn)))
+         (xa-air-u64r-sol-seed (cdr ks) fip-m (if (null fip) nil (map-keys fip)) cn (put active (cat "R\t" cn) t))))))
 
 ;; Pre-scan one candidate's instructions `is[i..n)` collecting `ucnt`, direct canonical `fp-rt`, and call `fp-call`.
 (def- xa-air-u64r-sol-pre-is ((is vec) (i i64) (n i64) cands ucnt fp-rt fp-call)
@@ -2717,7 +2598,7 @@
         (let ((j (get p2j (nth 1 a))))
           (if (null j)
             (xa-air-u64r-sol-pos-args (cdr args) (fx+ k 1) tgt-nm nm p2j active bad-j saw-j rdeps)
-            (let ((ck (xa-air-u64r-pkey tgt-nm k)) (pk (xa-air-u64r-pkey nm j)))
+            (let ((ck (xa-cat4 "P\t" tgt-nm "\t" (str k))) (pk (xa-cat4 "P\t" nm "\t" (str j))))
               (if (has active ck)
                 (xa-air-u64r-sol-pos-args (cdr args) (fx+ k 1) tgt-nm nm p2j active bad-j (put saw-j j t)
                   (if (equal ck pk) rdeps (put rdeps ck (cons pk (get rdeps ck)))))
@@ -2771,25 +2652,25 @@
   (if (not (and (pairp targs) (null (cdr targs))))
     (let ((mr (xa-air-u64r-sol-mark-ops targs p2j t bad-j saw-j)))
       (list (car mr) (cdr mr) rdeps t t))
-    (let* ((a (car targs)) (rk (xa-air-u64r-rkey nm))
+    (let* ((a (car targs)) (rk (cat "R\t" nm))
            (is-v (eq (xa-air-v-op-tag a) 'var))
            (vn (if is-v (xa-air-v-op-arg1 a) nil))
            (pj (if is-v (get p2j vn) nil))
            (b1 (if (and (not (null pj)) (not ruo-p)) (put bad-j pj t) bad-j))
            (rd1 (if (and (not (null pj)) ruo-p)
-                  (let ((pk (xa-air-u64r-pkey nm pj))) (put rdeps rk (cons pk (get rdeps rk))))
+                  (let ((pk (xa-cat4 "P\t" nm "\t" (str pj)))) (put rdeps rk (cons pk (get rdeps rk))))
                   rdeps))
            (rr (cond
                  ((eq (xa-word-u64-const-canon a valtbl bs dkmap) 'fix) (cons rd1 ret-bad))
                  ((not is-v) (cons rd1 t))
                  ((and (has fp-rt vn) (fx<= (xa-air-hi-cnt ucnt vn) 1)) (cons rd1 ret-bad))
                  ((and (has fp-call vn) (fx<= (xa-air-hi-cnt ucnt vn) 1))
-                  (let ((crk (xa-air-u64r-rkey (get fp-call vn))))
+                  (let ((crk (cat "R\t" (get fp-call vn))))
                     (if (has active crk)
                       (cons (if (equal crk rk) rd1 (put rd1 crk (cons rk (get rd1 crk)))) ret-bad)
                       (cons rd1 t))))
                  ((and ruo-p (not (null pj)))
-                  (let ((pk (xa-air-u64r-pkey nm pj)))
+                  (let ((pk (xa-cat4 "P\t" nm "\t" (str pj))))
                     (if (has active pk) (cons (put rd1 pk (cons rk (get rd1 pk))) ret-bad) (cons rd1 t))))
                  (t (cons rd1 t)))))
       (list b1 saw-j (car rr) (cdr rr) t))))
@@ -2821,7 +2702,7 @@
 (def- xa-air-u64r-sol-drop-ps (nm js bad-j saw-j active wl)
   (if (null js)
     (cons active wl)
-    (let* ((j (car js)) (pk (xa-air-u64r-pkey nm j)))
+    (let* ((j (car js)) (pk (xa-cat4 "P\t" nm "\t" (str j))))
       (if (and (has active pk) (or (has bad-j j) (not (has saw-j j))))
         (xa-air-u64r-sol-drop-ps nm (cdr js) bad-j saw-j (del active pk) (cons pk wl))
         (xa-air-u64r-sol-drop-ps nm (cdr js) bad-j saw-j active wl)))))
@@ -2839,33 +2720,26 @@
                  (nth 0 pre) (nth 1 pre) (nth 2 pre) (xa-air-fn-valtbl fn) dkmap
                  active (map) (map) rdeps nil nil))
            (dp (xa-air-u64r-sol-drop-ps nm (map-keys fip) (nth 0 sr) (nth 1 sr) active wl))
-           (rk (xa-air-u64r-rkey nm))
+           (rk (cat "R\t" nm))
            (drop-r (and (has (car dp) rk) (or (nth 3 sr) (not (nth 4 sr)))))
            (act1 (if drop-r (del (car dp) rk) (car dp)))
            (wl1 (if drop-r (cons rk (cdr dp)) (cdr dp))))
       (xa-air-u64r-sol-scan-fns (cdr ks) cands fip-m ruo-m dkmap act1 (nth 2 sr) wl1))))
-
-;; Extract kept param indices `{j -> t}` for candidate `nm` from converged `active`.
-(def- xa-air-u64r-sol-keep-ps (nm js active acc)
-  (if (null js)
-    acc
-    (let ((j (car js)))
-      (xa-air-u64r-sol-keep-ps nm (cdr js) active
-        (if (has active (xa-air-u64r-pkey nm j)) (put acc j t) acc)))))
 
 ;; Extract solved `(pmap . ret-m)` for all candidates `ks` from converged `active`.
 (def- xa-air-u64r-sol-extract (ks fip-m active pmap ret-m)
   (if (null ks)
     (cons pmap ret-m)
     (let* ((nm (car ks)) (fip (get fip-m nm))
-           (ps (if (null fip) (map) (xa-air-u64r-sol-keep-ps nm (map-keys fip) active (map)))))
+           (ps (if (null fip) (map)
+                 (map-fold (lambda (a j _v) (if (has active (xa-cat4 "P\t" nm "\t" (str j))) (put a j t) a)) (map) fip))))
       (xa-air-u64r-sol-extract (cdr ks) fip-m active
         (if (fx= (map-len ps) 0) pmap (put pmap nm ps))
-        (if (has active (xa-air-u64r-rkey nm)) (put ret-m nm t) ret-m)))))
+        (if (has active (cat "R\t" nm)) (put ret-m nm t) ret-m)))))
 
 ;; Exact `O(N)` worklist greatest-fixpoint solver for `(pmap . ret-m)` across all candidate functions (zero fuel cap).
 (def- xa-air-u64r-solve-wl (ks cands fip-m ruo-m dkmap)
-  (let* ((act0 (xa-air-u64r-sol-seed ks fip-m (map)))
+  (let* ((act0 (xa-air-u64r-sol-seed ks fip-m nil nil (map)))
          (st (xa-air-u64r-sol-scan-fns ks cands fip-m ruo-m dkmap act0 (map) nil))
          (act (xa-air-hi-drain-wl (nth 2 st) (nth 1 st) (nth 0 st))))
     (xa-air-u64r-sol-extract ks fip-m act (map) (map))))
@@ -2880,41 +2754,49 @@
 (def- xa-air-u64r-build-map (ks cands pmap ret-m acc)
   (if (null ks)
     acc
-    (let* ((nm (car ks)) (fn (get cands nm))
-           (ps (let ((m (get pmap nm))) (if (null m) (map) m)))
-           (rp (has ret-m nm)))
-      (if (and (fx= (map-len ps) 0) (not rp))
-        (xa-air-u64r-build-map (cdr ks) cands pmap ret-m acc)
-        (let* ((preps (xa-air-u64r-preps (xa-air-fn-params fn) 0 ps nil))
-               (rreps (if rp '("i64") '("val")))
-               (abiv (list '(raw-mv) (cons 'params preps) (cons 'rets rreps))))
-          (xa-air-u64r-build-map (cdr ks) cands pmap ret-m (put acc nm (list ps rp abiv))))))))
+    (let* ((nm (car ks)) (m (get pmap nm)) (ps (if (null m) (map) m)) (rp (has ret-m nm)))
+      (xa-air-u64r-build-map (cdr ks) cands pmap ret-m
+        (if (and (fx= (map-len ps) 0) (not rp))
+          acc
+          (put acc nm (list ps rp (list '(raw-mv) (cons 'params (xa-air-u64r-preps (xa-air-fn-params (get cands nm)) 0 ps nil))
+                                        (cons 'rets (if rp '("i64") '("val")))))))))))
 
-;; Whole-module closed-world `def-` unboxed `u64` calling-convention analyzer: attaches `"$u64rcc"` to `dkmap`
-;; when at least one non-escaping `mod-local` `-O2` helper qualifies, `"$no-u64"` when the entire module has zero
-;; `u64`/64-bit-consumer ops, and `"$no-bi"` when no fn has `h.is bigint` (O(1) fast-skip for H/H2L passes).
+;; Whole-module closed-world `def-` unboxed `u64` calling-convention & block-0 loop analyzer: attaches `"$u64rcc"`
+;; and `"$b"` (`(b0-fip . b0-cu)`) to `dkmap`, `"$no-u64"` when the entire module has zero `u64`/64-bit-consumer
+;; ops, and `"$no-bi"` when no fn has `h.is bigint` (O(1) fast-skip for H/H2L passes).
 (def xa-air-u64-rcc-attach-dk (fns dkmap)
   (if (null fns)
     dkmap
-    (let* ((sr (xa-air-u64r-mod-scan fns nil nil nil))
-           (ms (car sr))
-           (dk0 (if (cdr sr) dkmap (xa-sb-put "$no-bi" t (if (null dkmap) (map) dkmap)))))
+    (let* ((sr (xa-air-u64r-mod-scan fns nil nil nil nil))
+           (ms (nth 0 sr))
+           (dk0 (if (nth 1 sr) dkmap (xa-sb-put "$no-bi" t (if (null dkmap) (map) dkmap)))))
       (cond
         ((eq ms 'none) (xa-sb-put "$no-u64" t (if (null dk0) (map) dk0)))
         ((eq ms 'cons) (xa-sb-put "$no-u64-call" t (if (null dk0) (map) dk0)))
-        ((or (not (eq ms 'rcc)) (xa-air-u64r-mod-forbid-p fns)) dk0)
+        ((or (nth 2 sr) (and (not (eq ms 'rcc)) (not (eq ms 'call)))) dk0)
         (t
          (let* ((dk (if (null dk0) (map) dk0))
                 (wtbl (xa-air-wproof-tbl dk))
                 (esc0 (xa-air-u64r-seed-twins fns (map)))
-                (refs (xa-air-u64r-scan-refs fns esc0 (map) (map)))
-                (esc (nth 0 refs)) (tcalled (nth 1 refs)) (called (nth 2 refs))
-                (cands (xa-air-u64r-collect-cands fns esc tcalled called wtbl dk (map))))
-           (if (fx= (map-len cands) 0)
+                (refs (xa-air-u64r-scan-refs fns esc0 (map) (map) (map)))
+                (esc (nth 0 refs)) (tcalled (nth 1 refs)) (called (nth 2 refs)) (mvm (nth 3 refs))
+                (esc-rcc (map-fold (lambda (a k _v) (put a k t)) esc mvm))
+                (cands (if (eq ms 'rcc) (xa-air-u64r-collect-cands fns esc-rcc tcalled called wtbl dk (map)) (map)))
+                (b0-cands (xa-air-u64pre-collect-b0 fns esc tcalled called wtbl (map))))
+           (if (and (fx= (map-len cands) 0) (fx= (map-len b0-cands) 0))
              dk0
              (let* ((ks (map-keys cands))
-                    (fip-m (xa-air-u64r-fip-solve fns ks cands esc dk))
-                    (ruo-m (xa-air-u64r-build-ruo ks cands fns))
-                    (sol (xa-air-u64r-solve-wl ks cands fip-m ruo-m dk))
-                    (rm (xa-air-u64r-build-map ks cands (car sol) (cdr sol) (map))))
-               (if (fx= (map-len rm) 0) dk0 (xa-sb-put "$u64rcc" rm dk))))))))))
+                    (fp (xa-air-u64r-fip-solve fns ks cands b0-cands esc dk))
+                    (fip-m (car fp))
+                    (b0-fip (cdr fp))
+                    (rm (if (null ks) (map)
+                          (let* ((bad-c (xa-air-u64r-ruo-fns fns cands (map)))
+                                 (ruo-m (map-fold (lambda (a k _v) (if (has bad-c k) a (put a k t))) (map) cands))
+                                 (sol (xa-air-u64r-solve-wl ks cands fip-m ruo-m dk)))
+                            (xa-air-u64r-build-map ks cands (car sol) (cdr sol) (map)))))
+                    (dk1 (if (fx= (map-len rm) 0) dk (xa-sb-put "$u64rcc" rm dk)))
+                    (b0-cu (if (fx= (map-len b0-fip) 0) (map)
+                             (xa-air-u64pre-cu-solve fns b0-cands b0-fip (map) dk1 (vec) 0 0 0 nil))))
+               (if (fx= (map-len b0-fip) 0)
+                 (if (fx= (map-len rm) 0) dk0 dk1)
+                 (xa-sb-put "$b" (cons b0-fip b0-cu) dk1))))))))))

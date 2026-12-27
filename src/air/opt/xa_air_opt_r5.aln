@@ -520,15 +520,6 @@
         (xa-air-r5ua-fold-ge0-blks blks (fx+ b 1) nb idom pc it ult-d
           (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)
         (xa-air-r5ua-fold-ge0-blks blks (fx+ b 1) nb idom pc it ult-d (cons blk acc) chg)))))
-;; In-place `!map` SSA use-counter over non-cold blocks.
-(def- xa-air-r5ua-hot-uc-u ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (m !map)) -> !map
-  (cond ((fx< i ni) (xa-air-r5ua-hot-uc-u blks b nb iv (fx+ i 1) ni (xa-air-r5-uc-ops-u (vec-ref (vec-ref iv i) 3) m)))
-        ((fx>= b nb) m)
-        (t (let ((blk (vec-ref blks b)))
-             (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") (xa-air-r5ua-hot-uc-u blks (fx+ b 1) nb (vec) 0 0 m)
-               (let* ((is (vec-ref blk 4)) (tm (vec-ref blk 5))
-                      ((m1 !map) (if (null tm) m (xa-air-r5-uc-ops-u (vec-ref tm 2) m))))
-                 (xa-air-r5ua-hot-uc-u blks (fx+ b 1) nb is 0 (vec-len is) m1)))))))
 ;; Build local substitution map and `(l.shl s 3)` rematerialization list for one cold block with monotone fresh IDs.
 (def- xa-air-r5ua-remat-pairs (ps vt (seq i64) sm ins-acc)
   (if (null ps) (list seq sm ins-acc)

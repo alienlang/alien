@@ -1769,7 +1769,7 @@
       (cond ((and (not (null v0)) (not (null k1))) (cons v0 k1))
             ((and (not (null v1)) (not (null k0))) (cons v1 k0))
             (t nil)))))
-;; `(var . k)` for `(l.shl|l.shr|l.sar v k)` matching predicate `sh-ok` (0=shl, 1=shr/sar), else nil.
+;; `(var . k)` for `(l.shl|l.shr|l.sar v k)` matching predicate `sh-ok` (0=shl, 1=shr/sar), else nil (`k` outside 0..63 never matches).
 (def- xa-air-bsw-sh-vk (ins dir)
   (let ((op (xa-air-bsw-op ins)))
     (if (not (if (fx= dir 0) (equal op "l.shl") (or (equal op "l.shr") (equal op "l.sar"))))
@@ -1777,7 +1777,7 @@
       (let* ((as (xa-air-inst-args ins))
              (v (if (fx= (xa-list-len as) 2) (xa-air-vsum-var (nth 0 as)) nil))
              (k (if (fx= (xa-list-len as) 2) (xa-air-vsum-imm (nth 1 as)) nil)))
-        (if (and (not (null v)) (not (null k))) (cons v k) nil)))))
+        (if (and (not (null v)) (numberp k) (>= k 0) (< k 64)) (cons v k) nil)))))
 ;; Type string of SSA operand `o`, checking newly emitted `defs` before `valtbl`.
 (def- xa-air-bsw-op-ty (o defs valtbl)
   (let* ((vn (xa-air-vsum-var o)) (di (if (null vn) nil (get defs vn))))

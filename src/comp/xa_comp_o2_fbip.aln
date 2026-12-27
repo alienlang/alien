@@ -2200,20 +2200,6 @@
              (cons lt1 g1))))
         (t (cons lt-m ge0-m))))))
 
-;; True when every `(key . blk-ref)` pair in `arms` branches to the exact same `tref` (distinct from `dref`).
-(def- xa-air-opt-af-same-tgt-p (arms tref)
-  (cond
-    ((null arms) t)
-    ((equal (cdr (car arms)) tref) (xa-air-opt-af-same-tgt-p (cdr arms) tref))
-    (t nil)))
-
-;; Return the last key of non-empty ascending sorted `arms`.
-(def- xa-air-opt-af-last-key (arms) (if (null (cdr arms)) (car (car arms)) (xa-air-opt-af-last-key (cdr arms))))
-
-;; True when every key in `arms` is an exact multiple of 8 (tagged fixnum constants).
-(def- xa-air-opt-af-all-m8-p (arms)
-  (cond ((null arms) t) ((= (mod (car (car arms)) 8) 0) (xa-air-opt-af-all-m8-p (cdr arms))) (t nil)))
-
 ;; True when `i64` `scrut` is proven tag-0 (multiple of 8) from its defining instruction in `fdef` and `vt`.
 (def- xa-air-opt-af-scrut-m8-p (scrut fdef vt)
   (let ((ins (get fdef scrut)))

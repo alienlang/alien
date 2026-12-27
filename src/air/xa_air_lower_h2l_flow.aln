@@ -2789,7 +2789,7 @@
          (at (xa-air-fn-attrs fn-sbf))
          (sz-p (xa-air-v-has-attr-p at "opt-size"))
          (fn-base (if (and (not sz-p) (xa-air-opt-loop-enabled-p fn-sbf)) (xa-air-h-fold-int-guards-fn fn-sbf data-map) fn-sbf))
-         (fn-peeled (if sz-p fn-base (xa-word-u64-peel-entry fn-base data-map))))
+         (fn-peeled (xa-word-u64-peel-entry fn-base data-map)))
     (xa-air-h2l-fn-core fn-peeled fn-base data-map)))
 
 ;; Core AIR-H to AIR-L function lowering driver after entry `u64` loop peeling.

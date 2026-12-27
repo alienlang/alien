@@ -875,11 +875,6 @@
              (r (xa-air-sink-rw-blks blks 0 nb u-all nil nil)))
         (if (not (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
 
-;; Apply `xa-air-opt-l-sink-single-use-fn` across a module's AIR-L functions.
-(def- xa-air-opt-l-sink-single-use-loop (fns acc)
-  (if (null fns) (reverse acc)
-    (xa-air-opt-l-sink-single-use-loop (cdr fns) (cons (xa-air-opt-l-sink-single-use-fn (car fns)) acc))))
-
 ;;; ============================================================================
 ;;; 3. Fast O(N) Pre-Filters & O(deg_in) Stride-Shift Helpers for Round-2 Passes
 ;;; ============================================================================

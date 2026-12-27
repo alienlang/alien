@@ -69,48 +69,6 @@
     (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (ds (xa-air-inst-dsts ins)))
       (if (and (xa-air-r9td-pure-op-p op) (pairp ds) (null (cdr ds)))
         (xa-air-r9td-insts-ok-p iv (fx+ i 1) n) nil))))
-(def- xa-air-r9td-mark-ext-args (as (b i64) db-m ext-m)
-  (if (null as) ext-m
-    (let* ((a (car as)) (tg (xa-air-v-op-tag a)))
-      (cond
-        ((eq tg 'var)
-         (let ((db (get db-m (xa-air-v-op-arg1 a))))
-           (xa-air-r9td-mark-ext-args (cdr as) b db-m (if (and (not (null db)) (not (fx= db b))) (put ext-m db t) ext-m))))
-        ((eq tg 'blk-ref)
-         (xa-air-r9td-mark-ext-args (xa-append-fast (xa-air-v-op-arg2 a) (cdr as)) b db-m ext-m))
-        ((eq tg 'sw-arm) (xa-air-r9td-mark-ext-args (cons (nth 2 a) (cdr as)) b db-m ext-m))
-        (t (xa-air-r9td-mark-ext-args (cdr as) b db-m ext-m))))))
-;; Mark defining blocks of any SSA names referenced inside fact S-exprs (`len-of`, `len-lin`, etc.) when `db != b`.
-(def- xa-air-r9td-mark-ext-facts (stk (b i64) db-m ext-m)
-  (if (null stk) ext-m
-    (let ((x (car stk)) (r (cdr stk)))
-      (cond
-        ((or (stringp x) (and (symbolp x) (not (null x))))
-         (let ((db (get db-m (if (stringp x) x (str x)))))
-           (xa-air-r9td-mark-ext-facts r b db-m (if (and (not (null db)) (not (fx= db b))) (put ext-m db t) ext-m))))
-        ((pairp x) (xa-air-r9td-mark-ext-facts (cons (car x) (cons (cdr x) r)) b db-m ext-m))
-        (t (xa-air-r9td-mark-ext-facts r b db-m ext-m))))))
-;; Mark defining blocks of any SSA names referenced inside block-parameter facts of block `b`.
-(def- xa-air-r9td-mark-ext-pfacts (ps (b i64) db-m ext-m)
-  (if (null ps) ext-m
-    (xa-air-r9td-mark-ext-pfacts (cdr ps) b db-m
-      (xa-air-r9td-mark-ext-facts (xa-air-v-param-facts (car ps)) b db-m ext-m))))
-(def- xa-air-r9td-mark-ext-iv ((iv vec) (i i64) (n i64) (b i64) db-m ext-m)
-  (if (fx>= i n)
-    ext-m
-    (let ((ins (vec-ref iv i)))
-      (->> ext-m
-        (xa-air-r9td-mark-ext-args (xa-air-inst-args ins) b db-m)
-        (xa-air-r9td-mark-ext-facts (xa-air-inst-facts ins) b db-m)
-        (xa-air-r9td-mark-ext-iv iv (fx+ i 1) n b db-m)))))
-(def- xa-air-r9td-ext-blks ((blks vec) (b i64) (nb i64) db-m ext-m)
-  (if (fx>= b nb) ext-m
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk))
-           (e0 (xa-air-r9td-mark-ext-pfacts (xa-air-blk-params blk) b db-m ext-m))
-           (e1 (xa-air-r9td-mark-ext-iv iv 0 (vec-len iv) b db-m e0))
-           (tm (xa-air-blk-term blk))
-           (e2 (if (null tm) e1 (xa-air-r9td-mark-ext-args (xa-air-term-args tm) b db-m e1))))
-      (xa-air-r9td-ext-blks blks (fx+ b 1) nb db-m e2))))
 (def- xa-air-r9td-lh-ref-p (ref (m i64) bi (blks vec) rp-m)
   (if (not (eq (xa-air-v-op-tag ref) 'blk-ref)) nil
     (let ((ti (get bi (str (xa-air-v-op-arg1 ref)))))
@@ -596,8 +554,6 @@
            (dref (if (null mod-data) (map) (xa-air-ipa2-scan-data mod-data (map))))
            (ref-m (xa-air-r7m-ref-fns fns dref)))
       (xa-air-r7m-dead-wrappers fns wr-m ref-m (map)))))
-;; Module-wide R5/R9/R10 post-pass pipeline honoring `mod-data` symbol escapes and references (single implementation in `xa_opt_notes.aln`).
-(def xa-air-opt-r5-post-mod-data (fns mod-data) (xa-air-opt-r5-post-mod-data-on fns mod-data nil))
 ;; ============================================================================
 ;; R10-2: Non-loop-header `val` merge-block-param unboxing (`xa-air-opt-r10-unbox-fix-mparam-fn`)
 ;;   For a non-entry, non-loop-header, non-handler, non-inst-target merge block `M` with param
@@ -853,14 +809,6 @@
                         ((not (null t2)) (list hi mi (xa-air-v-op-arg2 mref) t t2))
                         ((not (null f2)) (list hi mi (xa-air-v-op-arg2 mref) nil f2))
                         (t (xa-air-r10tu-find blks (fx+ b 1) nb bi pc it ext-m def-m uc-m frefs))))))))))))))
-;; Fast zero-alloc precheck for `r10tu`: true iff any `b > 0` 0-param 1-inst `l.ult` + `br` recheck block exists.
-(def- xa-air-r10tu-has-rc-p ((blks vec) (b i64) (nb i64)) -> bool
-  (if (fx>= b nb) nil
-    (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
-      (if (and (null (xa-air-blk-params blk)) (fx= (vec-len iv) 1) (not (null tm))
-               (let ((o (xa-air-inst-op (vec-ref iv 0)))) (or (eq o 'l.ult) (and (stringp o) (equal o "l.ult"))))
-               (let ((to (xa-air-term-op tm))) (or (eq to 'br) (and (stringp to) (equal to "br")))))
-        t (xa-air-r10tu-has-rc-p blks (fx+ b 1) nb)))))
 ;; Iterate R10 tag-unbox rounds up to `rem` times until fixpoint.
 (def- xa-air-r10tu-rounds (fn (rem i64))
   (if (fx<= rem 0) fn
@@ -1340,17 +1288,6 @@
         (xa-air-r12fs-rw-blks blks (fx+ b 1) nb vm tm vt (nth 1 r)
           (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 r) (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc) t)
         (xa-air-r12fs-rw-blks blks (fx+ b 1) nb vm tm vt (nth 1 r) (cons blk acc) chg)))))
-;; Zero-alloc precheck for `r12fs`: true when any block contains a `val`-typed `l.select` with 2 `var` value operands.
-(def- xa-air-r12fs-has-sel-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64)) -> bool
-  (cond ((fx< i ni)
-         (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)))
-           (if (and (or (eq o 'l.select) (and (stringp o) (equal o "l.select")))
-                    (let ((ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-                      (and (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-param-type (car ds))) "val")
-                           (fx= (xa-list-len as) 3) (eq (xa-air-v-op-tag (nth 1 as)) 'var) (eq (xa-air-v-op-tag (nth 2 as)) 'var))))
-             t (xa-air-r12fs-has-sel-p blks b nb iv (fx+ i 1) ni))))
-        ((fx>= b nb) nil)
-        (t (let ((is (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r12fs-has-sel-p blks (fx+ b 1) nb is 0 (vec-len is))))))
 ;; Shared-context `r12fs` rounds caching `i32-m` and gating on `vt` `h.const`/`l.fix.word` select-arm precheck.
 (def- xa-air-r12fs-rounds-cx (fn (rem i64) chg cx)
   (if (fx<= rem 0) (list fn chg cx)
@@ -2216,13 +2153,6 @@
                       (let ((o (xa-air-inst-op (vec-ref is 0)))) (or (eq o 'l.ult) (and (stringp o) (equal o "l.ult"))))
                       (let ((to (xa-air-term-op tm))) (or (eq to 'br) (and (stringp to) (equal to "br")))))
                t (xa-air-r13nn-has-cand-p blks (fx+ b 1) nb is 0 (vec-len is)))))))
-;; Zero-alloc precheck: true when any block has a `val` header load + `br`/`jump` candidate for `r13bp`.
-(def- xa-air-r13bp-has-hdr-p ((blks vec) (b i64) (nb i64)) -> bool
-  (if (fx>= b nb) nil
-    (let* ((blk (vec-ref blks b)) (is (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
-      (if (and (pairp (xa-air-blk-params blk)) (fx= (vec-len is) 1) (not (null tm))
-               (let ((to (xa-air-term-op tm))) (or (eq to 'br) (and (stringp to) (equal to "br")))))
-        t (xa-air-r13bp-has-hdr-p blks (fx+ b 1) nb)))))
 ;; Iterate R13 block-param rounds up to `rem` times until fixpoint.
 (def- xa-air-r13bp-rounds (fn (rem i64))
   (if (fx<= rem 0) fn

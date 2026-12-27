@@ -809,22 +809,6 @@
                             (xa-air-inst-src ins) (xa-air-inst-attrs ins)) ins))
            (nacc (cond (chg (cons nins acc)) (ichg (cons nins (xa-air-opt-gvn-prefix insts 0 i nil))) (t nil))))
       (xa-air-ipa-lr-stamp-insts insts (fx+ i 1) n rlen rrng nacc (or chg ichg)))))
-;; Pointwise intersection `m-old ∩ m-new` for sound Cousot narrowing `X_{k+1} = X_k ∩ F(X_k)`.
-(def- xa-air-ipa-lr-narrow-inter (ks m-old m-new out)
-  (if (null ks) out
-    (let* ((k (car ks)) (ov (get m-old k)) (nv (get m-new k)))
-      (cond
-        ((or (null ov) (eq ov 'bot)) (xa-air-ipa-lr-narrow-inter (cdr ks) m-old m-new out))
-        ((or (null nv) (eq nv 'bot)) (xa-air-ipa-lr-narrow-inter (cdr ks) m-old m-new (put out k ov)))
-        ((eq nv 'top) (xa-air-ipa-lr-narrow-inter (cdr ks) m-old m-new (put out k ov)))
-        ((eq ov 'top) (xa-air-ipa-lr-narrow-inter (cdr ks) m-old m-new (put out k nv)))
-        ((and (pairp ov) (pairp nv))
-         (let* ((lo (cond ((null (car ov)) (car nv)) ((null (car nv)) (car ov)) ((> (car nv) (car ov)) (car nv)) (t (car ov))))
-                (hi (cond ((null (cdr ov)) (cdr nv)) ((null (cdr nv)) (cdr ov)) ((< (cdr nv) (cdr ov)) (cdr nv)) (t (cdr ov)))))
-           (if (xa-air-ipa-lr-rng-ok-p lo hi)
-             (xa-air-ipa-lr-narrow-inter (cdr ks) m-old m-new (put out k (cons lo hi)))
-             nil)))
-        (t nil)))))
 ;; Record all `(imm-data lbl)` and `(imm-sym lbl)` labels referenced in operand list `ops` into map `m` (tail-recursive).
 (def- xa-air-shake-ops-data (ops m)
   (if (null ops)

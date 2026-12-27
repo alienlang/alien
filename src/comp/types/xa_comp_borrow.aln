@@ -1892,38 +1892,6 @@
               (av (if (null a) nil (xa-air-pwf-var a))))
          (if (and av (equal (get pm av) want)) want 0)))
       (t 0))))
-;; Update provenance map `pm` across instructions `i..n-1` of one block.
-(def- xa-air-ptw-cw-prov-insts (insts (i i64) (n i64) ret-m pm)
-  (if (fx>= i n)
-    pm
-    (let* ((ins (xa-air-v-inst-at insts i)) (dn (xa-air-pwf-dst ins)))
-      (if (null dn)
-        (xa-air-ptw-cw-prov-insts insts (fx+ i 1) n ret-m pm)
-        (let* ((op (xa-air-pwf-op ins))
-               (args (xa-air-inst-args ins))
-               (sub
-                 (cond
-                   ((and (equal op "call.rt") (pairp args))
-                    (let* ((rtn (xa-air-v-callee-name args))
-                           (s0 (xa-air-ptw-cw-rt-sub rtn))
-                           (ps (if (fx> s0 0) 0 (xa-air-ptw-cw-pass0-sub rtn))))
-                      (cond
-                        ((fx> s0 0) s0)
-                        ((and (not (fx= ps 0)) (pairp (cdr args)))
-                         (let* ((v (xa-air-pwf-var (nth 1 args))) (pv (if v (get pm v) nil)))
-                           (if (and pv (or (fx< ps 0) (fx= pv ps))) pv 0)))
-                        (t 0))))
-                   ((and (equal op "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
-                    (xa-air-ptw-cw-call-sub (str (xa-air-v-op-arg1 (car args))) (cdr args) ret-m pm))
-                   ((and (or (equal op "h.refine") (equal op "l.copy")) (pairp args))
-                    (let* ((v (xa-air-pwf-var (car args))) (pv (if v (get pm v) nil))) (if pv pv 0)))
-                   ((and (equal op "l.select") (fx>= (xa-list-len args) 3))
-                    (let* ((v1 (xa-air-pwf-var (nth 1 args))) (v2 (xa-air-pwf-var (nth 2 args)))
-                           (s1 (if v1 (get pm v1) nil)) (s2 (if v2 (get pm v2) nil)))
-                      (if (and s1 s2 (fx= s1 s2)) s1 0)))
-                   (t 0))))
-          (xa-air-ptw-cw-prov-insts insts (fx+ i 1) n ret-m
-            (if (and (fx> sub 0) (not (equal (get pm dn) sub))) (put pm dn sub) pm)))))))
 ;; True when every incoming arg-list in `es` passes a var with exact provenance `want` at index `k`.
 (def- xa-air-ptw-cw-inc-all-sub-p (es (k i64) (want i64) pm)
   (cond
@@ -1948,17 +1916,6 @@
                     (not (null (get inc-m bn)))))
            (bpm1 (if ok (xa-air-ptw-cw-opt-seed-ps ps want bpm) bpm)))
       (xa-air-ptw-cw-opt-seed-bps blks (fx+ bi 1) nb want inc-m bpm1))))
-;; Evaluate instructions across all blocks `blks[bi..nb)` once starting from `pm`.
-(def- xa-air-ptw-cw-eval-blks (blks (bi i64) (nb i64) ret-m pm)
-  (if (fx>= bi nb) pm
-    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks bi))))
-      (xa-air-ptw-cw-eval-blks blks (fx+ bi 1) nb ret-m
-        (xa-air-ptw-cw-prov-insts insts 0 (xa-air-v-ninsts insts) ret-m pm)))))
-;; Iterate `xa-air-ptw-cw-eval-blks` to fixed point (handles arbitrary non-RPO block ordering).
-(def- xa-air-ptw-cw-eval-fp (blks (nb i64) ret-m pm (rem i64))
-  (if (fx<= rem 0) pm
-    (let ((pm1 (xa-air-ptw-cw-eval-blks blks 0 nb ret-m pm)))
-      (if (fx= (map-len pm1) (map-len pm)) pm1 (xa-air-ptw-cw-eval-fp blks nb ret-m pm1 (fx- rem 1))))))
 ;; Prune optimistic block params `ps` that have any incoming edge in `es` without exact provenance `want`.
 (def- xa-air-ptw-cw-prune-ps (ps (k i64) (want i64) es pm old-bpm acc)
   (if (null ps) acc

@@ -731,7 +731,7 @@
 (def xa-air-opt-r16-inl-leaf-pwf-fns-on (fns ptw-m snap on-p)
   (if (fx= (map-len ptw-m) 0) (xa-on-ret fns nil on-p)
     (xa-air-opt-r16-inl-leaf-pwf-fns-ex-on fns ptw-m (cdr (xa-air-r3lp-scan-c-fns fns (map) (map))) snap on-p)))
-;; Single implementation of `xa-air-opt-r5-post-mod-data` threading shared `gw-m` ledger and `cw-ctx`.
+;; R5 post-module pass threading shared `gw-m` ledger and `cw-ctx`.
 (def xa-air-opt-r5-post-mod-data-gw-on (fns mod-data cw-ctx gw0 on-p)
   (let* ((dref (if (null mod-data) (map) (xa-air-ipa2-scan-data mod-data (map)))) (ptw-m0 (xa-air-r3-ptw-twins-map fns))
          (bad-in (if (fx= (map-len ptw-m0) 0) (map) (cdr (xa-air-r3lp-scan-c-fns fns (map) dref))))
@@ -757,8 +757,6 @@
                (xa-air-opt-rec-guard-peel-fns
                  (xa-air-opt-r18-post-r10-len-data (xa-air-opt-r10-post-mod-fns (xa-air-opt-r17-ret-param-fns f2) nil) mod-data))) nil)))
     (xa-on-ret (xa-air-opt-narrow-f32 f3 bad1 cw-ctx) ev1 on-p)))
-;; Single implementation of `xa-air-opt-r5-post-mod-data` without closed-world context.
-(def xa-air-opt-r5-post-mod-data-on (fns mod-data on-p) (xa-air-opt-r5-post-mod-data-gw-on fns mod-data nil (map) on-p))
 ;; R4 post-module-data stage threading optional `cw-ctx` and shared `gw-m` to `r5`.
 (def xa-air-opt-r4-post-mod-data-gw-on (fns0 mod-data cw-ctx gw0 on-p)
   (xa-air-opt-r5-post-mod-data-gw-on

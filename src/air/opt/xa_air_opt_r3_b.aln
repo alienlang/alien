@@ -585,26 +585,10 @@
   (let ((tg (xa-air-v-op-tag opnd)))
     (cond ((eq tg 'var) (xa-air-r3wg-base-off-hi (xa-air-v-op-arg1 opnd) def-m (xa-air-r3wg-off-hi def-m)))
           ((and (eq tg 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 opnd)) (fx>= (xa-air-v-op-arg1 opnd) 0) (fx<= (xa-air-v-op-arg1 opnd) (xa-air-r3wg-off-hi def-m))) (cons 'r3wg-imm (xa-air-v-op-arg1 opnd))) (t nil))))
-;; Scan all `l.ult` sites in `bids` (blocks dominated by `b0`) matching `(base, lk)`; returns `(list cnt kmin kmax)`.
-(def xa-air-r3wg-scan-dom ((blocks vec) bids base lk def-m len-m (cnt i64) (kmin i64) (kmax i64))
-  (cond ((null bids) (list cnt kmin kmax))
-        ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks (car bids))) "cold") (xa-air-r3wg-scan-dom blocks (cdr bids) base lk def-m len-m cnt kmin kmax))
-        (t (let* ((iv (xa-air-blk-insts (vec-ref blocks (car bids)))) (r (xa-air-r3wg-scan-is iv 0 (vec-len iv) base lk def-m len-m cnt kmin kmax)))
-             (xa-air-r3wg-scan-dom blocks (cdr bids) base lk def-m len-m (nth 0 r) (nth 1 r) (nth 2 r))))))
 ;; Return offset `d >= 0` when `opnd` matches `lk` directly (`0`) or `bw`-lowered `max(0, L - d)` (`1 <= d <= 32`), else `-1`.
 (def- xa-air-r3wg-lim-sub (opnd lk def-m len-m) -> i64
   (if (equal (xa-air-r2-ult-key opnd len-m) lk) 0
     (let ((bw (xa-air-r3wg-bw-lim opnd def-m len-m))) (if (and (not (null bw)) (equal (car bw) lk)) (cdr bw) -1))))
-(def- xa-air-r3wg-scan-is ((iv vec) (i i64) (n i64) base lk def-m len-m (cnt i64) (kmin i64) (kmax i64))
-  (if (fx>= i n) (list cnt kmin kmax)
-    (let* ((ins (vec-ref iv i)) (o (xa-air-inst-op ins)) (is-u (or (eq o 'l.ult) (and (stringp o) (equal o "l.ult"))))
-           (as (if is-u (xa-air-inst-args ins) nil)) (a0 (if (and is-u (fx= (xa-list-len as) 2)) (nth 0 as) nil))
-           (tag-ok (and (not (null a0)) (if (eq base 'r3wg-imm) (eq (xa-air-v-op-tag a0) 'imm-i) (eq (xa-air-v-op-tag a0) 'var))))
-           (d (if tag-ok (xa-air-r3wg-lim-sub (nth 1 as) lk def-m len-m) -1)) (bo (if (fx>= d 0) (xa-air-r3wg-base-off-op a0 def-m) nil)))
-      (if (and (not (null bo)) (equal (car bo) base))
-        (let ((k (cdr bo)) (kh (fx+ (cdr bo) d)))
-          (xa-air-r3wg-scan-is iv (fx+ i 1) n base lk def-m len-m (fx+ cnt 1) (if (or (fx= cnt 0) (fx< k kmin)) k kmin) (if (or (fx= cnt 0) (fx> kh kmax)) kh kmax)))
-        (xa-air-r3wg-scan-is iv (fx+ i 1) n base lk def-m len-m cnt kmin kmax)))))
 ;; Private inner dominator-set DFS for `xa-air-r3wg-dom-dfs` (zero per-step `vec`/`i64` guards).
 (def- xa-air-r3wg-dom-dfs-lp ((blocks vec) wl dch-m inst-tgts acc bids (n i64))
   (cond ((fx> n 1500) nil) ((null wl) (list acc bids n))

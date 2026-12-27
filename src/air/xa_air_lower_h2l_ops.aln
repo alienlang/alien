@@ -445,7 +445,7 @@
 ;; current arena, or old space outside arenas: `xa-air-h2l-word-owner-guard`, the test the runtime appends apply).
 ;; Frozen, full, sandboxed, and ill-typed calls branch to the cold `rt_fbip_strbuf_push_byte` slow path. The byte's
 ;; fixnum check (skipped when `kf` proves it) comes first and the builder's tag and subtag guards are skipped when
-;; `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn) elides.
+;; `ksb` proves it a builder, so the sandbox check heads the checks the writable-flag pass (xa-air-opt-pwf-fn-ro) elides.
 (def- xa-air-h2l-emit-strbuf-push-byte (args kf ksb dst st)
   (let* ((sb-op (nth 1 args)) (b-op (nth 2 args))
          (src (xa-air-h2l-st-src st))

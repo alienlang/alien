@@ -1955,16 +1955,6 @@
 
 ;; Bloom-guarded `xa-air-opt-subst-ops-if-changed-bm` and `xa-air-opt-subst-term-bm` live in `src/comp/types/xa_comp_borrow.aln`.
 
-;; True when `blocks` preserves `valtbl`/`valord` identically vs `oblks` (only terminators or block attrs changed).
-(def- xa-air-opt-same-vt-blks-p ((oblks vec) (blocks vec) (b i64) (nb i64)) -> bool
-  (if (fx>= b nb) t
-    (let ((nbk (vec-ref blocks b)) (obk (vec-ref oblks b)))
-      (and (numberp (vec-ref nbk 1)) (fx= (vec-ref nbk 1) b)
-           (or (eq nbk obk)
-               (and (eq (vec-ref nbk 2) (vec-ref obk 2)) (eq (vec-ref nbk 3) (vec-ref obk 3))
-                    (eq (vec-ref nbk 4) (vec-ref obk 4))))
-           (xa-air-opt-same-vt-blks-p oblks blocks (fx+ b 1) nb)))))
-
 ;; Single-pass conservative instruction feature scanner for `xa-air-opt-l-core-prescan`:
 ;; bit 0 (1): `rt_b_strbuf_len`; bit 1 (2): `l.and` imm 7|248; bit 2 (4): `l.f*` float op (not `l.fix.word`);
 ;; bit 3 (8): `l.add.c`|`l.sub.c`; bit 4 (16): `l.tc.load` | `l.and` imm 7 | `l.gt`/`l.lt`; bit 5 (32): handler block.
@@ -2004,20 +1994,6 @@
            (insts (vec-ref blk 4)))
       (xa-air-opt-l-core-prescan blocks (fx+ b 1) nb
         (xa-air-opt-l-core-prescan-insts insts 0 (vec-len insts) f1)))))
-
-;; Fast operand classifier for `xa-air-opt-dce-live-sweep`: returns the single `'var` name if `iargs` has
-;; exactly one `'var` and only scalar non-edge immediates, `'none` if zero `'var`s, else `nil` (fall back to `wl`).
-(def- xa-air-opt-dce-single-var (iargs found)
-  (if (null iargs)
-    (if (null found) 'none found)
-    (let ((a (car iargs)))
-      (if (not (pairp a))
-        (xa-air-opt-dce-single-var (cdr iargs) found)
-        (let ((tg (car a)))
-          (cond
-            ((eq tg 'var) (if (null found) (xa-air-opt-dce-single-var (cdr iargs) (cadr a)) nil))
-            ((or (eq tg 'blk-ref) (eq tg 'sw-arm) (eq tg 'imm-fact)) nil)
-            (t (xa-air-opt-dce-single-var (cdr iargs) found))))))))
 
 ;; Refines `srng` from an `i64` comparison `(op a b)` holding with polarity `pol` (fast-skips `l.ne`, normalizes `l.gt`/`l.ge`, single `valtbl` probe/var).
 (def xa-air-opt-l-dp-srng-edge (cinfo pol valtbl srng)
@@ -2472,49 +2448,6 @@
              (case b0 (114 (xa-air-opt-dce-dig4 nm 1 n 1024 12288)) (99 (xa-air-opt-dce-dig4 nm 1 n 1024 13312))
                       (116 (xa-air-opt-dce-dig4 nm 1 n 1024 14336)) (120 (xa-air-opt-dce-dig4 nm 1 n 512 15872)) (else -1)))
             (t -1)))))))
-
-;; Fused instruction-vector use counter for `xa-air-opt-l-pt-cbr-maps` when `wbm != -1`: fast-paths 1/2-arg `'var`/`'imm-i`
-;; instructions inline without calling `xa-air-opt-l-cbr-count-ops` per instruction.
-(def- xa-air-opt-l-cbr-count-insts-bm ((insts vec) (i i64) (n i64) want (wbm i64) (cnt !i64-vec)) -> !i64-vec
-  (if (fx>= i n) cnt
-    (let ((args (vec-ref (vec-ref insts i) 3)))
-      (if (not (pairp args))
-        (xa-air-opt-l-cbr-count-insts-bm insts (fx+ i 1) n want wbm cnt)
-        (let* ((a0 (car args)) (t1 (cdr args))
-               (tg0 (if (pairp a0) (car a0) nil)))
-          (cond
-            ((or (eq tg0 'blk-ref) (eq tg0 'sw-arm))
-             (xa-air-opt-l-cbr-count-insts-bm insts (fx+ i 1) n want wbm (xa-air-opt-l-cbr-count-ops args want wbm cnt)))
-            (t
-             (let (((c1 !i64-vec)
-                    (if (eq tg0 'var)
-                      (let ((nm (cadr a0)))
-                        (if (stringp nm)
-                          (let ((nl (len nm)))
-                            (if (and (fx>= nl 2)
-                                     (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
-                              cnt
-                              (let ((k (get want nm))) (if (null k) cnt (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
-                          (let ((k (get want nm))) (if (null k) cnt (i64-vec-set cnt k (fx+ (i64-vec-ref cnt k) 1))))))
-                      cnt)))
-               (if (null t1)
-                 (xa-air-opt-l-cbr-count-insts-bm insts (fx+ i 1) n want wbm c1)
-                 (let* ((a1 (car t1)) (t2 (cdr t1)) (tg1 (if (pairp a1) (car a1) nil)))
-                   (if (or (eq tg1 'blk-ref) (eq tg1 'sw-arm))
-                     (xa-air-opt-l-cbr-count-insts-bm insts (fx+ i 1) n want wbm (xa-air-opt-l-cbr-count-ops t1 want wbm c1))
-                     (let (((c2 !i64-vec)
-                            (if (eq tg1 'var)
-                              (let ((nm (cadr a1)))
-                                (if (stringp nm)
-                                  (let ((nl (len nm)))
-                                    (if (and (fx>= nl 2)
-                                             (fx= (fxand wbm (fxshl 1 (fxand (fxxor (byte nm (fx- nl 1)) (fxshl (byte nm (fx- nl 2)) 3)) 31))) 0))
-                                      c1
-                                      (let ((k (get want nm))) (if (null k) c1 (i64-vec-set c1 k (fx+ (i64-vec-ref c1 k) 1))))))
-                                  (let ((k (get want nm))) (if (null k) c1 (i64-vec-set c1 k (fx+ (i64-vec-ref c1 k) 1))))))
-                              c1)))
-                       (xa-air-opt-l-cbr-count-insts-bm insts (fx+ i 1) n want wbm
-                         (if (null t2) c2 (xa-air-opt-l-cbr-count-ops t2 want wbm c2)))))))))))))))
 
 ;; Internal cascade loop for `xa-air-opt-l-sc-sr-cascade-tgt` carrying `prev-blks` so `valtbl` is incrementally patched
 ;; via `xa-air-opt-vt-diff-fn` instead of rebuilt from scratch on every cascade round; non-nil `pk` (peak tracking, see

@@ -2531,9 +2531,6 @@
              (p3 (if no-unroll p2 (xa-air-opt-loop-phase-c 'unroll f5 (nth 1 p2) (nth 2 p2) 6 (nth 3 p2)))))
         (if on-p (list (nth 0 p3) (nth 2 p3) evv) (list (nth 0 p3) (nth 2 p3)))))))
 
-;; Loop optimization phases (wrapper over `xa-air-opt-loop-phases-on`).
-(def- xa-air-opt-loop-phases (fn) (xa-air-opt-loop-phases-on fn nil))
-
 ;; Public AIR-L loop pass with optional opt-notes (`on-p`).
 (def xa-air-opt-loop-fn-on (fn on-p)
   (let* ((blocks (xa-air-fn-blocks fn))

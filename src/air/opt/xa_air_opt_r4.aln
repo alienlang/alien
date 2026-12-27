@@ -1253,8 +1253,6 @@
         (t (let* ((blk (vec-ref blocks b)) (iv (xa-air-blk-insts blk)) (tm (xa-air-blk-term blk)))
              (if (or (xa-air-r4jt-iv-hit-p iv 0 (vec-len iv) dset) (and (not (null tm)) (xa-air-r4jt-ops-hit-p (xa-air-term-args tm) dset)))
                nil (xa-air-r4jt-no-esc blocks (fx+ b 1) nb jid dset))))))
-(def- xa-air-r4jt-blk-vars ((iv vec) (i i64) (n i64) acc)
-  (if (fx>= i n) acc (xa-air-r4jt-blk-vars iv (fx+ i 1) n (xa-air-r4-inst-vars (vec-ref iv i) acc))))
 (def- xa-air-r4jt-match-join (fn jblk (jid i64) (blocks vec) (nb i64) inst-tgts)
   (let* ((iv (xa-air-blk-insts jblk)) (tm (xa-air-blk-term jblk))
          (jat (xa-air-blk-attrs jblk)) (jps (xa-air-blk-params jblk)))
