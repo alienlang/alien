@@ -601,9 +601,9 @@
   ;; Add byte offset to native pointer.
   (def ptr-add ((p int) (off i64)) -> int !ffi (ffi-ptr-add p off))
 
-  ;; Allocate n zeroed bytes on the C heap, failing closed on OOM.
+  ;; Allocate n zeroed bytes on the C heap, failing closed on OOM. None for n = 0, so any access there is out of bounds.
   (def xalloc ((n i64)) -> int (!io !ffi)
-    (let ((p (c-calloc 1 (if (fx> n 0) n 1))))
+    (let ((p (c-calloc 1 (if (fx> n 0) n 0))))
       (require! (not (= p 0)) "xalloc OOM")
       p))
 

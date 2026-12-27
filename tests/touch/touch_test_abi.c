@@ -16,6 +16,9 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #ifdef AM_TEST_WITH_ANIM
 #include "am_anim.h"
 #endif
@@ -25,6 +28,9 @@ typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
 /* S: size of a type. M: offset and type of a member. FN: signature. C: constant. */
 #define S(t, n) _Static_assert(sizeof(t) == (n), "sizeof " #t);
 #define M(t, m, o, ...) _Static_assert(offsetof(t, m) == (o) && _Generic(((t *)0)->m, __VA_ARGS__: 1, default: 0), #t "." #m);
+/* AmApp fields other than bool, which is a macro itself, and the u32 fields of AmSlabConfig. */
+#define A(m, o, ...) M(AmApp, m, o, __VA_ARGS__)
+#define K(m, o) M(AmSlabConfig, m, o, u32)
 #define FN(f, r, ...) _Static_assert(_Generic(&f, r (*)(__VA_ARGS__): 1, default: 0), #f);
 #define C(e, v) _Static_assert((e) == (v), #e);
 
@@ -62,10 +68,7 @@ typedef void (*AmTFn)(void);
 #endif
 
 #if !defined(AM_TEST_ONLY_ANIM) && !defined(AM_TEST_ONLY_PHASE0)
-#include <errno.h>
-#include <fcntl.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include "am_runtime.h"
 #include "am_ambp_stream.h"
 #include "am_layout_v2.h"
@@ -79,66 +82,61 @@ typedef void (*AmTFn)(void);
 #include "am_native_service_val.h"
 #endif
 
-_Static_assert(sizeof(AmEvRec) == 64 && offsetof(AmEvRec, arg0) == 16 && offsetof(AmEvRec, arg3_u) == 44 && offsetof(AmEvRec, aux_seq) == 52 && offsetof(AmEvRec, str) == 56, "AmEvRec ABI");
-_Static_assert(sizeof(AmPatchEnvelope) == 72 && offsetof(AmPatchEnvelope, patch_bytes) == 16 && offsetof(AmPatchEnvelope, patch_len) == 24, "AmPatchEnvelope ABI");
-_Static_assert(sizeof(AmMeasureEnvelope) == 32 && offsetof(AmMeasureEnvelope, ammq_bytes) == 16 && offsetof(AmMeasureEnvelope, ammq_len) == 24, "AmMeasureEnvelope ABI");
-_Static_assert(sizeof(AmBpOp) == 136 && offsetof(AmBpOp, prop_id) == 20 && offsetof(AmBpOp, str) == 48 && offsetof(AmBpOp, str_len) == 56 && offsetof(AmBpOp, payload) == 120, "AmBpOp ABI");
-_Static_assert(sizeof(AmAotVTable) == 72 && offsetof(AmAotVTable, abi_version) == 0 && offsetof(AmAotVTable, cap_mask) == 4 && offsetof(AmAotVTable, schema_hash) == 8 && offsetof(AmAotVTable, schema_desc) == 16 && offsetof(AmAotVTable, schema_desc_len) == 24 && offsetof(AmAotVTable, fn_init) == 32 && offsetof(AmAotVTable, fn_update) == 40 && offsetof(AmAotVTable, fn_view) == 48 && offsetof(AmAotVTable, fn_render_row) == 56 && offsetof(AmAotVTable, fn_migrate) == 64, "AmAotVTable ABI");
-_Static_assert(sizeof(AmSlabConfig) == 68 && sizeof(AmPw) == 24 && sizeof(AmFlexItem) == 32 && sizeof(AmLazyIn) == 56 && sizeof(AmLazyOut) == 56, "Core struct ABI");
-_Static_assert(sizeof(AmTNode) == 144 && offsetof(AmTNode, kind) == 32 && offsetof(AmTNode, flags) == 33 && offsetof(AmTNode, x) == 44 && offsetof(AmTNode, y) == 48 && offsetof(AmTNode, w) == 52 && offsetof(AmTNode, h) == 56 && offsetof(AmTNode, eff_scroll) == 104, "AmTNode ABI");
-_Static_assert(sizeof(AmTreeHdr) == 64 && offsetof(AmTreeHdr, node_count) == 4 && offsetof(AmTreeHdr, main_root) == 12 && offsetof(AmTreeHdr, present_count) == 16 && offsetof(AmTreeHdr, present_off) == 20 && offsetof(AmTreeHdr, env_off) == 56, "AmTreeHdr ABI");
-_Static_assert(sizeof(AmWave3EnvBlock) == 16 && offsetof(AmWave3EnvBlock, safe_left) == 0 && offsetof(AmWave3EnvBlock, safe_right) == 4 && offsetof(AmWave3EnvBlock, keyboard_bot) == 8, "AmWave3EnvBlock ABI");
-_Static_assert(offsetof(AmPw, buf) == 0 && offsetof(AmPw, cap) == 8 && offsetof(AmPw, len) == 12 && offsetof(AmPw, ops) == 16 && offsetof(AmPw, count_only) == 20 && offsetof(AmPw, overflow) == 21, "AmPw ABI");
-_Static_assert(sizeof(AmLayoutStyle) == 60U && sizeof(AmMKey) == 32U && offsetof(AmMKey, max_w_q4) == 12U && offsetof(AmMKey, text) == 16U && offsetof(AmMKey, text_len) == 24U, "Style/MKey ABI");
-_Static_assert(sizeof(AmAmbpStreamReader) == 40U && offsetof(AmAmbpStreamReader, dst_used) == 12U && offsetof(AmAmbpStreamReader, started) == 32U && offsetof(AmAmbpStreamReader, aborted) == 34U, "AmAmbpStreamReader ABI");
-_Static_assert(sizeof(AmAmbsHostGate) == 72U && offsetof(AmAmbsHostGate, applied_epoch) == 52U && offsetof(AmAmbsHostGate, applied_seq) == 56U && offsetof(AmAmbsHostGate, has_inflight) == 69U, "AmAmbsHostGate ABI");
-_Static_assert(sizeof(AmVarList) == 24U && sizeof(AmVarListWindow) == 40U && offsetof(AmVarListWindow, window_origin_y_q4) == 8U && offsetof(AmVarListWindow, content_h_q4) == 16U && offsetof(AmVarListWindow, clamped_scroll_q4) == 32U, "AmVarList ABI");
-_Static_assert(sizeof(AmPrimSection) == 24U && sizeof(AmPrimPinned) == 16U, "AmPrim ABI");
-_Static_assert(sizeof(AmBcView) == 112, "AmBcView ABI");
-_Static_assert(sizeof(AmAppStats) == 32 && offsetof(AmAppStats, frame_arena_peak) == 8, "AmAppStats ABI");
+M(AmEvRec, arg0, 16, i64) M(AmEvRec, arg3_u, 44, u32) M(AmEvRec, aux_seq, 52, u32) M(AmEvRec, str, 56, const u8 *)
+S(AmBpOp, 136) M(AmBpOp, prop_id, 20, u16) M(AmBpOp, str, 48, const u8 *) M(AmBpOp, str_len, 56, u32)
+M(AmBpOp, payload, 120, const u8 *) S(AmFlexItem, 32) S(AmLazyIn, 56) S(AmLazyOut, 56) S(AmBcView, 112)
+M(AmTNode, kind, 32, u8) M(AmTNode, x, 44, i32) M(AmTNode, y, 48, i32) M(AmTNode, w, 52, i32) M(AmTNode, h, 56, i32)
+M(AmTreeHdr, env_off, 56, u32) S(AmWave3EnvBlock, 16)
+M(AmWave3EnvBlock, safe_left, 0, i32) M(AmWave3EnvBlock, safe_right, 4, i32) M(AmWave3EnvBlock, keyboard_bot, 8, i32)
+S(AmMKey, 32) M(AmMKey, max_w_q4, 12, i32) M(AmMKey, text, 16, const u8 *) M(AmMKey, text_len, 24, u16)
+S(AmAmbpStreamReader, 40) M(AmAmbpStreamReader, dst_used, 12, u32) M(AmAmbpStreamReader, started, 32, u8)
+M(AmAmbpStreamReader, aborted, 34, u8) S(AmAmbsHostGate, 72) M(AmAmbsHostGate, applied_epoch, 52, u32)
+M(AmAmbsHostGate, applied_seq, 56, u32) M(AmAmbsHostGate, has_inflight, 69, u8) S(AmVarList, 24)
+S(AmPrimSection, 24) S(AmPrimPinned, 16) S(AmVarListWindow, 40) M(AmVarListWindow, window_origin_y_q4, 8, i64)
+M(AmVarListWindow, content_h_q4, 16, i64) M(AmVarListWindow, clamped_scroll_q4, 32, i64)
+S(AmAppStats, 32) M(AmAppStats, frame_arena_peak, 8, u32)
 S(AmApp, 197936) S(AmExecCtx, 120) S(AmSlabConfig, 68) S(AmVNodeObj, 152) S(AmLayoutStyle, 60) S(AmBindEntry, 8)
-M(AmApp, magic, 0, u32) M(AmApp, host_policy_mask, 4, u32) M(AmApp, busy, 16, u32) M(AmApp, owns_slab, 20, bool)
-M(AmApp, gc_runs, 40, u32) M(AmApp, gc_compactions, 44, u32) M(AmApp, cfg.tree_snapshot_bytes, 72, u32)
-M(AmApp, cfg.patch_buf_bytes, 64, u32) M(AmApp, cfg.mcache_max_entries, 84, u32) M(AmApp, cfg.bc_max_strs, 104, u32)
-M(AmApp, cfg.code_str_arena_bytes, 108, u32) M(AmApp, slab_bytes, 120, size_t) M(AmApp, frame, 128, AmArena)
-M(AmApp, frame.cap, 136, size_t) M(AmApp, frame.used, 144, size_t) M(AmApp, nursery[0], 160, AmArena)
-M(AmApp, nursery[0].base, 160, u8 *) M(AmApp, nursery[0].used, 176, size_t) M(AmApp, nursery[1], 192, AmArena)
-M(AmApp, nursery[1].base, 192, u8 *) M(AmApp, nursery[1].used, 208, size_t) M(AmApp, old_gen[0], 224, AmArena)
-M(AmApp, old_gen[0].base, 224, u8 *) M(AmApp, old_gen[0].used, 240, size_t) M(AmApp, old_gen[1], 256, AmArena)
-M(AmApp, old_gen[1].base, 256, u8 *) M(AmApp, old_gen[1].used, 272, size_t) M(AmApp, patch_buf, 320, u8 *)
-M(AmApp, tree_buf[0], 336, u8 *) M(AmApp, tree_buf[1], 344, u8 *) M(AmApp, mcache_count, 436, u32)
-M(AmApp, mcache_env_gen, 440, u32) M(AmApp, staged_scroll[0].list_id, 119264, u32)
-M(AmApp, staged_scroll[0].scroll_y, 119272, i64) M(AmApp, staged_scroll[0].velocity, 119280, i32)
-M(AmApp, staged_scroll[0].sample_seq, 119284, u32) M(AmApp, staged_scroll[0].origin_gen, 119288, u32)
-M(AmApp, code[0], 192992, AmCodeSlot) M(AmApp, code[0].loaded, 192992, bool) M(AmApp, code[0].is_aot, 192993, bool)
-M(AmApp, code[0].schema_hash, 193016, u64) M(AmApp, code[0].strs, 193128, u64 *) M(AmApp, code[0].str_arena, 193136, AmArena)
-M(AmApp, code[0].str_arena.used, 193152, size_t) M(AmApp, code[1], 193168, AmCodeSlot) M(AmApp, code[1].loaded, 193168, bool)
-M(AmApp, code[1].is_aot, 193169, bool) M(AmApp, code[1].schema_hash, 193192, u64) M(AmApp, code[1].strs, 193304, u64 *)
-M(AmApp, code[1].str_arena, 193312, AmArena) M(AmApp, code[1].str_arena.used, 193328, size_t)
-M(AmApp, code_active, 193344, u32) M(AmApp, state_active, 193348, u32) M(AmApp, old_active, 193352, u32)
-M(AmApp, tree_active, 193356, u32) M(AmApp, has_tree, 193360, bool) M(AmApp, force_full_reset, 193361, bool)
-M(AmApp, unacked_effects, 193362, bool) M(AmApp, committed_view_epoch, 193364, u32) M(AmApp, next_view_epoch, 193368, u32)
-M(AmApp, committed_code_epoch, 193372, u32) M(AmApp, committed_frame_seq, 193376, u32)
-M(AmApp, committed_measure_env_gen, 193380, u32) M(AmApp, committed_vp.w, 193384, i32) M(AmApp, committed_vp.h, 193388, i32)
-M(AmApp, committed_vp.safe_top, 193392, i32) M(AmApp, committed_vp.safe_bot, 193396, i32)
-M(AmApp, committed_vp.scale, 193400, i32) M(AmApp, committed_vp.safe_left, 193404, i32)
-M(AmApp, committed_vp.safe_right, 193408, i32) M(AmApp, committed_vp.keyboard_bot, 193412, i32)
-M(AmApp, committed_state, 193416, u64) M(AmApp, next_effect_id, 193424, u32) M(AmApp, pending_async_count, 193428, u32)
-M(AmApp, pending_async[0].kind, 193432, u8) M(AmApp, pending_async[0].id, 193436, u32)
-M(AmApp, turn_state, 195512, AmTurnState) M(AmApp, turn.token, 195528, u64) M(AmApp, turn.is_full_reset, 195536, bool)
-M(AmApp, turn.state_changed, 195538, bool) M(AmApp, turn.compacted, 195539, bool) M(AmApp, turn.tree_changed, 195540, bool)
-M(AmApp, turn.measure_env_gen, 195560, u32) M(AmApp, turn.vp.w, 195564, i32) M(AmApp, turn.vp.h, 195568, i32)
-M(AmApp, turn.vp.scale, 195580, i32) M(AmApp, turn.view_root, 195608, u64) M(AmApp, turn.frame_mark, 195616, size_t)
-M(AmApp, turn.fuel_mark, 195624, i64) M(AmApp, turn.work_mark, 195632, i64) M(AmApp, turn.staged_scroll_count, 197716, u32)
-M(AmApp, turn.staged_edit_count, 197724, u32) M(AmApp, turn.effect_count, 197728, u32)
-M(AmApp, turn.fast_scroll_state, 197755, u8) M(AmApp, ctx, 197784, AmExecCtx) M(AmApp, ctx.arena, 197792, AmArena *)
-M(AmApp, ctx.fuel, 197872, i64) M(AmApp, ctx.work, 197880, i64) M(AmApp, ctx.trap, 197892, i32)
-M(AmApp, stats.last_patch_ops, 197920, u32) M(AmExecCtx, app, 0, AmApp *) M(AmExecCtx, arena, 8, AmArena *)
+A(magic, 0, u32) A(host_policy_mask, 4, u32) A(busy, 16, u32) M(AmApp, owns_slab, 20, bool) A(gc_runs, 40, u32)
+A(gc_compactions, 44, u32) A(cfg.tree_snapshot_bytes, 72, u32) A(cfg.patch_buf_bytes, 64, u32)
+A(cfg.mcache_max_entries, 84, u32) A(cfg.bc_max_strs, 104, u32) A(cfg.code_str_arena_bytes, 108, u32)
+A(slab_bytes, 120, size_t) A(frame, 128, AmArena) A(frame.cap, 136, size_t) A(frame.used, 144, size_t)
+A(nursery[0], 160, AmArena) A(nursery[0].base, 160, u8 *) A(nursery[0].used, 176, size_t) A(nursery[1], 192, AmArena)
+A(nursery[1].base, 192, u8 *) A(nursery[1].used, 208, size_t) A(old_gen[0], 224, AmArena) A(old_gen[0].base, 224, u8 *)
+A(old_gen[0].used, 240, size_t) A(old_gen[1], 256, AmArena) A(old_gen[1].base, 256, u8 *)
+A(old_gen[1].used, 272, size_t) A(patch_buf, 320, u8 *) A(tree_buf[0], 336, u8 *) A(tree_buf[1], 344, u8 *)
+A(mcache_count, 436, u32) A(mcache_env_gen, 440, u32) A(staged_scroll[0].list_id, 119264, u32)
+A(staged_scroll[0].scroll_y, 119272, i64) A(staged_scroll[0].velocity, 119280, i32)
+A(staged_scroll[0].sample_seq, 119284, u32) A(staged_scroll[0].origin_gen, 119288, u32) A(code[0], 192992, AmCodeSlot)
+M(AmApp, code[0].loaded, 192992, bool) M(AmApp, code[0].is_aot, 192993, bool) A(code[0].schema_hash, 193016, u64)
+A(code[0].strs, 193128, u64 *) A(code[0].str_arena, 193136, AmArena) A(code[0].str_arena.used, 193152, size_t)
+A(code[1], 193168, AmCodeSlot) M(AmApp, code[1].loaded, 193168, bool) M(AmApp, code[1].is_aot, 193169, bool)
+A(code[1].schema_hash, 193192, u64) A(code[1].strs, 193304, u64 *) A(code[1].str_arena, 193312, AmArena)
+A(code[1].str_arena.used, 193328, size_t) A(code_active, 193344, u32) A(state_active, 193348, u32)
+A(old_active, 193352, u32) A(tree_active, 193356, u32) M(AmApp, has_tree, 193360, bool)
+M(AmApp, force_full_reset, 193361, bool) M(AmApp, unacked_effects, 193362, bool) A(committed_view_epoch, 193364, u32)
+A(next_view_epoch, 193368, u32) A(committed_code_epoch, 193372, u32) A(committed_frame_seq, 193376, u32)
+A(committed_measure_env_gen, 193380, u32) A(committed_vp.w, 193384, i32) A(committed_vp.h, 193388, i32)
+A(committed_vp.safe_top, 193392, i32) A(committed_vp.safe_bot, 193396, i32) A(committed_vp.scale, 193400, i32)
+A(committed_vp.safe_left, 193404, i32) A(committed_vp.safe_right, 193408, i32) A(committed_vp.keyboard_bot, 193412, i32)
+A(committed_state, 193416, u64) A(next_effect_id, 193424, u32) A(pending_async_count, 193428, u32)
+A(pending_async[0].kind, 193432, u8) A(pending_async[0].id, 193436, u32) A(turn_state, 195512, AmTurnState)
+A(turn.token, 195528, u64) M(AmApp, turn.is_full_reset, 195536, bool) M(AmApp, turn.state_changed, 195538, bool)
+M(AmApp, turn.compacted, 195539, bool) M(AmApp, turn.tree_changed, 195540, bool) A(turn.measure_env_gen, 195560, u32)
+A(turn.vp.w, 195564, i32) A(turn.vp.h, 195568, i32) A(turn.vp.scale, 195580, i32) A(turn.view_root, 195608, u64)
+A(turn.frame_mark, 195616, size_t) A(turn.fuel_mark, 195624, i64) A(turn.work_mark, 195632, i64)
+A(turn.staged_scroll_count, 197716, u32) A(turn.staged_edit_count, 197724, u32) A(turn.effect_count, 197728, u32)
+A(turn.fast_scroll_state, 197755, u8) A(ctx, 197784, AmExecCtx) A(ctx.arena, 197792, AmArena *) A(ctx.fuel, 197872, i64)
+A(ctx.work, 197880, i64) A(ctx.trap, 197892, i32)
+A(stats.last_patch_ops, 197920, u32) M(AmExecCtx, app, 0, AmApp *) M(AmExecCtx, arena, 8, AmArena *)
 M(AmExecCtx, spaces[0], 16, const AmArena *) M(AmExecCtx, nspaces, 80, u32) M(AmExecCtx, depth, 84, u32)
 M(AmExecCtx, fuel, 88, i64) M(AmExecCtx, work, 96, i64) M(AmExecCtx, trap, 108, i32) M(AmExecCtx, code_slot, 112, void *)
-M(AmSlabConfig, code_str_arena_bytes, 60, u32) M(AmVNodeObj, lazy_max_overscan, 42, u16)
+K(frame_arena_bytes, 0) K(state_nursery_bytes, 4) K(old_gen_bytes, 8) K(layout_scratch_bytes, 12)
+K(patch_buf_bytes, 16) K(effect_buf_bytes, 20) K(tree_snapshot_bytes, 24) K(mmq_buf_bytes, 28) K(mcache_slots, 32)
+K(mcache_max_entries, 36) K(mcache_pool_bytes, 40) K(reload_amst_bytes, 44) K(bc_max_bytes, 48) K(bc_max_consts, 52)
+K(bc_max_strs, 56) K(code_str_arena_bytes, 60) K(bc_verify_scratch_bytes, 64)
+M(AmVNodeObj, lazy_max_overscan, 42, u16)
 M(AmVNodeObj, scroll_target_y_q4, 48, i64) M(AmVNodeObj, style, 64, AmLayoutStyle) M(AmVNodeObj, props, 128, AmPropEntry *)
-M(AmApp, turn, 195520, AmTurn) M(AmVNodeObj, kind, 8, u8) M(AmVNodeObj, prop_count, 9, u8)
+A(turn, 195520, AmTurn) M(AmVNodeObj, kind, 8, u8) M(AmVNodeObj, prop_count, 9, u8)
 M(AmVNodeObj, bind_count, 10, u8) M(AmVNodeObj, flags, 11, u8) M(AmVNodeObj, child_count, 12, u32)
 M(AmVNodeObj, key, 16, i64) M(AmVNodeObj, field_id, 24, u32) M(AmVNodeObj, list_id, 28, u32)
 M(AmVNodeObj, lazy_total_items, 32, u32) M(AmVNodeObj, lazy_item_h_q4, 36, i32) M(AmVNodeObj, lazy_base_overscan, 40, u16)
@@ -180,7 +178,19 @@ C(AM_BC_MAX_CODE_WORDS, 524288) C(AM_BC_MAX_LOCALS, 64) C(AM_BC_MAX_ARITY, 16) C
 C(AM_MAX_PATCH_OPS, 65536)
 FN(am_engine_view, i32, AmApp *, AmCodeSlot *, u64, u64 *) FN(am_engine_render_row, i32, AmApp *, AmCodeSlot *, u64, u32, u32, u64 *)
 FN(am_engine_migrate, i32, AmApp *, AmCodeSlot *, u64, u64, u64 *) FN(am_engine_has_render_row, bool, const AmCodeSlot *)
-S(AmTurnState, 4) S(AmViewKind, 4)
+A(scratch.base, 288, u8 *) A(scratch.cap, 296, size_t) M(AmExecCtx, cap_mask, 104, u32)
+S(AmEfWriter, 24) M(AmEfWriter, len, 12, u32) M(AmAotVTable, abi_version, 0, u32) M(AmAotVTable, cap_mask, 4, u32)
+M(AmAotVTable, schema_hash, 8, u64) M(AmAotVTable, schema_desc, 16, const u8 *)
+M(AmAotVTable, schema_desc_len, 24, u32) M(AmAotVTable, fn_view, 48, i32 (*)(AmExecCtx *, u64, u64 *))
+M(AmAotVTable, fn_render_row, 56, i32 (*)(AmExecCtx *, u64, i64, i64, u64 *))
+S(AmPw, 24) M(AmPw, buf, 0, u8 *) M(AmPw, cap, 8, u32) M(AmPw, len, 12, u32) M(AmPw, ops, 16, u32)
+M(AmPw, count_only, 20, bool) M(AmPw, overflow, 21, bool)
+M(AmPatchEnvelope, patch_bytes, 16, const u8 *) M(AmPatchEnvelope, patch_len, 24, u32)
+S(AmEvRec, 64) M(AmEvRec, kind, 0, u8) M(AmTNode, key, 0, i64) A(turn.vp.safe_top, 195572, i32)
+A(turn.vp.keyboard_bot, 195592, i32) FN(am_reconcile_recovery, i32, AmApp *)
+FN(am_rt_struct_pred, u64, AmExecCtx *, u64, u32, i32 *)
+FN(am_insets_admit, i32, AmApp *, const AmEvRec *, const AmEvRec *)
+S(AmTurnState, 4) S(AmViewKind, 4) M(AmEfWriter, count, 16, u32) M(AmCodeSlot, bc, 48, u8 *) M(AmCodeSlot, consts, 128, u64 *)
 C(AM_ERR_INVALID, -1) C(AM_ERR_BUSY, -21) C(AM_EV_KIND_MAX_UI, 18) C(AM_PROP_FOCUSED, 32) C(sizeof(void *), 8)
 FN(am_amev_write_header, i32, u8 *, size_t, u16, u32, u32, u32) FN(am_amef_add, i32, AmEfWriter *, u32, u8, const u8 *, u32)
 FN(am_ammq_write_header, i32, u8 *, u16, u64, u32, u32) FN(am_ammr_write_header, i32, u8 *, size_t, u16, u64, u32, u32)
@@ -191,6 +201,14 @@ FN(am_pw_unset, void, AmPw *, u32, u16) FN(am_pw_bind, void, AmPw *, u32, u8, u3
 FN(am_app_create_with_config, AmApp *, u32, const AmSlabConfig *) FN(am_rt_const_str, u64, AmExecCtx *, u32, const u8 *, u32, i32 *)
 #ifndef ALIEN_TOUCH_RELEASE
 S(AmReloadAuth, 64) M(AmReloadAuth, last_reload_seq, 48, u64) FN(am_bc_apply_delta, i32, const u8 *, size_t, const u8 *, size_t, u8 *, size_t, size_t *)
+FN(am_app_hot_reload, i32, AmApp *, const u8 *, size_t, const u8 *, size_t, AmPatchEnvelope *, AmMeasureEnvelope *)
+FN(am_sd_index, i32, AmExecCtx *, const u8 *, u32, u32 **, u32 *)
+FN(am_reload_client_mac, void, const u8 *, const u8 *, const u8 *, u64, const u8 *, u32, u8 *)
+S(AmDevTape, 197152) M(AmDevTape, ckpt_amst[0], 0, u8) M(AmDevTape, ckpt_len, 65536, u32)
+S(AmTapeReplayReport, 24) M(AmTapeReplayReport, failed_turn_idx, 4, i32) M(AmTapeReplayReport, reload, 8, AmLiveReloadReport)
+M(AmDevTape, ckpt_schema_hash, 65544, u64) M(AmDevTape, has_ckpt, 131092, bool)
+M(AmDevTape, ev_off[0], 196632, u32) M(AmDevTape, ev_len[0], 196888, u32) M(AmDevTape, turn_count, 197144, u32)
+C(sizeof(((AmDevTape *)0)->ckpt_amst), 65536) C(sizeof(((AmDevTape *)0)->ev_buf), 65536)
 #endif
 #ifdef AM_TEST_WITH_IOS
 S(AmMockUIKit, 1911104) S(AmMockView, 3696) S(AmIosPresentation, 32) S(AmNativeServiceArgs, 10016) S(AMUIKitOps, 136)
@@ -229,9 +247,6 @@ FN(am_ios_host_send_native_event, i32, AmIosHost *, u32, u32, u32, i32, u32, i32
 FN(am_ios_host_send_effect_result, i32, AmIosHost *, u32, i32, u32, const u8 *, u16, u32)
 FN(am_ios_host_send_deep_link, i32, AmIosHost *, const u8 *, u16, u32)
 FN(am_ios_host_enqueue_deep_link, i32, AmIosHost *, const u8 *, u16)
-#ifndef ALIEN_TOUCH_RELEASE
-_Static_assert(sizeof(AmTapeReplayReport) == 24 && offsetof(AmTapeReplayReport, failed_turn_idx) == 4 && offsetof(AmTapeReplayReport, reload) == 8, "AmTapeReplayReport ABI");
-#endif
 #endif
 
 int32_t am_t_errno(void) { return errno; }
@@ -302,28 +317,6 @@ const AmAotVTable *am_t_vtable(int32_t idx) {
 }
 #endif
 
-#ifndef ALIEN_TOUCH_RELEASE
-uint64_t am_t_tape_sizeof(void) { return (uint64_t)sizeof(AmDevTape); }
-uint64_t am_t_tape_get(const AmDevTape *t, int32_t id) {
-    switch (id) {
-        case 0: return t->has_ckpt ? 1U : 0U;
-        case 1: return t->ckpt_len;
-        case 2: return t->ckpt_schema_hash;
-        case 3: return t->turn_count;
-        case 4: return (uint64_t)sizeof(t->ckpt_amst);
-        case 5: return (uint64_t)sizeof(t->ev_buf);
-        default: return 0;
-    }
-}
-void am_t_tape_set(AmDevTape *t, int32_t id, uint32_t v) {
-    if (id == 0) t->ckpt_len = v;
-    else if (id == 1) t->turn_count = v;
-    else if (id == 2) t->ev_off[0] = v;
-    else if (id == 3) t->ev_len[0] = v;
-    else if (id == 4) t->ckpt_amst[0] ^= (uint8_t)v;
-}
-#endif
-
 #ifdef AM_TEST_WITH_PTHREAD
 typedef struct { AmApp *app; const uint8_t *ev; size_t len; int32_t rcs[3]; } AmTThr;
 static void *am_t_thr_entry(void *p) {
@@ -366,16 +359,6 @@ const AmAotVTable *am_t_oracle_vtable(void) {
 }
 
 #ifdef AM_TEST_WITH_IOS
-uint64_t am_t_mock_sizeof(void) { return (uint64_t)sizeof(AmMockUIKit); }
-uint32_t am_t_mock_get(const AmMockUIKit *m, int32_t id) {
-    switch (id) {
-        case 0: return m->mutation_calls;
-        case 1: return m->reset_calls;
-        case 2: return m->next_slot;
-        case 3: return m->root_id;
-        default: return 0;
-    }
-}
 void am_t_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }
 AmIosHost *am_t_ios_host_create(uint32_t mask, AmMockUIKit *m) {
     AMUIKitOps ops = am_mock_uikit_ops(); return am_ios_host_create(mask, &ops, m);
@@ -474,12 +457,23 @@ AmTFn am_t_fn(const char *name) {
 #endif /* AM_TEST_ONLY_PHASE0 */
 
 #ifdef AM_TEST_WITH_ANIM
-_Static_assert(sizeof(AmAnimOut) == 12 && sizeof(AmSpringConfig) == 40 && sizeof(AmDecayConfig) == 56 && sizeof(AmHeroRect) == 24, "AmAnim ABI");
-S(AmAnimEngine, 7192) S(AmAnimHandle, 4) M(AmAnimHandle, slot, 0, u16) M(AmAnimHandle, generation, 2, u16)
+S(AmHeroRect, 24) S(AmAnimEngine, 7192) S(AmAnimHandle, 4) M(AmAnimHandle, slot, 0, u16) M(AmAnimHandle, generation, 2, u16)
 FN(am_anim_is_active, bool, const AmAnimEngine *, AmAnimHandle) FN(am_anim_cancel, bool, AmAnimEngine *, AmAnimHandle)
 FN(am_anim_spring_retarget, bool, AmAnimEngine *, AmAnimHandle, double)
 FN(am_anim_get_state, bool, const AmAnimEngine *, AmAnimHandle, double *, double *)
 FN(am_anim_hero_get_rect, bool, const AmAnimEngine *, AmAnimHandle, AmHeroRect *)
+S(AmSpringConfig, 40) M(AmSpringConfig, stiffness, 0, double) M(AmSpringConfig, damping, 8, double)
+M(AmSpringConfig, mass, 16, double) M(AmSpringConfig, pos_eps, 24, double) M(AmSpringConfig, vel_eps, 32, double)
+S(AmDecayConfig, 56) M(AmDecayConfig, decel_per_ms, 0, double) M(AmDecayConfig, vel_eps, 8, double)
+M(AmDecayConfig, min_bound, 16, double) M(AmDecayConfig, max_bound, 24, double)
+M(AmDecayConfig, rubber_dim, 32, double) M(AmDecayConfig, rubber_coeff, 40, double)
+M(AmDecayConfig, has_bounds, 48, bool) M(AmDecayConfig, bounce_back, 49, bool)
+S(AmAnimOut, 12) M(AmAnimOut, settled, 6, u8)
+M(AmAnimOut, value, 8, i32) FN(am_anim_init, void, AmAnimEngine *)
+FN(am_anim_active_count, u32, const AmAnimEngine *) FN(am_anim_tick, u32, AmAnimEngine *, u32, AmAnimOut *, u32)
+FN(am_anim_rubber_band, double, double, double, double) FN(am_anim_project_resting, double, double, double, double)
+FN(am_anim_pick_detent, u32, double, double, double, const double *, u32)
+FN(am_anim_to_fixed, i32, double, AmAnimValueFormat) S(AmAnimValueFormat, 4)
 void am_t_anim_spring_preset(int32_t preset, AmSpringConfig *out) { *out = am_anim_spring_preset((AmSpringPreset)preset); }
 void am_t_anim_decay_default(double d, AmDecayConfig *out) { *out = am_anim_decay_default(d); }
 void am_t_anim_hero_eval(const AmHeroRect *a, const AmHeroRect *b, double p, AmHeroRect *out) { *out = am_anim_hero_eval(a, b, p); }
@@ -495,17 +489,20 @@ AmAnimHandle am_t_anim_snap_detent(AmAnimEngine *e, uint32_t nid, uint8_t pk, ui
 AmAnimHandle am_t_anim_hero_start(AmAnimEngine *e, uint32_t nid, const AmHeroRect *fr, const AmHeroRect *to, double ip, double iv, double tp, const AmSpringConfig *cfg) {
     return am_anim_hero_start(e, nid, *fr, *to, ip, iv, tp, *cfg);
 }
+FN(am_t_anim_decay_default, void, double, AmDecayConfig *)
+FN(am_t_anim_hero_eval, void, const AmHeroRect *, const AmHeroRect *, double, AmHeroRect *)
+FN(am_t_anim_spring_start, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, double, const AmSpringConfig *)
+FN(am_t_anim_decay_start, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, const AmDecayConfig *)
+FN(am_t_anim_snap_detent, AmAnimHandle, AmAnimEngine *, u32, u8, u8, double, double, double, const double *, u32, const AmSpringConfig *, u32 *)
+FN(am_t_anim_hero_start, AmAnimHandle, AmAnimEngine *, u32, const AmHeroRect *, const AmHeroRect *, double, double, double, const AmSpringConfig *)
 #endif
 
 #ifdef AM_TEST_WITH_POSIX
 #include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 
 int64_t am_t_posix_ns_now(void) {
     struct timespec t;

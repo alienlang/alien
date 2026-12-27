@@ -652,6 +652,11 @@
       "tests/touch/c11/test_wave1b_core.aln"
       "tests/touch/c11/test_phase1_diff_fuzz_c.aln"
       "tests/touch/c11/test_anim_engine.aln"
+      "tests/touch/c11/errpaths/errpaths_common.aln"
+      "tests/touch/c11/errpaths/test_errpaths_wire.aln"
+      "tests/touch/c11/errpaths/test_errpaths_state.aln"
+      "tests/touch/c11/errpaths/test_errpaths_runtime.aln"
+      "tests/touch/c11/errpaths/test_errpaths_limits.aln"
       "tests/touch/c11/touch_vnode_helper.aln"
       "tests/touch/c11/touch_ios_ffi.aln"
       "tests/touch/c11/test_alienpic_ios_host.aln"
@@ -898,6 +903,31 @@
              (f2 (if (= f2a 0) (ubsan-valgrind clang-opt "R79 C core VNode admission" (cat dir "/r79-adm-ubsan") srcs nil nil) 1))
              (f3 (if (= f2a 0) (ios-asan "R79 C core VNode admission" (cat dir "/r79-adm-asan") srcs nil) 1)))
         (+ f1 (+ f2 f3))))))
+
+;; One error-path program: compile it from file, its --file option, then run it under trapping UBSan and under Valgrind,
+;; which sees the first byte past the exact-size buffers that the tests pass. Returns the number of failures.
+(def- errpaths-run ((dir str) (clang str) (name str) (file (list str))) -> i64 (!io !exec !fs-ro)
+  (let* ((label (cat "Touch core error paths " name)) (obj (cat dir "/errpaths_" name ".o"))
+         (srcs (append (list obj "tests/touch/touch_test_abi.c" "ext/touch/core/am_anim.c" (anim-leaf-obj dir))
+                       (core-link dir)))
+         (built (run (cat label " Alien .o compile")
+                  (append (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib"
+                                "--lib-dir" "tests/touch/c11" "--strict-types" "--caps" "ffi,io" "-O2" "--out-obj" obj)
+                          file))))
+    (if (= built 0)
+      (ubsan-valgrind clang label (cat dir "/errpaths-" name "-ubsan") srcs (list "-DAM_TEST_WITH_ANIM" "-lm" "-pthread") nil)
+      1)))
+
+;; Error paths that source coverage showed no suite reached (tests/touch/c11/errpaths): untrusted bytecode, deltas,
+;; reloads, events and state bytes first, then runtime helpers, animation admission and scratch exhaustion.
+(def- errpaths-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((clang-opt (find-clang)))
+    (if (null clang-opt)
+      (progn (print "[SKIP] Touch core error paths: clang not found") 0)
+      (+ (errpaths-run dir clang-opt "wire" (list "--file" "tests/touch/c11/errpaths/test_errpaths_wire.aln"))
+         (errpaths-run dir clang-opt "state" (list "--file" "tests/touch/c11/errpaths/test_errpaths_state.aln"))
+         (errpaths-run dir clang-opt "runtime" (list "--file" "tests/touch/c11/errpaths/test_errpaths_runtime.aln"))
+         (errpaths-run dir clang-opt "limits" (list "--file" "tests/touch/c11/errpaths/test_errpaths_limits.aln"))))))
 
 ;; R60 whole-view admission order: the pure engine reports the C core's first construction, lay_build_roots/lay_fill
 ;; or layout error across every root and lazy row (tests/touch/unit/test_r60_view_order_regress.aln and
@@ -1765,8 +1795,9 @@
          (f39 (varlist-prim-e2e-suite s4))
          (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
          (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln")))
+         (f43 (errpaths-suite s4))
          (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
-    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 f42)))))))))))))))))))))))))
+    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 (+ f42 f43))))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
