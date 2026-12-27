@@ -153,15 +153,15 @@
     (let* (((sb0 !strbuf) (strbuf-new (fx+ (len prefix) 1))) ((sb1 !strbuf) (strbuf-push-str! sb0 prefix)))
       (strbuf-to-str (strbuf-push-byte! sb1 b))))
 
-  ;; Build a canonical object-segment prefix by appending [46, u32(klen), key_bytes] to prefix.
+  ;; Append byte 46 and copy the existing AJNB length word together with the key bytes.
   (def- key-with-seg ((prefix str) (s str) (kstart i64) (klen i64)) -> str
     (let* (((sb0 !strbuf) (strbuf-new (fx+ (len prefix) (fx+ 5 klen)))) ((sb1 !strbuf) (strbuf-push-str! sb0 prefix))
-           ((sb2 !strbuf) (strbuf-push-byte! sb1 46)) ((sb3 !strbuf) (strbuf-push-u32! sb2 klen)))
-      (strbuf-to-str (strbuf-push-slice! sb3 s kstart (fx+ kstart klen)))))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 46)))
+      (strbuf-to-str (strbuf-push-slice! sb2 s (fx- kstart 4) (fx+ kstart klen)))))
 
   ;; Build a canonical scalar leaf key by appending the scalar encoding to prefix.
-  (def- key-with-scalar ((prefix str) (s str) (off i64)) -> str
-    (let* (((sb0 !strbuf) (strbuf-new (fx+ (len prefix) 16))) ((sb1 !strbuf) (strbuf-push-str! sb0 prefix)))
+  (def- key-with-scalar ((prefix str) (s str) (off i64) (klen i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new klen)) ((sb1 !strbuf) (strbuf-push-str! sb0 prefix)))
       (strbuf-to-str (push-scalar-key sb1 s off))))
 
   ;; Byte length of the canonical scalar leaf encoding at offset off in s.
@@ -218,7 +218,7 @@
            (let ((klen (fx+ (len prefix) (scalar-key-len s off))))
              (if (or (fx> klen (GIN-KEY-MAX)) (fx> (fx+ used klen) (GIN-KEY-SLAB-MAX)))
                (values nil nil used)
-               (let ((out (cons (cons (scalar-leaf-hash s off ph) (key-with-scalar prefix s off)) acc))
+               (let ((out (cons (cons (scalar-leaf-hash s off ph) (key-with-scalar prefix s off klen)) acc))
                      (u1 (fx+ used klen)))
                  (if (null stk) (values out t u1) (extract-entries-loop s (car stk) (cdr stk) out u1)))))
            (let ((tb-len (fx+ (len prefix) 1)))
