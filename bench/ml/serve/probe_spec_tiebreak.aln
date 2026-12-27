@@ -25,7 +25,8 @@
 ;; server's own exit, stops the whole group, so no child of a wrapper outlives this program. The group only exists once setsid
 ;; has run, so the watchdog starts after it appears. A group that ignores TERM gets 15 seconds before KILL. This shell and
 ;; the watchdog are in this program's own group, so they ignore HUP, INT and TERM from before the server starts: a signal to
-;; that group ends this program, and with it standard input. The server gets the default actions back.
+;; that group ends this program, and with it standard input. The server gets the default actions back. dash as sh would
+;; report the stopped server on standard error while it waits, so that message is dropped.
 (def- supervisor () -> str
   (cat "exec 3<&0; trap '' HUP INT TERM\n"
        "( trap - HUP INT TERM; exec setsid \"$@\" </dev/null >/dev/null 3<&- ) &\n"
@@ -36,7 +37,7 @@
        "{ read -r _ <&3; stop; } >/dev/null 2>&1 &\n"
        "w=$!\n"
        "echo \"$p\"\n"
-       "wait \"$p\"; rc=$?\n"
+       "wait \"$p\" 2>/dev/null; rc=$?\n"
        "kill -s KILL \"$w\" 2>/dev/null\n"
        "stop >/dev/null 2>&1\n"
        "exit $rc\n"))
