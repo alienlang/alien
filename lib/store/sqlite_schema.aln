@@ -126,18 +126,20 @@
             ((has-virtual? cols) (i64-vec-from-list (fields-loop cols 0 kpos nil ipk 0 nil)))
             (t (i64-vec-make 0 0)))))
 
-  ;; Column metadata of column def c at index i (kp is its 0-based key position, -1 when not in the key).
-  (def- column-meta ((c d/ColDef) (kp i64) (wr bool)) -> SqliteColumn
-    (let ((aff (d/affinity-of (d/coldef-decl c))))
-      (make-sqlitecolumn (d/coldef-name c) (d/coldef-decl c) (d/affinity-name aff)
-                         (or (d/coldef-not-null c) (and wr (fx>= kp 0)))
+  ;; STRICT ANY preserves the default's storage class. kp is -1 outside the primary key.
+  (def- column-meta ((c d/ColDef) (kp i64) (strict bool) (key-not-null bool)) -> SqliteColumn
+    (let* ((decl (d/coldef-decl c)) (aff (if (and strict (d/ci= decl "ANY")) 1 (d/affinity-of decl))))
+      (make-sqlitecolumn (d/coldef-name c) decl (d/affinity-name aff)
+                         (or (d/coldef-not-null c) key-not-null)
                          (d/default-value (d/coldef-default c) aff) (fx+ kp 1)
                          (case (d/coldef-gen c) (1 2) (2 3) (else 0)))))
 
-  ;; Column metadata of cols from index i (reversed accumulator).
-  (def- columns-meta ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (wr bool) (acc (list SqliteColumn))) -> (list SqliteColumn)
+  ;; Primary keys in WITHOUT ROWID and STRICT tables imply NOT NULL, except for rowid aliases.
+  (def- columns-meta ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (strict bool)
+                      (key-not-null bool) (ipk i64) (acc (list SqliteColumn))) -> (list SqliteColumn)
     (if (null cols) (reverse acc)
-      (columns-meta (cdr cols) (fx+ i 1) kpos wr (cons (column-meta (car cols) (at kpos i) wr) acc))))
+      (let* ((kp (at kpos i)) (nn (and key-not-null (fx>= kp 0) (not (fx= i ipk)))))
+        (columns-meta (cdr cols) (fx+ i 1) kpos strict key-not-null ipk (cons (column-meta (car cols) kp strict nn) acc)))))
 
   ;; Default values of the columns, in order.
   (def- defaults-of ((ms (list SqliteColumn)) (acc (list r/SqliteValue))) -> (list r/SqliteValue)
@@ -148,15 +150,17 @@
     (if (null ms) (reverse acc) (real-flags (cdr ms) (cons (if (equal (sqlitecolumn-affinity (car ms)) "REAL") 1 0) acc))))
 
   ;; Builds the table record for a parsed CREATE TABLE (linear in the number of columns).
-  (def- table-of ((td d/TableDef) (colls (list str)) (root i64) (sql str)) -> SqliteTable
-    (let* ((keys (key-columns td colls))
+  (def- table-of ((td d/TableDef) (layout d/CreateLayout) (root i64) (sql str)) -> SqliteTable
+    (let* ((wr (d/tabledef-without-rowid td))
+           (strict (d/createlayout-strict layout))
+           (keys (key-columns td (d/createlayout-collations layout)))
            (ncols (length (d/tabledef-cols td)))
            (kpos (key-positions keys 0 (i64-vec-make ncols -1)))
-           (metas (columns-meta (d/tabledef-cols td) 0 kpos (d/tabledef-without-rowid td) nil))
            (ipk (ipk-of td keys))
+           (metas (columns-meta (d/tabledef-cols td) 0 kpos strict (or wr strict) ipk nil))
            (sh (r/make-shape (length metas) ipk (apply vec (defaults-of metas nil)) (i64-vec-from-list (real-flags metas nil))
                              (field-map td keys kpos ipk))))
-      (make-sqlitetable (d/tabledef-name td) root sql (apply vec metas) (d/tabledef-without-rowid td) ipk sh)))
+      (make-sqlitetable (d/tabledef-name td) root sql (apply vec metas) wr ipk sh)))
 
   ;; ---------------------------------------------------------------------------
   ;; Schema rows
@@ -209,7 +213,7 @@
                  ((res/Ok layout)
                   (let ((td (d/createlayout-table layout)))
                     (if (fx> (length (d/tabledef-cols td)) maxcols) (res/Err "sqlite: column limit exceeded")
-                      (res/Ok (table-of td (d/createlayout-collations layout) (sqliteschemaentry-rootpage e) sql))))))))))
+                      (res/Ok (table-of td layout (sqliteschemaentry-rootpage e) sql))))))))))
 
   ;; Adds the table entries of es to the table map (later duplicates are ignored).
   (def- tables-loop ((es (list SqliteSchemaEntry)) (maxcols i64) (m (map str (res/Result SqliteTable str))))

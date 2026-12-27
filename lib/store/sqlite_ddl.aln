@@ -7,7 +7,7 @@
           ColDef make-coldef coldef-p coldef-name coldef-decl coldef-pk coldef-not-null coldef-default coldef-gen
           coldef-collate
           TableDef make-tabledef tabledef-p tabledef-name tabledef-cols tabledef-pk tabledef-without-rowid
-          CreateLayout createlayout-table createlayout-collations parse-create-layout
+          CreateLayout createlayout-table createlayout-collations createlayout-strict parse-create-layout
           parse-create-table affinity-of affinity-name default-value text-to-number ci=)
   (import result :as res)
   (import store.sqlite_record :as r)
@@ -388,8 +388,8 @@
   ;; (empty when the key is a column constraint or absent) and the WITHOUT ROWID option.
   (struct TableDef (name str) (cols (list ColDef)) (pk (list str)) (without-rowid bool))
 
-  ;; Physical layout details alongside the public table definition, with collations in key-term order.
-  (struct CreateLayout (table TableDef) (collations (list str)))
+  ;; Layout details alongside the public table definition, including key-term collations and STRICT.
+  (struct CreateLayout (table TableDef) (collations (list str)) (strict bool))
 
   ;; Type-name tokens at the head of ts: returns the span end (or -1 when there is no type) and the rest.
   (def- type-span ((ts (list Tok)) (end i64)) -> (values i64 (list Tok))
@@ -508,6 +508,11 @@
           ((and (fx= (next-kw-id ts) 25) (pairp (cdr ts)) (fx= (kw-id (tok-text (cadr ts))) 13)) t)
           (t (without-rowid? (cdr ts)))))
 
+  ;; STRICT is an unquoted table option in the suffix after the closing parenthesis.
+  (def- strict-table? ((ts (list Tok))) -> bool
+    (and (pairp ts) (or (and (fx= (tok-kind (car ts)) 1) (ci= (tok-text (car ts)) "STRICT"))
+                        (strict-table? (cdr ts)))))
+
   ;; Parses the table definition and the information needed to map physical record fields.
   (def parse-create-layout ((sql str)) -> (res/Result CreateLayout str)
     (let ((t0 (after-create (tokenize sql))))
@@ -519,7 +524,7 @@
             (bind ((cols (list ColDef)) (pk (list str)) (colls (list str)) (rest (list Tok)) (ok bool))
                 (body-loop sql (cdr t1) nil nil nil nil)
               (if (or (not ok) (null cols)) (res/Err "sqlite: malformed CREATE TABLE statement")
-                (res/Ok (make-createlayout (make-tabledef name cols pk (without-rowid? rest)) colls)))))))))
+                (res/Ok (make-createlayout (make-tabledef name cols pk (without-rowid? rest)) colls (strict-table? rest))))))))))
 
   ;; Parses a stored CREATE TABLE statement into its public definition.
   (def parse-create-table ((sql str)) -> (res/Result TableDef str)
@@ -607,9 +612,8 @@
                          (if (fx> slen 1) (sub sig 1 slen) "0")
                          "e" (str (fx- adj 1)))))))))))
 
-  ;; Numeric value of text under NUMERIC-class affinity (sqlite3AtoF, alsoAnInt, IntegerAffinity):
-  ;; SqlInt if int64 or integral real, else SqlReal, or nil if malformed (surrounding whitespace allowed).
-  (def text-to-number ((s str)) -> (? r/SqliteValue)
+  ;; Decodes decimal text, optionally coercing integral real values under NUMERIC-class affinity.
+  (def- parse-numeric-text ((s str) (coerce-real bool)) -> (? r/SqliteValue)
     (let* ((n (len s)) (a (ltrim s 0 n)))
       (if (fx>= a n)
         nil
@@ -633,9 +637,13 @@
                             (let* ((v (+ (* acc 10) (fx- (byte s p) 48))) (w (if neg (- 0 v) v)))
                               (and (<= w 9223372036854775807) (>= w -9223372036854775808))))
                        (let ((v (+ (* acc 10) (fx- (byte s p) 48)))) (r/SqlInt (if neg (- 0 v) v))))
-                      ((fx> (fx- e2 sg) 4096)
-                       (integer-affinity (long-text-f64 s neg sg d1 frac d2 e2)))
-                      (t (integer-affinity (f64 (if (and (fx= a 0) (fx= b n)) s (sub s a b)))))))))))))))
+                      (t (let ((x (if (fx> (fx- e2 sg) 4096) (long-text-f64 s neg sg d1 frac d2 e2)
+                                    (f64 (if (and (fx= a 0) (fx= b n)) s (sub s a b))))))
+                           (if coerce-real (integer-affinity x) (r/SqlReal x))))))))))))))
+
+  ;; Numeric affinity for text, or nil if the text is not a number.
+  (def text-to-number ((s str)) -> (? r/SqliteValue)
+    (parse-numeric-text s t))
 
   ;; Applies column affinity to a default (sqlite3ValueApplyAffinity): numeric affinities turn numeric text
   ;; into a number and integral reals into integers, TEXT affinity stringifies numbers.
@@ -724,11 +732,17 @@
   (def- closes? ((ts (list Tok)) (n i64)) -> bool
     (if (null ts) (fx= n 0) (and (fx> n 0) (next-op1? ts 41) (closes? (cdr ts) (fx- n 1)))))
 
+  ;; BLOB and STRICT ANY keep a literal's numeric storage class without coercion.
+  (def- numeric-default ((v r/SqliteValue) (aff i64)) -> r/SqliteValue
+    (if (fx= aff 1)
+      (match v ((r/SqlText s) (or (parse-numeric-text s nil) v)) (_ v))
+      (apply-affinity v aff)))
+
   ;; Value of a DEFAULT operand token with column affinity aff applied, negated first when neg; bare allows
   ;; an identifier, which DEFAULT reads as a string. nil for non-constant operands.
   (def- operand-value ((tk Tok) (neg bool) (bare bool) (aff i64)) -> (? r/SqliteValue)
     (case (tok-kind tk)
-      ((4 5) (apply-affinity (number-literal tk neg) (if (fx= aff 1) 3 aff)))
+      ((4 5) (numeric-default (number-literal tk neg) aff))
       ((3) (apply-affinity (r/SqlText (tok-text tk)) aff))
       ((6) (let* ((txt (tok-text tk)) (nt (len txt)))
              (if (and (fx= (fxand nt 1) 0) (fx= (scan-swar txt 0 nt 2) nt))
