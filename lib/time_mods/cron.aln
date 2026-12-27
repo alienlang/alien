@@ -321,14 +321,18 @@
     (step-p r (sched-a r) (sched-b r) (sched-c r) c dir w))
   ;; First (dir 1) or last (dir -1) member of a mask.
   (def- ext ((m i64) (dir i64)) -> i64 (if (fx> dir 0) (lowbit m) (highbit m)))
+  ;; Exact floor(sod / 60) over seconds of day in [0, 86400).
+  (defmacro minutes-of-day (sod) `(fxshr (fx* ,sod 1118482) 26))
+  ;; Exact floor(minute / 60) over minutes of day in [0, 1440).
+  (defmacro hour-of-day (minute) `(fxshr (fx* ,minute 34953) 21))
   ;; Second of day of the earliest (dir 1) or latest (dir -1) hour:minute:second at or beyond sod, or -1 (zero idiv!).
   (def- day-time ((hm i64) (mm i64) (sm i64) (sod i64) (dir i64)) -> i64
-    (let* ((mt (fxshr (fx* sod 1118482) 26)) (sc (fx- sod (fx* mt 60)))
-           (h (fxshr (fx* mt 34953) 21)) (mi (fx- mt (fx* h 60))) (h2 (seek hm h dir)))
+    (let* ((mt (minutes-of-day sod)) (minute-base (fx* mt 60)) (sc (fx- sod minute-base))
+           (h (hour-of-day mt)) (mi (fx- mt (fx* h 60))) (h2 (seek hm h dir)))
       (cond ((or (fx= mm 0) (fx= sm 0) (fx< h2 0)) -1)
             ((not (fx= h2 h)) (fx+ (fx* h2 3600) (fx+ (fx* (ext mm dir) 60) (ext sm dir))))
             (t (let* ((m2 (seek mm mi dir)) (s2 (if (fx= m2 mi) (seek sm sc dir) -1)))
-                 (cond ((fx>= s2 0) (fx+ (fx* h 3600) (fx+ (fx* mi 60) s2)))
+                 (cond ((fx>= s2 0) (fx+ minute-base s2))
                        (t (let ((m3 (if (fx= m2 mi) (seek mm (fx+ mi dir) dir) m2)))
                             (if (fx>= m3 0) (fx+ (fx* h 3600) (fx+ (fx* m3 60) (ext sm dir)))
                               (let ((h3 (seek hm (fx+ h dir) dir)))
@@ -951,9 +955,11 @@
                  (if (fx> w 0)
                    (let* ((z (div-86400-m c)) (sod (fx- c (fx* z 86400))))
                      (res/Ok (and (bit? w (wday z))
-                                  (bit? (pa-hr pa) (fx/ sod 3600))
-                                  (bit? (pa-mn pa) (fxmod (fx/ sod 60) 60))
-                                  (bit? (pa-sec pa) (fxmod sod 60)))))
+                                  (let ((mt (minutes-of-day sod)))
+                                    (and (bit? (pa-sec pa) (fx- sod (fx* mt 60)))
+                                         (let ((h (hour-of-day mt)))
+                                           (and (bit? (pa-hr pa) h)
+                                                (bit? (pa-mn pa) (fx- mt (fx* h 60))))))))))
                    (bind ((c2 i64) (k i64)) (step-p r pa pb (sched-c r) c 1 1) (res/Ok (fx= c2 -9)))))))))
   ;; Earliest fire time strictly after t.
   (def (cron-next a b) ((e a) (t0 b)) -> (res/Result i64 str)

@@ -238,11 +238,10 @@
   (def- find-slow ((buf &u8-vec) (gmask i64) (h2 i64) (key i64) (g i64) (step i64)) -> i64
     (let* ((base (sw-group-base-expr g)) (co (sw-ctrl-off-expr base))
            (cm (sw-eq16-h2-expr buf co h2))
-           (em (sw-eq16-empty-expr buf co))
            (hit (if (fx= cm 0) -1 (check-cm buf gmask base cm key))))
       (cond
         ((fx>= hit 0) hit)
-        ((not (fx= em 0)) -1)
+        ((not (fx= (sw-eq16-empty-expr buf co) 0)) -1)
         ((fx> step gmask) (error "swiss_map: corrupt arena"))
         (t (find-slow buf gmask h2 key (sw-next-group-expr g step gmask) (fx+ step 1))))))
 
