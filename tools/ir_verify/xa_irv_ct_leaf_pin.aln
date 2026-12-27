@@ -38,10 +38,14 @@
      (list "a52cb11235b59d6fd904df5a97e8e1b1dd3044883f0a06b29b034de7bcd592f8" "c5071bac261a0ce29b4d36f493817b93b3c670123766b890f3da0b9038e57e8c"))
     ;; x86-64, below 256 bytes with a filled key cache. Executables and default objects, then `--lib-tc=r15` and Android objects:
     ;; the same instructions, with only near jumps in the second. One branch on the OR of all 128 bits of the tag difference.
-    ;; is_decrypt = 1 decrypts while it hashes, so the output buffer holds unverified plaintext until the check; a mismatch
-    ;; wipes it before returning 0. is_decrypt = 2 writes no output before the check and none after a mismatch. AES-256 is the
-    ;; AES-128 code with four more rounds. Tests, on x86-64: tests/crypto/a64_simd_crypto_test.aln (executables, is_decrypt = 1
-    ;; through a SecretSlot) and cabi_zero_copy_test.aln (default and r15 objects, both modes; needs gcc and OpenSSL).
+    ;; is_decrypt = 1 decrypts into the output before the check: during the call the caller's buffer holds unauthenticated
+    ;; plaintext. That is accepted for three reasons. lib/crypto_cabi.h documents the plain open calls as wiping the output on
+    ;; a failure, unlike the *_open_noclobb calls, which verify the tag before they write. A mismatch does wipe the output
+    ;; before the leaf returns 0. And is_decrypt = 2, behind *_open_noclobb, writes no output before the check and none after a
+    ;; mismatch. In Alien code the buffer is a new string or a vector with one owner, so no other code can read it during the
+    ;; call; a C caller must keep other threads away from it. AES-256 is the AES-128 code with four more rounds. Tests, on
+    ;; x86-64: tests/crypto/a64_simd_crypto_test.aln (executables, is_decrypt = 1 through a SecretSlot) and
+    ;; cabi_zero_copy_test.aln (default and r15 objects, both modes; needs gcc and OpenSSL).
     ((x64-aes128-gcm-fast)
      (list "ef654d0e00bbdc774b7e0a5300e81ba330cbe1e1d727d02bbb2d9d374a9df179" "0533f710e90fd7578392c3630a004b9c381fec0b85790375e7c96de5e3d060cc"))
     ((x64-aes256-gcm-fast)
