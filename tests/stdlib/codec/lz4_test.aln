@@ -365,9 +365,31 @@
          (reject "lz4 R4 scalar-blocks csize hi T4" (l/lz4-decompress-par mix-lnk-bad-sz-hi 4) "lz4: content size mismatch")
          (reject "lz4 R4 scalar-blocks csize lo T16" (l/lz4-decompress-par mix-lnk-bad-sz-lo 16) "lz4: content size mismatch"))))
 
+
+;; Builds a `n`-byte string with distinct position-tagged bytes so any offset error in inline literal copies corrupts output.
+(def- seq-bytes ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (seq-bytes (fx+ i 1) n (strbuf-push-byte! out (fx+ 33 (fxmod (fx+ (fx* i 37) 11) 90))))))
+
+;; Exercises `decode-u8-fast` inline extended-literal copies (15..50 bytes, including 33..48 B) with a dist=9, mlen=8 match and 100 B tail.
+(def- fast-ext-lit-step ((ll i64)) -> bool
+  (if (fx> ll 50) t
+    (let* ((lits (seq-bytes 0 ll (strbuf-new ll)))
+           (tail (seq-bytes 100 200 (strbuf-new 100)))
+           (lex (fx- ll 15))
+           (blk (cat (bytes-byte 244) (bytes-byte lex) lits (bytes-byte 9) (bytes-byte 0)
+                     (bytes-byte 240) (bytes-byte 85) tail))
+           (want (cat lits (sub lits (fx- ll 9) (fx- ll 1)) tail))
+           (frm (cat (header 96 "") (bytes-u32 (len blk)) blk (bytes-u32 0))))
+      (and (expect (cat "fast-ext-lit block ll=" (str ll)) (l/block-decompress blk) want)
+           (expect (cat "fast-ext-lit frame ll=" (str ll)) (l/frame-decompress frm) want)
+           (fast-ext-lit-step (fx+ ll 1))))))
+
+(def- fast-ext-lit-sweep () -> bool (fast-ext-lit-step 15))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (fast-ext-lit-sweep) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))
