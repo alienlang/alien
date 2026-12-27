@@ -713,6 +713,7 @@
              (cat "'" (print-ident-no-qual (sx/snode-val inner)))
              nil)))
         ((eq tag 'list) (print-list-type val no-union allow-ret-refine expr-fn))
+        ((eq tag 'nil) (if (equal (sx/snode-raw node) "nil") "nil" nil))
         (t nil))))
 
   ;; Prints an Alien type SNode (parenthesizing unions when no-union is true), returning nil if non-canonical.
@@ -860,6 +861,7 @@
       (cond
         ((eq tag 'int) val)
         ((eq tag 'str) (sx/encode-str val))
+        ((and in-list (eq tag 'nil)) (if (equal (sx/snode-raw node) "nil") "nil" nil))
         ((eq tag 'sym)
          (cond
            ((and (fx> (len val) 1) (fx= (char-code-at val 0) 58))

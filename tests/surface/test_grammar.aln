@@ -771,6 +771,30 @@
               (s/contains out "(eq x 4)"))
          "Option A forward lowering preserves fs_safe, mo/swiglu-fwd, literal a_b, _u, and =/equal/eq" f3j)))
 
+;; Return the .aln text for `.alh` source `src`, or the error message when transpiling fails.
+(def- al-out ((src str)) -> str
+  (let ((tr (sp/transpile-al src "hand.alh" "hand.aln"))) (if (eq (at tr 0) 'ok) (at (at tr 1) 0) (at tr 1))))
+
+;; Test `nil` as a type member and as a case key inside a list, plus the advice given for bare boolean case keys.
+(def- test-nil-type-and-key ((td str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((src (cat "fn or_else(x: i64 | nil, d: i64) -> i64 { if null(x) { d } else { x } }\n"
+                   "fn city(u: record { :city?: str | nil }) -> nil { nil }\n"
+                   "fn kind(x: any) -> i64 { case x { (nil) => 1, (`nil`, 7) => 2, (t) => 3, else => 4 } }\n"
+                   "fn cap(y: i64 | nil) -> i64 { loop go(i: i64 = 2) -> i64 { if i === 0 { or_else(y, 9) } else { go(i - 1) } } }\n"
+                   "pub fn main() -> any { list(or_else(nil, 4), or_else(3, 4), city(#{}), kind(nil), kind(false), kind('`nil`), kind(true), cap(nil)) }\n"))
+         (f1 (run-al-expect td "nil_type_key" src nil "(4 3 nil 1 1 2 3 9)" fails))
+         (f2 (run-al-expect td "nil_type_key_o2" src (list "-O2") "(4 3 nil 1 1 2 3 9)" f1))
+         (pr (spr/from-aln "(def f ((x (or i64 nil))) -> nil (case x ((nil 3) nil) (else nil)))\n")))
+    (->>
+      (chk (and (eq (at pr 0) 'ok) (s/contains (at pr 1) "x: i64 | nil) -> nil {") (s/contains (at pr 1) "(nil, 3) =>"))
+           (cat "nil type and key print without sexp, got " (at pr 1)) f2)
+      (reject-al-msg "case_bare_true"
+        "fn f(x: any) -> i64 { case x { true => 1, else => 0 } }\n"
+        "1:32: bare case key 'true' folds to reserved 'true'; wrap in 1-element list '(t)'")
+      (reject-al-msg "case_bare_false"
+        "fn f(x: any) -> i64 { case x { false => 1, else => 0 } }\n"
+        "'(nil)'"))))
+
 ;; Entrypoint running all grammar, semantics, loop, FFI, hardened regression, and capped stress tests inside an isolated temp dir.
 (def main () -> i64 (!io !fs !exec !try)
   (let ((fails
@@ -786,8 +810,9 @@
                      (f8 (test-r4-regressions td f7))
                      (f9 (test-r5-regressions td f8))
                      (f10 (test-r7-wildcard-prescan f9))
-                     (f11 (test-option-a-syntax td f10)))
-                (test-stress-and-depth-capped td f11))))))
+                     (f11 (test-option-a-syntax td f10))
+                     (f12 (test-nil-type-and-key td f11)))
+                (test-stress-and-depth-capped td f12))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_grammar") 0)
       (progn (print-err (cat "[FAIL] test_grammar: " (str fails) " failure(s)")) 1))))
