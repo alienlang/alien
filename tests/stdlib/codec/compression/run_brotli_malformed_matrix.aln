@@ -1,0 +1,133 @@
+#!/usr/bin/env alien-run
+;;; Builds the Brotli malformed-input matrix at -O1, -O2, and -Os, runs
+;;; each build with a normal nursery and a 64 KiB one, then runs the
+;;; compact Wasm32 build under Node and feeds every registry stream to the
+;;; reference brotli -dc. The suite itself compiles with --caps none, so
+;;; this script is where processes get started.
+;;;
+;;; The reference has to agree in both directions. Valid streams must
+;;; decode to the exported length and SHA-256, while hostile streams must
+;;; come back as an ordinary rejection, since a timeout or a signal would
+;;; mean the oracle never actually judged the input.
+;;;
+;;; Usage: run_brotli_malformed_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Run one bounded command and require exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (at r 1)
+      (error (cat "brotli malformed matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; Build one native profile and run it with both nursery sizes, returning
+;; the binary so the -O2 build can also export the oracle streams.
+(def- native ((alien str) (dir str) (opt str)) -> str (!fs-ro !exec)
+  (let* ((bin (sh/path-join dir (s/replace-all opt "-" "")))
+         (_b (check (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                          "--file" "tests/stdlib/codec/compression/brotli_malformed_matrix_test.aln"
+                          "--bin" bin) nil))
+         (marker "\"BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED\"")
+         (_r (check (list bin "--call" "main") marker))
+         (_g (check (list bin "--gc-size" "65536" "--call" "main") marker)))
+    bin))
+
+;; Node WASI host that forwards fd_write through a wrapper, matching the
+;; package runner, and turns a reported Alien error into a failure.
+(def- wasi-js () -> str
+  (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+       "const w=new WASI({version:'preview1',args:[p],env:{}});"
+       "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+       "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+       "WebAssembly.instantiate(fs.readFileSync(p),imps)"
+       ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+       "const lp=e.alien_last_error?e.alien_last_error():0;"
+       "if(lp){const m=new Uint8Array(e.memory.buffer);"
+       "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+       "process.exitCode=rc;})"
+       ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n"))
+
+;; Build the matrix for compact Wasm32 and run it under Node. The suite's
+;; pure main returns its marker, so a scratch copy wraps it in a printing
+;; entry point, exactly as the package runner does for other pure suites.
+(def- wasm ((alien str) (dir str) (node str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (read-file "tests/stdlib/codec/compression/brotli_malformed_matrix_test.aln"))
+         (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                    "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))
+         (wsrc (sh/path-join dir "wasi.aln"))
+         (wout (sh/path-join dir "matrix.wasm"))
+         (js (sh/path-join dir "run_wasi.cjs"))
+         (_w (write-file wsrc wrap))
+         (_j (write-file js (wasi-js)))
+         (_b (check (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc
+                          "--out-obj" wout) nil)))
+    (fx> (len (check (list node "--single-threaded" "--no-warnings" js wout)
+                     "BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED")) 0)))
+
+;; Check one exported registry row against the reference decoder and return
+;; its kind, so the caller can count what each half actually contained.
+(def- oracle-row ((brotli str) (line str)) -> i64 (!fs-ro !exec)
+  (let ((f (s/split-ws line)))
+    (if (not (fx= (len f) 5))
+      (error (cat "brotli oracle row is malformed: " line))
+      (let* ((kind (or (s/parse-uint (nth 0 f)) -1))
+             (wire (if (equal (nth 2 f) "-") "" (or (s/hex-to-bytes (nth 2 f)) (error "bad oracle hex"))))
+             (r (sh/exec-timeout 60 nil (list brotli "-dc") wire))
+             (rc (at r 0))
+             (ok (if (fx= kind 0)
+                   (and (fx= rc 0)
+                        (fx= (len (at r 1)) (or (s/parse-uint (nth 3 f)) -1))
+                        (equal (s/bytes-to-hex (sha256 (at r 1))) (nth 4 f)))
+                   (and (fx> rc 0) (not (fx= rc 124)) (fx< rc 128)))))
+        (if ok kind
+          (error (cat "brotli -dc disagrees on " (nth 1 f) " (kind " (nth 0 f) ", rc=" (str rc) ") " (at r 2))))))))
+
+;; Run the exported rows in order, counting valid rows in the high half of
+;; the tally and hostile rows in the low half.
+(def- oracle-rows ((brotli str) (lines (list str)) (tally i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((null lines) tally)
+    ((fx= (len (s/trim (car lines))) 0)
+     (oracle-rows brotli (cdr lines) tally))
+    (t
+     (oracle-rows brotli (cdr lines)
+                  (fx+ tally (if (fx= (oracle-row brotli (car lines)) 0) 1000 1))))))
+
+;; Export the registry from the -O2 build and require the reference to judge
+;; all of it, since a short export would otherwise pass by checking less.
+(def- oracle ((bin str) (brotli str)) -> bool (!fs-ro !exec)
+  (let* ((text (check (list bin "--call" "oracle-streams-hex" "--raw") nil))
+         (tally (oracle-rows brotli (s/split-lines text) 0)))
+    (if (fx= tally 45038) t
+      (error (cat "brotli oracle tally " (str tally) ", expected 45 valid and 38 hostile")))))
+
+;; Run every profile in one scratch directory. Missing optional tools drop
+;; only their own leg, and the CLI entry point has already said so.
+(def- suite ((alien str) (dir str) (node (? str)) (brotli (? str))) -> bool (!fs !fs-ro !exec)
+  (let* ((_o1 (native alien dir "-O1"))
+         (o2 (native alien dir "-O2"))
+         (_os (native alien dir "-Os")))
+    (and (or (null node) (wasm alien dir node))
+         (or (null brotli) (oracle o2 brotli)))))
+
+;; CLI entry point. A missing Node or reference decoder prints [SKIP] and
+;; downgrades the verdict, rather than letting the native runs speak for it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (node (sh/which "node")) (brotli (sh/which "brotli")))
+    (cond
+      ((not (fx= (len args) 2))
+       (progn (print "usage: run_brotli_malformed_matrix.aln ALIEN SCRATCH") 2))
+      ((null (sh/which "timeout"))
+       (progn (tk/skip-suite! "brotli malformed matrix" "timeout not found") 0))
+      (t (let* ((_n (if (null node) (print "[SKIP] compact Wasm32 brotli matrix: node not found") nil))
+                (_b (if (null brotli) (print "[SKIP] brotli -dc malformed matrix oracle: brotli not found") nil))
+                (ok (sh/with-temp-dir-in (car (cdr args)) "brotli-malformed"
+                      (lambda ((dir str)) (suite (car args) dir node brotli)))))
+           (if ok
+             (progn (print (if (and node brotli) "PASSED" "PASSED-WITH-SKIPS"))
+                    (print "BROTLI_MALFORMED_MATRIX_CI_OK") 0)
+             1))))))
