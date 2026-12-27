@@ -305,7 +305,7 @@
     (list
       (vec "the bot co-author passes" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\n'") (topic "m0") 0 "0 violations")
       (vec "several distinct co-authors pass" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\nCo-authored-by: Yariv <12111+yariv@users.noreply.github.com>\\nCo-Authored-By: J. Doe-Roe <foo_bar-1.c@mail.example.org>\\n'") (topic "m0") 0 "0 violations")
-      (vec "names with an apostrophe or other letters pass" (cat co "co \"f\\n\\nCo-authored-by: O'Connor <o.c+1@meta.com>\\nCo-authored-by: Jos\\303\\251 Garc\\303\\255a <j@example.com>\\nCo-authored-by: \\345\\261\\261\\347\\224\\260 \\360\\240\\256\\267 <y@example.com>\\n\"") (topic "m0") 0 "0 violations")
+      (vec "names with an apostrophe or other letters pass" (cat co "co \"f\\n\\nCo-authored-by: O'Connor <o.c+1@example.net>\\nCo-authored-by: Jos\\303\\251 Garc\\303\\255a <j@example.com>\\nCo-authored-by: \\345\\261\\261\\347\\224\\260 \\360\\240\\256\\267 <y@example.com>\\n\"") (topic "m0") 0 "0 violations")
       (vec "a commit without a co-author passes" (cat co "co 'f\\n\\nbody\\n'") (topic "m0") 0 "0 violations")
       (vec "a malformed co-author in prose is no trailer" (cat co "co 'f\\n\\nCo-authored-by: garbage\\n\\nMore text.\\n\\nCo-authored-by: A <a@example.com>\\n'") (topic "m0") 0 "0 violations")
       (vec "nor is one in a last paragraph that Git reads as prose" (cat co "co 'f\\n\\nThis text mentions\\nCo-authored-by: garbage\\n'") (topic "m0") 0 "0 violations")
