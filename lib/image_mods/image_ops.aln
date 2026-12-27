@@ -62,6 +62,10 @@
       (let (((d1 !u8-vec) (u8-vec-set dst off (fxand (fxshr val 8) 255))))
         (u8-vec-set d1 (fx+ off 1) (fxand val 255)))))
 
+  ;; Reads one big-endian 16-bit sample from buf[off..off+1] without depth dispatch.
+  (def- rd16 ((buf u8-vec) (off i64)) -> i64
+    (fxor (fxshl (u8-vec-ref buf off) 8) (u8-vec-ref buf (fx+ off 1))))
+
   ;; Converts one 16-bit sample to 8-bit matching round(v * 255 / 65535) exactly for all 0..65535.
   (def- u16-to-u8 ((v i64)) -> i64
     (fxshr (fx+ (fx* v 255) 32895) 16))
@@ -149,13 +153,17 @@
           (lambda ((y0 i64) (y1 i64)) -> u8-vec
             (strip-16-to-8 bytes chunks crows srow drow y0 y1 (u8-vec-make (fx* (fx- y1 y0) drow) 0) 0))))))
 
-  ;; Upscales n 8-bit samples from src[soff..] into 16-bit big-endian dst[doff..].
+  ;; Upscales n 8-bit samples from src[soff..] into 16-bit big-endian dst[doff..] (2 samples per u32 store + 1-sample exit).
   (def- row-8-to-16 ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (n i64)) -> !u8-vec
-    (if (fx<= n 0)
-      dst
-      (let* ((v (u8-vec-ref src soff))
-             ((d1 !u8-vec) (u8-vec-set dst doff v)))
-        (row-8-to-16 (u8-vec-set d1 (fx+ doff 1) v) (fx+ doff 2) src (fx+ soff 1) (fx- n 1)))))
+    (cond
+      ((fx>= n 2)
+       (let ((w (fxor (fx* (u8-vec-ref src soff) 257) (fxshl (fx* (u8-vec-ref src (fx+ soff 1)) 257) 16))))
+         (row-8-to-16 (u8-vec-set-u32 dst doff w) (fx+ doff 4) src (fx+ soff 2) (fx- n 2))))
+      ((fx= n 1)
+       (let* ((v (u8-vec-ref src soff))
+              ((d1 !u8-vec) (u8-vec-set dst doff v)))
+         (u8-vec-set d1 (fx+ doff 1) v)))
+      (t dst)))
 
   ;; Converts rows [y .. ye) from 8-bit to 16-bit big-endian into affine dst.
   (def- strip-8-to-16 ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (srow i64) (drow i64)
@@ -186,40 +194,50 @@
       (fx/ (fx+ (fx* (fx- 255 c) (fx- 255 k)) 127) 255)
       (fx/ (fx+ (fx* (fx- 65535 c) (fx- 65535 k)) 32767) 65535)))
 
-  ;; Computes Rec.601 luminance from RGB at depth 8 or 16.
-  (def- rgb-luma ((r i64) (g i64) (b i64) (depth i64)) -> i64
-    (if (fx= depth 8)
-      (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx+ (fx* 29 b) 128)) 8)
-      (fxshr (fx+ (fx+ (fx* 19595 r) (fx* 38470 g)) (fx+ (fx* 7471 b) 32768)) 16)))
-
-  ;; Converts one scanline of pixels to 1-channel grayscale.
-  (def- row-to-gray ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (ch i64) (depth i64)
-                     (cs sym)) -> !u8-vec
-    (if (fx<= w 0)
-      dst
-      (let* ((bps (fxshr depth 3))
-             (step (fx* ch bps))
-             (g (cond
-                  ((or (eq cs 'gray) (eq cs 'gray-alpha)) (read-sample src soff depth))
-                  ((eq cs 'cmyk)
-                   (let ((c (read-sample src soff depth))
-                         (m (read-sample src (fx+ soff bps) depth))
-                         (yv (read-sample src (fx+ soff (fx* 2 bps)) depth))
-                         (k (read-sample src (fx+ soff (fx* 3 bps)) depth)))
-                     (rgb-luma (cmyk-chan c k depth) (cmyk-chan m k depth) (cmyk-chan yv k depth) depth)))
-                  (t (let ((r (read-sample src soff depth))
-                           (gv (read-sample src (fx+ soff bps) depth))
-                           (b (read-sample src (fx+ soff (fx* 2 bps)) depth)))
-                       (rgb-luma r gv b depth))))))
-        (row-to-gray (write-sample dst doff depth g) (fx+ doff bps) src (fx+ soff step) (fx- w 1) ch depth cs))))
+  ;; Converts one scanline to 1-channel grayscale (8-bit RGB/RGBA use row-rgbx-to-gray8; 8-bit non-CMYK reads sample 0).
+  (def- row-to-gray ((dst !u8-vec) (doff i64) (src u8-vec) (soff i64) (w i64) (step i64) (depth i64) (cs sym)) -> !u8-vec
+    (cond
+      ((fx<= w 0) dst)
+      ((and (fx= depth 8) (eq cs 'cmyk))
+       (let* ((ik (fx- 255 (u8-vec-ref src (fx+ soff 3))))
+              (xr (fx+ (fx* (fx- 255 (u8-vec-ref src soff)) ik) 128))
+              (xg (fx+ (fx* (fx- 255 (u8-vec-ref src (fx+ soff 1))) ik) 128))
+              (xb (fx+ (fx* (fx- 255 (u8-vec-ref src (fx+ soff 2))) ik) 128))
+              (r (fxshr (fx+ xr (fxshr xr 8)) 8))
+              (g (fxshr (fx+ xg (fxshr xg 8)) 8))
+              (b (fxshr (fx+ xb (fxshr xb 8)) 8)))
+         (row-to-gray (u8-vec-set dst doff (fxshr (fx+ (fx+ (fx* 77 r) (fx* 150 g)) (fx+ (fx* 29 b) 128)) 8))
+                      (fx+ doff 1) src (fx+ soff 4) (fx- w 1) 4 8 cs)))
+      ((fx= depth 8)
+       (row-to-gray (u8-vec-set dst doff (u8-vec-ref src soff)) (fx+ doff 1) src (fx+ soff step) (fx- w 1) step 8 cs))
+      (t
+       (let* ((lv (cond
+                    ((or (eq cs 'gray) (eq cs 'gray-alpha)) (rd16 src soff))
+                    ((eq cs 'cmyk)
+                     (let* ((ik (fx- 65535 (rd16 src (fx+ soff 6))))
+                            (xr (fx+ (fx* (fx- 65535 (rd16 src soff)) ik) 32768))
+                            (xg (fx+ (fx* (fx- 65535 (rd16 src (fx+ soff 2))) ik) 32768))
+                            (xb (fx+ (fx* (fx- 65535 (rd16 src (fx+ soff 4))) ik) 32768))
+                            (r (fxshr (fx+ xr (fxshr xr 16)) 16))
+                            (g (fxshr (fx+ xg (fxshr xg 16)) 16))
+                            (b (fxshr (fx+ xb (fxshr xb 16)) 16)))
+                       (fxshr (fx+ (fx+ (fx* 19595 r) (fx* 38470 g)) (fx+ (fx* 7471 b) 32768)) 16)))
+                    (t
+                     (fxshr (fx+ (fx+ (fx* 19595 (rd16 src soff)) (fx* 38470 (rd16 src (fx+ soff 2))))
+                                 (fx+ (fx* 7471 (rd16 src (fx+ soff 4))) 32768)) 16))))
+              ((d1 !u8-vec) (u8-vec-set dst doff (fxand (fxshr lv 8) 255))))
+         (row-to-gray (u8-vec-set d1 (fx+ doff 1) (fxand lv 255)) (fx+ doff 2) src (fx+ soff step) (fx- w 1) step 16 cs)))))
 
   ;; Converts rows [y .. ye) to grayscale into affine dst, fast-pathing 8-bit RGB/RGBA.
   (def- strip-to-gray ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (ch i64) (depth i64) (cs sym)
                        (srow i64) (drow i64) (y i64) (ye i64) (dst !u8-vec) (doff i64)) -> u8-vec
-    (if (fx>= y ye) (freeze-u8-local dst)
+    (if (fx>= y ye)
+      (freeze-u8-local dst)
       (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
         (strip-to-gray bytes chunks crows w ch depth cs srow drow (fx+ y 1) ye
-          (if (and (fx= depth 8) (or (eq cs 'rgb) (eq cs 'rgba))) (row-rgbx-to-gray8 dst doff sb so w ch) (row-to-gray dst doff sb so w ch depth cs))
+          (if (and (fx= depth 8) (or (eq cs 'rgb) (eq cs 'rgba)))
+            (row-rgbx-to-gray8 dst doff sb so w ch)
+            (row-to-gray dst doff sb so w (fx* ch (fxshr depth 3)) depth cs))
           (fx+ doff drow)))))
 
   ;; Converts any image colorspace to 1-channel grayscale preserving bit depth.
@@ -596,11 +614,7 @@
   ;; Normalize to f32-vec (HWC / CHW) for ml vision preprocessing
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff x is finite (neither NaN nor +-inf).
-  (def- finite-f64? ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
-
-  ;; Validates and packs a (list f64) of length ch into an f64-vec via f64-vec-from-list, optionally rejecting zero values.
+  ;; Validates a (list f64) of length ch for finiteness and optional non-zero values.
   (def- check-norm-list ((xs (list f64)) (ch i64) (i i64) (no-zero bool)) -> (res/Result bool str)
     (cond
       ((null xs)
@@ -608,71 +622,102 @@
       ((fx>= i ch) (res/Err "image: mean/std length does not match channels"))
       (t (let ((x (car xs)))
            (cond
-             ((not (finite-f64? x)) (res/Err "image: mean/std must be finite"))
+             ((not (f64= (f64- x x) 0.0)) (res/Err "image: mean/std must be finite"))
              ((and no-zero (f64= x 0.0)) (res/Err "image: std must be non-zero"))
              (t (check-norm-list (cdr xs) ch (fx+ i 1) no-zero)))))))
 
-  ;; Fills 256 normalized float entries for channel c in lut[c*256 .. c*256+256) using direct division so finite
-  ;; subnormal std values never overflow 1/std to +inf and produce 0*inf = NaN.
-  (def- fill-lut-ch ((lut !f32-vec) (c i64) (m f64) (s f64) (v i64)) -> !f32-vec
+  ;; Fills 256 LUT entries starting at base with hoisted scalar mean/std and direct division
+  ;; so finite subnormal std values never overflow 1/std to +inf and produce 0*inf = NaN.
+  (def- fill-lut-ch ((lut !f32-vec) (base i64) (m f64) (s f64) (v i64)) -> !f32-vec
     (if (fx>= v 256)
       lut
       (let ((nv (f64/ (f64- (f64/ (f64 v) 255.0) m) s)))
-        (fill-lut-ch (f32-vec-set lut (fx+ (fxshl c 8) v) nv) c m s (fx+ v 1)))))
+        (fill-lut-ch (f32-vec-set lut (fx+ base v) nv) base m s (fx+ v 1)))))
 
-  ;; Precomputes a ch * 256 lookup table for fast 8-bit image-to-f32 normalization.
-  (def- build-norm-lut ((mv f64-vec) (sv f64-vec) (c i64) (ch i64) (lut !f32-vec)) -> f32-vec
-    (if (fx>= c ch)
-      lut
-      (build-norm-lut mv sv (fx+ c 1) ch
-                      (fill-lut-ch lut c (f64-vec-ref mv c) (f64-vec-ref sv c) 0))))
-
-  ;; Writes one 8-bit scanline into HWC affine f32-vec via LUT using incremental source/LUT offsets.
-  (def- norm-hwc-u8-row ((out !f32-vec) (doff i64) (src u8-vec) (soff i64) (lut f32-vec)
-                         (rem i64) (c i64) (lbase i64) (ch i64)) -> !f32-vec
+  ;; Normalizes rem pixels of 3- or 4-channel 8-bit HWC (cstep=1, pstep=ch) or CHW (cstep=plane, pstep=1) data.
+  (def- norm-u8-34 ((out !f32-vec) (poff i64) (cstep i64) (pstep i64) (src u8-vec) (soff i64)
+                    (lut f32-vec) (ch i64) (rem i64)) -> !f32-vec
     (cond
       ((fx<= rem 0) out)
-      ((fx>= c ch) (norm-hwc-u8-row out doff src soff lut (fx- rem 1) 0 0 ch))
-      (t (norm-hwc-u8-row (f32-vec-set out doff (f32-vec-ref lut (fx+ lbase (u8-vec-ref src soff))))
-                          (fx+ doff 1) src (fx+ soff 1) lut rem (fx+ c 1) (fx+ lbase 256) ch))))
+      ((fx= ch 3)
+       (let* (((o1 !f32-vec) (f32-vec-set out poff (f32-vec-ref lut (u8-vec-ref src soff))))
+              ((o2 !f32-vec) (f32-vec-set o1 (fx+ poff cstep) (f32-vec-ref lut (fx+ 256 (u8-vec-ref src (fx+ soff 1))))))
+              ((o3 !f32-vec) (f32-vec-set o2 (fx+ poff (fxshl cstep 1)) (f32-vec-ref lut (fx+ 512 (u8-vec-ref src (fx+ soff 2)))))))
+         (norm-u8-34 o3 (fx+ poff pstep) cstep pstep src (fx+ soff 3) lut 3 (fx- rem 1))))
+      (t
+       (let* (((o1 !f32-vec) (f32-vec-set out poff (f32-vec-ref lut (u8-vec-ref src soff))))
+              ((o2 !f32-vec) (f32-vec-set o1 (fx+ poff cstep) (f32-vec-ref lut (fx+ 256 (u8-vec-ref src (fx+ soff 1))))))
+              ((o3 !f32-vec) (f32-vec-set o2 (fx+ poff (fxshl cstep 1)) (f32-vec-ref lut (fx+ 512 (u8-vec-ref src (fx+ soff 2))))))
+              ((o4 !f32-vec) (f32-vec-set o3 (fx+ poff (fx* cstep 3)) (f32-vec-ref lut (fx+ 768 (u8-vec-ref src (fx+ soff 3)))))))
+         (norm-u8-34 o4 (fx+ poff pstep) cstep pstep src (fx+ soff 4) lut 4 (fx- rem 1))))))
 
-  ;; Writes one 8-bit scanline into CHW affine f32-vec via LUT using incremental source/plane/LUT offsets.
-  (def- norm-chw-u8-row ((out !f32-vec) (pbase i64) (poff i64) (plane i64) (src u8-vec) (soff i64) (lut f32-vec)
-                         (rem i64) (c i64) (lbase i64) (ch i64)) -> !f32-vec
+  ;; Normalizes rem pixels of 1- or 2-channel 8-bit HWC (cstep=1, pstep=ch) or CHW (cstep=plane, pstep=1) data.
+  (def- norm-u8-12 ((out !f32-vec) (poff i64) (cstep i64) (pstep i64) (src u8-vec) (soff i64)
+                    (lut f32-vec) (ch i64) (rem i64)) -> !f32-vec
     (cond
       ((fx<= rem 0) out)
-      ((fx>= c ch) (norm-chw-u8-row out (fx+ pbase 1) (fx+ pbase 1) plane src soff lut (fx- rem 1) 0 0 ch))
-      (t (norm-chw-u8-row (f32-vec-set out poff (f32-vec-ref lut (fx+ lbase (u8-vec-ref src soff))))
-                          pbase (fx+ poff plane) plane src (fx+ soff 1) lut rem (fx+ c 1) (fx+ lbase 256) ch))))
+      ((fx= ch 1)
+       (norm-u8-12 (f32-vec-set out poff (f32-vec-ref lut (u8-vec-ref src soff)))
+                   (fx+ poff 1) cstep pstep src (fx+ soff 1) lut 1 (fx- rem 1)))
+      (t (let (((o1 !f32-vec) (f32-vec-set out poff (f32-vec-ref lut (u8-vec-ref src soff)))))
+           (norm-u8-12 (f32-vec-set o1 (fx+ poff cstep) (f32-vec-ref lut (fx+ 256 (u8-vec-ref src (fx+ soff 1)))))
+                       (fx+ poff pstep) cstep pstep src (fx+ soff 2) lut 2 (fx- rem 1))))))
 
-  ;; Writes one 16-bit scanline into HWC or CHW affine f32-vec.
-  (def- norm-u16-row ((out !f32-vec) (y i64) (w i64) (plane i64) (src u8-vec) (soff i64) (mv f64-vec)
-                      (sv f64-vec) (chw bool) (x i64) (c i64) (ch i64)) -> !f32-vec
-    (cond
-      ((fx>= x w) out)
-      ((fx>= c ch) (norm-u16-row out y w plane src soff mv sv chw (fx+ x 1) 0 ch))
-      (t (let* ((s (read-sample src (fx+ soff (fxshl (fx+ (fx* x ch) c) 1)) 16))
-                (nv (f64/ (f64- (f64/ (f64 s) 65535.0) (f64-vec-ref mv c)) (f64-vec-ref sv c)))
-                (idx (if chw (fx+ (fx* c plane) (fx+ (fx* y w) x)) (fx+ (fx* (fx+ (fx* y w) x) ch) c))))
-           (norm-u16-row (f32-vec-set out idx nv) y w plane src soff mv sv chw x (fx+ c 1) ch)))))
-
-  ;; Loops over all rows y in 0..h populating the normalized f32-vec without per-row pair allocation.
-  (def- norm-rows-loop ((out !f32-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64)
-                        (ch i64) (depth i64) (chw bool) (lut f32-vec) (mv f64-vec) (sv f64-vec)
-                        (y i64)) -> f32-vec
+  ;; Chunk loop for 8-bit HWC/CHW images (1 kernel call per contiguous chunk, hoisted strides).
+  (def- norm-u8-ck ((out !f32-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64)
+                    (doff i64) (cstep i64) (pstep i64) (ch i64) (lut f32-vec) (y i64) (ci i64)) -> f32-vec
     (if (fx>= y h)
       out
-      (let ((srow (fx* (fx* w ch) (fxshr depth 3)))
-            (plane (fx* w h)))
-        (bind ((sb u8-vec) (so i64)) (row-ref bytes chunks crows srow y)
-          (let (((o1 !f32-vec)
-                 (cond
-                   ((and (fx= depth 8) chw)
-                    (let ((p0 (fx* y w))) (norm-chw-u8-row out p0 p0 plane sb so lut w 0 0 ch)))
-                   ((fx= depth 8)
-                    (norm-hwc-u8-row out (fx* (fx* y w) ch) sb so lut w 0 0 ch))
-                   (t (norm-u16-row out y w plane sb so mv sv chw 0 0 ch)))))
-            (norm-rows-loop o1 bytes chunks crows w h ch depth chw lut mv sv (fx+ y 1)))))))
+      (let* ((nr (imin crows (fx- h y)))
+             (npx (fx* nr w))
+             (sb (at chunks ci))
+             ((o1 !f32-vec)
+              (if (fx< ch 3)
+                (norm-u8-12 out doff cstep pstep sb 0 lut ch npx)
+                (norm-u8-34 out doff cstep pstep sb 0 lut ch npx))))
+        (norm-u8-ck o1 chunks crows w h (fx+ doff (fx* npx pstep)) cstep pstep ch lut (fx+ y nr) (fx+ ci 1)))))
+
+  ;; Normalizes rem pixels of one 16-bit big-endian channel stream (dst stride dstep, src stride sstep) with scalar m/st.
+  (def- norm-u16-plane ((out !f32-vec) (poff i64) (dstep i64) (src u8-vec) (soff i64) (sstep i64)
+                        (m f64) (st f64) (rem i64)) -> !f32-vec
+    (if (fx<= rem 0)
+      out
+      (let ((nv (f64/ (f64- (f64/ (f64 (rd16 src soff)) 65535.0) m) st)))
+        (norm-u16-plane (f32-vec-set out poff nv) (fx+ poff dstep) dstep src (fx+ soff sstep) sstep m st (fx- rem 1)))))
+
+  ;; Chunk loop for one 16-bit channel with hoisted scalar m/st and precomputed strides (inline 1- and 2-pixel fast paths).
+  (def- norm-u16-ck ((out !f32-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64)
+                     (doff i64) (dstep i64) (soff i64) (sstep i64) (m f64) (st f64) (y i64) (ci i64)) -> !f32-vec
+    (if (fx>= y h)
+      out
+      (let* ((nr (imin crows (fx- h y)))
+             (npx (fx* nr w))
+             (sb (at chunks ci))
+             ((o1 !f32-vec)
+              (cond
+                ((fx= npx 1)
+                 (f32-vec-set out doff (f64/ (f64- (f64/ (f64 (rd16 sb soff)) 65535.0) m) st)))
+                ((fx= npx 2)
+                 (let (((t1 !f32-vec) (f32-vec-set out doff (f64/ (f64- (f64/ (f64 (rd16 sb soff)) 65535.0) m) st))))
+                   (f32-vec-set t1 (fx+ doff dstep) (f64/ (f64- (f64/ (f64 (rd16 sb (fx+ soff sstep))) 65535.0) m) st))))
+                (t (norm-u16-plane out doff dstep sb soff sstep m st npx)))))
+        (norm-u16-ck o1 chunks crows w h (fx+ doff (fx* npx dstep)) dstep soff sstep m st (fx+ y nr) (fx+ ci 1)))))
+
+  ;; Channel loop for 16-bit images (flat runs 1 norm-u16-plane call per channel; chunked runs norm-u16-ck per channel).
+  (def- norm-u16-ch ((out !f32-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (w i64) (h i64)
+                     (c i64) (ch i64) (chw bool) (ms (list f64)) (ss (list f64))) -> f32-vec
+    (if (fx>= c ch)
+      out
+      (let* ((pl (fx* w h))
+             (doff (if chw (fx* c pl) c))
+             (dstep (if chw 1 ch))
+             (soff (fxshl c 1))
+             (sstep (fxshl ch 1))
+             ((o1 !f32-vec)
+              (if (fx= crows 0)
+                (norm-u16-plane out doff dstep bytes soff sstep (car ms) (car ss) pl)
+                (norm-u16-ck out chunks crows w h doff dstep soff sstep (car ms) (car ss) 0 0))))
+        (norm-u16-ch o1 bytes chunks crows w h (fx+ c 1) ch chw (cdr ms) (cdr ss)))))
 
   ;; Normalizes an image to an f32-vec in 'hwc or 'chw layout using per-channel mean and std.
   (def normalize-to-f32 ((w i64) (h i64) (ch i64) (depth i64) (bytes u8-vec) (chunks (vec u8-vec))
@@ -687,11 +732,28 @@
               (match (check-norm-list std ch 0 t)
                 ((res/Err e) (res/Err e))
                 ((res/Ok _)
-                 (let* ((mv (f64-vec-from-list mean))
-                        (sv (f64-vec-from-list std))
-                        (lut (if (fx= depth 8) (build-norm-lut mv sv 0 ch (f32-vec-make (fxshl ch 8) 0.0)) (f32-vec-make 0 0.0)))
-                        (n (fx* (fx* w h) ch)))
-                   (res/Ok (norm-rows-loop (f32-vec-make n 0.0) bytes chunks crows w h ch depth chw lut mv sv 0)))))))))))
+                 (let* ((n (fx* (fx* w h) ch))
+                        ((out !f32-vec) (f32-vec-make n 0.0)))
+                   (res/Ok
+                     (cond
+                       ((or (fx<= w 0) (fx<= h 0)) out)
+                       ((fx= depth 8)
+                        (let* ((m1 (cdr mean))
+                               (s1 (cdr std))
+                               ((l0 !f32-vec) (fill-lut-ch (f32-vec-make (fxshl ch 8) 0.0) 0 (car mean) (car std) 0))
+                               ((l1 !f32-vec) (if (fx>= ch 2) (fill-lut-ch l0 256 (car m1) (car s1) 0) l0))
+                               (m2 (if (fx>= ch 3) (cdr m1) nil))
+                               (s2 (if (fx>= ch 3) (cdr s1) nil))
+                               ((l2 !f32-vec) (if (fx>= ch 3) (fill-lut-ch l1 512 (car m2) (car s2) 0) l1))
+                               (lut (if (fx= ch 4) (fill-lut-ch l2 768 (car (cdr m2)) (car (cdr s2)) 0) l2))
+                               (pl (fx* w h))
+                               (cstep (if chw pl 1))
+                               (pstep (if chw 1 ch)))
+                          (cond
+                            ((fx> crows 0) (norm-u8-ck out chunks crows w h 0 cstep pstep ch lut 0 0))
+                            ((fx< ch 3) (norm-u8-12 out 0 cstep pstep bytes 0 lut ch pl))
+                            (t (norm-u8-34 out 0 cstep pstep bytes 0 lut ch pl)))))
+                       (t (norm-u16-ch out bytes chunks crows w h 0 ch chw mean std)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; EXIF Orientation transforms (1..8, delegating geometry to media_exif_geom)
