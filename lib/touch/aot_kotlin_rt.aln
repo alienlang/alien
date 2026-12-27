@@ -173,6 +173,11 @@
     val sa = (a as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)
     val sb = (b as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)
     ctx.chargeWork(1L + (sa.raw.size / 16).toLong())\n    return AlienVal.BoolVal.of(sa.raw.contentEquals(sb.raw))
+  }\n\n  public fun strStartsWith(ctx: ExecCtx, a: AlienVal, b: AlienVal): AlienVal {
+    val s = ((a as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)).raw
+    val p = ((b as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)).raw
+    val fits = p.size <= s.size\n    ctx.chargeWork(1L + (if (fits) p.size / 16 else 0).toLong())
+    return AlienVal.BoolVal.of(fits && p.indices.all { s[it] == p[it] })
   }\n\n  public fun strCat(ctx: ExecCtx, a: AlienVal, b: AlienVal): AlienVal {
     val sa = (a as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)
     val sb = (b as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)

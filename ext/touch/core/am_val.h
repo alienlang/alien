@@ -189,22 +189,12 @@ AM_OUT_LINK bool am_val_get_i64(AmVal v, int64_t *out) {
 #endif
 
 /* Portable two's-complement bit ops on I_MOB values (zero impl-defined casts). */
-static inline int64_t am_u64_to_i64(uint64_t u) {
-    if (u <= (uint64_t)INT64_MAX) return (int64_t)u;
-    return -(int64_t)(~u) - 1;
-}
-
 static inline uint64_t am_i64_to_u64(int64_t x) {
     return (uint64_t)x; /* well-defined modulo 2^64 conversion */
 }
 
 static inline uint32_t am_i64_to_u32_bits(int64_t x) {
     return (uint32_t)(am_i64_to_u64(x) & 0xFFFFFFFFULL);
-}
-
-static inline int32_t am_u32_to_i32(uint32_t u) {
-    if (u <= 0x7FFFFFFFU) return (int32_t)u;
-    return -(int32_t)(0xFFFFFFFFU - u) - 1;
 }
 
 #ifdef __cplusplus

@@ -104,7 +104,7 @@
     "static uint32_t ref_str_arity(uint32_t id) {\n"
     "  switch (id) {\n"
     "    case 0: case 1: case 5: return 1U;\n"
-    "    case 2: case 3: return 2U;\n"
+    "    case 2: case 3: case 6: return 2U;\n"
     "    case 4: return 3U;\n"
     "    default: return 0U;\n"
     "  }\n"
@@ -325,7 +325,8 @@
     "  X(67, 1, CALL(23, 7, 6, 1)), X(68, 0, CALL(23, 0, 7, 1)), X(69, 0, CALL(23, 8, 0, 1)),\n"
     "  X(70, 0, CALL(23, 0, 0, 5)), X(71, 1, CALL(24, 0, 8, 0)), X(72, 1, AD(26, 255, 65535)),\n"
     "  X(73, 1, AD(26, 0, 32768)), X(74, 0, AD(26, 0, 32767)), X(75, 1, ABC(25, 7, 255, 255)),\n"
-    "  X(76, 1, ABC(27, 7, 5, 4)), X(77, 0, ABC(27, 0, 6, 4)), X(78, 0, ABC(27, 0, 0, 6)),\n"
+    "  X(76, 1, ABC(27, 7, 5, 4)), X(77, 0, ABC(27, 0, 6, 4)), X(78, 0, ABC(27, 0, 0, 7)),\n"
+    "  X(137, 1, ABC(27, 7, 6, 6)), X(138, 0, ABC(27, 0, 7, 6)),\n"
     "  X(79, 1, ABC(27, 0, 6, 2)), X(80, 0, ABC(27, 0, 7, 3)), X(81, 1, ABC(27, 0, 7, 5)),\n"
     "  X(82, 0, ABC(27, 0, 8, 0)), X(83, 1, ABC(35, 7, 7, 16)), X(84, 0, ABC(35, 0, 0, 17)),\n"
     "  X(85, 1, ABC(35, 0, 5, 5)), X(86, 0, ABC(35, 0, 6, 5)), X(87, 0, ABC(35, 0, 7, 0)),\n"
@@ -523,7 +524,7 @@
     "    if (op == 21U || op == 22U) w = AD(op, rnd() % m, f.start + rnd() % (f.end - f.start) - pc - 1U);\n"
     "    if (op == 23U || op == 24U) w = CALL(op, rnd() % m & 63U, rnd() % m & 63U, rnd() % nf);\n"
     "    if (op == 26U) w = AD(op, rnd() & 255U, 32768U + rnd() % 32768U);\n"
-    "    if (op == 27U || op == 35U) w = ABC(op, rnd() % m, rnd() % m, rnd() % (op == 27U ? 6U : 17U));\n"
+    "    if (op == 27U || op == 35U) w = ABC(op, rnd() % m, rnd() % m, rnd() % (op == 27U ? 7U : 17U));\n"
     "    if (ref_word(ft, nf, 3U, f, pc, w) == 0) return w;\n"
     "  }\n"
     "  return last ? AD(26U, 0U, 65535U) : 0U;\n"
@@ -820,9 +821,11 @@
     (vec "VNODE maximum" "102" "(> c 7)" "(> c 8)")
     (vec "struct tag" "98" "(if (= op 32) 1 0)" "0")
     (vec "source bound" "45" "(if (>= b limit)" "(if (> b limit)")
-    (vec "string op count" "78" "(if (= op 27) 6 17)" "(if (= op 27) 7 17)")
-    (vec "primitive count" "84" "(if (= op 27) 6 17)" "(if (= op 27) 6 18)")
-    (vec "STR_SLICE arity" "77" "0x7a5" "0x6a5")
+    (vec "string op count" "78" "(if (= op 27) 7 17)" "(if (= op 27) 8 17)")
+    (vec "primitive count" "84" "(if (= op 27) 7 17)" "(if (= op 27) 7 18)")
+    (vec "STR_SLICE arity" "77" "0x27a5" "0x26a5")
+    (vec "STR_STARTS_WITH arity" "138" "0x27a5" "0x17a5")
+    (vec "verifier before STR_STARTS_WITH" "137" "(if (= op 27) 7 17)" "(if (= op 27) 6 17)")
     (vec "VEC_SLICE arity" "86" "0x1555aee56" "0x1555aea56")
     (vec "MOB_CLAMP arity" "89" "0x1555aee56" "0x1555aae56")
     (vec "MOV c operand" "43" "(or (= op 1) (= op 20)" "(or (= op 20)")

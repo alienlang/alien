@@ -1,0 +1,157 @@
+;;; tests/touch/str_prefix/str_prefix_cases.aln -- Cases and reference for (str-starts-with? text prefix), shared by
+;;; the hosted driver (VM and C11 AOT) and the AArch64 driver (C11 and direct ARM64 AOT). A driver passes its engines;
+;;; each runs one app whose update returns the operator's result. For every pair and work budget the status, result,
+;;; trap and remaining work must equal a reference that knows nothing of the engines.
+
+(module str_prefix_cases
+  (import touch_abi :only (abi-off abi-size abi-field abi-set call-member))
+  (export Engine make-engine Bench make-bench run-cases)
+
+  ;; One engine: the address of a C function with the fn_update signature of AmAotVTable.
+  (struct Engine (name str) (update int))
+
+  ;; Two string areas of cap bytes, their arenas, the app or 0, a context and the result word.
+  (struct Bench (text int) (prefix int) (cap i64) (arenas int) (app int) (ctx int) (out int))
+
+  ;; Budget that no case spends, and fuel for the one function that runs.
+  (def- AMPLE () -> i64 20000000)
+
+  ;; Write the bytes of s at p.
+  (def- poke-bytes ((p int) (s str) (i i64)) -> i64 !ffi
+    (if (fx>= i (len s)) 0 (progn (ffi-write-u8 p i (byte s i)) (poke-bytes p s (fx+ i 1)))))
+
+  (def- at-most ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Store string object s at p, then up to 8 bytes that belong to no object, so an over-read shows up as a wrong
+  ;; result. Give the arena at a the exact used size. Returns the tagged AmVal.
+  (def- put-str ((p int) (cap i64) (a int) (aid i64) (s str) (tail str)) -> int !ffi
+    (ffi-write-u64 p 0 (fxor (fxor 2 (fxshl aid 8)) (fxshl (len s) 32)))
+    (poke-bytes (+ p 8) s 0)
+    (poke-bytes (+ (+ p 8) (len s)) (sub tail 0 (at-most (len tail) (at-most 8 (fx- cap (fx+ 8 (len s)))))) 0)
+    (abi-set "AmArena" "base" a p)
+    (abi-set "AmArena" "cap" a cap)
+    (abi-set "AmArena" "used" a (fx+ 8 (len s)))
+    (ffi-write-u8 a (abi-off "AmArena" "arena_id") aid)
+    (+ p 2))
+
+  ;; Fresh context over both arenas with this much work.
+  (def- reset ((b Bench) (work i64)) -> i64 !ffi
+    (let ((c (bench-ctx b)))
+      (wipe c 0 (abi-size "AmExecCtx"))
+      (abi-set "AmExecCtx" "app" c (bench-app b))
+      (abi-set "AmExecCtx" "arena" c (bench-arenas b))
+      (ffi-write-ptr c (abi-off "AmExecCtx" "spaces[0]") (bench-arenas b))
+      (ffi-write-ptr c (fx+ 8 (abi-off "AmExecCtx" "spaces[0]")) (+ (bench-arenas b) (abi-size "AmArena")))
+      (abi-set "AmExecCtx" "nspaces" c 2)
+      (abi-set "AmExecCtx" "fuel" c 1000)
+      (abi-set "AmExecCtx" "work" c work)
+      (ffi-write-u64 (bench-out b) 0 0)
+      0))
+  (def- wipe ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-u64 p i 0) (wipe p (fx+ i 8) n))))
+
+  ;; Run one engine and compare. val is AM_TRUE (17) or AM_FALSE (9), and ignored after an error.
+  (def- agrees ((b Bench) (e Engine) (x int) (y int) (work i64) (rc i64) (val i64) (left i64) (what str)) -> bool (!io !ffi)
+    (reset b work)
+    (let* ((got (call-member "AmAotVTable" "fn_update" (engine-update e) (bench-ctx b) x y (bench-out b)))
+           (out (ffi-read-i64-fx (bench-out b) 0))
+           (gl (abi-field "AmExecCtx" "work" (bench-ctx b)))
+           (tr (abi-field "AmExecCtx" "trap" (bench-ctx b))))
+      (if (and (fx= got rc) (fx= gl left) (fx= tr rc) (or (not (fx= rc 0)) (fx= out val))) t
+        (progn
+          (print (cat "[FAIL] " (engine-name e) " " what " work=" (str work) ": status " (str got) " trap " (str tr)
+                      " result " (str out) " left " (str gl) ", want " (str rc) " " (str val) " " (str left)))
+          nil))))
+
+  ;; The result by definition: the first bytes of text are the bytes of prefix.
+  (def- prefix-of? ((text str) (prefix str)) -> bool
+    (and (fx<= (len prefix) (len text)) (equal (sub text 0 (len prefix)) prefix)))
+  ;; The work by definition: 1, plus one unit for every full 16 prefix bytes unless the prefix is longer than text.
+  (def- cost-of ((text str) (prefix str)) -> i64
+    (if (fx<= (len prefix) (len text)) (fx+ 1 (fx/ (len prefix) 16)) 1))
+
+  ;; Every engine at every budget.
+  (def- check-budgets ((b Bench) (es (list Engine)) (x int) (y int) (cost i64) (val i64) (works (list i64)) (what str)) -> bool
+    (!io !ffi)
+    (or (null works)
+        (let* ((w (car works)) (paid (fx>= w cost)))
+          (and (check-engines b es x y w (if paid 0 -5) val (if paid (fx- w cost) 0) what)
+               (check-budgets b es x y cost val (cdr works) what)))))
+  (def- check-engines ((b Bench) (es (list Engine)) (x int) (y int) (work i64) (rc i64) (val i64) (left i64) (what str)) -> bool
+    (!io !ffi)
+    (or (null es) (and (agrees b (car es) x y work rc val left what)
+                       (check-engines b (cdr es) x y work rc val left what))))
+
+  ;; One pair at no work, one unit, one less than its cost, its cost, one more and plenty. The bytes after a short text
+  ;; continue the prefix, and those after the prefix differ from the text.
+  (def- check-pair ((b Bench) (es (list Engine)) (text str) (prefix str) (label str)) -> bool (!io !ffi)
+    (let* ((a (bench-arenas b)) (nt (len text)) (np (len prefix)) (cost (cost-of text prefix))
+           (x (put-str (bench-text b) (bench-cap b) a 1 text (if (fx< nt np) (sub prefix nt np) (hex "0101010101010101"))))
+           (y (put-str (bench-prefix b) (bench-cap b) (+ a (abi-size "AmArena")) 2 prefix (hex "0202020202020202")))
+           (what (cat label " (" (str nt) " and " (str np) " bytes)")))
+      (check-budgets b es x y cost (if (prefix-of? text prefix) 17 9)
+                     (list 0 1 (fx- cost 1) cost (fx+ cost 1) (AMPLE)) what)))
+
+  ;; The bytes that a string of hexadecimal digits spells. String literals have no byte escape.
+  (def- hex ((h str)) -> str
+    (if (fx< (len h) 2) "" (cat (bytes-byte (fx+ (fx* 16 (digit (byte h 0))) (digit (byte h 1)))) (hex (sub h 2 (len h))))))
+  (def- digit ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))
+  ;; A string of n bytes c.
+  (def- rep ((c i64) (n i64)) -> str
+    (if (fx<= n 0) "" (let ((h (rep c (fxshr n 1)))) (cat h h (if (fx= (fxand n 1) 0) "" (bytes-byte c))))))
+  ;; s with byte i replaced by c.
+  (def- with-byte ((s str) (i i64) (c i64)) -> str (cat (sub s 0 i) (bytes-byte c) (sub s (fx+ i 1) (len s))))
+
+  ;; Named pairs (label text prefix). big is the longest string that fits.
+  (def- named-pairs ((big i64)) -> (list (vec str))
+    (let ((l (rep 97 big)))
+      (list (vec "both empty" "" "") (vec "empty prefix" "abc" "") (vec "empty text" "" "a") (vec "equal" "abc" "abc")
+            (vec "longer prefix" "abc" "abcd") (vec "much longer prefix" "abc" (rep 97 40)) (vec "proper prefix" "/photo/12" "/photo/")
+            (vec "first byte differs" "xbc" "abc") (vec "last byte differs" "abx" "abc") (vec "case differs" "Abc" "abc")
+            (vec "embedded NUL" (cat "a" (hex "00") "bc") (cat "a" (hex "00") "b")) (vec "after NUL differs" (cat "a" (hex "00") "bc") (cat "a" (hex "00") "x"))
+            (vec "same lead byte, other character" (cat (hex "c3a9") "clair") (hex "c3a8")) (vec "whole character" (cat (hex "c3a9") "clair") (hex "c3a9"))
+            ;; Such a string cannot be built by an app, but the operator is defined on bytes.
+            (vec "ends inside a character" (cat (hex "c3a9") "clair") (hex "c3")) (vec "ends inside an emoji" (cat (hex "f09f9880") "!") (hex "f09f98"))
+            (vec "16 bytes" (rep 98 17) (rep 98 16)) (vec "15 bytes" (rep 98 17) (rep 98 15))
+            (vec "longest equal" l l) (vec "longest, first byte differs" l (with-byte l 0 98))
+            (vec "longest, middle byte differs" l (with-byte l (fx/ big 2) 98))
+            (vec "longest, last byte differs" l (with-byte l (fx- big 1) 98))
+            (vec "longest text, short prefix" l "aaa") (vec "longest prefix, one byte too long" (sub l 1 big) l))))
+  (def- check-named ((b Bench) (es (list Engine)) (ps (list (vec str)))) -> bool (!io !ffi)
+    (or (null ps) (let ((p (car ps))) (and (check-pair b es (at p 1) (at p 2) (at p 0)) (check-named b es (cdr ps))))))
+
+  ;; Values that are no string, as either argument: status AM_ERR_INVALID (-1) with no work charged.
+  (def- check-types ((b Bench) (es (list Engine)) (good int) (bads (list int))) -> bool (!io !ffi)
+    (or (null bads)
+        (let ((v (car bads)))
+          (and (check-engines b es v good 7 -1 0 7 (cat "text value " (str v)))
+               (check-engines b es good v 7 -1 0 7 (cat "prefix value " (str v)))
+               (check-types b es good (cdr bads))))))
+
+  ;; Next state of a 48-bit linear congruential generator, and a draw below n from its high bits.
+  (def- step ((s i64)) -> i64 (fxand (fx+ (fx* (fxand s 4294967295) 1103515245) (fx+ (fxshr s 16) 12345)) 281474976710655))
+  (def- draw ((s i64) (n i64)) -> i64 (mod (fxshr s 9) n))
+  ;; n bytes from a small alphabet, so that random strings share prefixes. It holds NUL and pieces of characters.
+  (def- noise ((s i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (let ((s1 (step s))) (noise s1 (fx- n 1) (cat acc (sub (cat "ab" (hex "00c3a9")) (draw s1 5) (fx+ 1 (draw s1 5))))))))
+  ;; Half the prefixes are cut from the text, and half of those get one byte changed.
+  (def- check-random ((b Bench) (es (list Engine)) (s i64) (left i64)) -> bool (!io !ffi)
+    (or (fx<= left 0)
+        (let* ((s1 (step s)) (s2 (step s1)) (s3 (step s2)) (s4 (step s3))
+               (text (noise s1 (draw s1 50) ""))
+               (cut (sub text 0 (draw s2 (fx+ 1 (len text)))))
+               (prefix (cond ((fx= (draw s3 2) 0) (noise s3 (draw s2 50) ""))
+                             ((or (fx= (draw s4 2) 0) (fx= (len cut) 0)) cut)
+                             (t (with-byte cut (draw s4 (len cut)) 98)))))
+          (and (check-pair b es text prefix (cat "random seed " (str s))) (check-random b es s4 (fx- left 1))))))
+
+  ;; Run every case; rounds is the number of random pairs. Returns 0 when all engines agree with the reference.
+  (def run-cases ((b Bench) (es (list Engine)) (big i64) (rounds i64)) -> i64 (!io !ffi)
+    (let* ((a (bench-arenas b)) (a2 (+ a (abi-size "AmArena"))) (names (string-join (map-names es) ", "))
+           (ok (and (check-named b es (named-pairs big))
+                    (let ((x (put-str (bench-text b) (bench-cap b) a 1 "abc" "")) (y (put-str (bench-prefix b) (bench-cap b) a2 2 "abc" "")))
+                      ;; Fixnum, nil, false, true, a string tagged as a vector and as a pair, and an address outside every arena.
+                      (check-types b es x (list 0 24 1 9 17 (+ y 1) (+ y 4) (+ (+ y 65536) 65536))))
+                    (check-random b es 20261227 rounds))))
+      (if ok (progn (print (cat "[PASS] str-starts-with? on " names ": " (str (len (named-pairs 1))) " named and " (str rounds) " random pairs at 6 budgets")) 0) 1)))
+  (def- map-names ((es (list Engine))) -> (list str) (if (null es) nil (cons (engine-name (car es)) (map-names (cdr es))))))

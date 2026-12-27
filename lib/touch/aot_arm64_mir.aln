@@ -1033,6 +1033,11 @@
       ((equal op "slice")
        (low-map (lower-args-to-regs args 1 1 env st)
                 s1 (em/emit-call-fn s1 (stubs/STUB-STR-SLICE))))
+      ((equal op "starts-with")
+       (low-map (lower-args-to-regs args 1 1 env st)
+                s1 (em/emit-err-check
+                     (em/emit-call-ext (em/emit-w (em/emit-w s1 (enc/ins-mov 0 19)) (enc/ins-mov 3 20))
+                                       "am_rt_str_starts_with"))))
       (t (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported strop " op)))))
 
   ;; Clamp fixnum r to the literal range [lo, hi]; XZR stands in for a zero bound.

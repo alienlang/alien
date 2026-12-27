@@ -49,6 +49,7 @@
       ((equal op "from-int") (values ".strFromInt(ctx, " 1))
       ((equal op "eq") (values ".strEq(ctx, " 2))
       ((equal op "cat") (values ".strCat(ctx, " 2))
+      ((equal op "starts-with") (values ".strStartsWith(ctx, " 2))
       ((equal op "slice") (values ".strSlice(ctx, " 3))
       (t (values "" 0))))
 

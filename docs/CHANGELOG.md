@@ -593,6 +593,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - An engine whose logs were not replayed to the end can no longer write or drop a file. Before, a rotating checkpoint
     then deleted a log that held unread rows.
   - A log rotation keeps the mark of format 2 row segments, without which the next open failed as corrupt.
+- **AlienTouch apps can ask whether a text starts with another:** `(str-starts-with? text prefix)` answers yes or no
+  and never fails on two strings. Until now an app had to cut the text first, and a cut inside a character such as an
+  accented letter ended the whole turn, so a search field or a deep link could stop working. All engines give the same
+  answer at the same cost, and the compiler names an argument that is not a string. Apps that don't use it do not
+  change. An app that uses it needs a host from this version or later, because an older one refuses to load it. The
+  [guide](touch.md#strings-search-and-deep-links) has a search and a deep link example.
 - **Dual-arch P1-B Batch-2A Core RecSys certification vs official PyTorch cu128 wheel `2.11.0+cu128`:** Replaced
   the provisional `2.17.0a0` eager-only offline-host scorecards across all 5 Batch-2A JSONs
   (`results_a100_p1b_b2a_pure_aln.json`, `results_h100_recsys_{cross,mmoe,loss}.json`,

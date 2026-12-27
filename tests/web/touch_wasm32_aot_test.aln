@@ -134,6 +134,39 @@
       (make-AdvCase "bitwise_values" "12345" "-98765" "" (int-label (list "(bit-xor a b)" "(bit-and a b)" "(bit-or a b)")) 2 2 "r=-111094/12337/-98757")
       (make-AdvCase "if_and_truthy_int" "1" "2" "" "(if (and a b) \"r=Y\" \"r=N\")" 2 2 "r=Y"))))
 
+;; (str-starts-with? text prefix): values on ASCII, NUL and multi-byte text, the longest string, wrong types, and the
+;; work charge. Each round of the work cases tests a prefix of 65,535 bytes that fits and one that differs half way, for
+;; 4096 units each. 250 tests of a prefix longer than the text and b tests of an empty one cost one unit each. All end about
+;; 100 units before or after the budget of 1,000,000, so a charge that is one unit off per test changes a result.
+(def- adv-cases-prefix () -> (list AdvCase)
+  (let* ((e (bytes-concat (list (bytes-byte 195) (bytes-byte 169)))) (e2 (bytes-concat (list (bytes-byte 195) (bytes-byte 168)))) (nul (bytes-byte 0))
+         (defs (cat "(def- bit ((c bool) (v i64)) -> i64 (if c v 0))\n"
+                    "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n"
+                    "(def- tail? ((x str) (y str)) -> bool (str-starts-with? x y))\n"
+                    "(def- units ((n i64) (x str) (acc i64)) -> i64 (if (<= n 0) acc (units (- n 1) x (if (str-starts-with? x \"\") acc 1))))\n"
+                    "(def- longer ((n i64) (x str) (y str) (acc i64)) -> i64 (if (<= n 0) acc (longer (- n 1) x y (if (str-starts-with? x y) 1 acc))))\n"
+                    "(def- rounds ((n i64) (x str) (y str) (z str) (acc i64)) -> i64\n"
+                    "  (if (<= n 0) acc (rounds (- n 1) x y z (+ acc (+ (if (str-starts-with? x y) 1 0) (if (str-starts-with? x z) 1000 0))))))\n"))
+         (long "(let* ((h (dbl 11 \"0123456789abcdef\")) (g (str-slice-bytes h 0 32767)) (x (str-cat h g)) (z (str-cat g h))) ")
+         (work (cat long "(str-cat \"r=\" (int->str (+ (rounds a x x z 0) (+ (longer 250 h x 0) (units b x 0))))))")))
+    (list
+      (make-AdvCase "prefix_values" "0" "0" defs
+        (cat "(let* ((s (str-cat \"/pho\" \"to/12\")) (u (str-cat \"" e "\" \"clair\")) (z (str-cat \"a" nul "\" \"b\"))) "
+             (bit-label (list (cons "(str-starts-with? s \"/photo/\")" "1") (cons "(not (str-starts-with? s \"/photos\"))" "2")
+                              (cons "(str-starts-with? s \"\")" "4") (cons "(str-starts-with? \"\" (str-slice-bytes s 0 0))" "8")
+                              (cons "(str-starts-with? s s)" "16") (cons "(not (str-starts-with? s (str-cat s \"3\")))" "32")
+                              (cons (cat "(tail? u \"" e "\")") "64")
+                              (cons (cat "(not (tail? u \"" e2 "\"))") "128") (cons (cat "(tail? z \"a" nul "\")") "256")
+                              (cons (cat "(not (tail? z \"a" nul "c\"))") "512"))) ")")
+        2 2 "r=1023")
+      (make-AdvCase "prefix_long" "0" "0" defs
+        (cat long (bit-label (list (cons "(str-starts-with? x x)" "1") (cons "(not (str-starts-with? h x))" "2") (cons "(not (str-starts-with? x z))" "4"))) ")")
+        2 2 "r=7")
+      (make-AdvCase "prefix_text_type" "7" "0" defs "(if (str-starts-with? a \"7\") \"r=Y\" \"r=N\")" 2 -1 "")
+      (make-AdvCase "prefix_prefix_type" "7" "0" defs "(if (str-starts-with? \"7\" a) \"r=Y\" \"r=N\")" 2 -1 "")
+      (make-AdvCase "prefix_work_left" "118" "18568" defs work 2 2 "r=118")
+      (make-AdvCase "prefix_work_spent" "118" "18768" defs work 2 -5 ""))))
+
 ;; Build Layout v2 dynamic pack-layout-flags fixture source.
 (def- lv2-src ((next-bad str)) -> str
   (cat "(struct State (rtl i64) (bad i64))\n(def init () -> State (make-State 0 0))\n"
@@ -289,7 +322,7 @@
 (def- run-suite ((node-bin str) (art-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "touch-wasm32-aot-adv"
     (lambda ((dir str)) -> i64
-      (let* ((adv-all (append (adv-cases-a) (adv-cases-b))) (adv-cmds (compile-adv-cmds dir adv-all nil))
+      (let* ((adv-all (append (adv-cases-a) (append (adv-cases-b) (adv-cases-prefix)))) (adv-cmds (compile-adv-cmds dir adv-all nil))
              (_ (verify-cli-emitters dir art-dir))
              (live-defs "(def- count-chars ((s str)) -> i64 (str-codepoints s))")
              (dead-pfx (cat dir "/dead")) (live-pfx (cat dir "/live")) (fz-pfx (cat dir "/fuel_zero")) (tf-pfx (cat dir "/w19d_tail_fuel1"))

@@ -1,0 +1,40 @@
+;;; tests/touch/str_prefix/str_prefix_host.aln -- Hosted driver for str_prefix_cases: the VM and C11 AOT.
+;;; Usage: str_prefix_host APP.ambc ROUNDS, or str_prefix_host APP.ambc refuse
+
+(import touch_abi :only (abi-off abi-size abi-field))
+(import touch_ffi_core :as fc)
+(import str_prefix_cases :as sp)
+
+(extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
+(extern-c c-vm-invoke "am_vm_invoke"
+  ((app c-ptr) (slot c-ptr) (ctx c-ptr) (fn u32) (args c-ptr) (argc u32) (out c-ptr)) -> i32)
+
+;; The loaded code slot of app.
+(def- slot ((app int)) -> int !ffi
+  (+ app (if (fx= (abi-field "AmApp" "code_active" app) 0) (abi-off "AmApp" "code[0]") (abi-off "AmApp" "code[1]"))))
+
+;; The interpreter behind the fn_update signature: update is function 1 of the app. The arguments go after the result.
+(def- vm-update ((ctx int) (x int) (y int) (out int)) -> i64 !ffi
+  (let ((app (abi-field "AmExecCtx" "app" ctx)))
+    (ffi-write-u64 out 8 x)
+    (ffi-write-u64 out 16 y)
+    (c-vm-invoke app (slot app) ctx 1 (+ out 8) 2 out)))
+
+;; Compare both engines with the reference.
+(def- run-engines ((app int) (rounds i64)) -> i64 (!io !ffi)
+  (let ((cap 65552) (vt (c-vtable 0)))
+    (sp/run-cases
+      (sp/make-bench (fc/xalloc cap) (fc/xalloc cap) cap (fc/xalloc (fx* 2 (abi-size "AmArena"))) app
+                     (fc/xalloc (abi-size "AmExecCtx")) (fc/xalloc 24))
+      (list (sp/make-engine "VM" (ffi-callback vm-update ((ctx c-ptr) (x u64) (y u64) (out c-ptr)) -> i32))
+            (sp/make-engine "C11 AOT" (ffi-read-ptr vt (abi-off "AmAotVTable" "fn_update"))))
+      65535 rounds)))
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (f (fc/slurp-file-bytes (car args))) (app (fc/c-am-create 0))
+         (rc (fc/c-am-load-bc app (car f) (cdr f))))
+    (cond ((equal (cadr args) "refuse")
+           (print (cat (if (fx= rc -22) "[PASS]" "[FAIL]") " load of an app with str-starts-with?: status " (str rc)))
+           (if (fx= rc -22) 0 1))
+          ((not (fx= rc 0)) (print (cat "[FAIL] load: status " (str rc))) 1)
+          (t (run-engines app (string-to-number (cadr args)))))))

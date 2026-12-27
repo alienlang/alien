@@ -302,7 +302,7 @@
   (def- str-op-arity ((subop i64)) -> i64
     (cond
       ((or (fx= subop 0) (fx= subop 1) (fx= subop 5)) 1)
-      ((or (fx= subop 2) (fx= subop 3)) 2)
+      ((or (fx= subop 2) (fx= subop 3) (fx= subop 6)) 2)
       ((fx= subop 4) 3)
       (t 0)))
 
@@ -916,7 +916,7 @@
       (let ((c (byte s i)))
         (utf8-cp-loop s (fx+ i 1) n (if (fx= (fxand c 192) 128) cnt (fx+ cnt 1))))))
 
-  ;; Execute fuel- and heap-metered AM_OP_STR_OP subop (0..5), returning (tuple VmVal fuel budget).
+  ;; Execute fuel- and heap-metered AM_OP_STR_OP subop (0..6), returning (tuple VmVal fuel budget).
   (def- vm-str-op ((subop i64) (regs (map i64 VmVal)) (b i64) (fuel i64) (budget i64))
       -> (res/Result (tuple VmVal i64 i64) i64)
     (let ((a0 (vm-get regs b)))
@@ -986,6 +986,18 @@
               (if (fx< nb 0)
                 (res/Err (p/AM-ERR-OOM))
                 (res/Ok (vec (VmStr (str n)) fuel nb)))))
+           (_ (res/Err (p/AM-ERR-INVALID)))))
+        ((fx= subop 6)
+         (match a0
+           ((VmStr text)
+            (match (vm-get regs (fx+ b 1))
+              ((VmStr prefix)
+               (let* ((fits (fx<= (len prefix) (len text)))
+                      (cost (if fits (fxshr (len prefix) 4) 0)))
+                 (if (fx< fuel cost)
+                   (res/Err (p/AM-ERR-FUEL))
+                   (res/Ok (vec (VmBool (and fits (string-eq-at text 0 prefix))) (fx- fuel cost) budget)))))
+              (_ (res/Err (p/AM-ERR-INVALID)))))
            (_ (res/Err (p/AM-ERR-INVALID)))))
         (t (res/Err (p/AM-ERR-INVALID))))))
 

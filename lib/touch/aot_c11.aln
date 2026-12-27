@@ -668,6 +668,7 @@
           ((equal op "codepoints") (emit-amval-err st1 (cat "am_val_from_i59(am_rt_str_codepoints(ctx, " (nth 0 ans) ", &err))")))
           ((equal op "eq") (emit-amval-err st1 (cat "am_val_from_bool(am_rt_str_eq(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err))")))
           ((equal op "cat") (emit-amval-err st1 (cat "am_rt_str_cat(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err)")))
+          ((equal op "starts-with") (emit-amval-err st1 (cat "am_rt_str_starts_with(ctx, " (nth 0 ans) ", " (nth 1 ans) ", &err)")))
           (t (emit-amval-err st1 "AM_NIL; err = -1"))))))
 
   ;; Lower (str-slice-bytes s start end) or (vec-slice v start end) via rt-fn in exact left-to-right trap order.

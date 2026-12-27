@@ -75,7 +75,7 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 ### 2.1 Supported Profile Subset
 - **Allowed**:
   - Top-level `def`, `def-`, `struct`, `data`, `let`, `let*`, `if`, `cond`, `case`, `match`, `and`, `or`, `not`, `progn`, `->>`, checked integer arithmetic/comparisons/bitwise ops.
-  - Length-delimited UTF-8 string primitives (`str-byte-len`, `str-codepoints`, `str-eq`, `str-cat`, `str-slice-bytes`), immutable vectors/lists, `ui.aln` constructors, `app.aln` entrypoints (`init`, `update`, `view`, `render-row`, `migrate`), and direct self-tail-recursive loops (lowered to metered loops in `am_vm` and `aot_c11`).
+  - Length-delimited UTF-8 string primitives (`str-byte-len`, `str-codepoints`, `str-eq`, `str-starts-with?`, `str-cat`, `str-slice-bytes`), immutable vectors/lists, `ui.aln` constructors, `app.aln` entrypoints (`init`, `update`, `view`, `render-row`, `migrate`), and direct self-tail-recursive loops (lowered to metered loops in `am_vm` and `aot_c11`).
 - **Rejected fail-closed**:
   - Closures/lambdas in app code or `State`, arbitrary maps with unordered iteration, and non-serializable `State` types (verified recursively by `fe.aln` against the `AMST v1` type grammar).
   - Float literals/arithmetic, `!io`/`!fs`/`!net`/`!exec`/`!jit`/`!actors`/`!dyn` effects, user `defmacro` definitions (only core forms + `->>`), and non-tail call depth exceeding `256`.
@@ -102,6 +102,8 @@ One shared front end (`lib/touch/fe.aln`) parses source via Alien's builtin `par
 - **Length-Delimited UTF-8 String Semantics (Supports Arbitrary Valid UTF-8 Including Embedded U+0000)**:
   - All engines and all wire formats (`AMBP`, `AMEV`, `AMBC`, `AMST`, `AMMQ`) store strings as explicit `(byte_len, utf8_bytes[])` pairs, never relying on NUL termination.
   - `str-byte-len` and `str-slice-bytes` operate on bytes (validating UTF-8 codepoint boundaries on slice); `str-codepoints` counts Unicode scalar values. Multibyte, emoji, and embedded-NUL (`"a\0b"`) fixtures are mandatory across all 3 engines.
+  - `str-starts-with?` compares bytes and allocates nothing. It charges `1 + floor(prefix_bytes / 16)` work units, or `1` when the prefix is longer than the text, before it compares, so the charge does not depend on the first difference (`tests/touch/str_prefix/test_str_prefix.aln`).
+    - It is `STR_OP` sub-opcode `6`. A verifier from before it refuses the module with `AM_ERR_VERIFY`. In direct Wasm apps the comparison is a local helper that only apps with the operator contain.
 - **Uniform 64-Bit `AmVal` Representation (Shared by `am_vm.c` and `aot_c11.aln`)**:
   - Low 3 bits = tag: `0=fixnum`, `1=imm (nil=1, false=9, true=17)`, `2=str_ptr`, `3=vec_ptr`, `4=struct_ptr`, `5=vnode_ptr`, `6=pair_ptr`.
   - All arena objects are **8-byte aligned** with an 8-byte header `(kind_tag:u8, arena_id:u8, flags:u16, payload_len:u32)`.

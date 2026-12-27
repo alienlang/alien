@@ -181,6 +181,17 @@ bool am_rt_str_eq(AmExecCtx *ctx, AmVal a, AmVal b, int *err) {
     return la == lb && am_memcmp(pa, pb, la) == 0;
 }
 
+/* The work depends on the lengths, not on where they differ. */
+AmVal am_rt_str_starts_with(AmExecCtx *ctx, AmVal text, AmVal prefix, int *err) {
+    const uint8_t *t, *p; uint32_t tn, pn;
+    if (!am_val_get_str(ctx, text, &t, &tn) || !am_val_get_str(ctx, prefix, &p, &pn))
+        return rt_err(ctx, err, AM_ERR_INVALID);
+    bool fits = pn <= tn;
+    if (am_ctx_charge_work(ctx, 1 + (int64_t)(fits ? pn / 16U : 0U)) != AM_OK) return rt_err(ctx, err, AM_ERR_FUEL);
+    rt_ok(err);
+    return am_val_from_bool(fits && am_memcmp(t, p, pn) == 0);
+}
+
 /* ========================================================================= */
 /* Pairs, vectors, structs                                                   */
 /* ========================================================================= */
@@ -986,13 +997,13 @@ _Static_assert(AM_OP_NOP == 0 && AM_OP_MOV == 1 && AM_OP_LOAD_CONST == 2 && AM_O
     AM_OP_MAKE_STRUCT == 32 && AM_OP_STRUCT_GET == 33 && AM_OP_MAKE_VNODE == 34 && AM_OP_PRIM == 35 &&
     AM_OP_COUNT == 36 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7, "AMBC opcodes");
 _Static_assert(AM_STR_BYTE_LEN == 0 && AM_STR_CODEPOINTS == 1 && AM_STR_EQ == 2 && AM_STR_CAT == 3 &&
-    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_OP_COUNT == 6, "AMBC string arities");
+    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_STARTS_WITH == 6 && AM_STR_OP_COUNT == 7, "AMBC string arities");
 _Static_assert(AM_PRIM_CONS == 0 && AM_PRIM_CAR == 1 && AM_PRIM_CDR == 2 && AM_PRIM_IS_NIL == 3 &&
     AM_PRIM_VEC_PUSH == 4 && AM_PRIM_VEC_SLICE == 5 && AM_PRIM_MAKE_EFFECT == 6 && AM_PRIM_MOB_CLAMP == 7 &&
     AM_PRIM_MOB_MIN == 8 && AM_PRIM_MOB_MAX == 9 && AM_PRIM_MOB_ABS == 10 && AM_PRIM_FREEZE == 11 &&
     AM_PRIM_IS_PAIR == 12 && AM_PRIM_IS_VEC == 13 && AM_PRIM_IS_STR == 14 && AM_PRIM_IS_INT == 15 &&
     AM_PRIM_IS_STRUCT == 16 && AM_PRIM_COUNT == 17, "AMBC primitive IDs");
-_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0x7a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
+_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0x27a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
     "AMBC sub-opcode arities");
 _Static_assert(AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4 &&
     AM_TAG_MASK == 7 && AM_TAG_FIXNUM == 0 && AM_FALSE == 9 && AM_TRUE == 17, "AMBC value ABI");
@@ -1154,6 +1165,7 @@ static AmVal vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, int *err) {
         case AM_STR_CODEPOINTS: return am_val_from_i59(am_rt_str_codepoints(ctx, w[0], err));
         case AM_STR_EQ: return am_val_from_bool(am_rt_str_eq(ctx, w[0], w[1], err));
         case AM_STR_CAT: return am_rt_str_cat(ctx, w[0], w[1], err);
+        case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);
         case AM_STR_SLICE:
             if (vm_fix2(w[1], w[2], &x, &y) == AM_OK) return am_rt_str_slice(ctx, w[0], x, y, err);
             break;

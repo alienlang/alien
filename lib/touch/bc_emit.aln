@@ -131,7 +131,8 @@
   (def- strop-subcode ((op str)) -> i64 (if (fx= (len op) 0) -1
       (case (byte op 0) (99 (cond ((equal op "cat") (p/AM-STR-CAT)) ((equal op "codepoints") (p/AM-STR-CODEPOINTS)) (t -1)))
         (102 (if (equal op "from-int") (p/AM-STR-FROM-INT) -1)) (98 (if (equal op "byte-len") (p/AM-STR-BYTE-LEN) -1))
-        (101 (if (equal op "eq") (p/AM-STR-EQ) -1)) (115 (if (equal op "slice") (p/AM-STR-SLICE) -1)) (else -1))))
+        (101 (if (equal op "eq") (p/AM-STR-EQ) -1))
+        (115 (cond ((equal op "slice") (p/AM-STR-SLICE)) ((equal op "starts-with") (p/AM-STR-STARTS-WITH)) (t -1))) (else -1))))
   ;; Map MIR primitive name to AM_OP_PRIM sub-opcode.
   (def- prim-subcode ((op str)) -> i64 (cond
       ((equal op "cons") (p/AM-PRIM-CONS)) ((equal op "car") (p/AM-PRIM-CAR)) ((equal op "cdr") (p/AM-PRIM-CDR))
