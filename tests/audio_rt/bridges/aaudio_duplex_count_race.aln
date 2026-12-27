@@ -1,0 +1,50 @@
+;;; Two-thread writer for the AAudio duplex counters. It is built as a --lib object, so the
+;;; workers can run on foreign pthreads, and it links to the same leaf object as the parity driver.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c c-barrier-init "pthread_barrier_init" ((b c-ptr) (attr c-ptr) (n u32)) -> i32)
+(extern-c c-barrier-wait "pthread_barrier_wait" ((b c-ptr)) -> i32)
+(extern-c c-barrier-destroy "pthread_barrier_destroy" ((b c-ptr)) -> i32)
+(extern-c read-result "adsp_s_aa_duplex_read_result" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (got i64) (asked i64)) -> i64)
+(extern-c complete "adsp_s_aa_duplex_complete" ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames i64) (done i64) (pushed i64)) -> i64)
+
+;; Add one to every counter that complete updates, and one more through add-count (a drain read).
+(def- update-loop ((acct int) (stats int) (left i64)) -> i64 !ffi
+  (if (fx= left 0) 0
+    (progn
+      (complete acct 112 stats 96 1 1 0)
+      (read-result 0 0 acct 112 1 1)
+      (update-loop acct stats (fx- left 1)))))
+
+;; Wait for both workers, so their loops overlap, then run one worker's share.
+(def- worker ((r int)) -> int !ffi
+  (c-barrier-wait (+ r 40))
+  (update-loop (ffi-read-ptr r 0) (ffi-read-ptr r 8) (ffi-read-i64 r 16))
+  0)
+
+;; Run two workers over one account and stats block. The block holds the arguments, both
+;; thread handles at 24 and 32, and the barrier at 40. Returns 0 after both joins.
+(def aa-count-race ((acct int) (stats int) (updates i64)) -> i64 !ffi
+  (let ((r (c-calloc 1 128)))
+    (if (= r 0) 1
+      (progn
+        (ffi-write-ptr r 0 acct) (ffi-write-ptr r 8 stats) (ffi-write-i64 r 16 updates)
+        (let ((rc (if (fx= (c-barrier-init (+ r 40) 0 2) 0) (run-pair r) 1)))
+          (c-free r)
+          rc)))))
+
+;; The caller is the second worker when only one thread starts, so a partial start cannot hang.
+(def- run-pair ((r int)) -> i64 !ffi
+  (let* ((fn (ffi-callback worker ((p c-ptr)) -> c-ptr))
+         (a (c-create (+ r 24) 0 fn r))
+         (b (if (fx= a 0) (c-create (+ r 32) 0 fn r) 1)))
+    (if (and (fx= a 0) (not (fx= b 0))) (worker r))
+    (if (fx= a 0) (c-join (ffi-read-u64 r 24) 0))
+    (if (fx= b 0) (c-join (ffi-read-u64 r 32) 0))
+    (c-barrier-destroy (+ r 40))
+    (if (and (fx= a 0) (fx= b 0)) 0 1)))
+
+(export-c "aa_count_race" aa-count-race ((acct c-ptr) (stats c-ptr) (updates i64)) -> i64)

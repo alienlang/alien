@@ -471,7 +471,7 @@
     ((fx= (b-aa-cb-rt ctx spk 128) 0) (aa-cb-loop ctx spk (fx+ i 1) n))
     (t nil)))
 
-;; Test 4: AAudio duplex hardening (overread clamp, drain bound, TSan atomic acct, init guards).
+;; Test 4: AAudio duplex hardening (overread clamp, drain bound, account reads during callbacks, init guards).
 (def- test-aaudio-hardening () -> i64 (!io !ffi)
   (let* ((ml-p (c-calloc 1 4))
          (slab (b-slab-alloc 0 16000 ml-p))
@@ -515,7 +515,7 @@
     (c-free spk) (c-free a13) (c-free acct) (c-free ctx) (c-free bad) (c-free mi)
     (c-free uf) (c-free sf) (c-free ff) (c-free cf) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
     (if (fx= fails 0)
-      (progn (print "[PASS] test_aaudio_duplex_hardening (overread clamp, drain bound, TSan atomic acct, init guards)") 0)
+      (progn (print "[PASS] test_aaudio_duplex_hardening (overread clamp, drain bound, account reads during callbacks, init guards)") 0)
       1)))
 
 ;; Helper checking all 5 malformed FIFOs rejected in all AA/CA slots.
@@ -554,7 +554,10 @@
     ((> (ffi-read-u64 a13 (fx* i 8)) 0) (check-12-nonzero a13 (fx+ i 1)))
     (t nil)))
 
-;; Test 5: Duplex guard pins (aliasing, malformed FIFOs, watermark bounds, 12-counter TSan accounting).
+;; Test 5: Duplex guard pins (aliasing, malformed FIFOs, watermark bounds, all 12 counters move under a concurrent
+;; reader). In the TSan build, TSan sees the C shims and the reader's atomic loads. It does not see the counter adds
+;; in the Alien-S leaves, which carry no TSan hooks. The two-thread race in aaudio_duplex_leaf_s_test.aln checks
+;; that the duplex leaf's adds are atomic.
 (def- test-duplex-guard-pins () -> i64 (!io !ffi)
   (let* ((ml-p (c-calloc 1 4))
          (slab (b-slab-alloc 0 16000 ml-p))
@@ -604,7 +607,7 @@
     (c-free cap) (c-free mi) (c-free bf) (c-free cf2) (c-free sf2) (c-free sf) (c-free ff) (c-free cf)
     (c-free t4) (c-free bk) (c-free sb2) (c-free sb) (c-free fb) (c-free cb) (c-free ml-p)
     (if (fx= fails 0)
-      (progn (print "[PASS] test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12-counter TSan accounting)") 0)
+      (progn (print "[PASS] test_duplex_guard_pins (aliasing, malformed FIFOs, watermark bounds, 12 counters move under a concurrent reader)") 0)
       1)))
 
 ;; H3 drift loop: 10 callbacks, feeding +160 frames each (first cb=64, rest=128).
