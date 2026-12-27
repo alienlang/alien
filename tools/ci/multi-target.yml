@@ -54,9 +54,11 @@
 #                             a time, then its timing-sensitive units one by one.
 #   linux-aarch64             native `ubuntu-24.04-arm`: static ELFs (stock + ACR), C99/C++ `--lib` link, and native
 #                             ARM64 execution of core ACR static ELFs (t01, t02, t07, t_r16, t72), plus
-#                             `make test-multicore` with the cross-built AArch64 Linux host tools.
+#                             `make test-multicore` and `make templates-check` with the cross-built AArch64 Linux
+#                             host tools.
 #   macos-arm64               `macos-15`: starts after both bootstrap and cross-build jobs; SDK layout asserts,
-#                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate, Vulkan adapter +
+#                             Darwin PAL/kqueue & iOS-simulator link, full native Darwin gate (with
+#                             `make templates-check`), Vulkan adapter +
 #                             SwiftPM XCFramework + NEON/SDOT + Metal MSL in parallel, cache hit, `make test-mt`, and
 #                             `make test-multicore` (explicit [SKIP] lines: macOS has no /proc/self/task).
 #   win64-stock-crossbuild    downloads `linux-x64-build`: compiles the stock Win64 COFF objects and uploads
@@ -2388,11 +2390,12 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # What the steps below read: a64_acr_t_r16 opens src/acr and src/xa_air_rt_w1_num.aln while it runs, and
-          # test-multicore compiles the rest. A listed directory brings the files directly in its parents too.
+          # What the steps below read: a64_acr_t_r16 opens src/acr and src/xa_air_rt_w1_num.aln while it runs,
+          # test-multicore compiles its tests, and templates-check assembles the compiler from src. A listed
+          # directory brings the files directly in its parents too.
           sparse-checkout: |
             lib
-            src/acr
+            src
             tests/db/storage
             tests/multicore
 
@@ -2401,7 +2404,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for path in lib src/acr src/xa_air_rt_w1_num.aln tests/db/storage tests/multicore; do
+          for path in lib src/acr src/xa_air_rt_w1_num.aln src/air/rt/x64_tmpl tests/db/storage tests/multicore \
+            tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln; do
             git ls-files -z --error-unmatch -- "$path" | xargs -0 -r stat -c '' -- > /dev/null
           done
 
@@ -2493,6 +2497,14 @@ jobs:
           # -o: use the cross-built tools as they are. Linux has /proc/self/task, so an all-skipped run is a failure.
           make -o build/alien-compiler -o build/alien -o build/alien-run test-multicore | tee multicore.txt
           grep -q '^\[PASS\] multicore parity: ' multicore.txt
+
+      # The generator is built for the host that runs it, and its x86-64 templates have to be the committed ones.
+      - name: make templates-check (template generator built for ARM64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -o build/alien-compiler -o build/alien -o build/alien-run templates-check | tee templates.txt
+          grep -q '^\[OK\] air-m4b runtime templates are up to date' templates.txt
 
   macos-arm64:
     name: macOS arm64 (SDK layout asserts, live clang/ld64 E2E, iOS-simulator staticlib, native host build)
