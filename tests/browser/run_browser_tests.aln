@@ -801,8 +801,10 @@
                      "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln a11y-lint --strict examples/alien_browser/mobile/alien_browser_mobile.aln && "
                      "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target ambc --out "
                      tmp "/touch_a11y --release --a11y-strict && "
-                     "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
-                     tmp "/touch_aot --release --aot-only --a11y-strict && "
+                     (if (or (has-bin? "clang") (has-bin? "cc"))
+                       (cat "./build/alien-run --lib-dir lib examples/touch/touch_cli.aln build examples/alien_browser/mobile/alien_browser_mobile.aln --target aot-c11 --out "
+                            tmp "/touch_aot --release --aot-only --a11y-strict && ")
+                       "printf '[SKIP] 17. AlienBrowser AOT C11 build (clang/cc not on PATH)\\n' && ")
                      "./build/alien-run --lib-dir lib examples/alien_browser/touch_browser_demo.aln")))
          (r17 (run-cmd "18. AlienBrowser V17 Hygiene & Consolidation (0 banned cold imports, <=1450 LOC lib/browser/*.aln, 0 paint/media in js-wasm, smoke_v17.aln AOT-only + shared web_v17 AOT engine + 0 VM symbols + AMBC)"
                 (gate18-hygiene-cmd)))
