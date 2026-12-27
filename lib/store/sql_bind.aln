@@ -302,41 +302,24 @@
       ((EFunc name args _d star) (fx> (agg-code name (length args) star) 0))
       (_ nil)))
 
-  ;; Distinct aggregate calls found so far (membership map) and the new ones, newest first.
-  (struct AggAcc (seen (map Expr bool)) (rev (list Expr)))
-
-  ;; Membership map of the expressions xs added to m.
-  (def- expr-set ((xs (list Expr)) (m (map Expr bool))) -> (map Expr bool)
-    (if (null xs) m (expr-set (cdr xs) (put m (car xs) t))))
-
-  ;; Aggregate calls in e outside subqueries, in order, added to aa unless already seen.
-  (def- agg-walk ((e Expr) (aa AggAcc)) -> AggAcc
+  ;; True when e holds an aggregate call outside its subqueries.
+  (def- has-agg-call-p ((e Expr)) -> bool
     (match e
-      ((EFunc _n args _d _s)
-       (cond
-         ((not (agg-call-p e)) (agg-walk-list args aa))
-         ((has (aggacc-seen aa) e) aa)
-         (t (make-aggacc (put (aggacc-seen aa) e t) (cons e (aggacc-rev aa))))))
-      ((EUn _o x) (agg-walk x aa))
-      ((EBin _o a b) (agg-walk b (agg-walk a aa)))
-      ((EIsNull x _n) (agg-walk x aa))
-      ((EBetween x lo hi _n) (agg-walk hi (agg-walk lo (agg-walk x aa))))
-      ((EInList x items _n) (agg-walk-list items (agg-walk x aa)))
-      ((EInSel x _q _n) (agg-walk x aa))
-      ((ELike x pat esc _n) (agg-walk-list esc (agg-walk pat (agg-walk x aa))))
-      ((ECase base ws ts els) (agg-walk-list els (agg-walk-list ts (agg-walk-list ws (agg-walk-list base aa)))))
-      ((ECast x _t) (agg-walk x aa))
-      (_ aa)))
+      ((EFunc _n args _d _s) (or (agg-call-p e) (any-agg-call-p args)))
+      ((EUn _o x) (has-agg-call-p x))
+      ((EBin _o a b) (or (has-agg-call-p a) (has-agg-call-p b)))
+      ((EIsNull x _n) (has-agg-call-p x))
+      ((EBetween x lo hi _n) (or (has-agg-call-p x) (has-agg-call-p lo) (has-agg-call-p hi)))
+      ((EInList x items _n) (or (has-agg-call-p x) (any-agg-call-p items)))
+      ((EInSel x _q _n) (has-agg-call-p x))
+      ((ELike x pat esc _n) (or (has-agg-call-p x) (has-agg-call-p pat) (any-agg-call-p esc)))
+      ((ECase base ws ts els) (or (any-agg-call-p base) (any-agg-call-p ws) (any-agg-call-p ts) (any-agg-call-p els)))
+      ((ECast x _t) (has-agg-call-p x))
+      (_ nil)))
 
-  ;; Aggregate calls of a list of expressions added to aa.
-  (def- agg-walk-list ((es (list Expr)) (aa AggAcc)) -> AggAcc
-    (if (null es) aa (agg-walk-list (cdr es) (agg-walk (car es) aa))))
-
-  ;; Aggregate calls of a list of expressions appended to acc in first-occurrence order without duplicates, in time
-  ;; linear in the calls (a membership map instead of a list search per call).
-  (def- collect-aggs-list ((es (list Expr)) (acc (list Expr))) -> (list Expr)
-    (let ((aa (agg-walk-list es (make-aggacc (expr-set acc (map)) nil))))
-      (if (null (aggacc-rev aa)) acc (append acc (reverse (aggacc-rev aa))))))
+  ;; True when any expression of es holds an aggregate call outside its subqueries.
+  (def- any-agg-call-p ((es (list Expr))) -> bool
+    (cond ((null es) nil) ((has-agg-call-p (car es)) t) (t (any-agg-call-p (cdr es)))))
 
   ;; Adds each relative depth in ls shifted outward by shift to acc.
   (def- add-shifted-levels ((ls (list i64)) (shift i64) (acc (list i64))) -> (list i64)
@@ -1323,7 +1306,7 @@
           ((or (fx< n 1) (fx> n nrc))
            (fail (cat (ordinal k) " GROUP BY term out of range - should be between 1 and " (str nrc))))
           (t (let ((e (match (at rcsv (fx- n 1)) ((ResCol e _a _t _n) e))))
-               (if (pairp (collect-aggs-list (list e) nil))
+               (if (has-agg-call-p e)
                  (fail "aggregate functions are not allowed in the GROUP BY clause")
                  (bind (b r1) (bind-expr e poscx rem)
                    (bind-groupby (cdr gs) rcsv cx poscx (fx+ k 1) (cons b acc) r1)))))))))
@@ -1341,7 +1324,12 @@
     (if (null xs) m
       (let ((e (car xs))) (bexpr-pos-map (cdr xs) (fx+ i 1) (if (has m e) m (put m e i))))))
 
-  ;; ORDER BY loop using O(1) precomputed nout, alias-map, lazy output-expr-map, and hidden count nhid.
+  ;; First position of e among a few output expressions, or -1: comparing them costs less than hashing them all.
+  (def- (bexpr-pos val) ((xs (list (BExpr val))) (e (BExpr val)) (i i64)) -> i64
+    (cond ((null xs) -1) ((equal (car xs) e) i) (t (bexpr-pos (cdr xs) e (fx+ i 1)))))
+
+  ;; ORDER BY loop using O(1) precomputed nout, alias-map, output-expr-map (built lazily, for more than 16 outputs), and
+  ;; hidden count nhid.
   (def- (bind-order-loop val) ((ts (list OrderTerm)) (nout i64) (outs (list (BExpr val))) (amap (map str i64))
                                (omap (? (map (BExpr val) i64))) (cx (Bctx val)) (k i64)
                                (keys (list SortKey)) (hidden (list (BExpr val))) (nhid i64) (rem i64))
@@ -1358,8 +1346,8 @@
                 (bind-order-loop (cdr ts) nout outs amap omap cx (fx+ k 1) (cons (SortKey (fx- n 1) desc nf) keys) hidden nhid rem)))
              ((fx>= apos 0) (bind-order-loop (cdr ts) nout outs amap omap cx (fx+ k 1) (cons (SortKey apos desc nf) keys) hidden nhid rem))
              (t (bind (b r1) (bind-expr e cx rem)
-                  (let* ((om (if (null omap) (bexpr-pos-map outs 0 (map)) omap))
-                         (p (get-or om b -1)))
+                  (let* ((om (if (and (null omap) (fx> nout 16)) (bexpr-pos-map outs 0 (map)) omap))
+                         (p (if (null om) (bexpr-pos outs b 0) (get-or om b -1))))
                     (if (fx>= p 0)
                       (bind-order-loop (cdr ts) nout outs amap om cx (fx+ k 1) (cons (SortKey p desc nf) keys) hidden nhid r1)
                       (bind-order-loop (cdr ts) nout outs amap om cx (fx+ k 1)
@@ -1425,16 +1413,14 @@
                              (let ((hv0 (split-and-list hv-raw nil)))
                                (bind (keys hidden0 r6) (bind-order-single order rcs outs0 (cx-local-scope hcx) r5)
                                  (let* ((all-reps (exprs-oaggs (append outs0 (append hv0 hidden0)) nil))
-                                        (local-refs (collect-depth0 all-reps nil))
+                                        (uniq (collect-depth0 all-reps (map) nil)) (local-refs (car uniq))
                                         (_an (check-count (length local-refs) (max-agg-terms) "more than 2000 aggregate terms"))
                                         (walk (if (null local-refs) nil
                                                 (reverse (walk-aggs-list having (walk-aggs-list (order-exprs order nil) (walk-aggs-list exprs nil))))))
-                                        (ordered (order-agg-refs local-refs walk nil))
-                                        (parts (refs-parts ordered nil nil)) (aggs (car parts)) (specs (cdr parts))
-                                        (agg-idx (expr-index-map aggs 0 (map)))
-                                        (outs (if (pairp aggs) (patch-exprs outs0 0 width agg-idx nil) outs0))
-                                        (hv (if (pairp aggs) (patch-exprs hv0 0 width agg-idx nil) hv0))
-                                        (hidden (if (pairp aggs) (patch-exprs hidden0 0 width agg-idx nil) hidden0))
+                                        (slots (order-agg-refs local-refs (cdr uniq) walk 0 (map) nil)) (specs (car slots)) (agg-idx (cdr slots))
+                                        (outs (if (pairp specs) (patch-exprs outs0 0 width agg-idx nil) outs0))
+                                        (hv (if (pairp specs) (patch-exprs hv0 0 width agg-idx nil) hv0))
+                                        (hidden (if (pairp specs) (patch-exprs hidden0 0 width agg-idx nil) hidden0))
                                         (one-row (or (and agg (null groupby)) (null from)))
                                         (keys2 (if one-row nil keys))
                                         (hidden2 (if one-row nil hidden)))
@@ -1453,60 +1439,33 @@
       ((match (car rs) ((AggRef d _e _s) (fx= d 0))) t)
       (t (has-depth0 (cdr rs)))))
 
-  ;; Unique depth-0 AggRefs in rs, preserving first occurrence order in O(|rs|) via a membership map.
-  (def- (collect-depth0 val) ((rs (list (AggRef val))) (acc (list (AggRef val)))) -> (list (AggRef val))
-    (collect-depth0-loop rs (map) acc))
-
-  ;; collect-depth0 loop over a membership map of seen expressions.
-  (def- (collect-depth0-loop val) ((rs (list (AggRef val))) (seen (map Expr bool)) (acc (list (AggRef val)))) -> (list (AggRef val))
+  ;; Unique depth-0 AggRefs in rs in first occurrence order, with a map from each one's expression to it.
+  (def- (collect-depth0 val) ((rs (list (AggRef val))) (seen (map Expr (AggRef val))) (acc (list (AggRef val))))
+                             -> (pair (list (AggRef val)) (map Expr (AggRef val)))
     (if (null rs)
-      (reverse acc)
+      (cons (reverse acc) seen)
       (match (car rs)
         ((AggRef d e _s)
-         (if (and (fx= d 0) (not (has seen e)))
-           (collect-depth0-loop (cdr rs) (put seen e t) (cons (car rs) acc))
-           (collect-depth0-loop (cdr rs) seen acc))))))
+         (if (and (fx= d 0) (not (map-has seen e)))
+           (collect-depth0 (cdr rs) (map-put seen e (car rs)) (cons (car rs) acc))
+           (collect-depth0 (cdr rs) seen acc))))))
 
-  ;; Builds a map from aggregate AST expression to its AggRef (first entry wins).
-  (def- (agg-ref-map val) ((rs (list (AggRef val))) (m (map Expr (AggRef val)))) -> (map Expr (AggRef val))
-    (if (null rs)
-      m
-      (match (car rs)
-        ((AggRef _d e _s) (agg-ref-map (cdr rs) (if (has m e) m (put m e (car rs))))))))
+  ;; Expressions of an AggRef list.
+  (def- (ref-exprs val) ((rs (list (AggRef val))) (acc (list Expr))) -> (list Expr)
+    (if (null rs) (reverse acc) (match (car rs) ((AggRef _d e _s) (ref-exprs (cdr rs) (cons e acc))))))
 
-  ;; Orders depth-0 AggRefs by SQLite's aggregate walk order in O(|refs| + |walk|), appending any remaining entries last.
-  (def- (order-agg-refs val) ((refs (list (AggRef val))) (walk (list Expr)) (acc (list (AggRef val)))) -> (list (AggRef val))
-    (order-agg-refs-loop refs (agg-ref-map refs (map)) walk (map) acc))
-
-  ;; order-agg-refs loop backed by lookup and taken maps.
-  (def- (order-agg-refs-loop val) ((refs (list (AggRef val))) (rm (map Expr (AggRef val))) (walk (list Expr)) (taken (map Expr bool))
-                             (acc (list (AggRef val)))) -> (list (AggRef val))
+  ;; Aggregate slots in SQLite's aggregate walk order, in O(|refs| + |walk|): the bound specs, and each expression's slot
+  ;; number. Refs the walk does not reach follow in their own order.
+  (def- (order-agg-refs val) ((refs (list (AggRef val))) (rm (map Expr (AggRef val))) (walk (list Expr)) (i i64)
+                              (idx (map Expr i64)) (acc (list (AggSpec val)))) -> (pair (list (AggSpec val)) (map Expr i64))
     (cond
-      ((null walk) (append-missing-refs-loop refs taken acc))
-      ((and (has rm (car walk)) (not (has taken (car walk))))
-       (order-agg-refs-loop refs rm (cdr walk) (put taken (car walk) t) (cons (get rm (car walk)) acc)))
-      (t (order-agg-refs-loop refs rm (cdr walk) taken acc))))
-
-  ;; Appends any AggRefs from xs not already in taken onto reversed acc, then reverses into final order.
-  (def- (append-missing-refs-loop val) ((xs (list (AggRef val))) (taken (map Expr bool)) (acc (list (AggRef val)))) -> (list (AggRef val))
-    (if (null xs)
-      (reverse acc)
-      (match (car xs)
-        ((AggRef _d e _s)
-         (if (has taken e)
-           (append-missing-refs-loop (cdr xs) taken acc)
-           (append-missing-refs-loop (cdr xs) (put taken e t) (cons (car xs) acc)))))))
-
-  ;; Map from each AST expression in xs to its 0-based position for O(1) aggregate slot lookup during patching.
-  (def- expr-index-map ((xs (list Expr)) (i i64) (m (map Expr i64))) -> (map Expr i64)
-    (if (null xs) m (expr-index-map (cdr xs) (fx+ i 1) (put m (car xs) i))))
-
-  ;; AST expressions and bound specs of an ordered AggRef list, collected together.
-  (def- (refs-parts val) ((rs (list (AggRef val))) (es (list Expr)) (ss (list (AggSpec val))))
-    -> (pair (list Expr) (list (AggSpec val)))
-    (if (null rs)
-      (cons (reverse es) (reverse ss))
-      (match (car rs) ((AggRef _d e sp) (refs-parts (cdr rs) (cons e es) (cons sp ss))))))
+      ((fx= i (map-len rm)) (cons (reverse acc) idx))
+      ((null walk) (order-agg-refs nil rm (ref-exprs refs nil) i idx acc))
+      (t
+       (let* ((e (car walk)) (r (map-get rm e)))
+         (if (or (null r) (map-has idx e))
+           (order-agg-refs refs rm (cdr walk) i idx acc)
+           (order-agg-refs refs rm (cdr walk) (fx+ i 1) (map-put idx e i) (cons (match r ((AggRef _d _e sp) sp)) acc)))))))
 
   ;; Patches BOuterAgg references targeting outward depth target into BCol slots (width + slot index).
   (def- (patch-expr val) ((e (BExpr val)) (target i64) (width i64) (agg-idx (map Expr i64))) -> (BExpr val)
