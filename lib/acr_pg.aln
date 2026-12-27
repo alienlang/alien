@@ -166,20 +166,26 @@
            ((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new 128) msg (fx- n r) n) 128)))
       (strbuf-to-str (strbuf-push-u64! (push-zeros sb (fxand (fx- 55 r) 63)) (fxshl n 3)))))
 
-  ;; Append the low 4 bytes of w as lowercase hex, least significant byte first (n nibble pairs remain).
-  (def- push-hex-u32 ((sb !strbuf) (w i64) (n i64)) -> !strbuf
-    (if (fx= n 0) sb
-      (let ((h "0123456789abcdef"))
-        (push-hex-u32
-          (strbuf-push-u16! sb (fxor (byte h (fxand (fxshr w 4) 15)) (fxshl (byte h (fxand w 15)) 8)))
-          (fxshr w 8) (fx- n 1)))))
+  ;; The two bytes of the 16-bit word x as four lowercase hex digits, one per byte lane, high nibble first: '0' + v, and 39
+  ;; more in the lanes above 9. These digits are the login proof. Written so that branches and memory addresses do not
+  ;; depend on the secret text. The static check in secret_text_ct_test.aln reads compiler dumps at -O1 and -O2 for
+  ;; x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the shipped code, and
+  ;; -Os is not covered. This is no guarantee about timing.
+  (def- hex-digits4 ((x i64)) -> i64
+    (let* ((y (fxand (fxor x (fxshl x 8)) 16711935))
+           (v (fxor (fxand (fxshr y 4) 983055) (fxshl (fxand y 983055) 8))))
+      (fx+ (fx+ v 808464432) (fx* 39 (fxand (fxshr (fx+ v 101058054) 4) 16843009)))))
+
+  ;; Append the 32-bit word w as lowercase hex, least significant byte first.
+  (def- push-hex-u32 ((sb !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u32! sb (hex-digits4 (fxand w 65535))) (hex-digits4 (fxshr w 16))))
 
   ;; Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg (one 64-byte block at a time).
   (def pg-md5-hex ((msg str)) -> str
     (bind ((a0 i64) (b0 i64) (c0 i64) (d0 i64)) (md5-blocks msg 0 1732584193 4023233417 2562383102 271733878)
       (bind ((a i64) (b i64) (c i64) (d i64)) (md5-blocks (md5-tail msg (len msg)) 0 a0 b0 c0 d0)
         (strbuf-to-str
-          (push-hex-u32 (push-hex-u32 (push-hex-u32 (push-hex-u32 (strbuf-new 32) a 4) b 4) c 4) d 4)))))
+          (push-hex-u32 (push-hex-u32 (push-hex-u32 (push-hex-u32 (strbuf-new 32) a) b) c) d)))))
 
   ;; Compute the PostgreSQL MD5 authentication password string: "md5" + md5(md5(pw + user) + salt).
   (def pg-md5-password ((user str) (password str) (salt str)) -> str
