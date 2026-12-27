@@ -1456,6 +1456,70 @@
         ("am_web_host.mjs")))
     0))
 
+;; Bodies of 0..n filler bytes put every terminator at every offset of the 7-byte windows the scanners use. pre holds
+;; bytes that look special but do not end the body.
+(def- check-body-ends ((n i64) (pre str)) -> bool
+  (if (< n 0) t
+    (let* ((b (cat pre (rep-sb "x" n (strbuf-new 64)))) (e (len b)) (ls (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+           (dash (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 148))) (at (cat " at " (str n))))
+      (need (= (wbl/scan-quoted-end (cat b "\"y\"") 0 34) (+ e 1)) (cat "double quote" at))
+      (need (= (wbl/scan-quoted-end (cat b "\\'\"'z") 0 39) (+ e 4)) (cat "escaped single quote" at))
+      (need (= (wbl/scan-quoted-end (cat b "\\") 0 34) (+ e 1)) (cat "unterminated escape" at))
+      (need (= (wbl/skip-line-cmt (cat b "\nx") 0) e) (cat "LF" at))
+      (need (= (wbl/skip-line-cmt (cat b "\rx") 0) e) (cat "CR" at))
+      (need (= (wbl/skip-line-cmt (cat b dash ls "x") 0) (+ e 3)) (cat "U+2028 after U+2014" at))
+      (need (= (wbl/skip-line-cmt (cat b dash) 0) (+ e 3)) (cat "no line end" at))
+      (need (equal (wbl/skip-blk-cmt-info (cat b "**/z") 0 nil) (cons (+ e 3) nil)) (cat "comment end" at))
+      (need (equal (wbl/skip-blk-cmt-info (cat b "\n" b "*/z") 0 nil) (cons (+ (* 2 e) 3) t)) (cat "comment with LF" at))
+      (need (equal (wbl/skip-blk-cmt-info (cat b ls b "*/z") 0 nil) (cons (+ (* 2 e) 5) t)) (cat "comment with U+2028" at))
+      (need (equal (wbl/skip-blk-cmt-info (cat b "*") 0 nil) (cons (+ e 1) nil)) (cat "open comment" at))
+      (need (= (wbl/scan-template-end (cat b "`z") 0 0) (+ e 1)) (cat "backtick" at))
+      (need (= (wbl/scan-template-end (cat b "\\`$x${`" b "`}`z") 0 0) (+ (* 2 e) 10)) (cat "nested template" at))
+      (need (= (wbl/scan-ident-end (cat "a" (rep-sb "x" n (strbuf-new 64)) "-b") 0 99) (+ n 1)) (cat "name end" at))
+      (check-body-ends (- n 1) pre))))
+
+;; Every keyword (but `of`, which needs its `for` header) decides regex, brace or newline handling the same in mid-source and in the last bytes of the source,
+;; and one byte more or less makes it a plain name.
+(def- check-keyword-edges ((kws (list str))) -> bool
+  (if (null kws) t
+    (let* ((k (car kws)) (sp (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 131))))
+      (need (equal (wb/minify-glue-js (cat k " /a  b/")) (cat k " /a  b/\n")) (cat "regex after " k))
+      (need (equal (wb/minify-glue-js (cat k sp "/a  b/")) (cat k sp "/a  b/\n")) (cat "regex after U+2003 and " k))
+      (need (equal (wb/minify-glue-js (cat "a." k " /b  / c")) (cat "a." k "/b/ c\n")) (cat "division after member " k))
+      (need (equal (wb/minify-glue-js (cat k "s /b  / c")) (cat k "s/b/ c\n")) (cat "division after longer " k))
+      (need (equal (wb/minify-glue-js (cat (sub k 0 (- (len k) 1)) "_ /b  / c")) (cat (sub k 0 (- (len k) 1)) "_/b/ c\n")) (cat "division after changed " k))
+      (need (wbl/can-start-regex? 97 k nil) (cat "can-start-regex? " k))
+      (check-keyword-edges (cdr kws)))))
+
+;; Word-window, keyword-table and kept-run regressions of the JS lexer.
+(def- test-lex-window-pins () -> bool
+  (check-body-ends 24 "")
+  (check-body-ends 24 "  \t")
+  (check-body-ends 40 "$ *")
+  (check-keyword-edges (list "return" "case" "throw" "typeof" "void" "delete" "in" "instanceof" "new" "else" "do" "yield"
+                             "await" "extends" "default"))
+  (let ((e9 (cat (bytes-byte 195) (bytes-byte 169))) (sp (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 131))))
+    ;; A blank line survives after `=>`, where no newline can end the statement, but not after a value.
+    (need (equal (wb/minify-glue-js "a=>\n\n  b\n\n  c") "a=>\n\nb\nc\n") "blank lines after => and after a value")
+    (need (equal (wb/minify-glue-js "a\r\n\r\n\tb") "a\nb\n") "CRLF blank line")
+    ;; Bytes from 128 up have no traits of the ASCII byte 128 below them.
+    (need (equal (wb/minify-glue-js (cat "z " e9 " = " e9 " + " e9)) (cat "z " e9 "=" e9 "+" e9 "\n")) "spaces next to non-ASCII names")
+    (need (equal (wbl/line-brace-step (cat sp "/{") 0) (cons 1 nil)) "division after a non-ASCII space")
+    (need (equal (wb/minify-glue-js (cat "z " (bytes-byte 219) (bytes-byte 128))) (cat "z " (bytes-byte 219) (bytes-byte 128) "\n"))
+          "a name that starts with byte 128 + '['")
+    (need (equal (wbl/collect-decl-idents (cat "a=x" sp "/2,b;")) (list "a" "b")) "division after byte 128 + 3")
+    ;; The 8-byte keywords share a 7-byte table key with their near misses.
+    (need (and (= (wbl/nl-next-prev 97 "debugger") 10) (= (wbl/nl-next-prev 97 "debuggex") 2) (= (wbl/nl-next-prev 97 "continue") 10)
+               (= (wbl/nl-next-prev 97 "continux") 2) (= (wbl/nl-next-prev 97 "continu") 2)) "debugger and continue near misses")
+    (need (and (equal (wbl/next-expr-fn "function" 0 nil 61 "" nil nil) (list 0)) (null (wbl/next-expr-fn "functiox" 0 nil 61 "" nil nil)))
+          "function near miss")
+    (need (equal (wb/rewrite-core-imports "import a from './am_web_host.mjs';b('./am_web_host.mjs')")
+                 "import a from \"./alien_touch_web.mjs\";b('./am_web_host.mjs')\n") "only the import specifier is rewritten")
+    (need (equal (wb/rewrite-core-imports "import a from './am_web_host.mjs\"") "import a from './am_web_host.mjs\"\n") "mismatched quotes stay")
+    (need (equal (wb/minify-glue-js "x = async.foo function(){} / 2 /  3") "x=async.foo function(){}/ 2 / 3\n") "a member of a name `async` ends its pending function")
+    (need (equal (wb/minify-css "a URL( x  y )  b/**/c") "a URL( x  y ) b c\n") "uppercase url and comment between names")
+    (need (equal (wb/minify-css "u ur( a )") "u ur( a )\n") "near-miss of url")))
+
 ;; Run the full web_bundle bundler, minifier, hoister, lexer, and fail-closed regression suite.
 (def xa-cli-main () -> i64 (!io)
   (test-core-bundle-and-slim-gates)
@@ -1480,5 +1544,6 @@
   (test-minifier-asi-and-edge-regressions)
   (test-r536-template-stack)
   (test-template-and-hazard-regressions)
+  (test-lex-window-pins)
   (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
   0)
