@@ -5,7 +5,7 @@
 ;;; strlen, block/pipe-slot arithmetic, bounded stream-wait grace/timeout state machine, async
 ;;; commit header validation, batch signed-int token parsing with [lo, hi] bounds, and CUDA
 ;;; Graph begin/end/run/pin-budget/ws-fallback gates out of ext/ml/rt_cublaslt_fp8.h,
-;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (19 hidden w11_fk_* exports).
+;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (18 hidden w11_fk_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
 ;; @fs-prelude: bytes read64 write32 read32
@@ -53,27 +53,6 @@
         (return 0))
       (if (and (= (len env) 1) (= (at env 0) 48)) (return 0))
       (return 1))
-
-    ;; Selects fastest valid positive f32 median (< 1e30f = 0x7149F2CA) across small-GEMM autotune candidates.
-    ;; Writes out[0]=best_i, out[1]=best_u32, out[2]=first_u32. Returns 1 on ok, 0 on bad buffers.
-    (def w11_fk_fp8_tune_select ((idx_arr (slice u8)) (med_bits (slice u8))
-                                 (n_top i64) (first_i i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) 24) (< n_top 0) (> n_top 4)
-              (< (len idx_arr) (* n_top 4)) (< (len med_bits) (* n_top 4)))
-        (return 0))
-      (let ((best_i i64 first_i) (best_u i64 1900671690) (first_u i64 1900671690) (k i64 0))
-        (while (< k n_top)
-          (let ((ci i64 (call-leaf ml_ld_i32 idx_arr (* k 4)))
-                (mu i64 (call-leaf ml_ld_u32 med_bits (* k 4))))
-            (if (and (>= ci 0) (> mu 0) (< mu 2139095040))
-              (progn
-                (if (= ci first_i) (set! first_u mu))
-                (if (< mu best_u) (progn (set! best_u mu) (set! best_i ci))))))
-          (set! k (+ k 1)))
-        (call-leaf ml_st_u64 out 0 best_i)
-        (call-leaf ml_st_u64 out 8 best_u)
-        (call-leaf ml_st_u64 out 16 first_u)
-        (return 1)))
 
     ;; Maps RtFp8PlanOut.err_id -> packed (code_id | (clamped_eid << 8)).
     ;; code_id: 0=BAD_SHAPE, 1=BAD_DTYPE, 2=OVERFLOW, 3=BAD_ARGS.
