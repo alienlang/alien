@@ -15,7 +15,7 @@ AlienOS networking is a capability-enforced, zero-ambient-authority stack spanni
   - Hardened DoH and DoT resolution binds pending DoH requests to `(resolver_id, conn_gen, stream_id, policy_epoch, net_ep)` and DoT queries to unique per-connection transaction IDs and interface epochs, re-verifying completed cache evidence fail-closed at route admission.
 - **HW-HAL Link Backend & Browser `T3-Wasm` Bridge:**
   - [`lib/os/net_mods/net_hal_link.aln`](../lib/os/net_mods/net_hal_link.aln) connects networking to the HW-HAL link layer with atomic admission rundown, per-buffer release and scrub ledgers, and rank-ordered locking (Ranks 1-10, lock-free IRQ fault intake).
-  - [`lib/browser/net_tab.aln`](../lib/browser/net_tab.aln) and [`lib/browser/net_svc.aln`](../lib/browser/net_svc.aln) enforce per-tab origin confinement, strict CORS safelists, and host-authenticated capability slots for `wasm32` browser tabs.
+  - [`lib/browser/net_mods/net_tab.aln`](../lib/browser/net_mods/net_tab.aln) and [`lib/browser/net_mods/net_svc.aln`](../lib/browser/net_mods/net_svc.aln) enforce per-tab origin confinement, strict CORS safelists, and host-authenticated capability slots for `wasm32` browser tabs.
 - **SMP + VirtIO-Net `/dev/kvm` Guests:**
   - Multi-vCPU x86-64 guests ([`examples/alien_os/smp_net_x64/`](../examples/alien_os/smp_net_x64/README.md)) run a virtio-mmio v2 driver with Ethernet, ARP, IPv4, UDP echo, HTTP/1.0, and framed RPC.
   - The [KVM web benchmark](../bench/alien_os/uk_web/README.md) runs GC-managed AlienWeb on AlienOS (`aw-*`) over `vhost-net`. The standalone [Typed Alien-S](alien-s.md) HTTP server (`uk-*`) remains a separate reference.

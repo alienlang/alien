@@ -402,7 +402,7 @@
 ;; Gate 18: V17 hygiene, Wave R0 <=1450 LOC cap, import isolation and both native modes.
 (def- gate18-hygiene-cmd () -> str
   (cat "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|omnibox_search|reader|aml_parse|session|legacy_html|css_parse|paint\\b|web_native_v17|web_media_core|webauthn_v18|os_browser_v18|net_ws_sse)' examples/alien_browser/browser_wasm_web.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
-       "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_engine_core.aln lib/browser/web_media_cold.aln lib/browser/web_media_core.aln lib/browser/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
+       "(grep -qE '^[[:space:]]*\\(import[[:space:]]+browser\\.(js_|os_browser|storage_wal|web_native_v17|webauthn_v18|os_browser_v18|net_ws_sse)' lib/browser/web_legacy_mods/web_engine_core.aln lib/browser/web_legacy_mods/web_media_cold.aln lib/browser/web_legacy_mods/web_media_core.aln lib/browser/web_legacy_mods/web_media_scan.aln lib/browser/web_live_v17.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
        "(for d in lib/browser lib/browser/*_mods; do [ ! -e \"$d\" ] || ls \"$d\" > /dev/null || exit 1; done) && "
        "for f in lib/browser/*.aln lib/browser/*_mods/*.aln; do [ -f \"$f\" ] || continue; n=$(wc -l < \"$f\"); if [ \"$n\" -gt 1450 ]; then echo \"FAIL: $f has $n LOC (> 1450)\" >&2; exit 1; fi; done && "
        "(grep -qE '^[[:space:]]*\\(import[[:space:]]+.*(raster|ttf|paint|layout|jpeg|png|pdf)' examples/alien_browser/browser_wasm_js.aln; rc=$?; [ \"$rc\" -eq 1 ]) && "
@@ -631,10 +631,10 @@
        "const bn=Number(we.browser_web_bidi_strip(tp,BigInt(tb.length),jp,8192n));"
        "a.strictEqual(TD.decode(new Uint8Array(we.memory.buffer,jp,bn)),\"paymoc.live.com\");"
        "})();' && "
-       "for f in lib/browser/web_media_cold.aln lib/browser/web_imgdec_core.aln lib/browser/web_wasm_bridge.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_mods/js_es6_desugar.aln lib/browser/js_mods/js_dom_v18.aln lib/browser/js_mods/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
+       "for f in lib/browser/web_legacy_mods/web_media_cold.aln lib/browser/web_legacy_mods/web_imgdec_core.aln lib/browser/web_legacy_mods/web_wasm_bridge.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_mods/js_es6_desugar.aln lib/browser/js_mods/js_dom_v18.aln lib/browser/js_mods/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
        "./build/alien --check-only --caps none --strict-types --lib-dir lib --file \"$f\" >/dev/null || exit 1; done && "
        "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
-       "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null"))
+       "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_mods/net_ws_sse.aln >/dev/null"))
 
 ;; Build the lazy-JS, raster and selector part of Gate 4 at -O2 and at -O1 with contracts.
 (def- js-sel-checks-cmd ((tmp str)) -> str
