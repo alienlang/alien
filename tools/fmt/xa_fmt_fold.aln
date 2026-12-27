@@ -198,7 +198,7 @@
 (def- xaf-tim-shadowed-p (sym bound)
   (if (or (null sym) (null bound))
     nil
-    (let ((m (get bound "__xaf_tim_defs__")))
+    (let ((m (get bound '__xaf_tim_defs__)))
       (and (not (null m)) (not (null (get m sym)))))))
 
 ;; Verify a core operator or target macro name is not shadowed by locals, top-level defs, or macros.
@@ -681,7 +681,7 @@
 
 ;; Test whether a list head is an active Tier 1 macro in the current lexical scope.
 (def xaf-is-t1-active-head-p (hn bound)
-  (let ((fctx (get bound "__xaf_fold_ctx__")))
+  (let ((fctx (get bound '__xaf_fold_ctx__)))
     (if (or (null fctx) (null hn))
       nil
       (xaf-t1-uses-name-p (at fctx 0) hn))))
@@ -1193,7 +1193,7 @@
 
 ;; Tier 1 fold: rewrite `(if c body nil)` to `when` and `(if c nil body)` to `unless` with shrinkage/comment checks.
 (def xaf-try-fold-if-t1 (nd bound)
-  (let ((fctx (get bound "__xaf_fold_ctx__")))
+  (let ((fctx (get bound '__xaf_fold_ctx__)))
     (if (or (null fctx) (not (eq (at nd 0) 'list)) (not (fx= (xaf-list-len (at nd 1)) 4)))
       (values nil nd)
       (let* ((items (at nd 1))
@@ -1249,7 +1249,7 @@
 
 ;; Tier 1 fold: rewrite `(let ((v expr)) (if v then else))` to `when-let` or `if-let` when hygiene and comments hold.
 (def xaf-try-fold-let-t1 (nd bound flags)
-  (let ((fctx (get bound "__xaf_fold_ctx__")))
+  (let ((fctx (get bound '__xaf_fold_ctx__)))
     (if (or (null fctx) (not (eq (at nd 0) 'list)) (not (fx= (xaf-list-len (at nd 1)) 3)))
       (values nil nd)
       (let* ((items (at nd 1))
@@ -1888,7 +1888,7 @@
 
 ;; Entry point attempting Tier 2 macro folding on a list node when a fold context is active.
 (def xaf-try-fold-t2 (nd bound discovery-p)
-  (let ((fctx (get bound "__xaf_fold_ctx__")))
+  (let ((fctx (get bound '__xaf_fold_ctx__)))
     (if (or (null fctx) (not (eq (at nd 0) 'list)) (null (at fctx 1)))
       (values nil nd)
       (xaf-try-fold-t2-loop (at fctx 1) nd bound fctx discovery-p nil 0))))
@@ -2027,8 +2027,8 @@
     (let ((items (at nd 1)))
       (if (null items)
         (values nil nd)
-        (let* ((tmap (get bound "__xaf_types__"))
-               (src (get bound "__xaf_src__"))
+        (let* ((tmap (get bound '__xaf_types__))
+               (src (get bound '__xaf_src__))
                (hd-it (car items))
                (hn (xaf-sym-low (xaf-item-node hd-it))))
           (cond
@@ -2067,8 +2067,8 @@
            (hdr-nd (xaf-item-node (cadr items)))
            (rhs-it (nth 2 items))
            (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
-                 (put bound "__xaf_fn_tparams__"
-                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound "__xaf_fn_tparams__" (map))))
+                 (put bound '__xaf_fn_tparams__
+                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound '__xaf_fn_tparams__ (map))))
                  bound)))
       (bind (chg rhs2) (xaf-xform-type-node (xaf-item-node rhs-it) b1 flags)
         (xaf-ret-list-if chg
@@ -2136,7 +2136,7 @@
 ;; Test whether a declaration head (`struct`/`defstruct`/`data`) is shadowed by a local binder or top-level def.
 (def- xaf-decl-shadowed-p ((hn str) (bound map)) -> bool
   (or (not (null (get bound hn)))
-      (let ((ls (get bound "__xaf_ldef_set__")))
+      (let ((ls (get bound '__xaf_ldef_set__)))
         (and (not (null ls)) (has ls hn)))))
 
 ;; Transform the return type inside an optional `(-> RetType [!caps])` header list.
@@ -2157,8 +2157,8 @@
     (let* ((hdr-nd (xaf-item-node (cadr items)))
            (fields (cddr items))
            (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
-                 (put bound "__xaf_fn_tparams__"
-                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound "__xaf_fn_tparams__" (map))))
+                 (put bound '__xaf_fn_tparams__
+                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound '__xaf_fn_tparams__ (map))))
                  bound)))
       (if (and (null (cdr fields))
                (let ((f0 (xaf-item-node (car fields))))
@@ -2193,8 +2193,8 @@
     (values nil nd)
     (let* ((hdr-nd (xaf-item-node (cadr items)))
            (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
-                 (put bound "__xaf_fn_tparams__"
-                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound "__xaf_fn_tparams__" (map))))
+                 (put bound '__xaf_fn_tparams__
+                   (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound '__xaf_fn_tparams__ (map))))
                  bound)))
       (bind (chg vs2) (xaf-xform-data-variants (cddr items) b1 flags nil nil)
         (xaf-ret-list-if chg (cons (car items) (cons (cadr items) vs2)) (at nd 2) nd)))))
@@ -2226,8 +2226,8 @@
            (name (xaf-list-head-low nd)))
       (cond
         ((equal name "import")
-         (let* ((fctx2 (xaf-apply-import-to-fctx nd (get bound "__xaf_fold_ctx__") mmods mexports aconf))
-                (b2 (put bound "__xaf_fold_ctx__" fctx2)))
+         (let* ((fctx2 (xaf-apply-import-to-fctx nd (get bound '__xaf_fold_ctx__) mmods mexports aconf))
+                (b2 (put bound '__xaf_fold_ctx__ fctx2)))
            (xaf-xform-scope-items (cdr items) b2 flags mmods mexports aconf (cons it acc) any-chg)))
         ((xaf-node-depth-gt-p nd 2048)
          (xaf-xform-scope-items (cdr items) bound flags mmods mexports aconf (cons it acc) any-chg))
@@ -2515,12 +2515,12 @@
            (b0 (cond
                  ((and (equal hn "trait") (eq (at h0 0) 'list)
                        (pairp (at h0 1)) (pairp (cdr (at h0 1))))
-                  (put bound "__xaf_fn_tparams__"
-                    (xaf-bind-tparams-map (cdr (at h0 1)) (get-or bound "__xaf_fn_tparams__" (map)))))
+                  (put bound '__xaf_fn_tparams__
+                    (xaf-bind-tparams-map (cdr (at h0 1)) (get-or bound '__xaf_fn_tparams__ (map)))))
                  ((and (equal hn "impl") (pairp (cdr hdr))
                        (eq (at h0 0) 'list) (pairp (at h0 1)))
-                  (put bound "__xaf_fn_tparams__"
-                    (xaf-bind-tparams-map (at h0 1) (get-or bound "__xaf_fn_tparams__" (map)))))
+                  (put bound '__xaf_fn_tparams__
+                    (xaf-bind-tparams-map (at h0 1) (get-or bound '__xaf_fn_tparams__ (map)))))
                  (t bound))))
       (bind (chg ms) (xaf-xform-trait-members members (equal hn "trait") b0
                        (if (xaf-t15-no-fold-trait-impl-p hn hdr members) (xaf-t15-flags-no-fold flags) flags)
@@ -2580,9 +2580,9 @@
          (p-it (nth 2 items))
          (p-nd (xaf-item-node p-it))
          (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
-               (put bound "__xaf_fn_tparams__"
+               (put bound '__xaf_fn_tparams__
                  (xaf-bind-tparams-map (cdr (at hdr-nd 1))
-                   (get-or bound "__xaf_fn_tparams__" (map))))
+                   (get-or bound '__xaf_fn_tparams__ (map))))
                bound))
          (b2 (xaf-bind-param-spec p-nd b1)))
     (bind (wchg hdr-nd2) (xaf-t15-xform-where-hdr hdr-nd bound)
@@ -2595,7 +2595,7 @@
                   (cons (car items)
                         (cons (if wchg (xaf-item-with-node (cadr items) hdr-nd2) (cadr items))
                               (cons (if pchg (xaf-item-with-node p-it p-nd2) p-it)
-                                    (xaf-append (xaf-tag-t12-ret-hdr hdr2 (get b1 "__xaf_types__"))
+                                    (xaf-append (xaf-tag-t12-ret-hdr hdr2 (get b1 '__xaf_types__))
                                                 (xaf-append ctrs body2)))))
                   (at nd 2) nd)))))))))
 
@@ -2603,18 +2603,18 @@
 (def- xaf-xform-module-form (nd items bound flags)
   (let* ((modn (xaf-sym-low (xaf-item-node (cadr items))))
          (mmacs (xaf-collect-mod-macs (cddr items) nil))
-         (mtypes (get bound "__xaf_mtypes__"))
+         (mtypes (get bound '__xaf_mtypes__))
          (mb00 (xaf-add-mac-names nil mmacs bound))
          (mb0 (if (and (not (null modn)) (not (null mtypes)) (has mtypes modn))
-                (put mb00 "__xaf_types__" (get mtypes modn))
+                (put mb00 '__xaf_types__ (get mtypes modn))
                 mb00)))
     (if (at flags 4)
-      (let* ((mmods (get bound "__xaf_mmods__"))
-             (mexports (get bound "__xaf_mexports__"))
-             (ftd (get bound "__xaf_file_topdefs__"))
+      (let* ((mmods (get bound '__xaf_mmods__))
+             (mexports (get bound '__xaf_mexports__))
+             (ftd (get bound '__xaf_file_topdefs__))
              (mfctx (xaf-build-fold-ctx-init (cddr items) t ftd))
              (maconf (xaf-collect-alias-conflicts (cddr items) mmods (map)))
-             (mb (put mb0 "__xaf_fold_ctx__" mfctx)))
+             (mb (put mb0 '__xaf_fold_ctx__ mfctx)))
         (bind (chg b2) (xaf-xform-scope-items (cddr items) mb flags mmods mexports maconf nil nil)
           (xaf-ret-list-if chg
             (cons (car items) (cons (cadr items) b2))
@@ -2712,7 +2712,7 @@
                                      (xaf-finish-list-node any
                                        (cons (car items)
                                              (cons (if pchg (xaf-item-with-node p-it p-nd2) p-it)
-                                                   (xaf-append (if any (xaf-tag-t12-ret-hdr lhdr2 (get bound "__xaf_types__")) lhdr2)
+                                                   (xaf-append (if any (xaf-tag-t12-ret-hdr lhdr2 (get bound '__xaf_types__)) lhdr2)
                                                                bd2)))
                                        (at nd 2) nd bound flags))))))))
                         (t (xaf-xform-call-default nd items bound flags))))
@@ -2834,7 +2834,7 @@
 ;; Transform `(and ...)` / `(or ...)` forms in O(N): flatten top-down before transforming operands whenever no
 ;; `op`-headed Tier 2 macro is in scope, and lazily defer flattening past `max-args` when one is.
 (def- xaf-xform-andor-form (nd items hn bound flags)
-  (let* ((fctx (if (at flags 4) (get bound "__xaf_fold_ctx__") nil))
+  (let* ((fctx (if (at flags 4) (get bound '__xaf_fold_ctx__) nil))
          (max-args (if (and (not (null fctx)) (pairp (at fctx 1)))
                      (xaf-t2-max-args (at fctx 1) hn 0)
                      0)))

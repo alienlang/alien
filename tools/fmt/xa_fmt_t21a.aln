@@ -72,8 +72,8 @@
              (base-it (nth 2 items))
              (hdr-nd (xaf-item-node hdr-it))
              (b1 (if (and (eq (at hdr-nd 0) 'list) (pairp (at hdr-nd 1)) (pairp (cdr (at hdr-nd 1))))
-                   (put bound "__xaf_fn_tparams__"
-                     (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound "__xaf_fn_tparams__" (map))))
+                   (put bound '__xaf_fn_tparams__
+                     (xaf-bind-tparams-map (cdr (at hdr-nd 1)) (get-or bound '__xaf_fn_tparams__ (map))))
                    bound)))
         (bind (bchg bnd2) (xaf-xform-type-node (xaf-item-node base-it) b1 flags)
           (let* ((base-it2 (if bchg (xaf-item-with-node base-it bnd2) base-it))
@@ -81,7 +81,7 @@
                            (list hd-it hdr-it base-it2 (nth 3 items))
                            (list hd-it hdr-it base-it2)))
                  (cand (xaf-t21a-mk-node items2 (at nd 2)))
-                 (src (get-or bound "__xaf_src__" ""))
+                 (src (get-or bound '__xaf_src__ ""))
                  (st (xaf-node-start nd))
                  (en (xaf-node-end nd)))
             (cond

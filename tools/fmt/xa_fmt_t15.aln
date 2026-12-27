@@ -148,7 +148,7 @@
       (if (and (pairp pre)
                (not (null w-it))
                (pairp ctrs)
-               (or (xaf-node-over-col-p hdr-nd (get bound "__xaf_src__") 80)
+               (or (xaf-node-over-col-p hdr-nd (get bound '__xaf_src__) 80)
                    (xaf-t18b-trait-hdr-change-p ctrs bound)))
         (values t (xaf-t15-mk-where-hdr-node (at hdr-nd 1) (at hdr-nd 2)))
         (values nil hdr-nd)))))
