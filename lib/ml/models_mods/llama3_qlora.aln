@@ -79,6 +79,13 @@
   ;; Raises a labelled error when a runtime result pair is not (ok . val).
   (def- must ((label str) (r (pair sym any))) -> any (mru/must "llama3_qlora: " label r))
 
+  ;; Allocates an uninitialized slot of n elements.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try) (mru/alloc-cg! sess "llama3_qlora: " dt n))
+
+  ;; Fills slot h with N(mean, sd) values from random stream idx of seed.
+  (def- randn! ((sess rt/RtSession) (h i64) (seed i64) (idx i64) (mean f64) (sd f64)) -> str (!io !net !try)
+    (l3/l3-call! sess (mru/j (list "L3_RANDN" h seed idx mean sd))))
+
   ;; Allocates a CUDA slot filled with constant v.
   (def- fill! ((sess rt/RtSession) (dt str) (n i64) (v f64)) -> i64 (!io !net !try)
     (must (cat "fill " dt " " (str n)) (rt/rt-fill sess dt n v)))
@@ -101,18 +108,17 @@
   ;; KV projection width derived from kv heads * head_dim.
   (def- kv-width ((c l3/L3Config)) -> i64 (fx* (l3/l3config-n-kv c) (l3/l3config-head-dim c)))
 
-  ;; Seven projection specs (hf-subname n k is-mlp) for one Llama-3 block.
+  ;; Seven projection specs (hf-subname n k) for one Llama-3 block.
   (def- block-specs ((c l3/L3Config)) -> (list (list any))
     (let ((d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c)) (f (l3/l3config-ffn c)))
-      (list (list "self_attn.q_proj" qd d nil) (list "self_attn.k_proj" kv d nil) (list "self_attn.v_proj" kv d nil)
-            (list "self_attn.o_proj" d qd nil) (list "mlp.gate_proj" f d t) (list "mlp.up_proj" f d t)
-            (list "mlp.down_proj" d f t))))
+      (list (list "self_attn.q_proj" qd d) (list "self_attn.k_proj" kv d) (list "self_attn.v_proj" kv d)
+            (list "self_attn.o_proj" d qd) (list "mlp.gate_proj" f d) (list "mlp.up_proj" f d) (list "mlp.down_proj" d f))))
 
   ;; Builds or reuses a temporary W4T packed scratch buffer for (n, k) during safetensors quantization.
   (def- get-tmp-w4t! ((sess rt/RtSession) (tmap (map str i64)) (n i64) (k i64)) -> (pair i64 (map str i64)) (!io !net !try)
     (let ((key (cat (str n) "x" (str k))))
       (if (has tmap key) (cons (get tmap key) tmap)
-        (let ((h (mru/alloc-cg! sess "llama3_qlora: " "u32" (w4t/w4t-packed-numel n k))))
+        (let ((h (alloc! sess "u32" (w4t/w4t-packed-numel n k))))
           (cons h (put tmap key h))))))
 
   ;; Collects all values from a map into a handle list.
@@ -140,24 +146,32 @@
 
   ;; --- Adapter allocation & optimizer packing ---
 
-  ;; Allocates FP32 LoRA A/B masters, BF16 compute shadows, and FP32 grad/moment slots.
-  (def- alloc-lora-state! ((sess rt/RtSession) (qcfg QloraConfig) (n i64) (k i64) (trainable bool)
-                           (seed i64) (stream-idx i64)) -> (list i64) (!io !net !try)
-    (let* ((r (qloraconfig-rank qcfg))
-           (ak (fx* r k)) (bn (fx* n r))
-           (a (if trainable
-                (let ((h (mru/alloc-cg! sess "llama3_qlora: " "f32" ak)))
-                  (l3/l3-call! sess (mru/j (list "L3_RANDN" h seed stream-idx 0.0 (f64/ 1.0 (f64sqrt (f64 k))))))
-                  h)
-                (fill! sess "f32" ak 0.0)))
-           (b (fill! sess "f32" bn 0.0)) (a16 (mru/alloc-cg! sess "llama3_qlora: " "bf16" ak))
-           (b16 (mru/alloc-cg! sess "llama3_qlora: " "bf16" bn))
+  ;; Projection of spec over base weights packed/scales/zeros and FP32 masters a/b: allocates the BF16 compute shadows
+  ;; (cast from a, and from b when b-cast, else zero) and the FP32 grad and AdamW moment slots.
+  (def- new-proj! ((sess rt/RtSession) (qcfg QloraConfig) (spec (list any)) (packed i64) (scales i64) (zeros i64)
+                   (a i64) (b i64) (b-cast bool)) -> QloraProj (!io !net !try)
+    (let* ((n (nth 1 spec)) (k (nth 2 spec)) (r (qloraconfig-rank qcfg)) (ak (fx* r k)) (bn (fx* n r)) (live (spec-live qcfg spec))
+           (a16 (alloc! sess "bf16" ak)) (b16 (alloc! sess "bf16" bn))
            (_ca (must "cast A bf16" (xf/xf-cast! sess a a16 ak)))
-           (_cb (must "zero B bf16" (xf/xf-zero! sess b16 bn))) (da (mru/alloc-cg! sess "llama3_qlora: " "f32" ak))
-           (db (mru/alloc-cg! sess "llama3_qlora: " "f32" bn)) (am (if trainable (fill! sess "f32" ak 0.0) 0))
-           (av (if trainable (fill! sess "f32" ak 0.0) 0)) (bm (if trainable (fill! sess "f32" bn 0.0) 0))
-           (bv (if trainable (fill! sess "f32" bn 0.0) 0)))
-      (list a b a16 b16 da db am av bm bv)))
+           (_cb (if b-cast (must "cast B bf16" (xf/xf-cast! sess b b16 bn)) (must "zero B bf16" (xf/xf-zero! sess b16 bn))))
+           (da (alloc! sess "f32" ak)) (db (alloc! sess "f32" bn))
+           (am (moment! sess live ak)) (av (moment! sess live ak)) (bm (moment! sess live bn)) (bv (moment! sess live bn)))
+      (make-qloraproj (nth 0 spec) n k packed scales zeros live a b a16 b16 da db am av bm bv)))
+
+  ;; Zeroed AdamW moment slot, or 0 for a frozen projection.
+  (def- moment! ((sess rt/RtSession) (live bool) (n i64)) -> i64 (!io !net !try) (if live (fill! sess "f32" n 0.0) 0))
+
+  ;; True when the projection of spec trains: always for attention, by config for the MLP.
+  (def- spec-live ((qcfg QloraConfig) (spec (list any))) -> bool
+    (or (qloraconfig-train-mlp qcfg) (not (s/starts-with (nth 0 spec) "mlp."))))
+
+  ;; new-proj! with fresh LoRA masters: A random (zero when frozen) and B zero.
+  (def- fresh-proj! ((sess rt/RtSession) (qcfg QloraConfig) (spec (list any)) (packed i64) (scales i64) (zeros i64)
+                     (seed i64) (idx i64)) -> QloraProj (!io !net !try)
+    (let* ((k (nth 2 spec)) (r (qloraconfig-rank qcfg)) (ak (fx* r k)) (live (spec-live qcfg spec))
+           (a (if live (alloc! sess "f32" ak) (fill! sess "f32" ak 0.0))))
+      (if live (randn! sess a seed idx 0.0 (f64/ 1.0 (f64sqrt (f64 k)))) nil)
+      (new-proj! sess qcfg spec packed scales zeros a (fill! sess "f32" (fx* (nth 1 spec) r) 0.0) nil)))
 
   ;; Collects all owned device handles of one QloraProj (excluding shared zeros).
   (def- proj-handles ((p QloraProj) (acc (list i64))) -> (list i64)
@@ -181,89 +195,110 @@
                         (projs-handles (qloralayer-projs ly)
                                        (cons (qloralayer-attn-norm ly) (cons (qloralayer-ffn-norm ly) acc)))))))
 
-  ;; Collects AdamW (param grad m v) tuples for all trainable projections in one layer.
-  (def- layer-optim-tuples ((ps (list QloraProj)) (acc (list (list i64)))) -> (list (list i64))
-    (if (null ps) acc
-      (let ((p (car ps)))
-        (if (qloraproj-trainable p)
-          (layer-optim-tuples (cdr ps)
-                              (cons (list (qloraproj-b p) (qloraproj-db p) (qloraproj-bm p) (qloraproj-bv p))
-                                    (cons (list (qloraproj-a p) (qloraproj-da p) (qloraproj-am p) (qloraproj-av p)) acc)))
-          (layer-optim-tuples (cdr ps) acc)))))
+  ;; (layer-idx . projection) of every trainable projection of ps (layer idx) and of the later layers ls, in layer order.
+  (def- live-projs ((ls (list QloraLayer)) (idx i64) (ps (list QloraProj)) (acc (list any))) -> (list any)
+    (cond
+      ((pairp ps) (live-projs ls idx (cdr ps) (if (qloraproj-trainable (car ps)) (cons (cons idx (car ps)) acc) acc)))
+      ((null ls) (reverse acc))
+      (t (live-projs (cdr ls) (qloralayer-idx (car ls)) (qloralayer-projs (car ls)) acc))))
+  ;; Every trainable projection of the model.
+  (def- model-live ((m QloraModel)) -> (list any) (live-projs (qloramodel-layers m) 0 nil nil))
 
-  ;; Collects AdamW tuples across all layers in forward layer order.
-  (def- all-optim-tuples ((ls (list QloraLayer)) (acc (list (list i64)))) -> (list (list i64))
-    (if (null ls) (reverse acc) (all-optim-tuples (cdr ls) (layer-optim-tuples (qloralayer-projs (car ls)) acc))))
+  ;; AdamW (param grad m v) tuples, A before B, of the trainable projections.
+  (def- optim-tuples ((ps (list any)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null ps) (reverse acc)
+      (let (((p QloraProj) (cdr (car ps))))
+        (optim-tuples (cdr ps)
+                      (cons (list (qloraproj-b p) (qloraproj-db p) (qloraproj-bm p) (qloraproj-bv p))
+                            (cons (list (qloraproj-a p) (qloraproj-da p) (qloraproj-am p) (qloraproj-av p)) acc))))))
 
-  ;; Counts frozen W4 + norm + table bytes and trainable LoRA bytes/params across layers.
-  (def- sum-proj-stats ((ps (list QloraProj)) (r i64) (g i64) (wb i64) (lb i64) (tp i64)) -> (list i64)
-    (if (null ps) (list wb lb tp)
-      (let* ((p (car ps))
-             (n (qloraproj-n p)) (k (qloraproj-k p)) (ng (fx* n (fx/ (fx+ k (fx- g 1)) g)))
-             (w-now (fx+ (fx* 4 (fx* n (fx/ k 8))) (fx* 4 ng)))
-             (params (if (qloraproj-trainable p) (fx+ (fx* r k) (fx* n r)) 0))
-             (l-now (if (qloraproj-trainable p) (fx* 16 params) (fx* 8 (fx+ (fx* r k) (fx* n r))))))
-        (sum-proj-stats (cdr ps) r g (fx+ wb w-now) (fx+ lb l-now) (fx+ tp params)))))
-
-  ;; Accumulates byte and trainable-parameter stats over all layers.
-  (def- sum-layer-stats ((ls (list QloraLayer)) (d i64) (r i64) (g i64) (wb i64) (lb i64) (tp i64)) -> (list i64)
-    (if (null ls) (list wb lb tp)
-      (let ((st1 (sum-proj-stats (qloralayer-projs (car ls)) r g (fx+ wb (fx* 4 d)) lb tp)))
-        (sum-layer-stats (cdr ls) d r g (nth 0 st1) (nth 1 st1) (nth 2 st1)))))
+  ;; Counts frozen W4 bytes and trainable LoRA bytes/params of ps and of every later layer: (w4-bytes lora-bytes params).
+  (def- sum-stats ((ls (list QloraLayer)) (ps (list QloraProj)) (r i64) (g i64) (wb i64) (lb i64) (tp i64)) -> (list i64)
+    (cond
+      ((pairp ps)
+       (let* ((p (car ps)) (n (qloraproj-n p)) (k (qloraproj-k p)) (live (qloraproj-trainable p)) (params (fx* r (fx+ k n))))
+         (sum-stats ls (cdr ps) r g (fx+ wb (fx+ (fx* 4 (fx* n (fx/ k 8))) (fx* 4 (fx* n (mru/cdiv k g)))))
+                    (fx+ lb (fx* (if live 16 8) params)) (if live (fx+ tp params) tp))))
+      ((null ls) (list wb lb tp))
+      (t (sum-stats (cdr ls) (qloralayer-projs (car ls)) r g wb lb tp))))
 
   ;; Packs all trainable LoRA tuples into one fused multi-tensor AdamW list and builds QloraModel.
   (def- finalize-model! ((sess rt/RtSession) (c l3/L3Config) (rs any) (qcfg QloraConfig)
                          (embed i64) (fnorm i64) (lmhead i64) (layers (list QloraLayer))
                          (zmap (map i64 i64)) (t0 f64)) -> QloraModel (!io !net !try)
-    (let* ((tuples (all-optim-tuples layers nil))
+    (let* ((tuples (optim-tuples (live-projs layers 0 nil nil) nil))
            (optim (must "optim pack" (opt/optim-pack-list! sess "ADAM" tuples nil 0)))
            (ostate (must "optim state" (opt/optim-state-new! sess 1.0 2.0 0.5 2000)))
            (_lr (must "init lr" (opt/optim-state-set! sess ostate "lr" (qloraconfig-lr qcfg))))
            (zhs (map-vals-i64 zmap (map-keys zmap) nil))
            (hs (append (list embed fnorm lmhead ostate) (append zhs (layers-handles layers nil))))
-           (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (base-extra (fx+ (fx* 4 (fx* v d)) (fx* 2 d)))
-           (st0 (sum-layer-stats layers d (qloraconfig-rank qcfg) (qloraconfig-group qcfg) base-extra 0 0))
+           ;; Embedding, LM head, final norm and per-layer norm bytes.
+           (d (l3/l3config-dim c)) (norms (fx+ 1 (fx* 2 (length layers))))
+           (base-extra (fx* 2 (fx* d (fx+ (fx* 2 (l3/l3config-vocab c)) norms))))
+           (st0 (sum-stats layers nil (qloraconfig-rank qcfg) (qloraconfig-group qcfg) base-extra 0 0))
            (_s (must "sync load" (rt/rt-sync sess))))
       (make-qloramodel c rs qcfg embed fnorm lmhead layers optim ostate hs
                        (f64- (mru/now-ms) t0) (nth 0 st0) (nth 1 st0) (nth 2 st0))))
 
   ;; --- Checkpoint loading (real HF safetensors / synthetic / binary fixture) ---
 
-  ;; Loads and on-GPU W4-quantizes one projection from an open safetensors handle.
+  ;; Loads and on-GPU W4-quantizes one projection from an open safetensors handle through the packed scratch tmp.
   (def- load-st-proj! ((sess rt/RtSession) (fid i64) (l i64) (spec (list any)) (qcfg QloraConfig)
-                       (zmap (map i64 i64)) (tmap (map str i64)) (seed i64) (sidx i64))
-    -> (list any) (!io !net !try)
-    (let* ((pname (nth 0 spec)) (n (nth 1 spec)) (k (nth 2 spec)) (is-mlp (nth 3 spec))
-           (g (qloraconfig-group qcfg)) (ng (fx* n (fx/ k g)))
-           (zr (mru/get-zeros! sess "llama3_qlora: " zmap ng)) (tr (get-tmp-w4t! sess tmap n k))
-           (codes (mru/alloc-cg! sess "llama3_qlora: " "u32" (fx* n (fx/ k 8))))
-           (scales (mru/alloc-cg! sess "llama3_qlora: " "f32" ng)) (wname (_cu/lname l (cat pname ".weight")))
-           (_q (must (cat "quant " wname) (st/st-load-quant-w4! sess fid (car tr) scales codes g (list wname))))
-           (trainable (or (not is-mlp) (qloraconfig-train-mlp qcfg)))
-           (ls (alloc-lora-state! sess qcfg n k trainable seed sidx))
-           (proj (make-qloraproj pname n k codes scales (car zr) trainable
-                                 (nth 0 ls) (nth 1 ls) (nth 2 ls) (nth 3 ls)
-                                 (nth 4 ls) (nth 5 ls) (nth 6 ls) (nth 7 ls) (nth 8 ls) (nth 9 ls))))
-      (list proj (cdr zr) (cdr tr))))
+                       (zeros i64) (ng i64) (tmp i64) (seed i64) (sidx i64)) -> QloraProj (!io !net !try)
+    (let* ((codes (alloc! sess "u32" (fx* (nth 1 spec) (fx/ (nth 2 spec) 8))))
+           (scales (alloc! sess "f32" ng)) (wname (_cu/lname l (cat (nth 0 spec) ".weight"))))
+      (must (cat "quant " wname) (st/st-load-quant-w4! sess fid tmp scales codes (qloraconfig-group qcfg) (list wname)))
+      (fresh-proj! sess qcfg spec codes scales zeros seed sidx)))
 
-  ;; Loads all 7 projections for layer l from safetensors.
-  (def- load-st-projs! ((sess rt/RtSession) (fid i64) (l i64) (specs (list (list any))) (qcfg QloraConfig)
-                        (zmap (map i64 i64)) (tmap (map str i64)) (seed i64) (sidx i64) (acc (list QloraProj)))
+  ;; Creates one synthetic W4-packed projection on GPU for checkpoint-free regression tests.
+  (def- synth-proj! ((sess rt/RtSession) (spec (list any)) (qcfg QloraConfig) (zeros i64) (ng i64)
+                     (n-layers i64) (seed i64) (sidx i64)) -> QloraProj (!io !net !try)
+    (let* ((pname (nth 0 spec)) (n (nth 1 spec)) (k (nth 2 spec))
+           (w (alloc! sess "bf16" (fx* n k)))
+           (_rw (randn! sess w seed sidx 0.0
+                        (if (or (equal pname "self_attn.o_proj") (equal pname "mlp.down_proj"))
+                          (f64/ 0.02 (f64sqrt (f64 (fx* 2 n-layers))))
+                          0.02)))
+           (packed (alloc! sess "i32" (fx* n (fx/ k 8))))
+           (scales (alloc! sess "f32" ng))
+           (ztmp (alloc! sess "f32" ng)))
+      (must "quant pack w4" (quant/quant-pack-w4-into! sess w packed scales ztmp n k (qloraconfig-group qcfg) t))
+      (mru/free-handles! sess (list w ztmp))
+      (fresh-proj! sess qcfg spec packed scales zeros seed (fx+ sidx 10000))))
+
+  ;; Loads all 7 projections of layer l from safetensors fid, or synthesizes them when fid is -1: (projs zmap tmap).
+  (def- load-projs! ((sess rt/RtSession) (fid i64) (l i64) (specs (list (list any))) (qcfg QloraConfig) (zmap (map i64 i64))
+                     (tmap (map str i64)) (n-layers i64) (seed i64) (sidx i64) (acc (list QloraProj)))
     -> (list any) (!io !net !try)
     (if (null specs) (list (reverse acc) zmap tmap)
-      (let ((r (load-st-proj! sess fid l (car specs) qcfg zmap tmap seed sidx)))
-        (load-st-projs! sess fid l (cdr specs) qcfg (nth 1 r) (nth 2 r) seed (fx+ sidx 1) (cons (nth 0 r) acc)))))
+      (let* ((spec (car specs)) (syn (fx< fid 0)) (n (nth 1 spec)) (k (nth 2 spec)) (g (qloraconfig-group qcfg))
+             (ng (fx* n (if syn (mru/cdiv k g) (fx/ k g))))
+             (zr (mru/get-zeros! sess "llama3_qlora: " zmap ng))
+             (tr (if syn (cons 0 tmap) (get-tmp-w4t! sess tmap n k)))
+             (p (if syn
+                  (synth-proj! sess spec qcfg (car zr) ng n-layers seed sidx)
+                  (load-st-proj! sess fid l spec qcfg (car zr) ng (car tr) seed sidx))))
+        (load-projs! sess fid l (cdr specs) qcfg (cdr zr) (cdr tr) n-layers seed (fx+ sidx 1) (cons p acc)))))
 
-  ;; Loads all layers from safetensors, returning (layers zmap tmap).
-  (def- load-st-layers! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (qcfg QloraConfig) (l i64)
-                         (zmap (map i64 i64)) (tmap (map str i64)) (seed i64) (acc (list QloraLayer)))
+  ;; Loads all layers from safetensors fid, or synthesizes them when fid is -1: (layers zmap tmap).
+  (def- load-layers! ((sess rt/RtSession) (fid i64) (c l3/L3Config) (qcfg QloraConfig) (l i64)
+                      (zmap (map i64 i64)) (tmap (map str i64)) (seed i64) (acc (list QloraLayer)))
     -> (list any) (!io !net !try)
     (if (fx>= l (l3/l3config-n-layers c)) (list (reverse acc) zmap tmap)
-      (let* ((an (must "attn norm" (st/st-load! sess fid (_cu/lname l "input_layernorm.weight") "bf16")))
-             (fn (must "ffn norm" (st/st-load! sess fid (_cu/lname l "post_attention_layernorm.weight") "bf16")))
-             (pr (load-st-projs! sess fid l (block-specs c) qcfg zmap tmap seed (fx+ 100 (fx* l 16)) nil))
-             (ly (make-qloralayer l an fn (nth 0 pr))))
-        (load-st-layers! sess fid c qcfg (fx+ l 1) (nth 1 pr) (nth 2 pr) seed (cons ly acc)))))
+      (let* ((syn (fx< fid 0)) (d (l3/l3config-dim c)) (sidx (fx* l 16))
+             (an (if syn (alloc! sess "bf16" d)
+                   (must "attn norm" (st/st-load! sess fid (_cu/lname l "input_layernorm.weight") "bf16"))))
+             (fn (if syn (alloc! sess "bf16" d)
+                   (must "ffn norm" (st/st-load! sess fid (_cu/lname l "post_attention_layernorm.weight") "bf16"))))
+             (_rn (if syn
+                    (progn (randn! sess an seed (fx+ 20 sidx) 1.0 0.05) (randn! sess fn seed (fx+ 21 sidx) 1.0 0.05))
+                    nil))
+             (pr (load-projs! sess fid l (block-specs c) qcfg zmap tmap (l3/l3config-n-layers c) seed (fx+ 100 sidx) nil)))
+        (load-layers! sess fid c qcfg (fx+ l 1) (nth 1 pr) (nth 2 pr) seed (cons (make-qloralayer l an fn (nth 0 pr)) acc)))))
+
+  ;; Closes the load epoch, keeping the handles of a loaded model: (ok . model) | (err . message).
+  (def- model-end! ((sess rt/RtSession) (res any)) -> (pair sym any) (!io !net !try)
+    (l3/l3-epoch-end! sess res (if (eq (at res 0) 'ok) (qloramodel-handles (at res 1)) nil)))
 
   ;; Loads a single .safetensors or .safetensors.index.json checkpoint into a QloraModel.
   (def qlora-load! ((sess rt/RtSession) (c l3/L3Config) (rs any) (ckpt-path str) (qcfg QloraConfig) (seed i64))
@@ -276,17 +311,13 @@
                (res (xa-try (lambda ()
                               (warmup-modules! sess c qcfg 1024)
                               (let* ((emb (must "embed" (st/st-load! sess fid "model.embed_tokens.weight" "bf16")))
-                                     (lr (load-st-layers! sess fid c qcfg 0 (map) (map) seed nil))
+                                     (lr (load-layers! sess fid c qcfg 0 (map) (map) seed nil))
                                      (fnorm (must "final norm" (st/st-load! sess fid "model.norm.weight" "bf16")))
                                      (lmh (must "lm head" (st/st-load! sess fid "lm_head.weight" "bf16")))
                                      (_ft (mru/free-handles! sess (map-vals-i64 (nth 2 lr) (map-keys (nth 2 lr)) nil))))
                                 (finalize-model! sess c rs qcfg emb fnorm lmh (nth 0 lr) (nth 1 lr) t0)))))
                (_c (st/st-close! sess fid)))
-          (if (eq (at res 0) 'ok)
-            (let* ((m (at res 1))
-                   (p (rt/rt-epoch-pop sess (qloramodel-handles m))))
-              (if (eq (car p) 'err) p (cons 'ok m)))
-            (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at res 1)))))))))
+          (model-end! sess res)))))
 
   ;; Loads a HuggingFace Llama-3/3.1 checkpoint directory (config.json + safetensors/index) into a QloraModel.
   (def qlora-load-dir! ((sess rt/RtSession) (dir str) (qcfg QloraConfig) (seed i64))
@@ -306,47 +337,6 @@
                (if (eq (car parsed) 'err) parsed
                  (qlora-load! sess (car (cdr parsed)) (cdr (cdr parsed)) ckpt-path qcfg seed)))))))))
 
-  ;; Creates one synthetic W4-packed projection on GPU for checkpoint-free regression tests.
-  (def- synth-proj! ((sess rt/RtSession) (spec (list any)) (qcfg QloraConfig) (zmap (map i64 i64))
-                     (n-layers i64) (seed i64) (sidx i64)) -> (pair QloraProj (map i64 i64)) (!io !net !try)
-    (let* ((pname (nth 0 spec)) (n (nth 1 spec)) (k (nth 2 spec)) (is-mlp (nth 3 spec))
-           (g (qloraconfig-group qcfg)) (ng (fx* n (fx/ (fx+ k (fx- g 1)) g)))
-           (zr (mru/get-zeros! sess "llama3_qlora: " zmap ng))
-           (std (if (or (equal pname "self_attn.o_proj") (equal pname "mlp.down_proj"))
-                  (f64/ 0.02 (f64sqrt (f64 (fx* 2 n-layers))))
-                  0.02))
-           (w (mru/alloc-cg! sess "llama3_qlora: " "bf16" (fx* n k)))
-           (_rw (l3/l3-call! sess (mru/j (list "L3_RANDN" w seed sidx 0.0 std))))
-           (packed (mru/alloc-cg! sess "llama3_qlora: " "i32" (fx* n (fx/ k 8))))
-           (scales (mru/alloc-cg! sess "llama3_qlora: " "f32" ng))
-           (ztmp (mru/alloc-cg! sess "llama3_qlora: " "f32" ng))
-           (_pk (must "quant pack w4" (quant/quant-pack-w4-into! sess w packed scales ztmp n k g t)))
-           (_fw (mru/free-handles! sess (list w ztmp))) (trainable (or (not is-mlp) (qloraconfig-train-mlp qcfg)))
-           (ls (alloc-lora-state! sess qcfg n k trainable seed (fx+ sidx 10000)))
-           (proj (make-qloraproj pname n k packed scales (car zr) trainable
-                                 (nth 0 ls) (nth 1 ls) (nth 2 ls) (nth 3 ls)
-                                 (nth 4 ls) (nth 5 ls) (nth 6 ls) (nth 7 ls) (nth 8 ls) (nth 9 ls))))
-      (cons proj (cdr zr))))
-
-  ;; Builds all 7 synthetic projections for layer l.
-  (def- synth-projs! ((sess rt/RtSession) (specs (list (list any))) (qcfg QloraConfig) (zmap (map i64 i64))
-                      (n-layers i64) (seed i64) (sidx i64) (acc (list QloraProj)))
-    -> (pair (list QloraProj) (map i64 i64)) (!io !net !try)
-    (if (null specs) (cons (reverse acc) zmap)
-      (let ((r (synth-proj! sess (car specs) qcfg zmap n-layers seed sidx)))
-        (synth-projs! sess (cdr specs) qcfg (cdr r) n-layers seed (fx+ sidx 1) (cons (car r) acc)))))
-
-  ;; Builds all synthetic layers.
-  (def- synth-layers! ((sess rt/RtSession) (c l3/L3Config) (qcfg QloraConfig) (l i64) (zmap (map i64 i64))
-                       (seed i64) (acc (list QloraLayer))) -> (pair (list QloraLayer) (map i64 i64)) (!io !net !try)
-    (if (fx>= l (l3/l3config-n-layers c)) (cons (reverse acc) zmap)
-      (let* ((d (l3/l3config-dim c))
-             (an (mru/alloc-cg! sess "llama3_qlora: " "bf16" d)) (fn (mru/alloc-cg! sess "llama3_qlora: " "bf16" d))
-             (_ran (l3/l3-call! sess (mru/j (list "L3_RANDN" an seed (fx+ 20 (fx* l 16)) 1.0 0.05))))
-             (_rfn (l3/l3-call! sess (mru/j (list "L3_RANDN" fn seed (fx+ 21 (fx* l 16)) 1.0 0.05))))
-             (pr (synth-projs! sess (block-specs c) qcfg zmap (l3/l3config-n-layers c) seed (fx+ 100 (fx* l 16)) nil)))
-        (synth-layers! sess c qcfg (fx+ l 1) (cdr pr) seed (cons (make-qloralayer l an fn (car pr)) acc)))))
-
   ;; Initializes a deterministic synthetic W4A16 QLoRA model on GPU without any disk checkpoint.
   (def qlora-init-synthetic! ((sess rt/RtSession) (c l3/L3Config) (rs any) (qcfg QloraConfig) (seed i64))
     -> (pair sym any) (!io !net !try)
@@ -355,19 +345,15 @@
            (res (xa-try (lambda ()
                           (warmup-modules! sess c qcfg 1024) (must "quant warmup" (quant/quant-warmup! sess))
                           (let* ((v (l3/l3config-vocab c)) (d (l3/l3config-dim c))
-                                 (emb (mru/alloc-cg! sess "llama3_qlora: " "bf16" (fx* v d)))
-                                 (fnorm (mru/alloc-cg! sess "llama3_qlora: " "bf16" d))
-                                 (lmh (mru/alloc-cg! sess "llama3_qlora: " "bf16" (fx* v d)))
-                                 (_re (l3/l3-call! sess (mru/j (list "L3_RANDN" emb seed 1 0.0 0.02))))
-                                 (_rf (l3/l3-call! sess (mru/j (list "L3_RANDN" fnorm seed 2 1.0 0.05))))
-                                 (_rl (l3/l3-call! sess (mru/j (list "L3_RANDN" lmh seed 3 0.0 0.02))))
-                                 (lr (synth-layers! sess c qcfg 0 (map) seed nil)))
-                            (finalize-model! sess c rs qcfg emb fnorm lmh (car lr) (cdr lr) t0))))))
-      (if (eq (at res 0) 'ok)
-        (let* ((m (at res 1))
-               (p (rt/rt-epoch-pop sess (qloramodel-handles m))))
-          (if (eq (car p) 'err) p (cons 'ok m)))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at res 1)))))))
+                                 (emb (alloc! sess "bf16" (fx* v d)))
+                                 (fnorm (alloc! sess "bf16" d))
+                                 (lmh (alloc! sess "bf16" (fx* v d)))
+                                 (_re (randn! sess emb seed 1 0.0 0.02))
+                                 (_rf (randn! sess fnorm seed 2 1.0 0.05))
+                                 (_rl (randn! sess lmh seed 3 0.0 0.02))
+                                 (lr (load-layers! sess -1 c qcfg 0 (map) (map) seed nil)))
+                            (finalize-model! sess c rs qcfg emb fnorm lmh (nth 0 lr) (nth 1 lr) t0))))))
+      (model-end! sess res)))
 
   ;; Uploads a raw binary file and verifies its exact byte size.
   (def- upload-raw! ((sess rt/RtSession) (path str) (dt str) (n i64) (bpe i64)) -> i64 (!io !fs !fs-ro !net !try)
@@ -376,36 +362,19 @@
         (error (cat "llama3_qlora: byte count mismatch for " path ": got " (str (len raw))
                     " expected " (str (fx* n bpe)))))))
 
-  ;; Loads one projection from binary parity fixture files in dir.
-  (def- load-fix-proj! ((sess rt/RtSession) (dir str) (l i64) (spec (list any)) (qcfg QloraConfig)
-                        (zmap (map i64 i64))) -> (pair QloraProj (map i64 i64)) (!io !fs !fs-ro !net !try)
-    (let* ((pname (nth 0 spec)) (n (nth 1 spec)) (k (nth 2 spec)) (is-mlp (nth 3 spec))
-           (g (qloraconfig-group qcfg)) (r (qloraconfig-rank qcfg)) (ng (fx* n (fx/ (fx+ k (fx- g 1)) g)))
-           (zr (mru/get-zeros! sess "llama3_qlora: " zmap ng)) (pfx (cat dir "/l" (str l) "." pname))
-           (packed (upload-raw! sess (cat pfx ".packed.i32") "i32" (fx* n (fx/ k 8)) 4))
-           (scales (upload-raw! sess (cat pfx ".scales.f32") "f32" ng 4))
-           (trainable (or (not is-mlp) (qloraconfig-train-mlp qcfg)))
-           (a (upload-raw! sess (cat pfx ".a.f32") "f32" (fx* r k) 4))
-           (b (upload-raw! sess (cat pfx ".b.f32") "f32" (fx* n r) 4))
-           (a16 (mru/alloc-cg! sess "llama3_qlora: " "bf16" (fx* r k)))
-           (b16 (mru/alloc-cg! sess "llama3_qlora: " "bf16" (fx* n r)))
-           (_ca (must "cast A bf16" (xf/xf-cast! sess a a16 (fx* r k))))
-           (_cb (must "cast B bf16" (xf/xf-cast! sess b b16 (fx* n r))))
-           (da (mru/alloc-cg! sess "llama3_qlora: " "f32" (fx* r k)))
-           (db (mru/alloc-cg! sess "llama3_qlora: " "f32" (fx* n r)))
-           (am (if trainable (fill! sess "f32" (fx* r k) 0.0) 0))
-           (av (if trainable (fill! sess "f32" (fx* r k) 0.0) 0))
-           (bm (if trainable (fill! sess "f32" (fx* n r) 0.0) 0))
-           (bv (if trainable (fill! sess "f32" (fx* n r) 0.0) 0)))
-      (cons (make-qloraproj pname n k packed scales (car zr) trainable a b a16 b16 da db am av bm bv) (cdr zr))))
-
-  ;; Loads all 7 fixture projections for layer l.
+  ;; Loads all 7 projections of layer l from binary parity fixture files in dir.
   (def- load-fix-projs! ((sess rt/RtSession) (dir str) (l i64) (specs (list (list any))) (qcfg QloraConfig)
                          (zmap (map i64 i64)) (acc (list QloraProj)))
     -> (pair (list QloraProj) (map i64 i64)) (!io !fs !fs-ro !net !try)
     (if (null specs) (cons (reverse acc) zmap)
-      (let ((r (load-fix-proj! sess dir l (car specs) qcfg zmap)))
-        (load-fix-projs! sess dir l (cdr specs) qcfg (cdr r) (cons (car r) acc)))))
+      (let* ((spec (car specs)) (n (nth 1 spec)) (k (nth 2 spec)) (r (qloraconfig-rank qcfg))
+             (ng (fx* n (mru/cdiv k (qloraconfig-group qcfg))))
+             (zr (mru/get-zeros! sess "llama3_qlora: " zmap ng)) (pfx (cat dir "/l" (str l) "." (nth 0 spec)))
+             (packed (upload-raw! sess (cat pfx ".packed.i32") "i32" (fx* n (fx/ k 8)) 4))
+             (scales (upload-raw! sess (cat pfx ".scales.f32") "f32" ng 4))
+             (a (upload-raw! sess (cat pfx ".a.f32") "f32" (fx* r k) 4))
+             (b (upload-raw! sess (cat pfx ".b.f32") "f32" (fx* n r) 4)))
+        (load-fix-projs! sess dir l (cdr specs) qcfg (cdr zr) (cons (new-proj! sess qcfg spec packed scales (car zr) a b t) acc)))))
 
   ;; Loads all fixture layers from dir.
   (def- load-fix-layers! ((sess rt/RtSession) (dir str) (c l3/L3Config) (qcfg QloraConfig) (l i64)
@@ -431,11 +400,7 @@
                                  (lmh (upload-raw! sess (cat dir "/lm_head.bf16") "bf16" (fx* v d) 2))
                                  (lr (load-fix-layers! sess dir c qcfg 0 (map) nil)))
                             (finalize-model! sess c rs qcfg emb fnorm lmh (car lr) (cdr lr) t0))))))
-      (if (eq (at res 0) 'ok)
-        (let* ((m (at res 1))
-               (p (rt/rt-epoch-pop sess (qloramodel-handles m))))
-          (if (eq (car p) 'err) p (cons 'ok m)))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at res 1)))))))
+      (model-end! sess res)))
 
   ;; Releases optimizer list and every GPU slot owned by a QloraModel.
   (def qlora-model-free! ((sess rt/RtSession) (m QloraModel)) -> bool (!io !net !try)
@@ -444,25 +409,27 @@
 
   ;; --- Forward / backward block kernels & chunked LM head cross-entropy ---
 
-  ;; Enqueues one QLoRA linear forward projection using BF16 adapter shadows (zero 3x split overhead).
-  (def- proj-fwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg QloraConfig) (p QloraProj) (x i64) (y i64) (m i64))
-    -> bool (!io !net !try)
-    (let ((alpha (if (qloraproj-trainable p) (qloraconfig-alpha qcfg) 0.0)))
-      (must "qlora fwd" (lora/qlora-linear-fwd! sess x (qloraproj-packed p) (qloraproj-scales p) (qloraproj-zeros p)
-                                                (qloraproj-a-bf16 p) (qloraproj-b-bf16 p) (get buf "h") y
-                                                m (qloraproj-n p) (qloraproj-k p)
-                                                (qloraconfig-group qcfg) (qloraconfig-rank qcfg) alpha))
-      t))
+  ;; Enqueues the forward of projection i of ly, buf[y] = proj(buf[x]), using BF16 adapter shadows (zero 3x split overhead).
+  (def- proj-fwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg QloraConfig) (ly QloraLayer) (i i64) (x str) (y str) (m i64))
+    -> any (!io !net !try)
+    (let ((p (nth i (qloralayer-projs ly))))
+      (must "qlora fwd" (lora/qlora-linear-fwd! sess (get buf x) (qloraproj-packed p) (qloraproj-scales p) (qloraproj-zeros p)
+                                                (qloraproj-a-bf16 p) (qloraproj-b-bf16 p) (get buf "h") (get buf y)
+                                                m (qloraproj-n p) (qloraproj-k p) (qloraconfig-group qcfg)
+                                                (qloraconfig-rank qcfg) (proj-alpha qcfg p)))))
 
-  ;; Enqueues one QLoRA linear backward projection (dX, FP32 dA, FP32 dB), keeping W4 weights frozen.
-  (def- proj-bwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg QloraConfig) (p QloraProj)
-                   (x i64) (dy i64) (dx i64) (m i64)) -> bool (!io !net !try)
-    (let ((alpha (if (qloraproj-trainable p) (qloraconfig-alpha qcfg) 0.0)))
-      (must "qlora bwd" (lora/qlora-linear-bwd! sess x dy (qloraproj-packed p) (qloraproj-scales p) (qloraproj-zeros p)
-                                                (qloraproj-a-bf16 p) (qloraproj-b-bf16 p) (get buf "h") (get buf "g") dx
-                                                (qloraproj-da p) (qloraproj-db p) m (qloraproj-n p) (qloraproj-k p)
-                                                (qloraconfig-group qcfg) (qloraconfig-rank qcfg) alpha))
-      t))
+  ;; LoRA scale of a projection (0 when frozen).
+  (def- proj-alpha ((qcfg QloraConfig) (p QloraProj)) -> f64 (if (qloraproj-trainable p) (qloraconfig-alpha qcfg) 0.0))
+
+  ;; Enqueues the backward of projection i of ly from buf[dy] into buf[dx], FP32 dA and FP32 dB, keeping W4 weights frozen.
+  (def- proj-bwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg QloraConfig) (ly QloraLayer) (i i64)
+                   (x str) (dy str) (dx str) (m i64)) -> any (!io !net !try)
+    (let ((p (nth i (qloralayer-projs ly))))
+      (must "qlora bwd" (lora/qlora-linear-bwd! sess (get buf x) (get buf dy) (qloraproj-packed p) (qloraproj-scales p)
+                                                (qloraproj-zeros p) (qloraproj-a-bf16 p) (qloraproj-b-bf16 p) (get buf "h")
+                                                (get buf "g") (get buf dx) (qloraproj-da p) (qloraproj-db p) m
+                                                (qloraproj-n p) (qloraproj-k p) (qloraconfig-group qcfg)
+                                                (qloraconfig-rank qcfg) (proj-alpha qcfg p)))))
 
   ;; Permutes attention tensors between [B, H, S, D] and token-major [B, S, H, D].
   (def- relayout! ((sess rt/RtSession) (c l3/L3Config) (b i64) (seq i64) (src i64) (dst i64) (to-tok bool))
@@ -475,33 +442,58 @@
     (mru/rotate-qkv! sess "llama3_qlora: " (if kv (l3/l3config-n-kv c) (l3/l3config-n-heads c))
                      (l3/l3config-head-dim c) b seq buf bwd kv))
 
-  ;; Runs one Llama-3 QLoRA block forward; dst=0 rematerializes activations for backward only.
-  (def- block-fwd! ((sess rt/RtSession) (tr QloraTrainer) (ly QloraLayer) (x i64) (dst i64)) -> bool (!io !net !try)
-    (let* ((model (qloratrainer-model tr))
-           (c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model))
-           (b (qloratrainer-batch tr)) (seq (qloratrainer-seq tr)) (m (fx* b seq))
-           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
-           (eps (l3/l3config-eps c)) (buf (qloratrainer-buf tr)) (ps (qloralayer-projs ly))
-           (z1 (get buf "z1")) (z2 (get buf "z2")))
-      (must "attn rmsnorm" (xf/xf-rmsnorm-fwd! sess x (qloralayer-attn-norm ly) z1 (get buf "inv1") m d eps))
-      (proj-fwd! sess buf qcfg (nth 0 ps) z1 (get buf "q0") m)
-      (proj-fwd! sess buf qcfg (nth 1 ps) z1 (get buf "k0") m)
-      (proj-fwd! sess buf qcfg (nth 2 ps) z1 (get buf "v0") m) (rotate! sess c b seq buf nil nil)
+  ;; Emits the second half of a block up to its down projection: act = swiglu(gate, up) of the RMSNorm of buf["resid"], through buf[z]
+  ;; with inverse norms inv (nil to drop them); nl and sl label errors.
+  (def- ffn-fwd! ((sess rt/RtSession) (c l3/L3Config) (qcfg QloraConfig) (ly QloraLayer) (buf (map str i64)) (m i64)
+                  (z str) (inv any) (nl str) (sl str)) -> any (!io !net !try)
+    (let ((f (l3/l3config-ffn c)))
+      (must nl (xf/xf-rmsnorm-fwd! sess (get buf "resid") (qloralayer-ffn-norm ly) (get buf z) inv m
+                                   (l3/l3config-dim c) (l3/l3config-eps c)))
+      (proj-fwd! sess buf qcfg ly 4 z "gate" m)
+      (proj-fwd! sess buf qcfg ly 5 z "up" m)
+      (must sl (xf/xf-swiglu-fwd! sess (get buf "gate") (get buf "up") (get buf "act") m f f))))
+
+  ;; Emits down projection and residual x = resid + down(act) of a generation block.
+  (def- gen-down! ((sess rt/RtSession) (c l3/L3Config) (qcfg QloraConfig) (ly QloraLayer) (buf (map str i64)) (m i64)) -> bool
+    (!io !net !try)
+    (proj-fwd! sess buf qcfg ly 6 "act" "o" m)
+    (mru/add-resid! sess "llama3_qlora: " (get buf "resid") (get buf "o") (get buf "x") m (l3/l3config-dim c)))
+
+  ;; Runs one Llama-3 QLoRA block forward over [b, seq] tokens x. Training (kc = 0) writes dst, or with dst = 0 only
+  ;; rematerializes the activations for backward. Prefill writes buf["x"] and copies K/V into the caches kc and vc.
+  (def- block-ops! ((sess rt/RtSession) (model QloraModel) (ly QloraLayer) (x i64) (dst i64) (b i64) (seq i64)
+                    (buf (map str i64)) (kc i64) (vc i64) (max-seq i64)) -> bool (!io !net !try)
+    (let* ((c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model)) (m (fx* b seq)) (pre (fx> kc 0))
+           (d (l3/l3config-dim c)) (dh (l3/l3config-head-dim c)) (nkv (l3/l3config-n-kv c)))
+      (must (if pre "prefill norm1" "attn rmsnorm")
+            (xf/xf-rmsnorm-fwd! sess x (qloralayer-attn-norm ly) (get buf "z1") (if pre nil (get buf "inv1")) m d (l3/l3config-eps c)))
+      (proj-fwd! sess buf qcfg ly 0 "z1" "q0" m)
+      (proj-fwd! sess buf qcfg ly 1 "z1" "k0" m)
+      (proj-fwd! sess buf qcfg ly 2 "z1" "v0" m)
+      (rotate! sess c b seq buf nil nil)
       (rotate! sess c b seq buf nil t)
-      (must "flash fwd" (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v")
-                                               (get buf "attn") (get buf "lse") (get buf "attn-norm")
-                                               b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
-                                               seq seq dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
+      (if pre
+        (progn (mru/copy-kv-prefill! sess "llama3_qlora: " (get buf "k") kc 0 nkv seq max-seq dh)
+          (mru/copy-kv-prefill! sess "llama3_qlora: " (get buf "v") vc 0 nkv seq max-seq dh))
+        nil)
+      (must (if pre "prefill flash" "flash fwd")
+            (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn") (get buf "lse")
+                                   (if pre 0 (get buf "attn-norm")) b (l3/l3config-n-heads c) nkv
+                                   seq seq dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
       (relayout! sess c b seq (get buf "attn") (get buf "merged") t)
-      (proj-fwd! sess buf qcfg (nth 3 ps) (get buf "merged") (get buf "o") m)
+      (proj-fwd! sess buf qcfg ly 3 "merged" "o" m)
       (mru/add-resid! sess "llama3_qlora: " x (get buf "o") (get buf "resid") m d)
-      (must "ffn rmsnorm" (xf/xf-rmsnorm-fwd! sess (get buf "resid") (qloralayer-ffn-norm ly) z2 (get buf "inv2") m d eps))
-      (proj-fwd! sess buf qcfg (nth 4 ps) z2 (get buf "gate") m)
-      (proj-fwd! sess buf qcfg (nth 5 ps) z2 (get buf "up") m)
-      (must "swiglu fwd" (xf/xf-swiglu-fwd! sess (get buf "gate") (get buf "up") (get buf "act") m f f))
-      (if (fx= dst 0) t
-        (progn (proj-fwd! sess buf qcfg (nth 6 ps) (get buf "act") (get buf "mlp") m)
-          (mru/add-resid! sess "llama3_qlora: " (get buf "mlp") (get buf "resid") dst m d)))))
+      (if pre
+        (progn (ffn-fwd! sess c qcfg ly buf m "z1" nil "prefill norm2" "prefill swiglu") (gen-down! sess c qcfg ly buf m))
+        (progn
+          (ffn-fwd! sess c qcfg ly buf m "z2" (get buf "inv2") "ffn rmsnorm" "swiglu fwd")
+          (if (fx= dst 0) t
+            (progn (proj-fwd! sess buf qcfg ly 6 "act" "mlp" m)
+              (mru/add-resid! sess "llama3_qlora: " (get buf "mlp") (get buf "resid") dst m d)))))))
+
+  ;; Runs one training block forward; dst=0 rematerializes activations for backward only.
+  (def- block-fwd! ((sess rt/RtSession) (tr QloraTrainer) (ly any) (x i64) (dst i64)) -> bool (!io !net !try)
+    (block-ops! sess (qloratrainer-model tr) ly x dst (qloratrainer-batch tr) (qloratrainer-seq tr) (qloratrainer-buf tr) 0 0 0))
 
   ;; Rematerializes layer ly from its saved boundary x and replaces buf["dx"] with its input gradient.
   (def- block-bwd! ((sess rt/RtSession) (tr QloraTrainer) (ly QloraLayer) (x i64)) -> bool (!io !net !try)
@@ -509,19 +501,19 @@
            (c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model))
            (b (qloratrainer-batch tr)) (seq (qloratrainer-seq tr)) (m (fx* b seq))
            (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
-           (buf (qloratrainer-buf tr)) (ps (qloralayer-projs ly))
+           (buf (qloratrainer-buf tr))
            (dy (get buf "dx")) (d1 (get buf "d1")) (d2 (get buf "d2"))
-           (dsum (get buf "dsum")) (dres (get buf "dres")) (z1 (get buf "z1")) (z2 (get buf "z2")))
-      (block-fwd! sess tr ly x 0) (proj-bwd! sess buf qcfg (nth 6 ps) (get buf "act") dy (get buf "dact") m)
+           (dsum (get buf "dsum")) (dres (get buf "dres")))
+      (block-fwd! sess tr ly x 0) (proj-bwd! sess buf qcfg ly 6 "act" "dx" "dact" m)
       (must "swiglu bwd" (xf/xf-swiglu-bwd! sess (get buf "gate") (get buf "up") (get buf "dact")
                                             (get buf "dgate") (get buf "dup") m f f f))
-      (proj-bwd! sess buf qcfg (nth 4 ps) z2 (get buf "dgate") d1 m)
-      (proj-bwd! sess buf qcfg (nth 5 ps) z2 (get buf "dup") d2 m)
+      (proj-bwd! sess buf qcfg ly 4 "z2" "dgate" "d1" m)
+      (proj-bwd! sess buf qcfg ly 5 "z2" "dup" "d2" m)
       (mru/add-resid! sess "llama3_qlora: " d1 d2 dsum m d)
       (must "ffn rmsnorm bwd"
             (xf/xf-rmsnorm-bwd! sess dsum (get buf "resid") (qloralayer-ffn-norm ly)
                                 (get buf "inv2") dy dres d1 nil m d nil))
-      (proj-bwd! sess buf qcfg (nth 3 ps) (get buf "merged") d1 (get buf "dmerged") m)
+      (proj-bwd! sess buf qcfg ly 3 "merged" "d1" "dmerged" m)
       (relayout! sess c b seq (get buf "dmerged") (get buf "dattn") nil)
       (must "flash bwd" (flash/flash-attn-bwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn")
                                                (get buf "dattn") (get buf "attn-norm") (get buf "delta")
@@ -529,9 +521,9 @@
                                                b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
                                                seq seq dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
       (rotate! sess c b seq buf t nil) (rotate! sess c b seq buf t t)
-      (proj-bwd! sess buf qcfg (nth 0 ps) z1 (get buf "dq0") d1 m)
-      (proj-bwd! sess buf qcfg (nth 1 ps) z1 (get buf "dk0") d2 m)
-      (proj-bwd! sess buf qcfg (nth 2 ps) z1 (get buf "dv0") (get buf "d3") m)
+      (proj-bwd! sess buf qcfg ly 0 "z1" "dq0" "d1" m)
+      (proj-bwd! sess buf qcfg ly 1 "z1" "dk0" "d2" m)
+      (proj-bwd! sess buf qcfg ly 2 "z1" "dv0" "d3" m)
       (mru/add-resid! sess "llama3_qlora: " d1 d2 dsum m d)
       (mru/add-resid! sess "llama3_qlora: " dsum (get buf "d3") dsum m d)
       (must "attn rmsnorm bwd"
@@ -552,20 +544,13 @@
       (must "final rmsnorm bwd" (xf/xf-rmsnorm-bwd! sess dhf x fnorm zinv nil (get buf "dx") nil nil m d nil))
       t))
 
-  ;; Syncs BF16 compute shadows from FP32 masters for one layer's trainable projections.
-  (def- sync-layer-shadows! ((sess rt/RtSession) (ps (list QloraProj)) (r i64)) -> bool (!io !net !try)
+  ;; Syncs BF16 compute shadows from FP32 masters of the trainable projections ps (graph-capturable).
+  (def- sync-shadows! ((sess rt/RtSession) (ps (list any)) (r i64)) -> bool (!io !net !try)
     (if (null ps) t
-      (let ((p (car ps)))
-        (if (qloraproj-trainable p)
-          (progn (must "sync A16" (xf/xf-cast! sess (qloraproj-a p) (qloraproj-a-bf16 p) (fx* r (qloraproj-k p))))
-            (must "sync B16" (xf/xf-cast! sess (qloraproj-b p) (qloraproj-b-bf16 p) (fx* (qloraproj-n p) r))))
-          nil)
-        (sync-layer-shadows! sess (cdr ps) r))))
-
-  ;; Syncs BF16 compute shadows from FP32 masters across all layers (graph-capturable).
-  (def- sync-all-shadows! ((sess rt/RtSession) (ls (list QloraLayer)) (r i64)) -> bool (!io !net !try)
-    (if (null ls) t
-      (progn (sync-layer-shadows! sess (qloralayer-projs (car ls)) r) (sync-all-shadows! sess (cdr ls) r))))
+      (let (((p QloraProj) (cdr (car ps))))
+        (must "sync A16" (xf/xf-cast! sess (qloraproj-a p) (qloraproj-a-bf16 p) (fx* r (qloraproj-k p))))
+        (must "sync B16" (xf/xf-cast! sess (qloraproj-b p) (qloraproj-b-bf16 p) (fx* (qloraproj-n p) r)))
+        (sync-shadows! sess (cdr ps) r))))
 
   ;; Emits the fused global L2 grad-norm + AdamW optimizer step and refreshes BF16 compute shadows.
   (def- emit-optim-step! ((sess rt/RtSession) (model QloraModel)) -> bool (!io !net !try)
@@ -579,7 +564,7 @@
                                       (opt/optim-flags (if use-clip
                                                          (list 'use-norm 'decoupled 'lr-from-state)
                                                          (list 'decoupled 'lr-from-state)))))
-      (sync-all-shadows! sess (qloramodel-layers model) (qloraconfig-rank qcfg))))
+      (sync-shadows! sess (model-live model) (qloraconfig-rank qcfg))))
 
   ;; --- Trainer allocation, CUDA Graph capture, step execution & benchmarking ---
 
@@ -605,25 +590,50 @@
              (gid (capture! sess (lambda () (emit-segment! sess tr i end bwd)))))
         (capture-segments! sess tr end ln bwd (cons gid acc)))))
 
+  ;; Embeds the seq-token rows ids into dst (m tokens in all).
+  (def- embed! ((sess rt/RtSession) (model QloraModel) (what str) (ids i64) (dst i64) (m i64) (seq i64)) -> any (!io !net !try)
+    (let ((c (qloramodel-cfg model)))
+      (must what (xf/xf-embed-fwd-v! sess (qloramodel-embed model) ids nil dst m (l3/l3config-dim c) seq seq nil
+                                     (l3/l3config-vocab c) 0))))
+  ;; Embeds the trainer's token batch into its first layer boundary.
+  (def- embed-batch! ((sess rt/RtSession) (tr QloraTrainer)) -> any (!io !net !try)
+    (let ((seq (qloratrainer-seq tr)))
+      (embed! sess (qloratrainer-model tr) "embed" (get (qloratrainer-buf tr) "tokens") (car (qloratrainer-bounds tr))
+              (fx* (qloratrainer-batch tr) seq) seq)))
+  ;; Emits forward, chunked loss with valid counts vc, and rematerialized backward eagerly.
+  (def- fwd-bwd! ((sess rt/RtSession) (tr QloraTrainer) (vc (list i64))) -> bool (!io !net !try)
+    (let ((ln (length (qloramodel-layers (qloratrainer-model tr)))))
+      (embed-batch! sess tr)
+      (emit-segment! sess tr 0 ln nil)
+      (seed-grad! sess tr vc)
+      (emit-segment! sess tr 0 ln t)))
+  ;; Runs one optimizer step: the captured graphs when they exist and no valid counts vc apply, else eagerly.
+  (def- run-step! ((sess rt/RtSession) (tr QloraTrainer) (vc (list i64))) -> bool (!io !net !try)
+    (if (and (null vc) (qloratrainer-use-graphs tr) (not (null (qloratrainer-graphs tr))))
+      (run-graphs! sess (qloratrainer-graphs tr))
+      (progn (fwd-bwd! sess tr vc) (emit-optim-step! sess (qloratrainer-model tr)))))
+
   ;; Builds all segmented CUDA Graphs for one full unmasked training step.
   (def- capture-step-graphs! ((sess rt/RtSession) (tr QloraTrainer)) -> (list i64) (!io !net !try)
-    (let* ((model (qloratrainer-model tr)) (c (qloramodel-cfg model))
-           (b (qloratrainer-batch tr)) (seq (qloratrainer-seq tr)) (m (fx* b seq))
-           (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
+    (let* ((model (qloratrainer-model tr)) (c (qloramodel-cfg model)) (d (l3/l3config-dim c)) (ln (l3/l3config-n-layers c))
            (buf (qloratrainer-buf tr))
            ;; Warm cuBLAS and XFORM PTX modules before capture so handles and plans exist outside recording.
            (_wx (must "warm xform" (xf/xf-cast! sess (get buf "d1") (get buf "d2") 1)))
            (_w (must "warm cublas" (xf/xf-gemm! sess (qloramodel-embed model) (qloramodel-lm-head model)
                                                 (get buf "logits") 1 1 1 d nil t -1 -1 -1 -1 -1 -1 1.0 0.0)))
            (_s (must "sync pre-capture" (rt/rt-sync sess)))
-           (g-emb (capture! sess (lambda ()
-                    (must "embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) (get buf "tokens") nil
-                                                      (car (qloratrainer-bounds tr)) m d seq seq nil v 0)))))
+           (g-emb (capture! sess (lambda () (embed-batch! sess tr))))
            (g-fwd (capture-segments! sess tr 0 ln nil nil))
            (g-loss (capture! sess (lambda () (seed-grad! sess tr nil))))
            (g-bwd (capture-segments! sess tr 0 ln t nil))
            (g-opt (capture! sess (lambda () (emit-optim-step! sess model)))))
       (append (list g-emb) g-fwd (list g-loss) g-bwd (list g-opt))))
+
+  ;; Conses a workspace spec (name dt n) for each space-separated name onto the reversed specs acc.
+  (def- ws-specs ((names str) (dt str) (n i64) (acc (list any))) -> (list any) (ws-specs-go (s/split-ws names) dt n acc))
+  ;; Accumulator of ws-specs.
+  (def- ws-specs-go ((names (list str)) (dt str) (n i64) (acc (list any))) -> (list any)
+    (if (null names) acc (ws-specs-go (cdr names) dt n (cons (list (car names) dt n) acc))))
 
   ;; Allocates a QloraTrainer with activation checkpointing and optional CUDA Graph capture.
   (def qlora-trainer-new! ((sess rt/RtSession) (model QloraModel) (batch i64) (seq i64) (use-graphs bool))
@@ -637,40 +647,32 @@
                           (warmup-modules! sess c qcfg m)
                           (let* ((rope (make-rope-tables! sess c (qloramodel-rope-scaling model) (_cu/imax seq 256)))
                                  (bounds (mru/alloc-bf16-list! sess "llama3_qlora: " (fx+ ln 1) (fx* m d) nil))
-                                 (toks (mru/alloc-cg! sess "llama3_qlora: " "i32" m))
-                                 (tgts (mru/alloc-cg! sess "llama3_qlora: " "i32" m))
+                                 (toks (alloc! sess "i32" m))
+                                 (tgts (alloc! sess "i32" m))
                                  (_zt (must "zero toks" (xf/xf-zero! sess toks m)))
                                  (_zg (must "zero tgts" (xf/xf-zero! sess tgts m)))
                                  (md (fx* m d)) (mq (fx* m qd)) (mk (fx* m kv)) (mf (fx* m f))
                                  (mh (fx* m (l3/l3config-n-heads c)))
                                  (ws (mru/alloc-ws! sess "llama3_qlora: "
-                                       (list (list "h" "f32" (fx* m r)) (list "g" "f32" (fx* m r))
-                                             (list "z1" "bf16" md) (list "inv1" "f32" m)
-                                             (list "q0" "bf16" mq) (list "k0" "bf16" mk) (list "v0" "bf16" mk)
-                                             (list "q" "bf16" mq) (list "k" "bf16" mk) (list "v" "bf16" mk)
-                                             (list "attn" "bf16" mq) (list "lse" "f32" mh) (list "attn-norm" "f32" (fx* 2 mh))
-                                             (list "merged" "bf16" mq) (list "o" "bf16" md)
-                                             (list "resid" "bf16" md) (list "z2" "bf16" md) (list "inv2" "f32" m)
-                                             (list "gate" "bf16" mf) (list "up" "bf16" mf) (list "act" "bf16" mf)
-                                             (list "mlp" "bf16" md) (list "dx" "bf16" md) (list "dact" "bf16" mf)
-                                             (list "dgate" "bf16" mf) (list "dup" "bf16" mf)
-                                             (list "d1" "bf16" md) (list "d2" "bf16" md) (list "d3" "bf16" md)
-                                             (list "dsum" "f32" md) (list "dres" "f32" md)
-                                             (list "dmerged" "bf16" mq) (list "dattn" "bf16" mq) (list "delta" "f32" mh)
-                                             (list "dq" "f32" mq) (list "dk" "f32" mk) (list "dv" "f32" mk)
-                                             (list "dq0" "bf16" mq) (list "dk0" "bf16" mk) (list "dv0" "bf16" mk)
-                                             (list "logits" "bf16" (fx* lm-ch v)) (list "loss" "f32" n-ch))
+                                       (reverse (->> (ws-specs "h g" "f32" (fx* m r) nil) (ws-specs "z1" "bf16" md) (ws-specs "inv1" "f32" m)
+                                                     (ws-specs "q0" "bf16" mq) (ws-specs "k0 v0" "bf16" mk)
+                                                     (ws-specs "q" "bf16" mq) (ws-specs "k v" "bf16" mk) (ws-specs "attn" "bf16" mq)
+                                                     (ws-specs "lse" "f32" mh) (ws-specs "attn-norm" "f32" (fx* 2 mh))
+                                                     (ws-specs "merged" "bf16" mq) (ws-specs "o resid z2" "bf16" md)
+                                                     (ws-specs "inv2" "f32" m) (ws-specs "gate up act" "bf16" mf)
+                                                     (ws-specs "mlp dx" "bf16" md) (ws-specs "dact dgate dup" "bf16" mf)
+                                                     (ws-specs "d1 d2 d3" "bf16" md) (ws-specs "dsum dres" "f32" md)
+                                                     (ws-specs "dmerged dattn" "bf16" mq) (ws-specs "delta" "f32" mh)
+                                                     (ws-specs "dq" "f32" mq) (ws-specs "dk dv" "f32" mk)
+                                                     (ws-specs "dq0" "bf16" mq) (ws-specs "dk0 dv0" "bf16" mk)
+                                                     (ws-specs "logits" "bf16" (fx* lm-ch v)) (ws-specs "loss" "f32" n-ch)))
                                        (put (put (put (put (map) "tokens" toks) "targets" tgts) "cos" (car rope)) "sin" (cdr rope))
                                        (append (list (car rope) (cdr rope) toks tgts) bounds)))
                                  (ev (cons (must "ev0" (stream/event-create! sess)) (must "ev1" (stream/event-create! sess))))
                                  (tr0 (make-qloratrainer model batch seq lm-ch n-ch use-graphs bounds (car ws) nil ev (cdr ws) nil))
                                  (gs (if use-graphs (capture-step-graphs! sess tr0) nil)))
                             (make-qloratrainer model batch seq lm-ch n-ch use-graphs bounds (car ws) gs ev (cdr ws) nil))))))
-      (if (eq (at res 0) 'ok)
-        (let* ((tr (at res 1))
-               (p (rt/rt-epoch-pop sess (qloratrainer-handles tr))))
-          (if (eq (car p) 'err) p (cons 'ok tr)))
-        (let ((_p (rt/rt-epoch-pop sess nil))) (cons 'err (str (at res 1)))))))
+      (l3/l3-epoch-end! sess res (if (eq (at res 0) 'ok) (qloratrainer-handles (at res 1)) nil))))
 
   ;; Releases all CUDA Graphs, events, and workspace slots owned by a QloraTrainer.
   (def qlora-trainer-free! ((sess rt/RtSession) (tr QloraTrainer)) -> bool (!io !net !try)
@@ -688,20 +690,13 @@
         (error (cat "llama3_qlora: batch length mismatch, expected " (str m))))
       (mru/update-i32-cg! sess "llama3_qlora: " (get buf "tokens") tokens)
       (mru/update-i32-cg! sess "llama3_qlora: " (get buf "targets") targets)
-      (make-qloratrainer (qloratrainer-model tr) (qloratrainer-batch tr) (qloratrainer-seq tr)
-                         (qloratrainer-lm-chunk tr) (qloratrainer-n-chunks tr) (qloratrainer-use-graphs tr)
-                         (qloratrainer-bounds tr) buf (qloratrainer-graphs tr) (qloratrainer-events tr)
-                         (qloratrainer-handles tr) nil)))
+      (qloratrainer-with-valid-counts tr nil)))
 
   ;; Updates tokens and masked targets (-100 ignored), returning a trainer with exact per-chunk valid counts.
   (def qlora-set-batch-masked! ((sess rt/RtSession) (tr QloraTrainer) (tokens (list i64)) (targets (list i64)))
     -> QloraTrainer (!io !fs !net !try)
-    (let* ((tr1 (qlora-set-batch! sess tr tokens targets))
-           (vc (mru/count-chunk-valid targets (qloratrainer-lm-chunk tr1) (qloratrainer-lm-chunk tr1) 0 nil)))
-      (make-qloratrainer (qloratrainer-model tr1) (qloratrainer-batch tr1) (qloratrainer-seq tr1)
-                         (qloratrainer-lm-chunk tr1) (qloratrainer-n-chunks tr1) (qloratrainer-use-graphs tr1)
-                         (qloratrainer-bounds tr1) (qloratrainer-buf tr1) (qloratrainer-graphs tr1)
-                         (qloratrainer-events tr1) (qloratrainer-handles tr1) vc)))
+    (let ((tr1 (qlora-set-batch! sess tr tokens targets)) (ch (qloratrainer-lm-chunk tr)))
+      (qloratrainer-with-valid-counts tr1 (mru/count-chunk-valid targets ch ch 0 nil))))
 
   ;; Computes exact mean loss across chunk loss slots weighted by valid token counts.
   (def- read-loss! ((sess rt/RtSession) (tr QloraTrainer)) -> f64 (!io !fs-ro !net !try)
@@ -718,41 +713,22 @@
 
   ;; Executes forward + chunked loss + rematerialized backward eagerly without stepping AdamW.
   (def qlora-fwd-bwd-only! ((sess rt/RtSession) (tr QloraTrainer)) -> (pair sym any) (!io !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
-                       (let* ((model (qloratrainer-model tr)) (c (qloramodel-cfg model))
-                              (b (qloratrainer-batch tr)) (seq (qloratrainer-seq tr)) (m (fx* b seq))
-                              (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
-                              (buf (qloratrainer-buf tr)))
-                         (must "embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) (get buf "tokens") nil
-                                                           (car (qloratrainer-bounds tr)) m d seq seq nil v 0))
-                         (emit-segment! sess tr 0 ln nil) (seed-grad! sess tr (qloratrainer-valid-counts tr))
-                         (emit-segment! sess tr 0 ln t) (must "sync fwd-bwd" (rt/rt-sync sess))
-                         (read-loss! sess tr))))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+    (l3/l3-result (xa-try (lambda ()
+      (fwd-bwd! sess tr (qloratrainer-valid-counts tr))
+      (must "sync fwd-bwd" (rt/rt-sync sess))
+      (read-loss! sess tr)))))
 
   ;; Executes one full QLoRA training step (fwd + bwd + grad-norm clip + AdamW); returns (ok . (loss . grad-norm)).
   (def qlora-step! ((sess rt/RtSession) (tr QloraTrainer) (lr f64)) -> (pair sym any) (!io !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
-                       (let* ((model (qloratrainer-model tr))
-                              (ostate (qloramodel-optim-state model))
-                              (_slr (if (not (f64< lr 0.0)) (must "set lr" (opt/optim-state-set! sess ostate "lr" lr)) nil))
-                              (can-graph (and (qloratrainer-use-graphs tr) (null (qloratrainer-valid-counts tr))
-                                              (not (null (qloratrainer-graphs tr))))))
-                         (if can-graph (run-graphs! sess (qloratrainer-graphs tr))
-                           (let* ((c (qloramodel-cfg model))
-                                  (b (qloratrainer-batch tr)) (seq (qloratrainer-seq tr)) (m (fx* b seq))
-                                  (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
-                                  (buf (qloratrainer-buf tr)))
-                             (must "embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) (get buf "tokens") nil
-                                                               (car (qloratrainer-bounds tr)) m d seq seq nil v 0))
-                             (emit-segment! sess tr 0 ln nil) (seed-grad! sess tr (qloratrainer-valid-counts tr))
-                             (emit-segment! sess tr 0 ln t) (emit-optim-step! sess model)))
-                         (must "sync step" (rt/rt-sync sess))
-                         (let* ((loss (read-loss! sess tr))
-                                (st-vals (must "optim read" (opt/optim-state-read! sess ostate))))
-                           (if (num/f64-finite-p loss) nil (error "non-finite training loss"))
-                           (cons loss (car st-vals))))))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+    (l3/l3-result (xa-try (lambda ()
+      (let ((ostate (qloramodel-optim-state (qloratrainer-model tr))))
+        (if (not (f64< lr 0.0)) (must "set lr" (opt/optim-state-set! sess ostate "lr" lr)) nil)
+        (run-step! sess tr (qloratrainer-valid-counts tr))
+        (must "sync step" (rt/rt-sync sess))
+        (let* ((loss (read-loss! sess tr))
+               (st-vals (must "optim read" (opt/optim-state-read! sess ostate))))
+          (if (num/f64-finite-p loss) nil (error "non-finite training loss"))
+          (cons loss (car st-vals))))))))
 
   ;; Collects wall-clock and CUDA-event step times for steps iterations.
   (def- bench-loop! ((sess rt/RtSession) (tr QloraTrainer) (rem i64) (wall (list f64)) (gpu (list f64)))
@@ -761,17 +737,7 @@
       (let* ((ev (qloratrainer-events tr))
              (t0 (mru/now-ms)))
         (must "ev0" (stream/event-record! sess (car ev) 0))
-        (if (and (qloratrainer-use-graphs tr) (not (null (qloratrainer-graphs tr))))
-          (run-graphs! sess (qloratrainer-graphs tr))
-          (let* ((model (qloratrainer-model tr)) (c (qloramodel-cfg model))
-                 (m (fx* (qloratrainer-batch tr) (qloratrainer-seq tr)))
-                 (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
-                 (buf (qloratrainer-buf tr)))
-            (must "embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) (get buf "tokens") nil
-                                              (car (qloratrainer-bounds tr)) m d (qloratrainer-seq tr)
-                                              (qloratrainer-seq tr) nil v 0))
-            (emit-segment! sess tr 0 ln nil) (seed-grad! sess tr nil) (emit-segment! sess tr 0 ln t)
-            (emit-optim-step! sess model)))
+        (run-step! sess tr nil)
         (must "ev1" (stream/event-record! sess (cdr ev) 0))
         (let* ((ms (must "elapsed" (stream/event-elapsed-ms! sess (car ev) (cdr ev))))
                (host (f64- (mru/now-ms) t0)))
@@ -780,7 +746,7 @@
   ;; Benchmarks warmup + steps iterations, returning (ok . (wall-ms gpu-ms loss peak-slot-bytes vram-used-bytes)).
   (def qlora-bench-steps! ((sess rt/RtSession) (tr QloraTrainer) (warmup i64) (steps i64))
     -> (pair sym any) (!io !fs-ro !net !try)
-    (let ((r (xa-try (lambda ()
+    (l3/l3-result (xa-try (lambda ()
                        (bench-loop! sess tr warmup nil nil) (must "reset peak" (rt/rt-reset-peak sess))
                        (let* ((samples (bench-loop! sess tr steps nil nil))
                               (wall (s/median-f64 (car samples))) (gpu (s/median-f64 (cdr samples)))
@@ -789,48 +755,28 @@
                               (vram-used (fx- (info-int info "vram_total") (info-int info "vram_free"))))
                          (if (num/f64-finite-p loss) nil (error "non-finite training loss"))
                          (list wall gpu loss peak-slot vram-used))))))
-      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
   ;; --- Adapter safetensors save / hot-reload / zero ---
 
-  ;; Collects (peft-key shape handle) entries for trainable projections in layer l.
-  (def- layer-save-entries ((l i64) (ps (list QloraProj)) (r i64) (acc (list any))) -> (list any)
-    (if (null ps) acc
-      (let ((p (car ps)))
-        (if (qloraproj-trainable p)
-          (layer-save-entries l (cdr ps) r
-            (cons (list (_cu/peft-key l (qloraproj-name p) "B") (list (qloraproj-n p) r) (qloraproj-b p))
-                  (cons (list (_cu/peft-key l (qloraproj-name p) "A") (list r (qloraproj-k p)) (qloraproj-a p)) acc)))
-          (layer-save-entries l (cdr ps) r acc)))))
-
-  ;; Collects all trainable adapter save entries across every layer.
-  (def- all-save-entries ((ls (list QloraLayer)) (r i64) (acc (list any))) -> (list any)
-    (if (null ls) (reverse acc)
-      (let ((ly (car ls)))
-        (all-save-entries (cdr ls) r (layer-save-entries (qloralayer-idx ly) (qloralayer-projs ly) r acc)))))
+  ;; Adapter save entries (peft-key shape handle), A before B, of the trainable projections.
+  (def- save-entries ((ps (list any)) (r i64) (acc (list any))) -> (list any)
+    (if (null ps) (reverse acc)
+      (let ((l (car (car ps))) ((p QloraProj) (cdr (car ps))))
+        (save-entries (cdr ps) r
+          (cons (list (_cu/peft-key l (qloraproj-name p) "B") (list (qloraproj-n p) r) (qloraproj-b p))
+                (cons (list (_cu/peft-key l (qloraproj-name p) "A") (list r (qloraproj-k p)) (qloraproj-a p)) acc))))))
 
   ;; Saves all trainable LoRA A/B tensors to a PEFT-compatible .safetensors file: (ok . total-bytes).
   (def qlora-save-adapter! ((sess rt/RtSession) (model QloraModel) (path str)) -> (pair sym any) (!io !net !try)
-    (let ((entries (all-save-entries (qloramodel-layers model) (qloraconfig-rank (qloramodel-qcfg model)) nil)))
-      (st/st-save! sess path entries)))
+    (st/st-save! sess path (save-entries (model-live model) (qloraconfig-rank (qloramodel-qcfg model)) nil)))
 
-  ;; Hot-reloads trainable LoRA A/B tensors from an open safetensors fid into one layer's live slots.
-  (def- load-layer-adapter! ((sess rt/RtSession) (fid i64) (l i64) (ps (list QloraProj))) -> bool (!io !net !try)
+  ;; Hot-reloads LoRA A/B tensors from an open safetensors fid into the live slots of the trainable projections ps.
+  (def- reload! ((sess rt/RtSession) (fid i64) (ps (list any))) -> bool (!io !net !try)
     (if (null ps) t
-      (let ((p (car ps)))
-        (if (qloraproj-trainable p)
-          (progn
-            (must "reload A" (st/st-load-into! sess fid (_cu/peft-key l (qloraproj-name p) "A") (qloraproj-a p) 0))
-            (must "reload B" (st/st-load-into! sess fid (_cu/peft-key l (qloraproj-name p) "B") (qloraproj-b p) 0)))
-          nil)
-        (load-layer-adapter! sess fid l (cdr ps)))))
-
-  ;; Hot-reloads all layers from an open safetensors fid.
-  (def- load-all-adapter! ((sess rt/RtSession) (fid i64) (ls (list QloraLayer))) -> bool (!io !net !try)
-    (if (null ls) t
-      (let ((ly (car ls)))
-        (load-layer-adapter! sess fid (qloralayer-idx ly) (qloralayer-projs ly))
-        (load-all-adapter! sess fid (cdr ls)))))
+      (let ((l (car (car ps))) ((p QloraProj) (cdr (car ps))))
+        (must "reload A" (st/st-load-into! sess fid (_cu/peft-key l (qloraproj-name p) "A") (qloraproj-a p) 0))
+        (must "reload B" (st/st-load-into! sess fid (_cu/peft-key l (qloraproj-name p) "B") (qloraproj-b p) 0))
+        (reload! sess fid (cdr ps)))))
 
   ;; Hot-reloads saved LoRA adapter weights from path directly into live GPU adapter slots.
   (def qlora-load-adapter! ((sess rt/RtSession) (model QloraModel) (path str)) -> (pair sym any) (!io !net !try)
@@ -838,113 +784,70 @@
       (if (eq (car o) 'err) o
         (let* ((fid (car (cdr o)))
                (res (xa-try (lambda ()
-                              (load-all-adapter! sess fid (qloramodel-layers model))
-                              (sync-all-shadows! sess (qloramodel-layers model) (qloraconfig-rank (qloramodel-qcfg model)))
+                              (reload! sess fid (model-live model))
+                              (sync-shadows! sess (model-live model) (qloraconfig-rank (qloramodel-qcfg model)))
                               (must "sync reload" (rt/rt-sync sess))
                               t)))
                (_c (st/st-close! sess fid)))
-          (if (eq (at res 0) 'ok) (cons 'ok t) (cons 'err (str (at res 1))))))))
+          (l3/l3-result res)))))
 
-  ;; Zeros all trainable B matrices of one layer so its LoRA contribution becomes identically 0.
-  (def- zero-layer-b! ((sess rt/RtSession) (ps (list QloraProj)) (r i64)) -> bool (!io !net !try)
+  ;; Zeros the B matrices of the trainable projections ps so their LoRA contribution becomes identically 0.
+  (def- zero-b! ((sess rt/RtSession) (ps (list any)) (r i64)) -> bool (!io !net !try)
     (if (null ps) t
-      (let ((p (car ps)))
-        (if (qloraproj-trainable p)
-          (progn (must "zero B" (xf/xf-zero! sess (qloraproj-b p) (fx* (qloraproj-n p) r)))
-            (must "zero B16" (xf/xf-zero! sess (qloraproj-b-bf16 p) (fx* (qloraproj-n p) r))))
-          nil)
-        (zero-layer-b! sess (cdr ps) r))))
+      (let* (((p QloraProj) (cdr (car ps))) (n (fx* (qloraproj-n p) r)))
+        (must "zero B" (xf/xf-zero! sess (qloraproj-b p) n))
+        (must "zero B16" (xf/xf-zero! sess (qloraproj-b-bf16 p) n))
+        (zero-b! sess (cdr ps) r))))
 
   ;; Zeros all trainable B matrices across every layer (restores exact frozen W4A16 base model).
   (def qlora-zero-adapter! ((sess rt/RtSession) (model QloraModel)) -> (pair sym any) (!io !net !try)
-    (let ((r (xa-try (lambda ()
-                       (zero-all-b! sess (qloramodel-layers model) (qloraconfig-rank (qloramodel-qcfg model)))
-                       (must "sync zero" (rt/rt-sync sess))
-                       t))))
-      (if (eq (at r 0) 'ok) (cons 'ok t) (cons 'err (str (at r 1))))))
-
-  ;; Walks all layers for qlora-zero-adapter!.
-  (def- zero-all-b! ((sess rt/RtSession) (ls (list QloraLayer)) (r i64)) -> bool (!io !net !try)
-    (if (null ls) t (progn (zero-layer-b! sess (qloralayer-projs (car ls)) r) (zero-all-b! sess (cdr ls) r))))
+    (l3/l3-result (xa-try (lambda ()
+      (zero-b! sess (model-live model) (qloraconfig-rank (qloramodel-qcfg model)))
+      (must "sync zero" (rt/rt-sync sess))
+      t))))
 
   ;; --- Live KV-cached greedy generation (supports base B=0 and trained QLoRA adapters) ---
-
-  ;; Runs one prefill layer over plen prompt tokens and populates its KV cache.
-  (def- gen-prefill-layer! ((sess rt/RtSession) (model QloraModel) (ly QloraLayer) (kc i64) (vc i64)
-                            (buf (map str i64)) (plen i64) (max-seq i64)) -> bool (!io !net !try)
-    (let* ((c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model))
-           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
-           (eps (l3/l3config-eps c)) (ps (qloralayer-projs ly)) (x (get buf "x")) (z1 (get buf "z1")))
-      (must "prefill norm1" (xf/xf-rmsnorm-fwd! sess x (qloralayer-attn-norm ly) z1 nil plen d eps))
-      (proj-fwd! sess buf qcfg (nth 0 ps) z1 (get buf "q0") plen)
-      (proj-fwd! sess buf qcfg (nth 1 ps) z1 (get buf "k0") plen)
-      (proj-fwd! sess buf qcfg (nth 2 ps) z1 (get buf "v0") plen) (rotate! sess c 1 plen buf nil nil)
-      (rotate! sess c 1 plen buf nil t)
-      (mru/copy-kv-prefill! sess "llama3_qlora: " (get buf "k") kc 0 (l3/l3config-n-kv c) plen max-seq dh)
-      (mru/copy-kv-prefill! sess "llama3_qlora: " (get buf "v") vc 0 (l3/l3config-n-kv c) plen max-seq dh)
-      (must "prefill flash" (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v")
-                                                   (get buf "attn") (get buf "lse") 0
-                                                   1 (l3/l3config-n-heads c) (l3/l3config-n-kv c)
-                                                   plen plen dh (f64/ 1.0 (f64sqrt (f64 dh))) t))
-      (relayout! sess c 1 plen (get buf "attn") (get buf "merged") t)
-      (proj-fwd! sess buf qcfg (nth 3 ps) (get buf "merged") (get buf "o") plen)
-      (mru/add-resid! sess "llama3_qlora: " x (get buf "o") (get buf "resid") plen d)
-      (must "prefill norm2" (xf/xf-rmsnorm-fwd! sess (get buf "resid") (qloralayer-ffn-norm ly) z1 nil plen d eps))
-      (proj-fwd! sess buf qcfg (nth 4 ps) z1 (get buf "gate") plen)
-      (proj-fwd! sess buf qcfg (nth 5 ps) z1 (get buf "up") plen)
-      (must "prefill swiglu" (xf/xf-swiglu-fwd! sess (get buf "gate") (get buf "up") (get buf "act") plen f f))
-      (proj-fwd! sess buf qcfg (nth 6 ps) (get buf "act") (get buf "o") plen)
-      (mru/add-resid! sess "llama3_qlora: " (get buf "resid") (get buf "o") x plen d)))
-
-  ;; Runs prefill across every layer.
-  (def- gen-prefill-layers! ((sess rt/RtSession) (model QloraModel) (ls (list QloraLayer)) (kcs (list i64))
-                             (vcs (list i64)) (buf (map str i64)) (plen i64) (max-seq i64)) -> bool (!io !net !try)
-    (if (null ls) t
-      (progn (gen-prefill-layer! sess model (car ls) (car kcs) (car vcs) buf plen max-seq)
-        (gen-prefill-layers! sess model (cdr ls) (cdr kcs) (cdr vcs) buf plen max-seq))))
 
   ;; Runs one single-token decode layer using KV cache append + fused GQA decode attention.
   (def- gen-decode-layer! ((sess rt/RtSession) (model QloraModel) (ly QloraLayer) (kc i64) (vc i64)
                            (buf (map str i64)) (max-seq i64)) -> bool (!io !net !try)
-    (let* ((c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model))
-           (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c))
-           (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
-           (eps (l3/l3config-eps c)) (ps (qloralayer-projs ly))
-           (x (get buf "dx1")) (z1 (get buf "dz1")) (qkv (get buf "qkv1")))
-      (must "dec norm1" (xf/xf-rmsnorm-fwd! sess x (qloralayer-attn-norm ly) z1 nil 1 d eps))
-      (proj-fwd! sess buf qcfg (nth 0 ps) z1 (get buf "dq1") 1)
-      (proj-fwd! sess buf qcfg (nth 1 ps) z1 (get buf "dk1") 1)
-      (proj-fwd! sess buf qcfg (nth 2 ps) z1 (get buf "dv1") 1)
-      (must "pack q" (xf/xf-cast! sess (get buf "dq1") (xf/xf-at qkv 0) qd))
-      (must "pack k" (xf/xf-cast! sess (get buf "dk1") (xf/xf-at qkv qd) kv))
-      (must "pack v" (xf/xf-cast! sess (get buf "dv1") (xf/xf-at qkv (fx+ qd kv)) kv))
-      (must "kv append" (xf/xf-kv-append! sess qkv nil (get buf "qrot1") kc vc (get buf "cos") (get buf "sin")
-                                          (get buf "pos") 1 1 (l3/l3config-n-heads c) (l3/l3config-n-kv c)
-                                          dh max-seq (fx+ qd (fx* 2 kv)) t))
-      (must "dec attn" (xf/xf-decode-attn! sess (get buf "qrot1") kc vc (get buf "mrg1") (get buf "pos")
-                                           1 1 (l3/l3config-n-heads c) (l3/l3config-n-kv c)
-                                           dh max-seq (f64/ 1.0 (f64sqrt (f64 dh)))))
-      (proj-fwd! sess buf qcfg (nth 3 ps) (get buf "mrg1") (get buf "do1") 1)
-      (mru/add-resid! sess "llama3_qlora: " x (get buf "do1") (get buf "dres1") 1 d)
-      (must "dec norm2" (xf/xf-rmsnorm-fwd! sess (get buf "dres1") (qloralayer-ffn-norm ly) z1 nil 1 d eps))
-      (proj-fwd! sess buf qcfg (nth 4 ps) z1 (get buf "dg1") 1)
-      (proj-fwd! sess buf qcfg (nth 5 ps) z1 (get buf "du1") 1)
-      (must "dec swiglu" (xf/xf-swiglu-fwd! sess (get buf "dg1") (get buf "du1") (get buf "da1") 1 f f))
-      (proj-fwd! sess buf qcfg (nth 6 ps) (get buf "da1") (get buf "do1") 1)
-      (mru/add-resid! sess "llama3_qlora: " (get buf "dres1") (get buf "do1") x 1 d)))
+    (let* ((c (qloramodel-cfg model)) (qcfg (qloramodel-qcfg model)) (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c))
+           (nh (l3/l3config-n-heads c)) (nkv (l3/l3config-n-kv c)) (dh (l3/l3config-head-dim c)) (x (get buf "x")) (qkv (get buf "qkv")))
+      (must "dec norm1" (xf/xf-rmsnorm-fwd! sess x (qloralayer-attn-norm ly) (get buf "z1") nil 1 d (l3/l3config-eps c)))
+      (proj-fwd! sess buf qcfg ly 0 "z1" "q0" 1)
+      (proj-fwd! sess buf qcfg ly 1 "z1" "k0" 1)
+      (proj-fwd! sess buf qcfg ly 2 "z1" "v0" 1)
+      (must "pack q" (xf/xf-cast! sess (get buf "q0") (xf/xf-at qkv 0) qd))
+      (must "pack k" (xf/xf-cast! sess (get buf "k0") (xf/xf-at qkv qd) kv))
+      (must "pack v" (xf/xf-cast! sess (get buf "v0") (xf/xf-at qkv (fx+ qd kv)) kv))
+      (must "kv append" (xf/xf-kv-append! sess qkv nil (get buf "q") kc vc (get buf "cos") (get buf "sin")
+                                          (get buf "pos") 1 1 nh nkv dh max-seq (fx+ qd (fx* 2 kv)) t))
+      (must "dec attn" (xf/xf-decode-attn! sess (get buf "q") kc vc (get buf "merged") (get buf "pos")
+                                           1 1 nh nkv dh max-seq (f64/ 1.0 (f64sqrt (f64 dh)))))
+      (proj-fwd! sess buf qcfg ly 3 "merged" "o" 1)
+      (mru/add-resid! sess "llama3_qlora: " x (get buf "o") (get buf "resid") 1 d)
+      (ffn-fwd! sess c qcfg ly buf 1 "z1" nil "dec norm2" "dec swiglu")
+      (gen-down! sess c qcfg ly buf 1)))
 
-  ;; Runs single-token decode across every layer.
-  (def- gen-decode-layers! ((sess rt/RtSession) (model QloraModel) (ls (list QloraLayer)) (kcs (list i64))
-                            (vcs (list i64)) (buf (map str i64)) (max-seq i64)) -> bool (!io !net !try)
+  ;; Runs every layer over the plen prompt tokens, populating its KV cache, or over one decode token when plen is 0.
+  (def- gen-layers! ((sess rt/RtSession) (model QloraModel) (ls (list QloraLayer)) (kcs (list i64))
+                     (vcs (list i64)) (buf (map str i64)) (plen i64) (max-seq i64)) -> bool (!io !net !try)
     (if (null ls) t
-      (progn (gen-decode-layer! sess model (car ls) (car kcs) (car vcs) buf max-seq)
-        (gen-decode-layers! sess model (cdr ls) (cdr kcs) (cdr vcs) buf max-seq))))
+      (progn
+        (if (fx= plen 0)
+          (gen-decode-layer! sess model (car ls) (car kcs) (car vcs) buf max-seq)
+          (block-ops! sess model (car ls) (get buf "x") 0 1 plen buf (car kcs) (car vcs) max-seq))
+        (gen-layers! sess model (cdr ls) (cdr kcs) (cdr vcs) buf plen max-seq))))
+
+  ;; Workspace of a decode step: each buffer k of ks replaced by its one-token slot "d.k".
+  (def- decode-bufs ((buf (map str i64)) (ks (list str))) -> (map str i64)
+    (if (null ks) buf (decode-bufs (put buf (car ks) (get buf (cat "d." (car ks)))) (cdr ks))))
 
   ;; Computes greedy argmax token from hidden state h-tok [1, D].
   (def- sample-argmax! ((sess rt/RtSession) (model QloraModel) (buf (map str i64)) (h-tok any))
     -> i64 (!io !fs-ro !net !try)
     (let* ((c (qloramodel-cfg model)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
-           (z1 (get buf "dz1")) (logits (get buf "logits1")) (tok (get buf "tok1")))
+           (z1 (get buf "z1")) (logits (get buf "logits")) (tok (get buf "tok")))
       (must "gen final norm" (xf/xf-rmsnorm-fwd! sess h-tok (qloramodel-final-norm model) z1 nil 1 d (l3/l3config-eps c)))
       (must "gen lm head" (xf/xf-gemm! sess z1 (qloramodel-lm-head model) logits 1 1 v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
       (must "gen argmax" (xf/xf-argmax! sess logits tok 1 v 1 nil 0))
@@ -955,12 +858,11 @@
                           (buf (map str i64)) (max-seq i64) (cur-tok i64) (rem i64)
                           (stops (list i64)) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
     (if (or (fx<= rem 0) (_cu/stop-p cur-tok stops)) (reverse acc)
-      (let* ((c (qloramodel-cfg model)) (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)))
-        (must "dec embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) (get buf "tok1") nil
-                                              (get buf "dx1") 1 d 1 1 nil v 0))
-        (gen-decode-layers! sess model (qloramodel-layers model) kcs vcs buf max-seq)
+      (progn
+        (embed! sess model "dec embed" (get buf "tok") (get buf "x") 1 1)
+        (gen-layers! sess model (qloramodel-layers model) kcs vcs buf 0 max-seq)
         (must "pos advance" (xf/xf-pos-advance! sess (get buf "pos") 1))
-        (let ((next-tok (sample-argmax! sess model buf (get buf "dx1"))))
+        (let ((next-tok (sample-argmax! sess model buf (get buf "x"))))
           (gen-decode-loop! sess model kcs vcs buf max-seq next-tok (fx- rem 1) stops (cons next-tok acc))))))
 
   ;; Runs KV-cached greedy generation with the model's live W4A16 + LoRA weights: (ok . generated-ids).
@@ -970,39 +872,33 @@
            (max-seq (fx+ plen (_cu/imax 1 max-new)))
            (c (qloramodel-cfg model)) (r (qloraconfig-rank (qloramodel-qcfg model)))
            (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c)) (f (l3/l3config-ffn c))
-           (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
+           (ln (l3/l3config-n-layers c)) (pd (fx* plen d)) (pq (fx* plen qd)) (pk (fx* plen kv))
            (_e (must "gen epoch push" (rt/rt-epoch-push sess)))
            (res (xa-try (lambda ()
                           (if (or (fx< plen 1) (fx< max-new 1)) (error "prompt and max-new must be >= 1") nil)
                           (let* ((rope (make-rope-tables! sess c (qloramodel-rope-scaling model) max-seq))
                                  (ids (mru/upload-i32! sess "llama3_qlora: " prompt))
-                                 (pos (mru/alloc-cg! sess "llama3_qlora: " "i32" 1))
+                                 (pos (alloc! sess "i32" 1))
                                  (_sp (must "set pos" (xf/xf-pos-set! sess pos plen)))
                                  (kcs (mru/alloc-bf16-list! sess "llama3_qlora: " ln (fx* kv max-seq) nil))
                                  (vcs (mru/alloc-bf16-list! sess "llama3_qlora: " ln (fx* kv max-seq) nil))
                                  (ws (mru/alloc-ws! sess "llama3_qlora: "
-                                       (list (list "h" "f32" (fx* plen r)) (list "h1" "f32" r)
-                                             (list "x" "bf16" (fx* plen d)) (list "z1" "bf16" (fx* plen d))
-                                             (list "q0" "bf16" (fx* plen qd)) (list "k0" "bf16" (fx* plen kv))
-                                             (list "v0" "bf16" (fx* plen kv)) (list "q" "bf16" (fx* plen qd))
-                                             (list "k" "bf16" (fx* plen kv)) (list "v" "bf16" (fx* plen kv))
-                                             (list "attn" "bf16" (fx* plen qd)) (list "lse" "f32" (fx* plen (l3/l3config-n-heads c)))
-                                             (list "merged" "bf16" (fx* plen qd)) (list "o" "bf16" (fx* plen d))
-                                             (list "resid" "bf16" (fx* plen d)) (list "gate" "bf16" (fx* plen f))
-                                             (list "up" "bf16" (fx* plen f)) (list "act" "bf16" (fx* plen f))
-                                             (list "dx1" "bf16" d) (list "dz1" "bf16" d) (list "dres1" "bf16" d)
-                                             (list "dq1" "bf16" qd) (list "dk1" "bf16" kv) (list "dv1" "bf16" kv)
-                                             (list "qkv1" "bf16" (fx+ qd (fx* 2 kv))) (list "qrot1" "bf16" qd)
-                                             (list "mrg1" "bf16" qd) (list "do1" "bf16" d)
-                                             (list "dg1" "bf16" f) (list "du1" "bf16" f) (list "da1" "bf16" f)
-                                             (list "logits1" "bf16" v) (list "tok1" "i32" 1))
+                                       (reverse (->> (ws-specs "h" "f32" (fx* plen r) nil) (ws-specs "d.h" "f32" r)
+                                                     (ws-specs "x z1" "bf16" pd) (ws-specs "q0" "bf16" pq) (ws-specs "k0 v0" "bf16" pk)
+                                                     (ws-specs "q" "bf16" pq) (ws-specs "k v" "bf16" pk) (ws-specs "attn" "bf16" pq)
+                                                     (ws-specs "lse" "f32" (fx* plen (l3/l3config-n-heads c)))
+                                                     (ws-specs "merged" "bf16" pq) (ws-specs "o resid" "bf16" pd)
+                                                     (ws-specs "gate up act" "bf16" (fx* plen f)) (ws-specs "d.x d.z1 d.resid" "bf16" d)
+                                                     (ws-specs "d.q0" "bf16" qd) (ws-specs "d.k0 d.v0" "bf16" kv)
+                                                     (ws-specs "qkv" "bf16" (fx+ qd (fx* 2 kv))) (ws-specs "d.q d.merged" "bf16" qd)
+                                                     (ws-specs "d.o" "bf16" d) (ws-specs "d.gate d.up d.act" "bf16" f)
+                                                     (ws-specs "logits" "bf16" (l3/l3config-vocab c)) (ws-specs "tok" "i32" 1)))
                                        (put (put (put (map) "cos" (car rope)) "sin" (cdr rope)) "pos" pos) nil))
-                                 (buf (car ws)) (buf1 (put buf "h" (get buf "h1"))))
-                            (must "prefill embed" (xf/xf-embed-fwd-v! sess (qloramodel-embed model) ids nil
-                                                                      (get buf "x") plen d plen plen nil v 0))
-                            (gen-prefill-layers! sess model (qloramodel-layers model) kcs vcs buf plen max-seq)
+                                 (buf (car ws)) (buf1 (decode-bufs buf (s/split-ws "h x z1 resid q0 k0 v0 q merged o gate up act"))))
+                            (embed! sess model "prefill embed" ids (get buf "x") plen plen)
+                            (gen-layers! sess model (qloramodel-layers model) kcs vcs buf plen max-seq)
                             (let ((first-tok (sample-argmax! sess model buf1 (xf/xf-at (get buf "x") (fx* (fx- plen 1) d)))))
                               (gen-decode-loop! sess model kcs vcs buf1 max-seq first-tok (fx- max-new 1)
                                                 stop-tokens (list first-tok)))))))
            (_p (rt/rt-epoch-pop sess nil)))
-      (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1)))))))
+      (l3/l3-result res))))

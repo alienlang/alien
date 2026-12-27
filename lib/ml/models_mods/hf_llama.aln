@@ -108,10 +108,6 @@
       (ph/rng-key (car seed) (cdr seed))
       (ph/rng-key-from-int seed)))
 
-  ;; Returns a realized pure f32 Tensor of ones with the given shape.
-  (def- pure-ones-f32 ((shape (list i64))) -> ten/Tensor
-    (ten/ml-eval-pure (ten/tensor-ones shape 'f32)))
-
   ;; Normalizes token-ids (rank-2 Tensor, rank-1 Tensor, or list of i64) into a rank-2 (B, T) Tensor.
   (def- normalize-token-ids ((token-ids any)) -> ten/Tensor
     (cond
@@ -201,38 +197,48 @@
 
   ;; HuggingFace Llama parameter initialization and LoRA helper
 
-  ;; Initializes one Llama transformer layer's HuggingFace-keyed weights into params.
-  (def- init-llama-layers-loop ((cfg LlamaConfig) (key (pair i64 i64))
-                                (li i64) (n-layers i64)
+  ;; Conses the spec (key . (n) or (n k)) of tensor p + name onto specs; k = 0 marks a 1D tensor.
+  (def- spec ((p str) (name str) (n i64) (k i64) (specs (list any))) -> (list any)
+    (cons (cons (cat p name) (if (fx= k 0) (list n) (list n k))) specs))
+
+  ;; Key/value projection width: KV heads times head dimension.
+  (def- kv-width ((cfg LlamaConfig)) -> i64
+    (fx* (llamaconfig-n-kv-heads cfg) (fx/ (llamaconfig-hidden-size cfg) (llamaconfig-n-heads cfg))))
+
+  ;; Specs of the nine weights of the layer with key prefix p, in initialization order.
+  (def- layer-specs ((cfg LlamaConfig) (p str)) -> (list any)
+    (let ((d (llamaconfig-hidden-size cfg)) (inter (llamaconfig-intermediate-size cfg)) (kv (kv-width cfg)))
+      (->> (spec p ".mlp.down_proj.weight" d inter nil)
+           (spec p ".mlp.up_proj.weight" inter d)
+           (spec p ".mlp.gate_proj.weight" inter d)
+           (spec p ".post_attention_layernorm.weight" d 0)
+           (spec p ".self_attn.o_proj.weight" d d)
+           (spec p ".self_attn.v_proj.weight" kv d)
+           (spec p ".self_attn.k_proj.weight" kv d)
+           (spec p ".self_attn.q_proj.weight" d d)
+           (spec p ".input_layernorm.weight" d 0))))
+
+  ;; Initializes the tensors of specs into params: ones for 1D norms, else normal draws from stream s of key with deviation
+  ;; 0.02, or resid-std for the residual projections o_proj (s = 3) and down_proj (s = 6).
+  (def- init-specs ((specs (list any)) (key (pair i64 i64)) (s i64) (resid-std f64) (params (map str ten/Tensor)))
+    -> (map str ten/Tensor)
+    (if (null specs)
+      params
+      (let* ((sp (car specs)) (sh (cdr sp)) (norm (null (cdr sh))))
+        (init-specs (cdr specs) key (if norm s (fx+ s 1)) resid-std
+                    (put params (car sp)
+                         (if norm
+                           (ten/ml-eval-pure (ten/tensor-ones sh 'f32))
+                           (nn/init-normal-tensor (ph/rng-split key s) sh (if (or (fx= s 3) (fx= s 6)) resid-std 0.02))))))))
+
+  ;; Initializes the HuggingFace-keyed weights of layers li..n-layers-1 into params.
+  (def- init-llama-layers-loop ((cfg LlamaConfig) (key (pair i64 i64)) (li i64) (n-layers i64)
                                 (params (map str ten/Tensor))) -> (map str ten/Tensor)
     (if (fx>= li n-layers)
       params
-      (let* ((d (llamaconfig-hidden-size cfg))
-             (inter (llamaconfig-intermediate-size cfg))
-             (nh (llamaconfig-n-heads cfg))
-             (nkv (llamaconfig-n-kv-heads cfg))
-             (dh (fx/ d nh))
-             (kv-dim (fx* nkv dh))
-             (resid-std (f64/ 0.02 (f64sqrt (f64 (fx* 2 (if (fx> n-layers 0) n-layers 1))))))
-             (lkey (ph/rng-split key (fx+ 10 li)))
-             (p (cat "model.layers." (str li)))
-             (p1 (put params (cat p ".input_layernorm.weight") (pure-ones-f32 (list d))))
-             (p2 (put p1 (cat p ".self_attn.q_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 0) (list d d) 0.02)))
-             (p3 (put p2 (cat p ".self_attn.k_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 1) (list kv-dim d) 0.02)))
-             (p4 (put p3 (cat p ".self_attn.v_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 2) (list kv-dim d) 0.02)))
-             (p5 (put p4 (cat p ".self_attn.o_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 3) (list d d) resid-std)))
-             (p6 (put p5 (cat p ".post_attention_layernorm.weight") (pure-ones-f32 (list d))))
-             (p7 (put p6 (cat p ".mlp.gate_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 4) (list inter d) 0.02)))
-             (p8 (put p7 (cat p ".mlp.up_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 5) (list inter d) 0.02)))
-             (p9 (put p8 (cat p ".mlp.down_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 6) (list d inter) resid-std))))
-        (init-llama-layers-loop cfg key (fx+ li 1) n-layers p9))))
+      (init-llama-layers-loop cfg key (fx+ li 1) n-layers
+        (init-specs (layer-specs cfg (cat "model.layers." (str li))) (ph/rng-split key (fx+ 10 li)) 0
+                    (f64/ 0.02 (f64sqrt (f64 (fx* 2 n-layers)))) params))))
 
   ;; Initializes a canonical HuggingFace Llama parameter map deterministically from cfg and seed.
   (def llama-init-params ((cfg LlamaConfig) (seed any)) -> (map str ten/Tensor)
@@ -240,15 +246,14 @@
            (key (seed-to-key seed))
            (v (llamaconfig-vocab-size cfg))
            (d (llamaconfig-hidden-size cfg))
-           (nl (llamaconfig-n-layers cfg))
            (embed (nn/init-normal-tensor (ph/rng-split key 0) (list v d) 0.02))
-           (norm-w (pure-ones-f32 (list d)))
+           (norm-w (ten/ml-eval-pure (ten/tensor-ones (list d) 'f32)))
            (base0 (put (put (map) "model.embed_tokens.weight" embed) "model.norm.weight" norm-w))
            (base1 (if (llamaconfig-tie-word-embeddings cfg)
                     base0
                     (put base0 "lm_head.weight"
                          (nn/init-normal-tensor (ph/rng-split key 1) (list v d) 0.02)))))
-      (init-llama-layers-loop cfg key 0 nl base1)))
+      (init-llama-layers-loop cfg key 0 (llamaconfig-n-layers cfg) base1)))
 
   ;; Builds a validated LoRA config for q_proj, v_proj, and optionally gate_proj.
   (def llama-default-lora-config ((rank i64) (alpha f64) (include-gate-proj bool)) -> lora/LoraConfig
@@ -315,77 +320,33 @@
                       (if (llamaconfig-tie-word-embeddings cfg) "true" "false"))))
       (ckpt/safetensors-save path out-map meta)))
 
-  ;; Validates presence and exact shape of one tensor from raw and inserts it into dst.
-  (def- load-checked-tensor ((raw (map str ten/Tensor)) (k str) (exp-shape (list i64))
-                             (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (not (has raw k))
-      (cons 'err (cat "llama-load-hf-safetensors: missing key " k))
-      (let* ((w (get raw k))
-             (sh (ten/tensor-shape w)))
-        (if (equal sh exp-shape)
-          (cons 'ok (put dst k w))
-          (cons 'err (cat "llama-load-hf-safetensors: shape mismatch for " k
-                          " expected " (format-sexp exp-shape)
-                          " got " (format-sexp sh)))))))
+  ;; Moves the tensors of specs from raw into the (ok . map) acc after checking their shapes, skipping absent ones when opt.
+  ;; Stops at the first error and passes an (err . message) acc through.
+  (def- load-specs ((raw (map str ten/Tensor)) (opt bool) (specs (list any)) (acc (pair sym any))) -> (pair sym any)
+    (if (or (null specs) (eq (car acc) 'err))
+      acc
+      (let* ((k (car (car specs))) (exp (cdr (car specs))) (w (map-get-or raw k nil)))
+        (load-specs raw opt (cdr specs)
+          (cond
+            ((and opt (null w)) acc)
+            ((null w) (cons 'err (cat "llama-load-hf-safetensors: missing key " k)))
+            ((equal (ten/tensor-shape w) exp) (cons 'ok (put (cdr acc) k w)))
+            (t (cons 'err (cat "llama-load-hf-safetensors: shape mismatch for " k " expected " (format-sexp exp)
+                               " got " (format-sexp (ten/tensor-shape w))))))))))
 
-  ;; Applies a list of (key . expected-shape) specs into dst, stopping on first error.
-  (def- load-specs-loop ((raw (map str ten/Tensor))
-                         (specs (list (pair str (list i64))))
-                         (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (null specs)
-      (cons 'ok dst)
-      (let* ((sp (car specs))
-             (res (load-checked-tensor raw (car sp) (cdr sp) dst)))
-        (if (eq (car res) 'err)
-          res
-          (load-specs-loop raw (cdr specs) (cdr res))))))
-
-  ;; Validates and retains optional HF attention biases without changing bias-free checkpoints.
-  (def- load-attn-biases ((raw (map str ten/Tensor)) (specs (list (pair str (list i64))))
-                         (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (null specs)
-      (cons 'ok dst)
-      (let* ((spec (car specs))
-             (key (car spec)))
-        (if (not (has raw key))
-          (load-attn-biases raw (cdr specs) dst)
-          (let ((res (load-checked-tensor raw key (cdr spec) dst)))
-            (if (eq (car res) 'err)
-              res
-              (load-attn-biases raw (cdr specs) (cdr res))))))))
-
-  ;; Loads and validates all Llama transformer layer weights for layers li .. n-layers - 1.
-  (def- load-llama-layers-loop ((cfg LlamaConfig) (raw (map str ten/Tensor))
-                                (li i64) (n-layers i64)
-                                (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (fx>= li n-layers)
-      (cons 'ok dst)
-      (let* ((d (llamaconfig-hidden-size cfg))
-             (inter (llamaconfig-intermediate-size cfg))
-             (nh (llamaconfig-n-heads cfg))
-             (nkv (llamaconfig-n-kv-heads cfg))
-             (kv-dim (fx* nkv (fx/ d nh)))
-             (p (cat "model.layers." (str li)))
-             (specs (list (cons (cat p ".input_layernorm.weight") (list d))
-                          (cons (cat p ".self_attn.q_proj.weight") (list d d))
-                          (cons (cat p ".self_attn.k_proj.weight") (list kv-dim d))
-                          (cons (cat p ".self_attn.v_proj.weight") (list kv-dim d))
-                          (cons (cat p ".self_attn.o_proj.weight") (list d d))
-                          (cons (cat p ".post_attention_layernorm.weight") (list d))
-                          (cons (cat p ".mlp.gate_proj.weight") (list inter d))
-                          (cons (cat p ".mlp.up_proj.weight") (list inter d))
-                          (cons (cat p ".mlp.down_proj.weight") (list d inter))))
-             (res (load-specs-loop raw specs dst)))
-        (if (eq (car res) 'err)
-          res
-          (let* ((bias-specs (list (cons (cat p ".self_attn.q_proj.bias") (list d))
-                                   (cons (cat p ".self_attn.k_proj.bias") (list kv-dim))
-                                   (cons (cat p ".self_attn.v_proj.bias") (list kv-dim))
-                                   (cons (cat p ".self_attn.o_proj.bias") (list d))))
-                 (with-biases (load-attn-biases raw bias-specs (cdr res))))
-            (if (eq (car with-biases) 'err)
-              with-biases
-              (load-llama-layers-loop cfg raw (fx+ li 1) n-layers (cdr with-biases))))))))
+  ;; Loads all weights and any optional attention biases of layers li..n-layers-1 from raw into acc as in load-specs.
+  (def- load-llama-layers-loop ((cfg LlamaConfig) (raw (map str ten/Tensor)) (li i64) (n-layers i64) (acc (pair sym any)))
+    -> (pair sym any)
+    (if (or (fx>= li n-layers) (eq (car acc) 'err))
+      acc
+      (let ((d (llamaconfig-hidden-size cfg)) (kv (kv-width cfg)) (p (cat "model.layers." (str li))))
+        (load-llama-layers-loop cfg raw (fx+ li 1) n-layers
+          (load-specs raw t
+            (->> (spec p ".self_attn.o_proj.bias" d 0 nil)
+                 (spec p ".self_attn.v_proj.bias" kv 0)
+                 (spec p ".self_attn.k_proj.bias" kv 0)
+                 (spec p ".self_attn.q_proj.bias" d 0))
+            (load-specs raw nil (layer-specs cfg p) acc))))))
 
   ;; Loads a HuggingFace Llama .safetensors file and validates all canonical keys and shapes.
   (def llama-load-hf-safetensors ((path str) (cfg LlamaConfig)) -> (pair sym any) (!fs-ro !try)
@@ -402,16 +363,12 @@
     (let* ((v (llamaconfig-vocab-size cfg))
            (d (llamaconfig-hidden-size cfg))
            (tied (llamaconfig-tie-word-embeddings cfg))
-           (base-specs (list (cons "model.embed_tokens.weight" (list v d))
-                             (cons "model.norm.weight" (list d))))
-           (top-specs (if (or (not tied) (has params "lm_head.weight"))
-                        (append base-specs (list (cons "lm_head.weight" (list v d))))
-                        base-specs))
-           (top-res (load-specs-loop params top-specs (map))))
-      (if (eq (car top-res) 'err)
-        top-res
-        (load-llama-layers-loop cfg params 0 (llamaconfig-n-layers cfg)
-          (if tied (del (cdr top-res) "lm_head.weight") (cdr top-res))))))
+           (top (->> (load-specs params nil
+                                 (spec "model" ".embed_tokens.weight" v d (spec "model" ".norm.weight" d 0 nil))
+                                 (cons 'ok (map)))
+                     (load-specs params tied (spec "lm_head" ".weight" v d nil)))))
+      (load-llama-layers-loop cfg params 0 (llamaconfig-n-layers cfg)
+        (if (and tied (eq (car top) 'ok)) (cons 'ok (del (cdr top) "lm_head.weight")) top))))
 
   ;; Pre-allocated KV-cache helpers
 
@@ -448,20 +405,29 @@
         (let ((pad (ten/tensor-zeros (list b nkv (fx- max-seq tlen) dh) dt)))
           (ops/t-concat (list kv-4d pad) 2)))))
 
-  ;; Replaces one position with a single concat and takes the active prefix as a view. Both outputs share the replacement node, and the input cache remains immutable.
-  (def- kv-step-update ((buf-4d ten/Tensor) (new-4d ten/Tensor) (past-len i64) (max-seq i64))
-    -> (pair ten/Tensor ten/Tensor)
-    (let* ((end-pos (fx+ past-len 1))
-           (tail (if (fx< end-pos max-seq) (list (ten/t-slice buf-4d 2 end-pos max-seq)) nil))
-           (suffix (cons new-4d tail))
-           (prefix (cond
-                     ((fx= past-len 0) nil)
-                     ((fx= (_cu/nth-i64 (ten/tensor-shape buf-4d) 2) past-len) buf-4d)
-                     (t (ten/t-slice buf-4d 2 0 past-len))))
-           (parts (if (null prefix) suffix (cons prefix suffix)))
-           (full (if (null (cdr parts)) new-4d (ops/t-concat parts 2)))
-           (active (if (fx= end-pos max-seq) full (ten/t-slice full 2 0 end-pos))))
-      (cons active full)))
+  ;; Extends the stored K or V tensor past with new at past-len: replaces one position with a single concat, leaving the input
+  ;; cache immutable. A prompt has no past.
+  (def- kv-extend ((past any) (new-4d ten/Tensor) (past-len i64) (max-seq i64) (b i64)) -> ten/Tensor
+    (if (null past)
+      new-4d
+      (let* ((buf-4d (kv-to-4d past b))
+             (end-pos (fx+ past-len 1))
+             (tail (if (fx< end-pos max-seq) (list (ten/t-slice buf-4d 2 end-pos max-seq)) nil))
+             (suffix (cons new-4d tail))
+             (prefix (cond
+                       ((fx= past-len 0) nil)
+                       ((fx= (_cu/nth-i64 (ten/tensor-shape buf-4d) 2) past-len) buf-4d)
+                       (t (ten/t-slice buf-4d 2 0 past-len))))
+             (parts (if (null prefix) suffix (cons prefix suffix))))
+        (if (null (cdr parts)) new-4d (ops/t-concat parts 2)))))
+
+  ;; Active prefix of a tensor from kv-extend, as a view sharing its replacement node (all of it for a prompt).
+  (def- kv-active ((past any) (full ten/Tensor) (past-len i64) (max-seq i64)) -> ten/Tensor
+    (if (or (null past) (fx= (fx+ past-len 1) max-seq)) full (ten/t-slice full 2 0 (fx+ past-len 1))))
+
+  ;; Tensor to store for the next step: a prompt is padded to max-seq, or not stored when max-seq is 0.
+  (def- kv-store ((past any) (full ten/Tensor) (max-seq i64) (b i64)) -> any
+    (cond ((pairp past) (kv-from-4d full b)) ((fx= max-seq 0) nil) (t (kv-from-4d (kv-pad-to-max full max-seq) b))))
 
   ;; Builds n-layers zero-initialized (k . v) pairs for llama-kvcache-init.
   (def- init-kv-layers-loop ((rem i64) (layer-sh (list i64)) (dt sym)
@@ -514,88 +480,77 @@
            (y (ops/t-matmul (ops/t-softmax masked -1) v)))
       (if (fx= nh nkv) y (ten/t-reshape y qsh))))
 
-  ;; Runs one Llama Transformer layer on x (B, T, D) at pos-offset 0; returns (next-x . (k-rot . v-h)).
-  (def- llama-block-full ((cfg LlamaConfig) (params (map str ten/Tensor))
-                          (li i64) (x ten/Tensor))
-    -> (pair ten/Tensor (pair ten/Tensor ten/Tensor))
-    (let* ((d (llamaconfig-hidden-size cfg))
-           (nh (llamaconfig-n-heads cfg))
-           (nkv (llamaconfig-n-kv-heads cfg))
-           (dh (fx/ d nh))
-           (eps (llamaconfig-rms-norm-eps cfg))
-           (theta (llamaconfig-rope-theta cfg))
-           (xsh (ten/tensor-shape x))
-           (b (_cu/nth-i64 xsh 0))
-           (tlen (_cu/nth-i64 xsh 1))
-           (p (cat "model.layers." (str li)))
-           (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
-           (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
-           (w-gate (param-get params (cat p ".mlp.gate_proj.weight")))
-           (w-up (param-get params (cat p ".mlp.up_proj.weight")))
-           (w-down (param-get params (cat p ".mlp.down_proj.weight")))
-           (h1 (ops/t-rmsnorm x in-ln-w eps))
-           (q-lin (attn-project h1 params (cat p ".self_attn.q_proj")))
-           (k-lin (attn-project h1 params (cat p ".self_attn.k_proj")))
-           (v-lin (attn-project h1 params (cat p ".self_attn.v_proj")))
-           (qh (ten/t-transpose (ten/t-reshape q-lin (list b tlen nh dh)) 1 2))
-           (kh (ten/t-transpose (ten/t-reshape k-lin (list b tlen nkv dh)) 1 2))
-           (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list b tlen nkv dh)) 1 2)))
-           (qk (ops/t-rope-pair-offset qh kh theta 0))
-           (q-rot (car qk))
-           (k-rot (cdr qk))
-           (attn (llama-attend q-rot k-rot vh t))
-           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
-           (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
-           (h2 (ops/t-rmsnorm x1 post-ln-w eps))
-           (mlp-out (llama-swiglu h2 w-gate w-up w-down))
-           (x2 (ops/t-add x1 mlp-out)))
-      (cons x2 (cons k-rot vh))))
-
-  ;; Applies all Llama layers for full-sequence forward without allocating padded KV buffers.
-  (def- llama-layers-forward-loop ((cfg LlamaConfig) (params (map str ten/Tensor))
-                                   (li i64) (n-layers i64) (x ten/Tensor)) -> ten/Tensor
+  ;; Applies Llama layers li..n-layers-1 to x (B, T, D) at position past-len, returning (logits . per-layer (k . v) stores) through
+  ;; the final norm and output weight fin = (norm lm-head), for the last position only when last-only. A prompt has no past; a
+  ;; step has T = 1 and one past pair per layer. Stores are extended by kv-extend up to max-seq.
+  (def- llama-blocks ((cfg LlamaConfig) (params (map str ten/Tensor)) (fin (list ten/Tensor)) (last-only bool) (li i64)
+                      (n-layers i64) (x ten/Tensor) (b i64) (tlen i64) (past (list any)) (past-len i64) (max-seq i64)
+                      (kv-rev (list any))) -> (list any)
     (if (fx>= li n-layers)
-      x
-      (let ((res (llama-block-full cfg params li x)))
-        (llama-layers-forward-loop cfg params (fx+ li 1) n-layers (car res)))))
+      (let ((h (if last-only (ten/t-slice x 1 (fx- tlen 1) tlen) x)))
+        (reverse (append kv-rev (list (ops/t-linear (ops/t-rmsnorm h (nth 0 fin) (llamaconfig-rms-norm-eps cfg)) (nth 1 fin) nil)))))
+      (let* ((d (llamaconfig-hidden-size cfg))
+             (nh (llamaconfig-n-heads cfg))
+             (dh (fx/ d nh))
+             (kv-sh (list b tlen (llamaconfig-n-kv-heads cfg) dh))
+             (eps (llamaconfig-rms-norm-eps cfg))
+             (p (cat "model.layers." (str li)))
+             (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
+             (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
+             (w-gate (param-get params (cat p ".mlp.gate_proj.weight")))
+             (w-up (param-get params (cat p ".mlp.up_proj.weight")))
+             (w-down (param-get params (cat p ".mlp.down_proj.weight")))
+             (h1 (ops/t-rmsnorm x in-ln-w eps))
+             (q-lin (attn-project h1 params (cat p ".self_attn.q_proj")))
+             (k-lin (attn-project h1 params (cat p ".self_attn.k_proj")))
+             (v-lin (attn-project h1 params (cat p ".self_attn.v_proj")))
+             (qh (ten/t-transpose (ten/t-reshape q-lin (list b tlen nh dh)) 1 2))
+             (kh (ten/t-transpose (ten/t-reshape k-lin kv-sh) 1 2))
+             (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin kv-sh) 1 2)))
+             (qk (ops/t-rope-pair-offset qh kh (llamaconfig-rope-theta cfg) past-len))
+             (pkv (if (null past) nil (car past)))
+             (k (kv-extend (if (null past) nil (car pkv)) (cdr qk) past-len max-seq b))
+             (v (kv-extend (if (null past) nil (cdr pkv)) vh past-len max-seq b))
+             (attn (llama-attend (car qk) (kv-active past k past-len max-seq) (kv-active past v past-len max-seq) (null past)))
+             (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
+             (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
+             (h2 (ops/t-rmsnorm x1 post-ln-w eps)))
+        (llama-blocks cfg params fin last-only (fx+ li 1) n-layers (ops/t-add x1 (llama-swiglu h2 w-gate w-up w-down)) b tlen
+                      (if (null past) nil (cdr past)) past-len max-seq
+                      (cons (cons (kv-store past k max-seq b) (kv-store past v max-seq b)) kv-rev)))))
 
-  ;; Applies all Llama layers for prefill, packing per-layer K/V into pre-allocated max-seq buffers.
-  (def- llama-layers-prefill-loop ((cfg LlamaConfig) (params (map str ten/Tensor))
-                                   (li i64) (n-layers i64) (x ten/Tensor)
-                                   (batch-size i64) (max-seq i64)
-                                   (kv-rev (list (pair ten/Tensor ten/Tensor))))
-    -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
-    (if (fx>= li n-layers)
-      (cons x (reverse kv-rev))
-      (let* ((res (llama-block-full cfg params li x))
-             (next-x (car res))
-             (kv-pair (cdr res))
-             (k-buf (kv-from-4d (kv-pad-to-max (car kv-pair) max-seq) batch-size))
-             (v-buf (kv-from-4d (kv-pad-to-max (cdr kv-pair) max-seq) batch-size)))
-        (llama-layers-prefill-loop cfg params (fx+ li 1) n-layers next-x batch-size max-seq
-                                   (cons (cons k-buf v-buf) kv-rev)))))
+  ;; Embeds ids (B, T) and applies the model as in llama-blocks.
+  (def- llama-apply ((cfg LlamaConfig) (params (map str ten/Tensor)) (ids ten/Tensor) (last-only bool) (b i64) (tlen i64)
+                     (past (list any)) (past-len i64) (max-seq i64)) -> (list any)
+    (let* ((embed-w (param-get params "model.embed_tokens.weight"))
+           (norm-w (param-get params "model.norm.weight"))
+           (lm-w (lm-head-weight cfg params)))
+      (llama-blocks cfg params (list norm-w lm-w) last-only 0 (llamaconfig-n-layers cfg) (ops/t-embedding embed-w ids)
+                    b tlen past past-len max-seq nil)))
 
-  ;; Runs full-sequence causal Llama forward pass on token-ids returning logits (B, T, V).
-  (def llama-forward ((cfg LlamaConfig) (params (map str ten/Tensor)) (token-ids any))
-    -> ten/Tensor
+  ;; Runs a prompt through the model for who (labels errors), returning (logits . KvCache). Mode 'forward stores no K/V; 'prefill
+  ;; pads them to max-seq-len. 'compact serves greedy generation, which needs only the last logits and unpadded K/V prefixes, and
+  ;; its cache never escapes the private generation path.
+  (def- llama-prompt ((cfg LlamaConfig) (params (map str ten/Tensor)) (token-ids any) (who str) (mode sym))
+    -> (pair ten/Tensor LlamaKvCache)
     (let* ((_ (validate-llama-cfg cfg))
            (ids (normalize-token-ids token-ids))
            (ish (ten/tensor-shape ids))
            (b (_cu/nth-i64 ish 0))
-           (tlen (_cu/nth-i64 ish 1)))
+           (tlen (_cu/nth-i64 ish 1))
+           (max-seq (llamaconfig-max-seq-len cfg)))
       (cond
-        ((fx<= b 0) (error "llama-forward: batch size must be positive"))
-        ((fx<= tlen 0) (error "llama-forward: sequence length must be positive"))
-        ((fx> tlen (llamaconfig-max-seq-len cfg))
-         (error "llama-forward: sequence length exceeds max-seq-len"))
+        ((fx<= tlen 0) (error (cat who ": sequence length must be positive")))
+        ((fx> tlen max-seq) (error (cat who ": sequence length exceeds max-seq-len")))
         (t
-         (let* ((embed-w (param-get params "model.embed_tokens.weight"))
-                (norm-w (param-get params "model.norm.weight"))
-                (lm-w (lm-head-weight cfg params))
-                (x0 (ops/t-embedding embed-w ids))
-                (h-raw (llama-layers-forward-loop cfg params 0 (llamaconfig-n-layers cfg) x0))
-                (h (ops/t-rmsnorm h-raw norm-w (llamaconfig-rms-norm-eps cfg))))
-           (ops/t-linear h lm-w nil))))))
+         (let ((r (llama-apply cfg params ids (eq mode 'compact) b tlen nil 0
+                               (cond ((eq mode 'forward) 0) ((eq mode 'compact) tlen) (t max-seq)))))
+           (cons (car r) (make-llamakvcache (cdr r) tlen max-seq b)))))))
+
+  ;; Runs full-sequence causal Llama forward pass on token-ids returning logits (B, T, V).
+  (def llama-forward ((cfg LlamaConfig) (params (map str ten/Tensor)) (token-ids any))
+    -> ten/Tensor
+    (car (llama-prompt cfg params token-ids "llama-forward" 'forward)))
 
   ;; Computes scalar cross-entropy loss for Llama over (B, T) input and target token IDs.
   (def llama-loss ((cfg LlamaConfig) (params (map str ten/Tensor))
@@ -617,95 +572,12 @@
               (flat-targets (ten/t-reshape target-ids (list bt))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-index)))))
 
-  ;; Greedy generation needs only the last prompt logits and unpadded K/V prefixes. The compact cache never escapes the private generation path.
-  (def- llama-prefill-impl ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any) (last-only bool))
-    -> (pair ten/Tensor LlamaKvCache)
-    (let* ((_ (validate-llama-cfg cfg))
-           (ids (normalize-token-ids prompt-ids))
-           (ish (ten/tensor-shape ids))
-           (b (_cu/nth-i64 ish 0))
-           (tlen (_cu/nth-i64 ish 1))
-           (max-seq (llamaconfig-max-seq-len cfg)))
-      (cond
-        ((fx<= b 0) (error "llama-prefill: batch size must be positive"))
-        ((fx<= tlen 0) (error "llama-prefill: sequence length must be positive"))
-        ((fx> tlen max-seq)
-         (error "llama-prefill: sequence length exceeds max-seq-len"))
-        (t
-         (let* ((embed-w (param-get params "model.embed_tokens.weight"))
-                (norm-w (param-get params "model.norm.weight"))
-                (lm-w (lm-head-weight cfg params))
-                (x0 (ops/t-embedding embed-w ids))
-                (cache-span (if last-only tlen max-seq))
-                (bres (llama-layers-prefill-loop cfg params 0 (llamaconfig-n-layers cfg)
-                                                 x0 b cache-span nil))
-                (h-raw (if last-only (ten/t-slice (car bres) 1 (fx- tlen 1) tlen) (car bres)))
-                (h (ops/t-rmsnorm h-raw norm-w (llamaconfig-rms-norm-eps cfg)))
-                (logits (ops/t-linear h lm-w nil))
-                (cache (make-llamakvcache (cdr bres) tlen max-seq b)))
-           (cons logits cache))))))
-
   ;; Returns all prompt logits and the pre-allocated KV cache for subsequent decode steps.
   (def llama-prefill ((cfg LlamaConfig) (params (map str ten/Tensor)) (prompt-ids any))
     -> (pair ten/Tensor LlamaKvCache)
-    (llama-prefill-impl cfg params prompt-ids nil))
+    (llama-prompt cfg params prompt-ids "llama-prefill" 'prefill))
 
   ;; Incremental KV-cached single-token decoding and greedy generation
-
-  ;; Runs one Llama Transformer layer for 1 token at pos-offset past-len updating pre-allocated KV buffers.
-  (def- llama-block-decode-step ((cfg LlamaConfig) (params (map str ten/Tensor))
-                                 (li i64) (x ten/Tensor)
-                                 (layer-kv (pair ten/Tensor ten/Tensor))
-                                 (past-len i64) (max-seq i64) (batch-size i64))
-    -> (pair ten/Tensor (pair ten/Tensor ten/Tensor))
-    (let* ((d (llamaconfig-hidden-size cfg))
-           (nh (llamaconfig-n-heads cfg))
-           (nkv (llamaconfig-n-kv-heads cfg))
-           (dh (fx/ d nh))
-           (eps (llamaconfig-rms-norm-eps cfg))
-           (theta (llamaconfig-rope-theta cfg))
-           (p (cat "model.layers." (str li)))
-           (in-ln-w (param-get params (cat p ".input_layernorm.weight")))
-           (post-ln-w (param-get params (cat p ".post_attention_layernorm.weight")))
-           (w-gate (param-get params (cat p ".mlp.gate_proj.weight")))
-           (w-up (param-get params (cat p ".mlp.up_proj.weight")))
-           (w-down (param-get params (cat p ".mlp.down_proj.weight")))
-           (h1 (ops/t-rmsnorm x in-ln-w eps))
-           (q-lin (attn-project h1 params (cat p ".self_attn.q_proj")))
-           (k-lin (attn-project h1 params (cat p ".self_attn.k_proj")))
-           (v-lin (attn-project h1 params (cat p ".self_attn.v_proj")))
-           (q-new (ten/t-transpose (ten/t-reshape q-lin (list batch-size 1 nh dh)) 1 2))
-           (k-new (ten/t-transpose (ten/t-reshape k-lin (list batch-size 1 nkv dh)) 1 2))
-           (v-new (ten/t-contiguous (ten/t-transpose (ten/t-reshape v-lin (list batch-size 1 nkv dh)) 1 2)))
-           (qk (ops/t-rope-pair-offset q-new k-new theta past-len))
-           (q-rot (car qk))
-           (k-rot (cdr qk))
-           (k-upd (kv-step-update (kv-to-4d (car layer-kv) batch-size) k-rot past-len max-seq))
-           (v-upd (kv-step-update (kv-to-4d (cdr layer-kv) batch-size) v-new past-len max-seq))
-           (attn (llama-attend q-rot (car k-upd) (car v-upd) nil))
-           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list batch-size 1 d)))
-           (x1 (ops/t-add x (attn-project merged params (cat p ".self_attn.o_proj"))))
-           (h2 (ops/t-rmsnorm x1 post-ln-w eps))
-           (mlp-out (llama-swiglu h2 w-gate w-up w-down))
-           (x2 (ops/t-add x1 mlp-out))
-           (next-kv (cons (kv-from-4d (cdr k-upd) batch-size)
-                          (kv-from-4d (cdr v-upd) batch-size))))
-      (cons x2 next-kv)))
-
-  ;; Applies all Llama layers for one incremental decode step, returning updated KV buffers.
-  (def- llama-layers-decode-loop ((cfg LlamaConfig) (params (map str ten/Tensor))
-                                  (li i64) (n-layers i64) (x ten/Tensor)
-                                  (past-layers (list (pair ten/Tensor ten/Tensor)))
-                                  (past-len i64) (max-seq i64) (batch-size i64)
-                                  (new-kv-rev (list (pair ten/Tensor ten/Tensor))))
-    -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
-    (if (fx>= li n-layers)
-      (cons x (reverse new-kv-rev))
-      (let ((res (llama-block-decode-step cfg params li x (car past-layers)
-                                          past-len max-seq batch-size)))
-        (llama-layers-decode-loop cfg params (fx+ li 1) n-layers (car res)
-                                  (cdr past-layers) past-len max-seq batch-size
-                                  (cons (cdr res) new-kv-rev)))))
 
   ;; Validates that every KV layer pair matches the expected shape and matching dtypes.
   (def- validate-kvcache-layers ((layers (list (pair ten/Tensor ten/Tensor)))
@@ -727,10 +599,9 @@
            (past-len (llamakvcache-seq-len kv-cache))
            (max-seq (llamakvcache-max-seq kv-cache))
            (layers (llamakvcache-layers kv-cache))
-           (batch-size (llamakvcache-batch-size kv-cache))
-           (n-layers (llamaconfig-n-layers cfg)))
+           (batch-size (llamakvcache-batch-size kv-cache)))
       (cond
-        ((not (fx= (length layers) n-layers))
+        ((not (fx= (length layers) (llamaconfig-n-layers cfg)))
          (error "llama-decode-step: kv-cache layer count does not match cfg n-layers"))
         ((fx<= batch-size 0)
          (error "llama-decode-step: kv-cache batch-size must be positive"))
@@ -739,20 +610,11 @@
         ((or (fx< past-len 0) (fx>= past-len max-seq))
          (error "llama-decode-step: kv-cache seq-len out of range for max-seq"))
         (t
-         (let* ((span (if compact-p past-len max-seq))
-                (exp-sh (kv-layer-shape cfg batch-size span))
-                (_kv (validate-kvcache-layers layers exp-sh))
-                (step-ids (normalize-step-token next-token-id batch-size))
-                (embed-w (param-get params "model.embed_tokens.weight"))
-                (norm-w (param-get params "model.norm.weight"))
-                (lm-w (lm-head-weight cfg params))
-                (x0 (ops/t-embedding embed-w step-ids))
-                (bres (llama-layers-decode-loop cfg params 0 n-layers x0 layers
-                                                past-len (if compact-p (fx+ past-len 1) max-seq) batch-size nil))
-                (h (ops/t-rmsnorm (car bres) norm-w (llamaconfig-rms-norm-eps cfg)))
-                (logits (ops/t-linear h lm-w nil))
-                (new-cache (make-llamakvcache (cdr bres) (fx+ past-len 1) max-seq batch-size)))
-           (cons logits new-cache))))))
+         (progn
+           (validate-kvcache-layers layers (kv-layer-shape cfg batch-size (if compact-p past-len max-seq)))
+           (let ((r (llama-apply cfg params (normalize-step-token next-token-id batch-size) nil batch-size 1 layers past-len
+                                 (if compact-p (fx+ past-len 1) max-seq))))
+             (cons (car r) (make-llamakvcache (cdr r) (fx+ past-len 1) max-seq batch-size))))))))
 
   ;; Advances the public pre-allocated KV cache by one token without mutating the input cache.
   (def llama-decode-step ((cfg LlamaConfig) (params (map str ten/Tensor))
@@ -774,26 +636,14 @@
       (reverse acc)
       (unflatten-kv-layers (cdr (cdr ts)) (cons (cons (car ts) (car (cdr ts))) acc))))
 
+  ;; Cache like c over the flat K/V tensors ts.
+  (def- kvcache-with-flat ((c LlamaKvCache) (ts (list ten/Tensor))) -> LlamaKvCache
+    (make-llamakvcache (unflatten-kv-layers ts nil) (llamakvcache-seq-len c) (llamakvcache-max-seq c) (llamakvcache-batch-size c)))
+
   ;; Materializes all tensors in kv-cache purely via ml-eval-pure to bound lazy DAG depth.
   (def llama-kvcache-eval-pure ((kv-cache LlamaKvCache)) -> LlamaKvCache
-    (let* ((flat (flatten-kv-layers (llamakvcache-layers kv-cache) nil))
-           (real-flat (if (null flat) nil (ops/ml-eval-pure flat))))
-      (make-llamakvcache (unflatten-kv-layers real-flat nil)
-                         (llamakvcache-seq-len kv-cache)
-                         (llamakvcache-max-seq kv-cache)
-                         (llamakvcache-batch-size kv-cache))))
-
-  ;; Materializes logits and kv-cache together in a single memoized ml-eval-pure pass.
-  (def- eval-logits-and-cache ((logits ten/Tensor) (cache LlamaKvCache))
-    -> (pair ten/Tensor LlamaKvCache)
-    (let* ((flat (flatten-kv-layers (llamakvcache-layers cache) nil))
-           (real-all (ops/ml-eval-pure (cons logits flat)))
-           (real-logits (car real-all))
-           (real-cache (make-llamakvcache (unflatten-kv-layers (cdr real-all) nil)
-                                          (llamakvcache-seq-len cache)
-                                          (llamakvcache-max-seq cache)
-                                          (llamakvcache-batch-size cache))))
-      (cons real-logits real-cache)))
+    (let ((flat (flatten-kv-layers (llamakvcache-layers kv-cache) nil)))
+      (kvcache-with-flat kv-cache (if (null flat) nil (ops/ml-eval-pure flat)))))
 
   ;; Scans a list of f64 values returning the index of the maximum element, failing closed on NaN.
   (def- argmax-f64-loop ((xs (list f64)) (idx i64) (best-idx i64) (best-val f64)) -> i64
@@ -817,24 +667,18 @@
         ((or (fx<= (_cu/nth-i64 sh 1) 0) (fx<= (_cu/nth-i64 sh 2) 0))
          (error "llama-logits-argmax: logits must have positive sequence length and vocab size"))
         (t
-         (let* ((tlen (_cu/nth-i64 sh 1))
-                (last-slice (ten/t-slice logits 1 (fx- tlen 1) tlen))
-                (vals (ops/tensor-to-list last-slice))
-                (first-v (car vals)))
-           (if (num/f64-nan-p first-v)
-             (error "llama-logits-argmax: NaN in logits")
-             (argmax-f64-loop (cdr vals) 1 0 first-v)))))))
+         (let ((tlen (_cu/nth-i64 sh 1)))
+           (argmax-f64-loop (ops/tensor-to-list (ten/t-slice logits 1 (fx- tlen 1) tlen)) 0 0 (num/f64-ninf)))))))
 
-  ;; Iteratively runs greedy KV-cached decode steps for rem remaining tokens.
-  (def- generate-loop ((cfg LlamaConfig) (params (map str ten/Tensor))
-                       (cur-tok i64) (cur-cache LlamaKvCache)
+  ;; Appends up to rem greedy tokens to gen-rev, starting from res, the lazy (logits . cache) of the previous step, and
+  ;; evaluating each step's logits and cache in one memoized pass.
+  (def- generate-loop ((cfg LlamaConfig) (params (map str ten/Tensor)) (res (pair ten/Tensor LlamaKvCache))
                        (rem i64) (gen-rev (list i64))) -> (list i64)
-    (if (or (fx<= rem 0) (fx>= (llamakvcache-seq-len cur-cache) (llamakvcache-max-seq cur-cache)))
-      (reverse gen-rev)
-      (let* ((step-res (llama-decode-step-impl cfg params cur-tok cur-cache t))
-             (real-res (eval-logits-and-cache (car step-res) (cdr step-res)))
-             (next-tok (llama-logits-argmax (car real-res))))
-        (generate-loop cfg params next-tok (cdr real-res) (fx- rem 1) (cons next-tok gen-rev)))))
+    (let* ((c (cdr res)) (real (ops/ml-eval-pure (cons (car res) (flatten-kv-layers (llamakvcache-layers c) nil))))
+           (tok (llama-logits-argmax (car real))) (gen (cons tok gen-rev)))
+      (if (or (fx<= rem 1) (fx>= (llamakvcache-seq-len c) (llamakvcache-max-seq c)))
+        (reverse gen)
+        (generate-loop cfg params (llama-decode-step-impl cfg params tok (kvcache-with-flat c (cdr real)) t) (fx- rem 1) gen))))
 
   ;; Rejects invalid IDs even when generation has no budget and never evaluates an embedding lookup.
   (def- validate-prompt-ids ((ids (list i64)) (vocab-size i64)) -> bool
@@ -864,9 +708,5 @@
                 (budget (if (fx< max-new-tokens room) max-new-tokens room)))
            (if (fx= budget 0)
              prompt-list
-             (let* ((pre (llama-prefill-impl cfg params prompt-list t))
-                    (real-pre (eval-logits-and-cache (car pre) (cdr pre)))
-                    (first-tok (llama-logits-argmax (car real-pre)))
-                    (gen-tokens (generate-loop cfg params first-tok (cdr real-pre)
-                                               (fx- budget 1) (list first-tok))))
-               (append prompt-list gen-tokens)))))))))
+             (append prompt-list
+                     (generate-loop cfg params (llama-prompt cfg params prompt-list "llama-prefill" 'compact) budget nil)))))))))

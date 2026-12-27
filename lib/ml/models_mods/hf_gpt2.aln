@@ -8,6 +8,7 @@
 
 (module ml.hf_gpt2
   (import str :as s)
+  (import ml.num :as num)
   (import ml.philox :as ph)
   (import ml.tensor :as ten)
   (import ml.ops :as ops)
@@ -109,13 +110,9 @@
       (ph/rng-key (car seed) (cdr seed))
       (ph/rng-key-from-int seed)))
 
-  ;; Returns a realized pure f32 Tensor of zeros with the given shape.
-  (def- pure-zeros-f32 ((shape (list i64))) -> ten/Tensor
-    (ten/ml-eval-pure (ten/tensor-zeros shape 'f32)))
-
-  ;; Returns a realized pure f32 Tensor of ones with the given shape.
-  (def- pure-ones-f32 ((shape (list i64))) -> ten/Tensor
-    (ten/ml-eval-pure (ten/tensor-ones shape 'f32)))
+  ;; Returns a realized pure f32 Tensor of n ones, or of n zeros.
+  (def- pure-1d ((n i64) (ones bool)) -> ten/Tensor
+    (ten/ml-eval-pure (if ones (ten/tensor-ones (list n) 'f32) (ten/tensor-zeros (list n) 'f32))))
 
   ;; Applies either Conv1D [in, out] matmul or Linear [out, in] projection plus bias (ops/t-proj builds the same primitive graph and adds a GEMM_EPI eager CPU plan for Conv1D weights).
   (def- proj-fwd ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor) (use-conv1d bool)) -> ten/Tensor
@@ -182,40 +179,32 @@
 
   ;; HuggingFace GPT-2 parameter initialization
 
-  ;; Initializes one transformer block's HuggingFace-named weights and biases into params.
-  (def- init-gpt2-blocks-loop ((cfg Gpt2Config) (key (pair i64 i64))
-                               (li i64) (n-layer i64)
+  ;; Dimension j of the 12 block parameters in layer-keys order, as multiples of n-embd: pairs (in out) of a Conv1D weight, or
+  ;; (size 0) of a bias and (size 9) of a norm weight.
+  (def- block-dim ((j i64)) -> i64 (fx- (byte "191013301110191014404110" j) 48))
+
+  ;; Initializes the block parameters keys (from dimension j on) into params; Conv1D weight s draws from stream s of lkey
+  ;; with deviation 0.02, or resid-std for the residual projections (odd s).
+  (def- init-block ((keys (list str)) (j i64) (d i64) (conv1d bool) (lkey (pair i64 i64)) (s i64) (resid-std f64)
+                    (params (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null keys)
+      params
+      (let* ((o (block-dim (fx+ j 1))) (n (fx* d (block-dim j))) (m (fx* d o)) (wt (and (fx> o 0) (fx< o 9))))
+        (init-block (cdr keys) (fx+ j 2) d conv1d lkey (if wt (fx+ s 1) s) resid-std
+                    (put params (car keys)
+                         (if wt
+                           (nn/init-normal-tensor (ph/rng-split lkey s) (if conv1d (list n m) (list m n))
+                                                  (if (fx= (fxmod s 2) 0) 0.02 resid-std))
+                           (pure-1d n (fx= o 9))))))))
+
+  ;; Initializes the HuggingFace-named weights and biases of transformer blocks li..n-layer-1 into params.
+  (def- init-gpt2-blocks-loop ((cfg Gpt2Config) (key (pair i64 i64)) (li i64) (n-layer i64)
                                (params (map str ten/Tensor))) -> (map str ten/Tensor)
     (if (fx>= li n-layer)
       params
-      (let* ((d (gpt2config-n-embd cfg))
-             (d3 (fx* 3 d))
-             (d4 (fx* 4 d))
-             (conv1d (gpt2config-use-conv1d-layout cfg))
-             (resid-std (f64/ 0.02 (f64sqrt (f64 (fx* 2 (if (fx> n-layer 0) n-layer 1))))))
-             (lkey (ph/rng-split key (fx+ 10 li)))
-             (p (cat "transformer.h." (str li)))
-             (sh-c-attn (if conv1d (list d d3) (list d3 d)))
-             (sh-c-proj (list d d))
-             (sh-c-fc (if conv1d (list d d4) (list d4 d)))
-             (sh-mlp-proj (if conv1d (list d4 d) (list d d4)))
-             (p1 (put params (cat p ".ln_1.weight") (pure-ones-f32 (list d))))
-             (p2 (put p1 (cat p ".ln_1.bias") (pure-zeros-f32 (list d))))
-             (p3 (put p2 (cat p ".attn.c_attn.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 0) sh-c-attn 0.02)))
-             (p4 (put p3 (cat p ".attn.c_attn.bias") (pure-zeros-f32 (list d3))))
-             (p5 (put p4 (cat p ".attn.c_proj.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 1) sh-c-proj resid-std)))
-             (p6 (put p5 (cat p ".attn.c_proj.bias") (pure-zeros-f32 (list d))))
-             (p7 (put p6 (cat p ".ln_2.weight") (pure-ones-f32 (list d))))
-             (p8 (put p7 (cat p ".ln_2.bias") (pure-zeros-f32 (list d))))
-             (p9 (put p8 (cat p ".mlp.c_fc.weight")
-                      (nn/init-normal-tensor (ph/rng-split lkey 2) sh-c-fc 0.02)))
-             (p10 (put p9 (cat p ".mlp.c_fc.bias") (pure-zeros-f32 (list d4))))
-             (p11 (put p10 (cat p ".mlp.c_proj.weight")
-                       (nn/init-normal-tensor (ph/rng-split lkey 3) sh-mlp-proj resid-std)))
-             (p12 (put p11 (cat p ".mlp.c_proj.bias") (pure-zeros-f32 (list d)))))
-        (init-gpt2-blocks-loop cfg key (fx+ li 1) n-layer p12))))
+      (init-gpt2-blocks-loop cfg key (fx+ li 1) n-layer
+        (init-block (layer-keys li) 0 (gpt2config-n-embd cfg) (gpt2config-use-conv1d-layout cfg)
+                    (ph/rng-split key (fx+ 10 li)) 0 (f64/ 0.02 (f64sqrt (f64 (fx* 2 n-layer)))) params))))
 
   ;; Initializes a HuggingFace-keyed GPT-2 parameter map deterministically from cfg and seed.
   (def gpt2-init-params ((cfg Gpt2Config) (seed any)) -> (map str ten/Tensor)
@@ -224,14 +213,13 @@
            (v (gpt2config-vocab-size cfg))
            (np (gpt2config-n-positions cfg))
            (d (gpt2config-n-embd cfg))
-           (nl (gpt2config-n-layer cfg))
            (wte (nn/init-normal-tensor (ph/rng-split key 0) (list v d) 0.02))
            (wpe (nn/init-normal-tensor (ph/rng-split key 1) (list np d) 0.02))
-           (ln-f-w (pure-ones-f32 (list d)))
-           (ln-f-b (pure-zeros-f32 (list d)))
+           (ln-f-w (pure-1d d t))
+           (ln-f-b (pure-1d d nil))
            (base0 (put (put (map) "transformer.wte.weight" wte) "transformer.wpe.weight" wpe))
            (base1 (put (put base0 "transformer.ln_f.weight" ln-f-w) "transformer.ln_f.bias" ln-f-b)))
-      (init-gpt2-blocks-loop cfg key 0 nl base1)))
+      (init-gpt2-blocks-loop cfg key 0 (gpt2config-n-layer cfg) base1)))
 
   ;; HuggingFace .safetensors save and load with Conv1D <-> Linear conversion
 
@@ -293,90 +281,35 @@
            (meta (put m2 "n_head" (str (gpt2config-n-head cfg)))))
       (ckpt/safetensors-save path out-map meta)))
 
-  ;; Validates and converts one required 1D or non-Conv1D weight from raw into dst.
-  (def- load-checked-tensor ((raw (map str ten/Tensor)) (k str) (exp-shape (list i64))
-                             (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (not (has raw k))
-      (cons 'err (cat "gpt2-load-hf-safetensors: missing key " k))
-      (let* ((w (get raw k))
-             (sh (ten/tensor-shape w)))
-        (if (equal sh exp-shape)
-          (cons 'ok (put dst k w))
-          (cons 'err (cat "gpt2-load-hf-safetensors: shape mismatch for " k
-                          " expected " (format-sexp exp-shape) " got " (format-sexp sh)))))))
+  ;; Moves required tensor k of raw into the (ok . map) acc after checking its shape: sh as stored, or lin when it is a
+  ;; Linear [out, in] weight, transposed to the layout conv1d selects. Passes an (err . message) acc through.
+  (def- load-tensor ((raw (map str ten/Tensor)) (k str) (sh (list i64)) (lin (list i64)) (conv1d bool) (acc (pair sym any)))
+    -> (pair sym any)
+    (let* ((w (map-get-or raw k nil)) (got (if (null w) nil (ten/tensor-shape w))) (keep (or conv1d (null lin))))
+      (cond
+        ((eq (car acc) 'err) acc)
+        ((null w) (cons 'err (cat "gpt2-load-hf-safetensors: missing key " k)))
+        ((equal got sh) (cons 'ok (put (cdr acc) k (if keep w (transpose-2d-pure w)))))
+        ((and (pairp lin) (equal got lin)) (cons 'ok (put (cdr acc) k (if conv1d (transpose-2d-pure w) w))))
+        (t (cons 'err (cat "gpt2-load-hf-safetensors: shape mismatch for " k
+                           " expected " (format-sexp (if keep sh lin)) " got " (format-sexp got)))))))
 
-  ;; Validates and converts a Conv1D [in, out] weight from HF .safetensors to cfg's target layout.
-  (def- load-conv1d-tensor ((raw (map str ten/Tensor)) (k str)
-                            (in-dim i64) (out-dim i64) (use-conv1d bool)
-                            (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (not (has raw k))
-      (cons 'err (cat "gpt2-load-hf-safetensors: missing key " k))
-      (let* ((w (get raw k))
-             (sh (ten/tensor-shape w))
-             (conv-sh (list in-dim out-dim))
-             (lin-sh (list out-dim in-dim)))
-        (cond
-          ((fx= in-dim out-dim)
-           (if (equal sh conv-sh)
-             (cons 'ok (put dst k (if use-conv1d w (transpose-2d-pure w))))
-             (cons 'err (cat "gpt2-load-hf-safetensors: shape mismatch for " k
-                             " expected " (format-sexp conv-sh) " got " (format-sexp sh)))))
-          (use-conv1d
-           (cond
-             ((equal sh conv-sh) (cons 'ok (put dst k w)))
-             ((equal sh lin-sh) (cons 'ok (put dst k (transpose-2d-pure w))))
-             (t (cons 'err (cat "gpt2-load-hf-safetensors: shape mismatch for " k
-                                " expected " (format-sexp conv-sh) " got " (format-sexp sh))))))
-          (t
-           (cond
-             ((equal sh conv-sh) (cons 'ok (put dst k (transpose-2d-pure w))))
-             ((equal sh lin-sh) (cons 'ok (put dst k w)))
-             (t (cons 'err (cat "gpt2-load-hf-safetensors: shape mismatch for " k
-                                " expected " (format-sexp lin-sh) " got " (format-sexp sh))))))))))
+  ;; Loads the block parameters keys (from dimension j on, see block-dim) from raw into acc as in load-tensor.
+  (def- load-block ((raw (map str ten/Tensor)) (keys (list str)) (j i64) (d i64) (conv1d bool) (acc (pair sym any)))
+    -> (pair sym any)
+    (if (null keys)
+      acc
+      (let* ((o (block-dim (fx+ j 1))) (n (fx* d (block-dim j))) (m (fx* d o)) (wt (and (fx> o 0) (fx< o 9))))
+        (load-block raw (cdr keys) (fx+ j 2) d conv1d
+                    (load-tensor raw (car keys) (if wt (list n m) (list n)) (if wt (list m n) nil) conv1d acc)))))
 
-  ;; Applies a list of tensor load specs ((kind key arg1 arg2) ...) into dst, stopping on first error.
-  (def- load-specs-loop ((raw (map str ten/Tensor)) (use-conv1d bool)
-                         (specs (list any)) (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (null specs)
-      (cons 'ok dst)
-      (let* ((sp (car specs))
-             (kind (car sp))
-             (k (car (cdr sp)))
-             (res (if (eq kind 'conv1d)
-                    (load-conv1d-tensor raw k (car (cdr (cdr sp))) (car (cdr (cdr (cdr sp))))
-                                        use-conv1d dst)
-                    (load-checked-tensor raw k (car (cdr (cdr sp))) dst))))
-        (if (eq (car res) 'err)
-          res
-          (load-specs-loop raw use-conv1d (cdr specs) (cdr res))))))
-
-  ;; Loads all transformer blocks from li to n-layer - 1 using declarative tensor specs.
-  (def- load-gpt2-blocks-loop ((cfg Gpt2Config) (raw (map str ten/Tensor))
-                               (li i64) (n-layer i64)
-                               (dst (map str ten/Tensor))) -> (pair sym any)
-    (if (fx>= li n-layer)
-      (cons 'ok dst)
-      (let* ((d (gpt2config-n-embd cfg))
-             (d3 (fx* 3 d))
-             (d4 (fx* 4 d))
-             (conv1d (gpt2config-use-conv1d-layout cfg))
-             (p (cat "transformer.h." (str li)))
-             (specs (list (list 'exact (cat p ".ln_1.weight") (list d))
-                          (list 'exact (cat p ".ln_1.bias") (list d))
-                          (list 'conv1d (cat p ".attn.c_attn.weight") d d3)
-                          (list 'exact (cat p ".attn.c_attn.bias") (list d3))
-                          (list 'conv1d (cat p ".attn.c_proj.weight") d d)
-                          (list 'exact (cat p ".attn.c_proj.bias") (list d))
-                          (list 'exact (cat p ".ln_2.weight") (list d))
-                          (list 'exact (cat p ".ln_2.bias") (list d))
-                          (list 'conv1d (cat p ".mlp.c_fc.weight") d d4)
-                          (list 'exact (cat p ".mlp.c_fc.bias") (list d4))
-                          (list 'conv1d (cat p ".mlp.c_proj.weight") d4 d)
-                          (list 'exact (cat p ".mlp.c_proj.bias") (list d))))
-             (res (load-specs-loop raw conv1d specs dst)))
-        (if (eq (car res) 'err)
-          res
-          (load-gpt2-blocks-loop cfg raw (fx+ li 1) n-layer (cdr res))))))
+  ;; Loads transformer blocks li..n-layer-1 from raw into acc as in load-tensor.
+  (def- load-gpt2-blocks-loop ((cfg Gpt2Config) (raw (map str ten/Tensor)) (li i64) (n-layer i64) (acc (pair sym any)))
+    -> (pair sym any)
+    (if (or (fx>= li n-layer) (eq (car acc) 'err))
+      acc
+      (load-gpt2-blocks-loop cfg raw (fx+ li 1) n-layer
+        (load-block raw (layer-keys li) 0 (gpt2config-n-embd cfg) (gpt2config-use-conv1d-layout cfg) acc))))
 
   ;; Loads a HuggingFace GPT-2 .safetensors file and converts Conv1D/Linear weights per cfg.
   (def gpt2-load-hf-safetensors ((path str) (cfg Gpt2Config)) -> (pair sym any) (!fs-ro !try)
@@ -386,68 +319,73 @@
         loaded
         (let* ((raw-map (car (cdr loaded)))
                (norm-map (normalize-hf-keys-loop (map-keys raw-map) raw-map (map)))
-               (v (gpt2config-vocab-size cfg))
-               (np (gpt2config-n-positions cfg))
-               (d (gpt2config-n-embd cfg))
-               (nl (gpt2config-n-layer cfg))
-               (top-specs (list (list 'exact "transformer.wte.weight" (list v d))
-                                (list 'exact "transformer.wpe.weight" (list np d))
-                                (list 'exact "transformer.ln_f.weight" (list d))
-                                (list 'exact "transformer.ln_f.bias" (list d))))
-               (top-res (load-specs-loop norm-map (gpt2config-use-conv1d-layout cfg) top-specs (map))))
-          (if (eq (car top-res) 'err)
-            top-res
-            (load-gpt2-blocks-loop cfg norm-map 0 nl (cdr top-res)))))))
+               (d (gpt2config-n-embd cfg)))
+          (->> (load-tensor norm-map "transformer.wte.weight" (list (gpt2config-vocab-size cfg) d) nil t (cons 'ok (map)))
+               (load-tensor norm-map "transformer.wpe.weight" (list (gpt2config-n-positions cfg) d) nil t)
+               (load-tensor norm-map "transformer.ln_f.weight" (list d) nil t)
+               (load-tensor norm-map "transformer.ln_f.bias" (list d) nil t)
+               (load-gpt2-blocks-loop cfg norm-map 0 (gpt2config-n-layer cfg)))))))
 
   ;; Full-sequence GPT-2 forward pass and cross-entropy loss
 
-  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . caches).
-  ;; caches is (sdpa-cache . gelu-cache) from the previous layer (nil first) so stacked layers share constants.
-  (def- gpt2-block-prefill ((params (map str ten/Tensor)) (li i64) (x ten/Tensor)
-                            (d i64) (nh i64) (dh i64) (eps f64) (conv1d bool)
-                            (qkv-sh (list i64)) (out-sh (list i64)) (caches any))
-    -> (pair ten/Tensor (pair (pair ten/Tensor ten/Tensor) any))
-    (let* ((ks (layer-keys li))
-           (ln1-w (param-get params (car ks))) (ks (cdr ks))
-           (ln1-b (param-get params (car ks))) (ks (cdr ks))
-           (c-attn-w (param-get params (car ks))) (ks (cdr ks))
-           (c-attn-b (param-get params (car ks))) (ks (cdr ks))
-           (c-proj-w (param-get params (car ks))) (ks (cdr ks))
-           (c-proj-b (param-get params (car ks))) (ks (cdr ks))
-           (ln2-w (param-get params (car ks))) (ks (cdr ks))
-           (ln2-b (param-get params (car ks))) (ks (cdr ks))
-           (mlp-fc-w (param-get params (car ks))) (ks (cdr ks))
-           (mlp-fc-b (param-get params (car ks))) (ks (cdr ks))
-           (mlp-proj-w (param-get params (car ks))) (ks (cdr ks))
-           (mlp-proj-b (param-get params (car ks)))
-           (h1 (ops/t-layer-norm x ln1-w ln1-b eps))
-           (qkv (proj-fwd h1 c-attn-w c-attn-b conv1d))
-           (q (ten/t-slice qkv -1 0 d))
-           (k (ten/t-slice qkv -1 d (fx* 2 d)))
-           (v (ten/t-slice qkv -1 (fx* 2 d) (fx* 3 d)))
-           (qh (ten/t-transpose (ten/t-reshape q qkv-sh) 1 2))
-           (kh (ten/t-contiguous (ten/t-transpose (ten/t-reshape k qkv-sh) 1 2)))
-           (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v qkv-sh) 1 2)))
-           (ar (ops/t-causal-sdpa-cached qh kh vh (if (pairp caches) (car caches) nil)))
-           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose (car ar) 1 2)) out-sh))
-           (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
-           (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
-           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)
-                                       (if (pairp caches) (cdr caches) nil)))
-           (x2 (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d)))
-      (cons x2 (cons (cons kh vh) (cons (cdr ar) (cdr gr))))))
+  ;; Splits a K or V projection into heads of shape sh: contiguous (B, H, T, Dh) for a prefill, or appended to the cached past.
+  ;; Moving the single-token dimension of a decode step does not change linear element order.
+  (def- kv-heads ((x ten/Tensor) (sh (list i64)) (past any)) -> ten/Tensor
+    (let ((r (ten/t-reshape x sh)))
+      (if (null past) (ten/t-contiguous (ten/t-transpose r 1 2)) (ops/t-concat (list past r) 2))))
 
-  ;; Sequentially applies all GPT-2 blocks for full/prefill sequence, collecting per-layer KV caches.
-  (def- gpt2-blocks-prefill-loop ((params (map str ten/Tensor)) (li i64) (n-layer i64) (x ten/Tensor)
-                                  (d i64) (nh i64) (dh i64) (eps f64) (conv1d bool)
-                                  (qkv-sh (list i64)) (out-sh (list i64))
-                                  (kv-rev (list (pair ten/Tensor ten/Tensor))) (gelu-cache any))
-    -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
+  ;; The parameters ks, last key first.
+  (def- block-params ((params (map str ten/Tensor)) (ks (list str)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null ks) acc (block-params params (cdr ks) (cons (param-get params (car ks)) acc))))
+
+  ;; Applies GPT-2 blocks li..n-layer-1 to x (B, T, D), returning (logits . per-layer (k . v) caches) through the final norm and
+  ;; tied output weight fin = (ln-f-w ln-f-b wte). A prefill has no past and splits heads as head-sh = (B T H Dh); a decode step
+  ;; has T = 1, past caches and head-sh = (B H 1 Dh). Stacked layers share their broadcast constants through the attention and
+  ;; gelu caches ac and gc (nil first).
+  (def- gpt2-blocks ((cfg Gpt2Config) (params (map str ten/Tensor)) (fin (list ten/Tensor)) (li i64) (n-layer i64) (x ten/Tensor)
+                     (head-sh (list i64)) (out-sh (list i64)) (scale f64) (past (list (pair ten/Tensor ten/Tensor)))
+                     (kv-rev (list any)) (ac any) (gc any)) -> (list any)
     (if (fx>= li n-layer)
-      (cons x (reverse kv-rev))
-      (let* ((res (gpt2-block-prefill params li x d nh dh eps conv1d qkv-sh out-sh gelu-cache)))
-        (gpt2-blocks-prefill-loop params (fx+ li 1) n-layer (car res) d nh dh eps conv1d qkv-sh out-sh
-                                  (cons (car (cdr res)) kv-rev) (cdr (cdr res))))))
+      (reverse (append kv-rev (list (ops/t-linear (ops/t-layer-norm x (nth 0 fin) (nth 1 fin) (gpt2config-eps cfg)) (nth 2 fin) nil))))
+      (let* ((d (gpt2config-n-embd cfg)) (eps (gpt2config-eps cfg)) (conv1d (gpt2config-use-conv1d-layout cfg))
+             (step (pairp past)) (pkv (if step (car past) nil))
+             (ws (block-params params (layer-keys li) nil))
+             (mlp-proj-b (car ws)) (ws (cdr ws)) (mlp-proj-w (car ws)) (ws (cdr ws))
+             (mlp-fc-b (car ws)) (ws (cdr ws)) (mlp-fc-w (car ws)) (ws (cdr ws))
+             (ln2-b (car ws)) (ws (cdr ws)) (ln2-w (car ws)) (ws (cdr ws))
+             (c-proj-b (car ws)) (ws (cdr ws)) (c-proj-w (car ws)) (ws (cdr ws))
+             (c-attn-b (car ws)) (ws (cdr ws)) (c-attn-w (car ws)) (ws (cdr ws))
+             (ln1-b (car ws)) (ws (cdr ws)) (ln1-w (car ws))
+             (h1 (ops/t-layer-norm x ln1-w ln1-b eps))
+             (qkv (proj-fwd h1 c-attn-w c-attn-b conv1d))
+             (q0 (ten/t-reshape (ten/t-slice qkv -1 0 d) head-sh))
+             (q (if step q0 (ten/t-transpose q0 1 2)))
+             (k (kv-heads (ten/t-slice qkv -1 d (fx* 2 d)) head-sh (if step (car pkv) nil)))
+             (v (kv-heads (ten/t-slice qkv -1 (fx* 2 d) (fx* 3 d)) head-sh (if step (cdr pkv) nil)))
+             (ar (if step (ops/t-decode-attention-cached q k v scale ac) (ops/t-causal-sdpa-cached q k v ac)))
+             (merged (ten/t-reshape (if step (car ar) (ten/t-contiguous (ten/t-transpose (car ar) 1 2))) out-sh))
+             (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
+             (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
+             (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d) gc)))
+        (gpt2-blocks cfg params fin (fx+ li 1) n-layer (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d) head-sh out-sh scale
+                     (if step (cdr past) nil) (cons (cons k v) kv-rev) (cdr ar) (cdr gr)))))
+
+  ;; Embeds ids (B, T) at positions pos and applies the model as in gpt2-blocks.
+  (def- gpt2-apply ((cfg Gpt2Config) (params (map str ten/Tensor)) (ids ten/Tensor) (pos ten/Tensor) (b i64) (tlen i64)
+                    (past (list (pair ten/Tensor ten/Tensor)))) -> (list any)
+    (let* ((wte (param-get params "transformer.wte.weight"))
+           (wpe (param-get params "transformer.wpe.weight"))
+           (ln-f-w (param-get params "transformer.ln_f.weight"))
+           (ln-f-b (param-get params "transformer.ln_f.bias"))
+           (d (gpt2config-n-embd cfg)) (nh (gpt2config-n-head cfg)) (dh (fx/ d nh)))
+      (gpt2-blocks cfg params (list ln-f-w ln-f-b wte) 0 (gpt2config-n-layer cfg)
+                   (ops/t-add (ops/t-embedding wte ids) (ops/t-embedding wpe pos))
+                   (if (pairp past) (list b nh tlen dh) (list b tlen nh dh)) (list b tlen d)
+                   (f64/ 1.0 (f64sqrt (f64 dh))) past nil nil nil)))
+
+  ;; (logits . cache of seq-len tokens) of a gpt2-apply result.
+  (def- with-cache ((res (list any)) (seq-len i64) (b i64)) -> (pair ten/Tensor KvCache)
+    (cons (car res) (make-kvcache (cdr res) seq-len b)))
 
   ;; Runs GPT-2 prefill on prompt-ids returning (logits . KvCache) with logits of shape (B, T, V).
   (def gpt2-prefill ((cfg Gpt2Config) (params (map str ten/Tensor)) (prompt-ids any))
@@ -462,25 +400,7 @@
         ((fx<= tlen 0) (error "gpt2-prefill: sequence length must be positive"))
         ((fx> tlen (gpt2config-n-positions cfg))
          (error "gpt2-prefill: sequence length exceeds n-positions"))
-        (t
-         (let* ((wte (param-get params "transformer.wte.weight"))
-                (wpe (param-get params "transformer.wpe.weight"))
-                (ln-f-w (param-get params "transformer.ln_f.weight"))
-                (ln-f-b (param-get params "transformer.ln_f.bias"))
-                (d (gpt2config-n-embd cfg))
-                (nh (gpt2config-n-head cfg))
-                (dh (fx/ d nh))
-                (eps (gpt2config-eps cfg))
-                (conv1d (gpt2config-use-conv1d-layout cfg))
-                (pos-ids (ten/tensor-arange tlen (ten/tensor-dtype ids)))
-                (x0 (ops/t-add (ops/t-embedding wte ids) (ops/t-embedding wpe pos-ids)))
-                (bres (gpt2-blocks-prefill-loop params 0 (gpt2config-n-layer cfg) x0
-                                                d nh dh eps conv1d
-                                                (list b tlen nh dh) (list b tlen d) nil nil))
-                (h (ops/t-layer-norm (car bres) ln-f-w ln-f-b eps))
-                (logits (ops/t-linear h wte nil))
-                (cache (make-kvcache (cdr bres) tlen b)))
-           (cons logits cache))))))
+        (t (with-cache (gpt2-apply cfg params ids (ten/tensor-arange tlen (ten/tensor-dtype ids)) b tlen nil) tlen b)))))
 
   ;; Runs full-sequence causal GPT-2 forward pass on token-ids returning logits (B, T, V).
   (def gpt2-forward ((cfg Gpt2Config) (params (map str ten/Tensor)) (token-ids any)) -> ten/Tensor
@@ -508,63 +428,6 @@
 
   ;; KV-cached single-token incremental decoding and greedy generation
 
-  ;; Runs one GPT-2 Transformer block for 1 new token attending over cached (k-past . v-past).
-  ;; caches is (attention-scale-cache . gelu-cache) from the previous layer (nil first); returns
-  ;; (next-x (k-full . v-full) . caches) so stacked layers share their broadcast constants.
-  (def- gpt2-block-decode-step ((params (map str ten/Tensor)) (li i64) (x ten/Tensor)
-                                (d i64) (d2 i64) (d3 i64) (eps f64) (conv1d bool) (scale f64)
-                                (head-shape (list i64)) (out-shape (list i64))
-                                (layer-kv (pair ten/Tensor ten/Tensor)) (caches any))
-    -> (pair ten/Tensor (pair (pair ten/Tensor ten/Tensor) any))
-    (let* ((ks (layer-keys li))
-           (ln1-w (param-get params (car ks))) (ks (cdr ks))
-           (ln1-b (param-get params (car ks))) (ks (cdr ks))
-           (c-attn-w (param-get params (car ks))) (ks (cdr ks))
-           (c-attn-b (param-get params (car ks))) (ks (cdr ks))
-           (c-proj-w (param-get params (car ks))) (ks (cdr ks))
-           (c-proj-b (param-get params (car ks))) (ks (cdr ks))
-           (ln2-w (param-get params (car ks))) (ks (cdr ks))
-           (ln2-b (param-get params (car ks))) (ks (cdr ks))
-           (mlp-fc-w (param-get params (car ks))) (ks (cdr ks))
-           (mlp-fc-b (param-get params (car ks))) (ks (cdr ks))
-           (mlp-proj-w (param-get params (car ks))) (ks (cdr ks))
-           (mlp-proj-b (param-get params (car ks)))
-           (h1 (ops/t-layer-norm x ln1-w ln1-b eps))
-           (qkv (proj-fwd h1 c-attn-w c-attn-b conv1d))
-           (q (ten/t-slice qkv -1 0 d))
-           (k (ten/t-slice qkv -1 d d2))
-           (v (ten/t-slice qkv -1 d2 d3))
-           ;; Moving the single-token dimension does not change linear element order.
-           (q-new (ten/t-reshape q head-shape))
-           (k-new (ten/t-reshape k head-shape))
-           (v-new (ten/t-reshape v head-shape))
-           (k-full (ops/t-concat (list (car layer-kv) k-new) 2))
-           (v-full (ops/t-concat (list (cdr layer-kv) v-new) 2))
-           (ar (ops/t-decode-attention-cached q-new k-full v-full scale
-                                              (if (pairp caches) (car caches) nil)))
-           (merged (ten/t-reshape (car ar) out-shape))
-           (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
-           (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
-           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)
-                                       (if (pairp caches) (cdr caches) nil)))
-           (x2 (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d)))
-      (cons x2 (cons (cons k-full v-full) (cons (cdr ar) (cdr gr))))))
-
-  ;; Sequentially applies all GPT-2 blocks for one incremental decode step, updating KV caches.
-  (def- gpt2-blocks-decode-loop ((params (map str ten/Tensor)) (li i64) (n-layer i64) (x ten/Tensor)
-                                 (d i64) (d2 i64) (d3 i64) (eps f64) (conv1d bool) (scale f64)
-                                 (head-shape (list i64)) (out-shape (list i64))
-                                 (past-layers (list (pair ten/Tensor ten/Tensor)))
-                                 (new-kv-rev (list (pair ten/Tensor ten/Tensor))) (caches any))
-    -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
-    (if (fx>= li n-layer)
-      (cons x (reverse new-kv-rev))
-      (let* ((res (gpt2-block-decode-step params li x d d2 d3 eps conv1d scale head-shape out-shape
-                                          (car past-layers) caches)))
-        (gpt2-blocks-decode-loop params (fx+ li 1) n-layer (car res) d d2 d3 eps conv1d scale
-                                 head-shape out-shape (cdr past-layers)
-                                 (cons (car (cdr res)) new-kv-rev) (cdr (cdr res))))))
-
   ;; Rejects mismatched K/V shapes before cache metadata is used for a positional embedding.
   (def- validate-kvcache-layers ((layers (list (pair ten/Tensor ten/Tensor)))
                                 (shape (list i64))) -> bool
@@ -584,37 +447,20 @@
     (let* ((_ (validate-gpt2-cfg cfg))
            (past-len (kvcache-seq-len kv-cache))
            (layers (kvcache-layers kv-cache))
-           (batch-size (kvcache-batch-size kv-cache))
-           (n-layer (gpt2config-n-layer cfg)))
+           (batch-size (kvcache-batch-size kv-cache)))
       (cond
-        ((not (fx= (length layers) n-layer))
+        ((not (fx= (length layers) (gpt2config-n-layer cfg)))
          (error "gpt2-decode-step: kv-cache layer count does not match cfg n-layer"))
         ((fx<= batch-size 0)
          (error "gpt2-decode-step: kv-cache batch-size must be positive"))
         ((or (fx< past-len 0) (fx>= past-len (gpt2config-n-positions cfg)))
          (error "gpt2-decode-step: kv-cache seq-len out of range for n-positions"))
         (t
-         (let* ((d (gpt2config-n-embd cfg))
-                (nh (gpt2config-n-head cfg))
-                (dh (fx/ d nh))
-                (eps (gpt2config-eps cfg))
-                (conv1d (gpt2config-use-conv1d-layout cfg))
-                (scale (f64/ 1.0 (f64sqrt (f64 dh))))
-                (_kv (validate-kvcache-layers layers (list batch-size nh past-len dh)))
-                (step-ids (normalize-step-token next-token-id batch-size))
-                (wte (param-get params "transformer.wte.weight"))
-                (wpe (param-get params "transformer.wpe.weight"))
-                (ln-f-w (param-get params "transformer.ln_f.weight"))
-                (ln-f-b (param-get params "transformer.ln_f.bias"))
-                (pos-id (ten/tensor-full '(1) (ten/tensor-dtype step-ids) past-len))
-                (x0 (ops/t-add (ops/t-embedding wte step-ids) (ops/t-embedding wpe pos-id)))
-                (bres (gpt2-blocks-decode-loop params 0 n-layer x0 d (fx* 2 d) (fx* 3 d) eps conv1d scale
-                                               (list batch-size nh 1 dh) (list batch-size 1 d)
-                                               layers nil nil))
-                (h (ops/t-layer-norm (car bres) ln-f-w ln-f-b eps))
-                (logits (ops/t-linear h wte nil))
-                (new-cache (make-kvcache (cdr bres) (fx+ past-len 1) batch-size)))
-           (cons logits new-cache))))))
+         (let ((nh (gpt2config-n-head cfg)))
+           (validate-kvcache-layers layers (list batch-size nh past-len (fx/ (gpt2config-n-embd cfg) nh)))
+           (let ((ids (normalize-step-token next-token-id batch-size)))
+             (with-cache (gpt2-apply cfg params ids (ten/tensor-full '(1) (ten/tensor-dtype ids) past-len) batch-size 1 layers)
+                         (fx+ past-len 1) batch-size)))))))
 
   ;; Flattens a list of (k . v) pairs into a flat list of Tensors [k0, v0, k1, v1, ...].
   (def- flatten-kv-layers ((layers (list (pair ten/Tensor ten/Tensor))) (acc (list ten/Tensor)))
@@ -631,23 +477,14 @@
       (reverse acc)
       (unflatten-kv-layers (cdr (cdr ts)) (cons (cons (car ts) (car (cdr ts))) acc))))
 
+  ;; Cache like c over the flat K/V tensors ts.
+  (def- kvcache-with-flat ((c KvCache) (ts (list ten/Tensor))) -> KvCache
+    (make-kvcache (unflatten-kv-layers ts nil) (kvcache-seq-len c) (kvcache-batch-size c)))
+
   ;; Materializes all tensors in kv-cache purely via ml-eval-pure to avoid growing DAG chains.
   (def gpt2-kvcache-eval-pure ((kv-cache KvCache)) -> KvCache
-    (let* ((flat (flatten-kv-layers (kvcache-layers kv-cache) nil))
-           (real-flat (if (null flat) nil (ops/ml-eval-pure flat))))
-      (make-kvcache (unflatten-kv-layers real-flat nil)
-                    (kvcache-seq-len kv-cache)
-                    (kvcache-batch-size kv-cache))))
-
-  ;; Materializes logits and kv-cache together in a single memoized ml-eval-pure pass.
-  (def- eval-logits-and-cache ((logits ten/Tensor) (cache KvCache)) -> (pair ten/Tensor KvCache)
-    (let* ((flat (flatten-kv-layers (kvcache-layers cache) nil))
-           (real-all (ops/ml-eval-pure (cons logits flat)))
-           (real-logits (car real-all))
-           (real-cache (make-kvcache (unflatten-kv-layers (cdr real-all) nil)
-                                     (kvcache-seq-len cache)
-                                     (kvcache-batch-size cache))))
-      (cons real-logits real-cache)))
+    (let ((flat (flatten-kv-layers (kvcache-layers kv-cache) nil)))
+      (kvcache-with-flat kv-cache (if (null flat) nil (ops/ml-eval-pure flat)))))
 
   ;; Scans f64 values for torch.argmax's greedy pick: the first NaN, else the first maximum.
   (def- argmax-f64-loop ((xs (list f64)) (idx i64) (best-idx i64) (best-val f64)) -> i64
@@ -675,11 +512,9 @@
                  (eq (ten/tensor-dtype row) 'bf16) (eq (ten/tensor-dtype row) 'f16)))
       (let* ((pv (car (cdr (ten/tensor-storage row))))
              (off (ten/tensor-offset row))
-             (st (_cu/nth-i64 (ten/tensor-strides row) 2))
-             (x0 (cond ((f32-vecp pv) (f32-vec-ref pv off)) ((f64-vecp pv) (f64-vec-ref pv off)) (t (pvec-ref pv off)))))
-        (if (f64= x0 x0) (argmax-pvec-loop pv off st 1 vlen 0 x0) 0))
-      (let ((vals (ops/tensor-to-list row)))
-        (if (f64= (car vals) (car vals)) (argmax-f64-loop (cdr vals) 1 0 (car vals)) 0))))
+             (st (_cu/nth-i64 (ten/tensor-strides row) 2)))
+        (argmax-pvec-loop pv off st 0 vlen 0 (num/f64-ninf)))
+      (argmax-f64-loop (ops/tensor-to-list row) 0 0 (num/f64-ninf))))
 
   ;; Returns the greedy token ID at the final position of (1, T, V) logits (first NaN, else first max).
   (def gpt2-logits-argmax ((logits ten/Tensor)) -> i64
@@ -695,16 +530,15 @@
                    (pick (argmax-row last-slice vlen)))
               pick))))))
 
-  ;; Iteratively runs greedy KV-cached decode steps for rem remaining tokens.
-  (def- generate-loop ((cfg Gpt2Config) (params (map str ten/Tensor))
-                       (cur-tok i64) (cur-cache KvCache)
+  ;; Appends up to rem greedy tokens to gen-rev, starting from res, the lazy (logits . cache) of the previous step, and
+  ;; evaluating each step's logits and cache in one memoized pass.
+  (def- generate-loop ((cfg Gpt2Config) (params (map str ten/Tensor)) (res (pair ten/Tensor KvCache))
                        (rem i64) (gen-rev (list i64))) -> (list i64)
-    (if (or (fx<= rem 0) (fx>= (kvcache-seq-len cur-cache) (gpt2config-n-positions cfg)))
-      (reverse gen-rev)
-      (let* ((step-res (gpt2-decode-step cfg params cur-tok cur-cache))
-             (real-res (eval-logits-and-cache (car step-res) (cdr step-res)))
-             (next-tok (gpt2-logits-argmax (car real-res))))
-        (generate-loop cfg params next-tok (cdr real-res) (fx- rem 1) (cons next-tok gen-rev)))))
+    (let* ((c (cdr res)) (real (ops/ml-eval-pure (cons (car res) (flatten-kv-layers (kvcache-layers c) nil))))
+           (tok (gpt2-logits-argmax (car real))) (gen (cons tok gen-rev)))
+      (if (or (fx<= rem 1) (fx>= (kvcache-seq-len c) (gpt2config-n-positions cfg)))
+        (reverse gen)
+        (generate-loop cfg params (gpt2-decode-step cfg params tok (kvcache-with-flat c (cdr real))) (fx- rem 1) gen))))
 
   ;; Generates up to max-new-tokens greedily using KV caching and returns prompt + generated IDs.
   (def gpt2-generate ((cfg Gpt2Config) (params (map str ten/Tensor))
@@ -720,10 +554,4 @@
         ((fx< max-new-tokens 0)
          (error "gpt2-generate: max-new-tokens must be non-negative"))
         ((fx= max-new-tokens 0) prompt-list)
-        (t
-         (let* ((pre (gpt2-prefill cfg params prompt-list))
-                (real-pre (eval-logits-and-cache (car pre) (cdr pre)))
-                (first-tok (gpt2-logits-argmax (car real-pre)))
-                (gen-tokens (generate-loop cfg params first-tok (cdr real-pre)
-                                           (fx- max-new-tokens 1) (list first-tok))))
-           (append prompt-list gen-tokens)))))))
+        (t (append prompt-list (generate-loop cfg params (gpt2-prefill cfg params prompt-list) max-new-tokens nil)))))))
