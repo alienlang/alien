@@ -151,23 +151,11 @@
   (defmacro f64-fin? (x)
     `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Finite-safe min: ignores non-finite b, preserving finite accumulator a (or taking finite b when a is non-finite).
-  (defmacro fmin-inline (a b)
-    `(let ((fa# ,a) (fb# ,b))
-       (cond
-         ((not (f64-fin? fb#)) fa#)
-         ((not (f64-fin? fa#)) fb#)
-         ((f64< fb# fa#) fb#)
-         (t fa#))))
-
-  ;; Finite-safe max: ignores non-finite b, preserving finite accumulator a (or taking finite b when a is non-finite).
-  (defmacro fmax-inline (a b)
-    `(let ((fa# ,a) (fb# ,b))
-       (cond
-         ((not (f64-fin? fb#)) fa#)
-         ((not (f64-fin? fa#)) fb#)
-         ((f64> fb# fa#) fb#)
-         (t fa#))))
+  ;; Keeps the existing bound when the candidate is non-finite.
+  (defmacro update-bound (a b finite? compare)
+    `(let ((old# ,a) (score# ,b))
+       (if (and ,finite? (or (not (f64-fin? old#)) (,compare score# old#)))
+         score# old#)))
 
   ;; Overflow- and NaN/Inf-safe min-max score normalization into [0.0, 1.0].
   (def- minmax-norm ((s f64) (mn f64) (span f64) (hspan f64)) -> f64
@@ -425,9 +413,10 @@
                              (make-fusetail lsc vsc nl nv mask k 2 lmu lsd labs vmu vsd vabs wl wv)))))))
         (index-lex! 0 -1 (i32-vec-make hsz -1) (i32-vec-make cap -1) ids ft))
       (let* ((h (car xs))
-             (sc (hnsw/hnswhit-score h)))
+             (sc (hnsw/hnswhit-score h))
+             (finite? (f64-fin? sc)))
         (load-vec! (cdr xs) (fx+ j 1) (i64-vec-set ids (fx+ nl j) (hnsw/hnswhit-id h)) (f64-vec-set vsc j sc)
-                   (fmin-inline vmn sc) (fmax-inline vmx sc) (f64+ vsum sc)
+                   (update-bound vmn sc finite? f64<) (update-bound vmx sc finite? f64>) (f64+ vsum sc)
                    nl nv hsz lsc lmn lmx lsum k mode rk-f wl wv))))
 
   ;; Copies lexical hits into ids[0..nl) and lsc[0..nl) while gathering min/max/sum (every trip updates -> pwfc).
@@ -440,9 +429,10 @@
         (load-vec! vec-hits 0 ids (f64-vec-make nv 0.0) v0 v0 0.0
                    nl nv hsz lsc lmn lmx lsum k mode rk-f wl wv))
       (let* ((h (car xs))
-             (sc (bm25/bm25hit-score h)))
+             (sc (bm25/bm25hit-score h))
+             (finite? (f64-fin? sc)))
         (load-lex! (cdr xs) (fx+ i 1) (i64-vec-set ids i (bm25/bm25hit-id h)) (f64-vec-set lsc i sc)
-                   (fmin-inline lmn sc) (fmax-inline lmx sc) (f64+ lsum sc)
+                   (update-bound lmn sc finite? f64<) (update-bound lmx sc finite? f64>) (f64+ lsum sc)
                    vec-hits nl nv hsz k mode rk-f wl wv))))
 
   ;; Allocates compact flat SoA buffers (no lrk or h-id arrays) and runs RRF (0), MinMax (1), or ZScore (2).
@@ -502,34 +492,30 @@
     (match (validate-hybrid-opts opts)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
-       (if (or (fx<= k 0) (fx<= (hybridindex-num-docs idx) 0))
-         (match (bm25/bm25-search-filter (hybridindex-bm25 idx) text-query 0 filt)
+       (let* ((nd (if (fx<= k 0) 0 (hybridindex-num-docs idx)))
+              (empty (fx<= nd 0))
+              (ef-search (hybridopts-ef-search opts))
+              (cand-k (if empty 0
+                        (let* ((k-clamped (lim/min-i64 k nd))
+                               (requested (hybridopts-candidate-k opts))
+                               (cand-raw (if (fx> requested 0) requested
+                                           (lim/max-i64 (fxshl k-clamped 2) 64))))
+                          (lim/min-i64 cand-raw nd))))
+              (ef (if empty ef-search
+                    (let ((max-ef (lim/searchlimits-max-ef (hnsw/hnswconfig-limits (hnsw/hnswindex-cfg (hybridindex-hnsw idx))))))
+                      (lim/min-i64 (lim/max-i64 ef-search cand-k) max-ef)))))
+         (match (bm25/bm25-search-filter (hybridindex-bm25 idx) text-query cand-k filt)
            ((res/Err e) (res/Err e))
-           ((res/Ok _)
-            (match (hnsw/hnsw-search-filter (hybridindex-hnsw idx) query-vec 0 (hybridopts-ef-search opts) filt)
+           ((res/Ok lhits)
+            (match (hnsw/hnsw-search-filter (hybridindex-hnsw idx) query-vec cand-k ef filt)
               ((res/Err e) (res/Err e))
-              ((res/Ok _) (res/Ok nil)))))
-         (let* ((nd (hybridindex-num-docs idx))
-                (k-clamped (lim/min-i64 k nd))
-                (cand-raw (if (fx> (hybridopts-candidate-k opts) 0)
-                            (hybridopts-candidate-k opts)
-                            (lim/max-i64 (fxshl k-clamped 2) 64)))
-                (cand-k (lim/min-i64 cand-raw nd))
-                (max-ef (lim/searchlimits-max-ef (hnsw/hnswconfig-limits (hnsw/hnswindex-cfg (hybridindex-hnsw idx)))))
-                (ef (lim/min-i64 (lim/max-i64 (hybridopts-ef-search opts) cand-k) max-ef)))
-           (match (bm25/bm25-search-filter (hybridindex-bm25 idx) text-query cand-k filt)
-             ((res/Err e) (res/Err e))
-             ((res/Ok lhits)
-              (match (hnsw/hnsw-search-filter (hybridindex-hnsw idx) query-vec cand-k ef filt)
-                ((res/Err e) (res/Err e))
-                ((res/Ok vhits)
-                 (let ((wl (hybridopts-w-lex opts))
-                       (wv (hybridopts-w-vec opts)))
-                   (res/Ok
-                     (case (hybridopts-fusion opts)
-                       ((rrf) (rrf-fuse-weighted lhits vhits (hybridopts-rrf-k opts) wl wv k))
-                       ((minmax) (minmax-fuse lhits vhits wl wv k))
-                       ((zscore) (zscore-fuse lhits vhits wl wv k))))))))))))))
+              ((res/Ok vhits)
+               (res/Ok (if empty nil
+                         (let ((wl (hybridopts-w-lex opts)) (wv (hybridopts-w-vec opts)))
+                           (case (hybridopts-fusion opts)
+                             ((rrf) (rrf-fuse-weighted lhits vhits (hybridopts-rrf-k opts) wl wv k))
+                             ((minmax) (minmax-fuse lhits vhits wl wv k))
+                             ((zscore) (zscore-fuse lhits vhits wl wv k))))))))))))))
 
   ;; Single-call hybrid query with default RRF fusion and metadata filter predicate.
   (def hybrid-query-filter ((idx HybridIndex) (text-query str) (query-vec f32-vec) (k i64)

@@ -60,8 +60,9 @@
       0))
 
   ;; True when node lies within [0, node-count) of a validated Trie.
-  (def- node-ok? ((tr Trie) (node i64)) -> bool
-    (let ((sl (trie-lanes tr))) (and (fx>= node 0) (fx< node sl) (fx< (fx* node 5) sl))))
+  (defmacro node-ok? (tr node)
+    `(let ((v# ,node) (sl# (trie-lanes ,tr)))
+       (and (fx>= v# 0) (fx< v# sl#) (fx< (fx* v# 5) sl#))))
 
   ;; Shares the exact BFS admission budget with alternate layouts of the same prefixes.
   (def (preflight-count a) ((xs (vec (pair str a))) (limits lim/AutomataLimits)) -> (res/Result i64 str)
@@ -82,35 +83,32 @@
   ;; Gives callers a bounded row count for auxiliary flat tables (0 on forged Trie).
   (def node-count ((tr Trie)) -> i64 (fx/ (trie-lanes tr) 5))
 
+  ;; Reads a lane only after validating the trie and node; zero is the invalid-node sentinel.
+  (def- node-lane ((tr Trie) (node i64) (slot i64)) -> i64
+    (if (node-ok? tr node) (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) slot)) 0))
+
   ;; Marks the start of the contiguous BFS child span (0 on OOB or forged Trie).
-  (def first-child ((tr Trie) (node i64)) -> i64
-    (if (node-ok? tr node) (i32-vec-ref (trie-shape tr) (fx* node 5)) 0))
+  (def first-child ((tr Trie) (node i64)) -> i64 (node-lane tr node 0))
 
   ;; Marks the exclusive end of the contiguous BFS child span (0 on OOB or forged Trie).
-  (def end-child ((tr Trie) (node i64)) -> i64
-    (if (node-ok? tr node) (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 1)) 0))
+  (def end-child ((tr Trie) (node i64)) -> i64 (node-lane tr node 1))
 
   ;; Resolves the parent for suffix-link construction or allocation-free DFS ascent (0 on OOB or forged Trie).
-  (def parent ((tr Trie) (node i64)) -> i64
-    (if (node-ok? tr node) (fxshr (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 2)) 8) 0))
+  (def parent ((tr Trie) (node i64)) -> i64 (fxshr (node-lane tr node 2) 8))
 
   ;; Reads the incoming unsigned byte, excluding the packed parent ID (0 on OOB or forged Trie).
-  (def label ((tr Trie) (node i64)) -> i64
-    (if (node-ok? tr node) (fxand (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 2)) 255) 0))
+  (def label ((tr Trie) (node i64)) -> i64 (fxand (node-lane tr node 2) 255))
 
   ;; Decodes the first sorted key with this prefix, terminal or not (0 on OOB or forged Trie).
   (def lower ((tr Trie) (node i64)) -> i64
-    (if (not (node-ok? tr node)) 0
-      (let ((n (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 3)))) (if (fx< n 0) (fx- -1 n) n))))
+    (let ((n (node-lane tr node 3))) (if (fx< n 0) (fx- -1 n) n)))
 
   ;; Returns the exclusive upper bound of all keys with this prefix (0 on OOB or forged Trie).
-  (def upper ((tr Trie) (node i64)) -> i64
-    (if (node-ok? tr node) (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 4)) 0))
+  (def upper ((tr Trie) (node i64)) -> i64 (node-lane tr node 4))
 
   ;; A negative signed slot identifies the exact key, otherwise this is a nonterminal (-1 on OOB or forged Trie).
   (def terminal ((tr Trie) (node i64)) -> i64
-    (if (not (node-ok? tr node)) -1
-      (let ((n (i32-vec-ref (trie-shape tr) (fx+ (fx* node 5) 3)))) (if (fx< n 0) (fx- -1 n) -1))))
+    (let ((n (node-lane tr node 3))) (if (fx< n 0) (fx- -1 n) -1)))
 
   ;; Binary search over the hoisted shape, with safe bounds against forged spans and a
   ;; direct singleton case, which is most of a deep trie.

@@ -120,9 +120,8 @@
              (check-simple-loop off a n u1 end (i32-vec-ref off (fx+ u1 1)) seen))))))
 
   ;; Row stamps detect loops and duplicate destinations without sorting, using a single fused PWF loop.
-  (def- check-simple ((off i32-vec) (a i32-vec) (n i64) (u i64) (lo i64) (seen !i32-vec)) -> bool
-    (if (fx>= u n) t
-      (check-simple-loop off a n u lo (i32-vec-ref off (fx+ u 1)) seen)))
+  (def- check-simple ((off i32-vec) (a i32-vec) (n i64)) -> bool
+    (or (fx= n 0) (check-simple-loop off a n 0 0 (i32-vec-ref off 1) (i32-vec-make n 0))))
 
   ;; Validates packed input and builds directed or undirected weighted or unweighted CSR.
   (def (graph-build a) ((vertices int) (src i32-vec) (dst i32-vec) (w f64-vec) (both bool) (lim a))
@@ -142,7 +141,7 @@
                  (bind ((d i32-vec) (a i32-vec) (ws f64-vec) (mates i32-vec))
                    (scatter src dst w weighted both 0 m d (i32-vec-make arcs 0) (f64-vec-make (if weighted arcs 0) 0.0)
                      (i32-vec-make (if both arcs 0) 0))
-                   (let ((simple (or (fx= n 0) (check-simple d a n 0 0 (i32-vec-make n 0)))))
+                   (let ((simple (check-simple d a n)))
                      (r/Ok (make-analyticsgraph n d a ws both simple lim mates)))))))))
 
   ;; Validates all row boundaries before any arc dereferences a destination's row.
@@ -336,11 +335,6 @@
                  (if (fx<= c 0) (values sl -1)
                    (arcs-undir-unit-sl off a mates (fx+ fu 1) fhi c (i32-vec-set (i32-vec-make n 0) fu c))))))))))
 
-  ;; Entrypoint for bijection-certified validator on undirected unweighted CSR.
-  (def- arcs-undir-unit-ok? ((off i32-vec) (a i32-vec) (mates i32-vec) (n i64) (u i64) (lo i64)) -> bool
-    (if (fx>= u n) t
-      (fx> (arcs-undir-unit-check off a mates u lo 0) 0)))
-
   ;; Bijection-certified validator for undirected weighted CSR, certifying reciprocal weights on forward mates q > p.
   (def- arcs-undir-w-ok? ((off i32-vec) (a i32-vec) (w f64-vec) (mates i32-vec) (n i64) (u i64) (p i64) (end i64) (bal i64)) -> bool
     (cond
@@ -366,7 +360,7 @@
       (cond ((fx= m 0) t)
             ((and (not both) unit) (arcs-dir-unit-ok? a n 0 m))
             ((not both) (arcs-dir-w-ok? a w n 0 m))
-            (unit (arcs-undir-unit-ok? off a mates n 0 0))
+            (unit (or (fx<= n 0) (fx> (arcs-undir-unit-check off a mates 0 0 0) 0)))
             (t (arcs-undir-w-ok? off a w mates n 0 0 (i32-vec-ref off 1) 0)))))
 
   ;; A typed tag is not provenance: check arity, field types and the nested policy first.
@@ -406,8 +400,8 @@
   ;; Rechecks the simplicity claim only where the topology algorithms rely on it.
   (def- simple-checked? ((g AnalyticsGraph)) -> bool
     (and (graph-undirected? g) (graph-simple? g)
-         (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
-           (or (fx= n 0) (check-simple off (graph-neighbors g) n 0 0 (i32-vec-make n 0))))))
+         (let ((off (graph-offsets g)))
+           (check-simple off (graph-neighbors g) (fx- (len off) 1)))))
 
   ;; Reads a weight without constructing a materialized unit-weight vector.
   (def- weight ((w f64-vec) (p i64)) -> f64
