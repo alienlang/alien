@@ -1727,7 +1727,8 @@
                   (xa-be-a64-rq-single-selftest)
                   (xa-be-a64-seg-x17-selftest)
                   (xa-be-a64-seg-cse-selftest)
-                  (xa-be-a64-seg-window-selftest))))
+                  (xa-be-a64-seg-window-selftest)
+                  (xa-be-a64-gdef-dotted-selftest))))
     (if ok t (error (cat "a64 opt-codegen selftest failed: " (format-sexp (list 'ven ven-ok 'rot rot-ir)))))))
 
 ;; Pin Wave 2 adversarial review counterexamples: odd-qword `simd` `last-c` reset in extra call args,
@@ -2875,3 +2876,41 @@
 ;; using vector stores (no GPR write) when `st-p`, else loads that write `x0`.
 (def xa-be-a64-seg-scale-bench (st-p (n i64) (reps i64)) !io
   (list (xa-be-a64-seg-scale-rep (xa-be-a64-st-sweep2 (if st-p 'str-rq 'ldr-rx) n) reps 0) n))
+
+;; Regression test ensuring AArch64 global-defs helpers handle dotted pairs `(hidden . name)` and `(c-name . lbl-name)`
+;; without crashing in `xa-list-len`, while still recognizing 5/6-tuple records and rejecting improper 5+ tails.
+(def- xa-be-a64-gdef-dotted-selftest () -> bool
+  (let* ((dot-hid (cons 'hidden "h_fn"))
+         (dot-al (cons "c_al" "d_lbl"))
+         (dot-bss (cons "b_al" "b_lbl"))
+         (dot-4 (cons "a" (cons "b" (cons "c" (cons "d" "tail")))))
+         (dot-5 (cons "a" (cons "b" (cons "c" (cons "d" (cons "e" "tail"))))))
+         (t-al (list "t_al" 'text "t_lbl" 0 'func))
+         (pre (list "pre" 'bss 64 0 'obj))
+         (preh (list "preh" 'text 80 0 'func 'hidden))
+         (tl (put (put (put (map) "s_fn" '(16)) "h_fn" '(32)) "t_lbl" '(48)))
+         (dl (put (map) "d_lbl" '(8)))
+         (bl (put (map) "b_lbl" 24))
+         (gdefs (list "s_fn" dot-hid dot-al t-al pre preh dot-bss))
+         (res (xa-be-a64-obj-resolve-globals gdefs tl dl bl nil))
+         (want (list '("s_fn" text 16 0 func) '("h_fn" text 32 0 func hidden)
+                     '("c_al" data 8 0 obj) '("t_al" text 48 0 func)
+                     pre preh '("b_al" bss 24 0 obj)))
+         (lset (xa-be-a64-gdef-lbl-set (list "s_fn" dot-hid dot-al t-al pre) (map)))
+         (own (put (put (put (put (map) "h_fn" 1) "d_lbl" 2) "t_lbl" 3) "s_fn" 4))
+         (roots (xa-be-a64-mc-ext-roots (list "s_fn" dot-hid dot-al t-al (cons "miss" "absent")) own (map) nil)))
+    (and (not (xa-be-a64-gdef-tuple-p nil))
+         (not (xa-be-a64-gdef-tuple-p "s_fn"))
+         (not (xa-be-a64-gdef-tuple-p dot-hid))
+         (not (xa-be-a64-gdef-tuple-p dot-al))
+         (not (xa-be-a64-gdef-tuple-p '("a" "b" "c" "d")))
+         (not (xa-be-a64-gdef-tuple-p dot-4))
+         (not (xa-be-a64-gdef-tuple-p dot-5))
+         (xa-be-a64-gdef-tuple-p pre)
+         (xa-be-a64-gdef-tuple-p preh)
+         (equal res want)
+         (has lset "s_fn") (has lset "h_fn") (has lset "d_lbl") (has lset "t_lbl") (has lset "pre")
+         (not (has lset "c_al")) (not (has lset "t_al"))
+         (not (xa-be-a64-mc-unsafe-p nil (list "s_fn" dot-hid dot-al t-al dot-5)))
+         (xa-be-a64-mc-unsafe-p nil (list dot-hid pre))
+         (equal (car roots) '(4 1 2 3)))))
