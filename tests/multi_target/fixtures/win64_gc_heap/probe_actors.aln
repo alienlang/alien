@@ -1,0 +1,66 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/probe_actors.aln -- 20 rounds each of five ways for actors to end, for watch.aln.
+;;; Every actor owns a control block, a nursery, a remembered set, up to three old spaces and a stack, each its own
+;;; Windows reservation, and all of them must go when it ends. ACR only.
+;;; Usage: probe_actors -- all | first
+
+(import acr_supervisor :as sup)
+(import gc_rounds :only (rounds))
+(import gc_deaths :only (take deaths))
+(import gc_common :only (need pattern text-of))
+(import gc_graph :only (fragments))
+(import gc_large :only (large-cycles))
+
+;; Wait for 'go, then work: grow a fragmented heap, allocate over 16 MiB at a time, or read what the spawn copied.
+(def- worker ((work sym) (n i64) (data (list str))) -> i64 !actors
+  (progn
+    (recv-match ('go t))
+    (case work
+      (small (fragments 3 n nil 1))
+      (large (large-cycles n (fx+ n 2) 1))
+      (else (need (and (fx= (length data) 20000) (equal (car data) (text-of 1))) "copied argument" n)))))
+
+;; n monitored workers in front of acc.
+(def- crew ((work sym) (n i64) (data (list str)) (acc (list pid))) -> (list pid) !actors
+  (if (fx= n 0) acc
+    (let* ((a (spawn worker (list work n data))) (_ (monitor a))) (crew work (fx- n 1) data (cons a acc)))))
+
+;; Send m to every actor.
+(def- tell ((ps (list pid)) (m any)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) m) (tell (cdr ps) m))))
+
+;; Leave n messages from 1 byte to 20 KB unread in every mailbox.
+(def- fill ((ps (list pid)) (n i64)) -> bool !actors
+  (if (fx= n 0) t (progn (tell ps (vec n (pattern n (fxmod (fx* n 409) 20011)))) (fill ps (fx- n 1)))))
+
+;; Kill every actor.
+(def- kill ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill (cdr ps)))))
+
+;; Take n notices that give reason why; return n0.
+(def- buried ((n i64) (why sym) (n0 i64)) -> i64 !actors
+  (if (fx= n 0) n0
+    (let ((d (take "down"))) (buried (fx- n 1) why (need (and (eq (nth 0 d) 'down) (eq (nth 2 d) why)) "notice of an end" n0)))))
+
+;; n workers finish.
+(def- finished ((work sym) (n i64) (data (list str))) -> i64 !actors
+  (progn (tell (crew work n data nil) 'go) (buried n 'normal n)))
+
+;; n workers are killed while they wait with 200 unread messages.
+(def- killed ((n i64)) -> i64 !actors
+  (let ((ps (crew 'small n nil nil))) (fill ps 200) (kill ps) (buried n 'error n)))
+
+;; The texts of 1 .. n.
+(def- texts ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (texts (fx- n 1) (cons (text-of n) acc))))
+
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((me (self)))
+    (rounds "deaths" (lambda ((k i64)) -> i64 !actors (deaths me 0 12 k)))
+    (if (equal (list-head-or (cli-args) "all") "first") nil
+      (progn
+        (rounds "workers" (lambda ((k i64)) -> i64 !actors (finished 'small 24 nil)))
+        (rounds "copies" (lambda ((k i64)) -> i64 !actors (finished 'read 6 (texts 20000 nil))))
+        (rounds "large" (lambda ((k i64)) -> i64 !actors (finished 'large 3 nil)))
+        (rounds "mailboxes" (lambda ((k i64)) -> i64 !actors (killed 8)))))
+    (print "complete")
+    0))

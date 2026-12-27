@@ -1,0 +1,98 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/pools.aln -- a region and a pool allocator over raw memory, which takes
+;;; blocks straight from the system. A returned page must read as zeros when it comes back. Stock runtime only.
+;;; Usage: pools -- <scale>
+
+(import gc_common :only (mix rnd need))
+
+;; A region: its blocks as (address . bytes), the bump cursor and the end of the newest block.
+(struct Region (blocks (list (pair int i64))) (cur int) (end int))
+
+;; Bytes of one region block; 20 KiB leaves 44 KiB of each 64 KiB allocation unit unused on Windows.
+(def- block-bytes () -> i64 20480)
+
+;; n zeroed bytes from the region, 16-byte aligned; returns the region and the address.
+(def- region-take ((r Region) (n i64)) -> (pair Region int) !ffi
+  (let* ((m (fxand (fx+ n 15) -16)) (p (region-cur r)))
+    (if (<= (+ p m) (region-end r)) (cons (make-region (region-blocks r) (+ p m) (region-end r)) p)
+      (let* ((size (if (fx> m (block-bytes)) m (block-bytes))) (b (ffi-alloc-buf size)))
+        (cons (make-region (cons (cons b size) (region-blocks r)) (+ b m) (+ b size)) b)))))
+
+;; Return every block.
+(def- release ((bs (list (pair int i64)))) -> i64 !ffi
+  (if (null bs) 0 (progn (ffi-free-buf (car (car bs)) (cdr (car bs))) (release (cdr bs)))))
+
+;; Link n records (next, value, value again at the end) of 24 bytes to 40 KB; head is the newest.
+(def- link ((r Region) (n i64) (s i64) (head int)) -> (pair Region int) !ffi
+  (if (fx= n 0) (cons r head)
+    (let* ((x (rnd s)) (size (fx+ 24 (fxand (fxmod x (if (fx= (fxand n 63) 0) 40000 900)) -8))) (q (region-take r size)) (p (cdr q)))
+      (need (and (= (ffi-read-i64 p 0) 0) (= (ffi-read-i64 p (fx- size 8)) 0)) "fresh region memory is zero" 0)
+      (ffi-write-i64 p 8 x)
+      (ffi-write-i64 p (fx- size 8) (fx+ x size))
+      (ffi-write-i64 p 0 head)
+      (link (car q) (fx- n 1) x p))))
+
+;; Fold the values along the links.
+(def- walk ((p int) (h i64)) -> i64 !ffi
+  (if (= p 0) h (walk (ffi-read-i64 p 0) (mix h (ffi-read-i64 p 8)))))
+
+;; k regions of 3,000 records, each built, walked and released as a whole.
+(def- regions ((k i64) (h i64)) -> i64 !ffi
+  (if (fx= k 0) h
+    (let* ((q (link (make-region nil 0 0) 3000 (fx+ k 17) 0)) (h1 (walk (cdr q) h)))
+      (release (region-blocks (car q)))
+      (regions (fx- k 1) h1))))
+
+;; Slot i of the pool holds an address or 0, its size and its seed.
+(def- slot ((pool int) (i i64)) -> int (+ pool (fx* i 24)))
+
+;; Sizes on both sides of the 1 KiB limit for slab slots, the page and the allocation unit.
+(def- size-of ((x i64)) -> i64
+  (case (fxand x 7)
+    (0 (fx+ 65520 (fxmod x 33))) (1 (fx+ 4080 (fxmod x 33))) (2 (fx+ 1 (fxmod x 200000))) (3 (fx+ 1008 (fxmod x 33)))
+    (else (fx+ 1 (fxmod x 1024)))))
+
+;; Free slot i after checking its first and last byte.
+(def- drop ((e int) (h i64)) -> i64 !ffi
+  (let* ((p (ffi-read-i64 e 0)) (n (ffi-read-i64 e 8)) (v (ffi-read-i64 e 16)))
+    (need (and (fx= (ffi-read-u8 p 0) (if (fx= n 1) (fxand (fx+ v 1) 255) (fxand v 255))) (fx= (ffi-read-u8 p (fx- n 1)) (fxand (fx+ v 1) 255)))
+      "pool block" 0)
+    (ffi-free-buf p n)
+    (ffi-write-i64 e 0 0)
+    (mix h n)))
+
+;; Fill slot e with a fresh block, which must be zero at both ends.
+(def- refill ((e int) (x i64) (h i64)) -> i64 !ffi
+  (let* ((n (size-of x)) (p (ffi-alloc-buf n)))
+    (need (and (fx= (ffi-read-u8 p 0) 0) (fx= (ffi-read-u8 p (fx- n 1)) 0)) "fresh pool memory is zero" 0)
+    (ffi-write-u8 p 0 (fxand x 255))
+    (ffi-write-u8 p (fx- n 1) (fxand (fx+ x 1) 255))
+    (ffi-write-i64 e 0 p)
+    (ffi-write-i64 e 8 n)
+    (ffi-write-i64 e 16 x)
+    (mix h x)))
+
+;; n random steps: empty a full slot of 512, or fill an empty one.
+(def- shuffle ((pool int) (n i64) (s i64) (h i64)) -> i64 !ffi
+  (if (fx= n 0) h
+    (let* ((x (rnd s)) (e (slot pool (fxand (fxshr x 9) 511))))
+      (shuffle pool (fx- n 1) x (if (= (ffi-read-i64 e 0) 0) (refill e x h) (drop e h))))))
+
+;; Empty slots i .. 511.
+(def- drain ((pool int) (i i64) (h i64)) -> i64 !ffi
+  (if (fx= i 512) h
+    (let ((e (slot pool i))) (drain pool (fx+ i 1) (if (= (ffi-read-i64 e 0) 0) h (drop e h))))))
+
+;; k pools of n steps each.
+(def- pools ((k i64) (n i64) (h i64)) -> i64 !ffi
+  (if (fx= k 0) h
+    (let* ((pool (ffi-alloc-buf 12288)) (h1 (drain pool 0 (shuffle pool n (fx+ k 5) h))))
+      (ffi-free-buf pool 12288)
+      (pools (fx- k 1) n h1))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((n (string-to-number (list-head-or (cli-args) "1"))) (a (regions (fx* n 20) 1)) (b (pools (fx* n 4) 20000 a)))
+    (print (cat "regions = " (str a)))
+    (print (cat "pools = " (str b)))
+    (print (cat "last = " (str b)))
+    (print "complete")
+    0))

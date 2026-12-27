@@ -1,0 +1,13 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_rounds.aln -- repeat a scenario and stop after each round, so that watch.aln
+;;; can count the memory of this process while nothing runs.
+
+(module gc_rounds
+  (export rounds)
+
+  ;; Run f for i .. 19. After each round print name and wait for a line.
+  (def- (rounds-from !e) ((name str) (i i64) (f (fn (i64) i64 !e))) -> i64 (!io !e)
+    (if (fx= i 20) i
+      (progn (f i) (print name) (if (null (read-line)) (error "nobody counts the memory") nil) (rounds-from name (fx+ i 1) f))))
+
+  ;; The 20 rounds that watch.aln expects of a scenario.
+  (def (rounds !e) ((name str) (f (fn (i64) i64 !e))) -> i64 (!io !e) (rounds-from name 0 f)))

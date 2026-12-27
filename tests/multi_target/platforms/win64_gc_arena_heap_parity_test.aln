@@ -1,0 +1,395 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_gc_arena_heap_parity_test.aln -- the heap behaves the same on Linux and Windows x64
+;;; The programs in fixtures/win64_gc_heap allocate and drop gigabytes: waves of 180 MiB, objects over 16 MiB, deep and
+;;; shared graphs, symbols, futures, arenas, raw memory pools, a full heap and, with --acr, actors that exchange messages
+;;; while they collect. Each checks every survivor and prints checksums. All builds (stock, stock with a 64 KiB nursery,
+;;; ACR; -O1 and -O2; Linux and Windows) must print the same bytes below a limit on heap and peak memory. A watcher also
+;;; counts the address space of stock and ACR Windows programs after each of 20 rounds, which must not grow.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_gc_arena_heap_parity_test.aln [--no-skip]
+;;; Env: WIN64_RUN, ALIEN_WINE or WINE (runner, else wine on PATH), WINESERVER (else the one beside the runner), WINEPREFIX
+;;; (left running; a private one is made and stopped when it is unset or empty), WIN64_LINK (run as `$WIN64_LINK <obj> <exe>`),
+;;; else LLD_LINK or lld-link on PATH with WIN64_IMPORT_LIBS (kernel32, ws2_32, bcrypt and synchronization import
+;;; libraries, separated by spaces) or those of MinGW.
+;;; Without a runner or linker the Linux programs run on a smaller scale, the Windows objects compile, and the rest is
+;;; skipped. A missing tool is an error with --no-skip, ALIEN_REQUIRE_WINE=1, ALIEN_NO_SKIP=1, or when a variable above
+;;; asks for Windows runs. On hosted CI, which sets exactly CI=true, ALIEN_NO_SKIP=1 alone lets the Windows runs be skipped.
+;;; GNU time (/usr/bin/time) measures peak memory; with any of those three switches a host without it fails.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (cstr dec-prefix-value enc-u16 first-exe mingw-import-libs parse-kv-int rd-u16 rd-u32 which-or-empty tally3-check tally3-skip-reason))
+
+;; A runner with its server, the linker command before the object, the libraries after it (none for a wrapper), what is
+;; missing of each ("" when nothing is), whether a variable asked for one of them, and GNU time or "".
+(struct Tools (runner str) (server str) (linker (list str)) (libs (list str)) (no-runner str) (no-linker str) (asked bool) (timer str))
+
+;; One program: fixture, compiler flags, and its runs. Programs with the same fixture print the same output.
+(struct Program (name str) (fixture str) (flags (list str)) (runs (list Run)))
+
+;; Arguments, ALIEN_MAX_HEAP in bytes (0 for none) and the limit on peak resident memory in KiB.
+(struct Run (args (list str)) (heap i64) (peak i64))
+
+;; A program at one level for one system.
+(struct Build (program Program) (opt str) (win bool))
+
+;; A finished run: exit status, standard output, standard error and peak KiB: -1 when nobody measured it, 0 when GNU time
+;; should have but left no number.
+(struct Outcome (rc i64) (out str) (err str) (peak i64))
+
+;;; Programs -----------------------------------------------------------------------------------------------------
+
+;; Runs of the heap fixture at a scale. Scale 3 allocates 9 GB, so 768 MiB leaves no room for a leak.
+(def- heap-runs ((scale str)) -> (list Run)
+  (list (make-run (list scale) 268435456 786432) (make-run (list "limit") 67108864 393216)))
+
+;; Every program. With live runs the scale is larger.
+(def- programs ((live bool)) -> (list Program)
+  (let ((scale (if live "3" "1")))
+    (list (make-program "heap" "heap" nil (heap-runs scale))
+          (make-program "heap-64k-nursery" "heap" (list "--gc-size" "65536") (heap-runs scale))
+          (make-program "heap-acr" "heap" (list "--acr") (heap-runs scale))
+          (make-program "actors-acr" "actors" (list "--acr")
+            (list (make-run (list (if live "2" "1")) 268435456 1048576) (make-run (list "limit") 67108864 393216)))
+          (make-program "pools" "pools" nil (list (make-run (list scale) 0 65536))))))
+
+;; Label of a build.
+(def- label ((b Build)) -> str
+  (cat (if (build-win b) "Win64 " "Linux ") (build-opt b) " " (program-name (build-program b))))
+
+;; File of a build in dir.
+(def- file-of ((dir str) (b Build) (suffix str)) -> str
+  (cat dir "/" (program-name (build-program b)) (build-opt b) (if (build-win b) "-win" "-linux") suffix))
+
+;; Builds of every program at one level for one system.
+(def- builds ((ps (list Program)) (opt str) (win bool)) -> (list Build)
+  (if (null ps) nil (cons (make-build (car ps) opt win) (builds (cdr ps) opt win))))
+
+;;; Judging a run ------------------------------------------------------------------------------------------------
+
+;; Offset of the first byte in which a and b differ, or -1.
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+    ((or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i)
+    (t (first-diff a b (fx+ i 1)))))
+
+;; "" when r is a complete run with output want within limit KiB, else what is wrong with it.
+(def- fault ((want str) (r Outcome) (limit i64)) -> str
+  (let ((d (first-diff want (outcome-out r) 0)))
+    (cond
+      ((not (fx= (outcome-rc r) 0)) (cat "exit status " (str (outcome-rc r))))
+      ((not (s/ends-with (outcome-out r) "\ncomplete\n")) "the output is cut off")
+      ((fx>= d 0) (cat "byte " (str d) " of the output differs"))
+      ((fx= (outcome-peak r) 0) "GNU time recorded no peak memory")
+      ((fx> (outcome-peak r) limit) (cat "peak memory of " (str (outcome-peak r)) " KiB is over " (str limit)))
+      (t ""))))
+
+;; Peak KiB in the one line that GNU time writes, or 0 when s is anything else.
+(def- peak-of ((s str)) -> i64
+  (let ((n (if (s/starts-with s "RSS_KIB=") (dec-prefix-value s 8 0) 0)))
+    (if (equal s (cat "RSS_KIB=" (str n) "\n")) n 0)))
+
+;; Each spoiled run must be refused for its own reason, and the good one accepted.
+(def- judge-ok () -> bool
+  (let* ((good "a = 1\nlast = 1\ncomplete\n") (f (lambda ((rc i64) (out str) (peak i64)) -> str (fault good (make-outcome rc out "" peak) 100))))
+    (and (equal (f 0 good 100) "") (equal (f 0 good -1) "")
+         (equal (f 3 good 9) "exit status 3") (equal (f 0 "a = 1\nlast = 2\ncomplete\n" 9) "byte 13 of the output differs")
+         (equal (f 0 "a = 1\r\nlast = 1\r\ncomplete\r\n" 9) "the output is cut off") (equal (f 0 "a = 1\r\nlast = 1\ncomplete\n" 9) "byte 5 of the output differs")
+         (equal (f 0 "a = 1\nlast = 1\n" 9) "the output is cut off") (equal (f 0 "" 9) "the output is cut off")
+         (equal (f 0 (cat "x\n" good) 9) "byte 0 of the output differs")
+         (equal (f 0 good 101) "peak memory of 101 KiB is over 100") (equal (f 0 good (peak-of "")) "GNU time recorded no peak memory")
+         (fx= (peak-of "RSS_KIB=123\n") 123) (fx= (peak-of "RSS_KIB=\n") 0) (fx= (peak-of "RSS_KIB=12") 0) (fx= (peak-of "RSS_KIB=1x\n") 0)
+         (fx= (peak-of "RSS_KIB=-1\n") 0) (fx= (peak-of "123\n") 0))))
+
+;; What to do about missing tools: run, skip, or fail. forced is --no-skip or ALIEN_REQUIRE_WINE, asked means that a
+;; variable names a tool, no-skip is ALIEN_NO_SKIP, and ci is exactly CI=true. Every Linux host can have GNU time.
+(def- policy ((no-runner bool) (no-linker bool) (no-timer bool) (forced bool) (asked bool) (no-skip bool) (ci bool)) -> sym
+  (cond
+    ((and no-timer (or forced no-skip)) 'fail)
+    ((not (or no-runner no-linker)) 'run)
+    ((or forced asked (and no-skip (not ci))) 'fail)
+    (t 'skip)))
+
+;; The rows of the policy that matter: hosted CI skips Windows runs when nobody asked for them, but it needs GNU time.
+(def- policy-ok () -> bool
+  (and (eq (policy nil nil nil t t t t) 'run) (eq (policy t t nil nil nil nil nil) 'skip) (eq (policy t t nil nil nil t t) 'skip)
+       (eq (policy t nil nil nil nil t t) 'skip) (eq (policy nil t nil nil nil t t) 'skip) (eq (policy t t nil nil nil t nil) 'fail)
+       (eq (policy nil t nil nil nil t nil) 'fail) (eq (policy t nil nil t nil nil t) 'fail) (eq (policy t t nil nil t nil t) 'fail)
+       (eq (policy nil nil t nil nil t t) 'fail) (eq (policy t t t nil nil t t) 'fail) (eq (policy nil nil t t nil nil nil) 'fail)
+       (eq (policy nil nil t nil nil nil nil) 'run) (eq (policy t t t nil nil nil nil) 'skip)))
+
+;;; Tools --------------------------------------------------------------------------------------------------------
+
+;; Value of a variable, or "".
+(def- env ((name str)) -> str !exec (sh/getenv-or name ""))
+
+;; True when a switch is on.
+(def- env-on ((name str)) -> bool !exec
+  (null (member (env name) (list "" "0" "false"))))
+
+;; First variable of vars that is not empty, or "".
+(def- first-env ((vars (list str))) -> str !exec
+  (cond ((null vars) "") ((equal (env (car vars)) "") (first-env (cdr vars))) (t (env (car vars)))))
+
+;; Executable that a variable names by path or bare name, or "".
+(def- resolve ((v str)) -> str (!fs-ro !exec)
+  (if (equal v "") "" (first-exe (list v (which-or-empty v)))))
+
+;; Wineserver of a runner, or "" for a runner that is not Wine.
+(def- server-of ((runner str)) -> str (!fs-ro !exec)
+  (if (equal runner "") ""
+    (first-exe (list (env "WINESERVER") (cat (sh/dirname runner) "/wineserver") (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")
+                     (which-or-empty "wineserver")))))
+
+;; Locate everything. A variable that names no executable leaves its tool missing; Wine does not start with such a server.
+(def- find-tools () -> Tools (!io !fs-ro !exec)
+  (let* ((run-var (first-env (list "WIN64_RUN" "ALIEN_WINE" "WINE"))) (runner (if (equal run-var "") (which-or-empty "wine") (resolve run-var)))
+         (server-var (env "WINESERVER")) (link-var (env "WIN64_LINK")) (lld-var (env "LLD_LINK")) (lib-var (s/split-ws (env "WIN64_IMPORT_LIBS")))
+         (wrapper (resolve link-var)) (lld (if (equal lld-var "") (which-or-empty "lld-link") (resolve lld-var)))
+         (libs (cond ((or (not (equal link-var "")) (equal lld "")) nil) ((pairp lib-var) lib-var)
+                 (t (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil))))
+         (flags (list "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/cetcompat" "/stack:8388608"))
+         (no-runner (cond ((and (not (equal server-var "")) (equal (first-exe (list server-var)) "")) (cat "no executable " server-var))
+                      ((not (equal runner "")) "") ((equal run-var "") "wine not found") (t (cat "no executable " run-var))))
+         (no-linker
+          (cond
+            ((not (equal link-var "")) (if (equal wrapper "") (cat "no executable " link-var) ""))
+            ((equal lld "") (if (equal lld-var "") "lld-link not found" (cat "no executable " lld-var)))
+            ((null libs) "MinGW import libraries not found")
+            (t "")))
+         (asked (or (not (equal (cat run-var server-var link-var lld-var) "")) (pairp lib-var))))
+    (make-tools runner (server-of runner) (if (equal link-var "") (cons lld flags) (list wrapper)) libs no-runner no-linker asked (or (sh/find-gnu-time) ""))))
+
+;; The complaints that are not empty, in words.
+(def- missing ((xs (list str)) (acc str)) -> str
+  (cond ((null xs) acc) ((equal (car xs) "") (missing (cdr xs) acc)) (t (missing (cdr xs) (if (equal acc "") (car xs) (cat acc ", " (car xs)))))))
+
+;;; Building -----------------------------------------------------------------------------------------------------
+
+;; Compiler jobs for sh/run-parallel.
+(def- compile-jobs ((dir str) (bs (list Build))) -> (list any)
+  (if (null bs) nil
+    (let* ((b (car bs)) (p (build-program b)) (fix "tests/multi_target/fixtures/win64_gc_heap"))
+      (cons (vec (label b)
+              (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix (build-opt b) "--file" (cat fix "/" (program-fixture p) ".aln"))
+                (append (program-flags p)
+                  (if (build-win b) (list "--target" "win64" "--out-obj" (file-of dir b ".obj")) (list "--bin" (file-of dir b ".exe")))))
+              nil nil 300)
+        (compile-jobs dir (cdr bs))))))
+
+;; Tally jobs that only have to succeed, showing what a failed one wrote.
+(def- check-jobs ((st (list i64)) (verb str) (rs (list any))) -> (list i64) !io
+  (if (null rs) st
+    (let* ((r (car rs)) (ok (fx= (at r 1) 0)))
+      (if ok nil (print (cat "    exit status " (str (at r 1)) " " (at r 2) (at r 3))))
+      (check-jobs (tally3-check st (cat (at r 0) verb) ok) verb (cdr rs)))))
+
+;; Contents of a file, or "".
+(def- slurp ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Put the names of undefined external symbols from entry e of a COFF symbol table to its end in front of acc. An entry
+;; has 18 bytes: the name, or 0 and its offset in the string table at end, then value at 8, section at 12, class at 16 and
+;; the number of auxiliary entries at 17.
+(def- undefined ((o str) (e i64) (end i64) (acc (list str))) -> (list str)
+  (if (fx>= (fx+ e 17) end) acc
+    (let ((name (if (fx= (rd-u32 o e) 0) (cstr o (fx+ end (rd-u32 o (fx+ e 4))) (len o)) (cstr o e (fx+ e 8))))
+          (und (and (fx= (rd-u32 o (fx+ e 8)) 0) (fx= (rd-u16 o (fx+ e 12)) 0) (fx= (byte o (fx+ e 16)) 2))))
+      (undefined o (fx+ e (fx* 18 (fx+ 1 (byte o (fx+ e 17))))) end (if und (cons name acc) acc)))))
+
+;; What an AMD64 COFF object imports; nothing when o is another or a cut file.
+(def- imports ((o str)) -> (list str)
+  (if (or (fx< (len o) 20) (not (fx= (rd-u16 o 0) 34404))) nil
+    (let* ((table (rd-u32 o 8)) (end (fx+ table (fx* 18 (rd-u32 o 12)))))
+      (if (fx> (fx+ end 4) (len o)) nil (undefined o table end nil)))))
+
+;; Of an undefined long name, a defined name and a name that is only text, just the first is an import.
+(def- imports-ok () -> bool
+  (let* ((z (bytes-u32 0)) (ext (cat (bytes-byte 2) (bytes-byte 0)))
+         (o (cat (enc-u16 34404) (enc-u16 0) z (bytes-u32 20) (bytes-u32 2) z z (bytes-u32 4) z z ext "Defined1" z (enc-u16 1) (enc-u16 0) ext
+                 (bytes-u32 29) "VirtualAlloc" (bytes-byte 0) "VirtualFree" (bytes-byte 0))))
+    (and (equal (imports o) (list "VirtualAlloc")) (null (imports (sub o 0 56))) (null (imports (cat "MZ" o))))))
+
+;; An object must take memory from Windows and give it back.
+(def- check-objects ((st (list i64)) (dir str) (bs (list Build))) -> (list i64) (!io !fs-ro)
+  (if (null bs) st
+    (let ((names (imports (slurp (file-of dir (car bs) ".obj")))))
+      (check-objects
+        (tally3-check st (cat (label (car bs)) " imports VirtualAlloc and VirtualFree")
+          (and (pairp (member "VirtualAlloc" names)) (pairp (member "VirtualFree" names))))
+        dir (cdr bs)))))
+
+;; Linker jobs.
+(def- link-jobs ((dir str) (bs (list Build)) (tools Tools)) -> (list any)
+  (if (null bs) nil
+    (let* ((b (car bs)) (obj (file-of dir b ".obj")) (exe (file-of dir b ".exe")))
+      (cons (vec (label b)
+              (append (tools-linker tools) (if (null (tools-libs tools)) (list obj exe) (cons (cat "/out:" exe) (cons obj (tools-libs tools))))) nil nil 60)
+        (link-jobs dir (cdr bs) tools)))))
+
+;;; Running ------------------------------------------------------------------------------------------------------
+
+;; Path of what a run writes.
+(def- run-file ((dir str) (b Build) (args (list str)) (suffix str)) -> str
+  (file-of dir b (cat "." (string-join args "-") suffix)))
+
+;; Job for one run. Output goes to files: a pipe would stay open in Wine's services, and no byte may be changed.
+(def- run-job ((dir str) (b Build) (r Run) (timer str) (wine (list str))) -> (tuple str (list str) any any i64)
+  (vec (cat (label b) " " (string-join (run-args r) " "))
+    (append
+      (list "/bin/sh" "-c" "out=$1; err=$2; shift 2; exec \"$@\" >\"$out\" 2>\"$err\" </dev/null" "sh"
+            (run-file dir b (run-args r) ".out") (run-file dir b (run-args r) ".err")
+            "env" "ALIEN_GC_STATS=1" "ALIEN_ACR_WORKERS=4" (cat "ALIEN_MAX_HEAP=" (str (run-heap r))))
+      (append (if (build-win b) (list "WINEDEBUG=-all" "WINEDLLOVERRIDES=mscoree,mshtml=") nil)
+        (append (if (equal timer "") nil (list timer "-q" "-f" "RSS_KIB=%M" "-o" (run-file dir b (run-args r) ".peak")))
+          (append (if (build-win b) wine nil) (cons (file-of dir b ".exe") (cons "--" (run-args r)))))))
+    nil nil 300))
+
+;; Collect what a finished job left.
+(def- outcome ((dir str) (b Build) (r Run) (timer str) (result any)) -> Outcome !fs-ro
+  (make-outcome (at result 1) (slurp (run-file dir b (run-args r) ".out")) (cat (slurp (run-file dir b (run-args r) ".err")) (at result 3))
+    (if (equal timer "") -1 (peak-of (slurp (run-file dir b (run-args r) ".peak"))))))
+
+;; Collect several runs of one build, without peak memory.
+(def- outcomes ((dir str) (b Build) (rs (list Run)) (results (list any))) -> (list Outcome) !fs-ro
+  (if (null rs) nil (cons (outcome dir b (car rs) "" (car results)) (outcomes dir b (cdr rs) (cdr results)))))
+
+;; Every (build . run) of the builds.
+(def- all-runs ((bs (list Build))) -> (list (pair Build Run))
+  (if (null bs) nil
+    (append (map-list (lambda ((r Run)) (cons (car bs) r)) (program-runs (build-program (car bs)))) (all-runs (cdr bs)))))
+
+;; f over xs.
+(def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+;; Linux heap runs must have had something to collect: both kinds of collection, dead symbols, and 128 MiB live at once.
+(def- collected ((r Outcome)) -> bool
+  (let ((e (cat (outcome-err r) " ")))
+    (and (fx> (parse-kv-int e "MINOR=") 40) (fx> (parse-kv-int e "MAJOR=") 10) (fx> (parse-kv-int e "WEAK_SWEPT=") 40000)
+         (fx> (parse-kv-int e "TRUE_PEAK_LIVE=") 134217728) (fx> (parse-kv-int e "ALLOC_BYTES=") 3000000000))))
+
+;; Judge the runs in order. The first run of a fixture with some arguments sets the output for the later ones; it has
+;; checked every object itself.
+(def- check-runs ((st (list i64)) (dir str) (timer str) (rs (list (pair Build Run))) (results (list any)) (wants (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro)
+  (if (null rs) (cons st wants)
+    (let* ((b (car (car rs))) (r (cdr (car rs))) (o (outcome dir b r timer (car results))) (args (string-join (run-args r) " "))
+           (fixture (program-fixture (build-program b))) (key (cat fixture " " args)) (name (cat (label b) " " args))
+           (want (get-or wants key (outcome-out o))) (why (fault want o (run-peak r)))
+           (peak (if (fx> (outcome-peak o) 0) (cat ", peak " (str (fx/ (outcome-peak o) 1024)) " MiB") ""))
+           (st1 (tally3-check st (cat name (if (has wants key) " prints the same bytes" " checks its objects") peak) (equal why "")))
+           (st2 (if (and (not (build-win b)) (equal fixture "heap") (not (equal args "limit")))
+                  (tally3-check st1 (cat name " collects over 128 MiB of live objects") (collected o)) st1)))
+      (if (equal why "") nil (print (cat "    " why "\n" (outcome-out o) (outcome-err o))))
+      (check-runs st2 dir timer (cdr rs) (cdr results) (if (or (has wants key) (build-win b)) wants (put wants key (outcome-out o)))))))
+
+;; Run the programs of the builds four at a time and judge them.
+(def- run-builds ((st (list i64)) (dir str) (timer str) (bs (list Build)) (wine (list str)) (wants (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !exec !actors !try)
+  (let ((rs (all-runs bs)))
+    (check-runs st dir timer rs (sh/run-parallel 4 (map-list (lambda ((x (pair Build Run))) (run-job dir (car x) (cdr x) timer wine)) rs)) wants)))
+
+;; Spoil the transcript of a real program in three ways; each must be refused for its own reason.
+(def- check-faults ((st (list i64)) (dir str) (b Build) (wine (list str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((rs (map-list (lambda ((a str)) (make-run (if (equal a "") (list "0") (list "0" a)) 268435456 786432)) (list "" "checksum" "exit" "cut")))
+         (res (sh/run-parallel 4 (map-list (lambda ((r Run)) (run-job dir b r "" wine)) rs)))
+         (o (outcomes dir b rs res)) (want (outcome-out (nth 0 o)))
+         (why (map-list (lambda ((x Outcome)) (fault want x 786432)) o))
+         (ok (and (equal (nth 0 why) "") (s/ends-with (nth 1 why) " of the output differs") (equal (nth 2 why) "exit status 3") (equal (nth 3 why) "the output is cut off"))))
+    (if ok nil (print (cat "    " (str why))))
+    (tally3-check st (cat (label b) ": a wrong checksum, a failed exit and a cut output are refused") ok)))
+
+;;; Windows ------------------------------------------------------------------------------------------------------
+
+;; Programs whose address space is watched. An ACR object cannot call Windows itself, so a stock program does the counting.
+(def- probe-programs () -> (list Program)
+  (list (make-program "probe" "probe" nil nil) (make-program "probe-acr" "probe" (list "--acr") nil)
+        (make-program "probe-actors-acr" "probe_actors" (list "--acr") nil)))
+
+;; The program that watches them.
+(def- watcher () -> Build (make-build (make-program "watch" "watch" nil nil) "-O1" t))
+
+;; Scenarios of a probe in order.
+(def- scenarios ((fixture str)) -> (list str)
+  (if (equal fixture "probe") (list "sizes" "waves" "futures" "symbols" "large" "arenas") (list "deaths" "workers" "copies" "large" "mailboxes")))
+
+;; What the watcher prints when all of them are steady.
+(def- all-steady ((names (list str))) -> str
+  (if (null names) "complete\n" (cat (car names) " is steady\n" (all-steady (cdr names)))))
+
+;; The address space of each probe is steady over 20 rounds, and the watcher sees both kinds of planted leak.
+(def- check-probes ((st (list i64)) (dir str) (bs (list Build)) (wine (list str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (names (scenarios (program-fixture (build-program b)))) (exe (sh/basename (file-of dir b ".exe")))
+           (rs (list (make-run (list "steady" exe "all") 0 0) (make-run (list "leak-reserve" exe "first") 0 0) (make-run (list "leak-commit" exe "first") 0 0)))
+           (o (outcomes dir (watcher) rs (sh/run-parallel 3 (map-list (lambda ((r Run)) (run-job dir (watcher) r "" wine)) rs))))
+           (caught (lambda ((x Outcome)) -> bool (and (fx= (outcome-rc x) 1) (s/starts-with (outcome-out x) (cat (car names) " grows: ")))))
+           (good (equal (fault (all-steady names) (nth 0 o) 0) "")))
+      (if good nil (print (cat "    exit status " (str (outcome-rc (nth 0 o))) "\n" (outcome-out (nth 0 o)) (outcome-err (nth 0 o)))))
+      (check-probes
+        (tally3-check
+          (tally3-check
+            (tally3-check st (cat (label b) ": no address space or memory is lost in 20 rounds of " (str (length names)) " scenarios") good)
+            (cat (label b) ": leaked address space is seen") (caught (nth 1 o)))
+          (cat (label b) ": leaked memory is seen") (caught (nth 2 o)))
+        dir (cdr bs) wine))))
+
+;; Link and run every Windows program in the prefix that wine names.
+(def- check-windows ((st (list i64)) (dir str) (tools Tools) (bs (list Build)) (ps (list Build)) (wine (list str)) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((st1 (check-jobs st " links" (sh/run-parallel 4 (link-jobs dir (append bs (cons (watcher) ps)) tools))))
+         (boot (sh/exec-timeout 180 nil (append (list "/bin/sh" "-c" "exec \"$@\" >/dev/null 2>&1 </dev/null" "sh") (append wine (list "cmd" "/c" "exit 0"))) ""))
+         (st2 (tally3-check st1 "the Windows runner starts" (fx= (at boot 0) 0))))
+    (if (not (fx= (at boot 0) 0)) st2
+      (check-probes (check-faults (car (run-builds st2 dir (tools-timer tools) bs wine wants)) dir (car bs) wine) dir ps wine))))
+
+;; Stop the server of a private prefix and wait for it in a second command. Status 1 of the first means that it had
+;; already ended. Without a server program, only a runner that is not Wine and so made no prefix is fine.
+(def- stop-server ((prefix str) (server str)) -> bool (!fs-ro !exec)
+  (if (equal server "") (not (sh/exists-p prefix))
+    (let* ((own (cat "WINEPREFIX=" prefix)) (k (at (sh/exec-timeout 30 nil (list "env" own server "-k") "") 0))
+           (w (at (sh/exec-timeout 60 nil (list "env" own server "-w") "") 0)))
+      (and (or (fx= k 0) (fx= k 1)) (fx= w 0)))))
+
+;; Use the caller's prefix and leave its server alone. The server of a private prefix must stop, however the checks end;
+;; an error in them comes first.
+(def- in-prefix ((st (list i64)) (dir str) (tools Tools) (bs (list Build)) (ps (list Build)) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((given (env "WINEPREFIX")) (prefix (cat dir "/wine")))
+    (if (not (equal given "")) (check-windows st dir tools bs ps (list (tools-runner tools)) wants)
+      (let* ((r (xa-try (lambda () (check-windows st dir tools bs ps (list "env" (cat "WINEPREFIX=" prefix) (tools-runner tools)) wants))))
+             (stopped (stop-server prefix (tools-server tools))))
+        (if (eq (at r 0) 'ok) (tally3-check (at r 1) "the private wineserver stops" stopped) (error (at r 1)))))))
+
+;;; Entry --------------------------------------------------------------------------------------------------------
+
+;; Compile everything, run the Linux programs, then the Windows ones when the tools are there.
+(def- suite ((dir str) (tools Tools) (live bool)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ps (programs live)) (l1 (builds ps "-O1" nil)) (linux (append l1 (builds ps "-O2" nil)))
+         (wins (append (builds ps "-O1" t) (builds ps "-O2" t))) (probes (append (builds (probe-programs) "-O1" t) (builds (probe-programs) "-O2" t)))
+         (objects (append wins (cons (watcher) probes))) (timer (tools-timer tools))
+         (st0 (tally3-check (tally3-check (tally3-check (list 0 0 0) "the comparison refuses each kind of bad run" (judge-ok))
+                              "missing tools fail, except for Windows runs on hosted CI" (policy-ok)) "only undefined symbols count as imports" (imports-ok)))
+         (st1 (check-jobs st0 " compiles" (sh/run-parallel 4 (compile-jobs dir (append linux objects)))))
+         (st2 (check-objects st1 dir objects))
+         (st3 (if (equal timer "") (tally3-skip-reason st2 "peak memory" "GNU time not found") st2))
+         (ref (run-builds st3 dir timer linux nil (map))) (st4 (check-faults (car ref) dir (car l1) nil)))
+    (if live (in-prefix st4 dir tools wins probes (cdr ref))
+      (tally3-skip-reason st4 "Windows programs at -O1 and -O2" (missing (list (tools-no-runner tools) (tools-no-linker tools)) "")))))
+
+;; Exit 0 when nothing failed, also with allowed skips; 1 after a failure; 2 for bad usage.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (flag (equal args (list "--no-skip"))) (tools (find-tools)) (forced (or flag (env-on "ALIEN_REQUIRE_WINE")))
+         (todo (policy (not (equal (tools-no-runner tools) "")) (not (equal (tools-no-linker tools) "")) (equal (tools-timer tools) "")
+                 forced (tools-asked tools) (env-on "ALIEN_NO_SKIP") (equal (env "CI") "true"))))
+    (cond
+      ((not (or (null args) flag)) (print-err "usage: win64_gc_arena_heap_parity_test.aln [--no-skip]") 2)
+      ((eq todo 'fail) (print (cat "[FAIL] win64_gc_arena_heap_parity_test: "
+                (missing (list (tools-no-runner tools) (tools-no-linker tools) (if (equal (tools-timer tools) "") "GNU time not found" "")) ""))) 1)
+      (t
+       (sh/with-temp-dir "alien-win64-gc-heap"
+         (lambda ((dir str)) -> i64
+           (let* ((st (suite dir tools (eq todo 'run))) (fails (nth 1 st)) (skips (nth 2 st)) (bad (or (fx> fails 0) (and forced (fx> skips 0)))))
+             (print (cat (cond (bad "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                      " win64_gc_arena_heap_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str fails) " SKIP=" (str skips)))
+             (if bad 1 0))))))))

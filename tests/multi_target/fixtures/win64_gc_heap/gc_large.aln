@@ -1,0 +1,47 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_large.aln -- objects over 16 MiB, each with its own mapping, are filled,
+;;; checked, dropped and allocated again.
+
+(module gc_large
+  (export large-cycles)
+
+  (import gc_common :only (mix need pattern))
+
+  ;; Store i * 3 + k at every 4,093rd index from i, so each page gets a value of its own.
+  (def- stamp-ints ((v !i64-vec) (k i64) (i i64)) -> !i64-vec
+    (if (fx>= i (i64-vec-len v)) v (stamp-ints (i64-vec-set v i (fx+ (fx* i 3) k)) k (fx+ i 4093))))
+
+  ;; Store i / 2 + k in the same places.
+  (def- stamp-floats ((v !f64-vec) (k i64) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len v)) v (stamp-floats (f64-vec-set v i (f64+ (f64* 0.5 (f64 i)) (f64 k))) k (fx+ i 4093))))
+
+  ;; True when the stamped values and their neighbours are intact.
+  (def- ints-ok ((v i64-vec) (k i64) (fill i64) (i i64)) -> bool
+    (if (fx>= i (fx- (i64-vec-len v) 1)) t
+      (and (fx= (i64-vec-ref v i) (fx+ (fx* i 3) k)) (fx= (i64-vec-ref v (fx+ i 1)) fill) (ints-ok v k fill (fx+ i 4093)))))
+
+  ;; The same for floats.
+  (def- floats-ok ((v f64-vec) (k i64) (i i64)) -> bool
+    (if (fx>= i (fx- (f64-vec-len v) 1)) t
+      (and (f64= (f64-vec-ref v i) (f64+ (f64* 0.5 (f64 i)) (f64 k))) (f64= (f64-vec-ref v (fx+ i 1)) 0.25) (floats-ok v k (fx+ i 4093)))))
+
+  ;; n integers: fill, stamp, check, and fold their sum into h.
+  (def- ints ((k i64) (n i64) (h i64)) -> i64
+    (let* ((fill (fx+ k 11)) ((v !i64-vec) (stamp-ints (i64-vec-make n fill) k 0)) (sum (i64-vec-sum v)))
+      (need (ints-ok v k fill 0) "i64-vec" (mix h sum))))
+
+  ;; n floats: fill, stamp, check, and fold their sum, which is a multiple of 1/4 below 2^53, into h.
+  (def- floats ((k i64) (n i64) (h i64)) -> i64
+    (let* (((v !f64-vec) (stamp-floats (f64-vec-make n 0.25) k 0)) (sum (f64-vec-sum v)))
+      (need (floats-ok v k 0) "f64-vec" (mix h (f64->int (f64* 4.0 sum))))))
+
+  ;; n bytes and a copy of them with one byte in front, both checked by CRC-32.
+  (def- texts ((k i64) (n i64) (h i64)) -> i64
+    (let* ((s (pattern k n)) (c (crc32-ieee-str 0 s 0 n)) (u (cat "x" s)))
+      (need (and (fx= (len u) (fx+ n 1)) (fx= (crc32-ieee-str 0 u 1 n) c) (equal (sub u (fx- n 99) (fx+ n 1)) (sub s (fx- n 100) n)))
+        "string" (mix h c))))
+
+  ;; Cycles k .. n - 1 of all three kinds, 16 to 27 MiB each; the sizes shift so that no block fits the next one exactly.
+  (def large-cycles ((k i64) (n i64) (h i64)) -> i64
+    (if (fx>= k n) h
+      (let* ((m (fx+ 16777217 (fx* 1048573 (fxmod (fx* k 5) 12)))) (w (fx+ 1 (fx/ m 8))))
+        (large-cycles (fx+ k 1) n (floats k w (ints k w (texts k m h))))))))

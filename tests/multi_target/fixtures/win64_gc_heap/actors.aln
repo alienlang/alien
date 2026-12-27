@@ -1,0 +1,150 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/actors.aln -- actors with a heap each: isolation, copies of messages while
+;;; both sides collect, shared large strings, and the memory of actors that fail or are killed. ACR only, because the
+;;; stock Windows runtime has no threads. Results are folded in actor order, so the output does not depend on scheduling.
+;;; Usage: actors -- <scale>, or actors -- limit under a small ALIEN_MAX_HEAP, where every actor fills its own heap.
+
+(import gc_common :only (mix mix-str rnd need text-of pattern churn))
+(import gc_deaths :only (take deaths))
+(import gc_graph :only (closures versions fragments))
+(import gc_large :only (large-cycles))
+(import gc_limit :only (hoard))
+
+;; A message with one object of every kind that may be sent.
+(struct Parcel (id i64) (body any) (note str))
+
+;; Print one result and pass it on as the next seed.
+(def- show ((name str) (h i64)) -> i64 !io
+  (progn (print (cat name " = " (str h))) h))
+
+;; Work of one isolated actor, a pure function of its seed.
+(def- solo ((seed i64)) -> i64
+  (fragments 6 seed nil (versions 1 (closures 1 (churn 20000 seed)))))
+
+;; Report the work of an actor to p.
+(def- solo-actor ((p pid) (i i64)) -> any !actors
+  (send p (cons i (solo (fx+ i 1)))))
+
+;; Collect n (index . value) reports.
+(def- gather ((n i64) (what str) (m (map i64 i64))) -> (map i64 i64) !actors
+  (if (fx= n 0) m
+    (let ((r (take what))) (gather (fx- n 1) what (put m (car r) (cdr r))))))
+
+;; Fold entries i .. n - 1 in order.
+(def- fold ((m (map i64 i64)) (i i64) (n i64) (h i64)) -> i64
+  (if (fx= i n) h (fold m (fx+ i 1) n (mix h (get m i)))))
+
+;; Start actors i .. n - 1 of the isolation scenario.
+(def- start-solo ((me pid) (i i64) (n i64)) -> i64 !actors
+  (if (fx= i n) n (progn (spawn solo-actor (list me i)) (start-solo me (fx+ i 1) n))))
+
+;; k rounds of 24 actors that compute at once what this one computes alone.
+(def- isolation ((me pid) (k i64) (h i64)) -> i64 !actors
+  (if (fx= k 0) h
+    (let* ((_ (start-solo me 0 24)) (m (gather 24 "isolation" (map))))
+      (isolation me (fx- k 1) (need (fx= (get m 0) (solo 1)) "result of an isolated actor" (fold m 0 24 h))))))
+
+;; A nested message whose strings run from a few bytes to 300 KB, over the message page, the allocation unit and the
+;; limit for shared strings.
+(def- parcel ((i i64) (s i64)) -> Parcel
+  (let ((n (fx+ 1 (fxmod s 300000))))
+    (make-parcel i
+      (list (map 'a (pattern s n) "b" (vec i (f64 i) nil t 'sym)) (pattern s (fxmod n 5000)) (* 123456789012345678901 (fx+ i 1))
+            (pvec-push (pvec-push (pvec-empty) (text-of i)) (pattern (fx+ s 1) (fxmod s 40))) (i64-vec-make (fxmod n 700) i) (f64-vec-make (fxmod n 300) 0.5))
+      (text-of i))))
+
+;; Send each parcel back after collecting; stop at anything else.
+(def- echo () -> any !actors
+  (let ((m (recv)))
+    (if (pairp m)
+      (let ((g (churn 1500 1))) (send (car m) (if (fx> g 0) (cdr m) nil)) (echo))
+      nil)))
+
+;; Exchange parcels i .. n - 1 with the echo actors in turn and compare each with the original.
+(def- exchange ((me pid) (peers (list pid)) (i i64) (n i64) (s i64) (h i64)) -> i64 !actors
+  (if (fx= i n) h
+    (let* ((x (rnd s)) (p (parcel i x)) (_ (send (nth (fxmod i 8) peers) (cons me p))) (g (churn 300 1)) (q (take "echo")))
+      (exchange me peers (fx+ i 1) n x
+        (need (and (equal p q) (fx> g 0)) (cat "parcel " (str i)) (mix-str h (cat (parcel-note q) (format-sexp (nth 2 (parcel-body q))))))))))
+
+;; n fresh echo actors.
+(def- spawn-all ((n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx= n 0) acc (spawn-all (fx- n 1) (cons (spawn echo nil) acc))))
+
+;; Tell every peer to stop.
+(def- stop-all ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'stop) (stop-all (cdr ps)))))
+
+;; Messages are copied between heaps that both collect.
+(def- copies ((me pid) (n i64) (h i64)) -> i64 !actors
+  (let* ((ps (spawn-all 8 nil)) (r (exchange me ps 0 n 99 h)) (_ (stop-all ps))) r))
+
+;; Reader of shared strings: report the CRC-32 of each and drop it.
+(def- reader ((p pid) (i i64)) -> any !actors
+  (let ((m (recv)))
+    (if (stringp m) (let ((c (crc32-ieee-str 0 m 0 (len m))) (g (churn 200 1))) (send p (cons i (fx+ c (fxand g 0)))) (reader p i)) nil)))
+
+;; n fresh readers with indices below n.
+(def- readers ((me pid) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx= n 0) acc (readers me (fx- n 1) (cons (spawn reader (list me (fx- n 1))) acc))))
+
+;; Send s to every pid.
+(def- cast ((ps (list pid)) (s str)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) s) (cast (cdr ps) s))))
+
+;; k rounds in which every reader gets the same fresh string of about 2 MiB.
+(def- shared ((ps (list pid)) (k i64) (h i64)) -> i64 !actors
+  (if (fx= k 0) h
+    (let* ((s (pattern k (fx+ 2097152 k))) (c (crc32-ieee-str 0 s 0 (len s))) (_ (cast ps s)) (n (length ps)) (m (gather n "shared string" (map))))
+      (shared ps (fx- k 1) (need (fx= (fold m 0 n 5) (same n c 5)) "shared string" (mix h c))))))
+
+;; Fold c into h n times.
+(def- same ((n i64) (c i64) (h i64)) -> i64 (if (fx= n 0) h (same (fx- n 1) c (mix h c))))
+
+;; Queue n parcels with a small head, then the word that ends the flood.
+(def- flood ((p pid) (n i64)) -> any !actors
+  (if (fx= n 0) (send p 'last) (progn (send p (vec 'item n (text-of n) (cons n n))) (flood p (fx- n 1)))))
+
+;; k rounds: take the end marker first, which stashes 5,000 items across collections, then the items in order.
+(def- backlog ((me pid) (k i64) (h i64)) -> i64 !actors
+  (if (fx= k 0) h
+    (let* ((_ (spawn flood (list me 5000))) (_2 (recv-match ('last t) ((:after 60000) (error "no message: backlog")))) (g (churn 50000 h)))
+      (backlog me (fx- k 1) (drain 5000 (mix h g))))))
+
+;; Check n queued items.
+(def- drain ((n i64) (h i64)) -> i64 !actors
+  (if (fx= n 0) h
+    (let ((m (take "queue")))
+      (drain (fx- n 1) (need (and (eq (at m 0) 'item) (fx= (at m 1) n) (equal (at m 2) (text-of n)) (equal (at m 3) (cons n n))) "queued item" (mix h n))))))
+
+;; Report four cycles of large objects.
+(def- big-actor ((p pid) (i i64)) -> any !actors
+  (send p (cons i (large-cycles i (fx+ i 4) i))))
+
+;; k rounds of three actors at once, each with objects over 16 MiB.
+(def- big ((me pid) (k i64) (h i64)) -> i64 !actors
+  (if (fx= k 0) h
+    (let* ((_ (spawn big-actor (list me 0))) (_2 (spawn big-actor (list me 1))) (_3 (spawn big-actor (list me 2))) (m (gather 3 "large objects" (map))))
+      (big me (fx- k 1) (need (fx= (get m 1) (large-cycles 1 5 1)) "large objects of an actor" (fold m 0 3 h))))))
+
+;; Wait for 'go, then fill the heap.
+(def- glutton ((k i64)) -> i64 !actors (progn (recv-match ('go t)) (hoard k nil)))
+
+;; k actors run out of memory one after the other; each takes only itself down. They start only when monitored, as in deaths.
+(def- limits ((me pid) (k i64) (h i64)) -> i64 !actors
+  (if (fx= k 0) h
+    (let* ((a (spawn glutton (list k))) (_ (monitor a)) (_2 (send a 'go)) (d (take "down")))
+      (limits me (fx- k 1) (need (and (eq (nth 0 d) 'down) (eq (nth 2 d) 'error)) "notice of a full heap" (mix h (solo k)))))))
+
+;; Every scenario; the checksum of one is the seed of the next.
+(def- run ((me pid) (n i64)) -> i64 (!io !actors)
+  (let* ((a (show "isolation" (isolation me n 1))) (b (show "copies" (copies me (fx* n 300) a)))
+         (ps (readers me 12 nil)) (c (show "shared" (shared ps (fx* n 60) b))) (_ (stop-all ps))
+         (d (show "backlog" (backlog me n c))) (e (show "deaths" (deaths me 0 (fx* n 60) d))))
+    (show "large" (big me n e))))
+
+;; Exit status 0 only when the last line has been printed.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let ((mode (list-head-or (cli-args) "1")))
+    (show "last" (if (equal mode "limit") (limits (self) 20 1) (run (self) (string-to-number mode))))
+    (print "complete")
+    0))

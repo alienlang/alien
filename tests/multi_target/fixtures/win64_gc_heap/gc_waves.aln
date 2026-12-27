@@ -1,0 +1,81 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_waves.aln -- the heap grows past 128 MiB of live data, is checked and
+;;; is dropped, wave after wave. The old generation spans many 64 KiB units, and each wave has to return them.
+
+(module gc_waves
+  (export wave waves size-sweep)
+
+  (import gc_common :only (mix mix-str rnd need text-of pattern churn))
+
+  ;; One small object with a string, a float and a pair below it.
+  (def- node ((i i64)) -> (vec any)
+    (vec i (text-of i) (f64 i) (cons i (fx* i i))))
+
+  ;; n nodes in front of acc.
+  (def- nodes ((n i64) (acc (list any))) -> (list any)
+    (if (fx= n 0) acc (nodes (fx- n 1) (cons (node n) acc))))
+
+  ;; Check every node against its index and fold it into h.
+  (def- check-nodes ((xs (list any)) (i i64) (h i64)) -> i64
+    (if (null xs) h
+      (let* ((v (car xs)) (p (at v 3)))
+        (check-nodes (cdr xs) (fx+ i 1)
+          (need (and (fx= (at v 0) i) (equal (at v 1) (text-of i)) (f64= (at v 2) (f64 i)) (fx= (car p) i) (fx= (cdr p) (fx* i i)))
+            (cat "node " (str i)) (mix h (fx+ i (len (at v 1)))))))))
+
+  ;; n buffers of 1 byte to 3 MiB in front of acc, each paired with its seed.
+  (def- buffers ((n i64) (s i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (fx= n 0) acc
+      (let ((x (rnd s))) (buffers (fx- n 1) x (cons (cons x (pattern x (fx+ 1 (fxmod x 3145728)))) acc)))))
+
+  ;; Check every buffer by building it again.
+  (def- check-buffers ((xs (list (pair i64 str))) (h i64)) -> i64
+    (if (null xs) h
+      (let* ((x (car (car xs))) (s (cdr (car xs))))
+        (check-buffers (cdr xs)
+          (need (and (fx= (len s) (fx+ 1 (fxmod x 3145728))) (equal s (pattern x (len s)))) (cat "buffer " (str x)) (mix-str h s))))))
+
+  ;; Every other element of xs.
+  (def- (halve a) ((xs (list a)) (acc (list a))) -> (list a)
+    (if (or (null xs) (null (cdr xs))) (reverse acc) (halve (cdr (cdr xs)) (cons (car xs) acc))))
+
+  ;; Build about 180 MiB of live objects, check them, drop half of the buffers, refill the gaps and check again.
+  (def wave ((k i64) (small i64)) -> i64
+    (let* ((xs (nodes small nil)) (bs (buffers 60 (fx+ k 1) nil))
+           (h1 (check-buffers bs (check-nodes xs 1 k))) (left (halve bs nil))
+           (h2 (churn 20000 h1)) (more (buffers 30 (fx+ k 1001) nil)))
+      (check-buffers more (check-buffers left (check-nodes xs 1 (mix h1 h2))))))
+
+  ;; Run waves k .. n - 1.
+  (def waves ((k i64) (n i64) (small i64) (h i64)) -> i64
+    (if (fx>= k n) h (waves (fx+ k 1) n small (mix h (wave k small)))))
+
+  ;; Lengths around the 4 KiB page, the 64 KiB allocation unit and larger powers of two.
+  (def- edges () -> (list i64)
+    (list 1 4096 8192 65536 131072 196608 262144 524288 1048576 2097152 4194304 8388608))
+
+  ;; Buffers of e + d bytes for d in -17 .. 17, each filled with d's own byte and stamped at both ends.
+  (def- around ((e i64) (d i64) (acc (list u8-vec))) -> (list u8-vec)
+    (if (fx> d 17) acc
+      (let ((n (fx+ e d)))
+        (around e (fx+ d (if (fx> e 1048576) 17 1))
+          (if (fx< n 2) acc
+            (let* (((v !u8-vec) (u8-vec-make n (fx+ d 40))) ((w !u8-vec) (u8-vec-set v 0 200)) ((x !u8-vec) (u8-vec-set w (fx- n 1) 201)))
+              (cons x acc)))))))
+
+  ;; Neighbours must not have written into each other: check the ends and the sum of every byte.
+  (def- check-around ((vs (list u8-vec)) (h i64)) -> i64
+    (if (null vs) h
+      (let* ((v (car vs)) (n (u8-vec-len v)) (fill (if (fx> n 2) (u8-vec-ref v 1) 0)))
+        (check-around (cdr vs)
+          (need (and (fx= (u8-vec-ref v 0) 200) (fx= (u8-vec-ref v (fx- n 1)) 201) (fx= (u8-vec-sum v) (fx+ 401 (fx* fill (fx- n 2)))))
+            (cat "buffer of " (str n) " bytes") (mix h (fx+ n fill)))))))
+
+  ;; Allocate, churn and check around each edge.
+  (def- sweep ((es (list i64)) (h i64)) -> i64
+    (if (null es) h
+      (let* ((vs (around (car es) -17 nil)) (g (churn 5000 h)))
+        (sweep (cdr es) (check-around vs (mix h g))))))
+
+  ;; Run the sweep n times, so that later rounds reuse what earlier ones returned.
+  (def size-sweep ((n i64) (h i64)) -> i64
+    (if (fx= n 0) h (size-sweep (fx- n 1) (sweep (edges) h)))))

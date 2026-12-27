@@ -1,0 +1,32 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/heap.aln -- runs the shared heap scenarios on one thread and prints a
+;;; checksum after each. platforms/win64_gc_arena_heap_parity_test.aln compares the output of every build.
+;;; Usage: heap -- <scale> [checksum|exit|cut], or heap -- limit under a small ALIEN_MAX_HEAP. The three faults spoil
+;;; the transcript, for the comparison's own test. Scale 0 is a quick run.
+
+(import gc_waves :only (waves size-sweep))
+(import gc_graph :only (deep-chains closures versions symbols fragments futures))
+(import gc_large :only (large-cycles))
+(import gc_arena :only (arenas))
+(import gc_common :only (pattern))
+(import gc_limit :only (exhaust))
+
+;; Print one result and pass it on as the next seed.
+(def- show ((name str) (h i64)) -> i64 !io
+  (progn (print (cat name " = " (str h))) h))
+
+;; Every scenario; the checksum of one is the seed of the next.
+(def- run ((n i64)) -> i64 (!io !try)
+  (let* ((a (show "waves" (waves 0 (fx* n 3) 250000 1))) (b (show "sizes" (size-sweep n a)))
+         (c (show "chains" (deep-chains (fx* n 2) 60000 b))) (d (show "closures" (closures (fx* n 2) c)))
+         (e (show "versions" (versions (fx* n 2) d))) (f (show "symbols" (symbols (fx* n 12) nil e)))
+         (g (show "fragments" (fragments (fx* n 24) 7 nil f))) (i (show "futures" (futures (fx* n 6) g)))
+         (j (show "large" (large-cycles 0 (fx* n 12) i))))
+    (show "arenas" (arenas (fx* n 10) (fx* n 2) j))))
+
+;; Exit status 0 only when the last line has been printed.
+(def xa-cli-main () -> i64 (!io !try)
+  (let* ((av (cli-args)) (mode (list-head-or av "1")) (fault (if (fx> (length av) 1) (nth 1 av) ""))
+         (h (if (equal mode "limit") (show "limit" (exhaust 12 (list (pattern 7 3000000)) 1)) (run (string-to-number mode)))))
+    (show "last" (if (equal fault "checksum") (fx+ h 1) h))
+    (if (equal fault "cut") 0
+      (progn (print "complete") (if (equal fault "exit") 3 0)))))
