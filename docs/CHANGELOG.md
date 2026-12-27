@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Android AAudio and Apple CoreAudio shims delegate context setup, callback telemetry, and buffer preparation to
+  Typed Alien-S. Native tests cover packed channel masks, chunk offsets, and duplex accounting.
+
 - **Zstandard workspace, small and incompressible frames:** The zero-allocation runner now decodes more one-block
   frames without entering the block stages, and reuses tables it already holds. Against the previous workspace at
   `-O2` (medians of 9 interleaved rounds, AMD EPYC 9D64, shared host):

@@ -42,21 +42,34 @@
           ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
           (t ""))))
 
-;; Compile Pure-Alien native_shim_driver.aln to a relocatable host object under --strict-types --verify-ir.
-(def- compile-driver-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+;; Compile a Pure-Alien test driver to a relocatable host object under --strict-types --verify-ir.
+(def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
       nil
-      (let* ((obj (sh/path-join tmp "native_shim_driver.o"))
+      (let* ((obj (sh/path-join tmp out))
              (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
                                    "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
                                    "--target" tgt
-                                   "--file" (sh/path-join root "tests/audio_rt/native_shim_driver.aln")
+                                   "--file" (sh/path-join root src)
                                    "--out-obj" obj)
                              "")))
         (if (fx= (at r 0) 0)
           obj
-          (progn (print-err (cat "[FAIL] compile native_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
+          (progn (print-err (cat "[FAIL] compile " src ":\n" (at r 1) (at r 2))) nil))))))
+
+;; Link the independent leaf checks to the same object the production shims use.
+(def- run-mobile-leaf-unit ((cc str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
+  (if-some (driver (compile-driver-obj root tmp "tests/audio_rt/bridges/native_mobile_leaf_driver.aln" "mobile_leaf_driver.o"))
+    (let* ((bin (sh/path-join tmp "mobile_leaf_unit"))
+           (link (sh/exec-cmd (list cc driver shim-obj "-o" bin) "")))
+      (if (not (fx= (at link 0) 0))
+        (progn (print-err (cat "[FAIL] link mobile leaf unit:\n" (at link 2))) 1)
+        (let ((r (sh/exec-cmd (list bin) "")))
+          (if (fx= (at r 0) 0)
+            (progn (print (s/trim (at r 1))) 0)
+            (progn (print-err (cat "[FAIL] run mobile leaf unit:\n" (at r 1) (at r 2))) 1)))))
+    1))
 
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
 ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
@@ -557,7 +570,7 @@
                  (progn (print "[SKIP] native_shim_test (ADSP_HAS_OBOE): OBOE_INCLUDE_DIR not set") 0))))
     (fx+ r-ndk (fx+ r-apl r-ob))))
 
-;; Expected 28 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
+;; Expected 48 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_shim_leaf_s.aln`.
 (def- shim-leaf-expected-syms () -> (list str)
   (list "adsp_s_sh_core_cfg_ok" "adsp_s_sh_duplex_cfg_ok" "adsp_s_sh_fifo_ok" "adsp_s_sh_slab_reusable"
         "adsp_s_sh_aa_validate_cb" "adsp_s_sh_aa_stream_info_ok" "adsp_s_sh_aa_stop_step" "adsp_s_sh_aa_wait_rem"
@@ -566,7 +579,13 @@
         "adsp_s_sh_aa_dup_plan" "adsp_s_sh_aa_dup_val_finish" "adsp_s_sh_fnv1a_f32"
         "adsp_s_sh_period_off" "adsp_s_sh_periodic_base_ns" "adsp_s_sh_periodic_step" "adsp_s_sh_periodic_stats"
         "adsp_s_sh_swap_slot_reusable" "adsp_s_sh_swap_abort_finish" "adsp_s_sh_swap_push_fanout"
-        "adsp_s_sh_ca_ts_step"))
+        "adsp_s_sh_ca_ts_step"
+        "adsp_s_sh_aa_ctx_init" "adsp_s_sh_ca_ctx_init" "adsp_s_sh_aa_mgr_init" "adsp_s_sh_ca_mgr_init"
+        "adsp_s_sh_aa_dup_ctx_init" "adsp_s_sh_ca_dup_ctx_init" "adsp_s_sh_aa_cb_gate" "adsp_s_sh_aa_dup_cb_gate"
+        "adsp_s_sh_ca_cb_gate" "adsp_s_sh_ca_dup_cb_gate" "adsp_s_sh_core_val_prep" "adsp_s_sh_aa_chunk_prep"
+        "adsp_s_sh_ca_chunk_ptrs" "adsp_s_sh_aa_dup_chunk_ptrs" "adsp_s_sh_ca_dup_chunk_ptrs" "adsp_s_sh_dup_far_finish"
+        "adsp_s_sh_aa_dup_cap_finish" "adsp_s_sh_aa_dup_cap_disconn" "adsp_s_sh_ca_dup_send_acct"
+        "adsp_s_sh_aa_default_info"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
@@ -615,7 +634,7 @@
      (car lines))
     (t (first-defined-dynsym (cdr lines)))))
 
-;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 28 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
+;; Audit `adsp_shim_leaf_s.o`: 0 UND, all 48 GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
 (def- audit-shim-leaf ((clang str) (tmp str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((nm (find-tool "nm"))
          (re (or (find-tool "readelf") (find-tool "llvm-readelf")))
@@ -666,7 +685,7 @@
                (if-some (n nm) (progn n (list "0 UND" "nm -D 0 defined")) nil))
              (p-re
                (if-some (r re)
-                 (progn r (list "28 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))
+                 (progn r (list "48 GLOBAL HIDDEN" "leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym"))
                  nil))
              (ran (append p-nm p-re)))
         (if (pairp ran)
@@ -676,7 +695,8 @@
       1)))
 
 ;; Regression test: CoreAudio `ci == 1, has_val == 1` (`audio_in == 0`) with `in_opt == NULL` or `buffers == NULL`
-;; must output `[0,0,0,0]` validity, call `adsp_gate_mark_gap`, and record `gap_frames_marked`.
+;; must output `[0,0,0,0]` validity and record the gap. The 32-channel case checks
+;; mask bit 31 and a high-bit sample rate under trapping UBSan.
 (def- run-ca-absent-cap-regression ((clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((src (sh/path-join tmp "ca_absent_cap_reg.c"))
          (bin (sh/path-join tmp "ca_absent_cap_reg"))
@@ -700,11 +720,35 @@
                  "  (void)s; for(uint32_t i=0;i<n;i++) out[0][i]=in[0][i]; return ADSP_OK;\n"
                  "}\n"
                  "static int32_t k_pi(void *s, const float *in, float *out, uint32_t n){(void)s;(void)in;(void)out;(void)n;return ADSP_OK;}\n"
+                 "static uint32_t k_ci32(void) { return 32u; }\n"
+                 "static uint32_t k_mf2(void) { return 2u; }\n"
+                 "static int32_t k_proc32(void *s, const float *const *in, float *const *out, uint32_t n) {\n"
+                 "  (void)s; for (uint32_t i=0; i<n; i++) out[0][i]=in[0][i]+in[31][i]; return ADSP_OK;\n"
+                 "}\n"
+                 "static int check_ca32(struct adsp_kernel_vtable vt, void *slab) {\n"
+                 "  vt.channels_in=k_ci32; vt.max_frames=k_mf2; vt.process=k_proc32;\n"
+                 "  struct adsp_ca_ctx *ctx=adsp_ca_ctx_create(&vt,slab,48000u,4u,1u,0u,NULL);\n"
+                 "  if (!ctx || ctx->input_chans!=32u || ctx->has_validity_bus!=0u) return 16;\n"
+                 "  adsp_gate_publish_ready(&ctx->gate); if (!adsp_gate_open(&ctx->gate)) return 17;\n"
+                 "  float in[32][4]={{1,2,3,4}}, out[4]={0};\n"
+                 "  for (int i=0; i<4; i++) in[31][i]=(float)(10+i);\n"
+                 "  struct adsp_ca_buffer ib[32], ob={1u,sizeof(out),out};\n"
+                 "  for (int c=0; c<32; c++) ib[c]=(struct adsp_ca_buffer){1u,sizeof(in[c]),in[c]};\n"
+                 "  ib[0].data=NULL;\n"
+                 "  struct adsp_ca_buffer_list il={32u,ib}, ol={1u,&ob};\n"
+                 "  if (adsp_ca_render_callback(ctx,NULL,NULL,4u,&il,&ol)!=ADSP_CA_OK) return 18;\n"
+                 "  for (int i=0; i<4; i++) if (out[i]!=in[31][i]) return 19;\n"
+                 "  adsp_ca_ctx_destroy(ctx);\n"
+                 "  ctx=adsp_ca_ctx_create(&vt,slab,UINT32_C(0x80000001),4u,1u,0u,NULL);\n"
+                 "  if (!ctx || ctx->sample_rate!=UINT32_C(0x80000001)) return 20;\n"
+                 "  adsp_ca_ctx_destroy(ctx); return 0;\n"
+                 "}\n"
                  "int main(void){\n"
                  "  struct adsp_kernel_vtable vt={k_abi,k_lh,k_sb,k_sa,k_mf,k_ci,k_co,k_z,k_z,k_init,k_ps,k_ts,k_bs,k_pf,k_pos,k_rp,k_proc,k_pi};\n"
                  "  _Alignas(128) uint8_t slab[128]={0}; struct adsp_shim_stats st={0};\n"
                  "  struct adsp_ca_ctx *ctx=adsp_ca_ctx_create(&vt,slab,48000u,64u,1u,1u,&st);\n"
-                 "  if(!ctx) return 2; adsp_gate_publish_ready(&ctx->gate); if(!adsp_gate_open(&ctx->gate)) return 15;\n"
+                 "  if(!ctx) return 2;\n"
+                 "  adsp_gate_publish_ready(&ctx->gate); if(!adsp_gate_open(&ctx->gate)) return 15;\n"
                  "  float out_f[4]={9.f,9.f,9.f,9.f}; uint32_t fl=0;\n"
                  "  struct adsp_ca_buffer ob={1u,sizeof(out_f),out_f}; struct adsp_ca_buffer_list ol={1u,&ob};\n"
                  "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,NULL,&ol)!=ADSP_CA_OK) return 3;\n"
@@ -721,10 +765,11 @@
                  "  if(adsp_ca_render_callback(ctx,&fl,NULL,4u,&present,&ol)!=ADSP_CA_OK) return 12;\n"
                  "  for(int i=0;i<4;i++) if(out_f[i]!=1.0f) return 13;\n"
                  "  if(st.callbacks_admitted!=4u || ctx->last_frame0_gap!=0u || st.gap_frames_marked!=3u) return 14;\n"
-                 "  adsp_ca_ctx_destroy(ctx); return 0;\n"
+                 "  adsp_ca_ctx_destroy(ctx); return check_ca32(vt,slab);\n"
                  "}\n"))
          (_ (write-file src code))
          (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
+                                "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                 src leaf-obj shim-obj
                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                 (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
@@ -733,7 +778,7 @@
       (progn (print-err (cat "[FAIL] compile ca_absent_cap_reg:\n" (at rc 2))) 1)
       (let ((rr (sh/exec-cmd (list bin) "")))
         (if (fx= (at rr 0) 0)
-          (progn (print "[OK] native_shim_test (CoreAudio absent-capture audio_in==0 regression)") 0)
+          (progn (print "[OK] native_shim_test (CoreAudio absent capture and 32-channel mask, trapping UBSan)") 0)
           (progn (print-err (cat "[FAIL] run ca_absent_cap_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1))))))
 
 ;; C11 differential harness: `adsp_s_sh_ca_ts_step` vs the pre-port CoreAudio sample-time discontinuity block over
@@ -810,7 +855,7 @@
                                               ip-obj "-ldl" "-pthread" "-o" so-path) ""))))
                (if (not (fx= (at iso 0) 0))
                  (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
-                 (let* ((drv-obj (compile-driver-obj root abs-tmp))
+                 (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/native_shim_driver.aln" "native_shim_driver.o"))
                         (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
                         (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
@@ -818,6 +863,7 @@
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
                         (r-cap (if (or (null leaf-obj) (null shim-obj)) 1 (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj)))
                         (r-fp (if (null shim-obj) 1 (run-fp-leaf-parity clang root abs-tmp shim-obj)))
+                        (r-leaves (if (null shim-obj) 1 (run-mobile-leaf-unit clang root abs-tmp shim-obj)))
                         (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "rt_interpose"
                                                      (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
@@ -841,5 +887,5 @@
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
                         (r-plt (check-swap-rack-zero-plt clang root abs-tmp)))
-                   (fx+ r-plt (fx+ r-aud (fx+ r-cap (fx+ r-fp (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))))))
+                   (fx+ r-plt (fx+ r-aud (fx+ r-cap (fx+ (fx+ r-fp r-leaves) (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))))))
       (progn (print "[SKIP] native_shim_test: clang not found") 0)))))

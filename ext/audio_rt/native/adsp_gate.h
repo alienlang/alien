@@ -105,6 +105,23 @@ struct adsp_shim_stats {
   uint32_t max_callback_frames;
 };
 
+/* Mobile Typed Alien-S leaves access these fields by byte offset. */
+#define ADSP_OFFSET(type, field, offset) (offsetof(struct adsp_##type, field) == (offset))
+#define ADSP_SHIM_LAYOUT (sizeof(struct adsp_gate) == 12 && sizeof(struct adsp_kernel_vtable) == 144 && \
+  ADSP_OFFSET(gate, word, 0) && ADSP_OFFSET(gate, ready, 4) && ADSP_OFFSET(gate, ever_opened, 8) && \
+  ADSP_GATE_C == 2u && ADSP_GATE_ADMITTED == 0 && ADSP_GATE_HELD == 1 && ADSP_GATE_CLOSED == 2 && \
+  sizeof(struct adsp_shim_stats) == 96 && ADSP_OFFSET(shim_stats, callbacks_admitted, 0) && \
+  ADSP_OFFSET(shim_stats, callbacks_rejected_closed, 16) && ADSP_OFFSET(shim_stats, callbacks_rejected_held, 24) && \
+  ADSP_OFFSET(shim_stats, callbacks_oversized, 32) && ADSP_OFFSET(shim_stats, callbacks_bad_buffers, 40) && \
+  ADSP_OFFSET(shim_stats, gap_frames_marked, 64))
+
+#ifndef __cplusplus
+/* The generated C leaf ABI takes i64, even when the high word sets bit 63. */
+static inline int64_t adsp_pack_u32(uint32_t lo, uint32_t hi) {
+  return (int64_t)((uint64_t)lo | ((uint64_t)hi << 32));
+}
+#endif
+
 /* Optional RT-interposer callback hooks for Linux/macOS/Android-emu testing. The header itself
  * is included above, outside any linkage block. */
 #ifdef ADSP_USE_RT_INTERPOSE
