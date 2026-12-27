@@ -237,6 +237,18 @@
                                         (not (jb/jsonb-has-all-keys? j1 (list "a" "nope")))))
        (check "jsonb-set-immutable" jset-ok)
        (check "jsonb-delete-key" (and (not (jb/jsonb-has-key? jdel "z")) (jb/jsonb-has-key? j1 "z")))
+       (check "jsonb-delete-path-array"
+              (and (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[1,2,3]") (list "1"))) "[1,3]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[1,2,3]") (list "-1"))) "[1,2]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "{\"a\":[1,2,3]}") (list "a" "0")))
+                          "{\"a\":[2,3]}")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[{\"a\":1,\"b\":2},3]") (list "0" "b")))
+                          "[{\"a\":1},3]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[[1,2],[3,4]]") (list "-1" "0")))
+                          "[[1,2],[4]]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[1,2,3]") (list "3"))) "[1,2,3]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[1,2,3]") (list "-4"))) "[1,2,3]")
+                   (equal (jb/jsonb-to-json (jb/jsonb-delete-path (must-jsonb "[1,2,3]") (list "x"))) "[1,2,3]")))
        (check "jsonb-parse-bad1" bad1)
        (check "jsonb-parse-bad2" bad2))))
 
