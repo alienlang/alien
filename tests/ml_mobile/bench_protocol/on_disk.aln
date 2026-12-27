@@ -1,0 +1,874 @@
+;;; On-disk bundle validation, replay and pin checks, and SVG freshness tests.
+
+(module bench_protocol.on_disk
+  (import bench_fx.mlm_bench_fx_base :as fb)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import str :as s)
+  (import bench_protocol.fixtures :as fxs)
+
+  (export check-on-disk-e2e)
+
+  ;; Sum any number of `i64` failure counts without deep `fx+` nesting.
+  (defmacro sum-i64! (&rest xs)
+    (cond
+      ((null xs) 0)
+      ((null (cdr xs)) (car xs))
+      (t `(fx+ ,(car xs) (sum-i64! ,@(cdr xs))))))
+
+  ;; Run `gen-bin --check-dir dir`.
+  (def- run-check-dir ((gen-bin str) (dir str)) -> (vec any) (!io !exec)
+    (sh/exec-cmd (list gen-bin "--check-dir" dir) ""))
+
+  ;; Stage a genuine repair-invalidated on-disk dir (bundle repaired + deleted) to verify BP-26 positive + attacks.
+  (def- stage-real-ri-dir ((gen-bin str) (ed str)) -> (map str any) (!io !fs !fs-ro !exec)
+    (fxs/with-paths! ed ((ad "archive_linux") (sd "svgs"))
+      (let* ((_ (sh/mkdir-p ad))
+             (_ (sh/mkdir-p sd))
+             (c1 (fb/mk-verified-corpus 4 4 4))
+             (m1 (fb/base-models-pins))
+             (csha (get c1 "corpus_sha256"))
+             (_ (fxs/write-json (sh/path-join ed "corpus.json") c1))
+             (_ (fxs/write-json (sh/path-join ed "models.json") m1))
+             (rows (fxs/mk-dec-rows2 "ri" "matched" 120000000 "matched_to_row_id"))
+             (bsha (fxs/write-bundle ad "bundle.json" c1 m1))
+             (rnsha (fxs/write-note ad "rn.json" "reason" "lost")))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa (fxs/mk-e2e-qarch ad "qa" "QA_RI" (at rows 0) csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC_RI" (at rows 1) csha 1.0)))
+          (let* ((cevs (fxs/stage-cohort2! ad (get e-qc "entry_sha256") "RI1" "decode" 1 1000 1000 rows
+                                       "archive_linux/bundle.json" bsha (vec "QA_RI" "QC_RI")
+                                       "s1" "s2" "n1" "n2" "t1.json" "t2.json"))
+                 (e5 (fxs/ev-repair (fxs/ev-last-sha cevs) (get (car cevs) "entry_sha256")
+                                "archive-lost" "archive_linux/rn.json" rnsha))
+                 (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join ad "bundle.json")) ""))
+                 (_ (fxs/write-json (sh/path-join ed "cohorts_linux.json")
+                                (fxs/jobj! "events" (fxs/ev-vec! e-qa e-qc (:list cevs) e5))))
+                 (rdoc (fxs/mk-rdoc (get e5 "entry_sha256") (get (at rows 0) "device") rows
+                                (vec (fxs/mk-hc "RI1" "decode" "pass" t nil nil 1 (fb/jn)))
+                                (vec (fxs/mk-e2e-nonpub-verdict "RI1" "s1" "ri_a1" "ri_c1" "repair-invalidated"))))
+                 (_ (fxs/write-json (sh/path-join ed "results_linux.json") rdoc))
+                 (_ (fxs/render-and-write-svgs gen-bin ed sd "ri_svg" rdoc)))
+            rdoc)))))
+
+  ;; Rewrite `rdoc` into canonical stale-pins projection (`active_headline=false`, nulled headline ratios,
+  ;; canonical stale-pins verdict), update `results_linux.json` + SVGs, and return the Light SVG text.
+  (def- rewrite-as-stale-pins ((gen-bin str) (ed str) (tag str) (rdoc (map str any))) -> str (!io !fs !fs-ro !exec)
+    (let* ((hc0 (fxs/jput! (at (get rdoc "headline_cohorts") 0)
+                       "stale_pins" (fb/jt) "active_headline" (fb/jf)
+                       "median_win_ratio" (fb/jn) "min_win_ratio" (fb/jn) "max_win_ratio" (fb/jn)))
+           (v0 (at (get rdoc "verdicts") 0))
+           (vsp (fxs/mk-e2e-nonpub-verdict (get v0 "headline_cohort_id") (get v0 "session_id")
+                                       (get v0 "ampk_row_id") (get v0 "comparator_row_id") "stale-pins"))
+           (rdoc2 (fxs/jput! rdoc "headline_cohorts" (vec hc0) "verdicts" (vec vsp))))
+      (fxs/write-json (sh/path-join ed "results_linux.json") rdoc2)
+      (fxs/render-and-write-svgs gen-bin ed (sh/path-join ed "svgs") tag rdoc2)))
+
+  ;; Run Round 3/4 BP-30 + BP-33 historical preservation tests: adding an unrelated model pin to live models.json
+  ;; or evolving live corpus.json keeps historical cohorts Domain 1 valid when projected as non-publishable
+  ;; "stale-pins" (excluded from SVGs, nulled headline ratios), while active_headline=true OR publishing "win" fails!
+  (def- check-bp30-historical-preservation ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((ed-m "e2e_bp30_models_evolve") (ed-c "e2e_bp30_corpus_evolve"))
+      (let* ((rdoc-m (fxs/stage-real-e2e-dir gen-bin ed-m 1.0 nil nil nil nil nil nil))
+             (_ (fxs/write-json (sh/path-join ed-m "models.json")
+                            (fxs/jput-in! (fb/base-models-pins) ("sanity_nll_caps" "unrelated_model_sha2") 4.5)))
+             ;; With active_headline=true still set, Condition 3 rejects stale headline!
+             (chk-m-stale (run-check-dir gen-bin ed-m))
+             ;; BP-33: With active_headline=false BUT still publishing "1.20x win" in verdicts[], Domain 2 MUST REJECT!
+             (hc-win-off (put (at (get rdoc-m "headline_cohorts") 0) "active_headline" (fb/jf)))
+             (_ (fxs/write-json (sh/path-join ed-m "results_linux.json") (put rdoc-m "headline_cohorts" (vec hc-win-off))))
+             (chk-m-win (run-check-dir gen-bin ed-m))
+             ;; With canonical stale-pins projection + re-rendered SVGs (excluding stale-pins!), Domain 1 & 2 PASS!
+             (m-lsvg (rewrite-as-stale-pins gen-bin ed-m "bp30_m_svg" rdoc-m))
+             (chk-m-ok (run-check-dir gen-bin ed-m))
+             ;; Evolve live corpus.json (rehashed corpus_sha256): Domain 1 & 2 PASS with canonical stale-pins projection!
+             (rdoc-c (fxs/stage-real-e2e-dir gen-bin ed-c 1.0 nil nil nil nil nil nil))
+             (_ (fxs/write-json (sh/path-join ed-c "corpus.json")
+                            (fxs/rehash-corpus (put (fb/mk-verified-corpus 4 4 4) "license" "evolved-calibrated-v2"))))
+             (c-lsvg (rewrite-as-stale-pins gen-bin ed-c "bp30_c_svg" rdoc-c))
+             (chk-c-ok (run-check-dir gen-bin ed-c)))
+        (fxs/checks!
+          (:fail "bp30-historical-models-stale-hl-reject" chk-m-stale
+                 "stale active_headline=true accepted after models.json edit!")
+          (:fail "bp33-stale-pins-win-reject" chk-m-win "stale-pins cohort still published 1.20x win!")
+          (:true "bp30-historical-models-evolve-pass"
+                 (and (fx= (at chk-m-ok 0) 0) (not (s/contains m-lsvg "1.20x")) (not (s/contains m-lsvg "stale-pins")))
+                 (cat "historical cohort broke on models.json evolution: " (at chk-m-ok 2)))
+          (:true "bp30-historical-corpus-evolve-pass"
+                 (and (fx= (at chk-c-ok 0) 0) (not (s/contains c-lsvg "1.20x")) (not (s/contains c-lsvg "stale-pins")))
+                 (cat "historical cohort broke on corpus.json evolution: " (at chk-c-ok 2)))))))
+
+  ;; Run one 3-cohort P_prev scenario: F1 (strict) fails -> P2 (p2-corpus, p2-models, s=3) passes ->
+  ;; Z3 (strict, s=2) registers; mf-mode = "" (normal), "reg-only" (Opus poc-mf-label static-key mismatch),
+  ;; or "full-vis" (consistent metric_family="vision" + kv_capacity_tokens="n/a" on decode, BP-33/36/40).
+  (def- run-pprev-case ((gen-bin str) (scratch str) (tag str) (p2-corpus (map str any)) (p2-models (map str any))
+                        (mf-mode str))
+    -> any (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch tag (pd ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha0 (get c0 "corpus_sha256"))
+             (csha2 (get p2-corpus "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (vis-full (equal mf-mode "full-vis"))
+             (vis-reg (equal mf-mode "reg-only"))
+             (a10 (fxs/mk-dec-a "p33_a1" "matched" 100000000))
+             (c10 (fxs/mk-dec-c "p33_c1" "matched" 120000000 "matched_to_row_id" "p33_a1"))
+             (a1 (if vis-full (fxs/jput! a10 "metric_family" "vision" "kv_capacity_tokens" "n/a") a10))
+             (c1 (if vis-full (fxs/jput! c10 "metric_family" "vision" "kv_capacity_tokens" "n/a") c10))
+             (a2 (fxs/jput! a1 "row_id" "p33_a2" "session_id" "s2"))
+             (c2 (fxs/jput! c1 "row_id" "p33_c2" "session_id" "s2" "matched_to_row_id" "p33_a2"))
+             (a3 (fxs/jput! a1 "row_id" "p33_a3" "session_id" "s3"))
+             (c3 (fxs/jput! c1 "row_id" "p33_c3" "session_id" "s3" "matched_to_row_id" "p33_a3"))
+             (b-strict (fxs/write-bundle ad "b_strict.json" c0 m0))
+             (b-p2 (fxs/write-bundle ad "b_p2.json" p2-corpus p2-models))
+             (wn-sha (fxs/write-note ad "wn_f1.json" "reason" "aborted"))
+             (alx (fb/with-elf-engine a1 "eng_p2_alt"))
+             (qp2 (vec "QA_P2" "QC_P2"))
+             (t1sha (fxs/write-term-ev ad "t1.json" alx c1 qp2))
+             (t2sha (fxs/write-term-ev ad "t2.json" (fb/with-elf-engine a2 "eng_p2_alt") c2 qp2))
+             (t3sha (fxs/write-term-ev ad "t3.json" (fb/with-elf-engine a3 "eng_p2_alt") c3 qp2)))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa (fxs/mk-e2e-qarch ad "qa" "QA_P" a1 csha0 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC_P" c1 csha0 1.0)))
+          (let* ((ef-r (fxs/ev-reg (get e-qc "entry_sha256") "F1" "decode" 1 (list "s1" "s2")
+                               a1 c1 "archive_linux/b_strict.json" b-strict))
+                 (ef-w (fxs/ev-withdraw (get ef-r "entry_sha256") "F1" "decode" "aborted" "archive_linux/wn_f1.json" wn-sha)))
+            (fxs/chain-let! (get ef-w "entry_sha256")
+              ((e-qalx (fxs/mk-e2e-qarch ad "qalx" "QA_P2" alx csha2 1.0))
+               (e-qclx (fxs/mk-e2e-qarch ad "qclx" "QC_P2" c1 csha2 1.0)))
+              (let* ((p2-evs (fxs/mk-pass-cohort-evs (get e-qclx "entry_sha256") "P2" "decode" 2 100 100
+                                                 (if vis-reg (put alx "metric_family" "vision") alx) c1
+                                                 "archive_linux/b_p2.json" b-p2
+                                                 (list (vec "s1" "n1" "archive_linux/t1.json" t1sha)
+                                                       (vec "s2" "n2" "archive_linux/t2.json" t2sha)
+                                                       (vec "s3" "n3" "archive_linux/t3.json" t3sha))))
+                     (az0 (fb/with-elf-engine a1 "eng_strict_z"))
+                     (ez-r (fxs/ev-reg (fxs/ev-last-sha p2-evs) "Z3" "decode" 3 (list "s1" "s2")
+                                   (if vis-reg (put az0 "metric_family" "vision") az0) c1
+                                   "archive_linux/b_strict.json" b-strict))
+                     (evs (fxs/ev-vec! e-qa e-qc ef-r ef-w e-qalx e-qclx (:list p2-evs) ez-r))
+                     (spec (fxs/mk-replay-spec pd c0 m0 evs (get ez-r "entry_sha256") (vec) (vec) (vec))))
+                (at (fb/run-eval-batch gen-bin pd tag (list spec)) 0))))))))
+
+  ;; Validate the 4 standard `P_prev` cohort assertions (`d1_ok`, P2 pass, Z3 `j_at_reg`, Z3 status).
+  (def- check-pprev-out ((out any) (n-d1 str) (n-p2 str) (n-j str) (n-st str) (want-j i64) (want-st str)) -> i64 !io
+    (let ((p2 (fxs/coh-of out "P2|decode")) (z3 (fxs/coh-of out "Z3|decode")))
+      (fxs/checks!
+        (:true n-d1 (sj/jget-bool out "d1_ok" nil) (sj/jget-str out "d1_err" "d1 fail"))
+        (:eq n-p2 (sj/jget-str p2 "status" "") "pass")
+        (:eq n-j (sj/jget-int z3 "j_at_reg" -1) want-j)
+        (:eq n-st (sj/jget-str z3 "status" "") want-st))))
+
+  ;; Test BP-33, BP-36, & BP-40 claim-scoped P_prev(Z):
+  ;; (a) unrelated model pin + unrelated modality edit PRESERVES P_prev (Z3 sees j_at_reg == 0);
+  ;; (b) same-model pin edit (sanity_nll_caps) CUTS P_prev (Z3 sees j_at_reg == 1, fails s_planned=2);
+  ;; (c) claim-modality corpus edit (LLM decode margin) CUTS P_prev (Z3 sees j_at_reg == 1, fails s_planned=2);
+  ;; (d) BP-40: reg-only metric_family="vision" spoof rejected by static-key binding, AND consistent metric_family="vision"
+  ;;     on decode STILL hashes LLM pins & cuts P_prev!
+  (def- check-bp33-pprev-exclusion ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+           (m0 (fb/base-models-pins))
+           ;; Same-model pin edit (BP-33): cuts P_prev!
+           (out-same (run-pprev-case gen-bin scratch "e2e_bp33_pprev_same" c0
+                                     (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0) ""))
+           ;; Unrelated model pin edit + unrelated Whisper modality edit (BP-36a): preserves P_prev!
+           (unrel-m (fxs/jput-in! (fxs/jput-in! (fxs/jput-in! m0 ("sanity_nll_caps" "unrelated_model_sha2") 4.5)
+                                        ("kv_capacity_pins" "unrelated_model_sha2|128") 2048)
+                              ("freshness_pins" "unrelated_model_sha2") (fxs/jobj! "comparator_artifact_sha256" "other_art")))
+           (c-unrel (fxs/rehash-corpus (fxs/jput-in! c0 ("whisper" "whisper_ref_max_edits") 40)))
+           (out-unrel (run-pprev-case gen-bin scratch "e2e_bp36_pprev_unrel" c-unrel unrel-m ""))
+           ;; Claim-modality corpus edit (BP-36b: LLM decode delta_nll_max_ratio 1.01 -> 1.005): cuts P_prev!
+           (c-mod (fxs/rehash-corpus (fxs/jput-in! c0 ("llm_margins" "format_matched" "decode" "delta_nll_max_ratio") 1.005)))
+           (out-corp (run-pprev-case gen-bin scratch "e2e_bp36_pprev_corp" c-mod m0 ""))
+           ;; BP-40(a) Opus poc-mf-label (reg-only metric_family="vision" vs decode archived rows): caught by required-static-keys!
+           (out-mf-reg (run-pprev-case gen-bin scratch "e2e_bp40_pprev_mf_reg" c-mod m0 "reg-only"))
+           ;; BP-40(b) consistent metric_family="vision" on decode: claim-scoped-pins-jcs-sha STILL hashes LLM slice & cuts P_prev!
+           (out-mf (run-pprev-case gen-bin scratch "e2e_bp40_pprev_mf" c-mod m0 "full-vis")))
+      (fxs/checks!
+        (:expr (check-pprev-out out-same "bp33-pprev-d1-ok" "bp33-pprev-plax-pass"
+                                "bp33-pprev-z3-j-not-reset" "bp33-pprev-z3-fails-s2" 1 "fail"))
+        (:expr (check-pprev-out out-unrel "bp36-pprev-unrel-d1-ok" "bp36-pprev-unrel-p2-pass"
+                                "bp36-pprev-unrel-preserves-j0" "bp36-pprev-unrel-z3-open" 0 "incomplete"))
+        (:expr (check-pprev-out out-corp "bp36-pprev-corp-d1-ok" "bp36-pprev-corp-p2-pass"
+                                "bp36-pprev-corp-cuts-j1" "bp36-pprev-corp-z3-fails" 1 "fail"))
+        (:true "bp40-mf-reg-mismatch-rej" (not (sj/jget-bool out-mf-reg "d1_ok" t))
+               "BP-40 reg-only metric_family mismatch passed static check!")
+        (:expr (check-pprev-out out-mf "bp40-mf-spoof-d1-ok" "bp40-mf-spoof-p2-pass"
+                                "bp40-mf-spoof-cuts-j1" "bp40-mf-spoof-z3-fails" 1 "fail")))))
+
+  ;; Test BP-37: a newer stale-pins cohort on K MUST NOT displace an older fresh headline C1 on K (and MUST project
+  ;; stale_pins=true), while a newer repair_invalidated cohort (even with deleted bundle) STILL displaces C1!
+  (def- check-bp37-stale-pins-no-displace ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp37_stale" (ed ad sd)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha (get c0 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (m-stale (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0))
+             (_ (fxs/write-json (sh/path-join ed "corpus.json") c0))
+             (_ (fxs/write-json (sh/path-join ed "models.json") m0))
+             (r1 (fxs/mk-dec-rows2 "b37" "matched" 120000000 "matched_to_row_id"))
+             (r2 (fxs/mk-dec-alt2 (at r1 0) "b37" "matched" 120000000 "matched_to_row_id" "a1" "a2" "eng_b37_stale"))
+             (b-fresh (fxs/write-bundle ad "b_fresh.json" c0 m0))
+             (b-stale (fxs/write-bundle ad "b_stale.json" c0 m-stale)))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa1 (fxs/mk-e2e-qarch ad "qa1" "QA1" (at r1 0) csha 1.0))
+           (e-qa2 (fxs/mk-e2e-qarch ad "qa2" "QA2" (at r2 0) csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC" (at r1 1) csha 1.0)))
+          (let* ((ec1 (fxs/stage-cohort2! ad (get e-qc "entry_sha256") "C1" "decode" 1 100 100 r1
+                                      "archive_linux/b_fresh.json" b-fresh (vec "QA1" "QC")
+                                      "s1" "s2" "n1" "n2" "t1.json" "t2.json"))
+                 (ec2 (fxs/stage-cohort2! ad (fxs/ev-last-sha ec1) "C2" "decode" 2 500 100 r2
+                                      "archive_linux/b_stale.json" b-stale (vec "QA2" "QC")
+                                      "a1" "a2" "m1" "m2" "tb1.json" "tb2.json"))
+                 (_ (fxs/write-json (sh/path-join ed "cohorts_linux.json")
+                                (fxs/jobj! "events" (fxs/ev-vec! e-qa1 e-qa2 e-qc (:list ec1) (:list ec2)))))
+                 (hc1 (fxs/mk-hc "C1" "decode" "pass" nil nil t 1 1.2))
+                 (hc2 (fxs/mk-hc "C2" "decode" "pass" nil t nil 2 (fb/jn)))
+                 (rdoc (fxs/mk-rdoc (fxs/ev-last-sha ec2) (get (at r1 0) "device") r1 (vec hc1 hc2)
+                                (vec (fxs/mk-e2e-verdict "C1" "s1" "b37_a1" "b37_c1")
+                                     (fxs/mk-e2e-nonpub-verdict "C2" "a1" "b37_b1" "b37_bc1" "stale-pins"))))
+                 (_ (fxs/write-json (sh/path-join ed "results_linux.json") rdoc))
+                 (lsvg (fxs/render-and-write-svgs gen-bin ed sd "bp37_svg" rdoc))
+                 (chk-ok (run-check-dir gen-bin ed))
+                 ;; Negative: claiming stale_pins=false on C2 MUST fail Domain 2!
+                 (_ (fxs/write-json (sh/path-join ed "results_linux.json")
+                                (put rdoc "headline_cohorts" (vec hc1 (put hc2 "stale_pins" (fb/jf))))))
+                 (chk-bad (run-check-dir gen-bin ed))
+                 ;; Safety check: a newer repair_invalidated cohort (even with deleted bundle) STILL displaces C1!
+                 (rn-sha (fxs/write-note ad "rn37.json" "r" "lost"))
+                 (e-rep (fxs/ev-repair (fxs/ev-last-sha ec2) (get (car ec2) "entry_sha256")
+                                   "archive-lost" "archive_linux/rn37.json" rn-sha))
+                 (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join ad "b_stale.json")) ""))
+                 (ri-spec (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-qa1 e-qa2 e-qc (:list ec1) (:list ec2) e-rep)
+                                          (get e-rep "entry_sha256") r1
+                                          (vec (put hc1 "active_headline" (fb/jf))
+                                               (fxs/jput! hc2 "repair_invalidated" (fb/jt) "stale_pins" (fb/jf)))
+                                          (vec)))
+                 (ri-out (at (fb/run-eval-batch gen-bin ed "bp37_ri" (list ri-spec)) 0))
+                 (ri-c1 (fxs/coh-of ri-out "C1|decode")) (ri-c2 (fxs/coh-of ri-out "C2|decode")))
+            (fxs/checks!
+              (:true "bp37-stale-pins-preserves-fresh-hl"
+                     (and (fx= (at chk-ok 0) 0) (s/contains lsvg "1.20x win") (not (s/contains lsvg "stale-pins")))
+                     (cat "BP-37 fresh headline displaced or check failed: " (at chk-ok 2)))
+              (:fail "bp37-false-stale-pins-reject" chk-bad "BP-37 stale_pins=false accepted on stale cohort!")
+              (:true "bp37-repair-inv-still-displaces-c1"
+                     (and (sj/jget-bool ri-out "d2_ok" nil) (not (sj/jget-bool ri-c1 "active_headline" t))
+                          (sj/jget-bool ri-c2 "repair_invalidated" nil) (not (sj/jget-bool ri-c2 "stale_pins" t)))
+                     (cat "BP-37 repair_invalidated resurrected C1 or wrong stale_pins: "
+                          (sj/jget-str ri-out "d2_err" "")))))))))
+
+  ;; Test BP-39 (anti fail-hiding): C1 passes under B0 -> C2 registers under B1 (unrelated model pin) & withdraws (FAIL)
+  ;; -> live pins revert to B0 -> C2 (stale-pins FAIL) MUST STILL dominate as X_latest and withdraw C1!
+  (def- check-bp39-stale-fail-withdraws-c1 ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp39_failhide" (ed ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha (get c0 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (m1 (fxs/jput-in! m0 ("sanity_nll_caps" "other_model_bp39") 4.5))
+             (rows (fxs/mk-dec-rows2 "b39" "matched" 120000000 "matched_to_row_id"))
+             (b0 (fxs/write-bundle ad "b0.json" c0 m0))
+             (b1 (fxs/write-bundle ad "b1.json" c0 m1))
+             (wn-sha (fxs/write-note ad "wn39.json" "reason" "regressed")))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa (fxs/mk-e2e-qarch ad "qa" "QA39" (at rows 0) csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC39" (at rows 1) csha 1.0)))
+          (let* ((ec1 (fxs/stage-cohort2! ad (get e-qc "entry_sha256") "C1" "decode" 1 100 100 rows
+                                      "archive_linux/b0.json" b0 (vec "QA39" "QC39")
+                                      "s1" "s2" "n1" "n2" "t1.json" "t2.json"))
+                 (ec2-r (fxs/ev-reg (fxs/ev-last-sha ec1) "C2" "decode" 2 (list "s1" "s2")
+                                (fb/with-elf-engine (at rows 0) "eng_b39_new") (at rows 1) "archive_linux/b1.json" b1))
+                 (ec2-w (fxs/ev-withdraw (get ec2-r "entry_sha256") "C2" "decode" "regressed"
+                                     "archive_linux/wn39.json" wn-sha))
+                 (hc1-off (fxs/mk-hc "C1" "decode" "pass" nil nil nil 1 1.2))
+                 (hc2-fail (fxs/mk-hc "C2" "decode" "fail" nil t nil 2 (fb/jn)))
+                 (s-ok (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-qa e-qc (:list ec1) ec2-r ec2-w)
+                                       (get ec2-w "entry_sha256") rows (vec hc1-off hc2-fail) (vec)))
+                 (s-bad (fxs/jput-in! s-ok ("results" "headline_cohorts")
+                                  (vec (put hc1-off "active_headline" (fb/jt)) hc2-fail)))
+                 (outs (fb/run-eval-batch gen-bin ed "bp39_batch" (list s-ok s-bad)))
+                 (o-ok (at outs 0)) (c1-ok (fxs/coh-of o-ok "C1|decode")) (c2-ok (fxs/coh-of o-ok "C2|decode")))
+            (fxs/checks!
+              (:true "bp39-stale-fail-withdraws-c1"
+                     (and (sj/jget-bool o-ok "d2_ok" nil) (not (sj/jget-bool c1-ok "active_headline" t))
+                          (equal (sj/jget-str c2-ok "status" "") "fail") (sj/jget-bool c2-ok "stale_pins" nil))
+                     (cat "BP-39 stale FAIL failed to withdraw C1: " (sj/jget-str o-ok "d2_err" "")))
+              (:true "bp39-forged-c1-active-reject" (not (sj/jget-bool (at outs 1) "d2_ok" t))
+                     "BP-39 forged C1 active_headline=true accepted despite newer stale FAIL!")))))))
+
+  ;; Test BP-41 + BP-43 (K \ {schedule} decode join): (1) a claim-relevant stale-pins pipelined PASS on K_base
+  ;; is excluded so fresh NL1 stays active; (2) an unrelated-pin stale-pins pipelined PASS STILL anchors K_base
+  ;; and withdraws NL1; (3) a stale-pins pipelined FAIL STILL withdraws NL1!
+  (def- check-bp41-stale-pipe-pass-no-withdraw ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp41_pipejoin" (ed ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha (get c0 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (rows (fxs/mk-dec-rows2 "b41" "matched" 120000000 "matched_to_row_id"))
+             (a1 (at rows 0)) (c1 (at rows 1))
+             (pa1 (fxs/jput! a1 "row_id" "b41_pa1" "session_id" "p1" "schedule" "pipelined"))
+             (pc1 (fxs/jput! c1 "row_id" "b41_pc1" "session_id" "p1" "schedule" "pipelined" "matched_to_row_id" "b41_pa1"))
+             (pa2 (fxs/jput! a1 "row_id" "b41_pa2" "session_id" "p2" "schedule" "pipelined"))
+             (pc2 (fxs/jput! c1 "row_id" "b41_pc2" "session_id" "p2" "schedule" "pipelined" "matched_to_row_id" "b41_pa2"))
+             (b0 (fxs/write-bundle ad "b0.json" c0 m0))
+             (bs (fxs/write-bundle ad "bs.json" c0 (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0)))
+             (bu (fxs/write-bundle ad "bu.json" c0 (fxs/jput-in! m0 ("sanity_nll_caps" "other_model_bp41") 4.5)))
+             (tp1s (fxs/write-term-ev ad "tp1.json" pa1 pc1 (vec "QPA41" "QPC41")))
+             (tp2s (fxs/write-term-ev ad "tp2.json" pa2 pc2 (vec "QPA41" "QPC41")))
+             (wn-sha (fxs/write-note ad "wn41.json" "reason" "pipe-regressed")))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa (fxs/mk-e2e-qarch ad "qa" "QA41" a1 csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC41" c1 csha 1.0))
+           (e-qpa (fxs/mk-e2e-qarch ad "qpa" "QPA41" pa1 csha 1.0))
+           (e-qpc (fxs/mk-e2e-qarch ad "qpc" "QPC41" pc1 csha 1.0)))
+          (let* ((nl-evs (fxs/stage-cohort2! ad (get e-qpc "entry_sha256") "NL1" "decode" 1 100 100 rows
+                                         "archive_linux/b0.json" b0 (vec "QA41" "QC41")
+                                         "s1" "s2" "n1" "n2" "t1.json" "t2.json"))
+                 (p-sess (list (vec "p1" "m1" "archive_linux/tp1.json" tp1s)
+                               (vec "p2" "m2" "archive_linux/tp2.json" tp2s)))
+                 (pl-evs (fxs/mk-pass-cohort-evs (fxs/ev-last-sha nl-evs) "PL1" "decode" 1 500 100
+                                             pa1 pc1 "archive_linux/bs.json" bs p-sess))
+                 (pu-evs (fxs/mk-pass-cohort-evs (fxs/ev-last-sha nl-evs) "PL1" "decode" 1 500 100
+                                             pa1 pc1 "archive_linux/bu.json" bu p-sess))
+                 (ep2-r (fxs/ev-reg (fxs/ev-last-sha pl-evs) "PL2" "decode" 2 (list "p1" "p2")
+                                (fb/with-elf-engine pa1 "eng_b41_p2") pc1 "archive_linux/bs.json" bs))
+                 (ep2-w (fxs/ev-withdraw (get ep2-r "entry_sha256") "PL2" "decode" "pipe-regressed"
+                                     "archive_linux/wn41.json" wn-sha))
+                 (hc-nl (fxs/mk-hc "NL1" "decode" "pass" nil nil t 1 1.2))
+                 (hc-pl1 (fxs/mk-hc "PL1" "decode" "pass" nil t nil 1 (fb/jn)))
+                 (hc-pl2 (fxs/mk-hc "PL2" "decode" "fail" nil t nil 2 (fb/jn)))
+                 (s-pass (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-qa e-qc e-qpa e-qpc (:list nl-evs) (:list pl-evs))
+                                         (fxs/ev-last-sha pl-evs) rows (vec hc-nl hc-pl1) (vec)))
+                 (s-unrel (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-qa e-qc e-qpa e-qpc (:list nl-evs) (:list pu-evs))
+                                          (fxs/ev-last-sha pu-evs) rows (vec (put hc-nl "active_headline" (fb/jf)) hc-pl1) (vec)))
+                 (s-fail (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-qa e-qc e-qpa e-qpc (:list nl-evs) (:list pl-evs) ep2-r ep2-w)
+                                         (get ep2-w "entry_sha256") rows
+                                         (vec (put hc-nl "active_headline" (fb/jf)) hc-pl1 hc-pl2) (vec)))
+                 (outs (fb/run-eval-batch gen-bin ed "bp41_batch" (list s-pass s-unrel s-fail)))
+                 (o-p (at outs 0)) (o-u (at outs 1)) (o-f (at outs 2)))
+            (fxs/checks!
+              (:true "bp41-claim-stale-pipe-pass-keeps-nl-active"
+                     (and (sj/jget-bool o-p "d2_ok" nil)
+                          (sj/jget-bool (fxs/coh-of o-p "NL1|decode") "active_headline" nil)
+                          (sj/jget-bool (fxs/coh-of o-p "PL1|decode") "stale_pins" nil))
+                     (cat "BP-41 claim-stale pipelined PASS withdrew fresh NL1: " (sj/jget-str o-p "d2_err" "")))
+              (:true "bp41-unrel-stale-pipe-pass-withdraws-nl"
+                     (and (sj/jget-bool o-u "d2_ok" nil)
+                          (not (sj/jget-bool (fxs/coh-of o-u "NL1|decode") "active_headline" t))
+                          (sj/jget-bool (fxs/coh-of o-u "PL1|decode") "stale_pins" nil))
+                     (cat "BP-41 unrelated-pin stale pipelined PASS failed to withdraw NL1: " (sj/jget-str o-u "d2_err" "")))
+              (:true "bp41-stale-pipe-fail-withdraws-nl"
+                     (and (sj/jget-bool o-f "d2_ok" nil)
+                          (not (sj/jget-bool (fxs/coh-of o-f "NL1|decode") "active_headline" t)))
+                     (cat "BP-41 stale pipelined FAIL failed to withdraw NL1: " (sj/jget-str o-f "d2_err" "")))))))))
+
+  ;; Build one BP-43 decode replay spec pair `(s-expected . s-flipped)` from shared fixture context `ctx`.
+  ;; When `expect-c1-on` is false, C2 MUST anchor X_latest (rejecting resurrected C1 1.50x); when true, C2 is excluded.
+  (def- mk-bp43-decode-spec ((ctx (map str any)) (tag str) (m1 (map str any)) (expect-c1-on bool))
+    -> (pair (map str any) (map str any)) !fs
+    (let* ((bf (cat "archive_linux/b_" tag ".json"))
+           (b1s (fxs/write-bundle (get ctx "ad") (cat "b_" tag ".json") (get ctx "c0") m1))
+           (evs1 (get ctx "evs1"))
+           (evs2 (fxs/mk-pass-cohort-evs (fxs/ev-last-sha evs1) "C2" "decode" 2 500 100
+                                     (get ctx "b1") (get ctx "bc1") bf b1s
+                                     (list (vec "r1" "m1" "archive_linux/tb1.json" (get ctx "tb1s"))
+                                           (vec "r2" "m2" "archive_linux/tb2.json" (get ctx "tb2s")))))
+           (evs (fxs/ev-vec! (:list (get ctx "qevs")) (:list evs1) (:list evs2)))
+           (hc1 (fxs/mk-hc "C1" "decode" "pass" nil nil expect-c1-on 1 1.5))
+           (hc2 (fxs/mk-hc "C2" "decode" "pass" nil t nil 2 (fb/jn)))
+           (s-ok (fxs/mk-replay-spec (get ctx "ed") (get ctx "c0") (get ctx "m0") evs
+                                 (fxs/ev-last-sha evs2) (get ctx "rows") (vec hc1 hc2) (vec)))
+           (s-alt (fxs/jput-in! s-ok ("results" "headline_cohorts")
+                            (vec (put hc1 "active_headline" (if expect-c1-on (fb/jf) (fb/jt))) hc2))))
+      (cons s-ok s-alt)))
+
+  ;; Check one BP-43 batch result pair `(o-ok, o-alt)` for `tag` and expected C1 active flag.
+  (def- check-bp43-pair ((tag str) (o-ok (map str any)) (o-alt (map str any)) (expect-c1-on bool)) -> i64 !io
+    (let* ((c1 (fxs/coh-of o-ok "C1|decode"))
+           (c2 (fxs/coh-of o-ok "C2|decode"))
+           (c1-act (sj/jget-bool c1 "active_headline" (not expect-c1-on))))
+      (fxs/checks!
+        (:true (cat "bp43-" tag "-ok")
+               (and (sj/jget-bool o-ok "d2_ok" nil) (equal c1-act expect-c1-on)
+                    (equal (sj/jget-str c2 "status" "") "pass") (sj/jget-bool c2 "stale_pins" nil)
+                    (not (sj/jget-bool c2 "active_headline" t)))
+               (cat "BP-43 " tag " unexpected verdict: " (sj/jget-str o-ok "d2_err" "")))
+        (:true (cat "bp43-" tag "-flip-reject") (not (sj/jget-bool o-alt "d2_ok" t))
+               (cat "BP-43 " tag " accepted inverted active_headline!")))))
+
+  ;; Build flattened `(s-ok, s-alt)` batch specs for a BP-43 decode mutation table `(vec tag m-mut expect-c1-on label)`.
+  (def- build-bp43-decode-specs ((ctx (map str any)) (cases (list (vec any)))) -> (list (map str any)) !fs
+    (if (null cases)
+      nil
+      (let* ((row (car cases))
+             (pr (mk-bp43-decode-spec ctx (at row 0) (at row 1) (at row 2))))
+        (cons (car pr) (cons (cdr pr) (build-bp43-decode-specs ctx (cdr cases)))))))
+
+  ;; Validate paired batch outputs against a BP-43 decode mutation table.
+  (def- check-bp43-decode-outs ((outs (vec any)) (idx i64) (cases (list (vec any)))) -> i64 !io
+    (if (null cases)
+      0
+      (let ((row (car cases)))
+        (fx+ (check-bp43-pair (at row 3) (at outs idx) (at outs (fx+ idx 1)) (at row 2))
+             (check-bp43-decode-outs outs (fx+ idx 2) (cdr cases))))))
+
+  ;; Test BP-43 (anti magnitude cherry-pick): C1 passes under B0 at 1.50x -> C2 passes on same K at 1.05x under
+  ;; 7 unrelated/same-model-unused pin mutations (a..g) -> live models reverts to B0 -> ALL 7 MUST keep C2 dominant
+  ;; (rejecting C1 1.50x resurrection); plus positive control (h) where a real K-read pin changes (C2 excluded)
+  ;; and empty-digest fail-closed repair check (i) where repaired C2 with empty pins_sha STILL anchors X_latest!
+  (def- check-bp43-unrelated-pin-no-cherrypick ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp43_cherrypick" (ed ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha (get c0 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (r1 (fxs/mk-dec-rows2 "b43" "matched" 150000000 "matched_to_row_id"))
+             (r2 (fxs/mk-dec-alt2 (at r1 0) "b43" "matched" 105000000 "matched_to_row_id" "r1" "r2" "eng_b43_c2"))
+             (b0 (fxs/write-bundle ad "b0.json" c0 m0))
+             (tb1s (fxs/write-term-ev ad "tb1.json" (at r2 0) (at r2 1) (vec "QA43_2" "QC43")))
+             (tb2s (fxs/write-term-ev ad "tb2.json" (at r2 2) (at r2 3) (vec "QA43_2" "QC43"))))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa1 (fxs/mk-e2e-qarch ad "qa1" "QA43_1" (at r1 0) csha 1.0))
+           (e-qa2 (fxs/mk-e2e-qarch ad "qa2" "QA43_2" (at r2 0) csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "qc" "QC43" (at r1 1) csha 1.0)))
+          (let* ((evs1 (fxs/stage-cohort2! ad (get e-qc "entry_sha256") "C1" "decode" 1 100 100 r1
+                                       "archive_linux/b0.json" b0 (vec "QA43_1" "QC43")
+                                       "s1" "s2" "n1" "n2" "t1.json" "t2.json"))
+                 (ctx (fxs/jobj! "ed" ed "ad" ad "c0" c0 "m0" m0 "qevs" (list e-qa1 e-qa2 e-qc)
+                             "evs1" evs1 "rows" r1 "b1" (at r2 0) "bc1" (at r2 1) "tb1s" tb1s "tb2s" tb2s))
+                 ;; (a) other model, (b) same-model prefill ref, (c) unused prompt workload, (d) unused kv cap,
+                 ;; (e) vision workload, (f) inert freshness field x_nonce, (g) other arm params, (h) real K-read sanity cap!
+                 (cases (list
+                   (vec "a" (fxs/jput-in! m0 ("sanity_nll_caps" "other_model_bp43") 4.5) nil "a-other-model")
+                   (vec "b" (fxs/jput-in! m0 ("fp32_ref_pins" "model_src_sha1|128|prefill") "ref_pre_h2") nil "b-same-prefill-ref")
+                   (vec "c" (fxs/jput-in! m0 ("workload_pins" "model_src_sha1|999|free") (fb/base-wl "free")) nil "c-unused-wl")
+                   (vec "d" (fxs/jput-in! m0 ("kv_capacity_pins" "model_src_sha1|999") 4096) nil "d-unused-kv")
+                   (vec "e" (fxs/jput-in! m0 ("workload_pins" "model_src_sha1|128|n/a") (fb/base-wl "free")) nil "e-vision-wl")
+                   (vec "f" (fxs/jput-in! m0 ("freshness_pins" "model_src_sha1")
+                                      (fxs/jobj! "comparator_artifact_sha256" "art_sha1" "x_nonce" 1)) nil "f-inert-fresh")
+                   (vec "g" (fxs/jput-in! m0 ("comparator_runtime_params" "mlx-lm")
+                                      (fxs/jobj! "canonical" (fxs/jobj! "seed" 7) "best_allowlist" (vec "ubatch"))) nil "g-other-arm")
+                   (vec "h" (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0) t "h-real-k-pin-excl")))
+                 (outs (fb/run-eval-batch gen-bin ed "bp43_batch" (build-bp43-decode-specs ctx cases))))
+            (sum-i64! (check-bp43-decode-outs outs 0 cases)
+                      (check-bp43-modalities-and-empty gen-bin scratch)
+                      (check-bp43-r2-subobjects gen-bin scratch)
+                      (check-bp43-r2-pins-unit gen-bin scratch)
+                      (check-bp43-r3-mem-and-xnn gen-bin scratch)))))))
+
+  ;; Test BP-43 across Vision modality and fail-closed empty-digest anchoring (T4-08): unrelated LLM pin on
+  ;; Vision MUST anchor C2 (blocking C1 resurrection), claim-relevant Vision quant pin excludes C2, and
+  ;; repaired empty-digest bundle STILL anchors X_latest!
+  (def- check-bp43-modalities-and-empty ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp43_mods" (ed ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (cvis (get c0 "vision"))
+             (vref (get cvis "fp32_vision_ref_sha256"))
+             (sc100 (fxs/mk-vis-scores-100 0 (vec-make 100 (fb/jn))))
+             (va1 (fb/base-vision-row "bv_a1" "ampk-cpu" "F16" vref sc100 0.99995 0.99995 0 10 10.25))
+             (vc1 (put (fb/base-vision-row "bv_c1" "onnxruntime" "F16" vref sc100 0.99995 0.99995 0 10 15.375)
+                       "paired_ampk_row_id" "bv_a1"))
+             (va2 (fxs/jput! va1 "row_id" "bv_a2" "session_id" "s2"))
+             (vc2 (fxs/jput! vc1 "row_id" "bv_c2" "session_id" "s2" "paired_ampk_row_id" "bv_a2"))
+             (vb1 (fb/with-elf-engine (fxs/jput! va1 "row_id" "bv_b1" "session_id" "r1") "eng_bv_c2"))
+             (vbc1 (fxs/jput! (fb/base-vision-row "bv_bc1" "onnxruntime" "F16" vref sc100 0.99995 0.99995 0 10 10.75)
+                          "paired_ampk_row_id" "bv_b1" "session_id" "r1"))
+             (vb2 (fb/with-elf-engine (fxs/jput! va1 "row_id" "bv_b2" "session_id" "r2") "eng_bv_c2"))
+             (vbc2 (fxs/jput! vbc1 "row_id" "bv_bc2" "session_id" "r2" "paired_ampk_row_id" "bv_b2"))
+             (vsrc (get (get va1 "model") "source_sha256"))
+             (m0 (fxs/jput! (fxs/jput-in! (fxs/jput-in! (fxs/jput-in! (fb/base-models-pins)
+                                                      ("workload_pins" (cat vsrc "|128|n/a")) (get va1 "workload"))
+                                            ("comparator_runtime_params" "onnxruntime")
+                                            (fxs/jobj! "canonical" (get vc1 "runtime_params") "best_allowlist" (vec)))
+                                  ("freshness_pins" vsrc)
+                                  (fxs/jobj! "comparator_artifact_sha256" (get vc1 "artifact_sha256")))
+                        "exec_artifact_quant_pins"
+                        (fxs/jobj! (get va1 "exec_artifact_sha256") "F16" (get vb1 "exec_artifact_sha256") "F16")))
+             (vq (fxs/jobj! "quality_schedule" "vision" "prompt_length" (fb/jn) "gen_tokens" (fb/jn)
+                        "corpus_sha256" (fb/jn) "reference_sha256" vref))
+             (b0 (fxs/write-bundle ad "vb0.json" c0 m0))
+             (bu (fxs/write-bundle ad "vbu.json" c0 (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0)))
+             (br (fxs/write-bundle ad "vbr.json" (fxs/rehash-corpus (fxs/jput-in! c0 ("vision" "f16_min_min") 0.9995)) m0))
+             (tb1s (fxs/write-term-ev ad "vtb1.json" vb1 vbc1 (vec "QVA2" "QVC1")))
+             (tb2s (fxs/write-term-ev ad "vtb2.json" vb2 vbc2 (vec "QVA2" "QVC1")))
+             (rn-sha (fxs/write-note ad "vrn.json" "reason" "lost-bundle"))
+             (rows (vec va1 vc1 va2 vc2)))
+        (fxs/chain-let! (fb/jn)
+          ((e-vqa1 (fxs/mk-mod-qarch ad "vqa1" "QVA1" (put va1 "quality" vq) (fxs/mk-vis-qkf va1 cvis)))
+           (e-vqa2 (fxs/mk-mod-qarch ad "vqa2" "QVA2" (put vb1 "quality" vq) (fxs/mk-vis-qkf vb1 cvis)))
+           (e-vqc (fxs/mk-mod-qarch ad "vqc" "QVC1" (put vc1 "quality" vq) (fxs/mk-vis-qkf vc1 cvis))))
+          (let* ((ev1 (fxs/stage-cohort2! ad (get e-vqc "entry_sha256") "VC1" "vision_embed" 1 100 100 rows
+                                      "archive_linux/vb0.json" b0 (vec "QVA1" "QVC1")
+                                      "s1" "s2" "n1" "n2" "vt1.json" "vt2.json"))
+                 (v2-sess (list (vec "r1" "m1" "archive_linux/vtb1.json" tb1s)
+                                (vec "r2" "m2" "archive_linux/vtb2.json" tb2s)))
+                 (ev2-u (fxs/mk-pass-cohort-evs (fxs/ev-last-sha ev1) "VC2" "vision_embed" 2 500 100
+                                            vb1 vbc1 "archive_linux/vbu.json" bu v2-sess))
+                 (ev2-r (fxs/mk-pass-cohort-evs (fxs/ev-last-sha ev1) "VC2" "vision_embed" 2 500 100
+                                            vb1 vbc1 "archive_linux/vbr.json" br v2-sess))
+                 (e-rep (fxs/ev-repair (fxs/ev-last-sha ev2-r) (get (car ev2-r) "entry_sha256")
+                                   "archive-missing" "archive_linux/vrn.json" rn-sha))
+                 (vhc1-off (fxs/mk-hc "VC1" "vision_embed" "pass" nil nil nil 1 1.5))
+                 (vhc2-st (fxs/mk-hc "VC2" "vision_embed" "pass" nil t nil 2 (fb/jn)))
+                 (vhc2-rep (fxs/jput! vhc2-st "repair_invalidated" (fb/jt) "stale_pins" (fb/jf)))
+                 (s-vu (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-vqa1 e-vqa2 e-vqc (:list ev1) (:list ev2-u))
+                                       (fxs/ev-last-sha ev2-u) rows (vec vhc1-off vhc2-st) (vec)))
+                 (s-vr (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-vqa1 e-vqa2 e-vqc (:list ev1) (:list ev2-r))
+                                       (fxs/ev-last-sha ev2-r) rows (vec (put vhc1-off "active_headline" (fb/jt)) vhc2-st) (vec)))
+                 (s-vrep (fxs/mk-replay-spec ed c0 m0 (fxs/ev-vec! e-vqa1 e-vqa2 e-vqc (:list ev1) (:list ev2-r) e-rep)
+                                         (get e-rep "entry_sha256") rows (vec vhc1-off vhc2-rep) (vec)))
+                 (outs (fb/run-eval-batch gen-bin ed "bp43_vis_batch" (list s-vu s-vr s-vrep)))
+                 (ou (at outs 0)) (or1 (at outs 1)) (orep (at outs 2)))
+            (fxs/checks!
+              (:true "bp43-vision-unrel-llm-pin-anchors"
+                     (and (sj/jget-bool ou "d2_ok" nil) (not (sj/jget-bool (fxs/coh-of ou "VC1|vision_embed") "active_headline" t)))
+                     (cat "BP-43 vision unrelated LLM pin failed to anchor VC2: " (sj/jget-str ou "d2_err" "")))
+              (:true "bp43-vision-quant-pin-excludes"
+                     (and (sj/jget-bool or1 "d2_ok" nil) (sj/jget-bool (fxs/coh-of or1 "VC1|vision_embed") "active_headline" nil))
+                     (cat "BP-43 vision real quant pin failed to exclude VC2: " (sj/jget-str or1 "d2_err" "")))
+              (:true "bp43-repaired-pass-anchors"
+                     (and (sj/jget-bool orep "d2_ok" nil) (not (sj/jget-bool (fxs/coh-of orep "VC1|vision_embed") "active_headline" t)))
+                     (cat "BP-43 repaired VC2 failed to anchor X_latest: " (sj/jget-str orep "d2_err" "")))))))))
+
+  ;; Build one corpus-side BP-43 decode replay pair (C2 under re-hashed corpus `cx`, live = `c0`) for R2-01 cases (i)/(j).
+  (def- mk-bp43-corpus-pair ((ctx (map str any)) (tag str) (cx (map str any)))
+    -> (pair (map str any) (map str any)) !fs
+    (let* ((ad (get ctx "ad"))
+           (r1 (get ctx "r1"))
+           (r2 (get ctx "r2"))
+           (cxsha (get cx "corpus_sha256"))
+           (qids (vec (cat "QA2X_" tag) (cat "QCX_" tag)))
+           (b1s (fxs/write-bundle ad (cat "cb_" tag ".json") cx (get ctx "m0"))))
+      (fxs/chain-let! (get (get ctx "e-qc") "entry_sha256")
+        ((e-qa2x (fxs/mk-e2e-qarch ad (cat "qa2x_" tag) (cat "QA2X_" tag) (at r2 0) cxsha 1.0))
+         (e-qcx (fxs/mk-e2e-qarch ad (cat "qcx_" tag) (cat "QCX_" tag) (at r2 1) cxsha 1.0)))
+        (let* ((ev1 (fxs/mk-pass-cohort-evs (get e-qcx "entry_sha256") "C1" "decode" 1 100 100
+                                        (at r1 0) (at r1 1) "archive_linux/cb0.json" (get ctx "b0")
+                                        (list (vec "s1" "n1" "archive_linux/ct1.json" (get ctx "t1s"))
+                                              (vec "s2" "n2" "archive_linux/ct2.json" (get ctx "t2s")))))
+               (ev2 (fxs/stage-cohort2! ad (fxs/ev-last-sha ev1) "C2" "decode" 2 500 100 r2
+                                    (cat "archive_linux/cb_" tag ".json") b1s qids
+                                    "r1" "r2" "m1" "m2" (cat "ctb1_" tag ".json") (cat "ctb2_" tag ".json")))
+               (evs (fxs/ev-vec! (get ctx "e-qa1") (get ctx "e-qc") e-qa2x e-qcx (:list ev1) (:list ev2)))
+               (hc1-on (fxs/mk-hc "C1" "decode" "pass" nil nil t 1 1.5))
+               (hc2-st (fxs/mk-hc "C2" "decode" "pass" nil t nil 2 (fb/jn)))
+               (s-ch (fxs/mk-replay-spec (get ctx "ed") (get ctx "c0") (get ctx "m0") evs
+                                     (fxs/ev-last-sha ev2) r1 (vec hc1-on hc2-st) (vec)))
+               (s-ok (fxs/jput-in! s-ch ("results" "headline_cohorts")
+                               (vec (put hc1-on "active_headline" (fb/jf)) hc2-st))))
+          (cons s-ok s-ch)))))
+
+  ;; Run R2-01 end-to-end replay regressions for corpus inert sub-object keys (i)/(j) and config=best models inert keys (o)/(p).
+  (def- check-bp43-r2-subobjects ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-bench-dir! scratch "e2e_bp43_r2" (ed ad)
+      (let* ((c0 (fb/mk-verified-corpus 4 4 4))
+             (csha (get c0 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (r1 (fxs/mk-dec-rows2 "r2" "matched" 150000000 "matched_to_row_id"))
+             (r2 (fxs/mk-dec-alt2 (at r1 0) "r2" "matched" 105000000 "matched_to_row_id" "r1" "r2" "eng_r2_c2"))
+             (b0 (fxs/write-bundle ad "cb0.json" c0 m0))
+             (t1s (fxs/write-term-ev ad "ct1.json" (at r1 0) (at r1 1) (vec "R2QA1" "R2QC")))
+             (t2s (fxs/write-term-ev ad "ct2.json" (at r1 2) (at r1 3) (vec "R2QA1" "R2QC")))
+             (fmd (get (get (get c0 "llm_margins") "format_matched") "decode"))
+             (ci (fxs/rehash-corpus (fxs/jput-in! c0 ("llm_margins" "format_matched" "decode")
+                                          (fxs/jput! fmd "x_nonce" 1
+                                                 "top1_rational" (put (get fmd "top1_rational") "x_nonce" 1)))))
+             (cj (fxs/rehash-corpus (fxs/jput-in! c0 ("fp32_references" "ref_dec_h1" "x_nonce") 1)))
+             ;; config=best models-side (o) inert canonical.x_nonce & (p) inert best_allowlist entry
+             (br1 (fxs/mk-dec-rows2 "r2b" "best" 150000000 "paired_ampk_row_id"))
+             (br2 (fxs/mk-dec-alt2 (at br1 0) "r2b" "best" 105000000 "paired_ampk_row_id" "r1" "r2" "eng_r2b_c2"))
+             (btb1s (fxs/write-term-ev ad "tb1.json" (at br2 0) (at br2 1) (vec "R2BQA2" "R2BQC")))
+             (btb2s (fxs/write-term-ev ad "tb2.json" (at br2 2) (at br2 3) (vec "R2BQA2" "R2BQC")))
+             (mo (fxs/jput-in! m0 ("comparator_runtime_params" "llama.cpp" "canonical" "x_nonce") 1))
+             (mp (fxs/jput-in! m0 ("comparator_runtime_params" "llama.cpp" "best_allowlist") (vec "ubatch" "x_nonce_param"))))
+        (fxs/chain-let! (fb/jn)
+          ((e-qa1 (fxs/mk-e2e-qarch ad "r2qa1" "R2QA1" (at r1 0) csha 1.0))
+           (e-qc (fxs/mk-e2e-qarch ad "r2qc" "R2QC" (at r1 1) csha 1.0)))
+          (fxs/chain-let! (fb/jn)
+            ((eb-qa1 (fxs/mk-e2e-qarch ad "r2bqa1" "R2BQA1" (at br1 0) csha 1.0))
+             (eb-qa2 (fxs/mk-e2e-qarch ad "r2bqa2" "R2BQA2" (at br2 0) csha 1.0))
+             (eb-qc (fxs/mk-e2e-qarch ad "r2bqc" "R2BQC" (at br1 1) csha 1.0)))
+            (let* ((cctx (fxs/jobj! "ed" ed "ad" ad "c0" c0 "m0" m0 "r1" r1 "r2" r2
+                                "e-qa1" e-qa1 "e-qc" e-qc "b0" b0 "t1s" t1s "t2s" t2s))
+                   (pi (mk-bp43-corpus-pair cctx "i" ci))
+                   (pj (mk-bp43-corpus-pair cctx "j" cj))
+                   (ev1b (fxs/stage-cohort2! ad (get eb-qc "entry_sha256") "C1" "decode" 1 100 100 br1
+                                         "archive_linux/cb0.json" b0 (vec "R2BQA1" "R2BQC")
+                                         "s1" "s2" "n1" "n2" "bt1.json" "bt2.json"))
+                   (bctx (fxs/jobj! "ed" ed "ad" ad "c0" c0 "m0" m0 "qevs" (list eb-qa1 eb-qa2 eb-qc)
+                                "evs1" ev1b "rows" br1 "b1" (at br2 0) "bc1" (at br2 1) "tb1s" btb1s "tb2s" btb2s))
+                   (po (mk-bp43-decode-spec bctx "o" mo nil))
+                   (pp (mk-bp43-decode-spec bctx "p" mp nil))
+                   (outs (fb/run-eval-batch gen-bin ed "bp43_r2_batch"
+                           (list (car pi) (cdr pi) (car pj) (cdr pj) (car po) (cdr po) (car pp) (cdr pp)))))
+              (sum-i64! (check-bp43-pair "i-corpus-margin-inert" (at outs 0) (at outs 1) nil)
+                        (check-bp43-pair "j-corpus-ref-inert" (at outs 2) (at outs 3) nil)
+                        (check-bp43-pair "o-best-canon-inert" (at outs 4) (at outs 5) nil)
+                        (check-bp43-pair "p-best-allow-inert" (at outs 6) (at outs 7) nil))))))))
+
+  ;; Check a table of `(vec name idx-a idx-b want-eq msg)` `pins_digest` assertions against `outs`.
+  (def- check-dig-table ((outs (vec any)) (rows (list (vec any)))) -> i64 !io
+    (if (null rows)
+      0
+      (let* ((r (car rows))
+             (da (sj/jget-str (at outs (at r 1)) "tag" ""))
+             (db (sj/jget-str (at outs (at r 2)) "tag" ""))
+             (ok (and (fx> (len da) 0) (fx> (len db) 0)
+                      (if (at r 3) (equal da db) (not (equal da db))))))
+        (fx+ (fb/check-true (at r 0) ok (at r 4))
+             (check-dig-table outs (cdr rows))))))
+
+  ;; Unit-verify R2-01 inert sub-object keys (control_pins null key, xnnpack_control_pins null key,
+  ;; whisper_system_settings inert key, corpus.whisper & corpus.vision inert keys), R2-02 (Whisper
+  ;; format-matched control_pins + delegate margins & probe refs), and R2-05 (empty-digest fail-closed).
+  (def- check-bp43-r2-pins-unit ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ed (sh/path-join scratch "e2e_bp43_r2_unit"))
+           (_ (sh/mkdir-p ed))
+           (c0 (fb/mk-verified-corpus 4 4 4))
+           (m0 (fb/base-models-pins))
+           (cp12 (fxs/mk-cp12 "eng1" "ex1" "rp1"))
+           ;; 1. System LLM control_pins null-valued inert key vs real threads change
+           (la (fxs/mk-dec-a "ul_a" "best" 100))
+           (lc-sys (put (fb/base-decode-row "ul_c" "llama.cpp" "best" "linux6" "cpu" "copy" "off" 10 100 0)
+                        "comparison_class" "system"))
+           (lck "llama.cpp|model_src_sha1|cpu")
+           (m-lcp (put m0 "control_pins" (fxs/jobj! lck cp12)))
+           (m-lcp-null (put m0 "control_pins" (fxs/jobj! lck (put cp12 "x_nonce" (fb/jn)))))
+           (m-lcp-chg (put m0 "control_pins" (fxs/jobj! lck (put cp12 "threads" 8))))
+           ;; 2. Whisper format-matched control_pins (R2-02!) + fallback=on whisper_system_settings + corpus.whisper
+           (wcore (fb/base-whisper-core))
+           (wfbo (fb/base-whisper-fb-off))
+           (wa (fb/base-whisper-row "uw_a" "ampk-cpu" "matched" "off" wcore wfbo 10 100.0))
+           (wc-fm (fb/base-whisper-row "uw_c" "whisper.cpp" "matched" "off" wcore wfbo 10 100.0))
+           (wc-on (put (fb/base-whisper-row "uw_con" "whisper.cpp" "best" "on" wcore wfbo 10 100.0)
+                       "comparison_class" "system"))
+           (wck (cat "whisper.cpp|" (get (get wa "model") "source_sha256") "|cpu"))
+           (wsys0 (fxs/jobj! "decoder_core_settings_id" "c1" "decoder_settings_id" "d1"))
+           (m-wcp (fxs/jput! m0 "control_pins" (fxs/jobj! wck cp12) "whisper_system_settings" (fxs/jobj! "whisper.cpp" wsys0)))
+           (m-wcp-null (put m-wcp "control_pins" (fxs/jobj! wck (put cp12 "x_nonce" (fb/jn)))))
+           (m-wcp-chg (put m-wcp "control_pins" (fxs/jobj! wck (put cp12 "threads" 8))))
+           (m-wsys-inert (put m-wcp "whisper_system_settings" (fxs/jobj! "whisper.cpp" (put wsys0 "x_nonce" 1))))
+           (c-wh-inert (put c0 "whisper" (fxs/jput! (get c0 "whisper") "x_nonce" 1
+                                                "system_wer_rational" (fxs/jobj! "num" 1 "den" 50))))
+           ;; 3. Delegate xnnpack_control_pins null key + delegate margins & probe ref (R2-02!)
+           (dc-del (fxs/jput! lc-sys "arm" "executorch" "delegate" "qnn"))
+           (m-xnn-null (fxs/jput-in! m0 ("xnnpack_control_pins" "default" "x_nonce") (fb/jn)))
+           (c-del-inert (fxs/jput-in! c0 ("llm_margins" "delegate" "decode" "x_nonce") 1))
+           (c-del-chg (fxs/jput-in! c0 ("llm_margins" "delegate" "decode" "delta_nll_max_ratio") 1.015))
+           (m-del-pref (fxs/jput-in! m0 ("fp32_ref_pins" "model_src_sha1|512|decode") "ref_dec_h1"))
+           ;; 4. Vision corpus.vision inert key + unused Q8_0 threshold on F16 Vision claim
+           (va (fb/base-vision-row "uv_a" "ampk-cpu" "F16" "vis_ref_h1" (vec) 0.99995 0.99995 0 10 5.0))
+           (vc (fb/base-vision-row "uv_c" "onnxruntime" "F16" "vis_ref_h1" (vec) 0.99995 0.99995 0 10 5.0))
+           (m-vis (put m0 "exec_artifact_quant_pins" (fxs/jobj! (get va "exec_artifact_sha256") "F16")))
+           (c-vis-inert (put c0 "vision" (fxs/jput! (get c0 "vision") "x_nonce" 1 "q8_0_mean_min" 0.9995)))
+           ;; 5. R2-05 empty-digest fail-closed checks
+           (la-empty (fxs/jput-in! la ("model" "source_sha256") ""))
+           (mk-sp (lambda ((cs str) (ls str))
+                    (fxs/jobj! "kind" "cohorts" "op" "stale_pass_excluded" "stale_pins" (fb/jt)
+                           "status" "pass" "c_sha" cs "l_sha" ls)))
+           (outs (fb/run-eval-batch gen-bin ed "bp43_r2_unit_batch"
+                   (list (fxs/mk-pdig-spec c0 m-lcp la lc-sys "decode")
+                         (fxs/mk-pdig-spec c0 m-lcp-null la lc-sys "decode")
+                         (fxs/mk-pdig-spec c0 m-lcp-chg la lc-sys "decode")
+                         (fxs/mk-pdig-spec c0 m-wcp wa wc-fm "whisper_encode")
+                         (fxs/mk-pdig-spec c0 m-wcp-null wa wc-fm "whisper_encode")
+                         (fxs/mk-pdig-spec c0 m-wcp-chg wa wc-fm "whisper_encode")
+                         (fxs/mk-pdig-spec c-wh-inert m-wcp wa wc-fm "whisper_encode")
+                         (fxs/mk-pdig-spec c0 m-wcp wa wc-on "whisper_encode")
+                         (fxs/mk-pdig-spec c0 m-wsys-inert wa wc-on "whisper_encode")
+                         (fxs/mk-pdig-spec c0 m0 la dc-del "decode")
+                         (fxs/mk-pdig-spec c0 m-xnn-null la dc-del "decode")
+                         (fxs/mk-pdig-spec c-del-inert m0 la dc-del "decode")
+                         (fxs/mk-pdig-spec c-del-chg m0 la dc-del "decode")
+                         (fxs/mk-pdig-spec c0 m-del-pref la dc-del "decode")
+                         (fxs/mk-pdig-spec c0 m-vis va vc "vision_embed")
+                         (fxs/mk-pdig-spec c-vis-inert m-vis va vc "vision_embed")
+                         (fxs/mk-pdig-spec c0 m0 la-empty lc-sys "decode")
+                         (mk-sp "" "abc") (mk-sp "abc" "") (mk-sp "abc" "def")))))
+      (fxs/checks!
+        (:expr (check-dig-table outs
+                 (list (vec "r2-sys-ctrl-null-inert" 0 1 t "system control_pins null key changed digest")
+                       (vec "r2-sys-ctrl-real-chg" 0 2 nil "system control_pins real change missed")
+                       (vec "r2-whisp-fm-ctrl-null-inert" 3 4 t "whisper control_pins null key changed digest")
+                       (vec "r2-whisp-fm-ctrl-real-chg" 3 5 nil "R2-02 whisper format-matched control_pins missed")
+                       (vec "r2-whisp-corpus-inert" 3 6 t "corpus.whisper inert/unused key changed digest")
+                       (vec "r2-whisp-sys-settings-inert" 7 8 t "whisper_system_settings inert key changed digest")
+                       (vec "r2-del-xnn-null-inert" 9 10 t "xnnpack_control_pins null key changed digest")
+                       (vec "r2-del-margin-inert" 9 11 t "delegate margin inert key changed digest")
+                       (vec "r2-del-margin-real-chg" 9 12 nil "R2-02 delegate margin change missed")
+                       (vec "r2-del-probe-ref-chg" 9 13 nil "R2-02 delegate probe ref change missed")
+                       (vec "r2-vis-corpus-inert" 14 15 t "corpus.vision inert/unused quant key changed digest"))))
+        (:true "r2-empty-digest-failclosed"
+               (and (fx= (len (sj/jget-str (at outs 16) "tag" "")) 0)
+                    (not (sj/jget-bool (at outs 17) "excluded" t))
+                    (not (sj/jget-bool (at outs 18) "excluded" t))
+                    (sj/jget-bool (at outs 19) "excluded" nil))
+               "R2-05 empty-digest fail-closed guard failed"))))
+
+  ;; Unit-verify R3-01 (charged_peak & rss_peak memory digests across LLM, Whisper, and Vision include ALL quality
+  ;; inputs read by replay-step1-quality while ignoring inert keys) and R3-03 (xnnpack_control_pins null src fallback).
+  (def- check-bp43-r3-mem-and-xnn ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ed (sh/path-join scratch "e2e_bp43_r3_mem"))
+           (_ (sh/mkdir-p ed))
+           (c0 (fb/mk-verified-corpus 4 4 4))
+           (m0 (fb/base-models-pins))
+           (la (fxs/mk-dec-a "rm_a" "matched" 100))
+           (lc (fb/base-decode-row "rm_c" "llama.cpp" "matched" "linux6" "cpu" "copy" "off" 10 100 0))
+           (m-cap (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0))
+           (c-dmar (fxs/jput-in! c0 ("llm_margins" "format_matched" "decode" "delta_nll_max_ratio") 1.005))
+           (c-pmar (fxs/jput-in! c0 ("llm_margins" "format_matched" "prefill" "delta_nll_max_ratio") 1.005))
+           (c-dref (fxs/jput-in! c0 ("fp32_references" "ref_dec_h1" "fp32_mean_nll") 2.5))
+           (m-inert (fxs/jput-in! m0 ("freshness_pins" "model_src_sha1")
+                              (fxs/jobj! "comparator_artifact_sha256" "art_sha1" "x_nonce" 1)))
+           ;; Whisper memory (rss_peak & charged_peak)
+           (wa (fb/base-whisper-row "rm_wa" "ampk-cpu" "matched" "off" (fb/base-whisper-core) (fb/base-whisper-fb-off) 10 100.0))
+           (wc (fb/base-whisper-row "rm_wc" "whisper.cpp" "matched" "off" (fb/base-whisper-core) (fb/base-whisper-fb-off) 10 100.0))
+           (wck (cat "whisper.cpp|" (get (get wa "model") "source_sha256") "|cpu"))
+           (cp0 (fxs/mk-cp12 "e1" "x1" "r1"))
+           (m-w0 (put m0 "control_pins" (fxs/jobj! wck cp0)))
+           (m-wchg (put m0 "control_pins" (fxs/jobj! wck (put cp0 "exec_artifact_sha256" "x2"))))
+           (c-wed (fxs/jput-in! c0 ("whisper" "whisper_ref_max_edits") 99))
+           ;; Vision memory (rss_peak & charged_peak)
+           (va (fb/base-vision-row "rm_va" "ampk-cpu" "F16" "vis_ref_h1" (vec) 0.99995 0.99995 0 10 5.0))
+           (vc (fb/base-vision-row "rm_vc" "onnxruntime" "F16" "vis_ref_h1" (vec) 0.99995 0.99995 0 10 5.0))
+           (m-v0 (put m0 "exec_artifact_quant_pins" (fxs/jobj! (get va "exec_artifact_sha256") "F16")))
+           (c-vmin (fxs/jput-in! c0 ("vision" "f16_min_min") 0.95))
+           ;; R3-03: xnnpack_control_pins[src] = null falls back to "default" (mirroring bench_replay bj/obj-obj)
+           (dc-del (fxs/jput! lc "comparison_class" "system" "config" "best" "arm" "executorch" "delegate" "qnn"))
+           (xdef (get (get m0 "xnnpack_control_pins") "default"))
+           (m-xnull (put m0 "xnnpack_control_pins" (fxs/jobj! "model_src_sha1" (fb/jn) "default" xdef)))
+           (m-xnull2 (put m0 "xnnpack_control_pins" (fxs/jobj! "model_src_sha1" (fb/jn) "default" (put xdef "threads" 8))))
+           (outs (fb/run-eval-batch gen-bin ed "bp43_r3_mem_batch"
+                   (list (fxs/mk-pdig-spec c0 m0 la lc "rss_peak") (fxs/mk-pdig-spec c0 m-cap la lc "rss_peak")
+                         (fxs/mk-pdig-spec c-dmar m0 la lc "rss_peak") (fxs/mk-pdig-spec c-pmar m0 la lc "rss_peak")
+                         (fxs/mk-pdig-spec c-dref m0 la lc "rss_peak") (fxs/mk-pdig-spec c0 m-inert la lc "rss_peak")
+                         (fxs/mk-pdig-spec c0 m0 la lc "charged_peak") (fxs/mk-pdig-spec c0 m-cap la lc "charged_peak")
+                         (fxs/mk-pdig-spec c0 m-w0 wa wc "rss_peak") (fxs/mk-pdig-spec c0 m-wchg wa wc "rss_peak")
+                         (fxs/mk-pdig-spec c-wed m-w0 wa wc "charged_peak") (fxs/mk-pdig-spec c0 m-w0 wa wc "charged_peak")
+                         (fxs/mk-pdig-spec c0 m-v0 va vc "rss_peak") (fxs/mk-pdig-spec c-vmin m-v0 va vc "rss_peak")
+                         (fxs/mk-pdig-spec c0 m-v0 va vc "charged_peak") (fxs/mk-pdig-spec c-vmin m-v0 va vc "charged_peak")
+                         (fxs/mk-pdig-spec c0 m0 la dc-del "decode") (fxs/mk-pdig-spec c0 m-xnull la dc-del "decode")
+                         (fxs/mk-pdig-spec c0 m-xnull2 la dc-del "decode"))))
+           (d (lambda ((k i64)) (sj/jget-str (at outs k) "tag" ""))))
+      (fxs/checks!
+        (:true "r3-llm-rss-cap-dmar-pmar-dref"
+               (and (not (equal (d 0) (d 1))) (not (equal (d 0) (d 2)))
+                    (not (equal (d 0) (d 3))) (not (equal (d 0) (d 4))) (equal (d 0) (d 5)))
+               "R3-01 LLM rss_peak digest missed cap/margin/ref or changed on inert key")
+        (:true "r3-llm-charged-cap" (not (equal (d 6) (d 7))) "R3-01 LLM charged_peak missed sanity cap")
+        (:true "r3-whisp-mem-ctrl-edits"
+               (and (not (equal (d 8) (d 9))) (not (equal (d 11) (d 10))))
+               "R3-01 Whisper rss_peak/charged_peak missed control_pin or whisper_ref_max_edits")
+        (:true "r3-vis-mem-f16min"
+               (and (not (equal (d 12) (d 13))) (not (equal (d 14) (d 15))))
+               "R3-01 Vision rss_peak/charged_peak missed f16_min_min")
+        (:true "r3-xnn-null-default-fallback"
+               (and (equal (d 16) (d 17)) (not (equal (d 17) (d 18))))
+               "R3-03 xnnpack_control_pins null src did not fall back to default"))))
+
+  ;; Run a table of `(vec check-name mutated-verdict fail-msg)` attacks against a repair-invalidated dir.
+  (def- run-ri-verdict-attacks ((gen-bin str) (ed str) (rdoc (map str any)) (attacks (list (vec any))))
+    -> i64 (!io !fs !exec)
+    (if (null attacks)
+      0
+      (let* ((a (car attacks))
+             (_ (fxs/write-json (sh/path-join ed "results_linux.json") (put rdoc "verdicts" (vec (at a 1)))))
+             (chk (run-check-dir gen-bin ed)))
+        (fx+ (fb/check-true (at a 0) (not (fx= (at chk 0) 0)) (at a 2))
+             (run-ri-verdict-attacks gen-bin ed rdoc (cdr attacks))))))
+
+  ;; Run Round 2/3/4 on-disk attacks: BP-22/33 (lax bundle corpus D1 ceiling, lax models with active_headline=false
+  ;; claiming win, missing snapshot, P_prev exclusion), BP-26 (repair-invalidated SVG + fabricated numerics + extra key),
+  ;; BP-30 (historical preservation with stale-pins), and BP-32 (tampered ampk_row_id).
+  (def- check-on-disk-r2-attacks ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((ed-bc "e2e_bp22_lax_corpus") (ed-bm "e2e_bp22_lax_models")
+                          (ed-bs "e2e_bp22_missing_snap") (ed-ri "e2e_bp26_ri"))
+      (let* ((m0 (fb/base-models-pins))
+             (c0 (fb/mk-verified-corpus 4 4 4))
+             (lax-m (fxs/jput-in! m0 ("sanity_nll_caps" "model_src_sha1") 100.0))
+             ;; BP-22/BP-33(a): lax corpus (100x margins) embedded in bundle on e2e_qloss EVEN with active_headline=false MUST FAIL Domain 1!
+             (rdoc-bc (fxs/stage-real-e2e-dir gen-bin ed-bc 1.35 nil nil nil nil nil
+                                          (fxs/jobj! "corpus" (fxs/mk-lax-corpus) "models" m0)))
+             (_ (fxs/write-json (sh/path-join ed-bc "results_linux.json")
+                            (put rdoc-bc "headline_cohorts"
+                                 (vec (put (at (get rdoc-bc "headline_cohorts") 0) "active_headline" (fb/jf))))))
+             (chk-bc (run-check-dir gen-bin ed-bc))
+             ;; BP-22/BP-33(b): lax models embedded in bundle with active_headline=false claiming "1.20x win" MUST FAIL Domain 2!
+             (rdoc-bm (fxs/stage-real-e2e-dir gen-bin ed-bm 1.0 nil nil nil nil nil (fxs/jobj! "corpus" c0 "models" lax-m)))
+             (_ (fxs/write-json (sh/path-join ed-bm "results_linux.json")
+                            (put rdoc-bm "headline_cohorts"
+                                 (vec (put (at (get rdoc-bm "headline_cohorts") 0) "active_headline" (fb/jf))))))
+             (chk-bm (run-check-dir gen-bin ed-bm))
+             ;; BP-22(c): bundle lacking corpus/models snapshot MUST FAIL Domain 1 (zero silent fallback)!
+             (_ (fxs/stage-real-e2e-dir gen-bin ed-bs 1.0 nil nil nil nil nil (fxs/jobj! "v" 1)))
+             (chk-bs (run-check-dir gen-bin ed-bs))
+             ;; BP-26(a): valid canonical repair-invalidated dir PASSES & SVG shows repair-invalidated + AMPK: n/a!
+             (rdoc-ri (stage-real-ri-dir gen-bin ed-ri))
+             (chk-ri-ok (run-check-dir gen-bin ed-ri))
+             (ri-lsvg (read-file (sh/path-join (sh/path-join ed-ri "svgs") "ml-mobile-linux-light.svg")))
+             (v0 (at (get rdoc-ri "verdicts") 0))
+             ;; BP-26(b) fabricated val_a/val_c/win_ratio, BP-26(c) extra rogue key, BP-32 tampered ampk_row_id
+             (f-ri-neg (run-ri-verdict-attacks gen-bin ed-ri rdoc-ri
+                         (list (vec "bp26-ri-fabricated-nums-reject"
+                                    (fxs/jput! v0 "val_a" 100.0 "val_c" 200.0 "win_ratio" 2.0)
+                                    "fabricated repair-invalidated numerics passed!")
+                               (vec "bp26-ri-extra-key-reject" (put v0 "rogue_extra" 123)
+                                    "repair-invalidated extra key passed!")
+                               (vec "bp32-ri-tampered-row-id-reject" (put v0 "ampk_row_id" "forged_a1")
+                                    "tampered repair-invalidated ampk_row_id passed!")))))
+        (fxs/checks!
+          (:expr (check-bp30-historical-preservation gen-bin scratch))
+          (:expr (check-bp33-pprev-exclusion gen-bin scratch))
+          (:expr (check-bp37-stale-pins-no-displace gen-bin scratch))
+          (:expr (check-bp39-stale-fail-withdraws-c1 gen-bin scratch))
+          (:expr (check-bp41-stale-pipe-pass-no-withdraw gen-bin scratch))
+          (:expr (check-bp43-unrelated-pin-no-cherrypick gen-bin scratch))
+          (:fail "bp22-bp33-lax-bundle-corpus-reject" chk-bc "lax bundle corpus passed!")
+          (:fail "bp22-bp33-lax-bundle-models-win-reject" chk-bm "lax bundle models win passed!")
+          (:fail "bp22-missing-bundle-snap-reject" chk-bs "bundle lacking snapshot passed!")
+          (:true "bp26-ri-valid-pass"
+                 (and (fx= (at chk-ri-ok 0) 0) (s/contains ri-lsvg "repair-invalidated") (s/contains ri-lsvg "AMPK: n/a"))
+                 (cat "valid repair-invalidated failed: " (at chk-ri-ok 2)))
+          (:expr f-ri-neg)))))
+
+  ;; Run a table of single-flag `stage-real-e2e-dir` negative `--check-dir` attacks.
+  (def- run-e2e-neg-cases ((gen-bin str) (scratch str) (cases (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases)
+      0
+      (let* ((c (car cases))
+             (ed (sh/path-join scratch (at c 1)))
+             (_ (fxs/stage-real-e2e-dir gen-bin ed (at c 2) (at c 3) (at c 4) (at c 5) (at c 6) (at c 7) nil))
+             (chk (run-check-dir gen-bin ed)))
+        (fx+ (fb/check-true (at c 0) (not (fx= (at chk 0) 0)) (at c 8))
+             (run-e2e-neg-cases gen-bin scratch (cdr cases))))))
+
+  ;; End-to-end on-disk --check-dir positive + SVG drift + ALL 11 BP-01..08/15/22/26 negative attack tests!
+  (def check-on-disk-e2e ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (fxs/with-paths! scratch ((ed-ok "e2e_ok") (ed-999 "e2e_forged999"))
+      (let* ((rdoc-ok (fxs/stage-real-e2e-dir gen-bin ed-ok 1.0 nil nil nil nil nil nil))
+             (chk-ok (run-check-dir gen-bin ed-ok))
+             ;; 1. Opus's exact 999x forged-verdict + 42.0 median_win_ratio attack MUST FAIL --check-dir!
+             (_ (fxs/stage-real-e2e-dir gen-bin ed-999 1.0 nil nil nil nil nil nil))
+             (v-fake (fxs/jput! (at (get rdoc-ok "verdicts") 0) "win_ratio" 999.0 "win_band" (vec 999.0 999.0)))
+             (hc-fake (put (at (get rdoc-ok "headline_cohorts") 0) "median_win_ratio" 42.0))
+             (_ (fxs/write-json (sh/path-join ed-999 "results_linux.json")
+                            (fxs/jput! rdoc-ok "verdicts" (vec v-fake) "headline_cohorts" (vec hc-fake))))
+             (chk-999 (run-check-dir gen-bin ed-999))
+             ;; 2-6. Quality loss (NLL 1.35 + bogus quality_passed=true), K mismatch, missing counter, missing pin, placeholder corpus
+             (f-neg (run-e2e-neg-cases gen-bin scratch
+                      (list (vec "bp01-hidden-qloss-reject" "e2e_qloss" 1.35 t nil nil nil nil "hidden quality loss passed!")
+                            (vec "bp03-k-mismatch-reject" "e2e_kmis" 1.0 nil t nil nil nil "K mismatch passed!")
+                            (vec "bp06-missing-counter-reject" "e2e_nocnt" 1.0 nil nil t nil nil "missing counter passed!")
+                            (vec "bp04-missing-pin-reject" "e2e_nopin" 1.0 nil nil nil t nil "missing pin passed!")
+                            (vec "bp08-placeholder-corpus-reject" "e2e_placeholder" 1.0 nil nil nil nil t "placeholder corpus passed!"))))
+             ;; 7. SVG drift MUST FAIL --check-dir!
+             (_ (write-file (sh/path-join (sh/path-join ed-ok "svgs") "ml-mobile-linux-light.svg") "<svg/>"))
+             (chk-drift (run-check-dir gen-bin ed-ok))
+             (tot (fxs/checks!
+                    (:expr (check-on-disk-r2-attacks gen-bin scratch))
+                    (:ok "e2e-check-dir-pass" chk-ok "check-dir failed: ")
+                    (:fail "e2e-svg-drift-reject" chk-drift "SVG drift not caught")
+                    (:fail "bp02-forged-999x-reject" chk-999 "999x forged verdict passed!")
+                    (:expr f-neg))))
+        (if (fx= tot 0)
+          (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30/33/36/37 stale-pins & P_prev, & 14 adversarial attacks")
+          nil)
+        tot))))

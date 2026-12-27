@@ -86,6 +86,10 @@ tests/ml_mobile/mlm_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_tests.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host.aln metal_host,fmt,size
+tests/ml_mobile/runtime/rt_metal_host_boundaries.aln metal_host,fmt,size
+tests/ml_mobile/runtime/rt_metal_host_probes.aln metal_host,fmt,size
+tests/ml_mobile/runtime/rt_metal_host_scenarios.aln metal_host,fmt,size
+tests/ml_mobile/runtime/rt_metal_host_whitebox.aln metal_host,fmt,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
 tests/ml_mobile/speech/common.aln speech,fmt,size
 tests/ml_mobile/speech/cases_a.aln speech,fmt,size
@@ -100,6 +104,9 @@ tests/ml_mobile/test_speech_vectors.aln speech,fmt,size
 tests/ml_mobile/test_vision.aln vision,fmt,size
 tests/ml_mobile/test_vision_vectors.aln vision,fmt,size
 tests/ml_mobile/test_bench_protocol.aln bench_protocol,fmt,size
+tests/ml_mobile/bench_protocol/fixtures.aln bench_protocol,fmt,size
+tests/ml_mobile/bench_protocol/git_history.aln bench_protocol,fmt,size
+tests/ml_mobile/bench_protocol/on_disk.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_base.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_quality.aln bench_protocol,fmt,size

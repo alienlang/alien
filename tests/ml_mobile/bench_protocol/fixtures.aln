@@ -1,0 +1,447 @@
+;;; Shared JSON, archived runs, and event-chain fixtures for protocol conformance.
+
+(module bench_protocol.fixtures
+  (import bench_fx.mlm_bench_fx_base :as fb)
+  (import sh :as sh)
+  (import sjson :as sj)
+
+  (export jobj! jput! jput-in! with-paths! with-bench-dir! ev-vec! chain-let! checks! write-json write-bundle
+          write-term-ev write-note rehash-corpus mk-lax-corpus mk-cp12 mk-dec-a mk-dec-c mk-dec-rows2 mk-dec-alt2
+          mk-vis-qkf mk-mod-qarch mk-e2e-qarch mk-vis-scores-100 mk-e2e-nonpub-verdict mk-e2e-verdict
+          render-and-write-svgs ev-vec-of ev-last-sha coh-of ev-reg ev-start ev-withdraw ev-repair
+          mk-pass-cohort-evs stage-cohort2! mk-hc mk-rdoc mk-replay-spec mk-pdig-spec stage-real-e2e-dir)
+
+  ;; Fold alternating key/value expressions into nested `put` calls on `base`.
+  (def- bp-put-chain (base kvs)
+    (cond
+      ((null kvs) base)
+      ((null (cdr kvs)) (error "jobj!/jput!: odd key/value count"))
+      (t (bp-put-chain (list 'put base (car kvs) (cadr kvs)) (cddr kvs)))))
+
+  ;; Build `sh/path-join` let bindings for `with-paths!`.
+  (def- bp-path-binds (dsym specs)
+    (if (null specs)
+      nil
+      (cons (list (car (car specs)) (list 'sh/path-join dsym (cadr (car specs))))
+            (bp-path-binds dsym (cdr specs)))))
+
+  ;; Normalize one `ev-vec!` element (either `(:list expr)` or a single event expr).
+  (def- bp-ev-chunk (x)
+    (if (and (pairp x) (eq (car x) ':list)) (cadr x) (list 'list x)))
+
+  ;; Map `bp-ev-chunk` across `ev-vec!` arguments.
+  (def- bp-ev-chunks (xs)
+    (if (null xs) nil (cons (bp-ev-chunk (car xs)) (bp-ev-chunks (cdr xs)))))
+
+  ;; Build a `(map str any)` JSON object from alternating `"key" val` arguments.
+  (defmacro jobj! (&rest kvs)
+    (bp-put-chain '(map) kvs))
+
+  ;; Update a JSON object map with alternating `"key" val` pairs.
+  (defmacro jput! (base &rest kvs)
+    (bp-put-chain base kvs))
+
+  ;; Update a nested JSON map path `(k1 k2 ...)` on `base`, evaluating `base` once per level.
+  (defmacro jput-in! (base path val)
+    (if (null (cdr path))
+      `(put ,base ,(car path) ,val)
+      (let ((bs `b#) (k (car path)))
+        `(let ((,bs ,base))
+           (put ,bs ,k (jput-in! (get ,bs ,k) ,(cdr path) ,val))))))
+
+  ;; Bind local paths under `dir` via `sh/path-join`, evaluating `dir` once.
+  (defmacro with-paths! (dir specs &rest body)
+    (let ((ds `d#))
+      `(let ((,ds ,dir)) (let ,(bp-path-binds ds specs) ,@body))))
+
+  ;; Create a scratch bench dir with `archive_linux` (and optional `svgs`) and bind `(ed ad [sd])`.
+  (defmacro with-bench-dir! (scratch subdir vars &rest body)
+    (let ((ev (car vars)) (av (cadr vars)) (sv (if (null (cddr vars)) nil (car (cddr vars)))))
+      (if (null sv)
+        `(let* ((,ev (sh/path-join ,scratch ,subdir))
+                (,av (sh/path-join ,ev "archive_linux"))
+                (m# (sh/mkdir-p ,av)))
+           (progn m# ,@body))
+        `(let* ((,ev (sh/path-join ,scratch ,subdir))
+                (,av (sh/path-join ,ev "archive_linux"))
+                (,sv (sh/path-join ,ev "svgs"))
+                (m1# (sh/mkdir-p ,av))
+                (m2# (sh/mkdir-p ,sv)))
+           (progn m1# m2# ,@body)))))
+
+  ;; Pack single events and `(:list evs)` slices into one `(vec any)` in O(N) time.
+  (defmacro ev-vec! (&rest xs)
+    `(ev-vec-of (list ,@(bp-ev-chunks xs))))
+
+  ;; Sequentially chain `(var ev-expr)` bindings via `fb/chain-ev` starting from `init-prev`.
+  (defmacro chain-let! (init-prev binds &rest body)
+    (if (null binds)
+      `(progn ,@body)
+      (let ((v (car (car binds))) (e (cadr (car binds))))
+        `(let ((,v (fb/chain-ev ,init-prev ,e)))
+           (chain-let! (get ,v "entry_sha256") ,(cdr binds) ,@body)))))
+
+  ;; Expand a single declarative assertion clause for `checks!`.
+  (defmacro check-one! (c)
+    (let ((k (car c)))
+      (cond
+        ((eq k ':true) `(fb/check-true ,(nth 1 c) ,(nth 2 c) ,(nth 3 c)))
+        ((eq k ':eq) `(fb/check-eq ,(nth 1 c) ,(nth 2 c) ,(nth 3 c)))
+        ((eq k ':ok)
+         (if (null (cdr (cddr c)))
+           `(let ((r# ,(nth 2 c))) (fb/check-true ,(nth 1 c) (fx= (at r# 0) 0) (at r# 2)))
+           `(let ((r# ,(nth 2 c))) (fb/check-true ,(nth 1 c) (fx= (at r# 0) 0) (cat ,(nth 3 c) (at r# 2))))))
+        ((eq k ':fail) `(fb/check-true ,(nth 1 c) (not (fx= (at ,(nth 2 c) 0) 0)) ,(nth 3 c)))
+        ((eq k ':expr) (nth 1 c))
+        (t (error "checks!: expected :true, :eq, :ok, :fail, or :expr")))))
+
+  ;; Sum failure counts across a declarative list of `:true`/`:eq`/`:ok`/`:fail`/`:expr` checks.
+  (defmacro checks! (&rest cs)
+    (cond
+      ((null cs) 0)
+      ((null (cdr cs)) `(check-one! ,(car cs)))
+      (t `(fx+ (check-one! ,(car cs)) (checks! ,@(cdr cs))))))
+
+  ;; Build a list of n copies of f64 x.
+  (def- rep-f64 ((n i64) (x f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep-f64 (fx- n 1) x (cons x acc))))
+
+  ;; Build a list of n copies of i64 x.
+  (def- rep-i64 ((n i64) (x i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-i64 (fx- n 1) x (cons x acc))))
+
+  ;; Write a JSON-encoded value to `path`.
+  (def write-json ((path str) (obj any)) -> any !fs (write-file path (sj/encode obj)))
+
+  ;; Write a replay bundle snapshot `{corpus, models}` under `ad/fname` and return its SHA-256.
+  (def write-bundle ((ad str) (fname str) (c (map str any)) (m (map str any))) -> str !fs
+    (fb/write-json-hashed (sh/path-join ad fname) (jobj! "corpus" c "models" m)))
+
+  ;; Write a session terminal archive `{ampk_row, comparator_row, cited_quality_row_ids}` and return its SHA-256.
+  (def write-term-ev ((ad str) (fname str) (a (map str any)) (c (map str any)) (qids (vec any))) -> str !fs
+    (fb/write-json-hashed (sh/path-join ad fname)
+                          (jobj! "ampk_row" a "comparator_row" c "cited_quality_row_ids" qids)))
+
+  ;; Write a single-field note JSON under `ad/fname` and return its SHA-256.
+  (def write-note ((ad str) (fname str) (k str) (v str)) -> str !fs
+    (fb/write-json-hashed (sh/path-join ad fname) (jobj! k v)))
+
+  ;; Recompute `corpus_sha256` over a corpus map after editing its body.
+  (def rehash-corpus ((c (map str any))) -> (map str any)
+    (let ((cb (del c "corpus_sha256"))) (put cb "corpus_sha256" (fb/jcs-hash-raw cb))))
+
+  ;; Build a self-hashed lax verified corpus (margins = 100x) used for the BP-22 bundle override attack.
+  (def mk-lax-corpus () -> (map str any)
+    (let ((lax-dec (jobj! "delta_nll_max_ratio" 100.0 "excerpt_max_ratio" 100.0 "pos_max_nats" 100
+                          "top1_rational" (jobj! "num" 1 "den" 1))))
+      (rehash-corpus (jput-in! (fb/mk-verified-corpus 4 4 4) ("llm_margins" "format_matched" "decode") lax-dec))))
+
+  ;; Build a canonical 12-field `control_pins` object.
+  (def mk-cp12 ((eng str) (ex str) (rp str)) -> (map str any)
+    (jobj! "version" "v1" "build_flags" "-O2" "engine_sha256" eng "exec_artifact_sha256" ex
+           "runtime_params_sha256" rp "weights_mode" "copy" "repack" "off" "tier" "i8mm"
+           "threads" 4 "prefill_chunk" 128 "flash_attn" (fb/jt) "context" 4096))
+
+  ;; Build a standard Linux CPU decode AMPK row for `cfg` ("matched" or "best") at `ns` nanoseconds.
+  (def mk-dec-a ((id str) (cfg str) (ns i64)) -> (map str any)
+    (fb/base-decode-row id "ampk-cpu" cfg "linux6" "cpu" "copy" "offline" 10 ns 0))
+
+  ;; Build a standard Linux CPU decode llama.cpp comparator row linked via `pair-key` to `aid`.
+  (def mk-dec-c ((id str) (cfg str) (ns i64) (pair-key str) (aid str)) -> (map str any)
+    (put (fb/base-decode-row id "llama.cpp" cfg "linux6" "cpu" "copy" "off" 10 ns 0) pair-key aid))
+
+  ;; Build a 2-session decode row bundle `#(a1 c1 a2 c2)` with ID prefix `pfx`, config `cfg`, comparator ns `c-ns`.
+  (def mk-dec-rows2 ((pfx str) (cfg str) (c-ns i64) (pk str)) -> (vec any)
+    (let* ((a1-id (cat pfx "_a1"))
+           (a2-id (cat pfx "_a2"))
+           (a1 (mk-dec-a a1-id cfg 100000000))
+           (c1 (mk-dec-c (cat pfx "_c1") cfg c-ns pk a1-id))
+           (a2 (jput! a1 "row_id" a2-id "session_id" "s2"))
+           (c2 (jput! c1 "row_id" (cat pfx "_c2") "session_id" "s2" pk a2-id)))
+      (vec a1 c1 a2 c2)))
+
+  ;; Build an alternate-engine 2-session decode bundle `#(b1 bc1 b2 bc2)` derived from `a1`.
+  (def mk-dec-alt2 ((a1 (map str any)) (pfx str) (cfg str) (c-ns i64) (pk str) (s1 str) (s2 str) (eng str)) -> (vec any)
+    (let* ((b1-id (cat pfx "_b1"))
+           (b2-id (cat pfx "_b2"))
+           (b1 (fb/with-elf-engine (jput! a1 "row_id" b1-id "session_id" s1) eng))
+           (bc1 (put (mk-dec-c (cat pfx "_bc1") cfg c-ns pk b1-id) "session_id" s1))
+           (b2 (fb/with-elf-engine (jput! a1 "row_id" b2-id "session_id" s2) eng))
+           (bc2 (jput! bc1 "row_id" (cat pfx "_bc2") "session_id" s2 pk b2-id)))
+      (vec b1 bc1 b2 bc2)))
+
+  ;; Build shared 37-field `quality_key_fields` base from a quality row (overridden per modality).
+  (def- mk-qkf-base ((qrow (map str any))) -> (map str any)
+    (let ((dev (get qrow "device")))
+      (jobj! "device.name" (get dev "name") "device.chip" (get dev "chip")
+             "device.os" (get dev "os") "device.os_build" (get dev "os_build")
+             "device.browser" (get dev "browser") "device.browser_build" (get dev "browser_build")
+             "model.source_sha256" (get (get qrow "model") "source_sha256")
+             "engine_sha256" (get qrow "engine_sha256")
+             "exec_artifact_sha256" (get qrow "exec_artifact_sha256")
+             "runtime_params_sha256" (get qrow "runtime_params_sha256")
+             "backend" (get qrow "backend") "metal_profile" (fb/jn) "fallback" "none"
+             "delegate" (fb/jn) "delegate_compute_units" (fb/jn) "delegate_exec_scope" "n/a"
+             "weights_mode" (get qrow "weights_mode") "repack" (get qrow "repack")
+             "tier" (get qrow "tier") "kv_type" (get qrow "kv_type")
+             "threads" (get qrow "threads") "prefill_chunk" (get qrow "prefill_chunk")
+             "flash_attn" (get qrow "flash_attn") "context" (get qrow "context")
+             "prompt_length" (fb/jn) "gen_tokens" (fb/jn)
+             "quality_schedule" (fb/jn) "schedule" "no-lookahead" "mode" "n/a"
+             "whisper.fallback" (fb/jn) "whisper.decoder_settings_id" (fb/jn)
+             "corpus_sha256" (fb/jn) "reference_sha256" (fb/jn)
+             "audio_corpus_sha256" (fb/jn) "transcript_sha256" (fb/jn)
+             "image_corpus_sha256" (fb/jn) "preprocessing_id" (fb/jn))))
+
+  ;; Build 37-field `quality_key_fields` for a decode quality row.
+  (def- mk-e2e-qkf ((qrow (map str any)) (csha str)) -> (map str any)
+    (jput! (mk-qkf-base qrow)
+           "model.source_sha256" "model_src_sha1" "backend" "cpu" "weights_mode" "copy"
+           "tier" "i8mm" "kv_type" "F16" "threads" 4 "prefill_chunk" 128 "flash_attn" (fb/jt)
+           "context" 4096 "prompt_length" 128 "quality_schedule" "decode-noninferiority"
+           "schedule" (get qrow "schedule") "mode" "fixed-continuation"
+           "corpus_sha256" csha "reference_sha256" "ref_dec_h1"))
+
+  ;; Build a 37-field `quality_key_fields` map for Vision (`quality_schedule="vision"`).
+  (def mk-vis-qkf ((qrow (map str any)) (cvis (map str any))) -> (map str any)
+    (jput! (mk-qkf-base qrow)
+           "quality_schedule" "vision" "reference_sha256" (get cvis "fp32_vision_ref_sha256")
+           "image_corpus_sha256" (get cvis "image_corpus_sha256")
+           "preprocessing_id" (get cvis "preprocessing_id")))
+
+  ;; Build a `quality_archived` event for any quality row and write its sidecar into `ad`.
+  (def mk-mod-qarch ((ad str) (tag str) (qrid str) (qrow (map str any)) (qkf (map str any))) -> (map str any) !fs
+    (let ((af-sha (fb/write-json-hashed (sh/path-join ad (cat tag "_q.json")) qrow)))
+      (jobj! "event_type" "quality_archived" "quality_row_id" qrid "quality_key_fields" qkf
+             "archive_file" (cat "archive_linux/" tag "_q.json") "quality_evidence_sha256" af-sha)))
+
+  ;; Write real decode sidecars under `archive_linux/` and return unchained `quality_archived` event map.
+  (def mk-e2e-qarch ((ad str) (tag str) (qrid str) (row (map str any)) (csha str) (nll f64)) -> (map str any) !fs
+    (let* ((nf-sha (fb/write-f64-bin (sh/path-join ad (cat tag "_nll.bin")) (rep-f64 16 nll nil)))
+           (tf-sha (fb/write-u32-bin (sh/path-join ad (cat tag "_t1.bin")) (rep-i64 16 1 nil)))
+           (q (jobj! "quality_schedule" "decode-noninferiority" "prompt_length" 128 "gen_tokens" (fb/jn)
+                     "corpus_sha256" csha "reference_sha256" "ref_dec_h1" "mean_nll" nll
+                     "nonfinite_count" 0 "sampler_abort_count" 0 "top1_all" 1.0 "top1_nnt" 1.0
+                     "n_nnt" 16 "near_tie_disagreements_vs_fp32" 0 "non_near_tie_disagreements_vs_fp32" 0
+                     "excerpt_mean_nll" (fb/v-rep-f64 4 nll)
+                     "pos_nll_file" (cat "archive_linux/" tag "_nll.bin") "pos_nll_sha256" nf-sha
+                     "pos_top1_file" (cat "archive_linux/" tag "_t1.bin") "pos_top1_sha256" tf-sha))
+           (qrow (jput! row "row_id" qrid "workload" (fb/base-wl "fixed-continuation") "quality" q)))
+      (mk-mod-qarch ad tag qrid qrow (mk-e2e-qkf qrow csha))))
+
+  ;; Build 100 identical valid `vision_scores` entries for Vision cohort stale-pass-p tests.
+  (def mk-vis-scores-100 ((i i64) (acc (!vec any))) -> (vec any)
+    (if (fx>= i 100)
+      (let ((done acc)) done)
+      (mk-vis-scores-100 (fx+ i 1)
+        (put acc i (jobj! "image_index" i "valid" (fb/jt) "dim" 768
+                          "norm_nonzero" (fb/jt) "cosine_sim" 0.99995 "nonfinite" (fb/jf))))))
+
+  ;; Build exact canonical 25-key non-publishable `verdicts[]` projection (`qual` = "repair-invalidated" or "stale-pins").
+  (def mk-e2e-nonpub-verdict ((cid str) (sid str) (aid str) (crid str) (qual str)) -> (map str any)
+    (jobj! "metric" "decode" "ampk_row_id" aid "comparator_row_id" crid
+           "session_id" sid "headline_cohort_id" cid "verdict" "insufficient" "verdict_qualifier" qual
+           "win_ratio" (fb/jn) "loss_ratio" (fb/jn) "unadjusted_ratio" (fb/jn)
+           "win_band" (fb/jn) "loss_band" (fb/jn) "ci_method" (fb/jn) "ci_k" (fb/jn)
+           "paging_triggered_arm" (fb/jn) "paging_measured" (fb/jn) "placement_mismatched" (fb/jn)
+           "top1_nnt_diff" (fb/jn) "delta_nll" (fb/jn) "max_excerpt_delta_nll" (fb/jn)
+           "max_pos_nll_diff" (fb/jn) "max_prompt_nll_diff" (fb/jn)
+           "val_a" (fb/jn) "val_c" (fb/jn) "unit" (fb/jn)))
+
+  ;; Build canonical expected verdict object for a winning 100ms vs 120ms (ratio 1.2) decode cohort session.
+  (def mk-e2e-verdict ((cid str) (sid str) (aid str) (crid str)) -> (map str any)
+    (jput! (mk-e2e-nonpub-verdict cid sid aid crid "win")
+           "verdict" "win" "verdict_qualifier" (fb/jn)
+           "win_ratio" 1.2 "loss_ratio" 1.2 "unadjusted_ratio" 1.2
+           "win_band" (vec 1.2 1.2) "loss_band" (vec 1.2 1.2)
+           "ci_method" "exact-order-stat" "ci_k" 2
+           "paging_measured" (fb/jt) "placement_mismatched" (fb/jf)
+           "top1_nnt_diff" 0.0 "delta_nll" 0.0 "max_excerpt_delta_nll" 0.0 "max_pos_nll_diff" 0.0
+           "val_a" 100.0 "val_c" 120.0 "unit" "ms"))
+
+  ;; Render and write Light/Dark SVGs for `rdoc` into `sd`, returning the Light SVG text.
+  (def render-and-write-svgs ((gen-bin str) (ed str) (sd str) (tag str) (rdoc (map str any)))
+    -> str (!io !fs !fs-ro !exec)
+    (let* ((sr (fb/run-eval-batch gen-bin ed tag
+                 (list (jobj! "kind" "svg" "dark" (fb/jf) "platform" "linux" "source" "results_linux.json" "results" rdoc)
+                       (jobj! "kind" "svg" "dark" (fb/jt) "platform" "linux" "source" "results_linux.json" "results" rdoc))))
+           (lsvg (sj/jget-str (at sr 0) "svg" ""))
+           (dsvg (sj/jget-str (at sr 1) "svg" "")))
+      (write-file (sh/path-join sd "ml-mobile-linux-light.svg") lsvg)
+      (write-file (sh/path-join sd "ml-mobile-linux-dark.svg") dsvg)
+      lsvg))
+
+  ;; Prepend elements of `xs` onto `acc` in reverse order (O(N)).
+  (def- ev-rev-push ((xs (list (map str any))) (acc (list any))) -> (list any)
+    (if (null xs) acc (ev-rev-push (cdr xs) (cons (car xs) acc))))
+
+  ;; Flatten a list of event lists into a single event list in chronological order (O(N)).
+  (def- ev-flatten ((chunks (list (list (map str any)))) (acc (list any))) -> (list any)
+    (if (null chunks) (reverse acc) (ev-flatten (cdr chunks) (ev-rev-push (car chunks) acc))))
+
+  ;; Fill pre-allocated vector `v` from list `xs` starting at index `i` (O(N)).
+  (def- list->vec-fill ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) (let ((done v)) done) (list->vec-fill (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Flatten event chunks into a `(vec any)` in O(N) time.
+  (def ev-vec-of ((chunks (list (list (map str any))))) -> (vec any)
+    (let ((flat (ev-flatten chunks nil))) (list->vec-fill flat 0 (vec-make (len flat) (fb/jn)))))
+
+  ;; Return the `entry_sha256` of the last event in a non-empty event list.
+  (def ev-last-sha ((evs (list (map str any)))) -> str
+    (if (null (cdr evs)) (get (car evs) "entry_sha256") (ev-last-sha (cdr evs))))
+
+  ;; Lookup cohort entry `key` inside a replay batch result's `cohorts` map.
+  (def coh-of ((out any) (key str)) -> (map str any)
+    (sj/jget-map (sj/jget-map out "cohorts" (map)) key (map)))
+
+  ;; Tail loop populating `planned_sessions` entries (10 pairs each, pair IDs 1..10).
+  (def- mk-planned-loop ((sids (list str)) (i i64) (acc (!vec any))) -> (vec any)
+    (if (null sids)
+      (let ((done acc)) done)
+      (mk-planned-loop (cdr sids) (fx+ i 1)
+        (put acc i (jobj! "session_id" (car sids) "r_planned" 10 "planned_pair_ids" (fb/v-seq-int 10 1))))))
+
+  ;; Build a chained `cohort_registered` event.
+  (def ev-reg ((prev any) (cid str) (met str) (seq i64) (sids (list str))
+                (ca (map str any)) (cc (map str any)) (bf str) (bsha str)) -> (map str any)
+    (fb/chain-ev prev
+      (jobj! "event_type" "cohort_registered" "headline_cohort_id" cid "metric" met
+             "registration_seq" seq "s_planned" (len sids)
+             "planned_sessions" (mk-planned-loop sids 0 (vec-make (len sids) (fb/jn)))
+             "config_a" ca "config_c" cc "replay_bundle_file" bf "replay_bundle_sha256" bsha "waiver" "")))
+
+  ;; Build a chained `session_started` event.
+  (def ev-start ((prev any) (cid str) (met str) (sid str) (nonce str) (t0 str) (eng str)) -> (map str any)
+    (fb/chain-ev prev
+      (jobj! "event_type" "session_started" "headline_cohort_id" cid "metric" met
+             "session_id" sid "run_nonce" nonce "session_start_utc_ns" t0
+             "prestart_verified_engine_sha256" eng)))
+
+  ;; Build a chained `session_terminal` event (completed, archived_session_eligible=true).
+  (def- ev-term ((prev any) (cid str) (met str) (sid str) (nonce str) (t1 str) (af str) (tsha str)) -> (map str any)
+    (fb/chain-ev prev
+      (jobj! "event_type" "session_terminal" "headline_cohort_id" cid "metric" met
+             "session_id" sid "run_nonce" nonce "session_end_utc_ns" t1
+             "terminal_kind" "completed" "archived_session_eligible" (fb/jt)
+             "archive_file" af "terminal_evidence_sha256" tsha)))
+
+  ;; Build a chained `cohort_withdrawn` event.
+  (def ev-withdraw ((prev any) (cid str) (met str) (reason str) (nf str) (nsha str)) -> (map str any)
+    (fb/chain-ev prev
+      (jobj! "event_type" "cohort_withdrawn" "headline_cohort_id" cid "metric" met
+             "withdraw_reason" reason "withdraw_note_file" nf "withdraw_note_sha256" nsha)))
+
+  ;; Build a chained `integrity_repair` event.
+  (def ev-repair ((prev any) (target-sha str) (reason str) (nf str) (nsha str)) -> (map str any)
+    (fb/chain-ev prev
+      (jobj! "event_type" "integrity_repair" "target_entry_sha256" target-sha
+             "repair_reason" reason "repair_note_file" nf "repair_note_sha256" nsha)))
+
+  ;; Extract session IDs from a list of `(vec sid nonce af tsha)` session descriptors.
+  (def- sess-ids ((specs (list (vec any)))) -> (list str)
+    (if (null specs) nil (cons (at (car specs) 0) (sess-ids (cdr specs)))))
+
+  ;; Append chained `(session_started, session_terminal)` pairs for each session descriptor.
+  (def- mk-pass-sess-loop ((prev str) (cid str) (met str) (eng str) (tcur i64) (tstep i64)
+                           (specs (list (vec any))) (acc (list (map str any)))) -> (list (map str any))
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (es (ev-start prev cid met (at sp 0) (at sp 1) (str tcur) eng))
+             (et (ev-term (get es "entry_sha256") cid met (at sp 0) (at sp 1)
+                          (str (fx+ tcur tstep)) (at sp 2) (at sp 3))))
+        (mk-pass-sess-loop (get et "entry_sha256") cid met eng (fx+ tcur (fx* 2 tstep)) tstep
+                           (cdr specs) (cons et (cons es acc))))))
+
+  ;; Build an N-session passing cohort event chain (register + N start/terminal pairs) starting from `prev`.
+  (def mk-pass-cohort-evs ((prev str) (cid str) (met str) (seq i64) (t0 i64) (tstep i64)
+                            (a (map str any)) (c (map str any)) (bf str) (bsha str)
+                            (sess-specs (list (vec any)))) -> (list (map str any))
+    (let ((er (ev-reg prev cid met seq (sess-ids sess-specs) a c bf bsha)))
+      (mk-pass-sess-loop (get er "entry_sha256") cid met (get a "engine_sha256") t0 tstep sess-specs (list er))))
+
+  ;; Write 2 terminal archives for `rows = #(a1 c1 a2 c2)` and return the 5-event passing cohort chain.
+  (def stage-cohort2! ((ad str) (prev str) (cid str) (met str) (seq i64) (t0 i64) (tstep i64)
+                        (rows (vec any)) (bf str) (bsha str) (qids (vec any))
+                        (s1 str) (s2 str) (n1 str) (n2 str) (tf1 str) (tf2 str)) -> (list (map str any)) !fs
+    (let ((t1s (write-term-ev ad tf1 (at rows 0) (at rows 1) qids))
+          (t2s (write-term-ev ad tf2 (at rows 2) (at rows 3) qids)))
+      (mk-pass-cohort-evs prev cid met seq t0 tstep (at rows 0) (at rows 1) bf bsha
+                          (list (vec s1 n1 (cat "archive_linux/" tf1) t1s)
+                                (vec s2 n2 (cat "archive_linux/" tf2) t2s)))))
+
+  ;; Build a canonical 13-key `headline_cohorts[]` object (`ratio` is f64 or JSON null).
+  (def mk-hc ((cid str) (met str) (status str) (ri bool) (stale bool) (active bool) (seq i64) (ratio any))
+    -> (map str any)
+    (jobj! "headline_cohort_id" cid "metric" met "cohort_status" status
+           "repair_invalidated" (if ri (fb/jt) (fb/jf))
+           "stale_pins" (if stale (fb/jt) (fb/jf))
+           "active_headline" (if active (fb/jt) (fb/jf))
+           "registration_seq" seq "j_at_reg" 0
+           "voided_cohorts_count_for_k" 0 "voided_cohorts_count_total" 0
+           "median_win_ratio" ratio "min_win_ratio" ratio "max_win_ratio" ratio))
+
+  ;; Build a canonical `ampk-bench-v13` results document.
+  (def mk-rdoc ((head-sha str) (dev any) (rows (vec any)) (hcs (vec any)) (verdicts (vec any))) -> (map str any)
+    (jobj! "schema" "ampk-bench-v13" "cohorts_registry_head_sha256" head-sha
+           "device" dev "rows" rows "headline_cohorts" hcs "verdicts" verdicts))
+
+  ;; Build a `cohorts` `replay` batch evaluation spec.
+  (def mk-replay-spec ((files-dir str) (c (map str any)) (m (map str any)) (evs (vec any))
+                        (head-sha str) (rows (vec any)) (hcs (vec any)) (verdicts (vec any))) -> (map str any)
+    (jobj! "kind" "cohorts" "op" "replay" "files_dir" files-dir "corpus" c "models" m
+           "cohorts" (jobj! "events" evs)
+           "results" (jobj! "cohorts_registry_head_sha256" head-sha
+                            "rows" rows "headline_cohorts" hcs "verdicts" verdicts)))
+
+  ;; Build one `pins_digest` unit spec for R2-01/R2-02/R2-05/R3-01/R3-03 digest checks.
+  (def mk-pdig-spec ((c (map str any)) (m (map str any)) (ra (map str any)) (rc (map str any)) (metric str))
+    -> (map str any)
+    (jobj! "kind" "cohorts" "op" "pins_digest" "corpus" c "models" m "ra" ra "rc" rc "metric" metric))
+
+  ;; Stage a complete REAL on-disk ampk-bench-v13 bench dir (verified corpus, models pins, real quality sidecars,
+  ;; real ELF manifests, real corpus/models bundle snapshot, canonical verdicts[], headline_cohorts[], Light/Dark SVGs).
+  (def stage-real-e2e-dir ((gen-bin str) (ed str) (qa-nll f64) (bogus-pass bool)
+                            (mut-k bool) (drop-inblock bool) (drop-pin bool) (placeholder-c bool)
+                            (bundle-override (? (map str any))))
+    -> (map str any) (!io !fs !fs-ro !exec)
+    (with-paths! ed ((ad "archive_linux") (sd "svgs"))
+      (let* ((_ (sh/mkdir-p ad))
+             (_ (sh/mkdir-p sd))
+             (c0 (fb/mk-verified-corpus 4 4 4))
+             (c1 (if placeholder-c (rehash-corpus (put c0 "status" "placeholder")) c0))
+             (csha (get c1 "corpus_sha256"))
+             (m0 (fb/base-models-pins))
+             (m1 (if drop-pin (put m0 "workload_pins" (map)) m0))
+             (_ (write-json (sh/path-join ed "corpus.json") c1))
+             (_ (write-json (sh/path-join ed "models.json") m1))
+             (r0 (mk-dec-rows2 "e2e" "matched" 120000000 "matched_to_row_id"))
+             (a1-base (at r0 0)) (c1-base (at r0 1)) (a2 (at r0 2)) (c2 (at r0 3))
+             (a1 (cond
+                   (mut-k (jput-in! a1-base ("device" "name") "RogueHost99"))
+                   (drop-inblock (jput-in! a1-base ("timed_faults" "decode" "inblock") (fb/jn)))
+                   (t a1-base)))
+             (c1-r (if mut-k (put c1-base "device" (get a1 "device")) c1-base))
+             (bsha (fb/write-json-hashed (sh/path-join ad "bundle.json")
+                                         (if (null bundle-override) (jobj! "corpus" c1 "models" m1) bundle-override)))
+             (qids (vec "QA_E2E" "QC_E2E"))
+             (t1-obj0 (jobj! "ampk_row" a1 "comparator_row" c1-r "cited_quality_row_ids" qids))
+             (t1sha (fb/write-json-hashed (sh/path-join ad "t1.json")
+                                          (if bogus-pass (put t1-obj0 "quality_passed" (fb/jt)) t1-obj0)))
+             (t2sha (write-term-ev ad "t2.json" a2 c2 qids)))
+        (chain-let! (fb/jn)
+          ((e-qa (mk-e2e-qarch ad "qa" "QA_E2E" a1-base csha qa-nll))
+           (e-qc (mk-e2e-qarch ad "qc" "QC_E2E" c1-base csha 1.0)))
+          (let* ((cevs (mk-pass-cohort-evs (get e-qc "entry_sha256") "E2E" "decode" 1 1000 1000
+                                           a1-base c1-base "archive_linux/bundle.json" bsha
+                                           (list (vec "s1" "n1" "archive_linux/t1.json" t1sha)
+                                                 (vec "s2" "n2" "archive_linux/t2.json" t2sha))))
+                 (_ (write-json (sh/path-join ed "cohorts_linux.json")
+                                (jobj! "events" (ev-vec! e-qa e-qc (:list cevs)))))
+                 (rdoc (mk-rdoc (ev-last-sha cevs) (get a1-base "device") (vec a1 c1-r a2 c2)
+                                (vec (mk-hc "E2E" "decode" "pass" nil nil t 1 1.2))
+                                (vec (mk-e2e-verdict "E2E" "s1" "e2e_a1" "e2e_c1"))))
+                 (_ (write-json (sh/path-join ed "results_linux.json") rdoc))
+                 (_ (render-and-write-svgs gen-bin ed sd "e2e_svg" rdoc)))
+            rdoc))))))
