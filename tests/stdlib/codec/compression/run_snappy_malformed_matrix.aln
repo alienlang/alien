@@ -1,0 +1,118 @@
+#!/usr/bin/env alien-run
+;;; Builds the Snappy malformed-input matrix at -O1, -O2 and -Os and
+;;; runs each build with a normal nursery and a 64 KiB one. The same
+;;; suite then compiles for compact Wasm32 and for AArch64, and it runs
+;;; on whichever of Node and qemu-aarch64 the host actually has.
+;;;
+;;; Cross-target builds happen even when a runtime is missing, because a
+;;; compile failure is worth catching on any host. A missing runtime
+;;; prints [SKIP] and downgrades the verdict, rather than letting the
+;;; native checks speak for a target that never executed.
+;;;
+;;; Usage: run_snappy_malformed_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Runs one bounded command and requires exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (at r 1)
+      (error (cat "snappy malformed matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; The suite this runner builds, relative to the repository root.
+(def- suite-file () -> str "tests/stdlib/codec/compression/snappy_malformed_matrix_test.aln")
+
+;; What --call main prints, quotes included, for the pinned case count.
+(def- marker () -> str "\"SNAPPY_MALFORMED_MATRIX_OK 759 cases ALL_TESTS_PASSED\"")
+
+;; Runs one native build's main with both nursery sizes.
+(def- profile ((bin str)) -> bool (!fs-ro !exec)
+  (and (fx> (len (check (list bin "--call" "main") (marker))) 0)
+       (fx> (len (check (list bin "--gc-size" "65536" "--call" "main") (marker))) 0)))
+
+;; Compiles one optimizer profile into dir and returns its path.
+(def- build ((alien str) (dir str) (opt str) (name str)) -> str (!fs-ro !exec)
+  (let* ((bin (sh/path-join dir name))
+         (_b (check (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                          "--file" (suite-file) "--bin" bin)
+                    nil)))
+    bin))
+
+;; Node WASI loader for the compact build. It forwards fd_write through
+;; a wrapper, which keeps Node away from its native fast-callback GC
+;; crash, and it turns a recorded Alien error into a failing exit.
+(def- wasi-loader () -> str
+  (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+       "const w=new WASI({version:'preview1',args:[p],env:{}});"
+       "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+       "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+       "WebAssembly.instantiate(fs.readFileSync(p),imps)"
+       ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+       "const lp=e.alien_last_error?e.alien_last_error():0;"
+       "if(lp){const m=new Uint8Array(e.memory.buffer);"
+       "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+       "process.exitCode=rc;})"
+       ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n"))
+
+;; Builds the compact Wasm32 module and runs it under Node when present.
+;; The wrapper only prints what main returns, so the module runs the
+;; same cases as the native builds.
+(def- wasm ((alien str) (dir str) (node (? str))) -> bool (!fs !fs-ro !exec)
+  (let* ((src (read-file (suite-file)))
+         (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                    "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))
+         (wsrc (sh/path-join dir "snappy_malformed_wasi.aln"))
+         (loader (sh/path-join dir "run_wasi.cjs"))
+         (out (sh/path-join dir "snappy_malformed.wasm"))
+         (_s (write-file wsrc wrap))
+         (_l (write-file loader (wasi-loader)))
+         (_b (check (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact"
+                          "--wasm-no-tail-call" "--wasm-strip" "--strict-types" "--caps" "io"
+                          "--lib-dir" "lib" "--file" wsrc "--out-obj" out)
+                    nil)))
+    (and (sh/file-p out)
+         (if (null node) t
+           (fx> (len (check (list node "--single-threaded" loader out)
+                            "SNAPPY_MALFORMED_MATRIX_OK 759 cases ALL_TESTS_PASSED")) 0)))))
+
+;; Builds the AArch64 binary and runs it under qemu-aarch64 when present.
+(def- aarch64 ((alien str) (dir str) (qemu (? str))) -> bool (!fs-ro !exec)
+  (let* ((bin (sh/path-join dir "snappy_malformed_a64"))
+         (_b (check (list alien "-O2" "--target" "aarch64-linux" "--strict-types"
+                          "--caps" "none" "--lib-dir" "lib" "--file" (suite-file)
+                          "--bin" bin)
+                    nil)))
+    (and (sh/file-p bin)
+         (if (null qemu) t (fx> (len (check (list qemu bin "--call" "main") (marker))) 0)))))
+
+;; Compiles and runs every profile this host can execute.
+(def- suite ((alien str) (dir str) (node (? str)) (qemu (? str))) -> bool (!fs !fs-ro !exec !try)
+  (let* ((b1 (build alien dir "-O1" "o1"))
+         (b2 (build alien dir "-O2" "o2"))
+         (bs (build alien dir "-Os" "os")))
+    (and (profile b1) (profile b2) (profile bs)
+         (wasm alien dir node)
+         (aarch64 alien dir qemu))))
+
+;; CLI entry point. Missing runtimes print [SKIP] here, where the verdict
+;; can still account for them.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (node (sh/sys-which "node"))
+         (qemu (sh/find-qemu-aarch64)))
+    (cond ((not (fx= (len args) 2))
+           (progn (print "usage: run_snappy_malformed_matrix.aln ALIEN SCRATCH") 2))
+          ((null (sh/sys-which "timeout"))
+           (progn (tk/skip-suite! "snappy malformed matrix" "timeout not found") 0))
+          (t (let* ((_n (if (null node)
+                          (print "[SKIP] snappy malformed compact wasm32 run: node not found") nil))
+                    (_q (if (null qemu)
+                          (print "[SKIP] snappy malformed aarch64 run: qemu-aarch64 not found") nil))
+                    (_m (sh/mkdir-p (car (cdr args))))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "snappy-malformed"
+                          (lambda ((dir str)) (suite (car args) dir node qemu)))))
+               (if ok (progn (print (if (and node qemu) "PASSED" "PASSED-WITH-SKIPS"))
+                             (print "SNAPPY_MALFORMED_RUNNER_OK") 0) 1))))))
