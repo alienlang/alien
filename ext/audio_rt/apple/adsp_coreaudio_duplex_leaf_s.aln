@@ -1,0 +1,96 @@
+;;; Typed Alien-S policy for the CoreAudio duplex callback. The C bridge owns
+;;; pointer extraction, gate admission/release, FIFO transfer and indirect calls.
+
+;; Pack the four channel counts without silently truncating invalid counts.
+(def adsp_s_cad_dims ((cap i64) (far i64) (spk i64) (send i64)) -> i64
+  (if (u> (bit-or (bit-or cap far) (bit-or spk send)) 255) (return -1))
+  (return (bit-or (bit-or cap (shl far 8)) (bit-or (shl spk 16) (shl send 24)))))
+
+;; Clear the inert context after the bridge frees its scratch buffers.
+(def adsp_s_cad_clear ((ctx (slice u8 mut))) -> i64
+  (slice-memset! ctx 0 0 (len ctx))
+  (return 0))
+
+;; Only a positive in-range frame count needs the speaker descriptors validated.
+(def adsp_s_cad_frame_check ((frames i64) (h_max i64)) -> i64
+  (if (u> frames h_max) (return -10874))
+  (return (if (= frames 0) 0 1)))
+
+;; Count an unready callback without opening the gate or touching audio.
+(def adsp_s_cad_unready ((stats (slice u8 mut))) -> i64
+  (if (>= (len stats) 96) (atomic-xadd-u64! stats 8 1 :relaxed))
+  (return -10863))
+
+;; Plan a rejected callback: low word is OSStatus, high word is 0 for no
+;; buffer access, 1 for zeroing valid buffers, 2 for zeroing and setting silence.
+(def adsp_s_cad_reject ((act i64) (err i64) (frames i64)) -> i64
+  (let* ((closed_ok i64 (if (= act 4) 1 0))
+         (rc i64 (if (= closed_ok 1) 0 (if (and (= act 1) (= err 0)) -10863 err)))
+         (silence i64 (if (= act 3) 1 (if (and (= closed_ok 1) (> frames 0)) 2 0))))
+    (return (bit-or (shl silence 32) (bit-and rc 4294967295)))))
+
+;; Publish the SDK silence bit after any requested buffer writes.
+(def adsp_s_cad_reject_finish ((flags (ptr u32 mut)) (plan i64)) -> i64
+  (if (and (= (shr plan 32) 2) (not (ptr-null? flags)))
+    (ptr-put-u32! flags 0 (bit-or (ptr-load-u32 flags 0) 16)))
+  (return (sar (shl plan 32) 32)))
+
+;; Preserve admission-side counter and gap ordering. Return 0 to render,
+;; 1 to exit immediately, or 2 to zero the valid speaker buffers and exit.
+(def adsp_s_cad_admit ((stats (slice u8 mut)) (dstats (slice u8 mut)) (gate (ptr u32 mut))
+                      (err i64) (frames i64) (took_gap i64) (ts_gap i64)) -> i64
+  (if (and (!= ts_gap 0) (>= (len dstats) 48))
+    (atomic-xadd-u64! dstats 24 1 :relaxed))
+  (if (or (!= err 0) (and (= frames 0) (or (!= took_gap 0) (!= ts_gap 0))))
+    (atomic-fetch-or-u32! gate 0 4 :relaxed))
+  (if (!= err 0)
+    (progn
+      (if (>= (len stats) 96) (atomic-xadd-u64! stats (if (= err -50) 40 32) 1 :relaxed))
+      (return (if (= err -50) 2 1))))
+  (return (if (= frames 0) 1 0)))
+
+;; Clean failed capture planes, preserve the next gate gap, and choose the
+;; shared validity-fill mode (all invalid, all valid, or invalid frame zero).
+(def adsp_s_cad_capture ((cap (slice u8 mut)) (dstats (slice u8 mut)) (gate (ptr u32 mut))
+                        (frame0 (ptr u32 mut)) (frames i64) (h_max i64) (chans i64)
+                        (failed i64) (took_gap i64) (ts_gap i64)) -> i64
+  (if (!= failed 0)
+    (progn
+      (if (>= (len dstats) 48) (atomic-xadd-u64! dstats 0 1 :relaxed))
+      (let ((c i64 0))
+        (while (< c chans)
+          (slice-memset! cap (* (* c h_max) 4) 0 (* frames 4))
+          (set! c (+ c 1))))
+      (atomic-fetch-or-u32! gate 0 4 :relaxed)
+      (ptr-put-u32! frame0 0 0)
+      (return 0)))
+  (let ((gap i64 (if (or (!= took_gap 0) (!= ts_gap 0)) 1 0)))
+    (ptr-put-u32! frame0 0 (- 1 gap))
+    (return (+ 1 gap))))
+
+;; Bound each indirect kernel call by its maximum frame count.
+(def adsp_s_cad_chunk ((frames i64) (done i64) (max_frames i64)) -> i64
+  (let ((left i64 (- frames done)))
+    (return (if (< left max_frames) left max_frames))))
+
+;; Remember a kernel failure and select every previously validated speaker channel.
+(def adsp_s_cad_chunk_failed ((stats (slice u8 mut)) (gate (ptr u32 mut)) (spk i64)) -> i64
+  (atomic-fetch-or-u32! gate 0 4 :relaxed)
+  (if (>= (len stats) 96) (atomic-xadd-u64! stats 48 1 :relaxed))
+  (return (- (shl 1 spk) 1)))
+
+;; Count dropped send frames, publish the SDK silence bit, and count completed
+;; frames before the C bridge releases the callback gate.
+(def adsp_s_cad_finish ((stats (slice u8 mut)) (dstats (slice u8 mut)) (flags (ptr u32 mut))
+                       (done i64) (pushed i64) (chunk_err i64)) -> i64
+  (if (and (>= (len dstats) 48) (< pushed done))
+    (atomic-xadd-u64! dstats 16 (- done pushed) :relaxed))
+  (if (not (ptr-null? flags))
+    (let ((old i64 (ptr-load-u32 flags 0)))
+      (ptr-put-u32! flags 0
+                    (if (and (!= chunk_err 0) (= done 0)) (bit-or old 16) (bit-and old 4294967279)))))
+  (if (>= (len stats) 96)
+    (progn
+      (atomic-xadd-u64! stats 0 1 :relaxed)
+      (if (> done 0) (atomic-xadd-u64! stats 72 done :relaxed))))
+  (return 0))

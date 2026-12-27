@@ -1,0 +1,186 @@
+;;; Compare the live C-ABI leaves with the pre-migration callback rules.
+
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+(extern-c dims "adsp_s_cad_dims" ((cap i64) (far i64) (spk i64) (send i64)) -> i64)
+(extern-c clear-context "adsp_s_cad_clear" ((ctx c-ptr) (n i64)) -> i64)
+(extern-c frame-check "adsp_s_cad_frame_check" ((frames i64) (h_max i64)) -> i64)
+(extern-c unready "adsp_s_cad_unready" ((stats c-ptr) (size i64)) -> i64)
+(extern-c reject "adsp_s_cad_reject" ((act i64) (err i64) (frames i64)) -> i64)
+(extern-c reject-finish "adsp_s_cad_reject_finish" ((flags c-ptr) (plan i64)) -> i64)
+(extern-c admit "adsp_s_cad_admit"
+  ((stats c-ptr) (size i64) (dstats c-ptr) (dsize i64) (gate c-ptr)
+   (err i64) (frames i64) (took_gap i64) (ts_gap i64)) -> i64)
+(extern-c capture "adsp_s_cad_capture"
+  ((cap c-ptr) (size i64) (dstats c-ptr) (dsize i64) (gate c-ptr) (frame0 c-ptr)
+   (frames i64) (h_max i64) (chans i64) (failed i64) (took_gap i64) (ts_gap i64)) -> i64)
+(extern-c chunk "adsp_s_cad_chunk" ((frames i64) (done i64) (max_frames i64)) -> i64)
+(extern-c chunk-failed "adsp_s_cad_chunk_failed" ((stats c-ptr) (size i64) (gate c-ptr) (spk i64)) -> i64)
+(extern-c finish "adsp_s_cad_finish"
+  ((stats c-ptr) (size i64) (dstats c-ptr) (dsize i64) (flags c-ptr) (done i64) (pushed i64) (err i64)) -> i64)
+
+;; Exercise u32 boundaries among pseudorandom values.
+(def- channel ((n i64) (random i64)) -> i64
+  (cond ((= n 0) 0) ((= n 1) 31) ((= n 2) 32) ((= n 3) 255) ((= n 4) 256)
+        ((= n 5) 4294967295) (t (fxmod random 256))))
+
+;; Compare the selected validation path and all four channel bytes.
+(def- config-ok ((i i64) (random i64)) -> bool !ffi
+  (let* ((frames (cond ((= (fxmod i 7) 0) 0) ((= (fxmod i 7) 1) 4096)
+                       ((= (fxmod i 7) 2) 4294967295) (t (fxmod random 4098))))
+         (ceiling (if (= (fxmod i 2) 0) 4096 (fxmod (fxshr random 8) 4097)))
+         (cap (channel (fxmod i 17) random))
+         (far (channel (fxmod (fx/ i 3) 19) (fxshr random 6)))
+         (spk (channel (fxmod (fx/ i 7) 23) (fxshr random 13)))
+         (send (channel (fxmod (fx/ i 11) 29) (fxshr random 20)))
+         (packed (if (or (> cap 255) (> far 255) (> spk 255) (> send 255)) -1
+                     (+ cap (* far 256) (* spk 65536) (* send 16777216)))))
+    (and (= (dims cap far spk send) packed)
+         (= (frame-check frames ceiling) (cond ((> frames ceiling) -10874) ((= frames 0) 0) (t 1))))))
+
+;; Select each actual rejection decision and its corresponding validation status.
+(def- rejection-ok ((p int) (i i64) (random i64)) -> bool !ffi
+  (let* ((act (+ 1 (fxmod i 4)))
+         (err (cond ((= act 2) -10874) ((= act 3) -50)
+                    ((and (= act 1) (= (fxmod i 5) 0)) -50)
+                    ((and (= act 1) (= (fxmod i 7) 0)) -10874) (t 0)))
+         (frames (if (= (fxmod (fx/ i 4) 3) 0) 0 (+ 1 (fxmod random 4096))))
+         (flags (if (= (fxmod i 11) 0) 0 p))
+         (silence (if (and (= act 4) (> frames 0)) 1 0))
+         (action (cond ((= act 3) 1) ((= silence 1) 2) (t 0)))
+         (status (if (and (= act 1) (= err 0)) -10863 err))
+         (plan (reject act err frames)))
+    (ffi-write-i32 p 0 random)
+    (and (= (fxshr plan 32) action)
+         (= (reject-finish flags plan) status)
+         (= (ffi-read-u32 p 0) (if (and (not (= flags 0)) (= silence 1)) (fxor random 16) random)))))
+
+;; Compare all stats bytes, including padding and counters unrelated to the operation.
+(def- admission-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
+  (let* ((st (if (= (fxmod i 5) 0) 0 p))
+         (ds (if (= (fxmod i 7) 0) 0 (+ p 96)))
+         (gate (+ p 144))
+         (old (fxmod random 8))
+         (frames (if (= (fxmod i 3) 0) 0 (+ 1 (fxmod random 4096))))
+         (err (cond ((= (fxmod i 9) 0) -50) ((= (fxmod i 13) 0) -10874) (t 0)))
+         (ts (fxmod (fxshr random 5) 2))
+         (took (fxmod (fxshr random 11) 2)))
+    (ffi-memset p 0 148) (ffi-memset ref 0 148)
+    (ffi-write-i32 gate 0 old)
+    (ffi-write-i32 ref 144 (if (or (not (= err 0)) (and (= frames 0) (> (+ ts took) 0))) (fxor old 4) old))
+    (if (not (= st 0))
+        (progn
+          (ffi-write-u64 ref 8 1)
+          (if (= err -50) (ffi-write-u64 ref 40 1))
+          (if (= err -10874) (ffi-write-u64 ref 32 1))))
+    (if (and (not (= ds 0)) (= ts 1)) (ffi-write-u64 ref 120 1))
+    (and (= (unready st (if (= st 0) 0 96)) -10863)
+         (= (admit st (if (= st 0) 0 96) ds (if (= ds 0) 0 48) gate err frames took ts)
+            (cond ((= err -50) 2) ((or (= err -10874) (= frames 0)) 1) (t 0)))
+         (= (compare p ref 148) 0))))
+
+;; Zero just the active frame prefix of each capture plane in the reference buffer.
+(def- reference-cap ((p int) (chans i64) (h_max i64) (frames i64) (ch i64)) -> i64 !ffi
+  (if (= ch chans)
+      0
+      (progn
+        (ffi-memset (+ p (* ch h_max 4)) 0 (* frames 4))
+        (reference-cap p chans h_max frames (+ ch 1)))))
+
+;; Check capture failure and both gap sources against the old validity rules.
+(def- capture-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
+  (let* ((ds (if (= (fxmod i 7) 0) 0 p))
+         (gate (+ p 48))
+         (diag (+ p 52))
+         (data (+ p 56))
+         (h_max (+ 1 (fxmod random 16)))
+         (frames (+ 1 (fxmod (fxshr random 7) h_max)))
+         (chans (+ 1 (fxmod (fxshr random 13) 30)))
+         (failed (if (= (fxmod i 3) 0) -50 0))
+         (took (fxmod i 2))
+         (ts (fxmod (fx/ i 3) 2))
+         (mode (cond ((not (= failed 0)) 0) ((> (+ took ts) 0) 2) (t 1)))
+         (bytes (* chans h_max 4)))
+    (ffi-memset p 165 (+ 56 bytes 8))
+    (ffi-memset ref 165 (+ 56 bytes 8))
+    (ffi-write-i32 p 48 1)
+    (ffi-write-i32 ref 48 (if (= failed 0) 1 5))
+    (ffi-write-i32 ref 52 (if (= mode 1) 1 0))
+    (if (not (= failed 0))
+        (progn
+          (if (not (= ds 0)) (ffi-write-u64 ref 0 4))
+          (reference-cap (+ ref 56) chans h_max frames 0)))
+    (if (not (= ds 0)) (ffi-write-u64 p 0 3))
+    (if (and (not (= ds 0)) (= failed 0)) (ffi-write-u64 ref 0 3))
+    (and (= (capture data bytes ds (if (= ds 0) 0 48) gate diag frames h_max chans failed took ts) mode)
+         (= (compare p ref (+ 56 bytes 8)) 0))))
+
+;; Verify chunk limits, all output channels on failure, and completion accounting.
+(def- finish-ok ((p int) (ref int) (i i64) (random i64)) -> bool !ffi
+  (let* ((st (if (= (fxmod i 5) 0) 0 p))
+         (sn (if (= st 0) 0 96))
+         (ds (if (= (fxmod i 7) 0) 0 (+ p 96)))
+         (dn (if (= ds 0) 0 48))
+         (flags (if (= (fxmod i 11) 0) 0 (+ p 148)))
+         (err (if (= (fxmod i 3) 0) 0 -1))
+         (frames (+ 1 (fxmod random 4096)))
+         (done (if (= (fxmod i 4) 0) 0 (fxmod (fxshr random 10) frames)))
+         (pushed (fxmod (fxshr random 16) (+ done 1)))
+         (limit (if (= (fxmod i 2) 0) 64 (+ 1 (fxmod (fxshr random 12) 4096))))
+         (spk (+ 1 (fxmod i 32)))
+         (silence (and (not (= err 0)) (= done 0)))
+         (old (if (= (fxmod i 2) 0) (fxor random 16) random))
+         (expected
+           (cond
+             ((= flags 0) old)
+             (silence (fxor old 16))
+             (t (fxand old 4294967279)))))
+    (ffi-memset p 0 152)
+    (ffi-memset ref 0 152)
+    (ffi-write-i32 p 144 3)
+    (ffi-write-i32 ref 144 (if (= err 0) 3 7))
+    (ffi-write-i32 p 148 old)
+    (ffi-write-i32 ref 148 expected)
+    (if (not (= st 0))
+        (progn
+          (ffi-write-u64 ref 0 1)
+          (ffi-write-u64 ref 72 done)
+          (if (not (= err 0)) (ffi-write-u64 ref 48 1))))
+    (if (not (= ds 0)) (ffi-write-u64 ref 112 (- done pushed)))
+    (and (= (chunk frames done limit) (if (> (+ done limit) frames) (- frames done) limit))
+         (or (= err 0) (= (chunk-failed st sn (+ p 144) spk) (- (fxshl 1 spk) 1)))
+         (= (finish st sn ds dn flags done pushed err) 0)
+         (= (compare p ref 152) 0))))
+
+;; Check the context reset preserves the canary at the end of the slice.
+(def- clear-ok ((p int) (ref int) (random i64)) -> bool !ffi
+  (let ((count (fxmod random 321)))
+    (ffi-memset p 77 328) (ffi-memset ref 77 328)
+    (ffi-memset ref 0 count)
+    (and (= (clear-context p count) 0) (= (compare p ref 328) 0))))
+
+;; Identify the first failed operation so a mutation can only count as a parity failure.
+(def- run-cases ((p int) (ref int) (i i64) (seed i64)) -> i64 (!ffi !io)
+  (if (= i 3072)
+      (progn (print "3072 cases matched") 0)
+      (let* ((random (fxand (+ (* seed 1664525) 1013904223) 4294967295))
+             (mismatch (cond ((not (config-ok i random)) "config")
+                             ((not (rejection-ok p i random)) "rejection")
+                             ((not (admission-ok p ref i random)) "admission")
+                             ((not (capture-ok p ref i random)) "capture")
+                             ((not (finish-ok p ref i random)) "finish")
+                             ((not (clear-ok p ref random)) "context reset")
+                             (t nil))))
+        (if (null mismatch)
+            (run-cases p ref (+ i 1) random)
+            (progn (print (cat "mismatch " mismatch " " (str i))) 1)))))
+
+;; Allocate two aligned buffers for leaves and the reference.
+(def main () -> i64 (!ffi !io)
+  (let ((p (alloc 1 4096)))
+    (if (= p 0)
+        2
+        (let ((outcome (run-cases p (+ p 2048) 0 4321)))
+          (release p)
+          outcome))))

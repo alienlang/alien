@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The CoreAudio duplex callback delegates admission, capture gaps, chunk limits and completion accounting to
+  verified Typed Alien-S leaves. The native suite checks 3,072 cases and eight planted faults.
+  Compared with the previous C implementation, the callback took about 4-5% longer in unpinned 16- and
+  64-frame measurements and the combined `.text` grew about 38-42%, with callers now required to generate
+  `adsp_coreaudio_duplex_leaf_s.h` and link `adsp_coreaudio_duplex_leaf_s.o`.
+
+
 - The parallel handoff test accounts for transparent huge pages faulted during pool startup and keeps its
   30 MiB budget for the measured batch run. The AArch64 ACR mobile test builds and audits objects without a
   glibc cross sysroot and fails closed if a partial sysroot or toolchain fails.

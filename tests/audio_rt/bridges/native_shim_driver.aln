@@ -1,4 +1,4 @@
-;;; tests/audio_rt/native_shim_driver.aln -- Pure-Alien comprehensive section 8.1, 8.2, 8.5, 8.6,
+;;; tests/audio_rt/bridges/native_shim_driver.aln -- Pure-Alien comprehensive section 8.1, 8.2, 8.5, 8.6,
 ;;; and lock-free hot-swap rack (`adsp_swap_rack`) certification suite against a real Alien kernel.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
 ;;; with the Pure-Alien vtable and pthread bridge in tests/audio_rt/bridges/native_shim_bridge.aln.

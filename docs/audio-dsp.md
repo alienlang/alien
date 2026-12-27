@@ -289,6 +289,19 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -std=c11 -O2 \
   -Iext/audio_rt -I<out> -c ext/audio_rt/apple/adsp_auv3_render_c.c -o <out>/adsp_auv3_render_c.o
 ```
 
+For the Apple Silicon macOS CoreAudio duplex shim, generate its additional
+header and object in the same output directory as the shared leaves.
+
+```bash
+out=build/coreaudio-duplex
+mkdir -p "$out"
+build/alien --alien-s --hidden -O2 --verify-ir \
+  --target aarch64-apple-darwin --minos 14.0 \
+  --file ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln \
+  --out-obj "$out/adsp_coreaudio_duplex_leaf_s.o" \
+  --emit-header "$out/adsp_coreaudio_duplex_leaf_s.h"
+```
+
 `--hidden` matters. Without it the generated header drops the hidden-visibility pragma, and a shared plugin
 grows PLT entries for leaves that should stay private. The shims include the generated headers with angle
 brackets, so the C compiler only finds them on the include path you give it: a build that forgot the
@@ -327,7 +340,12 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
   generates for it, as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared
   plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers unless
   `ADSP_USE_WIN64_COFF_OBJ` is defined.
-- **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
+- **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)** provides a HAL / RemoteIO render shim and a
+  full-duplex capture and render engine (`adsp_coreaudio_duplex.{h,c}`) that pulls element 1 capture on the
+  render clock, checks `mSampleTime` continuity, and drives the capture-validity bus into `W9`.
+  Build the duplex shim with the generated `adsp_coreaudio_duplex_leaf_s.h` on its include path and link
+  `adsp_coreaudio_duplex_leaf_s.o` alongside the shared leaves.
+
   Compile [`adsp_coreaudio_host_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln)
   for the matching Apple target. This command builds the macOS arm64 leaf.
 
@@ -405,7 +423,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (81 suites: 39 pure and 42 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (82 suites: 39 pure and 43 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself
