@@ -92,12 +92,68 @@
         b
         (stub-all (splice text (car (cdr b)) (cdr (cdr b)) (stub-region (car names))) (cdr names))))))
 
-;; Build the live compiler at out from the assembled source with every shard stubbed out plus the generator.
+;; Classify host OS and CPU from `uname -s` and `uname -m` into "x86-64", "aarch64", "aarch64-apple-darwin", or nil.
+(def host-gen-target (os arch)
+  (cond
+    ((and (equal os "Linux") (equal arch "x86_64")) "x86-64")
+    ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64"))) "aarch64")
+    ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
+    (t nil)))
+
+;; Detect the host target used to compile and execute the live template generator.
+(def detect-host-target () (!exec)
+  (let* ((us (sh/exec-cmd (list "uname" "-s") ""))
+         (um (sh/exec-cmd (list "uname" "-m") ""))
+         (os (if (fx= (at us 0) 0) (s/trim (at us 1)) ""))
+         (arch (if (fx= (at um 0) 0) (s/trim (at um 1)) ""))
+         (tgt (host-gen-target os arch)))
+    (if (null tgt) (cons nil (cat "unsupported host for template generator: " os " " arch)) (cons t tgt))))
+
+;; Minimal Mach-O CLI entrypoint for the Darwin live generator; supports only xa-air-m4b-gen-templates-to.
+(def darwin-live-main-src ()
+  (cat
+    "(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)\n"
+    "  (let ((av (cdr (sys-argv))))\n"
+    "    (cond\n"
+    "      ((and (fx= (len av) 4)\n"
+    "            (equal (nth 0 av) \"--call\")\n"
+    "            (equal (nth 1 av) \"xa-air-m4b-gen-templates-to\")\n"
+    "            (equal (nth 2 av) \"--args\"))\n"
+    "       (let ((xs (parse-lisp (nth 3 av))))\n"
+    "         (if (and (pairp xs) (null (cdr xs)) (pairp (car xs))\n"
+    "                  (stringp (car (car xs))) (null (cdr (car xs))))\n"
+    "           (progn (xa-air-m4b-gen-templates-to (car (car xs))) 0)\n"
+    "           (progn (print-err \"ERROR: invalid --args for xa-air-m4b-gen-templates-to\") 2))))\n"
+    "      (t (progn (print-err \"ERROR: Darwin live generator supports only xa-air-m4b-gen-templates-to\") 2)))))\n"))
+
+;; Compile and link the live template generator natively on Darwin arm64 Mach-O.
+(def build-live-darwin (comp src tmp out) (!fs !exec)
+  (let* ((main-src (sh/path-join tmp "live_main.aln"))
+         (manifest (sh/path-join tmp "live.manifest"))
+         (obj (sh/path-join tmp "live.o"))
+         (minos (env-nonempty "MACOS_MINOS" "14.0"))
+         (cc (env-nonempty "CC" "cc"))
+         (_w1 (write-file main-src (darwin-live-main-src)))
+         (_w2 (write-file manifest (cat src "\n" main-src "\n")))
+         (c (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--"
+                               "--target" "aarch64-apple-darwin" "--minos" minos
+                               "--aln-manifest" manifest "--out-obj" obj) "")))
+    (if (not (fx= (at c 0) 0))
+      c
+      (sh/exec-cmd (list cc "-arch" "arm64" (cat "-mmacosx-version-min=" minos)
+                         obj "-o" out "-lpthread" "-lm") ""))))
+
+;; Build the live compiler at out for the current host from the stubbed source plus the generator.
 (def build-live (comp stubbed tmp out) (!fs !exec)
-  (let ((src (sh/path-join tmp "live.aln")))
-    (progn
-      (write-file src (bytes-concat (list stubbed "\n" (read-file (gen-source)))))
-      (tk/compile-aln comp "x86-64" nil src out))))
+  (let ((src (sh/path-join tmp "live.aln"))
+        (host (detect-host-target)))
+    (if (not (car host))
+      (vec 2 "" (cdr host))
+      (progn
+        (write-file src (bytes-concat (list stubbed "\n" (read-file (gen-source)))))
+        (if (equal (cdr host) "aarch64-apple-darwin")
+          (build-live-darwin comp src tmp out)
+          (tk/compile-aln comp (cdr host) nil src out))))))
 
 ;; Read one generated shard region and check that it holds nothing outside its markers.
 ;; Returns (t . region) or (nil . message).
