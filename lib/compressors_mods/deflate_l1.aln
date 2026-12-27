@@ -288,7 +288,7 @@
               (d (fxand (fx- ent old) 2147483647))
               (x0 (if (and (fx= (fxshr (fx- d 1) 15) 0) (fx<= d i)) (u64-xor (bytes-u64-at s (fx- i d)) w64) 1)))
          (if (u64= (u64-and x0 4294967295) 0)
-           (let* ((bl (if (not (u64= x0 0)) (fxshr (i64-ctz x0) 3) (h/match-len-258 s (fx- i d) i 8)))
+           (let* ((bl (if (not (u64= x0 0)) (fxshr (i64-ctz x0) 3) (h/match-word s (fx- i d) i 0 8 (h/match-word s (fx- i d) i 0 16 (h/match-word s (fx- i d) i 0 24 (h/match-len-258 s (fx- i d) i 32))))))
                   (k1 (h5-key (u64-shr w64 8)))
                   ((w2 !i32-vec) (i32-vec-set w1 (fx+ 4608 (fxand ns 8191)) (pack-train-tok w1 bl d)))
                   ((w3 !i32-vec) (i32-vec-set w2 (key-slot k1) (key-ent k1 (fx+ i 1)))))
