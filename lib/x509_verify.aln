@@ -324,8 +324,8 @@
   (def- chain-work-budget () -> i64 32768)
 
   ;; Work units charged for one signature check under pub, calibrated to measured verify cost: RSA scales with
-  ;; modulus size and exponent length, BigInt P-384/P-521 ECDSA is about 10x/20x the fixed-limb P-256 path,
-  ;; and ML-DSA-44/65/87 verification costs roughly 1 to 2 ms.
+  ;; modulus size and exponent length, P-384 (field VM) and P-521 (BigInt) ECDSA are charged about 10x and 20x the
+  ;; P-256 path, and ML-DSA-44/65/87 verification costs roughly 1 to 2 ms.
   (def- sig-work-cost ((pub xext/X509PublicKey)) -> i64
     (match pub
       ((xext/PkRsa _n e bits) (xcrypto/rsa-verify-work-units bits e))

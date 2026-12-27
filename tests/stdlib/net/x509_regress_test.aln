@@ -6,7 +6,7 @@
 ;;; NameConstraints subtrees (H2), SHA-1 RSA-PSS policy (M1), constant-time P-256 base
 ;;; multiplication (M2), last-'@' email constraints (M3), single-label CN constraints (M4),
 ;;; and the LOW findings (truncated ECDSA digests, negative DER INTEGERs, repeated
-;;; NameConstraints fields).
+;;; NameConstraints fields), plus ECDSA P-384 verification edge cases (doubling, infinity, zero u1, r wrap).
 
 (import result :as r)
 (import crypto :as crypto)
@@ -360,6 +360,120 @@
     (->> fails
       (chk (and (vecp r384) (eq (at r384 0) 'ok)) "low: P-384 all-zero 64-byte digest does not raise")
       (chk (and (vecp r521) (eq (at r521 0) 'ok)) "low: P-521 all-zero 66-byte digest does not raise"))))
+
+;; One P-384 ECDSA vector: label, SEC1 public key, digest, r, s (hex) and the expected verdict.
+(struct P384Case (label str) (pub str) (digest str) (r str) (s str) (want bool))
+
+;; P-384 group-law and reduction edge cases, generated with an independent reference implementation of ECDSA.
+(def- p384-cases () -> (list P384Case)
+  (let ((pk (cat "043f13432c6ef482fd1c05b80a77e3e4590c1dcf2750aa1f88e081bbdea90c80cd09eb1ebe9d515d51df18c9"
+                "2621caaa5d8c6dc389a56b30a74bd35f8c3ec70e54690be92d723fc330eb8dc5788055ae7b12d761ce1e8f82"
+                "55687b65a2904b2439"))
+        (zero48 "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"))
+    (list
+        (make-p384case "valid" pk
+          (cat "945de2e8f54ee781cc75f636d85099095aa30016")
+          (cat "30eaffd89c719de2d6bc19b0a36f0fc256510fdd73e4307d3295fcac7a5872f122960d6f010e89bea8e3b1e8"
+               "538b3222")
+          (cat "08aecb3a89bbe4d38e49cd70da408b37f14c9c6b4f0345bb66630a0aba22a14486a892495ed14b3f06572894"
+               "ee721e3a") t)
+        (make-p384case "valid, compressed key" (cat "033f13432c6ef482fd1c05b80a77e3e4590c1dcf2750aa1f88e081bbdea90c80cd09eb1ebe9d515d51df18c9"
+               "2621caaa5d")
+          (cat "945de2e8f54ee781cc75f636d85099095aa30016")
+          (cat "30eaffd89c719de2d6bc19b0a36f0fc256510fdd73e4307d3295fcac7a5872f122960d6f010e89bea8e3b1e8"
+               "538b3222")
+          (cat "08aecb3a89bbe4d38e49cd70da408b37f14c9c6b4f0345bb66630a0aba22a14486a892495ed14b3f06572894"
+               "ee721e3a") t)
+        (make-p384case "s ^ 2" pk
+          (cat "945de2e8f54ee781cc75f636d85099095aa30016")
+          (cat "30eaffd89c719de2d6bc19b0a36f0fc256510fdd73e4307d3295fcac7a5872f122960d6f010e89bea8e3b1e8"
+               "538b3222")
+          (cat "08aecb3a89bbe4d38e49cd70da408b37f14c9c6b4f0345bb66630a0aba22a14486a892495ed14b3f06572894"
+               "ee721e38") nil)
+        (make-p384case "u1*G = u2*Q (final addition doubles)" pk
+          (cat "426913684a12e1442e2455a52e2794479f690a3a9cf4526d21680c0cb03a7897a7cb27265f5c818fc7bdfe44"
+               "dc2c29be")
+          (cat "70eb725888db49ae44d0382bf264f1718b37cfd3ec5a53b052af164288bdfe8e605f23529666be20a72a529e"
+               "94df4001")
+          (cat "71c6ec98bf17a38768babadf883789c53f33d848ecbd5f8fedd7b910703031aab7c6f1a349968aa58074c1ec"
+               "2b249615") t)
+        (make-p384case "u1*G = -u2*Q (sum is infinity)" pk
+          (cat "bd96ec97b5ed1ebbd1dbaa5ad1d86bb86096f5c5630bad92a5fb417543fcb547b04ee68be95425eb252e1b25"
+               "f098ffb5")
+          (cat "70eb725888db49ae44d0382bf264f1718b37cfd3ec5a53b052af164288bdfe8e605f23529666be20a72a529e"
+               "94df4001")
+          (cat "71c6ec98bf17a38768babadf883789c53f33d848ecbd5f8fedd7b910703031aab7c6f1a349968aa58074c1ec"
+               "2b249615") nil)
+        (make-p384case "digest 0 (u1 = 0)" pk
+          zero48
+          (cat "4a52261abd990789fe3fd7089dafc16fcb37e656f7e1b99d1114b3c68cbc0f50672c7239e4d8358bb624df9f"
+               "c1ed0a57")
+          (cat "713c8a095a935612d7c5b7f003b4fdfa859822f020b186f2dd3ee336f9e57444b4e12e0cc3055a6b21d30ad0"
+               "85e4b448") t)
+        (make-p384case "digest n (u1 = 0 mod n)" pk
+          (cat "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196a"
+               "ccc52973")
+          (cat "4a52261abd990789fe3fd7089dafc16fcb37e656f7e1b99d1114b3c68cbc0f50672c7239e4d8358bb624df9f"
+               "c1ed0a57")
+          (cat "713c8a095a935612d7c5b7f003b4fdfa859822f020b186f2dd3ee336f9e57444b4e12e0cc3055a6b21d30ad0"
+               "85e4b448") t)
+        (make-p384case "digest 0, wrong s" pk
+          zero48
+          (cat "4a52261abd990789fe3fd7089dafc16fcb37e656f7e1b99d1114b3c68cbc0f50672c7239e4d8358bb624df9f"
+               "c1ed0a57")
+          (cat "713c8a095a935612d7c5b7f003b4fdfa859822f020b186f2dd3ee336f9e57444b4e12e0cc3055a6b21d30ad0"
+               "85e4b449") nil)
+        (make-p384case "x(R) >= n (r wraps)" (cat "04b53573fb8ad6160c9b27b68a02732ae02bed8b7cdc8f86b5d7e4815374d57d0af8fcc40e4d50b209bb9ffa"
+               "728995a159ab6c829ca9f85210225a2d135eaf3d9fac5d9194687b118f93d09a81ef00edcc09efb112b16b7a"
+               "5bd5ca68691a13b851")
+          (cat "eeda90e866c846cc75aa480f014268e46c5c349858e2a1984108a337c3baf2074e100cc286a2a528ce2243c5"
+               "f895e868")
+          (cat "00000000000000000000000000000000000000000000000000000000000000000000000000000000ae97ba94"
+               "d0eda830")
+          (cat "00000000000000000000000000000000000000000000000000000000000000000000000000000000ae97ba94"
+               "d0eda830") t)
+        (make-p384case "x(R) < p - n (r does not wrap)" (cat "0430e571cf77c8768ded315eb8b48a4d1739c89322e2c011aec9ca4f820a1383adc29798393beb05f3c26d3d"
+               "9fdc696a970adc0dbbb2fb4ac1630fd385f5510e1be99eb9d674c0444416f7317653599b3e9481d6771af2c8"
+               "28895659c061a5cfc8")
+          (cat "b07c8520b1b8991137a978f737437b0a7ca70fe94acaeaa2656564f3de99345fba09ae05875ad339ebb61105"
+               "1792c7f6")
+          (cat "000000000000000000000000000000000000000000000000000881edae2eb1547f15052434b9b5df9e7769b1"
+               "0f4205b5")
+          (cat "000000000000000000000000000000000000000000000000000881edae2eb1547f15052434b9b5df9e7769b1"
+               "0f4205b5") t)
+        (make-p384case "r = x(R) + p - n (r + n >= p must not wrap)" (cat "04c51b767df7f9271ffd182ac211c03563b5ec88d9a21fb2805a82894f79417b2f4a082ec60cd38b799ad045"
+               "de440adafd376a796061defe6954e74ddff738b779dd817c1b8da1555b2bd8f1e8a2253df09d4dd1e9726c71"
+               "e699b248287ae989ca")
+          (cat "e5fb6cc8d817273e2d023bc83fae22d318c2b9d9678890015fc08d8fde1cb6446c0d43afe2c4a4306397dfc7"
+               "99975a44")
+          (cat "e69e2c42da09e0e63e32e729e5fb7279c7c1115035ed55c10bcde91cf130925068798644d9e140252c624351"
+               "3aeca96a")
+          (cat "f6a00f76e9751f253fb6ba9b4f8ad6f4d1841eb7e6b6ce5b55ff99d7a7322b886ea96cf72ea5c0e725f3a545"
+               "dbc8466c") nil)
+        (make-p384case "x(R) >= n, r + 1" (cat "04b53573fb8ad6160c9b27b68a02732ae02bed8b7cdc8f86b5d7e4815374d57d0af8fcc40e4d50b209bb9ffa"
+               "728995a159ab6c829ca9f85210225a2d135eaf3d9fac5d9194687b118f93d09a81ef00edcc09efb112b16b7a"
+               "5bd5ca68691a13b851")
+          (cat "eeda90e866c846cc75aa480f014268e46c5c349858e2a1984108a337c3baf2074e100cc286a2a528ce2243c5"
+               "f895e868")
+          (cat "00000000000000000000000000000000000000000000000000000000000000000000000000000000ae97ba94"
+               "d0eda831")
+          (cat "00000000000000000000000000000000000000000000000000000000000000000000000000000000ae97ba94"
+               "d0eda831") nil))))
+
+;; Check every P-384 vector verdict; Err counts as a rejection.
+(def- check-p384-cases ((cs (list P384Case)) (fails (list str))) -> (list str)
+  (if (null cs)
+    fails
+    (let* ((c (car cs))
+           (got (match (xc/ecdsa-verify-digest 'p384 (h2b (p384case-pub c)) (h2b (p384case-digest c))
+                                               (xc/bytes->uint (h2b (p384case-r c))) (xc/bytes->uint (h2b (p384case-s c))))
+                  ((r/Ok v) v)
+                  ((r/Err _) nil))))
+      (check-p384-cases (cdr cs) (chk (eq got (p384case-want c)) (cat "p384: " (p384case-label c)) fails)))))
+
+;; ECDSA P-384 verification on the field VM keeps the exact verdicts of the BigInt group law.
+(def- test-p384-edges ((fails (list str))) -> (list str)
+  (check-p384-cases (p384-cases) fails))
 
 ;; Replace the serial INTEGER 02 01 <old> in a built certificate with the single byte new-b.
 (def- patch-serial ((der str) (old-b i64) (new-b i64)) -> str
@@ -1235,6 +1349,7 @@
                  (test-m3-email-last-at)
                  (test-m4-single-label-cn)
                  (test-low-digest)
+                 (test-p384-edges)
                  (test-low-signed-int)
                  (test-low-repeated-nc)
                  (test-neg-clock-failclosed)
