@@ -140,6 +140,16 @@
   (def- line-blank? ((s str) (pos i64) (end i64)) -> bool
     (or (fx>= pos end) (fx= (bytes-skip-json-ws s pos end) end)))
 
+  ;; Advance over consecutive empty lines within the current span, one word at a time.
+  (def- skip-empty-lines ((s str) (i i64) (hi i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) hi)
+       ;; XOR with eight LF bytes to locate the first non-LF byte within the word.
+       (let ((m (u64-xor (bytes-u64-at s i) 723401728380766730)))
+         (if (u64= m 0) (skip-empty-lines s (fx+ i 8) hi) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((and (fx< i hi) (fx= (byte s i) 10)) (skip-empty-lines s (fx+ i 1) hi))
+      (t i)))
+
   ;; Scan forward within wave byte ceiling hi up to max-recs non-blank lines starting at pos, collecting exact LF chunks.
   ;; lim packs (max-recs | (step << 32)) in one fixnum to avoid loop loads.
   (def- scan-capped-jsonl ((s str) (pos i64) (hi i64) (lim i64) (done-recs i64)
@@ -152,12 +162,13 @@
           (values pos final-cnt (pad-ranges final-acc final-cnt)))
         (let* ((nl (bytes-find-byte-in s pos hi 10))
                (end (if (fx< nl 0) hi nl))
-               (next (if (fx< nl 0) hi (fx+ nl 1)))
-               (blank (line-blank? s pos end))
-               (r1 (if blank done-recs (fx+ done-recs 1))))
-          (if (and (not blank) (fx>= r1 next-cut) (fx< r1 max-recs))
-            (scan-capped-jsonl s next hi lim r1 (fx+ next-cut step) next (cons (cons cur-lo next) acc))
-            (scan-capped-jsonl s next hi lim r1 next-cut cur-lo acc))))))
+               (next (if (fx< nl 0) hi (fx+ nl 1))))
+          (if (line-blank? s pos end)
+            (scan-capped-jsonl s (skip-empty-lines s next hi) hi lim done-recs next-cut cur-lo acc)
+            (let ((r1 (fx+ done-recs 1)))
+              (if (and (fx>= r1 next-cut) (fx< r1 max-recs))
+                (scan-capped-jsonl s next hi lim r1 (fx+ next-cut step) next (cons (cons cur-lo next) acc))
+                (scan-capped-jsonl s next hi lim r1 next-cut cur-lo acc))))))))
 
   ;; Compute exact starting 1-based physical line number for each active chunk from parallel LF counts.
   (def- prefix-lines ((nl-counts (vec (pair i64 i64))) (j i64) (active i64) (cur-line i64) (dst !i64-vec))
@@ -201,7 +212,8 @@
                (next (if (fx< nl 0) hi (fx+ nl 1))))
           (cond
             ((line-blank? s pos end)
-             (parse-chunk-loop s next lim (fx+ line-no 1) rem-lines cnt acc))
+             (let ((start (skip-empty-lines s next hi)))
+               (parse-chunk-loop s start lim (fx+ (fx+ line-no 1) (fx- start next)) rem-lines cnt acc)))
             ((fx<= rem-lines 0)
              (cons nil (cons "jsonl: input exceeds max-lines" (vec))))
             (t

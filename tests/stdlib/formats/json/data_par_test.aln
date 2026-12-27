@@ -883,11 +883,108 @@
       "LARGE_PAR_OK"
       "FAILED")))
 
+;; Keep the split target fixed while walking it across a JSONL record or a run of blank lines.
+(def- jsonl-at-split ((target i64) (offset i64) (middle str)) -> str
+  (let* ((lead (fx- target offset))
+         (first (cat "\"" (rep-str "a" (fx- lead 3)) "\"\n"))
+         (tail (fx- 131069 (fx+ lead (string-length middle)))))
+    (cat first middle "\"" (rep-str "b" tail) "\"\n")))
+
+;; Compare full results, including the byte offset and physical line number on a broken record.
+(def- check-jsonl-splits ((offsets (list i64)) (threads i64)) -> bool
+  (if (null offsets) t
+    (let* ((target (fx/ (fx+ 131072 (fx- threads 1)) threads))
+           (off (car offsets))
+           (escaped "\"a\\\"b\\\\c\\ud83d\\ude00\"\r\n")
+           (blank (cat (rep-str "\n" off) " \t\r\n"))
+           (ok (jsonl-at-split target off (cat escaped blank "  [1]\n")))
+           (bad (jsonl-at-split target off (cat escaped blank "  \"\\ud83d\\u0041\"\n")))
+           (label (cat "jsonl split T" (str threads) " offset " (str off))))
+      (and (ck (cat label " valid")
+             (let ((want (jsonl/parse-lines ok)))
+               (and (car want) (equal (jsonl/parse-lines-par ok threads) want))))
+           (ck (cat label " error")
+             (let ((want (jsonl/parse-lines bad)))
+               (and (not (car want)) (equal (jsonl/parse-lines-par bad threads) want))))
+           (check-jsonl-splits (cdr offsets) threads)))))
+
+;; Exercise both sides of each word boundary and keep indentation in the failing line's byte offset.
+(def- check-jsonl-prefix ((counts (list i64))) -> bool
+  (if (null counts) t
+    (let* ((prefix (rep-str "\n" (car counts)))
+           (tail (cat "\"" (rep-str "x" 65536) "\"\n"))
+           (ok (cat prefix " \t\r\n  [1]\r\n" tail))
+           (bad (cat prefix "  [1,\n" tail)))
+      (and (check-jsonl-parse-all-t "jsonl empty prefix" ok)
+           (check-jsonl-parse-all-t "jsonl empty prefix then truncation" bad)
+           (check-jsonl-prefix (cdr counts))))))
+
+;; Check the empty-line word and tail handling in both the capped scan and the parser.
+(def- test-jsonl-split-edges () -> bool
+  (let* ((offsets (list 0 3 5 7 8 9 13 17 19 20 21 22 23 24))
+         (dense (rep-str "0\n\n\n\n" 32767))
+         (edge (cat dense "1\r\n" (rep-str "\n" 17)))
+         (bad (cat edge "  [\"unfinished"))
+         (prefix-bad (cat (rep-str "\n" 100003) " \t\r\n  [1,"))
+         (opts (jsonl/jsonl-opts-with-max-lines (jsonl/jsonl-default-opts) 32768)))
+    (and (check-jsonl-splits offsets 2)
+         (check-jsonl-splits offsets 3)
+         (check-jsonl-splits offsets 4)
+         (check-jsonl-splits offsets 8)
+         (check-jsonl-prefix (list 0 1 6 7 8 9 15 16 17))
+         (check-jsonl-parse-all-t "jsonl dense empty prefix then truncation" prefix-bad)
+         (check-jsonl-parse-all-t "jsonl before wave record limit" dense)
+         (check-jsonl-parse-all-t "jsonl at wave record limit" edge)
+         (check-jsonl-parse-all-t "jsonl truncated after wave record limit" bad)
+         (check-jsonl-opts-all-t "jsonl line limit before truncation" bad opts)
+         (ck "jsonl exact line limit before truncation"
+           (equal (jsonl/parse-lines-opts-par bad opts 8) (cons nil "jsonl: input exceeds max-lines"))))))
+
+;; With a 76-record wave cap and 16 workers, record 75 ends a chunk of five.
+(def- test-jsonl-record-limit-at-chunk-edge () -> bool
+  (let* ((gap (rep-str "\n" 512))
+         (prefix (rep-str (cat "0\n" gap) 74))
+         (last (cat prefix "1\n" gap))
+         (after-limit (cat last "  ["))
+         (before-limit (cat prefix "  [\n" gap "  ]"))
+         (opts (jsonl/jsonl-opts-with-max-lines (jsonl/jsonl-default-opts) 75))
+         (bad (jsonl/parse-lines-opts-par before-limit opts 1)))
+    (and (ck "jsonl last allowed record ends a chunk" (car (jsonl/parse-lines-opts-par last opts 16)))
+         (check-jsonl-opts-all-t "jsonl limit at chunk edge" last opts)
+         (ck "jsonl limit precedes malformed record in next chunk"
+           (equal (jsonl/parse-lines-opts-par after-limit opts 16) (cons nil "jsonl: input exceeds max-lines")))
+         (ck "jsonl malformed record at chunk end keeps its physical line"
+           (and (not (car bad))
+                (string-eq-at (cdr bad) 0 "JSONL parse error at line 37963:")
+                (equal (jsonl/parse-lines-opts-par before-limit opts 16) bad))))))
+
+;; Check absolute indexes and error precedence across single- and multi-document final waves.
+(def- test-json-batch-last-wave () -> bool
+  (let* ((last (vec-set (vec-make 2049 "0") 2048 "[1,2]"))
+         (bad (vec-set last 2048 "  [1,"))
+         (bad-last (vec-set (vec-make 2052 "0") 2051 "  ["))
+         (early (vec-set bad-last 11 "{")))
+    (and (ck "batch single-document final wave value"
+           (equal (jpar/parse-batch-par last 8) (jpar/parse-batch-par last 1)))
+         (ck "batch single-document final wave error"
+           (let ((want (jpar/parse-batch-par bad 1)))
+             (and (not (car want)) (equal (jpar/parse-batch-par bad 8) want))))
+         (ck "batch parallel final wave error"
+           (let ((want (jpar/parse-batch-par bad-last 1)))
+             (and (not (car want)) (equal (jpar/parse-batch-par bad-last 4) want))))
+         (ck "batch early error precedes parallel final wave error"
+           (let ((want (jpar/parse-batch-par early 1)))
+             (and (not (car want))
+                  (string-eq-at (cdr want) 0 "JSON batch parse error at index 11:")
+                  (equal (jpar/parse-batch-par early 4) want)))))))
+
 ;; Entry point for full zero-caps test suite.
 (def main () -> str
   (if (and (test-csv-par) (test-jsonl-par) (test-jsonl-ws-regress)
            (test-csv-build-flat-invariants) (test-json-and-schema-par)
            (test-jc-escape-and-edge-parity) (test-wide-map-par)
-           (test-cross-wave-mutants) (test-nested-pmap))
+           (test-cross-wave-mutants) (test-nested-pmap)
+           (test-jsonl-split-edges) (test-jsonl-record-limit-at-chunk-edge)
+           (test-json-batch-last-wave))
     "ALL_TESTS_PASSED"
     "FAILED"))
