@@ -104,17 +104,13 @@
        (let ((next-acc (if (fx= (fxand e 1) 0) acc (* acc base))))
          (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
 
-  ;; Returns 10^4300, the smallest 4301-digit integer matching json's 4300-digit literal limit.
-  (def- json-int-limit () -> int
-    (pow-int-loop 10 4300 1))
-
   ;; Checks whether a non-fixnum exact integer fits within json's 4300-digit literal limit.
   (def- valid-bigint-p ((v int)) -> bool
     (if (if (< v 0)
           (> v -340282366920938463463374607431768211456)
           (< v 340282366920938463463374607431768211456))
       t
-      (let ((bound (json-int-limit)))
+      (let ((bound (pow-int-loop 10 4300 1)))
         (if (< v 0) (> v (- 0 bound)) (< v bound)))))
 
   ;; Validates an id already decoded by json/parse (where integer literals are already bounded to <= 4300 digits).
@@ -151,10 +147,6 @@
         (json/json-null-p v)
         (mapp v)
         (vecp v)))
-
-  ;; Canonicalizes nil id values to 'json-null while preserving valid numeric and string ids.
-  (def- (normalize-id a) ((v a)) -> a
-    (if (null v) (rpc-node 'json-null) v))
 
   ;; Builds a structured protocol error map carrying code, message, and safe id.
   (def- (proto-err-map v) ((code i64) (msg str) (safe-id v)) -> (JsonObj v)
@@ -216,19 +208,12 @@
        (values nil (proto-err-map (err-invalid-request) "response frame must include id" (rpc-node 'json-null))))
       ((and (not (null res)) (not (null err)))
        (values nil (proto-err-map (err-invalid-request) "response frame cannot contain both result and error" safe-id)))
-      ((not (null res))
+      ((or (not (null res)) (valid-error-obj-p err))
        (values t (map "kind" (rpc-node 'response)
                       "id" safe-id
-                      "is-error" (rpc-node nil)
-                      "result" res
-                      "error" (rpc-node 'json-null)
-                      "raw" (rpc-node obj))))
-      ((valid-error-obj-p err)
-       (values t (map "kind" (rpc-node 'response)
-                      "id" safe-id
-                      "is-error" (rpc-node t)
-                      "result" (rpc-node 'json-null)
-                      "error" err
+                      "is-error" (rpc-node (null res))
+                      "result" (if (null res) (rpc-node 'json-null) res)
+                      "error" (if (null res) err (rpc-node 'json-null))
                       "raw" (rpc-node obj))))
       (t
        (values nil (proto-err-map (err-invalid-request) "response error must be an object with integer code and string message" safe-id)))))
@@ -241,7 +226,7 @@
              (id (get obj "id"))
              (has-id (not (null id)))
              (id-valid (valid-parsed-id-p id))
-             (safe-id (if id-valid (normalize-id id) (rpc-node 'json-null))))
+             (safe-id (if (and id-valid (not (null id))) id (rpc-node 'json-null))))
         (cond
           ((not (equal (get obj "jsonrpc") "2.0"))
            (values nil (proto-err-map (err-invalid-request) "invalid or missing jsonrpc version (expected \"2.0\")" safe-id)))
@@ -378,12 +363,7 @@
           -1
           (let ((b (byte s p)))
             (cond
-              ((fx= b 48)
-               (let ((q (fx+ p 1)))
-                 (if (fx>= q n)
-                   q
-                   (let ((nx (byte s q)))
-                     (if (or (and (fx>= nx 48) (fx<= nx 57)) (fx= nx 46) (fx= nx 101) (fx= nx 69)) -1 q)))))
+              ((fx= b 48) (fast-scan-digits s (fx+ p 1) (fx+ p 1) n))
               ((and (fx>= b 49) (fx<= b 57))
                (let* ((lim (fx+ p 18))
                       (end (if (fx< lim n) lim n)))
@@ -599,13 +579,10 @@
               ((o1 !strbuf) (strbuf-push-byte! (push-rpc-res! (push-valid-id! o0 id)) 34))
               ((o2 !strbuf) (strbuf-push-u16! (strbuf-push-str! o1 rs) 32034)))
          (values t (finish-sb o2))))
-      ((or (null result) (json/json-null-p result))
+      ((or (null result) (json/json-null-p result) (eq result t) (json/json-true-p result))
        (let* (((o0 !strbuf) (push-rpc-hdr! (strbuf-new 64)))
-              ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-u32! (push-rpc-res! (push-valid-id! o0 id)) 1819047278) 125)))
-         (values t (finish-sb o1))))
-      ((or (eq result t) (json/json-true-p result))
-       (let* (((o0 !strbuf) (push-rpc-hdr! (strbuf-new 64)))
-              ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-u32! (push-rpc-res! (push-valid-id! o0 id)) 1702195828) 125)))
+              (lit (if (or (null result) (json/json-null-p result)) 1819047278 1702195828))
+              ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-u32! (push-rpc-res! (push-valid-id! o0 id)) lit) 125)))
          (values t (finish-sb o1))))
       ((json/json-false-p result)
        (let* (((o0 !strbuf) (push-rpc-hdr! (strbuf-new 64)))
@@ -711,16 +688,12 @@
          (let ((fs (str s)))
            (or (fast-valid-frame-p fs 0) (slow-valid-frame-str-p fs nil)))))
 
-  ;; Validates a pre-encoded single-line JSON-RPC object at its actual wire depth (1), without parsing it twice.
-  (def- valid-batch-item-str-p ((s str)) -> bool
-    (or (fast-valid-frame-p s 1) (slow-valid-frame-str-p s t)))
-
-  ;; Validates every batch item and returns total byte length of "[...]", or -1 on invalid item.
+  ;; Validates every batch item at its actual wire depth (1) and returns total byte length of "[...]", or -1 on invalid item.
   (def- valid-batch-items-len ((xs FrameStrList) (total i64)) -> i64
     (if (null xs)
       total
       (let ((s (car xs)))
-        (if (not (valid-batch-item-str-p s))
+        (if (not (or (fast-valid-frame-p s 1) (slow-valid-frame-str-p s t)))
           -1
           (valid-batch-items-len (cdr xs) (fx+ total (fx+ (len s) 1)))))))
 
@@ -812,7 +785,7 @@
     (let* ((id (get obj "id"))
            (has-id (not (null id)))
            (id-valid (valid-parsed-id-p id))
-           (safe-id (if id-valid (normalize-id id) (rpc-node 'json-null))))
+           (safe-id (if (and id-valid (not (null id))) id (rpc-node 'json-null))))
       (cond
         ((not (equal (get obj "jsonrpc") "2.0"))
          (rpc-node (encode-error-known safe-id (err-invalid-request) "invalid or missing jsonrpc version (expected \"2.0\")")))

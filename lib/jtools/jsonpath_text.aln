@@ -215,21 +215,19 @@
       ((fx= code -2) (cat "array index " (qtok tok) " out of range"))
       (t "array index \"-\" refers to a nonexistent element")))
 
-  ;; True when token lists a and b are equal.
-  (def- toks-equal? ((a (list str)) (b (list str))) -> bool
+  ;; Walks token lists a and b together: exact requires both to end together, otherwise a may end first.
+  (def- toks-walk? ((a (list str)) (b (list str)) (exact bool)) -> bool
     (cond
-      ((null a) (null b))
+      ((null a) (if exact (null b) t))
       ((null b) nil)
-      ((equal (car a) (car b)) (toks-equal? (cdr a) (cdr b)))
+      ((equal (car a) (car b)) (toks-walk? (cdr a) (cdr b) exact))
       (t nil)))
 
+  ;; True when token lists a and b are equal.
+  (def- toks-equal? ((a (list str)) (b (list str))) -> bool (toks-walk? a b t))
+
   ;; True when token list a is a prefix of b.
-  (def- toks-prefix? ((a (list str)) (b (list str))) -> bool
-    (cond
-      ((null a) t)
-      ((null b) nil)
-      ((equal (car a) (car b)) (toks-prefix? (cdr a) (cdr b)))
-      (t nil)))
+  (def- toks-prefix? ((a (list str)) (b (list str))) -> bool (toks-walk? a b nil))
 
   ;; Escaped length of one reference token ("~" and "/" take two bytes).
   (def- esc-len ((tok str) (i i64) (n i64) (acc i64)) -> i64
