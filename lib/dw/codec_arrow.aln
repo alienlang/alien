@@ -280,28 +280,32 @@
         0
         (let ((avail (fx- (fxshl lim 3) off))) (if (fx< avail n) avail n)))))
 
-  ;; Pack rem (<= 56) LSB-first bits from s starting at bit index k into a 56-bit AlienDW validity word.
+  ;; Pack the final partial word one source byte at a time. Only load bytes covered by the bit slice.
   ;; @opt-hot
   (def- pack-valid-word ((s str) (k i64) (rem i64) (acc i64)) -> i64
     (if (fx<= rem 0)
       acc
-      (let* ((r (fx- rem 1))
-             (kj (fx+ k r))
-             (bit (fxand (fxshr (byte s (fxshr kj 3)) (fxand kj 7)) 1)))
-        (pack-valid-word s k r (fxor (fxshl acc 1) bit)))))
+      (let* ((last (fx- (fx+ k rem) 1))
+             (base (fxand last -8))
+             (lo (if (fx> k base) (fx- k base) 0))
+             (cnt (fx- (fx+ (fxand last 7) 1) lo))
+             (bits (fxand (fxshr (byte s (fxshr last 3)) lo) (fx- (fxshl 1 cnt) 1))))
+        (pack-valid-word s k (fx- rem cnt) (fxor (fxshl acc cnt) bits)))))
 
   ;; Pack Arrow validity bit slice [bit-off..bit-off+rem) into 56-bit AlienDW bitmap bm.
-  ;; Uses 1-instruction 7-byte bytes-u56-at loads for byte-aligned full 56-bit words and pack-valid-word for tails.
+  ;; Full words cover seven source bytes when aligned and eight when unaligned.
   ;; @opt-hot
-  (def- arrow-valid-slice-loop ((s str) (bit-off i64) (w i64) (rem i64) (bm !i64-vec)) -> i64-vec
-    (if (fx<= rem 0)
-      bm
-      (let* ((cnt (if (fx< rem 56) rem 56))
-             (word (if (and (fx= cnt 56) (fx= (fxand bit-off 7) 0))
-                     (bytes-u56-at s (fxshr bit-off 3))
-                     (pack-valid-word s bit-off cnt 0))))
-        (arrow-valid-slice-loop s (fx+ bit-off cnt) (fx+ w 1) (fx- rem cnt)
-                                (i64-vec-set bm w word)))))
+  (def- arrow-valid-slice-loop ((s str) (off i64) (shift i64) (w i64) (rem i64) (bm !i64-vec)) -> i64-vec
+    (cond
+      ((fx<= rem 0) bm)
+      ((fx< rem 56)
+       (i64-vec-set bm w (pack-valid-word s (fx+ (fxshl off 3) shift) rem 0)))
+      (t
+       (let* ((lo (bytes-u56-at s off))
+              (word (if (fx= shift 0) lo
+                      (fxor (fxshr lo shift)
+                            (fxshl (fxand (byte s (fx+ off 7)) (fx- (fxshl 1 shift) 1)) (fx- 56 shift))))))
+         (arrow-valid-slice-loop s (fx+ off 7) shift (fx+ w 1) (fx- rem 56) (i64-vec-set bm w word))))))
 
   ;; Return nil when array has 0 nulls, else packed 56-bit validity bitmap for slice [off..off+n).
   (def- arrow-valid-bm-slice ((arr am/Array) (off i64) (n i64)) -> (? i64-vec)
@@ -311,7 +315,7 @@
         (if (and (null (am/array-dict arr)) (match (am/array-type arr) ((am/TNull) t) (_ nil)))
           (i64-vec-make words 0)
           (let ((vb (am/array-validity arr)))
-            (arrow-valid-slice-loop (am/buf-src vb) (fx+ (fxshl (am/buf-off vb) 3) off)
+            (arrow-valid-slice-loop (am/buf-src vb) (fx+ (am/buf-off vb) (fxshr off 3)) (fxand off 7)
                                     0 (buf-avail-bits vb off n) (i64-vec-make words 0)))))))
 
   ;; Verify every non-null i64 in v[i..n) is within Alien 61-bit signed fixnum domain.

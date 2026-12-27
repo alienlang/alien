@@ -532,6 +532,35 @@
              (assert-true (fx= (i64-vec-ref d 3) 42) "TDate(0) 42 -> 42")))
        (_ (assert-true nil "TDate(0) -> DwI64 slice"))))))
 
+;; Check every returned validity bit against the source bitmap, including zero fill after truncation.
+(def- arrow-bitmap-matches ((bm (? i64-vec)) (src str) (off i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((k (fx+ off i)) (j (fxshr k 3))
+           (valid (and (fx< j (len src)) (not (fx= (fxand (byte src j) (fxshl 1 (fxand k 7))) 0)))))
+      (and (eq (c/dw-valid-get bm i) valid)
+           (arrow-bitmap-matches bm src off (fx+ i 1) n)))))
+
+;; Check every slice alignment and length against the same binary bitmap fixture.
+(def- check-arrow-bitmap-slices ((bits str) (a am/Array) (off i64) (n i64)) -> bool
+  (cond
+    ((fx= off 8) t)
+    ((fx> n 113) (check-arrow-bitmap-slices bits a (fx+ off 1) 0))
+    (t
+     (match (ca/dw-arrow-array-slice->colchunk (s/DwI32) a off n 0)
+       ((res/Ok (c/ChunkI32 _ bm))
+        (and (assert-true (arrow-bitmap-matches bm bits off 0 n) "Arrow validity alignment and truncated tail")
+             (check-arrow-bitmap-slices bits a off (fx+ n 1))))
+       (_ (assert-true nil "Arrow i32 bitmap slice"))))))
+
+;; Exercise exact-end slices and zero fill past the 112 available validity bits.
+(def- test-arrow-bitmap-slices () -> bool
+  (let* ((bits (bytes-of (list 250 29 160 31 255 0 231 195 213 146 164 136 246 17) (strbuf-new 14)))
+         (v (am/make-buf bits 0 (len bits)))
+         (data (bytes-from-tvec (i32-vec-make 120 37) 0 120))
+         (a (am/make-array (am/TInt 32 t) 120 1 v (am/make-buf data 0 (len data)) (am/empty-buf) (vec) nil)))
+    (and (assert-true (fx= (len bits) 14) "Arrow validity fixture byte count")
+         (check-arrow-bitmap-slices bits a 0 0))))
+
 ;; Join keys and row validity stay bounds-checked when the build side is empty; unselected chunks never look up left keys.
 (def- test-empty-two-key-join () -> bool (!try)
   (let ((c-ok (c/ChunkI64 (i64-vec-make 1 1) nil))
@@ -559,6 +588,7 @@
            (test-substr-filter-edges)
            (test-substr-filter-edges-r10)
            (test-empty-two-key-join)
-           (test-arrow-date32-as-i64))
+           (test-arrow-date32-as-i64)
+           (test-arrow-bitmap-slices))
     "DW_W5B_R62_OK ALL_TESTS_PASSED"
     "FAIL dw w5b r62"))
