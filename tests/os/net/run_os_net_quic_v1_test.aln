@@ -1561,6 +1561,64 @@
                   "multiframe [data+empty-FIN], [FIN-data+STOP_SENDING], and RESET_STREAM preserve rx-buf & reset state" ok)))
     ok))
 
+;; Feed authenticated 1-RTT PING packets for PNs [pn .. end-pn] through production os-net-quic-on-datagram.
+(def- feed-1rtt-ping-range ((c qv1/QuicConn) (port qv1/QuicCryptoPort) (pn i64)
+                            (end-pn i64) (ping-pl str)) -> qv1/QuicConn
+  (if (fx> pn end-pn)
+    c
+    (let ((c1 (res/ok-val (qv1/os-net-quic-on-datagram c port "93.184.216.34" 443
+                                                      (qa/QUIC-SPACE-1RTT) 0 pn 16
+                                                      "H" ping-pl "RAW" (fx+ 100 pn)))))
+      (feed-1rtt-ping-range c1 port (fx+ pn 1) end-pn ping-pl))))
+
+;; Verify production 1-RTT receive path rejects authenticated replays across all three window bands:
+;; < 32 behind largest (lo limb), 32..63 behind largest (hi limb, both shifted & direct OOO), and >= 64 behind largest.
+(def- test-reg-1rtt-prod-replay-windows ((ok bool)) -> bool !io
+  (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
+         (c0 (make-est-conn port))
+         (ping-pl (encode-frames-list (list (qv1/QFrmPing)) (strbuf-new 8)))
+         (pc-pl (encode-frames-list (list (qv1/QFrmPathChallenge "REPLAY01")) (strbuf-new 16)))
+         (c140 (feed-1rtt-ping-range c0 port 100 140 ping-pl))
+         (sp140 (qv1/quicconn-app-sp c140))
+         (ptx0 (len (qv1/quicconn-pending-tx c140)))
+         ;; Band 1 (< 32 behind largest=140): replay PN 130 (delta=10) via production 1-RTT receive path -> rejected
+         (c-r130 (res/ok-val (qv1/os-net-quic-on-datagram c140 port "93.184.216.34" 443
+                                                         (qa/QUIC-SPACE-1RTT) 0 130 16 "H" pc-pl "RAW" 300)))
+         ;; Band 2a (32..63 behind largest=140): replay PN 100 (delta=40, shifted into win-hi) -> rejected
+         (c-r100 (res/ok-val (qv1/os-net-quic-on-datagram c-r130 port "93.184.216.34" 443
+                                                         (qa/QUIC-SPACE-1RTT) 0 100 16 "H" pc-pl "RAW" 301)))
+         ;; Band 2b (32..63 behind largest=140): fresh OOO PN 95 (delta=45) accepted once, then replayed -> rejected
+         (c-f95 (res/ok-val (qv1/os-net-quic-on-datagram c-r100 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-1RTT) 0 95 16 "H" pc-pl "RAW" 302)))
+         (ptx1 (len (qv1/quicconn-pending-tx c-f95)))
+         (c-r95 (res/ok-val (qv1/os-net-quic-on-datagram c-f95 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-1RTT) 0 95 16 "H" pc-pl "RAW" 303)))
+         ;; Band 3a (>= 64 behind largest=140): replay PN 76 (delta=64) -> rejected
+         (c-r76 (res/ok-val (qv1/os-net-quic-on-datagram c-r95 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-1RTT) 0 76 16 "H" pc-pl "RAW" 304)))
+         ;; Band 3b (>= 64 behind largest=170): advance to PN 170, replay PN 100 (delta=70) -> rejected
+         (c170 (res/ok-val (qv1/os-net-quic-on-datagram c-r76 port "93.184.216.34" 443
+                                                        (qa/QUIC-SPACE-1RTT) 0 170 16 "H" ping-pl "RAW" 2000)))
+         (c-r100-old (res/ok-val (qv1/os-net-quic-on-datagram c170 port "93.184.216.34" 443
+                                                             (qa/QUIC-SPACE-1RTT) 0 100 16 "H" pc-pl "RAW" 2001)))
+         ;; Positive control: fresh PN 171 with same PATH_CHALLENGE is accepted and increments pending-tx
+         (c-f171 (res/ok-val (qv1/os-net-quic-on-datagram c-r100-old port "93.184.216.34" 443
+                                                         (qa/QUIC-SPACE-1RTT) 0 171 16 "H" pc-pl "RAW" 2002)))
+         (ok (chk (and (fx= (qv1/quicspacestate-largest-rx-pn sp140) 140)
+                       (fx= (qv1/quicspacestate-win-lo sp140) 4294967295)
+                       (fx= (qv1/quicspacestate-win-hi sp140) 511)
+                       (fx= (len (qv1/quicconn-pending-tx c-r130)) ptx0)
+                       (fx= (len (qv1/quicconn-pending-tx c-r100)) ptx0)
+                       (fx= ptx1 (fx+ ptx0 1))
+                       (fx= (qv1/quicspacestate-win-hi (qv1/quicconn-app-sp c-f95)) 8703)
+                       (fx= (len (qv1/quicconn-pending-tx c-r95)) ptx1)
+                       (fx= (len (qv1/quicconn-pending-tx c-r76)) ptx1)
+                       (fx= (qv1/quicspacestate-largest-rx-pn (qv1/quicconn-app-sp c170)) 170)
+                       (fx= (len (qv1/quicconn-pending-tx c-r100-old)) ptx1)
+                       (fx= (len (qv1/quicconn-pending-tx c-f171)) (fx+ ptx1 1)))
+                  "production 1-RTT receive path rejects replays at <32, 32..63 (shifted & OOO), and >=64 behind largest" ok)))
+    ok))
+
 ;; Main entry point executing all Wave anet-v3-3 QUIC v1 / HTTP/3 test suites.
 (def xa-cli-main () -> i64 (!io !fs-ro !try)
   (let* ((ok t)
@@ -1582,7 +1640,8 @@
          (ok (test-live-acr-quic-sansio-port ok))
          (ok (test-3llm-quic-h3-regressions ok))
          (ok (test-quic-reasm-bounds-and-wrap ok))
-         (ok (test-reg-multiframe-fin-stop-reset ok)))
+         (ok (test-reg-multiframe-fin-stop-reset ok))
+         (ok (test-reg-1rtt-prod-replay-windows ok)))
     (if ok
       (progn (print "[PASS] run_os_net_quic_v1_test: all Wave anet-v3-3 QUIC v1 & HTTP/3 gates passed") 0)
       1)))
