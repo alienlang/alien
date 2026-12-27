@@ -1,0 +1,47 @@
+;;; Library form of the codegen determinism program, built with --lib.
+;;;
+;;; Each export reaches a different module, so the library object carries the expression evaluator, the closures, the
+;;; float chains, the packed loops and the wide table. A library that exported one addition would prove almost nothing
+;;; about how the compiler lays a real object out.
+(import detopt_control :as control)
+(import detopt_data :as data)
+(import detopt_numeric :as numeric)
+(import detopt_show :as w)
+(import detopt_tables :as tables)
+(import detopt_vectors :as vectors)
+
+;; A digest cut down to the range that a C caller can take as an i64.
+(def- cut ((h int)) -> i64 (mod h 1152921504606846976))
+
+;; Digest of the expression, tree and map work.
+(def detopt-data ((seed i64)) -> i64 (cut (data/data-digest seed)))
+
+;; Digest of the recursion and closure work.
+(def detopt-control ((seed i64)) -> i64 (cut (control/control-digest seed)))
+
+;; Digest of the word and rounding chains.
+(def detopt-numeric ((seed i64)) -> i64 (cut (numeric/numeric-digest seed)))
+
+;; Digest of the packed reductions and maps.
+(def detopt-vectors ((seed i64)) -> i64 (cut (vectors/vector-digest seed)))
+
+;; Digest of the wide table.
+(def detopt-tables ((seed i64)) -> i64 (cut (tables/table-digest seed)))
+
+;; Everything together, as a double that a caller can compare by its bits.
+(def detopt-all ((seed i64) (scale f64)) -> f64
+  (f64* scale (f64 (cut (w/mix (w/mix (data/data-digest seed) (control/control-digest seed))
+                          (w/mix (numeric/numeric-digest seed) (vectors/vector-digest seed)))))))
+
+;; Text length of the whole shared output would need actors, so this takes the pure modules on their own.
+(def detopt-text ((seed i64)) -> i64
+  (let ((text (cat (data/data-cases seed) (tables/table-cases seed) (vectors/vector-cases seed))))
+    (fx+ (len text) (mod (bytes-crc32c text 0 (len text)) 1000000))))
+
+(export-c "detopt_data" detopt-data ((seed i64)) -> i64)
+(export-c "detopt_control" detopt-control ((seed i64)) -> i64)
+(export-c "detopt_numeric" detopt-numeric ((seed i64)) -> i64)
+(export-c "detopt_vectors" detopt-vectors ((seed i64)) -> i64)
+(export-c "detopt_tables" detopt-tables ((seed i64)) -> i64)
+(export-c "detopt_all" detopt-all ((seed i64) (scale f64)) -> f64)
+(export-c "detopt_text" detopt-text ((seed i64)) -> i64)

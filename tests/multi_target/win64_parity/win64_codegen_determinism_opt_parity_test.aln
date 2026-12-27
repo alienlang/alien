@@ -1,0 +1,837 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_codegen_determinism_opt_parity_test.aln -- the compiler writes the same Win64
+;;; object every time, and every level means the same thing
+;;; The multi-module program in fixtures/win64_codegen_determinism_opt_parity evaluates expressions, walks trees and
+;;; maps, recurses through closures and exceptions, prints floats by their IEEE bits, reduces packed vectors at every
+;;; tail length and calls ninety-six table entries. The suite compiles it for Win64 as a stock program and a library at
+;;; -O0, -O1, -O2 and -Os, and as an actor program at -O1 and -O2, which are the levels that Windows --acr supports.
+;;; It also checks that --acr refuses -O0 and -Os in the same words and writes nothing.
+;;; Determinism comes first. Each combination is compiled once, then again after a delay, then cold and warm against a
+;;; module cache, then four times in one parallel batch that shares a TMPDIR. The cache compiles unset every variable
+;;; that could switch a cache off and keep their caches in a private mode-0700 directory directly under /tmp, because
+;;; the compiler rightly refuses a cache below a caller TMPDIR that other users can write to. Each cold compile must
+;;; report in its --json that it built the object itself and must leave one stored art_*.mc3 object behind, and each
+;;; warm compile must report that the module cache served it, so neither a cache that quietly stayed off nor one that
+;;; writes module metadata without ever storing or serving an object can pass. Every other compile passes
+;;; --no-macro-cache, as do the cache compiles themselves, so no compile ever touches the macro cache in the caller's
+;;; home. The same batch compiles copies of the source from another directory tree, with old file times, relative and
+;;; absolute paths, the target alias, the library roots in the other order, a TMPDIR with a space in it, and different HOME, TZ, LANG, USER, HOSTNAME,
+;;; SOURCE_DATE_EPOCH, pool size and CPU feature variables. One compile even starts from an empty environment. Every
+;;; object must hold the same bytes as the first, with the same SHA-256, a zero COFF time stamp and no path from this
+;;; machine in it. Comparing bytes rather than hashes alone means a collision could not hide a difference.
+;;; Meaning comes second. The stock program runs on Linux at all four levels and the actor program at both of its
+;;; levels, and the linked Win64 programs run under the Windows runner. All of them must print the same bytes, because
+;;; an optimizer may change the code but may not change a rounding, a cleanup order or a trap message.
+;;; Only some of those bytes are checked inside the program, and it is worth being exact about which. Seventeen of
+;;; the 50 shared lines go through `check`: the bound expression, 300 simplifier comparisons, the search tree
+;;; traversal and a known traversal, maps built in three orders and nested outcomes; recursion, the polynomial
+;;; closure, the early exit, all eight parallel-map items against the calling thread and 5000 raise and catch
+;;; cycles; word edges, exact integers, gradual underflow and overflow and decimal round trips; exact vector
+;;; reductions at every length; and the table size. The actor program checks one of its four extra lines that way,
+;;; that every actor answered. Some of those checks compare against literals, and the rest check an invariant or an
+;;; independent recomputation. The other 33 shared lines and three actor lines are only compared across builds, so
+;;; builds that all agreed on a wrong value there would still pass this suite.
+;;; A supervisor in its own session cleans up after the suite, also when the suite or its alien-run is killed: it
+;;; ends the marked commands that still run, stops Wine and removes the scratch and cache directories and the private
+;;; Wine prefix. The prefix sits beside the scratch directory, and it stays, with its path reported, when its server
+;;; does not stop. On a system without /proc the suite stops Wine itself instead.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_codegen_determinism_opt_parity_test.aln [--no-skip]
+;;; Env:
+;;; - WIN64_LINK: executable run as `$WIN64_LINK <obj> <exe>`. Otherwise LLD_LINK or lld-link on PATH links with
+;;;   WIN64_IMPORT_LIBS (files, separated by spaces) or the MinGW import libraries.
+;;; - WIN64_RUN, ALIEN_WINE, WINE: Windows program runner by path or bare name, the first one set. Otherwise wine or
+;;;   wine64 on PATH.
+;;; - WINEPREFIX: used and left running. When unset or empty, a private prefix beside the scratch directory, whose
+;;;   server (WINESERVER by path or bare name, or the one beside the runner or on PATH) must stop at the end.
+;;; - ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP, CI: see `strict`. TMPDIR: parent of the private scratch directory. The
+;;;   module caches always go directly under /tmp instead, for the reason above, and NO_CACHE and its relatives in
+;;;   the caller's environment do not switch them off.
+;;; A variable above that names a missing tool or library fails the test before it starts.
+
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe mingw-import-libs no-skip-mode-p nul-cstr rd-u16 rd-u32 which-or-empty tally3-check tally3-skip-reason))
+
+;; Exit status, output and errors of a command.
+(type Run (tuple i64 str str))
+
+;; Variables to set for a command, or to unset when the value is nil.
+(type Vars (list (pair str (? str))))
+
+;; Scratch directory, repository root, the cache directory under /tmp, copied source tree, linker command before the
+;; object (nil when missing), why it is missing, Windows runner or "", Wine prefix for the programs, the private
+;; prefix to stop and remove or "", its server or "", and the environment of Windows programs.
+(struct Env (dir str) (root str) (cache str) (copy str) (link (list str)) (why str) (run str) (prefix str) (private str)
+  (server str) (vars Vars))
+
+;; One profile at one level: its name, its entry file, its compiler flags and the level.
+(struct Combo (name str) (source str) (flags (list str)) (opt str))
+
+;; One compile: what it builds, under what conditions, where the object goes, and the command with its environment
+;; and working directory.
+(struct Task (combo Combo) (kind str) (out str) (argv (list str)) (vars Vars) (cwd str))
+
+;; Directory of the fixture modules, relative to the repository root.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_codegen_determinism_opt_parity")
+
+;; Fixture files, which the suite also copies to a tree of its own.
+(def- fixture-files () -> (list str)
+  (list "detopt_show.aln" "detopt_data.aln" "detopt_control.aln" "detopt_numeric.aln" "detopt_vectors.aln" "detopt_tables.aln"
+    "detopt_program.aln" "stock.aln" "actors.aln" "library.aln"))
+
+;; Combinations of one profile with several levels.
+(def- combos-of ((name str) (source str) (flags (list str)) (opts (list str))) -> (list Combo)
+  (if (null opts) nil (cons (make-combo name source flags (car opts)) (combos-of name source flags (cdr opts)))))
+
+;; Every combination that must produce an object. Windows --acr supports -O1 and -O2 only, so the actor program has
+;; two levels here and two refusals further down.
+(def- combos () -> (list Combo)
+  (append (combos-of "stock" "stock.aln" nil (list "-O0" "-O1" "-O2" "-Os"))
+    (append (combos-of "library" "library.aln" (list "--lib") (list "-O0" "-O1" "-O2" "-Os"))
+      (combos-of "actors" "actors.aln" (list "--acr") (list "-O1" "-O2")))))
+
+;; Label of a combination.
+(def- label ((c Combo)) -> str (cat (combo-name c) " " (combo-opt c)))
+
+;; Last bytes of a text, for a failure.
+(def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 2000) (sub text (fx- n 2000) n) text)))
+
+;; Record a check, with the detail printed first when it fails.
+(def- check ((st (list i64)) (name str) (good bool) (detail str)) -> (list i64) !io
+  (progn (if (or good (equal detail "")) nil (print (cat "    " detail))) (tally3-check st name good)))
+
+;; ---- Tools ----
+
+;; Absolute path of a tool given by path or by bare name, or "".
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (cond ((equal name "") "") ((s/contains name "/") (or (sh/abs-path (first-exe (list name))) "")) (t (which-or-empty name))))
+
+;; Value of the first variable in vars that is set, or "".
+(def- first-set ((vars (list str))) -> str !exec
+  (if (null vars) "" (let ((v (env-or (car vars) ""))) (if (equal v "") (first-set (cdr vars)) v))))
+
+;; What is wrong with each file of WIN64_IMPORT_LIBS that does not exist.
+(def- missing-libs ((fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil
+    (let ((more (missing-libs (cdr fs)))) (if (sh/file-p (car fs)) more (cons (cat "WIN64_IMPORT_LIBS names " (car fs) ", which is not a file") more)))))
+
+;; What is wrong with each variable in vars that names no program. No other tool may replace the one that it names.
+(def- wrong-tools ((vars (list str))) -> (list str) (!fs-ro !exec)
+  (if (null vars) nil
+    (let ((v (env-or (car vars) "")) (more (wrong-tools (cdr vars))))
+      (if (or (equal v "") (not (equal (tool v) ""))) more (cons (cat (car vars) " names " v ", which is not a program") more)))))
+
+;; What is wrong with every variable that names a tool or a library.
+(def- wrong-names () -> (list str) (!fs-ro !exec)
+  (append (wrong-tools (list "WIN64_LINK" "LLD_LINK" "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER")) (missing-libs (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))))
+
+;; Windows runner, or "".
+(def- runner () -> str (!fs-ro !exec)
+  (let ((v (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE"))))
+    (if (equal v "") (let ((w (tool "wine"))) (if (equal w "") (tool "wine64") w)) (tool v))))
+
+;; Linker command without its object and output, and why there is none. sh/which may follow the lld-link link to the
+;; generic `lld`, which takes its flavor from its name, so the flavor is an argument.
+(def- linker () -> (pair (list str) str) (!fs-ro !exec)
+  (let ((wrapper (env-or "WIN64_LINK" "")))
+    (if (not (equal wrapper "")) (cons (list (tool wrapper)) "")
+      (let* ((lld (tool (env-or "LLD_LINK" "lld-link"))) (given (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))
+             (libs (if (and (null given) (not (equal lld "")))
+                     (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil) given)))
+        (cond ((equal lld "") (cons nil "WIN64_LINK or lld-link not found"))
+              ((null libs) (cons nil "Win64 import libraries not found"))
+              (t (cons (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608") libs) "")))))))
+
+;; Link obj to exe.
+(def- link-exe ((e Env) (obj str) (exe str)) -> Run (!fs-ro !exec !try)
+  (let ((link (env-link e))) (run-cmd e 120 nil exe (append link (if (null (cdr link)) (list obj exe) (list (cat "/out:" exe) obj))))))
+
+;; The wineserver to stop: the one that WINESERVER names, or the one that belongs to runner run, or "".
+(def- wine-server ((run str)) -> str (!fs-ro !exec)
+  (let ((given (env-or "WINESERVER" "")))
+    (if (not (equal given "")) (tool given)
+      (first-exe (list (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver") (cat (sh/dirname run) "/wineserver")
+                       (which-or-empty "wineserver") "/usr/lib/wine/wineserver")))))
+
+;; ---- Commands and the supervisor ----
+
+;; Run a command for at most secs, with its output and errors in files named after base. A pipe would not do for
+;; Wine, since its first run starts services that live as long as the server and keep the pipe open. sh/exec-env sets
+;; ALIEN_PARITY_DIR around `timeout` rather than below it, because the supervisor finds the commands of this run by
+;; that variable and stops the timeout itself, which ends its whole process group. Temporary files go to the scratch
+;; directory unless the caller says otherwise. The files stay readable after the command, so a caller can print the
+;; compiler or linker errors when it fails.
+(def- run-cmd ((e Env) (secs i64) (vars Vars) (base str) (argv (list str))) -> Run (!fs-ro !exec !try)
+  (let* ((out (cat base ".stdout")) (err (cat base ".stderr"))
+         (res (sh/exec-env (cons (var "ALIEN_PARITY_DIR" (env-dir e)) (cons (var "TMPDIR" (env-dir e)) vars))
+                (append (list "/bin/sh" "-c"
+                          "secs=$1 out=$2 err=$3; shift 3; exec timeout -k 5 \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\""
+                          "sh" (str secs) out err)
+                  argv)
+                "")))
+    (vec (at res 0) (sh/read-file-or out "") (cat (sh/read-file-or err "") (at res 2)))))
+
+;; Stop the Wine server of the private prefix, wait for it, and only then remove the prefix. -k gives 1 when no
+;; server was running, so -w decides. Otherwise the prefix stays where it is, beside the scratch directory, and
+;; `why` names it with both results.
+(def- wine-stop-script () -> str
+  (cat "server() { WINEPREFIX=$prefix timeout -k 5 20 \"$server\" \"$1\" >/dev/null 2>&1; }\n"
+       "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return; server -k; k=$?; server -w; w=$?\n"
+       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" ;; esac\n"
+       "  [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; }\n"))
+
+;; The supervisor, with the arguments: process of the suite, its parent, scratch directory, private Wine prefix or
+;; "", Wine server, and the cache directory. It watches the suite and the alien-run that started it through /proc,
+;; since slim systems have no procps. alien-run passes no signal on, so the supervisor kills a suite that lost its
+;; parent, or whose parent is gone or a zombie. It looks at once and 0.3 seconds later, and only then writes the
+;; line that the suite waits for before it starts any work. A live suite asks it to stop Wine with the file `stop`
+;; and reads the answer in `stopped`. Once the suite is gone, however it went, the supervisor ends the marked
+;; commands that still run, each a `timeout` or the shell before it, then stops Wine if that is still to do and
+;; removes the scratch and cache directories. A prefix that it has to keep is named on the error output of the
+;; suite, or on that of alien-run when nobody reads the first one any more. Short helpers such as `find` and
+;; `sleep` are not marked, because they end by themselves.
+(def- supervisor () -> str
+  (cat "trap '' HUP INT TERM PIPE\nunset ALIEN_PARITY_DIR\nsuite=$1 parent=$2 dir=$3 prefix=$4 server=$5 cache=$6 why=\n"
+       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
+       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
+       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
+       "watch() { while alive \"$suite\" && [ ! -e \"$1\" ]; do called || kill -KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
+       "ours() { for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ); do p=${e#/proc/}; p=${p%/environ}\n"
+       "  case $(cat \"/proc/$p/comm\" 2>/dev/null) in timeout | sh) echo \"$p\" ;; esac; done; }\n"
+       (wine-stop-script)
+       "called && sleep 0.3 && called && echo watching\nexec >/dev/null\nwatch \"$dir/stop\"\n"
+       "if alive \"$suite\"; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi\n"
+       "watch ''\n"
+       "n=0; while [ $n -lt 200 ]; do p=$(ours); [ -n \"$p\" ] || break; kill -TERM $p 2>/dev/null; sleep 0.3; n=$((n+1)); done\n"
+       "say=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrm -rf -- \"$dir\" \"$cache\"\n"
+       "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
+
+;; Process that started this one, or "" without /proc.
+(def- parent-pid () -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
+    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
+
+;; True when alien-run started this suite and was killed before the suite could read its parent. alien-run sets
+;; ALIEN_SCRIPT_PATH to the script that it runs, so the path has to name this file: a precompiled copy launched from
+;; another alien-run script inherits that script's path instead, and its parent is that script rather than alien-run,
+;; which is not an orphan.
+(def- orphaned? ((caller str)) -> bool (!fs-ro !exec)
+  (and (not (equal caller "")) (s/ends-with (env-or "ALIEN_SCRIPT_PATH" "") "/win64_codegen_determinism_opt_parity_test.aln")
+    (not (s/contains (str (sys-readlink (cat "/proc/" caller "/exe"))) "/alien-run"))))
+
+;; Create the private prefix, start the supervisor in a session of its own, and wait until it has seen the suite and
+;; its parent `caller` twice. Work starts only after that, so no signal can arrive between the prefix and the
+;; supervisor that owns it. `setsid`, where there is one, gives the supervisor its own session and `timeout` a
+;; process group, so a signal for the group of the suite does not reach it. The error outputs are opened for reading
+;; too at first, since opening a pipe that nobody reads would wait forever.
+(def- supervise ((caller str) (dir str) (prefix str) (server str) (cache str)) -> nil !exec
+  (let ((res (sh/exec-cmd (list "/bin/sh" "-c" (cat "{ exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
+                                                    "command exec 5<>\"/proc/$5/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
+                                                    "own=setsid; command -v setsid >/dev/null || own=; "
+                                                    "[ -z \"$3\" ] || mkdir -m 700 -- \"$3\" || exit 1; "
+                                                    "{ $own timeout 3600 /bin/sh -c \"$1\" sh $PPID \"$5\" \"$2\" \"$3\" \"$4\" \"$6\" </dev/null 2>&3 3>&4 4>&- & } | read -r _")
+                             "sh" (supervisor) dir prefix server caller cache) "")))
+    (if (fx= (at res 0) 0) nil
+      (error (cat "cannot start the supervisor: " (if (equal (at res 2) "") "it does not see the suite" (at res 2)))))))
+
+;; Ask the supervisor to stop Wine, and wait longer than its two bounded commands can take. Answers "" or what went
+;; wrong, with the answer taken away so that a later cleanup does not read it again.
+(def- stop-wine ((dir str)) -> str (!fs-ro !exec !try)
+  (progn
+    (sh/exec-cmd (list "/bin/sh" "-c" ": >\"$1/stop\"; n=0; until [ -e \"$1/stopped\" ] || [ ! -d \"$1\" ] || [ $n -ge 280 ]; do sleep 0.2; n=$((n+1)); done"
+                   "sh" dir) "")
+    (let* ((file (cat dir "/stopped")) (why (sh/read-file-or file "no answer from the supervisor")))
+      (sh/rm-rf file)
+      why)))
+
+;; The same without a supervisor, on a system without /proc. The temporary directories still remove themselves on a
+;; normal exit or an error there, but nothing can clean up after a kill.
+(def- stop-wine-direct ((prefix str) (server str)) -> str !exec
+  (let ((res (sh/exec-cmd (list "/bin/sh" "-c" (cat "prefix=$1 server=$2\n" (wine-stop-script) "stop; printf %s \"$why\"")
+                            "sh" prefix server) "")))
+    (if (fx= (at res 0) 0) (at res 1) (cat "Wine cleanup failed for " prefix ": " (at res 2)))))
+
+;; Create the private prefix without a supervisor.
+(def- make-prefix ((prefix str)) -> nil !exec
+  (let ((res (sh/exec-cmd (list "mkdir" "-m" "700" "--" prefix) "")))
+    (if (fx= (at res 0) 0) nil (error (cat "cannot make Wine prefix " prefix ": " (at res 2))))))
+
+;; ---- Bytes ----
+
+;; SHA-256 of bytes, as hexadecimal text.
+(def- digest ((text str)) -> str (s/bytes-to-hex (sha256 text)))
+
+;; Offset of the first byte in which a and b differ, or -1.
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+    ((or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i)
+    (t (first-diff a b (fx+ i 1)))))
+
+;; True when two objects hold the same nonempty bytes and the same SHA-256. An empty object never matches anything,
+;; so compiles that wrote nothing cannot agree with each other.
+(def- same-object? ((want str) (got str)) -> bool
+  (and (fx> (len want) 0) (equal want got) (equal (digest want) (digest got))))
+
+;; Text with one byte flipped.
+(def- flip ((text str) (i i64)) -> str
+  (cat (sub text 0 i) (bytes-byte (fxxor (byte text i) 1)) (sub text (fx+ i 1) (len text))))
+
+;; True when an output is complete, and true when two outputs hold the same complete bytes.
+(def- complete? ((text str)) -> bool (and (fx> (len text) 50000) (s/ends-with text "complete\n")))
+(def- same-output? ((want str) (got str)) -> bool (and (complete? want) (complete? got) (equal want got)))
+
+;; The comparators must reject a single flipped byte anywhere, a cut or extended object, two empty objects, a CRLF
+;; line end and an output that is cut short. The hash must be the real SHA-256, checked against its known value.
+(def- comparator-ok () -> bool
+  (let* ((obj (cat (bytes-u32 34404) (tile "object-bytes-" 4000))) (out (cat (tile "a = 1\n" 60000) "complete\n")))
+    (and (same-object? obj obj) (not (same-object? obj (flip obj 0))) (not (same-object? obj (flip obj 4)))
+      (not (same-object? obj (flip obj 2000))) (not (same-object? obj (flip obj (fx- (len obj) 1))))
+      (not (same-object? obj (sub obj 0 (fx- (len obj) 1)))) (not (same-object? obj (cat obj "x"))) (not (same-object? "" ""))
+      (not (equal (digest obj) (digest (flip obj 2000))))
+      (equal (digest "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+      (same-output? out out) (not (same-output? out (flip out 30000))) (not (same-output? out (s/replace-all out "\n" "\r\n")))
+      (not (same-output? out (sub out 0 (fx- (len out) 1)))) (not (same-output? "" "")) (not (complete? "complete\n"))
+      (fx= (first-diff obj (flip obj 2000) 0) 2000))))
+
+;; Text of at least n bytes, made of copies of p.
+(def- tile ((p str) (n i64)) -> str (if (fx>= (len p) n) p (tile (cat p p) n)))
+
+;; Where two texts first differ, in words.
+(def- diff-detail ((want str) (got str)) -> str
+  (let ((i (first-diff want got 0)))
+    (cat (str (len want)) " bytes against " (str (len got)) ", first difference at " (str i)
+      (if (fx< i 0) "" (cat "\n    want " (around want i) "\n    got  " (around got i))))))
+
+;; Up to 100 bytes around an offset, with anything unprintable escaped.
+(def- around ((text str) (i i64)) -> str
+  (let* ((n (len text)) (a (if (fx< i 50) 0 (fx- i 50))) (b (if (fx> (fx+ i 50) n) n (fx+ i 50))))
+    (escape text a b "")))
+
+;; Bytes of text from i to n, escaped.
+(def- escape ((text str) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((c (byte text i)))
+      (escape text (fx+ i 1) n (cat acc (if (and (fx>= c 32) (fx< c 127)) (bytes-byte c) (cat "\\x" (s/bytes-to-hex (bytes-byte c)))))))))
+
+;; ---- The object itself ----
+
+;; True for a whole AMD64 COFF object whose string table ends the file and whose time stamp is zero. The format audit
+;; suite checks the rest of the format; here the point is that determinism is claimed about a real object.
+(def- coff? ((obj str)) -> bool
+  (and (fx> (len obj) 20) (fx= (rd-u16 obj 0) 34404) (fx> (rd-u16 obj 2) 0) (fx<= (rd-u16 obj 2) 96) (fx= (rd-u32 obj 4) 0)
+    (fx> (rd-u32 obj 8) 0) (fx> (rd-u32 obj 12) 0) (fx= (rd-u16 obj 16) 0)
+    (let ((strs (fx+ (rd-u32 obj 8) (fx* (rd-u32 obj 12) 18))))
+      (and (fx<= (fx+ strs 4) (len obj)) (fx= (fx+ strs (rd-u32 obj strs)) (len obj))))))
+
+;; Names of the external symbols that a COFF object defines, from record i of n.
+(def- defined-names ((o str) (p i64) (n i64) (i i64) (secs i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((at-byte (fx+ p (fx* i 18)))
+           (name (if (fx= (rd-u32 o at-byte) 0) (nul-cstr o (fx+ p (fx+ (fx* n 18) (rd-u32 o (fx+ at-byte 4)))))
+                   (nul-cstr (sub o at-byte (fx+ at-byte 8)) 0)))
+           (sec (rd-u16 o (fx+ at-byte 12))))
+      (defined-names o p n (fx+ i (fx+ 1 (byte o (fx+ at-byte 17)))) secs
+        (if (and (fx> sec 0) (fx<= sec secs) (fx= (byte o (fx+ at-byte 16)) 2)) (cons name acc) acc)))))
+
+;; External symbols that a COFF object defines.
+(def- exports ((o str)) -> (list str) (if (coff? o) (defined-names o (rd-u32 o 8) (rd-u32 o 12) 0 (rd-u16 o 2) nil) nil))
+
+;; Symbols that a profile must define. A library has to export every entry point, or the object is not the library.
+(def- wanted ((c Combo)) -> (list str)
+  (if (equal (combo-name c) "library")
+    (list "detopt_data" "detopt_control" "detopt_numeric" "detopt_vectors" "detopt_tables" "detopt_all" "detopt_text" "alien_abi_version")
+    (list "main")))
+
+;; Wanted symbols that an object does not define.
+(def- absent ((o str) (c Combo)) -> (list str)
+  (let ((have (exports o)))
+    (fold-strings (lambda ((acc (list str)) (name str)) -> (list str) (if (null (member name have)) (cons name acc) acc)) nil (wanted c))))
+
+;; Fold text from the left.
+(def- fold-strings ((f (fn ((list str) str) (list str))) (acc (list str)) (xs (list str))) -> (list str)
+  (if (null xs) acc (fold-strings f (f acc (car xs)) (cdr xs))))
+
+;; Paths whose presence in an object would be a leak from this machine. The checkout itself only counts when it is
+;; long enough to mean anything, since a checkout at /w would otherwise fail every object that happens to hold those
+;; two bytes. Its fixture and library directories always count, and those are the paths a compiler could actually
+;; write down, so a short checkout loses no cover that matters.
+(def- leaked-paths ((e Env)) -> (list str)
+  (let ((root (env-root e)))
+    (append (list (env-dir e) (env-cache e) (env-copy e) (cat root "/" (fixtures)) (cat root "/lib/"))
+      (if (fx>= (len root) 8) (list root) nil))))
+
+;; True when a text holds none of the paths.
+(def- holds-none? ((o str) (paths (list str))) -> bool
+  (or (null paths) (and (not (s/contains o (car paths))) (holds-none? o (cdr paths)))))
+
+;; True when an object names no path from this machine.
+(def- no-paths? ((e Env) (o str)) -> bool (holds-none? o (leaked-paths e)))
+
+;; The path check must not fail a short checkout for its two bytes alone, and it must still see the source tree, the
+;; library and the scratch directory when they really are in the bytes.
+(def- path-check-ok () -> bool
+  (let ((short (make-env "/tmp/scratch-abcdef" "/w" "/tmp/cache-abcdef" "/tmp/scratch-abcdef/copy" nil "" "" "" "" "" nil)))
+    (and (no-paths? short "an object with /w in it, and /x and /lib too")
+      (not (no-paths? short (cat "leak /w/" (fixtures) "/stock.aln")))
+      (not (no-paths? short "leak /w/lib/sh.aln")) (not (no-paths? short "leak /tmp/scratch-abcdef/obj"))
+      (not (no-paths? short "leak /tmp/cache-abcdef/stock")))))
+
+;; ---- Compiles ----
+
+;; File name of one object.
+(def- object-name ((c Combo) (kind str)) -> str (cat (combo-name c) (combo-opt c) "-" kind ".obj"))
+
+;; Where one object goes. The moved compile gets another directory and another name, because an output path is one
+;; more thing that must not reach the bytes.
+(def- object-path ((e Env) (c Combo) (kind str)) -> str
+  (if (equal kind "moved") (cat (env-dir e) "/elsewhere/renamed-" (object-name c kind)) (cat (env-dir e) "/obj/" (object-name c kind))))
+
+;; One variable to set, and one to unset, typed so that a list can hold both.
+(def- var ((name str) (value str)) -> (pair str (? str)) (cons name value))
+(def- unset ((name str)) -> (pair str (? str)) (cons name nil))
+
+;; Environment that names no cache, so a cache from the caller cannot reach a compile that does not ask for one.
+(def- no-cache () -> Vars (list (unset "ALIEN_MOD_CACHE") (unset "ALIEN_STDLIB_CACHE") (unset "ALIEN_DERIVED_CACHE")))
+
+;; Module cache directory of one combination, inside the private directory directly under /tmp. The compiler makes
+;; this leaf itself at mode 0700, which is what its safety check wants to find.
+(def- cache-of ((e Env) (c Combo)) -> str (cat (env-cache e) "/" (combo-name c) (combo-opt c)))
+
+;; Environment of a cache compile. Every variable that switches a cache off is unset first, because the caller's
+;; NO_CACHE=1 would otherwise leave the module cache off while the suite claimed to test a warm one. The cache
+;; itself is the only one named, and HOME is private, so nothing here reaches the caller's home either.
+(def- cache-vars ((e Env) (c Combo)) -> Vars
+  (list (unset "NO_CACHE") (unset "ALIEN_NO_MOD_CACHE") (unset "ALIEN_NO_DERIVED_CACHE") (unset "ALIEN_SCRIPT_NO_CACHE")
+    (unset "ALIEN_STDLIB_CACHE") (unset "ALIEN_DERIVED_CACHE") (var "ALIEN_MOD_CACHE" (cache-of e c))
+    (var "TMPDIR" (cat (env-dir e) "/tmp-cache")) (var "HOME" (cat (env-dir e) "/home-cache")) (var "ALIEN_POOL_MAX_WORKERS" "2")))
+
+;; Compiler and its flags, with the library roots and the source as the caller spells them. Every compile passes
+;; --no-macro-cache, the cache compiles included: the macro cache is not what this suite tests, and unsetting
+;; NO_CACHE for the module cache must not quietly switch on a cache in the caller's home.
+(def- compile-argv ((compiler str) (c Combo) (roots (list str)) (source str) (target str) (out str)) -> (list str)
+  (append (cons compiler (append (combo-flags c) (list "--no-macro-cache")))
+    (append roots (list (combo-opt c) "--file" source "--target" target "--out-obj" out))))
+
+;; Library roots as --lib-dir arguments.
+(def- roots-of ((dirs (list str))) -> (list str)
+  (if (null dirs) nil (append (list "--lib-dir" (car dirs)) (roots-of (cdr dirs)))))
+
+;; One compile under the conditions that kind names. See the header for what each kind changes.
+(def- task-of ((e Env) (c Combo) (kind str)) -> Task
+  (let* ((dir (env-dir e)) (root (env-root e)) (out (object-path e c kind)) (src (combo-source c))
+         (plain (compile-argv "build/alien" c (roots-of (list "lib" (fixtures))) (cat (fixtures) "/" src) "win64" out)))
+    (cond
+      ((equal kind "moved")
+       ;; Another tree, absolute paths, the roots the other way round, the long target name, and an environment that
+       ;; disagrees about everything a compiler might read. The working directory is the file system root.
+       (make-task c kind out
+         (compile-argv (cat root "/build/alien") c (roots-of (list (env-copy e) (cat root "/lib"))) (cat (env-copy e) "/" src)
+           "x86-64-pc-windows-msvc" out)
+         (append (no-cache)
+           (list (var "TMPDIR" (cat dir "/tmp with space")) (var "HOME" (cat dir "/home-moved")) (var "TZ" "Pacific/Kiritimati")
+             (var "LANG" "C") (var "LC_ALL" "C") (var "USER" "nobody") (var "LOGNAME" "nobody") (var "HOSTNAME" "elsewhere")
+             (var "SOURCE_DATE_EPOCH" "123456789") (var "ALIEN_POOL_MAX_WORKERS" "1") (var "ALIEN_NO_AVX2" "1")
+             (var "ALIEN_NO_AVX512" "1") (var "PYTHONHASHSEED" "42")))
+         "/"))
+      ((equal kind "relative")
+       ;; The copied tree reached by relative paths from two levels up, with a wider pool and another time zone.
+       (make-task c kind out
+         (compile-argv (cat root "/build/alien") c (roots-of (list (cat root "/lib") "nested/src")) (cat "nested/src/" src) "win64"
+           (cat "../../obj/" (object-name c kind)))
+         (append (no-cache)
+           (list (var "TMPDIR" (cat dir "/tmp-relative")) (var "HOME" (cat dir "/home-relative")) (var "TZ" "America/New_York")
+             (var "LANG" "en_US.UTF-8") (var "USER" "someone") (var "HOSTNAME" "another-box")
+             (var "SOURCE_DATE_EPOCH" "1999999999") (var "ALIEN_POOL_MAX_WORKERS" "4")))
+         (cat dir "/deep/er")))
+      ((equal kind "clean")
+       ;; Nothing in the environment but what the compiler needs to start.
+       (make-task c kind out
+         (append (list "env" "-i" "PATH=/usr/bin:/bin" (cat "HOME=" dir "/home-clean") (cat "TMPDIR=" dir "/tmp-clean"))
+           (compile-argv (cat root "/build/alien") c (roots-of (list (cat root "/lib") (cat root "/" (fixtures))))
+             (cat root "/" (fixtures) "/" src) "win64" out))
+         nil dir))
+      ((s/starts-with kind "parallel")
+       ;; The parallel copies share one TMPDIR and one HOME, which is where a temporary name could collide.
+       (make-task c kind out plain
+         (append (no-cache) (list (var "TMPDIR" (cat dir "/tmp-shared")) (var "HOME" (cat dir "/home-shared")) (var "ALIEN_POOL_MAX_WORKERS" "1")))
+         root))
+      ((s/starts-with kind "cache")
+       ;; --json names the backend, which is the only way a caller can tell a stored or served object from a rebuild.
+       (make-task c kind out (append plain (list "--json")) (cache-vars e c) root))
+      (t
+       (make-task c kind out plain
+         (append (no-cache)
+           (list (var "TMPDIR" (cat dir "/tmp-base")) (var "HOME" (cat dir "/home-base")) (var "TZ" "UTC") (unset "SOURCE_DATE_EPOCH") (var "ALIEN_POOL_MAX_WORKERS" "2")))
+         root)))))
+
+;; Tasks for every combination under one kind.
+(def- tasks-of ((e Env) (cs (list Combo)) (kind str)) -> (list Task)
+  (if (null cs) nil (cons (task-of e (car cs) kind) (tasks-of e (cdr cs) kind))))
+
+;; Tasks for one combination under several kinds.
+(def- kinds-of ((e Env) (c Combo) (kinds (list str))) -> (list Task)
+  (if (null kinds) nil (cons (task-of e c (car kinds)) (kinds-of e c (cdr kinds)))))
+
+;; Tasks for every combination under several kinds, grouped by combination so that the copies of one object are in
+;; the pool at the same time.
+(def- grouped ((e Env) (cs (list Combo)) (kinds (list str))) -> (list Task)
+  (if (null cs) nil (append (kinds-of e (car cs) kinds) (grouped e (cdr cs) kinds))))
+
+;; A task as a job for sh/run-parallel. The job carries its own `timeout` as the command, with ALIEN_PARITY_DIR in
+;; the environment that run-parallel applies before it, because the timeout that run-parallel would add sits above
+;; that environment and the supervisor could not find it. Compiles get five minutes, which is far more than any of
+;; them needs. Even the empty-environment compile stays marked this way, since env -i only clears what the compiler
+;; inside the timeout sees.
+(def- spec-of ((e Env) (t Task)) -> any
+  (vec (cat (label (task-combo t)) " " (task-kind t)) (append (list "timeout" "-k" "5" "300") (task-argv t))
+    (cons (var "ALIEN_PARITY_DIR" (env-dir e)) (task-vars t)) (task-cwd t) nil))
+
+;; Jobs for a list of tasks.
+(def- specs ((e Env) (ts (list Task))) -> (list any) (if (null ts) nil (cons (spec-of e (car ts)) (specs e (cdr ts)))))
+
+;; Compilers to run at once: one for each processor, at most four, because run-mt-ci.aln runs other suites beside this
+;; one and an actor compile takes a few hundred megabytes.
+(def- compilers () -> i64 (!fs-ro !exec) (let ((cores (sh/nproc))) (if (fx> cores 4) 4 cores)))
+
+;; What went wrong with the compiles that failed, or "".
+(def- failures ((ts (list Task)) (rs (list any))) -> str
+  (if (null ts) ""
+    (let ((more (failures (cdr ts) (cdr rs))) (r (car rs)))
+      (if (fx= (at r 1) 0) more
+        (cat (at r 0) " gave " (str (at r 1)) ": " (tail (cat (at r 2) (at r 3))) "\n    " more)))))
+
+;; Run tasks with jobs compilers at a time and record one check for the whole phase. A failed phase prints the status
+;; and both streams of each compile that failed, so the compiler's own error is never swallowed. Returns the tally
+;; and the results in task order, for a caller that also reads what a compile said.
+(def- run-phase-of ((st (list i64)) (e Env) (name str) (jobs i64) (ts (list Task))) -> (pair (list i64) (list any))
+    (!io !fs-ro !exec !actors !try)
+  (let* ((rs (sh/run-parallel jobs (specs e ts))) (bad (failures ts rs)))
+    (cons (check st (cat name " (" (str (len ts)) " compiles)") (equal bad "") bad) rs)))
+
+;; The same, when the caller needs only the tally.
+(def- run-phase ((st (list i64)) (e Env) (name str) (jobs i64) (ts (list Task))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (car (run-phase-of st e name jobs ts)))
+
+;; Stored objects in one module cache. Module metadata, frontend records and compiler fingerprints do not count,
+;; because the compiler writes all of those while it works: counting files would pass a cache that never stored the
+;; object at all. A cache that stayed off has no directory, and this answers -1.
+(def- cache-artifacts ((dir str)) -> i64 !exec
+  (let ((res (sh/exec-cmd (list "find" dir "-maxdepth" "1" "-type" "f" "-name" "art_*.mc3") "")))
+    (if (fx= (at res 0) 0) (len (s/split-lines (at res 1))) -1)))
+
+;; True when a compile succeeded and its --json named backend, which is "obj" for an object the compiler built and
+;; "mod-cache" for one the module cache served.
+(def- backend? ((r any) (backend str)) -> bool
+  (and (fx= (at r 1) 0) (s/contains (at r 2) "\"ok\":true") (s/contains (at r 2) (cat "\"backend\":\"" backend "\""))))
+
+;; One cache compile. A cold compile has to build the object itself and leave the one stored object of its fresh
+;; cache behind, and the warm compile after it has to be served that object, still the only one there. Together the
+;; two are what makes the warm object mean something: without them, a caller's NO_CACHE=1, a TMPDIR that the compiler
+;; refuses or a cache that stores nothing would leave both compiles as plain rebuilds, and they would agree with each
+;; other for the wrong reason.
+(def- check-cache-one ((st (list i64)) (e Env) (t Task) (r any)) -> (list i64) (!io !exec)
+  (let* ((c (task-combo t)) (cold (equal (task-kind t) "cache-cold")) (n (cache-artifacts (cache-of e c)))
+         (want (if cold "obj" "mod-cache")))
+    (check st (cat (label c) (if cold " cold compile builds the object and stores one art_*.mc3"
+                               " warm compile is served by the module cache"))
+      (and (backend? r want) (fx= n 1))
+      (cat "status " (str (at r 1)) ", wanted backend " want " and one art_*.mc3 in " (cache-of e c) ", found " (str n)
+        ": " (tail (cat (at r 2) (at r 3)))))))
+
+;; The cache compiles of one kind in a phase, whose tasks may hold other kinds beside them.
+(def- check-cache-phase ((st (list i64)) (e Env) (ts (list Task)) (rs (list any)) (kind str)) -> (list i64) (!io !exec)
+  (if (null ts) st
+    (check-cache-phase (if (equal (task-kind (car ts)) kind) (check-cache-one st e (car ts) (car rs)) st)
+      e (cdr ts) (cdr rs) kind)))
+
+;; Object that one compile wrote, or "".
+(def- object-of ((e Env) (c Combo) (kind str)) -> str (!fs-ro !try) (sh/read-file-or (object-path e c kind) ""))
+
+;; Kinds that must match the first object.
+(def- repeats () -> (list str) (list "repeat" "cache-cold" "cache-warm" "parallel-1" "parallel-2" "parallel-3" "parallel-4" "moved" "relative" "clean"))
+
+;; Kinds whose object differs from the first one, with the first difference of each.
+(def- differing ((e Env) (c Combo) (base str) (kinds (list str))) -> str (!fs-ro !try)
+  (if (null kinds) ""
+    (let* ((got (object-of e c (car kinds))) (more (differing e c base (cdr kinds))))
+      (if (same-object? base got) more (cat (car kinds) ": " (diff-detail base got) "\n    " more)))))
+
+;; Every object of one combination, its format, its symbols and the paths that must not be in it. Returns the tally and
+;; the hash, so that the levels can be compared with each other afterwards.
+(def- check-combo ((st (list i64)) (e Env) (c Combo)) -> (pair (list i64) str) (!io !fs-ro !try)
+  (let* ((base (object-of e c "base")) (bad (differing e c base (repeats))) (absent (absent base c))
+         (st1 (check st (cat (label c) ": " (str (fx+ 1 (len (repeats)))) " objects hold the same bytes, SHA-256 " (digest base)
+                       ", " (str (len base)) " bytes")
+                (and (fx> (len base) 0) (equal bad "")) bad))
+         (st2 (tally3-check st1 (cat (label c) " is a whole AMD64 COFF object with a zero time stamp") (coff? base)))
+         (st3 (check st2 (cat (label c) " defines " (string-join (wanted c) " ")) (null absent) (cat "missing " (str absent)))))
+    (cons (tally3-check st3 (cat (label c) " names no path from this machine") (and (fx> (len base) 0) (no-paths? e base))) (digest base))))
+
+;; Every combination, with the hash of each by label.
+(def- check-combos ((st (list i64)) (e Env) (cs (list Combo)) (acc (map str str))) -> (pair (list i64) (map str str)) (!io !fs-ro !try)
+  (if (null cs) (cons st acc)
+    (let ((r (check-combo st e (car cs)))) (check-combos (car r) e (cdr cs) (put acc (label (car cs)) (cdr r))))))
+
+;; Hashes of one profile at several levels.
+(def- hashes-of ((m (map str str)) (name str) (opts (list str))) -> (list str)
+  (if (null opts) nil (cons (get-or m (cat name " " (car opts)) "") (hashes-of m name (cdr opts)))))
+
+;; True when no hash repeats and none is empty. A level that the compiler dropped would show up here, because the
+;; object would be the one that another level wrote.
+(def- distinct? ((xs (list str))) -> bool
+  (or (null xs) (and (fx= (len (car xs)) 64) (null (member (car xs) (cdr xs))) (distinct? (cdr xs)))))
+
+;; The levels of each profile must write different objects.
+(def- check-levels ((st (list i64)) (m (map str str))) -> (list i64) !io
+  (let ((four (list "-O0" "-O1" "-O2" "-Os")))
+    (tally3-check
+      (tally3-check
+        (tally3-check st "the four stock levels write four different objects" (distinct? (hashes-of m "stock" four)))
+        "the four library levels write four different objects" (distinct? (hashes-of m "library" four)))
+      "the two actor levels write two different objects" (distinct? (hashes-of m "actors" (list "-O1" "-O2"))))))
+
+;; ---- Refusals ----
+
+;; Actor compiles at the levels that Windows does not support, once in the checkout and once from the copied tree.
+(def- refusal-tasks ((e Env)) -> (list Task)
+  (grouped e (combos-of "actors" "actors.aln" (list "--acr") (list "-O0" "-Os")) (list "refused" "moved")))
+
+;; True when a refused compile gave 1, said why in the same words and wrote no object.
+(def- refusal-ok? ((t Task) (r any)) -> bool !fs-ro
+  (and (fx= (at r 1) 1) (not (sh/file-p (task-out t)))
+    (s/contains (at r 3) "--acr on x86-64-pc-windows-msvc supports -O1 and -O2 only (not -O0 or -Os)")))
+
+;; Records for the refused compiles, and whether the two attempts at each level said the same thing.
+(def- check-refusals ((st (list i64)) (e Env)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((ts (refusal-tasks e)) (rs (sh/run-parallel 1 (specs e ts))))
+    (check-refusal-pairs st ts rs)))
+
+;; One check for each level, over its two attempts.
+(def- check-refusal-pairs ((st (list i64)) (ts (list Task)) (rs (list any))) -> (list i64) (!io !fs-ro)
+  (if (null ts) st
+    (let* ((a (car ts)) (b (nth 1 ts)) (ra (car rs)) (rb (nth 1 rs))
+           (good (and (refusal-ok? a ra) (refusal-ok? b rb) (equal (at ra 3) (at rb 3)) (equal (at ra 2) (at rb 2)))))
+      (check-refusal-pairs
+        (check st (cat (label (task-combo a)) " is refused the same way twice and writes no object") good
+          (cat (str (at ra 1)) " and " (str (at rb 1)) ": " (tail (cat (at ra 2) (at ra 3) (at rb 2) (at rb 3)))))
+        (cdr (cdr ts)) (cdr (cdr rs))))))
+
+;; ---- Running the programs ----
+
+;; Programs that run: the stock one at every level and the actor one at both of its levels.
+(def- runnable () -> (list Combo)
+  (append (combos-of "stock" "stock.aln" nil (list "-O0" "-O1" "-O2" "-Os")) (combos-of "actors" "actors.aln" (list "--acr") (list "-O1" "-O2"))))
+
+;; Linux program of a combination.
+(def- linux-path ((e Env) (c Combo)) -> str (cat (env-dir e) "/linux/" (combo-name c) (combo-opt c)))
+
+;; Windows program of a combination.
+(def- exe-path ((e Env) (c Combo)) -> str (cat (env-dir e) "/obj/" (combo-name c) (combo-opt c) "-base.exe"))
+
+;; Compile a combination for Linux.
+(def- linux-task ((e Env) (c Combo)) -> Task
+  (make-task c "linux" (linux-path e c)
+    (append (cons "build/alien" (append (combo-flags c) (list "--no-macro-cache")))
+      (list "--lib-dir" "lib" "--lib-dir" (fixtures) (combo-opt c) "--file" (cat (fixtures) "/" (combo-source c)) "--bin" (linux-path e c)))
+    (append (no-cache)
+      (list (var "TMPDIR" (cat (env-dir e) "/tmp-linux")) (var "HOME" (cat (env-dir e) "/home-linux")) (var "ALIEN_POOL_MAX_WORKERS" "1")))
+    (env-root e)))
+
+;; Linux compiles for every runnable combination.
+(def- linux-tasks ((e Env) (cs (list Combo))) -> (list Task)
+  (if (null cs) nil (cons (linux-task e (car cs)) (linux-tasks e (cdr cs)))))
+
+;; Run a program with the one argument that keeps its work at run time, keeping its streams in files named after
+;; base. Programs get the same five minutes as compiles, because the first Wine run also builds a fresh prefix and a
+;; busy machine can take minutes over that alone.
+(def- run-prog ((e Env) (base str) (cmd (list str)) (vars Vars)) -> Run (!fs-ro !exec !try)
+  (run-cmd e 300 vars base (append cmd (list "--" "0"))))
+
+;; Where the streams of one program run go.
+(def- run-base ((e Env) (where str) (c Combo)) -> str (cat (env-dir e) "/run-" where "-" (combo-name c) (combo-opt c)))
+
+;; Output of a run, or "" when it failed or wrote to its error output.
+(def- output-of ((r Run)) -> str (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1) ""))
+
+;; Detail of a run that did not give the output that was wanted. What was wanted and what came out are separate
+;; arguments, because a caller that passed the run's own output as both would always read that the first difference
+;; is at -1, which tells nobody anything.
+(def- run-detail ((want str) (got str) (r Run)) -> str
+  (cat "status " (str (at r 0)) (if (equal (at r 2) "") "" (cat ", errors " (tail (at r 2)))) "\n    " (diff-detail want got)))
+
+;; Detail of the reference run itself, which has nothing to be compared against yet: its status, how much it printed,
+;; and the end of what it printed, since a missing last line is the usual reason it is not complete.
+(def- reference-detail ((r Run)) -> str
+  (cat "status " (str (at r 0)) ", " (str (len (at r 1))) " bytes of output"
+    (if (equal (at r 2) "") "" (cat ", errors " (tail (at r 2)))) "\n    output ends " (around (at r 1) (len (at r 1)))))
+
+;; The part of an output that every build shares.
+(def- shared ((out str)) -> str
+  (let ((i (string-find out "--- end of the shared part ---\n" 0))) (if (fx< i 0) "" (sub out 0 (fx+ i 31)))))
+
+;; Run the Linux programs. The stock program at -O0 is the reference, since it is the level with the least to get
+;; wrong, and its own checked lines have already stopped it if they were wrong. Returns the tally and both references.
+(def- check-linux ((st (list i64)) (e Env)) -> (tuple (list i64) str str) (!io !fs-ro !exec !actors !try)
+  (let* ((st1 (run-phase st e "Linux programs compile" (compilers) (linux-tasks e (runnable))))
+         (ref-c (make-combo "stock" "stock.aln" nil "-O0")) (ref-r (run-prog e (run-base e "Linux" ref-c) (list (linux-path e ref-c)) nil))
+         (ref (output-of ref-r))
+         (act-c (make-combo "actors" "actors.aln" (list "--acr") "-O1")) (act-r (run-prog e (run-base e "Linux" act-c) (list (linux-path e act-c)) nil))
+         (act (output-of act-r))
+         (st2 (check st1 (cat "Linux stock -O0 passes its checked lines in " (str (len ref)) " bytes") (complete? ref) (reference-detail ref-r)))
+         (st3 (check st2 "Linux actors -O1 passes its checked lines and gives the same shared part"
+                (and (complete? act) (fx> (len (shared ref)) 50000) (equal (shared act) (shared ref)))
+                (run-detail (shared ref) (shared (at act-r 1)) act-r)))
+         (others (append (combos-of "stock" "stock.aln" nil (list "-O1" "-O2" "-Os")) (combos-of "actors" "actors.aln" (list "--acr") (list "-O2")))))
+    (vec (check-runs st3 e others ref act (lambda ((c Combo)) -> (list str) (list (linux-path e c))) nil "Linux") ref act)))
+
+;; Run each combination and compare it with the reference for its profile.
+(def- check-runs ((st (list i64)) (e Env) (cs (list Combo)) (ref str) (act str) (cmd (fn (Combo) (list str))) (vars Vars) (where str))
+    -> (list i64) (!io !fs-ro !exec !try)
+  (if (null cs) st
+    (let* ((c (car cs)) (want (if (equal (combo-name c) "actors") act ref)) (r (run-prog e (run-base e where c) (cmd c) vars))
+           (good (and (same-output? want (output-of r)) (equal (shared (at r 1)) (shared ref)))))
+      (check-runs (check st (cat where " " (label c) " prints the same bytes") good (if good "" (run-detail want (at r 1) r)))
+        e (cdr cs) ref act cmd vars where))))
+
+;; True for a PE program for AMD64.
+(def- exe? ((image str)) -> bool
+  (and (fx> (len image) 512) (equal (sub image 0 2) "MZ")
+    (let ((pe (rd-u32 image 60)))
+      (and (fx> pe 0) (fx< (fx+ pe 24) (len image)) (fx= (rd-u32 image pe) 17744) (fx= (rd-u16 image (fx+ pe 4)) 34404)))))
+
+;; Link the first object of each runnable combination, then run the programs as far as the tools allow. The private
+;; prefix already exists by now, since the supervisor creates it before any work starts and make-prefix does so where
+;; there is no supervisor; a prefix the caller gave may not exist yet, so the mkdir below covers that case. Either way
+;; the directory is there before the first run, because Wine would otherwise announce the directory that it created
+;; on the error output of that program, and a program must write nothing there.
+(def- check-windows ((st (list i64)) (e Env) (ref str) (act str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null (env-link e)) (skip-runs st (runnable) (env-why e))
+    (let ((st1 (link-all st e (runnable))))
+      (if (equal (env-run e) "") (skip-runs st1 (runnable) "Wine not found")
+        (progn (sh/mkdir-p (env-prefix e))
+          (check-runs st1 e (runnable) ref act (lambda ((c Combo)) -> (list str) (list (env-run e) (exe-path e c))) (env-vars e) "Win64"))))))
+
+;; One skip for each program that cannot run.
+(def- skip-runs ((st (list i64)) (cs (list Combo)) (why str)) -> (list i64) !io
+  (if (null cs) st (skip-runs (tally3-skip-reason st (cat "Win64 " (label (car cs)) " prints the same bytes") why) (cdr cs) why)))
+
+;; Link every object into a program that was not there before.
+(def- link-all ((st (list i64)) (e Env) (cs (list Combo))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null cs) st
+    (let* ((c (car cs)) (obj (object-path e c "base")) (exe (exe-path e c)) (new (not (sh/file-p exe))) (r (link-exe e obj exe))
+           (good (and (fx= (at r 0) 0) new (exe? (sh/read-file-or exe "")))))
+      (link-all (check st (cat "Win64 " (label c) " links into an AMD64 program") good
+                  (cat "status " (str (at r 0)) "\n" (tail (cat (at r 1) (at r 2)))) ) e (cdr cs)))))
+
+;; ---- Suite ----
+
+;; Directories that the compiles write into.
+(def- make-dirs ((dir str) (names (list str))) -> any !fs
+  (if (null names) nil (progn (sh/mkdir-p (cat dir "/" (car names))) (make-dirs dir (cdr names)))))
+
+;; Copy the fixtures to a tree of their own and give them an old time, so that neither the place nor the clock of the
+;; source can be what makes two objects agree.
+(def- copy-source ((e Env) (files (list str))) -> bool (!fs !fs-ro !exec)
+  (if (null files)
+    (fx= (at (sh/exec-cmd (append (list "touch" "-t" "200101010000")
+                            (map-strings (lambda ((f str)) -> str (cat (env-copy e) "/" f)) (fixture-files))) "") 0) 0)
+    (and (sh/cp-file (cat (env-root e) "/" (fixtures) "/" (car files)) (cat (env-copy e) "/" (car files)))
+      (copy-source e (cdr files)))))
+
+;; Image of a list of text.
+(def- map-strings ((f (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (f (car xs)) (map-strings f (cdr xs)))))
+
+;; Compile everything, compare the objects, then run the programs on both targets.
+(def- suite ((e Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (make-dirs (env-dir e) (list "obj" "elsewhere" "linux" "deep/er/nested/src" "tmp-base" "tmp-cache" "tmp-shared"
+                            "tmp with space" "tmp-relative" "tmp-clean" "tmp-linux" "home-base" "home-cache" "home-linux"
+                            "home-shared" "home-moved" "home-relative" "home-clean"))
+  (let* ((cs (combos))
+         (st0 (tally3-check (list 0 0 0) "the comparators see a flipped byte, a cut and a line end, and the path check allows a short checkout"
+                (and (comparator-ok) (path-check-ok))))
+         (st1 (tally3-check st0 "the source copies to another tree with an old time" (copy-source e (fixture-files))))
+         (st2 (run-phase st1 e "the first object of every combination compiles" 1 (tasks-of e cs "base")))
+         (ended (sys-wall-seconds)))
+    ;; A delay that a one-second time stamp could not hide in, before anything is compiled again.
+    (sh/exec-cmd (list "sleep" "3") "")
+    (let* ((st3 (tally3-check st2 "the repeats start at least two seconds after the first compiles ended" (fx>= (fx- (sys-wall-seconds) ended) 2)))
+           (cold-ts (grouped e cs (list "repeat" "cache-cold")))
+           (cold (run-phase-of st3 e "every combination compiles again, then cold against a module cache" 1 cold-ts))
+           (st4b (check-cache-phase (car cold) e cold-ts (cdr cold) "cache-cold"))
+           (warm-ts (tasks-of e cs "cache-warm"))
+           (warm (run-phase-of st4b e "every combination compiles warm against the cache it just wrote" 1 warm-ts))
+           (st4c (check-cache-phase (car warm) e warm-ts (cdr warm) "cache-warm"))
+           (st5 (run-phase st4c e "the parallel copies, and the moved, relative and clean compiles" (compilers)
+                  (grouped e cs (list "parallel-1" "parallel-2" "parallel-3" "parallel-4" "moved" "relative" "clean"))))
+           (checked (check-combos st5 e cs (make-map)))
+           (st6 (check-levels (car checked) (cdr checked)))
+           (st7 (check-refusals st6 e))
+           (linux (check-linux st7 e)))
+      (check-windows (at linux 0) e (at linux 1) (at linux 2)))))
+
+;; Environment of Windows programs. Wine without its add-ons would ask to install them.
+(def- wine-vars ((prefix str)) -> Vars
+  (list (var "WINEPREFIX" prefix) (var "WINEDEBUG" "-all") (var "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+
+;; Run every check in dir, with the module caches in cache. An error that stops the checks is a failure, with its own
+;; text. Only a private prefix is ever stopped, also after such an error, and a server that does not stop is one more
+;; failure that names the prefix it kept. A prefix the caller passed in may be in use, so the supervisor is told about
+;; no prefix at all in that case, and the same goes for a machine that cannot run Windows programs.
+(def- check-in ((caller str) (made str) (cache str) (link (pair (list str) str)) (run str)) -> (list i64)
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (or (sh/realpath made) made)) (root (or (sh/cwd) ".")) (given (env-or "WINEPREFIX" ""))
+         (prefix (if (equal given "") (cat dir "-wine") given))
+         (private (if (and (equal given "") (not (null (car link))) (not (equal run ""))) prefix ""))
+         (server (if (equal run "") "" (wine-server run)))
+         (e (make-env dir root cache (cat dir "/deep/er/nested/src") (car link) (cdr link) run prefix private server (wine-vars prefix))))
+    (if (sh/chmod "700" cache) nil (error (cat "cannot make the cache directory private: " cache)))
+    (cond ((not (equal caller "")) (supervise caller dir private server cache)) ((not (equal private "")) (make-prefix private)))
+    (let ((st (match (r/from-try (xa-try (lambda () -> (list i64) (suite e))))
+                ((r/Ok done) done)
+                ((r/Err why) (tally3-check (list 0 0 0) (cat "the checks stopped with an error: " why) nil)))))
+      (if (equal private "") st
+        (let ((why (if (equal caller "") (stop-wine-direct private server) (stop-wine dir))))
+          (check st "the private Wine server stops and its prefix is gone" (equal why "") why))))))
+
+;; True when a skip fails the run:
+;; - with --no-skip or ALIEN_REQUIRE_WINE;
+;; - with ALIEN_NO_SKIP or CI=1, unless CI=true and the linker or Wine is missing. Hosted Linux CI sets CI=true, and
+;;   run-mt-ci.aln gives ALIEN_NO_SKIP=1 to every suite there, but its machines may have only one of the two or neither.
+(def- strict ((link (pair (list str) str)) (run str)) -> bool (!io !exec)
+  (let ((hosted (and (equal (env-or "CI" "") "true") (or (null (car link)) (equal run "")))))
+    (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0")) (and (no-skip-mode-p) (not hosted)))))
+
+;; Print the counts and return the exit status.
+(def- finish ((st (list i64)) (refused bool)) -> i64 !io
+  (let* ((skipped (fx> (nth 2 st) 0)) (bad (or refused (fx> (nth 1 st) 0))))
+    (print (cat "=== win64_codegen_determinism_opt_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
+             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
+
+;; Record a failure for each result of wrong-names.
+(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
+
+;; Exit 0 when nothing failed, also with skips that this machine allows; 1 after a failure or a skip that it does
+;; not allow; 2 for bad usage. The scratch directory follows TMPDIR, while the module caches get their own private
+;; directory directly under /tmp. A nested TMPDIR at mode 0755 is a fine place for scratch, but the compiler refuses
+;; a cache below it, and rightly so. Both directories remove themselves on a normal exit, and the supervisor removes
+;; them, and the private Wine prefix beside the scratch directory, when the suite is killed. The parent is read
+;; before anything else, because it changes when alien-run is killed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((caller (parent-pid)) (args (cdr (sys-argv))) (wrong (wrong-names)))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip")))) (print-err "usage: win64_codegen_determinism_opt_parity_test.aln [--no-skip]") 2)
+      ((orphaned? caller) (finish (check-names (list 0 0 0) (list "alien-run ended before the suite started")) nil))
+      ((not (null wrong)) (finish (check-names (list 0 0 0) wrong) nil))
+      (t
+       (let* ((link (linker)) (run (runner))
+              (st (sh/with-temp-dir "alien-win64-determinism"
+                    (lambda ((dir str)) -> (list i64)
+                      (sh/with-temp-dir-in "/tmp" "alien-win64-determinism-cache"
+                        (lambda ((cache str)) -> (list i64) (check-in caller dir cache link run))))))
+              (refused (and (fx> (nth 2 st) 0) (strict link run))))
+         (if refused (print "  [FAIL] skipped checks are not allowed here: see `strict` in this test") nil)
+         (finish st refused))))))
