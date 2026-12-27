@@ -1068,7 +1068,7 @@
         (if (not (null e)) (values base s1 e)
           (match base
             ((jp/JArr xs) (ext-proj-loop cx fid r xs 0 (len xs) 0 (cx-null cx) (fx= fid 10) s1))
-            (_ (type-err cx fid 0 "an array of numbers or strings")))))))
+            (_ (type-err cx fid 0 "an array of numbers or an array of strings")))))))
 
   ;; Single-pass max/min accumulator over non-null projected values r(xs[i]).
   (def- ext-proj-loop ((cx Cx) (fid i64) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64)
@@ -1095,7 +1095,7 @@
         (if (not (null e)) (values base s1 e)
           (match base
             ((jp/JArr xs) (len-proj-loop cx r xs 0 (len xs) 0 s1))
-            (_ (type-err cx 8 0 "a string, array or object")))))))
+            (_ (type-err cx 8 0 "a string, an array or an object")))))))
 
   ;; Counts non-null results of r over xs[i..n).
   (def- len-proj-loop ((cx Cx) (r ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (s i64)) -> ER
@@ -1113,7 +1113,7 @@
         (if (not (null e)) (values base s1 e)
           (match base
             ((jp/JArr xs) (len-filter-loop cx r c xs 0 (len xs) 0 s1))
-            (_ (type-err cx 8 0 "a string, array or object")))))))
+            (_ (type-err cx 8 0 "a string, an array or an object")))))))
 
   ;; Counts elements of xs[i..n) where c is truthy and r yields non-null.
   (def- len-filter-loop ((cx Cx) (r ps/Jm) (c ps/Jm) (xs (vec jp/JVal)) (i i64) (n i64) (cnt i64) (s i64)) -> ER

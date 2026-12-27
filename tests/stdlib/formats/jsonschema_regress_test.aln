@@ -1754,6 +1754,23 @@
                 (fmt/format-check "uri-reference" "relative/path?a=%20#b"))
            "R3 New M: URI & URI-reference parity on %, [, IPvFuture, %00, >65536B"))))
 
+;; Regression: the fused length/max/min projection paths report the same error text as the plain functions.
+(def case-jmes-fusion-error-parity () -> str
+  (let ((doc (pj "{'a': true}")))
+    (verdict! "jmes-fusion-error-parity"
+      (:ck (equal (jq "length(a[*].x)" doc) (jq "length(a[*].x | @)" doc))
+           "length(a[*].x) error matches the unfused form")
+      (:ck (equal (jq "length(a[?x].y)" doc) (jq "length(a[?x].y | @)" doc))
+           "length(a[?x].y) error matches the unfused form")
+      (:ck (equal (jq "a[*].x | length(@)" doc) (jq "length(a)" doc))
+           "a[*].x | length(@) uses the plain length() error")
+      (:ck (equal (jq "max(a[*].x)" doc) (jq "a[*].x | max(@)" doc))
+           "max(a[*].x) error matches the unfused form on a non-array base")
+      (:ck (equal (jq "min(a[*].x)" doc) (jq "a[*].x | min(@)" doc))
+           "min(a[*].x) error matches the unfused form on a non-array base")
+      (:ck (string-eq-at (jq "length(a[*].x)" doc) 0 "!jmespath: invalid-type: length()")
+           "the shared error is still invalid-type"))))
+
 ;; Runs every group.
 (def main () -> str
   (run-cases!
@@ -1764,4 +1781,4 @@
     case-const-enum-unique-step-budget case-dfa-forged-bounds case-utf8-error-clipping case-jmes-raw-escapes
     case-idn-alabel-validation case-type-array-and-jbig-nonneg case-diff-jbig-identity case-fast-path-parity
     case-schema-fast-path-parity case-patch-jmes-fast-path-parity case-bv-fast-parity case-r2-bounds-and-parity
-    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri))
+    case-r2-mutant-killers case-r3-seal case-r4-step-parity case-r5-seal case-wasi-h12 case-r3-collect-and-uri case-jmes-fusion-error-parity))
