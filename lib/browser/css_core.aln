@@ -374,8 +374,18 @@
             (decl-seg-end s (if (or op? cl?) (fx+ i 1) (atom-end s i end)) end sep (cond (op? (fx+ depth 1)) ((and cl? (fx> depth 0)) (fx- depth 1)) (t depth)) no-bang?))))))
   ;; If `s[a..b)` ends with `!` + optional ASCII whitespace + case-insensitive `important`, return trimmed end before `!`, else -1.
   (def- strip-imp-end ((a i64) (s str) (b i64)) -> i64
-    (cond ((or (fx< (fx- b a) 10) (not (lim/lim-se? (css-fast-lo (sub s (fx- b 9) b)) "important"))) -1)
-          (t (let ((p (css-trim-r s (fx- b 9) 0))) (if (and (fx> p a) (fx= (lim/lim-b-at s (fx- p 1)) 33)) (css-trim-r s (fx- p 1) 0) -1)))))
+    (let ((i (fx- b 9)))
+      ;; Set the ASCII case bit in each byte and compare to little-endian "importan".
+      (cond ((or (fx< (fx- b a) 10)
+                 (not (fx= (fxor (byte s (fx- b 1)) 32) 116))
+                 (not (u64= (u64-or (bytes-u64-at s i) (u64 2314885530818453536)) (u64 7953766451757739369)))) -1)
+            (t (let* ((j (fx- i 1))
+                      (bang (if (fx= (byte s j) 33) j
+                              (let ((p (css-trim-r s i 0)))
+                                (if (and (fx> p a) (fx= (byte s (fx- p 1)) 33)) (fx- p 1) -1)))))
+                 (cond ((fx< bang 0) -1)
+                       ((and (fx> bang 0) (fx> (byte s (fx- bang 1)) 32)) bang)
+                       (t (css-trim-r s bang 0))))))))
   ;; First unescaped `:` in `s[i..b)` skipping CSS escapes, or `-1`.
   (def- find-colon-esc ((s str) (i i64) (b i64)) -> i64
     (cond ((fx>= i b) -1) ((fx= (lim/lim-b-at s i) 58) i) ((escape-at? s i b) (find-colon-esc s (escape-end s i b) b)) (t (find-colon-esc s (fx+ i 1) b))))
@@ -386,8 +396,8 @@
   (def- prop-end ((s str) (a i64) (col i64)) -> i64
     (if (fx< (find-b s a col 92) 0) (css-trim-r s col a) (let ((e (ident-end s a col))) (if (fx= (css-trim-l s e col) col) e (css-trim-r s col a)))))
   ;; Normalize CSS declaration property name: decode escapes first, preserving case on `--*` custom properties and lowercasing standard properties.
-  (def- norm-prop-name ((s str) (a i64) (e i64)) -> str
-    (let* ((raw (sub s a e)) (u (if (fx< (bytes-find-byte raw 0 92) 0) raw (css-unesc-ident raw))))
+  (def- norm-prop-name ((s str) (a i64) (e i64) (no-esc? bool)) -> str
+    (let* ((raw (sub s a e)) (u (if (or no-esc? (fx< (bytes-find-byte raw 0 92) 0)) raw (css-unesc-ident raw))))
       (if (and (fx>= (len u) 2) (fx= (lim/lim-b-at u 0) 45) (fx= (lim/lim-b-at u 1) 45)) u (css-fast-lo u))))
   ;; Out-of-line monomorphic HAMT helpers for `css_core` `(map str i64)` / `(map str str)` / `(map str (list CssRule))`.
   (def- mi-g ((k str) (m (map str i64)) (d i64)) -> i64 (let ((v (get m k))) (if (null v) d v)))
@@ -448,7 +458,7 @@
             (bind (ds1 z1)
               (if (fx<= col a) (values decls zm)
                 (let* ((pe (if no-ub? (if (fx> (byte s (fx- col 1)) 32) col (css-trim-r s col a)) (prop-end s a col)))
-                       (prop (if (and no-ub? all-lo?) (sub s a pe) (norm-prop-name s a pe)))
+                       (prop (if (and no-ub? all-lo?) (sub s a pe) (norm-prop-name s a pe no-ub?)))
                        (va0 (fx+ col 1))
                        (va (cond ((fx>= va0 b) va0) ((fx> (byte s va0) 32) va0) ((and (fx= (byte s va0) 32) (fx< (fx+ va0 1) b) (fx> (byte s (fx+ va0 1)) 32)) (fx+ va0 1)) (t (css-trim-l s va0 b))))
                        (ie (if clean? -1 (strip-imp-end va s b))) (imp (fx>= ie 0)) (ve (if imp ie b)))
@@ -620,7 +630,7 @@
           (bind (_l _q z1) (layer-reg-path pref t0 0 (len t0) zm) (layer-reg-stmt (lim/lim-tl nms) pref z1))))))
   ;; Evaluate one `@supports` declaration `(prop : val)` (`1` supported, `0` unsupported) delegating property/value checks to `css_color4`.
   (def- sup-decl-eval ((inner str) (col i64) (pe i64)) -> i64
-    (let* ((n (len inner)) (prop (norm-prop-name inner 0 pe)) (va (css-sep-trim-l inner (fx+ col 1) n)) (ie (strip-imp-end va inner n)) (ve (if (fx>= ie 0) ie n)))
+    (let* ((n (len inner)) (prop (norm-prop-name inner 0 pe nil)) (va (css-sep-trim-l inner (fx+ col 1) n)) (ie (strip-imp-end va inner n)) (ve (if (fx>= ie 0) ie n)))
       (cond ((not (w17/v17-delims-ok? inner va ve t)) 0) ((cprop? prop) 1) ((fx>= va ve) 0)
             (t (let* ((val (sub inner va ve)) (lo (css-fast-lo val)) (dk (css-prop-id prop)) (pn (len prop)) (unk? (fx< dk 0))
                       (bpk (sup-decl-eval-bpk dk unk? pn prop))
@@ -745,7 +755,7 @@
       (cond ((fx= b 60) (cond ((and (fx<= (fx+ i 4) n) (string-eq-at s i "<!--")) 4) ((and (fx<= (fx+ i 9) n) (string-eq-at s i "<![CDATA[")) 9) (t 0)))
             ((and (or (fx= b 45) (fx= b 93)) (fx<= (fx+ i 3) n) (or (string-eq-at s i "-->") (string-eq-at s i "]]>"))) 3)
             (t 0))))
-  ;; Repair unclosed strings/parentheses at EOF of an unclosed ruleset body `s[i..n)` in one pass per CSS2.1 §4.2.
+  ;; Repair unclosed strings/parentheses at EOF of an unclosed ruleset body `s[i..n)` in one pass per CSS2.1 section 4.2.
   (def- close-eof-go ((sb !strbuf) (s str) (i i64) (n i64) (dp i64) (q i64)) -> str
     (if (fx>= i n)
       (cond ((not (fx= q 0)) (close-eof-go (strbuf-push-byte! sb q) s n n dp 0))
@@ -1290,7 +1300,7 @@
   ;; Expand an already-resolved `var()` shorthand value `v` for property `p` omitting constituents in 12-bit mask `cm`, prepending reversed onto `acc`.
   (def- css-expand-sh-cut ((p str) (v str) (cm i64) (imp bool) (acc (list CssDecl))) -> (list CssDecl)
     (if (fx= (len v) 0) acc (expand-sh-cut (map) 0 cm (make-cssdecl p v imp) acc)))
-  ;; Resolve `revert-layer` (CSS Cascade 5 §7.3.5 rollback interval, including !important inline exception) and `revert` (all author levels).
+  ;; Resolve `revert-layer` (CSS Cascade 5 section 7.3.5 rollback interval, including !important inline exception) and `revert` (all author levels).
   (def- resolve-rev-layer ((hi-lo (list (pair i64 CssDecl))) (cut-all i64) (cuts (map str i64)) (out (list CssDecl))) -> (list CssDecl)
     (if (null hi-lo) out
       (let* ((it (lim/lim-hd hi-lo)) (d (lim/lim-kd it)) (lvl (lim/lim-ka it)) (p (cssdecl-prop d)) (fl (cssdecldata-flags d))

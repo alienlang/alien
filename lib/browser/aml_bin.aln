@@ -49,10 +49,24 @@
   ;; Canonical LEB128 uvarint reader returning `Result (val . next-pos)` for STRS/EXT/section headers.
   (def- read-uvarint ((buf str) (pos i64) (end i64)) -> (res/Result (pair i64 i64) str)
     (let ((pk (read-uv-pk buf pos end))) (if (fx< pk 0) (res/Err "ERR_BINARY:") (res/Ok (cons (fxand pk 4294967295) (fxshr pk 32))))))
-  ;; Single-pass ASCII fast check: 0 = valid printable/ASCII with no NUL, 1 = found NUL, 2 = found non-ASCII (>=128).
-  ;; Uses the word/SIMD scanners: a NUL strictly before the first high-bit byte reports 1, any high-bit byte 2.
-  (def- ascii-scan-code ((s str) (i i64) (n i64)) -> i64 (let* ((na (bytes-find-non-ascii s i)) (nul (bytes-find-byte s i 0)))
-      (cond ((and (fx>= nul 0) (fx< nul n) (fx< nul na)) 1) ((fx< na n) 2) (t 0))))
+  ;; Classify the first non-ASCII or NUL byte in [i, end): 0 for neither, 1 for NUL, 2 for non-ASCII.
+  (def- ascii-scan-tail-code ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end) 0
+      (let ((b (byte s i)))
+        (cond ((fx= b 0) 1) ((fx>= b 128) 2) (t (ascii-scan-tail-code s (fx+ i 1) end))))))
+  ;; The unbounded non-ASCII scan is used only when its suffix stays proportional to the slice.
+  (def- ascii-scan-code ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((and (fx> (fx- end i) 64) (fx<= (fx- (len s) end) (fx- end i)))
+       (let* ((na (bytes-find-non-ascii s i))
+              (nul (bytes-find-byte-in s i (if (fx< na end) na end) 0)))
+         (cond ((fx>= nul 0) 1) ((fx< na end) 2) (t 0))))
+      ((fx>= (fx- end i) 8)
+       (let* ((w (bytes-u64-at s i)) (ones 72340172838076673) (hi80 (u64-shl ones 7)))
+         (if (u64= (u64-and (u64-or w (u64- w ones)) hi80) 0)
+           (ascii-scan-code s (fx+ i 8) end)
+           (ascii-scan-tail-code s i (fx+ i 8)))))
+      (t (ascii-scan-tail-code s i end))))
   ;; Single-pass 32-byte unboxed-u64 SWAR check that s[i..end) contains only ASCII [1..127] (no NUL, no high bit, zero over-scan past end).
   (def- ascii-no-nul-range? ((s str) (i i64) (end i64)) -> bool
     (let* ((ones 72340172838076673) (hi80 (u64-shl ones 7)))

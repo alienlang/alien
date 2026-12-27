@@ -1,7 +1,7 @@
 ;;; lib/browser/layout.aln -- Deterministic Q4 fixed-point unified Flow, Flexbox, Grid, Table,
 ;;; and Virtualized LazyList layout engine for AlienBrowser.
 ;;; 100% pure (--caps none --strict-types), zero !dyn. All coordinates are clamped to [-2^29, 2^29 - 1]
-;;; via lib/browser/verify_sec.aln. Specification: docs/ALIEN-BROWSER-DESIGN.md §5.1.
+;;; via lib/browser/verify_sec.aln. Specification: docs/ALIEN-BROWSER-DESIGN.md section 5.1.
 
 (module browser.layout
   (export LayoutEnv make-layoutenv layoutenv-viewport-w-q4 layoutenv-viewport-h-q4 layoutenv-dark-mode layoutenv-scroll-y-q4 layoutenv-font default-layout-env q4-from-f64 RectQ4 make-rectq4 rectq4-x rectq4-y rectq4-w rectq4-h LayoutBox make-layoutbox layoutbox-node-id layoutbox-kind layoutbox-rect layoutbox-style layoutbox-text layoutbox-lines layoutbox-action-id layoutbox-link-url layoutbox-children layoutbox-content-h-q4 layout-aml-doc layout-aml-node layout-aml-doc-incremental layoutbox-visible-in-y? layoutbox-collect-visible-rev)
@@ -37,37 +37,70 @@
   ;; Measure single-line string width in Q4 using ttf if loaded, else deterministic monospace metrics.
   (def- measure-text-q4 ((s str) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> i64
     (let ((sz (if (fx<= font-sz-q4 0) 256 font-sz-q4))) (if (null font) (qclamp (fx* (len s) (fx/ (fx* sz 6) 10))) (q4-from-f64 (ttf/ttf-measure-text font s (f64/ (f64 sz) 16.0))))))
-  ;; Deterministic word-wrapping into lines fitting inside avail-w-q4 (caller guarantees 0 <= start <= end <= (len s)).
-  (def- find-space-before ((s str) (start i64) (end i64)) -> i64 (cond ((fx<= end start) -1) ((fx= (byte s (fx- end 1)) 32) (fx- end 1)) (t (find-space-before s start (fx- end 1)))))
-  ;; One break rule for both fonts. Only TrueType needs a measured suffix; mono compares lengths.
-  ;; Keep the last line as the tail, so a two-line paragraph copies only the first cons.
-  (def- wrap-loop ((s str) (pos i64) (n i64) (est i64) (width i64) (sz i64) (font (? ttf/TtfFont))
+  ;; Scan a bounded range from the right, excluding end.
+  (def- find-space-tail ((s str) (start i64) (end i64)) -> i64
+    (cond ((fx<= end start) -1)
+          ((fx= (byte s (fx- end 1)) 32) (fx- end 1))
+          (t (find-space-tail s start (fx- end 1)))))
+  ;; Finish the 12-byte scalar probe before scanning older bytes by word.
+  (def- find-space-before ((s str) (start i64) (end i64) (probe-end i64)) -> i64
+    (let* ((stop (qmax start (fx- end 12)))
+           (sp (find-space-tail s stop probe-end)))
+      (cond
+        ((fx>= sp 0) sp)
+        ((fx> stop start) (find-space-words s start stop))
+        (t -1))))
+  ;; Skip space-free words from the right. XOR turns spaces into zero bytes.
+  (def- find-space-words ((s str) (start i64) (end i64)) -> i64
+    (if (fx< (fx- end start) 7) (find-space-tail s start end)
+      (let* ((pos (fx- end 7))
+             (x (fxxor (bytes-u56-at s pos) 9042521604759584))
+             (hits (fxand (fxand (fx- x 282578800148737) (fxxor x -1)) 36170086419038336)))
+        (if (fx= hits 0) (find-space-words s start pos) (find-space-tail s pos end)))))
+  ;; A mono line starts with more than est bytes remaining, so its estimated end is in bounds.
+  (def- wrap-mono ((s str) (pos i64) (n i64) (est i64) (acc (list str)) (cnt i64)) -> (values (list str) i64)
+    (let* ((end (fx+ pos est)) (last (fx- end 1))
+           (sp (if (fx= (byte s last) 32) last (find-space-before s pos end last)))
+           (found? (fx> sp pos)) (cut (if found? sp end))
+           (next (if (or found? (fx= (byte s cut) 32)) (fx+ cut 1) cut))
+           (line (sub s pos cut)))
+      (cond
+        ((or (fx>= next n) (fx= cnt 255)) (values (lim/lim-rev-cat acc (list line)) (fx+ cnt 1)))
+        ((fx<= (fx- n next) est) (values (lim/lim-rev-cat acc (list line (sub s next n))) (fx+ cnt 2)))
+        (t (wrap-mono s next n est (cons line acc) (fx+ cnt 1))))))
+  ;; Measure each remaining TrueType suffix before trying the estimated break.
+  (def- wrap-loop ((s str) (pos i64) (n i64) (est i64) (width i64) (sz i64) (font ttf/TtfFont)
                    (acc (list str)) (cnt i64)) -> (values (list str) i64)
-    (let* ((rem (if (or (null font) (fx= pos 0)) s (sub s pos n)))
-           (fits (if (null font) (fx<= (fx- n pos) est) (fx<= (measure-text-q4 rem sz font) width))))
-      (if fits
-        (values (lim/lim-rev-cat acc (list (if (null font) (sub s pos n) rem))) (fx+ cnt 1))
-        (let* ((end (qmin n (fx+ pos est))) (sp (find-space-before s pos end)) (cut (if (fx> sp pos) sp end))
-               (next (if (and (fx< cut n) (fx= (byte s cut) 32)) (fx+ cut 1) cut)) (line (sub s pos cut)))
-          (cond
-            ((or (fx>= next n) (fx= cnt 255)) (values (lim/lim-rev-cat acc (list line)) (fx+ cnt 1)))
-            ((and (null font) (fx<= (fx- n next) est))
-             (values (lim/lim-rev-cat acc (list line (sub s next n))) (fx+ cnt 2)))
-            (t (wrap-loop s next n est width sz font (cons line acc) (fx+ cnt 1))))))))
+    (let ((rem (if (fx= pos 0) s (sub s pos n))))
+      (if (fx<= (measure-text-q4 rem sz font) width)
+        (values (lim/lim-rev-cat acc (list rem)) (fx+ cnt 1))
+        (let* ((end (qmin n (fx+ pos est))) (last (fx- end 1))
+               (sp (if (fx= (byte s last) 32) last (find-space-before s pos end last)))
+               (found? (fx> sp pos)) (cut (if found? sp end))
+               (next (if (or found? (and (fx< cut n) (fx= (byte s cut) 32))) (fx+ cut 1) cut))
+               (line (sub s pos cut)))
+          (if (or (fx>= next n) (fx= cnt 255))
+            (values (lim/lim-rev-cat acc (list line)) (fx+ cnt 1))
+            (wrap-loop s next n est width sz font (cons line acc) (fx+ cnt 1)))))))
   ;; Fast exact Q4 line-height (`fs + fs/3`) avoiding `idiv` for all standard semantic font sizes.
   (def- line-h-q4 ((fs i64)) -> i64
     (case fs ((256) 341) ((320) 426) ((384) 512) ((512) 682) ((288) 384) ((224) 298) (else (qadd fs (fx/ fs 3)))))
   ;; Dispatch word-wrapping to fast monospace or TrueType path returning (values lines line-count).
   (def- wrap-text-lines-n ((s str) (avail-w-q4 i64) (font-sz-q4 i64) (font (? ttf/TtfFont))) -> (values (list str) i64)
-    (let* ((n (len s)) (sz (if (fx<= font-sz-q4 0) 256 font-sz-q4))
+    (let* ((n (len s))
+           (sz (if (fx<= font-sz-q4 0) 256 font-sz-q4))
            (cw (if (fx= sz 256) 153 (fx/ (fx* sz 6) 10))))
       (cond
         ((fx= n 0) (values nil 0))
         ((or (fx<= avail-w-q4 0) (and (null font) (fx<= (fx* n cw) avail-w-q4))) (values (list s) 1))
-        (t (let* ((char-w (qmax cw 16))
-                  (q (if (and (null font) (fx= char-w 153) (fx<= avail-w-q4 863225))
-                       (fxshr (fx* avail-w-q4 7186358833) 40) (fx/ avail-w-q4 char-w))))
-             (wrap-loop s 0 n (qmax 1 q) avail-w-q4 sz font nil 0))))))
+        (t
+         (let* ((char-w (qmax cw 16))
+                (q (if (and (null font) (fx= char-w 153) (fx<= avail-w-q4 863225))
+                     (fxshr (fx* avail-w-q4 7186358833) 40) (fx/ avail-w-q4 char-w)))
+                (est (qmax 1 q)))
+           (cond ((not (null font)) (wrap-loop s 0 n est avail-w-q4 sz font nil 0))
+                 ((fx<= n est) (values (list s) 1))
+                 (t (wrap-mono s 0 n est nil 0))))))))
   ;; Evaluate media predicates on a node's PROPS list against viewport width and dark-mode.
   (def- media-matches-props? ((ps (list ast/AmlProp)) (vw-q4 i64) (dark bool)) -> bool (if (null ps) t
       (let* ((p (car ps)) (k (ast/amlprop-key-id p)) (v (ast/amlprop-val-i p))) (cond
