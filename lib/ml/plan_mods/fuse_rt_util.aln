@@ -20,13 +20,19 @@
 
   ;; Scalar wire formatting and i64 list helpers
 
-  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
-  (def- u16-to-hex4 ((v i64)) -> str
-    (let ((u (fxand v 65535)))
-      (cat (_cu/hex-nibble (fxshr u 12))
-           (_cu/hex-nibble (fxshr u 8))
-           (_cu/hex-nibble (fxshr u 4))
-           (_cu/hex-nibble u))))
+  ;; Converts one nibble to its lowercase hexadecimal byte.
+  (def- hex-byte ((bits i64)) -> i64
+    (let ((n (fxand bits 15)))
+      (fx+ n (if (fx< n 10) 48 87))))
+
+  ;; Appends four hex digits at a time, most significant group first.
+  (def- sb-push-hex! ((sb !strbuf) (bits i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0)
+      sb
+      (let* ((v (fxshr bits shift))
+             (digits (fxor (fxor (hex-byte (fxshr v 12)) (fxshl (hex-byte (fxshr v 8)) 8))
+                           (fxor (fxshl (hex-byte (fxshr v 4)) 16) (fxshl (hex-byte v) 24)))))
+        (sb-push-hex! (strbuf-push-u32! sb digits) bits (fx- shift 16)))))
 
   ;; Converts an Alien numeric or boolean value to f64.
   (def to-f64 ((v any)) -> f64
@@ -37,18 +43,22 @@
       ((null v) 0.0)
       (t (error "fuse_rt: cannot convert value to f64"))))
 
-  ;; Formats a scalar value for the V1 FILL or KERNEL_LAUNCH wire protocol.
+  ;; Formats a scalar value for the V1 FILL or KERNEL_LAUNCH wire protocol using one !strbuf allocation.
   (def format-wire-scalar ((dt sym) (val any)) -> (pair sym str)
     (cond
       ((eq dt 'f16)
-       (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits (to-f64 val))))))
+       (cons 'ok (strbuf-to-str (sb-push-hex! (strbuf-push-str! (strbuf-new 6) "0x")
+                                             (bc/f16-to-bits (to-f64 val)) 0))))
       ((eq dt 'bf16)
-       (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
+       (cons 'ok (strbuf-to-str (sb-push-hex! (strbuf-push-str! (strbuf-new 6) "0x")
+                                             (bc/bf16-to-bits (to-f64 val)) 0))))
       ((eq dt 'f32)
-       (cons 'ok (cat "0x" (_iu/u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
+       (cons 'ok (strbuf-to-str (sb-push-hex! (strbuf-push-str! (strbuf-new 10) "0x")
+                                             (bc/f32-to-bits (to-f64 val)) 16))))
       ((eq dt 'f64)
-       (let ((bits (bc/f64-to-bits (to-f64 val))))
-         (cons 'ok (cat "0x" (_iu/u32-to-hex8 (cdr bits)) (_iu/u32-to-hex8 (car bits))))))
+       (let* ((bits (bc/f64-to-bits (to-f64 val)))
+              ((s1 !strbuf) (sb-push-hex! (strbuf-push-str! (strbuf-new 18) "0x") (cdr bits) 16)))
+         (cons 'ok (strbuf-to-str (sb-push-hex! s1 (car bits) 16)))))
       ((eq dt 'bool)
        (cons 'ok (if (or (null val) (and (fixnump val) (fx= val 0))) "0" "1")))
       (t (cons 'ok (str val)))))
@@ -82,9 +92,16 @@
       acc
       (fmt-i64-scalar-args-acc (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
 
+  ;; Formats the first few integers without a reverse pass, then finishes in constant stack space.
+  (def- int-strings ((xs (list i64)) (fuel i64)) -> (list str)
+    (cond
+      ((null xs) nil)
+      ((fx= fuel 0) (_cu/join-ints-loop xs nil))
+      (t (cons (number-to-string (car xs)) (int-strings (cdr xs) (fx- fuel 1))))))
+
   ;; Formats a list of i64 values separated by sep.
   (def join-ints ((xs (list i64)) (sep str)) -> str
-    (string-join (_cu/join-ints-loop xs nil) sep))
+    (string-join (int-strings xs 16) sep))
 
   ;; Returns the first k elements of a list of i64.
   (def list-take-i64 ((xs (list i64)) (k i64)) -> (list i64)
@@ -152,11 +169,17 @@
         (let ((info (cdr vr)))
           (cons 'ok (list (car info) (car (cdr info)) (if (eq op 'slice) (car (cdr (cdr info))) 0)))))))
 
+  ;; Returns t iff the first n elements of a match list b exactly without allocating a prefix list.
+  (def- prefix-i64-eq-list-p ((a (list i64)) (b (list i64)) (n i64)) -> bool
+    (cond
+      ((fx<= n 0) (null b))
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (prefix-i64-eq-list-p (cdr a) (cdr b) (fx- n 1)))
+      (t nil)))
+
   ;; Returns true if a matmul operand requires batch-dimension broadcasting.
   (def matmul-op-needs-bcast-p ((src-shape (list i64)) (batch-shape (list i64))) -> bool
-    (let* ((rank (sh/shape-rank src-shape))
-           (src-bshape (list-take-i64 src-shape (fx- rank 2))))
-      (not (equal src-bshape batch-shape))))
+    (not (prefix-i64-eq-list-p src-shape batch-shape (fx- (sh/shape-rank src-shape) 2))))
 
   ;; Returns nil when contiguous src-shape already carries batch-shape, else the matmul operand broadcast layout (ok shape strides ...) for target batch-shape x (rows cols), or (err . message).
   (def matmul-bcast-layout ((src-shape (list i64)) (batch-shape (list i64)) (rows i64) (cols i64)) -> any
@@ -179,33 +202,41 @@
                           (out-off i64)
                           (out-strides (list i64))) -> str
     (let* ((is-scalar (null shape))
-           (sh-u (if is-scalar (list 1) shape))
-           (ist-u (if is-scalar (list 1) in-strides))
-           (ost-u (if is-scalar (list 1) out-strides)))
+           (sh-u (if is-scalar '(1) shape))
+           (ist-u (if is-scalar '(1) in-strides))
+           (ost-u (if is-scalar '(1) out-strides))
+           (shape-s (join-ints sh-u ","))
+           (in-s (if (_cu/cpu-shape-eq sh-u ist-u) shape-s (join-ints ist-u ",")))
+           (out-s (if (_cu/cpu-shape-eq ist-u ost-u) in-s (join-ints ost-u ","))))
       (string-join (list "COPY_STRIDED"
                          in-ref
-                         (str (length sh-u))
-                         (str in-off)
-                         (join-ints sh-u ",")
-                         (join-ints ist-u ",")
-                         (str out-numel)
-                         (str out-off)
-                         (join-ints ost-u ","))
+                         (number-to-string (length sh-u))
+                         (number-to-string in-off)
+                         shape-s
+                         in-s
+                         (number-to-string out-numel)
+                         (number-to-string out-off)
+                         out-s)
                    " ")))
+
+
+  ;; Prepends launch header tokens in wire order without copying the argument list.
+  (def- launch-fields ((kid i64) (gd (list i64)) (bd (list i64)) (chk-s str)
+                        (nargs i64) (args (list str))) -> (list str)
+    (let* ((g1 (cdr gd))
+           (b1 (cdr bd))
+           (last-fields (cons (number-to-string (cadr b1)) (cons chk-s (cons (number-to-string nargs) args))))
+           (block-fields (cons (number-to-string (car bd)) (cons (number-to-string (car b1)) last-fields)))
+           (grid-fields (cons (number-to-string (car gd)) (cons (number-to-string (car g1))
+                          (cons (number-to-string (cadr g1)) block-fields)))))
+      (cons "KERNEL_LAUNCH" (cons (number-to-string kid) grid-fields))))
 
   ;; Formats an async unchecked batch KERNEL_LAUNCH line for kid with grid/block dims and arg tokens.
   (def fmt-cuda-launch ((kid i64)
                          (gd (list i64))
                          (bd (list i64))
                          (arg-toks (list str))) -> str
-    (let ((g1 (cdr gd))
-          (b1 (cdr bd)))
-      (string-join (append (list "KERNEL_LAUNCH" (str kid)
-                                 (str (car gd)) (str (car g1)) (str (car (cdr g1)))
-                                 (str (car bd)) (str (car b1)) (str (car (cdr b1)))
-                                 "0" (str (len arg-toks)))
-                           arg-toks)
-                   " ")))
+    (string-join (launch-fields kid gd bd "0" (len arg-toks) arg-toks) " "))
 
   ;; Formats a static KERNEL_LAUNCH prefix string once at compile time.
   (def format-launch-prefix ((kid i64)
@@ -213,19 +244,7 @@
                               (bd (list i64))
                               (chk-s str)
                               (nargs i64)) -> str
-    (let* ((g1 (cdr gd))
-           (b1 (cdr bd)))
-      (string-join (list "KERNEL_LAUNCH"
-                         (str kid)
-                         (str (car gd))
-                         (str (car g1))
-                         (str (car (cdr g1)))
-                         (str (car bd))
-                         (str (car b1))
-                         (str (car (cdr b1)))
-                         chk-s
-                         (str nargs))
-                   " ")))
+    (string-join (launch-fields kid gd bd chk-s nargs nil) " "))
 
   ;; Unwraps a scalar arg that may be a raw value or a (dtype val) / (dtype . val) pair.
   (def unwrap-scalar-arg ((v any)) -> any
@@ -234,12 +253,31 @@
        (if (pairp (cdr v)) (car (cdr v)) (cdr v)))
       (t v)))
 
-  ;; Parses register index from "r:<idx>" or returns -1 if ref is not a batch register.
+  ;; Parses unsigned decimal digits in s[i..n), returning -1 on any non-digit byte.
+  (def- parse-reg-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-reg-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parses register index from "r:<idx>" without substring allocation, matching parse-int-strict exactly.
   (def ref-reg-index ((ref str)) -> i64
-    (if (s/starts-with ref "r:")
-      (let ((v (s/parse-int-strict (sub ref 2 (len ref)))))
-        (if (null v) -1 v))
-      -1))
+    (let ((n (len ref)))
+      (if (and (fx>= n 3) (fx= (byte ref 0) 114) (fx= (byte ref 1) 58))
+        (let* ((neg (fx= (byte ref 2) 45))
+               (start (if neg 3 2))
+               (dlen (fx- n start)))
+          (cond
+            ((fx<= dlen 0) -1)
+            ((fx<= dlen 18)
+             (let ((v (parse-reg-digits ref start n 0)))
+               (cond ((fx< v 0) -1) (neg (fx- 0 v)) (t v))))
+            (t
+             (let ((v (s/parse-int-strict (sub ref 2 n))))
+               (if (null v) -1 v)))))
+        -1)))
 
   ;; Input validation and constant classification
 
@@ -258,7 +296,7 @@
            ((not (eq (ten/tensor-dtype tn) exp-dt))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " dtype mismatch: expected "
                             (str exp-dt) " got " (str (ten/tensor-dtype tn)))))
-           ((not (equal (ten/tensor-shape tn) exp-sh))
+           ((not (_cu/cpu-shape-eq (ten/tensor-shape tn) exp-sh))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " shape mismatch: expected "
                             (str exp-sh) " got " (str (ten/tensor-shape tn)))))
            (t (validate-inputs-loop (cdr specs) (cdr ts) (fx+ idx 1))))))))
@@ -312,28 +350,74 @@
       ((same-const-p (car xs) v0) (uniform-const-val-loop (cdr xs) v0))
       (t nil)))
 
+  ;; Returns t iff f64 x and v0 match same-const-p (equal value including exact zero sign, NaN != NaN).
+  (def- same-f64-const-p ((x f64) (v0 f64)) -> bool
+    (and (f64= x v0) (or (not (f64= x 0.0)) (f64= (f64/ 1.0 x) (f64/ 1.0 v0)))))
+
+  ;; Returns t iff every element in f32-vec v[i..n) matches v0 under same-f64-const-p.
+  (def- uniform-f32v-loop ((v f32-vec) (i i64) (n i64) (v0 f64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((same-f64-const-p (f32-vec-ref v i) v0) (uniform-f32v-loop v (fx+ i 1) n v0))
+      (t nil)))
+
+  ;; Returns t iff every element in f64-vec v[i..n) matches v0 under same-f64-const-p.
+  (def- uniform-f64v-loop ((v f64-vec) (i i64) (n i64) (v0 f64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((same-f64-const-p (f64-vec-ref v i) v0) (uniform-f64v-loop v (fx+ i 1) n v0))
+      (t nil)))
+
   ;; Returns (ok . "FILL <dtype> <n> <wire>") when const tensor ct holds one repeated value (up to 4096 elements), else (err . reason).
   (def plan-const-fill-line ((ct ten/Tensor)) -> (pair sym any)
     (let* ((dt (ten/tensor-dtype ct))
-           (n (ten/tensor-numel ct))
-           (vals (if (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096))
-                   (ten/tensor-to-list ct)
-                   nil))
-           (rf (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
-                 (format-wire-scalar dt (car vals))
-                 (cons 'err "non-uniform"))))
-      (if (eq (car rf) 'ok)
-        (cons 'ok (cat "FILL " (str dt) " " (str n) " " (cdr rf)))
-        rf)))
+           (n (ten/tensor-numel ct)))
+      (if (not (and (ten/tensor-is-pure-p ct) (fx> n 0) (fx<= n 4096)))
+        (cons 'err "non-uniform")
+        (let* ((pv (cadr (ten/tensor-storage ct)))
+               (contig0 (and (not (eq dt 'bool)) (fx= (ten/tensor-offset ct) 0) (ten/tensor-contiguous-p ct)))
+               (rf (cond
+                     ((and contig0 (f32-vecp pv) (fx= (f32-vec-len pv) n))
+                      (let ((v0 (f32-vec-ref pv 0)))
+                        (if (or (fx= n 1) (and (f64= v0 v0) (uniform-f32v-loop pv 1 n v0)))
+                          (format-wire-scalar dt v0)
+                          (cons 'err "non-uniform"))))
+                     ((and contig0 (f64-vecp pv) (fx= (f64-vec-len pv) n))
+                      (let ((v0 (f64-vec-ref pv 0)))
+                        (if (or (fx= n 1) (and (f64= v0 v0) (uniform-f64v-loop pv 1 n v0)))
+                          (format-wire-scalar dt v0)
+                          (cons 'err "non-uniform"))))
+                     (t
+                      (let ((vals (ten/tensor-to-list ct)))
+                        (if (and (pairp vals) (uniform-const-val-loop (cdr vals) (car vals)))
+                          (format-wire-scalar dt (car vals))
+                          (cons 'err "non-uniform")))))))
+          (if (eq (car rf) 'ok)
+            (cons 'ok (cat "FILL " (str dt) " " (str n) " " (cdr rf)))
+            rf)))))
 
   ;; Graph node indexing and output wrapping
 
-  ;; Builds an idx -> MlNode map for fast node metadata lookup.
-  (def build-node-map-loop ((nodes (list gr/MlNode)) (m any)) -> any
+  ;; Populates affine !map from nodes in place (zero persistent HAMT copies).
+  (def- build-node-map-aff ((nodes (list gr/MlNode)) (m (!map i64 gr/MlNode))) -> any
     (if (null nodes)
       m
       (let ((nd (car nodes)))
-        (build-node-map-loop (cdr nodes) (put m (gr/mlnode-idx nd) nd)))))
+        (build-node-map-aff (cdr nodes) (put m (gr/mlnode-idx nd) nd)))))
+
+  ;; Fallback persistent builder when caller passes a non-empty map m.
+  (def- build-node-map-pers ((nodes (list gr/MlNode)) (m any)) -> any
+    (if (null nodes)
+      m
+      (let ((nd (car nodes)))
+        (build-node-map-pers (cdr nodes) (put m (gr/mlnode-idx nd) nd)))))
+
+  ;; Builds an idx -> MlNode map for fast node metadata lookup.
+  (def build-node-map-loop ((nodes (list gr/MlNode)) (m any)) -> any
+    (if (and (mapp m) (fx= (len m) 0))
+      (let (((m0 (!map i64 gr/MlNode)) (make-map)))
+        (build-node-map-aff nodes m0))
+      (build-node-map-pers nodes m)))
 
   ;; Collects input and const nodes once at compile time to avoid full-graph scans per execution.
   (def collect-io-nodes-loop ((nodes (list gr/MlNode))

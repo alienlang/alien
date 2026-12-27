@@ -510,17 +510,18 @@
       (let ((p (concat2-tree-pass items rows st nil)))
         (concat2-tree-reduce (car p) rows (cdr p)))))
 
-  ;; Builds (ref . (ax-len * inner)) items for N-way concat.
-  (def- concat2-collect-items ((ins (list gr/MlNode)) (refs (list str)) (ax i64) (inner i64)) -> (list (pair str i64))
+  ;; Builds (ref . (ax-len * inner)) items for N-way concat in O(1) stack.
+  (def- concat2-collect-items ((ins (list gr/MlNode)) (refs (list str)) (ax i64) (inner i64)
+                               (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (null ins)
-      nil
-      (cons (cons (car refs) (fx* (list-nth-i64 (gr/mlnode-shape (car ins)) ax) inner))
-            (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
+      (reverse acc)
+      (concat2-collect-items (cdr ins) (cdr refs) ax inner
+                             (cons (cons (car refs) (fx* (list-nth-i64 (gr/mlnode-shape (car ins)) ax) inner)) acc))))
 
   ;; Lowers N-way concat via a balanced CONCAT2 tree (O(N log N) memcpy, zero bool masks/where).
   (def- lower-concat-tree ((ins (list gr/MlNode)) (in-refs (list str)) (ax i64)
                            (rows i64) (inner i64) (st ExecState)) -> (pair str ExecState)
-    (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner) rows st))
+    (concat2-tree-reduce (concat2-collect-items ins in-refs ax inner nil) rows st))
 
   ;; Copies disjoint concat regions and selects between them without rounding their values.
   (def- lower-concat-loop ((in-nodes (list gr/MlNode)) (refs (list str)) (ax i64) (cum-ax i64)
@@ -632,6 +633,20 @@
           (and (fx= noff 0) (fx= out-n (sh/shape-numel in-sh))
                (view-is-identity-p ns nst (sh/shape-contiguous-strides ns)))))))
 
+  ;; Computes (values outer ax-len inner) for concat along normalized axis ax without shape-reduce allocations.
+  (def- concat-axis-dims ((sh (list i64)) (ax i64) (i i64) (outer i64)) -> (values i64 i64 i64)
+    (if (fx= i ax)
+      (values outer (car sh) (sh/shape-numel (cdr sh)))
+      (concat-axis-dims (cdr sh) ax (fx+ i 1) (fx* outer (car sh)))))
+
+  ;; Reports the same validation errors as shape-reduce without building the reduced shape.
+  (def- concat-shape-error ((shape (list i64)) (rank i64) (axis i64)) -> any
+    (cond
+      ((fx= rank 0) "reduce: cannot reduce rank-0 shape along axis")
+      ((not (sh/shape-valid-p shape)) "reduce: invalid input shape")
+      ((or (fx< axis 0) (fx>= axis rank)) "reduce: axis out of range")
+      (t nil)))
+
   ;; Lowers concat: identity for 1 non-empty input, CONCAT2 for 2, balanced CONCAT2 tree for more.
   (def- lower-rt-concat ((ins (list gr/MlNode)) (in-refs (list str)) (attrs any) (shape (list i64))
                          (numel i64) (st ExecState)) -> (pair sym any)
@@ -644,18 +659,19 @@
                (first-sh (gr/mlnode-shape (car ins)))
                (r (sh/shape-rank first-sh))
                (ax (if (fx< axis 0) (fx+ r axis) axis))
-               (rr (unwrap-sh-res (sh/shape-reduce first-sh ax nil))))
-          (if (not (eq (car rr) 'ok))
-            (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " (cdr rr)) st))
-            (let ((inner (at rr 5)))
+               (reduce-ax (if (fx< ax 0) (fx+ r ax) ax))
+               (shape-err (concat-shape-error first-sh r reduce-ax)))
+          (if shape-err
+            (cons 'err (cons (cat "ml-exec-compiled!: concat shape error: " shape-err) st))
+            (bind (outer ax-len inner) (concat-axis-dims first-sh reduce-ax 0 1)
               (cond
                 ((and (pairp (cdr ins)) (null (cddr ins)))
                  ;; Match the eager CPU lowering: no padded outputs or selection mask.
-                 (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str (at rr 3)) " "
-                                           (str (* (at rr 4) inner)) " "
+                 (cons 'ok (emit-op st (cat "CONCAT2 " (car in-refs) " " (cadr in-refs) " " (str outer) " "
+                                           (str (* ax-len inner)) " "
                                            (str (* (list-nth-i64 (gr/mlnode-shape (cadr ins)) ax) inner))))))
                 ((pairp (cdr ins))
-                 (cons 'ok (lower-concat-tree ins in-refs ax (at rr 3) inner st)))
+                 (cons 'ok (lower-concat-tree ins in-refs ax outer inner st)))
                 (t
                  (let ((out-st (sh/shape-contiguous-strides shape)))
                    (cons 'ok (lower-concat-loop ins in-refs ax 0 inner numel out-st nil st)))))))))))
@@ -1274,11 +1290,9 @@
                (cons 'ok (bind-node (cdr em) nidx (car em)))))))
         (t (cons 'err (cons (cat "ml-compile-fast: unknown cpu fuse spec: " (str kind)) st))))))
 
-  ;; Dispatches one CPU 'rt-op step through skip-set, fused lowering, or standard lowering.
-  (def- lower-cpu-rt-op-step ((nd gr/MlNode) (step-kids any) (node-map any) (st ExecState)) -> (pair sym any)
-    (let* ((nidx (gr/mlnode-idx nd))
-           (cpu-skips (map-get-or step-kids "__cpu:skip-set" nil))
-           (cpu-fmap (map-get-or step-kids "__cpu:fuse-map" nil)))
+  ;; Dispatches one CPU 'rt-op step through pre-extracted skip-set, fused lowering, or standard lowering.
+  (def- lower-cpu-rt-op-step ((nd gr/MlNode) (cpu-skips any) (cpu-fmap any) (node-map any) (st ExecState)) -> (pair sym any)
+    (let ((nidx (gr/mlnode-idx nd)))
       (cond
         ((and (not (null cpu-skips)) (has cpu-skips nidx))
          (cons 'ok st))
@@ -1302,36 +1316,40 @@
                     (st2 (if (pairp hit) st (execstate-with (cdr e2) (kcache (put (execstate-kcache (cdr e2)) key vi))))))
                (cons 'ok (cons (if (eq op 'topk-values) (car vi) (cdr vi)) st2))))))))
 
-  ;; Lowers all steps of a FusedPlan into ExecState.
-  (def- lower-steps-loop! ((sess rt/RtSession)
-                           (steps (list fu/FusedStep))
-                           (step-kids any)
-                           (node-map any)
-                           (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+  ;; Inner loop lowering all steps of a FusedPlan with pre-extracted CPU fusion maps.
+  (def- lower-steps-go! ((sess rt/RtSession) (steps (list fu/FusedStep)) (step-kids any)
+                         (cpu-skips any) (cpu-fmap any) (node-map any) (st ExecState))
+    -> (pair sym any) (!io !fs !net !try)
     (if (null steps)
       (cons 'ok st)
       (let* ((step (car steps))
              (kind (fu/fusedstep-kind step)))
         (cond
           ((or (eq kind 'input) (eq kind 'const))
-           (lower-steps-loop! sess (cdr steps) step-kids node-map st))
+           (lower-steps-go! sess (cdr steps) step-kids cpu-skips cpu-fmap node-map st))
           ((eq kind 'fused-kernel)
            (let ((r (lower-fused-kernel-step step step-kids node-map st)))
              (if (eq (car r) 'err)
                r
-               (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
+               (lower-steps-go! sess (cdr steps) step-kids cpu-skips cpu-fmap node-map (cdr r)))))
           ((eq kind 'rt-op)
            (let ((r (cond
                       ((cfb/topk-op-p (gr/mlnode-op (fu/fusedstep-rt-node step)))
                        (lower-topk-step (fu/fusedstep-rt-node step) node-map st))
                       ((execstate-is-cuda st)
                        (lower-rt-op-node-cuda! sess (fu/fusedstep-rt-node step) node-map st))
-                      (t (lower-cpu-rt-op-step (fu/fusedstep-rt-node step) step-kids node-map st)))))
+                      (t (lower-cpu-rt-op-step (fu/fusedstep-rt-node step) cpu-skips cpu-fmap node-map st)))))
              (if (eq (car r) 'err)
                r
-               (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
+               (lower-steps-go! sess (cdr steps) step-kids cpu-skips cpu-fmap node-map (cdr r)))))
           (t
            (cons 'err (cons (cat "ml-exec-compiled!: unknown FusedStep kind: " (str kind)) st)))))))
+
+  ;; Lowers all steps of a FusedPlan into ExecState.
+  (def- lower-steps-loop! ((sess rt/RtSession) (steps (list fu/FusedStep)) (step-kids any)
+                           (node-map any) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (lower-steps-go! sess steps step-kids (map-get-or step-kids "__cpu:skip-set" nil)
+                     (map-get-or step-kids "__cpu:fuse-map" nil) node-map st))
 
   ;; Output register materialization and batch execution
 

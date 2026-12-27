@@ -146,9 +146,10 @@
     (let ((h (map-get-or (mdl/modelweights-fp-handles mw) k 0)))
       (if (fx> h 0) (checked-ref h "f32" n) (error (cat "static decode missing weight: " k)))))
 
-  ;; Slices a flat packed input while retaining the original dtype.
-  (def- slice-op ((b Code) (x str) (off i64) (n i64)) -> Code
-    (emit b (cat "COPY_STRIDED " x " 1 " (str off) " " (str n) " 1 " (str n) " 0 1")))
+  ;; Formats the slice of a flat packed input while retaining the original dtype.
+  (def- slice-line ((x str) (off i64) (n i64)) -> str
+    (let ((size (str n)))
+      (cat "COPY_STRIDED " x " 1 " (str off) " " size " 1 " size " 0 1")))
 
   ;; Records an elementwise binary op, including the cases with scalar broadcast.
   (def- bin-op ((b Code) (op str) (x str) (y str)) -> Code
@@ -244,29 +245,6 @@
            (y (bin-op c "add" (reg c) (reg s))))
       (emit y (cat "CAST f32 " (reg y)))))
 
-  ;; Uses the GPT-2 gelu_new exp-ratio formula, keeping intermediates f64 until the final cast.
-  (def- gelu-new ((b Code) (x str)) -> Code
-    (let* ((wide (emit b (cat "CAST f64 " x)))
-           (sq (bin-op wide "mul" (reg wide) (reg wide)))
-           (cube (bin-op sq "mul" (reg wide) (reg sq)))
-           (a (emit cube "FILL f64 1 0.044715"))
-           (ax3 (bin-op a "mul" (reg a) (reg cube)))
-           (s (bin-op ax3 "add" (reg wide) (reg ax3)))
-           (scale (emit s "FILL f64 1 0.7978845608028654"))
-           (inner (bin-op scale "mul" (reg scale) (reg s)))
-           (two (emit inner "FILL f64 1 2.0"))
-           (double (bin-op two "mul" (reg two) (reg inner)))
-           (e (un-op double "exp"))
-           (one (emit e "FILL f64 1 1.0"))
-           (na (bin-op one "sub" (reg e) (reg one)))
-           (da (bin-op na "add" (reg e) (reg one)))
-           (th (bin-op da "div" (reg na) (reg da)))
-           (plus (bin-op th "add" (reg one) (reg th)))
-           (prod (bin-op plus "mul" (reg wide) (reg plus)))
-           (half (emit prod "FILL f64 1 0.5"))
-           (y (bin-op half "mul" (reg half) (reg prod))))
-      (emit y (cat "CAST f32 " (reg y)))))
-
   ;; Emits a decoder layer from pre-norm through cached attention and the FFN residual.
   (def- decode-layer ((b Code) (mw mdl/ModelWeights) (args DecodeArgs) (gpt2 bool) (li i64)) -> Code
     (let* ((cfg (mdl/modelweights-cfg mw))
@@ -283,8 +261,8 @@
            (rot (if gpt2 vv
                   (let ((qk (emit vv (cat "CONCAT2 " (reg qv) " " (reg kv) " 1 " (str d) " " (str kw)))))
                     (rope-op qk (reg qk) args (fx+ nh nk) hd))))
-           (q1 (if gpt2 qv (slice-op rot (reg rot) 0 d)))
-           (k1 (if gpt2 kv (slice-op q1 (reg rot) d kw)))
+           (q1 (if gpt2 qv (emit rot (slice-line (reg rot) 0 d))))
+           (k1 (if gpt2 kv (emit q1 (slice-line (reg rot) d kw))))
            (pidx (fx+ 1 (fx* 2 li)))
            (att (emit (if gpt2 vv k1)
                       (cat "PAGED_ATTN_APPEND " (reg q1) " " (reg k1) " " (reg vv)
@@ -296,8 +274,28 @@
            (h2 (norm-op r (reg r) mw args (cat p (if gpt2 ".ln_2.weight" ".post_attention_layernorm.weight"))
                         (if gpt2 (cat p ".ln_2.bias") "") d))
            (mlp (if gpt2
-                  (let ((g (projection h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d)))
-                    (gelu-new g (reg g)))
+                  ;; Keep the GPT-2 gelu_new exp-ratio intermediates f64 until the final cast.
+                  (let* ((g (projection h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d))
+                         (wide (emit g (cat "CAST f64 " (reg g))))
+                         (sq (bin-op wide "mul" (reg wide) (reg wide)))
+                         (cube (bin-op sq "mul" (reg wide) (reg sq)))
+                         (a (emit cube "FILL f64 1 0.044715"))
+                         (ax3 (bin-op a "mul" (reg a) (reg cube)))
+                         (s (bin-op ax3 "add" (reg wide) (reg ax3)))
+                         (scale (emit s "FILL f64 1 0.7978845608028654"))
+                         (inner (bin-op scale "mul" (reg scale) (reg s)))
+                         (two (emit inner "FILL f64 1 2.0"))
+                         (double (bin-op two "mul" (reg two) (reg inner)))
+                         (e (un-op double "exp"))
+                         (one (emit e "FILL f64 1 1.0"))
+                         (na (bin-op one "sub" (reg e) (reg one)))
+                         (da (bin-op na "add" (reg e) (reg one)))
+                         (th (bin-op da "div" (reg na) (reg da)))
+                         (plus (bin-op th "add" (reg one) (reg th)))
+                         (prod (bin-op plus "mul" (reg wide) (reg plus)))
+                         (half (emit prod "FILL f64 1 0.5"))
+                         (y (bin-op half "mul" (reg half) (reg prod))))
+                    (emit y (cat "CAST f32 " (reg y))))
                   (let* ((sg (projection-epi h2 mw (cat p ".mlp.gate_proj") (reg h2) ff d "silu" ""))
                          (u (projection sg mw (cat p ".mlp.up_proj") (reg h2) ff d)))
                     (bin-op u "mul" (reg sg) (reg u))))))
@@ -318,12 +316,12 @@
            (rope-heads (fx+ (mdl/infermodelconfig-n-heads cfg) (mdl/infermodelconfig-n-kv-heads cfg)))
            (emb (if gpt2 "transformer.wte.weight" "model.embed_tokens.weight"))
            (hs (mdl/infer-fwd-plan-owned-handles resident))
-           (tok (slice-op (make-code nil 0) "p:0" 0 1))
-           (pos (slice-op tok "p:0" 1 1))
+           (tok (emit (make-code nil 0) (slice-line "p:0" 0 1)))
+           (pos (emit tok (slice-line "p:0" 1 1)))
            (one (emit pos "FILL i32 1 1"))
            (sl (bin-op one "add" (reg pos) (reg one)))
-           (sm (slice-op sl "p:0" 2 2))
-           (bt (slice-op sm "p:0" 4 width))
+           (sm (emit sl (slice-line "p:0" 2 2)))
+           (bt (emit sm (slice-line "p:0" 4 width)))
            (c (if gpt2 bt (rope-row bt (href (car hs)) (reg pos) n-pos rope-heads hd)))
            (s (if gpt2 bt (rope-row c (href (cadr hs)) (reg pos) n-pos rope-heads hd)))
            (iv (if gpt2 (emit s (cat "FILL f32 1 " (pr/f32-hex-wire (f64/ 1.0 (f64 d))))) s))
@@ -428,20 +426,26 @@
   (def- sb-push-sp-ints! ((sb !strbuf) (xs (list i64))) -> !strbuf
     (if (null xs) sb (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! sb 32) (car xs)) (cdr xs))))
 
+  ;; Appends space-prefixed interleaved (k, v) decimal i64 values directly into affine !strbuf.
+  (def- sb-push-sp-kv! ((sb !strbuf) (ks (list i64)) (vs (list i64))) -> !strbuf
+    (if (null ks) sb
+      (sb-push-sp-kv!
+        (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! sb 32) (car ks)) 32) (car vs))
+        (cdr ks) (cdr vs))))
+
   ;; Executes PLAN_DECODE_GREEDY with direct !strbuf wire formatting for a raw plan-id, metadata handle,
   ;; and KV pool lists, returning (ok . (status . tokens)) or (err . msg).
   (def exec-plan-decode-greedy-rpc! ((sess rt/RtSession) (plan-id i64) (metadata-h i64)
                                      (ks (list i64)) (vs (list i64)) (n i64) (block-size i64)
                                      (stop-ids (list i64))) -> (pair sym any) (!io !net !try)
-    (let* ((kv (kv-bindings ks vs nil))
-           (nkv (length kv)) (nst (length stop-ids))
+    (let* ((nkv (fxshl (length ks) 1)) (nst (length stop-ids))
            ((s0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (strbuf-new (fx+ 80 (fx* 12 (fx+ nkv nst))))
                                                              "PLAN_DECODE_GREEDY ") plan-id))
            ((s1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! s0 32) n) 32)
                                            block-size))
            ((s2 !strbuf) (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! s1 32) metadata-h)
                                                               32) nkv))
-           ((s3 !strbuf) (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! (sb-push-sp-ints! s2 kv) 32) nst)
+           ((s3 !strbuf) (sb-push-sp-ints! (strbuf-push-i64! (strbuf-push-byte! (sb-push-sp-kv! s2 ks vs) 32) nst)
                                            stop-ids))
            (r (rt/rt-rpc sess (strbuf-to-str s3))))
       (if (eq (car r) 'err) r
@@ -530,14 +534,19 @@
             (mdl/fwdplan-with-decode resident (cdr created) need-w block-size)
             resident)))))
 
-  ;; Writes block-table entries from bt into v starting at dst, padding remaining width with -1.
+  ;; Writes block-table entries from bt into pre-initialized (-1) v starting at dst, stopping at end or nil.
   (def- fill-bt-meta ((v !i32-vec) (bt (list i64)) (dst i64) (end i64)) -> !i32-vec
-    (if (fx>= dst end)
+    (if (or (null bt) (fx>= dst end))
       v
-      (let* ((blk (if (null bt) -1 (car bt)))
-             (rest (if (null bt) nil (cdr bt)))
-             ((v2 !i32-vec) (put v dst blk)))
-        (fill-bt-meta v2 rest (fx+ dst 1) end))))
+      (let (((v2 !i32-vec) (put v dst (car bt))))
+        (fill-bt-meta v2 (cdr bt) (fx+ dst 1) end))))
+
+  ;; Returns t iff index idx is in bounds of xs and element idx equals target, in one early-exit pass.
+  (def- nth-eq-i64-p ((xs (list i64)) (idx i64) (target i64)) -> bool
+    (cond
+      ((or (null xs) (fx< idx 0)) nil)
+      ((fx= idx 0) (fx= (car xs) target))
+      (t (nth-eq-i64-p (cdr xs) (fx- idx 1) target))))
 
   ;; Builds the packed i32 metadata vector [tok, pos, phys, off, bt[0..width-1]].
   (def build-decode-meta ((tok i64) (pos i64) (phys i64) (off i64) (bt (list i64)) (width i64)) -> i32-vec
@@ -599,8 +608,7 @@
                (fx< pos (mdl/fwdplan-n-pos plan)))
              (fx= (car seq-lens) (fx+ pos 1))
              (fx= (fxmod pos bs) off)
-             (fx< blk-idx (length bt))
-             (fx= (nth blk-idx bt) phys)))))
+             (nth-eq-i64-p bt blk-idx phys)))))
 
   ;; Executes one single-token decode step via plan's compiled DecodePlan (1 PLAN_RUN donating its
   ;; metadata upload), returning (ok . (list tok-id-or-logits-row)) like infer-ragged-forward-plan!.

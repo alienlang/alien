@@ -56,45 +56,69 @@
   (def- join-path ((prefix str) (seg str)) -> str
     (if (fx= (len prefix) 0)
       seg
-      (cat prefix (cat "/" seg))))
+      (cat prefix "/" seg)))
+
+  ;; Reverses a proper list while counting its elements in one pass, returning (cons rev-xs len).
+  (def- rev-len-any ((xs (list any)) (acc (list any)) (n i64)) -> (pair (list any) i64)
+    (if (null xs)
+      (cons acc n)
+      (rev-len-any (cdr xs) (cons (car xs) acc) (fx+ n 1))))
+
+  ;; Checks proper-listness while reversing and counting elements in one pass, returning (cons rev-xs len) or nil if improper.
+  (def- proper-rev-len ((xs any) (acc (list any)) (n i64)) -> (? (pair (list any) i64))
+    (cond
+      ((null xs) (cons acc n))
+      ((pairp xs) (proper-rev-len (cdr xs) (cons (car xs) acc) (fx+ n 1)))
+      (t nil)))
 
   ;; Nested PyTree flatten and unflatten
 
-  ;; Pops n completed PyTreeDefs from vals into left-to-right order, returning (list cdefs leaf-count rest-vals).
-  (def- pop-cdefs ((vals (list PyTreeDef)) (n i64) (acc (list PyTreeDef)) (cnt i64)) -> (list any)
+  ;; Pops n completed PyTreeDefs from vals into left-to-right order, returning (values cdefs leaf-count rest-vals).
+  (def- pop-cdefs ((vals (list PyTreeDef)) (n i64) (acc (list PyTreeDef)) (cnt i64))
+    -> (values (list PyTreeDef) i64 (list PyTreeDef))
     (if (fx<= n 0)
-      (list acc cnt vals)
+      (values acc cnt vals)
       (let ((d (car vals)))
         (pop-cdefs (cdr vals) (fx- n 1) (cons d acc) (fx+ cnt (pytreedef-leaf-count d))))))
 
-  ;; Pushes reversed map entries onto the flatten worklist so entries visit in sorted key order.
-  (def- push-flat-map ((m any) (rev-entries (list (pair str any))) (path str) (stk (list any))) -> (list any)
+  ;; Pushes reversed string-keyed map entries onto stk without building intermediate KeyEntry pairs.
+  (def- push-flat-str-map ((m any) (rev-ks (list any)) (pfx str) (stk (list any))) -> (list any)
+    (if (null rev-ks)
+      stk
+      (let* ((k (car rev-ks))
+             (cpath (cat pfx (str (fx+ (len k) 2)) ":S:" k)))
+        (push-flat-str-map m (cdr rev-ks) pfx (cons (list 'visit (get m k) cpath) stk)))))
+
+  ;; Collects original keys in forward order from reversed (seg . orig-key) entries.
+  (def- rev-entries-orig-keys ((rev-entries (list (pair str any))) (acc (list any))) -> (list any)
+    (if (null rev-entries)
+      acc
+      (rev-entries-orig-keys (cdr rev-entries) (cons (cdr (car rev-entries)) acc))))
+
+  ;; Pushes reversed mixed map entries onto stk using precomputed prefix.
+  (def- push-flat-map ((m any) (rev-entries (list (pair str any))) (pfx str) (has-pfx bool)
+                       (stk (list any))) -> (list any)
     (if (null rev-entries)
       stk
       (let* ((e (car rev-entries))
-             (k (cdr e)))
-        (push-flat-map m (cdr rev-entries) path
-                       (cons (list 'visit (get m k) (join-path path (car e))) stk)))))
+             (k (cdr e))
+             (cpath (if has-pfx (cat pfx (car e)) (car e))))
+        (push-flat-map m (cdr rev-entries) pfx has-pfx
+                       (cons (list 'visit (get m k) cpath) stk)))))
 
-  ;; Collects original keys from sorted map entries in order.
-  (def- map-entry-keys ((entries (list (pair str any))) (acc (list any))) -> (list any)
-    (if (null entries)
-      (reverse acc)
-      (map-entry-keys (cdr entries) (cons (cdr (car entries)) acc))))
-
-  ;; Pushes vector elements [0..i] onto the flatten worklist in reverse so indices visit 0..n-1.
-  (def- push-flat-vec ((v any) (i i64) (path str) (stk (list any))) -> (list any)
+  ;; Pushes vector elements [0..i] onto the flatten worklist in reverse with precomputed path prefix.
+  (def- push-flat-vec ((v any) (i i64) (pfx str) (stk (list any))) -> (list any)
     (if (fx< i 0)
       stk
-      (push-flat-vec v (fx- i 1) path
-                     (cons (list 'visit (at v i) (join-path path (cat "v" (str i)))) stk))))
+      (push-flat-vec v (fx- i 1) pfx
+                     (cons (list 'visit (at v i) (cat pfx (str i))) stk))))
 
-  ;; Pushes proper list elements onto the flatten worklist in left-to-right order using a reversed copy.
-  (def- push-flat-list-rev ((rev-xs (list any)) (i i64) (path str) (stk (list any))) -> (list any)
+  ;; Pushes proper list elements onto the flatten worklist in left-to-right order with precomputed prefix.
+  (def- push-flat-list-rev ((rev-xs (list any)) (i i64) (pfx str) (stk (list any))) -> (list any)
     (if (null rev-xs)
       stk
-      (push-flat-list-rev (cdr rev-xs) (fx- i 1) path
-                          (cons (list 'visit (car rev-xs) (join-path path (cat "l" (str i)))) stk))))
+      (push-flat-list-rev (cdr rev-xs) (fx- i 1) pfx
+                          (cons (list 'visit (car rev-xs) (cat pfx (str i))) stk))))
 
   ;; Iterative explicit-stack PyTree flattener (O(1) call stack, Wasm32 --wasm-compact safe).
   ;; @opt-hot
@@ -107,19 +131,16 @@
              (tag (car fr)))
         (cond
           ((eq tag 'fin-map)
-           (let* ((popped (pop-cdefs vals (nth 2 fr) nil 0))
-                  (td (make-pytreedef 'map (nth 1 fr) (nth 0 popped) (nth 1 popped))))
-             (flatten-worklist rest (cons td (nth 2 popped)) leaves)))
+           (bind (cdefs cnt rvals) (pop-cdefs vals (car (cddr fr)) nil 0)
+             (flatten-worklist rest (cons (make-pytreedef 'map (cadr fr) cdefs cnt) rvals) leaves)))
           ((eq tag 'fin-vec)
-           (let* ((n (nth 1 fr))
-                  (popped (pop-cdefs vals n nil 0))
-                  (td (make-pytreedef 'vec n (nth 0 popped) (nth 1 popped))))
-             (flatten-worklist rest (cons td (nth 2 popped)) leaves)))
+           (let ((n (cadr fr)))
+             (bind (cdefs cnt rvals) (pop-cdefs vals n nil 0)
+               (flatten-worklist rest (cons (make-pytreedef 'vec n cdefs cnt) rvals) leaves))))
           ((eq tag 'fin-list)
-           (let* ((n (nth 1 fr))
-                  (popped (pop-cdefs vals n nil 0))
-                  (td (make-pytreedef 'list n (nth 0 popped) (nth 1 popped))))
-             (flatten-worklist rest (cons td (nth 2 popped)) leaves)))
+           (let ((n (cadr fr)))
+             (bind (cdefs cnt rvals) (pop-cdefs vals n nil 0)
+               (flatten-worklist rest (cons (make-pytreedef 'list n cdefs cnt) rvals) leaves))))
           ((eq tag 'fin-pair)
            (let* ((d1 (car vals))
                   (d0 (cadr vals))
@@ -127,32 +148,44 @@
                   (td (make-pytreedef 'pair nil (list d0 d1) cnt)))
              (flatten-worklist rest (cons td (cddr vals)) leaves)))
           (t
-           (let ((x (nth 1 fr))
-                 (path (nth 2 fr)))
+           (let ((x (cadr fr))
+                 (path (car (cddr fr))))
              (cond
                ((ten/tensor-p x)
                 (flatten-worklist rest (cons (make-pytreedef 'tensor path nil 1) vals) (cons (cons path x) leaves)))
                ((null x)
                 (flatten-worklist rest (cons (make-pytreedef 'null nil nil 0) vals) leaves))
                ((mapp x)
-                (let* ((entries (keys/pytree-map-entries x))
-                       (orig-ks (map-entry-keys entries nil))
-                       (fin (list 'fin-map orig-ks (length orig-ks)))
-                       (stk1 (push-flat-map x (reverse entries) path (cons fin rest))))
-                  (flatten-worklist stk1 vals leaves)))
+                (let ((ks (map-keys x)))
+                  (if (keys/all-strings-p ks)
+                    (let* ((rl (rev-len-any ks nil 0))
+                           (pfx (if (fx= (len path) 0) "m" (cat path "/m")))
+                           (stk1 (push-flat-str-map x (car rl) pfx (cons (list 'fin-map ks (cdr rl)) rest))))
+                      (flatten-worklist stk1 vals leaves))
+                    (let* ((entries (keys/mixed-key-entries ks))
+                           (rl (rev-len-any entries nil 0))
+                           (rev-e (car rl))
+                           (orig-ks (rev-entries-orig-keys rev-e nil))
+                           (has-p (fx> (len path) 0))
+                           (pfx (if has-p (cat path "/") ""))
+                           (stk1 (push-flat-map x rev-e pfx has-p (cons (list 'fin-map orig-ks (cdr rl)) rest))))
+                      (flatten-worklist stk1 vals leaves)))))
                ((vecp x)
                 (let* ((n (len x))
-                       (stk1 (push-flat-vec x (fx- n 1) path (cons (list 'fin-vec n) rest))))
+                       (pfx (if (fx= (len path) 0) "v" (cat path "/v")))
+                       (stk1 (push-flat-vec x (fx- n 1) pfx (cons (list 'fin-vec n) rest))))
                   (flatten-worklist stk1 vals leaves)))
                ((pairp x)
-                (if (_iu/proper-list-p x)
-                  (let* ((n (length x))
-                         (stk1 (push-flat-list-rev (reverse x) (fx- n 1) path (cons (list 'fin-list n) rest))))
-                    (flatten-worklist stk1 vals leaves))
-                  (let ((stk1 (cons (list 'visit (car x) (join-path path "p0"))
-                                    (cons (list 'visit (cdr x) (join-path path "p1"))
-                                          (cons (list 'fin-pair) rest)))))
-                    (flatten-worklist stk1 vals leaves))))
+                (let ((pr (proper-rev-len x nil 0)))
+                  (if (not (null pr))
+                    (let* ((n (cdr pr))
+                           (pfx (if (fx= (len path) 0) "l" (cat path "/l")))
+                           (stk1 (push-flat-list-rev (car pr) (fx- n 1) pfx (cons (list 'fin-list n) rest))))
+                      (flatten-worklist stk1 vals leaves))
+                    (let ((stk1 (cons (list 'visit (car x) (join-path path "p0"))
+                                      (cons (list 'visit (cdr x) (join-path path "p1"))
+                                            (cons (list 'fin-pair) rest)))))
+                      (flatten-worklist stk1 vals leaves)))))
                (t
                 (flatten-worklist rest (cons (make-pytreedef 'const x nil 0) vals) leaves)))))))))
 
@@ -179,14 +212,14 @@
       stk
       (push-unflat-tds (cdr rev-tds) (cons (cons 'visit (car rev-tds)) stk))))
 
-  ;; Pops n values from vals into left-to-right order, returning (cons elems rest-vals).
-  (def- pop-unflat-vals ((vals (list any)) (n i64) (acc (list any))) -> (pair (list any) (list any))
+  ;; Pops n values from vals into left-to-right order, returning (values elems rest-vals).
+  (def- pop-unflat-vals ((vals (list any)) (n i64) (acc (list any))) -> (values (list any) (list any))
     (if (fx<= n 0)
-      (cons acc vals)
+      (values acc vals)
       (pop-unflat-vals (cdr vals) (fx- n 1) (cons (car vals) acc))))
 
-  ;; Inserts parallel (ks, vs) into map acc.
-  (def- zip-put-map ((ks (list any)) (vs (list any)) (acc any)) -> any
+  ;; Inserts parallel (ks, vs) into affine !map acc in place.
+  (def- zip-put-map ((ks (list any)) (vs (list any)) (acc (!map any any))) -> any
     (if (null ks)
       acc
       (zip-put-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
@@ -201,16 +234,17 @@
              (tag (car fr)))
         (cond
           ((eq tag 'fin-map)
-           (let* ((ks (nth 1 fr))
-                  (popped (pop-unflat-vals vals (nth 2 fr) nil))
-                  (m (zip-put-map ks (car popped) (map))))
-             (unflatten-worklist rest (cons m (cdr popped)) leaves)))
+           (let ((ks (cadr fr)))
+             (bind (elems rvals) (pop-unflat-vals vals (car (cddr fr)) nil)
+               (let* (((m0 (!map any any)) (make-map))
+                      (m (zip-put-map ks elems m0)))
+                 (unflatten-worklist rest (cons m rvals) leaves)))))
           ((eq tag 'fin-list)
-           (let ((popped (pop-unflat-vals vals (nth 1 fr) nil)))
-             (unflatten-worklist rest (cons (car popped) (cdr popped)) leaves)))
+           (bind (elems rvals) (pop-unflat-vals vals (cadr fr) nil)
+             (unflatten-worklist rest (cons elems rvals) leaves)))
           ((eq tag 'fin-vec)
-           (let ((popped (pop-unflat-vals vals (nth 1 fr) nil)))
-             (unflatten-worklist rest (cons (apply vec (car popped)) (cdr popped)) leaves)))
+           (bind (elems rvals) (pop-unflat-vals vals (cadr fr) nil)
+             (unflatten-worklist rest (cons (apply vec elems) rvals) leaves)))
           ((eq tag 'fin-pair)
            (unflatten-worklist rest (cons (cons (cadr vals) (car vals)) (cddr vals)) leaves))
           (t
@@ -228,24 +262,24 @@
                ((eq ttag 'map)
                 (let ((keys (pytreedef-aux td))
                       (cs (pytreedef-children td)))
-                  (cond
-                    ((not (_iu/proper-list-p keys))
-                     (cons 'err "pytree-unflatten: map keys must be a list"))
-                    ((not (fx= (length keys) (length cs)))
-                     (cons 'err "pytree-unflatten: map key/child count mismatch"))
-                    (t
-                     (let ((stk1 (push-unflat-tds (reverse cs) (cons (list 'fin-map keys (length keys)) rest))))
-                       (unflatten-worklist stk1 vals leaves))))))
+                  (if (not (_iu/proper-list-p keys))
+                    (cons 'err "pytree-unflatten: map keys must be a list")
+                    (let* ((nk (length keys))
+                           (rl (rev-len-any cs nil 0)))
+                      (if (not (fx= nk (cdr rl)))
+                        (cons 'err "pytree-unflatten: map key/child count mismatch")
+                        (let ((stk1 (push-unflat-tds (car rl) (cons (list 'fin-map keys nk) rest))))
+                          (unflatten-worklist stk1 vals leaves)))))))
                ((or (eq ttag 'list) (eq ttag 'vec))
-                (let* ((cs (pytreedef-children td))
-                       (n (length cs)))
+                (let* ((rl (rev-len-any (pytreedef-children td) nil 0))
+                       (n (cdr rl)))
                   (if (not (equal (pytreedef-aux td) n))
                     (cons 'err "pytree-unflatten: sequence size/child count mismatch")
                     (let ((fin (list (if (eq ttag 'vec) 'fin-vec 'fin-list) n)))
-                      (unflatten-worklist (push-unflat-tds (reverse cs) (cons fin rest)) vals leaves)))))
+                      (unflatten-worklist (push-unflat-tds (car rl) (cons fin rest)) vals leaves)))))
                ((eq ttag 'pair)
                 (let ((cs (pytreedef-children td)))
-                  (if (not (fx= (length cs) 2))
+                  (if (not (and (pairp cs) (pairp (cdr cs)) (null (cddr cs))))
                     (cons 'err "pytree-unflatten: pair requires exactly two children")
                     (let ((stk1 (cons (cons 'visit (car cs))
                                       (cons (cons 'visit (cadr cs)) (cons (list 'fin-pair) rest)))))
@@ -273,12 +307,12 @@
         (cdr r)
         (error (str (cdr r))))))
 
-  ;; Pushes paired child PyTreeDefs onto stk, returning (cons ok-bool next-stk).
+  ;; Pushes paired child PyTreeDefs onto stk, returning (values ok-bool next-stk).
   (def- push-td-eq-pairs ((as (list PyTreeDef)) (bs (list PyTreeDef))
-                          (stk (list (pair PyTreeDef PyTreeDef)))) -> (pair bool (list (pair PyTreeDef PyTreeDef)))
+                          (stk (list (pair PyTreeDef PyTreeDef)))) -> (values bool (list (pair PyTreeDef PyTreeDef)))
     (cond
-      ((and (null as) (null bs)) (cons t stk))
-      ((or (null as) (null bs)) (cons nil nil))
+      ((and (null as) (null bs)) (values t stk))
+      ((or (null as) (null bs)) (values nil nil))
       (t (push-td-eq-pairs (cdr as) (cdr bs) (cons (cons (car as) (car bs)) stk)))))
 
   ;; Iterative explicit-stack structural equality over PyTreeDef pairs (O(1) call stack).
@@ -293,8 +327,8 @@
                  (if (eq (pytreedef-tag a) 'tensor)
                    t
                    (equal (pytreedef-aux a) (pytreedef-aux b))))
-          (let ((pushed (push-td-eq-pairs (pytreedef-children a) (pytreedef-children b) (cdr stk))))
-            (if (car pushed) (treedef-eq-worklist (cdr pushed)) nil))
+          (bind (ok-p next-stk) (push-td-eq-pairs (pytreedef-children a) (pytreedef-children b) (cdr stk))
+            (if ok-p (treedef-eq-worklist next-stk) nil))
           nil))))
 
   ;; Returns t iff two PyTreeDefs have identical container tags, keys/aux, and child shapes.
@@ -307,11 +341,10 @@
   (def tensor-identity-key ((tx ten/Tensor)) -> str
     (if (ten/tensor-is-rt-p tx)
       (cat "rt:" (str (ten/tensor-rt-handle tx)))
-      (let ((tid (ten/tensor-id tx)))
-        (cat "id:" (str (car tid)) ":" (str (cdr tid))))))
+      (cat "id:" (str (ten/tensor-id-lo tx)) ":" (str (ten/tensor-id-hi tx)))))
 
-  ;; Builds a map from canonical tensor identity key to path for all live input leaves.
-  (def- build-live-key-map ((ps (list (pair str ten/Tensor))) (acc any)) -> any
+  ;; Builds an affine map from canonical tensor identity key to path for all live input leaves.
+  (def- build-live-key-map ((ps (list (pair str ten/Tensor))) (acc (!map str str))) -> any
     (if (null ps)
       acc
       (let* ((entry (car ps))
@@ -321,10 +354,10 @@
           (build-live-key-map (cdr ps) acc)
           (build-live-key-map (cdr ps) (put acc k p))))))
 
-  ;; Validates every donated leaf against duplicate donation and live-input aliasing.
+  ;; Validates every donated leaf against duplicate donation and live-input aliasing using affine seen map.
   (def- check-donated-leaves-loop ((ps (list (pair str ten/Tensor)))
                                    (live-map any)
-                                   (seen any)
+                                   (seen (!map str str))
                                    (leaves-acc (list ten/Tensor))
                                    (paths-acc (list str))
                                    (keys-acc (list str))
@@ -360,16 +393,18 @@
            (d-ps (car d-flat))
            (d-tdef (cdr d-flat))
            (l-flat (pytree-flatten-with-paths live-tree))
-           (live-map (build-live-key-map (car l-flat) (map)))
-           (chk (check-donated-leaves-loop d-ps live-map (map) nil nil nil nil)))
+           ((live0 (!map str str)) (make-map))
+           (live-map (build-live-key-map (car l-flat) live0))
+           ((seen0 (!map str str)) (make-map))
+           (chk (check-donated-leaves-loop d-ps live-map seen0 nil nil nil nil)))
       (if (not (eq (car chk) 'ok))
         chk
         (let ((info (cdr chk)))
           (mk-ok (make-donationplan d-tdef
-                                 (nth 0 info)
-                                 (nth 1 info)
-                                 (nth 2 info)
-                                 (nth 3 info)
+                                 (car info)
+                                 (cadr info)
+                                 (car (cddr info))
+                                 (cadr (cddr info))
                                  live-map
                                  (map)))))))
 
@@ -380,7 +415,13 @@
         (cdr r)
         (error (str (cdr (cdr r)))))))
 
-  ;; Populates consumed-keys map from parallel lists of donated keys and paths.
+  ;; Populates affine consumed-keys map from parallel lists of donated keys and paths.
+  (def- mark-consumed-aff ((ks (list str)) (ps (list str)) (acc (!map str str))) -> any
+    (if (null ks)
+      acc
+      (mark-consumed-aff (cdr ks) (cdr ps) (put acc (car ks) (car ps)))))
+
+  ;; Populates existing consumed-keys map from parallel lists of donated keys and paths.
   (def- mark-consumed-loop ((ks (list str)) (ps (list str)) (acc any)) -> any
     (if (null ks)
       acc
@@ -388,9 +429,13 @@
 
   ;; Returns an updated DonationPlan with all donated leaves marked as consumed.
   (def plan-consume-donated ((plan DonationPlan)) -> DonationPlan
-    (let ((consumed (mark-consumed-loop (donationplan-donate-keys plan)
-                                        (donationplan-donate-paths plan)
-                                        (donationplan-consumed-keys plan))))
+    (let* ((prev (donationplan-consumed-keys plan))
+           (consumed (if (and (mapp prev) (fx= (len prev) 0))
+                       (let (((m0 (!map str str)) (make-map)))
+                         (mark-consumed-aff (donationplan-donate-keys plan)
+                                            (donationplan-donate-paths plan) m0))
+                       (mark-consumed-loop (donationplan-donate-keys plan)
+                                           (donationplan-donate-paths plan) prev))))
       (make-donationplan (donationplan-donate-treedef plan)
                          (donationplan-donate-leaves plan)
                          (donationplan-donate-paths plan)

@@ -1,13 +1,27 @@
 ;;; Canonical path segments for map entries shared by PyTree traversal and reconstruction.
 
 (module ml.pytree_keys
-  (export pytree-map-entries)
+  (export pytree-map-entries mixed-key-entries all-strings-p)
 
   (type KeyEntry (pair str any))
   (type KeyBuckets (map str (list any)))
 
-  ;; Groups keys by their legacy type-prefixed label without conflating equal printed forms.
-  (def- key-buckets ((keys (list any)) (buckets KeyBuckets)) -> KeyBuckets
+  ;; Returns t iff every key in ks is a string (so map-keys is already in canonical order with no collisions).
+  (def all-strings-p ((ks (list any))) -> bool
+    (cond
+      ((null ks) t)
+      ((stringp (car ks)) (all-strings-p (cdr ks)))
+      (t nil)))
+
+  ;; Formats canonical entries directly for an all-string key list without bucket map allocation.
+  (def- string-entries ((ks (list any)) (acc (list KeyEntry))) -> (list KeyEntry)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (string-entries (cdr ks) (cons (cons (cat "m" (str (fx+ (len k) 2)) ":S:" k) k) acc)))))
+
+  ;; Groups keys by their legacy type-prefixed label into an affine map without conflating equal printed forms.
+  (def- key-buckets ((keys (list any)) (buckets (!map str (list any)))) -> KeyBuckets
     (if (null keys)
       buckets
       (let* ((key (car keys))
@@ -16,7 +30,7 @@
                       ((symbolp key) (cat "Y:" (str key)))
                       ((numberp key) (cat "I:" (str key)))
                       (t (cat "O:" (format-sexp key)))))
-             (bucket (map-get-or buckets label nil)))
+             (bucket (get-or buckets label nil)))
         (key-buckets (cdr keys) (put buckets label (cons key bucket))))))
 
   ;; Disambiguates a label collision in canonical map-key order.
@@ -38,7 +52,15 @@
                      (add-colliding-keys (reverse bucket) base 0 acc))))
         (sorted-entries (cdr labels) buckets next))))
 
+  ;; Sorts mixed keys already enumerated by the caller without re-reading the map.
+  (def mixed-key-entries ((ks (list any))) -> (list KeyEntry)
+    (let* (((b0 (!map str (list any))) (make-map))
+           (buckets (key-buckets ks b0)))
+      (sorted-entries (map-keys buckets) buckets nil)))
+
   ;; Returns ordered (path-segment . original-key) entries, preserving paths for non-colliding keys.
   (def pytree-map-entries ((m map)) -> (list KeyEntry)
-    (let ((buckets (key-buckets (map-keys m) (map))))
-      (sorted-entries (map-keys buckets) buckets nil))))
+    (let ((ks (map-keys m)))
+      (if (all-strings-p ks)
+        (string-entries ks nil)
+        (mixed-key-entries ks)))))

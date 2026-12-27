@@ -877,12 +877,6 @@
                           (cons (list pname (list 'slice (cfb/node-elem-ty (n-get nmap (car out-idxs))) 'global 'mut))
                                 acc)))))
 
-  ;; Builds a map from external real input idx to its parameter symbol (in0, in1, ...).
-  (def- build-in-sym-map ((in-idxs (list i64)) (i i64) (m any)) -> any
-    (if (null in-idxs)
-      m
-      (build-in-sym-map (cdr in-idxs) (fx+ i 1) (put m (car in-idxs) (sym-idx "in" i)))))
-
   ;; Builds load bindings for all external cluster inputs.
   (def- build-in-loads ((in-idxs (list i64))
                         (in-modes (list sym))
@@ -1400,34 +1394,37 @@
     (fx+ (length (nth 0 (collect-cluster-inputs cx nmap (nth 0 g) (nth 1 g) target-sh (map) nil nil nil)))
          (fx+ (length (find-cluster-outputs (nth 0 g) (nth 1 g) users out-set nil)) 1)))
 
-  ;; Verifies a synthesized kernel AST and returns (ok . (step . kernel-entry)) or (err . msg).
+  ;; Verifies a synthesized AST or reuses the verified template and assigns this step's name.
   (def- verify-kernel-step ((ast any) (grid (list i64)) (blk (list i64))
                             (in-idxs (list i64)) (out-idxs (list i64)) (sargs (list any))
-                            (step-idx i64)) -> (pair sym any)
-    (let ((vr (parse-and-verify ast)))
+                            (step-idx i64) (ckey any) (kcache any)) -> (pair (pair sym any) any)
+    (let* ((hit (if (null ckey) nil (get-or kcache ckey nil)))
+           (vr (if (null hit) (parse-and-verify ast) (ok hit))))
       (if (not (ok-p vr))
-        vr
-        (let* ((gir (cdr vr))
-               (st (make-fusedstep step-idx 'fused-kernel ast gir grid blk
-                                   in-idxs out-idxs sargs nil nil)))
-          (ok (cons st (list (ir/girkernel-name gir) gir grid)))))))
+        (cons vr kcache)
+        (let* ((raw (cdr vr))
+               (name (if (null hit) (ir/girkernel-name raw) (str (cadr ast))))
+               (gir (if (equal name (ir/girkernel-name raw)) raw (ir/girkernel-with-name raw name)))
+               (cache (if (and (null hit) (not (null ckey))) (put kcache ckey gir) kcache))
+               (step (make-fusedstep step-idx 'fused-kernel ast gir grid blk in-idxs out-idxs sargs nil nil)))
+          (cons (ok (cons step (list name gir grid))) cache)))))
 
   ;; Builds and verifies one fused kernel step for node n when matched, or nil for non-kernel nodes.
   (def- build-kernel-step ((n gr/MlNode) (idx i64) (nmap vec) (claimed any) (pmap any) (pw-map any)
-                           (cuda-p bool) (step-idx i64) (k-idx i64)) -> (? (pair sym any))
+                           (cuda-p bool) (step-idx i64) (k-idx i64) (kcache any)) -> (? (pair (pair sym any) any))
     (let ((ln (if (and cuda-p (not (has claimed idx))) (cr/layernorm-launch-spec n nmap) nil))
           (widths (if (and cuda-p (not (has claimed idx))) (cr/concat-launch-spec n nmap) nil)))
       (cond
         ((pairp ln)
-         (let ((ins (gr/mlnode-input-idxs n)))
-           (verify-kernel-step (cr/layernorm-ast (fx= (length ins) 3))
-                               (list (car ln) 1 1) (list 32 1 1) ins (list idx) (cdr ln) step-idx)))
+         (let* ((ins (gr/mlnode-input-idxs n)) (hb (fx= (length ins) 3)))
+           (verify-kernel-step (cr/layernorm-ast hb) (list (car ln) 1 1) '(32 1 1)
+                               ins (list idx) (cdr ln) step-idx (if hb 'ln3 'ln2) kcache)))
         ((pairp widths)
-         (let ((size (sh/shape-numel (gr/mlnode-shape n))))
-           (verify-kernel-step (cr/concat-ast (length widths))
-                               (list (div-ceil-i64 size 128) 1 1) (list 128 1 1)
+         (let ((size (sh/shape-numel (gr/mlnode-shape n))) (nw (length widths)))
+           (verify-kernel-step (cr/concat-ast nw) (list (div-ceil-i64 size 128) 1 1) '(128 1 1)
                                (gr/mlnode-input-idxs n) (list idx)
-                               (cons size (cons (cr/concat-width widths 0) widths)) step-idx)))
+                               (cons size (cons (cr/concat-width widths 0) widths))
+                               step-idx (cons 'cat nw) kcache)))
         ((has pmap idx)
          (let* ((pat (get pmap idx))
                 (x-idx (nth 2 pat))
@@ -1435,14 +1432,15 @@
                 (cols (last-i64 x-sh))
                 (rows (fx/ (prod-i64 x-sh) cols)))
            (if (eq (car pat) 'rmsnorm)
-             (let* ((w-idx (nth 3 pat))
-                    (has-w (fx>= w-idx 0))
-                    (ast (make-rmsnorm-ast (sym-idx "fused_rmsnorm_" k-idx) has-w (nth 4 pat) (nth 7 pat))))
-               (verify-kernel-step ast (list rows 1 1) (list 32 1 1)
+             (let* ((w-idx (nth 3 pat)) (has-w (fx>= w-idx 0)) (w1d (nth 4 pat)) (wide (nth 7 pat))
+                    (ckey (fxor (if has-w 1 0) (fxor (if w1d 2 0) (if wide 4 0))))
+                    (ast (make-rmsnorm-ast (sym-idx "fused_rmsnorm_" k-idx) has-w w1d wide)))
+               (verify-kernel-step ast (list rows 1 1) '(32 1 1)
                                    (if has-w (list x-idx w-idx) (list x-idx)) (list idx)
-                                   (list rows cols (nth 5 pat)) step-idx))
+                                   (list rows cols (nth 5 pat)) step-idx ckey kcache))
              (verify-kernel-step (make-softmax-ast (sym-idx "fused_softmax_" k-idx))
-                                 (list rows 1 1) (list 32 1 1) (list x-idx) (list idx) (list rows cols) step-idx))))
+                                 (list rows 1 1) '(32 1 1) (list x-idx) (list idx)
+                                 (list rows cols) step-idx 'softmax kcache))))
         ((has pw-map idx)
          (let* ((info (get pw-map idx))
                 (target-sh (nth 3 info))
@@ -1452,72 +1450,60 @@
                 (pw-res (make-pointwise-ast (nth 4 info) (sym-idx "fused_pw_" k-idx) nmap
                                             (nth 0 info) (nth 1 info) (nth 2 info) target-sh pw-bx)))
            (verify-kernel-step (nth 0 pw-res) (list (div-ceil-i64 numel pw-bx) 1 1) (list pw-bx 1 1)
-                               (nth 1 pw-res) (nth 2 info) (list numel) step-idx)))
+                               (nth 1 pw-res) (nth 2 info) (list numel) step-idx nil kcache)))
         (t nil))))
 
   ;; Emits FusedSteps in topological order in a strictly self-tail-recursive loop (O(1) Wasm32 stack).
-  (def- emit-steps-loop ((nodes (list gr/MlNode))
-                         (nmap vec)
-                         (claimed any)
-                         (pmap any)
-                         (pw-map any)
-                         (cuda-p bool)
-                         (step-idx i64)
-                         (k-idx i64)
-                         (steps-acc (list FusedStep))
-                         (kernels-acc (list any))
-                         (launches i64)) -> (pair sym any)
+  (def- emit-steps-loop ((nodes (list gr/MlNode)) (nmap vec) (claimed any) (pmap any) (pw-map any)
+                         (cuda-p bool) (step-idx i64) (k-idx i64) (kcache any)
+                         (steps-acc (list FusedStep)) (kernels-acc (list any)) (launches i64)) -> (pair sym any)
     (if (null nodes)
       (ok (list (rev-any steps-acc nil) (rev-any kernels-acc nil) launches))
-      (let* ((n (car nodes))
-             (idx (gr/mlnode-idx n))
-             (kind (gr/mlnode-kind n))
-             (kv (build-kernel-step n idx nmap claimed pmap pw-map cuda-p step-idx k-idx)))
+      (let* ((n (car nodes)) (idx (gr/mlnode-idx n)) (kind (gr/mlnode-kind n))
+             (kv (build-kernel-step n idx nmap claimed pmap pw-map cuda-p step-idx k-idx kcache)))
         (cond
           ((not (null kv))
-           (if (not (ok-p kv))
-             kv
-             (let ((pair (cdr kv)))
-               (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
-                                (fx+ step-idx 1) (fx+ k-idx 1)
-                                (cons (car pair) steps-acc) (cons (cdr pair) kernels-acc)
-                                (fx+ launches 1)))))
+           (let ((res (car kv)))
+             (if (not (ok-p res))
+               res
+               (let ((pair (cdr res)))
+                 (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
+                                  (fx+ step-idx 1) (fx+ k-idx 1) (cdr kv)
+                                  (cons (car pair) steps-acc) (cons (cdr pair) kernels-acc) (fx+ launches 1))))))
           ((has claimed idx)
            (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
-                            step-idx k-idx steps-acc kernels-acc launches))
-          ((or (eq kind 'input) (eq kind 'const))
-           (let ((st (make-fusedstep step-idx kind nil nil nil nil nil (list idx) nil nil n)))
-             (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
-                              (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc launches)))
+                            step-idx k-idx kcache steps-acc kernels-acc launches))
           (t
-           (let ((st (make-fusedstep step-idx 'rt-op nil nil nil nil
-                                     (gr/mlnode-input-idxs n) (list idx) nil nil n)))
+           (let* ((is-op (not (or (eq kind 'input) (eq kind 'const))))
+                  (s (make-fusedstep step-idx (if is-op 'rt-op kind) nil nil nil nil
+                                     (if is-op (gr/mlnode-input-idxs n) nil) (list idx)
+                                     nil nil n)))
              (emit-steps-loop (cdr nodes) nmap claimed pmap pw-map cuda-p
-                              (fx+ step-idx 1) k-idx (cons st steps-acc) kernels-acc
-                              (fx+ launches 1))))))))
+                              (fx+ step-idx 1) k-idx kcache (cons s steps-acc) kernels-acc
+                              (if is-op (fx+ launches 1) launches))))))))
 
-  ;; Builds node-idx -> step-idx map for all produced outputs in steps.
-  (def- map-step-outs ((outs (list i64)) (sidx i64) (m any)) -> any
-    (if (null outs)
-      m
-      (map-step-outs (cdr outs) sidx (put m (car outs) sidx))))
+  ;; Marks producer step sidx for each output node idx in flat !i64-vec prod.
+  (def- map-step-outs! ((outs (list i64)) (sidx i64) (prod !i64-vec) (n-nodes i64)) -> !i64-vec
+    (if (null outs) prod
+      (let ((k (car outs)))
+        (if (and (fx>= k 0) (fx< k n-nodes))
+          (let (((p1 !i64-vec) (put prod k sidx))) (map-step-outs! (cdr outs) sidx p1 n-nodes))
+          (map-step-outs! (cdr outs) sidx prod n-nodes)))))
 
-  ;; Builds step-idx -> FusedStep and node-idx -> producer step-idx maps.
-  (def- build-step-maps ((steps (list FusedStep)) (smap any) (prod any)) -> any
-    (if (null steps)
-      (list smap prod)
+  ;; Populates node-idx -> producer step-idx flat vector for all steps.
+  (def- build-prod-vec! ((steps (list FusedStep)) (prod !i64-vec) (n-nodes i64)) -> i64-vec
+    (if (null steps) prod
       (let* ((st (car steps))
-             (sidx (fusedstep-step-idx st)))
-        (build-step-maps (cdr steps)
-                         (put smap sidx st)
-                         (map-step-outs (fusedstep-out-node-idxs st) sidx prod)))))
+             ((p1 !i64-vec) (map-step-outs! (fusedstep-out-node-idxs st) (fusedstep-step-idx st) prod n-nodes)))
+        (build-prod-vec! (cdr steps) p1 n-nodes))))
 
-  ;; Prepends producer steps of ins in left-to-right order onto worklist stk.
-  (def- push-prod-ins ((ins-rev (list i64)) (prod any) (stk (list (pair sym i64)))) -> (list (pair sym i64))
-    (if (null ins-rev)
-      stk
-      (let ((k (car ins-rev)))
-        (push-prod-ins (cdr ins-rev) prod (if (has prod k) (cons (cons 'enter (get prod k)) stk) stk)))))
+  ;; Prepends producer steps of ins in left-to-right order onto worklist stk using O(1) i64-vec prod.
+  (def- push-prod-ins ((ins-rev (list i64)) (prod i64-vec) (n-nodes i64)
+                       (stk (list (pair sym i64)))) -> (list (pair sym i64))
+    (if (null ins-rev) stk
+      (let* ((k (car ins-rev))
+             (p (if (and (fx>= k 0) (fx< k n-nodes)) (i64-vec-ref prod k) -1)))
+        (push-prod-ins (cdr ins-rev) prod n-nodes (if (fx>= p 0) (cons (cons 'enter p) stk) stk)))))
 
   ;; Prepends ('enter . step-idx) frames for steps in original order onto stk.
   (def- push-step-enters ((steps-rev (list FusedStep)) (stk (list (pair sym i64)))) -> (list (pair sym i64))
@@ -1525,9 +1511,9 @@
       stk
       (push-step-enters (cdr steps-rev) (cons (cons 'enter (fusedstep-step-idx (car steps-rev))) stk))))
 
-  ;; Iterative 3-color DFS post-order topological sort (O(1) call stack, exact cycle detection).
-  (def- topo-dfs-loop ((stk (list (pair sym i64))) (smap any) (prod any)
-                       (vis any) (ord (list FusedStep))) -> (values sym any)
+  ;; Iterative 3-color DFS post-order topological sort over flat vec/i64-vec/!u8-vec (O(1) stack, zero HAMTs).
+  (def- topo-dfs-loop ((stk (list (pair sym i64))) (svec vec) (n-steps i64) (prod i64-vec) (n-nodes i64)
+                       (vis !u8-vec) (ord (list FusedStep))) -> (values sym any)
     (if (null stk)
       (values 'ok (rev-any ord nil))
       (let* ((fr (car stk))
@@ -1535,17 +1521,20 @@
              (sidx (cdr fr)))
         (cond
           ((eq (car fr) 'exit)
-           (topo-dfs-loop rest smap prod (put vis sidx 'visited) (cons (get smap sidx) ord)))
-          ((not (has smap sidx)) (topo-dfs-loop rest smap prod vis ord))
-          ((has vis sidx)
-           (if (eq (get vis sidx) 'visiting)
-             (values 'err "fuse-graph: cycle detected in quotient graph")
-             (topo-dfs-loop rest smap prod vis ord)))
+           (let (((v1 !u8-vec) (put vis sidx 2)))
+             (topo-dfs-loop rest svec n-steps prod n-nodes v1 (cons (at svec sidx) ord))))
+          ((or (fx< sidx 0) (fx>= sidx n-steps))
+           (topo-dfs-loop rest svec n-steps prod n-nodes vis ord))
+          ((fx= (u8-vec-ref vis sidx) 1)
+           (values 'err "fuse-graph: cycle detected in quotient graph"))
+          ((fx= (u8-vec-ref vis sidx) 2)
+           (topo-dfs-loop rest svec n-steps prod n-nodes vis ord))
           (t
-           (let* ((st (get smap sidx))
+           (let* (((v1 !u8-vec) (put vis sidx 1))
+                  (st (at svec sidx))
                   (ins-rev (rev-any (fusedstep-in-node-idxs st) nil))
-                  (stk1 (push-prod-ins ins-rev prod (cons (cons 'exit sidx) rest))))
-             (topo-dfs-loop stk1 smap prod (put vis sidx 'visiting) ord)))))))
+                  (stk1 (push-prod-ins ins-rev prod n-nodes (cons (cons 'exit sidx) rest))))
+             (topo-dfs-loop stk1 svec n-steps prod n-nodes v1 ord)))))))
 
   ;; Renumbers FusedSteps sequentially 0..N-1 after topological sorting.
   (def- renumber-steps ((steps (list FusedStep)) (i i64) (acc (list FusedStep))) -> (list FusedStep)
@@ -1554,11 +1543,15 @@
       (renumber-steps (cdr steps) (fx+ i 1)
                       (cons (fusedstep-with-step-idx (car steps) i) acc))))
 
-  ;; Topologically sorts FusedSteps so every step's inputs are produced strictly before use. Returns (ok sorted-steps) or (err msg) if a cycle exists.
-  (def- topo-sort-steps ((steps (list FusedStep))) -> (pair sym any)
-    (let* ((maps (build-step-maps steps (map) (map)))
+  ;; Topologically sorts FusedSteps so every step's inputs are produced strictly before use.
+  (def- topo-sort-steps ((steps (list FusedStep)) (n-nodes i64)) -> (pair sym any)
+    (let* ((svec (apply vec steps))
+           (n-steps (vec-len svec))
+           ((p0 !i64-vec) (i64-vec-make n-nodes -1))
+           (prod (build-prod-vec! steps p0 n-nodes))
+           ((v0 !u8-vec) (u8-vec-make n-steps 0))
            (stk0 (push-step-enters (rev-any steps nil) nil)))
-      (bind (tag val) (topo-dfs-loop stk0 (nth 0 maps) (nth 1 maps) (map) nil)
+      (bind (tag val) (topo-dfs-loop stk0 svec n-steps prod n-nodes v0 nil)
         (if (not (eq tag 'ok))
           (cons tag val)
           (ok (renumber-steps val 0 nil))))))
@@ -1734,12 +1727,12 @@
                        (plan (make-fusedplan g (list st) (gr/graph-op-count g) 1 nil)))
                   (cons plan wire)))))))))
 
-  ;; Remaps a list of node indices through an identity alias map.
-  (def- remap-alias-idxs ((idxs (list i64)) (amap any) (acc (list i64))) -> (list i64)
+  ;; Remaps input indices through aliases collected during the topological rewrite.
+  (def- remap-alias-idxs ((idxs (list i64)) (aliases (&map i64 i64)) (acc (list i64))) -> (list i64)
     (if (null idxs)
       (rev-any acc nil)
       (let ((k (car idxs)))
-        (remap-alias-idxs (cdr idxs) amap (cons (get-or amap k k) acc)))))
+        (remap-alias-idxs (cdr idxs) aliases (cons (get-or aliases k k) acc)))))
 
   ;; Returns the normalized non-negative concat axis for a concat MlNode.
   (def- concat-norm-axis ((n gr/MlNode)) -> i64
@@ -1760,110 +1753,134 @@
   (def- rev-push-idxs ((xs (list i64)) (acc (list i64))) -> (list i64)
     (if (null xs) acc (rev-push-idxs (cdr xs) (cons (car xs) acc))))
 
+  ;; Reads a rewritten node, falling back to the original when its inputs are unchanged.
+  (def- rewritten-node ((rewrites (&map i64 gr/MlNode)) (nv vec) (k i64)) -> gr/MlNode
+    (let ((r (get-or rewrites k nil)))
+      (if (null r) (n-get nv k) r)))
+
   ;; Flattens nested same-axis, same-dtype concat inputs up to cap operands, returning nil on overflow.
-  (def- flatten-concat-ins ((idxs (list i64)) (nv vec) (rmap any) (dt sym) (ax i64)
+  (def- flatten-concat-ins ((idxs (list i64)) (nv vec) (rewrites (&map i64 gr/MlNode)) (dt sym) (ax i64)
                             (cap i64) (cnt i64) (acc (list i64))) -> (list i64)
     (cond
       ((fx> cnt cap) nil)
       ((null idxs) (rev-any acc nil))
-      (t (let* ((k (car idxs)) (src (get-or rmap k (n-get nv k))))
+      (t (let* ((k (car idxs)) (src (rewritten-node rewrites nv k)))
            (cond
              ((and (eq (gr/mlnode-kind src) 'op) (eq (gr/mlnode-op src) 'concat)
                    (eq (gr/mlnode-dtype src) dt) (fx= (concat-norm-axis src) ax))
               (let* ((sins (gr/mlnode-input-idxs src)) (ncnt (fx+ cnt (length sins))))
                 (if (fx> ncnt cap) nil
-                  (flatten-concat-ins (cdr idxs) nv rmap dt ax cap ncnt (rev-push-idxs sins acc)))))
+                  (flatten-concat-ins (cdr idxs) nv rewrites dt ax cap ncnt (rev-push-idxs sins acc)))))
              ((fx> (prod-i64 (gr/mlnode-shape src)) 0)
-              (flatten-concat-ins (cdr idxs) nv rmap dt ax cap (fx+ cnt 1) (cons k acc)))
-             (t (flatten-concat-ins (cdr idxs) nv rmap dt ax cap cnt acc)))))))
+              (flatten-concat-ins (cdr idxs) nv rewrites dt ax cap (fx+ cnt 1) (cons k acc)))
+             (t (flatten-concat-ins (cdr idxs) nv rewrites dt ax cap cnt acc)))))))
 
-  ;; Returns the aliased source idx when n is a shape/dtype-preserving identity copy or concat, else -1.
-  (def- identity-copy-src ((n gr/MlNode) (ins (list i64)) (nv vec) (rmap any)) -> i64
+  ;; Returns the source of a shape- and dtype-preserving identity copy or concat.
+  (def- identity-copy-src ((n gr/MlNode) (ins (list i64)) (nv vec) (rewrites (&map i64 gr/MlNode))) -> i64
     (if (not (eq (gr/mlnode-kind n) 'op))
       -1
-      (let ((op (gr/mlnode-op n))
-            (sh (gr/mlnode-shape n))
-            (dt (gr/mlnode-dtype n)))
-        (cond
-          ((and (pairp ins) (null (cdr ins)))
-           (let* ((sidx (car ins))
-                  (src (get-or rmap sidx (n-get nv sidx))))
-             (if (and (equal sh (gr/mlnode-shape src)) (eq dt (gr/mlnode-dtype src))
-                      (or (eq op 'contiguous) (eq op 'reshape) (eq op 'expand) (eq op 'concat)
-                          (and (eq op 'slice) (fx= (gr/mlnode-offset n) 0)
-                               (equal (gr/mlnode-strides n) (gr/mlnode-strides src)))))
-               sidx -1)))
-          ((eq op 'concat)
-           (let ((ne (filter-nonempty-idxs ins nv nil)))
-             (if (and (pairp ne) (null (cdr ne)))
-               (let* ((sidx (car ne))
-                      (src (get-or rmap sidx (n-get nv sidx))))
-                 (if (and (equal sh (gr/mlnode-shape src)) (eq dt (gr/mlnode-dtype src)))
-                   sidx -1))
-               -1)))
-          (t -1)))))
+      (let* ((op (gr/mlnode-op n))
+             (slice-p (and (eq op 'slice) (fx= (gr/mlnode-offset n) 0)))
+             (candidates (cond
+                           ((and (pairp ins) (null (cdr ins))
+                                 (or slice-p (eq op 'contiguous) (eq op 'reshape)
+                                     (eq op 'expand) (eq op 'concat)))
+                            ins)
+                           ((eq op 'concat) (filter-nonempty-idxs ins nv nil))
+                           (t nil))))
+        (if (and (pairp candidates) (null (cdr candidates)))
+          (let* ((idx (car candidates))
+                 (src (rewritten-node rewrites nv idx)))
+            (if (and (eq (gr/mlnode-dtype n) (gr/mlnode-dtype src))
+                     (list-i64-eq (gr/mlnode-shape n) (gr/mlnode-shape src))
+                     (or (not slice-p) (list-i64-eq (gr/mlnode-strides n) (gr/mlnode-strides src))))
+              idx -1))
+          -1))))
 
-  ;; Rewrites nodes in topological order to bypass identity copies and flatten nested concats.
-  (def- rewrite-concat-copy-loop ((nodes (list gr/MlNode)) (nv vec) (cuda-p bool)
-                                  (amap any) (rmap any) (acc (list gr/MlNode))) -> (values any (list gr/MlNode))
+  ;; Rewrites nodes in topological order, retaining only nodes whose input indices change.
+  (def- rewrite-concat-copy-loop ((nodes (list gr/MlNode)) (nv vec) (n-tot i64) (cuda-p bool)
+                                  (aliases (!map i64 i64)) (rewrites (!map i64 gr/MlNode)) (acc (list gr/MlNode)))
+    -> (values (map i64 i64) (list gr/MlNode))
     (if (null nodes)
-      (values amap (rev-any acc nil))
+      (values aliases (rev-any acc nil))
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n))
-             (ins0 (remap-alias-idxs (gr/mlnode-input-idxs n) amap nil))
+             (orig-ins (gr/mlnode-input-idxs n))
+             (ins0 (if (fx= (len aliases) 0) orig-ins (remap-alias-idxs orig-ins aliases nil)))
              (ins1 (if (and (eq (gr/mlnode-kind n) 'op) (eq (gr/mlnode-op n) 'concat))
                      (let* ((n0 (length ins0))
                             (base-cap (if (fx> n0 256) n0 256))
                             (cap (if (and cuda-p (fx<= n0 8)) 8 base-cap))
-                            (flat (flatten-concat-ins ins0 nv rmap (gr/mlnode-dtype n) (concat-norm-axis n) cap 0 nil)))
+                            (flat (flatten-concat-ins ins0 nv rewrites (gr/mlnode-dtype n) (concat-norm-axis n) cap 0 nil)))
                        (if (null flat) ins0 flat))
                      ins0))
-             (id-src (identity-copy-src n ins1 nv rmap))
-             (n2 (gr/make-mlnode idx (gr/mlnode-id-lo n) (gr/mlnode-id-hi n) (gr/mlnode-kind n)
-                                 (gr/mlnode-op n) (gr/mlnode-dtype n) (gr/mlnode-shape n)
-                                 (gr/mlnode-strides n) (gr/mlnode-offset n) ins1
-                                 (gr/mlnode-attrs n) (gr/mlnode-const-tensor n))))
-        (if (fx>= id-src 0)
-          (rewrite-concat-copy-loop (cdr nodes) nv cuda-p (put amap idx id-src) (put rmap idx n2) (cons n2 acc))
-          (rewrite-concat-copy-loop (cdr nodes) nv cuda-p amap (put rmap idx n2) (cons n2 acc))))))
+             (id-src (identity-copy-src n ins1 nv rewrites))
+             (unchanged (list-i64-eq ins1 orig-ins))
+             (n2 (if unchanged
+                   n
+                   (gr/make-mlnode idx (gr/mlnode-id-lo n) (gr/mlnode-id-hi n) (gr/mlnode-kind n)
+                                   (gr/mlnode-op n) (gr/mlnode-dtype n) (gr/mlnode-shape n)
+                                   (gr/mlnode-strides n) (gr/mlnode-offset n) ins1
+                                   (gr/mlnode-attrs n) (gr/mlnode-const-tensor n))))
+             ((next (!map i64 gr/MlNode))
+              (if (and (not unchanged) (fx>= idx 0) (fx< idx n-tot))
+                (put rewrites idx n2)
+                rewrites))
+             ((a1 (!map i64 i64))
+              (if (and (fx>= id-src 0) (fx>= idx 0) (fx< idx n-tot))
+                (put aliases idx id-src)
+                aliases)))
+        (rewrite-concat-copy-loop (cdr nodes) nv n-tot cuda-p a1 next (cons n2 acc)))))
 
-  ;; Marks all nodes transitively reachable from worklist indices in live-set.
-  (def- mark-live-nodes ((work (list i64)) (nv vec) (live any)) -> any
+  ;; Marks all nodes transitively reachable from worklist indices in flat !u8-vec live.
+  (def- mark-live-nodes ((work (list i64)) (nv vec) (n-tot i64) (live !u8-vec)) -> u8-vec
     (if (null work)
       live
       (let ((k (car work)))
-        (if (or (has live k) (not (n-has nv k)))
-          (mark-live-nodes (cdr work) nv live)
-          (mark-live-nodes (rev-push-idxs (gr/mlnode-input-idxs (n-get nv k)) (cdr work))
-                           nv (put live k t))))))
+        (if (or (fx< k 0) (fx>= k n-tot) (fx= (u8-vec-ref live k) 1) (not (n-has nv k)))
+          (mark-live-nodes (cdr work) nv n-tot live)
+          (let (((l1 !u8-vec) (put live k 1)))
+            (mark-live-nodes (rev-push-idxs (gr/mlnode-input-idxs (n-get nv k)) (cdr work))
+                             nv n-tot l1))))))
 
-  ;; Marks unreachable op nodes as pre-claimed so dead concats/copies emit zero steps.
-  (def- mark-dead-ops ((nodes (list gr/MlNode)) (live any) (claimed any)) -> any
+  ;; Marks unreachable op nodes as pre-claimed into affine !map so dead concats/copies emit zero steps.
+  (def- mark-dead-ops ((nodes (list gr/MlNode)) (live u8-vec) (n-tot i64) (claimed (!map i64 i64))) -> any
     (if (null nodes)
       claimed
       (let* ((n (car nodes))
              (idx (gr/mlnode-idx n)))
-        (if (and (eq (gr/mlnode-kind n) 'op) (not (has live idx)))
-          (mark-dead-ops (cdr nodes) live (put claimed idx -1))
-          (mark-dead-ops (cdr nodes) live claimed)))))
+        (if (and (eq (gr/mlnode-kind n) 'op)
+                 (or (fx< idx 0) (fx>= idx n-tot) (fx= (u8-vec-ref live idx) 0)))
+          (mark-dead-ops (cdr nodes) live n-tot (put claimed idx -1))
+          (mark-dead-ops (cdr nodes) live n-tot claimed)))))
 
-  ;; Filters nodes to those present in live-set so dead concats/copies do not inflate consumer counts.
-  (def- filter-live-nodes ((nodes (list gr/MlNode)) (live any) (acc (list gr/MlNode))) -> (list gr/MlNode)
+  ;; Filters nodes to those marked 1 in flat u8-vec live so dead ops do not inflate consumer counts.
+  (def- filter-live-nodes ((nodes (list gr/MlNode)) (live u8-vec) (n-tot i64)
+                           (acc (list gr/MlNode))) -> (list gr/MlNode)
     (if (null nodes)
       (rev-any acc nil)
-      (let ((n (car nodes)))
-        (filter-live-nodes (cdr nodes) live (if (has live (gr/mlnode-idx n)) (cons n acc) acc)))))
+      (let* ((n (car nodes))
+             (idx (gr/mlnode-idx n)))
+        (filter-live-nodes (cdr nodes) live n-tot
+                           (if (and (fx>= idx 0) (fx< idx n-tot) (fx= (u8-vec-ref live idx) 1))
+                             (cons n acc) acc)))))
 
   ;; Pure graph pre-pass eliminating identity copies/concats and flattening nested same-axis concats.
   (def- fuse-concat-copy-graph ((g gr/MlGraph) (cuda-p bool)) -> (list any)
     (let* ((nodes (gr/mlgraph-nodes g))
-           (nv (build-node-vec nodes)))
-      (bind (amap new-nodes) (rewrite-concat-copy-loop nodes nv cuda-p (map) (map) nil)
-        (let* ((new-outs (remap-alias-idxs (gr/mlgraph-output-idxs g) amap nil))
+           (nv (build-node-vec nodes))
+           (n-tot (vec-len nv))
+           ((a0 (!map i64 i64)) (make-map))
+           ((r0 (!map i64 gr/MlNode)) (make-map)))
+      (bind (aliases new-nodes) (rewrite-concat-copy-loop nodes nv n-tot cuda-p a0 r0 nil)
+        (let* ((outs (gr/mlgraph-output-idxs g))
+               (new-outs (if (fx= (len aliases) 0) outs (remap-alias-idxs outs aliases nil)))
                (new-nv (build-node-vec new-nodes))
-               (live (mark-live-nodes new-outs new-nv (map)))
-               (dead-claimed (mark-dead-ops new-nodes live (map)))
-               (live-nodes (filter-live-nodes new-nodes live nil))
+               ((l0 !u8-vec) (u8-vec-make n-tot 0))
+               (live (mark-live-nodes new-outs new-nv n-tot l0))
+               ((dc0 (!map i64 i64)) (make-map))
+               (dead-claimed (mark-dead-ops new-nodes live n-tot dc0))
+               (live-nodes (filter-live-nodes new-nodes live n-tot nil))
                (new-g (gr/make-mlgraph (gr/mlgraph-name g) (gr/mlgraph-version g)
                                        (gr/mlgraph-input-specs g) new-nodes new-outs
                                        (gr/mlgraph-fast-math g) (gr/mlgraph-cache-key g))))
@@ -1928,11 +1945,11 @@
            (pw-map (nth 1 pw-res))
            (claimed2 (if (cfb/ext-cuda-p ext) (claim-read-through (rev-any live-nodes nil) nmap users out-set pw-map ext (nth 0 pw-res))
                        (nth 0 pw-res)))
-           (er (emit-steps-loop nodes nmap claimed2 pmap pw-map cuda-p 0 0 nil nil 0)))
+           (er (emit-steps-loop nodes nmap claimed2 pmap pw-map cuda-p 0 0 (map) nil nil 0)))
       (if (not (ok-p er))
         er
         (let* ((res (cdr er))
-               (sr (topo-sort-steps (nth 0 res))))
+               (sr (topo-sort-steps (nth 0 res) n-total)))
           (if (not (ok-p sr))
             sr
             (let* ((steps (cdr sr))

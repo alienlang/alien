@@ -16,6 +16,8 @@
 (import ml.optim :as opt)
 (import ml.graph :as gr)
 (import ml.fuse :as fu)
+(import ml.fuse_rt_util :as fru)
+(import ml.fuse_rt_cpu :as frc)
 (import ml.kv_pager :as kp)
 (import ml.recsys :as rec)
 (import ml.infer_engine :as eng)
@@ -498,6 +500,19 @@
     "(def- mk-host-tens ((i i64) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)\n"
     "  (if (fx>= i n) acc (mk-host-tens (fx+ i 1) n (cons (ten/tensor-full '(2) 'f32 1.0) acc))))\n"
     "(def- err-eq ((r (pair sym any)) (msg str)) -> bool (and (eq (car r) 'err) (equal (cdr r) msg)))\n"
+    "(def- concat-error ((shape (list i64)) (axis i64)) -> any\n"
+    "  (let* ((a (gr/make-mlnode 0 0 0 'input 'input 'f32 shape nil 0 nil 0 nil))\n"
+    "         (b (gr/make-mlnode 1 1 0 'input 'input 'f32 shape nil 0 nil 1 nil))\n"
+    "         (st (frt/make-execstate nil 0 (map) nil nil nil 'cpu (map)))\n"
+    "         (r (frt/lower-rt-concat (list a b) '(\"p:0\" \"p:1\") (list axis) shape 0 st)))\n"
+    "    (if (eq (car r) 'err) (cadr r) nil)))\n"
+    "(def- chk-concat-errors () -> bool\n"
+    "  (let ((pfx \"ml-exec-compiled!: concat shape error: reduce: \"))\n"
+    "    (and (equal (concat-error nil 4) (cat pfx \"cannot reduce rank-0 shape along axis\"))\n"
+    "         (equal (concat-error '(-1 2) 4) (cat pfx \"invalid input shape\"))\n"
+    "         (equal (concat-error '(33554432 33554432) 1) (cat pfx \"invalid input shape\"))\n"
+    "         (equal (concat-error '(33554432 0 33554432) 1) (cat pfx \"invalid input shape\"))\n"
+    "         (equal (concat-error '(2 3) 2) (cat pfx \"axis out of range\")))))\n"
     "(def- validate-upds ((upds any) (ni i64)) -> (? str)\n"
     "  (let* ((fe (frt/validate-all-tbe-entries-idx upds ni 0)) (lim (car fe)) (fmsg (cdr fe))\n"
     "         (ur (if (fx<= lim 1) (if (null fmsg) (cons 'ok nil) (cons 'err fmsg))\n"
@@ -604,6 +619,7 @@
     "  (if (fx>= step nsteps) (reverse acc) (exp-decode-seq (fx+ step 1) nsteps (cons (fx+ 10 (fxmod step 50)) acc))))\n"
     "(def main () -> i64 (!io !fs !net !try)\n"
     "  (let ((sess (rt/make-rtsession 0 -1 \"cpu\" \"/m45\" 'cpu nil nil nil 0 0 0)))\n"
+    "    (if (not (chk-concat-errors)) (error \"M45_CONCAT_SHAPE_ERROR_FAIL\") nil)\n"
     "    (if (not (and (chk-tbe-m sess 1) (chk-tbe-m sess 2) (chk-tbe-m sess 3) (chk-tbe-m sess 4)\n"
     "                  (chk-tbe-m sess 5) (chk-tbe-m sess 8) (chk-tbe-m sess 40) (chk-tbe-sparse-unsorted)))\n"
     "      (error \"M45_TBE_MULTI_FAIL\")\n"
@@ -653,7 +669,7 @@
          (rt-patched (s/replace-all rt-src "rt-hstu-attn-bwd)" "rt-hstu-attn-bwd make-rtsession)"))
          (frt-src (read-file "lib/ml/plan_mods/fuse_rt.aln"))
          (frt-patched (s/replace-all frt-src "ml-plan-info)"
-                        "ml-plan-info make-execstate plan-wire-ops tbe-hset-cap validate-all-tbe-entries-idx validate-tbe-uniq-idx check-multi-tbe-meta-aliasing tbe-mark-wh-loop tbe-wpos-scan tbe-run-inputs)"))
+                        "ml-plan-info make-execstate lower-rt-concat plan-wire-ops tbe-hset-cap validate-all-tbe-entries-idx validate-tbe-uniq-idx check-multi-tbe-meta-aliasing tbe-mark-wh-loop tbe-wpos-scan tbe-run-inputs)"))
          (eng-src (read-file "lib/ml/serve_mods/infer_engine.aln"))
          (eng-patched (s/replace-all eng-src "infer-spec-generate!)"
                         "infer-spec-generate! make-inferenginerep inferenginerep-with-pager eng-with-pcur eng-with-reqs eng-reqs eng-grev build-batch-tokens batch-skips-logits-p sample-batch-row! decode-token preempt-and-retry! admit-waiting-reqs)"))
@@ -672,6 +688,54 @@
 (def- check-tbe-and-prefill-probe! () -> bool (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "m45_probe" (lambda ((d str)) -> bool (run-probe-in-dir d))))
 
+;; Verifies ml.fuse_rt_cpu bounds guards (negative input IDs, max-fixnum IDs, sparse & negative-ID graphs).
+(def- check-fuse-rt-cpu () -> bool (!io !try)
+  (let* ((mk-in (lambda ((id i64)) -> gr/MlNode
+                  (gr/make-mlnode id id 0 'input 'input 'f32 '(4 4) '(4 1) 0 nil id nil)))
+         (mk-op (lambda ((id i64) (op sym) (ins (list i64)) (attrs any)) -> gr/MlNode
+                  (gr/make-mlnode id id 0 'op op 'f32 '(4 4) '(4 1) 0 ins attrs nil)))
+         ;; Negative input ID in add(0, -1) with trailing uniform constant must fail, never alias trailing node.
+         (a-ns (list (mk-in 0) (mk-op 1 'add '(0 -1) nil) (mk-op 2 'relu '(1) nil) (mk-op 3 'fill nil '(1.0))))
+         (a-g (gr/make-mlgraph "neg_add" 1 nil a-ns '(2) nil "na"))
+         (a-nm (fru/build-node-map-loop a-ns (map)))
+         ;; Negative input ID in matmul(0, -1) with trailing operand must fail, never alias trailing node.
+         (m-ns (list (mk-in 0) (mk-op 1 'matmul '(0 -1) nil) (mk-in 2)))
+         (m-g (gr/make-mlgraph "neg_mm" 1 nil m-ns '(1) nil "nm"))
+         (m-nm (fru/build-node-map-loop m-ns (map)))
+         ;; Max-fixnum node ID (2^60 - 1) must not overflow hi+1 and must preserve full EW_CHAIN fusion.
+         (mf 1152921504606846975)
+         (mf-ns (list (mk-in 0) (mk-op (fx- mf 1) 'relu '(0) nil) (mk-op mf 'silu (list (fx- mf 1)) nil)))
+         (mf-g (gr/make-mlgraph "maxfx" 1 nil mf-ns (list mf) nil "mf"))
+         (mf-r (frc/build-cpu-fuse-info mf-g (fru/build-node-map-loop mf-ns (map))))
+         ;; Tiny sparse graphs near id 4095 must fall back to map-backed analysis and preserve fusion.
+         (s4-ns (list (mk-in 4092) (mk-op 4093 'relu '(4092) nil) (mk-op 4094 'silu '(4093) nil) (mk-op 4095 'gelu '(4094) nil)))
+         (s4-g (gr/make-mlgraph "sp4" 1 nil s4-ns '(4095) nil "s4"))
+         (s4-r (frc/build-cpu-fuse-info s4-g (fru/build-node-map-loop s4-ns (map))))
+         (s2-ns (list (mk-in 4094) (mk-op 4095 'relu '(4094) nil)))
+         (s2-g (gr/make-mlgraph "sp2" 1 nil s2-ns '(4095) nil "s2"))
+         (s2-r (frc/build-cpu-fuse-info s2-g (fru/build-node-map-loop s2-ns (map))))
+         ;; Valid negative input node ID feeding non-negative chain must preserve EW_CHAIN fusion.
+         (nv-ns (list (mk-in -1) (mk-op 0 'relu '(-1) nil) (mk-op 1 'silu '(0) nil)))
+         (nv-g (gr/make-mlgraph "negv" 1 nil nv-ns '(1) nil "nv"))
+         (nv-r (frc/build-cpu-fuse-info nv-g (fru/build-node-map-loop nv-ns (map)))))
+    (chk "fuse_rt_cpu add(0,-1) rejects negative alias"
+         (try-err-p (xa-try (lambda () (frc/build-cpu-fuse-info a-g a-nm))) "Runtime type error"))
+    (chk "fuse_rt_cpu matmul(0,-1) rejects negative alias"
+         (try-err-p (xa-try (lambda () (frc/build-cpu-fuse-info m-g m-nm))) "Runtime type error"))
+    (chk "fuse_rt_cpu max-fixnum ID fuses EW_CHAIN"
+         (and (fx= (len (car mf-r)) 1) (fx= (len (cdr mf-r)) 1)
+              (equal (get (car mf-r) mf) '(ew-chain 0 ("relu" "silu")))))
+    (chk "fuse_rt_cpu sparse 4-node near 4095 fuses EW_CHAIN"
+         (and (fx= (len (car s4-r)) 1) (fx= (len (cdr s4-r)) 2)
+              (equal (get (car s4-r) 4095) '(ew-chain 4092 ("relu" "silu" "gelu")))))
+    (chk "fuse_rt_cpu sparse 2-node near 4095 empty"
+         (and (fx= (len (car s2-r)) 0) (fx= (len (cdr s2-r)) 0)))
+    (chk "fuse_rt_cpu valid negative input ID fuses EW_CHAIN"
+         (and (fx= (len (car nv-r)) 1) (fx= (len (cdr nv-r)) 1)
+              (equal (get (car nv-r) 1) '(ew-chain -1 ("relu" "silu")))))
+    (print "  [PASS] ml.fuse_rt_cpu negative-ID, max-fixnum, and sparse-graph guard parity")
+    t))
+
 ;; Runs all 64 @opt-hot gates in parallel plus bit-exact differential & edge-case parity checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
@@ -682,6 +746,7 @@
     (check-kv-pager)
     (check-recsys)
     (check-fuse)
+    (check-fuse-rt-cpu)
     (check-ops-ag-infer-trainer)
     (check-tbe-and-prefill-probe!)
     (print "M45_CPU_OPT_HOT_B2_OK")
