@@ -900,6 +900,9 @@
          (rdot2 (sx/parse-source-forms "(a . (b c))"))
          (rdot3 (sx/parse-source-forms "(a . b)"))
          (rpipe (sx/parse-source-forms "(|t| |false| |nil|)"))
+         (literal-prefix (rep-str "abcdefg" 8 ""))
+         (literal-src (cat "\"" literal-prefix (bytes-byte 0) "\\t\\\"\""))
+         (truncated (sx/parse-source-forms (cat "\"" literal-prefix "\\")))
          (p-src (cat ";; comment line\n(Foo Bar |Baz| |t| |false| |nil| +5 -5 0 42 \"a\\nb\\t\\\"\\\\\" 'q #(1 2 ()) (x . nil) (x . (y z)))\n")))
     (+ (check "fe-sexpr-depth-128-ok" (match r128 ((res/Ok _) t) (_ nil)))
        (+ (check "fe-sexpr-depth-129-err" (match r129 ((res/Err _) t) (_ nil)))
@@ -915,7 +918,17 @@
                         (match rdot3 ((res/Ok (cons (sx/SDotted) nil)) t) (_ nil)))
                       (+ (check "fe-sexpr-pipe-bool-nil"
                            (match rpipe ((res/Ok (cons (sx/SList (cons (sx/SBool t) (cons (sx/SBool nil) (cons (sx/SSym "nil") nil)))) nil)) t) (_ nil)))
-                         (check "fe-sexpr-parse-lisp-parity" (check-one-reader-parity p-src)))))))))))
+                         (+ (check "fe-sexpr-parse-lisp-parity" (check-one-reader-parity p-src))
+                            (+ (check "fe-sexpr-literal-scan-and-emit"
+                                 (match (sx/parse-source-forms literal-src)
+                                   ((res/Ok (cons (sx/SStr v) nil))
+                                    (and (equal v (cat literal-prefix (bytes-byte 0) "\t\""))
+                                         (equal (sx/escape-str-loop v 0 (len v) nil) literal-src)))
+                                   (_ nil)))
+                               (check "fe-sexpr-truncated-literal-escape"
+                                 (match truncated
+                                   ((res/Err msg) (equal msg "unterminated escape in string literal"))
+                                   (_ nil))))))))))))))
 
 ;; Wrap inner string with d layers of pre and suf in O(1) stack.
 (def- wrap-nested ((d i64) (pre str) (suf str) (acc str)) -> str

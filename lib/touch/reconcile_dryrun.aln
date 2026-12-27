@@ -3,7 +3,7 @@
 ;;; the 1,550 LOC comfort cap. 100% pure (--caps none), --strict-types,
 ;;; 0 !dyn. Computes a (bytes << 20 | ops) packed cost without ever mounting
 ;;; or encoding a view tree, so the reconciler can prove upfront that a
-;;; FULL_RESET packet will fit the §3.1 patch budget.
+;;; FULL_RESET packet will fit the section 3.1 patch budget.
 
 (module touch.reconcile_dryrun
   (import touch.proto_ids :as p)

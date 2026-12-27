@@ -76,6 +76,7 @@
   (def sort-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
+      ((null (cdr (cdr xs))) (insert-i32-acc (car xs) (cdr xs) nil))
       ((longer-than? xs 16) (merge-runs-i32 (singletons xs nil)))
       (t (sort-props-i32-loop (reverse xs) nil))))
 
@@ -102,6 +103,7 @@
   (def sort-props-str ((xs (list ui/PropStr))) -> (list ui/PropStr)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
+      ((null (cdr (cdr xs))) (insert-str-acc (car xs) (cdr xs) nil))
       ((longer-than? xs 16) (merge-runs-str (singletons xs nil)))
       (t (sort-props-str-loop (reverse xs) nil))))
 
@@ -153,13 +155,16 @@
   ;; Return sorted copy of EventBind list without its handler-0 entries (insertion sort for N <= 16, merge sort above):
   ;; am_rt_mk_vnode drops handler-0 entries so they never reach the snapshot or emit OP_BIND_EVENT.
   (def sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
-    (let* ((f (filter-binds xs nil 0))
-           (rxs (car f))
-           (n (cdr f)))
-      (cond
-        ((fx<= n 1) rxs)
-        ((fx<= n 16) (sort-binds-loop rxs nil))
-        (t (merge-runs-bind (singletons-bind-rev rxs nil))))))
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) (if (fx= (ui/eventbind-handler-id (car xs)) 0) nil xs))
+      (t (let* ((f (filter-binds xs nil 0))
+                (rxs (car f))
+                (n (cdr f)))
+           (cond
+             ((fx<= n 1) rxs)
+             ((fx<= n 16) (sort-binds-loop rxs nil))
+             (t (merge-runs-bind (singletons-bind-rev rxs nil))))))))
 
   ;; Comparable value of a scalar prop: RGBA and FIELD_ID carry raw u32 bits so respelling never emits SET_PROP_I32.
   (def- prop-i32-bits ((pid i64) (v i64)) -> i64
@@ -315,7 +320,8 @@
         (index-ops-vec (cdr ops) mn (put bks idx (cons op (at bks idx)))))))
 
   ;; Index operations by the node that determines their canonical traversal order (wide-span fallback).
+  ;; A missing bucket and an empty bucket both prepend onto nil.
   (def index-ops ((ops (list cod/BpOp)) (out (!map i64 (list cod/BpOp)))) -> (!map i64 (list cod/BpOp))
     (if (null ops) out
       (let* ((op (car ops)) (id (op-order-id op)))
-        (index-ops (cdr ops) (put out id (cons op (get-or out id nil))))))))
+        (index-ops (cdr ops) (put out id (cons op (get out id))))))))

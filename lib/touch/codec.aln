@@ -278,10 +278,11 @@
       sb
       (let* ((e (car es))
              (title (bppresententry-title e))
+             (tlen (string-length title))
              ((sb1 !strbuf) (sb-u32 sb (bppresententry-screen-id e)))
              ((sb2 !strbuf) (sb-u32 sb1 (bppresententry-root-node-id e)))
              ((sb3 !strbuf) (sb-u8 sb2 (bppresententry-pres-kind e)))
-             ((sb4 !strbuf) (sb-u16 sb3 (len title)))
+             ((sb4 !strbuf) (sb-u16 sb3 tlen))
              ((sb5 !strbuf) (strbuf-push-str! sb4 title)))
         (sb-pres-entries sb5 (cdr es)))))
 
@@ -364,9 +365,9 @@
        (let (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-SET-ROOT))))
          (strbuf-push-u32! sb1 nid)))
       ((BpPresentStack entries)
-       (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-PRESENT-STACK)))
-              ((sb2 !strbuf) (strbuf-push-byte! sb1 (len entries))))
-         (sb-pres-entries sb2 entries)))
+       (let* ((head (fxor (p/AM-BP-PRESENT-STACK) (fxshl (fxand (len entries) 255) 8)))
+              ((sb1 !strbuf) (strbuf-push-u16! sb head)))
+         (sb-pres-entries sb1 entries)))
       ((BpRemoveChild pid cid)
        (let* (((sb1 !strbuf) (strbuf-push-byte! sb (p/AM-BP-REMOVE-CHILD)))
               ((sb2 !strbuf) (strbuf-push-u32! sb1 pid)))
@@ -424,7 +425,7 @@
                         ((sb6 !strbuf) (strbuf-push-u32! sb5 h)))
                    (enc-bp-ops-sb profile admitted rest nlen nrem sb6))))))
            ((BpSetPropStr nid pid val)
-            (let* ((slen (len val))
+            (let* ((slen (string-length val))
                    (nlen (fx+ (fx+ cur-len 9) slen)))
               (cond
                 ((and (not admitted) (not (p/am-profile-prop-str-p profile pid))) (res/Err (p/AM-ERR-INVALID)))
@@ -608,8 +609,9 @@
            (if (> (fx+ p1 8) blen)
              (res/Err (p/AM-ERR-INVALID))
              (let* ((nid (rd-u32 buf p1))
-                    (pid (rd-u16 buf (fx+ p1 4)))
-                    (slen (rd-u16 buf (fx+ p1 6)))
+                    (fields (rd-u32 buf (fx+ p1 4)))
+                    (pid (fxand fields 65535))
+                    (slen (fxshr fields 16))
                     (end (fx+ (fx+ p1 8) slen)))
                (cond
                  ((> end blen) (res/Err (p/AM-ERR-INVALID)))
@@ -703,12 +705,13 @@
       (if (or (not (p/am-profile-valid-p profile))
               (< blen (p/AM-AMBP-HDR-SIZE)) (> blen 4194304))
         (res/Err (p/AM-ERR-INVALID))
-        (let ((magic (rd-u32 buf 0))
-              (ver (rd-u16 buf 4))
-              (flags (rd-u16 buf 6))
-              (vep (rd-u32 buf 8))
-              (fseq (rd-u32 buf 12))
-              (cnt (rd-u32 buf 16)))
+        (let* ((magic (rd-u32 buf 0))
+               (version-flags (rd-u32 buf 4))
+               (ver (fxand version-flags 65535))
+               (flags (fxshr version-flags 16))
+               (vep (rd-u32 buf 8))
+               (fseq (rd-u32 buf 12))
+               (cnt (rd-u32 buf 16)))
           (cond
             ((not (= magic (p/AM-MAGIC-AMBP))) (res/Err (p/AM-ERR-INVALID)))
             ((not (= ver (p/AM-PROTO-VERSION))) (res/Err (p/AM-ERR-INVALID)))
@@ -803,7 +806,7 @@
       (t nil)))
 
   ;; Validate a Wave 3 DEEP_LINK canonical route path (docs/TOUCH-WAVE3.md
-  ;; §A.5.4). Exactly `/` or `/` followed by slash-separated nonempty
+  ;; section A.5.4). Exactly `/` or `/` followed by slash-separated nonempty
   ;; `[A-Za-z0-9_-]+` segments; case-sensitive; no dots, escapes, query,
   ;; fragment, ports, credentials or implicit canonicalization; bounded to
   ;; 2048 bytes. Mirrors the C am_deep_link_route_valid rule byte for byte.
@@ -822,7 +825,7 @@
       ((= (byte s i) 10) i)
       (t (find-lf-loop s (fx+ i 1) n))))
 
-  ;; Validate AM_EFF_NATIVE first-LF payload framing (ALIEN-UI-DESIGN §2.2.E.1).
+  ;; Validate AM_EFF_NATIVE first-LF payload framing (ALIEN-UI-DESIGN section 2.2.E.1).
   (def validate-eff-native-payload ((payload str)) -> (res/Result i64 i64)
     (let* ((n (len payload))
            (lf (find-lf-loop payload 0 n)))
@@ -908,7 +911,7 @@
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ;; Wave 3 LONG_PRESS tightening: force a bound target and zero every
-        ;; unused slot (§A.4). Legacy keeps live permissive behavior.
+        ;; unused slot (section A.4). Legacy keeps live permissive behavior.
         ((and (= k (p/AM-EV-LONG-PRESS)) (not (= profile (p/AM-PROFILE-LEGACY-V1))))
          (if (or (= tid 0) (= hid 0)
                  (not (= a0 0)) (not (= a1u 0)) (not (= a2 0)) (not (= a4u 0)))
@@ -928,7 +931,7 @@
            (res/Err (p/AM-ERR-INVALID))
            (res/Ok 0)))
         ;; Wave 3 SWIPE: dominance, direction/axis/sign agreement, elapsed
-        ;; and coordinate bounds (§A.4). aux_seq==0 is enforced above.
+        ;; and coordinate bounds (section A.4). aux_seq==0 is enforced above.
         ((= k (p/AM-EV-SWIPE))
          (let* ((adx (if (< a0 0) (fx- 0 a0) a0))
                 (ady (if (< a2 0) (fx- 0 a2) a2))
