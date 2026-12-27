@@ -68,21 +68,12 @@
   ;; 2. Byte & Validation Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Read unsigned 16-bit little-endian integer from s at offset off.
-  (def- u16-le ((s str) (off i64)) -> i64
-    (bytes-u16-at s off))
+  ;; ALNR-MAGIC as one little-endian header word.
+  (def- alnr-magic-word () -> i64 1380863041)
 
-  ;; Read unsigned 32-bit little-endian integer from s at offset off.
-  (def- u32-le ((s str) (off i64)) -> i64
-    (bytes-u32-at s off))
-
-  ;; Append unsigned 16-bit little-endian integer to affine strbuf.
-  (def- push-u16-le ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u16! sb v))
-
-  ;; Append unsigned 32-bit little-endian integer to affine strbuf.
-  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u32! sb v))
+  ;; Match version and zero flags, masking out the kind byte from the second word.
+  (def- version-flags-valid-p ((word i64)) -> bool
+    (fx= (fxand word 4294902015) (ALNR-VER)))
 
   ;; True iff URI or scheme string uses canonical alnr:// (rejects alnr-tls:// and all others).
   (def os-net-alnr-scheme-canonical-p ((uri-or-scheme str)) -> bool
@@ -109,39 +100,33 @@
   (def os-net-alnr-encode ((kind i64) (rpc-id i64) (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
       (cond
-        ((not (os-net-alnr-kind-valid-p kind)) (res/Err "ERR_ARG"))
-        ((or (fx< rpc-id 0) (fx> rpc-id 4294967295)) (res/Err "ERR_ARG"))
+        ((or (not (os-net-alnr-kind-valid-p kind)) (fx< rpc-id 0) (fx> rpc-id 4294967295))
+         (res/Err "ERR_ARG"))
         ((fx> plen (ALNR-MAX-PAYLOAD-BYTES)) (res/Err (abi/net-err-proto)))
         (t
          (let* (((sb !strbuf) (strbuf-new (fx+ (ALNR-HDR-LEN) plen)))
-                ((s1 !strbuf) (strbuf-push-str! sb (ALNR-MAGIC)))
-                ((s2 !strbuf) (strbuf-push-byte! s1 (ALNR-VER)))
-                ((s3 !strbuf) (strbuf-push-byte! s2 kind))
-                ((s4 !strbuf) (push-u16-le s3 0))
-                ((s5 !strbuf) (push-u32-le s4 rpc-id))
-                ((s6 !strbuf) (push-u32-le s5 plen))
-                ((s7 !strbuf) (strbuf-push-str! s6 payload)))
-           (res/Ok (strbuf-to-str s7)))))))
+                ((sb !strbuf) (strbuf-push-u32! sb (alnr-magic-word)))
+                ((sb !strbuf) (strbuf-push-u32! sb (fxor (ALNR-VER) (fxshl kind 8))))
+                ((sb !strbuf) (strbuf-push-u32! sb rpc-id))
+                ((sb !strbuf) (strbuf-push-u32! sb plen))
+                ((sb !strbuf) (strbuf-push-str! sb payload)))
+           (res/Ok (strbuf-to-str sb)))))))
 
   ;; Decode exactly one complete ALNR frame from raw bytes, rejecting trailing bytes or bad header.
   (def os-net-alnr-decode-one ((raw str)) -> (res/Result AlnrFrame str)
     (let ((n (len raw)))
       (if (fx< n (ALNR-HDR-LEN))
         (res/Err (abi/net-err-proto))
-        (let* ((ver (byte raw 4))
-               (kind (byte raw 5))
-               (flags (u16-le raw 6))
-               (rpc-id (u32-le raw 8))
-               (plen (u32-le raw 12)))
+        (let* ((word (bytes-u32-at raw 4))
+               (kind (fxand (fxshr word 8) 255))
+               (plen (bytes-u32-at raw 12)))
           (cond
-            ((not (string-eq-at raw 0 (ALNR-MAGIC))) (res/Err (abi/net-err-proto)))
-            ((not (fx= ver (ALNR-VER))) (res/Err (abi/net-err-proto)))
-            ((not (os-net-alnr-kind-valid-p kind)) (res/Err (abi/net-err-proto)))
-            ((not (fx= flags 0)) (res/Err (abi/net-err-proto)))
-            ((or (fx< plen 0) (fx> plen (ALNR-MAX-PAYLOAD-BYTES))) (res/Err (abi/net-err-proto)))
-            ((not (fx= n (fx+ (ALNR-HDR-LEN) plen))) (res/Err (abi/net-err-proto)))
-            (t (res/Ok (make-alnrframe ver kind flags rpc-id
-                                       (if (fx= plen 0) "" (sub raw 16 n))))))))))
+            ((or (not (fx= (bytes-u32-at raw 0) (alnr-magic-word)))
+                 (not (version-flags-valid-p word)) (not (os-net-alnr-kind-valid-p kind))
+                 (fx> plen (ALNR-MAX-PAYLOAD-BYTES)) (not (fx= n (fx+ (ALNR-HDR-LEN) plen))))
+             (res/Err (abi/net-err-proto)))
+            (t (res/Ok (make-alnrframe (ALNR-VER) kind 0 (bytes-u32-at raw 8)
+                                       (if (fx= plen 0) "" (sub raw (ALNR-HDR-LEN) n))))))))))
 
   ;; Maximum total contiguous bytes flattened in one feed step (strictly within Alien's 64 MiB string ceiling).
   (def- max-flatten-bytes () -> i64 67108864)
@@ -182,33 +167,34 @@
   (def os-net-alnr-decoder-new () -> AlnrDecoder
     (make-alnrdecoder nil 0 (ALNR-HDR-LEN)))
 
+  ;; Save the unconsumed tail and the exact threshold for the next feed.
+  (def- finish-decode-step ((buf str) (off i64) (n i64) (need i64) (acc-rev (list AlnrFrame)))
+    -> (res/Result AlnrDecodeStep str)
+    (let ((tail (cond ((fx= off n) nil) ((fx= off 0) (list buf)) (t (list (sub buf off n))))))
+      (res/Ok (make-alnrdecodestep (make-alnrdecoder tail (fx- n off) need) (reverse acc-rev)))))
+
   ;; Decode all complete ALNR frames in buf[off..n) in O(N) time, slicing any unconsumed tail at most once
   ;; and recording the exact next need-bytes threshold so fragmented feeds stay strictly O(N).
   (def- decode-stream-loop ((buf str) (off i64) (n i64) (acc-rev (list AlnrFrame)))
     -> (res/Result AlnrDecodeStep str)
     (let ((avail (fx- n off)))
       (if (fx< avail (ALNR-HDR-LEN))
-        (let ((tail (cond ((fx<= avail 0) nil) ((fx= off 0) (list buf)) (t (list (sub buf off n))))))
-          (res/Ok (make-alnrdecodestep (make-alnrdecoder tail avail (ALNR-HDR-LEN)) (reverse acc-rev))))
-        (let* ((ver (byte buf (fx+ off 4)))
-               (kind (byte buf (fx+ off 5)))
-               (flags (u16-le buf (fx+ off 6)))
-               (rpc-id (u32-le buf (fx+ off 8)))
-               (plen (u32-le buf (fx+ off 12))))
+        (finish-decode-step buf off n (ALNR-HDR-LEN) acc-rev)
+        (let* ((word (bytes-u32-at buf (fx+ off 4)))
+               (kind (fxand (fxshr word 8) 255))
+               (plen (bytes-u32-at buf (fx+ off 12)))
+               (frame-size (fx+ (ALNR-HDR-LEN) plen)))
           (cond
-            ((not (string-eq-at buf off (ALNR-MAGIC))) (res/Err (abi/net-err-proto)))
-            ((not (fx= ver (ALNR-VER))) (res/Err (abi/net-err-proto)))
-            ((not (os-net-alnr-kind-valid-p kind)) (res/Err (abi/net-err-proto)))
-            ((not (fx= flags 0)) (res/Err (abi/net-err-proto)))
-            ((or (fx< plen 0) (fx> plen (ALNR-MAX-PAYLOAD-BYTES))) (res/Err (abi/net-err-proto)))
-            ((fx< avail (fx+ (ALNR-HDR-LEN) plen))
-             (let ((tail (if (fx= off 0) (list buf) (list (sub buf off n)))))
-               (res/Ok (make-alnrdecodestep (make-alnrdecoder tail avail (fx+ (ALNR-HDR-LEN) plen)) (reverse acc-rev)))))
+            ((or (not (fx= (bytes-u32-at buf off) (alnr-magic-word)))
+                 (not (version-flags-valid-p word)) (not (os-net-alnr-kind-valid-p kind))
+                 (fx> plen (ALNR-MAX-PAYLOAD-BYTES)))
+             (res/Err (abi/net-err-proto)))
+            ((fx< avail frame-size) (finish-decode-step buf off n frame-size acc-rev))
             (t
              (let* ((pay-off (fx+ off (ALNR-HDR-LEN)))
-                    (end-off (fx+ pay-off plen))
+                    (end-off (fx+ off frame-size))
                     (payload (if (fx= plen 0) "" (sub buf pay-off end-off)))
-                    (frame (make-alnrframe ver kind flags rpc-id payload)))
+                    (frame (make-alnrframe (ALNR-VER) kind 0 (bytes-u32-at buf (fx+ off 8)) payload)))
                (decode-stream-loop buf end-off n (cons frame acc-rev)))))))))
 
   ;; Feed decrypted TLS bytes into AlnrDecoder incrementally in O(N) total time across arbitrary chunking.
