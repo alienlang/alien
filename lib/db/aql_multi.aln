@@ -33,23 +33,23 @@
                       (cons (cons (i64-vec-ref ids s) (cdr (car xs))) acc)
                       acc)))))
 
-  ;; Safe column accessor returning DbNull when col is out of range for row.
-  (def- col-at ((row (vec dbt/DbVal)) (col i64)) -> dbt/DbVal
-    (if (and (fx>= col 0) (fx< col (len row))) (at row col) (dbt/DbNull)))
-
   ;; Approximate k nearest neighbours as (pk . distance), ids[slot] = pk of each HNSW slot.
   (def aql-vec-knn ((ix vec/HnswIndex) (ids i64-vec) (q f32-vec) (k i64) (ef i64)) -> (list (pair i64 f64))
     (slots->pks (vec/hnsw-search ix q k ef) ids nil))
+
+  ;; Build a predicate that verifies the row behind each candidate slot.
+  (def- slot-predicate ((snap st/DbSnap) (tid i64) (ids i64-vec) (pred aq/AqlPred)) -> (fn (i64) bool)
+    (let ((n (i64-vec-len ids)))
+      (lambda ((slot i64)) -> bool
+        (and (fx>= slot 0) (fx< slot n)
+             (let ((row (aq/aql-pk snap tid (i64-vec-ref ids slot))))
+               (and (not (null row)) (fx= 1 (aq/aql-pred-eval pred row))))))))
 
   ;; Filtered k-NN: only slots whose row in table tid satisfies pred qualify; adaptive HNSW picks
   ;; post-filtered beam search for broad filters and an exact bitmap walk for narrow ones.
   (def aql-vec-knn-where ((snap st/DbSnap) (tid i64) (ix vec/HnswIndex) (ids i64-vec) (q f32-vec) (k i64) (ef i64)
                           (pred aq/AqlPred)) -> (list (pair i64 f64))
-    (slots->pks (vec/hnsw-search-filtered-adaptive ix q k ef
-                  (lambda ((u i64))
-                    (and (fx>= u 0) (fx< u (i64-vec-len ids))
-                         (let ((r (aq/aql-pk snap tid (i64-vec-ref ids u))))
-                           (and (not (null r)) (fx= (aq/aql-pred-eval pred r) 1))))))
+    (slots->pks (vec/hnsw-search-filtered-adaptive ix q k ef (slot-predicate snap tid ids pred))
                 ids nil))
 
   ;; Exact brute-force k-NN over a flat index whose stored ids are already primary keys.
@@ -72,7 +72,9 @@
 
   ;; Parsed JSONB document held as text in column col of row, or nil.
   (def- jsonb-at ((row (vec dbt/DbVal)) (col i64)) -> (? jb/Jsonb)
-    (match (col-at row col) ((dbt/DbText s) (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) nil))) (_ nil)))
+    (if (and (fx>= col 0) (fx< col (len row)))
+      (match (at row col) ((dbt/DbText s) (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) nil))) (_ nil))
+      nil))
 
   ;; Rows whose JSON column col contains pattern (PostgreSQL `@>` semantics).
   (def aql-jsonb-contains ((rows (list (vec dbt/DbVal))) (col i64) (pattern jb/Jsonb)) -> (list (vec dbt/DbVal))
@@ -124,7 +126,8 @@
   (def aql-graph-bfs ((g gr/GraphStore) (root i64) (atype sym) (max-depth i64) (limit i64)) -> (list (pair i64 i64))
     (if (or (fx<= limit 0) (fx< max-depth 0))
       nil
-      (bfs-loop g atype max-depth limit (list (cons root 0)) nil (put (map) root t) (list (cons root 0)) 1)))
+      (let ((start (list (cons root 0))))
+        (bfs-loop g atype max-depth limit start nil (put (map) root t) start 1))))
 
   ;; FIFO frontier as (front . back) lists; out accumulates visits in reverse.
   (def- bfs-loop ((g gr/GraphStore) (atype sym) (max-depth i64) (limit i64) (front (list (pair i64 i64)))
@@ -156,29 +159,25 @@
   (def aql-opt-render-sql ((d sql/SqlDialect) (q sql/QueryAst)) -> (res/Result sql/RenderedSql dbt/DbErr)
     (sql/db-render-query d q))
 
-  ;; Use analyzed selectivity for the HNSW routing estimate, not as a membership decision.
+  ;; Use analyzed selectivity to choose a search route.
+  (def- vector-selectivity ((c opt/Catalog) (tid i64) (pred aq/AqlPred)) -> f64
+    (let ((s (get (opt/catalog-stats c) tid))) (if (null s) 1.0 (opt/aql-opt-selectivity s pred))))
+
+  ;; Report the route and its estimated cardinality.
   (def aql-opt-vector-explain ((c opt/Catalog) (tid i64) (pred aq/AqlPred)) -> opt/Explain
-    (let* ((s (get (opt/catalog-stats c) tid)) (sel (if (null s) 1.0 (opt/aql-opt-selectivity s pred)))
-           (n (f64 (st/db-snap-count (opt/catalog-snap c) tid))))
+    (let ((sel (vector-selectivity c tid pred)) (n (f64 (st/db-snap-count (opt/catalog-snap c) tid))))
       (opt/make-explain (if (not (f64> sel 0.30)) 'HnswPreFilter 'HnswAdaptivePostFilter) (f64* n sel) n "HNSW" nil)))
 
   ;; Narrow filters build a verified bitmap; broad ones use AQL's recall-aware adaptive traversal.
   (def aql-opt-vector ((c opt/Catalog) (tid i64) (ix vec/HnswIndex) (ids i64-vec) (q f32-vec) (k i64) (ef i64)
                        (pred aq/AqlPred)) -> (list (pair i64 f64))
     (cond ((or (fx<= k 0) (not (fx= (f32-vec-len q) (vec/hnsw-dim ix)))) nil)
-      ((eq (opt/explain-node (aql-opt-vector-explain c tid pred)) 'HnswPreFilter)
-       (let* ((snap (opt/catalog-snap c)) (n (i64-vec-len ids))
+      ((not (f64> (vector-selectivity c tid pred) 0.30))
+       (let* ((snap (opt/catalog-snap c))
              (mask (vec/hnsw-bitmap-from-pred (vec/hnsw-slot-count ix)
-                     (lambda ((slot i64)) -> bool
-                       (and (fx< slot n) (let ((row (aq/aql-pk snap tid (i64-vec-ref ids slot))))
-                         (and (not (null row)) (fx= 1 (aq/aql-pred-eval pred row)))))))))
-         (vector-hits ids (vec/hnsw-search-filtered-bitmap ix q k ef (car mask) (cdr mask)) nil)))
+                     (slot-predicate snap tid ids pred))))
+         (slots->pks (vec/hnsw-search-filtered-bitmap ix q k ef (car mask) (cdr mask)) ids nil)))
       (t (aql-vec-knn-where (opt/catalog-snap c) tid ix ids q k ef pred))))
-
-  ;; Translate verified bitmap result slots to logical primary keys.
-  (def- vector-hits ((ids i64-vec) (xs (list (pair i64 f64))) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs) (reverse acc)
-      (let ((x (car xs))) (vector-hits ids (cdr xs) (cons (cons (i64-vec-ref ids (car x)) (cdr x)) acc)))))
 
   ;; A full-text predicate uses the native inverted index/BM25 execution kernel.
   (def aql-opt-fts ((ix fts/FtsIndex) (ids i64-vec) (query str) (k i64)) -> (list (pair i64 f64))

@@ -28,20 +28,8 @@
 
   ;; == 1. Canonical Value Order, Hash Keys & Row Helpers ==
 
-  ;; IEEE-754 total order with -0.0 == +0.0, -inf < finite < +inf < NaN, NaN equal to NaN.
-  (def- real-cmp ((a f64) (b f64)) -> i64
-    (let ((an (not (f64= a a))) (bn (not (f64= b b))))
-      (cond ((and an bn) 0) (an 1) (bn -1) ((f64< a b) -1) ((f64> a b) 1) (t 0))))
-
   ;; Deterministic total order used by ORDER BY, merge joins and grouping (NULL < BOOL < INT < REAL < TEXT < BYTES).
-  (def aql-val-cmp ((a dbt/DbVal) (b dbt/DbVal)) -> i64
-    (let ((ta (dbt/dbval-type-tag a)) (tb (dbt/dbval-type-tag b)))
-      (cond
-        ((fx< ta tb) -1)
-        ((fx> ta tb) 1)
-        (t (match a
-             ((dbt/DbReal ra) (match b ((dbt/DbReal rb) (real-cmp ra rb)) (_ 0)))
-             (_ (dbt/dbval-compare a b)))))))
+  (def aql-val-cmp ((a dbt/DbVal) (b dbt/DbVal)) -> i64 (dbt/dbval-compare a b))
 
   ;; Self-delimiting canonical hash key of a join value; nil for NULL and NaN (they never compare equal).
   (def aql-key-str ((v dbt/DbVal)) -> (? str)
@@ -760,10 +748,8 @@
              (bsum1 (if (fx= c 0) bsum (f64+ bsum v)))
              (bcnt1 (fx+ bcnt c)))
         (if (fx< i w)
-          (let* ((tot-s (if (null fs) bsum1 (f64+ bsum1 (car (car fs)))))
-                 (tot-c (if (null fs) bcnt1 (fx+ bcnt1 (cdr (car fs)))))
-                 (avg (if (fx= tot-c 0) (dbt/DbNull) (dbt/DbReal (f64/ tot-s (f64 tot-c))))))
-            (mavg-sliding pv col w (fx+ i 1) n bs1 bsum1 bcnt1 fs (cons (row-append r avg) acc)))
+          (let ((avg (if (fx= bcnt1 0) (dbt/DbNull) (dbt/DbReal (f64/ bsum1 (f64 bcnt1))))))
+            (mavg-sliding pv col w (fx+ i 1) n bs1 bsum1 bcnt1 nil (cons (row-append r avg) acc)))
           (let* ((flipped (null fs)) (fs1 (cdr (if flipped (mavg-flip bs1 0.0 0 nil) fs)))
                  (bs2 (if flipped nil bs1))
                  (bsum2 (if flipped 0.0 bsum1))

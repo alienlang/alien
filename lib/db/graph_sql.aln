@@ -9,43 +9,30 @@
   (import db.types :as dbt)
   (import db.sql_render :as sr)
 
-  ;; Render canonical PostgreSQL or SQLite DDL equivalent for AlienGraph objects and edges tables.
+  ;; Generate each dialect's DDL literal at expansion time.
+  (defmacro graph-ddl (dialect int-type)
+    (cat "-- AlienDB AlienGraph Entity-Link Schema (" dialect ")\n"
+         "CREATE TABLE graph_objects (\n"
+         "  id " int-type " PRIMARY KEY NOT NULL,\n"
+         "  otype TEXT NOT NULL,\n"
+         "  version " int-type " NOT NULL,\n"
+         "  data TEXT NOT NULL\n"
+         ");\n"
+         "CREATE TABLE graph_edges (\n"
+         "  id1 " int-type " NOT NULL,\n"
+         "  atype TEXT NOT NULL,\n"
+         "  id2 " int-type " NOT NULL,\n"
+         "  time " int-type " NOT NULL,\n"
+         "  data TEXT NOT NULL,\n"
+         "  PRIMARY KEY (id1, atype, id2)\n"
+         ");\n"
+         "CREATE INDEX idx_graph_range ON graph_edges (id1, atype, time DESC, id2 DESC);"))
+
+  ;; Render canonical PostgreSQL or SQLite DDL for the objects and edges tables.
   (def graph-render-ddl ((d sr/SqlDialect)) -> str
     (match d
-      (sr/DialectPostgres
-       (cat "-- AlienDB AlienGraph Entity-Link Schema (PostgreSQL)\n"
-            "CREATE TABLE graph_objects (\n"
-            "  id BIGINT PRIMARY KEY NOT NULL,\n"
-            "  otype TEXT NOT NULL,\n"
-            "  version BIGINT NOT NULL,\n"
-            "  data TEXT NOT NULL\n"
-            ");\n"
-            "CREATE TABLE graph_edges (\n"
-            "  id1 BIGINT NOT NULL,\n"
-            "  atype TEXT NOT NULL,\n"
-            "  id2 BIGINT NOT NULL,\n"
-            "  time BIGINT NOT NULL,\n"
-            "  data TEXT NOT NULL,\n"
-            "  PRIMARY KEY (id1, atype, id2)\n"
-            ");\n"
-            "CREATE INDEX idx_graph_range ON graph_edges (id1, atype, time DESC, id2 DESC);"))
-      (sr/DialectSqlite
-       (cat "-- AlienDB AlienGraph Entity-Link Schema (SQLite)\n"
-            "CREATE TABLE graph_objects (\n"
-            "  id INTEGER PRIMARY KEY NOT NULL,\n"
-            "  otype TEXT NOT NULL,\n"
-            "  version INTEGER NOT NULL,\n"
-            "  data TEXT NOT NULL\n"
-            ");\n"
-            "CREATE TABLE graph_edges (\n"
-            "  id1 INTEGER NOT NULL,\n"
-            "  atype TEXT NOT NULL,\n"
-            "  id2 INTEGER NOT NULL,\n"
-            "  time INTEGER NOT NULL,\n"
-            "  data TEXT NOT NULL,\n"
-            "  PRIMARY KEY (id1, atype, id2)\n"
-            ");\n"
-            "CREATE INDEX idx_graph_range ON graph_edges (id1, atype, time DESC, id2 DESC);"))))
+      (sr/DialectPostgres (graph-ddl "PostgreSQL" "BIGINT"))
+      (sr/DialectSqlite (graph-ddl "SQLite" "INTEGER"))))
 
   ;; Render a parameterized SQL equivalent of graph-edge-range(id1, atype, pos, limit), clamping negative pos/limit to 0.
   (def graph-render-edge-range-sql ((d sr/SqlDialect) (id1 i64) (atype sym) (pos i64) (limit i64))
