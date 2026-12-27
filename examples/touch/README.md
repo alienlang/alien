@@ -58,8 +58,8 @@ On each reload the host sends a fresh 16-byte challenge, then reads the 60-byte 
   - **Output under `--out`:** `android-arm64.o`, Android API 29 aarch64 ELF PIC AOT module
   - **Prerequisites:** Clang
 - **`android-apk`:**
-  - **Output under `--out`:** `app.apk`, signed arm64-v8a APK using the SDK activity
-  - **Prerequisites:** JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK
+  - **Output under `--out`:** `app.apk`, signed arm64-v8a APK using the SDK activity; a release build also writes `libalien_touch_jni.so.unstripped` beside it
+  - **Prerequisites:** JDK 17, SDK platform 35, build-tools 35.0.0, Linux x86-64 NDK (a release build also needs `llvm-strip` beside the NDK clang)
 
 For **Direct Native ARM64 AOT** (emitting freestanding iOS Mach-O arm64 or Android ELF64 aarch64 `.o` modules directly from Alien with zero C compiler or Clang), use [`examples/touch/emit_arm64.aln`](emit_arm64.aln) (and [`bench/touch/bench_aot_arm64.aln`](../../bench/touch/bench_aot_arm64.aln)):
 
@@ -73,6 +73,8 @@ build/alien-run --lib-dir lib examples/touch/emit_arm64.aln \
 The object targets do not link, sign, or install a platform application. `--release` compiles native output with `ALIEN_TOUCH_RELEASE` and fails if the symbol audit cannot run or finds a reload symbol. For Mach-O, use `llvm-nm` on `PATH` or set `TOUCH_LLVM_NM` to its absolute path. The CLI also looks for `llvm-nm` in the configured NDK. AMBC carries no native reload symbols and is unchanged by `--release`.
 
 For an APK, set `JAVA_HOME`, `ANDROID_HOME`, and `ANDROID_NDK_HOME`. Dev APKs reuse `--out`'s `.touch-debug.p12` so they can update in place. Set `TOUCH_DEBUG_KEYSTORE` to a shared debug keystore path to use the same signing identity across output directories. The generated debug keystore is for local development only. Release APKs embed the AOT module, omit JNI reload, and require `TOUCH_KEYSTORE` (path), `TOUCH_KEY_ALIAS`, `TOUCH_STORE_PASS`, and optionally `TOUCH_KEY_PASS`. Passwords are read from the environment, not passed on the command line. The CLI verifies the APK signature and alignment before publishing; it does not certify a device launch.
+
+Nothing else strips this APK, because the CLI assembles it without Gradle. A release build therefore strips the library that ships and publishes `libalien_touch_jni.so.unstripped` next to `app.apk`, and the ELF inside the APK carries the same build id as that file, so keep it with the release it came from if you want Play crashes to symbolicate. The pair is staged and checked before either destination changes, and the previous symbols are kept aside until both renames are done, so a failure leaves the previous pair where it was. If putting them back fails too, the CLI says so and names the staging file that still holds them. Only the JNI names export from the library, along with `am_jni_register_aot_vtable`, which stays because another native library may reasonably register an AOT module through it.
 
 `test --quick` runs the host smoke and differential parity replay; `test` runs the consolidated gate below. Both accept `--out SCRATCH_DIR` to retain artifacts, otherwise a private temporary directory is used.
 

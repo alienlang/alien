@@ -1,7 +1,8 @@
 ;;; tests/media/fake_sdk_tool.aln -- Stand-in for the NDK compiler, the Xcode tools, gcc and ar in sdk_build_test.aln.
 ;;;
 ;;; sdk_build_test.aln compiles this program and installs copies under the names of the real tools. A copy:
-;;; - fails if an object or archive named on its command line does not exist;
+;;; - fails if an object, archive or version script named on its command line does not exist;
+;;; - appends its command line to FAKE_LOG one argument per line, so a test can check the flags a packager passed;
 ;;; - checks any C sources with the host compiler, using only their include, define, language and warning flags;
 ;;; - creates an empty file for the output named after -o, -output or the ar mode `rcs`.
 ;;; It never links or emits code, so it cannot show that a real toolchain accepts the result.
@@ -24,6 +25,8 @@
     (let ((a (car args)) (more (cdr args)) (out (Job-out j)) (fs (Job-flags j)) (cs (Job-sources j)) (os (Job-inputs j)))
       (cond ((and (or (equal a "-o") (equal a "-output") (equal a "rcs")) (pairp more)) (parse (cdr more) (make-Job (car more) fs cs os)))
             ((check-flag-p a) (parse more (make-Job out (cons a fs) cs os)))
+            ((s/starts-with a "-Wl,--version-script=")
+             (parse more (make-Job out fs cs (cons (sub a 21 (len a)) os))))
             ((s/ends-with a ".c") (parse more (make-Job out fs (cons a cs) os)))
             ((or (s/ends-with a ".o") (s/ends-with a ".a")) (parse more (make-Job out fs cs (cons a os))))
             (t (parse more j))))))
@@ -46,7 +49,17 @@
           ((equal (Job-out j) "") 0)
           (t (progn (write-file (Job-out j) "") 0)))))
 
+;; Appends this invocation to FAKE_LOG, one argument per line behind a marker, when the test asked for a log.
+;; A packager that drops a linker flag or names the wrong version script is only visible here, because
+;; nothing really links, and whole arguments are what separate --gc-sections from a typo that contains it.
+(def- record ((argv (list str))) -> i64 (!fs !fs-ro !exec)
+  (let ((log (sh/getenv "FAKE_LOG")))
+    (if (or (null log) (equal log "")) 0
+      (progn (write-file log (cat (if (sh/file-p log) (read-file log) "") "==CALL==\n"
+                                  (string-join argv "\n") "\n")) 0))))
+
 ;; Entry point. `xcrun --show-sdk-path` prints a directory that exists.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let ((args (cdr (sys-argv))))
+  (let ((argv (sys-argv)) (args (cdr (sys-argv))))
+    (record argv)
     (if (member "--show-sdk-path" args) (progn (print "/") 0) (run (parse args (make-Job "" nil nil nil))))))

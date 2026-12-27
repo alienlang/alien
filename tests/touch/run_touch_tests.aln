@@ -1568,7 +1568,7 @@
          (f8c (run "Android SDK Typed Alien-S leaf 4-target/ABI/sanitizer/JVM suite"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
          (f8d (run "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_leaf_s.aln")))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling" "tests/touch/leaf_s/test_android_leaf_s.aln")))
          (f23 (wave3-suite (cat root "/wave3") assets))
          (f37 (studio-bridge-suite studio))
          (f42 (desktop-suite (cat root "/desktop") assets)))

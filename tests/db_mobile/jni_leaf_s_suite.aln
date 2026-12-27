@@ -9,6 +9,7 @@
 ;;; each ask for one --shard k/8 instead, which lets the directory runner put the shards beside each
 ;;; other and keeps every process, deadline and exit status under the runner that already handles them.
 
+(import linker_args :as la)
 (import sh :as sh)
 (import str :as s)
 (import jni_leaf_s_fixtures :as jf)
@@ -178,7 +179,7 @@
            (tgt (at sp 0)) (extra (at sp 1)) (mach (at sp 2))
            (obj (sh/path-join wd (cat stem "_" tgt ".o")))
            (hargs (if emit-h (list "--emit-header" hdr) nil))
-           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+           (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir")
                         (append extra (append hargs (list "--file" src "--out-obj" obj)))))
            (rc (sh/exec-cmd cmd ""))
            (vr (if (fx= (at rc 0) 0) (verify-elf-obj obj mach nm) -1)))
@@ -318,20 +319,28 @@
       (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
       (run-jvm-classes wd java jdir (list dbdir creq) (list "JniLeafSmoke" "JniHandleChurn")))))
 
-;; Capture the version script build_android_so.aln generates, using a stand-in NDK clang that copies it and stubs
-;; every -o output. API 99 matches no real NDK, so the stand-in is always the compiler found. Returns nil on failure.
+;; Capture what build_android_so.aln really does, using a stand-in NDK clang that records every command line,
+;; copies the version script and each object it's handed, and stubs every -o output. The Alien objects are
+;; real, because build/alien compiled them before the stand-in saw them, so a test can look at their sections
+;; one by one rather than trusting a flag to appear somewhere in the script. API 99 matches no real NDK, so
+;; the stand-in is always the compiler found. Returns nil on failure.
 (def- capture-version-script ((root str) (wd str)) -> (? str) (!io !fs !fs-ro !exec)
   (let* ((ndk (sh/path-join wd "stub-ndk"))
          (bin (sh/path-join ndk "toolchains/llvm/prebuilt/host/bin"))
          (cc (sh/path-join bin "aarch64-linux-android99-clang"))
          (map-p (sh/path-join wd "captured_adm_jni.map"))
+         (log-p (sh/path-join wd "captured_tools.log"))
+         (objs (sh/path-join wd "captured_objs"))
          (_ (sh/mkdir-p bin))
-         (_ (write-file cc (cat "#!/bin/sh\nprev=\nfor a in \"$@\"; do\n"
+         (_ (sh/mkdir-p objs))
+         (_ (write-file cc (cat "#!/bin/sh\n{ echo ==CALL==; echo \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$ADM_LOG_CAPTURE\"\nprev=\nfor a in \"$@\"; do\n"
                                 "  case $a in -Wl,--version-script=*) "
-                                "cp \"${a#*=}\" \"$ADM_MAP_CAPTURE\" || exit 1 ;; esac\n"
+                                "cp \"${a#*=}\" \"$ADM_MAP_CAPTURE\" || exit 1 ;; "
+                                "*.o) [ -f \"$a\" ] && [ -s \"$a\" ] && cp \"$a\" \"$ADM_OBJ_CAPTURE/\" ;; esac\n"
                                 "  if [ \"$prev\" = -o ]; then : > \"$a\" || exit 1; fi\n  prev=$a\ndone\n")))
          (cm (sh/exec-cmd (list "chmod" "+x" cc) ""))
-         (r (sh/exec-env (list (cons "ANDROID_NDK_HOME" ndk) (cons "ADM_MAP_CAPTURE" map-p))
+         (r (sh/exec-env (list (cons "ANDROID_NDK_HOME" ndk) (cons "ADM_MAP_CAPTURE" map-p)
+                               (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs))
                          (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                (sh/path-join root "ext/db_mobile/android/build_android_so.aln")
                                "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) "")))
@@ -350,6 +359,33 @@
           (count-exports (cdr lines) (fx+ jni 1) other)
           (count-exports (cdr lines) jni (fx+ other 1)))
         (count-exports (cdr lines) jni other)))))
+
+;; Check the captured production build object by object. Removing --function-sections from the engine alone
+;; grows the core library by about 68 KB while the flag still appears beside the host codec, so each Alien
+;; object has to name .text.<fn> sections itself. The recorded calls hold one argument per line and
+;; linker_args expands -Wl lists and -Xlinker pairs, so --gc-sections-typo, a later cancellation hiding in
+;; -Wl,-O1,--no-gc-sections, or a second version script all fail here. The C compiles in its own calls, so
+;; the core call carries the section flags and the link call carries collection and the script.
+(def- check-captured-build ((wd str)) -> bool !fs-ro
+  (let* ((objs (sh/path-join wd "captured_objs"))
+         (log-p (sh/path-join wd "captured_tools.log"))
+         (calls (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil))
+         (eng (sh/path-join objs "adm_engine.o")) (hc (sh/path-join objs "adm_host_codec.o"))
+         (link (la/call-with calls "-shared"))
+         (core-c (la/call-with-suffix calls "/adm_core.c")))
+    (and (s/contains (if (sh/file-p eng) (read-file eng) "") ".text.")
+         (s/contains (if (sh/file-p hc) (read-file hc) "") ".text.")
+         (la/selfcheck)
+         (not (null core-c)) (la/sections-ok core-c) (la/arg-in "-mno-outline-atomics" core-c)
+         (not (null link))
+         ;; The packager writes the script beside its objects, so the engine object names the folder and
+         ;; the expected path doesn't come from the recorded flag.
+         (let ((eng-o (la/arg-ending link "/adm_engine.o")))
+           (and (not (equal eng-o ""))
+                (la/link-ok link (cat (sh/dirname eng-o) "/adm_jni.map")
+                            (list "-shared" "L:--as-needed" "L:--build-id=sha1"
+                                  "L:--soname" "L:libaliendb_mobile.so")
+                            (list "max-page-size=16384" "noexecstack" "relro" "now")))))))
 
 ;; Link the real objects with the generated version script under ld.lld --no-undefined-version (the NDK r27c
 ;; default): only the 34 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
@@ -372,6 +408,8 @@
             (cond
               ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
                (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
+              ((not (check-captured-build wd))
+               (progn (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1))
               ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
                (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
               ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
@@ -400,13 +438,17 @@
          (co-o (sh/path-join wd "core.o"))
          (jn-o (sh/path-join wd "jni.o"))
          (so (sh/path-join wd "libaliendb_mobile.so"))
+         ;; Mirror build_android_so.aln: per-function sections everywhere and --gc-sections at the link, so the
+         ;; live JVM run below proves the linker did not drop anything the JNI surface reaches.
          (cf (append (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                           "-fvisibility=hidden" (cat "-I" core-dir)) jni-inc))
+                           "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections" (cat "-I" core-dir)) jni-inc))
          (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
+                                "--function-sections" "--hidden"
                                 "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
                                 "--out-obj" eng-o) ""))
          (r2 (if (fx= (at r1 0) 0)
                (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-Os" "--lib"
+                                  "--function-sections" "--hidden"
                                   "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
                                   "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
                                   "--out-obj" hc-o) "") r1))
@@ -435,7 +477,7 @@
          ;; Link WITHOUT --version-script to prove header visibility("hidden") + --hidden objects hide all adm_jni_s_*!
          ;; -z defs refuses any C core symbol that adm_jni.c calls but adm_core.c does not define.
          (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o
+               (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o
                                   shleaf-o sp-o co-o jn-o "-lm" "-pthread") "")
                r7)))
     (if (not (fx= (at r8 0) 0))
@@ -443,9 +485,18 @@
       (let ((re (find-tool "readelf")))
         (if (null re)
           (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
-          (let ((vr (verify-so-visibility re so "libaliendb_mobile.so")))
-            (if (fx= vr 0) (print "[OK] jni_leaf_s_test (real -shared -fPIC .so: 0 JUMP_SLOT & 0 exported adm_jni_s_*)") 0)
-            vr))))))
+          (let* ((vr (verify-so-visibility re so "libaliendb_mobile.so"))
+                 (co (sh/exec-cmd (list re "-sW" co-o) ""))
+                 (so-s (sh/exec-cmd (list re "-sW" so) ""))
+                 (dropped (and (s/contains (at co 1) "adm_db_vec_reopen_file")
+                               (not (s/contains (at so-s 1) "adm_db_vec_reopen_file")))))
+            ;; adm_db_vec_reopen_file is a C API the JNI surface never calls. It has to be in the core
+            ;; object and gone from the library, which only happens when the C gets per-function
+            ;; sections, stays hidden and the linker collects sections.
+            (cond ((fx< vr 0) vr)
+                  ((not dropped)
+                   (progn (print-err "[FAIL] section collection kept adm_db_vec_reopen_file, or the core object lost it") -1))
+                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected)") 0)))))))))
 
 ;; The objects build-real-so left in the work directory, in link order.
 (def- so-objects ((wd str) (jleaf-o str) (shleaf-o str)) -> (list str)

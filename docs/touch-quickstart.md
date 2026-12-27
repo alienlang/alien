@@ -139,8 +139,8 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
 
 - **Android (Views & Jetpack Compose via Gradle/AAR `android/`):**
   - Include the generated `android/` module in `settings.gradle`; `build.gradle` enables `com.android.library`, `org.jetbrains.kotlin.android`, Jetpack Compose, `minSdk 29`, `compileSdk 35`, and `arm64-v8a` with 16 KB ELF page-size alignment (`-Wl,-z,max-page-size=16384`).
-  - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) against `Artifacts/<slug>_android_arm64.o`.
-  - Mount `AlienTouchHost` and register optional native Composable views via `AlienComposeBridge.register(...)`.
+  - `src/main/cpp/CMakeLists.txt` compiles the freestanding C11 core and [`am_jni_bridge.c`](../ext/touch/android/am_jni_bridge.c) against `Artifacts/<slug>_android_arm64.o`, with `ALIEN_TOUCH_ANDROID_EMBED_AOT` defined so the bridge actually references the packed app. A version script beside it exports only the JNI names, which is what lets section garbage collection drop the core code those names never reach.
+  - Mount `AlienTouchHost`, call `bindEmbeddedAot()` to attach the app the module was packed from, and register optional native Composable views via `AlienComposeBridge.register(...)`. The AOT-only library has no bytecode loader and no `am_jni_register_aot_vtable`, so `bindEmbeddedAot()` is the way in; the APK the CLI builds itself keeps that registry entry point exported.
 - **Web / PWA (`web/`):**
   - Deploy `web/` directly to any static HTTPS host (`index.html`, `boot.mjs`, `alien_touch_web.mjs`, `alien_touch_core.wasm`, `app.aot.wasm`, `manifest.webmanifest`, `sw.js`, `sri-manifest.json`).
   - `index.html` pins `alien_touch_web.mjs` and `boot.mjs` with `integrity="sha256-..." crossorigin="anonymous"`, `boot.mjs` verifies both Wasm fetches via Subresource Integrity, and `sw.js` precaches the exact versioned asset set.
@@ -156,7 +156,7 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
 
 ## 4. Crash Symbolication & Debugging
 
-Every `touch_cli.aln build` and `touch_cli.aln pack` emits a compact `app.linemap.tsv` source table (compiled into `16 B` binary `AotLineEntry` records in memory) alongside the compiled AOT artifact.
+Every `touch_cli.aln build` and `touch_cli.aln pack` emits a compact `app.linemap.tsv` source table (compiled into `16 B` binary `AotLineEntry` records in memory) alongside the compiled AOT artifact. A release `android-apk` build also strips the library it ships and writes `libalien_touch_jni.so.unstripped` beside `app.apk`, since no Gradle step does that job here. The ELF inside the APK carries the same build id as the unstripped file, so archive that file with the release.
 
 - **Resolve a production AOT trap `(fn_id, pc_offset)` back to source `file:line`:**
   ```sh

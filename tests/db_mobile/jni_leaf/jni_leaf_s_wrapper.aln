@@ -27,6 +27,7 @@
          (let* ((root (sh/dirname (sh/dirname (sh/dirname (sh/dirname script)))))
                 (r (sh/exec-cmd (list (sh/path-join root "build/alien-run")
                                       "--lib-dir" (sh/path-join root "lib")
+                                      "--lib-dir" (sh/path-join root "tests/tooling")
                                       (sh/path-join root "tests/db_mobile/jni_leaf_s_suite.aln")
                                       "--shard" (cat (str k) "/8"))
                                 nil)))

@@ -191,6 +191,56 @@
        (progn (print path) 0))
       (t (progn (sys-unlink tmp) (fail (cat "cannot publish " path)))))))
 
+;; Stage a copy of src beside path and return the staging file, or nil when path is a directory or a link.
+;; Refusing those up front is what lets a pair fail before either destination changes.
+(def- stage-publish ((src str) (path str)) -> (? str) (!fs !fs-ro !exec)
+  (if (or (sh/dir-p path) (sh/symlink-p path))
+    nil
+    (let ((tmp (sh/mktemp-file (sh/dirname path) ".mobile")))
+      (if (and (not (null tmp)) (sh/cp-file src tmp))
+        tmp
+        (progn (if (null tmp) nil (sys-unlink tmp)) nil)))))
+
+;; Put the previous symbols back after a failed pair publish, or remove the new ones when there weren't any.
+;; The backup is a copy staged beside the destination, so restoring it is the same rename that just failed
+;; for the APK; if the filesystem is still refusing renames, the copy stays there under its staging name.
+(def- restore-syms ((syms str) (backup (? str))) -> bool !fs
+  (if (null backup)
+    (sys-unlink syms)
+    (sys-rename backup syms)))
+
+;; Publish an APK and the unstripped library that symbolicates it, or neither. Both files are staged beside
+;; their destinations and both destinations are checked before anything moves, and the previous symbols are
+;; kept aside until both renames are done. A failure at either rename therefore leaves the old pair in
+;; place, rather than a new APK nobody can symbolicate or new symbols describing an APK that isn't there.
+(def- publish-apk-pair ((dir str) (out str)) -> i64 (!fs !fs-ro !exec !io)
+  (let* ((apk (cat out "/app.apk"))
+         (syms (cat out "/libalien_touch_jni.so.unstripped"))
+         (apk-tmp (stage-publish (cat dir "/app.apk") apk))
+         (syms-tmp (if (null apk-tmp) nil
+                     (stage-publish (cat dir "/libalien_touch_jni.so.unstripped") syms)))
+         (backup (if (or (null syms-tmp) (not (sh/file-p syms))) nil (stage-publish syms syms))))
+    (cond
+      ((or (null apk-tmp) (null syms-tmp) (and (sh/file-p syms) (null backup)))
+       (if (null apk-tmp) nil (sys-unlink apk-tmp))
+       (if (null syms-tmp) nil (sys-unlink syms-tmp))
+       (if (null backup) nil (sys-unlink backup))
+       (fail (cat "cannot publish " apk " with its unstripped library")))
+      ((not (sys-rename syms-tmp syms))
+       (sys-unlink apk-tmp) (sys-unlink syms-tmp)
+       (if (null backup) nil (sys-unlink backup))
+       (fail (cat "cannot publish " syms)))
+      ((not (sys-rename apk-tmp apk))
+       (sys-unlink apk-tmp)
+       (if (restore-syms syms backup)
+         (fail (cat "cannot publish " apk))
+         (fail (if (null backup)
+                 (cat "cannot publish " apk "; the new symbols couldn't be removed either, so " syms
+                      " describes a build that isn't beside it")
+                 (cat "cannot publish " apk "; the previous symbols didn't go back either, and they're still at "
+                      backup " beside the old " apk)))))
+      (t (if (null backup) nil (sys-unlink backup)) (print syms) (print apk) 0))))
+
 ;; Compile through the checked frontend and print rich file:line:col caret diagnostics on error.
 (def- emit-bc-at ((path str) (source str)) -> (? str) !io
   (match (bc/bc-compile-src source)
@@ -300,6 +350,23 @@
                   "-O2" "--verify-ir" "--file" "ext/touch/android/am_android_leaf_s.aln" "--out-obj" obj))
        (run (list alien-run "--lib-dir" "lib" "ext/touch/android/gen_android_leaf_jni.aln" jni-c))))
 
+;; Version script that exports only the JNI names ART binds, plus the AOT registry entry point when the
+;; library carries it. Everything else stays local, which is what lets --gc-sections drop unreachable core
+;; code: an exported symbol is a linker root, so the 179 core symbols this used to export kept it all live.
+(def- android-jni-map ((register bool)) -> str
+  (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
+       (if register "    am_jni_register_aot_vtable;\n" "")
+       "  local:\n    *;\n};\n"))
+
+;; Keep the unstripped release library beside the APK, then strip the copy that ships. The build id is the
+;; same in both, so a Play crash still symbolicates against the unstripped file. Nothing else strips this
+;; APK, because the CLI assembles it without Gradle.
+(def- strip-release-lib ((cc str) (lib str) (dir str)) -> bool (!io !exec !fs !fs-ro)
+  (let ((strip (cat (sh/dirname cc) "/llvm-strip")))
+    (and (require-tool strip)
+         (sh/cp-file lib (cat dir "/libalien_touch_jni.so.unstripped"))
+         (run (list strip "--strip-unneeded" lib)))))
+
 ;; Build the Android JNI library from runtime sources; release embeds the checked AOT module.
 (def- apk-native ((cc str) (pack str) (dir str) (src str) (release bool)) -> bool (!io !exec !fs !fs-ro)
   (let* ((lib (cat pack "/lib/arm64-v8a/libalien_touch_jni.so"))
@@ -321,9 +388,11 @@
          (delta-o (cat dir "/am_reload_leaf_s.o"))
          (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (jni-map (cat dir "/alien_touch_jni.map"))
+         (_map (write-file jni-map (android-jni-map t)))
          (ok-leaf
            (and (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
-                           "--android-api" "29" "-O2" "--verify-ir"
+                           "--android-api" "29" "-Os" "--verify-ir"
                            "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o))
                 (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                            "--android-api" "29" "-O2" "--verify-ir" "--allow-fp-simd" "--emit-header" sdk-h
@@ -343,7 +412,10 @@
                                     "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))))))
          (args
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
-                         "-Wl,--no-undefined" (cat "-I" dir))
+                         "-Wl,--no-undefined" "-ffunction-sections" "-fdata-sections"
+                         "-fvisibility=hidden" "-fno-ident" "-Wl,--gc-sections" "-Wl,--as-needed"
+                         "-Wl,--build-id=sha1" "-Wl,-soname,libalien_touch_jni.so"
+                         (cat "-Wl,--version-script=" jni-map) (cat "-I" dir))
                    (cflags release) (pack-core-sources)
                    (list "ext/touch/android/am_jni_bridge.c" sdk-c host-c
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o vm-o "-o" lib))))
@@ -357,7 +429,8 @@
           (write-file c text)
           (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT"
                                        "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"pulse_feed\"" c)))
-               (audit lib nil))))))))
+               (audit lib nil)
+               (strip-release-lib cc lib dir))))))))
 
 ;; Install one debug signing identity per output directory, without clobbering a concurrent build.
 (def- create-debug-key ((keytool str) (ks str) (dir str)) -> bool (!io !exec !fs !fs-ro)
@@ -439,7 +512,7 @@
           ((not (sh/file-p platform)) (fail (cat "SDK platform not found: " platform)))
           ((not (tools-ready (append (list cc (cat tools "d8") (cat tools "aapt2") (cat tools "zipalign")
                                           (cat tools "apksigner") (cat jdk "javac") (cat jdk "jar"))
-                                     (if release nil (list (cat jdk "keytool")))))) 1)
+                                     (if release (list (cat ndk "llvm-strip")) (list (cat jdk "keytool")))))) 1)
           (t
            (let ((data (emit-bc src)))
              (if (or (null data) (not (sh/mkdir-p (cat pack "/assets")))
@@ -447,7 +520,10 @@
                (progn
                  (write-file (cat pack "/assets/pulse_feed.ambc") data)
                  (if (and (apk-native cc pack dir src release) (assemble-apk tools jdk platform dir pack out release))
-                   (publish (cat dir "/app.apk") (cat out "/app.apk")) 1))))))))))
+                   (if release
+                     (publish-apk-pair dir out)
+                     (publish (cat dir "/app.apk") (cat out "/app.apk")))
+                   1))))))))))
 
 ;; Emit a Direct Wasm32 AOT module (`app.aot.wasm`), verify Wasm v1 magic & zero VM/reload/tape symbols.
 (def- build-wasm ((source-path str) (src str) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1780,7 +1856,7 @@
                  (alien-run (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
                  (platform (list "--target" "aarch64-linux-android" "--android-api" "29"))
                  (ok-leaf (and (run (append (list alien "--alien-s" "--hidden") platform
-                                      (list "-O2" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
+                                      (list "-Os" "--verify-ir" "--file" "lib/touch/am_jni_leaf_s.aln" "--out-obj" leaf-o)))
                                (android-host-leaf alien alien-run host-o host-c)
                                (safe-copy-file host-c (cat cpp-dir "/am_android_leaf_jni.c"))
                                (pack-leaves alien rt-dir "_android_arm64.o" platform (pack-common-leaves))))
@@ -1792,10 +1868,15 @@
                           "  message(FATAL_ERROR \"alientouch requires arm64-v8a (its objects are arm64); got '${ALIENTOUCH_ABI}'\")\n"
                           "endif()\n"
                           "add_library(alientouch SHARED " c-srcs ")\n"
-                          "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY)\n"
+                          "target_compile_definitions(alientouch PRIVATE ALIEN_TOUCH_RELEASE ALIEN_TOUCH_AOT_ONLY "
+                          "ALIEN_TOUCH_ANDROID_EMBED_AOT)\n"
                           "target_compile_options(alientouch PRIVATE -Os -ffunction-sections -fdata-sections "
-                          "-mno-outline-atomics)\n"
-                          "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)\n"
+                          "-mno-outline-atomics -fvisibility=hidden -fno-ident)\n"
+                          "target_link_options(alientouch PRIVATE -Wl,--gc-sections -Wl,--as-needed "
+                          "-Wl,--build-id=sha1 -Wl,-z,max-page-size=16384 "
+                          "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
+                          "set_target_properties(alientouch PROPERTIES LINK_DEPENDS "
+                          "${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)\n"
                           "target_link_libraries(alientouch ${CMAKE_CURRENT_SOURCE_DIR}/../../../Artifacts/" slug "_android_arm64.o "
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_jni_leaf_s_android_arm64.o "
                           "${CMAKE_CURRENT_SOURCE_DIR}/../jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o "
@@ -1813,6 +1894,7 @@
                 (fail "pack android: failed to rename android-arm64.o artifact"))
                ((not (and (safe-write-file (cat and-dir "/build.gradle") gradle)
                           (safe-write-file (cat and-dir "/src/main/AndroidManifest.xml") mf)
+                          (safe-write-file (cat cpp-dir "/alientouch.map") (android-jni-map nil))
                           (safe-write-file (cat cpp-dir "/CMakeLists.txt") cm)))
                 (fail "pack android: failed to write Gradle/CMake files safely"))
                (t
