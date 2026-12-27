@@ -92,23 +92,21 @@
   (def- hex-nibble ((n i64)) -> i64
     (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
 
-  ;; Tail-recursively encode a binary byte string into lowercase hexadecimal.
-  (def- bytes-to-hex-loop ((raw str) (pos i64) (n i64) (acc (list str))) -> str
-    (if (fx>= pos n)
-      (bytes-concat (reverse acc))
-      (let* ((b (char-code-at raw pos))
-             (hi (bytes-byte (hex-nibble (fxshr b 4))))
-             (lo (bytes-byte (hex-nibble (fxand b 15)))))
-        (bytes-to-hex-loop raw (fx+ pos 1) n (cons lo (cons hi acc))))))
+  ;; Tail-recursively encode even-length digest raw[0..pos) as lowercase hex, 2 bytes -> 4 ASCII hex bytes per u32.
+  (def- bytes-to-hex-loop ((raw str) (pos i64) (acc (list str))) -> str
+    (if (fx<= pos 0)
+      (bytes-concat acc)
+      (let* ((p (fx- pos 2)) (b0 (byte raw p)) (b1 (byte raw (fx+ p 1)))
+             (w (fxor (hex-nibble (fxshr b0 4))
+                  (fxor (fxshl (hex-nibble (fxand b0 15)) 8)
+                    (fxor (fxshl (hex-nibble (fxshr b1 4)) 16)
+                          (fxshl (hex-nibble (fxand b1 15)) 24))))))
+        (bytes-to-hex-loop raw p (cons (bytes-u32 w) acc)))))
 
   ;; Compute the lowercase 64-character SHA-256 hex digest of an arbitrary byte string.
   (def reload-sha256-hex ((raw str)) -> str
     (let ((digest (sha256 raw)))
-      (bytes-to-hex-loop digest 0 (len digest) nil)))
-
-  ;; Return true when section length v is non-negative and within the 256 MiB XAO cap.
-  (def- xao-sec-len-ok ((v i64)) -> bool
-    (and (fx>= v 0) (fx<= v 268435456)))
+      (bytes-to-hex-loop digest (len digest) nil)))
 
   ;; Advance across one packed BTBL field in an XAO7 binary, returning -1 on bounds error.
   (def- xao-btbl-field-end ((bin str) (pos i64) (n i64) (clen i64) (need i64)) -> i64
@@ -168,15 +166,6 @@
                     (xao-cchk-mask-ok (bytes-u32-at bin vpos))
                     (xao-validate-cchk bin npos end)))))))))
 
-  ;; Sum the 20 XAO7 u32 section lengths at offsets [8..88), returning -1 if any exceeds cap.
-  (def- xao7-sum-sections ((raw str) (idx i64) (acc i64)) -> i64
-    (if (fx>= idx 20)
-      acc
-      (let ((v (bytes-u32-at raw (fx+ 8 (fx* idx 4)))))
-        (if (not (xao-sec-len-ok v))
-          -1
-          (xao7-sum-sections raw (fx+ idx 1) (fx+ acc v))))))
-
   ;; Walk packed [u32 off, u32 len, name] definitions exactly to end. Every offset must lie in
   ;; [0, sec-len] below the linker's 29-bit local-reloc limit, and a data section must be non-empty.
   (def- xao7-defs-ok ((bin str) (pos i64) (end i64) (sec-len i64) (data bool)) -> bool
@@ -202,18 +191,19 @@
            (xao7-syms-count bin (fx+ (fx+ pos 4) slen) end (fx+ n 1)))))))
 
   ;; A relocation target is a symbol-table index or a local code 0x80000000 | sec << 29 | off whose
-  ;; offset stays inside that section (lens holds the text, gdata, mdata and cdata lengths).
-  (def- xao7-target-ok ((target i64) (nsyms i64) (lens i64-vec)) -> bool
+  ;; offset stays inside that section (pos[2..6] bracket text, gdata, mdata, and cdata).
+  (def- xao7-target-ok ((target i64) (nsyms i64) (pos i64-vec)) -> bool
     (if (fx= (fxand target 2147483648) 0)
       (fx< target nsyms)
-      (fx<= (fxand target 536870911) (at lens (fxand (fxshr target 29) 3)))))
+      (let ((s (fx+ 2 (fxand (fxshr target 29) 3))))
+        (fx<= (fxand target 536870911) (fx- (i64-vec-ref pos (fx+ s 1)) (i64-vec-ref pos s))))))
 
   ;; Walk 8-byte [u32 site, u32 target] records. The patched field must fit its section: cdata (mode 0)
   ;; 8 bytes, x86-64 text (mode 1) 4, AArch64 text (mode 2) a word-aligned 4 except kind-3 ABS64 (8).
-  (def- xao7-rels-ok ((bin str) (pos i64) (end i64) (sec-len i64) (mode i64) (nsyms i64) (lens i64-vec)) -> bool
-    (if (fx>= pos end)
-      (fx= pos end)
-      (let* ((site (bytes-u32-at bin pos))
+  (def- xao7-rels-ok ((bin str) (p i64) (end i64) (sec-len i64) (mode i64) (nsyms i64) (pos i64-vec)) -> bool
+    (if (fx>= p end)
+      (fx= p end)
+      (let* ((site (bytes-u32-at bin p))
              (a64 (fx= mode 2))
              (kind (if a64 (fxshr site 29) 0))
              (off (if a64 (fxand site 536870911) site))
@@ -221,8 +211,8 @@
         (and (fx<= kind 3)
              (or (not a64) (fx= kind 3) (fx= (fxand off 3) 0))
              (fx<= (fx+ off need) sec-len)
-             (xao7-target-ok (bytes-u32-at bin (fx+ pos 4)) nsyms lens)
-             (xao7-rels-ok bin (fx+ pos 8) end sec-len mode nsyms lens)))))
+             (xao7-target-ok (bytes-u32-at bin (fx+ p 4)) nsyms pos)
+             (xao7-rels-ok bin (fx+ p 8) end sec-len mode nsyms pos)))))
 
   ;; Walk packed exports: a [u32 len, name] function, a 16-byte closure and an 8-byte cstring field
   ;; (local .cdata offset or external name, as in BTBL), then a u32 arity, exactly filling [pos, end).
@@ -251,28 +241,36 @@
 
   ;; Validate the internal framing the linker parses after decoding: definition tables, relocation
   ;; tables (sites and targets), relocation symbols, exports, and the uniqueness/capability tables.
-  (def- xao7-tables-ok ((raw str) (pos i64-vec) (lens i64-vec) (is-a64 bool)) -> bool
-    (let ((nsyms (xao7-syms-count raw (at pos 12) (at pos 13) 0)))
-      (and (xao7-defs-ok raw (at pos 6) (at pos 7) (at lens 0) nil)
-           (xao7-defs-ok raw (at pos 7) (at pos 8) (at lens 1) t)
-           (xao7-defs-ok raw (at pos 8) (at pos 9) (at lens 2) t)
-           (xao7-defs-ok raw (at pos 9) (at pos 10) (at lens 3) t)
-           (xao7-defs-ok raw (at pos 14) (at pos 15) (at lens 3) t)
+  (def- xao7-tables-ok ((raw str) (pos i64-vec) (is-a64 bool)) -> bool
+    (let* ((p2 (i64-vec-ref pos 2)) (p3 (i64-vec-ref pos 3)) (p4 (i64-vec-ref pos 4))
+           (p5 (i64-vec-ref pos 5)) (p6 (i64-vec-ref pos 6)) (p7 (i64-vec-ref pos 7))
+           (p8 (i64-vec-ref pos 8)) (p9 (i64-vec-ref pos 9)) (p10 (i64-vec-ref pos 10))
+           (p11 (i64-vec-ref pos 11)) (p12 (i64-vec-ref pos 12)) (p13 (i64-vec-ref pos 13))
+           (p14 (i64-vec-ref pos 14)) (p15 (i64-vec-ref pos 15)) (p16 (i64-vec-ref pos 16))
+           (p17 (i64-vec-ref pos 17)) (p18 (i64-vec-ref pos 18))
+           (nsyms (xao7-syms-count raw p12 p13 0))
+           (l0 (fx- p3 p2)) (l3 (fx- p6 p5)))
+      (and (xao7-defs-ok raw p6 p7 l0 nil)
+           (xao7-defs-ok raw p7 p8 (fx- p4 p3) t)
+           (xao7-defs-ok raw p8 p9 (fx- p5 p4) t)
+           (xao7-defs-ok raw p9 p10 l3 t)
+           (xao7-defs-ok raw p14 p15 l3 t)
            (fx>= nsyms 0)
-           (xao7-rels-ok raw (at pos 10) (at pos 11) (at lens 0) (if is-a64 2 1) nsyms lens)
-           (xao7-rels-ok raw (at pos 11) (at pos 12) (at lens 3) 0 nsyms lens)
-           (xao7-exports-ok raw (at pos 13) (at pos 14) (at lens 3))
-           (xao7-u64map-ok raw (at pos 15) (at pos 16))
-           (xao7-u64map-ok raw (at pos 16) (at pos 17))
-           (xao7-u64map-ok raw (at pos 17) (at pos 18)))))
+           (xao7-rels-ok raw p10 p11 l0 (if is-a64 2 1) nsyms pos)
+           (xao7-rels-ok raw p11 p12 l3 0 nsyms pos)
+           (xao7-exports-ok raw p13 p14 l3)
+           (xao7-u64map-ok raw p15 p16)
+           (xao7-u64map-ok raw p16 p17)
+           (xao7-u64map-ok raw p17 p18))))
 
-  ;; Start offsets of the 20 XAO7 sections (plus the payload end), accumulated from the header lengths.
-  (def- xao7-positions ((raw str) (idx i64) (p i64) (acc (list i64))) -> i64-vec
-    (if (fx> idx 20)
-      (i64-vec-from-list (reverse acc))
-      (xao7-positions raw (fx+ idx 1)
-                      (if (fx< idx 20) (fx+ p (bytes-u32-at raw (fx+ 8 (fx* idx 4)))) p)
-                      (cons p acc))))
+  ;; Start offsets of the 20 XAO7 sections (plus payload end at index 20), returning nil if any length > 256 MiB.
+  (def- xao7-positions ((raw str) (idx i64) (p i64) (acc (list i64))) -> (? i64-vec)
+    (if (fx>= idx 20)
+      (i64-vec-from-list (reverse (cons p acc)))
+      (let ((v (bytes-u32-at raw (fx+ 8 (fxshl idx 2)))))
+        (if (or (fx< v 0) (fx> v 268435456))
+          nil
+          (xao7-positions raw (fx+ idx 1) (fx+ p v) (cons p acc))))))
 
   ;; Validate a binary XAO7 (.xao2) payload against header, alignment, framing, and arch rules.
   (def- validate-xao7-bytes ((raw str) (actual-sha str) (expected-arch (? sym))) -> (res/Result XaoInfo str)
@@ -282,28 +280,26 @@
         (let* ((flags (bytes-u32-at raw 4))
                (is-a64 (not (fx= (fxand flags 16) 0)))
                (arch (if is-a64 'aarch64 'x86-64))
-               (sec-sum (xao7-sum-sections raw 0 0)))
+               (pos (if (fx= (fxand flags -32) 0) (xao7-positions raw 0 92 nil) nil)))
           (cond
             ((not (fx= (fxand flags -32) 0))
              (res/Err "xao7: reserved header flag bits set"))
-            ((fx< sec-sum 0)
+            ((null pos)
              (res/Err "xao7: section length exceeds 256 MiB cap"))
-            ((not (fx= (fx+ 92 sec-sum) n))
+            ((not (fx= (i64-vec-ref pos 20) n))
              (res/Err "xao7: payload length mismatch or truncated"))
             (t
              (let* ((l-id (bytes-u32-at raw 8))
                     (l-in (bytes-u32-at raw 12))
                     (l-tb (bytes-u32-at raw 16))
                     (l-gb (bytes-u32-at raw 20))
-                    (l-mb (bytes-u32-at raw 24))
                     (l-cb (bytes-u32-at raw 28))
                     (l-tr (bytes-u32-at raw 48))
                     (l-cr (bytes-u32-at raw 52))
                     (ute-raw (bytes-u32-at raw 88))
                     (has-ute (not (fx= ute-raw 4294967295)))
-                    (pos (xao7-positions raw 0 92 nil))
-                    (p-cc (at pos 18))
-                    (p-bt (at pos 19)))
+                    (p-cc (i64-vec-ref pos 18))
+                    (p-bt (i64-vec-ref pos 19)))
                (cond
                  ((fx= l-id 0)
                   (res/Err "xao7: empty obj_id"))
@@ -322,7 +318,7 @@
                   (res/Err "xao7: malformed cchk capability section"))
                  ((not (xao-validate-btbl raw p-bt n l-cb))
                   (res/Err "xao7: malformed btbl section"))
-                 ((not (xao7-tables-ok raw pos (i64-vec-from-list (list l-tb l-gb l-mb l-cb)) is-a64))
+                 ((not (xao7-tables-ok raw pos is-a64))
                   (res/Err "xao7: malformed definition, relocation, symbol, export or table section"))
                  ((and (not (null expected-arch)) (not (eq arch expected-arch)))
                   (res/Err (cat "xao7: arch mismatch (got " (str arch)
@@ -332,25 +328,41 @@
                     (make-XaoInfo 'xao7 (sub raw 92 (fx+ 92 l-id)) arch flags
                                   l-tb l-gb l-cb actual-sha n)))))))))))
 
-  ;; Return true when every character in s[pos..end) is an ASCII hexadecimal digit.
+  ;; Return true when every character in s[pos..end) is an ASCII hexadecimal digit (7-byte SWAR + scalar tail).
+  ;; With all high bits clear, none of the lane additions can carry across byte boundaries.
   (def- hex-chars-ok ((s str) (pos i64) (end i64)) -> bool
-    (if (fx>= pos end)
-      t
-      (let ((c (char-code-at s pos)))
-        (if (or (and (fx>= c 48) (fx<= c 57))
-                (and (fx>= c 97) (fx<= c 102))
-                (and (fx>= c 65) (fx<= c 70)))
-          (hex-chars-ok s (fx+ pos 1) end)
-          nil))))
+    (cond
+      ((fx>= pos end) t)
+      ((and (fx<= (fx+ pos 7) end)
+            (let* ((w (bytes-u56-at s pos)) (high 36170086419038336))
+              (and (fx= (fxand w high) 0)
+                   (let* ((dig (fxand (fx+ w 22606304011898960) (fxxor (fx+ w 19780516010411590) -1)))
+                          (u (fxor w 9042521604759584))
+                          (alp (fxand (fx+ u 8759942804610847) (fxxor (fx+ u 7064470003718425) -1))))
+                     (fx= (fxand (fxor dig alp) high) high)))))
+       (hex-chars-ok s (fx+ pos 7) end))
+      (t
+       (let ((c (byte s pos)))
+         (if (or (and (fx>= c 48) (fx<= c 57))
+                 (and (fx>= c 97) (fx<= c 102))
+                 (and (fx>= c 65) (fx<= c 70)))
+           (hex-chars-ok s (fx+ pos 1) end)
+           nil)))))
 
-  ;; Parse a decimal bounded by cap, checking each digit before multiplying.
-  (def- parse-nonneg-dec ((s str) (pos i64) (acc i64) (cap i64)) -> i64
-    (if (fx= pos (len s))
+  ;; Division-free inner loop parsing decimal digits s[pos..n) bounded by 10*q + r.
+  (def- parse-nonneg-dec-lp ((s str) (pos i64) (n i64) (acc i64) (q i64) (r i64)) -> i64
+    (if (fx>= pos n)
       acc
       (let ((d (fx- (byte s pos) 48)))
-        (if (or (fx< d 0) (fx> d 9) (fx> d cap) (fx> acc (/ (fx- cap d) 10)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc q) (and (fx= acc q) (fx> d r)))
           -1
-          (parse-nonneg-dec s (fx+ pos 1) (fx+ (fx* acc 10) d) cap)))))
+          (parse-nonneg-dec-lp s (fx+ pos 1) n (fx+ (fx* acc 10) d) q r)))))
+
+  ;; Parse a decimal bounded by cap, checking each digit before multiplying without per-digit division.
+  (def- parse-nonneg-dec ((s str) (pos i64) (acc i64) (cap i64)) -> i64
+    (let* ((q (fx/ cap 10))
+           (r (fx- cap (fx* q 10))))
+      (parse-nonneg-dec-lp s pos (len s) acc q r)))
 
   ;; Match the linker's horizontal whitespace when tokenizing directives.
   (def- xao-space ((c i64)) -> bool
@@ -422,11 +434,15 @@
               (and (fx>= v 0) (or (not (equal tag "CAP_CHECKED")) (xao-cchk-mask-ok v))))))
       (t nil)))
 
+  ;; Safe non-shadowable integer lookup in XAO1 sizes map with default d.
+  (def- sz-get ((sizes (map str i64)) (k str) (d i64)) -> i64
+    (if-some (v (map-get sizes k)) v d))
+
   ;; Resolve BTBL/EXPORT cdata fields, using -2 for symbols that will be linked externally.
   (def- xao1-ref-offset ((name str) (sizes (map str i64))) -> i64
     (if (string-eq-at name 0 "@cdata+")
       (if (fx= (len name) 7) -1 (parse-nonneg-dec name 7 0 268435456))
-      (get-or sizes (cat "CDATA_DEF:" name) -2)))
+      (sz-get sizes (cat "CDATA_DEF:" name) -2)))
 
   ;; Key of a directive or definition name that may appear only once, since the linker silently keeps
   ;; the last copy (INIT, flags, any *_DEF symbol, case-folded UNIQ/CAP names); nil when it may repeat.
@@ -441,7 +457,7 @@
 
   ;; Record a once-only key in the scan table.
   (def- xao1-mark ((sizes (map str i64)) (key (? str))) -> (map str i64)
-    (if (null key) sizes (put sizes key 1)))
+    (if (null key) sizes (map-put sizes key 1)))
 
   ;; Check deferred section offset bounds and relocation/architecture consistency.
   (def- xao1-bounds-ok ((bounds (list Xao1Bound)) (sizes (map str i64)) (arch sym)) -> bool
@@ -449,7 +465,7 @@
       t
       (let* ((b (car bounds))
              (sec (xao1bound-section b))
-             (size (get-or sizes sec 0))
+             (size (sz-get sizes sec 0))
              (ref (xao1bound-reference b))
              (off (if (null ref) (xao1bound-offset b) (xao1-ref-offset ref sizes)))
              (kind (xao1bound-arch b)))
@@ -461,7 +477,8 @@
 
   ;; Compare decoded byte counts to declarations, allowing omitted empty data sections.
   (def- xao1-section-ok ((sizes (map str i64)) (decl str) (hex str)) -> bool
-    (fx= (get-or sizes decl (get-or sizes hex 0)) (get-or sizes hex 0)))
+    (let ((h (sz-get sizes hex 0)))
+      (fx= (sz-get sizes decl h) h)))
 
   ;; Scan XAO1 directives through EOF, rejecting any non-whitespace after END.
   (def- scan-xao1-lines ((raw str) (pos i64) (id str) (arch (? sym)) (sizes (map str i64))
@@ -470,11 +487,11 @@
     (let ((n (len raw)))
       (if (fx>= pos n)
         (let* ((target (if (null arch) 'x86-64 arch))
-               (text (get-or sizes "TEXT_HEX" -1))
-               (ute (get-or sizes "USER_TEXT_END" 0)))
+               (text (sz-get sizes "TEXT_HEX" -1))
+               (ute (sz-get sizes "USER_TEXT_END" 0)))
           (cond
             ((not done) (res/Err "xao1: missing END terminator"))
-            ((or (fx< text 0) (not (has sizes "TEXT_LEN"))
+            ((or (fx< text 0) (not (map-has sizes "TEXT_LEN"))
                  (not (xao1-section-ok sizes "TEXT_LEN" "TEXT_HEX"))
                  (not (xao1-section-ok sizes "GDATA_LEN" "GDATA_HEX"))
                  (not (xao1-section-ok sizes "MDATA_LEN" "MDATA_HEX"))
@@ -484,61 +501,71 @@
              (res/Err "xao1: invalid text alignment or USER_TEXT_END"))
             ((not (xao1-bounds-ok bounds sizes target)) (res/Err "xao1: invalid section offset"))
             ((and (not (null expected)) (not (eq target expected))) (res/Err "xao1: arch mismatch"))
-            (t (res/Ok (make-XaoInfo 'xao1 id target 0 text (get-or sizes "GDATA_HEX" 0)
-                                     (get-or sizes "CDATA_HEX" 0) sha n)))))
-        (let* ((nl (string-find raw "\n" pos))
+            (t (res/Ok (make-XaoInfo 'xao1 id target 0 text (sz-get sizes "GDATA_HEX" 0)
+                                     (sz-get sizes "CDATA_HEX" 0) sha n)))))
+        (let* ((nl (bytes-find-byte raw pos 10))
                (end (if (fx< nl 0) n nl))
                (next (if (fx< nl 0) n (fx+ nl 1)))
-               (tokens (xao-tokens raw pos end 6 nil)))
-          (if (null tokens)
+               (t0 (xao-token-end raw pos end t)))
+          (if (fx= t0 end)
             (scan-xao1-lines raw next id arch sizes bounds done sha expected)
-            (let* ((tag (car tokens)) (args (cdr tokens)) (argc (len args))
-                   (a (if (null args) "" (car args)))
-                   (b (if (fx< argc 2) "" (nth 1 args))))
-              (cond
-                (done (res/Err "xao1: trailing tokens after END"))
-                ((and (equal tag "END") (fx= argc 0))
-                 (scan-xao1-lines raw next id arch sizes bounds t sha expected))
-                ((equal tag "ARCH")
-                 (cond
-                   ((or arch (not (fx= argc 1))) (res/Err "xao1: duplicate or malformed ARCH"))
-                   ((equal a "aarch64") (scan-xao1-lines raw next id 'aarch64 sizes bounds nil sha expected))
-                   ((equal a "x86_64") (scan-xao1-lines raw next id 'x86-64 sizes bounds nil sha expected))
-                   (t (res/Err "xao1: unknown ARCH (the linker accepts aarch64 or x86_64)"))))
-                ((or (equal tag "TEXT_LEN") (equal tag "GDATA_LEN") (equal tag "CDATA_LEN")
-                     (equal tag "MDATA_LEN") (equal tag "USER_TEXT_END"))
-                 (let ((v (parse-nonneg-dec a 0 0 268435456)))
-                   (if (or (has sizes tag) (not (fx= argc 1)) (fx< v 0))
-                     (res/Err (cat "xao1: duplicate or invalid " tag))
-                     (scan-xao1-lines raw next id arch (put sizes tag v) bounds nil sha expected))))
-                ((or (equal tag "TEXT_HEX") (equal tag "GDATA_HEX")
-                     (equal tag "CDATA_HEX") (equal tag "MDATA_HEX"))
-                 (let ((h (len a)))
-                   (if (or (has sizes tag) (fx> argc 1) (fx> h 536870912)
-                           (not (fx= (fxand h 1) 0)) (not (hex-chars-ok a 0 h)))
-                     (res/Err (cat "xao1: duplicate or invalid " tag))
-                     (scan-xao1-lines raw next id arch (put sizes tag (fxshr h 1)) bounds nil sha expected))))
-                (t
-                 (let ((bound (if (fx= argc 2) (xao1-bound tag a b) nil))
-                       (once (xao1-once-key tag a)))
-                   (cond
-                     ((and (not (null once)) (has sizes once))
-                      (res/Err (cat "xao1: duplicate " tag " " a)))
-                     (bound
-                      (let ((table (if (equal tag "CDATA_DEF") (put sizes (cat "CDATA_DEF:" a) (xao1bound-offset bound)) sizes)))
-                        (scan-xao1-lines raw next id arch (xao1-mark table once) (cons bound bounds) nil sha expected)))
-                     ((xao1-metadata-ok tag argc a b args)
-                      (let* ((export (equal tag "EXPORT"))
-                             (checked (if (or export (equal tag "BTBL"))
-                                        (cons (make-Xao1Bound "CDATA_HEX" 0 16 nil (if export b a))
-                                              (cons (make-Xao1Bound "CDATA_HEX" 0 (if export 8 1) nil (if export (nth 2 args) b)) bounds))
-                                        bounds)))
-                        (scan-xao1-lines raw next id arch (xao1-mark sizes once) checked nil sha expected)))
-                     (t (res/Err (cat "xao1: unknown or malformed directive " tag)))))))))))))
+            (let* ((t1 (xao-token-end raw t0 end nil))
+                   (k (fx- t1 t0))
+                   (htag (if (and (not done) (fx>= k 8) (fx<= k 9) (fx= (bytes-u32-at raw (fx- t1 4)) 1480935519))
+                           (let ((s (sub raw t0 t1)))
+                             (if (or (equal s "TEXT_HEX") (equal s "GDATA_HEX")
+                                     (equal s "CDATA_HEX") (equal s "MDATA_HEX")) s nil))
+                           nil)))
+              (if (not (null htag))
+                (let* ((a0 (xao-token-end raw t1 end t))
+                       (a1 (xao-token-end raw a0 end nil))
+                       (more (xao-token-end raw a1 end t))
+                       (h (fx- a1 a0)))
+                  (if (or (map-has sizes htag) (fx< more end) (fx> h 536870912)
+                          (not (fx= (fxand h 1) 0)) (not (hex-chars-ok raw a0 a1)))
+                    (res/Err (cat "xao1: duplicate or invalid " htag))
+                    (scan-xao1-lines raw next id arch (map-put sizes htag (fxshr h 1)) bounds nil sha expected)))
+                (let* ((tokens (xao-tokens raw t0 end 6 nil))
+                       (tag (car tokens)) (args (cdr tokens)) (argc (len args))
+                       (a (if (null args) "" (car args)))
+                       (b (if (fx< argc 2) "" (nth 1 args))))
+                  (cond
+                    (done (res/Err "xao1: trailing tokens after END"))
+                    ((and (equal tag "END") (fx= argc 0))
+                     (scan-xao1-lines raw next id arch sizes bounds t sha expected))
+                    ((equal tag "ARCH")
+                     (cond
+                       ((or arch (not (fx= argc 1))) (res/Err "xao1: duplicate or malformed ARCH"))
+                       ((equal a "aarch64") (scan-xao1-lines raw next id 'aarch64 sizes bounds nil sha expected))
+                       ((equal a "x86_64") (scan-xao1-lines raw next id 'x86-64 sizes bounds nil sha expected))
+                       (t (res/Err "xao1: unknown ARCH (the linker accepts aarch64 or x86_64)"))))
+                    ((or (equal tag "TEXT_LEN") (equal tag "GDATA_LEN") (equal tag "CDATA_LEN")
+                         (equal tag "MDATA_LEN") (equal tag "USER_TEXT_END"))
+                     (let ((v (parse-nonneg-dec a 0 0 268435456)))
+                       (if (or (map-has sizes tag) (not (fx= argc 1)) (fx< v 0))
+                         (res/Err (cat "xao1: duplicate or invalid " tag))
+                         (scan-xao1-lines raw next id arch (map-put sizes tag v) bounds nil sha expected))))
+                    (t
+                     (let ((bound (if (fx= argc 2) (xao1-bound tag a b) nil))
+                           (once (xao1-once-key tag a)))
+                       (cond
+                         ((and (not (null once)) (map-has sizes once))
+                          (res/Err (cat "xao1: duplicate " tag " " a)))
+                         (bound
+                          (let ((table (if (equal tag "CDATA_DEF") (map-put sizes (cat "CDATA_DEF:" a) (xao1bound-offset bound)) sizes)))
+                            (scan-xao1-lines raw next id arch (xao1-mark table once) (cons bound bounds) nil sha expected)))
+                         ((xao1-metadata-ok tag argc a b args)
+                          (let* ((export (equal tag "EXPORT"))
+                                 (checked (if (or export (equal tag "BTBL"))
+                                            (cons (make-Xao1Bound "CDATA_HEX" 0 16 nil (if export b a))
+                                                  (cons (make-Xao1Bound "CDATA_HEX" 0 (if export 8 1) nil (if export (nth 2 args) b)) bounds))
+                                            bounds)))
+                            (scan-xao1-lines raw next id arch (xao1-mark sizes once) checked nil sha expected)))
+                         (t (res/Err (cat "xao1: unknown or malformed directive " tag)))))))))))))))
 
   ;; Validate an XAO1 manifest without decoding or loading executable sections.
   (def- validate-xao1-bytes ((raw str) (sha str) (expected-arch (? sym))) -> (res/Result XaoInfo str)
-    (let* ((nl (string-find raw "\n" 0))
+    (let* ((nl (bytes-find-byte raw 0 10))
            (header (if (fx< nl 0) nil (xao-tokens raw 0 nl 3 nil)))
            ((sizes (map str i64)) (map)))
       (if (and (fx= (len header) 2) (equal (car header) "XAO1"))
@@ -921,10 +948,9 @@
 
   ;; Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
   (defmacro reg-rpc (reg msg-form timeout-expr default pat expr)
-    (list 'let (list (list '__resp (list 'otp/gen-call reg msg-form timeout-expr)))
-      (list 'if '(null __resp)
-        default
-        (list 'match '__resp (list pat expr) (list '_ default)))))
+    (list 'match (list 'otp/gen-call reg msg-form timeout-expr)
+      (list pat expr)
+      (list '_ default)))
 
   ;; Append a timestamped audit entry to the registry state.
   (def- (reg-append-audit s q r k x)
@@ -937,12 +963,13 @@
                      (cons entry (regstate-history-rev st)) (fx+ seq 1) (regstate-committed st))))
 
   ;; Stop all behavior module actors registered in entries.
-  (def- (reg-stop-mods-loop s q r k x)
-        ((ks (list sym)) (entries (map sym (RegModEntry s q r k x)))) -> bool !actors
+  (def- (reg-stop-mods-loop s q r k x) ((ks (list sym)) (entries (map sym (RegModEntry s q r k x)))) -> bool !actors
     (if (null ks)
       t
-      (let ((ent (get-or entries (car ks) nil)))
-        (if (not (null ent)) (send (regmodentry-mod-pid ent) (ModStop)) nil)
+      (progn
+        (if-some (ent (map-get entries (car ks)))
+          (send (regmodentry-mod-pid ent) (ModStop))
+          nil)
         (reg-stop-mods-loop (cdr ks) entries))))
 
   ;; Handle synchronous registry requests inside the acr_otp GenServer loop.
@@ -952,14 +979,14 @@
     (match req
       ((RegRegister entry action detail)
        (let ((vsn (regmodentry-version entry)))
-         (if (has (regstate-entries st) vsn)
+         (if (map-has (regstate-entries st) vsn)
            (cons st (RegErr "reload: version already registered"))
-           (let* ((entries (put (regstate-entries st) vsn entry))
+           (let* ((entries (map-put (regstate-entries st) vsn entry))
                   (cur (if (null (regstate-current st)) vsn (regstate-current st)))
                   (next (make-RegState entries cur (regstate-history-rev st) (regstate-next-seq st) (regstate-committed st))))
              (cons (reg-append-audit next action (regstate-current st) vsn 'ok detail) (RegOk vsn))))))
       ((RegGetEntry vsn)
-       (cons st (RegEntry (get-or (regstate-entries st) vsn nil))))
+       (cons st (RegEntry (map-get (regstate-entries st) vsn))))
       ((RegSetCurrent vsn deadline)
        (reg-publish st vsn deadline (regstate-committed st)))
       ((RegCommitFleet owner vsn deadline)
@@ -999,8 +1026,7 @@
   ;; Send local audit events without waiting on the registry from inside the server loop.
   (def- (reg-audit-async s q r k x) ((reg (ReloadRegPid s q r k x)) (action sym) (from (? sym))
                                     (to sym) (outcome sym) (detail str)) -> bool (!actors !try)
-    (let ((r (xa-try (lambda () -> bool (otp/gen-cast reg (RegRecordAudit action from to outcome detail))))))
-      (and (vecp r) (eq (at r 0) 'ok))))
+    (srv-reg-cast reg (RegRecordAudit action from to outcome detail)))
 
   ;; Apply fire-and-forget registry messages through the same state transition as calls.
   (def- (reg-handle-cast s q r k x) ((st (RegState s q r k x)) (msg (ReloadRegReq s q r k x)))
@@ -1030,18 +1056,13 @@
            (mpid (spawn-mod-actor spec))
            (ent (make-RegModEntry vsn mpid (versionspece-metadata spec) xao))
            (resp (otp/gen-call reg (RegRegister ent action detail) 5000)))
-      (if (null resp)
-        (progn
-          (send mpid (ModStop))
-          (res/Err "registry call failed"))
-        (match resp
-          ((RegOk v) (res/Ok v))
-          ((RegErr reason)
-           (send mpid (ModStop))
-           (res/Err reason))
-          (_
-           (send mpid (ModStop))
-           (res/Err "unexpected registry reply"))))))
+      (match resp
+        ((RegOk v) (res/Ok v))
+        (_
+         (send mpid (ModStop))
+         (match resp
+           ((RegErr reason) (res/Err reason))
+           (_ (res/Err (if (null resp) "registry call failed" "unexpected registry reply"))))))))
 
   ;; Register an immutable version identity. Reusing a version name would invalidate saved entries.
   ;; The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
@@ -1191,10 +1212,9 @@
 
   ;; Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
   (defmacro srv-call-rpc (srv msg-form deadline-expr default pat expr)
-    (list 'let (list (list '__reply (list 'srv-rpc srv (list 'lambda '(__from) (list 'send srv msg-form)) deadline-expr)))
-      (list 'if '(null __reply)
-        default
-        (list 'match '__reply (list pat expr) (list '_ default)))))
+    (list 'match (list 'srv-rpc srv (list 'lambda '(__from) (list 'send srv msg-form)) deadline-expr)
+      (list pat expr)
+      (list '_ default)))
 
   ;; Change only the lease and queue, preserving the exact committed application state.
   (def- (srv-flow s q r k x) ((st (SrvState s q r k x)) (lease (? Lease)) (qu (ReloadQueue q r k)))
@@ -1232,6 +1252,11 @@
                   (make-ReloadQueue (reloadqueue-front qu) (cons item (reloadqueue-back qu))
                                     (fx+ (reloadqueue-count qu) 1))))))
 
+  ;; Send the current server status to the requester.
+  (def- (srv-reply-status s q r k x) ((st (SrvState s q r k x)) (ticket i64) (from (pid (ReloadSrvReply r))))
+        -> bool (!io !actors !try)
+    (srv-send from (SrvStatusReply ticket (srv-make-status st))))
+
   ;; The worker is monitored only once and is always killed on timeout.
   (def- (srv-await-work s q r k x) ((st (SrvState s q r k x)) (ref i64) (worker (pid sym))
                                     (deadline i64) (phase str) (status-ok bool))
@@ -1247,7 +1272,7 @@
              ((SrvWorkDone got outcome) :when (fx= got ref) outcome)
              ((:after 0) (res/Err (cat phase " worker exited")))))
           ((SrvGetStatus ticket from) :when status-ok
-           (srv-send from (SrvStatusReply ticket (srv-make-status st)))
+           (srv-reply-status st ticket from)
            (srv-await-work st ref worker deadline phase status-ok))
           ((:after ms) (res/Err timeout))))))
 
@@ -1261,9 +1286,13 @@
           ((SrvWorkStarted got worker) :when (fx= got ref) worker)
           ((list 'exit p _) :when (equal p mp) nil)
           ((SrvGetStatus ticket from) :when status-ok
-           (srv-send from (SrvStatusReply ticket (srv-make-status st)))
+           (srv-reply-status st ticket from)
            (srv-await-worker st ref mp deadline status-ok))
           ((:after ms) nil)))))
+
+  ;; Build a phase-specific timeout error only when the deadline expires.
+  (def- (srv-timeout s r) ((phase str)) -> (res/Result (WorkValue s r) str)
+    (res/Err (cat phase " timed out")))
 
   ;; Leave all business and mutating control traffic in the native FIFO mailbox during work. An operation
   ;; the runtime cannot forward (its payload nested past the wire depth limit) is WorkRefused: no user code ran.
@@ -1271,7 +1300,7 @@
                              (ref i64) (op (WorkOp s q k x)) (deadline i64) (phase str) (status-ok bool))
         -> (res/Result (WorkValue s r) str) (!io !actors !try)
     (if (fx= (remaining-ms deadline) 0)
-      (res/Err (cat phase " timed out"))
+      (srv-timeout phase)
       (let* (((me (ReloadSrvPid s q r k x)) (self))
              (mp (regmodentry-mod-pid ent))
              (_watch (sup/link mp))
@@ -1281,16 +1310,17 @@
         (sup/unlink mp)
         (cond
           (refused (res/Ok (WorkRefused (cat phase " request not deliverable: " (try-err-str sent)))))
-          ((null worker) (res/Err (cat phase (if (fx= (remaining-ms deadline) 0) " timed out" " module unavailable"))))
+          ((null worker)
+           (if (fx= (remaining-ms deadline) 0) (srv-timeout phase) (res/Err (cat phase " module unavailable"))))
           ((fx= (remaining-ms deadline) 0)
            (sup/exit-actor worker 'kill)
-           (res/Err (cat phase " timed out")))
+           (srv-timeout phase))
           (t
            (monitor worker)
            (send worker 'run)
            (let ((outcome (srv-await-work st ref worker deadline phase status-ok)))
              (sup/exit-actor worker 'kill)
-             (if (fx= (remaining-ms deadline) 0) (res/Err (cat phase " timed out")) outcome)))))))
+             (if (fx= (remaining-ms deadline) 0) (srv-timeout phase) outcome)))))))
 
   ;; Snapshot restoration never runs code-change. The failed version's rollback hook, when it has one,
   ;; sees the CURRENT live state and must preserve its writes (local and fleet restores alike); without
@@ -1325,16 +1355,15 @@
                      ((PendCast msg) (DoCast old-app msg))))
            (shadow (srv-work st (rollbacksnap-old-entry snap) ref old-op deadline "canary replay" nil)))
       (match shadow
-        ((res/Ok (WorkCall v _)) (cons (srv-replayed snap v) nil))
-        ((res/Ok (WorkState v)) (cons (srv-replayed snap v) nil))
+        ((res/Ok (WorkCall v _))
+         (cons (make-RollbackSnap (rollbacksnap-old-entry snap) (rollbacksnap-old-state snap) v
+                 (rollbacksnap-canary-deadline snap) nil) nil))
+        ((res/Ok (WorkState v))
+         (cons (make-RollbackSnap (rollbacksnap-old-entry snap) (rollbacksnap-old-state snap) v
+                 (rollbacksnap-canary-deadline snap) nil) nil))
         ((res/Ok (WorkRefused why)) (cons snap why))
         ((res/Ok _) (cons snap "unexpected replay reply"))
         ((res/Err why) (cons snap why)))))
-
-  ;; Advance the old-schema shadow state, keeping the snapshot's entry, base state and canary window.
-  (def- (srv-replayed s q r k x) ((snap (RollbackSnap s q r k x)) (replayed s)) -> (RollbackSnap s q r k x)
-    (make-RollbackSnap (rollbacksnap-old-entry snap) (rollbacksnap-old-state snap) replayed
-                       (rollbacksnap-canary-deadline snap) nil))
 
   ;; Run on the new behavior, then replay each successful operation on the old behavior before
   ;; acknowledging it, so a throwing or timed-out rollback hook cannot discard acknowledged writes.
@@ -1401,24 +1430,24 @@
              (cons st (res/Err (cat "reload: target version unavailable: " (str target))))
              (match (srv-work st ent ref (DoChange old-vsn app extra) limit "code-change" nil)
                ((res/Ok (WorkRefused why)) (cons st (res/Err why)))
-               ((res/Err err) (srv-transition-error st target err))
                ((res/Ok (WorkState migrated))
-                (match (srv-work st ent (fx+ ref 1) (DoHealth migrated) limit "health-check" nil)
-                  ((res/Err err) (srv-transition-error st target err))
-                  ((res/Ok (WorkRefused why)) (srv-transition-error st target why))
-                  ((res/Ok (WorkHealth))
-                   (let* ((snap (make-RollbackSnap old app app (deadline-in canary-ms) nil))
-                          (next (upd-srvstate st (:entry ent) (:app migrated) (:snap snap)
-                                  (:ups (fx+ (srvstate-ups st) (if down 0 1)))
-                                  (:downs (fx+ (srvstate-downs st) (if down 1 0)))
-                                  (:last-error ""))))
-                     (if (fx= (remaining-ms limit) 0)
-                       (srv-transition-error st target "reload: upgrade deadline expired")
-                       (progn
-                         (if (null owner) (srv-reg-cast reg (RegSetCurrent target 0)) nil)
-                         (reg-audit-async reg (if down 'downgrade 'upgrade) old-vsn target 'ok "transition committed")
-                         (cons next (res/Ok target))))))
-                  (_ (srv-transition-error st target "invalid health reply"))))
+                (let ((herr (match (srv-work st ent (fx+ ref 1) (DoHealth migrated) limit "health-check" nil)
+                              ((res/Err err) err)
+                              ((res/Ok (WorkRefused why)) why)
+                              ((res/Ok (WorkHealth))
+                               (if (fx= (remaining-ms limit) 0) "reload: upgrade deadline expired" nil))
+                              (_ "invalid health reply"))))
+                  (if (not (null herr))
+                    (srv-transition-error st target herr)
+                    (let* ((snap (make-RollbackSnap old app app (deadline-in canary-ms) nil))
+                           (next (upd-srvstate st (:entry ent) (:app migrated) (:snap snap)
+                                   (:ups (fx+ (srvstate-ups st) (if down 0 1)))
+                                   (:downs (fx+ (srvstate-downs st) (if down 1 0)))
+                                   (:last-error ""))))
+                      (if (null owner) (srv-reg-cast reg (RegSetCurrent target 0)) nil)
+                      (reg-audit-async reg (if down 'downgrade 'upgrade) old-vsn target 'ok "transition committed")
+                      (cons next (res/Ok target))))))
+               ((res/Err err) (srv-transition-error st target err))
                (_ (srv-transition-error st target "invalid migration reply")))))))))
 
   ;; A single self-tick drains one pending item, then yields to FIFO mailbox controls.
@@ -1524,11 +1553,11 @@
              (if (and ok hold) (srv-kick after) nil)
              (srv-loop after next)))
           ((SrvGetStatus ticket from)
-           (srv-send from (SrvStatusReply ticket (srv-make-status st)))
+           (srv-reply-status st ticket from)
            (srv-loop st next))
           ((SrvGetFleetStatus ticket from owner)
            (if (equal owner (srv-owner st))
-             (srv-send from (SrvStatusReply ticket (srv-make-status st)))
+             (srv-reply-status st ticket from)
              (srv-send from (SrvBoolReply ticket nil)))
            (srv-loop st next))
           ((SrvStop ticket from) (srv-send from (SrvStopped ticket)) 'stopped)
@@ -1593,13 +1622,10 @@
       ((fx< timeout-ms 0) (res/Err "reload: call timeout must be non-negative"))
       ((fx= timeout-ms 0) (res/Err "reload: call timed out (zero timeout; request not sent)"))
       (t
-       (let ((reply (srv-rpc srv (lambda (from) (send srv (SrvCall 0 from req))) (deadline-in (bounded-ms timeout-ms 0))))
-             (err "reload: call timed out or server unavailable"))
-         (if (null reply) (res/Err err)
-           (match reply
-             ((SrvCallReply _ val) (res/Ok val))
-             ((SrvCallFailed _ reason) (res/Err reason))
-             (_ (res/Err err))))))))
+       (match (srv-rpc srv (lambda (from) (send srv (SrvCall 0 from req))) (deadline-in (bounded-ms timeout-ms 0)))
+         ((SrvCallReply _ val) (res/Ok val))
+         ((SrvCallFailed _ reason) (res/Err reason))
+         (_ (res/Err "reload: call timed out or server unavailable"))))))
 
   ;; Preserve the optional-value call API, rejecting negative timeouts without sending anything.
   (def (reload-call s q r k x) ((srv (ReloadSrvPid s q r k x)) (req q) (timeout-ms i64)) -> (? r) (!io !actors !try)
@@ -1716,7 +1742,7 @@
                                   (seen (map (ReloadSrvPid s q r k x) bool))) -> bool
     (if (null workers) nil
       (let ((w (car workers)))
-        (if (has seen w) t (fleet-dup-go (cdr workers) (put seen w t))))))
+        (if (map-has seen w) t (fleet-dup-go (cdr workers) (map-put seen w t))))))
 
   ;; True when some pid occurs twice in the worker list in O(N).
   (def- (fleet-dup-p s q r k x) ((workers (list (ReloadSrvPid s q r k x)))) -> bool

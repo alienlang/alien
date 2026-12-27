@@ -888,6 +888,32 @@
     (require-ok label (reload/reload-validate-xao-bytes raw (reload/reload-sha256-hex raw) 'x86-64))
     t))
 
+;; Cover the first full SWAR group, the trailing scalar byte, and the decimal cap remainder.
+(def- regression-xao1-boundaries () -> bool
+  (accept-xao1 "mixed-case hex across the seven-byte boundary" "TEXT_LEN 4\nTEXT_HEX 01aB9fF0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fg0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX G1aB9fF0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fFg\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX /1aB9fF0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX :1aB9fF0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9f/0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9f:0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX @1aB9fF0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9f`0\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fF/\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fF:\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fF@\nEND\n")
+  (reject-xao1 "TEXT_LEN 4\nTEXT_HEX 01aB9fF`\nEND\n")
+  (reject-xao1 "TEXT_LEN 1\nTEXT_HEX aa bb\nEND\n")
+  (let ((at-cap (reject-xao1 "TEXT_LEN 268435456\nTEXT_HEX aa\nEND\n"))
+        (over-cap (reject-xao1 "TEXT_LEN 268435457\nTEXT_HEX aa\nEND\n"))
+        (over-quotient (reject-xao1 "TEXT_LEN 268435460\nTEXT_HEX aa\nEND\n")))
+    (assert-ok "length at cap reaches payload check" (equal at-cap "xao1: section length mismatch"))
+    (assert-ok "length one past cap rejected by parser" (equal over-cap "xao1: duplicate or invalid TEXT_LEN"))
+    (assert-ok "length with an overflowing decimal prefix is rejected by parser"
+      (equal over-quotient "xao1: duplicate or invalid TEXT_LEN")))
+  t)
+
 ;; Concatenate little-endian u32 encodings of xs.
 (def- u32s ((xs (list i64)) (acc (list str))) -> str
   (if (null xs) (bytes-concat (reverse acc)) (u32s (cdr xs) (cons (bytes-u32 (car xs)) acc))))
@@ -945,6 +971,7 @@
 ;; XAO1 parsing matches the linker (ARCH spellings, one INIT/flag/definition per name, escapes, arity
 ;; bounds) and XAO7 internal tables are framed and bounds-checked like the linker parses them.
 (def- regression-xao-differentials () -> bool !io
+  (regression-xao1-boundaries)
   (reject-xao1 "INIT a\nINIT b\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
   (accept-xao1 "single INIT" "INIT a\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n")
   (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 2\nCDATA_HEX ffff\nCDATA_DEF c 0\nCDATA_DEF c 1\nEND\n")

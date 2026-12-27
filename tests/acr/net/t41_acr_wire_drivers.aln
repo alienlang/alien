@@ -597,6 +597,7 @@
 ;; Run all Redis RESP3 codec, mock TCP client, pool, scanner, and malformed-input tests.
 (def- test-redis () -> bool (!io !actors)
   (test-redis-codec)
+  (test-redis-bulk-batch-boundaries)
   (let* ((lp (must-listen "redis mock listen"))
          (lfd (car lp))
          (port (cdr lp))
@@ -1071,6 +1072,29 @@
   (check (cat label " stack") (equal (redis/respscan-stack sc) stk))
   (check (cat label " skip") (fx= (redis/respscan-skip sc) skip))
   t)
+
+;; Cover both sides of the bulk batching threshold and the innermost aggregate boundary.
+(def- test-redis-bulk-batch-boundaries () -> bool
+  (let* ((initial (scan-feed (redis/resp-scan-init) "*3\r\n*1\r\n"))
+         (wire "$8\r\nabcdefgh\r\n$8\r\n01234567\r\n")
+         (whole (scan-feed initial wire))
+         (short (redis/resp-scan-chunk initial wire 0 24))
+         (long (redis/resp-scan-chunk initial wire 0 25))
+         (nested (scan-feed (redis/resp-scan-init) "*3\r\n*2\r\n"))
+         (three (scan-feed nested (cat wire "$8\r\nABCDEFGH\r\n")))
+         (null-first (scan-feed nested (cat "$-1\r\n" wire)))
+         (split-line (scan-feed (redis/resp-scan-init) "*4\r\n+ab")))
+    (check-scan-state "bulk batch leaves one outer sibling" whole 0 1 1 (list 1 0) 0)
+    (check-scan-state "bulk batch with 24 bytes" short 0 2 1 (list 2 0) 4)
+    (check-scan-state "bulk batch with 25 bytes" long 0 2 1 (list 2 0) 3)
+    (check-scan-state "two-bulk batch unwinds to its outer siblings" three 0 1 1 (list 1 0) 0)
+    (check-scan-state "null bulk counts as one child of the batch" null-first 0 1 1 (list 1 0) 0)
+    (check "a dollar sign on a buffered simple line is not a bulk prefix"
+      (fx= (redis/respscan-status (scan-feed split-line "$5\r\nhello\r\n+x\r\n+zzzzzzzzzzzz\r\n")) 1))
+    (check "bulk batch stops at a malformed payload terminator"
+      (fx= (redis/respscan-status (scan-feed (redis/resp-scan-init) "*3\r\n$8\r\nabcdefgh\r\n$8\r\n01234567XY$1\r\n")) 1))
+    (check "bulk batch finishes only after the last outer sibling"
+      (fx= (redis/respscan-status (scan-feed whole ":7\r\n")) 1))))
 
 ;; Verify deterministic RespScan state transitions across nested aggregates, 300-elem + 9.5 MiB chunks, and 64 KiB limits.
 (def- test-redis-scanner-accounting () -> bool (!io !actors)
