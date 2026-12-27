@@ -1314,51 +1314,56 @@ static bool rt_lt_wait_event(RtState *st, CUevent event, uint64_t deadline) {
     return r > 0;
 }
 
-/* Use the same sampling configuration for the baseline, classic, challengers and confirmation. */
+/* Small baseline: 3 samples (large: 1). Fast GEMMs (best < 2.0f, cost <= 30 ms) upgrade classic
+ * (when run), probes, and both stage-2 A-B-B-A sides to 5; ceil(21*cost/13): 1 warmup + 5x4 vs 1 + 3x4 launches. */
 static float rt_lt_measure_plain(RtState *st, const RtLtStreamBufs *bufs, const RtLtEntry *e,
                                  const RtSlot *a, const RtSlot *b, const RtSlot *out, const RtLtPlainCfg *cfg,
                                  const RtLtHeuristic *candidate, uint64_t deadline) {
     return rt_lt_time_cand(st, bufs, e, a, b, (const void *)(uintptr_t)out->dev_ptr, out, 0.0f, candidate,
                            bufs->plain_start, bufs->plain_stop, 1, cfg->n_samples, cfg->batch_reps, INFINITY, deadline, true);
 }
-/* Start only complete trials and confirm any replacement against heuristic zero. */
+/* Confirm top 2 with 4-leg A-B-B-A vs heuristic 0; reserve 4*cost_ns (cap 400 ms). */
 static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, const RtSlot *a,
                                const RtSlot *b, const RtSlot *out, const RtLtHeuristic *top,
-                               const RtLtPlainCfg *cfg, float *best, uint64_t cost_ns, uint64_t deadline) {
+                               const RtLtPlainCfg *cfg, float *best, uint64_t cost_ns, uint64_t dl) {
     struct RtCublasLt *lt = st->cublaslt;
-    RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
+    RtLtHeuristic cands[RT_LT_PLAIN_CANDIDATES];
     int count = 0;
-    if (!rt_lt_budget_left(deadline) ||
-        rt_lt_heuristics(lt, e, candidates, RT_LT_PLAIN_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return;
-    int best_idx = -1;
-    float best_ms = *best;
+    if (!best || !isfinite(*best) || *best <= 0.0f || !rt_lt_budget_left(dl) ||
+        rt_lt_heuristics(lt, e, cands, RT_LT_PLAIN_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return;
+    int ti[2] = {-1, -1}, win = -1;
+    float tm[2] = {INFINITY, INFINITY}, wms = *best;
+    double lim = *best * 1.003, ratio = 0.998;
+    uint64_t bm = RT_LT_PLAIN_MAX_BUDGET_NS, res = cost_ns <= bm / 8 ? 4 * cost_ns : bm / 2;
+    uint64_t s_dl = dl > res ? dl - res : 0;
     uint8_t cidxs[RT_LT_PLAIN_CANDIDATES];
-    int64_t n_c = w8a_lt_cand_filter(LT_IN(candidates), count, 0, RT_LT_WORKSPACE_BYTES,
+    int64_t n_c = w8a_lt_cand_filter(LT_IN(cands), count, 0, RT_LT_WORKSPACE_BYTES,
                                      LT_IN(top->algo), cidxs, sizeof(cidxs));
-    for (int64_t ci = 0; ci < n_c && !st->poisoned && rt_lt_budget_left(deadline); ++ci) {
+    for (int64_t ci = 0; ci < n_c && !st->poisoned && rt_lt_budget_left(s_dl); ++ci) {
         int i = (int)cidxs[ci];
         uint64_t now = rt_lt_monotonic_ns();
-        if (!now || now + cost_ns >= deadline) break; /* Never abandon a trial mid-flight. */
-        float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cfg, &candidates[i], deadline);
-        if (ms < best_ms * 0.996f) {
-            best_ms = ms;
-            best_idx = i;
-        }
+        if (!now || now >= s_dl || cost_ns >= s_dl - now) break;
+        float ms = rt_lt_measure_plain(st, bufs, e, a, b, out, cfg, &cands[i], s_dl);
+        if (!isfinite(ms) || ms <= 0.0f || ms >= lim || ms >= tm[1]) continue;
+        int p = ms < tm[0] ? 0 : 1;
+        if (!p) { tm[1] = tm[0]; ti[1] = ti[0]; }
+        tm[p] = ms; ti[p] = i;
     }
-    if (best_idx >= 0 && !st->poisoned && rt_lt_budget_left(deadline)) {
-        float re_top = rt_lt_measure_plain(st, bufs, e, a, b, out, cfg, top, deadline);
-        float re_win = (!st->poisoned && rt_lt_budget_left(deadline))
-            ? rt_lt_measure_plain(st, bufs, e, a, b, out, cfg, &candidates[best_idx], deadline)
-            : INFINITY;
-        float top_ref = isfinite(re_top) ? fminf(*best, re_top) : *best;
-        if (!st->poisoned && isfinite(re_win) && re_win < top_ref * 0.996f) {
-            *best = re_win;
-            e->algo = candidates[best_idx].algo;
-            e->workspace_size = candidates[best_idx].workspace_size;
-        } else if (isfinite(re_top) && re_top < *best) {
-            *best = re_top;
+    for (int k = 0; k < 2 && ti[k] >= 0 && !st->poisoned && rt_lt_budget_left(dl); ++k) {
+        float m[4]; int s = 0;
+        for (; s < 4 && !st->poisoned && rt_lt_budget_left(dl); ++s) {
+            m[s] = rt_lt_measure_plain(st, bufs, e, a, b, out, cfg, (s == 0 || s == 3) ? top : &cands[ti[k]], dl);
+            if (st->poisoned || !isfinite(m[s]) || m[s] <= 0.0f || !rt_lt_budget_left(dl)) break;
         }
+        if (st->poisoned) return;
+        if (s < 4) continue;
+        double ts = (double)m[0] + m[3], ws = (double)m[1] + m[2], r = ts > 0.0 ? ws / ts : 1.0;
+        if (r < ratio) { ratio = r; win = ti[k]; wms = (float)(0.5 * ws); }
     }
+    if (win < 0) return;
+    *best = wms;
+    e->algo = cands[win].algo;
+    e->workspace_size = cands[win].workspace_size;
 }
 
 /* Drain prior eager work before charging the bounded search budget. */
@@ -1386,6 +1391,10 @@ static RtLtTuneResult rt_lt_tune_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEn
     uint64_t now = rt_lt_monotonic_ns();
     if (st->poisoned || !isfinite(best) || now <= start) return RT_LT_TUNE_RETRY;
     uint64_t cost = now - start;
+    if (pcfg.n_samples == 3 && best < 2.0f && cost <= UINT64_C(30000000)) {
+        pcfg.n_samples = 5;
+        cost = (cost * 21 + 12) / 13;
+    }
     uint64_t deadline = start + (uint64_t)lt_as_plain_budget_ns((int64_t)cost);
     float classic = pcfg.skip_classic ? INFINITY : rt_lt_measure_plain(st, bufs, e, a, b, out, &pcfg, NULL, deadline);
     if (st->poisoned) return RT_LT_TUNE_SETTLED;

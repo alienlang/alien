@@ -5,6 +5,7 @@
 #define ALIEN_ML_RT_CUBLASLT_FP8_H
 
 #include "rt_common.h"
+#include <float.h>
 
 #define RT_FP8_CUDA_R_8F_E4M3 ((cudaDataType_t)28)
 #define RT_FP8_CUDA_R_8F_E5M2 ((cudaDataType_t)29)
@@ -23,7 +24,7 @@ enum { RT_FP8_LT_SCALE_SCALAR_32F = 0, RT_FP8_LT_SCALE_OUTER_VEC_32F = 3 };
 #define RT_FP8_LT_MAX_EXT_GRAPHS  16
 #define RT_FP8_LT_GRAPH_RESERVES  4
 #define RT_FP8_LT_HEURISTIC_MAX   64
-#define RT_FP8_LT_TUNE_BUDGET_NS  UINT64_C(500000000)
+#define RT_FP8_LT_TUNE_BUDGET_NS  UINT64_C(750000000)
 #define RT_FP8_LT_OUTER_VEC_VER   120900u
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
@@ -205,7 +206,7 @@ _Static_assert(CUDA_R_16BF == 14 && CUDA_R_16F == 2 && CUDA_R_32F == 0 && RT_LT_
                RT_LT_RELU_BIAS == 6 && RT_LT_GELU_BIAS == 36, "W11 fp8 probe enums ABI");
 #define F8_R const uint8_t *, int64_t
 #define F8_W uint8_t *, int64_t
-extern int64_t w11_fk_fp8_tune_gate(int64_t, F8_R), w11_fk_fp8_tune_select(F8_R, F8_R, int64_t, int64_t, F8_W);
+extern int64_t w11_fk_fp8_tune_gate(int64_t, F8_R);
 extern int64_t w11_fk_fp8_err_code_id(int64_t), w11_fk_fp8_probe_key(int64_t, int64_t, F8_W);
 extern int64_t w11_fk_fp8_free_flags(int64_t), w11_fk_fp8_entry_gate(int64_t, F8_R);
 extern int64_t w8a_fp8_init_caps(int64_t, int64_t, int64_t, F8_R);
@@ -225,8 +226,7 @@ extern int64_t fp8_as_find_u64(F8_R, int64_t, int64_t, int64_t), fp8_as_cache_lo
 extern int64_t fp8_as_aux_grid(F8_R, F8_W), fp8_as_plan_gemm(F8_R, F8_W);
 extern int64_t fp8_as_post_desc_flags(F8_R, int64_t, int64_t, int64_t), fp8_as_post_args(F8_R, int64_t, int64_t, F8_W);
 extern int64_t fp8_as_tune_plan(int64_t, int64_t, int64_t, int64_t, F8_W);
-extern int64_t fp8_as_topk_insert(F8_W, int64_t, int64_t, int64_t), fp8_as_top4_ensure(F8_W, int64_t, int64_t);
-extern int64_t fp8_as_median3_u32(int64_t, int64_t, int64_t), fp8_as_sort4_u32(F8_W);
+extern int64_t fp8_as_topk_insert(F8_W, int64_t, int64_t, int64_t), fp8_as_sort4_u32(F8_W);
 #undef F8_R
 #undef F8_W
 
@@ -815,8 +815,9 @@ typedef struct {
     RtLtHeuristic hs[RT_FP8_LT_HEURISTIC_MAX];
 } RtFp8Trial;
 
-/* Zero reps is one untimed warmup. The device event reports milliseconds as binary32. */
+/* Zero reps is one untimed warmup; events report binary32 milliseconds. */
 static inline bool rt_fp8_sample(const RtFp8Trial *t, int i, int reps, float *out) {
+    if (reps < 0 || i < 0 || i >= RT_FP8_LT_HEURISTIC_MAX || (reps > 0 && !out)) return false;
     CudaApi *cu = &t->st->cu;
     struct RtCublasLt *lt = t->st->cublaslt;
     const RtFp8CacheEntry *e = t->hit;
@@ -828,9 +829,12 @@ static inline bool rt_fp8_sample(const RtFp8Trial *t, int i, int reps, float *ou
                        &h->algo, h->workspace_size ? t->ws : NULL, h->workspace_size, t->stream) != CUBLAS_STATUS_SUCCESS)
             return false;
     if (!reps) return true;
-    if (cu->cuEventRecord(t->eng->ev_stop, t->stream) != CUDA_SUCCESS || cu->cuEventSynchronize(t->eng->ev_stop) != CUDA_SUCCESS ||
-        cu->cuEventElapsedTime(&ms, t->eng->ev_start, t->eng->ev_stop) != CUDA_SUCCESS || !isfinite(ms) || ms <= 0) return false;
-    *out = ms / (float)reps;
+    if (cu->cuEventRecord(t->eng->ev_stop, t->stream) != CUDA_SUCCESS ||
+        cu->cuEventSynchronize(t->eng->ev_stop) != CUDA_SUCCESS ||
+        cu->cuEventElapsedTime(&ms, t->eng->ev_start, t->eng->ev_stop) != CUDA_SUCCESS) return false;
+    ms /= reps;
+    if (!isfinite(ms) || ms < FLT_MIN) return false;
+    *out = ms;
     return true;
 }
 
@@ -840,78 +844,57 @@ static inline uint32_t rt_fp8_bits(float f) {
     return u;
 }
 
-/* Keep the first heuristic unless the finalist clears the noise floor on fresh samples. */
-static inline int rt_fp8_final(const RtFp8Trial *t, RtFp8TopK *top, int n, int first, int reps) {
-    n = (int)fp8_as_top4_ensure(F8_IO(*top), n, first);
-    uint32_t meds[4] = {0};
-    for (int k = 0; k < n; ++k) {
-        int i = top->idx[k];
-        float ms[3] = {0};
-        if (i < 0 || !rt_fp8_sample(t, i, 0, NULL)) continue;
-        int r = 0;
-        while (r < 3 && rt_fp8_sample(t, i, reps, &ms[r])) ++r;
-        if (r == 3) meds[k] = (uint32_t)fp8_as_median3_u32(rt_fp8_bits(ms[0]), rt_fp8_bits(ms[1]), rt_fp8_bits(ms[2]));
-    }
-    int64_t sel[3] = {first, 0x7149F2CA, 0x7149F2CA};
-    (void)w11_fk_fp8_tune_select(F8_IN(top->idx), F8_IN(meds), n, first, F8_IO(sel));
-    float best, base;
-    memcpy(&best, &sel[1], 4);
-    memcpy(&base, &sel[2], 4);
-    return base < 1e29f && !(best < base * 0.996f) ? first : (int)sel[0];
-}
-
-/* The head-to-head leaf schedules and records two A-B-B-A rounds. Never score a partial round. */
-static inline float rt_fp8_duel(const RtFp8Trial *t, int base, int i, int reps, uint64_t deadline) {
-    float a[4], b[4];
+/* Two A-B-B-A rounds via the head-to-head leaf; never score a partial round. */
+static inline float rt_fp8_duel(const RtFp8Trial *t, int base, int i, int reps, uint64_t dl) {
+    if (reps <= 0 || base < 0 || i < 0) return 0.0f;
+    float a[4] = {0}, b[4] = {0};
     for (int s = 0; s < 8; ++s) {
-        int idx = w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, -1, F8_IO(a), F8_IO(b));
+        int idx = (int)w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, -1, F8_IO(a), F8_IO(b));
         float ms = 0;
-        if (rt_lt_monotonic_ns() > deadline || !rt_fp8_sample(t, idx, reps, &ms) || rt_lt_monotonic_ns() > deadline)
-            return 0;
+        if (!rt_lt_budget_left(dl) || !rt_fp8_sample(t, idx, reps, &ms) || !rt_lt_budget_left(dl)) return 0.0f;
         (void)w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, rt_fp8_bits(ms), F8_IO(a), F8_IO(b));
     }
     (void)fp8_as_sort4_u32(F8_IO(a));
     (void)fp8_as_sort4_u32(F8_IO(b));
-    return (a[1] + a[2]) / (b[1] + b[2]);
+    double sa = (double)a[1] + a[2], sb = (double)b[1] + b[2];
+    double gd = (isfinite(sa) && isfinite(sb) && sa > 0.0 && sb > 0.0) ? (sa / sb) : 0.0;
+    return (isfinite(gd) && gd <= FLT_MAX) ? (float)gd : 0.0f;
 }
 
 static inline int rt_fp8_search(const RtFp8Trial *t, const RtFp8TunePlan *tp, int cnt) {
     struct { int64_t first, count; uint8_t ids[64]; } trials;
-    int n = w8a_fp8_tune_collect(F8_IN(t->hs), cnt, tp->lim_cnt, t->ws != NULL, RT_FP8_LT_WORKSPACE_BYTES, F8_IO(trials));
-    int first = (int)trials.first, best = -1, nt = 0;
-    if (first < 0) return -1;
-    uint64_t deadline = rt_lt_monotonic_ns() + RT_FP8_LT_TUNE_BUDGET_NS;
+    int n = (int)w8a_fp8_tune_collect(F8_IN(t->hs), cnt, tp->lim_cnt, t->ws != NULL,
+                                      RT_FP8_LT_WORKSPACE_BYTES, F8_IO(trials));
+    int first = (int)trials.first, nt = 0, pw = 0, first_probed = 0;
+    uint64_t t0 = first >= 0 ? rt_lt_monotonic_ns() : 0;
+    if (first < 0 || !t0) return -1;
+    uint64_t dl = t0 <= UINT64_MAX - RT_FP8_LT_TUNE_BUDGET_NS ? t0 + RT_FP8_LT_TUNE_BUDGET_NS : UINT64_MAX;
     RtFp8TopK top = {0};
-    for (int r = 0; r < tp->prewarm; ++r) (void)rt_fp8_sample(t, first, 0, NULL);
-    if (tp->prewarm) (void)t->st->cu.cuStreamSynchronize(t->stream);
+    for (; pw < tp->prewarm && rt_lt_budget_left(dl); ++pw) (void)rt_fp8_sample(t, first, 0, NULL);
+    if (pw) (void)t->st->cu.cuStreamSynchronize(t->stream);
     float baseline = 1e30f;
-    for (int k = 0; k < n; ++k) {
+    for (int k = 0; k < n && rt_lt_budget_left(dl); ++k) {
         int i = trials.ids[k];
         float ms = 0;
-        if (i > first && rt_lt_monotonic_ns() > deadline) break;
-        if (!rt_fp8_sample(t, i, 0, NULL) || !rt_fp8_sample(t, i, tp->probe_rep, &ms)) continue;
-        if (tp->is_large && i > first && rt_lt_monotonic_ns() > deadline) break;
-        if (i == first) {
-            baseline = ms;
-            best = first;
-        }
+        if (tp->probe_rep <= 0 || !rt_fp8_sample(t, i, 0, NULL)) continue;
+        if (!rt_lt_budget_left(dl)) break;
+        if (!rt_fp8_sample(t, i, tp->probe_rep, &ms)) continue;
+        if (i == first) first_probed = 1;
+        if (!rt_lt_budget_left(dl)) break;
+        if (i == first) baseline = ms;
         nt = (int)fp8_as_topk_insert(F8_IO(top), nt | ((tp->is_large ? 3 : 4) << 8), i, rt_fp8_bits(ms));
     }
-    if (!tp->is_large) return rt_fp8_final(t, &top, nt, first, tp->final_rep);
-    float head;
-    memcpy(&head, top.ms, 4);
-    if (!nt || top.idx[0] == first || (baseline < 1e29f && !(head < baseline * 0.997f))) return best;
-    int base = baseline >= 1e29f ? top.idx[0] : first;
-    best = base;
-    float gain = 1.020f;
-    for (int k = 0; k < nt; ++k) {
+    if (!nt) return first_probed ? first : -1;
+    int base = baseline >= 1e29f ? top.idx[0] : first, best = base;
+    int reps = (int)(tp->is_large ? tp->n_rep_h2h : tp->final_rep);
+    float gain = tp->is_large ? 1.003f : 1.002f;
+    for (int k = 0; k < nt && rt_lt_budget_left(dl); ++k) {
         int i = top.idx[k];
-        if (i == base || rt_lt_monotonic_ns() > deadline) continue;
-        float g = rt_fp8_duel(t, base, i, tp->n_rep_h2h, deadline);
-        if (g > gain) {
-            gain = g;
-            best = i;
-        }
+        float cms = 0;
+        memcpy(&cms, &top.ms[k], sizeof(cms));
+        if (i == base || (tp->is_large && baseline < 1e29f && !(cms < baseline * 1.003f))) continue;
+        float g = rt_fp8_duel(t, base, i, reps, dl);
+        if (g > gain) { gain = g; best = i; }
     }
     return best;
 }
