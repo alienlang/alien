@@ -141,65 +141,54 @@
       ((res/Err e) (res/Err (dws/dw-err-msg e)))
       ((res/Ok tbl) (res/Ok tbl))))
 
-  ;; Owner-scoped AQL query: materializes an owner-exclusive DwTable BEFORE AQL binding,
-  ;; structurally rejects PlanJoin/foreign scans, and executes vectorized AQL.
+  ;; Bind and evaluate a query against the already-filtered table.
+  (def- query-filtered-aql ((tbl dwc/DwTable) (tname str) (aql-str str) (owner-only bool))
+      -> (res/Result aql/DwAqlResult str)
+    (let ((tmap (put (map) tname tbl)))
+      (match (aql/dw-aql-parse-plan tmap aql-str)
+        ((res/Err e) (res/Err (dws/dw-err-msg e)))
+        ((res/Ok bound)
+         (let ((plan (aql/dwaqlbound-plan bound)))
+           (if (and owner-only (not (mvc-dw-plan-single-table-p plan tname)))
+             (res/Err "mvc-dw-owner-aql: joins and foreign table scans are disallowed")
+             (match (aql/dw-aql-eval-plan (dws/dw-default-config) tmap plan)
+               ((res/Err e) (res/Err (dws/dw-err-msg e)))
+               ((res/Ok rows) (res/Ok (aql/make-dwaqlresult (aql/dwaqlbound-col-names bound) rows))))))))))
+
+  ;; Materialize the warehouse view and apply the live privacy fence before binding.
+  (def- query-live-aql ((wh MvcWhView) (policy pol/PrivacyPolicy) (owner-id i64)
+                       (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
+                       (aql-str str)) -> (res/Result aql/DwAqlResult str)
+    (match (mvc-dw-view-table wh)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw-tbl)
+       (match (dwpj/mvc-dw-filter-table-rows policy (mvcwhview-proj-spec wh) raw-tbl
+                                            owner-id consent-lookup erased-lookup)
+         ((res/Err e) (res/Err e))
+         ((res/Ok live-tbl)
+          (query-filtered-aql live-tbl (mvcwhview-table-name wh) aql-str (fx> owner-id 0)))))))
+
+  ;; Owner-scoped AQL materializes an owner-exclusive DwTable before binding or executing the query.
   (def mvc-dw-query-owner-aql ((wh MvcWhView) (policy pol/PrivacyPolicy) (viewer pol/ViewerAuth)
                                (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
                                (aql-str str)) -> (res/Result aql/DwAqlResult str)
-    (let ((vid (pol/viewerauth-viewer-id viewer))
-          (tname (mvcwhview-table-name wh))
-          (proj (mvcwhview-proj-spec wh)))
+    (let ((vid (pol/viewerauth-viewer-id viewer)))
       (cond
         ((not (pol/privacy-valid-id-p vid))
          (res/Err "mvc-dw-owner-aql: authenticated viewer-id required"))
         ((erased-lookup vid)
          (res/Err "mvc-dw-owner-aql: subject erased"))
-        (t
-         (match (mvc-dw-view-table wh)
-           ((res/Err e) (res/Err e))
-           ((res/Ok raw-tbl)
-            (match (dwpj/mvc-dw-filter-table-rows policy proj raw-tbl vid consent-lookup erased-lookup)
-              ((res/Err e) (res/Err e))
-              ((res/Ok owner-tbl)
-               (let ((tmap (put (map) tname owner-tbl)))
-                 (match (aql/dw-aql-parse-plan tmap aql-str)
-                   ((res/Err e) (res/Err (dws/dw-err-msg e)))
-                   ((res/Ok bound)
-                    (let ((pl (aql/dwaqlbound-plan bound)))
-                      (if (not (mvc-dw-plan-single-table-p pl tname))
-                        (res/Err "mvc-dw-owner-aql: joins and foreign table scans are disallowed")
-                        (match (aql/dw-aql-eval-plan (dws/dw-default-config) tmap pl)
-                          ((res/Err e) (res/Err (dws/dw-err-msg e)))
-                          ((res/Ok res0)
-                           (res/Ok (aql/make-dwaqlresult
-                                     (aql/dwaqlbound-col-names bound) res0)))))))))))))))))
+        (t (query-live-aql wh policy vid consent-lookup erased-lookup aql-str)))))
 
   ;; Admin global AQL query: gated by trusted MvcWhConfig.admin-analytics-role + live deny fence.
   (def mvc-dw-query-admin-aql ((wh MvcWhView) (wh-cfg MvcWhConfig) (policy pol/PrivacyPolicy)
                                (viewer pol/ViewerAuth) (consent-lookup (fn (i64) i64))
                                (erased-lookup (fn (i64) bool)) (aql-str str))
       -> (res/Result aql/DwAqlResult str)
-    (let ((req-role (mvcwhconfig-admin-analytics-role wh-cfg))
-          (tname (mvcwhview-table-name wh))
-          (proj (mvcwhview-proj-spec wh)))
-      (if (not (pol/privacy-vis-code-ok (pol/VIS-ROLE) (pol/viewerauth-viewer-id viewer) 0
-                                        (pol/viewerauth-viewer-roles viewer) req-role))
-        (res/Err "mvc-dw-admin-aql: admin analytics role required")
-        (match (mvc-dw-view-table wh)
-          ((res/Err e) (res/Err e))
-          ((res/Ok raw-tbl)
-           (match (dwpj/mvc-dw-filter-table-rows policy proj raw-tbl 0 consent-lookup erased-lookup)
-             ((res/Err e) (res/Err e))
-             ((res/Ok live-tbl)
-              (let ((tmap (put (map) tname live-tbl)))
-                (match (aql/dw-aql-parse-plan tmap aql-str)
-                  ((res/Err e) (res/Err (dws/dw-err-msg e)))
-                  ((res/Ok bound)
-                   (match (aql/dw-aql-eval-plan (dws/dw-default-config) tmap (aql/dwaqlbound-plan bound))
-                     ((res/Err e) (res/Err (dws/dw-err-msg e)))
-                     ((res/Ok res0)
-                      (res/Ok (aql/make-dwaqlresult
-                                (aql/dwaqlbound-col-names bound) res0))))))))))))))
+    (if (not (pol/privacy-vis-code-ok (pol/VIS-ROLE) (pol/viewerauth-viewer-id viewer) 0
+                                      (pol/viewerauth-viewer-roles viewer) (mvcwhconfig-admin-analytics-role wh-cfg)))
+      (res/Err "mvc-dw-admin-aql: admin analytics role required")
+      (query-live-aql wh policy 0 consent-lookup erased-lookup aql-str)))
 
   ;; Export a typed AQL query as parameterized SQL via dw.sql_render (NEVER executes SQL!).
   (def mvc-dw-export-sql ((wh MvcWhView) (wh-cfg MvcWhConfig) (policy pol/PrivacyPolicy)

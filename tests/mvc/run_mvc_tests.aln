@@ -359,6 +359,8 @@
                     (mk-gc-job env "mvc_w8_cbor_pure_test.aln") (mk-gc-job env "mvc_w8_auth_pure_test.aln")
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
+                    (mk-alien-job env "privacy_r63_regress_test.aln owner lookup errors -O2" 'ret42 "42" nil
+                      (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main-owner-lookups"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
                       (list "-O2" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))))
          (pure-o1 (if fast nil

@@ -37,9 +37,9 @@
                           (policy pol/PrivacyPolicy) (pk-name str) (owner-name str)
                           (kept-cols (list dbt/ColDef)) (kept-idxs (list i64))
                           (pk-ok bool) (owner-idx i64) (consent-req bool) (fp-acc str))
-      -> (res/Result (tuple (list dbt/ColDef) (list i64) bool i64 bool str) str)
+      -> (tuple (list dbt/ColDef) (list i64) bool i64 bool str)
     (if (null cols)
-      (res/Ok (vec (reverse kept-cols) (reverse kept-idxs) pk-ok owner-idx consent-req fp-acc))
+      (vec (reverse kept-cols) (reverse kept-idxs) pk-ok owner-idx consent-req fp-acc)
       (let* ((c (car cols))
              (cname (dbt/coldef-name c))
              (ctype (dbt/coldef-type c))
@@ -79,78 +79,75 @@
           (owner-name (pol/privacypolicy-owner-field policy)))
       (if (not (fx= tid (pol/privacypolicy-table-id policy)))
         (res/Err "mvc-dw-derive-schema: TableSchema id does not match PrivacyPolicy table-id")
-        (match (derive-cols-loop (dbt/tableschema-cols db-schema) 0 0 policy pk-name owner-name
-                                 nil nil nil -1 nil "")
-          ((res/Err e) (res/Err e))
-          ((res/Ok tup)
-           (let ((kcols (at tup 0))
-                 (kidxs (at tup 1))
-                 (pk-ok (at tup 2))
-                 (oidx (at tup 3))
-                 (creq (at tup 4))
-                 (fp-cols (at tup 5)))
-             (cond
-               ((not pk-ok)
-                (res/Err "mvc-dw-derive-schema: PK must be surrogate int with VIS-PUBLIC, PURP-CORE|PURP-ANALYTICS, req-consent=nil"))
-               ((fx< oidx 0)
-                (res/Err (cat "mvc-dw-derive-schema: mandatory i64 owner-field '" owner-name "' must be admitted for analytics")))
-               (t
-                (let* ((pschema (dbt/make-tableschema tid tname (dbt/tableschema-version db-schema)
-                                                      pk-name kcols nil (dbt/tableschema-sync-mode db-schema)))
-                       (fp (pol/privacy-sha256-hex (cat "mvc-dw-proj-v1|" (str tid) "|" tname "|" owner-name "|"
-                                        (if creq "1" "0") "|" (pol/privacy-policy-fingerprint policy)
-                                        fp-cols))))
-                  (res/Ok (make-dwprojectionspec tid tname owner-name oidx creq kidxs pschema fp)))))))))))
+        (let* ((tup (derive-cols-loop (dbt/tableschema-cols db-schema) 0 0 policy pk-name owner-name
+                                      nil nil nil -1 nil ""))
+               (kcols (at tup 0))
+               (kidxs (at tup 1))
+               (pk-ok (at tup 2))
+               (oidx (at tup 3))
+               (creq (at tup 4))
+               (fp-cols (at tup 5)))
+         (cond
+           ((not pk-ok)
+            (res/Err "mvc-dw-derive-schema: PK must be surrogate int with VIS-PUBLIC, PURP-CORE|PURP-ANALYTICS, req-consent=nil"))
+           ((fx< oidx 0)
+            (res/Err (cat "mvc-dw-derive-schema: mandatory i64 owner-field '" owner-name "' must be admitted for analytics")))
+           (t
+            (let* ((pschema (dbt/make-tableschema tid tname (dbt/tableschema-version db-schema)
+                                                  pk-name kcols nil (dbt/tableschema-sync-mode db-schema)))
+                   (fp (pol/privacy-sha256-hex (cat "mvc-dw-proj-v1|" (str tid) "|" tname "|" owner-name "|"
+                                    (if creq "1" "0") "|" (pol/privacy-policy-fingerprint policy)
+                                    fp-cols))))
+              (res/Ok (make-dwprojectionspec tid tname owner-name oidx creq kidxs pschema fp)))))))))
 
-  ;; Verify every projected column matches DwSchema 1:1 AND is STILL admitted by policy
-  ;; via extracted privacy-shared-export-allowed-core for PURP-ANALYTICS (2).
-  (def- check-cols-match-dw-and-policy ((cols (list dbt/ColDef)) (dw-sc dws/DwSchema)
-                                        (policy pol/PrivacyPolicy) (idx i64)) -> bool
-    (if (null cols)
-      (fx= idx (dws/dw-schema-col-count dw-sc))
-      (let* ((c (car cols))
-             (cname (dbt/coldef-name c))
-             (cidx (dws/dw-schema-col-idx dw-sc cname))
-             (rule (pol/privacy-policy-find-rule policy cname)))
-        (and (fx= cidx idx)
-             (not (null rule))
-             (pol/privacy-shared-export-allowed-core
-               (pol/fieldprivacyrule-vis rule) (pol/fieldprivacyrule-purposes rule)
-               0 (pol/PURP-ANALYTICS) 0)
-             (check-cols-match-dw-and-policy (cdr cols) dw-sc policy (fx+ idx 1))))))
-
-  ;; Collect projected column names for consent parity check.
+  ;; Collect projected names from last to first for the reverse schema walk.
   (def- col-names-loop ((cols (list dbt/ColDef)) (acc (list str))) -> (list str)
-    (if (null cols) (reverse acc) (col-names-loop (cdr cols) (cons (dbt/coldef-name (car cols)) acc))))
+    (if (null cols) acc (col-names-loop (cdr cols) (cons (dbt/coldef-name (car cols)) acc))))
 
-  ;; Validate DwProjectionSpec against BOTH PrivacyPolicy and live DwTable schema:
-  ;; checks table-id, owner-field name/ordinal, DwI64 owner column type, per-column policy
-  ;; admission (rejecting stale specs after policy tightening), and analytics-consent-req parity.
-  (def mvc-dw-validate-proj-spec ((policy pol/PrivacyPolicy) (proj DwProjectionSpec)
-                                  (dw-tbl dwc/DwTable)) -> (res/Result bool str)
-    (let* ((sc (dwc/dwtable-schema dw-tbl))
-           (sc-cols (dws/dwschema-cols sc))
+  ;; Verify each projected name against the column at the same position and its live policy rule.
+  (def- check-cols-match-dw-and-policy ((names (list str)) (cols (pvec dws/DwColDef)) (sc dws/DwSchema)
+                                        (policy pol/PrivacyPolicy) (idx i64)) -> bool
+    (if (null names)
+      (fx= idx -1)
+      (and (fx>= idx 0)
+           (let* ((name (car names))
+                  (rule (pol/privacy-policy-find-rule policy name)))
+             (and (equal name (dws/dwcoldef-name (pvec-ref cols idx)))
+                  (fx= (dws/dw-schema-col-idx sc name) idx)
+                  (not (null rule))
+                  (pol/privacy-shared-export-allowed-core
+                    (pol/fieldprivacyrule-vis rule) (pol/fieldprivacyrule-purposes rule)
+                    0 (pol/PURP-ANALYTICS) 0)
+                  (check-cols-match-dw-and-policy (cdr names) cols sc policy (fx- idx 1)))))))
+
+  ;; Report the first mismatch between the projection, live schema and policy.
+  (def- projection-error ((policy pol/PrivacyPolicy) (proj DwProjectionSpec) (sc dws/DwSchema)) -> (? str)
+    (let* ((sc-cols (dws/dwschema-cols sc))
            (oidx (dwprojectionspec-owner-col-idx proj))
            (of (pol/privacypolicy-owner-field policy))
-           (pcols (dbt/tableschema-cols (dwprojectionspec-projected-schema proj)))
-           (want-creq (pol/privacy-any-field-requires-consent-p policy (col-names-loop pcols nil)))
-           (owner-is-i64
-             (and (fx>= oidx 0) (fx< oidx (pvec-len sc-cols))
-                  (match (dws/dwcoldef-type (pvec-ref sc-cols oidx)) ((dws/DwI64) t) (_ nil)))))
+           (names (col-names-loop (dbt/tableschema-cols (dwprojectionspec-projected-schema proj)) nil)))
       (cond
         ((not (fx= (dwprojectionspec-table-id proj) (pol/privacypolicy-table-id policy)))
-         (res/Err "mvc-dw-validate: projection table-id mismatch with policy"))
+         "mvc-dw-validate: projection table-id mismatch with policy")
         ((not (equal (dwprojectionspec-owner-field proj) of))
-         (res/Err "mvc-dw-validate: projection owner-field mismatch with policy"))
+         "mvc-dw-validate: projection owner-field mismatch with policy")
         ((not (fx= (dws/dw-schema-col-idx sc of) oidx))
-         (res/Err "mvc-dw-validate: DwTable owner-col-idx mismatch with projection"))
-        ((not owner-is-i64)
-         (res/Err "mvc-dw-validate: DwTable owner column must have DwI64 type"))
-        ((not (eq (dwprojectionspec-analytics-consent-req proj) want-creq))
-         (res/Err "mvc-dw-validate: projection analytics-consent-req stale vs PrivacyPolicy"))
-        ((not (check-cols-match-dw-and-policy pcols sc policy 0))
-         (res/Err "mvc-dw-validate: DwTable columns violate validated DwProjectionSpec or PrivacyPolicy"))
-        (t (res/Ok t)))))
+         "mvc-dw-validate: DwTable owner-col-idx mismatch with projection")
+        ((not (and (fx>= oidx 0) (fx< oidx (pvec-len sc-cols))
+                   (match (dws/dwcoldef-type (pvec-ref sc-cols oidx)) ((dws/DwI64) t) (_ nil))))
+         "mvc-dw-validate: DwTable owner column must have DwI64 type")
+        ((not (eq (dwprojectionspec-analytics-consent-req proj)
+                  (pol/privacy-any-field-requires-consent-p policy names)))
+         "mvc-dw-validate: projection analytics-consent-req stale vs PrivacyPolicy")
+        ((not (check-cols-match-dw-and-policy names sc-cols sc policy (fx- (pvec-len sc-cols) 1)))
+         "mvc-dw-validate: DwTable columns violate validated DwProjectionSpec or PrivacyPolicy")
+        (t nil))))
+
+  ;; Validate a projection against the live table and current privacy policy.
+  (def mvc-dw-validate-proj-spec ((policy pol/PrivacyPolicy) (proj DwProjectionSpec)
+                                  (dw-tbl dwc/DwTable)) -> (res/Result bool str)
+    (let ((err (projection-error policy proj (dwc/dwtable-schema dw-tbl))))
+      (if (null err) (res/Ok t) (res/Err err))))
 
   ;; Gather projected column values from an original DbRow using col-indices.
   (def- project-row-vals-loop ((vals (vec dbt/DbVal)) (idxs (list i64)) (acc (list dbt/DbVal)))
@@ -281,34 +278,41 @@
         (chunk-row->pvec sc-cols cols (fx+ ci 1) nc r
                          (pvec-push acc (dwc/dw-col-val-at ty (pvec-ref cols ci) r))))))
 
-  ;; Gather eligible rows from one DwChunk into acc.
-  (def- filter-chunk-rows ((sc-cols (pvec dws/DwColDef)) (ch dwc/DwChunk) (r i64) (nr i64)
+  ;; Gather rows from a chunk whose owner data has the required physical type.
+  (def- filter-chunk-rows ((sc-cols (pvec dws/DwColDef)) (cols (pvec dwc/DwColChunk))
+                           (owners i64-vec) (valid (? i64-vec)) (r i64) (nr i64)
                            (proj DwProjectionSpec) (filter-owner-id i64)
                            (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
                            (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
     (if (fx>= r nr)
       acc
-      (let* ((cols (dwc/dwchunk-cols ch))
-             (oidx (dwprojectionspec-owner-col-idx proj))
-             (oid (dwc/dw-col-i64-at (pvec-ref cols oidx) r))
+      (let* ((oid (if (dwc/dw-valid-get valid r) (i64-vec-ref owners r) 0))
              (ok (and (row-analytics-eligible-p proj oid consent-lookup erased-lookup)
                       (or (fx<= filter-owner-id 0) (fx= oid filter-owner-id)))))
         (filter-chunk-rows
-          sc-cols ch (fx+ r 1) nr proj filter-owner-id consent-lookup erased-lookup
+          sc-cols cols owners valid (fx+ r 1) nr proj filter-owner-id consent-lookup erased-lookup
           (if ok (pvec-push acc (chunk-row->pvec sc-cols cols 0 (pvec-len cols) r (pvec-empty))) acc)))))
 
-  ;; Gather across all chunks of one DwStripe.
+  ;; Gather across one stripe, skipping empty chunks and non-i64 owner columns.
   (def- filter-stripe-chunks ((sc-cols (pvec dws/DwColDef)) (chs (pvec dwc/DwChunk)) (i i64) (n i64)
                               (proj DwProjectionSpec) (filter-owner-id i64)
                               (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
                               (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
     (if (fx>= i n)
       acc
-      (let ((ch (pvec-ref chs i)))
-        (filter-stripe-chunks
-          sc-cols chs (fx+ i 1) n proj filter-owner-id consent-lookup erased-lookup
-          (filter-chunk-rows sc-cols ch 0 (dwc/dwchunk-rows ch) proj filter-owner-id
-                             consent-lookup erased-lookup acc)))))
+      (let* ((ch (pvec-ref chs i))
+             (nr (dwc/dwchunk-rows ch))
+             (next
+               (if (fx<= nr 0)
+                 acc
+                 (let ((cols (dwc/dwchunk-cols ch)))
+                   (match (pvec-ref cols (dwprojectionspec-owner-col-idx proj))
+                     ((dwc/ChunkI64 owners valid)
+                      (filter-chunk-rows sc-cols cols owners valid 0 nr proj filter-owner-id
+                                         consent-lookup erased-lookup acc))
+                     (_ acc))))))
+        (filter-stripe-chunks sc-cols chs (fx+ i 1) n proj filter-owner-id
+                              consent-lookup erased-lookup next))))
 
   ;; Gather across all stripes of a DwTable.
   (def- filter-table-stripes ((sc-cols (pvec dws/DwColDef)) (sts (pvec dwc/DwStripe)) (i i64) (n i64)
@@ -317,10 +321,10 @@
                               (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
     (if (fx>= i n)
       acc
-      (let ((st0 (pvec-ref sts i)))
+      (let ((chs (dwc/dwstripe-chunks (pvec-ref sts i))))
         (filter-table-stripes
           sc-cols sts (fx+ i 1) n proj filter-owner-id consent-lookup erased-lookup
-          (filter-stripe-chunks sc-cols (dwc/dwstripe-chunks st0) 0 (pvec-len (dwc/dwstripe-chunks st0))
+          (filter-stripe-chunks sc-cols chs 0 (pvec-len chs)
                                 proj filter-owner-id consent-lookup erased-lookup acc)))))
 
   ;; Concrete materialized table pre-filter shared by WH AQL and ML matrix export.
@@ -328,12 +332,12 @@
                                  (dw-tbl dwc/DwTable) (filter-owner-id i64)
                                  (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool)))
       -> (res/Result dwc/DwTable str)
-    (match (mvc-dw-validate-proj-spec policy proj dw-tbl)
-      ((res/Err e) (res/Err e))
-      ((res/Ok _)
-       (let* ((sc (dwc/dwtable-schema dw-tbl))
-              (sts (dwc/dwtable-stripes dw-tbl))
-              (rows (filter-table-stripes (dws/dwschema-cols sc) sts 0 (pvec-len sts) proj
-                                          filter-owner-id consent-lookup erased-lookup (pvec-empty))))
-         (res/Ok (dwc/dw-build-table-from-rows (i64-vec-make 0 0) sc rows 0))))))
+    (let* ((sc (dwc/dwtable-schema dw-tbl))
+           (err (projection-error policy proj sc)))
+      (if (not (null err))
+        (res/Err err)
+        (let* ((sts (dwc/dwtable-stripes dw-tbl))
+               (rows (filter-table-stripes (dws/dwschema-cols sc) sts 0 (pvec-len sts) proj
+                                           filter-owner-id consent-lookup erased-lookup (pvec-empty))))
+          (res/Ok (dwc/dw-build-table-from-rows (i64-vec-make 0 0) sc rows 0))))))
 )
