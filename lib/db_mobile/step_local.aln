@@ -693,6 +693,16 @@
                                                       (pr/MvInt (qr/groupresult-heap-charged r0)))))))))))))
                (t (sl-vblk-err vc nil nil (sc/STATUS-BAD-REQUEST))))))))))
 
+  ;; Encode only what the app can see, for change detection: a row page (rows, has-more, next key), or values or groups.
+  ;; The handle, LSN, work and heap of the envelope can differ between two checks of the same result.
+  (def- live-visible-bytes ((env pr/Mv)) -> str
+    (match env
+      ((pr/MvList xs)
+       (sc/mv-ok-resp (pr/MvList (if (fx= (vec-len xs) 7)
+                                   (vec (vec-ref xs 2) (vec-ref xs 3) (vec-ref xs 4))
+                                   (vec (vec-ref xs 2))))))
+      (_ (sc/mv-ok-resp env))))
+
   ;; Execute amode=0 (row) query spec threading VerifiedCache and encoding ADMR directly.
   (def- exec-query-rows-direct-vc ((snap en/DbSnap) (sid qr/SnapId) (xs (vec pr/Mv)) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result str i64))
@@ -752,7 +762,7 @@
                                                        (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
                                (st0 (ss/core-commit-vr st vr)))
                           (with-status init-mv st0 (vv/vblkresult-val vr)
-                            (let ((enc (sc/mv-ok-resp init-mv)))
+                            (let ((enc (live-visible-bytes init-mv)))
                               (with-live sr st0 (lv/live-subscribe (ss/corestate-live st0) tids structs lsn enc)
                                 (let* ((sub-id (lv/subresult-id sr))
                                        (st1 (ss/core-state-with-live st0 (lv/subresult-registry sr)
@@ -796,7 +806,7 @@
                                                        (ss/r2extstate-verified-blocks (ss/corestate-r2 st))))
                                (st0 (ss/core-commit-vr st vr)))
                           (with-status res-mv st0 (vv/vblkresult-val vr)
-                            (let ((enc (sc/mv-ok-resp res-mv)))
+                            (let ((enc (live-visible-bytes res-mv)))
                               (with-live rr st0 (lv/live-reeval-check (ss/corestate-live st0) sub-id lsn enc)
                                 (let ((st1 (ss/core-state-with-live st0 (lv/reevalresult-registry rr)
                                                                     (ss/corestate-sub-specs st0))))
