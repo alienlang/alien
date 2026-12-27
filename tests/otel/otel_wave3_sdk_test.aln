@@ -214,9 +214,53 @@
     "    (and ok-env ok-ra ok-pctkey ok-unk ok-prog ok-inv ok-smug ok-pb-wt ok-rat ok-url (test-pure-clamps-and-unix-codec))))\n"
     "(def main () -> i64 (if (test-headers-and-ratios) 0 1))\n"))
 
-;; Run Test 1.
+;; One bad OTEL_RESOURCE_ATTRIBUTES value costs only that variable, while bad headers still reject the configuration.
+(def- env-fallback-src () -> str
+  (cat
+    "(import result :as res)\n"
+    "(import otel.env :as oenv)\n"
+    "(def check ((label str) (ok bool)) -> bool (if ok t (error (cat \"env fallback FAIL: \" label))))\n"
+    "(def pairs-65 ((i i64) (s str)) -> str (if (fx>= i 65) s (pairs-65 (fx+ i 1) (cat s \"k\" (str i) \"=v,\"))))\n"
+    ";; A configuration whose other variables are all set, with the given protocol, resource list and headers.\n"
+    "(def full ((proto str) (attrs str) (hdrs str)) -> (res/Result oenv/OtelConfig str)\n"
+    "  (oenv/otel-config-from-env-map\n"
+    "    (map \"OTEL_RESOURCE_ATTRIBUTES\" attrs \"OTEL_EXPORTER_OTLP_HEADERS\" hdrs \"OTEL_EXPORTER_OTLP_PROTOCOL\" proto\n"
+    "         \"OTEL_SERVICE_NAME\" \"svc\" \"OTEL_TRACES_SAMPLER\" \"traceidratio\" \"OTEL_TRACES_SAMPLER_ARG\" \"0.25\"\n"
+    "         \"OTEL_EXPORTER_OTLP_TIMEOUT\" \"2500\" \"OTEL_BSP_MAX_QUEUE_SIZE\" \"77\" \"OTEL_SDK_DISABLED\" \"true\")))\n"
+    "(def survives ((proto str) (attrs str)) -> bool\n"
+    "  (match (full proto attrs \"x-auth=tok%201\") ((res/Err _) nil) ((res/Ok c)\n"
+    "    (and (equal (oenv/otelconfig-service-name c) \"svc\") (equal (oenv/otelconfig-protocol c) proto)\n"
+    "         (equal (oenv/otelconfig-headers c) (list (cons \"x-auth\" \"tok 1\")))\n"
+    "         (equal (oenv/otelconfig-sampler c) \"traceidratio\") (equal (oenv/otelconfig-sampler-arg c) \"0.25\")\n"
+    "         (fx= (oenv/otelconfig-timeout-ms c) 2500) (fx= (oenv/otelconfig-bsp-max-queue-size c) 77)\n"
+    "         (oenv/otelconfig-sdk-disabled c)\n"
+    "         (equal (oenv/otelconfig-resource-attrs c) (list (cons \"service.name\" \"svc\")))))))\n"
+    ";; attrs fails in the parser with msg, and the environment reader drops it whole.\n"
+    "(def bad-attrs ((attrs str) (msg str)) -> bool\n"
+    "  (check (cat \"parser error \" msg) (equal (oenv/otel-parse-resource-attrs attrs) (res/Err msg)))\n"
+    "  (check (cat \"other settings, http, \" msg) (survives \"http/protobuf\" attrs))\n"
+    "  (check (cat \"other settings, grpc, \" msg) (survives \"grpc\" attrs))\n"
+    "  (check (cat \"no service name, \" msg)\n"
+    "    (equal (oenv/otel-config-from-env-map (map \"OTEL_RESOURCE_ATTRIBUTES\" attrs)) (res/Ok (oenv/otel-config-default))))\n"
+    "  (check (cat \"bad header value beside \" msg)\n"
+    "    (equal (full \"http/protobuf\" attrs \"x-auth=%ZZ\") (res/Err \"malformed-percent-encoding\"))))\n"
+    "(def main () -> i64\n"
+    "  (bad-attrs \"region=west,a%ZZ=1\" \"malformed-percent-encoding\")\n"
+    "  (bad-attrs \"service.name=lost,region=%2\" \"malformed-percent-encoding\")\n"
+    "  (bad-attrs \"region=west,invalid\" \"malformed-env-kv-pair\")\n"
+    "  (bad-attrs \"=v,region=west\" \"malformed-env-kv-pair\")\n"
+    "  (bad-attrs (pairs-65 0 \"\") \"too-many-resource-attrs\")\n"
+    "  (check \"header without =\" (equal (full \"grpc\" \"a=1\" \"x-auth\") (res/Err \"malformed-env-kv-pair\")))\n"
+    "  (check \"forbidden header\" (equal (full \"http/protobuf\" \"a=1\" \"host=x\") (res/Err \"forbidden-otlp-header\")))\n"
+    "  0)\n"))
+
+;; Run Test 1, with the environment fallback rules in all three build modes.
 (def- test-env-and-headers ((dir str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
-  (compile-run-zero dir "env_test" (env-test-src) (list "--strict-types") "w3-env-url-ratio-and-anti-smuggling" st))
+  (let* ((src (env-fallback-src))
+         (s1 (compile-run-zero dir "env_test" (env-test-src) (list "--strict-types") "w3-env-url-ratio-and-anti-smuggling" st))
+         (s2 (compile-run-zero dir "env_fb_o1" src (list "--strict-types" "-O1") "w3-env-fallback-o1" s1))
+         (s3 (compile-run-zero dir "env_fb_o2" src (list "--strict-types" "-O2") "w3-env-fallback-o2" s2)))
+    (compile-run-zero dir "env_fb_gc" src (list "--strict-types" "-O2" "--gc-size" "65536") "w3-env-fallback-gc64k" s3)))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 2: SyncTracerProvider(!e) + Golden PB Wire Decode + >16 Sub-Batches + Stale Handle
