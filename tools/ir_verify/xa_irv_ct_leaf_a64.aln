@@ -178,7 +178,8 @@
 
 ;; Loads and stores: unsigned offset, unscaled immediate, and register offset single registers, signed-offset
 ;; pairs, plus shim-restricted `ldar`/`ldarb` (op 24), `ldaxr`/`stlxr` (op 23), and 64-bit `stp-pre`/`ldp-post`
-;; (op 22, enforced by `xcl-shim-step-op`); literal loads, unprivileged/other writebacks, and structure loads fail closed.
+;; (op 22, enforced by `xcl-shim-step-op`), and the HW-leaf-only ops 25 (post-index Q-pair load) and 26 (literal load)
+;; admitted by `xcl-parts-ok-p`; unprivileged/other writebacks and structure loads fail closed.
 (def xcl-a64-ls ((w i64))
   (let* ((rt (fxand w 31))
          (rn (xcl-ab w 5 5))
@@ -194,7 +195,12 @@
        (xcl-ins 4 23 keys (list rn) nil -1 "ldaxr"))
       ((fx= (fxand w 4292934656) 3355507712)
        (xcl-ins 4 23 (xcl-az (xcl-ab w 16 5)) (cons rn keys) nil -1 "stlxr"))
-      ((fx= (fxand w 989855744) 402653184) (xcl-bad 4 "pc-relative literal load (inline data in .text)"))
+      ;; Op 26, 64-bit `ldr xt, label` (slot 9 = byte distance to the literal); other widths fail closed.
+      ((fx= (fxand w 989855744) 402653184)
+       (let ((txt "pc-relative literal load (inline data in .text)"))
+         (if (not (fx= (fxand w 4278190080) 1476395008)) (xcl-bad 4 txt)
+           (vec-set (vec-set (xcl-ins 4 26 keys nil nil -1 txt) 9 (fx* 4 (xcl-asx (xcl-ab w 5 19) 19)))
+             10 (list (xcl-ins 4 1 keys nil (vec -2 -1 0 8 1 1) -1 "ldr literal"))))))
       ((fx= (fxand w 989855744) 956301312)
        (let ((wl (xcl-als-wl size v opc)))
          (if (null wl) (xcl-bad 4 "unmodeled load/store")
@@ -225,6 +231,11 @@
             (vec-set (vec-set (xcl-ins 4 22 (if ld ks nil) (if ld nil ks) (vec rn -1 0 16 (if ld 1 2) 1) -1 "ldp/stp-wb")
                        9 (fx* (xcl-asx (xcl-ab w 15 7) 7) wd))
               10 (vec rt rt2)))
+           ;; Op 25, `ldp qt, qt2, [xn], #imm`: the plain pair load at [xn], then xn := xn + imm.
+           ((and (fx= v 1) (fx= o2 2) (fx= m 1) ld (not (fx= rn 31)) (not (fx= rt rt2)))
+            (vec-set (xcl-ins 4 25 (cons rn ks) (list rn) nil -1 "ldp-post q (writeback)")
+              10 (list (xcl-ins 4 0 ks nil (vec rn -1 0 32 1 1) -1 "ldp/stp")
+                       (vec-set (xcl-ins 4 11 (list rn) (list rn) nil -1 "add") 9 (fx* (xcl-asx (xcl-ab w 15 7) 7) 16)))))
            ((or (fx= m 1) (fx= m 3) (fx= o2 3) (and (fx= v 0) (fx= o2 1)))
             (xcl-bad 4 "unmodeled load/store pair (writeback)"))
            (t (let ((ins (xcl-ins 4 0 (if ld ks nil) (if ld nil ks)
@@ -391,10 +402,6 @@
     ;; Loading a secret ECB schedule word into x1 requires overwriting it before returning.
     (list "aarch64" "0b0040f9 610140b9 c0035fd6" nil "secret left in x1" "rt_aead_aes128_ecb_hw")
     (list "aarch64" "0b0040f9 610140b9 010080d2 c0035fd6" t "" "rt_aead_aes128_ecb_hw")
-    (list "aarch64" "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6"
-      t "" "rt_aead_chacha20_avx2")
-    (list "aarch64" "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6"
-      nil "conditional branch on secret data" "rt_aead_chacha20_avx2")
     (list "aarch64" "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6" nil "conditional branch on secret data")
     (list "aarch64" "ff0304d1 021080d2 e20300f9 e1038039 0000c03d e06ba13c 00e4006f e003803d e007803d e00b803d e00f803d e013803d e017803d e01b803d e01f803d e023803d ff030491 c0035fd6" nil "unbounded offset")
     (list "aarch64" "ff4300d1 0000c03d e003803d 00e4006f e003803d e10b8039 ff430091 410000b4 c0035fd6 c0035fd6" t "")
@@ -433,6 +440,34 @@
     (list "x86-64" "488b0f 48d3e0 c3" nil "secret variable shift count")
     (list "x86-64" "b903000000 488b07 48d3e0 c3" t "")
     (list "aarch64" "020040f9 2020c29a c0035fd6" nil "secret variable shift count")
+    ;; Post-index Q-pair load: both registers hold secrets, the base is checked before it moves and moves by exactly #imm.
+    (list "aarch64" "2004c2ac 00e4006f 01e4006f c0035fd6" t "")
+    (list "aarch64" "2004c2ac 00e4006f c0035fd6" nil "secret left in v1")
+    (list "aarch64" "020040f9 4004c2ac 00e4006f 01e4006f c0035fd6" nil "secret-indexed memory access")
+    (list "aarch64" "020040f9 2100028b 2004c2ac 00e4006f 01e4006f c0035fd6" nil "secret-indexed memory access")
+    (list "aarch64" "ff0301d1 0200c03d e1030091 2004c1ac 2200803d 00e4006f 01e4006f 02e4006f e20b803d ff030191 c0035fd6" t "")
+    (list "aarch64" "ff0301d1 0200c03d e1030091 2004c1ac 2200803d 00e4006f 01e4006f 02e4006f e203803d ff030191 c0035fd6" nil "stack cells hold secret")
+    (list "aarch64" "ff8300d1 e1030091 2004c1ac 2000c03d 00e4006f 01e4006f ff830091 c0035fd6" nil "outside the allocated frame")
+    ;; The secret v0:v1 pair is reloaded from the stack: the upper 16 bytes are part of the load.
+    (list "aarch64" "ff8300d1 0200c03d ff7f00a9 e207803d e1030091 2004c1ac 233c084e 230000b4 00e4006f 01e4006f 02e4006f ff7f01a9 ff830091 c0035fd6"
+      nil "conditional branch on secret data")
+    ;; Every other writeback pair stays unmodeled: sp base, pre-index, store, GPR pair, D pair and
+    ;; (unpredictable) equal targets.
+    (list "aarch64" "e007c1ac c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "2004c2ad c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "200482ac c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "220cc1a8 c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "2000c2ac c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "ff8300d1 e007c1ac 00e4006f 01e4006f c0035fd6" nil "unmodeled load/store pair (writeback)")
+    (list "aarch64" "2004c26c c0035fd6" nil "unmodeled load/store pair (writeback)")
+    ;; The load comes before the base update: the first 32 bytes of the frame are read, which hold a secret here and fit alone.
+    (list "aarch64" "ff0301d1 0200c03d e203803d ff7f01a9 ff7f02a9 ff7f03a9 e1030091 2004c1ac 033c084e 230000b4 00e4006f 01e4006f 02e4006f e203803d ff030191 c0035fd6"
+      nil "conditional branch on secret data")
+    (list "aarch64" "ff8300d1 e1030091 2004c1ac 00e4006f 01e4006f ff830091 c0035fd6" t "")
+    ;; Without an ELF image no literal target is known to be public (`xcl-envp-selftest-ok-p` has the accepted cases).
+    (list "aarch64" "09800058 290000b4 c0035fd6" nil "literal load" "rt_aead_hw_probe")
+    (list "aarch64" "09800058 c0035fd6" nil "literal load")
+    (list "aarch64" "09800058 c0035fd6" nil "literal load" "rt_sha256_blocks_shani")
     (list "aarch64" "010040f9 620080d2 2020c29a c0035fd6" t "")))
 
 ;; True when some message of errs contains needle.
@@ -588,6 +623,7 @@
                    (aud "aarch64" "090040f9 490000b5 c0035fd6 c0035fd6" "conditional branch on secret data")
                    (aud "aarch64" "e90b40f9 c0035fd6" "stack access outside the allocated frame")
                    (aud "aarch64" "00008092 c0035fd6" "no reachable call or tail-jump")
+                   (aud "aarch64" "2004c2ac c0035fd6" "ldp-post q (writeback): forbidden or unmodeled instruction")
                    (aud "aarch64" "1c0080d2 c0035fd6" "TC-free shim must not read or write x28/x18"))))
     (and pol-ok wb-ok r-ok neg-ok (xcl-shim-guarded-bnd-selftest-ok-p))))
 
@@ -789,6 +825,11 @@
       ((not (xcl-shim-r3-selftest-ok-p)) (cons nil "xcl shim R3 tc-save token / CATCH_REC offset regression"))
       ((not (xcl-shim-guarded-selftest-ok-p smap)) (cons nil "xcl shim guarded ZC fast-shim policy regression"))
       ((not (xcl-bsearch-and-maps-ok-p emap smap)) (cons nil "xcl bsearch / single-source map coverage regression"))
+      ((not (xca-movk-selftest-ok-p)) (cons nil "xca movk kept-range facts regression"))
+      ((not (xcl-envp-elf-selftest-ok-p)) (cons nil "xcl envp slot in ELF images regression"))
+      ((not (xcl-pin-rela-selftest-ok-p)) (cons nil "xcl relocation in a pinned leaf regression"))
+      ((not (xcl-pin-selftest-ok-p)) (cons nil "xcl pinned leaf regression"))
+      ((not (xcl-envp-selftest-ok-p)) (cons nil "xcl envp slot / probe literal load regression"))
       (t (xcl-selftest-loop (xcl-unit-cases) 0 emap smap)))))
 
 ;;; ============================================================================
