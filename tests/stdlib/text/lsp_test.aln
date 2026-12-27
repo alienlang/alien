@@ -1295,13 +1295,33 @@
          (check "completion omits names of a module without exports" (not (th/contains? comp-n "noexp/bar")))
          (check "completion omits an unexported :only name" (not (th/contains? comp-only "f/baz"))))))
 
+;; A data declaration generates a type predicate, a predicate per constructor and an accessor per constructor
+;; field, and modules export those names. The indexer must know them, just as it knows the struct-derived names.
+(def- test-data-derived () -> bool
+  (let* ((m-src "(module m (export Option None Some option-p none-p some-p some-val)\n  ;; An option.\n  (data (Option a) (None) (Some (val a))))\n")
+         (ix (lsp/index-source m-src))
+         (u "file:///w/derived.aln")
+         (s "(import m :as m)\n(def r ((o (m/Option i64))) -> i64 (if (m/some-p o) (m/some-val o) 0))\n")
+         (srv0 (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc u s)))))
+         (srv (lsp/server-add-module srv0 "m" "/lib/m.aln" m-src))
+         (comp (ask srv (req 5 "textDocument/completion" (tdp u 1 42)))))
+    (and (check-eq "data derived type predicate" "data-pred" (lsp/def-kind (the-def ix "option-p")))
+         (check-eq "data derived ctor predicate" "ctor-pred" (lsp/def-kind (the-def ix "none-p")))
+         (check-eq "data derived accessor" "ctor-field" (lsp/def-kind (the-def ix "some-val")))
+         (check-eq "data doc carried" "An option." (lsp/def-doc (the-def ix "option-p")))
+         (check-has "hover exported ctor predicate" (ask srv (req 2 "textDocument/hover" (tdp u 1 44))) "(some-p v) -> bool")
+         (check-has "definition of exported accessor" (ask srv (req 3 "textDocument/definition" (tdp u 1 58))) "\"uri\":\"file:///lib/m.aln\"")
+         (check-has "completion includes derived accessor" comp "\"label\":\"m/some-val\"")
+         (check-has "completion includes derived predicate" comp "\"label\":\"m/some-p\"")
+         (check "no invented data updater" (match (lsp/index-lookup ix "some-with-val") ((r/None) t) (_ nil))))))
+
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
-           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only) (test-export-visibility)
+           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only) (test-export-visibility) (test-data-derived)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

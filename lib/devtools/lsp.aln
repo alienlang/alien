@@ -79,7 +79,7 @@
   ;; Indexer accumulator: definitions (reversed), flat name table, imports and exports (reversed), module name.
   (struct Ix (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str))
 
-  ;; Index of one source: definition tree, flat name table (with derived struct names), imports, exports, declared
+  ;; Index of one source: definition tree, flat name table (with derived struct and data names), imports, exports, declared
   ;; module, tokens, forms, reader error, reader/try-parse-lisp disagreement ("" when they agree), form count.
   (struct Index (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str)
     (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64))
@@ -747,50 +747,52 @@
          (r/Some (make-def (sx-sym nm) head 12 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm) sig
                            (string-join (cdr he) " ") doc cont nil))))))
 
-  ;; Field children of a struct: bare names or (name Type) specs.
-  (def- struct-fields ((s str) (xs (list Sx)) (tname str) (doc str) (cont str) (acc (list Def))) -> (list Def)
+  ;; Children of a declaration: struct or constructor fields (bare names or (name Type) specs), or, when ctor
+  ;; holds, the constructors of a data type with their fields beneath them.
+  (def- child-defs ((s str) (xs (list Sx)) (doc str) (cont str) (ctor bool) (acc (list Def))) -> (list Def)
     (if (null xs)
       (reverse acc)
       (match (name-node (car xs))
-        ((r/None) (struct-fields s (cdr xs) tname doc cont acc))
+        ((r/None) (child-defs s (cdr xs) doc cont ctor acc))
         ((r/Some nm)
-         (struct-fields s (cdr xs) tname doc cont
-           (cons (make-def (sx-sym nm) "field" 8 (sx-start (car xs)) (sx-end (car xs)) (sx-start nm) (sx-end nm)
-                           (form-text s (car xs)) "" doc cont nil)
-                 acc))))))
-
-  ;; Constructor children of a data type: (Ctor fields...) or a bare Ctor.
-  (def- data-ctors ((s str) (xs (list Sx)) (doc str) (cont str) (acc (list Def))) -> (list Def)
-    (if (null xs)
-      (reverse acc)
-      (match (name-node (car xs))
-        ((r/None) (data-ctors s (cdr xs) doc cont acc))
-        ((r/Some nm)
-         (data-ctors s (cdr xs) doc cont
-           (cons (make-def (sx-sym nm) "ctor" 22 (sx-start (car xs)) (sx-end (car xs)) (sx-start nm) (sx-end nm)
-                           (form-text s (car xs)) "" doc cont nil)
+         (child-defs s (cdr xs) doc cont ctor
+           (cons (make-def (sx-sym nm) (if ctor "ctor" "field") (if ctor 22 8) (sx-start (car xs)) (sx-end (car xs))
+                           (sx-start nm) (sx-end nm) (form-text s (car xs)) "" doc cont
+                           (if ctor (child-defs s (cdr (sx-kids (car xs))) doc cont nil nil) nil))
                  acc))))))
 
   ;; Names a struct generates (make-T, T-p, T-field and T-with-field) as lookup entries.
   (def- struct-derived ((d Def) (fields (list Def)) (acc (list Def))) -> (list Def)
     (let ((lo (string-downcase (def-name d))))
-      (struct-derived-fields lo fields
+      (derived-fields lo fields t
         (cons (derive d (cat "make-" lo) "struct-ctor" 9 (def-ns d) (def-ne d)
                 (cat "(make-" lo (field-params fields nil) ") -> " (def-name d)))
               (cons (derive d (cat lo "-p") "struct-pred" 12 (def-ns d) (def-ne d) (cat "(" lo "-p v) -> bool")) acc)))))
 
-  ;; Accessor and updater entries for each field.
-  (def- struct-derived-fields ((lo str) (fields (list Def)) (acc (list Def))) -> (list Def)
+  ;; Names a data type generates (T-p, Ctor-p and Ctor-field; constructors have no updaters) as lookup entries.
+  (def- data-derived ((d Def) (ctors (list Def)) (acc (list Def))) -> (list Def)
+    (if (null ctors)
+      (let ((lo (string-downcase (def-name d))))
+        (cons (derive d (cat lo "-p") "data-pred" 12 (def-ns d) (def-ne d) (cat "(" lo "-p v) -> bool")) acc))
+      (let* ((c (car ctors)) (lo (string-downcase (def-name c))))
+        (data-derived d (cdr ctors)
+          (derived-fields lo (def-kids c) nil
+            (cons (derive c (cat lo "-p") "ctor-pred" 12 (def-ns c) (def-ne c) (cat "(" lo "-p v) -> bool")) acc))))))
+
+  ;; Accessor entries for each field, plus updater entries when upd holds (structs only).
+  (def- derived-fields ((lo str) (fields (list Def)) (upd bool) (acc (list Def))) -> (list Def)
     (if (null fields)
       acc
       (let* ((fd (car fields))
              (fname (def-name fd)))
-        (struct-derived-fields lo (cdr fields)
-          (cons (derive fd (cat lo "-" fname) "struct-field" 8 (def-ns fd) (def-ne fd)
+        (derived-fields lo (cdr fields) upd
+          (cons (derive fd (cat lo "-" fname) (if upd "struct-field" "ctor-field") 8 (def-ns fd) (def-ne fd)
                   (cat "(" lo "-" fname " v) ; field " (def-sig fd)))
-                (cons (derive fd (cat lo "-with-" fname) "struct-update" 6 (def-ns fd) (def-ne fd)
-                        (cat "(" lo "-with-" fname " v new) ; field " (def-sig fd)))
-                      acc))))))
+                (if upd
+                  (cons (derive fd (cat lo "-with-" fname) "struct-update" 6 (def-ns fd) (def-ne fd)
+                          (cat "(" lo "-with-" fname " v new) ; field " (def-sig fd)))
+                        acc)
+                  acc))))))
 
   ;; Space-prefixed field names for a constructor signature (linear in field count via cat-rev).
   (def- field-params ((fields (list Def)) (acc (list str))) -> str
@@ -833,7 +835,7 @@
                ((r/Some nm)
                 (let* ((d0 (make-def (sx-sym nm) "struct" 23 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
                                      (form-text s f) "" doc cont nil))
-                       (fields (struct-fields s (cdr (cdr kids)) (sx-sym nm) doc cont nil))
+                       (fields (child-defs s (cdr (cdr kids)) doc cont nil nil))
                        (d (make-def (def-name d0) "struct" 23 (def-s d0) (def-e d0) (def-ns d0) (def-ne d0) (def-sig d0)
                                     "" doc cont fields)))
                   (ix-add ix d (struct-derived d fields nil))))))
@@ -841,10 +843,8 @@
              (match (name-node nmx)
                ((r/None) ix)
                ((r/Some nm)
-                (let ((ctors (data-ctors s (cdr (cdr kids)) doc cont nil)))
-                  (ix-add ix (make-def (sx-sym nm) "data" 10 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm)
-                                       (form-text s f) "" doc cont ctors)
-                          ctors)))))
+                (let* ((ctors (child-defs s (cdr (cdr kids)) doc cont t nil)) (d (make-def (sx-sym nm) "data" 10 (sx-start f) (sx-end f) (sx-start nm) (sx-end nm) (form-text s f) "" doc cont ctors)))
+                  (ix-add ix d (append ctors (data-derived d ctors nil)))))))
             ((equal head "type")
              (match (name-node nmx)
                ((r/None) ix)
