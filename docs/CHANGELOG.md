@@ -104,6 +104,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The parallel handoff test accounts for transparent huge pages faulted during pool startup and keeps its
   30 MiB budget for the measured batch run. The AArch64 ACR mobile test builds and audits objects without a
   glibc cross sysroot and fails closed if a partial sysroot or toolchain fails.
+- **Typed Alien-S refuses `--hidden` on Windows:** COFF has no hidden visibility, but
+  `--alien-s --target win64 --hidden` used to accept the flag and ignore it. It now stops with the error that stock and
+  `--lib` builds give and writes no file. A build that passed the flag gets the same object by leaving it out.
 - **AAudio core policy moved to Typed Alien-S:** Callback plans, chunk and capture routing, telemetry and
   plain lifecycle state now live in `adsp_aaudio_core_leaf_s.aln`, leaving the C file as the indirect-call
   and atomics shell that Typed Alien-S still needs. The extra hidden object costs 4,584 bytes on Android

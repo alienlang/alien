@@ -343,9 +343,9 @@ compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap 
 public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17, and the
 hot-swap rack keeps `ADSP_SWAP_USE_SHIM_S` off. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
 and includes the generated headers, so the build links real leaf objects compiled with
-`--target x86-64-windows`. The Linux interposer has the same shape in miniature: a build with
-`ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` and `adsp_rt_interpose_leaf_s.h` from the arena and
-dispatch leaf modules (the full command is at the top of `adsp_rt_interpose.c`). The standalone build uses
+`--target x86-64-windows` and without `--hidden`, which COFF doesn't have. The Linux interposer has the same
+shape in miniature: a build with `ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` and
+`adsp_rt_interpose_leaf_s.h` from the arena and dispatch leaf modules (the full command is at the top of `adsp_rt_interpose.c`). The standalone build uses
 inline copies below the C file's `_FORTIFY_SOURCE` undef. Keeping the copies out of the public header lets
 callers force-include that header before the C file. The unpinned Linux comparison measured about 17.1 ns
 per outside-callback `malloc`/`free` pair with the new linked dispatch leaves versus 13.4 ns before

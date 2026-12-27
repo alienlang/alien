@@ -2217,7 +2217,7 @@
                     (xa-fs-s3-build-elf-manifest (xa-tgt-name td) leaf-align (vec-ref cfg 21) lay oob-off is-x64 ro-pack (cdr elf-pair))))
          (want-sym (and (stringp emit-sym) (fx> (len emit-sym) 0)))
          (outs nil)
-         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves (if (and w64 hidden-p) 'w64 hidden-p) size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
+         (outs (if (stringp emit-hdr) (cons (cons emit-hdr (xa-fs-build-header emit-hdr structs leaves hidden-p size-t-p (vec-ref cfg 34) (not is-x64))) outs) outs))
          (outs (if (stringp emit-mir)
                  (cons (cons emit-mir (xa-fs-s3-mir (if w64 (xa-w64-mir w-ps leaves lfuncs ext-leaves (nth 1 ro-pack)) (xa-fs-build-mir isa prepped leaves lfuncs ext-leaves (cdr (vec-ref cfg 27)) (or (vec-ref cfg 35) (vec-ref cfg 37)) smap-p elf-man)) ro-pack)) outs)
                  outs))
