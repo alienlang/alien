@@ -431,7 +431,7 @@
                ((fx= c 2) (stop cx fr es (cat (sc/node-loc nd) "/uniqueItems") "maxSteps" "validation exceeds max-steps" 0))
                (t (fail-ck cx nd fr s1 es ann "uniqueItems" "array items are not unique")))))
       ((sc/KRequired names) (v-required cx nd names inst fr steps es ann))
-      ((sc/KDepReq keys reqs) (match inst ((jp/JObj m) (depreq-loop cx nd keys reqs 0 m fr steps es ann 1)) (_ (values 1 steps ann es))))
+      ((sc/KDepReq keys reqs kw) (match inst ((jp/JObj m) (depreq-loop cx nd kw keys reqs 0 m fr steps es ann 1)) (_ (values 1 steps ann es))))
       (_ (values 2 steps ann es))))
 
   ;; Dispatches one compound keyword check.
@@ -649,18 +649,18 @@
       (vn cx id (jp/JStr (car mks)) (make-fr (fr-ip fr) nil (fr-scope fr) (fr-coll fr)) (fx+ depth 1) nil steps es
           (cons (VKNames id (cdr mks) fr depth ann ok) ks))))
 
-  ;; Checks the dependency lists of present keys from i.
-  (def- depreq-loop ((cx VCx) (nd sc/Node) (keys (vec str)) (reqs (vec (vec str))) (i i64) (m (map str jp/JVal)) (fr Fr)
+  ;; Checks the dependency lists of present keys from i, reporting failures under keyword kw.
+  (def- depreq-loop ((cx VCx) (nd sc/Node) (kw str) (keys (vec str)) (reqs (vec (vec str))) (i i64) (m (map str jp/JVal)) (fr Fr)
                      (steps i64) (es Errs) (ann Ann) (ok i64)) -> VRes
     (cond
       ((fx>= i (len keys)) (values ok steps ann es))
-      ((not (has m (at keys i))) (depreq-loop cx nd keys reqs (fx+ i 1) m fr steps es ann ok))
+      ((not (has m (at keys i))) (depreq-loop cx nd kw keys reqs (fx+ i 1) m fr steps es ann ok))
       (t
        (bind ((v i64) (s1 i64) (a1 Ann) (e1 Errs))
-             (req-loop cx nd (at reqs i) 0 m fr (fx- steps (len (at reqs i))) es ann 1 "dependentRequired" (at keys i))
+             (req-loop cx nd (at reqs i) 0 m fr (fx- steps (len (at reqs i))) es ann 1 kw (at keys i))
          (cond
            ((and (fx= v 0) (not (fr-coll fr))) (values 0 s1 a1 e1))
-           (t (depreq-loop cx nd keys reqs (fx+ i 1) m fr s1 e1 a1 (if (fx= v 0) 0 ok))))))))
+           (t (depreq-loop cx nd kw keys reqs (fx+ i 1) m fr s1 e1 a1 (if (fx= v 0) 0 ok))))))))
 
   ;; Applies each present key's dependent schema starting at i.
   (def- v-depsch-loop ((cx VCx) (keys (vec str)) (ids (vec i64)) (i i64) (m (map str jp/JVal)) (inst jp/JVal) (fr Fr)
@@ -904,7 +904,7 @@
       ((sc/KFormat name) (match inst ((jp/JStr x) (pk (fx- steps (fx+ 1 (fxshr (len x) 4))) (if (fmt/format-check name x) 0 1))) (_ (pk steps 0))))
       ((sc/KCount op n) (pk steps (if (sc/count-ok? op n (sc/count-of inst)) 0 1)))
       ((sc/KUnique) (fv-unique inst steps))
-      ((sc/KDepReq keys reqs) (match inst ((jp/JObj m) (sc/fv-depreq keys reqs 0 m steps)) (_ (pk steps 0))))
+      ((sc/KDepReq keys reqs _) (match inst ((jp/JObj m) (sc/fv-depreq keys reqs 0 m steps)) (_ (pk steps 0))))
       (_ 2)))
 
   ;; Direct-style single check returning packed (steps<<2 | code) with zero heap allocations at depth <= 20.
