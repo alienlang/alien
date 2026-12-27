@@ -126,16 +126,19 @@
 (def live-out-allowed-p (host live-out)
   (or (null live-out) (not (equal host "aarch64-apple-darwin"))))
 
-;; Reject empty or multi-token compiler values before lookup so sh/exec-cmd never splits or mis-resolves them.
+;; Allow executable slash paths containing spaces; reject empty or non-executable multi-token compiler values.
 (def resolve-cc-value (raw) (!fs-ro !exec)
-  (cond
-    ((fx= (len raw) 0) (cons nil "DARWIN_CC/CC is empty"))
-    ((or (not (fx= (string-find raw " " 0) -1)) (not (fx= (string-find raw "\t" 0) -1)))
-     (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
-    ((not (fx= (string-find raw "/" 0) -1))
-     (if (sh/exec-p raw) (cons t raw) (cons nil (cat "compiler not executable: " raw))))
-    (t (let ((w (sh/which raw)))
-         (if (stringp w) (cons t w) (cons nil (cat "compiler not found in PATH: " raw)))))))
+  (let ((has-ws (or (not (fx= (string-find raw " " 0) -1)) (not (fx= (string-find raw "\t" 0) -1)))))
+    (cond
+      ((fx= (len raw) 0) (cons nil "DARWIN_CC/CC is empty"))
+      ((not (fx= (string-find raw "/" 0) -1))
+       (cond
+         ((sh/exec-p raw) (cons t raw))
+         (has-ws (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
+         (t (cons nil (cat "compiler not executable: " raw)))))
+      (has-ws (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
+      (t (let ((w (sh/which raw)))
+           (if (stringp w) (cons t w) (cons nil (cat "compiler not found in PATH: " raw))))))))
 
 ;; Resolve the Darwin C linker driver, preferring DARWIN_CC over CC (matching Makefile).
 (def resolve-darwin-cc () (!fs-ro !exec)
@@ -301,26 +304,43 @@
                      (str bytes) " B total); run make assemble"))
          0)))))
 
-;; Run unit checks for host-gen-target, Darwin --live-out gating, and compiler-token validation.
-(def self-test () (!io !fs-ro !exec)
-  (let ((host-ok (and (equal (host-gen-target "Linux" "x86_64") "x86-64")
-                      (equal (host-gen-target "Linux" "aarch64") "aarch64")
-                      (equal (host-gen-target "Linux" "arm64") "aarch64")
-                      (equal (host-gen-target "Darwin" "arm64") "aarch64-apple-darwin")
-                      (equal (host-gen-target "Darwin" "aarch64") "aarch64-apple-darwin")
-                      (null (host-gen-target "Darwin" "x86_64"))
-                      (null (host-gen-target "Linux" "riscv64"))
-                      (null (host-gen-target "" ""))))
-        (live-ok (and (live-out-allowed-p "x86-64" "/tmp/live")
-                      (live-out-allowed-p "aarch64" "/tmp/live")
-                      (live-out-allowed-p "aarch64-apple-darwin" nil)
-                      (not (live-out-allowed-p "aarch64-apple-darwin" "/tmp/live"))))
-        (cc-ok (and (not (car (resolve-cc-value "")))
-                    (not (car (resolve-cc-value "clang -arch arm64")))
-                    (not (car (resolve-cc-value "/nonexistent/alien-cc-probe")))
-                    (car (resolve-cc-value "sh")))))
-    (if (and host-ok live-ok cc-ok)
-      (progn (print "[PASS] run_air_m4b_gen_templates self-test (16 cases)") 0)
+;; Verify resolve-cc-value accepts an executable inside a directory whose path contains spaces.
+(def cc-space-path-ok () (!fs !fs-ro !exec)
+  (let ((td (sh/mktemp-dir "cc-space")))
+    (if (null td)
+      nil
+      (let* ((dir (cat td "/dir with space"))
+             (bin (cat dir "/cc"))
+             (_mk (sh/mkdir-p dir))
+             (_wr (bytes-write-file "#!/bin/sh\nexit 0\n" bin 493))
+             (ok (equal (resolve-cc-value bin) (cons t bin))))
+        (sh/rm-rf td)
+        ok))))
+
+;; Run unit checks for host-gen-target, Darwin --live-out gating, compiler paths, and wrapper syntax.
+(def self-test () (!io !fs !fs-ro !exec !try)
+  (let* ((host-ok (and (equal (host-gen-target "Linux" "x86_64") "x86-64")
+                       (equal (host-gen-target "Linux" "aarch64") "aarch64")
+                       (equal (host-gen-target "Linux" "arm64") "aarch64")
+                       (equal (host-gen-target "Darwin" "arm64") "aarch64-apple-darwin")
+                       (equal (host-gen-target "Darwin" "aarch64") "aarch64-apple-darwin")
+                       (null (host-gen-target "Darwin" "x86_64"))
+                       (null (host-gen-target "Linux" "riscv64"))
+                       (null (host-gen-target "" ""))))
+         (live-ok (and (live-out-allowed-p "x86-64" "/tmp/live")
+                       (live-out-allowed-p "aarch64" "/tmp/live")
+                       (live-out-allowed-p "aarch64-apple-darwin" nil)
+                       (not (live-out-allowed-p "aarch64-apple-darwin" "/tmp/live"))))
+         (cc-ok (and (not (car (resolve-cc-value "")))
+                     (not (car (resolve-cc-value "clang -arch arm64")))
+                     (not (car (resolve-cc-value "/usr/bin/clang -arch arm64")))
+                     (not (car (resolve-cc-value "/nonexistent/alien-cc-probe")))
+                     (car (resolve-cc-value "sh"))
+                     (cc-space-path-ok)))
+         (ws (parse-lisp (darwin-live-main-src)))
+         (wrap-ok (and (pairp ws) (null (cdr ws)))))
+    (if (and host-ok live-ok cc-ok wrap-ok)
+      (progn (print "[PASS] run_air_m4b_gen_templates self-test (19 cases)") 0)
       (progn (print "FAIL: run_air_m4b_gen_templates self-test") 1))))
 
 ;; Validate inputs, generate the regions in a private temp dir, then check or rewrite the shard modules.
