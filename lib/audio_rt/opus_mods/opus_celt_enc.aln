@@ -742,14 +742,18 @@
           (let ((r (f64/ (spread-band-ratio x 0 j0 j1 0.0) (f64sqrt (f64 bn)))))
             (choose-spread (fx+ i 1) end m eb be x (f64+ sum-r (f64* r amp)) (f64+ wt amp)))))))
 
-  ;; Encode one CELT frame onto an existing `EcEnc` (`start = 0` CELT-only, `start = 17` Hybrid). Fails closed without mutating state or encoder on out-of-range `lm`, `nb-bytes`, `start`/`end`, or short `pcm`.
-  (def celt-encode-with-ec ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64)
+  ;; True when a frame can't be coded: a forged state, `lm`, `nb-bytes` or bands out of range, or short `pcm`.
+  (def- bad-frame-p ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64) (start i64) (end i64)) -> bool
+    (or (not (valid-celt-enc-state? st))
+        (fx< lm 0) (fx> lm 3) (fx< start 0) (fx> end 21) (fx>= start end)
+        (fx< nb-bytes 2) (fx> nb-bytes 1275)
+        (fx< (f64-vec-len pcm) (fx* (fxshl 120 lm) (celtencstate-channels st)))))
+
+  ;; Encode one CELT frame that may hold sound (see `celt-encode-with-ec`).
+  (def- encode-sound-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64)
                             (start i64) (end i64) (enc rc/EcEnc)) -> (values CeltEncState rc/EcEnc)
     (let ((ch (celtencstate-channels st)))
-      (if (or (not (valid-celt-enc-state? st))
-              (fx< lm 0) (fx> lm 3) (fx< start 0) (fx> end 21) (fx>= start end)
-              (fx< nb-bytes 2) (fx> nb-bytes 1275)
-              (fx< (f64-vec-len pcm) (fx* (fxshl 120 lm) ch)))
+      (if (bad-frame-p st pcm lm nb-bytes start end)
         (values st enc)
         (let* ((tbl (celtencstate-tbl st))
                (m (fxshl 1 lm))
@@ -796,6 +800,32 @@
                             (quant-energy-finalise start end obe2 err2 fq fp (fx- tot-bits (rc/ec-enc-tell e12)) e12 ch)
                             (values (make-celtencstate ch new-pm new-im obe3 (fx+ (celtencstate-frame-count st) 1) tbl)
                                     e13))))))))))))))
+
+  ;; True when `v[i..n)` holds only zeros.
+  (def- all-zero-p ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((f64= (f64-vec-ref v i) 0.0) (all-zero-p v (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when a frame belongs to digital silence at the start of a CELT stream (no frame with sound counted yet). In Hybrid packets
+  ;; SILK symbols come first, so there is no silence flag. Silence after sound keeps its normal frames, because the flag resets the
+  ;; energies that decoders predict the next frame from.
+  (def- silent-start-p ((st CeltEncState) (pcm f64-vec) (lm i64) (start i64) (enc rc/EcEnc)) -> bool
+    (and (fx= start 0)
+         (fx= (celtencstate-frame-count st) 0)
+         (fx= (rc/ec-enc-tell enc) 1)
+         (all-zero-p pcm 0 (fx* (fxshl 120 lm) (celtencstate-channels st)))))
+
+  ;; Encode one CELT frame onto an existing `EcEnc` (`start = 0` CELT-only, `start = 17` Hybrid). Fails closed without mutating state or encoder on out-of-range `lm`, `nb-bytes`, `start`/`end`, or short `pcm`.
+  (def celt-encode-with-ec ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64)
+                            (start i64) (end i64) (enc rc/EcEnc)) -> (values CeltEncState rc/EcEnc)
+    (if (and (not (bad-frame-p st pcm lm nb-bytes start end)) (silent-start-p st pcm lm start enc))
+      ;; The silence flag ends the frame, and decoders set every band energy to -28. The frame count stays 0 until the first sound.
+      (values (make-celtencstate (celtencstate-channels st) (celtencstate-preemph-mem st) (celtencstate-in-mem st)
+                                 (f64-vec-make 42 -28.0) 0 (celtencstate-tbl st))
+              (rc/ec-enc-bit-logp enc 1 15))
+      (encode-sound-frame st pcm lm nb-bytes start end enc)))
 
   ;; Encode a standalone CELT frame (`start = 0`). On invalid input or overflow, return empty bytes and the input state.
   (def celt-encode-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64) (end i64))

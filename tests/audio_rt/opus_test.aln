@@ -1094,6 +1094,95 @@
        (check-delay (toc/ModeSilk) (toc/BwWb) 1 480 32000 312 500.0 2000.0 2000.0 4000.0)
        (check-delay (toc/ModeSilk) (toc/BwWb) 2 960 48000 312 500.0 2000.0 2000.0 4000.0)))
 
+;; Encode the PCM `blocks` of `nsam` frames in order and return the packets, or nil on an error.
+(def- celt-packets ((enc opus/OpusEncoder) (blocks (list f64-vec)) (nsam i64) (acc (list str))) -> (list str)
+  (if (null blocks)
+    (reverse acc)
+    (match (opus/opus-encode-packet enc (car blocks) nsam)
+      ((res/Err _) nil)
+      ((res/Ok ep)
+       (celt-packets (opus/opusencodedpacket-encoder ep) (cdr blocks) nsam (cons (opus/opusencodedpacket-bytes ep) acc))))))
+
+;; Decode `pkts` in order. True when every packet starts with the silence flag and every sample is exactly 0.
+(def- silent-stream-p ((dec opus/OpusDecoder) (pkts (list str))) -> bool
+  (if (null pkts)
+    t
+    (match (opus/opus-decode-packet dec (car pkts))
+      ((res/Err _) nil)
+      ((res/Ok dp)
+       (let ((v (opus/opusdecodedpacket-samples dp)))
+         (bind (e _b _d) (energies v v 0 (f64-vec-len v) 0.0 0.0 0.0)
+           (and (fx= (byte (car pkts) 1) 255) (fx= (byte (car pkts) 2) 254) (f64= e 0.0)
+                (silent-stream-p (opus/opusdecodedpacket-decoder dp) (cdr pkts)))))))))
+
+;; A CELT stream that starts with digital silence decodes to exact silence.
+(def- check-celt-silence-case ((bw toc/OpusBw) (ch i64) (nsam i64) (br i64)) -> bool
+  (let ((z (f64-vec-make (fx* nsam ch) 0.0)))
+    (match (opus/opus-encoder-new ch (toc/ModeCelt) bw br)
+      ((res/Err _) nil)
+      ((res/Ok enc)
+       (match (opus/opus-decoder-new ch)
+         ((res/Err _) nil)
+         ((res/Ok dec)
+          (let ((pkts (celt-packets enc (list z z z) nsam nil)))
+            (and (fx= (length pkts) 3) (silent-stream-p dec pkts)))))))))
+
+;; Digest of fullband CELT packets `from..` for the PCM `blocks` of `nsam` frames.
+(def- celt-digest ((ch i64) (nsam i64) (br i64) (blocks (list f64-vec)) (from i64)) -> str
+  (match (opus/opus-encoder-new ch (toc/ModeCelt) (toc/BwFb) br)
+    ((res/Err _) "")
+    ((res/Ok enc) (cr/sha256-hex (bytes-concat (drop-packets (celt-packets enc blocks nsam nil) from))))))
+
+;; Copy the right channel of stereo `src` into the silent block `dst`.
+(def- copy-right ((dst !f64-vec) (src f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (f64-vec-len src)) dst (copy-right (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 2))))
+
+;; `n` references to block `z`.
+(def- repeat-block ((z f64-vec) (n i64) (acc (list f64-vec))) -> (list f64-vec)
+  (if (fx<= n 0) acc (repeat-block z (fx- n 1) (cons z acc))))
+
+;; `pkts` without the first `n`.
+(def- drop-packets ((pkts (list str)) (n i64)) -> (list str)
+  (if (or (fx<= n 0) (null pkts)) pkts (drop-packets (cdr pkts) (fx- n 1))))
+
+;; Bits that `celt-encode-with-ec` writes for `n` samples of silence into a fresh range coder: 1 when it refuses, 16 with the flag.
+(def- silence-bits ((n i64) (lm i64) (nb-bytes i64) (start i64)) -> i64
+  (bind (_st enc) (cenc/celt-encode-with-ec (cenc/celt-enc-new 1) (f64-vec-make n 0.0) lm nb-bytes start 21 (rc/ec-enc-init 40))
+    (rc/ec-enc-tell enc)))
+
+;; Leading silence is exact, and the CELT packets below keep the bytes they had before the silence flag: short and long silence
+;; after sound (long enough for the energies to reach their floor), loud and quiet sound after leading silence, an almost silent
+;; start, and starts with sound only in the second half, in the right channel or in the first or very last sample.
+(def- check-celt-silence () -> bool
+  (let ((z (f64-vec-make 960 0.0))
+        (s (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.45))
+        (quiet (fill-sine-440 (f64-vec-make 960 0.0) 0 960 0.0009))
+        (tiny (f64-vec-set (f64-vec-make 960 0.0) 959 1e-9))
+        (right (copy-right (f64-vec-make 1920 0.0) (fill-sine-440 (f64-vec-make 1920 0.0) 0 1920 0.45) 1))
+        (first (f64-vec-set (f64-vec-make 960 0.0) 0 0.5))
+        (last-right (f64-vec-set (f64-vec-make 1920 0.0) 1919 0.5))
+        (late (fill-sine-440 (f64-vec-make 1920 0.0) 960 1920 0.45)))
+    (and (fx= (silence-bits 480 2 40 0) 16)
+         ;; Bad `lm`, bad `nb-bytes` and short input are refused, and only a frame from band 0 on has the flag.
+         (fx= (silence-bits 1920 4 40 0) 1) (fx= (silence-bits 480 -1 40 0) 1)
+         (fx= (silence-bits 480 2 1 0) 1) (fx= (silence-bits 480 2 1276 0) 1)
+         (fx= (silence-bits 479 2 40 0) 1)
+         (fx> (silence-bits 480 2 40 17) 16)
+         (equal (celt-digest 1 960 64000 (list (fill-const-f64 (f64-vec-make 960 0.0) 0 960 (bits->f64 (u64-shl 1 63))) z) 0)
+                (celt-digest 1 960 64000 (list z z) 0))
+         (check-celt-silence-case (toc/BwFb) 1 120 6000) (check-celt-silence-case (toc/BwFb) 2 240 32000)
+         (check-celt-silence-case (toc/BwNb) 2 480 6000) (check-celt-silence-case (toc/BwWb) 1 960 16000)
+         ;; Hybrid packets have no silence flag, because SILK symbols come first.
+         (check-opus-digest 1 (toc/ModeHybrid) (toc/BwFb) 48000 z "4f1d9d820d025ef304821b1369da46139f4dbab09e466348cb080eb326660cd2")
+         (equal (celt-digest 1 960 64000 (list s z z z) 0) "22035217b66dc6a3811bf88e73311ee10246aee7357c8addc61bbb765b4bfdf0")
+         (equal (celt-digest 1 480 6000 (cons s (repeat-block z 45 nil)) 0) "8a0023cf8f0065815f3732ca9a5efdc60564b9205a95421fbedb868590a31e1f")
+         (equal (celt-digest 1 960 64000 (list z z s s) 2) "faa51ae3ac43961ae94e15e33723192d1cf27d17eacc79721e66acc2e53b114d")
+         (equal (celt-digest 1 960 12000 (list z z quiet quiet) 2) "d26aea3c8ef1581c1f160edd574f12396b6d11749e6bd77d60e0e3161a041be5")
+         (equal (celt-digest 1 960 64000 (list tiny z) 0) "eb5cf12bd2f4b43f86cee8f19d98fb462fa1e3a4ec24b1a777a16045ad7613d8")
+         (equal (celt-digest 2 960 64000 (list late) 0) "3325276eca8058fd56ef7322155d15150e246917321caaea7d9c5c3641d304b8")
+         (equal (celt-digest 2 960 64000 (list right) 0) "845bfbfef0fd66b3a1fc6820afd2493b44ce62092a9d8907495fe7cf718283b7") (equal (celt-digest 1 960 64000 (list first) 0) "9435cb7d54397d53349ef5525f07e5f2d67f64bd90f78974b4075fbd790ce5e7")
+         (equal (celt-digest 2 960 64000 (list last-right) 0) "60837e79cf98296fa7339c9c38cb0fddf7bb5dfc07d5d381ccb541b84326a55a"))))
+
 ;; Check 3 consecutive `silk-encode-frame` outputs match pinned SHA-256 `want`.
 (def- check-silk-digest ((fs i64) (pcm f64-vec) (br i64) (want str)) -> bool
   (bind (b1 st1) (senc/silk-encode-frame (senc/silk-enc-new 1 fs) pcm 20 br)
@@ -1267,6 +1356,7 @@
          (check-ogg-packet-error)
          (check-silk-levels)
          (check-encoder-delays)
+         (check-celt-silence)
          (check-silk-packet-hashes)
          multi-ogg-ok
          ;; Regression: opus_ogg mux rejects decreasing EOS granule and 61-bit wrap, head validates ranges, crc bounds-safe.
@@ -1319,8 +1409,9 @@
                          (z480 (f64-vec-make 480 0.0)))
                     (bind (dpcm _fd1 _d1) (cdec/celt-decode-frame fd d0 8 2 0 21 1 nil)
                       (bind (ebytes _fe1) (cenc/celt-encode-frame fe z480 2 40 21)
-                        (bind (_fe2 _e1) (cenc/celt-encode-with-ec fe z480 2 40 0 21 e0)
-                          (and (fx= (ct/celt-sudiv 42 0) 0)
+                        (bind (_fe2 e1) (cenc/celt-encode-with-ec fe z480 2 40 0 21 e0)
+                          (and (fx= (rc/ec-enc-tell e1) 1)
+                               (fx= (ct/celt-sudiv 42 0) 0)
                                (fx= (ct/celt-sudiv -42 0) 0)
                                (fx= (ct/celt-sudiv -7 2) -3)
                                (fx> (ct/celt-bitexact-log2tan 65536 1000) 0)
