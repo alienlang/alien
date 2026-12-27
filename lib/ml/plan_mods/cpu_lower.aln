@@ -180,11 +180,9 @@
        (let ((r0 (car refs)) (r1 (cadr refs)) (r2 (car (cddr refs)))
              (m (car args)) (n (cadr args)) (k (car (cddr args))))
          (cat "CPU_LINEAR_BIAS " r0 " " r1 " " (opt-ref-str r2 "0") " " (str m) " " (str n) " " (str k))))
-      ((eq verb 'adamw-m)
-       (cat "CPU_ADAMW_M " (car refs) " " (cadr refs) " " (opt-ref-str (car (cddr refs)) "0")
-            " " (ew/fmt-f64-hex (car args)) " " (ew/fmt-f64-hex (cadr args))))
-      ((eq verb 'adamw-v)
-       (cat "CPU_ADAMW_V " (car refs) " " (cadr refs) " " (opt-ref-str (car (cddr refs)) "0")
+      ((or (eq verb 'adamw-m) (eq verb 'adamw-v))
+       (cat (if (eq verb 'adamw-m) "CPU_ADAMW_M " "CPU_ADAMW_V ")
+            (car refs) " " (cadr refs) " " (opt-ref-str (car (cddr refs)) "0")
             " " (ew/fmt-f64-hex (car args)) " " (ew/fmt-f64-hex (cadr args))))
       ((eq verb 'adamw-param)
        (let ((a2 (cddr args)))
@@ -196,27 +194,22 @@
       ((eq verb 'rmsnorm-fwd)
        (cat "CPU_RMSNORM_FWD " (car refs) " " (cadr refs) " "
             (str (car args)) " " (str (cadr args)) " " (ew/fmt-f64-hex (car (cddr args)))))
-      ((eq verb 'rmsnorm-bwd-dx)
-       (cat "CPU_RMSNORM_BWD_DX " (car refs) " " (cadr refs) " " (car (cddr refs)) " "
-            (str (car args)) " " (str (cadr args)) " " (ew/fmt-f64-hex (car (cddr args)))))
-      ((eq verb 'rmsnorm-bwd-dw)
-       (cat "CPU_RMSNORM_BWD_DW " (car refs) " " (cadr refs) " " (car (cddr refs)) " "
+      ((or (eq verb 'rmsnorm-bwd-dx) (eq verb 'rmsnorm-bwd-dw))
+       (cat (if (eq verb 'rmsnorm-bwd-dx) "CPU_RMSNORM_BWD_DX " "CPU_RMSNORM_BWD_DW ")
+            (car refs) " " (cadr refs) " " (car (cddr refs)) " "
             (str (car args)) " " (str (cadr args)) " " (ew/fmt-f64-hex (car (cddr args)))))
       ((eq verb 'sdpa-fwd)
        (let ((a2 (cddr args)))
          (cat "CPU_SDPA_FWD " (car refs) " " (cadr refs) " " (car (cddr refs)) " "
               (str (car args)) " " (str (cadr args)) " " (str (car a2)) " " (str (cadr a2))
               (if (car (cddr a2)) " 1 " " 0 ") (ew/fmt-f64-hex (cadr (cddr a2))))))
-      ((eq verb 'sdpa-bwd-q)
-       (let ((r2 (cddr refs)) (a2 (cddr args)))
-         (cat "CPU_SDPA_BWD_Q " (car refs) " " (cadr refs) " " (car r2) " " (cadr r2) " " (car (cddr r2)) " "
+      ((or (eq verb 'sdpa-bwd-q) (eq verb 'sdpa-bwd-kv))
+       (let ((r2 (cddr refs)) (a2 (cddr args)) (a4 (cddr (cddr args))) (kv (eq verb 'sdpa-bwd-kv)))
+         (cat (if kv "CPU_SDPA_BWD_KV " "CPU_SDPA_BWD_Q ")
+              (car refs) " " (cadr refs) " " (car r2) " " (cadr r2) " " (car (cddr r2)) " "
               (str (car args)) " " (str (cadr args)) " " (str (car a2)) " " (str (cadr a2))
-              (if (car (cddr a2)) " 1 " " 0 ") (ew/fmt-f64-hex (cadr (cddr a2))))))
-      ((eq verb 'sdpa-bwd-kv)
-       (let ((r2 (cddr refs)) (a2 (cddr args)) (a4 (cddr (cddr args))))
-         (cat "CPU_SDPA_BWD_KV " (car refs) " " (cadr refs) " " (car r2) " " (cadr r2) " " (car (cddr r2)) " "
-              (str (car args)) " " (str (cadr args)) " " (str (car a2)) " " (str (cadr a2))
-              (if (car a4) " 1 " " 0 ") (ew/fmt-f64-hex (cadr a4)) (if (car (cddr a4)) " 1" " 0"))))
+              (if (car a4) " 1 " " 0 ") (ew/fmt-f64-hex (cadr a4))
+              (if kv (if (car (cddr a4)) " 1" " 0") ""))))
       ((eq verb 'gelu-tanh-fwd)
        (cat "CPU_GELU_TANH_FWD " (car refs)))
       ((eq verb 'swiglu-fwd)
@@ -225,13 +218,10 @@
        (cat "CPU_SWIGLU_BWD_GATE " (car refs) " " (cadr refs) " " (car (cddr refs))))
       ((eq verb 'swiglu-bwd-up)
        (cat "CPU_SWIGLU_BWD_UP " (car refs) " " (cadr refs)))
-      ((eq verb 'rope-neox-fwd)
+      ((or (eq verb 'rope-neox-fwd) (eq verb 'rope-neox-bwd))
        (let ((a2 (cddr args)) (a4 (cddr (cddr args))))
-         (cat "CPU_ROPE_NEOX_FWD " (car refs) " " (str (car args)) " " (str (cadr args)) " "
-              (str (car a2)) " " (str (cadr a2)) " " (str (car a4)) " " (ew/fmt-f64-hex (cadr a4)))))
-      ((eq verb 'rope-neox-bwd)
-       (let ((a2 (cddr args)) (a4 (cddr (cddr args))))
-         (cat "CPU_ROPE_NEOX_BWD " (car refs) " " (str (car args)) " " (str (cadr args)) " "
+         (cat (if (eq verb 'rope-neox-fwd) "CPU_ROPE_NEOX_FWD " "CPU_ROPE_NEOX_BWD ")
+              (car refs) " " (str (car args)) " " (str (cadr args)) " "
               (str (car a2)) " " (str (cadr a2)) " " (str (car a4)) " " (ew/fmt-f64-hex (cadr a4)))))
       ((eq verb 'ce-fwd)
        (cat "CPU_CE_FWD " (car refs) " " (cadr refs) " "

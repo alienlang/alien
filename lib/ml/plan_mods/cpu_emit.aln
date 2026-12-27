@@ -303,14 +303,19 @@
        (cond
          ((eq ty 'i32) (cat "((int32_t)(~(uint32_t)" va "))")) ((eq ty 'u32) (cat "(~" va ")"))
          ((eq ty 'i64) (cat "((int64_t)(~(uint64_t)" va "))")) (t (cat "(~" va ")"))))
-      ((eq op 'sqrt) (if (eq ty 'f32) (cat "sqrtf(" va ")") (cat "sqrt(" va ")")))
-      ((eq op 'rsqrt-approx) (if (eq ty 'f32) (cat "(1.0f / sqrtf(" va "))") (cat "(1.0 / sqrt(" va "))")))
-      ((eq op 'exp2-approx) (if (eq ty 'f32) (cat "alien_safe_exp2f(" va ")") (cat "exp2(" va ")")))
-      ((eq op 'log2-approx) (if (eq ty 'f32) (cat "log2f(" va ")") (cat "log2(" va ")")))
-      ((eq op 'f32-to-bf16-u32) (cat "alien_f32_to_bf16_u32(" va ")"))
-      ((eq op 'bf16-u32-to-f32) (cat "alien_bf16_u32_to_f32(" va ")"))
-      ((eq op 'f32-to-f16-u32) (cat "alien_f32_to_f16_u32(" va ")"))
-      ((eq op 'f16-u32-to-f32) (cat "alien_f16_u32_to_f32(" va ")")) (t va)))
+      ((eq op 'rsqrt-approx)
+       (cat (if (eq ty 'f32) "(1.0f / sqrtf(" "(1.0 / sqrt(") va "))"))
+      (t
+       (let ((prefix (cond
+                       ((eq op 'sqrt) (if (eq ty 'f32) "sqrtf(" "sqrt("))
+                       ((eq op 'exp2-approx) (if (eq ty 'f32) "alien_safe_exp2f(" "exp2("))
+                       ((eq op 'log2-approx) (if (eq ty 'f32) "log2f(" "log2("))
+                       ((eq op 'f32-to-bf16-u32) "alien_f32_to_bf16_u32(")
+                       ((eq op 'bf16-u32-to-f32) "alien_bf16_u32_to_f32(")
+                       ((eq op 'f32-to-f16-u32) "alien_f32_to_f16_u32(")
+                       ((eq op 'f16-u32-to-f32) "alien_f16_u32_to_f32(")
+                       (t nil))))
+         (if (null prefix) va (cat prefix va ")"))))))
 
   ;; Maps a comparison operator symbol to its C11 infix token.
   (def- cmp-op-str ((op sym)) -> str
@@ -456,13 +461,16 @@
 
   ;; Emits a global atomic-add expression call for scalar type ty.
   (def- emit-atomic-call ((ty sym) (addr str) (vv str)) -> (pair sym any)
-    (cond
-      ((eq ty 'f32) (cons 'ok (cat "alien_atomic_add_f32(" addr ", " vv ")")))
-      ((eq ty 'i32) (cons 'ok (cat "alien_atomic_add_i32(" addr ", " vv ")")))
-      ((eq ty 'u32) (cons 'ok (cat "alien_atomic_add_u32(" addr ", " vv ")")))
-      ((eq ty 'i64) (cons 'ok (cat "alien_atomic_add_i64(" addr ", " vv ")")))
-      ((eq ty 'u64) (cons 'ok (cat "alien_atomic_add_u64(" addr ", " vv ")")))
-      (t (cons 'err (cat "emit-c11: unsupported atomic-add type: " (str ty))))))
+    (let ((prefix (cond
+                    ((eq ty 'f32) "alien_atomic_add_f32(")
+                    ((eq ty 'i32) "alien_atomic_add_i32(")
+                    ((eq ty 'u32) "alien_atomic_add_u32(")
+                    ((eq ty 'i64) "alien_atomic_add_i64(")
+                    ((eq ty 'u64) "alien_atomic_add_u64(")
+                    (t nil))))
+      (if (null prefix)
+        (cons 'err (cat "emit-c11: unsupported atomic-add type: " (str ty)))
+        (cons 'ok (cat prefix addr ", " vv ")")))))
 
   ;; Emits a bounds-checked load from global or shared array into a fresh temp variable.
   (def- emit-checked-load ((st CState) (ty sym) (vi str) (bound-expr str) (arr-expr str)) -> (pair str CState)
@@ -952,9 +960,8 @@
             (emit-params-loop (cdr ps) (fx+ i 1) no-aliases used2 st3))
           (let* ((rc (alloc-unique-cname "" pname used))
                  (cname (car rc)) (used2 (cdr rc)) (rqual (if no-aliases "restrict " ""))
-                 (ptr-decl (if (eq kind 'slice-ro)
-                             (cat "const " ct " * " rqual "const _sp_" cname " = (const " ct " *)_args[" is "].ptr;")
-                             (cat ct " * " rqual "const _sp_" cname " = (" ct " *)_args[" is "].ptr;")))
+                 (q (if (eq kind 'slice-ro) "const " ""))
+                 (ptr-decl (cat q ct " * " rqual "const _sp_" cname " = (" q ct " *)_args[" is "].ptr;"))
                  (len-decl (cat "const int64_t _sl_" cname " = _args[" is "].len;")) (st1 (emit-line st ptr-decl))
                  (st2 (emit-line st1 len-decl))
                  (st3 (emit-line st2 (cat "(void)_sp_" cname "; (void)_sl_" cname ";")))
