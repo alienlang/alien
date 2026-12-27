@@ -38,7 +38,12 @@
 
     ;; Filmstrip box-filter blit descriptor (56 bytes).
     (struct-layout VdBlitCfg
-      (sw i64) (f i64) (h i64) (w i64) (sc i64) (x0 i64) (y0 i64))))
+      (sw i64) (f i64) (h i64) (w i64) (sc i64) (x0 i64) (y0 i64))
+
+    ;; cuBLASLt plan cache key (88 bytes, 11 x i64).
+    (struct-layout VdPlanKey
+      (used i64) (m i64) (n i64) (k i64) (ep i64) (wt i64)
+      (cdt i64) (adt i64) (lda i64) (ldb i64) (ldc i64))))
 
 ;; Arithmetic, CRC-32, big-endian writers, pointer-token parser, and slot validation helpers.
 (def xa-vd-util-src ()
@@ -1034,8 +1039,11 @@
           (field-put! VdPlanOut aux0 out 0 (if (!= cb 0) cb cpad))
           (return (call-leaf vd_set_launch out (if (!= ph 0) 21 15) (call-leaf vd_blocks nd 256) 1 256)))))))
 
-;; Synchronous planners (COMPARE, TPROJ, ROPE_TABLE, SAVE_PNG, SAVE_GIF, FILMSTRIP) and vd_as_plan entry.
+;; Synchronous planners + BD9 verb classifier, wire schema, kargs packer, Lt cache, and filmstrip planner.
 (def xa-vd-vae-c-src ()
+  (append (xa-vd-sync-core) (xa-vd-wire-src) (xa-vd-kargs-src) (xa-vd-lt-film-src)))
+
+(def xa-vd-sync-core ()
   '(
     ;; Synchronous verbs: 18=COMPARE, 19=TPROJ, 21=ROPE_TABLE, 22=SAVE_PNG, 23=SAVE_GIF, 24=FILMSTRIP.
     (def- vd_plan_sync ((req (slice u8)) (out (slice u8 mut)) (v i64)) -> i64
@@ -1126,3 +1134,267 @@
                                             (set! res (call-leaf vd_plan_sync req out v))))))))))))))))))))
         (field-put! VdPlanOut status out 0 res)
         (return res)))))
+
+;; O(1) VD_* verb classifier and per-verb wire schema descriptor.
+(def xa-vd-wire-src ()
+  '(
+    ;; Classifies VD_* verb & checks ntoks == 3 + nargs.
+    ;; Returns: 0 not VD_, -1 unknown VD_, -(100+nargs) arg mismatch, 1..26 (vi + 1).
+    (def vd_as_classify_verb ((v (slice u8)) (ntoks i64)) -> i64
+      (if (slice-null? v) (return 0))
+      (let ((n i64 (len v)))
+        (if (or (< n 3) (!= (load-u16 v 0) 17494) (!= (at v 2) 95)) (return 0))
+        (let ((vi i64 -1) (na i64 0))
+          (if (and (= n 10) (= (load-u32 v 3) 1346720336) (= (load-u16 v 7) 21057) (= (at v 9) 69))
+            (progn (set! vi 0) (set! na 0)))
+          (if (and (= n 7) (= (load-u32 v 3) 1296909639)) (progn (set! vi 1) (set! na 12)))
+          (if (and (= n 9) (= (load-u32 v 3) 1298091596) (= (load-u16 v 7) 17487)) (progn (set! vi 2) (set! na 17)))
+          (if (and (= n 14) (= (load-u64 v 3) 5935547849810791249) (= (load-u16 v 11) 20559) (= (at v 13) 69))
+            (progn (set! vi 3) (set! na 16)))
+          (if (and (= n 14) (= (load-u64 v 3) 6867800724908230722) (= (load-u16 v 11) 20308) (= (at v 13) 75))
+            (progn (set! vi 4) (set! na 6)))
+          (if (and (= n 5) (= (load-u16 v 3) 22341)) (progn (set! vi 5) (set! na 6)))
+          (if (and (= n 7) (= (load-u32 v 3) 842225477)) (progn (set! vi 6) (set! na 5)))
+          (if (and (= n 11) (= (load-u64 v 3) 6432909692461400400)) (progn (set! vi 7) (set! na 7)))
+          (if (and (= n 8) (= (load-u32 v 3) 1346981461) (= (at v 7) 67)) (progn (set! vi 8) (set! na 17)))
+          (if (and (= n 11) (= (load-u64 v 3) 5784119801576505686)) (progn (set! vi 9) (set! na 6)))
+          (if (and (= n 12) (= (load-u64 v 3) 4991189334345338708) (= (at v 11) 68)) (progn (set! vi 10) (set! na 8)))
+          (if (and (= n 7) (= (load-u32 v 3) 1314082130)) (progn (set! vi 11) (set! na 9)))
+          (if (and (= n 7) (= (load-u32 v 3) 1447972675)) (progn (set! vi 12) (set! na 14)))
+          (if (and (= n 11) (= (load-u64 v 3) 4993454379585720405)) (progn (set! vi 13) (set! na 9)))
+          (if (and (= n 8) (= (load-u32 v 3) 1431328068) (= (at v 7) 80)) (progn (set! vi 14) (set! na 8)))
+          (if (and (= n 10) (= (load-u32 v 3) 1413893971) (= (load-u16 v 7) 16717) (= (at v 9) 88))
+            (progn (set! vi 15) (set! na 5)))
+          (if (and (= n 14) (= (load-u64 v 3) 6865811661078416981) (= (load-u16 v 11) 18258) (= (at v 13) 66))
+            (progn (set! vi 16) (set! na 7)))
+          (if (and (= n 11) (= (load-u64 v 3) 5928219604811076183)) (progn (set! vi 17) (set! na 7)))
+          (if (and (= n 10) (= (load-u32 v 3) 1347243843) (= (load-u16 v 7) 21057) (= (at v 9) 69))
+            (progn (set! vi 18) (set! na 3)))
+          (if (and (= n 8) (= (load-u32 v 3) 1330794580) (= (at v 7) 74)) (progn (set! vi 19) (set! na 4)))
+          (if (and (= n 8) (= (load-u32 v 3) 1162363731) (= (at v 7) 68)) (progn (set! vi 20) (set! na 2)))
+          (if (and (= n 13) (= (load-u64 v 3) 4774189848150953810) (= (load-u16 v 11) 17740))
+            (progn (set! vi 21) (set! na 5)))
+          (if (and (= n 11) (= (load-u64 v 3) 5138132594991710547)) (progn (set! vi 22) (set! na 4)))
+          (if (and (= n 11) (= (load-u64 v 3) 5064657730465579347)) (progn (set! vi 23) (set! na 6)))
+          (if (and (= n 12) (= (load-u64 v 3) 5283378029614876998) (= (at v 11) 80)) (progn (set! vi 24) (set! na 8)))
+          (if (and (= n 9) (= (load-u32 v 3) 1095258199) (= (load-u16 v 7) 17747)) (progn (set! vi 25) (set! na 5)))
+          (if (< vi 0) (return -1))
+          (if (!= ntoks (+ 3 na)) (return (- 0 (+ 100 na))))
+          (return (+ vi 1)))))
+
+    ;; Helper: writes consecutive range [a0..a0+cnt) into out[slot0..] (4B i32 entries) and [d0..d0+cnt) if dslot>=0.
+    (def- vd_sch_seq ((out (slice u8 mut)) (slot0 i64) (a0 i64) (cnt i64)) -> i64
+      (let ((i i64 0))
+        (while (< i cnt) (put-u32! out (shl (+ slot0 i) 2) (+ a0 i)) (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Emits wire token schema for VD_* verb vi (1..25, != 20) into out[0..160) (40 x i32).
+    ;; [0]=nps [1]=cap_n [2]=n_ints [3]=ep_val [4..6]=flt0(aidx,didx,rule) [7..9]=flt1(aidx,didx,rule)
+    ;; [10]=cap_didx [11]=env_didx [12..20]=pidx[9] [21..29]=iidx[9] [30..38]=idst[9] [39]=flags.
+    (def vd_as_verb_schema ((vi i64) (ep_tok (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 160) (< vi 1) (> vi 25) (= vi 20)) (return -1))
+      (let ((k i64 0)) (while (< k 40) (put-u32! out (shl k 2) 0) (set! k (+ k 1))))
+      (put-u32! out 12 4294967295) (put-u32! out 16 4294967295) (put-u32! out 28 4294967295)
+      (put-u32! out 40 4294967295) (put-u32! out 44 4294967295)
+      (let ((nps i64 2) (capn i64 2) (nint i64 0) (fl i64 0))
+        (if (= vi 1)
+          (progn
+            (set! nps 4) (set! capn 4) (set! nint 7)
+            (if (not (slice-null? ep_tok))
+              (let ((en i64 (len ep_tok)))
+                (if (and (= en 4) (= (load-u32 ep_tok 0) 1701736302)) (put-u32! out 12 0))
+                (if (and (= en 4) (= (load-u32 ep_tok 0) 1935763810)) (put-u32! out 12 1))
+                (if (and (= en 9) (= (load-u64 ep_tok 0) 7019249656365081959) (= (at ep_tok 8) 115))
+                  (put-u32! out 12 2))))
+            (put-u32! out 48 1) (put-u32! out 52 3) (put-u32! out 56 5) (put-u32! out 60 6)
+            (put-u32! out 84 2) (put-u32! out 88 4) (call-leaf vd_sch_seq out 23 7 5)
+            (call-leaf vd_sch_seq out 30 1 7)))
+        (if (= vi 2)
+          (progn
+            (set! nps 9) (set! capn 9) (set! nint 7) (set! fl 1)
+            (put-u32! out 48 0) (put-u32! out 52 2) (put-u32! out 56 5) (put-u32! out 60 6)
+            (call-leaf vd_sch_seq out 16 8 5)
+            (put-u32! out 84 1) (put-u32! out 88 3) (put-u32! out 92 4) (put-u32! out 96 7)
+            (call-leaf vd_sch_seq out 25 13 3)
+            (call-leaf vd_sch_seq out 30 0 7) (put-u32! out 16 16) (put-u32! out 20 7) (put-u32! out 24 1)))
+        (if (= vi 3)
+          (progn
+            (set! nps 8) (set! capn 8) (set! nint 7) (set! fl 1)
+            (put-u32! out 48 0) (call-leaf vd_sch_seq out 13 5 7)
+            (call-leaf vd_sch_seq out 21 1 4) (call-leaf vd_sch_seq out 25 12 3) (call-leaf vd_sch_seq out 30 0 7)
+            (put-u32! out 16 15) (put-u32! out 20 7) (put-u32! out 24 1)))
+        (if (or (= vi 5) (= vi 6))
+          (progn
+            (set! nps 3) (set! capn 3) (set! nint (if (= vi 5) 3 2)) (set! fl 1)
+            (call-leaf vd_sch_seq out 12 1 3) (put-u32! out 84 0) (call-leaf vd_sch_seq out 22 4 (- nint 1))
+            (call-leaf vd_sch_seq out 30 0 nint)))
+        (if (= vi 8)
+          (progn
+            (set! nps 7) (set! capn 7) (set! nint 8) (set! fl 5)
+            (put-u32! out 48 0) (call-leaf vd_sch_seq out 13 2 6)
+            (put-u32! out 84 1) (call-leaf vd_sch_seq out 22 8 5) (put-u32! out 108 14) (put-u32! out 112 15)
+            (call-leaf vd_sch_seq out 30 0 6) (put-u32! out 144 7) (put-u32! out 148 8)
+            (put-u32! out 16 13) (put-u32! out 20 6) (put-u32! out 24 0)
+            (put-u32! out 28 16) (put-u32! out 32 9) (put-u32! out 36 2)))
+        (if (and (>= vi 4) (<= vi 25) (!= vi 5) (!= vi 6) (!= vi 8))
+          (progn
+            (set! nps (if (= vi 12) 5
+                        (if (= vi 9) 4
+                          (if (or (= vi 10) (= vi 11) (= vi 13) (= vi 16)) 3
+                            (if (or (= vi 19) (= vi 22) (= vi 23)) 1 2)))))
+            (set! capn (if (or (>= vi 17) (= vi 25)) 0 nps))
+            (set! nint (if (= vi 12) 9
+                         (if (or (= vi 11) (= vi 13) (= vi 14)) 6
+                           (if (or (= vi 7) (= vi 10) (= vi 17) (= vi 24)) 5
+                             (if (or (= vi 4) (= vi 16) (= vi 23)) 4
+                               (if (or (= vi 21) (= vi 25)) 3 (if (= vi 18) 1 2)))))))
+            (set! fl (if (or (<= vi 17) (= vi 25)) (if (= vi 11) 3 1) 0))
+            (call-leaf vd_sch_seq out 12 0 nps)
+            (call-leaf vd_sch_seq out 21 nps nint)
+            (call-leaf vd_sch_seq out 30 0 nint)
+            (if (= vi 12) (put-u32! out 44 9))
+            (if (= vi 15) (progn (put-u32! out 16 4) (put-u32! out 20 2) (put-u32! out 24 0)))
+            (if (= vi 19)
+              (progn
+                (put-u32! out 124 2) (put-u32! out 16 3) (put-u32! out 20 1)
+                (put-u32! out 24 2) (put-u32! out 40 3)))
+            (if (or (= vi 18) (and (>= vi 21) (<= vi 24))) (put-u32! out 40 nint))))
+        (put-u32! out 0 nps) (put-u32! out 4 capn) (put-u32! out 8 nint) (put-u32! out 156 fl)
+        (return 0)))))
+
+;; Unified kernel parameter packer for all 17 VD_* CUDA launch verbs.
+(def xa-vd-kargs-src ()
+  '(
+    ;; Reads p[i].dev_ptr (u64) from VdPlanReq.
+    (def- vd_dp ((req (slice u8)) (i i64)) -> i64
+      (return (field-get VdSlot dev_ptr req (+ 104 (* i 48)))))
+
+    ;; Reads d[i] (i64) from VdPlanReq.
+    (def- vd_di ((req (slice u8)) (i i64)) -> i64
+      (return (load-u64 req (+ 8 (shl i 3)))))
+
+    ;; Copies n pointer dev_ptrs starting at req.p[0] into kbuf[dst0..].
+    (def- vd_kb_ptrs ((req (slice u8)) (kb (slice u8 mut)) (dst0 i64) (p0 i64) (cnt i64)) -> i64
+      (let ((i i64 0))
+        (while (< i cnt) (put-u64! kb (shl (+ dst0 i) 3) (call-leaf vd_dp req (+ p0 i))) (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Copies n u32 dims starting at req.d[d0] into kbuf[dst0..].
+    (def- vd_kb_u32s ((req (slice u8)) (kb (slice u8 mut)) (dst0 i64) (d0 i64) (cnt i64)) -> i64
+      (let ((i i64 0))
+        (while (< i cnt)
+          (put-u64! kb (shl (+ dst0 i) 3) (bit-and (call-leaf vd_di req (+ d0 i)) 4294967295))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Packs kernel parameter buffer kbuf[0..144) for launch verbs vi in {2..17, 25}.
+    ;; Returns n_params | (struct_slot << 8) | (struct_kind << 16) (kind: 1=&conv, 2=&uni), or -1.
+    (def vd_as_pack_kargs ((vi i64) (req (slice u8)) (out (slice u8)) (flt_bits i64) (kb (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (slice-null? kb)
+              (< (len req) 584) (< (len out) 160) (< (len kb) 144)) (return -1))
+      (let ((fb i64 (bit-and flt_bits 4294967295)) (a0 i64 (bit-and (field-get VdPlanOut aux0 out 0) 4294967295)))
+        (if (= vi 2)
+          (progn
+            (put-u64! kb 0 (call-leaf vd_dp req 0)) (put-u64! kb 8 (bit-and (call-leaf vd_di req 0) 4294967295))
+            (put-u64! kb 16 (call-leaf vd_dp req 1)) (call-leaf vd_kb_u32s req kb 3 1 2)
+            (call-leaf vd_kb_ptrs req kb 5 2 2) (put-u64! kb 56 (bit-and (call-leaf vd_di req 3) 4294967295))
+            (call-leaf vd_kb_ptrs req kb 8 4 5) (put-u64! kb 104 (bit-and (call-leaf vd_di req 4) 4294967295))
+            (put-u64! kb 112 (bit-and (call-leaf vd_di req 6) 4294967295)) (put-u64! kb 120 fb)
+            (return 16)))
+        (if (= vi 3)
+          (progn
+            (put-u64! kb 0 (call-leaf vd_dp req 0)) (put-u64! kb 8 (bit-and (call-leaf vd_di req 0) 4294967295))
+            (put-u64! kb 16 a0) (put-u64! kb 24 (bit-and (field-get VdPlanOut aux1 out 0) 4294967295))
+            (put-u64! kb 32 (bit-and (field-get VdPlanOut aux2 out 0) 4294967295))
+            (call-leaf vd_kb_ptrs req kb 5 1 7) (call-leaf vd_kb_u32s req kb 12 5 2) (put-u64! kb 112 fb)
+            (return 15)))
+        (if (or (= vi 5) (= vi 6))
+          (progn
+            (put-u64! kb 0 (bit-and (call-leaf vd_di req 0) 4294967295)) (call-leaf vd_kb_ptrs req kb 1 0 3)
+            (put-u64! kb 32 (if (= vi 5) (shr (call-leaf vd_di req 1) 3) (call-leaf vd_di req 1)))
+            (if (= vi 5) (progn (put-u64! kb 40 (call-leaf vd_di req 2)) (return 6)))
+            (return 5)))
+        (if (= vi 8)
+          (progn
+            (put-u64! kb 0 (call-leaf vd_dp req 0)) (call-leaf vd_kb_u32s req kb 1 0 5)
+            (put-u64! kb 48 0) (call-leaf vd_kb_ptrs req kb 7 1 6)
+            (return (bit-or 13 (bit-or (shl 6 8) (shl 2 16))))))
+        (if (= vi 12)
+          (if (!= a0 0)
+            (progn (call-leaf vd_kb_ptrs req kb 0 0 3) (put-u64! kb 24 (call-leaf vd_dp req 4))
+                   (return (bit-or 5 (bit-or (shl 4 8) (shl 1 16)))))
+            (progn (call-leaf vd_kb_ptrs req kb 0 0 5) (return (bit-or 6 (bit-or (shl 5 8) (shl 1 16)))))))
+        (if (= vi 15)
+          (progn (call-leaf vd_kb_ptrs req kb 0 0 2) (put-u64! kb 16 (bit-and (call-leaf vd_di req 1) 4294967295))
+                 (put-u64! kb 24 fb) (return 4)))
+        (if (or (= vi 4) (= vi 7) (= vi 9) (= vi 10) (= vi 11) (= vi 13) (= vi 14) (= vi 16) (= vi 17) (= vi 25))
+          (let* ((np i64 (if (= vi 9) 4 (if (or (= vi 10) (= vi 11) (= vi 13) (= vi 16)) 3 2)))
+                 (nd i64 (if (or (= vi 11) (= vi 13) (= vi 14)) 6
+                           (if (or (= vi 7) (= vi 10) (= vi 17)) 5
+                             (if (or (= vi 4) (= vi 16)) 4 (if (= vi 25) 3 2))))))
+            (call-leaf vd_kb_ptrs req kb 0 0 np) (call-leaf vd_kb_u32s req kb np 0 nd)
+            (if (or (= vi 13) (= vi 14)) (put-u64! kb (shl np 3) a0))
+            (if (= vi 17) (put-u64! kb (shl (+ np 4) 3) a0))
+            (if (= vi 11) (progn (put-u64! kb (shl (+ np nd) 3) fb) (return (+ (+ np nd) 1))))
+            (return (+ np nd))))
+        (return -1)))))
+
+;; cuBLASLt plan cache lookup/eviction/descriptor planner and filmstrip blit-list planner.
+(def xa-vd-lt-film-src ()
+  '(
+    ;; Looks up req_key (88 B VdPlanKey) in keys[96] (8448 B); writes 13 x i64 into out_desc (104 B).
+    ;; Returns 1 on hit, 0 on miss (with LRU/empty slot & Lt descriptor dims), -1 on bad args.
+    (def vd_as_lt_cache_plan ((keys (slice u8)) (req_key (slice u8)) (out_desc (slice u8 mut))) -> i64
+      (if (or (slice-null? keys) (slice-null? req_key) (slice-null? out_desc)
+              (< (len keys) 8448) (< (len req_key) 88) (< (len out_desc) 104)) (return -1))
+      (let ((m i64 (field-get VdPlanKey m req_key 0)) (n i64 (field-get VdPlanKey n req_key 0))
+            (k i64 (field-get VdPlanKey k req_key 0)) (ep i64 (field-get VdPlanKey ep req_key 0))
+            (wt i64 (field-get VdPlanKey wt req_key 0)) (cdt i64 (field-get VdPlanKey cdt req_key 0))
+            (adt i64 (field-get VdPlanKey adt req_key 0)) (lda i64 (field-get VdPlanKey lda req_key 0))
+            (ldb i64 (field-get VdPlanKey ldb req_key 0)) (ldc i64 (field-get VdPlanKey ldc req_key 0))
+            (i i64 0) (best i64 0) (best_u i64 -1))
+        (while (< i 96)
+          (let* ((o i64 (* i 88)) (u i64 (field-get VdPlanKey used keys o)))
+            (if (and (!= u 0) (= (field-get VdPlanKey m keys o) m) (= (field-get VdPlanKey n keys o) n)
+                     (= (field-get VdPlanKey k keys o) k) (= (field-get VdPlanKey ep keys o) ep)
+                     (= (field-get VdPlanKey wt keys o) wt) (= (field-get VdPlanKey cdt keys o) cdt)
+                     (= (field-get VdPlanKey adt keys o) adt) (= (field-get VdPlanKey lda keys o) lda)
+                     (= (field-get VdPlanKey ldb keys o) ldb) (= (field-get VdPlanKey ldc keys o) ldc))
+              (progn (put-u64! out_desc 0 i) (put-u64! out_desc 8 1) (return 1)))
+            (if (= u 0) (if (!= best_u 0) (progn (set! best i) (set! best_u 0)))
+              (if (or (= best_u -1) (u< u best_u)) (progn (set! best i) (set! best_u u)))))
+          (set! i (+ i 1)))
+        (put-u64! out_desc 0 best) (put-u64! out_desc 8 0)
+        (put-u64! out_desc 16 (if (!= wt 0) 1 0)) (put-u64! out_desc 24 0)
+        (put-u64! out_desc 32 (if (= ep 0) 1 (if (= ep 1) 4 36)))
+        (put-u64! out_desc 40 (if (= cdt 0) 0 14)) (put-u64! out_desc 48 (if (= adt 0) 0 14))
+        (put-u64! out_desc 56 (if (!= wt 0) k n)) (put-u64! out_desc 64 (if (!= wt 0) n k))
+        (put-u64! out_desc 72 k) (put-u64! out_desc 80 m)
+        (put-u64! out_desc 88 n) (put-u64! out_desc 96 m)
+        (return 0)))
+
+    ;; Builds ordered VdBlitCfg list for VD_FILMSTRIP: cfg_in = 9 x i64 {F,H,W,cnt,sc,sw,fw,fh,has_b}.
+    ;; Writes cnt (has_b=0) or 2*cnt (has_b!=0, alternating a/b) entries into out_blits (1792 B). Returns count or -1.
+    (def vd_as_filmstrip_plan ((cfg_in (slice u8)) (out_blits (slice u8 mut))) -> i64
+      (if (or (slice-null? cfg_in) (slice-null? out_blits) (< (len cfg_in) 72) (< (len out_blits) 1792)) (return -1))
+      (let* ((nf i64 (load-u64 cfg_in 0)) (nh i64 (load-u64 cfg_in 8)) (nw i64 (load-u64 cfg_in 16))
+             (cnt i64 (load-u64 cfg_in 24)) (sc i64 (load-u64 cfg_in 32)) (sw i64 (load-u64 cfg_in 40))
+             (fw i64 (load-u64 cfg_in 48)) (fh i64 (load-u64 cfg_in 56)) (hb i64 (load-u64 cfg_in 64))
+             (nb i64 0) (i i64 0))
+        (if (or (< nf 1) (> nf 4096) (< nh 1) (> nh 4096) (< nw 1) (> nw 4096)
+                (< cnt 1) (> cnt 16) (> cnt nf) (< sc 1) (> sc 4) (< sw 1) (< fw 1) (< fh 1)) (return -1))
+        (while (< i cnt)
+          (let* ((fr i64 (if (> cnt 1) (call-leaf ml_udiv64 (+ (* i (- nf 1)) (shr (- cnt 1) 1)) (- cnt 1)) 0))
+                 (x0 i64 (+ 8 (* i (+ fw 8)))) (o1 i64 (* nb 56)))
+            (field-put! VdBlitCfg sw out_blits o1 sw) (field-put! VdBlitCfg f out_blits o1 fr)
+            (field-put! VdBlitCfg h out_blits o1 nh) (field-put! VdBlitCfg w out_blits o1 nw)
+            (field-put! VdBlitCfg sc out_blits o1 sc) (field-put! VdBlitCfg x0 out_blits o1 x0)
+            (field-put! VdBlitCfg y0 out_blits o1 8) (set! nb (+ nb 1))
+            (if (!= hb 0)
+              (let ((o2 i64 (* nb 56)))
+                (field-put! VdBlitCfg sw out_blits o2 sw) (field-put! VdBlitCfg f out_blits o2 fr)
+                (field-put! VdBlitCfg h out_blits o2 nh) (field-put! VdBlitCfg w out_blits o2 nw)
+                (field-put! VdBlitCfg sc out_blits o2 sc) (field-put! VdBlitCfg x0 out_blits o2 x0)
+                (field-put! VdBlitCfg y0 out_blits o2 (+ 16 fh)) (set! nb (+ nb 1)))))
+          (set! i (+ i 1)))
+        (return nb)))))
