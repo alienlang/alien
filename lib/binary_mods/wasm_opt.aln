@@ -2,16 +2,9 @@
 (module wasm_opt
   (export fuse-code)
 
-  ;; Word count of an emitted (not binary Wasm) instruction, including any branch table entries.
-  (def- width ((op i64) (cnt i64)) -> i64
-    (case op
-      (7 (fx+ 7 (fx* 3 cnt)))
-      (225 5)
-      ((3 4 14) 4)
-      ((10 12 13 17 18 66) 3)
-      ((2 5 6 8 9 11 15 16 32 33 34 35 36 37 38 39 40 41 44 45 46 47 48 49 50 51 52 53 54 55 58 59 60 61 62
-          65 197 198 216 217 220 221 222 223 224) 2)
-      (else 1)))
+  ;; Static 226-byte ASCII table of emitted instruction widths '1'..'5' for opcodes 0..225 (op 7 is 7+3*cnt; >225 is 1).
+  (def- width-tbl () -> str
+    "1124422122323342233111111111111122222222221122222222222211222221123111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111122111111111111111112211222225")
 
   ;; Only scalar integer ALUs that are total on u32 words may be combined with either producer.
   (def- alu? ((op i64)) -> bool
@@ -62,8 +55,8 @@
   (def- fused-span ((op i64)) -> i64
     (case op
       (20 13) ((21 27 28 30 226 241 245 247 248 251 252) 5) (22 14) ((23 26 29 238) 6) ((24 200 205) 8)
-      ((199 203 207) 12) (201 10) ((19 31 202 229 237 249 253) 4) ((204 227 228 244 246 255) 7) (206 11) ((25 230 242 243) 9)
-      ((231 234 239 250) 3) ((232 233 235 236 240) 5) (254 2) (else 0)))
+      ((199 203 207) 12) (201 10) ((19 31 188 189 190 202 229 237 249 253) 4) ((204 227 228 244 246 255) 7) (206 11) ((25 230 242 243) 9)
+      ((191 231 234 239 250) 3) ((232 233 235 236 240) 5) (254 2) (else 0)))
 
   ;; True for total binary float (f32: 146..149, f64: 160..163) and total binary i64 arithmetic/bitwise/shift opcodes.
   (def- f32-alu? ((op i64)) -> bool (and (fx>= op 146) (fx<= op 149)))
@@ -106,6 +99,8 @@
            (69 (if (and (fx< (fx+ p 4) end) (simple-branch? (i32-vec-ref code (fx+ p 3)))) 21 0))
            (40 (if (fx< (fx+ p 3) end) 229 0))
            (41 (if (fx< (fx+ p 3) end) 31 0))
+           (45 (if (fx< (fx+ p 3) end) 188 0))
+           (58 (if (fx< (fx+ p 3) end) 190 0))
            (10 (if (and (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 3)) 1)) 247 0))
            (2 (if (fx< (fx+ p 3) end)
                 (let ((tgt (i32-vec-ref code (fx+ p 3))))
@@ -140,8 +135,9 @@
                 (t 0))))
            ((and (fx= next 37) (fx< (fx+ p 4) end))
             (if (i64-alu2? (i32-vec-ref code (fx+ p 4))) 27 0))
-           ((and (i64-alu2? next) (fx< (fx+ p 4) end)
-                 (let ((post (i32-vec-ref code (fx+ p 3)))) (or (fx= post 38) (fx= post 39)))) 30)
+           ((and (fx= next 55) (fx< (fx+ p 3) end)) 189)
+           ((and (i64-alu2? next) (fx< (fx+ p 2) end))
+            (if (and (fx< (fx+ p 4) end) (let ((post (i32-vec-ref code (fx+ p 3)))) (or (fx= post 38) (fx= post 39)))) 30 191))
            ((and (fx= next 84) (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 3)) 5)) 28)
            (t 0)))
         (66
@@ -163,7 +159,7 @@
            0))
         (else 0))))
 
-  ;; Scans original boundaries and jumps over fused spans (param 0 enables __pwf, 0 multi-value closure!).
+  ;; Scans original boundaries and jumps over fused spans (param 0 enables __pwf, 1-load width-tbl for non-fusible ops!).
   (def- fuse-loop ((code !i32-vec) (p i64) (end i64)) -> i32-vec
     (if (fx>= p end)
       code
@@ -172,9 +168,16 @@
           (let ((tag (fuse-tag code p end op)))
             (if (fx> tag 0)
               (fuse-loop (i32-vec-set code p tag) (fx+ p (fused-span tag)) end)
-              (fuse-loop code (fx+ p (width op 0)) end)))
-          (let ((cnt (if (fx= op 7) (i32-vec-ref code (fx+ p 1)) 0)))
-            (fuse-loop code (fx+ p (width op cnt)) end))))))
+              (fuse-loop code
+                (fx+ p
+                  (cond
+                    ((fx= op 66) 3)
+                    ((fx>= op 106) 1)
+                    (t 2)))
+                end)))
+          (let ((w (cond ((fx= op 7) (fx+ 7 (fx* 3 (i32-vec-ref code (fx+ p 1)))))
+                         ((and (fx>= op 0) (fx< op 226)) (fx- (byte (width-tbl) op) 48)) (t 1))))
+            (fuse-loop code (fx+ p w) end))))))
 
   ;; Rewrites validated code in place with fused superinstructions, leaving interior words intact for branch targets.
   (def fuse-code ((code !i32-vec) (p i64) (end i64)) -> i32-vec

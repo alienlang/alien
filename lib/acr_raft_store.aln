@@ -411,15 +411,34 @@
                   (Err (cat "fsync-dir failed: " dir)))
                 (Err (cat "rename failed: " tmp " -> " path)))))))))
 
-  ;; Read entire regular file if it exists: only ENOENT (-2) yields (Ok nil); other errors fail loudly.
+  ;; Read remaining bytes [off, sz) from already-open regular fd in <=64 MiB chunks into !strbuf (256 MiB cap, zero path reopen/TOCTOU, short-read/EOF safe!).
+  (def- pread-chunks-fd ((fd i64) (off i64) (sz i64) (sb !strbuf)) -> str (!fs)
+    (if (fx>= off sz) (strbuf-to-str sb)
+      (let* ((rem (fx- sz off)) (req (if (fx<= rem 67108864) rem 67108864))
+             (chunk (fd-pread fd req off)) (got (len chunk)))
+        (if (fx<= got 0) (strbuf-to-str sb)
+          (pread-chunks-fd fd (fx+ off got) sz (strbuf-push-slice! sb chunk 0 got))))))
+
+  ;; Entry wrapper allocating unique !strbuf for >64 MiB chunked fd-pread without lambda capture.
+  (def- pread-fd-large ((fd i64) (sz i64)) -> str (!fs)
+    (let (((sb !strbuf) (strbuf-new sz)))
+      (pread-chunks-fd fd 0 sz sb)))
+
+  ;; Read entire regular file via single open+fstat+pread+close (chunked via 256 MiB strbuf if >64 MiB): only ENOENT (-2) yields (Ok nil).
   (def- read-optional-file ((path str)) -> (Result (? str) str) (!fs !try)
-    (let ((fd (fd-open path 64 0)))
+    (let ((fd (fd-open path 448 0)))
       (cond
         ((fx= fd -2) (Ok nil))
         ((fx< fd 0) (Err (cat "open failed (errno=" (str (fx- 0 fd)) "): " path)))
-        (t (fd-close fd)
-           (let ((r (xa-try (lambda () -> str (read-file path)))))
-             (if (and (vecp r) (eq (at r 0) 'ok)) (Ok (at r 1)) (Err (cat "read failed: " path))))))))
+        (t (let ((sz (fd-size fd)))
+             (cond
+               ((fx= sz 0) (progn (fd-close fd) (Ok "")))
+               ((fx< sz 0) (progn (fd-close fd) (Err (cat "fstat failed: " path))))
+               (t (let* ((r (xa-try (lambda () -> str
+                                      (if (fx<= sz 67108864) (fd-pread fd sz 0)
+                                        (pread-fd-large fd sz)))))
+                         (_ (fd-close fd)))
+                    (if (and (vecp r) (eq (at r 0) 'ok)) (Ok (at r 1)) (Err (cat "read failed: " path)))))))))))
 
   ;; Truncate wal.bin at valid-end bytes and fdatasync so torn trailing bytes are removed cleanly.
   (def- truncate-wal-file ((wal-path str) (valid-end i64)) -> (Result bool str) !fs
@@ -763,50 +782,36 @@
     (let ((n (len blob)))
       (if (or (fx< n 29) (not (fx= (bytes-u32-at blob 0) 827608402)) (not (verify-crc blob)))
         (Err "corrupted meta.bin header or crc")
-        (let ((ver (dec-u32 blob 4))
-              (end (fx- n 4)))
-          (cond
-            ((fx= ver 1)
-             (let ((mr (dec-meta-body blob 8 end)))
-               (if (or (null mr) (not (fx= (at mr 3) end)))
-                 (Err "corrupted meta.bin body")
-                 (Ok (vec (at mr 0) (at mr 1) (at mr 2) nil)))))
-            ((fx= ver 2)
-             (let ((mr (dec-meta-body blob 8 end)))
-               (if (null mr)
-                 (Err "corrupted meta.bin body")
-                 (let ((br (dec-voters blob (at mr 3) end)))
-                   (if (or (null br) (not (fx= (cdr br) end)))
-                     (Err "corrupted meta.bin base-voters")
-                     (Ok (vec (at mr 0) (at mr 1) (at mr 2) (car br))))))))
-            (t (Err "unsupported meta.bin version")))))))
+        (let ((ver (dec-u32 blob 4)) (end (fx- n 4)))
+          (if (not (or (fx= ver 1) (fx= ver 2)))
+            (Err "unsupported meta.bin version")
+            (let ((mr (dec-meta-body blob 8 end)))
+              (cond
+                ((or (null mr) (and (fx= ver 1) (not (fx= (at mr 3) end)))) (Err "corrupted meta.bin body"))
+                ((fx= ver 1) (Ok (vec (at mr 0) (at mr 1) (at mr 2) nil)))
+                (t (let ((br (dec-voters blob (at mr 3) end)))
+                     (if (or (null br) (not (fx= (cdr br) end)))
+                       (Err "corrupted meta.bin base-voters")
+                       (Ok (vec (at mr 0) (at mr 1) (at mr 2) (car br)))))))))))))
 
   ;; Internal recovery helper returning (Ok (cons RaftRecovered last-wal-crc)) or (Err msg).
   (def- recover-dir-with-crc ((dir str) (default-voters (list i64)))
       -> (Result (pair RaftRecovered i64) str) (!fs !try)
-    (let ((sr (read-optional-file (cat dir "/snap.bin"))))
-      (match sr
-        ((Err e) (Err e))
-        ((Ok sblob)
-         (let ((snap-res (if (null sblob)
-                           (Ok (vec 0 0 default-voters (map)))
-                           (decode-snap-file sblob))))
-           (match snap-res
-             ((Err e) (Err e))
-             ((Ok sp0)
-              (let ((mr (read-optional-file (cat dir "/meta.bin"))))
-                (match mr
-                  ((Err e) (Err e))
-                  ((Ok mblob)
-                   (let ((meta-res (if (null mblob)
-                                     (Ok (vec 0 nil (at sp0 2) (at sp0 2)))
-                                     (decode-meta-file mblob))))
-                     (match meta-res
-                       ((Err e) (Err e))
-                       ((Ok mp)
-                        (let* ((base-vs (if (and (null sblob) (not (null (at mp 3)))) (at mp 3) (at sp0 2)))
-                               (sp (vec (at sp0 0) (at sp0 1) base-vs (at sp0 3))))
-                          (recover-wal-stage dir sp (vec (at mp 0) (at mp 1) (at mp 2)))))))))))))))))
+    (match (read-optional-file (cat dir "/snap.bin"))
+      ((Err e) (Err e))
+      ((Ok sblob)
+       (match (if (null sblob) (Ok (vec 0 0 default-voters (map))) (decode-snap-file sblob))
+         ((Err e) (Err e))
+         ((Ok sp0)
+          (match (read-optional-file (cat dir "/meta.bin"))
+            ((Err e) (Err e))
+            ((Ok mblob)
+             (match (if (null mblob) (Ok (vec 0 nil (at sp0 2) (at sp0 2))) (decode-meta-file mblob))
+               ((Err e) (Err e))
+               ((Ok mp)
+                (let ((base-vs (if (and (null sblob) (not (null (at mp 3)))) (at mp 3) (at sp0 2))))
+                  (recover-wal-stage dir (vec (at sp0 0) (at sp0 1) base-vs (at sp0 3))
+                    (vec (at mp 0) (at mp 1) (at mp 2)))))))))))))
 
   ;; Replay snapshot + metadata + WAL from dir, truncating any torn tail and rejecting mid-file corruption.
   (def raft-store-recover-dir ((dir str) (default-voters (list i64))) -> (Result RaftRecovered str) (!fs !try)
@@ -814,43 +819,35 @@
       ((Err e) (Err e))
       ((Ok pr) (Ok (car pr)))))
 
+  ;; Build an Ok (cons RaftRecovered crc) recovery outcome from ReplayAcc and snapshot tuple sp.
+  (def- mk-recovered ((a ReplayAcc) (sp (tuple i64 i64 (list i64) (map str str)))
+                      (es (list WalEntry)) (tr bool) (c i64)) -> (Result (pair RaftRecovered i64) str)
+    (Ok (cons (make-raftrecovered (replayacc-term a) (replayacc-voted-for a) (replayacc-voters a)
+                (at sp 0) (at sp 1) (at sp 2) (at sp 3) es tr) c)))
+
   ;; Stage 2 of recovery: replay wal.bin on top of decoded snapshot sp and metadata mp, returning last CRC.
   (def- recover-wal-stage ((dir str) (sp (tuple i64 i64 (list i64) (map str str)))
                            (mp (tuple i64 (? i64) (list i64))))
       -> (Result (pair RaftRecovered i64) str) (!fs !try)
-    (let* ((wal-path (cat dir "/wal.bin"))
-           (wr (read-optional-file wal-path))
-           (acc0 (make-replayacc (at mp 0) (at mp 1) (at mp 2) (at sp 0)))
-           (icrc (wal-init-crc)))
-      (match wr
+    (let* ((wal-path (cat dir "/wal.bin")) (icrc (wal-init-crc))
+           (acc0 (make-replayacc (at mp 0) (at mp 1) (at mp 2) (at sp 0))))
+      (match (read-optional-file wal-path)
         ((Err e) (Err e))
         ((Ok wblob)
          (cond
-           ((or (null wblob) (fx= (len wblob) 0))
-            (Ok (cons (make-raftrecovered (at mp 0) (at mp 1) (at mp 2)
-                        (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil nil)
-                      icrc)))
+           ((or (null wblob) (fx= (len wblob) 0)) (mk-recovered acc0 sp nil nil icrc))
            ((fx< (len wblob) 8)
-            (match (truncate-wal-file wal-path 0)
-              ((Err e) (Err e))
-              ((Ok _)
-               (Ok (cons (make-raftrecovered (at mp 0) (at mp 1) (at mp 2)
-                           (at sp 0) (at sp 1) (at sp 2) (at sp 3) nil t)
-                         icrc)))))
+            (match (truncate-wal-file wal-path 0) ((Err e) (Err e)) ((Ok _) (mk-recovered acc0 sp nil t icrc))))
            ((or (not (fx= (bytes-u32-at wblob 0) 843863890)) (not (fx= (dec-u32 wblob 4) 2)))
             (Err "corrupted wal.bin magic header"))
            (t
             (match (replay-wal-next! (u8-vec-make 8 0) wblob 8 (len wblob) icrc acc0 (at sp 0) (at sp 0) nil (make-map))
               ((Err e) (Err e))
               ((Ok res)
-               (let* ((acc1 (at res 0)) (es (at res 1)) (valid-end (at res 2)) (trunc-p (at res 3)) (last-crc (at res 4))
-                      (tr-ok (if trunc-p (truncate-wal-file wal-path valid-end) (Ok t))))
-                 (match tr-ok
+               (let ((trunc-p (at res 3)))
+                 (match (if trunc-p (truncate-wal-file wal-path (at res 2)) (Ok t))
                    ((Err e) (Err e))
-                   ((Ok _)
-                    (Ok (cons (make-raftrecovered (replayacc-term acc1) (replayacc-voted-for acc1)
-                                (replayacc-voters acc1) (at sp 0) (at sp 1) (at sp 2) (at sp 3) es trunc-p)
-                              last-crc)))))))))))))
+                   ((Ok _) (mk-recovered (at res 0) sp (at res 1) trunc-p (at res 4)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Per-Cluster Durable Storage Actor
@@ -870,7 +867,7 @@
 
   ;; Close an open WAL fd and drop its cached chain CRC for node-id if present.
   (def- close-node-handle ((h StoreHandles) (node-id i64)) -> StoreHandles !fs
-    (let ((fds (storehandles-fds h)) (crcs (storehandles-crcs h)) (c1 (if (has (storehandles-crcs h) node-id) (del (storehandles-crcs h) node-id) (storehandles-crcs h))))
+    (let* ((fds (storehandles-fds h)) (crcs (storehandles-crcs h)) (c1 (if (has crcs node-id) (del crcs node-id) crcs)))
       (if (has fds node-id)
         (let ((fd (get fds node-id))) (if (fx>= fd 0) (fd-close fd) 0) (make-storehandles (del fds node-id) c1))
         (make-storehandles fds c1))))
@@ -1084,13 +1081,17 @@
   ;; Tight persistent deletion loop for narrow key slices [from, to].
   (def- (map-drop-loop v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
     (let ((m1 (del m from))) (if (fx= from to) m1 (map-drop-loop m1 (fx+ from 1) to))))
-  ;; Remove every entry with key in [from, to] (FBIP map-from-pairs survivor rebuild when span > len/4 or sparse).
+  ;; Remove every entry with key in [from, to] (FBIP survivor rebuild when span > len/4, else in-place del loop).
   (def (map-drop-range v) ((m (map i64 v)) (from i64) (to i64)) -> (map i64 v)
-    (cond
-      ((or (fx> from to) (fx= (len m) 0)) m)
-      ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (fxshr (len m) 2)))
-       (map-from-pairs (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v)) (if (and (fx>= k from) (fx<= k to)) ps (cons (cons k val) ps))) nil m)))
-      (t (map-drop-loop m from to))))
+    (let ((mn (len m)))
+      (cond
+        ((or (fx> from to) (fx= mn 0)) m)
+        ((or (fx< from 0) (fx< to 0) (fx> (fx- to from) (fxshr mn 2)))
+         (map-from-pairs
+           (map-fold (lambda ((ps (list (pair i64 v))) (k i64) (val v)) -> (list (pair i64 v))
+                       (if (and (fx>= k from) (fx<= k to)) ps (cons (cons k val) ps)))
+             nil m)))
+        (t (map-drop-loop m from to)))))
 
   ;; Spawn the per-cluster durable storage actor rooted at data-dir.
   (def raft-store-actor-start ((data-dir str)) -> (pid RaftStoreMsg) (!fs !actors !try)
