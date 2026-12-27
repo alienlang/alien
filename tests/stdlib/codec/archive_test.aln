@@ -1624,6 +1624,69 @@
                (zip-par-ents-eq? ts seq-tight-u (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-opts-par raw16 tight-u th)))))
       (th/ck "zip-par: nested pmap-vec pack/unpack succeeds bit-exact without deadlock" nested-ok))))
 
+;; Builds one stored ZIP local header plus payload for hand-ordered archive fixtures.
+(def- mk-stored-local ((name str) (data str)) -> str
+  (bytes-concat
+    (list (u32-le 67324752) (u16-le 20) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 33)
+          (u32-le (z/crc32 data)) (u32-le (len data)) (u32-le (len data))
+          (u16-le (len name)) (u16-le 0) name data)))
+
+;; Builds one stored ZIP central-directory header pointing at a local header offset.
+(def- mk-stored-cd ((name str) (data str) (off i64)) -> str
+  (bytes-concat
+    (list (u32-le 33639248) (u16-le 788) (u16-le 20) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 33)
+          (u32-le (z/crc32 data)) (u32-le (len data)) (u32-le (len data))
+          (u16-le (len name)) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 0)
+          (u32-le (fxshl 33188 16)) (u32-le off) name)))
+
+;; Pins reordered ZIP spans (including offsets past 256 and 512 MiB), a large odd TAR size, and the ZIP UTF-8 flag.
+(def- t-span-and-header-pins ((tl th/Tally)) -> th/Tally
+  (let* ((la (mk-stored-local "a.txt" "alpha"))
+         (lb (mk-stored-local "b.txt" "bravo-bravo"))
+         (lc (mk-stored-local "c.txt" "charlie"))
+         (cd (bytes-concat (list (mk-stored-cd "a.txt" "alpha" (len lb))
+                                 (mk-stored-cd "b.txt" "bravo-bravo" 0)
+                                 (mk-stored-cd "c.txt" "charlie" (fx+ (len lb) (len la))))))
+         (reordered (bytes-concat
+                      (list lb la lc cd
+                            (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le 3) (u16-le 3)
+                            (u32-le (len cd)) (u32-le (fx+ (fx+ (len lb) (len la)) (len lc))) (u16-le 0))))
+         (big-data (rep "01234567" 262145))
+         (big-tar (unwrap-str (arc/tar-pack (list (arc/archive-file-meta "big-odd.bin" (sub big-data 0 2097159) 420 1700000000)))))
+         (utf8-name (cat "caf" (bytes-byte 195) (bytes-byte 169) ".txt"))
+         (utf8-zip (unwrap-str (arc/zip-pack-opts
+                                 (list (arc/archive-file "plain.txt" "a") (arc/archive-file utf8-name "b"))
+                                 (arc/make-zippackopts 0 0 ""))))
+         (l0 (find-sig-k utf8-zip (bytes-u32 67324752) 0 0))
+         (l1 (find-sig-k utf8-zip (bytes-u32 67324752) 0 1))
+         (c0 (find-sig-k utf8-zip (bytes-u32 33639248) 0 0))
+         (c1 (find-sig-k utf8-zip (bytes-u32 33639248) 0 1)))
+    (->> tl
+      (ck-ok-ents "zip: valid reordered archive decodes in central-directory order"
+                  (list (arc/archive-file-meta "a.txt" "alpha" 420 315532800)
+                        (arc/archive-file-meta "b.txt" "bravo-bravo" 420 315532800)
+                        (arc/archive-file-meta "c.txt" "charlie" 420 315532800))
+                  (arc/zip-unpack reordered))
+      (th/ck "zip: packed spans cover shuffled offsets past 256 and 512 MiB (pins shift 30)"
+          (and (arc/zip-spans-covered?
+                 (list (cons 600000000 600000100) (cons 0 268435456)
+                       (cons 268435456 280000000) (cons 536870912 600000000)
+                       (cons 280000000 536870912))
+                 600000100)
+               (not (arc/zip-spans-covered?
+                      (list (cons 0 268435456) (cons 268435455 280000000)) 280000000))
+               (not (arc/zip-spans-covered?
+                      (list (cons 0 268435456) (cons 268435457 280000000)) 280000000))))
+      (th/ck "tar: 2097159-byte file emits exact size field and header checksum"
+          (and (equal (sub big-tar 124 135) "00010000007")
+               (equal (sub big-tar 0 512) (fix-tar-chksum (sub big-tar 0 512) nil))
+               (match (arc/tar-unpack big-tar)
+                 ((res/Ok xs) (and (fx= (length xs) 1) (fx= (len (arc/archiveentry-data (car xs))) 2097159)))
+                 ((res/Err _) nil))))
+      (th/ck "zip: UTF-8 filename sets flag 2048 in local and central headers, ASCII entry stays clear"
+          (and (fx= (bytes-u16-at utf8-zip (fx+ l0 6)) 0) (fx= (bytes-u16-at utf8-zip (fx+ l1 6)) 2048)
+               (fx= (bytes-u16-at utf8-zip (fx+ c0 8)) 0) (fx= (bytes-u16-at utf8-zip (fx+ c1 8)) 2048))))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (th/make-tally 0 nil))
@@ -1648,7 +1711,8 @@
                (t-r3-chksum-and-dir-fallback-pins)
                (t-r5-swar-tail-octal-and-probe-pins)
                (t-r5-r2-audit-mutant-pins)
-               (t-zip-par))))
+               (t-zip-par)
+               (t-span-and-header-pins))))
     (if (null (th/tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
       (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "
