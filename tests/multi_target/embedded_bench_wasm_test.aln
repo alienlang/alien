@@ -708,8 +708,8 @@
 
 ;; ---- Function code per arm ----
 
-;; Preload for Node with --allow-natives-syntax that records the timed function of every arm. At exit it writes how
-;; many arms there were, how many source texts, and in how many of them V8 has seen one function at every call site.
+;; Preload for Node with --allow-natives-syntax. After the bridge prints its version, record the arm and source
+;; counts and dump each timed function's V8 feedback vector. Node 22 has DebugPrint but not GetFeedback.
 (def- watch-source () -> str
   (string-join
     (list "const sources = [], runs = [];"
@@ -721,14 +721,29 @@
           "  },"
           "});"
           "process.on('exit', () => {"
-          "  const single = runs.filter((run) => {"
-          "    const calls = %GetFeedback(run).filter((slot) => slot?.[0] === 'Call');"
-          "    return calls.length > 0 && calls.every((slot) => slot[1] === 'MONOMORPHIC');"
-          "  });"
-          "  require('fs').writeFileSync(process.env.WATCH_LOG,"
-          "    `${sources.length} arms, ${new Set(sources).size} sources, ${single.length} monomorphic`);"
+          "  const counts = `${sources.length} arms, ${new Set(sources).size} sources`;"
+          "  require('fs').writeSync(1, `V8 feedback: ${counts}\\n`);"
+          "  for (const run of runs) %DebugPrint(run);"
           "});")
     "\n"))
+
+;; Count only dumps with at least one Call slot and no Call slot in any state other than MONOMORPHIC.
+(def- monomorphic-runs ((lines (list str)) (calls bool) (mono bool) (n i64)) -> i64
+  (let ((total (if (and calls mono) (fx+ n 1) n)))
+    (cond
+      ((null lines) total)
+      ((string-eq-at (car lines) 0 "DebugPrint:") (monomorphic-runs (cdr lines) nil t total))
+      ((and (string-eq-at (car lines) 0 " - slot #") (has-text (car lines) " Call "))
+       (monomorphic-runs (cdr lines) t (and mono (has-text (car lines) " Call MONOMORPHIC {")) n))
+      (t (monomorphic-runs (cdr lines) calls mono n)))))
+
+;; Read the feedback after the bridge's version line, or return no summary when the watcher did not run.
+(def- arm-feedback ((text str)) -> str
+  (let ((lines (cdr (parts text "\n" 0))) (prefix "V8 feedback: "))
+    (if (and (pairp lines) (string-eq-at (car lines) 0 prefix))
+      (cat (sub (car lines) (len prefix) (len (car lines))) ", "
+           (str (monomorphic-runs (cdr lines) nil t 0)) " monomorphic")
+      "")))
 
 ;; V8 sees one kernel per arm. Without the arm's number in the source text it would not, which the second run shows.
 (def- check-arms ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
@@ -737,19 +752,19 @@
          ((env EnvPairs) (list (cons "WATCH_LOG" (work ctx "watch.log"))))
          (_w (write-file (work ctx "watch.cjs") (watch-source)))
          (_e (script (work ctx "watched")
-                     (cat "exec " (quoted (ctx-node ctx)) " --allow-natives-syntax -r " (quoted (work ctx "watch.cjs"))
-                          " \"$@\"")))
+                     (cat (quoted (ctx-node ctx)) " --allow-natives-syntax -r " (quoted (work ctx "watch.cjs"))
+                          " \"$@\" >\"$WATCH_LOG\" || exit $?\nsed '/^V8 feedback: /,$d' \"$WATCH_LOG\"")))
          (r (run ctx (inside ctx) "/" env (bench-args ctx "watched")))
-         (arms (read-file (work ctx "watch.log")))
+         (arms (arm-feedback (read-file (work ctx "watch.log"))))
          (_s (write-file bridge (swap text " /* arm ${armCount++} */" "")))
          (r2 (run ctx (inside ctx) "/" env (bench-args ctx "watched")))
-         (shared (read-file (work ctx "watch.log"))))
+         (shared (arm-feedback (read-file (work ctx "watch.log")))))
     (write-file bridge text)
     (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat "run on the real clock: " (at r 2)))
          (chk (equal arms "16 arms, 16 sources, 16 monomorphic") (cat "timed arms share function code: " arms))
          (chk (and (fx= (at r2 0) 0) (has-text shared "16 arms, 4 sources, ") (not (has-text shared "16 monomorphic")))
               (cat "the check misses shared function code: " shared))
-         (pass "V8 sees one kernel at every call site of the 16 arms"))))
+         (pass (cat "V8 feedback: " arms "; shared-code control: " shared)))))
 
 ;; Preload for the fixed clock that writes down which exports of which files run inside each timed interval, and how
 ;; often. It knows a module by its bytes, whatever its position in the job.
