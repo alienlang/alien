@@ -32,6 +32,23 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w7_tbe_ann_fs_test FAIL: " msg))))
 
+;; Valgrind suppression for one glibc loader false positive, and nothing else. At a narrow range of
+;; argv and environment sizes, the AVX2 strcmp that ld.so runs for a preloaded Valgrind library reads
+;; uninitialised bytes from a handle_preload_list stack allocation, so Memcheck reports a conditional
+;; in strcmp called by _dl_name_match_p under handle_preload_list before main even runs. Pinning all
+;; three frames leaves a client strcmp on uninitialised memory, and every leaf error, fully reported.
+(def- ld-preload-supp-src () -> str
+  (string-join
+    (list "{" "   glibc_ld_preload_strcmp_avx2_uninit" "   Memcheck:Cond" "   fun:strcmp"
+          "   fun:_dl_name_match_p" "   ..." "   fun:handle_preload_list" "}" "")
+    "\n"))
+
+;; Runs one Valgrind command with DEBUGINFOD_URLS cleared. With it set, Valgrind waits out network
+;; timeouts for debug information these gates never need, while every other command keeps its
+;; environment.
+(def- run-valgrind ((argv (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil)) argv ""))
+
 ;; Reads a NUL-terminated C string from b starting at off.
 (def- rd-cstr ((b str) (off i64)) -> str
   (if (or (fx< off 0) (fx>= off (len b)))
@@ -1678,8 +1695,21 @@
       "        && !st->slots[q_expect].in_use && st->slots[q_expect].host_ptr == NULL);"
       "    rt_free_slot_idx(st, spw); }"
       "}"
+      "/* The SIGBUS guard requests SA_ONSTACK. A kernel delivers on the normal stack when the host"
+      " * installed no alternate stack, and the native gate 3c runs keep covering that fallback. Valgrind"
+      " * 3.22 handles it differently: at many argv and environment sizes it reports that it can't"
+      " * extend the main stack during signal delivery, then kills the process before the handler"
+      " * runs. The Valgrind run therefore passes sigaltstack, which supplies the alternate stack the"
+      " * guard asked for. Pool threads don't need one here, since their stacks are fully mapped. */"
+      "static _Alignas(16) char w7_sigalt[128 * 1024];"
       "int main(int argc, char **argv) {"
       "  CHK(\"tmp arg\", argc >= 2);"
+      "  if (argc >= 3) {"
+      "    CHK(\"sigaltstack arg\", argc == 3 && strcmp(argv[2], \"sigaltstack\") == 0);"
+      "    stack_t ss; memset(&ss, 0, sizeof(ss));"
+      "    ss.ss_sp = w7_sigalt; ss.ss_size = sizeof(w7_sigalt);"
+      "    CHK(\"sigaltstack\", sigaltstack(&ss, NULL) == 0);"
+      "  }"
       "  /* M5-R2 / C1: dynamic sysconf(_SC_PAGESIZE) SIGBUS truncation fixture (pgsz+16 -> pgsz) */"
       "  long ps = sysconf(_SC_PAGESIZE); size_t pgsz = (ps > 0) ? (size_t)ps : 4096u; size_t fsz = pgsz + 16u;"
       "  char tpath[512]; snprintf(tpath, sizeof(tpath), \"%s/c1_trunc.ann\", argv[1]);"
@@ -1752,7 +1782,9 @@
          (_rk (chk! (cat "run gate3 plain (--bench): " (at rr 1) (at rr 2))
                     (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK"))))
          (clang (sh/which "clang"))
-         (vg (sh/which "valgrind")))
+         (vg (sh/which "valgrind"))
+         (supp (sh/path-join tmp "ld_preload.supp"))
+         (_ws (write-file supp (ld-preload-supp-src))))
     (if (stringp clang)
       (let* ((uexe (sh/path-join tmp "w7_parity_fuzz_ubsan"))
              (ucr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
@@ -1765,8 +1797,9 @@
         (print "[OK] Gate 3a: Clang trapping UBSan differential parity + 512-iter hostile fuzz across all 74 leaves"))
       (print "[SKIP] Gate 3a: clang not found for UBSan"))
     (if (stringp vg)
-      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                   "--errors-for-leak-kinds=definite,indirect" exe) "")))
+      (let ((vr (run-valgrind (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                    "--errors-for-leak-kinds=definite,indirect"
+                                    (cat "--suppressions=" supp) exe))))
         (chk! (cat "valgrind memcheck failed: " (at vr 2))
               (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
         (print "[OK] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 74 leaves"))
@@ -1806,9 +1839,12 @@
             (and (fx= (at rr3 0) 0) (s/contains (at rr3 1) "W7_TBE_ANN_GATE3C_OK")))
       (chk! (cat "run gate3c -march=native: " (at rr3n 1) (at rr3n 2))
             (and (fx= (at rr3n 0) 0) (s/contains (at rr3n 1) "W7_TBE_ANN_GATE3C_OK")))
+      ;; Only this run asks for the alternate signal stack; both native runs above keep the
+      ;; kernel's normal-stack fallback. The harness comment at w7_sigalt gives the reason.
       (if (stringp vg)
-        (let ((vr3 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
-                                      "--errors-for-leak-kinds=definite,indirect" e3c tmp) "")))
+        (let ((vr3 (run-valgrind (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect"
+                                       (cat "--suppressions=" supp) e3c tmp "sigaltstack"))))
           (chk! (cat "valgrind gate3c failed: " (at vr3 1) (at vr3 2))
                 (and (fx= (at vr3 0) 0) (s/contains (at vr3 1) "W7_TBE_ANN_GATE3C_OK")))
           (print "[OK] Gate 3c: Dynamic-pagesize SIGBUS (pre/post-CRC/post-val), H1/H2/L-1/C1-R2 TOCTOU, M4-R2 HNSW, H2 SIGFPE, H1 RPC + Valgrind 0 errors / 0 leaks"))
