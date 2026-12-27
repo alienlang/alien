@@ -268,12 +268,83 @@
                   "v2 payload signed by active pub-c authorizes capabilities cleanly")))
     10))
 
+;; Test manifest parser/validator boundaries, SWAR hex edges, error-code precedence, and hash ordering.
+(def- test-manifest-edges-and-precedence () -> i64
+  (let* ((dig (pkg/pkg-payload-sha256-hex "edge-payload"))
+         (mk (lambda ((aid str) (v str) (a str) (c str) (q str) (d str) (s str)) -> str
+               (cat "AM-PKG-V1\napp-id=" aid "\nversion-code=" v "\nabi-rev=" a
+                    "\nrequested-caps=" c "\nstorage-quota-bytes=" q "\npayload-sha256=" d
+                    "\nsigner-key-id=" s)))
+         ;; Max valid boundaries
+         (r-max (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "4294967295" "1" "31" "268435456" dig "a0_.-z")))
+         (_ (need (res/ok-p r-max) "max valid manifest boundaries accepted"))
+         ;; Out-of-range numeric and leading-zero checks
+         (_ (need (and (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "0" "1" "0" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-VERSION))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "01" "1" "0" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-VERSION))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "4294967296" "1" "0" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-VERSION))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "1" "2" "0" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-ABI))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "1" "1" "32" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-CAPS))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "com.ex.a" "1" "1" "0" "268435457" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-QUOTA))) ((res/Ok _) nil)))
+                  "numeric range and leading-zero rejections return exact error codes"))
+         ;; SWAR hex digest boundaries (byte 0, 31, 63 uppercase/non-hex, short/long)
+         (_ (need (and (pkg/pkg-digest-hex-valid? dig)
+                       (not (pkg/pkg-digest-hex-valid? (cat "A" (sub dig 1 64))))
+                       (not (pkg/pkg-digest-hex-valid? (cat (sub dig 0 31) "G" (sub dig 32 64))))
+                       (not (pkg/pkg-digest-hex-valid? (cat (sub dig 0 63) "F")))
+                       (not (pkg/pkg-digest-hex-valid? (sub dig 0 63)))
+                       (not (pkg/pkg-digest-hex-valid? (cat dig "0"))))
+                  "SWAR lowercase hex digest validator catches all boundary positions"))
+         ;; Exact CR/NUL/line-count/prefix precedence over invalid app-id
+         (_ (need (and (match (pkg/pkg-manifest-parse (cat (funcall mk "BAD" "1" "1" "0" "0" dig "p1") "\r"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-MANIFEST-PARSE))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (cat (funcall mk "BAD" "1" "1" "0" "0" dig "p1") (bytes-byte 0)))
+                         ((res/Err e) (= e (pkg/PKG-ERR-MANIFEST-PARSE))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (cat (funcall mk "BAD" "1" "1" "0" "0" dig "p1") "\n"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-MANIFEST-PARSE))) ((res/Ok _) nil))
+                       (match (pkg/pkg-manifest-parse (funcall mk "BAD" "1" "1" "0" "0" dig "p1"))
+                         ((res/Err e) (= e (pkg/PKG-ERR-INVALID-APP-ID))) ((res/Ok _) nil)))
+                  "CR/NUL/line-count parse errors take precedence over field validation"))
+         ;; App-id & signer-id grammar edges and static cap names/labels
+         (_ (need (and (not (pkg/pkg-valid-app-id? "com..a"))
+                       (not (pkg/pkg-valid-app-id? "com.-a"))
+                       (not (pkg/pkg-valid-app-id? "com.a-"))
+                       (not (pkg/pkg-valid-app-id? "1com.a"))
+                       (not (pkg/pkg-valid-signer-id? "pub..1"))
+                       (not (pkg/pkg-valid-signer-id? "-pub"))
+                       (equal (pkg/pkg-cap-name (pkg/PKG-CAP-STORAGE)) "Storage")
+                       (equal (pkg/pkg-cap-name 3) "Unknown")
+                       (equal (pkg/pkg-cap-short-label (pkg/PKG-CAP-LOCATION)) "LOC")
+                       (equal (pkg/pkg-cap-short-label 0) "???"))
+                  "identifier grammar edges and static cap labels accurate"))
+         ;; Keyring order-independent hash across prefix-related key IDs ("pub" vs "pub-1")
+         (pk1 (res/ok-val (c/ed25519-public-key "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")))
+         (pk2 (res/ok-val (c/ed25519-public-key "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")))
+         (ra (pkg/pkgopresult-registry
+               (pkg/pkg-keyring-add
+                 (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub" pk1 "A"))
+                 "pub-1" pk2 "B")))
+         (rb (pkg/pkgopresult-registry
+               (pkg/pkg-keyring-add
+                 (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkg-registry-init) "pub-1" pk2 "B"))
+                 "pub" pk1 "A")))
+         (_ (need (and (equal (pkg/pkg-registry-hash ra) (pkg/pkg-registry-hash rb))
+                       (= (pkg/pkg-registry-hash-56 ra) (pkg/pkg-registry-hash-56 rb)))
+                  "canonical registry hash order-independent across prefix key-ids")))
+    6))
+
 ;; Execute all os.pkg_sandbox headless test suites and print ALL_TESTS_PASSED.
 (def main () -> i64 !io
   (let* ((a (test-manifest-and-validation))
          (b (test-install-grants-handles-and-policy))
-         (c (test-hybrid-install-rotation-and-cosigner-revocation)))
+         (c (test-hybrid-install-rotation-and-cosigner-revocation))
+         (d (test-manifest-edges-and-precedence)))
     (progn
-      (print (cat "test_os_pkg_sandbox: " (str (+ a (+ b c))) " checks passed"))
+      (print (cat "test_os_pkg_sandbox: " (str (+ a (+ b (+ c d)))) " checks passed"))
       (print "ALL_TESTS_PASSED")
       0)))
