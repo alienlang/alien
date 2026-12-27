@@ -156,12 +156,12 @@
   (def form-text ((s str) (x Sx)) -> str
     (clip (collapse-ws s (sx-start x) (sx-end x)) 300))
 
-  ;; Parses the options of an import form: (alias . only-names).
-  (def import-opts ((xs (list Sx)) (alias str) (only (list str))) -> (pair str (list str))
+  ;; Parses an import alias and an optional list of explicitly imported names.
+  (def import-opts ((xs (list Sx)) (alias str) (only (r/Option (list str)))) -> (pair str (r/Option (list str)))
     (cond
       ((or (null xs) (null (cdr xs))) (cons alias only))
       ((equal (sx-sym (car xs)) ":as") (import-opts (cdr (cdr xs)) (sx-sym (car (cdr xs))) only))
-      ((equal (sx-sym (car xs)) ":only") (import-opts (cdr (cdr xs)) alias (map-syms (sx-kids (car (cdr xs))) nil)))
+      ((equal (sx-sym (car xs)) ":only") (import-opts (cdr (cdr xs)) alias (r/Some (map-syms (sx-kids (car (cdr xs))) nil))))
       (t (import-opts (cdr xs) alias only))))
 
   ;; Top-level form spanning off.

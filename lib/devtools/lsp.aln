@@ -73,8 +73,8 @@
   (struct Def (name str) (kind str) (sk i64) (s i64) (e i64) (ns i64) (ne i64) (sig str) (eff str) (doc str)
     (cont str) (kids (list Def)))
 
-  ;; Import form: module name, alias ("" when unqualified), :only names, form and module-name byte ranges.
-  (struct Imp (mod str) (alias str) (only (list str)) (s i64) (e i64) (ns i64) (ne i64))
+  ;; Import form with an optional alias, :only presence and names, and source ranges.
+  (struct Imp (mod str) (alias str) (only (list str)) (only-p bool) (s i64) (e i64) (ns i64) (ne i64))
 
   ;; Indexer accumulator: definitions (reversed), flat name table, imports and exports (reversed), module name.
   (struct Ix (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str))
@@ -862,8 +862,9 @@
              (if (not (sx-sym-p nmx))
                ix
                (let* ((m (sx-sym nmx))
-                      (opts (import-opts (cdr (cdr kids)) "" nil))
-                      (imp (make-imp m (car opts) (cdr opts) (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx)))
+                      (opts (import-opts (cdr (cdr kids)) "" (r/None)))
+                      (imp (make-imp m (car opts) (r/option-unwrap-or (cdr opts) nil) (r/some-p (cdr opts))
+                                     (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx)))
                       (d (make-def m "import" 2 (sx-start f) (sx-end f) (sx-start nmx) (sx-end nmx) (form-text s f) "" doc
                                    cont nil)))
                  (make-ix (cons d (ix-defs ix)) (ix-names ix) (cons imp (ix-imps ix)) (ix-exports ix) (ix-mod ix)))))
@@ -1112,7 +1113,7 @@
       (let* ((im (car imps))
              (al (imp-alias im))
              (pfx (if (fx> (len al) 0) al (imp-mod im))))
-        (if (and (equal pfx a) (or (fx= (len al) 0) (null (imp-only im)) (str-member sym (imp-only im))))
+        (if (and (equal pfx a) (or (fx= (len al) 0) (not (imp-only-p im)) (str-member sym (imp-only im))))
           (r/Some im)
           (imp-by-alias (cdr imps) a sym)))))
 
@@ -1137,7 +1138,7 @@
     (if (null imps)
       (RNone)
       (let ((im (car imps)))
-        (if (and (fx= (len (imp-alias im)) 0) (or (null (imp-only im)) (str-member name (imp-only im))))
+        (if (and (fx= (len (imp-alias im)) 0) (or (not (imp-only-p im)) (str-member name (imp-only im))))
           (match (module-def srv (imp-mod im) name)
             ((RNone) (unqualified-def srv (cdr imps) name))
             (res res))
@@ -1667,11 +1668,6 @@
       (reverse acc)
       (names-defs m (cdr ks) (match (r/map-get-opt m (car ks)) ((r/Some d) (cons d acc)) (_ acc)))))
 
-  ;; Exported definitions of a module (none when it exports nothing), restricted to only.
-  (def- module-exports ((lm Lmod) (only (list str))) -> (list Def)
-    (let ((idx (lmod-idx lm)))
-      (names-defs (index-exported idx) (if (null only) (index-exports idx) only) nil)))
-
   ;; Candidates from every import of the document (both unqualified and mod/sym for unaliased imports).
   (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
     (if (null imps)
@@ -1680,10 +1676,13 @@
         (cands-imports srv (cdr imps) pfx
           (match (find-module srv (imp-mod im))
             ((r/Some lm)
-             (if (fx> (len (imp-alias im)) 0)
-               (cands-defs (module-exports lm (imp-only im)) (cat (imp-alias im) "/") "2" pfx acc)
-               (let ((acc1 (cands-defs (module-exports lm (imp-only im)) "" "2" pfx acc)))
-                 (cands-defs (module-exports lm nil) (cat (imp-mod im) "/") "2" pfx acc1))))
+             (let* ((idx (lmod-idx lm))
+                    (exports (index-exports idx))
+                    (ds (names-defs (index-exported idx) (if (imp-only-p im) (imp-only im) exports) nil)))
+               (if (fx> (len (imp-alias im)) 0)
+                 (cands-defs ds (cat (imp-alias im) "/") "2" pfx acc)
+                 (cands-defs (names-defs (index-exported idx) exports nil) (cat (imp-mod im) "/") "2" pfx
+                   (cands-defs ds "" "2" pfx acc)))))
             (_ acc))))))
 
   ;; Builtin and keyword docs as candidates.
