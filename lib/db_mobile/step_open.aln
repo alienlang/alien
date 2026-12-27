@@ -412,7 +412,7 @@
                 (re (sg/logentry-replay-end-lsn cur)) (cut (sg/manifest-cut-lsn m0))
                 (fr (sg/manifest-durable-frontier m0)) (pl0 (vec-ref iv0 1)) (cm0 (vec-ref iv0 2))
                 (req-end (if is-last (if (fx> fr cut) fr 0) (fx- (sg/logentry-first-lsn (car rest)) 1)))
-                (end-lsn (if is-last -1 req-end)) (end-rec (and (not is-last) (fx> re 0))) (exp-in (vec-ref iv0 3)))
+                (end-lsn (if is-last -1 req-end)) (end-rec (and (not is-last) (fx> re 0))) (exp-in (fx+ (vec-ref iv0 3) 0)))
            (cond
              ((and (fx= exp-in -2)
                    (or (fx<= sq (vec-ref iv0 0)) (fx< fl 1) (fx< re 0)
@@ -423,7 +423,7 @@
               (res/Err (sc/status-from-rec (rc/RecInconsistentManifest))))
              ((and (fx= exp-in -2) (fx> tot (lg/ADML-MAX-LOG-BYTES))) (res/Err (sc/status-from-rec (rc/RecLogCorrupt))))
              ((fx= exp-in -1)
-              (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -1 (vec-ref iv0 4) 0 nil ls nil "" tot is-eof nil lmap lbytes))
+              (stream-and-drain profile m0 eng want-sync allow-cmp sfrs nil "" -1 (fx+ (vec-ref iv0 4) 0) 0 nil ls nil "" tot is-eof nil lmap lbytes))
              (t
               (let* ((exp0 (if (fx= exp-in -2) 0 exp-in)) (rem0 (if (fx= exp-in -2) 0 (vec-ref iv0 4)))
                      (hn0 (if (fx= exp-in -2) (fxshl 36 25) (vec-ref iv0 5)))
@@ -457,8 +457,8 @@
                                                               ((lg/LogOverBudget) (rc/RecOverBudget)) (_ (rc/RecLogCorrupt))))))
                          ((res/Ok spr)
                           (let ((sc (car spr)))
-                            (stream-and-drain profile m0 eng want-sync allow-cmp sfrs (lg/scan-frames sc) buf (cdr spr)
-                                              (lg/scan-last-lsn sc) (lg/scan-end-offset sc) (lg/scan-tail-ended sc)
+                            (stream-and-drain profile m0 eng want-sync allow-cmp sfrs (lg/scan-frames sc) buf (fx+ (cdr spr) 0)
+                                              (fx+ (lg/scan-last-lsn sc) 0) (lg/scan-end-offset sc) (lg/scan-tail-ended sc)
                                               ls nil "" tot is-eof nil lmap lbytes))))))))))))))))
 
   ;; 100% monomorphic streaming log init + feed + drain + optional finalize (0 polymorphic clones, 0 closures!).
@@ -659,7 +659,7 @@
                     (stream-log
                      (let* ((nbytes (fx+ cbytes clen)))
                        (advance-open-logs st m0 (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)
-                                          (ss/corestate-loaded-bytes st) ch tot (fx= nbytes tot) ckey
+                                          (ss/corestate-loaded-bytes st) ch (fx+ tot 0) (fx= nbytes tot) ckey
                                           (fxor nbytes (fxshl (fx+ ccnt 1) 32)) 0)))
                     ((or (fx< peak 0) (fx> peak (sg/manifest-heap-budget m0)))
                      (ss/core-eng-fail st (en/EngAdmitCapacityExceeded)))

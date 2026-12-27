@@ -284,7 +284,7 @@
                           (vc vv/VerifiedCache) (dirty bool)) -> (vv/VblkResult (res/Result dbt/DbRow cd/CodecErr))
     (let ((rs (read-row-span-vc vw td idx vc dirty)))
       (with-block sp rs
-        (decode-row-span-vc vw td pk (car sp) (cdr sp) (vv/vblkresult-vcache rs) (vv/vblkresult-dirty rs)))))
+        (decode-row-span-vc vw td pk (fx+ (car sp) 0) (fx+ (cdr sp) 0) (vv/vblkresult-vcache rs) (vv/vblkresult-dirty rs)))))
 
   ;; Binary search tables vector for exact tid (100% tail-recursive).
   (def- find-table-loop ((tbls (vec RowSegTableDir)) (tid i64) (lo i64) (hi i64)) -> (? RowSegTableDir)
@@ -676,6 +676,11 @@
   ;; Encode OP-GET from a verified span without a DbRow. Return Ok "" for the non-ASCII fallback.
   (def row-seg-encode-get-at-span ((view RowSegView) (tid i64) (pk i64) (o0 i64) (o1 i64)
                                    (vcache vv/VerifiedCache)) -> (res/Result str cd/CodecErr)
+    (row-seg-encode-get-at-span-w view tid pk o0 o1 vcache))
+
+  ;; Body of row-seg-encode-get-at-span. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- row-seg-encode-get-at-span-w ((view RowSegView) (tid i64) (pk i64) (o0 i64) (o1 i64)
+                                      (vcache vv/VerifiedCache)) -> (res/Result str cd/CodecErr)
     (let ((td (row-seg-find-table view tid)))
       (if (null td)
         (res/Err (cd/CodecBadPayload))
@@ -781,7 +786,7 @@
             (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload))
             (let ((dr (decode-row-at-vc vw td idx pk vc1 d1)))
               (with-block r dr
-                (materialize-loop-vc vw td (fx+ idx 1) t pk (put acc pk r)
+                (materialize-loop-vc vw td (fx+ idx 1) t (fx+ pk 0) (put acc pk r)
                                      (vv/vblkresult-vcache dr) (vv/vblkresult-dirty dr)))))))))
 
   ;; Materialize an entire table from view into a (map i64 DbRow), checking offs[0]==dstart && offs[nrows]==end-off.
@@ -884,7 +889,7 @@
                   (let ((rem (fx- left (fx- (cdr sp) (car sp))))
                         (vc2 (vv/vblkresult-vcache rs)) (d2 (vv/vblkresult-dirty rs)))
                     (if (fx< rem 0) (range-done vc2 d2 (cons nil (cons skips rem)))
-                      (let ((dr (decode-row-span-vc vw td spk (car sp) (cdr sp) vc2 d2)))
+                      (let ((dr (decode-row-span-vc vw td (fx+ spk 0) (fx+ (car sp) 0) (fx+ (cdr sp) 0) vc2 d2)))
                         (with-block r dr
                           (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk (fx- limit 1)
                             max-skips skips spk (cons r acc) (vv/vblkresult-vcache dr)
@@ -1281,7 +1286,7 @@
              (cond
                ((and has-prev (fx<= spk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
                ((has tombs spk)
-                (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) dks delta tombs t spk
+                (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) dks delta tombs t (fx+ spk 0)
                                     out-i pk-sb offs dat-sb vc1 d1))
                ((and (not (null dks)) (fx<= (car dks) spk))
                 (let ((dk (car dks)) (eq? (fx= (car dks) spk)) (r (get delta (car dks))))
@@ -1291,7 +1296,7 @@
                            ((pk1 !strbuf) (cd/push-i61! pk-sb dk))
                            ((dat1 !strbuf) (cd/push-row-vals! dat-sb (dbt/dbrow-vals r))))
                       (enc-merged-loop-vc vw td cols ncols lims pki max-span (if eq? (fx+ idx 1) idx) (cdr dks)
-                                          delta tombs (if eq? t has-prev) (if eq? spk prev-pk)
+                                          delta tombs (if eq? t has-prev) (if eq? (fx+ spk 0) prev-pk)
                                           (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel) dat1 vc1 d1)))))
                ((fx>= out-i (val/MAX-TABLE-ROWS)) (vblk-err vc1 d1 nil (cd/CodecBadArg)))
                (t
@@ -1309,7 +1314,7 @@
                                    ((pk1 !strbuf) (cd/push-i61! pk-sb spk))
                                    ((dat1 !strbuf) (strbuf-push-str! dat-sb row-raw)))
                               (enc-merged-loop-vc vw td cols ncols lims pki max-span (fx+ idx 1) dks delta tombs
-                                                  t spk (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel)
+                                                  t (fx+ spk 0) (fx+ out-i 1) pk1 (i32-vec-set offs out-i rel)
                                                   dat1 vc3 d3))))))))))))))))
 
   ;; Single-pass delta-only encoder over sorted PK list ks: validates & pushes PKs, rel-offs, and rows in 1 pass.

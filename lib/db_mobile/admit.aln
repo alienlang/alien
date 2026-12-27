@@ -292,6 +292,11 @@
   ;; would exceed the 16 MiB hard cap.
   (def admit-frame-storage ((sl StorageLedger) (free-bytes i64) (frame-bytes i64) (resulting-ckpt-bytes i64))
       -> (res/Result i64 AdmitErr)
+    (admit-frame-storage-w sl free-bytes frame-bytes resulting-ckpt-bytes))
+
+  ;; Body of admit-frame-storage. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- admit-frame-storage-w ((sl StorageLedger) (free-bytes i64) (frame-bytes i64) (resulting-ckpt-bytes i64))
+      -> (res/Result i64 AdmitErr)
     (if (or (not (storage-ledger-valid-p sl)) (fx< free-bytes 0) (fx< frame-bytes 0)
             (fx> frame-bytes (ADMIT-MAX-FRAME-BYTES)) (fx< resulting-ckpt-bytes 0))
       (res/Err (AdmitBadInput))

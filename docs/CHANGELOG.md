@@ -9,6 +9,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The MoE dry-run tests prefer `TMPDIR` for private cache fixtures when the compiler accepts its ancestry
   and check that `ALIEN_SCRIPT_NO_CACHE=1` suppresses module cache writes.
 
+- Compiling the AlienDB Mobile `core` profile for native targets needs about 3% less compiler allocation, which keeps its
+  peak memory at about 640 MB instead of 780 MB. Large functions with integer arguments existed twice, once with checks
+  and once without, although only one copy was called. Nothing changes for apps, and the x86-64 objects are slightly smaller.
 - The Apple AUv3 wrapper's allocation plan, buffer marshalling, event-node headers, and timestamp
   conversion moved into a verified Typed Alien-S leaf (`adsp_auv3.m`: 221 to 205 lines, with the new
   layout assertions included). Objective-C keeps the SDK objects, blocks, gate span, input pull, and

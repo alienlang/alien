@@ -178,6 +178,11 @@
   ;; Stateful direct point PK lookup returning `(updated-state-or-nil . Result)` (nil on warm hit for zero slot swap).
   (def (fast-get-body-vcache r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
       -> (pair (? (ss/CoreState r m)) (res/Result str i64))
+    (fast-get-body-vcache-w st tid pk))
+
+  ;; Body of fast-get-body-vcache. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- (fast-get-body-vcache-w r m) ((st (ss/CoreState r m)) (tid i64) (pk i64))
+      -> (pair (? (ss/CoreState r m)) (res/Result str i64))
     (let ((eng (ss/corestate-eng st)))
       (cond
         ((or (not (ss/phase-readable-p (ss/corestate-phase st))) (null eng))

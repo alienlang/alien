@@ -425,7 +425,7 @@
          ((res/Ok rep1) (seed-sync-tables rep1 tids dtbls cur-tid (cdr pks) rows vc))))
       ((null tids) (res/Ok rep))
       ((not (has dtbls (car tids))) (seed-sync-tables rep (cdr tids) dtbls 0 nil (map) vc))
-      (t (let* ((tid (car tids)) (rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
+      (t (let* ((tid (fx+ (car tids) 0)) (rm (en/tablesnap-rows-checked-vcache (get dtbls tid) vc)))
            (match (vv/vblkresult-val rm)
              ((res/Err ee) (res/Err (sc/status-from-eng ee)))
              ((res/Ok rmap) (seed-sync-tables rep (cdr tids) dtbls tid (map-keys rmap) rmap (vv/vblkresult-vcache rm))))))))

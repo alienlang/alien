@@ -214,7 +214,7 @@
              ((fx>= nxt 0)
               (if (fx= expected (sl/DBM-U60-MAX))
                 (scan-out hdr acc expected nxt (and open? (or (not eof?) (fx< nxt (len raw)))) -1)
-                (scan-loop raw hdr nxt (fx+ expected 1) cut required stop open? overlap? budget eof? acc)))
+                (scan-loop raw hdr (fx+ nxt 0) (fx+ expected 1) cut required stop open? overlap? budget eof? acc)))
              ((fx= nxt -3)
               (if eof? (stop-at hdr acc expected required off nil nil) (scan-out hdr acc expected off nil 0)))
              ((fx= nxt -1)
@@ -231,7 +231,7 @@
                   ((fx<= budget 0) (res/Err (LogOverBudget)))
                   ((fx= expected (sl/DBM-U60-MAX))
                    (scan-out hdr (cons fr acc) expected fend (and open? (or (not eof?) (fx< fend (len raw)))) -1))
-                  (t (scan-loop raw hdr fend (fx+ expected 1) cut required stop open? overlap? (fx- budget 1) eof?
+                  (t (scan-loop raw hdr (fx+ fend 0) (fx+ expected 1) cut required stop open? overlap? (fx- budget 1) eof?
                                 (cons fr acc))))))
              ((NextEnd) (if eof? (stop-at hdr acc expected required off nil nil) (scan-out hdr acc expected off nil 0)))
              ((NextShort) (if eof? (stop-at hdr acc expected required off t nil) (scan-out hdr acc expected off nil 0)))

@@ -305,7 +305,7 @@
     (if (fx>= lit-w max-w) (qr-err (QryWorkLimit))
       (with-check pa (check-pred a mt ncols depth (fx+ lit-w 1) max-w)
         (if (null b) (res/Ok (cons (fx+ (car pa) 1) (cdr pa)))
-          (with-check pb (check-pred b mt ncols depth (cdr pa) max-w)
+          (with-check pb (check-pred b mt ncols depth (fx+ (cdr pa) 0) max-w)
             (res/Ok (cons (fx+ (car pa) (car pb)) (cdr pb))))))))
 
   ;; Helper: validate one comparison leaf (precharging literal length BEFORE utf8-valid-p).
