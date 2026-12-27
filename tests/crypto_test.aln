@@ -90,6 +90,30 @@
 ;; 1. Constant-time comparison and strict RFC 4648 codecs
 ;; ---------------------------------------------------------------------------
 
+;; Value of one hex digit by plain comparisons, or -1: the reference for the word-at-a-time decoder.
+(def- hex-ref-digit ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1)))
+
+;; Decode s[i..] digit by digit into sb; nil when a digit is invalid.
+(def- hex-ref ((s str) (i i64) (sb !strbuf)) -> (? str)
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((h (hex-ref-digit (byte s i))) (l (hex-ref-digit (byte s (fx+ i 1)))))
+      (if (or (fx< h 0) (fx< l 0)) nil (hex-ref s (fx+ i 2) (strbuf-push-byte! sb (fx+ (fx* 16 h) l)))))))
+
+;; hex-decode agrees with the reference on s: same bytes, or an invalid-digit error.
+(def- hex-same? ((s str)) -> bool
+  (let ((want (hex-ref s 0 (strbuf-new 64))))
+    (match (c/hex-decode s)
+      ((res/Ok got) (and (not (null want)) (equal got want)))
+      ((res/Err e) (and (null want) (equal e "crypto: invalid hex character"))))))
+
+;; hex-same? on s with each byte value b..255 at every position p...
+(def- hex-byte-sweep ((s str) (p i64) (b i64)) -> bool
+  (cond ((fx>= p (len s)) t)
+        ((fx>= b 256) (hex-byte-sweep s (fx+ p 1) 0))
+        (t (and (hex-same? (cat (sub s 0 p) (bytes-byte b) (sub s (fx+ p 1) (len s)))) (hex-byte-sweep s p (fx+ b 1))))))
+
 ;; Verify ct-eq and strict hex-encode/hex-decode behavior and rejections.
 (def- t-ct-eq-and-hex ((tl Tally)) -> Tally
   (let* ((all256 (byte-range 0 255))
@@ -104,6 +128,12 @@
       (ckb "ct-eq different length" (not (c/ct-eq s32 (sub s32 0 31))))
       (ckb "ct-eq NUL bytes equal" (c/ct-eq (cat (bytes-byte 0) "a" (bytes-byte 0)) (cat (bytes-byte 0) "a" (bytes-byte 0))))
       (ckb "ct-eq NUL mismatch" (not (c/ct-eq (cat (bytes-byte 0) "a") (cat (bytes-byte 0) "b"))))
+      ;; 18 digits: two groups of eight and a pair. 74 digits: nine groups and a pair.
+      (ck "hex-decode every byte at every position of 18 digits" "t" (str (hex-byte-sweep "0123456789abcdefAF" 0 0)))
+      (ck "hex-decode every byte at every position of 74 digits" "t"
+          (str (hex-byte-sweep "00112233445566778899aabbccddeeffABCDEF0123456789fedcba98765432100f1e2d3c4b" 0 0)))
+      (ckerr "hex-decode invalid first group" "invalid hex" (c/hex-decode "zzzzzzzz0000000000000000"))
+      (ckerr "hex-decode invalid second half of a group" "invalid hex" (c/hex-decode "0000zzzz"))
       (ck "hex-encode empty" "" (c/hex-encode ""))
       (ck "hex-decode empty" "" (ok-str (c/hex-decode "")))
       (ck "hex-encode/decode all 256 bytes" all256 (ok-str (c/hex-decode all256-hex)))
