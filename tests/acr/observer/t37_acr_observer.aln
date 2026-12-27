@@ -312,9 +312,9 @@
            (sp2 (sup/start-supervisor-typed-opts 'rest-for-one (list (sup/acr-child-spec 'kid2 sup-child-loop)) 3 10))
            (_sp2-ready (recv-match ((list 'sup-ready p _) :when (equal p sp2) 'ok) ((:after 5000) 'timeout)))
            (special-name "worker-\"quoted\"\\slash\nline")
-           (id-alive (obs/observer-register o w-alive special-name "worker" (list "net" "io")))
+           (id-alive (obs/observer-register o w-alive special-name "worker" (list "" (cat "net" (bytes-byte 92) (bytes-byte 0)))))
            (id-crash (obs/observer-register o w-crash "crash-worker" "worker" (list "fault")))
-           (id-norm (obs/observer-register o w-norm "normal-worker" "worker" (list "batch")))
+           (id-norm (obs/observer-register o w-norm "normal-worker" "worker" nil))
            (sup-root (obs/observer-register-supervisor o sp "root-sup" "one-for-one" 0 (list id-alive id-crash) 0 "healthy"))
            (sup-sub (obs/observer-register-supervisor o sp2 "child-sup" "rest-for-one" sup-root (list id-norm) 1 "healthy")))
       (assert-ok "reg-ids-positive" (and (fx> id-alive 0) (fx> id-crash 0) (fx> id-norm 0)))
@@ -357,6 +357,9 @@
         (assert-ok "http-procs-200" (fx= (car r-procs) 200))
         (assert-ok "http-procs-json-escaped"
           (str-contains-p (cdr r-procs) "worker-\\\"quoted\\\"\\\\slash\\nline"))
+        (assert-ok "http-procs-tags-escaped-with-empty-element"
+          (str-contains-p (cdr r-procs) "\"tags\":[\"\",\"net\\\\\\u0000\"]"))
+        (assert-ok "http-procs-empty-tags" (str-contains-p (cdr r-procs) "\"tags\":[]"))
         (assert-ok "http-procs-msgs" (str-contains-p (cdr r-procs) "\"msg_count\":50"))
         (assert-ok "http-tree-200" (fx= (car r-tree) 200))
         (assert-ok "http-tree-root" (str-contains-p (cdr r-tree) "\"name\":\"root-sup\""))
@@ -413,7 +416,10 @@
       (let* ((evs3 (obs/observer-events o))
              (sum3 (obs/observer-summary o))
              (first-ev (car evs3))
-             (last-ev (last-event (cdr evs3) first-ev)))
+             (last-ev (last-event (cdr evs3) first-ev))
+             (event-json (cdr (http-resp-parts (http/acr-http-get "127.0.0.1" port "/api/events"))))
+             (first-key (cat "[{\"seq\":" (str (obs/obsevent-seq first-ev)) ","))
+             (last-key (cat ",{\"seq\":" (str (obs/obsevent-seq last-ev)) ",")))
         (assert-ok "ring-exact-cap-256" (fx= (len evs3) 256))
         (assert-ok "ring-summary-count-256" (fx= (obs/obssummary-event-count sum3) 256))
         (assert-ok "ring-summary-cap-256" (fx= (obs/obssummary-event-cap sum3) 256))
@@ -422,6 +428,10 @@
           (fx= (obs/obsevent-seq last-ev) (obs/obssummary-total-events sum3)))
         (assert-ok "ring-oldest-seq-is-latest-minus-255"
           (fx= (obs/obsevent-seq first-ev) (fx- (obs/obsevent-seq last-ev) 255)))
+        (assert-ok "ring-json-starts-at-oldest-retained-event" (string-eq-at event-json 0 first-key))
+        (assert-ok "ring-json-includes-last-event" (str-contains-p event-json last-key))
+        (assert-ok "ring-json-excludes-last-evicted-event"
+          (not (str-contains-p event-json (cat "\"seq\":" (str (fx- (obs/obsevent-seq first-ev) 1)) ","))))
         (assert-ok "ring-latest-name-span-400" (equal (obs/obsevent-name last-ev) "span-400")))
 
       ;; Unregister surviving worker, stop supervisor & worker, and cleanly stop observer.

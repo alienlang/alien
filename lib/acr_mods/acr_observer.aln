@@ -149,15 +149,6 @@
   ;; Escape HTML metacharacters (&, <, >, ", ') to prevent XSS injection.
   (def obs-html-escape ((s str)) -> str (html-escape-str s))
 
-  ;; Join a list of strings with separator sep using O(n) tail recursion.
-  (def- join-str-loop ((xs (list str)) (sep str) (first bool) (acc (list str))) -> str
-    (if (null xs)
-      (bytes-concat (reverse acc))
-      (join-str-loop (cdr xs) sep nil (if first (cons (car xs) acc) (cons (car xs) (cons sep acc))))))
-
-  ;; Join string list xs with separator sep.
-  (def- join-str ((xs (list str)) (sep str)) -> str (join-str-loop xs sep t nil))
-
   ;; Format a symbol or fallback exit reason as a lowercase string.
   (def- reason-to-str ((r sym)) -> str
     (cond
@@ -167,7 +158,7 @@
 
   ;; Return non-negative elapsed milliseconds since start-ns using monotonic clock.
   (def- elapsed-ms ((start-ns i64)) -> i64 !io
-    (let ((d (/ (- (sys-time-ns) start-ns) 1000000))) (if (fx< d 0) 0 d)))
+    (let ((d (fx/ (fx- (sys-time-ns) start-ns) 1000000))) (if (fx< d 0) 0 d)))
 
   ;; Generate a 32-character lowercase hexadecimal CSPRNG token (128 bits of entropy).
   (def- generate-kill-token () -> str !fs-ro (bytes-to-hex (ws/acr-ws-rand-bytes 16)))
@@ -175,9 +166,9 @@
   ;; Parse "#<pid:<node>.<local>>" into (node . local), or (-1 . -1) on unexpected format.
   (def- parse-pid-parts ((s ObsPidKey)) -> (pair i64 i64)
     (let ((n (len s)))
-      (if (or (fx< n 10) (not (equal (sub s 0 6) "#<pid:")) (not (fx= (byte s (fx- n 1)) 62)))
+      (if (or (fx< n 10) (not (string-eq-at s 0 "#<pid:")) (not (fx= (byte s (fx- n 1)) 62)))
         (cons -1 -1)
-        (let ((dot (string-find s "." 6)))
+        (let ((dot (bytes-find-byte s 6 46)))
           (if (or (fx<= dot 6) (fx>= dot (fx- n 1)))
             (cons -1 -1)
             (let ((node-id (parse-nonneg-i64 (sub s 6 dot)))
@@ -194,16 +185,16 @@
     (let* ((cap (eventring-cap ring)) (seq (eventring-next-seq ring))
            (slot (fxmod (fx- seq 1) cap))
            (ev (make-obsevent seq ts-ms kind pid-id name detail latency-us)))
-      (cons (make-eventring cap (fx+ seq 1) (put (eventring-slots ring) slot ev)) ev)))
+      (cons (make-eventring cap (fx+ seq 1) (map-put (eventring-slots ring) slot ev)) ev)))
 
-  ;; Collect retained ring events from seq cur up to end-seq in chronological order.
-  (def- ring-collect-loop ((slots (map i64 ObsEvent)) (cap i64) (cur i64) (end-seq i64)
+  ;; Collect rem retained ring events starting at slot with incremental wrap (zero fxmod in loop).
+  (def- ring-collect-loop ((slots (map i64 ObsEvent)) (cap i64) (slot i64) (rem i64)
                            (acc (list ObsEvent))) -> (list ObsEvent)
-    (if (fx> cur end-seq)
+    (if (fx<= rem 0)
       (reverse acc)
-      (let ((slot (fxmod (fx- cur 1) cap)))
-        (ring-collect-loop slots cap (fx+ cur 1) end-seq
-          (if (has slots slot) (cons (get slots slot) acc) acc)))))
+      (let* ((ns (fx+ slot 1)) (next-slot (if (fx= ns cap) 0 ns)))
+        (ring-collect-loop slots cap next-slot (fx- rem 1)
+          (if-some (ev (map-get slots slot)) (cons ev acc) acc)))))
 
   ;; Return the current number of events stored in ring (<= cap).
   (def- ring-count ((ring EventRing)) -> i64
@@ -214,7 +205,8 @@
   (def- ring-to-list ((ring EventRing)) -> (list ObsEvent)
     (let* ((cap (eventring-cap ring)) (total (fx- (eventring-next-seq ring) 1))
            (cnt (if (fx< total cap) total cap)))
-      (if (fx<= cnt 0) nil (ring-collect-loop (eventring-slots ring) cap (fx+ (fx- total cnt) 1) total nil))))
+      (if (fx<= cnt 0) nil
+        (ring-collect-loop (eventring-slots ring) cap (fxmod (fx- total cnt) cap) cnt nil))))
 
   ;; Filter dead-queue IDs to only those still retained as non-alive in procs, preserving FIFO order.
   (def- filter-live-dead-procs ((procs (map i64 ObsProcess)) (xs (list i64)) (acc (list i64)) (cnt i64)) -> (pair (list i64) i64)
@@ -297,6 +289,10 @@
       (deadq-items sdq) (deadq-p2id sdq) (deadq-head sdq) (deadq-tail sdq) (deadq-count sdq) (deadq-q-len sdq)
       (obsstate-max-dead-sups st) (obsstate-ring st) (obsstate-total-messages st) (obsstate-crashes st) (obsstate-ws-subs st)))
 
+  ;; Prepend reversed i64 prefix onto tail in O(|xs|) without allocating an intermediate reversed list.
+  (def- rev-onto-i64 ((xs (list i64)) (tail (list i64))) -> (list i64)
+    (if (null xs) tail (rev-onto-i64 (cdr xs) (cons (car xs) tail))))
+
   ;; Split a list of i64 keys into two halves for tail-recursive merge sort.
   (def- split-i64-list ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
     (if (null xs) (cons a b) (split-i64-list (cdr xs) b (cons (car xs) a))))
@@ -304,8 +300,8 @@
   ;; Merge two ascending lists of i64 into ascending order using tail recursion.
   (def- merge-i64-lists ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (rev-onto-i64 acc b))
+      ((null b) (rev-onto-i64 acc a))
       ((fx<= (car a) (car b)) (merge-i64-lists (cdr a) b (cons (car a) acc)))
       (t (merge-i64-lists a (cdr b) (cons (car b) acc)))))
 
@@ -316,12 +312,11 @@
       (let ((halves (split-i64-list xs nil nil)))
         (merge-i64-lists (sort-i64-list (car halves)) (sort-i64-list (cdr halves)) nil))))
 
-  ;; Collect values for sorted ascending IDs from a map.
+  ;; Collect values for sorted ascending IDs from a map using one lookup per key.
   (def- (collect-by-ids v) ((m (map i64 v)) (ids (list i64)) (acc (list v))) -> (list v)
-    (cond
-      ((null ids) (reverse acc))
-      ((has m (car ids)) (collect-by-ids m (cdr ids) (cons (get m (car ids)) acc)))
-      (t (collect-by-ids m (cdr ids) acc))))
+    (if (null ids)
+      (reverse acc)
+      (collect-by-ids m (cdr ids) (if-some (val (map-get m (car ids))) (cons val acc) acc))))
 
   ;; Return all tracked processes ordered by registration ID.
   (def- state-processes ((st ObsState)) -> (list ObsProcess)
@@ -331,98 +326,125 @@
   (def- state-supervisors ((st ObsState)) -> (list ObsSupNode)
     (let ((sups (obsstate-sups st))) (collect-by-ids sups (sort-i64-list (map-keys sups)) nil)))
 
-  ;; Count live and dead processes as (live . dead), walking the map directly because a total does
-  ;; not need the sorted order a listing does.
-  (def- count-status-loop ((procs (map i64 ObsProcess)) (ks (list i64)) (live i64) (dead i64)) -> (pair i64 i64)
-    (cond
-      ((null ks) (cons live dead))
-      ((eq (obsprocess-status (get procs (car ks))) 'alive)
-       (count-status-loop procs (cdr ks) (fx+ live 1) dead))
-      (t (count-status-loop procs (cdr ks) live (fx+ dead 1)))))
-
-  ;; Compute an ObsSummary snapshot from current engine state and monotonic elapsed time.
+  ;; Compute an ObsSummary snapshot in O(1) from tracked process/dead counts and monotonic elapsed time.
   (def- compute-summary ((st ObsState) (now-ms i64)) -> ObsSummary
-    (let* ((ld (count-status-loop (obsstate-procs st) (map-keys (obsstate-procs st)) 0 0))
-           (live (car ld)) (dead (cdr ld)) (ring (obsstate-ring st))
+    (let* ((total (map-len (obsstate-procs st)))
+           (d0 (obsstate-dead-count st))
+           (dead (cond ((fx< d0 0) 0) ((fx> d0 total) total) (t d0)))
+           (live (fx- total dead))
+           (ring (obsstate-ring st))
            (total-ev (fx- (eventring-next-seq ring) 1))
            (total-msgs (obsstate-total-messages st))
            (tput (if (fx> now-ms 0) (/ (* total-msgs 1000) now-ms) 0)))
-      (make-obssummary live dead (obsstate-crashes st) (fx+ live dead)
+      (make-obssummary live dead (obsstate-crashes st) total
         total-msgs total-ev (ring-count ring) (eventring-cap ring)
-        now-ms tput (len (obsstate-sups st)) (len (obsstate-ws-subs st)))))
+        now-ms tput (map-len (obsstate-sups st)) (map-len (obsstate-ws-subs st)))))
 
-  ;; Serialize a list of strings as a JSON string array.
-  (def- json-str-list-loop ((xs (list str)) (acc (list str))) -> str
-    (if (null xs) (cat "[" (join-str (reverse acc) ",") "]")
-      (json-str-list-loop (cdr xs) (cons (json-str (car xs)) acc))))
+  ;; Append a double-quoted RFC 8259 JSON string directly into !strbuf without intermediate cat allocation.
+  (def- sb-jstr! ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) (json-escape-str s)) 34))
 
-  ;; Build static JSON field prefixes; values must already be JSON-encoded expressions.
-  (defmacro obs-json-object (&rest fields)
-    (let ((parts (lambda (loop remaining prefix acc)
-                   (if (null remaining)
-                     (reverse (cons "}" acc))
-                     (let ((field (car remaining)))
-                       (loop loop (cdr remaining) ","
-                         (cons (car (cdr field)) (cons (cat prefix "\"" (car field) "\":") acc))))))))
-      (if (null fields) "{}" `(bytes-concat (list ,@(parts parts fields "{" nil))))))
+  ;; Append a JSON array of escaped strings directly into !strbuf.
+  (def- sb-jstr-list! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! sb 93)
+      (sb-jstr-list! (sb-jstr! (if first sb (strbuf-push-byte! sb 44)) (car xs)) (cdr xs) nil)))
+
+  ;; Serialize an ObsSummary record directly into !strbuf (zero per-field string/list allocations).
+  (def- push-summary-json! ((sb !strbuf) (s ObsSummary) (node-name str) (allow-kill bool)) -> !strbuf
+    (let* (((sb1 !strbuf) (sb-jstr! (strbuf-push-str! sb "{\"node\":") node-name))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 ",\"live\":") (obssummary-live s)))
+           ((sb3 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb2 ",\"dead\":") (obssummary-dead s)))
+           ((sb4 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb3 ",\"crashes\":") (obssummary-crashes s)))
+           ((sb5 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb4 ",\"total_registered\":") (obssummary-total-registered s)))
+           ((sb6 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb5 ",\"total_messages\":") (obssummary-total-messages s)))
+           ((sb7 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb6 ",\"total_events\":") (obssummary-total-events s)))
+           ((sb8 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb7 ",\"event_count\":") (obssummary-event-count s)))
+           ((sb9 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb8 ",\"event_cap\":") (obssummary-event-cap s)))
+           ((sb10 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb9 ",\"uptime_ms\":") (obssummary-uptime-ms s)))
+           ((sb11 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb10 ",\"throughput_per_sec\":") (obssummary-throughput-per-sec s)))
+           ((sb12 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb11 ",\"supervisors\":") (obssummary-supervisors s)))
+           ((sb13 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb12 ",\"ws_clients\":") (obssummary-ws-clients s))))
+      (strbuf-push-str! sb13 (if allow-kill ",\"allow_kill\":true}" ",\"allow_kill\":false}"))))
 
   ;; Serialize an ObsSummary record into a JSON object string.
   (def- summary-to-json ((s ObsSummary) (node-name str) (allow-kill bool)) -> str
-    (obs-json-object
-      ("node" (json-str node-name)) ("live" (str (obssummary-live s))) ("dead" (str (obssummary-dead s)))
-      ("crashes" (str (obssummary-crashes s))) ("total_registered" (str (obssummary-total-registered s)))
-      ("total_messages" (str (obssummary-total-messages s))) ("total_events" (str (obssummary-total-events s)))
-      ("event_count" (str (obssummary-event-count s))) ("event_cap" (str (obssummary-event-cap s)))
-      ("uptime_ms" (str (obssummary-uptime-ms s))) ("throughput_per_sec" (str (obssummary-throughput-per-sec s)))
-      ("supervisors" (str (obssummary-supervisors s))) ("ws_clients" (str (obssummary-ws-clients s)))
-      ("allow_kill" (if allow-kill "true" "false"))))
+    (strbuf-to-str (push-summary-json! (strbuf-new 256) s node-name allow-kill)))
 
-  ;; Serialize one ObsProcess record into a JSON object string with live uptime calculation.
-  (def- process-to-json ((p ObsProcess) (now-ms i64)) -> str
+  ;; Serialize one ObsProcess record directly into !strbuf with zero intermediate int/cat allocations.
+  (def- push-process-json! ((sb !strbuf) (p ObsProcess) (now-ms i64)) -> !strbuf
     (let* ((alive-p (eq (obsprocess-status p) 'alive))
            (up0 (fx- (if alive-p now-ms (obsprocess-exited-ms p)) (obsprocess-registered-ms p)))
-           (up-ms (if (fx< up0 0) 0 up0)))
-      (obs-json-object
-        ("id" (str (obsprocess-id p))) ("pid" (json-str (cat "pid#" (str (obsprocess-id p)))))
-        ("name" (json-str (obsprocess-name p))) ("status" (json-str (if alive-p "alive" "dead")))
-        ("role" (json-str (obsprocess-role p))) ("tags" (json-str-list-loop (obsprocess-tags p) nil))
-        ("msg_count" (str (obsprocess-msg-count p))) ("latency_us" (str (obsprocess-latency-us p)))
-        ("uptime_ms" (str up-ms)) ("registered_ms" (str (obsprocess-registered-ms p)))
-        ("exited_ms" (str (obsprocess-exited-ms p))) ("exit_reason" (json-str (obsprocess-exit-reason p))))))
+           (up-ms (if (fx< up0 0) 0 up0))
+           (id (obsprocess-id p))
+           ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"id\":") id))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 ",\"pid\":\"pid#") id))
+           ((sb3 !strbuf) (sb-jstr! (strbuf-push-str! sb2 "\",\"name\":") (obsprocess-name p)))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (if alive-p ",\"status\":\"alive\",\"role\":" ",\"status\":\"dead\",\"role\":")))
+           ((sb5 !strbuf) (sb-jstr! sb4 (obsprocess-role p)))
+           ((sb6 !strbuf) (sb-jstr-list! (strbuf-push-str! sb5 ",\"tags\":[") (obsprocess-tags p) t))
+           ((sb7 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb6 ",\"msg_count\":") (obsprocess-msg-count p)))
+           ((sb8 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb7 ",\"latency_us\":") (obsprocess-latency-us p)))
+           ((sb9 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb8 ",\"uptime_ms\":") up-ms))
+           ((sb10 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb9 ",\"registered_ms\":") (obsprocess-registered-ms p)))
+           ((sb11 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb10 ",\"exited_ms\":") (obsprocess-exited-ms p)))
+           ((sb12 !strbuf) (sb-jstr! (strbuf-push-str! sb11 ",\"exit_reason\":") (obsprocess-exit-reason p))))
+      (strbuf-push-byte! sb12 125)))
 
-  ;; Serialize a list of ObsProcess records into a JSON array string.
-  (def- processes-to-json-loop ((ps (list ObsProcess)) (now-ms i64) (acc (list str))) -> str
-    (if (null ps) (cat "[" (join-str (reverse acc) ",") "]")
-      (processes-to-json-loop (cdr ps) now-ms (cons (process-to-json (car ps) now-ms) acc))))
+  ;; Append a JSON array of ObsProcess records directly into !strbuf.
+  (def- push-processes-json! ((sb !strbuf) (ps (list ObsProcess)) (now-ms i64) (first bool)) -> !strbuf
+    (if (null ps)
+      (strbuf-push-byte! sb 93)
+      (push-processes-json!
+        (push-process-json! (if first sb (strbuf-push-byte! sb 44)) (car ps) now-ms)
+        (cdr ps) now-ms nil)))
 
-  ;; Serialize one ObsEvent record into a JSON object string.
-  (def- event-to-json ((ev ObsEvent)) -> str
-    (obs-json-object
-      ("seq" (str (obsevent-seq ev))) ("ts_ms" (str (obsevent-ts-ms ev)))
-      ("kind" (json-str (obsevent-kind ev))) ("pid_id" (str (obsevent-pid-id ev)))
-      ("name" (json-str (obsevent-name ev))) ("detail" (json-str (obsevent-detail ev)))
-      ("latency_us" (str (obsevent-latency-us ev)))))
+  ;; Serialize one ObsEvent record directly into !strbuf.
+  (def- push-event-json! ((sb !strbuf) (ev ObsEvent)) -> !strbuf
+    (let* (((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"seq\":") (obsevent-seq ev)))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 ",\"ts_ms\":") (obsevent-ts-ms ev)))
+           ((sb3 !strbuf) (sb-jstr! (strbuf-push-str! sb2 ",\"kind\":") (obsevent-kind ev)))
+           ((sb4 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb3 ",\"pid_id\":") (obsevent-pid-id ev)))
+           ((sb5 !strbuf) (sb-jstr! (strbuf-push-str! sb4 ",\"name\":") (obsevent-name ev)))
+           ((sb6 !strbuf) (sb-jstr! (strbuf-push-str! sb5 ",\"detail\":") (obsevent-detail ev)))
+           ((sb7 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb6 ",\"latency_us\":") (obsevent-latency-us ev))))
+      (strbuf-push-byte! sb7 125)))
 
-  ;; Serialize a list of ObsEvent records into a JSON array string.
-  (def- events-to-json-loop ((evs (list ObsEvent)) (acc (list str))) -> str
-    (if (null evs) (cat "[" (join-str (reverse acc) ",") "]")
-      (events-to-json-loop (cdr evs) (cons (event-to-json (car evs)) acc))))
+  ;; Walk retained EventRing slots directly into !strbuf without allocating an intermediate list or calling fxmod.
+  (def- push-ring-slots-json! ((sb !strbuf) (slots (map i64 ObsEvent)) (cap i64) (slot i64)
+                               (rem i64) (first bool)) -> !strbuf
+    (if (fx<= rem 0)
+      (strbuf-push-byte! sb 93)
+      (let* ((ns (fx+ slot 1)) (next-slot (if (fx= ns cap) 0 ns)))
+        (if-some (ev (map-get slots slot))
+          (push-ring-slots-json! (push-event-json! (if first sb (strbuf-push-byte! sb 44)) ev)
+            slots cap next-slot (fx- rem 1) nil)
+          (push-ring-slots-json! sb slots cap next-slot (fx- rem 1) first)))))
 
-  ;; Serialize child process references for a supervisor node as JSON objects.
-  (def- sup-child-procs-json ((child-ids (list i64)) (procs (map i64 ObsProcess)) (acc (list str))) -> str
+  ;; Append retained EventRing events as a chronological JSON array directly into !strbuf.
+  (def- push-ring-events-json! ((sb !strbuf) (ring EventRing)) -> !strbuf
+    (let* ((cap (eventring-cap ring)) (total (fx- (eventring-next-seq ring) 1))
+           (cnt (if (fx< total cap) total cap))
+           ((sb1 !strbuf) (strbuf-push-byte! sb 91)))
+      (if (fx<= cnt 0)
+        (strbuf-push-byte! sb1 93)
+        (push-ring-slots-json! sb1 (eventring-slots ring) cap (fxmod (fx- total cnt) cap) cnt t))))
+
+  ;; Append child process references for a supervisor node as a JSON array directly into !strbuf.
+  (def- push-sup-children-json! ((sb !strbuf) (child-ids (list i64)) (procs (map i64 ObsProcess)) (first bool)) -> !strbuf
     (if (null child-ids)
-      (cat "[" (join-str (reverse acc) ",") "]")
+      (strbuf-push-byte! sb 93)
       (let* ((cid (car child-ids))
-             (item (if (has procs cid)
-                     (let ((p (get procs cid)))
-                       (obs-json-object
-                         ("id" (str cid)) ("name" (json-str (obsprocess-name p)))
-                         ("status" (json-str (if (eq (obsprocess-status p) 'alive) "alive" "dead")))
-                         ("role" (json-str (obsprocess-role p)))))
-                     (obs-json-object
-                       ("id" (str cid)) ("name" (json-str (cat "actor#" (str cid))))
-                       ("status" "\"unknown\"") ("role" "\"actor\"")))))
-        (sup-child-procs-json (cdr child-ids) procs (cons item acc)))))
+             ((sb0 !strbuf) (strbuf-push-i64! (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) "{\"id\":") cid))
+             ((sb1 !strbuf)
+              (if-some (p (map-get procs cid))
+                (let* (((sa !strbuf) (sb-jstr! (strbuf-push-str! sb0 ",\"name\":") (obsprocess-name p)))
+                       ((sb2 !strbuf) (strbuf-push-str! sa
+                                        (if (eq (obsprocess-status p) 'alive) ",\"status\":\"alive\",\"role\":" ",\"status\":\"dead\",\"role\":"))))
+                  (strbuf-push-byte! (sb-jstr! sb2 (obsprocess-role p)) 125))
+                (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb0 ",\"name\":\"actor#") cid)
+                  "\",\"status\":\"unknown\",\"role\":\"actor\"}"))))
+        (push-sup-children-json! sb1 (cdr child-ids) procs nil))))
 
   ;; Group supervisor nodes by parent-id in one walk. The caller passes them newest first, so each
   ;; group comes out in the registration order a filter over the whole list used to produce.
@@ -431,45 +453,49 @@
     (if (null nodes)
       kids
       (let* ((n (car nodes)) (pid (obssupnode-parent-id n)))
-        (sup-children-loop (cdr nodes) (put kids pid (cons n (get-or kids pid nil)))))))
+        (sup-children-loop (cdr nodes) (map-put kids pid (cons n (map-get-or kids pid nil)))))))
 
-  ;; Serialize one supervisor node and its nested sub-supervisors (bounded depth for cycle safety).
-  ;; Children come from the map built once per tree, so a wide topology no longer rescans every
-  ;; supervisor for every node it prints.
-  (def- sup-node-to-json ((node ObsSupNode) (kids (map i64 (list ObsSupNode)))
-                          (procs (map i64 ObsProcess)) (depth i64)) -> str
-    (let* ((sub-sups (if (fx<= depth 0) nil (get-or kids (obssupnode-id node) nil)))
-           (sub-json (sup-list-to-json sub-sups kids procs (fx- depth 1) nil)))
-      (obs-json-object
-        ("id" (str (obssupnode-id node))) ("pid" (json-str (cat "sup#" (str (obssupnode-id node)))))
-        ("name" (json-str (obssupnode-name node))) ("strategy" (json-str (obssupnode-strategy node)))
-        ("parent_id" (str (obssupnode-parent-id node))) ("restarts" (str (obssupnode-restarts node)))
-        ("health" (json-str (obssupnode-health node)))
-        ("children" (sup-child-procs-json (obssupnode-children node) procs nil))
-        ("sub_supervisors" sub-json))))
+  ;; Serialize one supervisor node and its nested sub-supervisors directly into !strbuf (bounded depth for cycle safety).
+  (def- push-sup-node-json! ((sb !strbuf) (node ObsSupNode) (kids (map i64 (list ObsSupNode)))
+                             (procs (map i64 ObsProcess)) (depth i64)) -> !strbuf
+    (let* ((id (obssupnode-id node))
+           (sub-sups (if (fx<= depth 0) nil (map-get-or kids id nil)))
+           ((sb1 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb "{\"id\":") id))
+           ((sb2 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb1 ",\"pid\":\"sup#") id))
+           ((sb3 !strbuf) (sb-jstr! (strbuf-push-str! sb2 "\",\"name\":") (obssupnode-name node)))
+           ((sb4 !strbuf) (sb-jstr! (strbuf-push-str! sb3 ",\"strategy\":") (obssupnode-strategy node)))
+           ((sb5 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb4 ",\"parent_id\":") (obssupnode-parent-id node)))
+           ((sb6 !strbuf) (strbuf-push-i64! (strbuf-push-str! sb5 ",\"restarts\":") (obssupnode-restarts node)))
+           ((sb7 !strbuf) (sb-jstr! (strbuf-push-str! sb6 ",\"health\":") (obssupnode-health node)))
+           ((sb8 !strbuf) (push-sup-children-json! (strbuf-push-str! sb7 ",\"children\":[") (obssupnode-children node) procs t))
+           ((sb9 !strbuf) (push-sup-list-json! (strbuf-push-str! sb8 ",\"sub_supervisors\":[") sub-sups kids procs (fx- depth 1) t)))
+      (strbuf-push-byte! sb9 125)))
 
-  ;; Serialize a list of supervisor nodes into a JSON array string.
-  (def- sup-list-to-json ((nodes (list ObsSupNode)) (kids (map i64 (list ObsSupNode)))
-                          (procs (map i64 ObsProcess)) (depth i64) (acc (list str))) -> str
-    (if (null nodes) (cat "[" (join-str (reverse acc) ",") "]")
-      (sup-list-to-json (cdr nodes) kids procs depth
-        (cons (sup-node-to-json (car nodes) kids procs depth) acc))))
+  ;; Append a JSON array of supervisor nodes directly into !strbuf.
+  (def- push-sup-list-json! ((sb !strbuf) (nodes (list ObsSupNode)) (kids (map i64 (list ObsSupNode)))
+                             (procs (map i64 ObsProcess)) (depth i64) (first bool)) -> !strbuf
+    (if (null nodes)
+      (strbuf-push-byte! sb 93)
+      (push-sup-list-json!
+        (push-sup-node-json! (if first sb (strbuf-push-byte! sb 44)) (car nodes) kids procs depth)
+        (cdr nodes) kids procs depth nil)))
 
-  ;; Serialize the full supervisor topology starting from root supervisors (parent-id == 0).
-  (def- tree-to-json ((st ObsState)) -> str
+  ;; Append the full supervisor topology JSON array starting from root supervisors (parent-id == 0) into !strbuf.
+  (def- push-tree-json! ((sb !strbuf) (st ObsState)) -> !strbuf
     (let* ((all-sups (state-supervisors st))
            (kids (sup-children-loop (reverse all-sups) (map))))
-      (sup-list-to-json (get-or kids 0 nil) kids (obsstate-procs st) 16 nil)))
+      (push-sup-list-json! (strbuf-push-byte! sb 91) (map-get-or kids 0 nil) kids (obsstate-procs st) 16 t)))
 
-  ;; Serialize a full live snapshot JSON object for WebSocket initial sync and dashboard refresh.
+  ;; Serialize a full live snapshot JSON object in one !strbuf for WebSocket initial sync and dashboard refresh.
   (def- snapshot-to-json ((st ObsState) (now-ms i64)) -> str
-    (let ((opts (obsstate-opts st)))
-      (obs-json-object
-        ("type" "\"snapshot\"")
-        ("summary" (summary-to-json (compute-summary st now-ms) (obsopts-node-name opts) (obsopts-allow-kill opts)))
-        ("processes" (processes-to-json-loop (state-processes st) now-ms nil))
-        ("tree" (tree-to-json st))
-        ("events" (events-to-json-loop (ring-to-list (obsstate-ring st)) nil)))))
+    (let* ((opts (obsstate-opts st))
+           ((sb0 !strbuf) (strbuf-new 2048))
+           ((sb1 !strbuf) (push-summary-json! (strbuf-push-str! sb0 "{\"type\":\"snapshot\",\"summary\":")
+                            (compute-summary st now-ms) (obsopts-node-name opts) (obsopts-allow-kill opts)))
+           ((sb2 !strbuf) (push-processes-json! (strbuf-push-str! sb1 ",\"processes\":[") (state-processes st) now-ms t))
+           ((sb3 !strbuf) (push-tree-json! (strbuf-push-str! sb2 ",\"tree\":") st))
+           ((sb4 !strbuf) (push-ring-events-json! (strbuf-push-str! sb3 ",\"events\":") (obsstate-ring st))))
+      (strbuf-to-str (strbuf-push-byte! sb4 125))))
 
   ;; Safely send a typed message to an actor, catching mailbox-full errors without crashing engine.
   (def- (try-send m) ((dst (pid m)) (msg m)) -> bool (!actors !try)
@@ -482,22 +508,22 @@
     (if (null keys)
       subs
       (let ((k (car keys)))
-        (if (not (has subs k))
-          (ws-broadcast-loop (cdr keys) subs payload)
-          (let* ((ent (get subs k)) (sub (car ent)) (inflight (cdr ent)))
+        (if-some (ent (map-get subs k))
+          (let ((sub (car ent)) (inflight (cdr ent)))
             (cond
               ((fx>= inflight 64) (ws-broadcast-loop (cdr keys) subs payload))
               ((try-send sub (WsPushJson payload))
-               (ws-broadcast-loop (cdr keys) (put subs k (cons sub (fx+ inflight 1))) payload))
-              (t (ws-broadcast-loop (cdr keys) (del subs k) payload))))))))
+               (ws-broadcast-loop (cdr keys) (map-put subs k (cons sub (fx+ inflight 1))) payload))
+              (t (ws-broadcast-loop (cdr keys) (map-del subs k) payload))))
+          (ws-broadcast-loop (cdr keys) subs payload)))))
 
   ;; Broadcast a newly recorded event to all WS clients, returning the updated subscriber map.
   (def- broadcast-event ((st ObsState) (ev ObsEvent)) -> ObsState (!actors !try)
     (let ((subs (obsstate-ws-subs st)))
-      (if (fx= (len subs) 0)
+      (if (fx= (map-len subs) 0)
         st
-        (obsstate-with-ws-subs st
-          (ws-broadcast-loop (map-keys subs) subs (cat "{\"type\":\"event\",\"event\":" (event-to-json ev) "}"))))))
+        (let ((payload (strbuf-to-str (strbuf-push-byte! (push-event-json! (strbuf-push-str! (strbuf-new 256) "{\"type\":\"event\",\"event\":") ev) 125))))
+          (obsstate-with-ws-subs st (ws-broadcast-loop (map-keys subs) subs payload))))))
 
   ;; Send WsSubStop to all attached WebSocket subscriber actors during observer shutdown.
   (def- ws-stop-all-loop ((keys (list ObsPidKey)) (subs (map ObsPidKey (pair (pid WsSubCmd) i64)))) -> bool (!actors !try)
@@ -611,25 +637,27 @@
                     (name str) (role str) (tags (list str))) -> ObsState (!io !actors !try)
     (let* ((now-ms (elapsed-ms (obsstate-start-ns st)))
            (p2id (obsstate-pid-to-id st)) (procs0 (obsstate-procs st))
-           (existing (has p2id target))
-           (id (if existing (get p2id target) (obsstate-next-id st)))
-           (next-id (if existing (obsstate-next-id st) (fx+ id 1)))
-           (old-p (if (and existing (has procs0 id)) (get procs0 id) nil))
+           (existing-id (map-get p2id target))
+           (id (if (null existing-id) (obsstate-next-id st) existing-id))
+           (next-id (if (null existing-id) (fx+ id 1) (obsstate-next-id st)))
+           (old-p (if (null existing-id) nil (map-get procs0 id)))
            (was-dead (and (not (null old-p)) (not (eq (obsprocess-status old-p) 'alive))))
            (proc (if was-dead
-                   (obsprocess-with-tags (obsprocess-with-role (obsprocess-with-name old-p name) role) tags)
+                   (make-obsprocess (obsprocess-id old-p) (obsprocess-pid old-p) name (obsprocess-status old-p)
+                     role tags (obsprocess-msg-count old-p) (obsprocess-latency-us old-p)
+                     (obsprocess-registered-ms old-p) (obsprocess-exited-ms old-p) (obsprocess-exit-reason old-p))
                    (make-obsprocess id target name 'alive role tags 0 0 now-ms 0 "")))
            (mon1 (if was-dead
                    (progn (try-send proxy (ObsProxyStop)) (obsstate-monitored st))
                    (ensure-monitored (obsstate-monitored st) target proxy (self))))
            (pr (ring-push (obsstate-ring st) now-ms "register" id name role 0))
-           (st1 (obsstate-with-ring
-                  (obsstate-with-monitored
-                    (obsstate-with-pid-to-id
-                      (obsstate-with-procs (obsstate-with-next-id st next-id) (put procs0 id proc))
-                      (put p2id target id))
-                    mon1)
-                  (car pr)))
+           (st1 (make-obsstate (obsstate-start-ns st) (obsstate-opts st) (obsstate-http-port st) (obsstate-my-node st)
+                  next-id (obsstate-next-sup-id st) (map-put procs0 id proc) (map-put p2id target id) mon1
+                  (obsstate-dead-head st) (obsstate-dead-tail st) (obsstate-dead-count st) (obsstate-dead-q-len st)
+                  (obsstate-max-dead st) (obsstate-sups st) (obsstate-sup-pid-to-id st) (obsstate-sup-dead-head st)
+                  (obsstate-sup-dead-tail st) (obsstate-sup-dead-count st) (obsstate-sup-dead-q-len st)
+                  (obsstate-max-dead-sups st) (car pr) (obsstate-total-messages st) (obsstate-crashes st)
+                  (obsstate-ws-subs st)))
            (next-st (broadcast-event st1 (cdr pr))))
       (try-send reply-to (ObsIdReply ref id))
       next-st))
@@ -657,16 +685,18 @@
   ;; Handle ObsMetric: update message count and latency sample for target actor and global counter.
   (def- handle-metric ((st ObsState) (reply-to (pid ObsReply)) (ref i64) (target ObsPidKey)
                        (msg-delta i64) (latency-us i64)) -> ObsState (!io !actors !try)
-    (let ((p2id (obsstate-pid-to-id st)) (procs0 (obsstate-procs st)))
-      (if (or (not (has p2id target)) (not (has procs0 (get p2id target))))
+    (let* ((procs0 (obsstate-procs st))
+           (id (map-get (obsstate-pid-to-id st) target))
+           (p (if (null id) nil (map-get procs0 id))))
+      (if (null p)
         (progn (try-send reply-to (ObsAck ref nil)) st)
-        (let* ((id (get p2id target)) (p (get procs0 id))
-               (delta (if (fx< msg-delta 0) 0 msg-delta)) (lat (if (fx< latency-us 0) 0 latency-us))
-               (p2 (obsprocess-with-latency-us
-                     (obsprocess-with-msg-count p (fx+ (obsprocess-msg-count p) delta))
-                     (if (fx> lat 0) lat (obsprocess-latency-us p))))
+        (let* ((delta (if (fx< msg-delta 0) 0 msg-delta)) (lat (if (fx< latency-us 0) 0 latency-us))
+               (p2 (make-obsprocess (obsprocess-id p) (obsprocess-pid p) (obsprocess-name p) (obsprocess-status p)
+                     (obsprocess-role p) (obsprocess-tags p) (fx+ (obsprocess-msg-count p) delta)
+                     (if (fx> lat 0) lat (obsprocess-latency-us p))
+                     (obsprocess-registered-ms p) (obsprocess-exited-ms p) (obsprocess-exit-reason p)))
                (next-st (obsstate-with-total-messages
-                          (obsstate-with-procs st (put procs0 id p2))
+                          (obsstate-with-procs st (map-put procs0 id p2))
                           (fx+ (obsstate-total-messages st) delta))))
           (try-send reply-to (ObsAck ref t))
           next-st))))
@@ -824,12 +854,16 @@
                                                                (obsopts-node-name opts) (obsopts-allow-kill opts)))))
        (obs-engine-loop st))
       ((ObsGetProcessesJson reply-to ref)
-       (try-send reply-to (ObsJsonReply ref (processes-to-json-loop (state-processes st) (elapsed-ms (obsstate-start-ns st)) nil)))
+       (let ((now-ms (elapsed-ms (obsstate-start-ns st))))
+         (try-send reply-to
+           (ObsJsonReply ref (strbuf-to-str (push-processes-json! (strbuf-push-byte! (strbuf-new 1024) 91)
+                                              (state-processes st) now-ms t)))))
        (obs-engine-loop st))
       ((ObsGetTreeJson reply-to ref)
-       (try-send reply-to (ObsJsonReply ref (tree-to-json st))) (obs-engine-loop st))
+       (try-send reply-to (ObsJsonReply ref (strbuf-to-str (push-tree-json! (strbuf-new 512) st))))
+       (obs-engine-loop st))
       ((ObsGetEventsJson reply-to ref)
-       (try-send reply-to (ObsJsonReply ref (events-to-json-loop (ring-to-list (obsstate-ring st)) nil)))
+       (try-send reply-to (ObsJsonReply ref (strbuf-to-str (push-ring-events-json! (strbuf-new 1024) (obsstate-ring st)))))
        (obs-engine-loop st))
       ((ObsKillById reply-to ref id origin) (obs-engine-loop (handle-kill-by-id st reply-to ref id origin)))
       ((ObsWsAttach reply-to ref sub)
@@ -906,32 +940,7 @@
       ((list 'sup-ready _ _) (router-loop eng-sup port engine))
       ((list 'child-done _ _) (router-loop eng-sup port engine))
       ((list 'child-restarted _ _ _ _) (router-loop eng-sup port engine))
-      ((ObsGetHttpPort rt r) (try-send engine (ObsGetHttpPort rt r)) (router-loop eng-sup port engine))
-      ((ObsReg rt r pk px nm ro tg) (try-send engine (ObsReg rt r pk px nm ro tg)) (router-loop eng-sup port engine))
-      ((ObsUnreg rt r pk) (try-send engine (ObsUnreg rt r pk)) (router-loop eng-sup port engine))
-      ((ObsMetric rt r pk d l) (try-send engine (ObsMetric rt r pk d l)) (router-loop eng-sup port engine))
-      ((ObsRecordEvent rt r k pid nm det l) (try-send engine (ObsRecordEvent rt r k pid nm det l)) (router-loop eng-sup port engine))
-      ((ObsGetProcesses rt r) (try-send engine (ObsGetProcesses rt r)) (router-loop eng-sup port engine))
-      ((ObsGetProcessInfo rt r pk) (try-send engine (ObsGetProcessInfo rt r pk)) (router-loop eng-sup port engine))
-      ((ObsGetSummary rt r) (try-send engine (ObsGetSummary rt r)) (router-loop eng-sup port engine))
-      ((ObsGetInternals rt r) (try-send engine (ObsGetInternals rt r)) (router-loop eng-sup port engine))
-      ((ObsRegSup rt r pk px nm st pid ch rs hl) (try-send engine (ObsRegSup rt r pk px nm st pid ch rs hl)) (router-loop eng-sup port engine))
-      ((ObsUnregSup rt r pk) (try-send engine (ObsUnregSup rt r pk)) (router-loop eng-sup port engine))
-      ((ObsRecordRestart rt r sid det) (try-send engine (ObsRecordRestart rt r sid det)) (router-loop eng-sup port engine))
-      ((ObsGetTree rt r) (try-send engine (ObsGetTree rt r)) (router-loop eng-sup port engine))
-      ((ObsGetEvents rt r) (try-send engine (ObsGetEvents rt r)) (router-loop eng-sup port engine))
-      ((ObsGetSnapshotJson rt r) (try-send engine (ObsGetSnapshotJson rt r)) (router-loop eng-sup port engine))
-      ((ObsGetSummaryJson rt r) (try-send engine (ObsGetSummaryJson rt r)) (router-loop eng-sup port engine))
-      ((ObsGetProcessesJson rt r) (try-send engine (ObsGetProcessesJson rt r)) (router-loop eng-sup port engine))
-      ((ObsGetTreeJson rt r) (try-send engine (ObsGetTreeJson rt r)) (router-loop eng-sup port engine))
-      ((ObsGetEventsJson rt r) (try-send engine (ObsGetEventsJson rt r)) (router-loop eng-sup port engine))
-      ((ObsKillById rt r id orig) (try-send engine (ObsKillById rt r id orig)) (router-loop eng-sup port engine))
-      ((ObsWsAttach rt r sub) (try-send engine (ObsWsAttach rt r sub)) (router-loop eng-sup port engine))
-      ((ObsWsAck sub) (try-send engine (ObsWsAck sub)) (router-loop eng-sup port engine))
-      ((ObsWsDetach sub) (try-send engine (ObsWsDetach sub)) (router-loop eng-sup port engine))
-      ((ObsShutdown rt r) (try-send engine (ObsShutdown rt r)) (router-loop eng-sup port engine))
-      ((ObsPushHttpPort p) (try-send engine (ObsPushHttpPort p)) (router-loop eng-sup port engine))
-      ((ObsTargetDown pk why) (try-send engine (ObsTargetDown pk why)) (router-loop eng-sup port engine))))
+      (m :when (not (pairp m)) (try-send engine m) (router-loop eng-sup port engine))))
 
   ;; Router actor entry: owns the engine supervisor so its lifecycle notices reach only the router.
   (def- obs-router-entry ((start-ns i64) (opts ObsOpts)) -> sym (!io !actors !try)
