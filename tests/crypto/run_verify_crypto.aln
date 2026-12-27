@@ -119,7 +119,7 @@
   (list "a64_simd_crypto_test.aln" "acr_quic_sansio_test.aln" "acr_tls_sansio_test.aln" "aes_gcm_any_iv_test.aln" "constant_time/x509_p256_key_ct_test.aln"
         "cabi_zero_copy_test.aln" "chacha_otk_paths_test.aln" "crypto_safe_static_test.aln" "csprng_secret_test.aln"
         "hw_aead_v2_test.aln" "quic_1rtt_zc_test.aln" "secret_slot_full_test.aln" "secret_slot_mt_lib_test.aln" "secret_slot_residue_test.aln"
-        "tls_handshake_order_test.aln" "tls_sansio_openssl_test.aln" "wasm32_crypto_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
+        "tls_handshake_order_test.aln" "tls_sansio_openssl_test.aln" "tls_socket_leak_test.aln" "wasm32_crypto_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
         "constant_time/crypto_ct_audit_test.aln" "constant_time/slhdsa_ct_taint_test.aln" "constant_time/x509_rsa_ct_test.aln"
         "constant_time/user_ct_ergonomics_test.aln" "constant_time/ct_trace_test.aln" "constant_time/rt_ct_taint_test.aln"
         "pqc/mldsa65_leaf_test.aln"
@@ -651,6 +651,9 @@
       ((equal name "secret_slot_full_test.aln")
        (step g (cat f " (every SecretSlot given back when the table is full)") (list runner "--lib-dir" "lib" f)
              "ALL_TESTS_PASSED secret_slot_full_test"))
+      ((equal name "tls_socket_leak_test.aln")
+       (step g (cat f " (no TLS call loses its socket or its keys when it raises)") (list runner "--lib-dir" "lib" f)
+             "ALL_TESTS_PASSED tls_socket_leak_test"))
       ((equal name "secret_slot_mt_lib_test.aln")
        (step g (cat f " (MT SecretSlot + --lib AEAD parity)") (list runner "--lib-dir" "lib" f) "SECRET_SLOT_MT_LIB_PASSED"))
       ((equal name "secret_slot_residue_test.aln")
