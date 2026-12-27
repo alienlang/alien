@@ -1,0 +1,440 @@
+;;; Step fast-path parity, bounds and response regression cases.
+
+(module step_cases.fast_paths
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import db_mobile.vector :as vc)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.ffi_slot :as sl)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_local :as loc)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.step_full :as fstep)
+  (import step_cases.fixtures :as fx)
+  (export test-wave-a-fast-path-parity test-text-fast-path test-wave-a-audit-regressions test-chunk-range-and-iit-parity test-write-ok-crc-edge-lengths test-patch-row-vals-linear test-direct-write-ok-resp-parity)
+
+  ;; Helper: build an `n`-byte ASCII string via strbuf.
+  (def- repeat-a ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 97))))
+
+  ;; Test 11: Wave A fast-path regressions (overflow-safe delta range, typed fast errors, fast OP-WRITE preflight & metadata parity).
+  (def test-wave-a-fast-path-parity () -> bool
+    (let* ((st0 (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+           (r-cr (fx/l-call st0 (pr/OP-CREATE) (fx/create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltW001" 1)))
+           (st1 (car r-cr))
+           ;; Insert PK=10 and PK=20 in one ascending batch: compare fast path vs generic path exact response bytes!
+           (batch2-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 10 "a" 1)))
+                                                        (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 20 "b" 2)))))
+                                        (pr/MvInt 67108864))))
+           (batch2-raw (fx/enc-req (pr/OP-WRITE) batch2-body))
+           (batch2-msg (match (pr/admq-decode batch2-raw (pr/ADMP-MAX-HEAP-BYTES))
+                         ((res/Ok m) m)
+                         ((res/Err _) (error "step_test: batch2-raw decode"))))
+           (o-fast (loc/local-step-raw st1 batch2-raw))
+           (o-gen (loc/local-step-msg st1 batch2-msg))
+           (resp-eq (equal (loc/local-stepout-resp o-fast) (loc/local-stepout-resp o-gen)))
+           (st2p (car (fx/l-call (loc/local-stepout-state o-fast) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1))))))
+           (st2 (car (fx/l-call st2p (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+           ;; Overflow-safe fast-range-body on delta-only table with extreme i61 bounds [-2^60 .. 2^60-1] and 2^60-200!
+           (i61-min -1152921504606846976)
+           (i61-max 1152921504606846975)
+           (rg1 (loc/fast-range-body st2 1 i61-min i61-max 50))
+           (rg2 (loc/fast-range-body st2 1 i61-min (fx- i61-max 199) 50))
+           (rg-nf (loc/fast-range-body st2 999 0 10 50))
+           (gt-nf (loc/fast-get-body st2 999 10))
+           ;; Absent-key kind-2 upsert must NOT record an incarnation drop (matches generic path)!
+           (ups-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (fx/note-row-mv 30 "c" 3)))))
+                                     (pr/MvInt 67108864))))
+           (ups-raw (fx/enc-req (pr/OP-WRITE) ups-body))
+           (ups-msg (match (pr/admq-decode ups-raw (pr/ADMP-MAX-HEAP-BYTES))
+                      ((res/Ok m) m)
+                      ((res/Err _) (error "step_test: ups-raw decode"))))
+           (o-uf (loc/local-step-raw st2 ups-raw))
+           (o-ug (loc/local-step-msg st2 ups-msg))
+           (st-uf (car (fx/l-call (loc/local-stepout-state o-uf) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 2))))))
+           (st-ug (car (fx/l-call (loc/local-stepout-state o-ug) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 2))))))
+           (drops-ok (and (null (ss/corestate-last-dropped-pks st-uf))
+                          (null (ss/corestate-last-dropped-pks st-ug))))
+           ;; Tight budget (3072 B) with 4 KiB string field must reject with STATUS-OVER-BUDGET (same as generic)!
+           (big4k (repeat-a 4096 (strbuf-new 4096)))
+           (big-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 40 big4k 4)))))
+                                     (pr/MvInt 67108864))))
+           (o-bud (loc/local-step-raw-budget st2 (fx/enc-req (pr/OP-WRITE) big-body) 3072))
+           (bud-code (pr/msg-code (fx/dec-resp (loc/local-stepout-resp o-bud))))
+           ;; Existing PK=10 + malformed tail (negative free-b) must return BAD-REQUEST, NOT DUPLICATE-KEY!
+           (bad-tail-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 10 "dup" 1)))))
+                                          (pr/MvStr "not-an-int"))))
+           (o-bt (loc/local-step-raw st2 (fx/enc-req (pr/OP-WRITE) bad-tail-body)))
+           (bt-code (pr/msg-code (fx/dec-resp (loc/local-stepout-resp o-bt)))))
+      (and (fx/chk "fast-vs-gen-tids-resp-eq" resp-eq)
+           (fx/chk "fast-range-i61-max" (match rg1 ((res/Ok s) (fx> (len s) 5)) (_ nil)))
+           (fx/chk "fast-range-i61-max-200" (match rg2 ((res/Ok s) (fx> (len s) 5)) (_ nil)))
+           (fx/chk "fast-range-typed-not-found" (match rg-nf ((res/Err c) (fx= c -10)) (_ nil)))
+           (fx/chk "fast-get-typed-not-found" (match gt-nf ((res/Err c) (fx= c -10)) (_ nil)))
+           (fx/chk "fast-absent-upsert-no-drop" drops-ok)
+           (fx/chk "fast-4k-under-3072-budget-rejected" (fx= bud-code (sc/status-from-proto (pr/ProtoOverBudget))))
+           (fx/chk "fast-dup-pk-bad-tail-is-bad-req" (fx= bt-code (sc/STATUS-BAD-REQUEST))))))
+
+  ;; Replace raw[off..off+len(b)) with b and restore the trailing CRC32C of an ADMQ frame.
+  (def- reframe ((raw str) (off i64) (b str)) -> str
+    (let ((body (cat (sub raw 0 off) (cat b (sub raw (fx+ off (len b)) (fx- (len raw) 4))))))
+      (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))))
+
+  ;; Insert title through the raw fast path and the generic path; responses and subsequent reads must agree.
+  (def- text-write-parity ((st loc/LocalState) (title str)) -> bool
+    (let* ((raw (fx/enc-req (pr/OP-WRITE)
+                  (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 7 title 3)))))
+                                  (pr/MvInt 67108864)))))
+           (msg (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error "text decode"))))
+           (o-fast (loc/local-step-raw st raw))
+           (o-gen (loc/local-step-msg st msg))
+           (get-req (fx/enc-req (pr/OP-GET) (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 7)))))
+           (done (pr/MvList (vec (pr/MvInt 1))))
+           (read (lambda ((s0 loc/LocalState)) -> str
+                   (let* ((s1 (car (fx/l-call s0 (pr/OP-PERSISTED) done)))
+                          (s2 (car (fx/l-call s1 (pr/OP-FLUSHED) done))))
+                     (loc/local-stepout-resp (loc/local-step-raw s2 get-req)))))
+           (got (read (loc/local-stepout-state o-fast))))
+      (and (equal (loc/local-stepout-resp o-fast) (loc/local-stepout-resp o-gen))
+           (equal got (read (loc/local-stepout-state o-gen)))
+           (fx>= (string-find got title 0) 0))))
+
+  ;; Fast-path response status for frame raw.
+  (def- text-frame-code ((st loc/LocalState) (raw str)) -> i64
+    (pr/msg-code (fx/dec-resp (loc/local-stepout-resp (loc/local-step-raw st raw)))))
+
+  ;; Every proper prefix of an ADMQ frame fails the declared-length check.
+  (def- text-prefixes-rejected ((st loc/LocalState) (raw str) (n i64)) -> bool
+    (or (fx< n 0)
+        (and (fx= (text-frame-code st (sub raw 0 n)) (sc/status-from-proto (pr/ProtoBadLength)))
+             (text-prefixes-rejected st raw (fx- n 1)))))
+
+  ;; Bodies cut to n bytes and re-sealed with a matching length and CRC32C still fail the inner bounds checks.
+  (def- text-cuts-rejected ((st loc/LocalState) (raw str) (n i64)) -> bool
+    (or (fx< n 16)
+        (let ((body (cat (sub raw 0 8) (bytes-u32 (fx+ n 4)) (sub raw 12 n))))
+          (and (not (fx= (text-frame-code st (cat body (bytes-u32 (bytes-crc32c body 0 (len body))))) 0))
+               (text-cuts-rejected st raw (fx- n 1))))))
+
+  ;; Group 20: write fast-path text checks across empty, word-boundary, multibyte, malformed and truncated frames.
+  (def test-text-fast-path () -> bool
+    (let* ((st (car (fx/l-call (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                      (fx/create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltT001" 1))))
+           (e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+           (raw (fx/enc-req (pr/OP-WRITE)
+                  (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1)
+                                                                 (fx/note-row-mv 7 "ABCDEFGHIJKLMNOP" 3)))))
+                                  (pr/MvInt 67108864)))))
+           (at0 (string-find raw "ABCDEFGHIJKLMNOP" 0))
+           (bad-utf8 (sc/status-from-proto (pr/ProtoBadUtf8))))
+      (and (fx/chk "text-empty" (text-write-parity st ""))
+           (fx/chk "text-ascii-6-7-8" (and (text-write-parity st "abcdef") (text-write-parity st "abcdefg")
+                                        (text-write-parity st "abcdefgh")))
+           (fx/chk "text-ascii-long" (text-write-parity st "0123456789abcdef0123456789abcdef"))
+           (fx/chk "text-utf8-head-mid-tail"
+                (and (text-write-parity st (cat e-acute "abcdefghijk")) (text-write-parity st (cat "abcdefg" e-acute "hij"))
+                     (text-write-parity st (cat "abcdefghijk" e-acute))))
+           (fx/chk "text-bad-utf8-first-mid-last"
+                (and (fx> at0 0)
+                     (fx= (text-frame-code st (reframe raw at0 (bytes-byte 255))) bad-utf8)
+                     (fx= (text-frame-code st (reframe raw (fx+ at0 7) (bytes-byte 128))) bad-utf8)
+                     (fx= (text-frame-code st (reframe raw (fx+ at0 15) (bytes-byte 195))) bad-utf8)))
+           (fx/chk "text-length-overrun"
+                (fx= (text-frame-code st (reframe raw (fx- at0 4) (bytes-u32 4096)))
+                     (sc/status-from-proto (pr/ProtoTruncated))))
+           (fx/chk "text-frame-prefixes" (text-prefixes-rejected st raw (fx- (len raw) 1)))
+           (fx/chk "text-frame-cuts" (text-cuts-rejected st raw (fx- (len raw) 5))))))
+
+  ;; Build n synthetic DbRows in reverse order for checked range encoder bounds testing (tail-rec).
+  (def- mk-many-dbrows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (fx>= i n) acc (mk-many-dbrows (fx+ i 1) n (cons (dbt/make-dbrow i (vec (dbt/DbInt i))) acc))))
+
+  ;; Test 12: Wave A audit regressions (core fast-vs-generic upsert drops parity, checked range list limit,
+  ;; empty ADMH reopen -> 0 shards, >u32 sid fallback to ADMV).
+  (def test-wave-a-audit-regressions () -> bool
+    (let* (;; 1. CoreState fast-step-core-write vs core-step-msg absent-PK kind=2 upsert drops parity.
+           (cst0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+           (cr-c (fx/c-call cst0 (pr/OP-CREATE) (fx/create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltC001" 1)))
+           (cst1 (car cr-c))
+           (ups-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (fx/note-row-mv 77 "u" 7)))))
+                                     (pr/MvInt 67108864))))
+           (ups-raw (fx/enc-req (pr/OP-WRITE) ups-body))
+           (ups-msg (match (pr/admq-decode ups-raw (pr/ADMP-MAX-HEAP-BYTES))
+                      ((res/Ok m) m)
+                      ((res/Err _) (error "step_test: core ups-raw decode"))))
+           (oc-f (core/core-step-raw cst1 ups-raw))
+           (oc-g (core/core-step-msg cst1 ups-msg))
+           ;; DUR-MODE-FULL publishes (and records drops) only at OP-FLUSHED, so read the drops after it.
+           (cst-f (car (fx/c-call (car (fx/c-call (core/stepout-state oc-f) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                               (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+           (cst-g (car (fx/c-call (car (fx/c-call (core/stepout-state oc-g) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                               (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+           ;; Positive control: re-upserting the now-present pk=77 must record exactly ((1 . 77)) on both paths.
+           (cst-f2 (car (fx/c-call (car (fx/c-call (core/stepout-state (core/core-step-raw cst-f ups-raw)) (pr/OP-PERSISTED)
+                                             (pr/MvList (vec (pr/MvInt 2)))))
+                                (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 2))))))
+           (cst-g2 (car (fx/c-call (car (fx/c-call (core/stepout-state (core/core-step-msg cst-g ups-msg)) (pr/OP-PERSISTED)
+                                             (pr/MvList (vec (pr/MvInt 2)))))
+                                (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 2))))))
+           (core-drops-ok (and (null (core/corestate-last-dropped-pks cst-f))
+                               (null (core/corestate-last-dropped-pks cst-g))
+                               (equal (core/corestate-last-dropped-pks cst-f2) (list (cons 1 77)))
+                               (equal (core/corestate-last-dropped-pks cst-g2) (list (cons 1 77)))))
+           ;; 2. encode-range-body-checked rejects > ADMP-MAX-LIST-ITEMS (65537) fail-closed before allocation.
+           (over-list-ok (null (sc/encode-range-body-checked (mk-many-dbrows 0 65537 nil))))
+           ;; 3. FullState act 26 reopen of empty ADMH v1 snapshot yields 0 shards (matching ADMV).
+           (fst0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+           (fr-c (fx/f-call fst0 (pr/OP-CREATE) (fx/create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltF001" 1)))
+           (fst1 (car fr-c))
+           (empty-admh (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
+                         ((res/Ok ix) (vseg/admv-encode ix))
+                         ((res/Err _) "")))
+           (fr-re (fx/f-call fst1 (pr/OP-MAINTAIN)
+                          (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 5) (pr/MvInt 4194304) (pr/MvBytes empty-admh) (pr/MvInt 1)))))
+           (re-body (sc/mv-as-list (pr/msg-body (cdr fr-re))))
+           (empty-reopen-ok (and (fx= (pr/msg-code (cdr fr-re)) (sc/STATUS-OK))
+                                 (not (null re-body))
+                                 (fx= (vec-len re-body) 2)
+                                 (equal (sc/mv-as-int (vec-ref re-body 0)) 0)
+                                 (equal (sc/mv-as-int (vec-ref re-body 1)) 0)))
+           ;; 4. FullState act 25 with > u32 sid (4294967297) falls back to ADMV instead of truncating ADMH header.
+           (big-sid 4294967297)
+           (fst2 (car (fx/f-call (car fr-re) (pr/OP-MAINTAIN)
+                              (pr/MvList (vec (pr/MvInt 20) (pr/MvInt big-sid) (pr/MvInt 0) (pr/MvInt 4)
+                                              (pr/MvInt 4194304) (pr/MvInt 1))))))
+           (fw1 (fx/f-call fst2 (pr/OP-WRITE)
+                        (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (fx/note-row-mv 1 "v" 1)))))
+                                        (pr/MvInt 67108864)))))
+           (fst3 (car (fx/f-call (car (fx/f-call (car fw1) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                              (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+           (fst4 (car (fx/f-call fst3 (pr/OP-MAINTAIN)
+                              (pr/MvList (vec (pr/MvInt 21) (pr/MvInt big-sid) (pr/MvInt 1)
+                                              (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                                              (pr/MvInt 0) (pr/MvInt 0))))))
+           (fst5 (car (fx/f-call fst4 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 23) (pr/MvInt big-sid))))))
+           (fenc (fx/f-call fst5 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt big-sid)))))
+           (enc-v (sc/mv-as-list (pr/msg-body (cdr fenc))))
+           (enc-b (if (and (not (null enc-v)) (fx= (vec-len enc-v) 1)) (sc/mv-as-bytes (vec-ref enc-v 0)) nil))
+           (big-sid-ok (and (fx= (pr/msg-code (cdr fenc)) (sc/STATUS-OK))
+                            (not (null enc-b))
+                            (fx>= (len enc-b) 4)
+                            (equal (sub enc-b 0 4) "ADMV")))
+           ;; 5. Action 26 ADMH tid enforcement: mismatched explicit tid rejected, omitted tid derived from header.
+           (admh-t2 (match (vseg/admv-index-new 2 7 (vc/MetricL2) 4 16 100)
+                      ((res/Ok ix) (vseg/admv-encode ix))
+                      ((res/Err _) "")))
+           (fr-bad-tid (fx/f-call fst1 (pr/OP-MAINTAIN)
+                               (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 7) (pr/MvInt 4194304) (pr/MvBytes admh-t2) (pr/MvInt 1)))))
+           (fr-hdr-tid (fx/f-call fst1 (pr/OP-MAINTAIN)
+                               (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 7) (pr/MvInt 4194304) (pr/MvBytes admh-t2)))))
+           (admh-tid-ok (and (fx= (pr/msg-code (cdr fr-bad-tid)) (sc/STATUS-BAD-REQUEST))
+                             (fx= (pr/msg-code (cdr fr-hdr-tid)) (sc/STATUS-OK))
+                             (fx= (get (fstep/fullstate-vec-tids (car fr-hdr-tid)) 7) 2))))
+      (and (fx/chk "core-fast-vs-gen-absent-upsert-drops" core-drops-ok)
+           (fx/chk "encode-range-body-checked-max-items" over-list-ok)
+           (fx/chk "full-empty-admh-reopen-0-shards" empty-reopen-ok)
+           (fx/chk "full-big-sid-falls-back-to-admv" big-sid-ok)
+           (fx/chk "full-admh-reopen-tid-match-and-derive" admh-tid-ok))))
+
+  ;; Build OP-CREATE body for a 3-col non-null (int, int, str) table 1 with configurable max text bytes.
+  (def- create-iit-body ((max-text i64) (salt str)) -> pr/Mv
+    (pr/MvList
+      (vec (pr/MvList
+             (vec (pr/MvList
+                    (vec (pr/MvInt 1) (pr/MvStr "iit") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvInt 0)
+                         (pr/MvList
+                           (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                                                (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))
+                                (pr/MvList (vec (pr/MvInt 2) (pr/MvStr "val") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                                                (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))
+                                (pr/MvList (vec (pr/MvInt 3) (pr/MvStr "body") (pr/MvInt 3) (pr/MvBool nil) (pr/MvBool t)
+                                                (pr/MvInt max-text) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))))))
+           (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-POWER))
+           (pr/MvInt 33554432) (pr/MvInt 0) (pr/MvInt 1) (pr/MvBytes salt) (pr/MvInt 1))))
+
+  ;; Build one OP-WRITE upsert op for (int, int, str) table 1.
+  (def- iit-op-mv ((pk i64) (v i64) (body str)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1)
+                    (pr/MvList (vec (pr/MvInt pk)
+                                    (pr/MvList (vec (pr/MvInt pk) (pr/MvInt v) (pr/MvStr body))))))))
+
+  ;; Commit one list of Mv write ops onto LocalState and advance persisted + flushed.
+  (def- l-commit-ops ((st loc/LocalState) (ops (vec pr/Mv)) (lsn i64)) -> loc/LocalState
+    (let* ((r1 (fx/l-call st (pr/OP-WRITE) (pr/MvList (vec (pr/MvList ops) (pr/MvInt 67108864)))))
+           (r2 (fx/l-call (car r1) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt lsn)))))
+           (r3 (fx/l-call (car r2) (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt lsn))))))
+      (car r3)))
+
+  ;; Build vector of n consecutive iit upsert ops starting at pk0 with value function v0+i*step.
+  (def- mk-iit-ops-vec ((pk0 i64) (i i64) (n i64) (txt str) (out (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i n)
+      out
+      (let ((pk (fx+ pk0 i)))
+        (mk-iit-ops-vec pk0 (fx+ i 1) n txt (vec-set out i (iit-op-mv pk (fx* pk 7) txt))))))
+
+  ;; Build list of DbRows in [lo..hi] from published TableSnap up to lim (reference oracle for fast-range-body).
+  (def- ref-range-rows ((ts en/TableSnap) (cur i64) (hi i64) (lim i64) (cnt i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (or (fx> cur hi) (and (fx> lim 0) (fx>= cnt lim)))
+      (reverse acc)
+      (match (en/tablesnap-get-row ts cur)
+        ((res/Ok r)
+         (if (null r)
+           (ref-range-rows ts (fx+ cur 1) hi lim cnt acc)
+           (ref-range-rows ts (fx+ cur 1) hi lim (fx+ cnt 1) (cons r acc))))
+        (_ (reverse acc)))))
+
+  ;; Group 13: Wave 4A packed-chunk point/range reads, negative/large >= 2^48 iit encoder parity, >64 KiB fallback,
+  ;; mid-chunk limit truncation, and ADMR-MAX-BYTES (4 MiB) fail-closed bound on positive & negative PK ranges.
+  (def test-chunk-range-and-iit-parity () -> bool
+    (let* ((s0 (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+           (st1 (car (fx/l-call s0 (pr/OP-CREATE) (create-iit-body 1000000 "saltCH01"))))
+           ;; Batch 1: 80 dense rows [0..79] -> chunks 0 (64 rows) & 1 (16 rows) both packed!
+           (st2 (l-commit-ops st1 (mk-iit-ops-vec 0 0 80 "packed-body" (vec-make 80 (pr/MvNull))) 1))
+           ;; Batch 2: 1-row update to pk=5 with negative & >= 2^48 int values -> evicts chunk 0 from packed-chunks
+           ;; while keeping chunk 0 in delta-chunks & chunk 1 packed, exercising BOTH push-row-iit! & PackedChunk!
+           (big-neg -576460752303423480)
+           (big-pos 1125899906842625)
+           (st3 (l-commit-ops st2 (vec (iit-op-mv 5 big-neg "neg-hi") (iit-op-mv 6 big-pos "pos-hi")) 2))
+           ;; Batch 3: sparse rows in chunk 3 (pk=192, 195)  -  not in delta-chunks or packed-chunks!
+           (st4 (l-commit-ops st3 (vec (iit-op-mv 192 -1 "sp1") (iit-op-mv 195 281474976710656 "sp2")) 3))
+           (eng4 (ss/corestate-eng st4))
+           (ts4 (if (null eng4) nil (get (en/dbsnap-tables (en/engine-pub-snap eng4)) 1)))
+           ;; Check fast-get-body on packed chunk 1 (pk=70), unpacked chunk 0 (pk=5), sparse chunk 3 (pk=192), absent (pk=99).
+           (g70 (and (not (null ts4))
+                     (match (loc/fast-get-body st4 1 70)
+                       ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 70) ((res/Ok r) r) (_ nil)))))
+                       (_ nil))))
+           (g5 (and (not (null ts4))
+                    (match (loc/fast-get-body st4 1 5)
+                      ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 5) ((res/Ok r) r) (_ nil)))))
+                      (_ nil))))
+           (g192 (and (not (null ts4))
+                      (match (loc/fast-get-body st4 1 192)
+                        ((res/Ok b) (equal b (sc/encode-get-body (match (en/tablesnap-get-row ts4 192) ((res/Ok r) r) (_ nil)))))
+                        (_ nil))))
+           (g99 (match (loc/fast-get-body st4 1 99)
+                  ((res/Ok b) (equal b (sc/encode-get-body nil)))
+                  (_ nil)))
+           ;; Check fast-range-body spanning unpacked chunk 0 + packed chunk 1 + empty chunk 2 + sparse chunk 3,
+           ;; plus mid-chunk limit truncation on packed chunk 1 (lo=64, hi=79, lim=7)!
+           (r-mix (and (not (null ts4))
+                       (match (loc/fast-range-body st4 1 0 200 100)
+                         ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts4 0 200 100 0 nil))))
+                         (_ nil))))
+           (r-mid (and (not (null ts4))
+                       (match (loc/fast-range-body st4 1 64 79 7)
+                         ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts4 64 79 7 0 nil))))
+                         (_ nil))))
+           ;; Check > 64 KiB chunk fallback & > 4 MiB ADMR-MAX-BYTES fail-closed rejection (both positive & negative PKs):
+           (s10k (let* ((a "01234567890123456789012345678901234567890123456789")
+                        (b (cat a a))
+                        (c (cat b (cat b (cat b (cat b (cat b (cat b (cat b (cat b (cat b b)))))))))))
+                   (cat c (cat c (cat c (cat c (cat c (cat c (cat c (cat c (cat c c)))))))))))
+           (s900k (let ((s100k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k (cat s10k s10k)))))))))))
+                    (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k (cat s100k s100k))))))))))
+           ;; 8 rows x 10 KiB in chunk 4 [256..263] (> 64 KiB -> unpacked dense chunk):
+           (st5 (l-commit-ops st4 (mk-iit-ops-vec 256 0 8 s10k (vec-make 8 (pr/MvNull))) 4))
+           (eng5 (ss/corestate-eng st5))
+           (ts5 (if (null eng5) nil (get (en/dbsnap-tables (en/engine-pub-snap eng5)) 1)))
+           (r-64k (and (not (null ts5))
+                       (has (en/tablesnap-delta-chunks ts5) 4)
+                       (not (has (en/tablesnap-packed-chunks ts5) 4))
+                       (match (loc/fast-range-body st5 1 256 263 8)
+                         ((res/Ok b) (equal b (sc/encode-range-body (ref-range-rows ts5 256 263 8 0 nil))))
+                         (_ nil))))
+           ;; 5 rows x 900 KiB = 4.5 MiB > ADMR-MAX-BYTES (4 MiB) on positive PKs [300..304] & negative PKs [-5..-1]:
+           (st6 (l-commit-ops st5 (vec (iit-op-mv 300 1 s900k)) 5))
+           (st7 (l-commit-ops st6 (vec (iit-op-mv 301 2 s900k)) 6))
+           (st8 (l-commit-ops st7 (vec (iit-op-mv 302 3 s900k)) 7))
+           (st9 (l-commit-ops st8 (vec (iit-op-mv 303 4 s900k)) 8))
+           (st10 (l-commit-ops st9 (vec (iit-op-mv 304 5 s900k)) 9))
+           (st11 (l-commit-ops st10 (vec (iit-op-mv -5 1 s900k)) 10))
+           (st12 (l-commit-ops st11 (vec (iit-op-mv -4 2 s900k)) 11))
+           (st13 (l-commit-ops st12 (vec (iit-op-mv -3 3 s900k)) 12))
+           (st14 (l-commit-ops st13 (vec (iit-op-mv -2 4 s900k)) 13))
+           (st15 (l-commit-ops st14 (vec (iit-op-mv -1 5 s900k)) 14))
+           (too-big-pos (match (loc/fast-range-body st15 1 300 304 5)
+                          ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE)))
+                          (_ nil)))
+           (too-big-neg (match (loc/fast-range-body st15 1 -5 -1 5)
+                          ((res/Err c) (fx= c (sl/ADM-ABI-ERR-TOO-LARGE)))
+                          (_ nil))))
+      (and (fx/chk "packed/unpacked/sparse fast-get-body parity" (and g70 g5 g192 g99))
+           (fx/chk "mixed packed+unpacked+sparse fast-range-body & negative/>=2^48 iit parity" r-mix)
+           (fx/chk "packed-chunk mid-chunk limit truncation parity" r-mid)
+           (fx/chk ">64 KiB chunk fallback range parity" r-64k)
+           (fx/chk "4 MiB ADMR-MAX-BYTES fail-closed on positive & negative PK range scans"
+                (and too-big-pos too-big-neg)))))
+
+  ;; Build a deterministic n-byte test payload for incremental CRC32C verification.
+  (def- make-crc-payload ((n i64) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (make-crc-payload n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 13) 255)))))
+
+  ;; Verify encode-write-ok-resp incremental CRC32C matches pr/admr-decode across edge lengths.
+  (def- check-write-ok-crc-lens ((ls (list i64))) -> bool
+    (if (null ls)
+      t
+      (let* ((flen (car ls))
+             (frame (make-crc-payload flen 0 (strbuf-new flen)))
+             (r0 (sc/encode-write-ok-resp 42 frame nil nil))
+             (r1 (sc/encode-write-ok-resp 42 frame t (list 1 2 3)))
+             (ok0 (match (pr/admr-decode r0 4194304) ((res/Ok _) t) (_ nil)))
+             (ok1 (match (pr/admr-decode r1 4194304) ((res/Ok _) t) (_ nil))))
+        (and ok0 ok1 (check-write-ok-crc-lens (cdr ls))))))
+
+  ;; Group 14: Zero-copy encode-write-ok-resp incremental CRC32C edge-length parity (0..64 KiB).
+  (def test-write-ok-crc-edge-lengths () -> bool
+    (fx/chk "encode-write-ok-resp incremental CRC32C parity across edge lengths 0..64 KiB"
+         (check-write-ok-crc-lens (list 0 1 2 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 4096 65536))))
+
+  ;; Build n column patches cycling over columns 0..ncols-1 for patch-row-vals O(C+P) regression.
+  (def- mk-col-patches ((i i64) (n i64) (ncols i64) (acc (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx>= i n)
+      (let ((done acc)) done)
+      (mk-col-patches (fx+ i 1) n ncols
+                      (vec-set acc i (pr/MvList (vec (pr/MvInt (fxmod i ncols)) (pr/MvInt (fx+ i 1))))))))
+
+  ;; Verify patch-row-vals applies many patches across a 256-column row in place and rejects OOB indices cleanly.
+  (def test-patch-row-vals-linear () -> bool
+    (let* ((vs (vec-make 256 (dbt/DbInt 0)))
+           (ps (mk-col-patches 0 2048 256 (vec-make 2048 (pr/MvNull))))
+           (ok-r (match (loc/patch-row-vals vs ps 0 2048)
+                   ((res/Ok out)
+                    (and (fx= (vec-len out) 256)
+                         (equal (vec-ref out 0) (dbt/DbInt 1793))
+                         (equal (vec-ref out 255) (dbt/DbInt 2048))))
+                   ((res/Err _) nil)))
+           (bad-r (match (loc/patch-row-vals vs (vec (pr/MvList (vec (pr/MvInt 256) (pr/MvInt 1)))) 0 1)
+                    ((res/Err c) (fx= c (sc/STATUS-BAD-REQUEST)))
+                    ((res/Ok _) nil))))
+      (and (fx/chk "patch-row-vals 256-col x 2048 patches matches last-write-wins" ok-r)
+           (fx/chk "patch-row-vals rejects OOB column index" bad-r))))
+
+  ;; Verify single-buffer encode-write-ok-resp-direct matches encode-write-ok-resp-parts byte-for-byte.
+  (def test-direct-write-ok-resp-parity () -> bool
+    (let* ((salt "SALT8901")
+           (r1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbInt 42) (dbt/DbText "alpha-record"))))
+           (r2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbInt -99) (dbt/DbText "beta-record-xyz"))))
+           (ops (list (cd/OpPut 1 r1) (cd/OpPut 1 r2)))
+           (plen (cd/ops-admw-size ops 12))
+           (parts (match (cd/adml-write-frame-parts salt 7 ops 16777216)
+                    ((res/Ok p) p)
+                    ((res/Err _) (cons "" 0))))
+           (ref-t (sc/encode-write-ok-resp-parts 7 (car parts) (cdr parts) t (list 1)))
+           (dir-t (sc/encode-write-ok-resp-direct salt 7 ops plen t (list 1)))
+           (ref-f (sc/encode-write-ok-resp-parts 7 (car parts) (cdr parts) nil (list 1 2)))
+           (dir-f (sc/encode-write-ok-resp-direct salt 7 ops plen nil (list 1 2)))
+           (spec-t (sc/emit-write-ok-spec (sc/make-writeemitspec salt 7 ops plen t (list 1)))))
+      (and (fx/chk "direct write-ok-resp matches parts byte-for-byte (fbp=t)" (equal dir-t ref-t))
+           (fx/chk "direct write-ok-resp matches parts byte-for-byte (fbp=nil)" (equal dir-f ref-f))
+           (fx/chk "emit-write-ok-spec matches direct byte-for-byte" (equal spec-t ref-t))
+           (fx/chk "write-ok-resp-total equals exact encoded length"
+                (and (fx= (sc/write-ok-resp-total plen (list 1)) (len dir-t))
+                     (fx= (sc/write-ok-resp-total plen (list 1 2)) (len dir-f))))))))
