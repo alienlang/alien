@@ -489,6 +489,129 @@
       (ckb "gcm256 reject equal-diff words 2+3" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-23)))
       (ckb "gcm256 reject equal-diff all 4 words" (str-err? (hpke/aes256-gcm-open k256 iv aad f256-all))))))
 
+;; Append bytes i..n of the pattern i ^ (i >> 8) ^ (i >> 16) mod 256, then tail.
+(def- large-ct ((sb !strbuf) (i i64) (n i64) (tail str)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb tail))
+    (large-ct (strbuf-push-byte! sb (fxand 255 (fxxor i (fxxor (fxshr i 8) (fxshr i 16))))) (fx+ i 1) n tail)))
+
+;; Unwrap a slot-context step or raise.
+(def- ok-slot-step ((label str) (r (res/Result (pair hpke/HpkeSlotContext str) str))) -> (pair hpke/HpkeSlotContext str)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Suite and recipient key pair with fixed keys for aead-id.
+(def- large-suite ((aead-id i64)) -> hpke/HpkeSuite
+  (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) aead-id))
+(def- large-kp () -> hpke/HpkeKeyPair
+  (ok-kp "large dkp" (hpke/hpke-derive-keypair (hpke/hpke-kem-x25519-sha256) "0123456789abcdef0123456789abcdef")))
+
+;; Sender setup with fixed keys for aead-id.
+(def- large-setup ((aead-id i64)) -> hpke/HpkeSenderSetup
+  (ok-setup "large setupS" (hpke/hpke-setup-base-s (large-suite aead-id) (hpke/hpkekp-pk (large-kp)) "info" "fedcba9876543210fedcba9876543210")))
+
+;; Recipient context for the same keys.
+(def- large-ctx ((aead-id i64)) -> hpke/HpkeContext
+  (ok-ctx "large setupR"
+    (hpke/hpke-setup-base-r (large-suite aead-id) (hpke/hpkesetup-enc (large-setup aead-id)) (hpke/hpkekp-sk (large-kp)) "info")))
+
+;; First message of the sender.
+(def- large-seal ((aead-id i64) (pt str)) -> (res/Result (pair hpke/HpkeContext str) str)
+  (hpke/hpke-ctx-seal (hpke/hpkesetup-ctx (large-setup aead-id)) "aad" pt))
+
+;; The message with number 0 whose plaintext is "first".
+(def- first-ct ((aead-id i64)) -> str (cdr (ok-step "first message" (large-seal aead-id "first"))))
+
+;; Sender and recipient slot contexts for the same keys.
+(def- large-slot-tx ((aead-id i64)) -> hpke/HpkeSlotContext
+  (match (hpke/hpke-setup-base-slot-s (large-suite aead-id) (hpke/hpkekp-pk (large-kp)) "info" "fedcba9876543210fedcba9876543210")
+    ((res/Ok su) (hpke/hpkeslotsetup-ctx su)) ((res/Err e) (error (cat "large slot setupS: " e)))))
+(def- large-slot-rx ((aead-id i64)) -> hpke/HpkeSlotContext
+  (match (hpke/hpke-setup-base-slot-r (large-suite aead-id) (hpke/hpkesetup-enc (large-setup aead-id)) (hpke/hpkekp-sk (large-kp)) "info")
+    ((res/Ok ctx) ctx) ((res/Err e) (error (cat "large slot setupR: " e)))))
+
+;; Error text of an open, or "" when it succeeded.
+(def- open-err ((r (res/Result (pair hpke/HpkeContext str) str))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) e)))
+(def- slot-err ((r (res/Result (pair hpke/HpkeSlotContext str) str))) -> str
+  (match r ((res/Ok _) "") ((res/Err e) e)))
+
+;; Open n pattern bytes with their OpenSSL tag (n counts the tag) and compare SHA-256 of the plaintext.
+(def- ck-large-open ((label str) (rx hpke/HpkeContext) (n i64) (tag str) (want str) (tl Tally)) -> Tally
+  (ck label want
+    (he (c/sha256 (cdr (ok-step label (hpke/hpke-ctx-open rx "aad" (large-ct (strbuf-new n) 0 (fx- n 16) (hx tag)))))))
+    tl))
+
+;; HPKE opens AES-GCM at 67,108,880 bytes with the tag, where the plaintext fills a 64 MiB string, and returns an error
+;; above that, for forgeries and valid messages alike. Seal stops at 67,108,848 bytes of plaintext. Nothing raises. Tags
+;; and digests are from OpenSSL 3.5.9.
+(def- t-gcm-large-messages ((tl Tally)) -> Tally
+  (let* ((r1 (large-ctx (hpke/hpke-aead-aes-128-gcm))) (r2 (large-ctx (hpke/hpke-aead-aes-256-gcm)))
+         (above (large-ct (strbuf-new 67108881) 0 67108865 (hx "b71f7261e4815caa2a2aecbfe731bf76")))
+         (long-pt (sub above 0 67108849)) (most-pt (sub above 0 67108848)))
+    (->> tl
+      (ck "gcm128 seal at the limit" "715254dafaa5e1d822f3940ef47d872dc6349367f7dd8bb461c8ef4cd7e4719e"
+        (he (c/sha256 (cdr (ok-step "gcm128 seal at the limit" (large-seal (hpke/hpke-aead-aes-128-gcm) most-pt))))))
+      (ck "gcm256 seal at the limit" "b490b351be38003e4793515bca6452f7a09290a92c5241d1407947cbf280eb63"
+        (he (c/sha256 (cdr (ok-step "gcm256 seal at the limit" (large-seal (hpke/hpke-aead-aes-256-gcm) most-pt))))))
+      (ck-large-open "gcm128 open at the limit" r1 67108880 "cf26d9a5239662e095a63d1bc9089532"
+        "dc1b0294bded4969849b167200e7fa8cb409f988b60b7f2e94a8712143b77ee7")
+      (ck-large-open "gcm256 open at the limit" r2 67108880 "853fdd335b99cd006a2bc84f9f600ee9"
+        "7ad7a3668509580f8455cf97a09f27df541ebc617c3930edf938aabc5918830c")
+      (ck "gcm128 forged at the limit" "aes128-gcm: authentication failed"
+        (open-err (hpke/hpke-ctx-open r1 "aad" (sub above 0 67108880))))
+      (ck "gcm128 valid above the limit" "aes128-gcm: ciphertext exceeds 64 MiB runtime output cap"
+        (open-err (hpke/hpke-ctx-open r1 "aad" above)))
+      (ck "gcm256 above the limit" "aes256-gcm: ciphertext exceeds 64 MiB runtime output cap"
+        (open-err (hpke/hpke-ctx-open r2 "aad" above)))
+      (ck "gcm128 number 0 is still free after that" "first"
+        (cdr (ok-step "gcm128 first open" (hpke/hpke-ctx-open r1 "aad" (first-ct (hpke/hpke-aead-aes-128-gcm))))))
+      (ck "gcm256 number 0 is still free after that" "first"
+        (cdr (ok-step "gcm256 first open" (hpke/hpke-ctx-open r2 "aad" (first-ct (hpke/hpke-aead-aes-256-gcm))))))
+      (ck "gcm128 seal above the limit" "aes128-gcm: plaintext exceeds 64 MiB runtime output cap"
+        (open-err (large-seal (hpke/hpke-aead-aes-128-gcm) long-pt)))
+      (ck "gcm256 seal above the limit" "aes256-gcm: plaintext exceeds 64 MiB runtime output cap"
+        (open-err (large-seal (hpke/hpke-aead-aes-256-gcm) long-pt))))))
+
+;; Slot contexts have the same limits with every AEAD. sealed is SHA-256 of the longest message that seal makes; tag and
+;; opened belong to the longest one that open takes. A message above a limit does not use up its number.
+(def- ck-slot-limits ((name str) (aead-id i64) (sealed str) (tag str) (opened str) (seal-err str) (ct-err str) (above str) (tl Tally))
+  -> Tally
+  (let* ((tx (large-slot-tx aead-id)) (rx (large-slot-rx aead-id)) (l (cat name " slot "))
+         (s-err (slot-err (hpke/hpke-slot-ctx-seal tx "aad" (sub above 0 67108849))))
+         (o-err (slot-err (hpke/hpke-slot-ctx-open rx "aad" above)))
+         (first (ok-slot-step (cat l "first seal") (hpke/hpke-slot-ctx-seal tx "aad" "first")))
+         (first-pt (ok-slot-step (cat l "first open") (hpke/hpke-slot-ctx-open rx "aad" (cdr first))))
+         (big (he (c/sha256 (cdr (ok-slot-step (cat l "longest seal") (hpke/hpke-slot-ctx-seal tx "aad" (sub above 0 67108848)))))))
+         (big-pt (he (c/sha256 (cdr (ok-slot-step (cat l "longest open")
+                                      (hpke/hpke-slot-ctx-open rx "aad" (large-ct (strbuf-new 67108880) 0 67108864 (hx tag))))))))
+         (forged (slot-err (hpke/hpke-slot-ctx-open rx "aad" (sub above 0 67108880))))
+         (_1 (hpke/hpke-slot-ctx-wipe! tx)) (_2 (hpke/hpke-slot-ctx-wipe! rx)))
+    (->> tl
+      (ck (cat l "seal above the limit") seal-err s-err)
+      (ck (cat l "open above the limit") ct-err o-err)
+      (ck (cat l "seal uses number 0 after that") (he (first-ct aead-id)) (he (cdr first)))
+      (ck (cat l "open uses number 0 after that") "first" (cdr first-pt))
+      (ck (cat l "seal at the limit") sealed big)
+      (ck (cat l "open at the limit") opened big-pt)
+      (ck (cat l "forged at the limit") "hpke: authentication failed" forged))))
+
+;; The limits of slot contexts for all three AEADs; digests and tags are from OpenSSL 3.5.9.
+(def- t-slot-large-messages ((tl Tally)) -> Tally
+  (let ((above (large-ct (strbuf-new 67108881) 0 67108881 "")))
+    (->> tl
+      (ck-slot-limits "gcm128" (hpke/hpke-aead-aes-128-gcm)
+        "715254dafaa5e1d822f3940ef47d872dc6349367f7dd8bb461c8ef4cd7e4719e" "cf26d9a5239662e095a63d1bc9089532"
+        "dc1b0294bded4969849b167200e7fa8cb409f988b60b7f2e94a8712143b77ee7"
+        "aes128-gcm: plaintext exceeds 64 MiB runtime output cap" "aes128-gcm: ciphertext exceeds 64 MiB runtime output cap" above)
+      (ck-slot-limits "gcm256" (hpke/hpke-aead-aes-256-gcm)
+        "b490b351be38003e4793515bca6452f7a09290a92c5241d1407947cbf280eb63" "853fdd335b99cd006a2bc84f9f600ee9"
+        "7ad7a3668509580f8455cf97a09f27df541ebc617c3930edf938aabc5918830c"
+        "aes256-gcm: plaintext exceeds 64 MiB runtime output cap" "aes256-gcm: ciphertext exceeds 64 MiB runtime output cap" above)
+      (ck-slot-limits "chacha" (hpke/hpke-aead-chacha20-poly1305)
+        "355b6fcd50fd5977267b3f928611a1fae5ef1f251b461b834d85c94520088a6e" "eb1c1a56acd96738b592c0a574b7c0c3"
+        "daf17ab8b1f327c96e41fdded6ab25bc54f5daf4b40b4e751cb41d3707160724"
+        "crypto: aead output exceeds string limit" "crypto: aead output exceeds string limit" above))))
+
 ;; Run the full RFC 9180 HPKE + PQC hybrid + FIPS 203/204/205 ACVP test suite, returning ALL_TESTS_PASSED or FAIL.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -498,6 +621,8 @@
               (t-hpke-seq-and-roles)
               (t-hpke-pqc-hybrid)
               (t-aes-gcm-multiword-tag-forgery)
+              (t-gcm-large-messages)
+              (t-slot-large-messages)
               (t-acvp-mlkem768-boundaries)
               (t-acvp-mldsa65-boundaries)
               (t-acvp-slhdsa128s-boundaries))))

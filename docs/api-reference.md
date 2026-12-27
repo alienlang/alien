@@ -1886,12 +1886,12 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-aes128-gcm-seal`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L624):**
   - **Signature:** `(bytes-aes128-gcm-seal key nonce aad pt)`
   - **Cap:** `pure`
-  - **Description:** AES-128-GCM (NIST SP 800-38D, 16-byte key, 12-byte nonce) returning `ciphertext || tag(16)` (bad lengths or `pt > 2^36 - 32` bytes are fatal).
+  - **Description:** AES-128-GCM (NIST SP 800-38D, 16-byte key, 12-byte nonce) returning `ciphertext || tag(16)` (bad lengths are fatal). `pt` over 67,108,848 bytes raises, because the output would exceed the 64 MiB string limit; [`crypto_hpke`](../lib/crypto_hpke.aln) returns an error instead.
   - **Hardware Dispatch:** 8-block VAES+VPCLMULQDQ or 4-block AES-NI+PCLMULQDQ (`ALIEN_NO_HW_AEAD=2`), AArch64 4-block AESE/AESMC+PMULL, or bit-identical portable path (`ALIEN_NO_HW_AEAD=1`).
 - **[`bytes-aes128-gcm-open`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L625):**
   - **Signature:** `(bytes-aes128-gcm-open key nonce aad ct-tag)`
   - **Cap:** `pure`
-  - **Description:** Returns plaintext on success, or `nil` on authentication failure or short input. The x86-64 hardware leaf decrypts and hashes in one pass, compares the full tag in constant time and wipes the output before returning `nil`; the AArch64 and portable paths compare the tag before decrypting.
+  - **Description:** Returns plaintext on success, or `nil` on authentication failure or short input. The x86-64 hardware leaf decrypts and hashes in one pass, compares the full tag in constant time and wipes the output before returning `nil`; the AArch64 and portable paths compare the tag before decrypting. `ct-tag` over 67,108,880 bytes, which includes the tag, raises before the tag is checked. [`crypto_hpke`](../lib/crypto_hpke.aln) returns an error instead, so HPKE refuses such messages also when they are valid and come from other software.
 - **[`bytes-aes256-gcm-seal`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L626):**
   - **Signature:** `(bytes-aes256-gcm-seal key nonce aad pt)`
   - **Cap:** `pure`
@@ -1899,7 +1899,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`bytes-aes256-gcm-open`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L627):**
   - **Signature:** `(bytes-aes256-gcm-open key nonce aad ct-tag)`
   - **Cap:** `pure`
-  - **Description:** AES-256-GCM open with a 32-byte key: returns the plaintext, or `nil` on authentication failure or short input, with the same one-pass hardware path and output wipe as `bytes-aes128-gcm-open`.
+  - **Description:** AES-256-GCM open with a 32-byte key: returns the plaintext, or `nil` on authentication failure or short input, with the same one-pass hardware path, output wipe and size limit as `bytes-aes128-gcm-open`.
 - **[`bytes-aes128-gcm-seal-iv`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L628):**
   - **Signature:** `(bytes-aes128-gcm-seal-iv key iv aad pt)`
   - **Cap:** `pure`
