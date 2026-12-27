@@ -256,7 +256,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - A full receiver's `ipc-recv` returns `ERR_LIMIT` unchanged; a successful receive moves one charge from sender to receiver.
   - After a domain crashes, its remaining charge equals its outgoing queued frames until received or until the receiver crashes.
 - **T36 ([`sdk_incarnation_tombstone_isolation`](../bench/verify/os/KernelInvariants.lean#L5436)):**
-  - [`ipc-handle-check`](../lib/os/ref_ipc.aln#L36) checks ownership before frame state; [`ref-principal-err`](../lib/os/ref.aln#L319) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
+  - [`ipc-handle-check`](../lib/os/ref_ipc.aln#L36) checks ownership before frame state; [`ref-principal-err`](../lib/os/ref_mods/ref.aln#L319) checks unknown name, then stale generation, then non-running state from the caller's own registry entry.
   - Stopped and non-live callers receive identical error text regardless of frame, handle, or parse result.
   - On the foreign branch, a live caller probing a well-formed handle gets the `ERR_PERM` text of an absent frame regardless of state or move count, unless its own tombstone matches its instance and the probed generation is at most the recorded one (`ERR_MOVED`).
   - Frames reclaimed by receiver crash (no tombstone) and respawned successors (different instance generation) are proved directly.
@@ -266,7 +266,7 @@ Four headline theorems formalize the Typed Alien-S Layer-0 leaves in [`tests/ali
   - One sender's reservations leave at least `32 - other` of the 64 channel slots (where `other` is the rest of the channel load, including that sender's queued frames), so a lone sender at 32 leaves 32 free.
   - Any eligible peer below cap can reserve immediately whenever `other` is below the guaranteed headroom (`32` by default).
 - **T38 ([`sdk_audit_fifo_and_wasm_recovery`](../bench/verify/os/KernelInvariants.lean#L6055)):**
-  - [`ref-audit`](../lib/os/ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
+  - [`ref-audit`](../lib/os/ref_mods/ref.aln#L75) appends in FIFO order and drops the oldest entry on overflow, retaining the last `min(n, 64)` of any `n` events.
   - The Wasm reset model follows [`xa-be-wasm-reset-state-body`](../src/be/wasm/xa_be_wasm.aln#L1631): unwinding pops arena/FFI records to the saved mark (mark 0 empties the stack; nonzero keeps records below it).
   - Unwind returns to idle when no host import record is suspended, or restores the innermost record via [`xa-be-wasm-restore-imp-rec`](../src/be/wasm/xa_be_wasm.aln#L1610).
   - The `alien_wasm_reset` export clears all import records so it always reaches idle; the [browser host](../examples/alien_os/web/os_demo.mjs) calls it after a trap while retaining its snapshot, so the next service call runs from the retained root.

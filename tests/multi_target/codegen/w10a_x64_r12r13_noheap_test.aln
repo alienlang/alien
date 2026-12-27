@@ -9,7 +9,7 @@
 ;;;   5) catch-return inside with-arena unwinding through r12/r13 frames;
 ;;;   6) x86-64 (-O1, -O2, GC64K) + alien-ir-verify + AArch64 QEMU parity;
 ;;;   7) a scanner which leaves r12/r13 untouched on some paths returns with both intact (-O1, -O2, -Os, AArch64), and
-;;;      alien-ir-verify accepts it and lib/os/display_commit.aln (every return restores the callee-saved registers).
+;;;      alien-ir-verify accepts it and lib/os/display_mods/display_commit.aln (every return restores the callee-saved registers).
 
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from))
@@ -173,7 +173,7 @@
 
 ;; Run alien-ir-verify on one source file.
 (def- w10a-exit-verify ((src str) (label str)) -> bool (!io !fs-ro !exec)
-  (let* ((iv (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) "")) (ok (= (at iv 0) 0)))
+  (let* ((iv (sh/exec-cmd (list "./build/alien-ir-verify" "--lib-dir" "lib" "--file" src) "")) (ok (= (at iv 0) 0)))
     (print (cat (if ok "[PASS] " "[FAIL] ") "exits restore r12/r13 alien-ir-verify " label
              (if ok "" (cat ": " (at iv 1) (at iv 2)))))
     ok))
@@ -187,7 +187,7 @@
          (ok3 (w10a-exit-lane src out "-Os" nil nil "x86-64 -Os"))
          (ok4 (if (null qemu) (progn (print "[SKIP] exits aarch64-linux -O2 (qemu-aarch64 not found)") t)
                 (w10a-exit-lane src out "-O2" (list "--target" "aarch64-linux") (list qemu) "aarch64-linux -O2")))
-         (ok5 (w10a-exit-verify src "scanner")) (ok6 (w10a-exit-verify "lib/os/display_commit.aln" "display_commit")))
+         (ok5 (w10a-exit-verify src "scanner")) (ok6 (w10a-exit-verify "lib/os/display_mods/display_commit.aln" "display_commit")))
     (and ok1 ok2 ok3 ok4 ok5 ok6)))
 
 ;; Verify xa-jit-sandbox trap inside r12/r13 noheap frame does not truncate host nursery limit r13.

@@ -1,10 +1,11 @@
 #!/usr/bin/env -S ./build/alien-run -O2 --lib-dir lib
 ;;; bench/alien_os/desktop/desktop_bench.aln -- Comprehensive Section 11.1 benchmark suite for the
 ;;; AlienOS Desktop Shell: Native x86-64 (-O2) vs C11 (-O3) AND Wasm32 (-O2) vs V8 JavaScript,
-;;; adverse workloads, 0 B T0/T1/T2 footprint delta, stripped/gzip Wasm sizes, JSON artifact
+;;; adverse workloads, T2 zero-os.ui_* text-symbol check, stripped/gzip Wasm sizes, JSON artifact
 ;;; (bench/alien_os/results/desktop_results.json), and mobile-readable 390px Light/Dark SVGs.
 ;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Section 11.1, 11.3.
 
+(import devtools.os_ref_lookup :as orl)
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -206,6 +207,43 @@
         (if (fx> (len tok) 0) (f64 tok) -1.0))
       -1.0)))
 
+;; Strip an optional single leading `_` from Mach-O symbol names so ELF and Mach-O `nm` output match uniformly.
+(def- strip-leading-us ((sym str)) -> str
+  (if (and (fx> (len sym) 0) (fx= (at sym 0) 95)) (sub sym 1 (len sym)) sym))
+
+;; Count defined text symbols (`T`/`t`/`W`/`w`) matching `os.ref_life/*` and `os.ui_*` in `nm -P --defined-only` output.
+(def- count-nm-text-syms ((lines (list str)) (ref-n i64) (ui-n i64)) -> (vec i64)
+  (if (null lines) (vec ref-n ui-n)
+    (let ((ln (s/trim (car lines))))
+      (if (equal ln "")
+        (count-nm-text-syms (cdr lines) ref-n ui-n)
+        (let ((parts (s/split-ws ln)))
+          (if (and (fx>= (length parts) 2) (member (cadr parts) '("T" "t" "W" "w")))
+            (let* ((sym (strip-leading-us (car parts)))
+                   (rn (if (s/starts-with sym "os.ref_life/") (fx+ ref-n 1) ref-n))
+                   (un (if (s/starts-with sym "os.ui_") (fx+ ui-n 1) ui-n)))
+              (count-nm-text-syms (cdr lines) rn un))
+            (count-nm-text-syms (cdr lines) ref-n ui-n)))))))
+
+;; Compile `t2-src` with `--lib -g -O2` and verify via `nm -P --defined-only` that `os.ref_life/*` text symbols exist and 0 `os.ui_*` text symbols exist.
+(def- check-t2-desktop-syms ((t2-src str) (t2-obj str)) -> i64 (!fs-ro !exec)
+  (let ((nm-bin (sh/which "nm")))
+    (if (null nm-bin) (error "desktop_bench: nm not found"))
+    (let ((t2c (sh/exec-cmd (list "./build/alien" "--lib" "-g" "-O2" "--lib-dir" "lib" "--file" t2-src "--out-obj" t2-obj) "")))
+      (if (not (fx= (at t2c 0) 0))
+        (error (cat "desktop_bench: compiling " t2-src " failed: " (at t2c 1) (at t2c 2))))
+      (let ((nmr (sh/exec-cmd (list (if (stringp nm-bin) nm-bin "nm") "-P" "--defined-only" t2-obj) "")))
+        (if (not (fx= (at nmr 0) 0))
+          (error (cat "desktop_bench: nm failed on " t2-obj ": " (at nmr 1) (at nmr 2))))
+        (let* ((cnts (count-nm-text-syms (s/split-lines (at nmr 1)) 0 0))
+               (ref-n (at cnts 0))
+               (ui-n (at cnts 1)))
+          (if (fx> ui-n 0)
+            (error (cat "desktop_bench: T2 object " t2-obj " contains " (str ui-n) " os.ui_* text symbol(s)")))
+          (if (fx<= ref-n 0)
+            (error (cat "desktop_bench: compiled object " t2-obj " has no os.ref_life/* text symbols")))
+          0)))))
+
 ;; Compile and run the C11 -O3, Wasm32 + V8 JS, T2 zero-desktop-symbol delta, and desktop manifest arms in a temp dir.
 (def- run-external-arms () -> (map str any) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "osh5_bench_"
@@ -222,12 +260,9 @@
                                                  "--file" "bench/alien_os/desktop/desktop_bench_wasm.aln" "--out-obj" wb) "")
                    (vec 1 "" "no node")))
              (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/rivals/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
-             ;; Empirically compile T2 os.ref_life and verify 0 desktop symbols in its linked ELF object!
-             (t2c (sh/exec-cmd (list "./build/alien" "--lib" "-O2" "--lib-dir" "lib" "--file" "lib/os/ref_life.aln" "--out-obj" t2-obj) ""))
-             (t2sym (if (fx= (at t2c 0) 0)
-                      (sh/exec-cmd (list "sh" "-c" (cat "nm '" t2-obj "' 2>/dev/null | grep -c 'os[.]ui_' || true")) "")
-                      (vec 1 "1" "")))
-             (t2-delta (if (and (fx= (at t2c 0) 0) (fx= (int (s/trim (at t2sym 1))) 0)) 0 -1))
+             ;; Empirically compile T2 os.ref_life with -g -O2 and verify real os.ref_life/* text symbols and 0 os.ui_* text symbols via nm.
+             (t2-src (orl/require-os-stem-disk "lib" "ref_life"))
+             (t2-delta (check-t2-desktop-syms t2-src t2-obj))
              (dist-tmp (sh/path-join tdir "dist"))
              (bd (sh/exec-cmd (list "env" (cat "ALIEN_DESKTOP_DIST=" dist-tmp) "./build/alien-run" "--lib-dir" "lib" "examples/alien_os/desktop/build_desktop.aln") ""))
              (man-raw (if (fx= (at bd 0) 0) (read-file (sh/path-join dist-tmp "manifest.json")) "{}")))
@@ -351,6 +386,6 @@
     (print (cat "NATIVE Still PNG: p50=" (fmt2 nat-png-p50) " ms, p99=" (fmt2 nat-png-p99) " ms (target <40/<80 ms)"))
     (print (cat "WASM32 Comp10%:   Alien=" (fmt2 w-c10-p50) " us vs V8 JS=" (fmt2 j-c10-p50) " us (target <6000 us)"))
     (print (cat "WASM32 Comp100%:  Alien=" (fmt2 w-c100-p50) " us vs V8 JS=" (fmt2 j-c100-p50) " us (target <25000 us)"))
-    (print (cat "ADVERSE 56-win:   " (str dt-adv) " us | T0/T1/T2 delta=0 B | kernel=" (str k-gz) " B gzip | load1m=" (fmt2 host-load)))
+    (print (cat "ADVERSE 56-win:   " (str dt-adv) " us | T2 os.ui_* text symbols=" (str t2-delta) " | kernel=" (str k-gz) " B gzip | load1m=" (fmt2 host-load)))
     (print (cat "STRIP FNV-1a:     " (str alien-strip-fnv) " (Alien == C11 == V8 JS == Wasm32)"))
     0))

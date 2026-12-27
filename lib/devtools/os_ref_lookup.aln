@@ -1,0 +1,351 @@
+;;; lib/devtools/os_ref_lookup.aln -- Shared strict lookup for AlienOS os.* and historical os_* modules
+;;;
+;;; Resolves required module stems across disk trees and Git revisions with matching rules
+;;; (subject only to inherent representation limits: Git cannot represent empty directories and
+;;; disk trees do not have gitlink submodules):
+;;; - Supported baseline forms (OS & XR scope ruling): strictly `{lib/os/, opted-in lib/os/*_mods/,
+;;;   lib/exp/, lib/}`, covering 100% of real repository history; arbitrary synthetic `lib/<other>/`
+;;;   directories are explicitly out of scope.
+;;; - Per-stem baseline resolution across `os/<stem>.aln`, opted-in `os/<topic>_mods/<stem>.aln`,
+;;;   historical `os_<stem>.aln`, and historical `exp/os_<stem>.aln`, failing closed on duplicates.
+;;; - Tree-aware Git inspection (`git ls-tree -r -t -z`) matching disk `sys-lstat` checks so
+;;;   symlinks, non-directories (`lib/os`, `lib/exp`, topic folders), and directory-at-file-path
+;;;   entries (`os/ref.aln/file`, `TOPIC-FOLDERS/file`) fail closed on both disk and Git.
+;;; - Unmarked trees (absent `TOPIC-FOLDERS`) follow compiler flat-only lookup without failing on
+;;;   unrelated `*_mods/` folders, reporting missing opt-in only when a required stem lives solely
+;;;   in a topic folder.
+
+(module devtools.os_ref_lookup
+  (import devtools.mod_path :as mp)
+  (import sh :as sh)
+  (import str :as s)
+  (export GitTree lstat-kind probe-regular-file read-regular-file copy-regular-file
+          resolve-os-stem-disk require-os-stem-disk stage-os-stems-disk
+          resolve-base-stem-disk require-base-stem-disk load-base-stem-disk load-base-stem-disk-opt
+          open-git-tree open-git-tree-in resolve-base-stem-git require-base-stem-git
+          load-base-stem-git load-base-stem-git-opt base-module-prefix normalize-base-src)
+
+  ;; Indexed snapshot of `lib/` from a Git revision (`git ls-tree -r -t -z <rev> -- lib`).
+  (struct GitTree (repo str) (rev str) (marked bool) (idx (map str (vec str))) (os-mods (list (vec str))))
+
+  ;; Prefix every git invocation with `env -u ...` so caller repo-redirecting/quarantine GIT_*
+  ;; variables never redirect `-C` repos or block partial-clone fetches (keeping user config intact
+  ;; for safe.directory; use repo-local core.useReplaceRefs=false to disable replace refs).
+  (def- git-cmd ((args (list str))) -> (list str)
+    (append '("env" "-u" "GIT_DIR" "-u" "GIT_WORK_TREE" "-u" "GIT_INDEX_FILE" "-u" "GIT_COMMON_DIR"
+              "-u" "GIT_OBJECT_DIRECTORY" "-u" "GIT_ALTERNATE_OBJECT_DIRECTORIES"
+              "-u" "GIT_QUARANTINE_PATH"
+              "-u" "GIT_PREFIX" "-u" "GIT_NAMESPACE" "-u" "GIT_GRAFT_FILE" "-u" "GIT_SHALLOW_FILE"
+              "-u" "GIT_REPLACE_REF_BASE" "-u" "GIT_NO_REPLACE_OBJECTS"
+              "-u" "GIT_LITERAL_PATHSPECS" "-u" "GIT_GLOB_PATHSPECS"
+              "-u" "GIT_NOGLOB_PATHSPECS" "-u" "GIT_ICASE_PATHSPECS" "git")
+            args))
+
+  ;; Validate `TOPIC-FOLDERS` raw first line (split at LF byte 10, allowing at most one trailing CR) for disk/Git parity.
+  (def- valid-topic-marker-p ((raw str)) -> bool
+    (let* ((nl (bytes-find-byte raw 0 10))
+           (l0 (if (fx< nl 0) raw (sub raw 0 nl))))
+      (or (equal l0 "alien-topic-folders 1") (equal l0 "alien-topic-folders 1\r"))))
+
+  ;; Run a bounded external command and return raw stdout, failing closed on nonzero exit.
+  (def- run-raw ((secs i64) (argv (list str))) -> str (!fs-ro !exec)
+    (let ((res (sh/exec-timeout secs nil argv nil)))
+      (if (fx= (at res 0) 0) (at res 1)
+        (error (cat "command failed (" (str (at res 0)) "): " (str argv) "\n" (at res 1) (at res 2))))))
+
+  ;; File kind bits from sys-lstat without following symlinks, or 0 when absent.
+  (def lstat-kind ((p str)) -> i64 !fs-ro
+    (let ((st (sys-lstat p))) (if (null st) 0 (fxand (nth 2 st) 61440))))
+
+  ;; True when `p` is an existing regular file; nil when absent; fails closed on symlinks or non-regular paths.
+  (def probe-regular-file ((p str)) -> bool !fs-ro
+    (let ((k (lstat-kind p)))
+      (cond ((fx= k 0) nil)
+            ((fx= k 32768) t)
+            ((fx= k 40960) (error (cat "Security error: refusing symlinked module path: " p)))
+            (t (error (cat "Security error: module path is not a regular file: " p))))))
+
+  ;; Read a regular file after lstat verification, failing closed on missing, symlinked, or non-regular paths.
+  (def read-regular-file ((p str)) -> str !fs-ro
+    (if (probe-regular-file p) (read-file p) (error (cat "missing file: " p))))
+
+  ;; Copy one regular file via lstat-checked read and plain write (never symlinks).
+  (def copy-regular-file ((src str) (dst str)) -> nil (!fs-ro !fs)
+    (write-file dst (read-regular-file src))
+    nil)
+
+  ;; True when `e` carries the reserved `_mods` suffix.
+  (def- mods-suffix-p ((e str)) -> bool
+    (and (fx>= (len e) 5) (s/ends-with e "_mods")))
+
+  ;; Validate an optional package directory on disk: t if real dir, nil if absent, error on symlink/non-dir.
+  (def- probe-real-dir ((p str)) -> bool !fs-ro
+    (let ((k (lstat-kind p)))
+      (cond ((fx= k 0) nil)
+            ((fx= k 16384) t)
+            ((fx= k 40960) (error (cat "Security error: refusing symlinked directory: " p)))
+            (t (error (cat "Security error: expected directory: " p))))))
+
+  ;; Append regular `<dir>/<name>.aln` and `<dir>/<name>.als` matches to `acc`, refusing symlinks/non-regular paths.
+  (def- probe-stem-in-dir ((dir str) (name str) (acc (list str))) -> (list str) !fs-ro
+    (let* ((p-aln (cat dir "/" name ".aln"))
+           (p-als (cat dir "/" name ".als"))
+           (a1 (if (probe-regular-file p-aln) (cons p-aln acc) acc)))
+      (if (probe-regular-file p-als) (cons p-als a1) a1)))
+
+  ;; Collect matches for `<stem>.{aln,als}` inside opted-in `<os-dir>/<topic>_mods`, refusing invalid/linked topic dirs.
+  (def- scan-opted-topics-disk ((os-dir str) (es (list str)) (stem str) (acc (list str))) -> (list str) !fs-ro
+    (if (null es) acc
+      (let ((e (car es)))
+        (if (not (mods-suffix-p e))
+          (scan-opted-topics-disk os-dir (cdr es) stem acc)
+          (let ((td (cat os-dir "/" e)))
+            (if (not (mp/topic-p e)) (error (cat "Module error: invalid topic folder name: " td)))
+            (if (not (fx= (lstat-kind td) 16384))
+              (error (cat "Security error: topic folder is not a real directory: " td)))
+            (if (numberp (sys-readdir-result td)) (error (cat "cannot read directory: " td)))
+            (scan-opted-topics-disk os-dir (cdr es) stem (probe-stem-in-dir td stem acc)))))))
+
+  ;; Find the first `<stem>.{aln,als}` inside a valid topic folder of an unmarked tree (only for missing-opt-in diagnostics).
+  (def- find-unmarked-topic-hit-disk ((os-dir str) (es (list str)) (stem str)) -> (? str) !fs-ro
+    (if (null es) nil
+      (let ((e (car es)))
+        (if (and (mp/topic-p e) (fx= (lstat-kind (cat os-dir "/" e)) 16384))
+          (let* ((td (cat os-dir "/" e))
+                 (p-aln (cat td "/" stem ".aln"))
+                 (p-als (cat td "/" stem ".als")))
+            (cond ((fx= (lstat-kind p-aln) 32768) p-aln)
+                  ((fx= (lstat-kind p-als) 32768) p-als)
+                  (t (find-unmarked-topic-hit-disk os-dir (cdr es) stem))))
+          (find-unmarked-topic-hit-disk os-dir (cdr es) stem)))))
+
+  ;; Finalize collected matches for `os.<stem>`: nil if 0, error on >1 or non-`.aln`, else unique path.
+  (def- finalize-matches ((ctx str) (stem str) (all (list str))) -> (? str)
+    (cond ((null all) nil)
+          ((pairp (cdr all))
+           (error (cat "ambiguous module os." stem " under " ctx ": " (string-join all ", "))))
+          ((not (s/ends-with (car all) ".aln"))
+           (error (cat "unexpected module extension for os." stem ": " (car all))))
+          (t (car all))))
+
+  ;; Collect eligible matches for `os.<stem>` inside `<lib-dir>/os` (flat + opted-in topic folders).
+  (def- collect-os-dir-disk ((os-dir str) (marked bool) (stem str) (acc (list str))) -> (list str) !fs-ro
+    (if (not (probe-real-dir os-dir)) acc
+      (let ((a1 (probe-stem-in-dir os-dir stem acc)))
+        (if (not marked) a1
+          (let ((es (sys-readdir-result os-dir)))
+            (if (numberp es) (error (cat "cannot read directory: " os-dir)))
+            (scan-opted-topics-disk os-dir es stem a1))))))
+
+  ;; If unmarked and 0 eligible hits exist, fail closed with an opt-in error whenever the stem lives only in a topic folder.
+  (def- check-unmarked-opt-in-disk ((os-dir str) (marked bool) (stem str)) -> nil !fs-ro
+    (if (or marked (not (fx= (lstat-kind os-dir) 16384))) nil
+      (let ((es (sys-readdir-result os-dir)))
+        (if (numberp es) nil
+          (let ((hit (find-unmarked-topic-hit-disk os-dir es stem)))
+            (if (null hit) nil
+              (error (cat "Module error: module os." stem
+                          " exists only in a topic folder without a TOPIC-FOLDERS marker: " hit))))))))
+
+  ;; Validate disk library root and return whether `TOPIC-FOLDERS` opts in to topic folders.
+  (def- check-disk-root ((lib-dir str)) -> bool !fs-ro
+    (if (not (fx= (lstat-kind lib-dir) 16384))
+      (error (cat "Security error: missing or non-directory library root: " lib-dir)))
+    (let ((marked (mp/marked-p lib-dir)))
+      (if (and marked (not (valid-topic-marker-p (read-regular-file (cat lib-dir "/TOPIC-FOLDERS")))))
+        (error (cat "Module error: unsupported topic folder marker: " lib-dir "/TOPIC-FOLDERS")))
+      marked))
+
+  ;; Strictly resolve `os.<stem>` under `<lib-dir>/os` (modern layout only); nil if absent, error on ambiguity/symlinks.
+  (def resolve-os-stem-disk ((lib-dir str) (stem str)) -> (? str) !fs-ro
+    (let* ((marked (check-disk-root lib-dir))
+           (os-dir (cat lib-dir "/os"))
+           (hits (collect-os-dir-disk os-dir marked stem nil))
+           (res (finalize-matches os-dir stem hits)))
+      (if (null res) (check-unmarked-opt-in-disk os-dir marked stem))
+      res))
+
+  ;; Require `os.<stem>` under `<lib-dir>/os` with strict uniqueness and symlink refusal.
+  (def require-os-stem-disk ((lib-dir str) (stem str)) -> str !fs-ro
+    (let ((p (resolve-os-stem-disk lib-dir stem)))
+      (if (null p) (error (cat "missing module os." stem " under " lib-dir "/os")) p)))
+
+  ;; Stage explicit `os.<stem>` modules from `<src-lib>/os` into `<dst-lib>/os` by stem name.
+  (def stage-os-stems-disk ((src-lib str) (dst-lib str) (stems (list str))) -> nil (!fs-ro !fs)
+    (if (null stems) nil
+      (let* ((stem (car stems)) (p (require-os-stem-disk src-lib stem)))
+        (copy-regular-file p (cat dst-lib "/os/" stem ".aln"))
+        (stage-os-stems-disk src-lib dst-lib (cdr stems)))))
+
+  ;; Resolve baseline stem `<stem>` on disk independently across `os/`, opted-in `os/*_mods/`, `os_<stem>`, and `exp/os_<stem>`.
+  (def resolve-base-stem-disk ((lib-dir str) (stem str)) -> (? str) !fs-ro
+    (let* ((marked (check-disk-root lib-dir))
+           (os-dir (cat lib-dir "/os"))
+           (exp-dir (cat lib-dir "/exp"))
+           (flat-name (cat "os_" stem))
+           (h1 (collect-os-dir-disk os-dir marked stem nil))
+           (h2 (probe-stem-in-dir lib-dir flat-name h1))
+           (h3 (if (probe-real-dir exp-dir) (probe-stem-in-dir exp-dir flat-name h2) h2))
+           (res (finalize-matches lib-dir stem h3)))
+      (if (null res) (check-unmarked-opt-in-disk os-dir marked stem))
+      res))
+
+  ;; Require baseline stem `<stem>` on disk across all eligible locations.
+  (def require-base-stem-disk ((lib-dir str) (stem str)) -> str !fs-ro
+    (let ((p (resolve-base-stem-disk lib-dir stem)))
+      (if (null p) (error (cat "missing baseline module os." stem " under " lib-dir)) p)))
+
+  ;; Load required baseline stem `<stem>` from disk via lstat-checked read.
+  (def load-base-stem-disk ((lib-dir str) (stem str)) -> str !fs-ro
+    (read-regular-file (require-base-stem-disk lib-dir stem)))
+
+  ;; Load optional baseline stem `<stem>` from disk (`nil` if absent, error on ambiguity/symlinks).
+  (def load-base-stem-disk-opt ((lib-dir str) (stem str)) -> (? str) !fs-ro
+    (let ((p (resolve-base-stem-disk lib-dir stem)))
+      (if (null p) nil (read-regular-file p))))
+
+  ;; Split NUL-delimited `git ls-tree -z` output into raw records in O(N).
+  (def- split-nul ((s0 str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len s0)) (reverse acc)
+      (let ((j (bytes-find-byte s0 i 0)))
+        (if (fx< j 0) (reverse (cons (sub s0 i (len s0)) acc))
+          (split-nul s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
+
+  ;; Build O(1) path index and direct `lib/os/*_mods` child list in one O(N) pass over `git ls-tree -r -t -z` records.
+  (def- index-git-recs ((raw (list str)) (idx (map str (vec str))) (mods (list (vec str)))) -> (vec any)
+    (if (null raw) (vec idx (reverse mods))
+      (let* ((rec (car raw)) (tab (s/index-of rec "\t")))
+        (if (fx<= tab 0)
+          (index-git-recs (cdr raw) idx mods)
+          (let ((hdr (s/split-ws (sub rec 0 tab))) (p (sub rec (fx+ tab 1) (len rec))))
+            (if (not (fx= (length hdr) 3))
+              (index-git-recs (cdr raw) idx mods)
+              (let* ((entry (vec (car hdr) (cadr hdr) p))
+                     (idx1 (put idx p entry))
+                     (mods1 (if (and (s/starts-with p "lib/os/")
+                                     (fx< (bytes-find-byte p 7 47) 0)
+                                     (mods-suffix-p (sub p 7 (len p))))
+                              (cons entry mods)
+                              mods)))
+                (index-git-recs (cdr raw) idx1 mods1))))))))
+
+  ;; True when a git record is a regular-file blob (`100644` or `100755`).
+  (def- git-regular-blob-p ((r (vec str))) -> bool
+    (and (member (at r 0) '("100644" "100755")) (equal (at r 1) "blob")))
+
+  ;; Probe exact `path` in git index: t if regular blob, nil if absent, error on symlink/tree/non-regular.
+  (def- git-probe-regular ((idx (map str (vec str))) (path str)) -> bool
+    (if (not (has idx path)) nil
+      (let ((r (get idx path)))
+        (cond ((git-regular-blob-p r) t)
+              ((equal (at r 0) "120000") (error (cat "Security error: refusing symlinked module path: " path)))
+              (t (error (cat "Security error: module path is not a regular file: " path)))))))
+
+  ;; Probe exact directory `path` in git index: t if tree, nil if absent, error on symlink/non-tree.
+  (def- git-probe-dir ((idx (map str (vec str))) (path str)) -> bool
+    (if (not (has idx path)) nil
+      (let ((r (get idx path)))
+        (cond ((and (equal (at r 0) "040000") (equal (at r 1) "tree")) t)
+              ((equal (at r 0) "120000") (error (cat "Security error: refusing symlinked directory: " path)))
+              (t (error (cat "Security error: expected directory: " path)))))))
+
+  ;; Append regular `<dir>/<name>.{aln,als}` git matches to `acc`, refusing symlinks and tree-at-file-path.
+  (def- git-probe-stem-in-dir ((idx (map str (vec str))) (dir str) (name str) (acc (list str))) -> (list str)
+    (let* ((p-aln (cat dir "/" name ".aln"))
+           (p-als (cat dir "/" name ".als"))
+           (a1 (if (git-probe-regular idx p-aln) (cons p-aln acc) acc)))
+      (if (git-probe-regular idx p-als) (cons p-als a1) a1)))
+
+  ;; Inspect `lib/` at Git revision `rev` inside `repo` (including `tree` entries via `-t`) and validate `lib/TOPIC-FOLDERS`.
+  (def open-git-tree-in ((repo str) (rev str)) -> GitTree (!fs-ro !exec)
+    (let* ((root-parsed (index-git-recs (split-nul (run-raw 30 (git-cmd (list "-C" repo "ls-tree" "-z" rev "--" "lib"))) 0 nil) (map) nil))
+           (_chk (if (not (git-probe-dir (at root-parsed 0) "lib"))
+                   (error (cat "missing lib/ directory in git " rev))))
+           (parsed (index-git-recs (split-nul (run-raw 30 (git-cmd (list "-C" repo "ls-tree" "-r" "-t" "-z" rev "--" "lib"))) 0 nil) (map) nil))
+           (idx (at parsed 0))
+           (mods (at parsed 1))
+           (marked (if (not (git-probe-regular idx "lib/TOPIC-FOLDERS")) nil
+                     (let ((raw (run-raw 30 (git-cmd (list "-C" repo "show" (cat rev ":lib/TOPIC-FOLDERS"))))))
+                       (if (valid-topic-marker-p raw) t
+                         (error (cat "Module error: unsupported topic folder marker in git " rev)))))))
+      (make-gittree repo rev marked idx mods)))
+
+  ;; Inspect `lib/` at Git revision `rev` in the current repository.
+  (def open-git-tree ((rev str)) -> GitTree (!fs-ro !exec)
+    (open-git-tree-in "." rev))
+
+  ;; Scan direct `lib/os/*_mods` entries of an opted-in Git tree for `<stem>.{aln,als}`.
+  (def- scan-opted-topics-git ((idx (map str (vec str))) (mods (list (vec str))) (stem str) (acc (list str))) -> (list str)
+    (if (null mods) acc
+      (let* ((r (car mods)) (p (at r 2)) (e (sub p 7 (len p))))
+        (if (not (mp/topic-p e)) (error (cat "Module error: invalid topic folder name: " p)))
+        (if (not (and (equal (at r 0) "040000") (equal (at r 1) "tree")))
+          (error (cat "Security error: topic folder is not a real directory: " p)))
+        (scan-opted-topics-git idx (cdr mods) stem (git-probe-stem-in-dir idx p stem acc)))))
+
+  ;; Find the first `<stem>.{aln,als}` inside a valid topic folder of an unmarked Git tree (for opt-in diagnostics).
+  (def- find-unmarked-topic-hit-git ((idx (map str (vec str))) (mods (list (vec str))) (stem str)) -> (? str)
+    (if (null mods) nil
+      (let* ((r (car mods)) (p (at r 2)) (e (sub p 7 (len p))))
+        (if (and (mp/topic-p e) (equal (at r 0) "040000") (equal (at r 1) "tree"))
+          (let ((p-aln (cat p "/" stem ".aln")) (p-als (cat p "/" stem ".als")))
+            (cond ((and (has idx p-aln) (git-regular-blob-p (get idx p-aln))) p-aln)
+                  ((and (has idx p-als) (git-regular-blob-p (get idx p-als))) p-als)
+                  (t (find-unmarked-topic-hit-git idx (cdr mods) stem))))
+          (find-unmarked-topic-hit-git idx (cdr mods) stem)))))
+
+  ;; Resolve baseline stem `<stem>` in Git independently across `lib/os/`, opted-in `lib/os/*_mods/`, `lib/os_<stem>`, and `lib/exp/os_<stem>`.
+  (def resolve-base-stem-git ((gt GitTree) (stem str)) -> (? str)
+    (let* ((idx (gittree-idx gt))
+           (mods (gittree-os-mods gt))
+           (marked (gittree-marked gt))
+           (flat-name (cat "os_" stem))
+           (has-os (git-probe-dir idx "lib/os"))
+           (h0 (if has-os (git-probe-stem-in-dir idx "lib/os" stem nil) nil))
+           (h1 (if (and has-os marked) (scan-opted-topics-git idx mods stem h0) h0))
+           (h2 (git-probe-stem-in-dir idx "lib" flat-name h1))
+           (h3 (if (git-probe-dir idx "lib/exp") (git-probe-stem-in-dir idx "lib/exp" flat-name h2) h2))
+           (res (finalize-matches (cat "git " (gittree-rev gt)) stem h3)))
+      (if (and (null res) has-os (not marked))
+        (let ((hit (find-unmarked-topic-hit-git idx mods stem)))
+          (if (not (null hit))
+            (error (cat "Module error: module os." stem
+                        " exists only in a topic folder without a TOPIC-FOLDERS marker: " hit)))))
+      res))
+
+  ;; Require baseline stem `<stem>` in Git across all eligible locations.
+  (def require-base-stem-git ((gt GitTree) (stem str)) -> str
+    (let ((p (resolve-base-stem-git gt stem)))
+      (if (null p) (error (cat "missing baseline module os." stem " in git " (gittree-rev gt))) p)))
+
+  ;; Load required baseline stem `<stem>` from Git `gt`.
+  (def load-base-stem-git ((gt GitTree) (stem str)) -> str (!fs-ro !exec)
+    (let ((p (require-base-stem-git gt stem)))
+      (cat (run-raw 30 (git-cmd (list "-C" (gittree-repo gt) "show" (cat (gittree-rev gt) ":" p)))) "\n")))
+
+  ;; Load optional baseline stem `<stem>` from Git `gt` (`nil` if absent, error on ambiguity/symlinks).
+  (def load-base-stem-git-opt ((gt GitTree) (stem str)) -> (? str) (!fs-ro !exec)
+    (let ((p (resolve-base-stem-git gt stem)))
+      (if (null p) nil (cat (run-raw 30 (git-cmd (list "-C" (gittree-repo gt) "show" (cat (gittree-rev gt) ":" p)))) "\n"))))
+
+  ;; Derive any historical qualifier prefix (e.g. `exp.`) from the module declaration for `<stem>`.
+  (def base-module-prefix ((src str) (stem str)) -> str
+    (let* ((decl (car (parse-lisp src)))
+           (name (if (and (pairp decl) (eq (car decl) 'module)) (str (cadr decl)) ""))
+           (flat (cat "os_" stem))
+           (dot (cat "os." stem))
+           (sfx (cat "." flat)))
+      (cond ((or (equal name flat) (equal name dot)) "")
+            ((s/ends-with name sfx) (sub name 0 (fx- (len name) (len flat))))
+            (t (error (cat "baseline module for os." stem " has an unexpected declaration: " name))))))
+
+  ;; Normalize historical module/import prefixes (including `exp.` imports regardless of own declaration) and flat `os_` names to canonical dotted `os.` names.
+  (def normalize-base-src ((raw str) (stem str) (fallback-prefix str)) -> str
+    (let* ((own (base-module-prefix raw stem))
+           (s1 (if (equal own "") raw
+                 (s/replace-all (s/replace-all raw (cat "(module " own) "(module ")
+                                (cat "(import " own) "(import ")))
+           (s2 (if (or (equal fallback-prefix "") (equal fallback-prefix own)) s1
+                 (s/replace-all s1 (cat "(import " fallback-prefix) "(import ")))
+           (s3 (s/replace-all s2 "(import exp." "(import ")))
+      (s/replace-all (s/replace-all s3 "(module os_" "(module os.") "(import os_" "(import os."))))

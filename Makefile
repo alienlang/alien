@@ -4790,7 +4790,8 @@ verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/
 # scalar parity, modularity.
 test-os-whole-access: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/os/run_os_whole_access_test.aln --no-lean $(ALIENFS_MODULARITY_BASE_ARGS)
+	build/alien-run --lib-dir lib tests/os/run_os_whole_access_test.aln --no-lean $(ALIENFS_MODULARITY_BASE_ARGS); \
+	build/alien-run --lib-dir lib tests/os/os_ref_lookup_test.aln
 
 # Verify the AlienOS boot, package and keystore Lean 4 proofs (bench/verify/os/{OsBootAccessExtracted,
 # OsBootAccessSafety,OsBootAccessObligations,AlienOsBootCert}.lean: frozen companion inventory and 0-drift

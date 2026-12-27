@@ -680,7 +680,7 @@
 ;; Test Group 5: os.ui_hw excludes os.keystore_fixture/sim; T2 and T3-Wasm exclude os.ui_hw.
 (def- test-mod-isolation () -> bool (!io !fs-ro)
   (let* ((hw-cl (closure-loop (parse-imports (read-file "lib/os/ui_mods/ui_hw.aln")) (map)))
-         (t2-cl (closure-loop (parse-imports (read-file "lib/os/ref_life.aln")) (map)))
+         (t2-cl (closure-loop (parse-imports (read-file "lib/os/ref_mods/ref_life.aln")) (map)))
          (tw-cl (closure-loop (parse-imports (read-file "examples/alien_os/desktop/desktop_wasm.aln")) (map)))
          (_c1 (chk (not (has hw-cl "os.keystore_fixture")) "os_ui_hw must NEVER import os_keystore_fixture"))
          (_c2 (chk (not (has hw-cl "os.keystore_sim")) "os_ui_hw must NEVER import os_keystore_sim"))

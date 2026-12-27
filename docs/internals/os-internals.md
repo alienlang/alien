@@ -18,7 +18,7 @@ This technical appendix holds the low-level module layout, `os.sys` ABI conventi
 - **[`lib/os/vfs.aln`](../../lib/os/vfs.aln)** *(driver, caps `none`)*:
   - Single-pass strict canonicalizer (`segs-ok-p`), segment-exact scopes, immutable prefixes, order-independent manifest loader (`init-files`), fused 12-guard CAS writes, quotas, and list-only root.
   - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/os_ref/vfs.aln`](../../bench/alien_os/os_ref/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
-- **[`lib/os/ref.aln`](../../lib/os/ref.aln), [`lib/os/ref_index.aln`](../../lib/os/ref_index.aln), [`lib/os/ref_ipc.aln`](../../lib/os/ref_ipc.aln), [`lib/os/ref_life.aln`](../../lib/os/ref_life.aln)** *(driver, caps `none`)*:
+- **[`lib/os/ref_mods/ref.aln`](../../lib/os/ref_mods/ref.aln), [`lib/os/ref_mods/ref_index.aln`](../../lib/os/ref_mods/ref_index.aln), [`lib/os/ref_ipc.aln`](../../lib/os/ref_ipc.aln), [`lib/os/ref_mods/ref_life.aln`](../../lib/os/ref_mods/ref_life.aln)** *(driver, caps `none`)*:
   - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, shifted 64-entry audit ring (`ref-audit` via `vec-tail`/`vec-push`), and first-byte op-family trap dispatch.
   - Affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, frame tombstones, per-domain frame quota, per-sender reservation cap, effect-free recovery hydration, `framed_ro`, effects, and launcher.
   - The 100-cycle crash, reclaim, and rehydration simulator in [`bench/alien_os/results/results.json`](../../bench/alien_os/results/results.json) runs in **0.724 ms** native and **7.416 ms** on Wasm32.
@@ -29,7 +29,7 @@ This technical appendix holds the low-level module layout, `os.sys` ABI conventi
 
 Dependencies (acyclic): `os.sys <- os <- apps`; `os.sys <- os.vfs <- os.ref <- os.ref_ipc <- os.ref_life`; `os.ref* <- os.service`; `os.ref* + os <- os.host`; `os_kernel + os.sys + os <- os_app_driver`.
 
-The reference kernel keeps a private [capability index](../../lib/os/ref_index.aln) on live state:
+The reference kernel keeps a private [capability index](../../lib/os/ref_mods/ref_index.aln) on live state:
 
 - Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table, and `ref-slot-valid-p` delegates directly to `ci/slot-valid-p` so validity scans avoid allocating error strings.
 - Revocation visits the affected slots and their descendants, and changing eviction eligibility can walk the ordered queue (at most 512 slots).
@@ -285,7 +285,7 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 ## 13. File Plan & Verification
 
 - **`lib/os/sys.aln`, `lib/os.aln`, `lib/os/vfs.aln`:** ~250, ~700, ~250
-- **`lib/os/ref.aln`, `os/ref_index.aln`, `os/ref_ipc.aln`, `os/ref_life.aln`:** ~700, ~350, ~500, ~500
+- **`lib/os/ref_mods/ref.aln`, `os/ref_mods/ref_index.aln`, `os/ref_ipc.aln`, `os/ref_mods/ref_life.aln`:** ~700, ~350, ~500, ~500
 - **`lib/os/service.aln`, `lib/os/host.aln`:** ~450, ~250
 - **`examples/alien_os/os_app_driver.aln`, `os_apps.aln`:** ~450, ~200
 - **`tests/os/os_app_api_test.aln`:** ~700
