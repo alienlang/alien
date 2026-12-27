@@ -424,17 +424,20 @@
              (r1 (if (fx= rem 0) (fx- w 1) (fx- rem 1))))
         (block-scan g (f64-vec-set dst i v) (fx+ i step) stop step w r1 v))))
 
-  ;; @opt-hot Forward window minimum over [i, min(n, i + w)) from block prefix/suffix minima, including trailing partial blocks.
-  (def- window-min ((p f64-vec) (s f64-vec) (dst !f64-vec) (i i64) (n i64) (w i64) (last-blk i64)) -> !f64-vec
+  ;; @opt-hot Forward window minimum over [i, min(n, i + w)) from block prefix/suffix minima, including
+  ;; trailing partial blocks, written back over the prefix minima p. Lane i reads p only at i + w - 1 or
+  ;; at n - 1 while i is still short of the last block, so it never reads a lane an earlier step replaced,
+  ;; and the limiter no longer allocates a fourth full-length buffer to hold the answer.
+  (def- window-min ((p !f64-vec) (s &f64-vec) (i i64) (n i64) (w i64) (last-blk i64)) -> !f64-vec
     (if (fx>= i n)
-      dst
+      p
       (let* ((j (fx+ i (fx- w 1)))
              (si (f64-vec-ref s i))
              (v (cond
                   ((fx< j n) (dc/dsp-fmin si (f64-vec-ref p j)))
                   ((fx< i last-blk) (dc/dsp-fmin si (f64-vec-ref p (fx- n 1))))
                   (t si))))
-        (window-min p s (f64-vec-set dst i v) (fx+ i 1) n w last-blk))))
+        (window-min (f64-vec-set p i v) s (fx+ i 1) n w last-blk))))
 
   ;; @opt-hot Applies the look-ahead gain with instant attack and one-pole release (never above the required gain); a product
   ;; that rounds past the ceiling is clamped to it.
@@ -472,7 +475,7 @@
                                (last-blk (fx- nm1 srem)))
                           (window-min (block-scan g (f64-vec-make n 0.0) 0 n 1 w 0 1.0)
                                       (block-scan g (f64-vec-make n 0.0) nm1 -1 -1 w (fx+ srem 1) 2.0)
-                                      (f64-vec-make n 0.0) 0 n w last-blk)))))
+                                      0 n w last-blk)))))
              (res/Ok (limit-apply x gm (f64-vec-make n 0.0) 0 n (tc-coef release-ms fs) 1.0 ceil)))))))
 
   ;; ---------------------------------------------------------------------------

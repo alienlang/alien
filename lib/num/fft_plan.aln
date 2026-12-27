@@ -24,7 +24,7 @@
           fft-choose-par-strips fft-make-strip-ranges fft-merge-row-blocks fft-merge-packed-rows
           fft-merge-packed-cols fft-packed-strips-ok?
           fft-gather-col fft-scatter-col fft-make-idx-vec fft-merge-row-bands fft-stft-window-frame
-          fft-make-cos-window fft-mag-loop)
+          fft-make-cos-window fft-mag-loop fft-cmul-re fft-cmul-im)
 
   (import result :as res)
   (import ml.math_pure :as mp)
@@ -614,4 +614,23 @@
              (val (if (f64= hi 0.0)
                     0.0
                     (let ((q (f64/ lo hi))) (f64* hi (f64sqrt (f64+ 1.0 (f64* q q))))))))
-        (fft-mag-loop re im (f64-vec-set dst i val) (fx+ i 1) n)))))
+        (fft-mag-loop re im (f64-vec-set dst i val) (fx+ i 1) n))))
+
+  ;; Real lanes of (ar + i ai) (br + i bi) into dst[i..n): ar*br - ai*bi with each product rounded on its
+  ;; own, which is what an axpy of two f64-vec-mul results computed, without either temporary or its pass.
+  (def fft-cmul-re ((dst !f64-vec) (ar &f64-vec) (ai &f64-vec) (br &f64-vec) (bi &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (fft-cmul-re (f64-vec-set dst i (f64- (f64* (f64-vec-ref ar i) (f64-vec-ref br i))
+                                            (f64* (f64-vec-ref ai i) (f64-vec-ref bi i))))
+                   ar ai br bi (fx+ i 1) n)))
+
+  ;; Imaginary lanes of the same product into dst[i..n), scaled by sgn (+1.0 plain, -1.0 for the conjugated
+  ;; spectrum an inverse transform wants, which folds a whole f64-vec-scale pass into this store).
+  (def fft-cmul-im ((dst !f64-vec) (ar &f64-vec) (ai &f64-vec) (br &f64-vec) (bi &f64-vec) (sgn f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (fft-cmul-im (f64-vec-set dst i (f64* sgn (f64+ (f64* (f64-vec-ref ar i) (f64-vec-ref bi i))
+                                                      (f64* (f64-vec-ref ai i) (f64-vec-ref br i)))))
+                   ar ai br bi sgn (fx+ i 1) n)))
+)

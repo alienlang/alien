@@ -15,7 +15,7 @@
           dsplimits-max-ratio dsplimits-max-work
           dsp-max-lanes dsp-default-limits dsp-limits-clamp dsp-cap-samples dsp-cap-taps dsp-cap-order
           dsp-cap-ratio dsp-cap-work
-          dsp-pi dsp-two-pi dsp-inf dsp-nan dsp-fabs dsp-fmin dsp-fmax dsp-finite-p dsp-all-finite-p dsp-range-finite-p dsp-max-abs
+          dsp-pi dsp-two-pi dsp-inf dsp-nan dsp-fabs dsp-fmin dsp-fmax dsp-finite-p dsp-all-finite-p dsp-range-finite-p dsp-max-abs dsp-range-max-abs
           dsp-floor dsp-tan dsp-ln dsp-log10 dsp-pow10 dsp-db-to-amp dsp-amp-to-db dsp-sinc dsp-bessel-i0 dsp-bessel-i0e
           dsp-kaiser-beta dsp-kaiser-atten
           dsp-check-signal dsp-check-rate dsp-check-band dsp-check-work dsp-mul-cap
@@ -131,9 +131,34 @@
       (let ((a (dsp-fabs (f64-vec-ref v i))))
         (max-abs-loop v (fx+ i 1) n (if (f64> a m) a m)))))
 
+  ;; Folds |v[o + i]| into the partial maxima p[i] for i in [0, b): an elementwise store loop, so the
+  ;; vectorizer widens it where the serial scalar reduction in max-abs-loop cannot widen at all.
+  (def- max-abs-block ((p !f64-vec) (v &f64-vec) (o i64) (i i64) (b i64)) -> !f64-vec
+    (if (fx>= i b)
+      p
+      (let ((a (dsp-fabs (f64-vec-ref v (fx+ o i)))) (m (f64-vec-ref p i)))
+        (max-abs-block (f64-vec-set p i (if (f64> a m) a m)) v o (fx+ i 1) b))))
+
+  ;; Folds v[o..hi) block by block into the partial maxima p, the last block possibly short.
+  (def- max-abs-blocks ((p !f64-vec) (v &f64-vec) (o i64) (hi i64) (b i64)) -> !f64-vec
+    (if (fx>= o hi)
+      p
+      (max-abs-blocks (max-abs-block p v o 0 (if (fx< (fx- hi o) b) (fx- hi o) b)) v (fx+ o b) hi b)))
+
+  ;; Largest |v[i]| over v[lo..hi) clamped to v (0.0 for an empty range, NaN lanes ignored, -0.0 lanes
+  ;; give 0.0). Long ranges run through 256 partial maxima: a maximum has no rounding and no order, and
+  ;; a NaN loses every comparison it enters, so the blocked fold returns exactly max-abs-loop's value.
+  (def dsp-range-max-abs ((v f64-vec) (lo i64) (hi i64)) -> f64
+    (let* ((n (f64-vec-len v))
+           (a (cond ((fx< lo 0) 0) ((fx> lo n) n) (t lo)))
+           (z (cond ((fx< hi a) a) ((fx> hi n) n) (t hi))))
+      (if (fx<= (fx- z a) 256)
+        (max-abs-loop v a z 0.0)
+        (max-abs-loop (max-abs-blocks (f64-vec-make 256 0.0) v a z 256) 0 256 0.0))))
+
   ;; Largest absolute lane of v (0.0 for an empty vector, NaN lanes ignored).
   (def dsp-max-abs ((v f64-vec)) -> f64
-    (max-abs-loop v 0 (f64-vec-len v) 0.0))
+    (dsp-range-max-abs v 0 (f64-vec-len v)))
 
   ;; floor(x) for |x| < 2^52 (larger or non-finite values are already integral or unchanged).
   (def dsp-floor ((x f64)) -> f64
@@ -151,29 +176,17 @@
     (let* ((s (f64/ (f64- m 1.0) (f64+ m 1.0))) (z (f64* s s)) (p (f64+ 0.3333333333333333 (f64* z (f64+ 0.2 (f64* z (f64+ 0.14285714285714285 (f64* z (f64+ 0.1111111111111111 (f64* z (f64+ 0.09090909090909091 (f64* z (f64+ 0.07692307692307693 (f64* z (f64+ 0.06666666666666667 (f64* z (f64+ 0.058823529411764705 (f64* z (f64+ 0.05263157894736842 (f64* z (f64+ 0.047619047619047616 (f64* z 0.043478260869565216))))))))))))))))))))))
       (f64+ (f64* 2.0 s) (f64* (f64* 2.0 s) (f64* z p)))))
 
-  ;; ln(x 2^e0) for positive finite normal x: exact power-of-two steps bring x into [0.5, 2), then into
-  ;; [sqrt(0.5), sqrt(2)], and ln 2 is split in two parts.
+  ;; ln(x 2^e0) for positive finite normal x: the exponent bits give the same (mantissa, exponent) the
+  ;; exact power-of-two steps reached -- x in [1, 2) times 2^E stays put for E >= 0 and halves for E < 0,
+  ;; because scaling stopped at the first entry into [0.5, 2) -- then m lands in [sqrt(0.5), sqrt(2)] and
+  ;; ln 2 is split in two parts. Every rounding after the reduction is the one the steps produced.
   (def- ln-normal ((x f64) (e0 i64)) -> f64
-    (let* ((bu512 (not (f64< x 1.3407807929942597e+154))) (xu512 (if bu512 (f64* x 7.458340731200207e-155) x)) (eu512 (if bu512 (fx+ e0 512) e0))
-           (bu256 (not (f64< xu512 1.157920892373162e+77))) (xu256 (if bu256 (f64* xu512 8.636168555094445e-78) xu512)) (eu256 (if bu256 (fx+ eu512 256) eu512))
-           (bu128 (not (f64< xu256 3.402823669209385e+38))) (xu128 (if bu128 (f64* xu256 2.938735877055719e-39) xu256)) (eu128 (if bu128 (fx+ eu256 128) eu256))
-           (bu64 (not (f64< xu128 1.8446744073709552e+19))) (xu64 (if bu64 (f64* xu128 5.421010862427522e-20) xu128)) (eu64 (if bu64 (fx+ eu128 64) eu128))
-           (bu32 (not (f64< xu64 4294967296.0))) (xu32 (if bu32 (f64* xu64 2.3283064365386963e-10) xu64)) (eu32 (if bu32 (fx+ eu64 32) eu64))
-           (bu16 (not (f64< xu32 65536.0))) (xu16 (if bu16 (f64* xu32 1.52587890625e-05) xu32)) (eu16 (if bu16 (fx+ eu32 16) eu32))
-           (bu8 (not (f64< xu16 256.0))) (xu8 (if bu8 (f64* xu16 0.00390625) xu16)) (eu8 (if bu8 (fx+ eu16 8) eu16))
-           (bu4 (not (f64< xu8 16.0))) (xu4 (if bu4 (f64* xu8 0.0625) xu8)) (eu4 (if bu4 (fx+ eu8 4) eu8))
-           (bu2 (not (f64< xu4 4.0))) (xu2 (if bu2 (f64* xu4 0.25) xu4)) (eu2 (if bu2 (fx+ eu4 2) eu4))
-           (bu1 (not (f64< xu2 2.0))) (xu1 (if bu1 (f64* xu2 0.5) xu2)) (eu1 (if bu1 (fx+ eu2 1) eu2))
-           (bd512 (f64< xu1 7.458340731200207e-155)) (xd512 (if bd512 (f64* xu1 1.3407807929942597e+154) xu1)) (ed512 (if bd512 (fx- eu1 512) eu1))
-           (bd256 (f64< xd512 8.636168555094445e-78)) (xd256 (if bd256 (f64* xd512 1.157920892373162e+77) xd512)) (ed256 (if bd256 (fx- ed512 256) ed512))
-           (bd128 (f64< xd256 2.938735877055719e-39)) (xd128 (if bd128 (f64* xd256 3.402823669209385e+38) xd256)) (ed128 (if bd128 (fx- ed256 128) ed256))
-           (bd64 (f64< xd128 5.421010862427522e-20)) (xd64 (if bd64 (f64* xd128 1.8446744073709552e+19) xd128)) (ed64 (if bd64 (fx- ed128 64) ed128))
-           (bd32 (f64< xd64 2.3283064365386963e-10)) (xd32 (if bd32 (f64* xd64 4294967296.0) xd64)) (ed32 (if bd32 (fx- ed64 32) ed64))
-           (bd16 (f64< xd32 1.52587890625e-05)) (xd16 (if bd16 (f64* xd32 65536.0) xd32)) (ed16 (if bd16 (fx- ed32 16) ed32))
-           (bd8 (f64< xd16 0.00390625)) (xd8 (if bd8 (f64* xd16 256.0) xd16)) (ed8 (if bd8 (fx- ed16 8) ed16))
-           (bd4 (f64< xd8 0.0625)) (xd4 (if bd4 (f64* xd8 16.0) xd8)) (ed4 (if bd4 (fx- ed8 4) ed8))
-           (bd2 (f64< xd4 0.25)) (xd2 (if bd2 (f64* xd4 4.0) xd4)) (ed2 (if bd2 (fx- ed4 2) ed4))
-           (bd1 (f64< xd2 0.5)) (xd1 (if bd1 (f64* xd2 2.0) xd2)) (ed1 (if bd1 (fx- ed2 1) ed2))
+    (let* ((b (f64->bits x))
+           (eb (u64-and (u64-shr b 52) 2047))
+           (big-e (fx- (if (fixnump eb) eb 0) 1023))
+           (fr (bits->f64 (u64-or (u64-and b 4503599627370495) 4607182418800017408)))
+           (xd1 (if (fx>= big-e 0) fr (f64* fr 0.5)))
+           (ed1 (fx+ e0 (if (fx>= big-e 0) big-e (fx+ big-e 1))))
            (hi (f64> xd1 1.4142135623730951)) (lo (f64< xd1 0.7071067811865476))
            (m (cond (hi (f64* xd1 0.5)) (lo (f64* xd1 2.0)) (t xd1)))
            (e (f64 (cond (hi (fx+ ed1 1)) (lo (fx- ed1 1)) (t ed1)))))
