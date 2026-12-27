@@ -20,6 +20,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - A `u64` shift by a constant past the fixnum range now builds with `-g` on every target. The debug-locals scan
   compared that BigInt immediate with a fixnum operation while it looked for the fixnum tag, so `-O1 -g` and
   `-O2 -g` stopped with `Expected integer` on programs that compiled cleanly without debug info.
+- Native audio certification adds AAudio and CoreAudio host policy boundary cases, a CoreAudio
+  restart regression for an oversized effective slice, and an ELF visibility audit for both host leaves.
+  The AAudio duplex dimension packer rejects negative values at its C ABI.
+
 - The macOS and Android AArch64 smoke harnesses leave the callee-saved sentinels, each kernel call's verdict, the
   hostile FPCR/FPSR words, and all frame-pointer backtrace state to Typed Alien-S
   (`tests/audio_rt/compiler/a64_smoke_s.aln`), and share one register-capture stub whose record layout is pinned to

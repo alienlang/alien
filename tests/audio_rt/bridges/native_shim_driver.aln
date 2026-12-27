@@ -651,7 +651,7 @@
       (b-sleep-ms ms)
       (ca-drain-loop cam fl-p o0 o1 (fx+ i 1) n ms))))
 
-;; Test 5: CoreAudio Manager (format mismatch, paused stale callback during dispose, live producer, H1, M3).
+;; Test 5: CoreAudio Manager (rate and slice mismatch, paused stale callback during dispose, live producer, H1, M3).
 (def- test-5-ca-manager () -> i64 (!io !ffi)
   (let* ((o7 (c-calloc 7 8)) (fl-p (c-calloc 1 4)) (o0 (c-calloc 64 4)) (o1 (c-calloc 64 4))
          (cam (b-cam-new 512 200000000 0))
@@ -659,8 +659,12 @@
            (if (= cam 0)
              (chk (fx= 1 0) "CA manager alloc")
              (let* ((_ (b-cam-set cam 0 1))
-                    (r-mis (b-cam-start cam 48000)) (_ (b-cam-info cam o7)) (_ (b-cam-set cam 0 0))
+                    (r-mis (b-cam-start cam 48000)) (_ (b-cam-info cam o7))
                     (e0 (chk (and (fx= r-mis -8) (= (ffi-read-u64 o7 0) 0)) "CA eff-rate mismatch rejected"))
+                    (_ (b-cam-set cam 0 2))
+                    (r-big (b-cam-start cam 48000)) (_ (b-cam-info cam o7))
+                    (e-big (chk (and (fx= r-big -8) (= (ffi-read-u64 o7 0) 0)) "CA eff-max-slice > h_max rejected"))
+                    (_ (b-cam-set cam 0 0))
                     (r-s1 (b-cam-start cam 48000))
                     (st-ok (b-cam-stale cam))
                     (prod (b-cam-prod cam))
@@ -678,7 +682,7 @@
                     (_ (b-cam-free cam))
                     (e1 (chk (and (fx= r-s1 0) (fx= st-ok 0) (not (= prod 0)) (fx= r-96 0) (= stale-ok 1)
                                   (fx= r-48 0) (> p-mid 0) (> p-end p-mid) (fx= r-sp 0)) "CA restarts + stale + live prod + H1")))
-               (fx+ e0 e1))))
+               (fx+ e0 (fx+ e-big e1)))))
          ;; M3 check: host create_and_start -100 retains retired_ctx & sets failed=1
          (cam2 (b-cam-new 512 50000000 0))
          (e2

@@ -21,7 +21,7 @@
 
 ;; Reject a channel count that cannot fit the packed configuration before querying the kernel.
 (def adsp_s_aa_duplex_dims ((cap i64) (far i64) (spk i64) (send i64)) -> i64
-  (if (> (bit-or (bit-or cap far) (bit-or spk send)) 255) (return -1))
+  (if (u> (bit-or (bit-or cap far) (bit-or spk send)) 255) (return -1))
   (return (bit-or (bit-or cap (shl far 8)) (bit-or (shl spk 16) (shl send 24)))))
 
 ;; Bound an input read by the available space or drain budget and the scratch capacity.
