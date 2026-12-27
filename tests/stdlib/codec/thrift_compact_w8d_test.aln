@@ -269,6 +269,19 @@
          (match tail-2b ((r/Ok v) (equal (c/number-field v 1 5) 64)) (_ nil))
          (r/err-p tail-trunc))))
 
+;; Checks shared framing at the fifth-byte boundary and after truncating an otherwise complete varint.
+(def- framing-boundaries? () -> bool
+  (let ((s (bs (list 0 255 255 255 255 15 0)))
+        (overflow (bs (list 128 128 128 128 16 0)))
+        (overlong (bs (list 128 128 128 128 128 0))))
+    (bind ((p i64) (n i64)) (w/read-u32-var s 1 6)
+      (bind ((trunc i64) (_ i64)) (w/read-u32-var s 1 5)
+        (bind ((ovf i64) (_ i64)) (w/read-u32-var overflow 0 6)
+          (bind ((long i64) (_ i64)) (w/read-u32-var overlong 0 6)
+            (and (fx= p 6) (fx= n 4294967295) (fx= trunc -1) (fx= ovf -1) (fx= long -1)
+                 (equal (w/zz-uvar 18446744073709551617) (bytes-byte 2))
+                 (equal (w/zz-uvar -18446744073709551617) (bytes-byte 1)))))))))
+
 ;; Round-trips every i64 value in xs as a single-field struct (tight tail) and padded struct (wide read).
 (def- check-i64-list ((xs (list int))) -> bool
   (if (null xs) t
@@ -379,6 +392,7 @@
     ((not (swar-bool-pairs? 0)) "FAIL: 8B SWAR bool carry-boundary pairs")
     ((not (swar-varint-lanes? 0)) "FAIL: 8B SWAR varint lane fallback")
     ((not (varint-boundaries?)) "FAIL: wide-read varint and ZigZag boundaries")
+    ((not (framing-boundaries?)) "FAIL: shared u32 extent and exact ZigZag limbs")
     ((not (bounds-and-limits?)) "FAIL: wrap-free prefix bounds, fixed-seq guards, depth/fuel limits")
     ((not (encoder-adversarial-and-stack?)) "FAIL: O(N) tail-poisoned fallback, nested bailout, wide heap-sort")
     (t "ALL_TESTS_PASSED")))

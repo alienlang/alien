@@ -117,15 +117,15 @@
                 (scan-block-loop s (fx+ i 8) hi qb cbq par (if (fx< fe0 0) first-after fe0) fe1 (fx+ le0 cnt) le1)
                 (scan-block-loop s (fx+ i 8) hi qb cbq par fe0 (if (fx< fe1 0) first-after fe1) le0 (fx+ le1 cnt)))))
            (t
-            (let ((b (byte s i)))
-              (cond
-                ((fx= b qb) (scan-block-loop s (fx+ i 1) hi qb cbq (fxxor par 1) fe0 fe1 le0 le1))
-                ((or (fx= b 10) (fx= b 13))
-                 (let ((nx (break-after s i hi b)))
-                   (if (fx= par 0)
-                     (scan-block-loop s nx hi qb cbq par (if (fx< fe0 0) nx fe0) fe1 (fx+ le0 1) le1)
-                     (scan-block-loop s nx hi qb cbq par fe0 (if (fx< fe1 0) nx fe1) le0 (fx+ le1 1)))))
-                (t (scan-block-loop s (fx+ i 1) hi qb cbq par fe0 fe1 le0 le1))))))))
+            (let* ((m (u64-or mq (u64-or mlf mcr)))
+                   (p (fx+ i (fxshr (i64-ctz m) 3)))
+                   (b (byte s p)))
+              (if (fx= b qb)
+                (scan-block-loop s (fx+ p 1) hi qb cbq (fxxor par 1) fe0 fe1 le0 le1)
+                (let ((nx (break-after s p hi b)))
+                  (if (fx= par 0)
+                    (scan-block-loop s nx hi qb cbq par (if (fx< fe0 0) nx fe0) fe1 (fx+ le0 1) le1)
+                    (scan-block-loop s nx hi qb cbq par fe0 (if (fx< fe1 0) nx fe1) le0 (fx+ le1 1))))))))))
       (t
        (let ((b (byte s i)))
          (cond
@@ -160,38 +160,20 @@
            ((and (fx= par 0) (or (fx= b 10) (fx= b 13))) (break-after s i n b))
            (t (find-next-rec-end s (fx+ i 1) n qb cbq par)))))))
 
-  ;; Scan forward from i collecting exact record boundaries every step records, stopping at max-recs breaks.
-  (def- scan-capped-chunks ((s str) (i i64) (n i64) (qb i64) (cbq int) (par i64)
+  ;; Scan complete records and cut every step records, up to max-recs.
+  (def- scan-capped-chunks ((s str) (i i64) (n i64) (qb i64) (cbq int)
                             (max-recs i64) (step i64) (done-recs i64) (next-cut i64)
                             (cur-lo i64) (acc (list (pair i64 i64))) (cnt i64))
       -> (values i64 (list (pair i64 i64)) i64)
-    (cond
-      ((or (fx>= i n) (fx>= done-recs max-recs))
-       (if (fx> i cur-lo)
-         (values i (cons (cons cur-lo i) acc) (fx+ cnt 1))
-         (values i acc cnt)))
-      ((and (fx= par 0) (fx<= (fx+ i 8) n)
-            (let* ((w (bytes-u64-at s i))
-                   (m (u64-or (swar8-eq-cb w cbq) (u64-or (swar8-eq-exact w 10) (swar8-eq-exact w 13)))))
-              (u64= m 0)))
-       (scan-capped-chunks s (fx+ i 8) n qb cbq 0 max-recs step done-recs next-cut cur-lo acc cnt))
-      ((fx= par 1)
-       (let ((j (bytes-find-byte-in s i n qb)))
-         (if (fx< j 0)
-           (values n (cons (cons cur-lo n) acc) (fx+ cnt 1))
-           (scan-capped-chunks s (fx+ j 1) n qb cbq 0 max-recs step done-recs next-cut cur-lo acc cnt))))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((fx= b qb)
-            (scan-capped-chunks s (fx+ i 1) n qb cbq 1 max-recs step done-recs next-cut cur-lo acc cnt))
-           ((or (fx= b 10) (fx= b 13))
-            (let* ((nx (break-after s i n b)) (r1 (fx+ done-recs 1)))
-              (if (and (fx>= r1 next-cut) (fx< r1 max-recs))
-                (scan-capped-chunks s nx n qb cbq 0 max-recs step r1 (fx+ next-cut step) nx
-                  (cons (cons cur-lo nx) acc) (fx+ cnt 1))
-                (scan-capped-chunks s nx n qb cbq 0 max-recs step r1 next-cut cur-lo acc cnt))))
-           (t (scan-capped-chunks s (fx+ i 1) n qb cbq 0 max-recs step done-recs next-cut cur-lo acc cnt)))))))
+    (if (or (fx>= i n) (fx>= done-recs max-recs))
+      (if (fx> i cur-lo)
+        (values i (cons (cons cur-lo i) acc) (fx+ cnt 1))
+        (values i acc cnt))
+      (let ((nx (find-next-rec-end s i n qb cbq 0)) (r1 (fx+ done-recs 1)))
+        (if (and (fx>= r1 next-cut) (fx< r1 max-recs) (fx< nx n))
+          (scan-capped-chunks s nx n qb cbq max-recs step r1 (fx+ next-cut step) nx
+            (cons (cons cur-lo nx) acc) (fx+ cnt 1))
+          (scan-capped-chunks s nx n qb cbq max-recs step r1 next-cut cur-lo acc cnt)))))
 
   ;; Prefix-fold parallel block summaries to sum exact breaks and compute ending quote parity.
   (def- summarize-blocks ((sums (vec i64-vec)) (j i64) (nb i64) (par i64) (tot i64)) -> (values i64 i64)
@@ -241,7 +223,7 @@
             (if (fx> tot-breaks max-wave-rows)
               (let ((step (let ((d (fx/ (fx+ max-wave-rows (fx- t-workers 1)) t-workers))) (if (fx< d 1) 1 d))))
                 (bind ((wend i64) (chs (list (pair i64 i64))) (cnt i64))
-                      (scan-capped-chunks s pos n qb cbq 0 max-wave-rows step 0 step pos nil 0)
+                      (scan-capped-chunks s pos n qb cbq max-wave-rows step 0 step pos nil 0)
                   (values wend cnt (pad-ranges chs cnt))))
               (let* ((at-eol (and (fx= end-par 0) (fx> wstop pos)
                                   (let ((lb (byte s (fx- wstop 1))))

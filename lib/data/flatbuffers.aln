@@ -280,8 +280,7 @@
   (def get-string-capped ((t0 Table) (id i64) (cap i64)) -> (r/Result (? str) str)
     (let ((p (ref-at t0 id)))
       (cond ((fx= p 0) (r/Ok nil)) ((fx< p 0) (r/Err "fb: string reference out of bounds"))
-            (t (let-result ((x (string-at (raw-str t0 1) (raw-i64 t0 2) (raw-i64 t0 3) p (if (fx> cap 67108864) 67108864 cap))))
-                 (r/Ok x))))))
+            (t (string-at (raw-str t0 1) (raw-i64 t0 2) (raw-i64 t0 3) p (if (fx> cap 67108864) 67108864 cap))))))
 
   ;; A string field (at most the 64 MiB string limit), nil when absent.
   (def get-string ((t0 Table) (id i64)) -> (r/Result (? str) str) (get-string-capped t0 id 67108864))
@@ -493,7 +492,7 @@
       (write-ref-words! (cdr ps) (fx- at-pos 4) (fx+ dst 4) (u8-vec-set-u32 buf dst (fx- at-pos (car ps))))))
 
   ;; Places a leaf FbString or FbVec directly into buf; sets ec=99 when x is a container (FbTable/FbRefs).
-  ;; Kept as a single non-inlined shared routine via unreachable tail-guard so -O2 avoids duplicating it across modes.
+  ;; The new size is also the leaf position. Incoming ec is zero; growth zeroes the fresh trailer.
   (def- place-leaf! ((buf !u8-vec) (sz i64) (cap i64) (x Fb)) -> !u8-vec
     (match x
       ((FbString s)
@@ -506,7 +505,7 @@
                       (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                       ((b2 !u8-vec) (u8-vec-set-u32 b1 base slen))
                       ((b3 !u8-vec) (if (fx> slen 0) (u8-vec-copy-str b2 (fx+ base 4) s) b2)))
-                 (set-st! b3 nsz nsz 0)))))))
+                 (u8-vec-set-u32 b3 (fx- (u8-vec-len b3) 12) nsz)))))))
       ((FbVec width align count bytes)
        (if (not (vec-ok? width align count bytes))
          (set-st! buf sz 0 3)
@@ -520,7 +519,7 @@
                     (base (fx- (fx- (u8-vec-len b1) 12) nsz))
                     ((b2 !u8-vec) (u8-vec-set-u32 b1 base count))
                     ((b3 !u8-vec) (if (fx> blen 0) (u8-vec-copy-str b2 (fx+ base 4) bytes) b2)))
-               (set-st! b3 nsz nsz 0))))))
+               (u8-vec-set-u32 b3 (fx- (u8-vec-len b3) 12) nsz))))))
       (_ (if (fx< cap 0) (place-leaf! buf sz 0 x) (set-st! buf sz 0 99)))))
 
   ;; Writes a vector of uoffsets to already placed targets directly in buf.
@@ -670,9 +669,8 @@
          (let ((x (car refs)) (rest (cdr refs)))
            (if (leaf-fb? x)
              (let* (((b1 !u8-vec) (place-leaf! buf sz cap x)) (u (u8-vec-len b1))
-                    (ec (u8-vec-u32-at b1 (fx- u 4))) (nsz (u8-vec-u32-at b1 (fx- u 12)))
-                    (npos (u8-vec-u32-at b1 (fx- u 8))))
-               (if (not (fx= ec 0)) b1 (place-loop b1 nsz cap 1 cur rest (cons npos acc) nil nil nil nil nil 0 stk)))
+                    (ec (u8-vec-u32-at b1 (fx- u 4))) (nsz (u8-vec-u32-at b1 (fx- u 12))))
+               (if (not (fx= ec 0)) b1 (place-loop b1 nsz cap 1 cur rest (cons nsz acc) nil nil nil nil nil 0 stk)))
              (place-loop buf sz cap 0 x nil nil nil nil nil nil nil 0 (cons (KRefs rest acc) stk))))))
       ((fx= mode 2)
        (if (null ss)
@@ -683,10 +681,9 @@
               (let ((ntfl (upd-tfl tfl id nil)))
                 (if (leaf-fb? x)
                   (let* (((b1 !u8-vec) (place-leaf! buf sz cap x)) (u (u8-vec-len b1))
-                         (ec (u8-vec-u32-at b1 (fx- u 4))) (nsz (u8-vec-u32-at b1 (fx- u 12)))
-                         (npos (u8-vec-u32-at b1 (fx- u 8))))
+                         (ec (u8-vec-u32-at b1 (fx- u 4))) (nsz (u8-vec-u32-at b1 (fx- u 12))))
                     (if (not (fx= ec 0)) b1
-                      (place-loop b1 nsz cap 2 cur nil nil rest a8 (cons (make-placedslot id "" npos) a4) a2 a1 ntfl stk)))
+                      (place-loop b1 nsz cap 2 cur nil nil rest a8 (cons (make-placedslot id "" nsz) a4) a2 a1 ntfl stk)))
                   (place-loop buf sz cap 0 x nil nil nil nil nil nil nil 0
                     (cons (KTable id rest a8 a4 a2 a1 ntfl) stk)))))
              ((Inline id al b)

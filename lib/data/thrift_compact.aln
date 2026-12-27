@@ -102,16 +102,35 @@
                        (w/read-u32-var s p end))))))))
           (t (w/read-u32-var s p end))))))
 
-  ;; Reads width-checked signed ZigZag integer (tag 4=i16, 5=i32, 6=i64) via read-u32-fast + u64 fallback.
+  ;; Slow-path 64-bit unsigned varint + ZigZag decoder shared by both fallback exits of read-signed-fast.
+  (def- read-signed-uvar ((s str) (p i64) (end i64)) -> (values i64 int)
+    (bind ((q i64) (lo i64) (hi i64)) (w/read-uvar s p end)
+      (cond ((fx< q 0) (values -1 0))
+            ((fx= hi 0) (values q (zz-fx lo)))
+            (t (values q (w/zigzag lo hi))))))
+
+  ;; Reads width-checked signed ZigZag integers. Tag 6 (i64) uses the 1-byte/4-byte wide-load
+  ;; fast path when the varint terminates within 4 bytes and falls through to read-signed-uvar otherwise.
   (def- read-signed-fast ((s str) (p i64) (end i64) (tag i64)) -> (values i64 int)
-    (bind ((q i64) (u i64)) (read-u32-fast s p end)
-      (cond
-        ((fx>= q 0)
-         (if (and (fx= tag 4) (or (fx> u 65535) (fx> (fx- q p) 3))) (values -1 0) (values q (zz-fx u))))
-        ((fx= tag 6)
-         (bind ((q2 i64) (lo i64) (hi i64)) (w/read-uvar s p end)
-           (if (fx< q2 0) (values -1 0) (values q2 (w/zigzag lo hi)))))
-        (t (values -1 0)))))
+    (if (fx= tag 6)
+      (if (fx>= p end) (values -1 0)
+        (let ((b0 (byte s p)))
+          (cond
+            ((fx< b0 128) (values (fx+ p 1) (zz-fx b0)))
+            ((fx<= 4 (fx- end p))
+             (let* ((w (bytes-u32-at s p)) (u0 (fxand b0 127)) (b1 (fxand (fxshr w 8) 255)))
+               (if (fx< b1 128) (values (fx+ p 2) (zz-fx (fxor u0 (fxshl b1 7))))
+                 (let ((u1 (fxor u0 (fxshl (fxand b1 127) 7))) (b2 (fxand (fxshr w 16) 255)))
+                   (if (fx< b2 128) (values (fx+ p 3) (zz-fx (fxor u1 (fxshl b2 14))))
+                     (let ((b3 (fxshr w 24)))
+                       (if (fx< b3 128)
+                         (values (fx+ p 4) (zz-fx (fxor u1 (fxor (fxshl (fxand b2 127) 14) (fxshl b3 21)))))
+                         (read-signed-uvar s p end))))))))
+            (t (read-signed-uvar s p end)))))
+      (bind ((q i64) (u i64)) (read-u32-fast s p end)
+        (if (or (fx< q 0) (and (fx= tag 4) (or (fx> u 65535) (fx> (fx- q p) 3))))
+          (values -1 0)
+          (values q (zz-fx u))))))
 
   ;; Decodes checked binary/fixed-width fields; position -2 propagates the standard string cap error.
   (def- raw ((s str) (p i64) (end i64) (n i64) (tag i64)) -> (values i64 Compact)
