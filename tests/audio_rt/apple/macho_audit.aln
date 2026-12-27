@@ -1,0 +1,96 @@
+;;; tests/audio_rt/apple/macho_audit.aln -- Pure Alien arm64 Mach-O object reader for symbol and
+;;; relocation audits on hosts without Apple tools (not a suite itself).
+
+(module apple.macho_audit
+  (export macho-undefined macho-exports macho-leaf-audit)
+
+  (import str :as s)
+
+  ;; Load command, symbol table, and relocation constants from <mach-o/loader.h>, <nlist.h>, and <reloc.h>.
+  (def- LC-SYMTAB () -> i64 2)
+  (def- LC-SEGMENT-64 () -> i64 25)
+
+  ;; Little-endian u32 at `o`; an out-of-range read is an error, so a truncated object fails closed.
+  (def- u32-at ((b str) (o i64)) -> i64
+    (if (or (< o 0) (> (+ o 4) (len b))) (error "truncated Mach-O object")
+      (+ (byte b o) (* 256 (+ (byte b (+ o 1)) (* 256 (+ (byte b (+ o 2)) (* 256 (byte b (+ o 3))))))))))
+
+  ;; NUL-terminated string starting at `start`.
+  (def- cstr ((b str) (start i64) (i i64)) -> str
+    (if (= (byte b i) 0) (sub b start i) (cstr b start (+ i 1))))
+
+  ;; Size of the load command at `off`; anything below its 8-byte header would never advance.
+  (def- command-size ((b str) (off i64)) -> i64
+    (let ((n (u32-at b (+ off 4))))
+      (if (< n 8) (error "bad Mach-O load command size") n)))
+
+  ;; File offset of the first load command of kind `want`, or an error when there is none.
+  (def- find-cmd ((b str) (want i64) (off i64) (left i64)) -> i64
+    (cond ((<= left 0) (error "missing Mach-O load command"))
+          ((= (u32-at b off) want) off)
+          (t (find-cmd b want (+ off (command-size b off)) (- left 1)))))
+
+  ;; Read an arm64 MH_OBJECT file, or raise an error for any other file.
+  (def- read-object ((path str)) -> str !fs-ro
+    (let ((b (read-file path)))
+      (if (and (= (u32-at b 0) 4277009103) (= (u32-at b 4) 16777228) (= (u32-at b 12) 1)) b
+        (error (cat "not an arm64 Mach-O object: " path)))))
+
+  ;; Symbol rows `(name n_type)` in table order.
+  (def- symbols ((b str)) -> (list (vec any))
+    (let* ((c (find-cmd b (LC-SYMTAB) 32 (u32-at b 16)))
+           (symoff (u32-at b (+ c 8)))
+           (stroff (u32-at b (+ c 16))))
+      (symbol-rows b symoff stroff (- (u32-at b (+ c 12)) 1) nil)))
+
+  ;; Collect nlist_64 rows from index `i` down to 0.
+  (def- symbol-rows ((b str) (symoff i64) (stroff i64) (i i64) (acc (list (vec any)))) -> (list (vec any))
+    (if (< i 0) acc
+      (let* ((o (+ symoff (* i 16))) (s (+ stroff (u32-at b o))))
+        (symbol-rows b symoff stroff (- i 1) (cons (vec (cstr b s s) (byte b (+ o 4))) acc)))))
+
+  ;; Names of the rows whose masked type equals `want`.
+  (def- names-with ((rows (list (vec any))) (mask i64) (want i64) (acc (list str))) -> (list str)
+    (cond ((null rows) (reverse acc))
+          ((= (fxand (at (car rows) 1) mask) want)
+           (names-with (cdr rows) mask want (cons (at (car rows) 0) acc)))
+          (t (names-with (cdr rows) mask want acc))))
+
+  ;; Undefined external names (N_UNDF with N_EXT) of the object at `path`.
+  (def macho-undefined ((path str)) -> (list str) !fs-ro
+    (names-with (symbols (read-object path)) 15 1 nil))
+
+  ;; External names the object at `path` defines (N_SECT with N_EXT).
+  (def macho-exports ((path str)) -> (list str) !fs-ro
+    (names-with (symbols (read-object path)) 15 15 nil))
+
+  ;; First problem in one section's relocations, or "". A leaf may only branch (BRANCH26) or address
+  ;; a constant (PAGE21, PAGEOFF12), always through a symbol the same object defines.
+  (def- reloc-fault ((b str) (off i64) (left i64) (rows (list (vec any)))) -> str
+    (if (<= left 0) ""
+      (let* ((w (u32-at b (+ off 4))) (idx (fxand w 16777215)) (kind (fxshr w 28)))
+        (cond ((not (and (>= kind 2) (<= kind 4))) (cat "relocation type " (str kind)))
+              ((= (fxand w 134217728) 0) "section-relative relocation")
+              ((>= idx (len rows)) "relocation symbol out of range")
+              ((not (= (fxand (at (nth idx rows) 1) 14) 14)) (cat "relocation to undefined " (at (nth idx rows) 0)))
+              (t (reloc-fault b (+ off 8) (- left 1) rows))))))
+
+  ;; First problem in the relocations of `left` sections whose headers start at `off`, or "".
+  (def- section-faults ((b str) (off i64) (left i64) (rows (list (vec any))) (seen i64)) -> str
+    (if (<= left 0) (if (> seen 0) "" "no relocations found")
+      (let* ((n (u32-at b (+ off 60))) (fault (reloc-fault b (u32-at b (+ off 56)) n rows)))
+        (if (equal fault "") (section-faults b (+ off 80) (- left 1) rows (+ seen n)) fault))))
+
+  ;; Audit a linked-in leaf object: no undefined symbols, exactly the private-external names `want` in
+  ;; any order, and only local-symbol relocations. Returns "" or the first problem.
+  (def macho-leaf-audit ((path str) (want (list str))) -> str !fs-ro
+    (let* ((b (read-object path))
+           (rows (symbols b))
+           (und (names-with rows 14 0 nil))
+           (ext (names-with rows 15 15 nil))
+           (hidden (names-with rows 31 31 nil))
+           (seg (find-cmd b (LC-SEGMENT-64) 32 (u32-at b 16))))
+      (cond ((not (null und)) (cat "undefined symbol " (car und)))
+            ((not (equal (s/sort-strings ext) (s/sort-strings want))) (cat "exports are " (str (s/sort-strings ext))))
+            ((not (= (len hidden) (len ext))) "export without private-external visibility")
+            (t (section-faults b (+ seg 72) (u32-at b (+ seg 64)) rows 0))))))

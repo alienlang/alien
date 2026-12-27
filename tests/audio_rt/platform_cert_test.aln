@@ -8,6 +8,10 @@
 ;;; `a64_mac_smoke.c` (macOS run + FP backtrace, iOS link, iOS Simulator link) and `a64_android_smoke.c`
 ;;; (`-Wl,-z,max-page-size=16384`, 0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD). Every run's dumped
 ;;; `TAG_k` block lines are compared 0-ULP in Pure Alien against the `audio_rt.sched` golden refs.
+;;; Without Xcode, `a64_mac_smoke.c` is still compiled to Mach-O with its undefined symbols resolved, and it
+;;; runs on qemu-aarch64 against a stand-in SDK (tests/audio_rt/apple/apple_sdk_stub.aln) with planted ABI,
+;;; FPCR/FPSR, and backtrace faults. The stand-in SDK has its own temporary directory, so an export never
+;;; contains it. tests/audio_rt/apple/a64_smoke_leaf_s_test.aln covers the smoke leaves.
 ;;; Missing optional SDKs report explicit `[SKIP]` lines; prints `0` on pass.
 ;;; Optional CLI mode (when invoked directly via `alien-run` or `ALIEN_ADSP_CERT_BUNDLE=<dir>`):
 ;;; exports the audited objects, C11 fallbacks, headers, golden 512-frame `audio_rt.sched` refs, and
@@ -15,6 +19,9 @@
 ;;; (verify with `./a64_mac_smoke --w3-size N > out.txt && grep '^W' out.txt | diff - refs_fused.txt`).
 
 (import result :as res)
+(import apple.apple_sdk_stub :only (write-apple-stub))
+(import apple.macho_audit :as ma)
+(import audio_rt_host_helpers :only (find-qemu find-tool repo-root))
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.ir :as ir)
@@ -26,18 +33,6 @@
 (import audio_rt.obj_elf :as oe)
 (import audio_rt.obj_macho :as om)
 (import audio_rt.emit_a64 :as ea)
-
-;; Resolve repository root.
-(def- repo-root () -> str (!fs-ro !exec)
-  (let ((e (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null e)) (not (equal e ""))) e (or (sh/cwd) "."))))
-
-;; Probe `name` via `which`.
-(def- find-tool ((name str)) -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "which" name) "")))
-    (if (fx= (at r 0) 0)
-      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
-      nil)))
 
 ;; Format unsigned 32-bit int as 8-char lowercase hex.
 (def- hex32 ((u i64)) -> str
@@ -175,7 +170,9 @@
          (duplex (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex_leaf_s.aln"))
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                                               (append (if (or (equal src s2) (equal src s4) (equal src host)) (cons "--allow-fp-simd" extra) extra)
+                                               (append (cond ((equal src s4) (append (list "--allow-fp-simd" "--emit-struct-defs") extra))
+                                                             ((or (equal src s2) (equal src host)) (cons "--allow-fp-simd" extra))
+                                                             (t extra))
                                                        (list "--file" src "--out-obj" out
                                                              "--emit-header"
                                                              (sh/path-join dir (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "")))
@@ -261,10 +258,11 @@
   (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok" "adsp_s_aa_host_buffer_request"
         "adsp_s_aa_host_buffer_set_ok" "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
 
-;; Expected 9 hidden Typed Alien-S leaves in `tests/audio_rt/compiler/a64_smoke_s.aln`.
+;; Expected 14 hidden Typed Alien-S leaves in `tests/audio_rt/compiler/a64_smoke_s.aln`.
 (def- smoke-leaf-expected-syms () -> (list str)
-  (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_dump" "adsp_s_smoke_energy1" "adsp_s_smoke_energy2"
-        "adsp_s_smoke_w3_flag" "adsp_s_smoke_parse_u32" "adsp_s_smoke_bt_classify" "adsp_s_smoke_bt_verdict"))
+  (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_hostile_fpcr" "adsp_s_smoke_hostile_fpsr"
+        "adsp_s_smoke_regs_arm" "adsp_s_smoke_verdict" "adsp_s_smoke_dump" "adsp_s_smoke_energy1" "adsp_s_smoke_energy2"
+        "adsp_s_smoke_w3_arg" "adsp_s_smoke_bt_arm" "adsp_s_smoke_bt_sample" "adsp_s_smoke_bt_more" "adsp_s_smoke_bt_ok"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
@@ -307,12 +305,14 @@
                         "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
 
-;; True when AArch64 disassembly `txt` references forbidden platform registers x18/w18/x28/w28 (ignoring #0x18/#0x28).
+;; True when AArch64 disassembly `txt` names general register number `n` as xN or wN (ignoring #0xN).
+(def- has-a64-reg ((txt str) (n str)) -> bool
+  (or (s/contains txt (cat "\tx" n)) (s/contains txt (cat " x" n)) (s/contains txt (cat ",x" n)) (s/contains txt (cat "[x" n))
+      (s/contains txt (cat "\tw" n)) (s/contains txt (cat " w" n)) (s/contains txt (cat ",w" n))))
+
+;; True when AArch64 disassembly `txt` references forbidden platform registers x18/w18/x28/w28.
 (def- has-a64-bad-reg ((txt str)) -> bool
-  (or (s/contains txt "\tx18") (s/contains txt " x18") (s/contains txt ",x18") (s/contains txt "[x18")
-      (s/contains txt "\tw18") (s/contains txt " w18") (s/contains txt ",w18")
-      (s/contains txt "\tx28") (s/contains txt " x28") (s/contains txt ",x28") (s/contains txt "[x28")
-      (s/contains txt "\tw28") (s/contains txt " w28") (s/contains txt ",w28")))
+  (or (has-a64-reg txt "18") (has-a64-reg txt "28")))
 
 ;; Audit an AArch64 ELF64 Typed Alien-S leaf object: 0 UND, exact GLOBAL HIDDEN symbols, fail-closed A64 objdump 0 x18/x28.
 (def- audit-a64-leaf-elf ((re (? str)) (path str) (want (list str))) -> i64 (!io !exec)
@@ -421,191 +421,13 @@
 ;; with `--emit-header` next to the object; returns the exit code.
 (def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
   (at (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
-                           (append (if (or (s/ends-with src "adsp_shim_leaf_s.aln") (s/ends-with src "a64_smoke_s.aln")) (list "--allow-fp-simd") nil)
+                           (append (cond ((s/ends-with src "a64_smoke_s.aln") (list "--allow-fp-simd" "--emit-struct-defs"))
+                                         ((or (s/ends-with src "adsp_shim_leaf_s.aln") (s/ends-with src "adsp_coreaudio_host_leaf_s.aln"))
+                                          (list "--allow-fp-simd"))
+                                         (t nil))
                                    (list "--file" (sh/path-join root src) "--out-obj" out
                                          "--emit-header"
                                          (sh/path-join (sh/dirname out) (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "") 0))
-
-;; Differential reference for `a64_smoke_s.aln`, kept as the original C formulas.
-;; Covers the signal, the full plan, random and edge dump blocks, energy sums over random
-;; finite, subnormal, infinite, and NaN frames, --w3-size parsing against strtoul, and
-;; backtrace classification over random address words. The harness prints its case count.
-(def- smoke-leaf-harness-c () -> str
-  (cat
-    "#include <math.h>\n"
-    "#include <stdint.h>\n"
-    "#include <stdio.h>\n"
-    "#include <stdlib.h>\n"
-    "#include <string.h>\n"
-    "#include \"a64_smoke_s.h\"\n"
-    "static int fails = 0;\n"
-    "static long cases = 0;\n"
-    "#define CHK(c) do { cases++; if (!(c)) { fprintf(stderr, \"FAIL %d\\n\", __LINE__); fails++; } } while (0)\n"
-    "static uint64_t rng = 0x9e3779b97f4a7c15ull;\n"
-    "static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)(rng >> 32); }\n"
-    "static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
-    "/* Exact bits, except NaN payloads: they follow the add operand each compiler picks, and the\n"
-    " * harnesses only observe an ordered comparison and %.4f, which treat every NaN the same. */\n"
-    "static int same_f32(float x, float y) { return fbits(x) == fbits(y) || (isnan(x) && isnan(y)); }\n"
-    "static void put32(uint8_t *p, uint32_t u) { memcpy(p, &u, 4); }\n"
-    "static int64_t ref_parse(const char *arg) {\n"
-    "  char *end = NULL;\n"
-    "  unsigned long v = strtoul(arg, &end, 10);\n"
-    "  if (end && end != arg && *end == '\\0' && arg[0] >= '0' && arg[0] <= '9' && v <= 0xFFFFFFFFul) return (int64_t)(uint32_t)v;\n"
-    "  return -1;\n"
-    "}\n"
-    "int main(void) {\n"
-    "  static uint8_t ins[1024];\n"
-    "  CHK(adsp_s_smoke_fill(ins, 1023) == -1);\n"
-    "  CHK(adsp_s_smoke_fill(ins, sizeof ins) == 0);\n"
-    "  for (uint32_t i = 0; i < 128u; i++) {\n"
-    "    float a = (float)(((double)((i * 5u + 1u) % 16u) - 7.5) * 0.1);\n"
-    "    float b = (float)(((double)((i * 7u + 3u) % 16u) - 7.5) * 0.1);\n"
-    "    uint32_t x, y; memcpy(&x, ins + i * 4u, 4); memcpy(&y, ins + 512 + i * 4u, 4);\n"
-    "    CHK(x == fbits(a)); CHK(y == fbits(b));\n"
-    "  }\n"
-    "  static int64_t plan[21][8], want[21][8];\n"
-    "  const int nin[4] = {2, 1, 0, 2}, ntag[4] = {2, 1, 2, 2};\n"
-    "  int e = 0, nd = 0;\n"
-    "  for (int ki = 0; ki < 4; ki++) {\n"
-    "    want[e][0] = 0; want[e][1] = ki; want[e][2] = 48000; want[e][3] = 0; want[e][4] = 0; want[e][5] = -1; want[e][6] = -1; e++;\n"
-    "    if (ki == 0) { want[e][0] = 3; want[e][1] = 0; want[e][2] = 999; want[e][3] = -2; want[e][4] = 1; want[e][5] = -1; want[e][6] = -1; e++; }\n"
-    "    for (int t = 0; t < 4; t++) {\n"
-    "      want[e][0] = nin[ki] ? 1 : 2; want[e][1] = ki; want[e][2] = 128; want[e][3] = 0; want[e][4] = 2;\n"
-    "      want[e][5] = nd; want[e][6] = ntag[ki] == 2 ? nd + 1 : -1; nd += ntag[ki]; e++;\n"
-    "    }\n"
-    "  }\n"
-    "  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan - 1) == -1);\n"
-    "  CHK(adsp_s_smoke_plan((uint8_t *)plan, sizeof plan) == 21 && e == 21 && nd == 28);\n"
-    "  CHK(memcmp(plan, want, sizeof plan) == 0);\n"
-    "  static uint8_t dumps[28 * 512];\n"
-    "  for (int i = 0; i < 28 * 128; i++) put32(dumps + i * 4, rnd());\n"
-    "  const uint32_t edges[] = {0, 0x80000000u, 0xffffffffu, 0x7fc00000u, 0x7f800000u, 1, 0x007fffffu, 0xdeadbeefu};\n"
-    "  for (size_t i = 0; i < sizeof edges / 4; i++) { put32(dumps + i * 4, edges[i]); put32(dumps + 27 * 512 + 480 + i * 4, edges[i]); }\n"
-    "  const char *tags[28];\n"
-    "  const char *base[7] = {\"W1_L\", \"W1_R\", \"W2_O\", \"W3_L\", \"W3_R\", \"W6_L\", \"W6_R\"};\n"
-    "  int ti = 0;\n"
-    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[0]; tags[ti++] = base[1]; }\n"
-    "  for (int t = 0; t < 4; t++) tags[ti++] = base[2];\n"
-    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[3]; tags[ti++] = base[4]; }\n"
-    "  for (int t = 0; t < 4; t++) { tags[ti++] = base[5]; tags[ti++] = base[6]; }\n"
-    "  for (int idx = 0; idx < 28; idx++) {\n"
-    "    char got[1160], ref[1160];\n"
-    "    int k = idx < 8 ? idx / 2 : idx < 12 ? idx - 8 : idx < 20 ? (idx - 12) / 2 : (idx - 20) / 2;\n"
-    "    int pos = snprintf(ref, sizeof ref, \"%s_%d\", tags[idx], k);\n"
-    "    for (int i = 0; i < 128; i++) { uint32_t u; memcpy(&u, dumps + idx * 512 + i * 4, 4); pos += snprintf(ref + pos, sizeof ref - (size_t)pos, \" %08x\", u); }\n"
-    "    ref[pos++] = '\\n';\n"
-    "    int64_t ln = adsp_s_smoke_dump(dumps, sizeof dumps, idx, (uint8_t *)got, sizeof got);\n"
-    "    CHK(ln == pos && memcmp(got, ref, (size_t)pos) == 0);\n"
-    "  }\n"
-    "  char line[1160];\n"
-    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, -1, (uint8_t *)line, sizeof line) == -1);\n"
-    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 28, (uint8_t *)line, sizeof line) == -1);\n"
-    "  CHK(adsp_s_smoke_dump(dumps, sizeof dumps, 0, (uint8_t *)line, 1158) == -1);\n"
-    "  CHK(adsp_s_smoke_dump(dumps, 14335, 0, (uint8_t *)line, sizeof line) == -1);\n"
-    "  CHK(adsp_s_smoke_dump(dumps, -1, 0, (uint8_t *)line, sizeof line) == -1);\n"
-    "  static uint8_t a[1024], b[1024];\n"
-    "  for (int trial = 0; trial < 400; trial++) {\n"
-    "    int n = (int)(rnd() % 257u);\n"
-    "    for (int i = 0; i < 256; i++) {\n"
-    "      uint32_t x = rnd(), y = rnd();\n"
-    "      if (trial % 3 == 0) { x = (x & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); y = (y & 0x807fffffu) | ((uint32_t)(100 + rnd() % 60u) << 23); }\n"
-    "      if (trial % 37 == 0 && i == 3) x = 0x7fc00000u;\n"
-    "      if (trial % 41 == 0 && i == 5) y = 0x7f800000u;\n"
-    "      if (trial % 43 == 0 && i < 8) { x = i; y = 0x80000000u + (uint32_t)i; }\n"
-    "      put32(a + i * 4, x); put32(b + i * 4, y);\n"
-    "    }\n"
-    "    float e1 = 0.0f, e2 = 0.0f;\n"
-    "    for (int i = 0; i < n; i++) { float x, y; memcpy(&x, a + i * 4, 4); memcpy(&y, b + i * 4, 4); e1 += fabsf(x); e2 += fabsf(x) + fabsf(y); }\n"
-    "    CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, n), e1));\n"
-    "    CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, n), e2));\n"
-    "  }\n"
-    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, -1), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, 257), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x4000000000000000ll), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy1(a, sizeof a, (int64_t)0x2000000000000000ll), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy1(a, -4, 0), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, -1), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, 257), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x4000000000000000ll), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy2(a, sizeof a, b, sizeof b, (int64_t)0x2000000000000000ll), 0.0f));\n"
-    "  CHK(same_f32(adsp_s_smoke_energy2(a, -4, b, sizeof b, 0), 0.0f));\n"
-    "  const char *strs[] = {\"\", \"0\", \"00\", \"1\", \"48000\", \"4294967295\", \"4294967296\", \"99999999999999999999999\",\n"
-    "    \" 1\", \"1 \", \"+1\", \"-1\", \"1x\", \"x1\", \"0x10\", \"010\", \"18446744073709551615\", \"18446744073709551616\", \"--w3-size\", \":\", \"9:\", \"4294967295x\", \"0004294967295\", \"0004294967296\"};\n"
-    "  for (size_t i = 0; i < sizeof strs / sizeof *strs; i++)\n"
-    "    CHK(adsp_s_smoke_parse_u32((const uint8_t *)strs[i], (int64_t)strlen(strs[i])) == ref_parse(strs[i]));\n"
-    "  const char alpha[] = \"0123456789x+- \\t\";\n"
-    "  for (int trial = 0; trial < 3000; trial++) {\n"
-    "    char s[24]; int n = (int)(rnd() % 20u);\n"
-    "    for (int i = 0; i < n; i++) s[i] = alpha[rnd() % (sizeof alpha - 1)];\n"
-    "    s[n] = '\\0';\n"
-    "    CHK(adsp_s_smoke_parse_u32((const uint8_t *)s, n) == ref_parse(s));\n"
-    "  }\n"
-    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-size\", 9) == 1);\n"
-    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-siz\", 8) == 0);\n"
-    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--w3-sizex\", 10) == 0);\n"
-    "  CHK(adsp_s_smoke_w3_flag((const uint8_t *)\"--W3-size\", 9) == 0);\n"
-    "  CHK(adsp_s_smoke_parse_u32((const uint8_t *)\"123\", -1) == -1);\n"
-    "  CHK(adsp_s_smoke_parse_u32((const uint8_t *)\"123\", (int64_t)INT64_MIN) == -1);\n"
-    "  for (int trial = 0; trial < 20000; trial++) {\n"
-    "    uintptr_t lo = 0x100000000ull + (rnd() & 0xfffff0u);\n"
-    "    uintptr_t hi = lo + 256 + (rnd() % 8192u);\n"
-    "    uintptr_t caller = 0x16f000000ull + (rnd() & 0xfffff0u);\n"
-    "    uintptr_t pc = trial % 2 ? lo - 200 + rnd() % 9000u : (uintptr_t)rnd() << 16;\n"
-    "    uintptr_t fp = trial % 3 ? caller - 70000 + rnd() % 140000u : (uintptr_t)rnd() << 12;\n"
-    "    if (trial % 5 == 0) fp &= ~(uintptr_t)15;\n"
-    "    if (trial % 101 == 0) caller = rnd() % 140000u;\n"
-    "    int64_t ref = 0;\n"
-    "    if (pc >= lo + 80u && pc + 80u < hi)\n"
-    "      ref = (caller > 65536u && fp >= caller - 65536u && fp < caller && (fp & 15u) == 0u) ? 2 : 1;\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)pc, (int64_t)fp, (int64_t)lo, (int64_t)hi, (int64_t)caller) == ref);\n"
-    "    CHK(adsp_s_smoke_bt_verdict((int64_t)fp, (int64_t)caller, (int64_t)(trial % 7 ? pc : 0)) ==\n"
-    "        (fp == caller && (trial % 7 ? pc : 0) != 0));\n"
-    "  }\n"
-    "  {\n"
-    "    uintptr_t lo = 0x100000000ull, hi = lo + 4096, caller = 0x200000000ull;\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 65536), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 2);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 79), (int64_t)(caller - 65536), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 0);\n"
-    "    uintptr_t hlo = 0x8000000000000000ull, hhi = hlo + 4096, hcal = 0x8000000100000000ull;\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 80), (int64_t)(hcal - 65536), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 2);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 79), (int64_t)(hcal - 65536), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 0);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hlo + 80), (int64_t)(hcal - 65552), (int64_t)hlo, (int64_t)hhi, (int64_t)hcal) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hi - 81), (int64_t)(caller - 16), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 2);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(hi - 80), (int64_t)(caller - 16), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 0);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 65552), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)caller, (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), (int64_t)(caller - 8), (int64_t)lo, (int64_t)hi, (int64_t)caller) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_classify((int64_t)(lo + 80), 0, (int64_t)lo, (int64_t)hi, 65536) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_verdict((int64_t)caller, (int64_t)caller, (int64_t)lo) == 1);\n"
-    "    CHK(adsp_s_smoke_bt_verdict((int64_t)caller, (int64_t)caller, 0) == 0);\n"
-    "    CHK(adsp_s_smoke_bt_verdict((int64_t)(caller - 16), (int64_t)caller, (int64_t)lo) == 0);\n"
-    "  }\n"
-    "  printf(\"a64_smoke_s cases=%ld fails=%d\\n\", cases, fails);\n"
-    "  return fails != 0;\n"
-    "}\n"))
-
-;; Build and run the smoke-leaf differential harness on a Linux host.
-(def- check-smoke-leaf-host ((root str) (dir str)) -> i64 (!io !fs !exec)
-  (let ((tgt (host-linux-target)) (cc (find-tool "clang")))
-    (cond
-      ((equal tgt "") (progn (print "[SKIP] platform_cert_test (a64_smoke_s differential): non-Linux host") 0))
-      ((null cc) (progn (print "[SKIP] platform_cert_test (a64_smoke_s differential): clang not found") 0))
-      (t
-       (let* ((ab (sh/path-join root "build/alien"))
-              (obj (sh/path-join dir "a64_smoke_s_host.o"))
-              (src (sh/path-join dir "a64_smoke_s_unit.c"))
-              (bin (sh/path-join dir "a64_smoke_s_unit"))
-              (rl (compile-host-leaf ab root tgt "tests/audio_rt/compiler/a64_smoke_s.aln" obj))
-              (_w (write-file src (smoke-leaf-harness-c)))
-              (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                     "-Wall" "-Wextra" "-Werror" (cat "-I" dir) src obj "-lm" "-o" bin) "")))
-         (cond
-           ((not (fx= rl 0)) (progn (print-err "[FAIL] host a64_smoke_s.aln compile") 1))
-           ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] a64_smoke_s unit build:\n" (at rb 2))) 1))
-           (t (let ((rr (sh/exec-cmd (list bin) "")))
-                (if (fx= (at rr 0) 0)
-                  (progn (print (cat "[OK] platform_cert_test (a64_smoke_s differential: " (s/trim (at rr 1)) ")")) 0)
-                  (progn (print-err (cat "[FAIL] a64_smoke_s differential:\n" (at rr 1) (at rr 2))) 1))))))))))
 
 ;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.
@@ -643,6 +465,295 @@
                 ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] host a64_android_smoke run:\n" (at rr 1) (at rr 2))) 1))
                 ((not (equal par "")) (progn (print-err (cat "[FAIL] host a64_android_smoke: " par)) 1))
                 (t (progn (print "[OK] platform_cert_test (host a64_android_smoke: 28-block 0-ULP parity vs audio_rt.sched + AAudio core callback)") 0)))))))))))
+
+;; Smoke variants for emulated AArch64: name, harness source, and defines. The two Apple ones run the
+;; shipped CoreAudio adapter against the stand-in SDK; the Android one adds the native ABI checks that
+;; the portable host run above leaves out.
+(def- qemu-variants () -> (list (vec any))
+  (list (vec "a64_mac_smoke (macOS paths)" "a64_mac_smoke.c" (list "-D__APPLE__=1" "-DSTUB_OSX=1"))
+        (vec "a64_mac_smoke (iOS paths)" "a64_mac_smoke.c" (list "-D__APPLE__=1" "-DSTUB_OSX=0"))
+        (vec "a64_android_smoke (native checks)" "a64_android_smoke.c" nil)))
+
+;; Compiler flags for every emulated AArch64 build. Linux lets the compiler allocate x18, which Android
+;; and Apple reserve, so -ffixed-x18 gives the emulated C code the same register contract.
+(def- qemu-cflags () -> (list str)
+  (list "-std=gnu11" "-O2" "-ffp-contract=off" "-ffixed-x18" "-Wall" "-Wextra" "-Werror" "-DA64_SMOKE_NATIVE=1"))
+
+;; Statically link one harness variant with the audited NEON kernels and production leaves for AArch64
+;; Linux. `src-dir` holds the harness, so a planted fault can use its own copy, and `tmp` holds the
+;; stand-in SDK.
+(def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (src-dir str) (v (vec any)) (bin str)) -> (vec any) !exec
+  (let* ((ext (sh/path-join root "ext/audio_rt"))
+         (e (lambda ((p str)) -> str (sh/path-join ext p)))
+         (d (lambda ((p str)) -> str (sh/path-join dir p)))
+         (platform (if (null (at v 2)) (list (e "android/adsp_aaudio_core.c") (d "adsp_aaudio_core_leaf_s_android.o"))
+                     (list (sh/path-join tmp "stub_sdk.c") (e "apple/adsp_coreaudio_core.c") (e "apple/adsp_coreaudio_host.c")
+                           (sh/path-join tmp "adsp_coreaudio_host_leaf_s_qemu.o")
+                           (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o")))))
+    (sh/exec-cmd (append (cons cc (qemu-cflags))
+                         (append (list "-static" (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" ext) (cat "-I" dir)
+                                       (sh/path-join src-dir (at v 1)) (e "native/adsp_gate.c")
+                                       (d "adsp_native_leaf_s_android.o") (d "adsp_shim_leaf_s_android.o")
+                                       (d "a64_smoke_s_android.o") (d "adsp_w1_gain_mix_android.o")
+                                       (d "adsp_w1_biquad8_android.o") (d "adsp_w2_svf16_android.o")
+                                       (d "adsp_w3_synth64_android.o") (d "adsp_w6_comp_lim_android.o"))
+                                 (append (at v 2) (append platform (list "-lm" "-o" bin)))))
+                 "")))
+
+;; Instructions of disassembly `lines` that name x18, in address order, with single spaces.
+(def- x18-uses ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((has-a64-reg (car lines) "18")
+         (x18-uses (cdr lines) (cons (s/join-nonempty (cdr (cdr (s/split-ws (car lines)))) " ") acc)))
+        (t (x18-uses (cdr lines) acc))))
+
+;; Compile one harness variant from `src-dir` alone and list its x18 instructions: "" when they are
+;; exactly the two captures and the restore in call_captured, else what was found.
+(def- x18-audit ((root str) (dir str) (tmp str) (cc str) (src-dir str) (v (vec any))) -> str !exec
+  (let* ((obj (sh/path-join tmp "x18_audit.o"))
+         (r (sh/exec-cmd (append (cons cc (qemu-cflags))
+                                 (append (at v 2)
+                                         (list (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                               (cat "-I" dir) "-c" (sh/path-join src-dir (at v 1)) "-o" obj)))
+                         ""))
+         (od (s/trim (at (sh/exec-cmd (list cc "-print-prog-name=objdump") "") 1))))
+    (if (not (fx= (at r 0) 0)) (cat "compile failed\n" (at r 2))
+      (let* ((ro (sh/exec-cmd (list od "-d" obj) ""))
+             (uses (x18-uses (s/split-lines (at ro 1)) nil)))
+        (cond ((not (and (fx= (at ro 0) 0) (s/contains (at ro 1) "<call_captured"))) (cat "no disassembly from " od))
+              ((equal uses (list "str x18, [x10, #304]" "str x18, [x10, #312]" "ldr x18, [x10, #304]")) "")
+              (t (cat "x18 used by: " (s/join-nonempty uses "; "))))))))
+
+;; First harness variant whose x18 audit fails, with the reason, or "".
+(def- x18-variants-fault ((root str) (dir str) (tmp str) (cc str) (vs (list (vec any)))) -> str !exec
+  (if (null vs) ""
+    (let ((bad (x18-audit root dir tmp cc (sh/path-join root "tests/audio_rt") (car vs))))
+      (if (equal bad "") (x18-variants-fault root dir tmp cc (cdr vs)) (cat (at (car vs) 0) ": " bad)))))
+
+;; A function whose assembly leaves x18 as the only free register: it compiles only when the compiler
+;; may allocate x18.
+(def- x18-probe-c () -> str
+  "long f(long a);
+long f(long a) {
+  __asm__ volatile(\"\" : : \"r\"(a) : \"x0\", \"x1\", \"x2\", \"x3\", \"x4\", \"x5\", \"x6\", \"x7\", \"x8\", \"x9\", \"x10\",
+                   \"x11\", \"x12\", \"x13\", \"x14\", \"x15\", \"x16\", \"x17\", \"x19\", \"x20\", \"x21\", \"x22\", \"x23\",
+                   \"x24\", \"x25\", \"x26\", \"x27\", \"x28\", \"x30\");
+  return 0;
+}
+")
+
+;; `flags` without -ffixed-x18.
+(def- without-fixed-x18 ((flags (list str)) (acc (list str))) -> (list str)
+  (cond ((null flags) (reverse acc))
+        ((equal (car flags) "-ffixed-x18") (without-fixed-x18 (cdr flags) acc))
+        (t (without-fixed-x18 (cdr flags) (cons (car flags) acc)))))
+
+;; Require that the compiler never allocates x18 and that call_captured puts the caller's value back.
+(def- check-x18-contract ((root str) (dir str) (tmp str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((probe (sh/path-join tmp "x18_probe.c"))
+         (build (lambda ((flags (list str))) -> i64
+                  (at (sh/exec-cmd (append (cons cc flags) (list "-fno-omit-frame-pointer" "-c" probe "-o" (cat probe ".o"))) "") 0)))
+         (tests (sh/path-join root "tests/audio_rt"))
+         (fdir (sh/path-join tmp "x18_fault"))
+         (hdr "bridges/a64_smoke_native.h")
+         (restore "\"ldr x18, [x10, #304]\\n\"")
+         (mac (car (qemu-variants))))
+    (write-file probe (x18-probe-c))
+    (sh/mkdir-p (sh/path-join fdir "bridges"))
+    (write-file (sh/path-join fdir (at mac 1)) (read-file (sh/path-join tests (at mac 1))))
+    (write-file (sh/path-join fdir hdr) (s/replace-all (read-file (sh/path-join tests hdr)) restore ""))
+    (let ((bad (x18-variants-fault root dir tmp cc (qemu-variants))))
+      (cond
+        ((not (and (fx= (build (without-fixed-x18 (qemu-cflags) nil)) 0) (not (fx= (build (qemu-cflags)) 0))))
+         (progn (print-err "[FAIL] the emulated build flags do not reserve x18") 1))
+        ((not (equal bad "")) (progn (print-err (cat "[FAIL] x18 contract, " bad)) 1))
+        ((not (equal (x18-audit root dir tmp cc fdir mac) "x18 used by: str x18, [x10, #304]; str x18, [x10, #312]"))
+         (progn (print-err "[FAIL] x18 audit accepted a capture without the restore") 1))
+        (t (progn (print "[OK] platform_cert_test (x18 reserved in emulated builds and restored after every captured call)") 0))))))
+
+;; Run each variant and require exit 0 plus 0-ULP parity; the macOS one also samples backtraces.
+(def- run-qemu-variants ((root str) (dir str) (tmp str) (cc str) (qemu str) (vs (list (vec any))) (acc i64)) -> i64
+    (!io !fs-ro !exec)
+  (if (null vs) acc
+    (let* ((v (car vs))
+           (bin (sh/path-join tmp "smoke_qemu"))
+           (rb (build-qemu-smoke root dir tmp cc (sh/path-join root "tests/audio_rt") v bin))
+           (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
+           (args (if (null (at v 2)) nil (list "--w3-size" size)))
+           (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list qemu bin) args) "") rb))
+           (par (if (fx= (at rr 0) 0) (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))
+                  (cat (at rr 1) (at rr 2)))))
+      (run-qemu-variants root dir tmp cc qemu (cdr vs)
+                         (if (and (fx= (at rr 0) 0) (equal par ""))
+                           (progn (print (cat "[OK] platform_cert_test (qemu-aarch64 " (at v 0) ")")) acc)
+                           (progn (print-err (cat "[FAIL] qemu-aarch64 " (at v 0) ": " par)) (fx+ acc 1)))))))
+
+;; Faults for the C boundary: name, file, unique text, replacement, and the diagnostic each must cause.
+;; Instructions added after the kernel call stand in for a kernel that breaks its ABI.
+(def- boundary-faults () -> (list (vec str))
+  (let ((hdr "bridges/a64_smoke_native.h") (blr "\"blr x9\\n\""))
+    (list (vec "x19 lost" hdr blr "\"blr x9\\nmov x19, xzr\\n\"" "kernel init ABI")
+          (vec "x28 lost" hdr blr "\"blr x9\\nmov x28, xzr\\n\"" "kernel init ABI")
+          (vec "d8 lost" hdr blr "\"blr x9\\nfmov d8, xzr\\n\"" "kernel init ABI")
+          (vec "d15 lost" hdr blr "\"blr x9\\nfmov d15, xzr\\n\"" "kernel init ABI")
+          (vec "x18 changed" hdr blr "\"blr x9\\neor x18, x18, #1\\n\"" "kernel init ABI")
+          (vec "wrong return code" hdr blr "\"blr x9\\nmov w0, #7\\n\"" "W1 err ABI")
+          (vec "FPCR changed" hdr blr "\"blr x9\\nmsr fpcr, xzr\\n\"" "hostile FPCR/FPSR")
+          (vec "FPSR changed" hdr blr "\"blr x9\\nmsr fpsr, xzr\\n\"" "hostile FPCR/FPSR")
+          (vec "wrong sampled frame" "a64_mac_smoke.c" "__ss.__fp;" "__ss.__fp + 16;" "backtrace chain"))))
+
+;; Require every boundary fault to fail the macOS variant with its own diagnostic.
+(def- kill-boundary-faults ((root str) (dir str) (tmp str) (cc str) (qemu str) (rows (list (vec str)))) -> i64
+    (!io !fs !fs-ro !exec)
+  (if (null rows)
+    (progn (print (cat "[OK] platform_cert_test (" (str (len (boundary-faults))) " planted boundary faults caught)")) 0)
+    (let* ((row (car rows))
+           (tests (sh/path-join root "tests/audio_rt"))
+           (fdir (sh/path-join tmp "fault"))
+           (copy (lambda ((p str))
+                   (write-file (sh/path-join fdir p) (read-file (sh/path-join tests p)))))
+           (text (read-file (sh/path-join tests (at row 1))))
+           (pos (string-find text (at row 2) 0))
+           (once (and (fx>= pos 0) (fx< (string-find text (at row 2) (fx+ pos 1)) 0)))
+           (bin (sh/path-join tmp "fault_qemu")))
+      (progn
+        (sh/mkdir-p (sh/path-join fdir "bridges"))
+        (copy "a64_mac_smoke.c")
+        (copy "bridges/a64_smoke_native.h")
+        (write-file (sh/path-join fdir (at row 1)) (s/replace-all text (at row 2) (at row 3)))
+        (let* ((rb (build-qemu-smoke root dir tmp cc fdir (car (qemu-variants)) bin))
+               (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
+               (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (list qemu bin "--w3-size" size) "") (vec -1 "" (at rb 2)))))
+          (if (and once (fx= (at rr 0) 1) (s/contains (at rr 2) (at row 4)))
+            (kill-boundary-faults root dir tmp cc qemu (cdr rows))
+            (progn (print-err (cat "[FAIL] boundary fault not caught: " (at row 0) " rc=" (str (at rr 0)) "\n" (at rr 2)))
+                   1)))))))
+
+;; Run the smoke harnesses live on AArch64 where a cross compiler with a static C library and qemu exist.
+(def- check-qemu-smoke ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (find-tool "aarch64-linux-gnu-gcc") "")) (qemu (or (find-qemu) ""))
+        (leaf (lambda ((nm str)) -> i64
+                (compile-host-leaf (sh/path-join root "build/alien") root "aarch64-linux" (cat "ext/audio_rt/apple/" nm ".aln")
+                                   (sh/path-join tmp (cat nm "_qemu.o")))))
+        (probe (sh/path-join tmp "probe.c")))
+    (write-file probe "#include <signal.h>\n#include <stdio.h>\nint main(void) { return puts(\"ok\") < 0; }\n")
+    (cond
+      ((or (equal cc "") (equal qemu ""))
+       (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): aarch64-linux-gnu-gcc or qemu-aarch64 not found") 0))
+      ((not (fx= (at (sh/exec-cmd (list cc "-static" probe "-o" (sh/path-join tmp "probe")) "") 0) 0))
+       (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): static AArch64 C library not found") 0))
+      ((not (and (fx= (leaf "adsp_coreaudio_host_leaf_s") 0) (fx= (leaf "adsp_coreaudio_core_leaf_s") 0)))
+       (progn (print-err "[FAIL] CoreAudio leaf compile for aarch64-linux") 1))
+      (t (let ((rc (fx+ (check-x18-contract root dir tmp cc) (run-qemu-variants root dir tmp cc qemu (qemu-variants) 0))))
+           (if (fx= rc 0) (kill-boundary-faults root dir tmp cc qemu (boundary-faults)) rc))))))
+
+;; Symbols the macOS harness may take from outside the emitted objects: the unchanged C shims, the C
+;; library, and AudioToolbox. Anything else undefined would break the real link.
+(def- mac-smoke-imports () -> (list str)
+  (list "_adsp_slab_alloc" "_adsp_slab_free" "_adsp_ca_apple_ops_init" "_adsp_ca_apple_ops_destroy"
+        "_adsp_ca_manager_init" "_adsp_ca_manager_start_or_restart" "_adsp_ca_manager_stop"
+        "_adsp_ca_manager_destroy" "_adsp_shim_stats_init" "_adsp_ca_ctx_create" "_adsp_ca_ctx_destroy"
+        "_adsp_ca_render_callback" "_adsp_gate_publish_ready" "_adsp_gate_open" "_AudioUnitRender" "___stderrp"
+        "___stdoutp" "_printf" "_puts" "_putchar" "_fprintf" "_fwrite" "_strlen" "_bzero" "_memset" "_memcpy"
+        "_sigaction" "_setitimer" "___stack_chk_fail" "___stack_chk_guard"))
+
+;; First of `names` that no emitted object defines and `mac-smoke-imports` does not list, or "".
+(def- first-unresolved ((names (list str)) (defs (list str))) -> str
+  (cond ((null names) "")
+        ((or (member (car names) defs) (member (car names) (mac-smoke-imports))) (first-unresolved (cdr names) defs))
+        (t (car names))))
+
+;; Imports only the macOS paths make (the backtrace timer and the manual render), then the one only the
+;; iOS paths make (a direct render callback).
+(def- macos-only-imports () -> (list str) (list "_AudioUnitRender" "_sigaction" "_setitimer"))
+(def- ios-only-imports () -> (list str) (list "_adsp_ca_render_callback"))
+
+;; First of `names` whose presence in `und` is not `want`, or "".
+(def- first-import-fault ((names (list str)) (und (list str)) (want bool)) -> str
+  (cond ((null names) "")
+        ((if (member (car names) und) (not want) want)
+         (cat (if want "does not reference " "references ") (car names)))
+        (t (first-import-fault (cdr names) und want))))
+
+;; Whether undefined symbols `und` belong to a macOS build (`osx` 1) or an iOS build (0): "" when they
+;; do, else the first import that is missing or belongs to the other platform.
+(def- platform-imports-fault ((und (list str)) (osx i64)) -> str
+  (let ((bad (first-import-fault (macos-only-imports) und (fx= osx 1))))
+    (if (equal bad "") (first-import-fault (ios-only-imports) und (fx= osx 0)) bad)))
+
+;; Compile the harness to Mach-O `obj` for clang target `target`, with `defs` naming its platform.
+(def- compile-macho-harness ((root str) (dir str) (tmp str) (cc str) (target str) (defs (list str)) (obj str)) -> (vec any) !exec
+  (sh/exec-cmd (append (list cc (cat "--target=" target) "-std=c11" "-O2" "-nostdlibinc" "-Wall" "-Wextra" "-Werror")
+                       (append defs
+                               (list (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" (sh/path-join tmp "libc"))
+                                     (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
+                                     "-c" (sh/path-join root "tests/audio_rt/a64_mac_smoke.c") "-o" obj)))
+               ""))
+
+;; Compile the harness to Mach-O for each `(target tag osx)` row with stand-in headers, resolve every
+;; undefined symbol against the emitted kernels and leaves for that platform, and require the imports of
+;; that platform and not of the other one.
+(def- check-macho-harness ((root str) (dir str) (tmp str) (cc str) (rows (list (vec any)))) -> i64 (!io !fs-ro !exec)
+  (if (null rows) (check-macho-wrong-side root dir tmp cc)
+    (let* ((tag (at (car rows) 1)) (osx (at (car rows) 2))
+           (obj (sh/path-join tmp (cat "a64_mac_smoke_" tag ".o")))
+           (r (compile-macho-harness root dir tmp cc (at (car rows) 0) (list (cat "-DSTUB_OSX=" (str osx))) obj))
+           (defs (lambda ((nm str)) -> (list str)
+                   (ma/macho-exports (sh/path-join dir (cat nm "_" tag ".o"))))))
+      (if (not (fx= (at r 0) 0))
+        (progn (print-err (cat "[FAIL] a64_mac_smoke.c compile for " tag ":\n" (at r 2))) 1)
+        (let* ((und (ma/macho-undefined obj))
+               (miss (first-unresolved und
+                                       (append (append (defs "a64_smoke_s") (defs "adsp_w1_biquad8"))
+                                               (append (defs "adsp_w2_svf16")
+                                                       (append (defs "adsp_w3_synth64") (defs "adsp_w6_comp_lim"))))))
+               (bad (platform-imports-fault und osx)))
+          (cond
+            ((not (equal miss "")) (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " needs undefined symbol " miss)) 1))
+            ((not (equal bad "")) (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " " bad)) 1))
+            ((equal (platform-imports-fault und (fx- 1 osx)) "")
+             (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " also passes the other platform's import check")) 1))
+            (t (check-macho-harness root dir tmp cc (cdr rows)))))))))
+
+;; Build the iOS paths for the macOS target, as a compiler that leaves TARGET_OS_OSX undefined would do
+;; if the platform were not passed. The object is valid Mach-O and must fail the macOS import check.
+(def- check-macho-wrong-side ((root str) (dir str) (tmp str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (sh/path-join tmp "a64_mac_smoke_wrong_side.o"))
+         (r (compile-macho-harness root dir tmp cc "arm64-apple-macos14.0" (list "-UTARGET_OS_OSX" "-DSTUB_OSX=0") obj))
+         (r-none (compile-macho-harness root dir tmp cc "arm64-apple-macos14.0" nil (cat obj ".none"))))
+    (cond
+      ((not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] iOS paths for the macOS target:\n" (at r 2))) 1))
+      ((not (equal (platform-imports-fault (ma/macho-undefined obj) 1) "does not reference _AudioUnitRender"))
+       (progn (print-err "[FAIL] the macOS import check accepted an object built from the iOS paths") 1))
+      ((not (and (not (fx= (at r-none 0) 0)) (s/contains (at r-none 2) "pass -DSTUB_OSX=1")))
+       (progn (print-err "[FAIL] the stand-in SDK accepted a compile that names no platform") 1))
+      (t (progn (print "[OK] platform_cert_test (a64_mac_smoke.c Mach-O compile + symbol closure + per-platform imports: macOS, iOS, iOS Simulator)") 0)))))
+
+;; Without Xcode, check the Apple harness with the stand-in SDK: Mach-O compile, then live emulation.
+;; `dir` holds the emitted objects and is only read. Everything built here goes to `tmp`.
+(def- check-apple-stub ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (or (find-tool "clang") "")))
+    (cond
+      ((not (fx= (write-apple-stub tmp) 0)) (progn (print-err "[FAIL] cannot write the stand-in Apple SDK") 1))
+      (t
+       (fx+ (if (or (equal cc "")
+                    (not (s/contains (at (sh/exec-cmd (list cc "--print-targets") "") 1) "aarch64")))
+              (progn (print "[SKIP] platform_cert_test (a64_mac_smoke.c Mach-O compile): AArch64-capable clang not found") 0)
+              (check-macho-harness root dir tmp cc
+                                   (list (vec "arm64-apple-macos14.0" "macos" 1) (vec "arm64-apple-ios17.0" "ios" 0)
+                                         (vec "arm64-apple-ios17.0-simulator" "iossim" 0))))
+            (check-qemu-smoke root dir tmp))))))
+
+;; Run the stand-in checks in their own directory and require that `dir`, which may be an exported
+;; bundle, lists the same files afterwards.
+(def- check-apple-stub-apart ((root str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "adsp_stub"
+    (lambda ((tmp str)) -> i64
+      (let* ((listing (lambda () -> str (at (sh/exec-cmd (list "ls" "-AR" dir) "") 1)))
+             (before (listing))
+             (rc (check-apple-stub root dir tmp)))
+        (if (and (s/contains before "refs_fused.txt") (equal before (listing))) rc
+          (progn (print-err (cat "[FAIL] the stand-in SDK checks changed the files in " dir)) (fx+ rc 1)))))))
 
 ;; Link iOS arm64 (iphoneos) Mach-O dylib when Apple SDK is present (C3).
 (def- check-ios-link ((xc str) (root str) (dir str)) -> i64 (!io !exec)
@@ -749,7 +860,7 @@
       0)))
 
 ;; Entry point: emit & audit 20 direct NEON platform objects, check ELF64 sections, run SDK checks, and clean temp dir.
-(def main () -> i64 (!io !fs !exec)
+(def main () -> i64 (!io !fs !exec !try)
   (let* ((root (repo-root))
          (export-dir (sh/getenv "ALIEN_ADSP_CERT_BUNDLE"))
          (is-export (and (not (null export-dir)) (not (equal export-dir ""))))
@@ -774,10 +885,10 @@
                                     (audit-a64-leaf-elf re (sh/path-join work "adsp_aaudio_host_leaf_s_android.o") (aaudio-host-leaf-expected-syms))))))
              (r-ndk (check-android-ndk-link root work re))
              (r-par (refs-parity-selftest (read-file (sh/path-join work "refs_fused.txt"))))
-             (r-smoke (check-smoke-leaf-host root work))
+             (r-stub (check-apple-stub-apart root work))
              (r-host (check-host-android-smoke root work))
              (r-apl (check-apple-sdk root work))
-             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-smoke (fx+ r-host r-apl)))))))))
+             (fails (fx+ r-emit (fx+ r-elf (fx+ r-leaf (fx+ r-ndk (fx+ r-par (fx+ r-stub (fx+ r-host r-apl)))))))))
         (progn
           (if (not is-export) (sh/rm-rf work) 0)
           (if (fx= fails 0)

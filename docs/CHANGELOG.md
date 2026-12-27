@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The macOS and Android AArch64 smoke harnesses leave the callee-saved sentinels, each kernel call's verdict, the
+  hostile FPCR/FPSR words, and all frame-pointer backtrace state to Typed Alien-S
+  (`tests/audio_rt/compiler/a64_smoke_s.aln`), and share one register-capture stub whose record layout is pinned to
+  the leaves field by field. C falls from 622 to 473 lines in total. The stub now puts `x18` back after recording
+  what a kernel left there, and a backtrace sample in the last 80 bytes of the address space no longer counts as a
+  body hit. A differential suite checks the leaves against the old C formulas for 298,617 cases and catches 33
+  planted faults. Hosts without Xcode now compile the Apple harness to Mach-O, check each platform's imports, and
+  run it on `qemu-aarch64` against a stand-in SDK, where nine more planted faults each fail with their own message.
+
 - Capstone kernel self-tests now index per-domain capability tables in a verified Typed Alien-S leaf.
   The leaf checks that the complete table fits, and the kernel traps an invalid index before a caller can use it.
 - AlienTouch codecs share their packet headers, header admission, and State decode setup, and the Typed Alien-S
