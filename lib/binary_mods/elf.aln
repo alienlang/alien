@@ -1004,13 +1004,15 @@
             ((fx= mach 183) (and dot-or-end (or (fx= c1 120) (fx= c1 100))))
             (t (or (fx= c1 120) (and dot-or-end (fx= c1 100)))))))))
 
-  ;; True when sym is a defined, addressable non-mapping symbol eligible for address lookup.
+  ;; True when sym is a defined, addressable non-mapping symbol eligible for address lookup. STT_TLS (6)
+  ;; stays out because its value is an offset inside the TLS segment, not a virtual address.
   (def- addressable-sym? ((mach i64) (sym ElfSym)) -> bool
     (let ((st (elfsym-type sym)))
       (and (not (fx= (elfsym-shndx sym) 0))
            (not (and (elfsym-special-shndx sym) (not (fx= (elfsym-shndx sym) 65521))))
            (not (fx= st 3))
            (not (fx= st 4))
+           (not (fx= st 6))
            (fx> (len (elfsym-name sym)) 0)
            (not (mapping-sym? mach sym)))))
 
