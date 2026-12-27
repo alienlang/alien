@@ -126,28 +126,47 @@
   ;; H3: Single-budget thumbnail (PNG fail-closed decode + ResizeArea downscale)
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes deterministic thumbnail target (dst-w . dst-h) with no-upscale and half-up rounding.
-  (def- thumb-target-dims ((src-w i64) (src-h i64) (max-w i64) (max-h i64)) -> (pair i64 i64)
-    (cond
-      ((and (fx<= src-w max-w) (fx<= src-h max-h)) (cons src-w src-h))
-      ((fx>= (fx* src-w max-h) (fx* src-h max-w))
-       (let* ((dh0 (fx/ (fx+ (fx* src-h max-w) (fxshr src-w 1)) src-w))
-              (dh1
-                (cond
-                  ((fx< dh0 1) 1)
-                  ((fx> dh0 max-h) max-h)
-                  (t dh0))))
-         (cons max-w dh1)))
-      (t
-       (let* ((dw0 (fx/ (fx+ (fx* src-w max-h) (fxshr src-h 1)) src-h))
-              (dw1
-                (cond
-                  ((fx< dw0 1) 1)
-                  ((fx> dw0 max-w) max-w)
-                  (t dw0))))
-         (cons dw1 max-h)))))
+  ;; Half-up rounded a * b / c clamped to [1, hi].
+  (def- scale-dim ((a i64) (b i64) (c i64) (hi i64)) -> i64
+    (let ((d (fx/ (fx+ (fx* a b) (fxshr c 1)) c)))
+      (cond ((fx< d 1) 1) ((fx> d hi) hi) (t d))))
 
-  ;; Decodes and area-downscales under one combined working-bytes and work budget (fails closed on non-PNG).
+  ;; Decodes admitted PNG data when its combined budget of b working bytes and w work units fits plim.
+  (def- thumb-decode ((data str) (flim mf/FrameLimits) (plim mf/PipelineLimits) (b i64) (w i64)) -> (res/Result mf/Frame str)
+    (cond
+      ((fx> b (mf/pipelinelimits-max-working-bytes plim)) (res/Err "media: thumbnail working bytes exceed limit"))
+      ((fx> w (mf/pipelinelimits-max-work plim)) (res/Err "media: thumbnail work exceeds limit"))
+      (t (dc/decode-png-to-frame data flim))))
+
+  ;; Decodes admitted PNG data and area-downscales it to dw x dh (decode only when the size is unchanged).
+  (def- thumb-png ((data str) (pbud PngBudget) (dw i64) (dh i64)
+                   (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
+    (let ((sw (pngbudget-width pbud))
+          (sh (pngbudget-height pbud))
+          (nch (pngbudget-norm-ch pbud))
+          (b-png (pngbudget-working-bytes pbud))
+          (w-png (pngbudget-work pbud)))
+      (if (and (fx= dw sw) (fx= dh sh))
+        (thumb-decode data flim plim b-png w-png)
+        (match (mres/resize-admit sw sh dw dh nch (mres/ResizeArea) 1 nil flim plim (pngbudget-rem-work pbud))
+          ((res/Err e) (res/Err e))
+          ((res/Ok rbud)
+           (let ((b-rsz (mf/sat-bytes-add (mf/cap-align (fx* (fx* sw sh) nch))
+                          (mf/sat-bytes-add (mf/media-frame-meta-bytes) (mres/resizebudget-working-bytes rbud)))))
+             (match (thumb-decode data flim plim (if (fx> b-png b-rsz) b-png b-rsz)
+                                  (mf/sat-work-add w-png (mres/resizebudget-work rbud)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok frame)
+                (let* ((p0 (mf/frame-plane frame 0))
+                       (dstride (fx* dw nch))
+                       ((out !u8-vec) (mres/resize-band-into! (mres/resize-build-plan sw sh dw dh nch (mres/ResizeArea))
+                                                              (mf/frame-buffer frame (mf/plane-slot p0)) (mf/plane-offset p0)
+                                                              (mf/plane-row-stride p0) 0 sh 0 dh
+                                                              (u8-vec-make (fx* dh dstride) 0) 0 dstride)))
+                  (mf/frame-make-packed dw dh (mf/frame-format frame) out flim))))))))))
+
+  ;; Decodes and area-downscales under one combined working-bytes and work budget (fails closed on non-PNG). The target
+  ;; keeps the aspect ratio, never upscales, and rounds the short side half up.
   (def thumbnail ((data str) (max-w i64) (max-h i64) (mlim MediaLimits)) -> (res/Result mf/Frame str)
     (let ((flim (medialimits-flim mlim))
           (plim (medialimits-plim mlim)))
@@ -158,55 +177,16 @@
         ((fx> (len data) (medialimits-max-input mlim)) (res/Err "media: input exceeds limit"))
         ((fx> 16 (mf/pipelinelimits-max-work plim)) (res/Err "media: work limit exceeded during admission"))
         (t
-         (let ((fmt (dc/sniff-format data)))
-           (cond
-             ((eq fmt 'png)
-              (match (dc/png-admit-budget-with data mlim 16 t)
-                ((res/Err e) (res/Err e))
-                ((res/Ok pbud)
-                 (let* ((sw (pngbudget-width pbud))
-                        (sh (pngbudget-height pbud))
-                        (nch (pngbudget-norm-ch pbud))
-                        (tdims (thumb-target-dims sw sh max-w max-h))
-                        (dw (car tdims))
-                        (dh (cdr tdims))
-                        (need-rsz? (or (not (fx= dw sw)) (not (fx= dh sh))))
-                        (norm-bytes (fx* (fx* sw sh) nch))
-                        (b-png (pngbudget-working-bytes pbud))
-                        (w-png (pngbudget-work pbud)))
-                   (if (not need-rsz?)
-                     (cond
-                       ((fx> b-png (mf/pipelinelimits-max-working-bytes plim))
-                        (res/Err "media: thumbnail working bytes exceed limit"))
-                       ((fx> w-png (mf/pipelinelimits-max-work plim))
-                        (res/Err "media: thumbnail work exceeds limit"))
-                       (t (dc/decode-png-to-frame data flim)))
-                     (match (mres/resize-admit sw sh dw dh nch (mres/ResizeArea) 1 nil
-                                               flim plim (pngbudget-rem-work pbud))
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok rbud)
-                        (let* ((b-rsz-live (mf/sat-bytes-add (mf/cap-align norm-bytes)
-                                             (mf/sat-bytes-add (mf/media-frame-meta-bytes)
-                                                               (mres/resizebudget-working-bytes rbud))))
-                               (b-tot (if (fx> b-png b-rsz-live) b-png b-rsz-live))
-                               (w-tot (mf/sat-work-add w-png (mres/resizebudget-work rbud))))
-                          (cond
-                            ((fx> b-tot (mf/pipelinelimits-max-working-bytes plim))
-                             (res/Err "media: thumbnail working bytes exceed limit"))
-                            ((fx> w-tot (mf/pipelinelimits-max-work plim))
-                             (res/Err "media: thumbnail work exceeds limit"))
-                            (t
-                             (match (dc/decode-png-to-frame data flim)
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok frame)
-                                (let* ((rplan (mres/resize-build-plan sw sh dw dh nch (mres/ResizeArea)))
-                                       (p0 (mf/frame-plane frame 0))
-                                       (sbuf (mf/frame-buffer frame (mf/plane-slot p0)))
-                                       (dstride (fx* dw nch))
-                                       ((out !u8-vec) (mres/resize-band-into! rplan sbuf (mf/plane-offset p0)
-                                                                              (mf/plane-row-stride p0) 0 sh 0 dh
-                                                                              (u8-vec-make (fx* dh dstride) 0) 0 dstride)))
-                                  (mf/frame-make-packed dw dh (mf/frame-format frame) out flim))))))))))))))
-             ((or (eq fmt 'jpeg) (eq fmt 'webp) (eq fmt 'gif) (eq fmt 'bmp))
-              (res/Err "media: unsupported-budget"))
-             (t (res/Err "media: unsupported image format")))))))))
+         (case (dc/sniff-format data)
+           ((png)
+            (match (dc/png-admit-budget-with data mlim 16 t)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pbud)
+               (let ((sw (pngbudget-width pbud)) (sh (pngbudget-height pbud)))
+                 (cond
+                   ((and (fx<= sw max-w) (fx<= sh max-h)) (thumb-png data pbud sw sh flim plim))
+                   ((fx>= (fx* sw max-h) (fx* sh max-w))
+                    (thumb-png data pbud max-w (scale-dim sh max-w sw max-h) flim plim))
+                   (t (thumb-png data pbud (scale-dim sw max-h sh max-w) max-h flim plim)))))))
+           ((jpeg webp gif bmp) (res/Err "media: unsupported-budget"))
+           (else (res/Err "media: unsupported image format"))))))))
