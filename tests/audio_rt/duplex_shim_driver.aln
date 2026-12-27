@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/duplex_shim_driver.aln -- Pure-Alien section 8.5 full-duplex certification suite
 ;;; exercising CoreAudio duplex, Android AAudio duplex, lock-free SPSC FIFOs, and live W9 PFDAF AEC.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked with
-;;; the minimal C ABI/vtable/pthread bridge in tests/audio_rt/duplex_shim_test.c.
+;;; the Pure-Alien vtable and pthread bridge in tests/audio_rt/bridges/duplex_shim_bridge.aln.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
@@ -111,7 +111,7 @@
 (def- b-slab-free ((is-w9 i64) (s int) (ml i64)) -> i64 !ffi
   (progn (c-slab-free s (if (fx= is-w9 0) 16400 (c-w9-sbytes)) ml) 0))
 
-;; Pure-Alien ABI-locked struct sizes (verified by _Static_assert in duplex_shim_test.c).
+;; Pure-Alien ABI-locked struct sizes (pinned by _Static_assert in the runner header boundary).
 (def- b-sizeof ((w i64)) -> i64
   (cond ((fx= w 0) 384) ((fx= w 1) 96) ((fx= w 2) 48) ((fx= w 3) 320)
         ((fx= w 4) 112) ((fx= w 5) 400) ((fx= w 6) 336) (t 0)))
@@ -221,7 +221,7 @@
     (b-rt-scope 0)
     rc))
 
-;; Read all 13 fields of `adsp_aa_duplex_account` into `out13` via C relaxed atomic loads.
+;; Read all 13 fields of `adsp_aa_duplex_account` into `out13` via Typed Alien-S relaxed atomic loads.
 (def- b-aa-acct ((a int) (out13 int)) -> i64 !ffi
   (if (or (= a 0) (= out13 0)) 0 (progn (b-aa-acct-raw a out13) 0)))
 

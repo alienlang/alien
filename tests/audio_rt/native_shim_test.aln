@@ -76,7 +76,7 @@
           (progn (print-err (cat "[FAIL] compile " rel ":\n" (at r 1) (at r 2))) nil))))))
 
 ;; Compile `tests/audio_rt/audio_test_cb_s.aln` under `--alien-s --hidden --allow-fp-simd --verify-ir` with its
-;; `--emit-header` (included by the C bridge, so prototype drift fails the build), and audit the object:
+;; `--emit-header` (pinned by the header boundary, so prototype drift fails the build), and audit the object:
 ;; 0 UND symbols, 0 `.rodata` constant-pool sections, and 0 `__atomic_*` references.
 (def- compile-cb-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let* ((tgt (host-alien-target))
@@ -109,15 +109,185 @@
          (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
     (if (fx= (at r 0) 0) (fx= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
 
-;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaf objects + thin C bridge.
-(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (cb-obj str)
+;; The generated public-header boundary, compiled in every mode's clang invocation so
+;; the sanitizer flag and inlines get that mode's instrumentation. It holds only what
+;; Alien can't spell against the C headers: _Static_assert layout and constant pins,
+;; _Generic signature pins for the Alien-S leaves the bridge calls, the kernel-vtable
+;; macro, and static-inline thunks. Offsets for bridge-owned blocks aren't here because
+;; the bridge defines them; every header offset the driver or bridge hard-codes is.
+(def- header-boundary-source () -> str
+  (cat
+    "#define _POSIX_C_SOURCE 200809L\n"
+    "#include <pthread.h>\n"
+    "#include <stddef.h>\n"
+    "#include <stdint.h>\n"
+    "#include \"adsp_abi.h\"\n"
+    "#include \"apple/adsp_coreaudio.h\"\n"
+    "#include \"apple/adsp_coreaudio_duplex.h\"\n"
+    "#include \"android/adsp_aaudio.h\"\n"
+    "#include \"android/adsp_aaudio_duplex.h\"\n"
+    "#include \"native/adsp_fifo.h\"\n"
+    "#include \"native/adsp_gate.h\"\n"
+    "#include \"native/adsp_swap_rack.h\"\n"
+    "#include \"audio_test_cb_s.h\"\n"
+    "ADSP_DECLARE_KERNEL(adsp_w1_gain_mix);\n"
+    "#define OF(T, f, v) (offsetof(struct T, f) == (v))\n"
+    "_Static_assert(sizeof(struct adsp_shim_stats) == 96 && sizeof(struct adsp_spsc_fifo) == 384 &&\n"
+    "  sizeof(struct adsp_aa_duplex_ctx) == 400 && sizeof(struct adsp_aa_duplex_account) == 112 &&\n"
+    "  sizeof(struct adsp_ca_duplex_ctx) == 320 && sizeof(struct adsp_ca_duplex_stats) == 48 &&\n"
+    "  sizeof(struct adsp_swap_rack) == 496 && sizeof(struct adsp_event) == 24 &&\n"
+    "  OF(adsp_ca_manager, active_ctx, 136) && OF(adsp_ca_manager, retired_ctx, 152) &&\n"
+    "  OF(adsp_ca_manager, slab, 160) && OF(adsp_ca_manager, failed, 200) &&\n"
+    "  OF(adsp_ca_manager, prod_gate, 32) && OF(adsp_ca_manager, stats, 40) &&\n"
+    "  OF(adsp_aa_manager, active_ctx, 208) && OF(adsp_aa_manager, retired_ctx, 224) &&\n"
+    "  OF(adsp_aa_manager, slab, 232) && OF(adsp_aa_manager, failed, 280) &&\n"
+    "  OF(adsp_aa_manager, prod_gate, 64) && OF(adsp_ca_ctx, extra_out_buf, 216) &&\n"
+    "  OF(adsp_ca_ctx, last_frame0_gap, 248) && OF(adsp_aa_ctx, teardown_req, 12) &&\n"
+    "  OF(adsp_aa_ctx, max_frames, 192) && OF(adsp_aa_ctx, last_frame0_gap, 232) &&\n"
+    "  OF(adsp_ca_duplex_ctx, ts_baseline_valid, 292) && OF(adsp_ca_duplex_stats, ts_discontinuities, 24) &&\n"
+    "  OF(adsp_aa_duplex_account, discarded_resync_frames, 56) && OF(adsp_swap_rack, active_idx, 416) &&\n"
+    "  OF(adsp_swap_rack, swaps_completed, 456) && OF(adsp_ca_manager, slab_bytes, 168) &&\n"
+    "  OF(adsp_ca_manager, slab_mlocked, 176) && OF(adsp_ca_manager, stats.restarts, 120) &&\n"
+    "  OF(adsp_aa_manager, slab_bytes, 240) && OF(adsp_aa_manager, slab_mlocked, 248) &&\n"
+    "  OF(adsp_aa_ctx, sample_rate, 196) && OF(adsp_ca_ctx, extra_out_chans, 224) &&\n"
+    "  OF(adsp_ca_duplex_ctx, last_frame0_valid, 296) && OF(adsp_shim_stats, callbacks_rejected_unready, 8) &&\n"
+    "  OF(adsp_shim_stats, chunk_errors, 48) && OF(adsp_shim_stats, ts_discontinuities, 56) &&\n"
+    "  OF(adsp_shim_stats, frames_rendered, 72) && OF(adsp_shim_stats, restarts, 80) &&\n"
+    "  OF(adsp_shim_stats, min_callback_frames, 88) && OF(adsp_shim_stats, max_callback_frames, 92) &&\n"
+    "  OF(adsp_swap_rack, swap_errors, 464) && OF(adsp_swap_rack, xfade_samples_rendered, 472) &&\n"
+    "  OF(adsp_swap_rack, process_errors, 488) && sizeof(struct adsp_aa_input_ops) == 32 &&\n"
+    "  OF(adsp_aa_input_ops, get_xrun_count, 16) && OF(adsp_aa_duplex_ctx, gate, 0) &&\n"
+    "  OF(adsp_ca_duplex_ctx, gate, 0) && OF(adsp_spsc_fifo, cap_frames, 8) &&\n"
+    "  OF(adsp_spsc_fifo, chans, 12) && OF(adsp_spsc_fifo, mask, 16) &&\n"
+    "  OF(adsp_spsc_fifo, wr_idx, 128) && OF(adsp_spsc_fifo, rd_idx, 256) &&\n"
+    "  ADSP_AA_STATE_CLOSED == 12 && ADSP_AA_STATE_DISCONNECTED == 13 &&\n"
+    "  sizeof(struct adsp_kernel_vtable) == 144 && OF(adsp_kernel_vtable, abi_version, 0) &&\n"
+    "  OF(adsp_kernel_vtable, layout_hash, 8) && OF(adsp_kernel_vtable, slab_bytes, 16) &&\n"
+    "  OF(adsp_kernel_vtable, slab_align, 24) && OF(adsp_kernel_vtable, max_frames, 32) &&\n"
+    "  OF(adsp_kernel_vtable, channels_in, 40) && OF(adsp_kernel_vtable, channels_out, 48) &&\n"
+    "  OF(adsp_kernel_vtable, latency_frames, 56) && OF(adsp_kernel_vtable, ring_capacity, 64) &&\n"
+    "  OF(adsp_kernel_vtable, init, 72) && OF(adsp_kernel_vtable, param_set, 80) &&\n"
+    "  OF(adsp_kernel_vtable, table_set, 88) && OF(adsp_kernel_vtable, bank_set, 96) &&\n"
+    "  OF(adsp_kernel_vtable, prefault, 104) && OF(adsp_kernel_vtable, position, 112) &&\n"
+    "  OF(adsp_kernel_vtable, ring_push_n, 120) && OF(adsp_kernel_vtable, process, 128) &&\n"
+    "  OF(adsp_kernel_vtable, process_interleaved, 136) && sizeof(pthread_t) == 8 &&\n"
+    "  OF(adsp_event, kind, 0) && OF(adsp_event, when, 8) &&\n"
+    "  OF(adsp_event, value, 16) && sizeof(struct adsp_ca_buffer) == 16 &&\n"
+    "  OF(adsp_ca_buffer, data, 8) && sizeof(struct adsp_ca_buffer_list) == 16 &&\n"
+    "  OF(adsp_ca_buffer_list, buffers, 8) && OF(adsp_ca_ctx, gate, 0) &&\n"
+    "  OF(adsp_ca_ctx, test_hook, 264) && OF(adsp_ca_ctx, test_hook_user, 272) &&\n"
+    "  OF(adsp_aa_ctx, gate, 0) && OF(adsp_aa_ctx, test_hook, 248) &&\n"
+    "  OF(adsp_aa_ctx, test_hook_user, 256) && sizeof(struct adsp_ca_manager) == 208 &&\n"
+    "  sizeof(struct adsp_aa_manager) == 288 && sizeof(struct adsp_ca_platform_ops) == 32 &&\n"
+    "  OF(adsp_ca_platform_ops, user, 0) && OF(adsp_ca_platform_ops, create_and_start, 8) &&\n"
+    "  OF(adsp_ca_platform_ops, stop_unit, 16) && OF(adsp_ca_platform_ops, dispose_unit, 24) &&\n"
+    "  sizeof(struct adsp_aa_platform_ops) == 64 && OF(adsp_aa_platform_ops, user, 0) &&\n"
+    "  OF(adsp_aa_platform_ops, open_stream, 8) && OF(adsp_aa_platform_ops, start_stream, 16) &&\n"
+    "  OF(adsp_aa_platform_ops, get_state, 24) && OF(adsp_aa_platform_ops, request_stop, 32) &&\n"
+    "  OF(adsp_aa_platform_ops, wait_for_state_change, 40) && OF(adsp_aa_platform_ops, close_stream, 48) &&\n"
+    "  OF(adsp_aa_platform_ops, get_xrun_count, 56) && sizeof(struct adsp_aa_stream_info) == 36 &&\n"
+    "  OF(adsp_aa_stream_info, format, 0) && OF(adsp_aa_stream_info, sample_rate, 4) &&\n"
+    "  OF(adsp_aa_stream_info, channel_count, 8) && OF(adsp_aa_stream_info, buffer_capacity, 24) &&\n"
+    "  OF(adsp_aa_input_ops, user, 0) && OF(adsp_aa_input_ops, read_nonblocking, 8) &&\n"
+    "  ADSP_OK == 0 && ADSP_ERR_ARG == -2 &&\n"
+    "  ADSP_EV_PARAM == 1 && ADSP_EV_FLAG_SINGLE == 0 &&\n"
+    "  ADSP_CA_OK == 0 && ADSP_CA_ACTION_OUTPUT_IS_SILENCE == 16 &&\n"
+    "  ADSP_CA_HOOK_AFTER_ADMIT == 1 && ADSP_AA_HOOK_AFTER_ADMIT == 1 &&\n"
+    "  ADSP_AA_STATE_OPEN == 2 && ADSP_AA_STATE_STARTED == 4 &&\n"
+    "  ADSP_AA_STATE_STOPPED == 10 && ADSP_AA_FORMAT_PCM_FLOAT == 2,\n"
+    "  \"native shim ABI layout mismatch\");\n"
+    "#define PIN(f, T) _Static_assert(_Generic(&f, T: 1, default: 0), #f \" signature drift\");\n"
+    "PIN(atcb_u32_0, int64_t (*)(void))\n"
+    "PIN(atcb_u32_1, int64_t (*)(void))\n"
+    "PIN(atcb_u32_2, int64_t (*)(void))\n"
+    "PIN(atcb_u32_3, int64_t (*)(void))\n"
+    "PIN(atcb_u32_8, int64_t (*)(void))\n"
+    "PIN(atcb_u32_16, int64_t (*)(void))\n"
+    "PIN(atcb_u32_17, int64_t (*)(void))\n"
+    "PIN(atcb_u32_32, int64_t (*)(void))\n"
+    "PIN(atcb_u32_64, int64_t (*)(void))\n"
+    "PIN(atcb_u32_128, int64_t (*)(void))\n"
+    "PIN(atcb_u32_huge, int64_t (*)(void))\n"
+    "PIN(atcb_hash_dup, int64_t (*)(void))\n"
+    "PIN(atcb_dmi_xrun, int64_t (*)(const uint32_t *, int64_t))\n"
+    "PIN(atcb_aa_gstate, int64_t (*)(const uint32_t *, int64_t))\n"
+    "PIN(atcb_aa_start, int64_t (*)(uint32_t *, int64_t))\n"
+    "PIN(atcb_aa_rstop, int64_t (*)(uint32_t *, int64_t))\n"
+    "PIN(atcb_aa_close, int64_t (*)(uint32_t *, int64_t))\n"
+    "PIN(atcb_ok4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
+    "PIN(atcb_bs, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
+    "PIN(atcb_err_pos4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
+    "PIN(atcb_err_unst4, int64_t (*)(int64_t, int64_t, int64_t, int64_t))\n"
+    "PIN(atcb_ok1, int64_t (*)(int64_t))\n"
+    "PIN(atcb_ok3, int64_t (*)(int64_t, int64_t, double))\n"
+    "PIN(atcb_rp, int64_t (*)(int64_t, int64_t, int64_t))\n"
+    "PIN(atcb_err_unst2, int64_t (*)(int64_t, int64_t))\n"
+    "PIN(atcb_pos_zero, int64_t (*)(int64_t, uint32_t *))\n"
+    "PIN(atcb_zero_8, int64_t (*)(uint64_t *, int64_t))\n"
+    "PIN(atcb_zero_ilv2, int64_t (*)(int64_t, int64_t, float *, int64_t))\n"
+    "PIN(atcb_dmi_read, int64_t (*)(uint32_t *, int64_t, float *, int64_t))\n"
+    "PIN(atcb_aa_wait, int64_t (*)(uint64_t *, int64_t, int64_t, uint32_t *, int64_t))\n"
+    "PIN(atcb_fill2, int64_t (*)(float *, float *, int64_t, float, float))\n"
+    "PIN(atcb_swap_ip, int64_t (*)(const float *, const float *, float *, float *, int64_t, int64_t))\n"
+    "PIN(atcb_ds_proc, int64_t (*)(uint32_t *, const float *, float *, float *, int64_t))\n"
+    "PIN(atcb_add_q2, int64_t (*)(float *, float *, int64_t))\n"
+    "PIN(atcb_add_qn, int64_t (*)(float *, int64_t))\n"
+    "PIN(atcb_val_spy, int64_t (*)(float *, uint32_t *, const float *, const float *, float *, float *, int64_t))\n"
+    "PIN(atcb_fill1, int64_t (*)(float *, int64_t, float))\n"
+    "void ns_base_vt(struct adsp_kernel_vtable *o) { *o = (struct adsp_kernel_vtable)ADSP_KERNEL_VTABLE(adsp_w1_gain_mix); }\n"
+    "#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)\n"
+    "int32_t ns_is_sanitized(void) { return 1; }\n"
+    "#elif defined(__has_feature)\n"
+    "int32_t ns_is_sanitized(void) { return __has_feature(address_sanitizer) || __has_feature(thread_sanitizer); }\n"
+    "#else\n"
+    "int32_t ns_is_sanitized(void) { return 0; }\n"
+    "#endif\n"
+    "int32_t ns_gate_op(struct adsp_gate *g, int32_t op) {\n"
+    "  return !g ? -1 : op == 0 ? (adsp_gate_publish_ready(g), 0) : (op == 1 ? adsp_gate_open(g) : (op == 2 ? (adsp_gate_mark_gap(g), 0) : adsp_gate_close_and_wait(g, 10000000ull)));\n"
+    "}\n"
+    "uint32_t ns_sr_act_lat(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_latency(r); }\n"
+    "uint32_t ns_sr_act_idx(const struct adsp_swap_rack *r) { return adsp_swap_rack_active_idx(r); }\n"
+    "uint32_t ns_sr_state(const struct adsp_swap_rack *r) { return adsp_swap_rack_state(r); }\n"))
+
+;; Compile the Pure-Alien bridge library and its Typed Alien-S atomics, then write
+;; the generated header boundary. ThreadSanitizer links use the atomics copy built
+;; with --tsan-atomics.
+(def- compile-bridge-objs ((root str) (tmp str)) -> (? (list str)) (!io !fs !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((bridge (sh/path-join tmp "nsb_bridge.o"))
+             (atom (sh/path-join tmp "audio_bridge_atomic.o"))
+             (atom-tsan (sh/path-join tmp "audio_bridge_atomic_tsan.o"))
+             (hdr (sh/path-join tmp "nsb_header_boundary.c"))
+             (_ (write-file hdr (header-boundary-source)))
+             (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                    "-O2" "--lib" "--lib-prefix" "nsb_" "--strict-types" "--verify-ir" "--caps" "ffi"
+                                    "--target" tgt "--file" (sh/path-join root "tests/audio_rt/bridges/native_shim_bridge.aln")
+                                    "--out-obj" bridge) ""))
+             (ra (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
+                                    "--verify-ir" "--target" tgt
+                                    "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
+                                    "--out-obj" atom) ""))
+             (rt (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--allow-static-mut"
+                                    "--verify-ir" "--tsan-atomics" "--target" tgt
+                                    "--file" (sh/path-join root "tests/audio_rt/bridges/audio_bridge_atomic_s.aln")
+                                    "--out-obj" atom-tsan) ""))
+             )
+        (if (and (fx= (at rb 0) 0) (fx= (at ra 0) 0) (fx= (at rt 0) 0))
+          (list bridge atom atom-tsan hdr)
+          (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
+
+;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaves + Pure-Alien bridge + header boundary.
+(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (cb-obj str) (xtra (list str))
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj shim-obj cb-obj
+           (srcs (list drv-obj leaf-obj shim-obj cb-obj (at xtra 0)
+                       (if (equal tag "tsan") (at xtra 2) (at xtra 1))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c")
@@ -125,7 +295,7 @@
                        (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_duplex.c")
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
-                       (sh/path-join root "tests/audio_rt/native_shim_test.c")
+                       (at xtra 3)
                        ksrc))
            (cc-cmd (append (list clang "-std=c11" "-O2" "-DADSP_SWAP_USE_SHIM_S=1" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp))
                            (append extra-cc (append srcs (list "-pthread" "-lm" "-o" bin)))))
@@ -644,23 +814,24 @@
                         (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
                         (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
+                        (xtra (compile-bridge-objs root abs-tmp))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
                         (r-cap (if (or (null leaf-obj) (null shim-obj)) 1 (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj)))
                         (r-fp (if (null shim-obj) 1 (run-fp-leaf-parity clang root abs-tmp shim-obj)))
-                        (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
-                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj "rt_interpose"
+                        (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "rt_interpose"
                                                      (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
                                                            (cat "-Wl,-rpath," abs-tmp))
                                                      so-path)))
-                        (r-ub (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
-                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj "ubsan_trap"
+                        (r-ub (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "ubsan_trap"
                                                     (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                         (r-vg (if (fx= r-ub 0) (run-valgrind (sh/path-join abs-tmp "shim_ubsan_trap")) 1))
-                        (r-asan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj "asan_ubsan"
+                        (r-asan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "asan_ubsan"
                                                       (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "")))
-                        (r-tsan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj "tsan"
+                        (r-tsan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "tsan"
                                                       (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
                                   (if (or (null leaf-obj) (null shim-obj)) 1

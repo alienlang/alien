@@ -1,6 +1,7 @@
-;;; Shared freestanding zero-GC Typed Alien-S test kernel callbacks for audio_rt C-ABI bridges
+;;; Shared freestanding zero-GC Typed Alien-S test kernel callbacks for the audio_rt bridges
 ;;; (`tests/audio_rt/audio_test_cb_s.aln`; zero GC, zero libc, zero UND, zero `.rodata`, STV_HIDDEN).
-;;; Compiled with `--alien-s --hidden --allow-fp-simd`; C bridges `-include` its `--emit-header` prototypes.
+;;; Compiled with `--alien-s --hidden --allow-fp-simd`. Each runner header boundary includes its
+;;; `--emit-header` output and pins every leaf signature the bridge calls.
 
 ;; Return constant 0u.
 (def atcb_u32_0 () -> i64 (return 0))
@@ -246,4 +247,43 @@
       (ptr-put-f32! o0 i (f32+ (f32* 0.5 (ptr-load-f32 in0 i)) 0.01))
       (set! i (+ i 1))))
   (if (and (>= nan_at 0) (< nan_at n)) (ptr-put-f32! o0 nan_at (bits->f32 2143289344)))
+  (return 0))
+
+;; Add 0.25f to both output channels for n frames; return ADSP_OK (0).
+(def atcb_add_q2 ((o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (ptr-put-f32! o0 f (f32+ (ptr-load-f32 o0 f) 0.25))
+      (ptr-put-f32! o1 f (f32+ (ptr-load-f32 o1 f) 0.25))
+      (set! f (+ f 1))))
+  (return 0))
+
+;; Add 0.25f to n interleaved floats; return ADSP_OK (0).
+(def atcb_add_qn ((o (ptr f32 mut)) (n i64)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (ptr-put-f32! o f (f32+ (ptr-load-f32 o f) 0.25))
+      (set! f (+ f 1))))
+  (return 0))
+
+;; Validity spy: record i3 in spy[0..512) through the count word, then write
+;; o0 = i0 + 10.0f * i3 and o1 = 77.0f for n frames.
+(def atcb_val_spy ((spy (ptr f32 mut)) (cnt (ptr u32 mut)) (i0 (ptr f32)) (i3 (ptr f32))
+                   (o0 (ptr f32 mut)) (o1 (ptr f32 mut)) (n i64)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (let ((c i64 (ptr-load-u32 cnt 0)))
+        (if (< c 512)
+          (progn (ptr-put-f32! spy c (ptr-load-f32 i3 f)) (ptr-put-u32! cnt 0 (+ c 1)))))
+      (ptr-put-f32! o0 f (f32+ (ptr-load-f32 i0 f) (f32* 10.0 (ptr-load-f32 i3 f))))
+      (ptr-put-f32! o1 f 77.0)
+      (set! f (+ f 1))))
+  (return 0))
+
+;; Fill n floats with v; return ADSP_OK (0).
+(def atcb_fill1 ((o (ptr f32 mut)) (n i64) (v f32)) -> i64
+  (let ((f i64 0))
+    (while (< f n)
+      (ptr-put-f32! o f v)
+      (set! f (+ f 1))))
   (return 0))

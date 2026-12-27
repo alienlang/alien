@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/native_shim_driver.aln -- Pure-Alien comprehensive section 8.1, 8.2, 8.5, 8.6,
 ;;; and lock-free hot-swap rack (`adsp_swap_rack`) certification suite against a real Alien kernel.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
-;;; with the minimal C ABI/vtable/pthread bridge in tests/audio_rt/native_shim_test.c.
+;;; with the Pure-Alien vtable and pthread bridge in tests/audio_rt/bridges/native_shim_bridge.aln.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
@@ -197,7 +197,7 @@
         (c-free ts)
         0))))
 
-;; Pure-Alien ABI-locked struct sizes (verified by _Static_assert in native_shim_test.c).
+;; Pure-Alien ABI-locked struct sizes (pinned by _Static_assert in the runner header boundary).
 (def- b-sizeof ((w i64)) -> i64
   (cond ((fx= w 0) 96) ((fx= w 1) 384) ((fx= w 2) 400) ((fx= w 3) 112)
         ((fx= w 4) 320) ((fx= w 5) 48) ((fx= w 6) 496) ((fx= w 7) 8) (t 0)))

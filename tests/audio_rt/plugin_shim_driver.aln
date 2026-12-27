@@ -4,8 +4,9 @@
 ;;; and WASAPI mock COM vtable harness (shared, exclusive, discontinuity flags, validity gate gap).
 ;;; CLAP events, process blocks, audio buffers, descriptors, memory/hostile streams, AUv3 event chains, and
 ;;; WASAPI COM mocks (`ffi-callback` vtables) are built here in foreign memory, and the CLAP `.so` is driven directly
-;;; (`dlopen`/`dlsym` + `call-c-fn` over entry/factory/plugin/params/state vtables); `plugin_shim_test.c` keeps only
-;;; the layout `_Static_assert`s plus the static-inline, RT event-list, kernel-vtable, and pthread race thunks.
+;;; (`dlopen`/`dlsym` + `call-c-fn` over entry/factory/plugin/params/state vtables). The Pure-Alien
+;;; `plugin_shim_bridge.aln` holds the RT event list, kernel vtables, and pthread race, while the
+;;; runner generates only the layout assertions and AUv3 static-inline thunks.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
@@ -37,7 +38,7 @@
 (extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
 (extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
 (extern-c s-auv3-locked "ps_auv3_locked" ((ad c-ptr) (mode i32) (ts i64) (nf u32) (ol c-ptr)) -> i32)
-;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets pinned in C) ----
+;; ---- Direct CLAP entry/factory/plugin/extension vtable calls via `call-c-fn` (LP64 offsets pinned by the runner header boundary) ----
 
 ;; Release a `b-clap-open` handle `{dl@0, entry@8, factory@16, clap_host_t@24, host name@112}` (NULL-safe).
 (def- b-clap-close ((h int)) -> i64 !ffi
@@ -159,7 +160,7 @@
   (ffi-write-ptr pb 32 (ffi-ptr-add pb 96)) (ffi-write-i32 pb 44 1)
   0)
 
-;; Attach `n` event header pointers `items` to process block `pb` through the C RT event-list thunks.
+;; Attach `n` event header pointers `items` to process block `pb` through the bridge RT event-list callbacks.
 (def- proc-events ((pb int) (items int) (n i64)) -> i64 !ffi
   (ffi-write-ptr pb 200 items) (ffi-write-i32 pb 208 n)
   (ffi-write-ptr pb 176 (ffi-ptr-add pb 200)) (s-ev-bind (ffi-ptr-add pb 176))

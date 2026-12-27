@@ -1,0 +1,123 @@
+;;; tests/audio_rt/bridges/plugin_shim_bridge.aln -- Pure-Alien bridge for plugin_shim_driver.aln.
+;;; Built as a `--lib` object so its RT event-list callbacks, fault-injecting kernel
+;;; wrapper, and paused-race pthread can run on foreign threads. The runner generates
+;;; only the public-header boundary: layout assertions, kernel-vtable macros, private
+;;; offsets, and the AUv3 static-inline lifecycle thunks.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
+(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
+(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(extern-c ab-ld32-seq "ab_ld32_seq" ((p c-ptr)) -> i64)
+(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c ab-st32-seq "ab_st32_seq" ((p c-ptr) (v i64)) -> i64)
+(extern-c hdr-base-vt "ps_base_vt" ((k i32) (out c-ptr)) -> void)
+(extern-c c-w3-rp "adsp_w3_synth64_ring_push_n" ((s c-ptr) (e c-ptr) (n u32)) -> i32)
+(extern-c c-set-hook "adsp_clap_set_load_hook" ((p c-ptr) (fn c-ptr) (u c-ptr)) -> void)
+
+;; Context block: fault flag at 0, then three 144-byte kernel vtables at 16. The
+;; driver thread creates it before any callback can run, and the atomic slot keeps
+;; it reachable for the valgrind leak check.
+(def- ctx () -> int !ffi
+  (let ((c (ab-ctx-get)))
+    (if (not (= c 0))
+      c
+      (let ((n (c-calloc 1 448)))
+        (if (not (= n 0)) (ab-ctx-set n))
+        n))))
+
+;; RT input-event list over the driver's `{items, count}` block. These callbacks run
+;; inside process(), so they only read foreign memory and never allocate.
+(def- ev-size ((l int)) -> i64 !ffi
+  (ffi-read-u32 (ffi-read-ptr l 0) 8))
+(def- ev-get ((l int) (i i64)) -> int !ffi
+  (let ((t (ffi-read-ptr l 0)))
+    (if (fx< i (ffi-read-u32 t 8)) (ffi-read-ptr (ffi-read-ptr t 0) (fx* i 8)) 0)))
+
+;; Bind the size and get slots (offsets 8 and 16) of a clap_input_events_t.
+(def ps-ev-bind ((in int)) -> i64 !ffi
+  (ctx)
+  (ffi-write-ptr in 8 (ffi-callback ev-size ((l c-ptr)) -> u32))
+  (ffi-write-ptr in 16 (ffi-callback ev-get ((l c-ptr) (i u32)) -> c-ptr))
+  0)
+
+;; Fault-injecting synth ring push: ADSP_ERR_FULL (-3) while the flag is set.
+(def- w3-fault-rp ((s int) (e int) (n i64)) -> i64 !ffi
+  (if (not (fx= (ab-ld32-acq (ctx)) 0)) -3 (c-w3-rp s e n)))
+
+;; Set or clear the ring-push fault with a sequentially consistent store.
+(def ps-set-fail-rp ((on i64)) -> i64 !ffi
+  (let ((c (ctx)))
+    (if (not (= c 0)) (ab-st32-seq c (fxand on 4294967295)))
+    0))
+
+;; Kernel vtables: 0 is the biquad, 1 is the synth, and 2 is the synth with the
+;; fault-injecting ring push at slot 15. Like the old bridge, every call rebuilds
+;; all three from the header macros, so a caller can't mutate a later test's table.
+(def ps-vt ((k i64)) -> int !ffi
+  (let ((c (ctx)))
+    (if (= c 0)
+      0
+      (progn
+        (hdr-base-vt 0 (+ c 16))
+        (hdr-base-vt 1 (+ c 160))
+        (hdr-base-vt 1 (+ c 304))
+        (ffi-write-ptr c 424 (ffi-callback w3-fault-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+        (if (or (fx< k 0) (fx> k 2)) 0 (+ c (fx+ 16 (fx* k 144))))))))
+
+;; Spin until the release word at offset 20 is set.
+(def- wait-rel ((r int)) -> i64 !ffi
+  (if (fx= (ab-ld32-acq (+ r 20)) 0) (wait-rel r) 0))
+
+;; Load hook: publish the hit, then park the audio thread until main releases it.
+(def- race-hook ((r int)) -> i64 !ffi
+  (ab-st32-rel (+ r 16) 1)
+  (wait-rel r))
+
+;; Audio pthread: run plugin process (slot 72) and publish its status.
+(def- race-thread ((r int)) -> int !ffi
+  (let* ((p (ffi-read-ptr r 0))
+         (st (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (ffi-read-ptr p 72) p (ffi-read-ptr r 8))))
+    (ab-st32-rel (+ r 28) (fxand st 4294967295))
+    (ab-st32-rel (+ r 24) 1)
+    0))
+
+;; Spin until the hook hits or the thread finishes without it.
+(def- wait-hit ((r int)) -> i64 !ffi
+  (if (and (fx= (ab-ld32-acq (+ r 16)) 0) (fx= (ab-ld32-acq (+ r 24)) 0)) (wait-hit r) 0))
+
+;; Read a signed status from an atomic word.
+(def- race-status ((r int)) -> i64 !ffi
+  (let ((v (ab-ld32-seq (+ r 28))))
+    (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+;; Paused load-before-enter race. The audio pthread parks in the load hook while
+;; main deactivates the plugin (slot 40), then main releases and joins it.
+(def ps-clap-pause-race ((p int) (pr int)) -> i64 !ffi
+  (let ((r (c-calloc 1 40)))
+    (if (= r 0)
+      -1
+      (progn
+        (ffi-write-ptr r 0 p) (ffi-write-ptr r 8 pr) (ffi-write-i32 r 28 -1)
+        (c-set-hook p (ffi-callback race-hook ((u c-ptr)) -> void) r)
+        (if (not (fx= (c-create (+ r 32) 0 (ffi-callback race-thread ((u c-ptr)) -> c-ptr) r) 0))
+          (progn (c-set-hook p 0 0) (c-free r) -1)
+          (progn
+            (wait-hit r)
+            (let* ((hit (ab-ld32-acq (+ r 16)))
+                   (_ (if (not (fx= hit 0))
+                        (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p)))
+                   (_r (ab-st32-rel (+ r 20) 1))
+                   (jrc (c-join (ffi-read-u64 r 32) 0))
+                   (_h (c-set-hook p 0 0))
+                   (st (if (and (not (fx= hit 0)) (fx= jrc 0)) (race-status r) -1)))
+              (c-free r)
+              st)))))))
+
+(export-c "ps_ev_bind" ps-ev-bind ((in c-ptr)) -> void)
+(export-c "ps_set_fail_rp" ps-set-fail-rp ((on i32)) -> void)
+(export-c "ps_vt" ps-vt ((k i32)) -> c-ptr)
+(export-c "ps_clap_pause_race" ps-clap-pause-race ((p c-ptr) (pr c-ptr)) -> i32)

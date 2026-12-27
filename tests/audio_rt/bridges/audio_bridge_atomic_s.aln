@@ -1,0 +1,58 @@
+;;; tests/audio_rt/bridges/audio_bridge_atomic_s.aln -- Typed Alien-S atomics and context slot for the
+;;; Pure-Alien audio test bridges. The runners compile a second copy with --tsan-atomics for
+;;; ThreadSanitizer links, so every cross-thread flag and atomic counter read in a bridge
+;;; reaches TSan through the standard C11 hooks instead of running uninstrumented.
+
+(static-i64 g-ab-ctx 0 :atomic)
+
+;; Publish the bridge context block with release ordering.
+(def ab_ctx_set ((p i64)) -> i64
+  (static-atomic-store-rel! g-ab-ctx p)
+  (return 0))
+
+;; Load the bridge context block with acquire ordering, or 0 before the driver publishes it.
+(def ab_ctx_get () -> i64
+  (return (static-atomic-load-acq g-ab-ctx)))
+
+;; Acquire load of the 32-bit word at p.
+(def ab_ld32_acq ((p (ptr u32))) -> i64
+  (return (atomic-load-acq-u32 p 0)))
+
+;; Relaxed load of the 32-bit word at p.
+(def ab_ld32_rlx ((p (ptr u32))) -> i64
+  (return (atomic-load-u32 p 0 :relaxed)))
+
+;; Release store of v to the 32-bit word at p.
+(def ab_st32_rel ((p (ptr u32 mut)) (v i64)) -> i64
+  (atomic-store-rel-u32! p 0 v)
+  (return 0))
+
+;; Sequentially consistent store of v to the 32-bit word at p.
+(def ab_st32_seq ((p (ptr u32 mut)) (v i64)) -> i64
+  (atomic-store-u32! p 0 v :seq-cst)
+  (return 0))
+
+;; Relaxed fetch-add on the 32-bit word at p, returning the previous value.
+(def ab_xadd32_rlx ((p (ptr u32 mut)) (d i64)) -> i64
+  (return (atomic-xadd-u32! p 0 d :relaxed)))
+
+;; Acquire load of the 64-bit word at p.
+(def ab_ld64_acq ((p (ptr u64))) -> i64
+  (return (atomic-load-acq-u64 p 0)))
+
+;; Relaxed load of the 64-bit word at p.
+(def ab_ld64_rlx ((p (ptr u64))) -> i64
+  (return (atomic-load-u64 p 0 :relaxed)))
+
+;; Release store of v to the 64-bit word at p.
+(def ab_st64_rel ((p (ptr u64 mut)) (v i64)) -> i64
+  (atomic-store-rel-u64! p 0 v)
+  (return 0))
+
+;; Relaxed fetch-add on the 64-bit word at p, returning the previous value.
+(def ab_xadd64_rlx ((p (ptr u64 mut)) (d i64)) -> i64
+  (return (atomic-xadd-u64! p 0 d :relaxed)))
+
+;; Sequentially consistent load of the 32-bit word at p.
+(def ab_ld32_seq ((p (ptr u32))) -> i64
+  (return (atomic-load-u32 p 0 :seq-cst)))
