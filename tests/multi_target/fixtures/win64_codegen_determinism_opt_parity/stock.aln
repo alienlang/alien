@@ -1,0 +1,5 @@
+;;; Codegen determinism program for the stock runtime. Run it with one argument, 0.
+(import detopt_program :as p)
+
+;; Run the shared program and nothing else, so its output is the reference for every other build.
+(def xa-cli-main () -> i64 (!io !try !actors) (p/finish (p/run-shared (p/key-arg))))

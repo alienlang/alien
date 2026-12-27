@@ -1,0 +1,150 @@
+;;; Integer and float edge cases for the codegen determinism program.
+;;;
+;;; Every operand comes from a word that the command line could have changed, so each operation runs on the target at
+;;; every optimization level. Doubles are printed by their IEEE bits. That matters most here, because a level that
+;;; contracted a product and a sum, flushed a subnormal or lost the sign of zero would otherwise print the same
+;;; decimal as a correct one.
+
+(module detopt_numeric
+  (export numeric-cases numeric-digest)
+
+  (import detopt_show :as w)
+
+  ;; ---- Integers ----
+
+  ;; Words at the edges of 64 bits, plus a few with no structure at all.
+  (def- words () -> (list str)
+    (list "0" "1" "ffffffffffffffff" "8000000000000000" "7fffffffffffffff" "aaaaaaaaaaaaaaaa" "5555555555555555"
+      "0123456789abcdef" "fedcba9876543210" "00000000ffffffff" "ffffffff00000000"))
+
+  ;; Every word operation on one word.
+  (def- word-row ((key int) (h str)) -> any
+    (let ((x (w/word key h)) (y (w/word key "9e3779b97f4a7c15")))
+      (list h (w/hex (u64+ x y)) (w/hex (u64- x y)) (w/hex (u64* x y)) (w/hex (u64-and x y)) (w/hex (u64-or x y))
+        (w/hex (u64-xor x y)) (w/hex (u64-shl x 13)) (w/hex (u64-shr x 13)) (w/hex (u64-rotl x 23)) (w/hex (u64-rotr x 23))
+        (w/hex (u64-not x)) (w/hex (u64-shl x 63)) (w/hex (u64-shr x 63)))))
+
+  ;; Rows for every edge word.
+  (def- word-rows ((key int) (hs (list str))) -> (list any)
+    (if (null hs) nil (cons (word-row key (car hs)) (word-rows key (cdr hs)))))
+
+  ;; Digest of a long chain of word operations, where each step feeds the next.
+  (def- word-chain ((x int) (n i64)) -> int
+    (if (fx<= n 0) x
+      (word-chain (u64-xor (u64+ (u64-rotl (u64* x 6364136223846793005) (fx+ 1 (mod n 63))) n) (u64-shr x 29)) (fx- n 1))))
+
+  ;; Factorial as an exact integer.
+  (def- fact ((n i64) (acc int)) -> int (if (fx<= n 1) acc (fact (fx- n 1) (* acc n))))
+
+  ;; Exact power by squaring.
+  (def- power ((b int) (e i64)) -> int
+    (cond ((fx= e 0) 1) ((fx= (mod e 2) 0) (let ((h (power b (/ e 2)))) (* h h))) (t (* b (power b (fx- e 1))))))
+
+  ;; Greatest common divisor of exact integers.
+  (def- gcd ((a int) (b int)) -> int (if (= b 0) a (gcd b (mod a b))))
+
+  ;; Division and remainder for every sign combination, with a divisor the compiler cannot see.
+  (def- divide-rows ((key int) (xs (list i64))) -> (list any)
+    (if (null xs) nil
+      (let ((x (car xs)) (d (fx+ 7 (mod key 1000))))
+        (cons (list x (/ x d) (mod x d) (/ x (fx- 0 d)) (mod x (fx- 0 d)) (fxshr x 2) (fxand x 1023) (fxxor x -1))
+          (divide-rows key (cdr xs))))))
+
+  ;; ---- Doubles ----
+
+  ;; Doubles by class: zeros, subnormals, normals, the largest finite values, infinities and NaNs.
+  (def- class-words () -> (list str)
+    (list "0" "8000000000000000" "1" "8000000000000001" "fffffffffffff" "10000000000000" "3fe0000000000000" "3ff0000000000000"
+      "bff0000000000000" "400921fb54442d18" "4340000000000001" "7fefffffffffffff" "7ff0000000000000" "fff0000000000000"
+      "7ff8000000000000" "7ff0000000000001"))
+
+  ;; Unary operations and conversions of one double.
+  (def- unary-row ((key int) (h str)) -> any !try
+    (let ((x (bits->f64 (w/word key h))))
+      (list h (w/bits (f64- 0.0 x)) (w/bits (f64-floor x)) (w/bits (f64-ceil x)) (w/bits (f64-trunc x))
+        (w/hex (f64->f32-bits x)) (f64->str x) (xa-try (lambda () -> any (f64->int x)))
+        (w/bits (f64* x x)) (w/bits (f64/ x 3.0)))))
+
+  ;; Unary rows for every class.
+  (def- unary-rows ((key int) (hs (list str))) -> (list any) !try
+    (if (null hs) nil (cons (unary-row key (car hs)) (unary-rows key (cdr hs)))))
+
+  ;; Binary operations and comparisons of two doubles. The fused form sits beside the separate product and sum, since
+  ;; contracting one into the other is exactly what a careless optimizer would do.
+  (def- pair-row ((x f64) (y f64)) -> any
+    (list (w/bits (f64+ x y)) (w/bits (f64- x y)) (w/bits (f64* x y)) (w/bits (f64/ x y)) (w/bits (f64-fma x y x))
+      (w/bits (f64+ (f64* x y) x)) (f64< x y) (f64> x y) (f64= x y) (equal x y)))
+
+  ;; One double against every class.
+  (def- pair-rows ((key int) (x f64) (hs (list str))) -> (list any)
+    (if (null hs) nil (cons (pair-row x (bits->f64 (w/word key (car hs)))) (pair-rows key x (cdr hs)))))
+
+  ;; Every class against every class.
+  (def- all-pairs ((key int) (hs (list str))) -> (list any)
+    (if (null hs) nil (cons (list (car hs) (pair-rows key (bits->f64 (w/word key (car hs))) (class-words))) (all-pairs key (cdr hs)))))
+
+  ;; Halve a double until it is zero. Gradual underflow needs far more steps than flushing subnormals would.
+  (def- halvings ((x f64) (n i64)) -> i64
+    (if (or (f64= x 0.0) (fx= n 9999)) n (halvings (f64* x 0.5) (fx+ n 1))))
+
+  ;; Double a value until it is infinite.
+  (def- doublings ((x f64) (n i64)) -> i64
+    (if (or (f64> x 1.7976931348623157e308) (fx= n 9999)) n (doublings (f64* x 2.0) (fx+ n 1))))
+
+  ;; A chain whose rounding changes if any step moves, contracts or disappears.
+  (def- chain ((x f64) (n i64) (h int)) -> int
+    (if (fx<= n 0) h
+      (let* ((y (f64+ (f64/ x 3.0) (f64* x 0.3333333333333333))) (z (f64- (f64* y 1.0000000000000002) (f64/ 1.0 (f64+ y 7.0))))
+             (next (f64+ z 0.125)))
+        (chain next (fx- n 1) (w/mix (w/mix h (f64->bits z)) (bytes-crc32c (f64->str z) 0 (len (f64->str z))))))))
+
+  ;; Roots, and the residual that a fused operation can still see.
+  (def- root-rows ((key int) (hs (list str))) -> (list any)
+    (if (null hs) nil
+      (let* ((x (bits->f64 (w/word key (car hs)))) (r (f64sqrt x)))
+        (cons (list (car hs) (w/bits r) (w/bits (f64-fma r (f64- 0.0 r) x)) (w/bits (f64sqrt (f64* x x)))) (root-rows key (cdr hs))))))
+
+  ;; Text that must read back as the same double, over generated finite values.
+  (def- round-trip ((state int) (n i64) (bad i64) (h int)) -> (pair i64 int)
+    (if (fx<= n 0) (cons bad h)
+      (let* ((word (u64-and (w/next-word state) 9218868437227405311)) (x (bits->f64 word)) (text (f64->str x)))
+        (round-trip (w/step state) (fx- n 1) (if (= (f64->bits (f64 text)) word) bad (fx+ bad 1))
+          (w/mix h (bytes-crc32c text 0 (len text)))))))
+
+  ;; Integers near the places where a double stops counting by one.
+  (def- int-rows ((key int) (xs (list int))) -> (list any)
+    (if (null xs) nil
+      (let ((x (+ (car xs) key)))
+        (cons (list x (w/bits (f64 x)) (w/bits (f64 (+ x 1))) (w/bits (f64 (- x 1)))) (int-rows key (cdr xs))))))
+
+  ;; Everything in this module as one digest, for the library exports.
+  (def numeric-digest ((key int)) -> int
+    (w/mix (word-chain (u64-xor 12345 key) 2000) (chain (bits->f64 (w/word key "400921fb54442d18")) 500 0)))
+
+  ;; Every numeric case.
+  (def numeric-cases ((key int)) -> str !try
+    (let* ((one (bits->f64 (w/word key "3ff0000000000000"))) (tiny (bits->f64 (w/word key "1")))
+           (third (f64/ one 3.0)) (trips (round-trip (u64-xor 777 key) 1000 0 0)))
+      (cat
+        (w/check "word edges"
+          (list (w/hex (u64+ (w/word key "ffffffffffffffff") 1)) (w/hex (u64-rotl 1 63)) (w/hex (u64-shl 1 63))
+            (w/hex (u64-shr (w/word key "8000000000000000") 63)) (w/hex (u64* 4294967296 4294967296)))
+          (list "0" "8000000000000000" "8000000000000000" "1" "0"))
+        (w/line "word operations" (word-rows key (words)))
+        (w/line "word chain" (w/hex (word-chain (u64-xor 12345 key) 2000)))
+        (w/check "exact integers"
+          (list (fact 30 (+ 1 key)) (power (+ 2 key) 100) (* 123456789 987654321) (gcd (fact 20 1) (power 6 15)) (- (power 10 30) 1))
+          (list 265252859812191058636308480000000 1267650600228229401496703205376 121932631112635269
+            214990848 999999999999999999999999999999))
+        (w/line "division and shifts" (divide-rows key (list 0 1 -1 7 -7 100 -100 123456789 -123456789 1152921504606846975 -1152921504606846976)))
+        (w/check "gradual underflow and overflow"
+          (list (halvings one 0) (doublings tiny 0) (doublings one 0) (w/bits third) (w/bits (f64+ (f64+ third third) third))
+            (w/bits (f64/ one (bits->f64 (w/word key "0")))) (w/bits (f64/ one (bits->f64 (w/word key "8000000000000000")))))
+          (list 1075 2098 1024 "3fd5555555555555" "3ff0000000000000" "7ff0000000000000" "fff0000000000000"))
+        (w/line "float unary" (unary-rows key (class-words)))
+        (w/line "float pairs" (all-pairs key (class-words)))
+        (w/line "roots" (root-rows key (list "0" "1" "3ff0000000000000" "4000000000000000" "400921fb54442d18" "7fefffffffffffff" "7ff0000000000000")))
+        (w/line "rounding chain" (w/hex (chain (bits->f64 (w/word key "400921fb54442d18")) 500 0)))
+        (w/check "decimal round trips" (car trips) 0)
+        (w/line "decimal digest" (w/hex (cdr trips)))
+        (w/line "integers as doubles" (int-rows key (list 0 -1 9007199254740992 -9007199254740992 4611686018427387904 -4611686018427387904 123456789012345678901234567890)))))))

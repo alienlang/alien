@@ -1,0 +1,67 @@
+;;; Codegen determinism program for the actor runtime: the shared program, then actors that repeat parts of it while
+;;; they are switched. Run it with one argument, 0.
+;;;
+;;; Answers are collected by actor number and printed in that order. Arrival order is the scheduler's business, and a
+;;; program that printed it could not be compared byte for byte even with itself.
+(import detopt_control :as control)
+(import detopt_data :as data)
+(import detopt_numeric :as numeric)
+(import detopt_program :as p)
+(import detopt_show :as w)
+(import detopt_vectors :as vectors)
+
+;; Rounds of work for one actor. Its state lives in a double and a digest while it waits, so another actor runs on its
+;; thread in between.
+(def- rounds ((parent pid) (key int) (id i64) (x f64) (left i64) (h int)) -> any !actors
+  (if (fx= left 0) (send parent (list id h (f64->bits x)))
+    (let ((y (f64+ (f64* x 1.0000000000000002) (f64/ 1.0 (f64 (fx+ left 7))))))
+      (send parent (list id 'wait))
+      (recv)
+      (rounds parent key id y (fx- left 1)
+        (w/mix (w/mix h (control/control-digest (u64-xor key (* id 131))))
+          (w/mix (vectors/vector-digest (u64-xor key left)) (f64->bits y)))))))
+
+;; One actor, starting from a value that depends on its number.
+(def- worker ((parent pid) (key int) (id i64)) -> any !actors
+  (rounds parent key id (bits->f64 (u64-xor 4611686018427387904 (+ key (* id 1000003)))) 12 (data/data-digest (u64-xor key id))))
+
+;; Start n actors.
+(def- start ((parent pid) (key int) (i i64) (n i64)) -> (list pid) !actors
+  (if (fx= i n) nil (cons (spawn worker (list parent key i)) (start parent key (fx+ i 1) n))))
+
+;; Release each waiting actor until left of them are done. Answers go into a map by number.
+(def- serve ((pids (list pid)) (left i64) (acc (map i64 any))) -> (map i64 any) !actors
+  (if (fx= left 0) acc
+    (let* ((msg (recv)) (id (car msg)))
+      (if (eq (nth 1 msg) 'wait)
+        (progn (send (nth id pids) 'go) (serve pids left acc))
+        (serve pids (fx- left 1) (put acc id (list (w/hex (nth 1 msg)) (w/hex (nth 2 msg)))))))))
+
+;; Answers in actor order.
+(def- ordered ((m (map i64 any)) (i i64) (n i64)) -> (list any)
+  (if (fx>= i n) nil (cons (get-or m i "missing") (ordered m (fx+ i 1) n))))
+
+;; A ping-pong that hands a growing list and a double back and forth, so messages are copied as well as scheduled.
+(def- pong ((left i64)) -> any !actors
+  (if (fx= left 0) nil
+    (let ((msg (recv)))
+      (send (car msg) (list (cons left (nth 1 msg)) (f64+ (nth 2 msg) 0.125)))
+      (pong (fx- left 1)))))
+
+;; Drive the ping-pong n times and keep the last answer.
+(def- ping ((other pid) (n i64) (xs (list i64)) (x f64)) -> any !actors
+  (if (fx= n 0) (list xs x)
+    (progn (send other (list (self) xs x)) (let ((msg (recv))) (ping other (fx- n 1) (car msg) (nth 1 msg))))))
+
+;; The shared program, then the actor work.
+(def xa-cli-main () -> i64 (!io !try !actors)
+  (let* ((key (p/key-arg)) (shared (p/run-shared key)) (answers (serve (start (self) key 0 12) 12 (make-map)))
+         (bounced (ping (spawn pong (list 40)) 40 nil (bits->f64 (w/word key "400921fb54442d18")))))
+    (p/finish
+      (cat shared
+        (w/check "every actor answered" (len (map-keys answers)) 12)
+        (w/line "actor work" (ordered answers 0 12))
+        (w/line "messages back and forth" bounced)
+        (w/line "digests on the calling thread"
+          (list (w/hex (data/data-digest key)) (w/hex (control/control-digest key)) (w/hex (numeric/numeric-digest key))
+            (w/hex (vectors/vector-digest key))))))))

@@ -1,0 +1,254 @@
+;;; Control flow, closures and exceptions for the codegen determinism program.
+;;;
+;;; The optimizer sees mutual and non-tail recursion, long argument lists, closures kept in lists, nested loops with
+;;; early exits and a wide dispatch. Cleanups report through the mailbox, which is how the program can check their
+;;; order without any shared mutable cell.
+
+(module detopt_control
+  (export control-cases control-digest exception-cases)
+
+  (import detopt_show :as w)
+  (import str :as s)
+
+  ;; ---- Recursion ----
+
+  ;; Fibonacci by plain double recursion, so no tail call can hide a frame bug.
+  (def- fib ((n i64)) -> i64 (if (fx< n 2) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))
+
+  ;; Ackermann function on small inputs.
+  (def- ack ((m i64) (n i64)) -> i64
+    (cond ((fx= m 0) (fx+ n 1)) ((fx= n 0) (ack (fx- m 1) 1)) (t (ack (fx- m 1) (ack m (fx- n 1))))))
+
+  ;; Whether n is even, by way of its partner, while a digest keeps both calls honest.
+  (def- even-work ((n i64) (h int)) -> (pair bool int) (if (fx= n 0) (cons t h) (odd-work (fx- n 1) (w/mix h n))))
+
+  ;; Whether n is odd, by way of its partner.
+  (def- odd-work ((n i64) (h int)) -> (pair bool int) (if (fx= n 0) (cons nil h) (even-work (fx- n 1) (w/mix h (fx* n 7)))))
+
+  ;; Steps to one and the highest value on the way, for a Collatz start.
+  (def- collatz ((n int) (steps i64) (high int)) -> (pair i64 int)
+    (if (= n 1) (cons steps high)
+      (let ((next (if (= (mod n 2) 0) (/ n 2) (+ (* 3 n) 1)))) (collatz next (fx+ steps 1) (if (> next high) next high)))))
+
+  ;; Digest of Collatz runs over a range of starts.
+  (def- collatz-range ((n i64) (end i64) (h int)) -> int
+    (if (fx> n end) h (let ((r (collatz n 0 n))) (collatz-range (fx+ n 1) end (w/mix (w/mix h (car r)) (cdr r))))))
+
+  ;; Twelve arguments of mixed kinds, all of them used after a recursive call.
+  (def- wide ((n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (x f64) (text str) (xs (list i64)) (h int)) -> any
+    (if (fx<= n 0) (list a b c d e f g x text xs (w/hex h))
+      (let ((below (wide (fx- n 1) (fx+ a n) (fx- b n) (fx* c 2) (fx+ d a) (fx- e b) (fx+ f c) (fx- g d)
+                     (f64+ x 0.25) (cat text ".") (cons n xs) (w/mix h n))))
+        (list (fx+ a (len below)) b c below))))
+
+  ;; ---- Closures ----
+
+  ;; Polynomial with the given coefficients, highest degree first, evaluated by Horner's rule.
+  (def- poly-of ((cs (list i64))) -> (fn (i64) int)
+    (lambda ((x i64)) -> int (fold-ints (lambda ((acc int) (c i64)) -> int (+ (* acc x) c)) 0 cs)))
+
+  ;; Fold integers from the left. This module keeps its own, because the generic one is private to the data module.
+  (def- fold-ints ((f (fn (int i64) int)) (acc int) (xs (list i64))) -> int
+    (if (null xs) acc (fold-ints f (f acc (car xs)) (cdr xs))))
+
+  ;; Closure over text, a list and a double.
+  (def- describe-of ((prefix str) (xs (list i64)) (x f64)) -> (fn (i64) str)
+    (lambda ((n i64)) -> str (cat prefix (str (fx+ n (len xs))) "/" (w/bits (f64* x (f64 n))) "/" (str (nth (mod n (len xs)) xs)))))
+
+  ;; Composition of two integer functions.
+  (def- compose ((f (fn (i64) i64)) (g (fn (i64) i64))) -> (fn (i64) i64) (lambda ((n i64)) -> i64 (f (g n))))
+
+  ;; A function applied to itself n times over, as a closure.
+  (def- iterate-of ((f (fn (i64) i64)) (n i64)) -> (fn (i64) i64)
+    (if (fx<= n 0) (lambda ((x i64)) -> i64 x) (compose f (iterate-of f (fx- n 1)))))
+
+  ;; Closures for a range of offsets, each capturing its own offset and a shared list.
+  (def- adders ((n i64) (shared (list i64))) -> (list (fn (i64) i64))
+    (if (fx<= n 0) nil
+      (let ((k (fx* n 111))) (cons (lambda ((x i64)) -> i64 (fx+ x (fx+ k (nth (mod k (len shared)) shared)))) (adders (fx- n 1) shared)))))
+
+  ;; Every closure applied to one input.
+  (def- apply-all ((fs (list (fn (i64) i64))) (x i64)) -> (list i64)
+    (if (null fs) nil (cons ((car fs) x) (apply-all (cdr fs) x))))
+
+  ;; ---- Loops and dispatch ----
+
+  ;; One cell of a matrix whose value mixes its place with a word.
+  (def- cell ((i i64) (j i64) (key int)) -> int (w/next-word (u64-xor key (+ (* i 1000003) j))))
+
+  ;; Row sums and the best cell of a matrix, found in nested loops.
+  (def- matrix ((rows i64) (cols i64) (key int)) -> any
+    (let* ((row (lambda ((i i64)) -> int (row-sum i 0 cols key 0))) (sums (rows-of row 0 rows)))
+      (list (map-ints w/hex sums) (best-cell 0 rows cols key (list -1 -1 0)))))
+
+  ;; Image of a list of words.
+  (def- map-ints ((f (fn (int) str)) (xs (list int))) -> (list str) (if (null xs) nil (cons (f (car xs)) (map-ints f (cdr xs)))))
+
+  ;; Values of f over a range.
+  (def- rows-of ((f (fn (i64) int)) (i i64) (n i64)) -> (list int) (if (fx>= i n) nil (cons (f i) (rows-of f (fx+ i 1) n))))
+
+  ;; Digest of one matrix row.
+  (def- row-sum ((i i64) (j i64) (cols i64) (key int) (h int)) -> int
+    (if (fx>= j cols) h (row-sum i (fx+ j 1) cols key (w/mix h (cell i j key)))))
+
+  ;; Place and value of the largest cell, with ties kept at the first place.
+  (def- best-cell ((i i64) (rows i64) (cols i64) (key int) (best (list int))) -> (list int)
+    (if (fx>= i rows) best (best-cell (fx+ i 1) rows cols key (best-in-row i 0 cols key best))))
+
+  ;; Largest cell of one row, against a standing best.
+  (def- best-in-row ((i i64) (j i64) (cols i64) (key int) (best (list int))) -> (list int)
+    (if (fx>= j cols) best
+      (let ((v (cell i j key))) (best-in-row i (fx+ j 1) cols key (if (> v (nth 2 best)) (list i j v) best)))))
+
+  ;; Inner loop of the pair search, which leaves both loops through return-val.
+  (def- pair-inner ((i i64) (j i64) (limit i64)) -> any !try
+    (cond ((fx> j 500) nil) ((fx>= (fx* i j) limit) (return-val (list i j (fx* i j)))) (t (pair-inner i (fx+ j 1) limit))))
+
+  ;; Outer loop of the pair search.
+  (def- pair-outer ((i i64) (limit i64)) -> any !try
+    (if (fx> i 500) "none" (progn (pair-inner i 1 limit) (pair-outer (fx+ i 1) limit))))
+
+  ;; First pair whose product reaches a limit.
+  (def- first-pair ((limit i64)) -> any !try (catch-return (pair-outer 1 limit)))
+
+  ;; Name and arithmetic of one of many cases.
+  (def- dispatch ((n i64) (x i64)) -> any
+    (case (mod n 16)
+      (0 (list "zero" x))
+      (1 (list "one" (fx+ x 1)))
+      (2 (list "two" (fx* x 2)))
+      (3 (list "three" (fx- x 3)))
+      (4 (list "four" (fxand x 255)))
+      (5 (list "five" (fxor x 1024)))
+      (6 (list "six" (fxxor x 85)))
+      (7 (list "seven" (fxshl (fxand x 1023) 3)))
+      (8 (list "eight" (fxshr x 2)))
+      (9 (list "nine" (mod x 97)))
+      (10 (list "ten" (/ x 7)))
+      (11 (list "eleven" (fx* x x)))
+      (12 (list "twelve" (cat "v" (str x))))
+      (13 (list "thirteen" (list x (fx+ x 1))))
+      (14 (list "fourteen" (vec x (fx- 0 x))))
+      (else (list "fifteen" (f64 (fx+ x 1))))))
+
+  ;; Every case, for a few inputs.
+  (def- dispatch-rows ((n i64) (key int) (acc (list any))) -> (list any)
+    (if (fx< n 0) acc (dispatch-rows (fx- n 1) key (cons (dispatch n (fx+ 1234 (mod key 1000))) acc))))
+
+  ;; Text work that the string library does, over text built at run time.
+  (def- text-work ((key int)) -> any
+    (let* ((words (list "determinism" "codegen" "windows" "linux" "optimizer" "closure"))
+           (joined (string-join words "-")) (long (tile (cat joined "/") 500)))
+      (list (len long) (bytes-crc32c long 0 (len long)) (s/split-char joined "-") (s/trim "  padded text  ")
+        (s/contains joined "codegen") (s/index-of joined "linux") (s/starts-with joined "det") (s/ends-with joined "sure")
+        (string-downcase "AbC dEf") (sub long (fx+ 10 (mod key 1000)) 60))))
+
+  ;; Text of at least n bytes, made of copies of p.
+  (def- tile ((p str) (n i64)) -> str (if (fx>= (len p) n) p (tile (cat p p) n)))
+
+  ;; Work for one item of a parallel map. It allocates and recurses, so a worker thread needs a whole runtime.
+  (def- item ((n i64)) -> int (w/mix (collatz-range n (fx+ n 40) 0) (fold-ints (lambda ((acc int) (c i64)) -> int (w/mix acc (fib (mod c 18)))) 0 (list n (fx+ n 1) (fx+ n 2)))))
+
+  ;; ---- Exceptions ----
+
+  ;; Take the messages that are waiting, oldest first.
+  (def- drain ((n i64) (acc (list any))) -> (list any) !actors
+    (let ((m (if (fx<= n 0) nil (recv-timeout 0)))) (if (null m) (reverse acc) (drain (fx- n 1) (cons (cdr m) acc)))))
+
+  ;; Frames that hold live values across the call below them and report from their cleanup. The deepest one raises.
+  (def- dive ((k i64) (me pid)) -> i64 (!try !actors)
+    (let* ((text (cat (str k) (tile "frame-" 60))) (f (poly-of (list k 3 -2))) (want (f 5)))
+      (unwind-protect
+        (if (fx<= k 0) (error "bottom" k text) (fx+ 1 (dive (fx- k 1) me)))
+        (send me (list k (= (f 5) want) (len text))))))
+
+  ;; Handlers inside each other. Each catches the error below it and raises one of its own.
+  (def- rethrow ((k i64) (me pid)) -> i64 (!try !actors)
+    (let ((r (xa-try (lambda () -> i64 (if (fx<= k 0) (error "origin" (fib 15)) (rethrow (fx- k 1) me))))))
+      (send me (list k (at r 0) (len (str (at r 1)))))
+      (error "level" k)))
+
+  ;; Cleanups that raise in their turn. The newest error wins, and the outer cleanups still run once each.
+  (def- bad-cleanup ((k i64) (me pid)) -> i64 (!try !actors)
+    (unwind-protect
+      (if (fx<= k 0) (error "first" k) (bad-cleanup (fx- k 1) me))
+      (progn (send me k) (if (fx= (mod k 3) 0) (error "cleanup" k) k))))
+
+  ;; Deferred cleanups of one scope, which run newest first, and only those that were reached.
+  (def- deferred ((n i64) (me pid)) -> i64 (!try !actors)
+    (defer (send me (list "outer" n)))
+    (defer (send me (list "middle" (fx* n n))))
+    (if (fx> n 2) (error "early" n) nil)
+    (defer (send me "inner"))
+    (fx* n 10))
+
+  ;; One run-time trap, deep enough that unwinding has frames to cross.
+  (def- trap-at ((k i64) (kind i64) (key int) (bad any)) -> any !try
+    (if (fx> k 0) (list (trap-at (fx- k 1) kind key bad) k)
+      (case kind
+        (0 (/ 1 key))
+        (1 (car bad))
+        (2 (vec-ref (vec 1 2) (fx+ 9 (mod key 1000))))
+        (3 (+ 1 bad))
+        (4 (byte "ab" 7))
+        (else (mod 10 key)))))
+
+  ;; What each trap reports.
+  (def- traps ((k i64) (key int) (acc (list any))) -> (list any) !try
+    (if (fx< k 0) acc (traps (fx- k 1) key (cons (xa-try (lambda () (trap-at 40 k key ""))) acc))))
+
+  ;; Raise and catch many times, checking a live value each time.
+  (def- cycles ((n i64) (ok i64)) -> i64 !try
+    (if (fx<= n 0) ok
+      (let* ((live (list n (str n) (* 99999999999 n)))
+             (r (xa-try (lambda () -> i64 (unwind-protect (if (fx= (mod n 2) 0) (error "cycle" n) n) (cons n live)))))
+             (good (and (eq (at r 0) (if (fx= (mod n 2) 0) 'err 'ok)) (equal live (list n (str n) (* 99999999999 n))))))
+        (cycles (fx- n 1) (if good (fx+ ok 1) ok)))))
+
+  ;; Every exception case. Cleanup orders are printed in full, because a single frame out of place is the bug.
+  (def exception-cases ((key int)) -> str (!try !actors)
+    (let* ((me (self)) (dive-r (xa-try (lambda () (dive 60 me)))) (dive-events (drain 1000 nil))
+           (rethrow-r (xa-try (lambda () (rethrow 40 me)))) (rethrow-events (drain 1000 nil))
+           (bad-r (xa-try (lambda () (bad-cleanup 30 me)))) (bad-events (drain 1000 nil))
+           (defer-a (deferred 2 me)) (defer-r (xa-try (lambda () (deferred 3 me)))) (defer-events (drain 100 nil)))
+      (cat
+        (w/line "unwind through 61 frames" (list dive-r dive-events))
+        (w/line "rethrowing handlers" (list rethrow-r rethrow-events))
+        (w/line "cleanups that raise" (list bad-r bad-events))
+        (w/line "deferred cleanups" (list defer-a defer-r defer-events))
+        (w/line "run-time traps" (traps 5 key nil))
+        (w/check "raise and catch cycles" (cycles 5000 0) 5000)
+        (w/line "mailbox after every exception" (drain 100 nil)))))
+
+  ;; ---- Cases ----
+
+  ;; Everything in this module as one digest, for the library exports.
+  (def control-digest ((key int)) -> int
+    (w/mix (w/mix (collatz-range 1 300 key) (fib 20)) (fold-ints (lambda ((acc int) (n i64)) -> int (w/mix acc n)) (item 7) (apply-all (adders 40 (list 3 5 7 11)) 9))))
+
+  ;; The items of the parallel map, run one by one on the calling thread.
+  (def- items-on-thread ((xs (list i64))) -> (list int)
+    (if (null xs) nil (cons (item (car xs)) (items-on-thread (cdr xs)))))
+
+  ;; Every control case. The calling thread also runs all eight items of the parallel map, and every item must agree.
+  (def control-cases ((key int)) -> str (!try !actors)
+    (let* ((poly (poly-of (list 3 -2 0 5 -7))) (describe (describe-of "item-" (list 10 20 30 40) (bits->f64 (w/word key "3ff8000000000000"))))
+           (thrice (iterate-of (lambda ((n i64)) -> i64 (fx+ (fx* n 3) 1)) 5))
+           (starts (list 1 27 97 871 6171)) (items (list 1 40 80 120 160 200 240 280))
+           (parallel (pmap item items)) (serial (items-on-thread items)))
+      (cat
+        (w/check "recursion with known answers"
+          (list (fib 20) (ack 2 3) (ack 3 3) (collatz 27 0 27) (collatz 97 0 97) (car (even-work 1000 key)) (car (odd-work 999 key)))
+          (list 6765 9 61 (cons 111 9232) (cons 118 9232) t t))
+        (w/line "mutual recursion digests" (list (w/hex (cdr (even-work 1000 key))) (w/hex (cdr (odd-work 999 key))) (w/hex (collatz-range 1 500 key))))
+        (w/line "collatz starts" (list starts (collatz 1 0 1) (collatz 871 0 871) (collatz 6171 0 6171)))
+        (w/line "twelve arguments" (wide (fx+ 6 (mod key 1000)) 1 2 3 4 5 6 7 (bits->f64 (w/word key "400921fb54442d18")) "s" nil key))
+        (w/check "polynomial closure" (list (poly 0) (poly 1) (poly 2) (poly -3)) (list -7 -1 35 275))
+        (w/line "closures" (list (describe 2) (describe 7) (thrice 1) (apply-all (adders 12 (list 3 5 7 11)) 9)
+                             ((compose (lambda ((n i64)) -> i64 (fx* n n)) (lambda ((n i64)) -> i64 (fx+ n 3))) 4)))
+        (w/line "matrix" (matrix 9 37 key))
+        (w/check "early exit from nested loops" (list (first-pair 10000) (first-pair 2)) (list (list 20 500 10000) (list 1 2 2)))
+        (w/line "dispatch" (dispatch-rows 31 key nil))
+        (w/line "text" (text-work key))
+        (w/check "parallel map agrees with the calling thread on all eight items" (list (len parallel) (equal parallel serial)) (list 8 t))
+        (w/line "parallel map" (map-ints w/hex parallel))))))

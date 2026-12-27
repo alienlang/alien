@@ -1,0 +1,267 @@
+;;; Records, algebraic data, generics and hash maps for the codegen determinism program.
+;;;
+;;; An expression evaluator and a search tree give the optimizer real recursive data to work on, and the maps are built
+;;; in several insertion orders. The program checks the answers that mathematics fixes, such as a sorted traversal and
+;;; a simplifier that preserves every value, and prints the rest for the comparison between builds.
+
+(module detopt_data
+  (export data-cases data-digest)
+
+  (import detopt_show :as w)
+
+  ;; A point with raw integer fields.
+  (struct Point (x i64) (y i64))
+
+  ;; A boxed record that nests a raw record, a double and a list.
+  (struct Sample (name str) (at Point) (weight f64) (tags (list str)))
+
+  ;; One expression. LetIn names a value for its body, and Pick branches on whether its test is zero.
+  (data Expr
+    (Lit (n i64))
+    (Var (name str))
+    (Add (a Expr) (b Expr))
+    (Mul (a Expr) (b Expr))
+    (Neg (a Expr))
+    (Pick (test Expr) (then Expr) (other Expr))
+    (LetIn (name str) (value Expr) (body Expr)))
+
+  ;; A binary tree of values of one type.
+  (data (Tree a) (Leaf) (Node (left (Tree a)) (val a) (right (Tree a))))
+
+  ;; A result that can also say that nothing was there.
+  (data (Outcome a) (Missing) (Found (val a)) (Rejected (why str) (code i64)))
+
+  ;; ---- Generic list work ----
+
+  ;; The image of a list under f.
+  (def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+  ;; Fold a list from the left.
+  (def- (fold-list a b) ((f (fn (b a) b)) (acc b) (xs (list a))) -> b
+    (if (null xs) acc (fold-list f (f acc (car xs)) (cdr xs))))
+
+  ;; Elements of a list that satisfy a predicate.
+  (def- (keep a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+    (cond ((null xs) nil) ((f (car xs)) (cons (car xs) (keep f (cdr xs)))) (t (keep f (cdr xs)))))
+
+  ;; Pairs of matching elements, stopping at the shorter list.
+  (def- (zip a b) ((xs (list a)) (ys (list b))) -> (list (pair a b))
+    (if (or (null xs) (null ys)) nil (cons (cons (car xs) (car ys)) (zip (cdr xs) (cdr ys)))))
+
+  ;; Value inside an outcome, or a fallback that the code and reason can still change.
+  (def- (outcome-or a) ((o (Outcome a)) (fallback a)) -> a
+    (match o ((Missing) fallback) ((Found v) v) ((Rejected _why _code) fallback)))
+
+  ;; Nested outcomes with guards, reduced to one integer.
+  (def- score ((o (Outcome (Outcome i64)))) -> i64
+    (match o
+      ((Missing) -1)
+      ((Found (Found n)) :when (and (fx> n 10) (fx<= n 1000)) (fx* n 2))
+      ((Found (Found n)) :when (fx> n 0) n)
+      ((Found (Found _)) 0)
+      ((Found (Missing)) -2)
+      ((Found (Rejected _why code)) (fx- 0 code))
+      ((Rejected _why code) (fx- -100 code))))
+
+  ;; ---- Expressions ----
+
+  ;; Value of an expression in an environment. Integers stay exact however large a product gets.
+  (def- eval-expr ((e Expr) (env (map str int))) -> int
+    (match e
+      ((Lit n) n)
+      ((Var name) (get-or env name 0))
+      ((Add a b) (+ (eval-expr a env) (eval-expr b env)))
+      ((Mul a b) (* (eval-expr a env) (eval-expr b env)))
+      ((Neg a) (- (eval-expr a env)))
+      ((Pick test then other) (if (= (eval-expr test env) 0) (eval-expr other env) (eval-expr then env)))
+      ((LetIn name value body) (eval-expr body (put env name (eval-expr value env))))))
+
+  ;; Literal value of an expression, or nil when it is not one.
+  (def- lit-val ((e Expr)) -> (? i64) (match e ((Lit n) n) (_ nil)))
+
+  ;; True for a literal whose sums and products stay well inside a fixnum.
+  (def- small-lit? ((n (? i64))) -> bool (and (not (null n)) (fx< n 1000000) (fx> n -1000000)))
+
+  ;; Fold literals and drop neutral elements. LetIn is left alone apart from its parts, because its name may shadow one
+  ;; of the variables below it, and a literal that grew too large is not folded further.
+  (def- simplify ((e Expr)) -> Expr
+    (match e
+      ((Lit _) e)
+      ((Var _) e)
+      ((Neg a) (let ((x (simplify a))) (match x ((Lit n) (Lit (fx- 0 n))) ((Neg y) y) (_ (Neg x)))))
+      ((Add a b)
+       (let* ((x (simplify a)) (y (simplify b)) (m (lit-val x)) (n (lit-val y)))
+         (cond
+           ((and (small-lit? m) (small-lit? n)) (Lit (fx+ (or m 0) (or n 0))))
+           ((equal m 0) y)
+           ((equal n 0) x)
+           (t (Add x y)))))
+      ((Mul a b)
+       (let* ((x (simplify a)) (y (simplify b)) (m (lit-val x)) (n (lit-val y)))
+         (cond
+           ((and (small-lit? m) (small-lit? n)) (Lit (fx* (or m 0) (or n 0))))
+           ((or (equal m 0) (equal n 0)) (Lit 0))
+           ((equal m 1) y)
+           ((equal n 1) x)
+           (t (Mul x y)))))
+      ((Pick test then other)
+       (let ((c (simplify test))) (match c ((Lit 0) (simplify other)) ((Lit _) (simplify then)) (_ (Pick c (simplify then) (simplify other))))))
+      ((LetIn name value body) (LetIn name (simplify value) (simplify body)))))
+
+  ;; Text of an expression, fully parenthesized.
+  (def- expr-text ((e Expr)) -> str
+    (match e
+      ((Lit n) (str n))
+      ((Var name) name)
+      ((Add a b) (cat "(+ " (expr-text a) " " (expr-text b) ")"))
+      ((Mul a b) (cat "(* " (expr-text a) " " (expr-text b) ")"))
+      ((Neg a) (cat "(- " (expr-text a) ")"))
+      ((Pick test then other) (cat "(? " (expr-text test) " " (expr-text then) " " (expr-text other) ")"))
+      ((LetIn name value body) (cat "(let " name " " (expr-text value) " " (expr-text body) ")"))))
+
+  ;; Nodes in an expression.
+  (def- expr-size ((e Expr)) -> i64
+    (match e
+      ((Lit _) 1)
+      ((Var _) 1)
+      ((Add a b) (fx+ 1 (fx+ (expr-size a) (expr-size b))))
+      ((Mul a b) (fx+ 1 (fx+ (expr-size a) (expr-size b))))
+      ((Neg a) (fx+ 1 (expr-size a)))
+      ((Pick test then other) (fx+ 1 (fx+ (expr-size test) (fx+ (expr-size then) (expr-size other)))))
+      ((LetIn _name value body) (fx+ 1 (fx+ (expr-size value) (expr-size body))))))
+
+  ;; Names that generated expressions may bind and read.
+  (def- names () -> (list str) (list "a" "b" "c" "d"))
+
+  ;; Small integer from a word, centered on zero.
+  (def- small ((w int) (m i64)) -> i64 (fx- (mod (u64-shr w 17) (fx* 2 m)) m))
+
+  ;; One generated expression of bounded depth, and the state after it. Leaves stay small, and a product of two
+  ;; literals in the simplifier therefore stays inside a fixnum.
+  (def- gen-expr ((state int) (depth i64)) -> (pair Expr int)
+    (let* ((x (w/next-word state)) (kind (mod x 9)) (s1 (w/step state)))
+      (cond
+        ((or (fx<= depth 0) (< kind 3))
+         (cons (if (= kind 2) (Var (nth (mod (u64-shr x 8) 4) (names))) (Lit (small x 9))) s1))
+        ((= kind 3) (let ((a (gen-expr s1 (fx- depth 1)))) (cons (Neg (car a)) (cdr a))))
+        ((= kind 4)
+         (let* ((a (gen-expr s1 (fx- depth 1))) (b (gen-expr (cdr a) (fx- depth 1))) (c (gen-expr (cdr b) (fx- depth 1))))
+           (cons (Pick (car a) (car b) (car c)) (cdr c))))
+        ((= kind 5)
+         (let* ((a (gen-expr s1 (fx- depth 1))) (b (gen-expr (cdr a) (fx- depth 1))))
+           (cons (LetIn (nth (mod (u64-shr x 8) 4) (names)) (car a) (car b)) (cdr b))))
+        (t
+         (let* ((a (gen-expr s1 (fx- depth 1))) (b (gen-expr (cdr a) (fx- depth 1))))
+           (cons (if (= kind 6) (Add (car a) (car b)) (Mul (car a) (car b))) (cdr b)))))))
+
+  ;; Environment that generated expressions read.
+  (def- base-env ((key int)) -> (map str int)
+    (put (put (put (put (make-map) "a" (+ 3 key)) "b" -5) "c" 7) "d" 0))
+
+  ;; Digest, node counts and mismatches over n generated expressions, plus the text of the first few.
+  (def- expr-run ((state int) (n i64) (env (map str int)) (h int) (nodes i64) (bad i64) (texts (list str))) -> (tuple int i64 i64 (list str))
+    (if (fx<= n 0) (vec h nodes bad (reverse texts))
+      (let* ((g (gen-expr state 6)) (e (car g)) (simple (simplify e)) (v (eval-expr e env)) (v2 (eval-expr simple env))
+             (text (expr-text simple)))
+        (expr-run (cdr g) (fx- n 1) env
+          (w/mix (w/mix h (u64+ v 0)) (bytes-crc32c text 0 (len text)))
+          (fx+ nodes (fx+ (expr-size e) (expr-size simple)))
+          (if (= v v2) bad (fx+ bad 1))
+          (if (fx> n 297) (cons text texts) texts)))))
+
+  ;; ---- Trees and maps ----
+
+  ;; Insert a distinct integer into a search tree. A repeat leaves the tree as it was.
+  (def- tree-insert ((t (Tree i64)) (n i64)) -> (Tree i64)
+    (match t
+      ((Leaf) (Node (Leaf) n (Leaf)))
+      ((Node l v r) (cond ((fx< n v) (Node (tree-insert l n) v r)) ((fx> n v) (Node l v (tree-insert r n))) (t t)))))
+
+  ;; Insert a whole list.
+  (def- tree-of ((xs (list i64))) -> (Tree i64) (fold-list tree-insert (Leaf) xs))
+
+  ;; Values of a tree in order, onto a tail.
+  (def- (inorder-onto a) ((t (Tree a)) (acc (list a))) -> (list a)
+    (match t ((Leaf) acc) ((Node l v r) (inorder-onto l (cons v (inorder-onto r acc))))))
+
+  ;; Values of a tree in order.
+  (def- (inorder a) ((t (Tree a))) -> (list a) (inorder-onto t nil))
+
+  ;; Height of a tree, with a leaf at zero.
+  (def- (tree-height a) ((t (Tree a))) -> i64
+    (match t
+      ((Leaf) 0)
+      ((Node l _v r) (let ((a (tree-height l)) (b (tree-height r))) (fx+ 1 (if (fx> a b) a b))))))
+
+  ;; Tree with every value replaced by its image under f.
+  (def- (tree-map a b) ((f (fn (a) b)) (t (Tree a))) -> (Tree b)
+    (match t ((Leaf) (Leaf)) ((Node l v r) (Node (tree-map f l) (f v) (tree-map f r)))))
+
+  ;; Tree turned left for right.
+  (def- (tree-mirror a) ((t (Tree a))) -> (Tree a)
+    (match t ((Leaf) (Leaf)) ((Node l v r) (Node (tree-mirror r) v (tree-mirror l)))))
+
+  ;; n generated integers in [0, m), in generation order.
+  (def- gen-ints ((state int) (n i64) (m i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc) (gen-ints (w/step state) (fx- n 1) m (cons (mod (u64-shr (w/next-word state) 11) m) acc))))
+
+  ;; True when a list rises strictly.
+  (def- rising? ((xs (list i64))) -> bool
+    (or (null xs) (null (cdr xs)) (and (fx< (car xs) (car (cdr xs))) (rising? (cdr xs)))))
+
+  ;; True when every element of xs occurs in ys.
+  (def- (all-in? a) ((xs (list a)) (ys (list a))) -> bool
+    (or (null xs) (and (not (null (member (car xs) ys))) (all-in? (cdr xs) ys))))
+
+  ;; Map from a name for each number to its square and text, inserted in list order.
+  (def- table-of ((xs (list i64))) -> (map str any)
+    (fold-list (lambda ((m (map str any)) (n i64)) -> (map str any) (put m (cat "k" (str n)) (list n (fx* n n) (str (fx* n 31))))) (make-map) xs))
+
+  ;; Numbers from a to b, rising by one when a does not pass b and falling otherwise.
+  (def- range ((a i64) (b i64)) -> (list i64)
+    (cond ((fx= a b) (list a)) ((fx< a b) (cons a (range (fx+ a 1) b))) (t (cons a (range (fx- a 1) b)))))
+
+  ;; Rendered sample, so that no storage tag reaches the output.
+  (def- sample-text ((s Sample)) -> any
+    (list (sample-name s) (point-x (sample-at s)) (point-y (sample-at s)) (sample-weight s) (sample-tags s)))
+
+  ;; Squared distance that the optimizer can inline and unbox.
+  (def- dist2 ((p Point) (q Point)) -> i64
+    (let ((dx (fx- (point-x p) (point-x q))) (dy (fx- (point-y p) (point-y q)))) (fx+ (fx* dx dx) (fx* dy dy))))
+
+  ;; Everything in this module as one digest, for the library exports.
+  (def data-digest ((key int)) -> int
+    (let* ((r (expr-run (u64-xor 424243 key) 300 (base-env key) 0 0 0 nil)) (xs (gen-ints (u64-xor 99 key) 400 1000 nil))
+           (t (tree-of xs)))
+      (w/mix (w/mix (at r 0) (at r 1)) (fold-list w/mix (tree-height t) (inorder t)))))
+
+  ;; Every data case.
+  (def data-cases ((key int)) -> str
+    (let* ((r (expr-run (u64-xor 424243 key) 300 (base-env key) 0 0 0 nil))
+           (fixed (LetIn "a" (Mul (Lit 6) (Lit 7)) (Pick (Var "d") (Lit -1) (Add (Var "a") (Neg (Var "b"))))))
+           (xs (gen-ints (u64-xor 99 key) 400 1000 nil)) (tree (tree-of xs)) (ordered (inorder tree))
+           (up (table-of (range 0 119))) (down (table-of (range 119 0)))
+           (shuffled (table-of (map-list (lambda ((n i64)) -> i64 (mod (fx* n 37) 120)) (range 0 119))))
+           (samples (list (make-sample "first" (make-point 3 -4) (bits->f64 (w/word key "3ff8000000000000")) (list "red" "blue"))
+                          (make-sample "second" (make-point -7 11) (bits->f64 (w/word key "8000000000000000")) nil))))
+      (cat
+        (w/check "expression with a binding" (list (eval-expr fixed (base-env key)) (expr-text (simplify fixed)) (expr-size fixed))
+          (list 47 "(let a 42 (? d -1 (+ a (- b))))" 11))
+        (w/check "simplifier mismatches over 300 expressions" (at r 2) 0)
+        (w/line "expressions" (list (w/hex (at r 0)) (at r 1) (at r 3)))
+        (w/check "search tree traversal" (list (rising? ordered) (all-in? xs ordered) (fx<= (len ordered) 400)) (list t t t))
+        (w/check "known traversal" (inorder (tree-of (list 5 2 8 2 1 9 4))) (list 1 2 4 5 8 9))
+        (w/line "search tree" (list (tree-height tree) (len ordered) (w/hex (fold-list w/mix 0 ordered))
+                                 (inorder (tree-mirror (tree-of (list 5 2 8 1))))
+                                 (inorder (tree-map (lambda ((n i64)) -> str (cat "n" (str n))) (tree-of (list 5 2 8))))))
+        (w/check "maps built in three orders agree" (list (equal up down) (equal up shuffled) (len (map-keys up))) (list t t 120))
+        (w/line "map keys in returned order" (list (map-keys up) (map-keys down) (get shuffled "k37") (get-or up "absent" "none")))
+        (w/line "records" (list (map-list sample-text samples) (dist2 (make-point 3 -4) (make-point -7 11))
+                             (keep (lambda ((n i64)) -> bool (fx= (mod n 7) 0)) (range -20 40))
+                             (zip (list "a" "b" "c") (list 1 2))))
+        (w/check "nested outcomes"
+          (map-list score (list (Missing) (Found (Found 11)) (Found (Found 5)) (Found (Found -3)) (Found (Missing))
+                                (Found (Rejected "bad" 7)) (Rejected "gone" 3) (Found (Found 5000))))
+          (list -1 22 5 0 -2 -7 -103 5000))
+        (w/line "outcomes" (list (outcome-or (Found "yes") "no") (outcome-or (Missing) "no") (outcome-or (Rejected "bad" 1) "no")))))))

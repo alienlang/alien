@@ -1,0 +1,162 @@
+;;; Packed vectors and the loops that an optimizer may vectorize, for the codegen determinism program.
+;;;
+;;; Lengths reach every remainder that a wide loop can leave behind. Sums of small dyadic numbers are exact in any
+;;; order, so integer arithmetic fixes those answers inside the program. Sums that round depend on their order, and
+;;; those bits are printed instead: if one level reassociated a reduction and another did not, the suite would see it.
+
+(module detopt_vectors
+  (export vector-cases vector-digest)
+
+  (import detopt_show :as w)
+
+  ;; ---- Plain loops ----
+
+  ;; Sum of a packed double loop.
+  (def- loop-sum ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-sum v (fx+ i 1) n (f64+ a (f64-vec-ref v i)))))
+
+  ;; Dot product as a plain loop, with the product and the sum kept separate.
+  (def- loop-dot ((v f64-vec) (u f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-dot v u (fx+ i 1) n (f64+ a (f64* (f64-vec-ref v i) (f64-vec-ref u i))))))
+
+  ;; Dot product that asks for the fused operation in as many words.
+  (def- loop-fma ((v f64-vec) (u f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-fma v u (fx+ i 1) n (f64-fma (f64-vec-ref v i) (f64-vec-ref u i) a))))
+
+  ;; Largest lane, or the starting value on an empty vector.
+  (def- loop-max ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (let ((x (f64-vec-ref v i))) (loop-max v (fx+ i 1) n (if (f64> x a) x a)))))
+
+  ;; Sum of the lanes that clear a threshold, so the loop carries a branch as well as a double.
+  (def- loop-over ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (let ((x (f64-vec-ref v i))) (loop-over v (fx+ i 1) n (if (f64> x 0.5) (f64+ a x) a)))))
+
+  ;; Map that divides and takes a root, which no level may turn into an approximation.
+  (def- loop-map ((v f64-vec) (u f64-vec) (o !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) o
+      (let ((y (f64-vec-ref u i)))
+        (loop-map v u (f64-vec-set o i (f64- (f64/ (f64-vec-ref v i) (f64+ (f64* y y) 1.0)) (f64sqrt (f64* y y)))) (fx+ i 1) n))))
+
+  ;; Three-point stencil. The ends keep their own values, so a peeled first iteration has somewhere to go wrong.
+  (def- stencil ((v f64-vec) (o !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx>= i n) o)
+      ((or (fx= i 0) (fx= i (fx- n 1))) (stencil v (f64-vec-set o i (f64-vec-ref v i)) (fx+ i 1) n))
+      (t (stencil v (f64-vec-set o i (f64* 0.25 (f64+ (f64+ (f64-vec-ref v (fx- i 1)) (f64* 2.0 (f64-vec-ref v i))) (f64-vec-ref v (fx+ i 1)))))
+           (fx+ i 1) n))))
+
+  ;; Sum of packed singles, accumulated as a double.
+  (def- loop-sum32 ((v f32-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-sum32 v (fx+ i 1) n (f64+ a (f32-vec-ref v i)))))
+
+  ;; Map over packed singles.
+  (def- loop-map32 ((v f32-vec) (u f32-vec) (o !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) o (loop-map32 v u (f32-vec-set o i (f64+ (f64* (f32-vec-ref v i) 0.75) (f32-vec-ref u i))) (fx+ i 1) n)))
+
+  ;; Integer loop with a multiply, a shift and a mask in it.
+  (def- loop-ints ((v i64-vec) (i i64) (n i64) (a i64)) -> i64
+    (if (fx>= i n) a
+      (let ((x (fx+ (i64-vec-ref v i) 0)))
+        (loop-ints v (fx+ i 1) n (fxand (fx+ (fx* a 31) (fxxor x (fxshr x 3))) 1152921504606846975)))))
+
+  ;; Sum of packed bytes as a plain loop.
+  (def- loop-bytes ((v u8-vec) (i i64) (n i64) (a i64)) -> i64
+    (if (fx>= i n) a (loop-bytes v (fx+ i 1) n (fx+ a (fx* (u8-vec-ref v i) (fx+ i 1))))))
+
+  ;; ---- Inputs ----
+
+  ;; One lane in [-4, 4) with its fraction bits drawn from a word.
+  (def- lane ((x int)) -> f64 (f64* (f64- (bits->f64 (u64-or 4607182418800017408 (u64-shr x 12))) 1.5) 8.0))
+
+  ;; Fill a packed double vector from a state.
+  (def- fill64 ((v !f64-vec) (i i64) (x int)) -> !f64-vec
+    (if (fx= i (f64-vec-len v)) v (fill64 (f64-vec-set v i (lane (w/next-word x))) (fx+ i 1) (w/step x))))
+
+  ;; Fill a packed single vector from a state.
+  (def- fill32 ((v !f32-vec) (i i64) (x int)) -> !f32-vec
+    (if (fx= i (f32-vec-len v)) v (fill32 (f32-vec-set v i (lane (w/next-word x))) (fx+ i 1) (w/step x))))
+
+  ;; Fill a packed integer vector with bounded values.
+  (def- fill-ints ((v !i64-vec) (i i64) (x int)) -> !i64-vec
+    (if (fx= i (i64-vec-len v)) v (fill-ints (i64-vec-set v i (fx- (mod (u64-shr (w/next-word x) 9) 200001) 100000)) (fx+ i 1) (w/step x))))
+
+  ;; Fill packed bytes.
+  (def- fill-bytes ((v !u8-vec) (i i64) (x int)) -> !u8-vec
+    (if (fx= i (u8-vec-len v)) v (fill-bytes (u8-vec-set v i (mod (w/next-word x) 256)) (fx+ i 1) (w/step x))))
+
+  ;; Lane i of the exact inputs, counted in eighths.
+  (def- eighths ((i i64) (salt i64)) -> i64 (fx- (mod (fx+ (fx* i 7919) salt) 2001) 1000))
+
+  ;; Exact packed doubles, each a whole number of eighths.
+  (def- exact64 ((v !f64-vec) (i i64) (salt i64)) -> !f64-vec
+    (if (fx= i (f64-vec-len v)) v (exact64 (f64-vec-set v i (f64* (f64 (eighths i salt)) 0.125)) (fx+ i 1) salt)))
+
+  ;; Sum of exact lanes in integers.
+  (def- int-sum ((i i64) (n i64) (a i64)) -> i64 (if (fx= i n) a (int-sum (fx+ i 1) n (fx+ a (eighths i 5)))))
+
+  ;; Dot product of exact lanes in integers.
+  (def- int-dot ((i i64) (n i64) (a i64)) -> i64 (if (fx= i n) a (int-dot (fx+ i 1) n (fx+ a (fx* (eighths i 5) (eighths i 77))))))
+
+  ;; Digest of every lane of a packed double vector.
+  (def- mix64 ((v f64-vec) (i i64) (h int)) -> int
+    (if (fx= i (f64-vec-len v)) h (mix64 v (fx+ i 1) (w/mix h (f64->bits (f64-vec-ref v i))))))
+
+  ;; Digest of every lane of a packed single vector.
+  (def- mix32 ((v f32-vec) (i i64) (h int)) -> int
+    (if (fx= i (f32-vec-len v)) h (mix32 v (fx+ i 1) (w/mix h (f64->f32-bits (f32-vec-ref v i))))))
+
+  ;; ---- Rows ----
+
+  ;; True when every exact reduction at one length matches its integer answer.
+  (def- exact-ok? ((n i64)) -> bool
+    (let* ((a (exact64 (f64-vec-make n 0.0) 0 5)) (b (exact64 (f64-vec-make n 0.0) 0 77))
+           (sum (f64* (f64 (int-sum 0 n 0)) 0.125)) (dot (f64* (f64 (int-dot 0 n 0)) 0.015625)))
+      (and (f64= (f64-vec-sum a) sum) (f64= (f64-vec-dot a b) dot) (f64= (loop-sum a 0 n 0.0) sum)
+        (f64= (loop-dot a b 0 n 0.0) dot) (f64= (loop-fma a b 0 n 0.0) dot))))
+
+  ;; Lengths whose exact reductions were wrong.
+  (def- exact-bad ((ns (list i64)) (acc (list i64))) -> (list i64)
+    (if (null ns) (reverse acc) (exact-bad (cdr ns) (if (exact-ok? (car ns)) acc (cons (car ns) acc)))))
+
+  ;; Bits and digests of every reduction and map at one length.
+  (def- row ((key int) (n i64)) -> any
+    (let* ((state (u64-xor (+ 1000 n) key)) (a (fill64 (f64-vec-make n 0.0) 0 state)) (b (fill64 (f64-vec-make n 0.0) 0 (+ state 1)))
+           (c (fill32 (f32-vec-make n 0.0) 0 state)) (d (fill32 (f32-vec-make n 0.0) 0 (+ state 1)))
+           (ints (fill-ints (i64-vec-make n 0) 0 state)) (bytes (fill-bytes (u8-vec-make n 0) 0 state))
+           (k (bits->f64 (w/word key "3fd5555555555555"))))
+      (list n (w/bits (f64-vec-sum a)) (w/bits (f64-vec-dot a b)) (w/bits (loop-sum a 0 n 0.0)) (w/bits (loop-dot a b 0 n 0.0))
+        (w/bits (loop-fma a b 0 n 0.0)) (w/bits (loop-max a 0 n -9.0)) (w/bits (loop-over a 0 n 0.0))
+        (w/bits (f32-vec-sum c)) (w/bits (f32-vec-dot c d)) (w/bits (loop-sum32 c 0 n 0.0))
+        (w/hex (mix64 (loop-map a b (f64-vec-make n 0.0) 0 n) 0
+                 (mix64 (stencil a (f64-vec-make n 0.0) 0 n) 0
+                   (mix64 (f64-vec-axpy k a b) 0 (mix64 (f64-vec-scale a k) 0 (mix64 (f64-vec-mul a b) 0 (mix64 (f64-vec-add a b) 0 0)))))))
+        (w/hex (mix32 (loop-map32 c d (f32-vec-make n 0.0) 0 n) 0 (mix32 (f32-vec-scale c k) 0 (mix32 (f32-vec-add c d) 0 0))))
+        (loop-ints ints 0 n 7) (i64-vec-sum ints) (loop-bytes bytes 0 n 0) (u8-vec-sum bytes))))
+
+  ;; Rows for a list of lengths.
+  (def- rows ((key int) (ns (list i64))) -> (list any) (if (null ns) nil (cons (row key (car ns)) (rows key (cdr ns)))))
+
+  ;; Integers from a to b.
+  (def- upto ((a i64) (b i64)) -> (list i64) (if (fx> a b) nil (cons a (upto (fx+ a 1) b))))
+
+  ;; Subnormal, signed zero and overflow lanes, at a length that uses a wide loop and a tail.
+  (def- special ((key int)) -> any
+    (let* ((q (bits->f64 (w/word key "1"))) (half (bits->f64 (w/word key "3fe0000000000000")))
+           (nz (bits->f64 (w/word key "8000000000000000"))) (big (bits->f64 (w/word key "7fefffffffffffff")))
+           (v (f64-vec-make 37 (f64* q 3.0))) (z (f64-vec-make 37 nz)))
+      (list (w/bits (f64-vec-sum v)) (w/bits (loop-sum v 0 37 0.0)) (w/hex (mix64 (f64-vec-scale v half) 0 0))
+        (w/hex (mix64 (f64-vec-add z z) 0 0)) (w/hex (mix64 (f64-vec-add (f64-vec-make 37 big) (f64-vec-make 37 big)) 0 0))
+        (w/bits (loop-max z 0 37 nz)))))
+
+  ;; Everything in this module as one digest, for the library exports.
+  (def vector-digest ((key int)) -> int
+    (let ((a (fill64 (f64-vec-make 1000 0.0) 0 (u64-xor 5 key))))
+      (w/mix (w/mix (f64->bits (f64-vec-sum a)) (f64->bits (loop-dot a a 0 1000 0.0))) (mix64 (stencil a (f64-vec-make 1000 0.0) 0 1000) 0 0))))
+
+  ;; Every vector case. The longest lengths pass the size where reductions start splitting their work.
+  (def vector-cases ((key int)) -> str
+    (let ((lengths (append (upto 0 70) (list 127 128 129 255 256 1000 4099 20000 40000))))
+      (cat
+        (w/check "exact reductions at every length" (exact-bad lengths nil) nil)
+        (w/line "vector rows" (rows key lengths))
+        (w/line "special lanes" (special key))))))

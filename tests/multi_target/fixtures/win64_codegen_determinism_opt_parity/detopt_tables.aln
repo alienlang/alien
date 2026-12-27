@@ -1,0 +1,247 @@
+;;; A wide table of small functions and constants for the codegen determinism program.
+;;;
+;;; Nothing here is clever, and that is the point. Ninety-six named functions, their strings and their constants give
+;;; the compiler enough symbols to intern, order and lay out that a hash table leaking its iteration order into a COFF
+;;; object would have somewhere to show. Every entry runs, so none of them can be shaken out of the object.
+
+(module detopt_tables
+  (export table-cases table-digest)
+
+  (import detopt_show :as w)
+
+  ;; Table entry 0.
+  (def- entry-000 ((x i64)) -> any (list "amber" (fx+ (fx* x 13) 104729) (mod (fx+ x 104729) 63)))
+  ;; Table entry 1.
+  (def- entry-001 ((x i64)) -> any (list "birch" (cat "birch-" (str (fx+ x 1))) (fxand (fxxor x 112648) 65535)))
+  ;; Table entry 2.
+  (def- entry-002 ((x i64)) -> any (list "cedar" (vec (fx- x 2) 120567 (fx* x x)) (f64 (fx+ x 87))))
+  ;; Table entry 3.
+  (def- entry-003 ((x i64)) -> any (list "delta" (list (fx+ x 3) "indigo" (fxshr (fx+ 128486 x) 3)) (mod x 27)))
+  ;; Table entry 4.
+  (def- entry-004 ((x i64)) -> any (list "ember" (fx+ (fx* x 64) 136405) (mod (fx+ x 136405) 114)))
+  ;; Table entry 5.
+  (def- entry-005 ((x i64)) -> any (list "flint" (cat "flint-" (str (fx+ x 5))) (fxand (fxxor x 144324) 65535)))
+  ;; Table entry 6.
+  (def- entry-006 ((x i64)) -> any (list "garnet" (vec (fx- x 6) 152243 (fx* x x)) (f64 (fx+ x 41))))
+  ;; Table entry 7.
+  (def- entry-007 ((x i64)) -> any (list "harbor" (list (fx+ x 7) "magnet" (fxshr (fx+ 160162 x) 3)) (mod x 78)))
+  ;; Table entry 8.
+  (def- entry-008 ((x i64)) -> any (list "ivory" (fx+ (fx* x 18) 168081) (mod (fx+ x 168081) 68)))
+  ;; Table entry 9.
+  (def- entry-009 ((x i64)) -> any (list "juniper" (cat "juniper-" (str (fx+ x 9))) (fxand (fxxor x 176000) 65535)))
+  ;; Table entry 10.
+  (def- entry-010 ((x i64)) -> any (list "kettle" (vec (fx- x 10) 183919 (fx* x x)) (f64 (fx+ x 92))))
+  ;; Table entry 11.
+  (def- entry-011 ((x i64)) -> any (list "lagoon" (list (fx+ x 11) "quiver" (fxshr (fx+ 191838 x) 3)) (mod x 32)))
+  ;; Table entry 12.
+  (def- entry-012 ((x i64)) -> any (list "marble" (fx+ (fx* x 69) 199757) (mod (fx+ x 199757) 119)))
+  ;; Table entry 13.
+  (def- entry-013 ((x i64)) -> any (list "nickel" (cat "nickel-" (str (fx+ x 13))) (fxand (fxxor x 207676) 65535)))
+  ;; Table entry 14.
+  (def- entry-014 ((x i64)) -> any (list "onyx" (vec (fx- x 14) 215595 (fx* x x)) (f64 (fx+ x 46))))
+  ;; Table entry 15.
+  (def- entry-015 ((x i64)) -> any (list "pebble" (list (fx+ x 15) "urban" (fxshr (fx+ 223514 x) 3)) (mod x 83)))
+  ;; Table entry 16.
+  (def- entry-016 ((x i64)) -> any (list "quartz" (fx+ (fx* x 23) 231433) (mod (fx+ x 231433) 73)))
+  ;; Table entry 17.
+  (def- entry-017 ((x i64)) -> any (list "ridge" (cat "ridge-" (str (fx+ x 17))) (fxand (fxxor x 239352) 65535)))
+  ;; Table entry 18.
+  (def- entry-018 ((x i64)) -> any (list "saddle" (vec (fx- x 18) 247271 (fx* x x)) (f64 (fx+ x 97))))
+  ;; Table entry 19.
+  (def- entry-019 ((x i64)) -> any (list "timber" (list (fx+ x 19) "yarrow" (fxshr (fx+ 255190 x) 3)) (mod x 37)))
+  ;; Table entry 20.
+  (def- entry-020 ((x i64)) -> any (list "umber" (fx+ (fx* x 74) 263109) (mod (fx+ x 263109) 124)))
+  ;; Table entry 21.
+  (def- entry-021 ((x i64)) -> any (list "velvet" (cat "velvet-" (str (fx+ x 21))) (fxand (fxxor x 271028) 65535)))
+  ;; Table entry 22.
+  (def- entry-022 ((x i64)) -> any (list "walnut" (vec (fx- x 22) 278947 (fx* x x)) (f64 (fx+ x 51))))
+  ;; Table entry 23.
+  (def- entry-023 ((x i64)) -> any (list "xenon" (list (fx+ x 23) "cobalt" (fxshr (fx+ 286866 x) 3)) (mod x 88)))
+  ;; Table entry 24.
+  (def- entry-024 ((x i64)) -> any (list "yellow" (fx+ (fx* x 28) 294785) (mod (fx+ x 294785) 78)))
+  ;; Table entry 25.
+  (def- entry-025 ((x i64)) -> any (list "zephyr" (cat "zephyr-" (str (fx+ x 25))) (fxand (fxxor x 302704) 65535)))
+  ;; Table entry 26.
+  (def- entry-026 ((x i64)) -> any (list "alder" (vec (fx- x 26) 310623 (fx* x x)) (f64 (fx+ x 5))))
+  ;; Table entry 27.
+  (def- entry-027 ((x i64)) -> any (list "basalt" (list (fx+ x 27) "grove" (fxshr (fx+ 318542 x) 3)) (mod x 42)))
+  ;; Table entry 28.
+  (def- entry-028 ((x i64)) -> any (list "copper" (fx+ (fx* x 79) 326461) (mod (fx+ x 326461) 129)))
+  ;; Table entry 29.
+  (def- entry-029 ((x i64)) -> any (list "dune" (cat "dune-" (str (fx+ x 29))) (fxand (fxxor x 334380) 65535)))
+  ;; Table entry 30.
+  (def- entry-030 ((x i64)) -> any (list "elm" (vec (fx- x 30) 342299 (fx* x x)) (f64 (fx+ x 56))))
+  ;; Table entry 31.
+  (def- entry-031 ((x i64)) -> any (list "fjord" (list (fx+ x 31) "kaolin" (fxshr (fx+ 350218 x) 3)) (mod x 93)))
+  ;; Table entry 32.
+  (def- entry-032 ((x i64)) -> any (list "granite" (fx+ (fx* x 33) 358137) (mod (fx+ x 358137) 83)))
+  ;; Table entry 33.
+  (def- entry-033 ((x i64)) -> any (list "hemlock" (cat "hemlock-" (str (fx+ x 33))) (fxand (fxxor x 366056) 65535)))
+  ;; Table entry 34.
+  (def- entry-034 ((x i64)) -> any (list "indigo" (vec (fx- x 34) 373975 (fx* x x)) (f64 (fx+ x 10))))
+  ;; Table entry 35.
+  (def- entry-035 ((x i64)) -> any (list "jasper" (list (fx+ x 35) "ochre" (fxshr (fx+ 381894 x) 3)) (mod x 47)))
+  ;; Table entry 36.
+  (def- entry-036 ((x i64)) -> any (list "kelp" (fx+ (fx* x 84) 389813) (mod (fx+ x 389813) 134)))
+  ;; Table entry 37.
+  (def- entry-037 ((x i64)) -> any (list "linen" (cat "linen-" (str (fx+ x 37))) (fxand (fxxor x 397732) 65535)))
+  ;; Table entry 38.
+  (def- entry-038 ((x i64)) -> any (list "magnet" (vec (fx- x 38) 405651 (fx* x x)) (f64 (fx+ x 61))))
+  ;; Table entry 39.
+  (def- entry-039 ((x i64)) -> any (list "nutmeg" (list (fx+ x 39) "silt" (fxshr (fx+ 413570 x) 3)) (mod x 98)))
+  ;; Table entry 40.
+  (def- entry-040 ((x i64)) -> any (list "opal" (fx+ (fx* x 38) 421489) (mod (fx+ x 421489) 88)))
+  ;; Table entry 41.
+  (def- entry-041 ((x i64)) -> any (list "pumice" (cat "pumice-" (str (fx+ x 41))) (fxand (fxxor x 429408) 65535)))
+  ;; Table entry 42.
+  (def- entry-042 ((x i64)) -> any (list "quiver" (vec (fx- x 42) 437327 (fx* x x)) (f64 (fx+ x 15))))
+  ;; Table entry 43.
+  (def- entry-043 ((x i64)) -> any (list "rowan" (list (fx+ x 43) "wicker" (fxshr (fx+ 445246 x) 3)) (mod x 52)))
+  ;; Table entry 44.
+  (def- entry-044 ((x i64)) -> any (list "slate" (fx+ (fx* x 89) 453165) (mod (fx+ x 453165) 139)))
+  ;; Table entry 45.
+  (def- entry-045 ((x i64)) -> any (list "topaz" (cat "topaz-" (str (fx+ x 45))) (fxand (fxxor x 461084) 65535)))
+  ;; Table entry 46.
+  (def- entry-046 ((x i64)) -> any (list "urban" (vec (fx- x 46) 469003 (fx* x x)) (f64 (fx+ x 66))))
+  ;; Table entry 47.
+  (def- entry-047 ((x i64)) -> any (list "violet" (list (fx+ x 47) "agate" (fxshr (fx+ 476922 x) 3)) (mod x 6)))
+  ;; Table entry 48.
+  (def- entry-048 ((x i64)) -> any (list "willow" (fx+ (fx* x 43) 484841) (mod (fx+ x 484841) 93)))
+  ;; Table entry 49.
+  (def- entry-049 ((x i64)) -> any (list "xylem" (cat "xylem-" (str (fx+ x 49))) (fxand (fxxor x 492760) 65535)))
+  ;; Table entry 50.
+  (def- entry-050 ((x i64)) -> any (list "yarrow" (vec (fx- x 50) 500679 (fx* x x)) (f64 (fx+ x 20))))
+  ;; Table entry 51.
+  (def- entry-051 ((x i64)) -> any (list "zinc" (list (fx+ x 51) "epidote" (fxshr (fx+ 508598 x) 3)) (mod x 57)))
+  ;; Table entry 52.
+  (def- entry-052 ((x i64)) -> any (list "aspen" (fx+ (fx* x 94) 516517) (mod (fx+ x 516517) 144)))
+  ;; Table entry 53.
+  (def- entry-053 ((x i64)) -> any (list "bronze" (cat "bronze-" (str (fx+ x 53))) (fxand (fxxor x 524436) 65535)))
+  ;; Table entry 54.
+  (def- entry-054 ((x i64)) -> any (list "cobalt" (vec (fx- x 54) 532355 (fx* x x)) (f64 (fx+ x 71))))
+  ;; Table entry 55.
+  (def- entry-055 ((x i64)) -> any (list "drift" (list (fx+ x 55) "ilmenite" (fxshr (fx+ 540274 x) 3)) (mod x 11)))
+  ;; Table entry 56.
+  (def- entry-056 ((x i64)) -> any (list "ebony" (fx+ (fx* x 48) 548193) (mod (fx+ x 548193) 98)))
+  ;; Table entry 57.
+  (def- entry-057 ((x i64)) -> any (list "feldspar" (cat "feldspar-" (str (fx+ x 57))) (fxand (fxxor x 556112) 65535)))
+  ;; Table entry 58.
+  (def- entry-058 ((x i64)) -> any (list "grove" (vec (fx- x 58) 564031 (fx* x x)) (f64 (fx+ x 25))))
+  ;; Table entry 59.
+  (def- entry-059 ((x i64)) -> any (list "hazel" (list (fx+ x 59) "malachite" (fxshr (fx+ 571950 x) 3)) (mod x 62)))
+  ;; Table entry 60.
+  (def- entry-060 ((x i64)) -> any (list "iron" (fx+ (fx* x 2) 579869) (mod (fx+ x 579869) 52)))
+  ;; Table entry 61.
+  (def- entry-061 ((x i64)) -> any (list "jade" (cat "jade-" (str (fx+ x 61))) (fxand (fxxor x 587788) 65535)))
+  ;; Table entry 62.
+  (def- entry-062 ((x i64)) -> any (list "kaolin" (vec (fx- x 62) 595707 (fx* x x)) (f64 (fx+ x 76))))
+  ;; Table entry 63.
+  (def- entry-063 ((x i64)) -> any (list "larch" (list (fx+ x 63) "rutile" (fxshr (fx+ 603626 x) 3)) (mod x 16)))
+  ;; Table entry 64.
+  (def- entry-064 ((x i64)) -> any (list "mica" (fx+ (fx* x 53) 611545) (mod (fx+ x 611545) 103)))
+  ;; Table entry 65.
+  (def- entry-065 ((x i64)) -> any (list "nemesis" (cat "nemesis-" (str (fx+ x 65))) (fxand (fxxor x 619464) 65535)))
+  ;; Table entry 66.
+  (def- entry-066 ((x i64)) -> any (list "ochre" (vec (fx- x 66) 627383 (fx* x x)) (f64 (fx+ x 30))))
+  ;; Table entry 67.
+  (def- entry-067 ((x i64)) -> any (list "pyrite" (list (fx+ x 67) "cedar" (fxshr (fx+ 635302 x) 3)) (mod x 67)))
+  ;; Table entry 68.
+  (def- entry-068 ((x i64)) -> any (list "quarry" (fx+ (fx* x 7) 643221) (mod (fx+ x 643221) 57)))
+  ;; Table entry 69.
+  (def- entry-069 ((x i64)) -> any (list "russet" (cat "russet-" (str (fx+ x 69))) (fxand (fxxor x 651140) 65535)))
+  ;; Table entry 70.
+  (def- entry-070 ((x i64)) -> any (list "silt" (vec (fx- x 70) 659059 (fx* x x)) (f64 (fx+ x 81))))
+  ;; Table entry 71.
+  (def- entry-071 ((x i64)) -> any (list "talc" (list (fx+ x 71) "garnet" (fxshr (fx+ 666978 x) 3)) (mod x 21)))
+  ;; Table entry 72.
+  (def- entry-072 ((x i64)) -> any (list "urchin" (fx+ (fx* x 58) 674897) (mod (fx+ x 674897) 108)))
+  ;; Table entry 73.
+  (def- entry-073 ((x i64)) -> any (list "verdant" (cat "verdant-" (str (fx+ x 73))) (fxand (fxxor x 682816) 65535)))
+  ;; Table entry 74.
+  (def- entry-074 ((x i64)) -> any (list "wicker" (vec (fx- x 74) 690735 (fx* x x)) (f64 (fx+ x 35))))
+  ;; Table entry 75.
+  (def- entry-075 ((x i64)) -> any (list "xeric" (list (fx+ x 75) "kettle" (fxshr (fx+ 698654 x) 3)) (mod x 72)))
+  ;; Table entry 76.
+  (def- entry-076 ((x i64)) -> any (list "yoke" (fx+ (fx* x 12) 706573) (mod (fx+ x 706573) 62)))
+  ;; Table entry 77.
+  (def- entry-077 ((x i64)) -> any (list "zircon" (cat "zircon-" (str (fx+ x 77))) (fxand (fxxor x 714492) 65535)))
+  ;; Table entry 78.
+  (def- entry-078 ((x i64)) -> any (list "agate" (vec (fx- x 78) 722411 (fx* x x)) (f64 (fx+ x 86))))
+  ;; Table entry 79.
+  (def- entry-079 ((x i64)) -> any (list "beryl" (list (fx+ x 79) "onyx" (fxshr (fx+ 730330 x) 3)) (mod x 26)))
+  ;; Table entry 80.
+  (def- entry-080 ((x i64)) -> any (list "cinder" (fx+ (fx* x 63) 738249) (mod (fx+ x 738249) 113)))
+  ;; Table entry 81.
+  (def- entry-081 ((x i64)) -> any (list "dolomite" (cat "dolomite-" (str (fx+ x 81))) (fxand (fxxor x 746168) 65535)))
+  ;; Table entry 82.
+  (def- entry-082 ((x i64)) -> any (list "epidote" (vec (fx- x 82) 754087 (fx* x x)) (f64 (fx+ x 40))))
+  ;; Table entry 83.
+  (def- entry-083 ((x i64)) -> any (list "fluorspar" (list (fx+ x 83) "saddle" (fxshr (fx+ 762006 x) 3)) (mod x 77)))
+  ;; Table entry 84.
+  (def- entry-084 ((x i64)) -> any (list "gabbro" (fx+ (fx* x 17) 769925) (mod (fx+ x 769925) 67)))
+  ;; Table entry 85.
+  (def- entry-085 ((x i64)) -> any (list "hematite" (cat "hematite-" (str (fx+ x 85))) (fxand (fxxor x 777844) 65535)))
+  ;; Table entry 86.
+  (def- entry-086 ((x i64)) -> any (list "ilmenite" (vec (fx- x 86) 785763 (fx* x x)) (f64 (fx+ x 91))))
+  ;; Table entry 87.
+  (def- entry-087 ((x i64)) -> any (list "jet" (list (fx+ x 87) "walnut" (fxshr (fx+ 793682 x) 3)) (mod x 31)))
+  ;; Table entry 88.
+  (def- entry-088 ((x i64)) -> any (list "kyanite" (fx+ (fx* x 68) 801601) (mod (fx+ x 801601) 118)))
+  ;; Table entry 89.
+  (def- entry-089 ((x i64)) -> any (list "lazurite" (cat "lazurite-" (str (fx+ x 89))) (fxand (fxxor x 809520) 65535)))
+  ;; Table entry 90.
+  (def- entry-090 ((x i64)) -> any (list "malachite" (vec (fx- x 90) 817439 (fx* x x)) (f64 (fx+ x 45))))
+  ;; Table entry 91.
+  (def- entry-091 ((x i64)) -> any (list "nepheline" (list (fx+ x 91) "alder" (fxshr (fx+ 825358 x) 3)) (mod x 82)))
+  ;; Table entry 92.
+  (def- entry-092 ((x i64)) -> any (list "olivine" (fx+ (fx* x 22) 833277) (mod (fx+ x 833277) 72)))
+  ;; Table entry 93.
+  (def- entry-093 ((x i64)) -> any (list "peridot" (cat "peridot-" (str (fx+ x 93))) (fxand (fxxor x 841196) 65535)))
+  ;; Table entry 94.
+  (def- entry-094 ((x i64)) -> any (list "rutile" (vec (fx- x 94) 849115 (fx* x x)) (f64 (fx+ x 96))))
+  ;; Table entry 95.
+  (def- entry-095 ((x i64)) -> any (list "serpentine" (list (fx+ x 95) "elm" (fxshr (fx+ 857034 x) 3)) (mod x 36)))
+  ;; Every entry, in table order.
+  (def- entries () -> (list (fn (i64) any))
+    (list entry-000 entry-001 entry-002 entry-003 entry-004 entry-005 entry-006 entry-007 entry-008 entry-009 entry-010
+      entry-011 entry-012 entry-013 entry-014 entry-015 entry-016 entry-017 entry-018 entry-019 entry-020 entry-021 entry-022
+      entry-023 entry-024 entry-025 entry-026 entry-027 entry-028 entry-029 entry-030 entry-031 entry-032 entry-033 entry-034
+      entry-035 entry-036 entry-037 entry-038 entry-039 entry-040 entry-041 entry-042 entry-043 entry-044 entry-045 entry-046
+      entry-047 entry-048 entry-049 entry-050 entry-051 entry-052 entry-053 entry-054 entry-055 entry-056 entry-057 entry-058
+      entry-059 entry-060 entry-061 entry-062 entry-063 entry-064 entry-065 entry-066 entry-067 entry-068 entry-069 entry-070
+      entry-071 entry-072 entry-073 entry-074 entry-075 entry-076 entry-077 entry-078 entry-079 entry-080 entry-081 entry-082
+      entry-083 entry-084 entry-085 entry-086 entry-087 entry-088 entry-089 entry-090 entry-091 entry-092 entry-093 entry-094
+      entry-095))
+  ;; A constant string for every entry.
+  (def- labels () -> (list str)
+    (list "amber:7" "birch:20" "cedar:33" "delta:46" "ember:59" "flint:72" "garnet:85" "harbor:98" "ivory:111" "juniper:124"
+      "kettle:137" "lagoon:150" "marble:163" "nickel:176" "onyx:189" "pebble:202" "quartz:215" "ridge:228" "saddle:241"
+      "timber:254" "umber:267" "velvet:280" "walnut:293" "xenon:306" "yellow:319" "zephyr:332" "alder:345" "basalt:358"
+      "copper:371" "dune:384" "elm:397" "fjord:410" "granite:423" "hemlock:436" "indigo:449" "jasper:462" "kelp:475" "linen:488"
+      "magnet:501" "nutmeg:514" "opal:527" "pumice:540" "quiver:553" "rowan:566" "slate:579" "topaz:592" "urban:605"
+      "violet:618" "willow:631" "xylem:644" "yarrow:657" "zinc:670" "aspen:683" "bronze:696" "cobalt:709" "drift:722"
+      "ebony:735" "feldspar:748" "grove:761" "hazel:774" "iron:787" "jade:800" "kaolin:813" "larch:826" "mica:839" "nemesis:852"
+      "ochre:865" "pyrite:878" "quarry:891" "russet:904" "silt:917" "talc:930" "urchin:943" "verdant:956" "wicker:969"
+      "xeric:982" "yoke:995" "zircon:1008" "agate:1021" "beryl:1034" "cinder:1047" "dolomite:1060" "epidote:1073"
+      "fluorspar:1086" "gabbro:1099" "hematite:1112" "ilmenite:1125" "jet:1138" "kyanite:1151" "lazurite:1164" "malachite:1177"
+      "nepheline:1190" "olivine:1203" "peridot:1216" "rutile:1229" "serpentine:1242"))
+  ;; Every entry applied to one input.
+  (def- apply-all ((fs (list (fn (i64) any))) (x i64)) -> (list any)
+    (if (null fs) nil (cons ((car fs) x) (apply-all (cdr fs) x))))
+
+  ;; Digest of the labels, which depends on their order.
+  (def- label-digest ((xs (list str)) (h int)) -> int
+    (if (null xs) h (label-digest (cdr xs) (w/mix h (bytes-crc32c (car xs) 0 (len (car xs)))))))
+
+  ;; Everything in this module as one digest, for the library exports.
+  (def table-digest ((key int)) -> int
+    (w/mix (label-digest (labels) key) (bytes-crc32c (w/show (apply-all (entries) 17)) 0 (len (w/show (apply-all (entries) 17))))))
+
+  ;; Every table case, at two inputs so that a constant cannot stand in for the arithmetic.
+  (def table-cases ((key int)) -> str
+    (let ((x (fx+ 17 (mod key 1000))))
+      (cat
+        (w/check "table size" (list (len (entries)) (len (labels)) (car (labels))) (list 96 96 "amber:7"))
+        (w/line "table entries" (apply-all (entries) x))
+        (w/line "table entries again" (apply-all (entries) (fx- 0 x)))
+        (w/line "table labels" (list (labels) (w/hex (label-digest (labels) key))))))))

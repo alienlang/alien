@@ -1,0 +1,24 @@
+;;; The part of the codegen determinism program that every build runs, whatever its runtime or level.
+
+(module detopt_program
+  (export key-arg run-shared finish)
+
+  (import detopt_control :as control)
+  (import detopt_data :as data)
+  (import detopt_numeric :as numeric)
+  (import detopt_tables :as tables)
+  (import detopt_vectors :as vectors)
+
+  ;; The one program argument, which must be 0. The compiler cannot know that, so the work below stays at run time at
+  ;; every level instead of turning into constants at the higher ones.
+  (def key-arg () -> int !io
+    (let ((args (cli-args))) (if (equal args (list "0")) (int (car args)) (error "expected one argument, 0"))))
+
+  ;; Data, control flow, exceptions, numbers, vectors and the wide table, in that order.
+  (def run-shared ((key int)) -> str (!try !actors)
+    (cat (data/data-cases key) (control/control-cases key) (control/exception-cases key) (numeric/numeric-cases key)
+      (vectors/vector-cases key) (tables/table-cases key) "--- end of the shared part ---\n"))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 !io
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))

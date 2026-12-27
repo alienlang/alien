@@ -1,0 +1,89 @@
+;;; Lossless text for the codegen determinism program, plus the opaque words that keep its work at run time.
+;;;
+;;; Strings carry their byte length and doubles their IEEE bits, so the byte comparison in the suite cannot lose a sign
+;;; of zero, a subnormal or a trailing byte. Algebraic data and records are rendered by their own modules first, since
+;;; their storage tags are an implementation detail and this program compares meanings, not layouts.
+
+(module detopt_show
+  (export show line check word bits hex step next-word mix)
+
+  ;; Value of hexadecimal text h from byte i.
+  (def- hex-in ((h str) (i i64) (acc int)) -> int
+    (if (fx>= i (len h)) acc
+      (let ((c (byte h i))) (hex-in h (fx+ i 1) (+ (* 16 acc) (if (fx< c 58) (fx- c 48) (fx- c 87)))))))
+
+  ;; Word that hexadecimal text h stands for. The key arrives on the command line and is 0, which the compiler cannot
+  ;; know, so no level can fold the work on a word away at compile time.
+  (def word ((key int) (h str)) -> int (u64-xor (hex-in h 0 0) key))
+
+  ;; Hexadecimal text of a nonnegative word.
+  (def- hex-out ((w int) (acc str)) -> str
+    (let ((c (cat (bytes-byte (byte "0123456789abcdef" (mod w 16))) acc))) (if (< w 16) c (hex-out (/ w 16) c))))
+
+  ;; Hexadecimal text of a 64-bit word, taken modulo 2^64 first.
+  (def hex ((w int)) -> str (hex-out (u64+ w 0) ""))
+
+  ;; IEEE bits of a double, NaN payload and the sign of zero included.
+  (def bits ((x f64)) -> str (hex (f64->bits x)))
+
+  ;; Append a rendered value to a builder. Map entries follow the order that map-keys returns, because that order is
+  ;; part of what the suite holds constant across builds.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((eq x t) (strbuf-push-str! b "t"))
+      ((stringp x) (put-text! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! b "f/") (bits (car (list x)))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Append text with its control bytes escaped, so one case always stays on one line.
+  (def- put-text! ((b !strbuf) (x str) (i i64)) -> !strbuf
+    (if (fx>= i (len x)) b
+      (let ((c (byte x i)))
+        (put-text! (strbuf-push-str! b (cond ((fx= c 10) "\\n") ((fx= c 13) "\\r") ((fx= c 9) "\\t") ((fx= c 92) "\\\\")
+                                             ((and (fx>= c 32) (fx< c 127)) (bytes-byte c)) (t (cat "\\x" (hex c)))))
+          x (fx+ i 1)))))
+
+  ;; Append the items of an indexable value, separated by one space.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order of ks.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Render any value that a section has already reduced to lists, vectors, maps, text and numbers.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case, ended by a newline.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; One named case that the program checks itself, against literals or an independent invariant. Only these lines
+  ;; get that treatment: 17 of the 50 shared lines and 1 of the 4 extra actor lines, listed in the suite header. The
+  ;; other lines go through `line` above and are only compared across builds, so builds that all agreed on a wrong
+  ;; value there would still pass. A wrong checked answer stops the program instead.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got) (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Next SplitMix64 state.
+  (def step ((x int)) -> int (u64+ x 11400714819323198485))
+
+  ;; SplitMix64 output word of a state.
+  (def next-word ((x int)) -> int
+    (let* ((a (u64* (u64-xor x (u64-shr x 30)) 13787848793156543929)) (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931)))
+      (u64-xor b (u64-shr b 31))))
+
+  ;; Fold one word into a digest that depends on the order of its inputs.
+  (def mix ((h int) (w int)) -> int (u64* (u64-rotl (u64-xor h w) 23) 11400714819323198485)))
