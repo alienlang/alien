@@ -2,7 +2,7 @@
 ;;;
 ;;; `--call main --args "(op)" -- v` runs one library operation on secrets derived from the one-digit variant v.
 ;;; Everything public (peer keys, nonces, lengths, moduli, the ML-KEM encapsulation key) is the same for every v, so two
-;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..38 return the output length
+;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..40 return the output length
 ;;; (or a negative number on failure); ops 90..93 are leaky controls; op 80 is a functional check of the inputs.
 
 (import result :as r)
@@ -102,6 +102,29 @@
                      ((r/None) -2)
                      ((r/Some p) (match (asn1/pem-bytes p) ((r/Some b) (if (c/ct-eq b der) (len b) -4)) ((r/None) -3)))))))
 
+;; PEM text of a private key with 121 bytes from label.
+(def- checked-text ((label str) (v i64)) -> u8-vec
+  (match (pc/pem-encode-secret-checked (u8-vec-copy-str (u8-vec-make 11 0) 0 "PRIVATE KEY")
+                                       (u8-vec-copy-str (u8-vec-make 121 0) 0 (bytes-of label v 121)) 0 121)
+    ((r/Ok text) text) ((r/Err _) (u8-vec-make 0 0))))
+
+;; Payload length of a fixed block at the start of a 64 KiB buffer when 8192 v bytes follow it, under a size cap above all of
+;; them; then the same without the END line under a cap of 4096 bytes, which must be refused. The work must depend neither on
+;; the tail nor on text past the cap. Here v is not a secret, but the same comparison applies.
+(def- pem-tail ((v i64)) -> i64
+  (let* ((text (checked-text "derk" 0)) (n (u8-vec-len text)) (end (fx+ n (fx* 8192 v)))
+         (whole (put-all text 0 n (u8-vec-make 65536 10))) (open (put-all text 0 (fx- n 30) (u8-vec-make 65536 65))))
+    (match (pc/pem-decode-secret-checked open 0 end 2 2 4096 4096)
+      ((r/Ok _) -3)
+      ((r/Err _) (match (pc/pem-decode-secret-checked whole 0 end 2 2 1000000 4096) ((r/Ok b) (u8-vec-len b)) ((r/Err _) -2))))))
+(def- put-all ((src u8-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
+  (if (fx>= i n) out (put-all src (fx+ i 1) n (u8-vec-set out i (u8-vec-ref src i)))))
+
+;; -2 for a private key with '-' as the third character of its data: the comparison includes the characters after it.
+(def- pem-hyphen ((v i64)) -> i64
+  (let* ((text (checked-text "derk" v)) (n (u8-vec-len text)) (bad (u8-vec-set (put-all text 0 n (u8-vec-make n 0)) 30 45)))
+    (match (pc/pem-decode-secret-checked bad 0 n 12 2 4096 4096) ((r/Ok b) (u8-vec-len b)) ((r/Err _) -2))))
+
 ;; s with '!' at position 8 v + 1, written without a branch or index on v: each variant spoils another group.
 (def- with-bad ((s str) (v i64)) -> str (bad-loop s (fx+ (fx* 8 v) 1) 0 (strbuf-new (len s))))
 (def- bad-loop ((s str) (p i64) (i i64) (sb !strbuf)) -> str
@@ -168,6 +191,8 @@
       ((fx= op 36) (n-of (c/hex-decode (with-bad "00112233445566778899aabbccddeeffABCDEF0123" v))))
       ((fx= op 37) (if (null (b64/base64-decode-ct (with-bad "TWFuUGx1c01hblBsdXNNYW5QbHVzTWFuUGx1c01hbA==" v))) -1 0))
       ((fx= op 38) (n-of (kem-dec-seed v)))
+      ((fx= op 39) (pem-tail v))
+      ((fx= op 40) (pem-hyphen v))
       ((fx= op 80) (kem-sanity))
       ((fx= op 90) (fx+ 32 (fxand 0 (early-eq k32 (bytes-of "keyk" 0 32) 0))))
       ((fx= op 91) (fx+ 256 (byte (modulus) (fxand (byte k32 0) 31))))

@@ -1013,9 +1013,15 @@
   (def- copy-span ((buf &u8-vec) (i i64) (end i64) (out !u8-vec) (o i64)) -> !u8-vec
     (if (fx>= i end) out (copy-span buf (fx+ i 1) end (u8-vec-set out o (u8-vec-ref buf i)) (fx+ o 1))))
 
-  ;; Position of the first '-' in buf[i..end), or end. No data character is '-'.
-  (def- find-hyphen ((buf &u8-vec) (i i64) (end i64)) -> i64
-    (cond ((fx>= i end) end) ((fx= (u8-vec-ref buf i) 45) i) (t (find-hyphen buf (fx+ i 1) end))))
+  ;; Start of the first line in buf[i..lim) that begins with "-----", or lim. at-start is true when i starts a line.
+  (def- find-armor-line ((buf &u8-vec) (i i64) (lim i64) (end i64) (at-start bool)) -> i64
+    (cond ((fx>= i lim) lim)
+          ((and at-start (has-5-hyphens? buf i end)) i)
+          (t (find-armor-line buf (fx+ i 1) lim end (fx= (u8-vec-ref buf i) 10)))))
+
+  ;; Position after the first line feed in buf[i..lim), or lim.
+  (def- after-lf ((buf &u8-vec) (i i64) (lim i64)) -> i64
+    (cond ((fx>= i lim) lim) ((fx= (u8-vec-ref buf i) 10) (fx+ i 1)) (t (after-lf buf (fx+ i 1) lim))))
 
   ;; Replace every Base64 data character of v[i..end) by 'A'.
   (def- blank-span ((v !u8-vec) (i i64) (end i64)) -> !u8-vec
@@ -1029,8 +1035,27 @@
         (body-text buf blank pos (fx+ i 1) end
                    (if (or (fx= k 10) (fx= k 13)) sb (strbuf-push-byte! sb (u8-vec-ref buf i)))))))
 
-  ;; Like `pem-decode-checked`, for private keys. Treated as public: the labels, line structure, padding and the
-  ;; outcome. Where a block has several faults, the message may name another one of them.
+  ;; Decode the block in the window buf[pos..stop), whose data lies in [b0..b1).
+  (def- decode-window ((buf &u8-vec) (pos i64) (stop i64) (b0 i64) (b1 i64) (flags i64)
+                       (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result u8-vec str)
+    (let* ((n (fx- stop pos))
+           ((c0 !u8-vec) (copy-span buf pos stop (u8-vec-make n 0) 0))
+           (blank (blank-span c0 (fx- b0 pos) (fx- b1 pos)))
+           (meta (pem-validate-into blank 0 n flags allowed-label-mask max-pem max-der (pem-meta-new)))
+           (rc (pem-meta-rc meta)))
+      (cond
+        ((< rc 0) (res/Err (pem-err-msg rc)))
+        ((> (get-i64 meta 6) 16777216) (res/Err "pem: decoded DER exceeds 16 MiB cap"))
+        (t
+         (let ((der (base64-decode-ct (body-text buf blank pos (fx+ pos (get-i64 meta 4)) (fx+ pos (get-i64 meta 5))
+                                                 (strbuf-new (fx+ 4 (fx* 2 (get-i64 meta 6))))))))
+           (if (null der) (res/Err (pem-err-msg -10))
+             (res/Ok (u8-vec-copy-str (u8-vec-make (len der) 0) 0 der))))))))
+
+  ;; Like `pem-decode-checked`, for private keys. Treated as public: the labels, line structure, padding, the bytes that
+  ;; are not data characters, and the outcome. Where a block has several faults, the message may name another one of
+  ;; them. Work and memory depend on the text up to the end of the block, not on what follows it, and never reach past
+  ;; max-pem.
   (def pem-decode-secret-checked ((buf &u8-vec) (pos i64) (end i64) (flags i64)
                                   (allowed-label-mask i64) (max-pem i64) (max-der i64)) -> (res/Result u8-vec str)
     (let ((bs (pem-find-begin buf pos end flags max-pem max-der)))
@@ -1038,19 +1063,11 @@
         (let* ((cap-end (if (> (- end pos) max-pem) (+ pos max-pem) end))
                (ble (validate-begin-line buf bs end cap-end flags allowed-label-mask)))
           (if (< ble 0) (res/Err (pem-err-msg ble))
-            (let* ((n (fx- end pos)) (b0 (line-next buf ble end)) (b1 (find-hyphen buf b0 end))
-                   ((c0 !u8-vec) (copy-span buf pos end (u8-vec-make n 0) 0))
-                   (blank (blank-span c0 (fx- b0 pos) (fx- b1 pos)))
-                   (meta (pem-validate-into blank 0 n flags allowed-label-mask max-pem max-der (pem-meta-new)))
-                   (rc (pem-meta-rc meta)))
-              (cond
-                ((< rc 0) (res/Err (pem-err-msg rc)))
-                ((> (get-i64 meta 6) 16777216) (res/Err "pem: decoded DER exceeds 16 MiB cap"))
-                (t
-                 (let ((der (base64-decode-ct (body-text buf blank pos (fx+ pos (get-i64 meta 4)) (fx+ pos (get-i64 meta 5))
-                                                         (strbuf-new (fx+ 4 (fx* 2 (get-i64 meta 6))))))))
-                   (if (null der) (res/Err (pem-err-msg -10))
-                     (res/Ok (u8-vec-copy-str (u8-vec-make (len der) 0) 0 der))))))))))))
+            ;; The window ends 8 bytes after the END line, or after the cap: the validator only asks whether anything
+            ;; follows, and looks at most 4 bytes past the cap for a boundary line that crosses it.
+            (let* ((b0 (line-next buf ble end)) (b1 (find-armor-line buf b0 cap-end end t))
+                   (w (fx+ (after-lf buf b1 cap-end) 8)) (stop (if (fx< w end) w end)))
+              (decode-window buf pos stop b0 (if (fx< b1 cap-end) b1 stop) flags allowed-label-mask max-pem max-der)))))))
 
   ;; Bytes i..end of v as a string.
   (def- span-text ((v &u8-vec) (i i64) (end i64) (sb !strbuf)) -> !strbuf

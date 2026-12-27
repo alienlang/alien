@@ -238,8 +238,9 @@
       (fx= (pem/pem-encode-size 0 10) -1) (fx= (pem/pem-encode-size 65 10) -1)
       (fx= (pem/pem-encode-size 11 0) -1))))
 
-;; The private-key decoder and the public one give the same bytes or the same message on b (label mask 511). One case
-;; may differ: padding in the middle of the data can also leave unused bits, and only the public decoder names those.
+;; The private-key decoder and the public one give the same bytes or the same message on b (label mask 511). When a
+;; block has several faults, the two may name different ones: the private-key decoder checks the unused bits last, so where
+;; the public one reports those, it can report any other fault.
 (def- secret-same? ((b u8-vec) (flags i64) (max-pem i64) (max-der i64)) -> bool
   (let ((n (u8-vec-len b)))
     (match (pem/pem-decode-secret-checked b 0 n flags 511 max-pem max-der)
@@ -274,12 +275,14 @@
                               (secret-size-sweep (fx+ n 1) hi)))))))))
 
 ;; Private-key entry points against the public ones: byte changes anywhere in a block, cut-off input, size caps, text
-;; before and after the block, CRLF, a second block, and sizes around the line boundaries.
+;; before and after the block, CRLF, a second block, a long tail, and sizes around the line boundaries.
 (def- test-secret () -> bool
   (let ((one "-----BEGIN PRIVATE KEY-----\nTWFuUGx1cw==\n-----END PRIVATE KEY-----\n")
         (crlf "text\r\n-----BEGIN PRIVATE KEY-----\r\nTWFuUGx1\r\nc3g=\r\n-----END PRIVATE KEY-----\r\nmore\r\n"))
     (and (secret-byte-sweep one 0 0 0) (secret-byte-sweep crlf 0 0 3)
          (secret-cut-sweep (cat one one) 0) (secret-same? (u8-str (cat one one)) 2 4096 4096) (secret-same? (u8-str crlf) 4 4096 4096)
+         (secret-same? (u8-str (cat one (cat crlf (cat crlf (cat crlf crlf))))) 2 4096 4096)
+         (secret-same? (u8-str (cat one (cat crlf crlf))) 2 (len one) 4096) (secret-same? (u8-str (cat one (cat crlf crlf))) 0 4096 4096)
          (secret-size-sweep 0 150)
          (res/err-p (pem/pem-encode-secret-checked (u8-str "bad label") (u8-str "abc") 0 3))
          (match (pem/pem-decode-secret-checked (u8-str (cat "xx" one)) 2 (fx+ 2 (len one)) 12 2 4096 4096)
