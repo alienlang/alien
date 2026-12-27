@@ -1251,8 +1251,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `--require-lean`, and [`tests/os/desktop/run_os_ui_end2end_test.aln`](../tests/os/desktop/run_os_ui_end2end_test.aln)
     `--require-lean`: evaluates 34 Appendix D witnesses, boundary/differential/fuzz mutations of the 18
     desktop roots in [`lib/os/ui_access.aln`](../lib/os/ui_access.aln), `AOSD1` and Appendix B.2 vectors of
-    [`lib/os/ui_profiles.aln`](../lib/os/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
-    ([`lib/os/ui_cert.aln`](../lib/os/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the
+    [`lib/os/ui_mods/ui_profiles.aln`](../lib/os/ui_mods/ui_profiles.aln), `AlienOsDesktopCert.lean` freshness
+    ([`lib/os/ui_mods/ui_cert.aln`](../lib/os/ui_mods/ui_cert.aln)), `AOSP1`/SHA-256 pins, live runtime parity for the
     wrapper ([`lib/os/ui_hw_sm.aln`](../lib/os/ui_hw_sm.aln)), protocol
     ([`lib/os/ui_proto_sm.aln`](../lib/os/ui_proto_sm.aln)), media
     ([`lib/os/media_sm.aln`](../lib/os/media_sm.aln)), compositor
