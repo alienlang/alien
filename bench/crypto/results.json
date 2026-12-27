@@ -9,6 +9,7 @@
     "go_build_env": "GOFIPS140=off",
     "digest_parity": "16/16 OpenSSL, 15/16 Go",
     "status": "internally verified (Lean 4 + OpenSSL 3.5.9 diff + CT taint + CT leaf), not yet externally audited or FIPS 140-3 validated",
+    "x25519_note": "The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.",
     "sha256_note": "sha256_64k: parity at the SHA-NI sha256rnds2 dependency-chain floor (1,449 Alien vs 1,451 OpenSSL and 1,448 Go MB/s; 1.00x across all three arms at the hardware chain limit; perf stat: 1.479G vs 1.485G cycles)"
   },
   "workloads": {
@@ -23,7 +24,6 @@
     "sha256_64k": {"unit": "MB/s", "alien": 1449, "openssl": 1451, "go": 1448},
     "sha512_64k": {"unit": "MB/s", "alien": 861, "openssl": 826, "go": 726},
     "sha3_256_16k": {"unit": "MB/s", "alien": 495, "openssl": 433, "go": 314},
-    "x25519": {"unit": "ops/s", "alien": 23519, "openssl": 15071, "go": 11353},
     "ed25519_sign": {"unit": "ops/s", "alien": 63670, "openssl": 30720, "go": 46307},
     "ed25519_verify": {"unit": "ops/s", "alien": 23168, "openssl": 11478, "go": 19585},
     "p256_sign": {"unit": "ops/s", "alien": 54920, "openssl": 41766, "go": 37111},
