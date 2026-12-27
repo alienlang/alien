@@ -2841,6 +2841,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `alien_bounds` now try plain `omega` before the full simp set, which cuts Lean time for the eleven proof files that
   use them most by about 20%. A [test](../tests/lean_typed/prelude_simp_test.aln) covers every added lemma.
 
+- The iOS ADMP generator derives the Swift codec's max nesting depth from the Alien protocol
+  and checks that the public opcodes and internal checkpoint exclusions cover every valid opcode.
+
 ## Daily Entries (Newest First)
 
 - **[2026-12-25](changelog/2026-12-25.md)** (523 commits):

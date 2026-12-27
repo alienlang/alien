@@ -1,0 +1,229 @@
+#!/usr/bin/env alien-run
+;;; Generate the ADMP region in AlienDBCodec.swift from the production Alien protocol.
+;;; Run from the checkout with build/alien-run --lib-dir lib ext/db_mobile/ios/gen_swift_admp.aln --write
+;;; The packaged-consumer suite runs the same command with --check.
+
+(import db_mobile.engine :as en)
+(import db_mobile.proto :as pr)
+(import db_mobile.step_codec :as sc)
+(import result :as res)
+(import sh :as sh)
+
+;; Public Swift case names paired with the protocol's operations.
+(def- opcodes () -> (list (pair str i64))
+  (list (cons "create" (pr/OP-CREATE)) (cons "openSelect" (pr/OP-OPEN-SELECT))
+        (cons "openBegin" (pr/OP-OPEN-BEGIN)) (cons "inspect" (pr/OP-INSPECT))
+        (cons "load" (pr/OP-LOAD)) (cons "openEnd" (pr/OP-OPEN-END))
+        (cons "stats" (pr/OP-STATS)) (cons "poll" (pr/OP-POLL))
+        (cons "loadChunk" (pr/OP-LOAD-CHUNK)) (cons "openDefs" (pr/OP-OPEN-DEFS))
+        (cons "write" (pr/OP-WRITE)) (cons "newId" (pr/OP-NEW-ID))
+        (cons "get" (pr/OP-GET)) (cons "query" (pr/OP-QUERY))
+        (cons "search" (pr/OP-SEARCH)) (cons "vectorSearch" (pr/OP-VECTOR-SEARCH))
+        (cons "subscribe" (pr/OP-SUBSCRIBE)) (cons "unsubscribe" (pr/OP-UNSUBSCRIBE))
+        (cons "subscriptionResult" (pr/OP-SUBSCRIPTION-RESULT))
+        (cons "syncCreateGroup" (pr/OP-SYNC-CREATE-GROUP)) (cons "syncJoin" (pr/OP-SYNC-JOIN))
+        (cons "syncPass" (pr/OP-SYNC-PASS)) (cons "syncStep" (pr/OP-SYNC-STEP))
+        (cons "syncAbort" (pr/OP-SYNC-ABORT)) (cons "persisted" (pr/OP-PERSISTED))
+        (cons "flushed" (pr/OP-FLUSHED)) (cons "persistFailed" (pr/OP-PERSIST-FAILED))
+        (cons "written" (pr/OP-WRITTEN)) (cons "manifestPublished" (pr/OP-MANIFEST-PUBLISHED))
+        (cons "manifestFailed" (pr/OP-MANIFEST-FAILED)) (cons "maintain" (pr/OP-MAINTAIN))))
+
+;; Internal checkpoint operations intentionally omitted from the public Swift enum.
+(def- excluded-opcodes () -> (list i64)
+  (list (pr/OP-CHECKPOINT-READ-CHUNK) (pr/OP-CHECKPOINT-ATTACH-EXT)))
+
+;; Collect the public raw values alongside the excluded protocol values.
+(def- opcode-values ((ops (list (pair str i64))) (codes (list i64))) -> (list i64)
+  (if (null ops)
+    codes
+    (opcode-values (cdr ops) (cons (cdr (car ops)) codes))))
+
+;; Every listed value must be valid and unique, including the exclusions.
+(def- valid-opcodes-p ((codes (list i64)) (seen (list i64))) -> bool
+  (if (null codes)
+    t
+    (let ((op (car codes)))
+      (and (pr/admq-op-valid-p op) (null (member op seen))
+           (valid-opcodes-p (cdr codes) (cons op seen))))))
+
+;; Read the maximum from the production predicate's literal intervals.
+;; An unfamiliar predicate shape needs a corresponding update here.
+(def- opcode-max ((bands any) (ceiling i64)) -> (? i64)
+  (match bands
+    (nil ceiling)
+    ((cons (list 'and (list 'fx>= 'op lo) (list 'fx<= 'op hi)) rest)
+     (if (and (fixnump lo) (fixnump hi) (fx<= 0 lo) (fx<= lo hi) (fx<= hi 4294967295))
+       (opcode-max rest (if (fx> hi ceiling) hi ceiling))
+       nil))
+    (_ nil)))
+
+;; Locate the exact predicate definition in the protocol module.
+(def- opcode-max-in-module ((forms any)) -> (? i64)
+  (match forms
+    (nil nil)
+    ((cons (list 'def 'admq-op-valid-p (list (list 'op 'i64)) '-> 'bool (cons 'or bands)) _)
+     (if (null bands) nil (opcode-max bands 0)))
+    ((cons _ rest) (opcode-max-in-module rest))
+    (_ nil)))
+
+;; The predicate rejects everything outside its literal intervals.
+(def- protocol-opcode-max ((source str)) -> (? i64)
+  (match (parse-lisp source)
+    ((list (cons 'module (cons 'db_mobile.proto forms))) (opcode-max-in-module forms))
+    (_ nil)))
+
+;; Check every opcode from zero through the production predicate's inclusive maximum.
+(def- complete-opcodes-p ((op i64) (ceiling i64) (codes (list i64))) -> bool
+  (or (fx> op ceiling)
+      (and (equal (pr/admq-op-valid-p op) (not (null (member op codes))))
+           (complete-opcodes-p (fx+ op 1) ceiling codes))))
+
+;; Preserve the public Swift status mapping, including its legacy aliases.
+(def- statuses () -> (list (pair str (list i64)))
+  (list (cons "capacityExceeded" (list (sc/status-from-proto (pr/ProtoTooLarge)) 907))
+        (cons "quotaFull" (list (sc/status-from-eng (en/EngAdmitStorageFull))))
+        (cons "unsupportedProfile" (list (sc/status-from-eng (en/EngProfileRequired))))
+        (cons "badArg" (list (sc/STATUS-BAD-REQUEST)))
+        (cons "notOpen" (list (sc/STATUS-NOT-OPEN)))
+        (cons "alreadyOpen" (list (sc/STATUS-ALREADY-OPEN)))
+        (cons "unsupportedPlatform" (list (sc/STATUS-UNSUPPORTED-PROFILE)))
+        (cons "durabilityUnavailable" (list (sc/STATUS-DURABILITY-UNAVAILABLE)))
+        (cons "durabilityDegraded" (list (sc/STATUS-SCHEMA-TOO-NEW)))
+        (cons "indexUnavailable" (list (sc/STATUS-INDEX-UNAVAILABLE)))
+        (cons "poisoned" (list (sc/STATUS-HANDLE-POISONED)))
+        (cons "exists" (list (sc/STATUS-DUPLICATE-KEY)))
+        (cons "notFound" (list (sc/STATUS-NOT-FOUND)))
+        (cons "busy" (list (sc/STATUS-BUSY)))
+        (cons "corrupt" (list (sc/STATUS-CORRUPT)))))
+
+;; One value of each wire tag; the production encoder determines the tag byte.
+(def- values-by-tag () -> (list (pair str pr/Mv))
+  (list (cons "null" (pr/MvNull)) (cons "falseValue" (pr/MvBool nil)) (cons "trueValue" (pr/MvBool t))
+        (cons "int" (pr/MvInt 0)) (cons "real" (pr/MvReal 0.0)) (cons "string" (pr/MvStr ""))
+        (cons "bytes" (pr/MvBytes "")) (cons "list" (pr/MvList (vec)))))
+
+;; Return nil if the encoder refuses any specimen needed to derive a tag.
+(def- tags ((xs (list (pair str pr/Mv))) (acc (list (pair str i64)))) -> (? (list (pair str i64)))
+  (if (null xs)
+    (reverse acc)
+    (match (pr/admq-encode (pr/OP-STATS) (cdr (car xs)))
+      ((res/Ok wire) (tags (cdr xs) (cons (cons (car (car xs)) (byte wire 16)) acc)))
+      ((res/Err _) nil))))
+
+;; Render Swift raw-value enum cases.
+(def- enum-cases ((xs (list (pair str i64)))) -> str
+  (if (null xs)
+    ""
+    (let ((entry (car xs)))
+      (cat "    case " (car entry) " = " (str (cdr entry)) "\n" (enum-cases (cdr xs))))))
+
+;; Render decimal labels, including aliases that share one Swift error.
+(def- status-labels ((codes (list i64))) -> str
+  (if (null (cdr codes))
+    (str (car codes))
+    (cat (str (car codes)) ", " (status-labels (cdr codes)))))
+
+;; Render explicit cases so unknown statuses keep their full bit patterns.
+(def- status-cases ((xs (list (pair str (list i64))))) -> str
+  (if (null xs)
+    ""
+    (let ((entry (car xs)))
+      (cat "        case " (status-labels (cdr entry)) ":\n            return ." (car entry) "\n"
+           (status-cases (cdr xs))))))
+
+;; Wrap one value at a time until the ADMQ encoder rejects its nesting depth.
+(def- probe-depth ((body pr/Mv) (depth i64)) -> (? i64)
+  (match (pr/admq-encode (pr/OP-STATS) body)
+    ((res/Ok _) (probe-depth (pr/MvList (vec body)) (fx+ depth 1)))
+    ((res/Err (pr/ProtoTooDeep)) (if (fx> depth 1) (fx- depth 1) nil))
+    ((res/Err _) nil)))
+
+;; Derive envelope magic and tags from the actual encoders, and emit SDK declarations.
+(def- render ((ops (list (pair str i64))) (exclusions (list i64))) -> (? str)
+  (let ((ts (tags (values-by-tag) nil)) (depth (probe-depth (pr/MvNull) 1)))
+    (match (pr/admq-encode (pr/OP-STATS) (pr/MvNull))
+      ((res/Ok req)
+       (match (pr/admr-encode (sc/STATUS-OK) (pr/MvNull))
+         ((res/Ok resp)
+       (if (or (null ts) (null depth))
+         nil
+         (cat "// Generated by ext/db_mobile/ios/gen_swift_admp.aln.\n"
+              "// docs/designs/db/alien-db-mobile-design.md\n"
+              "/// ADMQ v1 opcodes, excluding checkpoints " (status-labels exclusions) ".\n"
+              "public enum AlienDBOpcode: UInt32, Sendable, Equatable, Hashable {\n" (enum-cases ops) "}\n\n"
+              "internal enum ADMPTag: UInt8 {\n" (enum-cases ts) "}\n\n"
+              "extension AlienDB {\n"
+              "    /// ADMQ envelope size limit in bytes.\n"
+              "    public static let maxRequestBytes = " (str (pr/ADMQ-MAX-BYTES)) "\n"
+              "    /// ADMR envelope size limit in bytes.\n"
+              "    public static let maxResponseBytes = " (str (pr/ADMR-MAX-BYTES)) "\n"
+              "}\n\n"
+              "extension AlienDBCodec {\n"
+              "    public static let version: UInt32 = " (str (pr/ADMP-VERSION)) "\n"
+              "    public static let minMessageBytes = " (str (pr/ADMP-MIN-BYTES)) "\n"
+              "    /// Max depth (body is level 1).\n"
+              "    public static let maxDepth = " (str depth) "\n"
+              "    public static let maxListItems = " (str (pr/ADMP-MAX-LIST-ITEMS)) "\n"
+              "    internal static let admqMagic: UInt32 = " (str (bytes-u32-at req 0)) "\n"
+              "    internal static let admrMagic: UInt32 = " (str (bytes-u32-at resp 0)) "\n"
+              "    /// Map an ADMR status to a Swift error.\n"
+              "    public static func mapAdmrStatus(_ status: UInt32) -> AlienDBError {\n"
+              "        switch status {\n" (status-cases (statuses))
+              "        default:\n            return .unknownStatus(Int32(bitPattern: status))\n"
+              "        }\n    }\n}\n")))
+         (_ nil)))
+      (_ nil))))
+
+;; Replace exactly one marked region, preserving the surrounding Swift source byte for byte.
+(def- replace-region ((source str) (generated str)) -> (? str)
+  (let* ((begin "// BEGIN GENERATED ADMP DECLARATIONS\n")
+         (end "// END GENERATED ADMP DECLARATIONS\n")
+         (a (string-find source begin 0))
+         (b (string-find source end 0))
+         (start (fx+ a (len begin))))
+    (if (and (fx>= a 0) (fx>= b start)
+             (fx< (string-find source begin start) 0)
+             (fx< (string-find source end (fx+ b (len end))) 0))
+      (cat (sub source 0 start) generated (sub source b (len source)))
+      nil)))
+
+;; Compare or update the Swift source after checking the protocol opcode inventory.
+(def- generate ((mode str) (root str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((ops (opcodes))
+         (exclusions (excluded-opcodes))
+         (codes (opcode-values ops exclusions))
+         (ceiling (protocol-opcode-max (read-file (sh/path-join root "lib/db_mobile/proto.aln"))))
+         (path (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile/AlienDBCodec.swift")))
+    (cond
+      ((null ceiling)
+       (print-err "[FAIL] Swift ADMP generator cannot read the protocol opcode intervals") 1)
+      ((not (and (valid-opcodes-p codes nil) (complete-opcodes-p 0 ceiling codes)))
+       (print-err "[FAIL] Swift ADMP opcode inventory differs from the protocol") 1)
+      (t
+       (let* ((generated (render ops exclusions))
+              (source (if (sh/file-p path) (read-file path) ""))
+              (updated (if (null generated) nil (replace-region source generated))))
+         (cond
+           ((null generated) (print-err "[FAIL] Swift ADMP generation: protocol specimen failed") 1)
+           ((null updated) (print-err (cat "[FAIL] missing or invalid generated region in " path)) 1)
+           ((equal mode "--write")
+            (if (sh/write-atomic path updated 420) 0
+              (progn (print-err (cat "[FAIL] failed to write " path)) 1)))
+           ((equal source updated)
+            (print "[PASS] Swift ADMP generated declarations are current") 0)
+           (t (print-err (cat "[FAIL] stale " path "; run gen_swift_admp.aln --write")) 1)))))))
+
+;; Validate the CLI before resolving the checkout from the canonical script path.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (mode (if (null args) "" (car args)))
+         (rc (cond
+               ((or (null args) (not (null (cdr args))) (not (or (equal mode "--write") (equal mode "--check"))))
+                (print-err "usage: gen_swift_admp.aln --write | --check") 2)
+               (t
+                (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")))
+                  (if (null script)
+                    (progn (print-err "[FAIL] missing ALIEN_SCRIPT_PATH") 1)
+                    (generate mode (sh/dirname (sh/dirname (sh/dirname (sh/dirname script)))))))))))
+    (print rc)
+    rc))

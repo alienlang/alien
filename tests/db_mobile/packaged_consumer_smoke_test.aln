@@ -100,7 +100,7 @@
                      "adm_db_sync_step_durable" "adm_db_close" "adm_db_destroy" "adm_shell_detect_class"
                      "adm_db_profile_level" "AlienDBIntegerLimits.validate" "scheduleCleanup"
                      "HandleBox" "takeAllForCleanup" "maxInlineVectorExportBytes"
-                     "tableId: Int64? = nil" "request[21] == 3"
+                     "tableId: Int64? = nil" "requiresDurableExecution(request)" "adm_raw_name_valid"
                      "public func setMmapEnabled(" "public var mmapEnabled: Bool"
                      "public func open(name: String, options: AlienDBOpenOptions)"
                      "public nonisolated func requestCheckpointCancel()" "public var mappedSegmentCount: UInt32"
@@ -124,7 +124,8 @@
                       "public struct AlienDBSearchDef: Sendable, Equatable, Hashable"
                       "public struct AlienDBOpenOptions: Sendable, Equatable, Hashable"
                       "public struct AlienDBVectorLoadResult: Sendable, Equatable, Hashable"
-                      "encodeOpenDefs(" "maxFieldWeight" "return .indexUnavailable"
+                      "encodeOpenDefs(" "maxFieldWeight" "adm_crc32c(" "base[21] == ADMPTag.int.rawValue"
+                      "public enum AlienDBOpcode" "return .indexUnavailable"
                       "case 115:\n            return .unsupportedProfile\n"
                       "public struct AlienDBVectorHit: Sendable, Equatable"
                       "public struct AlienDBStats: Sendable, Equatable"
@@ -447,6 +448,15 @@
       0
       (progn (print-err (cat "[FAIL] " label " exited rc=" (str rc))) 1))))
 
+;; Check the Swift declarations against the production Alien codec even without swiftc.
+(def- check-swift-wire ((root str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-in-dir root nil
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib"
+                   "ext/db_mobile/ios/gen_swift_admp.aln" "--check") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] Swift ADMP generated declarations are current"))
+      (progn (print "[PASS] Swift ADMP generated declarations are current") 0)
+      (progn (print-err (cat "[FAIL] Swift ADMP freshness: " (at r 1) (at r 2))) 1))))
+
 ;; Probe optional host tools (swiftc, kotlinc, xcodebuild, Android NDK) and always surface script [SKIP] lines.
 (def- check-optional-host-tools ((root str)) -> i64 (!io !fs-ro !exec)
   (let* ((swiftc (sh/sys-which "swiftc"))
@@ -552,7 +562,8 @@
              (f4 (check-cross-targets root wd))
              (f5 (check-optional-host-tools root))
              (f6 (check-open-defs-golden root))
-             (total (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 f6)))
+             (f7 (check-swift-wire (sh/realpath root)))
+             (total (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ f5 (fx+ f6 f7))))
              (rc (if (fx= total 0) 0 1)))
         (sh/rm-rf wd)
         (if (fx= rc 0)
