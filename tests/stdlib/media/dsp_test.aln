@@ -798,6 +798,11 @@
          (assert! (f64= (f64-vec-ref env 4799) 0.0) "release reaches zero")
          (assert! (err? (dsp/dsp-osc-sine 30000.0 48000.0 10 0.0)) "above Nyquist rejected"))))
 
+;; The second harmonic's band must retain bins 58..64 after clipping to the one-sided spectrum.
+(def- test-thd-near-nyquist () -> bool
+  (let ((thd (okf (dsp/dsp-thd (tone 128 31.0 128.0 2) 128.0 31.0 2) "near-Nyquist THD")))
+    (assert! (near? thd 0.5128005120503781 1.0e-12) (cat "near-Nyquist harmonic THD: " (f64->str thd)))))
+
 ;; Compressor, limiter and meters (THD, SNR, LUFS), WAV round trips.
 (def- test-dynamics-metrics () -> bool
   (let* ((quiet (f64-vec-scale (noise 48000 31) 0.001))
@@ -839,6 +844,7 @@
                        (near? (f64-vec-ref lim-wide 2) 1.0 1.0e-12))
                   "limiter lookahead wider than signal length reduces all preceding samples")
          (assert! (f64< (okf (dsp/dsp-thd sine 48000.0 997.0 10) "thd") 1.0e-6) "pure sine THD")
+         (test-thd-near-nyquist)
          (assert! (near? (okf (dsp/dsp-lufs sine 48000.0) "lufs") -3.01 0.02) "0 dBFS 997 Hz sine is -3.01 LKFS")
          (assert! (near? (okf (dsp/dsp-snr-db (f64-vec-axpy 0.01 (dc/dsp-copy-range sine 0 48000) loud) loud) "snr") 39.08 0.1) "SNR 0.01 vs 0.9 amplitude")
          (assert! (near? (okf (dsp/dsp-snr-db (f64-vec-from-list (list 1.0e100 1.0e100)) (f64-vec-from-list (list 1.0e-100 1.0e-100))) "snr-lo") -4000.0 1.0e-9)

@@ -550,14 +550,14 @@
   (def- band-power ((p f64-vec) (k i64) (hi i64) (acc f64)) -> f64
     (if (fx> k hi) acc (band-power p (fx+ k 1) hi (f64+ acc (f64-vec-ref p k)))))
 
-  ;; Sum of harmonic powers h = 2..nh within +-4 bins of each harmonic below Nyquist.
-  (def- harmonics-power ((p f64-vec) (h i64) (nh i64) (bin f64) (nb i64) (acc f64)) -> f64
-    (if (fx> h nh)
-      acc
-      (let ((c (f64->int (dc/dsp-floor (f64+ (f64* (f64 h) bin) 0.5)))))
-        (if (fx>= (fx+ c 4) nb)
-          acc
-          (harmonics-power p (fx+ h 1) nh bin nb (f64+ acc (band-power p (fx- c 4) (fx+ c 4) 0.0)))))))
+  ;; Sum of harmonic powers h = 2..nh below Nyquist, with each +-4 bin band clipped to the spectrum.
+  (def- harmonics-power ((p f64-vec) (h i64) (nh i64) (bin f64) (nb i64) (nyq f64) (acc f64)) -> f64
+    (let ((center (f64* (f64 h) bin)))
+      (if (or (fx> h nh) (not (f64< center nyq)))
+        acc
+        (let* ((c (f64->int (dc/dsp-floor (f64+ center 0.5))))
+               (hi (if (fx< (fx+ c 4) nb) (fx+ c 4) (fx- nb 1))))
+          (harmonics-power p (fx+ h 1) nh bin nb nyq (f64+ acc (band-power p (fx- c 4) hi 0.0)))))))
 
   ;; Total harmonic distortion ratio sqrt(sum_{h=2..nh} P_h / P_1) of a tone at f0 Hz, from the Blackman-Harris
   ;; windowed power spectrum (each harmonic summed over +-4 bins) of x scaled by an exact power of two near its
@@ -579,7 +579,7 @@
                      (c1 (f64->int (dc/dsp-floor (f64+ bin 0.5))))
                      (p1 (band-power p (if (fx< (fx- c1 4) 0) 0 (fx- c1 4)) (if (fx>= (fx+ c1 4) nb) (fx- nb 1) (fx+ c1 4)) 0.0)))
                 (if (f64> p1 0.0)
-                  (res/Ok (f64sqrt (f64/ (harmonics-power p 2 nh bin nb 0.0) p1)))
+                  (res/Ok (f64sqrt (f64/ (harmonics-power p 2 nh bin nb (f64* 0.5 (f64 n)) 0.0) p1)))
                   (err-s "dsp: no energy at the fundamental")))))))))
 
   ;; Mean square of x[l .. u).
