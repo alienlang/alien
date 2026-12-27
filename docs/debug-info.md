@@ -395,7 +395,48 @@ program paths are absolute, as with C compilers, so two checkouts produce differ
 `--debug-prefix-map "$PWD=."` (or its relative form `.=.`) the same source built in different directories gives
 byte-identical binaries, objects and `--link-*` outputs (a regression test checks this). Each value splits at its
 first `=`, so `NEW` may contain `=` but `OLD` cannot: when the build directory's path may hold an `=`, write `.=.`,
-because `"$PWD=."` would split inside the directory name and match nothing.
+because `"$PWD=."` would split inside the directory name and match nothing. `NEW` may be empty: `/w=` writes
+`/w/sub/a.aln` as `/sub/a.aln`. A map of a whole source file to nothing (`/w/a.aln=`) writes its last name, `a.aln`,
+because a file name in the debug info cannot be empty.
+
+Windows paths can reach the compiler driver through the flags that `alien -g` passes on. The packaged Windows compiler
+does not accept `-g`.
+
+- **`--debug-comp-dir DIR`:** The compilation directory. The other flags have no effect without it.
+- **`--debug-src PATH`** (repeatable): A program source, the entry file first.
+- **`--debug-rt PATH`** (repeatable): A runtime source, read for the lines of the runtime routines.
+- **`--debug-rt-root DIR`:** The checkout root. A `--debug-rt` path below it is written relative to it with `/`. Any
+  other path is written whole, so for the root `T:/al` the path `T:/al/../al2/z.aln` becomes `T:\al2\z.aln`. A map that
+  covers the root changes the `DW_AT_comp_dir` of the runtime unit, not these names.
+- **`--debug-map OLD=NEW`** (repeatable): A prefix map, as above.
+
+The rules depend on the form of the path and not on the host:
+
+- **Absolute forms:** `X:\...`, `X:/...`, a bare `X:` as `OLD`, and `\\server\share\...`. A path that starts with `/` is
+  always POSIX: there, a `\` belongs to a name and `//server/share` is not a share.
+- **UNC paths that start with `\/`:** `\/server/share/a.aln` is also a legal POSIX name in a directory called `\`, so the
+  working directory decides. If that is a Windows path (`C:\wd`, `\\server\share`, or itself `\/server/share`), a source or
+  root `\/server/share/...` is the UNC path. In a POSIX working directory such as `/w` it is a relative name and is
+  written unchanged; only below a Windows `--debug-rt-root` is a `--debug-rt` path still read as UNC. An `OLD` that
+  starts with `\/` covers the share in both cases, and in `/w` also the directory `/w/\/server/share`.
+- **Extended forms:** `\\?\X:\...` and `\\?\UNC\server\share\...` are absolute too and keep their `\\?\`. A drive or
+  share alone is written with a `\` at the end (`\\?\UNC\server\share\`), since the name without it is not the root
+  directory. A map for `T:\` does not cover `\\?\T:\sub`; that needs its own map.
+- **Drive-relative form:** `T:foo` has no separator after the drive, so it is an ordinary relative name. The current
+  directory of drive `T:` is not known. As `OLD` it names `T:foo` below the working directory and never `T:\foo`. As
+  a source it is written unchanged.
+- **Comparison:** `\` and `/` both separate, several in a row count as one, and the case of the drive letter does not
+  matter. All other names, including the server and the share, must match in case. As with POSIX paths, `T:\sub` covers
+  `T:\sub\a.aln` but not `T:\sub2\a.aln`, the first matching map wins even if a later one is longer, and `..` never
+  leaves the drive or the share.
+- **Written path:** After a replacement, the rest of the path has the separator of `NEW`, which is `\` if `NEW` has a `\`
+  and no `/`, and `/` otherwise. The map `T:\=/src/` writes `T:\sub\a.aln` as `/src/sub/a.aln`, so the object
+  has the same bytes as one built from `/sub/a.aln` with `/=/src/`. A separator at the end of `NEW` is not doubled, but
+  a `\` at the end of a POSIX `NEW` is part of a name and stays: `T:/wd=/dst/a\` writes `/dst/a\/f.aln`. A path without a
+  map is written with `\` and an upper case drive letter.
+- **Relative `OLD`:** `\lib` starts at the root of the drive or share of the working directory. In a POSIX working
+  directory `C:/x` also names the directory `C:/x` below it.
+
 Runtime file names never depend on the checkout location: run the debugger from the checkout root, or point it there
 (`directory /path/to/alien` in gdb), or map the root to a fixed location (`--debug-prefix-map /path/to/alien=/usr/src/alien`).
 

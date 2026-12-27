@@ -855,71 +855,215 @@
 ;; builds from different directories can emit identical debug info. Written paths and map prefixes are compared in
 ;; lexically normalized form, and a relative prefix is taken relative to the build's working directory (the
 ;; compilation directory), since the debug info only holds absolute paths.
+;;
+;; The form of a path decides its rules, not the host, so a cross build and a Windows build agree:
+;; - A path that starts with `/` is POSIX. Only `/` separates, a `\` belongs to a name, and `//srv/share` is not UNC.
+;; - `X:\...`, `X:/...` and a bare `X:` are Windows drive paths, and `\\server\share\...` is a UNC path. Both `\` and `/`
+;;   separate, and a run of them counts as one. The normal form has `\` and an upper case drive letter; the rest compares
+;;   byte for byte.
+;; - `\/server/share/...` is that UNC path too, but also a legal POSIX name below a directory `\`. It is UNC as the
+;;   compilation directory (always an absolute path), and as a source or root when that directory is a Windows path.
+;;   Below a POSIX one it is a relative name and stays as it is. A map prefix may have either meaning there.
+;; - `\\?\X:\...` and `\\?\UNC\server\share\...` are the same places in extended form. They keep that form, so a prefix
+;;   without `\\?\` does not cover them, and `..` stops at the same drive or share.
+;; - A map prefix of either form matches only at a separator. What follows it in a Windows path is written with the
+;;   separator of the new prefix: `\` when that has a `\` and no `/`, else `/`.
+;; - Any other path (`a.aln`, `X:a.aln`, `\a`) is relative. Under a Windows compilation directory a map prefix `\a`
+;;   starts at the root of its drive or share.
 
+;; True when byte `c` separates the segments of a Windows path.
+(def- xa-dw-win-sep-p (c) (or (fx= c 47) (fx= c 92)))
+;; Index of the first separator of Windows path `p[i..n)`, or its end.
+(def- xa-dw-win-seg-end (p i n)
+  (if (or (fx>= i n) (xa-dw-win-sep-p (char-code-at p i))) i (xa-dw-win-seg-end p (fx+ i 1) n)))
+;; Index of the first byte of Windows path `p[i..n)` that is not a separator, or its end.
+(def- xa-dw-win-seg-start (p i n)
+  (if (and (fx< i n) (xa-dw-win-sep-p (char-code-at p i))) (xa-dw-win-seg-start p (fx+ i 1) n) i))
+;; True when `p[i..n)` starts with a drive (`X:`) that ends there or at a separator.
+(def- xa-dw-win-drive-p (p i n)
+  (and (fx< (fx+ i 1) n)
+       (fx= (char-code-at p (fx+ i 1)) 58)
+       (let ((c (char-code-at p i))) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+       (or (fx= (fx+ i 2) n) (xa-dw-win-sep-p (char-code-at p (fx+ i 2))))))
+;; True when `p` is a Windows absolute path. Reads at most its first three bytes, whatever the length of its root.
+(def- xa-dw-win-p (p)
+  (if (stringp p)
+    (let ((n (string-length p)))
+      (or (xa-dw-win-drive-p p 0 n)
+          (and (fx> n 2) (fx= (char-code-at p 0) 92) (fx= (char-code-at p 1) 92) (not (xa-dw-win-sep-p (char-code-at p 2))))))
+    nil))
+;; `p` as read where Windows paths are expected (`win`): `\/` before a server or `?` becomes `\\`. Else `p` itself.
+(def- xa-dw-win-lead (p win)
+  (if (and win (stringp p) (fx> (string-length p) 2) (fx= (char-code-at p 0) 92) (fx= (char-code-at p 1) 47)
+           (not (xa-dw-win-sep-p (char-code-at p 2))))
+    (string-append "\\\\" (substring p 2 (string-length p)))
+    p))
+;; For a Windows path `p` of length `n` that starts with `\\`: the lower case name after an extended prefix
+;; `\\?\` (`unc`, a drive or a volume, empty when nothing follows), or nil without that prefix. A bare `\\?` is that
+;; prefix too.
+(def- xa-dw-win-ext (p n)
+  (if (and (fx= (char-code-at p 2) 63) (or (fx= n 3) (xa-dw-win-sep-p (char-code-at p 3))))
+    (let ((s (xa-dw-win-seg-start p 3 n))) (string-downcase (substring p s (xa-dw-win-seg-end p s n))))
+    nil))
+;; End of the `k`-th segment of `p[i..n)`, or of the last one when there are fewer. Runs of separators count as one.
+(def- xa-dw-win-root-end (p i k n)
+  (let* ((s (xa-dw-win-seg-start p i n)) (e (xa-dw-win-seg-end p s n)))
+    (cond ((fx= s n) i) ((fx= k 1) e) (t (xa-dw-win-root-end p e (fx- k 1) n)))))
+;; Length of the root of a Windows absolute path (`X:`, `\\server\share`, `\\?\X:` or `\\?\UNC\server\share`, less the
+;; segments that are missing), or 0 for anything else. Scans the whole root: use `xa-dw-win-p` for a yes or no.
+(def- xa-dw-win-root (p)
+  (cond
+    ((not (xa-dw-win-p p)) 0)
+    ((fx= (char-code-at p 1) 58) 2)
+    (t (let ((n (string-length p))) (xa-dw-win-root-end p 2 (if (equal (xa-dw-win-ext p n) "unc") 4 2) n)))))
+;; Push the segments of `p[i..n)` onto the reversed stack `acc` as they are, `.` and `..` included.
+(def- xa-dw-win-root-segs (p i n acc)
+  (let* ((s (xa-dw-win-seg-start p i n)) (e (xa-dw-win-seg-end p s n)))
+    (if (fx= s n) acc (xa-dw-win-root-segs p e n (cons (substring p s e) acc)))))
+;; Normalized form of the Windows path `p` whose root has length `r`: that root, then `\` before each segment. A
+;; drive or an extended root alone ends in `\` (`X:\`, `\\?\X:\`, `\\?\UNC\server\share\`): without it, `\\?\X:` names the
+;; device and `\\?\UNC\server\share` the share, not their root directory.
+(def- xa-dw-win-norm (p r)
+  (let* ((n (string-length p))
+         (net (fx= (char-code-at p 0) 92))
+         (ext (if net (xa-dw-win-ext p n) nil))
+         (dir (or (not net) (stringp ext)))
+         (d (if net 4 0))
+         (root (if net
+                 (string-append "\\" (xa-dw-join (xa-dw-norm-join (reverse (xa-dw-win-root-segs p 2 r nil)) "\\" nil)))
+                 (substring p 0 r)))
+         (rn (string-length root))
+         (segs (xa-dw-norm-segs p r n 92 nil)))
+    (string-append
+      (cond
+        ((equal ext "unc") (string-append "\\\\?\\UNC" (substring root 7 rn)))
+        ((and dir (xa-dw-win-drive-p root d rn)) (xa-dw-j3 (substring root 0 d) (xa-dw-u8 (fxand (char-code-at root d) 223)) ":"))
+        (t root))
+      (if (and dir (null segs)) "\\" (xa-dw-join (xa-dw-norm-join (reverse segs) "\\" nil))))))
 ;; Lexically normalized form of absolute path `p` (other paths unchanged): empty and `.` segments dropped, each `..`
-;; removing the segment before it (never above the root), no trailing slash ("/" for the root itself).
+;; removing the segment before it (never above the root), no trailing separator (except for `/`, a drive alone and an
+;; extended root alone).
 (def- xa-dw-norm-path (p)
-  (if (not (and (stringp p) (fx> (string-length p) 0) (fx= (char-code-at p 0) 47)))
-    p
-    (let ((segs (xa-dw-norm-segs p 1 (string-length p) nil)))
-      (if (null segs) "/" (xa-dw-join (xa-dw-norm-join (reverse segs) nil))))))
-;; Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules.
-(def- xa-dw-norm-segs (p i n acc)
+  (let ((r (xa-dw-win-root p)))
+    (cond
+      ((fx> r 0) (xa-dw-win-norm p r))
+      ((not (and (stringp p) (fx> (string-length p) 0) (fx= (char-code-at p 0) 47))) p)
+      (t (let ((segs (xa-dw-norm-segs p 1 (string-length p) 47 nil)))
+           (if (null segs) "/" (xa-dw-join (xa-dw-norm-join (reverse segs) "/" nil))))))))
+;; Push the segments of `p[i..n)` onto the reversed stack `acc`, applying the `.`, empty and `..` rules. `sep` is 47
+;; for a POSIX path and 92 for a Windows path.
+(def- xa-dw-norm-segs (p i n sep acc)
   (if (fx>= i n)
     acc
-    (let* ((j (string-find p "/" i)) (e (if (fx< j 0) n j)) (seg (substring p i e)))
-      (xa-dw-norm-segs p (fx+ e 1) n
+    (let* ((j (if (fx= sep 92) (xa-dw-win-seg-end p i n) (string-find p "/" i))) (e (if (fx< j 0) n j)) (seg (substring p i e)))
+      (xa-dw-norm-segs p (fx+ e 1) n sep
         (cond
           ((or (fx= (string-length seg) 0) (equal seg ".")) acc)
           ((equal seg "..") (if (null acc) acc (cdr acc)))
           (t (cons seg acc)))))))
-;; `("/" a "/" b ...)` from the segments `(a b ...)`.
-(def- xa-dw-norm-join (segs acc)
-  (if (null segs) (reverse acc) (xa-dw-norm-join (cdr segs) (cons (car segs) (cons "/" acc)))))
-;; `xa-dw-norm-path` over a list of paths.
-(def- xa-dw-norm-all (ps acc)
-  (if (null ps) (reverse acc) (xa-dw-norm-all (cdr ps) (cons (xa-dw-norm-path (car ps)) acc))))
-;; The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized.
-(def- xa-dw-resolve-maps (maps cdir acc)
+;; `(sep a sep b ...)` from the segments `(a b ...)`.
+(def- xa-dw-norm-join (segs sep acc)
+  (if (null segs) (reverse acc) (xa-dw-norm-join (cdr segs) sep (cons (car segs) (cons sep acc)))))
+;; `xa-dw-norm-path` over a list of paths, read as `xa-dw-win-lead` reads them.
+(def- xa-dw-norm-all (ps win acc)
+  (if (null ps) (reverse acc) (xa-dw-norm-all (cdr ps) win (cons (xa-dw-norm-path (xa-dw-win-lead (car ps) win)) acc))))
+;; The prefix maps with each old prefix made absolute against the compilation directory `cdir` and normalized. `cr` is
+;; the length of the Windows root of `cdir`, 0 for a POSIX one. A Windows prefix is absolute already. Under a POSIX
+;; `cdir` it may also name a directory there (`C:` is a legal POSIX name), so that reading follows as a second map;
+;; the two match different forms of path.
+(def- xa-dw-resolve-maps (maps cdir cr acc)
   (if (null maps)
     (reverse acc)
-    (let* ((old (car (car maps)))
-           (abs (if (and (fx> (string-length old) 0) (fx= (char-code-at old 0) 47)) old (string-append cdir (string-append "/" old)))))
-      (xa-dw-resolve-maps (cdr maps) cdir (cons (cons (xa-dw-norm-path abs) (cdr (car maps))) acc)))))
-;; The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil.
-(def- xa-dw-map-find (maps p)
+    (let* ((old0 (car (car maps)))
+           (old (xa-dw-win-lead old0 t))
+           (c (if (fx> (string-length old) 0) (char-code-at old 0) 0))
+           (win (xa-dw-win-p old))
+           (abs (cond
+                  ((or (fx= c 47) (and win (fx> cr 0))) old)
+                  ((fx= cr 0) (xa-dw-j3 cdir "/" old0))
+                  ((fx= c 92) (string-append (substring cdir 0 cr) old))
+                  (t (xa-dw-j3 cdir "\\" old))))
+           (acc1 (if (and win (fx= cr 0)) (cons (cons (xa-dw-norm-path old) (cdr (car maps))) acc) acc)))
+      (xa-dw-resolve-maps (cdr maps) cdir cr (cons (cons (xa-dw-norm-path abs) (cdr (car maps))) acc1)))))
+;; Separator of normalized path `p`: `\` in a Windows path, else `/`.
+(def- xa-dw-path-sep (p) (if (xa-dw-win-p p) 92 47))
+;; The first `(old . new)` of `maps` whose old is `p` itself or a directory prefix of it, or nil. `sep` is the separator
+;; of `p`, taken once per path and not once per map.
+(def- xa-dw-map-find (maps p sep)
   (cond
     ((null maps) nil)
-    ((xa-dw-dir-prefix-p p (car (car maps))) (car maps))
-    (t (xa-dw-map-find (cdr maps) p))))
-;; True when the non-empty `old` equals `p` or is a prefix of it ending at a `/` boundary.
-(def- xa-dw-dir-prefix-p (p old)
+    ((xa-dw-dir-prefix-p p (car (car maps)) sep) (car maps))
+    (t (xa-dw-map-find (cdr maps) p sep))))
+;; True when the non-empty `old` equals `p` or is a prefix of it ending at a separator `sep`. Costs the length of `old`.
+(def- xa-dw-dir-prefix-p (p old sep)
   (let ((n (string-length old)))
     (and (fx> n 0)
          (xa-dw-prefix-p p old)
-         (or (fx= n (string-length p)) (fx= (char-code-at old (fx- n 1)) 47) (fx= (char-code-at p n) 47)))))
-;; `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one `/` between
-;; the new prefix and the rest of the path (the old prefix may be the root, the new one may end in `/`).
+         (or (fx= n (string-length p))
+             (fx= (char-code-at old (fx- n 1)) sep)
+             (fx= (char-code-at p n) sep)))))
+;; `p` with the prefix of its first matching map replaced, else `p`. The remainder keeps exactly one separator between
+;; the new prefix and the rest of the path (the old prefix may be the root, the new one may end in a separator).
 (def- xa-dw-map-path (maps p)
-  (let ((m (xa-dw-map-find maps p)))
-    (if (null m)
-      p
-      (let* ((rest0 (substring p (string-length (car m)) (string-length p)))
-             (rest (if (and (fx> (string-length rest0) 0) (not (fx= (char-code-at rest0 0) 47))) (string-append "/" rest0) rest0))
-             (nw (cdr m))
-             (nn (string-length nw))
-             (nw2 (if (and (fx> nn 0) (fx= (char-code-at nw (fx- nn 1)) 47) (fx> (string-length rest) 0)) (substring nw 0 (fx- nn 1)) nw)))
-        (string-append nw2 rest)))))
-;; `xa-dw-map-path` over a list of paths.
+  (let* ((sep (xa-dw-path-sep p)) (m (xa-dw-map-find maps p sep)))
+    (cond
+      ((null m) p)
+      ((fx= sep 92) (xa-dw-win-remap (substring p (string-length (car m)) (string-length p)) (cdr m)))
+      (t
+       (let* ((rest0 (substring p (string-length (car m)) (string-length p)))
+              (rest (if (and (fx> (string-length rest0) 0) (not (fx= (char-code-at rest0 0) 47))) (string-append "/" rest0) rest0))
+              (nw (cdr m))
+              (nn (string-length nw))
+              (nw2 (if (and (fx> nn 0) (fx= (char-code-at nw (fx- nn 1)) 47) (fx> (string-length rest) 0)) (substring nw 0 (fx- nn 1)) nw)))
+         (string-append nw2 rest))))))
+;; New prefix `nw` followed by `rest`, the end of a normalized Windows path, with the separators of `nw`. A `.` or `..`
+;; still in `rest` is a name in the root of a UNC or `\\?\` path and stays. Of a separator at the end of `nw` only one is
+;; written. A `\` there is part of a name when `nw` is written with `/` and is no Windows path.
+(def- xa-dw-win-remap (rest nw)
+  (let* ((segs (xa-dw-win-root-segs rest 0 (string-length rest) nil))
+         (n (string-length nw))
+         (c (if (fx> n 0) (char-code-at nw (fx- n 1)) 0))
+         (sep (if (and (fx>= (string-find nw "\\" 0) 0) (fx< (string-find nw "/" 0) 0)) 92 47)))
+    (if (null segs)
+      nw
+      (string-append (if (or (fx= c sep) (and (xa-dw-win-sep-p c) (xa-dw-win-p (xa-dw-win-lead nw t)))) (substring nw 0 (fx- n 1)) nw)
+                     (xa-dw-join (xa-dw-norm-join (reverse segs) (if (fx= sep 92) "\\" "/") nil))))))
+;; Last segment of the normalized path `p`, whose separator is `sep`, searched back from index `i`. A path that is one
+;; name or a root (ends in `sep`) is returned whole.
+(def- xa-dw-last-seg (p sep i)
+  (let ((n (string-length p)))
+    (cond
+      ((fx= i 0) p)
+      ((not (fx= (char-code-at p (fx- i 1)) sep)) (xa-dw-last-seg p sep (fx- i 1)))
+      (t (if (fx= i n) p (substring p i n))))))
+;; `xa-dw-map-path` over a list of file paths. A map of a whole file to nothing leaves its last segment: an empty name
+;; would end the file table of the line program.
 (def- xa-dw-map-all (maps ps acc)
-  (if (null ps) (reverse acc) (xa-dw-map-all maps (cdr ps) (cons (xa-dw-map-path maps (car ps)) acc))))
-;; Paths relative to `root` (each `root/...` loses that prefix; others stay as they are).
-(def- xa-dw-rel-all (root ps acc)
   (if (null ps)
     (reverse acc)
-    (let* ((p (car ps)) (r (if (stringp root) (string-append root "/") nil)))
-      (xa-dw-rel-all root (cdr ps)
-        (cons (if (and r (xa-dw-prefix-p p r)) (substring p (string-length r) (string-length p)) p) acc)))))
+    (let* ((p (car ps)) (q (xa-dw-map-path maps p)))
+      (xa-dw-map-all maps (cdr ps) (cons (if (equal q "") (xa-dw-last-seg p (xa-dw-path-sep p) (string-length p)) q) acc)))))
+;; Paths relative to `root` (each `root/...` loses that prefix; others stay as they are, Windows paths in normal form).
+;; Under a Windows root the relative path has `/`, as on every other host. `cwin` is true for a Windows compilation
+;; directory; with that or a Windows root, the paths are read as `xa-dw-win-lead` reads them.
+(def- xa-dw-rel-all (root ps cwin)
+  (let ((win (xa-dw-win-p root)))
+    (xa-dw-rel-loop (if (and (stringp root) (not win)) (string-append root "/") nil) (if win (xa-dw-norm-path root) nil)
+      (or win cwin) ps nil)))
+;; Loop of `xa-dw-rel-all`: `r` is a POSIX root with its `/`, `wr` a normalized Windows root; at most one is not nil. A
+;; path equal to `r` stays whole, since its relative name would be empty.
+(def- xa-dw-rel-loop (r wr win ps acc)
+  (if (null ps)
+    (reverse acc)
+    (let* ((p (xa-dw-win-lead (car ps) win))
+           (wp (if (xa-dw-win-p p) (xa-dw-norm-path p) p)))
+      (xa-dw-rel-loop r wr win (cdr ps)
+        (cons (cond
+                ((and wr (not (equal wp wr)) (xa-dw-dir-prefix-p wp wr 92))
+                 (let ((q (xa-dw-win-remap (substring wp (string-length wr) (string-length wp)) ""))) (substring q 1 (string-length q))))
+                ((and (null wr) r (xa-dw-prefix-p p r) (fx> (string-length p) (string-length r))) (substring p (string-length r) (string-length p)))
+                (t wp))
+              acc)))))
 ;; Extract displayed runtime source paths from `(snap-path . orig-path)` pairs or bare path strings.
 (def- xa-dw-rt-disp-paths (ps acc)
   (if (null ps) (reverse acc)
@@ -929,13 +1073,15 @@
 ;; comp-dir). The runtime compilation directory is the mapped checkout root when a map covers it, else "." (runtime
 ;; file names are then `src/...` relative to wherever the debugger runs).
 (def xa-dw-display (dbg)
-  (let* ((cdir (xa-dw-norm-path (nth 0 dbg)))
-         (maps (xa-dw-resolve-maps (nth 3 dbg) (if (stringp cdir) cdir "/") nil))
-         (root (if (stringp (nth 4 dbg)) (xa-dw-norm-path (nth 4 dbg)) nil)))
+  (let* ((cdir (xa-dw-norm-path (xa-dw-win-lead (nth 0 dbg) t)))
+         (win (xa-dw-win-p cdir))
+         (maps (xa-dw-resolve-maps (nth 3 dbg) (if (stringp cdir) cdir "/") (xa-dw-win-root cdir) nil))
+         (root0 (xa-dw-win-lead (nth 4 dbg) win))
+         (root (if (stringp root0) (xa-dw-norm-path root0) nil)))
     (vec (xa-dw-map-path maps cdir)
-         (xa-dw-map-all maps (xa-dw-norm-all (nth 1 dbg) nil) nil)
-         (if (and (stringp root) (xa-dw-map-find maps root)) (xa-dw-map-path maps root) ".")
-         (xa-dw-rel-all (nth 4 dbg) (xa-dw-rt-disp-paths (nth 2 dbg) nil) nil))))
+         (xa-dw-map-all maps (xa-dw-norm-all (nth 1 dbg) win nil) nil)
+         (if (and (stringp root) (xa-dw-map-find maps root (xa-dw-path-sep root))) (xa-dw-map-path maps root) ".")
+         (xa-dw-rel-all root0 (xa-dw-rt-disp-paths (nth 2 dbg) nil) win))))
 ;; ---------------------------------------------------------------------------
 ;; DWARF 4 sections: .debug_abbrev, .debug_info, .debug_ranges, .debug_aranges, .debug_line
 ;; ---------------------------------------------------------------------------
