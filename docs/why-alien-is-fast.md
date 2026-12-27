@@ -326,7 +326,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     - **Narrowest JAX margins (same-window re-runs need a JAX-equipped A100 host):**
       - Narrowest 4 JAX margins: **1.034x-1.045x**
       - Minimum margin (`1B FP32 S=128` and `8B BF16 B=8`): **1.034x** faster
-  - A100 43-cell RecSys suite (`39W/4T/0L`, `43/43` faster in raw latency, `43/43` live parity PASS, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved; see [`benchmarks.md`](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks) and [`ml-recsys.md`](ml-recsys.md)).
+  - A100 43-cell RecSys suite (`39W/4T/0L`, `43/43` faster in raw latency, `43/43` live parity PASS, up to **13.37x** faster, `0` PyTorch wins; dual-scope `A100-80GB` + retained `A100-40GB` interleaved; see [`benchmarks.md`](benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks) and [`ml-recsys.md`](ml/ml-recsys.md)).
   - 4xA100 live 70B & 235B MoE serving vs vLLM 0.34.0 & SGLang 1.0.0 (**#1** on 37/38 metrics per model): **3.95x-6.03x** faster cold start, **1.14x-1.52x** higher throughput, **11.0x-25.5x** lower worst-request ITL stall, and **30-46% less VRAM**.
   - 8xA100 scale-out: **1.54x** TP8 70B, **1.42x** FSDP8, **2.40x** Ring FA2, and **1.67x** EP8 MoE; 4xA100 70B GRPO RL reaches **1.59x** BF16 and **1.73x** QLoRA.
   - 192-vCPU Genoa CPU (PyTorch): up to **1.95x** faster continuous-batch Llama-3.
@@ -379,7 +379,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
   - TechEmpower `/json`: **454.0k req/s** (**1.55x** Bun, **2.49x** Go); `/db`: **342.4k req/s**; `/fortunes`: **346.4k req/s** (**2.51x** Bun, **6.26x** Go); `/queries?queries=20`: **299.7k req/s**; `/updates?queries=20`: **279.6k req/s** (**1.92x** Bun, **2.23x** Go).
   - Multi-user board (`M1-M4`): **Raw AlienWeb** leads every workload at **45.8k-257.1k req/s** (`1.26x-13.18x` Go, Bun, Node, and Python) via [`web.view`](../lib/web/view.aln), `web.data/DataPool`, `db.rowpack/defrowpack`, and [`web.mw`](../lib/web/mw.aln), while **AlienMVC** hits **42.2k-203.3k req/s** (`92-97%` of Raw AlienWeb on `M1-M3`) in **211 LOC**.
 
-### AlienOS ([`alien-os-design.md`](designs/os/alien-os-design.md), [`os-desktop.md`](os-desktop.md))
+### AlienOS ([`alien-os-design.md`](designs/os/alien-os-design.md), [`os-desktop.md`](os/os-desktop.md))
 
 - **Layer-0 freestanding Typed Alien-S Ring-0 KVM:**
   - Beats bare-metal GCC `-O3` on all 5 Ring-0 syscalls (**55.7 cyc** null, **62.7 ns** IPC).
@@ -1268,16 +1268,16 @@ The aggregate uses each suite's selected metric. It does not always compare the 
         - `4/32` cross-precision weight-only `q8_0` (W8A32) TTFT cells vs PyTorch W8A8 `int8_onednn_head` (`0.72x-0.96x`, `28/32` weight-only wins overall; matched W8A8 `Q8_VNNI` wins all 4 cells by `1.65x-2.04x`).
         - `spec_decode_q8_draft` `3B 8T` (`0.982x`; `3/4` wins on `1B 8T/16T` and `3B 16T` at `1.106x-1.397x`).
         - `spec_decode` `q4_g32` (`0.757x-0.995x`, synthetic-logit backoff).
-    - [`AlienServe`](ml-serve.md) closed **24/24** core & AWQ W4A16 workloads at or above parity vs tuned
+    - [`AlienServe`](ml/ml-serve.md) closed **24/24** core & AWQ W4A16 workloads at or above parity vs tuned
       `vLLM 0.35.0` and `SGLang 1.0.0` (**18** clear wins `+1.1%..+22.4%`, **6** parity within `+/-1%`
       including AWQ W4 `-0.29%`/`-0.31%` with `-5.0%` TTFT p99, **0** below parity; Hopper `sm_90a` WGMMA
       `1.01x-2.35x` vs prior H100 AlienServe baseline, up to `477.5 TFLOPS`; AWQ cold start `8.81-8.90 s`
       [`9.3x-15.9x` faster than vLLM `82.01-141.43 s`], pre-wave BF16 `8.02-9.88 s` [`8.1x-12.1x`];
       host peak RSS `812-974 MB`, `5.0x-5.3x` lower than vLLM on Llama-3.1 AWQ); remaining secondary Pillar
-      2/3/4 **Active WIP (optimization in progress)** rows in [`docs/ml-serve.md`](ml-serve.md) are
+      2/3/4 **Active WIP (optimization in progress)** rows in [`docs/ml/ml-serve.md`](ml/ml-serve.md) are
       `Llama-3.1` FSM `B=16` (`-3.4%`), MultiTurn 4-turn TTFT p50 (`196.5` vs `138.2 ms`), and n-gram spec
       `code_edit` (`-4.6%`).
-    - [`AlienFSM`](ml-fsm.md) ([`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) runs
+    - [`AlienFSM`](ml/ml-fsm.md) ([`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)) runs
       **`0.151-0.220 us`** native CPU fill at `V = 151,936`, beating `xgrammar 0.2.9` (**6.7x-13.2x**),
       `llguidance 1.11.0` (**8.6x-247x**), and hand-tuned `clang++ 23` C++20 on `S3_recursive_json`
       (**1.30x**, `0.151` vs `0.196 us`) and `S4_regex_uuid` (**1.24x**, `0.170` vs `0.210 us`) while tying

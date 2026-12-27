@@ -1,6 +1,6 @@
 # AlienEmbed: Zero-KV Embedding and Multimodal Serving Engine
 
-`AlienEmbed` ([`ext/ml/embed/`](../ext/ml/embed/), [`bench/ml/embed/`](../bench/ml/embed/)) is a dedicated, zero-Python, zero-KV-cache embedding and multimodal serving engine written in compiled Pure Alien (`.aln`) and fused CUDA (`libalien_embed_cuda.so`). It serves prefill-only text, vision, and vision-language embedding workloads without paying the persistent KV-cache memory reservations, Python GIL/dispatcher stalls, or batch padding waste of general-purpose autoregressive LLM servers.
+`AlienEmbed` ([`ext/ml/embed/`](../../ext/ml/embed/), [`bench/ml/embed/`](../../bench/ml/embed/)) is a dedicated, zero-Python, zero-KV-cache embedding and multimodal serving engine written in compiled Pure Alien (`.aln`) and fused CUDA (`libalien_embed_cuda.so`). It serves prefill-only text, vision, and vision-language embedding workloads without paying the persistent KV-cache memory reservations, Python GIL/dispatcher stalls, or batch padding waste of general-purpose autoregressive LLM servers.
 
 ## 1. Architecture Overview
 
@@ -11,37 +11,37 @@
   - Three independent slots (`slot in {0, 1, 2}`) follow a strict `FREE -> FILLING -> SUBMITTED -> DONE -> FREE` state machine with 64-bit generation leases, per-slot pinned host I/O buffers, per-slot device input and output buffers, and explicit 3-stream CUDA event dependencies (`S_h2d -> S_compute -> S_d2h`).
   - Each `(slot, bucket)` pair captures an isolated `CUgraphExec` across a 16-bucket geometric ladder (`64` to `16,384` tokens), eliminating per-layer CPU launch overhead while overlapping host tokenization/image-decode, H2D DMA, GPU compute, and D2H readback.
 - **Fused Zero-Spill Pure-Alien `.aln -> PTX 7.0` Kernels (`sm_80..sm_120`, zero `nvcc`):**
-  - Unpadded variable-length (`cu_seqlens`) FlashAttention-2 ([`lib/ml/ptx_mods/ae_ptx_flash.aln`](../lib/ml/ptx_mods/ae_ptx_flash.aln)) using hardware `ldmatrix.x4` / `ldmatrix.x4.trans`, `mma.sync.aligned.m16n8k16`, and predicated `cp.async` loads across `Dh in {64, 72->80, 128}` (causal and bidirectional, GQA).
+  - Unpadded variable-length (`cu_seqlens`) FlashAttention-2 ([`lib/ml/ptx_mods/ae_ptx_flash.aln`](../../lib/ml/ptx_mods/ae_ptx_flash.aln)) using hardware `ldmatrix.x4` / `ldmatrix.x4.trans`, `mma.sync.aligned.m16n8k16`, and predicated `cp.async` loads across `Dh in {64, 72->80, 128}` (causal and bidirectional, GQA).
   - In-place zero-V-copy fused QK-RMSNorm + 1D RoPE / 3D interleaved MRoPE directly on packed QKV buffers (`ae_qknorm_rope_inplace_bf16`).
-  - Vectorized 128-bit (`uint4`, 8x BF16) single-HBM-read RMSNorm, exact two-pass centered LayerNorm, SwiGLU, GELU, segment-aware split-T ragged pooling, and subnormal-safe / overflow-safe scaled FP32 L2 normalization ([`lib/ml/ptx_mods/ae_ptx_norms.aln`](../lib/ml/ptx_mods/ae_ptx_norms.aln), [`lib/ml/ptx_mods/ae_ptx_ops.aln`](../lib/ml/ptx_mods/ae_ptx_ops.aln), [`lib/ml/ptx_mods/ae_ptx_pool.aln`](../lib/ml/ptx_mods/ae_ptx_pool.aln)).
-  - Empirically autotuned Pure-Alien cuBLASLt BF16 and W8A8 INT8 Tensor Core GEMM planner ([`ext/ml/embed/ae_gemm.aln`](../ext/ml/embed/ae_gemm.aln)).
-  - Complete Vision Patch Encoder ([`lib/ml/ptx_mods/ae_ptx_vit.aln`](../lib/ml/ptx_mods/ae_ptx_vit.aln)) supporting both `SigLIP2` (27-layer ViT + exact `SiglipMultiheadAttentionPoolingHead` MAP head with zero probe residual) and `Qwen3-VL-8B` (batched ragged 27-layer ViT with 2D Vision RoPE, bilinear 48x48 positional interpolation, Main 2x2 spatial merger, 3 DeepStack mergers at layers `[8, 16, 24]`, and two-step BF16 DeepStack residual injection into LM layers `[0, 1, 2]`).
+  - Vectorized 128-bit (`uint4`, 8x BF16) single-HBM-read RMSNorm, exact two-pass centered LayerNorm, SwiGLU, GELU, segment-aware split-T ragged pooling, and subnormal-safe / overflow-safe scaled FP32 L2 normalization ([`lib/ml/ptx_mods/ae_ptx_norms.aln`](../../lib/ml/ptx_mods/ae_ptx_norms.aln), [`lib/ml/ptx_mods/ae_ptx_ops.aln`](../../lib/ml/ptx_mods/ae_ptx_ops.aln), [`lib/ml/ptx_mods/ae_ptx_pool.aln`](../../lib/ml/ptx_mods/ae_ptx_pool.aln)).
+  - Empirically autotuned Pure-Alien cuBLASLt BF16 and W8A8 INT8 Tensor Core GEMM planner ([`ext/ml/embed/ae_gemm.aln`](../../ext/ml/embed/ae_gemm.aln)).
+  - Complete Vision Patch Encoder ([`lib/ml/ptx_mods/ae_ptx_vit.aln`](../../lib/ml/ptx_mods/ae_ptx_vit.aln)) supporting both `SigLIP2` (27-layer ViT + exact `SiglipMultiheadAttentionPoolingHead` MAP head with zero probe residual) and `Qwen3-VL-8B` (batched ragged 27-layer ViT with 2D Vision RoPE, bilinear 48x48 positional interpolation, Main 2x2 spatial merger, 3 DeepStack mergers at layers `[8, 16, 24]`, and two-step BF16 DeepStack residual injection into LM layers `[0, 1, 2]`).
   - Strict pre-enqueue M3 validation rejects out-of-bounds token IDs, invalid coordinates, empty sequences, orphan visual tokens/markers, and geometry mismatches before touching the GPU.
 - **Compiled Pure-Alien (`.aln`) Front-End (`ext/ml/embed/`):**
-  - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server ([`embed_serve.aln`](../ext/ml/embed/embed_serve.aln)) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
+  - Multi-listener `SO_REUSEPORT` ACR HTTP/1.1 server ([`embed_serve.aln`](../../ext/ml/embed/embed_serve.aln)) exposing `POST /v1/embeddings` (OpenAI-compatible JSON with `float` or `base64` encoding), `POST /v1/embed/bin` (strict checked `AE01` compact binary wire protocol), `GET /health`, and `GET /metrics`.
   - Decoupled Submitter and Completer actors with non-blocking `ae-query-slot` polling, unique request-ID correlation (`rid`), adaptive coalescing (`0 ms` when GPU is idle for low interactive latency, `2 ms` under load for high throughput), and ordered actor quiescence on shutdown.
-  - Pure-`.aln` parallel Qwen3 ByteLevel BPE tokenizer ([`embed_tok.aln`](../ext/ml/embed/embed_tok.aln)) achieving `45M+ tok/s` with zero Python GIL and zero `i32-vec` repack overhead.
-  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline ([`embed_img.aln`](../ext/ml/embed/embed_img.aln) built on [`lib/image_mods/jpeg.aln`](../lib/image_mods/jpeg.aln), [`lib/image_mods/jpeg_thumb.aln`](../lib/image_mods/jpeg_thumb.aln), [`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln), [`lib/image_mods/image_ops.aln`](../lib/image_mods/image_ops.aln)) and `O(B)` 64-bin length-sorted ragged batch packer ([`embed_packer.aln`](../ext/ml/embed/embed_packer.aln)).
+  - Pure-`.aln` parallel Qwen3 ByteLevel BPE tokenizer ([`embed_tok.aln`](../../ext/ml/embed/embed_tok.aln)) achieving `45M+ tok/s` with zero Python GIL and zero `i32-vec` repack overhead.
+  - Pure-`.aln` JPEG/WebP decode and bilinear resize pipeline ([`embed_img.aln`](../../ext/ml/embed/embed_img.aln) built on [`lib/image_mods/jpeg.aln`](../../lib/image_mods/jpeg.aln), [`lib/image_mods/jpeg_thumb.aln`](../../lib/image_mods/jpeg_thumb.aln), [`lib/webp_mods/webp.aln`](../../lib/webp_mods/webp.aln), [`lib/image_mods/image_ops.aln`](../../lib/image_mods/image_ops.aln)) and `O(B)` 64-bin length-sorted ragged batch packer ([`embed_packer.aln`](../../ext/ml/embed/embed_packer.aln)).
 
 ## 2. Repository Layout
 
-- [`ext/ml/embed/alien_embed_cuda.h`](../ext/ml/embed/alien_embed_cuda.h): Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
-- [`lib/ml/ptx_mods/ae_ptx_common.aln`](../lib/ml/ptx_mods/ae_ptx_common.aln),
-  [`ae_ptx_flash.aln`](../lib/ml/ptx_mods/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../lib/ml/ptx_mods/ae_ptx_norms.aln),
-  [`ae_ptx_ops.aln`](../lib/ml/ptx_mods/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../lib/ml/ptx_mods/ae_ptx_pool.aln),
-  [`ae_ptx_vit.aln`](../lib/ml/ptx_mods/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../lib/ml/ptx_mods/ae_ptx_all.aln): Pure
+- [`ext/ml/embed/alien_embed_cuda.h`](../../ext/ml/embed/alien_embed_cuda.h): Canonical versioned C ABI header (`AE_ABI_VERSION = 1`).
+- [`lib/ml/ptx_mods/ae_ptx_common.aln`](../../lib/ml/ptx_mods/ae_ptx_common.aln),
+  [`ae_ptx_flash.aln`](../../lib/ml/ptx_mods/ae_ptx_flash.aln), [`ae_ptx_norms.aln`](../../lib/ml/ptx_mods/ae_ptx_norms.aln),
+  [`ae_ptx_ops.aln`](../../lib/ml/ptx_mods/ae_ptx_ops.aln), [`ae_ptx_pool.aln`](../../lib/ml/ptx_mods/ae_ptx_pool.aln),
+  [`ae_ptx_vit.aln`](../../lib/ml/ptx_mods/ae_ptx_vit.aln), [`ae_ptx_all.aln`](../../lib/ml/ptx_mods/ae_ptx_all.aln): Pure
   `--caps none` `.aln -> PTX 7.0 sm_80` GPU kernels (`32/32` kernels verified at 0 stack and 0 spills across
   `sm_80..sm_120`, zero `nvcc`, 4-tool `compute-sanitizer` `0/0/0/0` on live A100).
-- [`ext/ml/embed/ae_safetensors.aln`](../ext/ml/embed/ae_safetensors.aln),
-  [`ae_gemm.aln`](../ext/ml/embed/ae_gemm.aln), [`ae_state.aln`](../ext/ml/embed/ae_state.aln),
-  [`ae_loader.aln`](../ext/ml/embed/ae_loader.aln), [`ae_forward.aln`](../ext/ml/embed/ae_forward.aln),
-  [`ae_validate.aln`](../ext/ml/embed/ae_validate.aln), [`ae_engine.aln`](../ext/ml/embed/ae_engine.aln):
+- [`ext/ml/embed/ae_safetensors.aln`](../../ext/ml/embed/ae_safetensors.aln),
+  [`ae_gemm.aln`](../../ext/ml/embed/ae_gemm.aln), [`ae_state.aln`](../../ext/ml/embed/ae_state.aln),
+  [`ae_loader.aln`](../../ext/ml/embed/ae_loader.aln), [`ae_forward.aln`](../../ext/ml/embed/ae_forward.aln),
+  [`ae_validate.aln`](../../ext/ml/embed/ae_validate.aln), [`ae_engine.aln`](../../ext/ml/embed/ae_engine.aln):
   Pure-Alien Safetensors loader, cuBLASLt planner, 3-slot ping-pong manager, CUDA Graph engine, and C/FFI
   entry points (zero `.cu`/`.cuh`, paired with the 14-line
-  [`ae_lease_abi.c`](../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
-  [`../hopper/h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c)).
-- [`ext/ml/embed/embed_ffi.aln`](../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
-- `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests ([`gate_a_parity.aln`](../bench/ml/embed/gate_a_parity.aln) with its PyTorch reference worker `gate_a_parity.py`, tested without a GPU by [`gate_a_parity_test.aln`](../tests/ml/embed/gate_a_parity_test.aln), and `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver ([`bench_online_http.aln`](../bench/ml/embed/bench_online_http.aln), tested without a GPU by [`bench_online_http_test.aln`](../tests/ml/embed/bench_online_http_test.aln)), and verified scorecard (`results.json`).
+  [`ae_lease_abi.c`](../../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
+  [`../hopper/h100_cu_driver.c`](../../ext/ml/hopper/h100_cu_driver.c)).
+- [`ext/ml/embed/embed_ffi.aln`](../../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
+- `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests ([`gate_a_parity.aln`](../../bench/ml/embed/gate_a_parity.aln) with its PyTorch reference worker `gate_a_parity.py`, tested without a GPU by [`gate_a_parity_test.aln`](../../tests/ml/embed/gate_a_parity_test.aln), and `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver ([`bench_online_http.aln`](../../bench/ml/embed/bench_online_http.aln), tested without a GPU by [`bench_online_http_test.aln`](../../tests/ml/embed/bench_online_http_test.aln)), and verified scorecard (`results.json`).
 
 ## 3. Building and Running
 
@@ -83,7 +83,7 @@ using real public HuggingFace checkpoints (`Qwen/Qwen3-Embedding-0.6B`, `google/
 and `Qwen/Qwen3-VL-8B-Instruct`), compared against live tuned `vLLM 0.35.0` (`--runner pooling`, BF16,
 `max_num_batched_tokens=16384`, `max_num_seqs=256`, prefix caching disabled for unique-item realism) and
 `PyTorch 2.14.0+cu130` (`torch.compile` and HuggingFace SDPA BF16). Full machine-readable data lives in
-[`bench/ml/embed/results.json`](../bench/ml/embed/results.json).
+[`bench/ml/embed/results.json`](../../bench/ml/embed/results.json).
 
 ### Correctness, Memory Safety, and Numerical Parity
 

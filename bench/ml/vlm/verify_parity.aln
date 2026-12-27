@@ -130,7 +130,7 @@
     (need (core/check-qwen q))
     q))
 
-;; The whole comparison. Inputs are written once and checked once at the end (see docs/ml-vlm.md).
+;; The whole comparison. Inputs are written once and checked once at the end (see docs/ml/ml-vlm.md).
 (def- compare ((p core/Plan) (parity str) (hf StrList) (dir str)) -> bool (!io !fs !exec !try)
   (let ((sig (core/gen-siglip-rgb-b16))
         (q448 (core/gen-qwen-img448-rgb))

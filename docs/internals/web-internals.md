@@ -1,14 +1,14 @@
 # AlienWeb Technical Internals, Formal Proofs, Test Suites & Full Benchmarks (`web`)
 
-> **Looking for the developer quickstart, typed routing, `SafeHtml`, TLS 1.3 / HTTP/2 / HTTP/3, RPC, WebSockets, and live views?** Start with the **[AlienWeb User Guide](web.md)** (and **[AlienMVC Guide](mvc.md)**).
+> **Looking for the developer quickstart, typed routing, `SafeHtml`, TLS 1.3 / HTTP/2 / HTTP/3, RPC, WebSockets, and live views?** Start with the **[AlienWeb User Guide](../web.md)** (and **[AlienMVC Guide](../mvc.md)**).
 
-This technical appendix holds the formal Lean 4 verification inventory (`925` public theorems, `0 sorry`), full test-suite catalog, and complete benchmark & tuning breakdown extracted verbatim from [`docs/web.md`](web.md).
+This technical appendix holds the formal Lean 4 verification inventory (`925` public theorems, `0 sorry`), full test-suite catalog, and complete benchmark & tuning breakdown extracted verbatim from [`docs/web.md`](../web.md).
 
 ---
 
 ## Formal Verification
 
-The [AlienWeb Lean 4 file](../bench/verify/web/AlienWebSafety.lean) proves **153 public theorems across 13 models** with Lean core only (no Mathlib, 0 `sorry`, 0 custom axioms; 153 `#print axioms` reports):
+The [AlienWeb Lean 4 file](../../bench/verify/web/AlienWebSafety.lean) proves **153 public theorems across 13 models** with Lean core only (no Mathlib, 0 `sorry`, 0 custom axioms; 153 `#print axioms` reports):
 
 1. **`HtmlEscapeSafety` (10 theorems):** HTML text and JSON-script escaping, URL scheme allowlist, `u-` ID prefixing.
 2. **`AlpnTlsSafety` (7 theorems):** Unique monotonic TLS write sequence, FIFO KeyUpdate, close-once supervision.
@@ -45,20 +45,20 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
-The Wave 6 to 8 suites below are models written by hand. They do not read the shipped code, so a change in the code cannot break them. The [guarantee map](designs/compiler/lean-coupling-remediation-design.md) lists the tests that check the code itself.
+The Wave 6 to 8 suites below are models written by hand. They do not read the shipped code, so a change in the code cannot break them. The [guarantee map](../designs/compiler/lean-coupling-remediation-design.md) lists the tests that check the code itself.
 
-Additional Lean 4 proof suites across [`bench/verify/web/`](../bench/verify/web/) bring the total to **925 public / 1,170 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
+Additional Lean 4 proof suites across [`bench/verify/web/`](../../bench/verify/web/) bring the total to **925 public / 1,170 total** theorems (`0 sorry`, zero skipped proof steps inside Lean):
 
-- **Production-battery models ([`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `make verify-wave6`):** **194** public theorems covering SSRF classification, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination, and unified nonce allocation ([design](designs/web/alien-web-wave6-design.md)).
-- **Compression, cache & rate-limit models ([`AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean), `make verify-wave7`):** **235** public (**382** total) theorems covering BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion ([design](designs/web/alien-web-wave7-design.md)).
-- **Transport & range conformance models ([`AlienWebWave75Safety.lean`](../bench/verify/web/AlienWebWave75Safety.lean), `make verify-wave75`):** **49** public (**50** total) theorems covering RFC 9110 §8.6 `HEAD` framing across H1/H2/H3, RFC 9110 §14 byte ranges / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints`.
-- **Live, auth, admin, client & Brotli models ([`AlienWebWave8Safety.lean`](../bench/verify/web/AlienWebWave8Safety.lean), `make verify-wave8`):**
-  - **294** public (**380** total) theorems across `LivePatchSafety`, `AuthReplaySafety`, `AdminDisclosureSafety`, `ClientRedirectSafety`, and `BrotliStreamSafety` ([design](designs/web/alien-web-wave8-design.md)).
-  - Includes 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../tests/web/w8_vectors.sexp) and whole-prefix SHA-256 pinning in [`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins).
+- **Production-battery models ([`AlienWebWave6Safety.lean`](../../bench/verify/web/AlienWebWave6Safety.lean), `make verify-wave6`):** **194** public theorems covering SSRF classification, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination, and unified nonce allocation ([design](../designs/web/alien-web-wave6-design.md)).
+- **Compression, cache & rate-limit models ([`AlienWebWave7Safety.lean`](../../bench/verify/web/AlienWebWave7Safety.lean), `make verify-wave7`):** **235** public (**382** total) theorems covering BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion ([design](../designs/web/alien-web-wave7-design.md)).
+- **Transport & range conformance models ([`AlienWebWave75Safety.lean`](../../bench/verify/web/AlienWebWave75Safety.lean), `make verify-wave75`):** **49** public (**50** total) theorems covering RFC 9110 §8.6 `HEAD` framing across H1/H2/H3, RFC 9110 §14 byte ranges / `If-Range` / bounded pread slicing across LocalFs/Memory/S3, and RFC 8297 `103 Early Hints`.
+- **Live, auth, admin, client & Brotli models ([`AlienWebWave8Safety.lean`](../../bench/verify/web/AlienWebWave8Safety.lean), `make verify-wave8`):**
+  - **294** public (**380** total) theorems across `LivePatchSafety`, `AuthReplaySafety`, `AdminDisclosureSafety`, `ClientRedirectSafety`, and `BrotliStreamSafety` ([design](../designs/web/alien-web-wave8-design.md)).
+  - Includes 44 kernel-checked vectors from [`tests/web/w8_vectors.sexp`](../../tests/web/w8_vectors.sexp) and whole-prefix SHA-256 pinning in [`AlienWebWave8Safety.pins`](../../bench/verify/web/AlienWebWave8Safety.pins).
 
 ## Test Suites
 
-Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **49** suites by default / `--fast`, **52** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
+Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../../tests/web/run_web_tests.aln): **49** suites by default / `--fast`, **52** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
 
 ```bash
 make test-web                                            # 49 default suites
@@ -69,143 +69,143 @@ build/alien-runner web --full -j 4                       # standalone no-make ru
 
 Or run individual suites from the repository root. Pure suites build under `--caps none`; the others need `--acr`. Most headers also list `-O1`, `-O2` and `ALIEN_ACR_SIM_SEED` variants; keep `-O1` and `-O2` results identical.
 
-- **[`web_domain_test`](../tests/web/pure/web_domain_test.aln)**
+- **[`web_domain_test`](../../tests/web/pure/web_domain_test.aln)**
   - **Covers:** Whole input domains of small decisions: header bytes, webhook targets, conditional requests, rate limits and stream credit
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_domain_test.aln --run main`
-- **[`pure_web_test`](../tests/web/pure/pure_web_test.aln)**
+- **[`pure_web_test`](../../tests/web/pure/pure_web_test.aln)**
   - **Covers:** Routing, HTML, middleware (JWT, cookies, CSRF, gzip), RPC projections
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/pure_web_test.aln --run main`
-- **[`html_perf_test`](../tests/web/pure/html_perf_test.aln)**
+- **[`html_perf_test`](../../tests/web/pure/html_perf_test.aln)**
   - **Covers:** Fast escapers, URL gate, `SafeHtmlBuilder` and table renderer match the tree renderer bit for bit
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/html_perf_test.aln --run main`
-- **[`auth_test`](../tests/web/pure/auth_test.aln)**
+- **[`auth_test`](../../tests/web/pure/auth_test.aln)**
   - **Covers:** HS256 JWT, CSRF tokens and middleware, PKCE, rate limiter
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/auth_test.aln --run main`
-- **[`upload_test`](../tests/web/pure/upload_test.aln)**
+- **[`upload_test`](../../tests/web/pure/upload_test.aln)**
   - **Covers:** Boundary grammar, limits, content-type allowlist, filename sanitization, 1-byte chunk splits, quoted `;` in parameter values, malformed-parameter smuggling
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/upload_test.aln --run main`
-- **[`upload_mem_test`](../tests/web/pure/upload_mem_test.aln)**
+- **[`upload_mem_test`](../../tests/web/pure/upload_mem_test.aln)**
   - **Covers:** Peak RSS of a 4 MiB part streamed in 1-byte feeds (under 96 MiB growth)
   - **Command:** `./build/alien --strict-types --caps fs-ro --lib-dir lib --file tests/web/pure/upload_mem_test.aln --run main`
-- **[`otel_test`](../tests/web/pure/otel_test.aln)**
+- **[`otel_test`](../../tests/web/pure/otel_test.aln)**
   - **Covers:** Trace Context parsing and propagation, histogram, Prometheus text, probes
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/otel_test.aln --run main`
-- **[`w75_transport_rfc_test`](../tests/web/w75_transport_rfc_test.aln)**
+- **[`w75_transport_rfc_test`](../../tests/web/w75_transport_rfc_test.aln)**
   - **Covers:** Live H1/H2/H3 RFC 9110 8.6 `HEAD` framing (`RespHeadLen` exact length and omitted `Content-Length`), RFC 8297 `103 Early Hints` (HTTP/1.1 keep-alive, HTTP/1.0 suppression, H2 interim `HEADERS`, CR/LF and trailing-space rejection), static-bundle `Range`/`If-Range`/`416` parity and repeated `Range` lines
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w75_transport_rfc_test.aln --run main`
-- **[`static_bundle_range_test`](../tests/web/pure/static_bundle_range_test.aln)**
+- **[`static_bundle_range_test`](../../tests/web/pure/static_bundle_range_test.aln)**
   - **Covers:** `206`/`416` ranges, empty-asset suffix ranges, `If-Range`, br/gzip negotiation, per-encoding ETags
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/static_bundle_range_test.aln --run main`
-- **[`fuzz_proto_huff_test`](../tests/web/fuzz/fuzz_proto_huff_test.aln)**
+- **[`fuzz_proto_huff_test`](../../tests/web/fuzz/fuzz_proto_huff_test.aln)**
   - **Covers:** Deterministic property and mutation fuzzing of Huffman, middleware, RPC, header and patch codecs
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/fuzz/fuzz_proto_huff_test.aln --run main`
-- **[`fuzz_ws_autobahn_test`](../tests/web/fuzz/fuzz_ws_autobahn_test.aln)**
+- **[`fuzz_ws_autobahn_test`](../../tests/web/fuzz/fuzz_ws_autobahn_test.aln)**
   - **Covers:** 184 Autobahn-style RFC 6455 cases (sections 1 to 7 and 9 plus upgrade handshakes), each multi-frame case run frame by frame and as one stream
   - **Command:** `./build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/web/fuzz/fuzz_ws_autobahn_test.aln --run main`
-- **[`acr_web_test`](../tests/web/server/acr_web_test.aln)**
+- **[`acr_web_test`](../../tests/web/server/acr_web_test.aln)**
   - **Covers:** Live server, smuggling, TLS 1.3 ALPN, ALNR, CDC, leases
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/acr_web_test.aln --run main`
-- **[`h3_server_test`](../tests/web/server/h3_server_test.aln)**
+- **[`h3_server_test`](../../tests/web/server/h3_server_test.aln)**
   - **Covers:** HTTP/3 admission and finalization units, live QUIC loopback, 24 multiplexed streams, `503` bound, clean stop
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/h3_server_test.aln --run xa-cli-main`
-- **[`perf_http_alnr_test`](../tests/web/server/perf_http_alnr_test.aln)**
+- **[`perf_http_alnr_test`](../../tests/web/server/perf_http_alnr_test.aln)**
   - **Covers:** Buffered HTTP/1.1 and ALNR v1 response ordering over loopback
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/perf_http_alnr_test.aln --run main`
-- **[`tls_perf_test`](../tests/web/tls_perf_test.aln)**
+- **[`tls_perf_test`](../../tests/web/tls_perf_test.aln)**
   - **Covers:** TLS request dispatch and single-owner shutdown
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/tls_perf_test.aln --out-elf tls-perf && ./tls-perf`
-- **[`data_perf_test`](../tests/web/server/data_perf_test.aln)**
+- **[`data_perf_test`](../../tests/web/server/data_perf_test.aln)**
   - **Covers:** `LeaseAuthority` fast paths and fencing invariants
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/data_perf_test.aln --run main`
-- **[`web_words_test`](../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../tests/web/pure/web_rules_test.aln)**
+- **[`web_words_test`](../../tests/web/pure/web_words_test.aln)**, **[`web_rules_test`](../../tests/web/pure/web_rules_test.aln)**
   - **Covers:** Every length and place of the word-wise loops (escaping, routes, tokens), and rules over all small cases (JWT claims, token buckets, ranges, static files, answers to `HEAD`, WebSocket masks, outgoing requests)
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/web_words_test.aln --run main`
-- **[`module_copy_test`](../tests/web/module_copy_test.aln)**
+- **[`module_copy_test`](../../tests/web/module_copy_test.aln)**
   - **Covers:** Parts that are not public, built from copies of their modules with a longer export list: the client worker, the dev-reload hub, the connection limit, and a host stop with a part that does not end
   - **Command:** `./build/alien-run --lib-dir lib tests/web/module_copy_test.aln`
-- **[`web_life_test`](../tests/web/server/web_life_test.aln)**
+- **[`web_life_test`](../../tests/web/server/web_life_test.aln)**
   - **Covers:** Ends of read leases, repeated and missing change events, and the handles, limit and stop of TLS connections
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/web_life_test.aln --run main`
-- **[`cdc_perf_test`](../tests/web/server/cdc_perf_test.aln)**
+- **[`cdc_perf_test`](../../tests/web/server/cdc_perf_test.aln)**
   - **Covers:** `CdcBroker` subscriber table churn, credit exhaustion, sticky gaps, resync acks, the 1,024 cap
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/cdc_perf_test.aln --run main`
-- **[`r101_cdc_columns_regress_test`](../tests/web/server/r101_cdc_columns_regress_test.aln)**
+- **[`r101_cdc_columns_regress_test`](../../tests/web/server/r101_cdc_columns_regress_test.aln)**
   - **Covers:** `CdcBroker` shard columns: geometric growth, 8,194 shards with 1,024-slot capacity, eviction that keeps subscriber state
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/r101_cdc_columns_regress_test.aln --run main`
-- **[`r101_web_typing_regress_test`](../tests/web/server/r101_web_typing_regress_test.aln)**
+- **[`r101_web_typing_regress_test`](../../tests/web/server/r101_web_typing_regress_test.aln)**
   - **Covers:** Deferred `SafeHtml` table pages over HTTP/1.1 and HTTP/3 in both typing modes, crash while rendering is a 500
   - **Command:** `./build/alien --acr --lib-dir lib --file tests/web/server/r101_web_typing_regress_test.aln --run xa-cli-main` (and again with `--strict-types`)
-- **[`r101_h3_target_regress_test`](../tests/web/server/r101_h3_target_regress_test.aln)**
+- **[`r101_h3_target_regress_test`](../../tests/web/server/r101_h3_target_regress_test.aln)**
   - **Covers:** HTTP/1.1 and HTTP/3 give malformed request targets the same `400`; HTTP/3 refuses targets that are not origin-form or `OPTIONS *`, also on raw request streams with `:scheme` `ftp`
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/r101_h3_target_regress_test.aln --run xa-cli-main`
-- **[`r103_cdc_evict_regress_test`](../tests/web/server/r103_cdc_evict_regress_test.aln)**
+- **[`r103_cdc_evict_regress_test`](../../tests/web/server/r103_cdc_evict_regress_test.aln)**
   - **Covers:** `CdcBroker` eviction keeps pending gaps (stale resync acks for an evicted shard are re-gapped), the same events with and without eviction over a scripted run, exit cost independent of other subscribers' saved state
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/r103_cdc_evict_regress_test.aln --run main`
-- **[`ws_devhost_test`](../tests/web/server/ws_devhost_test.aln)**
+- **[`ws_devhost_test`](../../tests/web/server/ws_devhost_test.aln)**
   - **Covers:** RFC 6455 WebSocket, SSE and the Wasm dev host over live sockets
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/ws_devhost_test.aln --run main`
-- **[`slice_w_dev_reload_test`](../tests/web/server/slice_w_dev_reload_test.aln)**
+- **[`slice_w_dev_reload_test`](../../tests/web/server/slice_w_dev_reload_test.aln)**
   - **Covers:** `alien-dev-v1` handshake rules, payload codec, revisions, shutdown
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/server/slice_w_dev_reload_test.aln --run main`
-- **[`fuzz_smuggling_test`](../tests/web/fuzz_smuggling_test.aln)**
+- **[`fuzz_smuggling_test`](../../tests/web/fuzz_smuggling_test.aln)**
   - **Covers:** Hostile HTTP/1.1 wire bytes (CL/TE desync, obs-fold, limits) and ALNR frame fuzzing over real sockets
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/fuzz_smuggling_test.aln --run main`
-- **[`dst_chaos_test`](../tests/web/server/dst_chaos_test.aln)**
+- **[`dst_chaos_test`](../../tests/web/server/dst_chaos_test.aln)**
   - **Covers:** Multi-seed chaos for TLS, admission, CDC and leases: no hangs, no FD leaks
   - **Command:** `for s in 1 42 1337 99999 314159; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/dst_chaos_test.aln --run main; done`
-- **[`dst_stress_20seed_test`](../tests/web/server/dst_stress_20seed_test.aln)**
+- **[`dst_stress_20seed_test`](../../tests/web/server/dst_stress_20seed_test.aln)**
   - **Covers:** 20 fault-injection workload seeds per scheduler seed (half-closed sockets, slowloris, cap bursts, abrupt disconnects, garbage frames) over ALNR, dev reload, dev host and SSE; 5 scheduler seeds give 100 rounds with zero panics, FD leaks or hangs
   - **Command:** `for s in 1 7 42 1337 99999; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/dst_stress_20seed_test.aln --run main; done`
-- **[`fuzz_ws_html_builder_test`](../tests/web/fuzz/fuzz_ws_html_builder_test.aln)**
+- **[`fuzz_ws_html_builder_test`](../../tests/web/fuzz/fuzz_ws_html_builder_test.aln)**
   - **Covers:** WebSocket, SSE, HTML builder and socket-lifecycle regressions
   - **Command:** `./build/alien --acr --strict-types --lib-dir lib --file tests/web/fuzz/fuzz_ws_html_builder_test.aln --run main`
-- **[`fuzz_wave5_adversarial_test`](../tests/web/fuzz/fuzz_wave5_adversarial_test.aln)**
+- **[`fuzz_wave5_adversarial_test`](../../tests/web/fuzz/fuzz_wave5_adversarial_test.aln)**
   - **Covers:** Adversarial fuzzing of proxy IP/CIDR/authority/Forwarded/hop-by-hop, H1 smuggling, Alt-Svc, OpenAPI explorer XSS, OIDC alg confusion and clock skew, multipart framing, `SafeHtml` URL/escape/16 MiB cap/fragments, and live ACR `DrainCoord`/`ProxyPool` leak reclamation
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/fuzz/fuzz_wave5_adversarial_test.aln --run main`
-- **[`webhook_pure_test`](../tests/web/webhook_pure_test.aln)**
+- **[`webhook_pure_test`](../../tests/web/webhook_pure_test.aln)**
   - **Covers:** `X-Alien-Webhook-Id` + `X-Alien-Signature` HMAC dual-key rotation, replay window, eager `ct-eq`, 5-stage SSRF URL/IP classifier (mapped-IPv4, `extra-blocked-cidrs`, >16 DNS fail-closed), overflow-safe backoff
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/webhook_pure_test.aln --run main`
-- **[`webhook_acr_test`](../tests/web/server/webhook_acr_test.aln)**
+- **[`webhook_acr_test`](../../tests/web/server/webhook_acr_test.aln)**
   - **Covers:** Live IP-pinned TLS delivery, fail-closed `load-ca-or-system`, `307`/`308` redirect SSRF re-check, PID-monitored two-tier `WebhookBreakerPool` (64/tenant quota + cross-tenant idle eviction), `2xx` accepted-on-headers snippet rule, dedup cache
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/webhook_acr_test.aln --run main`
-- **[`w8_client_pure_test`](../tests/web/pure/w8_client_pure_test.aln)**
+- **[`w8_client_pure_test`](../../tests/web/pure/w8_client_pure_test.aln)**
   - **Covers:** Pure `web.client_core` config/request validation, duplicate case-folded header rejection, single cross-origin redirect invariant, sensitive-header override, and idempotent retry classifier (`-O2`, `-O1`, `--gc-size 65536`)
   - **Also checks:** Bounded 1,024-entry per-origin exact-integer breaker with eviction and probe release, IPv4-mapped IPv6 and `> 16` DNS SSRF validation, and pure gate reservation/tombstone/wedged-pinning accounting
   - **Command:** `./build/alien --strict-types --caps none -O2 --lib-dir lib --file tests/web/pure/w8_client_pure_test.aln --run main`
-- **[`w8_client_acr_test`](../tests/web/server/w8_client_acr_test.aln)**
+- **[`w8_client_acr_test`](../../tests/web/server/w8_client_acr_test.aln)**
   - **Covers:** Live loopback redirect chains, HTTPS-to-HTTP downgrade refusal, cross-origin stripping and sensitive override, literal/mapped/DNS SSRF on hops 1-2, post-redirect retry, distinct per-call `traceparent` spans, and per-hop breaker/probe recovery after worker crash
   - **Also checks:** Per-scope physical keys, TLS non-retry vs plaintext retry, backoff outside worker slots, retry-timer-full fallback, dead-caller reservation reap, fault-injected `CgReserved`/`CgAck`/`CgAckRetire` ring turnover, refused `CgCall` cancel handoff, slow-trickle deadlines, and idempotent `client-stop`
   - **Command:** `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/w8_client_acr_test.aln --run main`
-- **[`fuzz_w8_hostile_test`](../tests/web/fuzz/fuzz_w8_hostile_test.aln)**
+- **[`fuzz_w8_hostile_test`](../../tests/web/fuzz/fuzz_w8_hostile_test.aln)**
   - **Covers:** Seeded hostile inputs (5,000+ checks with reproducible seeds) across `mvc.auth_cbor` (with `lib/data/cbor` differential), Brotli/DEFLATE/`inflate_stream` bombs and chunk splits, AlienLive slot/event/replay/diff budgets, `web.client_core` SSRF/header/redirect checks, `mvc.admin_core` allowlists, and `AW8E`/OIDC framing
   - **Command:** `./build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/web/fuzz/fuzz_w8_hostile_test.aln --run main` (`--run report` prints per-family counts; also `-O1` and `--gc-size 65536`)
-- **[`w8_static_gates_test`](../tests/web/gates/w8_static_gates_test.aln)**
-  - **Covers:** Source hygiene gates: `web.compress` never imports `brotli`, `zstd`, or `compress_req`; browser asset byte caps and forbidden sinks; every [`lib/web`](../lib/web/) and [`lib/mvc`](../lib/mvc/) file within 2,000 lines with no `static` forms or retired-directory imports; zero `monitor` calls in bounded client/live/auth/admin modules; zero `U+2014`
+- **[`w8_static_gates_test`](../../tests/web/gates/w8_static_gates_test.aln)**
+  - **Covers:** Source hygiene gates: `web.compress` never imports `brotli`, `zstd`, or `compress_req`; browser asset byte caps and forbidden sinks; every [`lib/web`](../../lib/web/) and [`lib/mvc`](../../lib/mvc/) file within 2,000 lines with no `static` forms or retired-directory imports; zero `monitor` calls in bounded client/live/auth/admin modules; zero `U+2014`
   - **Command:** `./build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/gates/w8_static_gates_test.aln --run main`
 
-The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.aln`](../tests/web/fuzz/fuzz_http_diff_test.aln) sends the same 551 adversarial wire requests to an in-process AlienWeb echo server and a Go `net/http` echo server.
+The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.aln`](../../tests/web/fuzz/fuzz_http_diff_test.aln) sends the same 551 adversarial wire requests to an in-process AlienWeb echo server and a Go `net/http` echo server.
 
 Those 551 inputs (151 structured and 400 seeded random) cover malformed request lines, obs-fold, bare LF, control bytes, conflicting `Content-Length` and `Transfer-Encoding`, pipelined smuggling, and bad percent-encoding.
 
 It fails if AlienWeb ever accepts a request Go rejects, or if both accept a request but disagree on its method or body; AlienWeb being stricter is informational. Run it with `build/alien --acr -O2 --lib-dir lib --file tests/web/fuzz/fuzz_http_diff_test.aln --run xa-cli-main`; it prints `[SKIP]` without `go`.
 
 Other Node.js end-to-end checks (need `node`; report as skipped when missing):
-- [`browser_e2e_test.aln`](../tests/web/browser_e2e_test.aln), [`wasm_rpc_e2e.aln`](../tests/web/wasm_rpc_e2e.aln), [`slice_w_wasm_test.aln`](../tests/web/slice_w_wasm_test.aln), [`alienpic_e2e_test.aln`](../tests/web/alienpic_e2e_test.aln) (driving the shared thin [`desktop_e2e_shim.mjs`](../tests/web/desktop_e2e_shim.mjs))
-- [`slice_w_host_test.aln`](../tests/web/slice_w_host_test.aln) (+ [`slice_w_host_shim.mjs`](../tests/web/slice_w_host_shim.mjs))
+- [`browser_e2e_test.aln`](../../tests/web/browser_e2e_test.aln), [`wasm_rpc_e2e.aln`](../../tests/web/wasm_rpc_e2e.aln), [`slice_w_wasm_test.aln`](../../tests/web/slice_w_wasm_test.aln), [`alienpic_e2e_test.aln`](../../tests/web/alienpic_e2e_test.aln) (driving the shared thin [`desktop_e2e_shim.mjs`](../../tests/web/desktop_e2e_shim.mjs))
+- [`slice_w_host_test.aln`](../../tests/web/slice_w_host_test.aln) (+ [`slice_w_host_shim.mjs`](../../tests/web/slice_w_host_shim.mjs))
 
 ## Benchmarks and Tuning
 
-The [published web benchmark snapshot](../bench/web/README.md) has the full rates, latency, memory, checksums and methodology. Every arm uses four workers on Linux x86-64 and every response checksum is verified on every run.
+The [published web benchmark snapshot](../../bench/web/README.md) has the full rates, latency, memory, checksums and methodology. Every arm uses four workers on Linux x86-64 and every response checksum is verified on every run.
 
 The core suite is the median of 5 runs; the 14-stack and extended suites are the median of 3. The C and Rust columns are minimal hand-written `epoll` baselines with hard-coded routes, not feature-complete stacks.
 
 ### Core suite (median of 5)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-1-light.svg"><img src="assets/bench/web/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-2-light.svg"><img src="assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web-3-light.svg"><img src="assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-4-light.svg"><img src="assets/bench/web/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/web-1-light.svg"><img src="../assets/bench/web/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web-2-light.svg"><img src="../assets/bench/web-2-light.svg" alt="AlienWeb W3: Typed Binary RPC (RPC/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web-3-light.svg"><img src="../assets/bench/web-3-light.svg" alt="AlienWeb W4: Escaped SSR HTML (pages/s)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/web/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/web/web-4-light.svg"><img src="../assets/bench/web/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
 **Headline results (`RUNS=5` core sweep, GCC 15.2.1 `-O3`):**
@@ -261,7 +261,7 @@ The core suite is the median of 5 runs; the 14-stack and extended suites are the
 
 ### Popular web frameworks (14 stacks, median of 3)
 
-Same load generator, request budgets, and checksums for every stack ([`run_stacks_bench.aln`](../bench/web/run_stacks_bench.aln)). W3 is raw-TCP only and is reported in the core suite above; Ruby rows (`*`) come from a matched `W=4` run with Ruby gems installed.
+Same load generator, request budgets, and checksums for every stack ([`run_stacks_bench.aln`](../../bench/web/run_stacks_bench.aln)). W3 is raw-TCP only and is reported in the core suite above; Ruby rows (`*`) come from a matched `W=4` run with Ruby gems installed.
 
 **Headline results:**
 - **W1 JSON API:** **571,058 req/s** (**1.01x** Rust `-O3` with `p99` 318.6 vs. 402.9 us; **1.79x** Bun, **2.71x** Go, **5.28x** Fastify, **6.94x** aiohttp, **46.9x** FastAPI, **262x** Django).
@@ -335,10 +335,10 @@ AlienWeb peaks at 3.69 to 6.30 MB across all three workloads. Python is CPython 
 ### Extended protocols & core sweep (`RUNS=5`)
 
 <p align="center">
-  <img src="assets/charts/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
+  <img src="../assets/charts/alienweb-protocols.svg" alt="AlienWeb Extended Protocol and Core HTTP/1.1 Benchmark Results (640px mobile-friendly)" width="640">
 </p>
 
-Matched `RUNS=5` alternating-order sweep (`W=4` workers) with exact per-round samples recorded in [`bench/web/results_protocols.json`](../bench/web/results_protocols.json) and rendered via [`bench/web/render_svg.aln`](../bench/web/render_svg.aln).
+Matched `RUNS=5` alternating-order sweep (`W=4` workers) with exact per-round samples recorded in [`bench/web/results_protocols.json`](../../bench/web/results_protocols.json) and rendered via [`bench/web/render_svg.aln`](../../bench/web/render_svg.aln).
 
 Response checksums are byte-identical across arms (except W4 Go, which emits equivalent HTML entities checked for determinism):
 
@@ -409,15 +409,15 @@ Response checksums are byte-identical across arms (except W4 Go, which emits equ
 
 Go emits different but equivalent HTML entities on W4 (as do Jinja2 and Ruby `CGI.escapeHTML`); each entity group is checked for run-to-run determinism. W8a exercises an in-memory KV lookup; W6 is the durable AlienDB plus lease-fence measurement.
 
-W2 uses pooled H2 handler workers, response HPACK caching, and batched writer events; W2b shares the same pooled-worker design. W5 at 5,000 subscribers uses more memory than Go (`160.4` vs. `83.2 MB`). See the [remaining gaps](../bench/web/README.md#remaining-runtime-level-gaps).
+W2 uses pooled H2 handler workers, response HPACK caching, and batched writer events; W2b shares the same pooled-worker design. W5 at 5,000 subscribers uses more memory than Go (`160.4` vs. `83.2 MB`). See the [remaining gaps](../../bench/web/README.md#remaining-runtime-level-gaps).
 
 ### TechEmpower-Style 5-Endpoint HTTP + AlienDB Benchmark & Starter API
 
-See the [TechEmpower-style benchmark](../bench/web/techempower/README.md) and the [AlienWeb benchmark overview chart](assets/charts/alienweb-benchmarks.svg) for a 5-endpoint HTTP/1.1 + database suite (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`).
+See the [TechEmpower-style benchmark](../../bench/web/techempower/README.md) and the [AlienWeb benchmark overview chart](../assets/charts/alienweb-benchmarks.svg) for a 5-endpoint HTTP/1.1 + database suite (`/json`, `/db`, `/queries?queries=20`, `/fortunes`, `/updates?queries=20`).
 
 It compares AlienWeb + AlienDB against Go, Bun, Node.js, and Python + SQLite on matched `W=4` workers.
 
-For a standalone strict-typed AlienWeb + AlienDB starter service with a built-in `--self-test`, see [`examples/web/starter_api.aln`](../examples/web/starter_api.aln).
+For a standalone strict-typed AlienWeb + AlienDB starter service with a built-in `--self-test`, see [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln).
 
 ```bash
 ./build/alien-run --lib-dir lib bench/web/run_web_bench.aln              # W1, W3, W4 (default and 64 KiB nursery), W8a
@@ -431,7 +431,7 @@ RUNS=3 ./build/alien-run --lib-dir lib bench/web/run_extended_bench.aln  # W2, W
 Benchmark prerequisites and runtime tuning:
 
 - **Tools & methodology:** you need Go for the shared load generator and the W2, W5 and W6 baselines; every other stack is optional and a missing tool prints `[SKIP] <stack>: <tool> not found`. Compare throughput together with p50/p99 latency and peak memory, using the same worker and request budgets.
-- **Worker & nursery tuning:** tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 28% from 64 KiB; other workloads may not). See [ACR runtime tuning](acr.md) for the worker and nursery controls.
+- **Worker & nursery tuning:** tune `ALIEN_ACR_WORKERS` for the standalone binary and measure `ALIEN_ACR_NURSERY_KB` on allocation-heavy pages rather than assuming a bigger nursery always wins (W4 gains 28% from 64 KiB; other workloads may not). See [ACR runtime tuning](../acr.md) for the worker and nursery controls.
 - **Resource budgets:** for plain HTTP, set body, socket and timeout budgets through `WebServerOpts`; do not increase them solely to meet a throughput target. The TLS entry point does not expose those options.
 
 ---

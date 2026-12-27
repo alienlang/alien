@@ -1154,7 +1154,7 @@ Its 27 theorems:
   sections 6 and 26 (in-doubt recovery, quorum), 22 (WAL frame lengths), 23 (slot layout), 11 (point-in-time stop test)
   and 9 and 18 (SSI conflict tests, of the library API `db.ssi` that nothing else calls yet). The other sections remain
   unbound, and sections 29 to 43 have no planted-fault evidence.
-- References: `verify-db`, `verify-domains`; `docs/db.md:128-132`; `docs/db-internals.md:190`; `README.md:1080`.
+- References: `verify-db`, `verify-domains`; `docs/db.md:128-132`; `docs/internals/db-internals.md:190`; `README.md:1080`.
 
 #### 37. `dw/DwOptProofs.lean`
 
@@ -1170,7 +1170,7 @@ Its 27 theorems:
 - References: `verify-dw`, `verify-domains`; `README.md:1280,1335`; `docs/changelog/2026-12-05.md:68`;
   `docs/changelog/2026-12-07.md:50`; `docs/cli-and-tooling.md:716`;
   `docs/designs/compiler/lean-provenance-audit.md:194`; `docs/designs/db/alien-dw-design.md:13,56,73,101`;
-  `docs/dw-internals.md:17`; `docs/reports/alien-dw-roadmap-delivery-2026-12-06.md:63`;
+  `docs/internals/dw-internals.md:17`; `docs/reports/alien-dw-roadmap-delivery-2026-12-06.md:63`;
   `docs/verification-and-security.md:796`.
 
 #### 58. `mvc/AlienMvcSafety.lean`
@@ -1187,7 +1187,7 @@ Its 27 theorems:
   reauthorization steps). Models 1 to 4, 6 and 7 remain unbound.
 - References: `verify-mvc`; `README.md:891`; `docs/designs/compiler/lean-provenance-audit.md:195`;
   `docs/designs/ml/alien-privacy-wh-ml-design.md:7`; `docs/designs/web/alien-mvc-design.md:115,138,144`;
-  `docs/designs/web/alien-mvc-universal-design.md:12,282`; `docs/mvc-internals.md:46`; `docs/mvc.md:16`;
+  `docs/designs/web/alien-mvc-universal-design.md:12,282`; `docs/internals/mvc-internals.md:46`; `docs/mvc.md:16`;
   `docs/privacy.md:150`; `docs/verification-and-security.md:730`.
 
 #### 73. `playground/PlaygroundGuardProofs.lean`
@@ -1227,7 +1227,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
   parity.
 - References: `verify-diffusion`; `docs/cli-and-tooling.md:674`;
   `docs/designs/compiler/lean-provenance-audit.md:175`; `docs/designs/ml/alien-diffusion-design.md:70,90`;
-  `docs/ml-diffusion.md:59`; `docs/verification-and-security.md:1306`.
+  `docs/ml/ml-diffusion.md:59`; `docs/verification-and-security.md:1306`.
 
 #### 38. `dw_gpu/DwArenaProofs.lean`
 
@@ -1308,7 +1308,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
   run.
 - References: `verify-ml`; `docs/changelog/2026-12-05.md:69`;
   `docs/designs/compiler/lean-provenance-audit.md:176`; `docs/designs/ml/alien-ml-mobile-design.md:30`;
-  `docs/ml-internals.md:782`; `docs/verification-and-security.md:724`.
+  `docs/internals/ml-internals.md:782`; `docs/verification-and-security.md:724`.
 
 #### 49. `ml/PureAlnGpuProofs.lean`
 
@@ -1336,7 +1336,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
   Trace allocator and daemon calls: reject malformed or overflowing requests before allocation or dispatch.
   Require a wrapped-stride mutant to fail. Extend `tests/ml/recsys/m9_recsys_r13_test.aln:59-61` and
   `tests/ml/cpu/m9_quant_paged_test.aln:1743`. Keep packed byte, scale and tail parity and the leaf registry.
-- References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:177`; `docs/ml-internals.md:783`;
+- References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:177`; `docs/internals/ml-internals.md:783`;
   `docs/verification-and-security.md:724`; `docs/verified-hardware-leaves.md:192`.
 
 #### 51. `ml/RecSysProofs.lean`
@@ -1348,7 +1348,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 - Pool behavior is tested, not all jagged indexing. Permute empty and skewed batches across workers and
   compare recovered order, offsets and embeddings to serial evaluation; reject reuse of an expired handle.
 - References: `verify-ml`; `docs/cli-and-tooling.md:666`; `docs/designs/compiler/lean-provenance-audit.md:177`;
-  `docs/ml-internals.md:786`; `docs/ml-recsys.md:180`; `docs/verification-and-security.md:724`.
+  `docs/internals/ml-internals.md:786`; `docs/ml/ml-recsys.md:180`; `docs/verification-and-security.md:724`.
 
 #### 52. `ml/ServingSafetyProofs.lean`
 
@@ -1359,7 +1359,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 - Abort and KV ownership cases exist. Generate admit, preempt, cancel and resume histories against a page
   ledger; require no duplicate owner, restored credits and unchanged surviving tokens.
 - References: `verify-ml`; `docs/cli-and-tooling.md:666`; `docs/designs/compiler/lean-provenance-audit.md:177`;
-  `docs/ml-internals.md:785`; `docs/verification-and-security.md:724`.
+  `docs/internals/ml-internals.md:785`; `docs/verification-and-security.md:724`.
 
 #### 53. `ml/SpecDecodeProofs.lean`
 
@@ -1369,7 +1369,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 - Existing check: `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
 - Sampling cases exist. Enumerate short finite proposal/target distributions with zero masses, ties and every
   acceptance cutoff; compare exact output frequencies to target mass and greedy output to serial decoding.
-- References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:181`; `docs/ml-internals.md:784`;
+- References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:181`; `docs/internals/ml-internals.md:784`;
   `docs/verification-and-security.md:724`.
 
 #### 54. `moe/MoeDispatchProofs.lean`
@@ -1485,7 +1485,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 - Qwen and SigLIP sizes are checked. Build an independent interval trace, compare each region and peak for
   every supported mode, then reject one-byte-short arenas.
 - References: `verify-vlm`; `P858`; `docs/designs/compiler/lean-provenance-audit.md:116`;
-  `docs/designs/ml/alien-vlm-design.md:83`; `docs/ml-vlm.md:52`; `docs/verification-and-security.md:1282`.
+  `docs/designs/ml/alien-vlm-design.md:83`; `docs/ml/ml-vlm.md:52`; `docs/verification-and-security.md:1282`.
 
 #### 81. `vlm/VlmGeometryProofs.lean`
 
@@ -1497,7 +1497,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
   non-square grids and last partial windows. Verify inverse mapping and GEMM offsets against allocation
   sizes.
 - References: `verify-vlm`; `P858`; `docs/designs/compiler/lean-provenance-audit.md:116`;
-  `docs/designs/ml/alien-vlm-design.md:82`; `docs/ml-vlm.md:53`; `docs/verification-and-security.md:1282`.
+  `docs/designs/ml/alien-vlm-design.md:82`; `docs/ml/ml-vlm.md:53`; `docs/verification-and-security.md:1282`.
 
 #### 82. `vlm/diff_planner_check.lean`
 
@@ -1922,7 +1922,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   - Shutdown (`mvc/mvc_w65_saas_test.aln`, `web/module_copy_test.aln`): it reports failure when a listener, the drain,
     an extra service, a watcher, the jobs or the maintenance did not end in time. No test noticed the opposite before.
   - The model counts at most 2,311 metric series. The code has one family more and allows 2,312.
-- References: `verify-wave6`, `verify-domains`; `docs/web-internals.md:50`; `docs/cli-and-tooling.md:687`.
+- References: `verify-wave6`, `verify-domains`; `docs/internals/web-internals.md:50`; `docs/cli-and-tooling.md:687`.
 
 #### 85. `web/AlienWebWave75Safety.lean`
 
@@ -1943,7 +1943,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   - Open question about the shipped code: when the server itself answers HEAD with an error (a bad target, two cookies
     over HTTP/2, a status that is not final), the text of the error comes as a body. Over HTTP/2 a client then gives up
     the stream and never sees the status.
-- References: `verify-wave75`, `verify-domains`; `docs/web-internals.md:52`; `docs/cli-and-tooling.md:728`.
+- References: `verify-wave75`, `verify-domains`; `docs/internals/web-internals.md:52`; `docs/cli-and-tooling.md:728`.
 
 ### Web Waves 7 and 8
 

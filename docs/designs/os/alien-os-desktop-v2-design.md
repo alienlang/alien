@@ -1,6 +1,6 @@
 # AlienOS Desktop Shell V2 Design: Interactive WM 2.0, Verified App Store, Freestanding Alien Bare-Metal KVM/AArch64 Compositor, and Live Media DSP
 
-Status: **Shipped / Archived Historical Design Record** (implemented on `main`; approved v15.1 across Waves V2-1, V2-2, and V2-3 with full Lean 4, Node v24, and KVM verification; see live documentation in [`docs/os-desktop.md`](../../os-desktop.md)).
+Status: **Shipped / Archived Historical Design Record** (implemented on `main`; approved v15.1 across Waves V2-1, V2-2, and V2-3 with full Lean 4, Node v24, and KVM verification; see live documentation in [`docs/os/os-desktop.md`](../../os/os-desktop.md)).
 
 ---
 

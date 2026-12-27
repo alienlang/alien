@@ -98,4 +98,4 @@ Pure Init-only `DiffusionProofs.lean` (`0 sorry`, `0` custom axioms, `0 #eval`, 
 - **Wave 1:** `DiffusionProofs.lean` + `DiffusionEvalDriver.lean`, `verify_manifest.aln`, `alien_diffusion_cuda.h`, `ad_safetensors.cuh`, `ad_validate_slab_plan`, `diff_slab.aln`, `diff_scheduler.aln`, `test-host` (ASan/UBSan/LSan).
 - **Wave 2:** CUDA kernels (`ad_{kernels,flash_attn,vae_kernels,text_kernels}.cuh`, `alien_diffusion_cuda.cu`), VAE Conv2d spike, `ptx-check` (0 spills), 4-tool `sanitizer-check`, CUPTI zero-alloc replay gate.
 - **Wave 3:** Pure-Alien CLI (`alien_diffusion.aln`, `diff_tokenizer.aln`, `diff_image.aln`), `alien-diffusion-stripped`, 100% tokenizer + 5-stage Gate A parity.
-- **Wave 4:** Gate B interleaved ABBA chase across `W1..W5` to 100% `#1`, unanimous 3-LLM code audit (`0C/0H/0M`), `docs/ml-diffusion.md` & `Makefile` wiring.
+- **Wave 4:** Gate B interleaved ABBA chase across `W1..W5` to 100% `#1`, unanimous 3-LLM code audit (`0C/0H/0M`), `docs/ml/ml-diffusion.md` & `Makefile` wiring.

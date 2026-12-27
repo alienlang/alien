@@ -41,7 +41,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 ## 2. System Architecture: One Pure Core, Two Deployment Profiles
 
-**AlienDB Pay-For-What-You-Use Architecture.** The [current module inventory](../../db-internals.md#2-module-map) separates 27 core modules from 37 opt-in extensions and lists mobile storage separately. AlienQL is the execution language; SQL is rendered, never executed.
+**AlienDB Pay-For-What-You-Use Architecture.** The [current module inventory](../../internals/db-internals.md#2-module-map) separates 27 core modules from 37 opt-in extensions and lists mobile storage separately. AlienQL is the execution language; SQL is rendered, never executed.
 
 <blockquote>
 
@@ -499,7 +499,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 - **Lookup soundness**: every secondary candidate is re-checked: its `loc` must still be the pk's current `loc` (so entries left by an overwrite or delete never match), and an inexact prefix bucket compares the stored value itself. This re-check is why RocksDB led 10M-row secondary lookups in Wave 10; Wave 11 covering indexes skip it (§6.1).
 - **Crash ordering**: heap writes always reach the OS before the WAL, and in sync mode the heap is `fdatasync`ed before the WAL commit; every update orders its steps (new index entries, then the pk entry, then removal of old entries) so any durable WAL prefix, including one an eviction wrote early, leaves only entries the `loc` check filters. Close and reopen recovers the last `pschema-commit`; an `ENOSYS` append falls back like the rest of the storage layer.
 - **Pager floors it relies on**: key-sorted `pager-update-batch` (one leaf locate per run from a cached parent, last write wins) and cascading redistribution through one or two full neighbours before a split (random-insert fill about 89% to 93%, 1M rows 4,524 to 4,297 pages). Lean section 23 models the `APG1` leaf packing, the redistribution invariants and the heap + index update coherence.
-- **Covering indexes and mmap mode (Wave 11-2)**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so queries skip the per-candidate primary lookup; crash safety comes from a dirty marker (pager key `-1`) staged before the first change after each commit and reset at every commit point, and an open that recovers it set rebuilds the covering slots. `pschema-open-mmap` reads through `db.pager_mmap` (resident frames first, then a CRC32C-swept read-only mapping of `pager.db`, plus a `heap.dat` mapping), falling back to the pool where `fd-mmap-ro` fails. At 10M rows the 16 MiB pool sweeps RocksDB 5/5 (index equality `305.6` vs `457.1 ms`, range `46.0` vs `131.4 ms`) and mmap mode beats LMDB on index and scan reads ([User Guide, Larger-Than-RAM Pager](../../db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
+- **Covering indexes and mmap mode (Wave 11-2)**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so queries skip the per-candidate primary lookup; crash safety comes from a dirty marker (pager key `-1`) staged before the first change after each commit and reset at every commit point, and an open that recovers it set rebuilds the covering slots. `pschema-open-mmap` reads through `db.pager_mmap` (resident frames first, then a CRC32C-swept read-only mapping of `pager.db`, plus a `heap.dat` mapping), falling back to the pool where `fd-mmap-ro` fails. At 10M rows the 16 MiB pool sweeps RocksDB 5/5 (index equality `305.6` vs `457.1 ms`, range `46.0` vs `131.4 ms`) and mmap mode beats LMDB on index and scan reads ([User Guide, Larger-Than-RAM Pager](../../internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 
 ### 4.5 3-Tier `WalWriter` Durability Contract (`wal.aln`, Wave 11)
 `wal.aln` keeps its pure codec and replay FSM and adds a positional `WalWriter` (with the `WalDb` handle built on it) whose `WalSyncMode` states exactly what an acknowledgement means:
@@ -684,7 +684,7 @@ All benchmarks run on quiet hardware with alternating arm order, explicit warmup
 
 </blockquote>
 
-Full methodology, every arm, and honest gaps: [User Guide Section 11](../../db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware). Every number below comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); ratios are OSS time (or TPS) over AlienDB's, and rows that Wave 15 did not rerun keep their Wave 11 to 14 values.
+Full methodology, every arm, and honest gaps: [User Guide Section 11](../../internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware). Every number below comes from `bench/db/results/` (the mTLS pool: `bench/db/results_mtls_pool_w12.json`); ratios are OSS time (or TPS) over AlienDB's, and rows that Wave 15 did not rerun keep their Wave 11 to 14 values.
 
 - **`ALNR` v1 TPCB vs PostgreSQL 17.2, `fsync` + `async`, 1/4/8/16 clients, 72 verified trials (`results_alnr_vs_pg17`)**
   - **AlienDB (AlienQL):** **14,322.9 TPS** at 16c `fsync`, **84,579.2** at 16c `async`
@@ -828,7 +828,7 @@ Every `.aln` module obeys Alien's Wave R0 modularity caps (`<= 2,000 LOC/file`, 
 
 ### 7.1 Module Map (63 Modules, 40,376 LOC)
 
-The [current module map](../../db-internals.md#2-module-map) records the core import graph, source sizes, and opt-in modules. The layer counts below describe the earlier 63-module design snapshot. There are no SQL execution or PostgreSQL wire modules; `sql_render.aln` only renders. The `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`. Release Wasm stripping uses `--wasm-strip`.
+The [current module map](../../internals/db-internals.md#2-module-map) records the core import graph, source sizes, and opt-in modules. The layer counts below describe the earlier 63-module design snapshot. There are no SQL execution or PostgreSQL wire modules; `sql_render.aln` only renders. The `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`. Release Wasm stripping uses `--wasm-strip`.
 
 - **Core: pure engine** (`--caps none`, 9 modules, 5,624 LOC)
   - `types` (826), `btree` (1,026), `cidx` (224), `store` (1,272), `dense` (140), `dsl` (194), `ssi` (635), `aql` (839), `aql_opt` (468)

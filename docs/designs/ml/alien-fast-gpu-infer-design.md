@@ -1,6 +1,6 @@
 # Alien Fast GPU Inference by Default (`ml.fast_infer` & `ml.gpu_dsp`)
 
-Status: **Shipped / Archived Historical Design Record** (landed on `main`; see live user documentation in [`docs/ml.md`](../../ml.md) and [`docs/ml-internals.md`](../../ml-internals.md)).
+Status: **Shipped / Archived Historical Design Record** (landed on `main`; see live user documentation in [`docs/ml.md`](../../ml.md) and [`docs/internals/ml-internals.md`](../../internals/ml-internals.md)).
 
 Scope: Opt-in Alien-ML Extension ([`lib/ml/`](../../../lib/ml/), [`ext/ml/`](../../../ext/ml/), [`bench/verify/ml/`](../../../bench/verify/ml/), [`tests/ml/`](../../../tests/ml/), `examples/ml/`, [`bench/ml/`](../../../bench/ml/)). Zero bytes added to core compiler (`src/xa_*.aln`), embedded stdlib, or default static ELF64 binaries.
 

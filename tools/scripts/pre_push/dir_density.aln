@@ -21,7 +21,6 @@
       (cons "bench/ml" "its split into topic folders is in progress")
       (cons "bench/verify" "its split into topic folders is in progress")
       (cons "bench/verify/os" "its split into topic folders is in progress")
-      (cons "docs" "its split into topic folders is in progress")
       (cons "docs/assets/bench/ml" "its split is planned, and new charts have nowhere else to go until then")))
 
   ;; Reason why growth in `dir`, which had `base` files on the comparison commit, is only a warning, or "" when it fails.

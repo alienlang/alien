@@ -1318,7 +1318,7 @@ the approved recovery process.
     Root 10 provenance merge, Store `AOSA1`/`AOSPKG2` Boot Roots 13/14/15 refinement, and live camera/mic V1
     Root 15 sensor-power & bounded drain lifecycle, and 11 composed end-to-end `DesktopWorld` security
     theorems chaining Boot -> Unlock -> Focus -> Consent -> Media Indicator -> Strip Non-Interference -> SAK
-    Teardown; see [AlienOS Desktop User Guide](os-desktop.md),
+    Teardown; see [AlienOS Desktop User Guide](os/os-desktop.md),
     [AlienOS Desktop Shell Specification](designs/os/alien-os-desktop-shell-design.md), and
     [AlienOS Desktop Shell V2 Design](designs/os/alien-os-desktop-v2-design.md))
 - **AlienNet & Wireless Decision Kernels:**
@@ -1618,7 +1618,7 @@ the approved recovery process.
     collision-free failure-inclusive Delta Cache equivalence, `low_water_sp` UndoJournal exact rollback and
     zero mutation on rejected tokens, and speculative draft-tree pruning, post-token bitmask, and dry-run
     atomic path commit equivalence; `0 sorry`, `0` custom axioms, `0 native_decide`; see
-    [AlienFSM](ml-fsm.md))
+    [AlienFSM](ml/ml-fsm.md))
 - **OpenTelemetry Core & Runtime Ring Model (W3C Context, Sampler, Wire & Ring Safety):**
   - **Directory / Files:** [`bench/verify/otel/`](../bench/verify/otel/) (`OtelContextProofs`, `OtelSamplerProofs`, `OtelProtoProofs`, `OtelRingModel`, and `OtelRawGuardProofs` over the shipped [`raw_guard.aln`](../lib/otel/raw_guard.aln))
   - **Files:** 5
@@ -1812,7 +1812,7 @@ the approved recovery process.
     arena-plan, closed-form NaViT bijection, and video M-RoPE fixtures; live C11 verifies 56/56 shared
     `vlm_arena_manifest.h` / `VlmSiglipWorkLayout` checks; Pure-Alien mock-driver ABI suite verifies host
     safety, 64-byte TMA alignment, u64 wraparound rejection, VMM rules, transactionality, and DMA
-    quarantine; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienVLM](ml-vlm.md))
+    quarantine; `0 sorry`, `0 native_decide`, `#print axioms` audited; see [AlienVLM](ml/ml-vlm.md))
 - **AlienDiffusion (DiT / FLUX MMDiT Inference Engine Slab, Schedulers & Indexing):**
   - **Directory / Files:** [`bench/verify/diffusion/`](../bench/verify/diffusion/) (`DiffusionProofs`)
   - **Files:** 1
@@ -1824,7 +1824,7 @@ the approved recovery process.
     pack/unpack bijections, DiT patchify/unpatchify bijections, 3-axis RoPE validity, CFG batch
     disjointness, 256-byte slab alignment, pairwise phase-overlap disjointness, and concrete VAE mid-block
     QKV launch-extent bounds; `0 sorry`, 23/23 `#print axioms` audited; see
-    [AlienDiffusion](ml-diffusion.md))
+    [AlienDiffusion](ml/ml-diffusion.md))
 - **AlienMoE Formal Safety Proofs (Router, Dispatch, Tile/Ring & Workspace/TMA):**
   - **Directory / Files:** [`bench/verify/moe/`](../bench/verify/moe/) (`MoeRouterProofs`, `MoeDispatchProofs`, `MoeTileProofs`, `MoeWorkspaceProofs`)
   - **Files:** 4

@@ -1212,7 +1212,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   caller's `PATH` with `execvp`, which gives up at some errors where Python went on. `check` keeps the original's
   limit too: it tests that a result is consistent with the plan, not that it came from a real Windows run, so a
   receipt is only as trustworthy as whoever ran `run`.
-- The two [AlienDB Wasm vs `sql.js` benchmarks](db-internals.md) now run in Alien (`bench_wasm_vs_sqljs.aln` and
+- The two [AlienDB Wasm vs `sql.js` benchmarks](internals/db-internals.md) now run in Alien (`bench_wasm_vs_sqljs.aln` and
   `bench_wasm_wal_vs_sqljs.aln`). Their JavaScript shrinks from 1,059 to 699 lines. The timed workloads
   are unchanged, while some bookkeeping between the timers moved. The published numbers are from the JavaScript drivers.
   The benchmarks now refuse runs with missing samples, wrong answers or a stopped clock. On a deterministic running clock,
@@ -1230,28 +1230,28 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stricter than the Python: a short request count, the wrong workload, a tokenizer added token that
   occurs in the corpus, an engine that dies mid-workload, and a port another server already holds all fail instead of scoring. Build it
   with `--acr` as the file header shows.
-- The 18-part [AlienServe certification gate](ml-serve.md#verification-suite) now runs in Alien (`bench/ml/serve/gate_a.aln`), including its
+- The 18-part [AlienServe certification gate](ml/ml-serve.md#verification-suite) now runs in Alien (`bench/ml/serve/gate_a.aln`), including its
   engine checks through the C ABI. Python keeps only the independent reference (`1,240 -> 50` lines): PyTorch logits, the Hugging Face
   tokenizer, and the AutoAWQ weights that NumPy dequantizes from the checkpoint. The gate shares its server launcher, crash guard and HTTP
   client (`serve_runner.aln`) with the speculative decoding benchmark, and `make test-ml-serve` runs it without a GPU.
 
-- In the [AlienDW](dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
+- In the [AlienDW](internals/dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
   ClickHouse (`bench/dw/test_w7d_open_interop.py`, 60 -> 23 LOC). Alien checks every row it reads, every column
   that PyArrow reads back, and a count and a sum from DuckDB and ClickHouse. `make test-dw` runs the test, which
   prints a `[SKIP]` only for engines that are absent, because an installed engine that does not import fails. The
   query fuzzer keeps its Python DuckDB checker, since reading DuckDB through command-line text output would lose
   result types and corrupt some strings.
-- Gate A of [AlienEmbed](ml-embed.md) is now pure Alien (`make -C ext/ml/embed gate-a`). Python only computes the PyTorch
+- Gate A of [AlienEmbed](ml/ml-embed.md) is now pure Alien (`make -C ext/ml/embed gate-a`). Python only computes the PyTorch
   reference embeddings. The gate is stricter: nonfinite embeddings, failed items, wrong embeddings in the three-slot
   test and references that don't have length 1 now fail it, and a bad BF16 reference can no longer lower the limit for
   BF16 embeddings below 0.99. Cosines use float64 instead of float32, which can matter very close to a limit.
-- The [AlienVLM Gate N parity comparator](ml-vlm.md#gate-n-numerical-parity-comparator-against-huggingface)
+- The [AlienVLM Gate N parity comparator](ml/ml-vlm.md#gate-n-numerical-parity-comparator-against-huggingface)
   now runs in Alien, and `verify_parity.py` shrank from `198` to `131` lines as the PyTorch reference
   worker. Alien generates the same RGB fixtures byte for byte, runs each step under a time limit, and
   checks every threshold with compensated summation and a `1e-12` margin on each float limit, so it
   can't pass an input NumPy rejects. Its GPU-free suite pins the boundary vectors and the worker faults.
 
-- The [speculative decoding tie-break probe](ml-serve.md) for AlienServe is now pure Alien and needs no Python, NumPy or
+- The [speculative decoding tie-break probe](ml/ml-serve.md) for AlienServe is now pure Alien and needs no Python, NumPy or
   Transformers. A new test runs it without a GPU, with the real server on a toy engine. On that tested toy fixture, its
   trace matched the Python trace byte for byte except for the cosines, which it accumulates in binary64 instead of
   binary32.
@@ -1299,10 +1299,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Alien (`calibrate_ar_cutoff{,_core,_ffi}.aln`) and replaces `bench/ml/serve_scale/calibrate_ar_cutoff.py`. It runs
   linear-time selection, exact binary64 rounding, pipe-backed bounded child execution with `PR_SET_PDEATHSIG`,
   regular-file `RLIMIT_FSIZE` guards, and atomic `0644` JSON publication, verified under `make test-ml-serve`.
-- The [AlienServe Pillar 3 Radix KV benchmark](ml-serve.md) for long-prefix (2K/4K/8K) and 4-turn multi-turn
+- The [AlienServe Pillar 3 Radix KV benchmark](ml/ml-serve.md) for long-prefix (2K/4K/8K) and 4-turn multi-turn
   conversations is now pure Alien (`bench/ml/serve/bench_radix_multiturn.aln`) with a capability-free core,
   linear-time introselect percentiles, atomic mode-0644 report publication, and RLIMIT_FSIZE-guarded stdio.
-- The synthetic H100/A100 [AlienDiffusion A-B-B-A benchmark](ml-diffusion.md) now runs in pure Alien
+- The synthetic H100/A100 [AlienDiffusion A-B-B-A benchmark](ml/ml-diffusion.md) now runs in pure Alien
   (`bench/ml/diffusion/bench_h100_synthetic_core.aln` with `--caps none` and
   `bench/ml/diffusion/bench_h100_synthetic.aln`), shrinking `bench/ml/diffusion/bench_h100_synthetic.py`
   to the minimal PyTorch worker (`795 -> 301` LOC, preserving exact module call count and RNG order). It
@@ -1335,7 +1335,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `SIGINT`/`SIGHUP`/`SIGTERM`/`SIGKILL` (on filesystems lacking `renameat2` flags/`RENAME_EXCHANGE`, fresh outputs
   still roll back via unlink while overwriting pre-existing outputs falls back to a non-reversible plain rename),
   wired into `make check-diffusion`.
-- The [speculative decoding benchmark](ml-serve.md) for AlienServe is now pure Alien. It fails when a completion differs
+- The [speculative decoding benchmark](ml/ml-serve.md) for AlienServe is now pure Alien. It fails when a completion differs
   from the target, and stops every tracked server process even if the benchmark itself is killed.
 - Fixed `rt_b_par_run` AlienOS serial fallback, AArch64 `ldr19` probe and POSIX CPU-affinity check in `par_pool_nursery_perf_test`, and deterministic THP Case B static lane dispatch in `gc_los_nonmoving_test`.
 - Added tests that check the shipped [Raft](acr.md) code itself where Lean models could only check a copy. One runs the
@@ -1351,10 +1351,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [OpenTelemetry](otel.md) tests over whole input domains: all sampling ratios and configurations, every byte of a
   `traceparent`, and UTF-8 repair. The span ring runs against a queue with exact limits, a batch ends before
   2 MiB, and a drain capability is now tested to work for its owner only.
-- Added [web](web-internals.md) tests for small decisions whose removal no test noticed, among them the byte credit of
+- Added [web](internals/web-internals.md) tests for small decisions whose removal no test noticed, among them the byte credit of
   streams, conditional writes, rate-limit keys, object names, the cache order and files of an upload in progress.
   Escaping, routes and tokens are checked at every length and place, since they read several bytes at a time.
-- Added live [web](web-internals.md) tests for read leases, change events, TLS connection limits and stops, live view
+- Added live [web](internals/web-internals.md) tests for read leases, change events, TLS connection limits and stops, live view
   visitors and grants, client workers that get old acknowledgements, and a host shutdown that has to report a part
   that did not end in time.
 
@@ -2232,7 +2232,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `v-dup-elt` CSE/hoisting, indexed `FMUL`/`FMLA` lane folding, Q-register `LDP`/`STP` pairing, `FADDP`/`FCVTL2`
   lowering, and `-O2` NEON unrolling across R4/R5 media and Adler-32/CRC32 leaves gated strictly off `-Os` (`<= 0 B`
   `-Os` delta), with full MIR mutant and QEMU parity coverage in `tests/multi_target/aarch64/a64_neon_opt_test.aln`.
-- The [AlienFSM](ml-fsm.md) head-to-head benchmark suite is now driven by pure Alien (`bench/ml/fsm/bench_all_core.aln`
+- The [AlienFSM](ml/ml-fsm.md) head-to-head benchmark suite is now driven by pure Alien (`bench/ml/fsm/bench_all_core.aln`
   with `--caps none`, `bench/ml/fsm/bench_all_ffi.aln` with `--caps ffi,io`, and `bench/ml/fsm/bench_all.aln`),
   shrinking `bench/ml/fsm/bench_all.py` in place from 589 to 189 LOC as a thin stdin/stdout worker for optional
   Python-only rival packages (`xgrammar`, `llguidance`, `outlines_core`) and the Python call-boundary arm. It runs
@@ -2322,9 +2322,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [one Alien module](../tests/ml_mobile/harness/rt_io.aln) and their output in
   [another](../tests/ml_mobile/harness/rt_out.aln). The no-libc AArch64 layer and the thread-pool audit callbacks are
   Typed Alien-S, which removes about 220 lines of C.
-- The [online HTTP benchmark of AlienEmbed](ml-embed.md) against vLLM is now pure Alien and needs no Python client.
+- The [online HTTP benchmark of AlienEmbed](ml/ml-embed.md) against vLLM is now pure Alien and needs no Python client.
   It checks malformed AE01 frames and embeddings strictly, and leaves no server behind, even after `SIGKILL`.
-- The [AlienServe HTTP/SSE benchmark harness](ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with
+- The [AlienServe HTTP/SSE benchmark harness](ml/ml-serve.md) now runs in pure Alien (`bench_harness_core.aln` with
   `--caps none` and ACR runner `bench_harness.aln`), shrinking `bench_harness.py` in place to a 51-line
   `AutoTokenizer` prompt-sizing helper (with `--prompts-json` for zero-Python runs). It adds strict segmented
   HTTP/1.1 + SSE verification, `/proc` RSS/CPU% and bounded `nvidia-smi` HBM sampling, linear-time percentile
@@ -2345,7 +2345,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `SAFETENSORS_*` lines through the daemon's own dispatcher, the parked-memory fuzzer checks which pointers are freed, and a
   self-check proves that the deferred CUDA mock really defers. Branches for a profiler, a fast IPC path and a stream tag
   table, none of which the runtime has, are gone.
-- Replaced three C test hosts of the [in-process ML runtime](ml-internals.md) with pure Alien: the fork, `dlclose` and
+- Replaced three C test hosts of the [in-process ML runtime](internals/ml-internals.md) with pure Alien: the fork, `dlclose` and
   SIGBUS lifecycle harness (its pthread bodies now run Alien code, its signal handlers are Typed Alien-S), the CPU fuzz
   launcher and the Vulkan FFI smoke driver. The first and last guard every buffer and out-parameter they lend to the runtime, so a
   write past it fails on hosts without ASan or Valgrind too; one Alien table supplies the C signatures, struct offsets and
@@ -2410,7 +2410,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (`1,446,312 -> 1,410,984 B`) while cutting `perf stat -e instructions:u` compile instructions by 0.16% to 1.30%
   on `mini_os_a64`, `browser_rt`, and `hello_darwin_a64` `-O2` (near-neutral on small `-Os` targets) with
   byte-identical x86-64/Wasm32 output.
-- Moved the [ABBA benchmark of AlienVLM against PyTorch](ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
+- Moved the [ABBA benchmark of AlienVLM against PyTorch](ml/ml-vlm.md#abba-benchmark-against-pytorch) orchestration from
   Python to Alien (`run_a100_abba.aln` + capability-free `run_a100_abba_core.aln`) and shrunk `run_a100_abba.py` in
   place to the thin PyTorch/Transformers rival probe invoked by default (with `--py-bin`/`--pt-script` or `--pt-bin`
   overrides). Malformed output ends the benchmark, bounded per-cut timeouts and session cleanup end leftover processes,
@@ -2486,7 +2486,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Ported three more of them: the live AArch64 host, and the runtime stubs that the AArch64 and x86-64 hosts share. Threads,
   TLS keys and a signal-safe store decoder are now Typed Alien-S. The AArch64 `-Os` suite also passes where the default
   model of `qemu-aarch64` has no LSE atomics.
-- The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
+- The [AlienEmbed corpus generator](ml/ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes
   files atomically at mode `0644`, and guards regular-file `RLIMIT_FSIZE` on both output files and stdio.
@@ -2529,7 +2529,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - [Perf-Guard](../bench/perf_guard/README.md) `--full` now covers the 13 [multicore workloads](../bench/multicore/README.md#perf-guard)
   at 1, 4 and 8 threads. A slower single-thread time, a drop in scaling or a wrong checksum fails the run.
   `--quick` is unchanged.
-- Moved AlienOS [desktop](os-desktop.md) panel layouts, input routing, Wasm admission, media permit gates and browser
+- Moved AlienOS [desktop](os/os-desktop.md) panel layouts, input routing, Wasm admission, media permit gates and browser
   store framing from JavaScript to pure Alien. The new `alien_desktop_ui.wasm` adds about 97 KiB gzipped to the cold
   boot. The AlienKey **Reset Demo** button now works: its confirmation step used to clear itself.
 - Fixed a desktop app size test that passed when `gzip` failed.
@@ -2545,7 +2545,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - Split AlienDB Mobile test drivers, Web SDK probes and mutant fixtures into modules without changing coverage.
 
-- The [AlienDiffusion Gate B A-B-B-A benchmark harness](ml-diffusion.md) is now orchestrated in pure Alien
+- The [AlienDiffusion Gate B A-B-B-A benchmark harness](ml/ml-diffusion.md) is now orchestrated in pure Alien
   (`bench/ml/diffusion/bench_abba_core.aln` with `--caps none` and `bench/ml/diffusion/bench_abba.aln`),
   shrinking `bench/ml/diffusion/bench_abba.py` in place to the minimal PyTorch/diffusers rival worker and
   1 kHz NVML sampler. All CLI validation, linear-time selection, SplitMix64 bootstrap CI95, `ldd` CUDA closure
@@ -2555,7 +2555,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The [AlienDiffusion checkpoint verifier](designs/ml/alien-diffusion-design.md) is now pure Alien and needs no Python.
   It refuses symbolic links inside checkpoints and malformed manifests, and replaces its output file atomically.
 
-- The [AlienServe invariant checks](ml-serve.md) for the radix KV cache and speculative sampling are now pure Alien and
+- The [AlienServe invariant checks](ml/ml-serve.md) for the radix KV cache and speculative sampling are now pure Alien and
   need no Python or NumPy. They check the cache after every operation instead of every 100th.
 
 - Mobile ML tests now decode Wasm binaries directly to avoid runaway LLVM 18 output on Ubuntu 24.04.
@@ -2795,7 +2795,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     - **`2.96x`** Rust
   - Shipped **`x86-64-alienos`/`aarch64-alienos`** hosted targets with `lib/web.aln` beating Linux on `/dev/kvm`, and accelerated Stage-0 bootstrap `~20x`.
   - Delivered **`alien-lean --typed`** (compressing `-34.3k` Lean proof LOC) and expanded formally verified anti-CVE wire codecs to **40**.
-  - Reached **0 frozen PTX headers** repo-wide alongside 100%-win Pure-Alien [AlienVLM](ml-vlm.md) and Whisper Large-v3 dual-arch GPU engines, plus zero-CUDA `ext/ml/moe/` and `ext/ml/dw_gpu/`.
+  - Reached **0 frozen PTX headers** repo-wide alongside 100%-win Pure-Alien [AlienVLM](ml/ml-vlm.md) and Whisper Large-v3 dual-arch GPU engines, plus zero-CUDA `ext/ml/moe/` and `ext/ml/dw_gpu/`.
   - Jumped [AlienBrowser](browser.md) to **`5,416/8,480` WPT CSS Reftests**.
   - Untracked `src/xa_compiler_all.aln` (`-581.8k` LOC).
   - Reorganized `10,760` files across `tests/`, `bench/`, `docs/assets/`, and canonical dotted `lib/{series,stats,num,text,doc}/`.
@@ -2834,7 +2834,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **[2026-12-19](changelog/2026-12-19.md)** (318 commits):
   - Shipped per-compile Lean 4.36.0 [Translation Validation](translation-validation.md) (`--verify-compile`) and structured [`--opt-notes`](designs/compiler/alien-opt-notes-design.md) diagnostics.
   - Landed 100% pure `.aln -> PTX` Hopper `sm_90a` kernels (`-56.8k` C LOC, [Tier P1-B](designs/ml/alien-p1b-pure-aln-design.md)).
-  - Delivered five dual-arch GPU engines: [AlienVLM](ml-vlm.md), [AlienDiffusion](ml-diffusion.md), [AlienMoE](designs/ml/alien-moe-design.md), [AlienServe-Scale](designs/ml/alien-serve-scale-design.md) TP=2, and [AlienDW-GPU](designs/ml/alien-dw-gpu-design.md).
+  - Delivered five dual-arch GPU engines: [AlienVLM](ml/ml-vlm.md), [AlienDiffusion](ml/ml-diffusion.md), [AlienMoE](designs/ml/alien-moe-design.md), [AlienServe-Scale](designs/ml/alien-serve-scale-design.md) TP=2, and [AlienDW-GPU](designs/ml/alien-dw-gpu-design.md).
   - Achieved cross-target x86-64/AArch64/Wasm32 SIMD parity (clean-room inspiration credited to [anthropics/rattle](https://github.com/anthropics/rattle)).
   - Pushed stdlib geomean higher:
     - **`2.10x`** best native
@@ -2856,7 +2856,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Added Rattle permanently to Alien's official benchmarked languages ([`bench/rattle`](../bench/rattle/README.md)).
 
 - **[2026-12-17](changelog/2026-12-17.md)** (241 commits):
-  - Launched three ML serving engines: [AlienServe](ml-serve.md), [AlienEmbed](ml-embed.md), and [AlienFSM](ml-fsm.md).
+  - Launched three ML serving engines: [AlienServe](ml/ml-serve.md), [AlienEmbed](ml/ml-embed.md), and [AlienFSM](ml/ml-fsm.md).
   - Shipped Wave 1 zero-cost [OpenTelemetry](designs/web/alien-otel-design.md) tracing with an 11-bit capability system (thanks to [@richardhp](https://github.com/richardhp) for [#5](https://github.com/alienlang/alien/issues/5)).
   - Added 512-bit AVX-512 EVEX ZMM loop vectorizers across `f64`, `f32`, and `i32`.
   - Landed over `160` new machine-checked Lean 4 theorems across OpenTelemetry, Zstd, AlienFSM, and Media alongside a `5/5 #1` sweep on the 7-language core suite.
@@ -2928,7 +2928,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **[2026-12-04](changelog/2026-12-04.md)** (171 commits):
   - Expanded into a multi-target toolchain covering Linux ELF64, C-ABI `!ffi`, Apple Silicon Mach-O, Win64, and `wasm32`.
   - Landed Wave-T9A and Wave-T9B static types (closed unions, typed actors, effect-parameterized data, and length-indexed vectors).
-  - Shipped a full [ACR](acr.md) network protocol stack and extended [Alien-ML](ml.md) through M8 verification, M9 inference/RLVR, and CPU/GPU [RecSys](ml-recsys.md).
+  - Shipped a full [ACR](acr.md) network protocol stack and extended [Alien-ML](ml.md) through M8 verification, M9 inference/RLVR, and CPU/GPU [RecSys](ml/ml-recsys.md).
 
 - **[2026-12-03](changelog/2026-12-03.md)** (102 commits):
   - Retired the legacy x86-64 compiler and runtime (`-81,084` LOC net) to become a pure portable AIR toolchain (`acbeb6e75c`).

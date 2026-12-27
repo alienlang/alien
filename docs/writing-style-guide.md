@@ -36,9 +36,8 @@ Every documentation agent must follow these rules and **update this guide whenev
     or headings across `README.md` or any user guide (all canonical user guides: canonical `docs/*.md`
     guides, `docs/touch.md`, `docs/acr.md`, `docs/multi-target.md`, `docs/language-{intro,guide}.md`,
     `docs/api-reference.md`, `docs/cli-and-tooling.md`, `docs/concurrency-guide.md`, `docs/benchmarks.md`,
-    `docs/verification-and-security.md`, and
-    `docs/os{,-boot,-desktop,-formal,-networking,-vault,-wireless}.md`; `docs/cryptography.md` follows the
-    same timelessness guideline once cleaned by its owning crypto workstream).
+    `docs/verification-and-security.md`, `docs/os{,-boot,-formal}.md`, and
+    `docs/os/os-{desktop,networking,vault,wireless}.md`; `docs/cryptography.md` follows the same timelessness guideline once cleaned by its owning crypto workstream).
   - Write strictly in the present tense describing only the latest current state, folding verified results directly into timeless headlines. Prose `Wave`/`Phase`/`Cycle` sprint labels are enforced mechanically by `[README-TIMELESS]` on `README.md` and `[GUIDE-TIMELESS]` across all canonical user guides via `./tools/scripts/sync-doc-links.aln --check` (`docs/cryptography.md` joins `[GUIDE-TIMELESS]` once cleaned by the crypto workstream).
   - Design and campaign docs (`docs/designs/<domain>/*.md`, `docs/designs/compiler/refactoring-plan.md`) may still document design history and wave schedules.
 - **Focus `README.md` on big-picture, end-to-end workloads developers care about:**
@@ -166,7 +165,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 ## Cross-Link Related Docs Where Sensible
 
-- **Link subsystems, features, and cited docs on first meaningful mention:** Whenever a changelog entry, overview, or guide names a subsystem or feature that has its own page in `docs/` (for example `[AlienServe](ml-serve.md)`, `[AlienEmbed](ml-embed.md)`, `[AlienFSM](ml-fsm.md)`, `[AlienTouch](touch.md)`, `[AlienDB](db.md)`, `[AlienOS](os.md)`, or `[OpenTelemetry](otel.md)`), link it with a clean relative Markdown path instead of leaving it as plain text or unlinked backticks.
+- **Link subsystems, features, and cited docs on first meaningful mention:** Whenever a changelog entry, overview, or guide names a subsystem or feature that has its own page in `docs/` (for example `[AlienServe](ml/ml-serve.md)`, `[AlienEmbed](ml/ml-embed.md)`, `[AlienFSM](ml/ml-fsm.md)`, `[AlienTouch](touch.md)`, `[AlienDB](db.md)`, `[AlienOS](os.md)`, or `[OpenTelemetry](otel.md)`), link it with a clean relative Markdown path instead of leaving it as plain text or unlinked backticks.
 - **Deep-link cited repo modules, source files, proofs, and benchmarks:** Whenever a changelog or guide cites a concrete module (`web.otel` -> `[`web.otel`](../lib/web/otel.aln)`), directory (`lib/otel/`), Lean proof file, or benchmark JSON, wrap the first mention per page in a verified relative deep link.
 - **Avoid link clutter:** Link the first meaningful mention per page (or per major section in long guides), never repeat the same link in consecutive sentences, and verify every new relative link with `./tools/scripts/sync-doc-links.aln --check`.
 
@@ -174,7 +173,7 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 - **Lead every top-level pillar guide with value and live benchmarks:** Place the headline benchmark summary and responsive Light/Dark SVG charts (plus showcase GIFs or real UI screenshots where applicable) prominently near the top of every top-level guide, never buried at line 800+.
 - **Keep top-level guides developer-oriented:** Focus the core guide on quickstart commands, copy-pasteable `.aln` API examples, practical architecture, and deployment workflows.
-- **Delegate low-level technical specs to dedicated appendix pages (`docs/<pillar>-internals.md`):** Move binary wire formats, VM opcodes, low-level ABI/reconciler state machines, and exhaustive proof checklists into a companion `docs/<pillar>-internals.md` appendix with clear bidirectional links so zero detail is lost while keeping top-level guides crisp and scannable.
+- **Delegate low-level technical specs to dedicated appendix pages (`docs/internals/<pillar>-internals.md`):** Move binary wire formats, VM opcodes, low-level ABI/reconciler state machines, and exhaustive proof checklists into a companion `docs/internals/<pillar>-internals.md` appendix with clear bidirectional links so zero detail is lost while keeping top-level guides crisp and scannable.
 
 ## `README.md` Single-Owner & Anti-Bloat Policy
 
@@ -191,7 +190,8 @@ Every pillar section in `README.md` follows the exact same order with **zero rep
 
 ## Canonical Directory Layout & File Naming
 
-- **Canonical root (`docs/*.md`):** Reserve the top level of `docs/` exclusively for live, current-state user guides, references, and internals (one canonical doc per subsystem, such as `docs/web.md`, `docs/os-networking.md`, `docs/os-vault.md`).
+- **Canonical root (`docs/*.md`):** Reserve the top level of `docs/` exclusively for live, current-state user guides and references (one canonical doc per subsystem, such as `docs/web.md` or `docs/os.md`).
+- **Guide folders (`docs/internals/`, `docs/ml/`, `docs/os/`):** Place `<pillar>-internals.md` appendices, `ml-*.md` engine guides, and `os-*.md` topic guides in these folders (for example `docs/os/os-networking.md`), and link each one from `docs/README.md`. `docs/os-boot.md` and `docs/os-formal.md` stay at the top level.
 - **Historical specs, plans & addenda (`docs/designs/<domain>/`):** Place all point-in-time design specifications (`*-design.md`), versioned amendments (`*-v2*`, `*-v3*`, `*-v4*`), wave/phase plans, addenda (`*-addendum.md`), and point-in-time plans/audits under `docs/designs/<domain>/` (`audio/`, `compiler/`, `crypto/`, `db/`, `games/`, `media/`, `ml/`, `os/`, `touch/`, `web/`), never at `docs/` root.
 - **Consistent capitalization:** Use lowercase kebab-case for all filenames under `docs/` and `docs/designs/<domain>/`. The sole uppercase exceptions are `docs/README.md`, `docs/CHANGELOG.md`, and subfolder index `README.md` files (`docs/designs/README.md`, `docs/agents/README.md`, `docs/rendered/README.md`); generated examples under `docs/rendered/*/examples/` preserve source filenames. Use Title Case for `#` and `##` headings and never use Unicode em/en dashes or Markdown pipe tables.
 - **One data point per sub-bullet:** Split lines packing multiple benchmark comparisons or metrics into separate sub-bullets (for example, list C `-O2`, Rust `-O`, and Go speedup ranges on separate sub-bullets rather than jamming them onto one comma-separated line).

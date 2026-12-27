@@ -52,7 +52,7 @@ For full binary format layouts, commit/recovery state machines, arithmetic speci
 - **ClickBench 1M (`13/13 #1`):** **4.66 ms** total (`0.003-1.087 ms` per query vs DuckDB 2.0.1 `54.26 ms`).
 - **Direct-on-disk `io_uring` Parquet (`5/5 #1`):** `0.28 ms` footer meta, `3.58 ms` Q6, and `25.81 ms` Q1 group-by on 6M-row Snappy/ZSTD scans vs DuckDB, Polars, DataFusion, and `chdb`.
 - **Out-of-RAM Disk Spill & 8x A100 GPU:** 8M rows / 3M groups in **850 ms** at **107.7 MB** RSS (DuckDB 1.4.5 OOMs); 600M-row SF100 and 10B-row 480 GB out-of-VRAM GPU streaming across **26** verified PTX kernel families.
-- **Compact Embedding & Verification:** **`16.2 KiB`** gzip `AlienDW-Lite` Wasm32, **150** public (**159** total) machine-checked Lean 4 proofs (`0 sorry`), and `2,500/2,500` 4-oracle DuckDB differential fuzzer checks. Full query-by-query scorecards and proof details live in **[`docs/dw-internals.md`](dw-internals.md#5-benchmarks)**.
+- **Compact Embedding & Verification:** **`16.2 KiB`** gzip `AlienDW-Lite` Wasm32, **150** public (**159** total) machine-checked Lean 4 proofs (`0 sorry`), and `2,500/2,500` 4-oracle DuckDB differential fuzzer checks. Full query-by-query scorecards and proof details live in **[`docs/internals/dw-internals.md`](internals/dw-internals.md#5-benchmarks)**.
 
 ---
 
@@ -329,4 +329,4 @@ Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analy
 - **Pre-filtered owner-scoped AQL**: `mvc-dw-query-owner-aql` materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` before AQL binding and structurally rejects joins; admin rollups (`mvc-dw-query-admin-aql`) enforce trusted role checks and the live erasure/consent deny fence.
 - **Reference sample**: See [`examples/alienpic/mvc/alienpic_analytics.aln`](../examples/alienpic/mvc/alienpic_analytics.aln), the **[App Builder Guide](app-builder.md)**, and the **[Verified Privacy Guide](privacy.md)**.
 
-- **[Technical Appendix: Formal Verification & Full Benchmark Matrices (`docs/dw-internals.md`)](dw-internals.md)**
+- **[Technical Appendix: Formal Verification & Full Benchmark Matrices (`docs/internals/dw-internals.md`)](internals/dw-internals.md)**

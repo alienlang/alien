@@ -8,7 +8,7 @@ Flutter. Every performance figure below comes from checked-in benchmarks
 simulator/emulator captures ([`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json),
 [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json)).
 
-For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production Shipping Guide](touch-quickstart.md). For binary wire specs and formal verification details, see the [AlienTouch Technical Internals](touch-internals.md) (or the [AlienTouch Developer Guide](touch.md) for widget screenshots and APIs).
+For hands-on setup and CLI commands, see the [AlienTouch Quickstart & Production Shipping Guide](touch-quickstart.md). For binary wire specs and formal verification details, see the [AlienTouch Technical Internals](internals/touch-internals.md) (or the [AlienTouch Developer Guide](touch.md) for widget screenshots and APIs).
 
 ## Contents
 

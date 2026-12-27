@@ -1,7 +1,7 @@
 <a id="alienos-networking-v3-design-specification-os_net_-v3"></a>
 # AlienOS Networking v3 Design Specification (`os.net_*` v3)
 
-- **Status:** Shipped / Archived Historical Design Record (waves `anet-v3-0..5` complete; approved v16.0; live guide: [`docs/os-networking.md`](../../os-networking.md); benchmarks: [`bench/os_net/README.md`](../../../bench/os_net/README.md)).
+- **Status:** Shipped / Archived Historical Design Record (waves `anet-v3-0..5` complete; approved v16.0; live guide: [`docs/os/os-networking.md`](../../os/os-networking.md); benchmarks: [`bench/os_net/README.md`](../../../bench/os_net/README.md)).
 - **Builds On (Unmodified Core Spine & Landed Foundations):** [`docs/designs/os/alien-os-networking-design.md`](alien-os-networking-design.md) (`lib/os/net_mods/net_access.aln` 44-function kernel, `AOSN1` v3, `K1..K18`, lock ranks 1..10); [v2](alien-os-networking-v2-design.md) (`AOSN1` v4, client TCP, HW-HAL `LinkBackend`, IPv6/NDP, HTTP/3, duplex TLS, browser `net_tab`/`net_svc`, native TLS, freestanding leaves).
   - [Wireless](alien-os-wireless-design.md) (`AOSN1` v5 wireless interface rows); [AlienFS](alien-fs-proven-access-design.md) (`ACC_MAX_ID = 2^52 - 1`, 6-bit sink ABI, `os-acc-hwm-recv`).
 

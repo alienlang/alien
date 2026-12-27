@@ -28,7 +28,7 @@ This guide describes the checked-in APIs. The [design](designs/web/alien-web-des
 </p>
 
 - **Native HTTP/1.1, Typed `ALNR` RPC & SSR:** Leads matched C, Go, and Node.js across dynamic JSON APIs, typed binary RPC, escaped `SafeHtml` SSR, and HTTP + 10k in-process KV workloads ([`bench/web/results.json`](../bench/web/results.json)), plus 5-endpoint TechEmpower-style suites ([`bench/web/techempower/`](../bench/web/techempower/README.md)).
-- **Security & Formal Verification:** Built-in TLS 1.3, HTTP/2, HTTP/3 over QUIC, WebAuthn/TOTP/OIDC auth, and **925** public machine-checked Lean 4 safety theorems (`0 sorry`). Full protocol tuning, verification inventory, and test suites live in **[`docs/web-internals.md`](web-internals.md#benchmarks-and-tuning)**.
+- **Security & Formal Verification:** Built-in TLS 1.3, HTTP/2, HTTP/3 over QUIC, WebAuthn/TOTP/OIDC auth, and **925** public machine-checked Lean 4 safety theorems (`0 sorry`). Full protocol tuning, verification inventory, and test suites live in **[`docs/internals/web-internals.md`](internals/web-internals.md#benchmarks-and-tuning)**.
 
 ---
 
@@ -1195,9 +1195,9 @@ When you are building a full-stack web application (models, forms, sessions, CSR
 
 ## Technical Internals, Verification & Full Benchmarks Appendix
 
-- **[Formal Verification (925 Public Lean 4 Theorems)](web-internals.md#formal-verification)**
-- **[Complete Test Suite Catalog](web-internals.md#test-suites)**
-- **[Full Benchmarks, Protocol Charts & Tuning Guide](web-internals.md#benchmarks-and-tuning)**
+- **[Formal Verification (925 Public Lean 4 Theorems)](internals/web-internals.md#formal-verification)**
+- **[Complete Test Suite Catalog](internals/web-internals.md#test-suites)**
+- **[Full Benchmarks, Protocol Charts & Tuning Guide](internals/web-internals.md#benchmarks-and-tuning)**
 
 ## Architecture & Historical Design Docs
 

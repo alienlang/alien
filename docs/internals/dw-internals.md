@@ -1,8 +1,8 @@
 # AlienDW Technical Internals, Formal Verification & Full Benchmarks (`dw`)
 
-> **Looking for the developer quickstart, AlienQL examples, and module overview?** Start with the **[AlienDW User Guide](dw.md)** (and **[AlienDB User Guide](db.md)**).
+> **Looking for the developer quickstart, AlienQL examples, and module overview?** Start with the **[AlienDW User Guide](../dw.md)** (and **[AlienDB User Guide](../db.md)**).
 
-This technical appendix holds the formal Lean 4 proof breakdown (`150` public / `159` total theorems, `0 sorry`) and the complete per-query TPC-H SF1, ClickBench 1M, `io_uring` Parquet pushdown, streaming disk-spill, and 8x A100 GPU benchmark matrices extracted verbatim from [`docs/dw.md`](dw.md).
+This technical appendix holds the formal Lean 4 proof breakdown (`150` public / `159` total theorems, `0 sorry`) and the complete per-query TPC-H SF1, ClickBench 1M, `io_uring` Parquet pushdown, streaming disk-spill, and 8x A100 GPU benchmark matrices extracted verbatim from [`docs/dw.md`](../dw.md).
 
 ---
 
@@ -14,8 +14,8 @@ Unit tests only check the few datasets someone thought to construct.
 
 AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** over formal models of the optimizer and storage invariants (within each theorem's stated model and assumptions), checked by Lean's proof kernel with `0 sorry` (zero skipped proof steps inside Lean):
 
-- **Pruning proofs over shipped code** in [`bench/verify/dw/DwZonePruneProofs.lean`](../bench/verify/dw/DwZonePruneProofs.lean), extracted from `lib/dw/column.aln`: a stripe that an integer or string zone prunes holds no matching row, for every operator and for NULL, when the literal has the kind of its column. The step that ensures this, `zone-literal` in `lib/dw/exec_scan.aln`, is not extracted. For float zones only the choice of bounds and the final decision are proved, given a total order of doubles, and dropping a check that every row passes is proved for integers only. `make verify-dw` also plants 40 faults in the shipped code and requires the proofs to reject each one. Double arithmetic and the code that builds zone maps are not extracted. The [boundary test](../tests/dw/dw_zone_prune_boundary_test.aln) checks those against the rows. The [wide-domain test](../tests/dw/dw_wide_domain_test.aln) checks that the dense group-by, distinct and join paths refuse a key range that only looks small because its width overflowed, and runs the fixed queries at each edge of a zone. Some code reads zone bounds or tests a key span itself; the proof file lists it.
-- **Machine-checked model theorems** in [`bench/verify/dw/DwOptProofs.lean`](../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 `sorryAx`; see the [proof inventory](verification-and-security.md#complete-lean-4-verification-inventory) for counts):
+- **Pruning proofs over shipped code** in [`bench/verify/dw/DwZonePruneProofs.lean`](../../bench/verify/dw/DwZonePruneProofs.lean), extracted from `lib/dw/column.aln`: a stripe that an integer or string zone prunes holds no matching row, for every operator and for NULL, when the literal has the kind of its column. The step that ensures this, `zone-literal` in `lib/dw/exec_scan.aln`, is not extracted. For float zones only the choice of bounds and the final decision are proved, given a total order of doubles, and dropping a check that every row passes is proved for integers only. `make verify-dw` also plants 40 faults in the shipped code and requires the proofs to reject each one. Double arithmetic and the code that builds zone maps are not extracted. The [boundary test](../../tests/dw/dw_zone_prune_boundary_test.aln) checks those against the rows. The [wide-domain test](../../tests/dw/dw_wide_domain_test.aln) checks that the dense group-by, distinct and join paths refuse a key range that only looks small because its width overflowed, and runs the fixed queries at each edge of a zone. Some code reads zone bounds or tests a key span itself; the proof file lists it.
+- **Machine-checked model theorems** in [`bench/verify/dw/DwOptProofs.lean`](../../bench/verify/dw/DwOptProofs.lean) (Lean 4.36.0, 0 `sorryAx`; see the [proof inventory](../verification-and-security.md#complete-lean-4-verification-inventory) for counts):
   - **GPU batch slab and CSR**: the natural-number model proves alignment, pairwise non-overlap, stride containment, the double-buffer budget inequality, and monotone offsets bounded by `nnz`. These are model properties, not a proof of the Alien implementation or CUDA ABI; the slab tests check those layout and encoding rules on the CPU.
   - **SEMI/ANTI bitset, Parquet/Snappy, HTAP & Iceberg union invariants (20 theorems)**:
     - Probe-range SEMI/ANTI pruning, bitset span overflow guard, multi-way semi-join bitset pushdown & intersection exactness, Snappy SWAR8/overlap causality, fast Parquet PLAIN bounds, and HLL zero-count & linear-counting monotonicity.
@@ -41,14 +41,14 @@ AlienDW backs its query optimizer, pruning rules, and storage invariants with **
   - **Set ops, windows, CTEs, Parquet pruning, multi-GPU streaming & SQL quoting (20 theorems)**:
     - Set-op union/intersect/except/union-all laws, window `ROW_NUMBER` monotonicity & `RANK >= DENSE_RANK`, `PlanWith` CTE substitution equivalence, `HashI64Pair` composite-key injectivity & exact `/` `%` unpack, 2-key `PlanHashJoin` secondary-filter soundness, and 3VL Kleene `PredOr` union & `PredIn` soundness.
     - Parquet row-group min/max pruning, footer `COUNT(*)` exactness & column projection invariance, GPU HLL check-before-atomic, Hillis-Steele prefix scan, Top-K threshold completeness, multi-GPU OOV pass reduction, and `sql_render` quoting injectivity.
-- **1,000-query 4-oracle differential fuzzer** ([`bench/dw/fuzz_w8d_aql_4oracle.aln`](../bench/dw/fuzz_w8d_aql_4oracle.aln) + [`bench/dw/fuzz_w8d_4oracle.py`](../bench/dw/fuzz_w8d_4oracle.py)):
+- **1,000-query 4-oracle differential fuzzer** ([`bench/dw/fuzz_w8d_aql_4oracle.aln`](../../bench/dw/fuzz_w8d_aql_4oracle.aln) + [`bench/dw/fuzz_w8d_4oracle.py`](../../bench/dw/fuzz_w8d_4oracle.py)):
   - Verified **1,000 / 1,000** bit-exact parity across `ref_eval == aql_exec_vec == aql_exec_par (T=4) == DuckDB 1.4.5(sql_render(plan))` over randomized CTEs, windows, joins, set ops, and 3VL NULLs.
-- **7 native-verified contracts** in [`lib/dw/verify_dw.aln`](../lib/dw/verify_dw.aln) checked directly by `build/alien --verify-native` with zero external tools.
+- **7 native-verified contracts** in [`lib/dw/verify_dw.aln`](../../lib/dw/verify_dw.aln) checked directly by `build/alien --verify-native` with zero external tools.
 
 Further reading on Alien verification:
 
-- **[Why Formal Verification (and Why Lean 4)?](verification-and-security.md#why-formal-verification-and-why-lean-4)**: plain-English introduction.
-- **[Empirical Proof: Real Bugs Caught by Verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**: real bugs caught across the codebase.
+- **[Why Formal Verification (and Why Lean 4)?](../verification-and-security.md#why-formal-verification-and-why-lean-4)**: plain-English introduction.
+- **[Empirical Proof: Real Bugs Caught by Verification](../verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**: real bugs caught across the codebase.
 
 ---
 
@@ -56,7 +56,7 @@ Further reading on Alien verification:
 
 ### Head-to-Head OLAP Benchmarks (`N = 1,000,000` Rows)
 
-Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned quiet cores, interleaved p50 latency in ms, exact discrete & `<1e-9` relative float checksum parity across all compared engines; synced directly with [`bench/dw/results.json`](../bench/dw/results.json)):
+Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned quiet cores, interleaved p50 latency in ms, exact discrete & `<1e-9` relative float checksum parity across all compared engines; synced directly with [`bench/dw/results.json`](../../bench/dw/results.json)):
 
 - Leads **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite 3.53.1** across all **13/13** Core 1M OLAP configurations (`Q1`-`Q4` at `T=1` & `T=8`; `Q5`, `Q6`, `Q7`, `Q9`, `Q10` at `T=1`):
   - `Q1` filtered scan (`T=8`): **0.35 ms** vs DuckDB `1.39 ms` (**3.97x** faster)
@@ -67,10 +67,10 @@ Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` determinist
   - `Q6` `ASOF JOIN` (`T=1`): **11.31 ms** vs Polars `106.88 ms` (**9.45x** faster) and DuckDB `243.09 ms` (**21.49x** faster)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-1-light.svg"><img src="assets/bench/db/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-2-light.svg"><img src="assets/bench/db/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-3-light.svg"><img src="assets/bench/db/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-4-light.svg"><img src="assets/bench/db/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/db/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/db/dw-1-light.svg"><img src="../assets/bench/db/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/db/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/db/dw-2-light.svg"><img src="../assets/bench/db/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/db/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/db/dw-3-light.svg"><img src="../assets/bench/db/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="../assets/bench/db/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="../assets/bench/db/dw-4-light.svg"><img src="../assets/bench/db/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
 <details>
@@ -158,12 +158,12 @@ Run the checked-in Zero-ETL AlienDB-to-AlienDW handoff and concurrent ACR HTAP b
 build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 ```
 
-[`bench/db/bench_htap_dw.aln`](../bench/db/bench_htap_dw.aln) measures two live workloads with bit-exact checksum verification between AlienDB and AlienDW:
+[`bench/db/bench_htap_dw.aln`](../../bench/db/bench_htap_dw.aln) measures two live workloads with bit-exact checksum verification between AlienDB and AlienDW:
 
 1. **50,000-row Zero-ETL handoff**: compares zero-copy `ColSegment` handoff (`db.dw_bridge/db-snap->dw-table-fast`) against row-by-row `dw.db_bridge/dw-db-ingest-snap`.
 2. **Concurrent `--acr -O2` HTAP**: runs a live OLTP writer (`2,000` mixed update/insert/delete transactions streaming CDC to an HTAP actor) concurrently with an OLAP reader executing `20` analytical `GROUP BY region SUM(amount)` rollups, asserting bit-exact final checksum parity.
 
-The pinned [Parquet sweep](../bench/dw/results.json) wins **5/5 `#1`** against DuckDB 2.0.1, Polars 2.2.0,
+The pinned [Parquet sweep](../../bench/dw/results.json) wins **5/5 `#1`** against DuckDB 2.0.1, Polars 2.2.0,
 DataFusion 55.0.0, and `chdb` 4.5.1 using direct-on-page raw streaming (zero extra `bytes-to-vec` copies on
 unfiltered Q1 `sp <= 8` and Q6 `disc`/`qty`/`ep` pages), bounded `w`-RG waves for Q1 (resetting each
 worker's scratch nursery per RG), and data-only half-RG Q6 page partitioning batched across `<= w` workers
@@ -207,7 +207,7 @@ distributed, and 8x A100 GPU suites below retain their checked-in harness baseli
 - **22-Query TPC-H SF1 Dynamic AQL Suite (6M rows, adapted SF1 schema, T=8, 22/22 `#1`):**
   - **Workload:** All 22 queries Q1-Q22 dynamically (`bench/dw/bench_w8a_tpch22_aql.aln` matching `bench/dw/bench_w5b_rivals.py`: O(1)-state fixed data-block zero-SelVec Q6 and 2-way cross-build equality Q5 fast paths, disjoint-stripe Top-K hash agg, fused INNER+ANTI+3-key `COUNT(DISTINCT)`, `DwIdIdx` CASE scan, band-merge Direct1 Top-K, sound side-predicate pushdown)
   - **AlienDW (AlienQL):** **`331.1 ms` total** (`Q1=15.19`, `Q2=3.62`, `Q3=14.14`, `Q4=8.15`, `Q5=10.37`, `Q6=3.86`, `Q7=19.10`, `Q8=15.20`, `Q9=36.44`, `Q10=19.72`, `Q11=5.41`, `Q12=12.56`, `Q13=13.87`, `Q14=5.84`, `Q15=6.17`, `Q16=5.65`, `Q17=10.89`, `Q18=24.25`, `Q19=9.66`, `Q20=16.07`, `Q21=67.39`, `Q22=7.53 ms`)
-  - **DuckDB 2.0.1 / DataFusion 55.0.0:** `815.7 ms` / `1,201.8 ms` total (full per-query rival timings in [`bench/dw/results.json`](../bench/dw/results.json))
+  - **DuckDB 2.0.1 / DataFusion 55.0.0:** `815.7 ms` / `1,201.8 ms` total (full per-query rival timings in [`bench/dw/results.json`](../../bench/dw/results.json))
   - **Notes:** **22/22 `#1`** (**1.11x-7.85x** per query), **2.46x faster** than DuckDB 2.0.1 and **3.63x faster** than DataFusion 55.0.0 on total 22-query wall time
 - **Direct-on-Disk `io_uring` Parquet Pushdown (6M rows, 60 RGs, T=8, 5/5 `#1`):**
   - **`PQ1` footer meta (`0/60` RGs, `63,550 B` logical / `65,540 B` physical `pread`):** **0.28 ms** vs `0.74 ms` DataFusion 55.0.0 (`2.65x`)
@@ -279,7 +279,7 @@ distributed, and 8x A100 GPU suites below retain their checked-in harness baseli
 
 ### Cross-Engine Open-Format Interop & Standalone Tooling
 
-- **Open-format interop ([`bench/dw/test_w7d_open_interop.aln`](../bench/dw/test_w7d_open_interop.aln)):** AlienDW checks every row it reads from PyArrow-written Parquet and Arrow IPC, and PyArrow reads every column back from the files AlienDW wrote, with **PyArrow 27.0.0**. **DuckDB 2.0.1** and **ClickHouse (`chdb` 4.6.0)** check only a count and a sum over AlienDW-written Parquet, so their side is an aggregate check, while AlienDW reads back every row of the **Apache Iceberg v2** table it wrote, and the test checks the format version and that a snapshot exists. The test skips only when the engines are absent, because an installed engine that does not import is a failure.
+- **Open-format interop ([`bench/dw/test_w7d_open_interop.aln`](../../bench/dw/test_w7d_open_interop.aln)):** AlienDW checks every row it reads from PyArrow-written Parquet and Arrow IPC, and PyArrow reads every column back from the files AlienDW wrote, with **PyArrow 27.0.0**. **DuckDB 2.0.1** and **ClickHouse (`chdb` 4.6.0)** check only a count and a sum over AlienDW-written Parquet, so their side is an aggregate check, while AlienDW reads back every row of the **Apache Iceberg v2** table it wrote, and the test checks the format version and that a snapshot exists. The test skips only when the engines are absent, because an installed engine that does not import is a failure.
 - **Standalone AQL CLI / REPL (`tools/dw/alien_dw.aln`)**: Batch (`-e`, `-f`) and interactive stdin REPL supporting schema DDL, inserts, Parquet/Arrow/CSV/Iceberg load/save, parallel AlienQL queries, and parameterized `(render-sql :postgres|:duckdb|:sqlite ...)` export.
 - **Zero-Clang AArch64 AOT**: Pure AlienDW (`--target aarch64-linux --strict-types --caps none`) compiles directly to static AArch64 ELF64 binaries and passes all differential regressions under `qemu-aarch64`.
 

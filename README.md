@@ -48,7 +48,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#2-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="2. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ml.md">Guide</a> · <a href="docs/ml-serve.md">AlienServe</a> · <a href="docs/ml-embed.md">AlienEmbed</a> · <a href="docs/ml-fsm.md">AlienFSM</a> · <a href="docs/ml-vlm.md">AlienVLM</a> · <a href="docs/ml-diffusion.md">AlienDiffusion</a> · <a href="docs/designs/ml/alien-moe-design.md">AlienMoE</a> · <a href="docs/ml-recsys.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ml.md">Guide</a> · <a href="docs/ml/ml-serve.md">AlienServe</a> · <a href="docs/ml/ml-embed.md">AlienEmbed</a> · <a href="docs/ml/ml-fsm.md">AlienFSM</a> · <a href="docs/ml/ml-vlm.md">AlienVLM</a> · <a href="docs/ml/ml-diffusion.md">AlienDiffusion</a> · <a href="docs/designs/ml/alien-moe-design.md">AlienMoE</a> · <a href="docs/ml/ml-recsys.md">RecSys</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.32x</strong> PyTorch on A100 Llama-3 (60 wins, 0 ties, 0 losses), <strong>1.54x</strong> 8xA100 70B TP8, <strong>4.52x-6.03x</strong> faster live 70B cold start vs vLLM/SGLang, <strong>1,462</strong> public Lean proofs.
     </td>
@@ -108,7 +108,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/os-desktop.md">Desktop Guide</a> · <a href="docs/os-wireless.md">Wireless Guide</a> · <a href="docs/os.md">API</a> · <a href="docs/os-formal.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-metal-boot-showcase.gif">Metal Boot GIF</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/os/os-desktop.md">Desktop Guide</a> · <a href="docs/os/os-wireless.md">Wireless Guide</a> · <a href="docs/os.md">API</a> · <a href="docs/os-formal.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-metal-boot-showcase.gif">Metal Boot GIF</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • A three-layer capability OS spanning microkernels, mobile, and desktop, built for speed and formal security.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.21x</strong> C11 NVMe HAL leaf, <strong>3,512</strong> public Lean proofs.
     </td>
@@ -521,18 +521,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - `8xA100` 70B TP8 ([results](bench/ml/results_8gpu_70b_oss.json)): **1.54x** faster
     - `4xA100` live HTTP/SSE vs vLLM & SGLang ([70B](bench/ml/results_msl_4gpu_live_serving_oss.json) | [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)): **1.14x-1.52x** throughput (**4x-6x** faster cold start)
 - **Standalone Zero-Python Engines ([`ext/ml/`](ext/ml/)):**
-  - **[`AlienServe`](docs/ml-serve.md) & [`AlienServe-Scale TP=2`](docs/designs/ml/alien-serve-scale-design.md):** Single-binary (`3.5 MiB`) continuous-batching LLM server:
+  - **[`AlienServe`](docs/ml/ml-serve.md) & [`AlienServe-Scale TP=2`](docs/designs/ml/alien-serve-scale-design.md):** Single-binary (`3.5 MiB`) continuous-batching LLM server:
     - Single-GPU A100 (`24/24` workloads): `+1%..+22%` / parity vs vLLM & SGLang
     - Startup & memory: **8x-15x** faster cold start, **4.5x-7x** lower RSS
     - `2xA100` TP=2 zero-NCCL (`7/7` `Qwen3-32B` BF16/AWQ; [`serve_scale`](bench/ml/serve_scale/)): **6x-15x** faster boot
-  - **[`AlienEmbed`](docs/ml-embed.md) ([`results`](bench/ml/embed/results.json)):** Zero-KV embedding server:
+  - **[`AlienEmbed`](docs/ml/ml-embed.md) ([`results`](bench/ml/embed/results.json)):** Zero-KV embedding server:
     - **1.2x-4.9x** QPS vs vLLM
     - **1.4x-7.2x** QPS vs PyTorch (up to **43x** less HBM)
-  - **[`AlienFSM`](docs/ml-fsm.md) ([`results`](bench/ml/fsm/results.json)):** Structured-output grammar engine (`0.15-0.22 us` mask fill matching/beating C++20, `xgrammar`, and `llguidance`)
-  - **[`AlienVLM`](docs/ml-vlm.md) ([`results`](bench/ml/vlm/results.json)):** `Qwen2.5-VL-7B`/`SigLIP2` multimodal engine:
+  - **[`AlienFSM`](docs/ml/ml-fsm.md) ([`results`](bench/ml/fsm/results.json)):** Structured-output grammar engine (`0.15-0.22 us` mask fill matching/beating C++20, `xgrammar`, and `llguidance`)
+  - **[`AlienVLM`](docs/ml/ml-vlm.md) ([`results`](bench/ml/vlm/results.json)):** `Qwen2.5-VL-7B`/`SigLIP2` multimodal engine:
     - A100 ([matched synthetic-weight runs](bench/ml/vlm/results.json)): **1.04x-1.30x** faster than the best PyTorch mode
     - H100 ([same runs](bench/ml/vlm/results_h100.json)): **1.02x-1.49x** faster
-  - **[`AlienDiffusion`](docs/ml-diffusion.md) ([`A100`](bench/ml/diffusion/results.json) | [`H100`](bench/ml/diffusion/results_h100.json)):** `DiT-XL/2` & `FLUX.1-lite-8B`:
+  - **[`AlienDiffusion`](docs/ml/ml-diffusion.md) ([`A100`](bench/ml/diffusion/results.json) | [`H100`](bench/ml/diffusion/results_h100.json)):** `DiT-XL/2` & `FLUX.1-lite-8B`:
     - **1.5x-3.7x** faster than PyTorch eager (`6/6` H100 wins vs `torch.compile`)
     - **8.7x** faster cold start
   - **[`AlienMoE`](docs/designs/ml/alien-moe-design.md) ([`A100`](bench/ml/moe/results_a100_alien_moe.json) | [`H100`](bench/ml/moe/results_h100_alien_moe.json)):** Dual-arch MoE grouped-GEMM (**86/86** A100/H100 wins; historical pre-port CUDA C++ baseline, Pure-Alien PTX live GPU re-certification pending)
@@ -540,7 +540,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - Stripped runtime: `< 200 KB` native (`149 KB` Wasm32)
     - Up to **1.3x** faster than prior `llama.cpp` baseline (`t=1/4` Qwen prefill and `t=1` Llama decode trail as Active WIP)
     - **1.2x-1.6x** faster than portable NEON `whisper.cpp` (beats Apple AMX at `t=8`; trails AMX at `t=1/4` under 0-ULP no-FMA contract)
-- **GPU Training, RL, RecSys & Tabular ([RecSys Guide](docs/ml-recsys.md) | [88-Chart Scorecard](docs/benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
+- **GPU Training, RL, RecSys & Tabular ([RecSys Guide](docs/ml/ml-recsys.md) | [88-Chart Scorecard](docs/benchmarks.md#54-nvidia-a100-recsys--16-bit-sequence-op-benchmarks)):**
   - **[`AlienTrain-GPU`](docs/designs/ml/alien-train-gpu-design.md) & Multi-GPU Training** (vs PyTorch `torch.compile` + `torchao`):
     - H100 FP8 ([`H100 FP8`](bench/ml/train/results_h100_fp8.json) | [`H100`](bench/ml/train/results_h100.json) | [`A100`](bench/ml/train/results.json)): **1.09x-1.20x** faster (**18x-187x** faster cold start; historical pre-port CUDA C++ baseline, Pure-Alien PTX multi-arm refresh pending)
     - `4xB300` DP4/CP4: **1.003x-1.81x** faster (`3/4` separated + `128K` overlapping; `4/4` lower default VRAM)
@@ -548,8 +548,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - `4xA100` 70B GRPO/DPO/real-corpus ([`GRPO`](bench/ml/results_msl_4gpu_70b_grpo_oss.json) | [`convergence`](bench/ml/results_msl_real_weights_convergence_oss.json)): **1.4x-3.2x** faster
   - **RecSys, GBDT & Multimodal:**
     - DLRM/HSTU RecSys pipelines vs PyTorch on A100 ([full-stack](bench/ml/results_a100_recsys_fullstack.json) | [v2](bench/ml/results_a100_recsys_fullstack_v2.json)): **1.4x-5.1x** faster (H100 43/43 RecSys sweep [`results_h100_recsys.json`](bench/ml/results/results_h100_recsys.json) is `provisional_offline_host_pytorch`)
-    - [Provisional H100 full-stack RecSys](docs/ml-recsys.md): **1.12x-1.99x** across ten serving and training cells vs the recorded PyTorch `torch.compile` + CUDA Graph baseline. That comparator is not yet reproducible from this repository.
-    - GPU GBDT on A100 vs PyTorch manual CUDA Graph ([benchmark breakdown](docs/ml-recsys.md)):
+    - [Provisional H100 full-stack RecSys](docs/ml/ml-recsys.md): **1.12x-1.99x** across ten serving and training cells vs the recorded PyTorch `torch.compile` + CUDA Graph baseline. That comparator is not yet reproducible from this repository.
+    - GPU GBDT on A100 vs PyTorch manual CUDA Graph ([benchmark breakdown](docs/ml/ml-recsys.md)):
       - Training: **3x-218x** faster across the tested GBDT variants
       - Inference: **12x-74x** faster for 100 trees
     - Multimodal Whisper/Qwen3-VL/Flux vs PyTorch ([multimodal](bench/ml/results_a100_multimodal_oss.json)): **1.1x-22x** faster
@@ -562,7 +562,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - Prefill: **1.9x-4.0x** faster
   - Matched Genoa CPU LLM (`120/120` cells): **1.09x-7.98x** faster (`16/16` `Q4_G32` at **1.58x-6.25x**)
   - CPU RecSys (`39/39`), MiniGPT training, GPT-2 decode, and GEMM vs PyTorch oneDNN/`torch.compile`: **1.2x-2.7x** faster
-- **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/designs/ml/alien-p1b-pure-aln-design.md) · [Verification](docs/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
+- **Direct Pure-Alien GPU Backends & Formal Safety ([Design](docs/designs/ml/alien-p1b-pure-aln-design.md) · [Verification](docs/internals/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates)):**
   - Pure `nn`, higher-order `autograd`, Metal/Vulkan, and **1,400+** zero-spill direct `.aln -> PTX` kernels across `sm_80`/`sm_90a`/`sm_103` (`0` `.cu`/`.cuh` runtime files and `0` frozen PTX manifest headers in `ext/`/`lib/`, enforced by `make check-pure-aln-gpu`, zero `torch.compile` warmup; [`A100`](bench/ml/results_a100_pr1_ops.json) | [`H100 provisional`](bench/ml/results_h100_pr1_ops.json) | [`Hopper`](bench/ml/results_hopper_soc_dual_arch_oss.json)).
   - **1,462** public Lean 4 GPU/ML/Serve/FSM/Train/VLM/Diffusion/MoE proofs (`0 sorry`, zero skipped proof steps inside Lean; [`bench/verify/`](bench/verify/)).
 
@@ -577,7 +577,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 **Chart details:** Starred rows and the multi-GPU and training charts were measured on kernels that predate the Pure-Alien PTX port. [Sources and method](docs/benchmarks.md#readme-overview-charts-sources-and-method) | [A100 latency charts](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw) | [Full ML scorecards](docs/benchmarks.md#5-alien-ml-benchmarks-vs-pytorch--quantized-inference)
 
-**Start here:** **[Alien-ML User Guide](docs/ml.md)** · **[AlienServe](docs/ml-serve.md)** · **[AlienEmbed](docs/ml-embed.md)** · **[AlienFSM](docs/ml-fsm.md)** · **[AlienVLM](docs/ml-vlm.md)** · **[AlienDiffusion](docs/ml-diffusion.md)** · **[Alien-ML RecSys Guide](docs/ml-recsys.md)**
+**Start here:** **[Alien-ML User Guide](docs/ml.md)** · **[AlienServe](docs/ml/ml-serve.md)** · **[AlienEmbed](docs/ml/ml-embed.md)** · **[AlienFSM](docs/ml/ml-fsm.md)** · **[AlienVLM](docs/ml/ml-vlm.md)** · **[AlienDiffusion](docs/ml/ml-diffusion.md)** · **[Alien-ML RecSys Guide](docs/ml/ml-recsys.md)**
 
 **Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
 
@@ -676,9 +676,9 @@ def loss_and_grads(params, x, target):
     return ag.value_and_grad((lambda p: block_loss(p, x, target)), params)
 ```
 
-**Deep links:** [60-Second Quickstart](docs/ml.md#60-second-quickstart) · [PyTorch Developers](docs/ml.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ml-internals.md#track-2-for-gpu-kernel-hackers) ·
-[Distributed Training](docs/ml.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates) ·
-[Quantized Inference](docs/ml.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [RecSys Guide](docs/ml-recsys.md) · [CPU ANN](docs/designs/ml/ml-ann.md)
+**Deep links:** [60-Second Quickstart](docs/ml.md#60-second-quickstart) · [PyTorch Developers](docs/ml.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/internals/ml-internals.md#track-2-for-gpu-kernel-hackers) ·
+[Distributed Training](docs/ml.md#track-3-for-distributed-systems-engineers) · [Verification & Caught Bugs](docs/internals/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates) ·
+[Quantized Inference](docs/ml.md#measured-cpu-benchmarks-amd-epyc-genoa-avx-512f) · [RecSys Guide](docs/ml/ml-recsys.md) · [CPU ANN](docs/designs/ml/ml-ann.md)
 
 ---
 
@@ -1297,7 +1297,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 **AlienDB ([`lib/db/`](lib/db/), 64 top-level modules: 27 core/lite + 37 opt-in)** scales from a **32.6 KiB** gzipped embedded Wasm library (`10.08x` smaller than `sql.js`; `82.3 KiB` full multimodal) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
-- **Transactional, cluster & bulk-ingest throughput ([full tables](docs/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
+- **Transactional, cluster & bulk-ingest throughput ([full tables](docs/internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
   - **14,323 TPS** durable TPCB with `fsync` (**1.6x-1.7x** PostgreSQL 17.2)
   - **262.9k** async point ops/s on an 8-shard cluster (quiet-window ALNR; **95.3k** point / **23.2k** 2PC ops/s under shared-host load)
   - **6,330** `fsync` 2PC transfers/s on an 8-shard cluster (**4,604** ops/s on 2x3 quorum)
@@ -1517,7 +1517,7 @@ $$;
 [MVCC & Durability](docs/db.md#5-durability-tiers-wal-checkpoints--crash-recovery-dbstorage-dbwal) ·
 [Distributed Clusters](docs/db.md#7-distributed-clusters-multi-process-alnr-tcp-raft--change-streams-dbacr_dist_alnr-dbacr_raft_tcp) ·
 [AlienQL Engine](docs/db.md#8-alienql-aql-query-engine-distributed-aql--sql-rendering) · [Embedded Mobile C-ABI](docs/db.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) ·
-[Full DB Benchmarks](docs/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)
+[Full DB Benchmarks](docs/internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)
 
 ---
 
@@ -1534,7 +1534,7 @@ $$;
 **AlienDW ([`lib/dw/`](lib/dw/))** is an **AlienQL (`AQL`)-only** columnar lakehouse with staged vectorized queries, disk-spilling external operators, and verified PTX/CUDA kernels for GPU OLAP.
 It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP deltas, and zero-copy 8xA100 VRAM handoff into Alien-ML.
 
-- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/dw-internals.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
+- **End-to-end CPU & 8xA100 GPU analytics ([full results](docs/internals/dw-internals.md#scale-out-alienql-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks)):**
   - Leads every query across all four matched CPU suites against **DuckDB 2.0.1**, **Polars 2.2.0**, **DataFusion 55.0.0**, **ClickHouse (`chdb` 4.5.1)**, and **SQLite 3.53.1**
   - **331.1 ms** 22-query TPC-H SF1 Dynamic AQL (every query **1.11x-7.85x** faster):
     - **2.46x** faster than DuckDB (`815.7 ms`)
@@ -1646,7 +1646,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
 - **Zero ambient authority, desktop shell, vault & wireless stack:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames)
   - Runs identically across the reference kernel, scoped POSIX adapter, and a **96.2 KiB** gz (`244.7 KiB` raw, `1 MiB` initial RAM) zero-import Wasm32 kernel
-  - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/) · [Desktop Guide](docs/os-desktop.md)):**
+  - **Interactive Desktop Shell ([Live Desktop Demo](https://alienlang.github.io/alien/desktop/) · [Desktop Guide](docs/os/os-desktop.md)):**
     - Zero-import Wasm32 desktop kernel (`311.4 KiB` gz9) hosting compiled app Workers (`AlienFiles`, `AlienPic`, `AlienBrowser`, `Inspector`) with TCB Launcher, Consent, and SAK overlays:
       - Native compositor: `comp100` **88.8 us**, `strip` **3.29 us**, `Compact48` **4.18 us**
       - Wasm32 batch-mean: `comp100` **97.8 us** (V8 per-op ref `161.6 us`), `Compact48` **9.08 us**
@@ -1668,13 +1668,13 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - 1 KiB replacement put: `0.16x` the speed of unhashed SQLite3 `:memory:`, `Active WIP (optimization in progress)`
     - Hosted Wasm32 gzip size: **3/3** targets met
     - Hosted native `.text` size: `0/3` targets met, `Active WIP (optimization in progress)`
-  - **AlienNet & `os_net` ([Guide](docs/os-networking.md) | [`aliennet_results.json`](bench/alien_os/aliennet_results.json) | [`bench/os_net/`](bench/os_net/README.md)):**
+  - **AlienNet & `os_net` ([Guide](docs/os/os-networking.md) | [`aliennet_results.json`](bench/alien_os/aliennet_results.json) | [`bench/os_net/`](bench/os_net/README.md)):**
     - **`9/9 #1`** sweep vs C11 `-O3` & Rust `-O3` across broker admission (`440.3 ns`, **1.41x** C11 / **2.24x** Rust) and S2 leaves (`1.74-81.4 ns`)
     - [HTTP/2 header compression and 16 KiB data frames](bench/os_net/README.md): **394.3k ops/s** (`1.36x` nghttp2). This ranked result predates the single-pass Huffman encoder.
       - A [separate check](bench/os_net/results.json) with the single-pass encoder measured **1.38x** the throughput of nghttp2 (median paired ratio over 240 interleaved rounds).
     - 64 B loopback: **94.81M messages/s** vs `96.91M` for out-of-line C11 (`0.98x`, Active WIP).
       - With both steps inlined, the [paired throughput ratio](bench/os_net/results.json) was **0.88x** vs C11 (Active WIP).
-  - **AlienOS Wireless Networking ([Guide](docs/os-wireless.md) | [results](bench/alien_os/aliennet_wireless_results.json)):**
+  - **AlienOS Wireless Networking ([Guide](docs/os/os-wireless.md) | [results](bench/alien_os/aliennet_wireless_results.json)):**
     - FullMAC Wi-Fi (WPA3-SAE-H2E, GCMP-256, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
     - Decision kernels vs C11 `-O3` & Rust `-O3`: **1.02-1.65 ns** (`#1`)
     - Zero-alloc packet codecs (WPA3, 6LoWPAN, WWAN, BLE): BLE **1.83x** C / **2.65x** Rust
@@ -1704,7 +1704,7 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/os-den-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/os-den-3-light.svg"><img src="docs/assets/bench/os-den-3-light.svg" alt="AlienOS: 50k 4-Stage RPC Throughput" width="390"></picture>
 </p>
 
-**Start here:** **[Live Desktop](https://alienlang.github.io/alien/desktop/)** · **[Desktop Guide](docs/os-desktop.md)** · **[Live Microkernel](https://alienlang.github.io/alien/os/)** · **[App API](docs/os.md)** · **[KVM Boot](docs/os-boot.md)** · **[Lean 4 Proofs](docs/os-formal.md)**
+**Start here:** **[Live Desktop](https://alienlang.github.io/alien/desktop/)** · **[Desktop Guide](docs/os/os-desktop.md)** · **[Live Microkernel](https://alienlang.github.io/alien/os/)** · **[App API](docs/os.md)** · **[KVM Boot](docs/os-boot.md)** · **[Lean 4 Proofs](docs/os-formal.md)**
 
 **Alien** (pure `--caps none` capability-injected app: attenuates `root` to read-only, prints `etc/motd`, and verifies the kernel rejects writes):
 
@@ -1912,14 +1912,14 @@ make check        # Full gate: test + examples + formal proof verification
 - **[OpenTelemetry (`--otel` & `lib/otel/`)](docs/otel.md):** Zero-cost compile-time tracing (`!trace`), pure W3C context/baggage, OTLP/HTTP & OTLP/gRPC exporters, and 214 public Lean 4 proofs ([Design](docs/designs/web/alien-otel-design.md)).
 
 **Stack Pillars**
-- **[Alien-ML](docs/ml.md)**, **[AlienServe](docs/ml-serve.md)**, **[AlienEmbed](docs/ml-embed.md)**, **[AlienFSM](docs/ml-fsm.md)** & **[RecSys](docs/ml-recsys.md):** Autodiff, direct PTX 7.x GPU kernels, distributed training, zero-KV embeddings, constrained decoding, and LLM serving.
+- **[Alien-ML](docs/ml.md)**, **[AlienServe](docs/ml/ml-serve.md)**, **[AlienEmbed](docs/ml/ml-embed.md)**, **[AlienFSM](docs/ml/ml-fsm.md)** & **[RecSys](docs/ml/ml-recsys.md):** Autodiff, direct PTX 7.x GPU kernels, distributed training, zero-KV embeddings, constrained decoding, and LLM serving.
 - **[AlienTouch](docs/touch.md)**, **[Mobile FAQ](docs/touch-faq.md)** & **[Native Codegen](docs/designs/touch/touch-native-codegen.md):** iOS UIKit, Android Views, Web/PWA, `AMBC v1` hot reload, and SwiftUI/Compose codegen.
 - **[Mobile Media](docs/media.md)** & **[AlienAudio DSP](docs/audio-dsp.md):** Zero-dependency PNG/WebP/JPEG/GIF codecs and AVX2/NEON/Wasm32 real-time audio DSP.
 - **[AlienGames](docs/games.md):** Deterministic 2D/3D Wasm32 & mobile game SDK with sub-frame live coding.
 - **[AlienWeb](docs/web.md)** & **[AlienMVC](docs/mvc.md):** Zero-C HTTP/1.1/2/3, TLS 1.3, `ALNR` RPC, `SafeHtml`, and compile-time MVC.
 - **[AlienDB](docs/db.md)** & **[AlienDB Mobile](docs/db-mobile.md):** Embedded-to-Raft AlienQL database, `mmap` storage, HNSW vectors, and Web OPFS sync.
 - **[AlienDW](docs/dw.md):** Columnar lakehouse, `io_uring` Parquet, `AlienDW-Lite` Wasm, and GPU OLAP.
-- **[AlienOS](docs/os.md):** Capability OS SDK, [Desktop](docs/os-desktop.md), [Wireless](docs/os-wireless.md), [KVM Boot](docs/os-boot.md), [SMP + Net](docs/designs/os/alien-os-smp-net.md), and [Formal Proofs](docs/os-formal.md).
+- **[AlienOS](docs/os.md):** Capability OS SDK, [Desktop](docs/os/os-desktop.md), [Wireless](docs/os/os-wireless.md), [KVM Boot](docs/os-boot.md), [SMP + Net](docs/designs/os/alien-os-smp-net.md), and [Formal Proofs](docs/os-formal.md).
 - **[AlienBrowser](docs/browser.md):** Capability-isolated AML & HTML5/CSS4 browser ([Design](docs/designs/web/alien-browser-design.md)).
 
 **Verification, Security & Internals**

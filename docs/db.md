@@ -24,10 +24,10 @@
   - [`db.embed_lite_wasm`](../lib/db/embed_mods/embed_lite_wasm.aln): `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,387 B`, `10.08x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
   - [`db.embed_wasm_wal`](../lib/db/embed_wasm_wal.aln): opt-in pure WAL codec with `ADBW` v3 binary checkpoints and torn-tail replay for Wasm hosts.
 - **SQL rendering for external databases and exports** ([`db.sql_render`](../lib/db/sql_render.aln) emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
-- **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 37 opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
+- **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 37 opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](internals/db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
 - **Live Zero-ETL HTAP**: opt-in [`db.dw_htap_delta`](../lib/db/dw_htap_delta.aln) streams committed OLTP micro-batches and `ADBW` WAL replay into an AlienDW `DwDeltaTable`, and [`db.dw_dist_htap`](../lib/db/dw_dist_htap.aln) merges multi-shard CDC into one table so analytical queries see every commit without a rebuild ([section 8](#opt-in-live-zero-etl-htap-into-aliendw-dwdeltatable-dbdw_htap_delta)).
 - **Online maintenance & encrypted backups**: opt-in [`db.pager_vacuum`](../lib/db/pager_vacuum.aln) compacts pager files online ([section 5](#opt-in-online-vacuum-dbpager_vacuum)), and [`db.backup_enc`](../lib/db/backup_enc.aln) seals `ADBE` v1 authenticated encrypted backups ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1)).
-- **Extracted-code proofs & self-tested apps**: 68 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
+- **Extracted-code proofs & self-tested apps**: 68 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](internals/db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
 
 AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, [`db.store`](../lib/db/store.aln), the composable [`db.aql`](../lib/db/aql.aln) engine with [`db.cidx`](../lib/db/cidx.aln) composite indexes, distributed AQL over live `ALNR` shards (`db.acr_dist_aql_alnr`), the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
 
@@ -111,7 +111,7 @@ Linked only when imported (opt-in modules import core, never the reverse):
     - Scan (Active WIP loss): `34.2` vs `33.5 ms`
   - `wal_fast` matched-durability KV WAL: **2/2 `#1`** vs LevelDB 1.23 (`1.847` vs `2.612 ms` unbuffered `SIGKILL`-safe; `5,243` vs `5,730 ms` `fdatasync`).
 - **Networked & Distributed Clusters (`ALNR` v1 RPC):** Sweeps PostgreSQL 17.2 `8/8`, scales to **95.3k-262.9k ops/s** across 8 shards, and streams live Zero-ETL HTAP deltas into [AlienDW](dw.md) in **1.46 ms** E2E (`202.8x` faster than full rebuild).
-- **Compact Embedding & Verification:** **`32.6 KiB`** gzip `embed_lite_wasm` (`10.08x` smaller than `sql.js`), **434** public Lean 4.36.0 proofs (`0 sorry`, including 68 over `alien-lean`-extracted code), and 12,100 ChaosDisk trials. Full 7-database methodology and per-workload tables live in **[`docs/db-internals.md`](db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**.
+- **Compact Embedding & Verification:** **`32.6 KiB`** gzip `embed_lite_wasm` (`10.08x` smaller than `sql.js`), **434** public Lean 4.36.0 proofs (`0 sorry`, including 68 over `alien-lean`-extracted code), and 12,100 ChaosDisk trials. Full 7-database methodology and per-workload tables live in **[`docs/internals/db-internals.md`](internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**.
 
 ---
 
@@ -365,7 +365,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Every candidate is re-checked against the pk's current location (and, for inexact prefix buckets, against the stored value), so entries left by an overwrite or delete never match.
 - **Durability**:
   - Changes are staged in the WAL and become durable at `pschema-commit` (in sync mode the heap is `fdatasync`ed before the WAL); every update orders its steps (new index entries, the pk entry, then old entries) so any crash prefix only leaves entries the location check filters.
-  - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`158 MiB` VmHWM, [section 11](db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
+  - Covered by [`tests/db/storage/w10_storage_floors_test.aln`](../tests/db/storage/w10_storage_floors_test.aln); scales to **10M rows in a 16 MiB pool** (`158 MiB` VmHWM, [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3)).
 - **Covering indexes**: `pschema-add-covering-index` keeps an index exact under every put, batch (overwrites and repeated pks) and delete, so a query skips the per-candidate primary lookup.
   - A dirty marker (pager key `-1`) is staged before the first change after each commit and reset at every commit point; an open that finds it set rebuilds the covering slots.
 
@@ -389,7 +389,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **Fencing**: every writer operation returns `WalWriteOk` or `WalWriteErr` with a fenced writer, and generation-tagged tokens stop a stale handle from writing after a fence (Lean section 25). The `WalDb` handle (`wal-db-create`, `wal-db-put-row-checked`, `wal-db-flush-checked`, `wal-db-checkpoint-checked`, `wal-db-close`) builds on it.
   - **Checkpoint contract**: a successful checkpoint retires every handle from before it, so continue only with the returned handle. A checkpoint needs 1 free mapping slot (of 256 per process). Without one it fails before changing any file and the handle stays usable. A checkpoint that fails after claiming LOCK fences its handle and releases LOCK immediately, so the database can be reopened at once.
   - **Close contract**: a close and a checkpoint of the same handle exclude each other. `wal-db-close` returns `Ok t` once the WAL is closed and LOCK is free, or `Ok nil`, touching no file, if the handle was already closed or retired.
-- Covered by [`tests/db/storage/w11_wal_buf_test.aln`](../tests/db/storage/w11_wal_buf_test.aln); benchmarked in [section 11](db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
+- Covered by [`tests/db/storage/w11_wal_buf_test.aln`](../tests/db/storage/w11_wal_buf_test.aln); benchmarked in [section 11](internals/db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
 
 ### Opt-In Fast KV WAL (`db.wal_fast`)
 
@@ -404,7 +404,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **Recovery and fencing**:
   - A CRC-bad or partial final record of at most 48 bytes is a torn tail and is dropped; corruption anywhere else fails closed.
   - Uncertain I/O fences every alias via a generation-tagged one-shot token. `wal-fast-checkpoint` uses temp file + `rename` + directory `fsync` and returns a fresh generation; close via `wal-fast-close` or discard buffered writes via `wal-fast-abort`.
-- Covered by [`tests/db/storage/w12_wal_gin_test.aln`](../tests/db/storage/w12_wal_gin_test.aln), Lean section 29, and 500 chaos-swarm trials; benchmarked in [section 11](db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
+- Covered by [`tests/db/storage/w12_wal_gin_test.aln`](../tests/db/storage/w12_wal_gin_test.aln), Lean section 29, and 500 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
 
 ### Inline Small-Row Leaves, Gap Leaves & Opt-In JSONB Columns (`pager_inline`, `pager_gap`, `pager_schema_jsonb`)
 
@@ -413,7 +413,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
 - **Gap leaves** (`pager_gap`): a second insert next to a leaf's insert cursor re-lays the leaf with a gap at the cursor, cutting instructions on clustered single puts (`7.39 G` to `6.68 G` over 1M puts, `9.6%`). Sorted batches skip the radix sort, 4+ appended keys log as one bulk record, and sequential appends split without shifting entries.
 - **Opt-in JSONB columns** (`pager_schema_jsonb`): core `pager_schema` stores `jsonb` values as raw `DbBytes` without importing [`db.jsonb`](../lib/db/jsonb.aln). Import [`db.pager_schema_jsonb`](../lib/db/pager_schema_jsonb.aln) for `pschema-jsonb`, `pschema-val-jsonb`, and validating `pschema-put-jsonb` / `pschema-put-batch-jsonb`.
 - **mmap helpers**: `pager-mmap-run` serves short ranges from one window read, and `pager-mmap-scan-mask` scans inline row heads.
-- Covered by [`tests/db/storage/w12_pager_inline_test.aln`](../tests/db/storage/w12_pager_inline_test.aln); benchmarked in [section 11](db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3).
+- Covered by [`tests/db/storage/w12_pager_inline_test.aln`](../tests/db/storage/w12_pager_inline_test.aln); benchmarked in [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3).
 
 ### Write Buffer, Streaming Sorted Runs & No-WAL Bulk Ingest (`pager-open-wb`, `pager-nowal`, `pschema-nowal`)
 
@@ -425,7 +425,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Disables per-commit WAL writes so changes become durable at the next checkpoint (`pager-checkpoint`, close, switching off, or boundary checkpoint). Pre-checkpoint pages are never overwritten in place, and each checkpoint commits via one WAL block so crashes recover atomically.
   - Requires at least 512 pool frames; use for restartable bulk loads, not acknowledged transactions.
 - **One-pass batch load path**: `inl-encode-batch` fuses column type checks into one-pass string encoding, strictly ascending batches fill leaves directly without rescanning or sorting, and each WAL block builds in one payload buffer (`26.82 G` user instructions for a 10M no-WAL load; `30.23 G` with WAL).
-- Covered by [`tests/db/storage/w13_pager_ceilings_test.aln`](../tests/db/storage/w13_pager_ceilings_test.aln), Lean section 34, and 600 chaos-swarm trials; benchmarked in [section 11](db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3).
+- Covered by [`tests/db/storage/w13_pager_ceilings_test.aln`](../tests/db/storage/w13_pager_ceilings_test.aln), Lean section 34, and 600 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#larger-than-ram-pager--online-vacuum-vs-rocksdb-lmdb--sqlite3).
 
 ### Opt-In Online Vacuum (`db.pager_vacuum`)
 
@@ -500,7 +500,7 @@ Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push
   - One `DiskDb` owner actor processes requests in mailbox order and commits each drained group in one WAL write; with `fsync` every group ends in one `fdatasync` before any reply, while `async` acknowledges after the OS append and runs a periodic `fdatasync`.
   - Application errors in one request never discard the other valid requests of its group, and an uncertain I/O error fences the handle. Request ids are correlation only: never blindly retry an uncertain non-idempotent write.
 - **TLS**: `rpc/alnr-srv-dispatch` adapts a complete authenticated payload to an `acr_mtls` listener (TLS 1.3 with a pinned server key and a client PSK); the caller authenticates and authorizes every operation.
-- Verified live by [`tests/db/acr_alnr_srv_w10_test.aln`](../tests/db/acr_alnr_srv_w10_test.aln) (`--acr`); benchmarked against PostgreSQL 17.2, with separate pipeline and mTLS arms, in [section 11](db-internals.md#alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt).
+- Verified live by [`tests/db/acr_alnr_srv_w10_test.aln`](../tests/db/acr_alnr_srv_w10_test.aln) (`--acr`); benchmarked against PostgreSQL 17.2, with separate pipeline and mTLS arms, in [section 11](internals/db-internals.md#alnr-v1-rpc-vs-postgresql-172-tpcb-1-rtt--6-rtt).
 
 ### Multi-Process Distributed `ALNR` Cluster (`db.acr_dist_alnr`)
 
@@ -557,7 +557,7 @@ Every shard replica is an independent OS process (the same binary started with `
     failover settles them.
 - **Search**: `da/dist-alnr-vec-search`, `da/dist-alnr-fts-search` (a statistics round, then globally normalized BM25 scoring) and `da/dist-alnr-hybrid` (RRF) fan out in parallel and merge at the coordinator; `dist-alnr-oracle-*` give single-node reference answers for tests.
 - **Elasticity and faults**: `da/dist-alnr-split` / `da/dist-alnr-merge` freeze the moved interval, export, import and drop with checksum verification; `da/dist-alnr-kill9`, `-restart` and `-promote` drive failover.
-- Verified by the live Jepsen-style [`tests/db/distributed/w11_dist_alnr_jepsen_test.aln`](../tests/db/distributed/w11_dist_alnr_jepsen_test.aln) (real `kill -9` of shard processes); benchmarked in [section 11](db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
+- Verified by the live Jepsen-style [`tests/db/distributed/w11_dist_alnr_jepsen_test.aln`](../tests/db/distributed/w11_dist_alnr_jepsen_test.aln) (real `kill -9` of shard processes); benchmarked in [section 11](internals/db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
 
 ### Pipelined Group Commit, Paged Moves, Follower Rejoin & Keep-Alive mTLS Pool (`acr_dist_alnr*`, `db.acr_alnr_client`)
 
@@ -579,7 +579,7 @@ Every shard replica is an independent OS process (the same binary started with `
   [`tests/db/w12_dist_rejoin_mtls_test.aln`](../tests/db/w12_dist_rejoin_mtls_test.aln),
   Lean section 31 (frozen `debt:uncoupled` design model of pipelined sync and the untagged
   single-attempt 2PC protocol), and 400 live-cluster chaos-swarm trials; benchmarked in
-  [section 11](db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
+  [section 11](internals/db-internals.md#multi-process-distributed-alnr-scaling--keep-alive-mtls-pool).
 
 ### Async Fast Path, Rolling Membership & Snapshot-Stream Rejoin (`acr_dist_alnr*`)
 
@@ -633,7 +633,7 @@ This opt-in module runs typed AQL over the KV table `(id, val, ver)` of a live m
 - **`daq/dist-aql-topk`**: `ORDER BY keys, id LIMIT k` via `TOPK` (67), k-way merged at the coordinator to match a global sort + `LIMIT k`.
 - **`daq/dist-aql-rrf`**: pushes multiple rankings to every shard in one round, merges globally per ranking, and fuses via Reciprocal Rank Fusion (`1 / (k + rank)`, ties by pk).
 - **mTLS**: `daq/dist-aql-tls-new` and `daq/dist-aql-tls-write` write `<cluster base>/mtls.cfg` (`0600`) with an Ed25519 identity and PSK before `da/dist-alnr-launch`. Children routed to `daq/dist-aql-node-main` expose a keep-alive TLS 1.3 front end on the 4th `READY` port (`da/danproc-tport`).
-- Verified by `tests/db/distributed/w13_dist_aql_membership_test.aln` (9 query shapes across 4 live shards over TCP and mTLS, wrong-PSK rejection, zero descriptor growth across 10 mTLS cycles); benchmarked in [section 11](db-internals.md#distributed-aql-pushdown-joins-secondary-indexes--change-streams).
+- Verified by `tests/db/distributed/w13_dist_aql_membership_test.aln` (9 query shapes across 4 live shards over TCP and mTLS, wrong-PSK rejection, zero descriptor growth across 10 mTLS cycles); benchmarked in [section 11](internals/db-internals.md#distributed-aql-pushdown-joins-secondary-indexes--change-streams).
 
 ### Distributed AQL Joins & Secondary-Index Scatter-Gather (`db.acr_dist_aql_join`)
 
@@ -642,17 +642,17 @@ The opt-in `db.acr_dist_aql_join` runs over `daq/DaqSess` (never imported by cor
 - **`dj/dist-aql-broadcast-join` (`BJOIN`, 69)**: ships a compact build relation (`dj/dist-aql-build-norm`) to every primary for local hash join (`INNER`/`LEFT`) and k-way merges in pk order (fails closed with `nil` if the build relation exceeds one frame).
 - **`dj/dist-aql-copart-join` / `dj/dist-aql-copart-agg` (`CJOIN`, 70)**: shard-local join of KV rows with the co-partitioned document table on `id` (zero shuffle); `copart-agg` pushes down `COUNT`, `SUM(val)`, and body bytes with fail-closed 61-bit overflow checks.
 - **`dj/dist-aql-sec-idx-eq` / `dj/dist-aql-sec-idx-range` (`SIDX`, 71)**: `val = v` or `lo <= val <= hi` via each shard's lazily built sorted `(val, pk)` index over the committed snapshot, merged in pk order.
-- Verified by `tests/db/distributed/w14_dist_join_stream_test.aln` (4 shards over TCP and mTLS), Lean section 41, and 700 chaos-swarm trials; benchmarked in [section 11](db-internals.md#distributed-aql-pushdown-joins-secondary-indexes--change-streams).
+- Verified by `tests/db/distributed/w14_dist_join_stream_test.aln` (4 shards over TCP and mTLS), Lean section 41, and 700 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#distributed-aql-pushdown-joins-secondary-indexes--change-streams).
 
 ### Cost-Based Optimizer (`db.aql_opt`)
 - **Statistics**: `ao/aql-analyze` gathers the row count and, per column, distinct non-null values, nulls, extrema and at most sixteen equi-depth buckets. `ao/aql-opt-catalog` binds statistics to one exact immutable `DbSnap`, so indexes and estimates cannot drift; `ao/aql-opt-add-composite` builds a composite index from the catalog's own rows.
 - **Planning**: `ao/aql-opt-plan` takes relations with local predicates, join edges and a projection, picks access paths (PK, secondary, composite or scan) and an inner-join order by estimated cost (relative page and tuple work, not time), and `ao/aql-opt-execute` runs the plan through `db.aql`. Results are unordered bags unless the caller orders them.
 - **Explain and render**: `ao/aql-explain` returns the plan tree (node, estimated rows, cost, index, children) without executing it; opt-in `am/aql-opt-render-sql` (`db.aql_multi`) delegates parameterized SQL generation to `sql_render` and never executes SQL.
 - **Multimodal (`db.aql_multi`)**: `am/aql-opt-vector` builds a verified bitmap for narrow filters and uses adaptive HNSW traversal for broad ones; `am/aql-opt-fts` uses the BM25 inverted index.
-- Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
+- Plan equivalence is modeled in Lean section 27; benchmarked in [section 11](internals/db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
 
 ### O(1) Copy-on-Write Branching & Time Travel (`db.branch`)
-- `br/branch-create` starts a branch at a root and time. `br/branch-fork` shares the persistent root and history without traversing or copying either. See the [fork timings at two table sizes](db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
+- `br/branch-create` starts a branch at a root and time. `br/branch-fork` shares the persistent root and history without traversing or copying either. See the [fork timings at two table sizes](internals/db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
 - `br/branch-commit` appends a monotonically numbered revision with a caller-supplied LSN and timestamp (branch-local), and the previous branch value stays valid.
 - `br/branch-as-of` returns the historical `DbSnap` at or before an LSN for ordinary read-only AQL; `br/branch-revision-as-of` returns the revision itself.
 - `br/branch-diff` computes an exact row-only diff (`Inserted`, `Updated`, `Deleted`) in table-id then PK order; DDL is not a row change.
@@ -689,14 +689,14 @@ Cross-shard transactions run as `ALNR` 2PC with durable decisions and `da/dist-a
 - **Containment**: `jsonb-gin-build` indexes leaf path / value and container-type postings over a `(vec Jsonb)`; `jsonb-gin-contains` intersects sorted postings and confirms with exact `jsonb-contains?`, so matches on different elements of one array never combine into a false result. `jsonb-gin-has-key` answers key existence.
 - **Persistence**: `jsonb-gin-put` and `jsonb-gin-del` return new snapshots that share the base and copy only the affected posting lists.
 - **Covering tuples (`JsonbMultiExprIdx`)**: `jsonb-multi-expr-idx-build` (or `jsonb-gin-add-composite-path`) keys documents by a tuple of paths such as `(city, role, active)`; `jsonb-multi-expr-idx-lookup` encodes from JSONB, and `jsonb-multi-expr-idx-lookup-key` takes a prepared key from `jsonb-multi-expr-idx-key` (with numeric canonicalization so `1` and `1.0` match).
-- Covered by `tests/db/storage/w12_wal_gin_test.aln`, Lean section 30, and 600 chaos-swarm trials; benchmarked in [section 11](db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
+- Covered by `tests/db/storage/w12_wal_gin_test.aln`, Lean section 30, and 600 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#fast-kv-wal-relational-wal--opt-in-jsonb-containment).
 
 ### Opt-In Agent Memory (`db.ai_memory`)
 
 - **Model**: `mem-new` creates a `MemSpace` for one embedding dimension; `MemItem` rows carry namespace, text, `f32` embedding, timestamp, importance weight, entity ids, and opaque metadata. `mem-put`, `mem-put-batch`, and `mem-delete` publish the relational root alongside HNSW, BM25, and graph indexes with explicit LSNs and clocks.
 - **Recall**: `mem-recall` ranks dense, BM25 and 2-hop graph evidence with recency decay (`lambda-per-ms`, future timestamps clamped), optionally scoped by namespace or metadata, in a deterministic `(score desc, pk asc)` order. A candidate pool of `0` selects exhaustive ranking.
 - **Episodes**: `mem-fork-episode` is an O(1) copy-on-write fork over `db.branch`; `mem-diff-episode` lists changes and `mem-commit-episode` merges back, returning `MemConflicted` instead of a partial merge. `mem-as-of` reads an earlier revision.
-- Covered by [`tests/db/w12_aimem_htap_test.aln`](../tests/db/w12_aimem_htap_test.aln), Lean section 32, and 500 chaos-swarm trials; benchmarked in [section 11](db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
+- Covered by [`tests/db/w12_aimem_htap_test.aln`](../tests/db/w12_aimem_htap_test.aln), Lean section 32, and 500 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#cost-based-optimizer-copy-on-write-branching--agent-memory).
 
 ### Opt-In Live HTAP CDC (`db.dw_live_bridge`)
 
@@ -711,14 +711,14 @@ Cross-shard transactions run as `ALNR` 2PC with durable decisions and `da/dist-a
   - `htap-delta-apply-batch` ingests a committed `TxnOp` micro-batch with strictly increasing `(tx-id, lsn)`; upserts and deletes suppress replaced rows via exact PK liveness and zone-map pruning.
   - `htap-delta-apply-wal` replays raw `ADBW` bytes through `db.wal/wal-replay`, streaming commits past the watermark, truncating torn tails, and failing closed on corruption, stale epochs, or schema/PK mismatches.
 - **Query and compact**: `htap-delta-query-aql`, `htap-delta-query-plan`, and `htap-delta-query-exact` query an O(1) live snapshot (`htap-delta-query-snapshot`); `htap-delta-compact` folds delta stripes into the base while preserving watermark and results.
-- Verified by [`tests/db/w13_htap_dw_delta_test.aln`](../tests/db/w13_htap_dw_delta_test.aln), Lean section 38, and 600 chaos-swarm trials; benchmarked in [section 11](db-internals.md#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups).
+- Verified by [`tests/db/w13_htap_dw_delta_test.aln`](../tests/db/w13_htap_dw_delta_test.aln), Lean section 38, and 600 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups).
 
 ### Opt-In Multi-Shard HTAP Collector (`db.dw_dist_htap`)
 
 - **Open**: `dist-htap-open` (or `dist-htap-open-opts`) takes disjoint `ShardRange`s (`dist-htap-uniform-ranges`), one `DbSnap` per shard, and the `TableSchema`, building one `DistHtapCollector` over an AlienDW `DwDeltaTable` (`db.dw_htap_delta`, `DwStrDict` on by default).
 - **Apply**: `dist-htap-apply-shard-batch` accepts out-of-order shard arrivals while requiring each shard's LSN to strictly increase (`dist-htap-watermark` / `-watermarks`) and checking PK range membership. Stale, duplicate, and out-of-range batches fail closed without modifying state.
 - **Query and verify**: `dist-htap-query-aql`, `-plan`, `-exact`, and `-snapshot` query the live table; `dist-htap-compact` folds stripes (also automatic past threshold); `dist-htap-rebuild-union` and `dist-htap-verify-parity` cross-check against a full union rebuild.
-- Verified by [`tests/db/w14_dist_htap_backup_enc_test.aln`](../tests/db/w14_dist_htap_backup_enc_test.aln) (4- and 8-shard interleaved batches across `DwStrDict`, `i64`, and `f64`), Lean section 43, and 700 chaos-swarm trials; benchmarked in [section 11](db-internals.md#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups).
+- Verified by [`tests/db/w14_dist_htap_backup_enc_test.aln`](../tests/db/w14_dist_htap_backup_enc_test.aln) (4- and 8-shard interleaved batches across `DwStrDict`, `i64`, and `f64`), Lean section 43, and 700 chaos-swarm trials; benchmarked in [section 11](internals/db-internals.md#live-zero-etl-htap-dwdeltatable-multi-shard-cdc--encrypted-backups).
 
 ### Opt-In Encrypted Backups (`db.backup_enc`, `ADBE` v1)
 
@@ -801,7 +801,7 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
 `embed_wasm_host_rows` targets hosts that produce rows one at a time in JavaScript. Build it with `--caps ffi` (not `--caps none`):
 - `alndb_stage_row(ptr, idx, pk, balance, code)` writes one 24-byte little-endian row into caller-owned linear memory after rejecting null, misaligned and wrapping spans (up to 4 GiB); `alndb_put_staged_batch(ptr, n, thresh)` commits the staged rows into one snapshot and secondary index.
 - The module has no Wasm imports and keeps no persistent database roots: only the caller's buffer survives a call. Overflow past 200k rows poisons the batch, and a duplicate PK aborts it atomically (Lean section 33).
-- Measured on 10,000 rows with a 16 MiB Wasm nursery: **6.85 ms** vs `19.49 ms` for `sql.js` on Node and **7.55 ms** vs `16.54 ms` on Bun ([section 11](db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
+- Measured on 10,000 rows with a 16 MiB Wasm nursery: **6.85 ms** vs `19.49 ms` for `sql.js` on Node and **7.55 ms** vs `16.54 ms` on Bun ([section 11](internals/db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
 
 ### Crash-Safe Portable Wasm WAL (`db.embed_wasm_wal`)
 
@@ -822,7 +822,7 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
   - `embed_lite_c`: **177.5 KiB** (`181,807 B`) arm64 Darwin, **181.5 KiB** (`185,875 B`) AArch64 Linux, **193.1 KiB** (`197,712 B`) x86-64.
   - Peak solo linear memory on `sum_ge(50000)` dropped to **193 pages (`12.1 MiB`)** from `2,395 pages` (`149.7 MiB`, **-137.6 MiB**), staying within `<= 1,010 / 1,024` pages across 20x repeated `build_10k_single` + 20x `sum_ge(50000)` (`results_edge_w10.json`).
 - **Zero-allocation ingestion fast path**: `embed_wasm_accounts` loads ordered lanes into an empty snapshot when PKs are strictly ascending (falling back to general puts otherwise) and fills `ColSegment` PKs directly (Lean section 40).
-- **Persistence vs `sql.js`** ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)): persisting a 100-row commit appends and `fdatasync`s a `6,228 B` `embed_wasm_wal` delta vs `sql.js`'s `278,528 B` full export (**44.7x** fewer bytes; full timings in [section 11](db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
+- **Persistence vs `sql.js`** ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)): persisting a 100-row commit appends and `fdatasync`s a `6,228 B` `embed_wasm_wal` delta vs `sql.js`'s `278,528 B` full export (**44.7x** fewer bytes; full timings in [section 11](internals/db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
 
 ### `ADBW` v3 Binary Snapshots (`db.embed_wasm_wal`)
 
@@ -876,8 +876,8 @@ For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence an
 
 ## Technical Internals, Proofs & Full Benchmark Appendix
 
-All deep reference inventories and multi-database scorecards live in **[`docs/db-internals.md`](db-internals.md)** (and [`docs/designs/db/alien-db-design.md`](designs/db/alien-db-design.md)):
+All deep reference inventories and multi-database scorecards live in **[`docs/internals/db-internals.md`](internals/db-internals.md)** (and [`docs/designs/db/alien-db-design.md`](designs/db/alien-db-design.md)):
 
-- **[Complete 64-Module Map (`27` Core / `37` Opt-In)](db-internals.md#2-module-map)**
-- **[Formal Verification, Deterministic Chaos & Differential Fuzzing (434 Public Proofs)](db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)**
-- **[Full 7-Database Head-to-Head Benchmark Matrix & Mobile Hardware Results](db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**
+- **[Complete 64-Module Map (`27` Core / `37` Opt-In)](internals/db-internals.md#2-module-map)**
+- **[Formal Verification, Deterministic Chaos & Differential Fuzzing (434 Public Proofs)](internals/db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)**
+- **[Full 7-Database Head-to-Head Benchmark Matrix & Mobile Hardware Results](internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)**

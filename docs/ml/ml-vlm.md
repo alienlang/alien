@@ -9,7 +9,7 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
 
 ## Architecture Overview
 
-- **Pure-Alien Control Plane ([`ext/ml/vlm/`](../ext/ml/vlm/)):** `vlm_planner.aln`, `vlm_rope_plan.aln`,
+- **Pure-Alien Control Plane ([`ext/ml/vlm/`](../../ext/ml/vlm/)):** `vlm_planner.aln`, `vlm_rope_plan.aln`,
   `vlm_ckpt_plan.aln` (using `lib/sjson`), `vlm_arena_leaves.aln` (freestanding Typed Alien-S arena
   planner), `vlm_ffi.aln` (scalar `c-ptr` C-ABI binding module whose ELF `.o` compilation and C imports are
   verified by `make verify-vlm`), and standalone planner/validator CLI `alien_vlm.aln` compute static VRAM
@@ -49,25 +49,25 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
 
 - **Gate P (Formal Proofs and Conformance):** 54 Init-only Lean 4 public theorems (`0 sorry`, `0 admit`,
   `0 axiom`, `0 opaque`, `0 native_decide`, `-DwarningAsError=true`) across
-  [`bench/verify/vlm/VlmArenaProofs.lean`](../bench/verify/vlm/VlmArenaProofs.lean) (14 theorems),
+  [`bench/verify/vlm/VlmArenaProofs.lean`](../../bench/verify/vlm/VlmArenaProofs.lean) (14 theorems),
   `VlmGeometryProofs.lean` (15 theorems), and `diff_planner_check.lean` (25 theorems) proving static slab
   alignment, non-overlapping disjointness, admission soundness, macro-patch bijection lift from an assumed
   permutation and window-index bounds, M-RoPE coordinate bounds, production SigLIP alias capacity
   (`<= 120,422,400 B` for `B=1..16`), and `rfl` arena-plan parity. Paired with
-  [`bench/verify/vlm/check_vlm_conformance.aln`](../bench/verify/vlm/check_vlm_conformance.aln) (75/75
+  [`bench/verify/vlm/check_vlm_conformance.aln`](../../bench/verify/vlm/check_vlm_conformance.aln) (75/75
   executable Pure-Alien arena, smart-resize, O(M)-time O(1)-space closed-form NaViT bijection, video
   `(4096 1 1)` & overflow-guarded cardinality, binary32 video M-RoPE, and SigLIP alias fixtures),
-  [`ext/ml/vlm/alien_vlm.aln`](../ext/ml/vlm/alien_vlm.aln),
-  [`ext/ml/vlm/vlm_ffi.aln`](../ext/ml/vlm/vlm_ffi.aln) (ELF `.o` compilation, exact verification of all 10
+  [`ext/ml/vlm/alien_vlm.aln`](../../ext/ml/vlm/alien_vlm.aln),
+  [`ext/ml/vlm/vlm_ffi.aln`](../../ext/ml/vlm/vlm_ffi.aln) (ELF `.o` compilation, exact verification of all 10
   C-ABI imports, and live C-ABI whitebox driver
-  [`bench/verify/vlm/check_vlm_ffi.c`](../bench/verify/vlm/check_vlm_ffi.c) with
+  [`bench/verify/vlm/check_vlm_ffi.c`](../../bench/verify/vlm/check_vlm_ffi.c) with
   OOM/bounds/negative-seed/negative-pointer checks),
-  [`bench/verify/vlm/check_c11_plan.c`](../bench/verify/vlm/check_c11_plan.c) (56/56 live C11 checks using
+  [`bench/verify/vlm/check_c11_plan.c`](../../bench/verify/vlm/check_c11_plan.c) (56/56 live C11 checks using
   the single shared `vlm_compute_siglip_work_layout` in `vlm_arena_manifest.h` across `B=1, 6, 15, 16`),
-  [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln)
+  [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln)
   (Pure-Alien PTX `--caps none`, 41-kernel `ptxas -O3` zero-spill, and mock-driver C11 ABI suite), and
-  [`bench/verify/vlm/check_gate_z.c`](../bench/verify/vlm/check_gate_z.c) (multi-threaded TSan + NULL-next
-  `rc=3` fail-closed checks for [`bench/ml/vlm/gate_z_preload.c`](../bench/ml/vlm/gate_z_preload.c)).
+  [`bench/verify/vlm/check_gate_z.c`](../../bench/verify/vlm/check_gate_z.c) (multi-threaded TSan + NULL-next
+  `rc=3` fail-closed checks for [`bench/ml/vlm/gate_z_preload.c`](../../bench/ml/vlm/gate_z_preload.c)).
   Wired into `make verify-vlm` and `make verify`.
 - **Gate S (Register Spills):** `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` across every kernel on both `sm_80` and `sm_90a`.
 - **Gate M (`compute-sanitizer` 4-Tool Suite):** `memcheck = 0`, `racecheck = 0`, `initcheck = 0`, `synccheck = 0` errors on Pure-Alien `libalien_vlm_cuda.so` (live NVIDIA A100 certification) as well as historical Wave 2 real `Qwen2.5-VL-7B-Instruct` and `SigLIP-SO400M-Patch14-384` runs.
@@ -82,9 +82,9 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   Qwen2.5-VL 8L ViT + Merger `cos = 0.999908`, 2L GQA LLM prefill logits `cos = 0.999944`, reordered
   CUDA-Graph decode `8/8` exact match. Historical Wave 2 full-checkpoint numbers (`transformers 5.27.1` via
   `bench/ml/vlm/verify_parity.py` + `bench/ml/vlm/test_vlm_parity.cu`; new runs are orchestrated in pure Alien by
-  [`bench/ml/vlm/verify_parity.aln`](../bench/ml/vlm/verify_parity.aln) +
-  [`bench/ml/vlm/verify_parity_core.aln`](../bench/ml/vlm/verify_parity_core.aln) with the shrunk PyTorch/HF
-  reference worker [`bench/ml/vlm/verify_parity.py`](../bench/ml/vlm/verify_parity.py)): Qwen2.5-VL-7B 448x448 logits
+  [`bench/ml/vlm/verify_parity.aln`](../../bench/ml/vlm/verify_parity.aln) +
+  [`bench/ml/vlm/verify_parity_core.aln`](../../bench/ml/vlm/verify_parity_core.aln) with the shrunk PyTorch/HF
+  reference worker [`bench/ml/vlm/verify_parity.py`](../../bench/ml/vlm/verify_parity.py)): Qwen2.5-VL-7B 448x448 logits
   `cos = 0.999693`, `rel_l2 = 0.029755`, `KL = 2.51e-5`; 448x448 ViT `cos = 0.997995`; 224x448 asymmetric
   ViT `cos = 0.999682`; 64-token greedy decode `common_prefix = 48/64`, teacher-forced per-step argmax
   `64/64` (`100.0%`); SigLIP `B=1` `cos = 0.999954`, `B=16` `cos = 0.999950`.
@@ -92,34 +92,34 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   (`k_vlm_sm90_fa3_varlen_bf16_d128`, `k_vlm_bf16_to_fp8_rowwise`, `k_vlm_decode_gemv_fp8`) are
   `--caps none` pure and compile with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` under
   `ptxas -O3 -arch=sm_90a -v`. The Pure-Alien Driver-API Hopper numerical oracle
-  [`ext/ml/vlm/test_vlm_sm90_ptx.aln`](../ext/ml/vlm/test_vlm_sm90_ptx.aln)
+  [`ext/ml/vlm/test_vlm_sm90_ptx.aln`](../../ext/ml/vlm/test_vlm_sm90_ptx.aln)
   (`make -C ext/ml/vlm hopper-test`, zero `nvcc`, zero `libcudart`) verifies FA3 vs FA2 differential parity,
   segment and causal future-row NaN V-isolation, and FP8 E4M3 quantize + decode GEMV parity on Hopper
   (`sm_90` / `cc 9.x`, exiting `77` on non-Hopper GPUs). Historical Wave 2 H100 hardware numbers
   (`cos = 0.999999` to `1.000000`, `max_abs <= 0.00195`, `0.000000` cross-segment NaN leakage,
   `1.08x..1.53x` FA3 speedup, `3.76` vs `6.29 ms/tok` FP8 vs BF16 decode GEMV ceiling) are recorded in
-  [`bench/ml/vlm/results.json`](../bench/ml/vlm/results.json). On `VLM_ERR_BUSY` (concurrent non-blocking
+  [`bench/ml/vlm/results.json`](../../bench/ml/vlm/results.json). On `VLM_ERR_BUSY` (concurrent non-blocking
   trylock contention), `err.dma_state` conservatively reports `VLM_DMA_UNPROVEN_QUARANTINE` without an
   unsynchronized read of mutable engine state.
 
 ## Benchmark Results: NVIDIA A100-SXM4-80GB (BF16)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/alien-vlm-a100-dark.svg">
-  <img alt="AlienVLM A100-SXM4-80GB BF16 Serving Measurements" src="images/alien-vlm-a100-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../images/alien-vlm-a100-dark.svg">
+  <img alt="AlienVLM A100-SXM4-80GB BF16 Serving Measurements" src="../images/alien-vlm-a100-light.svg">
 </picture>
 
 Measured on A100-SXM4-80GB as **unranked serving-configuration measurements** (full JSON in `bench/ml/vlm/results.json`). Each engine runs in its own native serving boundary with distinct inputs, generation policies, and timing APIs rather than identical matched-work harnesses:
-- **AlienVLM ([`bench/ml/vlm/bench_alien_vlm.cu`](../bench/ml/vlm/bench_alien_vlm.cu), recorded in interleaved `A1 -> B1 -> B2 -> A2` cuts by the original `run_a100_abba.py`; new runs are orchestrated by [`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln)):** Host `std::chrono::steady_clock` wall time from host RGB (`vlm_engine_encode_images` + `vlm_seq_alloc` + `vlm_engine_prefill` for TTFT, `vlm_engine_decode` with `ignore_eos=1` raw argmax for 63 decode tokens) using synthetic RGB frames and synthetic prompt IDs.
+- **AlienVLM ([`bench/ml/vlm/bench_alien_vlm.cu`](../../bench/ml/vlm/bench_alien_vlm.cu), recorded in interleaved `A1 -> B1 -> B2 -> A2` cuts by the original `run_a100_abba.py`; new runs are orchestrated by [`run_a100_abba.aln`](../../bench/ml/vlm/run_a100_abba.aln)):** Host `std::chrono::steady_clock` wall time from host RGB (`vlm_engine_encode_images` + `vlm_seq_alloc` + `vlm_engine_prefill` for TTFT, `vlm_engine_decode` with `ignore_eos=1` raw argmax for 63 decode tokens) using synthetic RGB frames and synthetic prompt IDs.
 - **PyTorch 2.11 SDPA and `torch.compile`
-  ([`bench/ml/vlm/run_a100_abba.py`](../bench/ml/vlm/run_a100_abba.py), now the thin rival worker invoked by [`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln) for new runs):** Per-workload timing on
+  ([`bench/ml/vlm/run_a100_abba.py`](../../bench/ml/vlm/run_a100_abba.py), now the thin rival worker invoked by [`run_a100_abba.aln`](../../bench/ml/vlm/run_a100_abba.aln) for new runs):** Per-workload timing on
   preprocessed GPU tensors using HF processor tokenization: W1-W4 (Qwen2.5-VL-7B SDPA) use CUDA events on
   separate `max_new_tokens=1` TTFT and `max_new_tokens=64, min_new_tokens=64` E2E loops (where the recorded
   A100 run used stock `min_new_tokens=64` EOS masking and checkpoint default `repetition_penalty=1.05`;
   decode derived as `E2E_median - TTFT_median`); W5 (Qwen B=8 ViT SDPA) uses CUDA events; W6 (SigLIP B=1 and
   B=16 SDPA and `torch.compile`, encoder-only with no generation) uses `torch.cuda.synchronize()` +
   `time.perf_counter()` wall clock.
-- **vLLM 0.35.0 ([`bench/ml/vlm/run_a100_vllm.py`](../bench/ml/vlm/run_a100_vllm.py)):** Separate uncached run from PIL inputs with `enable_prefix_caching=False`, `mm_processor_cache_gb=0`, and `ignore_eos=True`, measuring wall-clock `max_tokens=1` TTFT and `max_tokens=64` E2E on separate request loops and deriving decode latency as `E2E_median - TTFT_median`.
+- **vLLM 0.35.0 ([`bench/ml/vlm/run_a100_vllm.py`](../../bench/ml/vlm/run_a100_vllm.py)):** Separate uncached run from PIL inputs with `enable_prefix_caching=False`, `mm_processor_cache_gb=0`, and `ignore_eos=True`, measuring wall-clock `max_tokens=1` TTFT and `max_tokens=64` E2E on separate request loops and deriving decode latency as `E2E_median - TTFT_median`.
 
 Reported unranked serving-configuration measurements (median across iterations):
 - **W1 (Qwen2.5-VL-7B, 448x448, 64 tokens):** AlienVLM ViT `9.96 ms`, TTFT `42.75 ms`, Decode `103.1 tok/s` (`611.17 ms`), E2E `653.91 ms`; vLLM 0.35.0 TTFT `94.18 ms`, Decode `95.0 tok/s`, E2E `757.42 ms`; PyTorch 2.11 SDPA TTFT `125.83 ms`, Decode `22.1 tok/s`, E2E `2975.97 ms`.
@@ -132,8 +132,8 @@ Reported unranked serving-configuration measurements (median across iterations):
 ## Benchmark Results: NVIDIA H100-95GB HBM3 (Native `sm_90a`)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/alien-vlm-h100-dark.svg">
-  <img alt="AlienVLM H100-95GB HBM3 Native sm_90a Results" src="images/alien-vlm-h100-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="../images/alien-vlm-h100-dark.svg">
+  <img alt="AlienVLM H100-95GB HBM3 Native sm_90a Results" src="../images/alien-vlm-h100-light.svg">
 </picture>
 
 Measured on exclusive NVIDIA H100 (`cc 9.0`, `132` SMs, `232,448 B` opt-in SMEM, `95.07 GiB` HBM3, empirical D2D bandwidth `2,174.3 GB/s`, `cuBLASLt 131000`).
@@ -149,7 +149,7 @@ Pure-Alien (`.aln -> PTX`) dual-arch kernel and paired ABBA certification stack
 (`lib/ptx_models_mods/vlm_ptx_bench_sm80.aln`, `lib/ptx_models_mods/vlm_ptx_sm90_ext.aln`, `tests/ml/llm/vlm_sm90a_ptxas_test.aln`,
 `tests/ml/llm/vlm_sm90a_cert.aln`, `bench/ml/vlm/bench_vlm_pure_aln.aln`, and
 `bench/ml/vlm/bench_vlm_pt_worker.py`), specified in
-[`designs/ml/alien-vlm-pure-aln-design.md`](designs/ml/alien-vlm-pure-aln-design.md). All measurements below
+[`designs/ml/alien-vlm-pure-aln-design.md`](../designs/ml/alien-vlm-pure-aln-design.md). All measurements below
 are strictly tagged `scope: "standalone_pure_aln_vlm_exact_topology_synthetic_weights"` (matched-equation
 Qwen2.5-VL-7B-Instruct and SigLIP-SO400M-Patch14-384 topologies initialized from identical keyed-counter
 synthetic weights, seeded 20-block `ABBA/BAAB` interleaved cuts with 256 MiB symmetric read-XOR-write L2
@@ -224,10 +224,10 @@ make -C ext/ml/vlm hopper-test && ./ext/ml/vlm/test_vlm_sm90_ptx
 
 ### Gate N Numerical Parity Comparator Against HuggingFace
 
-[`verify_parity.aln`](../bench/ml/vlm/verify_parity.aln) runs Gate N on a Linux GPU host, with its
-arithmetic in the capability-free [`verify_parity_core.aln`](../bench/ml/vlm/verify_parity_core.aln).
+[`verify_parity.aln`](../../bench/ml/vlm/verify_parity.aln) runs Gate N on a Linux GPU host, with its
+arithmetic in the capability-free [`verify_parity_core.aln`](../../bench/ml/vlm/verify_parity_core.aln).
 Alien writes the deterministic RGB fixtures, runs the compiled parity binary and the thin
-PyTorch/Transformers worker [`verify_parity.py`](../bench/ml/vlm/verify_parity.py) in a temporary
+PyTorch/Transformers worker [`verify_parity.py`](../../bench/ml/vlm/verify_parity.py) in a temporary
 directory, and then judges every tensor and token stream itself. The worker stays in Python because
 PyTorch is the thing being compared against, and it holds no thresholds: it loads checkpoints and
 dumps reference tensors. This program hasn't run on a GPU yet: its tests use stand-in programs and
@@ -288,7 +288,7 @@ options and missing values rejected at exit status `2` and a repeated option tak
 
 ### ABBA Benchmark Against PyTorch
 
-[`run_a100_abba.aln`](../bench/ml/vlm/run_a100_abba.aln) orchestrates the interleaved `A1 -> B1 -> B2 -> A2` cuts on a Linux GPU host, running the compiled `bench_alien_vlm.cu` alongside the thin PyTorch/Transformers rival probe [`run_a100_abba.py`](../bench/ml/vlm/run_a100_abba.py), each cut in its own session with file-backed logs and bounded timeout, and atomically writes the medians JSON. Compile it to see live progress:
+[`run_a100_abba.aln`](../../bench/ml/vlm/run_a100_abba.aln) orchestrates the interleaved `A1 -> B1 -> B2 -> A2` cuts on a Linux GPU host, running the compiled `bench_alien_vlm.cu` alongside the thin PyTorch/Transformers rival probe [`run_a100_abba.py`](../../bench/ml/vlm/run_a100_abba.py), each cut in its own session with file-backed logs and bounded timeout, and atomically writes the medians JSON. Compile it to see live progress:
 
 ```bash
 ./build/alien --lib-dir lib --lib-dir bench/ml/vlm -O2 --file bench/ml/vlm/run_a100_abba.aln --bin run_a100_abba
@@ -297,4 +297,4 @@ options and missing values rejected at exit status `2` and a repeated option tak
 
 By default, PyTorch cuts execute `python3 bench/ml/vlm/run_a100_abba.py <qwen_dir> <siglip_dir>`. Use `--py-bin` and `--pt-script` to override the Python interpreter or worker script, `--cut-timeout-sec` to bound each cut (default `3600` seconds), or `--pt-bin` to point directly at a custom executable stand-in that prints the JSON schema described by `--help`.
 
-See [ALIEN-VLM-DESIGN.md](designs/ml/alien-vlm-design.md) for the full design specification, static arena byte ledgers, and hardware synchronization protocol.
+See [ALIEN-VLM-DESIGN.md](../designs/ml/alien-vlm-design.md) for the full design specification, static arena byte ledgers, and hardware synchronization protocol.

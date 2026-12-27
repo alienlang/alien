@@ -30,15 +30,15 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 - **PyTorch Developers** -> [Track 1: PyTorch Developers](#track-1-for-pytorch-developers) & [GPT-2, Llama-3 & LoRA](#huggingface-gpt-2-llama-3qwen-bpe-kv-cache-and-lora)
   - `nn` / `ops` (`F`) / `AdamW`, pure functional `value-and-grad` & `grad(grad(f))` on arbitrary PyTrees, HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA, strict `.safetensors` interchange, and Python views via `alien-render --lang py`.
 - **GPU Kernel Hackers**:
-  - *Jump to*: [Track 2: GPU Kernel Hackers](ml-internals.md#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2).
-  - *More GPU sections*: [Certifying Tile GPU DSL](ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [NVIDIA A100 GPU Stack](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels).
+  - *Jump to*: [Track 2: GPU Kernel Hackers](internals/ml-internals.md#track-2-for-gpu-kernel-hackers), [Mixed Precision & FlashAttention-2](#mixed-precision-bf16f16-cublasgemmex-and-flashattention-2).
+  - *More GPU sections*: [Certifying Tile GPU DSL](internals/ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile), [NVIDIA A100 GPU Stack](internals/ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels).
   - *Kernels & DSL*: Custom SIMT kernels (`Alien-S-GPU` / `defkernel`), FlashAttention-2 & `mma.sync`/`cp.async`, certifying `deftile` DSL + `ptxas`/`nvdisasm` auto-tuner, and C++20 views (`alien-render --lang cpp`).
   - *CUDA Runtime*: 161 PTX modules/variants (1,380 0-spill kernels via [`audit-all-ptx-sass.aln`](../tools/scripts/ptx/audit-all-ptx-sass.aln) & [`m10_ptx_hygiene_test.aln`](../tests/ml/gpu/m10_ptx_hygiene_test.aln)), cuBLASLt, CUDA Graphs, and multi-stream overlap.
 - **Distributed Systems Engineers** -> [Track 3: Distributed Systems Engineers](#track-3-for-distributed-systems-engineers)
   - Effect-typed collectives (`!ml-dist`), preflight schedule agreement (`ERR_DIST_SCHEDULE_MISMATCH`), bounded fail-closed timeouts, authenticated TCP ring & `libnccl.so.2` (P2P, 1F1B, AllToAll, uneven collectives).
   - Transactional `BATCH_RUN` + `:donate`, DDP, ZeRO-1, FSDP (**2.16x lower `peak_bytes`**), 1D TP, `2x2` DPxTP, and 4-GPU sharded RecSys.
 - **Verification & Performance Engineers**:
-  - *Jump to*: [Full-Stack Verifiability](ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks), [Full-Stack Inference & Closed-Loop RLVR](#full-stack-inference-and-closed-loop-online-rlvr).
+  - *Jump to*: [Full-Stack Verifiability](internals/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates), [Performance & Benchmarks](#performance-engineering-and-measured-benchmarks), [Full-Stack Inference & Closed-Loop RLVR](#full-stack-inference-and-closed-loop-online-rlvr).
   - *Verification*: 625 Lean 4 machine-checked theorems (`0 sorry`, zero skipped proof steps inside Lean: `209` extracted across `10` pure modules + `416` hand-modeled in `bench/verify/ml/*.lean`).
   - *Testing & hardening*: 4-way GPU/PTX/C11 fuzzer, 20-DAG fusion TV, 33-op gradcheck, and TSan/ASan/UBSan/DST suites.
   - *Performance*: AVX-512F CPU microkernels, SHM-IPC quantized inference, and closed-loop online RLVR.
@@ -47,7 +47,7 @@ That split produces hidden `.grad` mutation bugs, fragile graph-capture breaks, 
 
 ---
 
-- **Low-Level Kernels, Tile DSL, A100/H100/B300 PTX Internals & Formal Proofs** -> **[`docs/ml-internals.md`](ml-internals.md)**
+- **Low-Level Kernels, Tile DSL, A100/H100/B300 PTX Internals & Formal Proofs** -> **[`docs/internals/ml-internals.md`](internals/ml-internals.md)**
 
 ---
 
@@ -315,8 +315,8 @@ Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runn
 </p>
 
 - **GPU Serving, Training & Ecosystem Highlights:**
-  - **4xB300 Blackwell & 2xH100 Hopper:** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, **1.15x-1.29x** 2xH100 TP2 (`1,682 tok/s` FP8), and **1.54x** 8xA100 70B TP8 (full 1,380-kernel A100/H100/B300 breakdown in **[`ml-internals.md`](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)**).
-  - **Dedicated Pure-OSS Serving & Decoding:** **[`AlienServe`](ml-serve.md)** (`24/24` core & AWQ W4A16 workloads at or above parity vs `vLLM` / `SGLang`: `18` wins, `6` within `+/-1%`, `0` below; `3.5 MiB` single binary, Hopper WGMMA `477.5 TFLOPS`), **[`AlienEmbed`](ml-embed.md)** (`1.19x-4.89x` over `vLLM` / PyTorch at `3.9x-43x` less HBM), and **[`AlienFSM`](ml-fsm.md)** (`0.151-0.220 us` native fill, `6.7x-247x` faster than `xgrammar` / `llguidance`, up to `1.30x` C++20).
+  - **4xB300 Blackwell & 2xH100 Hopper:** **1.95x-2.04x** TP4 70B (`3,191 tok/s`), **1.37x** TP4 405B, **1.15x-1.29x** 2xH100 TP2 (`1,682 tok/s` FP8), and **1.54x** 8xA100 70B TP8 (full 1,380-kernel A100/H100/B300 breakdown in **[`ml-internals.md`](internals/ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)**).
+  - **Dedicated Pure-OSS Serving & Decoding:** **[`AlienServe`](ml/ml-serve.md)** (`24/24` core & AWQ W4A16 workloads at or above parity vs `vLLM` / `SGLang`: `18` wins, `6` within `+/-1%`, `0` below; `3.5 MiB` single binary, Hopper WGMMA `477.5 TFLOPS`), **[`AlienEmbed`](ml/ml-embed.md)** (`1.19x-4.89x` over `vLLM` / PyTorch at `3.9x-43x` less HBM), and **[`AlienFSM`](ml/ml-fsm.md)** (`0.151-0.220 us` native fill, `6.7x-247x` faster than `xgrammar` / `llguidance`, up to `1.30x` C++20).
 
 
 ---
@@ -1416,10 +1416,10 @@ Applications built on Universal AlienMVC can opt into pure `--caps none` ML rank
 
 ## Low-Level GPU Kernels, PTX Internals & Formal Proof Appendix
 
-Deep technical specifications live in **[`docs/ml-internals.md`](ml-internals.md)** (and [`docs/designs/ml/ml-architecture-design.md`](designs/ml/ml-architecture-design.md) for the wire protocol design):
+Deep technical specifications live in **[`docs/internals/ml-internals.md`](internals/ml-internals.md)** (and [`docs/designs/ml/ml-architecture-design.md`](designs/ml/ml-architecture-design.md) for the wire protocol design):
 
-- **[Track 2: For GPU Kernel Hackers](ml-internals.md#track-2-for-gpu-kernel-hackers):** Direct Alien-S-GPU kernel authoring, `cp.async`, Tensor Core `mma.sync`, and SIMT verification.
-- **[Certifying Triton-Like Tile GPU DSL (`ml.triton` / `deftile`)](ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile):** Portable tile lowering to PTX 7.x and C11.
-- **[Full-Stack Verifiability & Turnkey Proof Certificates](ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates):** 1,462 public Lean 4 theorems (`0 sorry`, zero skipped proof steps inside Lean), bug-catching case studies, and certificate emission.
-- **[NVIDIA A100/H100/B300 GPU Stack (1,380 0-Spill PTX Kernels)](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels):** Complete multi-GPU serving, training, RL, RecSys, and GBDT scorecards.
-- **[Full-Stack Verification & Module Map](ml-internals.md#full-stack-verification):** Complete `make test-ml-cpu` / `make test-ml-serve` / `make test-ml-train` / `make test-ml-mobile` / `make test-ml-vulkan` / `make verify-ml` gates and [`lib/ml/`](../lib/ml/) inventory.
+- **[Track 2: For GPU Kernel Hackers](internals/ml-internals.md#track-2-for-gpu-kernel-hackers):** Direct Alien-S-GPU kernel authoring, `cp.async`, Tensor Core `mma.sync`, and SIMT verification.
+- **[Certifying Triton-Like Tile GPU DSL (`ml.triton` / `deftile`)](internals/ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile):** Portable tile lowering to PTX 7.x and C11.
+- **[Full-Stack Verifiability & Turnkey Proof Certificates](internals/ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates):** 1,462 public Lean 4 theorems (`0 sorry`, zero skipped proof steps inside Lean), bug-catching case studies, and certificate emission.
+- **[NVIDIA A100/H100/B300 GPU Stack (1,380 0-Spill PTX Kernels)](internals/ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels):** Complete multi-GPU serving, training, RL, RecSys, and GBDT scorecards.
+- **[Full-Stack Verification & Module Map](internals/ml-internals.md#full-stack-verification):** Complete `make test-ml-cpu` / `make test-ml-serve` / `make test-ml-train` / `make test-ml-mobile` / `make test-ml-vulkan` / `make verify-ml` gates and [`lib/ml/`](../lib/ml/) inventory.

@@ -1,6 +1,6 @@
 # AlienOS Wireless Networking & Proven Radio Access Specification (v3)
 
-- **Status:** Shipped / Archived Historical Design Record (landed across Waves `awl-0..4` on `main`; extended by [AlienOS Wireless Networking v4](alien-os-wireless-v4-design.md); see canonical live guide in [`docs/os-wireless.md`](../../os-wireless.md)).
+- **Status:** Shipped / Archived Historical Design Record (landed across Waves `awl-0..4` on `main`; extended by [AlienOS Wireless Networking v4](alien-os-wireless-v4-design.md); see canonical live guide in [`docs/os/os-wireless.md`](../../os/os-wireless.md)).
 - **Scope:** Capability-addressed, fault-isolated, formally verified wireless networking for AlienOS across four radio families: (1) FullMAC Wi-Fi (`802.11` + WPA3-SAE-H2E / IPv6 OWE + 802.11w PMF), (2) Bluetooth Low Energy (`BLE 5.x` HCI / L2CAP / ATT-GATT / LESC Numeric Comparison), (3) Embedded Wireless (`IEEE 802.15.4 + 6LoWPAN`), and (4) Cellular (`LTE / 5G` USB MBIM 1.0/2.0).
 - **Companions:**
   - [`docs/designs/os/alien-os-networking-design.md`](alien-os-networking-design.md) (`NetBroker`, `os.net_access`, `AOSN1` v3, `G1..G8`, `K1..K18`)

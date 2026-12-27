@@ -4,7 +4,7 @@ Status: approved (v15.0, unanimous 3-way adversarial design review, Round 15; 0 
 
 ## 0. Scope, Compatibility & Non-Goals
 
-Wireless v4 extends the landed v3 stack ([`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md), [`docs/os-wireless.md`](../../os-wireless.md)) with four opt-in capabilities deferred post-v3, keeping the frozen v3 decision kernel, v3 Lean proofs, v1 fixture digests and wired closures intact:
+Wireless v4 extends the landed v3 stack ([`docs/designs/os/alien-os-wireless-design.md`](alien-os-wireless-design.md), [`docs/os/os-wireless.md`](../../os/os-wireless.md)) with four opt-in capabilities deferred post-v3, keeping the frozen v3 decision kernel, v3 Lean proofs, v1 fixture digests and wired closures intact:
 
 - **Frozen v3 Kernel & Proofs Unmodified:** `lib/os/net_wl_mods/net_wl_access.aln` (all 23 roots) and the five v3 proof modules (`bench/verify/os/net/OsNetWl{Extracted,Safety,Obligations,SmSafety}.lean`, 96 public / 133 total, plus `bench/verify/os/net/AlienOsWlCert.lean`, 6 public / 6 total, pinning the five canonical v1 demo policy digests = 102 public / 139 total theorems) stay byte-for-byte unchanged.
   - Whole-OS Proven Access V2 (`AOSW2`, `lib/os/whole_mods/whole_access.aln`) stays unchanged for v3; composing v4 roots (incl. `PREREQ-BLE-BOND`) into `AOSW3` is a prerequisite before production v4 bonding activates.

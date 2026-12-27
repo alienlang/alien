@@ -723,7 +723,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
     - The H100 runs time a synthetic stack of transformer blocks with the models' layer counts and input lengths, not the full embedding pipeline. The SigLIP2 case uses head size 64 instead of 72.
     - vLLM was not installed on the H100 host.
   - RecSys: [PyTorch CUDA Graphs](../bench/ml/results_a100_recsys_fullstack_v2.json), which beat eager mode in every cell.
-  - Vision-language: the faster of PyTorch eager and `torch.compile` on [A100](../bench/ml/vlm/results.json) and [H100](../bench/ml/vlm/results_h100.json), in the matched [AlienVLM](ml-vlm.md) runs with synthetic weights. Its real-checkpoint serving results stay unranked because each engine ran in its own setup.
+  - Vision-language: the faster of PyTorch eager and `torch.compile` on [A100](../bench/ml/vlm/results.json) and [H100](../bench/ml/vlm/results_h100.json), in the matched [AlienVLM](ml/ml-vlm.md) runs with synthetic weights. Its real-checkpoint serving results stay unranked because each engine ran in its own setup.
   - Whisper-large-v3: `torch.compile` or CTranslate2 on [A100](../bench/ml/audio_gpu/certified_a100_sm80.json) and [H100](../bench/ml/audio_gpu/certified_h100_sm90a.json). These runs turn precomputed features into a fixed 64 tokens with seeded random weights. They are not a test on real speech.
   - GBDT is in a note, not a bar: [its tree kernels](../bench/ml/results_a100_gbdt_oblivious.json) are a specialized case whose range would flatten the other bars.
 - **Benchmark gaps:** chart labels flag measured gaps, not which results have an active owner.
@@ -1446,7 +1446,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   - `Llama-3.1-8B` W4A16 g128 (`5.47 s` load+quant vs `6.04 s` PyTorch, `PPL 4.68` vs `4.67` PT W4 / `4.71` BF16 gold, `0.9985` logit cosine): `B=1` **4.66 ms** (**1.51x**), `B=8` **6.06 ms** (**2.13x**), and `B=32` **8.98 ms** (**3.55x**).
   - Paired 500-step `BF16`+FP32-master training (`llama-6L-105M`, `0` NaNs, final loss `7.0415` vs `7.0430` [`0.0015` diff]): **13.71 ms/step** vs `17.40 ms/step` (**1.27x** steady-state, **3.17x** cold-to-500-steps `6.90 s` vs `21.88 s`).
 - **Single-GPU A100-80GB Pure-OSS Serving (`AlienServe`), Zero-KV Embeddings (`AlienEmbed`) & Constrained Decoding (`AlienFSM`):**
-  - **[`AlienServe`](ml-serve.md) (`3.5 MiB` zero-Python binary, `108/108` zero-spill `sm_80`+`sm_90a` kernels, `0/0/0/0` `compute-sanitizer`, [`bench_harness.aln`](../bench/ml/serve/bench_harness.aln)):**
+  - **[`AlienServe`](ml/ml-serve.md) (`3.5 MiB` zero-Python binary, `108/108` zero-spill `sm_80`+`sm_90a` kernels, `0/0/0/0` `compute-sanitizer`, [`bench_harness.aln`](../bench/ml/serve/bench_harness.aln)):**
     - **24/24 core & AWQ W4A16 workloads at or above parity** vs tuned `vLLM 0.35.0` and `SGLang 1.0.0` (**18** clear wins `+1.1%..+22.4%`, **6** parity within `+/-1%`, **0** below parity; Llama-3.1-8B-AWQ `+7.2%..+18.7%`, Qwen3-8B-AWQ `+8.4%..+22.4%`, AWQ W4 arrival-capped parity `-0.29%`/`-0.31%` with `-5.0%` TTFT p99; Hopper `sm_90a` WGMMA `1.01x-2.35x` vs prior H100 AlienServe baseline, up to `477.5 TFLOPS`):
     - Cold-start ready time (`Popen` to `/v1/models` 200): **8.81 s** (`Llama-3.1-8B` AWQ vs vLLM `82.01 s`) and **8.90 s** (`Qwen3-8B` AWQ vs vLLM `141.43 s`; **9.3x-15.9x** faster on the certified `3.5 MiB` binary; pre-wave BF16 **8.02 s** Qwen3 / **9.88 s** Llama-3.1 vs `70.01-96.67 s`, **8.1x-12.1x** faster) at **812-974 MB** host peak RSS (`839-888 MB` Llama-3.1 AWQ vs vLLM `4,429-4,452 MB`, **5.0x-5.3x** lower).
     - `Llama-3.1-8B` BF16 (**6/6**: 4 clear wins + 2 parity): `W1` **92.1 tok/s** (`+5.7%`), `W2_c16` **946.6** (`-0.6%` parity), `W2_c64` **1,900.1** (`+5.6%`), `W2_c128` **2,119.1** (`+3.7%`), `W3` **2,751.0 tok/s** (`+17.6%` vs SGLang `2,339.8`), `W4` **1,322.4** (`+0.1%` parity, TPOT p99 **28.75 ms**).
@@ -1639,8 +1639,8 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       so a linkable driver library or stub must exist at build time); passing `CUDA_LIBS=` builds the shared
       library with the direct CUDA Driver symbols left unresolved, for linking against a mock driver or host
       stub, and is not a standalone link.
-  - **[`AlienDiffusion`](ml-diffusion.md) (`3.24 MiB` zero-Python binary, `134/134` zero-spill `sm_80`+`sm_90a` kernels, `0/0/0/0` `compute-sanitizer`, `23` Lean 4 proofs, [`A100`](../bench/ml/diffusion/results.json) · [`H100`](../bench/ml/diffusion/results_h100.json)):** `DiT-XL/2` & `FLUX.1-lite-8B` CUDA inference sweeping **`6/6` (`100% #1`)** on Hopper H100 `sm_90a` vs faster of `torch.compile` `reduce-overhead`/`max-autotune` (**1.050x-1.221x**, closing `dit_256_b4_dpm25` at `139.52` vs `146.51 ms` = `1.050x`; `6/6` vs eager **1.489x-3.656x**), plus A100 `6/6` vs PyTorch 2.16 eager (**1.27x-8.58x**, up to **-4.94 GiB** VRAM) / `5/6` vs `torch.compile` (`dit_256_b4_dpm25` A100 `1.001x` `Active WIP`), **8.66x** faster autotuned cold start (`9.34 s` vs `80.88 s`), and **42.82 dB** `1024x1024` PSNR.
-  - **[`AlienEmbed`](ml-embed.md) (`0 B` KV cache, `32/32` zero-spill PTX kernels, [`bench/ml/embed/results.json`](../bench/ml/embed/results.json)):**
+  - **[`AlienDiffusion`](ml/ml-diffusion.md) (`3.24 MiB` zero-Python binary, `134/134` zero-spill `sm_80`+`sm_90a` kernels, `0/0/0/0` `compute-sanitizer`, `23` Lean 4 proofs, [`A100`](../bench/ml/diffusion/results.json) · [`H100`](../bench/ml/diffusion/results_h100.json)):** `DiT-XL/2` & `FLUX.1-lite-8B` CUDA inference sweeping **`6/6` (`100% #1`)** on Hopper H100 `sm_90a` vs faster of `torch.compile` `reduce-overhead`/`max-autotune` (**1.050x-1.221x**, closing `dit_256_b4_dpm25` at `139.52` vs `146.51 ms` = `1.050x`; `6/6` vs eager **1.489x-3.656x**), plus A100 `6/6` vs PyTorch 2.16 eager (**1.27x-8.58x**, up to **-4.94 GiB** VRAM) / `5/6` vs `torch.compile` (`dit_256_b4_dpm25` A100 `1.001x` `Active WIP`), **8.66x** faster autotuned cold start (`9.34 s` vs `80.88 s`), and **42.82 dB** `1024x1024` PSNR.
+  - **[`AlienEmbed`](ml/ml-embed.md) (`0 B` KV cache, `32/32` zero-spill PTX kernels, [`bench/ml/embed/results.json`](../bench/ml/embed/results.json)):**
     - Offline end-to-end throughput (`Qwen3-Embedding-0.6B`, `SigLIP2`, `Qwen3-VL-8B`): `Text-200` **891.8
       QPS** (**1.42x** `torch.compile`, **2.08x** `vLLM 0.35.0` at **43.4x** less HBM `1,594` vs
       `69,086 MB`), `Text-Mixed` **1,436.3 QPS** (**1.96x** `torch.compile`, **2.35x** vLLM, **7.23x**
@@ -1649,7 +1649,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       `Multimodal-Qwen3-VL-8B` **18.92 items/s** (**1.19x** vLLM at **3.88x** less HBM, **1.89x**
       HF-Sorted16).
     - Online HTTP/1.1 (`POST /v1/embeddings` vs live `vllm serve 0.35.0`, 0 errors): `Text-200 c=64` **680.8 QPS** (**1.50x**, p99 `117.8` vs `166.0 ms`, `32.3x` less HBM), `Text-Mixed c=64` **826.9 QPS** (**1.68x**, p50 `55.7` vs `125.8 ms`), `Text-200 c=1` **232.2 QPS** (**4.89x**, p50 `3.99` vs `20.54 ms` = **5.15x** lower latency), and `AE01` binary `c=64` **691.9 QPS** (p99 `104.6 ms`).
-  - **[`AlienFSM`](ml-fsm.md) (`100%` pure-`.aln` DPDA + thin CUDA logit-mask kernel, `15` core / `35` public Lean 4.36.0 proofs, [`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)):**
+  - **[`AlienFSM`](ml/ml-fsm.md) (`100%` pure-`.aln` DPDA + thin CUDA logit-mask kernel, `15` core / `35` public Lean 4.36.0 proofs, [`bench/ml/fsm/results.json`](../bench/ml/fsm/results.json)):**
     - CPU mask fill p50 (`V = 151,936`, Genoa): **0.151-0.220 us** native (**0.251-0.320 us** Python C-ext)
       across `S1..S5`, beating `xgrammar 0.2.9` (**6.7x-13.2x** native / **4.8x-9.0x** Python) and
       `llguidance 1.11.0` (**8.6x-247x** native / **6.2x-169x** Python), and beating hand-tuned `clang++ 23`
@@ -1980,7 +1980,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results/results_a100_multigpu.json), [ML Internals](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results/results_a100_multigpu.json), [ML Internals](internals/ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-a100-1-light.svg"><img src="assets/bench/ml/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
@@ -1990,7 +1990,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json),
-  [AlienDB Internals](db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware),
+  [AlienDB Internals](internals/db-internals.md#11-head-to-head-benchmarks-7-databases--mobile-hardware),
   [AlienDB Mobile results](../bench/db_mobile/results.json),
   [R2 mmap JSON](../bench/db_mobile/results_r2_mmap.json),
   [R2 vector JSON](../bench/db_mobile/results_r2_vector.json),
@@ -2051,7 +2051,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-4-light.svg"><img src="assets/bench/db/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
 </p>
 
-- **AlienWeb vs. C, Go & Node.js** ([raw JSON](../bench/web/results.json), [AlienWeb Internals](web-internals.md#benchmarks-and-tuning)):
+- **AlienWeb vs. C, Go & Node.js** ([raw JSON](../bench/web/results.json), [AlienWeb Internals](internals/web-internals.md#benchmarks-and-tuning)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-1-light.svg"><img src="assets/bench/web/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
@@ -2060,7 +2060,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/web/web-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/web/web-4-light.svg"><img src="assets/bench/web/web-4-light.svg" alt="AlienWeb W8a: HTTP + 10k KV (req/s)" width="390"></picture>
 </p>
 
-- **AlienDW vs. DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, chdb 4.5.1 & SQLite 3.53.1** ([raw JSON](../bench/dw/results.json), [AlienDW Internals](dw-internals.md#5-benchmarks)):
+- **AlienDW vs. DuckDB 2.0.1, Polars 2.2.0, DataFusion 55.0.0, chdb 4.5.1 & SQLite 3.53.1** ([raw JSON](../bench/dw/results.json), [AlienDW Internals](internals/dw-internals.md#5-benchmarks)):
   - Leads every query across all four interleaved quiet-core CPU suites (Core 1M, TPC-H SF1, ClickBench 1M, and Direct-on-Disk Parquet 6M):
     - **TPC-H SF1 (`T=8`, 22 queries):** **331.1 ms** total (**2.46x** DuckDB `2.0.1` `815.7 ms`, **3.63x** DataFusion `55.0.0` `1,201.8 ms`, every query **1.11x-7.85x** faster)
     - **ClickBench 1M (`T=8`, 13 queries):** **4.66 ms** total (**11.6x** faster than DuckDB `2.0.1` `54.3 ms`)
