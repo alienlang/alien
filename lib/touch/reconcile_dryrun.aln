@@ -100,14 +100,10 @@
                (let* ((p0 (car vn-ps))
                       (pid (ui/propstr-prop-id p0))
                       (sl (len (ui/propstr-val p0))))
-                 (cond
-                   ((fx= sl 0)
-                    (let ((na (fx+ acc (reset-cost 40 3))))
-                      (if (reset-cost-fits? na) (dry-run-loop profile is-child rest stk na) -1)))
-                   ((and (p/am-profile-prop-str-p profile pid) (fx<= sl 65535))
-                    (let ((na (fx+ acc (reset-cost (fx+ 49 sl) 4))))
-                      (if (reset-cost-fits? na) (dry-run-loop profile is-child rest stk na) -1)))
-                   (t -1)))
+                 (if (or (fx= sl 0) (and (p/am-profile-prop-str-p profile pid) (fx<= sl 65535)))
+                   (let ((na (fx+ acc (if (fx= sl 0) (reset-cost 40 3) (reset-cost (fx+ 49 sl) 4)))))
+                     (if (reset-cost-fits? na) (dry-run-loop profile is-child rest stk na) -1))
+                   -1))
                (let* ((is-tf (fx= kind (p/AM-VIEW-TEXT-FIELD)))
                       (base-add (fx+ (if is-child (reset-cost 40 3) (reset-cost 27 2))
                                      (if is-tf (reset-cost 20 2) 0)))
@@ -194,43 +190,29 @@
            (if (cost-fits-fast? na) (dryrun-binds-fast (cdr bs) na) -1)))))
 
   ;; Pure-register cost accumulation for a single leaf LayoutNode (zero ht array traffic).
-  ;; Fast-paths plain AM_VIEW_TEXT with 1 non-empty str prop and no scroll-info in a single add.
   (def validate-dryrun-leaf-cost ((ln lay/LayoutNode) (c0 i64)) -> i64
     (let* ((vn (lay/layoutnode-vnode ln))
            (kind (ui/vnode-kind vn)))
       (cond
         ((or (fx= kind 6) (fx= kind 9)) -2)
         ((fx< c0 0) -1)
-        ((and (fx= kind 4) (null (ui/vnode-props-i32 vn)) (null (ui/vnode-binds vn))
-              (res/none-p (lay/layoutnode-scroll-info ln)))
-         (let ((vn-ps (ui/vnode-props-str vn)))
-           (if (and (not (null vn-ps)) (null (cdr vn-ps)))
-             (let ((sl (len (ui/propstr-val (car vn-ps)))))
-               (if (fx> sl 65535)
-                 -1
-                 (let ((c5 (if (fx> sl 0) (fx+ c0 (fx+ 51380228 (fxshl sl 20))) (fx+ c0 41943043))))
-                   (if (cost-fits-fast? c5) c5 -1))))
-             (let* ((c1 (fx+ c0 41943043))
-                    (c3 (if (null vn-ps) c1 (dryrun-props-str-fast vn-ps c1))))
-               (if (cost-fits-fast? c3) c3 -1)))))
         (t
+         ;; Check after each one-op addition, so the op field cannot carry unseen; helpers pass a failed (-1) cost through.
          (let* ((c1 (fx+ c0 41943043))
-                (vn-pi (ui/vnode-props-i32 vn))
                 (vn-ps (ui/vnode-props-str vn))
-                (vn-bs (ui/vnode-binds vn))
-                (c2 (if (null vn-pi) c1 (dryrun-props-i32-fast vn-pi c1)))
-                (c3 (cond
-                      ((or (fx< c2 0) (null vn-ps)) c2)
+                (c2 (cond
+                      ((null vn-ps) c1)
                       ((null (cdr vn-ps))
                        (let ((sl (len (ui/propstr-val (car vn-ps)))))
                          (cond
                            ((fx> sl 65535) -1)
-                           ((fx> sl 0)
-                            (let ((na (fx+ c2 (fx+ (fxshl (fx+ 9 sl) 20) 1))))
-                              (if (cost-fits-fast? na) na -1)))
-                           (t c2))))
-                      (t (dryrun-props-str-fast vn-ps c2))))
-                (c4 (if (or (fx< c3 0) (null vn-bs)) c3 (dryrun-binds-fast vn-bs c3)))
+                           ((fx> sl 0) (let ((na (fx+ c1 (fx+ (fxshl (fx+ 9 sl) 20) 1)))) (if (cost-fits-fast? na) na -1)))
+                           (t c1))))
+                      (t (dryrun-props-str-fast vn-ps c1))))
+                (vn-pi (ui/vnode-props-i32 vn))
+                (c3 (if (null vn-pi) c2 (dryrun-props-i32-fast vn-pi c2)))
+                (vn-bs (ui/vnode-binds vn))
+                (c4 (if (null vn-bs) c3 (dryrun-binds-fast vn-bs c3)))
                 (c5 (match (lay/layoutnode-scroll-info ln)
                       ((res/None) c4)
                       ((res/Some si)

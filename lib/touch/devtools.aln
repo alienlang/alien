@@ -24,6 +24,21 @@
           devtools-snapshot-json devtools-export-tape-test devtools-inspector-html
           devtools-live-inspector-html)
 
+  ;; Arguments xs with each run of adjacent string literals and byte values joined.
+  (def- join-lits (xs)
+    (cond
+      ((null xs) nil)
+      ((fixnump (car xs)) (join-lits (cons (bytes-byte (car xs)) (cdr xs))))
+      ((null (cdr xs)) xs)
+      ((and (stringp (car xs)) (fixnump (cadr xs))) (join-lits (cons (cat (car xs) (bytes-byte (cadr xs))) (cddr xs))))
+      ((and (stringp (car xs)) (stringp (cadr xs))) (join-lits (cons (cat (car xs) (cadr xs)) (cddr xs))))
+      (t (cons (car xs) (join-lits (cdr xs))))))
+
+  ;; cat whose adjacent string literals are joined at macro-expansion time, so a template pays for one literal per hole.
+  (defmacro scat (&rest xs)
+    (let ((ys (join-lits xs)))
+      (if (null (cdr ys)) (car ys) (cons 'cat ys))))
+
   (def DEV-TAPE-MAX-TURNS () -> i64 64)
   (def DEV-BUDGET-120HZ-US () -> i64 8333)
   (def DEV-STATE-PRESERVED () -> i64 0)
@@ -88,16 +103,12 @@
     (if (< n 10) (fx+ 48 n) (fx+ 87 n)))
 
   ;; Join strings with separator in linear time via !strbuf (preserves empty elements).
-  (def- join-sep-go ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
+  (def- join-sep ((xs (list str)) (sep str) (first bool) (sb !strbuf)) -> str
     (if (null xs)
       (strbuf-to-str sb)
       (let* (((s1 !strbuf) (if first sb (strbuf-push-str! sb sep)))
              ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
-        (join-sep-go (cdr xs) sep nil s2))))
-
-  ;; Join a list of strings with a separator using linear-time !strbuf accumulation.
-  (def- join-sep ((xs (list str)) (sep str)) -> str
-    (join-sep-go xs sep t (strbuf-new 64)))
+        (join-sep (cdr xs) sep nil s2))))
 
   ;; Linear-time strict RFC 8259 + inline-<script>-safe JSON string escaper (escapes '"', '\', '<', controls < 32, U+2028/2029).
   (def- esc-loop ((txt str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -159,7 +170,7 @@
 
   (def- widgets-json ((ws (list DevWidgetBox)) (acc (list str))) -> str
     (if (null ws)
-      (cat "[" (join-sep (reverse acc) ",") "]")
+      (join-sep (reverse acc) "," t (strbuf-new 64))
       (let ((w (car ws)))
         (widgets-json (cdr ws)
                       (cons (cat "{\"id\":" (str (devwidgetbox-node-id w))
@@ -174,7 +185,7 @@
 
   (def- frames-json ((fs (list DevFrameSample)) (acc (list str))) -> str
     (if (null fs)
-      (cat "[" (join-sep (reverse acc) ",") "]")
+      (join-sep (reverse acc) "," t (strbuf-new 64))
       (let ((f (car fs)))
         (frames-json (cdr fs)
                      (cons (cat "{\"seq\":" (str (devframesample-seq f))
@@ -187,7 +198,7 @@
 
   (def- diffs-json ((ds (list DevStateDiff)) (acc (list str))) -> str
     (if (null ds)
-      (cat "[" (join-sep (reverse acc) ",") "]")
+      (join-sep (reverse acc) "," t (strbuf-new 64))
       (let ((d (car ds)))
         (diffs-json (cdr ds)
                     (cons (cat "{\"field\":" (jstr (devstatediff-field d))
@@ -198,7 +209,7 @@
 
   (def- tape-json ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
-      (cat "[" (join-sep (reverse acc) ",") "]")
+      (join-sep (reverse acc) "," t (strbuf-new 64))
       (let ((t1 (car ts)))
         (tape-json (cdr ts) (fx+ n 1)
                    (cons (cat "{\"turn\":" (str (devtapeturn-turn-idx t1))
@@ -211,18 +222,18 @@
 
   ;; Serialize DevSnapshot to strict JSON consumed by the browser DevTools companion.
   (def devtools-snapshot-json ((snap DevSnapshot)) -> str
-    (cat "{\"schema\":\"alien.touch.devtools.v1\""
+    (scat "{\"schema\":\"alien.touch.devtools.v1\""
          ",\"app\":" (jstr (devsnapshot-app snap))
          ",\"seq\":" (str (devsnapshot-seq snap))
          ",\"budget_120hz_us\":" (str (DEV-BUDGET-120HZ-US))
-         ",\"widgets\":" (widgets-json (devsnapshot-widgets snap) nil)
-         ",\"frames\":" (frames-json (devsnapshot-frames snap) nil)
-         ",\"state_diffs\":" (diffs-json (devsnapshot-diffs snap) nil)
-         ",\"tape\":" (tape-json (devsnapshot-tape snap) 0 nil) "}"))
+         ",\"widgets\":[" (widgets-json (devsnapshot-widgets snap) nil)
+         "],\"frames\":[" (frames-json (devsnapshot-frames snap) nil)
+         "],\"state_diffs\":[" (diffs-json (devsnapshot-diffs snap) nil)
+         "],\"tape\":[" (tape-json (devsnapshot-tape snap) 0 nil) "]}"))
 
   (def- tape-turn-lines ((ts (list DevTapeTurn)) (n i64) (acc (list str))) -> str
     (if (or (null ts) (>= n (DEV-TAPE-MAX-TURNS)))
-      (join-sep (reverse acc) "\n")
+      (join-sep (reverse acc) "\n" t (strbuf-new 64))
       (let ((t1 (car ts)))
         (tape-turn-lines (cdr ts) (fx+ n 1)
                          (cons (cat "      (list " (str (devtapeturn-ev-kind t1)) " "
@@ -235,8 +246,8 @@
   ;; Export recorded AmDevTape turns as a deterministic pure-Alien regression test snippet.
   (def devtools-export-tape-test ((app-name str) (turns (list DevTapeTurn))) -> str
     (let ((safe-app (aln-esc-loop app-name 0 (len app-name) (strbuf-new (fx+ (len app-name) 8))))
-          (body (if (null turns) "  nil" (cat "  (list\n" (tape-turn-lines turns 0 nil) ")"))))
-      (cat ";;; Auto-exported AlienTouch AmDevTape regression test for " safe-app "\n"
+          (body (if (null turns) "  nil" (scat "  (list\n" (tape-turn-lines turns 0 nil) ")"))))
+      (scat ";;; Auto-exported AlienTouch AmDevTape regression test for " safe-app "\n"
            "(def tape-regression-turns () -> (list (list i64))\n"
            body ")\n\n"
            "(def xa-cli-main () -> i64 !io\n"
@@ -246,83 +257,72 @@
 
   ;; Shared DevTools inspector HTML/CSS/JS renderer for static (live=nil) and polling HUD (live=t) modes.
   (def- devtools-html-common ((snap DevSnapshot) (live bool)) -> str
-    (let* ((j (devtools-snapshot-json snap))
-           (reg (jstr (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap))))
-           (title (if live "AlienTouch Live DevTools" "AlienTouch DevTools Inspector"))
-           (hdr-title (if live "AlienTouch Live DevTools" "AlienTouch DevTools"))
-           (css (if live
-                  (cat "body{margin:0;background:#0d1117;color:#e6edf3;font:13px/1.45 ui-monospace,SFMono-Regular,monospace}"
-                       "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
-                       ".tabs{display:flex;gap:8px;padding:8px 16px;border-bottom:1px solid #21262d;background:#161b22}"
-                       ".tabs button,.btn{background:#21262d;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
-                       ".tabs button.on,.btn.pri{background:#1f6feb;border-color:#388bfd}"
-                       "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
-                       ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d;cursor:pointer}"
-                       ".row.sel{background:#1f6feb33}.ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
-                       "svg.ov{width:100%;max-width:390px;height:240px;background:#010409;border:1px solid #30363d;border-radius:6px;display:block;margin-bottom:10px}"
-                       "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}")
-                  (cat "body{margin:0;background:#0d1117;color:#e6edf3;font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}"
-                       "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
-                       ".tabs{display:flex;gap:8px;padding:10px 16px;border-bottom:1px solid #21262d;flex-wrap:wrap}"
-                       "button{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
-                       "button.on{background:#1f6feb;border-color:#388bfd}"
-                       "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
-                       ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d}"
-                       ".bar{height:8px;background:#3fb950;border-radius:4px}.ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
-                       "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}")))
-           (js-head (if live
-                      (cat "let SNAP=" j ";const REG_ALN=" reg ";")
-                      (cat "const SNAP=" j ";const REG_ALN=" reg ";")))
-           (js-mid (if live
-                     (cat "let cur='tree',selId=0,tIdx=Math.max(0,SNAP.tape.length-1),scrubMsg='';"
-                          "function hdr(){document.getElementById('hdr').textContent=SNAP.app+' \\u00b7 seq #'+num(SNAP.seq)+' \\u00b7 LIVE 120 Hz (8.33 ms)';}"
-                          "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
-                          "function sel(id){selId=num(id);render();}"
-                          "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,num(v)));render();}"
-                          "async function replay(){try{const r=await fetch('/api/scrub?turn='+tIdx,{method:'POST'});scrubMsg=r.ok?('Replayed turn #'+tIdx):('Scrub err '+r.status);}catch(e){scrubMsg='Offline';}render();}"
-                          "function boxSvg(){const rects=SNAP.widgets.map(w=>{const x=Math.max(0,num(w.x)/16),y=Math.max(0,num(w.y)/16),wd=Math.max(1,num(w.w)/16),ht=Math.max(1,num(w.h)/16);"
-                          "const on=num(w.id)===selId;return '<rect x='+x+' y='+y+' width='+wd+' height='+ht+' fill=\"'+(on?'#388bfd44':'none')+'\" stroke=\"'+(on?'#58a6ff':'#3fb950')+'\" stroke-width='+(on?2:1)+'/>';}).join('');"
-                          "return '<svg class=ov viewBox=\"0 0 390 844\" preserveAspectRatio=\"xMidYMid meet\">'+rects+'</svg>';}"
-                          "function render(){hdr();const v=document.getElementById('view');if(cur==='tree'){"
-                          "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Overlay ('+SNAP.widgets.length+')</h3>'+boxSvg()+"
-                          "SNAP.widgets.map(w=>{const wid=num(w.id);return '<div class=\"row'+(wid===selId?' sel':'')+'\" onclick=\"sel('+wid+')\"><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,num(w.depth)))*2)+'#'+wid+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
-                          "'<span>('+(num(w.x)/16).toFixed(1)+','+(num(w.y)/16).toFixed(1)+') '+(num(w.w)/16).toFixed(1)+'x'+(num(w.h)/16).toFixed(1)+'pt</span></div>';}).join('')+'</div>';")
-                     (cat "document.getElementById('hdr').textContent=SNAP.app+' \\u00b7 seq #'+num(SNAP.seq)+' \\u00b7 120 Hz (8.33 ms)';"
-                          "let cur='tree',tIdx=Math.max(0,SNAP.tape.length-1);"
-                          "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
-                          "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,num(v)));render();}"
-                          "function render(){const v=document.getElementById('view');if(cur==='tree'){"
-                          "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox Bounds ('+SNAP.widgets.length+')</h3>'+"
-                          "SNAP.widgets.map(w=>'<div class=row><span>'+'&nbsp;'.repeat(Math.min(32,Math.max(0,num(w.depth)))*2)+'#'+num(w.id)+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
-                          "'<span>('+(num(w.x)/16).toFixed(1)+','+(num(w.y)/16).toFixed(1)+') '+(num(w.w)/16).toFixed(1)+'x'+(num(w.h)/16).toFixed(1)+'pt</span></div>').join('')+'</div>';"))))
-      (cat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
-           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-           "<title>" title "</title><style>" css "</style></head><body>"
-           "<header><strong>" hdr-title "</strong><span id=\"hdr\"></span></header>"
-           "<nav class=\"tabs\">"
-           "<button class=\"on\" onclick=\"tab('tree',this)\">Widget &amp; Box</button>"
-           "<button onclick=\"tab('perf',this)\">120 Hz &amp; Physics</button>"
-           "<button onclick=\"tab('diff',this)\">State AUTO_MIGRATE</button>"
-           "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
-           "<main id=\"view\"></main><script>" js-head
-           "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
-           "function num(v){const n=Number(v);return Number.isFinite(n)?Math.trunc(n):0;}"
-           js-mid
-           "}else if(cur==='perf'){"
-           "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"
-           "SNAP.frames.map(f=>'<div class=row><span>seq #'+num(f.seq)+' ['+esc(f.mode)+'] AMDP '+num(f.amdp_bytes)+'B · '+num(f.springs)+' springs</span>'+"
-           "'<span>'+(num(f.step_us)/1000).toFixed(2)+' ms ('+(num(f.budget_x10)/10).toFixed(1)+'%)</span></div>').join('')+'</div>';"
-           "}else if(cur==='diff'){"
-           "v.innerHTML='<div class=card><h3>Live State Auto-Migration Diff</h3>'+"
-           "SNAP.state_diffs.map(d=>'<div class=row><span>'+esc(d.field)+'</span><span class='+(d.status==='dropped'?'drop':d.status==='defaulted'?'warn':'ok')+'>'+esc(d.status)+': '+esc(d.before)+' -> '+esc(d.after)+'</span></div>').join('')+'</div>';"
-           "}else{const t=SNAP.tape[tIdx];"
-           "v.innerHTML='<div class=card><h3>Interactive 64-Turn AmDevTape Scrubber ('+SNAP.tape.length+' turns)</h3>'+"
-           "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
-           (if live "'<p><button class=\"btn pri\" onclick=\"replay()\">Rewind &amp; Replay Turn #'+tIdx+' on Device</button> <span>'+esc(scrubMsg)+'</span></p>'+" "")
-           "(t?'<p>Turn #'+num(t.turn)+': ev='+num(t.ev)+' node='+num(t.node)+' a0='+num(t.a0)+' a1='+num(t.a1)+' ts='+num(t.ts)+'ms</p>':'<p>No recorded turns.</p>')+"
-           "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
-           (if live "setInterval(async()=>{try{const r=await fetch('/api/snapshot',{cache:'no-store'});if(r.ok){const s=await r.json();if(s&&s.seq!==SNAP.seq){SNAP=s;render();}}}catch{}},250);" "")
-           "render();</script></body></html>\n")))
+    (scat "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+          "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+          "<title>" (if live "AlienTouch Live DevTools" "AlienTouch DevTools Inspector") "</title><style>"
+          "body{margin:0;background:#0d1117;color:#e6edf3;font:"
+          (if live "13px/1.45 ui-monospace,SFMono-Regular,monospace}" "14px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace}")
+          "header{padding:12px 16px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}"
+          ".tabs{display:flex;gap:8px;padding:"
+          (if live "8px 16px;border-bottom:1px solid #21262d;background:#161b22}.tabs button,.btn{background:#21262d"
+            "10px 16px;border-bottom:1px solid #21262d;flex-wrap:wrap}button{background:#161b22")
+          ";color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 12px;cursor:pointer}"
+          (if live ".tabs button.on,.btn.pri" "button.on") "{background:#1f6feb;border-color:#388bfd}"
+          "main{padding:16px}.card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:12px;margin-bottom:12px}"
+          ".row{display:flex;justify-content:space-between;padding:4px 6px;border-bottom:1px solid #21262d"
+          (if live ";cursor:pointer}.row.sel{background:#1f6feb33}" "}.bar{height:8px;background:#3fb950;border-radius:4px}")
+          ".ok{color:#3fb950}.warn{color:#d29922}.drop{color:#f85149}"
+          (if live (scat "svg.ov{width:100%;max-width:390px;height:240px;background:#010409;border:1px solid #30363d;"
+                         "border-radius:6px;display:block;margin-bottom:10px}") "")
+          "pre{background:#010409;padding:10px;border-radius:6px;overflow:auto}</style></head><body>"
+          "<header><strong>" (if live "AlienTouch Live DevTools" "AlienTouch DevTools") "</strong><span id=\"hdr\"></span></header>"
+          "<nav class=\"tabs\">"
+          "<button class=\"on\" onclick=\"tab('tree',this)\">Widget &amp; Box</button>"
+          "<button onclick=\"tab('perf',this)\">120 Hz &amp; Physics</button>"
+          "<button onclick=\"tab('diff',this)\">State AUTO_MIGRATE</button>"
+          "<button onclick=\"tab('tape',this)\">AmDevTape Scrubber</button></nav>"
+          "<main id=\"view\"></main><script>" (if live "let" "const") " SNAP=" (devtools-snapshot-json snap)
+          ";const REG_ALN=" (jstr (devtools-export-tape-test (devsnapshot-app snap) (devsnapshot-tape snap))) ";"
+          "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}"
+          "function num(v){const n=Number(v);return Number.isFinite(n)?Math.trunc(n):0;}"
+          (if live "let cur='tree',selId=0,tIdx=Math.max(0,SNAP.tape.length-1),scrubMsg='';function hdr(){" "")
+          "document.getElementById('hdr').textContent=SNAP.app+' \\u00b7 seq #'+num(SNAP.seq)+' \\u00b7 "
+          (if live "LIVE 120 Hz (8.33 ms)';}" "120 Hz (8.33 ms)';let cur='tree',tIdx=Math.max(0,SNAP.tape.length-1);")
+          "function tab(k,b){cur=k;document.querySelectorAll('.tabs button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render();}"
+          (if live "function sel(id){selId=num(id);render();}" "")
+          "function scrub(v){const hi=Math.max(0,SNAP.tape.length-1);tIdx=Math.max(0,Math.min(hi,num(v)));render();}"
+          (if live
+            (scat "async function replay(){try{const r=await fetch('/api/scrub?turn='+tIdx,{method:'POST'});scrubMsg=r.ok?('Replayed turn #'+tIdx):('Scrub err '+r.status);}catch(e){scrubMsg='Offline';}render();}"
+                  "function boxSvg(){const rects=SNAP.widgets.map(w=>{const x=Math.max(0,num(w.x)/16),y=Math.max(0,num(w.y)/16),wd=Math.max(1,num(w.w)/16),ht=Math.max(1,num(w.h)/16);"
+                  "const on=num(w.id)===selId;return '<rect x='+x+' y='+y+' width='+wd+' height='+ht+' fill=\"'+(on?'#388bfd44':'none')+'\" stroke=\"'+(on?'#58a6ff':'#3fb950')+'\" stroke-width='+(on?2:1)+'/>';}).join('');"
+                  "return '<svg class=ov viewBox=\"0 0 390 844\" preserveAspectRatio=\"xMidYMid meet\">'+rects+'</svg>';}"
+                  "function render(){hdr();")
+            "function render(){")
+          "const v=document.getElementById('view');if(cur==='tree'){"
+          "v.innerHTML='<div class=card><h3>Widget Tree &amp; q4 Flexbox " (if live "Overlay" "Bounds") " ('+SNAP.widgets.length+')</h3>'+"
+          (if live
+            (scat "boxSvg()+SNAP.widgets.map(w=>{const wid=num(w.id);"
+                  "return '<div class=\"row'+(wid===selId?' sel':'')+'\" onclick=\"sel('+wid+')\"><span>")
+            "SNAP.widgets.map(w=>'<div class=row><span>")
+          "'+'&nbsp;'.repeat(Math.min(32,Math.max(0,num(w.depth)))*2)+'#'+" (if live "wid" "num(w.id)")
+          "+' '+esc(w.kind)+(w.key?' ['+esc(w.key)+']':'')+'</span>'+"
+          "'<span>('+(num(w.x)/16).toFixed(1)+','+(num(w.y)/16).toFixed(1)+') '+(num(w.w)/16).toFixed(1)+'x'+(num(w.h)/16).toFixed(1)+'pt</span></div>'"
+          (if live ";}" "") ").join('')+'</div>';"
+          "}else if(cur==='perf'){"
+          "v.innerHTML='<div class=card><h3>120 Hz Frame &amp; am_anim Physics Telemetry</h3>'+"
+          "SNAP.frames.map(f=>'<div class=row><span>seq #'+num(f.seq)+' ['+esc(f.mode)+'] AMDP '+num(f.amdp_bytes)+'B " 194 183 " '+num(f.springs)+' springs</span>'+"
+          "'<span>'+(num(f.step_us)/1000).toFixed(2)+' ms ('+(num(f.budget_x10)/10).toFixed(1)+'%)</span></div>').join('')+'</div>';"
+          "}else if(cur==='diff'){"
+          "v.innerHTML='<div class=card><h3>Live State Auto-Migration Diff</h3>'+"
+          "SNAP.state_diffs.map(d=>'<div class=row><span>'+esc(d.field)+'</span><span class='+(d.status==='dropped'?'drop':d.status==='defaulted'?'warn':'ok')+'>'+esc(d.status)+': '+esc(d.before)+' -> '+esc(d.after)+'</span></div>').join('')+'</div>';"
+          "}else{const t=SNAP.tape[tIdx];"
+          "v.innerHTML='<div class=card><h3>Interactive 64-Turn AmDevTape Scrubber ('+SNAP.tape.length+' turns)</h3>'+"
+          "'<input type=range min=0 max='+Math.max(0,SNAP.tape.length-1)+' value='+tIdx+' oninput=\"scrub(this.value)\" style=\"width:100%\">'+"
+          (if live "'<p><button class=\"btn pri\" onclick=\"replay()\">Rewind &amp; Replay Turn #'+tIdx+' on Device</button> <span>'+esc(scrubMsg)+'</span></p>'+" "")
+          "(t?'<p>Turn #'+num(t.turn)+': ev='+num(t.ev)+' node='+num(t.node)+' a0='+num(t.a0)+' a1='+num(t.a1)+' ts='+num(t.ts)+'ms</p>':'<p>No recorded turns.</p>')+"
+          "'<h4>Exported Pure-Alien Regression Test (.aln)</h4><pre>'+esc(REG_ALN)+'</pre></div>';}}"
+          (if live "setInterval(async()=>{try{const r=await fetch('/api/snapshot',{cache:'no-store'});if(r.ok){const s=await r.json();if(s&&s.seq!==SNAP.seq){SNAP=s;render();}}}catch{}},250);" "")
+          "render();</script></body></html>\n"))
 
   ;; Emit a self-contained zero-CDN responsive HTML/CSS/JS AlienTouch DevTools companion page.
   ;; Every JSON string already escapes '<' as \u003c and U+2028/2029, neutralizing </script> and <!-- breakouts.

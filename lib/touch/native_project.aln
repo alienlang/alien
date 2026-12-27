@@ -3,6 +3,7 @@
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn.
 (module touch.native_project
   (import touch.aot_native_common :as nc)
+  (import common_util :as _cu)
   (export ProjectFile make-projectfile projectfile-p
           projectfile-path projectfile-content ProjectResult ProjOk ProjErr proj-ok? proj-err?
           proj-ok-files proj-err-code proj-err-msg validate-rel-path pkg-to-path
@@ -21,53 +22,36 @@
   (def proj-err-code ((r ProjectResult)) -> i64 (match r ((ProjOk _) 0) ((ProjErr c _) c)))
   ;; Extract diagnostic message from ProjErr.
   (def proj-err-msg ((r ProjectResult)) -> str (match r ((ProjOk _) "") ((ProjErr _ m) m)))
-  ;; Return true iff every character in one path segment is safe and non-traversal.
-  (def- valid-seg? ((seg str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((c (byte seg i)))
-        (if (or (fx= c 0) (fx= c 47) (fx= c 92) (fx< c 32) (fx= c 127)) nil (valid-seg? seg (fx+ i 1) n)))))
-  ;; Check dot-segment and slash-separated relative path safety.
+  ;; Scan p from byte i of the segment starting at seg-start, treating the end as a closing slash: no empty, '.' or '..'
+  ;; segment and no backslash or control byte.
   (def- validate-rel-loop ((p str) (i i64) (n i64) (seg-start i64)) -> bool
-    (if (fx>= i n)
-      (if (fx>= seg-start n) nil
-        (let ((seg (sub p seg-start n)))
-          (and (not (equal seg ".")) (not (equal seg "..")) (valid-seg? seg 0 (len seg)))))
-      (let ((c (byte p i)))
-        (cond ((or (fx= c 0) (fx= c 92) (fx< c 32) (fx= c 127)) nil)
-          ((fx= c 47)
-           (if (fx= i seg-start) nil
-             (let ((seg (sub p seg-start i)))
-               (if (or (equal seg ".") (equal seg "..")) nil (validate-rel-loop p (fx+ i 1) n (fx+ i 1))))))
-          (t (validate-rel-loop p (fx+ i 1) n seg-start))))))
+    (let ((c (if (fx>= i n) 47 (byte p i))))
+      (cond ((or (fx< c 32) (fx= c 92) (fx= c 127)) nil)
+        ((fx= c 47)
+         (let ((seg (sub p seg-start i)))
+           (cond ((or (equal seg "") (equal seg ".") (equal seg "..")) nil) ((fx>= i n) t)
+             (t (validate-rel-loop p (fx+ i 1) n (fx+ i 1))))))
+        (t (validate-rel-loop p (fx+ i 1) n seg-start)))))
   ;; Validate a strict relative path (no leading/trailing slash, no '.'/'..', no backslash/NUL).
-  (def validate-rel-path ((p str)) -> bool
-    (let ((n (len p))) (and (fx> n 0) (fx<= n 1024) (not (fx= (byte p 0) 47)) (validate-rel-loop p 0 n 0))))
+  (def validate-rel-path ((p str)) -> bool (and (fx<= (len p) 1024) (validate-rel-loop p 0 (len p) 0)))
   ;; Convert a validated dotted package name into a slash-separated directory path.
   (def- pkg-to-path-loop ((pkg str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
       (let ((c (byte pkg i))) (pkg-to-path-loop pkg (fx+ i 1) n (strbuf-push-byte! sb (if (fx= c 46) 47 c))))))
   ;; Convert a dotted Kotlin package name (e.g. com.example.app) into com/example/app.
   (def pkg-to-path ((pkg str)) -> str (pkg-to-path-loop pkg 0 (len pkg) (strbuf-new (len pkg))))
-  ;; Lowercase ASCII helper for default bundle IDs.
-  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n) (strbuf-to-str sb)
-      (let ((c (byte s i)))
-        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))))))
-  ;; Lowercase ASCII characters in s.
-  (def- ascii-lower ((s str)) -> str (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
-  ;; Lexicographic unsigned byte comparison a <= b.
-  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
-    (cond ((fx>= i na) t) ((fx>= i nb) nil)
-      (t
-       (let ((ca (byte a i)) (cb (byte b i)))
-         (cond ((fx< ca cb) t) ((fx> ca cb) nil) (t (str-le-loop a b (fx+ i 1) na nb)))))))
-  ;; Return true iff string a is lexicographically <= string b.
-  (def- str-le? ((a str) (b str)) -> bool (str-le-loop a b 0 (len a) (len b)))
+  ;; Lowercase the ASCII bytes s[i..n) into sb.
+  (def- ascii-lower ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (ascii-lower s (fx+ i 1) n (strbuf-push-byte! sb (_cu/lower (byte s i))))))
+  ;; Lexicographic unsigned byte comparison a <= b from byte i.
+  (def- str-le? ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len a)) t) ((fx>= i (len b)) nil)
+      ((fx= (byte a i) (byte b i)) (str-le? a b (fx+ i 1))) (t (fx< (byte a i) (byte b i)))))
   ;; Merge two ascending-sorted ProjectFile lists stably in O(|a| + |b|).
   (def- merge-proj-acc ((a (list ProjectFile)) (b (list ProjectFile))
                         (rev (list ProjectFile))) -> (list ProjectFile)
     (cond ((null a) (append (reverse rev) b)) ((null b) (append (reverse rev) a))
-      ((str-le? (projectfile-path (car a)) (projectfile-path (car b)))
+      ((str-le? (projectfile-path (car a)) (projectfile-path (car b)) 0)
        (merge-proj-acc (cdr a) b (cons (car a) rev)))
       (t (merge-proj-acc a (cdr b) (cons (car b) rev)))))
   ;; One pairwise bottom-up merge pass over sorted runs in O(N).
@@ -82,189 +66,143 @@
   ;; Wrap each ProjectFile in a singleton sorted run.
   (def- init-proj-runs ((fs (list ProjectFile)) (acc (list (list ProjectFile)))) -> (list (list ProjectFile))
     (if (null fs) (reverse acc) (init-proj-runs (cdr fs) (cons (list (car fs)) acc))))
-  ;; Sort ProjectFile list deterministically by ascending ASCII path in O(N log N).
-  (def- sort-proj-files ((fs (list ProjectFile)) (_acc (list ProjectFile))) -> (list ProjectFile)
-    (merge-runs-all (init-proj-runs fs nil)))
+  ;; ProjOk of the files sorted deterministically by ascending ASCII path in O(N log N).
+  (def- sort-proj-files ((fs (list ProjectFile))) -> ProjectResult
+    (ProjOk (merge-runs-all (init-proj-runs fs nil))))
   ;; Build Package.swift manifest for Swift 6 library or executable target.
   (def- swift-package-manifest ((app-name str) (headless bool)) -> str
     (let ((tgt-kind (if headless "executableTarget" "target"))
-          (res-line (if headless "" "      resources: [.copy(\"Resources\")],\n"))
-          (prod (if headless (cat "    .executable(name: \"" app-name "\", targets: [\"" app-name "\"])")
-                  (cat "    .library(name: \"" app-name "\", targets: [\"" app-name "\"])"))))
-      (cat "// swift-tools-version: 6.0\n" "import PackageDescription\n\n"
-           "let package = Package(\n" "  name: \"" app-name "\",\n"
-           "  platforms: [.iOS(.v17), .macOS(.v14)],\n" "  products: [\n" prod "\n  ],\n"
-           "  targets: [\n" "    ." tgt-kind "(\n"
-           "      name: \"" app-name "\",\n" "      path: \"Sources/" app-name "\",\n"
-           res-line "      swiftSettings: [.swiftLanguageMode(.v6)]\n" "    )\n" "  ]\n" ")\n")))
+          (res-line (if headless "" "      resources: [.copy(\"Resources\")],\n")))
+      (cat "// swift-tools-version: 6.0\nimport PackageDescription\n\nlet package = Package(\n  name: \"" app-name "\",
+  platforms: [.iOS(.v17), .macOS(.v14)],\n  products: [
+    ." (if headless "executable" "library") "(name: \"" app-name "\", targets: [\"" app-name "\"])\n  ],\n  targets: [\n    ." tgt-kind "(\n      name: \"" app-name "\",
+      path: \"Sources/" app-name "\",\n"
+           res-line "      swiftSettings: [.swiftLanguageMode(.v6)]\n    )\n  ]\n)\n")))
   ;; Build XcodeGen project.yml for standalone ejected iOS 17+ SwiftUI apps.
   (def- swift-xcodegen-yml ((app-name str) (bundle-id str) (release bool)) -> str
     (let ((opt-level (if release "-O" "-Onone")))
-      (cat "name: " app-name "\n" "options:\n" "  bundleIdPrefix: com.example\n" "  deploymentTarget:\n"
-           "    iOS: \"17.0\"\n" "settings:\n" "  base:\n" "    SWIFT_VERSION: \"6.0\"\n"
-           "    SWIFT_STRICT_CONCURRENCY: complete\n" "    ENABLE_USER_SCRIPT_SANDBOXING: YES\n"
-           "    OTHER_SWIFT_FLAGS: \"" opt-level "\"\n" "targets:\n" "  " app-name ":\n" "    type: application\n"
-           "    platform: iOS\n" "    sources:\n"
-           "      - path: Sources/" app-name "\n" "      - path: Sources/" app-name "/Resources/assets\n"
-           "        buildPhase: resources\n" "        type: folder\n" "    info:\n" "      path: Resources/Info.plist\n"
-           "    settings:\n" "      base:\n"
-           "        PRODUCT_BUNDLE_IDENTIFIER: " bundle-id "\n" "        TARGETED_DEVICE_FAMILY: \"1,2\"\n"
-           "        GENERATE_INFOPLIST_FILE: NO\n")))
+      (cat "name: " app-name "\noptions:\n  bundleIdPrefix: com.example\n  deploymentTarget:\n    iOS: \"17.0\"\nsettings:
+  base:\n    SWIFT_VERSION: \"6.0\"\n    SWIFT_STRICT_CONCURRENCY: complete\n    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    OTHER_SWIFT_FLAGS: \"" opt-level "\"\ntargets:\n  " app-name ":\n    type: application\n    platform: iOS\n    sources:
+      - path: Sources/" app-name "\n      - path: Sources/" app-name "/Resources/assets\n        buildPhase: resources
+        type: folder\n    info:\n      path: Resources/Info.plist\n    settings:\n      base:
+        PRODUCT_BUNDLE_IDENTIFIER: " bundle-id "\n        TARGETED_DEVICE_FAMILY: \"1,2\"\n        GENERATE_INFOPLIST_FILE: NO\n")))
   ;; Build minimal Info.plist for standalone iOS 17+ SwiftUI application.
   (def- swift-info-plist ((app-name str) (bundle-id str)) -> str
-    (cat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-         "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
-         "<plist version=\"1.0\">\n" "<dict>\n" "  <key>CFBundleDevelopmentRegion</key><string>en</string>\n"
-         "  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>\n"
-         "  <key>CFBundleIdentifier</key><string>" bundle-id "</string>\n"
-         "  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n"
-         "  <key>CFBundleName</key><string>" app-name "</string>\n"
-         "  <key>CFBundlePackageType</key><string>APPL</string>\n"
-         "  <key>CFBundleShortVersionString</key><string>1.0</string>\n"
-         "  <key>CFBundleVersion</key><string>1</string>\n" "  <key>UIApplicationSceneManifest</key>\n"
-         "  <dict>\n" "    <key>UIApplicationSupportsMultipleScenes</key><false/>\n"
-         "  </dict>\n" "  <key>UILaunchScreen</key><dict/>\n" "</dict>\n" "</plist>\n"))
-  ;; Return true iff prefix pat matches txt starting at byte 0 in O(|pat|).
-  (def- has-prefix-loop ((txt str) (pat str) (j i64) (pn i64)) -> bool
-    (cond ((fx>= j pn) t) ((not (fx= (byte txt j) (byte pat j))) nil)
-          (t (has-prefix-loop txt pat (fx+ j 1) pn))))
-  ;; Unspoofable byte-0 sentinel prefix check (user string literals can never appear at byte 0).
-  (def- str-prefix? ((txt str) (pat str)) -> bool
-    (let ((pn (len pat))) (if (fx> pn (len txt)) nil (has-prefix-loop txt pat 0 pn))))
+    (cat "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">\n<dict>\n  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>\n  <key>CFBundleIdentifier</key><string>" bundle-id "</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>\n  <key>CFBundleName</key><string>" app-name "</string>
+  <key>CFBundlePackageType</key><string>APPL</string>\n  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>\n  <key>UIApplicationSceneManifest</key>\n  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>\n  </dict>\n  <key>UILaunchScreen</key><dict/>\n</dict>\n</plist>\n"))
   ;; Build SwiftUI @main App wrapper for standalone ejected iOS apps (direct-native omits Store).
   (def- swift-app-entry ((app-name str) (direct? bool)) -> str
-    (if direct?
-      (cat "#if canImport(SwiftUI)\nimport SwiftUI\n\n@main\n"
-           "public struct " app-name "App: App {\n  public init() {}\n\n  public var body: some Scene {\n"
-           "    WindowGroup {\n      " app-name "DirectView()\n    }\n  }\n}\n#endif\n")
-      (cat "#if canImport(SwiftUI)\n" "import SwiftUI\n" "#if canImport(Foundation)\n" "import Foundation\n"
-           "#endif\n\n" "@main\n"
-           "public struct " app-name "App: App {\n" "  #if SWIFT_PACKAGE && canImport(Foundation)\n"
-           "  private let store = " app-name "Store(resourceBundle: Bundle.module)\n" "  #else\n"
-           "  private let store = " app-name "Store()\n" "  #endif\n\n"
-           "  public init() {}\n\n" "  public var body: some Scene {\n"
-           "    WindowGroup {\n" "      " app-name "RootView(store: store)\n" "    }\n" "  }\n" "}\n" "#endif\n")))
+    (cat "#if canImport(SwiftUI)\nimport SwiftUI\n" (if direct? "" "#if canImport(Foundation)\nimport Foundation\n#endif\n")
+         "\n@main\npublic struct " app-name "App: App {\n"
+         (if direct? ""
+           (cat "  #if SWIFT_PACKAGE && canImport(Foundation)
+  private let store = " app-name "Store(resourceBundle: Bundle.module)\n  #else\n  private let store = " app-name "Store()\n  #endif\n\n"))
+         "  public init() {}\n
+  public var body: some Scene {\n    WindowGroup {\n      " app-name (if direct? "DirectView()" "RootView(store: store)")
+         "\n    }\n  }\n}\n#endif\n"))
   ;; Build README for ejected standalone SwiftUI project.
   (def- swift-eject-readme ((app-name str)) -> str
-    (cat "# " app-name " (Standalone Swift 6 + SwiftUI)\n\n"
-         "This directory is a standalone Swift 6 + SwiftUI project generated by AlienTouch.\n"
-         "It carries zero Alien runtime dependency and compiles directly with SwiftPM or Xcode 16+.\n\n"
-         "- Build Swift package: `swift build`\n" "- Generate Xcode project: `xcodegen generate`\n"))
+    (cat "# " app-name " (Standalone Swift 6 + SwiftUI)\n
+This directory is a standalone Swift 6 + SwiftUI project generated by AlienTouch.
+It carries zero Alien runtime dependency and compiles directly with SwiftPM or Xcode 16+.\n
+- Build Swift package: `swift build`\n- Generate Xcode project: `xcodegen generate`\n"))
   ;; Emit deterministic SwiftUI project file map with explicit direct-native entry selection.
   (def emit-swift-project-ex ((app-name str) (swift-src str) (eject bool)
                               (headless bool) (release bool) (direct? bool)) -> ProjectResult
     (match (nc/validate-app-name app-name) ((nc/ValErr code msg) (ProjErr code msg))
       ((nc/ValOk)
-       (let* ((bundle-id (cat "com.example." (ascii-lower app-name)))
-              (gen-path (cat "Sources/" app-name "/" app-name "Generated.swift"))
-              (base
-                (if headless
-                  (list (make-projectfile gen-path swift-src)
-                        (make-projectfile "Package.swift" (swift-package-manifest app-name headless)))
-                  (list (make-projectfile gen-path swift-src)
-                        (make-projectfile (cat "Sources/" app-name "/Resources/assets/.keep") "")
-                        (make-projectfile "Package.swift" (swift-package-manifest app-name headless))))))
-         (if (or (not eject) headless) (ProjOk (sort-proj-files base nil))
-           (let ((extra (list (make-projectfile (cat "Sources/" app-name "/" app-name "App.swift")
-                                                (swift-app-entry app-name direct?))
-                              (make-projectfile "project.yml" (swift-xcodegen-yml app-name bundle-id release))
-                              (make-projectfile "Resources/Info.plist" (swift-info-plist app-name bundle-id))
-                              (make-projectfile "README.md" (swift-eject-readme app-name)))))
-             (ProjOk (sort-proj-files (append base extra) nil))))))))
+       (let* ((dir (cat "Sources/" app-name "/"))
+              (base (list (make-projectfile (cat dir app-name "Generated.swift") swift-src)
+                          (make-projectfile "Package.swift" (swift-package-manifest app-name headless)))))
+         (sort-proj-files
+           (if headless base
+             (cons (make-projectfile (cat dir "Resources/assets/.keep") "")
+               (if (not eject) base
+                 (let ((bundle-id (cat "com.example." (ascii-lower app-name 0 (len app-name) (strbuf-new (len app-name))))))
+                   (append base
+                     (list (make-projectfile (cat dir app-name "App.swift") (swift-app-entry app-name direct?))
+                           (make-projectfile "project.yml" (swift-xcodegen-yml app-name bundle-id release))
+                           (make-projectfile "Resources/Info.plist" (swift-info-plist app-name bundle-id))
+                           (make-projectfile "README.md" (swift-eject-readme app-name)))))))))))))
   ;; Emit deterministic SwiftUI project file map (detects standalone direct-native via byte-0 header).
   (def emit-swift-project ((app-name str) (swift-src str) (eject bool)
                            (headless bool) (release bool)) -> ProjectResult
     (emit-swift-project-ex app-name swift-src eject headless release
-                           (str-prefix? swift-src "// alien-touch-direct-native: standalone\n")))
+                           (string-eq-at swift-src 0 "// alien-touch-direct-native: standalone\n")))
   ;; Build Android Gradle settings.gradle.kts for ejected Compose apps.
   (def- kotlin-settings-gradle ((app-name str)) -> str
-    (cat "pluginManagement {\n" "  repositories {\n" "    google()\n" "    mavenCentral()\n"
-         "    gradlePluginPortal()\n" "  }\n" "}\n" "dependencyResolutionManagement {\n"
-         "  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n" "  repositories {\n"
-         "    google()\n" "    mavenCentral()\n" "  }\n" "}\n"
-         "rootProject.name = \"" app-name "\"\n" "include(\":app\")\n"))
+    (cat "pluginManagement {\n  repositories {\n    google()\n    mavenCentral()\n    gradlePluginPortal()\n  }\n}
+dependencyResolutionManagement {\n  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n  repositories {\n    google()
+    mavenCentral()\n  }\n}\nrootProject.name = \"" app-name "\"\ninclude(\":app\")\n"))
   ;; Build top-level Gradle build.gradle.kts.
   (def- kotlin-root-gradle () -> str
-    (cat "plugins {\n" "  id(\"com.android.application\") version \"8.7.3\" apply false\n"
-         "  id(\"org.jetbrains.kotlin.android\") version \"2.1.21\" apply false\n"
-         "  id(\"org.jetbrains.kotlin.plugin.compose\") version \"2.1.21\" apply false\n" "}\n"))
+    (cat "plugins {\n  id(\"com.android.application\") version \"8.7.3\" apply false
+  id(\"org.jetbrains.kotlin.android\") version \"2.1.21\" apply false
+  id(\"org.jetbrains.kotlin.plugin.compose\") version \"2.1.21\" apply false\n}\n"))
   ;; Build app/build.gradle.kts targeting Android SDK 35 and Jetpack Compose M3.
   (def- kotlin-app-gradle ((pkg str) (release bool)) -> str
     (let ((minify (if release "true" "false")))
-      (cat "plugins {\n" "  id(\"com.android.application\")\n"
-           "  id(\"org.jetbrains.kotlin.android\")\n" "  id(\"org.jetbrains.kotlin.plugin.compose\")\n"
-           "}\n\n" "android {\n" "  namespace = \"" pkg "\"\n" "  compileSdk = 35\n"
-           "  defaultConfig {\n" "    applicationId = \"" pkg "\"\n" "    minSdk = 26\n" "    targetSdk = 35\n"
-           "    versionCode = 1\n" "    versionName = \"1.0\"\n" "  }\n" "  buildTypes {\n"
-           "    release {\n" "      isMinifyEnabled = " minify "\n" "      isShrinkResources = " minify "\n"
-           "      proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n"
-           "    }\n" "  }\n" "  compileOptions {\n" "    sourceCompatibility = JavaVersion.VERSION_21\n"
-           "    targetCompatibility = JavaVersion.VERSION_21\n" "  }\n"
-           "  kotlinOptions { jvmTarget = \"21\" }\n" "  buildFeatures { compose = true }\n" "}\n\n" "dependencies {\n"
-           "  val composeBom = platform(\"androidx.compose:compose-bom:2025.02.00\")\n" "  implementation(composeBom)\n"
-           "  implementation(\"androidx.activity:activity-compose:1.9.3\")\n"
-           "  implementation(\"androidx.compose.ui:ui\")\n"
-           "  implementation(\"androidx.compose.foundation:foundation\")\n"
-           "  implementation(\"androidx.compose.material3:material3\")\n"
-           "  implementation(\"androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7\")\n"
-           "  implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0\")\n" "}\n")))
+      (cat "plugins {\n  id(\"com.android.application\")\n  id(\"org.jetbrains.kotlin.android\")
+  id(\"org.jetbrains.kotlin.plugin.compose\")\n}\n\nandroid {\n  namespace = \"" pkg "\"\n  compileSdk = 35\n  defaultConfig {
+    applicationId = \"" pkg "\"\n    minSdk = 26\n    targetSdk = 35\n    versionCode = 1\n    versionName = \"1.0\"\n  }
+  buildTypes {\n    release {\n      isMinifyEnabled = " minify "\n      isShrinkResources = " minify "
+      proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")\n    }\n  }
+  compileOptions {\n    sourceCompatibility = JavaVersion.VERSION_21\n    targetCompatibility = JavaVersion.VERSION_21\n  }
+  kotlinOptions { jvmTarget = \"21\" }\n  buildFeatures { compose = true }\n}\n\ndependencies {
+  val composeBom = platform(\"androidx.compose:compose-bom:2025.02.00\")\n  implementation(composeBom)
+  implementation(\"androidx.activity:activity-compose:1.9.3\")\n  implementation(\"androidx.compose.ui:ui\")
+  implementation(\"androidx.compose.foundation:foundation\")\n  implementation(\"androidx.compose.material3:material3\")
+  implementation(\"androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7\")
+  implementation(\"org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0\")\n}\n")))
   ;; Build gradle.properties with AndroidX and non-transitive R classes.
   (def- kotlin-gradle-props () -> str
-    (cat "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\n" "android.useAndroidX=true\n"
-         "android.nonTransitiveRClass=true\n" "kotlin.code.style=official\n"))
+    (cat "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.nonTransitiveRClass=true
+kotlin.code.style=official\n"))
   ;; Build minimal ProGuard/R8 rules preserving MainActivity.
   (def- kotlin-proguard ((pkg str)) -> str (cat "-keep class " pkg ".MainActivity { *; }\n"))
   ;; Build AndroidManifest.xml for standalone Jetpack Compose application.
   (def- kotlin-manifest ((app-name str)) -> str
-    (cat "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-         "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n"
-         "  <application android:label=\"" app-name "\" android:supportsRtl=\"true\">\n"
-         "    <activity android:name=\".MainActivity\" android:exported=\"true\">\n" "      <intent-filter>\n"
-         "        <action android:name=\"android.intent.action.MAIN\" />\n"
-         "        <category android:name=\"android.intent.category.LAUNCHER\" />\n" "      </intent-filter>\n"
-         "    </activity>\n" "  </application>\n" "</manifest>\n"))
+    (cat "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">
+  <application android:label=\"" app-name "\" android:supportsRtl=\"true\">
+    <activity android:name=\".MainActivity\" android:exported=\"true\">\n      <intent-filter>
+        <action android:name=\"android.intent.action.MAIN\" />
+        <category android:name=\"android.intent.category.LAUNCHER\" />\n      </intent-filter>\n    </activity>
+  </application>\n</manifest>\n"))
   ;; Return true iff emitted <AppName>Ui.kt carries the unspoofable byte-0 direct-native sentinel header.
   (def- kt-has-direct-view? ((files (list ProjectFile)) (app-name str)) -> bool
     (if (null files) nil
       (let ((f (car files)))
         (if (equal (projectfile-path f) (cat app-name "Ui.kt"))
-          (str-prefix? (projectfile-content f) "// alien-touch-direct-native: kotlin-ui\n")
+          (string-eq-at (projectfile-content f) 0 "// alien-touch-direct-native: kotlin-ui\n")
           (kt-has-direct-view? (cdr files) app-name)))))
   ;; Build standalone MainActivity.kt mounting DirectView (with native SDK 35 insets) or AppEntry.
   (def- kotlin-main-activity ((app-name str) (pkg str) (direct? bool)) -> str
-    (if direct?
-      (cat "package " pkg "\n\n" "import android.os.Build\n" "import android.os.Bundle\n"
-           "import android.view.View\n" "import android.view.WindowInsets\n"
-           "import androidx.activity.ComponentActivity\n" "import androidx.activity.compose.setContent\n"
-           "import androidx.compose.material3.MaterialTheme\n\n" "class MainActivity : ComponentActivity() {\n"
-           "  override fun onCreate(savedInstanceState: Bundle?) {\n" "    super.onCreate(savedInstanceState)\n"
-           "    setContent {\n" "      MaterialTheme {\n" "        " app-name "DirectView()\n" "      }\n" "    }\n"
-           "    val root = findViewById<View>(android.R.id.content)\n"
-           "    root.setOnApplyWindowInsetsListener { v, wi ->\n"
-           "      if (Build.VERSION.SDK_INT >= 30) {\n"
-           "        val i = wi.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())\n"
-           "        v.setPadding(i.left, i.top, i.right, i.bottom)\n"
-           "      } else {\n"
-           "        @Suppress(\"DEPRECATION\")\n"
-           "        v.setPadding(wi.systemWindowInsetLeft, wi.systemWindowInsetTop, wi.systemWindowInsetRight, wi.systemWindowInsetBottom)\n"
-           "      }\n"
-           "      wi\n"
-           "    }\n"
-           "    root.requestApplyInsets()\n"
-           "  }\n" "}\n")
-      (cat "package " pkg "\n\n" "import android.os.Bundle\n"
-           "import androidx.activity.ComponentActivity\n" "import androidx.activity.compose.setContent\n"
-           "import androidx.compose.material3.MaterialTheme\n\n" "class MainActivity : ComponentActivity() {\n"
-           "  override fun onCreate(savedInstanceState: Bundle?) {\n" "    super.onCreate(savedInstanceState)\n"
-           "    setContent {\n" "      MaterialTheme {\n" "        " app-name "AppEntry()\n" "      }\n"
-           "    }\n" "  }\n" "}\n")))
+    (cat "package " pkg "\n\n" (if direct? "import android.os.Build\n" "") "import android.os.Bundle
+" (if direct? "import android.view.View\nimport android.view.WindowInsets\n" "") "import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent\nimport androidx.compose.material3.MaterialTheme\n
+class MainActivity : ComponentActivity() {\n  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)\n    setContent {\n      MaterialTheme {\n        "
+         app-name (if direct? "DirectView()" "AppEntry()") "\n      }\n    }\n"
+         (if direct? "    val root = findViewById<View>(android.R.id.content)
+    root.setOnApplyWindowInsetsListener { v, wi ->\n      if (Build.VERSION.SDK_INT >= 30) {
+        val i = wi.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        v.setPadding(i.left, i.top, i.right, i.bottom)\n      } else {\n        @Suppress(\"DEPRECATION\")
+        v.setPadding(wi.systemWindowInsetLeft, wi.systemWindowInsetTop, wi.systemWindowInsetRight, wi.systemWindowInsetBottom)
+      }\n      wi\n    }\n    root.requestApplyInsets()\n" "")
+         "  }\n}\n"))
   ;; Build README for ejected standalone Compose project.
   (def- kotlin-eject-readme ((app-name str) (pkg str)) -> str
-    (cat "# " app-name " (Standalone Kotlin + Jetpack Compose)\n\n"
-         "This directory is a standalone Android SDK 35 Jetpack Compose Material 3 project\n"
-         "generated by AlienTouch (package `" pkg "`) with zero Alien runtime dependency.\n"
-         "Requires JDK 21, Android SDK 35, and Gradle 8.11.1+.\n\n" "- Build debug APK: `gradle :app:assembleDebug`\n"
-         "- Build release APK: `gradle :app:assembleRelease`\n"))
+    (cat "# " app-name " (Standalone Kotlin + Jetpack Compose)\n
+This directory is a standalone Android SDK 35 Jetpack Compose Material 3 project\ngenerated by AlienTouch (package `" pkg "`) with zero Alien runtime dependency.
+Requires JDK 21, Android SDK 35, and Gradle 8.11.1+.\n\n- Build debug APK: `gradle :app:assembleDebug`
+- Build release APK: `gradle :app:assembleRelease`\n"))
   ;; Prefix each Kotlin source file under prefix-dir while validating its relative name.
   (def- prefix-kt-files ((prefix-dir str) (files (list ProjectFile))
                          (acc (list ProjectFile))) -> ProjectResult
@@ -276,26 +214,25 @@
   ;; Emit deterministic Kotlin + Compose project file map with explicit direct-native entry selection.
   (def emit-kotlin-project-ex ((app-name str) (pkg str) (kt-files (list ProjectFile))
                                (eject bool) (headless bool) (release bool) (direct? bool)) -> ProjectResult
-    (match (nc/validate-app-name app-name) ((nc/ValErr c m) (ProjErr c m))
-      ((nc/ValOk)
-       (match (nc/validate-package-name pkg) ((nc/ValErr c m) (ProjErr c m))
-         ((nc/ValOk)
-          (let* ((pkg-dir (pkg-to-path pkg))
-                 (src-prefix (if (and eject (not headless)) (cat "app/src/main/kotlin/" pkg-dir)
-                               (cat "src/main/kotlin/" pkg-dir))))
-            (match (prefix-kt-files src-prefix kt-files nil) ((ProjErr c m) (ProjErr c m))
-              ((ProjOk placed)
-               (if (or (not eject) headless) (ProjOk (sort-proj-files placed nil))
-                 (let ((extra (list (make-projectfile "settings.gradle.kts" (kotlin-settings-gradle app-name))
-                                    (make-projectfile "build.gradle.kts" (kotlin-root-gradle))
-                                    (make-projectfile "gradle.properties" (kotlin-gradle-props))
-                                    (make-projectfile "app/build.gradle.kts" (kotlin-app-gradle pkg release))
-                                    (make-projectfile "app/proguard-rules.pro" (kotlin-proguard pkg))
-                                    (make-projectfile "app/src/main/AndroidManifest.xml" (kotlin-manifest app-name))
-                                    (make-projectfile (cat src-prefix "/MainActivity.kt")
-                                                      (kotlin-main-activity app-name pkg direct?))
-                                    (make-projectfile "README.md" (kotlin-eject-readme app-name pkg)))))
-                   (ProjOk (sort-proj-files (append placed extra) nil))))))))))))
+    (let ((v (nc/validate-app-name app-name)))
+      (match (match v ((nc/ValOk) (nc/validate-package-name pkg)) (_ v)) ((nc/ValErr c m) (ProjErr c m))
+        ((nc/ValOk)
+         (let* ((full (and eject (not headless)))
+                (src-prefix (cat (if full "app/src/main/kotlin/" "src/main/kotlin/") (pkg-to-path pkg)))
+                (r (prefix-kt-files src-prefix kt-files nil)))
+           (match r ((ProjErr _ _) r)
+             ((ProjOk placed)
+              (sort-proj-files
+                (if (not full) placed
+                  (append placed
+                    (list (make-projectfile "settings.gradle.kts" (kotlin-settings-gradle app-name))
+                          (make-projectfile "build.gradle.kts" (kotlin-root-gradle))
+                          (make-projectfile "gradle.properties" (kotlin-gradle-props))
+                          (make-projectfile "app/build.gradle.kts" (kotlin-app-gradle pkg release))
+                          (make-projectfile "app/proguard-rules.pro" (kotlin-proguard pkg))
+                          (make-projectfile "app/src/main/AndroidManifest.xml" (kotlin-manifest app-name))
+                          (make-projectfile (cat src-prefix "/MainActivity.kt") (kotlin-main-activity app-name pkg direct?))
+                          (make-projectfile "README.md" (kotlin-eject-readme app-name pkg)))))))))))))
   ;; Emit deterministic Kotlin + Compose project file map (detects direct-native via byte-0 header).
   (def emit-kotlin-project ((app-name str) (pkg str) (kt-files (list ProjectFile))
                             (eject bool) (headless bool) (release bool)) -> ProjectResult

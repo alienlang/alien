@@ -274,6 +274,10 @@ private fun " app-name "AttachGestures(\n  baseMod: Modifier,\n  vn: " app-name 
                 rowInstanceId = rowInstanceId, expectedCodeEpoch = snap.codeEpoch,
                 expectedBindingIncarnation = swInc, expectedMountEpoch = snap.mountEpoch)\n            }\n          }\n        }\n      }\n    }\n  }\n  return mod
 }\n"))
+  ;; Style and effective cross alignment of placed child i.
+  (def- kt-align-self () -> str
+    "            val st = if (i < kids.size) kids[i].style else null\n            val al = if (st != null && st.alignSelf != 255) st.alignSelf else alignItems
+")
   ;; Emit Compose OverlayBox (AM_VIEW_BOX / ZSTACK) matching C lay_cross_size/lay_cross_pos stretch, alignment, and RTL.
   (def- kt-ui-overlay-box ((app-name str)) -> str
     (cat "\n@Composable
@@ -331,11 +335,25 @@ private fun " app-name "OverlayBox(\n  alignItems: Int,\n  kids: List<" app-name
           val (mnH, mxH) = axisBounds(i, true, outH, d)\n          val wLo = if (strW) outW.coerceIn(mnW, mxW) else mnW; val wHi = if (strW) wLo else mxW
           val hLo = if (strH) outH.coerceIn(mnH, mxH) else mnH; val hHi = if (strH) hLo else mxH\n          ps[i] = measurables[i].measure(mk(wLo, wHi, hLo, hHi))
         }\n        val padRightPx = q4Px(padRightQ4, d)\n        return layout(outW, outH) {\n          for (i in 0 until n) {\n            val p = ps[i] ?: continue
-            val st = if (i < kids.size) kids[i].style else null\n            val al = if (st != null && st.alignSelf != 255) st.alignSelf else alignItems
-            val x = when (al) { 1 -> ((outW - p.width) / 2).coerceAtLeast(0); 2 -> (outW - p.width).coerceAtLeast(0); else -> 0 }
+" (kt-align-self) "            val x = when (al) { 1 -> ((outW - p.width) / 2).coerceAtLeast(0); 2 -> (outW - p.width).coerceAtLeast(0); else -> 0 }
             val y = when (al) { 1 -> ((outH - p.height) / 2).coerceAtLeast(0); 2 -> (outH - p.height).coerceAtLeast(0); else -> 0 }
             val fx = if (rtl) (outW - x - p.width).coerceAtLeast(-padRightPx) else x\n            p.place(fx, y)\n          }\n        }\n      }\n    }\n  }
   Layout(content = content, modifier = modifier, measurePolicy = policy)\n}\n"))
+  ;; Main-axis pixel bounds of each measurable.
+  (def- kt-main-bounds () -> str
+    "        for (i in ms.indices) {\n          val st = if (i < kids.size) kids[i].style else null\n          val kind = if (i < kids.size) kids[i].kind else 0
+          val mnQ = if (st == null) 0 else if (axisIsVertical) st.minHQ4 else st.minWQ4
+          val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxHQ4 else st.maxWQ4\n          val mnM = if (mnQ > 0) q4Px(mnQ, d) else 0
+          val mxM = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnM) else Int.MAX_VALUE
+          val fq = if (st == null) -1 else if (axisIsVertical) st.hQ4 else st.wQ4\n")
+  ;; Cross-axis pixel bounds of child style st.
+  (def- kt-cross-bounds () -> str
+    "        val mnQ = if (st == null) 0 else if (axisIsVertical) st.minWQ4 else st.minHQ4
+        val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxWQ4 else st.maxHQ4\n        val mnC = if (mnQ > 0) q4Px(mnQ, d) else 0
+        val mxC = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnC) else Constraints.Infinity
+        val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4
+        if (fc >= 0) { val cl = q4Px(fc, d).coerceIn(mnC, mxC); return Pair(cl, cl) }
+")
   ;; Emit pure Compose FlowBox shared Q4 per-line flex partition + linear MeasurePolicy intrinsics.
   (def- kt-ui-flow-box-a ((app-name str)) -> str
     (cat "\n@Composable
@@ -350,12 +368,7 @@ private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignIt
         if (parentMainQ4 >= 0 && (availPx == Constraints.Infinity || availPx == expPx)) return parentMainQ4
         return if (availPx != Constraints.Infinity) pxToQ4(availPx, d) else Int.MAX_VALUE\n      }
       private fun childCrossBounds(i: Int, cap: Int, d: Double): Pair<Int, Int> {\n        val st = if (i < kids.size) kids[i].style else null
-        val mnQ = if (st == null) 0 else if (axisIsVertical) st.minWQ4 else st.minHQ4
-        val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxWQ4 else st.maxHQ4\n        val mnC = if (mnQ > 0) q4Px(mnQ, d) else 0
-        val mxC = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnC) else Constraints.Infinity
-        val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4
-        if (fc >= 0) { val cl = q4Px(fc, d).coerceIn(mnC, mxC); return Pair(cl, cl) }
-        val hi = if (cap != Constraints.Infinity) kotlin.math.min(cap, mxC) else mxC\n        val effHi = if (hi != Constraints.Infinity && hi < mnC) mnC else hi
+" (kt-cross-bounds) "        val hi = if (cap != Constraints.Infinity) kotlin.math.min(cap, mxC) else mxC\n        val effHi = if (hi != Constraints.Infinity && hi < mnC) mnC else hi
         return Pair(mnC.coerceAtMost(effHi), effHi)\n      }
       private fun solveLines(n: Int, limQ4: Int, minLimQ4: Int, tightMain: Boolean, d: Double, natMainPx: (Int) -> Int): Triple<ArrayList<IntArray>, IntArray, Int> {
         val base = LongArray(n); val minL = LongArray(n); val maxL = LongArray(n)\n        val grow = LongArray(n); val shrink = LongArray(n); val bw = IntArray(n)
@@ -393,11 +406,7 @@ private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignIt
             } catch (_: Throwable) { mnC }\n            if (cc > lc) lc = cc\n          }\n          sumC += lc\n        }
         return sumC + kotlin.math.max(0, lines.size - 1) * gapPx\n      }
       private fun flowMainIntr(ms: List<IntrinsicMeasurable>, d: Double, isMin: Boolean): Int {\n        val gapPx = q4Px(gapQ4, d)\n        var acc = 0
-        for (i in ms.indices) {\n          val st = if (i < kids.size) kids[i].style else null\n          val kind = if (i < kids.size) kids[i].kind else 0
-          val mnQ = if (st == null) 0 else if (axisIsVertical) st.minHQ4 else st.minWQ4
-          val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxHQ4 else st.maxWQ4\n          val mnM = if (mnQ > 0) q4Px(mnQ, d) else 0
-          val mxM = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnM) else Int.MAX_VALUE
-          val fq = if (st == null) -1 else if (axisIsVertical) st.hQ4 else st.wQ4\n          val raw = if (fq >= 0) q4Px(fq, d) else if (kind == 9) 0 else try {
+" (kt-main-bounds) "          val raw = if (fq >= 0) q4Px(fq, d) else if (kind == 9) 0 else try {
             if (axisIsVertical) { if (isMin) ms[i].minIntrinsicHeight(Constraints.Infinity) else ms[i].maxIntrinsicHeight(Constraints.Infinity) }
             else { if (isMin) ms[i].minIntrinsicWidth(Constraints.Infinity) else ms[i].maxIntrinsicWidth(Constraints.Infinity) }
           } catch (_: Throwable) { 0 }\n          val cm = raw.coerceIn(mnM, mxM)\n          if (isMin) { if (cm > acc) acc = cm } else acc += cm\n        }
@@ -433,8 +442,7 @@ private fun " app-name "FlowBox(\n  axisIsVertical: Boolean, gapQ4: Int, alignIt
           return Constraints(minWidth = wl, maxWidth = wh, minHeight = hl, maxHeight = hh)\n        }\n        val ps = arrayOfNulls<Placeable>(n)
         val lh = IntArray(lines.size); val lineMain = IntArray(lines.size)\n        val defer = BooleanArray(n)\n        for (li in lines.indices) {
           var lc = 0; var lm = 0\n          for (k in lines[li].indices) {\n            val i = lines[li][k]
-            val st = if (i < kids.size) kids[i].style else null\n            val al = if (st != null && st.alignSelf != 255) st.alignSelf else alignItems
-            val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4\n            val (mnC, mxC) = childCrossBounds(i, Constraints.Infinity, d)
+" (kt-align-self) "            val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4\n            val (mnC, mxC) = childCrossBounds(i, Constraints.Infinity, d)
             val mSz = resPx[i].coerceIn(0, 262142)\n            if (al == 3 && fc < 0) {\n              defer[i] = true\n              val cc = try {
                 (if (axisIsVertical) measurables[i].maxIntrinsicWidth(mSz) else measurables[i].maxIntrinsicHeight(mSz)).coerceIn(mnC, mxC)
               } catch (_: Throwable) { mnC }\n              if (cc > lc) lc = cc; lm += mSz\n            } else {
@@ -482,23 +490,14 @@ private fun " app-name "FlexBox(\n  axisIsVertical: Boolean,\n  gapQ4: Int,\n  a
   val policy = remember(axisIsVertical, gapQ4, alignItems, justify, kids, hasExplicitMain, isScrollContent, rtl, padRightQ4) {\n    object : MeasurePolicy {
       private fun q4Px(q4: Int, d: Double): Int = kotlin.math.floor((q4.toDouble() / 16.0) * d + 0.5).toInt().coerceAtLeast(0)
       private fun rawCrossBounds(i: Int, cap: Int, d: Double): Pair<Int, Int> {\n        val st = if (i < kids.size) kids[i].style else null
-        val mnQ = if (st == null) 0 else if (axisIsVertical) st.minWQ4 else st.minHQ4
-        val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxWQ4 else st.maxHQ4\n        val mnC = if (mnQ > 0) q4Px(mnQ, d) else 0
-        val mxC = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnC) else Constraints.Infinity
-        val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4
-        if (fc >= 0) { val cl = q4Px(fc, d).coerceIn(mnC, mxC); return Pair(cl, cl) }
-        val rawHi = if (cap != Constraints.Infinity) kotlin.math.min(cap, mxC) else mxC
+" (kt-cross-bounds) "        val rawHi = if (cap != Constraints.Infinity) kotlin.math.min(cap, mxC) else mxC
         val effHi = if (rawHi != Constraints.Infinity && rawHi < mnC) mnC else rawHi\n        return Pair(mnC.coerceAtMost(effHi), effHi)\n      }
       private fun crossBounds(i: Int, lineCross: Int, d: Double): Pair<Int, Int> {\n        val st = if (i < kids.size) kids[i].style else null
         val al = if (st != null && st.alignSelf != 255) st.alignSelf else alignItems\n        val (mnC, effHi) = rawCrossBounds(i, lineCross, d)
         val fc = if (st == null) -1 else if (axisIsVertical) st.wQ4 else st.hQ4\n        if (fc >= 0) return Pair(mnC, effHi)
         val loC = if (al == 3 && lineCross != Constraints.Infinity) lineCross.coerceIn(mnC, effHi) else mnC\n        return Pair(loC, effHi)\n      }
       private fun flexIntrMain(ms: List<IntrinsicMeasurable>, crossAvail: Int, d: Double, isMin: Boolean): Int {\n        val gapPx = q4Px(gapQ4, d)
-        var sum = 0\n        for (i in ms.indices) {\n          val st = if (i < kids.size) kids[i].style else null
-          val kind = if (i < kids.size) kids[i].kind else 0\n          val mnQ = if (st == null) 0 else if (axisIsVertical) st.minHQ4 else st.minWQ4
-          val mxQ = if (st == null) 536870911 else if (axisIsVertical) st.maxHQ4 else st.maxWQ4\n          val mnM = if (mnQ > 0) q4Px(mnQ, d) else 0
-          val mxM = if (mxQ < 536870911) q4Px(mxQ, d).coerceAtLeast(mnM) else Int.MAX_VALUE
-          val fq = if (st == null) -1 else if (axisIsVertical) st.hQ4 else st.wQ4\n          val raw = when {\n            fq >= 0 -> q4Px(fq, d)
+        var sum = 0\n" (kt-main-bounds) "          val raw = when {\n            fq >= 0 -> q4Px(fq, d)
             kind == 9 -> 0\n            else -> try {\n              val (cLo, cHi) = crossBounds(i, crossAvail, d)\n              if (axisIsVertical) {
                 val hintW = if (st != null && st.wQ4 >= 0) cHi\n                            else if (cLo == cHi && cLo != Constraints.Infinity) cLo
                             else {\n                              val natW = ms[i].maxIntrinsicWidth(Constraints.Infinity).coerceIn(cLo, cHi)
@@ -626,8 +625,7 @@ private fun " app-name "FlexBox(\n  axisIsVertical: Boolean,\n  gapQ4: Int,\n  a
             4 -> if (n > 0) extra.toDouble() / n.toDouble() else 0.0\n            5 -> extra.toDouble() / (n + 1).toDouble()\n            else -> 0.0\n          }
           for (i in 0 until n) {\n            val p = placeables[i] ?: continue
             val pm = if (axisIsVertical) p.height else p.width; val pc = if (axisIsVertical) p.width else p.height
-            val st = if (i < kids.size) kids[i].style else null\n            val al = if (st != null && st.alignSelf != 255) st.alignSelf else alignItems
-            val cp = when (al) { 1 -> ((outCross - pc) / 2).coerceAtLeast(0); 2 -> (outCross - pc).coerceAtLeast(0); else -> 0 }
+" (kt-align-self) "            val cp = when (al) { 1 -> ((outCross - pc) / 2).coerceAtLeast(0); 2 -> (outCross - pc).coerceAtLeast(0); else -> 0 }
             val mp = kotlin.math.floor(mainPos + 0.5).toInt()\n            val px = if (axisIsVertical) cp else mp; val py = if (axisIsVertical) mp else cp
             val fx = if (rtl) (outW - px - p.width).coerceAtLeast(-q4Px(padRightQ4, d)) else px\n            p.place(fx, py)
             mainPos += pm.toDouble() + gapPx.toDouble() + stepExtra\n          }\n        }\n      }\n    }\n  }
@@ -706,10 +704,10 @@ private fun " app-name "RenderContainer(
                     (cat "      val wmV = vn.style.layoutFlags and 3\n      if ((wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0) {\n        val acV = (vn.style.layoutFlags ushr 2) and 7
         val effMaxH = kotlin.math.max(vn.style.minHQ4, vn.style.maxHQ4)\n        val clH = vn.style.hQ4.coerceIn(vn.style.minHQ4, effMaxH)
         val pLim = (clH - vn.style.padTopQ4 - vn.style.padBottomQ4).coerceAtLeast(0)\n        " app-name "FlowBox(axisIsVertical = true, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, alignContent = acV, parentOuterQ4 = clH, padStartQ4 = vn.style.padTopQ4, padEndQ4 = vn.style.padBottomQ4, parentMainQ4 = pLim, kids = kids, reverseLines = (wmV == 2), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)
-      } else {\n        " app-name "FlexBox(axisIsVertical = true, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.hQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)
-      }\n")
-                    (cat "      " app-name "FlexBox(axisIsVertical = true, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.hQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)\n"))
-                  "    }\n")
+      } else {\n  ")
+                    "")
+                  "      " app-name "FlexBox(axisIsVertical = true, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.hQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)\n"
+                  (if has-flow "      }\n    }\n" "    }\n"))
              "")
            (if has-h
              (cat "    2 -> {\n"
@@ -718,10 +716,10 @@ private fun " app-name "RenderContainer(
         val effMaxW = kotlin.math.max(vn.style.minWQ4, vn.style.maxWQ4)
         val clW = if (vn.style.wQ4 >= 0) vn.style.wQ4.coerceIn(vn.style.minWQ4, effMaxW) else -1
         val pLim = if (clW >= 0) (clW - vn.style.padLeftQ4 - vn.style.padRightQ4).coerceAtLeast(0) else -1\n        " app-name "FlowBox(axisIsVertical = false, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, alignContent = acH, parentOuterQ4 = clW, padStartQ4 = vn.style.padLeftQ4, padEndQ4 = vn.style.padRightQ4, parentMainQ4 = pLim, kids = kids, reverseLines = (wmH == 2), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)
-      } else {\n        " app-name "FlexBox(axisIsVertical = false, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.wQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)
-      }\n")
-                    (cat "      " app-name "FlexBox(axisIsVertical = false, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.wQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)\n"))
-                  "    }\n")
+      } else {\n  ")
+                    "")
+                  "      " app-name "FlexBox(axisIsVertical = false, gapQ4 = vn.style.gapQ4, alignItems = vn.style.alignItems, justify = vn.style.justify, kids = kids, hasExplicitMain = (vn.style.wQ4 >= 0), modifier = mod, rtl = rtl, padRightQ4 = prQ4, content = content)\n"
+                  (if has-flow "      }\n    }\n" "    }\n"))
              "")
            "    else -> Box(modifier = mod) { content() }\n  }\n}\n")))
   ;; Emit Compose RenderChildren helper for container and ScrollView kinds.
@@ -754,8 +752,8 @@ private fun " app-name "RenderNode(
   val exitingRef = rememberUpdatedState(" app-name "ExitingRouteLocal.current)\n  val isStale = (snap.revision != holder.currentRevision())\n  val pathKey = holder.nodeIdentKey(parentPath, vn)\n  val mountId = " app-name "ResolveMountId(holder, pathKey, rowInstanceId, routeActive, mCache, isStale)\n  val midRef = rememberUpdatedState(mountId)\n  if (mCache != null) {
     DisposableEffect(pathKey, mCache) { onDispose { if (!exitingRef.value && mCache[pathKey] == midRef.value) mCache.remove(pathKey) } }\n  }\n"
            (if has-dt-btn
-             (cat "  val btnCustom = (vn.kind == 5 && (" app-name "FindBind(vn, 17) != 0L || " app-name "FindBind(vn, 3) != 0L))\n"
-                  "  val btnInt = if (btnCustom) remember { MutableInteractionSource() } else null\n")
+             (cat "  val btnCustom = (vn.kind == 5 && (" app-name "FindBind(vn, 17) != 0L || " app-name "FindBind(vn, 3) != 0L))
+  val btnInt = if (btnCustom) remember { MutableInteractionSource() } else null\n")
              "")
            "  val mod = " app-name "BuildModifier(vn, mountId, rowInstanceId, holder, snap,"
            (if has-gest (if has-dt-btn " btnInt," " null,") "")

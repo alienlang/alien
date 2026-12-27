@@ -7,7 +7,10 @@
 (module touch.aot_swift_ui_min
   (import touch.aot_native_features :as nf)
   (import touch.aot_swift_views :as swv)
-  (export emit-swift-noop-ui emit-swift-shared-types emit-swift-store-snap emit-swift-validate-vnode)
+  (export emit-swift-noop-ui emit-swift-shared-types emit-swift-store-snap emit-swift-validate-vnode
+          sw-update-viewport-head
+          sw-host-geometry
+          sw-clamp-tail)
   ;; Emit shared SwiftUI imports, native slot protocol/default, EffectReceipt, and RowViewId.
   (def emit-swift-shared-types ((app-name str) (with-imageio bool)) -> str
     (cat "
@@ -57,14 +60,16 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
 "))
   ;; Emit O(N) canonical-parity lazy-list arena preparation types and loop for noop SwiftUI Store.
   (def- swift-noop-wire-prep ((app-name str)) -> str
-    (cat "
+    (let* ((rt (cat app-name "Runtime."))
+           (trap (cat rt "AlienTrap(" rt "AmStatus.")))
+      (cat "
   private struct _IdentKey: Swift.Hashable {
     let kind: Swift.UInt8
     let effKey: Swift.Int64
     let listId: Swift.UInt32
   }
 
-  private static func identKey(_ vn: " app-name "Runtime.AlienVNode, _ effKey: Swift.Int64) -> _IdentKey {
+  private static func identKey(_ vn: " rt "AlienVNode, _ effKey: Swift.Int64) -> _IdentKey {
     _IdentKey(kind: vn.kind, effKey: effKey, listId: vn.kind == 9 ? vn.listId : 0)
   }
 
@@ -76,12 +81,12 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     let maxSc: Swift.Int64
     let jseq: Swift.UInt32
     let genBump: Swift.Bool
-    let rows: [" app-name "Runtime.AlienVNode]
+    let rows: [" rt "AlienVNode]
   }
 
-  private static func collectArenaOrder(_ root: " app-name "Runtime.LayNode, _ out: inout [" app-name "Runtime.LayNode]) {
-    var slots: [" app-name "Runtime.LayNode] = [root]
-    func fill(_ node: " app-name "Runtime.LayNode) {
+  private static func collectArenaOrder(_ root: " rt "LayNode, _ out: inout [" rt "LayNode]) {
+    var slots: [" rt "LayNode] = [root]
+    func fill(_ node: " rt "LayNode) {
       let base = slots.count
       for k in node.kids { slots.append(k) }
       for i in 0..<node.kids.count { fill(slots[base + i]) }
@@ -89,17 +94,17 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     fill(root); out.append(contentsOf: slots)
   }
 
-  private func buildWire(_ ctx: " app-name "Runtime.ExecCtx, _ st: " app-name "Runtime.AlienVal,
-                         _ mr: " app-name "Runtime.AlienVNode?, _ curVp: " app-name "Runtime.ViewportState,
+  private func buildWire(_ ctx: " rt "ExecCtx, _ st: " rt "AlienVal,
+                         _ mr: " rt "AlienVNode?, _ curVp: " rt "ViewportState,
                          _ fullReset: Swift.Bool,
                          _ out: inout [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)],
-                         _ nextId: inout Swift.UInt32) throws -> " app-name "Runtime.WireTree? {
+                         _ nextId: inout Swift.UInt32) throws -> " rt "WireTree? {
     guard let mr = mr else { return nil }
-    let avail = " app-name "Runtime.rootAvailRect(curVp, hooks.profile, 0)
-    let lay = try " app-name "Runtime.layoutRoot(mr, avail.0, avail.1, curVp.scale)
-    var oldLists: [Swift.UInt32: " app-name "Runtime.WireTree] = [:]
-    if let mw = _snapshot.mainRoot { " app-name "Runtime.collectOldLists(mw, &oldLists) }
-    var arena: [" app-name "Runtime.LayNode] = []
+    let avail = " rt "rootAvailRect(curVp, hooks.profile, 0)
+    let lay = try " rt "layoutRoot(mr, avail.0, avail.1, curVp.scale)
+    var oldLists: [Swift.UInt32: " rt "WireTree] = [:]
+    if let mw = _snapshot.mainRoot { " rt "collectOldLists(mw, &oldLists) }
+    var arena: [" rt "LayNode] = []
     Self.collectArenaOrder(lay, &arena)
     var prepared: [Swift.UInt32: _PreparedList] = [:]
     for ln in arena where ln.vn.kind == 9 {
@@ -127,9 +132,9 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
         let span: Swift.Int64 = curVp.scale <= 0 ? 0 : (Swift.Int64(2097152) * 256) / Swift.Int64(curVp.scale)
         let maxRows = Swift.min(Swift.max(span / ih, 0), 256)
         let worst = Swift.min(total, ((vh - 1) / ih) + 2)
-        if worst > maxRows { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errViewportRows) }
+        if worst > maxRows { throw " trap "errViewportRows) }
         let rem = maxRows - (visEnd - visFirst)
-        if rem < 0 { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errViewportRows) }
+        if rem < 0 { throw " trap "errViewportRows) }
         let ov = Swift.Int64(vn.lazyBaseOv)
         let ovTop = Swift.min(ov, Swift.min(visFirst, rem / 2))
         let ovBot = Swift.min(ov, Swift.min(total - visEnd, rem - ovTop))
@@ -137,17 +142,17 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
         endIdx = visEnd + ovBot
       }
       if vn.lazyTotal > 0 && (!hooks.hasRenderRow || hooks.fnRenderRow == nil) {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errNoRowRenderer)
+        throw " trap "errNoRowRenderer)
       }
       out[vn.listId] = (vn.lazyTotal, itemH, ln.w)
-      var rows: [" app-name "Runtime.AlienVNode] = []
+      var rows: [" rt "AlienVNode] = []
       if let rfn = hooks.fnRenderRow, endIdx > firstIdx {
         rows.reserveCapacity(Swift.Int(endIdx - firstIdx))
         var r = firstIdx
         while r < endIdx {
           let rv = try rfn(ctx, st, Swift.Int64(vn.listId), r)
-          guard case .vnodeVal(let rvn) = rv else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
-          let rvt = try " app-name "Runtime.validateViewTree(ctx, rv, true, false)
+          guard case .vnodeVal(let rvn) = rv else { throw " trap "errInvalid) }
+          let rvt = try " rt "validateViewTree(ctx, rv, true, false)
           try Self.validateSupportedTree(rvt)
           rows.append(rvn)
           r += 1
@@ -156,17 +161,19 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
       prepared[vn.listId] = _PreparedList(w: ln.w, itemH: itemH, firstIdx: firstIdx, clamped: clamped,
                                           maxSc: maxSc, jseq: jseq, genBump: genBump, rows: rows)
     }
-"))
+")))
   ;; Emit O(N) canonical-parity wire tree builder (visible+overscan rows, scroll metadata, persistent wireIds).
   (def- swift-noop-row-check ((app-name str)) -> str
-    (cat (swift-noop-wire-prep app-name) "    func buildSub(_ node: " app-name "Runtime.LayNode, _ old: " app-name "Runtime.WireTree?,
-                  _ effKey: Swift.Int64, _ allowPrep: Swift.Bool) throws -> " app-name "Runtime.WireTree {
+    (let* ((rt (cat app-name "Runtime."))
+           (trap (cat rt "AlienTrap(" rt "AmStatus.")))
+      (cat (swift-noop-wire-prep app-name) "    func buildSub(_ node: " rt "LayNode, _ old: " rt "WireTree?,
+                  _ effKey: Swift.Int64, _ allowPrep: Swift.Bool) throws -> " rt "WireTree {
       let vn = node.vn
-      let matchedOld: " app-name "Runtime.WireTree? = (old != nil && Self.identKey(old!.vnode, old!.effKey) == Self.identKey(vn, effKey)) ? old : nil
+      let matchedOld: " rt "WireTree? = (old != nil && Self.identKey(old!.vnode, old!.effKey) == Self.identKey(vn, effKey)) ? old : nil
       let wid: Swift.UInt32
       if !fullReset, let mo = matchedOld { wid = mo.wireId }
       else {
-        if nextId >= " app-name "Runtime.rolloverLimit { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errEpochExhausted) }
+        if nextId >= " rt "rolloverLimit { throw " trap "errEpochExhausted) }
         wid = nextId; nextId += 1
       }
       let oldList = (vn.kind == 9) ? oldLists[vn.listId] : nil
@@ -174,54 +181,61 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
       var sy: Swift.Int64 = (vn.kind == 9) ? (oldList?.scrollY ?? 0) : (matchedOld?.scrollY ?? 0)
       var smax: Swift.Int64 = (vn.kind == 9) ? (oldList?.maxScroll ?? 0) : (matchedOld?.maxScroll ?? 0)
       var sjump: Swift.UInt32 = (vn.kind == 9) ? (oldList?.jumpSeq ?? 0) : (matchedOld?.jumpSeq ?? 0)
-      var kids: [" app-name "Runtime.WireTree] = []; kids.reserveCapacity(node.kids.count)
+      var kids: [" rt "WireTree] = []; kids.reserveCapacity(node.kids.count)
       if !fullReset, !node.kids.isEmpty, let mo = matchedOld, !mo.children.isEmpty {
         let oldCh = mo.children; let oc = oldCh.count
         if oc <= 64 {
           var used: Swift.UInt64 = 0
           for cl in node.kids {
-            let cv = cl.vn; let k = Self.identKey(cv, cv.key); var mk: " app-name "Runtime.WireTree? = nil
+            let cv = cl.vn; let k = Self.identKey(cv, cv.key); var mk: " rt "WireTree? = nil
             for j in 0..<oc { let b = Swift.UInt64(1) &<< j; if (used & b) == 0 && Self.identKey(oldCh[j].vnode, oldCh[j].effKey) == k { used |= b; mk = oldCh[j]; break } }
             kids.append(try buildSub(cl, mk, cv.key, allowPrep))
           }
         } else {
-          var buckets: [_IdentKey: " app-name "Runtime.WireTree] = [:]; buckets.reserveCapacity(oc)
+          var buckets: [_IdentKey: " rt "WireTree] = [:]; buckets.reserveCapacity(oc)
           for c in oldCh { let k = Self.identKey(c.vnode, c.effKey); if buckets[k] == nil { buckets[k] = c } }
           for cl in node.kids { let cv = cl.vn; kids.append(try buildSub(cl, buckets.removeValue(forKey: Self.identKey(cv, cv.key)), cv.key, allowPrep)) }
         }
       } else { for cl in node.kids { kids.append(try buildSub(cl, nil, cl.vn.key, allowPrep)) } }
-      var rowKids: [" app-name "Runtime.WireTree] = []
+      var rowKids: [" rt "WireTree] = []
       if allowPrep && vn.kind == 9, let pl = prepared[vn.listId] {
         sy = pl.clamped; smax = pl.maxSc; sjump = pl.jseq
         let bumped = pl.genBump || ((oldList != nil) && (matchedOld == nil))
         if fullReset { sgen = 0 } else if bumped { sgen += 1 }
         if !pl.rows.isEmpty {
           rowKids.reserveCapacity(pl.rows.count)
-          let oldRw: [" app-name "Runtime.WireTree] = (!fullReset ? matchedOld?.rowChildren : nil) ?? []
-          let rc = oldRw.count; var usedR: Swift.UInt64 = 0; var rBuckets: [_IdentKey: " app-name "Runtime.WireTree] = [:]
+          let oldRw: [" rt "WireTree] = (!fullReset ? matchedOld?.rowChildren : nil) ?? []
+          let rc = oldRw.count; var usedR: Swift.UInt64 = 0; var rBuckets: [_IdentKey: " rt "WireTree] = [:]
           if rc > 64 { rBuckets.reserveCapacity(rc); for orc in oldRw { let k = Self.identKey(orc.vnode, orc.effKey); if rBuckets[k] == nil { rBuckets[k] = orc } } }
           let ih = Swift.Int64(pl.itemH)
           for (off, rvn) in pl.rows.enumerated() {
             let q = Swift.Int64(off) * ih
-            if q < 0 || q > 536870911 { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errOverflow) }
-            let r = pl.firstIdx + Swift.Int64(off); var mrw: " app-name "Runtime.WireTree? = nil
+            if q < 0 || q > 536870911 { throw " trap "errOverflow) }
+            let r = pl.firstIdx + Swift.Int64(off); var mrw: " rt "WireTree? = nil
             if rc > 64 { mrw = rBuckets.removeValue(forKey: Self.identKey(rvn, r)) }
             else if rc > 0 { let k = Self.identKey(rvn, r); for j in 0..<rc { let b = Swift.UInt64(1) &<< j; if (usedR & b) == 0 && Self.identKey(oldRw[j].vnode, oldRw[j].effKey) == k { usedR |= b; mrw = oldRw[j]; break } } }
-            rowKids.append(try buildSub(try " app-name "Runtime.layoutRoot(rvn, pl.w, pl.itemH, curVp.scale), mrw, r, false))
+            rowKids.append(try buildSub(try " rt "layoutRoot(rvn, pl.w, pl.itemH, curVp.scale), mrw, r, false))
           }
         }
       }
-      return " app-name "Runtime.WireTree(wireId: wid, vnode: vn, effKey: effKey, lastHostRev: 0, scrollGen: sgen,
+      return " rt "WireTree(wireId: wid, vnode: vn, effKey: effKey, lastHostRev: 0, scrollGen: sgen,
                                          lastSampleSeq: 0, scrollY: sy, maxScroll: smax, jumpSeq: sjump,
                                          children: kids, rowChildren: rowKids)
     }
     return try buildSub(lay, fullReset ? nil : _snapshot.mainRoot, mr.key, true)
   }
-"))
-  ;; Emit public host compatibility APIs (viewport, keyboard, sheet height, effect receipts) for noop Store.
-  (def- swift-noop-host-apis ((app-name str)) -> str
-    (cat "
-  #if canImport(UIKit)
+")))
+  ;; Signature and finiteness guard of updateViewport.
+  (def sw-update-viewport-head () -> str
+    "  public func updateViewport(widthPt: Swift.Double, heightPt: Swift.Double, scale: Swift.Double = 2.0,
+                             safeTop: Swift.Double = 0, safeBot: Swift.Double = 0,
+                             safeLeft: Swift.Double = 0, safeRight: Swift.Double = 0, kbBot: Swift.Double = 0) {
+    guard widthPt.isFinite && heightPt.isFinite && scale.isFinite && safeTop.isFinite
+          && safeBot.isFinite && safeLeft.isFinite && safeRight.isFinite && kbBot.isFinite else { return }
+")
+  ;; Host window binding, sheet height and keyboard inset entry points.
+  (def sw-host-geometry () -> str
+    "  #if canImport(UIKit)
   public func bindHostWindow(_ win: UIWindow?) { hostWindow = win }
   #endif
 
@@ -233,20 +247,31 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
 
   public func updateKeyboardBottom(_ kbPt: Swift.Double) {
     guard kbPt.isFinite && kbPt >= 0 else { return }
-    queuedVps.append(.kb(kbPt))
+")
+  ;; Saturating Q4 clamp closing the rounding helper.
+  (def sw-clamp-tail () -> str
+    "    if !scaled.isFinite { return Swift.Int32(lo) }
+    if scaled <= Swift.Double(lo) { return Swift.Int32(lo) }
+    if scaled >= Swift.Double(hi) { return Swift.Int32(hi) }
+    return Swift.Int32(scaled)
+  }
+
+")
+  ;; Execution context of the store hooks.
+  (def- sw-min-exec-ctx () -> str
+    "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
+")
+  ;; Emit public host compatibility APIs (viewport, keyboard, sheet height, effect receipts) for noop Store.
+  (def- swift-noop-host-apis ((app-name str)) -> str
+    (cat "
+" (sw-host-geometry) "    queuedVps.append(.kb(kbPt))
     if !inTurn { drainQueuedWork() }
   }
 
   private static func roundQ4(_ pt: Swift.Double, _ lo: Swift.Int64, _ hi: Swift.Int64) -> Swift.Int32 {
     if !pt.isFinite { return Swift.Int32(lo) }
     let scaled = (pt * 16.0 + 0.5).rounded(.down)
-    if !scaled.isFinite { return Swift.Int32(lo) }
-    if scaled <= Swift.Double(lo) { return Swift.Int32(lo) }
-    if scaled >= Swift.Double(hi) { return Swift.Int32(hi) }
-    return Swift.Int32(scaled)
-  }
-
-  private func applyViewportNow(_ widthPt: Swift.Double, _ heightPt: Swift.Double, _ scale: Swift.Double,
+" (sw-clamp-tail) "  private func applyViewportNow(_ widthPt: Swift.Double, _ heightPt: Swift.Double, _ scale: Swift.Double,
                                 _ safeTop: Swift.Double, _ safeBot: Swift.Double,
                                 _ safeLeft: Swift.Double, _ safeRight: Swift.Double, _ kbBot: Swift.Double) {
     guard fatalInitError == 0 else { return }
@@ -267,8 +292,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     nextVp.safeLeft = slQ4; nextVp.safeRight = srQ4; nextVp.keyboardBot = kbQ4
     if !mounted && nextViewEpoch >= " app-name "Runtime.rolloverLimit { return }
     do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + committedStateWork) }
+      let ctx = " app-name (sw-min-exec-ctx) "      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + committedStateWork) }
       let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, committedState), false, nextVp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       let fullReset = !mounted
@@ -289,71 +313,63 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     } catch { return }
   }
 
-  public func updateViewport(widthPt: Swift.Double, heightPt: Swift.Double, scale: Swift.Double = 2.0,
-                             safeTop: Swift.Double = 0, safeBot: Swift.Double = 0,
-                             safeLeft: Swift.Double = 0, safeRight: Swift.Double = 0, kbBot: Swift.Double = 0) {
-    guard widthPt.isFinite && heightPt.isFinite && scale.isFinite && safeTop.isFinite
-          && safeBot.isFinite && safeLeft.isFinite && safeRight.isFinite && kbBot.isFinite else { return }
-    queuedVps.append(.full(widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight, kbBot))
+" (sw-update-viewport-head) "    queuedVps.append(.full(widthPt, heightPt, scale, safeTop, safeBot, safeLeft, safeRight, kbBot))
     if !inTurn { drainQueuedWork() }
   }
 
   public func fireTimer(receipt: " app-name "EffectReceipt) -> Swift.Bool { return false }
   public func completeEffect(receipt: " app-name "EffectReceipt, status: Swift.Int32, payload: Swift.String) -> Swift.Bool { return false }
 "))
-  ;; Emit noop-update SwiftUI Store iterative FIFO migration drain, migrateFromSnapshot, resetStore, and renderRow.
-  (def- swift-noop-store-mig ((app-name str)) -> str
-    (cat "
-  private func applyMigrationNow(_ amst: [Swift.UInt8]) -> Swift.Int32 {
-    if fatalInitError != 0 { return fatalInitError }
-    if _snapshot.codeEpoch >= " app-name "Runtime.rolloverLimit || nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " app-name "Runtime.AmStatus.errEpochExhausted }
-    if !mounted { return " app-name "Runtime.AmStatus.errInvalid }
-    do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      let st = try " app-name "Runtime.amstDecodeDirect(ctx, amst, hooks.schemaDesc)
-      let w0 = ctx.work
-      try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
-      let stWork = w0 - ctx.work
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
+  ;; Render and lower the main tree of state st: shared head of every store turn.
+  (def- sw-min-render () -> str
+    "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
       try Self.validateSupportedTree(vt)
       var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
       var nextId: Swift.UInt32 = 1
       let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
       let ve = nextViewEpoch; nextViewEpoch += 1
-      let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: _snapshot.mountEpoch + 1,
+")
+  ;; Memoize the state and publish the turn.
+  (def- sw-min-commit () -> str
+    "                                  amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
+      self.commitTurn(st, stWork, lists, nextId, snap)
+")
+  ;; Emit noop-update SwiftUI Store iterative FIFO migration drain, migrateFromSnapshot, resetStore, and renderRow.
+  (def- swift-noop-store-mig ((app-name str)) -> str
+    (let ((ams (cat app-name "Runtime.AmStatus.")))
+      (cat "
+  private func applyMigrationNow(_ amst: [Swift.UInt8]) -> Swift.Int32 {
+    if fatalInitError != 0 { return fatalInitError }
+    if _snapshot.codeEpoch >= " app-name "Runtime.rolloverLimit || nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " ams "errEpochExhausted }
+    if !mounted { return " ams "errInvalid }
+    do {
+      let ctx = " app-name (sw-min-exec-ctx) "      let st = try " app-name "Runtime.amstDecodeDirect(ctx, amst, hooks.schemaDesc)
+      let w0 = ctx.work
+      try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
+      let stWork = w0 - ctx.work
+      let vt = try " app-name (sw-min-render) "      let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: _snapshot.mountEpoch + 1,
                                   viewEpoch: ve, codeEpoch: _snapshot.codeEpoch + 1, modalReopenTick: 0,
                                   mainRoot: mainWire, screens: [],
-                                  amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, stWork, lists, nextId, snap)
-      return " app-name "Runtime.AmStatus.ok
+" (sw-min-commit) "      return " ams "ok
     } catch let tr as " app-name "Runtime.AlienTrap { return tr.code }
-    catch { return " app-name "Runtime.AmStatus.errInvalid }
+    catch { return " ams "errInvalid }
   }
 
   private func applyResetNow() -> Swift.Int32 {
     if fatalInitError != 0 { return fatalInitError }
-    if nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " app-name "Runtime.AmStatus.errEpochExhausted }
+    if nextViewEpoch >= " app-name "Runtime.rolloverLimit { return " ams "errEpochExhausted }
     do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      let st = try hooks.fnInit(ctx)
+      let ctx = " app-name (sw-min-exec-ctx) "      let st = try hooks.fnInit(ctx)
       let w0 = ctx.work
       try " app-name "Runtime.amStateConforms(ctx, st, hooks.schemaDesc)
       let stWork = w0 - ctx.work
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
-      try Self.validateSupportedTree(vt)
-      var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-      var nextId: Swift.UInt32 = 1
-      let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
-      let ve = nextViewEpoch; nextViewEpoch += 1
-      let nextMount = mounted ? (_snapshot.mountEpoch + 1) : _snapshot.mountEpoch
+      let vt = try " app-name (sw-min-render) "      let nextMount = mounted ? (_snapshot.mountEpoch + 1) : _snapshot.mountEpoch
       let snap = RevisionSnapshot(revision: _snapshot.revision + 1, mountEpoch: nextMount,
                                   viewEpoch: ve, codeEpoch: _snapshot.codeEpoch, modalReopenTick: 0,
                                   mainRoot: mainWire, screens: [],
-                                  amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, stWork, lists, nextId, snap)
-      return " app-name "Runtime.AmStatus.ok
+" (sw-min-commit) "      return " ams "ok
     } catch let tr as " app-name "Runtime.AlienTrap { return tr.code }
-    catch { return " app-name "Runtime.AmStatus.errInvalid }
+    catch { return " ams "errInvalid }
   }
 
   private func drainQueuedWork() {
@@ -393,7 +409,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
   }
 
   public func migrateFromSnapshot(_ amst: [Swift.UInt8]) -> Swift.Int32 {
-    if inTurn { return " app-name "Runtime.AmStatus.errBusy }
+    if inTurn { return " ams "errBusy }
     inTurn = true
     let rc = applyMigrationNow(amst)
     inTurn = false
@@ -407,7 +423,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
   }
 
   public func resetStore() -> Swift.Int32 {
-    if inTurn { return " app-name "Runtime.AmStatus.errBusy }
+    if inTurn { return " ams "errBusy }
     inTurn = true
     let rc = applyResetNow()
     inTurn = false
@@ -423,8 +439,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     inTurn = true
     let out: " app-name "Runtime.AlienVNode?
     do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      let rv = try rfn(ctx, committedState, Swift.Int64(listId), Swift.Int64(rowIndex))
+      let ctx = " app-name (sw-min-exec-ctx) "      let rv = try rfn(ctx, committedState, Swift.Int64(listId), Swift.Int64(rowIndex))
       if case .vnodeVal(_) = rv {
         let vt = try " app-name "Runtime.validateViewTree(ctx, rv, true, vp.hasNonzeroInsets)
         try Self.validateSupportedTree(vt)
@@ -437,7 +452,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     guard mounted, _snapshot.mountEpoch == startMount, let cur = liveListTotals[listId], rowIndex < cur.0 else { return nil }
     return out
   }
-"))
+")))
   ;; Emit noop-update SwiftUI Store boot, wire builder, migration, and host APIs.
   (def- swift-noop-store-methods ((app-name str)) -> str
     (cat "
@@ -454,8 +469,7 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     let st: " app-name "Runtime.AlienVal
     let stWork: Swift.Int64
     do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      let s0 = try hooks.fnInit(ctx)
+      let ctx = " app-name (sw-min-exec-ctx) "      let s0 = try hooks.fnInit(ctx)
       let w0 = ctx.work
       try " app-name "Runtime.amStateConforms(ctx, s0, hooks.schemaDesc)
       st = s0; stWork = w0 - ctx.work
@@ -470,19 +484,10 @@ public struct " app-name "RowViewId: Swift.Hashable, Swift.Sendable {
     }
     self.committedState = st; self.committedStateWork = stWork
     do {
-      let ctx = " app-name "Runtime.ExecCtx(profile: hooks.profile, effectiveCapMask: hooks.moduleCapMask & hooks.policyMask, strPool: hooks.strPool)
-      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + stWork) }
-      let vt = try " app-name "Runtime.validateViewTree(ctx, try hooks.fnView(ctx, st), false, vp.hasNonzeroInsets)
-      try Self.validateSupportedTree(vt)
-      var lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
-      var nextId: Swift.UInt32 = 1
-      let mainWire = try buildWire(ctx, st, vt.mainRoot, vp, true, &lists, &nextId)
-      let ve = nextViewEpoch; nextViewEpoch += 1
-      let snap = RevisionSnapshot(revision: 1, mountEpoch: 1, viewEpoch: ve, codeEpoch: 1,
+      let ctx = " app-name (sw-min-exec-ctx) "      if hooks.profile != 0 { try ctx.chargeFuel(1); try ctx.chargeWork(10 + stWork) }
+      let vt = try " app-name (sw-min-render) "      let snap = RevisionSnapshot(revision: 1, mountEpoch: 1, viewEpoch: ve, codeEpoch: 1,
                                   modalReopenTick: 0, mainRoot: mainWire, screens: [],
-                                  amstMemo: Self.makeAmstMemo(hooks: hooks, st: st), pendingEffects: [])
-      self.commitTurn(st, stWork, lists, nextId, snap)
-    } catch let tr as " app-name "Runtime.AlienTrap {
+" (sw-min-commit) "    } catch let tr as " app-name "Runtime.AlienTrap {
       self.initError = tr.code
     } catch {
       self.initError = " app-name "Runtime.AmStatus.errInvalid
@@ -551,72 +556,81 @@ public final class " app-name "Store: Observation.Observable {
 "))
   ;; Emit shared fail-closed Store capability masks and validateSupportedVNode for SwiftUI Store.
   (def emit-swift-validate-vnode ((app-name str) (mf nf/MirFeatures)) -> str
-    (let ((vm (nf/mirfeatures-vnode-mask mf)) (ff (nf/mf-feature-flags mf)) (gm (nf/mf-gesture-mask mf)))
+    (let* ((trap (cat app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus."))
+           (vm (nf/mirfeatures-vnode-mask mf)) (ff (nf/mf-feature-flags mf)) (gm (nf/mf-gesture-mask mf)))
       (cat "  nonisolated public static let supportedVNodeMask: Swift.UInt32 = " (str vm) "
   nonisolated public static let supportedFeatureFlags: Swift.UInt32 = " (str ff) "
   nonisolated public static let supportedGestureMask: Swift.UInt32 = " (str gm) "
 
   nonisolated fileprivate static func validateSupportedVNode(_ vn: " app-name "Runtime.AlienVNode) throws {
     let k = Swift.UInt32(vn.kind)
-    guard k <= 12 && ((supportedVNodeMask >> k) & 1) != 0 else { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
+    guard k <= 12 && ((supportedVNodeMask >> k) & 1) != 0 else { throw " trap "errInvalid) }
     if (vn.kind == 1 || vn.kind == 2) && (vn.style.layoutFlags & 3) != 0 && (supportedFeatureFlags & 2) == 0 {
-      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      throw " trap "errInvalid)
     }
     if vn.jumpSeq != 0 && (supportedFeatureFlags & 512) == 0 {
-      throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+      throw " trap "errInvalid)
     }
     for b in vn.binds {
       let ek = Swift.UInt32(b.evKind)
       if (ek == 2 || ek == 3 || ek == 11 || ek == 15 || ek == 16 || ek == 17) && ((supportedGestureMask >> ek) & 1) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
       if vn.kind == 5 && (ek == 3 || ek == 17) && (supportedFeatureFlags & 8) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
       if ek == 12 && (supportedFeatureFlags & 16) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
     }
     for p in vn.props {
       let pid = p.propId
       if (pid == 1 || pid == 5 || pid == 6 || pid == 12) && (supportedFeatureFlags & 32) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
       if (pid == 8 || pid == 23 || pid == 24 || pid == 25 || pid == 26) && (supportedFeatureFlags & 64) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
       if (pid == 22 || pid == 103 || pid == 104 || pid == 105) && (supportedFeatureFlags & 128) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
       if pid == 21 && vn.kind <= 3 && !p.isStr && (p.i32Val == 1 || p.i32Val == 2) && (supportedFeatureFlags & 256) == 0 {
-        throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid)
+        throw " trap "errInvalid)
       }
     }
     for ch in vn.children { if case .vnodeVal(let cv) = ch { try validateSupportedVNode(cv) } }
   }\n")))
+  ;; Initial empty snapshot followed by boot.
+  (def- sw-min-boot () -> str
+    "    self._snapshot = RevisionSnapshot(revision: 0, mountEpoch: 1, viewEpoch: 0, codeEpoch: 1,
+                                      modalReopenTick: 0, mainRoot: nil, screens: [], stateAmst: [], pendingEffects: [])
+    self.boot()
+  }
+")
   ;; Emit fail-closed pure-display noop-update SwiftUI Store with ObservationRegistrar and full Store contract.
   (def- swift-noop-store ((app-name str) (mf nf/MirFeatures)) -> str
-    (cat (emit-swift-store-snap app-name) "\n" (emit-swift-validate-vnode app-name mf) "
-  nonisolated fileprivate static func validateSupportedTree(_ vt: " app-name "Runtime.ValidatedViewTree) throws {
-    if !vt.screens.isEmpty { throw " app-name "Runtime.AlienTrap(" app-name "Runtime.AmStatus.errInvalid) }
+    (let ((rt (cat app-name "Runtime.")))
+      (cat (emit-swift-store-snap app-name) "\n" (emit-swift-validate-vnode app-name mf) "
+  nonisolated fileprivate static func validateSupportedTree(_ vt: " rt "ValidatedViewTree) throws {
+    if !vt.screens.isEmpty { throw " rt "AlienTrap(" rt "AmStatus.errInvalid) }
     if let mr = vt.mainRoot { try validateSupportedVNode(mr) }
   }
 
-  nonisolated fileprivate static func makeAmstMemo(hooks: " app-name "Runtime.KernelHooks, st: " app-name "Runtime.AlienVal) -> _AmstMemo {
+  nonisolated fileprivate static func makeAmstMemo(hooks: " rt "KernelHooks, st: " rt "AlienVal) -> _AmstMemo {
     let prof = hooks.profile; let caps = hooks.moduleCapMask & hooks.policyMask
     let sp = hooks.strPool; let desc = hooks.schemaDesc
     return _AmstMemo {
-      let dctx = " app-name "Runtime.ExecCtx(profile: prof, effectiveCapMask: caps, strPool: sp)
-      return (try? " app-name "Runtime.amstEncode(dctx, st, desc)) ?? []
+      let dctx = " rt "ExecCtx(profile: prof, effectiveCapMask: caps, strPool: sp)
+      return (try? " rt "amstEncode(dctx, st, desc)) ?? []
     }
   }
 
   private static var nextStoreInstance: Swift.UInt64 = 1
   private let _$observationRegistrar = Observation.ObservationRegistrar()
   public let storeInstanceId: Swift.UInt64
-  public var onEffects: (([(" app-name "Runtime.IssuedEffect, " app-name "EffectReceipt?)]) -> Swift.Void)? = nil
-  private let hooks: " app-name "Runtime.KernelHooks
-  private var committedState: " app-name "Runtime.AlienVal = .nilVal
+  public var onEffects: (([(" rt "IssuedEffect, " app-name "EffectReceipt?)]) -> Swift.Void)? = nil
+  private let hooks: " rt "KernelHooks
+  private var committedState: " rt "AlienVal = .nilVal
   private var committedStateWork: Swift.Int64 = 0
   private var liveListTotals: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)] = [:]
   private enum PendingVpOp {
@@ -630,8 +644,8 @@ public final class " app-name "Store: Observation.Observable {
   private var fatalInitError: Swift.Int32 = 0
   private var queuedMigs: [([Swift.UInt8], (@MainActor (Swift.Int32) -> Swift.Void)?)] = []
   private var queuedVps: [PendingVpOp] = []
-  private var vp: " app-name "Runtime.ViewportState = {
-    var v = " app-name "Runtime.ViewportState()
+  private var vp: " rt "ViewportState = {
+    var v = " rt "ViewportState()
     v.scale = 32; v.w = 6240; v.h = 13504; v.safeTop = 944; v.safeBot = 544
     return v
   }()
@@ -645,7 +659,7 @@ public final class " app-name "Store: Observation.Observable {
   public var snapshot: RevisionSnapshot {
     get { _$observationRegistrar.access(self, keyPath: \\.snapshot); return _snapshot }
   }
-  private func commitTurn(_ st: " app-name "Runtime.AlienVal,
+  private func commitTurn(_ st: " rt "AlienVal,
                           _ stWork: Swift.Int64,
                           _ lists: [Swift.UInt32: (Swift.UInt32, Swift.Int32, Swift.Int32)],
                           _ nextWId: Swift.UInt32,
@@ -662,24 +676,16 @@ public final class " app-name "Store: Observation.Observable {
   }
   #if canImport(Foundation)
   public let resourceBundle: Foundation.Bundle
-  public init(hooks: " app-name "Runtime.KernelHooks = " app-name "Kernel.defaultHooks(),
+  public init(hooks: " rt "KernelHooks = " app-name "Kernel.defaultHooks(),
               resourceBundle: Foundation.Bundle = .main) {
     self.storeInstanceId = Self.nextStoreInstance; Self.nextStoreInstance += 1
     self.hooks = hooks; self.resourceBundle = resourceBundle
-    self._snapshot = RevisionSnapshot(revision: 0, mountEpoch: 1, viewEpoch: 0, codeEpoch: 1,
-                                      modalReopenTick: 0, mainRoot: nil, screens: [], stateAmst: [], pendingEffects: [])
-    self.boot()
-  }
-  #else
-  public init(hooks: " app-name "Runtime.KernelHooks = " app-name "Kernel.defaultHooks()) {
+" (sw-min-boot) "  #else
+  public init(hooks: " rt "KernelHooks = " app-name "Kernel.defaultHooks()) {
     self.storeInstanceId = Self.nextStoreInstance; Self.nextStoreInstance += 1
     self.hooks = hooks
-    self._snapshot = RevisionSnapshot(revision: 0, mountEpoch: 1, viewEpoch: 0, codeEpoch: 1,
-                                      modalReopenTick: 0, mainRoot: nil, screens: [], stateAmst: [], pendingEffects: [])
-    self.boot()
-  }
-  #endif
-" (swift-noop-store-methods app-name)))
+" (sw-min-boot) "  #endif
+" (swift-noop-store-methods app-name))))
   ;; Emit pure-display noop-update SwiftUI RootView shell with full flex/overlay/RTL/a11y parity.
   (def- swift-noop-views ((app-name str) (mf nf/MirFeatures)) -> str
     (let* ((has-txt (nf/mf-has-vnode? mf 4)) (has-bg (nf/mf-has-bg-style? mf))

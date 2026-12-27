@@ -183,6 +183,11 @@ extension " app-name "Runtime {
     if !utf8Valid(s) { throw AlienTrap(AmStatus.errInvalid) }\n    return s\n  }\n
   fileprivate static func descNameEq(_ d: [Swift.UInt8], _ off: Swift.Int, _ nm: [Swift.UInt8]) -> Swift.Bool {\n    let nl = Swift.Int(rdU16(d, off))
     if nl != nm.count { return false }\n    for i in 0..<nl { if d[off + 2 + i] != nm[i] { return false } }\n    return true\n  }\n}\n"))
+  ;; Read one checked UTF-8 string body.
+  (def- sw-read-utf8 () -> str
+    "        let l = Swift.Int(rdU32(buf, pos)); pos += 4
+        if buf.count - pos < l { throw AlienTrap(AmStatus.errInvalid) }\n        let sb = Swift.Array(buf[pos..<(pos + l)]); pos += l
+        if !utf8Valid(sb) { throw AlienTrap(AmStatus.errUtf8) }\n")
   ;; Emit iterative AMST v1 direct typed decoder (Schedule 2: value allocations).
   (def- swift-wire-amst-dec-direct ((app-name str)) -> str
     (cat "
@@ -200,9 +205,7 @@ extension " app-name "Runtime {
         if bv > 1 { throw AlienTrap(AmStatus.errInvalid) }\n        return .boolVal(bv == 1)\n      case 2:
         if tag != 2 || buf.count - pos < 8 { throw AlienTrap(AmStatus.errSchemaMismatch) }\n        let x = rdI64(buf, pos); pos += 8
         if x < iMobMin || x > iMobMax { throw AlienTrap(AmStatus.errInvalid) }\n        return .intVal(x)\n      case 3:
-        if tag != 3 || buf.count - pos < 4 { throw AlienTrap(AmStatus.errSchemaMismatch) }\n        let l = Swift.Int(rdU32(buf, pos)); pos += 4
-        if buf.count - pos < l { throw AlienTrap(AmStatus.errInvalid) }\n        let sb = Swift.Array(buf[pos..<(pos + l)]); pos += l
-        if !utf8Valid(sb) { throw AlienTrap(AmStatus.errUtf8) }\n        return try mkStr(ctx, sb)\n      case 4, 5:
+        if tag != 3 || buf.count - pos < 4 { throw AlienTrap(AmStatus.errSchemaMismatch) }\n" (sw-read-utf8) "        return try mkStr(ctx, sb)\n      case 4, 5:
         if tag != (t == 4 ? 4 : 5) || buf.count - pos < 4 { throw AlienTrap(AmStatus.errSchemaMismatch) }\n        let n = Swift.Int(rdU32(buf, pos)); pos += 4
         if n > amstMaxNodes { throw AlienTrap(AmStatus.errStateTooLarge) }\n        if n > buf.count - pos { throw AlienTrap(AmStatus.errInvalid) }
         if n == 0 { return t == 5 ? try mkVec(ctx, []) : .nilVal }\n        if t == 4 { frames.append(.list(tpos + 1, n, [], depth + 1)) }
@@ -238,6 +241,11 @@ extension " app-name "Runtime {
         case .strct(_, let fns, let ftys, let idx, _, let d):\n          let fnm = try amstReadName(buf, &pos)
           if !descNameEq(sd.desc, fns[idx], fnm) { throw AlienTrap(AmStatus.errSchemaMismatch) }\n          curVal = try readNext(ftys[idx], d)
         case .adt(_, let ftys, let idx, _, let d): curVal = try readNext(ftys[idx], d)\n        }\n      }\n    }\n  }\n}\n"))
+  ;; Read one checked field count.
+  (def- sw-read-fields () -> str
+    "        if buf.count - pos < 2 { throw AlienTrap(AmStatus.errInvalid) }\n        let fc = Swift.Int(rdU16(buf, pos)); pos += 2
+        if fc > 255 { throw AlienTrap(AmStatus.errInvalid) }\n        if fc == 0 {\n          let ev = try mkVec(ctx, [])
+")
   ;; Emit iterative AMST v1 generic AmstVal decoder (Schedule 3: wrapper allocations).
   (def- swift-wire-amst-dec-generic ((app-name str)) -> str
     (cat "
@@ -253,20 +261,15 @@ extension " app-name "Runtime {
         return try mkStruct(ctx, (amstTypeId << 16) | 1, [.boolVal(b)])\n      case 2:\n        if buf.count - pos < 8 { throw AlienTrap(AmStatus.errInvalid) }
         let x = rdI64(buf, pos); pos += 8\n        if x < iMobMin || x > iMobMax { throw AlienTrap(AmStatus.errInvalid) }
         return try mkStruct(ctx, (amstTypeId << 16) | 2, [.intVal(x)])\n      case 3:\n        if buf.count - pos < 4 { throw AlienTrap(AmStatus.errInvalid) }
-        let l = Swift.Int(rdU32(buf, pos)); pos += 4\n        if buf.count - pos < l { throw AlienTrap(AmStatus.errInvalid) }
-        let sb = Swift.Array(buf[pos..<(pos + l)]); pos += l\n        if !utf8Valid(sb) { throw AlienTrap(AmStatus.errUtf8) }\n        let sv = try mkStr(ctx, sb)
+" (sw-read-utf8) "        let sv = try mkStr(ctx, sb)
         return try mkStruct(ctx, (amstTypeId << 16) | 3, [sv])\n      case 4, 5:\n        if buf.count - pos < 4 { throw AlienTrap(AmStatus.errInvalid) }
         let n = Swift.Int(rdU32(buf, pos)); pos += 4\n        if n > amstMaxNodes { throw AlienTrap(AmStatus.errStateTooLarge) }
         if n > buf.count - pos { throw AlienTrap(AmStatus.errInvalid) }\n        if n == 0 {\n          let inner = try mkVec(ctx, [])
           return try mkStruct(ctx, (amstTypeId << 16) | Swift.UInt32(tag), [inner])\n        }\n        if tag == 4 { frames.append(.list(n, [], depth + 1)) }
         else { frames.append(.vec(n, [], depth + 1)) }\n        return nil\n      case 6:\n        let tnm = try mkStr(ctx, try amstReadName(buf, &pos))
-        if buf.count - pos < 2 { throw AlienTrap(AmStatus.errInvalid) }\n        let fc = Swift.Int(rdU16(buf, pos)); pos += 2
-        if fc > 255 { throw AlienTrap(AmStatus.errInvalid) }\n        if fc == 0 {\n          let ev = try mkVec(ctx, [])
-          return try mkStruct(ctx, (amstTypeId << 16) | 6, [tnm, ev])\n        }\n        frames.append(.strct(tnm, fc, [], nil, depth + 1))\n        return nil
+" (sw-read-fields) "          return try mkStruct(ctx, (amstTypeId << 16) | 6, [tnm, ev])\n        }\n        frames.append(.strct(tnm, fc, [], nil, depth + 1))\n        return nil
       case 7:\n        let tnm = try mkStr(ctx, try amstReadName(buf, &pos))\n        let cnm = try mkStr(ctx, try amstReadName(buf, &pos))
-        if buf.count - pos < 2 { throw AlienTrap(AmStatus.errInvalid) }\n        let fc = Swift.Int(rdU16(buf, pos)); pos += 2
-        if fc > 255 { throw AlienTrap(AmStatus.errInvalid) }\n        if fc == 0 {\n          let ev = try mkVec(ctx, [])
-          return try mkStruct(ctx, (amstTypeId << 16) | 7, [tnm, cnm, ev])\n        }\n        frames.append(.adt(tnm, cnm, fc, [], depth + 1))\n        return nil
+" (sw-read-fields) "          return try mkStruct(ctx, (amstTypeId << 16) | 7, [tnm, cnm, ev])\n        }\n        frames.append(.adt(tnm, cnm, fc, [], depth + 1))\n        return nil
       default: throw AlienTrap(AmStatus.errInvalid)\n      }\n    }\n    var curVal = try readOne(1)\n    while true {\n      if let v = curVal {
         guard let top = frames.popLast() else {\n          if pos != buf.count { throw AlienTrap(AmStatus.errInvalid) }\n          return v\n        }
         switch top {\n        case .list(let n, var arr, let d):\n          arr.append(v)
@@ -419,25 +422,24 @@ extension " app-name "Runtime {
   (def- swift-wire-hooks ((app-name str)) -> str
     (let ((sig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasMigrate: Swift.Bool, hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnUpdate: @escaping @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?")
           (nsig "profile: Swift.Int32, policyMask: Swift.UInt32, moduleCapMask: Swift.UInt32, schemaDesc: [Swift.UInt8], schemaHash: Swift.UInt64, strPool: [AlienBytes], hasRenderRow: Swift.Bool, fnInit: @escaping @Sendable (ExecCtx) throws -> AlienVal, fnView: @escaping @Sendable (ExecCtx, AlienVal) throws -> AlienVal, fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?"))
-      (cat "\nextension " app-name "Runtime {\n  public struct KernelHooks: Swift.Sendable {\n"
-           "    public let profile: Swift.Int32; public let policyMask: Swift.UInt32; public let moduleCapMask: Swift.UInt32\n"
-           "    public let schemaDesc: [Swift.UInt8]; public let schemaHash: Swift.UInt64; public let strPool: [AlienBytes]\n"
-           "    public let hasMigrate: Swift.Bool; public let hasRenderRow: Swift.Bool; fileprivate let isDefaultUpdate: Swift.Bool\n"
-           "    public let fnInit: @Sendable (ExecCtx) throws -> AlienVal; public let fnUpdate: @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal\n"
-           "    public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal; public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?\n"
-           "    public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?\n"
-           "    public init(" sig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = hasMigrate; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = false; self.fnInit = fnInit; self.fnUpdate = fnUpdate; self.fnView = fnView; self.fnMigrate = fnMigrate; self.fnRenderRow = fnRenderRow }\n"
-           "    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try ctx.enterFn(); defer { ctx.leaveFn() }; return try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }\n"
-           "  }\n" "  public final class WireTree: @unchecked Sendable {\n"
-           "    public let wireId: Swift.UInt32; public let vnode: AlienVNode; public let effKey: Swift.Int64\n"
-           "    public let lastHostRev: Swift.UInt32; public let scrollGen: Swift.UInt32; public let lastSampleSeq: Swift.UInt32\n"
-           "    public let scrollY: Swift.Int64; public let maxScroll: Swift.Int64; public let jumpSeq: Swift.UInt32\n"
-           "    public let children: [WireTree]; public let rowChildren: [WireTree]\n"
-           "    public init(wireId: Swift.UInt32, vnode: AlienVNode, effKey: Swift.Int64, lastHostRev: Swift.UInt32 = 0, scrollGen: Swift.UInt32 = 0, lastSampleSeq: Swift.UInt32 = 0, scrollY: Swift.Int64 = 0, maxScroll: Swift.Int64 = 0, jumpSeq: Swift.UInt32 = 0, children: [WireTree], rowChildren: [WireTree] = []) {\n"
-           "      self.wireId = wireId; self.vnode = vnode; self.effKey = effKey; self.lastHostRev = lastHostRev; self.scrollGen = scrollGen; self.lastSampleSeq = lastSampleSeq; self.scrollY = scrollY; self.maxScroll = maxScroll; self.jumpSeq = jumpSeq; self.children = children; self.rowChildren = rowChildren\n"
-           "    }\n" "  }\n" "  public struct WireScreen: @unchecked Sendable {\n"
-           "    public let screenId: Swift.UInt32; public let presKind: Swift.UInt8; public let title: [Swift.UInt8]; public let root: WireTree\n"
-           "  }\n}\n")))
+      (cat "\nextension " app-name "Runtime {\n  public struct KernelHooks: Swift.Sendable {
+    public let profile: Swift.Int32; public let policyMask: Swift.UInt32; public let moduleCapMask: Swift.UInt32
+    public let schemaDesc: [Swift.UInt8]; public let schemaHash: Swift.UInt64; public let strPool: [AlienBytes]
+    public let hasMigrate: Swift.Bool; public let hasRenderRow: Swift.Bool; fileprivate let isDefaultUpdate: Swift.Bool
+    public let fnInit: @Sendable (ExecCtx) throws -> AlienVal; public let fnUpdate: @Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal
+    public let fnView: @Sendable (ExecCtx, AlienVal) throws -> AlienVal; public let fnMigrate: (@Sendable (ExecCtx, AlienVal, AlienVal) throws -> AlienVal)?
+    public let fnRenderRow: (@Sendable (ExecCtx, AlienVal, Swift.Int64, Swift.Int64) throws -> AlienVal)?\n    public init(" sig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = hasMigrate; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = false; self.fnInit = fnInit; self.fnUpdate = fnUpdate; self.fnView = fnView; self.fnMigrate = fnMigrate; self.fnRenderRow = fnRenderRow }
+    fileprivate init(_noopWithNoCustomUpdate: Swift.Void, " nsig ") { self.profile = profile; self.policyMask = policyMask; self.moduleCapMask = moduleCapMask; self.schemaDesc = schemaDesc; self.schemaHash = schemaHash; self.strPool = strPool; self.hasMigrate = false; self.hasRenderRow = hasRenderRow; self.isDefaultUpdate = true; self.fnInit = fnInit; self.fnUpdate = { ctx, s, _ in try ctx.enterFn(); defer { ctx.leaveFn() }; return try " app-name "Runtime.mkPair(ctx, s, .nilVal) }; self.fnView = fnView; self.fnMigrate = nil; self.fnRenderRow = fnRenderRow }
+  }\n  public final class WireTree: @unchecked Sendable {
+    public let wireId: Swift.UInt32; public let vnode: AlienVNode; public let effKey: Swift.Int64
+    public let lastHostRev: Swift.UInt32; public let scrollGen: Swift.UInt32; public let lastSampleSeq: Swift.UInt32
+    public let scrollY: Swift.Int64; public let maxScroll: Swift.Int64; public let jumpSeq: Swift.UInt32
+    public let children: [WireTree]; public let rowChildren: [WireTree]
+    public init(wireId: Swift.UInt32, vnode: AlienVNode, effKey: Swift.Int64, lastHostRev: Swift.UInt32 = 0, scrollGen: Swift.UInt32 = 0, lastSampleSeq: Swift.UInt32 = 0, scrollY: Swift.Int64 = 0, maxScroll: Swift.Int64 = 0, jumpSeq: Swift.UInt32 = 0, children: [WireTree], rowChildren: [WireTree] = []) {
+      self.wireId = wireId; self.vnode = vnode; self.effKey = effKey; self.lastHostRev = lastHostRev; self.scrollGen = scrollGen; self.lastSampleSeq = lastSampleSeq; self.scrollY = scrollY; self.maxScroll = maxScroll; self.jumpSeq = jumpSeq; self.children = children; self.rowChildren = rowChildren
+    }\n  }\n  public struct WireScreen: @unchecked Sendable {
+    public let screenId: Swift.UInt32; public let presKind: Swift.UInt8; public let title: [Swift.UInt8]; public let root: WireTree
+  }\n}\n")))
   ;; Emit Layer A persistent wire-ID engine, HeadlessSession, and ATOB v2 serializer.
   (def- swift-wire-headless-atob ((app-name str)) -> str
     (cat "

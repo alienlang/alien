@@ -240,14 +240,9 @@
            (cond
              ((or (not (f-finite? w0)) (f<= w0 0.0))
               (make-springstate target 0.0 target t))
-             ((not (f-finite? zeta))
-              (let* ((r1 (if (f64> c 0.0) (f64/ (f64- 0.0 k) c) 0.0))
-                     (e1 (m/exp (f64* r1 dt-s)))
-                     (x-new (f64* x0 e1))
-                     (v-new (f64* (f64* x0 r1) e1)))
-                (finish-spring x-new v-new target pe ve)))
              ((f64< zeta 0.999999) (step-underdamped x0 vel target w0 gamma zeta pe ve dt-s))
              ((f<= zeta 1.000001) (step-critical x0 vel target w0 pe ve dt-s))
+             ;; An overflowed (infinite) zeta takes the slow-root branch of step-overdamped.
              (t (step-overdamped x0 vel target w0 zeta k c pe ve dt-s))))))))
 
   ;; Exact Apple UIScrollView rubber-band displacement function, odd-symmetric and bounded by +/-dim.
@@ -319,14 +314,13 @@
 
   ;; Advance exponential friction fling decay with optional bounds, rubber-band, and bounce-back.
   (def decay-step ((st DecayState) (cfg DecayConfig) (dt-us i64)) -> DecayState
-    (let ((pos (decaystate-pos st))
-          (vel (decaystate-vel st))
-          (d (decayconfig-decel-per-ms cfg))
-          (ve (decayconfig-vel-eps cfg))
-          (bounded (decayconfig-has-bounds cfg))
-          (bounce (decayconfig-bounce-back cfg))
-          (lo (decayconfig-min-bound cfg))
-          (hi (decayconfig-max-bound cfg)))
+    (let* ((pos (decaystate-pos st))
+           (vel (decaystate-vel st))
+           (d (decayconfig-decel-per-ms cfg))
+           (bounded (decayconfig-has-bounds cfg))
+           (bounce (decayconfig-bounce-back cfg))
+           (lo (decayconfig-min-bound cfg))
+           (hi (decayconfig-max-bound cfg)))
       (cond
         ((decaystate-settled st) st)
         ((or (not (f-finite? pos)) (not (f-finite? vel)) (not (decay-cfg-valid? cfg))
@@ -355,19 +349,14 @@
                        (f64* (f64* vel dt-s)
                              (f64- 1.0 (f64* u (f64- 0.5 (f64* u (f64- (f64/ 1.0 6.0) (f64/ u 24.0))))))))
                       (t (f64/ (f64- vel v1) k))))
-                (p1 (f64+ pos dx)))
+                (p1 (f64+ pos dx))
+                (bad (or (not (f-finite? p1)) (not (f-finite? v1))))
+                (out (and bounded (or (f64< p1 lo) (f64> p1 hi))))
+                (x (cond (bad pos) ((not out) p1) ((f64< p1 lo) lo) (t hi))))
            (cond
-             ((or (not (f-finite? p1)) (not (f-finite? v1)))
-              (make-decaystate pos 0.0 pos nil t pos))
-             ((and bounded (or (f64< p1 lo) (f64> p1 hi)))
-              (let ((bound (if (f64< p1 lo) lo hi)))
-                (if bounce
-                  (make-decaystate p1 v1 bound t nil (decay-display p1 cfg))
-                  (make-decaystate bound 0.0 bound nil t bound))))
-             ((f<= (f-abs v1) ve)
-              (make-decaystate p1 0.0 p1 nil t p1))
-             (t
-              (make-decaystate p1 v1 p1 nil nil p1))))))))
+             ((and out bounce (not bad)) (make-decaystate p1 v1 x t nil (decay-display p1 cfg)))
+             ((or bad out (f<= (f-abs v1) (decayconfig-vel-eps cfg))) (make-decaystate x 0.0 x nil t x))
+             (t (make-decaystate x v1 x nil nil x))))))))
 
   ;; Project the analytical resting position for exponential decay: x + (v / 1000) / (-ln(decel)).
   (def project-resting ((pos f64) (vel f64) (decel-per-ms f64)) -> f64
