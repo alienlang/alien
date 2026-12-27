@@ -20,11 +20,13 @@
           (digits s (fx+ i 1) n w max)))))
 
   ;; Checks the exact decoded length from the Base64 padding before taking an allocated slice.
+  ;; The little-endian word for "==" is 15677.
   (def- b64-size ((s str) (i i64) (j i64)) -> i64
     (let ((n (fx- j i)))
       (if (or (fx< n 4) (not (fx= (fxand n 3) 0))) -1
         (fx- (fx* 3 (fxshr n 2))
-             (if (fx= (byte s (fx- j 1)) 61) (if (fx= (byte s (fx- j 2)) 61) 2 1) 0)))))
+             (let ((tail (bytes-u16-at s (fx- j 2))))
+               (if (fx= (fxshr tail 8) 61) (if (fx= tail 15677) 2 1) 0))))))
 
   ;; Parses nonempty LF/CRLF tiktoken rank lines in one self-tail-recursive loop (O(1) Wasm32 stack).
   (def- rank-lines ((s str) (i i64) (l m/BpeLimits) (p pre/Pattern) (left i64) (budget i64)
