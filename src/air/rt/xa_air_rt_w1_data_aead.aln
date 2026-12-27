@@ -124,9 +124,11 @@
   (list 'or (list 'and (list 'shr p 8) 71777214294589695) (list 'and (list 'shl p 8) -71777214294589696)))
 
 ;; Shared constant-time bitsliced Boyar-Peralta AES S-box over 8 bit-planes in `pl[0..56]` with XNOR mask `m`.
+;; `wasm-unchecked` here and in `rt_w1d_aes_enc_planes` / `rt_w1d_ghash_mul_sw`: they touch only runtime-owned state (stack
+;; buffers, key schedules, contexts). Pack and unpack can take caller pointers, so they keep the Wasm bounds checks.
 (def- xa-air-rt-w1d-aes-bp-sbox-routine ()
   (list 'routine "rt_w1d_aes_bp_sbox_planes" '((pl ptr) (m i64)) '-> '()
-    '(attrs noguard no-tc noinline)
+    '(attrs noguard no-tc noinline wasm-unchecked)
     (list 'let '((p0 i64 (load i64 pl 0)) (p1 i64 (load i64 pl 8)) (p2 i64 (load i64 pl 16)) (p3 i64 (load i64 pl 24))
                  (p4 i64 (load i64 pl 32)) (p5 i64 (load i64 pl 40)) (p6 i64 (load i64 pl 48)) (p7 i64 (load i64 pl 56)))
       (xa-air-rt-w1d-aes-bp-sbox 'm '(p0 p1 p2 p3 p4 p5 p6 p7) '(s0 s1 s2 s3 s4 s5 s6 s7)
@@ -174,7 +176,7 @@
 ;; Generated routine `rt_w1d_aes_enc_planes(rkp, nr, pl)`: constant-time 4-block bitsliced AES encryption in place.
 (def- xa-air-rt-w1d-aes-enc-planes-routine ()
   (list 'routine "rt_w1d_aes_enc_planes" '((rkp ptr) (nr i64) (pl ptr)) '-> '()
-    '(attrs noguard no-tc)
+    '(attrs noguard no-tc wasm-unchecked)
     (list 'let '((r i64 1))
       '(store i64 pl 0 (xor (load i64 pl 0) (load i64 rkp 0)))   '(store i64 pl 8 (xor (load i64 pl 8) (load i64 rkp 8)))
       '(store i64 pl 16 (xor (load i64 pl 16) (load i64 rkp 16))) '(store i64 pl 24 (xor (load i64 pl 24) (load i64 rkp 24)))
@@ -291,7 +293,7 @@
         (ret (bswap64 c))))
     ;; GHASH product `x := x * h` in GF(2^128) (both as two big-endian-loaded words, high first). Karatsuba over three
     ;; 64x64 products; the high half of each comes from the bit-reversed operands. Then the shift-and-fold reduction.
-    (routine "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr)) -> () (attrs noguard no-tc)
+    (routine "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr)) -> () (attrs noguard no-tc wasm-unchecked)
       (let* (($x2 y1 (load i64 x 0) y0 (load i64 x 8) h1 (load i64 h 0) h0 (load i64 h 8)
                   y1r (call "rt_w1d_rev64" y1) y0r (call "rt_w1d_rev64" y0)
                   h1r (call "rt_w1d_rev64" h1) h0r (call "rt_w1d_rev64" h0)
