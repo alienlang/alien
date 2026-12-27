@@ -1224,7 +1224,9 @@
         ;; PRIORITY (0x2) and unknown extension frames are ignored.
         (t ss))))
 
-  ;; Confirm GOAWAY wire-buffer flush and transport close within 3.5 s; on stall kill writer & close transport.
+  ;; Confirm GOAWAY wire-buffer flush and transport close within 3.5 s; on stall kill writer & close transport. The two
+  ;; actors of an actor-backed transport are asked to end, not killed, since they own what only they can release, such as
+  ;; TLS keys. If they wait for the socket, its owner wakes them by closing it when this has returned 'timeout.
   (def- srv-stop-conn-close ((ss H2SrvState) (tr H2Transport)) -> sym (!io !actors)
     (let* ((dl (fx+ (net/acr-monotonic-ns) 3500000000)) (w (h2srvstate-writer ss)) ((rep (pid H2WriterAck)) (self)))
       (monitor w)
@@ -1239,9 +1241,7 @@
           (let ((rem (fx/ (fx- dl (net/acr-monotonic-ns)) 1000000)))
             (sup/unlink w)
             (sup/exit-actor w 'kill)
-            (if (not (transport-close tr rem))
-              (match tr ((H2ActorTransport rd wr) (sup/exit-actor wr 'kill) (sup/exit-actor rd 'kill) nil) (_ nil))
-              nil)
+            (transport-close tr rem)
             'timeout)))))
 
   ;; Server connection coordinator loop: processes frames and lifecycle events without blocking on handlers.
