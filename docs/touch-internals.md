@@ -893,6 +893,9 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Core AMEV/insets/deep-link admission, Android View Host (see [`touch-wave3.md`](designs/touch/touch-wave3.md)), smooth compositor/host transitions, hardened offline-first sync (`lib/touch/offline_sync.aln`), and pure-Alien `AlienPic` build/install scripts (zero `.sh`/`.py` wrappers).
 - **Direct ARM64 AOT Backend (`lib/touch/aot_arm64*.aln`)**:
   - Zero-clang Mach-O/ELF64 codegen with bounded leaf inlining, Granlund-Montgomery `SMULH` const div/mod, and 64B `LDP`/`STP` copy loops.
+  - Compact code: `x21` holds the running function's error exit, and a failing stub returns there, so call sites
+    test no status. Entry metering, allocation, arena provenance and element copies exist once per module. A fixnum tag is tested
+    once per path, stack slots are addressed from `SP`, and functions that no ABI entry reaches emit no code.
   - Beats Clang C11 `-O2` across all 6 benchmarks on live Apple Silicon M1 (`224.3 KB` iOS dylib, `210.8 KB` Android `.so`), and runs **1.076x** faster than Clang `-O2` (`0.542 us` vs `0.583 us` p50) over 2,000 live LTR/RTL wrap toggles.
 - **Direct Wasm32 AOT Backend (`lib/touch/aot_wasm32*.aln`)**:
   - Pure-Alien zero-clang Wasm32 backend with zero-spill operand-stack helpers (`VNode2..7`, `Vec5..6`, `Struct1..4`), constant folding, and reachable-call DCE.
@@ -1035,15 +1038,14 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
     - `AlienPic 2.2` `am_app_step` pinch: **9.17 us** min / **9.67 us** p50 (**1.13x** p50 vs accelerated Clang `-O2` `10.88 us`; prior RN/V8 reference `22.49 us` p50); `w3_lazy10k` **1.46 us** min / **1.58 us** p50 (**1.06x** p50 vs Clang `-O2` `1.67 us`); `w1_flex500` **43.25 us** min / **45.58 us** p50 (**1.16x** p50 vs Clang `-O2` `52.75 us`); `w2_diff1k` **58.88 us** min / **63.62 us** p50 (**1.13x** p50 vs Clang `-O2` `72.17 us`).
     - Engine optimizations: O(1) prop LUTs, scalar-hoisted nursery/string-arena (`spaces[3]`) provenance
       (`vn_get_vec_fast`/`vn_get_str_fast`) + native-only `AM_LAY_NATIVE_LE_FAST` layout provenance (0 B
-      Wasm32 growth), `spaces[1]` committed-state nursery peel, 8-byte `AmTProp` compare, ordered-children
+      Wasm32 growth), one shared `spaces` provenance scan, 8-byte `AmTProp` compare, ordered-children
       `rec_emit` skip, fused `LDRH` halfword kind/arena & `AmCodeSlot` checks, exact inline 1-work metering,
       inline exact 59-bit constant shifts (`0` `am_rt_i59_op` relocs in `AlienPic 2.2`), `CMN` negative
-      immediate comparisons/`case`/`+`/`-` across `[-511, 511]`, zero-spill leaf allocators
-      (`STUB-MK-VEC1..6`, `STUB-MK-STRUCT1..6`, `STUB-MK-VNODE` argc 2..6 with fast-fail,
+      immediate comparisons/`case`/`+`/`-` across `[-511, 511]`, register-argument leaf allocators
+      (`STUB-MK-VEC1..6`, `STUB-MK-STRUCT1..6`, `STUB-MK-VNODE` with fast-fail,
       `STUB-STRUCT-PRED`, `STUB-FREEZE`, `STUB-MK-EFFECT`, `STUB-STR-BYTE-LEN`, `STUB-STRUCT-TAG-OF`),
-      zero-spill all-atom reverse-register staging (`n <= 6`), and pure leaf-frame elision
-      (`leaf-no-frame` + `emit-cold-stubs-leaf`).
-    - Verified parity: bit-identical AMBP output on `AlienPic`, `w1`, `w2`, and `w3_lazy10k`, plus live `qemu-aarch64` exact work-budget (`0..75`), OOM slow-path (`cap 16..512`), 59-bit shift & `CMN` negative-immediate edge cases, `spaces[0..3]` provenance guards, and frameless-leaf cold-trap parity on `vec1..6`/`struct1..6`.
+      and argument staging that keeps atoms and the last computed value out of the stack.
+    - Verified parity: bit-identical AMBP output on `AlienPic`, `w1`, `w2`, and `w3_lazy10k`, plus live `qemu-aarch64` exact work-budget (`0..75`), OOM slow-path (`cap 16..512`), 59-bit shift & `CMN` negative-immediate edge cases, and `spaces[0..3]` provenance guards.
   - **Direct ARM64 10K LazyList & Comparators:** `w3_lazy10k` runs in **1.46 us** min / **1.58 us** p50 on Apple Silicon M4 Pro (**1.06x** p50 vs Clang `-O2` `1.67 us`) with byte-identical AMBP + AMEF parity, alongside matched Jetpack Compose (`bench/touch/comparators/android-compose/AlienPicComposeActivity.kt`) and React Native (`bench/touch/comparators/react-native/AlienPicRNApp.js`) comparators.
 - **All-Pillar `AlienPic Studio` v12 (`examples/alienpic/studio/`):**
   - Exercises all 4 companion mobile pillars end-to-end with `0 B` core bloat in `lib/touch/` or `ext/touch/core/` (65 core files audited):

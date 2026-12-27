@@ -82,43 +82,26 @@
   (let ((imm (fxand w 67108863)))
     (if (>= imm 33554432) (- imm 67108864) imm)))
 
-;; Verifies a div-zero cold stub loads AM_ERR_DIV_ZERO into x9 and stores w9 to [x20]
-;; (either inline or via an optional B to the shared cold tail -> BL STUB-TRAP).
-(def- div-zero-stub-ok? ((text str) (tgt i64) (imm-ws (list i64))) -> bool
-  (let ((n (len imm-ws))
-        (nw (/ (len text) 4))
-        (str-err (enc/ins-str-w 9 20 0)))
-    (if (not (words-match? text tgt imm-ws))
-      nil
-      (let ((k (+ tgt n)))
-        (if (>= k nw)
-          nil
-          (let* ((w1 (word-at text k))
-                 (op1 (fxand w1 4227858432))) ; top 6 bits: 0x14000000=B, 0x94000000=BL
-            (cond
-              ((= w1 str-err) t)
-              ((= op1 2483027968) ; BL STUB-TRAP directly
-               (let ((st (+ k (b26-offset w1))))
-                 (and (>= st 0) (< st nw) (= (word-at text st) str-err))))
-              ((= op1 335544320) ; B .L_trap_tail -> BL STUB-TRAP
-               (let ((tl (+ k (b26-offset w1))))
-                 (if (or (< tl 0) (>= tl nw))
-                   nil
-                   (let ((wt (word-at text tl)))
-                     (cond
-                       ((= wt str-err) t)
-                       ((= (fxand wt 4227858432) 2483027968)
-                        (let ((st (+ tl (b26-offset wt))))
-                          (and (>= st 0) (< st nw) (= (word-at text st) str-err))))
-                       (t nil))))))
-              (t nil))))))))
+;; Follows an unconditional B at word index i, or returns -1.
+(def- follow-b ((text str) (i i64)) -> i64
+  (if (or (< i 0) (>= (* i 4) (len text))) -1
+    (let ((w (word-at text i)))
+      (if (= (fxand w 4227858432) 335544320) (+ i (b26-offset w)) -1))))
 
-;; Counts `CBZ X0` zero-divisor guards and how many branch to a stub storing AM_ERR_DIV_ZERO into *err.
+;; Verifies that a zero-divisor jump reaches a stub that loads AM_ERR_DIV_ZERO into x9 and
+;; continues in STUB-TRAP, which stores w9 to [x20].
+(def- div-zero-stub-ok? ((text str) (tgt i64) (imm-ws (list i64))) -> bool
+  (let ((st (follow-b text tgt)))
+    (and (words-match? text st imm-ws)
+         (words-match? text (follow-b text (+ st (len imm-ws))) (list (enc/ins-str-w 9 20 0))))))
+
+;; Counts 64-bit CBZ guards on a home register (x23..x28; the stubs only test scratch registers)
+;; and how many of them reach a stub storing AM_ERR_DIV_ZERO into *err.
 (def- scan-cbz ((text str) (i i64) (n i64) (imm-ws (list i64)) (sites i64) (good i64)) -> (pair i64 i64)
   (if (>= i n)
     (cons sites good)
     (let ((w (word-at text i)))
-      (if (= (fxand w 4278190111) 3019898880)
+      (if (and (= (fxand w 4278190080) 3019898880) (>= (fxand w 31) 23) (<= (fxand w 31) 28))
         (scan-cbz text (+ i 1) n imm-ws (+ sites 1)
                   (if (div-zero-stub-ok? text (+ i (cbz-offset w)) imm-ws) (+ good 1) good))
         (scan-cbz text (+ i 1) n imm-ws sites good)))))
