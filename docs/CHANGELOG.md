@@ -811,6 +811,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
 - **Touch browser bridge:** Turn admission, output records, buffer planning, lazy memory regions and sticky headers of the Wasm bridge are now Typed Alien-S in `ext/touch/web/am_wasm_exports_s.als`, and the AOT core exports its runtime calls directly instead of through 22 C wrappers. Same exports, no larger engine, and sticky-header lookups run 2.4x to 11x faster.
+- **AlienDB Mobile file operations:** Moved the descriptor cache, manifest and log pins, rotation and flush policy of an
+  open POSIX handle to Typed Alien-S. One C loop performs its requests. The suite replays the recorded system calls of the
+  retired C with an error at every traced call, close and fault hook. One fix changes behavior: after a failed flush, a
+  read that evicts a dirty file closes it instead of flushing it again, which could report lost data as flushed.
 - **AlienDB Mobile edition protocols:** Moved the crash order of creation, preparation and destruction on POSIX, its
   durability conditions and its failure policy from C to one Typed Alien-S table, together with S7 handle admission.
   A test replays the system-call traces of the old C sequences, with a failure at each write, flush, stat, unlink and

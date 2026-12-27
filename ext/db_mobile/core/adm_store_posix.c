@@ -1,7 +1,7 @@
 /* AlienDB Mobile POSIX S1-S10 storage adapter (storage design sections 3-6, 11).
  * See docs/designs/db/alien-db-mobile-storage-design.md.
- * Keep descriptor ownership, platform flags, syscalls and locks here. The freestanding
- * store leaves validate observations, order the edition protocols and plan quarantine and cache transitions. */
+ * Keep platform flags, syscalls and locks here. The freestanding store leaves validate observations, order the
+ * edition protocols and file operations, and own the cache slots, manifest pins and quarantine decisions. */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -171,8 +171,8 @@ static int flush_fd_kind(AdmStore *store, int fd, const char *name, bool is_dir,
 }
 static int flush_dir_fd(AdmStore *store, int dirfd, const char *name, int *out_err) { return flush_fd_kind(store, dirfd, name, true, out_err); }
 
-/* Optional pins ignore open failure (-1), never a bad stat. Latch creation before stat, even on rejection.
- * Site 17 is file_size only: it uses fstatat directly, never this open path. */
+/* The pins of adm_s_file_step ignore open failure (-1), never a bad stat. Latch creation before stat, even on
+ * rejection. Site 17 is file_size only: it uses fstatat directly, never this open path. */
 enum { PIN_MANIFEST = -1, PIN_LOG = -2 };
 static int open_reg_in_ed(int ed_fd, const char *fname, int acc, int site, uint64_t *out_sz, bool *dirty) {
     struct stat st;
@@ -355,9 +355,16 @@ uint64_t adm_store_handle_free_space(const AdmStoreHandle *h) {
 _Static_assert(sizeof(off_t) >= 8u, "64-bit off_t required");
 _Static_assert(sizeof(AdmQuarEntry) == 259u && offsetof(AdmQuarEntry, enc_name) == 1u && offsetof(AdmQuarEntry, ed_id) == 242u, "AdmQuarEntry layout");
 _Static_assert(sizeof(AdmLockEntry) == 242u && offsetof(AdmLockEntry, enc_name) == 1u, "AdmLockEntry layout");
-_Static_assert(sizeof(AdmCacheSlot) == 88u && offsetof(AdmCacheSlot, fd) == 4u &&
-               offsetof(AdmCacheSlot, lru_tick) == 16u && offsetof(AdmCacheSlot, name) == 24u &&
-               ADM_HANDLE_CACHE_CAP == 16u, "AdmCacheSlot layout");
+/* ptr is the type of a pointer to the field: unlike the field itself, it keeps the length of an array. */
+#define AT(t, field, byte, ptr) (offsetof(t, field) == (byte) && _Generic(&((t *)0)->field, ptr: 1, default: 0))
+_Static_assert(AT(AdmCacheSlot, used, 0, bool *) && AT(AdmCacheSlot, fd, 4, int *) && AT(AdmCacheSlot, writable, 8, bool *) &&
+               AT(AdmCacheSlot, dirty, 9, bool *) && AT(AdmCacheSlot, lru_tick, 16, uint64_t *) &&
+               AT(AdmCacheSlot, name, 24, char (*)[64]), "AdmCacheSlot layout"); /* 88 bytes: cache and lru_clock below */
+_Static_assert(AT(AdmStoreHandle, poisoned, 417, bool *) && AT(AdmStoreHandle, dir_dirty, 418, bool *) &&
+               AT(AdmStoreHandle, ed_fd, 428, int *) && AT(AdmStoreHandle, m0_fd, 432, int *) &&
+               AT(AdmStoreHandle, m1_fd, 436, int *) && AT(AdmStoreHandle, active_log_fd, 440, int *) &&
+               AT(AdmStoreHandle, cache, 480, AdmCacheSlot (*)[16]) && AT(AdmStoreHandle, lru_clock, 1888, uint64_t *), "adm_s_file_step layout");
+#undef AT
 _Static_assert(ADM_MAX_INPROC_LOCKS == 128u && EIO == 5 && ADM_FAULT_NONE == 0, "POSIX lock and fault constants");
 
 void adm_store_quar_mark(AdmQuarEntry *tab, bool *overflow, const char *enc_name, const char *ed_id) {
@@ -1092,23 +1099,72 @@ static int open_select_ed(AdmStoreHandle *h, bool lazy, bool rw, char dirs[][ADM
     return pick;
 }
 
-static AdmStatus open_pin_writable_fds(AdmStoreHandle *out, uint32_t saw) {
-    /* Scan bits 5..7: require a single-linked manifest before trying the optional log. */
-    int *fds[] = { &out->m0_fd, &out->m1_fd, &out->active_log_fd };
-    for (int i = 0; !out->writable && i < 2; i++) close_fd_p(fds[i]);
-    for (int i = 0; out->writable && i < 3; i++) {
-        if (i == 2 && out->m0_fd < 0 && out->m1_fd < 0) return ADM_ERR_CORRUPT;
-        if (*fds[i] >= 0 || !(saw & (32u << i))) continue;
-        uint64_t size;
-        int fd = open_reg_in_ed(out->ed_fd, ed_files[3 + i], O_RDWR, i < 2 ? PIN_MANIFEST : PIN_LOG, &size, NULL);
-        if (fd < -1) return (AdmStatus)fd;
-        *fds[i] = fd;
-        if (i == 2 && fd >= 0) {
-            out->active_log_seq = 1;
-            out->logs[0] = (AdmLogLedger){ .active = true, .log_seq = 1, .end_offset = size };
+/* Section 3.3: 16-entry LRU and 448-entry succeeded early-flush table (23 fd limit). */
+
+_Static_assert(sizeof(AdmEarlyFlushEntry) == 80u && offsetof(AdmEarlyFlushEntry, seq) == 8u && offsetof(AdmEarlyFlushEntry, name) == 16u, "AdmEarlyFlushEntry layout");
+
+/* Record (rec) fname in the early-flush table (allocated on first use), or consume it: true if it was there. */
+static bool early_flush(AdmStoreHandle *h, const char *fname, bool rec) {
+    if (rec && h->early_flushed == NULL) h->early_flushed = calloc(ADM_EARLY_FLUSH_CAP, sizeof(*h->early_flushed));
+    if (h->early_flushed == NULL) return false;
+    return adm_s_early_flush_op((uint8_t *)h->early_flushed, ADM_EARLY_FLUSH_CAP * sizeof(*h->early_flushed),
+                                (const uint8_t *)fname, strlen(fname), rec ? ++h->early_seq : 0, !rec);
+}
+
+/* Kinds of adm_s_file_step in adm_store_leaf_s.aln. */
+enum { IO_GET, IO_WRITE, IO_CREATE, IO_FLUSH, IO_CLOSE, IO_ADMIT, IO_SLOT0, IO_SYNC = 8, IO_SYNC_CLOSE, IO_ADMIT_FLUSH,
+       IO_UNPIN, IO_PIN };
+
+/* Run one file operation. The leaf owns the order, the cache slots, the manifest pins and the failure policy. The
+ * caller sets the kind, descriptor, log plan and scan mask in w[0], w[1], w[4] and w[3]. The leaf's header lists every
+ * word. off is the log sequence for admission and pins. Returns a status, or the descriptor for IO_GET. */
+static int run_io(AdmStoreHandle *h, const char *name, int64_t w[7], const uint8_t *buf, size_t len, uint64_t off) {
+    AdmStore *s = h->store;
+    const uint8_t *nm = (const uint8_t *)name;
+    int64_t rc = 0, n = w[0] <= IO_ADMIT ? strlen(name) : 0;
+    int op, pin = -1;
+    if (w[0] < IO_CLOSE)
+        pin = (int)adm_sp_s_pinned_fd(nm, n, h->m0_fd, h->m1_fd, h->active_log_fd, h->active_log_seq);
+    if (pin >= 0) {
+        w[1] = pin;
+        rc = 16;
+    } else if (w[0] <= IO_ADMIT) {
+        rc = adm_s_lru_cache_op((const uint8_t *)h->cache, sizeof(h->cache), nm, n, 0, &w[2]);
+        const AdmCacheSlot *sl = &h->cache[w[2]];
+        if (rc >= 0) rc |= sl->used << 1 | sl->dirty << 2 | sl->writable << 3;
+    }
+    w[3] |= h->poisoned | (h->dur_mode != ADM_DUR_MODE_NONE) << 1 | h->dir_dirty << 2 | !h->writable << 6 |
+            (h->early_flushed != NULL) << 7;
+    while ((op = (int)adm_s_file_step((uint8_t *)h, sizeof(*h), nm, n, (uint8_t *)w, 7 * sizeof(*w), rc)) > 0) {
+        int fd = (int)w[1];
+        struct stat st;
+        rc = 0;
+        switch (op) {
+        case 3: rc = flush_fd_kind(s, fd, h->cache[w[2]].name, false, NULL); break;
+        case 4: (void)early_flush(h, h->cache[w[2]].name, true); break;
+        case 5: rc = early_flush(h, name, false); break;
+        case 6: close((int)w[4]); break;
+        case 7: {
+            int acc = (w[4] & 1 ? O_RDWR : O_RDONLY) | (w[4] & 2 ? O_CREAT : 0) | (w[4] & 4 ? O_EXCL : 0), site = (int)w[5];
+            rc = open_reg_in_ed(h->ed_fd, site < 0 ? ed_files[3 + w[2]] : name, acc, site, (uint64_t *)&w[5],
+                                acc & O_EXCL ? NULL : &h->dir_dirty);
+            break;
+        }
+        case 8: rc = write_all(s, h, fd, name, buf, len, off); break;
+        case 9: rc = fstat(fd, &st); w[5] = rc ? 0 : st.st_size; break;
+        case 10:
+            while ((rc = ftruncate(fd, ADM_ADMN_SLOT_BYTES)) < 0 && errno == EINTR) {}
+            if (rc < 0) rc = errno_status(3, errno);
+            break;
+        case 11: rc = flush_fd_kind(s, fd, name, false, NULL); break;
+        case 12: rc = flush_dir_fd(s, h->ed_fd, "edition-dir-dirty", NULL); break;
+        case 13: record_data_quarantine(s, h->ed_fd, h->enc_name, h->ed_id); break;
+        case 14: rc = adm_s_log_ledger_op((uint8_t *)h->logs, sizeof(h->logs), off, h->active_log_seq, w[5], 1); break;
+        case 15: adm_store_handle_set_active_log(h, off); h->active_log_fd = fd; break;
+        default: rc = ADM_ERR_PERSIST_FAILED; /* a request without a case here must not pass */
         }
     }
-    return ADM_OK;
+    return op || w[0] != IO_GET ? op : (int)w[1];
 }
 
 /* S7: evaluate the unique edition before adopting, rechecking or reopening its directory. */
@@ -1153,7 +1209,7 @@ static AdmStatus open_locked_edition(AdmStoreHandle *h, const AdmStoreOpenOpts *
         int fd = open_dir_nf(h->ed_fd, "vec_staging");
         if (fd >= 0) (void)close_result(fd, delete_edition_contents_except_depth(s, fd, NULL, false));
     }
-    return open_pin_writable_fds(h, saw);
+    return run_io(h, "", (int64_t[7]){ h->writable ? IO_PIN : IO_UNPIN, -1, 0, saw << 8 }, NULL, 0, 1);
 }
 
 AdmStatus adm_store_open_edition_v2(AdmStore *store, const char *raw_name, const AdmStoreOpenOpts *opts,
@@ -1210,65 +1266,10 @@ AdmStatus adm_store_handle_prepare_mutation(AdmStoreHandle *h) {
     return ADM_OK;
 }
 
-/* Section 3.3: 16-entry LRU and 448-entry succeeded early-flush table (23 fd limit). */
-
-_Static_assert(sizeof(AdmEarlyFlushEntry) == 80u && offsetof(AdmEarlyFlushEntry, seq) == 8u && offsetof(AdmEarlyFlushEntry, name) == 16u, "AdmEarlyFlushEntry layout");
-
-/* Record (rec) fname in the early-flush table (allocated on first use), or consume it: true if it was there. */
-static bool early_flush(AdmStoreHandle *h, const char *fname, bool rec) {
-    if (rec && h->early_flushed == NULL) h->early_flushed = calloc(ADM_EARLY_FLUSH_CAP, sizeof(*h->early_flushed));
-    if (h->early_flushed == NULL) return false;
-    return adm_s_early_flush_op((uint8_t *)h->early_flushed, ADM_EARLY_FLUSH_CAP * sizeof(*h->early_flushed),
-                                (const uint8_t *)fname, strlen(fname), rec ? ++h->early_seq : 0, !rec);
-}
-
-/* Close a used cache slot's fd and reset the slot to unused with fd -1. */
-static void slot_reset(AdmCacheSlot *s) {
-    if (s->used) close(s->fd);
-    *s = (AdmCacheSlot){ .fd = -1 };
-}
-
-static AdmStatus handle_persist_fail(AdmStoreHandle *h) {
-    h->poisoned = true;
-    record_data_quarantine(h->store, h->ed_fd, h->enc_name, h->ed_id);
-    return ADM_ERR_PERSIST_FAILED;
-}
-
-/* A pin has no dirty slot. On a read-only hit retain the old fd until the upgrade succeeds. */
-static int cache_get_fd(AdmStoreHandle *h, const char *name, bool wr, bool create, AdmCacheSlot **out) {
-    const uint8_t *nm = (const uint8_t *)name;
-    int64_t n = strlen(name), i = 0;
-    int pin = (int)adm_sp_s_pinned_fd(nm, n, h->m0_fd, h->m1_fd, h->active_log_fd, h->active_log_seq);
-    if (pin >= 0) return pin;
-    int64_t hit = adm_s_lru_cache_op((const uint8_t *)h->cache, sizeof(h->cache), nm, n, 0, &i);
-    if (hit < 0) return ADM_ERR_IO;
-    AdmCacheSlot *sl = &h->cache[i];
-    if (!hit && sl->used) { /* Evict before opening, even on flush failure. */
-        bool fl = sl->dirty && h->dur_mode != ADM_DUR_MODE_NONE;
-        bool bad = fl && flush_fd_kind(h->store, sl->fd, sl->name, false, NULL) < 0;
-        if (fl && !bad) (void)early_flush(h, sl->name, true);
-        slot_reset(sl);
-        if (bad) return handle_persist_fail(h);
-    }
-    if (!hit || (wr && !sl->writable)) {
-        int acc = (wr ? O_RDWR : O_RDONLY) | (!hit && create ? O_CREAT : 0);
-        int fd = open_reg_in_ed(h->ed_fd, name, acc, 10, NULL, &h->dir_dirty);
-        if (fd < 0) return fd;
-        if (hit) close(sl->fd);
-        else (void)adm_sp_s_row_push((uint8_t *)sl->name, sizeof(sl->name), 0, sizeof(sl->name), nm, n);
-        sl->used = true;
-        sl->fd = fd;
-        sl->writable = wr;
-    }
-    sl->lru_tick = ++h->lru_clock;
-    if (out) *out = sl;
-    return sl->fd;
-}
-
 AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint64_t off,
                                      uint8_t *buf, size_t len, size_t *out_read) {
     if (!h || name_class(fname) < 2 || (!buf && len) || !adm_s_check_io_span(off, len)) return ADM_ERR_BAD_ARG;
-    int fd = cache_get_fd(h, fname, false, false, NULL);
+    int fd = run_io(h, fname, (int64_t[7]){ IO_GET }, NULL, 0, 0);
     return fd < 0 ? (AdmStatus)fd : pread_all(fd, buf, len, off, out_read, NULL) < 0 ? ADM_ERR_IO : ADM_OK;
 }
 
@@ -1280,12 +1281,6 @@ AdmStatus adm_store_handle_read_small_ro(AdmStoreHandle *h, const char *name, ui
     if (h->store && h->store->faults.fail_op != ADM_FAULT_NONE) return ADM_ERR_BUSY;
     int fd = open_ro_nf(h->ed_fd, name);
     return fd < 0 ? errno_status(2, errno) : close_result(fd, read_bounded(fd, buf, cap, max, size, got));
-}
-
-/* Handle I/O entry guard sub (adm_s_store_handle_guard mode 3) over h's poisoned / writable / prepared flags. */
-static __attribute__((noinline)) AdmStatus io_guard(const AdmStoreHandle *h, int sub, int64_t a0, int64_t a1, int a2) {
-    int64_t gv[7] = { sub, h->poisoned, h->writable, h->mutation_prepared, a0, a1, a2 };
-    return (AdmStatus)adm_s_store_handle_guard(3, NULL, 0, NULL, 0, gv);
 }
 
 #ifdef ADM_ENABLE_TEST_HOOKS
@@ -1311,7 +1306,8 @@ AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *name, uin
     if (!h || h->ed_fd < 0 || name_class(name) < 2 || !base || !len) return ADM_ERR_BAD_ARG;
     *base = NULL;
     *len = 0;
-    AdmStatus st = io_guard(h, 4, n, kind, adm_store_handle_open_fd_count(h));
+    int64_t gv[7] = { 4, 0, 0, 0, n, kind, adm_store_handle_open_fd_count(h) };
+    AdmStatus st = (AdmStatus)adm_s_store_handle_guard(3, NULL, 0, NULL, 0, gv);
     if (st != ADM_OK) return st;
     uint64_t size;
     int fd = open_reg_in_ed(h->ed_fd, name, O_RDONLY, 7, &size, NULL);
@@ -1362,16 +1358,8 @@ AdmStatus adm_store_handle_file_size(AdmStoreHandle *h, const char *fname, uint6
 
 AdmStatus adm_store_handle_write_file(AdmStoreHandle *h, const char *name, uint64_t off,
                                       const uint8_t *buf, size_t len, bool create) {
-    if (!h || name_class(name) < 2 || (!buf && len)) return ADM_ERR_BAD_ARG;
-    AdmStatus st = io_guard(h, 1, off, len, 0);
-    if (st != ADM_OK) return st;
-    AdmCacheSlot *slot = NULL;
-    int fd = cache_get_fd(h, name, true, create, &slot);
-    if (fd < 0) return (AdmStatus)fd;
-    (void)early_flush(h, name, false);
-    st = write_all(h->store, h, fd, name, buf, len, off);
-    if (st == ADM_OK && slot) slot->dirty = true;
-    return st;
+    if (!h || name_class(name) < 2 || (!buf && len) || !adm_s_check_io_span(off, len)) return ADM_ERR_BAD_ARG;
+    return run_io(h, name, (int64_t[7]){ create ? IO_CREATE : IO_WRITE }, buf, len, off);
 }
 
 _Static_assert(sizeof(AdmLogLedger) == 40u && offsetof(AdmLogLedger, active) == 0u &&
@@ -1379,64 +1367,27 @@ _Static_assert(sizeof(AdmLogLedger) == 40u && offsetof(AdmLogLedger, active) == 
                offsetof(AdmLogLedger, appended_lsn) == 24u && offsetof(AdmLogLedger, flushed_lsn) == 32u &&
                _Generic(((AdmLogLedger *)0)->end_offset, uint64_t: 1, default: 0) == 1, "AdmLogLedger layout");
 
-/* Start a missing ledger at the open size (UINT64_MAX for pinned fds); -1 if full, -2 on fstat failure. */
-static int64_t log_ledger_idx(AdmStoreHandle *h, uint64_t log_seq, int fd, uint64_t size) {
-    uint8_t *lp = (uint8_t *)h->logs;
-    if (size == UINT64_MAX) {
-        int64_t idx = adm_s_log_ledger_op(lp, sizeof(h->logs), log_seq, 0, 0, 0);
-        if (idx >= 0) return idx;
-        struct stat st;
-        if (fstat(fd, &st) != 0) return -2;
-        size = (uint64_t)st.st_size;
-    }
-    return adm_s_log_ledger_op(lp, sizeof(h->logs), log_seq, h->active_log_seq, size, 1);
-}
-
-static void close_lru_slot_by_name(AdmStoreHandle *h, const char *name) {
-    int64_t i = adm_s_lru_cache_op((const void *)h->cache, sizeof(h->cache), (const void *)name, strlen(name), 1, NULL);
-    if (i >= 0) slot_reset(&h->cache[i]); /* cache_get_fd inserts only on a miss */
-}
-
-/* Retire transient log fds before any directory flush or quarantine. fd -1 means already early-flushed. */
-static AdmStatus handle_sync(AdmStoreHandle *h, int fd, const char *name, bool transient, AdmCacheSlot *slot) {
-    bool dur = h->dur_mode != ADM_DUR_MODE_NONE;
-    bool bad = dur && fd >= 0 && flush_fd_kind(h->store, fd, name, false, NULL) < 0;
-    if (transient) close(fd);
-    if (bad) return handle_persist_fail(h);
-    if (!dur) return ADM_OK;
-    if (slot) slot->dirty = false;
-    if (h->dir_dirty && flush_dir_fd(h->store, h->ed_fd, "edition-dir-dirty", NULL) < 0) return handle_persist_fail(h);
-    h->dir_dirty = false;
-    return ADM_OK;
-}
-
-/* NULL frame requests a flush. Only append needs a ledger and rotates the single pin (<= 23 fds). */
+/* NULL frame requests a flush. Only append rotates the single pin (<= 23 fds), and only success moves the ledger. An
+ * append to the pinned log finds its row and writes without a step of the leaf. */
 static AdmStatus log_io(AdmStoreHandle *h, uint64_t seq, const uint8_t *frame, size_t n, uint64_t lsn, uint64_t *out) {
     if (!h) return ADM_ERR_BAD_ARG;
-    int fd = h->active_log_fd;
-    int64_t plan = adm_sp_s_log_plan(seq, fd < 0 ? 0 : h->active_log_seq, frame != NULL, lsn, n,
+    uint8_t *logs = (uint8_t *)h->logs;
+    int64_t plan = adm_sp_s_log_plan(seq, h->active_log_fd < 0 ? 0 : h->active_log_seq, frame != NULL, lsn, n,
                                      h->poisoned, h->writable);
     if (plan < 0) return (AdmStatus)plan;
     char name[64];
     (void)adm_s_fmt_log_name(seq, (uint8_t *)name, sizeof(name));
-    uint64_t size = UINT64_MAX;
-    if (plan) fd = open_reg_in_ed(h->ed_fd, name, plan == 2 ? O_RDWR | O_CREAT : O_RDWR,
-                                 plan == 2 ? 11 : 16, &size, &h->dir_dirty);
-    if (fd < 0) return (AdmStatus)fd;
-    int64_t idx = log_ledger_idx(h, seq, fd, size);
-    if (frame && idx < 0) return close_result(plan ? fd : -1, idx == -2 ? ADM_ERR_IO : ADM_ERR_CAPACITY_EXCEEDED);
-    if (plan == 2) {
-        close_lru_slot_by_name(h, name);
-        adm_store_handle_set_active_log(h, seq);
-        h->active_log_fd = fd;
-    }
-    uint8_t *logs = (uint8_t *)h->logs;
-    int op = frame ? 0 : 2; /* offset or flush target, then commit the corresponding step only on success */
-    int64_t pos = adm_sp_s_log_step(logs, sizeof(h->logs), idx, op, n, lsn);
-    if (frame && pos < 0) return ADM_ERR_BAD_ARG;
-    AdmStatus st = frame ? write_all(h->store, h, fd, name, frame, n, pos) : handle_sync(h, fd, name, plan == 1, NULL);
+    int64_t w[7] = { frame ? IO_ADMIT : IO_ADMIT_FLUSH, h->active_log_fd, 0, 0, plan };
+    int64_t idx = plan ? -1 : adm_s_log_ledger_op(logs, sizeof(h->logs), seq, 0, 0, 0);
+    AdmStatus st = idx < 0 ? run_io(h, name, w, NULL, 0, seq) : ADM_OK;
     if (st != ADM_OK) return st;
-    (void)adm_sp_s_log_step(logs, sizeof(h->logs), idx, op + 1, n, lsn);
+    if (idx < 0) idx = w[2];
+    int64_t pos = frame ? adm_sp_s_log_step(logs, sizeof(h->logs), idx, 0, n, lsn) : 0;
+    if (pos < 0) return ADM_ERR_BAD_ARG;
+    st = frame ? write_all(h->store, h, (int)w[1], name, frame, n, pos)
+               : run_io(h, name, (int64_t[7]){ plan ? IO_SYNC_CLOSE : IO_SYNC, w[1] }, NULL, 0, 0);
+    if (st != ADM_OK) return st;
+    pos = adm_sp_s_log_step(logs, sizeof(h->logs), idx, frame ? 1 : 3, n, lsn); /* the new end or the flushed LSN */
     if (out) *out = (uint64_t)pos;
     return ADM_OK;
 }
@@ -1451,44 +1402,18 @@ AdmStatus adm_store_handle_flush_log(AdmStoreHandle *h, uint64_t seq, uint64_t *
 
 AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname) {
     if (!h || name_class(fname) < 2) return ADM_ERR_BAD_ARG;
-    if (h->poisoned) return ADM_ERR_POISONED;
-    bool early = early_flush(h, fname, false); /* consume even in mode NONE */
-    if (h->dur_mode == ADM_DUR_MODE_NONE) return ADM_OK;
-    AdmCacheSlot *slot = NULL;
-    int fd = early ? -1 : cache_get_fd(h, fname, false, false, &slot);
-    return !early && fd < 0 ? (AdmStatus)fd : handle_sync(h, fd, fname, false, slot);
+    return run_io(h, fname, (int64_t[7]){ IO_FLUSH }, NULL, 0, 0);
 }
 
 AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname) {
     if (h == NULL || name_class(fname) < 2) return ADM_ERR_BAD_ARG;
-    close_lru_slot_by_name(h, fname);
-    (void)early_flush(h, fname, false);
+    (void)run_io(h, fname, (int64_t[7]){ IO_CLOSE }, NULL, 0, 0);
     return ADM_OK;
 }
 
 AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int k, const uint8_t *buf, size_t len) {
-    if (!h || !buf) return ADM_ERR_BAD_ARG;
-    AdmStatus st = io_guard(h, 2, k, len, 0);
-    if (st != ADM_OK) return st;
-    int *pin = k ? &h->m1_fd : &h->m0_fd;
-    const char *name = ed_files[3 + k];
-    if (*pin < 0) {
-        if (h->ed_fd < 0) return ADM_ERR_IO;
-        int fd = open_reg_in_ed(h->ed_fd, name, O_CREAT | O_EXCL | O_RDWR, 14, NULL, NULL);
-        if (fd < 0) return (AdmStatus)fd;
-        *pin = fd;
-        h->dir_dirty = true;
-    }
-    st = write_all(h->store, h, *pin, name, buf, len, 0);
-    if (st != ADM_OK) return st;
-    struct stat mst;
-    if (fstat(*pin, &mst) || mst.st_size != ADM_ADMN_SLOT_BYTES)
-        while (ftruncate(*pin, ADM_ADMN_SLOT_BYTES) < 0) {
-            if (errno == EINTR) continue;
-            h->poisoned = true;
-            return errno_status(3, errno);
-        }
-    return handle_sync(h, *pin, name, false, NULL);
+    if (!h || !buf || k < 0 || k > 1 || len != ADM_ADMN_SLOT_BYTES) return ADM_ERR_BAD_ARG;
+    return run_io(h, ed_files[3 + k], (int64_t[7]){ IO_SLOT0 + k }, buf, len, 0);
 }
 
 void adm_store_handle_set_active_log(AdmStoreHandle *h, uint64_t log_seq) {
@@ -1502,8 +1427,7 @@ AdmStatus adm_store_handle_delete_file(AdmStoreHandle *h, const char *fname) {
     int64_t seq = adm_sp_s_delete((const uint8_t *)fname, strnlen(fname, 33), h->active_log_seq,
                                   h->poisoned, h->writable, h->mutation_prepared);
     if (seq < 0) return (AdmStatus)seq;
-    close_lru_slot_by_name(h, fname);
-    (void)early_flush(h, fname, false);
+    (void)run_io(h, fname, (int64_t[7]){ IO_CLOSE }, NULL, 0, 0);
     if (seq) (void)adm_s_log_ledger_op((uint8_t *)h->logs, sizeof(h->logs), seq, 0, 0, 2);
     int st = safe_unlinkat(h->store, h->ed_fd, fname, false);
     return st < 0 ? (AdmStatus)st : ADM_OK;
@@ -1530,7 +1454,10 @@ uint32_t adm_store_handle_open_fd_count(const AdmStoreHandle *h) {
 
 void adm_store_handle_close(AdmStoreHandle *h) {
     if (h == NULL) return;
-    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) slot_reset(&h->cache[i]);
+    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
+        if (h->cache[i].used) close(h->cache[i].fd);
+        h->cache[i] = (AdmCacheSlot){ .fd = -1 };
+    }
     for (size_t i = 0; i < ADM_MAX_LOGS; i++) h->logs[i].active = false;
     close_fd_p(&h->active_log_fd); h->active_log_seq = 0u;
     handle_drop_products(h);
@@ -1562,8 +1489,7 @@ _Static_assert(sizeof(AdmEdClass) == 944 && ED_AT(state, 0) && ED_AT(has_destroy
                _Generic(((AdmSlotHeader *)0)->heap_budget, int64_t: 1, default: 0) == 1 &&
                _Generic(((AdmCreationRec *)0)->heap_budget, uint64_t: 1, default: 0) == 1 &&
                _Generic(((AdmLogLedger *)0)->appended_lsn, uint64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmLogLedger *)0)->flushed_lsn, uint64_t: 1, default: 0) == 1 &&
-               _Generic(((AdmCacheSlot *)0)->lru_tick, uint64_t: 1, default: 0) == 1,
+               _Generic(((AdmLogLedger *)0)->flushed_lsn, uint64_t: 1, default: 0) == 1,
                "AdmEdClass & store_leaf_s constants + LP64 signedness");
 #undef ED_AT
 #define H_AT(field, byte) (offsetof(AdmStoreHandle, field) == (byte))

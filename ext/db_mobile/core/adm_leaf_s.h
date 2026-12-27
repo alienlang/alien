@@ -178,6 +178,7 @@ int64_t adm_s_store_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_ed_flow(int64_t q, int64_t rc);
 int64_t adm_s_prepare_plan(const uint8_t *h_base, int64_t h_len, int64_t armed);
 int64_t adm_s_open_adopt(uint8_t *h_base, int64_t h_len, const uint8_t *ed_base, int64_t ed_len, int64_t ro, int64_t need, int64_t probed, int64_t quar);
+int64_t adm_s_file_step(uint8_t *h_base, int64_t h_len, const uint8_t *nm_base, int64_t nm_len, uint8_t *w_base, int64_t w_len, int64_t rc);
 int64_t adm_s_ckpt_meta_plan(const uint8_t *man, const uint8_t *seg, const uint8_t *reg, const int64_t *vals, int64_t *out);
 int64_t adm_s_core_lifecycle_plan(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_seal_lookup_seg_meta(const uint8_t *segs_base, int64_t segs_len, const uint32_t *ht, const uint8_t *name_base, int64_t name_len, int64_t *io);
