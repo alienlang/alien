@@ -1846,6 +1846,9 @@
     (run-marker-check repo-dir "W4 GEMM PTX against the plain product"
       (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "tests/ml/gpu"
             "--file" "tests/ml/gpu/m18_w4_gemm_ptx_exec_test.aln" "--run" "xa-cli-main") nil "M18_W4_GEMM_PTX_EXEC_ALL_PASSED")
+    (run-marker-check repo-dir "int8 and fp8 KV cache PTX against a BF16 cache"
+      (list alien "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "tests/ml/gpu"
+            "--file" "tests/ml/gpu/m18_kv_quant_ptx_exec_test.aln" "--run" "xa-cli-main") nil "M18_KV_QUANT_PTX_EXEC_ALL_PASSED")
     (run-marker-check repo-dir "WGMMA descriptors and FP8 gather bijection"
       (list "build/alien-run" "--cli" alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
             "tests/ml/gpu/wgmma_live_test.aln" "--cpu-only")
