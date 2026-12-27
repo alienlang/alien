@@ -141,6 +141,69 @@
          (check (ids=? (ok (b/bpe-encode overlap "aaaaa")) (list 256 256 97) 0) "trainer overlap")
          (check (equal (ok (b/bpe-encode-binary a)) (ok (b/bpe-encode-binary c))) "trainer determinism"))))
 
+;; Checks the exact missing-byte diagnostic through both the piece solver and the public API.
+(def- missing-piece? ((model b/BpeModel) (s str)) -> bool
+  (let ((msg "bpe: byte is absent from the vocabulary"))
+    (and (equal (bm/encode-piece model s 0 (len s)) (res/Err msg))
+         (equal (b/bpe-encode-packed model s (b/Ordinary)) (res/Err msg)))))
+
+;; Compares public and offset piece encoding with exact IDs on both sides of the flat limit.
+(def- rule-widths ((model b/BpeModel) (widths (list i64))) -> bool
+  (if (null widths) t
+    (let* ((n (car widths))
+           (pad (if (fx<= n 4) "" (sub (th/rep-pow2 "d" 6) 0 (fx- n 6))))
+           (s (cond ((fx= n 2) "ab") ((fx= n 3) "abc") ((fx= n 4) "abcd") (t (cat "abc" pad "abc"))))
+           (want (cond ((fx= n 2) (bytes-u32 4)) ((fx= n 3) (bytes-u32 9))
+                       ((fx= n 4) (cat (bytes-u32 9) (bytes-u32 3)))
+                       (t (cat (bytes-u32 9) (sub (th/rep-pow2 (bytes-u32 3) 6) 0 (fx* 4 (len pad))) (bytes-u32 9))))))
+      (and (check (and (equal (ok (b/bpe-encode-packed model s (b/Ordinary))) want)
+                       (equal (ok (bm/encode-piece model (cat "?" s "?") 1 (fx+ n 1))) want))
+                   (cat "explicit rule width " (str n)))
+           (rule-widths model (cdr widths))))))
+
+;; A lower rule rank wins even with a higher ID. After b+c the new left neighbor must merge.
+(def- explicit-rule-tests ((l b/BpeLimits)) -> bool
+  (let ((model (ok (m/build-model
+                     (list (cons "a" 0) (cons "b" 1) (cons "c" 2) (cons "d" 3)
+                           (cons "ab" 4) (cons "bc" 501) (cons "abc" 9) (cons "aa" 10))
+                     nil (list (vec 1 2 501) (vec 0 1 4) (vec 0 501 9) (vec 0 0 10))
+                     (pre/Raw) 1 l))))
+    (and (rule-widths model (list 2 3 4 47 48 49 64))
+         (check (ids=? (ok (b/bpe-encode model "abcdd")) (list 9 3 3) 0) "flat rules re-rank the left neighbor")
+         (check (ids=? (ok (b/bpe-encode model "aaa")) (list 10 0) 0) "direct rule tie is leftmost")
+         (check (ids=? (ok (b/bpe-encode model "aaada")) (list 10 0 3 0) 0) "flat rule tie is leftmost")
+         (check (and (missing-piece? model "??") (missing-piece? model "a?") (missing-piece? model "?abc")
+                     (missing-piece? model "abc?d") (missing-piece? model (cat (sub (th/rep-pow2 "d" 6) 0 48) "?")))
+                 "missing byte in direct, flat and heap pieces"))))
+
+;; Wrong-ID mutants survive unless every re-ranking direction is pinned. The first
+;; model can reach abc or bcd from the same bytes, and the second merges a new
+;; right neighbor, so taking either stale pair or its rank as an ID changes these.
+(def- rerank-mutant-tests ((l b/BpeLimits)) -> bool
+  (let ((m1 (ok (m/build-model
+                  (list (cons "a" 0) (cons "b" 1) (cons "c" 2) (cons "d" 3) (cons "ab" 4)
+                        (cons "abc" 5) (cons "bc" 6) (cons "bcd" 7) (cons "cd" 8))
+                  nil (list (vec 0 1 4) (vec 4 2 5) (vec 1 2 6) (vec 6 3 7)) (pre/Raw) 1 l)))
+        (m2 (ok (m/build-model
+                  (list (cons "a" 0) (cons "b" 1) (cons "c" 2) (cons "d" 3) (cons "cd" 8) (cons "bcd" 7))
+                  nil (list (vec 2 3 8) (vec 1 8 7)) (pre/Raw) 1 l))))
+    (and (check (ids=? (ok (b/bpe-encode m1 "abcd")) (list 5 3) 0) "re-rank ab then abc")
+         (check (ids=? (ok (b/bpe-encode m1 "dbcd")) (list 3 7) 0) "re-rank bc then bcd")
+         (check (ids=? (ok (b/bpe-encode m1 "ddabcd")) (list 3 3 5 3) 0) "flat re-rank ab then abc")
+         (check (ids=? (ok (b/bpe-encode m2 "abcd")) (list 0 7) 0) "re-rank cd then bcd")
+         ;; A reused buffer must not carry an earlier piece's missing-byte flag,
+         ;; its wider lanes, or its token count into the next piece.
+         (let* (((s1 !i32-vec) (bm/encode-flat! m1 "ddabcd" 0 6 (i32-vec-make 0 0)))
+                (r1 (bm/flat-result s1 6))
+                ((s2 !i32-vec) (bm/encode-flat! m1 "abcd?" 0 5 s1))
+                (r2 (bm/flat-result s2 5))
+                ((s3 !i32-vec) (bm/encode-flat! m2 "ddabcd" 0 6 s2))
+                (r3 (bm/flat-result s3 6)))
+           (check (and (equal r1 (res/Ok (cat (bytes-u64 (fxor 3 (fxshl 3 32))) (bytes-u64 (fxor 5 (fxshl 3 32))))))
+                       (equal r2 (res/Err "bpe: byte is absent from the vocabulary"))
+                       (equal r3 (res/Ok (cat (bytes-u64 (fxor 3 (fxshl 3 32))) (bytes-u64 (fxor 0 (fxshl 7 32)))))))
+                  "flat scratch reuse clears missing-byte flag")))))
+
 ;; Checks greedy continuation, whole-word fallback, case/accent normalization, and CJK/punctuation.
 (def- wordpiece () -> bool
   (let* ((v (put (put (put (put (put (put (map) "[UNK]" 0) "cafe" 1) "play" 2) "##ing" 3) (th/fixture-bytes (list 228 184 173)) 4) "!" 5))
@@ -455,12 +518,29 @@
                                (vec 0 1 2 3))))
            (check (and (vec-ref nest 0) (vec-ref nest 1) (vec-ref nest 2) (vec-ref nest 3)) "wp par nested pmap-vec")))))
 
+;; Uses a nonidentity alphabet to detect emission of raw byte values as IDs.
+(def- reversed-byte-ranks ((i i64) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i 256) out
+    (reversed-byte-ranks (fx+ i 1) (cons (cons (bytes-byte i) (fx- 255 i)) out))))
+
+;; Four-token cache hits must use the model's byte IDs even on a short document.
+(def- four-byte-cache-tests ((l b/BpeLimits)) -> bool
+  (let* ((entries (reversed-byte-ranks 0 nil))
+         (text (th/rep-into "wxyz\n" 80 (strbuf-new 400)))
+         (row (cat (bytes-u32 136) (bytes-u32 135) (bytes-u32 134) (bytes-u32 133) (bytes-u32 245)))
+         (want (th/rep-into row 80 (strbuf-new 1600))))
+    (and (check (equal (ok (b/bpe-encode-packed (ok (m/build-model entries nil nil (pre/Gpt2) 0 l)) text (b/Ordinary))) want)
+           "GPT-2 four-byte cached miss")
+         (check (equal (ok (b/bpe-encode-packed (ok (m/build-model entries nil nil (pre/Cl100k) 0 l)) text (b/Ordinary))) want)
+           "cl100k four-byte cached miss"))))
+
 ;; Runs all cases under the same no-capabilities compile and execution path.
 (def main () -> str
   (let* ((data (ranks 0 (strbuf-new 2048))) (l (b/bpe-default-limits))
          (gpt (ok (b/bpe-load-tiktoken data (pre/Gpt2) l))) (cl (ok (b/bpe-load-tiktoken data (pre/Cl100k) l)))
          (o (ok (b/bpe-load-tiktoken data (pre/O200k) l))) (raw (ok (b/bpe-load-tiktoken data (pre/Raw) l))))
     (if (and (split-tests) (roundtrips (vec gpt cl o) 0) (codec-tests raw cl) (long-test raw)
-             (files data l) (training l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
-             (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw))
+             (files data l) (training l) (explicit-rule-tests l) (rerank-mutant-tests l) (wordpiece) (w3f-wordpiece-par-tests) (review-allowlist) (review-hf) (review-blank) (review-range) (review-nbsp)
+             (special-automaton) (review-rule-bounds) (wasm-o1-stack) (decode-edge-tests) (oversized-piece-tests raw)
+             (four-byte-cache-tests l))
       "ALL_TESTS_PASSED" (error "failed BPE tests"))))

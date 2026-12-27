@@ -343,6 +343,23 @@
          (t8 (check "16k-spaces" (fx= (pre/next-piece (pre/Cl100k) sp16k 0 16384) 16384) t7)))
     (check "16k-letters" (fx= (pre/cl100k-letters let16k 16384 0) 16384) t8)))
 
+;; Places the ASCII endpoints and their punctuation neighbors in every SWAR lane.
+(def- check-o200k-case-lanes ((bs (list i64)) (lane i64)) -> bool
+  (cond
+    ((null bs) t)
+    ((fx= lane 8) (check-o200k-case-lanes (cdr bs) 0))
+    (t
+     (let* ((b (car bs)) (pos (fx+ lane 1))
+            (upper (splice-byte "AAAAAAAAAAAAAAAAA" pos b))
+            (lower (splice-byte "aaaaaaaaaaaaaaaaa" pos b))
+            (is-upper (or (fx= b 65) (fx= b 90)))
+            (is-lower (or (fx= b 97) (fx= b 122)))
+            (u-end (cond (is-upper 17) (is-lower (fx+ pos 1)) (t pos)))
+            (l-end (if is-lower 17 pos)))
+       (and (fx= (pre/next-piece (pre/O200k) upper 0 17) u-end)
+            (fx= (pre/next-piece (pre/O200k) lower 0 17) l-end)
+            (check-o200k-case-lanes bs (fx+ lane 1)))))))
+
 ;; Runs all Wave-7Z bpe_pretok verification suites and returns ALL_TESTS_PASSED on 0 failures.
 (def main () -> str
   (let* ((t0 (make-tally 0 nil))
@@ -359,7 +376,8 @@
          (t8 (check-contractions t7))
          (t9 (check-spaces-and-o200k t8))
          (t10 (check-next-piece-bounds t9))
-         (t11 (check-16k-o1-stack t10)))
-    (if (null (tally-fails t11))
-      (cat "bpe_pretok_w7z: " (str (tally-count t11)) " checks PASS\nALL_TESTS_PASSED")
-      (error (cat "bpe_pretok_w7z FAILED: " (car (tally-fails t11)))))))
+         (t11 (check-16k-o1-stack t10))
+         (t12 (check "o200k-ascii-case-lanes" (check-o200k-case-lanes (list 64 91 92 123 65 90 97 122) 0) t11)))
+    (if (null (tally-fails t12))
+      (cat "bpe_pretok_w7z: " (str (tally-count t12)) " checks PASS\nALL_TESTS_PASSED")
+      (error (cat "bpe_pretok_w7z FAILED: " (car (tally-fails t12)))))))

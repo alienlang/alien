@@ -1,5 +1,6 @@
-;;; Native timing guards for shared-prefix specials and bounded WordPiece candidates.
+;;; Scale guards for BPE memory, shared-prefix specials and bounded WordPiece candidates.
 (import bpe :as b)
+(import bpe_model :as m)
 (import bpe_pretok :as pre)
 (import text.wordpiece :as wp)
 (import result :as res)
@@ -41,6 +42,163 @@
       (cat "WORDPIECE_SCALE_OK ms=" (str (fx/ ns 1000000)))
       (error (cat "WordPiece scale/ID regression: ns=" (str ns))))))
 
-;; Runs both independent scale guards under the native package runner.
+;; Gives the rank model a complete byte vocabulary plus a single long token.
+(def- byte-entries ((i i64) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i 256) out
+    (byte-entries (fx+ i 1) (cons (cons (bytes-byte i) i) out))))
+
+;; Fills the whole-piece input without allocating intermediate large strings.
+(def- fill-pieces ((out !strbuf) (piece str) (n i64)) -> str
+  (if (fx= n 0) (strbuf-to-str out)
+    (fill-pieces (strbuf-push-str! out piece) piece (fx- n 1))))
+
+;; Every 1,024 input bytes must become exactly one rank ID.
+(def- whole-piece-ids? ((ids str) (i i64)) -> bool
+  (or (fx= i (len ids))
+      (and (fx= (bytes-u32-at ids i) 256) (whole-piece-ids? ids (fx+ i 4)))))
+
+;; Runs at 8 and 16 MiB on compact WASI. A leading space makes every copy a distinct piece.
+(def check-whole-piece-memory () -> str
+  (let* ((piece (cat " " (sub (repeated "a" 10) 0 1023)))
+         (model (ok (m/build-model (byte-entries 0 (list (cons piece 256))) nil nil (pre/Cl100k) 0 (b/bpe-default-limits))))
+         (input (fill-pieces (strbuf-new (fx* (len piece) 2731)) piece 2731))
+         (ids (ok (b/bpe-encode-packed model input (b/Ordinary)))))
+    (if (and (fx= (len ids) 10924) (whole-piece-ids? ids 0))
+      "BPE_WHOLE_PIECE_OK" (error "cl100k whole-piece output mismatch"))))
+
+;; Pads one generated word to the requested width without introducing a merge.
+(def- pad-word ((out !strbuf) (n i64)) -> !strbuf
+  (if (fx= n 0) out (pad-word (strbuf-push-byte! out 97) (fx- n 1))))
+
+;; Generates 64,000 distinct base-16 words of the requested width. Newlines leave
+;; every GPT-2 letter piece at exactly that width, and no word repeats, so the
+;; piece memo can never hide a solver allocation.
+(def- short-words ((out !strbuf) (i i64) (width i64)) -> str
+  (if (fx= i 64000) (strbuf-to-str out)
+    (let* (((a !strbuf) (strbuf-push-byte! out (fx+ 97 (fxshr i 12))))
+           ((b !strbuf) (strbuf-push-byte! a (fx+ 97 (fxand (fxshr i 8) 15))))
+           ((c !strbuf) (strbuf-push-byte! b (fx+ 97 (fxand (fxshr i 4) 15))))
+           ((d !strbuf) (strbuf-push-byte! c (fx+ 97 (fxand i 15)))))
+      (short-words (strbuf-push-byte! (pad-word d (fx- width 4)) 10) (fx+ i 1) width))))
+
+;; The zz token or rule never applies to the words, so the known answer is one ID per byte.
+(def- byte-ids? ((text str) (ids str) (i i64)) -> bool
+  (or (fx= i (len text))
+      (and (fx= (bytes-u32-at ids (fxshl i 2)) (byte text i))
+           (byte-ids? text ids (fx+ i 1)))))
+
+;; Encodes the distinct words under a sparse rank table or a trained explicit rule.
+(def- check-words ((width i64) (rank bool)) -> str
+  (let* ((model (if rank
+                  (ok (m/build-model (byte-entries 0 (list (cons "zz" 256))) nil nil (pre/Gpt2) 0 (b/bpe-default-limits)))
+                  (ok (b/bpe-train "zzzzzzzz" 257 (pre/Gpt2) (b/bpe-default-limits)))))
+         (text (short-words (strbuf-new (fx* 64000 (fx+ width 1))) 0 width))
+         (ids (ok (b/bpe-encode-packed model text (b/Ordinary)))))
+    (if (and (fx= (len ids) (fxshl (len text) 2)) (byte-ids? text ids 0))
+      "BPE_SHORT_WORDS_OK" (error "GPT-2 short-word output mismatch"))))
+
+;; Widths 5 and 8 reach the flat solver in both modes, in one process each.
+(def check-alloc-rank-4 () -> str (check-words 4 t))
+;; Rank width 5, the narrowest flat piece.
+(def check-alloc-rank-5 () -> str (check-words 5 t))
+;; Rank width 8, where the heap needed two vectors per piece.
+(def check-alloc-rank-8 () -> str (check-words 8 t))
+;; Explicit-rule width 5, the narrowest flat piece.
+(def check-alloc-rule-5 () -> str (check-words 5 nil))
+;; Explicit-rule width 8, where the heap needed two vectors per piece.
+(def check-alloc-rule-8 () -> str (check-words 8 nil))
+
+;; Also callable on its own to measure allocation and collection counts under GC64K.
+(def check-short-word-scale () -> str (check-words 4 nil))
+
+;; Pads a rank table with two-byte tokens outside the lowercase probe corpus.
+(def- dense-ranks ((i i64) (out (list (pair str i64)))) -> (list (pair str i64))
+  (if (fx= i 942) out
+    (let ((a (fx+ 33 (fx/ i 94))) (b (fx+ 33 (fxmod i 94))))
+      (dense-ranks (fx+ i 1) (cons (cons (cat (bytes-byte a) (bytes-byte b)) (fx+ 258 i)) out)))))
+
+;; Builds either 258 entries (hashed ranks) or 1,200 entries (direct pair table).
+(def- timing-model ((p pre/Pattern) (dense bool) (merge bool)) -> b/BpeModel
+  (let* ((extra (if merge (list (cons "ab" 256) (cons "abc" 257)) (list (cons "ABCD" 256) (cons "ABCDE" 257))))
+         (ranks (byte-entries 0 (if dense (dense-ranks 0 extra) extra))))
+    (ok (m/build-model ranks nil nil p 0 (b/bpe-default-limits)))))
+
+;; Selects from 40 ASCII letters, enough for 64,000 distinct three-byte pieces.
+(def- probe-letter ((i i64)) -> i64
+  (fx+ i (if (fx< i 26) 97 39)))
+
+;; Generates the three-byte control with the same word count and separators.
+(def- three-byte-words ((out !strbuf) (i i64)) -> str
+  (if (fx= i 64000) (strbuf-to-str out)
+    (let* (((o1 !strbuf) (strbuf-push-byte! out (probe-letter (fx/ i 1600))))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (probe-letter (fxmod (fx/ i 40) 40))))
+           ((o3 !strbuf) (strbuf-push-byte! o2 (probe-letter (fxmod i 40)))))
+      (three-byte-words (strbuf-push-byte! o3 10) (fx+ i 1)))))
+
+;; Times only the packed encode and checks all IDs against the raw bytes.
+(def- time-cl100k-misses ((input str)) -> str (!io)
+  (let* ((model (timing-model (pre/Cl100k) t nil))
+         (start (sys-time-ns)) (ids (ok (b/bpe-encode-packed model input (b/Ordinary))))
+         (ns (fx- (sys-time-ns) start)))
+    (if (and (fx= (len ids) (fxshl (len input) 2)) (byte-ids? input ids 0))
+      (cat "BPE_CL100K_MISSES_OK ns=" (str ns))
+      (error "cl100k short-word output mismatch"))))
+
+;; Dense cl100k width-3 control for the relative package timing gate.
+(def check-cl100k-width3 () -> str (!io)
+  (time-cl100k-misses (three-byte-words (strbuf-new 256000) 0)))
+
+;; Dense cl100k width-4 misses exercise the specialized flat solver.
+(def check-cl100k-width4 () -> str (!io)
+  (time-cl100k-misses (short-words (strbuf-new 320000) 0 4)))
+
+;; Verifies all triples of packed IDs from the two merges and the newline.
+(def- repeated-miss-ids? ((ids str) (i i64)) -> bool
+  (or (fx= i (len ids))
+      (and (fx= (bytes-u32-at ids i) 257) (fx= (bytes-u32-at ids (fx+ i 4)) 99)
+           (fx= (bytes-u32-at ids (fx+ i 8)) 10) (repeated-miss-ids? ids (fx+ i 12)))))
+
+;; The word abcc misses the whole-piece vocabulary and must merge ab, then abc.
+(def- check-repeated-miss ((dense bool)) -> str (!io)
+  (let* ((model (timing-model (pre/Gpt2) dense t))
+         (input (fill-pieces (strbuf-new 3750000) "abcc\n" 750000))
+         (start (sys-time-ns)) (ids (ok (b/bpe-encode-packed model input (b/Ordinary))))
+         (ns (fx- (sys-time-ns) start)))
+    (if (and (fx= (len ids) 9000000) (repeated-miss-ids? ids 0))
+      (cat "BPE_GPT2_REPEAT_OK ns=" (str ns))
+      (error "GPT-2 repeated rank miss output mismatch"))))
+
+;; Sparse rank lookup on 750,000 repeated GPT-2 misses.
+(def check-gpt2-repeat-sparse () -> str (!io) (check-repeated-miss nil))
+
+;; Dense pair lookup on the same repeated GPT-2 misses.
+(def check-gpt2-repeat-dense () -> str (!io) (check-repeated-miss t))
+
+;; Encodes the same document n times, keeping only the last result. Repeating
+;; puts any per-encode cache far above startup noise in the allocation total.
+(def- encode-repeatedly ((model b/BpeModel) (input str) (n i64)) -> str
+  (let ((ids (ok (b/bpe-encode-packed model input (b/Ordinary)))))
+    (if (fx= n 1) ids (encode-repeatedly model input (fx- n 1)))))
+
+;; Builds a 256 KiB cl100k document whose every 512-byte piece is one rank token.
+;; Skipping the encode gives the runner an exact setup baseline, so an eagerly
+;; allocated piece cache would show up in full in the difference.
+(def- whole-piece-probe ((encode bool)) -> str
+  (let* ((piece (cat " " (sub (repeated "a" 9) 0 511)))
+         (model (ok (m/build-model (byte-entries 0 (list (cons piece 256))) nil nil (pre/Cl100k) 0 (b/bpe-default-limits))))
+         (input (fill-pieces (strbuf-new 262144) piece 512)))
+    (if (not encode)
+      (if (fx= (len input) 262144) "BPE_WHOLE_PIECE_PROBE_OK" (error "whole-piece probe setup mismatch"))
+      (let ((ids (encode-repeatedly model input 8)))
+        (if (and (fx= (len ids) 2048) (whole-piece-ids? ids 0))
+          "BPE_WHOLE_PIECE_PROBE_OK" (error "whole-piece probe output mismatch"))))))
+
+;; Setup baseline for the deferred piece-cache allocation check.
+(def check-whole-piece-setup () -> str (whole-piece-probe nil))
+;; Eight whole-piece encodes on top of that same setup.
+(def check-whole-piece-alloc () -> str (whole-piece-probe t))
+
+;; Runs all scale guards under the package runner.
 (def main () -> str (!io)
-  (cat (check-special-scale) " " (check-wordpiece-scale) " BPE_SCALE_OK"))
+  (cat (check-whole-piece-memory) "\n" (check-short-word-scale) "\n"
+       (check-special-scale) " " (check-wordpiece-scale) "\nBPE_SCALE_OK\nALL_TESTS_PASSED"))

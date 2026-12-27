@@ -112,17 +112,20 @@
     (if (fx= i k) (fxor (fxshl k 56) acc)
       (pack-decode-short s (fx+ i 1) k (fx+ shift 8) (fxor acc (fxshl (byte s i) shift)))))
 
-  ;; Writes gap-aware span and packed decode tables in ID order and flattens token bytes into one compact string.
-  (def- flatten ((ids (map i64 str)) (i i64) (n i64) (out !strbuf) (tab !i32-vec) (dtab !i64-vec)) -> (values str i32-vec i64-vec)
-    (cond ((fx= i n) (values (strbuf-to-str out) tab dtab))
-          (t (let* ((s (get-or ids i "")) (k (len s)))
-               (if (fx= k 0) (flatten ids (fx+ i 1) n out tab dtab)
-                 (let* ((at (strbuf-len out)) (lane (fxshl i 1))
+  ;; Writes gap-aware span and packed decode tables straight from the validated entry lists,
+  ;; so loading a vocabulary costs no hash-map lookup per token ID. The second list holds the
+  ;; specials; one that repeats a base token exactly keeps the span already written for its ID.
+  (def- flatten ((xs (list (pair str i64))) (rest (list (pair str i64))) (out !strbuf)
+                 (tab !i32-vec) (dtab !i64-vec)) -> (values str i32-vec i64-vec)
+    (cond ((null xs) (if (null rest) (values (strbuf-to-str out) tab dtab) (flatten rest nil out tab dtab)))
+          (t (let* ((e (car xs)) (s (car e)) (id (cdr e)) (lane (fxshl id 1)))
+               (if (fx>= (i32-vec-ref tab lane) 0) (flatten (cdr xs) rest out tab dtab)
+                 (let* ((k (len s)) (at (strbuf-len out))
                         ((a !i32-vec) (i32-vec-set tab lane at))
                         ((b !i32-vec) (i32-vec-set a (fx+ lane 1) (fx+ at k)))
                         (entry (if (fx<= k 7) (pack-decode-short s 0 k 0 0) (fx- 0 (fxor (fxshl at 11) k))))
-                        ((d1 !i64-vec) (i64-vec-set dtab i entry)))
-                   (flatten ids (fx+ i 1) n (strbuf-push-str! out s) b d1)))))))
+                        ((d1 !i64-vec) (i64-vec-set dtab id entry)))
+                   (flatten (cdr xs) rest (strbuf-push-str! out s) b d1)))))))
 
   ;; Precomputes the initial symbols instead of allocating a singleton string for each byte.
   (def- singletons ((r (map str i64)) (i i64) (tab !i32-vec)) -> i32-vec
@@ -163,7 +166,7 @@
     (let ((n (fx- j i)))
       (cond ((fx= n 1) (i32-vec-ref (bpemodel-initial m) (byte s i)))
             ((and (fx= n 2) (fx> (i32-vec-len (bpemodel-pair2 m)) 0))
-             (i32-vec-ref (bpemodel-pair2 m) (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8))))
+             (i32-vec-ref (bpemodel-pair2 m) (bytes-u16-at s i)))
             ((or (fx<= n 0) (fx> n (bpemodel-maximum m))) -1)
             (t (let ((id (cond
                            ((and (fx>= n 3) (fx<= n 5) (fx> (i64-vec-len (bpemodel-hot35 m)) 0))
@@ -180,7 +183,7 @@
     (rank-at-fast m s (len s) i j))
 
   ;; Isolates dense storage creation from all allocation-budget and duplicate checks.
-  (def- finish ((r (map str i64)) (sp (map str i64)) (ids (map i64 str)) (rules (map i64 i64)) (rtab i64-vec)
+  (def- finish ((r (map str i64)) (sp (map str i64)) (rules (map i64 i64)) (rtab i64-vec)
                 (entries (list (pair str i64))) (specials (list (pair str i64))) (l BpeLimits) (p pre/Pattern)
                 (mode i64) (high i64) (size i64) (maxlen i64)) -> (res/Result BpeModel str)
     (let* ((initial (singletons r 0 (i32-vec-make 256 -1))) (count (fx+ high 1))
@@ -189,7 +192,7 @@
            (s35 (if use-p2 (short/short35-index entries) (i64-vec-make 0 0))))
       (if (and (fx= mode 0) (not (complete? initial 0))) (res/Err "bpe: tiktoken vocabulary lacks a byte token")
         (bind ((bytes str) (spans i32-vec) (dtab i64-vec))
-          (flatten ids 0 count (strbuf-new size) (i32-vec-make (fx* 2 count) -1) (i64-vec-make count -1))
+          (flatten entries specials (strbuf-new size) (i32-vec-make (fx* 2 count) -1) (i64-vec-make count -1))
           (res/Ok (make-bpemodel l p mode r rules rtab initial p2 s35
                     (short/short-index-min entries (if use-p2 6 2)) (long/long-index entries)
                     maxlen bytes spans dtab sp (special/build specials)))))))
@@ -208,7 +211,7 @@
                 (cond ((fx= err 1) (res/Err "bpe: duplicate token or conflicting ID"))
                       ((fx= err 2) (res/Err "bpe: special token is not valid UTF-8"))
                       (t (if (null merges)
-                           (finish ranks sp ids (map) (i64-vec-make 0 0) entries specials l p mode last total maxlen)
+                           (finish ranks sp (map) (i64-vec-make 0 0) entries specials l p mode last total maxlen)
                            (let ((mlen (length merges)) (lim (bpelimits-entries l)))
                              (if (fx> mlen lim)
                                (res/Err "bpe: invalid or duplicate merge rule")
@@ -217,7 +220,7 @@
                                    (index-rules merges 0 ranks ids (map) (i64-vec-make (fxshl nb 1) 0) (fx- nb 1)
                                      lim (bpelimits-token l))
                                    (if (not ok3) (res/Err "bpe: invalid or duplicate merge rule")
-                                     (finish ranks sp ids rules rtab entries specials l p mode last total maxlen))))))))))))))))
+                                     (finish ranks sp rules rtab entries specials l p mode last total maxlen))))))))))))))))
 
   ;; Fetches a token by ID or returns an empty sentinel for a hole or an out-of-range ID.
   (def token-by-id ((m BpeModel) (id i64)) -> str
