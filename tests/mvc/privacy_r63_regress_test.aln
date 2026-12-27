@@ -189,5 +189,64 @@
              (and (fx= (len stop) 3) (fx= (count-occ (string-join stop "") "assistant" 0 0) 1)
                   (fx= (count-occ (string-join stop "") "tail" 0 0) 0))))))
 
+;; Consent-revocation intents refuse reserved privacy/sync tables at every list position without mutating
+;; table 65511, and persisted legacy journal rows carrying reserved targets are scrubbed on decode, load,
+;; authorization, and acknowledgement.
+(def- consent-tests () -> bool
+  (let* ((eng (seeded-engine))
+         (j0 (len (era/privacy-scan-table-all (st/dbengine-snap eng) (era/PRIVACY-JOURNAL-TABLE-ID))))
+         (bad-single (err-p (era/privacy-begin-consent-revoke-mem eng 7 2 2 (list (era/make-cleanuptarget 65510 7)) 2)))
+         (bad-first (err-p (era/privacy-begin-consent-revoke-mem eng 7 2 2
+                             (list (era/make-cleanuptarget 65511 1) (era/make-cleanuptarget 20 3)) 2)))
+         (bad-mid (err-p (era/privacy-begin-consent-revoke-mem eng 7 2 2
+                           (list (era/make-cleanuptarget 20 3) (era/make-cleanuptarget 65500 1)
+                                 (era/make-cleanuptarget 20 -5)) 2)))
+         (bad-last (err-p (era/privacy-begin-consent-revoke-mem eng 7 2 2
+                            (list (era/make-cleanuptarget 20 3) (era/make-cleanuptarget 65510 7)) 2)))
+         (j1 (len (era/privacy-scan-table-all (st/dbengine-snap eng) (era/PRIVACY-JOURNAL-TABLE-ID))))
+         (legacy-row
+           (dbt/make-dbrow 99
+             (vec (dbt/DbInt 99) (dbt/DbInt 7) (dbt/DbText "consent_revoke") (dbt/DbInt 2) (dbt/DbInt 2)
+                  (dbt/DbText "[{\"t\":65510,\"k\":7},{\"t\":20,\"k\":3},{\"t\":65511,\"k\":1},{\"t\":65500,\"k\":9}]")
+                  (dbt/DbInt 2) (dbt/DbInt 0))))
+         (legacy-e
+           (match (st/db-exec-txn eng
+                    (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                      (match (st/db-txn-put tx (era/PRIVACY-JOURNAL-TABLE-ID) legacy-row)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+             ((res/Ok v) (at v 0))
+             ((res/Err e) (error (dbt/db-err-msg e)))))
+         (loaded (era/privacy-load-intent-by-id (st/dbengine-snap legacy-e) 99))
+         (pending (era/privacy-load-pending-intents (st/dbengine-snap legacy-e) 2))
+         (manual (era/make-cleanupintent 100 7 "consent_revoke" 2 2
+                   (list (era/make-cleanuptarget 65510 7) (era/make-cleanuptarget 20 3)) 2 0))
+         (acked (ok (era/privacy-ack-cleanup-sink-mem legacy-e 99 2)))
+         (reloaded-row (car (st/db-pk-range (st/dbengine-snap (car acked)) (era/PRIVACY-JOURNAL-TABLE-ID) 99 99 1)))
+         (reloaded-json (match (at (dbt/dbrow-vals reloaded-row) 5) ((dbt/DbText s) s) (_ ""))))
+    (and
+      (check "consent revoke refuses reserved tables at single, first, middle, and last positions"
+             (and bad-single bad-first bad-mid bad-last))
+      (check "rejected consent revokes leave journal table 65511 unmutated" (fx= j0 j1))
+      (check "ordinary consent revoke still records"
+             (not (err-p (era/privacy-begin-consent-revoke-mem eng 7 2 2 (list (era/make-cleanuptarget 20 3)) 2))))
+      (check "legacy persisted journal row strips reserved targets on load and pending scan"
+             (and (not (null loaded))
+                  (fx= (len (era/cleanupintent-targets loaded)) 1)
+                  (fx= (len pending) 1)
+                  (fx= (len (era/cleanupintent-targets (car pending))) 1)
+                  (era/privacy-intent-has-target-p loaded 20 3)
+                  (not (era/privacy-intent-has-target-p loaded 65510 7))
+                  (not (era/privacy-intent-has-target-p loaded 65511 1))
+                  (not (era/privacy-intent-has-target-p loaded 65500 9))))
+      (check "manual intent carrying reserved target cannot authorize reserved table"
+             (and (era/privacy-intent-has-target-p manual 20 3)
+                  (not (era/privacy-intent-has-target-p manual 65510 7))))
+      (check "acknowledging legacy intent scrubs reserved targets from re-persisted targets_json"
+             (and (fx= (count-occ reloaded-json "65510" 0 0) 0)
+                  (fx= (count-occ reloaded-json "65511" 0 0) 0)
+                  (fx= (count-occ reloaded-json "65500" 0 0) 0)
+                  (fx= (count-occ reloaded-json "\"t\":20" 0 0) 1))))))
+
 (def main () -> i64
-  (if (and (prompt-tests) (erasure-tests) (projection-tests) (stream-tests)) 42 0))
+  (if (and (prompt-tests) (erasure-tests) (projection-tests) (stream-tests) (consent-tests)) 42 0))

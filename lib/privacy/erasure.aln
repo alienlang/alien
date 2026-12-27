@@ -14,6 +14,7 @@
     erasurereceipt-epoch erasurereceipt-oltp-deleted erasurereceipt-required-sinks
     erasurereceipt-acked-sinks erasurereceipt-receipt-sha256
     privacy-erased-table-schema privacy-journal-table-schema
+    privacy-reserved-table-p
     privacy-erasure-ensure-tables-mem privacy-erasure-ensure-tables-disk
     privacy-scan-table-all privacy-is-erased-p privacy-erasure-epoch
     privacy-load-pending-intents privacy-has-pending-sink-p
@@ -111,8 +112,8 @@
     (let ((a (json/get-int el k 0)) (b (json/get-int el k 1)))
       (if (and (fixnump a) (fixnump b) (fx= a b)) a nil)))
 
-  ;; Decode vector of {"t":tid,"k":pk} JSON objects into CleanupTarget list. Every fixnum round-trips (AlienDB row
-  ;; PKs may be negative), so a persisted target is never silently dropped from the sink cleanup worklist.
+  ;; Decode vector of {"t":tid,"k":pk} JSON objects into CleanupTarget list. Every non-reserved fixnum round-trips
+  ;; (AlienDB row PKs may be negative), while reserved privacy/sync table IDs (65500, 65510, 65511) are dropped.
   (def- (decode-targets-loop v) ((xs (vec v)) (i i64) (n i64) (acc (list CleanupTarget)))
       -> (list CleanupTarget)
     (if (fx>= i n)
@@ -121,7 +122,7 @@
         (if (mapp el)
           (let ((tv (target-fixnum-field el "t"))
                 (kv (target-fixnum-field el "k")))
-            (if (and (not (null tv)) (not (null kv)))
+            (if (and (not (null tv)) (not (null kv)) (not (privacy-reserved-table-p tv)))
               (decode-targets-loop xs (fx+ i 1) n (cons (make-cleanuptarget tv kv) acc))
               (decode-targets-loop xs (fx+ i 1) n acc)))
           (decode-targets-loop xs (fx+ i 1) n acc)))))
@@ -288,8 +289,10 @@
              (targets-contain-p (cdr ts) tid pk))))
 
   ;; True iff committed intent authorizes cleanup/deletion of (table-id, pk).
+  ;; Reserved privacy/sync tables are never authorized even for manually constructed or legacy intents.
   (def privacy-intent-has-target-p ((it CleanupIntent) (table-id i64) (pk i64)) -> bool
-    (targets-contain-p (cleanupintent-targets it) table-id pk))
+    (and (not (privacy-reserved-table-p table-id))
+         (targets-contain-p (cleanupintent-targets it) table-id pk)))
 
   ;; True iff a "consent_revoke" intent is still active against live subject consent-mask.
   (def privacy-consent-revoke-still-active-p ((it CleanupIntent) (live-consent-mask i64)) -> bool
@@ -306,9 +309,14 @@
       (let ((id (row-i64 (car rs) 0)))
         (next-intent-id-loop (cdr rs) (if (fx> id mx) id mx)))))
 
-  ;; Reject targets referencing reserved privacy/sync tables (65500, 65510, 65511).
-  (def- reserved-table-p ((tid i64)) -> bool
+  ;; True iff tid is a reserved privacy/sync table (65500, 65510, 65511).
+  (def privacy-reserved-table-p ((tid i64)) -> bool
     (or (fx= tid 65500) (fx= tid (PRIVACY-ERASED-TABLE-ID)) (fx= tid (PRIVACY-JOURNAL-TABLE-ID))))
+
+  ;; True iff any target references a reserved privacy/sync table.
+  (def- any-reserved-target-p ((ts (list CleanupTarget))) -> bool
+    (and (not (null ts))
+         (or (privacy-reserved-table-p (cleanuptarget-table-id (car ts))) (any-reserved-target-p (cdr ts)))))
 
   ;; Delete every CleanupTarget row inside one AlienDB transaction.
   ;; Rejects reserved tables and propagates every error except DbErrNotFound (already deleted).
@@ -319,7 +327,7 @@
       (let* ((tg (car ts))
              (tid (cleanuptarget-table-id tg))
              (pk (cleanuptarget-pk tg)))
-        (if (reserved-table-p tid)
+        (if (privacy-reserved-table-p tid)
           (res/Err (dbt/DbErrConstraint "privacy-erasure: cannot target reserved privacy/sync table"))
           (match (st/db-txn-get tx tid pk)
             ((res/Err (dbt/DbErrNotFound _)) (delete-targets-txn tx (cdr ts) cnt))
@@ -338,6 +346,8 @@
          (res/Err (dbt/DbErrConstraint "privacy-erasure: invalid subject-id")))
         ((or (fx< required-sinks 0) (fx> required-sinks 7))
          (res/Err (dbt/DbErrConstraint "privacy-erasure: required-sinks must be in 0..7")))
+        ((any-reserved-target-p targets)
+         (res/Err (dbt/DbErrConstraint "privacy-erasure: cannot target reserved privacy/sync table")))
         (t
          (let* ((snap (st/dbtxn-staging-snap tx))
                 (prev-ep (privacy-erasure-epoch snap subject-id))
@@ -389,6 +399,8 @@
          (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: revoked purpose must be ANALYTICS(2), ML_RANKING(4), or ML_TRAINING(8)")))
         ((or (fx< required-sinks 0) (fx> required-sinks 7))
          (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: required-sinks must be in 0..7")))
+        ((any-reserved-target-p targets)
+         (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: cannot target reserved privacy/sync table")))
         (t
          (let* ((snap (st/dbtxn-staging-snap tx))
                 (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil))
