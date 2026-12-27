@@ -73,6 +73,7 @@ App code (Swift/Kotlin/TS) calls an async typed API -> platform shell (`ext/db_m
   serve-loop.
 - **Raw ABI (`adm_open`, `adm_exec`, `adm_read_response`, `adm_close`):** Per-handle state machine (`Idle` -> `ResponsePending` -> `Idle`, or `Poisoned`). ABI errors `-1..-15` are distinct from `-len` buffer-size queries; 61-bit `i64` fixnums bound keys (`ERR_RANGE` outside `[-2^60, 2^60-1]`).
 - **`ADMQ`/`ADMR` binary codec & hard limits:** Versioned LE + CRC32C. Request `<= 16 MiB`, response `<= 4 MiB`, write batch `<= 10,000` rows & `<= 3.5 MiB` log frame, row `<= 1 MiB`, `ADMC` sync message `<= 3.5 MiB` (`<= 2.5 MiB` / `10,000` rows), `<= 256` synced tables, query default `10,000` / hard max `1,000,000` examined rows (`<= 3 MiB` results).
+- **Step response encoding:** When a result cannot be encoded, the handle restores its previous state and returns the protocol error (status `1` to `16`). A reported I/O failure still poisons the handle.
 - **Platform shells:** C11 `ext/db_mobile/core/` (`-Werror`, ASan/UBSan, trap detection via zero return + `alien_last_error()`), Swift `actor` XCFramework (`AsyncSequence`), Kotlin single-thread `CoroutineDispatcher` JNI `.so` (`Flow`, 16 KiB page alignment), TypeScript ESM Worker (`alien_wasm_alloc/free`, fresh instance after trap).
 
 ## 6. Engine and Storage

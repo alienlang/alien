@@ -249,6 +249,8 @@
                  "Suite 8 range one byte over budget must fail"))
          (_ (chk (and (all-true-n (j/jget-vec s8 "ok" (vec)) 12) (rej-code (j/jget-map s8 "afterD" (map)) "not-found"))
                  "Suite 8 live profile_core E2E failed"))
+         (_ (chk (all-true-n (j/jget-vec s8 "responseLimit" (vec)) 4)
+                 "Suite 8 core response limit must preserve subscriptions"))
          (p1 (pass-suite p "Live Wasm32 E2E: profile_core (create -> write -> query -> subscribe -> close -> reopen -> destroy)"))
          (s9 (j/jget-map lp "s9" (map)))
          (_ (chk (and (jints-eq (j/jget-vec s9 "sPks" (vec)) (list 10 30) 0)

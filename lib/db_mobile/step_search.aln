@@ -556,7 +556,7 @@
       (t (any-search-unpersisted-p (cdr tids) idxs))))
 
   ;; Execute one decoded ADMQ Msg under SearchState (clears ephemeral publish metadata on every step!).
-  (def search-step-msg ((st0 SearchState) (msg pr/Msg)) -> SearchStepOut
+  (def- run-msg ((st0 SearchState) (msg pr/Msg)) -> SearchStepOut
     (let* ((c (core/core-state-clear-step-meta (searchstate-core st0)))
            (st (search-state-with-core st0 c))
            (op (pr/msg-code msg)) (body (pr/msg-body msg)))
@@ -584,14 +584,30 @@
              (t (wrap-core-out st (core/core-step-msg c msg))))))
         (t (wrap-core-out st (core/core-step-msg c msg))))))
 
-  ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under SearchState.
-  (def search-step-raw-budget ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
+  ;; Restore the previous state if the response could not be encoded.
+  (def- out-or-undo ((st SearchState) (out SearchStepOut)) -> SearchStepOut
+    (let ((resp (searchstepout-resp out)))
+      (if (ss/step-undone-p resp (searchstepout-poisoned out))
+        (make-searchstepout st resp nil)
+        out)))
+
+  ;; Execute a decoded request, restoring the previous state if its result does not fit.
+  (def search-step-msg ((st SearchState) (msg pr/Msg)) -> SearchStepOut
+    (out-or-undo st (run-msg st msg)))
+
+  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
+  (def- run-raw ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
     (let ((fo (core/core-fast-step-open-select (searchstate-core st) raw budget)))
       (if (not (null fo))
         (wrap-core-out st fo)
         (match (pr/admq-decode raw budget)
           ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-          ((res/Ok msg) (search-step-msg st msg))))))
+          ((res/Ok msg) (run-msg st msg))))))
+
+  ;; Execute one raw ADMQ binary request under an explicit heap budget. A step whose result does not fit in a response
+  ;; changes nothing, here or in the indexes.
+  (def search-step-raw-budget ((st SearchState) (raw str) (budget i64)) -> SearchStepOut
+    (out-or-undo st (run-raw st raw budget)))
 
   ;; Decode one raw ADMQ binary request and execute it under SearchState.
   (def search-step-raw ((st SearchState) (raw str)) -> SearchStepOut
