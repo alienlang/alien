@@ -393,8 +393,8 @@
           (tls-strip-inner inner (fx- (len inner) 1))))))
 
   ;; Read one handshake fragment through the 4 KiB read-ahead buffer under the current traffic keys (empty key means
-  ;; plaintext): "" for other content, nil for an alert or a failure. When allow-ccs is true, consumes at most one RFC 8446
-  ;; middlebox compatibility CCS record.
+  ;; plaintext): "" for other content or a record without the protection due, nil for an alert or a failure. When
+  ;; allow-ccs is true, consumes at most one RFC 8446 middlebox compatibility CCS record.
   (def- tls-read-hs-fragment ((fd i64) (deadline i64) (key str) (iv str) (seq Word64)
                               (allow-ccs bool) (rbuf str) (roff i64)) -> (? (tuple Word64 str str i64)) !io
     (let ((rr (tls-buf-record fd rbuf roff deadline)))
@@ -402,7 +402,8 @@
         (let ((rec (at rr 0)) (nb (at rr 1)) (no (at rr 2)))
           (cond
             ((and allow-ccs (tls-dummy-ccs rec)) (tls-read-hs-fragment fd deadline key iv seq nil nb no))
-            ((or (equal key "") (fx= (at rec 0) 20)) (if (fx= (at rec 0) 21) nil (vec seq (if (fx= (at rec 0) 22) (at rec 2) "") nb no)))
+            ((or (equal key "") (not (fx= (at rec 0) 23)))
+             (if (fx= (at rec 0) 21) nil (vec seq (if (and (equal key "") (fx= (at rec 0) 22)) (at rec 2) "") nb no)))
             (t (let ((dec (tls-decrypt-record rec key iv seq)))
                  (if (or (null dec) (fx= (car dec) 21)) nil (vec (tls-seq-next seq) (if (fx= (car dec) 22) (cdr dec) "") nb no)))))))))
 
@@ -1551,7 +1552,8 @@
                (riv (if client (tlsconnection-s-iv conn) (tlsconnection-c-iv conn)))
                (dec
                  (cond
-                   ((or (null rec) (fx= (at rec 0) 20)) (if (null rec) nil (cons 0 "")))
+                   ((or (null rec) (fx= (at rec 0) 21)) nil)
+                   ((not (fx= (at rec 0) 23)) (cons 0 ""))
                    ((fx> rslot 0)
                     (tls-decrypt-record-slot rec (tlsconnmeta-cipher m) rslot riv seq))
                    (t (tls-decrypt-record rec rkey riv seq)))))
@@ -1600,11 +1602,15 @@
   ;; Slice one bounded record out of the read-ahead bytes buf[off..], reading only what is missing, and return it with
   ;; the buffer and offset of the bytes after it: queued small records cost one socket read between them instead of
   ;; two per record, and slicing never copies the unread tail. The caller judges the value of a ChangeCipherSpec.
+  ;; Decrypted content is acted on only after authentication; an illegal cleartext header may be answered at once. Type 0
+  ;; with an empty body stands for such a header, which RFC 8446 Section 5 answers with unexpected_message: an unknown
+  ;; record type, or a ChangeCipherSpec that is not one byte long.
   (def- tls-buf-record ((fd i64) (buf str) (off i64) (deadline i64)) -> (? (tuple TLSRecord str i64)) !io
     (let* ((ok5 (fx>= (fx- (len buf) off) 5))
            (b0 (if ok5 buf (tls-fill-at fd buf off 5 deadline)))
            ((b str) (if (null b0) "" b0)) (o (if ok5 off 0)) (hdr (if (null b0) "" (sub b o (fx+ o 5)))))
-      (if (not (tls-record-header-ok hdr)) nil
+      (if (not (tls-record-header-ok hdr))
+        (if (or (equal hdr "") (and (fx> (byte hdr 0) 20) (fx< (byte hdr 0) 24))) nil (vec (vec 0 hdr "") "" 0))
         (let* ((n (fx+ 5 (u16-be-at hdr 3))) (okb (fx>= (fx- (len b) o) n))
                (all (if okb b (tls-fill-at fd b o n deadline))) (o2 (if okb o 0)) (end (fx+ o2 n)))
           (if (null all) nil
