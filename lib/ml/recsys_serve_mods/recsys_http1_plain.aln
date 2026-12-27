@@ -874,7 +874,7 @@
            ((sb4 !strbuf) (strbuf-push-str! sb3 (if keep-alive "Connection: keep-alive\r\n\r\n" "Connection: close\r\n\r\n"))))
       (strbuf-to-str (if (fx> (len wire-body) 0) (strbuf-push-str! sb4 wire-body) sb4))))
 
-  ;; Discards unread client bytes until EOF, a 20 ms lull, deadline-ns, or rem-bytes exhaustion (RFC 9112 §9.6).
+  ;; Discards unread client bytes until EOF, a 20 ms lull, deadline-ns, or rem-bytes exhaustion (RFC 9112, section 9.6).
   (def- linger-drain-loop! ((fd i64) (deadline-ns i64) (rem-bytes i64)) -> bool !io
     (let ((rem (remaining-ms deadline-ns)))
       (if (or (fx<= rem 0) (fx<= rem-bytes 0))

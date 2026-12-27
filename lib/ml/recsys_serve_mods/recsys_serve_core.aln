@@ -809,36 +809,18 @@
   ;; Decodes and strictly validates an application/x-alien-recsys binary prediction request.
   (def decode-predict-binary ((raw str) (num-dense i64) (num-sparse i64)
                               (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
-    (let ((total-len (len raw)))
-      (cond
-        ((not (rsk/rsk-serve-cfg-ok-p num-dense num-sparse max-items))
-         (cons 'err "binary predict: invalid server feature or batch configuration"))
-        ((fx< total-len 20) (cons 'err "binary predict: payload shorter than 20-byte header"))
-        ((and (not (null table-sizes)) (not (fx= (len table-sizes) num-sparse)))
-         (cons 'err "binary predict: table_sizes length mismatch with num_sparse"))
-        ((fx> total-len 8388608) (cons 'err "binary predict: payload exceeds maximum 8 MiB limit"))
-        ((not (equal (sub raw 0 4) "AREC")) (cons 'err "binary predict: invalid magic (expected AREC)"))
-        (t
-         (let ((ver (bytes-u32-at raw 4)) (b (bytes-u32-at raw 8)) (nd (bytes-u32-at raw 12)) (ns (bytes-u32-at raw 16)))
-           (cond
-             ((not (fx= ver 1)) (cons 'err (cat "binary predict: unsupported wire version " (str ver))))
-             ((or (fx<= b 0) (fx> b max-items))
-              (cons 'err (cat "binary predict: batch size " (str b) " out of range [1, " (str max-items) "]")))
-             ((not (fx= nd num-dense))
-              (cons 'err (cat "binary predict: num_dense mismatch: expected " (str num-dense) ", got " (str nd))))
-             ((not (fx= ns num-sparse))
-              (cons 'err (cat "binary predict: num_sparse mismatch: expected " (str num-sparse) ", got " (str ns))))
-             ((> (+ 20 (* (* b nd) 4)) total-len) (cons 'err "binary predict: truncated dense f32 block"))
-             (t
-              (let ((rd (decode-bin-dense-rows raw 20 b nd nil)))
-                (if (eq (car rd) 'err) rd
-                  (let ((rs (decode-bin-all-sparse raw (cdr (cdr rd)) total-len b 0 ns table-sizes nil)))
-                    (if (eq (car rs) 'err) rs
-                      (let ((end-pos (cdr (cdr rs))))
-                        (if (not (fx= end-pos total-len))
-                          (cons 'err (cat "binary predict: trailing garbage bytes (" (str (fx- total-len end-pos)) " extra)"))
-                          (cons 'ok (make-predictrequest
-                                      (assemble-bin-items (car (cdr rd)) (car (cdr rs)) 0 b nil) "")))))))))))))))
+    (let ((header (check-predict-binary-header raw num-dense num-sparse max-items table-sizes)))
+      (if (eq (car header) 'err) header
+        (let* ((b (cdr header))
+               (rd (decode-bin-dense-rows raw 20 b num-dense nil)))
+          (if (eq (car rd) 'err) rd
+            (let* ((total-len (len raw))
+                   (rs (decode-bin-all-sparse raw (cdr (cdr rd)) total-len b 0 num-sparse table-sizes nil)))
+              (cond
+                ((eq (car rs) 'err) rs)
+                ((not (fx= (cdr (cdr rs)) total-len)) (predict-binary-trailing-error total-len (cdr (cdr rs))))
+                (t (cons 'ok (make-predictrequest
+                              (assemble-bin-items (car (cdr rd)) (car (cdr rs)) 0 b nil) ""))))))))))
 
   ;; Validates a binary body without building items (zero-copy passthrough to pack-tbe-request-batch).
   (def scan-predict-binary ((raw str) (num-dense i64) (num-sparse i64) (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
