@@ -368,6 +368,18 @@
                   "Option A wraps long generic+where fn sig and nested UI/vec tree at <= 78 cols with 0 backticks" f2)))
     (verify-src-roundtrip "opt_a_wrap_rt" wrap-src f3)))
 
+;; Printing a module twice must reach the same text, with one blank line between members.
+(def- test-module-blank-fixed-point ((fails i64)) -> i64 (!io !try)
+  (let* ((src "(module m\n  (def f () 1)\n  (def g () 2))\n")
+         (pr1 (spr/from-aln src))
+         (al1 (if (eq (at pr1 0) 'ok) (at pr1 1) ""))
+         (tr (sp/transpile-al al1 "blank.alh" "blank.aln"))
+         (pr2 (if (eq (at tr 0) 'ok) (spr/from-aln (at (at tr 1) 0)) (vec 'err "")))
+         (al2 (if (eq (at pr2 0) 'ok) (at pr2 1) "")))
+    (chk (and (eq (at pr1 0) 'ok) (eq (at tr 0) 'ok) (eq (at pr2 0) 'ok)
+              (equal al1 al2) (not (s/contains al2 "\n\n\n")))
+         (cat "module print is a fixed point, first=" al1 " second=" al2) fails)))
+
 ;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((f1 (test-corpus-sweep 0))
@@ -380,7 +392,7 @@
                    (test-r5-hoist-pragma-and-nodup td fd)))))
          (f3 (test-trivia-and-pragmas f2))
          (f4 (test-gen-prop 0 60 1337 f3))
-         (f5 (test-option-a-roundtrip-and-wrap f4)))
+         (f5 (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4))))
     (if (fx= f5 0)
       (progn (print "[PASS] test_corpus_roundtrip") 0)
       (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f5) " failure(s)")) 1))))
