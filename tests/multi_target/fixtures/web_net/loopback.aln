@@ -1,0 +1,155 @@
+;;; ACR HTTP/1.1, cleartext HTTP/2 and WebSocket over TCP loopback.
+
+(import acr_http :as h1)
+(import acr_h2 :as h2)
+(import acr_net :as net)
+(import acr_ws :as ws)
+(import str :as s)
+
+;; Fail at the operation that broke the loopback transcript.
+(def- (expect a) ((label str) (got a) (want a)) -> a
+  (if (equal got want) got (error (cat label ": got " (str got) ", expected " (str want)))))
+
+;; Require a successful listen, connect or receive before using its handle.
+(def- (must a) ((label str) (value (? a))) -> a
+  (if (null value) (error label) value))
+
+;; Includes NUL, CRLF and a high byte to detect text-mode handling.
+(def- payload () -> str (cat "echo" (bytes-byte 0) "\r\n" (bytes-byte 255)))
+
+;; Echo bytes and reflect the request method, path, query and normalized header.
+(def- h1-echo ((req h1/HttpReq)) -> h1/HttpHandlerOut
+  (h1/acr-http-response 200
+    (map "x-target" (cat (get req ':method) " " (get req ':path) "?" (get req ':query))
+         "x-echo-tag" (get (get req ':headers) "x-test"))
+    (get req ':body)))
+
+;; Longer than a 16 KiB frame, the 64 KiB HTTP/2 window and a 16-bit WebSocket length. Its 9-byte period does not
+;; divide a frame, so lost or swapped frames change it.
+(def- large-payload () -> str (s/repeat (cat (payload) "!") 7777))
+
+;; Size and SHA-1 of a body that is too long to print.
+(def- digest ((body str)) -> str
+  (cat (str (len body)) " bytes " (s/bytes-to-hex (ws/acr-ws-sha1 body))))
+
+;; Verify status, reflected headers and body length of one live exchange, and that the body received equals want.
+(def- h1-exchange ((port i64) (method str) (body str) (want str)) -> str !io
+  (let* ((r (must "HTTP/1.1 request"
+              (h1/acr-http-request "127.0.0.1" port method "/echo?x=a%20b" (map "X-Test" "fixture") body 20000)))
+         (hs (get r ':headers))
+         (status (expect "HTTP/1.1 status" (get r ':status) 200))
+         (target (expect "HTTP/1.1 target" (get hs "x-target") (cat method " /echo?x=a%20b")))
+         (tag (expect "HTTP/1.1 header" (get hs "x-echo-tag") "fixture"))
+         (size (expect "HTTP/1.1 content length" (get hs "content-length") (str (len body)))))
+    (expect "HTTP/1.1 body" (get r ':body) want)
+    (cat "HTTP/1.1 " (str status) " " target " " tag " " size " ")))
+
+;; Everything the peer sends until it closes the connection.
+(def- read-to-close ((fd i64) (acc str)) -> str !io
+  (let ((part (must "HTTP/1.1 raw read" (net/acr-tcp-read-opt fd 65536 20000))))
+    (if (equal part "") acc (read-to-close fd (cat acc part)))))
+
+;; Send one request without the client library, which ignores what follows the headers of a HEAD response, and return every
+;; byte the server sent after them. The headers must announce the length of the body in either case.
+(def- h1-raw-body ((port i64) (method str)) -> str !io
+  (let* ((fd (must "HTTP/1.1 raw connect" (net/acr-tcp-connect-opt "127.0.0.1" port 20000)))
+         (size (str (len (payload))))
+         (request (cat method " /echo?x=a%20b HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Test: fixture\r\nConnection: close\r\n"
+                       "Content-Length: " size "\r\n\r\n" (payload)))
+         (_sent (must "HTTP/1.1 raw write" (net/acr-tcp-write-opt fd request 20000)))
+         (wire (read-to-close fd ""))
+         (_closed (net/acr-tcp-close fd))
+         (end (string-find wire "\r\n\r\n" 0))
+         (head (if (fx< end 0) (error "HTTP/1.1 raw response has no end of headers") (string-downcase (sub wire 0 (fx+ end 2))))))
+    (expect "HTTP/1.1 raw status" (s/starts-with head "http/1.1 200 ") t)
+    (expect "HTTP/1.1 raw length" (s/contains head (cat "\r\ncontent-length: " size "\r\n")) t)
+    (sub wire (fx+ end 4) (len wire))))
+
+;; Echo a short and a large POST, and get the same headers without a body for HEAD. The raw POST shows that the raw probe
+;; sees a body when there is one.
+(def- run-h1 () (!io !actors !dyn)
+  (let* ((srv (must "HTTP/1.1 listen" (h1/acr-http-start 0 h1-echo (map ':acceptors 1))))
+         (port (h1/acr-http-port srv)))
+    (print (cat (h1-exchange port "POST" (payload) (payload)) (s/bytes-to-hex (payload))))
+    (print (cat (h1-exchange port "HEAD" (payload) "") "no body"))
+    (print (cat "HTTP/1.1 raw body bytes: HEAD " (str (len (expect "HTTP/1.1 raw HEAD body" (h1-raw-body port "HEAD") "")))
+                ", POST " (str (len (expect "HTTP/1.1 raw POST body" (h1-raw-body port "POST") (payload))))))
+    (print (cat (h1-exchange port "POST" (large-payload) (large-payload)) (digest (large-payload))))
+    (expect "HTTP/1.1 stop" (h1/acr-http-stop srv) t)))
+
+;; Echo bytes and reflect the HTTP/2 pseudo-headers and custom header.
+(def- h2-echo ((req h2/H2ReqMap)) -> h2/H2RespMap
+  (h2/acr-h2-response 200
+    (map "x-target" (cat (h2/acr-h2-req-method req) " " (h2/acr-h2-req-path req))
+         "x-echo-tag" (get-or (h2/acr-h2-req-headers req) "x-test" ""))
+    (h2/acr-h2-req-body req)))
+
+;; Verify HEADERS and DATA of one stream and return its fields with a printable form of the verified body.
+(def- h2-exchange ((client h2/H2Client) (body str) (sid i64) (show (fn (str) str))) !actors
+  (match (h2/acr-h2-request-timeout client "POST" "/echo" (map "x-test" "fixture") body 20000)
+    ((h2/H2Ok status hs echo stream trailers)
+     (list (expect "HTTP/2 status" status 200)
+           (expect "HTTP/2 target" (get-or hs "x-target" "") "POST /echo")
+           (expect "HTTP/2 header" (get-or hs "x-echo-tag" "") "fixture")
+           (expect "HTTP/2 stream" stream sid)
+           (expect "HTTP/2 trailers" (len (map-keys trailers)) 0)
+           (funcall show (expect "HTTP/2 body" echo body))))
+    ((h2/H2Err msg) (error (cat "HTTP/2 request: " msg)))
+    (_ (error "HTTP/2 stream reset or GOAWAY"))))
+
+;; Open h2c, reuse its connection for a second and a large POST and for PING, then stop both ends.
+(def- run-h2 () (!io !actors)
+  (let* ((srv (must "HTTP/2 listen" (h2/acr-h2-serve 0 h2-echo)))
+         (client (must "HTTP/2 connect" (h2/acr-h2-connect "127.0.0.1" (h2/acr-h2-port srv))))
+         (first (h2-exchange client (payload) 1 s/bytes-to-hex))
+         (second (h2-exchange client (cat (payload) "again") 3 s/bytes-to-hex))
+         (large (h2-exchange client (large-payload) 5 digest))
+         (pong (expect "HTTP/2 PING" (h2/acr-h2-ping client "12345678" 20000) "12345678")))
+    (expect "HTTP/2 close" (h2/acr-h2-close client) t)
+    (expect "HTTP/2 stop" (h2/acr-h2-stop srv) t)
+    (list first second large pong)))
+
+;; Echo the reassembled messages and report the peer's close code and reason.
+(def- ws-echo ((conn ws/WsConn) (parent (pid (list (or sym i64 str))))) -> bool !actors
+  (let ((m (must "WebSocket server receive" (ws/acr-ws-recv-timeout conn 20000))))
+    (case (ws/wsmessage-kind m)
+      (text (expect "WebSocket server text echo" (ws/acr-ws-send-text conn (ws/wsmessage-data m)) t)
+            (ws-echo conn parent))
+      (binary (expect "WebSocket server binary echo" (ws/acr-ws-send-binary conn (ws/wsmessage-data m)) t)
+              (ws-echo conn parent))
+      (close (send parent (list 'closed (ws/wsmessage-code m) (ws/wsmessage-data m))) t)
+      (else (error "WebSocket server saw unexpected message")))))
+
+;; Return the payload only after verifying the expected event kind and value.
+(def- ws-receive ((conn ws/WsConn) (kind sym) (body str)) -> str !actors
+  (let ((m (must "WebSocket client receive" (ws/acr-ws-recv-timeout conn 20000))))
+    (expect "WebSocket event kind" (ws/wsmessage-kind m) kind)
+    (expect "WebSocket payload" (ws/wsmessage-data m) body)))
+
+;; Check short and large binary echoes, a control frame between text fragments and the close handshake.
+(def- run-ws () (!io !fs-ro !actors)
+  (let* ((parent (self))
+         (srv (must "WebSocket listen" (ws/acr-ws-serve 0 (lambda ((conn ws/WsConn)) (ws-echo conn parent)))))
+         (conn (must "WebSocket connect" (ws/acr-ws-connect "127.0.0.1" (ws/acr-ws-port srv) "/echo"))))
+    (expect "WebSocket send binary" (ws/acr-ws-send-binary conn (payload)) t)
+    (let ((binary (ws-receive conn 'binary (payload))))
+      (expect "WebSocket send large binary" (ws/acr-ws-send-binary conn (large-payload)) t)
+      (let ((large (ws-receive conn 'binary (large-payload))))
+        (expect "WebSocket first fragment" (ws/acr-ws-send-fragment conn 1 nil "frag") t)
+        (expect "WebSocket ping" (ws/acr-ws-ping conn "ping") t)
+        (expect "WebSocket last fragment" (ws/acr-ws-send-fragment conn 0 t "mented") t)
+        (let* ((pong (ws-receive conn 'pong "ping"))
+               (text (ws-receive conn 'text "fragmented")))
+          (expect "WebSocket close" (ws/acr-ws-close conn 1000 "done") t)
+          (let ((closed (recv-match ((list 'closed code reason) (list code reason)) ((:after 20000) nil))))
+            (expect "WebSocket peer close" closed (list 1000 "done"))
+            (expect "WebSocket stop" (ws/acr-ws-stop srv) t)
+            (list (s/bytes-to-hex binary) (digest large) pong text closed)))))))
+
+;; Output only stable protocol values, independently of ephemeral ports and masking keys.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (run-h1)
+  (print (cat "HTTP/2 " (format-sexp (run-h2))))
+  (print (cat "WebSocket " (format-sexp (run-ws))))
+  (print "WEB_NET_LOOPBACK_OK")
+  0)

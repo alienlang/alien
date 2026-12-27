@@ -1,0 +1,325 @@
+;;; Deterministic protocol and web-library observations with independent expectations.
+
+(import result :as res)
+(import str :as s)
+(import dns :as dns)
+(import uri :as uri)
+(import websocket :as ws)
+(import acr_ws_wire :as acr-wire)
+(import http.http1 :as http)
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
+(import http.hpack :as hp)
+(import web.h1 :as h1)
+(import web.types :as wt)
+(import web.router :as rt)
+(import browser.sec_url :as url)
+(import browser.cors :as cors)
+(import web.http_cond :as cond-http)
+(import webauth :as auth)
+(import web.ws :as wws)
+(import text.template :as tpl)
+
+;; Unwrap the actual value or identify the operation and its error.
+(def- (must a e) ((label str) (r (res/Result a e))) -> a
+  (match r ((res/Ok value) value) ((res/Err why) (error (cat label ": " (str why))))))
+
+;; Emit actual parsed observations in a deterministic order.
+(def- (record a) ((label str) (got a) (want a)) !io
+  (let ((v (format-sexp got)))
+    (if (equal got want) (print (cat label " " v))
+      (error (cat label ": got " v ", expected " (format-sexp want))))))
+
+;; Compare raw bytes before emitting their hex representation.
+(def- wire ((label str) (got str) (want str)) !io
+  (record label (s/bytes-to-hex got) (s/bytes-to-hex want)))
+
+;; Bytes from an independent lowercase hex vector.
+(def- hx ((hex str)) -> str
+  (let ((v (s/hex-to-bytes hex))) (if (null v) (error "invalid hex fixture") v)))
+
+;; Compare chunking, parsed headers and consumed bytes with a pipelined request.
+(def- http1-request () !io
+  (let* ((head (cat "POST /echo?q=a%20b HTTP/1.1\r\nHost: example.test\r\n"
+                    "X-Test: \t one \t\r\nX-Test: two\r\nTransfer-Encoding: chunked\r\n\r\n"))
+         (body (hx "0061ff"))
+         (full (cat head "3\r\n" body "\r\n0\r\nX-Trailer: done\r\n\r\n"))
+         (pipeline (cat full "GET /next HTTP/1.1\r\nHost: example.test\r\n\r\n")))
+    (record "HTTP/1 partial body"
+      (http/incomplete-p (must "HTTP/1 partial parse" (http/http-parse-request (cat head "3\r\n")))) t)
+    (match (must "HTTP/1 request" (http/http-parse-request pipeline))
+      ((http/Complete req)
+       (record "HTTP/1 method and target" (list (http/httprequest-method req) (http/httprequest-target req))
+         (list "POST" "/echo?q=a%20b"))
+       (record "HTTP/1 repeated headers" (http/http-header-get-all (http/httprequest-headers req) "X-Test") (list "one" "two"))
+       (record "HTTP/1 trailers" (http/httprequest-trailers req) (list (cons "X-Trailer" "done")))
+       (record "HTTP/1 consumed bytes" (http/httprequest-consumed-bytes req) (len full))
+       (wire "HTTP/1 decoded chunk" (http/httprequest-body req) body))
+      (_ (error "HTTP/1 request did not complete")))))
+
+;; Serialize a binary response in each HTTP/1 implementation, then parse the standard response.
+(def- http1-response () !io
+  (let* ((body (hx "004f4bff"))
+         (r (must "HTTP/1 format"
+              (http/http-format-response "HTTP/1.1" 200 "OK" (list (cons "x-test" "one")) body)))
+         (raw "GET /items?q=1 HTTP/1.1\r\nHost: example.test\r\nX-Test: one\r\n\r\n")
+         (head (must "web.h1 parse" (h1/web-parse-h1-request raw (fx- (len raw) 4))))
+         (resp (wt/resp-with-header (wt/resp-text 200 body) "x-test" "one"))
+         (w (must "web.h1 serialize" (h1/web-serialize-h1-response resp nil t))))
+    (wire "HTTP/1 response wire" r (cat "HTTP/1.1 200 OK\r\nx-test: one\r\nContent-Length: 4\r\n\r\n" body))
+    (record "web.h1 request" (list (h1/h1head-path head) (h1/h1head-raw-query head) (h1/h1head-authority head))
+      (list "/items" "q=1" "example.test"))
+    (match (must "web.h1 response" (http/http-parse-response w))
+      ((http/Complete decoded)
+       (record "web.h1 status and headers"
+         (list (http/httpresponse-status decoded)
+               (http/http-header-get-all (http/httpresponse-headers decoded) "x-test")
+               (http/http-header-get-all (http/httpresponse-headers decoded) "content-type"))
+         (list 200 (list "one") (list "text/plain; charset=utf-8")))
+       (wire "web.h1 response body" (http/httpresponse-body decoded) body)
+       (wire "web.h1 HEAD keeps the GET headers" (must "web.h1 HEAD" (h1/web-serialize-h1-response resp t t))
+         (cat "HTTP/1.1 200 OK\r\nx-test: one\r\ncontent-type: text/plain; charset=utf-8\r\n"
+              "x-content-type-options: nosniff\r\ncontent-length: 4\r\nconnection: keep-alive\r\n\r\n")))
+      (_ (error "web.h1 response did not complete")))
+    (print (cat "web.h1 response wire " (s/bytes-to-hex w)))))
+
+;; One HPACK RFC 7541 Appendix C.4 block, followed by a dynamic-table hit.
+(def- hpack-case () -> str !io
+  (let ((headers (list (cons ":method" "GET") (cons ":scheme" "http")
+                       (cons ":path" "/") (cons ":authority" "www.example.com"))))
+    (bind ((enc hp/HpackEncoder) (block str)) (hp/hpack-encode-pairs (hp/hpack-encoder-new) headers)
+      (wire "HPACK RFC 7541 C.4.1" block (hx "828684418cf1e3c2e5f23a6ba0ab90f4ff"))
+      (let ((first (must "HPACK decode" (hp/hpack-decode (hp/hpack-decoder-new) block))))
+        (record "HPACK decoded headers" (hp/hpack-fields-to-pairs (cdr first)) headers)
+        (record "HPACK dynamic table count and bytes"
+          (list (hp/hpack-decoder-table-count (car first)) (hp/hpack-decoder-table-size (car first))) (list 1 57))
+        (bind ((_ hp/HpackEncoder) (again str)) (hp/hpack-encode-pairs enc headers)
+          (wire "HPACK indexed reuse" again (hx "828684be"))
+          (record "HPACK reused headers"
+            (hp/hpack-fields-to-pairs (cdr (must "HPACK reuse" (hp/hpack-decode (car first) again)))) headers)))
+      block)))
+
+;; Feed the server's first SETTINGS and inspect its acknowledgment.
+(def- h2-handshake () -> h2/H2Conn !io
+  (bind ((server h2/H2Conn) (hello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+    (print (cat "HTTP/2 server SETTINGS " (s/bytes-to-hex hello)))
+    (bind ((ready h2/H2Conn) (events (list h2/H2Event)) (out str))
+        (h2/h2-conn-feed server (cat (fr/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
+      (record "HTTP/2 handshake events"
+        (match events ((list (h2/EvSettings _) (h2/EvSettingsAck)) t) (_ nil)) t)
+      (wire "HTTP/2 SETTINGS ack" out (hx "000000040100000000"))
+      ready)))
+
+;; Split a header block between HEADERS and CONTINUATION, end the stream with DATA, then ping the same connection.
+(def- h2-stream ((block str)) !io
+  (let* ((server (h2-handshake))
+         (head (fr/h2-encode-headers 1 (sub block 0 3) nil nil -1 16 nil))
+         (cont (fr/h2-encode-continuation 1 (sub block 3 (len block)) t))
+         (data (fr/h2-encode-data 1 (hx "6100ff") t)))
+    (wire "HTTP/2 HEADERS wire" head (hx "000003010000000001828684"))
+    (wire "HTTP/2 CONTINUATION wire" cont (hx "00000e090400000001418cf1e3c2e5f23a6ba0ab90f4ff"))
+    (wire "HTTP/2 DATA wire" data (hx "0000030001000000016100ff"))
+    (bind ((pending h2/H2Conn) (ev (list h2/H2Event)) (out str)) (h2/h2-conn-feed server (sub head 0 7))
+      (record "HTTP/2 partial frame" (and (null ev) (equal out "") (not (h2/h2-conn-closed pending))) t)
+      (bind ((done h2/H2Conn) (events (list h2/H2Event)) (reply str))
+          (h2/h2-conn-feed pending (cat (sub head 7 (len head)) cont data))
+        (match events
+          ((list (h2/EvHeaders sid fields head-end) (h2/EvData dsid body data-end))
+           (record "HTTP/2 events and stream state" (list sid head-end dsid data-end (h2/h2-stream-state done 1))
+             (list 1 nil 1 t (h2/h2-state-half-closed-remote)))
+           (record "HTTP/2 parsed pseudo-headers" (hp/hpack-fields-to-pairs fields)
+             (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":path" "/") (cons ":authority" "www.example.com")))
+           (wire "HTTP/2 parsed DATA" body (hx "6100ff")))
+          (_ (error "HTTP/2 expected HEADERS and DATA events")))
+        (wire "HTTP/2 stream reply bytes" reply "")
+        (bind ((_ h2/H2Conn) (pings (list h2/H2Event)) (ack str))
+            (h2/h2-conn-feed done (fr/h2-encode-ping "12345678" nil))
+          (match pings
+            ((list (h2/EvPing data)) (record "HTTP/2 PING event" data "12345678"))
+            (_ (error "HTTP/2 expected one PING event")))
+          (wire "HTTP/2 PING ack" ack (hx "0000080601000000003132333435363738")))))))
+
+;; DNS query, compressed response, record fields and DNS-over-TCP framing.
+(def- dns-cases () !io
+  (let* ((q (must "DNS make query" (dns/dns-make-query 4660 "example.com." 1 1)))
+         (qw (must "DNS encode query" (dns/dns-encode q)))
+         (answer (hx "123481800001000100000000076578616d706c6503636f6d0000010001c00c000100010000003c0004c0000201"))
+         (msg (must "DNS decode compressed answer" (dns/dns-decode answer)))
+         (tcp (must "DNS TCP frame" (dns/dns-frame-tcp answer))))
+    (wire "DNS query wire" qw (hx "123401000001000000000000076578616d706c6503636f6d0000010001"))
+    (record "DNS query round trip" (dns/dns-message-exact-equal? q (must "DNS query decode" (dns/dns-decode qw))) t)
+    (wire "DNS compressed answer wire" (must "DNS compressed encode" (dns/dns-encode-compressed msg)) answer)
+    (wire "DNS expanded answer wire" (must "DNS uncompressed encode" (dns/dns-encode msg))
+      (hx "123481800001000100000000076578616d706c6503636f6d0000010001076578616d706c6503636f6d00000100010000003c0004c0000201"))
+    (match (dns/dnsmessage-answers msg)
+      ((list rr)
+       (record "DNS decoded owner, type, class and TTL"
+         (list (dns/dns-name-format (dns/dnsrr-name rr)) (dns/dnsrr-rtype rr) (dns/dnsrr-rclass rr) (dns/dnsrr-ttl rr))
+         (list "example.com." 1 1 60))
+       (match (dns/dnsrr-rdata rr)
+         ((dns/DnsA addr) (record "DNS decoded IPv4" (must "IPv4 format" (dns/dns-ipv4-format addr)) "192.0.2.1"))
+         (_ (error "DNS expected A record"))))
+      (_ (error "DNS expected one answer")))
+    (wire "DNS TCP wire" tcp (cat (hx "002d") answer))
+    (wire "DNS TCP unframe" (must "DNS TCP unframe" (dns/dns-unframe-tcp-exact tcp)) answer)
+    (record "DNS truncated answer" (res/err-p (dns/dns-decode (sub answer 0 (fx- (len answer) 1)))) t)
+    (let ((v6 (must "IPv6 parse" (dns/dns-ipv6-parse "2001:0DB8:0:0::1"))))
+      (wire "IPv6 octets" v6 (hx "20010db8000000000000000000000001"))
+      (record "IPv6 canonical text" (must "IPv6 format" (dns/dns-ipv6-format v6)) "2001:db8::1"))))
+
+;; Check RFC 6455 masking and the RFC's WebSocket upgrade accept hash in all three implementations.
+(def- ws-mask () !io
+  (let* ((key (hx "37fa213d"))
+         (gold (hx "818537fa213d7f9f4d5158"))
+         (nonce "dGhlIHNhbXBsZSBub25jZQ==")
+         (accept "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+    (wire "WebSocket masked Hello" (ws/ws-frame-encode t 0 1 "Hello" key) gold)
+    (wire "web.ws masked Hello" (must "web.ws mask" (wws/ws-encode-masked-frame t 1 key "Hello")) gold)
+    (record "WebSocket accept" (ws/ws-accept-key nonce) accept)
+    (record "web.ws accept" (wws/ws-accept-key nonce) accept)
+    (record "acr_ws accept" (acr-wire/acr-ws-accept-key nonce) accept)))
+
+;; Check exact masked bytes and decode at each length-header boundary.
+(def- ws-length ((n i64) (header str)) !io
+  (let* ((label (cat "WebSocket length " (str n)))
+         (key "1234")
+         (payload (s/repeat (bytes-byte 0) n))
+         (wire (ws/ws-frame-encode t 0 2 payload key))
+         (prefix (cat (hx header) key))
+         (p (len prefix))
+         (want (cat prefix (sub (s/repeat key (fxshr (fx+ n 3) 2)) 0 n))))
+    (if (equal wire want) nil (error (cat label ": masked bytes differ")))
+    (match (ws/ws-frame-decode wire 0 (ws/ws-limits-default))
+      ((ws/WsGot frame next)
+       (record label
+         (list (s/bytes-to-hex (sub wire 0 p)) (ws/wsframe-opcode frame) (ws/wsframe-masked frame)
+               (equal (ws/wsframe-payload frame) payload) next)
+         (list (s/bytes-to-hex prefix) 2 t t (len want))))
+      (_ (error (cat label ": expected complete frame"))))))
+
+;; Feed fragments and an interleaved ping, then compare the resulting close event and response wire.
+(def- ws-state () !io
+  (let* ((key "k3y!")
+         (text (hx "f09f9880"))
+         (first (ws/ws-frame-encode nil 0 1 (sub text 0 2) key))
+         (ping (ws/ws-frame-encode t 0 9 "p" key))
+         (last (ws/ws-frame-encode t 0 0 (sub text 2 4) key))
+         (close (ws/ws-frame-encode t 0 8 (cat (hx "03e8") "bye") key)))
+    (bind ((open ws/WsConn) (events (list ws/WsEvent)) (out str))
+        (ws/ws-conn-feed (ws/ws-conn-new t (ws/ws-limits-default) "") first)
+      (record "WebSocket intermediate state" (and (null events) (equal out "")) t)
+      (bind ((ready ws/WsConn) (events (list ws/WsEvent)) (out str)) (ws/ws-conn-feed open (cat ping last))
+        (match events
+          ((list (ws/WsPing p) (ws/WsText msg))
+           (record "WebSocket ping payload" p "p")
+           (wire "WebSocket reassembled text" msg text))
+          (_ (error "WebSocket expected ping then text")))
+        (wire "WebSocket unmasked pong" out (hx "8a0170"))
+        (bind ((_ ws/WsConn) (events (list ws/WsEvent)) (out str)) (ws/ws-conn-feed ready close)
+          (match events
+            ((list (ws/WsClose code reason)) (record "WebSocket close event" (list code reason) (list 1000 "bye")))
+            (_ (error "WebSocket expected close event")))
+          (wire "WebSocket close reply" out (hx "880203e8")))))))
+
+;; Compare raw query selection with form decoding and ordered cookie parsing.
+(def- query-cookies () !io
+  (let* ((query "x=a%20b&x=second&empty=&plus=a+b")
+         (cookie "a=1;   sid=token==;\tz=last")
+         (req (wt/make-webreq (wt/ProtoH1) "GET" "/items" query "example.test"
+                (list (cons "cookie" cookie)) #() (wt/ReqEmpty) "" "" 0 ""))
+         (form (must "form query"
+                 (uri/uri-query-parse "x=a%20b&x=second&empty=&plus=c+d&encoded=%2f" 'form))))
+    (record "web raw query" (list (wt/req-query-get req "x") (wt/req-query-get req "empty") (wt/req-query-get req "plus"))
+      (list "a%20b" "" "a+b"))
+    (record "decoded form query" form
+      (list (cons "x" "a b") (cons "x" "second") (cons "empty" "") (cons "plus" "c d") (cons "encoded" "/")))
+    (record "HTTP/1 cookie scan" (must "HTTP/1 parse cookies" (http/http-parse-cookies (or (wt/req-header-get req "Cookie") "")))
+      (list (cons "a" "1") (cons "sid" "token==") (cons "z" "last")))))
+
+;; Canonicalize an absolute URI and resolve a relative one with an empty query.
+(def- uri-cases () !io
+  (let* ((input "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41")
+         (u (must "URI parse" (uri/uri-parse input))))
+    (record "URI parsed fields" (list (uri/uri-scheme u) (uri/uri-port u) (uri/uri-path u) (uri/uri-query u))
+      (list "HTTPS" 443 "/a/%2E%2e/%7e" "q=%2f"))
+    (record "URI normalized" (must "URI normalize" (uri/uri-normalize input)) "https://Name@example.test/~?q=%2F#A")
+    (record "URI relative resolution" (must "URI resolve" (uri/uri-resolve "https://example.test/a/b?old" "../c?#f"))
+      "https://example.test/c?#f")))
+
+;; Capture the route ID and first parameter, or the explicit miss or Allow value.
+(def- route-result ((router rt/Router) (method str) (path str))
+  (match (rt/router-match-with-head router method path)
+    ((rt/RouteHit hit)
+     (let ((ps (rt/routematch-params hit)))
+       (list (rt/routematch-id hit) (if (fx= (len ps) 0) nil (at ps 0)))))
+    ((rt/RouteMethodNotAllowed allow) allow)
+    ((rt/RouteNotFound) 'missing)))
+
+;; Exercise route precedence, typed captures and HTTP method handling.
+(def- router-cases () !io
+  (let ((router (must "build web router"
+                  (rt/router-build (list (rt/make-routespec "GET" "/item/new" 1)
+                                         (rt/make-routespec "GET" "/item/:id<i64>" 2)
+                                         (rt/make-routespec "GET" "/item/*rest" 3))))))
+    (record "router static" (route-result router "GET" "/item/new") (list 1 nil))
+    (record "router typed HEAD fallback" (route-result router "HEAD" "/item/42") (list 2 (cons "id" "42")))
+    (record "router wildcard" (route-result router "GET" "/item/a/b") (list 3 (cons "rest" "a/b")))
+    (record "router method not allowed" (route-result router "POST" "/item/new") "GET")
+    (record "router miss" (route-result router "GET" "/elsewhere") 'missing)))
+
+;; Use fixed claims, clock and test key to compare HS256 token bytes and verification.
+(def- jwt-cases () !io
+  (let* ((key "0123456789abcdefghijklmnopqrstuv")
+         (claims "{\"sub\":\"fixture\",\"iss\":\"test\",\"aud\":\"web\",\"nbf\":1000,\"exp\":2000}")
+         (jwt (must "JWT sign" (auth/jwt-sign-hs256 key claims))))
+    (record "JWT claims" (must "JWT verify" (auth/jwt-verify-hs256-opts key jwt (auth/make-jwtverifyopts 1500 0 "test" "fixture" "web" nil 4096))) claims)
+    (record "JWT expired" (res/err-p (auth/jwt-verify-hs256 key jwt 2000)) t)
+    (record "JWT compact" jwt
+      (cat "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+           "eyJzdWIiOiJmaXh0dXJlIiwiaXNzIjoidGVzdCIsImF1ZCI6IndlYiIsIm5iZiI6MTAwMCwiZXhwIjoyMDAwfQ."
+           "2LkgNI4w0du_LgfsZYfCY7Lp_IfUJHGLRBmW0gvFjTM"))))
+
+;; Derive both origins from parsed URLs, then check a credentialed preflight and response.
+(def- cors-cases () !io
+  (let* ((source (must "source URL" (url/sec-url-parse "HTTPS://EXAMPLE.TEST:443/items" (url/url-default-policy))))
+         (target (must "target URL" (url/sec-url-parse "https://api.example.test/items" (url/url-default-policy))))
+         (req (cors/make-corsreq (url/safeurl-origin source) (url/safeurl-origin target) "PUT"
+                (list (cons "X-Trace" "fixture")) (cors/CORS-CORS) (cors/CRED-INCLUDE)))
+         (headers (map "access-control-allow-origin" "https://example.test" "access-control-allow-credentials" "true"
+                    "access-control-allow-methods" "PUT" "access-control-allow-headers" "x-trace")))
+    (record "browser URL canonical" (url/safeurl-canonical source) "https://example.test/items")
+    (match (cors/cors-check-request req)
+      ((cors/CorsNeedPreflight method hs) (record "CORS preflight fields" (list method hs) (list "PUT" (list "x-trace"))))
+      (_ (error "expected CORS preflight")))
+    (record "CORS preflight response" (must "CORS preflight" (cors/cors-check-preflight-response req 204 headers)) t)
+    (record "CORS wildcard credential policy"
+      (res/err-p (cors/cors-check-response req (put headers "access-control-allow-origin" "*"))) t)))
+
+;; Compare Vary merge used by web middleware and the escaped text rendered by a template.
+(def- headers-template () !io
+  (record "web middleware Vary"
+    (cond-http/vary-merge (list (cons "vary" "Accept-Encoding, origin")) (list "Origin" "X-Trace"))
+    (list (cons "Vary" "Accept-Encoding, origin, X-Trace")))
+  (record "HTML template"
+    (must "render template" (tpl/tpl-render-str "<p>{{name}}</p>" (tpl/tpl-map (map "name" (tpl/tpl-str "<a&b>")))))
+    "<p>&lt;a&amp;b&gt;</p>"))
+
+;; Order all observations deterministically for direct comparison by the runner.
+(def xa-cli-main () -> i64 !io
+  (http1-request)
+  (http1-response)
+  (h2-stream (hpack-case))
+  (dns-cases)
+  (ws-mask)
+  (ws-length 125 "82fd")
+  (ws-length 126 "82fe007e")
+  (ws-length 65536 "82ff0000000000010000")
+  (ws-state)
+  (query-cookies)
+  (uri-cases)
+  (router-cases)
+  (jwt-cases)
+  (cors-cases)
+  (headers-template)
+  (print "WEB_NET_PURE_OK")
+  0)
