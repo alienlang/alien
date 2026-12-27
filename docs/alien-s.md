@@ -133,7 +133,7 @@ Typed Alien-S intentionally keeps its type universe minimal so every value maps 
 
 ## Surface Language Reference
 
-The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a strict **whitelist**, not a general macro system: any unrecognized form, allocation, tagged value, closure, raw pointer cast, or inline assembly is rejected at expansion time. Identifiers must be nonempty symbols other than `nil` and `t`, and the `xa-s-` prefix is reserved for compiler-generated temporaries.
+The expander ([`xa_air_rt_expand.aln`](../src/air/rt/xa_air_rt_expand.aln)) is a strict **whitelist**, not a general macro system: any unrecognized form, allocation, tagged value, closure, raw pointer cast (apart from the `(values (ptr ...) ...)` return below), or inline assembly is rejected at expansion time. Identifiers must be nonempty symbols other than `nil` and `t`, and the `xa-s-` prefix is reserved for compiler-generated temporaries.
 
 ### Bindings and Control Flow
 
@@ -250,6 +250,14 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
   module or an external leaf declared via `(extern-leaf ...)` in a separately compiled `.o` module.
 - **Multi-word scalar returns (`(values T0 T1)` and typed `let-mv`):**
   - Internal `def-` leaves may return any 2-word scalar pair `(values T0 T1)` over `{i64, u64, i32, u32, usize, isize, f32, f64, c-ptr, (ptr ...)}` across x86-64 (`rax`/`rdx`/`xmm0`/`xmm1`), AArch64 (`x0`/`x1`/`d0`/`d1`), and `wasm32-none` (emitting the `+multivalue` target feature). Callers bind results via `(let-mv ((a T0) (b T1)) (call-leaf callee ...) body...)` with strict signedness and type matching.
+  - A `(ptr ...)` lane may be filled with an `i64` address, and that return is the language's one integer-to-pointer form.
+    `(def- as-ptr ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))` turns an address that a C caller
+    stored in a record back into a typed pointer, which is how the shipped touch leaves recover node and index arrays.
+    The declared element type and `mut` are the author's assertion, because the compiler knows nothing about where the
+    address came from: it doesn't check provenance, bounds, alignment or whether the memory is really writable, so a
+    read-only span needs a helper that returns `(ptr u32)` rather than `(ptr u32 mut)`. The checks that belong to
+    `(ptr ...)` itself still apply, and dereferencing 0 traps instead of reading address zero. Native targets keep all
+    64 address bits, while `wasm32-none` reduces the address to 32 bits.
   - Exported native `def` leaves support homogeneous 64-bit pairs (`{i64, u64, usize, isize, c-ptr, ptr} x 2` or `(values f64 f64)`), emitting C-ABI `typedef struct <sym>_ret_t { ... v0; ... v1; } <sym>_ret_t;` in `--emit-header`. Exported `(values ...)` returns are rejected fail-closed on `wasm32-none` (use `def-` internally or out-pointer parameters at the C-ABI boundary).
 - **Opt-in whole-entry bounded recursion (`--allow-bounded-recursion`, `--max-stack-bytes <B>`):**
   - Without `--allow-bounded-recursion`, direct and mutual recursion cycles are rejected statically within each module.

@@ -1,5 +1,7 @@
 /* tests/multi_target/fixtures/leaf_cabi/cs_x64.S -- Test #11 callee-saved probe for x86-64 SysV hosts: loads distinct
- * patterns into rbx, rbp, and r12..r15, calls fn, and sets cs_bad when any of them changed. cs_probe4(fn, a, b, c, d)
+ * patterns into rbx, rbp, and r12..r15, calls fn, and sets cs_bad when any of them changed, or when the MXCSR
+ * control bits or the x87 control word did, since SysV leaves those to the callee too. It restores the control
+ * state either way, keeping MXCSR status flags. cs_fp_plant is the negative control. cs_probe4(fn, a, b, c, d)
  * passes four integer arguments; cs_probe_f(fn, x0..x3) leaves the four double arguments in xmm0..xmm3. Both carry CFI,
  * so a debugger stopped inside fn unwinds through the probe to its caller and recovers the six patterns (Test #12).
  * cs_call_t2_add(x, y) (host_parity.aln) calls p_fl_t2_add with patterns in rbx, rbp, r12..r15, returning
@@ -45,6 +47,91 @@
         movq %r9, %rdi
         ret
         .endm
+        .macro CS_SAME r, pat
+        movabsq $\pat, %r10
+        cmpq %r10, %\r
+        jne 2f
+        .endm
+        .macro CS_XOR r, pat
+        movabs $\pat, %rdx
+        xor %\r, %rdx
+        or %rdx, %rcx
+        .endm
+        .macro CS_PATS m
+        \m rbx, 0x1111111111111111
+        \m rbp, 0x2222222222222220
+        \m r12, 0x3333333333333333
+        \m r13, 0x4444444444444444
+        \m r14, 0x5555555555555555
+        \m r15, 0x0000000666666660
+        .endm
+        .macro CS_LOAD r, pat
+        movabsq $\pat, %\r
+        .endm
+        .macro T2_PATS m
+        \m rbx, 0x1122334455667788
+        \m rbp, 0x66778899aabbccdd
+        \m r12, 0x2233445566778899
+        \m r13, 0x33445566778899aa
+        \m r14, 0x445566778899aabb
+        \m r15, 0x5566778899aabbcc
+        .endm
+        .macro CS_PUSH
+        .set i, -16
+        .irp r, rbx, rbp, r12, r13, r14, r15
+        pushq %\r
+        .cfi_adjust_cfa_offset 8
+        .cfi_offset %\r, i
+        .set i, i-8
+        .endr
+        .endm
+        .macro CS_POP
+        .irp r, r15, r14, r13, r12, rbp, rbx
+        popq %\r
+        .cfi_adjust_cfa_offset -8
+        .cfi_restore %\r
+        .endr
+        .endm
+        .macro LH_SLOTS check        /* lh_stack's 10 argument slots and the patterns above them */
+        xorl %r10d, %r10d
+1:      movabsq $0x7374000000000000, %r11
+        leaq (%r11,%r10,8), %r11
+        cmpq 88(%rsp), %r10
+        jae 2f
+        movq 48(%rsi,%r10,8), %r11
+2:      .if \check
+        cmpq %r11, (%rsp,%r10,8)
+        jne 3f
+        .else
+        movq %r11, (%rsp,%r10,8)
+        .endif
+        incq %r10
+        cmpq $10, %r10
+        jb 1b
+        .irp o, 96, 104, 112, 120, 128
+        movabsq $0x7374000000000000+\o, %r11
+        .if \check
+        cmpq %r11, \o(%rsp)
+        jne 3f
+        .else
+        movq %r11, \o(%rsp)
+        .endif
+        .endr
+        .endm
+        .macro LH_WORDS check        /* lh_call's 25 stack slots above the probe frame */
+        xorl %r10d, %r10d
+1:      movabsq $0x6c68000000000000, %r11
+        addq %r10, %r11
+        .if \check
+        cmpq %r11, (%rsp,%r10)
+        jne 2f
+        .else
+        movq %r11, (%rsp,%r10)
+        .endif
+        addq $8, %r10
+        cmpq $200, %r10
+        jb 1b
+        .endm
         .text
         .globl cs_probe4
         .globl cs_probe_f
@@ -65,56 +152,40 @@ cs_probe4:
 cs_probe_f:
         .cfi_startproc
         movq %rdi, %rax
-1:      pushq %rbx
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %rbx, -16
-        pushq %rbp
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %rbp, -24
-        pushq %r12
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %r12, -32
-        pushq %r13
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %r13, -40
-        pushq %r14
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %r14, -48
-        pushq %r15
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %r15, -56
+1:      CS_PUSH
+        subq $16, %rsp          /* saved MXCSR and x87 control word, with room beside each for the new one */
+        .cfi_adjust_cfa_offset 16
+        stmxcsr (%rsp)
+        fnstcw 8(%rsp)
         movabsq $0x7777777777777778, %r11
         .rept 9                    /* the caller's stack: the call must not change it */
         pushq %r11
         .cfi_adjust_cfa_offset 8
         .endr
-        movabsq $0x1111111111111111, %rbx
-        movabsq $0x2222222222222220, %rbp
-        movabsq $0x3333333333333333, %r12
-        movabsq $0x4444444444444444, %r13
-        movabsq $0x5555555555555555, %r14
-        movabsq $0x0000000666666660, %r15
+        CS_PATS CS_LOAD
         lock incq cs_open(%rip)    /* back to 0 only if the call returns here, not past the checks */
         CS_POISON
         call *%rax
-        movabsq $0x1111111111111111, %r10
-        cmpq %r10, %rbx
-        jne 2f
-        movabsq $0x2222222222222220, %r10
-        cmpq %r10, %rbp
-        jne 2f
-        movabsq $0x3333333333333333, %r10
-        cmpq %r10, %r12
-        jne 2f
-        movabsq $0x4444444444444444, %r10
-        cmpq %r10, %r13
-        jne 2f
-        movabsq $0x5555555555555555, %r10
-        cmpq %r10, %r14
-        jne 2f
-        movabsq $0x0000000666666660, %r10
-        cmpq %r10, %r15
-        jne 2f
+        stmxcsr 76(%rsp)        /* control bits 6..15 may not change; status bits 0..5 may */
+        fnstcw 84(%rsp)
+        movl 72(%rsp), %r10d
+        xorl 76(%rsp), %r10d
+        testl $0xffc0, %r10d
+        jz 4f
+        movl $1, cs_bad(%rip)
+4:      movzwl 80(%rsp), %r10d
+        cmpw %r10w, 84(%rsp)
+        je 5f
+        movl $1, cs_bad(%rip)
+5:      movl 72(%rsp), %r10d    /* the caller's control state back, with the status flags the call left */
+        andl $0xffc0, %r10d
+        movl 76(%rsp), %r11d
+        andl $0x3f, %r11d
+        orl %r11d, %r10d
+        movl %r10d, 76(%rsp)
+        ldmxcsr 76(%rsp)
+        fldcw 80(%rsp)
+        CS_PATS CS_SAME
         movabsq $0x7777777777777778, %r11
         .set i, 0
         .rept 9
@@ -129,26 +200,9 @@ cs_probe_f:
 2:      cld
         movl $1, cs_bad(%rip)
 3:      lock decq cs_open(%rip)
-        addq $72, %rsp
-        .cfi_adjust_cfa_offset -72
-        popq %r15
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %r15
-        popq %r14
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %r14
-        popq %r13
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %r13
-        popq %r12
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %r12
-        popq %rbp
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %rbp
-        popq %rbx
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %rbx
+        addq $88, %rsp
+        .cfi_adjust_cfa_offset -88
+        CS_POP
         ret
         .cfi_endproc
 /* How the hosts of fixtures/lib_host_util.aln call a library. lh_call(fn, a, b, c, d) calls fn(a, b, c, d) through
@@ -172,22 +226,10 @@ cs_probe_f:
 \f:
         .endr
         .cfi_startproc
-        .set i, -16
-        .irp r, rbx, rbp, r12, r13, r14, r15
-        pushq %\r
-        .cfi_adjust_cfa_offset 8
-        .cfi_offset %\r, i
-        .set i, i-8
-        .endr
+        CS_PUSH
         subq $200, %rsp
         .cfi_adjust_cfa_offset 200
-        xorl %r10d, %r10d
-1:      movabsq $0x6c68000000000000, %r11
-        addq %r10, %r11
-        movq %r11, (%rsp,%r10)
-        addq $8, %r10
-        cmpq $200, %r10
-        jb 1b
+        LH_WORDS 0
         movabsq $0x6c68000000000001, %rbx
         movabsq $0x6c68000000000002, %rbp
         movabsq $0x6c68000000000003, %r12
@@ -199,14 +241,7 @@ cs_probe_f:
         jne 2f
         cmpq $0, cs_bad+8(%rip)
         jne 2f
-        xorl %r10d, %r10d
-1:      movabsq $0x6c68000000000000, %r11
-        addq %r10, %r11
-        cmpq %r11, (%rsp,%r10)
-        jne 2f
-        addq $8, %r10
-        cmpq $200, %r10
-        jb 1b
+        LH_WORDS 1
         .set i, 1
         .irp r, rbx, rbp, r12, r13, r14, r15
         movabsq $0x6c68000000000000+i, %r11
@@ -216,11 +251,7 @@ cs_probe_f:
         .endr
         addq $200, %rsp
         .cfi_adjust_cfa_offset -200
-        .irp r, r15, r14, r13, r12, rbp, rbx
-        popq %\r
-        .cfi_adjust_cfa_offset -8
-        .cfi_restore %\r
-        .endr
+        CS_POP
         ret
 2:      ud2
         .cfi_endproc
@@ -237,20 +268,7 @@ lh_stack:                       /* lh_stack(fn, args, n): 10 stack slots at most
         movq %rsi, 80(%rsp)
         leaq -6(%rdx), %r10
         movq %r10, 88(%rsp)
-        xorl %r10d, %r10d
-1:      movabsq $0x7374000000000000, %r11
-        leaq (%r11,%r10,8), %r11
-        cmpq 88(%rsp), %r10
-        jae 2f
-        movq 48(%rsi,%r10,8), %r11
-2:      movq %r11, (%rsp,%r10,8)
-        incq %r10
-        cmpq $10, %r10
-        jb 1b
-        .irp o, 96, 104, 112, 120, 128
-        movabsq $0x7374000000000000+\o, %r11
-        movq %r11, \o(%rsp)
-        .endr
+        LH_SLOTS 0
         movq %rsi, %r10
         movq (%r10), %rdi
         movq 8(%r10), %rsi
@@ -267,22 +285,7 @@ lh_stack:                       /* lh_stack(fn, args, n): 10 stack slots at most
         cmpq $10, 88(%rsp)      /* the count itself is in the checked frame */
         ja 3f
         movq 80(%rsp), %rsi
-        xorl %r10d, %r10d
-1:      movabsq $0x7374000000000000, %r11
-        leaq (%r11,%r10,8), %r11
-        cmpq 88(%rsp), %r10
-        jae 2f
-        movq 48(%rsi,%r10,8), %r11
-2:      cmpq %r11, (%rsp,%r10,8)
-        jne 3f
-        incq %r10
-        cmpq $10, %r10
-        jb 1b
-        .irp o, 96, 104, 112, 120, 128
-        movabsq $0x7374000000000000+\o, %r11
-        cmpq %r11, \o(%rsp)
-        jne 3f
-        .endr
+        LH_SLOTS 1
         movq %r8, %rax
         addq $136, %rsp
         ret
@@ -332,55 +335,27 @@ lh_addr_\f:
         .weak p_fl_t2_add         /* defined only by pc_parity.aln; other hosts never call cs_call_t2_add */
         .type cs_call_t2_add, @function
 cs_call_t2_add:
-        push %rbx
-        push %rbp
-        push %r12
-        push %r13
-        push %r14
-        push %r15
+        .irp r, rbx, rbp, r12, r13, r14, r15
+        push %\r
+        .endr
         mov %rsp, %rax
         push %rax
         test $15, %rsp
         jnz 2f
-        movabs $0x1122334455667788, %rbx
-        movabs $0x66778899aabbccdd, %rbp
-        movabs $0x2233445566778899, %r12
-        movabs $0x33445566778899aa, %r13
-        movabs $0x445566778899aabb, %r14
-        movabs $0x5566778899aabbcc, %r15
+        T2_PATS CS_LOAD
         call p_fl_t2_add
         pop %rcx
         xor %rsp, %rcx
-        movabs $0x1122334455667788, %rdx
-        xor %rbx, %rdx
-        or %rdx, %rcx
-        movabs $0x66778899aabbccdd, %rdx
-        xor %rbp, %rdx
-        or %rdx, %rcx
-        movabs $0x2233445566778899, %rdx
-        xor %r12, %rdx
-        or %rdx, %rcx
-        movabs $0x33445566778899aa, %rdx
-        xor %r13, %rdx
-        or %rdx, %rcx
-        movabs $0x445566778899aabb, %rdx
-        xor %r14, %rdx
-        or %rdx, %rcx
-        movabs $0x5566778899aabbcc, %rdx
-        xor %r15, %rdx
-        or %rdx, %rcx
+        T2_PATS CS_XOR
         test %rcx, %rcx
         jz 3f
         mov $-999999999, %rax
         jmp 3f
 2:      pop %rcx
         mov $-999999998, %rax
-3:      pop %r15
-        pop %r14
-        pop %r13
-        pop %r12
-        pop %rbp
-        pop %rbx
+3:      .irp r, r15, r14, r13, r12, rbp, rbx
+        pop %\r
+        .endr
         ret
         .size cs_call_t2_add, .-cs_call_t2_add
         /* Start routine of the Test #14 busy thread (host_pc_x64.aln), so that the library is the first code to run on that
@@ -427,6 +402,35 @@ w4b_x64_slow_witness_stub:
         .irp f, init, destroy, getstack, setstack, setstacksize, setdetachstate
         CS_STUB w4b_pthread_attr_\f, pthread_attr_\f
         .endr
+        /* Negative control, driven by host_w4b_x64.aln: mode 1 flips an MXCSR rounding bit, 2 an x87 one, 3 sets
+         * MXCSR status flags (allowed), 0 does nothing, 4 returns (MXCSR << 16) | control word. */
+        .globl cs_fp_plant
+cs_fp_plant:
+        stmxcsr -8(%rsp)
+        fnstcw -16(%rsp)
+        cmpl $4, %edi
+        jne 1f
+        movl -8(%rsp), %eax
+        shlq $16, %rax
+        movzwl -16(%rsp), %ecx
+        orq %rcx, %rax
+        ret
+1:      cmpl $1, %edi
+        jne 2f
+        xorl $0x4000, -8(%rsp)
+        ldmxcsr -8(%rsp)
+        jmp 4f
+2:      cmpl $2, %edi
+        jne 3f
+        xorw $0x0400, -16(%rsp)
+        fldcw -16(%rsp)
+        jmp 4f
+3:      cmpl $3, %edi
+        jne 4f
+        orl $0x3f, -8(%rsp)
+        ldmxcsr -8(%rsp)
+4:      movl $42, %eax
+        ret
         .data
         .p2align 3
 cs_bad: .quad 0, 0

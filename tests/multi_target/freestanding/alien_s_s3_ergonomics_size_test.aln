@@ -412,7 +412,15 @@
     "(def exp_u64_pair ((x u64) (y u64)) -> (values u64 u64) (return (values (bit-xor x y) (+ x 1))))"
     "(def exp_f64_pair ((x f64) (y f64)) -> (values f64 f64) (return (values (f64+ x y) (f64* x y))))"
     "(def use_exported_pair ((x i64) (y i64)) -> i64"
-    "  (let-mv ((s i64) (d i64)) (call-leaf exp_i64_pair x y) (return (+ (* s 10) d))))"))
+    "  (let-mv ((s i64) (d i64)) (call-leaf exp_i64_pair x y) (return (+ (* s 10) d))))"
+    ;; The one integer-to-pointer form, as the shipped touch leaves use it: the address arrives as an i64, the
+    ;; (values (ptr u32 mut) i64) return types it, and the caller reads and writes through it. The C driver below
+    ;; runs this natively on x86-64 and under qemu-aarch64, so neither target rests on the Wasm32 case alone.
+    "(def- int_as_ptr ((addr i64)) -> (values (ptr u32 mut) i64) (return (values addr 0)))"
+    "(def int_ptr_deref ((addr i64) (v i64)) -> i64"
+    "  (let-mv ((p (ptr u32 mut)) (x i64)) (call-leaf int_as_ptr addr)"
+    "    (if (ptr-null? p) (return -1))"
+    "    (ptr-put-u32! p 2 v) (return (+ (+ (ptr-load-u32 p 0) (ptr-load-u32 p 1)) x))))"))
 
 ;; Portable C body verifying all multi-word returns (`swap_pair`, `dup_pair`, `exp_f64_pair`, mixed `i64+f64`, `f64+i64`, `gt6`).
 (def- s35-mv-c-body () -> str
@@ -428,6 +436,9 @@
     "  /* ri=107 rf=3.5; rf2=6.0 ri2=114; rf32=6.0 ri32=97; ru32=10 rp!=0(+1); gs=31 gd=9 -> 97+10+6+6+114+40+1 = 274 */"
     "  if (r != 274) return 5;"
     "  if (sizeof(packouter) != 35 || offsetof(packouter, ptr) != 25) return 6;"
+    "  uint32_t words[4] = {7, 4000000000u, 0, 99};"
+    "  if (int_ptr_deref((int64_t)(uintptr_t)words, 305419896) != 4000000007LL) return 12;"
+    "  if (words[2] != 305419896u || words[3] != 99u || int_ptr_deref(0, 1) != -1) return 13;"
     "  return 0; }"))
 
 ;; Negative checks for Suites 2 & 3: heterogeneous export, let-mv mismatches, C++20 struct collision, and header flags.

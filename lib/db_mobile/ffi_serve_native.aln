@@ -97,11 +97,6 @@
           (sl/ADM-ABI-ERR-SPAN)
           (serve-loop ctx scratch (sl/ffi-table-empty 64) init-fn step-fn)))))
 
-  ;; Update payload of idle handle `h` inside `tbl` (used for bind-inc and export lanes-certified cache).
-  (def- (srv-replace-idle s) ((tbl (sl/FfiSlotTable s)) (h i64) (new-p s)) -> (sl/FfiSlotTable s)
-    (let ((pr (sl/ffi-table-commit-exec tbl h new-p "ADMR\x01\x00\x00\x00\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" nil)))
-      (sl/ffi-table-consume-read (car pr) h)))
-
   ;; Execute serve-loop opcode 22 (`ADM_CMD_VEC_BIND`: bind host incarnation id on handle `h`).
   (def- (run-vec-bind s) ((tbl (sl/FfiSlotTable s)) (h i64) (h-ok bool) (inc i64) (inc-ok bool)
                           (bind-fn (fn (s i64) (res/Result s i64)))) -> (pair (sl/FfiSlotTable s) i64)
@@ -115,7 +110,7 @@
               (cons tbl (sl/ADM-ABI-ERR-BAD-HANDLE))
               (match (funcall bind-fn (sl/ffislot-payload slot) inc)
                 ((res/Err ec) (cons tbl ec))
-                ((res/Ok new-p) (cons (srv-replace-idle tbl (sl/ffislot-handle slot) new-p) 0)))))))))
+                ((res/Ok new-p) (cons (sl/ffi-table-replace-idle tbl (sl/ffislot-handle slot) new-p) 0)))))))))
 
   ;; Execute serve-loop opcode 23 (`ADM_CMD_VEC_REOPEN_HEAP`: up to 64 MiB heap attach, receipt via ADM-CMD-READ).
   (def- (run-vec-reopen-heap s) ((tbl (sl/FfiSlotTable s)) (scratch int) (h i64) (h-ok bool)
@@ -179,7 +174,7 @@
                   (cons tbl (sl/ADM-ABI-ERR-RANGE))
                   (let* ((er (funcall export-fn (sl/ffislot-payload slot) sid))
                          (upd-p (car er))
-                         (tbl1 (if (null upd-p) tbl (srv-replace-idle tbl (sl/ffislot-handle slot) upd-p))))
+                         (tbl1 (if (null upd-p) tbl (sl/ffi-table-replace-idle tbl (sl/ffislot-handle slot) upd-p))))
                     (match (cdr er)
                       ((res/Err ecode) (cons tbl1 ecode))
                       ((res/Ok raw)

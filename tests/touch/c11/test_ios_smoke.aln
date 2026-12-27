@@ -1132,8 +1132,9 @@
         (c-memcpy bad (c-slab-preset 0) ssz)
         (c-slab-set-snap bad 4097)
         (let ((ops (mock-ops)))
-          (if (= ops 0) (progn (xfree bad) (error "iOS smoke: mock ops alloc")) nil)
-          (let* ((h-null (r-host-create-cfg 0 ops m 0))
+          (if (= ops 0)
+            (progn (xfree bad) "mock ops alloc") ; returned, not raised: main still has the mock to free
+            (let* ((h-null (r-host-create-cfg 0 ops m 0))
                  (h-bad (r-host-create-cfg 0 ops m bad))
                  (_fo (xfree ops))
                  (_fb (xfree bad)))
@@ -1147,7 +1148,7 @@
               (if (equal err "")
                 (print "[PASS] iOS am_ios_host_create_with_config COMPACT/FEED tiers + UI_V1 lifecycle + mock props 30..32 + fail-closed")
                 nil)
-              err))))))))
+              err)))))))))
 
 ;; Run all 9 iOS smoke suites sequentially, short-circuiting on the first failure.
 (def- run-all-ios-smoke ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)

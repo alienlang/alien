@@ -811,6 +811,33 @@
   (or (fx= i 112)
       (and (chunk-one base st h (fxmod i 16) (fx/ i 16) buf) (chunk-sweep base st h (fx+ i 1) buf))))
 
+;; A read-only open request, which no recorded scenario makes. The handle must come back not writable while the
+;; same edition opens writable for a plain request, and the read-only open may flush but never write, unlink or
+;; create. The trace is the witness for that second half, since the edition's bytes wouldn't show a rewrite.
+(def- read-only-one ((base str) (st int) (h int) (buf int)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((dir (cat base "/ro")) (p (trace)) (opts (tf/xalloc 8)))
+    (trace-start p dir)
+    (tf/mkdir-700 dir)
+    (start st dir 2)
+    (let* ((made (create st 0 buf))
+           (_ (progn (raw-destroy st) (start st dir 2) (event "") (ffi-write-i64 p 0 0) 0))
+           (_o (progn (tf/mem-set h 0 4736) (ffi-write-u8 opts 1 1) 0))
+           (rc (raw-open-edition st "db" opts h))
+           (writable (ffi-read-u8 h 400))
+           (text (progn (event "") (ffi-read-str (ffi-ptr-add p 80) (ffi-read-i64 p 0))))
+           (_c (progn (if (fx= rc 0) (raw-close-edition h) nil) (ffi-write-u8 opts 1 0) (tf/mem-set h 0 4736) 0))
+           (rc2 (raw-open-edition st "db" opts h))
+           (ok (and (same "read-only create" 0 made 0) (same "read-only open" 0 rc 0)
+                    (same "read-only writable" 0 writable 0)
+                    (same "plain open writable" 0 (if (fx= rc2 0) (ffi-read-u8 h 400) -1) 1)
+                    (not (or (fx>= (string-find text " w:" 0) 0) (fx>= (string-find text " u:" 0) 0)
+                             (fx>= (string-find text " m:" 0) 0))))))
+      (if (fx= rc2 0) (raw-close-edition h) nil)
+      (raw-destroy st)
+      (tf/xfree opts)
+      (tf/rm-rf dir)
+      ok)))
+
 ;; Longest TMPDIR after links are resolved. "/adm_flow_XXXXXX" makes a base of at most 900 bytes. Run dirs and file
 ;; names add up to 60. That fits the 1000 bytes fd-name reads back, the space at the end of the trace state and the
 ;; 1024 bytes of a store path.
@@ -845,7 +872,7 @@
          (ok (and (not (equal base "")) (fx= (tf/sizeof-store-handle) 4736)
                   (or record (and (walk-sweep 0) (bad-words 0) (plan-sweep h 0) (adopt-sweep h ed 0)))
                   (live-sweep base st h buf 0 (recorded) record)
-                  (or record (chunk-sweep base st h 0 buf))
+                  (or record (and (chunk-sweep base st h 0 buf) (read-only-one base st h buf)))
                   (same "open fds" 0 (tf/count-open-fds) fds)))
          (clean (tf/rm-rf-ok base)))
     (tf/xfree buf) (tf/xfree ed) (tf/xfree h) (tf/xfree st)
@@ -855,4 +882,4 @@
       ((not clean) (print "[FAIL] posix_leaf_s flow cleanup") 1)
       (record 0)
       (t (print (cat "[PASS] posix_leaf_s flow (122880 protocol walks, 8192 words, 4096 plans, 2304 admissions, "
-                     "132 store traces, 112 chunk runs)")) 0))))
+                     "132 store traces, 112 chunk runs, a read-only open)")) 0))))

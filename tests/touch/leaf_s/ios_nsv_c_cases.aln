@@ -7,6 +7,7 @@
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
 (extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 
 ;; Regions: input, decoded output, service args, and the key and io scratch.
 (def- inp ((a int)) -> int !ffi a)
@@ -26,10 +27,14 @@
 (def- fill ((p int) (i i64) (n i64) (c i64)) -> i64 !ffi
   (if (= i n) n (progn (ffi-write-u8 p i c) (fill p (+ i 1) n c))))
 
-;; Every URL in the list has the same verdict.
+;; Every URL in the list has the same verdict. Two hex digits stand right past each one, so a truncated
+;; percent escape meets the same tempting bytes whatever ran before it, and a validator that read past
+;; the length would accept it here rather than only when an earlier URL happened to leave a digit there.
 (def- urls ((a int) (xs (list str)) (want i64)) -> bool !ffi
   (or (null xs)
-      (and (= (c-url (inp a) (put-str (inp a) (car xs) 0)) want) (urls a (cdr xs) want))))
+      (let ((n (put-str (inp a) (car xs) 0)))
+        (ffi-write-u8 (inp a) n 102) (ffi-write-u8 (inp a) (+ n 1) 102)
+        (and (= (c-url (inp a) n) want) (urls a (cdr xs) want)))))
 
 ;; Build a URL with `labs` labels of `lab` bytes and `tail` path bytes, and return its length.
 (def- url-of ((a int) (labs i64) (lab i64) (tail i64)) -> i64 !ffi
@@ -142,5 +147,6 @@
 (def main () -> i64 (!io !ffi)
   (let ((a (c-calloc 1 524288)))
     (url-cases a) (json-cases a)
+    (c-free a)
     (print "[OK] test_ios_leaf_s native services in C: URLs, services, keys and limits")
     0))

@@ -13,7 +13,7 @@
     FfiSlotTable
     FfiSlot make-ffislot ffislot-handle ffislot-state ffislot-pending ffislot-poison-after ffislot-payload
     ffi-table-empty ffi-int-to-i61-or ffi-check-exec-len ffi-check-read-cap
-    ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec
+    ffi-table-open ffi-table-get-for-exec ffi-table-commit-exec ffi-table-replace-idle
     ffi-table-check-read ffi-table-consume-read ffi-table-close ffi-read-i61 ffi-decode-vec-meta)
 
   (import db_mobile.proto :as pr)
@@ -176,6 +176,16 @@
         (let ((nsl (make-ffislot h (ADM-SLOT-PENDING) resp-bytes poisoned new-payload)))
           (cons (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl) (put slots h nsl))
                 rlen)))))
+
+  ;; Put a new payload on an idle handle, leaving it idle with nothing pending. Callers that have just
+  ;; checked the handle for a command use this when the command changes engine state without producing a
+  ;; response, so they don't have to invent one for commit-exec to measure and then throw away. A handle
+  ;; that isn't idle, or isn't there at all, comes back unchanged.
+  (def (ffi-table-replace-idle s) ((tbl (FfiSlotTable s)) (h i64) (new-payload s)) -> (FfiSlotTable s)
+    (if (fx= (car (ffi-table-get-for-exec tbl h)) 0)
+      (make-ffislottable (ffislottable-next-gen tbl) (ffislottable-max-slots tbl)
+                         (put (ffislottable-slots tbl) h (make-ffislot h (ADM-SLOT-IDLE) "" nil new-payload)))
+      tbl))
 
   ;; Explicitly poison handle h so all subsequent calls except adm_close fail with ADM-ABI-ERR-POISONED.
   (def- (ffi-table-poison s) ((tbl (FfiSlotTable s)) (h i64)) -> (FfiSlotTable s)

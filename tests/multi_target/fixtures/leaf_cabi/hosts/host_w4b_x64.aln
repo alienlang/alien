@@ -9,6 +9,8 @@
 
 (extern-c fn-word "w4b_fn_word" ((fn (c-fn ((a c-ptr)) -> c-ptr))) -> i64)
 (extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-probe4 "cs_probe4" ((fn i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+(extern-c c-fp-plant "cs_fp_plant" ((mode i64)) -> i64)
 
 ;; Library entry points, called by position in this list.
 (def- lib-names () -> (list str)
@@ -236,10 +238,36 @@
   (u/guard 65536)               ; the size of the library's message slab
   (check-actors 1))
 
+;; One probe case for cs_fp_plant mode: the result and cs_bad stay separate verdicts, and the control state
+;; afterwards must be the one the host started with.
+(def- fp-case ((mode i64) (want-bad i64) (before i64)) -> i64 (!io !ffi)
+  (let ((bad (u/sym-addr "cs_bad")))
+    (ffi-write-u64 bad 0 0)
+    (u/chk (fx= (c-probe4 (u/sym-addr "cs_fp_plant") mode 0 0 0) 42) "floating-point plant result")
+    (u/chk (fx= (ffi-read-i64 bad 0) want-bad) (cat "probe floating-point mode " (str mode)))
+    (ffi-write-u64 bad 0 0)
+    (let ((after (c-fp-plant 4)))
+      (u/chk (and (fx= (fxand (fxshr after 16) 65472) (fxand (fxshr before 16) 65472))
+                  (fx= (fxand after 65535) (fxand before 65535)))
+             "probe restored the floating-point control state"))
+    0))
+
+;; SysV leaves the MXCSR control bits and the x87 control word to the callee, so the probe has to see both.
+;; Each plant changes one rounding bit and nothing else, while status flags stay legal.
+(def- check-fp-probe () -> i64 (!io !ffi)
+  (let ((before (c-fp-plant 4)))
+    (fp-case 0 0 before)
+    (fp-case 1 1 before)
+    (fp-case 2 1 before)
+    (fp-case 3 0 before)
+    (u/chk (fx= (fxand (fxshr (c-fp-plant 4) 16) 63) 63) "probe kept the MXCSR status flags")
+    0))
+
 ;; Entry point (linked as main): run every group in order.
 (def host-main ((argc i64) (argv int)) -> i64 (!io !ffi)
   (u/chk (fx= argc 3) "usage: host_w4b_x64 <0|1|any> <0|1>")
   (u/bind-lib (lib-names))
+  (check-fp-probe)
   (let ((want (or (ffi-read-cstr (ffi-read-ptr argv 8) 8) "")) (fill (u/arg-fill argc argv))
         (buf (ffi-alloc-buf 16)) (gs (u/gs-base)))
     ;; 73 and seven other nonzero bytes, so a read wider than one byte returns something else.

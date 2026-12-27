@@ -1909,19 +1909,28 @@
   (let* ((left (fx- (fx- n (len p)) 1)) (k (cond ((fx<= left 200) left) ((fx= left 201) 199) (t 200))))
     (if (fx<= left 0) p (long-path (cat p "/" (s/repeat "d" k)) n))))
 
-;; Run the replay program exe with TMPDIR at its length limit and beyond: a link to a real path of 884 bytes passes. A
-;; link to 885 or 2705 bytes and the literal 2705 bytes are refused with exit 1, a message and nothing left behind.
+;; Run the replay program exe with TMPDIR at each length limit and beyond. The resolved limit gets a link to a
+;; real path of 884 bytes, which passes, while links to 885 or 2705 bytes and the literal 2705 are refused. The
+;; given limit needs its own cases, because a long link to a short directory is the only shape that reaches it:
+;; links of 479 and 480 bytes pass and one of 481 doesn't, so widening either limit alone fails here. A refusal
+;; means exit 1, a message and nothing left behind.
 (def- check-tmpdir ((wd str) (exe str)) -> i64 (!io !fs-ro !exec !actors !try)
   (let* ((real (s/trim (at (sh/exec-cmd (list "realpath" wd) "") 1)))
          (paths (each (lambda ((n i64)) -> str (long-path real n)) (list 884 885 2705)))
+         (given (each (lambda ((n i64)) -> str (long-path real n)) (list 479 480 481)))
+         (short (cat real "/g"))
          (link (lambda ((p str)) -> str (cat wd "/len" (str (len p)))))
-         (err (first-failure (append (list (cons "mkdir" (cons "-p" paths)))
-                                     (each (lambda ((p str)) -> any (list "ln" "-s" p (link p))) paths))))
+         (err (first-failure (append (list (append (list "mkdir" "-p" short)
+                                                   (append paths (each (lambda ((p str)) -> str (sh/dirname p)) given))))
+                                     (append (each (lambda ((p str)) -> any (list "ln" "-s" p (link p))) paths)
+                                             (each (lambda ((p str)) -> any (list "ln" "-s" short p)) given)))))
          (rs (if err nil (batch wd (each (lambda ((d str)) -> any (list "/usr/bin/env" (cat "TMPDIR=" d) exe))
-                                         (append (each link paths) (cdr (cdr paths)))))))
-         (left (if err "" (at (sh/exec-cmd (cons "ls" (cons "-A" (each link paths))) "") 1)))
+                                         (append (each link paths) (append (cdr (cdr paths)) given))))))
+         (left (if err "" (at (sh/exec-cmd (cons "ls" (cons "-A" (cons short (each link paths)))) "") 1)))
          (refused (lambda ((r any)) -> bool (and (fx= (car r) 1) (s/contains (cadr r) "flow: TMPDIR is too long")))))
-    (if (and (not err) (all-pass (list (car rs))) (refused (nth 1 rs)) (refused (nth 2 rs)) (refused (nth 3 rs))
+    (if (and (not err) (fx= (len (nth 0 given)) 479) (fx= (len (nth 2 given)) 481)
+             (all-pass (list (car rs) (nth 4 rs) (nth 5 rs)))
+             (refused (nth 1 rs)) (refused (nth 2 rs)) (refused (nth 3 rs)) (refused (nth 6 rs))
              (not (s/contains left "adm_flow_")))
       0
       (progn (print-err (cat "[FAIL] posix_leaf_s long TMPDIR: " (or err "") left

@@ -150,14 +150,19 @@
   (cond ((null xs) nil) ((equal (car xs) "const") (cb-drop-const (cdr xs))) (t (cons (car xs) (cb-drop-const (cdr xs))))))
 
 ;; ABI class of one C parameter or result, spelled as the adapter spells it. Prototypes here name no
-;; parameters and use no function pointers, so anything but a pointer or one type name fails closed.
+;; parameters and use no function pointers, so anything but a pointer or one type name fails closed. A
+;; comment isn't stripped first, and it mustn't slip through either: the star in one would otherwise
+;; read as a pointer, so a commented int would quietly check as a handle.
 (def- cb-c-type ((text str)) -> any
-  (if (s/contains text "*")
-    'c-ptr
-    (let ((ts (cb-drop-const (s/split-ws text))))
-      (if (fx= (len ts) 1)
-        (cb-lookup (car ts) (cb-type-rows))
-        (error (cat "ml_abi_check: unsupported C callback type " (s/trim text)))))))
+  (cond
+    ((or (s/contains text "/*") (s/contains text "//"))
+     (error (cat "ml_abi_check: comment inside a checked C prototype: " (s/trim text))))
+    ((s/contains text "*") 'c-ptr)
+    (t
+     (let ((ts (cb-drop-const (s/split-ws text))))
+       (if (fx= (len ts) 1)
+         (cb-lookup (car ts) (cb-type-rows))
+         (error (cat "ml_abi_check: unsupported C callback type " (s/trim text))))))))
 
 ;; Types of C parameters xs.
 (def- cb-c-types ((xs (list str))) -> (list any) (if (null xs) nil (cons (cb-c-type (car xs)) (cb-c-types (cdr xs)))))
@@ -273,20 +278,30 @@
     ((null (cb-problems (car ds) cs)) (cb-missed (cdr ds) cs (fx+ n 1)))
     (t (cb-missed (cdr ds) cs n))))
 
+;; True when a comment inside a prototype is refused in both spellings, in a result as well as in a
+;; parameter. The block form is the one that used to pass, because its star read as a pointer.
+(def- cb-comments-refused () -> bool !try
+  (and (not (eq (at (xa-try (lambda () -> any (cb-c-sig "int f(int /* handle */)"))) 0) 'ok))
+       (not (eq (at (xa-try (lambda () -> any (cb-c-sig "int /* r */ f(void)"))) 0) 'ok))
+       (not (eq (at (xa-try (lambda () -> any (cb-c-sig "int f(int // handle\n)"))) 0) 'ok))
+       (equal (cb-c-sig "int f(void *)") '("f" i32 c-ptr))))
+
 ;; Checks driver's export-c callbacks against adapter's prototypes; returns the number of failures.
-(def- check-callbacks ((driver str) (adapter str)) -> i64 (!io !fs-ro)
+(def- check-callbacks ((driver str) (adapter str)) -> i64 (!io !fs-ro !try)
   (let* ((exports (cb-exports (parse-lisp (read-file driver))))
          (cs (cb-c-sigs (s/split-char (cb-block (read-file adapter) adapter) ";")))
          (problems (if (null exports) (list (cat driver " exports no callbacks")) (cb-problems exports cs)))
-         (missed (if (null exports) 0 (cb-missed (cb-drifts exports) cs 0))))
+         (missed (fx+ (if (null exports) 0 (cb-missed (cb-drifts exports) cs 0))
+                      (if (cb-comments-refused) 0 1))))
     (if (null problems)
       (print (cat "[PASS] " (str (len exports)) " export-c callbacks in " driver " match the C prototypes in " adapter))
       (print (cat "[FAIL] " driver " against " adapter ":\n  " (string-join problems "\n  "))))
-    (print (cat (if (fx= missed 0) "[PASS] " "[FAIL] ") (str (fx- 4 missed)) "/4 drifted callback signatures are rejected"))
+    (print (cat (if (fx= missed 0) "[PASS] " "[FAIL] ") (str (fx- 5 missed))
+                "/5 drifted callback signatures and prototype comments are rejected"))
     (fx+ (len problems) missed)))
 
 ;; Entry, by mode: exits 0 iff the check passes and every drift is rejected.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (not (null args)) (equal (car args) "vulkan") (not (null (cdr args))))

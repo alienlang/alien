@@ -223,7 +223,7 @@
   (def check-saved () -> bool (!io !ffi)
     (let ((bad (sym-addr "cs_bad")))
       (chk (and (= (ffi-read-i64 bad 0) 0) (= (ffi-read-i64 bad 8) 0))
-        "callee-saved register or caller stack changed, misaligned call or stray write"))
+        "callee-saved register, caller stack or floating-point control state changed, misaligned call or stray write"))
     (chk (= (ffi-read-i64 (sym-addr "cs_open") 0) 0) "a library call returned past the probe's checks")
     (chk (not (= (st-get (w-fns)) 0)) "library cleared memory after its own data")
     (check-guards 0))

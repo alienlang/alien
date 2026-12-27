@@ -331,10 +331,11 @@
 (def- write-amm-stubs ((stub str)) -> i64 !fs
   (progn
     (write-file stub
-      (cat "#include <stdint.h>\n"
-           "int32_t amm_alien_lib_init(void){return 0;}\n"
-           "int32_t amm_alien_lib_thread_detach(void){return 0;}\n"
-           "int32_t amm_alien_lib_shutdown(void){return 0;}\n"
+      (cat "#include <stdint.h>\n#include <stdlib.h>\n"
+           "static int teardowns; int amm_stub_teardowns(void){return teardowns;}\n"
+           "int32_t amm_alien_lib_init(void){return getenv(\"AMM_STUB_FAIL_INIT\") ? 1 : 0;}\n"
+           "int32_t amm_alien_lib_thread_detach(void){teardowns++; return 0;}\n"
+           "int32_t amm_alien_lib_shutdown(void){teardowns++; return 0;}\n"
            "const char *amm_alien_last_error(void){return \"\";}\n"
            "int64_t amm_profile_level(void){return 1;}\n"
            "int64_t amm_native_exif_orient(const void *a,int64_t b,void *c,int64_t d){(void)a;(void)b;(void)c;(void)d;return 1;}\n"
@@ -403,6 +404,30 @@
     (if (fx= (at e 0) 0)
       0
       (progn (print-err (cat "[FAIL] PROT_NONE overlap precedence (profile=" prof "):\n" (at e 1) (at e 2))) -1))))
+
+;; A worker whose startup failed has nothing to tear down, and the stubs count both calls so the check can
+;; see it. The clean run comes first as the positive control: there the same counter reaches two, which is
+;; what shows that zero after a failed startup means the worker returned early rather than never ran.
+(def- check-teardown-after-failed-start ((cc str) (root str) (wd str) (stub str) (obj str)) -> i64 (!io !fs !exec)
+  (let* ((src (sh/path-join wd "amm_teardown.c")) (bin (sh/path-join wd "amm_teardown"))
+         (_ (write-file src
+              (cat "#include <stdint.h>\n#include <stdlib.h>\n#include \"amm_core.h\"\n"
+                   "int amm_stub_teardowns(void);\n"
+                   "int main(void) { uint8_t in[4] = {0}, o = 0; int fail = getenv(\"AMM_STUB_FAIL_INIT\") != NULL;\n"
+                   "  AmmError rc = amm_exif_orientation(in, sizeof(in), &o);\n"
+                   "  AmmError shut = amm_shutdown();\n"
+                   "  if (fail) return rc == AMM_ERR_TRAPPED && shut == AMM_ERR_TRAPPED && amm_stub_teardowns() == 0 ? 0 : 1;\n"
+                   "  return rc == AMM_OK && shut == AMM_OK && amm_stub_teardowns() == 2 ? 0 : 2; }\n")))
+         (c (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-DAMM_PROFILE=1"
+                               (cat "-I" (sh/path-join root "ext/media_mobile/core")) (cat "-I" wd)
+                               (sh/path-join root "ext/media_mobile/core/amm_core.c") stub src obj "-lpthread" "-o" bin) ""))
+         (clean (if (fx= (at c 0) 0) (sh/exec-cmd (list bin) "") c))
+         (failed (if (fx= (at clean 0) 0)
+                   (sh/exec-env (list (cons "AMM_STUB_FAIL_INIT" "1")) (list bin) "")
+                   clean)))
+    (if (fx= (at failed 0) 0)
+      (progn (print "[OK] core_leaf_s_test (teardown runs after a clean startup and not after a failed one)") 0)
+      (progn (print-err (cat "[FAIL] teardown after failed startup rc=" (str (at failed 0)) ":\n" (at failed 1) (at failed 2))) -1))))
 
 ;; Unit test C source part 1: headers, helpers, overlap/zero/copy/limits/span tests.
 (def- unit-c-part1 ((emit-hdr str)) -> str
@@ -663,10 +688,11 @@
                (r-pn0 (if (fx>= r-so 0) (check-prot-none-precedence cc root wd stub obj "0") -1))
                (r-pn1 (if (fx= r-pn0 0) (check-prot-none-precedence cc root wd stub obj "1") -1))
                (_ (if (fx= r-pn1 0) (print "[OK] core_leaf_s_test (PROT_NONE limits + overlap precedence p0+p1)") nil))
+               (r-td (if (fx= r-pn1 0) (check-teardown-after-failed-start cc root wd stub obj) -1))
                (src (sh/path-join wd "amm_leaf_unit.c"))
                (_ (write-file src (cat (unit-c-part1 hdr) (unit-c-part2) (unit-c-part3))))
                (b-o2 (sh/path-join wd "amm_leaf_unit_o2"))
-               (c-o2 (if (fx= r-pn1 0)
+               (c-o2 (if (fx= r-td 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                           (cat "-I" inc) src obj "-o" b-o2) "")
                        (list 1 "" "")))
@@ -696,7 +722,7 @@
                        -1)))
           (cond
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
-            ((or (fx< r-so 0) (fx< r-pn1 0)) -1)
+            ((or (fx< r-so 0) (fx< r-td 0)) -1)
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
             ((or (fx< r-san 0) (fx< r-vg 0)) -1)
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-san r-vg))))))

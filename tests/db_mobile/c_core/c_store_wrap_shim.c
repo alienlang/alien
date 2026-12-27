@@ -18,8 +18,8 @@ static int64_t (*g_dents_hook)(uint8_t *buf, int64_t n, int64_t cap);
 void adm_wrap_hooks(int (*fst)(const char *), int64_t (*dents)(uint8_t *, int64_t, int64_t)) { g_fstatat_hook = fst; g_dents_hook = dents; }
 
 int __wrap_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
-    int e = (g_fstatat_hook != NULL && pathname != NULL) ? g_fstatat_hook(pathname) : 0;
-    if (e == 0) return __real_fstatat(dirfd, pathname, statbuf, flags);
+    int e = g_fstatat_hook && pathname ? g_fstatat_hook(pathname) : 0;
+    if (!e) return __real_fstatat(dirfd, pathname, statbuf, flags);
     errno = e;
     return -1;
 }
@@ -34,7 +34,7 @@ long __wrap_syscall(long nr, ...) {
     size_t cap = va_arg(ap, size_t);
     va_end(ap);
     long n = __real_syscall(nr, fd, buf, cap);
-    return (n > 0 && g_dents_hook != NULL) ? (long)g_dents_hook(buf, n, (int64_t)cap) : n;
+    return n > 0 && g_dents_hook ? (long)g_dents_hook(buf, n, (int64_t)cap) : n;
 }
 
 /* Words 5 and 6 of the suites: the longest read to pass on (0: any), and the number of cut reads that returned data. */
