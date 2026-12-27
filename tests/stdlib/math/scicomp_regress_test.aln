@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). The cases exercise sparse solvers, ODE integration, interpolation,
 ;;; and quadrature, including extreme floating-point inputs and fail-closed validation.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=96 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=101 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
@@ -3347,7 +3347,205 @@
            (spmv-par-reject? m90-edge-miss x90-inan n90)
            (spmv-par-reject? m90-edge-miss x90-n308-i n90)))))
 
-;; Runs all 96 scicomp adversarial regression checks and returns the summary status string.
+;; Large generic RK45 systems take the vectorized stage and error fills, so this pins both their accuracy
+;; and the finiteness fallback: lanes near DBL_MAX overflow the SIMD sum certificate while staying finite.
+(def reg-ode-rk45-large-system () -> bool
+  (let* ((decay (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-scale y -0.5)))
+         (zero (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make (f64-vec-len y) 0.0)))
+         (opts (ode/ode-opts-full 1.0e-10 1.0e-12 100000 (inf) 0.0 0.0))
+         (rd (ode/ode-rk45 decay 0.0 2.0 (f64-vec-make 128 1.0) (f64s 2.0) opts))
+         (rz (ode/ode-rk45 zero 0.0 1.0 (f64-vec-make 128 1.0e308) (f64s 1.0) opts)))
+    (and (check-ok (r rd)
+           (and (fx= (ode/oderesult-status r) 0)
+                (fx= (f64-vec-len (ode/oderesult-y r)) 128)
+                (not (f64> (oc/absf (f64- (f64-vec-ref (ode/oderesult-y r) 127) 0.36787944117144233)) 1.0e-9))))
+         (check-ok (r rz)
+           (and (fx= (ode/oderesult-status r) 0)
+                (f64= (f64-vec-ref (ode/oderesult-y r) 0) 1.0e308)
+                (f64= (f64-vec-ref (ode/oderesult-y r) 127) 1.0e308))))))
+
+;; True iff build-spop's plan applies a bit-for-bit like the generic CSR reference. A grid plan that a
+;; tampered matrix slips past the periodic verifier would use the stencil instead, so it'd differ here.
+(def- spop-bit-eq? ((a sp/CsrMatrix) (x f64-vec)) -> bool
+  (check-ok (ref (sc/csr-spmv a x))
+    (let ((y (sc/spop-apply-fresh (sc/build-spop a) x)))
+      (and (fx= (f64-vec-len y) (f64-vec-len ref)) (f64-vec-bits-eq? y ref 0 (f64-vec-len ref))))))
+
+;; Copies a matrix with one column index moved by delta, keeping the row sorted and the CSR valid.
+(def- csr-shift-ai ((a sp/CsrMatrix) (idx i64) (delta i64)) -> sp/CsrMatrix
+  (let* ((ai (sp/csrmatrix-indices a)) (nnz (i32-vec-len ai)))
+    (sp/make-csrmatrix (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols a) (sp/csrmatrix-indptr a)
+                       (i32-vec-set (i32-vec-add ai (i32-vec-make nnz 0)) idx (fx+ (i32-vec-ref ai idx) delta))
+                       (sp/csrmatrix-data a))))
+
+;; A single tampered lane anywhere in the periodic slices must keep build-spop off the stencil plan.
+;; The cases hit the first, second, middle and last compared lanes of the top, interior and bottom
+;; slices, plus indptr shifts, because a verifier that skips a pair or a tail would accept one of them.
+(def reg-spop-tampered-grid () -> bool
+  (check-ok (a (sp/csr-poisson-2d 20 20))
+    (let* ((n (sp/csrmatrix-nrows a)) (ap (sp/csrmatrix-indptr a))
+           (x (spmv-inexact-x (f64-vec-make n 0.0) 0 n 1.0)))
+      (and (spop-bit-eq? a x)
+           ;; Top slice, then the first grid row's interior at its first, second and last rows.
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 1) 2) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 2) 2) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 21) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 22) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 37) 3) 1) x)
+           ;; A later grid row and the last interior row only fail the cross-row periodic slice.
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 41) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 200) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 377) 3) 1) x)
+           ;; Bottom slice and indptr shifts in each region.
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 381) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ai a (fx+ (i32-vec-ref ap 397) 3) 1) x)
+           (spop-bit-eq? (csr-shift-ap a 2 1) x)
+           (spop-bit-eq? (csr-shift-ap a 22 1) x)
+           (spop-bit-eq? (csr-shift-ap a 200 -1) x)
+           (spop-bit-eq? (csr-shift-ap a 381 1) x)))))
+
+;; Coupled right-hand side whose last lane is stiff and feeds back from the first, so no lane can be
+;; dropped from a stage or from the error norm without changing the whole trajectory.
+(def- coupled-rhs-loop ((y f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    out
+    (coupled-rhs-loop y
+      (f64-vec-set out i
+        (if (fx= i (fx- n 1))
+          (f64+ (f64* -30.0 (f64-vec-ref y i)) (f64-vec-ref y 0))
+          (f64+ (f64* -1.0 (f64-vec-ref y i)) (f64* 0.5 (f64-vec-ref y (fx+ i 1))))))
+      (fx+ i 1) n)))
+
+;; Distinct starting lanes 1 + i / 10, so a stage that mixes up lanes can't hide behind symmetry.
+(def- coupled-y0 ((out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out (coupled-y0 (f64-vec-set out i (f64+ 1.0 (f64* 0.1 (f64 i)))) (fx+ i 1) n)))
+
+;; Pins one coupled system exactly, counters included. The forced first step is far too large for the
+;; stiff last lane, so the run only reaches these counters if the error norm really sees that lane
+;; and retries.
+(def- coupled-rk45-ok? ((n i64) (na i64) (nf i64) (y0 f64) (ym f64) (yl f64)) -> bool
+  (check-ok (r (ode/ode-rk45 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                               (coupled-rhs-loop y (f64-vec-make (f64-vec-len y) 0.0) 0 (f64-vec-len y)))
+                             0.0 1.0 (coupled-y0 (f64-vec-make n 0.0) 0 n) (f64s 0.5 1.0)
+                             (ode/ode-opts-full 1.0e-10 1.0e-12 100000 (inf) 0.5 0.0)))
+    (and (fx= (ode/oderesult-status r) 0)
+         (fx= (ode/oderesult-naccept r) na)
+         (fx= (ode/oderesult-nreject r) 4)
+         (fx= (ode/oderesult-nfev r) nf)
+         (fx= (f64-vec-len (ode/oderesult-y r)) (fx* 2 n))
+         (all-finite (ode/oderesult-y r) 0)
+         (f64= (f64-vec-ref (ode/oderesult-y r) n) y0)
+         (f64= (f64-vec-ref (ode/oderesult-y r) (fx+ n (fx/ n 2))) ym)
+         (f64= (f64-vec-ref (ode/oderesult-y r) (fx- (fx* 2 n) 1)) yl))))
+
+;; Systems of 11, 12 and 17 lanes straddle the error fill's threshold and leave odd vector tails,
+;; where a heap of stage and error bugs would show up in the exact final lanes or the retry count.
+(def reg-ode-rk45-coupled-retry () -> bool
+  (and (coupled-rk45-ok? 11 191 1171 0.6368571925448572 0.9399448051332301 0.02155353133974341)
+       (coupled-rk45-ok? 12 191 1171 0.6368571926912062 1.0005888776918697 0.021553531343454772)
+       (coupled-rk45-ok? 17 189 1159 0.6368571926983302 1.1220816436600987 0.021553531343683572)))
+
+;; Diagonal system with largest lane s and distinct smaller lanes, so CG needs several iterations.
+(def- scaled-diag4 ((s f64)) -> sp/CsrMatrix
+  (mat (sp/csr-from-dense 4 4
+         (f64s s 0.0 0.0 0.0 0.0 (f64* 0.5 s) 0.0 0.0
+               0.0 0.0 (f64* 0.25 s) 0.0 0.0 0.0 0.0 (f64* 0.125 s)))))
+
+;; Solves one scaled diagonal system and pins the iteration count and the exact end lanes.
+(def- scaled-cg-ok? ((s f64) (b f64) (x0 f64) (x3 f64)) -> bool
+  (check-ok (r (sp/sparse-cg (scaled-diag4 s) (f64-vec-make 4 b) (f64-vec-make 0 0.0)
+                             (sp/solve-opts 1.0e-12 0.0 100 30)))
+    (and (fx= (sp/solveresult-status r) 0)
+         (fx= (sp/solveresult-iterations r) 4)
+         (f64= (f64-vec-ref (sp/solveresult-x r) 0) x0)
+         (f64= (f64-vec-ref (sp/solveresult-x r) 3) x3)
+         (finite-value? (sp/solveresult-residual r)))))
+
+;; Magnitudes at 1e59, 1e60 and their reciprocals straddle the sum-of-squares certificate and the
+;; exact scan behind it. A certificate that waves through a system it shouldn't, or one that scales a
+;; system it needn't, changes these exact lanes even though it still converges.
+(def reg-sparse-scale-boundary () -> bool
+  (and (scaled-cg-ok? 1.0e59 1.0e59 1.0000000000000004 8.000000000000002)
+       (scaled-cg-ok? 1.0e60 1.0e60 1.0000000000000002 8.0)
+       (scaled-cg-ok? 1.0e-59 1.0e-59 1.0000000000000007 8.000000000000002)
+       (scaled-cg-ok? 1.0e-60 1.0e-60 0.9999999999999996 7.999999999999999)
+       (scaled-cg-ok? 1.0e59 1.0 9.999999999999998e-60 8.0e-59)
+       (scaled-cg-ok? 1.0e60 1.0 1.0000000000000004e-60 8.0e-60)
+       (scaled-cg-ok? 1.0e-59 1.0 1.0000000000000011e59 8.0e59)
+       (scaled-cg-ok? 1.0e-60 1.0 9.999999999999998e59 8.000000000000001e60)))
+
+;; Two-lane diagonal system for preconditioner validation.
+(def- precond-diag2 ((d0 f64) (d1 f64)) -> sp/CsrMatrix
+  (mat (sp/csr-from-dense 2 2 (f64s d0 0.0 0.0 d1))))
+
+;; True iff a solver run failed with exactly this error.
+(def- solve-err= ((r (res/Result sp/SolveResult str)) (want str)) -> bool
+  (match r ((res/Ok _s) nil) ((res/Err e) (equal e want))))
+
+;; A subnormal diagonal lane has no finite reciprocal, so every preconditioner must refuse it even
+;; though the matrix itself is finite and its other lane is ordinary. The tiny normal case beside it
+;; proves the check isn't just rejecting small diagonals outright.
+(def reg-sparse-precond-subnormal () -> bool
+  (let ((opts (sp/solve-opts 1.0e-12 0.0 100 30))
+        (b (f64s 1.0 1.0))
+        (pos "sparse: preconditioner needs a positive finite diagonal")
+        (nz "sparse: preconditioner needs a non-zero finite diagonal"))
+    (and (solve-err= (sp/sparse-pcg (precond-diag2 1.0 1.0e-320) b (f64-vec-make 0 0.0) 'jacobi opts) pos)
+         (solve-err= (sp/sparse-pcg (precond-diag2 1.0 4.9406564584124654e-324) b (f64-vec-make 0 0.0) 'sgs opts) pos)
+         (solve-err= (sp/sparse-pcg (precond-diag2 1.0 0.0) b (f64-vec-make 0 0.0) 'jacobi opts) pos)
+         (solve-err= (sp/sparse-pcg (precond-diag2 1.0 -1.0) b (f64-vec-make 0 0.0) 'jacobi opts) pos)
+         (solve-err= (sp/sparse-gmres (precond-diag2 1.0 -1.0e-320) b (f64-vec-make 0 0.0) 'jacobi opts) nz)
+         (solve-err= (sp/sparse-gmres (precond-diag2 1.0 0.0) b (f64-vec-make 0 0.0) 'sgs opts) nz)
+         (check-ok (r (sp/sparse-pcg (precond-diag2 1.0 1.0e-308) (f64s 1.0 1.0e-308)
+                                     (f64-vec-make 0 0.0) 'jacobi opts))
+           (and (fx= (sp/solveresult-status r) 0)
+                (fx= (sp/solveresult-iterations r) 1)
+                (f64= (f64-vec-ref (sp/solveresult-x r) 0) 1.0)
+                (f64= (f64-vec-ref (sp/solveresult-x r) 1) 0.9999999999999999)))
+         (check-ok (r (sp/sparse-gmres (precond-diag2 1.0 -2.0) (f64s 1.0 2.0)
+                                       (f64-vec-make 0 0.0) 'jacobi opts))
+           (and (fx= (sp/solveresult-status r) 0)
+                (near-rel (f64-vec-ref (sp/solveresult-x r) 1) -1.0 1.0e-12))))))
+
+;; Evaluates a linear decay RHS with one lane forced to bad-val at stage-t (killing non-finite stage-certificate bypasses).
+(def- vec-stage-nf-rhs ((y f64-vec) (out !f64-vec) (i i64) (n i64) (bad-lane i64) (bad-val f64)) -> f64-vec
+  (if (fx>= i n) out
+    (vec-stage-nf-rhs y
+      (f64-vec-set out i (if (fx= i bad-lane) bad-val (f64* -0.5 (f64-vec-ref y i))))
+      (fx+ i 1) n bad-lane bad-val)))
+
+;; Pins exact nfev and nreject when one lane returns NaN or Inf at stage time stage-t on vector-path RK45 (n >= 8).
+(def- vec-stage-nf-ok? ((n i64) (stage-t f64) (bad f64) (want-fev i64) (want-rej i64)) -> bool
+  (check-ok (r (ode/ode-rk45
+                 (lambda ((tt f64) (y f64-vec)) -> f64-vec
+                   (let* ((m (f64-vec-len y))
+                          (d (f64- tt stage-t))
+                          (hit (and (f64> d -1.0e-12) (f64< d 1.0e-12))))
+                     (vec-stage-nf-rhs y (f64-vec-make m 0.0) 0 m (if hit (fx- m 1) -1) bad)))
+                 0.0 1.0 (coupled-y0 (f64-vec-make n 0.0) 0 n) (f64s 1.0)
+                 (ode/ode-opts-full 1.0e-8 1.0e-10 10000 (inf) 0.5 0.0)))
+    (and (fx= (ode/oderesult-status r) 0)
+         (fx= (ode/oderesult-nfev r) want-fev)
+         (fx= (ode/oderesult-nreject r) want-rej)
+         (all-finite (ode/oderesult-y r) 0))))
+
+;; Pins all 5 intermediate RK45 stage times (0.1, 0.15, 0.4, 4/9, 0.5) for NaN and Inf at n=8 and n=17.
+(def reg-ode-rk45-vec-stage-nonfinite () -> bool
+  (let ((nv (f64/ 0.0 0.0)) (iv (inf)))
+    (and (vec-stage-nf-ok? 8 0.1 nv 55 2) (vec-stage-nf-ok? 8 0.15 nv 45 1)
+         (vec-stage-nf-ok? 8 0.4 nv 46 1) (vec-stage-nf-ok? 8 0.4444444444444444 nv 47 1)
+         (vec-stage-nf-ok? 8 0.5 nv 48 1)
+         (vec-stage-nf-ok? 8 0.1 iv 55 2) (vec-stage-nf-ok? 8 0.15 iv 45 1)
+         (vec-stage-nf-ok? 8 0.4 iv 46 1) (vec-stage-nf-ok? 8 0.4444444444444444 iv 47 1)
+         (vec-stage-nf-ok? 8 0.5 iv 48 1)
+         (vec-stage-nf-ok? 17 0.1 nv 55 2) (vec-stage-nf-ok? 17 0.15 nv 45 1)
+         (vec-stage-nf-ok? 17 0.4 nv 46 1) (vec-stage-nf-ok? 17 0.4444444444444444 nv 47 1)
+         (vec-stage-nf-ok? 17 0.5 nv 48 1)
+         (vec-stage-nf-ok? 17 0.1 iv 55 2) (vec-stage-nf-ok? 17 0.15 iv 45 1)
+         (vec-stage-nf-ok? 17 0.4 iv 46 1) (vec-stage-nf-ok? 17 0.4444444444444444 iv 47 1)
+         (vec-stage-nf-ok? 17 0.5 iv 48 1))))
+
+;; Runs all 102 scicomp adversarial regression checks and returns the summary status string.
 (def main () -> str
   (let ((fails (tally-regressions
                 c1 c2 c3-rk45 c3-rodas c3-verlet h1 h2 h3 h4 h5 h6 h7a h7b h7c h7d m1 m2 m3 m4 m5 m6-rk45
@@ -3368,7 +3566,8 @@
                 quad-avx-large-finite quad-avx-subnormal-overflow quad-avx-forged-tab quad-non-quadratic
                 quad-subnormal-huge-interval quad-cancelling-tree-overflow quad-subnormal-sample-clamp
                 quad-extreme-error-floor quad-subnormal-underflow-zero quad-dblmax-tree-boundary
-                near-rel-nan-guard quad-mixed-cancel-scale spmv-grid2d-par8-edge spmv-grid2d-r2-guards)))
+                near-rel-nan-guard quad-mixed-cancel-scale spmv-grid2d-par8-edge spmv-grid2d-r2-guards ode-rk45-large-system spop-tampered-grid ode-rk45-coupled-retry
+                sparse-scale-boundary sparse-precond-subnormal ode-rk45-vec-stage-nonfinite)))
     (if (null fails)
-      "SCICOMP_REGRESS_OK checks=96 ALL_TESTS_PASSED"
+      "SCICOMP_REGRESS_OK checks=102 ALL_TESTS_PASSED"
       (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))

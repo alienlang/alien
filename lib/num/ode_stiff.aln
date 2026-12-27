@@ -53,19 +53,12 @@
   (def- copy-lanes ((src &f64-vec) (off i64) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (copy-lanes-at src off dst 0 i n))
 
-  ;; Scans lanes [i, n) for non-finite values.
+  ;; Scans lanes [i, n) for non-finite values (a packed Jacobian prefix, so the whole-vector check won't do).
   (def- scan-fin ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (fin? (f64-vec-ref v i))) nil)
       (t (scan-fin v (fx+ i 1) n))))
-
-  ;; Non-acyclic fast finiteness check for an n-lane vector (single shared copy across RODAS3 stages/Jacobian).
-  (def- vec-fin? ((v &f64-vec) (n i64)) -> bool
-    (cond
-      ((fx< (f64-vec-len v) 0) (vec-fin? v n))
-      ((fx<= n 16) (scan-fin v 0 n))
-      (t (or (fin? (f64-vec-sum v)) (scan-fin v 0 n)))))
 
   ;; Packs two finite lanes into a fresh 2-lane vector, or returns empty vector on overflow.
   (defmacro pack2 (x0 x1)
@@ -181,11 +174,11 @@
                             status nfev njev nlu nacc nrej))))
 
   ;; True iff the k newest output rows are finite (a Hermite output row can overflow between finite steps).
-  (def- new-rows-finite-p ((rows (list f64-vec)) (k i64) (n i64)) -> bool
+  (def- new-rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
     (cond
       ((or (fx<= k 0) (null rows)) t)
-      ((not (vec-fin? (car rows) n)) nil)
-      (t (new-rows-finite-p (cdr rows) (fx- k 1) n))))
+      ((not (oc/vec-finite-p (car rows))) nil)
+      (t (new-rows-finite-p (cdr rows) (fx- k 1)))))
 
   ;; Emits Hermite dense output rows for t-eval lanes at or before tn.
   (def- emit ((te f64-vec) (te-len i64) (ti i64) (dir f64) (ta f64) (ya f64-vec) (fa f64-vec)
@@ -232,7 +225,7 @@
             (let* ((em (emit te te-len ti (f64-vec-ref cfg 1) tc y f0 tn yn fnew rows ts nr))
                    (nr1 (at em 1)))
               (cond
-                ((not (new-rows-finite-p (at em 2) (fx- nr1 nr) n)) (cons 1 out))
+                ((not (new-rows-finite-p (at em 2) (fx- nr1 nr))) (cons 1 out))
                 ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
                 (t (cons 0 em))))))))))
 
@@ -499,7 +492,7 @@
       (let* ((yj (f64-vec-ref y j))
              (d (fd-step yj (f64* (sqrt-eps) (maxf (absf yj) thr))))
              (fj (f tc (f64-vec-set (f64-vec-scale y 1.0) j (f64+ yj d)))))
-        (if (and (fx= (f64-vec-len fj) n) (vec-fin? fj n))
+        (if (and (fx= (f64-vec-len fj) n) (oc/vec-finite-p fj))
           (fd-columns f tc y f0 thr (fx+ j 1) n (fd-store fj f0 d jm 0 j n))
           (res/None)))))
 
@@ -509,10 +502,10 @@
     (let* ((dt (f64* (sqrt-eps) (maxf 1.0e-5 (absf tc))))
            (dte (fd-step tc dt))
            (ft (f (f64+ tc dte) y)))
-      (if (not (and (fx= (f64-vec-len ft) n) (vec-fin? ft n)))
+      (if (not (and (fx= (f64-vec-len ft) n) (oc/vec-finite-p ft)))
         (res/None)
         (let ((dfdt (f64-vec-scale (f64-vec-axpy -1.0 f0 ft) (f64/ 1.0 dte))))
-          (if (and (vec-fin? dfdt n) (vec-fin? jm (fx* n n)))
+          (if (and (oc/vec-finite-p dfdt) (oc/vec-finite-p jm))
             (res/Some (vec jm dfdt (fx+ extra 1)))
             (res/None))))))
 
@@ -520,7 +513,7 @@
   (def- jac-analytic ((f oc/OdeFn) (jf oc/JacFn) (jac-p bool) (tc f64) (y f64-vec) (f0 f64-vec) (atol f64) (n i64))
       -> (res/Option (tuple f64-vec f64-vec i64))
     (let ((jv (jf tc y)))
-      (if (and (fx= (f64-vec-len jv) (fx* n n)) (vec-fin? jv (fx* n n)))
+      (if (and (fx= (f64-vec-len jv) (fx* n n)) (oc/vec-finite-p jv))
         (jac-finish f tc y f0 jv n 0)
         (res/None))))
 
@@ -570,7 +563,7 @@
   ;; Packed partial-pivoting Doolittle LU in place for tiny systems (n <= 4); None when a pivot is zero or non-finite.
   (def- small-lu ((a !f64-vec) (piv !i64-vec) (k i64) (n i64)) -> (res/Option Lu)
     (if (fx>= k n)
-      (let ((af a)) (if (vec-fin? af (fx* n n)) (res/Some (vec af af piv)) (res/None)))
+      (let ((af a)) (if (oc/vec-finite-p af) (res/Some (vec af af piv)) (res/None)))
       (let* ((rk (fx* k n))
              (p (pivot-row a k (fx+ k 1) n k (absf (f64-vec-ref a (fx+ rk k)))))
              ((a1 !f64-vec) (if (fx= p k) a (swap-rows! a rk (fx* p n) 0 n)))
@@ -600,7 +593,7 @@
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t) for tiny systems (n <= 4) without num.linalg.
   (def- factor-small ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
     (let (((mv !f64-vec) (damped-matrix jm h n sub-p)))
-      (if (vec-fin? mv (fx* n n)) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n) (res/None))))
+      (if (oc/vec-finite-p mv) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n) (res/None))))
 
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t, for subnormal |h| < 1e-300).
   (def- factor ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
@@ -608,14 +601,14 @@
       (factor-small jm h n sub-p)
       (let (((mv !f64-vec) (damped-matrix jm h n sub-p)))
         (cond
-          ((not (vec-fin? mv (fx* n n))) (res/None))
+          ((not (oc/vec-finite-p mv)) (res/None))
           ;; The kernel la/lu runs for n <= 16, keeping L and U packed in the one buffer it factors in place.
           ((fx<= n 16)
            (match (lc/lu-small-factor mv (iota (i64-vec-make n 0) 0 n) 1 0 n)
              ((res/Err _e) (res/None))
              ((res/Ok tup)
               (let ((d (at tup 0)))
-                (if (and (pivots-ok-p d 0 n (fx+ n 1)) (vec-fin? d (fx* n n))) (res/Some (vec d d (at tup 1))) (res/None))))))
+                (if (and (pivots-ok-p d 0 n (fx+ n 1)) (oc/vec-finite-p d)) (res/Some (vec d d (at tup 1))) (res/None))))))
           (t
            (match (la/mat-new n n mv)
             ((res/Err _e) (res/None))
@@ -625,7 +618,7 @@
                ((res/Ok lu)
                 (let ((ld (la/matrix-data (la/lufactor-l lu)))
                       (ud (la/matrix-data (la/lufactor-u lu))))
-                  (if (and (pivots-ok-p ud 0 n (fx+ n 1)) (vec-fin? ld (fx* n n)) (vec-fin? ud (fx* n n)))
+                  (if (and (pivots-ok-p ud 0 n (fx+ n 1)) (oc/vec-finite-p ld) (oc/vec-finite-p ud))
                     (res/Some (vec ld ud (la/lufactor-piv lu)))
                     (res/None))))))))))))
 
@@ -813,10 +806,10 @@
                      (f64-vec-axpy (f64* h 1.5) dfdt r))))
            (k2 (sol lu rhs2 n))
            (y3 (f64-vec-axpy 2.0 k1 y)))
-      (if (not (vec-fin? y3 n))
+      (if (not (oc/vec-finite-p y3))
         (ros-step-res 1 (f64* ah rej-fac) y f0 out 0 "")
         (let ((f3 (f tnh y3)))
-          (if (not (and (fx= (f64-vec-len f3) n) (vec-fin? f3 n)))
+          (if (not (and (fx= (f64-vec-len f3) n) (oc/vec-finite-p f3)))
             (ros-step-res 1 (f64* ah rej-fac) y f0 out 1 "")
             (let* ((rhs3 (if sub-p
                            (let (((r1 !f64-vec) (f64-vec-axpy 0.5 k1 (f64-vec-scale f3 g))))
@@ -825,10 +818,10 @@
                              (f64-vec-axpy nhi k2 r))))
                    (k3 (sol lu rhs3 n))
                    (y4 (f64-vec-axpy 1.0 k3 y3)))
-              (if (not (vec-fin? y4 n))
+              (if (not (oc/vec-finite-p y4))
                 (ros-step-res 1 (f64* ah rej-fac) y f0 out 1 "")
                 (let ((f4 (f tnh y4)))
-                  (if (not (and (fx= (f64-vec-len f4) n) (vec-fin? f4 n)))
+                  (if (not (and (fx= (f64-vec-len f4) n) (oc/vec-finite-p f4)))
                     (ros-step-res 1 (f64* ah rej-fac) y f0 out 2 "")
                     (let* ((rhs4 (if sub-p
                                    (let* (((r1 !f64-vec) (f64-vec-axpy 0.5 k1 (f64-vec-scale f4 g)))
@@ -839,7 +832,7 @@
                                      (f64-vec-axpy (f64* -2.6666666666666665 hi) k3 r2))))
                            (k4 (sol lu rhs4 n))
                            (yn (f64-vec-axpy 1.0 k4 y4)))
-                      (if (not (and (vec-fin? k4 n) (vec-fin? yn n)))
+                      (if (not (and (oc/vec-finite-p k4) (oc/vec-finite-p yn)))
                         (ros-step-res 1 (f64* ah rej-fac) y f0 out 2 "")
                         (let* ((rtol (f64-vec-ref cfg 2)) (atol (f64-vec-ref cfg 3))
                                (en (if sub-p
@@ -853,7 +846,7 @@
                                (err (maxf 1.0e-10 en)))
                           (if (and (fin? err) (not (f64> err 1.0)))
                             (let ((fnew (f tn yn)))
-                              (if (not (and (fx= (f64-vec-len fnew) n) (vec-fin? fnew n)))
+                              (if (not (and (fx= (f64-vec-len fnew) n) (oc/vec-finite-p fnew)))
                                 (ros-step-res 1 (f64* ah rej-fac) y f0 out 3 "")
                                 (let* ((fac (minf 6.0 (maxf 0.2 (ros-fac9-ni err ""))))
                                        (hn0 (f64* ah fac))
@@ -872,7 +865,7 @@
 
   ;; True iff v is a 2-lane finite f64-vec (non-inlined for compact Wasm32).
   (def- ros-fin2? ((v f64-vec)) -> bool
-    (if (fx< (f64-vec-len v) 0) (ros-fin2? v) (and (fx= (f64-vec-len v) 2) (vec-fin? v 2))))
+    (if (fx< (f64-vec-len v) 0) (ros-fin2? v) (and (fx= (f64-vec-len v) 2) (oc/vec-finite-p v))))
 
   ;; Shared 2D RODAS3 step-factor helper (takes k40, k41, y0, yn0, y1, yn1, rt, at, tab -> +f9 accept / -rf reject).
   (def- ros-2d-sf ((k40 f64) (k41 f64) (y0 f64) (yn0 f64) (y1 f64) (yn1 f64) (rt f64) (at f64) (tab &f64-vec)) -> f64

@@ -97,14 +97,14 @@
     (if (f64< a b) a b))
 
   ;; Scans lanes [i, n) for a NaN or infinity.
-  (def- scan-finite ((v f64-vec) (i i64) (n i64)) -> bool
+  (def- scan-finite ((v &f64-vec) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (finite-p (f64-vec-ref v i))) nil)
       (t (scan-finite v (fx+ i 1) n))))
 
   ;; Returns t iff every lane is finite: a direct scan for up to 16 lanes, otherwise one SIMD sum on the fast path.
-  (def vec-finite-p ((v f64-vec)) -> bool
+  (def vec-finite-p ((v &f64-vec)) -> bool
     (let ((n (f64-vec-len v)))
       (if (fx<= n 16) (scan-finite v 0 n) (or (finite-p (f64-vec-sum v)) (scan-finite v 0 n)))))
 
