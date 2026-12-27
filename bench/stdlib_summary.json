@@ -91,15 +91,9 @@
       "geomean": 1.432,
       "label": "libjpeg-turbo / libpng / libwebp / Wuffs",
       "workloads": 23
-    },
-    "openssl_3_5": {
-      "faster": 26,
-      "geomean": 1.5604,
-      "label": "OpenSSL 3.5.9 (Crypto & TLS 1.3)",
-      "workloads": 27
     }
   },
-  "methodology": "Equal-suite geometric mean of (rival_time / alien_time) across all checked-in non-pillar bench/*/results.json stdlib suites (1.00x = parity; >1.00x = Alien faster), plus exact geometric means of dedicated production C/C++ library suites (OpenSSL 3.5.9, libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). No outliers removed; no suites cherry-picked.",
+  "methodology": "Equal-suite geometric mean of (rival_time / alien_time) over the non-pillar stdlib suites listed in per_suite, excluding those listed in suites_skipped_schema (1.00x = parity; >1.00x = Alien faster). The dedicated production C/C++ library suites report separate geometric means (libjpeg-turbo/libpng/Wuffs/libwebp, JUCE 8.0.6, and C libicu). The dedicated OpenSSL aggregate is omitted while its comparisons are audited. No outliers were removed from the reported suites.",
   "per_suite": {
     "ann": {
       "best_native": 1.944,
