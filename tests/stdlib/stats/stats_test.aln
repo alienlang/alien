@@ -467,6 +467,184 @@
                      (same-err? (s/pearson-matrix xm-bad 512 24) (s/pearson-matrix-par xm-bad 512 24)))))
     (and boot-ok sp-mid-ok sing-ok pm-ok)))
 
+;; Sprinkles alternating +0.0 and -0.0 lanes into a sample so tie order covers both zeros.
+(def- poke-zeros ((v f64-vec) (i i64) (n0 i64)) -> f64-vec
+  (if (fx>= i n0) v
+    (poke-zeros (f64-vec-set v i (if (fx= (fxmod i 1994) 0) -0.0 0.0)) (fx+ i 997) n0)))
+
+;; Extracts one matrix column so a cached matrix entry can face a direct pearson call.
+(def- test-col ((x f64-vec) (cols i64) (src i64) (i i64) (rows i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i rows) out (test-col x cols (fx+ src cols) (fx+ i 1) rows (f64-vec-set out i (f64-vec-ref x src)))))
+
+;; True when a list of (value . index) entries pins both the indices and the exact value bits, sign of zero included.
+(def- ranked-eq? ((a (list (pair f64 i64))) (b (list (pair f64 i64)))) -> bool
+  (cond
+    ((or (null a) (null b)) (and (null a) (null b)))
+    ((and (bits-eq? (car (car a)) (car (car b))) (fx= (cdr (car a)) (cdr (car b)))) (ranked-eq? (cdr a) (cdr b)))
+    (t nil)))
+
+;; Fills full-width finite lanes: kind 0 varies only bits 0..30 of 1.0, kind 1 varies sign, exponent and mantissa, and
+;; kind 2 varies only bits 20..50 of 1.0.
+;; Every 97th lane cycles through +/-5e-324, +/-DBL_MIN, +/-DBL_MAX and both zeros.
+(def- wide-gen ((v !f64-vec) (i i64) (n0 i64) (s i64) (kind i64)) -> f64-vec
+  (if (fx>= i n0) v
+    (let* ((p (fxmod (fx* s 48271) 2147483647)) (q (fxmod (fx* p 48271) 2147483647))
+           (k (fxmod (fx/ i 97) 8))
+           (x (cond
+                ((fx= (fxmod i 97) 5)
+                 (let ((m (cond ((fx< k 2) 5e-324) ((fx< k 4) 2.2250738585072014e-308)
+                            ((fx< k 6) 1.7976931348623157e308) (t 0.0))))
+                   (if (fx= (fxmod k 2) 0) m (f64* -1.0 m))))
+                ((fx= kind 0) (bits->f64 (u64+ 4607182418800017408 (u64 p))))
+                ((fx= kind 2) (bits->f64 (u64+ 4607182418800017408 (u64-shl (u64 p) 20))))
+                (t (let ((m (bits->f64 (u64-or (u64-shl (u64 (fxmod p 2139095040)) 32) (u64 q)))))
+                     (if (fx= (fxmod (fx/ q 7) 2) 0) m (f64* -1.0 m)))))))
+      (wide-gen (f64-vec-set v i x) (fx+ i 1) n0 q kind))))
+
+;; Marks each index once in seen, failing on a repeat or an index outside the sample.
+(def- each-once? ((ord i32-vec) (i i64) (n0 i64) (seen !i32-vec)) -> bool
+  (or (fx>= i n0)
+    (let ((id (i32-vec-ref ord i)))
+      (and (fx>= id 0) (fx< id n0) (fx= (i32-vec-ref seen id) 0)
+           (each-once? ord (fx+ i 1) n0 (i32-vec-set seen id 1))))))
+
+;; True when ord lists xs in ascending order with ties (and the two zeros) in index order.
+(def- stable-order? ((xs f64-vec) (ord i32-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0)
+    (let* ((a (i32-vec-ref ord (fx- i 1))) (b (i32-vec-ref ord i)) (x (f64-vec-ref xs a)) (y (f64-vec-ref xs b)))
+      (and (or (f64< x y) (and (f64= x y) (fx< a b))) (stable-order? xs ord (fx+ i 1) n0)))))
+
+;; Checks every sorted-sample entry against its source lane bit for bit.
+(def- entries-ok? ((es (list (pair f64 i64))) (xs f64-vec) (ord i32-vec) (i i64)) -> bool
+  (if (null es) (fx= i (f64-vec-len xs))
+    (let ((id (cdr (car es))))
+      (and (fx= id (i32-vec-ref ord i)) (bits-eq? (car (car es)) (f64-vec-ref xs id))
+           (entries-ok? (cdr es) xs ord (fx+ i 1))))))
+
+;; Proves one finite sample's index sort is the unique stable order and matches the parallel merge and the list view.
+(def- sort-ok? ((xs f64-vec)) -> bool
+  (let* ((n0 (f64-vec-len xs)) (ord (samp/sort-indices xs)))
+    (and (fx= (i32-vec-len ord) n0) (each-once? ord 0 n0 (i32-vec-make n0 0)) (stable-order? xs ord 1 n0)
+         (ivec-eq? ord (samp/sort-indices-par xs) 0 n0) (entries-ok? (samp/sorted-sample xs) xs ord 0))))
+
+;; Runs every wide generator from kind up at one size.
+(def- wide-ok? ((n0 i64) (kind i64)) -> bool
+  (or (fx> kind 2)
+    (and (sort-ok? (wide-gen (n/fresh-f64 n0) 0 n0 (fx+ 1009 n0) kind)) (wide-ok? n0 (fx+ kind 1)))))
+
+;; Fills lane i with sign * (i / div), an ordered or reversed ramp with ties when div > 1.
+(def- ramp ((v !f64-vec) (i i64) (n0 i64) (div i64) (sign f64)) -> f64-vec
+  (if (fx>= i n0) v (ramp (f64-vec-set v i (f64* sign (f64 (fx/ i div)))) (fx+ i 1) n0 div sign)))
+
+;; Fills lanes that differ only in the low 11 bits of 1.0, so one lane set to 1.0 + 2^-41 alone owns its second digit.
+(def- low-gen ((v !f64-vec) (i i64) (n0 i64)) -> f64-vec
+  (if (fx>= i n0) v
+    (low-gen (f64-vec-set v i (bits->f64 (u64+ 4607182418800017408 (u64 (fxmod (fx* i 7919) 2048))))) (fx+ i 1) n0)))
+
+;; Hashes a permutation in order.
+(def- perm-hash ((ord i32-vec) (i i64) (h i64)) -> i64
+  (if (fx>= i (i32-vec-len ord)) h
+    (perm-hash ord (fx+ i 1) (fxmod (fx+ (fx* h 1000003) (i32-vec-ref ord i)) 2147483647))))
+
+;; Plants NaN, +Inf and -Inf lanes every step lanes.
+(def- poke-nonfinite ((v f64-vec) (i i64) (step i64) (k i64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (poke-nonfinite (f64-vec-set v i (cond ((fx= k 0) (f64/ 0.0 0.0)) ((fx= k 1) (f64/ 1.0 0.0)) (t (f64/ -1.0 0.0))))
+      (fx+ i step) step (fxmod (fx+ k 1) 3))))
+
+;; Pins every route of the large index sort: radix on full-width lanes around the 8,192-lane threshold, shared digits,
+;; ordered, nearly ordered and reversed samples, and the merge permutation that non-finite lanes keep.
+(def- sort-route-suite? () -> bool
+  (let* ((up (ramp (n/fresh-f64 9000) 0 9000 3 1.0)) (down (ramp (n/fresh-f64 9000) 0 9000 3 -1.0))
+         (near (f64-vec-set up 8999 0.0))
+         (lone (f64-vec-set (low-gen (n/fresh-f64 9000) 0 9000) 77 1.0000000000004547))
+         (bad (poke-nonfinite (par-gen-vec (n/fresh-f64 9000) 0 9000 271828 t) 11 701 0))
+         (late (vec-append (f64-vec-set (vec-sub up 3000 9000) 5999 (f64/ 0.0 0.0)) (vec-sub up 0 3000)))
+         (ties (poke-zeros (par-gen-vec (n/fresh-f64 9000) 0 9000 271828 t) 0 9000)))
+    (and (wide-ok? 8191 0) (wide-ok? 8192 0) (wide-ok? 8193 0) (wide-ok? 9000 0)
+         (sort-ok? up) (sort-ok? down) (sort-ok? near) (sort-ok? lone) (sort-ok? ties)
+         (fx= (perm-hash (samp/sort-indices bad) 0 7) 2081929951)
+         (fx= (perm-hash (samp/sort-indices late) 0 7) 250040620)
+         (ranked-eq? (samp/sorted-sample (f64-vec-from-list (list 2.0 -0.0 0.0 -1.0 2.0)))
+           (list (cons -1.0 3) (cons -0.0 1) (cons 0.0 2) (cons 2.0 0) (cons 2.0 4)))
+         (ranked-eq? (samp/rank-pairs (f64-vec-from-list (list 1.0 -0.0)) (f64-vec-from-list (list 0.0 -2.0)))
+           (list (cons -2.0 3) (cons -0.0 1) (cons 0.0 2) (cons 1.0 0))))))
+
+;; Extracts one matrix column so a cached matrix entry can face a direct pearson call.
+(def- test-col ((x f64-vec) (cols i64) (src i64) (i i64) (rows i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i rows) out (test-col x cols (fx+ src cols) (fx+ i 1) rows (f64-vec-set out i (f64-vec-ref x src)))))
+
+;; Compares both triangles of a correlation matrix with direct pearson calls, bit for bit.
+(def- pmat-same? ((m f64-vec) (x f64-vec) (rows i64) (cols i64) (i i64) (j i64)) -> bool
+  (cond
+    ((fx>= i cols) t)
+    ((fx>= j cols) (and (bits-eq? (f64-vec-ref m (fx+ (fx* i cols) i)) 1.0) (pmat-same? m x rows cols (fx+ i 1) (fx+ i 2))))
+    (t (let ((r (unwrap (s/pearson (test-col x cols i 0 rows (n/fresh-f64 rows)) (test-col x cols j 0 rows (n/fresh-f64 rows))))))
+         (and (bits-eq? (f64-vec-ref m (fx+ (fx* i cols) j)) r) (bits-eq? (f64-vec-ref m (fx+ (fx* j cols) i)) r)
+              (pmat-same? m x rows cols i (fx+ j 1)))))))
+
+;; Hashes the exact bits of every lane in order.
+(def- bits-hash ((v f64-vec) (i i64) (h int)) -> int
+  (if (fx>= i (f64-vec-len v)) h
+    (bits-hash v (fx+ i 1) (mod (+ (* h 1000003) (f64->bits (f64-vec-ref v i))) 2147483647))))
+
+;; Checks the serial matrix of one sample against pearson and a pinned hash of its bits.
+(def- pmat-ok? ((x f64-vec) (rows i64) (cols i64) (hash i64)) -> bool
+  (let ((m (unwrap (s/pearson-matrix x rows cols)))) (and (pmat-same? m x rows cols 0 1) (= (bits-hash m 0 7) hash))))
+
+;; Adds off to every lane of column c, or to all lanes when c is negative.
+(def- shift-col ((v f64-vec) (i i64) (cols i64) (c i64) (off f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (shift-col (if (or (fx< c 0) (fx= (fxmod i cols) c)) (f64-vec-set v i (f64+ off (f64-vec-ref v i))) v)
+      (fx+ i 1) cols c off)))
+
+;; Drives every guard of the cached correlation matrix: the cached path, offset, tiny and huge columns, one offset
+;; column among ordinary ones, row counts around the 16-lane fast path, and the first constant column's error.
+(def- pmat-guard-suite? () -> bool
+  (let* ((xm (par-gen-vec (n/fresh-f64 1600) 0 1600 141421 nil)) (flat (with-col-const xm (n/fresh-f64 1600) 200 8 5 2.5 0 1600)))
+    (and (pmat-ok? xm 200 8 404212521) (pmat-ok? (shift-col xm 0 8 -1 1e12) 200 8 1551524722) (pmat-ok? (f64-vec-scale xm 1e-150) 200 8 2119765727)
+         (pmat-ok? (f64-vec-scale xm 1e150) 200 8 918656838) (pmat-ok? (shift-col xm 0 8 3 1e12) 200 8 1768077766)
+         (pmat-ok? (vec-sub xm 0 64) 8 8 992618317) (pmat-ok? (vec-sub xm 0 120) 15 8 1307407139) (pmat-ok? (vec-sub xm 0 128) 16 8 1585803990)
+         (same-err? (s/pearson-matrix flat 200 8) (match (s/pearson (f64-vec-make 200 2.5) (f64-vec-make 200 2.5))
+                                                     ((res/Ok _) (res/Err "constant accepted")) ((res/Err e) (res/Err e)))))))
+
+;; True when a result fails with exactly this message.
+(def- (err-is? a) ((r (res/Result a str)) (msg str)) -> bool
+  (match r ((res/Err e) (equal e msg)) ((res/Ok _) nil)))
+
+;; Pins the independence test's exact messages for zero margins and for negative, NaN and all-zero counts.
+(def- chi-error-suite? () -> bool
+  (and (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 0.0 3.0 4.0 2.0 0.0 3.0 4.0)) 2 4)
+         "chi-square independence: zero or invalid marginal")
+       (err-is? (s/chi-square-independence (f64-vec-from-list (list 0.0 0.0 0.0 0.0 1.0 2.0 3.0 4.0)) 2 4)
+         "chi-square independence: zero or invalid marginal")
+       (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 2.0 -3.0 4.0)) 2 2)
+         "chi-square independence: invalid counts")
+       (err-is? (s/chi-square-independence (f64-vec-from-list (list 1.0 2.0 3.0 (f64/ 0.0 0.0))) 2 2)
+         "chi-square independence: invalid counts")
+       (err-is? (s/chi-square-independence (f64-vec-make 4 0.0) 2 2) "chi-square independence: invalid counts")
+       (err-is? (s/chi-square-independence (f64-vec-make 4 1.0) 1 4)
+         "chi-square independence: need a matrix with at least two rows and two columns")))
+
+;; Compares three bootstrap means with pinned bits.
+(def- boot-bits? ((xs f64-vec) (seed i64) (a int) (b int) (c int)) -> bool
+  (let ((v (unwrap (s/bootstrap-mean xs 3 seed))))
+    (and (equal (f64->bits (f64-vec-ref v 0)) a) (equal (f64->bits (f64-vec-ref v 1)) b)
+         (equal (f64->bits (f64-vec-ref v 2)) c))))
+
+;; Pins the SplitMix64 streams against an independent reference: ordinary, zero, negative and extreme fixnum seeds, the
+;; single-lane sample, and the rescaled path that extreme magnitudes take.
+(def- boot-golden-suite? () -> bool
+  (let ((x (f64-vec-from-list (list 1.0 2.0 4.0 8.0 16.0 32.0 64.0))))
+    (and (boot-bits? x 42 4625518502997168713 4625880399395796699 4624794710199912741)
+         (boot-bits? x 0 4625799977973879369 4628051777787564617 4626563981482094007)
+         (boot-bits? x -1 4623507967449235456 4624473024512243419 4630504631156043191)
+         (boot-bits? x -42 4627368195701267310 4623910074558822107 4628654938451944594)
+         (boot-bits? x 1152921504606846975 4615546246679419758 4627890934943729957 4625035974465664731)
+         (boot-bits? x -1152921504606846976 4627890934943729957 4620371531994459575 4624875131621830071)
+         (boot-bits? (f64-vec-scale x 9.332636185032189e-302) 42 121918875626672713 122280772025300699 121195082829416741)
+         (boot-bits? (f64-vec-from-list (list 3.25)) 42 4614500768194494464 4614500768194494464 4614500768194494464))))
+
 ;; Runs the strict zero-capabilities statistics and optimizer checks.
 (def main () -> str
   (let ((x (f64-vec-from-list (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
@@ -482,4 +660,8 @@
       ((not (forged-moments-regress?)) (error "forged moments regressions"))
       ((not (par-core-suite?)) (error "parallel stats.core suite"))
       ((not (par-core-deep?)) (error "parallel stats.core deep parity suite"))
+      ((not (sort-route-suite?)) (error "index sort route suite"))
+      ((not (pmat-guard-suite?)) (error "cached correlation matrix suite"))
+      ((not (chi-error-suite?)) (error "chi-square error suite"))
+      ((not (boot-golden-suite?)) (error "bootstrap golden suite"))
       (t "ALL_TESTS_PASSED"))))

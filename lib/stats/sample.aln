@@ -347,23 +347,26 @@
            (cov-fast xs ys x0 y0 mx my (fx+ i 1) size (f64+ vx (f64* dx dx)) (f64+ vy (f64* dy dy))
              (f64+ xy (f64* dx dy)) (f64+ cx dx) (f64+ cy dy))))))
 
+  ;; Returns sqrt(centered sum of squares) from one sample's self-dot, sum, and mean, or 0.0 when the sample is out of
+  ;; range or offset-dominated and needs pearson-scaled. A positive result bounds every dot, so r stays finite.
+  (def- dot-spread ((xx f64) (sx f64) (mx f64)) -> f64
+    (let ((vx (f64- xx (f64* sx mx))))
+      (if (and (f64> xx 1e-120) (f64< xx 1e200) (f64> vx (f64* 0.1 xx))) (f64sqrt vx) 0.0)))
+
+  ;; Returns r clamped to [-1, 1] from the centered cross sum and both spreads.
+  (defmacro spread-r (xy dx dy)
+    `(n/max-f -1.0 (n/min-f 1.0 (f64/ (f64/ ,xy ,dx) ,dy))))
+
   ;; Returns Pearson's r; uses AVX2 dot/sum when finite, in-range, and well-conditioned,
   ;; falling back to power-of-two rescaling + shifted compensated pass for extreme, constant, or offset data.
   (def pearson ((xs f64-vec) (ys f64-vec)) -> (res/Result f64 str)
     (let ((size (f64-vec-len xs)))
       (if (and (fx>= size 2) (fx= size (f64-vec-len ys)))
         (if (fx>= size 16)
-          (let ((xx (f64-vec-dot xs xs)) (yy (f64-vec-dot ys ys)))
-            (if (and (f64> xx 1e-120) (f64< xx 1e200) (f64> yy 1e-120) (f64< yy 1e200))
-              (let* ((sx (f64-vec-sum xs)) (sy (f64-vec-sum ys)) (dn (f64 size))
-                     (mx (f64/ sx dn)) (my (f64/ sy dn))
-                     (vx (f64- xx (f64* sx mx))) (vy (f64- yy (f64* sy my))))
-                (if (and (f64> vx (f64* 0.1 xx)) (f64> vy (f64* 0.1 yy)))
-                  (let* ((xy (f64- (f64-vec-dot xs ys) (f64* sx my)))
-                         (r (f64/ (f64/ xy (f64sqrt vx)) (f64sqrt vy))))
-                    (if (n/finite? r) (res/Ok (n/max-f -1.0 (n/min-f 1.0 r)))
-                      (pearson-scaled xs ys size)))
-                  (pearson-scaled xs ys size)))
+          (let* ((dn (f64 size)) (sx (f64-vec-sum xs)) (sy (f64-vec-sum ys)) (my (f64/ sy dn))
+                 (dx (dot-spread (f64-vec-dot xs xs) sx (f64/ sx dn))) (dy (dot-spread (f64-vec-dot ys ys) sy my)))
+            (if (and (f64> dx 0.0) (f64> dy 0.0))
+              (res/Ok (spread-r (f64- (f64-vec-dot xs ys) (f64* sx my)) dx dy))
               (pearson-scaled xs ys size)))
           (pearson-scaled xs ys size))
         (res/Err "pearson: need equally sized samples of length at least two"))))
@@ -408,14 +411,27 @@
       (let* ((mid (fx/ size 2)) (p (split xs mid nil)))
         (merge-ranked (sort-ranked (car p) mid) (sort-ranked (cdr p) (fx- size mid)) nil))))
 
-  ;; Orders a finite vector for empirical distribution comparisons (internal kernel).
+  ;; Builds the ranked list from a stable index permutation, walking it backwards (zero merge conses).
+  (def- ranked-of ((xs f64-vec) (ord i32-vec) (i i64) (acc (list Ranked))) -> (list Ranked)
+    (if (and (fx>= i 0) (fx< i (i32-vec-len ord)))
+      (let ((id (i32-vec-ref ord i)))
+        (ranked-of xs ord (fx- i 1) (cons (cons (f64-vec-ref xs id) id) acc)))
+      acc))
+
+  ;; Orders a finite vector for empirical distribution comparisons (internal kernel). The packed index sort
+  ;; gives the identical stable order as the list merge sort, which stays for non-finite lanes.
   (def sorted-sample ((xs f64-vec)) -> (list Ranked)
-    (let ((size (f64-vec-len xs))) (sort-ranked (entries xs (fx- size 1) 0 nil) size)))
+    (let ((size (f64-vec-len xs)))
+      (if (n/finite-vector? xs) (ranked-of xs (sort-indices xs) (fx- size 1) nil)
+        (sort-ranked (entries xs (fx- size 1) 0 nil) size))))
 
   ;; Orders pooled samples while keeping the group recoverable from index (internal kernel).
   (def rank-pairs ((xs f64-vec) (ys f64-vec)) -> (list Ranked)
     (let ((a (f64-vec-len xs)) (b (f64-vec-len ys)))
-      (sort-ranked (entries xs (fx- a 1) 0 (entries ys (fx- b 1) a nil)) (fx+ a b))))
+      (if (and (n/finite-vector? xs) (n/finite-vector? ys) (fx<= a (fx- 33554432 b)))
+        (let ((pool (copy-f64-slice ys (copy-f64-slice xs (n/fresh-f64 (fx+ a b)) 0 a 0) 0 b a)))
+          (ranked-of pool (sort-indices pool) (fx- (fx+ a b) 1) nil))
+        (sort-ranked (entries xs (fx- a 1) 0 (entries ys (fx- b 1) a nil)) (fx+ a b)))))
 
   ;; Initializes packed index array 0..size-1 (single-latch #505 BCE, lean Wasm32).
   (def- init-idx ((v !i32-vec) (i i64) (size i64)) -> !i32-vec
@@ -481,13 +497,99 @@
       (let (((ndst !i32-vec) (merge-pass xs src dst size run 0)))
         (sort-idx-pass xs ndst src size (fx* run 2)))))
 
+  ;; Narrows a 64-bit value already known to be a small nonnegative integer to a fixnum.
+  (defmacro small-fx (x)
+    `(let ((u# ,x)) (if (fixnump u#) u# 0)))
+
+  ;; Extracts the 11-bit radix digit at bit sh of an order-preserving 64-bit key.
+  (defmacro radix-dig (k sh)
+    `(small-fx (u64->i64 (u64-and (u64-shr ,k ,sh) 2047))))
+
+  ;; Raw bits of radix lane i. A lane holds up to 33 key bits above a 25-bit sample index, so it stays below 2^58 and
+  ;; travels through an f64-vec unboxed and never as a NaN.
+  (defmacro lane-ref (v i)
+    `(f64->bits (f64-vec-ref ,v ,i)))
+
+  ;; Stores key bits hi and sample index id in lane i.
+  (defmacro lane-set (v i hi id)
+    `(f64-vec-set ,v ,i (bits->f64 (u64-or (u64-shl ,hi 25) (u64 ,id)))))
+
+  ;; Extracts the sample index of lane i.
+  (defmacro lane-id (v i)
+    `(small-fx (u64->i64 (u64-and (lane-ref ,v ,i) 33554431))))
+
+  ;; Adds one to counter j.
+  (defmacro radix-bump (c j)
+    `(let ((_j ,j)) (i32-vec-set ,c _j (fx+ (i32-vec-ref ,c _j) 1))))
+
+  ;; Order-preserving key of finite lane i (sign flip, or full flip for negatives). Adding +0.0 maps -0.0 to +0.0 and
+  ;; keeps every other value, so the stable radix passes keep the merge sort's exact tie order for both zeros.
+  (defmacro radix-key (xs i)
+    `(let ((b# (f64->bits (f64+ (f64-vec-ref ,xs ,i) 0.0))))
+       (u64-xor b# (u64-or 9223372036854775808 (u64-sar b# 63)))))
+
+  ;; Fills every lane with 33 key bits from bit lo: sample i goes to lane i when lo is 0, else each lane keeps its sample.
+  (def- radix-load ((v !f64-vec) (xs &f64-vec) (lo i64) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len v)) v
+      (let* ((id (if (fx= lo 0) i (lane-id v i))) (k (radix-key xs id)))
+        (radix-load (lane-set v i (u64-and (u64-shr k lo) 8589934591) id) xs lo (fx+ i 1)))))
+
+  ;; Counts the three loaded digits of every lane; digit p counts in lanes [2048p, 2048p + 2048) of c.
+  (def- radix-hist ((v &f64-vec) (c !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (f64-vec-len v)) c
+      (let* ((w (lane-ref v i))
+             ((c0 !i32-vec) (radix-bump c (radix-dig w 25)))
+             ((c1 !i32-vec) (radix-bump c0 (fx+ 2048 (radix-dig w 36)))))
+        (radix-hist v (radix-bump c1 (fx+ 4096 (radix-dig w 47))) (fx+ i 1)))))
+
+  ;; Turns the digit counts in lanes [base, base + 2048) of hist into exclusive prefix offsets in c.
+  (def- radix-prefix ((hist &i32-vec) (base i64) (c !i32-vec) (j i64) (acc i64)) -> !i32-vec
+    (if (fx>= j 2048) c
+      (radix-prefix hist base (i32-vec-set c j acc) (fx+ j 1) (fx+ acc (i32-vec-ref hist (fx+ base j))))))
+
+  ;; Stably scatters lanes by the digit at bit sh; equal digits keep the previous pass's order.
+  (def- radix-scatter ((dst !f64-vec) (src &f64-vec) (c !i32-vec) (sh i64) (i i64)) -> !f64-vec
+    (if (fx>= i (f64-vec-len dst)) dst
+      (let* ((x (f64-vec-ref src i)) (j (radix-dig (f64->bits x) sh)) (pos (i32-vec-ref c j)))
+        (radix-scatter (f64-vec-set dst pos x) src (i32-vec-set c j (fx+ pos 1)) sh (fx+ i 1)))))
+
+  ;; Sorts lanes by six stable 11-bit LSD digits. Step -1 loads the low key bits and step 3 the high ones; steps 0..2
+  ;; and 4..6 scatter one digit each, skipping a digit that every key shares.
+  (def- radix-pass ((xs &f64-vec) (hist &i32-vec) (src !f64-vec) (dst !f64-vec) (step i64)) -> !f64-vec
+    (let* ((p (fxand step 3)) (base (fx* p 2048)) (sh (fx+ 25 (fx* p 11))))
+      (cond
+        ((fx> step 6) src)
+        ((fx= p 3)
+         (let (((v !f64-vec) (radix-load src xs (if (fx< step 0) 0 33) 0)))
+           (radix-pass xs (radix-hist v (i32-vec-make 6144 0) 0) v dst (fx+ step 1))))
+        ((fx= (i32-vec-ref hist (fx+ base (radix-dig (lane-ref src 0) sh))) (f64-vec-len src))
+         (radix-pass xs hist src dst (fx+ step 1)))
+        (t (let (((next !f64-vec) (radix-scatter dst src (radix-prefix hist base (i32-vec-make 2048 0) 0 0) sh 0)))
+             (radix-pass xs hist next src (fx+ step 1)))))))
+
+  ;; Unloads the indices of the sorted lanes.
+  (def- radix-unload ((v &f64-vec) (ord !i32-vec) (i i64)) -> !i32-vec
+    (if (fx>= i (f64-vec-len v)) ord
+      (radix-unload v (i32-vec-set ord i (lane-id v i)) (fx+ i 1))))
+
+  ;; Counts order breaks at every step-th adjacent pair from i on, stopping above cap.
+  (def- order-breaks ((xs &f64-vec) (i i64) (step i64) (cap i64) (acc i64)) -> i64
+    (if (or (fx>= i (f64-vec-len xs)) (fx> acc cap)) acc
+      (order-breaks xs (fx+ i step) step cap (if (f64> (f64-vec-ref xs (fx- i 1)) (f64-vec-ref xs i)) (fx+ acc 1) acc))))
+
   ;; Returns a stable permutation of 0..len(xs)-1 ordered by xs[idx] (zero cons or boxed floats).
+  ;; From 8,192 lanes, about 64 sampled pairs decide whether xs looks ordered. If not, finite samples take the linear
+  ;; radix path. If so, a fully ordered sample returns at once. The rest merge (16-element insertion blocks, then
+  ;; bottom-up passes), which is fast on nearly ordered runs and defines the order of small and non-finite samples.
   (def sort-indices ((xs &f64-vec)) -> i32-vec
-    (let ((size (f64-vec-len xs)))
-      (if (fx<= size 1)
-        (init-idx (i32-vec-make size 0) 0 size)
-        (let (((v0 !i32-vec) (ins-sort-blocks xs (init-idx (i32-vec-make size 0) 0 size) 0 size)))
-          (if (fx<= size 16) v0 (sort-idx-pass xs v0 (i32-vec-make size 0) size 16))))))
+    (let* ((size (f64-vec-len xs)) (large (and (fx>= size 8192) (fx<= size 33554432)))
+           ((ord !i32-vec) (i32-vec-make size 0)))
+      (cond
+        ((and large (fx> (order-breaks xs 1 (fx/ size 64) 8 0) 8) (n/finite-vector? xs))
+         (radix-unload (radix-pass xs (i32-vec-make 0 0) (n/fresh-f64 size) (n/fresh-f64 size) -1) ord 0))
+        ((and large (fx= (order-breaks xs 1 1 0 0) 0) (n/finite-vector? xs)) (init-idx ord 0 size))
+        (t (let (((v0 !i32-vec) (ins-sort-blocks xs (init-idx ord 0 size) 0 size)))
+             (if (fx<= size 16) v0 (sort-idx-pass xs v0 (i32-vec-make size 0) size 16)))))))
 
   ;; Finds the exclusive end of a tie run starting at j in the sorted index vector.
   (def- tie-end ((xs &f64-vec) (ord i32-vec) (val f64) (j i64) (size i64)) -> i64
@@ -506,7 +608,7 @@
              (r (f64+ (f64 (fx+ i 1)) (f64* 0.5 (f64 (fx- (fx- end i) 1))))))
         (midranks xs ord end size (fill-rank ord i end r v)))))
 
-  ;; Midranks of one sample: a stable index merge sort, then one tie-run scan.
+  ;; Midranks of one sample: a stable index sort (merge or radix by size and order), then one tie-run scan.
   (def- ranks-of ((xs &f64-vec) (size i64)) -> f64-vec
     (midranks xs (sort-indices xs) 0 size (n/fresh-f64 size)))
 
@@ -633,55 +735,47 @@
             (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931)))
        (u64-xor z2# (u64-shr z2# 31))))
 
-  ;; Advances SplitMix64 state (lo, hi) by golden gamma 0x9E3779B97F4A7C15 and maps 60-bit output uniformly into [0, n0).
-  (defmacro splitmix64-step-let (lo hi n0 nlo nhi idx body)
-    `(let* ((s0# (u64-or (u64-shl (u64 ,hi) 32) (u64 ,lo)))
-            (s1# (u64+ s0# 11400714819323198485))
-            (out# (splitmix64-mix s1#))
-            (h60# (u64-fx-boot (u64-and out# 1152921504606846975)))
-            (,idx (fxmulhi h60# ,n0))
-            (,nlo (u64-fx-boot (u64-and s1# 4294967295)))
-            (,nhi (u64-fx-boot (u64-shr s1# 32))))
-       ,body))
+  ;; Draw c of the SplitMix64 stream based at 2^32 * hi + lo, mapped uniformly into [0, n0). The state after c steps is
+  ;; base + c * gamma (gamma = 0x9E3779B97F4A7C15), so only fixnums cross calls and iterations and no u64 is boxed.
+  (defmacro splitmix64-draw (lo hi c n0)
+    `(let ((out# (splitmix64-mix (u64+ (u64-or (u64-shl (u64 ,hi) 32) (u64 ,lo))
+                                       (u64* (u64 ,c) 11400714819323198485)))))
+       (u64-fx-boot (u64-and (u64-mulhi (u64-shl out# 4) (u64 ,n0)) 1073741823))))
 
-  ;; Computes one fast-path resampled mean over normal-range xs using disjoint SplitMix64 stream (lo, hi).
-  (def- boot-one-direct ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (acc f64)) -> f64
-    (if (fx>= i n0) (f64/ acc (f64 n0))
-      (splitmix64-step-let lo hi n0 nlo nhi draw
-        (boot-one-direct xs n0 (fx+ i 1) nlo nhi (f64+ acc (f64-vec-ref xs draw))))))
+  ;; Computes one fast-path resampled mean over normal-range xs from draws [c, end).
+  (def- boot-one-direct ((xs &f64-vec) (n0 i64) (lo i64) (hi i64) (c i64) (end i64) (acc f64)) -> f64
+    (if (fx>= c end) (f64/ acc (f64 n0))
+      (boot-one-direct xs n0 lo hi (fx+ c 1) end (f64+ acc (f64-vec-ref xs (splitmix64-draw lo hi c n0))))))
 
   ;; Pass 1 for extreme-range xs: finds max |xs[draw]| across only this replicate's draws (never erases finite values).
-  (def- boot-rep-max ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (mx f64)) -> f64
-    (if (fx>= i n0) mx
-      (splitmix64-step-let lo hi n0 nlo nhi draw
-        (let ((a (n/abs (f64-vec-ref xs draw))))
-          (boot-rep-max xs n0 (fx+ i 1) nlo nhi (if (f64> a mx) a mx))))))
+  (def- boot-rep-max ((xs &f64-vec) (n0 i64) (lo i64) (hi i64) (c i64) (end i64) (mx f64)) -> f64
+    (if (fx>= c end) mx
+      (let ((a (n/abs (f64-vec-ref xs (splitmix64-draw lo hi c n0)))))
+        (boot-rep-max xs n0 lo hi (fx+ c 1) end (if (f64> a mx) a mx)))))
 
   ;; Pass 2 for extreme-range xs: sums this replicate scaled by its own exact power-of-two factor rsc.
-  (def- boot-rep-scaled ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (rsc f64) (acc f64)) -> f64
-    (if (fx>= i n0) (f64/ acc (f64 n0))
-      (splitmix64-step-let lo hi n0 nlo nhi draw
-        (boot-rep-scaled xs n0 (fx+ i 1) nlo nhi rsc (f64+ acc (f64* (f64-vec-ref xs draw) rsc))))))
+  (def- boot-rep-scaled ((xs &f64-vec) (n0 i64) (lo i64) (hi i64) (c i64) (end i64) (rsc f64) (acc f64)) -> f64
+    (if (fx>= c end) (f64/ acc (f64 n0))
+      (boot-rep-scaled xs n0 lo hi (fx+ c 1) end rsc
+        (f64+ acc (f64* (f64-vec-ref xs (splitmix64-draw lo hi c n0)) rsc)))))
 
   ;; Computes one extreme-range replicate mean scaled strictly by its own max magnitude (preserves tiny & huge draws).
-  (def- boot-one-safe ((xs &f64-vec) (n0 i64) (lo i64) (hi i64)) -> f64
-    (let ((rmax (boot-rep-max xs n0 0 lo hi 0.0)))
+  (def- boot-one-safe ((xs &f64-vec) (n0 i64) (lo i64) (hi i64) (c i64) (end i64)) -> f64
+    (let ((rmax (boot-rep-max xs n0 lo hi c end 0.0)))
       (if (f64= rmax 0.0) 0.0
         (let* ((rsc (n/unit-scale rmax))
                (e (n/pow2-exp rsc))
-               (avg (boot-rep-scaled xs n0 0 lo hi rsc 0.0)))
+               (avg (boot-rep-scaled xs n0 lo hi c end rsc 0.0)))
           (if (fx= e 0) avg (n/scale2 avg (fx- 0 e)))))))
 
-  ;; Computes bootstrap means for replicates [lo, hi) using disjoint 2^40-step SplitMix64 Weyl blocks per replicate.
+  ;; Computes bootstrap means for replicates [lo, hi). Replicate i owns draws i * 2^40 + 1 .. i * 2^40 + n0 of one
+  ;; stream: 2^20 replicates of up to 2^40 draws are disjoint and the draw number stays below 2^60 (a fixnum).
   (def- boot-chunk ((xs &f64-vec) (n0 i64) (base-lo i64) (base-hi i64) (fast? bool)
                     (lo i64) (i i64) (hi i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i hi) out
-      (let* ((b0 (u64-or (u64-shl (u64 base-hi) 32) (u64 base-lo)))
-             ;; Step replicate i to offset i * 2^40 * gamma (mod 2^64): proven 100% disjoint for 2^20 reps x 2^40 draws.
-             (st (u64+ b0 (u64* (u64 i) 5367187945662971904)))
-             (slo (u64-fx-boot (u64-and st 4294967295)))
-             (shi (u64-fx-boot (u64-shr st 32)))
-             (m (if fast? (boot-one-direct xs n0 0 slo shi 0.0) (boot-one-safe xs n0 slo shi))))
+      (let* ((c (fx+ (fxshl i 40) 1)) (end (fx+ c n0))
+             (m (if fast? (boot-one-direct xs n0 base-lo base-hi c end 0.0)
+                  (boot-one-safe xs n0 base-lo base-hi c end))))
         (boot-chunk xs n0 base-lo base-hi fast? lo (fx+ i 1) hi (f64-vec-set out (fx- i lo) m)))))
 
   ;; Copies f64 slice src[0..m) into dst[off..off+m) (single-latch #505 BCE).
@@ -747,20 +841,42 @@
       (pmat-build-cols x rows cols (fx+ j 1) (put out j (pmat-extract-col x rows cols j 0 (n/fresh-f64 rows))))))
 
   ;; Validates in column order 0..cols-1 that every column has nonzero variance (preserving exact first-error order).
-  (def- pmat-check-cols ((cv (vec f64-vec)) (j i64) (cols i64)) -> (res/Result bool str)
-    (if (fx>= j cols) (res/Ok t)
-      (let ((cj (vec-ref cv j)))
-        (match (pearson cj cj)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _) (pmat-check-cols cv (fx+ j 1) cols))))))
+  ;; A cached positive spread already proves it.
+  (def- pmat-check-cols ((cv (vec f64-vec)) (st f64-vec) (j i64) (cols i64)) -> (res/Result bool str)
+    (cond
+      ((fx>= j cols) (res/Ok t))
+      ((f64> (f64-vec-ref st (fx+ (fx+ j j) 1)) 0.0) (pmat-check-cols cv st (fx+ j 1) cols))
+      (t (let ((cj (vec-ref cv j)))
+           (match (pearson cj cj)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _) (pmat-check-cols cv st (fx+ j 1) cols)))))))
+
+  ;; Prepends the (sum, spread) pairs of columns j down to 0, the reductions pearson would otherwise redo for every
+  ;; pair that touches the column (identical calls, so identical bits). Below pearson's 16-lane fast path all spreads
+  ;; are zero.
+  (def- pmat-stats ((cv (vec f64-vec)) (rows i64) (j i64) (acc (list f64))) -> f64-vec
+    (cond
+      ((fx< rows 16) (n/fresh-f64 (fx+ (fx+ j j) 2)))
+      ((fx< j 0) (f64-vec-from-list acc))
+      (t (let* ((cj (vec-ref cv j)) (sj (f64-vec-sum cj)))
+           (pmat-stats cv rows (fx- j 1)
+             (cons sj (cons (dot-spread (f64-vec-dot cj cj) sj (f64/ sj (f64 rows))) acc)))))))
 
   ;; Computes upper-triangle correlations for column rows i in [ilo, ihi) into a flat f64-vec leaf.
-  (def- pmat-pairs-list ((cv (vec f64-vec)) (cols i64) (i i64) (j i64) (ihi i64) (acc (list f64))) -> f64-vec
+  ;; A pair whose columns both have a cached spread needs one cross dot; any other goes through pearson, with its
+  ;; error mapped to 0.0.
+  (def- pmat-pairs ((cv (vec f64-vec)) (st f64-vec) (cols i64) (i i64) (j i64) (ihi i64) (acc (list f64))) -> f64-vec
     (cond
       ((fx>= i ihi) (f64-vec-from-list (reverse acc)))
-      ((fx>= j cols) (pmat-pairs-list cv cols (fx+ i 1) (fx+ i 2) ihi acc))
-      (t (let ((r (match (pearson (vec-ref cv i) (vec-ref cv j)) ((res/Ok v) v) ((res/Err _) 0.0))))
-           (pmat-pairs-list cv cols i (fx+ j 1) ihi (cons r acc))))))
+      ((fx>= j cols) (pmat-pairs cv st cols (fx+ i 1) (fx+ i 2) ihi acc))
+      (t (let* ((x (vec-ref cv i)) (y (vec-ref cv j))
+                (dx (f64-vec-ref st (fx+ (fx+ i i) 1))) (dy (f64-vec-ref st (fx+ (fx+ j j) 1)))
+                (r (if (and (f64> dx 0.0) (f64> dy 0.0))
+                     (spread-r (f64- (f64-vec-dot x y)
+                                     (f64* (f64-vec-ref st (fx+ i i))
+                                           (f64/ (f64-vec-ref st (fx+ j j)) (f64 (f64-vec-len x))))) dx dy)
+                     (match (pearson x y) ((res/Ok v) v) ((res/Err _) 0.0)))))
+           (pmat-pairs cv st cols i (fx+ j 1) ihi (cons r acc))))))
 
   ;; Counts upper-triangle pairs (i, j) with ilo <= i < ihi and i < j < cols.
   (def- pmat-pair-count ((cols i64) (i i64) (ihi i64) (acc i64)) -> i64
@@ -786,11 +902,12 @@
     (if (not (and (n/matrix-shape? x rows cols) (fx>= rows 2) (fx<= cols 1024)
                   (fx<= (f64-vec-len x) 16000000) (n/finite-vector? x)))
       (res/Err "pearson-matrix: need finite matrix with rows >= 2 and 1 <= cols <= 1024")
-      (let ((cv (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0)))))
-        (match (pmat-check-cols cv 0 cols)
+      (let* ((cv (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0))))
+             (st (pmat-stats cv rows (fx- cols 1) nil)))
+        (match (pmat-check-cols cv st 0 cols)
           ((res/Err e) (res/Err e))
           ((res/Ok _)
-           (let ((pairs (pmat-pairs-list cv cols 0 1 cols nil)))
+           (let ((pairs (pmat-pairs cv st cols 0 1 cols nil)))
              (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols))))))))))
 
   ;; Parallel pmap-vec Pearson correlation matrix (100% bit-exact with pearson-matrix across T=1/4/8/16).
@@ -805,8 +922,9 @@
                        (pmap-vec (lambda ((j i64)) -> f64-vec
                                    (pmat-extract-col x rows cols j 0 (n/fresh-f64 rows)))
                          (iota-vec-loop (vec-make cols 0) 0 cols))
-                       (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0))))))
-            (match (pmat-check-cols cv 0 cols)
+                       (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0)))))
+                 (st (pmat-stats cv rows (fx- cols 1) nil)))
+            (match (pmat-check-cols cv st 0 cols)
               ((res/Err e) (res/Err e))
               ((res/Ok _)
                (let* ((nc (if (fx< cols 16) cols 16))
@@ -818,7 +936,7 @@
                                                (pmat-split-row cols (fx/ (fx* (fx+ c 1) np) nc) 0 0)))
                                         (cnt (pmat-pair-count cols ilo ihi 0)))
                                    (if (fx<= cnt 0) (f64-vec-make 0 0.0)
-                                     (pmat-pairs-list cv cols ilo (fx+ ilo 1) ihi nil))))
+                                     (pmat-pairs cv st cols ilo (fx+ ilo 1) ihi nil))))
                                tids))
                       (pairs (concat-f64-chunks parts 0 nc 0 (n/fresh-f64 np))))
                  (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols)))))))))))))
