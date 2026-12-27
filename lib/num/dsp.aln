@@ -209,9 +209,12 @@
            (f (f64- x fl)))
       (if (f64< f 1.0) f 0.0)))
 
-  ;; Fractional part of x in [0, 1).
+  ;; Fractional part of a finite phase. The unit interval fast path preserves negative zero.
+  ;; A tiny negative phase can round up to 1.0 after subtraction, so wrap that value to zero.
   (def- frac ((x f64)) -> f64
-    (let ((f (f64- x (dc/dsp-floor x)))) (if (f64< f 1.0) f 0.0)))
+    (if (and (not (f64< x 0.0)) (f64< x 1.0))
+      x
+      (let ((f (f64- x (f64-floor x)))) (if (f64< f 1.0) f 0.0))))
 
   ;; "" when an oscillator request is valid: rate, |freq| < fs/2, 0 <= n <= sample limit, finite phase.
   (def- osc-check ((freq f64) (fs f64) (n i64) (phase f64)) -> str
