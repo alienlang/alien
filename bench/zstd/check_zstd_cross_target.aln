@@ -559,13 +559,13 @@
                  5 0 0 0 0)
     (make-libmodule "zstd_fse" "lib/compressors_mods/zstd_fse.aln"
                  "zstd_fse/build-into-1280-wksp,zstd_fse/read-fse-counts-sc,zstd_fse/read-weight-fse-wksp,zstd_fse/normalized,zstd_fse/transitions-plain"
-                 5 2 1 2 1)
+                 5 0 0 0 0)
     (make-libmodule "zstd_huff" "lib/compressors_mods/zstd_huff.aln"
                  "zstd_huff/decode-literals-into-at-wksp,zstd_huff/decode-literals-pair-d9,zstd_huff/parse-literals-hdr-wksp,zstd_huff/build-huff-tab-wksp,zstd_huff/raw-to-u8,zstd_huff/direct-wksp,zstd_huff/u8-x1-one-loop,zstd_huff/u8-x2-one-loop"
-                 8 5 5 5 5)
+                 8 0 0 0 0)
     (make-libmodule "zstd_seq" "lib/compressors_mods/zstd_seq.aln"
                  "zstd_seq/expand-frame-direct-c,zstd_seq/exec-seqs-1blk-cmov,zstd_seq/fill-table-1280-wksp,zstd_seq/emit-u8-parse-fse,zstd_huff/raw-to-u8"
-                 5 1 1 2 2)
+                 5 0 0 0 0)
     (make-libmodule "zstd_wksp" "lib/compressors_mods/zstd_wksp.aln"
                  "zstd_wksp/wksp-decode-lits!,zstd_wksp/wksp-exec-seqs!,zstd_wksp/wksp-pair-parse!,zstd_wksp/wksp-build-ftab!,zstd_wksp/wksp-commit-and-prep!,zstd_huff/decode-literals-pair-d9"
                  6 0 0 0 0)
@@ -643,18 +643,19 @@
                  (if ok "" (cat " whole_rc=" (str (at w 0)) " kernel_rc=" (str (at k 0))
                                 " active=" (str active) " kchecked=" (str kchecked)))))))
 
-;; Positive control on one target. raw-to-u8 carries a known LICM fallback, so naming it
-;; must trip the gate with a nonzero target count. If this ever passes quietly, the zeros
-;; elsewhere stop meaning anything and the profiler should say so first.
+;; Positive control on one target. rev-arrays-fast! carries known PWF proof_killed fallbacks
+;; on both x86-64 and AArch64, so naming it must trip the gate with a nonzero target count.
+;; If this ever passes quietly, the zeros elsewhere stop meaning anything and the profiler
+;; should say so first.
 (def- opt-positive ((c Ctx) (target str)) -> i64 (!io !exec)
-  (let* ((m (car (cdr (cdr (modules)))))
-         (r (opt-run c m target "zstd_huff/raw-to-u8"))
+  (let* ((m (nth 6 (modules)))
+         (r (opt-run c m target "compress.zstd_fse_enc/rev-arrays-fast!"))
          (js (cat (at r 1) (at r 2)))
          (checked (int-after js "\"checked_functions\":"))
          (tb (int-after js "\"target_bailout_count\":"))
          (ok (and (fx= (at r 0) 2) (fx> checked 1) (fx> tb 0)
-                  (fx>= (string-find js "\"zstd_huff/raw-to-u8\"" 0) 0))))
-    (report ok (cat "opt positive control zstd_huff/raw-to-u8 " target)
+                  (fx>= (string-find js "\"compress.zstd_fse_enc/rev-arrays-fast!\"" 0) 0))))
+    (report ok (cat "opt positive control compress.zstd_fse_enc/rev-arrays-fast! " target)
             (cat "rc=" (str (at r 0)) " checked_functions=" (str checked)
                  " target_bailout_count=" (str tb)))))
 

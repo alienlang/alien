@@ -2554,6 +2554,36 @@
          ((o !u8-vec) (zh/decode-literals-into-wksp src 2 0 8 (fx+ 8 (len bs)) n hs ht1 ht2 (u8-vec-make 0 0))))
     (and (fx> (u8-vec-len o) 0) (equal (w15-vec-to-str 0 n o (strbuf-new n)) exp))))
 
+;; Borrowed byte-range equality check `v[pos..pos+n) == exp[0..n)` without consuming unique `!u8-vec`.
+(def- d1-range-eq? ((v &u8-vec) (pos i64) (i i64) (n i64) (exp str)) -> bool
+  (cond ((fx>= i n) t)
+        ((not (fx= (u8-vec-ref v (fx+ pos i)) (byte exp i))) nil)
+        (t (d1-range-eq? v pos (fx+ i 1) n exp))))
+
+;; Verifies single-stream X1 & X2 `decode-literals-into-at` / `decode-literals-into-at-wksp` at and crossing the 27-bit boundary (`lbase >= 134217720`)
+;; without wrapping `pos` into `out[0..]` (Wave-5 H1 regression; keeps peak allocation to one 128 MiB buffer under `with-arena`).
+(def- d1-chk-high-lbase ((ht1 (&i32-vec 2048)) (ht2 (&i32-vec 2048))) -> bool
+  (with-arena
+    (bind ((tree-x1 zh/Huff) (_hp i64)) (zh/read-huff (cat (bytes-byte 128) (bytes-byte 16)) 0 2)
+      (let* ((n 80)
+             (bs (d1-alt-bits 0 n (strbuf-new 16)))
+             (src (cat "01234567" (cat bs "TAIL9999")))
+             (exp01 (d1-alt-exp 0 n 0 1 (strbuf-new n)))
+             (expAB (d1-alt-exp 0 n 65 66 (strbuf-new n)))
+             (tree-x2 (zh/warm-huff tree-x1))
+             (lb-cross 134217720)
+             (lb-at 134217728)
+             ((b0 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-make (fx+ lb-at 256) 0) 0 90) 79 91))
+             ((b1 !u8-vec) (zh/decode-literals-into-at src 2 0 8 (fx+ 8 (len bs)) n tree-x1 lb-cross b0))
+             (ok1 (and (fx= (u8-vec-ref b1 0) 90) (fx= (u8-vec-ref b1 79) 91) (d1-range-eq? b1 lb-cross 0 n exp01)))
+             ((b2 !u8-vec) (zh/decode-literals-into-at src 2 0 8 (fx+ 8 (len bs)) n tree-x2 lb-at b1))
+             (ok2 (and (fx= (u8-vec-ref b2 0) 90) (fx= (u8-vec-ref b2 79) 91) (d1-range-eq? b2 lb-at 0 n exp01)))
+             ((b3 !u8-vec) (zh/decode-literals-into-at-wksp src 2 0 8 (fx+ 8 (len bs)) n 1 ht1 ht2 lb-at b2))
+             (ok3 (and (fx= (u8-vec-ref b3 0) 90) (fx= (u8-vec-ref b3 79) 91) (d1-range-eq? b3 lb-at 0 n expAB)))
+             ((b4 !u8-vec) (zh/decode-literals-into-at-wksp src 2 0 8 (fx+ 8 (len bs)) n 17 ht1 ht2 lb-cross b3))
+             (ok4 (and (fx= (u8-vec-ref b4 0) 90) (fx= (u8-vec-ref b4 79) 91) (d1-range-eq? b4 lb-cross 0 n expAB))))
+        (and ok1 ok2 ok3 ok4)))))
+
 ;; Exercises `u8-res-refill` / `u8-fin-u56` across `rem in {1, 2, 11, 22, 55, 56, 57, 63, 64}` (both `start=0` direct and X2 tail `rem in {55, 57, 59, 60, 63}`),
 ;; `decode-lane-x1-5` + `decode-quad-x1-5` eager u16 pairs, `weight-loop-wksp` `rem >= 24` cutoff (`lg=6, rem=20, 4*6=24`-bit frame),
 ;; `sum-and-ranks-wksp` `(0,0)` zero-pair skips, and `transitions-len-1280-disj` `cbase` (`o7=0` LL and `o7=768` ML) + `size in {0, 3}`.
@@ -2603,6 +2633,8 @@
          (d1-chk-pad ht1 ht2 1 70) (d1-chk-pad ht1 ht2 17 70)
          (d1-chk-pad ht1 ht2 17 72) (d1-chk-pad ht1 ht2 17 74)
          (d1-chk-pad ht1 ht2 17 75) (d1-chk-pad ht1 ht2 17 78)
+         ;; Wave-5 H1 regression: single-stream X1 & X2 crossing and starting at `lbase = 134217728` (27-bit boundary).
+         (d1-chk-high-lbase ht1 ht2)
          ;; EOF within < 7 bytes of `len(s)` (forces `u8-tail-loop` fallback cleanly).
          (d1-chk-one ht1 12 "") (d1-chk-one ht1 35 "XY")
          (fx= (u8-vec-len err-trail) 0) (fx= (u8-vec-len err-trunc) 0) (fx= (u8-vec-len err-zw) 0)
