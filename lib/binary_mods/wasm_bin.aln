@@ -167,14 +167,14 @@
               nil))
            (t nil))))))
 
-  ;; Length-prefixed UTF-8 name at p.
+  ;; Length-prefixed UTF-8 name at p (inline 1-byte length fast path skips rd-u32 _rmv call for names < 128 B!).
   (def rd-name ((s str) (p i64) (end i64)) -> (values str i64)
-    (bind ((n i64) (q i64)) (rd-u32 s p end)
-      (cond
-        ((fx< q 0) (values "" q))
-        ((fx> n (fx- end q)) (values "" -1))
-        ((not (utf8-ok s q (fx+ q n))) (values "" -4))
-        (t (values (sub s q (fx+ q n)) (fx+ q n))))))
+    (if (and (fx< p end) (fx< (byte s p) 128))
+      (let* ((n (byte s p)) (q (fx+ p 1)) (e (fx+ q n)))
+        (cond ((fx> e end) (values "" -1)) ((not (utf8-ok s q e)) (values "" -4)) (t (values (sub s q e) e))))
+      (bind ((n i64) (q i64)) (rd-u32 s p end)
+        (cond ((fx< q 0) (values "" q)) ((fx> n (fx- end q)) (values "" -1))
+              ((not (utf8-ok s q (fx+ q n))) (values "" -4)) (t (values (sub s q (fx+ q n)) (fx+ q n)))))))
 
   ;; Value type byte at p: a numeric type or v128, -5 for an unknown byte or -7 for an unsupported reference type.
   (def rd-valtype ((s str) (p i64) (end i64)) -> (values i64 i64)
