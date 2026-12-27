@@ -1,0 +1,221 @@
+;;; Both regex engines and the ECMA translation, for win64_unicode_regex_uri_parity_test.aln.
+;;; Short subjects take the Pike VM and subjects of 256 bytes or more take the lazy DFAs, so the same pattern
+;;; families appear on both sides of that line, captures included. The search suite has one address pattern;
+;;; this file carries the engine semantics.
+
+(import browser.js_regex :as js)
+(import jsonschema_format :as fmt)
+(import regex :as re)
+(import result :as res)
+(import str :as s)
+(import ur_show :as w)
+
+;; One match as spans and capture text, or nil. The subject itself stays out, because the case names it.
+(def- m-of ((m (? re/RegexMatch))) -> any
+  (if (null m) nil
+    (list (re/regexmatch-start m) (re/regexmatch-end m) (re/regexmatch-text m) (re/regexmatch-groups m)
+          (re/regex-groups m) (re/regex-group m 0) (re/regex-group m 99) (re/regex-group-start m 1) (re/regex-group-end m 1))))
+
+;; Matches as spans and captures.
+(def- ms-of ((ms (list re/RegexMatch))) -> (list any)
+  (if (null ms) nil (cons (m-of (car ms)) (ms-of (cdr ms)))))
+
+;; Every public call for one pattern and subject.
+(def- run-case ((c (pair str str))) -> any
+  (match (re/regex-compile (car c))
+    ((res/Err e) (res/Err e))
+    ((res/Ok r)
+     (let ((x (cdr c)))
+       (list (re/regex-pattern r) (re/regex-group-count r) (re/regex-match-p r x) (re/regex-full-match-p r x)
+             (m-of (re/regex-find r x)) (m-of (re/regex-find-at r x 1)) (m-of (re/regex-find-at r x (len x)))
+             (m-of (re/regex-find-at r x -5)) (ms-of (re/regex-find-all r x))
+             (re/regex-replace r x "<$0|$1|$2|${10}|$$|$x>") (re/regex-replace-all r x "<$0|$1>")
+             (re/regex-split r x) (re/regex-split-n r x 2) (re/regex-split-n r x 0) (re/regex-split-n r x -1))))))
+
+;; Pattern and subject pairs for capture semantics: priority, lazy and greedy repeats, empty iterations,
+;; nested and unset groups, counted repeats and flags.
+(def- capture-pairs () -> (list (pair str str))
+  (list (cons "a|ab" "ab") (cons "ab|a" "ab") (cons "(a|aa)+b" "aaab") (cons "(a|aa)+?b" "aaab")
+        (cons "(a|)*" "aa") (cons "(a*)*" "aaa") (cons "(a*)+" "b") (cons "((a)(b))+" "ababab")
+        (cons "(a)(b)?(c)" "ac") (cons "(a)(b)?(c)" "abc") (cons "(?:(a)|(b))+" "abba")
+        (cons "a{2,4}?" "aaaaa") (cons "a{2,4}" "aaaaa") (cons "a{,3}" "aaaa") (cons "a{3,}" "aaaaa")
+        (cons "(ab){0}" "ab") (cons "(a){0}b" "b") (cons "(?:){1000}a" "a") (cons "x*?y" "xxxyxxy")
+        (cons "(\\w+)@(\\w+)\\.(com|org)" "to ann@x.org, bo@y.com end")
+        (cons "(?i)AbC" "xaBcABc") (cons "(?i:a)b" "Ab aB AB ab") (cons "a(?i)b" "ab aB Ab")
+        (cons "(?s)." "a\nb") (cons "." "a\nb\r\nc") (cons "(?m)^b" "a\nb\r\nb")
+        (cons "(?m)a$" "a\nb\na") (cons "a$" "a\n") (cons "a\\z" "a\n") (cons "a\\z" "a")
+        (cons "\\Ab" "ba") (cons "^b" "\nb") (cons "\\bword\\b" "a word, wording word")
+        (cons "\\B" "") (cons "\\bb" "a b") (cons "a*?" "aaa") (cons "a*" "bbb")
+        (cons "" "ab") (cons "x|" "ax") (cons "(a+)(a+)" "aaaa") (cons "(a+?)(a+)" "aaaa")
+        (cons "(a+)(a+?)" "aaaa") (cons "((a)|(ab))((c)|(bc))" "abc")
+        (cons "(a|b|ab)*c" "ababc") (cons "[a-c]+[^a-c]*" "abcXYZabc")
+        (cons "a??" "a") (cons "a?" "a") (cons "(a?)*b" "aab") (cons "(.+)(.+)" "abcdef")))
+
+;; Classes, escapes, bytes past ASCII, NUL bytes and line endings.
+(def- byte-pairs () -> (list (pair str str))
+  (list (cons "\\d+" "a12b345") (cons "\\D+" "a12b") (cons "\\w+" "!a_1 !") (cons "\\W+" "!a_1 !")
+        (cons "\\s+" "a \t\r\n b") (cons "\\S+" "a b\tc") (cons "[]a-]+" "]a-b]c")
+        (cons "[^]a]+" "bc]d") (cons "[a\\-z]+" "a-zb") (cons "[\\b]" (w/raw (list 8 98)))
+        (cons "\\x41\\x00\\xff" (w/raw (list 65 0 255 65 0 254)))
+        (cons "\\n\\r\\t\\f\\v\\a\\0" (w/raw (list 10 13 9 12 11 7 0)))
+        (cons "[\\x80-\\xff]+" (w/raw (list 97 128 200 255 98 127)))
+        (cons "." (w/raw (list 0 10 13 255 128))) (cons "(?s)." (w/raw (list 0 10 13 255 128)))
+        (cons "\r\n|\r|\n" "a\r\nb\rc\nd\r\n") (cons "\\\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\^\\$\\|" "\\.*+?()[]{}^$|")
+        (cons "[[:alpha:]]" "a1") (cons "a{2" "a{2") (cons "\\w" (w/utf8 (list 233 128512)))
+        (cons (w/utf8 (list 233)) (cat "x" (w/utf8 (list 233 233)) "y"))))
+
+;; Known answers first, then the pairs in full, then every byte through every class.
+(def- byte-cases () -> str
+  (cat
+    (w/check "regex empty captures" (w/show (m-of (re/regex-find (w/must (re/regex-compile "(a|)*")) "aa")))
+      "(0 2 2:aa #(2 2) (0:) 2:aa nil 2 2)")
+    (w/check "regex empty matches" (len (re/regex-find-all (w/must (re/regex-compile "a*")) "bbb")) 4)
+    (w/check "regex priority" (list (nth 2 (m-of (re/regex-find (w/must (re/regex-compile "a|ab")) "ab")))
+                                     (nth 2 (m-of (re/regex-find (w/must (re/regex-compile "ab|a")) "ab"))))
+      (list "a" "ab"))
+    (w/check "regex anchors" (list (re/regex-match-p (w/must (re/regex-compile "a$")) "a\n")
+                                    (re/regex-match-p (w/must (re/regex-compile "a\\z")) "a\n")
+                                    (re/regex-match-p (w/must (re/regex-compile "\\B")) ""))
+      (list t nil t))
+    (w/line "regex limits" (list (re/max-pattern-len) (re/max-states) (re/max-repeat) (re/max-depth) (re/max-groups)))
+    (w/line "regex captures" (w/each run-case (capture-pairs)))
+    (w/line "regex bytes" (w/each run-case (byte-pairs)))
+    (w/line "regex every byte"
+      (let ((all (w/raw (range-list 0 256 nil))))
+        (w/each (lambda ((p str)) -> any
+                  (let ((r (w/must (re/regex-compile p))))
+                    (list (ms-of (re/regex-find-all r all)) (re/regex-replace-all r all ".") (re/regex-split r all))))
+          (list "\\d" "\\D" "\\w" "\\W" "\\s" "\\S" "." "(?s)." "[a-z]" "[^a-z]" "(?i)[k]" "[\\x00-\\x1f]" "\\b" "\\B"))))
+    (w/line "regex escape"
+      (let* ((all (w/raw (range-list 0 256 nil))) (esc (re/regex-escape all)))
+        (list esc (re/regex-escape "") (re/regex-escape "a.b*c")
+              (match (re/regex-compile esc)
+                ((res/Ok r) (list (re/regex-full-match-p r all) (re/regex-full-match-p r (cat all "x"))))
+                ((res/Err e) e)))))
+    (w/line "regex errors"
+      (w/each (lambda ((p str)) -> any (re/regex-compile p))
+        (list "(" ")" "[a" "a**" "a++" "*a" "+a" "?a" "a{2,1}" "a{999999}" "a{1001}" "(a{30}){40}" "a{,}" "a{}" "a{x}"
+              "\\" "\\x4" "\\xzz" "\\q" "\\Z" "\\1" "(?=a)" "(?!a)" "(?<=a)" "(?<n>a)" "(?P<n>a)" "(?z)a" "(?i"
+              "[z-a]" "[\\q]" "a{1,2" "(?i:)" "\\p{L}" "a*+" (s/repeat "(" 65) (s/repeat "(a)" 33)
+              (s/repeat "a" 8193) (s/repeat "(a)" 32) (s/repeat "(" 64))))))
+
+;; Integers from lo to hi, exclusive.
+(def- range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (range-list (fx+ lo 1) hi (cons lo acc))))
+
+;; A long subject in full for the search calls, with digests where the text itself would swamp the output.
+(def- long-case ((c (pair str str))) -> any
+  (match (re/regex-compile (car c))
+    ((res/Err e) (res/Err e))
+    ((res/Ok r)
+     (let ((x (cdr c)))
+       (list (len x) (re/regex-match-p r x) (re/regex-full-match-p r x) (m-of (re/regex-find r x))
+             (ms-of (re/regex-find-all r x)) (w/digest (re/regex-replace-all r x "<$0|$1>"))
+             (w/digest (re/regex-split r x)) (m-of (re/regex-find-at r x 200)))))))
+
+;; Subjects past the DFA threshold: literal and first-byte prefilters, assertions that stay pending, captures
+;; over a long span, patterns whose DFA outgrows its cache, and the classic blowups, which must stay linear.
+(def- long-cases () -> str
+  (let ((log (s/repeat "2026-01-01 INFO worker ready\r\n2026-01-01 WARN trace=AB1234:done status=WARN\r\n" 60))
+        (as (s/repeat "a" 5000)))
+    (cat
+      (w/check "regex blowup no match" (re/regex-match-p (w/must (re/regex-compile "(a+)+b")) as) nil)
+      (w/check "regex blowup match" (nth 1 (m-of (re/regex-find (w/must (re/regex-compile "(a|aa)+b")) (cat as "b")))) 5001)
+      (w/line "regex long"
+        (w/each (lambda ((c (pair str str))) -> any (list (car c) (long-case c)))
+          (list (cons "needle" (cat (s/repeat "x" 30000) "needle" (s/repeat "y" 30000) "needle"))
+                (cons "status=(WARN|ERR)" log) (cons "trace=[A-Z]{2}[0-9]{4}:done" log)
+                (cons "(\\d{4})-(\\d{2})-(\\d{2}) (\\w+)" log)
+                (cons "\\bWARN\\b" log) (cons "(?m)^2026" log) (cons "ready\r?$" log)
+                (cons "(a+)+b" as) (cons "(a|aa)+b" (cat as "b")) (cons "(a*)*b" as)
+                (cons (cat (s/repeat "a?" 30) (s/repeat "a" 30)) (s/repeat "a" 3000))
+                (cons "(a|b)*abb" (cat (s/repeat "ab" 2000) "abb"))
+                (cons ".{200}b" (cat (s/repeat "a" 1000) "b" (s/repeat "a" 1000) "b"))
+                (cons "(x+)(y+)" (cat (s/repeat "z" 300) (s/repeat "x" 700) (s/repeat "y" 700)))
+                (cons "a*?b" (cat as "b")) (cons "[^b]*b" (cat as "b"))
+                (cons "\\d+" (w/bytes-of 7 20000)) (cons "[a-z]{3,}" (w/bytes-of 11 20000))
+                (cons "(.)(.)\\z" (w/bytes-of 13 5000)) (cons "\\x00" (w/bytes-of 17 20000))
+                (cons "a" (s/repeat "b" 255)) (cons "a" (s/repeat "b" 256))
+                (cons "(b+)" (s/repeat "b" 255)) (cons "(b+)" (s/repeat "b" 256))
+                (cons "(b+)" (s/repeat "b" 257)) (cons "b$" (cat (s/repeat "b" 300) "\n")))))
+      (w/digest-line "regex generated"
+        (w/each (lambda ((seed i64)) -> any
+                  (let ((x (w/bytes-of seed 3000)))
+                    (w/each (lambda ((p str)) -> any (long-case (cons p x)))
+                      (list "\\w+" "\\d{2,}" "[\\x00-\\x7f]+" "(.)(.)(.)" "\\s+|\\d+" "[^a]*a" "a|b|c" "(?i)ab"))))
+          (list 1 2 3 5 8 13))))))
+
+;; One JavaScript match with its step count, which is part of the answer on both targets.
+(def- js-m ((r (res/Result js/RxMatch str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok m) (list (js/rxmatch-ok m) (js/rxmatch-start m) (js/rxmatch-end m) (js/rxmatch-groups m) (js/rxmatch-steps m)))))
+
+;; Every call of the browser engine for one pattern, flags, subject and replacement.
+(def- js-case ((c (vec str))) -> any
+  (match (js/rx-compile (at c 0) (at c 1))
+    ((res/Err e) (res/Err e))
+    ((res/Ok p)
+     (list (js/rx-test p (at c 2)) (js-m (js/rx-exec-from p (at c 2) 0 (js/RX-MAX-GLOBAL-STEPS)))
+           (js-m (js/rx-exec-from p (at c 2) 1 10000)) (js-m (js/rx-exec-from p (at c 2) 0 3))
+           (js/rx-match-all p (at c 2)) (js/rx-match-all-cap p (at c 2) 10)
+           (js/rx-replace p (at c 2) (at c 3)) (js/rx-replace-cap p (at c 2) (at c 3) 10)))))
+
+;; The UTF-8 Pike VM behind the browser: code point boundaries, global empty matches, flags, step caps and the
+;; constructs it refuses.
+(def- js-cases () -> str
+  (cat
+    (w/check "js regex code point" (car (w/must (js/rx-match-all (w/must (js/rx-compile "." "g")) (cat "a" (w/utf8 (list 233 128512)) "b"))))
+      (list "a" (w/utf8 (list 233)) (w/utf8 (list 128512)) "b"))
+    (w/line "js regex"
+      (w/each js-case
+        (list (vec "(a+)(b*)" "g" "xaabbyaaz" "$2-$1") (vec "a*" "g" "bbb" "<$0>")
+              (vec "^a" "gm" "a\nba\r\na" "X") (vec "a$" "gm" "a\nba\r\na" "X")
+              (vec "[a-c]+" "i" "AbC d" "x") (vec "\\s+" "g" (cat "a" (w/utf8 (list 160 8232)) "b\tc") "_")
+              (vec "." "g" (cat "a" (w/utf8 (list 233 128512 10)) "b") ".")
+              (vec (cat "[" (w/utf8 (list 233)) "-z]") "" (w/utf8 (list 233 240 122)) "x")
+              (vec "\\u00e9|\\x41|\\cA" "g" (cat (w/utf8 (list 233)) "A" (w/raw (list 1))) "x")
+              (vec "(a|aa)+b" "" "aaab" "x") (vec "a{2,3}?" "g" "aaaaaa" "x")
+              (vec "\\bword\\b" "g" "a word wording" "x") (vec "\\d+" "g" "a12b3" "n")
+              (vec "(a)(b)?" "g" "ab a" "$1$2$9") (vec "z*" "g" "" "x")
+              (vec "(a+)+b" "" (s/repeat "a" 500) "x") (vec "a.*b|a" "g" (s/repeat "a" 300) "x")
+              (vec "[\\d-a]" "" "5-a" "x") (vec "[a-\\d]" "" "5-a" "x") (vec "\\0a" "" (cat (w/raw (list 0)) "a") "x"))))
+    (w/line "js regex errors"
+      (w/each (lambda ((c (pair str str))) -> any (js/rx-compile (car c) (cdr c)))
+        (list (cons "(a)\\1" "") (cons "(?=a)" "") (cons "(?!a)" "") (cons "(?<=a)" "") (cons "[z-a]" "")
+              (cons "(" "") (cons "[a" "") (cons "\\00" "") (cons "a**" "") (cons "a{2,1}" "")
+              (cons "a" "z") (cons "a" "gg") (cons "a" "y") (cons (s/repeat "(a)" 100) "")
+              (cons (s/repeat "a" 5000) "") (cons "\\p{L}" "") (cons "[\\b-a]" "") (cons "a{100000}" ""))))
+    (w/line "js regex bad utf8"
+      (let ((p (w/must (js/rx-compile "." "g"))))
+        (w/each (lambda ((bs (list i64))) -> any
+                  (list (js/rx-test p (w/raw bs)) (js-m (js/rx-exec-from p (w/raw bs) 0 10000)) (js/rx-match-all p (w/raw bs))))
+          (list (list 255) (list 97 195) (list 195 169 98) (list 237 160 128)))))))
+
+;; ECMA patterns rewritten into the linear dialect, then searched as UTF-8 text.
+(def- ecma-case ((c (pair str str))) -> any
+  (match (fmt/ecma-to-regex (car c))
+    ((res/Err e) (res/Err e))
+    ((res/Ok r) (list (re/regex-group-count r) (ms-of (re/regex-find-all r (cdr c))) (re/regex-replace-all r (cdr c) "<$0>")))))
+
+;; The JSON Schema translation of ECMA syntax: code point classes, named groups, escapes and refusals.
+(def- ecma-cases () -> str
+  (cat
+    (w/line "ecma regex"
+      (w/each ecma-case
+        (list (cons "^[a-z]+$" "abc") (cons "\\d+" "a12b") (cons "\\s+" (cat "a" (w/utf8 (list 160)) "b"))
+              (cons "." (cat "a" (w/utf8 (list 233 128512 10 8232)) "b"))
+              (cons "[^a]" (cat "a" (w/utf8 (list 233)) "b")) (cons "[\\w-]+" "a-1 !")
+              (cons "(?<year>\\d{4})-(?<m>\\d{2})" "2026-12") (cons "\\x41\\u00e9" (cat "A" (w/utf8 (list 233))))
+              (cons "\\ud83d\\ude00" (w/utf8 (list 128512))) (cons "a$" "a\n") (cons "[\\d.]+" "1.5")
+              (cons "(?:ab|a)+c" "abac") (cons "\\W+" (cat "! " (w/utf8 (list 233)))))))
+    (w/line "ecma errors"
+      (w/each (lambda ((p str)) -> any (fmt/ecma-to-regex p))
+        (list "(?=a)" "(a)\\1" "\\p{L}" "(?<1a>x)" "[" "(" "\\u12" "\\ud83d" "a{2,1}" (s/repeat "a" 65537))))
+    (w/line "format regex"
+      (w/each (lambda ((p str)) -> any (list (fmt/format-check "regex" p) (fmt/format-known? "regex") (fmt/format-code "regex")))
+        (list "^a+$" "(" "\\p{L}" "")))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (byte-cases) (long-cases) (js-cases) (ecma-cases))))

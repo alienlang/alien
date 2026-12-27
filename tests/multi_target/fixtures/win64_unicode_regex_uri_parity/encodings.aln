@@ -1,0 +1,136 @@
+;;; Byte encodings for win64_unicode_regex_uri_parity_test.aln.
+;;; Every length up to 130 prints in full, which covers each remainder and each short loop, and the sizes
+;;; around the lookup-table thresholds follow as digests. Punycode lives with the URI cases.
+
+(import base64 :as b64)
+(import bech32 :as be)
+(import os.vault_abi :as vlt)
+(import pdf_filter :as pf)
+(import result :as res)
+(import str :as s)
+(import ur_show :as w)
+(import webauth :as wa)
+
+;; One input through every codec, each encoding decoded back beside it.
+(def- codecs ((x str)) -> any
+  (list (b64/base64-encode x) (b64/base64-decode (b64/base64-encode x))
+        (b64/base64url-encode x) (b64/base64url-decode (b64/base64url-encode x))
+        (b64/base64url-nopad-encode x) (b64/base64url-nopad-decode (b64/base64url-nopad-encode x))
+        (b64/base64-encode-ct x) (b64/base64-decode-ct (b64/base64-encode-ct x))
+        (wa/base32-encode x) (match (wa/base32-encode x) ((res/Ok y) (wa/base32-decode y)) ((res/Err e) e))
+        (s/bytes-to-hex x) (s/hex-to-bytes (s/bytes-to-hex x))
+        (pf/asciihex-encode x) (pf/asciihex-decode (pf/asciihex-encode x) 1048576)
+        (pf/ascii85-encode x) (pf/ascii85-decode (pf/ascii85-encode x) 1048576)))
+
+;; Inputs of each length from n on, cut from one generated buffer.
+(def- lengths ((buf str) (n i64) (acc (list any))) -> (list any)
+  (if (fx> n 130) (reverse acc)
+    (lengths buf (fx+ n 1) (cons (list n (codecs (sub buf 0 n))) acc))))
+
+;; RFC 4648 vectors, then lengths, alphabets and malformed text.
+(def- codec-cases () -> str
+  (cat
+    (w/check "base64 rfc" (w/each (lambda ((x str)) -> any (b64/base64-encode x)) (list "" "f" "fo" "foo" "foob" "fooba" "foobar"))
+      (cat "0: -> 0:; 1:f -> 4:Zg==; 2:fo -> 4:Zm8=; 3:foo -> 4:Zm9v; 4:foob -> 8:Zm9vYg==; "
+           "5:fooba -> 8:Zm9vYmE=; 6:foobar -> 8:Zm9vYmFy; "))
+    (w/check "base32 rfc" (wa/base32-encode "foobar") (res/Ok "MZXW6YTBOI======"))
+    (w/check "base32 rfc short" (wa/base32-encode "f") (res/Ok "MY======"))
+    (w/check "hex" (s/bytes-to-hex (w/raw (list 0 15 16 255))) "000f10ff")
+    (w/line "codec lengths" (lengths (w/bytes-of 42 130) 0 nil))
+    (w/line "codec every byte"
+      (let ((all (bytes-from 0 256 (strbuf-new 256))))
+        (list (codecs all) (codecs (bytes-from 255 256 (strbuf-new 1))) (codecs (s/repeat (w/raw (list 255)) 99))
+              (codecs (s/repeat (w/raw (list 0)) 99)) (codecs "The quick brown fox jumps over the lazy dog"))))
+    (w/digest-line "codec large"
+      (w/each (lambda ((n i64)) -> any (list n (codecs (w/bytes-of 9 n))))
+        (list 131 255 256 511 512 1023 1024 1535 1536 2047 2048 2049 4096 65535 65536 262144)))
+    (w/line "base64 errors"
+      (w/each (lambda ((x str)) -> any
+                (list (b64/base64-decode x) (b64/base64url-decode x) (b64/base64url-nopad-decode x) (b64/base64-decode-ct x)))
+        (list "" "Zg==" "Zg" "Zg=" "Zg===" "Zh==" "Zm9=" "Zm9vYg==" "Zm9vYg" "Zm9v\n" "Zm9v\r\n"
+              "Zm 9v" "Zm9*" "====" "A" "AB" "ABC" "ABCD" "AB=C" "+/+/ " "-_-_" "_-_-"
+              (cat "Zm9v" (w/raw (list 0))) (w/raw (list 255 255 255 255)) "Zm9vYmFy=" "Zm9vYmF")))
+    (w/line "base32 and hex errors"
+      (w/each (lambda ((x str)) -> any
+                (list (wa/base32-decode x) (s/hex-to-bytes x) (vlt/vlt-base32-normalize x)
+                      (pf/asciihex-decode x 1024) (pf/ascii85-decode x 1024)))
+        (list "" "MY======" "my======" "MY" "MZXW6===" "MZXW6YQ=" "MZXW6YTB" "MZXW6YTBOI======"
+              "0189" "MY======\n" "JBSWY3DPEBLW" "jbsw-y3dp eblw" "JBSWY3DPEBLW====" "00ff" "00FF" "0"
+              "0g" "0x00" "00 0f" "0123456789abcdef>" "01234>" "zz>" "<~9jqo^~>" "9jqo^" "z" "zzzzz"
+              "uuuuu" "uuuu" "!!!!!" "s8W-!" (cat "AB" (w/raw (list 0))))))
+    (w/line "codec caps"
+      (list (wa/base32-encode (s/repeat "a" 40961)) (wa/base32-decode (s/repeat "A" 65544))
+            (pf/asciihex-decode (pf/asciihex-encode (w/bytes-of 1 1000)) 10)
+            (pf/ascii85-decode (pf/ascii85-encode (w/bytes-of 1 1000)) 10)
+            (pf/asciihex-decode "4142>" 0) (pf/ascii85-decode "9jqo^" -1)
+            (wa/base32-encode 42) (wa/base32-decode 42) (s/hex-to-bytes 42)))))
+
+;; Bytes from lo to hi, exclusive.
+(def- bytes-from ((lo i64) (hi i64) (out !strbuf)) -> str
+  (if (fx>= lo hi) (strbuf-to-str out) (bytes-from (fx+ lo 1) hi (strbuf-push-byte! out lo))))
+
+;; PEM bodies, where a Windows editor would have written CRLF.
+(def- pem-cases () -> str
+  (cat
+    (w/check "pem label" (list (b64/pem-secret-label? "PRIVATE KEY") (b64/pem-secret-label? "RSA PRIVATE KEY")
+                               (b64/pem-secret-label? "CERTIFICATE")) (list t t nil))
+    (w/line "pem bodies"
+      (w/each (lambda ((n i64)) -> any
+                (let* ((raw (w/bytes-of 4 n)) (body (strbuf-to-str (b64/base64-encode-pem-into! raw (strbuf-new 64))))
+                       (doc (cat "-----BEGIN TEST-----\n" body "-----END TEST-----\n"))
+                       (crlf (s/replace-all doc "\n" "\r\n")))
+                  (list n body (strbuf-to-str (b64/base64-encode-pem-ct-into! raw (strbuf-new 64)))
+                        (b64/base64-decode-pem-into! doc 21 (strbuf-new 64))
+                        (b64/base64-decode-pem-into! crlf 22 (strbuf-new 64))
+                        (b64/base64-decode-pem-into! doc 0 (strbuf-new 64))
+                        (b64/base64-decode-pem-into! doc -1 (strbuf-new 64)))))
+        (list 0 1 3 47 48 49 96 100 500)))))
+
+;; A decoded Bech32 value in full.
+(def- be-of ((r (res/Result be/Bech32Decoded str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok d) (list (be/bech32decoded-hrp d) (be/bech32decoded-data d) (be/bech32decoded-encoding d)))))
+
+;; BIP-173 and BIP-350, published vectors first.
+(def- bech-cases () -> str
+  (cat
+    (w/check "bech32 vector" (be/bech32-encode "a" (w/raw nil)) (res/Ok "a12uel5l"))
+    (w/check "bech32m vector" (be/bech32m-encode "a" (w/raw nil)) (res/Ok "a1lqfn3a"))
+    (w/check "bech32 max90" (match (be/bech32-decode "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j") ((res/Ok d) (len (be/bech32decoded-data d))) ((res/Err e) -1)) 82)
+    (w/check "bech32 p2wsh" (match (be/bech32-decode "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3") ((res/Ok d) (be/bech32decoded-hrp d)) ((res/Err e) e)) "bc")
+    (w/line "bech32 limits" (list (be/bech32-default-max-len) (be/bech32-hard-max-len) (be/bech32-polymod "a")))
+    (w/line "bech32 decode"
+      (w/each (lambda ((x str)) -> any
+                (list (be-of (be/bech32-decode x)) (be-of (be/bech32m-decode x)) (be-of (be/bech32-decode-any x))
+                      (be-of (be/bech32-decode-bytes x)) (be-of (be/bech32m-decode-bytes x))
+                      (be-of (be/bech32-decode-limit x 10)) (be-of (be/bech32-decode-any-limit x 1000))))
+        (list "a12uel5l" "A12UEL5L" "A1LQFN3A" "a1lqfn3a"
+              "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs"
+              "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw"
+              "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j"
+              "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w"
+              "?1ezyfcl" "a12UEL5L" "a12uel5m" "1pzry9x0s0muk" "x1b4n0q5v" "li1dgmt3" "de1lg7wt"
+              "A1G7SGD8" "10a06t8" "1qzzfhee" "" "a1" "a12uel5l\r\n" "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4"
+              "bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3")))
+    (w/line "bech32 encode"
+      (w/each (lambda ((n i64)) -> any
+                (let ((raw (w/bytes-of 6 n)))
+                  (list n (be/bech32-encode-bytes "test" raw) (be/bech32m-encode-bytes "test" raw)
+                        (be/bech32-encode-bytes-upper "test" raw) (be/bech32m-encode-bytes-upper "test" raw)
+                        (match (be/bech32-encode-bytes "test" raw) ((res/Ok y) (be-of (be/bech32-decode-bytes y))) ((res/Err e) e))
+                        (be/bech32-encode-limit "test" raw 10) (be/bech32-encode-upper-limit "test" raw 1000)
+                        (be/bech32m-encode-limit "test" raw 1000) (be/bech32m-encode-upper-limit "test" raw 10))))
+        (list 0 1 2 5 20 32 50 100)))
+    (w/line "bech32 convert"
+      (w/each (lambda ((c (vec i64))) -> any
+                (be/bech32-convert-bits (w/bytes-of 8 (at c 0)) (at c 1) (at c 2) (fx= (at c 3) 1)))
+        (list (vec 10 8 5 1) (vec 10 8 5 0) (vec 16 5 8 0) (vec 16 5 8 1) (vec 0 8 5 1) (vec 5 0 5 1)
+              (vec 5 8 0 1) (vec 5 9 5 1) (vec 100 8 5 1))))
+    (w/line "bech32 errors"
+      (w/each (lambda ((h str)) -> any (list (be/bech32-encode h "ab") (be/bech32-encode-bytes h "ab")))
+        (list "" "A" "a b" (w/raw (list 31)) (s/repeat "a" 84) "test1" (w/utf8 (list 233)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (codec-cases) (pem-cases) (bech-cases))))

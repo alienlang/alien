@@ -1,0 +1,211 @@
+;;; Versions, ranges, resolution and UUID text for win64_unicode_regex_uri_parity_test.aln.
+;;; The library has no UUID generator, so this covers what exists: formatting sixteen bytes and checking the
+;;; text form, including the published v4, v5 and v7 examples. Inventing a generator here would test the fixture.
+
+(import binfmt_wire :as wire)
+(import devtools.semver :as sv)
+(import jsonschema_format :as fmt)
+(import result :as res)
+(import str :as s)
+(import ur_show :as w)
+
+;; Versions that span the ordering rules, shared by the matrix and the ranges.
+(def- versions () -> (list str)
+  (list "0.0.0" "0.0.0-0" "0.0.3" "0.0.4" "0.2.3" "0.2.9" "0.3.0" "1.0.0-alpha" "1.0.0-alpha.1"
+        "1.0.0-alpha.beta" "1.0.0-beta" "1.0.0-beta.2" "1.0.0-beta.11" "1.0.0-rc.1" "1.0.0"
+        "1.0.0+build.5" "1.0.0+other" "1.2.3" "1.2.3-beta.2" "1.2.3-beta.3" "1.2.4-alpha"
+        "1.5.0" "1.9.9" "2.0.0-0" "2.0.0" "2.5.0" "10.20.30" "1.0.0-0.3.7" "1.0.0-x-y-z.-"
+        "1.0.0-alpha+001" "1.0.0+21AF26D3---117B344092BD" "1152921504606846975.0.0"
+        "0.1152921504606846975.0" "0.0.1152921504606846975" "1.0.0-99999999999999999999"
+        "1.0.0-100000000000000000000"))
+
+;; A parsed version in full, with its bumps.
+(def- version-of ((x str)) -> any
+  (match (sv/semver-parse x)
+    ((res/Err e) (list (sv/semver-valid? x) (res/Err e)))
+    ((res/Ok v) (list (sv/semver-valid? x) (sv/semver-format v) (sv/semver-major v) (sv/semver-minor v)
+                      (sv/semver-patch v) (sv/semver-pre v) (sv/semver-build v)
+                      (fmt-of (sv/semver-bump-major v)) (fmt-of (sv/semver-bump-minor v)) (fmt-of (sv/semver-bump-patch v))))))
+
+;; A version result as text.
+(def- fmt-of ((r (res/Result sv/SemVer str))) -> any
+  (match r ((res/Ok v) (sv/semver-format v)) ((res/Err e) (res/Err e))))
+
+;; Parsing, ordering and bumps.
+(def- version-cases () -> str
+  (cat
+    (w/check "semver spec ordering"
+      (let ((chain (list "1.0.0-alpha" "1.0.0-alpha.1" "1.0.0-alpha.beta" "1.0.0-beta" "1.0.0-beta.2"
+                         "1.0.0-beta.11" "1.0.0-rc.1" "1.0.0")))
+        (adjacent chain))
+      (list -1 -1 -1 -1 -1 -1 -1))
+    (w/check "semver build is not precedence"
+      (sv/semver-cmp (w/must (sv/semver-parse "1.0.0+b")) (w/must (sv/semver-parse "1.0.0+a"))) 0)
+    (w/line "semver max" (sv/semver-max-component))
+    (w/line "semver versions" (w/each version-of (versions)))
+    (w/line "semver errors"
+      (w/each version-of
+        (list "" "1" "1.2" "1.2.3.4" "01.2.3" "1.02.3" "v1.2.3" "1.2.3-" "1.2.3+" "1.2.3-01"
+              "1.2.3-a..b" "1.2.3-a_b" "1.2.3\r\n" " 1.2.3" "1.2.3 " "1.2.x" "-1.2.3" "1152921504606846976.0.0"
+              "99999999999999999999.0.0" "1.2.3-00" (cat "1.2.3-" (s/repeat "a" 300)) "1.2.3+b..c")))
+    (w/digest-line "semver order matrix"
+      (w/each (lambda ((a str)) -> any
+                (let ((x (w/must (sv/semver-parse a))))
+                  (w/each (lambda ((b str)) -> any
+                            (let ((y (w/must (sv/semver-parse b))))
+                              (list (sv/semver-cmp x y) (sv/semver-eq? x y) (sv/semver-lt? x y))))
+                    (versions))))
+        (versions)))))
+
+;; Comparisons of neighbouring versions.
+(def- adjacent ((xs (list str))) -> (list i64)
+  (if (null (cdr xs)) nil
+    (cons (sv/semver-cmp (w/must (sv/semver-parse (car xs))) (w/must (sv/semver-parse (car (cdr xs)))))
+          (adjacent (cdr xs)))))
+
+;; Requirements in both flavors, against every version.
+(def- reqs () -> (list str)
+  (list "*" "x" "1" "1.2" "1.2.3" "=1.2.3" "^1.2.3" "^0.2.3" "^0.0.3" "^0.0.0" "~1.2.3" "~1.2" "~1"
+        ">=1.0.0 <2.0.0" ">1.2.3-alpha <1.2.3" "<1.2.3" "<=1.2.3-beta" "1.2.x" "1.x" "1.2.*"
+        "1.2.3 - 2.0.0-rc.1" "1.2.3 - 2" "^1.2 || ^2.0" ">=1.0.0-rc.1" "* || >=3.0.0-pre"
+        "<0.0.0-0" ">2.0.0 <2.0.1-0" ">=1.2.0, <1.5.0" "^1.2.3-beta.2" "1.2.3+build"
+        ">1152921504606846975.1152921504606846975.1152921504606846975" ">=0.0.0-0" "0.0.0 - 9.9.9"))
+
+;; One requirement: canonical text in both flavors, what it admits, and its best candidate.
+(def- req-of ((x str)) -> any
+  (let ((one (lambda ((r (res/Result sv/SemVerReq str))) -> any
+               (match r
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok q) (list (sv/semver-req-format q) (sv/semver-req-satisfiable? q)
+                                   (w/show (sv/semverreq-sets q))
+                                   (w/each (lambda ((v str)) -> any (list (sv/semver-matches? q (w/must (sv/semver-parse v)))
+                                                                          (sv/semver-satisfies? v x)))
+                                     (versions))
+                                   (match (sv/semver-max-satisfying q (parsed (versions)))
+                                     ((res/Some v) (sv/semver-format v)) ((res/None) nil))))))))
+    (list (one (sv/semver-req-parse x)) (one (sv/semver-req-parse-cargo x)))))
+
+;; Parsed versions.
+(def- parsed ((xs (list str))) -> (list sv/SemVer)
+  (if (null xs) nil (cons (w/must (sv/semver-parse (car xs))) (parsed (cdr xs)))))
+
+;; Ranges, intersections and the requirements that must not parse.
+(def- req-cases () -> str
+  (cat
+    (w/check "semver cargo bare is caret" (sv/semver-req-format (w/must (sv/semver-req-parse-cargo "1.2.3"))) ">=1.2.3 <2.0.0-0")
+    (w/check "semver caret zero" (list (sv/semver-satisfies? "0.0.3" "^0.0.3") (sv/semver-satisfies? "0.0.4" "^0.0.3")) (list t nil))
+    (w/line "semver requirements" (w/each req-of (reqs)))
+    (w/line "semver intersections"
+      (w/each (lambda ((a str)) -> any
+                (w/each (lambda ((b str)) -> any
+                          (match (sv/semver-req-intersect (w/must (sv/semver-req-parse a)) (w/must (sv/semver-req-parse b)))
+                            ((res/Ok q) (list (sv/semver-req-format q) (sv/semver-req-satisfiable? q)))
+                            ((res/Err e) (res/Err e))))
+                  (list "^1.2" "<1.5 || >=1.8.0" "*" "<0.0.0-0" ">=1.0.0-rc.1" "~1.5" "=1.5.0")))
+        (list "^1.2" "<1.5 || >=1.8.0" "*" ">=1.0.0-rc.1 <2" "0.0.0 - 9.9.9")))
+    (w/line "semver req errors"
+      (w/each (lambda ((x str)) -> any (list (sv/semver-req-parse x) (sv/semver-req-parse-cargo x)))
+        (list "" "   " "||" "1.0.0 ||" "|| 1.0.0" ">=1.0.0," "v1.2.3" ">=" ">=*" "^*" "~x" "1.x.3"
+              "1.2-alpha" "1.2.3 -" "1.2.3 - 2 - 3" "~>1.2" "1.2.3|2" "> = 1.2.3" "a" "^1.2\n"
+              (cat ">=1.0.0" (s/repeat " " 4090)) (s/repeat ">=0.0.0 " 257) "1.2.3\r\n|| 2")))))
+
+;; A registry whose first choices do not work, so the resolver has to back out of them.
+(def- registry () -> (list sv/DepPackage)
+  (list (sv/make-deppackage "app" (list (sv/make-depversion "2.0.0" (list (cons "lib" "^2") (cons "ui" "*")))
+                                        (sv/make-depversion "1.0.0" (list (cons "lib" ">=1 <2")))))
+        (sv/make-deppackage "lib" (list (sv/make-depversion "2.3.0" (list (cons "base" "^2")))
+                                        (sv/make-depversion "1.9.1" (list (cons "base" "^1")))
+                                        (sv/make-depversion "1.9.0" nil)))
+        (sv/make-deppackage "ui" (list (sv/make-depversion "1.0.0" (list (cons "lib" "~1.9")))))
+        (sv/make-deppackage "base" (list (sv/make-depversion "2.0.0" nil) (sv/make-depversion "1.4.0" nil)
+                                         (sv/make-depversion "1.4.0-rc.1" nil)))
+        (sv/make-deppackage "cycle-a" (list (sv/make-depversion "1.0.0" (list (cons "cycle-b" "^1")))))
+        (sv/make-deppackage "cycle-b" (list (sv/make-depversion "1.0.0" (list (cons "cycle-a" "^1")))))))
+
+;; Resolution, verification of good and tampered locks, and the caps.
+(def- dep-cases () -> str
+  (let* ((reg (registry)) (roots (list (cons "app" "*") (cons "ui" "1")))
+         (lock (w/must (sv/dep-resolve reg roots))))
+    (cat
+      (w/check "semver resolution" lock (map "app" "1.0.0" "base" "1.4.0" "lib" "1.9.1" "ui" "1.0.0"))
+      (w/line "semver resolve"
+        (list (sv/dep-default-opts) lock (sv/dep-verify-solution reg roots lock)
+              (sv/dep-resolve reg (list (cons "app" "2"))) (sv/dep-resolve reg (list (cons "app" "^9")))
+              (sv/dep-resolve reg (list (cons "missing" "*"))) (sv/dep-resolve reg (list (cons "cycle-a" "*")))
+              (sv/dep-resolve reg nil) (sv/dep-resolve nil roots)
+              (sv/dep-resolve-opts reg roots (sv/make-depopts 200000 10000 100000 t))
+              (sv/dep-resolve-opts reg roots (sv/make-depopts 1 10000 100000 nil))
+              (sv/dep-resolve-opts reg roots (sv/make-depopts 200000 1 100000 nil))
+              (sv/dep-resolve-opts reg roots (sv/make-depopts 200000 10000 1 nil))
+              (sv/dep-resolve-opts reg roots (sv/make-depopts -1 10 10 nil))
+              (sv/dep-resolve (list (sv/make-deppackage "a" (list (sv/make-depversion "1.0.0" nil)
+                                                                  (sv/make-depversion "1.0.0" nil))))
+                (list (cons "a" "*")))
+              (sv/dep-resolve (list (sv/make-deppackage "a" (list (sv/make-depversion "bad" nil)))) (list (cons "a" "*")))))
+      (w/line "semver verify locks"
+        (w/each (lambda ((m (map str str))) -> any
+                  (list (sv/dep-verify-solution reg roots m)
+                        (sv/dep-verify-solution-opts reg roots m (sv/dep-default-opts))))
+          (list lock (map) (put lock "lib" "2.3.0") (put lock "extra" "1.0.0") (put lock "app" "9.9.9")
+                (map "app" "1.0.0") (put lock "lib" "bad"))))
+      (w/digest-line "semver wide registry"
+        (let ((wide (wide-registry 0 nil)))
+          (list (sv/dep-resolve wide (list (cons "p0" "*")))
+                (sv/dep-resolve wide (list (cons "p0" "*") (cons "p39" "=1.0.0")))))))))
+
+;; A chain of forty packages, each in three versions.
+(def- wide-registry ((i i64) (acc (list sv/DepPackage))) -> (list sv/DepPackage)
+  (if (fx>= i 40) (reverse acc)
+    (let ((next (if (fx>= i 39) nil (list (cons (cat "p" (str (fx+ i 1))) "^1")))))
+      (wide-registry (fx+ i 1)
+        (cons (sv/make-deppackage (cat "p" (str i))
+                (list (sv/make-depversion "1.2.0" next) (sv/make-depversion "1.1.0" next)
+                      (sv/make-depversion "1.0.0" next) (sv/make-depversion "2.0.0-rc.1" next)))
+              acc)))))
+
+;; UUID text from bytes and back through the format checker.
+(def- uuid-cases () -> str
+  (cat
+    (w/check "uuid v4 text" (wire/format-uuid (w/raw (list 145 145 8 247 82 209 67 32 155 172 248 71 219 65 72 168)) 0)
+      "919108f7-52d1-4320-9bac-f847db4148a8")
+    (w/check "uuid v5 text" (wire/format-uuid (w/raw (list 46 214 101 125 233 39 86 139 149 225 38 101 168 174 166 162)) 0)
+      "2ed6657d-e927-568b-95e1-2665a8aea6a2")
+    (w/check "uuid v7 text" (wire/format-uuid (w/raw (list 1 127 34 226 121 176 124 195 152 196 220 12 12 7 57 143)) 0)
+      "017f22e2-79b0-7cc3-98c4-dc0c0c07398f")
+    (w/check "uuid nil" (wire/format-uuid (s/repeat (w/raw (list 0)) 16) 0) "00000000-0000-0000-0000-000000000000")
+    (w/line "uuid bytes"
+      (w/each (lambda ((bs str)) -> any
+                (list (wire/format-uuid bs 0) (wire/format-uuid (cat "xx" bs "yy") 2) (wire/format-uuid bs 1)
+                      (wire/format-uuid bs -1) (wire/format-uuid bs 16)
+                      (fmt/format-check "uuid" (wire/format-uuid bs 0))))
+        (list (s/repeat (w/raw (list 0)) 16) (s/repeat (w/raw (list 255)) 16)
+              (w/raw (list 145 145 8 247 82 209 67 32 155 172 248 71 219 65 72 168))
+              (w/raw (list 46 214 101 125 233 39 86 139 149 225 38 101 168 174 166 162))
+              (w/raw (list 1 127 34 226 121 176 124 195 152 196 220 12 12 7 57 143))
+              (w/raw (list 248 29 79 174 125 236 17 208 167 101 0 160 201 30 107 246))
+              (w/bytes-of 3 16) (w/bytes-of 5 15) (w/bytes-of 7 32) "")))
+    (w/line "uuid format"
+      (w/each (lambda ((x str)) -> any (list (fmt/format-check "uuid" x) (fmt/format-known? "uuid") (fmt/format-code "uuid")
+                                             (fmt/format-check-code (fmt/format-code "uuid") x)))
+        (list "919108f7-52d1-4320-9bac-f847db4148a8" "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+              "017f22e2-79b0-7cc3-98c4-dc0c0c07398f" "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"
+              "00000000-0000-0000-0000-000000000000" "ffffffff-ffff-ffff-ffff-ffffffffffff"
+              "919108F7-52D1-4320-9BAC-F847DB4148A8" "{919108f7-52d1-4320-9bac-f847db4148a8}"
+              "919108f752d143209bacf847db4148a8" "919108f7-52d1-4320-9bac-f847db4148a"
+              "919108f7-52d1-4320-9bac-f847db4148a82" "919108fg-52d1-4320-9bac-f847db4148a8"
+              "919108f7_52d1-4320-9bac-f847db4148a8" "919108f7-52d1-8320-9bac-f847db4148a8"
+              "919108f7-52d1-4320-4bac-f847db4148a8" "" "urn:uuid:919108f7-52d1-4320-9bac-f847db4148a8"
+              (cat "919108f7-52d1-4320-9bac-f847db4148a8\r\n"))))
+    (w/digest-line "uuid generated"
+      (w/each (lambda ((seed i64)) -> any
+                (let ((bs (w/bytes-of seed 160))) (uuids bs 0 nil)))
+        (list 1 2 3 5 8)))))
+
+;; UUID text for each sixteen bytes from i on.
+(def- uuids ((bs str) (i i64) (acc (list any))) -> (list any)
+  (if (fx> (fx+ i 16) (len bs)) (reverse acc)
+    (uuids bs (fx+ i 16) (cons (list (wire/format-uuid bs i) (fmt/format-check "uuid" (wire/format-uuid bs i))) acc))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (version-cases) (req-cases) (dep-cases) (uuid-cases))))
