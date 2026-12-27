@@ -1,0 +1,153 @@
+;;; Protocol Buffers wire, schema and checked-validator cases for win64_wire_schema_diff_parity_test.aln.
+
+(import data.protobuf :as pb)
+(import proto_checked :as pc)
+(import result :as res)
+(import ws_show :as w)
+
+;; Hex of an encoding, keeping the error when there is one.
+(def- wire-hex ((r (res/Result str str))) -> any (match r ((res/Ok b) (w/hex b)) ((res/Err e) (res/Err e))))
+
+;; A schema with every scalar kind, repeated and packed fields, maps, a oneof, optional presence, enums and nesting.
+(def- schema-text () -> str
+  (cat "// parity schema\nsyntax = \"proto3\";\npackage t;\n"
+    "message All {\n int32 i32 = 1; int64 i64 = 2; uint32 u32 = 3; uint64 u64 = 4; sint32 s32 = 5; sint64 s64 = 6;\n"
+    " bool b = 7; fixed32 f32 = 8; fixed64 f64 = 9; sfixed32 sf32 = 10; sfixed64 sf64 = 11;\n"
+    " float fl = 12; double db = 13; string s = 14; bytes by = 15; E e = 16; Sub sub = 17;\n"
+    " repeated int32 ri32 = 18; repeated sint64 rs64 = 19 [packed = false]; repeated double rdb = 20;\n"
+    " repeated string rs = 21; repeated Sub rsub = 22; map<int32, string> mis = 23; map<string, Sub> msub = 24;\n"
+    " map<bool, int32> mb = 25; optional int32 oi = 28;\n oneof o { string os = 29; Sub osub = 30; int64 oi64 = 31; }\n"
+    " repeated fixed32 rf32 = 32; repeated E re = 33; reserved 40 to 45, 50; reserved \"gone\";\n}\n"
+    "message Sub { int32 a = 1; repeated int32 r = 2; Sub next = 3; string name = 4; }\n"
+    "enum E { E0 = 0; E1 = 1; ENEG = -1; }\nmessage Node { Node child = 1; int32 v = 2; map<int32, Node> kids = 3; }\n"
+    "message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid = 1; Mid.In direct = 2; .t.E e = 3; }\n"))
+
+;; Raw records of hex, or the error.
+(def- raw-case ((h str)) -> any
+  (match (pb/pb-parse-fields (w/unhex h))
+    ((res/Ok fs) (vec fs (wire-hex (pb/pb-encode-fields fs))))
+    ((res/Err e) (res/Err e))))
+
+;; Varints to ten bytes, ZigZag edges, tags, packed fields and raw records of every wire type.
+(def- raw-cases () -> str
+  (let ((ints (list 0 1 127 128 300 16383 16384 536870911 4294967295 4294967296 18446744073709551615)))
+    (cat (w/check "varint 300" (w/hex (pb/pb-encode-varint (w/must (pb/pb-u64-from-int 300)))) "ac02")
+      (w/line "varints" (w/each (lambda ((n int)) -> any
+                                   (match (pb/pb-u64-from-int n)
+                                     ((res/Ok u) (let ((b (pb/pb-encode-varint u)))
+                                                   (vec (w/hex b) (pb/pb-varint-size u) (pb/pb-decode-varint b 0) (pb/pb-u64-to-udec u) (pb/pb-u64-to-sdec u)
+                                                     (pb/pb-u64-to-i64 u) (pb/pb-zigzag64-decode (pb/pb-zigzag64-encode u)) (pb/pb-zigzag64-encode u))))
+                                     ((res/Err e) e)))
+                           (append ints (list -1 18446744073709551616))))
+      (w/line "zigzag32" (w/each (lambda ((n i64)) -> any (vec (pb/pb-zigzag32-encode n) (pb/pb-zigzag32-decode (pb/pb-zigzag32-encode n))))
+                            (list 0 -1 1 -2 2 -2147483648 2147483647)))
+      (w/line "varint bytes" (w/each (lambda ((h str)) -> any (pb/pb-decode-varint (w/unhex h) 0))
+                                (list "00" "8000" "8001" "ffffffffffffffffff01" "ffffffffffffffffff7f" "ffffffffffffffffffff01" "80" "" "8080808080808080808000")))
+      (w/line "tags" (w/each (lambda ((n i64)) -> any (vec (wire-hex (pb/pb-encode-tag n 0)) (wire-hex (pb/pb-encode-tag n 2)) (wire-hex (pb/pb-encode-tag n 6))))
+                        (list 0 1 15 16 18999 19000 19999 20000 536870911 536870912)))
+      (w/line "raw records" (w/each raw-case (list "" "0801" "089601" "1203616263" "1d0000803f" "21000000000000f83f" "0b08010c" "0c" "0f" "0800"
+                                              "12056162" "8001" "ffffffff0f01" "f8ffffff0f01" "1200" "0a00" "1d00" "2100")))
+      (w/line "packed"
+        (let* ((us (list (w/must (pb/pb-u64-from-int 0)) (w/must (pb/pb-u64-from-int 300)) (w/must (pb/pb-u64-from-int 18446744073709551615))))
+               (fs (list 0.0 -0.0 1.5 1.0e300)))
+          (vec (wire-hex (pb/pb-pack-varints us)) (pb/pb-unpack-varints (w/must (pb/pb-pack-varints us)))
+            (wire-hex (pb/pb-pack-sint64 us)) (pb/pb-unpack-sint64 (w/must (pb/pb-pack-sint64 us)))
+            (wire-hex (pb/pb-pack-fixed64 us)) (pb/pb-unpack-fixed64 (w/must (pb/pb-pack-fixed64 us)))
+            (wire-hex (pb/pb-pack-sint32 (list 0 -1 2147483647 -2147483648))) (pb/pb-unpack-sint32 (w/unhex "0001feffffff0fffffffff0f"))
+            (wire-hex (pb/pb-pack-fixed32 (list 0 -1 4294967295))) (pb/pb-unpack-fixed32 (w/unhex "010203"))
+            (wire-hex (pb/pb-pack-double fs)) (pb/pb-unpack-double (w/must (pb/pb-pack-double fs)))
+            (wire-hex (pb/pb-pack-float fs)) (pb/pb-unpack-float (w/must (pb/pb-pack-float fs)))
+            (pb/pb-pack-varints (list 1)) (pb/pb-unpack-varints (w/unhex "80")) (pb/pb-valid-utf8? (w/utf8 (list 128512)))
+            (pb/pb-valid-utf8? (bytes-byte 192)) (pb/pb-f32-bits 1.5) (pb/pb-f32-from-bits 2143289345) (pb/pb-kind-name 3) (pb/pb-kind-name 99)))))))
+
+;; Apply field sets in order.
+(def- sets ((s pb/PbSchema) (m pb/PbMsg) (kvs (list (pair str pb/PbVal)))) -> (res/Result pb/PbMsg str)
+  (if (null kvs) (res/Ok m)
+    (match (pb/pb-set s m (car (car kvs)) (cdr (car kvs))) ((res/Ok m2) (sets s m2 (cdr kvs))) ((res/Err e) (res/Err e)))))
+
+;; A message through its deterministic and insertion-order bytes, its text form, fields and unknown fields.
+(def- msg-view ((s pb/PbSchema) (m pb/PbMsg)) -> any
+  (vec (pb/pb-msg-type m) (pb/pb-msg-size m) (wire-hex (pb/pb-encode-deterministic s m)) (wire-hex (pb/pb-encode-msg s m)) (pb/pb-to-text s m)
+    (pb/pb-msg-fields m) (pb/pb-msg-unknown m)))
+
+;; Decode hex as one message type under the given options.
+(def- decode-case ((s pb/PbSchema) (tn str) (o pb/PbOpts) (h str)) -> any
+  (match (pb/pb-decode-msg-opts s tn (w/unhex h) o) ((res/Ok m) (msg-view s m)) ((res/Err e) (res/Err e))))
+
+;; Schema-guided messages: every kind built through the setters, then wire bytes that merge, repeat, carry unknown
+;; fields and groups, or break the schema.
+(def- message-cases () -> str
+  (let* ((s (w/must (pb/pb-schema-parse (schema-text)))) (text (w/utf8 (list 99 97 102 233 128512))) (nul (cat "a" (bytes-byte 0) "\r\n" (bytes-byte 255)))
+         (sub (w/must (sets s (w/must (pb/pb-msg-new s "t.Sub")) (list (cons "a" (pb/PbInt -7)) (cons "r" (pb/pb-list (list (pb/PbInt 1) (pb/PbInt -1) (pb/PbInt 300))))
+                                                                   (cons "name" (pb/PbStr text))))))
+         (m0 (w/must (sets s (w/must (pb/pb-msg-new s "t.All"))
+                       (list (cons "s" (pb/PbStr text)) (cons "i32" (pb/PbInt -2147483648)) (cons "i64" (pb/pb-int64 -1)) (cons "u64" (pb/PbLong (pb/pb-u64 4294967295 4294967295)))
+                         (cons "s32" (pb/PbInt -2)) (cons "s64" (pb/pb-int64 -9223372036854775808)) (cons "b" (pb/PbBool t)) (cons "f32" (pb/PbInt 4294967295))
+                         (cons "sf64" (pb/pb-int64 -5)) (cons "fl" (pb/pb-float -0.0)) (cons "db" (pb/pb-double 1.1)) (cons "by" (pb/PbBytes nul))
+                         (cons "e" (pb/PbInt -1)) (cons "sub" (pb/PbMsgV sub)) (cons "ri32" (pb/pb-list (list (pb/PbInt 3) (pb/PbInt 270) (pb/PbInt 86942))))
+                         (cons "rs" (pb/pb-list (list (pb/PbStr "") (pb/PbStr text)))) (cons "oi" (pb/PbInt 0)) (cons "os" (pb/PbStr "one")) (cons "oi64" (pb/pb-int64 9))))))
+         (m1 (w/must (pb/pb-map-put s m0 "mis" (pb/PbInt 9) (pb/PbStr "nine"))))
+         (m2 (w/must (pb/pb-map-put s m1 "mis" (pb/PbInt -9) (pb/PbStr "minus"))))
+         (m3 (w/must (pb/pb-add s (w/must (pb/pb-map-put s m2 "msub" (pb/PbStr text) (pb/PbMsgV sub))) "rsub" (pb/PbMsgV sub))))
+         (wire (w/must (pb/pb-encode-deterministic s m3))))
+    (cat (w/line "schema" (vec (pb/pb-schema-message-names s) (pb/pb-schema-enum-names s) (pb/pb-schema-fields s "t.All") (pb/pb-schema-fields s "absent")
+                            (list (pb/pb-enum-name s "t.E" -1) (pb/pb-enum-name s "t.E" 7) (pb/pb-enum-value s "t.E" "ENEG") (pb/pb-enum-value s "t.E" "absent"))))
+      (w/check "message round trip" (pb/pb-msg-equal? s m3 (w/must (pb/pb-decode-msg s "t.All" wire))) t)
+      (w/line "message" (vec (msg-view s m3) (pb/pb-get s m3 "mis") (pb/pb-map-get s m3 "mis" (pb/PbInt -9)) (pb/pb-has s m3 "oi") (pb/pb-has s m3 "u32")
+                           (match (pb/pb-clear s m3 "oi") ((res/Ok x) (msg-view s x)) ((res/Err e) e))
+                           (match (pb/pb-merge-from-bytes s m3 (w/unhex "08077203616263")) ((res/Ok x) (msg-view s x)) ((res/Err e) e))))
+      (w/line "message wire"
+        (w/each (lambda ((h str)) -> any (decode-case s "t.All" (pb/pb-default-opts) h))
+          (list "" "0801" "08010802" "08ffffffffffffffffff01" "1001" "2001" "3801" "4002" "4801" "450000803f" "490100000000000000" "6100000000000008c0"
+            "7203616263" "7201c0" "7a04000102ff" "8001ffffffffffffffffff01" "8a010608011203010203" "920106038e029ea705" "920100" "980101980102"
+            "a201000000000000f83f" "ba01050802120162" "ba01050802120162ba01050802120163" "c00100" "ea0103616263f00109" "f80107" "880601" "900601"
+            "b9060102030405060708" "c20603616263" "0b08010c" "1200" "080180" "72056162")))
+      (w/line "message policies"
+        (vec (decode-case s "t.All" (pb/pbopts-with-reject-unknown (pb/pb-default-opts) t) "880601")
+          (decode-case s "t.All" (pb/pbopts-with-skip-groups (pb/pb-default-opts) t) "0b08010c0803")
+          (decode-case s "t.All" (pb/pbopts-with-max-fields (pb/pb-default-opts) 1) "08011002")
+          (decode-case s "t.All" (pb/pbopts-with-max-bytes (pb/pb-default-opts) 1) "0801")
+          (decode-case s "t.Node" (pb/pbopts-with-max-depth (pb/pb-default-opts) 2) "0a040a020a001001")
+          (decode-case s "t.Node" (pb/pb-default-opts) "0a040a020a001001") (decode-case s "absent" (pb/pb-default-opts) "0801")
+          (list (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes (pb/pb-default-opts) -5)) (pb/pbopts-max-depth (pb/pbopts-with-max-depth (pb/pb-default-opts) 9999))
+            (pb/pbopts-max-fields (pb/pb-default-opts)) (pb/pbopts-reject-unknown (pb/pb-default-opts)) (pb/pbopts-skip-groups (pb/pb-default-opts)))))
+      (w/line "message refused" (list (pb/pb-set s m3 "i32" (pb/PbStr "1")) (pb/pb-set s m3 "i32" (pb/PbInt 2147483648)) (pb/pb-set s m3 "s" (pb/PbStr (bytes-byte 192)))
+                                 (pb/pb-set s m3 "gone" (pb/PbInt 1)) (pb/pb-add s m3 "i32" (pb/PbInt 1)) (pb/pb-map-put s m3 "mis" (pb/PbStr "k") (pb/PbStr "v"))
+                                 (pb/pb-msg-new s "absent") (pb/pb-get s m3 "absent"))))))
+
+;; Schemas the parser accepts and the ones it refuses, with their diagnostics.
+(def- schema-cases () -> str
+  (w/line "schemas"
+    (w/each (lambda ((text str)) -> any
+              (match (pb/pb-schema-parse text)
+                ((res/Ok s) (vec (pb/pb-schema-message-names s) (pb/pb-schema-enum-names s) (pb/pb-schema-fields s "A") (pb/pb-schema-fields s "p.A")))
+                ((res/Err e) (res/Err e))))
+      (list "message A { int32 a = 1; }" "syntax = \"proto3\"; package p; message A { .p.B b = 1; } message B {}"
+        "message A { int32 a = 0x10; int32 b = 010; }" "syntax = \"proto2\"; message A {}" "message A {} syntax = \"proto3\";"
+        "message A { int32 a = 19000; }" "message A { int32 a = 1; string a = 2; }" "message A { int32 a = 1; string b = 1; }"
+        "message A { Missing a = 1; }" "message A { map<float, int32> a = 1; }" "enum E { A = 1; }"
+        "message A { reserved 2; int32 a = 2; }" "message A { oneof o { repeated int32 a = 1; } }"
+        "message A { optional int32 a = 1 [packed = true]; }" "syntax = \"proto3" "" "message {"
+        "message A {\r\n  // note\r\n  string s = 1; /* block */ bytes b = 2;\r\n}\r\n"))))
+
+;; The checked validator on the same bytes, with its encoders over affine byte vectors.
+(def- checked-cases () -> str
+  (let ((case (lambda ((h str)) -> any
+                (let* ((b (w/u8s (w/unhex h))) (n (u8-vec-len b)))
+                  (vec (pc/proto-validate-message b 0 n 1000 100000 100 nil nil nil) (pc/proto-validate-message b 0 n 1000 100000 100 t t nil)
+                    (pc/proto-validate-message b 0 n 1000 100000 100 t t t) (pc/proto-valid? b 0 n 2 8 t)
+                    (pc/proto-validate-checked b 0 n 1000 100000 100 t t nil) (pc/proto-scan-tag b 0 n t t) (pc/proto-scan-varint b 0 n t))))))
+    (cat (w/line "checked protobuf" (w/each case (list "0801" "088000" "1203616263" "0b08010c" "0f" "8001" "a0ad0101" "f8ffffff0f01" "12056162" "1d0000803f")))
+      (w/line "checked protobuf packed"
+        (let ((b (w/u8s (w/unhex "0102ac02ffffffff0f")))) (vec (pc/proto-validate-packed-varint b 0 (u8-vec-len b) 100 t) (pc/proto-validate-packed-varint b 0 (u8-vec-len b) 2 t)
+                                                             (pc/proto-validate-packed-fixed32 b 0 8) (pc/proto-validate-packed-fixed32 b 0 7)
+                                                             (pc/proto-validate-packed-fixed64 b 0 8) (pc/proto-validate-utf8 b 0 3))))
+      (w/line "checked protobuf encoders"
+        (vec (w/each (lambda ((n i64)) -> any (vec (pc/proto-varint-size 0 n) (pc/proto-encode-varint64-checked (u8-vec-make 10 0) 0 0 n)
+                                                (pc/proto-encode-tag-checked (u8-vec-make 5 0) 0 n 2 t) (pc/proto-field-valid? n t) (pc/proto-tag-size n 2 t)
+                                                (pc/proto-encode-zigzag64 n) (pc/proto-decode-zigzag64-checked n)))
+               (list 0 1 127 19000 536870911 536870912))
+          (pc/proto-encode-len-field-checked (u8-vec-make 16 0) 0 2 (w/u8s "abc") 0 3 t) (pc/proto-wire-valid? 3 nil) (pc/proto-wire-valid? 3 t))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (raw-cases) (message-cases) (schema-cases) (checked-cases))))

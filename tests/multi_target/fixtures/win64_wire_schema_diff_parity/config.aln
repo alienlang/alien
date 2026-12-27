@@ -1,0 +1,142 @@
+;;; TOML v1.0, YAML 1.2, strict JSON and environment configuration cases for
+;;; win64_wire_schema_diff_parity_test.aln. Alien has no INI, dotenv or Bencode module, so the
+;;; configuration formats it does ship are the ones covered here.
+
+(import data.yaml :as yaml)
+(import otel.env :as env)
+(import result :as res)
+(import sjson :as sj)
+(import toml :as toml)
+(import ws_show :as w)
+
+;; Parse TOML, format it canonically, parse that again and compare the documents.
+(def- toml-case ((src str)) -> any
+  (match (toml/toml-parse src)
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (match (toml/toml-format v)
+                  ((res/Err e) (vec v (res/Err e)))
+                  ((res/Ok text) (vec v text (match (toml/toml-parse text) ((res/Ok again) (toml/toml-equal? v again)) ((res/Err e) e))))))))
+
+;; A document using every TOML value kind and table shape.
+(def- toml-doc () -> str
+  (cat "title = \"Wire \\u00e9 \\U0001F600\"\n"
+    "big = 9223372036854775807\nsmall = -9223372036854775808\nhex = 0xDEADBEEF\noct = 0o755\nbin = 0b11010110\nunder = 1_000_000\n"
+    "pi = 3.141592653589793\nexp = 6.626e-34\nup = inf\ndown = -inf\nnan = nan\nneg = -0.0\nyes = true\n"
+    "offset = 1979-05-27T07:32:00.999999-08:00\nlocal = 1979-05-27 07:32:00.5\ndate = 2024-02-29\ntime = 23:59:59.999999999\n"
+    "path = 'C:\\Users\\name\\file.txt'\nunc = '\\\\server\\share'\nlit = '''\nraw \\n and \"quotes\"\n'''\n"
+    "multi = \"\"\"\n  line one \\\n     continued\n  line two\"\"\"\n"
+    "ints = [1, 2, 3,]\nmixed = [1, \"a\", 2.5, true, [[]], {x = 1}]\nempty = []\n"
+    "\"quoted key\" = 1\n'' = 2\n3.14 = \"pi key\"\na.b.c = 3\na.b.d = 4\n"
+    "[server.alpha]\nip = \"10.0.0.1\"\nports = [8000, 8001]\n[server.\"beta key\"]\nenabled = false\n"
+    "[[products]]\nname = \"one\"\nsku = 738594937\n[[products]]\n[[products]]\nname = \"three\"\n"
+    "[[products.parts]]\nid = 1\n[[products.parts]]\nid = 2\n[dog.\"tater.man\"]\ntype = \"pug\"\n"))
+
+;; TOML values, accessors, canonical formatting and the documents v1.0 refuses.
+(def- toml-cases () -> str
+  (let* ((doc (w/must (toml/toml-parse (toml-doc)))))
+    (cat (w/check "toml big integer" (toml/toml-get-int doc "big") (res/Some (toml/make-tomlint 9223372036854775807)))
+      (w/line "toml document" (toml-case (toml-doc)))
+      (w/line "toml access"
+        (vec (toml/toml-get-str doc "title") (toml/toml-get-float doc "neg") (toml/toml-get-bool doc "yes") (toml/toml-get-datetime doc "offset")
+          (toml/toml-get-array doc "ints") (toml/toml-get-table doc "server") (toml/toml-get-path doc (list "a" "b" "c"))
+          (toml/toml-get-path doc (list "server" "beta key" "enabled")) (toml/toml-get doc "absent") (toml/toml-get-int doc "title")
+          (match (toml/toml-get-int doc "small") ((res/Some n) (vec (toml/toml-int-str n) (toml/toml-int-hi n) (toml/toml-int-lo n))) ((res/None) nil))))
+      (w/line "toml documents"
+        (w/each toml-case
+          (list "" "# only a comment\n" "a = 1 # trailing\n" "a={b=1,c=[2,3],d={e='x'}}\n"
+            "x = 1979-05-27T00:32:00.999999Z\n" "x = 00:00:00\n" "x = 1e400\n" "x = 5e+22\n" "x = -2E-2\n" "x = 0.0\n"
+            "x = '\\u00e9'\n" "x = \"\\b\\t\\n\\f\\r\\\"\\\\\"\n" "x = '''a''b'''\n" "x = \"\"\"a\"\"b\"\"\"\n"
+            "a = [ { x = 1 },\n  { x = 2 } ]\n" "point = { x = 1, y = 2 }\n" "[x.y.z]\na=1\n[x]\nb=2\n"
+            "a=1\r\nb=2\r\n" (cat "s = \"\"\"\r\none\r\ntwo\"\"\"\r\n") "k = 'literal'\n'k2' = 1\n")))
+      (w/line "toml refused"
+        (w/each toml-case
+          (list "a = 1\na = 2\n" "a = 9223372036854775808\n" "a = -9223372036854775809\n" "a = 01\n" "a = 1__2\n" "a = _1\n" "a = 0x\n"
+            "a = 2023-02-29\n" "a = 24:00:00\n" "a = 1979-05-27T07:32:00+25:00\n" "a = \"\\x\"\n" "a = \"\\uD800\"\n" "a = \"unterminated\n"
+            "[a]\n[a]\n" "[a]\n[a.b]\nx=1\n[a]\n" "a = {b = 1}\na.c = 2\n" "a = 1\n[a]\n" "[[a]]\n[a]\n" "a = [1,]\nb\n" "a = nanx\n" "a = 1.2.3\n"
+            "a = True\n" "= 1\n" "a == 1\n" "a = 1 garbage\n" "[a\n" "a = {b = 1,}\n" "a = 'x\ny'\n"
+            (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "a = 1\n") "a = 1\rb = 2\n" "a = 0b2\n" "a.b = 1\na = 2\n")))
+      (w/line "toml built"
+        (let* ((dt (toml/toml-offset-datetime 2024 2 29 23 59 59 123456789 'pos 330))
+               (v (toml/toml-table (list (cons "z" (toml/toml-int64 4294967295 4294967295)) (cons "a" (toml/toml-str (cat "x" (bytes-byte 0) "\r\n")))
+                                     (cons "when" (toml/toml-datetime dt)) (cons "xs" (toml/toml-array (list (toml/toml-float -0.0) (toml/toml-bool nil))))
+                                     (cons "n" (toml/toml-table nil))))))
+          (vec (toml/toml-format v) (toml/toml-format-opts v 8) (toml/toml-datetime-format dt) (toml/toml-datetime-valid? dt)
+            (toml/toml-datetime-valid? (toml/toml-local-date 2023 2 29)) (toml/toml-local-time 1 2 3 4) (toml/toml-local-datetime 1 1 1 0 0 0 0)
+            (w/each (lambda ((s str)) -> any (toml/toml-int-from-str s)) (list "0" "-9223372036854775808" "9223372036854775808" "0x10" " 1" ""))
+            (list (toml/default-max-depth) (toml/max-parse-depth) (toml/default-max-keys) (toml/default-max-bytes) (toml/max-format-bytes))
+            (toml/toml-parse-opts "a={b={c={d=1}}}\n" (toml/make-tomlopts 2 100 1000))
+            (toml/toml-parse-opts "a=1\nb=2\nc=3\n" (toml/make-tomlopts 64 2 1000))
+            (toml/toml-parse-opts "a=1\n" (toml/make-tomlopts 64 100 2))))))))
+
+;; Parse YAML, emit it, parse that again, and bridge it to JSON.
+(def- yaml-case ((src str)) -> any
+  (match (yaml/yaml-parse src)
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (vec v (yaml/yaml-emit v) (yaml/yaml-to-json-str v)
+                  (match (yaml/yaml-emit v) ((res/Ok text) (match (yaml/yaml-parse text) ((res/Ok again) (yaml/yaml-equal? v again)) ((res/Err e) e))) ((res/Err e) e))))))
+
+;; YAML core schema scalars, anchors, block scalars, flow collections, streams and refusals.
+(def- yaml-cases () -> str
+  (let ((doc (cat "defaults: &defaults\n  retries: 3\n  tags: [wire, win64]\n"
+               "service:\n  <<: *defaults\n  name: caf" (w/utf8 (list 233)) "\n  path: C:\\Users\\name\n  ratio: 1.5e3\n  on: true\n  off: false\n"
+               "  nothing: ~\n  octal: 0o755\n  hex: 0xDEADBEEF\n  big: 1152921504606846975\n"
+               "text: |\n  line one\n  line two\nfolded: >-\n  one\n  two\n\n  three\nkept: |+\n  x\n\nquoted: \"a\\tb\"\nsingle: 'it''s'\n"
+               "list:\n  - - nested\n    - 2\n  - {flow: [1, 2], k: v}\n  - ? complex\n")))
+    (cat (w/line "yaml document" (yaml-case doc))
+      (w/check "yaml merge" (match (yaml/yaml-parse doc) ((res/Ok v) (yaml/yaml-get-path v (list "service" "retries"))) ((res/Err e) e)) (res/Some (yaml/YInt 3)))
+      (w/line "yaml scalars"
+        (w/each yaml-case
+          (list "null\n" "~\n" "true\n" "False\n" "yes\n" "on\n" "0\n" "-0\n" "0o17\n" "0x1F\n" "1_000\n" "1.0\n" ".inf\n" "-.Inf\n" ".NAN\n" "1e400\n"
+            "2024-02-29\n" "12:30\n" "'123'\n" "\"\\u00e9\\U0001F600\"\n" "plain words here\n" "a: 1 # comment\n" "- a\n- b\n" "{a: 1, b: [2, 3]}\n"
+            "a: &x 1\nb: *x\nc: *x\n" "a: !!str 123\n" "a: !!int '42'\n" "---\na: 1\n" "a:\n" "a: []\nb: {}\n"
+            "a: &x 1\nb: &x 2\nc: *x\n" "a: 0x\n"
+            "a: |\n    deep\n      deeper\n" "a: >\n  x\n\n  y\n" "a: 'C:\\work'\r\nb: 2\r\n")))
+      (w/line "yaml streams"
+        (vec (yaml/yaml-parse-all "---\na: 1\n---\nb: [2, 3]\n---\nplain\n")
+          (match (yaml/yaml-parse-all "---\na: 1\n---\nb: 2\n") ((res/Ok vs) (vec (yaml/yaml-emit-all vs)
+                                                                          (yaml/yaml-emit-all-opts vs (yaml/yaml-emit-opts-make 4 4096 t)))) ((res/Err e) e))
+          (yaml/yaml-parse "---\na: 1\n---\nb: 2\n") (yaml/yaml-from-json-str "{\"a\":[1,2.5,null,true],\"b\":\"x\"}")
+          (yaml/yaml-from-json-str "{")))
+      (w/line "yaml access"
+        (match (yaml/yaml-parse doc)
+          ((res/Ok v) (vec (yaml/yaml-get v "service") (yaml/yaml-get-path v (list "service" "name")) (yaml/yaml-get-str v "quoted")
+                        (yaml/yaml-get-seq v "list") (yaml/yaml-get-map v "defaults") (yaml/yaml-get-int v "quoted") (yaml/yaml-get v "absent")))
+          ((res/Err e) e)))
+      (w/line "yaml refused"
+        (w/each yaml-case
+          (list "a: [1,\nb: 2\n" "a: *absent\n" "a: 1\na: 2\n" "\ta: 1\n" "a: \"\\x\"\n" "a: 'unterminated\n" "- a\nb: 1\n" "a: {b: 1\n"
+            "a: !!nope 1\n" "? [a, b]\n: 1\n" "a: 9223372036854775808\n" "a:\n- x\n b: 1\n" "%YAML 9.9\n---\na: 1\n")))
+      (w/line "yaml limits"
+        (let ((o (yaml/yaml-default-opts)) (bomb "a: &a [\"x\",\"x\",\"x\",\"x\"]\nb: &b [*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b]\nd: [*c,*c,*c,*c]\n"))
+          (vec (list (yaml/yamlopts-max-bytes o) (yaml/yamlopts-max-depth o) (yaml/yamlopts-max-nodes o) (yaml/yamlopts-max-expanded-nodes o)
+                  (yaml/yamlopts-max-anchors o) (yaml/yamlopts-reject-duplicate-keys? o) (yaml/yaml-max-depth-ceiling))
+            (yaml/yaml-parse-opts bomb (yaml/yamlopts-with-max-expanded-nodes o 20))
+            (yaml/yaml-parse-opts "a:\n  b:\n    c:\n      d: 1\n" (yaml/yamlopts-with-max-depth o 2))
+            (yaml/yaml-parse-opts "a: 1\na: 2\n" (yaml/yamlopts-with-reject-duplicate-keys o nil))
+            (yaml/yaml-emit-opts (yaml/YMap (list (cons "a" (yaml/YStr (w/rep "x" 100))))) (yaml/yaml-emit-opts-make 2 8 nil))))))))
+
+;; Strict JSON and the environment map a program reads its exporter configuration from.
+(def- json-env-cases () -> str
+  (let ((doc (map "name" (w/utf8 (list 99 97 102 233 128512)) "path" "C:\\Users\\name" "big" 18446744073709551616 "xs" (vec 1 2.5 -0.0 t nil "x\r\n"))))
+    (cat (w/line "strict json"
+           (vec (sj/encode doc) (sj/encode-pretty doc) (sj/decode (sj/encode doc))
+             (w/each (lambda ((s str)) -> any (vec (sj/decode s) (match (sj/decode s) ((cons 'ok v) (sj/encode v)) (_ nil))))
+               (list "1" "1.0" "-0.0" "18446744073709551616" "\"\\ud83d\\ude00\"" "{\"b\":1,\"a\":2}" "{\"a\":1,\"a\":2}" "01" "1e400" "NaN"
+                 "\"\\ud800\"" "[1,]" "{'a':1}" "\"a\rb\"" "true" "false" "null"))
+             (list (sj/jget-str doc "path" "") (sj/jget-int doc "big" 0) (sj/jget-vec doc "xs" (vec)) (sj/jget-bool doc "name" t) (sj/jget-f64 doc "big" 0.0) (sj/jget-map doc "xs" (map)) (sj/json-escape "a\"b\r\n"))))
+      (w/line "environment"
+        (vec (env/otel-config-from-env-map (map "OTEL_SERVICE_NAME" "wire" "OTEL_EXPORTER_OTLP_ENDPOINT" "https://collector.example.com:4318"
+                                             "OTEL_EXPORTER_OTLP_PROTOCOL" "http/protobuf" "OTEL_EXPORTER_OTLP_HEADERS" "x-key=a%20b,x-file=C%3A%5Cwork"
+                                             "OTEL_EXPORTER_OTLP_TIMEOUT" "2500" "OTEL_TRACES_SAMPLER" "parentbased_traceidratio"
+                                             "OTEL_TRACES_SAMPLER_ARG" "0.25" "OTEL_RESOURCE_ATTRIBUTES" "service.version=2.1,host.name=win%20box"
+                                             "OTEL_EXPORTER_OTLP_COMPRESSION" "gzip"))
+          (env/otel-config-from-env-map (map))
+          (w/each (lambda ((e (map str str))) -> any (env/otel-config-from-env-map e))
+            (list (map "OTEL_EXPORTER_OTLP_PROTOCOL" "smoke-signals") (map "OTEL_EXPORTER_OTLP_TIMEOUT" "-1")
+              (map "OTEL_EXPORTER_OTLP_ENDPOINT" "javascript:alert(1)") (map "OTEL_TRACES_SAMPLER_ARG" "1.5")
+              (map "OTEL_EXPORTER_OTLP_HEADERS" "host=evil.example") (map "OTEL_SDK_DISABLED" "true")))
+          (env/otel-parse-env-headers "a=1,b=x%2Cy,c=") (env/otel-parse-env-headers "a") (env/otel-parse-resource-attrs "a=1,a=2")
+          (env/otel-percent-decode "%41%ff%zz") (env/otel-env-var-names))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (toml-cases) (yaml-cases) (json-env-cases))))

@@ -1,0 +1,167 @@
+;;; CBOR and MessagePack cases, with their checked validators, for win64_wire_schema_diff_parity_test.aln.
+
+(import cbor_checked :as cc)
+(import data.cbor :as c)
+(import data.msgpack :as m)
+(import msgpack_checked :as mc)
+(import result :as res)
+(import ws_show :as w)
+
+;; Hex of an encoding, keeping the error when there is one.
+(def- wire-hex ((r (res/Result str str))) -> any (match r ((res/Ok b) (w/hex b)) ((res/Err e) (res/Err e))))
+
+;; One CBOR value through every public reading of it: its kind, diagnostic form, canonical bytes and JSON.
+(def- cbor-view ((v c/CborVal)) -> any
+  (vec (c/cbor-kind v) (c/cbor-to-diag v) (wire-hex (c/cbor-encode v)) (c/cbor-to-json v) (c/cbor-int-str v) (c/cbor-float-value v)))
+
+;; Decode hex as CBOR in both modes, then read the value back.
+(def- cbor-hex-case ((h str)) -> any
+  (let ((b (w/unhex h)))
+    (vec (match (c/cbor-decode b) ((res/Ok v) (cbor-view v)) ((res/Err e) (res/Err e)))
+      (match (c/cbor-decode-deterministic b) ((res/Ok v) (wire-hex (c/cbor-encode v))) ((res/Err e) (res/Err e))))))
+
+;; The RFC 8949 examples and the edges around them: 64-bit integers, binary16/32/64 floats with NaN payloads and
+;; signed zero, tags, simple values, indefinite containers, duplicate and out-of-order keys, and broken bytes.
+(def- cbor-wire-cases () -> str
+  (cat (w/line "cbor wire"
+         (w/each cbor-hex-case
+           (list "00" "17" "1818" "18ff" "190100" "1a000f4240" "1bffffffffffffffff" "20" "37" "3863" "3bffffffffffffffff" "40" "4401020304" "60" "6449455446"
+             "62c3bc" "64f0908591" "80" "83010203" "8301820203820405" "a0" "a201020304" "a26161016162820203" "a56161614161626142616361436164614461656145"
+             "c074323031332d30332d32315432303a30343a30305a" "c11a514b67b0" "c249010000000000000000" "c349010000000000000000" "d83d00" "f4" "f5" "f6" "f7" "f0"
+             "f820" "f8ff" "f90000" "f98000" "f93c00" "f97bff" "f90001" "f97c00" "f9fc00" "f97e00" "f97e01" "fa47c35000" "fa7f7fffff" "fa7fc00001"
+             "fb3ff199999999999a" "fb7e37e43c8800759c" "fb0000000000000001" "fb7ff8000000000001" "1800" "1900ff" "1a0000ffff" "5f42010243030405ff"
+             "7f657374726561646d696e67ff" "9f018202039f0405ffff" "bf61610161629f0203ffff" "a202010102" "a201010102" "a2616101616102" "1c" "1f" "3c" "5e" "ff"
+             "f818" "f81f" "62c080" "62eda080" "830102" "a101" "1801ff" "" "9f01" "5f6100ff" "7f4100ff" "c0" "d82000" "1b000000e8d4a51000")))
+    (w/check "cbor map example" (vec (c/cbor-to-diag (w/must (c/cbor-decode (w/unhex "a201020304"))))
+                                   (wire-hex (c/cbor-encode (w/must (c/cbor-decode (w/unhex "a201020304"))))))
+      (vec (res/Ok "{1: 2, 3: 4}") "a201020304"))))
+
+;; Values built through the constructors, including the ones they refuse, and the limits that bound a decode.
+(def- cbor-value-cases () -> str
+  (let* ((text (w/utf8 (list 99 97 102 233 128512))) (nul (cat "a" (bytes-byte 0) "\r\n" (bytes-byte 255)))
+         (doc (w/must (c/cbor-map (list (cons (w/must (c/cbor-text "z")) (w/must (c/cbor-int 1)))
+                                    (cons (w/must (c/cbor-text text)) (w/must (c/cbor-array (list (w/must (c/cbor-bytes nul)) (c/cbor-null) (w/must (c/cbor-float -0.0))))))
+                                    (cons (w/must (c/cbor-int -1)) (c/cbor-bool t))
+                                    (cons (w/must (c/cbor-array (list (w/must (c/cbor-int 2))))) (c/cbor-undefined))))))
+         (deep (cat (w/rep (w/unhex "81") 80) (w/unhex "00"))) (small (c/cbor-opts 2 3 8)))
+    (cat (w/line "cbor integers"
+           (w/each (lambda ((n int)) -> any (match (c/cbor-int n) ((res/Ok v) (cbor-view v)) ((res/Err e) (res/Err e))))
+             (list 0 23 24 255 256 65535 65536 4294967295 4294967296 18446744073709551615 18446744073709551616 -1 -24 -25 -256 -65536 -4294967296
+               -18446744073709551616 -18446744073709551617)))
+      (w/check "cbor float one" (wire-hex (c/cbor-encode (w/must (c/cbor-float 1.0)))) "f93c00")
+      (w/line "cbor floats" (w/each (lambda ((x f64)) -> any (match (c/cbor-float x) ((res/Ok v) (cbor-view v)) ((res/Err e) (res/Err e))))
+                               (list 0.0 -0.0 0.5 1.1 100000.0 1.0e300 5.0e-324)))
+      (w/line "cbor document" (vec (cbor-view doc) (c/cbor-entries doc) (c/cbor-map-get doc (w/must (c/cbor-text "z"))) (c/cbor-map-get doc (w/must (c/cbor-text "absent")))
+                                (c/cbor-equal? doc (w/must (c/cbor-decode (w/must (c/cbor-encode doc)))))))
+      (w/line "cbor from JSON" (cbor-view (w/must (c/cbor-from-json 1.5))))
+      (w/line "cbor refused" (list (c/cbor-encode (w/must (c/cbor-text (bytes-byte 192)))) (c/cbor-text 3) (c/cbor-simple 24) (c/cbor-simple 256) (c/cbor-tag -1 (c/cbor-null))
+                              (c/cbor-array (list 1)) (c/cbor-map (list (cons (c/cbor-null) 1))) (c/cbor-uint64 -1 0) (c/cbor-unhex "abc") (c/cbor-from-json (f64/ 1.0 0.0))))
+      (w/line "cbor tags" (list (match (c/cbor-bignum 18446744073709551616) ((res/Ok v) (vec (cbor-view v) (c/cbor-bignum-value v) (c/cbor-tag-parts v))) ((res/Err e) e))
+                           (match (c/cbor-bignum -18446744073709551617) ((res/Ok v) (vec (cbor-view v) (c/cbor-bignum-value v))) ((res/Err e) e))
+                           (match (c/cbor-timestamp-epoch 1363896240.5) ((res/Ok v) (vec (cbor-view v) (c/cbor-timestamp-value v))) ((res/Err e) e))
+                           (match (c/cbor-timestamp-text "2013-03-21T20:04:00Z") ((res/Ok v) (vec (cbor-view v) (c/cbor-timestamp-value v))) ((res/Err e) e))
+                           (c/cbor-timestamp-text "2013-02-29T20:04:00Z") (match (c/cbor-tag64 4294967295 4294967295 (c/cbor-null)) ((res/Ok v) (cbor-view v)) ((res/Err e) e))))
+      (w/line "cbor limits" (vec (list (c/cboropts-max-depth small) (c/cboropts-max-items small) (c/cboropts-max-bytes small) (c/cboropts-reject-duplicate-keys? small)
+                                     (c/cboropts-deterministic? small) (c/cboropts-allow-indefinite? small) (c/cboropts-p small) (c/cboropts-p 3))
+                              (c/cbor-decode-opts deep small) (match (c/cbor-decode deep) ((res/Ok v) (wire-hex (c/cbor-encode-opts v small))) ((res/Err e) e))
+                              (c/cbor-decode-opts (w/unhex "bf616101ff") (c/cboropts-with-allow-indefinite? (c/cbor-default-opts) nil))
+                              (c/cbor-decode-opts (w/unhex "a201010102") (c/cboropts-with-reject-duplicate-keys? (c/cbor-default-opts) nil))))
+      (w/line "cbor sequences" (vec (match (c/cbor-decode-seq (w/unhex "0102a1616103f4")) ((res/Ok vs) (w/each cbor-view vs)) ((res/Err e) e))
+                                 (c/cbor-decode-seq (w/unhex "0102ff")) (match (c/cbor-decode-prefix (w/unhex "8301020304") 0) ((res/Ok p) (vec (cbor-view (car p)) (cdr p))) ((res/Err e) e))
+                                 (c/cbor-decode-prefix (w/unhex "00") 5))))))
+
+;; The checked CBOR validator on the same bytes, plus its heads and encoders over affine byte vectors.
+(def- cbor-checked-cases () -> str
+  (let ((case (lambda ((h str)) -> any
+                (let* ((b (w/u8s (w/unhex h))) (n (u8-vec-len b)))
+                  (vec (cc/cbor-validate b 0 n 64 1000 nil t) (cc/cbor-validate b 0 n 64 1000 t t) (cc/cbor-valid? b 0 n 2 3 t)
+                    (cc/cbor-validate-checked b 0 n 64 1000 t t) (cc/cbor-decode-head b 0 n t) (cc/cbor-decode-head b 0 n nil))))))
+    (cat (w/line "checked cbor" (w/each case (list "00" "1818" "1800" "a201020304" "a202010102" "9f01ff" "62c080" "f97e01" "f97e00" "ff" "830102" "1c" "c11a514b67b0" "f820")))
+      (w/line "checked cbor heads"
+        (vec (w/each (lambda ((n i64)) -> any (vec (cc/cbor-head-size-u64 n) (cc/cbor-encode-head-checked (u8-vec-make 9 0) 0 0 0 n) (cc/cbor-encode-uint (u8-vec-make 9 0) 0 n)
+                                                (cc/cbor-encode-nint (u8-vec-make 9 0) 0 n)))
+               (list 0 23 24 255 256 65536 4294967295))
+          (cc/cbor-encode-simple-checked (u8-vec-make 4 0) 0 24) (cc/cbor-encode-simple-checked (u8-vec-make 4 0) 0 255) (cc/cbor-stack-len 64)
+          (cc/cbor-utf8-valid? (w/u8s (w/utf8 (list 233 128512))) 0 6) (cc/cbor-canon-ai? 24 0 23) (cc/cbor-float-canon? 25 0 15872))))))
+
+;; One MessagePack value through every accessor, with containers read the same way.
+(def- mp-view ((v m/MpVal)) -> any
+  (vec (m/mp-kind v) (m/mp-int-value v) (m/mp-body v) (m/mp-float-bits v) (m/mp-ext-type v) (m/mp-timestamp-parts v)
+    (match (m/mp-items v) ((res/Some xs) (mp-views xs)) ((res/None) nil))
+    (match (m/mp-entries v) ((res/Some es) (mp-entry-views es)) ((res/None) nil))))
+
+;; Views of a list of MessagePack values.
+(def- mp-views ((xs (list m/MpVal))) -> (list any) (if (null xs) nil (cons (mp-view (car xs)) (mp-views (cdr xs)))))
+
+;; Views of MessagePack map entries, in wire order.
+(def- mp-entry-views ((es (list (pair m/MpVal m/MpVal)))) -> (list any)
+  (if (null es) nil (cons (vec (mp-view (car (car es))) (mp-view (cdr (car es)))) (mp-entry-views (cdr es)))))
+
+;; Decode hex as MessagePack, read it back, re-encode it and turn it into JSON.
+(def- mp-hex-case ((h str)) -> any
+  (match (m/mp-decode (w/unhex h))
+    ((res/Ok v) (vec (mp-view v) (wire-hex (m/mp-encode v)) (m/mp-to-json v)))
+    ((res/Err e) (res/Err e))))
+
+;; Every integer width at its edges, floats with payloads, text against binary, ext and timestamps, nested and
+;; duplicate maps, and the bytes a decoder must refuse.
+(def- mp-wire-cases () -> str
+  (cat (w/line "msgpack wire"
+         (w/each mp-hex-case
+           (list "00" "7f" "cc80" "ccff" "cd0100" "cdffff" "ce00010000" "ceffffffff" "cfffffffffffffffff" "e0" "ff" "d0df" "d080" "d18000" "d17fff"
+             "d280000000" "d37fffffffffffffff" "d38000000000000000" "c0" "c2" "c3" "a0" "a3616263" "d903616263" "da0003616263" "db00000003616263"
+             "c400" "c40401020304" "c5000401020304" "c60000000401020304" "90" "93010203" "dc0003010203" "dd00000003010203" "80" "82a16101a16102"
+             "82a16202a16101" "8101a161" "ca3f800000" "ca7fc00001" "ca00000001" "ca807fffff" "cb3ff199999999999a" "cb7ff8000000000001" "cb8000000000000000"
+             "d40007" "d5ff0102" "d67f01020304" "d7ff0102030405060708" "d8ff0102030405060708090a0b0c0d0e0f10" "c702ff0102" "c80002ff0102"
+             "d6ff5a3c1a00" "d7ff000000005a3c1a00" "c70cff00000000000000005a3c1a00" "a2c3bc" "a1c0" "a2eda0" "c1" "930102" "da000361" "c300" "" "dcffffffff")))
+    (w/check "msgpack int8 edge" (wire-hex (m/mp-encode (w/must (m/mp-int -33)))) "d0df")))
+
+;; Values built through the constructors and the limits and policies that bound a decode.
+(def- mp-value-cases () -> str
+  (let* ((text (w/utf8 (list 99 97 102 233 128512))) (nul (cat "a" (bytes-byte 0) "\r\n" (bytes-byte 255)))
+         (doc (w/must (m/mp-map (list (cons (w/must (m/mp-str "z")) (w/must (m/mp-int 1)))
+                                  (cons (w/must (m/mp-str text)) (w/must (m/mp-array (list (w/must (m/mp-bin nul)) (m/mp-nil) (w/must (m/mp-float -0.0))))))
+                                  (cons (w/must (m/mp-int -1)) (m/mp-bool t))))))
+         (deep (cat (w/rep (w/unhex "91") 200) (w/unhex "c0"))) (small (m/mp-opts 2 3 8)))
+    (cat (w/line "msgpack integers"
+           (w/each (lambda ((n int)) -> any (match (m/mp-int n) ((res/Ok v) (vec (wire-hex (m/mp-encode v)) (m/mp-int-value v))) ((res/Err e) (res/Err e))))
+             (list 0 127 128 255 256 65535 65536 4294967295 4294967296 18446744073709551615 18446744073709551616 -1 -32 -33 -128 -129 -32768 -32769
+               -2147483648 -2147483649 -9223372036854775808 -9223372036854775809)))
+      (w/line "msgpack document" (vec (mp-view doc) (wire-hex (m/mp-encode doc)) (wire-hex (m/mp-encode-opts doc (m/mpopts-with-canonical? (m/mp-default-opts) t)))
+                                    (match (m/mp-decode (w/must (m/mp-encode doc))) ((res/Ok v) (equal v doc)) ((res/Err e) e))))
+      (w/line "msgpack floats" (list (match (m/mp-float32-bits 2143289345) ((res/Ok v) (vec (mp-view v) (wire-hex (m/mp-encode v)))) ((res/Err e) e))
+                                (match (m/mp-float64-bits 2146959360 1) ((res/Ok v) (vec (mp-view v) (wire-hex (m/mp-encode v)))) ((res/Err e) e))
+                                (m/mp-float32-bits -1) (m/mp-float "x")))
+      (w/line "msgpack ext" (w/each (lambda ((n i64)) -> any (vec (match (m/mp-ext n nul) ((res/Ok v) (vec (mp-view v) (wire-hex (m/mp-encode v)))) ((res/Err e) (res/Err e)))
+                                                                  (match (m/mp-timestamp n 999999999) ((res/Ok v) (vec (mp-view v) (wire-hex (m/mp-encode v)))) ((res/Err e) (res/Err e)))))
+                              (list -128 -2 -1 0 1 127 128)))
+      (let ((v (w/must (m/mp-from-json (map "a" (vec 1 1.5 "x" 'json-true 'json-null))))))
+        (cat (w/line "msgpack from JSON" (mp-view v))
+          (w/check "msgpack from JSON bytes" (w/hex (w/must (m/mp-encode v))) "81a1619501ca3fc00000a178c3c0")))
+      (w/line "msgpack refused" (list (m/mp-encode (w/must (m/mp-str (bytes-byte 192)))) (m/mp-array (list 1)) (m/mp-map (list (cons (m/mp-nil) 1))) (m/mp-timestamp 0 1000000000)
+                                (m/mp-from-json (f64/ 1.0 0.0))))
+      (w/line "msgpack limits" (vec (list (m/mpopts-max-depth small) (m/mpopts-max-items small) (m/mpopts-max-bytes small) (m/mpopts-strict-utf8? small)
+                                       (m/mpopts-reject-duplicate-keys? small) (m/mpopts-canonical? small))
+                                 (m/mp-decode-opts deep small) (m/mp-decode deep)
+                                 (match (m/mp-decode-opts (w/unhex "a1c0") (m/mpopts-with-strict-utf8? (m/mp-default-opts) nil)) ((res/Ok v) (mp-view v)) ((res/Err e) e))
+                                 (m/mp-decode-opts (w/unhex "cc01") (m/mpopts-with-canonical? (m/mp-default-opts) t))
+                                 (match (m/mp-decode-opts (w/unhex "82a16101a16102") (m/mpopts-with-reject-duplicate-keys? (m/mp-default-opts) nil)) ((res/Ok v) (mp-view v)) ((res/Err e) e))))
+      (w/line "msgpack stream" (vec (match (m/mp-decode-stream (w/unhex "01a161c393010203")) ((res/Ok vs) (mp-views vs)) ((res/Err e) e)) (m/mp-decode-stream (w/unhex "01c1")))))))
+
+;; The checked MessagePack validator and its encoders over affine byte vectors.
+(def- mp-checked-cases () -> str
+  (let ((case (lambda ((h str)) -> any
+                (let* ((b (w/u8s (w/unhex h))) (n (u8-vec-len b)))
+                  (vec (mc/msgpack-validate-exact b 0 n 64 1000 0) (mc/msgpack-validate-exact b 0 n 64 1000 (mc/msgpack-flag-strict))
+                    (mc/msgpack-validate-strict b 0 n 2 3) (mc/msgpack-validate-stream b 0 n 64 1000 7) (mc/msgpack-validate-checked b 0 n 64 1000 7))))))
+    (cat (w/line "checked msgpack" (w/each case (list "00" "cc01" "cc80" "a1c0" "ca7fc00001" "c1" "93010203" "930102" "81a16101" "d6ff5a3c1a00" "c300")))
+      (w/line "checked msgpack encoders"
+        (vec (w/each (lambda ((n i64)) -> any (vec (mc/msgpack-uint-size 0 n) (mc/msgpack-sint-size n) (mc/msgpack-encode-uint-into (u8-vec-make 9 0) 0 0 n)
+                                                (mc/msgpack-encode-sint-into (u8-vec-make 9 0) 0 n) (mc/msgpack-str-hdr-size n) (mc/msgpack-array-hdr-size n)))
+               (list 0 31 32 127 255 256 65535))
+          (mc/msgpack-encode-f32-bits-into (u8-vec-make 5 0) 0 2143289345 t) (mc/msgpack-encode-f32-bits-into (u8-vec-make 5 0) 0 2143289345 nil)
+          (mc/msgpack-f64-nan? 2146959360 1) (mc/msgpack-stack-len 64))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cbor-wire-cases) (cbor-value-cases) (cbor-checked-cases) (mp-wire-cases) (mp-value-cases) (mp-checked-cases))))

@@ -1,0 +1,194 @@
+;;; JSON Schema in both dialects and OpenAPI validation and generation, for
+;;; win64_wire_schema_diff_parity_test.aln.
+
+(import jsonschema :as js)
+(import jtools.jsonpatch :as jpt)
+(import jtools.jsonpath :as jp)
+(import result :as res)
+(import web.html :as html)
+(import web.openapi :as oa)
+(import ws_show :as w)
+
+;; Append bytes i onward, turning apostrophes into quotation marks.
+(def- put-json! ((b !strbuf) (s str) (i i64)) -> !strbuf
+  (if (fx>= i (len s)) b (let ((c (byte s i))) (put-json! (strbuf-push-byte! b (if (fx= c 39) 34 c)) s (fx+ i 1)))))
+
+;; JSON text from a literal that uses apostrophes, so cases stay readable.
+(def- json-text ((s str)) -> str (strbuf-to-str (put-json! (strbuf-new (len s)) s 0)))
+
+;; Parsed JSON of a case literal, which must be well formed.
+(def- pj ((s str)) -> jp/JVal (w/must (jp/jval-parse (json-text s))))
+
+;; Error records as their paths, keyword, message and rendered line.
+(def- errors ((es (list js/SchemaError))) -> (list any)
+  (if (null es) nil
+    (cons (vec (js/schemaerror-instance-path (car es)) (js/schemaerror-schema-path (car es)) (js/schemaerror-keyword (car es))
+            (js/schemaerror-message (car es)) (js/js-error-text (car es)))
+      (errors (cdr es)))))
+
+;; One validation through both entry points, which must agree on validity.
+(def- verdict ((s js/JsSchema) (inst str)) -> any
+  (match (jp/jval-parse (json-text inst))
+    ((res/Err e) (res/Err e))
+    ((res/Ok v) (vec (js/js-valid? s v) (match (js/js-validate s v) ((res/Ok x) (res/Ok x)) ((res/Err es) (errors es)))))))
+
+;; Verdicts for a list of instances.
+(def- verdicts ((s js/JsSchema) (insts (list str))) -> (list any)
+  (if (null insts) nil (cons (vec (car insts) (verdict s (car insts))) (verdicts s (cdr insts)))))
+
+;; Compile a schema for a dialect, with format assertion as asked, and validate its instances.
+(def- schema-case ((draft i64) (fmt bool) (schema str) (insts (list str))) -> str
+  (w/line schema
+    (match (js/js-compile-opts (pj schema) (js/jsopts-with-format-assert (js/jsopts-with-draft (js/default-js-opts) draft) fmt))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s) (vec (js/js-schema-draft s) (js/js-schema-size s) (js/jsschema-p s) (verdicts s insts))))))
+
+;; Draft 2020-12 keywords: exact numbers, code-point strings, arrays, objects, combinators and references.
+(def- schema-2020 () -> str
+  (cat (schema-case 2020 nil "{'type':['integer','null'],'minimum':-5,'maximum':18446744073709551616,'multipleOf':0.5}"
+         (list "0" "1.0" "1.5" "-6" "18446744073709551616" "18446744073709551617" "true" "null" "'1'" "1e400" "-0.0"))
+    (schema-case 2020 nil "{'enum':[1,1.0,true,'a',[1,2],{'x':null}],'const':1.0}" (list "1" "1.0" "true" "2"))
+    (schema-case 2020 nil "{'type':'string','minLength':2,'maxLength':3,'pattern':'^a+$'}" (list "'a'" "'aa'" "'aaaa'" "'ab'" "1"))
+    (schema-case 2020 nil "{'type':'string','minLength':1,'maxLength':1}" (list "'\\ud83d\\ude00'" "'\\u00e9'" "''" "'\\ud800'"))
+    (schema-case 2020 t "{'properties':{'d':{'format':'date'},'u':{'format':'uuid'},'i':{'format':'ipv4'},'e':{'format':'email'},'r':{'format':'regex'}}}"
+      (list "{'d':'2024-02-29','u':'123e4567-e89b-12d3-a456-426614174000','i':'10.0.0.1','e':'a@example.org','r':'^a+$'}"
+        "{'d':'2023-02-29','u':'x','i':'10.0.0.256','e':'a@','r':'('}" "{}"))
+    (schema-case 2020 nil "{'prefixItems':[{'type':'integer'},{'type':'string'}],'items':{'type':'boolean'},'minItems':1,'maxItems':4}"
+      (list "[]" "[1]" "[1,'a',true,false]" "[1,'a',1]" "['a']" "[1,'a',true,true,true]"))
+    (schema-case 2020 nil "{'contains':{'type':'integer','minimum':10},'minContains':2,'maxContains':3,'uniqueItems':true}"
+      (list "[10,11]" "[10]" "[10,11,12,13]" "[10,10,'a']" "[1.0,1,10,11]" "[]"))
+    (schema-case 2020 nil "{'type':'object','required':['id'],'properties':{'id':{'type':'integer'},'a/b':{'type':'string'}},'patternProperties':{'^x-':{'type':'boolean'}},'additionalProperties':{'type':'number'},'propertyNames':{'maxLength':4},'minProperties':1,'maxProperties':4}"
+      (list "{'id':1}" "{}" "{'id':'1'}" "{'id':1,'x-a':true,'n':2.5}" "{'id':1,'x-a':1}" "{'id':1,'longer':1}" "{'id':1,'a/b':2}"))
+    (schema-case 2020 nil "{'dependentRequired':{'a':['b','c']},'dependentSchemas':{'k':{'properties':{'v':{'const':1}},'required':['v']}}}"
+      (list "{}" "{'a':1,'b':2,'c':3}" "{'a':1,'b':2}" "{'k':1,'v':1}" "{'k':1}" "{'k':1,'v':2}"))
+    (schema-case 2020 nil "{'allOf':[{'type':'integer'},{'minimum':3}],'anyOf':[{'const':3},{'minimum':10}],'not':{'const':12}}"
+      (list "3" "4" "10" "12" "'x'"))
+    (schema-case 2020 nil "{'oneOf':[{'type':'number'},{'type':'integer'},{'type':'string'}]}" (list "1" "1.5" "'a'" "true"))
+    (schema-case 2020 nil "{'if':{'properties':{'k':{'const':1}},'required':['k']},'then':{'required':['t']},'else':{'required':['e']}}"
+      (list "{'k':1,'t':1}" "{'k':1}" "{'e':1}" "{}"))
+    (schema-case 2020 nil (cat "{'$defs':{'node':{'type':'object','properties':{'v':{'type':'integer'},'next':{'anyOf':[{'type':'null'},{'$ref':'#/$defs/node'}]}},"
+                        "'required':['v','next'],'additionalProperties':false}},'$ref':'#/$defs/node'}")
+      (list "{'v':1,'next':null}" "{'v':1,'next':{'v':2,'next':{'v':3,'next':null}}}" "{'v':1,'next':{'v':'x','next':null}}" "{'v':1,'next':null,'z':1}"))
+    (schema-case 2020 nil (cat "{'$id':'https://example.com/strict-tree','$dynamicAnchor':'node','$ref':'tree','unevaluatedProperties':false,"
+                        "'$defs':{'tree':{'$id':'https://example.com/tree','$dynamicAnchor':'node','type':'object',"
+                        "'properties':{'data':true,'children':{'type':'array','items':{'$dynamicRef':'#node'}}}}}}")
+      (list "{'data':1,'children':[]}" "{'data':1,'children':[{'data':2,'children':[]}]}" "{'data':1,'z':2}" "{'children':[{'z':1}]}"))
+    (schema-case 2020 nil "{'allOf':[{'properties':{'a':{}}}],'unevaluatedProperties':false}" (list "{'a':1}" "{'b':1}" "{}"))
+    (schema-case 2020 nil "{'prefixItems':[true],'contains':{'const':9},'unevaluatedItems':false}" (list "[1]" "[1,9]" "[1,2]" "[]"))
+    (schema-case 2020 nil "true" (list "1" "null"))
+    (schema-case 2020 nil "false" (list "1" "null"))))
+
+;; Draft-07 spellings of the same ideas, dialect detection, resources, bounds and compile errors.
+(def- schema-other () -> str
+  (let* ((o7 (js/jsopts-with-draft (js/default-js-opts) 7))
+         (extra (js/jsopts-with-resources (js/default-js-opts) (list (cons "http://example.com/other.json" (pj "{'$defs':{'x':{'type':'boolean'}}}")))))
+         (batch (w/must (js/js-compile-text (json-text "{'type':'integer','minimum':2}"))))
+         (texts (vec "1" "2" "'x'" "3.5" "18446744073709551616")))
+    (cat (schema-case 7 nil "{'items':[{'type':'integer'}],'additionalItems':{'type':'string'}}" (list "[]" "[1]" "[1,'a']" "[1,2]" "['a']"))
+      (schema-case 7 nil "{'dependencies':{'a':['b'],'k':{'required':['v']}},'exclusiveMinimum':1,'exclusiveMaximum':5}"
+        (list "{}" "{'a':1}" "{'a':1,'b':2}" "{'k':1}" "1" "3" "5"))
+      (schema-case 7 nil "{'definitions':{'x':{'type':'integer'}},'$ref':'#/definitions/x'}" (list "1" "'a'"))
+      (schema-case 7 nil "{'unknownKeyword':1}" (list "1"))
+      (w/line "dialects"
+        (w/each (lambda ((schema str)) -> any
+                  (match (js/js-compile (pj schema))
+                    ((res/Ok s) (vec (js/js-schema-draft s) (verdict s "1") (verdict s "'a'")))
+                    ((res/Err e) e)))
+          (list "{'$schema':'http://json-schema.org/draft-07/schema#','type':'integer'}"
+            "{'$schema':'https://json-schema.org/draft/2020-12/schema','type':'integer'}"
+            "{'$schema':'http://example.com/unknown','type':'integer'}" "{'type':'integer'}")))
+      (w/line "resources"
+        (match (js/js-compile-opts (pj "{'$ref':'http://example.com/other.json#/$defs/x'}") extra)
+          ((res/Ok s) (verdicts s (list "true" "1")))
+          ((res/Err e) e)))
+      (w/line "compile errors"
+        (w/each (lambda ((schema str)) -> any (match (js/js-compile-opts (pj schema) o7) ((res/Ok s) (js/js-schema-size s)) ((res/Err e) (res/Err e))))
+          (list "{'type':'nope'}" "{'minimum':'x'}" "{'pattern':'('}" "{'$ref':'#/$defs/absent'}" "{'properties':[]}" "{'required':'a'}"
+            "{'multipleOf':0}" "{'minLength':-1}" "{'items':3}" "{'maxItems':-1}" "3")))
+      (w/line "bounds"
+        (let* ((deep (cat (w/rep "{'not':" 40) "true" (w/rep "}" 40)))
+               (o (js/jsopts-with-max-errors (js/jsopts-with-max-depth (js/jsopts-with-max-steps (js/default-js-opts) 20) 3) 2)))
+          (vec (list (js/jsopts-p o) (js/jsopts-draft o) (js/jsopts-max-depth o) (js/jsopts-max-steps o) (js/jsopts-max-errors o)
+                  (js/jsopts-max-nodes o) (js/jsopts-base-uri o) (js/jsopts-format-assert o))
+            (match (js/js-compile-opts (pj deep) o) ((res/Ok s) (verdict s "1")) ((res/Err e) e))
+            (match (js/js-compile-opts (pj "{'required':['a','b','c','d']}") o) ((res/Ok s) (verdict s "{}")) ((res/Err e) e))
+            (js/js-compile-opts (pj deep) (js/jsopts-with-max-nodes (js/default-js-opts) 3))
+            (js/js-compile-text "{") (js/js-validate-text batch "{") (js/js-validate-text batch "1"))))
+      (w/check "parallel batch" (js/js-valid-batch-par batch (vec (pj "1") (pj "2") (pj "3")) 4) (vec nil t t))
+      (w/line "text batch" (js/js-validate-text-batch-par batch texts 4))
+      (w/line "exact json" (w/each (lambda ((s str)) -> any (vec (jp/jval-parse (json-text s))
+                                                               (match (jp/jval-parse (json-text s)) ((res/Ok v) (vec (jp/jval-stringify v) (jpt/json-type-name v)
+                                                                                                                  (jpt/json-canonical-key v 4096))) ((res/Err e) e))))
+                              (list "1" "1.0" "1e2" "-0.0" "18446744073709551616" "1e400" "'\\ud83d\\ude00'" "{'b':1,'a':[true,null]}" "01" "1." "+1" "NaN"))))))
+
+;; A valid spec with every response shape and security kind, through the emitting options.
+(def- openapi-spec () -> oa/OpenApiSpec
+  (let* ((text (w/utf8 (list 99 97 102 233 128512)))
+         (s0 (oa/openapi-add-server (oa/openapi-spec-new "Wire API" "2.1" (cat "<desc> " text)) "https://api.example.com/v1"))
+         (s1 (oa/openapi-add-schema s0 (oa/make-oaschema "Item" text
+                                         (list (oa/make-oafield "id" (oa/OaInteger) nil t "") (oa/make-oafield "name" (oa/OaString) nil t text)
+                                           (oa/make-oafield "price" (oa/OaNumber) nil nil "") (oa/make-oafield "tags" (oa/OaString) t nil "")
+                                           (oa/make-oafield "owner" (oa/OaRef "User") nil nil "") (oa/make-oafield "extra" (oa/OaAny) nil nil "")))))
+         (s2 (oa/openapi-add-schema s1 (oa/make-oaschema "User" "" (list (oa/make-oafield "id" (oa/OaInteger) nil t "")
+                                                                     (oa/make-oafield "admin" (oa/OaBoolean) nil nil "")))))
+         (s3 (oa/openapi-add-security s2 (oa/make-oasecscheme "bearer" (oa/SecBearerJwt) "JWT")))
+         (s4 (oa/openapi-add-security s3 (oa/make-oasecscheme "key" (oa/SecApiKeyHeader "X-Key") "")))
+         (s5 (oa/openapi-add-security s4 (oa/make-oasecscheme "sid" (oa/SecApiKeyCookie "sid") "")))
+         (s6 (oa/openapi-add-security s5 (oa/make-oasecscheme "oidc" (oa/SecOidc "https://example.com/.well-known/openid-configuration") "")))
+         (s7 (oa/openapi-add-route s6 (oa/make-openapiroute "GET" "/items" "listItems" "List" "" nil nil nil "bearer" nil)))
+         (s8 (oa/openapi-add-route s7 (oa/make-openapiroute "POST" "/items" "createItem" "Create" text
+                                        (list (oa/make-oaparam "dry_run" (oa/InQuery) (oa/OaBoolean) nil "")
+                                          (oa/make-oaparam "X-Trace" (oa/InHeader) (oa/OaString) nil text))
+                                        "Item" "Item" "key" nil)))
+         (s9 (oa/openapi-add-route s8 (oa/make-openapiroute "GET" "/items/{id}" "getItem" "Get" ""
+                                        (list (oa/make-oaparam "id" (oa/InPath) (oa/OaInteger) t "")) nil "Item" "sid" nil)))
+         (s10 (oa/openapi-add-route s9 (oa/make-openapiroute "GET" "/note" "note" "Note" "" nil nil nil nil nil)))
+         (s11 (oa/openapi-add-route s10 (oa/make-openapiroute "GET" "/page" "page" "Page" "" nil nil nil nil nil)))
+         (s12 (oa/openapi-add-route s11 (oa/make-openapiroute "DELETE" "/items/{id}" "deleteItem" "Delete" ""
+                                          (list (oa/make-oaparam "id" (oa/InPath) (oa/OaInteger) t "")) nil nil "oidc" nil))))
+    (oa/openapi-add-route s12 (oa/make-openapiroute "HEAD" "/note" "noteHead" "Head" "" nil nil nil nil nil))))
+
+;; Emitting options that name a shape and status for each operation.
+(def- openapi-opts () -> oa/OaEmitOpts
+  (oa/make-oaemitopts (list 400 500) (list 401 403) (list 422) (list (cons 422 "Item")) t
+    (list (oa/make-oaopmeta-ex "listItems" 200 "application/json" (oa/ShapeJsonArray "Item") (list 304))
+      (oa/make-oaopmeta "createItem" 201 "application/json" (oa/ShapeJsonObject "Item"))
+      (oa/make-oaopmeta-ex "getItem" 200 "application/problem+json" (oa/ShapeJsonObject "Item") (list 404 412))
+      (oa/make-oaopmeta "note" 200 " TEXT/plain ; charset=utf-8" (oa/ShapeText))
+      (oa/make-oaopmeta "page" 200 "Text/HTML; charset=utf-8" (oa/ShapeHtml))
+      (oa/make-oaopmeta "deleteItem" 204 "" (oa/ShapeNone)) (oa/make-oaopmeta "noteHead" 200 "" (oa/ShapeNone)))))
+
+;; OpenAPI documents, clients and explorer from one spec, and the edges of validation.
+(def- openapi-cases () -> str
+  (let* ((spec (openapi-spec)) (o (openapi-opts)) (bare (oa/openapi-spec-new "T" "1" ""))
+         (route (lambda ((method str) (path str) (id str) (req any) (auth any)) -> oa/OpenApiSpec
+                  (oa/openapi-add-route bare (oa/make-openapiroute method path id "S" "" nil req nil auth nil)))))
+    (cat (w/check "openapi valid" (vec (oa/openapi-validate spec) (oa/openapi-validate-opts spec o)) (vec (res/Ok t) (res/Ok t)))
+      (w/line "openapi json" (oa/openapi-spec-json-opts spec o))
+      (w/line "openapi legacy json" (oa/openapi-spec-json spec))
+      (w/line "openapi typescript" (oa/openapi-ts-client-opts spec o))
+      (w/line "openapi alien" (oa/openapi-aln-client-opts spec o))
+      (w/line "openapi explorer" (html/safehtml-bytes (oa/openapi-docs-html-opts spec o "/openapi.json" "https://api.example.com")))
+      (w/line "openapi names"
+        (vec (w/each (lambda ((s str)) -> any (vec (oa/openapi-ident s "fallback") (oa/openapi-schema-name s) (oa/openapi-canonical-path s)
+                                                (oa/oa-media-normalize s) (oa/oa-media-json-p s) (oa/oa-local-url-p s)))
+               (list "listItems" "list-items" "9lives" "<script>" "" "/items/{id}/" "/a/{x}/b/{y}" "TEXT/Plain ; charset=utf-8"
+                 "application/problem+json" "/openapi.json" "//evil.example" "C:\\work" (w/utf8 (list 99 97 102 233))))
+          (list (oa/oa-success-valid-p "GET" 200 "text/plain" (oa/ShapeText)) (oa/oa-success-valid-p "GET" 204 "text/plain" (oa/ShapeText))
+            (oa/oa-success-valid-p "HEAD" 200 "" (oa/ShapeNone)) (oa/oa-success-valid-p "GET" 99 "" (oa/ShapeNone))
+            (oa/oa-shape-schema (oa/ShapeJsonArray "Item")) (oa/oa-shape-schema (oa/ShapeText)) (oa/oa-op-meta (oa/oaemitopts-op-meta o) "note")
+            (oa/oa-op-meta (oa/oaemitopts-op-meta o) "absent"))))
+      (w/line "openapi validation edges"
+        (vec (oa/openapi-validate (route "FETCH" "/x" "x" nil nil)) (oa/openapi-validate (route "GET" "x" "x" nil nil))
+          (oa/openapi-validate (route "GET" "/x/{id}" "x" nil nil)) (oa/openapi-validate (route "GET" "/x" "" nil nil))
+          (oa/openapi-validate (route "POST" "/x" "x" "Missing" nil)) (oa/openapi-validate (route "GET" "/x" "x" nil "missing"))
+          (oa/openapi-validate (oa/openapi-add-route (route "GET" "/x" "x" nil nil) (oa/make-openapiroute "GET" "/y" "x" "S" "" nil nil nil nil nil)))
+          (oa/openapi-validate (oa/openapi-add-route (route "GET" "/x/{a}" "x" nil nil) (oa/make-openapiroute "GET" "/x/{b}" "y" "S" "" nil nil nil nil nil)))
+          (oa/openapi-validate (oa/openapi-add-schema bare (oa/make-oaschema "A" "" (list (oa/make-oafield "f" (oa/OaRef "Missing") nil nil "")))))
+          (oa/openapi-validate-opts spec (oa/make-oaemitopts nil nil nil nil nil (list (oa/make-oaopmeta "note" 200 "text/plain" (oa/ShapeText))
+                                                                                 (oa/make-oaopmeta "note" 201 "text/plain" (oa/ShapeText)))))
+          (oa/openapi-validate-opts spec (oa/make-oaemitopts nil nil nil nil nil (list (oa/make-oaopmeta "note" 200 "application/json" (oa/ShapeText)))))
+          (oa/openapi-validate (oa/openapi-add-server bare "javascript:alert(1)")))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (schema-2020) (schema-other) (openapi-cases))))

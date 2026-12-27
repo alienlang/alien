@@ -1,0 +1,177 @@
+;;; ASN.1 DER, PEM, Thrift Compact, FlatBuffers and shared binary-reader cases for
+;;; win64_wire_schema_diff_parity_test.aln.
+
+(import asn1 :as a)
+(import asn1_checked :as ac)
+(import binfmt_wire :as bw)
+(import data.columnar_wire :as cw)
+(import data.flatbuffers :as fb)
+(import data.thrift_compact :as th)
+(import pem :as pem)
+(import result :as res)
+(import ws_show :as w)
+
+;; Hex inside an Option, keeping absence visible.
+(def- opt-hex ((o (res/Option str))) -> any (match o ((res/Some b) (w/hex b)) ((res/None) (res/None))))
+
+;; Hex of an encoding, keeping the error when there is one.
+(def- wire-hex ((r (res/Result str str))) -> any (match r ((res/Ok b) (w/hex b)) ((res/Err e) (res/Err e))))
+
+;; One DER node through its class, tag, content and children, which are read the same way.
+(def- der-view ((v any)) -> any
+  (vec (a/asn1-class v) (a/asn1-tag v) (a/asn1-content v) (a/der-integer-value v) (a/der-oid-value v)
+    (match (a/asn1-children v) ((res/Some ks) (der-views ks)) ((res/None) nil))))
+
+;; Views of DER children in wire order.
+(def- der-views ((ks (list any))) -> (list any) (if (null ks) nil (cons (der-view (car ks)) (der-views (cdr ks)))))
+
+;; Decode hex as DER and encode it again, in both SET orders.
+(def- der-case ((h str)) -> any
+  (let ((b (w/unhex h)))
+    (match (a/der-decode b)
+      ((res/Some v) (vec (der-view v) (opt-hex (a/der-encode v))
+                      (match (a/asn1opts-with-set-order (a/asn1-opts) 'fields) ((res/Some o) (opt-hex (a/der-encode-opts v o))) ((res/None) nil))))
+      ((res/None) (res/None)))))
+
+;; Canonical primitives of every class, high tags and minimal lengths, beside the BER forms DER must refuse.
+(def- der-cases () -> str
+  (cat (w/line "der"
+         (w/each der-case
+           (list "010100" "0101ff" "02020080" "0202ff7f" "030100" "03020780" "0402ff00" "0500" "0603883703" "06092a864886f70d01010b" "070162" "090380ff03"
+             "090143" "0a017f" "0c04f09f9880" "0d028100" "1203302031" "13032b2f3f" "140161" "150162" "1602007f" "170d3234303232393030303030305a"
+             "180f32303030303232393030303030305a" "190161" "1a013f" "1b0161" "1c040001f600" "1e0200e9" "3000" "310405000500" "3106020101020102"
+             "300a0201010c036162630500" "5f1f00" "bf810003020100" "df81800000" "df87ffffffffffff7f00" "0e0a323032342d30322d3239"
+             "" "00" "0000" "ff" "050000" "050100" "010101" "01017f" "0100" "0200" "0202007f" "0202ff80" "0300" "030101" "03020800" "0600" "060180"
+             "060181" "06028000" "048100" "04820080" "048401000000" "04850100000000" "30800000" "24800401000000" "1000" "1f1000" "9f801f00"
+             "bf1f01ff" "30020501" "3106020102020101" "090381ff02" "0a02ffff" "0c02c080" "0c03eda080" "160180" "130140" "1c0400110000" "1e02d800")))
+    (w/check "der integer 128" (match (a/der-integer 128) ((res/Some v) (opt-hex (a/der-encode v))) ((res/None) nil)) "02020080")
+    (w/line "der built"
+      (let* ((leaf (res/some-val (a/asn1-primitive 0 4 (cat "a" (bytes-byte 0) "\r\n" (bytes-byte 255)))))
+             (set (res/some-val (a/asn1-constructed 0 17 (list (res/some-val (a/der-integer 2)) (res/some-val (a/der-integer 1)) leaf))))
+             (doc (res/some-val (a/asn1-constructed 0 16 (list set (res/some-val (a/asn1-constructed 2 0 (list leaf))) (res/some-val (a/asn1-primitive 3 31 "")))))))
+        (vec (der-view doc) (opt-hex (a/der-encode doc))
+          (w/each (lambda ((n int)) -> any (match (a/der-integer n) ((res/Some v) (vec (opt-hex (a/der-encode v)) (a/der-integer-value v))) ((res/None) nil)))
+            (list 0 127 128 255 256 -1 -128 -129 18446744073709551615 -18446744073709551616 10000000000000000000000000000000000000000000))
+          (w/each (lambda ((oid str)) -> any (vec (opt-hex (a/oid-encode oid)) (match (a/der-oid oid) ((res/Some v) (vec (opt-hex (a/der-encode v)) (a/der-oid-value v))) ((res/None) nil))))
+            (list "1.2.840.113549.1.1.11" "2.999.3" "0.0" "2.48" "3.1" "1.40" "1..2" "1.2." "01.2" "1.2.18446744073709551616"))
+          (list (a/asn1-primitive 4 0 "") (a/asn1-primitive 0 -1 "") (a/asn1-constructed 0 16 (list 3)) (a/der-integer "x") (a/asn1-node-p doc) (a/asn1-node-p 3)))))
+    (w/line "der limits"
+      (let ((o (a/asn1-opts)))
+        (vec (list (a/asn1opts-p o) (a/asn1opts-max-bytes o) (a/asn1opts-max-depth o) (a/asn1opts-max-nodes o) (a/asn1opts-with-max-depth o 9999)
+                (a/asn1opts-with-max-bytes o -1) (a/asn1opts-with-set-order o 'other))
+          (match (a/asn1opts-with-max-nodes o 2) ((res/Some small) (a/der-decode-opts (w/unhex "300a0201010c036162630500") small)) ((res/None) nil))
+          (match (a/asn1opts-with-max-bytes o 2) ((res/Some small) (a/der-decode-opts (w/unhex "300a0201010c036162630500") small)) ((res/None) nil)))))))
+
+;; The checked DER validator and its encoders, plus PEM armor in both modules.
+(def- der-checked-cases () -> str
+  (let ((case (lambda ((h str)) -> any
+                (let* ((b (w/u8s (w/unhex h))) (n (u8-vec-len b)))
+                  (vec (ac/asn1-validate b 0 n 128 1000 nil) (ac/asn1-validate b 0 n 128 1000 t) (ac/asn1-valid? b 0 n 2 3 t)
+                    (ac/asn1-scan-tag b 0 n) (ac/asn1-scan-len b 1 n))))))
+    (cat (w/line "checked der" (w/each case (list "300a0201010c036162630500" "3106020101020102" "3106020102020101" "0500" "0101ff" "010101" "048100"
+                                             "bf810003020100" "170d3234303232393030303030305a" "180f32303030303232393030303030305a")))
+      (w/line "checked der pieces"
+        (vec (w/each (lambda ((n i64)) -> any (vec (ac/asn1-len-size n) (ac/asn1-encode-len-checked n) (ac/asn1-encode-i64-checked n) (ac/asn1-i64-wire-size n)
+                                                (ac/asn1-days-in-month 2024 n) (ac/asn1-days-in-month 1900 n)))
+               (list 0 1 2 127 128 255 256 65535 -1 -129))
+          (ac/asn1-encode-bool-checked t) (ac/asn1-encode-null-checked) (ac/asn1-encode-tlv-hdr-checked 48 300) (ac/asn1-stack-len 128)
+          (ac/asn1-oid-valid? (w/u8s (w/unhex "2a864886f70d01010b")) 0 9) (ac/asn1-printable-valid? (w/u8s "a b@") 0 4)
+          (ac/asn1-utctime-valid? (w/u8s "240229000000Z") 0 13) (ac/asn1-gentime-valid? (w/u8s "20240229000000Z") 0 15)))
+      (w/line "pem"
+        (let* ((body (cat (w/unhex "300a0201010c036162630500") (w/rep (cat (bytes-byte 0) (bytes-byte 255) "xyz") 30)))
+               (one (w/must (pem/pem-encode "TEST DATA" body)))
+               (two (cat "prose before\r\n" one (w/must (pem/pem-encode-opts "OTHER" "abc" 4)))))
+          (vec one (pem/pem-decode-all two) (pem/pem-decode-strict-all two) (pem/pem-decode-one one "TEST DATA") (pem/pem-decode-one one "OTHER")
+            (pem/pem-encode-all (w/must (pem/pem-decode-all two))) (a/pem-encode "TEST" body) (a/pem-decode-all two) (a/pem-decode one)
+            (list (pem/pem-valid-label? "CERTIFICATE") (pem/pem-valid-label? "a") (pem/pem-valid-label? "A--B") (pem/pem-encode "a" "x"))
+            (pem/pem-decode-all "-----BEGIN X-----\n@@\n-----END X-----\n")
+            (pem/pem-decode-all "-----BEGIN X-----\nYWI=\n-----END Y-----\n")
+            (pem/pem-decode-all-opts two (pem/pemlimits-with-max-blocks (pem/pem-default-limits) 1))))))))
+
+;; A struct nested n levels deep, for the Thrift depth bound.
+(def- thrift-nested ((n i64)) -> str
+  (cat (w/rep (w/unhex "1c") n) (w/rep (bytes-byte 0) (fx+ n 1))))
+
+;; Thrift Compact structs of every wire type, delta and explicit field ids, and bounded rejection.
+(def- thrift-cases () -> str
+  (let* ((m1 (put (map) 1 (th/Seq 9 1 (list (th/Flag t) (th/Flag nil)))))
+         (m2 (put m1 2 (th/Assoc 8 6 (list (cons (th/Binary "key") (th/Number 6 -9223372036854775808)) (cons (th/Binary "k2") (th/Number 6 9223372036854775807))))))
+         (m3 (put m2 19 (th/Fields (put (map) -8 (th/Seq 10 5 (list (th/Number 5 2147483647) (th/Number 5 -2147483648)))))))
+         (m4 (put m3 35 (th/DoubleBits (bytes-u64 9221120237041090563)))) (m5 (put m4 36 (th/Uuid "0123456789abcdef")))
+         (m6 (put m5 300 (th/Number 3 -128))) (m7 (put m6 301 (th/Seq 9 8 (list (th/Binary "") (th/Binary (cat "a" (bytes-byte 0) "\r\n"))))))
+         (m8 (put m7 302 (th/Assoc 0 0 nil)))
+         (doc (th/Fields (put m8 400 (th/Seq 9 12 (list (th/Fields (map)) (th/Fields (put (map) 1 (th/Number 4 -1))))))))
+         (wire (w/must (th/encode doc))))
+    (cat (w/check "thrift round trip" (th/decode wire) (res/Ok doc))
+      (w/line "thrift" (vec (w/hex wire) (th/field doc 300) (th/number-field doc 300 3) (th/number-field doc 300 5) (th/binary-field doc 300) (th/max-depth)
+                         (th/decode-prefix (cat wire "tail") 0 (fx+ (len wire) 4) 10000)))
+      (w/line "thrift wire" (w/each (lambda ((h str)) -> any (th/decode (w/unhex h)))
+                               (list "1112f4ffff0308500200ff00" "193101000200" "00" "1504808001" "2111" "0000" "" "1e00" "1b08" "1b01ff00"
+                                 "15808080801000" "11020200" "19110300" "16ffffffffffffffffff0200" "14ffffffff1f00")))
+      (w/line "thrift bounds" (vec (th/decode (thrift-nested 60)) (th/decode (thrift-nested 65)) (th/decode-prefix (thrift-nested 3) 0 7 2)
+                                (th/encode (th/Fields (put (map) 1 (th/Number 4 32768)))) (th/encode (th/Fields (put (map) 1 (th/DoubleBits "short"))))
+                                (th/encode (th/Number 5 1)) (w/hex (cw/uvar 18446744073709551615)) (w/hex (cw/zz-uvar -9223372036854775808)))))))
+
+;; Little-endian 16-bit bytes, for a hand-assembled FlatBuffers table.
+(def- u16 ((x i64)) -> str (sub (bytes-u32 x) 0 2))
+
+;; Replace four bytes at p, to damage a buffer in one place.
+(def- patch32 ((s str) (p i64) (x int)) -> str (cat (sub s 0 p) (bytes-u32 x) (sub s (fx+ p 4) (len s))))
+
+;; A table with every scalar width, strings, vectors of each kind and a struct.
+(def- flat-obj () -> fb/Fb
+  (fb/table-obj (list (fb/u8-slot 0 255) (fb/bool-slot 1 t) (fb/i16-slot 2 -32768) (fb/i32-slot 3 -2147483648)
+                              (fb/i64-slot 4 -9223372036854775808) (fb/i64-slot 5 18446744073709551615) (fb/i32-slot 6 4294967295)
+                              (fb/ref-slot 7 (fb/string-obj (cat "a" (bytes-byte 0) "\r\n" (w/utf8 (list 128512)))))
+                              (fb/ref-slot 8 (fb/vec-i64 (list -9223372036854775808 9223372036854775807 0)))
+                              (fb/ref-slot 9 (fb/vec-i32 (list 1 -1)))
+                              (fb/ref-slot 10 (fb/vec-raw 16 8 2 (cat (bytes-u64 1) (bytes-u64 2) (bytes-u64 3) (bytes-u64 4))))
+                              (fb/ref-slot 11 (fb/refs-obj (list (fb/table-obj (list (fb/i32-slot 0 10))) (fb/table-obj (list (fb/i32-slot 0 20))))))
+                              (fb/ref-slot 12 (fb/refs-obj (list (fb/string-obj "x") (fb/string-obj "yz"))))
+                              (fb/struct-slot 13 8 (cat (bytes-u64 7) (bytes-u32 8))))))
+
+;; FlatBuffers built and read back at every width, a table assembled by hand, unions, and damaged windows.
+(def- flat-cases () -> str
+  (let* ((spec (cat (bytes-u32 12) (u16 6) (u16 8) (u16 4) (u16 0) (bytes-u32 8) (bytes-u32 42)))
+         (obj (flat-obj))
+         (b (w/must (fb/finish obj))) (t0 (w/must (fb/root b 0 (len b))))
+         (union (w/must (fb/finish (fb/table-obj (fb/union-slots 0 3 (fb/table-obj (list (fb/i64-slot 0 7)
+                                                                                    (fb/ref-slot 1 (fb/table-obj (list (fb/u8-slot 0 9)))))))))))
+         (ut (w/must (fb/root union 0 (len union)))))
+    (cat (w/check "flatbuffers hand table" (match (fb/root spec 0 20) ((res/Ok x) (vec (fb/table-pos x) (fb/slot-count x) (fb/get-i32 x 0 0) (fb/get-i32 x 1 -7))) ((res/Err e) e))
+           (vec 12 1 (res/Ok 42) (res/Ok -7)))
+      (w/line "flatbuffers"
+        (vec (w/hex b) (list (fb/slot-count t0) (fb/has? t0 0) (fb/has? t0 40) (fb/table-pos t0) (fb/table-vt t0) (fb/table-vtlen t0) (fb/table-tlen t0))
+          (list (fb/get-u8 t0 0 0) (fb/get-bool t0 1 nil) (fb/get-i16 t0 2 0) (fb/get-i32 t0 3 0) (fb/get-i64 t0 4 0) (fb/get-u64 t0 5 0)
+            (fb/get-i64 t0 5 0) (fb/get-u32 t0 6 0) (fb/get-i32 t0 40 77) (fb/get-string t0 7) (fb/get-string-capped t0 7 2) (fb/get-string t0 40)
+            (fb/get-struct t0 13 12) (fb/get-table t0 40))
+          (list (fb/get-vector t0 8 8) (fb/get-vector t0 9 4) (fb/get-vector t0 10 16) (fb/get-vector t0 40 4) (fb/get-vector t0 8 4))
+          (match (fb/get-vector t0 11 4) ((res/Ok v) (vec (fb/span-count v) (fb/span-pos v) (fb/span-width v) (fb/vec-at v 1) (fb/vec-table v 1) (fb/vec-table v 9))) ((res/Err e) e))
+          (match (fb/get-vector t0 12 4) ((res/Ok v) (vec (fb/vec-string v 0) (fb/vec-string v 1) (fb/vec-string v 9))) ((res/Err e) e))
+          (fb/table-at b 0 (len b) (fb/table-pos t0))))
+      (w/line "flatbuffers union" (vec (w/hex union) (fb/get-union ut 0) (fb/get-union ut 5)
+                                     (match (fb/get-union ut 0)
+                                       ((res/Ok u) (let ((v (cdr u))) (if (null v) nil (vec (car u) (fb/get-i64 v 0 0) (fb/get-table v 1)))))
+                                       ((res/Err e) e))))
+      (w/line "flatbuffers damaged"
+        (vec (w/each (lambda ((x str)) -> any (fb/root x 0 (len x)))
+               (list "" (sub spec 0 19) (patch32 spec 0 20) (patch32 spec 0 4000000000) (patch32 spec 12 4294967200) (patch32 spec 12 4000)
+                 (cat (sub spec 0 4) (u16 5) (sub spec 6 20)) (cat (sub spec 0 4) (u16 400) (sub spec 6 20))))
+          (let ((damaged (cat (sub spec 0 8) (u16 6) (sub spec 10 20))))
+            (fb/get-i32 (w/must (fb/root damaged 0 20)) 0 0))
+          (fb/root spec 4 2) (fb/root spec 0 21) (fb/root spec -1 20) (fb/table-at b 0 (len b) 2)
+          (fb/finish-limit obj 8))))))
+
+;; LEB128, fixed readers in both orders and bounded strings, which the object formats share.
+(def- reader-cases () -> str
+  (let ((b (cat (w/unhex "e58e26") (bytes-byte 0) "name" (bytes-byte 0) (w/unhex "ffffffffffffffffff01") (w/unhex "8080808080808080807f"))))
+    (w/line "binary readers"
+      (vec (w/each (lambda ((h str)) -> any (let ((x (w/unhex h))) (vec (bw/read-uleb128 x 0 (len x)) (bw/read-sleb128 x 0 (len x)) (bw/read-uleb128-u32 x 0 (len x)))))
+             (list "00" "e58e26" "8001" "ffffffffffffffffff01" "8080808080808080807f" "80" "" "8080808080808080808001" "c0bb78"))
+        (list (bw/u16-at b 0 nil) (bw/u16-at b 0 t) (bw/u32-at b 0 nil) (bw/u32-at b 0 t) (bw/i32-at b 9 nil) (bw/u64-at b 9 nil) (bw/u64-at b 9 t)
+          (bw/i64-at b 9 nil) (bw/fits? 0 (len b) (len b)) (bw/fits? 1 (len b) (len b)) (bw/align-up 13 8 100) (bw/bytes-to-hex b 3 6)
+          (bw/int-to-hex -1 8) (bw/int-to-hex 18446744073709551615 4) (bw/read-cstr b 3 10 1 64) (bw/read-cstr b 3 10 1 2) (bw/read-cstr b 3 10 99 64)
+          (bw/read-fixed-cstr b 4 6) (bw/find-nul-bounded b 0 (len b)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (der-cases) (der-checked-cases) (thrift-cases) (flat-cases) (reader-cases))))

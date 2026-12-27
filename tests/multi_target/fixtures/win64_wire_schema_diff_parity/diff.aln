@@ -1,0 +1,214 @@
+;;; Line diff, unified patch, three-way merge, JSON Patch and template cases for
+;;; win64_wire_schema_diff_parity_test.aln.
+
+(import jtools.jsonpatch :as jpt)
+(import jtools.jsonpath :as jp)
+(import result :as res)
+(import text.diff :as d)
+(import text.merge3 :as m3)
+(import text.template :as tpl)
+(import ws_show :as w)
+
+;; Append generated lines i to n, where lines repeat often enough that a shortest script has choices.
+(def- put-lines! ((b !strbuf) (i i64) (n i64) (edit i64) (salt str)) -> !strbuf
+  (if (fx>= i n) b
+    (let* (((head !strbuf) (strbuf-push-str! (strbuf-push-str! b "line ") (str (fxmod (fx* i 37) 13))))
+           ((body !strbuf) (if (fx= (fxmod i edit) 3) (strbuf-push-str! head salt) head)))
+      (put-lines! (strbuf-push-str! body (if (fx= (fxmod i 7) 0) "\r\n" "\n")) (fx+ i 1) n edit salt))))
+
+;; n generated lines; every edit-th differs with salt, and every seventh ends in CRLF.
+(def- text-lines ((n i64) (edit i64) (salt str)) -> str (strbuf-to-str (put-lines! (strbuf-new 4096) 0 n edit salt)))
+
+;; An edit script as its distance, edits and the text it rebuilds.
+(def- diff-view ((r (res/Result d/Diff str))) -> any
+  (match r ((res/Ok x) (vec (d/diff-distance x) (d/diff-edits x) (d/diff-apply-edits x))) ((res/Err e) (res/Err e))))
+
+;; GNU discards the overrepresented w0 match, while patience anchors on the unique c.
+(def- diff-variants () -> str
+  (let* ((gnu-a (w/rep "w0\n" 6)) (gnu-b "w1\nw1\nw1\nw1\nw0\nw1\nw1\nw1")
+         (a "a\nb\na\nc") (b "c\na\nb\na") (lf-a (cat a "\n")) (lf-b (cat b "\n")))
+    (cat (w/line "Myers and GNU" (vec (diff-view (d/diff-lines gnu-a gnu-b))
+                                   (diff-view (d/diff-lines-gnu-with (d/default-limits) 3 gnu-a gnu-b))))
+      ;; A final LF makes both copies of a equal line tokens. Keep the unterminated case too.
+      (w/line "Myers and patience without final LF" (vec (diff-view (d/diff-lines a b)) (diff-view (d/diff-lines-patience a b))))
+      (w/line "Myers and patience with final LF" (vec (diff-view (d/diff-lines lf-a lf-b)) (diff-view (d/diff-lines-patience lf-a lf-b)))))))
+
+;; Myers, patience and GNU scripts over repeated lines, unified patches at several context widths, and the
+;; patches and limits that must be refused.
+(def- diff-cases () -> str
+  (let* ((a (text-lines 240 1000 "")) (b (text-lines 240 17 " changed")) (lim (d/default-limits))
+         (patch (w/must (d/unified-format "a/x.txt" "b/x.txt" a b))) (nul (cat "a" (bytes-byte 0) "b\nc")))
+    (cat (w/check "patch round trip" (vec (d/unified-apply a patch) (d/unified-apply-reverse b patch)) (vec (res/Ok b) (res/Ok a)))
+      (w/line "scripts" (vec (diff-view (d/diff-lines a b)) (diff-view (d/diff-lines-patience a b))
+                           (diff-view (d/diff-lines-gnu-with lim 3 a b)) (diff-view (d/diff-lines-gnu-with lim 0 b a))
+                           (diff-view (d/diff-lines-gnu-with lim 1000 a b)) (diff-view (d/diff-words "one two\r\nthree four" "one  2\r\nthree"))
+                           (diff-view (d/diff-tokens lim (vec "a" "b" "a" "c") (vec "c" "a" "b" "a")))
+                           (diff-view (d/diff-tokens-patience lim (vec "a" "b" "a" "c") (vec "c" "a" "b" "a")))))
+      (w/line "tokens" (vec (d/split-lines (cat "a\r\nb\nc" (bytes-byte 0) "d")) (d/split-words "  one\ttwo\r\nthree  ") (d/split-lines "") (d/split-words "")))
+      (w/line "patches"
+        (vec patch (d/unified-parse patch)
+          (w/each (lambda ((ctx i64)) -> any (vec (d/unified-format-with lim ctx nil "a" "b" a b) (d/unified-format-with lim ctx t "a" "b" a b)))
+            (list -1 0 1 3 100))
+          (d/unified-format "a" "b" "" "") (d/unified-format "a" "b" "" "x\n") (d/unified-format "a" "b" "x\n" "")
+          (d/unified-format "a" "b" "x\ny\n" "x\r\ny") (d/unified-format "a" "b" nul (cat nul "\n"))
+          (match (d/diff-to-patch (w/must (d/diff-lines a b)) "old" "new" 2)
+            ((res/Ok p) (vec (d/patch-old-label p) (d/patch-new-label p) (d/unified-render p 100000) (d/unified-render p 8)
+                          (d/patch-apply p a nil lim) (d/patch-apply p b t lim)))
+            ((res/Err e) e))))
+      (w/line "applying"
+        (vec (d/unified-apply (cat "header\n" a) patch) (d/unified-apply (text-lines 240 19 " other") patch)
+          (d/unified-apply a (w/must (d/unified-format-with lim 0 nil "a" "b" a b)))
+          (d/unified-apply-with (d/make-difflimits 10 10 1000 10000) nil a patch)))
+      (w/line "patch parsing and application edges"
+        (w/each (lambda ((p str)) -> any (vec (d/unified-parse p) (d/unified-apply "a\nb\n" p)))
+          (list "" "--- a\n" "--- a\n+++ b\n@@ -1 +1 @@\n-x\n" "--- a\n+++ b\n@@ -9,1 +9,1 @@\n-a\n+b\n"
+            "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n" "--- a\n+++ b\n@@ nope @@\n" "--- a\n+++ b\n@@ -1 +1 @@\n!a\n"
+            "--- a\n+++ b\n@@ -0,0 +1 @@\n+x\n\\ No newline at end of file\n" "--- a\n+++ b\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n"
+            "--- a\n+++ b\n@@ -1,1 +1,1 @@\n-a\n+b\nextra\n")))
+      (w/line "diff limits"
+        (vec (list (d/difflimits-max-lines lim) (d/difflimits-max-edit-d lim) (d/difflimits-max-output-bytes lim) (d/difflimits-max-work lim))
+          (diff-view (d/diff-lines-with (d/make-difflimits 4 100 1000 10000) a b))
+          (diff-view (d/diff-lines-with (d/make-difflimits 1000 2 1000 10000) a b))
+          (diff-view (d/diff-lines-with (d/make-difflimits 1000 1000 1000 3) a b))
+          (d/unified-format-with (d/make-difflimits 1000 1000 16 100000) 3 nil "a" "b" a b)
+          (d/unified-format "a\nb" "c" "x\n" "y\n"))))))
+
+;; Three-way merges in every style and favor, binary inputs, and conflicts without a final newline.
+(def- merge-cases () -> str
+  (let* ((base (text-lines 120 1000 "")) (ours (text-lines 120 23 " ours")) (theirs (text-lines 120 29 " theirs"))
+         (nul (cat "a" (bytes-byte 0) "b\n")))
+    (cat (w/line "merge" (vec (m3/merge3 base ours theirs)
+                           (match (m3/merge3 base ours theirs)
+                             ((res/Ok r) (vec (m3/mergeresult-conflicts r) (m3/mergeresult-binary r) (m3/mergeresult-hunks r)))
+                             ((res/Err e) e))
+                           (m3/merge3 base base theirs) (m3/merge3 base ours ours) (m3/merge3 "" "x\n" "y\n")))
+      (w/line "merge styles"
+        (w/each (lambda ((style sym)) -> any
+                  (vec (m3/merge3-with (m3/merge3-opts style 'none) "a\nb\nc\nd\ne\n" "a\nB\nc\nD\ne\n" "a\nbb\nc\ndd\ne\n")
+                    (m3/merge3-with (m3/merge3-opts style 'ours) "a\nb\n" "a\nB\n" "a\nbb\n")
+                    (m3/merge3-with (m3/merge3-opts style 'theirs) "a\nb\n" "a\nB\n" "a\nbb\n")
+                    (m3/merge3-with (m3/merge3-opts style 'union) "a\nb\n" "a\nB\n" "a\nbb\n")))
+          (list 'merge 'diff3 'zdiff3)))
+      (w/line "diff3 and zdiff3 common edges"
+        (w/each (lambda ((style sym)) -> any
+                  (m3/merge3-with (m3/merge3-opts style 'none) "a\nb\nc" "a\nX\nB\nY\nc" "a\nX\nbb\nY\nc"))
+          (list 'diff3 'zdiff3)))
+      (w/line "merge levels"
+        (w/each (lambda ((level i64)) -> any
+                  (m3/merge3-with (m3/mergeopts-with-marker-size (m3/mergeopts-with-level (m3/merge3-default-opts) level) 10)
+                    "1\n2\n3\n4\n5\n6\n7\n" "1\nA\n3\n4\n5\nB\n7\n" "1\na\n3\n4\n5\nb\n7\n"))
+          (list 0 1 2 3 9)))
+      (w/line "merge levels with identical edits and common lines"
+        (w/each (lambda ((level i64)) -> any
+                  (let ((opts (m3/mergeopts-with-level (m3/merge3-default-opts) level)))
+                    (vec (m3/merge3-with opts "a\nb\nc\n" "a\nZ\nc\n" "a\nZ\nc\n")
+                      (m3/merge3-with opts "x\n1\ny\n" "x\nA\n}\n}\n}\n}\nB\ny\n" "x\nC\n}\n}\n}\n}\nD\ny\n")
+                      (m3/merge3-with opts "x\n1\ny\n" "x\nA\nm1\nm2\nm3\nm4\nB\ny\n" "x\nC\nm1\nm2\nm3\nm4\nD\ny\n"))))
+          (list 0 1 2 3)))
+      (w/line "merge edges"
+        (vec (m3/merge3 "a\r\nb\r\nc\r\n" "a\r\nB\r\nc\r\n" "a\r\nbb\r\nc\r\n") (m3/merge3 "a\nb" "a\nB" "a\nbb")
+          (m3/merge3 nul (cat nul "x") (cat nul "y")) (m3/merge3 nul nul (cat nul "y"))
+          (m3/merge3-with (m3/mergeopts-with-text (m3/merge3-default-opts) t) nul (cat nul "x\n") (cat nul "y\n"))
+          (list (m3/merge3-binary-p nul) (m3/merge3-binary-p "text\n") (m3/mergeopts-level (m3/merge3-default-opts))
+            (m3/mergeopts-style (m3/merge3-default-opts)) (m3/mergeopts-marker-size (m3/merge3-default-opts)))
+          (match (d/merge3 "1\n2\n3\n" "1\nx\n3\n" "1\ny\n3\n4\n")
+            ((res/Ok r) (vec (d/merge3-clean r) (d/merge3-conflicts r) (d/merge3-chunks r)
+                          (d/merge3-format r t "ours" "base" "theirs") (d/merge3-format r nil "ours" "base" "theirs")))
+            ((res/Err e) e)))))))
+
+;; Append bytes i onward, turning apostrophes into quotation marks.
+(def- put-json! ((b !strbuf) (s str) (i i64)) -> !strbuf
+  (if (fx>= i (len s)) b (let ((c (byte s i))) (put-json! (strbuf-push-byte! b (if (fx= c 39) 34 c)) s (fx+ i 1)))))
+
+;; Parsed JSON from a literal that uses apostrophes.
+(def- pj ((s str)) -> jp/JVal (w/must (jp/jval-parse (strbuf-to-str (put-json! (strbuf-new (len s)) s 0)))))
+
+;; A JSON result as its canonical text.
+(def- json-view ((r (res/Result jp/JVal str))) -> any (match r ((res/Ok v) (jp/jval-stringify v)) ((res/Err e) (res/Err e))))
+
+;; JSON Pointer escapes, all six patch operations, atomic failure, both diffs and merge patches.
+(def- json-cases () -> str
+  (let* ((a (pj "{'a':[1,2,{'x':'one'}],'b/c':{'~key':true},'n':123,'s':'caf'}"))
+         (b (pj "{'a':[2,{'x':'two'},4],'b/c':{'~key':false},'new':null,'s':'caf'}")))
+    (cat (w/check "structural diff applies" (json-view (jpt/json-patch-apply a (w/must (jpt/json-diff a b)))) (jp/jval-stringify b))
+      (w/check "lcs diff applies" (json-view (jpt/json-patch-apply a (w/must (jpt/json-diff-lcs a b)))) (jp/jval-stringify b))
+      (w/line "pointers"
+        (vec (w/each (lambda ((p str)) -> any (vec (jpt/jptr-parse p) (json-view (jpt/jptr-get a p)) (jpt/jptr-has? a p)))
+               (list "" "/a" "/a/2/x" "/b~1c/~0key" "/a/-" "/a/9" "/a/01" "a" "/~2" "/s/0"))
+          (jpt/jptr-format (list "b/c" "~key" "")) (jpt/jptr-escape "a/b~c") (jpt/jptr-unescape "a~1b~0c") (jpt/jptr-unescape "a/b")
+          (json-view (jpt/jptr-set a "/a/1" (pj "99"))) (json-view (jpt/jptr-set a "/fresh" (pj "[1]"))) (json-view (jpt/jptr-del a "/n"))
+          (jpt/jptr-del a "/absent")))
+      (w/line "patch operations"
+        (w/each (lambda ((p str)) -> any (json-view (jpt/json-patch-apply a (pj p))))
+          (list "[{'op':'add','path':'/a/1','value':9}]" "[{'op':'add','path':'/a/-','value':9}]" "[{'op':'remove','path':'/n'}]"
+            "[{'op':'replace','path':'/n','value':0}]" "[{'op':'move','from':'/n','path':'/m'}]"
+            "[{'op':'copy','from':'/a/2','path':'/copy'}]" "[{'op':'test','path':'/n','value':123}]"
+            "[{'op':'test','path':'/n','value':124}]" "[{'op':'replace','path':'/n','value':0},{'op':'test','path':'/n','value':123}]"
+            "[{'op':'move','from':'/a','path':'/a/0'}]" "[{'op':'add','path':'/a/9','value':1}]" "[{'op':'nope','path':'/n'}]"
+            "[{'op':'remove'}]" "{'op':'remove','path':'/n'}" "[]" "[{'op':'add','path':'','value':{'whole':1}}]")))
+      (w/line "json diffs"
+        (vec (json-view (jpt/json-diff a b)) (json-view (jpt/json-diff-lcs a b)) (jpt/json-diff-ops a b) (jpt/json-diff-lcs-ops a b)
+          (match (jpt/json-diff-ops a b) ((res/Ok ops) (vec (jpt/json-patch-format ops)
+                                                           (match (jpt/json-patch-format ops) ((res/Ok text) (jpt/json-patch-parse text)) ((res/Err e) e))
+                                                           (json-view (jpt/json-patch-apply-ops a ops (jpt/default-patch-opts)))))
+            ((res/Err e) e))
+          (json-view (jpt/json-merge-diff a b)) (match (jpt/json-merge-diff a (pj "{'a':[1],'n':0}")) ((res/Ok p) (vec (jp/jval-stringify p) (json-view (jpt/json-merge-patch a p)))) ((res/Err e) e))
+          (json-view (jpt/json-merge-patch a (pj "{'n':null,'a':'replaced','deep':{'x':1}}")))
+          (list (jpt/json-equal? (pj "1") (pj "1.0")) (jpt/json-identical? (pj "1") (pj "1.0")) (jpt/json-compare (pj "18446744073709551616") (pj "1.8e19"))
+            (jpt/json-integral? (pj "1.0")) (jpt/json-number? (pj "'1'")) (jpt/json-floor-int -1.5)))))))
+
+;; Template data with nested maps, lists and every scalar.
+(def- tpl-context () -> tpl/TplVal
+  (tpl/tpl-map (map "title" (tpl/tpl-str "<&>\"'") "int" (tpl/tpl-int -42) "float" (tpl/tpl-float -0.0) "nil" (tpl/tpl-null)
+                 "true" (tpl/tpl-bool t) "false" (tpl/tpl-bool nil) "zero" (tpl/tpl-int 0) "empty" (tpl/tpl-list nil)
+                 "rows" (tpl/tpl-list (list (tpl/tpl-str "one") (tpl/tpl-str (w/utf8 (list 99 97 102 233 128512)))))
+                 "user" (tpl/tpl-map (map "profile" (tpl/tpl-map (map "name" (tpl/tpl-str "  Ada  ")))))
+                 "inner" (tpl/tpl-map (map "nil" (tpl/tpl-str "inner") "int" (tpl/tpl-int 7)))
+                 "url" (tpl/tpl-str "HTTPs://example.test/?one=1&two=2") "path" (tpl/tpl-str "C:\\Users\\name\\file.txt"))))
+
+;; Mustache blocks, scoping, filters, partials, strict variables and the templates compilation refuses.
+(def- template-cases () -> str
+  (let* ((v (tpl-context))
+         (partials (map "leaf" (w/must (tpl/tpl-compile "{{.}}:{{../int}};")) "two" (w/must (tpl/tpl-compile "{{>leaf}}{{>leaf}}"))))
+         (strict (w/must (tpl/tpl-opts 1048576 4194304 64 500000 16 t))))
+    (cat (w/check "template rows" (tpl/tpl-render-str "{{#rows}}{{@index}}:{{@first}}:{{@last}};{{/rows}}" v)
+           (res/Ok "0:true:false;1:false:true;"))
+      (w/check "truncate inside a UTF-8 character"
+        (tpl/tpl-render-str "{{. | truncate:4}}" (tpl/tpl-str (w/utf8 (list 99 97 102 233))))
+        (res/Ok "caf"))
+      (w/line "templates"
+        (w/each (lambda ((s str)) -> any (tpl/tpl-render-str s v))
+          (list "{{title}}" "{{{title}}}" "{{& title}}" "{{path}}\r\n{{int}}" "{{! comment }}x" " a \t\n{{~ ! gone ~}}\r\n b"
+            "{{user.profile.name}}" "{{#inner}}[{{user.profile.name}}]{{../user.profile.name}}|{{nil}}|{{../nil}}{{/inner}}"
+            "{{#true}}yes{{/true}}{{#false}}no{{/false}}{{^empty}}empty{{/empty}}{{^zero}}0{{/zero}}{{^missing}}?{{/missing}}"
+            "{{#rows}}{{@index}}:{{.}}:{{@first}}:{{@last}}:{{../int}};{{/rows}}"
+            "{{#if rows}}yes{{else}}no{{/if}}/{{#if nil}}yes{{else}}no{{/if}}"
+            "{{user.profile.name | trim | upper}}/{{user.profile.name|lower|trim}}"
+            "{{missing|default: a<&>}}/{{false|default:no}}/{{true|default:no}}"
+            "{{title|urlencode}}" "{{rows|len}}/{{inner|len}}/{{user.profile.name|len}}/{{nil|len}}"
+            "{{title|truncate:2}}" "{{#rows}}{{. | truncate:5}};{{/rows}}" "{{title|html}}/{{{title | html}}}"
+            "{{& rows | json}}/{{title|json}}" "<a href=\"{{url|safe_url}}\">" "{{float}}/{{zero}}/{{missing}}"
+            "{{#int}}{{.}}{{/int}}" "{{. | json}}" "{{path | attr}}")))
+      (w/line "template partials"
+        (vec (match (tpl/tpl-compile "{{#rows}}{{>two}}{{/rows}}") ((res/Ok tmpl) (tpl/tpl-render-with-partials tmpl v partials)) ((res/Err e) e))
+          (match (tpl/tpl-compile "{{>a}}") ((res/Ok tmpl) (tpl/tpl-render-with-partials tmpl v (map "a" (w/must (tpl/tpl-compile "{{>a}}"))))) ((res/Err e) e))
+          (match (tpl/tpl-compile "{{#false}}{{>absent}}{{/false}}") ((res/Ok tmpl) (tpl/tpl-render-with-partials tmpl v (map))) ((res/Err e) e))
+          (match (tpl/tpl-compile-opts "{{missing}}" strict) ((res/Ok tmpl) (tpl/tpl-render tmpl v)) ((res/Err e) e))
+          (match (tpl/tpl-compile-opts "{{int}}" strict) ((res/Ok tmpl) (tpl/tpl-render tmpl v)) ((res/Err e) e))
+          (list (tpl/tplopts-max-template-bytes strict) (tpl/tplopts-max-output-bytes strict) (tpl/tplopts-max-depth strict)
+            (tpl/tplopts-max-steps strict) (tpl/tplopts-max-partial-depth strict) (tpl/tplopts-strict-vars? strict))))
+      (w/line "unsafe URL refused at render time"
+        (vec (tpl/tpl-compile "{{.|safe_url}}") (tpl/tpl-render-str "{{.|safe_url}}" v)))
+      (w/line "template refused"
+        (w/each (lambda ((s str)) -> any (vec (tpl/tpl-compile s) (tpl/tpl-render-str s v)))
+          (list "{{" "{{}}" "{{#a}}" "{{/a}}" "{{#a}}{{/b}}" "{{a|nope}}" "{{a|truncate:x}}" "{{#if}}{{/if}}" "{{else}}"
+            "{{>}}" "{{a b}}" "{{{a}}" "{{a|default}}" "{{../..}}"))
+        )
+      (w/line "template limits"
+        (let ((small (w/must (tpl/tpl-opts 16 8 2 20 1 nil))))
+          (vec (tpl/tpl-compile-opts "{{#rows}}{{>two}}{{/rows}}" small)
+            (match (tpl/tpl-compile-opts "{{title}}" small) ((res/Ok tmpl) (tpl/tpl-render tmpl v)) ((res/Err e) e))
+            (tpl/tpl-opts 1 "2" 3 4 5 nil) (tpl/tpl-opts 4611686018427387904 -4611686018427387904 3 4 5 t)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (diff-cases) (diff-variants) (merge-cases) (json-cases) (template-cases))))
