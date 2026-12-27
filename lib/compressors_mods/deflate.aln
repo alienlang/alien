@@ -429,7 +429,7 @@
       (cond ((fx= (u8-vec-ref lens 256) 0) -13) ((or (fx< cl-l 0) (and (fx> cl-l 0) (fx> (hb-maxlen cl 15) 1))) -10)
             ((or (fx< cd-l 0) (and (fx> cd-l 0) (fx> (hb-maxlen cd 15) 1))) -11) (t (fxor cl-l (fxshl cd-l 16))))))
 
-  ;; Reads HLIT, HDIST, HCLEN and decodes dynamic block lengths/histograms (for inf-str-blocks & gz-members).
+  ;; Reads HLIT, HDIST, HCLEN and decodes dynamic block lengths/histograms (for inf-str-blocks & inf-gz-blocks).
   (def- inf-dyn-hdr ((src str) (end i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64 i64 i64 u8-vec i32-vec i32-vec)
     (let* ((ft (cl-pack! src end pos bb bc -1 0 0 0 0 (i32-vec-make 136 0))) (cst (i32-vec-ref ft 128))
            (p0 (i32-vec-ref ft 130)) (c0 (i32-vec-ref ft 131))
@@ -1047,76 +1047,135 @@
          (bind (mt ep) (stored-scan src m1 end 0 rem-lim 1073741824) (if (and (fx> mt 0) (fx<= (fx+ ep 8) end)) mt 0)))
         (t 0))))
 
-  ;; Finalizes gzip member-0 string inflate: checks CRC-32/ISIZE, drops acc on bad next magic, compacts oversized acc, hands off to gz-members.
-  (def- finish-gz-out ((src str) (end i64) (o1 !u8-vec) (ol1 i64) (base i64) (flushed i64) (acc !strbuf) (acc-cap i64)
-                       (tot i64) (ep i64) (lim i64) (flg i64) (cx DeflateCtx)
-                       (tab !u8-vec) (emp u8-vec) (crc i64) (prev-bout i64)) -> (values str i64)
-    (let ((nx (fx+ ep 8))
-          (cfl (fxor 7 (fxand flg 8))))
-      (cond
-        ((fx> nx end) (values "gzip: truncated trailer" -99))
-        ((fx= flushed 0)
-         (let ((o (freeze-tvec o1 ol1)))
-           (cond
-             ((not (fx= (le32 src ep) (crc32 o))) (values "gzip: crc-32 mismatch" -99))
-             ((not (fx= (le32 src (fx+ ep 4)) (fxand tot 4294967295))) (values "gzip: isize mismatch" -99))
-             ((fx= nx end) (values o ep))
-             ((and (fx> tot 0) (fx<= tot 65536))
-              (let ((m1s (gz-next-stored-sz src nx end (fx- lim tot))))
-                (if (fx< m1s 0)
-                  (match (gz-members src 0 nx 0 0 0 (fx- lim tot) cfl cx (u8-vec-make 0 0) tab emp (strbuf-new 0) 0 prev-bout)
-                    ((res/Err m) (values m -99)) ((res/Ok tail) (if (fx= (len tail) 0) (values o end) (values (cat o tail) end))))
-                  (let (((ag !strbuf) (strbuf-push-str! (strbuf-new (imin lim (fx+ tot m1s))) o)))
-                    (match (gz-members src 0 nx 0 0 0 (fx- lim tot) cfl cx (u8-vec-make 0 0) tab emp ag tot prev-bout)
-                      ((res/Err m) (values m -99)) ((res/Ok res-s) (values res-s end)))))))
-             (t (match (gz-members src 0 nx 0 0 0 (fx- lim tot) cfl cx (u8-vec-make 0 0) tab emp (strbuf-new 0) 0 prev-bout)
-                  ((res/Err m) (values m -99))
-                  ((res/Ok tail) (cond ((fx= (len tail) 0) (values o end)) ((fx= tot 0) (values tail end)) (t (values (cat o tail) end)))))))))
-        (t
-         (let ((crc1 (if (fx> ol1 base) (crc32-ieee-u8-vec crc o1 base (fx- ol1 base)) crc)))
-           (cond
-             ((not (fx= (le32 src ep) crc1)) (values "gzip: crc-32 mismatch" -99))
-             ((not (fx= (le32 src (fx+ ep 4)) (fxand tot 4294967295))) (values "gzip: isize mismatch" -99))
-             (t
-              (let (((a1 !strbuf) (if (fx> ol1 base) (push-u8-sb! acc o1 base ol1) acc)))
-                (if (fx= nx end)
-                  (values (gz-freeze-acc a1) ep)
-                  (let (((ah !strbuf)
-                          (if (fx< tot (fxshr acc-cap 1))
-                            (let ((m1s (gz-next-stored-sz src nx end (fx- lim tot))))
-                              (if (fx< m1s 0) (strbuf-new 0)
-                                (let ((s1 (gz-freeze-acc a1))) (strbuf-push-str! (strbuf-new (imin lim (fx+ tot m1s))) s1))))
-                            a1)))
-                    (match (gz-members src 0 nx 0 0 0 (fx- lim tot) cfl cx (u8-vec-make 0 0) tab emp ah tot prev-bout)
-                      ((res/Err m) (values m -99)) ((res/Ok res-s) (values res-s end)))))))))))))
+  ;; --- RFC 1952 gzip header parsing and the unified member loop ---
 
-  ;; Streams a wire-validated stored tail of gzip member 0 (from stored-scan) directly into one exact !strbuf after CRC/ISIZE check.
-  (def- gz-finish-stored-tail ((src str) (end i64) (out &u8-vec) (olen i64) (base i64) (flushed i64) (acc !strbuf) (acc-cap i64)
-                               (d i64) (ln i64) (sc i64) (ep i64) (lim i64) (flg i64) (cx DeflateCtx) (tab !u8-vec) (emp u8-vec) (crc i64)) -> (values str i64)
-    (let* ((dcnt (fx- olen base)) (tot2 (fx+ (fx+ (fx+ flushed dcnt) ln) sc)) (nx (fx+ ep 8)) (cfl (fxor 7 (fxand flg 8)))
-           (crc1 (if (fx> dcnt 0) (crc32-ieee-u8-vec crc out base dcnt) crc))
-           (crc3 (stored-crc src (fx+ d ln) ep (crc32-ieee-str crc1 src d ln))))
-      (cond
-        ((not (fx= (le32 src ep) crc3)) (values "gzip: crc-32 mismatch" -99))
-        ((not (fx= (le32 src (fx+ ep 4)) (fxand tot2 4294967295))) (values "gzip: isize mismatch" -99))
-        ((and (fx< nx end) (fx< (gz-hdr-end src nx end) 0))
-         (match (gz-members src 0 nx 0 0 0 (fx- lim tot2) cfl cx (u8-vec-make 0 0) tab emp (strbuf-new 0) 0 ln)
-           ((res/Err m) (values m -99)) ((res/Ok res-s) (values res-s end))))
-        (t (let* (((a0 !strbuf) (cond ((fx= flushed 0) (strbuf-new tot2)) ((and (fx>= acc-cap tot2) (fx>= tot2 (fxshr acc-cap 1))) acc)
-                                      (t (let ((s0 (gz-freeze-acc acc))) (strbuf-push-str! (strbuf-new tot2) s0)))))
-                  ((a1 !strbuf) (if (fx> dcnt 0) (push-u8-sb! a0 out base olen) a0))
-                  ((a2 !strbuf) (stored-push-sb! src (fx+ d ln) ep (strbuf-push-slice! a1 src d (fx+ d ln)))))
-             (if (fx= nx end) (values (gz-freeze-acc a2) ep)
-               (match (gz-members src 0 nx 0 0 0 (fx- lim tot2) cfl cx (u8-vec-make 0 0) tab emp a2 tot2 ln)
-                 ((res/Err m) (values m -99)) ((res/Ok res-s) (values res-s end)))))))))
+  ;; Outcome of parsing an RFC 1952 gzip member header: payload start offset or error message.
+  (data GzHdr (GzAt (pos i64)) (GzBad (msg str)))
 
-  ;; On overflow in gzip member 0: doubles acc-cap, or steps 512K->1M->16M->ISIZE (capped <= 16 MiB while fl < 16 MiB
+  ;; Returns offset just past the NUL byte at or after p in s, or -1 if none exists.
+  (def- past-nul ((s str) (p i64)) -> i64 (let ((z (bytes-find-byte s p 0))) (if (fx< z 0) -1 (fx+ z 1))))
+
+  ;; Validates the 10-byte RFC 1952 gzip header at offset h from one u32 load and parses any optional fields.
+  (def- gz-header ((s str) (h i64)) -> GzHdr
+    (if (fx> (fx+ h 10) (len s)) (GzBad "gzip: truncated header")
+      (let* ((w (bytes-u32-at s h)) (flg (fxshr w 24)))
+        (cond
+          ((not (fx= (fxand w 65535) 35615)) (GzBad "gzip: bad magic"))
+          ((not (fx= (fxand (fxshr w 16) 255) 8)) (GzBad "gzip: unsupported compression method"))
+          ((not (fx= (fxand flg 224) 0)) (GzBad "gzip: reserved flag bits set"))
+          ((fx= flg 0) (GzAt (fx+ h 10)))
+          (t (let ((p (gz-hdr-end s h (len s))))
+               (cond
+                 ((fx< p 0) (GzBad "gzip: truncated header"))
+                 ((fx= (fxand flg 2) 0) (GzAt p))
+                 ((not (fx= (fxand (crc32-ieee-str 0 s h (fx- (fx- p 2) h)) 65535) (le16 s (fx- p 2)))) (GzBad "gzip: header crc mismatch"))
+                 (t (GzAt p)))))))))
+
+  ;; Self-tail transition of inf-gz-blocks to its member-header mode at nx (flg bit 35), keeping one work buf.
+  ;; Header mode carries flushed=bstart=mbase=alen, the remaining limit, and the tracked accumulator capacity.
+  ;; Keeping that capacity is what makes later growth geometric, and no member adds a stack frame either way.
+  (defmacro gz-next-member (nx rem cfl buf acc alen pb cap)
+    `(inf-gz-blocks src ,nx end ,nx 0 0 ,buf 0 0 ,alen ,alen ,rem (fxor ,cfl 34359738368) cx tab emp emp ,acc 0 ,cap ,pb ,alen))
+
+  ;; Member-header mode of inf-gz-blocks (flg bit 35): validates one RFC 1952 header, streams a stored-only member
+  ;; straight into acc after its CRC-32 and ISIZE checks, and sends every other member through the sliding window.
+  (defmacro gz-header-body ()
+    `(match (gz-header src pos)
+       ((GzBad m) (values m -99))
+       ((GzAt qq)
+        (let (((q i64) qq)) (bind ((tot i64) (epos i64)) (if (and (fx< q end) (fx= (fxand (byte src q) 6) 0)) (stored-scan src q end 0 lim 1073741824) (values -1 0))
+          (let ((cfl (fxand flg 15)))
+            (cond
+              ((fx< tot 0)
+               (let* ((ih (if (fx> pos 0) 4096 (gz-member-hint src pos q lim)))
+                      (ic (if (fx> ih 4194304) 262144 ih))
+                      ((b0 !u8-vec) (if (fx>= (u8-vec-len out) 328) out (u8-vec-make (clamp-icap (fx- end q) ic lim) 0))))
+                 (inf-gz-blocks src q end q 0 0 b0 0 0 mbase mbase (fx+ mbase lim) (fxor cfl 16) cx tab emp emp acc 0
+                                (if (fx> mbase 0) acc-cap (if (fx> ih 4194304) ih 0)) prev-bout mbase)))
+              ((fx> (fx+ epos 8) end) (values "gzip: truncated trailer" -99))
+              ((and (fx= mbase 0) (fx= (fx+ epos 8) end))
+               (let ((so (gz-freeze-acc (stored-push-sb! src q epos (strbuf-new tot)))))
+                 (cond
+                   ((not (fx= (le32 src epos) (crc32 so))) (values "gzip: crc-32 mismatch" -99))
+                   ((not (fx= (le32 src (fx+ epos 4)) (fxand tot 4294967295))) (values "gzip: isize mismatch" -99))
+                   (t (values so end)))))
+              ((not (fx= (le32 src epos) (if (fx= tot 0) 0 (stored-crc src q epos 0)))) (values "gzip: crc-32 mismatch" -99))
+              ((not (fx= (le32 src (fx+ epos 4)) (fxand tot 4294967295))) (values "gzip: isize mismatch" -99))
+              ((fx= tot 0)
+               (if (fx= (fx+ epos 8) end) (values (gz-freeze-acc acc) end)
+                 (gz-next-member (fx+ epos 8) lim cfl out acc mbase prev-bout acc-cap)))
+              (t (let* ((nx (fx+ epos 8)) (done (fx= nx end))
+                        (m1s (if (or done (fx> mbase 0)) 0 (imax 0 (gz-next-stored-sz src nx end (fx- lim tot)))))
+                        ((a0 !strbuf) (if (fx= mbase 0) (strbuf-new (imin lim (fx+ tot m1s))) acc))
+                        ((a1 !strbuf) (stored-push-sb! src q epos a0)))
+                   (if done (values (gz-freeze-acc a1) end)
+                     (gz-next-member nx (fx- lim tot) cfl out a1 (fx+ mbase tot) tot (imax acc-cap (fx+ mbase tot)))))))))))))
+
+  ;; Member-finish mode of inf-gz-blocks (flg bit 34; pos=trailer offset, bstart=cumulative total): checks this
+  ;; member's CRC-32 and ISIZE against mbase, compacts an oversized acc, and tail-calls the header mode.
+  (defmacro gz-finish-body ()
+    `(let* ((ep pos) (tot bstart) (nx (fx+ ep 8)) (cfl (fxor 7 (fxand flg 8))))
+       (cond
+         ((fx> nx end) (values "gzip: truncated trailer" -99))
+         ((fx= flushed 0)
+          (let ((o (freeze-tvec out olen)))
+            (cond
+              ((not (fx= (le32 src ep) (crc32 o))) (values "gzip: crc-32 mismatch" -99))
+              ((not (fx= (le32 src (fx+ ep 4)) (fxand (fx- tot mbase) 4294967295))) (values "gzip: isize mismatch" -99))
+              ((fx= nx end) (values o ep))
+              ((fx= tot 0) (gz-next-member nx lim cfl (u8-vec-make 0 0) (strbuf-new 0) 0 prev-bout 0))
+              (t (let ((m1s (gz-next-stored-sz src nx end (fx- lim tot))))
+                   (if (fx< m1s 0)
+                     (gz-next-member nx (fx- lim tot) cfl (u8-vec-make 0 0) (strbuf-new 0) 0 prev-bout 0)
+                     (gz-next-member nx (fx- lim tot) cfl (u8-vec-make 0 0)
+                                     (strbuf-push-str! (strbuf-new (imin lim (fx+ tot m1s))) o) tot prev-bout (imin lim (fx+ tot m1s)))))))))
+         (t
+          (let ((crc1 (if (fx> olen base) (crc32-ieee-u8-vec crc out base (fx- olen base)) crc)))
+            (cond
+              ((not (fx= (le32 src ep) crc1)) (values "gzip: crc-32 mismatch" -99))
+              ((not (fx= (le32 src (fx+ ep 4)) (fxand (fx- tot mbase) 4294967295))) (values "gzip: isize mismatch" -99))
+              (t
+               (let* ((m1s (if (and (fx< nx end) (fx< tot (fxshr acc-cap 1))) (gz-next-stored-sz src nx end (fx- lim tot)) -2))
+                      ((a1 !strbuf) (cond ((fx= (fx- olen base) 1) (strbuf-push-byte! acc (u8-vec-ref out base))) ((fx> olen base) (push-u8-sb! acc out base olen)) (t acc))))
+                 (if (fx= nx end)
+                   (values (gz-freeze-acc a1) ep)
+                   (let* ((cap1 (cond ((fx= m1s -2) (imax acc-cap tot)) ((fx< m1s 0) 0) (t (imin lim (fx+ tot m1s)))))
+                          ((ah !strbuf) (if (fx= m1s -2) a1
+                                          (if (fx< m1s 0) (strbuf-new 0)
+                                            (let ((s1 (gz-freeze-acc a1))) (strbuf-push-str! (strbuf-new cap1) s1))))))
+                     (gz-next-member nx (fx- lim tot) cfl (if (fx<= (u8-vec-len out) 1048576) out (u8-vec-make 0 0)) ah tot prev-bout cap1)))))))))))
+
+  ;; Stored-tail finish mode of inf-gz-blocks (flg bits 34+35; pos=stored data, bb/bc=ln/sc, bstart=trailer
+  ;; offset): streams the validated tail into acc after this member's CRC-32 and ISIZE checks. A copy that isn't the
+  ;; last member grows geometrically, because exact sizing there recopies the whole prefix for every member.
+  (defmacro gz-stored-tail-body ()
+    `(let* ((d pos) (ln bb) (sc bc) (ep bstart) (dcnt (fx- olen base)) (tot2 (fx+ (fx+ (fx+ flushed dcnt) ln) sc))
+            (nx (fx+ ep 8)) (cfl (fxor 7 (fxand flg 8)))
+            (crc1 (if (fx> dcnt 0) (crc32-ieee-u8-vec crc out base dcnt) crc))
+            (crc3 (stored-crc src (fx+ d ln) ep (crc32-ieee-str crc1 src d ln))))
+       (cond
+         ((not (fx= (le32 src ep) crc3)) (values "gzip: crc-32 mismatch" -99))
+         ((not (fx= (le32 src (fx+ ep 4)) (fxand (fx- tot2 mbase) 4294967295))) (values "gzip: isize mismatch" -99))
+         ((and (fx< nx end) (fx< (gz-hdr-end src nx end) 0))
+          (gz-next-member nx (fx- lim tot2) cfl (u8-vec-make 0 0) (strbuf-new 0) 0 ln 0))
+         (t (let* ((cap2 (cond ((and (fx> flushed 0) (fx>= acc-cap tot2) (fx>= tot2 (fxshr acc-cap 1))) acc-cap) ((fx= nx end) tot2)
+                               (t (imin lim (fx+ tot2 (fxshr tot2 1))))))
+                   ((a0 !strbuf) (cond ((fx= flushed 0) (strbuf-new cap2))
+                                       ((and (fx>= acc-cap tot2) (fx>= tot2 (fxshr acc-cap 1))) acc)
+                                       (t (let ((s0 (gz-freeze-acc acc))) (strbuf-push-str! (strbuf-new cap2) s0)))))
+                   ((a1 !strbuf) (if (fx> dcnt 0) (push-u8-sb! a0 out base olen) a0))
+                   ((a2 !strbuf) (stored-push-sb! src (fx+ d ln) ep (strbuf-push-slice! a1 src d (fx+ d ln)))))
+              (if (fx= nx end) (values (gz-freeze-acc a2) ep)
+                (gz-next-member nx (fx- lim tot2) cfl (if (fx<= (u8-vec-len out) 1048576) out (u8-vec-make 0 0)) a2 tot2 ln cap2)))))))
+
+  ;; On overflow in a gzip member: doubles acc-cap, or steps 512K->1M->16M->ISIZE (capped <= 16 MiB while fl < 16 MiB
   ;; so spoofed 32 MiB ISIZE stays inside Wasm32 1024p on <= 16 MiB streams, then exact ISIZE <= 2*acc-cap once fl >= 16 MiB).
-  (def- gz-grow-cap ((src str) (start i64) (end i64) (fl i64) (lim i64) (acc-cap i64)) -> i64
+  ;; That final-trailer projection only describes the first member, so later members keep geometric growth.
+  (def- gz-grow-cap ((src str) (start i64) (end i64) (fl i64) (lim i64) (acc-cap i64) (mbase i64)) -> i64
     (let* ((geom (imin lim (imax (fxshl acc-cap 1) (fx+ fl 65536))))
            (span (imax 1 (fx- end (fx+ start 8))))
            (isize (if (fx>= end 8) (bytes-u32-at src (fx- end 4)) 0))
-           (ok (and (fx>= fl 524288) (fx<= isize lim) (fx<= span (fx+ isize 65536)) (fx<= (fx+ span isize) 41943040))))
+           (ok (and (fx= mbase 0) (fx>= fl 524288) (fx<= isize lim) (fx<= span (fx+ isize 65536)) (fx<= (fx+ span isize) 41943040))))
       (cond
         ((not ok) geom)
         ((and (fx>= fl 16777216) (fx>= isize fl) (fx<= isize (fxshl acc-cap 1))) isize)
@@ -1126,13 +1185,13 @@
 
   ;; Shared stop-at-cap rollover for inf-str-body (inf-str-blocks & inf-gz-blocks).
   (defmacro win-roll-call (self gz-p o1 ol1 pn bn cn bstart rf cx tab lens)
-    (let ((crc-e (if gz-p `(if (fx> __cnt 0) (crc32-ieee-u8-vec crc ,o1 base __cnt) crc) -1))
+    (let ((mb (if gz-p '(mbase) '())) (crc-e (if gz-p `(if (fx> __cnt 0) (crc32-ieee-u8-vec crc ,o1 base __cnt) crc) -1))
           (c0-e (if gz-p
                   `(if (fx> acc-cap 0) (imin lim (imax ,ol1 acc-cap)) (win-init-cap ,ol1 start end lim nil))
                   `(win-probe-cap ,ol1 ,ol1 (imax 1 (fx- ,pn start)) ,pn start end lim exact-end)))
           (gc-e (if gz-p
                   `(if (and (not (fx= flushed 0)) (fx> __fl acc-cap) (fx> acc-cap 0) (fx< acc-cap lim))
-                     (gz-grow-cap src start end __fl lim acc-cap) 0)
+                     (gz-grow-cap src start end __fl lim acc-cap mbase) 0)
                   `(if (and (not (fx= flushed 0)) (fx> __fl acc-cap) (fx> acc-cap 0) (fx< acc-cap lim))
                      (imin lim (imax (fxshl acc-cap 1) (fx+ __fl 65536))) 0)))
           (nc-e `(cond ((fx= flushed 0) __c0) ((fx> __gc 0) __gc) ((fx> __fl acc-cap) 0) (t acc-cap))))
@@ -1140,17 +1199,21 @@
               (__c0 (if (fx= flushed 0) ,c0-e 0)) (__gc ,gc-e) (__nc ,nc-e)
               ((__a1 !strbuf) (win-roll-acc! acc ,o1 base ,ol1 flushed __nc (fx> __gc 0)))
               ((__w1 !u8-vec) (slide-win-buf! ,o1 ,ol1)))
-         (,self src start end ,pn ,bn ,cn __w1 32768 32768 __fl ,bstart lim ,rf ,cx ,tab ,lens emp __a1 __crc1 __nc prev-bout))))
+         (,self src start end ,pn ,bn ,cn __w1 32768 32768 __fl ,bstart lim ,rf ,cx ,tab ,lens emp __a1 __crc1 __nc prev-bout ,@mb))))
 
-  ;; Compile-time specialized exit call: raw/zlib calls finish-raw-out (zero gzip refs); gzip calls finish-gz-out.
+  ;; Compile-time specialized exit call: raw/zlib calls finish-raw-out (zero gzip refs); gzip tail-calls its finish mode.
   (defmacro fin-str-call (gz-p o1 ol1 base flushed acc tot ep flg cx tab crc pb)
     (if gz-p
-      `(finish-gz-out src end ,o1 ,ol1 ,base ,flushed ,acc acc-cap ,tot ,ep lim ,flg ,cx ,tab emp ,crc ,pb)
+      `(inf-gz-blocks src start end ,ep 0 0 ,o1 ,ol1 ,base ,flushed ,tot lim (fxor ,flg 17179869184) ,cx ,tab emp emp ,acc ,crc acc-cap ,pb mbase)
       `(finish-raw-out ,o1 ,ol1 ,base ,flushed ,acc ,ep)))
 
-  ;; Shared body for inf-str-blocks (gz-p=nil, raw/zlib) and inf-gz-blocks (gz-p=t, gzip member 0).
+  ;; Charges a block to the work budget, except in gzip where the context never carries one.
+  (defmacro inf-finish (gz-p cx olen bstart bdyn fin)
+    (if gz-p `(values (if ,fin 1 0) ,cx) `(inf-finish-block ,cx ,olen ,bstart ,bdyn ,fin)))
+
+  ;; Shared body for inf-str-blocks (gz-p=nil, raw/zlib) and inf-gz-blocks (gz-p=t, gzip).
   (defmacro inf-str-body (self gz-p)
-    (let ((crc1-e (if gz-p '(if (fx> dcnt 0) (crc32-ieee-u8-vec crc out base dcnt) crc) -1))
+    (let ((mb (if gz-p '(mbase) '())) (crc1-e (if gz-p '(if (fx> dcnt 0) (crc32-ieee-u8-vec crc out base dcnt) crc) -1))
           (crc2-e (if gz-p '(if (fx> ln 0) (crc32-ieee-str crc1 src d ln) crc1) -1))
           (st-c0-e (if gz-p 'acc-cap '(if (fx= flushed 0) (win-init-cap tot1 start end lim exact-end) acc-cap)))
           (st-a00-e (if gz-p 'acc '(if (fx= flushed 0) (strbuf-new st-c0) acc)))
@@ -1158,7 +1221,8 @@
                      '(if (and (fx= (fxand flg 64) 0) (not fin) use-win (fx>= ln 8192) (fx> (fx- end (fx+ d ln)) 262144))
                         (stored-scan src (fx+ d ln) end 0 (fx- lim (fx+ btot ln)) 1073741824) (values -2 0))
                      '(values -2 0)))
-          (gz-fin-e (if gz-p '(gz-finish-stored-tail src end out olen base flushed acc acc-cap d ln sc ep lim flg cx tab emp crc) '(values "" -5))))
+          (st-nc-e (if gz-p '(imax st-c0 tot1) '(if (fx> tot1 st-c0) 0 st-c0)))
+          (gz-fin-e (if gz-p '(inf-gz-blocks src start end d ln sc out olen base flushed ep lim (fxor flg 51539607552) cx tab emp emp acc crc acc-cap prev-bout mbase) '(values "" -5))))
       `(let* ((cinfo (fxand flg 7)) (hw-bit (if (not (fx= (fxand flg 8) 0)) 160 0))
               (use-win (not (fx= (fxand flg 16) 0))) (exact-end (not (fx= (fxand flg 32) 0)))
               (rkind (fxand (fxshr flg 7) 3))
@@ -1180,10 +1244,10 @@
                ((not (fx= st 0)) (values "" (fx- 0 st)))
                (t (let* ((tot1 (fx+ flushed (fx- ol1 base))) (bout (fx- tot1 bstart))
                          (pb1 (if (or (fx>= bout 1024) (and (fx> bout 0) (not (fx= rkind 1)))) bout prev-bout)))
-                    (bind (ws cx1) (inf-finish-block cx tot1 bstart (not (fx= rkind 1)) rfin)
+                    (bind (ws cx1) (inf-finish ,gz-p cx tot1 bstart (not (fx= rkind 1)) rfin)
                       (cond ((fx< ws 0) (values "" -2))
                             ((fx= ws 1) (fin-str-call ,gz-p o1 ol1 base flushed acc tot1 (fx- pn (fxshr cn 3)) flg1 cx1 tab crc pb1))
-                            (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim (fxand flg1 127) cx1 tab lens emp acc crc acc-cap pb1))))))))
+                            (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim (fxand flg1 127) cx1 tab lens emp acc crc acc-cap pb1 ,@mb))))))))
            (with-refill src end pos bb bc p1 b1 c1
              (if (fx< c1 3) (values "" -4)
                (let ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3)) (b2 (fxshr b1 3)) (c2 (fx- c1 3))
@@ -1213,17 +1277,17 @@
                                                   ((a00 !strbuf) ,st-a00-e)
                                                   ((a0 !strbuf) (if (fx> dcnt 0) (push-u8-sb! a00 out base olen) a00))
                                                   ((a1 !strbuf) (if (fx= ln 0) a0 (strbuf-push-slice! a0 src d (fx+ d ln))))
-                                                  (nc1 (if (fx> tot1 st-c0) 0 st-c0)))
-                                             (bind (ws cx1) (inf-finish-block cx tot1 btot nil fin)
+                                                  (nc1 ,st-nc-e))
+                                             (bind (ws cx1) (inf-finish ,gz-p cx tot1 btot nil fin)
                                                (cond ((fx< ws 0) (values "" -2))
                                                      ((fx= ws 1) (fin-str-call ,gz-p out 0 0 tot1 a1 tot1 (fx+ d ln) flg-s cx1 tab crc2 pb1))
-                                                     (t (,self src start end (fx+ d ln) 0 0 out 0 0 tot1 tot1 lim flg-s cx1 tab emp emp a1 crc2 nc1 pb1))))))
+                                                     (t (,self src start end (fx+ d ln) 0 0 out 0 0 tot1 tot1 lim flg-s cx1 tab emp emp a1 crc2 nc1 pb1 ,@mb))))))
                                           ((and stop-cap (fx> (fx+ olen ln) (fx- (u8-vec-len out) 40)))
                                            (if (and (fx= flushed 0) fin)
                                              (let* ((tot1 (fx+ btot ln))
                                                     ((o0 !u8-vec) (u8-vec-copy (u8-vec-make (fx+ tot1 40) 0) 0 out 0 olen))
                                                     ((o1 !u8-vec) (if (fx= ln 0) o0 (u8-vec-png-unfilter-row 0 1 o0 olen src d emp 0 ln))))
-                                               (bind (ws cx1) (inf-finish-block cx tot1 btot nil t)
+                                               (bind (ws cx1) (inf-finish ,gz-p cx tot1 btot nil t)
                                                  (if (fx< ws 0) (values "" -2)
                                                    (fin-str-call ,gz-p o1 tot1 0 0 acc tot1 (fx+ d ln) flg-s cx1 tab crc prev-bout))))
                                              (win-roll-call ,self ,gz-p out olen pos bb bc btot flg-s cx tab emp)))
@@ -1232,16 +1296,16 @@
                                                     ((o0 !u8-vec) (if (fx> need ocap) (grow-out! out olen need glim) out))
                                                     ((o1 !u8-vec) (if (fx= ln 0) o0 (u8-vec-png-unfilter-row 0 1 o0 olen src d emp 0 ln)))
                                                     (tot1 (fx+ btot ln)) (pb1 (if (fx>= ln 1024) ln prev-bout)))
-                                               (bind (ws cx1) (inf-finish-block cx tot1 btot nil fin)
+                                               (bind (ws cx1) (inf-finish ,gz-p cx tot1 btot nil fin)
                                                  (cond ((fx< ws 0) (values "" -2))
                                                        ((fx= ws 1) (fin-str-call ,gz-p o1 need base flushed acc tot1 (fx+ d ln) flg-s cx1 tab crc pb1))
-                                                       (t (,self src start end (fx+ d ln) 0 0 o1 need base flushed tot1 lim flg-s cx1 tab emp emp acc crc acc-cap pb1)))))))))))))))))
+                                                       (t (,self src start end (fx+ d ln) 0 0 o1 need base flushed tot1 lim flg-s cx1 tab emp emp acc crc acc-cap pb1 ,@mb)))))))))))))))))
                    ((fx= ty 1)
                     (if (and (fx>= c2 7) (fx= (fxand b2 127) 0))
-                      (bind (ws cx1) (inf-finish-block cx btot btot nil fin)
+                      (bind (ws cx1) (inf-finish ,gz-p cx btot btot nil fin)
                         (cond ((fx< ws 0) (values "" -2))
                               ((fx= ws 1) (fin-str-call ,gz-p out olen base flushed acc btot (fx- p1 (fxshr (fx- c2 7) 3)) flg cx1 tab crc prev-bout))
-                              (t (,self src start end p1 (fxshr b2 7) (fx- c2 7) out olen base flushed btot lim flg cx1 tab emp emp acc crc acc-cap prev-bout))))
+                              (t (,self src start end p1 (fxshr b2 7) (fx- c2 7) out olen base flushed btot lim flg cx1 tab emp emp acc crc acc-cap prev-bout ,@mb))))
                       (let* ((cf (if (fx> (u8-vec-len (deflatectx-ftab cx)) 0) cx (make-deflatectx (build-fixed-r5) (deflatectx-work cx))))
                              ((o1 !u8-vec) (inf-blk-fixed! src end p1 b2 c2 out olen local-lim cinfo (fxor hw-bit (if use-win 256 0)) (deflatectx-ftab cf) emp fin prev-bout))
                              (oc1 (fx- (u8-vec-len o1) 40)) (st-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (st (fxand st-raw 127))
@@ -1252,10 +1316,10 @@
                           ((fx= st 32) (win-roll-call ,self ,gz-p o1 ol1 pn bn cn btot (fxor (fxand flg1 127) (fxor 128 (if fin 512 0))) cf tab emp))
                           ((not (fx= st 0)) (values "" (fx- 0 st)))
                           (t (let* ((tot1 (fx+ flushed (fx- ol1 base))) (bout (fx- tot1 btot)) (pb1 (if (fx>= bout 1024) bout prev-bout)))
-                               (bind (ws cx1) (inf-finish-block cf tot1 btot nil fin)
+                               (bind (ws cx1) (inf-finish ,gz-p cf tot1 btot nil fin)
                                  (cond ((fx< ws 0) (values "" -2))
                                        ((fx= ws 1) (fin-str-call ,gz-p o1 ol1 base flushed acc tot1 (fx- pn (fxshr cn 3)) flg1 cx1 tab crc pb1))
-                                       (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim flg1 cx1 tab emp emp acc crc acc-cap pb1))))))))))
+                                       (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim flg1 cx1 tab emp emp acc crc acc-cap pb1 ,@mb))))))))))
                    ((fx= ty 2)
                     (bind (st nd p2a b2a c2a lns cl cd) (inf-dyn-hdr src end p1 b2 c2)
                       (if (fx< st 0) (values "" st)
@@ -1281,10 +1345,10 @@
                                             cx t1 lns))
                             ((not (fx= rst 0)) (values "" (fx- 0 rst)))
                             (t (let* ((tot1 (fx+ flushed (fx- ol1 base))) (bout (fx- tot1 btot)) (pb1 (if (fx> bout 0) bout prev-bout)))
-                                 (bind (ws cx1) (inf-finish-block cx tot1 btot t fin)
+                                 (bind (ws cx1) (inf-finish ,gz-p cx tot1 btot t fin)
                                    (cond ((fx< ws 0) (values "" -2))
                                          ((fx= ws 1) (fin-str-call ,gz-p o1 ol1 base flushed acc tot1 (fx- pn (fxshr cn 3)) flg1 cx1 t1 crc pb1))
-                                         (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim flg1 cx1 t1 emp emp acc crc acc-cap pb1)))))))))))
+                                         (t (,self src start end pn bn cn o1 ol1 base flushed tot1 lim flg1 cx1 t1 emp emp acc crc acc-cap pb1 ,@mb)))))))))))
                    (t (values "" -5))))))))))
 
   ;; Strictly self-tail-recursive raw/zlib string-API DEFLATE decoder (O(1) stack on Wasm32, zero gzip dependencies).
@@ -1296,14 +1360,19 @@
     -> (values str i64)
     (inf-str-body inf-str-blocks nil))
 
-  ;; Strictly self-tail-recursive gzip member-0 string-API DEFLATE decoder with L2-hot streaming CRC-32 and live !strbuf
-  ;; handoff into gz-members for concatenated gzip streams (O(1) stack on Wasm32).
+  ;; Strictly self-tail-recursive gzip decoder (O(1) stack on Wasm32): flg bits 34..35 select DEFLATE blocks
+  ;; through the sliding window, member finish, member header, or stored-tail finish, with mbase bytes before
+  ;; this member and streaming CRC-32 into one live !strbuf, so concatenated members never add a stack frame.
   (def- inf-gz-blocks ((src str) (start i64) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
                        (base i64) (flushed i64) (bstart i64) (lim i64) (flg i64)
                        (cx DeflateCtx) (tab !u8-vec) (lens u8-vec) (emp u8-vec)
-                       (acc !strbuf) (crc i64) (acc-cap i64) (prev-bout i64))
+                       (acc !strbuf) (crc i64) (acc-cap i64) (prev-bout i64) (mbase i64))
     -> (values str i64)
-    (inf-str-body inf-gz-blocks t))
+    (let ((mode (fxand flg 51539607552)))
+      (cond ((fx= mode 0) (inf-str-body inf-gz-blocks t))
+            ((fx= mode 17179869184) (gz-finish-body))
+            ((fx= mode 34359738368) (gz-header-body))
+            (t (gz-stored-tail-body)))))
 
   ;; Clamps initial !u8-vec buffer capacity to [0, lim] + 328B slack without over-allocating on tiny/bomb spans.
   (def- clamp-icap ((span i64) (init-cap i64) (lim i64)) -> i64
@@ -1319,12 +1388,6 @@
     (if (or (fx< start 0) (fx< end start) (fx> end (len src))) (values "" -4)
       (let* (((o0 !u8-vec) (u8-vec-make (clamp-icap (fx- end start) init-cap lim) 0)) (emp (u8-vec-make 0 0)))
         (inf-str-blocks src start end start 0 0 o0 0 0 0 0 lim (fxor cinfo (if exact-end 48 16)) cx (u8-vec-make 0 0) emp emp (strbuf-new 0) -1 0 -1))))
-
-  ;; Inflates gzip member 0 from src[start..end) via inf-gz-blocks (exact-end=nil so trailing members/garbage never
-  ;; drive speculative sizing) with streaming CRC-32, bounded uninitialized !strbuf sb-hint, and live handoff to gz-members.
-  (def- inflate-gz-to-str ((src str) (start i64) (end i64) (lim i64) (init-cap i64) (sb-hint i64)) -> (values str i64)
-    (let (((o0 !u8-vec) (u8-vec-make (clamp-icap (fx- end start) init-cap lim) 0)) (emp (u8-vec-make 0 0)))
-      (inf-gz-blocks src start end start 0 0 o0 0 0 0 0 lim 23 (ctx0) (u8-vec-make 0 0) emp emp (strbuf-new 0) 0 sb-hint -1)))
 
   ;; Inflates raw DEFLATE src[start..end) into caller-owned dst !u8-vec (reusing dst if >= 328B, growing on demand up to lim+328).
   ;; The range check stays even though callers prove it first, because removing it lets -Os clone this dispatch into its callers.
@@ -1476,50 +1539,18 @@
   ;; Decompresses a zlib stream with the default 16 MiB output cap.
   (def zlib-decompress ((src str)) -> (res/Result str str) (zlib-decompress-limit src (default-max-out-bytes)))
 
-  ;; --- RFC 1952 gzip decoder and budgeted single-member decoders ---
-
-  ;; Outcome of parsing an RFC 1952 gzip member header: payload start offset or error message.
-  (data GzHdr (GzAt (pos i64)) (GzBad (msg str)))
-
-  ;; Returns offset just past the NUL byte at or after p in s, or -1 if none exists.
-  (def- past-nul ((s str) (p i64)) -> i64 (let ((z (bytes-find-byte s p 0))) (if (fx< z 0) -1 (fx+ z 1))))
-
-  ;; Parses optional FEXTRA, FNAME, FCOMMENT, and FHCRC fields of a gzip member header starting at h.
-  (def- gz-fields ((s str) (h i64) (flg i64)) -> GzHdr
-    (let ((p (gz-hdr-end s h (len s))))
-      (cond
-        ((fx< p 0) (GzBad "gzip: truncated header"))
-        ((fx= (fxand flg 2) 0) (GzAt p))
-        ((not (fx= (fxand (crc32-ieee-str 0 s h (fx- (fx- p 2) h)) 65535) (le16 s (fx- p 2)))) (GzBad "gzip: header crc mismatch"))
-        (t (GzAt p)))))
-
-  ;; Validates the 10-byte RFC 1952 gzip header at offset h and parses any optional header fields.
-  (def- gz-header ((s str) (h i64)) -> GzHdr
-    (cond
-      ((fx> (fx+ h 10) (len s)) (GzBad "gzip: truncated header"))
-      ((not (and (fx= (byte s h) 31) (fx= (byte s (fx+ h 1)) 139))) (GzBad "gzip: bad magic"))
-      ((not (fx= (byte s (fx+ h 2)) 8)) (GzBad "gzip: unsupported compression method"))
-      ((not (fx= (fxand (byte s (fx+ h 3)) 224) 0)) (GzBad "gzip: reserved flag bits set"))
-      (t (gz-fields s h (byte s (fx+ h 3))))))
-
-  ;; Appends b[i..n) from borrowed &u8-vec onto affine !strbuf sb in 28-byte/7-byte bursts (zero temp alloc).
+  ;; Appends b[i..n) from borrowed &u8-vec onto affine !strbuf sb in 32-byte/8-byte bursts (zero temp alloc).
   (def- push-u8-sb! ((sb !strbuf) (b &u8-vec) (i i64) (n i64)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 28) n)
-       (let* (((s1 !strbuf) (strbuf-push-u56! sb (u8-vec-u56-at b i)))
-              ((s2 !strbuf) (strbuf-push-u56! s1 (u8-vec-u56-at b (fx+ i 7))))
-              ((s3 !strbuf) (strbuf-push-u56! s2 (u8-vec-u56-at b (fx+ i 14)))))
-         (push-u8-sb! (strbuf-push-u56! s3 (u8-vec-u56-at b (fx+ i 21))) b (fx+ i 28) n)))
-      ((fx<= (fx+ i 7) n) (push-u8-sb! (strbuf-push-u56! sb (u8-vec-u56-at b i)) b (fx+ i 7) n))
+      ((fx<= (fx+ i 32) n)
+       (let* (((s1 !strbuf) (strbuf-push-u64! sb (u8-vec-u64-at b i)))
+              ((s2 !strbuf) (strbuf-push-u64! s1 (u8-vec-u64-at b (fx+ i 8))))
+              ((s3 !strbuf) (strbuf-push-u64! s2 (u8-vec-u64-at b (fx+ i 16)))))
+         (push-u8-sb! (strbuf-push-u64! s3 (u8-vec-u64-at b (fx+ i 24))) b (fx+ i 32) n)))
+      ((fx<= (fx+ i 8) n) (push-u8-sb! (strbuf-push-u64! sb (u8-vec-u64-at b i)) b (fx+ i 8) n))
       ((fx<= (fx+ i 4) n) (push-u8-sb! (strbuf-push-u32! sb (u8-vec-u32-at b i)) b (fx+ i 4) n))
       ((fx< i n) (push-u8-sb! (strbuf-push-byte! sb (u8-vec-ref b i)) b (fx+ i 1) n))
       (t sb)))
-
-  ;; Consumes affine !u8-vec o1 via FBIP freeze-tvec and bulk-appends o1[base..ol1) onto affine !strbuf acc.
-  (def- drain-tvec-sb! ((acc !strbuf) (o1 !u8-vec) (base i64) (ol1 i64)) -> !strbuf
-    (if (fx<= ol1 base) acc
-      (let ((s (freeze-tvec o1 ol1)))
-        (if (fx= base 0) (strbuf-push-str! acc s) (strbuf-push-slice! acc s base ol1)))))
 
   ;; True when RFC 1952 header at offset h has the BGZF FEXTRA subfield ('B','C').
   (def- gz-bgzf? ((s str) (h i64) (ns i64)) -> bool
@@ -1545,122 +1576,13 @@
   ;; Freezes !strbuf into a string via FBIP (isolated so PWF keeps rt_fbip_strbuf_to_str; in-place when tail <= 4 KiB or len >= tail).
   (def- gz-freeze-acc ((acc !strbuf)) -> str (strbuf-to-str acc))
 
-  ;; Strictly self-tail-recursive multi-member gzip decoder (O(1) stack on Wasm32) reusing one 24 KiB tab + work buf (<= 1 MiB).
-  ;; mode: 0 = parse member header at pos, 1 = decode DEFLATE block into buf, 2 = finish member trailer at pos (olen=n).
-  (def- gz-members ((s str) (mode i64) (pos i64) (bb i64) (bc i64) (olen i64) (lim i64) (cinfo-fl i64)
-                    (cx DeflateCtx) (buf !u8-vec) (tab !u8-vec) (emp u8-vec) (acc !strbuf) (alen i64) (prev-bout i64))
-    -> (res/Result str str)
-    (let ((ns (len s)))
-      (cond
-        ((fx= mode 0)
-         (match (gz-header s pos)
-           ((GzBad m) (res/Err m))
-           ((GzAt q)
-            (bind (tot epos) (if (and (fx< q ns) (fx= (fxand (byte s q) 6) 0)) (stored-scan s q ns 0 lim 1073741824) (values -1 0))
-              (cond
-                ((fx< tot 0)
-                 (let* ((hint (gz-member-hint s pos q lim))
-                        ((b0 !u8-vec) (if (fx>= (u8-vec-len buf) 328) buf (u8-vec-make (fx+ (imin lim (imax 0 hint)) 328) 0))))
-                   (gz-members s 1 q 0 0 0 lim cinfo-fl cx b0 tab emp acc alen prev-bout)))
-                ((fx> (fx+ epos 8) ns) (res/Err "gzip: truncated trailer"))
-                ((and (fx= alen 0) (fx= (fx+ epos 8) ns))
-                 (let ((so (gz-freeze-acc (stored-push-sb! s q epos (strbuf-new tot)))))
-                   (cond
-                     ((not (fx= (le32 s epos) (crc32 so))) (res/Err "gzip: crc-32 mismatch"))
-                     ((not (fx= (le32 s (fx+ epos 4)) (fxand tot 4294967295))) (res/Err "gzip: isize mismatch"))
-                     (t (res/Ok so)))))
-                ((not (fx= (le32 s epos) (if (fx= tot 0) 0 (stored-crc s q epos 0)))) (res/Err "gzip: crc-32 mismatch"))
-                ((not (fx= (le32 s (fx+ epos 4)) (fxand tot 4294967295))) (res/Err "gzip: isize mismatch"))
-                ((fx= tot 0)
-                 (if (fx= (fx+ epos 8) ns) (res/Ok (gz-freeze-acc acc))
-                   (gz-members s 0 (fx+ epos 8) 0 0 0 lim cinfo-fl cx buf tab emp acc alen prev-bout)))
-                (t (let* ((nx (fx+ epos 8)) (done (fx= nx ns))
-                          (m1s (if (or done (fx> alen 0)) 0 (imax 0 (gz-next-stored-sz s nx ns (fx- lim tot)))))
-                          ((a0 !strbuf) (if (fx= alen 0) (strbuf-new (imin lim (fx+ tot m1s))) acc))
-                          ((a1 !strbuf) (stored-push-sb! s q epos a0)))
-                     (if done (res/Ok (gz-freeze-acc a1))
-                       (gz-members s 0 nx 0 0 0 (fx- lim tot) cinfo-fl cx buf tab emp a1 (fx+ alen tot) tot)))))))))
-        ((fx= mode 1)
-         (with-refill s ns pos bb bc p1 b1 c1
-           (if (fx< c1 3) (res/Err (inf-err-msg 4))
-             (let ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3)) (b2 (fxshr b1 3)) (c2 (fx- c1 3))
-                   (hw-bit (if (not (fx= (fxand cinfo-fl 8) 0)) 160 0)))
-               (cond
-                 ((fx= ty 0)
-                  (let* (((o1 !u8-vec) (inf-blk-stored! s ns p1 c2 buf olen lim emp))
-                         (oc1 (fx- (u8-vec-len o1) 40)) (st (fxand (u8-vec-u32-at o1 (fx+ oc1 20)) 127)))
-                    (if (not (fx= st 0)) (res/Err (inf-err-msg st))
-                      (let* ((pn (u8-vec-u32-at o1 oc1)) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
-                             (bout (fx- ol1 olen)) (pb1 (if (fx>= bout 1024) bout prev-bout)))
-                        (gz-members s (if fin 2 1) pn 0 0 ol1 lim cinfo-fl cx o1 tab emp acc alen pb1)))))
-                 ((fx= ty 1)
-                  (if (and (fx>= c2 7) (fx= (fxand b2 127) 0))
-                    (let ((c3 (fx- c2 7)))
-                      (gz-members s (if fin 2 1) (if fin (fx- p1 (fxshr c3 3)) p1) (fxshr b2 7) c3 olen lim cinfo-fl cx buf tab emp acc alen prev-bout))
-                    (let* ((cf (if (fx> (u8-vec-len (deflatectx-ftab cx)) 0) cx (make-deflatectx (build-fixed-r5) (deflatectx-work cx))))
-                           ((o1 !u8-vec) (inf-blk-fixed! s ns p1 b2 c2 buf olen lim 7 hw-bit (deflatectx-ftab cf) emp fin prev-bout))
-                           (oc1 (fx- (u8-vec-len o1) 40)) (st-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (st (fxand st-raw 127)))
-                      (if (not (fx= st 0)) (res/Err (inf-err-msg st))
-                        (let* ((pn (u8-vec-u32-at o1 oc1)) (cn (u8-vec-u32-at o1 (fx+ oc1 4)))
-                               (bn (get-i64-le o1 (fx+ oc1 8))) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
-                               (cf1 (if (not (fx= (fxand st-raw 128) 0)) (fxor cinfo-fl 8) cinfo-fl))
-                               (bout (fx- ol1 olen)) (pb1 (if (fx>= bout 1024) bout prev-bout)))
-                          (gz-members s (if fin 2 1) (if fin (fx- pn (fxshr cn 3)) pn) bn cn ol1 lim cf1 cf o1 tab emp acc alen pb1))))))
-                 ((fx= ty 2)
-                  (bind (st nd p2a b2a c2a lens cl cd) (inf-dyn-hdr s ns p1 b2 c2)
-                    (if (fx< st 0) (res/Err (inf-err-msg (fx- 0 st)))
-                      (let* ((nlen (fxand nd 1023)) (ndist (fxshr nd 10)) (cl-l (fxand st 65535)) (cd-l (fxshr st 16))
-                             (rem-in (fx- ns p2a)) (small-dyn (dyn-small? fin rem-in prev-bout))
-                             (short-d (if (and (fx>= ndist 5) (fx<= ndist 8)) 32 0))
-                             (do-p2 (and (not small-dyn) (dyn-do-p2? fin rem-in prev-bout short-d cl)))
-                             ((t1 !u8-vec) (inf-dyn-build! lens nlen ndist cl cd cl-l cd-l small-dyn do-p2 tab emp))
-                             ((o1 !u8-vec) (inf-dyn-exec! s ns p2a b2a c2a buf olen lim t1 lens cl cd 7 small-dyn short-d hw-bit))
-                             (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))
-                        (if (not (fx= rst 0)) (res/Err (inf-err-msg rst))
-                          (let* ((pn (u8-vec-u32-at o1 oc1)) (cn (u8-vec-u32-at o1 (fx+ oc1 4)))
-                                 (bn (get-i64-le o1 (fx+ oc1 8))) (ol1 (u8-vec-u32-at o1 (fx+ oc1 16)))
-                                 (cf1 (if (not (fx= (fxand rst-raw 128) 0)) (fxor cinfo-fl 8) cinfo-fl))
-                                 (bout (fx- ol1 olen)) (pb1 (if (fx> bout 0) bout prev-bout)))
-                            (gz-members s (if fin 2 1) (if fin (fx- pn (fxshr cn 3)) pn) bn cn ol1 lim cf1 cx o1 t1 emp acc alen pb1)))))))
-                 (t (res/Err (inf-err-msg 5))))))))
-        (t
-         (cond
-           ((fx> (fx+ pos 8) ns) (res/Err "gzip: truncated trailer"))
-           ((and (fx> olen 0) (fx= alen 0) (fx= (fx+ pos 8) ns))
-            (let ((o (freeze-tvec buf olen)))
-              (cond
-                ((not (fx= (le32 s pos) (crc32 o))) (res/Err "gzip: crc-32 mismatch"))
-                ((not (fx= (le32 s (fx+ pos 4)) (fxand olen 4294967295))) (res/Err "gzip: isize mismatch"))
-                (t (res/Ok o)))))
-           ((not (fx= (le32 s pos) (if (fx= olen 0) 0 (crc32-ieee-u8-vec 0 buf 0 olen)))) (res/Err "gzip: crc-32 mismatch"))
-           ((not (fx= (le32 s (fx+ pos 4)) (fxand olen 4294967295))) (res/Err "gzip: isize mismatch"))
-           ((fx= olen 0)
-            (if (fx= (fx+ pos 8) ns) (res/Ok (gz-freeze-acc acc))
-              (gz-members s 0 (fx+ pos 8) 0 0 0 lim cinfo-fl cx (if (fx<= (u8-vec-len buf) 1048576) buf (u8-vec-make 0 0)) tab emp acc alen prev-bout)))
-           (t (let* ((done (fx= (fx+ pos 8) ns))
-                     ((a0 !strbuf) (if (fx= alen 0) (strbuf-new (imin lim (if (and (not done) (fx>= olen 262144)) (fx+ olen 65536) olen))) acc))
-                     (keep-buf (and (not done) (fx<= (u8-vec-len buf) 1048576))))
-                (if keep-buf
-                  (let (((a1 !strbuf) (if (fx= olen 1) (strbuf-push-byte! a0 (u8-vec-ref buf 0)) (push-u8-sb! a0 buf 0 olen))))
-                    (gz-members s 0 (fx+ pos 8) 0 0 0 (fx- lim olen) cinfo-fl cx buf tab emp a1 (fx+ alen olen) prev-bout))
-                  (let (((a1 !strbuf) (drain-tvec-sb! a0 buf 0 olen)))
-                    (if done (res/Ok (gz-freeze-acc a1))
-                      (gz-members s 0 (fx+ pos 8) 0 0 0 (fx- lim olen) cinfo-fl cx (u8-vec-make 0 0) tab emp a1 (fx+ alen olen) prev-bout)))))))))))
-
-  ;; Decompresses gzip (RFC 1952) sharing max-out cap; non-BGZF non-stored m0 uses inflate-gz-to-str (<= 16 MiB ISIZE hint), else gz-members.
+  ;; Decompresses gzip (RFC 1952) sharing max-out cap through the one self-tail-recursive inf-gz-blocks loop,
+  ;; whose header mode streams stored members and sends every compressed member through the sliding window.
   (def gzip-decompress-limit ((src str) (max-out i64)) -> (res/Result str str)
-    (let ((lim (clamp-limit max-out)) (ns (len src)))
-      (match (gz-header src 0)
-        ((GzBad m) (res/Err m))
-        ((GzAt q)
-         (if (or (gz-bgzf? src 0 ns)
-                 (and (fx< q ns) (fx= (fxand (byte src q) 6) 0) (bind (tot _ep) (stored-scan src q ns 0 lim 1073741824) (fx>= tot 0))))
-           (gz-members src 0 0 0 0 0 lim 7 (ctx0) (u8-vec-make 0 0) (u8-vec-make 0 0) (u8-vec-make 0 0) (strbuf-new 0) 0 -1)
-           (let* ((ih (gz-member-hint src 0 q lim))
-                  (ic (if (fx> ih 4194304) 262144 ih))
-                  (sbh (if (fx> ih 4194304) ih 0)))
-             (bind (o e) (inflate-gz-to-str src q ns lim ic sbh)
-               (cond ((fx= e -99) (res/Err o)) ((fx< e 0) (res/Err (inf-err-msg (fx- 0 e)))) (t (res/Ok o))))))))))
+    (let ((emp (u8-vec-make 0 0)))
+      (bind (o e) (inf-gz-blocks src 0 (len src) 0 0 0 (u8-vec-make 0 0) 0 0 0 0 (clamp-limit max-out) (fxor 7 34359738368) (ctx0)
+                                 (u8-vec-make 0 0) emp emp (strbuf-new 0) 0 0 -1 0)
+        (cond ((fx= e -99) (res/Err o)) ((fx< e 0) (res/Err (inf-err-msg (fx- 0 e)))) (t (res/Ok o))))))
 
   ;; Decompresses a gzip stream with the default 16 MiB output cap.
   (def gzip-decompress ((src str)) -> (res/Result str str) (gzip-decompress-limit src (default-max-out-bytes)))
