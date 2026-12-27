@@ -817,6 +817,62 @@
                              (fx< t-prune (fx* 2 (if (fx> t-build 5000000) t-build 5000000))))))
     (and align-ok pre-align-ok empty-prune-ok hist-len-ok conflict-ok adv-ok exp-ok fast-prune-ok)))
 
+;; Values of every kind, with many ties, so a mixed-type ordered index sees NULL, BOOL, REAL, TEXT and extreme INT keys.
+(def- mixed-val ((r i64)) -> dbt/DbVal
+  (case (fxmod r 11)
+    (0 (dbt/DbNull)) (1 (dbt/DbBool (fx= (fxmod (fx/ r 11) 2) 0))) (2 (dbt/DbText "")) (3 (dbt/DbText "ab"))
+    (4 (dbt/DbReal -0.0)) (5 (dbt/DbReal 1.5)) (6 (dbt/DbInt (dbt/DB-I61-MIN))) (7 (dbt/DbInt (dbt/DB-I61-MAX)))
+    (else (dbt/DbInt (fxmod (fx/ r 11) 5)))))
+
+;; A small PK domain that includes both ends of the i61 range.
+(def- mixed-pk ((r i64)) -> i64
+  (case (fxmod r 23) (0 (dbt/DB-I61-MIN)) (1 (dbt/DB-I61-MAX)) (else (fx- (fxmod (fx/ r 23) 40) 9))))
+
+;; Random puts and deletes on the indexed table.
+(def- mixed-snap ((snap st/DbSnap) (r i64) (left i64)) -> st/DbSnap
+  (if (fx= left 0)
+    snap
+    (let* ((r2 (rng-next r)) (pk (mixed-pk r)) (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (mixed-val r2) (dbt/DbNull))))
+           (next (if (fx= (fxmod r2 5) 0) (st/db-snap-del snap 1 pk) (st/db-snap-put snap 1 row))))
+      (mixed-snap (match next ((res/Ok s) s) ((res/Err e) (error (dbt/db-err-msg e)))) (rng-next r2) (fx- left 1)))))
+
+;; Insert row into rows, kept ascending by value then PK (stable for the ascending PK input of naive-range).
+(def- insert-by-val ((row dbt/DbRow) (rows (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (or (null rows) (fx< (dbt/dbval-compare (at (dbt/dbrow-vals row) 1) (at (dbt/dbrow-vals (car rows)) 1)) 0))
+    (cons row rows)
+    (cons (car rows) (insert-by-val row (cdr rows)))))
+
+;; Index range by brute force: filter a full scan by comparison and insertion-sort it.
+(def- naive-range ((rows (list dbt/DbRow)) (lo dbt/DbVal) (hi dbt/DbVal) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null rows)
+    acc
+    (let ((v (at (dbt/dbrow-vals (car rows)) 1)))
+      (naive-range (cdr rows) lo hi
+        (if (and (fx>= (dbt/dbval-compare v lo) 0) (fx<= (dbt/dbval-compare v hi) 0)) (insert-by-val (car rows) acc) acc)))))
+
+;; PK range by brute force over a full scan.
+(def- naive-pks ((rows (list dbt/DbRow)) (lo i64) (hi i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (null rows)
+    (reverse acc)
+    (let ((pk (dbt/dbrow-pk (car rows))))
+      (naive-pks (cdr rows) lo hi (if (and (fx>= pk lo) (fx<= pk hi)) (cons (car rows) acc) acc)))))
+
+;; First n rows (all of them for a negative n).
+(def- first-n ((rows (list dbt/DbRow)) (n i64)) -> (list dbt/DbRow)
+  (if (or (null rows) (fx= n 0)) nil (cons (car rows) (first-n (cdr rows) (fx- n 1)))))
+
+;; Ascending, descending and PK ranges with random bounds (crossed ones included) and limits against the brute force.
+(def- fuzz-ranges ((snap st/DbSnap) (r i64) (left i64)) -> bool
+  (if (fx= left 0)
+    t
+    (let* ((r2 (rng-next r)) (r3 (rng-next r2)) (r4 (rng-next r3)) (lo (mixed-val r)) (hi (mixed-val r2)) (rows (st/db-snap-all-rows snap 1))
+           (lim (case (fxmod r3 9) (0 0) (1 1) (2 2) (3 5) (4 (dbt/DB-I61-MAX)) (5 (dbt/DB-I61-MIN)) (else -1)))
+           (want (naive-range rows lo hi nil)) (a (mixed-pk r3)) (b (mixed-pk r4)))
+      (and (equal (st/db-index-range snap 1 "idx_bucket_ord" lo hi lim) (first-n want lim))
+           (equal (st/db-index-range-desc snap 1 "idx_bucket_ord" lo hi lim) (first-n (reverse want) lim))
+           (equal (st/db-pk-range snap 1 a b lim) (first-n (naive-pks rows a b nil) lim))
+           (fuzz-ranges (if (fx= (fxmod left 10) 0) (mixed-snap snap r4 9) snap) r4 (fx- left 1))))))
+
 ;; Execute every deterministic fuzz phase and return zero only when all invariants hold; otherwise exit nonzero via
 ;; tk/finish!.
 (def main () -> i64 (!io !try)
@@ -826,9 +882,10 @@
          (si-ok (check "MVCC FCW-SI schedules and indexes"
                         (and (fuzz-si-loop 19 200) (fuzz-si-adversarial) (fuzz-si-history-prune))))
          (multi-ok (check "multi-table SI differential" (fuzz-multi-si)))
+         (range-ok (check "ordered index and PK ranges against brute force" (fuzz-ranges (mixed-snap (base-snap) 5 150) 7 1500)))
          (sql-snap (sql-snap-loop (base-snap) 0 25))
          (sql-ok (check "SQL rendering and AQL aggregate differential" (fuzz-sql-loop sql-snap 0 200)))
          (quote-ok (check "SQL dialect quoting and bind ordering" (fuzz-quoting 27183 200)))
          (graph-ok (check "AlienGraph and refill fence differential" (fuzz-graph))))
-    (tk/finish! (and bt-ok bulk-ok bin-ok si-ok multi-ok sql-ok quote-ok graph-ok) "[OK] db-fuzz: all deterministic invariants"
+    (tk/finish! (and bt-ok bulk-ok bin-ok si-ok multi-ok range-ok sql-ok quote-ok graph-ok) "[OK] db-fuzz: all deterministic invariants"
                 "db-fuzz: a deterministic invariant failed")))

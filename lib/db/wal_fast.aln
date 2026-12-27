@@ -59,9 +59,10 @@
   ;; Metadata follows scratch: token (8), record count (4), pending count in bytes (2), padding (2).
   (def- row-pos ((pk i64)) -> i64 (fx+ 32784 (fx* pk 25)))
 
-  ;; A caller chooses capacity up front; direct addressing replaces hashing and schema checks.
+  ;; A caller chooses capacity up front; direct addressing replaces hashing and schema checks. The first bound keeps the
+  ;; slot position from overflowing, so a whole slot below nbytes needs no division.
   (def- valid-pk? ((pk i64) (nbytes i64)) -> bool
-    (and (fx>= pk 0) (fx< pk (fx/ (fx- nbytes 32784) 25))))
+    (and (fx>= pk 0) (fx< pk nbytes) (fx<= (fx+ (row-pos pk) 25) nbytes)))
 
   ;; Packed signed values store all eight bytes; recover the sign from the highest byte via 1 u56 + 1 byte load.
   (def- signed-at ((buf &u8-vec) (off i64)) -> i64
@@ -165,25 +166,26 @@
           (if (and snapshot? (fx= (at buf p) 1)) (error "duplicate checkpoint key") (store-row buf p a b c)))
         (error "invalid fast WAL record"))))
 
-  ;; Replay rows inside one chunk buffer raw[i..), setting scratch byte buf[0]=1 if tail ended early.
+  ;; Replay rows inside one chunk buffer raw[i..), the first following LSN prev; a tail that ends early sets buf[0] to 1.
   ;; Strictly self-tail-recursive so outer replay stays O(1) Wasm32 call stack under --wasm-no-tail-call.
-  (def- replay-rows ((raw str) (i i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec))
+  (def- replay-rows ((raw str) (i i64) (off i64) (end i64) (prev i64) (req i64) (strict? bool) (buf !u8-vec))
       -> !u8-vec
-    (let* ((pos (fx+ off i)) (r (fx/ (fx- pos 24) 48)) (rem (fx- (len raw) i)))
+    (let* ((pos (fx+ off i)) (rem (fx- (len raw) i)))
       (cond
         ((fx= rem 0) buf)
         ((or (fx< rem 48) (not (fx= (crc32c-str 0 raw i 44) (bytes-u32-at raw (fx+ i 44)))))
-         (if (and (fx>= pos req) (or (not strict?) (fx<= (fx- end pos) 48))) (u8-vec-set (cursor buf r 0) 0 1)
+         (if (and (fx>= pos req) (or (not strict?) (fx<= (fx- end pos) 48)))
+           (u8-vec-set (cursor buf (fx/ (fx- pos 24) 48) 0) 0 1)
            (error "fast WAL interior or checkpoint CRC mismatch")))
-        (t (replay-rows raw (fx+ i 48) off end base req strict?
-             (apply-record raw i (fx+ base (fx+ r 1)) (fx< pos req) buf))))))
+        (t (let ((lsn (fx+ prev 1)))
+             (replay-rows raw (fx+ i 48) off end lsn req strict? (apply-record raw i lsn (fx< pos req) buf)))))))
 
   ;; A read failure is not a torn tail. Bound each pread so log length does not drive allocation size (O(1) stack).
   (def- replay ((fd i64) (off i64) (end i64) (base i64) (req i64) (strict? bool) (buf !u8-vec)) -> !u8-vec (!fs-ro !try)
     (if (fx= off end) (cursor buf (fx/ (fx- off 24) 48) 0)
       (let* ((rem (fx- end off)) (n (if (fx< rem 65520) rem 65520)) (raw (read-at fd off n)))
         (if (and raw (fx= n (len raw)))
-          (let (((b2 !u8-vec) (replay-rows raw 0 off end base req strict? buf)))
+          (let (((b2 !u8-vec) (replay-rows raw 0 off end (fx+ base (fx/ (fx- off 24) 48)) req strict? buf)))
             (if (fx= (at b2 0) 1) (u8-vec-set b2 0 0) (replay fd (fx+ off n) end base req strict? b2)))
           (error "fast WAL short read")))))
 
@@ -279,17 +281,18 @@
     (if (fx>= p (len buf)) n (count-rows buf (fx+ p 25) (fx+ n (at buf p)))))
 
   ;; Batch current rows into 32 KiB scratch chunks (up to 682 frames per pwrite) instead of one 48B pwrite per row.
-  (def- checkpoint-rows ((fd i64) (rows &u8-vec) (p i64) (off i64) (lsn i64) (fill i64) (buf !u8-vec)) -> i64 !fs
-    (cond
-      ((fx>= p (len rows)) (if (fx= fill 0) 0 (write-pending fd buf off fill nil)))
-      ((fx= (at rows p) 0) (checkpoint-rows fd rows (fx+ p 25) off lsn fill buf))
-      ((fx> (fx+ fill 48) 32768)
-       (let ((rc (write-pending fd buf off fill nil)))
-         (if (fx< rc 0) rc (checkpoint-rows fd rows p (fx+ off fill) lsn 0 buf))))
-      (t
-       (let (((out !u8-vec) (encode buf fill (fx+ lsn 1) (fx/ (fx- p 32784) 25)
-                              (signed-at rows (fx+ p 1)) (signed-at rows (fx+ p 9)) (signed-at rows (fx+ p 17)))))
-         (checkpoint-rows fd rows (fx+ p 25) off (fx+ lsn 1) (fx+ fill 48) out)))))
+  (def- checkpoint-rows ((fd i64) (rows &u8-vec) (pk i64) (off i64) (lsn i64) (fill i64) (buf !u8-vec)) -> i64 !fs
+    (let ((p (row-pos pk)))
+      (cond
+        ((fx>= p (len rows)) (if (fx= fill 0) 0 (write-pending fd buf off fill nil)))
+        ((fx= (at rows p) 0) (checkpoint-rows fd rows (fx+ pk 1) off lsn fill buf))
+        ((fx> (fx+ fill 48) 32768)
+         (let ((rc (write-pending fd buf off fill nil)))
+           (if (fx< rc 0) rc (checkpoint-rows fd rows pk (fx+ off fill) lsn 0 buf))))
+        (t
+         (let (((out !u8-vec) (encode buf fill (fx+ lsn 1) pk
+                                (signed-at rows (fx+ p 1)) (signed-at rows (fx+ p 9)) (signed-at rows (fx+ p 17)))))
+           (checkpoint-rows fd rows (fx+ pk 1) off (fx+ lsn 1) (fx+ fill 48) out))))))
 
   ;; Sync and atomically publish the new inode; keep either crash outcome recoverable.
   (def- publish ((log WalFastLog) (fd i64) (tmp str) (base i64) (count i64) (buf !u8-vec))
@@ -318,6 +321,6 @@
       (cond
         ((fx< fd 0) (let ((_ (fence log -5))) nil))
         ((and (fx= (fd-pwrite fd (header base count) 0) 24)
-              (fx= (checkpoint-rows fd next 32784 24 base 0 (u8-vec-make 32768 0)) 0))
+              (fx= (checkpoint-rows fd next 0 24 base 0 (u8-vec-make 32768 0)) 0))
          (publish log fd tmp base count next))
         (t (let ((_ (fd-close fd)) (_f (fence log -5))) nil))))))
