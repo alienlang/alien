@@ -148,14 +148,14 @@
       (none (cat what " matches no file (moved, deleted or misspelled?)"))
       (t nil))))
 
-;; Problems of the rows of one key in front of acc.
+;; Problems of the rows of one key in front of acc. A dotted tail would be ignored by every reader of the table.
 (def- rows-problems ((key str) (rows any) (files (list str)) (acc (list str))) -> (list str)
-  (if (not (pairp rows)) acc
+  (if (not (pairp rows)) (if (null rows) acc (cons (cat key ": its rows end in a dotted " (format-sexp rows)) acc))
     (let ((bad (row-problem key (car rows) files))) (rows-problems key (cdr rows) files (if (null bad) acc (cons bad acc))))))
 
 ;; Problems of table: rows without files, keys that stand twice or that no rule uses. seen has the keys before this one.
 (def- table-problems ((table any) (files (list str)) (used (list str)) (seen (list str)) (acc (list str))) -> (list str)
-  (if (not (pairp table)) (reverse acc)
+  (if (not (pairp table)) (reverse (if (null table) acc (cons (cat "the table ends in a dotted " (format-sexp table)) acc)))
     (let* ((key (str (car (car table))))
            (acc1 (cond ((null (cdr (car table))) (cons (cat key ": this key has no rows") acc))
                        ((member key seen) (cons (cat key ": this key stands twice") acc))
@@ -1715,6 +1715,11 @@
          (names (one '(later-prefix "lib/d/")) "has files now") (names (one '(later-part "/jwt")) "has files now")
          (names (one '(exakt "lib/a.aln")) "not a row") (names (one '(exact "")) "not a row") (names (one '(exact)) "not a row") (names (one '(exact "lib/a.aln" "lib/gone.aln")) "not a row")
          (names (try '(("k")) (list "k")) "has no rows")
+         ;; Dotted tails: of a row, of the rows of a key, instead of rows, and of the table.
+         (names (one '(exact "lib/a.aln" . "lib/gone.aln")) "not a row")
+         (names (try '(("k" (exact "lib/a.aln") . "lib/gone.aln")) (list "k")) "end in a dotted \"lib/gone.aln\"")
+         (names (try '(("k" . "lib/gone.aln")) (list "k")) "end in a dotted")
+         (equal (try '(("k" (exact "lib/a.aln")) . "m") (list "k")) "the table ends in a dotted \"m\"")
          (names (try '(("k" (exact "lib/a.aln"))) nil) "no rule uses")
          (names (try '(("k" (exact "lib/a.aln")) ("k" (exact "lib/a.aln"))) (list "k")) "stands twice")
          (names (try '() (list "k")) "does not have it")
