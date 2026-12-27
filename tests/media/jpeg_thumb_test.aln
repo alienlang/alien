@@ -1720,6 +1720,38 @@
             (fx= (img/image-byte-at ia 3) (fx- 255 (img/image-byte-at ip 3)))) "scaled CMYK APP14 inv")))
   0)
 
+;; Checks subsampling reporting uses luma-to-chroma ratios, since T.81 factors are relative and ffmpeg writes 4:2:2 as 2x2/1x2.
+(def- test-relative-sampling-labels () -> i64 (!io)
+  (let* ((sub422 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 2 1 2 1 2)) "422 2x2/1x2 decode")))
+         (sub440 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 2 2 1 2 1)) "440 2x2/2x1 decode")))
+         (sub444 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 1 2 1 2 1 2)) "444 1x2 decode")))
+         (sub411 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 4 1 1 1 1 1)) "411 decode")))
+         (sub3x1 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 3 1 1 1 1 1)) "3x1 decode")))
+         (sub-mixed (jpg/jpegdecoded-subsampling
+                      (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 2 1 1 1 2 1)) "mixed chroma decode")))
+         (sub-mixed-v (jpg/jpegdecoded-subsampling
+                        (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 1 2 1 1 1 2)) "mixed chroma rows decode")))
+         (sub3x2 (jpg/jpegdecoded-subsampling
+                   (unwrap-ok (jpg/jpeg-decode (build-custom-sof-jpeg 192 32 24 3 3 1 2 1 2 1)) "3x1/2x1 decode")))
+         (hdr2x3 (car (unwrap-ok (jpg/jpeg-parse-header (build-custom-sof-jpeg 192 32 24 3 1 3 1 2 1 2) 4096 4096 67108864 1000000)
+                        "1x3/1x2 header"))))
+    (check-all!
+      ((eq sub422 's422) "2x2/1x2 reports s422")
+      ((eq sub440 's440) "2x2/2x1 reports s440")
+      ((eq sub444 's444) "1x2 everywhere reports s444")
+      ((eq sub411 's411) "4x1/1x1 still reports s411")
+      ((eq sub3x1 'other) "3x1/1x1 still reports other")
+      ((eq sub-mixed 'other) "unequal chroma factors still report other")
+      ((eq sub-mixed-v 'other) "unequal vertical chroma factors report other")
+      ((eq sub3x2 'other) "3x1/2x1 does not divide evenly and reports other")
+      ((eq (jpg/classify-subsampling hdr2x3) 'other) "1x3/1x2 does not divide evenly and reports other")))
+  0)
+
 ;; Entrypoint executing all Wave 13 Part B + Wave M1B/M1C/M1E thumbnail tests and returning "MEDIA_JPEG_THUMB_OK".
 (def main () -> str (!io)
   (test-thumb-geom)
@@ -1751,5 +1783,6 @@
   (test-m1e-scaled-lenient-eoi)
   (test-m1e-audit-regressions)
   (test-subsampled-422-440-411-and-cmyk)
+  (test-relative-sampling-labels)
   (print "MEDIA_JPEG_THUMB_OK")
   "MEDIA_JPEG_THUMB_OK")

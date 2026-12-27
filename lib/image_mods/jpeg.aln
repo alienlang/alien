@@ -1241,20 +1241,19 @@
                                (jpegheader-saw-jfif hdr) (jpegheader-saw-adobe hdr)
                                (jpegheader-adobe-transform hdr)))
 
-  ;; Classifies JPEG chroma subsampling for metadata reporting from component count and sampling factors.
+  ;; Classifies subsampling by the ratio of component 1 to components 2 and 3, since T.81 factors are relative (ffmpeg writes 4:2:2 as 2x2/1x2).
   (def- classify-subsampling-fields ((nf i64) (hs i64-vec) (vs i64-vec)) -> sym
     (if (fx= nf 1)
       'gray
-      (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)))
+      (let* ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)) (hc (i64-vec-ref hs 1)) (vc (i64-vec-ref vs 1))
+             (hr (if (and (fx> hc 0) (fx= hc (i64-vec-ref hs 2)) (fx= (fxmod h0 hc) 0)) (fx/ h0 hc) -1))
+             (vr (if (and (fx> vc 0) (fx= vc (i64-vec-ref vs 2)) (fx= (fxmod v0 vc) 0)) (fx/ v0 vc) -1)))
         (cond
-          ((and (fx= h0 (i64-vec-ref hs 1)) (fx= h0 (i64-vec-ref hs 2))
-                (fx= v0 (i64-vec-ref vs 1)) (fx= v0 (i64-vec-ref vs 2)))
-           's444)
-          ((not (chroma-1x1? hs vs)) 'other)
-          ((and (fx= h0 2) (fx= v0 1)) 's422)
-          ((and (fx= h0 2) (fx= v0 2)) 's420)
-          ((and (fx= h0 1) (fx= v0 2)) 's440)
-          ((and (fx= h0 4) (fx= v0 1)) 's411)
+          ((and (fx= hr 1) (fx= vr 1)) 's444)
+          ((and (fx= hr 2) (fx= vr 1)) 's422)
+          ((and (fx= hr 2) (fx= vr 2)) 's420)
+          ((and (fx= hr 1) (fx= vr 2)) 's440)
+          ((and (fx= hr 4) (fx= vr 1)) 's411)
           (t 'other)))))
 
   ;; Classifies JPEG chroma subsampling from a public JpegHeader.
