@@ -21,11 +21,12 @@
 
   ;; ---- Pinned normalization constants (ampk_vision_abi.h) ----
   ;; Mean of channel c for architecture arch (8 = CLIP, otherwise SigLIP).
-  (def norm-mean ((arch i64) (c i64)) -> f64
-    (rn/f32-from-bits (if (fx= arch 8) (cond ((fx= c 0) 1056342330) ((fx= c 1) 1055549534) (t 1053884671)) 1056964608)))
+  (def norm-mean ((arch i64) (c i64)) -> f64 (norm-c arch c 1056342330 1055549534 1053884671))
   ;; Standard deviation of channel c for architecture arch.
-  (def norm-std ((arch i64) (c i64)) -> f64
-    (rn/f32-from-bits (if (fx= arch 8) (cond ((fx= c 0) 1049201104) ((fx= c 1) 1048955252) (t 1049440936)) 1056964608)))
+  (def norm-std ((arch i64) (c i64)) -> f64 (norm-c arch c 1049201104 1048955252 1049440936))
+  ;; One pinned CLIP channel constant from its three binary32 patterns, or SigLIP 0.5 for other architectures.
+  (def- norm-c ((arch i64) (c i64) (b0 i64) (b1 i64) (b2 i64)) -> f64
+    (rn/f32-from-bits (if (fx= arch 8) (cond ((fx= c 0) b0) ((fx= c 1) b1) (t b2)) 1056964608)))
 
   ;; ---- AMPK-RS1 fixed-point resize ----
   ;; Largest tap count of one output sample for image_size s (ampk_vis_kmax).
@@ -85,9 +86,6 @@
           (let ((ws (raw-weights xmin xmax bn c2 sn nil))) (cons xmin (norm-weights ws (sum-i ws 0) nil)))))))
   ;; PIL clip8 of a Q22 accumulator.
   (def- clip8 ((v i64)) -> i64 (if (fx<= v 0) 0 (let ((q (fxshr v 22))) (if (fx> q 255) 255 q))))
-  ;; Returns total tap count across cs, or -1 if any column has empty coefficients (tap bound violated).
-  (def- check-count-ck ((cs (list (pair i64 (list i64)))) (acc i64)) -> i64
-    (cond ((null cs) acc) ((null (cdr (car cs))) -1) (t (check-count-ck (cdr cs) (fx+ acc (len (cdr (car cs))))))))
   ;; Writes one tap coefficient list ks into flat !i64-vec ck starting at p.
   (def- write-ks ((ks (list i64)) (p i64) (ck !i64-vec)) -> !i64-vec
     (if (null ks) ck (write-ks (cdr ks) (fx+ p 1) (i64-vec-set ck p (car ks)))))
@@ -113,10 +111,13 @@
         (bind (r g b) (htap-rgb src p ck k0 k1 2097152 2097152 2097152)
           (hrow-flat! src base cx coff ck (fx+ j 1) s (fx+ off 3)
                       (u8-vec-set (u8-vec-set (u8-vec-set hbuf off (clip8 r)) (fx+ off 1) (clip8 g)) (fx+ off 2) (clip8 b)))))))
-  ;; Column coefficient lists for crop columns j .. s - 1.
-  (def- col-coefs ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (km i64) (acc (list (pair i64 (list i64)))))
-    -> (list (pair i64 (list i64)))
-    (if (fx>= j s) (reverse acc) (col-coefs w fw x0 (fx+ j 1) s km (cons (vis-axis-coefs w fw (fx+ x0 j) km) acc))))
+  ;; Column coefficient lists for crop columns j .. s - 1 with their total tap count (-1 when a tap bound fails).
+  (def- col-coefs ((w i64) (fw i64) (x0 i64) (j i64) (s i64) (km i64) (tot i64) (acc (list (pair i64 (list i64)))))
+    -> (values (list (pair i64 (list i64))) i64)
+    (if (fx>= j s) (values (reverse acc) tot)
+      (let ((c (vis-axis-coefs w fw (fx+ x0 j) km)))
+        (if (null (cdr c)) (values nil -1)
+          (col-coefs w fw x0 (fx+ j 1) s km (fx+ tot (len (cdr c))) (cons c acc))))))
   ;; Computes missing horizontally resampled rows [y..yend) into km-slot ring buffer hbuf (borrows htag read-only).
   (def- ensure-ring-buf! ((y i64) (yend i64) (km i64) (s i64) (nb i64) (rgb str) (stride i64)
                           (cx i64-vec) (coff i64-vec) (ck i64-vec) (htag &i64-vec) (hbuf !u8-vec)) -> !u8-vec
@@ -180,14 +181,14 @@
       (if (or (fx<= s 0) (fx<= w 0) (fx<= h 0) (fx< row-b 0) (fx< stride row-b)
               (fx< prev-b 0) (fx< (len rgb) (fx+ prev-b row-b)))
         nil
-        (let* ((g (vis-geometry arch s w h)) (km (vis-kmax s))
-               (cs (col-coefs w (car g) (car (cdr (cdr g))) 0 s km nil)) (tot-ck (check-count-ck cs 0)))
+        (let* ((g (vis-geometry arch s w h)) (km (vis-kmax s)))
+          (bind (cs tot-ck) (col-coefs w (car g) (car (cdr (cdr g))) 0 s km 0 nil)
           (if (fx< tot-ck 0) nil
             (let ((nb (fx* 3 s)))
               (bind (cx coff ck) (pack-cs cs 0 0 (i64-vec-make s 0) (i64-vec-make (fx+ s 1) 0) (i64-vec-make tot-ck 0))
                 (resize-rows-flat 0 s h (cadr g) (car (cdr (cdr (cdr g)))) km rgb stride cx coff ck
                                   (i64-vec-make km -1) (u8-vec-make (fx* km nb) 0) (i64-vec-make km 0)
-                                  (u8-vec-make (fx* nb s) 0)))))))))
+                                  (u8-vec-make (fx* nb s) 0))))))))))
 
   ;; ---- Vision ops ----
   ;; Builds exact 256-entry binary32 normalization LUT for one channel (256 divisions instead of s*s).
@@ -306,8 +307,7 @@
   ;; Fused 8-partial sum of (x - mean)^2 over xs via flat 8-slot !f32-vec (zero intermediate list; mean=0.0 -> sum of squares).
   (def- devsq-sum8 ((xs (list f64)) (mean f64) (p !f32-vec) (k i64)) -> f64
     (if (null xs)
-      (red8 (f32-vec-ref p 0) (f32-vec-ref p 1) (f32-vec-ref p 2) (f32-vec-ref p 3)
-            (f32-vec-ref p 4) (f32-vec-ref p 5) (f32-vec-ref p 6) (f32-vec-ref p 7))
+      (rn/reduce8-v p)
       (let* ((d (rn/r32-sub (car xs) mean)) (l (fxand k 7)))
         (devsq-sum8 (cdr xs) mean (f32-vec-set p l (rn/r32-add (f32-vec-ref p l) (rn/r32-mul d d))) (fx+ k 1)))))
   ;; n +0 values.
@@ -403,12 +403,13 @@
     (let ((i (ad/kind-index p kind 0 (ad/u32 p 12))))
       (if (fx< i 0) (cons 0 0) (cons (ad/u64-at p (ad/slot-off i 8)) (ad/u64-at p (ad/slot-off i 16))))))
   ;; Section bytes of kind, returning empty string when out of bounds.
-  (def- sec-bytes ((pkg str) (kind i64)) -> str
-    (let* ((s (sec-of (sub pkg 0 1152) kind)) (off (car s)) (sz (cdr s)) (n (len pkg)))
+  (def- sec-bytes ((pkg str) (p str) (kind i64)) -> str
+    (let* ((s (sec-of p kind)) (off (car s)) (sz (cdr s)) (n (len pkg)))
       (if (or (fx< off 0) (fx< sz 0) (fx> off n) (fx> sz (fx- n off))) "" (sub pkg off (fx+ off sz)))))
   ;; Parse the sections the interpreter reads.
   (def- vpkg-of ((pkg str)) -> VPkg
-    (make-vpkg (sub pkg 0 1152) (sec-bytes pkg 2) (sec-bytes pkg 4) (sec-bytes pkg 5) pkg (car (sec-of (sub pkg 0 1152) 3))))
+    (let ((p (sub pkg 0 1152)))
+      (make-vpkg p (sec-bytes pkg p 2) (sec-bytes pkg p 4) (sec-bytes pkg p 5) pkg (car (sec-of p 3)))))
   ;; Byte offset of view vid's record in PLAN.
   (def- vrec ((k VPkg) (vid i64)) -> i64 (fx+ 16 (fx+ (fx* 16 (ad/u32 (vpkg-pl k) 0)) (fx* 32 vid))))
   ;; Row count of a buffer view (mode one -> 1, constant -> rows).
@@ -419,49 +420,42 @@
     (let ((o (vrec k vid)) (pl (vpkg-pl k)))
       (cons (ad/u32 pl o) (fx+ (ad/u64-at pl (fx+ o 8)) (fx* r (ad/u32 pl (fx+ o 16)))))))
   ;; Byte size of buffer bid.
-  (def- buf-size ((k VPkg) (bid i64)) -> i64 (ad/u64-at (vpkg-mp k) (fx+ 16 (fx+ (fx* 32 bid) 16))))
-  ;; n zero floats as a pvec.
-  (def- zpvec-f ((n i64) (v (pvec f64))) -> (pvec f64) (if (fx<= n 0) v (zpvec-f (fx- n 1) (pvec-push v 0.0))))
-  ;; n zero bytes as a pvec.
-  (def- zpvec-i ((n i64) (v (pvec i64))) -> (pvec i64) (if (fx<= n 0) v (zpvec-i (fx- n 1) (pvec-push v 0))))
+  (def- buf-size ((k VPkg) (bid i64)) -> i64 (ad/u64-at (vpkg-mp k) (fx+ 32 (fx* 32 bid))))
+  ;; n copies of z as a pvec.
+  (def- (zpvec a) ((n i64) (z a) (v (pvec a))) -> (pvec a) (if (fx<= n 0) v (zpvec (fx- n 1) z (pvec-push v z))))
+  ;; Buffer bid in m, zero-filled to n copies of z on first use.
+  (def- (buf-of a) ((m (map i64 (pvec a))) (bid i64) (n i64) (z a)) -> (pvec a)
+    (let ((b (get m bid))) (if (null b) (zpvec n z (pvec-empty)) b)))
   ;; The F32 word pvec of buffer bid (zero-filled on first use).
-  (def- fbuf ((k VPkg) (st VSt) (bid i64)) -> (pvec f64)
-    (let ((b (get (vst-fb st) bid))) (if (null b) (zpvec-f (fx/ (buf-size k bid) 4) (pvec-empty)) b)))
+  (def- fbuf ((k VPkg) (st VSt) (bid i64)) -> (pvec f64) (buf-of (vst-fb st) bid (fx/ (buf-size k bid) 4) 0.0))
   ;; The byte pvec of buffer bid (zero-filled on first use).
-  (def- bbuf ((k VPkg) (st VSt) (bid i64)) -> (pvec i64)
-    (let ((b (get (vst-bb st) bid))) (if (null b) (zpvec-i (buf-size k bid) (pvec-empty)) b)))
-  ;; n consecutive float pvec values from index i.
-  (def- pv-slice-f ((v (pvec f64)) (i i64) (n i64) (acc (list f64))) -> (list f64)
-    (if (fx<= n 0) (reverse acc) (pv-slice-f v (fx+ i 1) (fx- n 1) (cons (pvec-ref v i) acc))))
-  ;; n consecutive byte pvec values from index i.
-  (def- pv-slice-i ((v (pvec i64)) (i i64) (n i64) (acc (list i64))) -> (list i64)
-    (if (fx<= n 0) (reverse acc) (pv-slice-i v (fx+ i 1) (fx- n 1) (cons (pvec-ref v i) acc))))
-  ;; Store floats xs into a pvec from index i.
-  (def- pv-store-f ((v (pvec f64)) (i i64) (xs (list f64))) -> (pvec f64)
-    (if (null xs) v (pv-store-f (pvec-set v i (car xs)) (fx+ i 1) (cdr xs))))
-  ;; Store bytes xs into a pvec from index i.
-  (def- pv-store-i ((v (pvec i64)) (i i64) (xs (list i64))) -> (pvec i64)
-    (if (null xs) v (pv-store-i (pvec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+  (def- bbuf ((k VPkg) (st VSt) (bid i64)) -> (pvec i64) (buf-of (vst-bb st) bid (buf-size k bid) 0))
+  ;; n consecutive pvec values from index i.
+  (def- (pv-slice a) ((v (pvec a)) (i i64) (n i64) (acc (list a))) -> (list a)
+    (if (fx<= n 0) (reverse acc) (pv-slice v (fx+ i 1) (fx- n 1) (cons (pvec-ref v i) acc))))
+  ;; Store xs into a pvec from index i.
+  (def- (pv-store a) ((v (pvec a)) (i i64) (xs (list a))) -> (pvec a)
+    (if (null xs) v (pv-store (pvec-set v i (car xs)) (fx+ i 1) (cdr xs))))
   ;; F32 row r (n values) of buffer view vid.
   (def- rd-f ((k VPkg) (st VSt) (vid i64) (r i64) (n i64)) -> (list f64)
-    (let ((a (vaddr k vid r))) (pv-slice-f (fbuf k st (car a)) (fx/ (cdr a) 4) n nil)))
+    (let ((a (vaddr k vid r))) (pv-slice (fbuf k st (car a)) (fx/ (cdr a) 4) n nil)))
   ;; Rows 0 .. rows - 1 of a buffer view as F32 lists.
   (def- rd-rows ((k VPkg) (st VSt) (vid i64) (r i64) (rows i64) (n i64) (acc (list (list f64)))) -> (list (list f64))
     (if (fx>= r rows) (reverse acc) (rd-rows k st vid (fx+ r 1) rows n (cons (rd-f k st vid r n) acc))))
   ;; Write F32 row r of buffer view vid.
   (def- wr-f ((k VPkg) (st VSt) (vid i64) (r i64) (xs (list f64))) -> VSt
     (let ((a (vaddr k vid r)))
-      (make-vst (put (vst-fb st) (car a) (pv-store-f (fbuf k st (car a)) (fx/ (cdr a) 4) xs)) (vst-bb st))))
+      (make-vst (put (vst-fb st) (car a) (pv-store (fbuf k st (car a)) (fx/ (cdr a) 4) xs)) (vst-bb st))))
   ;; Write consecutive F32 rows from row r.
   (def- wr-rows ((k VPkg) (st VSt) (vid i64) (r i64) (rows (list (list f64)))) -> VSt
     (if (null rows) st (wr-rows k (wr-f k st vid r (car rows)) vid (fx+ r 1) (cdr rows))))
   ;; Byte row r (n bytes) of buffer view vid.
   (def- rd-b ((k VPkg) (st VSt) (vid i64) (r i64) (n i64)) -> (list i64)
-    (let ((a (vaddr k vid r))) (pv-slice-i (bbuf k st (car a)) (cdr a) n nil)))
+    (let ((a (vaddr k vid r))) (pv-slice (bbuf k st (car a)) (cdr a) n nil)))
   ;; Write byte row r of buffer view vid.
   (def- wr-b ((k VPkg) (st VSt) (vid i64) (r i64) (xs (list i64))) -> VSt
     (let ((a (vaddr k vid r)))
-      (make-vst (vst-fb st) (put (vst-bb st) (car a) (pv-store-i (bbuf k st (car a)) (cdr a) xs)))))
+      (make-vst (vst-fb st) (put (vst-bb st) (car a) (pv-store (bbuf k st (car a)) (cdr a) xs)))))
   ;; Tensor id, dtype, layout, d0, quant offset and scale offset of the tensor named by view vid.
   (def- tinfo ((k VPkg) (vid i64)) -> (list i64)
     (let* ((tid (fxand (ad/u32 (vpkg-pl k) (vrec k vid)) 2147483647)) (e (fx+ 16 (fx* 64 tid))) (ts (vpkg-ts k)))
@@ -483,7 +477,7 @@
     -> (list (list f64))
     (if (fx>= r rows)
       (reverse acc)
-      (ten-rows-loop pkg base d0 w f16 (fx+ r 1) rows (cons (plain-vals pkg (fx+ base (fx* r (fx* d0 w))) d0 f16 nil) acc))))
+      (ten-rows-loop pkg (fx+ base (fx* d0 w)) d0 w f16 (fx+ r 1) rows (cons (plain-vals pkg base d0 f16 nil) acc))))
   ;; Bytes of a string range as a fixnum list.
   (def- str-bytes ((s str) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) (reverse acc) (str-bytes s (fx+ i 1) (fx- n 1) (cons (byte s i) acc))))
@@ -500,11 +494,11 @@
                       (if (fx= lay 1) (rl/unpack-layout1-q8-0 wq ws rows nb) (rl/unpack-layout2-q8-0 wq ws rows nb)))))))
       (q8-row-lists l0 rb 0 rows nil)))
   ;; Split layout-0 bytes into row byte lists.
-  (def- q8-row-lists ((s str) (rb i64) (r i64) (rows i64) (acc (list (list i64)))) -> (list (list i64))
-    (if (fx>= r rows) (reverse acc) (q8-row-lists s rb (fx+ r 1) rows (cons (str-bytes s (fx* r rb) rb nil) acc))))
+  (def- q8-row-lists ((s str) (rb i64) (off i64) (rows i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx<= rows 0) (reverse acc) (q8-row-lists s rb (fx+ off rb) (fx- rows 1) (cons (str-bytes s off rb nil) acc))))
   ;; Optional F32 bias vector of a view (nil for no bias).
-  (def- bias-of ((k VPkg) (has bool) (vid i64)) -> (? (list f64))
-    (if has (car (ten-rows-f k vid)) nil))
+  (def- bias-of ((k VPkg) (fl i64) (o i64)) -> (? (list f64))
+    (if (fx= (fxand fl 4) 0) nil (car (ten-rows-f k (op-v k o 3)))))
   ;; Q8_0 MATMUL of one A8_32 row against layout-0 weight rows (+ bias).
   (def- mm-q8-row ((ws (list (list i64))) (bs (? (list f64))) (a (list i64)) (nb i64) (acc (list f64))) -> (list f64)
     (if (null ws)
@@ -516,24 +510,23 @@
   ;; View id of operand slot j of the op record at o.
   (def- op-v ((k VPkg) (o i64) (j i64)) -> i64 (ad/u32 (vpkg-pl k) (fx+ o (fx+ 8 (fx* 4 j)))))
   ;; Integer immediate j of the op record at o.
-  (def- op-i ((k VPkg) (o i64) (j i64)) -> i64 (ad/u32 (vpkg-pl k) (fx+ o (fx+ 32 (fx* 4 j)))))
+  (def- op-i ((k VPkg) (o i64) (j i64)) -> i64 (op-v k o (fx+ j 6)))
   ;; MATMUL rows r .. n - 1 (F32/F16 or Q8_0 weights).
-  (def- mm-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64) (ti (list i64)) (wf (list (list f64))) (wq (list (list i64)))
-                 (bs (? (list f64)))) -> VSt
+  (def- mm-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64) (kd i64) (q8 bool) (wf (list (list f64)))
+                 (wq (list (list i64))) (bs (? (list f64)))) -> VSt
     (if (fx>= r n)
       st
-      (let* ((kd (at ti 3)) (q8 (fx= (at ti 1) 8))
-             (y (if q8
-                  (mm-q8-row wq bs (rd-b k st (op-v k o 1) r (fx* 36 (fx/ kd 32))) (fx/ kd 32) nil)
-                  (ref-matmul-f32 wf bs (rd-f k st (op-v k o 1) r kd)))))
-        (mm-rows k (wr-f k st (op-v k o 2) r y) o (fx+ r 1) n ti wf wq bs))))
+      (let ((y (if q8
+                 (mm-q8-row wq bs (rd-b k st (op-v k o 1) r (fx* 36 (fx/ kd 32))) (fx/ kd 32) nil)
+                 (ref-matmul-f32 wf bs (rd-f k st (op-v k o 1) r kd)))))
+        (mm-rows k (wr-f k st (op-v k o 2) r y) o (fx+ r 1) n kd q8 wf wq bs))))
   ;; Op 6: MATMUL.
   (def- run-matmul ((k VPkg) (st VSt) (o i64) (fl i64)) -> OpR
     (let* ((ti (tinfo k (op-v k o 0))) (q8 (fx= (at ti 1) 8)))
       (make-opr (rn/err-ok)
-                (mm-rows k st o 0 (vrows-of k (op-v k o 1)) ti
+                (mm-rows k st o 0 (vrows-of k (op-v k o 1)) (at ti 3) q8
                          (if q8 nil (ten-rows-f k (op-v k o 0))) (if q8 (ten-rows-q8 k (op-v k o 0)) nil)
-                         (bias-of k (not (fx= (fxand fl 4) 0)) (op-v k o 3))))))
+                         (bias-of k fl o)))))
   ;; Op 3: LAYERNORM rows r .. n - 1 (optional bias, optional fused A8_32 output).
   (def- ln-rows ((k VPkg) (st VSt) (o i64) (fl i64) (r i64) (n i64) (ws (list f64)) (bs (? (list f64))) (eps f64)) -> OpR
     (if (fx>= r n)
@@ -546,33 +539,27 @@
                (if (fx= (car q) 0)
                  (ln-rows k (wr-b k st (op-v k o 2) r (cdr q)) o fl (fx+ r 1) n ws bs eps)
                  (make-opr (car q) st))))))))
-  ;; Op 5: QUANT_A8 (A8_32) rows r .. n - 1.
-  (def- qa-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64)) -> OpR
+  ;; Ops 5 and 11, rows r .. n - 1: QUANT_A8 byte output, or GELU float output when gelu is true.
+  (def- qa-gelu-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64) (gelu bool)) -> OpR
     (if (fx>= r n)
       (make-opr (rn/err-ok) st)
-      (let ((q (rn/quant-a8-32 (rd-f k st (op-v k o 0) r (op-i k o 0)))))
-        (if (fx= (car q) 0) (qa-rows k (wr-b k st (op-v k o 1) r (cdr q)) o (fx+ r 1) n) (make-opr (car q) st)))))
+      (let ((x (rd-f k st (op-v k o 0) r (op-i k o 0))))
+        (if gelu
+          (let ((g (ref-gelu-row x (op-i k o 1))))
+            (if (fx= (car g) 0) (qa-gelu-rows k (wr-f k st (op-v k o 1) r (cdr g)) o (fx+ r 1) n gelu) (make-opr (car g) st)))
+          (let ((q (rn/quant-a8-32 x)))
+            (if (fx= (car q) 0) (qa-gelu-rows k (wr-b k st (op-v k o 1) r (cdr q)) o (fx+ r 1) n gelu) (make-opr (car q) st)))))))
   ;; Pairwise binary32 sums.
   (def- add-lists ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
     (if (null a) (reverse acc) (add-lists (cdr a) (cdr b) (cons (rn/r32-add (car a) (car b)) acc))))
-  ;; Op 7: ADD rows r .. n - 1 (both inputs read before the possibly in-place write).
-  (def- add-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64)) -> VSt
+  ;; Ops 7 and 17, rows r .. n - 1: add view 1 (ADD, both inputs read before the possibly in-place
+  ;; write) or the next POS_EMBED table row when pos is true.
+  (def- add-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64) (w i64) (pe (list (list f64))) (pos bool)) -> VSt
     (if (fx>= r n)
       st
-      (let ((w (op-i k o 0)))
-        (add-rows k (wr-f k st (op-v k o 2) r (add-lists (rd-f k st (op-v k o 0) r w) (rd-f k st (op-v k o 1) r w) nil))
-                  o (fx+ r 1) n))))
-  ;; Op 11: GELU rows r .. n - 1.
-  (def- gelu-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64)) -> OpR
-    (if (fx>= r n)
-      (make-opr (rn/err-ok) st)
-      (let ((g (ref-gelu-row (rd-f k st (op-v k o 0) r (op-i k o 0)) (op-i k o 1))))
-        (if (fx= (car g) 0) (gelu-rows k (wr-f k st (op-v k o 1) r (cdr g)) o (fx+ r 1) n) (make-opr (car g) st)))))
-  ;; Op 17: POS_EMBED rows r .. n - 1 (row r adds table row r).
-  (def- pos-rows ((k VPkg) (st VSt) (o i64) (r i64) (n i64) (emb i64) (pe (list (list f64)))) -> VSt
-    (if (fx>= r n)
-      st
-      (pos-rows k (wr-f k st (op-v k o 2) r (add-lists (rd-f k st (op-v k o 0) r emb) (car pe) nil)) o (fx+ r 1) n emb (cdr pe))))
+      (add-rows k (wr-f k st (op-v k o 2) r
+                        (add-lists (rd-f k st (op-v k o 0) r w) (if pos (car pe) (rd-f k st (op-v k o 1) r w)) nil))
+                o (fx+ r 1) n w (if pos (cdr pe) pe) pos)))
   ;; Op 20 (full mode) and POOL mode 2: full-mode attention through ref_speech's reference.
   (def- run-attn ((k VPkg) (st VSt) (o i64) (qrows (list (list f64))) (vk i64) (vv i64) (vout i64)) -> OpR
     (let* ((p (vpkg-p k)) (heads (ad/meta32 p 52)) (hd (ad/meta32 p 60)) (tsrc (ad/meta32 p 88)) (w (fx* heads hd))
@@ -592,35 +579,31 @@
     (let* ((p (vpkg-p k)) (s (ad/meta32 p 96)) (emb (ad/meta32 p 44)))
       (cond
         ((fx= op 30)
-         (make-opr 0 (wr-f k st (op-v k o 1) 0 (ref-image-norm (ad/meta32 p 4) s (bytes-of-list (rd-b k st (op-v k o 0) 0 (fx* 3 (fx* s s))))))))
+         (make-opr 0 (wr-f k st (op-v k o 1) 0 (ref-image-norm (ad/meta32 p 4) s (bl-of (rd-b k st (op-v k o 0) 0 (fx* 3 (fx* s s))))))))
         ((fx= op 31)
          (let ((r (ref-patch-embed (rd-f k st (op-v k o 0) 0 (fx* 3 (fx* s s))) s (ad/meta32 p 156) (op-i k o 0)
-                                   (ten-rows-f k (op-v k o 1)) (bias-of k (not (fx= (fxand fl 4) 0)) (op-v k o 3)))))
+                                   (ten-rows-f k (op-v k o 1)) (bias-of k fl o))))
            (if (fx= (car r) 0) (make-opr 0 (wr-rows k st (op-v k o 2) 0 (cdr r))) (make-opr (car r) st))))
         ((fx= op 32)
          (make-opr 0 (wr-rows k st (op-v k o 2) 0 (ref-cls-prepend (rd-rows k st (op-v k o 0) 0 (op-i k o 0) emb nil)
                                                                    (car (ten-rows-f k (op-v k o 1)))))))
         (t (let ((r (ref-l2-norm (rd-f k st (op-v k o 0) 0 (op-i k o 0)))))
              (if (fx= (car r) 0) (make-opr 0 (wr-f k st (op-v k o 1) 0 (cdr r))) (make-opr (car r) st)))))))
-  ;; A byte string of a fixnum list built in one pre-allocated strbuf.
-  (def- bytes-of-list ((xs (list i64))) -> str
-    (bl-loop xs (strbuf-new (len xs))))
-  ;; Loop of bytes-of-list.
-  (def- bl-loop ((xs (list i64)) (sb !strbuf)) -> str
-    (if (null xs) (strbuf-to-str sb) (bl-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+  ;; A byte string of a fixnum list.
+  (def- bl-of ((xs (list i64))) -> str (bytes-from-tvec (u8-vec-from-list xs) 0 (len xs)))
   ;; Run one op of IMAGE_ENCODE.
   (def- run-op ((k VPkg) (st VSt) (o i64)) -> OpR
     (let* ((pl (vpkg-pl k)) (op (ad/u16 pl o)) (fl (ad/u16 pl (fx+ o 2))) (rows0 (vrows-of k (op-v k o 0))))
       (cond
         ((or (fx= op 30) (fx= op 31) (fx= op 32) (fx= op 34)) (run-vision-op k st o op fl))
         ((fx= op 33) (run-pool k st o))
-        ((fx= op 3) (ln-rows k st o fl 0 rows0 (car (ten-rows-f k (op-v k o 1))) (bias-of k (not (fx= (fxand fl 4) 0)) (op-v k o 3))
+        ((fx= op 3) (ln-rows k st o fl 0 rows0 (car (ten-rows-f k (op-v k o 1))) (bias-of k fl o)
                              (rn/f32-from-bits (ad/u32 pl (fx+ o 56)))))
-        ((fx= op 5) (qa-rows k st o 0 rows0))
+        ((fx= op 5) (qa-gelu-rows k st o 0 rows0 nil))
         ((fx= op 6) (run-matmul k st o fl))
-        ((fx= op 7) (make-opr 0 (add-rows k st o 0 rows0)))
-        ((fx= op 11) (gelu-rows k st o 0 rows0))
-        ((fx= op 17) (make-opr 0 (pos-rows k st o 0 rows0 (ad/meta32 (vpkg-p k) 44) (ten-rows-f k (op-v k o 1)))))
+        ((fx= op 7) (make-opr 0 (add-rows k st o 0 rows0 (op-i k o 0) nil nil)))
+        ((fx= op 11) (qa-gelu-rows k st o 0 rows0 t))
+        ((fx= op 17) (make-opr 0 (add-rows k st o 0 rows0 (ad/meta32 (vpkg-p k) 44) (ten-rows-f k (op-v k o 1)) t)))
         ((and (fx= op 20) (fx= (op-i k o 1) 1))
          (run-attn k st o (rd-rows k st (op-v k o 0) 0 rows0 (fx* (ad/meta32 (vpkg-p k) 52) (ad/meta32 (vpkg-p k) 60)) nil)
                    (op-v k o 1) (op-v k o 2) (op-v k o 3)))
@@ -636,14 +619,14 @@
     (let* ((mp (vpkg-mp k)) (nb (ad/u16 mp 8)) (nr (ad/u16 mp 10))) (role-loop mp (fx+ 16 (fx* 32 nb)) 0 nr role)))
   ;; Loop of role-buf.
   (def- role-loop ((mp str) (b i64) (i i64) (n i64) (role i64)) -> i64
-    (cond ((fx>= i n) -1)
-          ((fx= (ad/u16 mp (fx+ b (fx* 8 i))) role) (ad/u32 mp (fx+ b (fx+ (fx* 8 i) 4))))
-          (t (role-loop mp b (fx+ i 1) n role))))
+    (if (fx>= i n) -1
+      (let ((e (fx+ b (fx* 8 i))))
+        (if (fx= (ad/u16 mp e) role) (ad/u32 mp (fx+ e 4)) (role-loop mp b (fx+ i 1) n role)))))
   ;; (first op . op count) of the IMAGE_ENCODE program (count 0 when absent).
   (def- image-prog ((pl str) (i i64) (np i64)) -> (pair i64 i64)
-    (cond ((fx>= i np) (cons 0 0))
-          ((fx= (ad/u32 pl (fx+ 16 (fx* 16 i))) 4) (cons (ad/u32 pl (fx+ 20 (fx* 16 i))) (ad/u32 pl (fx+ 24 (fx* 16 i)))))
-          (t (image-prog pl (fx+ i 1) np))))
+    (if (fx>= i np) (cons 0 0)
+      (let ((e (fx+ 16 (fx* 16 i))))
+        (if (fx= (ad/u32 pl e) 4) (cons (ad/u32 pl (fx+ e 4)) (ad/u32 pl (fx+ e 8))) (image-prog pl (fx+ i 1) np)))))
   ;; True when pkg passes both structural package validation and full PLAN/MEMPLAN validation.
   (def- pkg-valid-p ((pkg str)) -> bool
     (if (or (fx< (len pkg) 1152) (not (ac/v-ok-p (ac/check-package pkg nil))))
@@ -673,11 +656,11 @@
                        (fx> (ad/mul48 4 dim) (buf-size k emb-b)))
                    (cons (rn/err-arg) nil))
                   (t
-                   (let* ((st0 (make-vst (map) (put (map) rgb-b (pv-store-i (zpvec-i (buf-size k rgb-b) (pvec-empty)) 0 (str-bytes rgb-in 0 (len rgb-in) nil)))))
+                   (let* ((st0 (make-vst (map) (put (map) rgb-b (pv-store (zpvec (buf-size k rgb-b) 0 (pvec-empty)) 0 (str-bytes rgb-in 0 (len rgb-in) nil)))))
                           (r (run-ops k st0 pl-hdr (car pr) (fx+ (car pr) (cdr pr)))))
                      (if (not (fx= (opr-rc r) 0))
                        (cons (opr-rc r) nil)
-                       (let ((e (pv-slice-f (fbuf k (opr-st r) emb-b) 0 dim nil)))
+                       (let ((e (pv-slice (fbuf k (opr-st r) emb-b) 0 dim nil)))
                          (if (rn/all-finite-p e) (cons 0 e) (cons (rn/err-nonfinite) nil))))))))))))))
   ;; Embed a w x h RGB8 image (rows stride bytes apart) with a package: AMPK-RS1 resize into RGB_IN then
   ;; IMAGE_ENCODE (rc 1 = invalid package, 8 = AMPK_ERR_BACKEND when a resize tap bound is violated).
