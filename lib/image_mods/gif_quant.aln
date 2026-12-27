@@ -6,9 +6,13 @@
   ;; A fixed-size palette (possibly padded) and a byte per source pixel.
   (struct Quant (palette i64-vec) (indices u8-vec) (transparent bool))
 
-  ;; Indexes the 4096-bin RGB444 histogram.
-  (def- bucket ((rgb i64)) -> i64
-    (fxor (fxand (fxshr rgb 4) 15) (fxor (fxand (fxshr rgb 8) 240) (fxand (fxshr rgb 12) 3840))))
+  ;; Indexes the 4096-bin RGB444 histogram from packed RGB24 or RGBA32 word px.
+  (defmacro px-bucket (px)
+    `(let ((__p ,px))
+       (fxor (fxand (fxshr __p 4) 15) (fxor (fxand (fxshr __p 8) 240) (fxand (fxshr __p 12) 3840)))))
+
+  ;; Out-of-line px-bucket for the cold palette seeding loop.
+  (def- bucket ((rgb i64)) -> i64 (px-bucket rgb))
 
   ;; Counts opaque samples directly into packed i32-vec hist ([0..4096)=counts up to < 2^31 pixels/bucket, [4096..8192)=first RGB, [8192]=trans).
   ;; Zero i64-vec boxing checks -> 100% inline loads/stores + proven-writable FBIP!
@@ -18,7 +22,7 @@
       (let ((px (u8-vec-u32-at s i)))
         (if (fx< (fxshr px 24) 128)
           (histogram s (fx+ i 4) n (i32-vec-set hist 8192 1))
-          (let* ((k (fxor (fxand (fxshr px 4) 15) (fxor (fxand (fxshr px 8) 240) (fxand (fxshr px 12) 3840))))
+          (let* ((k (px-bucket px))
                  (c (i32-vec-ref hist k))
                  ((h1 !i32-vec) (i32-vec-set hist k (fx+ c 1))))
             (if (fx= c 0)
@@ -102,24 +106,21 @@
           (lower-bound-r spal r lo mid)))))
 
   ;; Scans R-sorted spal outward in direction step (+1 or -1) stopping once (pr - r)^2 > dist (strict > preserves exact ties).
-  (def- nearest-scan ((spal i64-vec) (r i64) (g i64) (b i64) (j i64) (lim i64) (step i64)
-                      (best i64) (dist i64)) -> (values i64 i64)
+  ;; `bd` packs the best match as `dist << 8 | palette index`, so its integer order is (distance, index) order.
+  (def- nearest-scan ((spal i64-vec) (r i64) (g i64) (b i64) (j i64) (lim i64) (step i64) (bd i64)) -> i64
     (if (fx= j lim)
-      (values best dist)
+      bd
       (let* ((v (i64-vec-ref spal j))
              (dr (fx- r (fxand v 255)))
              (d0 (fx* dr dr)))
-        (if (fx> d0 dist)
-          (values best dist)
+        (if (fx> d0 (fxshr bd 8))
+          bd
           (let* ((dg (fx- g (fxand (fxshr v 8) 255)))
                  (db (fx- b (fxand (fxshr v 16) 255)))
-                 (d (fx+ d0 (fx+ (fx* dg dg) (fx* db db))))
-                 (oi (fxshr v 24)))
-            (cond
-              ((fx= d 0) (values oi 0))
-              ((or (fx< d dist) (and (fx= d dist) (fx< oi best)))
-               (nearest-scan spal r g b (fx+ j step) lim step oi d))
-              (t (nearest-scan spal r g b (fx+ j step) lim step best dist))))))))
+                 (e (fxor (fxshl (fx+ d0 (fx+ (fx* dg dg) (fx* db db))) 8) (fxshr v 24))))
+            (if (fx< e 256)
+              e
+              (nearest-scan spal r g b (fx+ j step) lim step (if (fx< e bd) e bd))))))))
 
   ;; Computes the exact nearest palette index to RGB444 bin k's center via R-sorted binary search + pruned outward scan.
   (def- nearest-bin ((spal i64-vec) (n i64) (k i64) (first i64)) -> i64
@@ -128,11 +129,9 @@
       (let* ((r (fx+ 8 (fxshl (fxand k 15) 4)))
              (g (fx+ 8 (fxand k 240)))
              (b (fx+ 8 (fxshr (fxand k 3840) 4)))
-             (mid (lower-bound-r spal r 0 n)))
-        (bind ((b1 i64) (d1 i64)) (nearest-scan spal r g b mid n 1 first 200000)
-          (if (fx= d1 0)
-            b1
-            (bind ((b2 i64) (_d2 i64)) (nearest-scan spal r g b (fx- mid 1) -1 -1 b1 d1) b2))))))
+             (mid (lower-bound-r spal r 0 n))
+             (e (nearest-scan spal r g b mid n 1 (fxor 51200000 first))))
+        (fxand (if (fx< e 256) e (nearest-scan spal r g b (fx- mid 1) -1 -1 e)) 255))))
 
   ;; Seeds the lazy 4096-entry lookup cache with exact palette representatives (descending so earlier index wins ties).
   (def- seed-reps ((pal i64-vec) (i i64) (first i64) (tab !i32-vec)) -> !i32-vec
@@ -143,16 +142,9 @@
   (def- fill-occ-tab ((occ i32-vec) (j i64) (m i64) (spal i64-vec) (sn i64) (first i64) (tab !i32-vec)) -> i32-vec
     (if (fx>= j m)
       tab
-      (let* ((k (i32-vec-ref occ j))
-             (e (i32-vec-ref tab k)))
-        (if (fx>= e 0)
-          (fill-occ-tab occ (fx+ j 1) m spal sn first tab)
-          (fill-occ-tab occ (fx+ j 1) m spal sn first (i32-vec-set tab k (nearest-bin spal sn k first)))))))
-
-  ;; Inline RGB444 bucket lookup from packed RGBA32 word px.
-  (defmacro px-bucket (px)
-    `(let ((__p ,px))
-       (fxor (fxand (fxshr __p 4) 15) (fxor (fxand (fxshr __p 8) 240) (fxand (fxshr __p 12) 3840)))))
+      (let ((k (i32-vec-ref occ j)))
+        (fill-occ-tab occ (fx+ j 1) m spal sn first
+                      (if (fx>= (i32-vec-ref tab k) 0) tab (i32-vec-set tab k (nearest-bin spal sn k first)))))))
 
   ;; Fast 4x-unrolled opaque direct LUT mapper (5 register params, zero alpha/miss checks, 1 u32 store per 4 px).
   (def- direct-opaque ((s u8-vec) (tab i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec

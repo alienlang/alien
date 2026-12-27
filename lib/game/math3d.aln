@@ -267,7 +267,7 @@
                 (strbuf-to-str (gdraw/agdl-sb-tri-b! (strbuf-new 32) 5 nx ny lx ly rx ry col)))))))))
 
   ;; Emit one thruster ribbon quad into `!strbuf` from pre-rotated endpoints (e0x, e0y) -> (e1x, e1y).
-  (def- emit-one-ribbon! ((sb !strbuf) (e0x f64) (e0y f64) (e1x f64) (e1y f64)
+  (def- emit-ribbon! ((sb !strbuf) (e0x f64) (e0y f64) (e1x f64) (e1y f64)
                           (w0 f64) (w1 f64) (col i64)) -> !strbuf
     (let ((by0 (gdraw/agdl-f32c-bits e0y)) (by1 (gdraw/agdl-f32c-bits e1y)))
       (gdraw/agdl-sb-quad-b! sb 261
@@ -293,26 +293,25 @@
              (l1y (f64+ sy (f64+ (f64- 0.0 s75) z1c)))
              (r1x (f64+ sx (f64+ (f64- c75 z1s) drift1)))
              (r1y (f64+ sy (f64+ s75 z1c)))
-             ((s1 !strbuf) (emit-one-ribbon! sb l0x l0y l1x l1y w0 w1 col))
-             ((s2 !strbuf) (emit-one-ribbon! s1 r0x r0y r1x r1y w0 w1 col)))
+             ((s1 !strbuf) (emit-ribbon! sb l0x l0y l1x l1y w0 w1 col))
+             ((s2 !strbuf) (emit-ribbon! s1 r0x r0y r1x r1y w0 w1 col)))
         (emit-ribbon-seg s2 (fx+ k 1) sx sy bank cb sb0 zstep bw ascl mut-gen l1x l1y r1x r1y))))
 
   ;; Emit twin plasma thruster ribbon trails behind the banking starfighter as ONE fused 896-byte chunk (28 cmds).
   (def m3-emit-thruster-ribbons ((db gdraw/AgDrawBuf)
-                                 (sx f64) (sy f64) (bank f64) (boost f64) (pulse f64) (mut-gen i64)) -> gdraw/AgDrawBuf
-    (let ((_p pulse))
-      (if (not (gdraw/agdl-can-push? db 28 896))
-        (gdraw/agdl-mark-ovf db)
-        (let* ((bc (m3-clamp01 boost))
-               (cb (gcore/ag-cos bank)) (sb0 (gcore/ag-sin bank))
-               (c75 (f64* 7.5 cb)) (s75 (f64* 7.5 sb0))
-               (z0s (f64* 18.0 sb0)) (z0c (f64* 18.0 cb))
-               ((s !strbuf) (emit-ribbon-seg (strbuf-new 896) 0 sx sy bank cb sb0
-                              (f64+ 9.5 (f64* bc 6.5)) (f64+ 4.5 (f64* bc 3.0))
-                              (f64/ (f64+ 135.0 (f64* bc 80.0)) 255.0) mut-gen
-                              (f64+ sx (f64- (f64- 0.0 c75) z0s)) (f64+ sy (f64+ (f64- 0.0 s75) z0c))
-                              (f64+ sx (f64- c75 z0s)) (f64+ sy (f64+ s75 z0c)))))
-          (gdraw/agdl-append-chunk db 28 896 (strbuf-to-str s))))))
+                                 (sx f64) (sy f64) (bank f64) (boost f64) (_p f64) (mut-gen i64)) -> gdraw/AgDrawBuf
+    (if (not (gdraw/agdl-can-push? db 28 896))
+      (gdraw/agdl-mark-ovf db)
+      (let* ((bc (m3-clamp01 boost))
+             (cb (gcore/ag-cos bank)) (sb0 (gcore/ag-sin bank))
+             (c75 (f64* 7.5 cb)) (s75 (f64* 7.5 sb0))
+             (z0s (f64* 18.0 sb0)) (z0c (f64* 18.0 cb))
+             ((s !strbuf) (emit-ribbon-seg (strbuf-new 896) 0 sx sy bank cb sb0
+                            (f64+ 9.5 (f64* bc 6.5)) (f64+ 4.5 (f64* bc 3.0))
+                            (f64/ (f64+ 135.0 (f64* bc 80.0)) 255.0) mut-gen
+                            (f64+ sx (f64- (f64- 0.0 c75) z0s)) (f64+ sy (f64+ (f64- 0.0 s75) z0c))
+                            (f64+ sx (f64- c75 z0s)) (f64+ sy (f64+ s75 z0c)))))
+        (gdraw/agdl-append-chunk db 28 896 (strbuf-to-str s)))))
 
   ;; Store pre-cleaned rotated starfighter vertex `idx` (`(bx, by)`) into `i32-vec` `pts[2*idx .. 2*idx+1]`.
   (def- sf-put ((pts !i32-vec) (idx i64) (lx f64) (ly f64) (sx f64) (sy f64) (cb f64) (sb f64)) -> !i32-vec
@@ -518,17 +517,16 @@
        (let* ((cy0 (gcore/ag-cos yaw)) (sy0 (gcore/ag-sin yaw))
               (cp (gcore/ag-cos pitch)) (sp (gcore/ag-sin pitch))
               (fog (m3-clamp01 (f64/ wz 56.0)))
-              (top-y (f64+ wy (f64* rad cp))) (top-z (f64+ wz (f64* rad sp)))
-              (bot-y (f64- wy (f64* rad cp))) (bot-z (f64- wz (f64* rad sp)))
+              (dy (f64* rad cp)) (dz (f64* rad sp))
+              (top-y (f64+ wy dy)) (top-z (f64+ wz dz)) (bot-y (f64- wy dy)) (bot-z (f64- wz dz))
               (st (m3-proj-s top-z focal)) (sb (m3-proj-s bot-z focal))
-              (r0x (f64* rad cy0)) (r0z (f64* rad sy0))
-              (r1x (f64- 0.0 (f64* rad sy0))) (r1z (f64* rad cy0))
-              (r2x (f64- 0.0 r0x)) (r2z (f64- 0.0 r0z))
-              (r3x (f64- 0.0 r1x)) (r3z (f64- 0.0 r1z))
-              (e0x (f64+ wx r0x)) (e0y (f64- wy (f64* r0z sp))) (e0z (f64+ wz (f64* r0z cp)))
-              (e1x (f64+ wx r1x)) (e1y (f64- wy (f64* r1z sp))) (e1z (f64+ wz (f64* r1z cp)))
-              (e2x (f64+ wx r2x)) (e2y (f64- wy (f64* r2z sp))) (e2z (f64+ wz (f64* r2z cp)))
-              (e3x (f64+ wx r3x)) (e3y (f64- wy (f64* r3z sp))) (e3z (f64+ wz (f64* r3z cp)))
+              ;; The equator vertices are (rc, rs), (-rs, rc), (-rc, -rs) and (rs, -rc) in x and z before the pitch.
+              (rc (f64* rad cy0)) (rs (f64* rad sy0))
+              (rsy (f64* rs sp)) (rsz (f64* rs cp)) (rcy (f64* rc sp)) (rcz (f64* rc cp))
+              (e0x (f64+ wx rc)) (e0y (f64- wy rsy)) (e0z (f64+ wz rsz))
+              (e1x (f64- wx rs)) (e1y (f64- wy rcy)) (e1z (f64+ wz rcz))
+              (e2x (f64- wx rc)) (e2y (f64+ wy rsy)) (e2z (f64- wz rsz))
+              (e3x (f64+ wx rs)) (e3y (f64+ wy rcy)) (e3z (f64- wz rcz))
               (s0 (m3-proj-s e0z focal)) (s1 (m3-proj-s e1z focal))
               (s2 (m3-proj-s e2z focal)) (s3 (m3-proj-s e3z focal))
               (c-hi (m3-fog-rgba (m3-shade-specular base-col 1.15 0.65 rim-col) 236003839 fog))
