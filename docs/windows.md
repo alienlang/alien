@@ -15,7 +15,7 @@ This guide says what works today. A test compiles every example and a probe prog
 - **Choose the runtime by what the program does.**
   - The default runtime is called **stock**. It suits a plain single-threaded program, and it is the only choice for a C library.
   - `--acr` selects the **ACR** green-actor runtime. Actors and sockets need it, because stock actor threads don't run on Windows. Stock parallelism returns the right answer on one thread instead of failing.
-- **Neither runtime can start a subprocess.** That one gap also takes out environment variables, since `sh/getenv` reads them by running `env`.
+- **Subprocesses need `--acr` too.** `sys-exec` and `proc-spawn` start Windows programs there, while stock still raises an error. Reading an environment variable through `sh/getenv` works in neither runtime, because it runs `/usr/bin/env`.
 - **Files, console I/O, clocks, random bytes, hashes and pure computation work in both.** Stock has the wider file-descriptor surface, while ACR rejects much of it while compiling.
 
 ## Before You Start
@@ -175,6 +175,14 @@ The lists below come from probe programs. The test compiles them for stock and A
 - **Actors.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, links and supervisors work. A crashing actor produces a `down` message instead of taking the process with it.
 - **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request, provided its listeners don't try to share a port.
 - **Real parallelism.** The green-actor scheduler runs parallel work across worker threads.
+- **Subprocesses.** `sys-exec` returns the exit status, standard output and standard error of a Windows program. `proc-spawn`, `proc-write`, `proc-read-line` and `proc-wait` hold a conversation with one. The `sh/exec-cmd` wrapper works too.
+  - A bare name such as `cmd.exe` resolves only in the Windows system directory, never through `PATH`. Give any other program a path.
+  - `sys-exec` returns status `127` and a `cannot execute` message on standard error when Windows reports a missing file or path (errors 2 and 3), denied access (5), a file that isn't a valid program (193), a program for another processor (216), an invalid directory (267) or a program that needs elevation (740).
+  - `sys-exec` raises for any other launch failure. A program file that is still open for writing (error 32) gives `File I/O error`.
+  - `proc-spawn` never reports `127`. It raises `File I/O error` for all of these.
+  - Batch files are refused like an invalid program. Run `cmd.exe /c` yourself when you need one, or a shell built-in such as `echo`.
+  - The [ACR Reference](acr.md#bounded-dirty-io-pool--dedicated-epoll-reactor) has the quoting, inheritance and shutdown rules.
+- **Reading links.** `sys-readlink` returns the target of a symbolic link or a junction, and `nil` for anything else.
 
 ### Stock Only
 
@@ -188,37 +196,64 @@ The two runtimes fail in different ways, and you should know that before you deb
 
 ACR checks the program while compiling. An unsupported call stops the build with a message that names the runtime routine behind it.
 
-<!-- guide-test: file subprocess.aln -->
+<!-- guide-test: file metadata.aln -->
 ```aln
-(def xa-cli-main () -> i64 (!io !exec)
-  (print (sys-exec (list "cmd.exe" "/c" "echo hi") ""))
-  0)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((fd (fd-open "notes.txt" 0 0)))
+    (print (fd-fstat fd))
+    (fd-close fd)
+    0))
 ```
+
+<details>
+<summary>View in Alien-H (<code>.alh</code>)</summary>
+
+```rust
+pub fn xa_cli_main() -> i64 (!io !fs !fs-ro) {
+  let_par { fd = fd_open("notes.txt", 0, 0) } {
+    print(fd_fstat(fd));
+    fd_close(fd);
+    0
+  }
+}
+```
+
+</details>
 
 <!-- guide-test: unsupported-acr -->
 ```sh
-build/alien --acr --target win64 --file subprocess.aln \
-  --out-obj subprocess.obj
+build/alien --acr --target win64 --file metadata.aln \
+  --out-obj metadata.obj
 ```
 
 That command fails, on purpose.
 
 <!-- guide-test: output unsupported-acr -->
 ```text
-LispError: acr-coff: unsupported Windows user target: rt_acr_io_sys_exec
+LispError: acr-coff: unsupported Windows user target: rt_b_fd_fstat
 ```
+
+Stock compiles the same program, and `fd-fstat` works there. Under ACR, `sys-stat` gives you the size, time and mode from a path instead.
 
 Stock is quieter, which makes it more dangerous. A stock program usually compiles, and the missing piece shows up while the program runs, as `-38`, as `nil`, or as an error.
 
-- **Subprocesses don't work in either runtime.**
-  - ACR rejects `sys-exec` and `proc-spawn` while compiling.
-  - Stock compiles them and raises `File I/O error` at run time.
-  - `sh/getenv` fails for the same reason, so a Windows program can't read its own environment through the standard library. The runtime still reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows.
+- **Stock can't start a subprocess.** `sys-exec` and `proc-spawn` compile and then raise `File I/O error` at run time. Use `--acr` for a program that runs others.
+- **The standard library can't read the environment.** `sh/getenv` runs `/usr/bin/env`, which Windows doesn't have.
+  - Under ACR it returns `nil` for every name, and `sh/getenv-or` quietly gives you the fallback. Nothing tells you that the variable was set.
+  - Under Wine an ACR program can find the host's `/usr/bin/env` through drive `Z:`. That file fails to start with an error outside the `127` list, so the call raises `File I/O error` there.
+  - Stock raises `File I/O error`, as it does for every subprocess.
+  - A stock program can call `GetEnvironmentVariableW` through `extern-c`. Pass an ACR program what it needs as arguments, which `sys-argv` reads.
+  - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
 - **Stock actor threads don't run.** `spawn` raises `Thread spawn/pool error`, so actors, links, supervisors, sockets and distributed nodes all stop there. Parallel forms don't raise, because an empty pool makes them compute on the calling thread. That keeps the answer right, but it also means a stock benchmark measures one thread whatever the program asked for. Use `--acr` when the work itself matters.
 - **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fsync-dir`, `fd-fallocate`, `fd-flock`, descriptor memory mapping and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
   - `fd-open` also refuses the `NONBLOCK`, `NOFOLLOW`, `REGONLY` and `DIRECTORY` flags with `-38`, so you can't open a directory. Exclusive creation does work.
   - Positional I/O, metadata through a descriptor and truncation belong to stock alone, as the list above says.
-- **Symlinks can't be inspected.** ACR rejects `sys-readlink` while compiling, and stock returns `nil`. The `fs_safe` library needs that call, so it doesn't build under ACR, and its canonicalization reports that the current directory isn't reachable in stock.
+- **Stock can't tell where a link leads.** `sys-lstat` reports a symbolic link or junction as a link in both runtimes, but `sys-readlink` returns `nil` for it in stock. ACR reads the target.
+- **Don't rely on `fs_safe` to confine paths on Windows, in either runtime.** The library builds in both, but it only understands paths that start with `/` and separate their parts with `/`.
+  - `realpath-m` canonicalizes a path such as `/data/../a.txt`. A relative path or one with a drive letter fails with `current directory is not reachable`.
+  - `resolve-canonical` takes a backslash for part of a name in both runtimes. It approves `..\secret.txt` inside a workspace, and Windows then opens a file outside it.
+  - In stock, `realpath-m` fails closed at a link with `cannot readlink`, because it can see the link but not its target.
+  - ACR reads the target and then takes an absolute one such as `C:\data` for a relative name. It can approve a path that leads out of the workspace.
 - **Name resolution stays local.** `acr-dns-resolve` handles IPv4 and IPv6 literals plus `localhost`. Any other hostname returns `nil`, because the Windows build never reads `/etc/hosts` or talks to a name server.
 - **AlienWeb doesn't build, although HTTP does.** A plain `acr-http-serve` server works, but listeners can't share an address and port on Windows, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server goes further and reaches sendfile, and ACR stops with `unsupported Windows user target: rt_acr_tcp_sendfile`. Signal handling is missing in the same way, as `rt_acr_signal_arm`.
 - **Distributed actors don't work.** ACR rejects `node-listen` and `make-pid` while compiling. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
@@ -254,7 +289,8 @@ Link `fib.obj` into a C or C++ host with the same three system libraries. The ho
 - The header declares your exports plus six lifecycle functions. The POSIX `ext-bytes` host-mapping exports aren't part of a Windows library.
 - `extern-c` works in stock, so a program can call `GetCurrentProcessId` or any other Win32 function you declare. Raw-pointer `ffi-*` forms also compile in stock.
 - ACR refuses all of it. `extern-c` gives `acr-coff: unsupported instrumentation or foreign interface`, and `--lib` isn't an accepted flag.
-- A DLL needs explicit exports. Link one with `/dll /noentry` and pass `/export:` for each lifecycle function and each of your own, because a COFF object doesn't mark them for you. `--link-shared` doesn't add those exports today, so the DLL it produces exports nothing.
+- A DLL exports the library surface by itself. The object names its lifecycle functions and every `export-c` function for the linker, so `/dll /noentry` is enough, with no `/export:` flags and no `.def` file. Runtime internals stay hidden.
+- `--link-shared` writes such a DLL in one step when a Windows linker and the import libraries are available. It keeps only the DLL, so load that one with `LoadLibrary` and `GetProcAddress`. To link a host against an import library, link the `--out-obj` object yourself and keep the `.lib` that the linker writes beside the DLL.
 - When you unload a DLL, join every thread that called into it first. Then shut the library down and unload it.
 
 The [Multi-Target Guide](multi-target.md) owns the full C ABI, including argument limits, error sentinels and callbacks.
@@ -269,7 +305,7 @@ The [Multi-Target Guide](multi-target.md) owns the full C ABI, including argumen
 - **Errors are often blunt.** Several missing stock features raise `File I/O error` with no detail. When you see that on Windows and not on Linux, suspect this guide's missing list before you suspect your code.
 - **Deep recursion ends cleanly.** A program that recurses too far raises a catchable `Stack overflow` instead of crashing the process, in both runtimes.
 - **Hashes run in software.** The Windows runtime leaves out the System V SHA-NI and SSE4.2 leaves, so SHA-256, SHA-1 and CRC32C take portable paths. Results match Linux, but don't carry a Linux hash benchmark over to Windows.
-- **A compiled program can't shell out.** It also can't read its environment through `sh` or use the JIT, whatever tools sit beside it. Programs that lean on `lib/sh.aln` need real changes, not a flag.
+- **There's no POSIX shell to lean on.** ACR programs can start Windows programs, but much of `lib/sh.aln` runs `/bin/sh`, `env`, `rm` or `chmod`, and those don't exist on Windows. Scripts that depend on them need real changes, not a flag.
 
 ## Native Tools
 
@@ -283,12 +319,12 @@ On Linux, bare `make windows-host` cross-builds COFF `.obj` files. Pass `WINDOWS
 
 Real Windows decides what ships, and the two runtimes don't get the same amount of it. You should know that difference before you rely on either one.
 
-- **Stock runs on code changes.** The `windows-x64-stock` job in [`multi-target.yml`](../.github/workflows/multi-target.yml) runs for code changes pushed to `main` or opened as pull requests. Eligible docs and image-only changes go through `docs-fast`. The stock job links programs at `-O1`, `-O2` and `-Os` with both linkers, runs them on Windows 2025, links a `--lib` object into a C host, and checks that the disabled installer still refuses to run.
-- **ACR runs when someone asks for it.** [`windows-acr.yml`](../.github/workflows/windows-acr.yml) starts from a manual dispatch or a `win-acr-live-*` branch, not from an ordinary merge. It cross-builds 18 actor programs on Linux, links them with both linkers at `-O1` and `-O2`, and runs the live suite on a hosted Windows machine. The same job runs a stock file test there, because Wine doesn't enforce the Windows path limit.
+- **Stock runs on code changes.** The `windows-x64-stock` job in [`multi-target.yml`](../.github/workflows/multi-target.yml) runs for code changes pushed to `main` or opened as pull requests. Eligible docs and image-only changes go through `docs-fast`. The stock job links programs at `-O1`, `-O2` and `-Os` with both linkers, runs them on Windows 2025, links a `--lib` object into a C host, builds DLLs with both linkers and counts their exports, and checks that the disabled installer still refuses to run.
+- **ACR runs when someone asks for it.** [`windows-acr.yml`](../.github/workflows/windows-acr.yml) starts from a manual dispatch or a `win-acr-live-*` branch, not from an ordinary merge. It cross-builds the actor and subprocess programs on Linux, plus copies with a fault or a detector built into the runtime. It links them with both linkers at `-O1` and `-O2`, and runs the live suite on a hosted Windows machine. The same job runs a stock file test there, because Wine doesn't enforce the Windows path limit.
 - **Strict CET requires active shadow stacks.** When strict shadow stacks are inactive, the runner prints a specific skip line for `fiber-abi/strict-cet`. The CI job checks the log against the runner's case count. Every counted case must pass except for that one exact skip. Coverage notes and reported child skips stay outside the case count.
-- **The native tools have no real Windows coverage at all.** Their suite adapts the tool sources and compiles three of them on Linux, and it drives them under Wine when Wine is present.
+- **The native tools get no Windows check on a merge.** Their regular suites run on Linux, and drive the tools under Wine when Wine is present. [`windows-host.yml`](../.github/workflows/windows-host.yml) can link and exercise them on a hosted Windows machine, but only from a manual dispatch or a `win-host-live-*` branch.
 - **Objects get checked on Linux too.** The multi-target suites validate COFF structure, unwind records and DWARF sections with LLVM tools, and they run some linked programs under Wine when Wine and the MinGW import libraries are installed. Those Wine checks print a skip line in continuous integration, because that image doesn't install Wine.
-- **This guide has its own test.** [`win64_guide_test.aln`](../tests/multi_target/platforms/win64_guide_test.aln) extracts the commands above, runs the Linux and Wine ones, checks the Windows link lines against the two workflows, and compiles the feature probes for both runtimes. It runs with the other multi-target suites, where the Wine steps skip visibly.
+- **This guide has its own test.** [`win64_guide_test.aln`](../tests/multi_target/platforms/win64_guide_test.aln) extracts the commands above, runs the Linux and Wine ones, checks the Windows link lines against the two workflows, checks that DLLs export their surface, and compiles the feature probes for both runtimes. It runs with the other multi-target suites, where the Wine steps skip visibly.
 
 Wine deserves one more warning. Its fibers, sockets and scheduling aren't the real thing, and the project has seen Wine-only timeouts and CPU-share failures in programs that pass on Windows. A Wine failure is a reason to test on Windows. It isn't proof by itself.
 

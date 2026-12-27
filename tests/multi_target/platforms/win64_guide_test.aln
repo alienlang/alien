@@ -6,10 +6,18 @@
 ;;;      at this checkout. Its Wine commands run the same way when lld-link, the MinGW-w64 import libraries and
 ;;;      Wine are present, and skip visibly when they aren't.
 ;;;   2. The guide's Windows link lines can't run here, since link.exe and the SDK libraries only exist on
-;;;      Windows. They're checked token for token against the two workflows that run them on hosted Windows,
-;;;      along with the testing claims the guide makes about those workflows.
+;;;      Windows. They're checked token for token here, and these parts of the workflows behind them are pinned:
+;;;        - on: of multi-target.yml, windows-acr.yml and windows-host.yml, whole.
+;;;        - strategy: and env: of the job `native` in windows-acr.yml, present or absent.
+;;;        - Ten steps: no if: on the step or its job and no continue-on-error: other than false, the effective shell:
+;;;          and the decoded run:.
+;;;        - runs-on: of the job windows-x64-stock, by name.
+;;;      Any change to one fails here until somebody reads the guide again and updates the pin. Nothing else in the
+;;;      workflows is checked, and that includes needs:, other env: blocks and the path classifier.
 ;;;   3. A probe program for each group of runtime features compiles for stock and for --acr, and runs under
 ;;;      Wine when Wine is present. A feature that starts working fails this suite until the guide says so.
+;;; Every compile writes to a path of its own and must leave an AMD64 COFF object there. Export checks need only a
+;;; linker, not Wine.
 ;;;
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_guide_test.aln
 ;;; Env: ALIEN_REPO (checkout, default the working directory), TMPDIR, LLD_LINK, WINE, WIN64_LIBS (directory
@@ -19,6 +27,9 @@
 
 (import sh :as sh)
 (import str :as s)
+(import data.yaml :as y)
+(import pe :as pe)
+(import result :as res)
 (import mt_test_helpers :only (first-exe))
 
 ;; ---- Small reporting helpers ------------------------------------------------
@@ -71,20 +82,35 @@
     ((s/starts-with (s/trim (car lines)) "```") (list (string-join (reverse acc) "\n") (cdr lines)))
     (t (fence-body (cdr lines) (cons (car lines) acc)))))
 
-;; Walk the guide's lines, pairing each marker with the fence under it.
-(def- parse-blocks ((lines (list str)) (pending str) (acc (list any))) -> (list any)
+;; The lines that open the guide's one Alien-H fold-out, blank lines aside.
+(def- fold-lines () -> (list str)
+  (list "<details>" "<summary>View in Alien-H (<code>.alh</code>)</summary>" "```rust"))
+
+;; Walk the guide's lines, pairing each marker with the fence under it. The Alien-H fold-out right under metadata.aln
+;; repeats that example in another syntax, so its one rust fence is no block. fold holds the opening lines still to come,
+;; and any other line ends the exemption, so a fence anywhere else needs a label.
+(def- parse-blocks ((lines (list str)) (pending str) (fold (list str)) (acc (list any))) -> (list any)
   (if (null lines)
     (reverse acc)
     (let* ((line (car lines))
            (label (marker-label line))
-           (t (s/trim line)))
+           (t (s/trim line))
+           (expected (and (not (null fold)) (equal t (car fold)))))
       (cond
-        ((not (equal label "")) (parse-blocks (cdr lines) label acc))
+        ((equal t "") (parse-blocks (cdr lines) pending fold acc))
+        ((and expected (null (cdr fold))) (parse-blocks (nth 1 (fence-body (cdr lines) nil)) "" nil acc))
+        (expected (parse-blocks (cdr lines) pending (cdr fold) acc))
+        ((not (equal label "")) (parse-blocks (cdr lines) label nil acc))
+        ((s/starts-with t "</details>") (parse-blocks (cdr lines) "" nil acc))
         ((s/starts-with t "```")
          (let* ((got (fence-body (cdr lines) nil))
                 (block (list (if (equal pending "") "UNLABELED" pending) (sub t 3 (len t)) (cat (nth 0 got) "\n"))))
-           (parse-blocks (nth 1 got) "" (cons block acc))))
-        (t (parse-blocks (cdr lines) pending acc))))))
+           (parse-blocks (nth 1 got) "" (if (equal pending "file metadata.aln") (fold-lines) nil) (cons block acc))))
+        (t (parse-blocks (cdr lines) pending nil acc))))))
+
+;; Every block of the guide's text.
+(def- guide-blocks ((txt str)) -> (list any)
+  (parse-blocks (s/split-lines txt) "" nil nil))
 
 ;; Labels of every block, in guide order.
 (def- block-labels ((blocks (list any)) (acc (list str))) -> (list str)
@@ -101,13 +127,37 @@
 (def- expected-labels () -> (list str)
   (list "file hello.aln" "compile-hello" "link-hello-msvc" "link-hello-lld" "wine-hello"
         "file actors.aln" "compile-actors" "link-actors-msvc" "link-actors-lld" "wine-actors"
-        "file subprocess.aln" "unsupported-acr" "output unsupported-acr"
+        "file metadata.aln" "unsupported-acr" "output unsupported-acr"
         "file fib.aln" "compile-lib"))
+
+;; The guide with LF line ends, whatever the checkout wrote. The edits below look for LF.
+(def- lf-text ((txt str)) -> str
+  (s/replace-all txt "\r\n" "\n"))
+
+;; First of these edited copies of the guide that changed nothing, or whose blocks still pass for the expected ones, or "".
+(def- accepted-edit ((txt str) (edits (list any))) -> str
+  (cond
+    ((null edits) "")
+    ((equal (nth 1 (car edits)) txt) (cat (nth 0 (car edits)) " changed nothing"))
+    ((equal (block-labels (guide-blocks (nth 1 (car edits))) nil) (expected-labels)) (nth 0 (car edits)))
+    (t (accepted-edit txt (cdr edits)))))
+
+;; The guide with a rust fence that has no label, in each place where the Alien-H exemption must not reach it.
+(def- fold-edits ((txt str)) -> (list any)
+  (let* ((fence "```rust\nfn f() {}\n```\n")
+         (fold (cat "\n<details>\n<summary>View in Alien-H (<code>.alh</code>)</summary>\n\n" fence "\n</details>\n")))
+    (list
+      (list "a fold-out elsewhere" (cat txt fold))
+      (list "a second fold-out" (s/replace-all txt "</details>\n" (cat "</details>\n" fold)))
+      (list "a second fence in the fold-out" (s/replace-all txt "</details>" (cat fence "\n</details>")))
+      (list "a fence after the fold-out" (s/replace-all txt "</details>\n" (cat "</details>\n\n" fence)))
+      (list "a fence moved out of the fold-out" (s/replace-all txt "```rust" "</details>\n\n```rust"))
+      (list "text before the fold-out" (s/replace-all txt "<details>" "Text.\n\n<details>")))))
 
 ;; ---- Tools and scratch ------------------------------------------------------
 
-;; The context is (list repo scratch libs why prefix), where why names the first missing Wine tool, or "" when
-;; the machine can link and run Windows programs.
+;; The context is (list repo scratch libs why prefix linker), where why names the first missing Wine tool, or "" when
+;; the machine can link and run Windows programs. The linker can be there without Wine.
 
 ;; Repository root from the context.
 (def- ctx-repo ((ctx (list any))) -> str (nth 0 ctx))
@@ -123,6 +173,9 @@
 
 ;; Wine prefix used by every Windows command in this run.
 (def- ctx-prefix ((ctx (list any))) -> str (nth 4 ctx))
+
+;; Staged lld-link, or "" when the machine has none.
+(def- ctx-linker ((ctx (list any))) -> str (nth 5 ctx))
 
 ;; True when the directory holds every MinGW-w64 import library the guide links.
 (def- libs-p ((dir str)) -> bool !fs-ro
@@ -164,23 +217,25 @@
       (first-exe (list (sh/getenv "WINESERVER") (cat (sh/dirname real-wine) "/wineserver")
                       (sh/which "wineserver"))))))
 
-;; Link lld-link and wine into scratch/bin under the names the guide uses, so its commands need no editing.
-;; A plain lld picks the COFF flavor from the name it's called by. Returns the first missing tool, or "".
-(def- stage-tools ((dir str) (libs str) (wine str) (private-prefix bool) (server str)) -> str
-  (!fs-ro !fs !exec !try)
-  (let* ((lld (first-exe (list (sh/getenv "LLD_LINK") (sh/which "lld-link") "/opt/llvm/bin/lld-link"
-                               (sh/which "lld") "/opt/llvm/bin/lld"))))
-    (cond
-      ((equal lld "") "lld-link")
-      ((equal wine "") "wine")
-      ((equal libs "") "MinGW-w64 import libraries")
-      ((and private-prefix (equal server "")) "wineserver")
-      (t
-       (progn
-         (sh/mkdir-p (cat dir "/bin"))
-         (stage-link lld (cat dir "/bin/lld-link"))
-         (stage-link wine (cat dir "/bin/wine"))
-         "")))))
+;; Link lld-link into scratch/bin under the name the guide uses, and return its path, or "" when there is none.
+;; A plain lld picks the COFF flavor from the name it's called by.
+(def- stage-linker ((dir str)) -> str (!fs-ro !fs !exec !try)
+  (let ((lld (first-exe (list (sh/getenv "LLD_LINK") (sh/which "lld-link") "/opt/llvm/bin/lld-link"
+                              (sh/which "lld") "/opt/llvm/bin/lld")))
+        (dst (cat dir "/bin/lld-link")))
+    (if (equal lld "")
+      ""
+      (progn (sh/mkdir-p (cat dir "/bin")) (stage-link lld dst) dst))))
+
+;; Link wine into scratch/bin beside the linker. Returns the first tool missing for a Wine run, or "".
+(def- stage-tools ((dir str) (linker str) (libs str) (wine str) (private-prefix bool) (server str)) -> str
+  (!exec !try)
+  (cond
+    ((equal linker "") "lld-link")
+    ((equal wine "") "wine")
+    ((equal libs "") "MinGW-w64 import libraries")
+    ((and private-prefix (equal server "")) "wineserver")
+    (t (progn (stage-link wine (cat dir "/bin/wine")) ""))))
 
 ;; Build the scratch layout the guide assumes, with build/alien beside its compiler. The guide's commands
 ;; import no library, which matters because the compiler refuses a symlinked --lib-dir.
@@ -202,6 +257,70 @@
 (def- run-guide-sh ((ctx (list any)) (body str)) -> any !exec
   (sh/exec-in-dir (ctx-dir ctx) (guide-env ctx) (list "timeout" "300" "/bin/sh" "-ec" body) ""))
 
+;; ---- Compiled objects --------------------------------------------------------
+
+;; True when one of the sections from index i on is .text with code bytes that lie inside the n-byte file.
+(def- code-section-p ((secs (vec pe/PeSection)) (i i64) (n i64)) -> bool
+  (and (fx< i (len secs))
+       (let ((sec (at secs i)))
+         (or (and (equal (pe/pesection-name sec) ".text")
+                  (not (fx= (fxand (pe/pesection-characteristics sec) 536870912) 0))
+                  (fx> (pe/pesection-raw-size sec) 0)
+                  (fx> (pe/pesection-raw-ptr sec) 0)
+                  (fx<= (fx+ (pe/pesection-raw-ptr sec) (pe/pesection-raw-size sec)) n))
+             (code-section-p secs (fx+ i 1) n)))))
+
+;; Why the file isn't an AMD64 COFF object with code and symbols, or "" when it is one.
+(def- coff-problem ((path str)) -> str !fs-ro
+  (if (not (sh/file-p path))
+    (cat "no object at " path)
+    (let ((bytes (read-file path)))
+      (match (pe/pe-parse-coff-obj bytes)
+        ((res/Err e) e)
+        ((res/Ok obj)
+         (cond
+           ((not (fx= (pe/pecoffheader-machine (pe/pefile-coff obj)) 34404)) "the object isn't AMD64")
+           ((not (code-section-p (pe/pefile-sections obj) 0 (len bytes))) "the object has no code section")
+           ((fx= (len (pe/pefile-coff-syms obj)) 0) "the object has no symbols")
+           (t "")))))))
+
+;; Why compile result r isn't a success that left an object at path, or "". Exit status 0 alone proves nothing.
+(def- compile-problem ((r any) (path str)) -> str !fs-ro
+  (if (fx= (at r 0) 0) (coff-problem path) (brief r)))
+
+;; Check that a compile succeeded and left an object at path.
+(def- check-compiled ((st (list i64)) (name str) (r any) (path str)) -> (list i64) (!io !fs-ro)
+  (let ((why (compile-problem r path)))
+    (check st name (equal why "") why)))
+
+;; Contents of the object's .drectve section, where a library names its exports for the linker, or ""
+;; when the section is missing or has no bytes in the file.
+(def- drectve-text ((path str)) -> str !fs-ro
+  (if (not (sh/file-p path))
+    ""
+    (let ((bytes (read-file path)))
+      (match (pe/pe-parse-coff-obj bytes)
+        ((res/Err _e) "")
+        ((res/Ok obj)
+         (match (pe/pe-section-bytes bytes obj ".drectve")
+           ((res/None) "")
+           ((res/Some txt) txt)))))))
+
+;; Names in an export table from index i on, collected in reverse.
+(def- export-names ((exps (vec pe/PeExportFn)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len exps)) acc (export-names exps (fx+ i 1) (cons (pe/peexportfn-name (at exps i)) acc))))
+
+;; Sorted names that a DLL exports, or nil when it has no export table. A nameless export shows as "".
+(def- dll-exports ((path str)) -> (list str) !fs-ro
+  (if (not (sh/file-p path))
+    nil
+    (match (pe/pe-parse (read-file path))
+      ((res/Err _e) nil)
+      ((res/Ok dll)
+       (match (pe/pefile-exports dll)
+         ((res/None) nil)
+         ((res/Some dir) (s/sort-strings (export-names (pe/peexportdir-exports dir) 0 nil))))))))
+
 ;; ---- The guide's own commands -----------------------------------------------
 
 ;; Write the guide's source files, then run its Linux commands and its one deliberately failing command.
@@ -210,38 +329,315 @@
          (_f (progn
                (write-file (cat dir "/hello.aln") (block-body blocks "file hello.aln"))
                (write-file (cat dir "/actors.aln") (block-body blocks "file actors.aln"))
-               (write-file (cat dir "/subprocess.aln") (block-body blocks "file subprocess.aln"))
+               (write-file (cat dir "/metadata.aln") (block-body blocks "file metadata.aln"))
                (write-file (cat dir "/fib.aln") (block-body blocks "file fib.aln"))))
          (labels (equal (block-labels blocks nil) (expected-labels)))
          (st1 (check st "guide carries exactly the blocks this suite tests" labels
                 (string-join (block-labels blocks nil) ", ")))
          (r1 (run-guide-sh ctx (block-body blocks "compile-hello")))
-         (st2 (check st1 "guide: compile a stock program"
-                (and (fx= (at r1 0) 0) (sh/file-p (cat dir "/hello.obj"))) (brief r1)))
+         (st2 (check-compiled st1 "guide: compile a stock program" r1 (cat dir "/hello.obj")))
          (r2 (run-guide-sh ctx (block-body blocks "compile-actors")))
-         (st3 (check st2 "guide: compile an actor program"
-                (and (fx= (at r2 0) 0) (sh/file-p (cat dir "/actors.obj"))) (brief r2)))
+         (st3 (check-compiled st2 "guide: compile an actor program" r2 (cat dir "/actors.obj")))
          (r3 (run-guide-sh ctx (block-body blocks "compile-lib")))
          (st4 (check st3 "guide: compile a C library and its header"
-                (and (fx= (at r3 0) 0) (sh/file-p (cat dir "/fib.obj")) (sh/file-p (cat dir "/fib.h"))) (brief r3)))
+                (and (equal (compile-problem r3 (cat dir "/fib.obj")) "") (sh/file-p (cat dir "/fib.h")))
+                (compile-problem r3 (cat dir "/fib.obj"))))
          (r4 (run-guide-sh ctx (block-body blocks "unsupported-acr")))
          (want (s/trim (block-body blocks "output unsupported-acr"))))
     (check st4 "guide: the unsupported example fails with the printed error"
-      (and (not (fx= (at r4 0) 0)) (diagnostic-says r4 want)) (brief r4))))
+      (and (not (fx= (at r4 0) 0)) (diagnostic-says r4 want) (not (sh/file-p (cat dir "/metadata.obj"))))
+      (brief r4))))
 
 ;; Collapse a batch block to its tokens, dropping line continuations.
 (def- bat-tokens ((body str)) -> str
   (string-join (s/split-ws (s/replace-all body "^" " ")) " "))
 
-;; True when every fragment appears in the workflow text.
-(def- all-in ((txt str) (frags (list str))) -> bool
-  (or (null frags) (and (s/contains txt (car frags)) (all-in txt (cdr frags)))))
+;; ---- Reading the workflows ----------------------------------------------------
+
+;; A step pin is (list job step shell sha256) for a step that a claim in the guide rests on. A node pin is
+;; (list what path keys sha256) for the values under these keys of the mapping at this path. Nothing here interprets a
+;; script, a condition or a trigger. When a pinned part changes, read the guide's claims about it again, then copy the
+;; new hash from the failure message.
+
+;; Decoded workflow, or a string that says why it can't be decoded.
+(def- parse-workflow ((txt str)) -> y/YVal
+  (match (y/yaml-parse txt)
+    ((res/Ok doc) doc)
+    ((res/Err e) (y/YStr (cat "unreadable workflow: " e)))))
+
+;; Text under this key, or "".
+(def- text-at ((node y/YVal) (key str)) -> str
+  (match (y/yaml-get-str node key)
+    ((res/Some txt) txt)
+    ((res/None) "")))
+
+;; Items of the sequence at this path, or nil.
+(def- items-at ((node y/YVal) (path (list str))) -> (list y/YVal)
+  (match (y/yaml-get-path node path)
+    ((res/Some (y/YSeq items)) items)
+    (_ nil)))
+
+;; The named job, or null.
+(def- job-node ((wf y/YVal) (job str)) -> y/YVal
+  (match (y/yaml-get-path wf (list "jobs" job))
+    ((res/Some node) node)
+    ((res/None) (y/YNull))))
+
+;; First step of the job with this name, or null.
+(def- step-node ((steps (list y/YVal)) (name str)) -> y/YVal
+  (cond
+    ((null steps) (y/YNull))
+    ((equal (text-at (car steps) "name") name) (car steps))
+    (t (step-node (cdr steps) name))))
+
+;; True when the job or step has a condition, whatever it says.
+(def- conditional-p ((node y/YVal)) -> bool
+  (match (y/yaml-get node "if")
+    ((res/None) nil)
+    (_ t)))
+
+;; True when a failure of the job or step may not count: continue-on-error: is there and isn't false or empty.
+(def- tolerant-p ((node y/YVal)) -> bool
+  (match (y/yaml-get node "continue-on-error")
+    ((res/None) nil)
+    ((res/Some (y/YNull)) nil)
+    ((res/Some (y/YBool on)) on)
+    (_ t)))
+
+;; First shell named at one of these (node path) places, else the runner's default. Hosted Windows starts PowerShell.
+(def- first-shell ((places (list any)) (runner str)) -> str
+  (if (null places)
+    (if (s/starts-with runner "windows") "pwsh" "bash")
+    (match (y/yaml-get-path (nth 0 (car places)) (nth 1 (car places)))
+      ((res/Some (y/YStr shell)) shell)
+      ((res/Some _) "not a name")
+      ((res/None) (first-shell (cdr places) runner)))))
+
+;; Shell that runs the step: its own, else the default of the job, of the workflow or of the runner.
+(def- step-shell ((wf y/YVal) (job y/YVal) (step y/YVal)) -> str
+  (let ((default (list "defaults" "run" "shell")))
+    (first-shell (list (list step (list "shell")) (list job default) (list wf default)) (text-at job "runs-on"))))
+
+;; SHA-256 of this text in hex.
+(def- hex-sum ((txt str)) -> str
+  (s/bytes-to-hex (sha256 txt)))
+
+;; Failure message for a pinned part of a workflow.
+(def- stale-pin ((what str) (why str)) -> str
+  (cat "workflow " what " changed, check docs/windows.md and update win64_guide_test.aln (" why ")"))
+
+;; Canonical text of each item, in order.
+(def- canon-items ((items (list y/YVal))) -> (list str)
+  (if (null items) nil (cons (canon (car items)) (canon-items (cdr items)))))
+
+;; Canonical text of each entry of a mapping.
+(def- canon-entries ((entries (list (pair str y/YVal)))) -> (list str)
+  (if (null entries)
+    nil
+    (cons (cat (canon (y/YStr (car (car entries)))) (canon (cdr (car entries)))) (canon-entries (cdr entries)))))
+
+;; Canonical text of a decoded node. Each value names its kind, and strings, lists and mappings give their size, so two
+;; different nodes never share a text. Entries of a mapping are sorted, because their order means nothing.
+(def- canon ((node y/YVal)) -> str
+  (match node
+    ((y/YNull) "null;")
+    ((y/YBool on) (if on "true;" "false;"))
+    ((y/YInt n) (cat "int " (str n) ";"))
+    ((y/YFloat x) (cat "float " (str x) ";"))
+    ((y/YStr txt) (cat "str " (str (len txt)) ":" txt ";"))
+    ((y/YSeq items) (cat "list " (str (len items)) "[" (string-join (canon-items items) "") "]"))
+    ((y/YMap entries)
+     (cat "map " (str (len entries)) "{" (string-join (s/sort-strings (canon-entries entries)) "") "}"))))
+
+;; Entries of a mapping under these keys. A key that isn't there leaves no entry, unlike one whose value is null.
+(def- picked ((node y/YVal) (keys (list str))) -> (list (pair str y/YVal))
+  (if (null keys)
+    nil
+    (match (y/yaml-get node (car keys))
+      ((res/Some val) (cons (cons (car keys) val) (picked node (cdr keys))))
+      ((res/None) (picked node (cdr keys))))))
+
+;; SHA-256 of the canonical text of the values under these keys at this path.
+(def- node-sum ((wf y/YVal) (path (list str)) (keys (list str))) -> str
+  (hex-sum (canon (y/YMap (match (y/yaml-get-path wf path)
+                            ((res/Some node) (picked node keys))
+                            ((res/None) nil))))))
+
+;; Why these values of the workflow aren't the ones the guide knows, or "".
+(def- node-problem ((wf y/YVal) (pin (list any))) -> str
+  (let ((sum (node-sum wf (nth 1 pin) (nth 2 pin))))
+    (match wf
+      ((y/YStr e) (stale-pin (nth 0 pin) e))
+      (_ (if (equal sum (nth 3 pin)) "" (stale-pin (nth 0 pin) (cat "new hash " sum)))))))
+
+;; Why the workflow no longer runs this pinned step as the guide knows it, or "".
+(def- pin-problem ((wf y/YVal) (pin (list str))) -> str
+  (let* ((job (job-node wf (nth 0 pin)))
+         (step (step-node (items-at job (list "steps")) (nth 1 pin)))
+         (shell (step-shell wf job step))
+         (sum (hex-sum (lf-text (text-at step "run"))))
+         (why (match wf
+                ((y/YStr e) e)
+                (_ (cond
+                     ((y/ynull-p step) "no such step")
+                     ((conditional-p job) "the job has an if:")
+                     ((conditional-p step) "the step has an if:")
+                     ((tolerant-p job) "the job has continue-on-error:")
+                     ((tolerant-p step) "the step has continue-on-error:")
+                     ((not (equal shell (nth 2 pin))) (cat "shell: is " shell ", not " (nth 2 pin)))
+                     ((not (equal sum (nth 3 pin))) (cat "run: now has SHA-256 " sum))
+                     (t ""))))))
+    (if (equal why "")
+      ""
+      (stale-pin "step" (cat (nth 0 pin) " / " (nth 1 pin) ": " why)))))
+
+;; First nonempty text, or "".
+(def- first-problem ((problems (list str))) -> str
+  (cond ((null problems) "") ((equal (car problems) "") (first-problem (cdr problems))) (t (car problems))))
+
+;; Small workflow with triggers and a matrix. Its one step runs under bash, the runner's default.
+(def- pin-sample () -> str
+  (cat "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n"
+       "jobs:\n  j:\n    runs-on: ubuntu-24.04\n"
+       "    strategy:\n      fail-fast: false\n      matrix:\n        opt: [o1, o2]\n        linker: [msvc, lld]\n"
+       "    steps:\n      - name: Build\n        run: |\n          make all\n          make \"-O$opt\"\n"))
+
+;; Why an edited copy of the small workflow breaks the pins of the original, or "".
+(def- sample-problem ((txt str)) -> str
+  (let ((wf (parse-workflow txt)) (old (parse-workflow (pin-sample))) (job (list "jobs" "j")) (matrix (list "strategy" "env")))
+    (first-problem
+      (list (pin-problem wf (list "j" "Build" "bash" (hex-sum "make all\nmake \"-O$opt\"\n")))
+            (node-problem wf (list "on:" nil (list "on") (node-sum old nil (list "on"))))
+            (node-problem wf (list "matrix" job matrix (node-sum old job matrix)))))))
+
+;; Edits of the small workflow as (list name old new reason). An empty reason means the pin still holds.
+(def- pin-cases () -> (list any)
+  (let ((job "    runs-on: ubuntu-24.04\n")
+        (run "        run: |\n")
+        (body "          make all\n          make \"-O$opt\"\n")
+        (pulls "  pull_request:\n    branches: [main]\n")
+        (axes "        opt: [o1, o2]\n        linker: [msvc, lld]\n")
+        (off "if: false && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')\n")
+        (cmd "defaults:\n  run:\n    shell: cmd\n")
+        (job-cmd "    defaults:\n      run:\n        shell: cmd\n"))
+    (list
+      (list "a job that is off" job (cat "    if:   false\n" job) "the job has an if:")
+      (list "a job that is off behind an or" job (cat "    " off job) "the job has an if:")
+      (list "a step that is off" run (cat "        if:   false\n" run) "the step has an if:")
+      (list "a step that is off behind an or" run (cat "        " off run) "the step has an if:")
+      (list "a step condition that holds" run (cat "        if: always()\n" run) "the step has an if:")
+      (list "a job that may fail" job (cat "    continue-on-error: true\n" job) "the job has continue-on-error:")
+      (list "a step that may fail" run (cat "        continue-on-error: true\n" run) "the step has continue-on-error:")
+      (list "a step that may fail sometimes" run (cat "        continue-on-error: ${{ matrix.soft }}\n" run)
+        "the step has continue-on-error:")
+      (list "a step that may not fail" run (cat "        continue-on-error: false\n" run) "")
+      (list "a step shell" run (cat "        shell: cmd\n" run) "shell: is cmd, not bash")
+      (list "a job default shell" job (cat job job-cmd) "shell: is cmd, not bash")
+      (list "a workflow default shell" "jobs:\n" (cat cmd "jobs:\n") "shell: is cmd, not bash")
+      (list "another runner" "ubuntu-24.04" "windows-2025" "shell: is pwsh, not bash")
+      (list "an at sign" "make all" "@make all" "run: now has")
+      (list "one more blank" "make all" "make  all" "run: now has")
+      (list "one level for all" "-O$opt" "-O1" "run: now has")
+      (list "a here-string" body (cat "          Write-Host @'\n" body "          '@\n") "run: now has")
+      (list "a folded script" "run: |" "run: >" "run: now has")
+      (list "a script in env" (cat run body)
+        "        env:\n          SCRIPT: |\n            make all\n            make \"-O$opt\"\n        run: echo $SCRIPT\n" "run: now has")
+      (list "another step name" "Build" "Built" "no such step")
+      (list "another job name" "  j:" "  k:" "no such step")
+      (list "one combination left" axes "        opt: [o1]\n        linker: [msvc]\n" "matrix changed")
+      (list "three combinations left out" axes
+        (cat axes "        exclude: [{opt: o1, linker: lld}, {opt: o2, linker: msvc}, {opt: o2, linker: lld}]\n") "matrix changed")
+      (list "a string for a boolean" "fail-fast: false" "fail-fast: 'false'" "matrix changed")
+      (list "a job env" job (cat job "    env:\n      OPT: o1\n") "matrix changed")
+      (list "an empty job env" job (cat job "    env:\n") "matrix changed")
+      (list "no pull requests" pulls "" "on: changed")
+      (list "ignored paths" pulls (cat pulls "    paths-ignore: ['src/**']\n") "on: changed")
+      (list "trigger comments, quotes and key order" (cat "  push:\n    branches: [main]\n" pulls)
+        "  # Both.\n  pull_request: {branches: ['main']}\n\n  \"push\":\n    branches:\n      - main # only\n" "")
+      (list "matrix comments, quotes and key order" (cat "      fail-fast: false\n      matrix:\n" axes)
+        "      matrix: # All four.\n        linker: ['msvc', lld]\n        opt:\n          - \"o1\"\n          - o2\n      fail-fast: false\n" "")
+      (list "a file that isn't YAML" "jobs:" "jobs: [" "unreadable workflow")
+      (list "CRLF line ends" "\n" "\r\n" "")
+      (list "a step shell over both defaults" run (cat "        shell: bash\n" run) "")
+      (list "a job default over the workflow's" (cat "jobs:\n  j:\n" job)
+        (cat cmd "jobs:\n  j:\n" job "    defaults:\n      run:\n        shell: bash\n") ""))))
+
+;; First of these edits that changes nothing, or whose verdict or reason is wrong, or "".
+(def- misjudged ((cases (list any))) -> str
+  (if (null cases)
+    ""
+    (let* ((c (car cases))
+           (txt (s/replace-all (pin-sample) (nth 1 c) (nth 2 c)))
+           (got (sample-problem txt))
+           (ok (if (equal (nth 3 c) "")
+                 (equal got "")
+                 (and (s/starts-with got "workflow ")
+                      (s/contains got " changed, check docs/windows.md and update win64_guide_test.aln (")
+                      (s/contains got (nth 3 c))))))
+      (if (and ok (not (equal txt (pin-sample)))) (misjudged (cdr cases)) (cat (nth 0 c) ": " got)))))
+
+;; What is wrong with the canonical text of one node that holds every kind of value, or "".
+(def- canon-problem () -> str
+  (let ((got (canon (parse-workflow "{b: [1, '1', true, 'true', null, 'null', [], {}, ''], a: 1.5}")))
+        (want (cat "map 2{str 1:a;float 1.5;str 1:b;list 9[int 1;str 1:1;true;str 4:true;null;str 4:null;"
+                   "list 0[]map 0{}str 0:;]}")))
+    (if (equal got want) "" (cat "canonical text: " got))))
 
 ;; Check the Windows link lines against the workflows that run them, plus what the guide says about that testing.
 (def- guide-windows-lines ((ctx (list any)) (blocks (list any)) (st (list i64))) -> (list i64) (!io !fs-ro)
   (let* ((repo (ctx-repo ctx))
-         (mt (read-file (cat repo "/.github/workflows/multi-target.yml")))
-         (acr (read-file (cat repo "/.github/workflows/windows-acr.yml")))
+         (mt (parse-workflow (read-file (cat repo "/.github/workflows/multi-target.yml"))))
+         (acr (parse-workflow (read-file (cat repo "/.github/workflows/windows-acr.yml"))))
+         (tools (parse-workflow (read-file (cat repo "/.github/workflows/windows-host.yml"))))
+         (machine (text-at (job-node mt "windows-x64-stock") "runs-on"))
+         (mt-on (node-problem mt
+                  (list "on: of multi-target.yml" nil (list "on")
+                    "d14061553e4f4b48e1ee8a8fb40aafc60b322f4953052a94c9d7020225a048d8")))
+         (acr-on (node-problem acr
+                   (list "on: of windows-acr.yml" nil (list "on")
+                     "7b88caf43bf6e5c9716029ccf5b6cec5b0f660da437dae1333139204f2696415")))
+         (tools-on (node-problem tools
+                     (list "on: of windows-host.yml" nil (list "on")
+                       "7c622f12de53059102879135118e8885c8bcad56117ad2fb0051171405f152cb")))
+         (acr-matrix (node-problem acr
+                       (list "strategy: or env: of native in windows-acr.yml" (list "jobs" "native") (list "strategy" "env")
+                         "08fbd5010ebe9a013fc4399fb4bc441a30a191417bbbc24632a31529edc95e58")))
+         (stock-build (pin-problem mt
+                        (list "win64-stock-crossbuild" "Compile stock programs, a --lib object and stand-in installer tools"
+                          "bash" "b93d047c008df28d0be005caff41179c4402fc3377e33299d2a04815118de567")))
+         (stock-steps (pin-problem mt
+                        (list "windows-x64-stock" "Link with the x64 Windows SDK" "cmd"
+                          "779733c719c6abe260f60556141f56bd7b994518fcf0bea934975c167924e601")))
+         (stock-link (first-problem
+                       (list stock-steps (if (equal machine "windows-2025") "" (cat "windows-x64-stock runs on " machine)))))
+         (stock-run (pin-problem mt
+                      (list "windows-x64-stock" "Run the linked programs" "pwsh"
+                        "402b06a332ae9a89ece33171470f7f9411477e9d46a06aed59ca7054b82a0e56")))
+         (install (pin-problem mt
+                    (list "windows-x64-stock" "Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7" "pwsh"
+                      "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
+         (acr-build (pin-problem acr
+                      (list "cross-build" "Emit COFF objects via public CLI" "bash"
+                        "71a92f3d5c3cfed7b78e6c37878ce3cfad7380e42440441feb7ab64268b49c58")))
+         (acr-link (first-problem
+                     (list acr-matrix
+                           (pin-problem acr
+                             (list "native" "Link with the x64 Windows SDK" "cmd"
+                               "f328d9cb0c9547d3288c4f8bdfab574d2fd56faff9878e263cffb2d571165e43")))))
+         (acr-run (pin-problem acr
+                    (list "native" "Run the live suite" "pwsh"
+                      "eee8a0d1343482ce9fd622c39faa7812066f9cb071523a422cc0657395642cb0")))
+         (tools-run (first-problem
+                      (list tools-on
+                            (pin-problem tools
+                              (list "build-windows-host" "Cross-build the Windows host objects" "bash"
+                                "399b69ab369a85d41dbb6c6c0ce2326f08d590b46afba820dc458c8eec1c6ab8"))
+                            (pin-problem tools
+                              (list "native-host" "Link the tools and the runner with the x64 Windows SDK" "cmd"
+                                "fc0695d80c07eb81d4d4d201201f02506efc6137664b1aed61f8abd637dba92c"))
+                            (pin-problem tools
+                              (list "native-host" "Run the native host suite" "pwsh"
+                                "1bad31f5d1964863d297fa635c235a882c0c5b13cbbef2c1cfa2e87434cea293")))))
          (host (read-file (cat repo "/docs/multi-target.md")))
          (installer (read-file (cat repo "/install.ps1")))
          (sys "kernel32.lib ws2_32.lib bcrypt.lib")
@@ -249,46 +645,42 @@
                 (and (equal (bat-tokens (block-body blocks "link-hello-msvc"))
                        (cat "link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:hello.exe hello.obj "
                             sys " .\\hello.exe"))
-                     (all-in mt (list "link.exe /nologo /subsystem:console /entry:main /nodefaultlib"
-                                      (cat "set \"SYSLIBS=" sys "\"") "runs-on: windows-2025")))
-                ""))
+                     (equal stock-link ""))
+                stock-link))
          (st2 (check st1 "guide: stock lld-link line matches the Windows 2025 job"
                 (and (equal (bat-tokens (block-body blocks "link-hello-lld"))
                        (cat "lld-link.exe /nologo /subsystem:console /out:hello.exe hello.obj " sys
                             " libcmt.lib .\\hello.exe"))
-                     (s/contains mt "lld-link.exe /nologo /subsystem:console /out:lld\\%%f.exe %%f.obj %SYSLIBS% libcmt.lib"))
-                ""))
+                     (equal stock-link ""))
+                stock-link))
          (st3 (check st2 "guide: actor link.exe line matches the ACR live job"
                 (and (equal (bat-tokens (block-body blocks "link-actors-msvc"))
                        (cat "link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat "
                             "/stack:8388608 /out:actors.exe actors.obj " sys " synchronization.lib .\\actors.exe"))
-                     (all-in acr (list "set \"LINK_ACR=link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat /stack:8388608\""
-                                       "set \"ACRLIBS=%SYSLIBS% synchronization.lib\"")))
-                ""))
+                     (equal acr-link ""))
+                acr-link))
          (st4 (check st3 "guide: actor lld-link line matches the ACR live job"
                 (and (equal (bat-tokens (block-body blocks "link-actors-lld"))
                        (cat "lld-link.exe /nologo /subsystem:console /cetcompat /stack:8388608 "
                             "/out:actors.exe actors.obj " sys " synchronization.lib libcmt.lib .\\actors.exe"))
-                     (all-in acr (list "set \"LINK_ACR=lld-link.exe /nologo /subsystem:console /cetcompat /stack:8388608\""
-                                       "set \"ACRLIBS=%ACRLIBS% libcmt.lib\"")))
-                ""))
-         (st5 (check st4 "guide: the stock job runs on main and the ACR job doesn't"
-                (and (s/contains mt "branches: [main]")
-                     (s/contains acr "branches: ['win-acr-live-*']")
-                     (s/contains acr "workflow_dispatch:")
-                     (not (s/contains acr "branches: [main]")))
-                ""))
-         (st6 (check st5 "guide: the ACR runner still owns its count and its CET skip"
-                (all-in acr (list "The runner owns the size of its case table" "strict shadow stacks are not active" "win64_fs_parity"))
-                ""))
-         (st7 (check st6 "guide: the jobs still run the C host, argv, supervisor and socket cases"
-                (and (all-in mt (list "cl.exe /nologo" "host.c lib.obj" "WIN64_C_OK" "argv[3]=<end\\>"))
-                     (all-in acr (list "t12_links_supervisor.aln" "t04_recv_match_timers.aln"
-                                       "win64_winsock_reactor.aln" "t15_acr_par_future.aln"))) "")))
-    (check st7 "guide: native tools aren't a release yet"
+                     (equal acr-link ""))
+                acr-link))
+         (triggers (first-problem (list mt-on acr-on)))
+         (st5 (check st4 "guide: the stock job runs on main and the ACR job doesn't" (equal triggers "") triggers))
+         (st6 (check st5 "guide: the ACR runner still runs and owns its count and its CET skip" (equal acr-run "") acr-run))
+         (cases (first-problem (list stock-build stock-run acr-build)))
+         (st7 (check st6 "guide: the jobs still run the C host, argv, supervisor and socket cases" (equal cases "") cases))
+         (dlls (first-problem (list stock-build stock-steps stock-run)))
+         (st8 (check st7 "guide: the stock job links DLLs without export flags and counts their exports" (equal dlls "") dlls))
+         (st9 (check st8 "guide: the native tools job runs, and only on request" (equal tools-run "") tools-run))
+         (wrong (first-problem (list (canon-problem) (misjudged (pin-cases)))))
+         (st10 (check st9 "self-check: a pin fails on any change to the triggers, matrix or step it covers"
+                 (equal wrong "") wrong)))
+    (check st10 "guide: native tools aren't a release yet"
       (and (s/contains host "never on Windows")
-           (s/contains installer "Windows toolchain packages are not available yet"))
-      "")))
+           (s/contains installer "Windows toolchain packages are not available yet")
+           (equal install ""))
+      install)))
 
 ;; Link and run the guide's two programs under Wine, exactly as the guide writes the commands.
 (def- guide-wine ((ctx (list any)) (blocks (list any)) (st (list i64))) -> (list i64) (!io !exec !try)
@@ -308,50 +700,57 @@
 (def- alien-cmd ((ctx (list any)) (args (list str))) -> any !exec
   (sh/exec-cmd (append (list "timeout" "300" (cat (ctx-repo ctx) "/build/alien")) args) ""))
 
-;; One flag expectation: (list name arguments accepted? text-the-compiler-must-print).
+;; One flag expectation: (list name arguments accepted? text-the-compiler-must-print). OUT in the arguments stands
+;; for an output path that only this case uses.
 (def- flag-cases ((ctx (list any))) -> (list any)
   (let* ((dir (ctx-dir ctx))
          (hello (cat dir "/hello.aln"))
-         (actors (cat dir "/actors.aln"))
-         (out (cat dir "/flag.obj")))
+         (actors (cat dir "/actors.aln")))
     (list
-      (list "stock -O0" (list "--target" "win64" "-O0" "--file" hello "--out-obj" out) t "")
-      (list "stock -Os" (list "--target" "win64" "-Os" "--file" hello "--out-obj" out) t "")
-      (list "stock -g" (list "--target" "win64" "-g" "--file" hello "--out-obj" out) t "")
+      (list "stock -O0" (list "--target" "win64" "-O0" "--file" hello "--out-obj" "OUT") t "")
+      (list "stock -Os" (list "--target" "win64" "-Os" "--file" hello "--out-obj" "OUT") t "")
+      (list "stock -g" (list "--target" "win64" "-g" "--file" hello "--out-obj" "OUT") t "")
       (list "stock --caps and contracts"
-        (list "--target" "win64" "--caps" "io" "--check-contracts" "--file" hello "--out-obj" out) t "")
-      (list "stock --out-elf" (list "--target" "win64" "--file" hello "--out-elf" out) nil
+        (list "--target" "win64" "--caps" "io" "--check-contracts" "--file" hello "--out-obj" "OUT") t "")
+      (list "stock --out-elf" (list "--target" "win64" "--file" hello "--out-elf" "OUT") nil
         "--out-elf is not supported on x86-64-pc-windows-msvc")
-      (list "stock --hidden" (list "--target" "win64" "--hidden" "--file" hello "--out-obj" out) nil
+      (list "stock --hidden" (list "--target" "win64" "--hidden" "--file" hello "--out-obj" "OUT") nil
         "--hidden is only supported on ELF64 and Mach-O64")
-      (list "stock --alien-s" (list "--target" "win64" "--alien-s" "--file" hello "--out-obj" out) nil
+      (list "stock --alien-s" (list "--target" "win64" "--alien-s" "--file" hello "--out-obj" "OUT") nil
         "--alien-s is not supported on target x86-64-pc-windows-msvc")
       (list "stock -g --link-exe"
-        (list "--target" "win64" "-g" "--file" hello "--link-exe" (cat dir "/g.exe")) nil
+        (list "--target" "win64" "-g" "--file" hello "--link-exe" "OUT") nil
         "lld-link /debug:dwarf")
       (list "acr -O2 --gc-size"
-        (list "--acr" "--target" "win64" "-O2" "--gc-size" "65536" "--file" actors "--out-obj" out) t "")
-      (list "acr -O0" (list "--acr" "--target" "win64" "-O0" "--file" actors "--out-obj" out) nil
+        (list "--acr" "--target" "win64" "-O2" "--gc-size" "65536" "--file" actors "--out-obj" "OUT") t "")
+      (list "acr -O0" (list "--acr" "--target" "win64" "-O0" "--file" actors "--out-obj" "OUT") nil
         "supports -O1 and -O2 only")
-      (list "acr -g" (list "--acr" "--target" "win64" "-g" "--file" actors "--out-obj" out) nil
+      (list "acr -g" (list "--acr" "--target" "win64" "-g" "--file" actors "--out-obj" "OUT") nil
         "does not support --caps (other than all), --check-contracts or -g")
-      (list "acr --lib" (list "--acr" "--target" "win64" "--lib" "--file" actors "--out-obj" out) nil
+      (list "acr --lib" (list "--acr" "--target" "win64" "--lib" "--file" actors "--out-obj" "OUT") nil
         "supports --file, --out-obj, --link-exe")
       (list "acr --acr-workers"
-        (list "--acr" "--target" "win64" "--acr-workers" "2" "--file" actors "--out-obj" out) nil
+        (list "--acr" "--target" "win64" "--acr-workers" "2" "--file" actors "--out-obj" "OUT") nil
         "set ALIEN_ACR_WORKERS"))))
 
-;; Check every flag expectation the guide states.
-(def- flag-checks ((ctx (list any)) (cases (list any)) (st (list i64))) -> (list i64) (!io !exec)
+;; Arguments with OUT replaced by the output path.
+(def- with-output ((args (list str)) (out str)) -> (list str)
+  (if (null args) nil (cons (if (equal (car args) "OUT") out (car args)) (with-output (cdr args) out))))
+
+;; Check every flag expectation the guide states. An accepted flag leaves a real object behind and a refused one
+;; leaves nothing.
+(def- flag-checks ((ctx (list any)) (cases (list any)) (i i64) (st (list i64))) -> (list i64) (!io !fs-ro !exec)
   (if (null cases)
     st
     (let* ((c (car cases))
-           (r (alien-cmd ctx (nth 1 c)))
-           (ok (if (nth 2 c)
-                 (fx= (at r 0) 0)
-                 (and (not (fx= (at r 0) 0)) (diagnostic-says r (nth 3 c))))))
-      (flag-checks ctx (cdr cases)
-        (check st (cat "flags: " (nth 0 c) (if (nth 2 c) " is accepted" " fails closed")) ok (brief r))))))
+           (out (cat (ctx-dir ctx) "/flag-" (str i) ".obj"))
+           (r (alien-cmd ctx (with-output (nth 1 c) out)))
+           (st1 (if (nth 2 c)
+                  (check-compiled st (cat "flags: " (nth 0 c) " is accepted") r out)
+                  (check st (cat "flags: " (nth 0 c) " fails closed")
+                    (and (not (fx= (at r 0) 0)) (diagnostic-says r (nth 3 c)) (not (sh/exists-p out)))
+                    (brief r)))))
+      (flag-checks ctx (cdr cases) (fx+ i 1) st1))))
 
 ;; Link arguments for the import libraries, in the guide's order.
 (def- import-libs ((ctx (list any)) (acr bool)) -> (list str)
@@ -359,49 +758,115 @@
                     (cat (ctx-libs ctx) "/libbcrypt.a"))))
     (if acr (append base (list (cat (ctx-libs ctx) "/libsynchronization.a"))) base)))
 
-;; The guide says a DLL needs explicit exports. Prove both halves: without them a host can't link, and with
-;; them the same host runs.
-(def- dll-check ((ctx (list any)) (st (list i64))) -> (list i64) (!io !fs !exec !try)
-  (if (not (equal (ctx-why ctx) ""))
-    (skip st "library: a DLL needs explicit exports" (ctx-why ctx))
-    (let* ((dir (ctx-dir ctx))
-           (lld (cat dir "/bin/lld-link"))
-           (obj (cat dir "/fibd.obj"))
-           (host (cat dir "/dll-host.aln"))
-           (_h (write-file host "(extern-c fib \"alien_fib\" ((n i64)) -> i64)
+;; Import libraries under their SDK names, where the linker behind --link-shared finds them through LIB.
+(def- stage-sdk-libs ((ctx (list any)) (names (list str))) -> bool (!fs !exec !try)
+  (or (null names)
+      (progn
+        (stage-link (cat (ctx-libs ctx) "/lib" (car names) ".a") (cat (ctx-dir ctx) "/sdk/" (car names) ".lib"))
+        (stage-sdk-libs ctx (cdr names)))))
+
+;; Link a stock host with these extra inputs and run it beside the DLLs.
+(def- run-dll-host ((ctx (list any)) (stem str) (inputs (list str))) -> any !exec
+  (let* ((dir (ctx-dir ctx))
+         (exe (cat dir "/" stem ".exe"))
+         (lk (sh/exec-cmd (append (list (cat dir "/bin/lld-link") "/nologo" "/subsystem:console" "/entry:main"
+                                        "/nodefaultlib" (cat "/out:" exe) (cat dir "/" stem ".obj"))
+                                  (append inputs (import-libs ctx nil))) "")))
+    (if (fx= (at lk 0) 0)
+      (sh/exec-in-dir dir (guide-env ctx) (list "timeout" "60" (cat dir "/bin/wine") exe) "")
+      lk)))
+
+;; Everything that fib.aln exports with this lifecycle prefix, in the order the object names it.
+(def- lib-surface ((prefix str)) -> (list str)
+  (list (cat prefix "alien_abi_version") (cat prefix "alien_lib_init") (cat prefix "alien_lib_thread_detach")
+        (cat prefix "alien_lib_thread_trim") (cat prefix "alien_lib_shutdown") (cat prefix "alien_last_error")
+        "alien_fib"))
+
+;; Linker directives that export these names.
+(def- export-directives ((names (list str))) -> str
+  (if (null names) "" (cat " -export:\"" (car names) "\"" (export-directives (cdr names)))))
+
+;; Link one library object into a DLL with no /export flag. The export table doesn't depend on what the DLL imports,
+;; so a machine with a linker but no import libraries leaves the imports unresolved.
+(def- link-dll ((ctx (list any)) (obj str) (dll str) (implib str)) -> any !exec
+  (sh/exec-cmd (append (list (ctx-linker ctx) "/nologo" "/dll" "/noentry" (cat "/out:" dll) (cat "/implib:" implib) obj)
+                       (if (equal (ctx-libs ctx) "") (list "/force:unresolved") (import-libs ctx nil))) ""))
+
+;; The guide says a library object names its own exports. Check the object, then every DLL a linker can make of it.
+(def- export-checks ((ctx (list any)) (lib (list str)) (st (list i64))) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((dir (ctx-dir ctx))
+         (obj (cat dir "/fibd.obj"))
+         (want (s/sort-strings (lib-surface "d_")))
+         (c1 (alien-cmd ctx (append lib (list "--out-obj" obj))))
+         (plain (drectve-text (cat dir "/fib.obj")))
+         (st1 (check-compiled st "library: a prefixed library compiles" c1 obj))
+         (st2 (check st1 "library: the object asks the linker for exactly its seven exports"
+                (and (equal plain (export-directives (lib-surface "")))
+                     (equal (drectve-text obj) (export-directives (lib-surface "d_"))))
+                (cat "fib.obj says" plain)))
+         (linked "library: a DLL exports exactly those seven names without flags")
+         (shared "library: --link-shared exports the same seven names and leaves only the DLL"))
+    (if (equal (ctx-linker ctx) "")
+      (skip (skip st2 linked "lld-link") shared "lld-link")
+      (let* ((r (link-dll ctx obj (cat dir "/fibd.dll") (cat dir "/fibd.lib")))
+             (got (dll-exports (cat dir "/fibd.dll")))
+             (st3 (check st2 linked (and (fx= (at r 0) 0) (equal got want)) (cat (brief r) " exports " (str got)))))
+        (if (equal (ctx-libs ctx) "")
+          (skip st3 shared "MinGW-w64 import libraries")
+          (let* ((out (cat dir "/shared"))
+                 (_f (progn
+                       (sh/mkdir-p out)
+                       (sh/mkdir-p (cat dir "/sdk"))
+                       (stage-sdk-libs ctx (list "kernel32" "ws2_32" "bcrypt"))))
+                 (r2 (sh/exec-in-dir dir (cons (cons "LIB" (cat dir "/sdk")) (guide-env ctx))
+                       (append (list "timeout" "300" (cat (ctx-repo ctx) "/build/alien"))
+                               (append lib (list "--link-shared" (cat out "/shared.dll")))) ""))
+                 (got2 (dll-exports (cat out "/shared.dll")))
+                 (left (sys-readdir out)))
+            (check st3 shared (and (fx= (at r2 0) 0) (equal got2 want) (equal left (list "shared.dll")))
+              (cat (brief r2) " exports " (str got2) ", files " (str left)))))))))
+
+;; Run hosts against the two DLLs. One links against the import library and calls the DLL, and the other looks
+;; symbols up in the DLL that --link-shared wrote.
+(def- dll-check ((ctx (list any)) (st0 (list i64))) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((dir (ctx-dir ctx))
+         (st (export-checks ctx (list "--target" "win64" "--lib" "--lib-prefix" "d_" "--file" (cat dir "/fib.aln")) st0)))
+    (if (not (equal (ctx-why ctx) ""))
+      (skip (skip st "library: a host links against the DLL and runs" (ctx-why ctx))
+            "library: a host loads the --link-shared DLL by name" (ctx-why ctx))
+      (let* ((_f (progn
+                   (write-file (cat dir "/dll-host.aln") "(extern-c fib \"alien_fib\" ((n i64)) -> i64)
 (extern-c init \"d_alien_lib_init\" () -> i32)
 (def xa-cli-main () -> i64 (!io !ffi) (print (list (init) (fib 20))) 0)
-"))
-           (c1 (alien-cmd ctx (list "--target" "win64" "--lib" "--lib-prefix" "d_"
-                                    "--file" (cat dir "/fib.aln") "--out-obj" obj)))
-           (c2 (alien-cmd ctx (list "--target" "win64" "--file" host "--out-obj" (cat dir "/dll-host.obj"))))
-           (libs (import-libs ctx nil))
-           (bare (sh/exec-cmd (append (list lld "/nologo" "/dll" "/noentry" (cat "/out:" dir "/bare.dll")
-                                            (cat "/implib:" dir "/bare.lib") obj) libs) ""))
-           (bare-host (sh/exec-cmd (append (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
-                                                 (cat "/out:" dir "/bare-host.exe") (cat dir "/dll-host.obj")
-                                                 (cat dir "/bare.lib")) libs) ""))
-           (named (sh/exec-cmd (append (list lld "/nologo" "/dll" "/noentry" "/export:alien_fib"
-                                             "/export:d_alien_lib_init" "/export:d_alien_lib_shutdown"
-                                             "/export:d_alien_lib_thread_detach" (cat "/out:" dir "/fibd.dll")
-                                             (cat "/implib:" dir "/fibd.lib") obj) libs) ""))
-           (named-host (sh/exec-cmd (append (list lld "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
-                                                  (cat "/out:" dir "/dll-host.exe") (cat dir "/dll-host.obj")
-                                                  (cat dir "/fibd.lib")) libs) ""))
-           (run (if (fx= (at named-host 0) 0)
-                  (sh/exec-in-dir dir (guide-env ctx)
-                    (list "timeout" "60" (cat dir "/bin/wine") (cat dir "/dll-host.exe")) "")
-                  (vec 1 "" "the host didn't link"))))
-      (check st "library: a DLL needs explicit exports, and then a host runs"
-        (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at bare 0) 0)
-             (not (fx= (at bare-host 0) 0)) (diagnostic-says bare-host "undefined symbol")
-             (fx= (at named 0) 0) (fx= (at run 0) 0) (s/contains (at run 1) "(0 6765)"))
-        (cat (brief bare-host) " / " (brief run))))))
+")
+                   (write-file (cat dir "/dll-load.aln") "(extern-c load \"LoadLibraryA\" ((path c-str)) -> i64)
+(extern-c symbol \"GetProcAddress\" ((lib i64) (name c-str)) -> i64)
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((h (load \"shared/shared.dll\")))
+    (print (list 'found (not (= h 0)) (not (= (symbol h \"alien_fib\") 0))
+                 (not (= (symbol h \"d_alien_lib_init\") 0)) (not (= (symbol h \"rt_alloc\") 0))))
+    0))
+")))
+             (c1 (alien-cmd ctx (list "--target" "win64" "--file" (cat dir "/dll-host.aln")
+                                      "--out-obj" (cat dir "/dll-host.obj"))))
+             (c2 (alien-cmd ctx (list "--target" "win64" "--file" (cat dir "/dll-load.aln")
+                                      "--out-obj" (cat dir "/dll-load.obj"))))
+             (run (run-dll-host ctx "dll-host" (list (cat dir "/fibd.lib"))))
+             (st1 (check st "library: a host links against the DLL and runs"
+                    (and (equal (compile-problem c1 (cat dir "/dll-host.obj")) "") (fx= (at run 0) 0)
+                         (s/contains (at run 1) "(0 6765)"))
+                    (cat (brief c1) " / " (brief run))))
+             (found (run-dll-host ctx "dll-load" nil)))
+        (check st1 "library: a host loads the --link-shared DLL by name"
+          (and (equal (compile-problem c2 (cat dir "/dll-load.obj")) "") (fx= (at found 0) 0)
+               (s/contains (at found 1) "(found t t t nil)"))
+          (cat (brief c2) " / " (brief found)))))))
 
 ;; ---- Feature probes ---------------------------------------------------------
 ;; A probe is (list name stdin source stock acr). Nil omits that runtime. An expectation is
-;; (list compile-error-text exit-status stdout-text [stderr-text]). Empty compile-error-text
-;; means the program must compile, and empty stream text leaves that stream unchecked.
+;; (list compile-error-text exit-status stdout-text [stderr-text windows-stdout-text]). Empty compile-error-text
+;; means the program must compile, and empty stream text leaves that stream unchecked. windows-stdout-text is what
+;; real Windows prints when that differs from Wine, and a run may print either.
 
 ;; Computation, console, files, clocks, hashes and pure libraries.
 (def- probes-basic () -> (list any)
@@ -511,6 +976,12 @@
       (list "" 0 "mapped")
       (list "unsupported runtime call" 0 ""))))
 
+;; What sh/getenv answers under ACR. Wine shows the host's /usr/bin/env through drive Z: and fails to start it with an
+;; error that raises. Real Windows has neither that program nor /usr/bin/printenv, so both get status 127 and the answer
+;; is nil. No run may answer with a value.
+(def- getenv-acr-want () -> any
+  (list "" 0 "(getenv-result (raised \"File I/O error\\n\"))" nil "(getenv-result nil-value)"))
+
 ;; Actors, timers, parallelism and processes.
 (def- probes-concurrency () -> (list any)
   (list
@@ -555,28 +1026,64 @@
 "
       (list "" 0 "(timed-out t t)")
       (list "" 0 "(timed-out t t)"))
-    (list "sys-exec" ""
-      "(def xa-cli-main () -> i64 (!io !exec !try)
-  (print (list 'sys-exec-result (at (xa-try (lambda () (sys-exec (list \"cmd.exe\" \"/c\" \"echo hi\") \"\"))) 0)))
-  0)
+    (list "sys-exec and sh/exec-cmd" ""
+      "(import sh :as sh)
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let ((a (xa-try (lambda () (sys-exec (list \"cmd.exe\" \"/c\" \"echo hi\") \"\"))))
+        (b (xa-try (lambda () (sh/exec-cmd (list \"cmd.exe\" \"/c\" \"echo wrapped\") \"\")))))
+    (print (list 'exec-result (at a 1) (at b 1))) 0))
 "
-      (list "" 0 "(sys-exec-result err)")
-      (list "unsupported Windows user target: rt_acr_io_sys_exec" 0 ""))
+      (list "" 0 "(exec-result \"File I/O error\\n\" \"File I/O error\\n\")")
+      (list "" 0 "(exec-result (0 \"hi\\r\\n\" \"\") #(0 \"wrapped\\r\\n\" \"\"))"))
+    ;; text.exe holds no program, which is Win32 error 193, and the open descriptor makes it a sharing violation,
+    ;; which is error 32. Only the first belongs to the statuses that sys-exec turns into 127.
+    (list "programs that cannot start" ""
+      "(def status ((name str)) -> any (!exec !try)
+  (let ((r (xa-try (lambda () (sys-exec (list name) \"\")))))
+    (if (eq (at r 0) 'ok) (nth 0 (at r 1)) (at r 1))))
+(def spawned ((name str)) -> any (!exec !try)
+  (at (xa-try (lambda () (proc-spawn (list name)))) 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_1 (write-file \"text.exe\" \"not a program\"))
+         (_2 (write-file \"job.cmd\" \"@echo ran\\r\\n\"))
+         (_3 (write-file \"job.bat\" \"@echo ran\\r\\n\"))
+         (gone (list (status \"no-such-tool\") (status \".\\\\no-such-dir\\\\tool.exe\")))
+         (bad (list (status \".\\\\text.exe\") (status \".\\\\job.cmd\") (status \".\\\\job.bat\")))
+         (spawns (list (spawned \"no-such-tool\") (spawned \".\\\\text.exe\") (spawned \".\\\\job.cmd\")))
+         (fd (fd-open \"text.exe\" 1 0))
+         (busy (status \".\\\\text.exe\"))
+         (_4 (fd-close fd))
+         (shell (xa-try (lambda () (sys-exec (list \"cmd.exe\" \"/d\" \"/c\" \".\\\\job.cmd\") \"\")))))
+    (print (list 'start-result gone bad (>= fd 0) busy spawns (at shell 1)))
+    0))
+"
+      (list "" 0 "(start-result (\"File I/O error\\n\" \"File I/O error\\n\") (\"File I/O error\\n\" \"File I/O error\\n\" \"File I/O error\\n\") t \"File I/O error\\n\" (\"File I/O error\\n\" \"File I/O error\\n\" \"File I/O error\\n\") \"File I/O error\\n\")")
+      (list "" 0 "(start-result (127 127) (127 127 127) t \"File I/O error\\n\" (\"File I/O error\\n\" \"File I/O error\\n\" \"File I/O error\\n\") (0 \"ran\\r\\n\" \"\"))"))
     (list "proc-spawn" ""
-      "(def xa-cli-main () -> i64 (!io !exec !try)
-  (print (list 'proc-spawn-result (at (xa-try (lambda () (proc-spawn (list \"cmd.exe\" \"/c\" \"echo hi\")))) 0)))
-  0)
+      "(def talk () -> any !exec
+  (let* ((p (proc-spawn (list \"findstr.exe\" \".*\")))
+         (_1 (proc-write p \"ping\\n\"))
+         (_2 (proc-write p nil))
+         (line (proc-read-line p))
+         (end (proc-read-line p)))
+    (list line end (proc-wait p))))
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (let ((r (xa-try (lambda () (talk)))))
+    (print (list 'proc-spawn-result (if (eq (at r 0) 'ok) (at r 1) 'err))) 0))
 "
       (list "" 0 "(proc-spawn-result err)")
-      (list "unsupported Windows user target: rt_acr_io_proc_spawn" 0 ""))
+      (list "" 0 "(proc-spawn-result (\"ping\" nil 0))"))
+    ;; The probe keeps nil, an error and a value apart, because the guide promises a different one for each case.
     (list "environment through sh" ""
       "(import sh :as sh)
 (def xa-cli-main () -> i64 (!io !exec !try)
-  (print (list 'getenv-result (at (xa-try (lambda () (sh/getenv \"PATH\"))) 0)))
-  0)
+  (let ((r (xa-try (lambda () (sh/getenv \"ALIEN_NODE_COOKIE\")))))
+    (print (list 'getenv-result (cond ((eq (at r 0) 'err) (list 'raised (at r 1)))
+                                      ((null (at r 1)) 'nil-value)
+                                      (t (list 'value (at r 1)))))) 0))
 "
-      (list "" 0 "(getenv-result err)")
-      (list "unsupported Windows user target: rt_acr_io_sys_exec" 0 ""))
+      (list "" 0 "(getenv-result (raised \"File I/O error\\n\"))")
+      (getenv-acr-want))
     (list "links and trap-exit" ""
       "(import acr_supervisor)
 (def crash () !actors (let ((cmd (recv))) (error \"boom\")))
@@ -703,6 +1210,11 @@
       (list "" 0 "#(ok 0)")
       (list "unsupported Windows user target: rt_b_uring_probe" 0 ""))))
 
+;; What fs_safe answers in both runtimes.
+(def- canon-want () -> (list any)
+  (list "" 0 "(canon-result (t . \"/a.txt\") (nil . \"current directory is not reachable\") (nil . \"current directory is not reachable\"))
+(confine-result (nil . \"path escapes workspace: ../a.txt\") (t . \"/no-such-dir/..\\\\a.txt\") (t . \"/no-such-dir/C:\\\\a.txt\"))"))
+
 ;; Descriptors, symlinks, foreign calls and the JIT.
 (def- probes-system () -> (list any)
   (list
@@ -736,20 +1248,58 @@
 "
       (list "" 0 "(-38 -38 -38 -38 -38 -38 -38 -38)")
       nil)
-    (list "sys-readlink" ""
-      "(def xa-cli-main () -> i64 (!io !fs-ro)
-  (print (list 'readlink-result (sys-readlink \"a.txt\"))) 0)
+    (list "sys-readlink on a file" ""
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let ((_ (write-file \"a.txt\" \"x\")))
+    (print (list 'readlink-result (sys-readlink \"a.txt\"))) 0))
 "
       (list "" 0 "(readlink-result nil)")
-      (list "unsupported Windows user target: rt_acr_io_sys_readlink" 0 ""))
-    (list "fs_safe canonicalization" ""
-      "(import fs_safe :as fs)
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
-  (let ((_ (write-file \"a.txt\" \"x\")))
-    (print (fs/realpath-m \"a.txt\")) 0))
+      (list "" 0 "(readlink-result nil)"))
+    ;; A junction needs no special right on Windows, unlike a symbolic link.
+    (list "sys-readlink on a junction" ""
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((_1 (sys-mkdir \"sub\"))
+         (made (nth 0 (sys-exec (list \"cmd.exe\" \"/d\" \"/c\" \"mklink /j link sub\") \"\")))
+         (to (sys-readlink \"link\")))
+    (print (list 'junction-result made (and (stringp to) (equal to (cat (sys-getcwd) \"\\\\sub\")))))
+    0))
 "
-      (list "" 0 "current directory is not reachable")
-      (list "unsupported Windows user target: rt_acr_io_sys_readlink" 0 ""))
+      nil
+      (list "" 0 "(junction-result 0 t)"))
+    ;; Stock starts no program through sys-exec, so WinExec makes the junction and the probe waits for it.
+    (list "links that stock sees but cannot follow" ""
+      "(import fs_safe :as fs)
+(import str :as s)
+(extern-c win-exec \"WinExec\" ((cmd c-str) (show i32)) -> i32)
+(def link-p ((tries i64)) -> bool (!fs-ro !try !actors)
+  (let ((st (xa-try (lambda () (sys-lstat \"link\")))))
+    (cond ((and (eq (at st 0) 'ok) (pairp (at st 1))) (= (fxand (nth 2 (at st 1)) 61440) 40960))
+          ((<= tries 0) nil)
+          (t (progn (recv-timeout 100) (link-p (- tries 1)))))))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !ffi !try !actors)
+  (let* ((_1 (sys-mkdir \"sub\"))
+         (_2 (win-exec \"cmd.exe /d /c mklink /j link sub\" 0))
+         (seen (link-p 200))
+         (cwd (s/replace-all (sys-getcwd) \"\\\\\" \"/\"))
+         (r (fs/realpath-m (cat (sub cwd 2 (len cwd)) \"/link\"))))
+    (print (list 'stock-link-result seen (sys-readlink \"link\") (car r) (sub (cdr r) 0 15)))
+    0))
+"
+      (list "" 0 "(stock-link-result t nil nil \"cannot readlink\")")
+      nil)
+    ;; The last two answers are wrong: Windows leaves the workspace at a backslash. The guide warns about that.
+    (list "fs_safe on Windows paths" ""
+      "(import fs_safe :as fs)
+(def xa-cli-main () -> i64 (!io !fs-ro !try)
+  (print (list 'canon-result (fs/realpath-m \"/no-such-dir/../a.txt\") (fs/realpath-m \"a.txt\")
+               (fs/realpath-m \"C:\\\\windows\")))
+  (print (list 'confine-result (fs/resolve-canonical \"/no-such-dir\" \"../a.txt\")
+               (fs/resolve-canonical \"/no-such-dir\" \"..\\\\a.txt\")
+               (fs/resolve-canonical \"/no-such-dir\" \"C:\\\\a.txt\")))
+  0)
+"
+      (canon-want)
+      (canon-want))
     (list "calling Win32 through extern-c" ""
       "(extern-c get-pid \"GetCurrentProcessId\" () -> i32)
 (def xa-cli-main () -> i64 (!io !ffi) (print (list 'win32-pid-positive (> (get-pid) 0))) 0)
@@ -839,10 +1389,18 @@
 
 ;; True when a Wine run matched its expectation.
 (def- run-ok ((r any) (want any)) -> bool
-  (let ((stderr-text (nth 3 want)))
+  (let ((stderr-text (nth 3 want))
+        (windows-text (nth 4 want)))
     (and (fx= (at r 0) (nth 1 want))
-         (or (equal (nth 2 want) "") (s/contains (at r 1) (nth 2 want)))
+         (or (equal (nth 2 want) "") (s/contains (at r 1) (nth 2 want))
+             (and (not (null windows-text)) (s/contains (at r 1) windows-text)))
          (or (null stderr-text) (s/contains (at r 2) stderr-text)))))
+
+;; True when the ACR getenv probe may raise or answer nil, but may not answer a value or exit with another status.
+(def- getenv-want-ok () -> bool
+  (let ((ok (lambda ((rc i64) (out str)) -> bool (run-ok (list rc out "") (getenv-acr-want)))))
+    (and (ok 0 "(getenv-result (raised \"File I/O error\\n\"))\n") (ok 0 "(getenv-result nil-value)\n")
+         (not (ok 0 "(getenv-result (value \"0123456789abcdef0123\"))\n")) (not (ok 1 "(getenv-result nil-value)\n")))))
 
 ;; Run a probe, retrying once. Wine occasionally loses a program at startup, and a second run in a new
 ;; directory tells that apart from a program that really changed.
@@ -859,14 +1417,15 @@
          (src (cat dir "/probes/" stem ".aln"))
          (obj (cat dir "/probes/" stem (if acr ".acr.obj" ".stock.obj")))
          (exe (cat dir "/probes/" stem (if acr ".acr.exe" ".stock.exe")))
-         (r (if (null want) nil (compile-probe ctx src obj acr))))
+         (r (if (null want) nil (compile-probe ctx src obj acr)))
+         (bad (if (or (null want) (not (equal (nth 0 want) ""))) "" (compile-problem r obj))))
     (cond
       ((null want) st)
       ((not (equal (nth 0 want) ""))
        (check st (cat "probe: " name " fails to compile")
-         (and (not (fx= (at r 0) 0)) (diagnostic-says r (nth 0 want))) (brief r)))
-      ((not (fx= (at r 0) 0))
-       (check st (cat "probe: " name " compiles") nil (brief r)))
+         (and (not (fx= (at r 0) 0)) (diagnostic-says r (nth 0 want)) (not (sh/file-p obj))) (brief r)))
+      ((not (equal bad ""))
+       (check st (cat "probe: " name " compiles") nil bad))
       ((not (equal (ctx-why ctx) ""))
        (skip (check st (cat "probe: " name " compiles") t "")
              (cat "probe: " name " runs under Wine") (ctx-why ctx)))
@@ -879,7 +1438,7 @@
                         (cat dir "/run/" stem (if acr "-acr" "-stock")) want)))
              (check st1 (cat "probe: " name " runs under Wine") (run-ok run want)
                (cat (brief run) " want rc=" (str (nth 1 want))
-                    " stdout=" (nth 2 want) " stderr=" (or (nth 3 want) ""))))))))))
+                    " stdout=" (nth 2 want) (if (null (nth 4 want)) "" (cat " or " (nth 4 want))) " stderr=" (or (nth 3 want) ""))))))))))
 
 ;; Write each probe's source and check it under both runtimes. Stems are numbered, because names have spaces.
 (def- probe-all ((ctx (list any)) (probes (list any)) (i i64) (st (list i64))) -> (list i64)
@@ -902,12 +1461,16 @@
          (_s (progn (stage-scratch repo dir)
                     (sh/mkdir-p (cat dir "/probes"))
                     (sh/mkdir-p (cat dir "/run"))))
-         (blocks (parse-blocks (s/split-lines (read-file (cat repo "/docs/windows.md"))) "" nil))
+         (guide (lf-text (read-file (cat repo "/docs/windows.md"))))
+         (blocks (guide-blocks guide))
          (_h (print "=== Windows x64 guide: commands, Windows link lines and feature probes ==="))
-         (st1 (guide-linux ctx blocks (list 0 0 0)))
+         (hidden (accepted-edit guide (fold-edits guide)))
+         (st0 (check (check (list 0 0 0) "self-check: no unlabeled fence hides behind the Alien-H fold-out" (equal hidden "") hidden)
+                "self-check: getenv under ACR may raise or answer nil, never a value" (getenv-want-ok) ""))
+         (st1 (guide-linux ctx blocks st0))
          (st2 (guide-windows-lines ctx blocks st1))
          (st3 (guide-wine ctx blocks st2))
-         (st4 (flag-checks ctx (flag-cases ctx) st3))
+         (st4 (flag-checks ctx (flag-cases ctx) 0 st3))
          (st5 (dll-check ctx st4))
          (res (probe-all ctx (all-probes) 0 st5))
          (status (cond ((fx> (nth 1 res) 0) "FAILED")
@@ -926,8 +1489,9 @@
          (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine") "/usr/bin/wine")))
          (server (or (sh/realpath (find-wineserver wine)) ""))
          (libs (find-libs))
-         (why (stage-tools dir libs wine private-prefix server))
-         (ctx (list repo dir libs why prefix)))
+         (linker (stage-linker dir))
+         (why (stage-tools dir linker libs wine private-prefix server))
+         (ctx (list repo dir libs why prefix linker)))
     (unwind-protect (run-checks ctx)
       (if (and private-prefix (equal why "") (sh/dir-p prefix))
         (let ((env (guide-env ctx)))
