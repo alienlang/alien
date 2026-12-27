@@ -134,26 +134,34 @@
              ((vy !f64-vec) (f64-vec-set vy i (cdr p))))
         (pts-fill (cdr pts) vx vy (fx+ i 1) n))))
 
+  ;; Writes triangle coordinates directly into a closed Subpath.
+  (def- tri-sub ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> rp/Subpath
+    (let* (((vx !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 ax) 1 bx) 2 cx))
+           ((vy !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 ay) 1 by) 2 cy)))
+      (rp/make-subpath vx vy 3 t)))
+
+  ;; Writes quadrilateral coordinates directly into a closed Subpath.
+  (def- quad-sub ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64) (dx f64) (dy f64)) -> rp/Subpath
+    (let* (((vx !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 ax) 1 bx) 2 cx) 3 dx))
+           ((vy !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 ay) 1 by) 2 cy) 3 dy)))
+      (rp/make-subpath vx vy 4 t)))
+
   ;; Emits a positively-oriented (CW in Y-down) triangle (a, b, c) so all stroke pieces sum constructively.
   (def- oriented-tri ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> rp/Subpath
     (let ((cross (f64- (f64* (f64- bx ax) (f64- cy ay)) (f64* (f64- by ay) (f64- cx ax)))))
       (if (m/f64-ge cross 0.0)
-        (pts-to-sub (list (cons ax ay) (cons bx by) (cons cx cy)))
-        (pts-to-sub (list (cons ax ay) (cons cx cy) (cons bx by))))))
+        (tri-sub ax ay bx by cx cy)
+        (tri-sub ax ay cx cy bx by))))
 
-  ;; Emits a positively-oriented quad around segment (x0, y0) -> (x1, y1) with half-width hw.
-  (def- seg-quad ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (hw f64)) -> (? rp/Subpath)
-    (let* ((dx (f64- x1 x0)) (dy (f64- y1 y0))
-           (len (m/f64-hypot dx dy)))
-      (if (f64< len 1.0e-9)
-        nil
-        (let* ((inv (f64/ hw len))
-               (nx (f64* (f64- 0.0 dy) inv))
-               (ny (f64* dx inv)))
-          (pts-to-sub (list (cons (f64- x0 nx) (f64- y0 ny))
-                            (cons (f64- x1 nx) (f64- y1 ny))
-                            (cons (f64+ x1 nx) (f64+ y1 ny))
-                            (cons (f64+ x0 nx) (f64+ y0 ny))))))))
+  ;; Emits a positively-oriented quad using the same segment length as the tangent.
+  (def- seg-quad ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (hw f64) (length f64)) -> (? rp/Subpath)
+    (if (f64< length 1.0e-9)
+      nil
+      (let* ((inv (f64/ hw length))
+             (nx (f64* (f64- 0.0 (f64- y1 y0)) inv))
+             (ny (f64* (f64- x1 x0) inv)))
+        (quad-sub (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny)
+                  (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny)))))
 
   ;; Generates a CW circular arc fan centered at (cx, cy) with radius r from angle a0 over da (steps <= 32).
   (def- fan-arc-pts ((cx f64) (cy f64) (r f64) (a0 f64) (step f64) (i i64) (k i64)
@@ -183,10 +191,8 @@
       ((eq cap 'square)
        (let* ((nx (f64* (f64- 0.0 ty) hw)) (ny (f64* tx hw))
               (ex (f64+ px (f64* tx hw))) (ey (f64+ py (f64* ty hw))))
-         (cons (pts-to-sub (list (cons (f64- px nx) (f64- py ny))
-                                 (cons (f64- ex nx) (f64- ey ny))
-                                 (cons (f64+ ex nx) (f64+ ey ny))
-                                 (cons (f64+ px nx) (f64+ py ny))))
+         (cons (quad-sub (f64- px nx) (f64- py ny) (f64- ex nx) (f64- ey ny)
+                         (f64+ ex nx) (f64+ ey ny) (f64+ px nx) (f64+ py ny))
                acc)))
       ((eq cap 'round)
        (let ((a0 (m/f64-atan2 (f64- 0.0 tx) ty)))
@@ -247,10 +253,8 @@
              ((eq cap 'square)
               (if (fx< budget 4)
                 (res/Err "raster: stroke exceeds segment limit")
-                (res/Ok (cons (cons (pts-to-sub (list (cons (f64- x hw) (f64- y hw))
-                                                      (cons (f64+ x hw) (f64- y hw))
-                                                      (cons (f64+ x hw) (f64+ y hw))
-                                                      (cons (f64- x hw) (f64+ y hw))))
+                (res/Ok (cons (cons (quad-sub (f64- x hw) (f64- y hw) (f64+ x hw) (f64- y hw)
+                                              (f64+ x hw) (f64+ y hw) (f64- x hw) (f64+ y hw))
                                     acc)
                               (fx- budget 4)))))
              ((eq cap 'round)
@@ -276,7 +280,7 @@
              (x1 (f64-vec-ref xs j)) (y1 (f64-vec-ref ys j))
              (dx (f64- x1 x0)) (dy (f64- y1 y0))
              (sl (m/f64-hypot dx dy))
-             (q (seg-quad x0 y0 x1 y1 hw))
+             (q (seg-quad x0 y0 x1 y1 hw sl))
              (acc1 (if (null q) acc (cons q acc)))
              (tx (if (f64> sl 1.0e-9) (f64/ dx sl) 1.0))
              (ty (if (f64> sl 1.0e-9) (f64/ dy sl) 0.0))

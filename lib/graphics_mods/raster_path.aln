@@ -103,13 +103,12 @@
   (def- path-close ((p Path)) -> Path
     (path-push p (PClose)))
 
-  ;; Prepends forward-order commands xs onto p.
-  (def- push-cmds-fwd ((p Path) (xs (list PathCmd))) -> Path
-    (if (null xs) p (push-cmds-fwd (path-push p (car xs)) (cdr xs))))
-
-  ;; Appends all commands from p2 onto p1.
+  ;; Appends p2 by joining the reversed command lists in storage order.
   (def- path-append ((p1 Path) (p2 Path)) -> Path
-    (push-cmds-fwd p1 (path-cmds p2)))
+    (let ((cmds (path-rev-cmds p2)))
+      (if (null cmds)
+        p1
+        (make-path (append cmds (path-rev-cmds p1)) (fx+ (path-count p1) (path-count p2))))))
 
   ;; Appends an axis-aligned rectangle [x, x+w] x [y, y+h] onto p.
   (def- path-rect ((p Path) (x f64) (y f64) (w f64) (h f64)) -> Path
@@ -171,23 +170,28 @@
   (def- path-line ((p Path) (x0 f64) (y0 f64) (x1 f64) (y1 f64)) -> Path
     (path-line-to (path-move-to p x0 y0) x1 y1))
 
-  ;; Helper appending remaining vertices of a polyline/polygon.
-  (def- poly-lines ((p Path) (pts (list (pair f64 f64)))) -> Path
+  ;; Accumulates lines in storage order, creating only the final Path.
+  (def- poly-lines ((pts (list (pair f64 f64))) (cmds (list PathCmd)) (count i64) (closed bool)) -> Path
+    (if (null pts)
+      (if closed (make-path (cons (PClose) cmds) (fx+ count 1)) (make-path cmds count))
+      (let ((pt (car pts)))
+        (poly-lines (cdr pts) (cons (PLine (car pt) (cdr pt)) cmds) (fx+ count 1) closed))))
+
+  ;; Starts a new subpath at the first vertex and preserves p for empty input.
+  (def- path-poly ((p Path) (pts (list (pair f64 f64))) (closed bool)) -> Path
     (if (null pts)
       p
-      (poly-lines (path-line-to p (car (car pts)) (cdr (car pts))) (cdr pts))))
+      (let ((pt (car pts)))
+        (poly-lines (cdr pts) (cons (PMove (car pt) (cdr pt)) (path-rev-cmds p))
+                    (fx+ (path-count p) 1) closed))))
 
   ;; Appends an open polyline from a list of (x . y) vertices.
   (def- path-polyline ((p Path) (pts (list (pair f64 f64)))) -> Path
-    (if (null pts)
-      p
-      (poly-lines (path-move-to p (car (car pts)) (cdr (car pts))) (cdr pts))))
+    (path-poly p pts nil))
 
   ;; Appends a closed polygon from a list of (x . y) vertices.
   (def- path-polygon ((p Path) (pts (list (pair f64 f64)))) -> Path
-    (if (null pts)
-      p
-      (path-close (poly-lines (path-move-to p (car (car pts)) (cdr (car pts))) (cdr pts)))))
+    (path-poly p pts t))
 
   ;; Converts one elliptical arc segment [t0, t1] into a PCubic command in user space.
   (def- arc-seg-cubic ((cx f64) (cy f64) (rx f64) (ry f64) (cphi f64) (sphi f64)
@@ -288,33 +292,43 @@
                                  (arc-emit-segs cx cy rx ry cphi sphi theta1 (f64/ dt (f64 k)) 0 k nil)
                                  (list (PLine x2 y2))))))))))))))))
 
-  ;; Transforms a list of forward commands by mat, expanding PArc into PCubic first for exact skew/scale.
-  (def- xform-cmds ((cmds (list PathCmd)) (mat m/Matrix) (cx f64) (cy f64) (sx f64) (sy f64) (acc Path)) -> Path
+  ;; Applies one affine matrix row in the same rounding order as mat-apply-x/y.
+  (def- xform-axis ((a f64) (c f64) (e f64) (x f64) (y f64)) -> f64
+    (f64+ (f64+ (f64* a x) (f64* c y)) e))
+
+  ;; Transforms forward commands with the matrix coefficients loaded once.
+  ;; Arc expansion still uses the current point in user space.
+  (def- xform-cmds ((cmds (list PathCmd)) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
+                    (cx f64) (cy f64) (sx f64) (sy f64) (acc (list PathCmd)) (count i64)) -> Path
     (if (null cmds)
-      acc
-      (match (car cmds)
-        ((PMove x y)
-         (xform-cmds (cdr cmds) mat x y x y (path-move-to acc (m/mat-apply-x mat x y) (m/mat-apply-y mat x y))))
-        ((PLine x y)
-         (xform-cmds (cdr cmds) mat x y sx sy (path-line-to acc (m/mat-apply-x mat x y) (m/mat-apply-y mat x y))))
-        ((PQuad qx qy x y)
-         (xform-cmds (cdr cmds) mat x y sx sy
-           (path-quad-to acc (m/mat-apply-x mat qx qy) (m/mat-apply-y mat qx qy)
-                             (m/mat-apply-x mat x y) (m/mat-apply-y mat x y))))
-        ((PCubic c1x c1y c2x c2y x y)
-         (xform-cmds (cdr cmds) mat x y sx sy
-           (path-cubic-to acc (m/mat-apply-x mat c1x c1y) (m/mat-apply-y mat c1x c1y)
-                              (m/mat-apply-x mat c2x c2y) (m/mat-apply-y mat c2x c2y)
-                              (m/mat-apply-x mat x y) (m/mat-apply-y mat x y))))
-        ((PArc rx ry xrot la sw x y)
-         (let ((cubics (arc-to-cubics cx cy rx ry xrot la sw x y)))
-           (xform-cmds (append cubics (cdr cmds)) mat cx cy sx sy acc)))
-        ((PClose)
-         (xform-cmds (cdr cmds) mat sx sy sx sy (path-close acc))))))
+      (make-path acc count)
+      (let ((rest (cdr cmds)) (next (fx+ count 1)))
+        (match (car cmds)
+          ((PMove x y)
+           (xform-cmds rest a b c d e f x y x y
+                       (cons (PMove (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
+          ((PLine x y)
+           (xform-cmds rest a b c d e f x y sx sy
+                       (cons (PLine (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
+          ((PQuad qx qy x y)
+           (xform-cmds rest a b c d e f x y sx sy
+                       (cons (PQuad (xform-axis a c e qx qy) (xform-axis b d f qx qy)
+                                    (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
+          ((PCubic c1x c1y c2x c2y x y)
+           (xform-cmds rest a b c d e f x y sx sy
+                       (cons (PCubic (xform-axis a c e c1x c1y) (xform-axis b d f c1x c1y)
+                                     (xform-axis a c e c2x c2y) (xform-axis b d f c2x c2y)
+                                     (xform-axis a c e x y) (xform-axis b d f x y)) acc) next))
+          ((PArc rx ry xrot la sw x y)
+           (let ((cubics (arc-to-cubics cx cy rx ry xrot la sw x y)))
+             (xform-cmds (append cubics rest) a b c d e f cx cy sx sy acc count)))
+          ((PClose)
+           (xform-cmds rest a b c d e f sx sy sx sy (cons (car cmds) acc) next))))))
 
   ;; Returns a new Path with every vertex and curve transformed by affine matrix mat.
   (def- path-transform ((p Path) (mat m/Matrix)) -> Path
-    (xform-cmds (path-cmds p) mat 0.0 0.0 0.0 0.0 (path-empty)))
+    (xform-cmds (path-cmds p) (m/matrix-a mat) (m/matrix-b mat) (m/matrix-c mat)
+                (m/matrix-d mat) (m/matrix-e mat) (m/matrix-f mat) 0.0 0.0 0.0 0.0 nil 0))
 
   ;; Wang's formula segment count for quadratic Bezier within chord tolerance tol (clamped to 1..256).
   (def- quad-steps ((x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64) (tol f64)) -> i64
@@ -333,7 +347,11 @@
            (t-safe (m/f64-max tol 0.01)))
       (m/safe-ceil-i64 (f64sqrt (f64/ (f64* 0.75 d) t-safe)) 1 256)))
 
-  ;; Expands any PArc commands in forward command list into PCubic/PLine, checking finiteness and command cap.
+  ;; Checks finiteness without boxing a coordinate for a cross-module call.
+  (def- finite-coordinate? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; Validates forward commands, sharing those that need no rewriting.
   (def- normalize-cmds ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64) (has-sub bool)
                         (max-cmds i64) (acc (list PathCmd)) (cnt i64)) -> (res/Result (list PathCmd) str)
     (cond
@@ -341,35 +359,35 @@
       ((null cmds) (res/Ok (reverse acc)))
       (t (match (car cmds)
            ((PMove x y)
-            (if (and (m/f64-finite? x) (m/f64-finite? y))
-              (normalize-cmds (cdr cmds) x y x y t max-cmds (cons (PMove x y) acc) (fx+ cnt 1))
+            (if (and (finite-coordinate? x) (finite-coordinate? y))
+              (normalize-cmds (cdr cmds) x y x y t max-cmds (cons (car cmds) acc) (fx+ cnt 1))
               (res/Err "raster: non-finite path coordinate")))
            ((PLine x y)
-            (if (and (m/f64-finite? x) (m/f64-finite? y))
+            (if (and (finite-coordinate? x) (finite-coordinate? y))
               (if has-sub
-                (normalize-cmds (cdr cmds) x y sx sy t max-cmds (cons (PLine x y) acc) (fx+ cnt 1))
+                (normalize-cmds (cdr cmds) x y sx sy t max-cmds (cons (car cmds) acc) (fx+ cnt 1))
                 (normalize-cmds (cdr cmds) x y x y t max-cmds (cons (PMove x y) acc) (fx+ cnt 1)))
               (res/Err "raster: non-finite path coordinate")))
            ((PQuad qx qy x y)
-            (if (and (m/f64-finite? qx) (m/f64-finite? qy) (m/f64-finite? x) (m/f64-finite? y))
+            (if (and (finite-coordinate? qx) (finite-coordinate? qy) (finite-coordinate? x) (finite-coordinate? y))
               (normalize-cmds (cdr cmds) x y (if has-sub sx x) (if has-sub sy y) t max-cmds
-                              (cons (PQuad qx qy x y) acc) (fx+ cnt 1))
+                              (cons (car cmds) acc) (fx+ cnt 1))
               (res/Err "raster: non-finite path coordinate")))
            ((PCubic c1x c1y c2x c2y x y)
-            (if (and (m/f64-finite? c1x) (m/f64-finite? c1y) (m/f64-finite? c2x)
-                     (m/f64-finite? c2y) (m/f64-finite? x) (m/f64-finite? y))
+            (if (and (finite-coordinate? c1x) (finite-coordinate? c1y) (finite-coordinate? c2x)
+                     (finite-coordinate? c2y) (finite-coordinate? x) (finite-coordinate? y))
               (normalize-cmds (cdr cmds) x y (if has-sub sx x) (if has-sub sy y) t max-cmds
-                              (cons (PCubic c1x c1y c2x c2y x y) acc) (fx+ cnt 1))
+                              (cons (car cmds) acc) (fx+ cnt 1))
               (res/Err "raster: non-finite path coordinate")))
            ((PArc rx ry xrot la sw x y)
-            (if (and (m/f64-finite? rx) (m/f64-finite? ry) (m/f64-finite? xrot)
-                     (m/f64-finite? x) (m/f64-finite? y))
+            (if (and (finite-coordinate? rx) (finite-coordinate? ry) (finite-coordinate? xrot)
+                     (finite-coordinate? x) (finite-coordinate? y))
               (let ((cubics (arc-to-cubics cx cy rx ry xrot la sw x y)))
                 (normalize-cmds (append cubics (cdr cmds)) cx cy sx sy has-sub max-cmds acc
                                 (if (null cubics) (fx+ cnt 1) cnt)))
               (res/Err "raster: non-finite path coordinate")))
            ((PClose)
-            (normalize-cmds (cdr cmds) sx sy sx sy has-sub max-cmds (cons (PClose) acc) (fx+ cnt 1)))))))
+            (normalize-cmds (cdr cmds) sx sy sx sy has-sub max-cmds (cons (car cmds) acc) (fx+ cnt 1)))))))
 
   ;; Packed flattened edge buffer: data[0..4] stores (count, min-x, min-y, max-x, max-y),
   ;; and edge k lives at data[5 + 4*k .. 5 + 4*k + 3] as (x0, y0, x1, y1).
