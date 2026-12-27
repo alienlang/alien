@@ -830,82 +830,17 @@
                              (sl/dbm-err (CodecBadPayload) "")
                              (res/Ok (make-adrspayload sb sc trs))))))))))))))))
 
-  ;; True iff col type requires a declared max-bytes limit on migration (str or bytes per section 6.9).
-  (def mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool
-    (let ((t0 (col-type-tag (dbt/coldef-type col))))
-      (cond ((fx< t0 0) nil) ((fx>= t0 3) (val/collimit-has-max-bytes lim)) (t t))))
-
-  ;; True iff two column type symbols map to the same canonical validate ColKind.
-  (def- col-type-eq-p ((ta sym) (tb sym)) -> bool
-    (let ((a (col-type-tag ta))) (and (fx>= a 0) (fx= a (col-type-tag tb)))))
-
-  ;; True iff old-cols is an exact name/type/nullable prefix of new-cols with a valid trailing nullable col.
+  ;; Delegate schema-migration and table-equality checks to db_mobile.validate so sync avoids importing codec.
+  (def mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool (val/mig-col-limit-ok-p col lim))
   (def mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
-    (cond
-      ((null ocs)
-       (and (not (null ncs)) (null (cdr ncs)) (dbt/coldef-nullable (car ncs)) (mig-col-limit-ok-p (car ncs) lim-last)))
-      ((null ncs) nil)
-      (t (let ((a (car ocs)) (b (car ncs)))
-           (if (and (equal (dbt/coldef-name a) (dbt/coldef-name b))
-                    (col-type-eq-p (dbt/coldef-type a) (dbt/coldef-type b))
-                    (eq (dbt/coldef-nullable a) (dbt/coldef-nullable b)))
-             (mig-cols-extend-ok-p (cdr ocs) (cdr ncs) lim-last)
-             nil)))))
-
-  ;; True iff old prefix of col-ids and limits [i..n) are bit-identical between old-mt and new-mt (tail-rec).
+    (val/mig-cols-extend-ok-p ocs ncs lim-last))
   (def mig-prefix-vecs-ok-p ((ocids (vec i64)) (ncids (vec i64)) (olims (vec val/ColLimit))
                              (nlims (vec val/ColLimit)) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((la (vec-ref olims i)) (lb (vec-ref nlims i)))
-        (if (and (fx= (vec-ref ocids i) (vec-ref ncids i))
-                 (eq (val/collimit-has-max-bytes la) (val/collimit-has-max-bytes lb))
-                 (fx= (val/collimit-max-bytes la) (val/collimit-max-bytes lb))
-                 (eq (val/collimit-has-int-range la) (val/collimit-has-int-range lb))
-                 (fx= (val/collimit-min-int la) (val/collimit-min-int lb))
-                 (fx= (val/collimit-max-int la) (val/collimit-max-int lb)))
-          (mig-prefix-vecs-ok-p ocids ncids olims nlims (fx+ i 1) n)
-          nil))))
-
-  ;; True iff two MobileTables are byte-identical in canonical ADSC v1 encoding (used to verify non-target tables).
-  (def mt-exact-eq-p ((a val/MobileTable) (b val/MobileTable)) -> bool
-    (match (adsc-encode 1 (list a))
-      ((res/Err _) nil)
-      ((res/Ok ba) (match (adsc-encode 1 (list b)) ((res/Err _) nil) ((res/Ok bb) (equal ba bb))))))
-
-  ;; True iff two SyncGran values are identical.
-  (def sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool
-    (fx= (gran-tag a) (gran-tag b)))
-
-  ;; True iff two MobileIndex lists match element-for-element (100% tail-recursive).
-  (def mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool
-    (cond
-      ((and (null a) (null b)) t)
-      ((or (null a) (null b)) nil)
-      (t (let* ((ia (car a)) (ib (car b)) (da (val/mobileindex-def ia)) (db (val/mobileindex-def ib)))
-           (if (and (equal (dbt/indexdef-name da) (dbt/indexdef-name db))
-                    (equal (dbt/indexdef-col da) (dbt/indexdef-col db))
-                    (eq (dbt/indexdef-ordered da) (dbt/indexdef-ordered db))
-                    (eq (val/mobileindex-unique ia) (val/mobileindex-unique ib))
-                    (fx= (val/mobileindex-def-version ia) (val/mobileindex-def-version ib)))
-             (mobile-idxs-eq-p (cdr a) (cdr b))
-             nil)))))
-
-  ;; True iff b is table a after a migration to database version new-ver: one appended nullable column, and everything
-  ;; else equal. The table takes the database version, which need not be above the version it had.
-  (def mig-table-ok-p ((a val/MobileTable) (b val/MobileTable) (new-ver i64)) -> bool
-    (let* ((sa (val/mobiletable-schema a)) (sb (val/mobiletable-schema b)) (n (vec-len (val/mobiletable-col-ids a))))
-      (and (fx= (vec-len (val/mobiletable-col-ids b)) (fx+ n 1))
-           (fx= (dbt/tableschema-version sb) new-ver)
-           (equal (dbt/tableschema-name sa) (dbt/tableschema-name sb))
-           (equal (dbt/tableschema-pk-col sa) (dbt/tableschema-pk-col sb))
-           (sync-gran-eq-p (val/mobiletable-sync-gran a) (val/mobiletable-sync-gran b))
-           (fx= (val/mobiletable-extra-local-structs a) (val/mobiletable-extra-local-structs b))
-           (mobile-idxs-eq-p (val/mobiletable-mobile-indexes a) (val/mobiletable-mobile-indexes b))
-           (mig-prefix-vecs-ok-p (val/mobiletable-col-ids a) (val/mobiletable-col-ids b)
-                                 (val/mobiletable-limits a) (val/mobiletable-limits b) 0 n)
-           (mig-cols-extend-ok-p (dbt/tableschema-cols sa) (dbt/tableschema-cols sb)
-                                 (vec-ref (val/mobiletable-limits b) n)))))
+    (val/mig-prefix-vecs-ok-p ocids ncids olims nlims i n))
+  (def mt-exact-eq-p ((a val/MobileTable) (b val/MobileTable)) -> bool (val/mt-exact-eq-p a b))
+  (def sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool (val/sync-gran-eq-p a b))
+  (def mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool (val/mobile-idxs-eq-p a b))
+  (def mig-table-ok-p ((a val/MobileTable) (b val/MobileTable) (new-ver i64)) -> bool (val/mig-table-ok-p a b new-ver))
 
   ;; ---------------------------------------------------------------------------
   ;; Single-Pass Zero-Alloc Row Validator & 64-Slot PK-Chunk Index Helpers

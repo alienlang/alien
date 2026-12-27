@@ -49,7 +49,6 @@
   (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
-  (import db_mobile.codec :as cd)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
 
@@ -399,8 +398,8 @@
       -> (? (map i64 SyncTable))
     (if (null tids) acc
       (let* ((tid (car tids)) (a (get old tid)) (b (get-or acc tid nil)))
-        (if (or (null b) (not (if (fx= tid target) (cd/mig-table-ok-p (synctable-mt a) (synctable-mt b) new-ver)
-                                (cd/mt-exact-eq-p (synctable-mt a) (synctable-mt b)))))
+        (if (or (null b) (not (if (fx= tid target) (val/mig-table-ok-p (synctable-mt a) (synctable-mt b) new-ver)
+                                (val/mt-exact-eq-p (synctable-mt a) (synctable-mt b)))))
           nil
           (extend-tables (cdr tids) target new-ver old
                          (put acc tid (make-synctable (synctable-mt b) (synctable-pk-idx b) (synctable-cell-rows a)
