@@ -1,6 +1,6 @@
 (suite
   (name "ws_checked")
-  (source "lib/ws_checked.aln")
+  (source "lib/checked_net_mods/ws_checked.aln")
   (roots-file "bench/verify/ws_checked/ws_roots.txt")
   (roots-module "WsCheckedExtracted")
   (extracted-mod "WsCheckedExtracted")

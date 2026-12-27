@@ -1,6 +1,6 @@
 (suite
   (name "wav_checked")
-  (source "lib/wav_checked.aln")
+  (source "lib/checked_media_mods/wav_checked.aln")
   (roots-file "bench/verify/wav_checked/wav_roots.txt")
   (roots-module "WavCheckedExtracted")
   (extracted-mod "WavCheckedExtracted")

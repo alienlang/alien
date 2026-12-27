@@ -1405,7 +1405,7 @@
                         (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
   (let* ((ms (net-pkt-mutants))
          (n-ms (length ms))
-         (src (sh/read-file-or "lib/net_pkt_checked.aln" ""))
+         (src (sh/read-file-or "lib/checked_net_mods/net_pkt_checked.aln" ""))
          (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
     (if (not (validate-mutant-catalog ms thm-idx src))
       1

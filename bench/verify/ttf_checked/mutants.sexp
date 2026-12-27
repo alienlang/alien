@@ -1,6 +1,6 @@
 (suite
   (name "ttf_checked")
-  (source "lib/ttf_checked.aln")
+  (source "lib/checked_media_mods/ttf_checked.aln")
   (roots-file "bench/verify/ttf_checked/ttf_roots.txt")
   (roots-module "TtfCheckedExtracted")
   (extracted-mod "TtfCheckedExtracted")

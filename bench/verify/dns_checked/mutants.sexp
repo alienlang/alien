@@ -1,6 +1,6 @@
 (suite
   (name "dns_checked")
-  (source "lib/dns_checked.aln")
+  (source "lib/checked_net_mods/dns_checked.aln")
   (roots-file "bench/verify/dns_checked/dns_roots.txt")
   (roots-module "DnsCheckedExtracted")
   (extracted-mod "DnsCheckedExtracted")

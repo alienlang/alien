@@ -27,7 +27,7 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   Media, Archive, Compression, Audio, Font, Database, Columnar & Document Codecs at Untrusted Boundaries:** Use Alien's 54
   Lean-verified checked wire, network packet, web, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG,
   RTP/RTCP, media, archive, compression, audio, font, database, columnar & document codecs
-  (`lib/{dns,ws,http2,quic,tls13,hpack,asn1,cbor,proto,wasm,msgpack,jwt,http1,uri,pem,x509,cose,multipart,ssh,elf,pe,macho,pcap,net_pkt,rtp_rtcp,mqtt,png,tar,zip,gzip,gif,wav,bmp,webp,zstd,lz4,flac,jpeg,bzip2,xz,ttf,snappy,sqlite,ogg,mp4,brotli,tiff,parquet,ebml,pgwire,resp,pdf,arrow_ipc}_checked.aln`
+  (`lib/{quic,tls13,asn1,jwt,pem,x509,cose,ssh,zstd,bzip2,tiff,pgwire}_checked.aln`, `lib/checked_net_mods/{dns,ws,http2,hpack,proto,http1,uri,multipart,pcap,net_pkt,rtp_rtcp,mqtt,resp}_checked.aln`, `lib/checked_media_mods/{png,gif,wav,bmp,webp,flac,jpeg,ttf,ogg,mp4,ebml}_checked.aln`, `lib/checked_mods/{cbor,wasm,msgpack,elf,pe,macho,tar,zip,gzip,lz4,xz,snappy,sqlite,brotli,parquet,pdf,arrow_ipc}_checked.aln`
   and [`lib/checked_mods/mysql_checked.aln`](../../lib/checked_mods/mysql_checked.aln),
   preferring allocation-free APIs such as `-into` where provided) and
   [`lib/codec_emit.aln`](../../lib/codec_emit.aln) for protocol parsing/encoding (see

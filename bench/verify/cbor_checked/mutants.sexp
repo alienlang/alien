@@ -1,6 +1,6 @@
 (suite
   (name "cbor_checked")
-  (source "lib/cbor_checked.aln")
+  (source "lib/checked_mods/cbor_checked.aln")
   (roots-file "bench/verify/cbor_checked/cbor_roots.txt")
   (roots-module "CborCheckedExtracted")
   (extracted-mod "CborCheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "pe_checked")
-  (source "lib/pe_checked.aln")
+  (source "lib/checked_mods/pe_checked.aln")
   (roots-file "bench/verify/pe_checked/pe_roots.txt")
   (roots-module "PeCheckedExtracted")
   (extracted-mod "PeCheckedExtracted")

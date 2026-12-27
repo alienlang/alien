@@ -1,6 +1,6 @@
 (suite
   (name "zip_checked")
-  (source "lib/zip_checked.aln")
+  (source "lib/checked_mods/zip_checked.aln")
   (roots-file "bench/verify/zip_checked/zip_roots.txt")
   (roots-module "ZipCheckedExtracted")
   (extracted-mod "ZipCheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "jpeg_checked")
-  (source "lib/jpeg_checked.aln")
+  (source "lib/checked_media_mods/jpeg_checked.aln")
   (copy-libs ("result.aln"))
   (roots-file "bench/verify/jpeg_checked/jpeg_roots.txt")
   (roots-module "JpegCheckedExtracted")

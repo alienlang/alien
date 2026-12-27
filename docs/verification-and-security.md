@@ -759,7 +759,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     `alien-ir-verify --verify-wasm-fs`
     ([`tools/ir_verify/xa_irv_wasm_fs.aln`](../tools/ir_verify/xa_irv_wasm_fs.aln), run by
     `alien --target wasm32-none --verify-ir` before publication): Lean-extracted
-    [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) framing, an `O(N)` section and instruction decoder,
+    [`lib/checked_mods/wasm_checked.aln`](../lib/checked_mods/wasm_checked.aln) framing, an `O(N)` section and instruction decoder,
     CLI-only policy for imports, indirect calls, table mutation, `start`, shared memory, `memory.grow`,
     FP/SIMD and relaxed SIMD, balanced `env.__stack_pointer` frames, an `O(V + E)` direct-recursion and
     shadow-stack certificate, and `O(R + S)` relocation binding
@@ -1889,8 +1889,8 @@ the approved recovery process.
   - **Total Theorems:** 71
   - **Make Target / Notes:** `make verify-wire-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 55 production roots from
-    [`lib/wasm_checked.aln`](../lib/wasm_checked.aln) and
-    [`lib/hpack_checked.aln`](../lib/hpack_checked.aln) via
+    [`lib/checked_mods/wasm_checked.aln`](../lib/checked_mods/wasm_checked.aln) and
+    [`lib/checked_net_mods/hpack_checked.aln`](../lib/checked_net_mods/hpack_checked.aln) via
     [`check-lean-extraction.aln --suite wire-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering 5-byte-bounded Wasm32 LEB128 u32/s32 size bounds, round-trip, overlong/5th-byte
     rejection, and arbitrary-byte decode soundness (`wasm_leb_u32_size_bounds`, `wasm_leb_u32_roundtrip`,
@@ -1918,7 +1918,7 @@ the approved recovery process.
   - **Total Theorems:** 96
   - **Make Target / Notes:** `make verify-dns-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 production roots from
-    [`lib/dns_checked.aln`](../lib/dns_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`lib/checked_net_mods/dns_checked.aln`](../lib/checked_net_mods/dns_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite dns-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs covering label-tag classification (`dns_label_tag_partition`), 12-byte header round-trip,
     checked emitter, truncation, bounds, strict-Z, and minimum-bytes guards (`dns_header_roundtrip`,
@@ -1953,7 +1953,7 @@ the approved recovery process.
   - **Total Theorems:** 61
   - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
-    [`lib/ws_checked.aln`](../lib/ws_checked.aln) reusing `codec_emit/check-lit-span` via
+    [`lib/checked_net_mods/ws_checked.aln`](../lib/checked_net_mods/ws_checked.aln) reusing `codec_emit/check-lit-span` via
     [`check-lean-extraction.aln --suite ws-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs covering opcode allowlist, control-opcode characterization, full 3-bit RSV negotiation subset
     iff, and RFC 6455 + IANA close-code allowlist completeness (`ws_opcode_allowlist_exact`,
@@ -2113,7 +2113,7 @@ the approved recovery process.
   - **Total Theorems:** 96
   - **Make Target / Notes:** `make verify-http2-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 33 production roots from
-    [`lib/http2_checked.aln`](../lib/http2_checked.aln) via
+    [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) via
     [`check-lean-extraction.aln --suite http2-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (55 public / 89 total in `Http2CheckedProof.lean` plus 5 `*_spec` and 2 `*_aval_bridge` theorems in
     `Http2CheckedExtracted.lean`) covering `MAX_FRAME_SIZE` `[16384..16777215]` exactness
@@ -2159,7 +2159,7 @@ the approved recovery process.
   - **Total Theorems:** 128
   - **Make Target / Notes:** `make verify-cbor-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 108 production roots from
-    [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
+    [`lib/checked_mods/cbor_checked.aln`](../lib/checked_mods/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite cbor-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 97 total in `CborCheckedProof.lean`, plus 25 extracted `*_spec` and 6
     `*_aval_bridge` theorems in `CborCheckedExtracted.lean`) against independent textbook RFC 8949 and RFC 3629 specifications covering canonical
@@ -2192,8 +2192,8 @@ the approved recovery process.
   - **Total Theorems:** 41
   - **Make Target / Notes:** `make verify-proto-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 44 production roots from
-    [`lib/proto_checked.aln`](../lib/proto_checked.aln) and shared RFC 3629 UTF-8 from
-    [`lib/cbor_checked.aln`](../lib/cbor_checked.aln) via
+    [`lib/checked_net_mods/proto_checked.aln`](../lib/checked_net_mods/proto_checked.aln) and shared RFC 3629 UTF-8 from
+    [`lib/checked_mods/cbor_checked.aln`](../lib/checked_mods/cbor_checked.aln) via
     [`check-lean-extraction.aln --suite proto-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (19 public / 32 total in `ProtoCheckedProof.lean`, plus 9 extracted `*_spec` and 0
     `*_aval_bridge` theorems in `ProtoCheckedExtracted.lean`) against independent textbook Protobuf v2/v3 specifications covering field-number range &
@@ -2221,7 +2221,7 @@ the approved recovery process.
   - **Total Theorems:** 116
   - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
-    [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
+    [`lib/checked_mods/msgpack_checked.aln`](../lib/checked_mods/msgpack_checked.aln) via
     [`check-lean-extraction.aln --suite msgpack-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (35 public / 103 total in `MsgpackCheckedProof.lean` plus 5 extracted
     `*_spec` and 8 `*_aval_bridge` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
@@ -2290,7 +2290,7 @@ the approved recovery process.
   - **Total Theorems:** 88
   - **Make Target / Notes:** `make verify-http1-checked` (also run by `make verify` and `make
     check`; pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 118
-    production roots from [`lib/http1_checked.aln`](../lib/http1_checked.aln) via
+    production roots from [`lib/checked_net_mods/http1_checked.aln`](../lib/checked_net_mods/http1_checked.aln) via
     [`check-lean-extraction.aln --suite http1-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (32 public / 60 total in `Http1CheckedProof.lean` plus 28
     extracted `*_spec` theorems in `Http1CheckedExtracted.lean`). **Universal theorems:** RFC
@@ -2338,7 +2338,7 @@ the approved recovery process.
   - **Total Theorems:** 105
   - **Make Target / Notes:** `make verify-uri-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 85 production roots from
-    [`lib/uri_checked.aln`](../lib/uri_checked.aln) via
+    [`lib/checked_net_mods/uri_checked.aln`](../lib/checked_net_mods/uri_checked.aln) via
     [`check-lean-extraction.aln --suite uri-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (38 public / 81 total in `UriCheckedProof.lean` plus 14 `*_spec` and 10 `*_aval_bridge` theorems in
     `UriCheckedExtracted.lean`). **Universal theorems:** metadata error clearing, flags `0..31` bounds,
@@ -2506,7 +2506,7 @@ the approved recovery process.
   - **Total Theorems:** 68
   - **Make Target / Notes:** `make verify-multipart-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 110 production roots from
-    [`lib/multipart_checked.aln`](../lib/multipart_checked.aln) via
+    [`lib/checked_net_mods/multipart_checked.aln`](../lib/checked_net_mods/multipart_checked.aln) via
     [`check-lean-extraction.aln --suite multipart-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (34 public / 45 total in `MultipartCheckedProof.lean` plus 12 extracted
     `*_spec` and 11 `*_aval_bridge` theorems in `MultipartCheckedExtracted.lean`). **Universal theorems:** strict `flags` `0..15`
@@ -2590,7 +2590,7 @@ the approved recovery process.
   - **Total Theorems:** 201
   - **Make Target / Notes:** `make verify-elf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 82 production roots from
-    [`lib/elf_checked.aln`](../lib/elf_checked.aln) via
+    [`lib/checked_mods/elf_checked.aln`](../lib/checked_mods/elf_checked.aln) via
     [`check-lean-extraction.aln --suite elf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (83 public / 183 total in `ElfCheckedProof.lean` plus 12 `*_aval_bridge` theorems and 6 `*_spec` theorems in
     `ElfCheckedExtracted.lean`: 4 for the `elf64-validate` and encoder loops and 2,
@@ -2651,7 +2651,7 @@ the approved recovery process.
   - **Total Theorems:** 45
   - **Make Target / Notes:** `make verify-png-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 53 typed production roots from
-    [`lib/png_checked.aln`](../lib/png_checked.aln) via
+    [`lib/checked_media_mods/png_checked.aln`](../lib/checked_media_mods/png_checked.aln) via
     [`check-lean-extraction.aln --suite png-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs with `0` `AValModel` and `0` `eval*_eq` (20 public / 35 total in `PngCheckedProof.lean`
     plus 2 extracted `*_spec` termination theorems `png_checked_crc32_loop_spec` and
@@ -2693,7 +2693,7 @@ the approved recovery process.
   - **Total Theorems:** 72
   - **Make Target / Notes:** `make verify-tar-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 89 production roots from
-    [`lib/tar_checked.aln`](../lib/tar_checked.aln) via
+    [`lib/checked_mods/tar_checked.aln`](../lib/checked_mods/tar_checked.aln) via
     [`check-lean-extraction.aln --suite tar-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (28 public / 46 total in `TarCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 13
     extracted `*_spec` termination theorems in `TarCheckedExtracted.lean` which carries
@@ -2732,7 +2732,7 @@ the approved recovery process.
   - **Total Theorems:** 78
   - **Make Target / Notes:** `make verify-zip-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 80 production roots from
-    [`lib/zip_checked.aln`](../lib/zip_checked.aln) via
+    [`lib/checked_mods/zip_checked.aln`](../lib/checked_mods/zip_checked.aln) via
     [`check-lean-extraction.aln --suite zip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 57 total in `ZipCheckedProof.lean` with `0` `AValModel` references, plus 13 `*_aval_bridge` theorems and 8
     extracted `*_spec` termination theorems in `ZipCheckedExtracted.lean` which carries
@@ -2770,7 +2770,7 @@ the approved recovery process.
   - **Total Theorems:** 53
   - **Make Target / Notes:** `make verify-gzip-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 59 production roots from
-    bounded multi-pass `O(n)` [`lib/gzip_checked.aln`](../lib/gzip_checked.aln) (`FHCRC` rereads header
+    bounded multi-pass `O(n)` [`lib/checked_mods/gzip_checked.aln`](../lib/checked_mods/gzip_checked.aln) (`FHCRC` rereads header
     bytes; stored validation and encoders scan payload bytes for checksum + copy) via
     [`check-lean-extraction.aln --suite gzip-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 38 total in `GzipCheckedProof.lean` with `0` `AValModel` references and `0`
@@ -2829,7 +2829,7 @@ the approved recovery process.
   - **Total Theorems:** 43
   - **Make Target / Notes:** `make verify-gif-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
-    [`lib/gif_checked.aln`](../lib/gif_checked.aln) via
+    [`lib/checked_media_mods/gif_checked.aln`](../lib/checked_media_mods/gif_checked.aln) via
     [`check-lean-extraction.aln --suite gif-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 34 total in `GifCheckedProof.lean` with `0` `AValModel` references, plus 5
     extracted `*_spec` termination theorems `gif_checked_clear_short_meta_loop_spec`,
@@ -2881,7 +2881,7 @@ the approved recovery process.
   - **Total Theorems:** 75
   - **Make Target / Notes:** `make verify-wav-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 41 typed production roots from
-    [`lib/wav_checked.aln`](../lib/wav_checked.aln) via
+    [`lib/checked_media_mods/wav_checked.aln`](../lib/checked_media_mods/wav_checked.aln) via
     [`check-lean-extraction.aln --suite wav-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 69 total in `WavCheckedProof.lean` with `0` `AValModel` references, plus 3
     extracted `*_spec` termination theorems `wav_checked_clear_short_meta_loop_spec`,
@@ -2925,7 +2925,7 @@ the approved recovery process.
   - **Total Theorems:** 90
   - **Make Target / Notes:** `make verify-bmp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 50 production roots from
-    [`lib/bmp_checked.aln`](../lib/bmp_checked.aln) via
+    [`lib/checked_media_mods/bmp_checked.aln`](../lib/checked_media_mods/bmp_checked.aln) via
     [`check-lean-extraction.aln --suite bmp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (22 public / 76 total in `BmpCheckedProof.lean` with `0` `AValModel` references and `0`
     `eval*_eq`, plus 6 extracted recursive-loop `*_spec` theorems `bmp_checked_clear_short_meta_loop_spec`,
@@ -2981,7 +2981,7 @@ the approved recovery process.
   - **Total Theorems:** 81
   - **Make Target / Notes:** `make verify-webp-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 39 typed production roots from
-    [`lib/webp_checked.aln`](../lib/webp_checked.aln) via
+    [`lib/checked_media_mods/webp_checked.aln`](../lib/checked_media_mods/webp_checked.aln) via
     [`check-lean-extraction.aln --suite webp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 74 total in `WebpCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 3 extracted recursive-loop `*_spec` theorems
@@ -3030,7 +3030,7 @@ the approved recovery process.
     (still or inside `ANMF`) with `-7` when `VP8X` alpha is `0`, requiring `ALPH` immediately before still
     `VP8 ` when `VP8X` alpha is `1` (while accepting `VP8X(alpha=1) + VP8L` regardless of its
     `alpha_is_used` hint and allowing opaque `ANMF` frames in animated `VP8X(alpha=1)`). **Honest framing
-    scope:** `lib/webp_checked.aln` validates the outer RIFF/WebP container, odd-size chunk pad alignment,
+    scope:** `lib/checked_media_mods/webp_checked.aln` validates the outer RIFF/WebP container, odd-size chunk pad alignment,
     simple `VP8 `/`VP8L` headers, extended `VP8X`/`ICCP`/`ANIM`/`ANMF`/`ALPH`/`EXIF`/`XMP ` structure,
     `ANMF` canvas containment, `ALPH` bounds, and dimension/pixel/frame/chunk caps, while full VP8
     boolean/DCT and VP8L Huffman/LZ77 entropy decoding remain in [`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln).
@@ -3106,7 +3106,7 @@ the approved recovery process.
   - **Total Theorems:** 94
   - **Make Target / Notes:** `make verify-lz4-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
-    [`lib/lz4_checked.aln`](../lib/lz4_checked.aln) via
+    [`lib/checked_mods/lz4_checked.aln`](../lib/checked_mods/lz4_checked.aln) via
     [`check-lean-extraction.aln --suite lz4-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 77 total in `Lz4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 8 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
@@ -3173,7 +3173,7 @@ the approved recovery process.
   - **Total Theorems:** 95
   - **Make Target / Notes:** `make verify-flac-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 52 typed production roots from
-    [`lib/flac_checked.aln`](../lib/flac_checked.aln) via
+    [`lib/checked_media_mods/flac_checked.aln`](../lib/checked_media_mods/flac_checked.aln) via
     [`check-lean-extraction.aln --suite flac-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (23 public / 79 total in `FlacCheckedProof.lean` with `0` `AValModel` references and
     `0 eval*_eq`, plus 11 extracted recursive-loop `*_spec` theorems and 5 `*_aval_bridge` theorems in `FlacCheckedExtracted.lean` whose
@@ -3238,7 +3238,7 @@ the approved recovery process.
   - **Total Theorems:** 97
   - **Make Target / Notes:** `make verify-jpeg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 73 typed production roots from
-    [`lib/jpeg_checked.aln`](../lib/jpeg_checked.aln) via
+    [`lib/checked_media_mods/jpeg_checked.aln`](../lib/checked_media_mods/jpeg_checked.aln) via
     [`check-lean-extraction.aln --suite jpeg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (26 public / 73 total in `JpegCheckedProof.lean` with `0` `AValModel` references, plus 12
     extracted `*_spec` termination theorems and 12 `*_aval_bridge` theorems in `JpegCheckedExtracted.lean` which carries
@@ -3327,7 +3327,7 @@ the approved recovery process.
   - **Total Theorems:** 113
   - **Make Target / Notes:** `make verify-xz-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 61/61 production roots from
-    [`lib/xz_checked.aln`](../lib/xz_checked.aln) via
+    [`lib/checked_mods/xz_checked.aln`](../lib/checked_mods/xz_checked.aln) via
     [`check-lean-extraction.aln --suite xz-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (`23` public = `19` universal + `4` concrete `witness_*` / `93` total in `XzCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, `0` custom axioms, plus `15` public / `15` total
@@ -3388,7 +3388,7 @@ the approved recovery process.
   - **Total Theorems:** 127
   - **Make Target / Notes:** `make verify-ttf-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 69 typed production roots from
-    [`lib/ttf_checked.aln`](../lib/ttf_checked.aln) via
+    [`lib/checked_media_mods/ttf_checked.aln`](../lib/checked_media_mods/ttf_checked.aln) via
     [`check-lean-extraction.aln --suite ttf-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public = 20 universal + 4 concrete `witness_*` / 109 total in `TtfCheckedProof.lean`
     with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus 15 public / 15 total
@@ -3451,7 +3451,7 @@ the approved recovery process.
   - **Total Theorems:** 104
   - **Make Target / Notes:** `make verify-pe-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 57 typed production roots from
-    [`lib/pe_checked.aln`](../lib/pe_checked.aln) via
+    [`lib/checked_mods/pe_checked.aln`](../lib/checked_mods/pe_checked.aln) via
     [`check-lean-extraction.aln --suite pe-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0
     proofs (28 public / 89 total in `PeCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and
     `0` custom axioms, plus 6 `*_aval_bridge` theorems and 9 `*_spec` termination theorems
@@ -3509,7 +3509,7 @@ the approved recovery process.
   - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-snappy-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 47 typed production roots from
-    [`lib/snappy_checked.aln`](../lib/snappy_checked.aln) via
+    [`lib/checked_mods/snappy_checked.aln`](../lib/checked_mods/snappy_checked.aln) via
     [`check-lean-extraction.aln --suite snappy-checked`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs (`25` public = `20` universal + `5` concrete `witness_*` / `77` total in
     `SnappyCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom axioms, plus
@@ -3567,7 +3567,7 @@ the approved recovery process.
   - **Total Theorems:** 127
   - **Make Target / Notes:** `make verify-macho-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 60 typed production roots from
-    [`lib/macho_checked.aln`](../lib/macho_checked.aln) via
+    [`lib/checked_mods/macho_checked.aln`](../lib/checked_mods/macho_checked.aln) via
     [`check-lean-extraction.aln --suite macho-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (27 public / 110 total in `MachoCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 9 `*_aval_bridge` theorems and 8 `*_spec` termination theorems
@@ -3634,7 +3634,7 @@ the approved recovery process.
   - **Total Theorems:** 94
   - **Make Target / Notes:** `make verify-sqlite-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 45 typed production roots from
-    [`lib/sqlite_checked.aln`](../lib/sqlite_checked.aln) via
+    [`lib/checked_mods/sqlite_checked.aln`](../lib/checked_mods/sqlite_checked.aln) via
     [`check-lean-extraction.aln --suite sqlite-checked`](../bench/verify/check-lean-extraction.aln), Init-only
     Lean 4.36.0 proofs (`24` public = `23` universal + `1` concrete `sqlite_concrete_witnesses_and_canary` /
     `83` total in `SqliteCheckedProof.lean` with `0` `AValModel`, `0` `eval*_eq`, `0 sorry`, and `0` custom
@@ -3696,7 +3696,7 @@ the approved recovery process.
   - **Total Theorems:** 89
   - **Make Target / Notes:** `make verify-ogg-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 47 typed production
-    roots from [`lib/ogg_checked.aln`](../lib/ogg_checked.aln) via
+    roots from [`lib/checked_media_mods/ogg_checked.aln`](../lib/checked_media_mods/ogg_checked.aln) via
     [`check-lean-extraction.aln --suite ogg-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (`24` public / `74` total in `OggCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus `15` public / `15` total in `OggCheckedExtracted.lean`: `6`
@@ -3748,7 +3748,7 @@ the approved recovery process.
     consistency, and granule monotonicity apply strictly under `OGG-FLAG-SINGLE-STREAM`.
     Single-logical-stream mapping-family-0 Ogg Opus mux/demux lives in
     [`lib/audio_rt/opus_mods/opus_ogg.aln`](../lib/audio_rt/opus_mods/opus_ogg.aln), and raw FLAC framing lives in
-    [`lib/flac_checked.aln`](../lib/flac_checked.aln). 100% `#print axioms`-audited, plus the checked-in
+    [`lib/checked_media_mods/flac_checked.aln`](../lib/checked_media_mods/flac_checked.aln). 100% `#print axioms`-audited, plus the checked-in
     [`test-ogg-mutants.aln`](../bench/verify/ogg_checked/test-ogg-mutants.aln) gate verifying `100/100`
     target-pinned real-production semantic mutants KILLED across all `24/24` `OggCheckedProof.lean` public
     theorems on Lean 4.36.0 + `500,000` decorrelated fuzz iterations with `0` violations; clean-room
@@ -3760,7 +3760,7 @@ the approved recovery process.
   - **Total Theorems:** 85
   - **Make Target / Notes:** `make verify-mp4-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 75 typed production
-    roots from [`lib/mp4_checked.aln`](../lib/mp4_checked.aln) via
+    roots from [`lib/checked_media_mods/mp4_checked.aln`](../lib/checked_media_mods/mp4_checked.aln) via
     [`check-lean-extraction.aln --suite mp4-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (24 public / 60 total in `Mp4CheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 25 public / 25 total in `Mp4CheckedExtracted.lean`: 15 extracted
@@ -3824,7 +3824,7 @@ the approved recovery process.
   - **Total Theorems:** 93
   - **Make Target / Notes:** `make verify-pcap-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 54 typed production
-    roots from [`lib/pcap_checked.aln`](../lib/pcap_checked.aln) via
+    roots from [`lib/checked_net_mods/pcap_checked.aln`](../lib/checked_net_mods/pcap_checked.aln) via
     [`check-lean-extraction.aln --suite pcap-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (26 public / 81 total in `PcapCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `PcapCheckedExtracted.lean`: 5 extracted
@@ -3904,7 +3904,7 @@ the approved recovery process.
   - **Total Theorems:** 101
   - **Make Target / Notes:** `make verify-net-pkt-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 51 typed production
-    roots from [`lib/net_pkt_checked.aln`](../lib/net_pkt_checked.aln) via
+    roots from [`lib/checked_net_mods/net_pkt_checked.aln`](../lib/checked_net_mods/net_pkt_checked.aln) via
     [`check-lean-extraction.aln --suite net-pkt-checked`](../bench/verify/check-lean-extraction.aln),
     Init-only Lean 4.36.0 proofs (`27` public / `85` total in `NetPktCheckedProof.lean` with `0`
     `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus `16` public / `16` total in
@@ -3982,13 +3982,13 @@ the approved recovery process.
   - **Files:** 2
   - **Public Theorems:** 45
   - **Total Theorems:** 106
-  - **Make Target / Notes:** `make verify-rtp-rtcp-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 50 typed production roots from [`lib/rtp_rtcp_checked.aln`](../lib/rtp_rtcp_checked.aln) via [`check-lean-extraction.aln --suite rtp-rtcp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0 proofs (27 public / 88 total in `RtpRtcpCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 18 public / 18 total in `RtpRtcpCheckedExtracted.lean`: 9 extracted `*_spec` fuel-bound lemmas `rtp_rtcp_checked_clear_short_meta_loop_spec`, `rtp_rtcp_checked_zero_bytes_loop_spec`, `rtp_rtcp_checked_scan_ext_one_byte_spec`, `rtp_rtcp_checked_scan_ext_two_byte_spec`, `rtp_rtcp_checked_scan_sdes_items_spec`, `rtp_rtcp_checked_scan_sdes_chunks_spec`, `rtp_rtcp_checked_scan_xr_blocks_spec`, `rtp_rtcp_checked_scan_rtcp_loop_spec`, and `rtp_rtcp_checked_copy_span_loop_spec` (recursive definitions are separately checked by Lean `termination_by`/`decreasing_by`), and 9 `*_aval_bridge` theorems). **Universal theorems (23 + 18 extracted):** `rtp-flags-valid?` exact bitmask `0..31`, exact `flag-set?` bit decode across all 5 bits `{1, 2, 4, 8, 16}` (`1=RFC5761-MUX`, `2=FORBID-EXTENSIONS`, `4=FORBID-PADDING`, `8=FORBID-NONZERO-PAD`, `16=STRICT-RTCP-COMPOUND`), and `check-span` (`rtp_flags_constants_and_span_universal`), exact `rtp-err-msg` string pin for `-1..-12` and default fallback plus 10-slot metadata init (`rtp_err_msg_and_meta_new_universal`), undersized-meta (`0..9` slots cleared to `-1`) and bad-args/bounds/flags/caps `-1` rejection (`rtp_clear_short_meta_universal`, `rtp_validate_bad_args_and_caps_universal`), RFC 5761 s4 `192..223` RTCP auto-demux window (unsupported RTCP-range PTs `192..199`/`210..223` fail closed `-7`), forced `RTP-FLAG-RFC5761-MUX` on the auto-demux RTP branch (`M=0, PT=64..95` fails closed `-4`), exact scalar argument forwarding, and `rtp-rtcp-valid?` iff `rc >= 0` (`rtp_rtcp_demux_and_valid_iff_universal`), zero-byte padding verification (`rtp_zero_bytes_ok_universal`), RTP v2 header version `-3`, CSRC bounds, unconditional RFC 3550 s12 reserved PT `72..73` `-4`, and optional RFC 5761 PT `64..95` `-4` guards (`rtp_header_version_mux_csrc_guards_universal`), RFC 8285 one-byte (`0xBEDE`, `0x00` pad-skip recursive step, immediate stop on `ID=15` and on `ID=0` with non-zero length nibble `0x01..0x0F`) and two-byte appbits (`0x1000..0x100F`, `0x00` pad-skip recursive step) extension element loops with exact-boundary acceptance, empty 0-byte extension acceptance, element caps & opaque RFC 3550 extension guards `-5` (`rtp_ext_one_byte_and_two_byte_bounds_universal`, `rtp_extension_guards_universal`), RTP padding underflow/forbidden/non-zero `-6`, max-payload `-11`, and end-to-end payload bounds (`rtp_finish_padding_and_max_payload_universal`, `rtp_payload_in_bounds_end_to_end_universal`), RTCP 4B-aligned padding `-6` (`rtcp_pad_check_universal`), RTCP SR/RR report-block bounds `-8`, BYE exact 32-bit aligned reason extent & unconditional null alignment `-9`, RTPFB Generic NACK `FMT=1` `>= 16 B`, RSI framing-envelope minimum `>= 20 B`, and APP/PSFB/AVB/other-RTPFB minimum framing `-9` (`rtcp_sr_rr_and_simple_pt_body_universal`), SDES chunks (including recursive multi-chunk step pinning cursor `res / 2`, `chunks-left - 1`, and `saw-cname` propagation)/TLV items/END/32-bit zero-alignment relative to `cur`/non-empty CNAME (`itype == 1 && ilen > 0`)/top-level PT `202` dispatch `-9` (`rtcp_sdes_items_and_chunks_universal`), RFC 3611 XR generic report-block bounds, recursive multi-block step (`p + bbytes`, `rem - 1`), & top-level PT `207` dispatch starting at `cur + 8` `-9` (`rtcp_xr_blocks_universal`), RTCP compound framing `-7`/`-8`/`-10`, strict RFC 3550 s6.1 compound enforcement (first packet SR/RR, non-empty SDES CNAME present, padding only on final packet), exact `step-rtcp-pkt` dispatch to `check-rtcp-pt-body` with `aFxAndInt b0 31` and `pkt_bytes - pad_len`, exact `meta[4]` first-SSRC guard (`be32(cur + 4)` when `body_bytes >= 8` except for `PT=203, SC=0`, else `0`), exact `meta[6] = off` / `meta[7] = slen` preservation on valid RTCP, plus early `O(1)` RTCP `max-payload` preflight `-2`/`-3`/`-11` (`rtcp_step_framing_and_strict_s61_universal`, `rtcp_scan_loop_termination_and_strict_cname_universal`), metadata length preservation (`rtp_rtcp_meta_len_preserved_universal`), and canonical RFC 3550 RTP v2 encoder sizing/preflight `-12` (rejecting RFC 3550 s12 reserved PT `72..73`), span-copy identity, error-unchanged destination/canary safety, allocating wrapper, and universal encoder-to-validator round-trip (`rtp_encode_size_and_check_universal`, `rtp_copy_span_loop_universal`, `rtp_encode_into_canary_and_payload_identity_universal`, `rtp_encode_wrapper_universal`, `rtp_encode_roundtrip_validate_universal` proving exact metadata round-trip for admissible `0 <= pt <= 127 and pt != 72 and pt != 73` through `rtp-validate-into` for any valid `flags` with `flag_set? flags 1 = false or pt < 64 or pt > 95` and through auto-demux `rtp-rtcp-validate-into` whenever `pt < 64 or pt > 95`). **Concrete witness theorems (4):** valid RTP with CSRC + RFC 8285 extension + padding (`witness_valid_rtp_csrc_ext_pad_end_to_end`), valid strict RFC 3550 s6.1 RTCP compound SR+SDES(CNAME)+BYE(P=1) (`witness_valid_strict_rtcp_compound_end_to_end`), all error codes `-1..-12` (`witness_all_error_codes_end_to_end`), and concrete PT=96 encoder canary + encode -> validate round-trip (`witness_encode_canary_roundtrip_end_to_end`). **Separate RTP vs RTCP 10-slot metadata layouts:** RTP (`meta[0] = 1`): `[0]=kind(1)`, `[1]=pt`, `[2]=seq`, `[3]=timestamp`, `[4]=ssrc`, `[5]=header_len`, `[6]=payload_off` (`off + header_len`), `[7]=payload_len`, `[8]=ext_elems`, `[9]=pad_len`. RTCP (`meta[0] = 2`): `[0]=kind(2)`, `[1]=first_pt`, `[2]=sub_packet_count`, `[3]=sr_count`, `[4]=first_ssrc` (`be32(off + 4)` when the first unpadded sub-packet is at least 8 B and is not a zero-source BYE; otherwise `0`, even with a BYE reason), `[5]=4 * sub_packet_count` (total RTCP common-header bytes across the compound datagram, NOT first-packet header length), `[6]=datagram_off` (`off`, start offset in `buf`; `0` when `off = 0`), `[7]=datagram_len` (whole RTCP datagram `slen`), `[8]=sdes_count`, `[9]=total_pad_len` (sum of outer `P=1` padding across sub-packets). **Canonical API & return-code map (`-1..-12`):** Zero-alloc `-into` validators (`rtp-validate-into`, `rtcp-validate-into`, `rtp-rtcp-validate-into`) return the mutated `!i64-vec` metadata buffer with status in `meta[0]` (`1` for valid RTP, `2` for valid RTCP, or `-1..-11` on error; never `0` as validator success); scalar `rtp-rtcp-validate` returns `1` (RTP), `2` (RTCP), or `-1..-11` directly; `rtp-rtcp-valid?` returns `bool` (`rc >= 0`). Error codes: `-1` bad arguments, bounds, flags `> 31`, caps, or short `meta < 10` cleared to `-1`; `-2` truncated `< 12 B` RTP or `< 4 B` RTCP; `-3` invalid RTP/RTCP version `!= 2`; `-4` RTP CSRC bounds overflow `12 + 4*CC > slen`, unconditional RFC 3550 s12 reserved PT `72..73`, or forbidden RFC 5761 PT `64..95`; `-5` malformed, truncated, oversized, or forbidden RTP header extension / RFC 8285 overrun; `-6` invalid, underflow, forbidden, non-4B-aligned RTCP, or non-zero padding; `-7` unknown RTCP PT `< 200`/`> 209` (including `192..199` and `210..223` in auto-demux), RTCP length overrun, or trailing partial bytes; `-8` malformed RTCP SR/RR report-block bounds or RFC 3550 s6.1 compound violation (including missing non-empty SDES CNAME); `-9` malformed RTCP SDES chunk/item/END/zero-alignment, BYE (including trailing garbage or non-zero alignment bytes), APP, RTPFB/PSFB (including Generic NACK `FMT=1` `< 16 B`), XR, AVB, or RSI (`< 20 B`); `-10` RTCP compound sub-packet count `> max-rtcp-pkts`; `-11` RTP payload length or whole RTCP datagram length `slen` exceeds `max-payload` (for RTCP, `max-payload` and metadata slot 7 cover the whole RTCP datagram `slen`, enforced in `O(1)` preflight with precedence `-1` args/span -> `-2` `< 4 B` -> `-3` version -> `-11` `slen > max-payload` -> compound loop `-10/-7/-3/-8/-6/-9`). Encoder APIs: `rtp-encode-size` checks payload length only (`12 + pay-len` or `-12`); `rtp-encode-check` validates fields (rejecting reserved RFC 3550 s12 PT `72..73`), payload span, and `dst` capacity (returns scalar `12 + pay-len` or `-12`); `rtp-encode-into` writes canonical RTP v2 (ordinary RTP, not RFC 5761 mux-policy-filtered, while enforcing RFC 3550 s12 reserved PT `72..73`) and returns the mutated `!u8-vec` `dst` (or `dst` unchanged on error, never a scalar `-12`); allocating `rtp-encode` returns empty `!u8-vec` on invalid arguments or oversized payload. **Auto-demux vs dedicated-RTP contract:** `rtp-rtcp-validate-into` routes `b1` in `192..223` to RTCP (unsupported PTs outside `200..209` fail closed `-7`) and always forces `RTP-FLAG-RFC5761-MUX` on its RTP branch (rejecting `M=0, PT=64..95` with `-4`); dedicated `rtp-validate-into` rejects RFC 3550 s12 reserved PT `72..73` unconditionally (`-4`) and honors the caller's `RTP-FLAG-RFC5761-MUX` flag bit for the remaining `64..95` range. **Honest scope:** RTCP sub-block/format-specific checks cover `SR` (`200`), `RR` (`201`), `SDES` (`202`), `BYE` (`203`), `XR` (`207` generic 32-bit-aligned report-block bounds starting at `cur + 8`; per-BT XR internal payloads are not walked), `RTPFB FMT=1` (`205`, `>= 16 B`), and `RSI` (`209` framing-envelope minimum `>= 20 B`; RSI sub-reports are not walked), while `APP` (`204`, `>= 12 B`), `PSFB` (`206`, `>= 12 B`), other `RTPFB` FMTs (`205`, `>= 12 B`), and `AVB` (`208`, `>= 8 B`) enforce envelope-only minimum header framing; SRTP/SRTCP encryption/authentication tags, media payload codecs, and jitter-buffer reordering live outside scope. `0 B` steady-state heap allocation verified on `-into` reuse (`gc-probe` in [`tests/stdlib/checked/rtp_rtcp_checked_test.aln`](../tests/stdlib/checked/rtp_rtcp_checked_test.aln)). 100% `#print axioms`-audited, plus the checked-in [`test-rtp-rtcp-mutants.aln`](../bench/verify/rtp_rtcp_checked/test-rtp-rtcp-mutants.aln) gate verifying `100/100` target-pinned non-equivalent real-production semantic mutants KILLED across all `27/27` `RtpRtcpCheckedProof.lean` public theorems on Lean 4.36.0 (requires exit status 1 and a direct theorem error, rejecting resource failures anywhere in the diagnostics and transitive `sorryAx`-only failures) + `500,000` property fuzz iterations (fresh mixed draws from one deterministic PRNG stream, including RFC 5760 s7.1.1/s7.1.12 28 B `SRBT=12` RSI, RFC 3611 s4.1.1 `0x400A` XR Loss RLE, multi-block XR, and `SC=2`/`SC=31` SDES fixtures) + `10,000` raw random-byte sweep across `32/32` scenario buckets with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
+  - **Make Target / Notes:** `make verify-rtp-rtcp-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 50 typed production roots from [`lib/checked_net_mods/rtp_rtcp_checked.aln`](../lib/checked_net_mods/rtp_rtcp_checked.aln) via [`check-lean-extraction.aln --suite rtp-rtcp-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0 proofs (27 public / 88 total in `RtpRtcpCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 18 public / 18 total in `RtpRtcpCheckedExtracted.lean`: 9 extracted `*_spec` fuel-bound lemmas `rtp_rtcp_checked_clear_short_meta_loop_spec`, `rtp_rtcp_checked_zero_bytes_loop_spec`, `rtp_rtcp_checked_scan_ext_one_byte_spec`, `rtp_rtcp_checked_scan_ext_two_byte_spec`, `rtp_rtcp_checked_scan_sdes_items_spec`, `rtp_rtcp_checked_scan_sdes_chunks_spec`, `rtp_rtcp_checked_scan_xr_blocks_spec`, `rtp_rtcp_checked_scan_rtcp_loop_spec`, and `rtp_rtcp_checked_copy_span_loop_spec` (recursive definitions are separately checked by Lean `termination_by`/`decreasing_by`), and 9 `*_aval_bridge` theorems). **Universal theorems (23 + 18 extracted):** `rtp-flags-valid?` exact bitmask `0..31`, exact `flag-set?` bit decode across all 5 bits `{1, 2, 4, 8, 16}` (`1=RFC5761-MUX`, `2=FORBID-EXTENSIONS`, `4=FORBID-PADDING`, `8=FORBID-NONZERO-PAD`, `16=STRICT-RTCP-COMPOUND`), and `check-span` (`rtp_flags_constants_and_span_universal`), exact `rtp-err-msg` string pin for `-1..-12` and default fallback plus 10-slot metadata init (`rtp_err_msg_and_meta_new_universal`), undersized-meta (`0..9` slots cleared to `-1`) and bad-args/bounds/flags/caps `-1` rejection (`rtp_clear_short_meta_universal`, `rtp_validate_bad_args_and_caps_universal`), RFC 5761 s4 `192..223` RTCP auto-demux window (unsupported RTCP-range PTs `192..199`/`210..223` fail closed `-7`), forced `RTP-FLAG-RFC5761-MUX` on the auto-demux RTP branch (`M=0, PT=64..95` fails closed `-4`), exact scalar argument forwarding, and `rtp-rtcp-valid?` iff `rc >= 0` (`rtp_rtcp_demux_and_valid_iff_universal`), zero-byte padding verification (`rtp_zero_bytes_ok_universal`), RTP v2 header version `-3`, CSRC bounds, unconditional RFC 3550 s12 reserved PT `72..73` `-4`, and optional RFC 5761 PT `64..95` `-4` guards (`rtp_header_version_mux_csrc_guards_universal`), RFC 8285 one-byte (`0xBEDE`, `0x00` pad-skip recursive step, immediate stop on `ID=15` and on `ID=0` with non-zero length nibble `0x01..0x0F`) and two-byte appbits (`0x1000..0x100F`, `0x00` pad-skip recursive step) extension element loops with exact-boundary acceptance, empty 0-byte extension acceptance, element caps & opaque RFC 3550 extension guards `-5` (`rtp_ext_one_byte_and_two_byte_bounds_universal`, `rtp_extension_guards_universal`), RTP padding underflow/forbidden/non-zero `-6`, max-payload `-11`, and end-to-end payload bounds (`rtp_finish_padding_and_max_payload_universal`, `rtp_payload_in_bounds_end_to_end_universal`), RTCP 4B-aligned padding `-6` (`rtcp_pad_check_universal`), RTCP SR/RR report-block bounds `-8`, BYE exact 32-bit aligned reason extent & unconditional null alignment `-9`, RTPFB Generic NACK `FMT=1` `>= 16 B`, RSI framing-envelope minimum `>= 20 B`, and APP/PSFB/AVB/other-RTPFB minimum framing `-9` (`rtcp_sr_rr_and_simple_pt_body_universal`), SDES chunks (including recursive multi-chunk step pinning cursor `res / 2`, `chunks-left - 1`, and `saw-cname` propagation)/TLV items/END/32-bit zero-alignment relative to `cur`/non-empty CNAME (`itype == 1 && ilen > 0`)/top-level PT `202` dispatch `-9` (`rtcp_sdes_items_and_chunks_universal`), RFC 3611 XR generic report-block bounds, recursive multi-block step (`p + bbytes`, `rem - 1`), & top-level PT `207` dispatch starting at `cur + 8` `-9` (`rtcp_xr_blocks_universal`), RTCP compound framing `-7`/`-8`/`-10`, strict RFC 3550 s6.1 compound enforcement (first packet SR/RR, non-empty SDES CNAME present, padding only on final packet), exact `step-rtcp-pkt` dispatch to `check-rtcp-pt-body` with `aFxAndInt b0 31` and `pkt_bytes - pad_len`, exact `meta[4]` first-SSRC guard (`be32(cur + 4)` when `body_bytes >= 8` except for `PT=203, SC=0`, else `0`), exact `meta[6] = off` / `meta[7] = slen` preservation on valid RTCP, plus early `O(1)` RTCP `max-payload` preflight `-2`/`-3`/`-11` (`rtcp_step_framing_and_strict_s61_universal`, `rtcp_scan_loop_termination_and_strict_cname_universal`), metadata length preservation (`rtp_rtcp_meta_len_preserved_universal`), and canonical RFC 3550 RTP v2 encoder sizing/preflight `-12` (rejecting RFC 3550 s12 reserved PT `72..73`), span-copy identity, error-unchanged destination/canary safety, allocating wrapper, and universal encoder-to-validator round-trip (`rtp_encode_size_and_check_universal`, `rtp_copy_span_loop_universal`, `rtp_encode_into_canary_and_payload_identity_universal`, `rtp_encode_wrapper_universal`, `rtp_encode_roundtrip_validate_universal` proving exact metadata round-trip for admissible `0 <= pt <= 127 and pt != 72 and pt != 73` through `rtp-validate-into` for any valid `flags` with `flag_set? flags 1 = false or pt < 64 or pt > 95` and through auto-demux `rtp-rtcp-validate-into` whenever `pt < 64 or pt > 95`). **Concrete witness theorems (4):** valid RTP with CSRC + RFC 8285 extension + padding (`witness_valid_rtp_csrc_ext_pad_end_to_end`), valid strict RFC 3550 s6.1 RTCP compound SR+SDES(CNAME)+BYE(P=1) (`witness_valid_strict_rtcp_compound_end_to_end`), all error codes `-1..-12` (`witness_all_error_codes_end_to_end`), and concrete PT=96 encoder canary + encode -> validate round-trip (`witness_encode_canary_roundtrip_end_to_end`). **Separate RTP vs RTCP 10-slot metadata layouts:** RTP (`meta[0] = 1`): `[0]=kind(1)`, `[1]=pt`, `[2]=seq`, `[3]=timestamp`, `[4]=ssrc`, `[5]=header_len`, `[6]=payload_off` (`off + header_len`), `[7]=payload_len`, `[8]=ext_elems`, `[9]=pad_len`. RTCP (`meta[0] = 2`): `[0]=kind(2)`, `[1]=first_pt`, `[2]=sub_packet_count`, `[3]=sr_count`, `[4]=first_ssrc` (`be32(off + 4)` when the first unpadded sub-packet is at least 8 B and is not a zero-source BYE; otherwise `0`, even with a BYE reason), `[5]=4 * sub_packet_count` (total RTCP common-header bytes across the compound datagram, NOT first-packet header length), `[6]=datagram_off` (`off`, start offset in `buf`; `0` when `off = 0`), `[7]=datagram_len` (whole RTCP datagram `slen`), `[8]=sdes_count`, `[9]=total_pad_len` (sum of outer `P=1` padding across sub-packets). **Canonical API & return-code map (`-1..-12`):** Zero-alloc `-into` validators (`rtp-validate-into`, `rtcp-validate-into`, `rtp-rtcp-validate-into`) return the mutated `!i64-vec` metadata buffer with status in `meta[0]` (`1` for valid RTP, `2` for valid RTCP, or `-1..-11` on error; never `0` as validator success); scalar `rtp-rtcp-validate` returns `1` (RTP), `2` (RTCP), or `-1..-11` directly; `rtp-rtcp-valid?` returns `bool` (`rc >= 0`). Error codes: `-1` bad arguments, bounds, flags `> 31`, caps, or short `meta < 10` cleared to `-1`; `-2` truncated `< 12 B` RTP or `< 4 B` RTCP; `-3` invalid RTP/RTCP version `!= 2`; `-4` RTP CSRC bounds overflow `12 + 4*CC > slen`, unconditional RFC 3550 s12 reserved PT `72..73`, or forbidden RFC 5761 PT `64..95`; `-5` malformed, truncated, oversized, or forbidden RTP header extension / RFC 8285 overrun; `-6` invalid, underflow, forbidden, non-4B-aligned RTCP, or non-zero padding; `-7` unknown RTCP PT `< 200`/`> 209` (including `192..199` and `210..223` in auto-demux), RTCP length overrun, or trailing partial bytes; `-8` malformed RTCP SR/RR report-block bounds or RFC 3550 s6.1 compound violation (including missing non-empty SDES CNAME); `-9` malformed RTCP SDES chunk/item/END/zero-alignment, BYE (including trailing garbage or non-zero alignment bytes), APP, RTPFB/PSFB (including Generic NACK `FMT=1` `< 16 B`), XR, AVB, or RSI (`< 20 B`); `-10` RTCP compound sub-packet count `> max-rtcp-pkts`; `-11` RTP payload length or whole RTCP datagram length `slen` exceeds `max-payload` (for RTCP, `max-payload` and metadata slot 7 cover the whole RTCP datagram `slen`, enforced in `O(1)` preflight with precedence `-1` args/span -> `-2` `< 4 B` -> `-3` version -> `-11` `slen > max-payload` -> compound loop `-10/-7/-3/-8/-6/-9`). Encoder APIs: `rtp-encode-size` checks payload length only (`12 + pay-len` or `-12`); `rtp-encode-check` validates fields (rejecting reserved RFC 3550 s12 PT `72..73`), payload span, and `dst` capacity (returns scalar `12 + pay-len` or `-12`); `rtp-encode-into` writes canonical RTP v2 (ordinary RTP, not RFC 5761 mux-policy-filtered, while enforcing RFC 3550 s12 reserved PT `72..73`) and returns the mutated `!u8-vec` `dst` (or `dst` unchanged on error, never a scalar `-12`); allocating `rtp-encode` returns empty `!u8-vec` on invalid arguments or oversized payload. **Auto-demux vs dedicated-RTP contract:** `rtp-rtcp-validate-into` routes `b1` in `192..223` to RTCP (unsupported PTs outside `200..209` fail closed `-7`) and always forces `RTP-FLAG-RFC5761-MUX` on its RTP branch (rejecting `M=0, PT=64..95` with `-4`); dedicated `rtp-validate-into` rejects RFC 3550 s12 reserved PT `72..73` unconditionally (`-4`) and honors the caller's `RTP-FLAG-RFC5761-MUX` flag bit for the remaining `64..95` range. **Honest scope:** RTCP sub-block/format-specific checks cover `SR` (`200`), `RR` (`201`), `SDES` (`202`), `BYE` (`203`), `XR` (`207` generic 32-bit-aligned report-block bounds starting at `cur + 8`; per-BT XR internal payloads are not walked), `RTPFB FMT=1` (`205`, `>= 16 B`), and `RSI` (`209` framing-envelope minimum `>= 20 B`; RSI sub-reports are not walked), while `APP` (`204`, `>= 12 B`), `PSFB` (`206`, `>= 12 B`), other `RTPFB` FMTs (`205`, `>= 12 B`), and `AVB` (`208`, `>= 8 B`) enforce envelope-only minimum header framing; SRTP/SRTCP encryption/authentication tags, media payload codecs, and jitter-buffer reordering live outside scope. `0 B` steady-state heap allocation verified on `-into` reuse (`gc-probe` in [`tests/stdlib/checked/rtp_rtcp_checked_test.aln`](../tests/stdlib/checked/rtp_rtcp_checked_test.aln)). 100% `#print axioms`-audited, plus the checked-in [`test-rtp-rtcp-mutants.aln`](../bench/verify/rtp_rtcp_checked/test-rtp-rtcp-mutants.aln) gate verifying `100/100` target-pinned non-equivalent real-production semantic mutants KILLED across all `27/27` `RtpRtcpCheckedProof.lean` public theorems on Lean 4.36.0 (requires exit status 1 and a direct theorem error, rejecting resource failures anywhere in the diagnostics and transitive `sorryAx`-only failures) + `500,000` property fuzz iterations (fresh mixed draws from one deterministic PRNG stream, including RFC 5760 s7.1.1/s7.1.12 28 B `SRBT=12` RSI, RFC 3611 s4.1.1 `0x400A` XR Loss RLE, multi-block XR, and `SC=2`/`SC=31` SDES fixtures) + `10,000` raw random-byte sweep across `32/32` scenario buckets with `0` violations; clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7932 Brotli Stream, Window (WBITS), Meta-Block & Decompression-Bomb Anti-CVE Validator & Canonical Uncompressed Stream Encoder (`bench/verify/brotli_checked/`):**
   - **Directory / Files:** [`bench/verify/brotli_checked/`](../bench/verify/brotli_checked/) (`BrotliCheckedExtracted`, `BrotliCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 41
   - **Total Theorems:** 126
-  - **Make Target / Notes:** `make verify-brotli-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 43 typed production roots from [`lib/brotli_checked.aln`](../lib/brotli_checked.aln) via [`check-lean-extraction.aln --suite brotli-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0 proofs (29 public / 114 total in `BrotliCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `BrotliCheckedExtracted.lean`: 4 extracted `*_spec` termination theorems `brotli_checked_clear_short_meta_loop_spec`, `brotli_checked_meta_loop_spec`, `brotli_checked_copy_u8_loop_spec`, and `brotli_checked_encode_chunks_loop_spec` checked by Lean `termination_by`/`decreasing_by`, and 8 `*_aval_bridge` theorems).
+  - **Make Target / Notes:** `make verify-brotli-checked` (also run by `make verify` and `make check`; pins Lean 4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 43 typed production roots from [`lib/checked_mods/brotli_checked.aln`](../lib/checked_mods/brotli_checked.aln) via [`check-lean-extraction.aln --suite brotli-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean 4.36.0 proofs (29 public / 114 total in `BrotliCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`, `0 sorry`, and `0` custom axioms, plus 12 public / 12 total in `BrotliCheckedExtracted.lean`: 4 extracted `*_spec` termination theorems `brotli_checked_clear_short_meta_loop_spec`, `brotli_checked_meta_loop_spec`, `brotli_checked_copy_u8_loop_spec`, and `brotli_checked_encode_chunks_loop_spec` checked by Lean `termination_by`/`decreasing_by`, and 8 `*_aval_bridge` theorems).
   - **Universal theorems (25 + 12 extracted):** policy flags `0..31` (`1=BR-FLAG-FORBID-METADATA`, `2=BR-FLAG-FORBID-COMPRESSED`, `4=BR-FLAG-FORBID-TRAILING`, `8=BR-FLAG-LIMIT-WBITS-16`, `16=BR-FLAG-REQUIRE-NONEMPTY`) (`brotli_flag_constants_and_valid_iff`), overflow-free span/buffer bounds (`brotli_check_span_and_bounds_safety`), `0..9`-slot `clear-short-meta` & `meta-fail` clearing (`brotli_clear_short_meta_and_meta_fail`), bad-args `-1` / empty-input `-2` guards, fail-closed `brotli-valid?` (`rc == 0`) & `brotli-prefix-valid?` (`rc >= 0`) and exact diagnostic bytes for `1`, `0`, `-1..-12` and unknown-code witness `-99` (`brotli_validate_into_bad_args_and_empty`, `brotli_valid_p_iff_validate_zero`), exact RFC 7932 section 9.1 WBITS `10..24` table & reserved `0x11` / `max-wbits` / `LIMIT-WBITS-16` `-3` rejection (`brotli_wbits_decode_exact_table`, `brotli_validate_into_wbits_policy_reject`), mandatory zero byte-alignment padding `-5` (`brotli_align_zero_byte_exact`), exact `DecodeVarLenUint8` with overflow-safe bit-range bounds (`0 <= bp <= end-bit <= 8 * len(buf)`) across all 9 cases (`0` and `1 + nbits=0..7`) & full all-branch compressed meta-block header soundness (`NBLTYPESL`/`I`/`D`, 8-bit `NPOSTFIX`/`NDIRECT`/context-mode skip, `NTREESL`, and `NTREESD` when `NTREESL == 1`) (`brotli_varu8_decode_exact`, `brotli_validate_comp_hdr_sound`), metadata canonical `MSKIPLEN` / reserved bit `-4`, zero padding `-5`, & payload bounds `ab + skiplen <= end` (`brotli_parse_metadata_end_canonical_and_pad`), EOF `REQUIRE-NONEMPTY` `-9` & `FORBID-TRAILING` `-10` (`brotli_finish_framed_policy_exact`), meta-block loop `ISLASTEMPTY`, `max-blocks` `-6` (excluding `ISLASTEMPTY`), metadata `-7` (2-bit code `3` represents RFC `MNIBBLES = 0`) across both `ISLAST=0` (all `meta[0..9]` pinned) and `ISLAST=1` (`finish-framed` receiving exact `next-b` and `mdblks + 1`), canonical `MNIBBLES`/`MLEN` `-4` and decompression-bomb `max-uncompressed` `-11` for both final and nonfinal data blocks, uncompressed continuation at all three MLEN widths (`brotli_uncompressed_continuation_all_widths`) pinning all `meta[0..9]` (`ublks + 1`, `mdblks` preserved), compressed `-8` / prefix-only `rc = 1` (all `meta[1..9]` pinned including `ublks`, `mdblks`, `meta[7]=1, meta[8]=-1, meta[9]=-1`) across both `ISLAST=0` (`bp5 = bp4 + 1`) and `ISLAST=1` (`bp5 = bp4`, no `ISUNCOMPRESSED` bit) and all 4/5/6-nibble `MNIBBLES`, fuel/dispatch wiring & universal span soundness on `rc == 0` (`0 <= consumed <= slen`, `0 <= trailing <= slen`, `consumed + trailing == slen`) (`brotli_step_meta_block_islastempty_and_max_blocks`, `brotli_step_meta_block_metadata_policy`, `brotli_step_meta_block_mlen_canonical_and_bomb_cap`, `brotli_step_meta_block_uncomp_and_comp_policy`, `brotli_step_meta_block_islast_and_mnibbles_comp_policy`, `brotli_meta_loop_fuel_and_dispatch_wiring`).
   - **Encoder:** canonical uncompressed encoder sizing across all single-chunk and `> 16 MiB` multi-chunk regimes (`rem == 0`, `1 <= rem <= 1048576`, `rem > 1048576`) + fixnum cap, preflight `-12` & error-unchanged `!u8-vec`, successful allocating-wrapper delegation with the original source offset and length, exact byte-copy frame preservation, exact header emission universally across all 3 nibble widths (`4`, `5`, `6` nibbles) for both first (`WBITS=16`) and subsequent multi-chunk blocks. `brotli_next_chunk_step` proves `sp -> sp + clen` and the destination advance for every positive noninitial step. Theorem 22 proves length, canaries, and exact stream bytes for empty and `1..65536 B` payloads. For `16777217..33554432 B`, it proves length, canaries, both payloads, both headers relative to the writers of Theorem 21, and the `03` trailer. The second header occupies 3 bytes for a 4- or 5-nibble tail through `17825792 B` total and 4 bytes for a 6-nibble tail above that. This is not an end-to-end proof for `65537..16777216 B` or three or more chunks. The `32 MiB + 1` unit regression checks the third payload sentinel. See the encoder theorems (`brotli_encode_uncompressed_size_and_fixnum_cap`, `brotli_encode_uncompressed_check_and_untouched_on_err`, `brotli_copy_u8_loop_exact_and_frame_preservation`, `brotli_write_hdr_exact_bytes_and_canaries`, `brotli_encode_uncompressed_into_universal_canary_and_payload`; multi-chunk `16 MiB + 1 MiB` and `32 MiB` exact-boundary round-trip fidelity is also verified by non-uniform cross-chunk unit + `lib/compressors_mods/brotli.aln` interop tests).
   - **Concrete witness theorems (4):** multi-block uncompressed + metadata + empty-last stream (`witness_valid_multi_block_uncomp_metadata_empty`), compressed prefix-only `rc = 1` (`meta[7]=1, meta[8]=-1, meta[9]=-1`, including non-all-zero `ISLAST=1` `02 00 20 00`), truncated compressed headers (`02 00 00 00`, `81 00 00 00 80` -> `-2`), & `FORBID-COMPRESSED` `-8` (`witness_valid_compressed_header_and_forbid_compressed`), all error codes `-1..-12` end-to-end including truncated `ISUNCOMPRESSED` (`04 00 10`), `MNIBBLES` (`21`) and `MSKIPLEN` (`ac`) returning `-2` (`witness_all_error_codes_end_to_end`), and encoder round-trip at non-zero `src_off`/`wp` with `0xAA` canaries (`witness_encode_nonzero_off_wp_canaries_roundtrip`).
@@ -4078,7 +4078,7 @@ the approved recovery process.
   - **Public Theorems:** 56
   - **Total Theorems:** 60
   - **Make Target / Notes:** `make verify-mqtt-checked MQTT_MUTANT_JOBS=2` checks all 76 typed
-    roots of [`lib/mqtt_checked.aln`](../lib/mqtt_checked.aln), 10 generated fuel bounds,
+    roots of [`lib/checked_net_mods/mqtt_checked.aln`](../lib/checked_net_mods/mqtt_checked.aln), 10 generated fuel bounds,
     11 representation bridges and 35 public companion theorems (39 including private helpers).
     These include the 65,535-byte scan budget for plain, UTF-8-checked topics, symbolic frame
     layouts at size boundaries, dirty-vector rollback, exact errors, encoder limits and both versions of
@@ -4115,7 +4115,7 @@ the approved recovery process.
     `data_page_offset + total_compressed_size` of a validated dictionary-backed chunk may
     exceed the file bounds. The validator never reads from this offset.
   - **Make Target / Notes:** `make verify-parquet-checked` checks the 154 typed roots of checked codec 47,
-    [`lib/parquet_checked.aln`](../lib/parquet_checked.aln), against a fresh extraction. Lean 4.36.0 checks
+    [`lib/checked_mods/parquet_checked.aln`](../lib/checked_mods/parquet_checked.aln), against a fresh extraction. Lean 4.36.0 checks
     26 generated `*_spec` fuel bounds (not parser correctness), 24 generated representation bridges
     and 94 public companion theorems (138 including private lemmas).
     Closed kernel witnesses include scratch reuse across 48-leaf boundaries, repeated subtree
@@ -4158,7 +4158,7 @@ the approved recovery process.
   - **Public Theorems:** 53
   - **Total Theorems:** 78
   - **Make Target / Notes:** `make verify-resp-checked RESP_MUTANT_JOBS=2` verifies 64 typed roots from
-    [`lib/resp_checked.aln`](../lib/resp_checked.aln) with Lean 4.36.0. The proofs concern the typed
+    [`lib/checked_net_mods/resp_checked.aln`](../lib/checked_net_mods/resp_checked.aln) with Lean 4.36.0. The proofs concern the typed
     definitions, not machine code.
   - **Production guarantees:** the 43 public / 68 total theorems of
     [`RespCheckedProof.lean`](../bench/verify/resp_checked/RespCheckedProof.lean), where 22 public theorems
@@ -4300,7 +4300,7 @@ the approved recovery process.
   - **Make Target / Notes:** `make verify-ebml-checked` checks the 48th checked codec. It runs under
     `make verify` and `make check`, pins Lean
     4.36.0 and checks byte-identical `alien-lean --typed` extraction of all 76 typed production roots from
-    [`lib/ebml_checked.aln`](../lib/ebml_checked.aln) via
+    [`lib/checked_media_mods/ebml_checked.aln`](../lib/checked_media_mods/ebml_checked.aln) via
     [`check-lean-extraction.aln --suite ebml-checked`](../bench/verify/check-lean-extraction.aln), Init-only Lean
     4.36.0 proofs (`33` public / `111` total in `EbmlCheckedProof.lean` with `0` `AValModel`, `0 eval*_eq`,
     `0 sorry`, and `0` custom axioms, plus `19` public / `19` total in `EbmlCheckedExtracted.lean`: `13`
@@ -4403,7 +4403,7 @@ the approved recovery process.
   - **Make Target / Notes:** `make verify-pdf-checked` (also in `make verify` and `make check`) pins
     Lean 4.36.0 and checks byte-identical extraction via
     [`check-lean-extraction.aln --suite pdf-checked`](../bench/verify/check-lean-extraction.aln)
-    of all 115 roots of [`lib/pdf_checked.aln`](../lib/pdf_checked.aln), checked codec 51.
+    of all 115 roots of [`lib/checked_mods/pdf_checked.aln`](../lib/checked_mods/pdf_checked.aln), checked codec 51.
     `PdfCheckedExtracted.lean` contains 8 AVal bridges and 27 `*_spec` fuel-bound lemmas: each lemma restates the
     nonnegative fuel assumption. Lean checks termination of the corresponding recursive `def`s
     separately via `termination_by` and `decreasing_by`.
@@ -4439,7 +4439,7 @@ the approved recovery process.
   - **Public Theorems:** 73
   - **Total Theorems:** 177
   - **Make Target / Notes:** `make verify-arrow-ipc-checked ARROW_IPC_MUTANT_JOBS=2` compares all
-    146 roots of [`lib/arrow_ipc_checked.aln`](../lib/arrow_ipc_checked.aln) against fresh typed extraction.
+    146 roots of [`lib/checked_mods/arrow_ipc_checked.aln`](../lib/checked_mods/arrow_ipc_checked.aln) against fresh typed extraction.
     Lean 4.36.0 checks recursive definitions using `termination_by` and `decreasing_by`. The 30 extracted
     `*_spec` statements are fuel-bound lemmas. Three generated bridge lemmas and 40 public companion
     proofs complete the public count. The latter cover bounds, framing, validation guards, schema and

@@ -1,6 +1,6 @@
 (suite
   (name "lz4_checked")
-  (source "lib/lz4_checked.aln")
+  (source "lib/checked_mods/lz4_checked.aln")
   (roots-file "bench/verify/lz4_checked/lz4_roots.txt")
   (roots-module "Lz4CheckedExtracted")
   (extracted-mod "Lz4CheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "http2_checked")
-  (source "lib/http2_checked.aln")
+  (source "lib/checked_net_mods/http2_checked.aln")
   (roots-file "bench/verify/http2_checked/http2_roots.txt")
   (roots-module "Http2CheckedExtracted")
   (extracted-mod "Http2CheckedExtracted")

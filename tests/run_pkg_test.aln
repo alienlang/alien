@@ -3113,7 +3113,7 @@
       (list "--strict-types" "--caps" "none") "SQLITE_CHECKED_OK ALL_TESTS_PASSED" (all-modes))
     (run-marker-check repo-dir "sqlite_checked -O2 --fail-on-opt-fallback"
       (list alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib"
-            "--file" "lib/sqlite_checked.aln")
+            "--file" "lib/checked_mods/sqlite_checked.aln")
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")
     (run-pure-wasm32-compact repo-dir alien tmp-dir "sqlite_checked" "tests/stdlib/checked/sqlite_checked_test.aln")))
@@ -5772,7 +5772,7 @@
     ;; Section ogg_checked: checked RFC 3533 Ogg anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ogg_checked" '((ra run-modes "ogg_checked --strict-types --caps none" "tests/stdlib/checked/ogg_checked_test.aln" strict "OGG_CHECKED_OK ALL_TESTS_PASSED" all)
       (r run-marker-check "ogg_checked -O2 --fail-on-opt-fallback"
-        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/ogg_checked.aln") nil
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/checked_media_mods/ogg_checked.aln") nil
         nil)
       (rat run-pure-a64 "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln") (rat run-pure-wasm32-compact "ogg_checked" "tests/stdlib/checked/ogg_checked_test.aln")))
     ;; Section mp4_checked: checked ISO/IEC 14496-12 ISO BMFF / MP4 anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.

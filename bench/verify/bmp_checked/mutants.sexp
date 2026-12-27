@@ -1,6 +1,6 @@
 (suite
   (name "bmp_checked")
-  (source "lib/bmp_checked.aln")
+  (source "lib/checked_media_mods/bmp_checked.aln")
   (roots-file "bench/verify/bmp_checked/bmp_roots.txt")
   (roots-module "BmpCheckedExtracted")
   (extracted-mod "BmpCheckedExtracted")

@@ -1,6 +1,6 @@
 (suite
   (name "macho_checked")
-  (source "lib/macho_checked.aln")
+  (source "lib/checked_mods/macho_checked.aln")
   (roots-file "bench/verify/macho_checked/macho_roots.txt")
   (roots-module "MachoCheckedExtracted")
   (extracted-mod "MachoCheckedExtracted")

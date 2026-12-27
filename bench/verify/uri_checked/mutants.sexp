@@ -1,6 +1,6 @@
 (suite
   (name "uri_checked")
-  (source "lib/uri_checked.aln")
+  (source "lib/checked_net_mods/uri_checked.aln")
   (roots-file "bench/verify/uri_checked/uri_roots.txt")
   (roots-module "UriCheckedExtracted")
   (extracted-mod "UriCheckedExtracted")

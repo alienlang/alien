@@ -907,7 +907,7 @@
       ((fx> (len miss) 0)
        (progn (print-err (cat "[FAIL] resp mutants: target theorem not public in proof file: " miss)) nil))
       ((fx> (len bad-n) 0)
-       (progn (print-err (cat "[FAIL] resp mutants: needle not unique in lib/resp_checked.aln: " bad-n)) nil))
+       (progn (print-err (cat "[FAIL] resp mutants: needle not unique in lib/checked_net_mods/resp_checked.aln: " bad-n)) nil))
       (t t))))
 
 ;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
@@ -1098,7 +1098,7 @@
 ;; Require a passing runtime baseline as well as the unmutated full Lean proof.
 (def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((proof "bench/verify/resp_checked/RespCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
-         (idx (index-thm-spans lines)) (ms (resp-mutants)) (src (sh/read-file-or "lib/resp_checked.aln" ""))
+         (idx (index-thm-spans lines)) (ms (resp-mutants)) (src (sh/read-file-or "lib/checked_net_mods/resp_checked.aln" ""))
          (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/resp_checked/resp_roots.txt" ""))
                                      "RespCheckedExtracted"))
          (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/resp_checked_test.aln" "--run" "main") "")))
