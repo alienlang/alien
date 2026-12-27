@@ -115,7 +115,7 @@
       ((fx<= (fx+ i 4) n) (let ((q (swar-d4 s i))) (if (fx< q 0) -1 (digits-parse s (fx+ i 4) n (fx+ (fx* acc 10000) q)))))
       ((fx>= i n) acc)
       (t (let ((d (fx- (byte s i) 48))) (if (and (fx>= d 0) (fx<= d 9)) (digits-parse s (fx+ i 1) n (fx+ (fx* acc 10) d)) -1)))))
-  ;; Strict decimal i64: optional "-", then 1..18 digits (zero-recursion fast paths for 1, 2, 4, 8, and 10 digits).
+  ;; Strict decimal i64: optional "-", then 1..18 digits (zero-recursion fast paths for 1..6 and 8..10 digits via case/SWAR).
   (def parse-i64-strict ((s str)) -> (? i64)
     (let ((n (len s)))
       (if (fx= n 0) nil
@@ -123,15 +123,17 @@
           (if (or (fx< nd 1) (fx> nd 18)) nil
             (let ((d0 (fx- (if neg (byte s 1) b0) 48)))
               (cond
-                ((or (fx< d0 0) (fx> d0 9)) nil)
-                ((fx= nd 1) (if neg (if (fx= d0 0) nil (fx- 0 d0)) d0))
-                ((fx= d0 0) nil)
-                ((fx= nd 2) (let ((d1 (fx- (byte s (fx+ i 1)) 48))) (if (and (fx>= d1 0) (fx<= d1 9)) (let ((v (fx+ (fx* d0 10) d1))) (if neg (fx- 0 v) v)) nil)))
-                ((fx= nd 10)
-                 (let ((q (swar-d8 s i)) (d8 (fx- (byte s (fx+ i 8)) 48)) (d9 (fx- (byte s (fx+ i 9)) 48)))
-                   (if (or (fx< q 0) (fx< d8 0) (fx> d8 9) (fx< d9 0) (fx> d9 9)) nil
-                     (let ((v (fx+ (fx* q 100) (fx+ (fx* d8 10) d9)))) (if neg (fx- 0 v) v)))))
-                (t (let ((v (digits-parse s i n 0))) (cond ((fx< v 0) nil) (neg (fx- 0 v)) (t v)))))))))))
+                ((or (fx< d0 0) (fx> d0 9)) nil) ((fx= nd 1) (if neg (if (fx= d0 0) nil (fx- 0 d0)) d0)) ((fx= d0 0) nil)
+                (t (let ((v (case nd
+                              (2 (let ((d1 (fx- (byte s (fx+ i 1)) 48))) (if (and (fx>= d1 0) (fx<= d1 9)) (fx+ (fx* d0 10) d1) -1)))
+                              (3 (let ((d1 (fx- (byte s (fx+ i 1)) 48)) (d2 (fx- (byte s (fx+ i 2)) 48))) (if (or (fx< d1 0) (fx> d1 9) (fx< d2 0) (fx> d2 9)) -1 (fx+ (fx* (fx+ (fx* d0 10) d1) 10) d2))))
+                              (4 (swar-d4 s i)) (5 (let ((q (swar-d4 s (fx+ i 1)))) (if (fx< q 0) -1 (fx+ (fx* d0 10000) q))))
+                              (6 (let ((d1 (fx- (byte s (fx+ i 1)) 48)) (q (swar-d4 s (fx+ i 2)))) (if (or (fx< q 0) (fx< d1 0) (fx> d1 9)) -1 (fx+ (fx* (fx+ (fx* d0 10) d1) 10000) q))))
+                              (8 (swar-d8 s i)) (9 (let ((q (swar-d8 s (fx+ i 1)))) (if (fx< q 0) -1 (fx+ (fx* d0 100000000) q))))
+                              (10 (let ((q (swar-d8 s i)) (d8 (fx- (byte s (fx+ i 8)) 48)) (d9 (fx- (byte s (fx+ i 9)) 48)))
+                                    (if (or (fx< q 0) (fx< d8 0) (fx> d8 9) (fx< d9 0) (fx> d9 9)) -1 (fx+ (fx* q 100) (fx+ (fx* d8 10) d9)))))
+                              (else (digits-parse s (fx+ i 1) n d0)))))
+                     (cond ((fx< v 0) nil) (neg (fx- 0 v)) (t v)))))))))))
   ;; Permitted i64, bool, and multi-value accessors (shared bad-bool-err avoids closure alloc on valid booleans).
   (def permitted-get-i64 ((p PermittedParams) (k str)) -> (res/Result (? i64) ParamErr)
     (let ((v (permitted-get p k)))
