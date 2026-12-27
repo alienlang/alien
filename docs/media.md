@@ -305,7 +305,19 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
   - Built with `./ext/media_mobile/web/build_web.aln` using `--target wasm32-web --lib --strict-types --strict-c-abi --wasm-strip --wasm-compact`.
   - Enforces **0** Wasm host imports and an exact **22-export** (decode-only), **27-export** (W12 full source rebuilt with `alien_gc_stats`), or **28-export** (current full) allowlist with export kind checking in [`ext/media_mobile/web/index.mjs`](../ext/media_mobile/web/index.mjs) (older pre-`alien_gc_stats` Wasm binaries fail closed and must be rebuilt with the matching compiler).
   - `sdk.extractMeta(data)` returns `{ icc, exif, xmp, hasIcc, hasExif, hasXmp, totalBytes, xmpText }` with full TypeScript definitions (`index.d.ts`, `index.d.mts`).
-  - Pre-allocates fixed exchange buffers, normalizes all linear-memory pointers with `>>> 0`, reacquires typed-array views after every Wasm call, and poisons/discards the instance on any runtime trap or `0` trap sentinel.
+  - Pre-allocates fixed exchange buffers, normalizes all linear-memory pointers with `>>> 0`, reacquires typed-array views after every Wasm call, and stops the object (`AMM_ERR_TRAPPED`) on any runtime trap or `0` trap sentinel, except once per call when a used heap is full.
+  - **Many pictures on one object:** a 12 MP progressive JPEG or lossless WebP leaves 87 to 99 MB of dead data in the
+    old generation. The copying collector needs a second space of that size to find it dead, which no longer fits
+    below the 256 MiB maximum. A public call that finds a used heap full therefore runs again in a new instance of the
+    same compiled module (about 1 ms to start), at most once, and the old instance is dropped. Limits do not change,
+    and `memoryByteLength` can go down between calls.
+  - **When the new instance fills up too:** the call throws `AMM_ERR_TRAPPED` and the object stops, so create a new
+    object for the next picture. If only the result buffer is refused, the call throws `AMM_ERR_OOM` and the object stays usable.
+  - **Still open:** some 12 MP PNGs fill even an empty heap and stop the object, and a 12 MP 4:2:0 JPEG does not fit
+    beside a 64 MiB output buffer. Use tight buffers as in [Full decode in the Web SDK](#full-decode-in-the-web-sdk).
+  - **Compiler work that would remove this:** the in-place compaction of `--wasm-embedded` as its own flag. That preset
+    reuses the heap, but it also turns off SIMD (camera grading 1.5x to 9x slower, PNG encode 1.7x) and replaces the
+    `0` trap sentinel with a thrown trap. `alien_lib_thread_trim`, today a stub on Wasm32, could then collect between calls.
   - Requires zero `SharedArrayBuffer` or COOP/COEP headers, running cleanly in Mobile Safari, Chrome, Firefox, Node, and Bun.
 
 ### Phone photo thumbnails with default limits
@@ -349,7 +361,7 @@ Set the source dimensions, pixel count, and byte limits in
 `sdk.decode(data, limits)`, and set the exchange buffer sizes on the SDK
 constructor. The default `outCap` is 16 MiB. A full 12 MP image needs
 36,000,000 bytes for RGB8 or 48,000,000 for RGBA8. WebP always decodes to RGBA8.
-`decode()` makes a single attempt with the allocated buffer. Use an `inCap`
+`decode()` never enlarges that buffer. Use an `inCap`
 close to the compressed input size and an `outCap` sized to the raster to leave
 room for the decoder within Wasm memory.
 
