@@ -570,6 +570,111 @@
     (assert-equal "shaped ordinary rows exact compact bytes" expected (sjson/encode rows))
     "SHAPED_ORDINARY_OK"))
 
+;; Fails with context unless ok, for the position sweeps below.
+(def- sweep-check ((what str) (n i64) (pos i64) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERTION FAILED in " what " at n=" (str n) " pos=" (str pos)))))
+
+;; One special x at one position: the whole-string and slice scanners must stop exactly
+;; where the scalar expectation says, and the validator and parser must agree on the
+;; quoted form. A stop inside the validator's first word, on its word-to-SIMD handoff
+;; byte, or well past it therefore each gets checked at every length.
+(def- sweep-special ((x str) (good bool) (n i64) (pos i64)) -> bool
+  (let* ((text (cat (s/repeat "a" pos) x (s/repeat "c" (fx- n pos))))
+         (tn (len text))
+         (stop (if good tn pos))
+         (buf (cat "zz" text "zz"))
+         (doc (cat "[\"" text "\"]")))
+    (and (sweep-check "scan-plain whole" n pos (fx= (scan/scan-plain text 0 tn) stop))
+         (sweep-check "scan-plain slice" n pos (fx= (scan/scan-plain buf 2 (fx+ 2 tn)) (fx+ 2 stop)))
+         (sweep-check "scan-plain slice tail" n pos (fx= (scan/scan-plain buf 2 (fx+ 2 pos)) (fx+ 2 pos)))
+         (sweep-check "json-valid-p special" n pos (eq (scan/json-valid-p doc) good))
+         (sweep-check "parse special" n pos (eq (car (json/parse doc)) good)))))
+
+;; Every special in xs at position pos of length n.
+(def- sweep-specials ((xs (list str)) (n i64) (pos i64)) -> bool
+  (if (null xs) t
+    (progn
+      (sweep-special (car xs) (fx> (len (car xs)) 1) n pos)
+      (sweep-specials (cdr xs) n pos))))
+
+;; Escaped output and its budget for two escapes distance (n - pos) apart, which puts
+;; the second stop on every side of the word and SIMD thresholds.
+(def- sweep-escapes ((n i64) (pos i64)) -> bool
+  (let* ((text (cat (s/repeat "a" pos) "\"" (s/repeat "c" (fx- n pos)) "\\" (s/repeat "d" 3)))
+         (want (cat "\"" (s/repeat "a" pos) "\\\"" (s/repeat "c" (fx- n pos)) "\\\\ddd\"")))
+    (and (sweep-check "escaped budget" n pos
+                      (fx= (json/json-escaped-slice-rem text 0 (len text) 1000) (fx- 1000 (fx+ (len text) 2))))
+         (sweep-check "streamed escapes" n pos
+                      (equal (strbuf-to-str (json/strbuf-push-json-str! (strbuf-new 128) text)) want)))))
+
+;; Positions 0..n at one length.
+(def- sweep-positions ((xs (list str)) (n i64) (pos i64)) -> bool
+  (if (fx> pos n) t
+    (progn (sweep-specials xs n pos) (sweep-escapes n pos) (sweep-positions xs n (fx+ pos 1)))))
+
+;; Lengths 1..50, covering the word, SIMD, and bounded-slice thresholds several times over.
+(def- sweep-lengths ((xs (list str)) (n i64)) -> bool
+  (if (fx> n 50) t (progn (sweep-positions xs n 0) (sweep-lengths xs (fx+ n 1)))))
+
+;; The UTF-8 encoding of a scalar below 65536, as an independent expectation for hex escapes.
+(def- utf8-of ((cp i64)) -> str
+  (cond
+    ((fx< cp 128) (bytes-byte cp))
+    ((fx< cp 2048) (cat (bytes-byte (fxor 192 (fxshr cp 6))) (bytes-byte (fxor 128 (fxand cp 63)))))
+    (t (cat (bytes-byte (fxor 224 (fxshr cp 12)))
+            (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
+            (bytes-byte (fxor 128 (fxand cp 63)))))))
+
+;; Every byte value in one hex position: only hex digits may validate or parse. The
+;; remaining digits are zero, so no case lands in the surrogate range.
+(def- sweep-hex-byte ((place i64) (b i64)) -> bool
+  (if (fx>= b 256) t
+    (let* ((digits (cat (s/repeat "0" place) (bytes-byte b) (s/repeat "0" (fx- 3 place))))
+           (doc (cat "\"\\u" digits "\""))
+           (hex (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70))))
+           (want hex))
+      (progn
+        (sweep-check "hex byte validator" place b (eq (scan/json-valid-p doc) want))
+        (sweep-check "hex byte parser" place b (eq (car (json/parse doc)) want))
+        (sweep-hex-byte place (fx+ b 1))))))
+
+;; The decoded scalar for every hex value in every place, in lower and upper case, so a
+;; wrong shift or mask in the word-loaded digits changes the string itself.
+(def- sweep-hex-value ((v i64)) -> bool
+  (if (fx>= v 16) t
+    (let* ((lo (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+           (up (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 55 v))))
+           (cases (list (cons (cat "\"\\u004" lo "\"") (fx+ 64 v))
+                        (cons (cat "\"\\u00" up "1\"") (fx+ (fxshl v 4) 1))
+                        (cons (cat "\"\\u0" lo "01\"") (fx+ (fxshl v 8) 1)))))
+      (progn
+        (sweep-hex-cases cases v)
+        (if (fx= v 13) t (sweep-hex-cases (list (cons (cat "\"\\u" up "001\"") (fx+ (fxshl v 12) 1))) v))
+        (sweep-hex-value (fx+ v 1))))))
+
+;; Each (document . scalar) pair must parse to exactly that scalar and validate.
+(def- sweep-hex-cases ((cases (list any)) (v i64)) -> bool
+  (if (null cases) t
+    (let ((doc (car (car cases))) (cp (cdr (car cases))))
+      (progn
+        (sweep-check "hex value" v cp (and (scan/json-valid-p doc) (equal (json/parse doc) (cons t (utf8-of cp)))))
+        (sweep-hex-cases (cdr cases) v)))))
+
+;; Word-to-SIMD handoffs and word-loaded hex digits, pinned by position sweeps rather
+;; than examples: shifting a handoff by one byte or masking a digit wrongly fails here.
+(def- test-scan-handoffs () -> bool
+  (let* ((emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (xs (list (bytes-byte 1) (bytes-byte 31) "\"" "\\" (bytes-byte 128) (bytes-byte 255)
+                   (cat (bytes-byte 195) (bytes-byte 169))
+                   (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)) emoji)))
+    (progn
+      (sweep-lengths xs 1)
+      (sweep-hex-byte 0 0)
+      (sweep-hex-byte 1 0)
+      (sweep-hex-byte 2 0)
+      (sweep-hex-byte 3 0)
+      (sweep-hex-value 0))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
@@ -582,4 +687,5 @@
     (test-wave7r-regressions)
     (test-container-cache)
     (test-sjson-shaped-ordinary-rows)
+    (test-scan-handoffs)
     "ALL_TESTS_PASSED"))
