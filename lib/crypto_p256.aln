@@ -20,7 +20,7 @@
           p256-sign-key p256-verify-key p256-verify-key-of p256-verify-key-bytes
           p256-sign-key-ct-eq p256-verify-key-ct-eq
           sign-p256 sign-p256-digest sign-p256-der sign-p256-digest-der
-          verify-p256 verify-p256-digest verify-p256-der verify-p256-digest-der)
+          verify-p256 verify-p256-digest verify-p256-der verify-p256-digest-der verify-p256-sec1-der)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Branch-free limb helpers
@@ -1479,4 +1479,16 @@
 
   ;; Hash msg with SHA-256 and verify a strictly canonical ASN.1 DER ECDSA P-256 signature (WebAuthn ES256).
   (def verify-p256-der ((vk P256VerifyKey) (msg str) (der str)) -> bool
-    (verify-p256-digest-der vk (crypto/sha256 msg) der)))
+    (verify-p256-digest-der vk (crypto/sha256 msg) der))
+
+  ;; Verify a strictly canonical ASN.1 DER signature over a digest under a raw 65-byte uncompressed SEC1 key, rejecting
+  ;; every other key form. Needs no P256VerifyKey, so a caller links neither point decompression nor key re-encoding.
+  (def verify-p256-sec1-der ((pub65 str) (digest str) (der str)) -> bool
+    (if (or (not (fx= (len pub65) 65)) (not (fx= (byte pub65 0) 4)))
+      nil
+      (match (der-decode-rs der)
+        ((r/Err _) nil)
+        ((r/Ok rs)
+         (match (verify-uncompressed pub65 (digest32 digest) (car rs) (cdr rs))
+           ((r/Ok ok) ok)
+           ((r/Err _) nil)))))))

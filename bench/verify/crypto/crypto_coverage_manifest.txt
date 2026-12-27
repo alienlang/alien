@@ -543,7 +543,7 @@ export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.a
 export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|ec-point-ecdsa-ecdh-runtime-outside-field-scalar-roots|P256SignKey,P256VerifyKey,p256-sign-key,p256-verify-key,p256-verify-key-of
 export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|ec-point-ecdsa-ecdh-runtime-outside-field-scalar-roots|p256-verify-key-bytes,p256-sign-key-ct-eq,p256-verify-key-ct-eq,sign-p256,sign-p256-digest
 export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|ec-point-ecdsa-ecdh-runtime-outside-field-scalar-roots|sign-p256-der,sign-p256-digest-der,verify-p256,verify-p256-digest,verify-p256-der
-export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|ec-point-ecdsa-ecdh-runtime-outside-field-scalar-roots|verify-p256-digest-der
+export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|ec-point-ecdsa-ecdh-runtime-outside-field-scalar-roots|verify-p256-digest-der,verify-p256-sec1-der
 export-group|lib/crypto_scalar25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|top-level-ed25519-scalar-wrappers-outside-ct-limb-roots|ed-reduce64-ct,ed-scalar-muladd-ct,ed-scalar-lt-l-ct
 export-group|lib/noise.aln|probed|noise-max-message-len|wave-f-live-semantic-mutant|noise-max-message-len
 export-group|lib/noise.aln|probed|noise-max-transport-plaintext|wave-f-live-semantic-mutant|noise-max-transport-plaintext

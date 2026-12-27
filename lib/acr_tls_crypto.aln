@@ -19,6 +19,7 @@
     der-bitstring ed25519-oid P256Point)
   (import crypto_scalar25519)
   (import result :as r)
+  (import crypto_p256 :as p256)
   (import x509_crypto :as x509c)
 
   ;; ============================================================
@@ -319,64 +320,8 @@
   ;; 6. Public-key verification: NIST P-256 and RSA
   ;; ============================================================
 
-  ;; Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
-  ;; it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
+  ;; Decoded affine P-256 public point (z = "1") with decimal coordinates, which keep BigInts out of typed fields.
   (struct P256Point (x str) (y str) (z str))
-
-  ;; Return the P-256 identity point.
-  (def- p256-infinity () -> P256Point (make-p256point "0" "1" "0"))
-
-  ;; Double a Jacobian point using the a=-3 formulas from SEC 1.
-  (def- p256-double ((p P256Point)) -> P256Point
-    (let ((y (int (p256point-y p)))
-          (z (int (p256point-z p))))
-      (if (or (= z 0) (= y 0)) (p256-infinity)
-        (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
-               (x (int (p256point-x p)))
-               (yy (mod (* y y) pp)) (yyyy (mod (* yy yy) pp))
-               (zz (mod (* z z) pp)) (s (mod (* 4 (* x yy)) pp))
-               (m (mod (* 3 (* (mod (- x zz) pp) (mod (+ x zz) pp))) pp))
-               (nx (mod (- (* m m) (* 2 s)) pp))
-               (ny (mod (- (* m (mod (- s nx) pp)) (* 8 yyyy)) pp))
-               (nz (mod (* 2 (* y z)) pp)))
-          (make-p256point (str nx) (str ny) (str nz))))))
-
-  ;; Add two Jacobian points, handling identity, equality and opposite points explicitly.
-  (def- p256-add ((p P256Point) (q P256Point)) -> P256Point
-    (let ((pz (int (p256point-z p)))
-          (qz (int (p256point-z q))))
-      (cond
-        ((= pz 0) q)
-        ((= qz 0) p)
-        (t
-         (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
-                (z1z1 (mod (* pz pz) pp))
-                (z2z2 (mod (* qz qz) pp))
-                (u1 (mod (* (int (p256point-x p)) z2z2) pp)) (u2 (mod (* (int (p256point-x q)) z1z1) pp))
-                (s1 (mod (* (int (p256point-y p)) (* qz z2z2)) pp))
-                (s2 (mod (* (int (p256point-y q)) (* pz z1z1)) pp)))
-           (if (= u1 u2) (if (= s1 s2) (p256-double p) (p256-infinity))
-             (let* ((h (mod (- u2 u1) pp)) (r (mod (- s2 s1) pp))
-                    (hh (mod (* h h) pp)) (hhh (mod (* h hh) pp))
-                    (v (mod (* u1 hh) pp))
-                    (nx (mod (- (- (* r r) hhh) (* 2 v)) pp))
-                    (ny (mod (- (* r (mod (- v nx) pp)) (* s1 hhh)) pp))
-                    (nz (mod (* h (* pz qz)) pp)))
-               (make-p256point (str nx) (str ny) (str nz)))))))))
-
-  ;; Multiply a public P-256 point with double-and-add using a serialized scalar.
-  (def- p256-mul-loop ((k-str str) (p P256Point) (acc P256Point)) -> P256Point
-    (let ((k (int k-str)))
-      (if (= k 0) acc
-        (p256-mul-loop (str (/ k 2)) (p256-double p)
-          (if (= (mod k 2) 1) (p256-add acc p) acc)))))
-
-  ;; Convert a non-infinity Jacobian x coordinate to serialized affine form.
-  (def- p256-affine-x ((p P256Point)) -> str
-    (let* ((pp 115792089210356248762697446949407573530086143415290314195533631308867097853951)
-           (zi (x509c/mod-pow (mod (int (p256point-z p)) pp) (- pp 2) pp))
-           (zi2 (mod (* zi zi) pp)))
-      (str (mod (* (int (p256point-x p)) zi2) pp))))
 
   ;; Validate and decode an uncompressed SEC1 P-256 public point.
   (def p256-decode-public ((wire str)) -> (? P256Point)
@@ -391,44 +336,10 @@
                              pp))))
           nil (make-p256point (str x) (str y) "1")))))
 
-  ;; Parse one canonical positive DER INTEGER and return its value and next offset.
-  (def- der-positive-integer ((s str) (off i64) (end i64)) -> (? (pair str i64))
-    (if (or (fx> (fx+ off 2) end) (not (fx= (byte s off) 2))) nil
-      (let* ((n (byte s (fx+ off 1))) (start (fx+ off 2)) (next (fx+ start n)))
-        (if (or (fx= n 0) (fx>= n 128) (fx> next end)
-                (not (fx= (fxand (byte s start) 128) 0))
-                (and (fx> n 1) (fx= (byte s start) 0)
-                     (fx= (fxand (byte s (fx+ start 1)) 128) 0)))
-          nil (cons (str (x509c/bytes->uint (sub s start next))) next)))))
-
-  ;; Parse a strict ECDSA-Sig-Value SEQUENCE containing exactly canonical r and s.
-  (def- ecdsa-der-rs ((sig str)) -> (? (pair str str))
-    (if (or (fx< (len sig) 6) (not (fx= (byte sig 0) 48))
-            (not (fx= (byte sig 1) (fx- (len sig) 2))) (fx>= (len sig) 128)) nil
-      (let ((r (der-positive-integer sig 2 (len sig))))
-        (if (null r) nil
-          (let ((s (der-positive-integer sig (cdr r) (len sig))))
-            (if (or (null s) (not (fx= (cdr s) (len sig)))) nil
-              (cons (car r) (car s))))))))
-
-  ;; Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
+  ;; Verify ASN.1 DER ECDSA-P256-SHA256. crypto_p256 takes only 65-byte uncompressed SEC1 keys here (the one TLS 1.3
+  ;; form) and does the strict canonical DER decode, the point and 1 <= r, s < n checks, and the field-VM verification.
   (def ecdsa-p256-verify-impl ((public-key str) (msg str) (signature str)) -> bool
-    (let ((q (p256-decode-public public-key)) (rs (ecdsa-der-rs signature)))
-      (if (or (null q) (null rs)) nil
-        (let ((pn 115792089210356248762697446949407573529996955224135760342422259061068512044369)
-              (r (int (car rs)))
-              (s (int (cdr rs))))
-          (if (or (<= r 0) (>= r pn) (<= s 0) (>= s pn)) nil
-            (let* ((w (x509c/mod-pow (mod s pn) (- pn 2) pn))
-                   (z (x509c/bytes->uint (sha256 msg)))
-                   (u1 (mod (* z w) pn)) (u2 (mod (* r w) pn))
-                   (g (make-p256point
-                        "48439561293906451759052585252797914202762949526041747995844080717082404635286"
-                        "36134250956749795798585127919587881956611106672985015071877198253568414405109" "1"))
-                   (rpoint (p256-add (p256-mul-loop (str u1) g (p256-infinity))
-                             (p256-mul-loop (str u2) q (p256-infinity)))))
-              (and (not (= (int (p256point-z rpoint)) 0))
-                   (= (mod (int (p256-affine-x rpoint)) pn) r))))))))
+    (p256/verify-p256-sec1-der public-key (sha256 msg) signature))
 
   ;; A usable P-256 private scalar is exactly 32 big-endian bytes encoding 1 <= d < n, checked branch-free on fixed
   ;; radix-2^52 limbs by x509_crypto (no BigInt conversion of the secret; only the accept bit is released).
