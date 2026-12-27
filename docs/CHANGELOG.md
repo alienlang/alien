@@ -21,6 +21,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   Typed Alien-S. The C callback owns platform calls, synchronization, and allocation. On x86-64 with GCC `-O2`, the C
   object's code goes from 4,638 to 3,918 bytes, and the new leaf object adds 1,650 bytes, so the pair is 930 bytes
   larger. A two-thread test now checks that the leaf's atomic adds keep every update, which ThreadSanitizer cannot see there.
+- Two ml_mobile test suites pass again: the runtime suite's main function is split so that it meets the 150-line limit, and the
+  speech suite's poison check builds on hosts that have GCC but no Clang.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S
