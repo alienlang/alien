@@ -139,6 +139,11 @@
     "         (c-ra (oenv/otel-config-from-env-map (put (map) \"OTEL_RESOURCE_ATTRIBUTES\" \"service.name=from-attr\")))\n"
     "         (ok-ra (match c-ra ((res/Err _) nil) ((res/Ok cfg)\n"
     "                  (equal (find-attr (pw/otelresource-attrs (oenv/otel-config-resource cfg)) 0 \"service.name\") \"from-attr\"))))\n"
+    "         ;; Resource keys are percent-decoded too; header keys stay literal W3C Baggage tokens.\n"
+    "         (ok-pctkey (and (equal (oenv/otel-parse-resource-attrs \"service%2Ename=svc,a%2Cb%3Dc=v%2Cw\")\n"
+    "                                (res/Ok (list (cons \"service.name\" \"svc\") (cons \"a,b=c\" \"v,w\"))))\n"
+    "                         (equal (oenv/otel-parse-env-headers \"x%2Dauth=tok\") (res/Ok (list (cons \"x%2dauth\" \"tok\"))))\n"
+    "                         (err-is (oenv/otel-parse-resource-attrs \"a%2=v\") \"malformed-percent-encoding\")))\n"
     "         ;; Explicit OTEL_SERVICE_NAME=unknown_service MUST override OTEL_RESOURCE_ATTRIBUTES service.name!\n"
     "         (c-unk (oenv/otel-config-from-env-map\n"
     "                  (put (put (map) \"OTEL_SERVICE_NAME\" \"unknown_service\") \"OTEL_RESOURCE_ATTRIBUTES\" \"service.name=from-attr\")))\n"
@@ -195,7 +200,7 @@
     "                      (err-is (ohttp/otel-http-parse-url \"http://[127.0.0.1]:4318\" \"/v1/traces\") \"invalid-ipv6-host\")\n"
     "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"https://127.0.0.1:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"https-requires-pinned-key\")\n"
     "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"http://collector.example.com:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"unsupported-otlp-http-host\"))))\n"
-    "    (and ok-env ok-ra ok-unk ok-prog ok-smug ok-pb-wt ok-rat ok-url (test-pure-clamps-and-unix-codec))))\n"
+    "    (and ok-env ok-ra ok-pctkey ok-unk ok-prog ok-smug ok-pb-wt ok-rat ok-url (test-pure-clamps-and-unix-codec))))\n"
     "(def main () -> i64 (if (test-headers-and-ratios) 0 1))\n"))
 
 ;; Run Test 1.
