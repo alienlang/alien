@@ -1,0 +1,935 @@
+;;; Synthetic AMPK packages and sampler-oracle vectors for the text runtime suite.
+
+(module runtime.suite_fixtures
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ref_layout :as rl)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_sample :as rs)
+  (import ml_mobile.ref_speech :as rsp)
+  (import ml_mobile.tok_unicode :as tu)
+  (export emit-runtime-fixtures check-sampler-hostile)
+
+  ;; ---- Deterministic PRNG & synthetic weight builders ----
+
+  ;; Deterministic 32-bit LCG step.
+  (def- lcg ((st i64)) -> i64 (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+  ;; Emit n f32 values as little-endian bytes from LCG state; returns (bytes . next-state).
+  (def- gen-f32-bytes ((n i64) (scale f64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= n 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (v (f64* (f64 (fx- (fxand (fxshr s1 16) 255) 128)) scale))
+             (bits (rn/f32-bits v)))
+        (gen-f32-bytes (fx- n 1) scale s1 (cons (ad/le32 bits) acc)))))
+
+  ;; Emit n constant f32 values.
+  (def- const-f32-bytes ((n i64) (val f64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat (reverse acc)) (const-f32-bytes (fx- n 1) val (cons (ad/le32 (rn/f32-bits val)) acc))))
+
+  ;; Emit n f16 values from LCG state.
+  (def- gen-f16-bytes ((n i64) (scale f64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= n 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (v (f64* (f64 (fx- (fxand (fxshr s1 16) 255) 128)) scale))
+             (h (rn/f32-to-f16-bits v)))
+        (gen-f16-bytes (fx- n 1) scale s1 (cons (ad/le16 h) acc)))))
+
+  ;; Emit n Q8_0 blocks (34 B each) from LCG state.
+  (def- gen-q8-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= nblk 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (sc (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.002))
+             (h (rn/f32-to-f16-bits sc))
+             (qres (gen-q-bytes 32 s1 nil)))
+        (gen-q8-blocks (fx- nblk 1) (cdr qres) (cons (cat (ad/le16 h) (car qres)) acc)))))
+
+  ;; Emit n Q4_0 blocks (18 B each) from LCG state.
+  (def- gen-q4-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= nblk 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (sc (f64* (f64 (fx+ (fxand (fxshr s1 16) 15) 1)) 0.015))
+             (h (rn/f32-to-f16-bits sc))
+             (qres (gen-q-bytes 16 s1 nil)))
+        (gen-q4-blocks (fx- nblk 1) (cdr qres) (cons (cat (ad/le16 h) (car qres)) acc)))))
+
+  ;; Emit k pseudo-random bytes.
+  (def- gen-q-bytes ((k i64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= k 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let ((s1 (lcg st)))
+        (gen-q-bytes (fx- k 1) s1 (cons (bytes-byte (fxand (fxshr s1 24) 255)) acc)))))
+
+  ;; Build a valid 256-byte TOKENIZER section for family `fam` (1=Llama, 2=Qwen2/3, 3=SmolLM2)
+  ;; carrying the pinned Unicode category range table.
+  (def- build-byte-tokenizer ((fam i64)) -> str
+    (let* ((nr (if (fx<= fam 3) (tu/unicode-range-count) 0))
+           (rb (if (fx<= fam 3) (tu/unicode-ranges-bytes) ""))
+           (hdr (bytes-concat (list (ad/le32 fam) (ad/le32 256) (ad/le32 0) (ad/le32 nr)
+                                    (ad/le32 256) (ad/le32 0) (ad/le32 0) (ad/le32 0))))
+           (tab (tok-tab-loop 0 nil))
+           (blob (tok-blob-loop 0 nil)))
+      (cat hdr (cat tab (cat rb blob)))))
+
+  ;; Token table entries for byte tokens 0..255.
+  (def- tok-tab-loop ((i i64) (acc (list str))) -> str
+    (if (fx>= i 256)
+      (bytes-concat (reverse acc))
+      (tok-tab-loop (fx+ i 1) (cons (cat (ad/le32 i) (cat (ad/le32 1) (ad/le32 0))) acc))))
+
+  ;; Token blob bytes 0..255.
+  (def- tok-blob-loop ((i i64) (acc (list str))) -> str
+    (if (fx>= i 256) (bytes-concat (reverse acc)) (tok-blob-loop (fx+ i 1) (cons (bytes-byte i) acc))))
+
+  ;; Llama tokenizer with all byte tokens, one merge (a, b) -> 256 "ab", and 257 "abc" with no merge path, so
+  ;; tokenizing "abc" only reaches 257 through the whole-vocabulary index the loader builds.
+  (def- build-merge-tokenizer () -> str
+    (bytes-concat
+      (list (bytes-concat (list (ad/le32 1) (ad/le32 258) (ad/le32 1) (ad/le32 (tu/unicode-range-count))
+                                (ad/le32 261) (ad/le32 0) (ad/le32 0) (ad/le32 0)))
+            (tok-tab-loop 0 nil)
+            (bytes-concat (list (ad/le32 256) (ad/le32 2) (ad/le32 0) (ad/le32 258) (ad/le32 3) (ad/le32 0)
+                                (ad/le32 97) (ad/le32 98) (ad/le32 256) (ad/le32 0)))
+            (tu/unicode-ranges-bytes) (tok-blob-loop 0 nil) "ababc")))
+
+  ;; Build deterministic RoPE cos/sin tables for tmax rows x half cols (exact unit vectors via (1, 0) / (0.8, 0.6) cycle).
+  (def- build-rope-tables ((tmax i64) (half i64)) -> (pair str str)
+    (let ((c-vals (list 1.0 0.8 0.6 0.0 -0.6 -0.8 -1.0 -0.6))
+          (s-vals (list 0.0 0.6 0.8 1.0 0.8 0.6 0.0 -0.8)))
+      (cons (rope-loop tmax half 0 0 c-vals nil) (rope-loop tmax half 0 0 s-vals nil))))
+
+  ;; Fill RoPE table bytes.
+  (def- rope-loop ((tmax i64) (half i64) (r i64) (c i64) (vals (list f64)) (acc (list str))) -> str
+    (cond
+      ((fx>= r tmax) (bytes-concat (reverse acc)))
+      ((fx>= c half) (rope-loop tmax half (fx+ r 1) 0 vals acc))
+      (t (let ((v (nth-f64 vals (fxand (fx+ r c) 7))))
+           (rope-loop tmax half r (fx+ c 1) vals (cons (ad/le32 (rn/f32-bits v)) acc))))))
+
+  ;; Index f64 list.
+  (def- nth-f64 ((xs (list f64)) (i i64)) -> f64
+    (if (fx<= i 0) (car xs) (nth-f64 (cdr xs) (fx- i 1))))
+
+  ;; Helper: view targeting a tensor (bit 31 set) or buffer.
+  (def- tview ((tid i64) (stride i64) (rb i64) (rows i64)) -> af/AmpkView
+    (af/make-ampkview (fxor tid 2147483648) 0 0 stride rb rows))
+
+  ;; Helper: row-mode-n buffer view at offset 0.
+  (def- bview ((bid i64) (rb i64)) -> af/AmpkView
+    (af/make-ampkview bid 1 0 rb rb 0))
+
+  ;; Emit n Q4_K super-blocks (144 B each: f16 d, f16 dmin, u8 scales[12], u8 qs[128]) from LCG state.
+  (def- gen-q4k-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= nblk 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (hd (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 7) 1)) 0.0004)))
+             (s2 (lcg s1))
+             (hm (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s2 16) 7) 1)) 0.0002)))
+             (body (gen-q-bytes 140 s2 nil)))
+        (gen-q4k-blocks (fx- nblk 1) (cdr body) (cons (cat (ad/le16 hd) (cat (ad/le16 hm) (car body))) acc)))))
+
+  ;; Emit n Q6_K super-blocks (210 B each: u8 ql[128], u8 qh[64], i8 scales[16], f16 d) from LCG state.
+  (def- gen-q6k-blocks ((nblk i64) (st i64) (acc (list str))) -> (pair str i64)
+    (if (fx<= nblk 0)
+      (cons (bytes-concat (reverse acc)) st)
+      (let* ((s1 (lcg st))
+             (hd (rn/f32-to-f16-bits (f64* (f64 (fx+ (fxand (fxshr s1 16) 7) 1)) 0.0002)))
+             (body (gen-q-bytes 208 s1 nil)))
+        (gen-q6k-blocks (fx- nblk 1) (cdr body) (cons (cat (car body) (ad/le16 hd)) acc)))))
+
+  ;; ---- Package A: 1-layer Llama-style synthetic transformer (F16 KV, layout-1 or layout-2 Q4_0/Q8_0, fused RoPE,
+  ;; SWIGLU) ----
+  (def- build-llama-pkg ((lay i64)) -> str
+    (let* ((emb-p (gen-q8-blocks 256 101 nil))
+           (norm1 (const-f32-bytes 32 1.0 nil))
+           (wq0 (gen-q4-blocks 128 (cdr emb-p) nil))
+           (wq1 (if (fx= lay 2) (rl/pack-layout2-q4-0 (car wq0) 128 1) (rl/pack-layout1-q4-0 (car wq0) 128 1)))
+           (wk0 (gen-q8-blocks 64 (cdr wq0) nil))
+           (wk1 (if (fx= lay 2) (rl/pack-layout2-q8-0 (car wk0) 64 1) (rl/pack-layout1-q8-0 (car wk0) 64 1)))
+           (wv0 (gen-q4-blocks 64 (cdr wk0) nil))
+           (qnorm (const-f32-bytes 32 1.0 nil))
+           (knorm (const-f32-bytes 32 1.0 nil))
+           (rope (build-rope-tables 80 16))
+           (wo0 (gen-q8-blocks (fx* 32 4) (cdr wv0) nil))
+           (wo1 (if (fx= lay 2) (rl/pack-layout2-q8-0 (car wo0) 32 4) (rl/pack-layout1-q8-0 (car wo0) 32 4)))
+           (norm2 (const-f32-bytes 32 1.0 nil))
+           (wgu (gen-q4-blocks 128 (cdr wo0) nil))
+           (wd0 (gen-q4-blocks (fx* 32 2) (cdr wgu) nil))
+           (wd1 (if (fx= lay 2) (rl/pack-layout2-q4-0 (car wd0) 32 2) (rl/pack-layout1-q4-0 (car wd0) 32 2)))
+           (normf (const-f32-bytes 32 1.0 nil))
+           (wlog (gen-q8-blocks 256 (cdr wd0) nil))
+           (tspecs
+            (list
+              (af/make-ampktensor 8 0 (list 32 256) 0 (car emb-p) "")         ;; 0: emb [256, 32] Q8_0 l0
+              (af/make-ampktensor 0 0 (list 32) 0 norm1 "")                   ;; 1: rmsnorm1 w [32]
+              (af/make-ampktensor 2 lay (list 32 128) 0 (car wq1) (cdr wq1))  ;; 2: wq [128, 32] Q4_0 l1/l2
+              (af/make-ampktensor 8 lay (list 32 64) 0 (car wk1) (cdr wk1))   ;; 3: wk [64, 32] Q8_0 l1/l2
+              (af/make-ampktensor 2 0 (list 32 64) 0 (car wv0) "")            ;; 4: wv [64, 32] Q4_0 l0
+              (af/make-ampktensor 0 0 (list 32) 0 qnorm "")                   ;; 5: q head norm [32]
+              (af/make-ampktensor 0 0 (list 32) 0 knorm "")                   ;; 6: k head norm [32]
+              (af/make-ampktensor 0 0 (list 16 80) 0 (car rope) "")           ;; 7: cos [80, 16]
+              (af/make-ampktensor 0 0 (list 16 80) 0 (cdr rope) "")           ;; 8: sin [80, 16]
+              (af/make-ampktensor 8 lay (list 128 32) 0 (car wo1) (cdr wo1))  ;; 9: wo [32, 128] Q8_0 l1/l2
+              (af/make-ampktensor 0 0 (list 32) 0 norm2 "")                   ;; 10: rmsnorm2 w [32]
+              (af/make-ampktensor 2 0 (list 32 128) 0 (car wgu) "")           ;; 11: w_gate_up [128, 32] Q4_0 l0
+              (af/make-ampktensor 2 lay (list 64 32) 0 (car wd1) (cdr wd1))   ;; 12: w_down [32, 64] Q4_0 l1/l2
+              (af/make-ampktensor 0 0 (list 32) 0 normf "")                   ;; 13: rmsnorm_f w [32]
+              (af/make-ampktensor 8 0 (list 32 256) 0 (car wlog) "")))        ;; 14: lm_head [256, 32] Q8_0 l0
+           (bufs
+            (list
+              (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+              (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+              (af/make-ampkbuffer nil 1577408 1024 6) (af/make-ampkbuffer nil 1578432 320 6)
+              (af/make-ampkbuffer nil 1578752 4096 6) (af/make-ampkbuffer nil 1582848 2048 6)
+              (af/make-ampkbuffer nil 1584896 2048 6) (af/make-ampkbuffer nil 1586944 1152 6)
+              (af/make-ampkbuffer nil 1588096 1024 6) (af/make-ampkbuffer nil 1589120 4096 6)
+              (af/make-ampkbuffer nil 1593216 576 6)))
+           (reg-sz 1593792)
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                        (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+           (views
+            (list
+              (tview 0 34 34 256) (tview 1 128 128 1) (tview 2 0 0 128) (tview 3 0 0 64)
+              (tview 4 18 18 64) (tview 5 128 128 1) (tview 6 128 128 1) (tview 7 64 64 80)
+              (tview 8 64 64 80) (tview 9 0 0 32) (tview 10 128 128 1) (tview 11 18 18 128)
+              (tview 12 0 0 32) (tview 13 128 128 1) (tview 14 34 34 256)
+              (bview 0 4) (bview 5 128) (bview 6 36) (bview 7 512) (bview 8 256)
+              (bview 9 256) (bview 10 144) (bview 11 128) (bview 12 512) (bview 13 72)))
+           (eps-bits (rn/f32-bits 1.0e-5))
+           (sc-bits (rn/f32-bits 0.17677669529663687))
+           (ops
+            (list
+              (af/make-ampkop 1 0 (list 0 15 16) nil 0 0)
+              (af/make-ampkop 2 1 (list 16 1 17) (list 32) eps-bits 0)
+              (af/make-ampkop 6 0 (list 2 17 18) nil 0 0)
+              (af/make-ampkop 6 0 (list 3 17 19) nil 0 0)
+              (af/make-ampkop 6 0 (list 4 17 20) nil 0 0)
+              (af/make-ampkop 4 0 (list 18 5) (list 4) eps-bits 0)
+              (af/make-ampkop 4 0 (list 19 6) (list 2) eps-bits 0)
+              (af/make-ampkop 18 0 (list 18 7 8) (list 4 1) 0 0)
+              (af/make-ampkop 19 8 (list 19 20 7 8) (list 0) 0 0)
+              (af/make-ampkop 20 0 (list 18 18) (list 0 0) sc-bits 0)
+              (af/make-ampkop 5 1 (list 18 21) (list 128) 0 0)
+              (af/make-ampkop 6 0 (list 9 21 22) nil 0 0)
+              (af/make-ampkop 7 0 (list 16 22 16) (list 32) 0 0)
+              (af/make-ampkop 2 1 (list 16 10 17) (list 32) eps-bits 0)
+              (af/make-ampkop 6 0 (list 11 17 23) nil 0 0)
+              (af/make-ampkop 10 1 (list 23 24) (list 64) 0 0)
+              (af/make-ampkop 6 0 (list 12 24 22) nil 0 0)
+              (af/make-ampkop 7 0 (list 16 22 16) (list 32) 0 0)
+              (af/make-ampkop 2 0 (list 16 13 16) (list 32) eps-bits 0)
+              (af/make-ampkop 21 0 (list 16 14) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section reg-sz bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 4) (cons 56 2) (cons 60 32)
+                         (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                         (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 eps-bits))
+                   reg-sz ""))
+           (tok-sec (build-byte-tokenizer 1))
+           (extras (list (af/make-ampkextra 99 6 "OPT_BEFORE_WEIGHTS_12345" nil)
+                         (af/make-ampkextra 100 6 "OPT_AFTER_WEIGHTS_67890" t)))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-llama-w1" meta tspecs plan mp tok-sec extras))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack llama pkg: " (cdr pkg))))))
+
+  ;; ---- Package D: 1-layer K-quant Llama transformer (emb=256, ffn=256, Q6_K emb/logits, Q4_K proj, A8_256, L0 or L3)
+  ;; ----
+  (def- build-kquant-pkg ((lay i64)) -> str
+    (let* ((emb0 (gen-q6k-blocks 256 401 nil))
+           (emb3 (rl/pack-layout3-q6-k (car emb0) 256 1))
+           (norm1 (const-f32-bytes 256 1.0 nil))
+           (wq0 (gen-q4k-blocks 256 (cdr emb0) nil))
+           (wq3 (rl/pack-layout3-q4-k (car wq0) 256 1))
+           (wk0 (gen-q4k-blocks 128 (cdr wq0) nil))
+           (wk3 (rl/pack-layout3-q4-k (car wk0) 128 1))
+           (wv0 (gen-q4k-blocks 128 (cdr wk0) nil))
+           (wv3 (rl/pack-layout3-q4-k (car wv0) 128 1))
+           (rope (build-rope-tables 80 32))
+           (wo0 (gen-q4k-blocks 256 (cdr wv0) nil))
+           (wo3 (rl/pack-layout3-q4-k (car wo0) 256 1))
+           (norm2 (const-f32-bytes 256 1.0 nil))
+           (wgu0 (gen-q4k-blocks 512 (cdr wo0) nil))
+           (wgu3 (rl/pack-layout3-q4-k (car wgu0) 512 1))
+           (wd0 (gen-q4k-blocks 256 (cdr wgu0) nil))
+           (wd3 (rl/pack-layout3-q4-k (car wd0) 256 1))
+           (normf (const-f32-bytes 256 1.0 nil))
+           (l3 (fx= lay 3))
+           (tspecs
+            (list
+              (af/make-ampktensor 14 lay (list 256 256) 0 (if l3 (car emb3) (car emb0)) (if l3 (cdr emb3) ""))
+              (af/make-ampktensor 0 0 (list 256) 0 norm1 "")
+              (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wq3) (car wq0)) (if l3 (cdr wq3) ""))
+              (af/make-ampktensor 12 lay (list 256 128) 0 (if l3 (car wk3) (car wk0)) (if l3 (cdr wk3) ""))
+              (af/make-ampktensor 12 lay (list 256 128) 0 (if l3 (car wv3) (car wv0)) (if l3 (cdr wv3) ""))
+              (af/make-ampktensor 0 0 (list 32 80) 0 (car rope) "")
+              (af/make-ampktensor 0 0 (list 32 80) 0 (cdr rope) "")
+              (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wo3) (car wo0)) (if l3 (cdr wo3) ""))
+              (af/make-ampktensor 0 0 (list 256) 0 norm2 "")
+              (af/make-ampktensor 12 lay (list 256 512) 0 (if l3 (car wgu3) (car wgu0)) (if l3 (cdr wgu3) ""))
+              (af/make-ampktensor 12 lay (list 256 256) 0 (if l3 (car wd3) (car wd0)) (if l3 (cdr wd3) ""))
+              (af/make-ampktensor 0 0 (list 256) 0 normf "")))
+           (bufs
+            (list
+              (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+              (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+              (af/make-ampkbuffer nil 1577408 8192 6) (af/make-ampkbuffer nil 1585600 2240 6)
+              (af/make-ampkbuffer nil 1587840 8192 6) (af/make-ampkbuffer nil 1596032 4096 6)
+              (af/make-ampkbuffer nil 1600128 4096 6) (af/make-ampkbuffer nil 1604224 2240 6)
+              (af/make-ampkbuffer nil 1606464 8192 6) (af/make-ampkbuffer nil 1614656 16384 6)
+              (af/make-ampkbuffer nil 1631040 2240 6)))
+           (reg-sz 1633280)
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                        (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+           (q6s (if l3 0 210))
+           (q4s (if l3 0 144))
+           (views
+            (list
+              (tview 0 q6s q6s 256) (tview 1 1024 1024 1) (tview 2 q4s q4s 256) (tview 3 q4s q4s 128)
+              (tview 4 q4s q4s 128) (tview 5 128 128 80) (tview 6 128 128 80) (tview 7 q4s q4s 256)
+              (tview 8 1024 1024 1) (tview 9 q4s q4s 512) (tview 10 q4s q4s 256) (tview 11 1024 1024 1)
+              (bview 0 4) (bview 5 1024) (bview 6 276) (bview 7 1024) (bview 8 512)
+              (bview 9 512) (bview 10 276) (bview 11 1024) (bview 12 2048) (bview 13 276)))
+           (eps-bits (rn/f32-bits 1.0e-5))
+           (sc-bits (rn/f32-bits 0.125))
+           (ops
+            (list
+              (af/make-ampkop 1 0 (list 0 12 13) nil 0 0)
+              (af/make-ampkop 2 2 (list 13 1 14) (list 256) eps-bits 0)
+              (af/make-ampkop 6 0 (list 2 14 15) nil 0 0)
+              (af/make-ampkop 6 0 (list 3 14 16) nil 0 0)
+              (af/make-ampkop 6 0 (list 4 14 17) nil 0 0)
+              (af/make-ampkop 18 0 (list 15 5 6) (list 4 1) 0 0)
+              (af/make-ampkop 19 8 (list 16 17 5 6) (list 0) 0 0)
+              (af/make-ampkop 20 0 (list 15 15) (list 0 0) sc-bits 0)
+              (af/make-ampkop 5 2 (list 15 18) (list 256) 0 0)
+              (af/make-ampkop 6 0 (list 7 18 19) nil 0 0)
+              (af/make-ampkop 7 0 (list 13 19 13) (list 256) 0 0)
+              (af/make-ampkop 2 2 (list 13 8 14) (list 256) eps-bits 0)
+              (af/make-ampkop 6 0 (list 9 14 20) nil 0 0)
+              (af/make-ampkop 10 2 (list 20 21) (list 256) 0 0)
+              (af/make-ampkop 6 0 (list 10 21 19) nil 0 0)
+              (af/make-ampkop 7 0 (list 13 19 13) (list 256) 0 0)
+              (af/make-ampkop 2 0 (list 13 11 13) (list 256) eps-bits 0)
+              (af/make-ampkop 21 0 (list 13 0) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section reg-sz bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 256) (cons 48 256) (cons 52 4) (cons 56 2) (cons 60 64)
+                         (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                         (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 eps-bits))
+                   reg-sz ""))
+           (tok-sec (build-byte-tokenizer 1))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-kquant-w2" meta tspecs plan mp tok-sec nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack kquant pkg: " (cdr pkg))))))
+
+  ;; Build an n x n F32 identity matrix in row-major order.
+  (def- f32-ident ((n i64) (r i64) (c i64) (acc (list str))) -> str
+    (cond
+      ((fx>= r n) (bytes-concat (reverse acc)))
+      ((fx>= c n) (f32-ident n (fx+ r 1) 0 acc))
+      (t (f32-ident n r (fx+ c 1) (cons (ad/le32 (if (fx= r c) 1065353216 0)) acc)))))
+
+  ;; Convert byte list to binary string.
+  (def- bs->str ((bs (list i64)) (acc (list str))) -> str
+    (if (null bs) (bytes-concat (reverse acc)) (bs->str (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+  ;; Repeat byte b n times as binary string.
+  (def- rep-byte ((n i64) (b i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat (reverse acc)) (rep-byte (fx- n 1) b (cons (bytes-byte b) acc))))
+
+  ;; Set byte at index idx in a binary string.
+  (def- patch-str ((s str) (ps (list (pair i64 i64)))) -> str
+    (if (null ps)
+      s
+      (let ((idx (car (car ps))) (v (cdr (car ps))))
+        (patch-str (cat (sub s 0 idx) (cat (bytes-byte v) (sub s (fx+ idx 1) (len s)))) (cdr ps)))))
+
+  ;; Build EMBED(golden Q4_K or Q6_K, Layout 3) -> KV_WRITE + ATTN(to scratch b5) -> LOGITS(F32 identity on b4)
+  ;; package to verify dequant_row_k end-to-end while satisfying all 7 plan predicates.
+  (def- build-kquant-embed-pkg ((q6 bool)) -> str
+    (let* ((blk
+            (if q6
+              (let* ((ql (patch-str (rep-byte 128 0 nil)
+                                    (list (cons 0 49) (cons 32 66) (cons 16 117) (cons 48 134)
+                                          (cons 65 185) (cons 97 202) (cons 81 253) (cons 113 14))))
+                     (qh (patch-str (rep-byte 64 170 nil)
+                                    (list (cons 0 228) (cons 16 27) (cons 33 177) (cons 49 78))))
+                     (scs (bs->str (list 1 254 3 252 5 250 7 248 9 246 11 244 13 242 15 240) nil)))
+                (cat ql (cat qh (cat scs (ad/le16 15360)))))
+              (let* ((hdr (bs->str (list 0 60 0 56 65 130 195 68 133 198 71 136 21 38 55 72) nil))
+                     (qs (patch-str (rep-byte 128 0 nil) (list (cons 0 33) (cons 32 67) (cons 64 101) (cons 96 135)))))
+                (cat hdr qs))))
+           (emb-raw (cat blk (rep-byte (fx* 255 (len blk)) 0 nil)))
+           (pk (if q6 (rl/pack-layout3-q6-k emb-raw 256 1) (rl/pack-layout3-q4-k emb-raw 256 1)))
+           (id256 (f32-ident 256 0 0 nil))
+           (tspecs (list (af/make-ampktensor (if q6 14 12) 3 (list 256 256) 0 (car pk) (cdr pk))
+                         (af/make-ampktensor 0 0 (list 256 256) 0 id256 "")))
+           (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 64 6)
+                       (af/make-ampkbuffer t 1152 3104 6) (af/make-ampkbuffer nil 4288 8192 6)
+                       (af/make-ampkbuffer nil 12480 8192 6)))
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+           (views (list (tview 0 0 0 256) (tview 1 1024 1024 256) (bview 0 4) (bview 4 1024)
+                        (af/make-ampkview 4 1 0 1024 512 0) (bview 5 1024)))
+           (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                      (af/make-ampkop 19 0 (list 4 4) (list 0) 0 0)
+                      (af/make-ampkop 20 0 (list 3 5) (list 0 0) (rn/f32-bits 0.125) 0)
+                      (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 4)) views ops))
+           (mp (af/memplan-section 20672 bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 6) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 6)
+                         (cons 36 1) (cons 44 256) (cons 48 256) (cons 52 4) (cons 56 2) (cons 60 64)
+                         (cons 64 256) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                         (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                   20672 ""))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-kquant-emb" meta tspecs plan mp "" nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack kquant emb oracle: " (cdr pkg))))))
+
+  ;; Build minimal vocab=261 (261 % 8 = 5 -> 3 padding rows) EMBED -> KV_WRITE + ATTN(b5) -> LOGITS(b4) package.
+  (def- build-pad261-pkg ((lay i64)) -> str
+    (let* ((emb (gen-q8-blocks 261 777 nil))
+           (w0 (gen-q8-blocks 261 (cdr emb) nil))
+           (w2 (rl/pack-layout2-q8-0 (car w0) 261 1))
+           (l2 (fx= lay 2))
+           (tspecs (list (af/make-ampktensor 8 0 (list 32 261) 0 (car emb) "")
+                         (af/make-ampktensor 8 lay (list 32 261) 0 (if l2 (car w2) (car w0)) (if l2 (cdr w2) ""))))
+           (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1044 6) (af/make-ampkbuffer t 1152 64 6)
+                       (af/make-ampkbuffer t 1216 3165 6) (af/make-ampkbuffer nil 4416 1024 6)
+                       (af/make-ampkbuffer nil 5440 1024 6)))
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3)))
+           (views (list (tview 0 34 34 261) (tview 1 (if l2 0 34) (if l2 0 34) 261)
+                        (bview 0 4) (bview 4 128) (bview 5 128)))
+           (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                      (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
+                      (af/make-ampkop 20 0 (list 3 4) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                      (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 4)) views ops))
+           (mp (af/memplan-section 6464 bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 6) (cons 20 4) (cons 24 1) (cons 28 4) (cons 32 5)
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                         (cons 64 261) (cons 68 16) (cons 72 8) (cons 76 1) (cons 80 1)
+                         (cons 84 (rn/f32-bits 500000.0)) (cons 172 4) (cons 176 (rn/f32-bits 1.0e-5)))
+                   6464 ""))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-pad261" meta tspecs plan mp "" nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack pad261: " (cdr pkg))))))
+
+  ;; ---- Package B: Q8_0 KV + half-split RoPE + biased F16 MATMUL + LAYERNORM + GELU + F32 LOGITS ----
+  (def- build-q8kv-pkg () -> str
+    (let* ((emb-p (gen-f16-bytes (fx* 256 32) 0.01 303 nil))
+           (lnw (const-f32-bytes 32 1.0 nil))
+           (lnb (const-f32-bytes 32 0.05 nil))
+           (wq (gen-f16-bytes (fx* 64 32) 0.01 (cdr emb-p) nil))
+           (bq (const-f32-bytes 64 0.02 nil))
+           (wk (gen-f16-bytes (fx* 32 32) 0.01 (cdr wq) nil))
+           (wv (gen-f16-bytes (fx* 32 32) 0.01 (cdr wk) nil))
+           (rope (build-rope-tables 80 16))
+           (wo (gen-f16-bytes (fx* 32 64) 0.01 (cdr wv) nil))
+           (wlog (gen-f32-bytes (fx* 256 32) 0.01 (cdr wo) nil))
+           (tspecs
+            (list
+              (af/make-ampktensor 1 0 (list 32 256) 0 (car emb-p) "")
+              (af/make-ampktensor 0 0 (list 32) 0 lnw "")
+              (af/make-ampktensor 0 0 (list 32) 0 lnb "")
+              (af/make-ampktensor 1 0 (list 32 64) 0 (car wq) "")
+              (af/make-ampktensor 0 0 (list 64) 0 bq "")
+              (af/make-ampktensor 1 0 (list 32 32) 0 (car wk) "")
+              (af/make-ampktensor 1 0 (list 32 32) 0 (car wv) "")
+              (af/make-ampktensor 0 0 (list 16 80) 0 (car rope) "")
+              (af/make-ampktensor 0 0 (list 16 80) 0 (cdr rope) "")
+              (af/make-ampktensor 1 0 (list 64 32) 0 (car wo) "")
+              (af/make-ampktensor 0 0 (list 32 256) 0 (car wlog) "")))
+           (bufs
+            (list
+              (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+              (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+              (af/make-ampkbuffer nil 1577408 1024 6) (af/make-ampkbuffer nil 1578432 1024 6)
+              (af/make-ampkbuffer nil 1579456 2048 6) (af/make-ampkbuffer nil 1581504 1024 6)
+              (af/make-ampkbuffer nil 1582528 1024 6)))
+           (reg-sz 1583552)
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                        (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+           (views
+            (list
+              (tview 0 64 64 256) (tview 1 128 128 1) (tview 2 128 128 1) (tview 3 64 64 64)
+              (tview 4 256 256 1) (tview 5 64 64 32) (tview 6 64 64 32) (tview 7 64 64 80)
+              (tview 8 64 64 80) (tview 9 128 128 32) (tview 10 128 128 256)
+              (bview 0 4) (bview 5 128) (bview 6 128) (bview 7 256) (bview 8 128) (bview 9 128)))
+           (eps-bits (rn/f32-bits 1.0e-5))
+           (sc-bits (rn/f32-bits 0.17677669529663687))
+           (ops
+            (list
+              (af/make-ampkop 1 0 (list 0 11 12) nil 0 0)
+              (af/make-ampkop 3 4 (list 12 1 13 2) (list 32) eps-bits 0)
+              (af/make-ampkop 6 4 (list 3 13 14 4) nil 0 0)
+              (af/make-ampkop 6 0 (list 5 13 15) nil 0 0)
+              (af/make-ampkop 6 0 (list 6 13 16) nil 0 0)
+              (af/make-ampkop 18 0 (list 14 7 8) (list 2 2) 0 0)
+              (af/make-ampkop 18 0 (list 15 7 8) (list 1 2) 0 0)
+              (af/make-ampkop 19 0 (list 15 16) (list 0) 0 0)
+              (af/make-ampkop 20 0 (list 14 14) (list 0 0) sc-bits 0)
+              (af/make-ampkop 6 0 (list 9 14 13) nil 0 0)
+              (af/make-ampkop 11 0 (list 13 13) (list 32 1) 0 0)
+              (af/make-ampkop 7 0 (list 12 13 12) (list 32) 0 0)
+              (af/make-ampkop 21 0 (list 12 10) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section reg-sz bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 2) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 2) (cons 56 1) (cons 60 32)
+                         (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 8) (cons 80 2)
+                         (cons 84 (rn/f32-bits 1000000.0)) (cons 172 8) (cons 176 eps-bits))
+                   reg-sz ""))
+           (tok-sec (build-byte-tokenizer 2))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-q8kv-w1" meta tspecs plan mp tok-sec nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack q8kv pkg: " (cdr pkg))))))
+
+  ;; Decode row `r` of an F16 matrix byte string (cols elements) into exact binary32 floats.
+  (def- f16-mat-row ((bs str) (r i64) (cols i64) (c i64) (acc (list f64))) -> (list f64)
+    (if (fx>= c cols)
+      (reverse acc)
+      (let* ((off (fx* 2 (fx+ (fx* r cols) c)))
+             (h (fxor (byte bs off) (fxshl (byte bs (fx+ off 1)) 8))))
+        (f16-mat-row bs r cols (fx+ c 1) (cons (rn/f16-bits-to-f32 h) acc)))))
+
+  ;; Decode row `r` of an F32 matrix byte string (cols elements) into binary32 floats.
+  (def- f32-mat-row ((bs str) (r i64) (cols i64) (c i64) (acc (list f64))) -> (list f64)
+    (if (fx>= c cols)
+      (reverse acc)
+      (let ((off (fx* 4 (fx+ (fx* r cols) c))))
+        (f32-mat-row bs r cols (fx+ c 1) (cons (rn/f32-from-bits (ad/u32 bs off)) acc)))))
+
+  ;; Compute mat @ x for rows x cols F16 (is-f16=t) or F32 (is-f16=nil) weight matrix via rn/dot-f32.
+  (def- ref-mv-rows ((bs str) (is-f16 bool) (rows i64) (cols i64) (x (list f64)) (r i64) (acc (list f64))) -> (list f64)
+    (if (fx>= r rows)
+      (reverse acc)
+      (let ((row (if is-f16 (f16-mat-row bs r cols 0 nil) (f32-mat-row bs r cols 0 nil))))
+        (ref-mv-rows bs is-f16 rows cols x (fx+ r 1) (cons (rn/dot-f32 row x) acc)))))
+
+  ;; Collect K and V projected rows for the 68 prompt tokens (i*17 + 3) % 256, plus final x[67].
+  (def- gqa5-ref-kv ((emb str) (wk str) (wv str) (i i64) (ks (list (list f64))) (vs (list (list f64))) (xlast (list f64)))
+    -> (pair (list f64) (pair (list (list f64)) (list (list f64))))
+    (if (fx>= i 68)
+      (cons xlast (cons (reverse ks) (reverse vs)))
+      (let* ((tok (fxmod (fx+ (fx* i 17) 3) 256))
+             (xi (f16-mat-row emb tok 32 0 nil))
+             (ki (ref-mv-rows wk t 64 32 xi 0 nil))
+             (vi (ref-mv-rows wv t 64 32 xi 0 nil)))
+        (gqa5-ref-kv emb wk wv (fx+ i 1) (cons ki ks) (cons vi vs) xi))))
+
+  ;; Pack float list as little-endian f32 bytes.
+  (def- fs->le32-bytes ((xs (list f64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (fs->le32-bytes (cdr xs) (cons (ad/le32 (rn/f32-bits (car xs))) acc))))
+
+  ;; Format 32-bit unsigned integer as 8 lowercase hex characters.
+  (def- gqa5-hex8 ((u i64) (sh i64) (acc (list str))) -> str
+    (if (fx< sh 0)
+      (bytes-concat (reverse acc))
+      (let ((d (fxand (fxshr u sh) 15)))
+        (gqa5-hex8 u (fx- sh 4) (cons (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+  ;; Compute 16-hex-digit XXH64 of float list matching rt_runtime_alien.aln logits-hash-checked.
+  (def- ref-logits-hash ((xs (list f64))) -> str
+    (let* ((bs (fs->le32-bytes xs nil))
+           (d (bytes-xxh64 bs 0 (len bs) 0))
+           (lo (mod d 4294967296))
+           (hi (mod (/ (- d lo) 4294967296) 4294967296)))
+      (cat (gqa5-hex8 hi 28 nil) (gqa5-hex8 lo 28 nil))))
+
+  ;; ---- Package GQA5: 1-layer multi-chunk GQA (heads=10, kv_heads=2 -> qpk=5, hd=32, vis=68 across 2 tiles) ----
+  ;; Exercises full 4-head chunk (qi0=0..3) AND partial 2nd chunk (qi0=4) for kv-fmt=1 (F16) or 8 (Q8_0).
+  ;; Returns (pkg-bytes . pure-alien-ref-prefill68-logits-hash).
+  (def- build-gqa5-pkg ((kv-fmt i64)) -> (pair str str)
+    (let* ((seed (if (fx= kv-fmt 1) 701 809))
+           (emb-p (gen-f16-bytes (fx* 256 32) 0.01 seed nil))
+           (wq (gen-f16-bytes (fx* 320 32) 0.01 (cdr emb-p) nil))
+           (wk (gen-f16-bytes (fx* 64 32) 0.01 (cdr wq) nil))
+           (wv (gen-f16-bytes (fx* 64 32) 0.01 (cdr wk) nil))
+           (wo (gen-f16-bytes (fx* 32 320) 0.01 (cdr wv) nil))
+           (wlog (gen-f32-bytes (fx* 256 32) 0.01 (cdr wo) nil))
+           (tspecs
+            (list
+              (af/make-ampktensor 1 0 (list 32 256) 0 (car emb-p) "")
+              (af/make-ampktensor 1 0 (list 32 320) 0 (car wq) "")
+              (af/make-ampktensor 1 0 (list 32 64) 0 (car wk) "")
+              (af/make-ampktensor 1 0 (list 32 64) 0 (car wv) "")
+              (af/make-ampktensor 1 0 (list 320 32) 0 (car wo) "")
+              (af/make-ampktensor 0 0 (list 32 256) 0 (car wlog) "")))
+           (bufs
+            (list
+              (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+              (af/make-ampkbuffer t 1408 3104 6) (af/make-ampkbuffer t 4544 1572864 6)
+              (af/make-ampkbuffer nil 1577408 1024 6) (af/make-ampkbuffer nil 1578432 10240 6)
+              (af/make-ampkbuffer nil 1588672 2048 6) (af/make-ampkbuffer nil 1590720 2048 6)
+              (af/make-ampkbuffer nil 1592768 1024 6)))
+           (reg-sz 1593792)
+           (roles (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2)
+                        (af/make-ampkrole 11 3) (af/make-ampkrole 12 4)))
+           (views
+            (list
+              (tview 0 64 64 256) (tview 1 64 64 320) (tview 2 64 64 64)
+              (tview 3 64 64 64) (tview 4 640 640 32) (tview 5 128 128 256)
+              (bview 0 4) (bview 5 128) (bview 6 1280) (bview 7 256) (bview 8 256) (bview 9 128)))
+           (sc-val 0.17677669529663687)
+           (sc-bits (rn/f32-bits sc-val))
+           (ops
+            (list
+              (af/make-ampkop 1 0 (list 0 6 7) nil 0 0)
+              (af/make-ampkop 6 0 (list 1 7 8) nil 0 0)
+              (af/make-ampkop 6 0 (list 2 7 9) nil 0 0)
+              (af/make-ampkop 6 0 (list 3 7 10) nil 0 0)
+              (af/make-ampkop 19 0 (list 9 10) (list 0) 0 0)
+              (af/make-ampkop 20 0 (list 8 8) (list 0 0) sc-bits 0)
+              (af/make-ampkop 6 0 (list 4 8 11) nil 0 0)
+              (af/make-ampkop 21 0 (list 11 5) nil 0 0)))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section reg-sz bufs roles))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 10) (cons 56 2) (cons 60 32)
+                         (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 kv-fmt) (cons 80 1)
+                         (cons 84 (rn/f32-bits 500000.0)) (cons 172 8) (cons 176 (rn/f32-bits 1.0e-5)))
+                   reg-sz ""))
+           (tok-sec (build-byte-tokenizer 1))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-gqa5-w2" meta tspecs plan mp tok-sec nil)))
+           (kvp (gqa5-ref-kv (car emb-p) (car wk) (car wv) 0 nil nil nil))
+           (q67 (ref-mv-rows (car wq) t 320 32 (car kvp) 0 nil))
+           (kvc (rsp/ref-cross-kv (car (cdr kvp)) (cdr (cdr kvp)) 2 32 kv-fmt))
+           (ar (rsp/ref-cross-attn (list q67) (car (cdr kvc)) (cdr (cdr kvc)) 10 2 32 kv-fmt sc-val))
+           (op67 (ref-mv-rows (car wo) t 32 320 (car (cdr ar)) 0 nil))
+           (lg67 (ref-mv-rows (car wlog) nil 256 32 op67 0 nil)))
+      (if (and (car pkg) (fx= (car kvc) 0) (fx= (car ar) 0))
+        (cons (cdr pkg) (ref-logits-hash lg67))
+        (error (cat "failed to pack/ref gqa5 pkg: " (if (car pkg) "ref error" (cdr pkg)))))))
+
+  ;; Minimal text buffers; Qwen2's tokenizer fixture adds one persistent scratch slot.
+  (def- small-text-buffers ((tok bool)) -> (list af/AmpkBuffer)
+    (append (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 320 6)
+                  (af/make-ampkbuffer t 1408 3104 6))
+            (if tok
+              (list (af/make-ampkbuffer t 4544 1572864 6) (af/make-ampkbuffer nil 1577408 1024 6))
+              (list (af/make-ampkbuffer nil 4544 1024 6)))))
+
+  ;; The four base text roles plus the scratch role when a tokenizer is present.
+  (def- small-text-roles ((tok bool)) -> (list af/AmpkRole)
+    (append (list (af/make-ampkrole 1 0) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3))
+            (if tok (list (af/make-ampkrole 12 4)) nil)))
+
+  ;; Embed one exceptional F32 value at row 0, element 0; all other elements stay finite.
+  (def- small-text-embed ((first i64)) -> str
+    (cat (cat (ad/le32 first) (const-f32-bytes 31 0.1 nil)) (const-f32-bytes (fx* 255 32) 0.1 nil)))
+
+  ;; Assemble the tiny text fixture, with optional RMSNORM/GELU ops or malformed META/tokenizer.
+  (def- build-small-text-pkg ((name str) (failure str) (emb str) (op sym) (bad-meta (? (pair i64 i64))) (tok bool)) -> str
+    (let* ((norm (eq op 'norm))
+           (gelu (eq op 'gelu))
+           (hidden (if norm 4 3))
+           (log-id (if norm 2 1))
+           (nw (if norm (const-f32-bytes 32 1.0 nil) ""))
+           (wlog (const-f32-bytes (fx* 256 32) 0.01 nil))
+           (tspecs (cons (af/make-ampktensor 0 0 (list 32 256) 0 emb "")
+                         (if norm
+                           (list (af/make-ampktensor 0 0 (list 32) 0 nw "") (af/make-ampktensor 0 0 (list 32 256) 0 wlog
+                               ""))
+                           (list (af/make-ampktensor 0 0 (list 32 256) 0 wlog "")))))
+           (bufs (small-text-buffers tok))
+           (roles (small-text-roles tok))
+           (reg-sz (if tok 1578432 5568))
+           (views (if norm (list (tview 0 128 128 256) (tview 1 128 128 1) (tview 2 128 128 256) (bview 0 4) (bview 4
+               128))
+                            (list (tview 0 128 128 256) (tview 1 128 128 256) (bview 0 4) (bview (if tok 5 4) 128))))
+           ;; The activation fixtures evaluate epsilon before building their plans; the other fixtures use it only in
+           ;; META.
+           (early-eps (if (or norm gelu) (rn/f32-bits 1.0e-5) 0))
+           (sc-bits (rn/f32-bits 0.17677669529663687))
+           (embed-op (af/make-ampkop 1 0 (list 0 (if norm 3 2) hidden) nil 0 0))
+           (act (cond (norm (list (af/make-ampkop 2 0 (list 4 1 4) (list 32) early-eps 0)))
+                      (gelu (list (af/make-ampkop 11 0 (list 3 3) (list 32 1) 0 0)))
+                      (t nil)))
+           (ops (cons embed-op (append act (list (af/make-ampkop 19 0 (list hidden hidden) (list 0) 0 0)
+                                                 (af/make-ampkop 20 0 (list hidden hidden) (list 0 0) sc-bits 0)
+                                                 (af/make-ampkop 21 0 (list hidden log-id) nil 0 0)))))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section reg-sz bufs roles))
+           (eps-bits (if (or norm gelu) early-eps (rn/f32-bits 1.0e-5)))
+           ;; count=1, entry (key, off=16, len=4), payload u32(val).
+           (tail (if (null bad-meta) ""
+                   (bytes-concat (list (ad/le32 1) (ad/le32 (car bad-meta)) (ad/le32 16) (ad/le32 4) (ad/le32 (cdr
+                       bad-meta))))))
+           (arch (if tok 2 1))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 arch) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                         (cons 64 256) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 arch)
+                         (cons 84 (rn/f32-bits 10000.0)) (cons 172 4) (cons 176 eps-bits))
+                   reg-sz tail))
+           (pkg (af/pack-ampk-full (af/make-ampkspec name meta tspecs plan mp (if tok (build-byte-tokenizer 1) "") nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack " failure " pkg: " (cdr pkg))))))
+
+  ;; Tiny Llama package with the merge tokenizer and a valid META tail naming 257 as an EOS id. Opening it runs
+  ;; the META tail and loaded-section validators and builds the uint32_t vocabulary index in the model slab.
+  (def- build-merge-pkg () -> str
+    (let* ((tspecs (list (af/make-ampktensor 0 0 (list 32 258) 0 (const-f32-bytes (fx* 258 32) 0.1 nil) "")
+                         (af/make-ampktensor 0 0 (list 32 258) 0 (const-f32-bytes (fx* 258 32) 0.01 nil) "")))
+           (bufs (list (af/make-ampkbuffer t 0 32 6) (af/make-ampkbuffer t 64 1032 6)
+                       (af/make-ampkbuffer t 1152 320 6) (af/make-ampkbuffer t 1472 3129 6)
+                       (af/make-ampkbuffer t 4608 1572864 6) (af/make-ampkbuffer nil 1577472 1024 6)))
+           (roles (small-text-roles t))
+           (views (list (tview 0 128 128 258) (tview 1 128 128 258) (bview 0 4) (bview 5 128)))
+           (ops (list (af/make-ampkop 1 0 (list 0 2 3) nil 0 0)
+                      (af/make-ampkop 19 0 (list 3 3) (list 0) 0 0)
+                      (af/make-ampkop 20 0 (list 3 3) (list 0 0) (rn/f32-bits 0.17677669529663687) 0)
+                      (af/make-ampkop 21 0 (list 3 1) nil 0 0)))
+           (tail (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 4) (ad/le32 257))))
+           (meta (af/meta-section
+                   (list (cons 0 1) (cons 4 1) (cons 16 (len bufs)) (cons 20 (len roles))
+                         (cons 24 1) (cons 28 (len ops)) (cons 32 (len views))
+                         (cons 36 1) (cons 44 32) (cons 48 64) (cons 52 1) (cons 56 1) (cons 60 32)
+                         (cons 64 258) (cons 68 80) (cons 72 8) (cons 76 1) (cons 80 1)
+                         (cons 84 (rn/f32-bits 10000.0)) (cons 164 1) (cons 172 4)
+                         (cons 176 (rn/f32-bits 1.0e-5)))
+                   1578496 tail))
+           (plan (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+           (mp (af/memplan-section 1578496 bufs roles))
+           (pkg (af/pack-ampk-full (af/make-ampkspec "test-merges" meta tspecs plan mp (build-merge-tokenizer) nil))))
+      (if (car pkg) (cdr pkg) (error (cat "failed to pack merge pkg: " (cdr pkg))))))
+
+  ;; Row 0 of EMBED holds qNaN; row 1 is finite.
+  (def- build-nan-pkg () -> str
+    (build-small-text-pkg "test-nan-w1" "nan" (small-text-embed 2143289344) 'none nil nil))
+
+  ;; Package with Qwen2 arch=2 paired with Llama tokenizer family=1 (rejected at open by ampk_validate_tokenizer).
+  (def- build-bad-tok-pkg () -> str
+    (build-small-text-pkg "test-badtok" "bad-tok" (const-f32-bytes (fx* 256 32) 0.1 nil) 'none nil t))
+
+  ;; Text package whose META variable tail has one u32 record (key . val): key 3 (EOS ids) holding the
+  ;; out-of-range id 256 == vocab, or Whisper key 5 (EOT) holding a valid id, which no text package may carry.
+  (def- build-bad-tail-pkg ((key i64) (val i64)) -> str
+    (build-small-text-pkg "test-badtail" "bad-tail" (const-f32-bytes (fx* 256 32) 0.1 nil) 'none (cons key val) nil))
+  ;; Package triggering RMSNORM var+eps overflow to +inf (row 0 holds finite 2^64 = 0x5F800000).
+  (def- build-norm-ovf-pkg () -> str
+    (build-small-text-pkg "test-normovf" "norm-ovf" (small-text-embed 1602224128) 'norm nil nil))
+
+  ;; Package triggering GELU tanh inner cube overflow to +inf (row 0 holds finite 2^44 = 0x55800000).
+  (def- build-gelu-ovf-pkg () -> str
+    (build-small-text-pkg "test-geluovf" "gelu-ovf" (small-text-embed 1434451968) 'gelu nil nil))
+
+  ;; ---- Sampler oracle vector generator using lib/ml_mobile/ref_sample.aln ----
+
+  ;; Format integer as 8-char lowercase hex.
+  (def- hex32 ((u i64)) -> str (hex32-loop u 7 nil))
+
+  ;; Hex digit loop.
+  (def- hex32-loop ((u i64) (nib i64) (acc (list str))) -> str
+    (if (fx< nib 0)
+      (bytes-concat (reverse acc))
+      (let* ((d (fxand (fxshr u (fx* nib 4)) 15)) (hx "0123456789abcdef"))
+        (hex32-loop u (fx- nib 1) (cons (sub hx d (fx+ d 1)) acc)))))
+
+  ;; Format one sampler test vector line computed by `rs/sample-step` (supporting full 64-bit Philox pos).
+  (def- fmt-sample-case ((logits (list f64)) (mask (? (list bool))) (hist (list i64))
+                         (temp f64) (top-k i64) (top-p f64) (min-p f64) (rp f64)
+                         (s-lo i64) (s-hi i64) (pos-lo i64) (pos-hi i64)) -> str
+    (let* ((r-logits (map-r32 logits))
+           (exp (rs/sample-step r-logits mask hist temp top-k top-p min-p rp s-lo s-hi pos-lo pos-hi))
+           (hdr (string-join
+                  (list "CASE" (str (len r-logits)) (if (null mask) "0" "1") (str (len hist))
+                        (str temp) (str top-k) (str top-p) (str min-p) (str rp)
+                        (str s-lo) (str s-hi) (str pos-lo) (str pos-hi) (str (car exp)) (str (cdr exp)))
+                  " "))
+           (lhex (string-join (map-f32-hex r-logits) " "))
+           (mstr (if (null mask) "" (cat " " (string-join (map-bool-01 mask) " "))))
+           (hstr (if (null hist) "" (cat " " (string-join (map-int-str hist) " ")))))
+      (cat hdr (cat " " (cat lhex (cat mstr hstr))))))
+
+  ;; Narrow each f64 in list to exact binary32 value (so C and Alien see bit-identical logits).
+  (def- map-r32 ((xs (list f64))) -> (list f64)
+    (if (null xs) nil (cons (rn/r32 (car xs)) (map-r32 (cdr xs)))))
+
+  ;; Format binary32 bit pattern of each f64 in list.
+  (def- map-f32-hex ((xs (list f64))) -> (list str)
+    (if (null xs) nil (cons (hex32 (rn/f32-bits (car xs))) (map-f32-hex (cdr xs)))))
+
+  ;; Format bool list as "1"/"0".
+  (def- map-bool-01 ((xs (list bool))) -> (list str)
+    (if (null xs) nil (cons (if (car xs) "1" "0") (map-bool-01 (cdr xs)))))
+
+  ;; Format i64 list as decimal strings.
+  (def- map-int-str ((xs (list i64))) -> (list str)
+    (if (null xs) nil (cons (str (car xs)) (map-int-str (cdr xs)))))
+
+  ;; Build a pseudo-random logits vector of length n.
+  (def- rand-logits ((n i64) (st i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx<= n 0)
+      (cons (reverse acc) st)
+      (let* ((s1 (lcg st)) (v (f64* (f64 (fx- (fxand (fxshr s1 16) 1023) 512)) 0.03)))
+        (rand-logits (fx- n 1) s1 (cons v acc)))))
+
+  ;; Generate 60 diverse sampler oracle vectors and write them to `path`.
+  (def- write-sampler-vectors ((path str)) -> i64 (!fs)
+    (let* ((tie (list 2.0 3.0 3.0 1.0 3.0 -1.0 0.0 -5.0))
+           (eq10 (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0))
+           (wide (list -1000.0 -100.0 0.0 10.0 100.0 1000.0))
+           (r1 (rand-logits 32 777 nil))
+           (r2 (rand-logits 64 (cdr r1) nil))
+           (r3 (rand-logits 128 (cdr r2) nil))
+           (r4 (rand-logits 2048 (cdr r3) nil))
+           (nan-v (f64/ 0.0 0.0))
+           (pinf-v (f64/ 1.0 0.0))
+           (ninf-v (f64/ -1.0 0.0))
+           (all-false (list nil nil nil nil nil nil nil nil))
+           (half-mask (list nil t nil t t nil nil t))
+           (fixed
+            (list
+              ;; Non-finite eligible logits -> AMPK_ERR_NONFINITE (5), masked non-finite ignored, post-heap fast-skip NaN,
+              ;; and large-vocab O(1)-stack sort
+              (fmt-sample-case (list 1.0 nan-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
+              (fmt-sample-case (list 1.0 pinf-v 2.0) nil nil 0.8 0 0.9 0.1 1.0 1 0 0 0)
+              (fmt-sample-case (list 1.0 ninf-v 2.0) nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case (list 3.0 2.0 1.0 0.0 nan-v 0.5) nil nil 0.8 2 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case (list nan-v 1.0 pinf-v 2.0) (list nil t nil t) nil 0.8 0 0.9 0.05 1.0 7 3 1 0)
+              (fmt-sample-case (car r4) nil nil 0.8 64 0.9 0.05 1.1 19 23 5 0)
+              ;; Greedy + ties favoring lowest id + repetition penalty on positive/negative/duplicate history
+              (fmt-sample-case tie nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil (list 1 1 1) 0.0 0 1.0 0.0 1.5 1 0 0 0)
+              (fmt-sample-case tie nil (list 1 2 4) 0.0 0 1.0 0.0 2.0 1 0 0 0)
+              (fmt-sample-case (list -2.0 -1.0 -1.5 -3.0) nil (list 1 1) 0.0 0 1.0 0.0 2.0 1 0 0 0)
+              ;; Masked & all-masked
+              (fmt-sample-case tie all-false nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie half-mask nil 0.0 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie half-mask (list 1) 0.8 0 0.9 0.05 1.2 42 99 7 0)
+              ;; 64-bit Philox counter high word (pos >= 2^32)
+              (fmt-sample-case tie nil nil 0.8 0 1.0 0.0 1.0 42 99 7 1)
+              (fmt-sample-case tie nil nil 0.8 0 1.0 0.0 1.0 42 99 7 123456)
+              ;; 10 equal logits top_p rounding edge case (Section 7.7 step 5)
+              (fmt-sample-case eq10 nil nil 1.0 0 1.0 0.0 1.0 12345 67890 0 0)
+              (fmt-sample-case eq10 nil nil 1.0 0 0.9999999999999999 0.0 1.0 12345 67890 1 0)
+              (fmt-sample-case eq10 nil nil 1.0 0 0.5 0.0 1.0 12345 67890 2 0)
+              ;; Tiny & large temperatures + wide logits (exp underflow to +0)
+              (fmt-sample-case wide nil nil 0.001 0 1.0 0.0 1.0 9 8 3 0)
+              (fmt-sample-case wide nil nil 100.0 0 1.0 0.0 1.0 9 8 4 0)
+              (fmt-sample-case wide nil (list 5) 0.5 3 0.95 0.1 10.0 9 8 5 0)
+              ;; Invalid parameter rejections (AMPK_ERR_ARG = 1)
+              (fmt-sample-case tie nil nil 0.0005 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 101.0 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil -0.5 0 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 -1 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 9 1.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 0 0.0 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 0 1.1 0.0 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 0 1.0 1.1 1.0 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 0.9 1 0 0 0)
+              (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 10.1 1 0 0 0)))
+           (swept (append (sweep-sample (car r1) 0 15) (append (sweep-sample (car r2) 15 15) (sweep-sample (car r3) 30
+               15))))
+           (all (append fixed swept))
+           (body (cat "COUNT " (cat (str (len all)) (cat "\n" (cat (string-join all "\n") "\n"))))))
+      (write-file path body)
+      (len all)))
+
+  ;; Generate n swept sampler cases across temperatures, top_k, top_p, min_p, rp, 64-bit seeds and positions.
+  (def- sweep-sample ((logits (list f64)) (base i64) (rem i64)) -> (list str)
+    (if (fx<= rem 0)
+      nil
+      (let* ((k (fx+ base rem))
+             (temps (list 0.0 0.001 0.3 0.7 1.0 2.5 100.0))
+             (tks (list 0 1 5 16))
+             (tps (list 1.0 0.9 0.5 0.1))
+             (mps (list 0.0 0.01 0.1 0.5))
+             (rps (list 1.0 1.15 2.0 5.0))
+             (temp (nth-f64 temps (fxmod k 7)))
+             (tk (nth-i64 tks (fxmod (fx/ k 7) 4)))
+             (tp (nth-f64 tps (fxmod (fx/ k 3) 4)))
+             (mp (nth-f64 mps (fxmod (fx/ k 5) 4)))
+             (rp (nth-f64 rps (fxmod (fx/ k 2) 4)))
+             (hist (list (fxmod k (len logits)) (fxmod (fx* k 3) (len logits)) (fxmod k (len logits))))
+             (s-lo (fxand (fx* k 2654435761) 4294967295))
+             (s-hi (fxand (fx* (fx+ k 17) 2246822519) 4294967295)))
+        (cons (fmt-sample-case logits nil hist temp tk tp mp rp s-lo s-hi (fx* k 13) (fxmod k 3))
+              (sweep-sample logits base (fx- rem 1))))))
+
+  ;; Index i64 list.
+  (def- nth-i64 ((xs (list i64)) (i i64)) -> i64 (if (fx<= i 0) (car xs) (nth-i64 (cdr xs) (fx- i 1))))
+  ;; Emit all synthetic runtime fixture packages and sampler vectors into dir; returns (ok . n-vectors).
+  (def emit-runtime-fixtures ((dir str)) -> (pair bool i64) (!io !fs !fs-ro)
+    (let* ((llama-bytes (build-llama-pkg 1))
+           (llama2-bytes (build-llama-pkg 2))
+           (q8kv-bytes (build-q8kv-pkg))
+           (kq0-bytes (build-kquant-pkg 0))
+           (kq3-bytes (build-kquant-pkg 3))
+           (q4e-bytes (build-kquant-embed-pkg nil))
+           (q6e-bytes (build-kquant-embed-pkg t))
+           (p0-bytes (build-pad261-pkg 0))
+           (p2-bytes (build-pad261-pkg 2))
+           (g5f-res (build-gqa5-pkg 1))
+           (g5q-res (build-gqa5-pkg 8))
+           (nan-bytes (build-nan-pkg))
+           (merge-bytes (build-merge-pkg))
+           (btok-bytes (build-bad-tok-pkg))
+           (btail-bytes (build-bad-tail-pkg 3 256))
+           (bwkey-bytes (build-bad-tail-pkg 5 3))
+           (novf-bytes (build-norm-ovf-pkg))
+           (govf-bytes (build-gelu-ovf-pkg))
+           (_w1 (write-file (cat dir "/synth_llama.ampk") llama-bytes))
+           (_w1b (write-file (cat dir "/synth_llama_l2.ampk") llama2-bytes))
+           (_w2 (write-file (cat dir "/synth_q8kv.ampk") q8kv-bytes))
+           (_w2b (write-file (cat dir "/synth_kquant_l0.ampk") kq0-bytes))
+           (_w2c (write-file (cat dir "/synth_kquant_l3.ampk") kq3-bytes))
+           (_w2d (write-file (cat dir "/oracle_q4k_emb.ampk") q4e-bytes))
+           (_w2e (write-file (cat dir "/oracle_q6k_emb.ampk") q6e-bytes))
+           (_w2f (write-file (cat dir "/pad261_l0.ampk") p0-bytes))
+           (_w2g (write-file (cat dir "/pad261_l2.ampk") p2-bytes))
+           (_w2h (write-file (cat dir "/synth_gqa5_f16.ampk") (car g5f-res)))
+           (_w2i (write-file (cat dir "/synth_gqa5_q8.ampk") (car g5q-res)))
+           (_w2j (write-file (cat dir "/gqa5_ref.txt") (cat (cdr g5f-res) (cat "\n" (cat (cdr g5q-res) "\n")))))
+           (_w3 (write-file (cat dir "/synth_nan.ampk") nan-bytes))
+           (_w3b (write-file (cat dir "/synth_merges.ampk") merge-bytes))
+           (_w4 (write-file (cat dir "/bad_tok.ampk") btok-bytes))
+           (_w5 (write-file (cat dir "/bad_tail.ampk") btail-bytes))
+           (_w5b (write-file (cat dir "/bad_tail_wkey.ampk") bwkey-bytes))
+           (_w6 (write-file (cat dir "/norm_ovf.ampk") novf-bytes))
+           (_w7 (write-file (cat dir "/gelu_ovf.ampk") govf-bytes))
+           (nv (write-sampler-vectors (cat dir "/sampler_vectors.txt")))
+           (ok (and (ac/v-ok-p (ac/check-package llama-bytes nil))
+                    (ac/v-ok-p (ac/check-package llama2-bytes nil))
+                    (ac/v-ok-p (ac/check-package q8kv-bytes nil))
+                    (ac/v-ok-p (ac/check-package kq0-bytes nil))
+                    (ac/v-ok-p (ac/check-package kq3-bytes nil))
+                    (ac/v-ok-p (ac/check-package q4e-bytes nil))
+                    (ac/v-ok-p (ac/check-package q6e-bytes nil))
+                    (ac/v-ok-p (ac/check-package p0-bytes nil))
+                    (ac/v-ok-p (ac/check-package p2-bytes nil))
+                    (ac/v-ok-p (ac/check-package (car g5f-res) nil))
+                    (ac/v-ok-p (ac/check-package (car g5q-res) nil))
+                    (ac/v-ok-p (ac/check-package nan-bytes nil))
+                    (ac/v-ok-p (ac/check-package merge-bytes nil)))))
+      (cons ok nv)))
+
+  ;; Build a list of n copies of bool v for sampler mask regression checks.
+  (def- rep-bool-list ((n i64) (v bool) (acc (list bool))) -> (list bool)
+    (if (fx<= n 0) acc (rep-bool-list (fx- n 1) v (cons v acc))))
+
+  ;; Pure regression check for ref_sample: rejects mismatched mask lengths and runs masked V=8192 in O(V).
+  (def check-sampler-hostile () -> i64 !io
+    (let* ((r-short (rs/sample-step (list 1.0 2.0 3.0 4.0) (list t) nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+           (r-long (rs/sample-step (list 1.0 2.0) (list t t t) nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+           (big-l (car (rand-logits 8192 991 nil)))
+           (big-m (rep-bool-list 8192 t nil))
+           (r-big (rs/sample-step big-l big-m nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+           (r-unm (rs/sample-step big-l nil nil 0.0 0 1.0 0.0 1.0 1 0 0 0))
+           (ok (and (fx= (car r-short) 1) (fx= (car r-long) 1)
+                    (fx= (car r-big) 0) (fx= (cdr r-big) (cdr r-unm)))))
+      (if ok 0 (progn (print-err "[FAIL] runtime ref_sample mask-length and O(V) regressions") 1)))))

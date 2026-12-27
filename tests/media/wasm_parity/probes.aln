@@ -1,0 +1,690 @@
+;;; Promoted codec and media probes, pinned digests, and shard inventory.
+
+(module wasm_parity.probes
+  (export gate-sum probe-hex-prelude sha256-hex promoted-probes filter-probes probe-partition-check)
+
+  ;; Returns true iff xs is a nil-terminated proper list (macro-expansion helper).
+  (def- m-proper-list? (xs)
+    (cond ((null xs) t) ((pairp xs) (m-proper-list? (cdr xs))) (t nil)))
+
+  ;; Formats a compile-time `((mod alias) ...)` import spec into a single `(import ...)` string literal.
+  (def- m-imps-str (xs acc)
+    (cond
+      ((null xs) (string-join (reverse acc) ""))
+      ((not (pairp xs)) (error "probe-table: imports must be a proper list"))
+      (t
+       (let ((p (car xs)))
+         (if (and (pairp p) (symbolp (car p)) (car p) (not (eq (car p) t))
+                  (pairp (cdr p)) (symbolp (car (cdr p))) (car (cdr p)) (not (eq (car (cdr p)) t))
+                  (null (cdr (cdr p))))
+           (m-imps-str (cdr xs) (cons (cat "(import " (str (car p)) " :as " (str (car (cdr p))) ")\n") acc))
+           (error "probe-table: each import must be a (module alias) symbol pair"))))))
+
+  ;; Returns true iff s[i..64) consists strictly of lowercase ASCII hex digits [0-9a-f].
+  (def- m-hex64-go? (s i)
+    (if (= i 64)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (>= c 48) (<= c 57)) (and (>= c 97) (<= c 102)))
+          (m-hex64-go? s (+ i 1))
+          nil))))
+
+  ;; Validates and lowers one tagged probe row into `(list tag imps-expr expr digest)`.
+  (def- m-probe-row (row)
+    (if (or (not (pairp row)) (not (m-proper-list? row)))
+      (error "probe-table: row must be a proper list")
+      (let* ((hd (car row))
+             (ex (or (eq hd 'probe-extra) (eq hd 'probe-hex-extra)))
+             (hx (or (eq hd 'probe-hex) (eq hd 'probe-hex-extra))))
+        (cond
+          ((not (or (eq hd 'probe) (eq hd 'probe-hex) ex)) (error (cat "probe-table: unknown row tag " (str hd))))
+          ((not (= (len row) (if ex 6 5))) (error (cat "probe-table: " (str hd) " wrong arity")))
+          (t
+           (let* ((tag (nth 1 row))
+                  (imp-s (m-imps-str (nth 2 row) nil))
+                  (dig (nth (if ex 5 4) row)))
+             (cond
+               ((not (and (stringp tag) (> (len tag) 0))) (error "probe-table: tag must be a non-empty string"))
+               ((not (and (stringp dig) (= (len dig) 64) (m-hex64-go? dig 0)))
+                (error (cat "probe-table: digest must be 64-char lowercase hex for " tag)))
+               (t
+                (list 'list tag
+                      (cond
+                        ((and hx ex) (list 'cat imp-s '(probe-hex-dec-fn) (nth 3 row)))
+                        (hx (list 'cat imp-s '(probe-hex-dec-fn)))
+                        (ex (list 'cat imp-s (nth 3 row)))
+                        (t imp-s))
+                      (nth (if ex 4 3) row) dig)))))))))
+
+  ;; Tail-recursively validates and lowers all probe-table rows in order.
+  (def- m-probe-rows (rows acc)
+    (if (null rows) (reverse acc) (m-probe-rows (cdr rows) (cons (m-probe-row (car rows)) acc))))
+
+  ;; Fail-closed declarative table of Wasm32 parity probes; rejects empty lists, unknown tags, and bad arity/types.
+  (defmacro probe-table (&rest rows)
+    (if (null rows) (error "probe-table: empty row list") (cons 'list (m-probe-rows rows nil))))
+
+  ;; Validates `(stage expr)` rows and builds threaded failure-sum bindings for caller-supplied gensym tot-s.
+  (def- m-gate-binds (tot-s rows acc)
+    (if (null rows)
+      (reverse acc)
+      (let ((row (car rows)))
+        (if (and (pairp row) (m-proper-list? row) (= (len row) 2) (eq (car row) 'stage))
+          (m-gate-binds tot-s (cdr rows) (cons (list tot-s (list '+ tot-s (car (cdr row)))) acc))
+          (error "gate-sum: each row must be (stage expr)")))))
+
+  ;; Evaluates guard once; when 0, runs each `(stage expr)` once in order and returns the summed failure count.
+  (defmacro gate-sum (guard &rest stages)
+    (if (null stages)
+      (error "gate-sum: empty stage list")
+      (let ((g `g#)
+            (tot `tot#))
+        `(let ((,g ,guard))
+           (if (= ,g 0)
+             (let* ((,tot 0) ,@(m-gate-binds tot stages nil)) ,tot)
+             ,g)))))
+  ;; Shared pure SHA-256 lowercase hex + u8-vec freezing helper injected into every probe source.
+  (def probe-hex-prelude () -> str
+    (cat "(def- phex-go ((bs str) (i i64) (n i64) (dig str) (sb !strbuf)) -> str\n"
+         "  (if (fx>= i n) (strbuf-to-str sb)\n"
+         "    (let* ((b (byte bs i))\n"
+         "           ((s1 !strbuf) (strbuf-push-byte! sb (byte dig (fxshr b 4))))\n"
+         "           ((s2 !strbuf) (strbuf-push-byte! s1 (byte dig (fxand b 15)))))\n"
+         "      (phex-go bs (fx+ i 1) n dig s2))))\n"
+         "(def- psha ((s str)) -> str\n"
+         "  (let ((d (sha256 s))) (phex-go d 0 (len d) \"0123456789abcdef\" (strbuf-new 64))))\n"
+         "(def- pu8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))\n"))
+
+  ;; Hex-encodes raw bytes s[i..n) into lowercase ASCII hex for embedding golden fixtures in Wasm probes.
+  (def- bytes-to-hex-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (hi (fxshr b 4))
+             (lo (fxand b 15))
+             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo)))
+             ((s1 !strbuf) (strbuf-push-byte! sb hc)))
+        (bytes-to-hex-go s (fx+ i 1) n (strbuf-push-byte! s1 lc)))))
+
+  ;; Encodes a file's raw bytes as lowercase hex for self-contained wasm32-web/wasi probes.
+  (def- read-hex-fixture ((path str)) -> str !fs-ro
+    (let ((raw (read-file path)))
+      (bytes-to-hex-go raw 0 (len raw) (strbuf-new (fxshl (len raw) 1)))))
+
+  ;; Splits a long lowercase hex string into a multiline (cat "..." ...) Alien expression with <= 512 B literals.
+  (def- split-hex-lit ((hx str) (pos i64) (n i64) (acc (list str))) -> str
+    (if (fx>= pos n)
+      (cat "(cat\n" (string-join (reverse acc) "\n") ")")
+      (let ((end (if (fx< (fx+ pos 512) n) (fx+ pos 512) n)))
+        (split-hex-lit hx end n (cons (cat "  \"" (sub hx pos end) "\"") acc)))))
+
+  ;; Reads a binary fixture and returns an Alien string expression of its lowercase hex.
+  (def- read-hex-expr ((path str)) -> str !fs-ro
+    (let ((hx (read-hex-fixture path)))
+      (if (fx<= (len hx) 512) (cat "\"" hx "\"") (split-hex-lit hx 0 (len hx) nil))))
+
+  ;; Pure hex decoder prelude helper embedded only when a probe needs hex fixtures.
+  (def- probe-hex-dec-fn () -> str
+    (cat "(def- pdec-n ((c i64)) -> i64 (if (fx< c 58) (fx- c 48) (fx- c 87)))\n"
+         "(def- pdec-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str\n"
+         "  (if (fx>= i n) (strbuf-to-str sb)\n"
+         "    (pdec-go s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (pdec-n (byte s i)) 4) (pdec-n (byte s (fx+ i 1))))))))\n"
+         "(def- phex-dec ((s str)) -> str (pdec-go s 0 (len s) (strbuf-new (fxshr (len s) 1))))\n"))
+
+  ;; Returns the 64-character lowercase SHA-256 hex digest of s.
+  (def sha256-hex ((s str)) -> str
+    (bytes-to-hex-go (sha256 s) 0 32 (strbuf-new 64)))
+
+  ;; Minimal 1x1 RGBA8 PNG fixture hex shared across W11 decode probes.
+  (def- png-1x1-hex () -> str
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c63f8cfc0f01f00050001ff89993d1d0000000049454e44ae426082")
+
+  ;; Minimal 3x3 VP8 lossy WebP fixture hex shared across W8 and W14 VP8 decode probes.
+  (def- vp8-3x3-hex () -> str
+    "52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000")
+
+  ;; Synthesizes a compact VP8L predictor+subtract-green RIFF container expression for packed dimension word wh-expr.
+  (def- vp8l-synth-expr ((wh-expr str)) -> str
+    (cat "(cat \"RIFF\" (bytes-u32 26) \"WEBPVP8L\" (bytes-u32 13) "
+         "(bytes-byte 47) (bytes-u32 " wh-expr ") "
+         "(bytes-u32 1145309881) (bytes-byte 20) (sub (bytes-u32 70033) 0 3) (bytes-byte 0))"))
+
+  ;; Builds a 2x2 RGBA8 invalid-input + encode/decode roundtrip probe expression for PNG or WebP lossless.
+  (def- img-rt-probe-expr ((fill str) (p0 str) (ix str) (px str) (enc-fn str) (dec-fn str)) -> str
+    (cat "(let* ((buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 16 " fill ") 0 " p0 ") " ix " " px ") 15 255)) "
+         "(e0 (match (" dec-fn " \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+         "(rt (match (img/image-make 2 2 4 8 buf) ((res/Err e) e) "
+         "((res/Ok im) (match (" enc-fn " im) ((res/Err e) e) "
+         "((res/Ok enc) (match (" dec-fn " enc) ((res/Err e) e) "
+         "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
+         "(bytes-from-tvec (img/image-bytes dec) 0 16)))))))))) "
+         "(cat e0 \"|\" rt))"))
+
+  ;; Builds a compact 2048x1536 (3x repeated) + 4032x3024 (1x) VP8L predictor+subtract-green soak expression for Wasm32.
+  (def- webp-w7-soak-expr () -> str
+    (cat "(let* ((fx-3m " (vp8l-synth-expr "(fxor 2047 (fxor (fxshl 1535 14) (fxshl 1 28)))") ") "
+         "(fx-12m " (vp8l-synth-expr "317968319") ") "
+         "(dec3 (lambda ((acc str)) (match (m/webp-lossless-decode fx-3m) ((res/Err e) (error e)) "
+         "((res/Ok im) (psha (cat acc (str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 12582908)))))))) "
+         "(r3 (dec3 (dec3 (dec3 \"w7soak\")))) "
+         "(r12 (match (m/webp-lossless-decode-opts fx-12m (m/webp-16mp-limits)) ((res/Err e) (error e)) "
+         "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+         "(str (img/image-byte-at im 0)) \":\" (str (img/image-byte-at im 48771068))))))) "
+         "(cat r3 \"|\" r12))"))
+
+  ;; Hex of a 446-byte raw DEFLATE dynamic block containing 15-bit secondary literals and a 43-bit primary-len +
+  ;; secondary-distance match (decodes to 33,034 bytes) for cross-target Wasm32 W4-D parity.
+  (def- w4-sec43-hex () -> str
+    (cat "edfd0190244992244902b1a87924f4ec01000000000000000000000000000000000000000000000000c03f0000000000"
+         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000000000000000000"
+         "d23f36b61e55301a5f5a40cfc28b3f79331b680b337c36a8280c1ca7218c2d0b00000000000000000020000000000000"
+         "000000000000001420b1a87964f5ec01000000000000fcfffffefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfe"
+         "fbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefbfefffffdffffffffff"
+         "ffffffffffffffffffffffffff07"))
+
+  ;; Promoted PNG and WebP lossless codec probes (9 probes).
+  (def- promoted-png-webp-probes () -> (list (list str)) !fs-ro
+    (let ((hx-c11 (read-hex-fixture "tests/data/media/vp8l_cache11_len15.webp"))
+          (hx-p6 (read-hex-fixture "tests/data/media/vp8l_photo_m6.webp"))
+          (hx-pal (read-hex-fixture "tests/data/media/vp8l_colors200.webp"))
+          (hx-t6 (read-hex-fixture "tests/data/media/vp8l_tiles_m6.webp")))
+      (probe-table
+        (probe "png_geom" ((png_geom m))
+          (cat "(cat (str (m/png-expected-bytes 255 128 0 8 0)) \":\" (str (m/png-expected-bytes -1 1 0 8 0)) \":\" "
+               "(str (m/a7-scatter-offset 17 3 2 1 1)) \":\" (str (m/a7-pass-row-start 17 3 2 1)) \":\" "
+               "(str (m/a7-pixel-step 3 2)) \":\" (str (m/paeth 10 20 15)) \":\" (str (m/paeth 0 3 1)))")
+          "39b7b81fa67732cb6c3a95ce127508f08c5618825bb8f53c559776cf4a020502")
+        (probe "png_unfilter" ((result res) (png_unfilter m))
+          (cat "(let* ((r0 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdef\") 0 \"\" nil 6 3)) "
+               "(r1 (m/unfilter-str-row (cat (bytes-byte 4) \"12345678\") 0 \"abcdefgh\" t 8 4)) "
+               "(e1 (m/unfilter-str-row (cat (bytes-byte 1) \"abcdeXYZW\") 0 \"\" nil 5 4))) "
+               "(cat (match r0 ((res/Ok s) s) ((res/Err e) e)) \"|\" "
+               "(match r1 ((res/Ok s) s) ((res/Err e) e)) \"|\" "
+               "(match e1 ((res/Ok s) s) ((res/Err e) e))))")
+          "d11a26ea3714a509783caa66c56ffb3bcdeee59461e810c940914dc22b146e4e")
+        (probe "png_zlib" ((result res) (png_zlib m))
+          "(match (m/png-zlib-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
+          "b4729779a637d6c46b0e5e2a88ac0addd65bc3a31edf5ff568b81840431d1855")
+        (probe "png_filter" ((result res) (png_filter m))
+          "(match (m/png-filter-check-selftest) ((res/Ok n) (cat \"ok:\" (str n))) ((res/Err e) e))"
+          "e7bbf93c3492bf2f7a6c48d937132b807b68ed06cb1731e45c51d33840cacdc4")
+        (probe "png" ((result res) (image img) (png m))
+          (img-rt-probe-expr "42" "11" "5" "99" "m/png-encode" "m/png-decode-image")
+          "cff7f179e95d88e69d3d9dee77b9a373bd0c2f24f71e0c177f586eea60f509e3")
+        (probe "webp_lossless" ((result res) (image img) (webp_lossless m))
+          (img-rt-probe-expr "77" "19" "6" "123" "m/webp-lossless-encode" "m/webp-lossless-decode")
+          "4699d695e35cfa071b69aaa5aca9af62ba6b43dea51e56f7e885774f37318f48")
+        (probe-hex "webp_w7_parity" ((result res) (image img) (webp_lossless m))
+          (cat "(let* ((dec1 (lambda ((hx str)) (match (m/webp-lossless-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok im) (let ((b (img/image-bytes im))) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat (dec1 \"" hx-c11 "\") \"|\" (dec1 \"" hx-p6 "\") \"|\" (dec1 \"" hx-pal "\") \"|\" (dec1 \"" hx-t6 "\")))")
+          "9fc5a009b2aa54fa9f4b06ff224c806aace93496975a27b7716d3a11125c3156")
+        (probe "webp_w7_soak" ((result res) (image img) (webp_lossless m))
+          (webp-w7-soak-expr)
+          "0503b91683e4641a7f7de5277d52a11aafc68d77d9420bbe8c59ca572498f22c")
+        (probe-extra "webp_w9_encode" ((result res) (image img) (image_codec c) (webp_lossless m) (webp_encode we))
+          (cat "(def- mk-g64 ((i i64) (out !u8-vec)) -> u8-vec\n"
+               "  (if (fx>= i 4096) out\n"
+               "    (let* ((y (fxshr i 6)) (x (fxand i 63))\n"
+               "           (r (fxand (fx+ (fx* x 5) (fx* y 3)) 255)) (g (fxand (fx+ (fx* x 3) (fx* y 7)) 255))\n"
+               "           (b (fxand (fx+ x y) 255)) (a (if (fx= (fxand (fx+ x y) 7) 0) 0 255)))\n"
+               "      (mk-g64 (fx+ i 1) (u8-vec-set-u32 out (fxshl i 2) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl a 24)))))))))\n")
+          (cat "(let* ((lim (c/codec-default-limits)) (im (match (img/image-make 64 64 4 8 (mk-g64 0 (u8-vec-make 16384 0))) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(e0 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 0 nil t 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(e4 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 4 nil t 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(e6 (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 6 nil nil 0 0) lim) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(ec (match (m/webp-lossless-encode-with-opts im (m/webp-encode-opts 0 nil t 40 0) lim) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(d0 (match (m/webp-lossless-decode e0) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e)))) "
+               "(d6 (match (m/webp-lossless-decode e6) ((res/Ok d) (psha (bytes-from-tvec (img/image-bytes d) 0 16384))) ((res/Err e) (error e))))) "
+               "(cat (str (we/fib-hash-bucket 4294967295)) \"|\" (psha e0) \"|\" (psha e4) \"|\" (psha e6) \"|\" d0 \"|\" d6 \"|\" ec))")
+          "d75179e6c4cfba65dc51bcb11ed958d611517c2396d561d0691dc9a336b2b12f"))))
+
+  ;; Promoted DEFLATE, VP8 lossy/anim WebP, and streaming deflate codec probes (3 probes).
+  (def- promoted-deflate-vp8-probes () -> (list (list str))
+    (probe-table
+      (probe-hex "deflate_w4_parity" ((result res) (deflate z))
+        (cat "(let* ((c0 (z/crc32 \"123456789\")) (c1 (z/crc32-update -1 \"\")) (c2 (z/crc32-update 4294967297 \"\")) "
+             "(cs (z/crc32-update (z/crc32-update 0 \"12345\") \"6789\")) "
+             "(a0 (z/adler32 \"Wikipedia\")) (a1 (z/adler32-update -1 \"\")) (a2 (z/adler32-update -1 \"Wikipedia\")) "
+             "(as (z/adler32-update (z/adler32-update 1 \"Wiki\") \"pedia\")) "
+             "(g0 (match (z/gzip-compress-opts \"hello\" 6 (z/make-gzipopts \"a\" \"c\" \"x\" 7 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+             "(g1 (match (z/gzip-compress-opts \"world\" 6 (z/make-gzipopts \"b\" \"\" \"\" 9 t)) ((res/Ok s) s) ((res/Err _) \"\"))) "
+             "(gdec (match (z/gzip-decompress-limit (cat g0 g1) 1024) ((res/Ok s) s) ((res/Err e) e))) "
+             "(zdec (match (z/zlib-decompress-limit (z/zlib-compress \"alien-deflate-w4-parity-check-0123456789\") 1024) ((res/Ok s) s) ((res/Err e) e))) "
+             "(s43 (phex-dec \"" (w4-sec43-hex) "\")) "
+             "(zsec (match (z/deflate-decompress-limit s43 65536) ((res/Ok o) (cat (str (len o)) \":\" (psha o))) ((res/Err e) e)))) "
+             "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
+        "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33")
+      (probe-hex-extra "webp_w8_vp8_parity" ((result res) (image img) (image_codec c) (webp w))
+        (cat "(def- w8-cat-frs ((fs (list w/WebpFrame)) (sb !strbuf)) -> str\n"
+             "  (if (null fs) (strbuf-to-str sb)\n"
+             "    (let ((b (img/image-bytes (w/webpframe-image (car fs)))))\n"
+             "      (w8-cat-frs (cdr fs) (strbuf-push-str! (strbuf-push-str! sb (cat (str (w/webpframe-duration-ms (car fs))) \":\")) (bytes-from-tvec b 0 (u8-vec-len b)))))))\n")
+        (cat "(let* ((raw (phex-dec \"" (vp8-3x3-hex) "\")) "
+             "(pal (phex-dec \"52494646d600000057454250565038580a000000100000001f0000000000414c504898000000058504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff8700000000020200000088fe4f00000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f4f8283438e89498586468b8ccc8080c00c0bcb0605c5090e0e000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f0f56503820170000003001009d012a2000010000001400002453ae000000000000\")) "
+             "(ani (phex-dec \"524946464401000057454250565038580a00000012000000030000030000414e494d06000000000000000200414e4d46500000000000000000000300000300000a0000025650384c370000002f03c000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f0128ef0d00414e4d4650000000000000000000010000010000140000015650384c370000002f014000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f014caf0200414e4d46680000000000000000000100000100001e0000005650384c500000002f014000108504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff870000000002020000000808000000202600e01f001800e01f206d8e29e03900c03f\")) "
+             "(dec1 (lambda ((s str)) (match (w/webp-decode s) ((res/Err e) e) "
+             "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))) "
+             "(pr (match (w/webp-probe raw (c/codec-default-limits)) ((res/Err e) e) "
+             "((res/Ok p) (cat (str (w/webpprobe-width p)) \"x\" (str (w/webpprobe-height p)))))) "
+             "(an (match (w/webp-decode-anim ani (w/webp-anim-default-limits)) ((res/Err e) e) "
+             "((res/Ok a) (cat (str (len (w/webpanimation-frames a))) \":\" (str (w/webpanimation-loop-count a)) \":\" (psha (w8-cat-frs (w/webpanimation-frames a) (strbuf-new 256)))))))) "
+             "(cat pr \"|\" (dec1 raw) \"|\" (dec1 pal) \"|\" an))")
+        "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf")
+      (probe-extra "deflate_stream" ((result res) (deflate z) (deflate_stream ds))
+        (cat "(def- ds-probe-drain ((s ds/ZlibStream) (si i64) (so i64) (sb !strbuf) (k i64)) -> str\n"
+             "  (if (fx<= k 0) \"timeout\"\n"
+             "    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))\n"
+             "           (o (ds/zlib-stream-out s1)) (st (ds/zlibstep-status o))\n"
+             "           ((sb1 !strbuf) (if (fx> (ds/zlibstep-produced o) 0) (strbuf-push-str! sb (ds/zlibstep-bytes o)) sb)))\n"
+             "      (cond ((fx= st 1) (strbuf-to-str sb1)) ((fx= st -1) (ds/zlibstep-err-msg o)) (t (ds-probe-drain s1 si so sb1 (fx- k 1)))))))\n"
+             "(def- ds-probe-pat ((n i64) (i i64) (sb !strbuf)) -> str\n"
+             "  (if (fx>= i n) (strbuf-to-str sb) (ds-probe-pat n (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ (fx* i 31) (fxshr i 4)) 255)))))\n")
+        (cat "(let* ((payload \"alien-deflate-stream-wasm32-probe-0123456789-abcdef-0123456789\") "
+             "(zb (z/zlib-compress payload)) (zn (len zb)) (mid (fxshr zn 1)) "
+             "(sl (list (cons 0 1) (cons 1 mid) (cons mid zn))) "
+             "(r-ok (ds-probe-drain (ds/zlib-stream-init-slices zb sl (len payload) 65536 1024 nil) 3 7 (strbuf-new 128) 500)) "
+             "(p32 (ds-probe-pat 32768 0 (strbuf-new 32768))) "
+             "(w32 (cat p32 (sub p32 0 258))) (a32 (adler32-update 1 w32 0 33026)) "
+             "(z32 (cat (bytes-byte 120) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 128) (bytes-byte 255) (bytes-byte 127) p32 "
+             "(bytes-byte 27) (bytes-byte 189) (bytes-byte 255) (bytes-byte 31) (bytes-byte 0) "
+             "(bytes-byte (fxand (fxshr a32 24) 255)) (bytes-byte (fxand (fxshr a32 16) 255)) "
+             "(bytes-byte (fxand (fxshr a32 8) 255)) (bytes-byte (fxand a32 255)))) "
+             "(r-32k (ds-probe-drain (ds/zlib-stream-init z32 0 (len z32) 33026) 4096 13 (strbuf-new 33026) 4000)) "
+             "(ze (z/zlib-compress \"\")) "
+             "((se0 ds/ZlibStream) (ds/zlib-stream-init ze 0 (len ze) 0)) "
+             "((se1 ds/ZlibStream) (ds/zlib-stream-step! se0 64 0)) "
+             "(r-cap (str (ds/zlibstep-status (ds/zlib-stream-out se1)))) "
+             "(r-err (ds-probe-drain (ds/zlib-stream-init (cat zb \"X\") 0 (fx+ zn 1) 128) 3 7 (strbuf-new 128) 500))) "
+             "(cat r-ok \"|\" (if (equal r-32k w32) (cat \"32k:\" (psha r-32k)) (cat \"32k-bad:\" r-32k)) \"|\" r-cap \"|\" r-err))")
+        "1722d11ce4d147bca9b79261c379ecac985e02bfdade93f4f5177970d06bb9ed")))
+
+  ;; Promoted W10 JPEG decode & encode probes (covering jpeg_huff, jpeg_idct, jpeg_color, jpeg_scan, jpeg, jpeg_enc_geom, jpeg_fdct, jpeg_enc).
+  (def- promoted-jpeg-probes () -> (list (list str)) !fs-ro
+    (let ((hx-j256 (read-hex-expr "tests/data/image/jpg_scale_256.jpg"))
+          (hx-jprg (read-hex-expr "tests/data/image/jpg_prog_420.jpg")))
+      (probe-table
+        (probe-hex "jpeg_decode" ((result res) (image img) (jpeg jd))
+          (cat "(let* ((e0 (match (jd/jpeg-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(dec1 (lambda ((hx str)) (match (jd/jpeg-decode (phex-dec hx)) ((res/Err e) (error e)) "
+               "((res/Ok d) (let* ((im (jd/jpegdecoded-image d)) (b (img/image-bytes im))) "
+               "(cat (str (img/image-width im)) \"x\" (str (img/image-height im)) \"x\" (str (img/image-channels im)) \":\" "
+               "(psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))) "
+               "(cat e0 \"|\" (dec1 " hx-j256 ") \"|\" (dec1 " hx-jprg ")))")
+          "819b62958e75952e0e17f139578525eb45b1015da56fcd748e5d2f992ad5124e")
+        (probe-extra "jpeg_encode" ((result res) (image img) (jpeg jd) (jpeg_enc_geom eg) (jpeg_fdct fd) (jpeg_enc je))
+          (cat "(def- je-mk-rgb ((v !u8-vec) (i i64) (n i64)) -> u8-vec\n"
+               "  (if (fx>= i n) v\n"
+               "    (let* ((p (fx/ i 3)) (y (fxshr p 5)) (x (fxand p 31))\n"
+               "           (r (fxand (fx+ 40 (fx* x 6)) 255)) (g (fxand (fx+ 50 (fx* y 7)) 255))\n"
+               "           (b (fxand (fx+ 60 (fx* (fx+ x y) 3)) 255))\n"
+               "           ((v1 !u8-vec) (u8-vec-set v i r)) ((v2 !u8-vec) (u8-vec-set v1 (fx+ i 1) g)))\n"
+               "      (je-mk-rgb (u8-vec-set v2 (fx+ i 2) b) (fx+ i 3) n))))\n")
+          (cat "(let* ((qs (eg/jpeg-enc-qscale 16 75)) "
+               "(ko (eg/jpeg-enc-huff-kraft-ok 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) "
+               "(z0 (i64-vec-ref (fd/zz-to-nat-vec) 1)) "
+               "(im (match (img/image-make 32 24 3 8 (je-mk-rgb (u8-vec-make 2304 0) 0 2304)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+               "(e0 (match (je/jpeg-encode im 0) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+               "(j1 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 nil 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(j2 (match (je/jpeg-encode-opts im (je/jpeg-enc-opts 75 'y420 t 0 65536)) ((res/Ok s) s) ((res/Err e) (error e)))) "
+               "(d1 (match (jd/jpeg-decode j1) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e)))) "
+               "(d2 (match (jd/jpeg-decode j2) ((res/Ok d) (let ((b (img/image-bytes (jd/jpegdecoded-image d)))) (psha (bytes-from-tvec b 0 (u8-vec-len b))))) ((res/Err e) (error e))))) "
+               "(cat (str qs) \":\" (if ko \"1\" \"0\") \":\" (str z0) \"|\" e0 \"|\" (psha j1) \"|\" d1 \"|\" (psha j2) \"|\" d2))")
+          "0cd0026f07575f6915a47161d42e4c96f6f62477aa4416fabf9fa210e54ccd71"))))
+
+  ;; Promoted W5 low-level media primitive, geometry, frame, row, YUV, and LUT probes (6 probes).
+  (def- promoted-media-core-probes () -> (list (list str))
+    (probe-table
+      (probe "r4_primitives" ()
+        (cat "(let* ((a (u8-vec-set (u8-vec-set (u8-vec-make 64 173) 0 250) 31 7)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 64 91) 0 15) 31 200)) "
+             "(o0 (u8-vec-byte-op 0 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o1 (u8-vec-byte-op 1 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o2 (u8-vec-byte-op 2 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o3 (u8-vec-byte-op 3 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o4 (u8-vec-byte-op 4 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(o5 (u8-vec-byte-op 5 (u8-vec-make 64 0) 0 a 0 b 0 64)) "
+             "(lut (u8-vec-set (u8-vec-set (u8-vec-make 256 42) 173 99) 250 11)) "
+             "(ol (u8-vec-lut256 (u8-vec-make 64 0) 0 a 0 lut 64)) "
+             "(os (u8-vec-swizzle4 (u8-vec-make 64 0) 0 a 0 1546 16)) "
+             "(od (u8-vec-deinterleave (u8-vec-make 64 0) 0 16 a 0 4 16)) "
+             "(oi (u8-vec-interleave (u8-vec-make 64 0) 0 od 0 16 4 16)) "
+             "(offs (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 16)) "
+             "(spec (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 12 0) 0 2) 1 16) 2 150) 3 106) 6 1) 7 1) 10 128) 11 8)) "
+             "(om (u8-vec-macc-u8 (u8-vec-make 16 0) 0 od od od od offs spec)) "
+             "(tidx (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 0) 1 1) 2 2) 3 3)) "
+             "(tw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 12288) 1 4096) 2 8192) 3 8192)) "
+             "(toff (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 0) 1 2) 2 4)) "
+             "(hp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 0 2) 1 4) 2 0) 3 32) 4 6)) "
+             "(h0 (u8-vec-resample-h (i32-vec-make 32 0) 0 a 0 tidx tw toff hp)) "
+             "(h1 (u8-vec-resample-h h0 8 b 0 tidx tw toff hp)) "
+             "(h2 (u8-vec-resample-h h1 16 o0 0 tidx tw toff hp)) "
+             "(h3 (u8-vec-resample-h h2 24 o2 0 tidx tw toff hp)) "
+             "(vp (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 9 0) 0 2) 1 2) 2 4) 5 8) 6 0) 7 2097152) 8 22)) "
+             "(ov (u8-vec-resample-v16 (u8-vec-make 16 0) 0 h3 8 tidx tw toff vp))) "
+             "(cat (bytes-from-tvec o0 0 64) (bytes-from-tvec o1 0 64) (bytes-from-tvec o2 0 64) "
+             "(bytes-from-tvec o3 0 64) (bytes-from-tvec o4 0 64) (bytes-from-tvec o5 0 64) "
+             "(bytes-from-tvec ol 0 64) (bytes-from-tvec os 0 64) (bytes-from-tvec oi 0 64) "
+             "(bytes-from-tvec om 0 16) (bytes-from-tvec ov 0 16)))")
+        "5975d98288757012eaf845c46fd25b185dee22d0c7030109a468eb045207f068")
+      (probe "media_geom" ((media_geom m))
+        (cat "(cat (str (m/check-dims-bytes 1920 1080 4 8 4096 4096 16777216 67108864)) \":\" "
+             "(str (m/bilinear-w0 3 1920 1280)) \":\" (str (m/area-overlap 1 2 1920 1280)) \":\" "
+             "(str (m/yuv-ref-r 180 210 0)) \":\" (str (m/yuv-ref-g 180 60 210 2)) \":\" "
+             "(str (m/lut-pos 123 33)) \":\" (str (m/premul-u8 200 128)))")
+        "b4dc51cfee2adee7af6fa4e0b4ad622841805a3e54a236319620e7385168b162")
+      (probe "media_frame" ((result res) (media_frame m))
+        (cat "(let* ((fl (m/frame-default-limits)) (pl (m/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 8 200) 3 128) 7 0)) "
+             "(r (match (m/frame-make-packed 2 1 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/premultiply f fl pl) ((res/Err e) e) "
+             "((res/Ok fp) (let ((e2 (match (m/premultiply fp fl pl) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat (bytes-from-tvec (m/frame-buffer fp 0) 0 8) \"|\" e2)))))))) r)")
+        "82b26f716264103809492ceb3a6a46803997bb86e8e5b4fd37a46ce5f98b0fd5")
+      (probe "media_row" ((result res) (media_frame mf) (media_row m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 8 100) 0 250) 1 50)) "
+             "(g (match (mf/frame-make-packed 2 1 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/rgba-to-gray-frame f fl pl) ((res/Err e) e) "
+             "((res/Ok gf) (bytes-from-tvec (mf/frame-buffer gf 0) 0 2))))))) g)")
+        "30fc9e3356c21227177859ff28b144526d9bcaf9802b1bc19ed5709ca482f8ae")
+      (probe "media_yuv" ((result res) (media_frame mf) (media_yuv m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(by (u8-vec-make 16 180)) (buv (u8-vec-set (u8-vec-make 8 60) 1 210)) "
+             "(f0 (mf/frame-make 4 4 'nv12 (pu8v2 by buv) (vec (mf/plane-make 0 0 4 1 4 4 1) (mf/plane-make 1 0 4 2 2 2 2)) fl))) "
+             "(match f0 ((res/Err e) e) "
+             "((res/Ok f) (let* ((r1 (match (m/yuv-to-rgba f (m/YuvLibyuvBt601) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e))) "
+             "(r2 (match (m/yuv-to-rgba f (m/YuvRef (m/RefBt709Full)) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e)))) "
+             "(cat r1 \"|\" r2)))))")
+        "02d91aee53a7213505672d58f0e0c3efcd4486f648818e50f2e31229a775cba5")
+      (probe "media_lut" ((result res) (media_frame mf) (media_lut m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(cube \"LUT_3D_SIZE 2\\n0.001953125 0.005859375 0\\n1 0 0\\n0 1 0\\n1 1 0\\n0 0 1\\n1 0 1\\n0 1 1\\n1 1 1\\n\") "
+             "(c1 (match (m/lut-parse-cube cube pl) ((res/Ok l) (cat (str (i32-vec-ref (m/lut-entries l) 0)) \":\" (str (i32-vec-ref (m/lut-entries l) 1)))) ((res/Err e) e))) "
+             "(g5 (match (mf/frame-make-packed 2 1 'rgba8 (u8-vec-set (u8-vec-make 8 120) 0 220) fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/lut-apply-frame f (m/lut-g5-reference-33) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 8)) ((res/Err e) e)))))) "
+             "(cat c1 \"|\" g5))")
+        "5f83f9bb444c3c66a87c3773f82bd8fcd06f5f278abad9cd7a4851e9a4659e60")))
+
+  ;; Promoted W5 resize, filter, pipeline, image bridge, decode, and near-limit soak probes (6 probes).
+  (def- promoted-media-pipe-probes () -> (list (list str))
+    (probe-table
+      (probe "media_resize" ((result res) (media_frame mf) (media_resize m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-make 64 100) 0 240)) "
+             "(r (match (mf/frame-make-packed 4 4 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (let ((a (match (m/resize-frame f 3 2 (m/ResizeBilinear) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 24)) ((res/Err e) e))) "
+             "(c (match (m/resize-frame f 2 2 (m/ResizeArea) fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 16)) ((res/Err e) e)))) "
+             "(cat a \"|\" c)))))) r)")
+        "48215fdb0f33ea45bda6a24d3f9700509defb7c0ff8e3f03974de59b5301a35f")
+      (probe "media_filter" ((result res) (media_frame mf) (media_filter m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(b (u8-vec-set (u8-vec-make 64 140) 4 220)) "
+             "(st (list (m/FilterContrast 282) (m/FilterVignette 90 96 256) (m/FilterGrain 8 77)))) "
+             "(match (mf/frame-make-packed 4 4 'rgba8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/filter-frame f st fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 64)) ((res/Err e) e)))))")
+        "c2475b01d5613fbc8b159614001b87b9d15e4aed7a8f0b9cf15ad0425283a24e")
+      (probe "media_pipeline" ((result res) (media_frame mf) (media_yuv my) (media_lut ml) (media_resize mr) (media_pipeline m))
+        (cat "(let* ((fl (mf/frame-default-limits)) (pl (mf/pipeline-default-limits)) "
+             "(by (u8-vec-make 64 160)) (bvu (u8-vec-make 32 140)) "
+             "(f0 (mf/frame-make 8 8 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 8 1 8 8 1) (mf/plane-make 1 0 8 2 4 4 2)) fl)) "
+             "(st (match (m/preset-stages \"warm-film\" 9) ((res/Ok s) s) ((res/Err _) nil))) "
+             "(sp (m/pipe-spec (m/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (m/DoResize 5 4 (mr/ResizeArea))))) "
+             "(match f0 ((res/Err e) e) "
+             "((res/Ok f) (match (m/pipeline-run-bands f sp 2 fl pl) ((res/Ok o) (bytes-from-tvec (mf/frame-buffer o 0) 0 80)) ((res/Err e) e)))))")
+        "b0d09814cd67bf3151db089799c99bee2e2302c78205e9a7786f542c66994be9")
+      (probe "media_image" ((result res) (image img) (media_frame mf) (media_image m))
+        (cat "(let* ((fl (mf/frame-default-limits)) "
+             "(b (u8-vec-set (u8-vec-set (u8-vec-make 4 255) 0 10) 2 30))) "
+             "(match (mf/frame-make-packed 1 1 'bgra8 b fl) ((res/Err e) e) "
+             "((res/Ok f) (match (m/frame-to-image f fl) ((res/Err e) e) "
+             "((res/Ok im) (match (m/image-to-frame im fl) ((res/Err e) e) "
+             "((res/Ok f2) (bytes-from-tvec (mf/frame-buffer f2 0) 0 4))))))))")
+        "c8af1ce82c7943a16a8a12755f9694e66ad00285ac4a019fd29499127f9370b4")
+      (probe "media_decode" ((result res) (image img) (png png) (bmp bmp) (gif gif) (webp_lossless webp) (media_frame mf) (media_decode m))
+        (cat "(let* ((ml (m/wasm32-default-limits)) "
+             "(ej (match (m/decode-image (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) \"x\") ml) ((res/Ok _) \"bad\") ((res/Err e) e))) "
+             "(im2 (match (img/image-make 2 2 4 8 (u8-vec-set (u8-vec-make 16 150) 0 42)) ((res/Ok x) x) ((res/Err _) (error \"im2\")))) "
+             "(fhash (lambda ((f mf/Frame)) (cat (str (mf/frame-width f)) \"x\" (str (mf/frame-height f)) \":\" (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 (u8-vec-len (mf/frame-buffer f 0))))))) "
+             "(dec-r (lambda ((r (res/Result str str))) (match r ((res/Ok s) (match (m/decode-image-raster-limits-only s ml) ((res/Ok f) (fhash f)) ((res/Err e) e))) ((res/Err e) e)))) "
+             "(rt (match (img/image-make 8 5 4 8 (u8-vec-make 160 180)) ((res/Err e) e) "
+             "((res/Ok im) (match (png/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (match (m/thumbnail enc 4 4 ml) ((res/Err e) e) ((res/Ok tf) (fhash tf))))))))) "
+             "(cat ej \"|\" (dec-r (bmp/bmp-encode im2)) \"|\" (dec-r (gif/gif-encode im2)) \"|\" (dec-r (webp/webp-lossless-encode im2)) \"|\" rt))")
+        "9a0981a4d1f442c5b0bfdb30b1ac6e5487b3499e7467f0f958413f2b701e42c1")
+      (probe "media_wasm_soak" ((result res) (media_frame mf) (media_yuv my) (media_lut ml) (media_resize mr) (media_pipeline mp))
+        (cat "(let* ((fl (mf/frame-limits 4096 4096 8388608 33554432)) (pl (mf/pipeline-limits 67108864 4294967296)) "
+             "(by (u8-vec-make 2097152 160)) (bvu (u8-vec-make 1048576 140)) "
+             "(f0 (mf/frame-make 2048 1024 'nv21 (pu8v2 by bvu) (vec (mf/plane-make 0 0 2048 1 2048 1024 1) (mf/plane-make 1 0 2048 2 1024 512 2)) fl)) "
+             "(st (match (mp/preset-stages \"warm-film\" 7) ((res/Ok s) s) ((res/Err _) nil))) "
+             "(sp (mp/pipe-spec (mp/OrderGradeThenResize) (my/YuvLibyuvBt601) (res/Some (ml/lut-g5-reference-33)) st (mp/DoResize 1280 720 (mr/ResizeArea))))) "
+             "(match f0 ((res/Err e) (error e)) "
+             "((res/Ok f) (let* ((wb (match (mp/pipeline-admit f sp 1 nil fl pl) ((res/Ok p) (mp/pipeplan-working-bytes p)) ((res/Err e) (error e)))) "
+             "(_ (if (fx< wb 30000000) (error \"soak-too-small\") 0)) "
+             "(step (lambda ((acc str)) (match (mp/pipeline-run f sp fl pl) ((res/Err e) (error e)) ((res/Ok o) (psha (cat acc (bytes-from-tvec (mf/frame-buffer o 0) 0 256)))))))) "
+             "(cat (str wb) \":\" (step (step (step \"soak40m\"))))))))")
+        "30391735de62098e065a725ed2000852b10c7d9cd41450d0234ccafebab1afef")))
+
+  ;; Promoted Wave 11 probes (6 probes covering 11 new W11 pure/decode/VP8-enc modules: 29 -> 40 modules).
+  (def- promoted-w11-probes () -> (list (list str))
+    (probe-table
+      (probe-hex "w11_decode_splits" ((result res) (image img) (png_decode pd) (gif_decode gd) (bmp_decode bd))
+        (cat "(let* ((p0 (phex-dec \"" (png-1x1-hex) "\")) "
+             "(rp (match (pd/png-decode-image p0) ((res/Err e) e) ((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im)))))) "
+             "(rg (match (gd/gif-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e))) "
+             "(rb (match (bd/bmp-decode \"bad\") ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat rp \"|\" rg \"|\" rb))")
+        "716b1216830e12c44ebd2fabc192dba7563d805f10e221729f7d10a8f0b9a86e")
+      (probe-hex "w11_media_decode_core" ((result res) (media_frame mf) (media_decode_core mdc))
+        (cat "(let* ((p0 (phex-dec \"" (png-1x1-hex) "\")) "
+             "(ml (mdc/medialimits-with-max-frames (mdc/wasm32-default-limits) 16)) "
+             "(ok (match (mdc/decode-image-raster-limits-only-opts p0 ml 'all t) ((res/Err e) e) "
+             "((res/Ok dm) (cat (str (mf/frame-width (mdc/decodedmedia-frame dm))) \"x\" (str (mf/frame-height (mdc/decodedmedia-frame dm))) \":\" (str (mdc/decodedmedia-orientation dm)))))) "
+             "(bad (match (mdc/decode-image-raster-limits-only-opts p0 (mdc/medialimits-with-max-frames ml 0) 'all t) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat ok \"|\" bad))")
+        "07e6827126b60afc6d18643e920db3120f9d73c6528ef3b3871c40372731995d")
+      (probe-hex "w11_media_exif" ((result res) (media_exif_geom eg) (media_exif_tiff et) (media_exif ex))
+        (cat "(let* ((t6 (phex-dec \"49492a0008000000010012010300010000000600000000000000\")) "
+             "(g0 (cat (str (eg/d4-dst-w 5 3 6)) \"x\" (str (eg/d4-dst-h 5 3 6)) \":\" (str (eg/d4-inv 6)))) "
+             "(o1 (match (et/exif-parse-tiff-orientation-opt t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e))) "
+             "(o2 (match (ex/exif-parse-tiff-orientation t6 0 (len t6)) ((res/Ok o) (str o)) ((res/Err e) e)))) "
+             "(cat g0 \"|\" o1 \"|\" o2))")
+        "6ea9d400b2abee24deba309c97f1460dcbcae20e4f5854470f65d8c80e2b8e33")
+      (probe "w11_webp_lossless_decode" ((result res) (image img) (webp_lossless_decode wld))
+        (cat "(let* ((fx " (vp8l-synth-expr "(fxor 3 (fxor (fxshl 1 14) (fxshl 1 28)))") ") "
+             "(r (match (wld/webp-lossless-decode fx) ((res/Err e) e) "
+             "((res/Ok im) (cat (str (img/image-width im)) \"x\" (str (img/image-height im))))))) r)")
+        "496880bd984c74a542036cd484fd526aed47dec78511d16a6fbf7966482a434d")
+      (probe "w11_webp_vp8_enc_bool" ((webp_vp8_enc_geom eg) (webp_vp8_enc_bool be))
+        (cat "(let* ((q75 (eg/vp8-enc-quality-to-qindex 75)) "
+             "((w0 !u8-vec) (be/vp8-bool-enc-init 64 1024 1024)) "
+             "((w1 !u8-vec) (be/vp8-bool-enc-uint! (be/vp8-bool-enc-flag! w0 1) 5 7)) "
+             "((w2 !u8-vec) (be/vp8-bool-enc-flush! w1)) "
+             "(bs (be/vp8-bool-enc-to-str w2))) "
+             "(cat (str q75) \":\" (str (len bs)) \":\" (psha bs)))")
+        "92efad745714c45508f5a950e70f22a53beef3dbb10dc06068568304cee8dc20")
+      (probe "w11_webp_vp8_enc" ((result res) (image img) (webp_vp8_enc ve))
+        (cat "(let* ((buf (u8-vec-make 48 96)) "
+             "(r (match (img/image-make-cs 4 4 3 8 'rgb buf) ((res/Err e) e) "
+             "((res/Ok im) (match (ve/webp-encode-vp8 im 75) ((res/Err e) e) "
+             "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
+        "ed4ab3e69a9d0c25d697b7c64d2eae233e8adda6a8dc85d4d711392ab04648fb")))
+
+  ;; Promoted Wave 12..14 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile, png_rows, jpeg_thumb, webp_vp8_tile, row_sample, webp_rows).
+  (def- promoted-w12-probes () -> (list (list str))
+    (probe-table
+      (probe "w12_webp_anim_enc" ((result res) (image img) (webp w) (webp_anim_enc_geom waeg) (webp_anim_enc wae))
+        (cat "(let* ((g (cat (if (waeg/anim-dims-ok? 4 4 16 16 64) \"1\" \"0\") \":\" "
+             "(if (waeg/anim-rect-ok? 4 4 0 0 4 4) \"1\" \"0\") \":\" "
+             "(str (waeg/anim-riff-chunk-size 13)))) "
+             "(im0 (match (img/image-make 4 4 4 8 (u8-vec-make 64 200)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(im1 (match (img/image-make 4 4 4 8 (u8-vec-make 64 100)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(fs (list (wae/make-animframespec im0 0 0 50 nil nil nil 75) "
+             "(wae/make-animframespec im1 0 0 60 nil nil nil 75))) "
+             "(r (match (wae/webp-encode-anim fs (wae/webp-anim-enc-default-opts 4 4)) "
+             "((res/Err e) e) "
+             "((res/Ok enc) (match (w/webp-decode-anim enc (w/webp-anim-default-limits)) "
+             "((res/Err e) e) "
+             "((res/Ok an) (cat (str (len enc)) \":\" (str (len (w/webpanimation-frames an))) \":\" (psha enc)))))))) "
+             "(cat g \"|\" r))")
+        "3d052cebb4a2d6d27acacb3a57b22505c56e6e356cea212ec85a2d966ef901e4")
+      (probe "w12_media_meta" ((result res) (image img) (png p) (media_meta_geom mmg) (media_meta mm))
+        (cat "(let* ((g (cat (if (mmg/meta-icc-seq-ok? 1 2) \"1\" \"0\") \":\" "
+             "(if (mmg/meta-jpeg-seg-len-ok? 100 14) \"1\" \"0\"))) "
+             "(im (match (img/image-make-cs 2 2 3 8 'rgb (u8-vec-make 12 80)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (p/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (let ((m (mm/make-mediameta nil nil \"<xmp>w12</xmp>\"))) "
+             "(match (mm/media-inject-meta enc m 'verbatim (mm/meta-default-limits)) ((res/Err e) e) "
+             "((res/Ok inj) (match (mm/media-extract-meta inj (mm/meta-default-limits)) ((res/Err e) e) "
+             "((res/Ok ex) (let ((x (mm/mediameta-xmp ex))) (cat (str (len inj)) \":\" (if (null x) \"\" x)))))))))))) "
+             "(cat g \"|\" r))")
+        "e5c28e45b37826a8cfe937f11a51e15f8eb7924de311307a3ac8ed5cc3156b7a")
+      (probe "w12_media_tile" ((result res) (image img) (png p) (media_frame mf) (media_tile_geom mtg) (media_tile mt))
+        (cat "(let* ((g (cat (if (mtg/roi-valid? 4 4 1 1 2 2) \"1\" \"0\") \":\" "
+             "(str (mtg/strip-height-for 10 8 4)) \":\" "
+             "(if (mtg/tile-png-work-mem-ok? 4 4 1 1048576) \"1\" \"0\"))) "
+             "(im (match (img/image-make 4 4 4 8 (u8-vec-make 64 155)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (p/png-encode im) ((res/Err e) e) "
+             "((res/Ok enc) (match (mt/media-probe enc (mt/tile-default-limits)) ((res/Err e) e) "
+             "((res/Ok pr) (match (mt/media-decode-region enc 1 1 2 2 (mt/tile-default-limits)) ((res/Err e) e) "
+             "((res/Ok fr) (let ((b (mf/frame-buffer fr 0))) "
+             "(cat (str (mt/mediaprobe-width pr)) \"x\" (str (mt/mediaprobe-height pr)) \":\" "
+             "(str (mf/frame-width fr)) \"x\" (str (mf/frame-height fr)) \":\" "
+             "(psha (bytes-from-tvec b 0 (u8-vec-len b))))))))))))) "
+             "(cat g \"|\" r))")
+        "7e616b35808892e5004f09015240d6eed2f1c6bcafc64008674452b80bbbf4a4")
+      ;; Wasm has no inflate kernel, so this runs the plain inflate step.
+      (probe "w13_png_rows" ((result res) (image img) (png p) (png_rows pr))
+        (cat "(let* ((v0 (u8-vec-make 9216 7)) (v1 (u8-vec-copy-str v0 100 (cat (sha256 \"a\") (sha256 \"b\") (sha256 \"a\")))) "
+             "(v2 (u8-vec-copy-str v1 4000 (cat (sha256 \"c\") (sha256 \"d\") (sha256 \"e\")))) "
+             "(im (match (img/image-make 64 48 3 8 (u8-vec-copy v2 6000 v2 90 3000)) ((res/Ok x) x) ((res/Err e) (error e))))) "
+             "(match (p/png-encode im) ((res/Err e) e) ((res/Ok enc) "
+             "(match (pr/png-rows-thumb enc (img/image-default-limits) 21 28 6 1000000) ((res/Err e) e) "
+             "((res/Ok b) (cat (str (u8-vec-len b)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))))))))")
+        "5b7bd04dd42bbd7fb6f6933ebbb0c3e3f8ad3af0eca7c9ada818aefa8e37de77")
+      (probe "w13_jpeg_thumb" ((result res) (image img) (jpeg_enc je) (jpeg_thumb_geom jtg) (jpeg_thumb jth))
+        (cat "(let* ((g (cat (if (jtg/jpeg-scale-ok? 4) \"1\" \"0\") \":\" (str (jtg/jpeg-scaled-dim 17 2)) \":\" "
+             "(str (jtg/jpeg-choose-scale 4000 3000 6 t 200 200)) \":\" (str (jth/scaled-stride4 5 2)))) "
+             "(im (match (img/image-make 16 12 3 8 (u8-vec-make 576 120)) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(r (match (je/jpeg-encode im 85) ((res/Err e) e) "
+             "((res/Ok enc) (match (jth/jpeg-decode-scaled enc 2 (img/image-default-limits)) ((res/Err e) e) "
+             "((res/Ok dec) (cat (str (img/image-width dec)) \"x\" (str (img/image-height dec)) \":\" "
+             "(str (img/image-byte-at dec 0))))))))) "
+             "(cat g \"|\" r))")
+        "174541712dc3662278cd7c8fbbd656370725bf8ed9644c77348b5ddb3ef182de")
+      (probe-hex "w14_webp_vp8_tile" ((result res) (webp_vp8_decode vd) (webp_vp8_tile vt))
+        (cat "(let* ((raw (phex-dec \"" (vp8-3x3-hex) "\")) "
+             "(r1 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 100000) ((res/Err e) e) "
+             "((res/Ok p) (let ((y (vd/vp8yuv-y (car p)))) (cat (str (vd/vp8yuv-width (car p))) \"x\" (str (vd/vp8yuv-height (car p))) \":\" (str (cdr p)) \":\" (psha (bytes-from-tvec y 0 (u8-vec-len y)))))))) "
+             "(r2 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 10) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
+             "(cat r1 \"|\" r2))")
+        "d6ba40d7409f3231097a6a69fdf191f0b25cb2f48a47ac767e4e3a5b4c51422b")
+      ;; Lossy and lossless WebP thumbnails under limits that only decoding from rows meets, and three 10x10 pictures (VP8L without and with
+      ;; color cache, lossless alpha) with a match of 4,096 pixels, which is an error and no trap.
+      (probe-hex "w15_webp_rows" ((result res) (image img) (webp_vp8_enc ve) (webp_lossless wl) (media_frame mf) (media_tile mt) (row_sample rs))
+        (cat "(let* ((h (psha \"rows\")) (px (u8-vec-copy-str (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 14700 120) 90 h) 5000 h) 9000 h)) "
+             "(im (match (img/image-make-cs 70 70 3 8 'rgb px) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(qx (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 19600 120) 90 h) 9000 h)) "
+             "(iq (match (img/image-make 70 70 4 8 qx) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(a (match (ve/webp-encode-vp8 im 40) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(b (match (wl/webp-lossless-encode iq) ((res/Ok x) x) ((res/Err e) (error e)))) "
+             "(la (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 80000 536870912 nil)) "
+             "(lb (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 300000 536870912 nil)) "
+             "(ra (match (mt/media-decode-thumbnail a 16 16 nil la) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+             "(rb (match (mt/media-decode-thumbnail b 16 16 nil lb) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+             "(er (lambda ((l mt/TileLimits) (f str)) -> str (match (mt/media-decode-thumbnail f 16 16 nil l) ((res/Err e) e) ((res/Ok _) \"no error\"))))) "
+             "(cat (str (rs/row-taps-size (rs/row-sample-plan 70 70 16 16 1 0 4 4))) \":\" ra \"|\" rb \"|\" (funcall er lb (phex-dec \""
+             "524946468c000000574542505650384c800000002f094002109040000000245555555555555555555555555555555555555555555555555555555555"
+             "55555555555555555555555555555555555555555555555555555555555555555555350003c017a509fd6f83ecffff31000000000000000000000000"
+             "00000000000000000000000000000000000000000000000000000000"
+             "\")) \"|\" (funcall er lb (phex-dec \""
+             "5249464666000000574542505650384c590000002f094002100609040000405255555555555555555555555555555555555555555555555555555555"
+             "5555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fbef7f0c00"
+             "\")) \"|\" (funcall er (mt/tile-default-limits) (phex-dec \""
+             "52494646e400000057454250565038580a00000010000000090000090000414c50487d00000001060904000040525555555555555555555555555555"
+             "55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fb"
+             "ef7f0c0000000000000000000000000000000000000000000000000000000000000000000000000000000000565038203f0000003001009d012a0a00"
+             "0a00000080258c00037000feeb5915afffbc4f3c4c816a6d3808a4ca0936695899afbeffff6bc3b78852c9966f75e6b232be0c283743f800"
+             "\"))))")
+        "c93ed8a0c8a142e7512116d47f5559ec3f482af6f27d20930cf42b57a3484b3d")))
+
+  ;; All 39 promoted Wasm32 parity probes (covering 52 promoted modules).
+  (def promoted-probes () -> (list (list str)) !fs-ro
+    (append (promoted-png-webp-probes)
+            (append (promoted-deflate-vp8-probes)
+                    (append (promoted-jpeg-probes)
+                            (append (promoted-media-core-probes)
+                                    (append (promoted-media-pipe-probes)
+                                            (append (promoted-w11-probes) (promoted-w12-probes))))))))
+  ;; The pinned inventory of promoted probe tags, in (promoted-probes) order. Adding, dropping, renaming or
+  ;; duplicating a probe must update this list in the same change, or the partition check fails before any
+  ;; compile: a partition built only from the current list would happily cover 36 or 38 probes.
+  (def- probe-inventory () -> (list str)
+    (list "png_geom" "png_unfilter" "png_zlib" "png_filter" "png" "webp_lossless" "webp_w7_parity" "webp_w7_soak"
+          "webp_w9_encode" "deflate_w4_parity" "webp_w8_vp8_parity" "deflate_stream" "jpeg_decode" "jpeg_encode"
+          "r4_primitives" "media_geom" "media_frame" "media_row" "media_yuv" "media_lut" "media_resize"
+          "media_filter" "media_pipeline" "media_image" "media_decode" "media_wasm_soak" "w11_decode_splits"
+          "w11_media_decode_core" "w11_media_exif" "w11_webp_lossless_decode" "w11_webp_vp8_enc_bool"
+          "w11_webp_vp8_enc" "w12_webp_anim_enc" "w12_media_meta" "w12_media_tile" "w13_png_rows" "w13_jpeg_thumb"
+          "w14_webp_vp8_tile" "w15_webp_rows"))
+
+  ;; True when xs has no duplicate.
+  (def- unique-strs? ((xs (list str))) -> bool
+    (cond ((null xs) t) ((member (car xs) (cdr xs)) nil) (t (unique-strs? (cdr xs)))))
+
+  ;; True when xs and ys hold the same strings in the same order.
+  (def- strs-equal? ((xs (list str)) (ys (list str))) -> bool
+    (cond ((and (null xs) (null ys)) t)
+          ((or (null xs) (null ys)) nil)
+          ((equal (car xs) (car ys)) (strs-equal? (cdr xs) (cdr ys)))
+          (t nil)))
+
+  ;; Tags of probes ps, in order.
+  (def- probe-tags ((ps (list (list str)))) -> (list str)
+    (if (null ps) nil (cons (nth 0 (car ps)) (probe-tags (cdr ps)))))
+
+  ;; Probe tags whose wasm artifacts the decode-only isolation check reads from the same scratch directory.
+  (def- isolation-tags () -> (list str)
+    (list "jpeg_decode" "jpeg_encode" "media_decode"))
+
+  ;; True when probe p at index i of (promoted-probes) belongs to wasm-a: the isolation trio always does, and
+  ;; the rest alternate by index. wasm-b is the complement.
+  (def- probe-a? ((p (list str)) (i i64)) -> bool
+    (or (if (member (nth 0 p) (isolation-tags)) t nil) (fx= (fxmod i 2) 0)))
+
+  ;; Probes of ps (starting at index i) selected by part: every probe for "", else one side of the partition.
+  (def filter-probes ((ps (list (list str))) (i i64) (part str) (acc (list (list str)))) -> (list (list str))
+    (if (null ps)
+      (reverse acc)
+      (filter-probes (cdr ps) (fx+ i 1) part
+        (if (cond ((equal part "wasm-a") (probe-a? (car ps) i))
+                  ((equal part "wasm-b") (not (probe-a? (car ps) i)))
+                  (t t))
+          (cons (car ps) acc)
+          acc))))
+
+  ;; True when some probe of ps carries tag.
+  (def- probe-tag? ((ps (list (list str))) (tag str)) -> bool
+    (cond ((null ps) nil) ((equal (nth 0 (car ps)) tag) t) (t (probe-tag? (cdr ps) tag))))
+
+  ;; 0 when the probes are exactly the pinned inventory with unique tags, wasm-a and
+  ;; wasm-b cover that inventory exactly once between them, and wasm-a holds the whole isolation trio; else
+  ;; 1 after printing why. This runs before any compile in every selection, and a failure stops the run.
+  (def probe-partition-check ((ps (list (list str)))) -> i64 !io
+    (let* ((a (filter-probes ps 0 "wasm-a" nil))
+           (b (filter-probes ps 0 "wasm-b" nil))
+           (ok (and (strs-equal? (probe-tags ps) (probe-inventory))
+                    (unique-strs? (probe-tags ps))
+                    (unique-strs? (append (probe-tags a) (probe-tags b)))
+                    (fx= (fx+ (length a) (length b)) (length (probe-inventory)))
+                    (probe-tag? a "jpeg_decode") (probe-tag? a "jpeg_encode") (probe-tag? a "media_decode"))))
+      (if ok
+        (progn (print (cat "[PASS] wasm32 probe partition: wasm-a=" (str (length a)) " wasm-b=" (str (length b))
+                           " of " (str (length ps)) " probes, isolation trio together")) 0)
+        (progn (print "[FAIL] wasm32 probe partition: the probes are not the pinned inventory covered exactly once, isolation trio together") 1)))))

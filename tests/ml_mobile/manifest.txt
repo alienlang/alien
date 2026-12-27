@@ -57,6 +57,8 @@ tests/ml_mobile/harness/rt_nolibc.aln kernels,builds,format,plan,runtime,tokeniz
 tests/ml_mobile/test_format.aln format,fmt,size
 tests/ml_mobile/test_plan.aln plan,fmt,size
 tests/ml_mobile/test_runtime.aln runtime,fmt,size
+tests/ml_mobile/runtime/suite_fixtures.aln runtime,fmt,size
+tests/ml_mobile/runtime/suite_harness.aln runtime,fmt,size
 tests/ml_mobile/test_packer_rt.aln packer,fmt,size
 tests/ml_mobile/test_tokenizer.aln builds,tokenizer,fmt,size
 tests/ml_mobile/harness/rt_tok_core.aln tokenizer,fmt,size
