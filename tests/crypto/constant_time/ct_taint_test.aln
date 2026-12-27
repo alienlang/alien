@@ -19,10 +19,11 @@
 ;;; field list that does not match the struct layout; synthetic AIR-L and MIR cases cover exact field slots and every
 ;;; write shape that collapses them (dynamic, narrow, unaligned, through the heap pointer).
 ;;; Prints "CT_TAINT_TESTS_PASSED <n> checks" or "FAIL: <labels>" (then main raises, so the exit status is nonzero);
-;;; a missing tool prints [SKIP] and exits 0. Uses builtins plus sibling ct_taint_zc_cases (no lib imports) under --strict-types.
+;;; a missing tool prints [SKIP] and exits 0. Uses builtins plus siblings ct_taint_zc_cases, ct_live_specs and ct_kem_specs (no lib imports) under --strict-types.
 
 (import ct_taint_zc_cases :as zc)
 (import ct_live_specs :as lv)
+(import ct_kem_specs :as km)
 
 ;; True iff needle occurs in s.
 (def- str-has ((s str) (needle str)) -> bool
@@ -2181,6 +2182,21 @@
         (list "mut4_p256/mv-names:3x" "secret parameter #3 (ret) is never used beyond its type test")
         (list "mut4_p256/sn-mul:0x,1x,2x,3x,4x,5x,6x,7x,8x,9x" "is never used beyond its type test, so this spec checks no code")))
 
+;; ML-KEM coefficient fixture: lib/crypto_mlkem_ntt.aln with the probes of ct_kem_specs, unchanged and once per mutant.
+(def- kem-fixture ((repo str)) -> str (!fs-ro)
+  (let ((m (inject (read-file (cat repo "/lib/crypto_mlkem_ntt.aln")) (km/kem-exports) (km/kem-probes))))
+    (cat (bundle repo (list "lib/result.aln" "lib/crypto_sha3.aln")) m "\n" (kem-copies m (km/kem-mutants))
+         "(import crypto_mlkem_ntt :as n)\n(import crypto_sha3 :as h)\n(import mut1_mlkem_ntt :as m1)\n(import mut2_mlkem_ntt :as m2)\n"
+         "(import mut3_mlkem_ntt :as m3)\n"
+         "(def xa-cli-main () !io\n  (let ((s (h/shake256 \"k\" 384)))\n    (progn " (km/kem-calls) "\n"
+         "           (print (m1/afc10-probe s)) (print (m2/bm3-probe s)) (print (m3/enc10-probe s)) 0)))\n")))
+
+;; One copy of the probed module m per mutant, under the mutant's name and with its leak.
+(def- kem-copies ((m str) (ms (list (list str)))) -> str
+  (if (null ms) ""
+    (cat (mutate (mutate m "(module crypto_mlkem_ntt" (cat "(module " (nth 0 (car ms)))) (nth 1 (car ms)) (nth 2 (car ms))) "\n"
+         (kem-copies m (cdr ms)))))
+
 ;; Struct-field audit fixture: the Ed25519 / X25519 field and point formulas over Field / EdPoint, ML-KEM over
 ;; DecapsKey and ML-DSA over SignState, with test-only probes (decapsulation core, signing-kernel paths, one secret
 ;; branch, one secret index and one public-field branch per struct) injected into module scope.
@@ -2622,6 +2638,7 @@
           (check-audit ivf comp (cat dir "/ct_p384.aln") (p384-fixture repo) (p384-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_cov.aln") (cov-fixture repo) (cov-pass-specs) nil a64-p)
           (check-audit ivf comp (cat dir "/ct_mut.aln") (mut-fixture repo) nil (mut-findings) a64-p)
+          (check-audit ivf comp (cat dir "/ct_kem.aln") (kem-fixture repo) (km/kem-pass-specs) (km/kem-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_struct.aln") (st-fixture repo) (st-pass-specs) (st-findings) a64-p)
           (check-audit ivf comp (cat dir "/ct_newb.aln") (newb-fixture repo) (newb-pass-specs) (newb-findings) a64-p)
           (check-audit-lib ivf comp repo (cat dir "/ct_xb3.aln") (xb3-fixture) (xb3-pass-specs) (xb3-findings) a64-p)
@@ -2633,8 +2650,9 @@
                                           (append (hollow-in comp (cat dir "/ct_cov.aln") (cov-pass-specs))
                                                   (append (hollow-in comp (cat dir "/ct_struct.aln") (st-pass-specs))
                                                           (append (hollow-in comp (cat dir "/ct_newb.aln") (newb-pass-specs))
-                                                                  (hollow-in comp (xb3-bundled dir repo) (xb3-pass-specs))))))))
-                  7))
+                                                                  (append (hollow-in comp (cat dir "/ct_kem.aln") (km/kem-pass-specs))
+                                                                          (hollow-in comp (xb3-bundled dir repo) (xb3-pass-specs)))))))))
+                  8))
           (check-vm-forms ivf dir a64-p))
     nil 0))
 
