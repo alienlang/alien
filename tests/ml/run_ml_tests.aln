@@ -894,7 +894,7 @@
 (def- m12-cpu-tests () -> (list (list any))
   (ml-m12-specs
     ("m12_bh1_fused_plan_test" passed any-cc)
-    ("m12_bh3_dist_ckpt_ag_test" "M12_BH3_ALL_TESTS_PASSED" cc)
+    ("m12_bh3_dist_ckpt_ag_test" cli "M12_BH3_ALL_TESTS_PASSED" cc)
     ("m12_bh4_recsys_ann_ptx_test" "M12_BH4_ALL_PASSED" none)
     ("m12_bh5_cuda_static_test" cli passed cc-to (o1))
     ("m12_bh6_cuda_flash_xform_test" cli passed any-cc (o1))
@@ -2387,16 +2387,50 @@
 (def- worker-limit-s () -> i64 1500)
 
 ;; First index of each part of the two list-shaped sections; the last part runs to the end. Cut by measured 4-vCPU time:
-;; cpu parts are balanced groups of the worker names, pure_gpu parts are workers over its job list.
-(def- part-cuts ((base str)) -> (list i64)
-  (cond
-    ((equal base "cpu") '(0 22 32 45 54))
-    ((equal base "pure_gpu") '(0 20 24 27 29 35 37 38 41 42 43 45 46 47 48 49 50 56 58 59 61 63))
-    (t nil)))
+;; cpu parts are balanced groups of the worker names, pure_gpu parts are workers over its job list. Three pure_gpu
+;; parts are CPU-runnable CUDA and runtime suites that their milestone sections also run, each inserted at an old
+;; cut so no old job changes part-mates: graph RPC with distributed capture at the front, Hopper before the old
+;; pure_gpu_l jobs, and the CPU runtime selftest before the old pure_gpu_r jobs. Those places put them in cpu_c,
+;; cpu_d and cpu_e respectively, since pure_gpu only spans those shards. The table is data rather than a cond, so
+;; check-part-cuts can see a merge that keeps two entries for one section.
+(def- part-cut-table () -> (list (pair str (list i64)))
+  (list (cons "cpu" '(0 23 34 48 58))
+        (cons "pure_gpu" '(0 2 22 26 29 31 37 39 40 43 44 45 47 48 49 50 51 52 53 59 60 62 63 65 67))))
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 5) ("pure_gpu" . 22) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3)))
+  '(("cpu" . 5) ("pure_gpu" . 25) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3)))
+
+;; How many rows of table name base.
+(def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
+  (if (null table) n
+    (count-cut-entries (cdr table) base (if (equal (car (car table)) base) (fx+ n 1) n))))
+
+;; True when cuts starts above prev and keeps strictly ascending.
+(def- cuts-ascending? ((cuts (list i64)) (prev i64)) -> bool
+  (or (null cuts) (and (fx> (car cuts) prev) (cuts-ascending? (cdr cuts) (car cuts)))))
+
+;; The cuts of base over a list of rows, after checking the table against that list. A merge can keep
+;; two entries, stale cuts or a stale part count, and every one of those would otherwise crash a late
+;; part or quietly drop rows, so each fails here with the section and the numbers involved.
+(def- check-part-cuts ((base str) (rows i64)) -> (list i64)
+  (let* ((table (part-cut-table))
+         (entries (count-cut-entries table base 0))
+         (hit (assoc base table))
+         (cuts (if (null hit) nil (cdr hit)))
+         (parts (assoc base (section-parts))))
+    (cond
+      ((not (fx= entries 1))
+       (error (cat "part-cuts: section " base " has " (str entries) " entries in part-cut-table, expected exactly one")))
+      ((or (null cuts) (not (fx= (car cuts) 0)) (not (cuts-ascending? cuts -1)))
+       (error (cat "part-cuts: cuts for " base " must start at 0 and strictly ascend, got " (str cuts))))
+      ((not (fx< (nth (fx- (len cuts) 1) cuts) rows))
+       (error (cat "part-cuts: last cut for " base " is " (str (nth (fx- (len cuts) 1) cuts))
+                   ", which is not below its " (str rows) " rows")))
+      ((or (null parts) (not (fx= (cdr parts) (len cuts))))
+       (error (cat "part-cuts: section-parts says " base " has " (if (null parts) "no entry" (str (cdr parts)))
+                   " parts, but part-cut-table gives it " (str (len cuts)) " cuts")))
+      (t cuts))))
 
 ;; Split a section name into #(base part parts); a whole section is #(section 0 1).
 (def- split-section ((section str)) -> (tuple str i64 i64)
@@ -2569,16 +2603,18 @@
 
 ;; The elements of xs that belong to part `part` of base, or all of xs when parts is 1.
 (def- part-slice (xs (base str) (part i64) (parts i64))
-  (let ((cuts (part-cuts base)) (next (fx+ part 1)))
+  (let ((cuts (check-part-cuts base (len xs))) (next (fx+ part 1)))
     (if (fx= parts 1) xs
       (slice-list xs 0 (nth part cuts) (if (fx= next parts) (len xs) (nth next cuts))))))
 
-;; Run Pure-Alien GPU CPU regressions (Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM), up to
+;; Run Pure-Alien GPU CPU regressions (CPU CUDA/runtime suites, Wave 1A + Wave 5B Batch 1 GIR + bridges + ROCm + diffusion + FSM), up to
 ;; four at a time but no more than one per two CPUs, since each compiles in parallel itself. A part runs its slice serially
 ;; because the cpu suite already runs parts side by side.
 (def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((specs
            (ml-pgpu-specs
+             ("CUDA graph lifetimes, launch geometry and daemon RPC on a fake driver (m9_cudagraph_r12_test)" "gpu" "m9_cudagraph_r12_test" passed)
+             ("Distributed capture refusal, checkpoints and autograd regressions (m12_bh3_dist_ckpt_ag_test)" "core/regressions" "m12_bh3_dist_ckpt_ag_test" "M12_BH3_ALL_TESTS_PASSED")
              ("Pure-Alien GPU lint gate (m31_pure_aln_gpu_lint_test)" "gpu" "m31_pure_aln_gpu_lint_test" ok)
              ("Pure-Alien C-ABI GIR compiler suite (ptx_emit_cabi_test)" "ffi/gir" "ptx_emit_cabi_test" "PTX_EMIT_CABI_TEST_ALL_PASSED")
              ("Pure-Alien P2-W3E (P1C) 12-overlay 38-kernel PTX ABI & ISA suite (m18_p1c_ptx_emit_test)" "ffi/gir" "m18_p1c_ptx_emit_test" "M18_P1C_PTX_EMIT_TEST_ALL_PASSED")
@@ -2624,6 +2660,7 @@
              ("Wave 7-RT freestanding Typed Alien-S daemon leaves (m18_w7_rt_daemon_fs_test)" "runtime_leaves" "m18_w7_rt_daemon_fs_test" ok)
              ("Wave 7-TBE-ANN freestanding Typed Alien-S leaves (m18_w7_tbe_ann_fs_test)" "runtime_leaves" "m18_w7_tbe_ann_fs_test" ok)
              ("Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves (m18_w9c)" "ffi/cuda_leaves" "m18_w9c_cuda_recsys_fast_fs_test" ok)
+             ("Hopper sm_90a WGMMA PTX dataflow, mock CUDA and capture (m17_sm90a_wgmma_ffi_test)" "ffi" "m17_sm90a_wgmma_ffi_test" ok)
              ("ANN/HSTU-prefix/RQ/RL verb call frames against C reference traces (m18_ann_rl_verb_frames)" "ffi/cuda_leaves" "m18_ann_rl_verb_frames_fs_test" ok)
              ("Jagged attention verb call frames against C reference traces (m18_jagged_frames)" "ffi/cuda_leaves" "m18_jagged_frames_fs_test" ok)
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
@@ -2635,6 +2672,7 @@
              ("Wave 10D CUDA Shampoo & CG-Patch freestanding Typed Alien-S leaves (m18_w10d_cuda_shampoo_cg_fs_test)" "runtime_leaves" "m18_w10d_cuda_shampoo_cg_fs_test" ok)
              ("Wave 10C CUDA optim_guard/interact_bmm/kimi_fp8 freestanding Typed Alien-S leaves (m18_w10c_cuda_attn_opt_fs_test)" "runtime_leaves" "m18_w10c_cuda_attn_opt_fs_test" ok)
              ("Wave 10A rt_plan.h Pass-2 freestanding Typed Alien-S leaves (m18_w10a_plan_p2_fs_test)" "runtime_leaves" "m18_w10a_plan_p2_fs_test" ok)
+             ("CPU runtime DMA, cuBLASLt workspace, sessions, OOM, fork and affinity (m20_rt_cpu_selftest_ffi_test)" "" "m20_rt_cpu_selftest_ffi_test" "[PASS] m20_rt_cpu_selftest:")
              ("Wave 10B Path/PTX/Cluster/RecSysV2 freestanding Typed Alien-S leaves (m18_w10b_path_cluster_fs_test)" "runtime_leaves" "m18_w10b_path_cluster_fs_test" ok)
              ("Wave A H100 W4A16 Pure-Alien PTX & collector cert suite (test_h100_w4a16_pure_aln_cert)" "gpu/hopper" "test_h100_w4a16_pure_aln_cert" "H100_W4A16_WAVE_A_CERT_PASS")
              ("Wave B H100 OSS Frameworks Pure-Alien PTX & collector cert suite (test_h100_oss_frameworks_pure_aln_cert)" "gpu/hopper" "test_h100_oss_frameworks_pure_aln_cert" "H100_OSS_FRAMEWORKS_WAVE_B_CERT_PASS")
@@ -2878,6 +2916,9 @@
         "  fp8              E4M3FN codec, PTX certification, and RecSys runtime tests (CUDA opt-in)"))))
 
 ;; Resolve repo, alien binary, and temp dir, run section (or verify), print summary, and return exit code.
+;; A whole section where nothing passed fails, so a broken selection cannot look green. One part of a
+;; section is different: the cpu suite runs the parts side by side and collects their skips, and a part
+;; can hold a single suite (the runtime selftest) that a missing optional tool skips outright.
 (def- run-cli-section ((section str) (cert-path str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((repo-dir (resolve-repo-dir)))
     (if (or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/ml/core/m0_num_test.aln"))))
@@ -2901,6 +2942,8 @@
                     (print (cat "=== ML Test Summary: " (str p-cnt) " passed, " (str f-cnt) " failed, " (str s-cnt) " skipped ==="))
                     (cond
                       ((fx> f-cnt 0) (print "Some ML tests FAILED!") 1)
+                      ((and (fx= p-cnt 0) (fx> s-cnt 0) (fx> (at (split-section section) 2) 1))
+                       (print (cat "Every suite in this part was skipped (" (str s-cnt) " skipped, none verified)")) 0)
                       ((fx= p-cnt 0) (print "No ML test PASSED: every selected suite was skipped (FAIL)") 1)
                       ((fx> s-cnt 0) (print (cat "All executed ML tests PASSED-WITH-SKIPS (" (str s-cnt) " skipped)")) 0)
                       (t (print "All executed ML tests PASSED!") 0))))))))))))

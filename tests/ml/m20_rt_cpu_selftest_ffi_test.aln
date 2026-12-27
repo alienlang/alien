@@ -21,6 +21,7 @@
 (import sh :as sh)
 (import str :as s)
 (import ml.cabi_harness :as ch)
+(import testkit :as tk)
 (import ml.runtime_build :as rb)
 (import ml_root_test_helpers :only (resolve-eff-cf x86-64-host?))
 (import ml_root_pure_helpers :only (tsan-supp-src))
@@ -899,14 +900,14 @@
       ((fx<= tmo 0)
        (progn (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: invalid M20_TIMEOUT_SEC: " (or (sh/getenv "M20_TIMEOUT_SEC") ""))) 1))
       ((null (sh/sys-which "timeout"))
-       (progn (print "[SKIP] m20_rt_cpu_selftest_ffi_test: timeout binary not found") 0))
+       (progn (tk/skip-suite! "m20_rt_cpu_selftest_ffi_test" "timeout binary not found") 0))
       (t (run-with-toolchain! want-vg tmo)))))
 
 ;; Resolves the C compiler, flag quad, and Alien tools, then runs run-suite! inside a private temp dir.
 (def- run-with-toolchain! ((want-vg bool) (tmo i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (match (ch/resolve-cc-cmd "M20")
     ((ch/CcErr msg) (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " msg)) 1)
-    ((ch/CcMissing reason) (print (cat "[SKIP] m20_rt_cpu_selftest_ffi_test: " reason)) 0)
+    ((ch/CcMissing reason) (tk/skip-suite! "m20_rt_cpu_selftest_ffi_test" reason) 0)
     ((ch/CcOk cc-cmd)
      (match (ch/resolve-flag-quad "M20")
        ((ch/FlagsErr msg) (print-err (cat "[FAIL] m20_rt_cpu_selftest_ffi_test: " msg)) 1)
@@ -914,8 +915,8 @@
         (let ((alien (ch/find-tool "ALIEN_BIN" "build/alien" "alien"))
               (alien-run (ch/find-tool "ALIEN_RUN_BIN" "build/alien-run" "alien-run")))
           (cond
-            ((null alien) (print "[SKIP] m20_rt_cpu_selftest_ffi_test: alien not found") 0)
-            ((null alien-run) (print "[SKIP] m20_rt_cpu_selftest_ffi_test: alien-run not found") 0)
+            ((null alien) (tk/skip-suite! "m20_rt_cpu_selftest_ffi_test" "alien not found") 0)
+            ((null alien-run) (tk/skip-suite! "m20_rt_cpu_selftest_ffi_test" "alien-run not found") 0)
             (t
              (let ((ok (sh/with-temp-dir "alien_m20_rtcs_"
                                          (lambda (tmp) (run-suite! cc-cmd alien alien-run want-vg tmo cppf cf ldf ldlibs tmp)))))
