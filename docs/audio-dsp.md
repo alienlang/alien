@@ -169,6 +169,18 @@
     budget in bytes and, when available for that frame duration, the bitrate at which the next payload size
     starts. The frame may still fail to fit at that rate. A refused frame leaves the input encoder unchanged.
     Changing the bitrate requires a fresh encoder.
+  - **Timing of Ogg Opus files:** measured with short tone sweeps at 48 kHz, in files of 1 to 48,000 samples, 10 and 20 ms
+    packets, mono and stereo, 6 to 128 kbit/s. `test-group-7-ogg-align` in
+    [`opus_test.aln`](../tests/audio_rt/opus_test.aln) keeps a small part of this as a regression test.
+    - All 2,880 files (20 ms packets from `opus-encode-ogg`, 10 ms packets muxed by hand) decoded to exactly the
+      source length. So did 168 files made with ffmpeg and `libopus`.
+    - Where the bitrate kept the sweeps intact, CELT stayed on the same sample and mediumband and wideband voice, below
+      about 2.5 kHz, within about 2 samples.
+    - Known error: in hybrid mode, sound above 8 kHz is 67 samples (1.4 ms) late.
+    - Known error: in narrowband voice mode, sound below 2 kHz is about 5 samples (0.1 ms) early.
+    - Not an error of the files: the voice decoder's resampler delays high sounds more than low ones, as in `libopus`.
+      Compared with its delay at 500 Hz, it adds 10 samples at about 2.97 kHz in narrowband, 4.92 kHz in mediumband and
+      6.95 kHz in wideband, and more above.
 - **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_mods/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_mods/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_mods/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against [`lib/num/fft.aln`](../lib/num/fft.aln) in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).

@@ -89,6 +89,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `"sm_90a"` in `sk_as_abba_eligible` and expanded `n_samples=3` in `lt_as_plain_tune_cfg` up to
   `2.5e12` FMAs across GPU architectures to reduce single-sample autotuning jitter.
 - Opus packet and Ogg encoding reject overfull frames. The error reports the payload budget and, when available, the bitrate where the next payload size starts. The frame may still exceed that budget. Standalone CELT and SILK return empty bytes and keep the input encoder state on overflow.
+- **Ogg Opus files start on time and keep their end:** `opus-encode-ogg` put silence in front of the audio although the encoder
+  already adds its own delay, so the sound came late and ordinary playback cut the same amount from the end.
+  - The added silence was 120 samples (2.5 ms at 48 kHz) in CELT files, 312 (6.5 ms) in voice files and 53 (1.1 ms) in hybrid
+    files. Measured lag: CELT 120; narrowband voice 307 at 0.5 to 2 kHz; mediumband and wideband voice 312 to 313 below
+    2.5 kHz; hybrid 53 at 0.5 to 5 kHz and 120 at 9 to 16 kHz. Near the top of a voice band the lag was up to about
+    20 samples longer, because of the voice decoder's resampler.
+  - Encode files made before this fix again from the source. Some old files still hold the delayed end after the point where
+    playback stops, others only part of it or none. The oldest history checked, from 2026-12-25, already has the error, so treat every
+    earlier file as affected.
+  - New tests cover files that end at or near a packet border. Two smaller [timing errors](audio-dsp.md) remain, in hybrid
+    mode above 8 kHz and in narrowband voice mode.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few
