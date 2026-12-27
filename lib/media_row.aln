@@ -114,29 +114,25 @@
                (spec (make-gray-macc-spec w)))
            (rgba-to-gray-row! dst doff dstride src soff sstride offs spec y h))))))
 
-  ;; Non-inlined Result Err builder for gray8 Frame conversion.
-  (def- err-rframe ((msg str)) -> (res/Result mf/Frame str)
-    (if (fx< (len msg) 0) (err-rframe msg) (res/Err msg)))
-
   ;; Converts a validated straight-alpha rgba8 Frame into a gray8 Frame under limits.
   (def rgba-to-gray-frame ((src mf/Frame) (flim mf/FrameLimits) (plim mf/PipelineLimits)) -> (res/Result mf/Frame str)
     (if (not (eq (mf/frame-format src) 'rgba8))
-      (err-rframe "media: rgba-to-gray requires straight rgba8")
+      (mf/media-err "media: rgba-to-gray requires straight rgba8")
       (let* ((w (mf/frame-width src))
              (h (mf/frame-height src))
              (nbytes (mf/frame-check-dims w h 1 8 flim)))
         (cond
-          ((fx< nbytes 0) (err-rframe "media: rgba-to-gray output exceeds frame limits"))
-          ((fx> nbytes 268435456) (err-rframe "media: rgba-to-gray output exceeds 256 MiB single-vector limit"))
+          ((fx< nbytes 0) (mf/media-err "media: rgba-to-gray output exceeds frame limits"))
+          ((fx> nbytes 268435456) (mf/media-err "media: rgba-to-gray output exceeds 256 MiB single-vector limit"))
           (t
            (let ((wb (mf/sat-bytes-add (mf/cap-align nbytes)
                        (mf/sat-bytes-add (mf/media-frame-meta-bytes) 320)))
                  (wk (mf/sat-work-add 32 (mf/sat-work-mul 4 (mf/sat-work-mul w h)))))
              (cond
                ((fx> wb (mf/pipelinelimits-max-working-bytes plim))
-                (err-rframe "media: rgba-to-gray working bytes exceed limit"))
+                (mf/media-err "media: rgba-to-gray working bytes exceed limit"))
                ((fx> wk (mf/pipelinelimits-max-work plim))
-                (err-rframe "media: rgba-to-gray work exceeds limit"))
+                (mf/media-err "media: rgba-to-gray work exceeds limit"))
                (t
                 (let* ((p0 (mf/frame-plane src 0))
                        (sbuf (mf/frame-buffer src (mf/plane-slot p0)))

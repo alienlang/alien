@@ -23,10 +23,8 @@
   ;; Writes bounded NUL-terminated UTF-8 error message into err-ptr[0..err-cap) and returns rc.
   (def set-err-native ((err-ptr int) (err-cap i64) (rc i64) (msg str)) -> i64 !ffi
     (if (and (not (ffi-ptr-null? err-ptr)) (fx> err-cap 1))
-      (let* ((max-n (fx- err-cap 1))
-             (n (if (fx< (len msg) max-n) (len msg) max-n))
-             (clipped (if (fx= n (len msg)) msg (sub msg 0 n))))
-        (ffi-write-bytes err-ptr err-cap (cat clipped (bytes-byte 0)))
+      (progn
+        (ffi-write-bytes err-ptr err-cap (cat (sub msg 0 (min2 (len msg) (fx- err-cap 1))) (bytes-byte 0)))
         rc)
       rc))
 
@@ -132,30 +130,28 @@
   (def classify-encode-err ((e str)) -> i64
     (if (or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget") (has-sub? e "too large")) -3 -6))
 
-  ;; Decodes a 64-bit LE word at off into (values val ok?) requiring (hi & hi-mask) == 0.
-  (def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> (values i64 bool)
-    (let ((lo (bytes-u32-at raw off)) (hi (bytes-u32-at raw (fx+ off 4))))
-      (if (fx= (fxand hi hi-mask) 0) (values (fxor lo (fxshl hi 32)) t) (values 0 nil))))
-
-  ;; Non-inlined Result Err builder for wire limits parsing (keeps parse-wire-limits compact under -Os).
-  (def- err-wl ((msg str)) -> (res/Result WireLimits str)
-    (if (fx< (len msg) 0) (err-wl msg) (res/Err msg)))
+  ;; Decodes the 64-bit LE word at off, or returns -1 when a high-word bit of hi-mask is set.
+  (def- read-u64-masked ((raw str) (off i64) (hi-mask i64)) -> i64
+    (let ((hi (bytes-u32-at raw (fx+ off 4))))
+      (if (fx= (fxand hi hi-mask) 0) (fxor (bytes-u32-at raw off) (fxshl hi 32)) -1)))
 
   ;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
   (def parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
-    (bind (mw ok0) (read-u64-masked raw 0 4294967295)
-      (bind (mh ok1) (read-u64-masked raw 8 4294967295)
-        (bind (mpx ok2) (read-u64-masked raw 16 4026531840)
-          (bind (mb ok3) (read-u64-masked raw 24 4026531840)
-            (bind (mfr ok4) (read-u64-masked raw 32 4294967295)
-              (bind (minb ok5) (read-u64-masked raw 40 4294967295)
-                (let ((f-lo (bytes-u32-at raw 48)) (moutb (bytes-u32-at raw 52)))
-                  (cond
-                    ((not (and ok0 ok1 ok2 ok3 ok4 ok5)) (err-wl "amm: limits field out of range"))
-                    ((not (fx= (fxand f-lo 4294967294) 0)) (err-wl "amm: limits reserved flag bits must be zero"))
-                    ((or (fx< mw 1) (fx< mh 1) (fx< mpx 1) (fx< mb 1) (fx< mfr 1) (fx< minb 1) (fx< moutb 1))
-                     (err-wl "amm: limits fields must be >= 1"))
-                    (t (res/Ok (make-wirelimits mw mh mpx mb mfr minb moutb (fx= f-lo 1)))))))))))))
+    (let* ((mw (read-u64-masked raw 0 4294967295))
+           (mh (read-u64-masked raw 8 4294967295))
+           (mpx (read-u64-masked raw 16 4026531840))
+           (mb (read-u64-masked raw 24 4026531840))
+           (mfr (read-u64-masked raw 32 4294967295))
+           (minb (read-u64-masked raw 40 4294967295))
+           (f-lo (bytes-u32-at raw 48))
+           (moutb (bytes-u32-at raw 52)))
+      (cond
+        ((fx< (fxor mw (fxor mh (fxor mpx (fxor mb (fxor mfr minb))))) 0)
+         (mf/media-err "amm: limits field out of range"))
+        ((fx> f-lo 1) (mf/media-err "amm: limits reserved flag bits must be zero"))
+        ((or (fx= mw 0) (fx= mh 0) (fx= mpx 0) (fx= mb 0) (fx= mfr 0) (fx= minb 0) (fx= moutb 0))
+         (mf/media-err "amm: limits fields must be >= 1"))
+        (t (res/Ok (make-wirelimits mw mh mpx mb mfr minb moutb (fx= f-lo 1)))))))
 
   ;; Maps normalized Frame format symbol to (values channels pixel_format).
   (def frame-fmt-codes ((fmt sym)) -> (values i64 i64)

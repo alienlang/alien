@@ -539,6 +539,28 @@
     `(let ((px# ,x))
        (if (not (f64< px# (f64 ,cap))) ,cap (f64->int px#))))
 
+  ;; let* prefix for output frame f of a linear resample: source index i = floor(f * step) capped at in-fr and fraction fr,
+  ;; followed by binds and body.
+  (defmacro let-lin-pos (outs args binds body)
+    `(let* ((lt0# (f64* (f64 ,(nth 0 args)) ,(nth 1 args)))
+            (,(nth 0 outs) (pos-floor lt0# ,(nth 2 args)))
+            (,(nth 1 outs) (f64- lt0# (f64 ,(nth 0 outs))))
+            ,@binds)
+       ,body))
+
+  ;; let* prefix for output frame f of a sinc resample: position t0 = f * step, i0 = floor(t0) and the clipped tap range
+  ;; [k0, stop1) = [i0 + 1 - span, i0 + span] within [0, lastf], followed by binds and body.
+  (defmacro let-sinc-support (outs args binds body)
+    (let ((t0 (nth 0 outs)) (i0 (nth 1 outs)) (lastf (nth 2 args)) (span (nth 3 args)))
+      `(let* ((,t0 (f64* (f64 ,(nth 0 args)) ,(nth 1 args)))
+              (,i0 (pos-floor ,t0 (fx+ ,lastf (fx+ ,span 2))))
+              (a0# (fx- (fx+ ,i0 1) ,span))
+              (,(nth 2 outs) (if (fx< a0# 0) 0 a0#))
+              (b0# (fx+ ,i0 ,span))
+              (,(nth 3 outs) (fx+ (if (fx> b0# ,lastf) ,lastf b0#) 1))
+              ,@binds)
+         ,body)))
+
   ;; Inline linearly-interpolated sinc kernel weight at pre-scaled non-negative index x = |cut512 * (t0 - k)|: cut512 = cut * 512.0 is exact (power of 2) and fklen = f64(klen - 1) is hoisted into an XMM register.
   (defmacro kern-w-pos (kern fklen x)
     `(let ((kx# ,x))
@@ -557,10 +579,8 @@
   (def- lin-i-1 ((src i64-vec) (out !i64-vec) (f i64) (n i64) (in-fr i64) (lo i64) (hi i64)
                   (step f64) (flo f64) (fhi f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i (pos-floor t0 in-fr))
-             (fr (f64- t0 (f64 i)))
-             (a (if (fx< i in-fr) (f64 (i64-vec-ref src i)) 0.0))
+      (let-lin-pos (i fr) (f step in-fr)
+            ((a (if (fx< i in-fr) (f64 (i64-vec-ref src i)) 0.0))
              (b (if (fx< (fx+ i 1) in-fr) (f64 (i64-vec-ref src (fx+ i 1))) 0.0))
              (v (f64+ a (f64* fr (f64- b a)))))
         (lin-i-1 src (i64-vec-set out f (quant-in v lo hi flo fhi)) (fx+ f 1) n in-fr lo hi step flo fhi))))
@@ -569,10 +589,8 @@
   (def- lin-i-2 ((src i64-vec) (out !i64-vec) (f i64) (n i64) (in-fr i64) (lo i64) (hi i64)
                   (step f64) (flo f64) (fhi f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i (pos-floor t0 in-fr))
-             (fr (f64- t0 (f64 i)))
-             (ok0 (fx< i in-fr))
+      (let-lin-pos (i fr) (f step in-fr)
+            ((ok0 (fx< i in-fr))
              (ok1 (fx< (fx+ i 1) in-fr))
              (b0 (fxshl i 1))
              (b1 (fx+ b0 2))
@@ -598,10 +616,8 @@
   (def- lin-i-n ((src i64-vec) (out !i64-vec) (f i64) (n i64) (in-fr i64) (ch i64) (lo i64) (hi i64)
                   (step f64) (flo f64) (fhi f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i (pos-floor t0 in-fr))
-             (fr (f64- t0 (f64 i)))
-             ((out !i64-vec) (lin-i-ch src out (fx* f ch) 0 ch (fx* i ch) (fx< i in-fr) (fx< (fx+ i 1) in-fr) lo hi fr flo fhi)))
+      (let-lin-pos (i fr) (f step in-fr)
+            (((out !i64-vec) (lin-i-ch src out (fx* f ch) 0 ch (fx* i ch) (fx< i in-fr) (fx< (fx+ i 1) in-fr) lo hi fr flo fhi)))
         (lin-i-n src out (fx+ f 1) n in-fr ch lo hi step flo fhi))))
 
   ;; Linear resample of general ch-channel float PCM per channel for one output frame.
@@ -615,10 +631,8 @@
   ;; Linear resample of float PCM directly to !f64-vec.
   (def- lin-f-n ((src f64-vec) (out !f64-vec) (f i64) (n i64) (in-fr i64) (ch i64) (step f64)) -> !f64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i (pos-floor t0 in-fr))
-             (fr (f64- t0 (f64 i)))
-             ((out !f64-vec) (lin-f-ch src out (fx* f ch) 0 ch (fx* i ch) (fx< i in-fr) (fx< (fx+ i 1) in-fr) fr)))
+      (let-lin-pos (i fr) (f step in-fr)
+            (((out !f64-vec) (lin-f-ch src out (fx* f ch) 0 ch (fx* i ch) (fx< i in-fr) (fx< (fx+ i 1) in-fr) fr)))
         (lin-f-n src out (fx+ f 1) n in-fr ch step))))
 
   ;; Windowed-sinc inner tap sum over mono integer PCM src[k .. stop1) (#505 BCE, zero calls/allocs).
@@ -633,13 +647,8 @@
   (def- sinc-i-1 ((src i64-vec) (kern f64-vec) (out !i64-vec) (f i64) (n i64) (lastf i64) (span i64)
                   (lo i64) (hi i64) (step f64) (cut f64) (cut512 f64) (fklen f64) (flo f64) (fhi f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i0 (pos-floor t0 (fx+ lastf (fx+ span 2))))
-             (a0 (fx- (fx+ i0 1) span))
-             (k0 (if (fx< a0 0) 0 a0))
-             (b0 (fx+ i0 span))
-             (stop1 (fx+ (if (fx> b0 lastf) lastf b0) 1))
-             (v (if (fx< k0 stop1) (f64* cut (sinc-tap-i1 src kern k0 stop1 t0 cut512 fklen 0.0)) 0.0)))
+      (let-sinc-support (t0 i0 k0 stop1) (f step lastf span)
+            ((v (if (fx< k0 stop1) (f64* cut (sinc-tap-i1 src kern k0 stop1 t0 cut512 fklen 0.0)) 0.0)))
         (sinc-i-1 src kern (i64-vec-set out f (quant-in v lo hi flo fhi)) (fx+ f 1) n lastf span lo hi step cut cut512 fklen flo fhi))))
 
   ;; Windowed-sinc inner tap loop for stereo integer PCM (second half k >= i0 + 1 where k - t0 > 0, zero fabs branch; 6 GPRs + 6 raw XMMs = 100% register calling convention, #505 BCE on src, direct quantized write at base case).
@@ -675,13 +684,8 @@
   (def- sinc-i-2 ((src i64-vec) (kern f64-vec) (out !i64-vec) (f i64) (n i64) (lastf i64) (span i64)
                   (bits i64) (step f64) (cut f64) (cut512 f64) (fklen f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i0 (pos-floor t0 (fx+ lastf (fx+ span 2))))
-             (a0 (fx- (fx+ i0 1) span))
-             (k0 (if (fx< a0 0) 0 a0))
-             (b0 (fx+ i0 span))
-             (stop1 (fx+ (if (fx> b0 lastf) lastf b0) 1))
-             (mid0 (fx+ i0 1))
+      (let-sinc-support (t0 i0 k0 stop1) (f step lastf span)
+            ((mid0 (fx+ i0 1))
              (mid1 (cond ((fx< mid0 k0) k0) ((fx> mid0 stop1) stop1) (t mid0)))
              (ob-b (fxor (fxshl f 1) (fxshl bits 28)))
              ((out !i64-vec)
@@ -713,13 +717,8 @@
                   (span i64) (lo i64) (hi i64) (step f64) (cut f64) (cut512 f64) (fklen f64)
                   (flo f64) (fhi f64)) -> !i64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i0 (pos-floor t0 (fx+ lastf (fx+ span 2))))
-             (a0 (fx- (fx+ i0 1) span))
-             (k0 (if (fx< a0 0) 0 a0))
-             (b0 (fx+ i0 span))
-             (stop1 (fx+ (if (fx> b0 lastf) lastf b0) 1))
-             ((out !i64-vec) (sinc-in-ch src kern out (fx* f ch) 0 ch k0 stop1 lo hi t0 cut cut512 fklen flo fhi)))
+      (let-sinc-support (t0 i0 k0 stop1) (f step lastf span)
+            (((out !i64-vec) (sinc-in-ch src kern out (fx* f ch) 0 ch k0 stop1 lo hi t0 cut cut512 fklen flo fhi)))
         (sinc-i-n src kern out (fx+ f 1) n lastf ch span lo hi step cut cut512 fklen flo fhi))))
 
   ;; Windowed-sinc inner tap loop for stereo float PCM sharing one kernel weight across L & R (#505 BCE).
@@ -737,13 +736,8 @@
   (def- sinc-f-2 ((src f64-vec) (kern f64-vec) (out !f64-vec) (f i64) (n i64) (lastf i64) (span i64)
                   (step f64) (cut f64) (cut512 f64) (fklen f64)) -> !f64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i0 (pos-floor t0 (fx+ lastf (fx+ span 2))))
-             (a0 (fx- (fx+ i0 1) span))
-             (k0 (if (fx< a0 0) 0 a0))
-             (b0 (fx+ i0 span))
-             (stop1 (fx+ (if (fx> b0 lastf) lastf b0) 1))
-             ((out !f64-vec) (if (fx< k0 stop1) (sinc-tap-f2! src kern k0 stop1 out (fxshl f 1) t0 cut512 cut fklen 0.0 0.0) out)))
+      (let-sinc-support (t0 i0 k0 stop1) (f step lastf span)
+            (((out !f64-vec) (if (fx< k0 stop1) (sinc-tap-f2! src kern k0 stop1 out (fxshl f 1) t0 cut512 cut fklen 0.0 0.0) out)))
         (sinc-f-2 src kern out (fx+ f 1) n lastf span step cut cut512 fklen))))
 
   ;; Windowed-sinc inner tap sum over one channel c of ch-channel float PCM (#505 multi-affine BCE).
@@ -766,13 +760,8 @@
   (def- sinc-f-n ((src f64-vec) (kern f64-vec) (out !f64-vec) (f i64) (n i64) (lastf i64) (ch i64)
                   (span i64) (step f64) (cut f64) (cut512 f64) (fklen f64)) -> !f64-vec
     (if (fx>= f n) out
-      (let* ((t0 (f64* (f64 f) step))
-             (i0 (pos-floor t0 (fx+ lastf (fx+ span 2))))
-             (a0 (fx- (fx+ i0 1) span))
-             (k0 (if (fx< a0 0) 0 a0))
-             (b0 (fx+ i0 span))
-             (stop1 (fx+ (if (fx> b0 lastf) lastf b0) 1))
-             ((out !f64-vec) (sinc-fn-ch src kern out (fx* f ch) 0 ch k0 stop1 t0 cut cut512 fklen)))
+      (let-sinc-support (t0 i0 k0 stop1) (f step lastf span)
+            (((out !f64-vec) (sinc-fn-ch src kern out (fx* f ch) 0 ch k0 stop1 t0 cut cut512 fklen)))
         (sinc-f-n src kern out (fx+ f 1) n lastf ch span step cut cut512 fklen))))
 
   ;; Shared resampler: dispatches specialized mono/stereo/general direct-output integer and float kernels.
