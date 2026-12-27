@@ -1,5 +1,8 @@
-/* tests/audio_rt/oracle_a64_start.c -- Minimal freestanding AArch64 syscall/FPCR trampoline for
- * tests/audio_rt/oracle_a64_start_s.aln (Typed Alien-S) linked with audited C11 kernel objects. */
+/* tests/audio_rt/oracle_a64_start.c -- Freestanding AArch64 trampoline for the Typed Alien-S oracle
+ * in tests/audio_rt/oracle_a64_start_s.aln, linked with audited C11 kernel objects. C keeps only
+ * the bare _start, a six-argument mmap, indirect calls, and the C floating-point wrapper from
+ * adsp_fp_a64.h, because that wrapper is part of what's under test. The Alien module owns the
+ * layout offsets, every decision about the raw observations below, output, and exit. */
 #include <stddef.h>
 #include <stdint.h>
 #include "adsp_abi.h"
@@ -13,14 +16,9 @@
 #include "adsp_w1_delay.h"
 #include "adsp_core_chain.h"
 #include "adsp_xf_fb.h"
-#include "ops_offsets.h"
 
 extern int64_t a64_start_step(uint8_t *ws, int64_t ws_len, uint8_t *slab, int64_t slab_len, uint64_t *cmd);
 
-static void sys_write(int fd, const void *buf, size_t n) {
-  register long x0 __asm__("x0") = fd, x1 __asm__("x1") = (long)buf, x2 __asm__("x2") = (long)n, x8 __asm__("x8") = 64;
-  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
-}
 static void sys_exit(int code) {
   register long x0 __asm__("x0") = code, x8 __asm__("x8") = 94;
   __asm__ volatile("svc #0" : : "r"(x0), "r"(x8));
@@ -43,17 +41,18 @@ static uint64_t a64_call_raw(const void *fn, uint64_t a0, uint64_t a1, uint64_t 
                        "v24","v25","v26","v27","v28","v29","v30","v31","cc","memory");
   return r0;
 }
-static int32_t a64_call_hostile(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u) {
+/* cmd[8..11] take the actual and expected FPCR, then the actual and expected FPSR. */
+static int32_t a64_call_hostile(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, uint64_t *cmd) {
   uint64_t oc = adsp_a64_read_fpcr(), os = adsp_a64_read_fpsr();
   adsp_a64_write_fpcr(oc | (1ull << 24) | (1ull << 25) | (3ull << 22));
   adsp_a64_write_fpsr((1ull << 0) | (1ull << 4));
-  uint64_t ec = adsp_a64_read_fpcr(), es = adsp_a64_read_fpsr();
+  cmd[9] = adsp_a64_read_fpcr(); cmd[11] = adsp_a64_read_fpsr();
   struct adsp_a64_fp_state st = adsp_a64_fp_enter();
   int32_t rc = (int32_t)(uint32_t)a64_call_raw(fn, a0, a1, a2, a3, d0u);
   adsp_a64_fp_leave(st);
-  uint64_t ac = adsp_a64_read_fpcr(), as = adsp_a64_read_fpsr();
+  cmd[8] = adsp_a64_read_fpcr(); cmd[10] = adsp_a64_read_fpsr();
   adsp_a64_write_fpcr(oc); adsp_a64_write_fpsr(os);
-  return (ac != ec) ? -90 : (as != es) ? -91 : rc;
+  return rc;
 }
 
 #define KF(p) (const void *)p##_slab_bytes, (const void *)p##_init, (const void *)p##_prefault, \
@@ -64,27 +63,19 @@ static const void *const g_fns[72] = {
   KF(adsp_gm_f), KF(adsp_gm_u), KF(adsp_ops), KF(adsp_w1_gain_mix), KF(adsp_w1_biquad8),
   KF(adsp_w2_svf16), KF(adsp_w1_delay), KF(adsp_core_chain), KF(adsp_xf_fb)
 };
-static const uint64_t g_offs[20] = {
-  OPS_OFF_RING, OPS_OFF_ST_F32, OPS_OFF_ST_F64, OPS_OFF_ST_I32, OPS_OFF_ST_I64, OPS_OFF_ST_I16,
-  OPS_OFF_DL, OPS_OFF_BLK_SUM, OPS_OFF_CTL_CNT, OPS_OFF_PR, OPS_OFF_PR64, OPS_OFF_TB,
-  OPS_OFF_BA, OPS_OFF_BT, OPS_OFF_BP, OPS_OFF_BS, OPS_OFF_BLK0, OPS_OFF_STATS, OPS_OFF_SCHED, OPS_SCHED_CNT
-};
 
 void _start(void) {
   uint8_t *ws = alloc_mmap(262144u), *slab = ws;
   int64_t slab_len = 262144, last = 0;
-  uint64_t cmd[8] = {0};
+  uint64_t cmd[12] = {0};
   if (!ws) sys_exit(1);
-  __builtin_memcpy(ws, g_offs, sizeof(g_offs));
   for (;;) {
-    cmd[0] = (uint64_t)(uintptr_t)ws; cmd[4] = 0; cmd[7] = (uint64_t)last;
+    cmd[0] = (uint64_t)(uintptr_t)ws; cmd[7] = (uint64_t)last;
     int64_t op = a64_start_step(ws, 262144, slab, slab_len, cmd);
-    if (op == 0) sys_exit(0);
-    if (op == 1) { sys_write(1, (const void *)cmd[1], (size_t)cmd[2]); last = 0; }
-    else if (op == 2) { size_t sz = (size_t)(uint32_t)cmd[1]; slab = alloc_mmap(sz); slab_len = slab ? (int64_t)sz : 0; last = (int64_t)(uintptr_t)slab; }
-    else if (op == 3) { uint64_t r = a64_call_raw(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]); last = (cmd[1] % 8u == 0u) ? (int64_t)(uint32_t)r : (int64_t)(int32_t)(uint32_t)r; }
-    else if (op == 4) { last = (int64_t)a64_call_hostile(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]); }
-    else if (op == 5) { struct adsp_a64_fp_state fp = adsp_a64_fp_enter(); last = (int64_t)(int32_t)(uint32_t)a64_call_raw(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]); adsp_a64_fp_leave(fp); }
-    else { sys_write(1, "A64_FAIL\n", 9u); sys_exit((int)cmd[1]); }
+    if (op == 2) { size_t sz = (size_t)(uint32_t)cmd[1]; slab = alloc_mmap(sz); slab_len = slab ? (int64_t)sz : 0; last = (int64_t)(uintptr_t)slab; }
+    else if (op == 3) { last = (int64_t)(uint32_t)a64_call_raw(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]); }
+    else if (op == 4) { last = (int64_t)(uint32_t)a64_call_hostile(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], cmd); }
+    else if (op == 5) { struct adsp_a64_fp_state fp = adsp_a64_fp_enter(); last = (int64_t)(uint32_t)a64_call_raw(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6]); adsp_a64_fp_leave(fp); }
+    else sys_exit(1);
   }
 }

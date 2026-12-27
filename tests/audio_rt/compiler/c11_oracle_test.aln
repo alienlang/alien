@@ -383,50 +383,53 @@
     (lay/placed-offset pl)
     0))
 
-;; Generate `ops_offsets.h` with layout constants and offsets directly from the certified layouts.
-(def- make-offsets-h ((pf sc/Program) (po sc/Program)) -> str
+;; The certified layout values that both oracles need, in the order `oracle_x64_driver.aln` indexes them.
+;; Values 4 through 23 are also the AArch64 oracle's offsets, so one list feeds both drivers and
+;; no generated C header sits between these layouts and either oracle.
+(def- layout-values ((pf sc/Program) (po sc/Program)) -> (list i64)
   (let* ((lf (sc/program-layout pf))
          (sc-reg (ir/kernel-find-region (sc/program-kernel po) (sc/program-sched po)))
          (sc-cnt (if (null sc-reg) 1 (ir/region-count sc-reg))))
-    (cat "#ifndef ADSP_OPS_OFFSETS_H\n#define ADSP_OPS_OFFSETS_H\n"
-         "#define GM_F_HASH " (str (lay/layout-hash lf)) "ull\n"
-         "#define GM_F_SLAB_BYTES " (str (lay/layout-slab-bytes lf)) "u\n"
-         "#define GM_F_SLAB_ALIGN " (str (lay/layout-slab-align lf)) "u\n"
-         "#define GM_F_OFF_STATS " (str (off-of pf (sc/program-stats pf))) "u\n"
-         "#define OPS_OFF_RING " (str (off-of po (sc/program-ring po))) "u\n"
-         "#define OPS_OFF_ST_F32 " (str (off-of po "st_f32")) "u\n"
-         "#define OPS_OFF_ST_F64 " (str (off-of po "st_f64")) "u\n"
-         "#define OPS_OFF_ST_I32 " (str (off-of po "st_i32")) "u\n"
-         "#define OPS_OFF_ST_I64 " (str (off-of po "st_i64")) "u\n"
-         "#define OPS_OFF_ST_I16 " (str (off-of po "st_i16")) "u\n"
-         "#define OPS_OFF_DL " (str (off-of po "dl")) "u\n"
-         "#define OPS_OFF_BLK_SUM " (str (off-of po "blk_sum")) "u\n"
-         "#define OPS_OFF_CTL_CNT " (str (off-of po "ctl_cnt")) "u\n"
-         "#define OPS_OFF_PR " (str (off-of po "pr")) "u\n"
-         "#define OPS_OFF_PR64 " (str (off-of po "pr64")) "u\n"
-         "#define OPS_OFF_TB " (str (off-of po "tb")) "u\n"
-         "#define OPS_OFF_BA " (str (off-of po "ba")) "u\n"
-         "#define OPS_OFF_BT " (str (off-of po "bt")) "u\n"
-         "#define OPS_OFF_BP " (str (off-of po "bp")) "u\n"
-         "#define OPS_OFF_BS " (str (off-of po "bs")) "u\n"
-         "#define OPS_OFF_BLK0 " (str (off-of po "_adsp_blk_1_0")) "u\n"
-         "#define OPS_OFF_STATS " (str (off-of po (sc/program-stats po))) "u\n"
-         "#define OPS_OFF_SCHED " (str (off-of po (sc/program-sched po))) "u\n"
-         "#define OPS_SCHED_CNT " (str sc-cnt) "u\n"
-         "#define W1_BQ_OFF_ST " (str (off-of (kw1/w1-biquad8 t) "st_bq8")) "u\n"
-         "#define W1_BQ_OFF_XF " (str (off-of (kw1/w1-biquad8 t) "xf_bq8")) "u\n"
-         "#define W1_BQ_OFF_HIST " (str (off-of (kw1/w1-biquad8 t) "hist_bq8")) "u\n"
-         "#define W1_BQ_OFF_ACT " (str (off-of (kw1/w1-biquad8 t) "bk_0_act")) "u\n"
-         "#define W1_BQ_OFF_TGT " (str (off-of (kw1/w1-biquad8 t) "bk_0_tgt")) "u\n"
-         "#define W1_BQ_OFF_PND " (str (off-of (kw1/w1-biquad8 t) "bk_0_pnd")) "u\n"
-         "#define W1_BQ_OFF_SCHED " (str (off-of (kw1/w1-biquad8 t) (sc/program-sched (kw1/w1-biquad8 t)))) "u\n"
-         "#define W2_XFFB_OFF_ST " (str (off-of (xf-fb-program) "st_bq")) "u\n"
-         "#define W2_XFFB_OFF_XF " (str (off-of (xf-fb-program) "xf_bq")) "u\n"
-         "#define W2_XFFB_OFF_HIST " (str (off-of (xf-fb-program) "hist_bq")) "u\n"
-         "#define W2_XFFB_OFF_DL " (str (off-of (xf-fb-program) "dl_dl_0")) "u\n"
-         "#define W2_XFFB_OFF_SCHED " (str (off-of (xf-fb-program) (sc/program-sched (xf-fb-program)))) "u\n"
-         "#define W2_SVF_OFF_ST " (str (off-of (kw1/w2-svf16 t) "st_svf16")) "u\n"
-         "#endif\n")))
+    (list (lay/layout-hash lf) (lay/layout-slab-bytes lf) (lay/layout-slab-align lf)
+          (off-of pf (sc/program-stats pf)) (off-of po (sc/program-ring po))
+          (off-of po "st_f32") (off-of po "st_f64") (off-of po "st_i32") (off-of po "st_i64")
+          (off-of po "st_i16") (off-of po "dl") (off-of po "blk_sum") (off-of po "ctl_cnt")
+          (off-of po "pr") (off-of po "pr64") (off-of po "tb") (off-of po "ba") (off-of po "bt")
+          (off-of po "bp") (off-of po "bs") (off-of po "_adsp_blk_1_0")
+          (off-of po (sc/program-stats po)) (off-of po (sc/program-sched po)) sc-cnt
+          (off-of (kw1/w1-biquad8 t) "st_bq8") (off-of (kw1/w1-biquad8 t) "xf_bq8")
+          (off-of (kw1/w1-biquad8 t) "hist_bq8") (off-of (kw1/w1-biquad8 t) "bk_0_act")
+          (off-of (kw1/w1-biquad8 t) "bk_0_tgt") (off-of (kw1/w1-biquad8 t) "bk_0_pnd")
+          (off-of (kw1/w1-biquad8 t) (sc/program-sched (kw1/w1-biquad8 t)))
+          (off-of (xf-fb-program) "dl_dl_0")
+          (off-of (xf-fb-program) (sc/program-sched (xf-fb-program)))
+          (off-of (kw1/w2-svf16 t) "st_svf16"))))
+
+;; Render the layout values as the Alien module that the x86-64 driver imports.
+(def- offsets-module ((xs (list i64))) -> str
+  (cat "(module oracle_x64_offsets\n  (export vals)\n"
+       "  ;; Certified layout values for this oracle build.\n"
+       "  (def vals () -> (list i64) (list" (vals-str xs "") ")))\n"))
+
+;; Join layout values with spaces for `offsets-module`.
+(def- vals-str ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (vals-str (cdr xs) (cat acc " " (str (car xs))))))
+
+;; Pack layout values as little-endian u64 words for `--embed-blob`.
+(def- pack-u64s ((xs (list i64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (pack-u64s (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+;; Take `n` layout values after skipping `skip` of them.
+(def- sub-vals ((xs (list i64)) (skip i64) (n i64)) -> (list i64)
+  (cond ((null xs) nil)
+        ((fx> skip 0) (sub-vals (cdr xs) (fx- skip 1) n))
+        ((fx= n 0) nil)
+        (t (cons (car xs) (sub-vals (cdr xs) 0 (fx- n 1))))))
+
+;; Replace the first occurrence of `old` in `text`, or return "" when it doesn't occur.
+(def- replace-once ((text str) (old str) (new str)) -> str
+  (let ((i (string-find text old 0)))
+    (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
 
 ;; Emit a Program's C11 source and header into `dir/<name>.{c,h}`.
 (def- emit-to-dir ((p sc/Program) (dir str)) -> str !fs
@@ -1143,24 +1146,22 @@
               (e9 (if (equal e8 "") (audit-kernel-targets clang dir "adsp_xf_fb" targets tls) e8)))
          (if (not (equal e9 "")) e9 (run-audit-negatives clang dir tls)))))))
 
-;; Compile Pure-Alien `oracle_x64_driver.aln` to a relocatable x86-64 object under `--strict-types --verify-ir`.
-(def- compile-x64-driver ((root str) (dir str)) -> str (!fs-ro !exec)
-  (let* ((obj (sh/path-join dir "oracle_x64_driver.o"))
-         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
-                               "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
-                               "--target" "x86-64-linux"
-                               "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
-                               "--out-obj" obj) "")))
+;; Compile Pure-Alien `oracle_x64_driver.aln` against one generated offsets module.
+(def- compile-x64-driver ((root str) (libdir str) (obj str)) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                              "--lib-dir" libdir
+                              "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                              "--target" "x86-64-linux"
+                              "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
+                              "--out-obj" obj) "")))
     (if (fx= (at r 0) 0) "" (cat "compile oracle_x64_driver.aln failed: " (at r 1) (at r 2)))))
 
-;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
-(def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
-    -> (pair str str) (!fs-ro !exec)
-  (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
-         (args (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
+;; Link one driver and one copy of the vtable against the exact audited objects, then run the oracle.
+(def- link-run-x64 ((clang str) (root str) (dir str) (bin str) (driver str) (main-c str) (obj-tag str))
+    -> (tuple i64 str str) (!fs-ro !exec)
+  (let* ((args (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math"
                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
-                     (sh/path-join dir "oracle_x64_driver.o")
-                     (sh/path-join root "tests/audio_rt/oracle_x64_main.c")
+                     driver main-c
                      (sh/path-join dir (cat "adsp_gm_f_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_gm_u_" obj-tag ".o"))
                      (sh/path-join dir (cat "adsp_ops_" obj-tag ".o"))
@@ -1173,11 +1174,59 @@
                      "-lm" "-o" bin))
          (br (sh/exec-cmd args "")))
     (if (not (fx= (at br 0) 0))
-      (cons (cat "x64 audited oracle link (" tag ") failed: " (at br 2)) "")
-      (let ((rr (sh/exec-timeout 60 nil (list bin) "")))
-        (if (not (fx= (at rr 0) 0))
-          (cons (cat "x64 audited oracle run (" tag ") exited " (str (at rr 0)) ": " (at rr 2)) (at rr 1))
-          (cons (check-oracle-lines (cat "x64-" tag) (at rr 1) expected) (at rr 1)))))))
+      (vec -1 "" (cat "x64 oracle link failed: " (at br 2)))
+      (sh/exec-timeout 60 nil (list bin) ""))))
+
+;; Link and run x86-64 oracle against the EXACT audited release objects (`dir/<name>_<obj-tag>.o`).
+(def- run-x64-audited ((clang str) (root str) (dir str) (tag str) (obj-tag str) (expected (list str)))
+    -> (pair str str) (!fs-ro !exec)
+  (let ((rr (link-run-x64 clang root dir (sh/path-join dir (cat "oracle_x64_" tag))
+                          (sh/path-join dir "oracle_x64_driver.o")
+                          (sh/path-join root "tests/audio_rt/oracle_x64_main.c") obj-tag)))
+    (if (not (fx= (at rr 0) 0))
+      (cons (cat "x64 audited oracle (" tag ") exited " (str (at rr 0)) ": " (at rr 2)) (at rr 1))
+      (cons (check-oracle-lines (cat "x64-" tag) (at rr 1) expected) (at rr 1)))))
+
+;; Require one planted fault to fail with `want` in its output, rather than passing or failing elsewhere.
+(def- expect-fault ((label str) (rr (tuple i64 str str)) (want str)) -> str
+  (if (and (not (fx= (at rr 0) 0)) (s/contains (cat (at rr 1) (at rr 2)) want))
+    ""
+    (cat "planted fault " label " wasn't killed as " want " (exit " (str (at rr 0)) "): "
+         (at rr 1) (at rr 2))))
+
+;; Flip one MXCSR bit in a temporary copy and require the hostile-invariance failure.
+(def- x64-mxcsr-fault ((clang str) (root str) (dir str) (tag str) (replacement str))
+    -> str (!fs !fs-ro !exec)
+  (let* ((bad-c (sh/path-join dir (cat tag ".c")))
+         (text (replace-once (read-file (sh/path-join root "tests/audio_rt/oracle_x64_main.c"))
+                             "return a;" replacement)))
+    (if (equal text "")
+      (cat "planted fault " tag " found no return a;")
+      (progn
+        (write-file bad-c text)
+        (expect-fault tag
+                      (link-run-x64 clang root dir (sh/path-join dir (cat "oracle_x64_" tag))
+                                    (sh/path-join dir "oracle_x64_driver.o") bad-c "x64_sw")
+                      "ORACLE_FAIL: gm hostile reject invariance")))))
+
+;; Reject changed MXCSR sticky and control bits and a layout hash the kernels never had.
+(def- x64-faults ((clang str) (root str) (dir str) (vals (list i64))) -> str (!fs !fs-ro !exec)
+  (let* ((e-sticky (x64-mxcsr-fault clang root dir "bad_mxcsr" "return a ^ 0x20u;"))
+         (e1 (if (equal e-sticky "")
+               (x64-mxcsr-fault clang root dir "bad_mxcsr_control" "return a ^ 0x40u;")
+               e-sticky))
+         (libdir (sh/path-join dir "bad_hash"))
+         (_m (sh/mkdir-p libdir))
+         (_w (write-file (sh/path-join libdir "oracle_x64_offsets.aln")
+                         (offsets-module (cons (fx+ (car vals) 1) (cdr vals)))))
+         (bad-o (sh/path-join libdir "driver.o"))
+         (e2 (if (equal e1 "") (compile-x64-driver root libdir bad-o) e1)))
+    (if (not (equal e2 ""))
+      e2
+      (expect-fault "bad_hash"
+                    (link-run-x64 clang root dir (sh/path-join dir "oracle_x64_bad_hash") bad-o
+                                  (sh/path-join root "tests/audio_rt/oracle_x64_main.c") "x64_sw")
+                    "ORACLE_FAIL: gm_f meta"))))
 
 ;; Build and run sanitized x86-64 oracle from `.c` sources (separate test artifact per §7.2, never gcc).
 (def- run-x64-sanitized ((clang str) (root str) (dir str) (tag str) (san-flags (list str)) (expected (list str)))
@@ -1227,53 +1276,94 @@
                                               (sh/path-join dir "oracle_x64_swfma") "--valgrind") "")))
         (if (fx= (at r 0) 0) "" (cat "valgrind failed (exit " (str (at r 0)) "): " (at r 2)))))))
 
-;; Link the EXACT audited freestanding `a64_gnu` kernel objects with `oracle_a64_start.o` and run under qemu-aarch64.
+;; The exact audited freestanding `a64_gnu` kernel objects, as bytes for the static linker.
+(def- a64-kernels ((dir str)) -> (list str) !fs-ro
+  (list (read-file (sh/path-join dir "adsp_gm_f_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_gm_u_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_ops_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_w1_gain_mix_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_w1_biquad8_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_w2_svf16_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_w1_delay_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
+        (read-file (sh/path-join dir "adsp_xf_fb_a64_gnu.o"))))
+
+;; Link one trampoline and the Alien oracle with the audited kernels, then run them under qemu.
+(def- link-run-start ((qemu str) (dir str) (tag str) (o-c str) (o-s str) (kernels (list str)))
+    -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (match (link-a64-elf (cons (read-file o-c) (cons (read-file o-s) kernels)) "_start")
+    ((res/Err m) (vec -1 "" (cat "AArch64 static ELF link failed: " m)))
+    ((res/Ok elf)
+     (let* ((bin (sh/path-join dir (cat "oracle_a64_" tag)))
+            (_w (write-file bin elf))
+            (ch (sh/exec-cmd (list "/bin/chmod" "+x" bin) "")))
+       (if (not (fx= (at ch 0) 0))
+         (vec -1 "" (cat "chmod failed on " bin ": " (at ch 2)))
+         (sh/exec-timeout 60 nil (list qemu bin) ""))))))
+
+;; Plant one fault in the trampoline's floating-point observations and require exit 19 from the oracle.
+;; That's the state after the first hostile call, so a -90 or -91 that went missing would run on instead.
+(def- start-bad-c ((clang str) (qemu str) (root str) (dir str) (kernels (list str)) (o-s str)
+                   (tag str) (old str) (new str)) -> str (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join dir (cat tag ".c")))
+         (obj (sh/path-join dir (cat tag ".o")))
+         (text (replace-once (read-file (sh/path-join root "tests/audio_rt/oracle_a64_start.c")) old new)))
+    (if (equal text "")
+      (cat "planted fault " tag " found no " old)
+      (progn
+        (write-file src text)
+        (let ((b (build-freestanding clang "aarch64-linux-gnu"
+                                     (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
+                                     src obj)))
+          (if (not (equal b ""))
+            (cat "planted fault " tag " didn't compile: " b)
+            (let ((rr (link-run-start qemu dir tag obj o-s kernels)))
+              (if (and (fx= (at rr 0) 19) (s/contains (at rr 1) "A64_FAIL"))
+                ""
+                (cat "planted fault " tag " wasn't killed at exit 19 (exit " (str (at rr 0)) "): "
+                     (at rr 1) (at rr 2))))))))))
+
+;; Link the EXACT audited freestanding `a64_gnu` kernel objects with `oracle_a64_start.o` and run
+;; under qemu-aarch64, then plant a changed FPCR and a changed FPSR in the trampoline.
 (def- run-a64-qemu ((clang str) (root str) (dir str) (expected (list str))) -> str (!io !fs !fs-ro !exec)
   (let ((qemu (find-qemu)))
     (if (equal qemu "")
       (progn (print "[SKIP] AArch64 C11 live differential check: qemu-aarch64 not found") "")
-      (let* ((o-gmf (sh/path-join dir "adsp_gm_f_a64_gnu.o"))
-             (o-gmu (sh/path-join dir "adsp_gm_u_a64_gnu.o"))
-             (o-ops (sh/path-join dir "adsp_ops_a64_gnu.o"))
-             (o-w1gm (sh/path-join dir "adsp_w1_gain_mix_a64_gnu.o"))
-             (o-w1bq (sh/path-join dir "adsp_w1_biquad8_a64_gnu.o"))
-             (o-w2sv (sh/path-join dir "adsp_w2_svf16_a64_gnu.o"))
-             (o-w1dl (sh/path-join dir "adsp_w1_delay_a64_gnu.o"))
-             (o-cc (sh/path-join dir "adsp_core_chain_a64_gnu.o"))
-             (o-xfb (sh/path-join dir "adsp_xf_fb_a64_gnu.o"))
-             (o-st (sh/path-join dir "q_start.o"))
+      (let* ((o-st (sh/path-join dir "q_start.o"))
              (o-st-s (sh/path-join dir "q_start_s.o"))
+             (kernels (a64-kernels dir))
              (b4 (build-freestanding clang "aarch64-linux-gnu"
                                      (list (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir))
                                      (sh/path-join root "tests/audio_rt/oracle_a64_start.c") o-st))
              (r4s (if (not (equal b4 "")) nil
                     (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "aarch64-none" "--alien-s"
-                                       "--hidden" "-O2" "--verify-ir"
+                                       "--hidden" "-O2" "--verify-ir" "--allow-syscall"
+                                       "--embed-blob" (cat "a64_start_offs=" (sh/path-join dir "a64_start_offs.bin"))
                                        "--file" (sh/path-join root "tests/audio_rt/oracle_a64_start_s.aln")
                                        "--out-obj" o-st-s) "")))
              (b4s (cond ((not (equal b4 "")) b4)
                         ((not (fx= (at r4s 0) 0)) (cat "oracle_a64_start_s.aln build failed: " (at r4s 1) (at r4s 2)))
                         (t ""))))
-        (if (not (equal b4s "")) b4s
-          (let ((lk (link-a64-elf (list (read-file o-st) (read-file o-st-s) (read-file o-gmf) (read-file o-gmu)
-                                        (read-file o-ops) (read-file o-w1gm) (read-file o-w1bq) (read-file o-w2sv)
-                                        (read-file o-w1dl) (read-file o-cc) (read-file o-xfb))
-                                  "_start")))
-            (match lk
-              ((res/Err m) (cat "AArch64 static ELF link failed: " m))
-              ((res/Ok elf)
-               (let* ((bin (sh/path-join dir "oracle_a64_bin"))
-                      (_w (write-file bin elf))
-                      (ch (sh/exec-cmd (list "/bin/chmod" "+x" bin) "")))
-                 (if (not (fx= (at ch 0) 0))
-                   (cat "chmod failed on " bin ": " (at ch 2))
-                   (let ((rr (sh/exec-timeout 60 nil (list qemu bin) "")))
-                     (if (not (fx= (at rr 0) 0))
+        (if (not (equal b4s ""))
+          b4s
+          (let* ((rr (link-run-start qemu dir "bin" o-st o-st-s kernels))
+                 (e0 (if (not (fx= (at rr 0) 0))
                        (cat "qemu-aarch64 run failed (exit " (str (at rr 0)) "): " (at rr 1) (at rr 2))
-                       (check-oracle-lines "qemu-aarch64" (at rr 1) expected)))))))))))))
+                       (check-oracle-lines "qemu-aarch64" (at rr 1) expected)))
+                 (e1 (if (equal e0 "")
+                       (start-bad-c clang qemu root dir kernels o-st-s "bad_fpcr"
+                                    "cmd[8] = adsp_a64_read_fpcr();"
+                                    "cmd[8] = adsp_a64_read_fpcr() ^ 1ull;")
+                       e0)))
+            (if (equal e1 "")
+              (start-bad-c clang qemu root dir kernels o-st-s "bad_fpsr"
+                           "cmd[10] = adsp_a64_read_fpsr();"
+                           "cmd[10] = adsp_a64_read_fpsr() ^ 1ull;")
+              e1)))))))
 
 ;; Entry point: runs audits, x86-64 audited SW-FMA and HW-FMA oracles, UBSan-trap, clang ASan+UBSan (or [SKIP]),
-;; Valgrind, and live qemu-aarch64 over the audited release objects. Returns 0 on pass.
+;; Valgrind, live qemu-aarch64 over the audited release objects, and planted floating-point and
+;; layout faults on both targets. Returns 0 on pass.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-repo-root))
          (clang (or (sh/which "clang") "")))
@@ -1297,10 +1387,13 @@
                     (e-w4 (emit-to-dir (kw1/w1-delay t) dir))
                     (e-cc (emit-to-dir (core-chain-program) dir))
                     (e-xfb (emit-to-dir (xf-fb-program) dir))
-                    (_oh (write-file (sh/path-join dir "ops_offsets.h") (make-offsets-h pf po)))
+                    (vals (layout-values pf po))
+                    (_oh (write-file (sh/path-join dir "oracle_x64_offsets.aln") (offsets-module vals)))
+                    (_ob (write-file (sh/path-join dir "a64_start_offs.bin")
+                                     (strbuf-to-str (pack-u64s (sub-vals vals 4 20) (strbuf-new 160)))))
                     (e-em (cat e-gmf e-gmu e-ops e-w1 e-w2 e-w3 e-w4 e-cc e-xfb))
                     (e-aud (if (equal e-em "") (run-audit-suite clang dir) (cat "emit failed: " e-em)))
-                    (e-drv (if (equal e-aud "") (compile-x64-driver root dir) e-aud)))
+                    (e-drv (if (equal e-aud "") (compile-x64-driver root dir (sh/path-join dir "oracle_x64_driver.o")) e-aud)))
                (if (not (equal e-drv ""))
                  (progn (print-err (cat "[FAIL] c11_oracle audit: " e-drv)) 1)
                  (let* ((r-sw (run-x64-audited clang root dir "swfma" "x64_sw" expected))
@@ -1322,7 +1415,8 @@
                         (e-vg (if (and (equal (car r-sw) "") (equal (car r-hw) "") (equal e-ub "") (equal e-san ""))
                                 (run-valgrind-check dir) ""))
                         (e-a64 (if (and (equal (car r-sw) "") (equal (car r-hw) "") (equal e-ub "") (equal e-san "") (equal e-vg ""))
-                                 (run-a64-qemu clang root dir expected) "")))
+                                 (run-a64-qemu clang root dir expected) ""))
+                        (e-faults (if (and (equal (car r-sw) "") (equal e-a64 "")) (x64-faults clang root dir vals) "")))
                    (cond
                      ((not (equal (car r-sw) "")) (progn (print-err (cat "[FAIL] " (car r-sw))) 1))
                      ((not (equal (car r-hw) "")) (progn (print-err (cat "[FAIL] " (car r-hw))) 1))
@@ -1330,4 +1424,5 @@
                      ((not (equal e-san "")) (progn (print-err (cat "[FAIL] " e-san)) 1))
                      ((not (equal e-vg "")) (progn (print-err (cat "[FAIL] " e-vg)) 1))
                      ((not (equal e-a64 "")) (progn (print-err (cat "[FAIL] " e-a64)) 1))
+                     ((not (equal e-faults "")) (progn (print-err (cat "[FAIL] " e-faults)) 1))
                      (t 0))))))))))))

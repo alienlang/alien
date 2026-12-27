@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The audio oracles now decide their own results in Alien. The AArch64 drivers write and exit through Typed
+  Alien-S syscalls, carry their certified layout offsets as an embedded blob, and turn raw register observations
+  into the same failure codes as before, while the x86-64 driver calls every kernel itself and checks that the C
+  MXCSR wrapper restored its bits. That removes 40 of the 329 C lines across the three harnesses. The rest is the
+  bare entry points, memory mapping, indirect kernel calls, the register assembly, and a typed vtable that makes C
+  check every generated kernel signature. Nine planted faults now prove that each moved check still fires.
 - Android AAudio duplex now handles read limits, xrun and drift state, capture assembly, and render accounting in
   Typed Alien-S. The C callback owns platform calls, synchronization, and allocation. On x86-64 with GCC `-O2`, the C
   object's code goes from 4,638 to 3,918 bytes, and the new leaf object adds 1,650 bytes, so the pair is 930 bytes

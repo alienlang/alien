@@ -1,8 +1,13 @@
 ;;; tests/audio_rt/oracle_x64_driver.aln -- Pure-Alien x86-64 differential oracle and ABI contract
 ;;; driver for audio_rt.emit_c11 (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.5, 5.6, 5.7, 7.2, 7.5).
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
-;;; with the minimal C-ABI vtable table & hostile-MXCSR trampoline in tests/audio_rt/oracle_x64_main.c
-;;; (non-hostile vtable calls go straight through `call-c-fn`).
+;;; with the C-ABI vtable in tests/audio_rt/oracle_x64_main.c. Every vtable call goes through
+;;; `call-c-fn` here, including hostile ones: this module chooses the hostile MXCSR, skips it under
+;;; Valgrind, and decides whether the C wrapper under test restored the control and sticky bits.
+;;; The runner writes the certified layout offsets as `oracle_x64_offsets` beside the build, so no
+;;; generated C header sits between the layouts and this driver.
+
+(import oracle_x64_offsets :as oo)
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
@@ -11,15 +16,10 @@
 (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 
-(extern-c ox-set-vg "ox_set_vg" ((v i32)) -> void)
 (extern-c ox-has-fma "ox_has_fma" () -> i32)
-(extern-c ox-off "ox_off" ((i i32)) -> u64)
 (extern-c ox-vt "ox_vt_ptr" ((k i32)) -> c-ptr)
-(extern-c ox-init-h "ox_init" ((k i32) (s c-ptr) (r u32) (h i32)) -> i32)
-(extern-c ox-pset-h "ox_pset" ((k i32) (s c-ptr) (i u32) (v f64) (h i32)) -> i32)
-(extern-c ox-bset-h "ox_bset" ((k i32) (s c-ptr) (i u32) (c c-ptr) (n u32) (h i32)) -> i32)
-(extern-c ox-push-h "ox_push" ((k i32) (s c-ptr) (e c-ptr) (n u32) (h i32)) -> i32)
-(extern-c ox-proc-h "ox_proc" ((k i32) (s c-ptr) (i c-ptr) (o c-ptr) (n u32) (h i32)) -> i32)
+(extern-c ox-hostile-enter "ox_hostile_enter" ((h u32)) -> u64)
+(extern-c ox-hostile-leave "ox_hostile_leave" ((st u64)) -> u32)
 
 ;; ---- Direct `call-c-fn` calls through `struct ox_vt` slots (offsets pinned in oracle_x64_main.c) ----
 
@@ -32,17 +32,61 @@
     (call-c-fn (c-fn () -> u64) (ox-fn k 8))
     (call-c-fn (c-fn () -> u32) (ox-fn k (fx* 8 (if (and (fx>= w 0) (fx< w 8)) w 8))))))
 
-;; init/param_set/bank_set/ring_push_n/process call directly when `h` == 0, else via the C hostile-MXCSR `H_WRAP`.
-(def- ox-init ((k i64) (s int) (r i64) (h i64)) -> i64 !ffi
-  (if (fx= h 0) (call-c-fn (c-fn (c-ptr u32) -> i32) (ox-fn k 72) s r) (ox-init-h k s r h)))
-(def- ox-pset ((k i64) (s int) (i i64) (v f64) (h i64)) -> i64 !ffi
-  (if (fx= h 0) (call-c-fn (c-fn (c-ptr u32 f64) -> i32) (ox-fn k 80) s i v) (ox-pset-h k s i v h)))
-(def- ox-bset ((k i64) (s int) (i i64) (c int) (n i64) (h i64)) -> i64 !ffi
-  (if (fx= h 0) (call-c-fn (c-fn (c-ptr u32 c-ptr u32) -> i32) (ox-fn k 96) s i c n) (ox-bset-h k s i c n h)))
-(def- ox-push ((k i64) (s int) (e int) (n i64) (h i64)) -> i64 !ffi
-  (if (fx= h 0) (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) (ox-fn k 120) s e n) (ox-push-h k s e n h)))
-(def- ox-proc ((k i64) (s int) (i int) (o int) (n i64) (h i64)) -> i64 !ffi
-  (if (fx= h 0) (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) (ox-fn k 128) s i o n) (ox-proc-h k s i o n h)))
+;; True when this call should run under a hostile MXCSR. Valgrind doesn't model MXCSR faithfully,
+;; so the runner's `--valgrind` run makes the same calls without the hostile state, as before.
+(def- ox-hostile-p ((h i64)) -> bool !io
+  (and (not (fx= h 0)) (not (has-vg-arg (sys-argv)))))
+
+;; Finish a hostile call: the C wrapper restores its saved MXCSR and the caller's, and this checks
+;; that what it restored still carries the hostile control bits (0xFFC0) and sticky bits (0x003F).
+(def- ox-finish ((st int) (rc i64)) -> i64 !ffi
+  (let ((a (ox-hostile-leave st)))
+    (if (or (not (fx= (fxand a 65472) (fxand 65505 65472)))
+            (not (fx= (fxand a 63) (fxand 65505 63))))
+      -99
+      rc)))
+
+;; Call kernel `k`'s init, under hostile MXCSR 0xFFE1 when `h` asks for it.
+(def- ox-init ((k i64) (s int) (r i64) (h i64)) -> i64 (!io !ffi)
+  (let ((fn (ox-fn k 72)))
+    (if (ox-hostile-p h)
+      (let* ((st (ox-hostile-enter 65505)) (rc (call-c-fn (c-fn (c-ptr u32) -> i32) fn s r)))
+        (ox-finish st rc))
+      (call-c-fn (c-fn (c-ptr u32) -> i32) fn s r))))
+
+;; Call kernel `k`'s param_set, under a hostile MXCSR when `h` asks for it.
+(def- ox-pset ((k i64) (s int) (i i64) (v f64) (h i64)) -> i64 (!io !ffi)
+  (let ((fn (ox-fn k 80)))
+    (if (ox-hostile-p h)
+      (let* ((st (ox-hostile-enter 65505)) (rc (call-c-fn (c-fn (c-ptr u32 f64) -> i32) fn s i v)))
+        (ox-finish st rc))
+      (call-c-fn (c-fn (c-ptr u32 f64) -> i32) fn s i v))))
+
+;; Call kernel `k`'s bank_set, under a hostile MXCSR when `h` asks for it.
+(def- ox-bset ((k i64) (s int) (i i64) (c int) (n i64) (h i64)) -> i64 (!io !ffi)
+  (let ((fn (ox-fn k 96)))
+    (if (ox-hostile-p h)
+      (let* ((st (ox-hostile-enter 65505))
+             (rc (call-c-fn (c-fn (c-ptr u32 c-ptr u32) -> i32) fn s i c n)))
+        (ox-finish st rc))
+      (call-c-fn (c-fn (c-ptr u32 c-ptr u32) -> i32) fn s i c n))))
+
+;; Call kernel `k`'s ring_push_n, under a hostile MXCSR when `h` asks for it.
+(def- ox-push ((k i64) (s int) (e int) (n i64) (h i64)) -> i64 (!io !ffi)
+  (let ((fn (ox-fn k 120)))
+    (if (ox-hostile-p h)
+      (let* ((st (ox-hostile-enter 65505)) (rc (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) fn s e n)))
+        (ox-finish st rc))
+      (call-c-fn (c-fn (c-ptr c-ptr u32) -> i32) fn s e n))))
+
+;; Call kernel `k`'s process, under a hostile MXCSR when `h` asks for it.
+(def- ox-proc ((k i64) (s int) (i int) (o int) (n i64) (h i64)) -> i64 (!io !ffi)
+  (let ((fn (ox-fn k 128)))
+    (if (ox-hostile-p h)
+      (let* ((st (ox-hostile-enter 65505))
+             (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) fn s i o n)))
+        (ox-finish st rc))
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr u32) -> i32) fn s i o n))))
 
 ;; table_set@88, prefault@104, position@112, process_interleaved@136 (never hostile-wrapped).
 (def- ox-tset ((k i64) (s int) (i i64) (d int) (n i64)) -> i64 !ffi
@@ -59,8 +103,11 @@
 ;; Convert exact integer `x` to fixnum `i64`.
 (def- to-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-;; Fetch layout offset `idx` from `ops_offsets.h` as fixnum `i64`.
-(def- off-fx ((idx i64)) -> i64 !ffi (to-fx (ox-off idx)))
+;; Read certified layout value `i` from the module that the runner generated for this build.
+(def- ox-off ((i i64)) -> i64 (nth i (oo/vals)))
+
+;; Fetch layout offset `idx` as fixnum `i64`.
+(def- off-fx ((idx i64)) -> i64 (ox-off idx))
 
 ;; Fail-closed zeroed allocation aborting before any NULL FFI dereference.
 (def- zalloc ((nmemb i64) (sz i64)) -> int (!io !ffi)
@@ -467,7 +514,7 @@
     (fx+ (fx+ e0 e1) e2)))
 
 ;; Fill 32 ring slots on `s-full` to verify `ADSP_ERR_FULL` and byte-snapshot invariance.
-(def- fill-ring-32 ((s-full int) (ev int) (i i64)) -> bool !ffi
+(def- fill-ring-32 ((s-full int) (ev int) (i i64)) -> bool (!io !ffi)
   (if (fx>= i 32) t
     (progn (wr-ev ev 0 1 0 0 i 0 1.0)
            (if (fx= (ox-push 2 s-full ev 1 0) 0) (fill-ring-32 s-full ev (fx+ i 1)) nil))))
@@ -629,7 +676,7 @@
     e0))
 
 ;; Run 33 x 128 = 4224 wraparound frames on `sdl` (128-frame) vs `ssp` (64+64-frame).
-(def- run-delay-wrap ((sdl int) (ssp int) (zi int) (zo int) (zo64 int) (b i64)) -> bool !ffi
+(def- run-delay-wrap ((sdl int) (ssp int) (zi int) (zo int) (zo64 int) (b i64)) -> bool (!io !ffi)
   (cond
     ((fx>= b 33) t)
     ((and (fx= (ox-proc 6 sdl zi zo 128 0) 0)
@@ -732,7 +779,6 @@
 
 ;; Entry point: runs FMA probe, gain_mix, full-ops, and Wave 1/2 certified suites.
 (def main () -> i64 (!io !ffi)
-  (if (has-vg-arg (sys-argv)) (ox-set-vg 1) (ox-set-vg 0))
   (print (cat "FMA_PROBE " (str (ox-has-fma))))
   (let* ((e1 (test-gain-mix))
          (e2 (if (fx= e1 0) (test-full-ops) 1))
