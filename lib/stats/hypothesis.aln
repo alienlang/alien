@@ -162,11 +162,15 @@
   (def- copy-f64-at ((src f64-vec) (i i64) (n i64) (off i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (copy-f64-at src (fx+ i 1) n off (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)))))
 
-  ;; Packs a and b into one flat f64-vec and returns (pooled . sorted-indices) with zero cons allocation.
-  (def- pool-sorted ((a f64-vec) (b f64-vec)) -> (pair f64-vec i32-vec)
-    (let* ((na (f64-vec-len a)) (nb (f64-vec-len b))
-           (pool (copy-f64-at b 0 nb na (copy-f64-at a 0 na 0 (n/fresh-f64 (fx+ na nb))))))
-      (cons pool (s/sort-indices pool))))
+  ;; Packs a and b into one flat f64-vec.
+  (def- pooled ((a f64-vec) (b f64-vec)) -> f64-vec
+    (let ((na (f64-vec-len a)) (nb (f64-vec-len b)))
+      (copy-f64-at b 0 nb na (copy-f64-at a 0 na 0 (n/fresh-f64 (fx+ na nb))))))
+
+  ;; Accepts two nonempty finite samples whose pooled size fits one packed vector.
+  (defmacro poolable? (a b)
+    `(let ((i# (f64-vec-len ,a)) (j# (f64-vec-len ,b)))
+       (and (fx> i# 0) (fx> j# 0) (fx<= i# (fx- 33554432 j#)) (n/finite-vector? ,a) (n/finite-vector? ,b))))
 
   ;; Scans one tie run starting at pos in sorted pooled indices, returning (next-pos, count-in-A).
   (def- tie-run-idx ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (z f64) (a-size i64) (ka i64)) -> (values i64 i64)
@@ -176,17 +180,6 @@
         (if (f64= z (f64-vec-ref pool id))
           (tie-run-idx pool ord (fx+ pos 1) tot z a-size (if (fx< id a-size) (fx+ ka 1) ka))
           (values pos ka)))))
-
-  ;; Accumulates U_A and tie correction over zero-cons sorted pooled indices.
-  (def- u-ranks-idx ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (a-size i64)
-                     (prior-b i64) (u f64) (ties f64)) -> (pair f64 f64)
-    (if (fx>= pos tot) (cons u ties)
-      (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
-        (bind (next a) (tie-run-idx pool ord pos tot z a-size 0)
-          (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
-                 (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
-            (u-ranks-idx pool ord next tot a-size (fx+ prior-b b)
-              (f64+ u extra) (f64+ ties (f64* v (f64- (n/square v) 1.0)))))))))
 
   ;; Updates the exact U CDF from the previous A row and current B column, descending in u with the
   ;; flat offset and the complement weight carried along instead of rebuilt for every cell.
@@ -205,70 +198,73 @@
            (u-dp (u-cell v (fx+ u 1) b u (fx+ (fx* b (fx+ u 1)) u) p (f64- 1.0 p))
              a (fx+ b 1) aa bb u)))))
 
+  ;; Turns U_A and the tie correction of samples with i and j observations into the test result.
+  (def- u-outcome ((u f64) (tie f64) (i i64) (j i64)) -> (res/Result Test str)
+    (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j))) (tail (n/min-f u (f64- prod u)))
+           (var (f64* (f64/ prod 12.0) (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
+      (outcome u
+        (cond
+          ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
+                (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
+           (let* ((k (f64->int tail)) ((v !f64-vec) (f64-vec-make (fx* (fx+ j 1) (fx+ k 1)) 1.0)))
+             (f64* 2.0 (u-dp v 1 1 i j k))))
+          ((not (f64> var 0.0)) 1.0)
+          (t (f64* 2.0 (d/normal-tail (f64/ (n/max-f 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var))))))
+        0.0)))
+
+  ;; Accumulates U_A and the tie correction over the sorted pool, whose first i observations belong to A.
+  (def- u-test ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (i i64) (prior-b i64) (u f64) (tie f64))
+    -> (res/Result Test str)
+    (if (fx>= pos tot) (u-outcome u tie i (fx- tot i))
+      (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
+        (bind (next a) (tie-run-idx pool ord pos tot z i 0)
+          (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
+                 (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
+            (u-test pool ord next tot i (fx+ prior-b b) (f64+ u extra) (f64+ tie (f64* v (f64- (f64* v v) 1.0)))))))))
+
   ;; Tests equality of the two distributions. Uses an exact null for small untied samples,
   ;; otherwise a continuity-corrected normal approximation with midrank tie correction.
   (def mann-whitney-u ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
-    (let ((i (f64-vec-len a)) (j (f64-vec-len b)))
-      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j)) (n/finite-vector? a) (n/finite-vector? b)))
-        (res/Err "Mann-Whitney: need nonempty finite samples within pooled size limit")
-        (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j)))
-               (ps (pool-sorted a b))
-               (rank (u-ranks-idx (car ps) (cdr ps) 0 (fx+ i j) i 0 0.0 0.0))
-               (u (car rank)) (tie (cdr rank)) (tail (n/min-f u (f64- prod u))))
-          (cond
-            ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
-                  (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
-             (let* ((k (f64->int tail)) (size (fx* (fx+ j 1) (fx+ k 1)))
-                    ((v !f64-vec) (f64-vec-make size 1.0)))
-               (outcome u (f64* 2.0 (u-dp v 1 1 i j k)) 0.0)))
-            (t (let ((var (f64* (f64/ prod 12.0)
-                            (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
-                 (if (not (f64> var 0.0)) (outcome u 1.0 0.0)
-                   (outcome u (f64* 2.0 (d/normal-tail
-                     (f64/ (n/max-f 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var)))) 0.0)))))))))
+    (if (poolable? a b)
+      (let ((pool (pooled a b))) (u-test pool (s/sort-indices pool) 0 (f64-vec-len pool) (f64-vec-len a) 0 0.0 0.0))
+      (res/Err "Mann-Whitney: need nonempty finite samples within pooled size limit")))
 
-  ;; Advances through a pooled empirical CDF over zero-cons sorted indices, evaluating after each tie run.
-  (def- ks-distance-idx ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (a i64) (b i64)
-                         (i i64) (j i64) (best i64)) -> i64
-    (if (fx>= pos tot) best
-      (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
-        (bind (next ia) (tie-run-idx pool ord pos tot z a 0)
-          (let* ((ni (fx+ i ia)) (nj (fx+ j (fx- (fx- next pos) ia)))
-                 (gap (fx- (fx* ni b) (fx* nj a)))
-                 (delta (if (fx< gap 0) (fx- 0 gap) gap)))
-            (ks-distance-idx pool ord next tot a b ni nj (if (fx> delta best) delta best)))))))
+  ;; Parallel Mann-Whitney U test using 16-way sort-indices-par (100% bit-exact with mann-whitney-u).
+  (def mann-whitney-u-par ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
+    (if (poolable? a b)
+      (let ((pool (pooled a b))) (u-test pool (s/sort-indices-par pool) 0 (f64-vec-len pool) (f64-vec-len a) 0 0.0 0.0))
+      (res/Err "Mann-Whitney: need nonempty finite samples within pooled size limit")))
 
-  ;; Sets v[j..end) = 1.0 for newly entered boundary cells.
-  (def- fill-ones ((v !f64-vec) (j i64) (end i64)) -> !f64-vec
-    (if (fx>= j end) v (fill-ones (f64-vec-set v j 1.0) (fx+ j 1) end)))
+  ;; Returns the largest |i * b - j * a| over the sorted pool, where i and j count the observations of each sample before
+  ;; pos and tot = a + b is the pool size. It equals |i * tot - pos * a|, is taken only where a tie run of the value z
+  ;; ends, and is zero at both ends of the pool.
+  (def- ks-distance ((pool f64-vec) (ord i32-vec) (pos i64) (a i64) (i i64) (best i64) (z f64)) -> i64
+    (let ((tot (i32-vec-len ord)))
+      (if (fx>= pos tot) best
+        (let* ((id (i32-vec-ref ord pos)) (x (f64-vec-ref pool id)) (i1 (if (fx< id a) (fx+ i 1) i)))
+          (if (f64= x z) (ks-distance pool ord (fx+ pos 1) a i1 best z)
+            (let* ((g (fx- (fx* i tot) (fx* pos a))) (dist (if (fx< g 0) (fx- 0 g) g)))
+              (ks-distance pool ord (fx+ pos 1) a i1 (if (fx> dist best) dist best) x)))))))
 
-  ;; Branch-free interior row sweep for exact 2-sample KS DP (zero integer mul, zero int->f64, zero v[j-1] reload).
-  (def- ks-row! ((v !f64-vec) (j i64) (jhi i64) (fi f64) (fj f64) (fij f64) (prev f64)) -> !f64-vec
-    (if (fx> j jhi) v
-      (let ((p (f64/ (f64+ (f64* fi (f64-vec-ref v j)) (f64* fj prev)) fij)))
-        (ks-row! (f64-vec-set v j p) (fx+ j 1) jhi fi (f64+ fj 1.0) (f64+ fij 1.0) p))))
-
-  ;; Sweeps rows i = 1..a of the exact KS DP, updating only the strictly interior band [jlo, jhi] per row.
-  (def- ks-dp-rows ((v !f64-vec) (i i64) (a i64) (b i64) (boundary i64) (prev-lo i64) (ib i64) (fi f64)) -> f64
-    (if (fx> i a) (f64-vec-ref v b)
-      (let* ((jlo (if (fx< ib boundary) 0 (fx+ (fx/ (fx- ib boundary) a) 1)))
-             (hi0 (fx/ (fx- (fx+ ib boundary) 1) a))
-             (jhi (if (fx< hi0 b) hi0 b))
-             (fill-hi (if (fx<= jlo b) jlo (fx+ b 1)))
-             ((v1 !f64-vec) (if (fx> fill-hi prev-lo) (fill-ones v prev-lo fill-hi) v))
-             (j0 (if (fx= jlo 0) 1 jlo))
-             (prev (if (fx= jlo 0) (f64-vec-ref v1 0) 1.0))
-             ((v2 !f64-vec) (if (fx<= j0 jhi)
-                              (let ((fj (f64 j0))) (ks-row! v1 j0 jhi fi fj (f64+ fi fj) prev))
-                              v1)))
-        (ks-dp-rows v2 (fx+ i 1) a b boundary fill-hi (fx+ ib b) (f64+ fi 1.0)))))
-
-  ;; Initializes row i = 0 (v[0..jhi0] = 0.0, v[jhi0+1..b] = 1.0) and launches banded exact KS DP.
-  (def- ks-dp ((v !f64-vec) (a i64) (b i64) (boundary i64)) -> f64
-    (let* ((hi0 (fx/ (fx- boundary 1) a))
-           (jhi0 (if (fx< hi0 b) hi0 b))
-           ((v0 !f64-vec) (fill-ones v (fx+ jhi0 1) (fx+ b 1))))
-      (ks-dp-rows v0 1 a b boundary 0 b 1.0)))
+  ;; Sweeps the exact KS DP in place over antidiagonals d = i + j for 1 <= b <= a. Lane j + 1 of v holds cell (d - j, j),
+  ;; and lane 0 pads the left edge. Cells with |i * b - j * a| < boundary form the band lo..hi, whose ends move by at
+  ;; most one per diagonal; the cells around it are 1.0. fi, fj and fd are i, j and d, and left is the old value of
+  ;; lane j, so no cell waits for the division of its neighbor.
+  (def- ks-dp ((v !f64-vec) (d i64) (a i64) (b i64) (boundary i64) (lo i64) (hi i64)
+               (j i64) (fi f64) (fj f64) (fd f64) (left f64)) -> f64
+    (cond
+      ((fx<= j hi)
+       (let ((x (f64-vec-ref v (fx+ j 1))))
+         (ks-dp (f64-vec-set v (fx+ j 1) (f64/ (f64+ (f64* fi x) (f64* fj left)) fd)) d a b boundary lo hi
+           (fx+ j 1) (f64- fi 1.0) (f64+ fj 1.0) fd x)))
+      ((fx>= d (fx+ a b)) (f64-vec-ref v (fx+ b 1)))
+      (t
+       (let* ((d1 (fx+ d 1)) (s (fx+ a b)) (g (fx* d1 b))
+              (hi1 (if (and (fx< hi b) (fx< (fx- (fx* (fx+ hi 1) s) g) boundary)) (fx+ hi 1) hi))
+              (lo1 (if (fx>= (fx- g (fx* lo s)) boundary) (fx+ lo 1) lo))
+              (j1 (if (fx> lo1 (fx- d1 a)) lo1 (fx- d1 a)))
+              (l1 (f64-vec-ref v j1)))
+         (ks-dp (f64-vec-set v lo1 1.0) d1 a b boundary lo1 hi1 j1 (f64 (fx- d1 j1)) (f64 j1) (f64 d1) l1)))))
 
   ;; Sums the rapidly convergent alternating Kolmogorov tail series for lambda >= 1.
   (def- ks-tail ((z f64) (i i64) (sign f64) (sum f64)) -> f64
@@ -281,66 +277,28 @@
            (next (f64+ sum p)))
       (if (f64< p 1e-17) (f64- 1.0 (f64* (f64/ 2.5066282746310005 z) next)) (ks-theta z (fx+ i 1) next))))
 
-  ;; Returns the two-sided KS statistic and continuous-null p-value; uses bounded exact DP
-  ;; for up to four million cells, then the finite-size corrected asymptotic tail.
+  ;; Computes the KS test of i + j pooled observations from their sorted order: a bounded exact DP for up to four
+  ;; million cells, then the finite-size corrected asymptotic tail.
+  (def- ks-test ((pool f64-vec) (ord i32-vec) (i i64) (j i64)) -> (res/Result Test str)
+    (let* ((gap (ks-distance pool ord 0 i 0 0 0.0))
+           (prod (fx* i j)) (stat (f64/ (f64 gap) (f64 prod))))
+      (cond
+        ((fx= gap 0) (outcome 0.0 1.0 0.0))
+        ((fx<= prod 4000000)
+         (let* ((lo (if (fx< i j) i j)) (hi (if (fx< i j) j i)) ((v !f64-vec) (f64-vec-make (fx+ lo 2) 1.0)))
+           (outcome stat (ks-dp (f64-vec-set v 1 0.0) 0 hi lo gap 0 0 1 0.0 0.0 0.0 0.0) 0.0)))
+        (t (let* ((s (f64sqrt (f64/ (f64 prod) (f64 (fx+ i j)))))
+                  (z (f64* stat (f64+ (f64+ s 0.12) (f64/ 0.11 s)))))
+             (outcome stat (if (f64< z 1.0) (ks-theta z 1 0.0) (ks-tail z 1 1.0 0.0)) 0.0))))))
+
+  ;; Returns the two-sided KS statistic and continuous-null p-value.
   (def ks-2sample ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
-    (let* ((i (f64-vec-len a)) (j (f64-vec-len b)))
-      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j))
-                    (n/finite-vector? a) (n/finite-vector? b)))
-        (res/Err "KS: need nonempty finite samples within size limits")
-        (let* ((ps (pool-sorted a b))
-               (gap (ks-distance-idx (car ps) (cdr ps) 0 (fx+ i j) i j 0 0 0))
-               (prod (fx* i j)) (stat (f64/ (f64 gap) (f64 prod))))
-          (cond
-            ((fx= gap 0) (outcome 0.0 1.0 0.0))
-            ((fx<= prod 4000000)
-             (let* ((lo (if (fx< i j) i j)) (hi (if (fx< i j) j i)) ((v !f64-vec) (n/fresh-f64 (fx+ lo 1))))
-               (outcome stat (ks-dp v hi lo gap) 0.0)))
-            (t (let* ((s (f64sqrt (f64/ (f64 prod) (f64 (fx+ i j)))))
-                      (z (f64* stat (f64+ (f64+ s 0.12) (f64/ 0.11 s)))))
-                 (outcome stat (if (f64< z 1.0) (ks-theta z 1 0.0) (ks-tail z 1 1.0 0.0)) 0.0))))))))
-
-  ;; Packs a and b into one flat f64-vec and sorts pooled indices via 16-way pmap-vec sort-indices-par.
-  (def- pool-sorted-par ((a f64-vec) (b f64-vec)) -> (pair f64-vec i32-vec)
-    (let* ((na (f64-vec-len a)) (nb (f64-vec-len b))
-           (pool (copy-f64-at b 0 nb na (copy-f64-at a 0 na 0 (n/fresh-f64 (fx+ na nb))))))
-      (cons pool (s/sort-indices-par pool))))
-
-  ;; Parallel Mann-Whitney U test using 16-way sort-indices-par (100% bit-exact with mann-whitney-u).
-  (def mann-whitney-u-par ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
-    (let ((i (f64-vec-len a)) (j (f64-vec-len b)))
-      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j)) (n/finite-vector? a) (n/finite-vector? b)))
-        (res/Err "Mann-Whitney: need nonempty finite samples within pooled size limit")
-        (let* ((tot (f64 (fx+ i j))) (prod (f64* (f64 i) (f64 j)))
-               (ps (pool-sorted-par a b))
-               (rank (u-ranks-idx (car ps) (cdr ps) 0 (fx+ i j) i 0 0.0 0.0))
-               (u (car rank)) (tie (cdr rank)) (tail (n/min-f u (f64- prod u))))
-          (cond
-            ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
-                  (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
-             (let* ((k (f64->int tail)) (size (fx* (fx+ j 1) (fx+ k 1)))
-                    ((v !f64-vec) (f64-vec-make size 1.0)))
-               (outcome u (f64* 2.0 (u-dp v 1 1 i j k)) 0.0)))
-            (t (let ((var (f64* (f64/ prod 12.0)
-                            (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
-                 (if (not (f64> var 0.0)) (outcome u 1.0 0.0)
-                   (outcome u (f64* 2.0 (d/normal-tail
-                     (f64/ (n/max-f 0.0 (f64- (f64- (f64* 0.5 prod) tail) 0.5)) (f64sqrt var)))) 0.0)))))))))
+    (if (poolable? a b)
+      (let ((pool (pooled a b))) (ks-test pool (s/sort-indices pool) (f64-vec-len a) (f64-vec-len b)))
+      (res/Err "KS: need nonempty finite samples within size limits")))
 
   ;; Parallel two-sample KS test using 16-way sort-indices-par (100% bit-exact with ks-2sample).
   (def ks-2sample-par ((a f64-vec) (b f64-vec)) -> (res/Result Test str)
-    (let* ((i (f64-vec-len a)) (j (f64-vec-len b)))
-      (if (not (and (fx> i 0) (fx> j 0) (fx<= i (fx- 33554432 j))
-                    (n/finite-vector? a) (n/finite-vector? b)))
-        (res/Err "KS: need nonempty finite samples within size limits")
-        (let* ((ps (pool-sorted-par a b))
-               (gap (ks-distance-idx (car ps) (cdr ps) 0 (fx+ i j) i j 0 0 0))
-               (prod (fx* i j)) (stat (f64/ (f64 gap) (f64 prod))))
-          (cond
-            ((fx= gap 0) (outcome 0.0 1.0 0.0))
-            ((fx<= prod 4000000)
-             (let* ((lo (if (fx< i j) i j)) (hi (if (fx< i j) j i)) ((v !f64-vec) (n/fresh-f64 (fx+ lo 1))))
-               (outcome stat (ks-dp v hi lo gap) 0.0)))
-            (t (let* ((s (f64sqrt (f64/ (f64 prod) (f64 (fx+ i j)))))
-                      (z (f64* stat (f64+ (f64+ s 0.12) (f64/ 0.11 s)))))
-                 (outcome stat (if (f64< z 1.0) (ks-theta z 1 0.0) (ks-tail z 1 1.0 0.0)) 0.0)))))))))
+    (if (poolable? a b)
+      (let ((pool (pooled a b))) (ks-test pool (s/sort-indices-par pool) (f64-vec-len a) (f64-vec-len b)))
+      (res/Err "KS: need nonempty finite samples within size limits"))))

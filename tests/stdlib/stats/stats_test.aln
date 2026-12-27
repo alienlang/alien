@@ -626,6 +626,66 @@
        (err-is? (s/chi-square-independence (f64-vec-make 4 1.0) 1 4)
          "chi-square independence: need a matrix with at least two rows and two columns")))
 
+;; Exact two-sample KS null at grid cell (i, j), directly from its recurrence over unpooled cells: cells with
+;; |i * b - j * a| >= gap have probability 1, the origin has 0, and any other cell averages its two predecessors.
+(def- ks-cell ((i i64) (j i64) (a i64) (b i64) (gap i64)) -> f64
+  (let ((d (fx- (fx* i b) (fx* j a))))
+    (cond
+      ((or (fx>= d gap) (fx<= d (fx- 0 gap))) 1.0)
+      ((fx= (fx+ i j) 0) 0.0)
+      (t (let ((up (if (fx> i 0) (ks-cell (fx- i 1) j a b gap) 0.0)) (left (if (fx> j 0) (ks-cell i (fx- j 1) a b gap) 0.0)))
+           (f64/ (f64+ (f64* (f64 i) up) (f64* (f64 j) left)) (f64 (fx+ i j))))))))
+
+;; Rounds every lane to a multiple of 1 / step, which plants ties for small steps.
+(def- coarse ((v f64-vec) (i i64) (step f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (coarse (f64-vec-set v i (f64/ (f64 (f64->int (f64* step (f64-vec-ref v i)))) step)) (fx+ i 1) step)))
+
+;; Checks the band sweep of ks-2sample bit for bit against the plain recurrence for all sizes up to 7 x 7, tied or not.
+(def- ks-grid? ((a i64) (b i64) (k i64)) -> bool
+  (cond
+    ((fx> a 7) t)
+    ((fx> b 7) (ks-grid? (fx+ a 1) 1 0))
+    ((fx> k 5) (ks-grid? a (fx+ b 1) 0))
+    (t (let* ((step (if (fx= (fxmod k 2) 0) 3.0 1e6)) (seed (fx+ (fx* a 101) (fx+ (fx* b 7) k)))
+              (x (coarse (par-gen-vec (n/fresh-f64 a) 0 a (fx+ 5000 seed) nil) 0 step))
+              (y (coarse (par-gen-vec (n/fresh-f64 b) 0 b (fx+ 9000 seed) nil) 0 step))
+              (r (unwrap (s/ks-2sample x y))) (prod (fx* a b))
+              (gap (f64->int (f64+ 0.5 (f64* (s/test-statistic r) (f64 prod))))) (hi (if (fx< a b) b a)) (lo (if (fx< a b) a b)))
+         (and (bits-eq? (s/test-pvalue r) (if (fx= gap 0) 1.0 (ks-cell hi lo hi lo gap))) (ks-grid? a b (fx+ k 1)))))))
+
+;; Hashes the exact bits of a fitted intercept and its coefficients.
+(def- fit-hash ((r (res/Result s/LinearModel str))) -> int
+  (let ((m (unwrap r))) (bits-hash (s/linearmodel-coefficients m) 0 (mod (f64->bits (s/linearmodel-intercept m)) 2147483647))))
+
+;; Scales column c of a row-major matrix.
+(def- scale-column ((v f64-vec) (i i64) (cols i64) (f f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v (scale-column (f64-vec-set v i (f64* f (f64-vec-ref v i))) (fx+ i cols) cols f)))
+
+;; Replaces column c with pairs of opposite lanes of magnitude f and up, whose sum stays small.
+(def- seesaw ((v f64-vec) (i i64) (cols i64) (f f64)) -> f64-vec
+  (if (fx>= i (f64-vec-len v)) v
+    (let* ((row (fx/ i cols)) (m (f64* f (f64 (fx+ 1 (fxmod (fx* 7 (fx/ row 2)) 11))))))
+      (seesaw (f64-vec-set v i (if (fx= (fxmod row 2) 0) m (f64- 0.0 m))) (fx+ i cols) cols f))))
+
+;; Pins exact fits from the column-at-a-time reference elimination: the smallest designs, ridge rows, columns near and
+;; beyond both ends of the unscaled range, huge columns with a small sum, a constant column, an offset column, and the parallel panels of 4 and 8.
+(def- fit-golden-suite? () -> bool
+  (let* ((x (par-gen-vec (n/fresh-f64 66000) 0 66000 161803 nil)) (y (par-gen-vec (n/fresh-f64 7000) 0 7000 57721 nil))
+         (x6 (vec-sub x 0 240)) (y40 (vec-sub y 0 40))
+         (big (vec-sub x 0 65600)))
+    (and (= (fit-hash (s/ols (vec-sub x 0 3) (vec-sub y 0 3) 3 1)) 1078960213) (= (fit-hash (s/ridge (vec-sub x 0 1) (vec-sub y 0 1) 1 1 0.5)) 1188044674)
+         (= (fit-hash (s/ols x6 y40 40 6)) 1112666459) (= (fit-hash (s/ridge x6 y40 40 6 0.25)) 1829752350)
+         (= (fit-hash (s/ols (scale-column x6 1 6 1e94) y40 40 6)) 1184792183) (= (fit-hash (s/ols (scale-column x6 4 6 1e-98) y40 40 6)) 512895410)
+         (= (fit-hash (s/ridge (scale-column (scale-column x6 0 6 1e250) 5 6 1e-290) (f64-vec-scale y40 1e-200) 40 6 1e-30)) 2100652973)
+         (= (fit-hash (s/ridge (with-col-const x6 (n/fresh-f64 240) 40 6 2 -4.5 0 240) y40 40 6 2.0)) 1022289267)
+         (= (fit-hash (s/ols (shift-col x6 0 6 3 1e7) y40 40 6)) 270523161)
+         (= (fit-hash (s/ols (seesaw x6 1 6 1e120) y40 40 6)) 348298548) (= (fit-hash (s/ols (seesaw x6 5 6 1e170) y40 40 6)) 772950756)
+         (= (fit-hash (s/ols-par (vec-sub x 0 65593) (vec-sub y 0 5963) 5963 11)) 1982768984) (= (fit-hash (s/ridge-par big (vec-sub y 0 1640) 1640 40 0.5)) 578092932)
+         (= (fit-hash (s/ridge big (vec-sub y 0 1640) 1640 40 0.5)) 578092932)
+         (err-is? (s/ols (vec-sub x 0 6) (vec-sub y 0 3) 3 -2) "least squares: invalid shape, data or penalty")
+         (err-is? (s/ols-par big (vec-sub y 0 100) 100 656) "OLS: not enough rows for coefficients and intercept"))))
+
 ;; Compares three bootstrap means with pinned bits.
 (def- boot-bits? ((xs f64-vec) (seed i64) (a int) (b int) (c int)) -> bool
   (let ((v (unwrap (s/bootstrap-mean xs 3 seed))))
@@ -664,4 +724,6 @@
       ((not (pmat-guard-suite?)) (error "cached correlation matrix suite"))
       ((not (chi-error-suite?)) (error "chi-square error suite"))
       ((not (boot-golden-suite?)) (error "bootstrap golden suite"))
+      ((not (ks-grid? 1 1 0)) (error "exact KS grid suite"))
+      ((not (fit-golden-suite?)) (error "least-squares golden suite"))
       (t "ALL_TESTS_PASSED"))))
