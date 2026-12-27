@@ -1097,7 +1097,10 @@
         (if (fx= (at er 0) 0)
           (if has-ub
             (progn (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing + UBSan)") 0)
-            (progn (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing; UBSan skipped)") 1))
+            (progn
+              (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing)")
+              (print "[SKIP] native_leaf_s_test (_WIN32 fallback UBSan): sanitizer runtime unavailable")
+              1))
           (progn (print-err (cat "[FAIL] _WIN32 fallback run:\n" (at er 1) (at er 2))) -1))))))
 
 ;; Compile one translation unit per public header with `cxx`, so a header that stops standing alone fails.
@@ -1214,9 +1217,11 @@
                                 (progn (print-err (cat "[FAIL] native_leaf_s_test ASan run:\n" (at es 1) (at es 2))) -1)))
                             (progn (print-err (cat "[FAIL] native_leaf_s_test ASan build:\n" (at cs 2))) -1)))
                         (progn (print "[SKIP] native_leaf_s_test (ASan+UBSan): sanitizer runtime unavailable") 1)))
+               ;; Keep Memcheck local: fetching optional libc debug symbols can stall the suite before the binary runs.
                (r-vg (if-some (vg (find-tool "valgrind"))
-                       (let ((vr (sh/exec-cmd (list vg "--error-exitcode=42" "--leak-check=full"
-                                                    "--errors-for-leak-kinds=definite,indirect,possible" b-o2) "")))
+                       (let ((vr (sh/exec-env (list (cons "DEBUGINFOD_URLS" nil))
+                                               (list vg "--error-exitcode=42" "--leak-check=full"
+                                                     "--errors-for-leak-kinds=definite,indirect,possible" b-o2) "")))
                          (if (fx= (at vr 0) 0)
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
