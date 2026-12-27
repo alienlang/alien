@@ -99,7 +99,7 @@
   (def json-patch-apply ((doc jp/JVal) (patch jp/JVal)) -> (res/Result jp/JVal str)
     (json-patch-apply-opts doc patch (default-patch-opts)))
 
-  ;; Applies a patch document atomically under explicit caps, using a zero-intermediate-list fast path for clean add/remove/replace patches without ~ escapes and falling back to jsonpath for move/copy/test, escapes, deep paths or errors.
+  ;; Applies a patch document atomically under explicit caps, using a zero-intermediate-list fast path for clean patches without ~ escapes and falling back to jsonpath for escapes, deep paths, nested values or errors.
   (def json-patch-apply-opts ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
     (match patch
       ((jp/JArr xs)
@@ -110,42 +110,44 @@
             (let* ((mn (jlex/clamp-opt (jp/jpatchopts-max-nodes opts) 10000000))
                    (md (jlex/clamp-opt (jp/jpatchopts-max-depth opts) 1000000))
                    (ms (jlex/clamp-opt (jp/jpatchopts-max-steps opts) 1000000000)))
-              (bind ((res-doc jp/JVal) (ok bool)) (fast-apply-loop doc xs 0 n mn md ms)
-                (if ok (res/Ok res-doc) (slow-patch-apply doc patch opts)))))
+              (bind ((res-doc jp/JVal) (rc i64)) (fast-apply-loop doc xs 0 n mn md ms)
+                (cond ((fx= rc 1) (res/Ok res-doc))
+                      ((fx< rc 0) (res/Err (cat "jsonpatch: patch op " (str (fx- -1 rc)) " (test): test failed: values differ")))
+                      (t (slow-patch-apply doc patch opts))))))
            (t (slow-patch-apply doc patch opts)))))
       (_ (slow-patch-apply doc patch opts))))
 
-  ;; Full jsonpath fallback guaranteeing exact error messages, move/copy/test, escapes and deep O(1)-stack safety.
+  ;; Full jsonpath fallback guaranteeing exact error messages, escapes and deep O(1)-stack safety.
   (def- slow-patch-apply ((doc jp/JVal) (patch jp/JVal) (opts jp/JPatchOpts)) -> (res/Result jp/JVal str)
     (match (jp/jpatch-from-jval patch)
       ((res/Err e) (res/Err (rebrand e)))
       ((res/Ok ops) (rb (jp/jpatch-apply-opts doc ops opts)))))
 
-  ;; True when every op in xs[i..n) is a well-formed add/remove/replace with a ~-free pointer of depth <= 48.
+  ;; Fast-loop mode of an op name: 0 add, 1 remove, 2 replace, 3 test, 4 move, 5 copy, or -1.
+  (def- op-mode ((v (? jp/JVal))) -> i64
+    (match v
+      ((jp/JStr s)
+       (cond ((equal s "add") 0) ((equal s "remove") 1) ((equal s "replace") 2) ((equal s "test") 3) ((equal s "move") 4) ((equal s "copy") 5) (t -1)))
+      (_ -1)))
+
+  ;; True when v is a string holding a well-formed ~-free pointer.
+  (def- plain-ptr? ((v (? jp/JVal))) -> bool
+    (match v
+      ((jp/JStr p) (and (or (fx= (len p) 0) (fx= (byte p 0) 47)) (fx< (bytes-find-byte p 0 126) 0)))
+      (_ nil)))
+
+  ;; True when every op in xs[i..n) is well formed and uses only ~-free pointers.
   ;; @opt-hot
   (def- fast-ops-ok? ((xs (vec jp/JVal)) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (match (at xs i)
         ((jp/JObj m)
-         (let ((opv (get m "op"))
-               (pv (get m "path")))
-           (if (or (null opv) (null pv))
-             nil
-             (let ((mode (match opv
-                           ((jp/JStr s)
-                            (cond ((equal s "add") 0) ((equal s "remove") 1) ((equal s "replace") 2) (t -1)))
-                           (_ -1))))
-               (if (or (fx< mode 0) (and (not (fx= mode 1)) (null (get m "value"))))
-                 nil
-                 (match pv
-                   ((jp/JStr p)
-                    (let ((pn (len p)))
-                      (if (and (or (fx= pn 0) (fx= (byte p 0) 47))
-                               (fx< (bytes-find-byte p 0 126) 0))
-                        (fast-ops-ok? xs (fx+ i 1) n)
-                        nil)))
-                   (_ nil)))))))
+         (let ((mode (op-mode (get m "op"))))
+           (if (and (fx>= mode 0) (plain-ptr? (get m "path"))
+                    (cond ((fx= mode 1) t) ((fx>= mode 4) (plain-ptr? (get m "from"))) (t (not (null (get m "value"))))))
+             (fast-ops-ok? xs (fx+ i 1) n)
+             nil)))
         (_ nil))))
 
   ;; Counts '/' bytes in p starting at pos (capped at 33 so depth > 32 bails immediately).
@@ -239,48 +241,69 @@
                        (if ok (values (jp/JArr (put xs idx nc)) (fx+ cost step) t) (values v 0 nil))))))))
             (_ (values v 0 nil)))))))
 
-  ;; Applies pre-validated ~-free add/remove/replace ops xs[i..n) directly with unboxed budget registers.
-  (def- fast-apply-loop ((doc jp/JVal) (xs (vec jp/JVal)) (i i64) (n i64) (nodes i64) (md i64) (steps i64)) -> (values jp/JVal bool)
+  ;; Text of the string member k of m ("" when absent, which fast-ops-ok? excludes).
+  (def- str-member ((m (map str jp/JVal)) (k str)) -> str
+    (match (get m k) ((jp/JStr s) s) (_ "")))
+
+  ;; Applies one edit at pointer p (mode 0 add, 1 remove, 2 replace), returning the steps left, or nil when it does not fit.
+  (def- fast-edit-op ((doc jp/JVal) (p str) (mode i64) (val jp/JVal) (steps i64)) -> (values jp/JVal i64 bool)
+    (let ((pn (len p)))
+      (if (fx= pn 0)
+        (values val (fx- steps 1) (and (not (fx= mode 1)) (fx>= steps 1)))
+        (bind ((nd jp/JVal) (cost i64) (ok bool)) (fast-ptr-edit doc p 1 pn mode val (fx- steps 1))
+          (values nd (fx- steps (fx+ cost 1)) (and ok (fx<= (fx+ cost 1) steps)))))))
+
+  ;; Compares the value at p with val under the steps left: the steps then left, -1 to fall back, or -2 when they differ.
+  (def- fast-test-op ((doc jp/JVal) (p str) (val jp/JVal) (steps i64)) -> i64
+    (if (fx< steps 0) -1
+      (match (jp/jptr-get doc p)
+        ((res/Err _) -1)
+        ((res/Ok v)
+         (bind ((verdict i64) (used i64)) (jp/jval-equal-budget v val steps)
+           (cond ((fx= verdict 0) -2) ((or (fx< verdict 0) (fx> used steps)) -1) (t (fx- steps used))))))))
+
+  ;; Applies pre-validated ~-free ops xs[i..n) directly with unboxed budget registers: 1 ok, 0 fall back, -1 - i when test op i fails.
+  (def- fast-apply-loop ((doc jp/JVal) (xs (vec jp/JVal)) (i i64) (n i64) (nodes i64) (md i64) (steps i64)) -> (values jp/JVal i64)
     (if (fx>= i n)
-      (values doc t)
+      (values doc 1)
       (match (at xs i)
         ((jp/JObj m)
-          (let* ((mode
-                   (match (get m "op")
-                     ((jp/JStr s)
-                       (cond
-                         ((fx= (byte s 0) 97) 0)
-                         ((fx= (byte s 2) 109) 1)
-                         (t 2)))
-                     (_ -1)))
-                 (p (match (get m "path") ((jp/JStr s) s) (_ "")))
+          (let* ((o (str-member m "op"))
+                 (b0 (byte o 0))
+                 (p (str-member m "path"))
                  (pn (len p))
-                 (depth (if (fx= pn 0) 0 (count-slashes p 0 0))))
+                 ;; Edits only check the depth against caps, so the length of a short pointer stands in for its slash count.
+                 (depth (if (and (fx< pn 32) (fx< pn md) (or (fx= b0 97) (fx= b0 114))) pn (count-slashes p 0 0))))
             (cond
-              ((fx> depth 32) (values doc nil))
-              ((fx= mode 1)
-               (if (fx= pn 0)
-                 (values doc nil)
-                 (bind ((nd jp/JVal) (cost i64) (ok bool)) (fast-ptr-edit doc p 1 pn 1 (jp/JNull) (fx- steps 1))
-                   (if (or (not ok) (fx> (fx+ cost 1) steps))
-                     (values doc nil)
-                     (fast-apply-loop nd xs (fx+ i 1) n nodes md (fx- steps (fx+ cost 1)))))))
+              ((fx> depth 32) (values doc 0))
+              ((fx= b0 116)
+               (let ((s2 (fast-test-op doc p (get m "value") (fx- steps (fx+ 1 depth)))))
+                 (if (fx>= s2 0) (fast-apply-loop doc xs (fx+ i 1) n nodes md s2) (values doc (if (fx= s2 -2) (fx- -1 i) 0)))))
+              ((or (fx= b0 109) (fx= b0 99))
+               (let* ((f (str-member m "from")) (fd (count-slashes f 0 0)) (s1 (fx- steps (fx+ 1 fd))))
+                 (match (if (fx> fd 32) (res/Err "") (jp/jptr-get doc f))
+                   ((res/Err _) (values doc 0))
+                   ((res/Ok v)
+                    (bind ((nodes1 i64) (steps1 i64) (ok1 bool)) (fast-size-check v depth (if (fx= b0 99) nodes 1152921504606846975) md s1)
+                      (cond
+                        ((not ok1) (values doc 0))
+                        ((fx= b0 99)
+                         (bind ((nd jp/JVal) (s2 i64) (ok2 bool)) (fast-edit-op doc p 0 v steps1)
+                           (if ok2 (fast-apply-loop nd xs (fx+ i 1) n nodes1 md s2) (values doc 0))))
+                        ((or (string-eq-at p 0 f) (fx= (len f) 0)) (values doc 0))
+                        (t
+                         (bind ((d1 jp/JVal) (s2 i64) (ok2 bool)) (fast-edit-op doc f 1 (jp/JNull) steps1)
+                           (bind ((nd jp/JVal) (s3 i64) (ok3 bool)) (if ok2 (fast-edit-op d1 p 0 v s2) (values doc 0 nil))
+                             (if ok3 (fast-apply-loop nd xs (fx+ i 1) n nodes md s3) (values doc 0)))))))))))
+              ((and (fx= b0 114) (fx= (byte o 2) 109))
+               (bind ((nd jp/JVal) (s2 i64) (ok bool)) (fast-edit-op doc p 1 (jp/JNull) steps)
+                 (if ok (fast-apply-loop nd xs (fx+ i 1) n nodes md s2) (values doc 0))))
               (t
                (let ((val (get m "value")))
-                 (bind ((nodes1 i64) (steps1 i64) (ok1 bool))
-                   (fast-size-check val depth nodes md steps)
-                   (cond
-                     ((not ok1) (values doc nil))
-                     ((fx= pn 0)
-                      (if (fx< steps1 1)
-                        (values doc nil)
-                        (fast-apply-loop val xs (fx+ i 1) n nodes1 md (fx- steps1 1))))
-                     (t
-                      (bind ((nd jp/JVal) (cost i64) (ok2 bool)) (fast-ptr-edit doc p 1 pn mode val (fx- steps1 1))
-                        (if (or (not ok2) (fx> (fx+ cost 1) steps1))
-                          (values doc nil)
-                          (fast-apply-loop nd xs (fx+ i 1) n nodes1 md (fx- steps1 (fx+ cost 1)))))))))))))
-        (_ (values doc nil)))))
+                 (bind ((nodes1 i64) (steps1 i64) (ok1 bool)) (fast-size-check val depth nodes md steps)
+                   (bind ((nd jp/JVal) (s2 i64) (ok2 bool)) (if ok1 (fast-edit-op doc p (if (fx= b0 97) 0 2) val steps1) (values doc 0 nil))
+                     (if ok2 (fast-apply-loop nd xs (fx+ i 1) n nodes1 md s2) (values doc 0)))))))))
+        (_ (values doc 0)))))
 
   ;; Exact f64 identity (distinguishing 0.0 from -0.0) without allocating BigInt via f64->bits.
   (defmacro f64-ident? (x y)
@@ -716,53 +739,26 @@
                         (op-idx i64) (seen-ctr bool)) -> (res/Result jp/JVal str)
     (if (null ops)
       (res/Ok doc)
-      (let ((op (car ops)))
-        (match op
-          ((jp/PReplace p v)
-           (let ((plen (len p)) (ctr (or seen-ctr (val-ctr? v))))
-             (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
-               (let* ((dr (fx- max-d 24))
-                      (sz (if (fx>= dr 0) (fast-val-size v (if (fx> dr 8) 8 dr) nodes) -1)))
-                 (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
-                   (let ((rem (fx- steps (fx+ 1 sz))))
-                     (bind ((d2 jp/JVal) (used i64) (rc i64)) (fast-edit doc p 1 plen 2 v 1 max-d rem)
-                       (cond
-                         ((and (fx= rc 1) (fx<= used rem))
-                          (apply-fast-ops d2 (cdr ops) orig-doc orig-ops opts (fx- nodes sz) max-d (fx- rem used)
-                                          (fx+ op-idx 1) ctr))
-                         ((and (fx= rc -1) (not ctr)) (fast-steps-err opts op-idx "replace"))
-                         (t (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))))
-                   (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))
-               (rb (jp/jpatch-apply-opts orig-doc orig-ops opts)))))
-          ((jp/PAdd p v)
-           (let ((plen (len p)) (ctr (or seen-ctr (val-ctr? v))))
-             (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0))
-               (let* ((dr (fx- max-d 24))
-                      (sz (if (fx>= dr 0) (fast-val-size v (if (fx> dr 8) 8 dr) nodes) -1)))
-                 (if (and (fx>= sz 0) (fx<= sz nodes) (fx< (fx+ 1 sz) steps))
-                   (let ((rem (fx- steps (fx+ 1 sz))))
-                     (bind ((d2 jp/JVal) (used i64) (rc i64)) (fast-edit doc p 1 plen 0 v 1 max-d rem)
-                       (cond
-                         ((and (fx= rc 1) (fx<= used rem))
-                          (apply-fast-ops d2 (cdr ops) orig-doc orig-ops opts (fx- nodes sz) max-d (fx- rem used)
-                                          (fx+ op-idx 1) ctr))
-                         ((and (fx= rc -1) (not ctr)) (fast-steps-err opts op-idx "add"))
-                         (t (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))))
-                   (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))
-               (rb (jp/jpatch-apply-opts orig-doc orig-ops opts)))))
-          ((jp/PRemove p)
-           (let ((plen (len p)))
-             (if (and (fx> plen 0) (fx= (byte p 0) 47) (fx< (bytes-find-byte p 0 126) 0) (fx> steps 1))
-               (let ((rem (fx- steps 1)))
-                 (bind ((d2 jp/JVal) (used i64) (rc i64)) (fast-edit doc p 1 plen 1 (jp/JNull) 1 max-d rem)
-                   (cond
-                     ((and (fx= rc 1) (fx<= used rem))
-                      (apply-fast-ops d2 (cdr ops) orig-doc orig-ops opts nodes max-d (fx- rem used)
-                                      (fx+ op-idx 1) seen-ctr))
-                     ((and (fx= rc -1) (not seen-ctr)) (fast-steps-err opts op-idx "remove"))
-                     (t (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))))
-               (rb (jp/jpatch-apply-opts orig-doc orig-ops opts)))))
-          (_ (rb (jp/jpatch-apply-opts orig-doc orig-ops opts)))))))
+      (bind ((kind i64) (p str) (v jp/JVal))
+            (match (car ops)
+              ((jp/PReplace p v) (values 2 p v))
+              ((jp/PAdd p v) (values 0 p v))
+              ((jp/PRemove p) (values 1 p (jp/JNull)))
+              (_ (values -1 "" (jp/JNull))))
+        (let ((plen (len p)))
+          (if (or (fx<= plen 0) (not (fx= (byte p 0) 47)) (fx>= (bytes-find-byte p 0 126) 0))
+            (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))
+            (let* ((ctr (or seen-ctr (and (not (fx= kind 1)) (val-ctr? v)))) (dr (fx- max-d 24))
+                   (sz (cond ((fx= kind 1) 0) ((fx>= dr 0) (fast-val-size v (if (fx> dr 8) 8 dr) nodes)) (t -1)))
+                   (rem (fx- steps (fx+ 1 sz))))
+              (if (or (fx< sz 0) (fx> sz nodes) (fx<= rem 0))
+                (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))
+                (bind ((d2 jp/JVal) (used i64) (rc i64)) (fast-edit doc p 1 plen kind v 1 max-d rem)
+                  (cond
+                    ((and (fx= rc 1) (fx<= used rem))
+                     (apply-fast-ops d2 (cdr ops) orig-doc orig-ops opts (fx- nodes sz) max-d (fx- rem used) (fx+ op-idx 1) ctr))
+                    ((and (fx= rc -1) (not ctr)) (fast-steps-err opts op-idx (case kind ((0) "add") ((1) "remove") (else "replace"))))
+                    (t (rb (jp/jpatch-apply-opts orig-doc orig-ops opts))))))))))))
 
   ;; True when the whole patch document applies to doc (every test operation passes and every target exists).
   (def json-patch-test ((doc jp/JVal) (patch jp/JVal)) -> bool
@@ -1558,14 +1554,15 @@
       ((fx= phase 1)
        (if (null bks)
          (md-loop 2 a b depth (jp/JObj acc) am bm nil acc stk)
-         (let* ((k (car bks)) (bv (get bm k)))
+         (let* ((k (car bks)) (bv (get bm k)) ((av (? jp/JVal)) (get am k)))
            (cond
-             ((and (has am k) (jp/jval-identical? (get am k) bv))
+             ((and (not (null av)) (jp/jval-identical? av bv))
               (md-loop 1 a b depth val am bm (cdr bks) acc stk))
              ((match bv ((jp/JNull) t) (_ nil)) (res/Err (null-msg)))
-             (t
-              (md-loop 0 (if (has am k) (get am k) (jp/JNull)) bv (fx+ depth 1) val am bm nil acc
-                       (cons (make-mdframe am bm (cdr bks) acc k depth) stk)))))))
+             ((match bv ((jp/JObj _) t) (_ nil))
+              (md-loop 0 (if (null av) (jp/JNull) av) bv (fx+ depth 1) val am bm nil acc
+                       (cons (make-mdframe am bm (cdr bks) acc k depth) stk)))
+             (t (md-loop 1 a b depth val am bm (cdr bks) (put acc k bv) stk))))))
       (t
        (if (null stk)
          (res/Ok val)
@@ -1663,10 +1660,8 @@
           ((fx= (fxand b 192) 128) (cp-loop s (fx+ i 1) n (fx- acc 1)))
           (t (cp-loop s (fx+ i 1) n acc))))))
 
-  ;; Pending canonical-key output: a value, literal text, the next element of an array or the remaining members of an object; an explicit stack keeps any nesting depth off the native stack.
+  ;; Pending canonical-key output: the next element of an array or the remaining members of an object; an explicit stack keeps any nesting depth off the native stack.
   (data CkWork
-    (CkVal (v jp/JVal))
-    (CkLit (s str))
     (CkArr (xs (vec jp/JVal)) (i i64))
     (CkObj (m (map str jp/JVal)) (ks (list str)) (first bool)))
 
@@ -1675,64 +1670,65 @@
   ;; uniqueness checks. nil once the key would pass max-bytes (any exact integer, clamped to [0, 64 MiB]), checked
   ;; before growing the buffer so shared (DAG) or oversized values never exceed the budget or runtime string limit.
   (def json-canonical-key ((v jp/JVal) (max-bytes int)) -> (? str)
-    (ck-run (strbuf-new 64) (list (CkVal v)) 0 (jlex/clamp-opt max-bytes 67108864)))
+    (ck-run (strbuf-new 64) v nil 0 (jlex/clamp-opt max-bytes 67108864)))
 
-  ;; Write out before allocating the next work frame, preserving unique ownership. Stop before exceeding cap.
+  ;; Writes value v (nil: resume the top frame of work). Write out before allocating the next work frame, preserving unique ownership. Stop before exceeding cap.
   ;; @opt-hot
-  (def- ck-run ((out !strbuf) (work (list CkWork)) (used i64) (cap i64)) -> (? str)
+  (def- ck-run ((out !strbuf) (v (? jp/JVal)) (work (list CkWork)) (used i64) (cap i64)) -> (? str)
     (cond
       ((fx> used cap) nil)
-      ((null work) (strbuf-to-str out))
+      ((null v)
+       (if (null work) (strbuf-to-str out)
+         (let ((rest (cdr work)))
+           (match (car work)
+             ((CkArr xs i)
+              (cond
+                ((fx>= i (vec-len xs))
+                 (if (fx>= used cap) nil (ck-run (strbuf-push-byte! out 93) nil rest (fx+ used 1) cap)))
+                ((fx= i 0) (ck-run out (at xs 0) (cons (CkArr xs 1) rest) used cap))
+                ((fx>= used cap) nil)
+                (t (ck-run (strbuf-push-byte! out 44) (at xs i) (cons (CkArr xs (fx+ i 1)) rest) (fx+ used 1) cap))))
+             ((CkObj m ks first)
+              (if (null ks)
+                (if (fx>= used cap) nil (ck-run (strbuf-push-byte! out 125) nil rest (fx+ used 1) cap))
+                (let* ((k (car ks)) (cost (fx+ (string-length k) 24)))
+                  (if (fx> cost (fx- cap used))
+                    nil
+                    (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+                           ((o2 !strbuf) (ck-str o1 k)))
+                      (ck-run (strbuf-push-byte! o2 61) (get m k) (cons (CkObj m (cdr ks) nil) rest) (fx+ used cost) cap))))))))))
       (t
-       (let ((rest (cdr work)))
-         (match (car work)
-           ((CkLit s)
-            (let ((n (string-length s)))
-              (if (fx> n (fx- cap used)) nil (ck-run (strbuf-push-str! out s) rest (fx+ used n) cap))))
-           ((CkArr xs i)
-            (cond
-              ((fx>= i (vec-len xs))
-               (if (fx>= used cap) nil (ck-run (strbuf-push-byte! out 93) rest (fx+ used 1) cap)))
-              ((and (fx> i 0) (fx>= used cap)) nil)
-              (t (ck-run (if (fx= i 0) out (strbuf-push-byte! out 44))
-                         (cons (CkVal (at xs i)) (cons (CkArr xs (fx+ i 1)) rest))
-                         (if (fx= i 0) used (fx+ used 1)) cap))))
-           ((CkObj m ks first)
-            (if (null ks)
-              (if (fx>= used cap) nil (ck-run (strbuf-push-byte! out 125) rest (fx+ used 1) cap))
-              (let* ((k (car ks)) (cost (fx+ (string-length k) 24)))
-                (if (fx> cost (fx- cap used))
-                  nil
-                  (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
-                         ((o2 !strbuf) (ck-str o1 k)))
-                    (ck-run (strbuf-push-byte! o2 61) (cons (CkVal (get m k)) (cons (CkObj m (cdr ks) nil) rest))
-                            (fx+ used cost) cap))))))
-           ((CkVal v)
+       (match v
+         ((jp/JStr s)
+          (let ((cost (fx+ (string-length s) 24)))
+            (if (fx> cost (fx- cap used)) nil (ck-run (ck-str out s) nil work (fx+ used cost) cap))))
+         (_
+          (if (fx>= used cap)
+            nil
             (match v
-              ((jp/JStr s)
-               (let ((cost (fx+ (string-length s) 24)))
-                 (if (fx> cost (fx- cap used)) nil (ck-run (ck-str out s) rest (fx+ used cost) cap))))
+              ((jp/JArr xs) (ck-run (strbuf-push-byte! out 91) nil (cons (CkArr xs 0) work) (fx+ used 1) cap))
+              ((jp/JObj m) (ck-run (strbuf-push-byte! out 123) nil (cons (CkObj m (map-keys m) t) work) (fx+ used 1) cap))
+              ((jp/JInt n)
+               (let* ((at0 (strbuf-len out)) ((o1 !strbuf) (strbuf-push-i64! (strbuf-push-byte! out 105) n)) (used1 (fx+ used (fx- (strbuf-len o1) at0))))
+                 (ck-run o1 nil work used1 cap)))
               (_
-               (if (fx>= used cap)
-                 nil
-                 (match v
-                   ((jp/JNull) (ck-run (strbuf-push-byte! out 110) rest (fx+ used 1) cap))
-                   ((jp/JBool b) (ck-run (strbuf-push-byte! out (if b 116 102)) rest (fx+ used 1) cap))
-                   ((jp/JInt n) (ck-run (strbuf-push-byte! out 105) (cons (CkLit (str n)) rest) (fx+ used 1) cap))
-                   ((jp/JBig d)
-                    (if (jlex/big-text-ok? d)
-                      (ck-run (strbuf-push-byte! out 105) (cons (CkLit (if (equal d "-0") "0" d)) rest) (fx+ used 1) cap)
-                      nil))
-                   ((jp/JFloat x)
-                    (cond
-                      ((not (f64= x x)) nil)
-                      ((and (jlex/f64-finite? x) (jlex/f64-integral? x))
-                       (ck-run (strbuf-push-byte! out 105) (cons (CkLit (str (json-floor-int x))) rest) (fx+ used 1) cap))
-                      (t (ck-run (strbuf-push-byte! out 100) (cons (CkLit (str x)) rest) (fx+ used 1) cap))))
-                   ((jp/JArr xs) (ck-run (strbuf-push-byte! out 91) (cons (CkArr xs 0) rest) (fx+ used 1) cap))
-                   ((jp/JObj m) (ck-run (strbuf-push-byte! out 123) (cons (CkObj m (map-keys m) t) rest) (fx+ used 1) cap))
-                   (_ nil)))))))))))
+               (let (((s (? str)) (ck-num v)))
+                 (if (or (null s) (fx> (string-length s) (fx- cap used)))
+                   nil
+                   (ck-run (strbuf-push-str! out s) nil work (fx+ used (string-length s)) cap)))))))))))
+
+  ;; Tagged key text of any other scalar: n, t or f, "i" and exact digits for an integral number, else "d" and its decimal text; nil for NaN and malformed digits.
+  (def- ck-num ((v jp/JVal)) -> (? str)
+    (match v
+      ((jp/JNull) "n")
+      ((jp/JBool b) (if b "t" "f"))
+      ((jp/JBig d) (if (jlex/big-text-ok? d) (cat "i" (if (equal d "-0") "0" d)) nil))
+      ((jp/JFloat x)
+       (cond ((not (f64= x x)) nil)
+             ((and (jlex/f64-finite? x) (jlex/f64-integral? x)) (cat "i" (str (json-floor-int x))))
+             (t (cat "d" (str x)))))
+      (_ nil)))
 
   ;; Appends a length-prefixed string key: s, the byte length, a colon and the bytes.
   (def- ck-str ((out !strbuf) (s str)) -> !strbuf
-    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 115) (str (len s))) 58) s)))
+    (strbuf-push-str! (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-byte! out 115) (len s)) 58) s)))
