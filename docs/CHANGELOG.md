@@ -109,6 +109,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     earlier file as affected.
   - New tests cover files that end at or near a packet border. Two smaller [timing errors](audio-dsp.md) remain, in hybrid
     mode above 8 kHz and in narrowband voice mode.
+- **Win64 large-buffer parity test:**
+  [`win64_large_buf_mem_parity_test.aln`](../tests/multi_target/platforms/win64_large_buf_mem_parity_test.aln) runs one
+  program on Linux and Win64 at `-O1` and `-O2`. It allocates 3.5 GB in blocks of 16 MiB and more under a 160 MiB heap
+  cap, checks unaligned byte spans and nested views across page edges, and reads and writes an 8 MiB file at many offsets.
+  Both targets must print the same checksums, with peak RSS below 256 MiB when GNU `time` is installed. A Win64 linker
+  without Wine still links the programs and checks that each is an AMD64 PE32+ image. Hosted CI has neither the import
+  libraries nor Wine, so it checks the Linux run and the Win64 imports only. The Win64 program has run under Wine 11.22,
+  not yet on real Windows.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few
