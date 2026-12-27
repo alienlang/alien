@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Multi-level Zstandard compression and decompression benchmark driver:
-;;; pure Alien (-O2) vs C libzstd (-O3). Covers 6 deterministic corpora at 1 MiB and/or
-;;; 4 MiB across levels 1, 3, 6, 9, 12, 19, with mandatory bidirectional SHA-256 parity.
+;;; pure Alien (-O2) vs C libzstd (-O3). Covers 6 synthetic corpora and 4 synthesized
+;;; real-file corpora (`--real-corpus`: realsrc, realdoc, realelf, realjson) at 1 MiB
+;;; and/or 4 MiB across levels 1, 3, 6, 9, 12, 19, with mandatory bidirectional SHA-256
+;;; parity and a warm GC allocation check on every row.
 ;;;
 ;;; The Alien worker declares what its encoder supports, and this driver believes the
 ;;; declaration rather than the request. A level above the effective ceiling never
@@ -49,6 +51,10 @@
 (struct BenchOpts (cpu str) (allow-unpinned bool) (allow-clamped bool) (rounds i64) (iters i64)
                   (hi-iters i64) (warmup i64) (dec-iters i64) (dec-warmup i64) (size-mode str)
                   (levels (list i64)) (corpora (list str)) (out-json str) (self-test bool))
+
+;; Holds one warm GC measurement: two iteration counts and what each one allocated.
+(struct GcRes (lo i64) (hi i64) (warmup i64) (alloc-lo i64) (alloc-hi i64)
+              (arena-peak i64) (collections i64))
 
 ;; Holds compiled worker binary paths, CPU pinning, and declared encoder capabilities.
 (struct RunEnv (pin str) (cpu str) (pinned bool) (alien-bin str) (c-bin str) (dir str) (caps Caps))
@@ -319,6 +325,707 @@
                 ((a3 !strbuf) (push-prng-16! st a2)))
            (build-binary-loop (fx+ i 1) target (prng-step st) a3)))))))
 
+;; The real corpora below (realsrc, realdoc, realelf, realjson) synthesize the byte mix of
+;; source code, documents, a static library, and structured logs from fixed seeds alone.
+;; They exist because the six synthetic corpora above stress one codec path at a time and
+;; compress far better than files anyone actually has, which makes their speed ratios hard
+;; to trust on real input. Nothing is read from disk, so the digests never depend on the
+;; checkout, the host, or a corpus download. Exact sizes truncate the final unit.
+
+;; Deterministic 31-bit hash of (seed, unit, slot), so every draw is independent and stable.
+;; The multiplier stays small on purpose: a 31-bit value times a large constant leaves the
+;; 61-bit fixnum range, and the wrapped product skewed whole unit kinds out of existence.
+;; The shifts fold back with `fxxor`, not `fxor`. Bitwise OR set most low bits, so one
+;; bucket of four took three draws in four and the corpora came out artificially small.
+(def- rc-rnd ((seed i64) (i i64) (slot i64)) -> i64
+  (let* ((a (fxand (fx+ seed (fx+ (fx* (fx+ i 1) 374761393) (fx* (fx+ slot 1) 668265263))) 2147483647))
+         (b (fxand (fx* (fxxor a (fxshr a 13)) 22695477) 2147483647)))
+    (fxand (fxxor b (fxshr b 16)) 2147483647)))
+
+;; Draws a value in [0, n) for one slot of one unit.
+(def- rc-n ((seed i64) (i i64) (slot i64) (n i64)) -> i64
+  (fxmod (rc-rnd seed i slot) n))
+
+;; Picks uniformly from a vocabulary.
+(def- rc-pick ((seed i64) (i i64) (slot i64) (v (vec str))) -> str
+  (at v (rc-n seed i slot (len v))))
+
+;; Picks with a squared draw, so early vocabulary entries stay much more frequent.
+(def- rc-freq ((seed i64) (i i64) (slot i64) (v (vec str))) -> str
+  (let* ((r (rc-n seed i slot 1024)) (q (fx/ (fx+ r (fx/ (fx* r r) 1024)) 2)))
+    (at v (fx/ (fx* q (len v)) 1024))))
+
+;; Action verbs for identifiers and prose, frequent ones first.
+(def- rc-verbs () -> (vec str)
+  #("read" "write" "parse" "check" "build" "find" "make" "load" "save" "open"
+    "close" "send" "recv" "flush" "merge" "split" "hash" "scan" "seek" "copy"
+    "move" "grow" "shrink" "validate" "encode" "decode" "render" "resolve" "collect" "compact"
+    "rotate" "expire" "refresh" "inspect" "reserve" "release" "schedule" "dispatch" "snapshot" "reconcile"
+    "truncate" "prefetch" "backfill" "append" "attach" "bind" "borrow" "buffer" "cancel" "claim"
+    "clear" "commit" "compare" "compress" "connect" "consume" "convert" "count" "create" "delete"
+    "detach" "digest" "drain" "emit" "enable" "evict" "export" "extend" "fetch" "fill"
+    "filter" "fold" "format" "gather" "grant" "idle" "import" "index" "insert" "intern"
+    "join" "keep" "link" "list" "lock" "lookup" "mark" "match" "measure" "migrate"
+    "notify" "offer" "pack" "page" "patch" "peek" "persist" "poll" "prepare" "probe"
+    "promote" "prune" "publish" "push" "queue" "rank" "rebuild" "reclaim" "record" "recover"
+    "redeem" "refill" "register" "reject" "reload" "remove" "rename" "renew" "repair" "replay"
+    "report" "reset" "retain" "retire" "return" "revoke" "route" "sample" "seal" "search"
+    "select" "settle" "share" "shuffle" "sign" "sort" "spill" "stage" "store" "stream"
+    "strip" "submit" "swap" "sweep" "sync" "take" "tally" "throttle" "trace" "track"
+    "transfer" "trim" "unlock" "unpack" "update" "upgrade" "verify" "visit" "wait" "wake"
+    "walk" "wrap" "yield" "zero"))
+
+;; Domain nouns for identifiers and prose, frequent ones first.
+(def- rc-nouns () -> (vec str)
+  #("buffer" "index" "entry" "record" "page" "frame" "header" "cursor" "table" "cache"
+    "queue" "segment" "block" "chunk" "stream" "request" "response" "session" "token" "lease"
+    "shard" "replica" "journal" "manifest" "catalog" "schema" "column" "batch" "window" "bucket"
+    "key" "value" "offset" "length" "count" "state" "config" "policy" "budget" "sample"
+    "digest" "snapshot" "checkpoint" "wal" "socket" "channel" "worker" "timer" "metric" "trace"
+    "span" "route" "tenant" "volume" "extent" "inode" "handle" "permit" "credit" "epoch"
+    "generation" "account" "address" "agent" "alias" "archive" "arena" "artifact" "aspect" "asset"
+    "backend" "backup" "banner" "barrier" "baseline" "beacon" "binary" "bitmap" "boundary" "branch"
+    "bridge" "broker" "bundle" "capacity" "capture" "carrier" "category" "cell" "certificate" "chain"
+    "circuit" "claim" "client" "cluster" "codec" "command" "comment" "compiler" "component" "connection"
+    "consumer" "container" "context" "contract" "control" "counter" "credential" "daemon" "database" "deadline"
+    "decision" "decoder" "default" "delta" "demand" "device" "dictionary" "directory" "disk" "domain"
+    "draft" "driver" "duration" "editor" "element" "emitter" "endpoint" "engine" "envelope" "error"
+    "event" "executor" "export" "factor" "failure" "feature" "fence" "field" "file" "filter"
+    "fixture" "flag" "fleet" "flow" "folder" "format" "fragment" "gateway" "graph" "group"
+    "guard" "handler" "hash" "heap" "heartbeat" "history" "horizon" "host" "identity" "image"
+    "import" "incident" "input" "instance" "instruction" "interface" "interval" "iterator" "job" "kernel"
+    "label" "latency" "layer" "layout" "leader" "ledger" "library" "limit" "listener" "loader"
+    "locality" "lock" "log" "machine" "mailbox" "marker" "memory" "message" "method" "migration"
+    "mirror" "mode" "model" "module" "monitor" "mutex" "name" "namespace" "neighbor" "network"
+    "node" "note" "object" "observer" "operation" "option" "output" "owner" "package" "packet"
+    "parser" "partition" "path" "payload" "peer" "phase" "pipeline" "plan" "platform" "pointer"
+    "pool" "port" "prefix" "pressure" "primary" "printer" "probe" "process" "profile" "program"
+    "project" "promise" "protocol" "provider" "query" "quota" "range" "rate" "realm" "reason"
+    "receipt" "recipe" "recovery" "region" "registry" "relay" "reminder" "remote" "report" "resolver"
+    "resource" "restart" "result" "retry" "revision" "ring" "role" "root" "routine" "row"
+    "rule" "runtime" "scaler" "scanner" "scheduler" "scope" "screen" "script" "search" "seat"
+    "secret" "section" "seed" "selector" "sender" "sensor" "sequence" "serializer" "server" "service"
+    "shell" "signal" "signer" "sink" "slot" "source" "space" "spool" "stack" "stage"
+    "stamp" "starter" "statement" "statistic" "status" "stencil" "step" "stop" "storage" "store"
+    "strategy" "stripe" "string" "subject" "subnet" "suffix" "summary" "switch" "symbol" "system"
+    "tag" "target" "task" "template" "term" "test" "thread" "threshold" "ticket" "tier"
+    "timeout" "topic" "transaction" "transfer" "transform" "translator" "transport" "tree" "trigger" "tuple"
+    "type" "unit" "update" "user" "vector" "vendor" "version" "victim" "view" "visitor"
+    "waiter" "walker" "wallet" "watcher" "wrapper" "writer" "zone"))
+
+;; Qualifiers that turn nouns into a much larger identifier space.
+(def- rc-quals () -> (vec str)
+  #("" "" "cold" "warm" "hot" "dirty" "clean" "pending" "active" "sealed" "open" "shared" "local"
+    "remote" "pinned" "spilled" "stale" "fresh" "primary" "shadow" "inline" "deferred" "bounded"))
+
+;; Builds one snake-case identifier from a verb, an optional qualifier, and a noun.
+(def- rc-ident ((seed i64) (i i64) (slot i64)) -> str
+  (let ((q (rc-freq seed i (fx+ slot 1) (rc-quals))))
+    (cat (rc-freq seed i slot (rc-verbs)) "_" (if (fx= (len q) 0) "" (cat q "_"))
+         (rc-freq seed i (fx+ slot 2) (rc-nouns)))))
+
+;; Builds one field or variable name, which is usually just a qualified noun.
+(def- rc-field ((seed i64) (i i64) (slot i64)) -> str
+  (let ((q (rc-freq seed i (fx+ slot 1) (rc-quals))))
+    (cat (if (fx= (len q) 0) "" (cat q "_")) (rc-freq seed i slot (rc-nouns))
+         (rc-pick seed i (fx+ slot 2) #("" "" "" "_id" "_len" "_count" "_bytes" "_ns" "_at" "_max")))))
+
+;; Types a real code base mixes, frequent scalars first.
+(def- rc-type ((seed i64) (i i64) (slot i64)) -> str
+  (rc-freq seed i slot
+           #("i64" "usize" "bool" "u32" "u64" "i32" "String" "Bytes" "f64" "u8" "Duration" "Instant"
+             "Buffer" "Index" "Entry" "Record" "PageId" "Frame" "Cursor" "Table" "Cache" "Segment"
+             "BlockId" "Stream" "Request" "Session" "Token" "Lease" "ShardId" "Journal" "Manifest"
+             "Catalog" "Schema" "Batch" "Window" "Digest" "SnapshotId" "Checkpoint" "SocketAddr"
+             "WorkerId" "Metric" "TraceId" "TenantId" "Volume" "Extent" "Handle" "Epoch" "Config"
+             "Vec<Entry>" "Vec<u8>" "Option<usize>" "Option<PageId>" "Result<usize>" "Result<()>"
+             "HashMap<u64, Entry>" "BTreeMap<Bytes, u64>" "Arc<Config>" "Box<dyn Reader>")))
+
+;; Formats a fixed-width lowercase hex string from one draw.
+(def- rc-hex-loop ((v i64) (n i64) (acc !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str acc)
+    (let ((d (fxand v 15)))
+      (rc-hex-loop (fx+ (fxshr v 4) (fx* (fxand v 1048575) 31)) (fx- n 1)
+                   (strbuf-push-byte! acc (if (fx< d 10) (fx+ 48 d) (fx+ 87 d)))))))
+
+;; Returns n hex characters for ids and digests.
+(def- rc-hex ((seed i64) (i i64) (slot i64) (n i64)) -> str
+  (rc-hex-loop (rc-rnd seed i slot) n (strbuf-new n)))
+
+;; Formats a small decimal with two places, the way timings and ratios appear in text.
+(def- rc-dec ((seed i64) (i i64) (slot i64) (hi i64)) -> str
+  (let ((c (rc-n seed i slot (fx* hi 100))))
+    (cat (str (fx/ c 100)) "." (if (fx< (fxmod c 100) 10) "0" "") (str (fxmod c 100)))))
+
+;; Adjectives for prose.
+(def- rc-adjs () -> (vec str)
+  #("next" "same" "first" "last" "whole" "single" "small" "large" "empty" "full"
+    "current" "previous" "remaining" "available" "expected" "measured" "typical" "common" "rare" "steady"
+    "strict" "cheap" "expensive" "bounded" "unbounded" "durable" "volatile" "canonical" "stale" "active"
+    "quiet" "busy" "clean" "dirty" "open" "closed" "shared" "local" "remote" "early"
+    "late" "simple" "careful" "narrow" "wide" "deep" "shallow" "thick" "thin" "warm"
+    "cold" "hot" "fresh" "plain" "exact" "rough" "smooth" "sharp" "soft" "hard"
+    "bright" "dim" "loud" "silent" "quick" "slow" "eager" "lazy" "loose" "tight"
+    "safe" "risky" "clear" "vague" "known" "hidden" "visible" "public" "private" "formal"
+    "casual" "recent" "ancient" "modern" "ordinary" "special" "general" "specific" "similar" "different"
+    "equal" "uneven" "stable" "fragile" "solid" "liquid" "dense" "sparse" "heavy" "light"
+    "strong" "weak" "rich" "poor" "ready" "willing" "able" "certain" "likely" "possible"
+    "necessary" "useful" "useless" "important" "trivial" "serious" "minor" "major" "central" "outer"
+    "inner" "upper" "lower" "northern" "southern" "daily" "weekly" "annual" "constant" "sudden"
+    "gradual" "direct" "indirect" "honest"))
+
+;; Third-person verbs for prose.
+(def- rc-acts () -> (vec str)
+  #("holds" "keeps" "checks" "reads" "writes" "returns" "needs" "takes" "gives" "shows"
+    "records" "tracks" "copies" "moves" "drops" "rejects" "accepts" "retries" "flushes" "merges"
+    "rebuilds" "validates" "publishes" "retires" "compacts" "schedules" "measures" "reports" "preserves" "adds"
+    "removes" "opens" "closes" "starts" "stops" "waits" "sends" "receives" "finds" "builds"
+    "makes" "uses" "calls" "sets" "gets" "puts" "runs" "walks" "looks" "turns"
+    "brings" "leaves" "changes" "follows" "covers" "carries" "reaches" "serves" "offers" "allows"
+    "requires" "avoids" "prefers" "depends" "belongs" "contains" "includes" "explains" "describes" "decides"
+    "chooses" "handles" "manages" "controls" "supports" "provides" "creates" "updates" "deletes" "imports"
+    "exports" "loads" "saves" "scans" "sorts" "counts" "limits" "bounds" "guards" "watches"
+    "notices" "remembers" "forgets" "repeats" "replaces" "repairs" "settles" "drains" "fills" "empties"
+    "grows" "shrinks" "rotates" "expires" "refreshes" "inspects" "reserves" "releases"))
+
+;; One noun phrase, sometimes a code span, as documents mix the two constantly.
+(def- rc-phrase ((seed i64) (i i64) (slot i64) (cap bool)) -> str
+  (let ((k (rc-n seed i slot 12)))
+    (cond
+      ((fx= k 0) (cat "`" (rc-ident seed i (fx+ slot 1)) "`"))
+      ((fx= k 1) (cat "`" (rc-field seed i (fx+ slot 1)) "`"))
+      (t (cat (if cap
+                (rc-pick seed i (fx+ slot 2) #("The" "The" "A" "Each" "This" "That" "Every" "One"))
+                (rc-pick seed i (fx+ slot 2)
+                         #("the" "the" "the" "a" "each" "this" "that" "every" "one" "any")))
+              " "
+              (if (fx< (rc-n seed i (fx+ slot 3) 10) 4)
+                (cat (rc-freq seed i (fx+ slot 4) (rc-adjs)) " ") "")
+              (if (fx< (rc-n seed i (fx+ slot 5) 10) 3)
+                (cat (rc-freq seed i (fx+ slot 6) (rc-nouns)) " ") "")
+              (rc-freq seed i (fx+ slot 7) (rc-nouns))
+              (cond ((fx= k 2) (cat " of the " (rc-freq seed i (fx+ slot 8) (rc-nouns))))
+                    ((fx= k 3) (cat " in the " (rc-freq seed i (fx+ slot 8) (rc-nouns))))
+                    ((fx= k 4) (cat " behind `" (rc-ident seed i (fx+ slot 8)) "`"))
+                    (t "")))))))
+
+;; An optional prepositional phrase or measured detail.
+(def- rc-detail ((seed i64) (i i64) (slot i64)) -> str
+  (let ((k (rc-n seed i slot 14)))
+    (cond
+      ((fx< k 5) "")
+      ((fx< k 9) (cat " " (rc-pick seed i (fx+ slot 1)
+                                   #("before" "after" "during" "without" "inside" "beside"
+                                     "under" "over" "toward" "against" "through" "beyond"))
+                      " " (rc-phrase seed i (fx+ slot 2) nil)))
+      ((fx= k 9) (cat " (about " (rc-dec seed i (fx+ slot 1) 90) " "
+                      (rc-pick seed i (fx+ slot 2) #("ms" "us" "KiB" "MB/s" "ns" "%")) ")"))
+      ((fx= k 10) (cat " at " (str (fx* (fx+ 1 (rc-n seed i (fx+ slot 1) 400)) 16)) " entries"))
+      ((fx= k 11) (cat " in `" (rc-freq seed i (fx+ slot 1) (rc-nouns)) "/"
+                       (rc-ident seed i (fx+ slot 2)) ".rs`"))
+      ((fx= k 12) (cat " " (rc-pick seed i (fx+ slot 1)
+                                    #("carefully" "quietly" "exactly" "roughly" "once" "again"
+                                      "together" "instead" "anyway" "first" "last" "slowly"))))
+      (t (cat " for " (rc-phrase seed i (fx+ slot 2) nil))))))
+
+;; One clause built from a subject, a verb, an object, and optional detail.
+(def- rc-clause ((seed i64) (i i64) (slot i64) (cap bool)) -> str
+  (cat (rc-phrase seed i slot cap) " "
+       (if (fx= (rc-n seed i (fx+ slot 15) 6) 0)
+         (cat (rc-pick seed i (fx+ slot 16)
+                       #("never" "always" "usually" "often" "rarely" "still" "also" "just")) " ") "")
+       (rc-freq seed i (fx+ slot 17) (rc-acts)) " " (rc-phrase seed i (fx+ slot 20) nil)
+       (rc-detail seed i (fx+ slot 35))))
+
+;; Builds one English sentence compositionally, so no template repeats for long.
+;; Eight fixed templates compressed far better than real documents do, because the
+;; matcher only had to find each template once. Real prose reuses words and short
+;; phrases instead, and this shape gives the encoder that same problem.
+(def- rc-sentence ((seed i64) (i i64) (slot i64)) -> str
+  (let* ((k (rc-n seed i slot 16))
+         (opener (rc-pick seed i (fx+ slot 90)
+                          #("" "" "" "" "" "In practice, " "Usually, " "By contrast, "
+                            "For that reason, " "At that point, " "On paper, " "In the end, "
+                            "More often than not, " "Left alone, " "Under load, "
+                            "Once that settles, " "Before this change, " "Afterward, "))))
+    (cond
+      ((fx= k 0)
+       (cat (rc-pick seed i (fx+ slot 91) #("Run" "Check" "Keep" "Pass" "Avoid" "Prefer"))
+            " `" (rc-ident seed i (fx+ slot 92)) "`" (rc-detail seed i (fx+ slot 95))
+            ", and " (rc-clause seed i (fx+ slot 40) nil) "."))
+      ((fx= k 1)
+       (cat "That costs " (rc-dec seed i (fx+ slot 91) 60) " ms against "
+            (rc-dec seed i (fx+ slot 92) 60) " ms for " (rc-phrase seed i slot nil)
+            ", although " (rc-clause seed i (fx+ slot 40) nil) "."))
+      (t (cat opener (rc-clause seed i slot (fx= (len opener) 0))
+              (let ((join (rc-pick seed i (fx+ slot 93)
+                                   #("" "" "" ", because " ", while " ", although " ", so "
+                                     ", and " ", but " "; " ", which means " ", even when "))))
+                (if (fx= (len join) 0) "" (cat join (rc-clause seed i (fx+ slot 40) nil))))
+              ".")))))
+
+;; Joins k sentences, wrapping some of them onto their own line as hand-written text does.
+(def- rc-sentences ((seed i64) (i i64) (j i64) (k i64) (wrap bool) (acc !strbuf)) -> str
+  (if (fx>= j k)
+    (strbuf-to-str acc)
+    (rc-sentences seed i (fx+ j 1) k wrap
+                  (strbuf-push-str! acc
+                    (cat (cond ((fx= j 0) "")
+                               ((and wrap (fx= (rc-n seed i (fx+ 900 j) 3) 0)) "\n")
+                               (t " "))
+                         (rc-sentence seed i (fx* (fx+ j 1) 111)))))))
+
+;; One source statement at a given indent, referencing the function's own locals.
+(def- rc-stmt ((seed i64) (i i64) (j i64) (locals (vec str))) -> str
+  (let* ((slot (fx* (fx+ j 1) 131))
+         (k (rc-n seed i slot 12))
+         (pad (at #("    " "    " "    " "        " "        " "            ") (rc-n seed i (fx+ slot 1) 6)))
+         (a (at locals (rc-n seed i (fx+ slot 2) (len locals))))
+         (b (at locals (rc-n seed i (fx+ slot 3) (len locals))))
+         (f (rc-ident seed i (fx+ slot 10)))
+         (field (rc-field seed i (fx+ slot 20)))
+         (num (str (at (vec 0 1 1 2 3 4 7 8 15 16 31 32 63 64 127 128 255 256 512 1024 4096 65535)
+                       (rc-n seed i (fx+ slot 4) 22)))))
+    (cond
+      ((fx= k 0) (cat pad "let " a " = " b "." field ";\n"))
+      ((fx= k 1) (cat pad "let " a " = " f "(" b ", " num ");\n"))
+      ((fx= k 2) (cat pad "if " a " > " num " {\n" pad "    return Err(Error::TooLarge { "
+                      field ": " a " });\n" pad "}\n"))
+      ((fx= k 3) (cat pad a " += " (str (fx+ 1 (rc-n seed i (fx+ slot 5) 64))) ";\n"))
+      ((fx= k 4) (cat pad "// " (rc-sentence seed i (fx+ slot 30)) "\n"))
+      ((fx= k 5) (cat pad "debug!(\"" (rc-freq seed i (fx+ slot 6) (rc-nouns)) " {} "
+                      field "={}\", " a ", " b ");\n"))
+      ((fx= k 6) (cat pad "match " b ".get(" a ") {\n" pad "    Some(" field ") => " f "("
+                      field "),\n" pad "    None => continue,\n" pad "}\n"))
+      ((fx= k 7) (cat pad "debug_assert!(" a " <= " b "." field "(), \"" a " ran past "
+                      field "\");\n"))
+      ((fx= k 8) (cat pad "let " a " = " b ".iter().filter(|e| e." field " > " num
+                      ").count();\n"))
+      ((fx= k 9) (cat pad a ".push(" (rc-type seed i (fx+ slot 40)) " { " field ": " b
+                      ", seq: " (str (rc-n seed i (fx+ slot 7) 100000)) " });\n"))
+      ((fx= k 10) (cat pad "if let Some(" field ") = " b ".take() { " f "(&mut " a ", "
+                       field ")?; }\n"))
+      (t (cat pad "let " a " = (" b " + " num ") & ~" num ";\n")))))
+
+;; Builds j..k statements of one function body.
+(def- rc-stmts ((seed i64) (i i64) (j i64) (k i64) (locals (vec str)) (acc !strbuf)) -> str
+  (if (fx>= j k)
+    (strbuf-to-str acc)
+    (rc-stmts seed i (fx+ j 1) k locals (strbuf-push-str! acc (rc-stmt seed i j locals)))))
+
+;; Parameter list of one function, reusing its locals so the body reads like one scope.
+(def- rc-params ((seed i64) (i i64) (j i64) (k i64) (locals (vec str)) (acc !strbuf)) -> str
+  (if (fx>= j k)
+    (strbuf-to-str acc)
+    (rc-params seed i (fx+ j 1) k locals
+               (strbuf-push-str! acc (cat (if (fx= j 0) "" ", ") (at locals j) ": "
+                                          (if (fx= (rc-n seed i (fx+ 700 j) 3) 0) "&" "")
+                                          (rc-type seed i (fx+ 710 j)))))))
+
+;; One function with its doc comment, or a test when the caller asks for one.
+(def- rc-function ((seed i64) (i i64) (test bool)) -> str
+  (let* ((locals (vec (rc-field seed i 11) (rc-field seed i 22) (rc-field seed i 33)
+                      (rc-field seed i 44) "self" "out" "n" "i"))
+         (name (rc-ident seed i 5))
+         (doc (rc-sentences seed i 0 (fx+ 1 (rc-n seed i 6 3)) nil (strbuf-new 256))))
+    (cat "/// " doc "\n"
+         (if test "#[test]\n" "")
+         (if (fx= (rc-n seed i 7 4) 0) "pub " "") (if (fx= (rc-n seed i 8 6) 0) "async " "")
+         "fn " (if test (cat "test_" name) name) "("
+         (if test "" (rc-params seed i 0 (fx+ 1 (rc-n seed i 9 4)) locals (strbuf-new 128)))
+         ") -> " (if test "()" (rc-type seed i 10)) " {\n"
+         (rc-stmts seed i 0 (fx+ 3 (rc-n seed i 12 11)) locals (strbuf-new 1024))
+         "    " (at #("Ok(out)" "out" "n" "true" "Ok(())" "self.len()") (rc-n seed i 13 6)) "\n}\n")))
+
+;; Fields or variants of one type definition.
+(def- rc-fields ((seed i64) (i i64) (j i64) (k i64) (acc !strbuf)) -> str
+  (if (fx>= j k)
+    (strbuf-to-str acc)
+    (rc-fields seed i (fx+ j 1) k
+               (strbuf-push-str! acc
+                 (cat "    " (if (fx= (rc-n seed i (fx+ 800 j) 3) 0) "pub " "")
+                      (rc-field seed i (fx+ 810 (fx* j 7))) ": " (rc-type seed i (fx+ 820 j)) ","
+                      (if (fx= (rc-n seed i (fx+ 830 j) 4) 0)
+                        (cat " // " (rc-sentence seed i (fx+ 840 (fx* j 111)))) "") "\n")))))
+
+;; One unit of source: mostly functions, with types, constants, and file headers mixed in.
+(def- rc-src-unit ((i i64)) -> str
+  (let ((seed 1013904223) (k (rc-n 1013904223 i 1 16)))
+    (cond
+      ((fx= (fxmod i 28) 0)
+       (cat "\n// " (rc-ident seed i 3) ".rs -- " (rc-sentence seed i 300) "\n\n"
+            "use std::collections::{BTreeMap, HashMap};\nuse std::time::{Duration, Instant};\n\n"
+            "use crate::" (rc-freq seed i 4 (rc-nouns)) "::{" (rc-type seed i 5) ", "
+            (rc-type seed i 6) "};\nuse crate::error::{Error, Result};\n\n"))
+      ((fx< k 2)
+       (cat "/// " (rc-sentence seed i 300) "\n#[derive(Clone, Debug, Default)]\n"
+            (if (fx= (rc-n seed i 2 4) 0) "pub " "") "struct " (rc-type seed i 3) " {\n"
+            (rc-fields seed i 0 (fx+ 3 (rc-n seed i 4 9)) (strbuf-new 512)) "}\n\n"))
+      ((fx= k 2)
+       (cat "const " (s/trim (rc-field seed i 3)) "_LIMIT: usize = "
+            (str (fx* (fx+ 1 (rc-n seed i 4 64)) 1024)) ";\n"
+            "const RETRY_BACKOFF_MS: [u64; 6] = [" (str (rc-n seed i 5 20)) ", "
+            (str (fx+ 20 (rc-n seed i 6 80))) ", " (str (fx+ 100 (rc-n seed i 7 400))) ", "
+            (str (fx+ 500 (rc-n seed i 8 1500))) ", " (str (fx+ 2000 (rc-n seed i 9 8000)))
+            ", 30000];\n\n"))
+      ((fx= k 3) (cat (rc-function seed i t) "\n"))
+      (t (cat (rc-function seed i nil) "\n")))))
+
+;; Bullet or numbered list for a document.
+(def- rc-list ((seed i64) (i i64) (j i64) (k i64) (numbered bool) (acc !strbuf)) -> str
+  (if (fx>= j k)
+    (strbuf-to-str acc)
+    (rc-list seed i (fx+ j 1) k numbered
+             (strbuf-push-str! acc
+               (cat (if numbered (cat (str (fx+ j 1)) ". ") "- ")
+                    (if (fx= (rc-n seed i (fx+ 600 j) 3) 0)
+                      (cat "**" (rc-field seed i (fx+ 610 j)) ":** ") "")
+                    (rc-sentence seed i (fx* (fx+ j 3) 111))
+                    (if (fx= (rc-n seed i (fx+ 620 j) 4) 0)
+                      (cat "\n  " (rc-sentence seed i (fx+ 500 (fx* j 111)))) "") "\n")))))
+
+;; One unit of a document: headings, prose, lists, code fences, notes, and links.
+(def- rc-doc-unit ((i i64)) -> str
+  (let* ((seed 1664525) (k (rc-n 1664525 i 1 18))
+         (title (cat (rc-freq seed i 2 (rc-adjs)) " " (rc-freq seed i 3 (rc-nouns)) "s")))
+    (cond
+      ((fx= (fxmod i 22) 0)
+       (cat "\n# The " title "\n\n" (rc-sentences seed i 0 4 t (strbuf-new 512)) "\n\n"))
+      ((fx< k 3)
+       (cat "## " (at #("How " "Why " "When " "What " "Where ") (rc-n seed i 4 5)) "the " title
+            (at #(" work" " matter" " change" " fail" "") (rc-n seed i 5 5)) "\n\n"
+            (rc-sentences seed i 0 (fx+ 3 (rc-n seed i 6 4)) t (strbuf-new 512)) "\n\n"))
+      ((fx= k 3) (cat (rc-list seed i 0 (fx+ 3 (rc-n seed i 6 6)) nil (strbuf-new 512)) "\n"))
+      ((fx= k 4)
+       (cat "Run it in this order:\n\n" (rc-list seed i 0 (fx+ 3 (rc-n seed i 6 4)) t (strbuf-new 512)) "\n"))
+      ((fx= k 5)
+       (cat "```rust\n" (rc-function seed i nil) "```\n\n"
+            (rc-sentences seed i 0 2 t (strbuf-new 256)) "\n\n"))
+      ((fx= k 6)
+       (cat "> **Note:** " (rc-sentences seed i 0 2 nil (strbuf-new 256)) "\n\n"))
+      ((fx= k 7)
+       (cat "See [" title "](docs/" (rc-ident seed i 7) ".md) and the [design]"
+            "(docs/designs/" (rc-ident seed i 17) ".md#tradeoffs) for the longer story. "
+            (rc-sentence seed i 300) "\n\n"))
+      ((fx= k 8)
+       (cat "### `" (rc-ident seed i 7) "`\n\n"
+            (rc-sentences seed i 0 (fx+ 2 (rc-n seed i 6 3)) t (strbuf-new 512)) "\n\n"))
+      ((fx= k 9)
+       (cat "```toml\n[" (rc-field seed i 7) "]\n" (rc-field seed i 17) " = "
+            (str (fx* (fx+ 1 (rc-n seed i 8 200)) 1024)) "\n" (rc-field seed i 27) " = \""
+            (rc-ident seed i 37) "\"\n" (rc-field seed i 47) "_ms = "
+            (str (rc-n seed i 9 30000)) "\n" (rc-field seed i 57) " = [\""
+            (rc-freq seed i 10 (rc-nouns)) "\", \"" (rc-freq seed i 11 (rc-nouns))
+            "\"]\n```\n\n" (rc-sentences seed i 0 2 t (strbuf-new 256)) "\n\n"))
+      ((fx= k 10)
+       (cat "```sh\n$ " (rc-ident seed i 7) " --" (rc-field seed i 17) " "
+            (str (rc-n seed i 8 100000)) " --out /tmp/" (rc-ident seed i 27) ".json\n"
+            "$ sha256sum /tmp/" (rc-ident seed i 37) ".json\n" (rc-hex seed i 47 64)
+            "  out.json\n```\n\n" (rc-sentences seed i 0 2 t (strbuf-new 256)) "\n\n"))
+      ((fx= k 11)
+       (cat "## 2025-" (rc-two (fx+ 1 (rc-n seed i 7 12))) "-" (rc-two (fx+ 1 (rc-n seed i 8 28)))
+            " -- " (str (rc-n seed i 9 4)) "." (str (rc-n seed i 10 20)) "."
+            (str (rc-n seed i 11 30)) "\n\n"
+            (rc-list seed i 0 (fx+ 3 (rc-n seed i 6 5)) nil (strbuf-new 512)) "\n"))
+      (t (cat (rc-sentences seed i 0 (fx+ 4 (rc-n seed i 6 5)) t (strbuf-new 768)) "\n\n")))))
+
+;; Two-digit clock field.
+(def- rc-two ((n i64)) -> str (cat (if (fx< n 10) "0" "") (str n)))
+
+;; Timestamp that advances with the line index, as a log does.
+(def- rc-ts ((i i64) (seed i64)) -> str
+  (let* ((sec (fx+ 28800 (fx/ i 3)))
+         (ms (fx+ (fx* (fxmod i 3) 333) (rc-n seed i 90 300))))
+    (cat "2025-03-14T"
+      (rc-two (fxmod (fx/ sec 3600) 24))
+      ":"
+      (rc-two (fxmod (fx/ sec 60) 60))
+      ":"
+      (rc-two (fxmod sec 60))
+      "."
+      (cond
+        ((fx< ms 10) "00")
+        ((fx< ms 100) "0")
+        (t ""))
+      (str ms)
+      "Z")))
+
+;; One structured log line; the schema follows the service that emitted it.
+(def- rc-json-unit ((i i64)) -> str
+  (let* ((seed 22695477)
+         (k (rc-n 22695477 i 1 20))
+         (svc (rc-freq seed i 2 #("edge" "api" "auth" "search" "billing" "ingest" "worker" "cache")))
+         (host (cat svc "-" (str (fx+ 1 (rc-n seed i 3 48))) "."
+                    (at #("us-east" "us-west" "eu-west" "ap-south") (rc-n seed i 4 4)) ".internal"))
+         (head
+           (cat "{\"ts\":\""
+             (rc-ts i seed)
+             "\",\"level\":\""
+             (cond
+               ((fx< k 2) "error")
+               ((fx= k 2) "warn")
+               (t "info"))
+             "\",\"svc\":\""
+             svc
+             "\",\"host\":\""
+             host
+             "\",\"trace\":\""
+             (rc-hex seed i 5 16)
+             "\",\"span\":\""
+             (rc-hex seed (fx/ i 4) 6 8)
+             "\""))
+         (lat (str (fx+ 1 (fx/ (fx* (rc-n seed i 7 300) (rc-n seed i 8 300)) 90))))
+         (path (cat "/" (rc-freq seed i 9 (rc-nouns)) "s/" (str (rc-n seed i 10 9000000))
+                    (if (fx= (rc-n seed i 11 3) 0) (cat "/" (rc-freq seed i 12 (rc-nouns))) ""))))
+    (cond
+      ((fx< k 8)
+       (cat head ",\"msg\":\"request\",\"method\":\""
+            (rc-freq seed i 13 #("GET" "GET" "GET" "POST" "PUT" "DELETE" "HEAD"))
+            "\",\"path\":\"" path "\",\"status\":"
+            (at #("200" "200" "200" "200" "201" "204" "301" "304" "400" "401" "404" "429" "500" "503")
+                (rc-n seed i 14 14))
+            ",\"latency_ms\":" (rc-dec seed i 15 240) ",\"bytes\":"
+            (str (fx* (rc-n seed i 16 400) 37)) ",\"cache\":\""
+            (at #("hit" "hit" "miss" "stale" "bypass") (rc-n seed i 17 5))
+            "\",\"tenant\":\"t-" (str (rc-n seed i 18 4000)) "\",\"retries\":"
+            (str (rc-n seed i 19 3)) "}\n"))
+      ((fx< k 12)
+       (cat head ",\"msg\":\"query\",\"table\":\"" (rc-freq seed i 13 (rc-nouns))
+            "s\",\"op\":\"" (rc-freq seed i 14 #("select" "select" "insert" "update" "delete"))
+            "\",\"rows\":" (str (rc-n seed i 15 5000)) ",\"latency_ms\":" (rc-dec seed i 16 90)
+            ",\"shard\":" (str (rc-n seed i 17 128)) ",\"plan\":\""
+            (at #("index" "index" "seq" "bitmap" "nested") (rc-n seed i 18 5))
+            "\",\"tx\":\"" (rc-hex seed i 19 12) "\"}\n"))
+      ((fx< k 15)
+       (cat head ",\"msg\":\"job\",\"kind\":\"" (rc-ident seed i 13) "\",\"job_id\":\"job-"
+            (str (fx+ 100000 i)) "\",\"state\":\""
+            (at #("queued" "running" "running" "done" "done" "retrying") (rc-n seed i 14 6))
+            "\",\"attempt\":" (str (fx+ 1 (rc-n seed i 15 3))) ",\"queue_depth\":"
+            (str (rc-n seed i 16 900)) ",\"tags\":[\"" (rc-freq seed i 17 (rc-adjs)) "\",\""
+            (rc-freq seed i 18 (rc-nouns)) "\"]}\n"))
+      ((fx< k 17)
+       (cat head ",\"msg\":\"metrics\",\"cpu\":" (rc-dec seed i 13 100) ",\"rss_mb\":"
+            (str (fx+ 200 (rc-n seed i 14 6000))) ",\"open_fds\":" (str (rc-n seed i 15 900))
+            ",\"gc\":{\"collections\":" (str (rc-n seed i 16 400)) ",\"pause_ms\":"
+            (rc-dec seed i 17 30) "},\"uptime_s\":" (str (fx+ 80000 i)) "}\n"))
+      ((fx< k 19)
+       (cat head ",\"msg\":\"cache\",\"key\":\"" (rc-freq seed i 13 (rc-nouns)) ":"
+            (str (rc-n seed i 14 9000000)) "\",\"hit\":" (if (fx= (rc-n seed i 15 4) 0) "false" "true")
+            ",\"ttl_s\":" (str (rc-n seed i 16 3600)) ",\"size\":" (str (rc-n seed i 17 65536))
+            ",\"evictions\":" (str (rc-n seed i 18 60)) "}\n"))
+      (t
+       (cat head ",\"msg\":\"" (rc-sentence seed i 300) "\",\"error\":\""
+            (at #("timeout" "refused" "checksum" "not_found" "overloaded" "cancelled")
+                (rc-n seed i 13 6))
+            "\",\"peer\":\"" host "\",\"latency_us\":" lat ",\"stack\":[\""
+            (rc-ident seed i 20) "\",\"" (rc-ident seed i 30) "\",\"" (rc-ident seed i 40)
+            "\"]}\n")))))
+
+;; Pushes a short byte sequence, the shape most machine instructions take here.
+(def- rc-bs! ((acc !strbuf) (bs (vec i64)) (j i64)) -> !strbuf
+  (if (fx>= j (len bs)) acc (rc-bs! (strbuf-push-byte! acc (at bs j)) bs (fx+ j 1))))
+
+;; Pads to a 16-byte boundary with a fill byte, as alignment does with zeros or int3.
+(def- rc-pad16! ((acc !strbuf) (fill i64)) -> !strbuf
+  (if (fx= (fxmod (strbuf-len acc) 16) 0) acc (rc-pad16! (strbuf-push-byte! acc fill) fill)))
+
+;; One x86-64-shaped instruction: common opcodes, real register fields, small displacements.
+;; The displacements matter more than the opcodes for compression, because a real text
+;; section is mostly familiar prefixes followed by offsets that only repeat locally.
+(def- rc-insn! ((u i64) (j i64) (acc !strbuf)) -> !strbuf
+  (let* ((seed 987654321) (slot (fx* (fx+ j 1) 13)) (k (rc-n seed u slot 18))
+         (r (rc-n seed u (fx+ slot 1) 8)) (m (rc-n seed u (fx+ slot 2) 8))
+         (d (fx* (rc-n seed u (fx+ slot 3) 24) 8))
+         (rel (fx- (rc-n seed u (fx+ slot 4) 120000) 60000)))
+    (cond
+      ((fx= k 0) (rc-bs! acc (vec 72 139 (fx+ 69 (fx* r 8)) (fx- 256 (fx+ 8 d))) 0))
+      ((fx= k 1) (rc-bs! acc (vec 72 137 (fx+ 69 (fx* r 8)) (fx- 256 (fx+ 8 d))) 0))
+      ((fx= k 2) (rc-bs! acc (vec 72 137 (fx+ 192 (fx+ (fx* r 8) m))) 0))
+      ((fx= k 3) (rc-bs! acc (vec 72 131 (fx+ 192 r) (fx+ 1 (rc-n seed u (fx+ slot 5) 64))) 0))
+      ((fx= k 4) (rc-bs! acc (vec 72 131 (fx+ 248 r) (rc-n seed u (fx+ slot 5) 128)) 0))
+      ((fx= k 5) (rc-bs! acc (vec 72 133 (fx+ 192 (fx* r 9))) 0))
+      ((fx= k 6) (rc-bs! acc (vec (at (vec 116 117 126 127 235 124 125 115) r)
+                                  (fx- (rc-n seed u (fx+ slot 5) 96) 48)) 0))
+      ((fx= k 7) (strbuf-push-u32! (strbuf-push-byte! acc 232) rel))
+      ((fx= k 8) (strbuf-push-u32! (rc-bs! acc (vec 72 141 (fx+ 5 (fx* r 8))) 0) rel))
+      ((fx= k 9) (strbuf-push-u32! (strbuf-push-byte! acc (fx+ 184 r))
+                                   (rc-n seed u (fx+ slot 5) 100000)))
+      ((fx= k 10) (rc-bs! acc (vec 49 (fx+ 192 (fx* r 9))) 0))
+      ((fx= k 11) (rc-bs! acc (vec 139 (fx+ 71 (fx* r 8)) d) 0))
+      ((fx= k 12) (rc-bs! acc (vec 72 193 (fx+ 224 r) (fx+ 1 (rc-n seed u (fx+ slot 5) 6))) 0))
+      ((fx= k 13) (rc-bs! acc (vec 15 182 (fx+ 7 (fx* r 8))) 0))
+      ((fx= k 14) (rc-bs! acc (vec 72 255 (fx+ 192 r)) 0))
+      ((fx= k 15) (rc-bs! acc (vec 15 31 0) 0))
+      ((fx= k 16) (strbuf-push-u32! (rc-bs! acc (vec 15 (fx+ 132 r)) 0) (fx/ rel 8)))
+      (t (rc-bs! acc (vec 72 139 (fx+ 4 (fx* r 8)) (fx+ 197 m)) 0)))))
+
+;; Instructions j..k of one function body.
+(def- rc-insns! ((u i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k) acc (rc-insns! u (fx+ j 1) k (rc-insn! u j acc))))
+
+;; One function: prologue, a body of varying length, epilogue, then int3 padding.
+(def- rc-code-fn! ((u i64) (acc !strbuf)) -> !strbuf
+  (let* (((a1 !strbuf) (rc-bs! acc (vec 85 72 137 229) 0))
+         ((a2 !strbuf) (if (fx= (rc-n 987654321 u 3 3) 0)
+                         (rc-bs! a1 (vec 65 87 65 86 83) 0)
+                         (rc-bs! a1 (vec 83) 0)))
+         ((a3 !strbuf) (rc-bs! a2 (vec 72 131 236 (fx* (fx+ 1 (rc-n 987654321 u 4 12)) 16)) 0))
+         ((a4 !strbuf) (rc-insns! u 0 (fx+ 18 (rc-n 987654321 u 5 85)) a3))
+         ((a5 !strbuf) (rc-bs! a4 (vec 72 131 196 (fx* (fx+ 1 (rc-n 987654321 u 4 12)) 16)
+                                       91 93 195) 0)))
+    (rc-pad16! a5 204)))
+
+;; Functions j..k of one text section.
+(def- rc-text! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    acc
+    (rc-text! i (fx+ j 1) k (rc-code-fn! (fx+ (fx* i 1009) j) acc))))
+
+;; Null-terminated strings of a rodata section: messages, paths, and format strings.
+(def- rc-rodata! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    (rc-pad16! acc 0)
+    (let* ((seed 555555557) (u (fx+ (fx* i 1009) j)) (kind (rc-n seed u 1 6))
+           (txt (cond
+                  ((fx= kind 0) (cat "failed to " (rc-freq seed u 2 (rc-verbs)) " "
+                                     (rc-phrase seed u 10 nil) ": %s"))
+                  ((fx= kind 1) (cat "src/" (rc-freq seed u 2 (rc-nouns)) "/"
+                                     (rc-ident seed u 10) ".rs"))
+                  ((fx= kind 2) (cat (rc-field seed u 2) "=%zu " (rc-field seed u 12)
+                                     "=%lu " (rc-field seed u 22) "=%s"))
+                  ((fx= kind 3) (rc-sentence seed u 10))
+                  ((fx= kind 4) (cat "assertion failed: " (rc-field seed u 2) " <= "
+                                     (rc-field seed u 12)))
+                  (t (rc-ident seed u 2)))))
+      (rc-rodata! i (fx+ j 1) k (strbuf-push-byte! (strbuf-push-str! acc txt) 0)))))
+
+;; A data section: relocated pointers, small integers, doubles, and zero runs.
+(def- rc-data! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    (rc-pad16! acc 0)
+    (let ((u (fx+ (fx* i 1009) j)) (kind (rc-n 444444449 (fx+ (fx* i 1009) j) 1 8)))
+      (rc-data! i (fx+ j 1) k
+                (cond
+                  ((fx< kind 3) (strbuf-push-u64! acc (fx+ 140737488355328
+                                                           (fx* (rc-n 444444449 u 2 20000) 16))))
+                  ((fx< kind 5) (strbuf-push-u64! acc (rc-n 444444449 u 2 100000)))
+                  ((fx= kind 5) (strbuf-push-u64! acc 0))
+                  ((fx= kind 6) (strbuf-push-u32! (strbuf-push-u32! acc (fx* (rc-n 444444449 u 2 1000000) 4096))
+                                                  (fx+ 1072693248 (rc-n 444444449 u 3 1048576))))
+                  (t (strbuf-push-u32! (strbuf-push-u32! acc (rc-n 444444449 u 2 65536))
+                                       (rc-n 444444449 u 3 256))))))))
+
+;; Relocation entries, whose offsets climb through the text section.
+(def- rc-relocs! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    acc
+    (let* ((u (fx+ (fx* i 1009) j))
+           ((a1 !strbuf) (strbuf-push-u64! acc (fx+ (fx* j 53) (rc-n 333333331 u 1 40))))
+           ((a2 !strbuf) (strbuf-push-u64! a1 (fx+ (fxshl (fx+ 3 (rc-n 333333331 u 2 90)) 32)
+                                                   (at (vec 1 2 4 9 24 41 42) (rc-n 333333331 u 3 7))))))
+      (rc-relocs! i (fx+ j 1) k
+                  (strbuf-push-u64! a2 (fx- (rc-n 333333331 u 4 9) 4))))))
+
+;; Symbol table entries pointing into the string table that follows.
+(def- rc-syms! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    acc
+    (let* ((u (fx+ (fx* i 1009) j))
+           ((a1 !strbuf) (strbuf-push-u32! acc (fx+ 1 (fx* j 29))))
+           ((a2 !strbuf) (rc-bs! a1 (vec (at (vec 18 18 18 17 16 2) (rc-n 222222227 u 1 6)) 0) 0))
+           ((a3 !strbuf) (strbuf-push-u16! a2 (fx+ 1 (rc-n 222222227 u 2 6))))
+           ((a4 !strbuf) (strbuf-push-u64! a3 (fx* (rc-n 222222227 u 3 500) 16))))
+      (rc-syms! i (fx+ j 1) k (strbuf-push-u64! a4 (rc-n 222222227 u 4 900))))))
+
+;; Mangled symbol names, which is where an object keeps most of its identifiers.
+(def- rc-strtab! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    (rc-pad16! acc 0)
+    (let* ((u (fx+ (fx* i 1009) j)) (mod (rc-freq 111111113 u 1 (rc-nouns)))
+           (fn (rc-ident 111111113 u 10)))
+      (rc-strtab! i (fx+ j 1) k
+                  (strbuf-push-byte!
+                   (strbuf-push-str! acc
+                     (if (fx= (rc-n 111111113 u 2 4) 0)
+                       fn
+                       (cat "_ZN" (str (len mod)) mod (str (len fn)) fn "17h"
+                            (rc-hex 111111113 u 20 16) "E")))
+                   0)))))
+
+;; Debug line program bytes: small opcodes and deltas, denser than code but not random.
+(def- rc-debug! ((i i64) (j i64) (k i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j k)
+    (rc-pad16! acc 0)
+    (let ((u (fx+ (fx* i 1009) j)))
+      (rc-debug! i (fx+ j 1) k
+                 (rc-bs! acc (vec (at (vec 1 2 3 5 9 12 65 97 129 193) (rc-n 666666667 u 1 10))
+                                  (rc-n 666666667 u 2 40) (rc-n 666666667 u 3 8)) 0)))))
+
+;; Section headers at the end of an object, with the usual types, flags, and alignments.
+(def- rc-shdrs! ((i i64) (j i64) (acc !strbuf)) -> !strbuf
+  (if (fx>= j 11)
+    acc
+    (let* ((u (fx+ (fx* i 1009) j))
+           ((a1 !strbuf) (strbuf-push-u32! (strbuf-push-u32! acc (fx* j 11))
+                                           (at (vec 0 1 1 1 4 11 3 1 1 3 3) j)))
+           ((a2 !strbuf) (strbuf-push-u64! a1 (at (vec 0 6 2 3 64 0 0 0 0 0 0) j)))
+           ((a3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! a2 0) (fx* (fx+ j 1) 1024)))
+           ((a4 !strbuf) (strbuf-push-u64! a3 (fx+ 64 (rc-n 777777773 u 1 6000))))
+           ((a5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! a4 (rc-n 777777773 u 2 11))
+                                           (rc-n 777777773 u 3 4)))
+           ((a6 !strbuf) (strbuf-push-u64! a5 (at (vec 0 16 16 8 8 8 1 1 1 1 1) j))))
+      (rc-shdrs! i (fx+ j 1) (strbuf-push-u64! a6 (at (vec 0 0 0 0 24 24 0 0 0 0 0) j))))))
+
+;; One relocatable object: an ELF header, code, strings, data, tables, and debug bytes.
+;; It is shaped like an object rather than valid as one, because a benchmark wants the
+;; byte mix a linker reads and nothing here should invite anyone to link it.
+(def- rc-object ((i i64)) -> str
+  (let* ((fns (fx+ 9 (rc-n 999999937 i 1 16)))
+         ((a0 !strbuf) (rc-bs! (strbuf-new 16384)
+                               (vec 127 69 76 70 2 1 1 0 0 0 0 0 0 0 0 0) 0))
+         ((a1 !strbuf) (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u16! a0 1) 62) 1))
+         ((a2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! a1 0) 0)
+                                         (fx* fns 700)))
+         ((a3 !strbuf) (strbuf-push-u32! a2 0))
+         ((a4 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! a3 64) 0) 0))
+         ((a5 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! a4 64) 11) 10))
+         ((b1 !strbuf) (rc-text! i 0 fns a5))
+         ((b2 !strbuf) (rc-rodata! i 0 (fx* fns 3) b1))
+         ((b3 !strbuf) (rc-data! i 0 (fx* fns 6) b2))
+         ((b4 !strbuf) (rc-relocs! i 0 (fx* fns 5) b3))
+         ((b5 !strbuf) (rc-syms! i 0 (fx+ fns 12) b4))
+         ((b6 !strbuf) (rc-strtab! i 0 (fx+ fns 12) b5))
+         ((b7 !strbuf) (rc-debug! i 0 (fx* fns 22) b6))
+         ((b8 !strbuf) (strbuf-push-str! b7 (cat (bytes-byte 0) ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)
+                                       ".text" (bytes-byte 0) ".rodata" (bytes-byte 0) ".data" (bytes-byte 0) ".rela.text"
+                                       (bytes-byte 0) ".debug_line" (bytes-byte 0) ".note.GNU-stack" (bytes-byte 0)))))
+    (strbuf-to-str (rc-shdrs! i 0 (rc-pad16! (strbuf-push-byte! b8 0) 0)))))
+
+;; Fits text into a fixed-width archive header field.
+(def- rc-fit ((txt str) (n i64)) -> str
+  (s/pad-right (sub txt 0 (if (fx< (len txt) n) (len txt) n)) n " "))
+
+;; One archive member. A static library is the honest container for many objects, and
+;; its ASCII headers are part of what a real binary corpus contains.
+(def- rc-elf-unit ((i i64)) -> str
+  (let* ((obj (rc-object i))
+         (name (cat (rc-freq 888888889 i 1 (rc-nouns)) "_" (str i) ".o/"))
+         (head (cat (rc-fit name 16) (rc-fit (str (fx+ 1741000000 (fx* i 37))) 12)
+                    (rc-fit "1000" 6) (rc-fit "1000" 6) (rc-fit "100644" 8)
+                    (rc-fit (str (len obj)) 10) "`\n")))
+    (cat (if (fx= i 0) "!<arch>\n" "") head obj (if (fx= (fxmod (len obj) 2) 1) "\n" ""))))
+
+;; Appends units of one real corpus until the exact byte size is reached.
+(def- build-real-loop ((kind str) (i i64) (target i64) (acc !strbuf)) -> str
+  (if (fx>= (strbuf-len acc) target)
+    (sub (strbuf-to-str acc) 0 target)
+    (build-real-loop kind (fx+ i 1) target
+                     (strbuf-push-str! acc (cond ((equal kind "realsrc") (rc-src-unit i))
+                                                 ((equal kind "realdoc") (rc-doc-unit i))
+                                                 ((equal kind "realelf") (rc-elf-unit i))
+                                                 (t (rc-json-unit i)))))))
+
 ;; Generates raw bytes for a named corpus at exact byte size n.
 (def- generate-corpus-bytes ((name str) (n i64)) -> str
   (cond
@@ -328,6 +1035,9 @@
     ((equal name "huff_heavy") (build-huff-loop 0 n 123456789 (strbuf-new n)))
     ((equal name "match_heavy") (build-match-loop 0 n (strbuf-new n)))
     ((equal name "binary") (build-binary-loop 0 n 987654321 (strbuf-new n)))
+    ((or (equal name "realsrc") (equal name "realdoc") (equal name "realelf")
+         (equal name "realjson"))
+     (build-real-loop name 0 n (strbuf-new n)))
     (t (error (cat "unknown corpus: " name)))))
 
 ;; Writes one raw corpus file in workdir and computes its golden SHA-256 digest.
@@ -653,6 +1363,104 @@
 (def- speed-vs ((st ArmState) (a str) (b str) (raw-b i64)) -> f64
   (f64/ (to-mbs raw-b (arm-median st a)) (to-mbs raw-b (arm-median st b))))
 
+;; Scans decimal digits starting at i.
+(def- gc-scan-digits ((txt str) (i i64)) -> i64
+  (if (and (fx< i (len txt)) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
+    (gc-scan-digits txt (fx+ i 1)) i))
+
+;; Reads one --gc-stats counter, or -1 when the runtime did not print it.
+(def- parse-gc-field ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0)
+      -1
+      (let* ((st (fx+ p (len key))) (en (gc-scan-digits txt st)))
+        (if (fx= en st) -1 (int (sub txt st en)))))))
+
+;; Formats a signed percentage, because a delta without its sign is only half a result.
+(def- fmt-pct ((x f64)) -> str
+  (cat (if (f64< x 0.0) "" "+") (s/fmt-f64-2 x) "%"))
+
+;; Phrases a speed ratio with its percentage, which is how the console leads each row.
+(def- speed-phrase ((x f64)) -> str
+  (cat (s/fmt-f64-2 x) "x (" (fmt-pct (f64* (f64- x 1.0) 100.0)) ")"))
+
+;; Runs one warm GC probe and returns (alloc-bytes arena-peak collections).
+;; The worker's RESULT line still has to describe the verified corpus and frame, so a
+;; probe that quietly stopped doing the work cannot report a flattering zero.
+(def- gc-probe-once ((bin str) (op str) (path str) (level i64) (check i64) (iters i64)
+                     (warmup i64) (c Corpus) (want-comp i64) (want-sha str) (tag str)) -> (vec i64) !exec
+  (let* ((argv (alien-argv-bin bin op path level check iters warmup "-"))
+         (res (sh/exec-cmd (cons (car argv) (cons "--gc-stats" (cdr argv))) ""))
+         (line (result-line (at res 1)))
+         (stats (cat (at res 1) "\n" (at res 2)))
+         (alloc (parse-gc-field stats "ALLOC_BYTES="))
+         (arena (parse-gc-field stats "ARENA_PEAK="))
+         (collections (parse-gc-field stats "GC_COLLECTIONS=")))
+    (if (and (fx= (at res 0) 0) (equal (field-of line "op") op)
+             (equal (field-of line "sha256") (corpus-sha256 c))
+             (equal (field-of line "raw_bytes") (str (corpus-raw-bytes c)))
+             (equal (field-of line "comp_bytes") (str want-comp))
+             (equal (field-of line "comp_sha256") want-sha)
+             (equal (field-of line "actual_check") (str check))
+             (fx>= alloc 0) (fx>= arena 0) (fx>= collections 0))
+      (vec alloc arena collections)
+      (error (cat "warm GC probe failed on " tag " " op " iters=" (str iters)
+                  ": exit=" (str (at res 0)) " out=" (at res 1) " err=" (at res 2))))))
+
+;; Measures warm GC allocation from the difference between two iteration counts.
+;; Setup cancels out of that difference, which a single ALLOC_BYTES reading cannot do.
+;; The two counts must have the same digit width, because the worker allocates its
+;; `--args` string and one extra digit can cross an 8-byte boundary depending on how
+;; long the temp path happens to be. That byte isn't the codec allocating anything.
+;; Decompression has to come back at exactly 0 B/iter with no arena, since its workspace
+;; is reusable. Compression is reported as measured instead, on the GC heap rather
+;; than inside the timed loop's arena, where evacuation wouldn't be counted.
+(def- run-gc-check ((bin str) (op str) (path str) (level i64) (check i64) (lo i64) (hi i64)
+                    (warmup i64) (c Corpus) (want-comp i64) (want-sha str) (tag str)) -> GcRes !exec
+  (if (not (fx= (len (str lo)) (len (str hi))))
+    (error (cat "warm GC counts must have equal digit width on " tag ": " (str lo) " vs " (str hi)))
+    (let* ((a (gc-probe-once bin op path level check lo warmup c want-comp want-sha tag))
+           (b (gc-probe-once bin op path level check hi warmup c want-comp want-sha tag))
+           (delta (fx- (at b 0) (at a 0))))
+      (cond
+        ((and (equal op "gc-decompress") (not (fx= delta 0)))
+         (error (cat "warm decompression allocated on " tag ": ALLOC_BYTES grew " (str delta)
+                     " over " (str (fx- hi lo)) " extra iterations, so it is not 0 B/iter")))
+        ((and (equal op "gc-decompress") (not (and (fx= (at a 1) 0) (fx= (at b 1) 0))))
+         (error (cat "warm decompression used an arena on " tag ": ARENA_PEAK=" (str (at b 1)))))
+        (t (make-gcres lo hi warmup (at a 0) (at b 0) (at b 1) (at b 2)))))))
+
+;; Warm GC bytes per extra iteration, kept fractional so a small step stays visible.
+(def- gc-per-iter ((g GcRes)) -> f64
+  (f64/ (f64 (fx- (gcres-alloc-hi g) (gcres-alloc-lo g)))
+        (f64 (fx- (gcres-hi g) (gcres-lo g)))))
+
+;; Builds the JSON record for one warm GC measurement.
+;; Only a gated measurement carries `zero_alloc_per_iter`. Putting that claim on stateless
+;; compression invited exactly the false zero the arena was hiding.
+(def- gc-json ((g GcRes) (gated bool)) -> (map str any)
+  (let ((base (map "alloc_bytes_per_iter" (gc-per-iter g)
+                   "iters_lo" (gcres-lo g) "iters_hi" (gcres-hi g) "warmup" (gcres-warmup g)
+                   "alloc_bytes_lo" (gcres-alloc-lo g) "alloc_bytes_hi" (gcres-alloc-hi g)
+                   "arena_peak" (gcres-arena-peak g) "gc_collections_hi" (gcres-collections g))))
+    (if gated
+      (put base "zero_alloc_per_iter" (json/json-bool (fx= (gcres-alloc-lo g) (gcres-alloc-hi g))))
+      base)))
+
+;; Phrases one warm GC measurement for the console.
+(def- gc-phrase ((label str) (g GcRes)) -> str
+  (cat label " " (s/fmt-f64-2 (gc-per-iter g)) " B/iter (ALLOC_BYTES "
+       (str (gcres-alloc-lo g)) " at " (str (gcres-lo g)) " iterations, "
+       (str (gcres-alloc-hi g)) " at " (str (gcres-hi g)) ", arena peak "
+       (str (gcres-arena-peak g)) " B)"))
+
+;; Probes one decompression frame, checksum verification included when the frame has one.
+(def- gc-dec-frame ((env RunEnv) (st ArmState) (c Corpus) (tag str) (frame str)
+                    (check i64)) -> GcRes !exec
+  (let ((ref (get (armstate-refs st) (if (fx= check 0) "libzstd_nocheck_comp" "libzstd_check_comp"))))
+    (run-gc-check (runenv-alien-bin env) "gc-decompress" (frame-path env tag frame) 1 check
+                  10 58 2 c (armres-comp-bytes ref) (armres-comp-sha ref) tag)))
+
 ;; Runs one corpus and level pair, returning its JSON row and the updated earlier frames.
 ;; Setup writes the frames once, and its times are discarded. Every round after that
 ;; rotates the compression and decompression arms together, and each worker hashes the
@@ -688,6 +1496,17 @@
                         (error (cat "alien frame drifted from its level probe on " tag
                                     ": comp_sha256=" (armres-comp-sha res)))))
                     0))
+         (ratio-delta (if ran (f64* (f64- (f64/ 1.0 size-vs) 1.0) 100.0) 0.0))
+         (dec0-vs (speed-vs st "alien_dec_libzstd_nocheck" "libzstd_dec_libzstd_nocheck" raw-b))
+         (dec1-vs (speed-vs st "alien_dec_libzstd_check" "libzstd_dec_libzstd_check" raw-b))
+         (gc-dec0 (gc-dec-frame env st c tag "libzstd_nocheck" 0))
+         (gc-dec1 (gc-dec-frame env st c tag "libzstd_check" 1))
+         (gc-comp (if ran
+                    (let ((ref (get (armstate-refs st) "alien_comp")))
+                      (run-gc-check (runenv-alien-bin env) "gc-compress" (corpus-raw-path c)
+                                    effective acheck 10 26 3 c (armres-comp-bytes ref)
+                                    (armres-comp-sha ref) tag))
+                    (make-gcres 0 1 0 0 0 0 0)))
          (balanced (carryover-balanced-p (benchopts-rounds opts) (len arms)))
          (ok0 (comparison-ok-p status acheck 0 same-as))
          (ok1 (comparison-ok-p status acheck 1 same-as))
@@ -706,6 +1525,17 @@
                 ", arms=" (str (len arms))
                 ", carryover_balanced=" (if balanced "true" "false")
                 ", sha256=OK)"))
+    (if (or ok0 ok1)
+      (print (cat "  - relative compress vs " matched ": " (speed-phrase (if ok0 vs0 vs1))
+                  " speed, raw/compressed ratio delta " (fmt-pct ratio-delta)
+                  " (Alien frame " (size-phrase size-vs) ", "
+                  (fmt-pct (f64* (f64- size-vs 1.0) 100.0)) " bytes)"))
+      0)
+    (print (cat "  - relative decompress vs libzstd: nocheck frame " (speed-phrase dec0-vs)
+                ", check frame " (speed-phrase dec1-vs)
+                " (identical frames, so the ratio delta is 0.00%)"))
+    (print (cat "  - warm GC: " (gc-phrase "decompress nocheck" gc-dec0) "; " (gc-phrase "decompress check" gc-dec1)
+                (if ran (cat "; " (gc-phrase "compress" gc-comp)) "")))
     (if (equal status "supported")
       0
       (print (cat "  - Alien has no distinct level " (str level) " yet (effective ceiling "
@@ -726,16 +1556,12 @@
     (print-arm st "alien_comp" "compress alien" raw-b)
     (print-arm st "libzstd_nocheck_comp" "compress libzstd (nocheck)" raw-b)
     (print-arm st "libzstd_check_comp" "compress libzstd (--check)" raw-b)
-    (if (or ok0 ok1)
-      (print (cat "  - matched compress comparison vs " matched ": "
-                  (s/fmt-f64-2 (if ok0 vs0 vs1)) "x speed, Alien frame " (size-phrase size-vs)))
-      0)
     (print (cat "  - decompress nocheck frame: alien=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "alien_dec_libzstd_nocheck")))
                 " MB/s vs libzstd=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_libzstd_nocheck")))
-                " MB/s (" (s/fmt-f64-2 (speed-vs st "alien_dec_libzstd_nocheck" "libzstd_dec_libzstd_nocheck" raw-b)) "x)"))
+                " MB/s (" (s/fmt-f64-2 dec0-vs) "x)"))
     (print (cat "  - decompress check frame: alien=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "alien_dec_libzstd_check")))
                 " MB/s vs libzstd=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_libzstd_check")))
-                " MB/s (" (s/fmt-f64-2 (speed-vs st "alien_dec_libzstd_check" "libzstd_dec_libzstd_check" raw-b)) "x)"
+                " MB/s (" (s/fmt-f64-2 dec1-vs) "x)"
                 (if (arm-ran-p st "libzstd_dec_alien")
                   (cat "; libzstd(alien_frame)=" (s/fmt-f64-2 (to-mbs raw-b (arm-median st "libzstd_dec_alien"))) " MB/s") "")))
     (cons (map "workload" tag "corpus" (corpus-name c) "size_tag" (corpus-size-tag c)
@@ -757,14 +1583,24 @@
          "compression_comparison"
          (map "matched_libzstd_arm" (opt-val (or ok0 ok1) matched)
               "alien_vs_matched_speed" (opt-val (or ok0 ok1) (if ok0 vs0 vs1))
+              "alien_vs_matched_speed_pct" (opt-val (or ok0 ok1) (f64* (f64- (if ok0 vs0 vs1) 1.0) 100.0))
               "alien_vs_matched_size_ratio" (opt-val (or ok0 ok1) size-vs)
+              "alien_vs_matched_frame_size_delta_pct" (opt-val (or ok0 ok1) (f64* (f64- size-vs 1.0) 100.0))
+              "alien_vs_matched_ratio_delta_pct" (opt-val (or ok0 ok1) ratio-delta)
               "alien_vs_libzstd_nocheck_speed" (opt-val ok0 vs0)
               "alien_vs_libzstd_check_speed" (opt-val ok1 vs1)
               "note" note)
          "decompression_comparison"
-         (map "alien_vs_libzstd_nocheck_frame_speed" (speed-vs st "alien_dec_libzstd_nocheck" "libzstd_dec_libzstd_nocheck" raw-b)
-              "alien_vs_libzstd_check_frame_speed" (speed-vs st "alien_dec_libzstd_check" "libzstd_dec_libzstd_check" raw-b)
+         (map "alien_vs_libzstd_nocheck_frame_speed" dec0-vs
+              "alien_vs_libzstd_nocheck_frame_speed_pct" (f64* (f64- dec0-vs 1.0) 100.0)
+              "alien_vs_libzstd_check_frame_speed" dec1-vs
+              "alien_vs_libzstd_check_frame_speed_pct" (f64* (f64- dec1-vs 1.0) 100.0)
+              "ratio_delta_pct" 0.0
               "note" "Both decoders read the identical libzstd frame, so these ratios hold at every level.")
+         "warm_gc" (map "decompress_nocheck" (gc-json gc-dec0 t)
+                        "decompress_check" (gc-json gc-dec1 t)
+                        "compress" (opt-val ran (gc-json gc-comp nil))
+                        "note" "ALLOC_BYTES difference between two equal-width --gc-stats runs whose setup and output are identical, divided by the extra iterations. Both decompression frames must be 0 B/iter with no arena; stateless compression runs outside the timed loop's arena and for compression this is a GC-heap lower bound that excludes the encoder's internal per-block with-arena regions, without a zero claim.")
          "arms" (arms-json st arms raw-b (map)))
           (if ran
             (cons (level-frame-of effective (get (armstate-refs st) "alien_comp")) earlier)
@@ -888,7 +1724,7 @@
 ;; dirty state, both compiler binary digests, the C compiler, and what the encoder supports.
 (def- results-doc ((opts BenchOpts) (prov Prov) (caps Caps) (pinned bool) (cpu str)
                    (zver str) (lib str) (lb str) (la str) (rows (list any))) -> (map str any) (!fs-ro !try)
-  (map "schema" 3 "suite" "zstd_compress" "status" "active-wip"
+  (map "schema" 4 "suite" "zstd_compress" "status" "active-wip"
        "timing_method" (if pinned
                          "in-process monotonic ns; compression and decompression arms share each round in Williams rotation, pinned via taskset to one CPU; a row is carryover_balanced only when rounds is a positive multiple of its arm_count"
                          "in-process monotonic ns; compression and decompression arms share each round in Williams rotation, opt-in --allow-unpinned; a row is carryover_balanced only when rounds is a positive multiple of its arm_count")
@@ -896,6 +1732,8 @@
        "level_policy" "alien_max_level is the effective ceiling and alien_api_max_level is what the library accepts; levels above the effective ceiling are unsupported, or clamped to it with --allow-clamped, and a frame that repeats an earlier level on its corpus records alien_same_frame_as_level; none of those rows publishes a head-to-head compression ratio"
        "parity_policy" "every worker hashes the destination buffer its timed loop left behind, after the last sample, and the driver checks that timed_sha256 against the frame or raw digest for the arm"
        "checksum_policy" "Alien is compared only with the libzstd arm whose checksum mode its frame used"
+       "corpus_policy" "every corpus is synthesized from fixed seeds in this driver; realsrc, realdoc, realelf, and realjson mix the byte shapes of source, documents, a static library, and structured logs, and no corpus reads a file from disk"
+       "gc_policy" "each row reruns both decompression frames and, when it ran, the encoder under --gc-stats at two equal-width iteration counts; the ALLOC_BYTES difference must be 0 B/iter with no arena for decompression, while stateless compression runs outside the timed loop arena and for compression this is a GC-heap lower bound that excludes the encoder's internal per-block with-arena regions"
        "alien_git_rev" (prov-git-rev prov)
        "alien_git_dirty" (opt-val (fx>= (prov-dirty prov) 0) (json/json-bool (fx= (prov-dirty prov) 1)))
        "alien_git_dirty_files" (opt-val (fx>= (prov-dirty prov) 0) (prov-dirty-files prov))
@@ -1073,6 +1911,80 @@
                  (fx= (len (bench/balanced-order 6 2)) 6)
                  (not (equal (bench/balanced-order 8 0) (bench/balanced-order 8 1)))))))
 
+;; Counts distinct lines, which is the cheapest guard against a corpus degenerating
+;; into one template with a counter in it.
+(def- distinct-lines ((lines (list str)) (seen (map str i64))) -> i64
+  (if (null lines)
+    (len seen)
+    (distinct-lines (cdr lines) (put seen (car lines) 1))))
+
+;; True when most lines of a text corpus are distinct.
+(def- mostly-distinct-p ((txt str)) -> bool
+  (let ((lines (s/split-lines txt)))
+    (fx> (fx* (distinct-lines lines (map)) 2) (len lines))))
+
+;; Counts 4,000 draws of `rc-n 4` into four buckets.
+(def- rc-buckets ((seed i64) (i i64) (acc !i64-vec)) -> !i64-vec
+  (if (fx>= i 4000)
+    acc
+    (let ((b (rc-n seed i 1 4)))
+      (rc-buckets seed (fx+ i 1) (i64-vec-set acc b (fx+ (i64-vec-ref acc b) 1))))))
+
+;; True when every bucket of 4,000 draws holds between 20% and 30% of them.
+;; Folding the hash with bitwise OR instead of XOR put 77% in one bucket, which no
+;; marker check noticed because every kind of unit still appeared eventually.
+(def- rc-uniform-p ((seed i64)) -> bool
+  (let ((b (rc-buckets seed 0 (i64-vec-make 4 0))))
+    (and (fx>= (i64-vec-ref b 0) 800) (fx<= (i64-vec-ref b 0) 1200)
+         (fx>= (i64-vec-ref b 1) 800) (fx<= (i64-vec-ref b 1) 1200)
+         (fx>= (i64-vec-ref b 2) 800) (fx<= (i64-vec-ref b 2) 1200)
+         (fx>= (i64-vec-ref b 3) 800) (fx<= (i64-vec-ref b 3) 1200))))
+
+;; Checks the real corpora themselves: exact, deterministic, distinct, and heterogeneous.
+;; The markers are the point of each corpus, so dropping the comments from the source or
+;; the tables from the objects fails here rather than quietly changing what gets timed.
+(def- self-test-real-corpora () -> i64 !io
+  (let ((src (generate-corpus-bytes "realsrc" 65536))
+        (doc (generate-corpus-bytes "realdoc" 65536))
+        (elf (generate-corpus-bytes "realelf" 65536))
+        (jsn (generate-corpus-bytes "realjson" 65536)))
+    (expect "real corpora are exact and deterministic"
+            (and (fx= (len src) 65536) (fx= (len doc) 65536)
+                 (fx= (len elf) 65536) (fx= (len jsn) 65536)
+                 (equal src (generate-corpus-bytes "realsrc" 65536))
+                 (equal doc (generate-corpus-bytes "realdoc" 65536))
+                 (equal elf (generate-corpus-bytes "realelf" 65536))
+                 (equal jsn (generate-corpus-bytes "realjson" 65536))))
+    (expect "real corpora differ from each other"
+            (and (not (equal src doc)) (not (equal src elf)) (not (equal src jsn))
+                 (not (equal doc elf)) (not (equal doc jsn)) (not (equal elf jsn))))
+    (expect "realsrc mixes functions, types, comments, and indentation"
+            (and (s/contains src "fn ") (s/contains src "struct ")
+                 (s/contains src "///") (s/contains src "// ")
+                 (s/contains src "\n    ") (s/contains src "\n        ")
+                 (s/contains src "use std::") (mostly-distinct-p src)))
+    (expect "realdoc mixes prose with markdown structure"
+            (and (s/contains doc "\n# ") (s/contains doc "## ")
+                 (s/contains doc "\n- ") (s/contains doc "```")
+                 (s/contains doc "](docs/") (mostly-distinct-p doc)))
+    (expect "realelf is an archive of objects with code, strings, and tables"
+            (and (s/starts-with elf "!<arch>\n") (fx= (byte elf 68) 127) (s/contains elf "ELF")
+                 (s/contains elf ".text") (s/contains elf ".rodata")
+                 (s/contains elf ".rela.text") (s/contains elf ".symtab")
+                 (s/contains elf "_ZN") (fx>= (string-find elf (bytes-byte 0) 0) 0)))
+    (expect "realjson is structured logs with several schemas"
+            (and (s/starts-with jsn "{\"ts\":\"") (s/contains jsn "\"trace\":\"")
+                 (s/contains jsn "\"msg\":\"request\"") (s/contains jsn "\"msg\":\"query\"")
+                 (s/contains jsn "\"msg\":\"job\"") (mostly-distinct-p jsn)))
+    (expect "corpus draws stay uniform across four buckets"
+            (and (rc-uniform-p 1013904223) (rc-uniform-p 1664525)
+                 (rc-uniform-p 22695477) (rc-uniform-p 987654321)))
+    (expect "warm GC counters and signed percentages parse and print honestly"
+            (and (fx= (parse-gc-field "GC_COLLECTIONS=2 ALLOC_BYTES=12345 ARENA_PEAK=7" "ALLOC_BYTES=") 12345)
+                 (fx< (parse-gc-field "GC_COLLECTIONS=2" "ALLOC_BYTES=") 0)
+                 (equal (fmt-pct 5.0) "+5.00%") (equal (fmt-pct -2.5) "-2.50%")
+                 (equal (speed-phrase 1.0) "1.00x (+0.00%)")))))
+
 ;; Says whether libzstd is really there, without letting a broken build look missing.
 ;; A known library path settles it at once. Otherwise the driver first proves the C
 ;; compiler can build a trivial program, and only a linker that then can't find
@@ -1125,6 +2037,26 @@
                       (equal (field-of line "timed_sha256") (field-of line "sha256"))
                       (equal (field-of line "sha256") (corpus-sha256 c)))))))))
 
+;; Runs the warm decompression gate at eight consecutive frame path lengths.
+;; Consecutive lengths cover every residue modulo 8, whatever the temp directory is
+;; called. That sweep matters because the worker allocates its `--args` string: when
+;; the two iteration counts had different digit widths, the extra digit crossed an
+;; 8-byte allocation boundary at some path lengths and aborted ordinary runs.
+(def- self-test-gc-paths ((bin str) (dir str) (c Corpus) (frame str) (check i64)
+                          (comp-b i64) (comp-sha str) (k i64) (seen (map i64 i64)))
+  -> i64 (!fs-ro !fs !exec !try)
+  (if (fx>= k 8)
+    (len seen)
+    (let* ((path (cat dir "/gc_path_" (s/repeat "x" k) ".zst"))
+           (_ (if (sh/write-atomic path (sh/read-file-or frame "") 420)
+                t (error (cat "failed to write " path))))
+           (g (run-gc-check bin "gc-decompress" path 1 check 10 58 2 c comp-b comp-sha
+                            (cat "self-test-path-" (str k)))))
+      (if (and (fx= (gcres-alloc-lo g) (gcres-alloc-hi g)) (fx= (gcres-arena-peak g) 0))
+        (self-test-gc-paths bin dir c frame check comp-b comp-sha (fx+ k 1)
+                            (put seen (fxmod (len path) 8) 1))
+        (error (cat "warm GC gate depended on path length " (str (len path))))))))
+
 ;; Runs the rules against the real encoder, because a stale declaration is the real risk.
 ;; The clamp probe checks the effective ceiling from both sides on a real corpus, with no
 ;; bypass at level 19. It fails when the encoder grows past the declaration, and it also
@@ -1133,11 +2065,11 @@
   (let* ((bin (build-alien-worker repo alien dir))
          (caps (query-caps bin))
          (mx (caps-max-level caps))
-         (c (build-corpus dir "source" "1m" 1048576))
+         (c (build-corpus dir "realsrc" "1m" 1048576))
          (raw-p (corpus-raw-path c))
          (probe (result-line (checked (alien-argv-bin bin "clamp-probe" raw-p 1 1 1 0 "-"))))
          (check0 (sh/exec-cmd (alien-argv-bin bin "compress" raw-p 1 0 1 0 "-") ""))
-         (honored (sh/exec-cmd (alien-argv-bin bin "compress" raw-p 1 (caps-alien-check caps) 2 0 "-") ""))
+         (honored (sh/exec-cmd (alien-argv-bin bin "compress" raw-p 1 (caps-alien-check caps) 2 0 (cat dir "/gc_probe.zst")) ""))
          (above (sh/exec-cmd (alien-argv-bin bin "compress" raw-p (fx+ mx 1) (caps-alien-check caps) 1 0 "-") ""))
          (line (result-line (at honored 1))))
     (print (cat "# alien caps: max_level=" (str mx) " api_max_level=" (str (caps-api-max-level caps))
@@ -1157,6 +2089,20 @@
                  (equal (field-of line "context") (caps-context caps))
                  (fx= (len (samples-of line)) 2)
                  (equal (field-of line "timed_sha256") (field-of line "comp_sha256"))))
+    (let* ((comp-b (int (field-of line "comp_bytes")))
+           (comp-sha (field-of line "comp_sha256"))
+           (gdec (run-gc-check bin "gc-decompress" (cat dir "/gc_probe.zst") 1
+                               (caps-alien-check caps) 10 58 2 c comp-b comp-sha "self-test"))
+           (gcmp (run-gc-check bin "gc-compress" raw-p 1 (caps-alien-check caps) 10 26 3 c
+                               comp-b comp-sha "self-test"))
+           (paths (self-test-gc-paths bin dir c (cat dir "/gc_probe.zst")
+                                      (caps-alien-check caps) comp-b comp-sha 0 (map))))
+      (expect "warm decompression allocates 0 B/iter with no arena"
+              (and (fx= (gcres-alloc-lo gdec) (gcres-alloc-hi gdec))
+                   (fx= (gcres-arena-peak gdec) 0)))
+      (expect "the warm GC gate holds at every path length modulo 8" (fx= paths 8))
+      (expect "warm compression allocates visibly on the GC heap, outside the arena"
+              (fx> (gcres-alloc-hi gcmp) (gcres-alloc-lo gcmp))))
     (self-test-c-cap repo dir c)))
 
 ;; Entrypoint for `--self-test`: no timing, no pinning, and no published numbers.
@@ -1166,6 +2112,7 @@
       (progn (print "[SKIP] bench/zstd/run_compress_bench --self-test: build/alien not found") 77)
       (progn
         (self-test-rules)
+        (self-test-real-corpora)
         (sh/with-temp-dir "alien-zstd-comp-self-test"
           (lambda ((dir str)) (self-test-live repo alien dir)))
         (print "[OK] zstd compression benchmark self-test")
@@ -1222,6 +2169,9 @@
     ((equal (car args) "--allow-unpinned") (parse-args (cdr args) (benchopts-with-allow-unpinned o t)))
     ((equal (car args) "--allow-clamped") (parse-args (cdr args) (benchopts-with-allow-clamped o t)))
     ((equal (car args) "--self-test") (parse-args (cdr args) (benchopts-with-self-test o t)))
+    ((equal (car args) "--real-corpus")
+     (parse-args (cdr args)
+                 (benchopts-with-corpora o (list "realsrc" "realdoc" "realelf" "realjson"))))
     ((and (value-flag-p (car args)) (pairp (cdr args)))
      (parse-args (cddr args) (apply-value-flag (car args) (cadr args) o)))
     (t (error (cat "unknown argument: " (car args))))))

@@ -336,6 +336,67 @@
                     " timed_sha256=" sha-st))
         0))))
 
+;; Compression loop for the GC probe, deliberately outside the timed loop's `with-arena`.
+;; Arena evacuation into the old generation doesn't increment ALLOC_BYTES, so probing the
+;; timed loop as written hid hundreds of KiB per iteration behind a flattering zero. This
+;; loop lets the encoder allocate on the GC heap where the counter can see it.
+(def- gc-compress-loop ((raw str) (level i64) (check i64) (want-comp i64) (want-sha str)
+                        (it i64) (iters i64) (last str)) -> str
+  (if (fx>= it iters)
+    (let ((timed-sha (crypto/sha256-hex last)))
+      (if (equal timed-sha want-sha)
+        last
+        (error (cat "alien gc compress sha256 mismatch: got=" timed-sha " want=" want-sha))))
+    (let ((out (alien-compress-once raw level check)))
+      (if (not (fx= (len out) want-comp))
+        (error (cat "zstd gc compress size drift: got=" (str (len out)) " want=" (str want-comp)))
+        (gc-compress-loop raw level check want-comp want-sha (fx+ it 1) iters out)))))
+
+;; Warm GC probe for compression, run by the driver under `--gc-stats` at two iteration
+;; counts. Setup, verification, and the printed line are identical whatever the count is,
+;; and no sample list is formatted, so the ALLOC_BYTES difference between the two runs is
+;; a GC-heap lower bound for the extra warm iterations (excluding the encoder's internal per-block arenas). Formatting the timed
+;; samples would swamp that difference with a few dozen bytes per sample.
+(def- run-gc-compress ((input-path str) (level i64) (check i64) (iters i64) (warmup i64)) -> i64 (!io !fs-ro)
+  (if (or (fx< level 1) (fx> level (alien-max-level)) (fx> iters 1024)
+          (and (not (fx= check 0)) (not (fx= check 1))))
+    (error "unsupported gc-compress level, check, or iters")
+    (let* ((raw (mmap-file input-path))
+           (comp (alien-compress-once raw level check))
+           (comp-sha (crypto/sha256-hex comp))
+           (last (gc-compress-loop raw level check (len comp) comp-sha (fx- 0 warmup) iters ""))
+           (_ last))
+      (print (cat "RESULT op=gc-compress impl=alien context=" (alien-context-mode)
+                  " actual_check=" (str (frame-has-checksum comp))
+                  " raw_bytes=" (str (len raw)) " comp_bytes=" (str (len comp))
+                  " sha256=" (crypto/sha256-hex raw) " comp_sha256=" comp-sha))
+      0)))
+
+;; Warm GC probe for the reusable-workspace decoder, with the same identical-setup rule.
+;; The loop still hashes the output it left behind, so a probe that stopped doing the
+;; work would fail instead of reporting a flattering zero.
+(def- run-gc-decompress ((input-path str) (iters i64) (warmup i64)) -> i64 (!io !fs-ro)
+  (if (fx> iters 1024)
+    (error "unsupported gc-decompress iters")
+    (let* ((buf (mmap-file input-path))
+           (raw-st (match (z/decompress buf)
+                     ((r/Ok out) out)
+                     ((r/Err e) (error (cat "alien gc decompress failed: " e)))))
+           (raw-len (len raw-st))
+           (cap-hint (if (fx< raw-len 64) 64 raw-len))
+           ((samples !i64-vec)
+            (bench-wksp-loop! buf (z/empty-dictionary) (fx- 0 warmup) iters raw-len
+                              (crypto/sha256-hex raw-st) (sys-time-ns) (i64-vec-make 1027 0)
+                              (z/make-zctx cap-hint) (z/make-zctx-ftab) (z/make-zctx-fscr)
+                              (z/make-zctx-htab) (z/make-zctx-htab)))
+           (_ samples))
+      (print (cat "RESULT op=gc-decompress impl=alien context=reusable-zctx-wksp"
+                  " actual_check=" (str (frame-has-checksum buf))
+                  " raw_bytes=" (str raw-len) " comp_bytes=" (str (len buf))
+                  " sha256=" (crypto/sha256-hex raw-st)
+                  " comp_sha256=" (crypto/sha256-hex buf)))
+      0)))
+
 ;; CLI entrypoint: `--call main --args '(op input-path level check iters warmup out-zst)'`.
 (def main ((op str) (input-path str) (level i64) (check i64) (iters i64) (warmup i64) (out-zst str)) -> i64 (!io !fs-ro !fs)
   (cond
@@ -343,6 +404,8 @@
      (error "invalid iters or warmup: require iters >= 1 and warmup >= 0"))
     ((equal op "compress") (run-compress input-path level check iters warmup out-zst))
     ((equal op "decompress") (run-decompress input-path iters warmup))
+    ((equal op "gc-compress") (run-gc-compress input-path level check iters warmup))
+    ((equal op "gc-decompress") (run-gc-decompress input-path iters warmup))
     ((equal op "caps") (run-caps))
     ((equal op "clamp-probe") (run-clamp-probe input-path))
     (t (error (cat "unknown op: " op)))))
