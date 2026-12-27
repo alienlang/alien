@@ -38,6 +38,13 @@ public struct AlienDecodedImage: Equatable, Sendable {
     public let orientationApplied: Bool
 }
 
+public enum AlienThumbnailSource: UInt8, Equatable, Sendable { case mainImage, embeddedPreview }
+
+public struct AlienThumbnail: Equatable, Sendable {
+    public let image: AlienDecodedImage
+    public let source: AlienThumbnailSource
+}
+
 public struct AlienMediaProbe: Equatable, Sendable {
     public let format: AlienContainerFormat
     public let width: Int, height: Int, channels: Int, bitDepth: Int
@@ -76,54 +83,59 @@ public enum AlienMedia {
     public static var abiVersion: UInt32 { amm_abi_version() }
     public static func defaultLimits() -> AmmLimits { amm_limits_default() }
 
+    private static func requireOK(_ rc: AmmError) throws {
+        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
+    }
+
     private static func withBytes(
         _ data: Data, forceEmpty: Bool = false, _ body: (UnsafePointer<UInt8>, Int) -> AmmError
-    ) -> AmmError {
+    ) throws {
+        var dummy: UInt8 = 0
         if forceEmpty || data.isEmpty {
-            var dummy: UInt8 = 0
-            return withUnsafePointer(to: &dummy) { body($0, 0) }
-        }
-        return data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return AMM_ERR_INVALID_ARG }
-            return body(base, raw.count)
+            try requireOK(body(&dummy, 0))
+        } else {
+            try data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                try requireOK(bytes.bindMemory(to: UInt8.self).baseAddress.map { body($0, bytes.count) } ?? AMM_ERR_INVALID_ARG)
+            }
         }
     }
 
+    private static func withLimits(_ limits: AmmLimits?, _ body: (UnsafePointer<AmmLimits>) -> AmmError) -> AmmError {
+        var lim = limits ?? defaultLimits()
+        return body(&lim)
+    }
+
     private static func runImageOp(
-        _ data: Data, forceEmpty: Bool = false, limits: AmmLimits?, errLabel: String,
+        _ data: Data, forceEmpty: Bool = false, limits: AmmLimits?, kind: String,
         _ call: (UnsafePointer<UInt8>, Int, UnsafePointer<AmmLimits>, UnsafeMutablePointer<AmmImage>) -> AmmError
-    ) throws -> AlienDecodedImage {
+    ) throws -> AlienThumbnail {
         var img = AmmImage()
         amm_image_init(&img)
         defer { amm_image_free(&img) }
-        var lim = limits ?? amm_limits_default()
-        let rc = withBytes(data, forceEmpty: forceEmpty) { ptr, len in
-            withUnsafePointer(to: &lim) { call(ptr, len, $0, &img) }
+        try withBytes(data, forceEmpty: forceEmpty) { ptr, len in
+            withLimits(limits) { call(ptr, len, $0, &img) }
         }
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
         guard let ptr = img.data, let pfmt = AlienPixelFormat(rawValue: img.pixel_format) else {
-            throw AlienMediaError.corruptInput(errLabel)
+            throw AlienMediaError.corruptInput("invalid decoded \(kind) metadata")
         }
-        return AlienDecodedImage(
+        let image = AlienDecodedImage(
             pixels: Data(bytes: ptr, count: img.len), width: Int(img.width), height: Int(img.height),
             channels: Int(img.channels), pixelFormat: pfmt, orientation: Int(img.orientation),
             orientationApplied: img.orientation_applied != 0
         )
+        return AlienThumbnail(image: image, source: img.thumbnail_source == 1 ? .embeddedPreview : .mainImage)
     }
 
     public static func exifOrientation(_ data: Data) throws -> Int {
         guard !data.isEmpty else { throw AlienMediaError.invalidArg("amm: input data must be non-empty") }
         var ori: UInt8 = 1
-        let rc = withBytes(data) { amm_exif_orientation($0, $1, &ori) }
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
+        try withBytes(data) { amm_exif_orientation($0, $1, &ori) }
         return Int(ori)
     }
 
     public static func decode(_ data: Data, limits: AmmLimits? = nil) throws -> AlienDecodedImage {
         guard !data.isEmpty else { throw AlienMediaError.invalidArg("amm: input data must be non-empty") }
-        return try runImageOp(data, limits: limits, errLabel: "invalid decoded image metadata") {
-            amm_decode($0, $1, $2, $3)
-        }
+        return try runImageOp(data, limits: limits, kind: "image", amm_decode).image
     }
 
     public static func encode(
@@ -133,16 +145,14 @@ public enum AlienMedia {
         var outPtr: UnsafeMutablePointer<UInt8>? = nil
         var outLen = 0
         defer { if let p = outPtr { amm_buffer_free(p) } }
-        var lim = limits ?? amm_limits_default()
-        let w32 = UInt32(exactly: width), h32 = UInt32(exactly: height)
-        let bad = pixels.isEmpty || w32 == nil || w32 == 0 || h32 == nil || h32 == 0
-        let rc = withBytes(pixels, forceEmpty: bad) { ptr, len in
-            withUnsafePointer(to: &lim) {
-                amm_encode(ptr, len, bad ? 0 : w32!, bad ? 0 : h32!,
+        let w = UInt32(exactly: width) ?? 0, h = UInt32(exactly: height) ?? 0
+        let bad = pixels.isEmpty || w == 0 || h == 0
+        try withBytes(pixels, forceEmpty: bad) { ptr, len in
+            withLimits(limits) {
+                amm_encode(ptr, len, bad ? 0 : w, bad ? 0 : h,
                            pixelFormat.rawValue, format.rawValue, quality, $0, &outPtr, &outLen)
             }
         }
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
         guard let p = outPtr else { throw AlienMediaError.encodeFailed("null output buffer") }
         return Data(bytes: p, count: outLen)
     }
@@ -151,8 +161,7 @@ public enum AlienMedia {
     public static func probe(_ data: Data) throws -> AlienMediaProbe {
         var pr = AmmProbe()
         amm_probe_init(&pr)
-        let rc = withBytes(data) { amm_probe($0, $1, &pr) }
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
+        try withBytes(data) { amm_probe($0, $1, &pr) }
         guard let fmt = AlienContainerFormat(rawValue: pr.format) else {
             throw AlienMediaError.unsupportedFormat("unknown container format \(pr.format)")
         }
@@ -169,9 +178,9 @@ public enum AlienMedia {
     ) throws -> AlienDecodedImage {
         let rx = UInt32(exactly: x), ry = UInt32(exactly: y), rw = UInt32(exactly: width), rh = UInt32(exactly: height)
         let bad = data.isEmpty || rx == nil || ry == nil || rw == nil || rw == 0 || rh == nil || rh == 0
-        return try runImageOp(data, forceEmpty: bad, limits: limits, errLabel: "invalid decoded region metadata") {
+        return try runImageOp(data, forceEmpty: bad, limits: limits, kind: "region") {
             amm_decode_region($0, $1, bad ? 0 : rx!, bad ? 0 : ry!, bad ? 0 : rw!, bad ? 0 : rh!, $2, $3)
-        }
+        }.image
     }
 
     /// Extracts raw ICC, normalized TIFF EXIF, and NUL-free UTF-8 XMP metadata (AMM_PROFILE=1).
@@ -179,13 +188,11 @@ public enum AlienMedia {
         var meta = AmmMeta()
         amm_meta_init(&meta)
         defer { amm_meta_free(&meta) }
-        let rc = withBytes(data) { amm_extract_meta($0, $1, &meta) }
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
-        let take: (UnsafeMutablePointer<UInt8>?, Int) -> Data? = { p, n in
-            (p != nil && n > 0) ? Data(bytes: p!, count: n) : nil
+        try withBytes(data) { amm_extract_meta($0, $1, &meta) }
+        func take(_ p: UnsafePointer<UInt8>?, _ n: Int) -> Data? {
+            n > 0 ? p.map { Data(bytes: $0, count: n) } : nil
         }
-        return AlienMediaMeta(icc: take(meta.icc_data, meta.icc_len),
-                              exif: take(meta.exif_data, meta.exif_len),
+        return AlienMediaMeta(icc: take(meta.icc_data, meta.icc_len), exif: take(meta.exif_data, meta.exif_len),
                               xmp: take(meta.xmp_data, meta.xmp_len))
     }
 
@@ -193,15 +200,22 @@ public enum AlienMedia {
     public static func decodeThumbnail(
         _ data: Data, maxWidth: Int, maxHeight: Int, limits: AmmLimits? = nil
     ) throws -> AlienDecodedImage {
-        let mw = UInt32(exactly: maxWidth), mh = UInt32(exactly: maxHeight)
-        let bad = data.isEmpty || mw == nil || mw == 0 || mh == nil || mh == 0
-        return try runImageOp(data, forceEmpty: bad, limits: limits, errLabel: "invalid decoded thumbnail metadata") {
-            amm_decode_thumbnail($0, $1, bad ? 0 : mw!, bad ? 0 : mh!, $2, $3)
+        try decodeThumbnail(data, maxWidth: maxWidth, maxHeight: maxHeight,
+                            preferEmbeddedPreview: false, limits: limits).image
+    }
+
+    /// The embedded preview can show different content from the main image.
+    public static func decodeThumbnail(
+        _ data: Data, maxWidth: Int, maxHeight: Int, preferEmbeddedPreview: Bool, limits: AmmLimits? = nil
+    ) throws -> AlienThumbnail {
+        let mw = UInt32(exactly: maxWidth) ?? 0, mh = UInt32(exactly: maxHeight) ?? 0
+        let bad = data.isEmpty || mw == 0 || mh == 0
+        return try runImageOp(data, forceEmpty: bad, limits: limits, kind: "thumbnail") {
+            amm_decode_thumbnail_ex($0, $1, bad ? 0 : mw, bad ? 0 : mh, preferEmbeddedPreview ? 1 : 0, $2, $3)
         }
     }
 
     public static func shutdown() throws {
-        let rc = amm_shutdown()
-        if rc != AMM_OK { throw AlienMediaError.from(code: rc) }
+        try requireOK(amm_shutdown())
     }
 }

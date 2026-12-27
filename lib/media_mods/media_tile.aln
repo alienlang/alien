@@ -10,10 +10,10 @@
           tilelimits-max-roi-pixels tilelimits-max-roi-bytes tilelimits-max-working-bytes
           tilelimits-max-work tilelimits-validate-tail
           ThumbResult thumbresult-p make-thumbresult
-          thumbresult-frame thumbresult-orientation thumbresult-orient-applied
+          thumbresult-frame thumbresult-orientation thumbresult-orient-applied thumbresult-embedded thumbresult-metadata
           tile-png-scratch-bytes tile-jpeg-scratch-bytes
           media-probe media-decode-region media-decode-strips
-          media-decode-thumbnail-meta media-decode-thumbnail)
+          media-decode-thumbnail-meta media-decode-thumbnail media-decode-thumbnail-source)
 
   (import result :as res)
   (import image :as img)
@@ -1460,18 +1460,21 @@
 
   ;; Composed thumbnail decode (JPEG 1/2-1/4-1/8 IDCT + PNG/WebP + EXIF orient + ResizeBilinear)
 
-  ;; Thumbnail decode output carrying Frame, resolved EXIF orientation (1..8), and whether auto-orient was applied.
-  (struct ThumbResult
-    (frame mf/Frame)
-    (orientation i64)
-    (orient-applied bool))
+  ;; The orientation occupies the low byte; bit 16 records embedded preview pixels.
+  (struct ThumbResult (frame mf/Frame) (metadata i64) (orient-applied bool))
+
+  ;; Returns the main image's resolved orientation.
+  (def thumbresult-orientation ((x ThumbResult)) -> i64 (fxand (thumbresult-metadata x) 255))
+
+  ;; True when the thumbnail came from the embedded preview.
+  (def thumbresult-embedded ((x ThumbResult)) -> bool (fx>= (thumbresult-metadata x) 65536))
 
   ;; Applies optional EXIF orientation (swapping limits for orient 5..8) and ResizeBilinear under remaining rem-work.
-  (def- thumb-finish-frame ((fr0 mf/Frame) (ori i64) (auto-orient bool) (tw i64) (th i64)
+  (def- thumb-finish-frame ((fr0 mf/Frame) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
                             (lim TileLimits) (rem-work i64)) -> (res/Result ThumbResult str)
     (if (fx< rem-work 0)
       (err-r "tile: work budget exceeded")
-      (let* ((mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
+      (let* ((ori (fxand ori-meta 255)) (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
              (mwb (tilelimits-max-working-bytes lim))
              (do-ori (and auto-orient (fx> ori 1) (fx<= ori 8)))
              (swap (and do-ori (fx>= ori 5) (fx<= ori 8)))
@@ -1486,10 +1489,10 @@
             (cond
               ((fx< rw1 0) (err-r "tile: work budget exceeded"))
               ((and (fx= (mf/frame-width fr1) tw) (fx= (mf/frame-height fr1) th))
-               (res/Ok (make-thumbresult fr1 ori do-ori)))
+               (res/Ok (make-thumbresult fr1 ori-meta do-ori)))
               (t (let* ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                         (fr2r (mr/resize-frame fr1 tw th (mr/ResizeBilinear) flim-out (mf/pipeline-limits mwb rw1))))
-                   (if (res/err-p fr2r) (re-err fr2r) (res/Ok (make-thumbresult (ok-get fr2r) ori do-ori)))))))))))
+                   (if (res/err-p fr2r) (re-err fr2r) (res/Ok (make-thumbresult (ok-get fr2r) ori-meta do-ori)))))))))))
 
   ;; Admits composed working-memory and work budgets across decode, orientation, and ResizeBilinear; Ok is the resize work.
   (def- thumb-admit-composed ((sw i64) (sh i64) (tw i64) (th i64) (ch i64)
@@ -1511,13 +1514,13 @@
 
   ;; Finishes JPEG thumbnail after decode: handles normal scaled output and re-admits rare 2nd-SOS full-res fallback.
   (def- thumb-jpeg-finish ((lay jpg/JpegSofLayout) (im img/Image) (ew i64) (eh i64) (out-ch i64)
-                           (dec-out i64) (ori i64) (auto-orient bool) (tw i64) (th i64)
+                           (dec-out i64) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
                            (lim TileLimits) (rw i64)) -> (res/Result ThumbResult str)
     (let ((im-w (img/image-width im)) (im-h (img/image-height im)))
       (if (and (fx= im-w ew) (fx= im-h eh))
         (let ((fr (mi/image-to-frame im (mf/frame-limits ew eh (fx* ew eh) dec-out))))
-          (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim rw)))
-        (let* ((nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay))
+          (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori-meta auto-orient tw th lim rw)))
+        (let* ((ori (fxand ori-meta 255)) (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay))
                (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
                (dw (if swap im-h im-w)) (dh (if swap im-w im-h))
                (im-out (fx* (fx* im-w im-h) out-ch))
@@ -1527,53 +1530,182 @@
                (ad (thumb-admit-composed dw dh tw th out-ch (fx+ (fx+ 393216 (fx+ pb1 im-out)) ori-c) ori-c rw lim)))
           (if (res/err-p ad) (re-err ad)
             (let ((fr (mi/image-to-frame im (mf/frame-limits im-w im-h (fx* im-w im-h) im-out))))
-              (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori auto-orient tw th lim rw))))))))
+              (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori-meta auto-orient tw th lim rw))))))))
 
-  ;; JPEG thumbnail route: actual-peak composed admission (incl. retained planes & CMYK fallback) + orient + ResizeBilinear.
-  (def- thumb-jpeg ((data str) (max-w i64) (max-h i64) (auto-orient bool)
-                    (lim TileLimits)) -> (res/Result ThumbResult str)
-    (let ((lpr (jpg/jpeg-probe-sof-layout-work data (tilelimits-max-img-w lim) (tilelimits-max-img-h lim)
-                                               (tilelimits-max-work lim))))
-      (if (res/err-p lpr) (re-err lpr)
-        (let* ((lay (car (ok-get lpr)))
-               (prog (jpg/jpegsoflayout-prog lay)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
-               (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay)) (mv (jpg/jpegsoflayout-max-v lay))
-               (tot-blks (jpg/jpegsoflayout-total-blocks lay)) (fast? (jpg/jpegsoflayout-fast-layout lay))
-               (ori (jpg/jpegsoflayout-orientation lay))
-               (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim))
-               (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
-               (dw (if swap h w)) (dh (if swap w h))
-               (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
-               (req-s (jtg/jpeg-choose-scale w h ori auto-orient max-w max-h))
-               (eff-s (if fast? req-s 1))
-               (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s))
-               (disp-ew (if swap eh ew)) (disp-eh (if swap ew eh))
-               (out-ch (if (fx= nf 1) 1 3)))
+  ;; Chooses the largest IDCT divisor that still covers the exact, already oriented target.
+  (def- preview-scale ((w i64) (h i64) (x i64) (y i64) (scale i64)) -> i64
+    (decreases scale)
+    (if (or (fx= scale 1) (and (fx> w (fx* x scale)) (fx> h (fx* y scale)))) scale
+      (preview-scale w h x y (fxshr scale 1))))
+
+  ;; Shares the JPEG working-memory admission and normalized output between primary and preview decodes.
+  (def- thumb-jpeg ((data str) (lay jpg/JpegSofLayout) (max-w i64) (max-h i64)
+                           (tw i64) (th i64) (ori i64) (auto-orient bool) (exact-scale i64)
+                           (lim TileLimits)) -> (res/Result ThumbResult str)
+    (let* ((prog (jpg/jpegsoflayout-prog lay)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
+           (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay)) (mv (jpg/jpegsoflayout-max-v lay))
+           (tot-blks (jpg/jpegsoflayout-total-blocks lay)) (fast? (jpg/jpegsoflayout-fast-layout lay))
+           (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim))
+           (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
+           (req-s (if (fx> exact-scale 0) exact-scale (jtg/jpeg-choose-scale w h ori auto-orient max-w max-h)))
+           (eff-s (if fast? req-s 1))
+           (ew (jtg/jpeg-scaled-dim w eff-s)) (eh (jtg/jpeg-scaled-dim h eff-s))
+           (disp-ew (if swap eh ew)) (disp-eh (if swap ew eh))
+           (out-ch (if (fx= nf 1) 1 3)))
+      (cond
+        ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (err-r "tile: unsupported JPEG component count"))
+        ((not (mtg/roi-admit? tw th out-ch (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
+         (err-r "tile: thumbnail exceeds pixel or byte limit"))
+        ((and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
+         (err-r "tile: working memory budget exceeded"))
+        (t (let* ((planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
+                                                     (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
+                                                     mh eff-s))
+                  (dec-out (fx* (fx* ew eh) out-ch)) (raw-out (fx* (fx* ew eh) nf))
+                  (dec-peak (if prog
+                              (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks)))
+                                   (fx+ planes-b (if (fx= nf 4) (fx+ raw-out dec-out) dec-out)))
+                              (fx+ 393216 (if (fx= nf 4)
+                                            (imax (fx+ planes-b raw-out) (fx+ raw-out dec-out))
+                                            (fx+ planes-b dec-out)))))
+                  (ori-c (if (and auto-orient (fx> ori 1)) dec-out 0))
+                  (dec-work (fx+ (fx* tot-blks 64) raw-out))
+                  (ad (thumb-admit-composed disp-ew disp-eh tw th out-ch (fx+ dec-peak ori-c) (fx+ dec-work ori-c) mwrk lim)))
+             (if (res/err-p ad) (re-err ad)
+               (let* ((ilim (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 67108864 mwb))
+                      (dr (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)))
+                 (if (res/err-p dr) (re-err dr)
+                   (let ((pr (ok-get dr)))
+                     (thumb-jpeg-finish lay (car pr) ew eh out-ch dec-out (if (fx> exact-scale 0) (fx+ ori 65536) ori) auto-orient tw th lim (cdr pr)))))))))))
+
+  ;; One display pixel of rounding on either axis, tested without dividing or losing precision.
+  (def- preview-aspect-ok? ((pw i64) (ph i64) (mw i64) (mh i64)) -> bool
+    (let ((delta (fx- (fx* pw mh) (fx* ph mw))) (tol (imax mw mh)))
+      (and (fx>= delta (fx- 0 tol)) (fx<= delta tol))))
+
+  ;; Packs count and ID parity. With distinct frame IDs, repeating any of three IDs
+  ;; produces the XOR of one frame ID. The JPEG decoder rejects IDs absent from SOF.
+  (def- jpeg-component-state ((s str) (p i64) (end i64) (step i64) (state i64)) -> i64
+    (decreases (fx- end p))
+    (if (fx>= p end) state
+      (jpeg-component-state s (fx+ p step) end step (fx+ 256 (fxxor state (byte s p))))))
+
+  ;; Finds the byte following a potentially padded marker prefix, or n if truncated.
+  (def- skip-jpeg-marker-fill ((s str) (p i64) (n i64)) -> i64
+    (decreases (fx- n p))
+    (if (and (fx< p n) (fx= (byte s p) 255)) (skip-jpeg-marker-fill s (fx+ p 1) n) p))
+
+  ;; For previews, requires complete baseline component coverage and an exact EOI.
+  ;; For the primary tail, bounds Huffman table work and declines uncertain scans.
+  (def- jpeg-check-scans ((s str) (n i64) (pos i64) (entropy bool) (sof i64) (state i64) (nf i64)) -> i64
+    (decreases (fx- n pos))
+    (let* ((ff (if entropy (bytes-find-byte-in s pos n 255) pos))
+           (p (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255)))
+                (skip-jpeg-marker-fill s (fx+ ff 1) n) n))
+           (off (fx+ p 1))
+           (mk (if (fx< p n) (byte s p) -1)))
+      (cond
+        ((fx= mk 217) (if (or (fx= nf 0) (and (fx= off n) (fx= state sof) (fx> sof 0))) state -1))
+        ((or (fx= mk 0) (fx= (fxand mk 248) 208))
+         (if entropy (jpeg-check-scans s n off t sof state nf) -1))
+        ((fx= mk 1) (jpeg-check-scans s n off (fx= nf 0) sof state nf))
+        ((or (fx= mk 216) (fx> (fx+ off 2) n)
+             (and (fx= (fxand mk 240) 192) (not (or (fx= mk 192) (fx= mk 196))))) -1)
+        (t (let* ((nb (be16 s off)) (end (fx+ off nb)))
+             (cond
+               ((or (fx< nb 2) (fx> end n)) -1)
+               ((fx= mk 192)
+                (if (and (fx> nf 0) (fx= sof 0) (fx= nb (fx+ 8 (fx* nf 3))))
+                  (jpeg-check-scans s n end nil (jpeg-component-state s (fx+ off 8) end 3 0) state nf) -1))
+               ((fx= mk 218)
+                (let ((parts (if (fx>= nb 8) (byte s (fx+ off 2)) 0)))
+                  (if (and (fx> sof 0) (fx> parts 0) (fx= nb (fx+ 6 (fxshl parts 1))))
+                    (jpeg-check-scans s n end t sof (jpeg-component-state s (fx+ off 3) (fx- end 3) 2 state) nf) -1)))
+               ;; Each DHT definition costs 2336 work and occupies at least 17 payload bytes.
+               ((fx= nf 0)
+                (jpeg-check-scans s n end t sof
+                  (if (fx= mk 196) (fx+ state (fx* 138 (fx- nb 2))) state) nf))
+               ((and (fx= mk 225) (fx>= nb 8) (fx= (be32 s (fx+ off 2)) 1165519206)
+                     (fx= (be16 s (fx+ off 6)) 0)) -1)
+               (t (jpeg-check-scans s n end nil sof state nf))))))))
+
+  ;; Bounds a fallback after the shared probe, including its header, scans, orientation and resize.
+  ;; Full-resolution fallback can rescan up to 256 scans. An oversized baseline fails at SOF.
+  (def- thumb-primary-work ((data str) (n i64) (header i64) (lay jpg/JpegSofLayout)
+                             (dw i64) (dh i64) (tw i64) (th i64)
+                             (lim TileLimits)) -> i64
+    (let* ((nf (jpg/jpegsoflayout-ncomp lay)) (prog (jpg/jpegsoflayout-prog lay))
+           (total (jpg/jpegsoflayout-total-blocks lay)) (mwb (tilelimits-max-working-bytes lim))
+           (full? (fx<= (fx* dw (fx* dh nf)) mwb)))
+      (if (and prog (not (jtg/tile-prog-work-ok? (jpg/jpegsoflayout-w lay) (jpg/jpegsoflayout-max-v lay) total nf mwb)))
+        0
+        (let* ((scale (if (or full? (not (jpg/jpegsoflayout-fast-layout lay))) 1
+                       (preview-scale dw dh (fx- tw 1) (fx- th 1) 8)))
+               (sh (jtg/jpeg-scaled-dim dh scale))
+               (raster (fx* (fx* (jtg/jpeg-scaled-dim dw scale) sh) nf))
+               (blocks (fxshl total 6))
+               (scans (cond (prog 514) (full? 257) (t 1)))
+               ;; At most two DHT parses plus the scaled header's per-table segment charge.
+               (headers (fx+ (fx* (if full? n header) 276) (fxshl header 6)))
+               (resize (fx+ (fx+ 80 (fxshl (fx+ tw th) 1)) (fx* (fx* (fx+ sh (fx* 3 th)) tw) (fx* 2 nf))))
+               (base (fx+ (fx+ headers (fxshl n 3))
+                          (fx+ (fx* scans blocks) (fx+ (fx* raster (if full? 3 2)) resize))))
+               (limit (tilelimits-max-work lim)) (suffix (fx- n header)))
           (cond
-            ((not (or (fx= nf 1) (fx= nf 3) (fx= nf 4))) (err-r "tile: unsupported JPEG component count"))
-            ((not (mtg/roi-admit? tw th out-ch (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
-             (err-r "tile: thumbnail exceeds pixel or byte limit"))
-            ((and prog (not (jtg/tile-prog-work-ok? w mv tot-blks nf mwb)))
-             (err-r "tile: working memory budget exceeded"))
-            (t (let* ((planes-b (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
-                                                         (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay)
-                                                         mh eff-s))
-                      (dec-out (fx* (fx* ew eh) out-ch)) (raw-out (fx* (fx* ew eh) nf))
-                      (dec-peak (if prog
-                                  (fx+ (fx+ (jtg/tile-jpeg-scratch-bytes w mv) (fx+ (fx* 16 nf) (fx* 132 tot-blks)))
-                                       (fx+ planes-b (if (fx= nf 4) (fx+ raw-out dec-out) dec-out)))
-                                  (fx+ 393216 (if (fx= nf 4)
-                                                (imax (fx+ planes-b raw-out) (fx+ raw-out dec-out))
-                                                (fx+ planes-b dec-out)))))
-                      (ori-c (if (and auto-orient (fx> ori 1)) dec-out 0))
-                      (dec-work (fx+ (fx* tot-blks 64) raw-out))
-                      (ad (thumb-admit-composed disp-ew disp-eh tw th out-ch (fx+ dec-peak ori-c) (fx+ dec-work ori-c) mwrk lim)))
-                 (if (res/err-p ad) (re-err ad)
-                   (let* ((ilim (img/image-limits-i64 (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) 67108864 mwb))
-                          (dr (jth/jpeg-decode-scaled-work data eff-s ilim mwrk)))
-                     (if (res/err-p dr) (re-err dr)
-                       (let ((pr (ok-get dr)))
-                         (thumb-jpeg-finish lay (car pr) ew eh out-ch dec-out ori auto-orient tw th lim (cdr pr)))))))))))))
+            ((or full? prog (fx= scale 1)) base)
+            ;; Reserve the byte walk first, then charge the DHT payloads it finds.
+            ((or (fx< suffix 2) (not (fx= (byte data (fx- header 1)) 218))
+                 (fx>= (fx+ base suffix) (fx- limit header))) limit)
+            (t (let* ((start (fx+ header (be16 data header)))
+                      (tail (jpeg-check-scans data n start t 0 0 0)))
+                 (if (fx< tail 0) limit (fx+ (fx+ base suffix) tail)))))))))
+
+  ;; Shares the scaled baseline decoder, and debits framing, the span copy and the extra SOF probe.
+  (def- decode-jpeg-preview ((data str) (off i64) (n i64) (main-w i64) (main-h i64) (nf i64) (tw i64) (th i64)
+                              (ori i64) (turn bool) (lim TileLimits) (work i64)) -> (res/Result ThumbResult str)
+    (let ((overhead (fx* 16 n)) (scratch (fx+ 4096 n)))
+      (if (or (fx<= work overhead) (fx<= (tilelimits-max-working-bytes lim) scratch)) (err-r "")
+        (let* ((preview (sub data off (fx+ off n)))
+               (mwb (fx- (tilelimits-max-working-bytes lim) scratch))
+               (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim)))
+          (if (not (and (fx= (be16 preview 0) 65496) (fx>= (jpeg-check-scans preview n 2 nil 0 0 nf) 0)))
+            (err-r "")
+            (match (jpg/jpeg-probe-sof-layout-work preview mw mh n)
+              ((res/Err _) (err-r ""))
+              ((res/Ok p)
+               (let* ((lay (car p)) (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
+                      (swap (and turn (fx>= ori 5))) (pw (if swap h w)) (ph (if swap w h))
+                      (plim (make-tilelimits n mw mh (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)
+                                              mwb (fx- work overhead) t)))
+                 (if (and (fx>= pw tw) (fx>= ph th)
+                          (preview-aspect-ok? pw ph main-w main-h))
+                   (thumb-jpeg preview lay tw th tw th ori turn (preview-scale pw ph (fx- tw 1) (fx- th 1) 8) plim)
+                   (err-r ""))))))))))
+
+  ;; Only starts the speculative work when the entire failed attempt and the primary decoder
+  ;; can share one budget. Fall back with the original limits and error precedence.
+  (def- thumb-jpeg-source ((data str) (max-w i64) (max-h i64) (turn bool) (prefer bool)
+                           (lim TileLimits)) -> (res/Result ThumbResult str)
+    (let ((work (tilelimits-max-work lim)) (n (len data)))
+      (match (jpg/jpeg-probe-sof-layout-work data (tilelimits-max-img-w lim) (tilelimits-max-img-h lim) work)
+        ((res/Err e) (err-r e))
+        ((res/Ok p)
+         (let* ((lay (car p)) (ori (jpg/jpegsoflayout-orientation lay)) (swap (and turn (fx>= ori 5)))
+                (w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay))
+                (dw (if swap h w)) (dh (if swap w h))
+                (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
+                (nf (jpg/jpegsoflayout-ncomp lay))
+                (extra (if (and prefer (or (fx= nf 1) (fx= nf 3)))
+                         (fx- (fx- (cdr p) (fxshl (imin n 1048576) 3))
+                              (thumb-primary-work data n (fx- work (cdr p)) lay dw dh tw th lim))
+                         0))
+                (span (if (fx> extra 0) (mex/exif-jpeg-preview-span data ori) (cons 0 0)))
+                (attempt (if (fx> (cdr span) 0)
+                           (decode-jpeg-preview data (car span) (cdr span) dw dh nf tw th ori turn lim extra)
+                           (err-r ""))))
+           (match attempt
+             ((res/Ok _) attempt)
+             ((res/Err _) (thumb-jpeg data lay max-w max-h tw th ori turn 0 lim))))))))
 
   ;; Decodes a non-interlaced PNG thumbnail from rows, with about 0.6 MiB plus six rows of scratch (pngbudget-rows-bytes).
   (def- thumb-png-rows ((data str) (bud mdc/PngBudget) (tw i64) (th i64) (ori i64) (turn bool)
@@ -1690,18 +1822,23 @@
             ((webp-sig? data) (decode-webp-region data n rx ry rw rh lim))
             (t (err-r "tile: unsupported image format for region decode (supports PNG, JPEG, and WebP)")))))))
 
-  ;; Decodes an aspect-preserving, no-upscale thumbnail returning ThumbResult (Frame + orientation + orient-applied).
-  (def media-decode-thumbnail-meta ((data str) (max-w i64) (max-h i64) (auto-orient bool)
-                                    (lim TileLimits)) -> (res/Result ThumbResult str)
+  ;; Returns the thumbnail frame and whether its pixels came from an EXIF preview.
+  (def media-decode-thumbnail-source ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                                      (prefer-preview bool) (lim TileLimits)) -> (res/Result ThumbResult str)
     (if (or (fx< max-w 1) (fx> max-w 65535) (fx< max-h 1) (fx> max-h 65535))
       (err-r "tile: invalid thumbnail max dimensions")
       (let ((chk (check-limits-input data lim)))
         (cond
           ((res/err-p chk) (re-err chk))
-          ((jpeg-sig? data) (thumb-jpeg data max-w max-h auto-orient lim))
+          ((jpeg-sig? data) (thumb-jpeg-source data max-w max-h auto-orient prefer-preview lim))
           ((png-sig? data) (thumb-png data (ok-get chk) max-w max-h auto-orient lim))
           ((webp-sig? data) (thumb-webp data (ok-get chk) max-w max-h auto-orient lim))
           (t (err-r "tile: unsupported image format for thumbnail decode"))))))
+
+  ;; Decodes a thumbnail from the primary image, with its orientation metadata.
+  (def media-decode-thumbnail-meta ((data str) (max-w i64) (max-h i64) (auto-orient bool)
+                                    (lim TileLimits)) -> (res/Result ThumbResult str)
+    (media-decode-thumbnail-source data max-w max-h auto-orient nil lim))
 
   ;; Decodes an aspect-preserving, no-upscale thumbnail fitting within (max-w, max-h) with composed admission.
   (def media-decode-thumbnail ((data str) (max-w i64) (max-h i64) (auto-orient bool)

@@ -338,14 +338,9 @@
            "int32_t amm_alien_lib_shutdown(void){teardowns++; return 0;}\n"
            "const char *amm_alien_last_error(void){return \"\";}\n"
            "int64_t amm_profile_level(void){return 1;}\n"
-           "int64_t amm_native_exif_orient(const void *a,int64_t b,void *c,int64_t d){(void)a;(void)b;(void)c;(void)d;return 1;}\n"
-           "int64_t amm_native_decode(const void *a,int64_t b,const void *c,void *d,void *e,void *f,int64_t g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;return -4;}\n"
-           "int64_t amm_native_encode(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,const void *h,void *i,void *j,void *k,int64_t l){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;return -6;}\n"
-           "int64_t amm_native_camera_grade(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,int64_t g,int64_t h,int64_t i,int64_t j,void *k,int64_t l,void *m,int64_t n){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;(void)l;(void)m;(void)n;return -1;}\n"
-           "int64_t amm_native_probe(const void *a,int64_t b,void *c,void *d,int64_t e){(void)a;(void)b;(void)c;(void)d;(void)e;return -2;}\n"
-           "int64_t amm_native_decode_region(const void *a,int64_t b,int64_t c,int64_t d,int64_t e,int64_t f,const void *g,void *h,void *i,void *j,int64_t k){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;(void)j;(void)k;return -2;}\n"
-           "int64_t amm_native_extract_meta(const void *a,int64_t b,void *c,void *d,void *e,int64_t f){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;return -2;}\n"
-           "int64_t amm_native_decode_thumbnail(const void *a,int64_t b,int64_t c,int64_t d,const void *e,void *f,void *g,void *h,int64_t i){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;(void)i;return -2;}\n"))
+           "int64_t amm_native_execute(int64_t op,uint64_t a,int64_t n,void *l,void *o,void *w,void *e,int64_t cap){"
+           "(void)a;(void)n;(void)l;(void)o;(void)w;(void)e;(void)cap;switch(op){"
+           "case 1:return 1;case 2:return -4;case 3:return -6;case 4:return -1;default:return -2;}}\n"))
     0))
 
 ;; Build -shared -fPIC .so for AMM_PROFILE=0 & 1 and verify 0 JUMP_SLOT & 0 exported amm_s_*.
@@ -527,10 +522,10 @@
     "  CHK(amm_s_meta_out_valid((const uint8_t *)&mt, sizeof(mt)) == 1, 63);\n"
     "  mt.xmp_data = &dummy; CHK(amm_s_meta_out_valid((const uint8_t *)&mt, sizeof(mt)) == 0, 64); mt.xmp_data = NULL;\n"
     "  /* Unpack image meta (has_orient=1 vs 0) & probe */\n"
-    "  uint8_t mw[24] = {0}; wu32(mw+0, 640u); wu32(mw+4, 480u); wu32(mw+8, 4u); wu32(mw+12, 3u); wu32(mw+16, (1u<<8)|6u); wu32(mw+20, 1228800u);\n"
+    "  uint8_t mw[24] = {0}; wu32(mw+0, 640u); wu32(mw+4, 480u); wu32(mw+8, 4u); wu32(mw+12, 3u); wu32(mw+16, (1u<<16)|(1u<<8)|6u); wu32(mw+20, 1228800u);\n"
     "  CHK(amm_s_unpack_image_meta(mw, 24, (uint8_t *)&im, sizeof(im), 1) == 1, 65);\n"
-    "  CHK(im.width==640u && im.height==480u && im.channels==4u && im.pixel_format==3u && im.orientation==6u && im.orientation_applied==1u, 66);\n"
-    "  CHK(amm_s_unpack_image_meta(mw, 24, (uint8_t *)&im, sizeof(im), 0) == 1 && im.orientation==1u && im.orientation_applied==0u, 67);\n"
+    "  CHK(im.width==640u && im.height==480u && im.channels==4u && im.pixel_format==3u && im.orientation==6u && im.orientation_applied==1u && im.thumbnail_source==1u, 66);\n"
+    "  CHK(amm_s_unpack_image_meta(mw, 24, (uint8_t *)&im, sizeof(im), 0) == 1 && im.orientation==1u && im.orientation_applied==0u && im.thumbnail_source==0u, 67);\n"
     "  uint8_t pw[32] = {0}; wu32(pw+0, 4u); wu32(pw+4, 1920u); wu32(pw+8, 1080u); wu32(pw+12, 3u); wu32(pw+16, 8u); wu32(pw+20, 0u); wu32(pw+24, 1u); wu32(pw+28, 6u);\n"
     "  CHK(amm_s_unpack_probe(pw, 32, (uint8_t *)&pr, sizeof(pr)) == 1 && pr.format==4u && pr.width==1920u && pr.height==1080u && pr.progressive==1u && pr.orientation==6u, 68);\n"
     "  /* Alloc/meta contracts & unpack_meta */\n"
@@ -613,6 +608,7 @@
     "  pr.interlaced = 1u; pr.progressive = 0u; CHK(amm_s_jni_pack(6, (const uint8_t *)&pr, sizeof(pr), (uint8_t *)p8, sizeof(p8), wp, wn) == 0 && p8[5]==1 && p8[6]==0, 107);\n"
     "  pr.height = 0x80000000u; CHK(WHY(amm_s_jni_pack(6, (const uint8_t *)&pr, sizeof(pr), (uint8_t *)p8, sizeof(p8), wp, wn), 3, \"probe dimensions exceed signed jint range\"), 94);\n"
     "  CHK(amm_s_jni_pack(6, (const uint8_t *)&pr, sizeof(pr), (uint8_t *)p8, 24, wp, wn) == -1 && amm_s_jni_pack(2, (const uint8_t *)&im, sizeof(im), (uint8_t *)m6, 20, wp, wn) == -1, 102);\n"
+    "  CHK(amm_s_jni_pack(10, (const uint8_t *)&im, sizeof(im), (uint8_t *)p8, 24, wp, wn) == -1, 110);\n"
     "  pr.height = 1u; im.pixel_format = 3u; CHK(amm_s_jni_pack(6, (const uint8_t *)&pr, 48, (uint8_t *)p8, sizeof(p8), wp, wn) == -1 && amm_s_jni_pack(2, (const uint8_t *)&im, 56, (uint8_t *)m6, sizeof(m6), wp, wn) == -1\n"
     "      && amm_s_jni_pack(6, (const uint8_t *)&pr, 24, (uint8_t *)p8, sizeof(p8), wp, wn) == 0 && amm_s_jni_pack(2, (const uint8_t *)&im, 48, (uint8_t *)m6, sizeof(m6), wp, wn) == 0, 108);\n"
     "  return 0;\n}\n\n"
@@ -654,9 +650,9 @@
       (let ((c (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-I"
                                   (sh/path-join root "ext/media_mobile/core") "-x" "c" "-")
                             (cat "#include \"amm_core.h\"\n#include \"" hdr "\"\n" asserts))))
-        (if (and (fx= n 34) (fx= (at c 0) 0))
-          (progn (print "[OK] core_leaf_s_test (34 public record fields match the leaf layouts)") 0)
-          (progn (print-err (cat "[FAIL] amm_core.h layout (" (str n) " fields, expected 34):\n" (at g 2) (at c 2))) -1))))))
+        (if (and (fx= n 35) (fx= (at c 0) 0))
+          (progn (print "[OK] core_leaf_s_test (35 public record fields match the leaf layouts)") 0)
+          (progn (print-err (cat "[FAIL] amm_core.h layout (" (str n) " fields, expected 35):\n" (at g 2) (at c 2))) -1))))))
 
 ;; Explore every schedule of the worker lifecycle against this leaf object.
 (def- check-lifecycle ((alien str) (cc str) (root str) (wd str) (tgt str) (obj str)) -> i64 (!io !exec)

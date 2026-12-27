@@ -27,7 +27,7 @@ enum {
 typedef struct { void *buf; size_t len; } AmmAllocCtx;
 typedef struct { void *buf[3]; size_t len[3]; } AmmMetaAllocCtx;
 typedef struct {
-    AmmCmdKind kind;
+    int64_t kind;
     const int64_t *args;
     int64_t extent, raw;
     uint8_t limits[56], wire[32]; /* image/encode (24), probe (32) or metadata lengths (16) */
@@ -51,7 +51,8 @@ _Static_assert(AMM_SIZE(AmmImage, ammimage, 48u) && AMM_AT(AmmImage, ammimage, s
                AMM_AT(AmmImage, ammimage, width, 24u, 4u) && AMM_AT(AmmImage, ammimage, height, 28u, 4u) &&
                AMM_AT(AmmImage, ammimage, channels, 32u, 1u) && AMM_AT(AmmImage, ammimage, pixel_format, 36u, 4u) &&
                AMM_AT(AmmImage, ammimage, orientation, 40u, 1u) &&
-               AMM_AT(AmmImage, ammimage, orientation_applied, 41u, 1u), "AmmImage ABI drift");
+               AMM_AT(AmmImage, ammimage, orientation_applied, 41u, 1u) &&
+               AMM_AT(AmmImage, ammimage, thumbnail_source, 42u, 1u), "AmmImage ABI drift");
 _Static_assert(AMM_SIZE(AmmProbe, ammprobe, 24u) && AMM_AT(AmmProbe, ammprobe, struct_size, 0u, 4u) &&
                AMM_AT(AmmProbe, ammprobe, format, 4u, 4u) && AMM_AT(AmmProbe, ammprobe, width, 8u, 4u) &&
                AMM_AT(AmmProbe, ammprobe, height, 12u, 4u) && AMM_AT(AmmProbe, ammprobe, channels, 16u, 1u) &&
@@ -160,28 +161,6 @@ static void amm_discard(AmmRequest *r) {
     else for (int i = 0; i < 3; ++i) free(r->own.meta.buf[i]);
 }
 
-/* The validated argument vectors are the existing leaf ABI. Profile 0 must never link full-only exports. */
-static int64_t amm_native_call(AmmRequest *r) {
-    const int64_t *a = r->args;
-    void *in = (void *)(uintptr_t)a[0];
-    int64_t n = a[1], cap = sizeof(r->err);
-    void *e = r->err, *w = r->wire, *l = r->limits, *o = &r->own;
-    switch (r->kind) {
-    case AMM_CMD_EXIF: return amm_native_exif_orient(in, n, e, cap);
-    case AMM_CMD_DECODE: return amm_native_decode(in, n, l, o, w, e, cap);
-#if AMM_PROFILE >= 1
-    case AMM_CMD_ENCODE: return amm_native_encode(in, n, a[2], a[3], a[4], a[5], a[6], l, o, w, e, cap);
-    case AMM_CMD_CAMERA: return amm_native_camera_grade(in, n, a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9],
-                                                        (void *)(uintptr_t)a[10], r->extent, e, cap);
-    case AMM_CMD_PROBE: return amm_native_probe(in, n, w, e, cap);
-    case AMM_CMD_DECODE_REGION: return amm_native_decode_region(in, n, a[7], a[8], a[4], a[5], l, o, w, e, cap);
-    case AMM_CMD_EXTRACT_META: return amm_native_extract_meta(in, n, o, w, e, cap);
-    case AMM_CMD_DECODE_THUMBNAIL: return amm_native_decode_thumbnail(in, n, a[4], a[5], l, o, w, e, cap);
-#endif
-    default: return -AMM_ERR_INVALID_ARG;
-    }
-}
-
 static void *amm_worker_main(void *arg);
 static int amm_spawn_worker(void) {
 #ifdef AMM_TESTING
@@ -213,7 +192,8 @@ static int64_t amm_step(int64_t ev) {
 }
 
 static bool amm_worker_exec(AmmRequest *r) {
-    r->raw = amm_worker_hook(false) ? 0 : amm_native_call(r);
+    r->raw = amm_worker_hook(false) ? 0 :
+        amm_native_execute(r->kind, (uintptr_t)r->args, r->extent, r->limits, &r->own, r->wire, r->err, sizeof(r->err));
     int64_t rc = amm_s_result(r->kind, r->raw, AMM_BYTES(&r->own), AMM_BYTES(&r->wire));
     bool trapped = rc < 0;
     if (rc != 0) amm_discard(r);
@@ -252,7 +232,8 @@ static void *amm_worker_main(void *arg) {
 }
 
 /* The caller's stack owns the arguments and request until the worker hands the slot back. */
-static AmmError amm_run(AmmCmdKind kind, const int64_t *args, const AmmLimits *lim, void *out, int64_t sz, size_t *olen) {
+__attribute__((visibility("hidden")))
+AmmError amm_run(int64_t kind, const int64_t *args, const AmmLimits *lim, void *out, int64_t sz, size_t *olen) {
     AmmRequest r = { .kind = kind, .args = args };
     r.extent = amm_s_prepare(kind, AMM_PROFILE, args, (const uint8_t *)lim, sizeof(*lim), AMM_BYTES(&r.limits), out, sz,
                              AMM_BYTES(olen), AMM_TLS);
@@ -286,17 +267,18 @@ uint8_t amm_exif_tiff_orientation(const uint8_t *tiff, size_t len) {
 }
 
 #define AMM_ADDR(p) ((int64_t)(uintptr_t)(p))
-AmmError amm_exif_orientation(const uint8_t *in, size_t n, uint8_t *out) {
+static AmmError amm_read(AmmCmdKind kind, const uint8_t *in, size_t n, void *out, size_t sz) {
     const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) };
-    return amm_run(AMM_CMD_EXIF, a, NULL, out, sizeof(*out), NULL);
+    return amm_run(kind, a, NULL, out, sz, NULL);
+}
+AmmError amm_exif_orientation(const uint8_t *in, size_t n, uint8_t *out) {
+    return amm_read(AMM_CMD_EXIF, in, n, out, sizeof(*out));
 }
 AmmError amm_probe(const uint8_t *in, size_t n, AmmProbe *out) {
-    const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) };
-    return amm_run(AMM_CMD_PROBE, a, NULL, out, sizeof(*out), NULL);
+    return amm_read(AMM_CMD_PROBE, in, n, out, sizeof(*out));
 }
 AmmError amm_extract_meta(const uint8_t *in, size_t n, AmmMeta *out) {
-    const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(out) };
-    return amm_run(AMM_CMD_EXTRACT_META, a, NULL, out, sizeof(*out), NULL);
+    return amm_read(AMM_CMD_EXTRACT_META, in, n, out, sizeof(*out));
 }
 AmmError amm_decode(const uint8_t *in, size_t n, const AmmLimits *lim, AmmImage *out) {
     const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(lim), AMM_ADDR(out), 0, 0, 0 };
@@ -307,9 +289,13 @@ AmmError amm_decode_region(const uint8_t *in, size_t n, uint32_t x, uint32_t y, 
     const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(lim), AMM_ADDR(out), w, h, 4, x, y };
     return amm_run(AMM_CMD_DECODE_REGION, a, lim, out, sizeof(*out), NULL);
 }
-AmmError amm_decode_thumbnail(const uint8_t *in, size_t n, uint32_t w, uint32_t h, const AmmLimits *lim, AmmImage *out) {
-    const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(lim), AMM_ADDR(out), w, h, 0 };
+AmmError amm_decode_thumbnail_ex(const uint8_t *in, size_t n, uint32_t w, uint32_t h,
+                                 uint32_t prefer_preview, const AmmLimits *lim, AmmImage *out) {
+    const int64_t a[] = { AMM_ADDR(in), (int64_t)n, AMM_ADDR(lim), AMM_ADDR(out), w, h, prefer_preview };
     return amm_run(AMM_CMD_DECODE_THUMBNAIL, a, lim, out, sizeof(*out), NULL);
+}
+AmmError amm_decode_thumbnail(const uint8_t *in, size_t n, uint32_t w, uint32_t h, const AmmLimits *lim, AmmImage *out) {
+    return amm_decode_thumbnail_ex(in, n, w, h, 0, lim, out);
 }
 AmmError amm_encode(const uint8_t *in, size_t n, uint32_t w, uint32_t h, AmmPixelFormat pf, AmmContainerFormat fmt,
                     uint8_t q, const AmmLimits *lim, uint8_t **out, size_t *olen) {

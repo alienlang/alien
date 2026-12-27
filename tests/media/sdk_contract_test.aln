@@ -222,13 +222,13 @@
                                         (cat rel ": " nm " bad :on-error tokens")
                                         errs)))))))))))
 
-;; Checks all 4 lib/media_mods/media_ffi_*.aln files for exact 28 amm_* export-c declarations and :on-error sentinels.
+;; Checks all 4 lib/media_mods/media_ffi_*.aln files for exact 30 amm_* export-c declarations and :on-error sentinels.
 (def- test-ffi-on-error-contracts ((files (list str)) (cnt i64) (errs (list str))) -> (list str) !fs-ro
   (if (null files)
     (let ((cmt-src "(export-c \"amm_x\" f () -> i64 ; comment\n :on-error 0)\n"))
       (bind (c-ok e-ok) (scan-ffi-exports "selftest" cmt-src 0 (len cmt-src) 0 nil)
-        (chk (and (fx= cnt 28) (fx= c-ok 1) (null e-ok))
-             (cat "expected 28 amm_* export-c declarations + comment self-test, got " (str cnt)) errs)))
+        (chk (and (fx= cnt 30) (fx= c-ok 1) (null e-ok))
+             (cat "expected 30 amm_* export-c declarations + comment self-test, got " (str cnt)) errs)))
     (let* ((rel (car files))
            (src (read-file rel)))
       (bind (c1 e1) (scan-ffi-exports rel src 0 (len src) cnt errs)

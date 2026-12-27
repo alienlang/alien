@@ -57,6 +57,8 @@
 (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
 (extern-c amm-thumb "amm_decode_thumbnail"
           ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
+(extern-c amm-thumb-ex "amm_decode_thumbnail_ex"
+          ((d c-ptr) (n u64) (mw u32) (mh u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
 (extern-c amm-lib-init "amm_alien_lib_init" () -> i32)
 (extern-c amm-lib-detach "amm_alien_lib_thread_detach" () -> i32)
 (extern-c amm-lib-shutdown "amm_alien_lib_shutdown" () -> i32)
@@ -603,6 +605,9 @@
 (def- p0-image-entry ((png int) (dummy int) (kind i64) (w i64)) -> i64 (!io !ffi)
   (let ((img (u32! (img-new) 24 w)) (tag (if (fx= kind 0) "p0 region" "p0 thumb")))
     (chk (and (= (p0-image-call kind png (png-n) img) (e-disabled)) (= (img-w img) w)) tag)
+    (if (fx= kind 1)
+      (chk (and (= (amm-thumb-ex png (png-n) 8 8 1 0 img) (e-disabled)) (= (img-w img) w)) "p0 preview disabled")
+      0)
     (chk (and (= (p0-image-call kind img 48 img) (e-disabled)) (= (img-w img) w)) (cat tag " overlap"))
     (ptr! img 8 dummy)
     (chk (and (= (p0-image-call kind png (png-n) img) (e-arg)) (= (img-data img) dummy)) (cat tag " non-NULL data"))
@@ -791,6 +796,7 @@
   (let ((th (u32! (img-new) 24 987)) (bad (hex-buf "01020304" 4)))
     (chk (and (= (amm-thumb png pn 0 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_w=0")
     (chk (and (= (amm-thumb png pn 8 65536 0 th) (e-arg)) (= (img-w th) 987)) "thumb max_h=65536")
+    (chk (and (= (amm-thumb-ex png pn 8 8 2 0 th) (e-arg)) (= (img-w th) 987)) "thumb invalid preview option")
     (chk (and (= (amm-thumb th 48 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb in/out overlap")
     (chk (and (= (amm-thumb png (m256p1) 8 8 0 th) (e-arg)) (= (img-w th) 987)) "thumb 256 MiB + 1")
     (chk (and (= (amm-thumb png (m64p1) 8 8 0 th) (e-limit)) (= (img-w th) 987)) "thumb 64 MiB + 1")
@@ -818,8 +824,33 @@
     (amm-image-free th)
     (free-all (list lt))))
 
+;; Checks the additive C entry against the old symbol, including the source byte in the v1 struct.
+(def- test-full-thumb-preview ((rgb int) (n i64) (w i64) (h i64)) -> i64 (!io !ffi)
+  (let* ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) 85 0))
+         (_ (chk (and (= (at r 0) (e-ok)) (> (at r 2) 2) (<= (at r 2) 65471)) "encode embedded JPEG"))
+         (jpeg (at r 1)) (jn (f64->int (f64 (at r 2)))) (offset (fx+ 68 jn))
+         (head (hex-buf (cat "ffd8ffe10000457869660000"
+                             "49492a000800000001001201030001000000010000001a000000"
+                             "020001020400010000003800000002020400010000000000000000000000") 68))
+         (photo (zalloc (fx+ offset (fx- jn 2))))
+         (size (fx+ offset (fx- jn 2))) (out-n (fx* 3 (fx* w h))) (main (img-new)) (preview (img-new)))
+    (u8! head 4 (fxshr (fx- offset 4) 8))
+    (u8! head 5 (fxand (fx- offset 4) 255))
+    (u32! head 60 jn)
+    (ffi-memcpy photo head 68)
+    (ffi-memcpy (ffi-ptr-add photo 68) jpeg jn)
+    (ffi-memcpy (ffi-ptr-add photo offset) (ffi-ptr-add jpeg 2) (fx- jn 2))
+    (chk (and (= (amm-thumb photo size w h 0 main) (e-ok)) (= (u8@ main 42) 0)) "C thumbnail defaults to main")
+    (chk (and (= (amm-thumb-ex photo size w h 1 0 preview) (e-ok)) (= (u8@ preview 42) 1)
+              (= (img-len main) out-n) (= (img-len preview) out-n) (mem-eq (img-data main) (img-data preview) out-n))
+         "C thumbnail reports embedded source and matching pixels")
+    (amm-image-free main)
+    (amm-image-free preview)
+    (amm-buffer-free jpeg)
+    (free-all (list photo head main preview))))
+
 ;; Probe, region, and thumbnail groups over a freshly encoded PNG of the test raster (copied before the guard).
-(def- test-full-probe-region-thumb ((rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
+(def- test-full-probe-region-thumb ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
   (let ((r (enc rgba 128 w h (pix-rgba) (fmt-png) 75 0)))
     (chk (= (at r 0) (e-ok)) "png encode for probe/region/thumb")
     (let ((g (guarded-copy (at r 1) (at r 2))))
@@ -828,7 +859,8 @@
       (test-full-region g (at r 2) rgba w)
       (test-full-thumb-contract g (at r 2))
       (b-guarded-free g (at r 2))
-      (test-full-thumb-orient))))
+      (test-full-thumb-orient)
+      (test-full-thumb-preview rgb 96 w h))))
 
 ;; Asserts every AmmMeta pointer/length is NULL/0 with struct_size intact.
 (def- meta-empty-p ((m int)) -> bool !ffi
@@ -896,7 +928,7 @@
     (test-full-output-caps rgb w h)
     (test-full-orient rgb w h)
     (test-full-nv21)
-    (test-full-probe-region-thumb rgba w h)
+    (test-full-probe-region-thumb rgb rgba w h)
     (test-full-meta rgb w h testing)
     (free-all (list rgb rgba))))
 

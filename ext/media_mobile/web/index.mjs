@@ -1,7 +1,7 @@
 /**
  * Alien Mobile Media Web / Wasm32 SDK (razor-thin JS/Wasm32 boundary shim).
  * Enforces 0 host imports, exact 22/27/28 export allowlists with kind checks,
- * pre-allocated exchange buffers, post-call memory.buffer view reacquisition,
+ * fixed exchange buffers, fresh memory views after Wasm calls,
  * fail-closed instance poisoning on traps or 0/-8 sentinels, and one new instance per call for a full heap.
  */
 
@@ -69,6 +69,14 @@ function checkInt(val, min, max, name, asBig = false) {
   return asBig ? BigInt(val) : Number(val);
 }
 
+function checkBool(val, name) {
+  if (typeof val !== 'boolean') fail(AMM_ERR_INVALID_ARG, `amm: ${name} must be a boolean`);
+}
+
+function checkObject(val, name) {
+  if (val === null || typeof val !== 'object') fail(AMM_ERR_INVALID_ARG, `amm: ${name} must be an object`);
+}
+
 export function defaultWasmLimits() {
   return {
     maxWidth: 2048, maxHeight: 2048, maxPixels: 4_194_304, maxBytes: 16_777_216,
@@ -77,16 +85,15 @@ export function defaultWasmLimits() {
 }
 
 export function encodeWireLimits(limits = {}) {
-  if (limits === null || typeof limits !== 'object') fail(AMM_ERR_INVALID_ARG, 'amm: limits must be an object');
+  checkObject(limits, 'limits');
   const eff = { ...defaultWasmLimits(), ...limits };
   const u64 = (name, max = U32_MAX) => checkInt(eff[name], 0, max, name, true);
   const u64s = [u64('maxWidth'), u64('maxHeight'), u64('maxPixels', U60_MAX), u64('maxBytes', U60_MAX), u64('maxFrames'), u64('maxInputBytes')];
-  const moutb = checkInt(eff.maxOutputBytes, 0, U32_MAX, 'maxOutputBytes');
-  if (typeof eff.autoOrient !== 'boolean') fail(AMM_ERR_INVALID_ARG, 'amm: autoOrient must be a boolean');
   const buf = new Uint8Array(56), dv = new DataView(buf.buffer);
   for (let i = 0; i < 6; i++) dv.setBigUint64(i * 8, u64s[i], true);
+  dv.setUint32(52, checkInt(eff.maxOutputBytes, 0, U32_MAX, 'maxOutputBytes'), true);
+  checkBool(eff.autoOrient, 'autoOrient');
   dv.setUint32(48, eff.autoOrient ? 1 : 0, true);
-  dv.setUint32(52, moutb, true);
   return buf;
 }
 
@@ -109,7 +116,7 @@ function verifyExactExports(mod, expectedProfile) {
 
 export class AlienMediaWasm {
   constructor(wasmSource, options = {}) {
-    if (options === null || typeof options !== 'object') fail(AMM_ERR_INVALID_ARG, 'amm: options must be an object');
+    checkObject(options, 'options');
     const mod = wasmSource instanceof WebAssembly.Module ? wasmSource : new WebAssembly.Module(wasmSource);
     const n = WebAssembly.Module.imports(mod).length;
     if (n !== 0) fail(AMM_ERR_INVALID_ARG, `wasm module has ${n} imports (expected 0)`);
@@ -246,17 +253,12 @@ export class AlienMediaWasm {
   }
 
   _stage(data, len, wireLim) {
+    this._ensureAlive();
     if (u8ByteLength.call(data) !== len) fail(AMM_ERR_INVALID_ARG, 'amm: input buffer mutated');
     this._writeSpan(this._inPtr, len, data, 'input');
     this._inLen = len; this._renewed = false;
     if (wireLim) this._writeSpan(this._limPtr, 56, wireLim, 'limits');
     return BigInt(len);
-  }
-
-  _stageWithLimits(data, len, limits) {
-    const wireLim = encodeWireLimits(limits);
-    this._ensureAlive();
-    return this._stage(data, len, wireLim);
   }
 
   // Asks for the size first, unless known; then a refused buffer still gets the decoder's own error.
@@ -310,7 +312,7 @@ export class AlienMediaWasm {
 
   decode(data, limits) {
     this._ensureAlive();
-    const lenB = this._stageWithLimits(data, this._validateInput(data), limits);
+    const lenB = this._stage(data, this._validateInput(data), encodeWireLimits(limits));
     this._callExpect1('decode', (e) =>
       e.amm_wasm_decode(this._inPtr, lenB, this._limPtr, this._outPtr, BigInt(this._outCap), this._metaPtr));
     return this._unpackMetaImage(this._outPtr, this._outCap, 24, 'decode');
@@ -323,7 +325,7 @@ export class AlienMediaWasm {
     const pfmt = checkInt(pixelFormat, 1, U32_MAX, 'pixelFormat'), dfmt = checkInt(dstFormat, 1, U32_MAX, 'dstFormat');
     const q = checkInt(quality, 0, 100, 'quality');
     checkCap(n, this._inCap, 'pixels exceed');
-    const lenB = this._stageWithLimits(pixels, n, limits);
+    const lenB = this._stage(pixels, n, encodeWireLimits(limits));
     this._callExpect1('encode', (e) => e.amm_wasm_encode(
       this._inPtr, lenB, BigInt(w), BigInt(h), BigInt(pfmt), BigInt(dfmt), BigInt(q),
       this._limPtr, this._outPtr, BigInt(this._outCap), this._metaPtr));
@@ -385,14 +387,18 @@ export class AlienMediaWasm {
   decodeThumbnail(data, maxW, maxH, options = {}) {
     this._requireFull('decodeThumbnail', true);
     const n = this._validateInput(data);
-    if (options === null || typeof options !== 'object') fail(AMM_ERR_INVALID_ARG, 'amm: options must be an object');
-    const { autoOrient = true } = options;
-    if (typeof autoOrient !== 'boolean') fail(AMM_ERR_INVALID_ARG, 'amm: autoOrient must be a boolean');
-    const mwB = BigInt(checkInt(maxW, 1, 65535, 'maxW')), mhB = BigInt(checkInt(maxH, 1, 65535, 'maxH'));
-    this._ensureAlive();
+    checkObject(options, 'options');
+    const { autoOrient = true, preferEmbeddedPreview = false } = options;
+    checkBool(autoOrient, 'autoOrient');
+    checkBool(preferEmbeddedPreview, 'preferEmbeddedPreview');
+    const mwB = checkInt(maxW, 1, 65535, 'maxW', true), mhB = checkInt(maxH, 1, 65535, 'maxH', true);
+    const flags = BigInt(+autoOrient + (preferEmbeddedPreview ? 256 : 0));
     const lenB = this._stage(data, n);
-    return this._callWithSizeRetry('decodeThumbnail', 32, 6,
-      (e, p, cap) => e.amm_wasm_decode_thumbnail(this._inPtr, lenB, mwB, mhB, BigInt(autoOrient), p, cap, this._metaPtr));
+    const image = this._callWithSizeRetry('decodeThumbnail', 32, 6,
+      (e, p, cap) => e.amm_wasm_decode_thumbnail(this._inPtr, lenB, mwB, mhB, flags, p, cap, this._metaPtr));
+    const source = this._metaReader(32, 'decodeThumbnail metadata')(7);
+    if (source > Number(preferEmbeddedPreview)) this._poison('amm: invalid thumbnail source');
+    return { ...image, source: source ? 'embedded-preview' : 'main-image' };
   }
 
   extractMeta(data) {

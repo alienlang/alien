@@ -120,8 +120,8 @@ export declare class AlienMediaWasm {
     data: Uint8Array,
     maxW: number,
     maxH: number,
-    options?: { autoOrient?: boolean },
-  ): DecodedImage;
+    options?: { autoOrient?: boolean; preferEmbeddedPreview?: boolean },
+  ): DecodedImage & { source: 'main-image' | 'embedded-preview' };
   extractMeta(data: Uint8Array): MediaMeta;
   dispose(): void;
 }
