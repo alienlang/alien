@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32 + Native ARM64 clean.
 
 (module browser.web_v18
-  (export V18-MAX-GRAD-STOPS V18-MAX-SHADOWS V18-MAX-CLIP-DEPTH V18-MAX-SURFACES V18-MAX-SURFACE-PX V18-MAX-ANIMS GradStopV18 make-gradstopv18 GradV18 make-gradv18 gradv18-kind gradv18-angle-deg gradv18-stops ShadowV18 shadowv18-blur shadowv18-inset RRectV18 rrectv18-tl rrectv18-tr rrectv18-br rrectv18-bl ClipStackV18 OffscreenLedgerV18 AnimKeyframeV18 make-animkeyframev18 AnimSpecV18 make-animspecv18 v18-cos-q12 v18-sin-q12 v18-parse-gradient v18-paint-gradient-box! v18-paint-gradient-box-clip! v18-parse-box-shadows v18-parse-text-shadow v18-norm-radii v18-point-in-rrect-q16? v18-clip-stack-empty v18-clip-stack-push v18-clip-stack-hit? v18-offscreen-ledger-new v18-offscreen-reserve v18-anim-prop-layout? v18-anim-eval-q16 v18-present-commit-admit?)
+  (export V18-MAX-GRAD-STOPS V18-MAX-SHADOWS V18-MAX-CLIP-DEPTH V18-MAX-SURFACE-PX GradStopV18 make-gradstopv18 GradV18 make-gradv18 gradv18-kind gradv18-angle-deg gradv18-stops ShadowV18 shadowv18-blur shadowv18-inset RRectV18 rrectv18-tl rrectv18-tr rrectv18-br rrectv18-bl ClipStackV18 OffscreenLedgerV18 AnimKeyframeV18 make-animkeyframev18 AnimSpecV18 make-animspecv18 v18-cos-q12 v18-sin-q12 v18-parse-gradient v18-paint-gradient-box! v18-paint-gradient-box-clip! v18-parse-box-shadows v18-parse-text-shadow v18-norm-radii v18-point-in-rrect-q16? v18-clip-stack-empty v18-clip-stack-push v18-clip-stack-hit? v18-offscreen-ledger-new v18-offscreen-reserve v18-anim-prop-layout? v18-anim-eval-q16 v18-present-commit-admit?)
   (import browser.web_v18_paint :as p18)
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -11,9 +11,7 @@
   (def V18-MAX-GRAD-STOPS () -> i64 16)
   (def V18-MAX-SHADOWS () -> i64 4)
   (def V18-MAX-CLIP-DEPTH () -> i64 8)
-  (def V18-MAX-SURFACES () -> i64 32)
   (def V18-MAX-SURFACE-PX () -> i64 2097152)
-  (def V18-MAX-ANIMS () -> i64 32)
   (struct GradStopV18 (pos-q16 i64) (rgba i64))
   ;; kind: 1 = linear-gradient, 2 = radial-gradient
   (struct GradV18 (kind i64) (angle-deg i64) (stops (list GradStopV18)))
@@ -112,12 +110,9 @@
           (t (split-top-comma s (fx+ i 1) n st dep rem acc))))))
   ;; --- Gradients (`linear-gradient`, `radial-gradient`, 2..16 stops, 61-bit-safe box-local paint) ---
   (def- parse-grad-angle ((tok str)) -> (pair bool i64)
-    (let ((lo (bytes-ascii-downcase (trim tok))))
+    (let* ((lo (bytes-ascii-downcase (trim tok))) (side (lim/tbl-idx ";to top;to right;to bottom;to left;" lo -1)))
       (cond
-        ((lim/lim-se? lo "to top") (cons t 0))
-        ((lim/lim-se? lo "to right") (cons t 90))
-        ((lim/lim-se? lo "to bottom") (cons t 180))
-        ((lim/lim-se? lo "to left") (cons t 270))
+        ((fx>= side 0) (cons t (fx* side 90)))
         ((and (fx> (len lo) 3) (lim/lim-se? (sub lo (fx- (len lo) 3) (len lo)) "deg"))
          (parse-signed (sub lo 0 (fx- (len lo) 3))))
         (t (cons nil 180)))))
@@ -140,11 +135,8 @@
   (def v18-parse-gradient ((raw str)) -> (? GradV18)
     (let* ((lo (bytes-ascii-downcase (trim raw)))
            (n (len lo))
-           (kind (cond
-                   ((fx> n 4096) 0)
-                   ((and (fx> n 17) (lim/lim-se? (sub lo 0 16) "linear-gradient(")) 1)
-                   ((and (fx> n 17) (lim/lim-se? (sub lo 0 16) "radial-gradient(")) 2)
-                   (t 0))))
+           (kind (if (or (fx> n 4096) (fx<= n 17)) 0
+                   (lim/tbl-idx ";;linear-gradient(;radial-gradient(;" (sub lo 0 16) 0))))
       (if (or (fx= kind 0) (not (fx= (lim/lim-b-at lo (fx- n 1)) 41)))
         nil
         (let ((parts (split-top-comma (sub lo 16 (fx- n 1)) 0 (fx- n 17) 0 0 32 nil)))
@@ -265,8 +257,7 @@
             (if (fx= (gradv18-kind g) 1)
               (let* ((ang (gradv18-angle-deg g))
                      (dx (v18-sin-q12 ang)) (dy (fx- 0 (v18-cos-q12 ang)))
-                     (adx (if (fx< dx 0) (fx- 0 dx) dx)) (ady (if (fx< dy 0) (fx- 0 dy) dy))
-                     (span (fx+ (fx* rw adx) (fx* rh ady))))
+                     (span (fx+ (fx* rw (_cu/iabs dx)) (fx* rh (_cu/iabs dy)))))
                 (if (fx<= span 0)
                   (paint-v18-lin-rows! buf bw bh cx0 cx1 cy0 cy1 0 0 0 lut all-op)
                   (let* ((dt-dx (fx/ (fxshl dx 24) span))
@@ -280,9 +271,7 @@
   ;; and degenerate-direction fallback to the first stop color.
   (def v18-paint-gradient-box! ((buf !u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                 (g GradV18)) -> !u8-vec
-    (if (or (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx> bw 2560) (fx<= bh 0) (fx> bh 1600)
-            (fx< x0 -1048576) (fx> x0 1048576) (fx< y0 -1048576) (fx> y0 1048576))
-      buf
+    (if (or (fx> bw 2560) (fx> bh 1600)) buf
       (v18-paint-gradient-box-clip! buf bw bh x0 y0 (_cu/imin rw 1048576) (_cu/imin rh 1048576) g 255 0 0 bw bh)))
   ;; --- `box-shadow` (up to 4 + `inset`) & `text-shadow` ---
   (def- word-end ((s str) (j i64) (n i64)) -> i64
@@ -310,24 +299,22 @@
           ((fx>= c 0) (scan-shadow-toks (cdr ts) allow-inset ins c nums))
           (t (let ((p (parse-px tk)))
                (scan-shadow-toks (cdr ts) allow-inset ins col (if (car p) (cons (cdr p) nums) nums))))))))
+  ;; Length `k` of a shadow clamped to `[-m, m]`, or 0 when absent.
+  (def- nth-px ((ns (list i64)) (k i64) (m i64)) -> i64
+    (cond ((null ns) 0) ((fx= k 0) (_cu/clampi (car ns) (fx- 0 m) m)) (t (nth-px (cdr ns) (fx- k 1) m))))
   (def- parse-one-shadow ((tok str) (allow-inset bool)) -> (? ShadowV18)
     (let* ((ws (split-ws-go tok 0 (len tok) nil))
            (acc (scan-shadow-toks ws allow-inset nil (pack-rgba 0 0 0 96) nil))
            (nums (shacc-nums acc)))
       (if (fx< (len nums) 2)
         nil
-        (let* ((ox (_cu/clampi (car nums) -96 96))
-               (oy (_cu/clampi (car (cdr nums)) -96 96))
-               (bl (if (fx>= (len nums) 3) (_cu/clampi (car (cdr (cdr nums))) 0 32) 0))
-               (sp (if (and allow-inset (fx>= (len nums) 4)) (_cu/clampi (car (cdr (cdr (cdr nums)))) -32 32) 0)))
-          (make-shadowv18 ox oy bl sp (shacc-col acc) (shacc-ins acc))))))
+        (make-shadowv18 (nth-px nums 0 96) (nth-px nums 1 96) (_cu/imax 0 (nth-px nums 2 32))
+                        (if allow-inset (nth-px nums 3 32) 0) (shacc-col acc) (shacc-ins acc)))))
   (def- parse-shadows-go ((ps (list str)) (cnt i64) (acc (list ShadowV18))) -> (list ShadowV18)
     (if (or (null ps) (fx>= cnt (V18-MAX-SHADOWS)))
       (reverse acc)
       (let ((sh (parse-one-shadow (car ps) t)))
-        (if (null sh)
-          (parse-shadows-go (cdr ps) cnt acc)
-          (parse-shadows-go (cdr ps) (fx+ cnt 1) (cons sh acc))))))
+        (parse-shadows-go (cdr ps) (if (null sh) cnt (fx+ cnt 1)) (if (null sh) acc (cons sh acc))))))
   (def v18-parse-box-shadows ((raw str)) -> (list ShadowV18)
     (let ((lo (bytes-ascii-downcase (trim raw))))
       (if (or (fx= (len lo) 0) (fx> (len lo) 4096) (lim/lim-se? lo "none")) nil

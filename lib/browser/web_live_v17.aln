@@ -238,7 +238,7 @@
                   (v17-blit-object-fit-rgba! buf bw bh src lw lh (fx- x pad) (fx- y pad) lw lh 0
                                              clip-x0 clip-y0 clip-x1 clip-y1)))))))))
 
-  ;; --- Authoritative Ordered `tree_nodes` -> (LegacyDoc . SelDoc) Atomic Rebuilder (§12.2.5) ---
+  ;; --- Authoritative Ordered `tree_nodes` -> (LegacyDoc . SelDoc) Atomic Rebuilder (section 12.2.5) ---
 
   ;; One pre-order record from the worker's root_uid-reachable snapshot (kind: 0=el, 1=text, 2=inert).
   (struct TreeNodeRec (kind i64) (uid i64) (tag str) (parent-uid i64) (text str) (attrs (map str str)))
@@ -253,36 +253,30 @@
           (cons nil by-par)
           (validate-index-recs (cdr recs) (put seen u 1) (put by-par p (cons r (get-or by-par p nil))))))))
 
-  (struct BuildTreeRes (ok bool) (node lp/LegacyNode) (vis (map i64 i64)) (cnt i64))
-  (struct BuildKidsRes (ok bool) (kids (list lp/LegacyNode)) (vis (map i64 i64)) (cnt i64))
+  ;; Rebuild result: finished `nodes` plus visited UIDs and node count so far; `ok` is false once a limit or cycle is hit.
+  (struct BuildRes (ok bool) (nodes (list lp/LegacyNode)) (vis (map i64 i64)) (cnt i64))
 
-  (def- build-node-from-rec ((r TreeNodeRec) (by-par (map i64 (list TreeNodeRec)))
-                             (vis (map i64 i64)) (cnt i64) (depth i64)) -> BuildTreeRes
+  ;; Rebuild record `r` with its subtree and push the node onto `acc`.
+  (def- build-node-from-rec ((r TreeNodeRec) (by-par (map i64 (list TreeNodeRec))) (vis (map i64 i64)) (cnt i64) (depth i64)
+                             (acc (list lp/LegacyNode))) -> BuildRes
     (let ((uid (treenoderec-uid r)))
       (if (or (fx>= depth 64) (fx>= cnt 4096) (has vis uid))
-        (make-buildtreeres nil (lp/make-legacynode "" (map) "" nil 0) vis cnt)
-        (let* ((vis1 (put vis uid 1))
-               (kr (build-kids-from-recs (reverse (get-or by-par uid nil)) by-par vis1 (fx+ cnt 1) (fx+ depth 1) nil)))
-          (if (not (buildkidsres-ok kr))
-            (make-buildtreeres nil (lp/make-legacynode "" (map) "" nil 0) (buildkidsres-vis kr) (buildkidsres-cnt kr))
-            (let* ((kd (treenoderec-kind r))
-                   (tg (cond ((fx= kd 1) "#text")
-                             ((fx= kd 2) (cat "#inert:" (treenoderec-tag r)))
-                             (t (treenoderec-tag r)))))
-              (make-buildtreeres t (lp/make-legacynode tg (treenoderec-attrs r) (treenoderec-text r)
-                                                       (buildkidsres-kids kr) uid)
-                                 (buildkidsres-vis kr) (buildkidsres-cnt kr))))))))
+        (make-buildres nil nil vis cnt)
+        (let ((kr (build-kids-from-recs (reverse (get-or by-par uid nil)) by-par (put vis uid 1) (fx+ cnt 1) (fx+ depth 1) nil)))
+          (if (not (buildres-ok kr)) kr
+            (let* ((kd (treenoderec-kind r)) (tg0 (treenoderec-tag r))
+                   (tg (cond ((fx= kd 1) "#text") ((fx= kd 2) (cat "#inert:" tg0)) (t tg0))))
+              (make-buildres t (cons (lp/make-legacynode tg (treenoderec-attrs r) (treenoderec-text r) (buildres-nodes kr) uid) acc)
+                             (buildres-vis kr) (buildres-cnt kr))))))))
 
-  (def- build-kids-from-recs ((rs (list TreeNodeRec)) (by-par (map i64 (list TreeNodeRec)))
-                              (vis (map i64 i64)) (cnt i64) (depth i64)
-                              (acc (list lp/LegacyNode))) -> BuildKidsRes
+  ;; Rebuild sibling records `rs` in order onto reversed `acc`.
+  (def- build-kids-from-recs ((rs (list TreeNodeRec)) (by-par (map i64 (list TreeNodeRec))) (vis (map i64 i64)) (cnt i64) (depth i64)
+                              (acc (list lp/LegacyNode))) -> BuildRes
     (if (null rs)
-      (make-buildkidsres t (reverse acc) vis cnt)
-      (let ((r1 (build-node-from-rec (car rs) by-par vis cnt depth)))
-        (if (not (buildtreeres-ok r1))
-          (make-buildkidsres nil nil (buildtreeres-vis r1) (buildtreeres-cnt r1))
-          (build-kids-from-recs (cdr rs) by-par (buildtreeres-vis r1) (buildtreeres-cnt r1) depth
-                                (cons (buildtreeres-node r1) acc))))))
+      (make-buildres t (reverse acc) vis cnt)
+      (let ((r1 (build-node-from-rec (car rs) by-par vis cnt depth acc)))
+        (if (not (buildres-ok r1)) r1
+          (build-kids-from-recs (cdr rs) by-par (buildres-vis r1) (buildres-cnt r1) depth (buildres-nodes r1))))))
 
   (def- find-root-rec ((rs (list TreeNodeRec)) (root-uid i64)) -> (? TreeNodeRec)
     (cond ((null rs) nil) ((fx= (treenoderec-uid (car rs)) root-uid) (car rs)) (t (find-root-rec (cdr rs) root-uid))))
@@ -298,9 +292,9 @@
       (if (or (fx<= root-uid 0) (null rr) (fx> (len recs) 4096)) (fallback-doc orig)
         (let ((vi (validate-index-recs recs (map) (map))))
           (if (not (car vi)) (fallback-doc orig)
-            (let ((br (build-node-from-rec rr (cdr vi) (map) 0 0)))
-              (if (not (buildtreeres-ok br)) (fallback-doc orig)
-                (let* ((raw-doc (lp/make-legacydoc (lp/legacydoc-title orig) (buildtreeres-node br)
+            (let ((br (build-node-from-rec rr (cdr vi) (map) 0 0 nil)))
+              (if (not (buildres-ok br)) (fallback-doc orig)
+                (let* ((raw-doc (lp/make-legacydoc (lp/legacydoc-title orig) (car (buildres-nodes br))
                                                    (lp/legacydoc-styles orig) (lp/legacydoc-scripts orig)
                                                    (lp/legacydoc-blocked-sinks orig) (lp/legacydoc-external-urls orig)
                                                    (lp/legacydoc-raw-doc orig)))

@@ -3,13 +3,12 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32 + Native ARM64 clean.
 
 (module browser.web_v18_paint
-  (export V18-TILE-SZ V18-MAX-TILES V18-MAX-REACH-PX TileCmdV18 make-tilecmdv18 TileSlotV18 TileGridV18 ScrollPlanV18 scrollplanv18-reuse scrollplanv18-src-y0 scrollplanv18-dst-y0 scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1 PaintRRectV18 make-paintrrectv18 paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl v18-norm-radii-p v18-point-in-rrect-p-q16? v18-composed-reach v18-tile-grid-new v18-tile-grid-clear v18-tile-count v18-tile-row-bytes v18-tile-hit? v18-tile-store v18-tile-collect-deps v18-shift-rows-down! v18-viewport-input-rect v18-scroll-shift-plan v18-fill-span-rgba! v18-blend-span-rgba!)
+  (export V18-MAX-TILES V18-MAX-REACH-PX TileCmdV18 make-tilecmdv18 TileSlotV18 TileGridV18 ScrollPlanV18 scrollplanv18-reuse scrollplanv18-src-y0 scrollplanv18-dst-y0 scrollplanv18-copy-h scrollplanv18-dirty-y0 scrollplanv18-dirty-y1 PaintRRectV18 make-paintrrectv18 paintrrectv18-x paintrrectv18-y paintrrectv18-w paintrrectv18-h paintrrectv18-tl paintrrectv18-tr paintrrectv18-br paintrrectv18-bl v18-norm-radii-p v18-point-in-rrect-p-q16? v18-composed-reach v18-tile-grid-new v18-tile-grid-clear v18-tile-count v18-tile-row-bytes v18-tile-hit? v18-tile-store v18-tile-collect-deps v18-shift-rows-down! v18-viewport-input-rect v18-scroll-shift-plan v18-fill-span-rgba! v18-blend-span-rgba!)
 
   (import browser.verify_sec_v18 :as vs18)
   (import browser.limits :as lim)
   (import common_util :as _cu)
   (import browser.web_v18_rrect :as r18)
-  (def V18-TILE-SZ () -> i64 256)
   (def V18-MAX-TILES () -> i64 70)
   (def V18-MAX-REACH-PX () -> i64 96)
   ;; Backing-device-coordinate tile command descriptor (exact value equality, zero hash-only reuse).
@@ -60,12 +59,13 @@
             (fx< oy-css (fx- 0 (V18-MAX-REACH-PX))) (fx> oy-css (V18-MAX-REACH-PX)) (fx< dpr-q4 16) (fx> dpr-q4 64)) -1
       (let* ((base (fx+ (fx+ (fx* 3 blur-css) spread-css) (_cu/imax (_cu/iabs ox-css) (_cu/iabs oy-css))))
              (px (fxshr (fx+ (fx* base dpr-q4) 15) 4))) (if (fx> px (V18-MAX-REACH-PX)) -1 px))))
-  (def- empty-slot () -> TileSlotV18 (make-tileslotv18 nil -1 0 0 0 nil))
+  ;; Number of 256 px tiles covering `px` nonnegative pixels.
+  (def- tiles ((px i64)) -> i64 (fxshr (fx+ px 255) 8))
   (def v18-tile-count ((bw i64) (bh i64)) -> i64 (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw 2560) (fx> bh 1600)) 0
-      (let ((cols (lim/lim-fxd (fx+ bw 255) 256)) (rows (lim/lim-fxd (fx+ bh 255) 256))) (fx* cols rows))))
+      (fx* (tiles bw) (tiles bh))))
   (def v18-tile-grid-new ((bw i64) (bh i64)) -> TileGridV18 (let* ((w (_cu/clampi bw 0 2560)) (h (_cu/clampi bh 0 1600))
-           (cols (if (fx> w 0) (lim/lim-fxd (fx+ w 255) 256) 0)) (rows (if (fx> h 0) (lim/lim-fxd (fx+ h 255) 256) 0))
-           (cnt (_cu/imin (fx* cols rows) (V18-MAX-TILES)))) (make-tilegridv18 cols rows w h (vec-make cnt (empty-slot)))))
+           (cols (tiles w)) (rows (tiles h)))
+      (make-tilegridv18 cols rows w h (vec-make (_cu/imin (fx* cols rows) (V18-MAX-TILES)) (make-tileslotv18 nil -1 0 0 0 nil)))))
   (def v18-tile-grid-clear ((g TileGridV18)) -> TileGridV18 (v18-tile-grid-new (tilegridv18-bw g) (tilegridv18-bh g)))
   ;; Edge-tile clamped row byte width `min(256, bw - tx) * 4` (prevents edge stride overrun).
   (def v18-tile-row-bytes ((bw i64) (tx i64)) -> i64 (if (or (fx<= bw 0) (fx< tx 0) (fx>= tx bw)) 0

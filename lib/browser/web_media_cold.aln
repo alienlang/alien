@@ -96,7 +96,7 @@
                (inl? (or (fx= kind 3) (and (fx= kind 1) (is-admitted-data-img? sr))))
                (st1 (cons (if inl? (fxor vst0 65536) vst0) (if (or (fx< kind 0) inl?) bkts (bkt-add bkts kind base caps sr))))
                (st2 (if go? (h5-sub-loop doc (lim/lim-rv (h5/html-children-rev doc nid))
-                              (fxor (fx+ depth 1) (if (or (fx> df 65535) (and html-ns? (fx= tk 2))) 65536 0))
+                              (fxor (if (or (fx> df 65535) (and html-ns? (fx= tk 2))) 65536 0) (fx+ depth 1))
                               base caps st1) st1)))
           (h5-sub-loop doc (lim/lim-kd cs) df base caps st2)))))
   ;; Clamp subresource category cap to `[0, 8192]` without 8-bit wraparound.
@@ -179,7 +179,7 @@
           ((and (fx>= (len u0) 7) (string-eq-at u0 0 "http://")) (vs/SCHEME-HTTP)) (t (vs/SCHEME-UNKNOWN))))
   ;; Encode an audited HTTP(S) GET form submission URL with optional submit button pair.
   (def- web-encode-form-get-url ((base-url str) (action str) (vals (map str str)) (submit-name str) (submit-val str)) -> str
-    (let* ((bp (parse-base-url base-url)) (base (lim/lim-ka bp)) (hb (lim/lim-kd bp)) (act (w17/v17-trim action))
+    (let* ((bp (parse-base-url base-url)) (base (lim/lim-ka bp)) (act (w17/v17-trim action)) (hb (lim/lim-kd bp))
            (resolved (audit-sub-url base hb (if (fx= (len act) 0) (w17/v17-trim base-url) act))))
       (if (fx= (len resolved) 0) ""
         (let* ((clean (strip-frag-query resolved)) (qcap (_cu/imax 1 (fx- 4097 (len clean))))
@@ -222,7 +222,7 @@
              ((b1 !u8-vec) (if (fx< rx0 rx1) (blit-styled-row! buf w src bw x0 rw sy dy rx0 rx1 op) buf)))
         (blit-styled-rows! b1 w src bw bh x0 y0 rw rh cx0 cx1 (fx+ dy 1) dy1 op rad))))
   ;; True when `(a, b)` are both in `[1..hi]`.
-  (def- dims-ok? ((a i64) (b i64) (hi i64)) -> bool (and (fx> a 0) (fx<= a hi) (fx> b 0) (fx<= b hi)))
+  (def- dims-ok? ((a i64) (b i64) (hi i64)) -> bool (and (fx<= a hi) (fx> a 0) (fx> b 0) (fx<= b hi)))
   ;; `web-blit-image-px!` for callers holding a raster `ClipRect`.
   (def- web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
