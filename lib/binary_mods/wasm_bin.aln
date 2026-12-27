@@ -190,7 +190,9 @@
         ((fx< q 0) (values nil q))
         ((fx> n limit) (values nil -6))
         ((fx= n 0) (values nil q))
-        ((fx= n 1) (bind ((vt i64) (q1 i64)) (rd-valtype s q end) (if (fx< q1 0) (values nil q1) (values (list vt) q1))))
+        ((fx= n 1) (bind ((vt i64) (q1 i64)) (rd-valtype s q end)
+                     (if (fx< q1 0) (values nil q1)
+                       (values (case vt (127 '(127)) (126 '(126)) (125 '(125)) (124 '(124)) (else (list vt))) q1))))
         (t (rd-vts-loop s q end n nil)))))
 
   ;; Reads k more value types, accumulating them in reverse.

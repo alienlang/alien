@@ -612,85 +612,51 @@
        "wasm: invalid: invalid result arity (multiple results need multi-value)")
       (t (check-types m (fx+ i 1)))))
 
-  ;; Validates every import descriptor.
+  ;; Validates every import descriptor, tag type, function type index, table/memory limits, and global initializer.
   (def- check-imports ((m WasmModule) (i i64)) -> str
-    (if (fx>= i (len (wasmmodule-imports m)))
-      ""
-      (let* ((im (at (wasmmodule-imports m) i))
-             (nt (len (wasmmodule-types m)))
+    (if (fx>= i (len (wasmmodule-imports m))) ""
+      (let* ((im (at (wasmmodule-imports m) i)) (nt (len (wasmmodule-types m)))
              (e (case (wimport-kind im)
                   (0 (if (fx< (wimport-idx im) nt) "" (cat "wasm: invalid: unknown type " (str (wimport-idx im)))))
                   (1 (if (limits-ok (wimport-lim im) 4294967295) "" "wasm: invalid: size minimum must not be greater than maximum"))
                   (2 (limits-err (wimport-lim im) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
-                  (3 (cond
-                       ((fx= (wimport-vt im) 123) "wasm: unsupported: v128 global")
-                       ((and (wimport-mut im) (wasmconfig-mvp (wasmmodule-cfg m))) "wasm: invalid: mutable global import")
-                       (t "")))
+                  (3 (cond ((fx= (wimport-vt im) 123) "wasm: unsupported: v128 global")
+                           ((and (wimport-mut im) (wasmconfig-mvp (wasmmodule-cfg m))) "wasm: invalid: mutable global import") (t "")))
                   (else (tag-type-err m (wimport-idx im))))))
         (if (fx> (len e) 0) e (check-imports m (fx+ i 1))))))
-
-  ;; Diagnostic for a tag type index (unknown type or a type with results).
   (def- tag-type-err ((m WasmModule) (ti i64)) -> str
-    (cond
-      ((or (fx< ti 0) (fx>= ti (len (wasmmodule-types m)))) (cat "wasm: invalid: unknown type " (str ti)))
-      ((pairp (ftype-results (type-at m ti))) "wasm: invalid: tag type must not have results")
-      (t "")))
-
-  ;; Validates the type index of every function.
+    (cond ((or (fx< ti 0) (fx>= ti (len (wasmmodule-types m)))) (cat "wasm: invalid: unknown type " (str ti)))
+          ((pairp (ftype-results (type-at m ti))) "wasm: invalid: tag type must not have results") (t "")))
   (def- check-funcs ((m WasmModule) (i i64)) -> str
-    (cond
-      ((fx>= i (nfuncs m)) "")
-      ((fx>= (at (wasmmodule-ftypes m) i) (len (wasmmodule-types m)))
-       (cat "wasm: invalid: unknown type " (str (at (wasmmodule-ftypes m) i))))
-      (t (check-funcs m (fx+ i 1)))))
-
-  ;; Validates table and memory counts and limits.
+    (cond ((fx>= i (nfuncs m)) "")
+          ((fx>= (at (wasmmodule-ftypes m) i) (len (wasmmodule-types m))) (cat "wasm: invalid: unknown type " (str (at (wasmmodule-ftypes m) i))))
+          (t (check-funcs m (fx+ i 1)))))
   (def- check-tabmem ((m WasmModule)) -> str
     (let* ((mvp (wasmconfig-mvp (wasmmodule-cfg m))) (nt (len (wasmmodule-tables m)))
            (nm (len (wasmmodule-mems m))) (te (if (fx= nt 0) "" (tables-err m 0))))
-      (cond
-        ((and mvp (fx> nt 1)) "wasm: invalid: multiple tables")
-        ((fx> nm 1) (if mvp "wasm: invalid: multiple memories" "wasm: unsupported: multiple memories"))
-        ((fx> (len te) 0) te)
-        ((and (fx= nm 1) (not (limits-ok (at (wasmmodule-mems m) 0) 65536)))
-         (limits-err (at (wasmmodule-mems m) 0) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
-        (t ""))))
-
-  ;; First diagnostic for table limits (consistency and the 10000000-entry minimum cap), or "".
+      (cond ((and mvp (fx> nt 1)) "wasm: invalid: multiple tables")
+            ((fx> nm 1) (if mvp "wasm: invalid: multiple memories" "wasm: unsupported: multiple memories"))
+            ((fx> (len te) 0) te)
+            ((and (fx= nm 1) (not (limits-ok (at (wasmmodule-mems m) 0) 65536)))
+             (limits-err (at (wasmmodule-mems m) 0) 65536 "wasm: invalid: memory size must be at most 65536 pages (4GiB)"))
+            (t ""))))
   (def- tables-err ((m WasmModule) (i i64)) -> str
-    (if (fx>= i (len (wasmmodule-tables m)))
-      ""
+    (if (fx>= i (len (wasmmodule-tables m))) ""
       (let* ((l (at (wasmmodule-tables m) i))
              (e (limits-err l 4294967295 "wasm: invalid: table size must be at most 4294967295 elements")))
-        (cond
-          ((fx> (len e) 0) e)
-          ((fx> (wlimits-min l) 10000000) "wasm: invalid: table size must be at most 10000000 elements")
-          (t (tables-err m (fx+ i 1)))))))
-
-  ;; Validates every tag's type.
+        (cond ((fx> (len e) 0) e) ((fx> (wlimits-min l) 10000000) "wasm: invalid: table size must be at most 10000000 elements")
+              (t (tables-err m (fx+ i 1)))))))
   (def- check-tags ((m WasmModule) (i i64)) -> str
-    (if (fx>= i (len (wasmmodule-tags m)))
-      ""
-      (let ((e (tag-type-err m (at (wasmmodule-tags m) i))))
-        (if (fx> (len e) 0) e (check-tags m (fx+ i 1))))))
-
-  ;; Number of imported globals.
+    (if (fx>= i (len (wasmmodule-tags m))) ""
+      (let ((e (tag-type-err m (at (wasmmodule-tags m) i)))) (if (fx> (len e) 0) e (check-tags m (fx+ i 1))))))
   (def- nglobal-imports ((m WasmModule) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i (len (wasmmodule-globals m))) n)
-      ((wglobal-imported (at (wasmmodule-globals m) i)) (nglobal-imports m (fx+ i 1) (fx+ n 1)))
-      (t n)))
-
-  ;; Validates every global initializer (global.get sees imports in Wasm 1.0, earlier globals otherwise).
+    (cond ((fx>= i (len (wasmmodule-globals m))) n)
+          ((wglobal-imported (at (wasmmodule-globals m) i)) (nglobal-imports m (fx+ i 1) (fx+ n 1))) (t n)))
   (def- check-globals ((m WasmModule) (i i64) (nimp i64)) -> str
-    (if (fx>= i (len (wasmmodule-globals m)))
-      ""
+    (if (fx>= i (len (wasmmodule-globals m))) ""
       (let* ((g (at (wasmmodule-globals m) i))
-             (e (cond
-                  ((fx= (wglobal-vt g) 123) "wasm: unsupported: v128 global")
-                  ((wglobal-imported g) "")
-                  (t
-                  (cexpr-ok m (wglobal-init g) (wglobal-vt g) (if (wasmconfig-mvp (wasmmodule-cfg m)) nimp i))))))
+             (e (cond ((fx= (wglobal-vt g) 123) "wasm: unsupported: v128 global") ((wglobal-imported g) "")
+                      (t (cexpr-ok m (wglobal-init g) (wglobal-vt g) (if (wasmconfig-mvp (wasmmodule-cfg m)) nimp i))))))
         (if (fx> (len e) 0) e (check-globals m (fx+ i 1) nimp)))))
 
   ;; Validates one export index and mutability constraint.
@@ -906,10 +872,6 @@
   ;; Resumes an ordinary local.get inside run-hot (s32 -> s32 copy, zero masking or sign conversion).
   (defmacro push-local (fuel)
     `(hot-at (fx+ pc 2) (sput-s st sp (sref-s st (fx+ fp (cref code (fx+ pc 1))))) (fx+ sp 1) ,fuel))
-  ;; Reads a lane-aligned word directly or merges two adjacent lanes after the shared bounds check.
-  (defmacro read-word (addr)
-    `(let* ((wi (fxshr ,addr 2)) (sh (fxand ,addr 3)) (lo (i32-vec-ref mem wi)))
-       (if (fx= sh 0) (fxand lo 4294967295) (rd-lanes lo (i32-vec-ref mem (fx+ wi 1)) sh 4))))
   ;; Thin run-hot wrappers delegating call/call_indirect/return/tail-call macros to wasm_exec (keeps wasm.aln <= 2000 LOC).
   (defmacro hot-call! (f-expr ret-expr sp-in fl-expr cold-expr)
     `(hot-call-gen! run-hot st code frames tab0 mem fp dmem ,f-expr ,ret-expr ,sp-in ,fl-expr ,cold-expr))
@@ -1060,8 +1022,9 @@
           (20 (hot-kstep! (run-arx-dec-loop! st code pc fp (fx+ f1 1)) sp (hot-op20! code st pc sp fp f1 hot-at (push-local f1))))
           (21 (hot-kstep! (run-tail2-loop! st code frames pc fp (fx+ f1 1)) (fx+ fp 4) (hot-op21! code st pc sp fp f1 hot-at (push-local f1))))
           (22 (hot-op22! code st pc sp fp f1 hot-at (push-local f1)))
-          ((23 25) (hot-i64-arm! 23 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
+          (23 (hot-i64-arm! 23 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
           (24 (hot-i64-arm! 24 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
+          (25 (hot-i64-arm! 25 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
           ((26 29) (hot-i64-arm! 26 code st pc sp fp f1 hot-at nil (hot-i64-fb! t)))
           (27 (hot-i64-arm! 27 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
           (28 (hot-i64-arm! 28 code st pc sp fp f1 hot-at nil (hot-i64-fb! nil)))
@@ -1226,29 +1189,15 @@
                                        (run-mem-store-loop! mem code pc1 w0 i0 i1) (fx- fl1 (fx* stps 18))))
                           (continue-at (fx+ pc1 2) (sput-s st1 sp1 (sref-s st1 (fx+ fp1 (cref code (fx+ pc1 1))))) (fx+ sp1 1) f1)))))
                (200 (hot-op200! code st1 mem msz pc1 sp1 fp1 f1 store-at continue-at))
-               (54 (let ((ea (fx+ (sref st1 (fx- sp1 2)) (cu32 code (fx+ pc1 1)))) (v (sref st1 (fx- sp1 1))))
-                     (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                       (store-at (fx+ pc1 2) (fx- sp1 2) (store-word-fast! mem ea v) f1))))
-               (40 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
-                     (if (fx> (fx+ ea 4) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                       (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) (read-word ea)) sp1 f1))))
-               (41 (let ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))))
-                     (if (fx> (fx+ ea 8) msz) (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                       (let* ((w (fxshr ea 2)) (sh (fxand ea 3)) (l0 (i32-vec-ref mem w)) (l1 (i32-vec-ref mem (fx+ w 1)))
-                              (l2 (if (fx= sh 0) 0 (i32-vec-ref mem (fx+ w 2))))
-                              (lo (rd-lanes l0 l1 sh 4)) (hi (if (fx= sh 0) (fxand l1 4294967295) (rd-lanes l1 l2 sh 4))))
-                         (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))
-               ((44 45 46 47 48 49 50 51 52 53)
+               ((40 41 44 45 46 47 48 49 50 51 52 53)
                 (let* ((ea (fx+ (sref st1 (fx- sp1 1)) (cu32 code (fx+ pc1 1)))) (w (mem-width op)))
                   (if (fx> (fx+ ea w) msz)
                     (trap st1 mem msz f1 "wasm: trap: out of bounds memory access")
-                    (let* ((sh (fxand ea 3)) (l0 (i32-vec-ref mem (fxshr ea 2)))
-                           (l1 (if (fx> (fx+ sh w) 4) (i32-vec-ref mem (fx+ (fxshr ea 2) 1)) 0)))
-                      (bind ((nw i64) (lo i64) (hi i64)) (eval-narrow-load l0 l1 sh w op)
-                        (if (fx= nw 1)
-                          (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) lo) sp1 f1)
-                          (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1)))))))
-               ((55 58 59 60 61 62)
+                    (bind ((nw i64) (lo i64) (hi i64)) (eval-narrow-load mem ea w op)
+                      (if (fx= nw 1)
+                        (continue-at (fx+ pc1 2) (sput st1 (fx- sp1 1) lo) sp1 f1)
+                        (continue-at (fx+ pc1 2) (sput (sput st1 (fx- sp1 1) lo) sp1 hi) (fx+ sp1 1) f1))))))
+               ((54 55 58 59 60 61 62)
                 (let* ((two (or (fx= op 55) (fx>= op 60)))
                        (ea (fx+ (sref st1 (fx- sp1 (if two 3 2))) (cu32 code (fx+ pc1 1))))
                        (w (if (fx= op 55) 8 (mem-width op))))

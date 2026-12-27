@@ -88,12 +88,12 @@
   ;; once the owning node has called node-listen, its upper 16 bits are that node's incarnation creation (0 for pids
   ;; minted before node-listen and for make-pid addresses, which match any incarnation).
   (def (pid-node-field m) ((p (pid m))) -> i64
-    (let* ((s (format-sexp p)) (dot (string-find s "." 0)))
+    (let* ((s (format-sexp p)) (dot (if (fx>= (len s) 7) (bytes-find-byte s 6 46) -1)))
       (if (fx< dot 7) -1 (pid-digits s 6 dot 0))))
 
   ;; Local id L of a pid printed as #<pid:N.L> (-1 when malformed).
   (def (pid-local-id m) ((p (pid m))) -> i64
-    (let* ((s (format-sexp p)) (dot (string-find s "." 0)))
+    (let* ((s (format-sexp p)) (dot (if (fx>= (len s) 7) (bytes-find-byte s 6 46) -1)))
       (if (fx< dot 7) -1 (pid-digits s (fx+ dot 1) (fx- (len s) 1) 0))))
 
   ;; Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_spawn_link) f): the runtime links
