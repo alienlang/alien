@@ -1,6 +1,17 @@
 /* Full AMBP v1 iOS host adapter: validates candidate shadow tree before UIKit/mock mutations. */
 #ifndef ALIEN_TOUCH_IOS_RECONCILER_H
 #define ALIEN_TOUCH_IOS_RECONCILER_H
+#if defined(__has_feature)
+#if __has_feature(modules)
+#if __building_module(AlienTouchUIKit) && !defined(ALIEN_TOUCH_DEBUG) && !defined(ALIEN_TOUCH_RELEASE)
+#if !defined(DEBUG)
+#define ALIEN_TOUCH_RELEASE 1
+#elif (DEBUG + 0) == 0
+#define ALIEN_TOUCH_RELEASE 1
+#endif
+#endif
+#endif
+#endif
 
 #include "../core/am_runtime.h"
 #include "../core/am_layout_v2.h"

@@ -4,6 +4,7 @@
 (import image :as img)
 (import png :as png)
 (import result :as res)
+(import touch_native_support :only (dbm-host-alien-target))
 
 ;; Accumulate failures so an APK setup error does not hide a broken watch loop.
 (def- check ((ok bool) (label str)) -> i64 !io
@@ -47,7 +48,7 @@
 ;; Verify all portable and cross targets with their actual file formats.
 (def- native-builds ((cli str) (app str) (out str)) -> i64 (!io !fs-ro !exec)
   (let ((ndk (sh/getenv-or "ANDROID_NDK_HOME" "")))
-    (if (or (null (sh/which "clang")) (null (sh/sys-which "file")) (null (sh/sys-which "nm")))
+    (if (or (null (sh/which "clang")) (null (sh/sys-which "file")) (null (sh/which "nm")))
       (progn (print "[SKIP] CLI native cross targets: clang/file/nm not found") 0)
       (let* ((b (build cli app "aot-c11" out t))
              (macho-release (or (not (null (sh/getenv "TOUCH_LLVM_NM"))) (not (null (sh/which "llvm-nm")))
@@ -1438,6 +1439,185 @@
                                    (vec 81 76 104 85 76 98 181 149 116 185 147 115)
                                    (vec 28 138 189 31 140 191 25 77 120 34 79 121)) 0))))))
 
+;; Quoted strings in the first sources list of a SwiftPM manifest, in order.
+(def- manifest-sources ((mf str)) -> (list str)
+  (let* ((a (string-find mf "sources: [" 0))
+         (b (if (< a 0) -1 (string-find mf "]" a))))
+    (if (or (< a 0) (< b 0)) nil (quoted-loop (sub mf a b) 0 nil))))
+
+;; Collect double-quoted strings from s starting at i.
+(def- quoted-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((a (string-find s "\"" i)))
+    (if (< a 0) (reverse acc)
+      (let ((b (string-find s "\"" (+ a 1))))
+        (if (< b 0) (reverse acc) (quoted-loop s (+ b 1) (cons (sub s (+ a 1) b) acc)))))))
+
+;; Compile the Typed Alien-S leaves the iOS XCFrameworks carry, for this host.
+(def- ios-test-leaves ((dir str) (specs (list (tuple str str))) (acc (list str))) -> (list str) (!io !exec)
+  (if (null specs) (reverse acc)
+    (let* ((o (cat dir "/" (at (car specs) 1) ".o"))
+           (tgt (dbm-host-alien-target))
+           (r (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                 "--file" (at (car specs) 0) "--out-obj" o) "")))
+      (ios-test-leaves dir (cdr specs) (if (= (at r 0) 0) (cons o acc) acc)))))
+
+;; Repository paths for the C sources among manifest entries.
+(def- manifest-c-srcs ((xs (list str))) -> (list str)
+  (cond ((null xs) nil)
+        ((s/ends-with (car xs) ".c") (cons (cat "ext/touch/" (car xs)) (manifest-c-srcs (cdr xs))))
+        (t (manifest-c-srcs (cdr xs)))))
+
+;; Link an AMBC consumer from the repository manifest's own C sources and its Release define, so
+;; dropping a source from the manifest breaks this check rather than only a user's Xcode build.
+(def- ios-ambc-link-check ((out str) (published str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc0 (sh/which "clang")) (nm0 (sh/which "nm")) (cc (if (null cc0) "" cc0)) (nm (if (null nm0) "" nm0)))
+    (if (or (equal cc "") (equal nm ""))
+      (progn (print "[SKIP] CLI iOS manifest AMBC link: clang/nm not found") 0)
+      (let* ((dir (cat out "/ios_pkg_ambc")) (_ (sh/mkdir-p dir))
+             (srcs (manifest-c-srcs (manifest-sources published)))
+             (main (cat dir "/main.c"))
+             (_ (write-file main (cat "#include \"am_ios_reconciler.h\"\n#include <stdio.h>\n"
+                                      "int main(void) { printf(\"%p %p\\n\", (void *)am_ios_host_load_bytecode, "
+                                      "(void *)am_vm_invoke); return 0; }\n")))
+             (leaves (ios-test-leaves dir
+                       (list (vec "lib/touch/am_core_leaf_s.aln" "core") (vec "lib/touch/am_core_aot_leaf_s.aln" "aot")
+                             (vec "ext/touch/core/am_anim_leaf_s.aln" "anim")
+                             (vec "ext/touch/core/am_layout_leaf_s.aln" "layout")
+                             (vec "ext/touch/core/am_reconcile_leaf_s.aln" "rec")
+                             (vec "ext/touch/core/am_vm_leaf_s.aln" "vm")
+                             (vec "ext/touch/core/am_codec_leaf_s.aln" "codec")
+                             (vec "lib/touch/am_ios_leaf_s.aln" "ios")) nil))
+             (bin (cat dir "/ambc"))
+             (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
+             (argv (append (append (list cc "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios") defs)
+                           (append (cons main srcs) (append leaves (list "-lm" "-lpthread" "-o" bin)))))
+             (r (sh/exec-cmd argv ""))
+             (syms (if (= (at r 0) 0) (at (sh/exec-cmd (list nm bin) "") 1) "")))
+        (result "published iOS manifest links an AMBC consumer in Release, with no reload" r
+                (and (= (at r 0) 0) (= (len leaves) 8) (or (s/contains syms " T am_vm_invoke") (s/contains syms " T _am_vm_invoke"))
+                     (or (s/contains syms " T am_ios_host_load_bytecode") (s/contains syms " T _am_ios_host_load_bytecode"))
+                     (not (s/contains syms "am_app_hot_reload"))
+                     (not (s/contains syms "am_dev_tape"))))))))
+
+;; GCC 13 and older have no __has_feature at all, so the module check needs its own guard on a
+;; separate line. Compile the public header with GCC when it exists and reject the unguarded form.
+(def- ios-gcc-header-check ((out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((hdr (read-file "ext/touch/ios/am_ios_reconciler.h"))
+         (guarded (s/contains hdr "#if defined(__has_feature)\n#if __has_feature(modules)\n#if __building_module(AlienTouchUIKit)"))
+         (gcc (sh/which "gcc"))
+         (gnu (and (not (null gcc))
+                   (let ((v (sh/exec-cmd (list gcc "--version") "")))
+                     (and (= (at v 0) 0) (not (s/contains (at v 1) "clang")))))))
+    (if (not gnu)
+      (progn (print "[SKIP] CLI iOS public header under GCC: GNU gcc not found")
+             (check guarded "iOS public header guards __has_feature for older GCC"))
+      (let* ((src (cat out "/ios_gcc_header.c"))
+             (_ (write-file src "#include \"am_ios_reconciler.h\"\nint main(void) { return 0; }\n"))
+             (r (sh/exec-cmd (list gcc "-std=c11" "-U__has_feature" "-Iext/touch/core" "-Iext/touch/ios"
+                                   "-c" src "-o" (cat out "/ios_gcc_header.o")) ""))
+             (r2 (sh/exec-cmd (list gcc "-std=c11" "-Iext/touch/core" "-Iext/touch/ios"
+                                    "-c" src "-o" (cat out "/ios_gcc_plain.o")) "")))
+        (result "iOS public header compiles under GCC with and without __has_feature" r
+                (and guarded (= (at r 0) 0) (= (at r2 0) 0)))))))
+
+;; The Release state belongs to the module being built, not to modules being enabled. A textual
+;; include under -fmodules keeps its own state, while a module import hides reload unless DEBUG is on.
+(def- ios-module-state-check ((out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")))
+    (if (null cc)
+      (progn (print "[SKIP] CLI iOS module state: clang not found") 0)
+      (let* ((txt (cat out "/ios_textual.c")) (mod (cat out "/ios_module.m"))
+             (_ (write-file txt "#include \"am_ios_reconciler.h\"\nvoid *p = (void *)am_ios_host_hot_reload_diff;\n"))
+             (_2 (write-file mod "@import AlienTouchUIKit;\nvoid *p = (void *)am_ios_host_hot_reload_diff;\n"))
+             (base (list cc "-std=c11" "-fmodules" (cat "-fmodules-cache-path=" out "/ios_modules")
+                         "-Iext/touch/core" "-Iext/touch/ios"))
+             (mflags (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
+                           "-fmodule-map-file=ext/touch/ios/include/module.modulemap"))
+             (r-txt (sh/exec-cmd (append base (list "-DDEBUG=0" "-c" txt "-o" (cat out "/ios_textual.o"))) ""))
+             (r-rel (sh/exec-cmd (append base (append mflags (list "-DDEBUG=0" "-c" mod "-o" (cat out "/ios_mod_rel.o")))) ""))
+             (r-dbg (sh/exec-cmd (append base (append mflags (list "-DDEBUG=1" "-c" mod "-o" (cat out "/ios_mod_dbg.o")))) ""))
+             (r-empty (sh/exec-cmd (append base (append mflags (list "-DDEBUG=" "-c" mod "-o" (cat out "/ios_mod_e.o")))) "")))
+        (check (and (= (at r-txt 0) 0) (not (= (at r-rel 0) 0)) (= (at r-dbg 0) 0)
+                    (not (= (at r-empty 0) 0))
+                    (s/contains (at r-rel 2) "am_ios_host_hot_reload_diff")
+                    (s/contains (at r-empty 2) "am_ios_host_hot_reload_diff"))
+               "iOS module import hides reload in Release; textual include keeps its own state")))))
+
+;; Pin the iOS packages to what real Xcode accepts. Neither package built before: Xcode found no
+;; AlienTouchCore module in the generated one and the bridge could not see the host, while an umbrella
+;; module over core/ pulled include fragments into the published one.
+(def- ios-package-checks ((cli str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((app "examples/touch/pulse_feed.aln")
+         (plain (cat out "/ios_pkg_plain"))
+         (sized (cat out "/ios_pkg_sized"))
+         (r-plain (sh/exec-cmd (list cli "pack" app "--target" "ios" "--out" plain "--name" "PulseFeed") ""))
+         (r-sized (sh/exec-cmd (list cli "pack" app "--target" "ios" "--out" sized "--name" "PulseFeed"
+                                     "--ios-size-flags") ""))
+         (r-web (sh/exec-cmd (list cli "pack" app "--target" "web" "--out" (cat out "/ios_pkg_web")
+                                   "--ios-size-flags") ""))
+         (r-all (sh/exec-cmd (list cli "pack" app "--target" "all" "--out" (cat out "/ios_pkg_all")
+                                   "--name" "PulseFeed" "--ios-size-flags") ""))
+         (r-and (sh/exec-cmd (list cli "pack" app "--target" "android" "--out" (cat out "/ios_pkg_and")
+                                   "--ios-size-flags") ""))
+         (r-bogus (sh/exec-cmd (list cli "pack" app "--target" "bogus" "--out" (cat out "/ios_pkg_bogus")
+                                     "--ios-size-flags") ""))
+         (apkg (if (sh/file-p (cat out "/ios_pkg_all/ios/Package.swift"))
+                 (read-file (cat out "/ios_pkg_all/ios/Package.swift")) ""))
+         (sguide (if (sh/file-p (cat sized "/ios/INTEGRATION.md")) (read-file (cat sized "/ios/INTEGRATION.md")) ""))
+         (pkg (if (sh/file-p (cat plain "/ios/Package.swift")) (read-file (cat plain "/ios/Package.swift")) ""))
+         (spkg (if (sh/file-p (cat sized "/ios/Package.swift")) (read-file (cat sized "/ios/Package.swift")) ""))
+         (map-path (cat plain "/ios/Sources/AlienTouchCore/ios/module.modulemap"))
+         (mmap (if (sh/file-p map-path) (read-file map-path) ""))
+         (bridge-path (cat plain "/ios/Sources/AlienTouchSwiftUI/AMSwiftUIBridge.swift"))
+         (bridge (if (sh/file-p bridge-path) (read-file bridge-path) ""))
+         (guide (if (sh/file-p (cat plain "/ios/INTEGRATION.md")) (read-file (cat plain "/ios/INTEGRATION.md")) ""))
+         (published (read-file "ext/touch/Package.swift"))
+         (f1 (result "pack ios names the module after its target, with headers beside it" r-plain
+                     (and (= (at r-plain 0) 0)
+                          (equal mmap (cat "module AlienTouchCore {\n    header \"AMTouchConfig.h\"\n"
+                                           "    header \"AMUIKitHost.h\"\n    header \"am_ios_reconciler.h\"\n"
+                                           "    header \"AMTouchApp.h\"\n    export *\n}\n"))
+                          (s/contains (read-file (cat plain "/ios/Sources/AlienTouchCore/ios/AMTouchConfig.h"))
+                                      "#define ALIEN_TOUCH_AOT_ONLY 1")
+                          (s/contains (read-file (cat plain "/ios/Sources/AlienTouchCore/ios/AMTouchApp.h"))
+                                      "const AmAotVTable *am_aot_get_vtable(void);")
+                          (s/contains bridge "#if canImport(SwiftUI) && canImport(UIKit)\nimport AlienTouchCore\n")
+                          (s/contains pkg ".define(\"ALIEN_TOUCH_RELEASE\")")
+                          (s/contains pkg ".define(\"ALIEN_TOUCH_AOT_ONLY\")")
+                          (not (s/contains pkg "unsafeFlags")))))
+         (f2 (result "pack ios keeps the size flags opt-in, Release-only and local" r-sized
+                     (and (= (at r-sized 0) 0)
+                          (s/contains spkg ".define(\"ALIEN_TOUCH_AOT_ONLY\"), .unsafeFlags([\"-Oz\", \"-mno-outline\"], .when(configuration: .release))]")
+                          (s/contains guide "link only the `AlienTouchCore` product")
+                          (s/contains guide "GCC_OPTIMIZATION_LEVEL=z")
+                          (s/contains spkg ".define(\"ALIEN_TOUCH_RELEASE\")")
+                          (s/contains guide "@import AlienTouchCore;")
+                          (s/contains guide "'OTHER_CFLAGS=$(inherited) -mno-outline'")
+                          (s/contains sguide "already carries the benchmark's")
+                          (not (s/contains sguide "Repack with")))))
+         (f3 (result "pack rejects --ios-size-flags for a non-iOS target" r-web
+                     (and (not (= (at r-web 0) 0)) (not (sh/exists-p (cat out "/ios_pkg_web/web")))
+                          (not (= (at r-and 0) 0))
+                          (s/contains (at r-bogus 2) "unsupported --target bogus"))))
+         (f5 (result "pack --target all forwards --ios-size-flags to the iOS package" r-all
+                     (and (= (at r-all 0) 0)
+                          (s/contains apkg ".unsafeFlags([\"-Oz\", \"-mno-outline\"], .when(configuration: .release))"))))
+         (f4 (check (and (s/contains published ".define(\"ALIEN_TOUCH_RELEASE\", .when(configuration: .release))")
+                         (s/contains published ".define(\"ALIEN_TOUCH_DEBUG\", .when(configuration: .debug))")
+                         (not (s/contains published "unsafeFlags"))
+                         (not (s/contains published "publicHeadersPath: \".\""))
+                         (s/contains published "publicHeadersPath: \"ios/include\"")
+                         (s/contains published ".headerSearchPath(\"core\")")
+                         (s/contains published "dependencies: [\"AlienTouchCoreLeafS\", \"AlienTouchIosLeafS\"]")
+                         (equal (manifest-sources published)
+                                (list "core/am_ambp_stream.c" "core/am_anim.c" "core/am_codec.c" "core/am_layout.c"
+                                      "core/am_layout_v2.c" "core/am_primitives.c" "core/am_reconcile.c"
+                                      "core/am_reload.c" "core/am_runtime.c" "core/am_vm.c"
+                                      "ios/AMUIKitHost.m" "ios/am_ios_reconciler.c"))
+                         (s/contains (read-file "ext/touch/ios/am_ios_reconciler.h") "__building_module(AlienTouchUIKit)"))
+                    "published iOS package drops reload in Release and carries no unsafe flags")))
+    (+ f1 f2 f3 f5 f4 (ios-ambc-link-check out published) (ios-gcc-header-check out) (ios-module-state-check out))))
+
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((cli (cat out "/touch-cli")) (app "examples/touch/counter.aln")
@@ -1449,7 +1629,7 @@
       (let* ((b (bytecode cli app product)) (c (native-builds cli app product))
              (wa (release-wasm-a11y-check cli app product))
              (dbr (doctor-bench-replay-check cli app product)) (ao (aot-target-checks cli app product))
-             (ipd (init-pack-diag-check cli out))
+             (ipd (init-pack-diag-check cli out)) (ios (ios-package-checks cli out))
              (k (apk cli app product))
              (a (a11y-lint-checks cli app out))
              (j (if (null cc) (android-push-client-check out nil timeout) 0))
@@ -1463,7 +1643,7 @@
                      (if (= b 0) (external-reload cli app out (cat product "/reference.ambc") cc timeout) 1)
                      (multitarget-fanout cli app out timeout)
                      (smoke cli (cat out "/smoke"))))))
-        (if (= (+ b c wa dbr ao ipd k a j w vh ne photos d) 0) 0 1)))))
+        (if (= (+ b c wa dbr ao ipd ios k a j w vh ne photos d) 0) 0 1)))))
 
 ;; Accept an optional caller-owned scratch directory and bound live subprocesses.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
