@@ -365,26 +365,26 @@
                              9259542123273814144) 0)
             t (lower-token-loop s st st en))
           (lower-token-range-other s st en slen)))))
-  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) lowercase token (zero call on 8..16 B headers!).
+  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) lowercase token (dispatches other lengths straight to *-other!).
   (defmacro h3-ltok-fast-p (s st en)
     `(let* ((__s ,s) (__st ,st) (__en ,en) (__l (fx- __en __st)))
-       (if (and (fx>= __l 8) (fx<= __l 16)
-                (u64= (u64-and (u64-or (h3-ltok-raw-u64 (bytes-u64-at __s __st)) (h3-ltok-raw-u64 (bytes-u64-at __s (fx- __en 8))))
-                               9259542123273814144) 0))
-         t
-         (lower-token-range-p __s __st __en))))
-  ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2).
+       (if (and (fx>= __l 8) (fx<= __l 16))
+         (if (u64= (u64-and (u64-or (h3-ltok-raw-u64 (bytes-u64-at __s __st)) (h3-ltok-raw-u64 (bytes-u64-at __s (fx- __en 8))))
+                            9259542123273814144) 0)
+           t (lower-token-loop __s __st __st __en))
+         (lower-token-range-other __s __st __en __l))))
+  ;; True iff field name is a connection-specific HTTP/1.1 header forbidden in HTTP/3 (RFC 9114 4.2; length-guarded!).
   (def- h3-conn-hdr-forbidden-p ((name str) (val str)) -> bool
-    (if (fx= (len name) 0)
-      nil
-      (let ((b0 (byte name 0)))
-        (case b0
-          (99 (equal name "connection"))
-          (116 (or (equal name "transfer-encoding")
-                   (and (equal name "te") (not (equal val "trailers")))))
-          (117 (equal name "upgrade"))
-          (107 (equal name "keep-alive"))
-          (112 (equal name "proxy-connection"))
+    (let ((n (len name)))
+      (if (fx= n 0)
+        nil
+        (case (byte name 0)
+          (99 (and (fx= n 10) (equal name "connection")))
+          (116 (or (and (fx= n 17) (equal name "transfer-encoding"))
+                   (and (fx= n 2) (fx= (bytes-u16-at name 0) 25972) (not (equal val "trailers")))))
+          (117 (and (fx= n 7) (equal name "upgrade")))
+          (107 (and (fx= n 10) (equal name "keep-alive")))
+          (112 (and (fx= n 16) (equal name "proxy-connection")))
           (t nil)))))
   ;; Scalar tail for h3-val-swar-loop when range < 8 B or overlapping tail hits HTAB.
   (def- h3-val-tail ((s str) (i i64) (en i64)) -> bool
@@ -431,15 +431,17 @@
                               9259542123273814144) 0)
              t (h3-val-swar-loop s st st en))
            (h3-field-val-range-other s st en slen))))))
-  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) RFC 9110 field value (zero call on 8..16 B values!).
+  ;; Inline 8..16 B SWAR fast path for caller-validated [st, en) RFC 9110 field value (dispatches other lengths straight to *-other!).
   (defmacro h3-val-fast-p (s st en)
     `(let* ((__s ,s) (__st ,st) (__en ,en) (__l (fx- __en __st)))
-       (if (and (fx>= __l 8) (fx<= __l 16)
-                (fx> (byte __s __st) 32) (fx> (byte __s (fx- __en 1)) 32)
-                (u64= (u64-and (u64-or (h3-val-raw-u64 (bytes-u64-at __s __st)) (h3-val-raw-u64 (bytes-u64-at __s (fx- __en 8))))
-                               9259542123273814144) 0))
-         t
-         (h3-field-val-range-p __s __st __en))))
+       (cond
+         ((fx<= __l 0) t)
+         ((or (fx<= (byte __s __st) 32) (fx<= (byte __s (fx- __en 1)) 32)) nil)
+         ((and (fx>= __l 8) (fx<= __l 16))
+          (if (u64= (u64-and (u64-or (h3-val-raw-u64 (bytes-u64-at __s __st)) (h3-val-raw-u64 (bytes-u64-at __s (fx- __en 8))))
+                             9259542123273814144) 0)
+            t (h3-val-swar-loop __s __st __st __en)))
+         (t (h3-field-val-range-other __s __st __en __l)))))
   ;; True iff s is one of the five valid HTTP/3 pseudo-header names (cold helper keeping qpack-decode-loop compact).
   (def- h3-pseudo-name-p ((s str)) -> bool
     (or (equal s ":status") (equal s ":method") (equal s ":scheme") (equal s ":authority") (equal s ":path")))
@@ -600,169 +602,152 @@
               (let ((hs (qpack-decode-loop block 2 0 0 nil)))
                 (if (null hs) (qpack-decode-slow block 2 0 0 nil) (res/Ok hs))))
             (res/Err (abi/net-err-proto)))))))
-  ;; O(1) length-dispatched static exact/name match for pseudo-headers (':') and 'a' names.
-  (def- find-static-colon-a ((name str) (val str) (b0 i64) (kl i64)) -> i64
+  ;; O(1) pure-fx length+word-dispatched static exact/name match for pseudo-headers (':') and 'a' names (zero rt_b_equal on hot paths!).
+  (def- find-static-colon-a ((name str) (val str) (b0 i64) (kl i64) (vl i64)) -> i64
     (if (fx= b0 58)
       (case kl
-        (5 (if (equal name ":path") (if (equal val "/") 1 -3) -1))
+        (5 (if (and (fx= (bytes-u32-at name 0) 1952542778) (fx= (byte name 4) 104)) (if (and (fx= vl 1) (fx= (byte val 0) 47)) 1 -3) -1))
         (7
          (case (byte name 2)
-           (101 (if (equal name ":method")
-                  (cond ((equal val "GET") 17) ((equal val "POST") 20) ((equal val "HEAD") 18)
-                        ((equal val "OPTIONS") 19) ((equal val "PUT") 21) ((equal val "DELETE") 16)
-                        ((equal val "CONNECT") 15) (t -19))
-                  -1))
-           (116 (if (equal name ":status")
-                  (cond ((equal val "200") 25) ((equal val "304") 26) ((equal val "404") 27)
-                        ((equal val "503") 28) ((equal val "103") 24) ((equal val "100") 63)
-                        ((equal val "204") 64) ((equal val "206") 65) ((equal val "302") 66)
-                        ((equal val "400") 67) ((equal val "403") 68) ((equal val "421") 69)
-                        ((equal val "425") 70) ((equal val "500") 71) (t -27))
-                  -1))
-           (99 (if (equal name ":scheme") (cond ((equal val "https") 23) ((equal val "http") 22) (t -25)) -1))
+           (101 (if (and (fx= (bytes-u32-at name 0) 1952804154) (fx= (bytes-u32-at name 3) 1685022836))
+                  (case vl
+                    (3 (let ((w (fxor (bytes-u16-at val 0) (fxshl (byte val 2) 16)))) (cond ((fx= w 5522759) 17) ((fx= w 5526864) 21) (t -19))))
+                    (4 (let ((w (bytes-u32-at val 0))) (cond ((fx= w 1414745936) 20) ((fx= w 1145128264) 18) (t -19))))
+                    (6 (if (and (fx= (bytes-u32-at val 0) 1162626372) (fx= (bytes-u32-at val 2) 1163150668)) 16 -19))
+                    (7 (cond ((and (fx= (bytes-u32-at val 0) 1230262351) (fx= (bytes-u32-at val 3) 1397641033)) 19)
+                             ((and (fx= (bytes-u32-at val 0) 1313754947) (fx= (bytes-u32-at val 3) 1413694798)) 15) (t -19)))
+                    (t -19)) -1))
+           (116 (if (and (fx= (bytes-u32-at name 0) 1635021626) (fx= (bytes-u32-at name 3) 1937077345))
+                  (if (not (fx= vl 3)) -27
+                    (case (fxor (bytes-u16-at val 0) (fxshl (byte val 2) 16))
+                      (3158066 25) (3420211 26) (3420212 27) (3354677 28) (3354673 24) (3158065 63) (3420210 64)
+                      (3551282 65) (3289139 66) (3158068 67) (3354676 68) (3224116 69) (3486260 70) (3158069 71) (t -27))) -1))
+           (99 (if (and (fx= (bytes-u32-at name 0) 1751348026) (fx= (bytes-u32-at name 3) 1701668200))
+                 (cond ((and (fx= vl 5) (fx= (bytes-u32-at val 0) 1886680168) (fx= (byte val 4) 115)) 23)
+                       ((and (fx= vl 4) (fx= (bytes-u32-at val 0) 1886680168)) 22) (t -25)) -1))
            (t -1)))
-        (10 (if (equal name ":authority") (if (equal val "") 0 -2) -1))
+        (10 (if (and (fx= (bytes-u32-at name 0) 1953849658) (fx= (bytes-u32-at name 4) 1769107304) (fx= (bytes-u16-at name 8) 31092))
+              (if (fx= vl 0) 0 -2) -1))
         (t -1))
       (case kl
-        (3 (if (and (equal name "age") (equal val "0")) 2 -1))
-        (6 (if (equal name "accept")
-             (cond ((equal val "*/*") 29) ((equal val "application/dns-message") 30) (t -31))
-             -1))
-        (7 (if (and (equal name "alt-svc") (equal val "clear")) 83 -1))
-        (13
-         (cond
-           ((equal name "authorization") (if (equal val "") 84 -86))
-           ((and (equal name "accept-ranges") (equal val "bytes")) 32)
-           (t -1)))
-        (15
-         (cond
-           ((equal name "accept-encoding") (if (equal val "gzip, deflate, br") 31 -33))
-           ((equal name "accept-language") (if (equal val "") 72 -74))
-           (t -1)))
-        (27 (if (and (equal name "access-control-allow-origin") (equal val "*")) 35 -1))
-        (28
-         (cond
-           ((equal name "access-control-allow-headers")
-            (cond ((equal val "cache-control") 33) ((equal val "content-type") 34) ((equal val "*") 75) (t -1)))
-           ((equal name "access-control-allow-methods")
-            (cond ((equal val "get") 76) ((equal val "get, post, options") 77) ((equal val "options") 78) (t -1)))
-           (t -1)))
-        (29
-         (cond
-           ((and (equal name "access-control-expose-headers") (equal val "content-length")) 79)
-           ((equal name "access-control-request-method")
-            (cond ((equal val "get") 81) ((equal val "post") 82) (t -1)))
-           (t -1)))
-        (30 (if (and (equal name "access-control-request-headers") (equal val "content-type")) 80 -1))
+        (3 (if (and (fx= vl 1) (fx= (byte val 0) 48) (equal name "age")) 2 -1))
+        (6 (if (and (fx= (bytes-u32-at name 0) 1701012321) (fx= (bytes-u16-at name 4) 29808))
+             (cond ((and (fx= vl 3) (fx= (fxor (bytes-u16-at val 0) (fxshl (byte val 2) 16)) 2764586)) 29)
+                   ((and (fx= vl 23) (equal val "application/dns-message")) 30) (t -31)) -1))
+        (7 (if (and (fx= vl 5) (equal name "alt-svc") (equal val "clear")) 83 -1))
+        (13 (cond ((and (fx= (bytes-u32-at name 0) 1752462689) (fx= (bytes-u32-at name 4) 2053730927)
+                        (fx= (bytes-u32-at name 8) 1869182049) (fx= (byte name 12) 110)) (if (fx= vl 0) 84 -86))
+                  ((and (fx= vl 5) (equal name "accept-ranges") (equal val "bytes")) 32) (t -1)))
+        (15 (cond ((and (fx= (bytes-u32-at name 0) 1701012321) (fx= (bytes-u32-at name 4) 1697477744)
+                        (fx= (bytes-u32-at name 8) 1685021550) (fx= (bytes-u32-at name 11) 1735289188))
+                   (if (and (fx= vl 17) (equal val "gzip, deflate, br")) 31 -33))
+                  ((and (fx= (bytes-u32-at name 0) 1701012321) (fx= (bytes-u32-at name 4) 1814918256)
+                        (fx= (bytes-u32-at name 8) 1969712737) (fx= (bytes-u32-at name 11) 1701273973)) (if (fx= vl 0) 72 -74))
+                  (t -1)))
+        (27 (if (and (fx= vl 1) (fx= (byte val 0) 42) (equal name "access-control-allow-origin")) 35 -1))
+        (28 (cond ((equal name "access-control-allow-headers")
+                   (cond ((and (fx= vl 13) (equal val "cache-control")) 33) ((and (fx= vl 12) (equal val "content-type")) 34)
+                         ((and (fx= vl 1) (fx= (byte val 0) 42)) 75) (t -1)))
+                  ((equal name "access-control-allow-methods")
+                   (cond ((and (fx= vl 3) (equal val "get")) 76) ((and (fx= vl 18) (equal val "get, post, options")) 77)
+                         ((and (fx= vl 7) (equal val "options")) 78) (t -1))) (t -1)))
+        (29 (cond ((and (fx= vl 14) (equal name "access-control-expose-headers") (equal val "content-length")) 79)
+                  ((equal name "access-control-request-method")
+                   (cond ((and (fx= vl 3) (equal val "get")) 81) ((and (fx= vl 4) (equal val "post")) 82) (t -1))) (t -1)))
+        (30 (if (and (fx= vl 12) (equal name "access-control-request-headers") (equal val "content-type")) 80 -1))
         (32 (if (equal name "access-control-allow-credentials")
-              (cond ((equal val "FALSE") 73) ((equal val "TRUE") 74) (t -1))
-              -1))
+              (cond ((and (fx= vl 5) (equal val "FALSE")) 73) ((and (fx= vl 4) (equal val "TRUE")) 74) (t -1)) -1))
         (t -1))))
-  ;; O(1) length-dispatched static exact/name match for 'c'..'r' names (>= 0 exact, <= -2 name-only, -1 miss).
-  (def- find-static-c-to-r ((name str) (val str) (b0 i64) (kl i64)) -> i64
+  ;; O(1) pure-fx length+word-dispatched static exact/name match for 'c'..'r' names (>= 0 exact, <= -2 name-only, -1 miss).
+  (def- find-static-c-to-r ((name str) (val str) (b0 i64) (kl i64) (vl i64)) -> i64
     (case b0
       (99
        (case kl
-         (6 (if (equal name "cookie") (if (equal val "") 5 -7) -1))
-         (12 (if (equal name "content-type")
-               (cond ((equal val "application/json") 46) ((equal val "text/plain") 53)
-                     ((equal val "text/html; charset=utf-8") 52) ((equal val "text/css") 51)
-                     ((equal val "application/javascript") 45) ((equal val "image/png") 50)
-                     ((equal val "image/jpeg") 49) ((equal val "image/gif") 48)
-                     ((equal val "text/plain;charset=utf-8") 54)
-                     ((equal val "application/dns-message") 44)
-                     ((equal val "application/x-www-form-urlencoded") 47) (t -48))
-               -1))
-         (13 (if (equal name "cache-control")
-               (cond ((equal val "no-store") 40) ((equal val "no-cache") 39)
-                     ((equal val "max-age=0") 36) ((equal val "max-age=2592000") 37)
-                     ((equal val "max-age=604800") 38) ((equal val "public, max-age=31536000") 41)
-                     (t -38))
-               -1))
-         (14 (if (equal name "content-length") (if (equal val "0") 4 -6) -1))
+         (6 (if (and (fx= (bytes-u32-at name 0) 1802465123) (fx= (bytes-u16-at name 4) 25961)) (if (fx= vl 0) 5 -7) -1))
+         (12 (if (and (fx= (bytes-u32-at name 0) 1953394531) (fx= (bytes-u32-at name 4) 762605157) (fx= (bytes-u32-at name 8) 1701869940))
+               (case vl
+                 (8 (if (and (fx= (bytes-u32-at val 0) 1954047348) (fx= (bytes-u32-at val 4) 1936941871)) 51 -48))
+                 (9 (cond ((and (fx= (bytes-u32-at val 0) 1734438249) (fx= (bytes-u32-at val 4) 1852845925) (fx= (byte val 8) 103)) 50)
+                          ((and (fx= (bytes-u32-at val 0) 1734438249) (fx= (bytes-u32-at val 4) 1768370021) (fx= (byte val 8) 102)) 48) (t -48)))
+                 (10 (cond ((and (fx= (bytes-u32-at val 0) 1954047348) (fx= (bytes-u32-at val 4) 1634496559) (fx= (bytes-u16-at val 8) 28265)) 53)
+                           ((and (fx= (bytes-u32-at val 0) 1734438249) (fx= (bytes-u32-at val 4) 1886007141) (fx= (bytes-u16-at val 8) 26469)) 49) (t -48)))
+                 (16 (if (and (fx= (bytes-u32-at val 0) 1819308129) (fx= (bytes-u32-at val 4) 1952539497)
+                              (fx= (bytes-u32-at val 8) 795766633) (fx= (bytes-u32-at val 12) 1852797802)) 46 -48))
+                 (22 (if (equal val "application/javascript") 45 -48))
+                 (23 (if (equal val "application/dns-message") 44 -48))
+                 (24 (cond ((equal val "text/html; charset=utf-8") 52) ((equal val "text/plain;charset=utf-8") 54) (t -48)))
+                 (33 (if (equal val "application/x-www-form-urlencoded") 47 -48))
+                 (t -48)) -1))
+         (13 (if (and (fx= (bytes-u32-at name 0) 1751343459) (fx= (bytes-u32-at name 4) 1868770661)
+                      (fx= (bytes-u32-at name 8) 1869771886) (fx= (byte name 12) 108))
+               (case vl
+                 (8 (cond ((and (fx= (bytes-u32-at val 0) 1932357486) (fx= (bytes-u32-at val 4) 1701998452)) 40)
+                          ((and (fx= (bytes-u32-at val 0) 1663922030) (fx= (bytes-u32-at val 4) 1701340001)) 39) (t -38)))
+                 (9 (if (and (fx= (bytes-u32-at val 0) 762863981) (fx= (bytes-u32-at val 4) 1030055777) (fx= (byte val 8) 48)) 36 -38))
+                 (14 (if (equal val "max-age=604800") 38 -38))
+                 (15 (if (equal val "max-age=2592000") 37 -38))
+                 (24 (if (equal val "public, max-age=31536000") 41 -38))
+                 (t -38)) -1))
+         (14 (if (and (fx= (bytes-u32-at name 0) 1953394531) (fx= (bytes-u32-at name 4) 762605157)
+                      (fx= (bytes-u32-at name 8) 1735288172) (fx= (bytes-u16-at name 12) 26740))
+               (if (and (fx= vl 1) (fx= (byte val 0) 48)) 4 -6) -1))
          (16 (if (equal name "content-encoding")
-               (cond ((equal val "gzip") 43) ((equal val "br") 42) (t -1))
-               -1))
-         (19 (if (and (equal name "content-disposition") (equal val "")) 3 -1))
-         (23 (if (and (equal name "content-security-policy")
-                      (equal val "script-src 'none'; object-src 'none'; base-uri 'none'")) 85 -1))
+               (cond ((and (fx= vl 4) (fx= (bytes-u32-at val 0) 1885960807)) 43) ((and (fx= vl 2) (fx= (bytes-u16-at val 0) 29282)) 42) (t -1)) -1))
+         (19 (if (and (fx= vl 0) (equal name "content-disposition")) 3 -1))
+         (23 (if (and (fx= vl 53) (equal name "content-security-policy") (equal val "script-src 'none'; object-src 'none'; base-uri 'none'")) 85 -1))
          (t -1)))
-      (100 (if (and (fx= kl 4) (equal name "date")) (if (equal val "") 6 -8) -1))
-      (101
-       (case kl
-         (4 (if (equal name "etag") (if (equal val "") 7 -9) -1))
-         (9 (if (and (equal name "expect-ct") (equal val "")) 87 -1))
-         (10 (if (and (equal name "early-data") (equal val "1")) 86 -1))
-         (t -1)))
-      (102 (if (and (fx= kl 9) (equal name "forwarded") (equal val "")) 88 -1))
-      (105
-       (case kl
-         (8 (if (and (equal name "if-range") (equal val "")) 89 -1))
-         (13 (if (and (equal name "if-none-match") (equal val "")) 9 -1))
-         (17 (if (and (equal name "if-modified-since") (equal val "")) 8 -1))
-         (t -1)))
-      (108
-       (case kl
-         (4 (if (and (equal name "link") (equal val "")) 11 -1))
-         (8 (if (and (equal name "location") (equal val "")) 12 -1))
-         (13 (if (and (equal name "last-modified") (equal val "")) 10 -1))
-         (t -1)))
-      (111 (if (and (fx= kl 6) (equal name "origin") (equal val "")) 90 -1))
-      (112 (if (and (fx= kl 7) (equal name "purpose") (equal val "prefetch")) 91 -1))
-      (114
-       (case kl
-         (5 (if (and (equal name "range") (equal val "bytes=0-")) 55 -1))
-         (7 (if (and (equal name "referer") (equal val "")) 13 -1))
-         (t -1)))
+      (100 (if (and (fx= kl 4) (fx= (bytes-u32-at name 0) 1702125924)) (if (fx= vl 0) 6 -8) -1))
+      (101 (case kl (4 (if (fx= (bytes-u32-at name 0) 1734440037) (if (fx= vl 0) 7 -9) -1))
+                    (9 (if (and (fx= vl 0) (equal name "expect-ct")) 87 -1))
+                    (10 (if (and (fx= vl 1) (fx= (byte val 0) 49) (equal name "early-data")) 86 -1)) (t -1)))
+      (102 (if (and (fx= kl 9) (fx= vl 0) (equal name "forwarded")) 88 -1))
+      (105 (case kl (8 (if (and (fx= vl 0) (equal name "if-range")) 89 -1))
+                    (13 (if (and (fx= vl 0) (equal name "if-none-match")) 9 -1))
+                    (17 (if (and (fx= vl 0) (equal name "if-modified-since")) 8 -1)) (t -1)))
+      (108 (case kl (4 (if (and (fx= vl 0) (equal name "link")) 11 -1))
+                    (8 (if (and (fx= vl 0) (equal name "location")) 12 -1))
+                    (13 (if (and (fx= vl 0) (equal name "last-modified")) 10 -1)) (t -1)))
+      (111 (if (and (fx= kl 6) (fx= vl 0) (equal name "origin")) 90 -1))
+      (112 (if (and (fx= kl 7) (fx= vl 8) (equal name "purpose") (equal val "prefetch")) 91 -1))
+      (114 (case kl (5 (if (and (fx= vl 8) (equal name "range") (equal val "bytes=0-")) 55 -1))
+                    (7 (if (and (fx= vl 0) (equal name "referer")) 13 -1)) (t -1)))
       (t -1)))
-  ;; O(1) length-dispatched static exact/name match for 's'..'x' names (>= 0 exact, <= -2 name-only, -1 miss).
-  (def- find-static-s-to-x ((name str) (val str) (b0 i64) (kl i64)) -> i64
+  ;; O(1) pure-fx length+word-dispatched static exact/name match for 's'..'x' names (>= 0 exact, <= -2 name-only, -1 miss).
+  (def- find-static-s-to-x ((name str) (val str) (b0 i64) (kl i64) (vl i64)) -> i64
     (case b0
-      (115
-       (case kl
-         (6 (if (equal name "server") (if (equal val "") 92 -94) -1))
-         (10 (if (equal name "set-cookie") (if (equal val "") 14 -16) -1))
-         (25 (if (equal name "strict-transport-security")
-               (cond ((equal val "max-age=31536000") 56)
-                     ((equal val "max-age=31536000; includesubdomains") 57)
-                     ((equal val "max-age=31536000; includesubdomains; preload") 58) (t -1))
-               -1))
-         (t -1)))
-      (116 (if (and (fx= kl 19) (equal name "timing-allow-origin") (equal val "*")) 93 -1))
-      (117
-       (case kl
-         (10 (if (equal name "user-agent") (if (equal val "") 95 -97) -1))
-         (25 (if (and (equal name "upgrade-insecure-requests") (equal val "1")) 94 -1))
-         (t -1)))
-      (118
-       (if (and (fx= kl 4) (equal name "vary"))
-         (cond ((equal val "accept-encoding") 59) ((equal val "origin") 60) (t -61))
-         -1))
-      (120
-       (if (or (fx< kl 15) (not (fx= (byte name 1) 45)))
-         -1
-         (case kl
-           (15 (cond
-                 ((equal name "x-forwarded-for") (if (equal val "") 96 -98))
-                 ((equal name "x-frame-options")
-                  (cond ((equal val "deny") 97) ((equal val "sameorigin") 98) (t -1)))
-                 (t -1)))
-           (16 (if (and (equal name "x-xss-protection") (equal val "1; mode=block")) 62 -1))
-           (22 (if (and (equal name "x-content-type-options") (equal val "nosniff")) 61 -1))
-           (t -1))))
+      (115 (case kl
+             (6 (if (and (fx= (bytes-u32-at name 0) 1987208563) (fx= (bytes-u16-at name 4) 29285)) (if (fx= vl 0) 92 -94) -1))
+             (10 (if (and (fx= (bytes-u32-at name 0) 762602867) (fx= (bytes-u32-at name 4) 1802465123)
+                          (fx= (bytes-u16-at name 8) 25961)) (if (fx= vl 0) 14 -16) -1))
+             (25 (if (equal name "strict-transport-security")
+                   (case vl (16 (if (equal val "max-age=31536000") 56 -1))
+                            (35 (if (equal val "max-age=31536000; includesubdomains") 57 -1))
+                            (44 (if (equal val "max-age=31536000; includesubdomains; preload") 58 -1)) (t -1)) -1))
+             (t -1)))
+      (116 (if (and (fx= kl 19) (fx= vl 1) (fx= (byte val 0) 42) (equal name "timing-allow-origin")) 93 -1))
+      (117 (case kl
+             (10 (if (and (fx= (bytes-u32-at name 0) 1919251317) (fx= (bytes-u32-at name 4) 1701273901)
+                          (fx= (bytes-u16-at name 8) 29806)) (if (fx= vl 0) 95 -97) -1))
+             (25 (if (and (fx= vl 1) (fx= (byte val 0) 49) (equal name "upgrade-insecure-requests")) 94 -1)) (t -1)))
+      (118 (if (and (fx= kl 4) (fx= (bytes-u32-at name 0) 2037539190))
+             (cond ((and (fx= vl 15) (equal val "accept-encoding")) 59) ((and (fx= vl 6) (equal val "origin")) 60) (t -61)) -1))
+      (120 (if (or (fx< kl 15) (not (fx= (byte name 1) 45))) -1
+             (case kl
+               (15 (cond ((equal name "x-forwarded-for") (if (fx= vl 0) 96 -98))
+                         ((equal name "x-frame-options")
+                          (cond ((and (fx= vl 4) (equal val "deny")) 97) ((and (fx= vl 10) (equal val "sameorigin")) 98) (t -1))) (t -1)))
+               (16 (if (and (fx= vl 13) (equal name "x-xss-protection") (equal val "1; mode=block")) 62 -1))
+               (22 (if (and (fx= vl 7) (equal name "x-content-type-options") (equal val "nosniff")) 61 -1)) (t -1))))
       (t -1)))
   ;; Single-dispatch O(1) static table exact/name lookup: >= 0 exact idx, <= -2 name-only (-(r+2)), -1 miss.
-  (def- find-static-match ((name str) (val str) (b0 i64) (kl i64)) -> i64
+  (def- find-static-match ((name str) (val str) (b0 i64) (kl i64) (vl i64)) -> i64
     (cond
       ((fx= b0 120)
-       (if (or (and (fx= kl 15) (fx= (byte name 2) 102))
-               (and (fx= kl 16) (fx= (byte name 2) 120))
-               (and (fx= kl 22) (fx= (byte name 2) 99)))
-         (find-static-s-to-x name val b0 kl)
-         -1))
-      ((or (fx= b0 58) (fx= b0 97)) (find-static-colon-a name val b0 kl))
-      ((fx<= b0 114) (find-static-c-to-r name val b0 kl))
-      (t (find-static-s-to-x name val b0 kl))))
+       (if (or (and (fx= kl 15) (fx= (byte name 2) 102)) (and (fx= kl 16) (fx= (byte name 2) 120)) (and (fx= kl 22) (fx= (byte name 2) 99)))
+         (find-static-s-to-x name val b0 kl vl) -1))
+      ((or (fx= b0 58) (fx= b0 97)) (find-static-colon-a name val b0 kl vl))
+      ((fx<= b0 114) (find-static-c-to-r name val b0 kl vl))
+      (t (find-static-s-to-x name val b0 kl vl))))
   ;; Validate and encode HTTP/3 header lines incrementally into !strbuf (512B initial cap avoids realloc; inline literal guard).
   (def- qpack-encode-loop ((hs (list (pair str str))) (cnt i64) (dec-bytes i64) (sb !strbuf)) -> (res/Result str str)
     (cond
@@ -777,7 +762,7 @@
                (res/Err "ERR_ARG")
                (let* ((nb0 (byte k 0))
                       (ndec (fx+ dec-bytes (fx+ 32 (fx+ kl vl))))
-                      (sm (find-static-match k v nb0 kl)))
+                      (sm (find-static-match k v nb0 kl vl)))
                  (cond
                    ((fx>= sm 0)
                     (if (fx> ndec 65536)

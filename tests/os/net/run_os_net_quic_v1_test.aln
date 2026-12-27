@@ -1358,6 +1358,19 @@
               ((res/Ok c2) (open-close-bidi-loop c2 port auth (fx- rem 1) (fx+ t0 1)))))))))))
 
 ;; 3-LLM Adversarial Audit Regressions for QUIC v1 & HTTP/3 (Opus B-H1/B-M1/A-M1, Neon B1/B2/B3/A3, Codex A4/A5/B2/B6).
+;; Verifies all 99 RFC 9204 QPACK static table entries (0..98) encode to their exact 3B/4B static indexed block.
+(def- qpack-all-99-indexed-p ((idx i64)) -> bool
+  (if (fx>= idx 99) t
+    (let ((ep (h3/os-net-h3-qpack-static-get idx)))
+      (if (null ep) nil
+        (match (h3/os-net-h3-qpack-encode-static (list ep))
+          ((res/Err _) nil)
+          ((res/Ok blk)
+           (let ((want (if (fx< idx 63)
+                         (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte (fx+ 192 idx)))
+                         (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte (fx- idx 63))))))
+             (if (equal blk want) (qpack-all-99-indexed-p (fx+ idx 1)) nil))))))))
+
 (def- test-3llm-quic-h3-regressions ((ok bool)) -> bool !io
   (let* ((port (make-mock-quic-port "ALN3DCID" "" "" "h3" t))
          (auth (qv1/make-quicauthctx 1 1 1 0 1 1))
@@ -1419,8 +1432,8 @@
          (vlq-neg (h3/os-net-h3-vlq-decode "A" -1))
          (ok (chk (and (res/err-p h3-over) (res/err-p h3-trunc) (res/ok-p h3-ok)
                        (res/ok-p huff-dec) (equal (res/ok-val huff-dec) (list (cons ":status" "200") (cons "server" "a")))
-                       (res/err-p enc-bad) (res/err-p enc-crlf) (null vlq-neg))
-                  "3-LLM (H3): Content-Length fin/overrun, static Huffman QPACK, encode validation & neg VLQ off" ok))
+                       (res/err-p enc-bad) (res/err-p enc-crlf) (null vlq-neg) (qpack-all-99-indexed-p 0))
+                  "3-LLM (H3): Content-Length fin/overrun, static Huffman QPACK, 99/99 static table encode & neg VLQ off" ok))
          ;; 8. v2 3-LLM Audit Regressions:
          ;;    (a) H3 HEAD response with Content-Length > 0 + FIN succeeds; HEAD+trailers & 204+CL rejected (RFC 9110 §9.3.2/§8.6)
          (h3-hd-ad (res/ok-val (h3/os-net-h3-admit-stream-opts h3-0 0 t)))

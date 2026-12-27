@@ -336,13 +336,15 @@
             (t (values -1 0)))
           (if (or (fx< val 0) (fx>= j1 end))
             (values -1 0 0 0)
-            (let* ((n1 (fx+ n 1))
-                   (nw0 (cond ((fx= n 0) (fxshl val 16)) ((fx= n 1) (fxor w0 val)) (t w0)))
-                   (nw1 (cond ((fx= n 2) (fxshl val 16)) ((fx= n 3) (fxor w1 val)) (t w1))))
-              (cond
-                ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 nw1))
-                ((fx< n1 4) (v6-pre4 s j1 end n1 nw0 nw1))
-                (t (v6-scan-loop s j1 end 4 (fxshr nw0 16) (fxor (fxshl (fxand nw0 65535) 32) nw1))))))))))
+            (let ((n1 (fx+ n 1)))
+              (if (fx< n 2)
+                (let ((nw0 (if (fx= n 0) (fxshl val 16) (fxor w0 val))))
+                  (if (fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 nw0 w1) (v6-pre4 s j1 end n1 nw0 w1)))
+                (let ((nw1 (if (fx= n 2) (fxshl val 16) (fxor w1 val))))
+                  (cond
+                    ((fx= (byte s j1) 58) (v6-gap4 s (fx+ j1 1) end n1 w0 nw1))
+                    ((fx< n1 4) (v6-pre4 s j1 end n1 w0 nw1))
+                    (t (v6-scan-loop s j1 end 4 (fxshr w0 16) (fxor (fxshl (fxand w0 65535) 32) nw1))))))))))))
   ;; Parse IPv6 span s[lo..hi) (2 <= hi-lo <= 45) in registers with zero heap allocs (non-inlined to keep hot caller compact).
   (def- v6-parse-regs ((s str) (lo i64) (hi i64)) -> (values i64 i64 i64 i64)
     (cond
@@ -1197,23 +1199,26 @@
                       (nxt (if (fx= (fxand (fxshr wd (fx- 31 (fxand p 31))) 1) 0) lo (i32-vec-ref tab (fx+ off 6)))))
                  (if (fx= nxt 2147483647) (fx- (i32-vec-ref tab (fx+ off 8)) 1)
                    (flat-v6-dir tab disp nxt w0 w1)))))))))
+  ;; Match IPv6 flat node prefix words against (w0..w3) up to prefix length p (non-inlined so flat-v6-loop keeps GP pressure <= 6).
+  (def- flat-v6-ok? ((tab i32-vec) (off i64) (p i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> bool
+    (if (fx< (i32-vec-len tab) 0) (flat-v6-ok? tab off p w0 w1 w2 w3)
+      (let ((t0 (fxand (i32-vec-ref tab off) 4294967295)))
+        (cond
+          ((fx<= p 32) (fx= (fxshr (fxxor t0 w0) (fx- 32 p)) 0))
+          ((not (fx= t0 w0)) nil)
+          (t (let ((t1 (fxand (i32-vec-ref tab (fx+ off 1)) 4294967295)))
+               (cond
+                 ((fx<= p 64) (fx= (fxshr (fxxor t1 w1) (fx- 64 p)) 0))
+                 ((not (fx= t1 w1)) nil)
+                 (t (let ((t2 (fxand (i32-vec-ref tab (fx+ off 2)) 4294967295)))
+                      (cond
+                        ((fx<= p 96) (fx= (fxshr (fxxor t2 w2) (fx- 96 p)) 0))
+                        ((not (fx= t2 w2)) nil)
+                        (t (fx= (fxshr (fxxor (fxand (i32-vec-ref tab (fx+ off 3)) 4294967295) w3) (fx- 128 p)) 0))))))))))))
   ;; Indirect-route IPv6 multi-bit Patricia LPM loop for payloads outside [-1..2147483646] (zero struct reloads -> ACR-clean!).
   (def- flat-v6-loop ((tab i32-vec) (disp i32-vec) (routes i64-vec) (off i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
-    (let* ((p (i32-vec-ref tab (fx+ off 4)))
-           (ok (cond
-                 ((fx<= p 32) (fx= (fxshr (fxand (fxxor (i32-vec-ref tab off) w0) 4294967295) (fx- 32 p)) 0))
-                 ((fx<= p 64)
-                  (and (fx= (fxand (i32-vec-ref tab off) 4294967295) w0)
-                       (fx= (fxshr (fxand (fxxor (i32-vec-ref tab (fx+ off 1)) w1) 4294967295) (fx- 64 p)) 0)))
-                 ((fx<= p 96)
-                  (and (fx= (fxand (i32-vec-ref tab off) 4294967295) w0)
-                       (fx= (fxand (i32-vec-ref tab (fx+ off 1)) 4294967295) w1)
-                       (fx= (fxshr (fxand (fxxor (i32-vec-ref tab (fx+ off 2)) w2) 4294967295) (fx- 96 p)) 0)))
-                 (t (and (fx= (fxand (i32-vec-ref tab off) 4294967295) w0)
-                         (fx= (fxand (i32-vec-ref tab (fx+ off 1)) 4294967295) w1)
-                         (fx= (fxand (i32-vec-ref tab (fx+ off 2)) 4294967295) w2)
-                         (fx= (fxshr (fxand (fxxor (i32-vec-ref tab (fx+ off 3)) w3) 4294967295) (fx- 128 p)) 0))))))
-      (if (not ok)
+    (let ((p (i32-vec-ref tab (fx+ off 4))))
+      (if (not (flat-v6-ok? tab off p w0 w1 w2 w3))
         (i64-vec-ref routes (i32-vec-ref tab (fx+ off 7)))
         (let ((lo (i32-vec-ref tab (fx+ off 5))))
           (cond
@@ -1236,10 +1241,11 @@
 
   ;; Zero-alloc IPv6 lookup on a compiled LpmFlat table (5-GP-arg zero-TLS-spill fast path for max prefix <= 64).
   (def lpm-flat-lookup-v6 ((f LpmFlat) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> i64
-    (let ((r6 (lpmflat-r6 f)) (u0 (fxand w0 4294967295)) (u1 (fxand w1 4294967295)))
+    (let ((r6 (lpmflat-r6 f)))
       (if (fx= (i64-vec-len r6) 0)
-        (flat-v6-dir (lpmflat-v6 f) (lpmflat-d6 f) 0 u0 u1)
-        (flat-v6-loop (lpmflat-v6 f) (lpmflat-d6 f) r6 0 u0 u1 (fxand w2 4294967295) (fxand w3 4294967295)))))
+        (flat-v6-dir (lpmflat-v6 f) (lpmflat-d6 f) 0 (fxand w0 4294967295) (fxand w1 4294967295))
+        (flat-v6-loop (lpmflat-v6 f) (lpmflat-d6 f) r6 0 (fxand w0 4294967295) (fxand w1 4294967295)
+          (fxand w2 4294967295) (fxand w3 4294967295)))))
 
   ;; Longest-prefix match with at most one visit per bit; None on a miss, Some even for nil (zero alloc on hits).
   (def (lpm-lookup a) ((trie (LpmTrie a)) (addr IpAddr)) -> (res/Option a)
