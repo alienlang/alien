@@ -625,12 +625,11 @@
              (hi i64 (umulh mn k)) (lo i64 (* mn k))
              (elig i64 (if (and (= hi 0) (u>= lo 134217728) (u<= lo 4398046511104)) 1 0))
              (small i64 (if (and (= hi 0) (u<= lo 250000000000)) 1 0))
-             (med i64 (if (and (= hi 0) (u<= lo 2500000000000)) 1 0))
              (skip_cl i64 (if (or (!= (bit-and flags 1) 0)
                                   (and (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0))) 1 0)))
         (field-put! LtPlainCfg eligible out 0 elig)
         (field-put! LtPlainCfg batch_reps out 0 (if (!= small 0) 4 1))
-        (field-put! LtPlainCfg n_samples out 0 (if (!= med 0) 3 1))
+        (field-put! LtPlainCfg n_samples out 0 (if (!= small 0) 3 1))
         (field-put! LtPlainCfg skip_classic out 0 skip_cl)
         (return elig)))
 

@@ -18,8 +18,8 @@
 
 ;; Check all 22 standalone specializations and the combined module for sm_90a.
 (def- sm_90a! () -> bool
-  (kernel! "sm_90a" "bf16" "bf16" 0 "alien_sm90a_grouped_gemm_bf16_bf16" 216064 228976
-           "56dfd792a454c993ce9f498bcb9e7f781e1fb38f40aea55ca61611919a64a9c3")
+  (kernel! "sm_90a" "bf16" "bf16" 0 "alien_sm90a_grouped_gemm_bf16_bf16" 216064 230195
+           "e4112c684f14507d69eb9ad21c0178c3a83bda895fa51f70fef168e65576eab2")
   (kernel! "sm_90a" "bf16" "bf16" 64 "alien_sm90a_jag_attn_fwd_bf16_bf16_d64" 33792 50784
            "79d369a342f889c6666a1add35914e390f7247971acc2b640e9ee06b8f923795")
   (kernel! "sm_90a" "bf16" "bf16" 128 "alien_sm90a_jag_attn_fwd_bf16_bf16_d128" 230400 271507
@@ -28,8 +28,8 @@
            "37d2a161d4829e40f88c69ff67d10bc932e46874630b6524564a54b739a375e2")
   (kernel! "sm_90a" "bf16" "bf16" 256 "alien_sm90a_jag_attn_fwd_bf16_bf16_d256" 132096 92210
            "b5563b24a712f70b93e771b94afc192b04a2238814a7237838c35960efe80daa")
-  (kernel! "sm_90a" "bf16" "e4m3" 0 "alien_sm90a_grouped_gemm_bf16_e4m3" 216064 224861
-           "f6a917d1098eabfb6eec75210f6d375b1fba7759d681f633bc9940d463abea6b")
+  (kernel! "sm_90a" "bf16" "e4m3" 0 "alien_sm90a_grouped_gemm_bf16_e4m3" 216064 225943
+           "3f2855c8635e49fe3c498f22f9dafbf17ff8a66be317758f3f1011a4389c3c23")
   (kernel! "sm_90a" "bf16" "e4m3" 64 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d64" 33792 50992
            "7abdd0a61f8e9ef3503a06b729171c41429e595d96c181db242ea06cd1efc16f")
   (kernel! "sm_90a" "bf16" "e4m3" 128 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d128" 230400 272687
@@ -38,32 +38,32 @@
            "e79c0dc6057b21fa6218d4666bef3bdeda8af3c5975e80a7e30497ae76a4d931")
   (kernel! "sm_90a" "bf16" "e4m3" 256 "alien_sm90a_jag_attn_fwd_bf16_e4m3_d256" 132096 93042
            "098ff09e3e03c6e02d2c673d49e06e13de16d800f176ab65c630712b8ce3a670")
-  (kernel! "sm_90a" "bf16" "f32" 0 "alien_sm90a_grouped_gemm_bf16_f32" 216064 218876
-           "765b7f875a7ef72ee13da3656229ff5f370cc52681e59de44f4797358820eb15")
-  (kernel! "sm_90a" "e4m3" "bf16" 0 "alien_sm90a_grouped_gemm_e4m3_bf16" 216064 228931
-           "4d0795e4dd14e350e240ea5bb48135471afb29f7b9925408ece78745ad72d667")
+  (kernel! "sm_90a" "bf16" "f32" 0 "alien_sm90a_grouped_gemm_bf16_f32" 216064 219958
+           "359ac68bc90b01b3d60958239616f3a2c3a622f22280e6e3a8a3bcae006d3015")
+  (kernel! "sm_90a" "e4m3" "bf16" 0 "alien_sm90a_grouped_gemm_e4m3_bf16" 216064 230150
+           "37a610d02896ad02bd500dc848a3323cbbfe94a2dc9b3753e9fd38de1661d600")
   (kernel! "sm_90a" "e4m3" "bf16" 64 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d64" 21504 64590
            "05abc7cd23f340db4254e27be29731b2b4c56b38b8dd610febc9b4113c3bf280")
   (kernel! "sm_90a" "e4m3" "bf16" 128 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d128" 148480 249948
-           "02cd76a48574d8cd0c06c0d4c9fb5cebba926337b9bbd7db299cb7d96ca92e5b")
+           "936afc4773d8eb231ee67b839465a4e2793e4c94fe3a5f46daa32564fcb77945")
   (kernel! "sm_90a" "e4m3" "bf16" 192 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d192" 54272 117511
            "d52ec291d0dc84bd97374f9ab27aeff7fda6cf6cbf395109339fb14f686028f2")
   (kernel! "sm_90a" "e4m3" "bf16" 256 "alien_sm90a_jag_attn_fwd_e4m3_bf16_d256" 70656 143975
            "bf4a0c688f58c27cc14810354d12af39fe978bfb81fe5ba7f857e7ef8255deb2")
-  (kernel! "sm_90a" "e4m3" "e4m3" 0 "alien_sm90a_grouped_gemm_e4m3_e4m3" 216064 224816
-           "ec9e3441b82f79315569144de262f29fa8e940575b856cca434542aaab4ef7f6")
+  (kernel! "sm_90a" "e4m3" "e4m3" 0 "alien_sm90a_grouped_gemm_e4m3_e4m3" 216064 225898
+           "aa3c2ad6c8551a60b96709536e37eef79f80cd335edba1c54d36d9c23730b806")
   (kernel! "sm_90a" "e4m3" "e4m3" 64 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d64" 21504 64798
            "34d59520b9c498d46e41652823f08b2b915f1995ffbefc402f75758dc6544517")
   (kernel! "sm_90a" "e4m3" "e4m3" 128 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d128" 148480 251128
-           "c9e79eb6de70d380ded61e21f15d70731d8e653b63e4b1a04923859348417411")
+           "c182a192b25a9f6c9a7c39442cdd843d8e6315afd96901b8b7cf92fa28f21651")
   (kernel! "sm_90a" "e4m3" "e4m3" 192 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d192" 54272 118135
            "cc4c9a6119d0b7ff49b11aa586df4ec8bbc2f5c122f6e030dca2433a0073e5fe")
   (kernel! "sm_90a" "e4m3" "e4m3" 256 "alien_sm90a_jag_attn_fwd_e4m3_e4m3_d256" 70656 144807
            "0d028ffe8a3a86d93800d60a86ab9d3137f87610ac0300e7da75fe34bd270c44")
-  (kernel! "sm_90a" "e4m3" "f32" 0 "alien_sm90a_grouped_gemm_e4m3_f32" 216064 218831
-           "9cb8bf33e4cb29d51fef988c2442c9763aac61396fc6d34ec0db6cefdddbec27")
-  (exact! "sm_90a bundle" (w/bundle "sm_90a") 2766794
-          "3ad96b9640962daa0795b6bbdb13bacc45b8f62e52a02cd7fdb2dac4e2f4acbe"))
+  (kernel! "sm_90a" "e4m3" "f32" 0 "alien_sm90a_grouped_gemm_e4m3_f32" 216064 219913
+           "9b12041fdf09e2602ecc68b782cc1e42fad05c9a89a4b2fb6cf336084addb994")
+  (exact! "sm_90a bundle" (w/bundle "sm_90a") 2772478
+          "5914f54c2f6768edfe7fa045c907993d371619161bf41a1c21a52a3ea601138d"))
 
 ;; Check all 22 standalone specializations and the combined module for sm_89.
 (def- sm_89! () -> bool
