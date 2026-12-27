@@ -1,14 +1,25 @@
 ;;; lib/jpeg_thumb_geom.aln -- Pure scalar JPEG scaled-IDCT thumbnail geometry and progressive peak admission (P20..P21).
-;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero imports, shared by jpeg and media_tile.
+;;; Zero imports, shared by jpeg and media_tile. Scale and admission arithmetic is Lean-extractable.
 
 (module jpeg_thumb_geom
-  (export jpeg-scale-ok? jpeg-scaled-dim
+  (export jpeg-scale-ok? jpeg-scaled-dim jpeg-scaled-color-layout?
           jpeg-thumb-fit-w jpeg-thumb-fit-h jpeg-thumb-fit-dims
           jpeg-choose-scale tile-jpeg-scratch-bytes tile-prog-work-ok?)
 
   ;; True iff scale is a valid IJG reduced-IDCT divisor in {1, 2, 4, 8}.
   (def jpeg-scale-ok? ((scale i64)) -> bool
     (or (fx= scale 1) (fx= scale 2) (fx= scale 4) (fx= scale 8)))
+
+  ;; Tests exact luma-to-chroma ratios and the interleaved MCU block cap for three components.
+  (def jpeg-scaled-color-layout? ((hs i64-vec) (vs i64-vec)) -> bool
+    (and (fx>= (len hs) 3) (fx>= (len vs) 3)
+         (let ((hy (i64-vec-ref hs 0)) (vy (i64-vec-ref vs 0))
+               (hc (i64-vec-ref hs 1)) (vc (i64-vec-ref vs 1)))
+           (and (fx>= hc 1) (fx>= vc 1) (fx>= hy hc) (fx>= vy vc) (fx<= hy 4) (fx<= vy 4)
+                (fx= hc (i64-vec-ref hs 2)) (fx= vc (i64-vec-ref vs 2))
+                (fx<= (fx+ (fx* hy vy) (fx* 2 (fx* hc vc))) 10)
+                (or (fx= hy hc) (fx= hy (fx* 2 hc)) (and (fx= vy vc) (fx= hy (fx* 4 hc))))
+                (or (fx= vy vc) (fx= vy (fx* 2 vc)))))))
 
   ;; Scaled JPEG output dimension ceil(dim / scale) for 1 <= dim <= 65535 and scale in {1, 2, 4, 8}.
   (def jpeg-scaled-dim ((dim i64) (scale i64)) -> i64

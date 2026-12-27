@@ -1697,17 +1697,6 @@
 
   ;; Region SOF admission, SOF layout probe, and progressive SOF2 region parse
 
-  ;; True iff component layout is in the 6-layout scaled-IDCT allowlist: gray, 4:4:4, 4:2:0, 4:2:2, 4:4:0, or 4:1:1.
-  (def- fast-scaled-layout-3? ((nf i64) (hs i64-vec) (vs i64-vec)) -> bool
-    (cond
-      ((fx= nf 1) t)
-      ((fx= nf 3)
-       (let ((h0 (i64-vec-ref hs 0)) (v0 (i64-vec-ref vs 0)))
-         (and (chroma-1x1? hs vs)
-              (or (and (fx= v0 1) (or (fx= h0 1) (fx= h0 2) (fx= h0 4)))
-                  (and (fx= v0 2) (or (fx= h0 1) (fx= h0 2)))))))
-      (t nil)))
-
   ;; Sums total padded blocks across components 0..nf-1 while verifying per-component i32-vec word caps (<= 134,217,724).
   (def- check-comp-words-sum ((i i64) (nf i64) (prog bool) (hs i64-vec) (vs i64-vec)
                               (mcols i64) (mrows i64) (acc i64)) -> (res/Result i64 str)
@@ -1778,7 +1767,9 @@
              (let* ((nf (jpegst-ncomp st)) (prog (st-prog st))
                     (hs (jpegst-comp-h st)) (vs (jpegst-comp-v st))
                     (mcols (jpegst-mcu-cols st)) (mrows (jpegst-mcu-rows st))
-                    (fast? (and (fast-scaled-layout-3? nf hs vs)
+                    (fast? (and (or (fx= nf 1)
+                                    (and (fx= nf 3) (or (not prog) (chroma-1x1? hs vs))
+                                         (jtg/jpeg-scaled-color-layout? hs vs)))
                                 (or prog (fx= mk 217) (probe-sos-std-single? data n p1 st)))))
                (match (check-comp-words-sum 0 nf prog hs vs mcols mrows 0)
                  ((res/Err e) (jerr e))

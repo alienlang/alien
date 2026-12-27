@@ -45,6 +45,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   pinned file can't land without a regenerated manifest, outer pin and normative design hash. The manifest's rows must match the
   runner's import closure, and pull requests are judged as merged. Capability enforcement also keeps the no-OpenAI Tier 3 review
   panel.
+- Baseline JPEG scaled decode now handles equivalent sampling ratios, including ffmpeg's 4:4:4 and 4:2:2 output.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and
