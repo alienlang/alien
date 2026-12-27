@@ -27,10 +27,9 @@
 ;;;   6. Fail-closed trusted-ref pinning (`--trusted-ref`, defaulting to `origin/main`, zero silent fallback to
 ;;;      candidate code!), external 4-binary toolchain isolation (`ALIEN_TRUSTED_BIN_DIR`), and hook-disabled
 ;;;      env-isolated detached-worktree checks (`env -u` over all `git rev-parse --local-env-vars`)
-;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges):
-;;;      unified 4-family allowlist {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) +
-;;;      fail-closed Tiered 3 / 2 / 1 path classification (Tier 3: >=3 designated panel families;
-;;;      Tier 2: >=2 distinct families; Tier 1: >=1 family) + exact `(0C/0H/0M[/<N>L])`
+;;;   7. Strict per-trailer git `Reviewed-By:` validation on every introduced commit (including merges): unified 4-family allowlist
+;;;      {Gemini:1, Claude:2, OpenAI:4, Muse:8} (exact bare `muse` only) + fail-closed Tiered 3 / 2 / 1 path classification (>=3 designated
+;;;      panel, >=2 distinct or >=1 families) + exact `(0C/0H/0M[/<N>L])`. Every push also checks `Co-authored-by:` (pre_push/coauthor.aln)
 ;;;   8. Targeted zero-Lean extraction-drift enforcement (`bench/verify/check-lean-extraction.aln`) whenever any
 ;;;      extracted .aln source, *Extracted.lean, *roots*.txt, check-*-extraction.aln, or tools/lean/** changes
 ;;;      (zero overhead on non-verified pushes; opt-in --verify-affected-lean or ALIEN_PRE_PUSH_VERIFY_LEAN=1)
@@ -53,6 +52,7 @@
 (import perf_guard_tradeoff :as pgt)
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
+(import pre_push.coauthor :as coa)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
         (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
@@ -2137,7 +2137,7 @@
                        (tr-meta (vec nil nil nil nil (make-map) "" (pgv/empty-cat-bkts) trusted-sha nil))
                        ;; A topic keeps the splits it named in earlier pushes, so there the density check hears about every commit that main lacks.
                        (tr-r (read-trailers (list head-sha (cat "^" base0)) "")) (tr-d (if (or require-ff (equal base0 trusted-sha)) tr-r (read-trailers (list head-sha (cat "^" trusted-sha)) "dir-density-revert")))
-                       (e3c (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b)))
+                       (e3c (coa/coauthor-errs (list head-sha (cat "^" base0)) (if (and (at tr-r 0) (at tr-d 0)) e3b (cons "cannot read the commit trailers (fail-closed)" e3b))))
                        (pbs0 (put (make-map) trusted-sha (vec trusted-has-tf (if trusted-has-tf trusted-sha "") pol tight0)))
                        (r-mv (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "log" "--format=" "--raw" "--no-abbrev" "--no-renames" "--diff-merges=first-parent" "-z" rng) ""))
                        (allow-mv (and (fx= (at r-mv 0) 0) (not (range-modifies-existing-p (parse-raw-diff-z (split-nul (at r-rw 1)) nil)))
@@ -2963,7 +2963,7 @@
          (f8 (st-chk-review-policy ns rs f6))
          (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8b)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln and its two perf_guard_* modules) runs `--self-test` without `tools/scripts/perf_guard/`.
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its two perf_guard_* modules and pre_push/coauthor.aln) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
@@ -2972,11 +2972,11 @@
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln") ""))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict}, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/coauthor, no perf_guard/) passes --self-test" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)

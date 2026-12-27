@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move and OS D2 checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2 and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -31,8 +31,10 @@
         (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
 
 ;; Command of a case. Normally the gate with its arguments. `("hook" BASE)` feeds the real pre-push hook one update of main,
-;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, and `("same" ARG...)` compares the
-;; output of a run that restarts itself with one that need not.
+;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
+;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
+;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
+;; line feeds and printable ASCII, and with 98 when a line about a co-author has more than 120 characters.
 (def- case-argv ((td str) (gate (list str)) (args (list str))) -> (list str)
   (cond
     ((equal (car args) "hook")
@@ -40,6 +42,12 @@
     ((equal (car args) "cache") (cons "/usr/bin/env" (cons (cat "ALIEN_SCRIPT_CACHE=" td "/.git/release=trial") (append gate (cdr args)))))
     ((equal (car args) "same")
      (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
+             (append gate (cdr args))))
+    ((equal (car args) "env") (cons "/usr/bin/env" (cons (cadr args) (append gate (cddr args)))))
+    ((equal (car args) "plain")
+     (append (list "/bin/sh" "-c" (cat "f=.git/plain; r=0; \"$@\" > $f 2>&1 || r=$?; sed \"s/$(git rev-parse HEAD^)/PARENT-ID/\" $f; "
+                                       "[ -z \"$(LC_ALL=C tr -d '\\n -~' < $f | od -An -tx1)\" ] || { echo unprintable output; r=99; }; "
+                                       "! LC_ALL=C grep Co-authored-by $f | LC_ALL=C grep -Eq '.{121}' || { echo long line; r=98; }; exit $r") "sh")
              (append gate (cdr args))))
     (t (append gate args))))
 
@@ -287,13 +295,143 @@
     (vec "the same branch passes as a topic" "true" (topic "m49") 0 "0 violations")
     (vec "no variable turns a topic push into a pull request" "new m0; echo x > full/x; ci a" (topic "m49") 1 "full has 51 files, limit 50")))
 
+;; The `Co-authored-by:` footer check. Topic pushes skip the review check, so these cases show that this one stands alone.
+;; `co FORMAT` commits exactly the message that printf makes from FORMAT. `raw HEADERS FORMAT` writes the commit object itself,
+;; with extra headers, because `git commit` recodes invalid UTF-8 and refuses NUL bytes.
+(def- coauthor-cases () -> (list any)
+  (let ((co (cat "new m0; co() { printf \"$1\" | g commit -q --allow-empty --cleanup=verbatim -F -; }; "
+                 "raw() { w='T <1+t@users.noreply.github.com> 1 +0000'; { printf \"tree %s\\nparent %s\\nauthor $w\\ncommitter $w\\n\" \"$(g rev-parse 'm0^{tree}')\" \"$(g rev-parse m0)\"; "
+                 "printf \"$1\"; echo; printf \"$2\"; } > .git/raw; g reset -q --soft \"$(g hash-object -t commit -w --literally .git/raw)\"; }; ")))
+    (list
+      (vec "the bot co-author passes" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\n'") (topic "m0") 0 "0 violations")
+      (vec "several distinct co-authors pass" (cat co "co 'f\\n\\nCo-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>\\nCo-authored-by: Yariv <12111+yariv@users.noreply.github.com>\\nCo-Authored-By: J. Doe-Roe <foo_bar-1.c@mail.example.org>\\n'") (topic "m0") 0 "0 violations")
+      (vec "names with an apostrophe or other letters pass" (cat co "co \"f\\n\\nCo-authored-by: O'Connor <o.c+1@meta.com>\\nCo-authored-by: Jos\\303\\251 Garc\\303\\255a <j@example.com>\\nCo-authored-by: \\345\\261\\261\\347\\224\\260 \\360\\240\\256\\267 <y@example.com>\\n\"") (topic "m0") 0 "0 violations")
+      (vec "a commit without a co-author passes" (cat co "co 'f\\n\\nbody\\n'") (topic "m0") 0 "0 violations")
+      (vec "a malformed co-author in prose is no trailer" (cat co "co 'f\\n\\nCo-authored-by: garbage\\n\\nMore text.\\n\\nCo-authored-by: A <a@example.com>\\n'") (topic "m0") 0 "0 violations")
+      (vec "nor is one in a last paragraph that Git reads as prose" (cat co "co 'f\\n\\nThis text mentions\\nCo-authored-by: garbage\\n'") (topic "m0") 0 "0 violations")
+      (vec "nor one in the subject" (cat co "co 'Co-authored-by: garbage\\n'") (topic "m0") 0 "0 violations")
+      (vec "values that differ only in case are distinct" (cat co "co 'f\\n\\nCo-authored-by: Alice <a@example.com>\\nCo-authored-by: alice <a@example.com>\\n'") (topic "m0") 0 "0 violations")
+      (vec "two commits may name the same co-author" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com>\\n'; co 'g\\n\\nCo-authored-by: A <a@example.com>\\n'") (topic "m0") 0 "0 violations")
+      (vec "a malformed co-author below the base is not checked" (cat co "co 'f\\n\\nCo-authored-by: garbage\\n'; g tag -f cobase; co 'g\\n'") (topic "cobase") 0 "0 violations")
+      (vec "a co-author with no address fails" (cat co "co 'f\\n\\nCo-authored-by: Alice\\n'") (topic "m0") 1 "Co-authored-by: malformed value: Alice")
+      (vec "a co-author with no name fails" (cat co "co 'f\\n\\nCo-authored-by: <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: <a@example.com>")
+      (vec "a co-author with no value fails" (cat co "co 'f\\n\\nCo-authored-by:\\n'") (topic "m0") 1 "Co-authored-by: malformed value:")
+      (vec "a co-author with text after the address fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com>,\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@example.com>,")
+      (vec "a co-author with no closing > fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@example.com")
+      (vec "a co-author with no @ fails" (cat co "co 'f\\n\\nCo-authored-by: A <example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <example.com>")
+      (vec "a co-author with two @ fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@b.c@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@b.c@example.com>")
+      (vec "a co-author with no local part fails" (cat co "co 'f\\n\\nCo-authored-by: A <@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <@example.com>")
+      (vec "a co-author with no dot in the domain fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@localhost>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@localhost>")
+      (vec "a co-author with an empty domain label fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example..com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@example..com>")
+      (vec "a co-author with a space in the address fails" (cat co "co 'f\\n\\nCo-authored-by: A <a @example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a @example.com>")
+      (vec "a co-author with two addresses fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@b.co> <b@b.co>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@b.co> <b@b.co>")
+      (vec "a co-author with a nested bracket fails" (cat co "co 'f\\n\\nCo-authored-by: A <<a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <<a@example.com>")
+      (vec "a co-author with no space before the address fails" (cat co "co 'f\\n\\nCo-authored-by: Al<a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: Al<a@example.com>")
+      (vec "a co-author with two spaces before the address fails" (cat co "co 'f\\n\\nCo-authored-by: A  <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A  <a@example.com>")
+      (vec "a co-author with no space after the colon fails" (cat co "co 'f\\n\\nCo-authored-by:Al <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value:Al <a@example.com>")
+      (vec "a co-author with two spaces after the colon fails" (cat co "co 'f\\n\\nCo-authored-by:  A <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value:  A <a@example.com>")
+      (vec "a co-author with a quoted name fails" (cat co "co 'f\\n\\nCo-authored-by: \"Alice\" <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: \"Alice\" <a@example.com>")
+      (vec "a co-author with a comma in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A, B <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A, B <a@example.com>")
+      (vec "a co-author with a semicolon in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A; B <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A; B <a@example.com>")
+      (vec "a co-author with a colon in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A: B <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A: B <a@example.com>")
+      (vec "a co-author with a backtick in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A` <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A` <a@example.com>")
+      (vec "a co-author with a > in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A> <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A> <a@example.com>")
+      (vec "a co-author with a quoted local part fails" (cat co "co 'f\\n\\nCo-authored-by: A <\"a\"@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <\"a\"@example.com>")
+      (vec "a co-author with a comma in the address fails" (cat co "co 'f\\n\\nCo-authored-by: A <a,b@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a,b@example.com>")
+      (vec "a co-author with parentheses in the address fails" (cat co "co 'f\\n\\nCo-authored-by: A <a(b)@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a(b)@example.com>")
+      (vec "a co-author with a leading dot fails" (cat co "co 'f\\n\\nCo-authored-by: A <.a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <.a@example.com>")
+      (vec "a co-author with a final dot fails" (cat co "co 'f\\n\\nCo-authored-by: A <a.@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a.@example.com>")
+      (vec "a co-author with two dots fails" (cat co "co 'f\\n\\nCo-authored-by: A <a..b@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a..b@example.com>")
+      (vec "a co-author with other brackets fails" (cat co "co 'f\\n\\nCo-authored-by: A <a[x]@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a[x]@example.com>")
+      (vec "a co-author with [bot] inside the local part fails" (cat co "co 'f\\n\\nCo-authored-by: A <a[bot]b@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a[bot]b@example.com>")
+      (vec "a co-author with only [bot] fails" (cat co "co 'f\\n\\nCo-authored-by: A <[bot]@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <[bot]@example.com>")
+      (vec "a co-author with an underscore in the domain fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@ex_ample.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@ex_ample.com>")
+      (vec "a co-author with a leading hyphen in the domain fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@-example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@-example.com>")
+      (vec "a co-author with a final hyphen in the domain fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example-.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@example-.com>")
+      (vec "a co-author with a final dot in the domain fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com.>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A <a@example.com.>")
+      (vec "a co-author with a backslash in the name fails" (cat co "co 'f\\n\\nCo-authored-by: A\\\\B <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: A\\\\B <a@example.com>")
+      (vec "a raw C1 byte in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\233 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\x9b <a@b.co>")
+      (vec "a raw C1 byte in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\233@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\x9b@b.co>")
+      (vec "U+009B in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\302\\233 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc2\\x9b <a@b.co>")
+      (vec "U+009B in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\302\\233@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xc2\\x9b@b.co>")
+      (vec "U+0080 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\302\\200 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc2\\x80 <a@b.co>")
+      (vec "U+0085 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\302\\205 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc2\\x85 <a@b.co>")
+      (vec "U+0085 in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\302\\205@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xc2\\x85@b.co>")
+      (vec "an invalid byte in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\377 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xff <a@b.co>")
+      (vec "an invalid byte in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\377@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xff@b.co>")
+      (vec "a no-break space in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\302\\240 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc2\\xa0 <a@b.co>")
+      (vec "a no-break space in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\302\\240@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xc2\\xa0@b.co>")
+      (vec "a zero-width space in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\213 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\x8b <a@b.co>")
+      (vec "a zero-width space in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\342\\200\\213@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xe2\\x80\\x8b@b.co>")
+      (vec "a direction override in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\256 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\xae <a@b.co>")
+      (vec "a direction override in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <a\\342\\200\\256@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <a\\xe2\\x80\\xae@b.co>")
+      (vec "a letter outside ASCII in the address fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A <\\303\\251@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A <\\xc3\\xa9@b.co>")
+      (vec "a truncated sequence in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\303 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc3 <a@b.co>")
+      (vec "an overlong sequence in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\300\\257 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc0\\xaf <a@b.co>")
+      (vec "a surrogate in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\355\\240\\200 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xed\\xa0\\x80 <a@b.co>")
+      (vec "U+00AD in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\302\\255 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xc2\\xad <a@b.co>")
+      (vec "U+034F in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\315\\217 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xcd\\x8f <a@b.co>")
+      (vec "U+061C in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\330\\234 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xd8\\x9c <a@b.co>")
+      (vec "U+1680 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\341\\232\\200 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe1\\x9a\\x80 <a@b.co>")
+      (vec "U+180E in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\341\\240\\216 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe1\\xa0\\x8e <a@b.co>")
+      (vec "U+2000 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\200 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\x80 <a@b.co>")
+      (vec "U+200F in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\217 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\x8f <a@b.co>")
+      (vec "U+2028 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\250 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\xa8 <a@b.co>")
+      (vec "U+202F in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\200\\257 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x80\\xaf <a@b.co>")
+      (vec "U+205F in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\201\\237 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x81\\x9f <a@b.co>")
+      (vec "U+206F in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\342\\201\\257 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe2\\x81\\xaf <a@b.co>")
+      (vec "U+3000 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\343\\200\\200 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xe3\\x80\\x80 <a@b.co>")
+      (vec "U+FEFF in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\357\\273\\277 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xef\\xbb\\xbf <a@b.co>")
+      (vec "U+FFF0 in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\357\\277\\260 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xef\\xbf\\xb0 <a@b.co>")
+      (vec "U+FFFF in the name fails" (cat co "raw '' 'f\\n\\nCo-authored-by: A\\357\\277\\277 <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: A\\xef\\xbf\\xbf <a@b.co>")
+      (vec "the neighbors of the hidden characters pass" (cat co "co 'f\\n\\nCo-authored-by: A\\302\\241\\302\\256\\315\\220\\330\\233\\341\\232\\201\\341\\240\\217\\341\\277\\277\\342\\200\\220\\342\\200\\247\\342\\200\\260\\342\\201\\236\\342\\201\\260\\343\\200\\201\\357\\273\\276\\357\\274\\200\\357\\277\\257\\360\\220\\200\\200 <a@b.co>\\n'") (topic "m0") 0 "0 violations")
+      (vec "one malformed co-author among valid ones fails" (cat co "co 'f\\n\\nReviewed-by: x\\nCo-authored-by: A <a@example.com>\\nco-authored-BY: bad\\nCo-authored-by: B <b@example.com>\\n'") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "so does one in a footer that Git finds among other lines" (cat co "co 'f\\n\\nSigned-off-by: A <a@example.com>\\nother text\\nCo-authored-by: bad\\n\\n# note\\n'") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "and one below a divider line" (cat co "co 'f\\n\\nx\\n---\\ny\\n\\nCo-authored-by: bad\\n'") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "an earlier commit of the push is checked too, and named" (cat co "co 'e\\n\\nCo-authored-by: A <a@example.com>\\n'; co 'f\\n\\nCo-authored-by: bad\\n'; co 'g\\n'") (cons "plain" (topic "m0")) 1 "commit PARENT-ID: Co-authored-by: malformed value: bad")
+      (vec "a folded co-author fails" (cat co "co 'f\\n\\nCo-authored-by: A\\n <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: folded value: A\\n <a@example.com>")
+      (vec "so does one folded after a complete value" (cat co "co 'f\\n\\nCo-authored-by: A <a@b.co>\\n\\tx\\n# note\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: folded value: A <a@b.co>\\n\\tx")
+      (vec "and one continued by a line that starts with a carriage return" (cat co "co 'f\\n\\nCo-authored-by: A <a@b.co>\\n\\rx\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: folded value: A <a@b.co>\\n\\rx")
+      (vec "a tab after the colon fails" (cat co "co 'f\\n\\nCo-authored-by:\\tA <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte:\\tA <a@example.com>")
+      (vec "a tab before the colon fails" (cat co "co 'f\\n\\nCo-authored-by\\t: A <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte:\\t: A <a@example.com>")
+      (vec "a space before the colon fails" (cat co "co 'f\\n\\nCo-authored-by : A <a@b.co>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: space before colon: : A <a@b.co>")
+      (vec "a trailing carriage return fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com>\\r\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: A <a@example.com>\\r")
+      (vec "a vertical tab fails" (cat co "co 'f\\n\\nCo-authored-by: A\\013 <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: A\\x0b <a@example.com>")
+      (vec "a form feed fails" (cat co "co 'f\\n\\nCo-authored-by: A\\014 <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: A\\x0c <a@example.com>")
+      (vec "a delete byte fails" (cat co "co 'f\\n\\nCo-authored-by: A\\177 <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: A\\x7f <a@example.com>")
+      (vec "an escape sequence fails" (cat co "co 'f\\n\\nCo-authored-by: A\\033[2J <a@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: A\\x1b[2J <a@example.com>")
+      (vec "a value that just fits is shown whole" (cat co "co 'f\\n\\nCo-authored-by: 00000000000000000000000000000\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: 00000000000000000000000000000
+")
+      (vec "a longer one is cut" (cat co "co 'f\\n\\nCo-authored-by: 000000000000000000000000000000\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: 00000000000000000000000000...
+")
+      (vec "a very long one too" (cat co "co \"f\\n\\nCo-authored-by: $(printf '%05000d' 0)\\n\"") (cons "plain" (topic "m0")) 1 "Co-authored-by: malformed value: 00000000000000000000000000...
+")
+      (vec "an escaped byte is never cut apart" (cat co "co 'f\\n\\nCo-authored-by: 0000000000000000000000000\\001\\001\\001\\001\\001\\001\\001\\001\\001\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: control byte: 0000000000000000000000000\\x01...
+")
+      (vec "an exact duplicate fails" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com>\\nCo-authored-by: B <b@example.com>\\nCo-authored-by: A <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: duplicate value: A <a@example.com>")
+      (vec "so does one whose key differs in case" (cat co "co 'f\\n\\nCo-authored-by: A <a@example.com>\\nCo-Authored-By: A <a@example.com>\\n'") (topic "m0") 1 "Co-authored-by: duplicate value: A <a@example.com>")
+      (vec "a commit in another encoding fails, even when Git cannot recode it" (cat co "raw 'encoding IBM037\\n' 'f\\n\\nCo-authored-by: bad\\nCo-authored-by: bad\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: commit encoding is not UTF-8: IBM037")
+      (vec "so does one that Git can recode" (cat co "raw 'encoding ISO-8859-1\\n' 'f\\n\\nCo-authored-by: Jos\\351 <j@example.com>\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: commit encoding is not UTF-8: ISO-8859-1")
+      (vec "and one without a co-author" (cat co "raw 'encoding ISO-8859-1\\n' 'f\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: commit encoding is not UTF-8: ISO-8859-1")
+      (vec "declared UTF-8 passes, and a signature is no header" (cat co "raw 'encoding UTF-8\\ngpgsig -----BEGIN\\n encoding x\\n \\n -----END\\n' 'f\\n\\nCo-authored-by: Jos\\303\\251 <j@example.com>\\n'") (topic "m0") 0 "0 violations")
+      (vec "a NUL byte before the footer fails" (cat co "raw '' 'f\\n\\nx\\000y\\n\\nCo-authored-by: bad\\n'") (cons "plain" (topic "m0")) 1 "Co-authored-by: NUL byte in the commit
+")
+      (vec "local trailer settings and comment character C cannot hide a co-author" (cat co "co 'f\\n\\nCo-authored-by: bad\\n'; g config trailer.separators '=%'; g config trailer.co.key 'Other: '; g config trailer.co.ifexists doNothing; g config trailer.where before; g config core.commentChar C") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "nor can they turn another trailer into one" (cat co "co 'f\\n\\nPair: bad\\n'; g config trailer.pair.key Co-authored-by") (topic "m0") 0 "0 violations")
+      (vec "nor can they turn prose into a footer" (cat co "co 'f\\n\\nsome text\\nPair: x\\nCo-authored-by: garbage\\n'; g config trailer.pair.key Pair") (topic "m0") 0 "0 violations")
+      (vec "nor can settings passed in the environment" (cat co "co 'f\\n\\nsome text\\nPair: x\\nCo-authored-by: garbage\\n'") (cons "env" (cons "GIT_CONFIG_PARAMETERS='trailer.pair.key'='Pair'" (topic "m0"))) 0 "0 violations")
+      (vec "a replace ref cannot hide a co-author" (cat co "co 'f\\n\\nCo-authored-by: bad\\n'; g replace HEAD \"$(echo f | g commit-tree 'HEAD^{tree}' -p m0)\"") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "a merged side branch is checked too" (cat co "co 'f\\n\\nCo-authored-by: bad\\n'; g tag -f coside; new m0; co 'g\\n'; g merge -q --no-ff -m mg coside") (topic "m0") 1 "Co-authored-by: malformed value: bad")
+      (vec "a review does not excuse a malformed co-author" (cat co "mkdir -p docs; echo ok > docs/f.md; g add -A; co \"f\\n\\n$three\\nCo-authored-by: bad\\n\"") (to-pr "m0" nil) 1 "Co-authored-by: malformed value: bad")
+      (vec "a push that deletes this check fails" (cat co "g rm -q tools/scripts/pre_push/coauthor.aln; ci \"d\\n\\n$three\"") (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/coauthor.aln"))))
+
 ;; Command line entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (pr-cases))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (pr-cases) (coauthor-cases)))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))
