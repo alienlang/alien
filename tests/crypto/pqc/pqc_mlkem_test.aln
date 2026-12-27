@@ -234,6 +234,54 @@
     (ckb "compress/decompress d=11" (fx= (comp-mismatch 0 11 0) 0))
     (ckb "fqmul(2285, 1) = 1" (fx= (fxmod (fx+ (n/fqmul 2285 1) 3329) 3329) 1))))
 
+;; 256 consecutive integers from x on.
+(def- ramp ((v !i64-vec) (i i64) (x i64)) -> !i64-vec
+  (if (fx>= i 256) v (ramp (put v i (fx+ x i)) (fx+ i 1) x)))
+
+;; x mod q in [0, q) by plain division.
+(def- mod-q ((x i64)) -> i64 (fxmod (fx+ (fxmod x 3329) 3329) 3329))
+
+;; From slot i on, v holds Compress_d of the sums s + 2 i.
+(def- comp-ramp-ok ((v i64-vec) (i i64) (s i64) (d i64)) -> bool
+  (or (fx= i 256) (and (fx= (i64-vec-ref v i) (compress-oracle (mod-q s) d)) (comp-ramp-ok v (fx+ i 1) (fx+ s 2) d))))
+
+;; add-freeze-compress-at for all sums s..32767 with bit count d, in steps of 2 from an even and an odd start.
+(def- afc-sums-ok ((s i64) (d i64)) -> bool
+  (or (fx> (fx+ s 510) 32767)
+      (let ((a (fxshr s 1)))
+        (and (comp-ramp-ok (n/add-freeze-compress-at (ramp (i64-vec-make 256 0) 0 a) 0 (ramp (i64-vec-make 256 0) 0 (fx- s a)) 0 256 d) 0 s d)
+             (afc-sums-ok (fx+ s 512) d)))))
+
+;; From slot i on, v holds Compress_1 of the constant difference s.
+(def- all-equal ((v i64-vec) (i i64) (x i64)) -> bool
+  (or (fx= i 256) (and (fx= (i64-vec-ref v i) x) (all-equal v (fx+ i 1) x))))
+
+;; sub-freeze-compress-at for the differences s, s + 31, ... below 32768: constant over the polynomial.
+(def- sfc-diffs-ok ((s i64)) -> bool
+  (or (fx> s 32767)
+      (and (all-equal (n/sub-freeze-compress-at (ramp (i64-vec-make 256 0) 0 s) 0 (ramp (i64-vec-make 256 0) 0 0) 0 256 1) 0
+                      (compress-oracle (mod-q s) 1))
+           (sfc-diffs-ok (fx+ s 31)))))
+
+;; From slot i on, v holds 2^16 x + y mod q for x, x + 1, ... and y, y + 1, ...
+(def- taf-ok ((v i64-vec) (i i64) (x i64) (y i64)) -> bool
+  (or (fx= i 256) (and (fx= (i64-vec-ref v i) (mod-q (fx+ (fx* 65536 x) y))) (taf-ok v (fx+ i 1) (fx+ x 1) (fx+ y 1)))))
+
+;; tomont-add-freeze-at for all x from here to 32767 with y from y0 on.
+(def- taf-range-ok ((x i64) (y0 i64)) -> bool
+  (or (fx> (fx+ x 255) 32767)
+      (and (taf-ok (n/tomont-add-freeze-at (ramp (i64-vec-make 256 0) 0 x) 0 (ramp (i64-vec-make 256 0) 0 y0) 0 256) 0 x y0)
+           (taf-range-ok (fx+ x 256) y0))))
+
+;; The fused loops of encryption, decryption and key generation against plain division, over their whole input range.
+(def- t-fused ((tl Tally)) -> Tally
+  (let ((compress-ok (lambda ((d i64)) (and (afc-sums-ok -32768 d) (afc-sums-ok -32767 d)))))
+    (->> tl
+      (ckb "add + Compress_4 and Compress_5" (and (compress-ok 4) (compress-ok 5)))
+      (ckb "add + Compress_10 and Compress_11" (and (compress-ok 10) (compress-ok 11)))
+      (ckb "sub + Compress_1" (sfc-diffs-ok -32767))
+      (ckb "2^16 x + y mod q" (and (taf-range-ok -32768 -32768) (taf-range-ok -32768 -128) (taf-range-ok -32768 32512))))))
+
 ;; ByteEncode_d o ByteDecode_d is the identity on d-bit strings and the 12-bit modulus check fails closed.
 (def- t-encode ((tl Tally)) -> Tally
   (let* ((b1 (pat 32 1))
@@ -916,6 +964,7 @@
               (t-audit-regress)
               (t-dk-modulus-regress)
               (t-reduce)
+              (t-fused)
               (t-encode)
               (t-sample)
               (t-sample-ntt)
