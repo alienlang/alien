@@ -85,6 +85,14 @@
          (_ (need (and (= (vm/vinp-abs-to-fp256 0 800) 0)
                        (= (vm/vinp-abs-to-fp256 (vm/VIRTIO-ABS-MAX) 800) (fx- (fxshl 800 8) 1)))
                   "EV_ABS endpoints exact and in-viewport"))
+         (_ (need (and (= (vm/vinp-abs-to-fp256-range 1 6 1) 42)
+                       (= (vm/vinp-abs-to-fp256-range 1 2 1) 128)
+                       (= (vm/vinp-abs-to-fp256-range 1 511 1) 0)
+                       (= (vm/vinp-abs-to-fp256-range 1 509 1) 1))
+                  "EV_ABS rounds half to even and distinguishes either side of a tie"))
+         (_ (need (and (= (vm/vinp-abs-to-fp256-range 1073741823 2147483647 65535) 8388479)
+                       (= (vm/vinp-abs-to-fp256-range 1073741824 2147483647 65535) 8388480))
+                  "EV_ABS rounding agrees across the wide-product boundary"))
          ;; Stream: ABS_X + ABS_Y + BTN_TOUCH=1 + Shift + 'a' + SYN_REPORT
          (stream (cat (vm/vinp-encode-raw-event (vm/EV-ABS) (vm/ABS-X) 16384)
                       (vm/vinp-encode-raw-event (vm/EV-ABS) (vm/ABS-Y) 16384)
@@ -138,7 +146,7 @@
                        (= (len (vm/virtioinputstep-events locked-after-key)) 1)
                        (= (vm/virtioinputevent-kind (car (vm/virtioinputstep-events locked-after-key))) (vm/VINP-EV-POWER-LOCK)))
                   "KEY_POWER emits a lock after SYN_DROPPED even after a blocked key")))
-    8))
+    10))
 
 ;; Test VirtIO-Sound PCM wire codecs, signed-PCM silence check, TX hard-mute, and STOP+RELEASE barrier.
 (def- test-virtio-sound () -> i64
