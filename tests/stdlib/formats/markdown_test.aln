@@ -999,6 +999,13 @@
         "<p><code>a&lt;bc</code></p>\n"
         "inline code preserves byte after escaped special"))))
 
+;; Regression check: trailing code spans in list items preserve CommonMark leading+trailing space stripping & all-space rule.
+(def- t-list-trailing-code-spaces () -> bool
+  (and (equal (expect-ok (md/md-to-html "- plain ` a `\n") "list trailing code strip") "<ul>\n<li>plain <code>a</code></li>\n</ul>\n")
+       (equal (expect-ok (md/md-to-html "- plain `   `\n") "list trailing code spaces") "<ul>\n<li>plain <code>   </code></li>\n</ul>\n")
+       (equal (expect-ok (md/md-to-html "- plain ` a`\n") "list trailing code lead") "<ul>\n<li>plain <code> a</code></li>\n</ul>\n")
+       (equal (expect-ok (md/md-to-html "- plain `a `\n") "list trailing code trail") "<ul>\n<li>plain <code>a </code></li>\n</ul>\n")))
+
 ;; Entry point: runs all CommonMark + GFM regression checks.
 (def main () -> str
   (if (and (test-autolink-nesting)
@@ -1025,6 +1032,7 @@
            (t-multiline-ref-defs)
            (t-multiline-ref-defs-interrupts)
            (t-list-backref-ws-blank)
-           (t-fence-clause-escaper-edges))
+           (t-fence-clause-escaper-edges)
+           (t-list-trailing-code-spaces))
     "ALL_TESTS_PASSED"
     (error "markdown_test failed")))
