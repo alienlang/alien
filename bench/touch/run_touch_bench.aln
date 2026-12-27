@@ -347,6 +347,16 @@
   (link-driver p out-dir "bench_engine" (cat out-dir "/bench-aot-" wid)
     (list "-DALIEN_TOUCH_RELEASE" (cat out-dir "/" wid "_aot.c")) rel))
 
+;; Compile the addon's error-message leaves. Returns nil with a diagnostic when the compile fails.
+(def- napi-leaf-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
+  (let* ((tgt (host-target))
+         (o (cat out-dir "/napi_leaf_s.o"))
+         (res (if (equal tgt "")
+                (vec 1 "" "unsupported host")
+                (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                   "--file" "bench/touch/napi_leaf_s.als" "--out-obj" o) nil))))
+    (if (= (at res 0) 0) o (progn (print-err (cat "[addon] FAILED napi_leaf_s.als: " (at res 1) (at res 2))) nil))))
+
 ;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
 ;; drive the shared engine via N-API without any am_vm bytecode execution.
 (def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec !fs-ro)
@@ -356,15 +366,15 @@
       ((null clang-bin) (progn (print "[addon] SKIP: clang not found") nil))
       ((null node-bin)  (progn (print "[addon] SKIP: node not found") nil))
       (t
-        (let ((leaf-o (ios-leaf-obj out-dir)))
-          (if (null leaf-o)
+        (let ((leaf-o (ios-leaf-obj out-dir)) (napi-o (napi-leaf-obj out-dir)))
+          (if (or (null leaf-o) (null napi-o))
             nil
             (let* ((lib (cat out-dir "/am_napi_addon.node"))
                    (cmd (append
                           (list clang-bin "-shared" "-fPIC" "-std=c11" "-O2"
                                 "-Wall" "-Wextra" "-Werror"
                                 "-Ibench/touch" "-Iext/touch/core" "-Iext/touch/ios"
-                                "bench/touch/am_napi_addon.c")
+                                "bench/touch/am_napi_addon.c" napi-o)
                           (append (core-c-srcs-dev leaf-o) (list "-o" lib))))
                    (res (sh/exec-cmd cmd nil)))
               (if (= (at res 0) 0)
@@ -395,22 +405,188 @@
       (progn (print (cat "[arm] " label " " wid)) (at res 1))
       (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
 
-;; Invoke the Node JS+C11 boundary bench for one workload under V8 (JIT or
-;; --jitless), passing AM_NAPI_ADDON through the environment.
-(def- arm-js-boundary ((node-bin any) (addon any) (wid str) (ambc any)
+;; ---------------------------------------------------------------------------
+;; The JS+C11 boundary arms. JavaScript runs the frames the arm measures, and
+;; everything around them lives here: the workload table, the argument
+;; checks, the statistics and the report.
+;; ---------------------------------------------------------------------------
+
+;; One workload of the JS worker, matching bench_engine.aln and native_bench.aln.
+(struct JsSpec (id str) (name str) (drive str) (lazy i64) (vp-w i64) (vp-h i64))
+
+;; A scroll workload drives frames by scrolling its lazy list instead of tapping the bound button.
+(def- js-specs () -> (list JsSpec)
+  (list
+    (make-JsSpec "w1" "flex-layout-500" "tap" 0 5120 20480)
+    (make-JsSpec "w2" "tree-diff-1000" "tap" 0 5120 20480)
+    (make-JsSpec "w3" "lazy-list-10k-scroll" "scroll" 42 5120 10240)
+    (make-JsSpec "w4" "single-row-bump-10k" "tap" 77 5120 1968)
+    (make-JsSpec "w5" "streaming-chat-60fps" "tap" 0 5120 20480)))
+
+;; Look a JS workload up by id or full name, as the worker's own table used to allow.
+(def- js-find-spec ((name str) (specs (list JsSpec))) -> (? JsSpec)
+  (cond
+    ((null specs) nil)
+    ((or (equal name (JsSpec-id (car specs))) (equal name (JsSpec-name (car specs)))) (car specs))
+    (t (js-find-spec name (cdr specs)))))
+
+;; The all-digit decimal in `v` when it is at most `max`, and nil otherwise. Signs, spaces and trailing junk, which
+;; parseInt used to accept or turn into NaN, are errors here.
+(def- js-uint ((v str) (max int)) -> (? int)
+  (if (and (s/digits-p v) (<= (len v) 20) (<= (int v) max)) (int v) nil))
+
+;; Fold the digits of `v` from `i` into `acc`, refusing as soon as the value would pass `max`.
+(def- js-nat-loop ((v str) (i i64) (max i64) (acc i64)) -> (? i64)
+  (if (= i (len v))
+    acc
+    (let ((d (- (byte v i) 48)))
+      (if (> acc (/ (- max d) 10)) nil (js-nat-loop v (+ i 1) max (+ (* acc 10) d))))))
+
+;; The all-digit decimal in `v` as an i64 of at most `max`, and nil otherwise.
+(def- js-nat ((v str) (max i64)) -> (? i64)
+  (if (s/digits-p v) (js-nat-loop v 0 max 0) nil))
+
+;; A frame count, held to the 1..1000000 the engine drivers accept.
+(def- js-count ((v str)) -> (? i64)
+  (let ((n (js-nat v 1000000))) (if (or (null n) (< n 1)) nil n)))
+
+;; A run count. The limit is real rather than a default, because the report sorts every sample a run set produced.
+(def- runs-count ((v str)) -> (? i64)
+  (let ((n (js-nat v 100))) (if (or (null n) (< n 1)) nil n)))
+
+;; A validated JS arm: the workload and the counts the worker will receive.
+(struct JsPlan (spec JsSpec) (warm i64) (frames i64) (runs i64))
+
+;; Validate a JS arm before anything runs. This stays pure so the checks can test it directly, rather than inferring it
+;; from an arm that might have failed for some other reason.
+(def- js-plan ((wid str) (warm str) (frames str) (runs str)) -> (res/Result JsPlan str)
+  (let* ((spec (js-find-spec wid (js-specs)))
+         (w (js-count warm)) (f (js-count frames)) (r (runs-count runs)))
+    (cond
+      ((null spec) (res/Err "unknown workload"))
+      ((null w) (res/Err (cat "warm must be 1..1000000, got '" warm "'")))
+      ((null f) (res/Err (cat "frames must be 1..1000000, got '" frames "'")))
+      ((null r) (res/Err (cat "runs must be 1..100, got '" runs "'")))
+      (t (res/Ok (make-JsPlan spec w f r))))))
+
+;; One run of the JS worker: its patch trace, the stats the addon read after the last frame, and its samples.
+(struct JsRun (trace int) (peak i64) (state i64) (tree i64) (bytes i64) (ops i64) (frames (list i64)))
+
+;; Parse numeric tokens of at most `max` each; nil on anything else.
+(def- js-samples ((tokens (list str)) (max i64) (acc (list i64))) -> (? (list i64))
+  (if (null tokens)
+    (reverse acc)
+    (let ((n (js-nat (car tokens) max)))
+      (if (null n) nil (js-samples (cdr tokens) max (cons n acc))))))
+
+;; Parse one raw worker line, which must carry exactly `frames` samples after its six leading fields. The worker joins
+;; its fields with one space, so split on exactly that: a tab, a doubled space or a stray blank leaves an empty or
+;; merged token that the count or the digit check then refuses.
+(def- js-parse-run ((line str) (frames i64)) -> (? JsRun)
+  (let ((tokens (s/split-char line 32)))
+    (if (not (= (len tokens) (+ frames 6)))
+      nil
+      (let* ((trace (js-uint (nth 0 tokens) 18446744073709551615))
+             (head (js-samples (list (nth 1 tokens) (nth 2 tokens) (nth 3 tokens) (nth 4 tokens) (nth 5 tokens)) 4294967295 nil))
+             (samples (js-samples (cdr (cdr (cdr (cdr (cdr (cdr tokens)))))) 1152921504606846975 nil)))
+        (if (or (null trace) (null head) (null samples))
+          nil
+          (make-JsRun trace (nth 0 head) (nth 1 head) (nth 2 head) (nth 3 head) (nth 4 head) samples))))))
+
+;; Parse every worker line and require one trace across the runs, which is what makes a run set a measurement of the
+;; same work rather than of whatever each run happened to do.
+(def- js-parse-runs ((lines (list str)) (frames i64) (acc (list JsRun))) -> (? (list JsRun))
+  (if (null lines)
+    (reverse acc)
+    (let ((r (js-parse-run (car lines) frames)))
+      (if (or (null r) (and (not (null acc)) (not (= (JsRun-trace r) (JsRun-trace (car acc))))))
+        nil
+        (js-parse-runs (cdr lines) frames (cons r acc))))))
+
+;; The sample at index (n - 1) * pct / 100 of a sorted vector. This is the index the JavaScript report used, and it is
+;; not engine_stats percentile, whose n * pct / 100 takes the upper middle sample. Moving the arithmetic must not move
+;; the published statistic, so the JS arms keep their own.
+;;
+;; The report sorts every sample although it reads three ranks, because neither engine_stats nor lib has a selection
+;; helper to reuse. --runs accepts at most 100 and every workload plan holds at most 500 frames a run, so the merge
+;; sort covers at most 50,000 samples once per arm, after the last frame. That is the sort the JavaScript report did
+;; too.
+(def- js-percentile ((v i64-vec) (pct i64)) -> i64
+  (at v (/ (* (- (len v) 1) pct) 100)))
+
+;; Every sample of every run. The caller sorts them, so the runs can pile up in any order.
+(def- js-all-frames ((rs (list JsRun)) (acc (list i64))) -> (list i64)
+  (if (null rs) acc (js-all-frames (cdr rs) (append (JsRun-frames (car rs)) acc))))
+
+;; The median sample of every run.
+(def- js-run-medians ((rs (list JsRun)) (acc (list i64))) -> (list i64)
+  (if (null rs)
+    (reverse acc)
+    (js-run-medians (cdr rs) (cons (js-percentile (st/sorted (JsRun-frames (car rs))) 50) acc))))
+
+;; The largest frame arena over the runs. The other stats come from the last run, as they always have.
+(def- js-peak ((rs (list JsRun)) (m i64)) -> i64
+  (if (null rs) m (js-peak (cdr rs) (if (> (JsRun-peak (car rs)) m) (JsRun-peak (car rs)) m))))
+
+;; The low `n` hex digits of `v`, most significant first.
+(def- js-hex ((v int) (n i64) (acc str)) -> str
+  (if (= n 0)
+    acc
+    (let ((d (mod v 16))) (js-hex (/ v 16) (- n 1) (cat (sub "0123456789abcdef" d (+ d 1)) acc)))))
+
+;; The one-line JSON report of a JS boundary arm, or nil when the worker output is not exactly `runs` runs of `frames`
+;; samples that share a trace. Field names, order and values match the report the worker printed before. The final line
+;; feed is required, because output without one may have been cut off inside the last number, and a truncated sample
+;; would otherwise look like a perfectly good percentile.
+(def- js-boundary-report ((spec JsSpec) (label str) (warm i64) (frames i64) (runs i64) (end-to-end bool) (raw str))
+  -> (? str)
+  (let* ((lines (s/split-lines raw))
+         (rs (if (and (s/ends-with raw "\n") (= (len lines) runs)) (js-parse-runs lines frames nil) nil)))
+    (if (null rs)
+      nil
+      (let* ((all (st/sorted (js-all-frames rs nil)))
+             (medians (st/sorted (js-run-medians rs nil)))
+             (last (nth (- runs 1) rs)))
+        (cat "{\"arm\":\"" (json-str-escape label) "\",\"workload\":\"" (JsSpec-name spec)
+             "\",\"mode\":\"js-boundary-proxy\",\"end_to_end\":" (if end-to-end "true" "false")
+             ",\"warm\":" (str warm) ",\"frames\":" (str frames) ",\"runs\":" (str runs)
+             ",\"trace_fnv1a\":\"" (js-hex (JsRun-trace last) 16 "")
+             "\",\"frame_arena_peak_bytes\":" (str (js-peak rs 0))
+             ",\"state_bytes_copied\":" (str (JsRun-state last))
+             ",\"tree_bytes_copied\":" (str (JsRun-tree last))
+             ",\"last_patch_bytes\":" (str (JsRun-bytes last))
+             ",\"last_patch_ops\":" (str (JsRun-ops last))
+             ",\"p50_ns\":" (str (js-percentile all 50))
+             ",\"p95_ns\":" (str (js-percentile all 95))
+             ",\"p99_ns\":" (str (js-percentile all 99))
+             ",\"median_run_p50_ns\":" (str (js-percentile medians 50)) "}\n")))))
+
+;; Invoke the Node JS+C11 boundary worker for one workload under V8 (JIT or --jitless), passing AM_NAPI_ADDON through
+;; the environment, and report its raw runs. A bad workload, a bad count, a failed worker and malformed or divergent
+;; output all fail the arm rather than producing a result.
+(def- arm-js-boundary ((node-bin any) (addon any) (wid str)
                        (warm str) (frames str) (runs str) (label str)
                        (jitless bool) (end-to-end bool)) -> (? str) (!io !exec)
-  (let* ((head (if jitless
-                 (list node-bin "--jitless" "bench/touch/js_boundary_bench.js")
-                 (list node-bin "bench/touch/js_boundary_bench.js")))
-         (tail (list wid ambc label warm frames runs))
-         (full (append head tail))
-         (full2 (argv-with-flag full (if end-to-end "--end-to-end" nil)))
-         (res (sh/exec-env
-                (cons (cons "AM_NAPI_ADDON" addon) nil) full2 nil)))
-    (if (= (at res 0) 0)
-      (progn (print (cat "[arm] " label " " wid)) (at res 1))
-      (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))))
+  (match (js-plan wid warm frames runs)
+    ((res/Err why) (progn (print (cat "[arm] FAILED " label " " wid ": " why)) nil))
+    ((res/Ok plan)
+     (let* ((spec (JsPlan-spec plan)) (w (JsPlan-warm plan)) (f (JsPlan-frames plan)) (r (JsPlan-runs plan))
+            (head (if jitless
+                    (list node-bin "--jitless" "bench/touch/js_boundary_bench.js")
+                    (list node-bin "bench/touch/js_boundary_bench.js")))
+            (argv (argv-with-flag
+                    (append head (list (JsSpec-id spec) (JsSpec-name spec) (JsSpec-drive spec)
+                                       (str (JsSpec-lazy spec)) (str (JsSpec-vp-w spec)) (str (JsSpec-vp-h spec))
+                                       (str w) (str f) (str r)))
+                    (if end-to-end "--end-to-end" nil)))
+            (res (sh/exec-env (cons (cons "AM_NAPI_ADDON" addon) nil) argv nil))
+            (report (if (= (at res 0) 0) (js-boundary-report spec label w f r end-to-end (at res 1)) nil)))
+       (cond
+         ((not (= (at res 0) 0)) (progn (print (cat "[arm] FAILED " label " " wid ": " (at res 2))) nil))
+         ((null report)
+          (progn (print (cat "[arm] FAILED " label " " wid ": worker output is not " (str r)
+                             " runs of " (str f) " frames sharing one trace")) nil))
+         (t (progn (print (cat "[arm] " label " " wid)) report)))))))
 
 ;; Invoke the pure-JS VDOM + JS flexbox proxy bench (reference arm only).
 (def- arm-pure-js ((node-bin any) (wid str) (warm str) (frames str)
@@ -1624,6 +1800,11 @@
     " layout/reconcile with ZERO am_vm execution; verified byte-identical AMBP hash across all 5 workloads)\n"
     "- **JS + Native C11 Boundary Proxy (V8 --jitless sensitivity; NOT Hermes)**"
     " (identical JS-VNode -> N-API -> C11 pipeline under `node --jitless`, symmetric engine-only + e2e)\n"
+    "  - The native wrapper's own overhead changed by less than 0.1% in either direction when the report moved to"
+    " Alien, depending on the compiler. A w4 Callgrind replay counted the wrapper's own instructions as a share of"
+    " the native instructions in the timed calls: +0.079% engine-only and +0.095% end-to-end under LLVM 21, and"
+    " -0.038% end-to-end under Clang 23. No engine or decode code changed, and neither did the timed JavaScript frame"
+    " loop.\n"
     "- **Pure-JS VDOM + JS Flexbox Proxy** (reference only; NOT RN Fabric)\n"
     "\n## Device & SDK Comparator Scaffolds (source-only)\n\n"
     "- `bench/touch/comparators/ios-swiftui/PulseFeedApp.swift` (requires macOS/Xcode)\n"
@@ -1673,25 +1854,25 @@
          (node-ok (if (null (Pre-node pre)) nil "yes"))
          (acc6 (add-arm acc5 (and-both node-ok addon) wid
                  (if (or (null addon) (null (Pre-node pre))) nil
-                   (arm-js-boundary (Pre-node pre) addon wid ambc
+                   (arm-js-boundary (Pre-node pre) addon wid
                                     warm frames runs
                                     "js-boundary-v8-jit" nil nil))
                  "js-boundary-v8-jit"))
          (acc6b (add-arm acc6 (and-both node-ok addon) wid
                   (if (or (null addon) (null (Pre-node pre))) nil
-                    (arm-js-boundary (Pre-node pre) addon wid ambc
+                    (arm-js-boundary (Pre-node pre) addon wid
                                      warm frames runs
                                      "js-boundary-v8-jit-e2e" nil t))
                   "js-boundary-v8-jit-e2e"))
          (acc7 (add-arm acc6b (and-both node-ok addon) wid
                  (if (or (null addon) (null (Pre-node pre))) nil
-                   (arm-js-boundary (Pre-node pre) addon wid ambc
+                   (arm-js-boundary (Pre-node pre) addon wid
                                     warm frames runs
                                     "js-boundary-v8-jitless" t nil))
                  "js-boundary-v8-jitless"))
          (acc7b (add-arm acc7 (and-both node-ok addon) wid
                   (if (or (null addon) (null (Pre-node pre))) nil
-                    (arm-js-boundary (Pre-node pre) addon wid ambc
+                    (arm-js-boundary (Pre-node pre) addon wid
                                      warm frames runs
                                      "js-boundary-v8-jitless-e2e" t t))
                   "js-boundary-v8-jitless-e2e"))
@@ -2121,6 +2302,201 @@
                  (list (cons "step:1" "boot step") (cons "apply:1" "boot host apply") (cons "reset:1" "boot host apply")
                        (cons "commit:1" "boot commit")) 0)))))))
 
+;; The JS workload table as text, so a check can pin every field the worker receives.
+(def- sc-js-spec-text ((specs (list JsSpec)) (acc str)) -> str
+  (if (null specs)
+    acc
+    (let ((w (car specs)))
+      (sc-js-spec-text (cdr specs)
+        (cat acc (JsSpec-id w) " " (JsSpec-name w) " " (JsSpec-drive w) " " (str (JsSpec-lazy w))
+             " " (str (JsSpec-vp-w w)) " " (str (JsSpec-vp-h w)) "\n")))))
+
+;; A validated plan or its refusal, as text a check can pin exactly.
+(def- sc-plan-text ((wid str) (warm str) (frames str) (runs str)) -> str
+  (match (js-plan wid warm frames runs)
+    ((res/Err why) (cat "err:" why))
+    ((res/Ok q) (cat (JsSpec-id (JsPlan-spec q)) "/" (str (JsPlan-warm q)) "/" (str (JsPlan-frames q))
+                     "/" (str (JsPlan-runs q))))))
+
+;; A validated command line or its refusal, as text.
+(def- sc-cli-text ((args (list str))) -> str
+  (match (parse-args args nil nil)
+    ((res/Err why) (cat "err:" why))
+    ((res/Ok c) (cat (cond ((Cli-self c) "self") ((Cli-quick c) "quick") (t "full")) "/"
+                     (if (null (Cli-runs c)) "default" (str (Cli-runs c))) "/" (Cli-out c)))))
+
+;; The command line and the JS plan against the tokens a caller can actually write. These test the pure validators, so
+;; they cannot pass because an addon or a worker was missing.
+(def- sc-args () -> i64 !io
+  (+ (sc (equal (list (sc-cli-text (list "out")) (sc-cli-text (list "--quick" "--runs" "007" "out"))
+                      (sc-cli-text (list "--runs" "1x" "out")) (sc-cli-text (list "--runs" "0" "out"))
+                      (sc-cli-text (list "--runs" "-1" "out")) (sc-cli-text (list "--runs" "100" "out"))
+                      (sc-cli-text (list "--runs" "101" "out")) (sc-cli-text (list "--self-check" "out"))
+                      (sc-cli-text (list "--self-check" "--bogus")) (sc-cli-text (list "--self-check"))
+                      (sc-cli-text (list "--self-check" "out" "extra")) (sc-cli-text (list "--quick" "--self-check" "out")) (sc-cli-text (list "--self-check" "./--bogus"))
+                      (sc-cli-text (list "./--bogus"))
+                      (sc-cli-text (list "--runs")) (sc-cli-text (list "--runs" "1" "--runs" "2" "out"))
+                      (sc-cli-text (list "--frames" "3" "out")) (sc-cli-text nil)
+                      (sc-cli-text (list "out" "extra")) (sc-cli-text (list "")))
+                (list "full/default/out" "quick/7/out"
+                      "err:--runs must be 1..100, got '1x'" "err:--runs must be 1..100, got '0'"
+                      "err:--runs must be 1..100, got '-1'" "full/100/out" "err:--runs must be 1..100, got '101'"
+                      "self/default/out" "err:--self-check takes exactly one <out_dir>"
+                      "err:--self-check takes exactly one <out_dir>" "err:--self-check takes exactly one <out_dir>"
+                      "err:--self-check takes exactly one <out_dir>" "self/default/./--bogus"
+                      "full/default/./--bogus" "err:--runs requires N" "err:--runs given twice" "err:unknown flag: --frames"
+                      "err:missing <out_dir>" "err:unexpected argument: extra" "err:missing <out_dir>"))
+         "cli: strict counts and one output directory")
+     (sc (equal (list (sc-plan-text "w1" "3" "5" "2") (sc-plan-text "w9" "1" "1" "1")
+                      (sc-plan-text "w1" "0" "1" "1") (sc-plan-text "w1" "1" "1x" "1")
+                      (sc-plan-text "w1" "1" "1" "100") (sc-plan-text "w1" "1" "1" "101"))
+                (list "w1/3/5/2" "err:unknown workload" "err:warm must be 1..1000000, got '0'"
+                      "err:frames must be 1..1000000, got '1x'" "w1/1/1/100" "err:runs must be 1..100, got '101'"))
+         "js arm rejects: workload and counts")))
+
+;; The JS report against hand-computed values. The samples put every percentile index where the JS index and the engine
+;; index disagree, the frame arena peaks in the middle run while the other stats must come from the last one, and the
+;; trace needs its leading zeros. Bad tables, counts and worker output must produce no report at all.
+(def- sc-js-report () -> i64 !io
+  (let* ((spec (nth 2 (js-specs)))
+         (raw (cat "4095 100 1 2 3 4 40 10 30 20\n"
+                   "4095 300 5 6 7 8 100 90 80 70\n"
+                   "4095 200 11 12 13 14 1 2 3 1000\n"))
+         (bad (list (cons "4096 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "divergent trace")
+                    (cons "4095 100 1 2 3 4 1 2 3\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "short run")
+                    (cons "4095 100 1 2 3 4 1 2 3 4 5\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "extra sample")
+                    (cons "4095 100 1 2 3 4 1 2 3 4\n" "missing runs")
+                    (cons "" "no output")
+                    (cons "4095 100 1 2 3 4 1 2 3 1x\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "junk sample")
+                    (cons "4095 100 1 2 3 4 1 2 3 -1\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "negative sample")
+                    (cons "4095 100 1 2 3 4 1 2 3 1.5\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "fractional sample")
+                    (cons "18446744073709551616 100 1 2 3 4 1 2 3 4\n18446744073709551616 100 1 2 3 4 1 2 3 4\n18446744073709551616 100 1 2 3 4 1 2 3 4\n" "trace over 64 bits")
+                    (cons "4095 4294967296 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "stat over u32")
+                    (cons "4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4" "missing final line feed")
+                    (cons "4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 12" "last number cut off")
+                    (cons "4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 12345\n\n" "blank trailing line")
+                    (cons "4095 100 1 2 3 4 1 2 3 NaN\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "NaN sample")
+                    (cons "4095 100 1 2 3 4 1 2 3 Infinity\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "Infinity sample")
+                    (cons "4095 100 1 2 3 4 1 2 3\t4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "tab between fields")
+                    (cons "4095 100 1 2 3 4 1 2 3  4\n4095 100 1 2 3 4 1 2 3 4\n4095 100 1 2 3 4 1 2 3 4\n" "doubled space"))))
+    (+ (+ (sc (equal (js-boundary-report spec "sc" 3 4 3 t raw)
+                     (cat "{\"arm\":\"sc\",\"workload\":\"lazy-list-10k-scroll\",\"mode\":\"js-boundary-proxy\","
+                          "\"end_to_end\":true,\"warm\":3,\"frames\":4,\"runs\":3,\"trace_fnv1a\":\"0000000000000fff\","
+                          "\"frame_arena_peak_bytes\":300,\"state_bytes_copied\":11,\"tree_bytes_copied\":12,"
+                          "\"last_patch_bytes\":13,\"last_patch_ops\":14,\"p50_ns\":30,\"p95_ns\":100,\"p99_ns\":100,"
+                          "\"median_run_p50_ns\":20}\n"))
+            "js report: exact JSON")
+          (sc (equal (sc-js-spec-text (js-specs) "")
+                     (cat "w1 flex-layout-500 tap 0 5120 20480\nw2 tree-diff-1000 tap 0 5120 20480\n"
+                          "w3 lazy-list-10k-scroll scroll 42 5120 10240\nw4 single-row-bump-10k tap 77 5120 1968\n"
+                          "w5 streaming-chat-60fps tap 0 5120 20480\n"))
+            "js report: workload table"))
+       (+ (sc (and (equal spec (js-find-spec "lazy-list-10k-scroll" (js-specs)))
+                   (null (js-find-spec "w9" (js-specs)))
+                   (= (js-count "007") 7) (= (js-count "1000000") 1000000)
+                   (null (js-count "0")) (null (js-count "-1")) (null (js-count "1x")) (null (js-count ""))
+                   (null (js-count " 7")) (null (js-count "1000001")) (null (js-count "99999999999999999999999"))
+                   (equal (js-hex 18446744073709551615 16 "") "ffffffffffffffff"))
+             "js report: lookup and counts")
+          (+ (sc (and (equal (js-boundary-report spec "x" 1 1 1 nil "0 0 0 0 0 0 0\n")
+                              (cat "{\"arm\":\"x\",\"workload\":\"lazy-list-10k-scroll\",\"mode\":\"js-boundary-proxy\","
+                                   "\"end_to_end\":false,\"warm\":1,\"frames\":1,\"runs\":1,\"trace_fnv1a\":\"0000000000000000\","
+                                   "\"frame_arena_peak_bytes\":0,\"state_bytes_copied\":0,\"tree_bytes_copied\":0,"
+                                   "\"last_patch_bytes\":0,\"last_patch_ops\":0,\"p50_ns\":0,\"p95_ns\":0,\"p99_ns\":0,"
+                                   "\"median_run_p50_ns\":0}\n"))
+                       (equal (js-boundary-report spec "x" 32 7 2 nil
+                                (cat "18446744073709551615 9 1 1 1 1 7 6 5 4 3 2 1\n"
+                                     "18446744073709551615 3 2 3 4 5 70 60 50 40 30 20 10\n"))
+                              (cat "{\"arm\":\"x\",\"workload\":\"lazy-list-10k-scroll\",\"mode\":\"js-boundary-proxy\","
+                                   "\"end_to_end\":false,\"warm\":32,\"frames\":7,\"runs\":2,\"trace_fnv1a\":\"ffffffffffffffff\","
+                                   "\"frame_arena_peak_bytes\":9,\"state_bytes_copied\":2,\"tree_bytes_copied\":3,"
+                                   "\"last_patch_bytes\":4,\"last_patch_ops\":5,\"p50_ns\":7,\"p95_ns\":60,\"p99_ns\":60,"
+                                   "\"median_run_p50_ns\":4}\n")))
+                 "js report: one frame and a full trace")
+             (sc-js-bad-reports spec bad 0))))))
+
+;; Every malformed worker output must be refused.
+(def- sc-js-bad-reports ((spec JsSpec) (bad (list (pair str str))) (acc i64)) -> i64 !io
+  (if (null bad)
+    acc
+    (sc-js-bad-reports spec (cdr bad)
+      (+ acc (sc (null (js-boundary-report spec "sc" 3 4 3 nil (car (car bad))))
+                 (cat "js report refuses: " (cdr (car bad))))))))
+
+;; Link napi_leaf_test.aln with the message leaves alone and run it.
+(def- sc-napi-leaves ((clang str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((bin (cat out-dir "/napi-leaf-test"))
+         (obj (cat out-dir "/napi_leaf_test.o"))
+         (leaf (napi-leaf-obj out-dir))
+         (r1 (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io"
+                                "--target" (host-target) "-O2" "--verify-ir"
+                                "--file" "bench/touch/napi_leaf_test.aln" "--out-obj" obj) nil))
+         (r2 (if (and (= (at r1 0) 0) (not (null leaf)))
+               (sh/exec-cmd (list clang obj leaf "-o" bin) nil)
+               (vec 1 "" "napi leaf compile")))
+         (r3 (if (= (at r2 0) 0) (sh/exec-cmd (list bin) nil) r2)))
+    (if (= (at r3 0) 0) nil (print-err (cat (at r1 2) (at r3 2))))
+    (sc (and (= (at r3 0) 0) (s/contains (at r3 1) "[PASS] napi_leaf_s")) "addon error messages")))
+
+;; Patch facts the JS arms and the pure-Alien arm both report.
+(def- js-patch-facts ((raw str)) -> str
+  (cat (scrape-str raw "trace_fnv1a") "/" (scrape-str raw "last_patch_bytes") "/" (scrape-str raw "last_patch_ops")))
+
+;; One JS boundary arm must reproduce the patch of the pure-Alien arm and echo its own settings.
+(def- sc-js-arm ((node str) (addon str) (spec JsSpec) (jitless bool) (e2e bool) (want str)) -> i64 (!io !exec)
+  (let* ((wid (JsSpec-id spec))
+         (raw (arm-js-boundary node addon wid "3" "5" "2" "sc" jitless e2e))
+         (out (if (null raw) "" raw)))
+    (sc (and (equal (js-patch-facts out) want) (equal (scrape-str out "mode") "js-boundary-proxy")
+             (equal (scrape-str out "arm") "sc") (equal (scrape-str out "workload") (JsSpec-name spec))
+             (equal (scrape-str out "end_to_end") (if e2e "true" "false"))
+             (= (scrape-int out "warm") 3) (= (scrape-int out "frames") 5) (= (scrape-int out "runs") 2)
+             (> (scrape-int out "p50_ns") 0) (<= (scrape-int out "p50_ns") (scrape-int out "p95_ns"))
+             (<= (scrape-int out "p95_ns") (scrape-int out "p99_ns")) (> (scrape-int out "median_run_p50_ns") 0)
+             (> (scrape-int out "tree_bytes_copied") (scrape-int out "state_bytes_copied"))
+             (> (scrape-int out "frame_arena_peak_bytes") (scrape-int out "tree_bytes_copied")))
+      (cat "js boundary " wid (if jitless " jitless" " jit") (if e2e " end-to-end" "") " == native_bench"))))
+
+;; Every workload through the JIT arm and through the jitless end-to-end arm, against the pure-Alien patch.
+(def- sc-js-workloads ((node str) (addon str) (native str) (specs (list JsSpec)) (acc i64)) -> i64 (!io !exec)
+  (if (null specs)
+    acc
+    (let* ((wid (JsSpec-id (car specs)))
+           (raw (arm-alien-native native wid "3" "5" "2" "sc" nil))
+           (want (js-patch-facts (if (null raw) "?" raw))))
+      (sc-js-workloads node addon native (cdr specs)
+        (+ acc (+ (sc-js-arm node addon (car specs) nil nil want) (sc-js-arm node addon (car specs) t t want)))))))
+
+;; A bad count or flag must stop the runner before it creates anything. The commands run in a private directory of
+;; their own, because the self-check that contains this check may itself have been given an explicit path like
+;; ./--bogus, and no directory of the caller may be inspected or removed.
+(def- sc-cli-nothing () -> i64 (!io !exec !fs !fs-ro !try)
+  (sh/with-temp-dir "alien-bench-cli-"
+    (lambda ((scratch str)) -> i64
+      (let* ((root (let ((c (sh/cwd))) (if (null c) "." c)))
+             (runner (list (cat root "/build/alien-run") "--lib-dir" (cat root "/lib")
+                           (cat root "/bench/touch/run_touch_bench.aln")))
+             (r (sh/exec-in-dir scratch nil (append runner (list "--runs" "1x" "bad-runs")) nil))
+             (flag (sh/exec-in-dir scratch nil (append runner (list "--self-check" "--bogus")) nil)))
+        (sc (and (= (at r 0) 2) (s/contains (at r 1) "--runs must be 1..100, got '1x'")
+                 (not (sh/exists-p (cat scratch "/bad-runs")))
+                 (= (at flag 0) 2) (s/contains (at flag 1) "--self-check takes exactly one <out_dir>")
+                 (not (sh/exists-p (cat scratch "/--bogus"))))
+            "cli: a bad count or flag creates nothing")))))
+
+;; The addon, the JS arms and the hot-reload proxy that shares its entry points. Node is optional, so its absence is a
+;; skip; an addon that will not build when Node is there is a failure.
+(def- sc-js ((pre Pre) (native str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (Pre-node pre)) (rejects (sc-cli-nothing)))
+    (if (null node)
+      (progn (print "[SKIP] JS boundary arms: node not found") rejects)
+      (let ((addon (build-napi-addon pre out-dir)))
+        (if (null addon)
+          (+ rejects (sc nil "addon build"))
+          (let ((hmr (run-c3-node-hmr node addon (cat out-dir "/hmr") 2)))
+            (+ rejects (+ (sc-js-workloads node addon native (js-specs) 0)
+                          (sc (and (CR-ok hmr) (> (CR-median-ns hmr) 0)) "node hot-reload proxy over the addon")))))))))
+
 ;; Build every driver in `out-dir` and check it; returns the number of failures.
 (def- sc-drivers ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((wls (workloads-quick))
@@ -2138,13 +2514,13 @@
       ((not (and native-ok (= (len aots) (len wls)) (= (len compiled) (len wls)))) (sc nil "workload builds"))
       (t
         (+ (+ (sc-workloads engine native aots out-dir 0) (+ (sc-bottom engine native out-dir) (sc-rejects engine reload out-dir)))
-           (+ (sc-reload reload out-dir) (+ (sc-leaves clang out-dir) (sc-probe pre out-dir dev))))))))
+           (+ (sc-reload reload out-dir) (+ (+ (sc-leaves clang out-dir) (sc-napi-leaves clang out-dir)) (+ (sc-js pre native out-dir) (sc-probe pre out-dir dev)))))))))
 
 ;; Run every check; returns the exit code.
 (def- self-check ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((pre (run-preflight))
          (clang (Pre-clang pre))
-         (stats (sc-stats))
+         (stats (+ (sc-stats) (+ (sc-args) (sc-js-report))))
          (fails (if (null clang)
                   (progn (print "[SKIP] engine drivers: clang not found") stats)
                   (+ stats (sc-drivers pre clang out-dir)))))
@@ -2155,50 +2531,56 @@
 ;; CLI parsing + entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Helper `xa-cli-main`.
+;; A validated command line. `runs` is nil when the caller did not ask, which is not the same as asking for zero.
+(struct Cli (self bool) (quick bool) (runs (? i64)) (out str))
+
+;; Entry point. The command line is settled before anything is created, so a bad count or a stray flag leaves no
+;; output directory and starts no arm.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (let* ((args (cdr (sys-argv)))
-         (self (and (= (len args) 2) (equal (car args) "--self-check")))
-         (parsed (parse-args (if self (cdr args) args) nil nil)))
-    (cond
-      ((or (not (pairp parsed)) (null (cdr (cdr parsed))))
-        (progn
-          (print "usage: run_touch_bench.aln [--quick] [--runs N] <out_dir> | --self-check <out_dir>")
-          2))
-      (self
-        (if (sh/mkdir-p (cadr args)) (self-check (resolve-symlink (cadr args))) (progn (print "ERROR: cannot create out_dir") 2)))
-      (t
-        (run-main (car parsed) (car (cdr parsed)) (nth 2 parsed))))))
+  (match (parse-args (cdr (sys-argv)) nil nil)
+    ((res/Err why)
+     (progn (print why)
+            (print "usage: run_touch_bench.aln [--quick] [--runs N] <out_dir> | --self-check <out_dir>")
+            2))
+    ((res/Ok cli)
+     (if (Cli-self cli)
+       (if (sh/mkdir-p (Cli-out cli))
+         (self-check (resolve-symlink (Cli-out cli)))
+         (progn (print "ERROR: cannot create out_dir") 2))
+       (run-main cli)))))
 
-;; Parse flags: --quick and --runs N; final positional is out_dir.
-(def- parse-args ((args (list str)) (quick (? bool)) (runs-opt (? i64)))
-  -> (list any) (!io)
+;; Parse flags: --self-check on its own, or --quick and --runs N and then exactly one output directory. Counts go
+;; through the strict checks on the token as written, so 1x is not 1 and 0 is not the default, and a flag can never
+;; become the name of a directory.
+(def- parse-args ((args (list str)) (quick bool) (runs-opt (? i64))) -> (res/Result Cli str)
   (cond
-    ((null args)
-     (list (if (null quick) nil quick)
-           (if (null runs-opt) 0 runs-opt) ""))
-    ((equal (car args) "--quick")
-      (parse-args (cdr args) t runs-opt))
+    ((null args) (res/Err "missing <out_dir>"))
+    ((equal (car args) "--self-check")
+     (if (and (not quick) (null runs-opt) (= (len args) 2)
+              (not (equal (cadr args) "")) (not (s/starts-with (cadr args) "--")))
+       (res/Ok (make-Cli t nil nil (cadr args)))
+       (res/Err "--self-check takes exactly one <out_dir>")))
+    ((equal (car args) "--quick") (parse-args (cdr args) t runs-opt))
     ((equal (car args) "--runs")
-      (if (null (cdr args))
-        (progn (print "--runs requires N") (list nil 0 ""))
-        (parse-args (cdr (cdr args)) quick (int (car (cdr args))))))
-    ((s/starts-with (car args) "--")
-      (progn (print (cat "unknown flag: " (car args)))
-             (list nil 0 "")))
-    (t (list (if (null quick) nil quick)
-             (if (null runs-opt) 0 runs-opt) (car args)))))
+     (cond
+       ((null (cdr args)) (res/Err "--runs requires N"))
+       ((not (null runs-opt)) (res/Err "--runs given twice"))
+       (t (let ((n (runs-count (cadr args))))
+            (if (null n)
+              (res/Err (cat "--runs must be 1..100, got '" (cadr args) "'"))
+              (parse-args (cdr (cdr args)) quick n))))))
+    ((s/starts-with (car args) "--") (res/Err (cat "unknown flag: " (car args))))
+    ((not (null (cdr args))) (res/Err (cat "unexpected argument: " (cadr args))))
+    ((equal (car args) "") (res/Err "missing <out_dir>"))
+    (t (res/Ok (make-Cli nil quick runs-opt (car args))))))
 
-;; After arg parsing, create the out dir, resolve it to an absolute path (so
-;; Go GOCACHE and Node require() work identically for relative out_dirs), and
-;; dispatch to do-run; returns exit code.
-(def- run-main ((quick-opt any) (runs-opt i64) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((quick (equal quick-opt t))
-         (runs
-           (cond
-             ((> runs-opt 0) runs-opt)
-             (quick (runs-quick))
-             (t (runs-full)))))
+;; Create the out dir, resolve it to an absolute path (so Go GOCACHE and Node require() work identically for relative
+;; out_dirs), and dispatch to do-run; returns exit code.
+(def- run-main ((cli Cli)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((quick (Cli-quick cli))
+         (asked (Cli-runs cli))
+         (runs (if (null asked) (if quick (runs-quick) (runs-full)) asked))
+         (out-dir (Cli-out cli)))
     (if (not (sh/mkdir-p out-dir))
       (progn (print (cat "ERROR: cannot mkdir -p " out-dir)) 2)
       (do-run quick runs (resolve-symlink out-dir)))))

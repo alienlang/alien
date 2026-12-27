@@ -8,8 +8,8 @@
  * download. Verified against Node v24 (N-API version 10) on Linux x86-64.
  *
  * Status types follow upstream node_api.h exactly. Values and sizes are taken
- * from the Node 24 headers (node_api_types.h, js_native_api_types.h). We only
- * declare what the addon actually uses.
+ * from the Node 24 headers (node_api_types.h, js_native_api_types.h). We declare only what the
+ * addon calls.
  */
 #ifndef ALIEN_TOUCH_NAPI_MINIMAL_H
 #define ALIEN_TOUCH_NAPI_MINIMAL_H
@@ -24,11 +24,7 @@ extern "C" {
 
 typedef struct napi_env__      *napi_env;
 typedef struct napi_value__    *napi_value;
-typedef struct napi_ref__      *napi_ref;
-typedef struct napi_handle_scope__ *napi_handle_scope;
-typedef struct napi_escapable_handle_scope__ *napi_escapable_handle_scope;
 typedef struct napi_callback_info__ *napi_callback_info;
-typedef struct napi_deferred__ *napi_deferred;
 
 typedef enum {
     napi_ok = 0,
@@ -84,18 +80,6 @@ typedef struct {
     void          *data;
 } napi_property_descriptor;
 
-#define NAPI_AUTO_LENGTH ((size_t)-1)
-
-typedef struct {
-    int32_t nm_version;
-    uint32_t nm_flags;
-    const char *nm_filename;
-    napi_value (*nm_register_func)(napi_env env, napi_value exports);
-    const char *nm_modname;
-    void *nm_priv;
-    void *reserved[4];
-} napi_module;
-
 /* -------------------------------------------------------------------- */
 /* Minimal runtime-resolved subset of N-API we actually call.           */
 /* -------------------------------------------------------------------- */
@@ -105,37 +89,19 @@ napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo,
                              napi_value *this_arg, void **data);
 napi_status napi_typeof(napi_env env, napi_value value, napi_valuetype *result);
 napi_status napi_get_value_uint32(napi_env env, napi_value value, uint32_t *result);
-napi_status napi_get_value_int64(napi_env env, napi_value value, int64_t *result);
 napi_status napi_get_value_bool(napi_env env, napi_value value, bool *result);
-napi_status napi_get_value_double(napi_env env, napi_value value, double *result);
-napi_status napi_get_value_string_utf8(napi_env env, napi_value value,
-                                       char *buf, size_t bufsize, size_t *result);
 napi_status napi_create_int32(napi_env env, int32_t value, napi_value *result);
 napi_status napi_create_uint32(napi_env env, uint32_t value, napi_value *result);
 napi_status napi_call_function(napi_env env, napi_value recv, napi_value func,
                                size_t argc, const napi_value *argv,
                                napi_value *result);
 napi_status napi_create_int64(napi_env env, int64_t value, napi_value *result);
-napi_status napi_create_double(napi_env env, double value, napi_value *result);
-napi_status napi_create_string_utf8(napi_env env, const char *str, size_t length,
-                                    napi_value *result);
-napi_status napi_get_boolean(napi_env env, bool value, napi_value *result);
 napi_status napi_get_undefined(napi_env env, napi_value *result);
-napi_status napi_get_null(napi_env env, napi_value *result);
 napi_status napi_create_object(napi_env env, napi_value *result);
-napi_status napi_create_array(napi_env env, napi_value *result);
-napi_status napi_create_array_with_length(napi_env env, size_t length, napi_value *result);
-napi_status napi_get_array_length(napi_env env, napi_value value, uint32_t *result);
 napi_status napi_set_named_property(napi_env env, napi_value object,
                                     const char *utf8name, napi_value value);
 napi_status napi_get_named_property(napi_env env, napi_value object,
                                     const char *utf8name, napi_value *result);
-napi_status napi_set_element(napi_env env, napi_value object, uint32_t index,
-                             napi_value value);
-napi_status napi_get_element(napi_env env, napi_value object, uint32_t index,
-                             napi_value *result);
-napi_status napi_create_function(napi_env env, const char *utf8name, size_t length,
-                                 napi_callback cb, void *data, napi_value *result);
 napi_status napi_define_properties(napi_env env, napi_value object,
                                    size_t property_count,
                                    const napi_property_descriptor *properties);
@@ -155,8 +121,6 @@ napi_status napi_create_bigint_uint64(napi_env env, uint64_t value,
                                       napi_value *result);
 napi_status napi_get_value_bigint_uint64(napi_env env, napi_value value,
                                          uint64_t *result, bool *lossless);
-
-void napi_module_register(napi_module *mod);
 
 #ifdef __cplusplus
 }

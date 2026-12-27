@@ -1,37 +1,26 @@
 /*
- * bench/touch/am_napi_addon.c -- JS + Native C11 Boundary Proxy addon for
- * AlienTouch benchmarks (Arms 4 and 5 of docs/TOUCH.md section 7.1).
+ * bench/touch/am_napi_addon.c -- JS + Native C11 Boundary Proxy addon for the AlienTouch benchmarks (Arms 4 and 5).
  *
- * Exposes the shared C11 engine (am_vm.c + am_layout.c + am_reconcile.c +
- * am_codec.c + am_runtime.c + am_reload.c + am_ios_reconciler.c +
- * AMUIKitMockRuntime.c) to JavaScript so a V8 (JIT and --jitless) driver
- * can execute the identical 5 benchmark workloads and verify per-frame
- * AMBP patch hashes byte-for-byte against the native bench_engine runs.
+ * A V8 driver (JIT and --jitless) builds real JS VNode objects, serializes them, and crosses into the shared C11 layout,
+ * reconcile and codec pipeline here, with no am_vm bytecode loaded or executed. The per-frame AMBP patch hashes match the
+ * native bench_engine runs byte for byte. The hot-reload proxy in run_touch_bench.aln drives the same entry points.
  *
- * Every N-API entrypoint validates argc exactly, null-checks every
- * unwrap_handle return, calls napi_is_buffer before napi_get_buffer_info
- * on every Buffer parameter, uses BigInt for every uint64_t token exchange
- * so tokens > 2^53 - 1 never silently lose precision, and unconditionally
- * calls am_app_abort(... AM_ABORT_VALIDATION) when make_envelope fails
- * after AM_STATUS_PATCH_PENDING or AM_STATUS_MEASURE_PENDING so no pending
- * token is ever stranded. createApp cleans up h->app/h->host/h->bc_copy/h
- * on any error path (including when napi_create_external itself fails) so
- * nothing leaks when the addon reports an error to JS.
+ * The calls the clock covers stay in C. Typed Alien-S cannot call Node or the engine, and an ordinary Alien library can
+ * export napi_register_module_v1 that Node loads happily, but its cheapest callback ran about 400 more instructions than
+ * the C one in Callgrind, before the engine call per VNode that decode_js_vnode makes. Charging that to the JavaScript
+ * arm would measure our glue instead of JavaScript, so Alien takes the work outside the clock instead: napi_leaf_s.als
+ * formats the error messages, and run_touch_bench.aln owns the workload table, argument checks, statistics and report.
  *
- * Labeled honestly in the report as:
- *   "JS + Native C11 Boundary Proxy (V8 JIT, modeled on RN Fabric;
- *    not upstream React Native / Yoga)"
- * and under `node --jitless` as a sensitivity probe (not Hermes).
- * Build:
- *   Compile the am_ios, am_mock, am_core, am_core_aot, am_core_reload, am_anim, am_codec, am_layout, am_reload,
- *   am_reconcile and am_vm leaves with `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir`.
- *   clang -shared -fPIC -std=c11 -O2 -Wall -Wextra -Werror \
- *     -Ibench/touch -Iext/touch/core -Iext/touch/ios \
- *     bench/touch/am_napi_addon.c ext/touch/core/am_*.c \
- *     ext/touch/ios/am_ios_reconciler.c ext/touch/ios/AMUIKitMockRuntime.c \
- *     am_ios_leaf_s.o am_core_leaf_s.o am_core_aot_leaf_s.o am_core_reload_leaf_s.o \
- *     am_anim_leaf_s.o am_codec_leaf_s.o am_layout_leaf_s.o am_reload_leaf_s.o am_reconcile_leaf_s.o \
- *     am_vm_leaf_s.o am_mock_leaf_s.o -o am_napi_addon.node
+ * Every N-API entrypoint validates argc exactly, null-checks every unwrap_handle return, calls napi_is_buffer before
+ * napi_get_buffer_info on every Buffer parameter, uses BigInt for every uint64_t token so tokens above 2^53 - 1 never
+ * lose precision, and calls am_app_abort(... AM_ABORT_VALIDATION) when make_envelope fails after a pending status, so no
+ * pending token is ever stranded. createJsTreeApp frees the handle on any error path, including a failed external.
+ *
+ * Labeled honestly in the report as "JS + Native C11 Boundary Proxy (V8 JIT, modeled on RN Fabric; not upstream React
+ * Native / Yoga)" and, under `node --jitless`, as a sensitivity probe (not Hermes).
+ *
+ * Build: run_touch_bench.aln compiles the engine leaves and napi_leaf_s.als with `build/alien --alien-s`, then compiles
+ * this file and the engine with clang -shared -fPIC -std=c11 -O2 -Wall -Wextra -Werror.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "am_napi_minimal.h"
@@ -43,21 +32,24 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* The error messages, from napi_leaf_s.als. Each writes a NUL-terminated message that fits the buffer. */
+int64_t napi_argc_msg(uint8_t *out, int64_t cap, const uint8_t *fn, int64_t fn_len, int64_t want, int64_t got);
+int64_t napi_buffer_msg(uint8_t *out, int64_t cap, const uint8_t *arg, int64_t arg_len);
+int64_t napi_apply_msg(uint8_t *out, int64_t cap, int64_t rc, int64_t need_reset);
+
 /* Wrap a napi call: on any non-ok status throw and return NULL. */
 #define NAPI_CALL(env, expr) do { \
     napi_status _s = (expr); \
     if (_s != napi_ok) { napi_throw_error((env), NULL, #expr); return NULL; } \
 } while (0)
 
-/* Per-app handle: owns the AmApp, the AMBC byte copy, the iOS mock host +
+/* Per-app handle: owns the AmApp, the iOS mock host +
  * UIKit mock, and the host-op function table. One persistent AmIosHost +
- * AmMockUIKit are allocated per createApp() call (matching bench_engine.aln's
+ * AmMockUIKit are allocated per createJsTreeApp() call (matching bench_engine.aln's
  * end-to-end path) so the shadow tree accumulates committed state across
  * every frame of the run. */
 typedef struct {
     AmApp *app;
-    uint8_t *bc_copy;
-    size_t   bc_len;
     AmMockUIKit mock;
     AmIosHost  *host; /* created lazily on the first applyPatch() call. */
     AMUIKitOps ops;
@@ -74,12 +66,11 @@ static HandleData *g_active_js_handle = NULL;
 
 /* Free every resource owned by a HandleData. Safe to call on a partially-
  * initialized handle (NULL fields are skipped). Used both by N-API's
- * finalizer and by the createApp error paths. */
+ * finalizer and by the createJsTreeApp error paths. */
 static void handle_destroy(HandleData *h) {
     if (h == NULL) return;
     if (h->host != NULL) am_ios_host_destroy(h->host);
     if (h->app  != NULL) am_app_destroy(h->app);
-    free(h->bc_copy);
     free(h);
 }
 
@@ -98,39 +89,23 @@ static HandleData *unwrap_handle(napi_env env, napi_value v) {
     return (HandleData *)data;
 }
 
-/* Local snprintf shim so this addon stays off <stdio.h> for v8-abi
- * portability: writes "<fn>: wrong argc want=<want> got=<got>" into buf. */
-static void argc_msg(char *buf, size_t cap, const char *fn,
-                     size_t want, size_t got) {
-    const char *suffix = ": wrong argc";
-    size_t p = 0;
-    for (size_t i = 0; fn[i] && p + 1 < cap; ++i) buf[p++] = fn[i];
-    for (size_t i = 0; suffix[i] && p + 1 < cap; ++i) buf[p++] = suffix[i];
-    /* Append " want=<want> got=<got>" using tiny integer formatter. */
-    const char *w = " want=";
-    for (size_t i = 0; w[i] && p + 1 < cap; ++i) buf[p++] = w[i];
-    char tmp[32]; int t = 0;
-    uint64_t v = (uint64_t)want;
-    if (v == 0) { tmp[t++] = '0'; } else {
-        while (v > 0 && t < (int)sizeof(tmp)) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }
-    }
-    while (t > 0 && p + 1 < cap) buf[p++] = tmp[--t];
-    const char *g = " got=";
-    for (size_t i = 0; g[i] && p + 1 < cap; ++i) buf[p++] = g[i];
-    t = 0; v = (uint64_t)got;
-    if (v == 0) { tmp[t++] = '0'; } else {
-        while (v > 0 && t < (int)sizeof(tmp)) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }
-    }
-    while (t > 0 && p + 1 < cap) buf[p++] = tmp[--t];
-    buf[p] = '\0';
-}
-
 /* Validate exact argc for every entrypoint. Returns true iff `got` equals
- * `want`; otherwise throws a descriptive error and the caller returns NULL. */
-static bool check_argc(napi_env env, size_t got, size_t want, const char *fn) {
+ * `want`; otherwise throws a descriptive error and the caller returns NULL.
+ * The timed entry points call this, and clang inlined it once the error
+ * formatter moved out of the file, which made the measured JavaScript arm
+ * a little faster for a reason that had nothing to do with JavaScript.
+ * Keeping it out of line keeps the old code shape. The wrapper's own
+ * overhead still moved by less than 0.1% in either direction, depending on
+ * the compiler and on the mode: a w4 Callgrind replay counted the wrapper's
+ * own instructions as a share of the native instructions in the timed
+ * calls, at +0.079% engine-only and +0.095% end-to-end under LLVM 21 and
+ * -0.038% end-to-end under Clang 23. The timed JavaScript frame loop did
+ * not change, and neither did the engine or the decode. */
+static bool __attribute__((noinline)) check_argc(napi_env env, size_t got, size_t want, const char *fn) {
     if (got == want) return true;
     char msg[96];
-    argc_msg(msg, sizeof(msg), fn, want, got);
+    (void)napi_argc_msg((uint8_t *)msg, (int64_t)sizeof(msg), (const uint8_t *)fn, (int64_t)strlen(fn),
+                        (int64_t)want, (int64_t)got);
     napi_throw_error(env, NULL, msg);
     return false;
 }
@@ -141,68 +116,15 @@ static bool require_buffer(napi_env env, napi_value v, const char *arg_name) {
     bool is_buf = false;
     if (napi_is_buffer(env, v, &is_buf) != napi_ok || !is_buf) {
         char msg[96];
-        size_t p = 0;
-        for (size_t i = 0; arg_name[i] && p + 1 < sizeof(msg); ++i) msg[p++] = arg_name[i];
-        const char *s = " must be a Buffer";
-        for (size_t i = 0; s[i] && p + 1 < sizeof(msg); ++i) msg[p++] = s[i];
-        msg[p] = '\0';
+        (void)napi_buffer_msg((uint8_t *)msg, (int64_t)sizeof(msg), (const uint8_t *)arg_name,
+                              (int64_t)strlen(arg_name));
         napi_throw_error(env, NULL, msg);
         return false;
     }
     return true;
 }
 
-/* ------------------------------------------------------------------------- */
-/* createApp({ambc, hostPolicy}) -> external handle                          */
-/* ------------------------------------------------------------------------- */
-
-static napi_value fn_create(napi_env env, napi_callback_info info) {
-    size_t argc = 1;
-    napi_value argv[1];
-    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-    if (!check_argc(env, argc, 1, "createApp")) return NULL;
-
-    napi_value bc_val, host_val;
-    NAPI_CALL(env, napi_get_named_property(env, argv[0], "ambc", &bc_val));
-    NAPI_CALL(env, napi_get_named_property(env, argv[0], "hostPolicy", &host_val));
-    if (!require_buffer(env, bc_val, "options.ambc")) return NULL;
-    uint32_t host_policy = 0;
-    NAPI_CALL(env, napi_get_value_uint32(env, host_val, &host_policy));
-    void *bc_data = NULL;
-    size_t bc_len = 0;
-    NAPI_CALL(env, napi_get_buffer_info(env, bc_val, &bc_data, &bc_len));
-
-    HandleData *h = calloc(1, sizeof(HandleData));
-    if (h == NULL) { napi_throw_error(env, NULL, "oom HandleData"); return NULL; }
-    h->bc_copy = malloc(bc_len);
-    if (h->bc_copy == NULL) { handle_destroy(h); napi_throw_error(env, NULL, "oom bc_copy"); return NULL; }
-    memcpy(h->bc_copy, bc_data, bc_len);
-    h->bc_len = bc_len;
-    h->app = am_app_create(host_policy);
-    if (h->app == NULL) { handle_destroy(h); napi_throw_error(env, NULL, "am_app_create"); return NULL; }
-    int rc = am_app_load_bytecode(h->app, h->bc_copy, h->bc_len);
-    if (rc != AM_OK) { handle_destroy(h); napi_throw_error(env, NULL, "am_app_load_bytecode"); return NULL; }
-    am_mock_uikit_init(&h->mock);
-    h->ops = am_mock_uikit_ops();
-    h->host = NULL; /* created lazily on first apply() call */
-
-    napi_value ext;
-    napi_status s = napi_create_external(env, h, handle_finalize, NULL, &ext);
-    if (s != napi_ok) {
-        /* Finalizer never ran: free manually so h->app / h->bc_copy / h
-         * are not leaked (Neon review C1/M1). */
-        handle_destroy(h);
-        napi_throw_error(env, NULL, "napi_create_external");
-        return NULL;
-    }
-    return ext;
-}
-
-/* ------------------------------------------------------------------------- */
-/* step(handle, amevBuffer) -> {status, patch, measure}                      */
-/* ------------------------------------------------------------------------- */
-
-/* Build the JS envelope object. On ANY N-API failure inside this builder
+/* Build the JS envelope object for a step or measure reply. On ANY N-API failure inside this builder
  * after the engine has already staged a pending token (AM_STATUS_PATCH_
  * PENDING / AM_STATUS_MEASURE_PENDING), unconditionally call
  * am_app_abort(... AM_ABORT_VALIDATION) so the engine never has a stranded
@@ -297,46 +219,6 @@ static napi_value make_envelope(napi_env env, HandleData *h, int rc,
     return out;
 }
 
-static napi_value fn_step(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value argv[2];
-    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-    if (!check_argc(env, argc, 2, "step")) return NULL;
-    HandleData *h = unwrap_handle(env, argv[0]);
-    if (h == NULL) { napi_throw_error(env, NULL, "step: null handle"); return NULL; }
-    if (!require_buffer(env, argv[1], "amev")) return NULL;
-    void *data; size_t len;
-    NAPI_CALL(env, napi_get_buffer_info(env, argv[1], &data, &len));
-    AmPatchEnvelope patch;
-    AmMeasureEnvelope meas;
-    int rc = am_app_step(h->app, (const uint8_t *)data, len, &patch, &meas);
-    return make_envelope(env, h, rc, &patch, &meas);
-}
-
-static napi_value fn_provide_measures(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
-    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-    if (!check_argc(env, argc, 3, "provideMeasures")) return NULL;
-    HandleData *h = unwrap_handle(env, argv[0]);
-    if (h == NULL) { napi_throw_error(env, NULL, "provideMeasures: null handle"); return NULL; }
-    uint64_t tok;
-    bool lossless = false;
-    NAPI_CALL(env, napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless));
-    if (!lossless) {
-        napi_throw_error(env, NULL, "provideMeasures: pendingToken BigInt not lossless");
-        return NULL;
-    }
-    if (!require_buffer(env, argv[2], "ammr")) return NULL;
-    void *data; size_t len;
-    NAPI_CALL(env, napi_get_buffer_info(env, argv[2], &data, &len));
-    AmPatchEnvelope patch;
-    AmMeasureEnvelope meas;
-    int rc = am_app_provide_measures(h->app, tok, (const uint8_t *)data,
-                                     len, &patch, &meas);
-    return make_envelope(env, h, rc, &patch, &meas);
-}
-
 static napi_value fn_provide_measures_js(napi_env env, napi_callback_info info) {
     size_t argc = 4;
     napi_value argv[4];
@@ -391,28 +273,6 @@ static napi_value fn_commit(napi_env env, napi_callback_info info) {
     return out;
 }
 
-static napi_value fn_abort(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value argv[3];
-    NAPI_CALL(env, napi_get_cb_info(env, info, &argc, argv, NULL, NULL));
-    if (!check_argc(env, argc, 3, "abort")) return NULL;
-    HandleData *h = unwrap_handle(env, argv[0]);
-    if (h == NULL) { napi_throw_error(env, NULL, "abort: null handle"); return NULL; }
-    uint64_t tok;
-    bool lossless = false;
-    NAPI_CALL(env, napi_get_value_bigint_uint64(env, argv[1], &tok, &lossless));
-    if (!lossless) {
-        napi_throw_error(env, NULL, "abort: pendingToken BigInt not lossless");
-        return NULL;
-    }
-    int64_t reason;
-    NAPI_CALL(env, napi_get_value_int64(env, argv[2], &reason));
-    int rc = am_app_abort(h->app, tok, (AmAbortReason)reason);
-    napi_value out;
-    NAPI_CALL(env, napi_create_int64(env, (int64_t)rc, &out));
-    return out;
-}
-
 /* applyPatch(handle, patchBuffer, measureEnvGen) -> int rc. Routes the
  * staged AMBP bytes through the persistent AmIosHost + AmMockUIKit created
  * lazily on the first call. Fails loudly (throws) if am_ios_host_apply_patch
@@ -442,9 +302,6 @@ static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
             napi_throw_error(env, NULL, "am_ios_host_create");
             return NULL;
         }
-        if (h->bc_copy != NULL && h->bc_len > 0U) {
-            (void)am_ios_host_load_bytecode(h->host, h->bc_copy, h->bc_len);
-        }
     }
     bool need_reset = false;
     AmPatchEnvelope env_struct;
@@ -455,21 +312,7 @@ static napi_value fn_apply_patch(napi_env env, napi_callback_info info) {
     int rc = am_ios_host_apply_patch(h->host, &env_struct, &need_reset);
     if (rc != AM_OK || need_reset) {
         char msg[96];
-        size_t p = 0;
-        const char *base = "am_ios_host_apply_patch failed rc=";
-        for (size_t i = 0; base[i] && p + 1 < sizeof(msg); ++i) msg[p++] = base[i];
-        char tmp[16]; int t = 0; int v = rc;
-        bool neg = v < 0;
-        if (neg) v = -v;
-        if (v == 0) tmp[t++] = '0';
-        while (v > 0 && t < (int)sizeof(tmp)) { tmp[t++] = (char)('0' + (v % 10)); v /= 10; }
-        if (neg && p + 1 < sizeof(msg)) msg[p++] = '-';
-        while (t > 0 && p + 1 < sizeof(msg)) msg[p++] = tmp[--t];
-        if (need_reset) {
-            const char *n = " need_reset";
-            for (size_t i = 0; n[i] && p + 1 < sizeof(msg); ++i) msg[p++] = n[i];
-        }
-        msg[p] = '\0';
+        (void)napi_apply_msg((uint8_t *)msg, (int64_t)sizeof(msg), (int64_t)rc, need_reset ? 1 : 0);
         napi_throw_error(env, NULL, msg);
         return NULL;
     }
@@ -849,14 +692,10 @@ static napi_value fn_step_js_tree(napi_env env, napi_callback_info info) {
 
 static napi_value do_register(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
-        {"createApp",             NULL, fn_create,               NULL, NULL, NULL, 0, NULL},
         {"createJsTreeApp",       NULL, fn_create_js_tree_app,   NULL, NULL, NULL, 0, NULL},
-        {"step",                  NULL, fn_step,                 NULL, NULL, NULL, 0, NULL},
         {"stepJsTree",            NULL, fn_step_js_tree,         NULL, NULL, NULL, 0, NULL},
-        {"provideMeasures",       NULL, fn_provide_measures,     NULL, NULL, NULL, 0, NULL},
         {"provideMeasuresJs",     NULL, fn_provide_measures_js,  NULL, NULL, NULL, 0, NULL},
         {"commit",                NULL, fn_commit,               NULL, NULL, NULL, 0, NULL},
-        {"abort",                 NULL, fn_abort,                NULL, NULL, NULL, 0, NULL},
         {"applyPatch",            NULL, fn_apply_patch,          NULL, NULL, NULL, 0, NULL},
         {"stats",                 NULL, fn_stats,                NULL, NULL, NULL, 0, NULL},
         {"committedViewEpoch",    NULL, fn_committed_view_epoch, NULL, NULL, NULL, 0, NULL},

@@ -1,0 +1,72 @@
+;;; bench/touch/napi_leaf_test.aln -- Direct checks of napi_leaf_s.als, the error messages the Node addon throws.
+;;;
+;;; The messages must stay the ones the C formatters produced, truncation included, because a failed arm prints them and
+;;; a reader greps for them. run_touch_bench.aln --self-check links this file with the leaves alone.
+
+(extern-c c-argc "napi_argc_msg" ((out c-ptr) (cap i64) (fn c-ptr) (fn-len i64) (want i64) (got i64)) -> i64)
+(extern-c c-buffer "napi_buffer_msg" ((out c-ptr) (cap i64) (arg c-ptr) (arg-len i64)) -> i64)
+(extern-c c-apply "napi_apply_msg" ((out c-ptr) (cap i64) (rc int) (need-reset i64)) -> i64)
+
+;; Print a failed check; returns the number of failures.
+(def- expect ((what str) (got str) (want str)) -> i64 !io
+  (if (equal got want) 0 (progn (print-err (cat "FAIL " what ": got '" got "', want '" want "'")) 1)))
+
+;; The NUL-terminated message in the `cap` bytes at `p`, with the length the leaf returned appended. A leaf that
+;; forgets the NUL or writes past `cap` runs into the sentinel the caller planted, so both show up here.
+(def- message ((p int) (cap i64) (n i64)) -> str !ffi
+  (cat (ffi-read-str p n) "/" (str n) "/" (str (if (fx= cap 0) (ffi-read-u8 p 0) (ffi-read-u8 p n)))
+       "/" (str (ffi-read-u8 p cap))))
+
+;; One workspace: a dirty buffer with a sentinel at `cap`, then the name the message quotes.
+(def- workspace ((cap i64) (name str)) -> int !ffi
+  (let ((p (ffi-alloc-buf 256)))
+    (ffi-memset p 65 256)
+    (ffi-write-u8 p cap 35)
+    (ffi-write-bytes (ffi-ptr-add p 128) 64 name)
+    p))
+
+;; The argc message for one name, count pair and buffer size.
+(def- argc-msg ((cap i64) (name str) (want i64) (got i64)) -> str !ffi
+  (let ((p (workspace cap name)))
+    (message p cap (c-argc p cap (ffi-ptr-add p 128) (len name) want got))))
+
+;; The Buffer message for one argument name and buffer size.
+(def- buffer-msg ((cap i64) (name str)) -> str !ffi
+  (let ((p (workspace cap name)))
+    (message p cap (c-buffer p cap (ffi-ptr-add p 128) (len name)))))
+
+;; The host-apply message for one status, reset flag and buffer size.
+(def- apply-msg ((cap i64) (rc int) (reset i64)) -> str !ffi
+  (let ((p (workspace cap "")))
+    (message p cap (c-apply p cap rc reset))))
+
+;; Every message the addon can throw, at the 96 bytes it passes and at sizes that cut each piece of the text in turn.
+;; An empty buffer gets nothing at all, which the C version could not survive.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((fails
+          (+ (+ (+ (expect "argc" (argc-msg 96 "stepJsTree" 4 2) "stepJsTree: wrong argc want=4 got=2/35/0/35")
+                   (expect "argc zero" (argc-msg 96 "stats" 1 0) "stats: wrong argc want=1 got=0/30/0/35"))
+                (+ (expect "argc wide" (argc-msg 96 "commit" 2 123456789) "commit: wrong argc want=2 got=123456789/39/0/35")
+                   (expect "buffer" (buffer-msg 96 "stepJsTree treeBuf") "stepJsTree treeBuf must be a Buffer/35/0/35")))
+             (+ (+ (expect "apply" (apply-msg 96 -102 0) "am_ios_host_apply_patch failed rc=-102/38/0/35")
+                   (expect "apply reset" (apply-msg 96 0 1) "am_ios_host_apply_patch failed rc=0 need_reset/46/0/35"))
+                (+ (expect "apply positive" (apply-msg 96 7 1) "am_ios_host_apply_patch failed rc=7 need_reset/46/0/35")
+                   (expect "apply int min" (apply-msg 96 -2147483648 0)
+                     "am_ios_host_apply_patch failed rc=-2147483648/45/0/35")))
+                (+ (expect "apply int32 max" (apply-msg 96 2147483647 0)
+                     "am_ios_host_apply_patch failed rc=2147483647/44/0/35")
+                   (+ (expect "apply i64 min" (apply-msg 96 -9223372036854775808 1)
+                        "am_ios_host_apply_patch failed rc=-9223372036854775808 need_reset/65/0/35")
+                      (expect "apply i64 max" (apply-msg 96 9223372036854775807 0)
+                        "am_ios_host_apply_patch failed rc=9223372036854775807/53/0/35")))))
+        (cuts
+          (+ (+ (+ (expect "cut name" (argc-msg 5 "stepJsTree" 4 2) "step/4/0/35")
+                   (expect "cut text" (argc-msg 17 "stepJsTree" 4 2) "stepJsTree: wron/16/0/35"))
+                (+ (expect "cut digits" (argc-msg 34 "commit" 2 123456789) "commit: wrong argc want=2 got=123/33/0/35")
+                   (expect "cut buffer" (buffer-msg 20 "amev") "amev must be a Buff/19/0/35")))
+             (+ (+ (expect "cut apply" (apply-msg 40 -102 1) "am_ios_host_apply_patch failed rc=-102 /39/0/35")
+                   (expect "one byte" (argc-msg 1 "stats" 1 0) "/0/0/35"))
+                (+ (expect "exact fit" (buffer-msg 21 "ame") "ame must be a Buffer/20/0/35")
+                   (expect "empty" (apply-msg 0 -1 1) "/0/35/35"))))))
+    (print (if (= (+ fails cuts) 0) "[PASS] napi_leaf_s" (cat "[FAIL] napi_leaf_s: " (str (+ fails cuts)))))
+    (if (= (+ fails cuts) 0) 0 1)))
