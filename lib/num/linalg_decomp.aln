@@ -119,13 +119,6 @@
           res
           (f64+ acc (flat-dot2 a ao b bo i (fx- len (fxand (fx- len i) 1)) len 0.0 0.0))))))
 
-  ;; Single-IV #505-BCE auto-vectorized in-place axpy: dst[doff..doff+len) += alpha * src[soff..soff+len).
-  (def- flat-axpy! ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (i i64) (len i64) (alpha f64)) -> !f64-vec
-    (if (fx>= i len) dst
-      (let ((pd (fx+ doff i)))
-        (flat-axpy! (f64-vec-set dst pd (f64+ (f64-vec-ref dst pd) (f64* alpha (f64-vec-ref src (fx+ soff i)))))
-          doff src soff (fx+ i 1) len alpha))))
-
   ;; Single-IV #505-BCE auto-vectorized in-place slice scale: w[off..off+len) *= s.
   (def- flat-scale! ((w !f64-vec) (off i64) (i i64) (len i64) (s f64)) -> !f64-vec
     (if (fx>= i len) w
@@ -136,28 +129,9 @@
     (if (fx>= i len) w
       (let ((p (fx+ off i))) (flat-div! (f64-vec-set w p (f64/ (f64-vec-ref w p) d)) off (fx+ i 1) len d))))
 
-  ;; Copies w lanes from borrowed src[soff..soff+w) into dst[0..w) via 512-bit/256-bit SIMD SLP.
-  (def- copy-slice-in ((src &f64-vec) (soff i64) (dst !f64-vec) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w) dst (copy-slice-in src soff (f64-vec-set dst j (f64-vec-ref src (fx+ soff j))) (fx+ j 1) w)))
-
   ;; Copies w lanes from borrowed src[soff..soff+w) into dst[doff..doff+w) via 512-bit/256-bit SIMD SLP.
   (def- copy-slice-off ((src &f64-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (w i64)) -> !f64-vec
     (if (fx>= j w) dst (copy-slice-off src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) doff (fx+ j 1) w)))
-
-  ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x8 two-chain update (uoff=0, 11 ZMM regs, loads m[cj] first) over stride-264 u[0..1848].
-  (def- axpy8-264! ((m !f64-vec) (coff i64) (u &f64-vec)
-                    (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (j i64) (w i64)) -> !f64-vec
-    (if (fx>= j w) m
-      (let* ((cj (fx+ coff j))
-             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref m cj) (f64* (f64-vec-ref u j) a0))
-                                   (f64* (f64-vec-ref u (fx+ j 264)) a1))
-                             (f64* (f64-vec-ref u (fx+ j 528)) a2))
-                       (f64* (f64-vec-ref u (fx+ j 792)) a3)))
-             (s1 (f64+ (f64+ (f64+ (f64* (f64-vec-ref u (fx+ j 1056)) a4)
-                                   (f64* (f64-vec-ref u (fx+ j 1320)) a5))
-                             (f64* (f64-vec-ref u (fx+ j 1584)) a6))
-                       (f64* (f64-vec-ref u (fx+ j 1848)) a7))))
-        (axpy8-264! (f64-vec-set m cj (f64+ s0 s1)) coff u a0 a1 a2 a3 a4 a5 a6 a7 (fx+ j 1) w))))
 
   ;; Zero-spill 512-bit AVX-512 / 256-bit AVX2 1x8 two-chain update (11 ZMM regs, loads m[cj] first) over stride-264 u[uoff + 0..1848].
   (def- axpy8-off-264! ((m !f64-vec) (coff i64) (u &f64-vec) (uoff i64)
@@ -421,7 +395,7 @@
              (a4 (f64- 0.0 (f64-vec-ref lu (fx+ rq 4)))) (a5 (f64- 0.0 (f64-vec-ref lu (fx+ rq 5))))
              (a6 (f64- 0.0 (f64-vec-ref lu (fx+ rq 6)))) (a7 (f64- 0.0 (f64-vec-ref lu (fx+ rq 7)))))
         (lu-sweep-axpy8
-          (axpy8-264! lu (fx+ ro col-off) u8 a0 a1 a2 a3 a4 a5 a6 a7 0 jw)
+          (axpy8-off-264! lu (fx+ ro col-off) u8 0 a0 a1 a2 a3 a4 a5 a6 a7 0 jw)
           u8 (fx+ r 1) h k0 col-off q jw n))))
 
   ;; Chooses panel width pb = 16 (2x8 rank-8 trailing sweeps, 4x4 panel TRSM); full when h <= 24.
@@ -661,15 +635,6 @@
        (let ((n (luraw-n raw)))
          (if (fx= n 0) (res/Ok 1.0) (lc/det-from-lu (luraw-lu raw) n (luraw-sign raw)))))))
 
-  ;; Solves A * X_j = e_j for j = 0..n-1 directly into an affine (!vec f64-vec).
-  (def- inv-cols-loop ((raw LuRaw) (j i64) (n i64) (out (!vec f64-vec)))
-    -> (res/Result (vec f64-vec) str)
-    (if (fx>= j n)
-      (res/Ok out)
-      (match (lu-solve-raw-vec raw (f64-vec-set (f64-vec-make n 0.0) j 1.0))
-        ((res/Err msg) (res/Err msg))
-        ((res/Ok xj) (inv-cols-loop raw (fx+ j 1) n (vec-set out j xj))))))
-
   ;; Computes matrix inverse A^-1 via partial-pivoting LU (returns Err on singular matrices).
   (def mat-inv ((a lc/Matrix)) -> (res/Result lc/Matrix str)
     (match (lu-raw a)
@@ -681,7 +646,7 @@
             ((lc/u-zero-diag-p (luraw-lu raw) (luraw-ss raw) n)
              (res/Err "linalg: singular matrix"))
             (t
-             (match (inv-cols-loop raw 0 n (vec-make n (empty-f64v)))
+             (match (lu-solve-cols raw (wy-init-eye (f64-vec-make (fx* n n) 0.0) 0 n) 0 n n (vec-make n (empty-f64v)))
                ((res/Err msg) (res/Err msg))
                ((res/Ok icols) (res/Ok (lc/cols-to-mat icols n n))))))))))
 
@@ -697,13 +662,9 @@
         (f64-vec-set dst (fx+ doff j) (f64* (f64-vec-ref src (fx+ soff j)) inv))
         doff inv (fx+ j 1) w)))
 
-  ;; Zeroes strict upper triangle of row r (cols r+1..n-1) in flat n x n matrix dst via SIMD.
-  (def- zero-row-range ((dst !f64-vec) (roff i64) (j i64) (n i64)) -> !f64-vec
-    (if (fx>= j n) dst (zero-row-range (f64-vec-set dst (fx+ roff j) 0.0) roff (fx+ j 1) n)))
-
   ;; Zeroes strict upper triangle of flat n x n buffer dst in place after in-place Cholesky.
   (def- chol-zero-upper ((dst !f64-vec) (r i64) (n i64)) -> f64-vec
-    (if (fx>= r n) dst (chol-zero-upper (zero-row-range dst (fx* r n) (fx+ r 1) n) (fx+ r 1) n)))
+    (if (fx>= r n) dst (chol-zero-upper (wy-zero-buf dst (fx+ (fx* r n) (fx+ r 1)) (fx+ (fx* r n) n)) (fx+ r 1) n)))
 
   ;; Writes 8 transposed slab rows u8[0..7, j] directly into columns k0..k0+7 of flat lower-triangular L.
   (def- chol-write-l8 ((l !f64-vec) (u8 &f64-vec) (j i64) (k0 i64) (col-off i64) (jw i64) (n i64)) -> !f64-vec
@@ -768,7 +729,7 @@
 
   ;; Solves one panel TRSM row p into scratch rtmp[0..jw) borrowing a and u8 (uses 1x4 + 1x1 zero-spill SIMD).
   (def- chol-trsm-row ((a &f64-vec) (rtmp !f64-vec) (u8 &f64-vec) (ro i64) (col-off i64) (k0 i64) (p i64) (jw i64)) -> !f64-vec
-    (let (((r0 !f64-vec) (copy-slice-in a (fx+ ro col-off) rtmp 0 jw)))
+    (let (((r0 !f64-vec) (copy-slice-off a (fx+ ro col-off) rtmp 0 0 jw)))
       (if (fx>= p 4)
         (let* ((rq (fx+ ro k0))
                (a0 (f64- 0.0 (f64-vec-ref a rq)))
@@ -802,7 +763,7 @@
              (a4 (f64- 0.0 (f64-vec-ref a (fx+ rq 4)))) (a5 (f64- 0.0 (f64-vec-ref a (fx+ rq 5))))
              (a6 (f64- 0.0 (f64-vec-ref a (fx+ rq 6)))) (a7 (f64- 0.0 (f64-vec-ref a (fx+ rq 7)))))
         (chol-trail-8
-          (axpy8-264! a (fx+ ro col-off) u8 a0 a1 a2 a3 a4 a5 a6 a7 js jw)
+          (axpy8-off-264! a (fx+ ro col-off) u8 0 a0 a1 a2 a3 a4 a5 a6 a7 js jw)
           u8 (fx+ row 1) row-end k0 col-off jw n))))
 
   ;; Symmetric rank-1 trailing update remainder on upper triangle of working buffer a (w <= 6).
@@ -878,7 +839,7 @@
   (def- chol-flat ((ad f64-vec) (n i64)) -> (res/Result f64-vec str)
     (let* ((tot (fx* n n))
            ((u8 !f64-vec) (f64-vec-make 2112 0.0))
-           ((work !f64-vec) (copy-slice-in ad 0 (f64-vec-make tot 0.0) 0 tot)))
+           ((work !f64-vec) (copy-slice-off ad 0 (f64-vec-make tot 0.0) 0 0 tot)))
       (chol-step8 0 work u8 0 0 0 n)))
 
   ;; Computes Cholesky factorization A = L * L^T returning lower-triangular L (Err if non-SPD or asymmetric).
@@ -913,7 +874,7 @@
              (xi (f64/ (f64-vec-ref x i) (f64-vec-ref l (fx+ ioff i)))))
         (if (f64= xi 0.0)
           (chol-bwd-flat l (f64-vec-set x i 0.0) (fx- i 1) n)
-          (chol-bwd-flat l (f64-vec-set (flat-axpy! x 0 l ioff 0 i (f64- 0.0 xi)) i xi) (fx- i 1) n)))))
+          (chol-bwd-flat l (f64-vec-set (lu-axpy1-off! x 0 l ioff (f64- 0.0 xi) 0 i) i xi) (fx- i 1) n)))))
 
   ;; Solves SPD linear system A*x = b via blocked right-looking Cholesky (Err on non-SPD or mismatch).
   (def chol-solve ((a lc/Matrix) (b f64-vec)) -> (res/Result f64-vec str)
@@ -943,27 +904,24 @@
   ;; Left-Looking Column Householder QR (Zero-Alloc AVX2+FMA3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reflectors have a zero prefix; preserve SIMD lane grouping when dropping whole panels of zeros.
-  (def- qr-panel-base ((i i64)) -> i64 (fxand i -64))
-
-  ;; Applies prior Householder reflectors V_col[0..limit-1] to col in place via AVX2 dot + axpy.
-  (def- qr-apply-band ((col !f64-vec) (v-cols (&vec f64-vec)) (taus &f64-vec) (i i64) (limit i64)) -> !f64-vec
-    (if (fx>= i limit)
+  ;; Applies Householder reflectors from i toward limit by step (+1 forward, -1 reverse) via dot + axpy.
+  (def- qr-apply-band ((col !f64-vec) (v-cols (&vec f64-vec)) (taus &f64-vec) (i i64) (limit i64) (step i64)) -> !f64-vec
+    (if (if (fx> step 0) (fx>= i limit) (fx< i limit))
       col
       (let ((tau (f64-vec-ref taus i)))
         (if (f64= tau 0.0)
-          (qr-apply-band col v-cols taus (fx+ i 1) limit)
+          (qr-apply-band col v-cols taus (fx+ i step) limit step)
           (let* ((vi (vec-ref v-cols i))
                  (sc (f64* tau (f64-vec-dot vi col))))
             (if (f64= sc 0.0)
-              (qr-apply-band col v-cols taus (fx+ i 1) limit)
-              (qr-apply-band (f64-vec-axpy sc vi col) v-cols taus (fx+ i 1) limit)))))))
+              (qr-apply-band col v-cols taus (fx+ i step) limit step)
+              (qr-apply-band (f64-vec-axpy sc vi col) v-cols taus (fx+ i step) limit step)))))))
 
   ;; Applies bands from the top down. Stow each finished prefix before dropping it from the working column.
   (def- qr-apply-panels ((col !f64-vec) (all !f64-vec) (v-cols (&vec f64-vec)) (taus &f64-vec)
                          (i i64) (limit i64) (m i64)) -> !f64-vec
     (let* ((next (fx+ i 64))
-           (upd (qr-apply-band col v-cols taus i (if (fx< next limit) next limit))))
+           (upd (qr-apply-band col v-cols taus i (if (fx< next limit) next limit) 1)))
       (if (fx>= next limit)
         (lc/copy-f64-into upd 0 all i 0 (fx- m i))
         (qr-apply-panels
@@ -973,7 +931,7 @@
   ;; Uses an untrimmed column for one panel, otherwise only updates the live suffix in later panels.
   (def- qr-apply-reflectors ((col !f64-vec) (v-cols (&vec f64-vec)) (taus &f64-vec) (i i64) (limit i64)) -> !f64-vec
     (if (fx<= limit 64)
-      (qr-apply-band col v-cols taus i limit)
+      (qr-apply-band col v-cols taus i limit 1)
       (let ((m (f64-vec-len col)))
         (qr-apply-panels col (f64-vec-make m 0.0) v-cols taus i limit m))))
 
@@ -1017,7 +975,7 @@
           (let ((rcol (lc/copy-f64-into col1 0 (f64-vec-make k 0.0) 0 0 k)))
             (qr-col-loop atr v-cols (vec-set r-cols j rcol) taus (fx+ j 1) m n k))
           (let* (((rcol0 !f64-vec) (lc/copy-f64-into col1 0 (f64-vec-make k 0.0) 0 0 j))
-                 (off (qr-panel-base j))
+                 (off (fxand j -64))
                  (tail (fx- j off))
                  (dim (fx- m off))
                  ((vj0 !f64-vec) (lc/copy-f64-into col1 j (f64-vec-make dim 0.0) tail 0 (fx- m j))))
@@ -1041,25 +999,14 @@
                  (z0 (empty-f64v)))
              (qr-col-loop atr (vec-make k z0) (vec-make n z0) (f64-vec-make k 0.0) 0 m n k)))))))
 
-  ;; Applies one reverse band, using only the live suffix of the column.
-  (def- qr-q-band ((col !f64-vec) (v-cols (vec f64-vec)) (taus f64-vec) (i i64) (lo i64)) -> !f64-vec
-    (if (fx< i lo)
-      col
-      (let ((tau (f64-vec-ref taus i)))
-        (if (f64= tau 0.0)
-          (qr-q-band col v-cols taus (fx- i 1) lo)
-          (let* ((vi (vec-ref v-cols i))
-                 (sc (f64* tau (f64-vec-dot vi col))))
-            (if (f64= sc 0.0)
-              (qr-q-band col v-cols taus (fx- i 1) lo)
-              (qr-q-band (f64-vec-axpy sc vi col) v-cols taus (fx- i 1) lo)))))))
-
-  ;; Packs rh rows of flat submatrix M[base-r..base-r+rh, cs..cs+jw) into reusable stride-264 buffer mp.
-  (def- wy-pack-strip ((m &f64-vec) (mp !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
+  ;; Copies rh rows between a flat panel at [base-r, cs) and a stride-264 tile (pack-p picks the direction).
+  (def- wy-strip ((src &f64-vec) (dst !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64)
+                  (stride i64) (pack-p bool)) -> !f64-vec
     (if (fx>= r rh)
-      mp
-      (wy-pack-strip m (copy-slice-off m (fx+ (fx* (fx+ base-r r) stride) cs) mp (fx* r 264) 0 jw)
-        (fx+ r 1) rh base-r cs jw stride)))
+      dst
+      (let ((flat (fx+ (fx* (fx+ base-r r) stride) cs)) (tile (fx* r 264)))
+        (wy-strip src (copy-slice-off src (if pack-p flat tile) dst (if pack-p tile flat) 0 jw)
+          (fx+ r 1) rh base-r cs jw stride pack-p))))
 
   ;; Zeroes n lanes of buffer dst[0..n) via 512-bit/256-bit SIMD stores (for reusing wbuf/zbuf across strips).
   (def- wy-zero-buf ((dst !f64-vec) (j i64) (n i64)) -> !f64-vec
@@ -1165,12 +1112,6 @@
         (wy-compute-tz tmat wbuf (wy-mul-t-row tmat wbuf zbuf (fx* p 264) p q0 q1 nb jw trans-p)
           (fx+ p 1) nb jw trans-p))))
 
-  ;; Stores rh rows of stride-264 L1d tile cb back into flat M[base-r..base-r+rh, cs..cs+jw).
-  (def- wy-unpack-strip ((cb &f64-vec) (m !f64-vec) (r i64) (rh i64) (base-r i64) (cs i64) (jw i64) (stride i64)) -> !f64-vec
-    (if (fx>= r rh) m
-      (wy-unpack-strip cb (copy-slice-off cb (fx* r 264) m (fx+ (fx* (fx+ base-r r) stride) cs) 0 jw)
-        (fx+ r 1) rh base-r cs jw stride)))
-
   ;; Sweeps rh <= 8 L1d-hot rows of cb against 4 rows of zbuf (wy-k2x4-264! 512-bit ZMM, zero L2 traffic).
   (def- wy-yz-cb-r4 ((cb !f64-vec) (v0 f64-vec) (v1 f64-vec) (v2 f64-vec) (v3 f64-vec)
                      (zbuf &f64-vec) (zoff i64) (r i64) (rh i64) (rb i64) (jw i64)) -> !f64-vec
@@ -1244,24 +1185,11 @@
       ((fx< r h) (wy-write-r-bot (f64-vec-set a (fx+ (fx* (fx+ k0 r) n) (fx+ k0 p)) 0.0) rpp k0 p h n (fx+ r 1)))
       (t a)))
 
-  ;; Computes z[q] = tau * dot(Y[:, q], vp) for q in [0, p) using SIMD f64-vec-dot (vp[0..p-1] == 0.0).
-  (def- wy-t-col-y ((ycols (&vec f64-vec)) (vp f64-vec) (tau f64) (z !f64-vec) (q i64) (p i64)) -> !f64-vec
-    (if (fx>= q p)
-      z
-      (wy-t-col-y ycols vp tau (f64-vec-set z q (f64* tau (f64-vec-dot (vec-ref ycols q) vp))) (fx+ q 1) p)))
-
-  ;; Computes dot product of upper-triangular row T[row, row..p-1] with z[row..p-1].
-  (def- wy-t-row-dot ((tmat &f64-vec) (z &f64-vec) (row i64) (q i64) (p i64) (nb i64) (acc f64)) -> f64
-    (if (fx>= q p)
-      acc
-      (wy-t-row-dot tmat z row (fx+ q 1) p nb
-        (f64+ acc (f64* (f64-vec-ref tmat (fx+ (fx* row nb) q)) (f64-vec-ref z q))))))
-
   ;; Fills column p of T[0..p-1, p] = T[0..p-1, 0..p-1] * z[0..p-1].
   (def- wy-t-col-fill ((tmat !f64-vec) (z &f64-vec) (row i64) (p i64) (nb i64)) -> !f64-vec
     (if (fx>= row p)
       tmat
-      (let ((val (wy-t-row-dot tmat z row row p nb 0.0)))
+      (let ((val (flat-dot-tail tmat (fx* row nb) z 0 row p 0.0)))
         (wy-t-col-fill (f64-vec-set tmat (fx+ (fx* row nb) p) val) z (fx+ row 1) p nb))))
 
   ;; Unified self-tail-recursive blocked WY QR + thin-Q driver reusing ONE (mp, wbuf, zbuf, ztmp) across all panels & blocks.
@@ -1284,7 +1212,7 @@
              (if (not (finite-p rpp))
                (res/Err "linalg: numerical overflow in qr")
                (let* (((a1 !f64-vec) (wy-write-r-bot a0 rpp k0 p h n p))
-                      ((zt1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0)) ztmp (wy-t-col-y ycols v1 tau ztmp 0 p)))
+                      ((zt1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0)) ztmp (tridiag-mv-loop ycols v1 tau ztmp 0 p)))
                       ((t1 !f64-vec) (if (or (f64= tau 0.0) (fx= p 0))
                                        (f64-vec-set tmat (fx+ (fx* p nb) p) tau)
                                        (f64-vec-set (wy-t-col-fill tmat zt1 0 p nb) (fx+ (fx* p nb) p) tau))))
@@ -1303,7 +1231,7 @@
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
                    (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
                    ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 264)) wbuf))
-                   ((mp1 !f64-vec) (wy-pack-strip a mp 0 rh (fx+ k0 rb) cs jw n))
+                   ((mp1 !f64-vec) (wy-strip a mp 0 rh (fx+ k0 rb) cs jw n t))
                    ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
               (wy-qr-driver 1 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
            (t
@@ -1317,9 +1245,9 @@
          (if (fx>= rb h)
            (wy-qr-driver 1 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 (fx+ s0 jw) 0 m n k)
            (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
-                  ((cb0 !f64-vec) (wy-pack-strip a mp 0 rh (fx+ k0 rb) cs jw n))
+                  ((cb0 !f64-vec) (wy-strip a mp 0 rh (fx+ k0 rb) cs jw n t))
                   ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols blk) zbuf 0 nb rb rh jw))
-                  ((a1 !f64-vec) (wy-unpack-strip cb1 a 0 rh (fx+ k0 rb) cs jw n)))
+                  ((a1 !f64-vec) (wy-strip cb1 a 0 rh (fx+ k0 rb) cs jw n nil)))
              (wy-qr-driver 4 a1 q cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))))
       ((fx= phase 2)
        (if (null blocks)
@@ -1334,9 +1262,9 @@
        (if (fx>= rb h)
          (wy-qr-driver 3 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 0 0 m n k)
          (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
-                ((cb0 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) k0 nb k))
+                ((cb0 !f64-vec) (wy-strip q mp 0 rh (fx+ k0 rb) k0 nb k t))
                 ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols (car blocks)) zbuf 0 nb rb rh nb))
-                ((q1 !f64-vec) (wy-unpack-strip cb1 q 0 rh (fx+ k0 rb) k0 nb k)))
+                ((q1 !f64-vec) (wy-strip cb1 q 0 rh (fx+ k0 rb) k0 nb k nil)))
            (wy-qr-driver 6 a q1 cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 0 (fx+ rb rh) m n k))))
       ((fx= phase 3)
        (let* ((blk (car blocks)) (k1 (fx+ k0 nb)) (w (fx- k k1)))
@@ -1347,7 +1275,7 @@
             (let* ((rem (fx- w s0)) (jw (if (fx< rem 256) rem 256)) (cs (fx+ k1 s0))
                    (rrem (fx- h rb)) (rh (if (fx< rrem 12) rrem 12))
                    ((w0 !f64-vec) (if (fx= rb 0) (wy-zero-buf wbuf 0 (fx* nb 264)) wbuf))
-                   ((mp1 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) cs jw k))
+                   ((mp1 !f64-vec) (wy-strip q mp 0 rh (fx+ k0 rb) cs jw k t))
                    ((w1 !f64-vec) (wy-ytm-chunk (wyblock-ycols blk) mp1 w0 0 nb rb rh jw)))
               (wy-qr-driver 3 a q mp1 w1 zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))
            (t
@@ -1361,9 +1289,9 @@
          (if (fx>= rb h)
            (wy-qr-driver 3 a q mp wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 (fx+ s0 jw) 0 m n k)
            (let* ((rrem (fx- h rb)) (rh (if (fx< rrem 8) rrem 8))
-                  ((cb0 !f64-vec) (wy-pack-strip q mp 0 rh (fx+ k0 rb) cs jw k))
+                  ((cb0 !f64-vec) (wy-strip q mp 0 rh (fx+ k0 rb) cs jw k t))
                   ((cb1 !f64-vec) (wy-yz-cb-q cb0 (wyblock-ycols blk) zbuf 0 nb rb rh jw))
-                  ((q1 !f64-vec) (wy-unpack-strip cb1 q 0 rh (fx+ k0 rb) cs jw k)))
+                  ((q1 !f64-vec) (wy-strip cb1 q 0 rh (fx+ k0 rb) cs jw k nil)))
              (wy-qr-driver 5 a q1 cb1 wbuf zbuf ztmp ycols taus tmat blocks k0 nb h 0 s0 (fx+ rb rh) m n k)))))))
 
   ;; Initializes thin identity Q[i, i] = 1.0 for i in [0, k) in flat m x k buffer.
@@ -1386,7 +1314,7 @@
                ((wbuf !f64-vec) (f64-vec-make (fx* nb0 264) 0.0))
                ((zbuf !f64-vec) (f64-vec-make (fx* nb0 264) 0.0))
                ((ztmp !f64-vec) (f64-vec-make nb0 0.0))
-               ((r0 !f64-vec) (copy-slice-in (lc/matrix-data a) 0 (f64-vec-make tot 0.0) 0 tot))
+               ((r0 !f64-vec) (copy-slice-off (lc/matrix-data a) 0 (f64-vec-make tot 0.0) 0 0 tot))
                ((q0 !f64-vec) (wy-init-eye (f64-vec-make (fx* m k) 0.0) 0 k)))
           (match (wy-qr-driver 0 r0 q0 mp wbuf zbuf ztmp (vec-make nb0 (empty-f64v))
                    (f64-vec-make nb0 0.0) (f64-vec-make (fx* nb0 nb0) 0.0) nil 0 nb0 m 0 0 0 m n k)
@@ -1396,7 +1324,7 @@
                     (qdata (cdr res))
                     (rdata (if (fx= k m)
                              rfull
-                             (copy-slice-in rfull 0 (f64-vec-make (fx* k n) 0.0) 0 (fx* k n)))))
+                             (copy-slice-off rfull 0 (f64-vec-make (fx* k n) 0.0) 0 0 (fx* k n)))))
                (if (and (lc/f64-vec-all-finite-p qdata) (lc/f64-vec-all-finite-p rdata))
                  (res/Ok (make-qrfactor (lc/make-matrix m k qdata) (lc/make-matrix k n rdata)))
                  (res/Err "linalg: numerical overflow in qr")))))))))
@@ -1572,7 +1500,7 @@
       out
       (pack-affine-rows d (vec-set out r (lc/copy-f64-into d (fx* r n) (f64-vec-make n 0.0) 0 0 n)) (fx+ r 1) m n)))
 
-  ;; Computes p[i] = beta * dot(A_row[i], v) for i in [start, n) using AVX2 f64-vec-dot (borrows arows).
+  ;; Computes p[i] = beta * dot(rows[i], v) for i in [start, n) (tridiagonal matvec and WY T columns).
   (def- tridiag-mv-loop ((arows (&vec f64-vec)) (v f64-vec) (beta f64) (p !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n)
       p
@@ -1580,22 +1508,28 @@
         (f64-vec-set p i (f64* beta (f64-vec-dot (vec-ref arows i) v)))
         (fx+ i 1) n)))
 
-  ;; Applies symmetric rank-2 update A_row[i] -= v[i]*w + w[i]*v for i in [start, n) into affine arows;
-  ;; keeps r1 as affine !f64-vec so the second AVX2 f64-vec-axpy updates r1 in place (zero second allocation).
-  (def- tridiag-rank2-loop ((arows (!vec f64-vec)) (v f64-vec) (w f64-vec) (i i64) (n i64)) -> (!vec f64-vec)
+  ;; One fused FMA pass writes d[j] = a[j] + k1*b1[j] + k2*b2[j] over the live lanes [j, n).
+  (def- tridiag-rank2-row ((a &f64-vec) (b1 &f64-vec) (b2 &f64-vec) (d !f64-vec) (j i64) (n i64)
+                           (k1 f64) (k2 f64)) -> f64-vec
+    (if (fx>= j n) d
+      (tridiag-rank2-row a b1 b2
+        (f64-vec-set d j (f64-fma k2 (f64-vec-ref b2 j)
+          (f64-fma k1 (f64-vec-ref b1 j) (f64-vec-ref a j))))
+        (fx+ j 1) n k1 k2)))
+
+  ;; Applies the symmetric rank-2 update to rows [i, n). Reflector v and w vanish before lo, so each
+  ;; row only rewrites its live lanes [lo, n); the zeroed prefix feeds later dots exactly as the old one did.
+  (def- tridiag-rank2-loop ((arows (!vec f64-vec)) (v f64-vec) (w f64-vec) (i i64) (lo i64) (n i64)) -> (!vec f64-vec)
     (if (fx>= i n)
       arows
       (let* ((vi (f64-vec-ref v i))
              (wi (f64-vec-ref w i))
              (r0 (vec-ref arows i)))
-        (if (f64= vi 0.0)
-          (if (f64= wi 0.0)
-            (tridiag-rank2-loop arows v w (fx+ i 1) n)
-            (tridiag-rank2-loop (vec-set arows i (f64-vec-axpy (f64- 0.0 wi) v r0)) v w (fx+ i 1) n))
-          (let (((r1 !f64-vec) (f64-vec-axpy (f64- 0.0 vi) w r0)))
-            (tridiag-rank2-loop
-              (vec-set arows i (if (f64= wi 0.0) r1 (f64-vec-axpy (f64- 0.0 wi) v r1)))
-              v w (fx+ i 1) n))))))
+        (if (and (f64= vi 0.0) (f64= wi 0.0))
+          (tridiag-rank2-loop arows v w (fx+ i 1) lo n)
+          (tridiag-rank2-loop
+            (vec-set arows i (tridiag-rank2-row r0 w v (f64-vec-make n 0.0) lo n (f64- 0.0 vi) (f64- 0.0 wi)))
+            v w (fx+ i 1) lo n)))))
 
   ;; Copies diagonal entries A_row[i][i] into dst for i in [0, n) (borrows arows).
   (def- tridiag-diag-loop ((arows (&vec f64-vec)) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
@@ -1610,7 +1544,7 @@
       out
       (let* (((ej !f64-vec) (f64-vec-set (f64-vec-make n 0.0) j 1.0))
              (start (if (fx< (fx- j 1) (fx- n 3)) (fx- j 1) (fx- n 3)))
-             (qj (if (fx< start 0) ej (qr-q-band ej v-cols taus start 0))))
+             (qj (if (fx< start 0) ej (qr-apply-band ej v-cols taus start 0 -1))))
         (tridiag-build-q v-cols taus (fx+ j 1) n (vec-set out j qj)))))
 
   ;; Reduces symmetric affine rows A to tridiagonal (d, e), builds affine Q, and enters implicit QL.
@@ -1632,18 +1566,18 @@
                    ((p !f64-vec) (tridiag-mv-loop arows v1 beta (f64-vec-make n 0.0) k1 n))
                    (kappa (f64* 0.5 (f64* beta (f64-vec-dot v1 p))))
                    (w (f64-vec-axpy (f64- 0.0 kappa) v1 p))
-                   ((arows1 (!vec f64-vec)) (tridiag-rank2-loop arows v1 w k1 n)))
+                   ((arows1 (!vec f64-vec)) (tridiag-rank2-loop arows v1 w k1 k1 n)))
               (tridiag-and-tql arows1 (vec-set v-cols k v1) (f64-vec-set taus k tau)
                 (f64-vec-set e k alpha) k1 n)))))))
 
-  ;; Finds index in [j, n) with smallest (if asc-p) or largest (if not asc-p) value in borrowed vals.
-  (def- find-extreme-idx ((vals &f64-vec) (j i64) (n i64) (asc-p bool) (best-i i64) (best-v f64)) -> i64
+  ;; Finds the index of the largest value in borrowed vals[j..n), given the best seen so far.
+  (def- find-extreme-idx ((vals &f64-vec) (j i64) (n i64) (best-i i64) (best-v f64)) -> i64
     (if (fx>= j n)
       best-i
       (let ((v (f64-vec-ref vals j)))
-        (if (if asc-p (f64< v best-v) (f64> v best-v))
-          (find-extreme-idx vals (fx+ j 1) n asc-p j v)
-          (find-extreme-idx vals (fx+ j 1) n asc-p best-i best-v)))))
+        (if (f64> v best-v)
+          (find-extreme-idx vals (fx+ j 1) n j v)
+          (find-extreme-idx vals (fx+ j 1) n best-i best-v)))))
 
   ;; Computes symmetric eigendecomposition A = V * diag(values) * V^T with ascending eigenvalues.
   (def sym-eig ((a lc/Matrix)) -> (res/Result SymEigResult str)
@@ -1689,18 +1623,6 @@
       out
       (make-eye-cols (fx+ j 1) n (vec-set out j (f64-vec-set (f64-vec-make n 0.0) j 1.0)))))
 
-  ;; Returns a fresh vector v / d by direct division (subnormal-safe fallback when 1.0 / d overflows).
-  (def- vec-div-fresh ((v f64-vec) (d f64)) -> f64-vec
-    (let ((n (f64-vec-len v)))
-      (flat-div! (f64-vec-scale v 1.0) 0 0 n d)))
-
-  ;; Sum of (v[i] / mx)^2 over [i, n) by direct division (overflow- and subnormal-safe norm fallback).
-  (def- col-scaled-ss ((v f64-vec) (mx f64) (i i64) (n i64) (acc f64)) -> f64
-    (if (fx>= i n)
-      acc
-      (let ((q (f64/ (f64-vec-ref v i) mx)))
-        (col-scaled-ss v mx (fx+ i 1) n (f64+ acc (f64* q q))))))
-
   ;; Overflow- and underflow-safe Euclidean column norm (AVX2 dot fast path, direct-division fallback).
   (def- col-norm2 ((v f64-vec)) -> f64
     (let ((ss (f64-vec-dot v v)))
@@ -1709,7 +1631,7 @@
         (let* ((n (f64-vec-len v)) (mx (lc/vec-max-abs v 0 n 0.0)))
           (if (or (f64= mx 0.0) (not (lc/f64-finite-p mx)))
             mx
-            (f64* mx (f64sqrt (col-scaled-ss v mx 0 n 0.0))))))))
+            (f64* mx (f64sqrt (col-cos-scaled v mx v mx 0 n 0.0))))))))
 
   ;; Scaled cosine dot((wp / np), (wq / nq)) for Jacobi pairs whose raw dot product underflows.
   (def- col-cos-scaled ((wp f64-vec) (np f64) (wq f64-vec) (nq f64) (i i64) (n i64) (acc f64)) -> f64
@@ -1742,6 +1664,11 @@
                         (h (lc/f64-hypot 1.0 tau)))
                    (if (not (f64< tau 0.0)) (f64/ 1.0 (f64+ tau h)) (f64/ -1.0 (f64- h tau))))))))))))
 
+  ;; One fused FMA pass writes c*a + k*b into fresh d (was scale + axpy, two passes).
+  (def- jacobi-rot ((a &f64-vec) (b &f64-vec) (d !f64-vec) (i i64) (n i64) (c f64) (k f64)) -> f64-vec
+    (if (fx>= i n) d
+      (jacobi-rot a b (f64-vec-set d i (f64-fma k (f64-vec-ref b i) (f64* c (f64-vec-ref a i)))) (fx+ i 1) n c k)))
+
   ;; Pure self-tail-recursive one-sided Jacobi SVD sweep loop (q < 0 starts column p; O(1) Wasm32 stack).
   (def- jacobi-loop ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
                      (wp f64-vec) (app f64) (p i64) (q i64) (m i64) (n i64)
@@ -1750,16 +1677,16 @@
       ((fx< q 0)
        (if (fx>= p (fx- n 1))
          (if (or (not rot) (fx>= (fx+ sw 1) max-sw))
-           (let (((s !f64-vec) (svd-exact-norms w-cols norms 0 n)))
+           (let (((s !f64-vec) (svd-exact-norms w-cols norms 0 n nil)))
              (sort-svd-cols s w-cols v-cols 0 m n))
            (jacobi-loop w-cols v-cols norms wp 0.0 0 -1 m n nil (fx+ sw 1) max-sw))
-         (let* ((wp0 (vec-ref w-cols p)) (app0 (f64-vec-dot wp0 wp0)))
+         (let* ((wp0 (vec-ref w-cols p)) (app0 (f64-vec-ref norms p)))
            (jacobi-loop w-cols v-cols norms wp0 app0 p (fx+ p 1) m n rot sw max-sw))))
       ((fx>= q n)
        (jacobi-loop w-cols v-cols norms wp app (fx+ p 1) -1 m n rot sw max-sw))
       (t
        (let* ((wq (vec-ref w-cols q))
-              (aqq (f64-vec-dot wq wq))
+              (aqq (f64-vec-ref norms q))
               (use-raw (and (f64> app 1.0e-280) (f64> aqq 1.0e-280)))
               (tval
                 (if use-raw
@@ -1777,26 +1704,24 @@
            (jacobi-loop w-cols v-cols norms wp app p (fx+ q 1) m n rot sw max-sw)
            (let* ((c (f64/ 1.0 (lc/f64-hypot 1.0 tval)))
                   (s (f64* c tval))
-                  (nwp (f64-vec-axpy (f64- 0.0 s) wq (f64-vec-scale wp c)))
-                  (nwq (f64-vec-axpy s wp (f64-vec-scale wq c)))
-                  (npp (if (fx< (fx+ q 1) n) (f64-vec-dot nwp nwp) 0.0))
+                  (ns (f64- 0.0 s))
+                  (nwp (jacobi-rot wp wq (f64-vec-make m 0.0) 0 m c ns))
+                  (nwq (jacobi-rot wq wp (f64-vec-make m 0.0) 0 m c s))
+                  (npp (f64-vec-dot nwp nwp))
+                  (nqq (f64-vec-dot nwq nwq))
                   (vp (vec-ref v-cols p)) (vq (vec-ref v-cols q))
-                  (nvp (f64-vec-axpy (f64- 0.0 s) vq (f64-vec-scale vp c)))
-                  (nvq (f64-vec-axpy s vp (f64-vec-scale vq c))))
+                  (nvp (jacobi-rot vp vq (f64-vec-make n 0.0) 0 n c ns))
+                  (nvq (jacobi-rot vq vp (f64-vec-make n 0.0) 0 n c s)))
              (jacobi-loop (vec-set (vec-set w-cols p nwp) q nwq)
                           (vec-set (vec-set v-cols p nvp) q nvq)
-                          norms nwp npp p (fx+ q 1) m n t sw max-sw)))))))
+                          (f64-vec-set (f64-vec-set norms p npp) q nqq)
+                          nwp npp p (fx+ q 1) m n t sw max-sw)))))))
 
-  ;; Cyclic Jacobi SVD sweep entrypoint preserving existing callers.
-  (def- jacobi-sweep-p ((w-cols (!vec f64-vec)) (v-cols (!vec f64-vec)) (norms !f64-vec)
-                        (p i64) (m i64) (n i64) (rot bool) (sw i64) (max-sw i64)) -> SvdResult
-    (jacobi-loop w-cols v-cols norms (empty-f64v) 0.0 p -1 m n rot sw max-sw))
-
-  ;; Computes exact Euclidean singular values s[j] = ||W_j||_2 into norms in place after Jacobi convergence.
-  (def- svd-exact-norms ((w-cols (&vec f64-vec)) (dst !f64-vec) (j i64) (n i64)) -> !f64-vec
+  ;; Fills dst[j] with ||W_j||_2^2 (sq-p, the exact Jacobi cache) or ||W_j||_2 (final singular values).
+  (def- svd-exact-norms ((w-cols (&vec f64-vec)) (dst !f64-vec) (j i64) (n i64) (sq-p bool)) -> !f64-vec
     (if (fx>= j n) dst
       (let ((wj (vec-ref w-cols j)))
-        (svd-exact-norms w-cols (f64-vec-set dst j (col-norm2 wj)) (fx+ j 1) n))))
+        (svd-exact-norms w-cols (f64-vec-set dst j (if sq-p (f64-vec-dot wj wj) (col-norm2 wj))) (fx+ j 1) n sq-p))))
 
   ;; Selection-sorts affine (s, w-cols, v-cols) descending in place, then builds U and Vt.
   (def- sort-svd-cols ((s !f64-vec) (w-cols (!vec f64-vec)) (v-cols (!vec f64-vec))
@@ -1806,7 +1731,7 @@
              (stol (if (f64> smax 0.0) (f64* 1.0e-15 smax) 0.0))
              (u-cols (svd-build-u-cols w-cols s (vec-make n (empty-f64v)) 0 m n stol)))
         (make-svdresult (lc/cols-to-mat u-cols m n) s (lc/rows-to-mat v-cols n n)))
-      (let ((k (find-extreme-idx s (fx+ i 1) n nil i (f64-vec-ref s i))))
+      (let ((k (find-extreme-idx s (fx+ i 1) n i (f64-vec-ref s i))))
         (if (fx= k i)
           (sort-svd-cols s w-cols v-cols (fx+ i 1) m n)
           (let ((si (f64-vec-ref s i)) (sk (f64-vec-ref s k))
@@ -1862,7 +1787,7 @@
                    ((f64> sj s-tol)
                     (if (f64> sj 1.0e-300)
                       (f64-vec-scale (vec-ref w-cols j) (f64/ 1.0 sj))
-                      (vec-div-fresh (vec-ref w-cols j) sj)))
+                      (flat-div! (f64-vec-scale (vec-ref w-cols j) 1.0) 0 0 m sj)))
                    ((f64> sj 0.0) (svd-small-u-col (vec-ref w-cols j) sj u-cols j m))
                    (t (find-ortho-basis u-cols j 0 m)))))
         (svd-build-u-cols w-cols s (vec-set u-cols j uj) (fx+ j 1) m n s-tol))))
@@ -1875,11 +1800,11 @@
            (z0 (empty-f64v))
            ((w0 (!vec f64-vec)) (pack-affine-rows tr (vec-make n z0) 0 n m))
            ((v0 (!vec f64-vec)) (make-eye-cols 0 n (vec-make n z0)))
-           ((norms0 !f64-vec) (f64-vec-make n 0.0)))
+           ((norms0 !f64-vec) (svd-exact-norms w0 (f64-vec-make n 0.0) 0 n t)))
       (if (fx<= n 1)
-        (let (((s !f64-vec) (svd-exact-norms w0 norms0 0 n)))
+        (let (((s !f64-vec) (svd-exact-norms w0 norms0 0 n nil)))
           (sort-svd-cols s w0 v0 0 m n))
-        (jacobi-sweep-p w0 v0 norms0 0 m n nil 0 60))))
+        (jacobi-loop w0 v0 norms0 z0 0.0 0 -1 m n nil 0 60))))
 
   ;; Computes thin SVD of a tall matrix (m >= n >= 1), using QR pre-reduction when m > 2*n.
   (def- svd-ge ((a lc/Matrix)) -> (res/Result SvdResult str)
