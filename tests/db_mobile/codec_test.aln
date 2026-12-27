@@ -379,12 +379,26 @@
     (t (and (equal (sc/dbm-ascii-span-p s i end) (or (fx< p i) (fx>= p end)))
             (span-sweep s p i (fx+ end 1))))))
 
-;; All high-byte positions, covering empty, short, word-boundary, bounded-finder and interior spans.
+;; All high-byte positions across empty, short and word-boundary spans.
 (def- ascii-spans-ok ((p i64)) -> bool
   (or (fx> p 24)
       (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
            (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0)
            (ascii-spans-ok (fx+ p 1)))))
+
+;; Check both sides of the finder threshold with high bytes inside and past the slice.
+(def- long-ascii-spans-ok () -> bool
+  (let* ((word "abcdefghijklmnop") (half (cat word word))
+         (ascii (cat half half)) (bad (bytes-byte 255))
+         (suffix (cat "a" ascii bad half half))
+         (split (cat "a" ascii (bytes-byte 195) (bytes-byte 169) bad half half)))
+    (and (sc/dbm-ascii-span-p suffix 0 64)
+         (sc/dbm-ascii-span-p suffix 0 65)
+         (not (sc/dbm-ascii-span-p suffix 0 66))
+         (sc/dbm-ascii-span-p split 0 65)
+         (not (sc/dbm-utf8-range-p split 0 66))
+         (sc/dbm-utf8-range-p split 0 67)
+         (not (sc/dbm-utf8-range-p split 0 68)))))
 
 ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
 (def- g-bounds-wrap-guards () -> bool
@@ -400,6 +414,7 @@
          (not (sc/dbm-utf8-range-p "abcd" 3 1))
          (sc/dbm-utf8-range-p "abcd" 0 4)
          (ascii-spans-ok 0)
+         (long-ascii-spans-ok)
          (sc/dbm-ascii-span-p "" 0 0)
          (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1))
          (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))

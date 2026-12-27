@@ -187,44 +187,45 @@
   (def- push-vals! ((sb !strbuf) (vs (vec dbt/DbVal)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb (push-vals! (push-dbval! sb (vec-ref vs i)) vs (fx+ i 1) n)))
 
-  ;; Decode one canonical DbVal from raw[off..end); rejects NaN, Inf, AND non-canonical -0.0 bytes; returns (val . next) or nil.
-  (def- dec-dbval ((raw str) (off i64) (end i64)) -> (? (pair dbt/DbVal i64))
+  ;; Decode one canonical DbVal from raw[off..end), rejecting non-finite floats and -0.0.
+  ;; Return the value and next offset, with -1 marking failure.
+  (def- dec-dbval ((raw str) (off i64) (end i64)) -> (values dbt/DbVal i64)
     (if (fx>= off end)
-      nil
+      (values (dbt/DbNull) -1)
       (let ((tag (char-code-at raw off)) (p (fx+ off 1)))
         (cond
-          ((fx= tag 0) (cons (dbt/DbNull) p))
+          ((fx= tag 0) (values (dbt/DbNull) p))
           ((fx= tag 1)
            (if (fx> (fx+ p 8) end)
-             nil
+             (values (dbt/DbNull) -1)
              (bind (n ok) (read-i61 raw p)
-               (if ok (cons (dbt/DbInt n) (fx+ p 8)) nil))))
+               (if ok (values (dbt/DbInt n) (fx+ p 8)) (values (dbt/DbNull) -1)))))
           ((fx= tag 2)
            (if (fx> (fx+ p 8) end)
-             nil
+             (values (dbt/DbNull) -1)
              (let ((lo (bytes-u32-at raw p)) (hi (bytes-u32-at raw (fx+ p 4))))
                (if (or (fx= (fxand hi 2146435072) 2146435072) (and (fx= hi 2147483648) (fx= lo 0)))
-                 nil
-                 (cons (dbt/DbReal (bytes-f64-at raw p)) (fx+ p 8))))))
+                 (values (dbt/DbNull) -1)
+                 (values (dbt/DbReal (bytes-f64-at raw p)) (fx+ p 8))))))
           ((fx= tag 3)
            (if (fx>= p end)
-             nil
+             (values (dbt/DbNull) -1)
              (let ((b (char-code-at raw p)))
-               (if (fx> b 1) nil (cons (dbt/DbBool (fx= b 1)) (fx+ p 1))))))
+               (if (fx> b 1) (values (dbt/DbNull) -1) (values (dbt/DbBool (fx= b 1)) (fx+ p 1))))))
           ((or (fx= tag 4) (fx= tag 5))
            (if (fx> (fx+ p 4) end)
-             nil
+             (values (dbt/DbNull) -1)
              (let ((blen (bytes-u32-at raw p)) (s0 (fx+ p 4)))
                (if (or (fx> blen (val/MAX-ROW-BYTES)) (fx> blen (fx- end s0)))
-                 nil
+                 (values (dbt/DbNull) -1)
                  (let ((s (sub raw s0 (fx+ s0 blen))))
                    (if (fx= tag 4)
                      (let ((j (bytes-find-non-ascii s 0)))
-                       (if (or (fx>= j blen) (sl/dbm-utf8-range-p s j blen))
-                         (cons (dbt/DbText s) (fx+ s0 blen))
-                         nil))
-                     (cons (dbt/DbBytes s) (fx+ s0 blen))))))))
-          (t nil)))))
+                       (if (or (fx= j blen) (sl/dbm-utf8-range-p s j blen))
+                         (values (dbt/DbText s) (fx+ s0 blen))
+                         (values (dbt/DbNull) -1)))
+                     (values (dbt/DbBytes s) (fx+ s0 blen))))))))
+          (t (values (dbt/DbNull) -1))))))
 
   ;; Push canonical row values payload (u16 column count + canonical DbVals) into sb.
   (def push-row-vals! ((sb !strbuf) (vs (vec dbt/DbVal))) -> !strbuf
@@ -247,8 +248,8 @@
       -> (? (pair (vec dbt/DbVal) i64))
     (if (fx>= i ncols)
       (cons out off)
-      (let ((pr (dec-dbval raw off end)))
-        (if (null pr) nil (dec-vals-loop raw (cdr pr) end (fx+ i 1) ncols (vec-set out i (car pr)))))))
+      (bind (v next) (dec-dbval raw off end)
+        (if (fx< next 0) nil (dec-vals-loop raw next end (fx+ i 1) ncols (vec-set out i v))))))
 
   ;; ---------------------------------------------------------------------------
   ;; ADSC v1 Complete Stored Schema Codec (Synced + Local Tables, Sorted by ID)
@@ -519,8 +520,10 @@
       ((dbt/DbReal r) (dbt/db-f64-finite-p r))
       ((dbt/DbBool _) t)
       ((dbt/DbText s)
-       (let* ((sn (len s)) (j (bytes-find-non-ascii s 0)))
-         (and (fx<= sn (val/MAX-ROW-BYTES)) (or (fx>= j sn) (sl/dbm-utf8-range-p s j sn)))))
+       (let ((sn (len s)))
+         (and (fx<= sn (val/MAX-ROW-BYTES))
+              (let ((j (bytes-find-non-ascii s 0)))
+                (or (fx= j sn) (sl/dbm-utf8-range-p s j sn))))))
       ((dbt/DbBytes b) (fx<= (len b) (val/MAX-ROW-BYTES)))))
 
   ;; True iff every DbVal in vs[i..n) is valid for canonical encoding (100% tail-recursive).
@@ -916,11 +919,13 @@
                       (t 9)))
                    ((dbt/DbBool _) (if (fx= tg 2) 2 -1))
                    ((dbt/DbText s)
-                    (let* ((sn (len s)) (j (bytes-find-non-ascii s 0)))
+                    (let ((sn (len s)))
                       (if (or (not (fx= tg 3))
                               (and (val/collimit-has-max-bytes lim) (fx> sn (val/collimit-max-bytes lim)))
-                              (and (fx< j sn) (not (sl/dbm-utf8-range-p s j sn))))
-                        -1 (fx+ 5 sn))))
+                              (fx> (fx+ 5 sn) (fx- (val/MAX-ROW-BYTES) used)))
+                        -1
+                        (let ((j (bytes-find-non-ascii s 0)))
+                          (if (or (fx= j sn) (sl/dbm-utf8-range-p s j sn)) (fx+ 5 sn) -1)))))
                    ((dbt/DbBytes b)
                     (if (or (not (fx= tg 4))
                             (and (val/collimit-has-max-bytes lim) (fx> (len b) (val/collimit-max-bytes lim))))

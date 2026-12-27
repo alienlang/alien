@@ -106,11 +106,6 @@
   (def- salted-crc ((salt str) (s str) (off i64) (n i64)) -> i64
     (crc32c-str (crc32c-str 0 salt 0 8) s off n))
 
-  ;; Frame CRC32C over salt || h[hoff .. hoff+16) || p[poff .. poff+n): the header fields and the payload,
-  ;; skipping the stored header CRC.
-  (def- frame-crc ((salt str) (h str) (hoff i64) (p str) (poff i64) (n i64)) -> i64
-    (crc32c-str (salted-crc salt h hoff 16) p poff n))
-
   ;; Encode a log header; seq and first-lsn must be valid u60 values and salt exactly 8 bytes.
   (def adml-header-encode ((seq i64) (salt str) (first-lsn i64)) -> (res/Result str str)
     (if (or (not (adml-lsn-valid-p seq)) (not (fx= (len salt) 8)) (not (adml-lsn-valid-p first-lsn))) (res/Err "adml")
@@ -173,7 +168,9 @@
                (let* ((n (bytes-u32-at raw off)) (end (fx+ off (fx+ n 20))))
                  (cond
                    ((fx> (fx+ end 4) rlen) (NextShort))
-                   ((not (fx= (bytes-u32-at raw end) (frame-crc salt raw off raw (fx+ off 20) n)))
+                   ;; The verified header CRC is the seed for the payload, skipping the stored CRC lane.
+                   ((not (fx= (bytes-u32-at raw end)
+                              (crc32c-str (bytes-u32-at raw (fx+ off 16)) raw (fx+ off 20) n)))
                     (NextInvalid "frame CRC mismatch"))
                    (t (NextFrame (make-frame (bytes-u32-at raw (fx+ off 4)) expected off (fx+ end 4))))))))))))
 
