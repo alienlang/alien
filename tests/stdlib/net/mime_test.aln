@@ -437,6 +437,7 @@
         (equal (m/mime-safe-filename "COM1.tar.gz") "_COM1.tar.gz")
         (equal (m/mime-safe-filename "lpt9") "_lpt9")
         (equal (m/mime-safe-filename "Con .txt") "_Con .txt")
+        (equal (m/mime-safe-filename "Clock$.txt") "_Clock$.txt")
         (equal (m/mime-safe-filename "COM10") "COM10")
         (equal (m/mime-safe-filename "console.log") "console.log")
         (equal (m/mime-safe-filename (bs (list 192 174 192 174 192 175 101 116 99))) "______etc")

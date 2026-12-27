@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Upload filenames can no longer name a Windows device.** `upload-sanitize-filename` returned `CON` unchanged, even
+  though `mime-safe-filename` now also guards `CLOCK$` alongside those names. The upload sanitizer now applies the same check and prefixes
+  `_`, so `nul.txt` becomes `_nul.txt` on every platform. Because stripping and truncation can create a device name
+  that the raw input did not quite hold, the check runs on the finished name. Storage downloads inherit the fix through
+  the shared sanitizer.
 - The audio oracles now decide their own results in Alien. The AArch64 drivers write and exit through Typed
   Alien-S syscalls, carry their certified layout offsets as an embedded blob, and turn raw register observations
   into the same failure codes as before, while the x86-64 driver calls every kernel itself and checks that the C

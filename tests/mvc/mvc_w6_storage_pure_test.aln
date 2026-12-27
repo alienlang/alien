@@ -150,4 +150,10 @@
     (check "RFC5987" (equal (header h "content-disposition") "attachment; filename=\"caf__.pdf\"; filename*=UTF-8''caf%C3%A9.pdf"))
     (check "nosniff" (equal (header h "x-content-type-options") "nosniff"))
     (check "sandbox" (equal (header h "content-security-policy") "default-src 'none'; sandbox"))
+    ;; Storage inherits the upload sanitizer, so a Windows device name cannot reach a download either.
+    (check "windows device filename" (and (equal (sc/storage-safe-filename "nul.txt") "_nul.txt")
+                                          (equal (sc/storage-safe-filename "CON. .") "_CON")
+                                          (equal (header (wt/webresp-headers (sc/storage-download-resp "text/plain" "COM1.txt" "x"))
+                                                   "content-disposition")
+                                                 "attachment; filename=\"_COM1.txt\"")))
     42))
