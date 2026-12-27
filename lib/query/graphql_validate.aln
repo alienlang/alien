@@ -149,8 +149,8 @@
   (def- spreads-loop ((stack (list (list ast/GSel))) (acc (list str))) -> (list str)
     (if (null stack)
       (reverse acc)
-      (bind (acc2 pushed) (spreads-scan (car stack) acc nil)
-        (spreads-loop (append pushed (cdr stack)) acc2))))
+      (bind (acc2 pushed) (spreads-scan (car stack) acc (cdr stack))
+        (spreads-loop pushed acc2))))
 
   ;; Fragment spread names of a selection set in graphql-js getFragmentSpreads order.
   (def- spreads-of ((sels (list ast/GSel))) -> (list str)

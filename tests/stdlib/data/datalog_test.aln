@@ -466,6 +466,20 @@
     (let ((nx (u/t-var (fx+ i 1))))
       (build-exp-dag-eqs (fx+ i 1) n (cons (cons (u/t-var i) (u/t-app "f" (list nx nx))) acc)))))
 
+;; The term at the end of a two-hop variable chain still needs a step available to visit.
+(def- two-hop-budget? ((x u/Term) (y u/Term)) -> bool
+  (let* ((atom (u/t-atom "a"))
+         (first-hop (u/subst-bind (u/subst-empty) 0 y))
+         (chain (u/subst-bind first-hop 1 atom))
+         (cycle (u/subst-bind first-hop 1 x))
+         (lim3 (u/unifylimits-with-max-steps (u/default-unify-limits) 3))
+         (lim4 (u/unifylimits-with-max-steps lim3 4)))
+    (and
+      (match (u/unify-limits x atom chain lim3) ((r/Err e) (equal e "unify: max-steps exceeded")) (_ nil))
+      (match (u/unify-limits x atom chain lim4) ((r/Ok _) t) (_ nil))
+      (match (u/unify-limits x atom cycle lim3) ((r/Err e) (equal e "unify: max-steps exceeded")) (_ nil))
+      (match (u/unify-limits x atom cycle lim4) ((r/Err e) (equal e "unify: cyclic substitution detected")) (_ nil)))))
+
 ;; Tests Martelli-Montanari unification, occurs check, trailing undo, cyclic subst guard, and DAG blowup shield.
 (def- suite-unify ((acc TestAcc)) -> TestAcc
   (let* ((x0 (u/t-var 0)) (x1 (u/t-var 1)) (x2 (u/t-var 2)) (x3 (u/t-var 3))
@@ -535,7 +549,8 @@
         x0 "77")
       (check "u_trail_undo" trail-ok "ok")
       (check "u_cyclic_subst_guard"
-        (match cyc-res ((r/Err msg) (fx>= (string-find msg "cyclic" 0) 0)) (_ nil)) "cyclic")
+        (and (two-hop-budget? x0 x1)
+          (match cyc-res ((r/Err msg) (fx>= (string-find msg "cyclic" 0) 0)) (_ nil))) "cyclic")
       (check "u_exp_dag_shield" dag-ok "shielded")
       (check "u_term_parse_fmt" tp-ok "parsed"))))
 
