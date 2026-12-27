@@ -697,7 +697,7 @@
     (let ((hex (arg args "--key-hex" "")))
       (if (fx= (len hex) 64) (unhex hex 0 nil) nil))))
 
-;; Run the self-test, or serve a data directory on 127.0.0.1 until the process is stopped.
+;; Run the self-test, or serve on loopback until SIGINT or SIGTERM and then close storage.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors !ffi)
   (let* ((args (cli-args))
          (dir (arg args "--data" ""))
@@ -708,7 +708,13 @@
       ((or (fx= (len dir) 0) (null port) (fx> port 65535))
        (print "Usage: notes-app -- --self-test | --data DIR [--port P] [--key-hex 64-HEX]") 2)
       ((null key) (print "--key-hex must be exactly 64 hex digits (32 bytes)") 2)
+      ((not (net/acr-signal-arm)) (print-err "notes-app: failed to arm shutdown signals") 1)
       (t
        (match (app-start dir port key)
          ((res/Err e) (print e) 1)
-         ((res/Ok a) (print (cat "READY " (str (server/web-server-port (app-srv a))))) (recv-match ('stop 0))))))))
+         ((res/Ok a)
+          (print (cat "READY " (str (server/web-server-port (app-srv a)))))
+          (let* ((sig (net/acr-signal-wait -1)) (rc (app-stop a)))
+            (if (and (not (null sig)) (fx= rc 0))
+              0
+              (progn (print-err "notes-app: shutdown failed") 1)))))))))

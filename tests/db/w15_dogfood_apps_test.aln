@@ -50,6 +50,20 @@
 (def- no-children? ((path str)) -> bool !exec
   (not (fx= (car (sys-exec (list "pgrep" "-f" "--" path) "")) 0)))
 
+;; Wait for the real listener before sending SIGTERM, then check the process's exit status.
+(def- notes-sigterm ((bin str) (dir str)) -> i64 (!io !exec)
+  (let* ((log (cat dir "/notes-sigterm.log"))
+         (cmd (cat "\"$1\" -- --data \"$2\" --port 0 >\"$3\" 2>&1 & pid=$!\n"
+                   "while kill -0 \"$pid\" 2>/dev/null; do\n"
+                   "  if grep -q '^READY ' \"$3\"; then kill -TERM \"$pid\"; break; fi\n"
+                   "  sleep 0.05\n"
+                   "done\n"
+                   "wait \"$pid\"; rc=$?; cat \"$3\"; exit \"$rc\""))
+         (r (run 30 (list "sh" "-c" cmd "sh" bin (cat dir "/notes-data") log))))
+    (if (fx= (car r) 0) t (show (cat "SIGTERM exit=" (str (car r)) "\n" (cdr r))))
+    (chk "notes_web_app exits cleanly on SIGTERM after announcing READY"
+         (and (fx= (car r) 0) (has? (cdr r) "READY ") (no-children? bin)))))
+
 ;; Build and self-test the notes app; returns the failure count.
 (def- notes-app ((dir str)) -> i64 (!io !exec !fs-ro)
   (let* ((bin (cat dir "/notes-app"))
@@ -68,7 +82,8 @@
                        (has? out "[PASS] re-marking a done note is a reactive no-op")
                        (has? out "[PASS] restart: reactive tables reseeded from disk rows")))
              (chk "notes_web_app leaves lingering=0, its data dir removed and no child running"
-                  (and (has? out "lingering=0") (fx> (len data) 0) (null (sys-stat data)) (no-children? bin))))))))
+                  (and (has? out "lingering=0") (fx> (len data) 0) (null (sys-stat data)) (no-children? bin)))
+             (notes-sigterm bin dir))))))
 
 ;; A non-ACR program over the export-c db.embed_reactive facade: one count and one sum subscription, a dirty poll.
 (def- react-driver () -> str
