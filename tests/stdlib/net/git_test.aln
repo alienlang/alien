@@ -1190,6 +1190,27 @@
                   (is-git-err? (g/parse-commit-meta oid20 bad-comm2)))
              "parse-commit-meta rejects missing '<' and empty timezone identically to parse-commit"))))
 
+;; Replace the trailing 20-byte checksum of raw with tail.
+(def- with-trailer ((raw str) (tail str)) -> str
+  (cat (sub raw 0 (fx- (len raw) 20)) tail))
+
+;; Git with index.skipHash=true writes 20 zero bytes instead of a checksum: accept exactly that trailer, reject any near miss.
+(def- test-index-skip-hash () -> bool
+  (let* ((o1 (g/git-hash-object (obj/GitBlob) "one"))
+         (raw (finish-index 2 1 (make-idx-entry 2 33188 o1 0 nil nil nil nil "a") ""))
+         (zeros (repeat-str (bytes-byte 0) 20 (strbuf-new 20)))
+         (empty-raw (with-trailer (finish-index 2 0 "" "") zeros)))
+    (and
+      (check (match (g/index-parse (with-trailer raw zeros))
+               ((res/Ok idx)
+                (and (not (null (g/index-find-entry idx "a"))) (equal (ix/gitindex-checksum idx) zeros)))
+               ((res/Err _) nil)) "index.skipHash zero trailer accepted")
+      (check (res/ok-p (g/index-parse empty-raw)) "index.skipHash empty index accepted")
+      (check (is-git-err? (g/index-parse (with-trailer raw (cat (sub zeros 0 19) (bytes-byte 1)))))
+             "index trailer with nonzero last byte rejected")
+      (check (is-git-err? (g/index-parse (with-trailer raw (cat (bytes-byte 1) (sub zeros 0 19)))))
+             "index trailer with nonzero first byte rejected"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1203,6 +1224,7 @@
            (test-r65-loose-base-parity)
            (test-leftist-heap-revwalk)
            (test-wasm32-o1-stack-and-delta-hint)
-           (test-r1103-obj-bounds-and-commit-parity))
+           (test-r1103-obj-bounds-and-commit-parity)
+           (test-index-skip-hash))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))

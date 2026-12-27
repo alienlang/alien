@@ -557,6 +557,19 @@
              "shallow boundary object bytes unchanged")
       (check (res/err-p r-bad) "malformed shallow file returns Err"))))
 
+;; An index written with index.skipHash=true ends in zero bytes and must list the same entries as git ls-files.
+(def- test-skip-hash-index ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "repo_skiphash"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700003000" ""))
+         (_w (write-file (sh/path-join r "a.txt") "a\n"))
+         (_a (git-cmd git-bin r (list "-c" "index.skipHash=true" "add" "a.txt") "1700003000" ""))
+         (want (git-cmd git-bin r (list "ls-files" "--stage") "1700003000" ""))
+         (got (match (gfs/git-fs-read-index (open-or-die r))
+                ((res/Ok x) (fmt-index (ix/gitindex-entries x) (strbuf-new 256)))
+                ((res/Err m) m))))
+    (check (equal got want) (cat "index.skipHash index: " got))))
+
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
 (def- run-oracle-in ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -629,9 +642,10 @@
          (_p6 (verify-repo-against-git git-bin bare1 "bare-repo" nil))
          ;; Phase H: M2/M3/M4/LOW live hardening regressions
          (_p7 (run-live-hardening git-bin td))
-         ;; Phase I: shallow clones
-         (_p8 (test-shallow-clone git-bin td)))
-    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8)))
+         ;; Phase I: shallow clones and index.skipHash
+         (_p8 (test-shallow-clone git-bin td))
+         (_p9 (test-skip-hash-index git-bin td)))
+    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9)))
 
 ;; Entry point locating system `git` (emitting [SKIP] if absent) and running all differential oracle phases.
 (def main () -> str (!io !fs !exec !try)

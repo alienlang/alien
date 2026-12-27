@@ -305,7 +305,11 @@
                        (nisv (fxor (fxshl (fx+ idx 1) 2) (fxor (fxand isv 2) (if still-s 1 0)))))
                   (parse-entries-vec (put ev idx ent) raw nxt data-end nisv nm)))))))))
 
-  ;; Parse a Git DIRC index v2 or v3 binary buffer under lim, verifying its trailing SHA-1 when enabled.
+  ;; True iff the 20-byte trailer sha is all zero: index.skipHash=true writes it to mean "checksum not computed".
+  (def- zero-trailer? ((sha str)) -> bool
+    (and (u64= (bytes-u64-at sha 0) 0) (u64= (bytes-u64-at sha 8) 0) (fx= (bytes-u32-at sha 16) 0)))
+
+  ;; Parse a Git DIRC index v2 or v3 binary buffer under lim, verifying its trailing SHA-1 when enabled and present.
   (def index-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIndex str)
     (let ((n (len raw))
           (cl (obj/clamp-limits lim)))
@@ -322,6 +326,7 @@
              ((fx> cnt (obj/gitlimits-max-index-entries cl)) (res/Err "git: index exceeds max-index-entries"))
              ((fx> cnt (fxshr (fx- data-end 12) 6)) (res/Err "git: index entry count exceeds file size"))
              ((and (obj/gitlimits-verify-checksums cl)
+                   (not (zero-trailer? sha))
                    (not (equal (ch/sha1-span raw 0 data-end) sha)))
               (res/Err "git: index sha1 checksum mismatch"))
              ((fx= cnt 0)
