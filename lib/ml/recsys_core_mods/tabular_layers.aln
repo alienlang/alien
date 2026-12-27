@@ -56,24 +56,22 @@
     (out-dim i64)
     (use-linear-p bool))
 
-  ;; Walk backwards so prepending yields the original sample order.
-  (def- f32-vec->list-loop ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  ;; Walk backwards and scale on the way, so prepending yields the original sample order
+  ;; in the only list this builds. The earlier spelling boxed every sample into a list,
+  ;; boxed the scaled values into a second one, and then reversed that list.
+  (def- f32-scaled-list-loop ((v f32-vec) (i i64) (s f64) (acc (list f64))) -> (list f64)
     (if (fx< i 0)
       acc
-      (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+      (f32-scaled-list-loop v (fx- i 1) s (cons (f64* (f32-vec-ref v i) s) acc))))
 
-  ;; Scale each normal sample by the requested standard deviation.
-  (def- scale-list-loop ((xs (list f64)) (s f64) (acc (list f64))) -> (list f64)
-    (if (null xs)
-      (reverse acc)
-      (scale-list-loop (cdr xs) s (cons (f64* (car xs) s) acc))))
-
-  ;; Derive an independent deterministic stream for each parameter tensor.
+  ;; Derive an independent deterministic stream for each parameter tensor. The generator
+  ;; still fills the whole vector before anything reads it, and each sample still meets the
+  ;; same single f64 multiplication, so neither the random sequence nor a single bit moves.
   (def- randn-f32 ((shape (list i64)) (std f64) (seed i64) (salt i64)) -> ten/Tensor
     (let* ((n (ten/fast-shape-numel shape))
            (key (ph/rng-key (fx+ seed (fx* salt 1000003)) (fx+ salt 9176)))
            (fv (ph/rng-normal-f32-vec key n))
-           (xs (scale-list-loop (f32-vec->list-loop fv (fx- n 1) nil) std nil)))
+           (xs (f32-scaled-list-loop fv (fx- n 1) std nil)))
       (ten/tensor-from-f32-list shape xs)))
 
   ;; True when a >= 0, b >= 0, and a * b fits in signed 61-bit i64 fixnum without wraparound.

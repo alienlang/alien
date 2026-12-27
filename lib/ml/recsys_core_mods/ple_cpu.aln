@@ -47,8 +47,51 @@
         (merge-pass src d1 n width r))))
 
   ;; Bottom-up merge sort ping-ponging a and b, so its O(log n) passes allocate no fresh column.
-  (def- sort-f64-loop ((a !f64-vec) (b !f64-vec) (n i64) (width i64)) -> f64-vec
-    (if (fx>= width n) a (sort-f64-loop (merge-pass a b n width 0) a n (fx+ width width))))
+  ;; Alien cannot return two unique buffers, so the sort carries the column state and hands
+  ;; the sorted buffer and its spare straight to the finisher, whichever buffer each one is.
+  (def- sort-f64-loop ((x f64-vec) (n-rows i64) (d-in i64) (n-bins i64) (eps f64) (col i64)
+                       (a !f64-vec) (b !f64-vec) (width i64)
+                       (cols (list i64)) (los (list f64)) (iws (list f64)))
+    -> (values (list i64) (list f64) (list f64))
+    (if (fx>= width n-rows)
+      (finish-ple-col x n-rows d-in n-bins eps col a b cols los iws)
+      (sort-f64-loop x n-rows d-in n-bins eps col (merge-pass a b n-rows width 0) a
+                     (fx+ width width) cols los iws)))
+
+  ;; True while no earlier value exceeds its successor, which is exactly the order a stable
+  ;; sort would leave behind. Equal neighbours, signed zeros included, need no work at all.
+  (def- sorted-col-loop ((a &f64-vec) (i i64) (n i64) (prev f64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((v (f64-vec-ref a i)))
+        (if (f64> prev v) nil (sorted-col-loop a (fx+ i 1) n v)))))
+
+  ;; Slide v left through its run until only values it does not precede remain before it.
+  ;; Shifting on strict excess alone never swaps equal values, so insertion stays stable and
+  ;; the sorted column matches the old width-1 merge sort bit for bit, -0.0 placement too.
+  (def- insert-one ((a !f64-vec) (lo i64) (j i64) (v f64)) -> !f64-vec
+    (if (fx<= j lo)
+      (f64-vec-set a j v)
+      (let ((prev (f64-vec-ref a (fx- j 1))))
+        (if (f64> prev v)
+          (insert-one (f64-vec-set a j prev) lo (fx- j 1) v)
+          (f64-vec-set a j v)))))
+
+  ;; Insertion-sort one run in place, taking each element from where extraction left it.
+  (def- insert-run ((a !f64-vec) (lo i64) (i i64) (hi i64)) -> !f64-vec
+    (if (fx>= i hi)
+      a
+      (let ((v (f64-vec-ref a i)))
+        (insert-run (insert-one a lo i v) lo (fx+ i 1) hi))))
+
+  ;; Sort runs of eight in place, which replaces the merge passes of width 1, 2, and 4.
+  ;; A short final run, and a whole column of at most eight rows, need nothing beyond this.
+  (def- insert-runs ((a !f64-vec) (lo i64) (n i64)) -> !f64-vec
+    (if (fx>= lo n)
+      a
+      (let* ((hi0 (fx+ lo 8))
+             (hi (if (fx< hi0 n) hi0 n)))
+        (insert-runs (insert-run a lo (fx+ lo 1) hi) hi n))))
 
   ;; Extracts column col into out while validating every entry is finite and within f32-safe range.
   ;; @opt-hot
@@ -62,7 +105,7 @@
           (extract-col-loop x (f64-vec-set out row v) (fx+ idx d-in) d-in (fx+ row 1) n-rows)))))
 
   ;; Collects deduplicated empirical quantile edges separated by more than eps from sorted sv.
-  (def- collect-quantiles ((sv f64-vec) (n i64) (k i64) (n-bins i64)
+  (def- collect-quantiles ((sv &f64-vec) (n i64) (k i64) (n-bins i64)
                            (prev f64) (has-prev bool) (eps f64)
                            (acc (list f64))) -> (list f64)
     (if (fx> k n-bins)
@@ -86,24 +129,37 @@
         (append-bins-loop col (cdr es)
           (cons col cols) (cons lo los) (cons iw iws)))))
 
+  ;; Read the edges off one sorted column, then take the same scratch pair to the next column.
+  (def- finish-ple-col ((x f64-vec) (n-rows i64) (d-in i64) (n-bins i64)
+                        (eps f64) (col i64) (sv !f64-vec) (spare !f64-vec)
+                        (cols (list i64)) (los (list f64)) (iws (list f64)))
+    -> (values (list i64) (list f64) (list f64))
+    (let ((edges (collect-quantiles sv n-rows 0 n-bins 0.0 nil eps nil)))
+      ;; Skip constant or binary columns (< 3 distinct quantile edges).
+      (if (null (cddr edges))
+        (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) sv spare cols los iws)
+        (bind ((cols2 (list i64)) (los2 (list f64)) (iws2 (list f64)))
+              (append-bins-loop col edges cols los iws)
+          (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) sv spare cols2 los2 iws2)))))
+
   ;; Iterates over feature columns [col, d-in) fitting quantile bin edges and skipping binary columns.
+  ;; The caller allocates the affine pair (c0, b0) once and this loop threads it through every
+  ;; column. Extraction overwrites all n-rows entries before anything reads them, and a merge
+  ;; pass overwrites its whole destination, so a previous column cannot leak into the next one
+  ;; whether the sort took the sorted fast check, insertion alone, or several merge passes.
+  ;; Extraction also rejects NaN and infinity first, so the fast check only ever compares
+  ;; finite values and cannot mistake an unordered column for a sorted one.
   (def- fit-ple-cols-loop ((x f64-vec) (n-rows i64) (d-in i64) (n-bins i64)
-                           (eps f64) (col i64)
+                           (eps f64) (col i64) (c0 !f64-vec) (b0 !f64-vec)
                            (cols (list i64)) (los (list f64)) (iws (list f64)))
     -> (values (list i64) (list f64) (list f64))
     (if (fx>= col d-in)
       (values (reverse cols) (reverse los) (reverse iws))
-      (let* (((c0 !f64-vec) (f64-vec-make n-rows 0.0))
-             ((cv !f64-vec) (extract-col-loop x c0 col d-in 0 n-rows))
-             ((b0 !f64-vec) (f64-vec-make n-rows 0.0))
-             (sv (sort-f64-loop cv b0 n-rows 1))
-             (edges (collect-quantiles sv n-rows 0 n-bins 0.0 nil eps nil)))
-        ;; Skip constant or binary columns (< 3 distinct quantile edges).
-        (if (null (cddr edges))
-          (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols los iws)
-          (bind ((cols2 (list i64)) (los2 (list f64)) (iws2 (list f64)))
-                (append-bins-loop col edges cols los iws)
-            (fit-ple-cols-loop x n-rows d-in n-bins eps (fx+ col 1) cols2 los2 iws2))))))
+      (let (((cv !f64-vec) (extract-col-loop x c0 col d-in 0 n-rows)))
+        (if (sorted-col-loop cv 1 n-rows (f64-vec-ref cv 0))
+          (finish-ple-col x n-rows d-in n-bins eps col cv b0 cols los iws)
+          (sort-f64-loop x n-rows d-in n-bins eps col (insert-runs cv 0 n-rows) b0 8
+                         cols los iws)))))
 
   ;; Fits deduplicated empirical quantile bins from a row-major [n-rows, d-in]
   ;; training matrix x (f64-vec). Constant and binary columns (< 3 unique edges)
@@ -124,7 +180,9 @@
         (t
          (let ((eps-use (if (f64> eps 0.0) eps 1e-6)))
            (bind ((cols (list i64)) (los (list f64)) (iws (list f64)))
-                 (fit-ple-cols-loop x n-rows d-in n-bins eps-use 0 nil nil nil)
+                 (fit-ple-cols-loop x n-rows d-in n-bins eps-use 0
+                                    (f64-vec-make n-rows 0.0) (f64-vec-make n-rows 0.0)
+                                    nil nil nil)
              (let ((m (length cols)))
                (if (fx<= m 0)
                  (error "ple-fit-quantiles: no non-binary continuous columns found")

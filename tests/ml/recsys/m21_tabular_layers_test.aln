@@ -7,6 +7,7 @@
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.tabular_layers :as tab)
+(import ml.ple_cpu :as pcpu)
 (import ml.recsys :as rec)
 (import ml.recsys_serve :as serve)
 (import ml.cuda_ple :as cple)
@@ -417,6 +418,177 @@
     (assert-true (equal (serve/coalesce-batch-to-tbe-csr batch 1 1) (cons '(1) '(0 1))) "lazy CSR")
     (assert-true (and (fx= (i32-vec-ref cols 0) 0) (fx= (i32-vec-ref cols 1) 1)) "lazy PLE")))
 
+;; Exact f64 bit patterns in list order, so -0.0 and one-ulp changes cannot pass as equal.
+(def- bits-of ((xs (list f64)) (acc (list int))) -> (list int)
+  (if (null xs) (reverse acc) (bits-of (cdr xs) (cons (f64->bits (car xs)) acc))))
+
+;; Exact bit patterns of a realized tensor in row-major order.
+(def- tensor-bits ((xs (list any)) (acc (list int))) -> (list int)
+  (if (null xs) (reverse acc) (tensor-bits (cdr xs) (cons (f64->bits (car xs)) acc))))
+
+;; Pin one fitted CPU spec completely: retained columns, width, and every lo/inverse-width bit.
+(def- assert-spec ((sp pcpu/PleCpuSpec) (cols (list i64)) (los (list f64))
+                   (iws (list f64)) (msg str)) -> i64
+  (assert-true (and (fx= (pcpu/plecpuspec-out-dim sp) (length cols))
+                    (equal (pcpu/plecpuspec-col-idx sp) cols)
+                    (equal (bits-of (pcpu/plecpuspec-bin-lo sp) nil) (bits-of los nil))
+                    (equal (bits-of (pcpu/plecpuspec-bin-inv-w sp) nil) (bits-of iws nil)))
+               msg))
+
+;; Fit one column and pin its complete spec, which keeps each edge case below readable.
+(def- assert-col ((xs (list f64)) (n i64) (n-bins i64) (eps f64) (cols (list i64))
+                  (los (list f64)) (iws (list f64)) (msg str)) -> i64
+  (assert-spec (pcpu/ple-fit-quantiles-cpu (mk-f64 xs) n 1 n-bins eps) cols los iws msg))
+
+;; Row counts around the width-8 sort boundary, plus duplicates, negatives, and a
+;; minimum two-bin retention. Sorted, reversed, and shuffled spellings of one column
+;; must produce identical bits, including the stable placement of -0.0 against 0.0.
+(def- test-ple-bit-exact-edges () -> i64 !try
+  (let* ((_n0 (assert-true (fails-with-p (lambda () (pcpu/ple-fit-quantiles-cpu (f64-vec-make 0 0.0) 0 1 4 0.0))
+                             "ple-fit-quantiles: n-rows must be >= 2") "ple cpu n=0 rejected"))
+         (_n1 (assert-true (fails-with-p (lambda () (pcpu/ple-fit-quantiles-cpu (mk-f64 '(1.0)) 1 1 4 0.0))
+                             "ple-fit-quantiles: n-rows must be >= 2") "ple cpu n=1 rejected"))
+         (_n2 (assert-true (fails-with-p (lambda () (pcpu/ple-fit-quantiles-cpu (mk-f64 '(2.0 -3.0)) 2 1 2 0.0))
+                             "ple-fit-quantiles: no non-binary") "ple cpu n=2 has no third edge"))
+         (_n7 (assert-col '(3.0 1.0 0.0 -1.0 -2.0 -4.0 -7.0) 7 3 0.0 '(0 0 0)
+                '(-7.0 -2.0 0.0) (list (f64/ 1.0 5.0) 0.5 (f64/ 1.0 3.0)) "ple cpu n=7 reversed"))
+         (_n8 (assert-col '(-5.0 -5.0 -1.0 -1.0 2.0 2.0 2.0 9.0) 8 4 0.0 '(0 0 0)
+                '(-5.0 -1.0 2.0) (list 0.25 (f64/ 1.0 3.0) (f64/ 1.0 7.0)) "ple cpu n=8 sorted duplicates"))
+         (_n8u (assert-col '(9.0 2.0 -1.0 2.0 -5.0 2.0 -1.0 -5.0) 8 4 0.0 '(0 0 0)
+                 '(-5.0 -1.0 2.0) (list 0.25 (f64/ 1.0 3.0) (f64/ 1.0 7.0))
+                 "ple cpu n=8 unsorted insertion only"))
+         (_n9 (assert-col '(8.0 8.0 5.0 2.0 2.0 -3.0 -3.0 -6.0 -10.0) 9 4 0.0 '(0 0 0 0)
+                '(-10.0 -3.0 2.0 5.0)
+                (list (f64/ 1.0 7.0) (f64/ 1.0 5.0) (f64/ 1.0 3.0) (f64/ 1.0 3.0))
+                "ple cpu n=9 reversed duplicates"))
+         ;; Seventeen rows cross two full runs and a singleton tail in every ordering.
+         (lo17 '(-8.0 -4.0 0.0 4.0))
+         (iw17 '(0.25 0.25 0.25 0.25))
+         (_s17 (assert-col '(-8.0 -7.0 -6.0 -5.0 -4.0 -3.0 -2.0 -1.0 0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)
+                 17 4 0.0 '(0 0 0 0) lo17 iw17 "ple cpu n=17 sorted"))
+         (_r17 (assert-col '(8.0 7.0 6.0 5.0 4.0 3.0 2.0 1.0 0.0 -1.0 -2.0 -3.0 -4.0 -5.0 -6.0 -7.0 -8.0)
+                 17 4 0.0 '(0 0 0 0) lo17 iw17 "ple cpu n=17 reversed"))
+         (_x17 (assert-col '(0.0 7.0 -3.0 4.0 -8.0 2.0 -6.0 5.0 1.0 -1.0 8.0 -5.0 3.0 -7.0 6.0 -2.0 -4.0)
+                 17 4 0.0 '(0 0 0 0) lo17 iw17 "ple cpu n=17 shuffled"))
+         ;; The zero at sorted index 2 is whichever signed zero came first in the input,
+         ;; because a stable sort never swaps equal values. Both directions pin that rule.
+         (_nz (assert-col (list 5.0 -0.0 3.0 -2.0 0.0 1.0 4.0 -1.0 2.0) 9 4 0.0 '(0 0 0 0)
+                (list -2.0 -0.0 1.0 3.0) '(0.5 1.0 0.5 0.5) "ple cpu -0.0 first stays the edge"))
+         (_pz (assert-col (list 5.0 0.0 3.0 -2.0 -0.0 1.0 4.0 -1.0 2.0) 9 4 0.0 '(0 0 0 0)
+                (list -2.0 0.0 1.0 3.0) '(0.5 1.0 0.5 0.5) "ple cpu 0.0 first stays the edge"))
+         ;; Sorted signed zeros take the fast check and must keep the same placement.
+         (_sz (assert-col (list -2.0 -1.0 -0.0 0.0 1.0 2.0 3.0 4.0 5.0) 9 4 0.0 '(0 0 0 0)
+                (list -2.0 -0.0 1.0 3.0) '(0.5 1.0 0.5 0.5) "ple cpu sorted signed zeros"))
+         (_eq (assert-true (fails-with-p
+                             (lambda () (pcpu/ple-fit-quantiles-cpu (f64-vec-make 9 3.0) 9 1 4 0.0))
+                             "ple-fit-quantiles: no non-binary")
+                "ple cpu all-equal rejected"))
+         ;; Two requested bins, and an eps that collapses five edges to the minimum three.
+         (_b2 (assert-col '(9.0 -9.0 0.0 3.0 -3.0 6.0 -6.0 1.0 -1.0) 9 2 0.0 '(0 0)
+                '(-9.0 0.0) (list (f64/ 1.0 9.0) (f64/ 1.0 9.0)) "ple cpu n-bins=2"))
+         (_eps (assert-col '(20.0 0.0 12.0 1.0 10.0 2.0 13.0 3.0 11.0) 9 4 3.0 '(0 0)
+                 '(0.0 10.0) '(0.1 0.1) "ple cpu eps keeps the minimum two bins")))
+    0))
+
+;; One scratch pair serves every column, so a skipped constant column between unsorted,
+;; duplicated, and sorted columns must not leak a single stale value into the next fit.
+;; A NaN in the last column must still be rejected after earlier columns fitted cleanly.
+(def- test-ple-bit-exact-columns () -> i64 !try
+  (let* ((x (mk-f64 '(8.0 3.0 9.0 -12.0  -2.0 3.0 9.0 -9.0  4.0 3.0 5.0 -7.0
+                      0.0 3.0 5.0 -4.0  6.0 3.0 1.0 -1.0  -4.0 3.0 -1.0 0.0
+                      2.0 3.0 -1.0 3.0  -6.0 3.0 -5.0 7.0  -8.0 3.0 -9.0 11.0)))
+         (sp (pcpu/ple-fit-quantiles-cpu x 9 4 4 0.0))
+         (_1 (assert-true (fx= (pcpu/plecpuspec-in-dim sp) 4) "ple cpu multi-column in-dim"))
+         (_2 (assert-spec sp '(0 0 0 0 2 2 2 2 3 3 3 3)
+               '(-8.0 -4.0 0.0 4.0 -9.0 -1.0 1.0 5.0 -12.0 -7.0 -1.0 3.0)
+               (list 0.25 0.25 0.25 0.25 0.125 0.5 0.25 0.25
+                     (f64/ 1.0 5.0) (f64/ 1.0 6.0) 0.25 0.125)
+               "ple cpu reused scratch across skipped and sorted columns"))
+         (nan-v (f64/ 0.0 0.0))
+         (x-nan (mk-f64 (list 0.0 8.0 1.0 7.0 2.0 6.0 3.0 5.0 4.0 4.0
+                              5.0 3.0 6.0 2.0 7.0 1.0 8.0 nan-v)))
+         (_3 (assert-true (fails-with-p (lambda () (pcpu/ple-fit-quantiles-cpu x-nan 9 2 4 0.0))
+                            "ple-fit-quantiles: values must be finite")
+               "ple cpu NaN in a later column rejected")))
+    0))
+
+;; Deterministic initialization is part of the public behavior, so pin every generated
+;; tree and FM value by bit pattern rather than by a tolerance or a summary statistic.
+(def- test-randn-bit-exact () -> i64
+  (let* ((p (tab/init-oblivious-trees (tab/node-cfg 3 2 2 2 'sparse 1.0) 42))
+         (f (tab/init-dense-bilin-fm (tab/dense-fm-cfg 3 2 1 t) 7))
+         (_1 (assert-true (equal (tensor-bits (ten/tensor-to-list (get p "feat")) nil)
+                            '(13822478078892310528 4598176739426828288 13828987090018238464
+                              4593757803805409280 13821897713920245760 4603786253404471296
+                              13817265210513162240 4594622862295302144 13820608861880451072
+                              4603528570399096832 13821700201796075520 4588151619501162496))
+               "randn feat bits unchanged"))
+         (_2 (assert-true (equal (tensor-bits (ten/tensor-to-list (get p "thresh")) nil)
+                            '(4602697666562883584 13812582481758519296
+                              4597627649869742080 13818579278305951744))
+               "randn thresh bits unchanged"))
+         (_3 (assert-true (equal (tensor-bits (ten/tensor-to-list (get p "leaf")) nil)
+                            '(13804949690292109312 13803137371396374528 4564731466705010688
+                              4582564123673362432 4594040409969131520 4585163459892609024
+                              4584246883270000640 13794800789408972800 4582452884557266944
+                              4589016281243451392 13798834723088236544 4575953579520557056
+                              4585946244525850624 13814184704275906560 4584091782337265664
+                              13808569967081160704))
+               "randn leaf bits unchanged"))
+         (_4 (assert-true (equal (tensor-bits (ten/tensor-to-list (get f "v")) nil)
+                            '(4592184009139683328 4586741985464811520 13804862844442771456
+                              4572339560498855936 13807933608083587072 13814405766242631680))
+               "randn fm v bits unchanged"))
+         (_5 (assert-true (equal (tensor-bits (ten/tensor-to-list (get f "proj")) nil)
+                            '(4603068072058683392 13825614478223343616))
+               "randn fm proj bits unchanged"))
+         (_6 (assert-true (equal (tensor-bits (ten/tensor-to-list (get f "w_lin")) nil)
+                            '(13799436452301373440 4588427223794450432 4583967227748810752))
+               "randn fm w_lin bits unchanged")))
+    0))
+
+;; Benchmark entries stay pure because the suite runs under --caps try, which rightly
+;; rejects a clock read. Time a compiled binary from outside, for example:
+;;   build/alien -O2 --caps try --lib-dir lib --lib-dir tests/ml --file <this file> --out-elf /tmp/m21
+;;   time /tmp/m21 --call bench-ple-main
+;; Each entry fixes its shape and repetition count and folds real results into the
+;; returned string, so the printed checksum also proves the work was not discarded.
+
+;; Fill the benchmark matrix with a deterministic unsorted value in every cell.
+(def- bench-fill ((x !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) x
+    (bench-fill (f64-vec-set x i
+                  (f64/ (f64 (fx- (fxmod (fx+ (fx* i 2654435761) (fx* (fxmod i 32) 40503)) 2000003)
+                                  1000001))
+                        997.0))
+                (fx+ i 1) n)))
+
+;; Run the fixed quantile fit the requested number of times over one shared matrix.
+(def- bench-ple-loop ((x f64-vec) (left i64) (acc i64)) -> i64
+  (if (fx<= left 0) acc
+    (let ((sp (pcpu/ple-fit-quantiles-cpu x 8192 32 16 0.0)))
+      (bench-ple-loop x (fx- left 1)
+        (fx+ acc (fx+ (pcpu/plecpuspec-out-dim sp)
+                      (f64->int (f64* (car (pcpu/plecpuspec-bin-lo sp)) 1000.0))))))))
+
+;; One hundred fits of an 8192x32 matrix, with the one-time matrix fill included in the timing.
+(def bench-ple-main () -> str
+  (let ((x (bench-fill (f64-vec-make 262144 0.0) 0 262144)))
+    (cat "BENCH_PLE_8192X32_X100 " (str (bench-ple-loop x 100 0)))))
+
+;; Run the fixed tree initialization with a fresh seed each time, folding in content ids.
+(def- bench-trees-loop ((cfg tab/NodeCfg) (left i64) (acc i64)) -> i64
+  (if (fx<= left 0) acc
+    (let* ((p (tab/init-oblivious-trees cfg left))
+           (a (fxmod (car (ten/tensor-id (get p "feat"))) 1000003))
+           (b (fxmod (cdr (ten/tensor-id (get p "leaf"))) 1000003)))
+      (bench-trees-loop cfg (fx- left 1) (fxmod (fx+ acc (fx+ a b)) 1000000007)))))
+
+;; One hundred initializations of 64 depth-6 trees over 128 features and four outputs.
+(def bench-trees-main () -> str
+  (cat "BENCH_TREES_64_D6_128_X100 "
+       (str (bench-trees-loop (tab/node-cfg 128 64 6 4 'sparse 1.0) 100 0))))
+
 ;; Run portable and bridge parity checks together.
 (def main () -> str !try
   (test-lazy-columns)
@@ -428,5 +600,8 @@
          (_6 (test-ple-guards))
          (_7 (test-node-fm-guards-and-scale))
          (_8 (test-tiny-gamma-f32))
-         (_9 (test-f16-gate-and-ple-edge-grad)))
+         (_9 (test-f16-gate-and-ple-edge-grad))
+         (_10 (test-ple-bit-exact-edges))
+         (_11 (test-ple-bit-exact-columns))
+         (_12 (test-randn-bit-exact)))
     "M21_TABULAR_LAYERS_OK"))
