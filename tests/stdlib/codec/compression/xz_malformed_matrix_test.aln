@@ -1,0 +1,714 @@
+;;; Boundary-value hostile-input matrix for the XZ and LZMA2 decoders.
+;;;
+;;; The suite frames every stream by hand, so it can plant exactly one
+;;; fault and then fix up every CRC that fault would otherwise trip. That
+;;; fixing-up matters, because a footer whose backward size is wrong but
+;;; whose CRC still matches can only fail the backward-size check, whereas
+;;; a flipped byte in an encoder's output usually just proves a CRC works.
+;;;
+;;; LZMA cases work the same way. Their range payloads encode named symbol
+;;; sequences, like three literals followed by a match one byte past the
+;;; history, and the comments beside each payload say which symbols it
+;;; carries. Most LZMA2 cases sit in a block with a declared packed size,
+;;; since an unbounded block would let a truncated chunk swallow the index
+;;; and fail for an uninteresting reason.
+;;;
+;;; The neighbouring run_xz_malformed_matrix.aln feeds every wire below to
+;;; the reference xz -dc, which gets raw LZMA2 cases through --format=raw.
+;;; Alien rejects some streams the reference accepts, notably filter chains
+;;; it doesn't implement and valid streams over a caller's output budget.
+;;; Those cases carry a divergence flag and the runner requires the
+;;; reference acceptance, so the gap stays measured instead of hidden.
+;;;
+;;; Runs with --strict-types --caps none.
+(import compress.xz :as xz)
+(import compress.lzma :as lz)
+(import compress.codec_limits :as lim)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; One wire input with its verdict. An empty err means the input must decode
+;; to want exactly, and "*" means any diagnostic counts, which only the
+;; truncation sweep uses. Flag 1 marks raw LZMA2, flag 2 records that the
+;; reference accepts an input Alien rejects.
+(struct Case (label str) (wire str) (err str) (want str) (flags i64) (out-cap i64) (dict-cap i64) (block-cap i64))
+
+;; The default 64 MiB budget, spelled once for the case constructors.
+(def- cap64 () -> i64 67108864)
+
+;; Builds a valid XZ control with default limits.
+(def- good ((label str) (wire str) (want str)) -> Case
+  (make-case label wire "" want 0 (cap64) (cap64) (cap64)))
+
+;; Builds a malformed XZ stream that both decoders must reject.
+(def- bad ((label str) (wire str) (err str)) -> Case
+  (make-case label wire err "" 0 (cap64) (cap64) (cap64)))
+
+;; Builds a stream only Alien rejects. The runner still feeds it to xz -dc
+;; and requires the acceptance, so a change on either side fails loudly.
+(def- diverge ((label str) (wire str) (err str)) -> Case
+  (make-case label wire err "" 2 (cap64) (cap64) (cap64)))
+
+;; Builds a well-framed stream with an unsupported Check ID: Alien rejects, while
+;; xz -dc emits plaintext and exits 2 (warning: unsupported integrity check).
+(def- diverge-rc2 ((label str) (wire str) (err str)) -> Case
+  (make-case label wire err "" 4 (cap64) (cap64) (cap64)))
+
+;; Builds a malformed raw LZMA2 stream, decoded with a 4 KiB dictionary.
+(def- bad-raw ((label str) (wire str) (err str)) -> Case
+  (make-case label wire err "" 1 (cap64) (cap64) (cap64)))
+
+;; Builds a valid raw LZMA2 control.
+(def- good-raw ((label str) (wire str) (want str)) -> Case
+  (make-case label wire "" want 1 (cap64) (cap64) (cap64)))
+
+;; Exact diagnostics, named once so a case list stays readable.
+(def- e-magic () -> str "xz: invalid stream magic or padding")
+(def- e-flags () -> str "xz: unsupported stream flags or Check")
+(def- e-hcrc () -> str "xz: stream header CRC mismatch")
+(def- e-bhdr () -> str "xz: invalid block header or unsupported filter chain")
+(def- e-dict () -> str "xz: dictionary exceeds limit")
+(def- e-declared () -> str "xz: declared size exceeds limit")
+(def- e-trunc-block () -> str "xz: truncated block")
+(def- e-size () -> str "xz: block size mismatch")
+(def- e-pad () -> str "xz: truncated check or invalid block padding")
+(def- e-check () -> str "xz: block check mismatch")
+(def- e-noindex () -> str "xz: missing index")
+(def- e-icount () -> str "xz: invalid index record count")
+(def- e-irec () -> str "xz: index record or padding mismatch")
+(def- e-icrc () -> str "xz: index CRC mismatch")
+(def- e-trunc-index () -> str "xz: truncated index")
+(def- e-footer () -> str "xz: invalid stream footer")
+(def- e-chunk () -> str "lzma2: invalid or truncated chunk")
+(def- e-nodict () -> str "lzma2: missing dictionary reset")
+(def- e-nostate () -> str "lzma2: missing state reset")
+(def- e-noprops () -> str "lzma2: missing properties reset")
+(def- e-props () -> str "lzma2: invalid LZMA properties")
+(def- e-out () -> str "lzma2: output exceeds limit")
+(def- e-flush () -> str "lzma2: incomplete range flush")
+(def- e-range () -> str "lzma: invalid or truncated range payload")
+(def- e-eopm () -> str "lzma: invalid end marker")
+(def- e-dist () -> str "lzma: match outside dictionary history")
+(def- e-decl-size () -> str "lzma: output exceeds limit or declared size")
+
+;; Materializes a list of byte values.
+(def- bs-loop ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (bs-loop (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Packs byte values into a string.
+(def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (length xs))))
+
+;; Converts one lowercase hex nibble.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Materializes a short hex fixture in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Reads an even-length hexadecimal constant, used for range payloads whose
+;; symbols the comments spell out and for one known CRC64 value.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Zero bytes for the several kinds of padding XZ has.
+(def- zeros ((n i64)) -> str (b/repeat-byte 0 n))
+
+;; Replaces one byte, for faults that really are a single flipped byte.
+(def- patch ((s str) (i i64) (x i64)) -> str
+  (cat (sub s 0 i) (bytes-byte x) (sub s (fx+ i 1) (len s))))
+
+;; The reflected IEEE CRC32 XZ uses for headers, the index and the footer,
+;; taken from the runtime builtin rather than the library under test.
+(def- crc32 ((s str)) -> str (bytes-u32 (crc32-ieee-str 0 s 0 (len s))))
+
+;; Encodes a bounded value as a canonical XZ variable-length integer.
+(def- vli ((n i64)) -> str
+  (if (fx< n 128) (bytes-byte n)
+    (cat (bytes-byte (fxor (fxand n 127) 128)) (vli (fxshr n 7)))))
+
+;; A stream header with the given flag bytes and a CRC that matches them,
+;; so flag faults can't hide behind the header CRC.
+(def- hdr-flags ((b6 i64) (b7 i64)) -> str
+  (let ((flags (bs (list b6 b7))))
+    (cat (bytes-byte 253) "7zXZ" (bytes-byte 0) flags (crc32 flags))))
+
+;; A well-formed stream header for a Check ID.
+(def- hdr ((check i64)) -> str (hdr-flags 0 check))
+
+;; A block header from exact parts, with the CRC32 of everything before it.
+(def- bh-raw ((sizeb i64) (flags i64) (fields str) (pad str)) -> str
+  (let ((body (cat (bs (list sizeb flags)) fields pad)))
+    (cat body (crc32 body))))
+
+;; A block header padded with zeros to the smallest legal multiple of four.
+(def- bh ((flags i64) (fields str)) -> str
+  (let* ((n0 (fx+ 2 (len fields))) (total (fxand (fx+ n0 7) -4)))
+    (bh-raw (fx- (fxshr total 2) 1) flags fields (zeros (fx- (fx- total 4) n0)))))
+
+;; The LZMA2 filter description: identifier 33, one property byte.
+(def- f-lzma2 ((prop i64)) -> str (bs (list 33 1 prop)))
+
+;; The Delta filter description, whose property is the distance minus one.
+(def- f-delta ((dist i64)) -> str (bs (list 3 1 (fx- dist 1))))
+
+;; One framed block plus the two sizes its index record has to repeat.
+(struct Blk (wire str) (unpadded i64) (unpacked i64))
+
+;; Frames a block with explicit padding and check bytes. Unpadded size
+;; counts the header, the payload and the check, but never the padding.
+(def- blk-raw ((header str) (payload str) (pad str) (check-bytes str) (unpacked i64)) -> Blk
+  (make-blk (cat header payload pad check-bytes)
+            (fx+ (fx+ (len header) (len payload)) (len check-bytes)) unpacked))
+
+;; How many padding bytes align a header and payload to four bytes. Blocks
+;; start aligned in every stream here, since headers and indexes do too.
+(def- pad-len ((header str) (payload str)) -> i64
+  (fxand (fx- 0 (fx+ (len header) (len payload))) 3))
+
+;; The plaintext the Check controls share.
+(def- plain20 () -> str "0123456789abcdefghij")
+
+;; Check bytes for a plaintext. CRC64 only ever covers plain20 here, and
+;; its value comes from the XZ ECMA-182 polynomial worked out offline, so
+;; the suite doesn't ask the library to grade its own CRC64.
+(def- check-bytes ((check i64) (plain str)) -> str
+  (cond ((fx= check 0) "")
+        ((fx= check 1) (crc32 plain))
+        ((fx= check 4) (hex "e53abb4920c4d4a3"))
+        (t (sha256 plain))))
+
+;; Frames a block with legal padding and the check its plaintext earns.
+(def- blk ((check i64) (header str) (payload str) (plain str)) -> Blk
+  (blk-raw header payload (zeros (pad-len header payload))
+           (check-bytes check plain) (len plain)))
+
+;; Frames a Check=None block whose decoded size is only a claim, which is
+;; what malformed payloads need since most of them never produce bytes.
+(def- blk-none ((header str) (payload str) (unpacked i64)) -> Blk
+  (blk-raw header payload (zeros (pad-len header payload)) "" unpacked))
+
+;; Builds a well-framed block carrying an explicit Check field (e.g. 4 or 64 bytes) for unsupported Check IDs.
+(def- blk-chk ((header str) (payload str) (unpacked i64) (chk str)) -> Blk
+  (blk-raw header payload (zeros (pad-len header payload)) chk unpacked))
+
+;; Concatenated wire bytes of a block list.
+(def- blks-wire ((xs (list Blk))) -> str
+  (if (null xs) "" (cat (blk-wire (car xs)) (blks-wire (cdr xs)))))
+
+;; Index records for a block list, in order.
+(def- records ((xs (list Blk))) -> str
+  (if (null xs) ""
+    (cat (vli (blk-unpadded (car xs))) (vli (blk-unpacked (car xs))) (records (cdr xs)))))
+
+;; An index from exact count bytes and records, padded and CRC'd legally.
+(def- index-raw ((count str) (rec str)) -> str
+  (let* ((body0 (cat (bytes-byte 0) count rec))
+         (body (cat body0 (zeros (fxand (fx- 0 (len body0)) 3)))))
+    (cat body (crc32 body))))
+
+;; A legal index for a stated record count.
+(def- mk-index ((count i64) (rec str)) -> str (index-raw (vli count) rec))
+
+;; A footer from exact middle bytes, with a CRC that matches them. The
+;; backward size stores index bytes over four, minus one.
+(def- footer-raw ((back i64) (b8 i64) (b9 i64) (magic str)) -> str
+  (let ((mid (cat (bytes-u32 back) (bs (list b8 b9)))))
+    (cat (crc32 mid) mid magic)))
+
+;; A legal footer for a Check ID and an index length.
+(def- mk-footer ((check i64) (idx-len i64)) -> str
+  (footer-raw (fx- (fxshr idx-len 2) 1) 0 check "YZ"))
+
+;; Assembles a stream from exact parts, for the framing faults.
+(def- asm ((header str) (wire str) (idx str) (foot str)) -> str
+  (cat header wire idx foot))
+
+;; Assembles blocks under a given index, keeping the footer honest about
+;; that index's length so index faults stay index faults.
+(def- with-index ((check i64) (xs (list Blk)) (idx str)) -> str
+  (asm (hdr check) (blks-wire xs) idx (mk-footer check (len idx))))
+
+;; A fully legal stream around the given blocks.
+(def- stream ((check i64) (xs (list Blk))) -> str
+  (with-index check xs (mk-index (length xs) (records xs))))
+
+;; A legal one-block stream.
+(def- one ((check i64) (x Blk)) -> str (stream check (list x)))
+
+;; An uncompressed LZMA2 chunk. Control 1 resets the dictionary and
+;; control 2 keeps it, and the size field stores the length minus one.
+(def- schunk-raw ((ctrl i64) (size i64) (data str)) -> str
+  (cat (bs (list ctrl (fxshr (fx- size 1) 8) (fxand (fx- size 1) 255))) data))
+
+;; An uncompressed chunk whose size field matches its data.
+(def- schunk ((ctrl i64) (data str)) -> str (schunk-raw ctrl (len data) data))
+
+;; An LZMA chunk from exact sizes. The control byte's low five bits carry
+;; the high bits of the uncompressed size, both sizes are big-endian and
+;; stored minus one, and a properties byte follows only when the reset
+;; kind promises one (192 brings new properties, 224 also resets the
+;; dictionary, while 128 resets nothing and 160 resets only the state).
+(def- lchunk-raw ((ctrl i64) (usize i64) (csize i64) (payload str) (props i64)) -> str
+  (cat (bs (list (fxor ctrl (fxand (fxshr (fx- usize 1) 16) 31))
+                 (fxand (fxshr (fx- usize 1) 8) 255) (fxand (fx- usize 1) 255)
+                 (fxand (fxshr (fx- csize 1) 8) 255) (fxand (fx- csize 1) 255)))
+       (if (fx>= ctrl 192) (bytes-byte props) "") payload))
+
+;; An LZMA chunk whose compressed size matches its range payload.
+(def- lchunk ((ctrl i64) (usize i64) (payload str) (props i64)) -> str
+  (lchunk-raw ctrl usize (len payload) payload props))
+
+;; Range payloads. Each one flushes cleanly unless its case says otherwise.
+;; "abc", a length-6 match at distance 3, then "Z". Ten bytes out.
+(def- p-basic () -> str (hex "00309888a61d2d237000"))
+;; "abcdefgh", a length-8 match at distance 8, "XYZ!", a length-4 repeat
+;; match and a one-byte short repeat. Twenty-five bytes out.
+(def- p-rep () -> str (hex "00309888983ecbe26f3975e50304268fb9a1e80000"))
+;; Just "abcdefgh", for the first chunk of the continuity controls.
+(def- p-abcdefgh () -> str (hex "00309888983ecbe26f31887237"))
+;; A length-8 match at distance 8 and "XYZ!", continuing the model, state
+;; and repeat history that p-abcdefgh left behind.
+(def- p-noreset () -> str (hex "009eb9dcc06315db840000"))
+;; "1234" and a length-4 match at distance 12, after a state reset at the
+;; same dictionary position and with the properties still in force.
+(def- p-statereset () -> str (hex "00188c82b6ce5c857f0000"))
+;; "abc" and a length-2 match at distance 4, one byte past the history.
+(def- p-dist-out () -> str (hex "00309888a3b7fc0000"))
+;; "abc" and then the end-of-payload marker, which LZMA2 forbids outright.
+(def- p-eopm () -> str (hex "00309888a44a8e9ffff6638000"))
+;; A length-2 match at distance 1 as the very first symbol.
+(def- p-first-match () -> str (hex "007ffffc0000"))
+;; A length-2 repeat match as the very first symbol.
+(def- p-first-rep () -> str (hex "00cffffc00"))
+;; "abc" and a length-10 match at distance 3, thirteen bytes in all.
+(def- p-long () -> str (hex "00309888a88189d000"))
+;; "hello" plus a length-6 match, under lc=4, lp=0, pb=0 (properties 4).
+(def- p-lc4 () -> str (hex "00341a152c350a23b6b56a0000"))
+;; The same eleven bytes under lc=0, lp=4, pb=4 (properties 216).
+(def- p-lp4 () -> str (hex "0034194986c378823120000000"))
+
+;; The end marker every LZMA2 payload here carries, unless a case drops it.
+(def- eom () -> str (bytes-byte 0))
+
+;; Wraps a payload in a Check=None block that declares its packed size, so
+;; chunk scanning stops exactly where the case wants it to.
+(def- packed ((payload str) (unpacked i64)) -> str
+  (one 0 (blk-none (bh 64 (cat (vli (len payload)) (f-lzma2 0))) payload unpacked)))
+
+;; The legal shapes. Every Check, both stored reset kinds, chunk
+;; continuity, sizes in the block header, a Delta prefilter, several
+;; blocks, concatenation with each legal padding, and properties at the
+;; edges of lc+lp=4 all have to decode before any fault means anything.
+(def- controls () -> (list Case)
+  (let* ((plain (plain20))
+         (stored (cat (schunk 1 plain) (eom)))
+         (basic (cat (schunk 1 "hello ") (schunk 2 "world") (eom)))
+         (lz-basic (cat (lchunk 224 10 (p-basic) 93) (eom)))
+         (big (b/repeat-pattern "0123456789abcdef" 5000))
+         (big-payload (cat (schunk 1 big) (lchunk 192 16 (hex "00acbffa000000") 93) (eom))))
+    (list
+      (good "ctrl-empty-stream" (stream 1 nil) "")
+      (good "ctrl-empty-block" (one 0 (blk-none (bh 0 (f-lzma2 0)) (eom) 0)) "")
+      (good "ctrl-check-none" (one 0 (blk 0 (bh 0 (f-lzma2 0)) stored plain)) plain)
+      (good "ctrl-check-crc32" (one 1 (blk 1 (bh 0 (f-lzma2 0)) stored plain)) plain)
+      (good "ctrl-check-crc64" (one 4 (blk 4 (bh 0 (f-lzma2 0)) stored plain)) plain)
+      (good "ctrl-check-sha256" (one 10 (blk 10 (bh 0 (f-lzma2 0)) stored plain)) plain)
+      (good "ctrl-stored-reset-and-not" (packed basic 11) "hello world")
+      (good "ctrl-lzma-match" (packed lz-basic 10) "abcabcabcZ")
+      (good "ctrl-lzma-repeat-and-short-rep"
+            (packed (cat (lchunk 224 25 (p-rep) 93) (eom)) 25) "abcdefghabcdefghXYZ!efghX")
+      (good "ctrl-lzma-no-reset-chunk"
+            (packed (cat (lchunk 224 8 (p-abcdefgh) 93) (lchunk 128 12 (p-noreset) 93) (eom)) 20)
+            "abcdefghabcdefghXYZ!")
+      (good "ctrl-lzma-state-reset-chunk"
+            (packed (cat (lchunk 224 8 (p-abcdefgh) 93) (lchunk 160 8 (p-statereset) 93) (eom)) 16)
+            "abcdefgh1234abcd")
+      ;; A second dictionary reset really does throw the history away, so
+      ;; the basic payload decodes a second time from nothing.
+      (good "ctrl-lzma-dictionary-reset-again"
+            (packed (cat (lchunk 224 10 (p-basic) 93) (lchunk 224 10 (p-basic) 93) (eom)) 20)
+            "abcabcabcZabcabcabcZ")
+      (good "ctrl-lzma-props-lc4" (packed (cat (lchunk 224 11 (p-lc4) 4) (eom)) 11) "hello hello")
+      (good "ctrl-lzma-props-lp4" (packed (cat (lchunk 224 11 (p-lp4) 216) (eom)) 11) "hello hello")
+      ;; Five thousand stored bytes, then a length-16 match reaching back
+      ;; exactly the 4096 bytes the block's dictionary allows. The fault
+      ;; one byte further out lives with the LZMA cases.
+      (good "ctrl-match-at-dictionary-edge" (packed big-payload 5016)
+            (cat big (sub big 904 920)))
+      (good "ctrl-declared-sizes"
+            (one 1 (blk 1 (bh 192 (cat (vli (len stored)) (vli (len plain)) (f-lzma2 0))) stored plain))
+            plain)
+      ;; Delta at distance 1 turns "a" repeated into one 97 and zeros.
+      (good "ctrl-delta-filter"
+            (one 1 (blk 1 (bh 1 (cat (f-delta 1) (f-lzma2 0)))
+                        (cat (schunk 1 (cat "a" (zeros 19))) (eom)) (b/repeat-byte 97 20)))
+            (b/repeat-byte 97 20))
+      ;; A block header may carry more zero padding than it needs.
+      (good "ctrl-roomy-block-header"
+            (one 0 (blk-none (bh-raw 5 0 (f-lzma2 0) (zeros 15)) stored 20)) plain)
+      (good "ctrl-two-blocks"
+            (stream 1 (list (blk 1 (bh 0 (f-lzma2 0)) stored plain)
+                            (blk 1 (bh 0 (f-lzma2 0)) (cat (schunk 1 "tail") (eom)) "tail")))
+            (cat plain "tail"))
+      (good "ctrl-concatenated" (cat (one 0 (blk 0 (bh 0 (f-lzma2 0)) stored plain))
+                                     (one 1 (blk 1 (bh 0 (f-lzma2 0)) stored plain)))
+            (cat plain plain))
+      (good "ctrl-concatenated-pad4"
+            (cat (one 0 (blk 0 (bh 0 (f-lzma2 0)) stored plain)) (zeros 4)
+                 (one 0 (blk 0 (bh 0 (f-lzma2 0)) stored plain)))
+            (cat plain plain))
+      (good "ctrl-trailing-pad8"
+            (cat (one 0 (blk 0 (bh 0 (f-lzma2 0)) stored plain)) (zeros 8)) plain)
+      (good-raw "ctrl-raw-stored" stored plain)
+      (good-raw "ctrl-raw-lzma" lz-basic "abcabcabcZ"))))
+
+;; Stream header and block header faults. Headers keep a matching CRC
+;; unless the CRC itself is the fault, and the payload behind a bad block
+;; header is an ordinary stored chunk that would decode happily.
+(def- header-cases () -> (list Case)
+  (let* ((plain (plain20)) (stored (cat (schunk 1 plain) (eom)))
+         (good-blk (blk 0 (bh 0 (f-lzma2 0)) stored plain))
+         (whole (one 0 good-blk))
+         (idx (mk-index 1 (records (list good-blk))))
+         (bad-bh (lambda ((label str) (header str)) -> Case
+                   (bad label (one 0 (blk-none header stored 20)) (e-bhdr)))))
+    (list
+      (bad "magic-first-byte" (patch whole 0 252) (e-magic))
+      (bad "magic-middle-byte" (patch whole 3 120) (e-magic))
+      (bad "magic-nul-byte" (patch whole 5 1) (e-magic))
+      (bad "stream-flags-reserved-low"
+           (asm (hdr-flags 1 0) (blk-wire good-blk) idx (mk-footer 0 (len idx))) (e-flags))
+      (bad "stream-flags-reserved-high"
+           (asm (hdr-flags 128 0) (blk-wire good-blk) idx (mk-footer 0 (len idx))) (e-flags))
+      (diverge-rc2 "check-id-2"
+                   (let* ((b2 (blk-chk (bh 0 (f-lzma2 0)) stored 20 (zeros 4)))
+                          (i2 (mk-index 1 (records (list b2)))))
+                     (asm (hdr 2) (blk-wire b2) i2 (mk-footer 2 (len i2))))
+                   (e-flags))
+      (diverge-rc2 "check-id-15"
+                   (let* ((b15 (blk-chk (bh 0 (f-lzma2 0)) stored 20 (zeros 64)))
+                          (i15 (mk-index 1 (records (list b15)))))
+                     (asm (hdr 15) (blk-wire b15) i15 (mk-footer 15 (len i15))))
+                   (e-flags))
+      (bad "check-id-reserved-bit" (asm (hdr 16) (blk-wire good-blk) idx (mk-footer 16 (len idx))) (e-flags))
+      (bad "stream-header-crc" (patch whole 8 (fxxor (byte whole 8) 1)) (e-hcrc))
+      (funcall bad-bh "block-header-filter-id-zero" (bh-raw 1 0 "" (zeros 2)))
+      (funcall bad-bh "block-header-size-past-stream" (bh-raw 255 0 (f-lzma2 0) (zeros 3)))
+      (funcall bad-bh "block-header-reserved-flags-4" (bh 4 (f-lzma2 0)))
+      (funcall bad-bh "block-header-reserved-flags-32" (bh 32 (f-lzma2 0)))
+      (funcall bad-bh "block-header-padding-nonzero" (bh-raw 2 0 (f-lzma2 0) (bs (list 0 0 1))))
+      (funcall bad-bh "filter-unknown-153" (bh 0 (bs (list 153 1 0))))
+      (funcall bad-bh "filter-delta-only" (bh 0 (f-delta 1)))
+      (funcall bad-bh "lzma2-props-length-0" (bh 0 (bs (list 33 0))))
+      (funcall bad-bh "lzma2-props-length-2" (bh 0 (bs (list 33 2 0 0))))
+      (funcall bad-bh "delta-props-length-2" (bh 1 (cat (bs (list 3 2 0 0)) (f-lzma2 0))))
+      (funcall bad-bh "dictionary-property-41" (bh 0 (f-lzma2 41)))
+      (funcall bad-bh "dictionary-property-255" (bh 0 (f-lzma2 255)))
+      (funcall bad-bh "packed-size-zero" (bh 64 (cat (vli 0) (f-lzma2 0))))
+      ;; A nonminimal VLI restates the same packed size with a trailing
+      ;; zero group, and the oversized one runs to a fifth byte.
+      (funcall bad-bh "packed-size-nonminimal-vli"
+               (bh 64 (cat (bs (list (fxor (len stored) 128) 0)) (f-lzma2 0))))
+      (funcall bad-bh "packed-size-5-byte-vli"
+               (bh 64 (cat (bs (list 128 128 128 128 1)) (f-lzma2 0))))
+      (funcall bad-bh "unpacked-size-nonminimal-vli"
+               (bh 128 (cat (bs (list 148 0)) (f-lzma2 0))))
+      ;; BCJ is a real filter that the reference runs happily. Alien
+      ;; implements LZMA2 with an optional Delta and fails closed on the
+      ;; rest, which is a coverage gap rather than a safety property.
+      ;; Two bits can't even name a fifth filter, so the count cases are
+      ;; the longest legal chains: repeated Deltas under LZMA2, which the
+      ;; reference runs and Alien doesn't implement yet.
+      (diverge "filter-count-3"
+               (one 0 (blk-none (bh 2 (cat (f-delta 1) (f-delta 2) (f-lzma2 0))) stored 20)) (e-bhdr))
+      (diverge "filter-count-4"
+               (one 0 (blk-none (bh 3 (cat (f-delta 1) (f-delta 2) (f-delta 3) (f-lzma2 0))) stored 20)) (e-bhdr))
+      (diverge "filter-bcj-unsupported"
+               (one 0 (blk-none (bh 1 (cat (bs (list 4 0)) (f-lzma2 0))) stored 20)) (e-bhdr))
+      (bad "block-header-crc" (patch whole 20 (fxxor (byte whole 20) 1)) (e-bhdr))
+      (bad "packed-size-past-stream"
+           (one 0 (blk-none (bh 64 (cat (vli 10000) (f-lzma2 0))) stored 20)) (e-trunc-block))
+      (bad "declared-unpacked-past-cap"
+           (one 0 (blk-none (bh 128 (cat (vli 67108865) (f-lzma2 0))) stored 20)) (e-declared))
+      ;; Property 40 names a dictionary a byte short of 4 GiB. The
+      ;; reference decodes it without a memory limit, while Alien's
+      ;; default budget turns it away before allocating anything.
+      (diverge "dictionary-property-40-over-cap"
+           (one 0 (blk-none (bh 0 (f-lzma2 40)) stored 20)) (e-dict)))))
+
+;; Padding, checks, the index, the footer and what may follow a stream.
+;; Index and footer faults carry matching CRCs, and the footer keeps
+;; describing the index it was given, so each check answers for itself.
+(def- framing-cases () -> (list Case)
+  (let* ((plain (plain20)) (stored (cat (schunk 1 plain) (eom)))
+         (b0 (blk 0 (bh 0 (f-lzma2 0)) stored plain))
+         (whole (one 0 b0)) (rec (records (list b0))) (idx (mk-index 1 rec))
+         ;; Eighteen payload bytes after a twelve-byte header leave real
+         ;; block padding to corrupt, and a 300-byte block gives the index
+         ;; two-byte sizes and padding of its own.
+         (padded (cat (schunk 1 "0123456789abcd") (eom)))
+         (header (bh 0 (f-lzma2 0)))
+         (big-plain (b/repeat-pattern "0123456789abcdef" 300))
+         (big-blk (blk 0 header (cat (schunk 1 big-plain) (eom)) big-plain))
+         (bad-check (lambda ((label str) (check i64)) -> Case
+                      (let ((w (one check (blk check header stored plain))))
+                        (bad label (patch w (fx+ 12 (fx+ (len header) (len stored)))
+                                           (fxxor (byte w (fx+ 12 (fx+ (len header) (len stored)))) 1))
+                             (e-check))))))
+    (list
+      (bad "block-padding-nonzero"
+           (one 0 (blk-raw header padded (bs (list 0 1)) "" 14)) (e-pad))
+      (bad "block-padding-nonzero-first"
+           (one 0 (blk-raw header padded (bs (list 1 0)) "" 14)) (e-pad))
+      (funcall bad-check "check-crc32-mismatch" 1)
+      (funcall bad-check "check-crc64-mismatch" 4)
+      (funcall bad-check "check-sha256-mismatch" 10)
+      (bad "packed-size-too-large"
+           (one 0 (blk-none (bh 64 (cat (vli (fx+ (len stored) 4)) (f-lzma2 0))) stored 20)) (e-size))
+      (bad "unpacked-size-too-large"
+           (one 0 (blk-none (bh 128 (cat (vli 21) (f-lzma2 0))) stored 20)) (e-size))
+      (bad "unpacked-size-too-small"
+           (one 0 (blk-none (bh 128 (cat (vli 19) (f-lzma2 0))) stored 20)) (e-out))
+      (bad "missing-index" (cat (hdr 0) (blk-wire b0)) (e-noindex))
+      (bad "index-count-0" (with-index 0 (list b0) (mk-index 0 rec)) (e-icount))
+      (bad "index-count-2" (with-index 0 (list b0) (mk-index 2 rec)) (e-icount))
+      (bad "index-count-nonminimal-vli" (with-index 0 (list b0) (index-raw (bs (list 129 0)) rec)) (e-icount))
+      (bad "index-count-huge" (with-index 0 (list b0) (mk-index 268435455 rec)) (e-icount))
+      (bad "index-unpadded-plus-1"
+           (with-index 0 (list b0) (mk-index 1 (cat (vli (fx+ (blk-unpadded b0) 1)) (vli 20)))) (e-irec))
+      (bad "index-unpadded-minus-1"
+           (with-index 0 (list b0) (mk-index 1 (cat (vli (fx- (blk-unpadded b0) 1)) (vli 20)))) (e-irec))
+      (bad "index-unpacked-plus-1"
+           (with-index 0 (list b0) (mk-index 1 (cat (vli (blk-unpadded b0)) (vli 21)))) (e-irec))
+      (bad "index-record-missing" (with-index 0 (list b0) (mk-index 1 "")) (e-irec))
+      ;; The record here is honest and only the index padding isn't. This
+      ;; index is built by hand because the legal builder won't do it.
+      (bad "index-padding-nonzero"
+           (let* ((body (cat (bytes-byte 0) (vli 1) (records (list big-blk)) (bs (list 0 1))))
+                  (bad-idx (cat body (crc32 body))))
+             (with-index 0 (list big-blk) bad-idx))
+           (e-irec))
+      (bad "index-crc" (patch whole (fx- (len whole) 13) (fxxor (byte whole (fx- (len whole) 13)) 1)) (e-icrc))
+      (bad "index-truncated" (sub whole 0 (fx- (len whole) 14)) (e-trunc-index))
+      (bad "footer-backward-size-plus-1"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw (fxshr (len idx) 2) 0 0 "YZ")) (e-footer))
+      (bad "footer-backward-size-0"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw 0 0 0 "YZ")) (e-footer))
+      (bad "footer-check-mismatch"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw (fx- (fxshr (len idx) 2) 1) 0 1 "YZ")) (e-footer))
+      (bad "footer-flags-reserved"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw (fx- (fxshr (len idx) 2) 1) 1 0 "YZ")) (e-footer))
+      (bad "footer-magic-yx"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw (fx- (fxshr (len idx) 2) 1) 0 0 "YX")) (e-footer))
+      (bad "footer-magic-zz"
+             (asm (hdr 0) (blk-wire b0) idx (footer-raw (fx- (fxshr (len idx) 2) 1) 0 0 "ZZ")) (e-footer))
+      (bad "footer-crc" (patch whole (fx- (len whole) 12) (fxxor (byte whole (fx- (len whole) 12)) 1)) (e-footer))
+      (bad "trailing-byte" (cat whole (bytes-byte 65)) (e-magic))
+      (bad "trailing-word" (cat whole "junk") (e-magic))
+      (bad "stream-padding-1" (cat whole (zeros 1)) (e-magic))
+      (bad "stream-padding-2" (cat whole (zeros 2)) (e-magic))
+      (bad "stream-padding-3" (cat whole (zeros 3)) (e-magic))
+      (bad "stream-padding-6" (cat whole (zeros 6)) (e-magic))
+      (bad "stream-padding-nonzero" (cat whole (bs (list 0 0 0 1))) (e-magic))
+      (bad "stream-padding-8-nonzero-tail" (cat whole (zeros 7) (bytes-byte 1)) (e-magic))
+      (bad "padding-between-streams-2" (cat whole (zeros 2) whole) (e-magic))
+      (bad "second-stream-bad-magic" (cat whole (patch whole 0 1)) (e-magic))
+      (diverge-rc2 "second-stream-bad-check-id"
+                   (let* ((b2 (blk-chk (bh 0 (f-lzma2 0)) (cat (schunk 1 (plain20)) (eom)) 20 (zeros 4)))
+                          (i2 (mk-index 1 (records (list b2)))))
+                     (cat whole (asm (hdr 2) (blk-wire b2) i2 (mk-footer 2 (len i2)))))
+                   (e-flags))
+      (bad "second-stream-truncated" (cat whole (sub whole 0 20)) (e-bhdr)))))
+
+;; LZMA2 chunk protocol and the range coder behind it. Declared packed
+;; sizes fence every payload, and properties bytes name their own fault:
+;; 13 is lc=4 with lp=1, 8 is lc=8, and 225 is one past the last encoding.
+(def- lzma-cases () -> (list Case)
+  (let* ((basic (cat (lchunk 224 10 (p-basic) 93) (eom)))
+         (stored (schunk 1 "abcdefgh"))
+         (big (b/repeat-pattern "0123456789abcdef" 5000)))
+    (list
+      (bad "chunk-control-3" (packed (cat (bytes-byte 3) (eom)) 0) (e-chunk))
+      (bad "chunk-control-127" (packed (cat (bytes-byte 127) (eom)) 0) (e-chunk))
+      (bad "stored-no-reset-first" (packed (cat (schunk 2 "abc") (eom)) 3) (e-nodict))
+      (bad "stored-header-truncated" (packed (bs (list 1 0)) 0) (e-chunk))
+      (bad "stored-size-past-block" (packed (schunk-raw 1 100 "abc") 100) (e-chunk))
+      (bad "missing-end-marker" (packed (schunk 1 "abc") 3) (e-chunk))
+      (bad "chunk-after-end-marker"
+             (packed (cat (schunk 1 "abc") (eom) (schunk 2 "def")) 3) (e-size))
+      (bad "lzma-no-reset-first" (packed (cat (lchunk 128 10 (p-basic) 93) (eom)) 10) (e-nodict))
+      (bad "lzma-state-reset-first" (packed (cat (lchunk 160 10 (p-basic) 93) (eom)) 10) (e-nodict))
+      (bad "lzma-props-reset-first" (packed (cat (lchunk 192 10 (p-basic) 93) (eom)) 10) (e-nodict))
+      (bad "lzma-missing-state-after-stored"
+             (packed (cat stored (lchunk 128 12 (p-noreset) 93) (eom)) 20) (e-nostate))
+      (bad "lzma-missing-props-after-stored"
+             (packed (cat stored (lchunk 160 8 (p-statereset) 93) (eom)) 16) (e-noprops))
+      ;; A fresh stored dictionary revives both requirements, even though
+      ;; the chunk before it left a perfectly good model behind.
+      (bad "lzma-missing-state-after-new-dictionary"
+             (packed (cat (lchunk 224 8 (p-abcdefgh) 93) stored (lchunk 128 12 (p-noreset) 93) (eom)) 28)
+             (e-nostate))
+      (bad "props-lc-plus-lp-5" (packed (cat (lchunk 224 10 (p-basic) 13) (eom)) 10) (e-props))
+      (bad "props-lc-8" (packed (cat (lchunk 224 10 (p-basic) 8) (eom)) 10) (e-props))
+      (bad "props-225" (packed (cat (lchunk 224 10 (p-basic) 225) (eom)) 10) (e-props))
+      (bad "props-255" (packed (cat (lchunk 224 10 (p-basic) 255) (eom)) 10) (e-props))
+      (bad "lzma-compressed-size-4"
+             (packed (cat (lchunk-raw 224 10 4 (sub (p-basic) 0 4) 93) (eom)) 10) (e-chunk))
+      (bad "lzma-compressed-size-past-block"
+             (packed (lchunk-raw 224 10 500 (p-basic) 93) 10) (e-chunk))
+      (bad "lzma-header-truncated" (packed (bs (list 224 0 9)) 10) (e-chunk))
+      (bad "range-init-byte-nonzero"
+             (packed (cat (lchunk 224 10 (patch (p-basic) 0 1) 93) (eom)) 10) (e-range))
+      (bad "range-code-all-ones"
+             (packed (cat (lchunk 224 10 (cat (bytes-byte 0) (hex "ffffffff") (zeros 16)) 93) (eom)) 10) (e-range))
+      (bad "range-flush-nonzero-code"
+             (packed (cat (lchunk 224 10 (patch (p-basic) 9 1) 93) (eom)) 10) (e-flush))
+      (bad "range-flush-extra-byte"
+             (packed (cat (lchunk 224 10 (cat (p-basic) (bytes-byte 0)) 93) (eom)) 10) (e-flush))
+      (bad "range-flush-truncated"
+             (packed (cat (lchunk 224 10 (sub (p-basic) 0 (fx- (len (p-basic)) 2)) 93) (eom)) 10) (e-range))
+      (bad "end-of-payload-marker"
+             (packed (cat (lchunk 224 5 (p-eopm) 93) (eom)) 5) (e-eopm))
+      (bad "match-distance-past-output"
+             (packed (cat (lchunk 224 5 (p-dist-out) 93) (eom)) 5) (e-dist))
+      ;; The same stored history as the dictionary-edge control, but the
+      ;; length-16 match reaches back 4097 bytes instead of 4096.
+      (bad "match-distance-past-dictionary"
+             (packed (cat (schunk 1 big) (lchunk 192 16 (hex "00acbffc000000") 93) (eom)) 5016) (e-dist))
+      (bad "match-as-first-symbol" (packed (cat (lchunk 224 2 (p-first-match) 93) (eom)) 2) (e-dist))
+      (bad "repeat-as-first-symbol" (packed (cat (lchunk 224 2 (p-first-rep) 93) (eom)) 2) (e-dist))
+      (bad "match-overruns-declared-size"
+             (packed (cat (lchunk 224 8 (p-long) 93) (eom)) 8) (e-decl-size))
+      (bad "declared-size-past-symbols"
+             (packed (cat (lchunk 224 12 (p-basic) 93) (eom)) 12) (e-range))
+      (bad "chunk-claims-2mib-from-5-bytes"
+             (packed (cat (lchunk 224 2097152 (hex "0000000000") 93) (eom)) 2097152) (e-range))
+      (bad-raw "raw-trailing-input" (cat basic "x") "lzma2: trailing input")
+      (bad-raw "raw-missing-end-marker" (schunk 1 "abc") (e-chunk))
+      (bad-raw "raw-reserved-control" (cat (bytes-byte 3) (eom)) (e-chunk))
+      (bad-raw "raw-end-of-payload-marker" (cat (lchunk 224 5 (p-eopm) 93) (eom)) (e-eopm))
+      (bad-raw "raw-empty" "" (e-chunk)))))
+
+;; Chunk headers that each claim 2 MiB, the most a chunk can claim, over
+;; five zero range bytes. Thirty-three of them clear the default output
+;; budget in the header scan, before anything decodes a symbol.
+(def- bomb-chunks ((k i64) (acc str)) -> str
+  (if (fx= k 0) (cat acc (eom))
+    (bomb-chunks (fx- k 1) (cat acc (lchunk 192 2097152 (hex "0000000000") 93)))))
+
+;; Budgets. Some of these streams are perfectly legal and only over a
+;; caller's limit, so the reference accepts them and they say so. The
+;; exact-budget controls keep the limits from being off by one in the
+;; comfortable direction.
+(def- budget-cases () -> (list Case)
+  (let* ((plain (b/repeat-pattern "0123456789abcdef" 1000))
+         (wire (one 1 (blk 1 (bh 0 (f-lzma2 0)) (cat (schunk 1 plain) (eom)) plain)))
+         (half (one 0 (blk-none (bh 0 (f-lzma2 0))
+                                (cat (schunk 1 (sub plain 0 600)) (eom)) 600)))
+         (bomb (packed (bomb-chunks 32 (lchunk 224 2097152 (hex "0000000000") 93)) 0)))
+    (list
+      (make-case "ctrl-output-exactly-at-cap" wire "" plain 0 1000 (cap64) (cap64))
+      (make-case "output-one-past-cap" wire (e-out) "" 2 999 (cap64) (cap64))
+      (make-case "block-one-past-cap" wire (e-out) "" 2 (cap64) (cap64) 999)
+      (make-case "dictionary-past-cap" wire (e-dict) "" 2 (cap64) 4095 (cap64))
+      (make-case "ctrl-dictionary-exactly-at-cap" wire "" plain 0 (cap64) 4096 (cap64))
+      ;; The budget is cumulative across concatenated streams, which is
+      ;; where a per-stream check would quietly let this through.
+      (make-case "concatenated-output-past-cap" (cat half half) (e-out) "" 2 1000 (cap64) (cap64))
+      (make-case "two-blocks-output-past-cap"
+                 (stream 0 (list (blk-none (bh 0 (f-lzma2 0)) (cat (schunk 1 (sub plain 0 600)) (eom)) 600)
+                                 (blk-none (bh 0 (f-lzma2 0)) (cat (schunk 1 (sub plain 0 600)) (eom)) 600)))
+                 (e-out) "" 2 1000 (cap64) (cap64))
+      (make-case "raw-output-past-cap" (cat (schunk 1 plain) (eom)) (e-out) "" 3 999 (cap64) (cap64))
+      (bad "bomb-33-chunks-of-2mib" bomb (e-out))
+      (bad "declared-unpacked-bomb"
+             (one 0 (blk-none (bh 192 (cat (vli 24) (vli 268435455) (f-lzma2 0)))
+                              (cat (schunk 1 (plain20)) (eom)) 20))
+             (e-declared)))))
+
+;; Every strict prefix of a CRC32 stream holding an LZMA chunk, block
+;; padding and an index. The diagnostic varies with where the cut lands,
+;; so these cases only insist on a rejection, from both decoders.
+(def- truncations ((whole str) (i i64)) -> (list Case)
+  (if (fx= i (len whole)) nil
+    (cons (bad (cat "truncated-" (str i)) (sub whole 0 i) "*")
+          (truncations whole (fx+ i 1)))))
+
+;; The whole matrix, controls first.
+(def- cases () -> (list Case)
+  (let ((whole (one 1 (blk 1 (bh 64 (cat (vli 17) (f-lzma2 0)))
+                           (cat (lchunk 224 10 (p-basic) 93) (eom)) "abcabcabcZ"))))
+    (append (controls)
+            (append (header-cases)
+                    (append (framing-cases)
+                            (append (lzma-cases)
+                                    (append (budget-cases) (truncations whole 0))))))))
+
+;; Decodes one case under its own limits, raw or in a container.
+(def- decode ((c Case)) -> (res/Result str str)
+  (let ((limits (lim/make-codeclimits (case-out-cap c) (case-dict-cap c) (case-block-cap c))))
+    (if (fx> (fxand (case-flags c) 1) 0)
+      (lz/lzma2-decode-opts (case-wire c) 0 limits)
+      (xz/xz-decode-opts (case-wire c) limits))))
+
+;; Holds one case to its exact verdict and returns one, so the caller can
+;; count the cases it actually ran.
+(def- check-case ((c Case)) -> i64
+  (match (decode c)
+    ((res/Ok s)
+     (cond ((fx> (len (case-err c)) 0)
+            (error (cat (case-label c) ": decoded " (str (len s)) " bytes, want " (case-err c))))
+           ((equal s (case-want c)) 1)
+           (t (error (cat (case-label c) ": " (str (len s)) " bytes, want the "
+                          (str (len (case-want c))) " byte plaintext")))))
+    ((res/Err e)
+     (if (or (equal (case-err c) "*")
+             (and (fx> (len (case-err c)) 0) (equal e (case-err c))))
+       1
+       (error (cat (case-label c) ": got " e ", want "
+                   (if (fx> (len (case-err c)) 0) (case-err c) "a clean decode")))))))
+
+;; Runs every case and counts them.
+(def- run-cases ((cs (list Case)) (n i64)) -> i64
+  (if (null cs) n (run-cases (cdr cs) (fx+ n (check-case (car cs))))))
+
+;; Appends one case to the reference batch: a flags byte (1 raw LZMA2, 2
+;; the reference decoder accepts), the label, and the wire bytes.
+(def- oracle-one ((c Case) (acc !strbuf)) -> !strbuf
+  (let* ((is-ctrl (fx= (len (case-err c)) 0))
+         (flags (fxor (fxand (case-flags c) 5)
+                      (fxor (if (or is-ctrl (fx> (fxand (case-flags c) 2) 0)) 2 0)
+                            (if is-ctrl 8 0))))
+         ((a !strbuf) (strbuf-push-byte! acc flags))
+         ((d !strbuf) (strbuf-push-byte! a (len (case-label c))))
+         ((e !strbuf) (strbuf-push-str! d (case-label c)))
+         ((f !strbuf) (strbuf-push-u32! e (len (case-wire c))))
+         ((g !strbuf) (strbuf-push-str! f (case-wire c))))
+    (if is-ctrl (strbuf-push-str! g (sha256 (case-want c))) g)))
+
+;; Appends every case in order.
+(def- oracle-loop ((cs (list Case)) (acc !strbuf)) -> str
+  (if (null cs) (strbuf-to-str acc) (oracle-loop (cdr cs) (oracle-one (car cs) acc))))
+
+;; Hex-encodes the batch, since the runner reads it from standard output.
+(def- to-hex ((s str) (i i64) (acc !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str acc)
+    (let ((digits "0123456789abcdef") (c (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! acc (byte digits (fxshr c 4)))
+                           (byte digits (fxand c 15)))))))
+
+;; Exports the case count and every case for the live reference check in
+;; run_xz_malformed_matrix.aln.
+(def oracle-cases-hex () -> str
+  (let* ((cs (cases))
+         (batch (oracle-loop cs (strbuf-push-u32! (strbuf-new 32768) (length cs)))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Entry point. The exact count matters, because a group that quietly
+;; stopped contributing cases would otherwise still print a pass.
+(def main () -> str
+  (let ((n (run-cases (cases) 0)))
+    (if (fx= n 211) "XZ_MALFORMED_MATRIX_OK 211 cases ALL_TESTS_PASSED"
+      (error (cat "xz malformed matrix ran " (str n) " cases, want 211")))))
