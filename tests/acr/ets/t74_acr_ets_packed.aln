@@ -557,6 +557,39 @@
     (seed-colliding-expiry (core/i64t-new 16) (i32-vec-make 16 -1) (wh/wheel-new 0 16)
       (list (vec (nth 0 ks) 100 10) (vec (nth 1 ks) 200 50) (vec (nth 2 ks) 300 10) (vec (nth 3 ks) 400 10)))))
 
+;; Count slots in tn[i..n) holding a wheel node id.
+(def- count-tnodes ((tn &i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (count-tnodes tn (fx+ i 1) n (if (fx>= (i32-vec-ref tn i) 0) (fx+ acc 1) acc))))
+
+;; True when a resize to 32 slots moved only live node 0 to slot ns and left ghost node 1 at its old slot g.
+(def- ghost-remap-ok ((tn &i32-vec) (w &i64-vec) (ns i64) (g i64)) -> bool
+  (and (fx>= ns 0) (fx= (i32-vec-ref tn ns) 0) (fx= (count-tnodes tn 0 32 0) 1)
+       (fx= (wh/wheel-node-ht w 0) ns) (fx= (wh/wheel-node-ht w 1) g)))
+
+;; A node id on an empty old slot must be dropped by remap, not matched against the first empty slot of the new table.
+(def- test-remap-empty-old-slot () -> i64
+  (let* (((t0 !i64-vec) (core/i64t-put-no-grow (core/i64t-new 16) 5 50))
+         (s (core/i64t-ret0 t0))
+         (g (fxand (fx+ s 1) 15))
+         ((w0 !i64-vec) (wheel-schedule-all (wh/wheel-new 0 16) (list (cons s 100) (cons g 100))))
+         ((tn0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 16 -1) s 0) g 1))
+         ((t1 !i64-vec) (core/i64t-resize-copy t0 32))
+         ((tn1 !i32-vec) (core/i64t-remap-tnodes t0 t1 tn0 (i32-vec-make 32 -1) 0 16))
+         ((w1 !i64-vec) (core/i64t-remap-wheel t0 t1 tn0 w0 0 16)))
+    (check "i64 remap drops node on empty old slot" (ghost-remap-ok tn1 w1 (core/i64t-find-slot t1 5) g)))
+  (let* ((h (core/hash-str31 (core/hash-str60 "k5")))
+         ((s0 !u8-vec) (core/strt-write-slab-entry (core/strt-new-slab 256) 0 "k5" "v"))
+         (s (fxand h 15))
+         (g (fxand (fx+ s 1) 15))
+         ((m0 !i64-vec) (core/strt-meta-write-slot (core/strt-new-meta 16) s h 2 1 0 (core/strt-entry-need 2 1) 0 t))
+         ((w0 !i64-vec) (wheel-schedule-all (wh/wheel-new 0 16) (list (cons s 100) (cons g 100))))
+         ((tn0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 16 -1) s 0) g 1))
+         ((m1 !i64-vec) (core/strt-meta-resize-copy m0 32))
+         ((tn1 !i32-vec) (core/strt-remap-tnodes m0 m1 tn0 (i32-vec-make 32 -1) 0 16))
+         ((w1 !i64-vec) (core/strt-remap-wheel m0 m1 tn0 w0 0 16)))
+    (check "str remap drops node on empty old slot" (ghost-remap-ok tn1 w1 (core/strt-find-slot m1 s0 "k5" h) g)))
+  1)
+
 ;; ---------------------------------------------------------------------------
 ;; Phase 4: Live Concurrent Sharded ACR Tests (EtsTable + EtsI64Table + TTL)
 ;; ---------------------------------------------------------------------------
@@ -1006,7 +1039,7 @@
          (p2a (test-i64-wrap-chains))
          (p2b (fuzz-i64-loop (core/i64t-new 16) (map) 0 3000 987654321))
          (p3a (test-wheel-levels-and-cascades))
-         (p3b (test-simultaneous-colliding-expiry))
+         (p3b (fx+ (test-simultaneous-colliding-expiry) (test-remap-empty-old-slot)))
          (p3c (fuzz-wheel-oracle (wh/wheel-new 0 16) (map) (map) 0 0 4000 555123456))
          (p4 (test-live-acr))
          (p5 (fx+ (test-audit-regressions)
