@@ -115,10 +115,10 @@
   ;; Maximum of two fixnums.
   (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
-  ;; Writes one biased 60-bit integer (v + 1024) little-endian into out at byte offset off using two u32 stores.
+  ;; Writes one biased 60-bit integer (v + 1024) little-endian into out at byte offset off in one u64 store.
+  ;; The bytes match the old pair of u32 stores, negatives included, so slot readers do not change.
   (def- br-put-slot! ((out !u8-vec) (off i64) (v i64)) -> !u8-vec
-    (let ((u (fx+ v 1024)))
-      (u8-vec-set-u32 (u8-vec-set-u32 out off (fxand u 4294967295)) (fx+ off 4) (fxshr u 32))))
+    (u8-vec-set-u64 out off (fx+ v 1024)))
 
   ;; Reads one biased 60-bit integer from out's 208-byte trailer slot idx (0..25) using two u32 loads.
   (def- br-get-slot ((out &u8-vec) (idx i64)) -> i64
@@ -130,7 +130,7 @@
     (if (fx>= i 24)
       out
       (let* ((off (fx+ base (fxshl i 3))) (u (fx+ (i64-vec-ref cur i) 1024))
-             ((o1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 out off (fxand u 4294967295)) (fx+ off 4) (fxshr u 32))))
+             ((o1 !u8-vec) (u8-vec-set-u64 out off u)))
         (br-pack-cur-loop! o1 base cur (fx+ i 1)))))
 
   ;; Packs live (pos, masked bb, bc), cur[3..23], phase, and aux into out's trailer and returns out.
@@ -613,7 +613,7 @@
     (let* ((rem (i64-vec-ref cur 4)) (work (i64-vec-ref cur 3))
            ((o0 !u8-vec) (ensure-out-cap out olen (imin (metacfg-max-out cfg) (fx+ olen 64)) (metacfg-max-out cfg)))
            (cap (fx- (u8-vec-len o0) 208))
-           ((o1 !u8-vec) (br-dict-copy-inline! cfg o0 olen cpy-len dist max-dist cap rem work))
+           ((o1 !u8-vec) (bh/br-dict-xform-u8! o0 olen (metacfg-dict cfg) cpy-len dist max-dist (metacfg-max-out cfg) cap rem work))
            (st (fx- (u8-vec-u32-at o1 (fx- (u8-vec-len o1) 8)) 1024)))
       (if (fx< st 0)
         (br-pack-err! o1 st)
@@ -1280,14 +1280,16 @@
   (def brotli-decompress-limits ((d BrotliDict) (s str) (max-out i64) (max-window i64)) -> BrotliOutcome
     (brotli-decompress-aux-cap d s max-out max-window 8 (BROTLI-MAX-AUX-ENTRIES)))
 
-  ;; Copies src[i..n) into dst[off+i..) adding delta to each entry (4x-unrolled for delta==0 bulk flat-table packing!).
+  ;; Copies src[i..n) into dst[off+i..) adding delta to each entry (8x-unrolled for delta==0 bulk flat-table packing!).
   (def- copy-i32-off! ((src i32-vec) (i i64) (n i64) (off i64) (delta i64) (dst !i32-vec)) -> !i32-vec
     (cond
-      ((and (fx= delta 0) (fx<= (fx+ i 4) n))
+      ((and (fx= delta 0) (fx<= (fx+ i 8) n))
        (let* ((d0 (fx+ off i))
               ((t2 !i32-vec) (i32-vec-set (i32-vec-set dst d0 (i32-vec-ref src i)) (fx+ d0 1) (i32-vec-ref src (fx+ i 1))))
-              ((t4 !i32-vec) (i32-vec-set (i32-vec-set t2 (fx+ d0 2) (i32-vec-ref src (fx+ i 2))) (fx+ d0 3) (i32-vec-ref src (fx+ i 3)))))
-         (copy-i32-off! src (fx+ i 4) n off 0 t4)))
+              ((t4 !i32-vec) (i32-vec-set (i32-vec-set t2 (fx+ d0 2) (i32-vec-ref src (fx+ i 2))) (fx+ d0 3) (i32-vec-ref src (fx+ i 3))))
+              ((t6 !i32-vec) (i32-vec-set (i32-vec-set t4 (fx+ d0 4) (i32-vec-ref src (fx+ i 4))) (fx+ d0 5) (i32-vec-ref src (fx+ i 5))))
+              ((t8 !i32-vec) (i32-vec-set (i32-vec-set t6 (fx+ d0 6) (i32-vec-ref src (fx+ i 6))) (fx+ d0 7) (i32-vec-ref src (fx+ i 7)))))
+         (copy-i32-off! src (fx+ i 8) n off 0 t8)))
       ((fx>= i n) dst)
       (t (copy-i32-off! src (fx+ i 1) n off delta (i32-vec-set dst (fx+ off i) (fx+ (i32-vec-ref src i) delta))))))
 
@@ -1306,14 +1308,14 @@
                ((t3 !i32-vec) (if ml (copy-i32-off! cmap-l 0 lcl off-cl (fxshl off-l 10) t2) t2)))
           (if md (copy-i32-off! cmap-d 0 lcd off-cd (fxshl li 10) t3) t3)))))
 
-  ;; Ultra-light exit from fast-meta-leaf! for phase=6 (dict copy) & phase=7 (overlap copy): 9 u56 stores + phase slot, 0 bitpos convert.
+  ;; Ultra-light exit from fast-meta-leaf! for phase=6 (dict copy) & phase=7 (overlap copy): 9 u64 stores + phase slot, 0 bitpos convert.
   (def- fast-meta-hop! ((out !u8-vec) (bitpos i64) (work i64) (olen i64)
                         (blbi i64) (bd i64) (r01 i64) (r23 i64) (cinfo i64) (aux i64) (phase i64)) -> !u8-vec
     (let* ((u (u8-vec-len out))
-           ((o0 !u8-vec) (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u56 out (fx- u 96) r23) (fx- u 88) r01) (fx- u 80) (fx+ bd 1024)))
-           ((o1 !u8-vec) (u8-vec-set-u56 (u8-vec-set-u56 o0 (fx- u 72) blbi) (fx- u 64) olen))
-           ((o2 !u8-vec) (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u56 o1 (fx- u 48) (fx+ work 1024)) (fx- u 40) bitpos) (fx- u 32) cinfo))
-           ((o3 !u8-vec) (u8-vec-set-u56 o2 (fx- u 24) aux)))
+           ((o0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 out (fx- u 96) r23) (fx- u 88) r01) (fx- u 80) (fx+ bd 1024)))
+           ((o1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 o0 (fx- u 72) blbi) (fx- u 64) olen))
+           ((o2 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 o1 (fx- u 48) (fx+ work 1024)) (fx- u 40) bitpos) (fx- u 32) cinfo))
+           ((o3 !u8-vec) (u8-vec-set-u64 o2 (fx- u 24) aux)))
       (br-put-slot! o3 (fx- u 16) phase)))
 
   ;; IPA preheader for fast-meta-leaf!. The leaf relies on these at entry instead of testing them for every command:
@@ -1339,6 +1341,7 @@
       (br-put-slot! o1 (fx- u 16) (if (and (fx<= rem 0) (fx>= ph 0)) 4 ph))))
 
   ;; Zero-cur-alloc driver around call-free PWF+uiv2 fast-meta-leaf!: handles phase=6 (dict copy) & phase=7 (overlap copy).
+  ;; The leaf stamps its phase in the low half of the last trailer slot, so the driver reads it without a slot call.
   ;; end = olen + rem is fixed for the whole meta-block. The leaf gets the part of rem that also fits the output buffer and
   ;; the work budget, so a block larger than max-out, or than the buffer so far, runs fast right up to that limit.
   (def- fast-meta-drive ((cfg MetaCfg) (out !u8-vec) (src str) (ftab i32-vec) (fcfg i64) (cw i64)
@@ -1347,11 +1350,11 @@
     (let* ((cap (fxand cw 134217727))
            (room (imin (fx- (imin end cap) olen) (fxshr (fx- work 8) 2)))
            ((o1 !u8-vec) (fast-meta-run! out src ftab fcfg cw lmode imd bitpos room olen work r01 r23 blbi bd))
-           (ph (br-get-slot o1 24)))
+           (u (u8-vec-len o1))
+           (ph (fx- (u8-vec-u32-at o1 (fx- u 16)) 1024)))
       (if (and (not (fx= ph 6)) (not (fx= ph 7)))
         (fast-meta-rem! o1 end ph)
-        (let* ((u (u8-vec-len o1))
-               (nr23 (u8-vec-u56-at o1 (fx- u 96))) (nr01 (u8-vec-u56-at o1 (fx- u 88)))
+        (let* ((nr23 (u8-vec-u56-at o1 (fx- u 96))) (nr01 (u8-vec-u56-at o1 (fx- u 88)))
                (nbd (fx- (u8-vec-u56-at o1 (fx- u 80)) 1024)) (nblbi (u8-vec-u56-at o1 (fx- u 72)))
                (olen1 (u8-vec-u56-at o1 (fx- u 64)))
                (w3 (fx- (u8-vec-u56-at o1 (fx- u 48)) 1024)) (bp4 (u8-vec-u56-at o1 (fx- u 40)))
@@ -1363,8 +1366,8 @@
                    (r23b (if (fx= push-r 0) nr23 (fxor (fxshr nr01 25) (fxshl (fxand nr23 33554431) 25)))))
               (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd bp4 end (fx+ olen1 cpy-len)
                                (fx- w3 cpy-len) r01b r23b nblbi nbd))
-            (let* (((o2 !u8-vec) (br-dict-copy-inline! cfg o1 olen1 cpy-len dist (imin (fxshr cw 27) olen1)
-                                                       cap (fx- end olen1) w3))
+            (let* (((o2 !u8-vec) (bh/br-dict-xform-u8! o1 olen1 (metacfg-dict cfg) cpy-len dist (imin (fxshr cw 27) olen1)
+                                                       (metacfg-max-out cfg) cap (fx- end olen1) w3))
                    (st (fx- (u8-vec-u32-at o2 (fx- (u8-vec-len o2) 8)) 1024)))
               (cond
                 ((fx>= st 0) (fast-meta-drive cfg o2 src ftab fcfg cw lmode imd bp4 end (fx+ olen1 st)
@@ -1372,19 +1375,6 @@
                 ((fx= st -100)
                  (fast-meta-rem! (fast-meta-exit! o2 src bp4 w3 olen1 nblbi nbd nr01 nr23 0 cinfo (fxor 19 (fxshl aux 5))) end 3))
                 (t (br-pack-err! o2 st)))))))))
-
-  ;; Zero-alloc nogc static dictionary copy handling ALL 121 RFC 7932 transforms directly from fast-meta-drive (100% PWF-safe!).
-  (def- br-dict-copy-inline! ((cfg MetaCfg) (out !u8-vec) (olen i64) (cpy-len i64) (dist i64)
-                              (max-dist i64) (cap-lim i64) (rem i64) (work i64)) -> !u8-vec
-    (let ((ulen (u8-vec-len out)))
-      (if (or (fx< cpy-len 4) (fx> cpy-len 24))
-        (u8-vec-set-u32 out (fx- ulen 8) 1014)
-        (let* ((wid (fx- (fx- dist max-dist) 1)) (ndb (bx/brotli-ndbits cpy-len))
-               (widx (fxand wid (fx- (fxshl 1 ndb) 1))) (xfid (fxshr wid ndb)))
-          (if (or (fx< xfid 0) (fx>= xfid 121))
-            (u8-vec-set-u32 out (fx- ulen 8) 1013)
-            (bh/br-dict-xform-u8! out olen (metacfg-dict cfg) (fx+ (bx/brotli-doffset cpy-len) (fx* widx cpy-len))
-                                  cpy-len xfid (metacfg-max-out cfg) cap-lim rem work))))))
 
   ;; Verify the fast .rodata transform table in brotli_huff against the pinned RFC 7932 SHA-256 digest before loading dict.
   (def- brotli-dict-load-fast-checked () -> (res/Result BrotliDict str)
