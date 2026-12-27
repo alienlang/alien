@@ -1,6 +1,6 @@
 ;;; tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.aln -- BugSwarm R45-2 regression driver for the ext/ml/rt_neon_ops.h
-;;; Q8 row quantizer (rt_neon_quantize_row_q8_s8) and its rounding helper (rt_neon_rne_i32), linked with the C-ABI shim
-;;; tests/ml/fixtures/m13_opus2_r45_neon_quant_driver.c.
+;;; Q8 row quantizer (rt_neon_quantize_row_q8_s8) and its rounding helper (rt_neon_rne_i32), which the runner
+;;; compiles from the header with its own compiler and sanitizer flags and exposes through r45_test_fn.
 ;;;
 ;;; Contract checked (the one rt_ops.h already follows):
 ;;;   - rt_quant_compute_scale_f32: a nonzero finite row whose max|x| / 127 underflows keeps scale FLT_TRUE_MIN, never 0,
@@ -13,9 +13,23 @@
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c r45-quantize "r45_quantize" ((src c-ptr) (dst c-ptr) (n i64) (scale c-ptr)) -> i32)
-(extern-c r45-rne "r45_rne" ((b u32)) -> i32)
-(extern-c r45-round "r45_round" ((m i32)) -> i32)
+(extern-c c-fesetround "fesetround" ((m i32)) -> i32)
+(extern-c r45-fn "r45_test_fn" ((i i32)) -> c-ptr)
+(extern-c r45-consts "r45_test_consts" () -> c-ptr)
+
+;; The header's functions by table index: 0 rt_neon_quantize_row_q8_s8, 1 rt_neon_rne_i32. The constants are the
+;; <fenv.h> rounding modes in this driver's order (nearest, upward, downward, toward zero), so no mode value is
+;; assumed for a platform.
+
+;; rt_neon_quantize_row_q8_s8 over n host floats; 1 when the row is accepted.
+(def- r45-quantize ((src int) (dst int) (n i64) (scale int)) -> i64 !ffi
+  (if (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> bool) (r45-fn 0) src dst n scale) 1 0))
+
+;; rt_neon_rne_i32 of the binary32 value with IEEE bits b, passed as a caller's f32 register value.
+(def- r45-rne ((b i64)) -> i64 !ffi (call-c-fn (c-fn (f32) -> i32) (r45-fn 1) (f32-bits->f64 b)))
+
+;; fesetround for mode 0 nearest, 1 upward, 2 downward, 3 toward zero; 0 on success.
+(def- r45-round ((m i64)) -> i64 !ffi (c-fesetround (ffi-read-i64 (r45-consts) (fx* (if (and (fx>= m 0) (fx<= m 3)) m 0) 8))))
 
 ;; Reports one failed expectation; returns the failure count it adds.
 (def- fail ((msg str)) -> i64 !io

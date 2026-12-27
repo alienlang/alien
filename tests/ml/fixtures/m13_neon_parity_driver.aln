@@ -18,53 +18,283 @@
 (extern-c m-sin "sin" ((x f64)) -> f64)
 (extern-c m-pow "pow" ((x f64) (y f64)) -> f64)
 
-;; Thin C11 ABI bridge (tests/ml/fixtures/m13_neon_parity_driver.c)
-(extern-c m13-is-aarch64 "m13_is_aarch64" () -> i32)
-(extern-c m13-is-apple "m13_is_apple" () -> i32)
-(extern-c m13-has-dotprod "m13_has_dotprod" () -> i32)
-(extern-c m13-guard-alloc "m13_guard_alloc" ((nb u64) (bo c-ptr) (lo c-ptr)) -> c-ptr)
-(extern-c m13-guard-free "m13_guard_free" ((b c-ptr) (l u64)) -> void)
-(extern-c m13-gemv-f32 "m13_gemv_f32" ((a c-ptr) (b c-ptr) (y c-ptr) (n i64) (k i64) (tb i32)) -> void)
-(extern-c m13-gemm-f32 "m13_gemm_f32" ((a c-ptr) (b c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (ta i32) (tb i32)) -> void)
-(extern-c m13-q8-0-gemm "m13_q8_0_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
-(extern-c m13-q8-0-gemv "m13_q8_0_gemv_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
-(extern-c m13-sdot-i8-row "m13_sdot_i8_row" ((a c-ptr) (w c-ptr) (k i64)) -> i32)
-(extern-c m13-sdot-i8-row-i64 "m13_sdot_i8_row_i64" ((a c-ptr) (w c-ptr) (k i64)) -> i64)
-(extern-c m13-q8-sdot-gemm "m13_q8_sdot_gemm_f32" ((aq c-ptr) (sa c-ptr) (w c-ptr) (sw c-ptr) (c c-ptr) (m i64) (n i64) (k i64)) -> void)
-(extern-c m13-q8-sdot-gemv "m13_q8_sdot_gemv_f32" ((aq c-ptr) (sa f32) (w c-ptr) (sw c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
-(extern-c m13-quant-row-q8 "m13_quant_row_q8" ((in c-ptr) (out c-ptr) (k i64) (sc c-ptr)) -> i32)
-(extern-c m13-q4-gemm "m13_q4_gemm_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (c c-ptr) (m i64) (n i64) (k i64) (g i64)) -> void)
-(extern-c m13-q4-gemv "m13_q4_gemv_f32" ((a c-ptr) (w c-ptr) (s c-ptr) (y c-ptr) (n i64) (k i64) (g i64)) -> void)
-(extern-c m13-q4-sdot-gemv "m13_q4_sdot_gemv_f32" ((aq c-ptr) (as c-ptr) (w c-ptr) (ws c-ptr) (y c-ptr) (n i64) (k i64)) -> void)
-(extern-c m13-rmsnorm "m13_rmsnorm_f32" ((x c-ptr) (w c-ptr) (y c-ptr) (r i64) (d i64) (eps f32)) -> void)
-(extern-c m13-layernorm "m13_layernorm_f32" ((x c-ptr) (w c-ptr) (b c-ptr) (y c-ptr) (r i64) (d i64) (eps f32)) -> void)
-(extern-c m13-softmax "m13_softmax_f32" ((x c-ptr) (y c-ptr) (r i64) (d i64)) -> void)
-(extern-c m13-silu "m13_silu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
-(extern-c m13-silu-mul "m13_silu_mul_f32" ((a c-ptr) (b c-ptr) (y c-ptr) (n i64)) -> void)
-(extern-c m13-gelu "m13_gelu_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
-(extern-c m13-gelu-tanh "m13_gelu_tanh_f32" ((x c-ptr) (y c-ptr) (n i64)) -> void)
-(extern-c m13-silu-sc "m13_silu_sc" ((x f32)) -> f32)
-(extern-c m13-gelu-sc "m13_gelu_sc" ((x f32)) -> f32)
-(extern-c m13-gelu-tanh-sc "m13_gelu_tanh_sc" ((x f32)) -> f32)
-(extern-c m13-rope "m13_rope_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (r i64) (seq i64) (d i64) (bwd i32)) -> void)
-(extern-c m13-rope-il "m13_rope_il_f32" ((x c-ptr) (c c-ptr) (s c-ptr) (y c-ptr) (r i64) (seq i64) (d i64) (bwd i32)) -> void)
-(extern-c m13-pa-dot4 "m13_pa_dot4" ((q c-ptr) (k0 c-ptr) (k1 c-ptr) (k2 c-ptr) (k3 c-ptr) (d i64) (o4 c-ptr)) -> void)
-(extern-c m13-pa-dot "m13_pa_dot" ((q c-ptr) (k c-ptr) (d i64)) -> f32)
-(extern-c m13-pa-head "m13_pa_head" ((q c-ptr) (kp c-ptr) (vp c-ptr) (bt c-ptr) (nkv i64) (kvh i64) (bsz i64) (d i64) (kl i64) (sc f32) (o c-ptr)) -> void)
-(extern-c m13-metal-msl "m13_metal_msl" () -> c-ptr)
-(extern-c m13-metal-kcount "m13_metal_kcount" () -> i32)
-(extern-c m13-metal-kname "m13_metal_kname" ((i i32)) -> c-ptr)
-(extern-c m13-metal-avail "m13_metal_avail" () -> i32)
-(extern-c m13-metal-init "m13_metal_init" ((out c-ptr) (err c-ptr) (esz u64)) -> i32)
-(extern-c m13-metal-destroy "m13_metal_destroy" ((c c-ptr)) -> void)
-(extern-c m13-metal-active "m13_metal_active" ((c c-ptr)) -> i32)
-(extern-c m13-metal-alloc "m13_metal_alloc" ((c c-ptr) (nb u64) (h c-ptr)) -> i32)
-(extern-c m13-metal-free "m13_metal_free" ((c c-ptr) (h u64)) -> i32)
-(extern-c m13-metal-upload "m13_metal_upload" ((c c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
-(extern-c m13-metal-download "m13_metal_download" ((c c-ptr) (h u64) (dst c-ptr) (nb u64)) -> i32)
-(extern-c m13-metal-softmax "m13_metal_softmax" ((c c-ptr) (x u64) (y u64) (r u32) (d u32)) -> i32)
-(extern-c m13-metal-err "m13_metal_err" ((c c-ptr)) -> c-ptr)
-(extern-c m13-metal-stubs-check "m13_metal_stubs_check" () -> i32)
+;; The headers under test. The runner compiles ext/ml/rt_neon_ops.h and ext/ml/rt_metal_ops.h with its own
+;; compiler, target and flags (on macOS the real rt_metal_ops.m provides the Metal entry points) and exposes
+;; their functions through m13n_test_fn, with the platform constants in m13n_test_consts: 0 is-aarch64,
+;; 1 is-apple, 2 _SC_PAGESIZE, 3 PROT_NONE, 4 PROT_READ|PROT_WRITE, 5 MAP_PRIVATE|MAP_ANONYMOUS,
+;; 6 RT_METAL_ERR_UNAVAILABLE. Taking every kernel's address keeps its code in that translation unit, which is
+;; what the AArch64 cross builds and the sdot assembly check examine.
+(extern-c m13n-fn "m13n_test_fn" ((i i32)) -> c-ptr)
+(extern-c m13n-consts "m13n_test_consts" () -> c-ptr)
+(extern-c c-sysconf "sysconf" ((n i32)) -> i64)
+(extern-c c-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((a c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((a c-ptr) (n u64)) -> i32)
+
+;; Platform constant i of m13n_test_consts.
+(def- m13n-k ((i i64)) -> i64 !ffi (ffi-read-i64 (m13n-consts) (fx* i 8)))
+
+;; 1 when the headers were compiled for AArch64, and when they were compiled for an Apple platform.
+(def- m13-is-aarch64 () -> i64 !ffi (m13n-k 0))
+(def- m13-is-apple () -> i64 !ffi (m13n-k 1))
+
+;; nb bytes ending exactly at a PROT_NONE guard page; the mapping base and length go to bo and lo, 0 on failure.
+(def- m13-guard-alloc ((nb int) (bo int) (lo int)) -> int !ffi
+  (let* ((ps (c-sysconf (m13n-k 2)))
+         (pg (if (> ps 0) ps 4096))
+         (dp0 (/ (+ nb pg -1) pg))
+         (dp (if (= dp0 0) 1 dp0))
+         (ml (* (+ dp 1) pg))
+         (b (c-mmap 0 ml (m13n-k 4) (m13n-k 5) -1 0)))
+    (cond
+      ((or (= b -1) (= b 18446744073709551615) (= b 0)) 0)
+      ((not (fx= (c-mprotect (+ b (* dp pg)) pg (m13n-k 3)) 0)) (c-munmap b ml) 0)
+      (t (ffi-write-u64 bo 0 b) (ffi-write-u64 lo 0 ml) (- (+ b (* dp pg)) nb)))))
+
+;; Releases a guard mapping.
+(def- m13-guard-free ((b int) (l int)) -> bool !ffi
+  (if (= b 0) nil (c-munmap b l))
+  t)
+
+;; rt_neon_has_dotprod.
+(def- m13-has-dotprod-raw () -> bool !ffi
+  (call-c-fn (c-fn () -> bool) (m13n-fn 0)))
+
+;; rt_neon_gemv_f32.
+(def- m13-gemv-f32 ((a int) (b int) (y int) (n i64) (k i64) (tb i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 bool) -> void) (m13n-fn 1) a b y n k (not (fx= tb 0)))
+  t)
+
+;; rt_neon_gemm_f32.
+(def- m13-gemm-f32 ((a int) (b int) (c int) (m i64) (n i64) (k i64) (ta i64) (tb i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 i64 bool bool) -> void) (m13n-fn 2) a b c m n k (not (fx= ta 0)) (not (fx= tb 0)))
+  t)
+
+;; rt_neon_q8_0_gemm_f32.
+(def- m13-q8-0-gemm ((a int) (w int) (s int) (c int) (m i64) (n i64) (k i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> void) (m13n-fn 3) a w s c m n k)
+  t)
+
+;; rt_neon_q8_0_gemv_f32.
+(def- m13-q8-0-gemv ((a int) (w int) (s int) (y int) (n i64) (k i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64) -> void) (m13n-fn 4) a w s y n k)
+  t)
+
+;; rt_neon_sdot_i8_row.
+(def- m13-sdot-i8-row ((a int) (w int) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> i32) (m13n-fn 5) a w k))
+
+;; rt_neon_sdot_i8_row_i64.
+(def- m13-sdot-i8-row-i64-raw ((a int) (w int) (k i64)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> i64) (m13n-fn 6) a w k))
+
+;; rt_neon_q8_sdot_gemm_f32.
+(def- m13-q8-sdot-gemm ((aq int) (sa int) (w int) (sw int) (c int) (m i64) (n i64) (k i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> void) (m13n-fn 7) aq sa w sw c m n k)
+  t)
+
+;; rt_neon_q8_sdot_gemv_f32.
+(def- m13-q8-sdot-gemv ((aq int) (sa f64) (w int) (sw int) (y int) (n i64) (k i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr f32 c-ptr c-ptr c-ptr i64 i64) -> void) (m13n-fn 8) aq sa w sw y n k)
+  t)
+
+;; rt_neon_quantize_row_q8_s8.
+(def- m13-quant-raw ((in int) (out int) (k i64) (sc int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 c-ptr) -> bool) (m13n-fn 9) in out k sc))
+
+;; rt_neon_q4_g32_gemm_f32.
+(def- m13-q4-gemm ((a int) (w int) (s int) (c int) (m i64) (n i64) (k i64) (g i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 i64) -> void) (m13n-fn 10) a w s c m n k g)
+  t)
+
+;; rt_neon_q4_g32_gemv_f32.
+(def- m13-q4-gemv ((a int) (w int) (s int) (y int) (n i64) (k i64) (g i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64) -> void) (m13n-fn 11) a w s y n k g)
+  t)
+
+;; rt_neon_q4_g32_sdot_gemv_f32.
+(def- m13-q4-sdot-gemv ((aq int) (as int) (w int) (ws int) (y int) (n i64) (k i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i64 i64) -> void) (m13n-fn 12) aq as w ws y n k)
+  t)
+
+;; rt_neon_rmsnorm_f32.
+(def- m13-rmsnorm ((x int) (w int) (y int) (r i64) (d i64) (eps f64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64 i64 f32) -> void) (m13n-fn 13) x w y r d eps)
+  t)
+
+;; rt_neon_layernorm_f32.
+(def- m13-layernorm ((x int) (w int) (b int) (y int) (r i64) (d i64) (eps f64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 f32) -> void) (m13n-fn 14) x w b y r d eps)
+  t)
+
+;; rt_neon_softmax_f32.
+(def- m13-softmax ((x int) (y int) (r i64) (d i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64 i64) -> void) (m13n-fn 15) x y r d)
+  t)
+
+;; rt_neon_silu_f32.
+(def- m13-silu ((x int) (y int) (n i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> void) (m13n-fn 16) x y n)
+  t)
+
+;; rt_neon_silu_mul_f32.
+(def- m13-silu-mul ((a int) (b int) (y int) (n i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i64) -> void) (m13n-fn 17) a b y n)
+  t)
+
+;; rt_neon_gelu_f32.
+(def- m13-gelu ((x int) (y int) (n i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> void) (m13n-fn 18) x y n)
+  t)
+
+;; rt_neon_gelu_tanh_f32.
+(def- m13-gelu-tanh ((x int) (y int) (n i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> void) (m13n-fn 19) x y n)
+  t)
+
+;; rt_neon_silu_scalar_f32.
+(def- m13-silu-sc ((x f64)) -> f64 !ffi
+  (call-c-fn (c-fn (f32) -> f32) (m13n-fn 20) x))
+
+;; rt_neon_gelu_scalar_f32.
+(def- m13-gelu-sc ((x f64)) -> f64 !ffi
+  (call-c-fn (c-fn (f32) -> f32) (m13n-fn 21) x))
+
+;; rt_neon_gelu_tanh_scalar_f32.
+(def- m13-gelu-tanh-sc ((x f64)) -> f64 !ffi
+  (call-c-fn (c-fn (f32) -> f32) (m13n-fn 22) x))
+
+;; rt_neon_rope_f32.
+(def- m13-rope ((x int) (c int) (s int) (y int) (r i64) (seq i64) (d i64) (bwd i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 bool) -> void) (m13n-fn 23) x c s y r seq d (not (fx= bwd 0)))
+  t)
+
+;; rt_neon_rope_interleaved_f32.
+(def- m13-rope-il ((x int) (c int) (s int) (y int) (r i64) (seq i64) (d i64) (bwd i64)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 bool) -> void) (m13n-fn 24) x c s y r seq d (not (fx= bwd 0)))
+  t)
+
+;; rt_neon_paged_attn_dot4_f32.
+(def- m13-pa-dot4-raw ((q int) (k0 int) (k1 int) (k2 int) (k3 int) (d i64) (o0 int) (o1 int) (o2 int) (o3 int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr i64 c-ptr c-ptr c-ptr c-ptr) -> void) (m13n-fn 25) q k0 k1 k2 k3 d o0 o1 o2 o3)
+  t)
+
+;; rt_neon_paged_attn_dot_f32.
+(def- m13-pa-dot ((q int) (k int) (d i64)) -> f64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr i64) -> f32) (m13n-fn 26) q k d))
+
+;; rt_neon_paged_attn_head_f32.
+(def- m13-pa-head ((q int) (kp int) (vp int) (bt int) (nkv i64) (kvh i64) (bsz i64) (d i64) (kl i64) (sc f64) (o int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr i64 i64 i64 i64 i64 f32 c-ptr) -> void) (m13n-fn 27) q kp vp bt nkv kvh bsz d kl sc o)
+  t)
+
+;; rt_metal_msl_source.
+(def- m13-metal-msl () -> int !ffi
+  (call-c-fn (c-fn () -> c-ptr) (m13n-fn 28)))
+
+;; rt_metal_kernel_count.
+(def- m13-metal-kcount () -> i64 !ffi
+  (call-c-fn (c-fn () -> i32) (m13n-fn 29)))
+
+;; rt_metal_kernel_name.
+(def- m13-metal-kname ((i i64)) -> int !ffi
+  (call-c-fn (c-fn (i32) -> c-ptr) (m13n-fn 30) i))
+
+;; rt_metal_is_available.
+(def- m13-metal-avail-raw () -> bool !ffi
+  (call-c-fn (c-fn () -> bool) (m13n-fn 31)))
+
+;; rt_metal_init.
+(def- m13-metal-init ((out int) (err int) (esz int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) (m13n-fn 32) out err esz))
+
+;; rt_metal_destroy.
+(def- m13-metal-destroy ((c int)) -> bool !ffi
+  (call-c-fn (c-fn (c-ptr) -> void) (m13n-fn 33) c)
+  t)
+
+;; rt_metal_active_handles.
+(def- m13-metal-active-raw ((c int)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr) -> u64) (m13n-fn 34) c))
+
+;; rt_metal_alloc.
+(def- m13-metal-alloc ((c int) (nb int) (h int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr) -> i32) (m13n-fn 35) c nb h))
+
+;; rt_metal_free.
+(def- m13-metal-free ((c int) (h int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64) -> i32) (m13n-fn 36) c h))
+
+;; rt_metal_upload.
+(def- m13-metal-upload ((c int) (h int) (src int) (nb int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (m13n-fn 37) c h src nb))
+
+;; rt_metal_download.
+(def- m13-metal-download ((c int) (h int) (dst int) (nb int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (m13n-fn 38) c h dst nb))
+
+;; rt_metal_softmax_f32.
+(def- m13-metal-softmax ((c int) (x int) (y int) (r i64) (d i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u32 u32) -> i32) (m13n-fn 39) c x y r d))
+
+;; rt_metal_last_error.
+(def- m13-metal-err ((c int)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr) -> c-ptr) (m13n-fn 40) c))
+
+;; rt_metal_gemm_f32.
+(def- mt-gemm-raw ((c int) (a int) (b int) (o int) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u32 u32 u32 bool bool) -> i32) (m13n-fn 41) c a b o m n k ta tb))
+
+;; rt_metal_q8_0_gemv.
+(def- mt-q8-raw ((c int) (a int) (w int) (s int) (y int) (n i64) (k i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u64 u32 u32) -> i32) (m13n-fn 42) c a w s y n k))
+
+;; rt_metal_q4_g32_gemv.
+(def- mt-q4-raw ((c int) (a int) (w int) (s int) (y int) (n i64) (k i64) (g i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u64 u32 u32 u32) -> i32) (m13n-fn 43) c a w s y n k g))
+
+;; rt_metal_rmsnorm_f32.
+(def- mt-rmsnorm-raw ((c int) (x int) (w int) (y int) (r i64) (d i64) (eps f64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u32 u32 f32) -> i32) (m13n-fn 44) c x w y r d eps))
+
+;; rt_metal_rope_f32.
+(def- mt-rope-raw ((c int) (x int) (cs int) (sn int) (y int) (r i64) (s i64) (d i64) (bwd bool)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u64 u32 u32 u32 bool) -> i32) (m13n-fn 45) c x cs sn y r s d bwd))
+
+;; rt_metal_causal_sdpa_f32.
+(def- mt-sdpa-raw ((c int) (q int) (k int) (v int) (o int) (b i64) (h i64) (hkv i64) (sq i64) (sk i64) (d i64) (sc f64) (cs bool)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u64 u32 u32 u32 u32 u32 u32 f32 bool) -> i32) (m13n-fn 46) c q k v o b h hkv sq sk d sc cs))
+
+;; rt_metal_swiglu_f32.
+(def- mt-swiglu-raw ((c int) (g int) (u int) (o int) (n i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr u64 u64 u64 u32) -> i32) (m13n-fn 47) c g u o n))
+
+
+;; rt_neon_has_dotprod, rt_neon_quantize_row_q8_s8 and rt_metal_is_available as 1 or 0.
+(def- m13-has-dotprod () -> i64 !ffi (if (m13-has-dotprod-raw) 1 0))
+(def- m13-quant-row-q8 ((in int) (out int) (k i64) (sc int)) -> i64 !ffi (if (m13-quant-raw in out k sc) 1 0))
+(def- m13-metal-avail () -> i64 !ffi (if (m13-metal-avail-raw) 1 0))
+
+;; Live Metal handles as the raw u64, so an underflowed count stays huge instead of narrowing to 0.
+(def- m13-metal-active ((c int)) -> int !ffi (m13-metal-active-raw c))
+
+;; Four paged-attention dots into the f32 slots of o4.
+(def- m13-pa-dot4 ((q int) (k0 int) (k1 int) (k2 int) (k3 int) (d i64) (o4 int)) -> bool !ffi
+  (m13-pa-dot4-raw q k0 k1 k2 k3 d o4 (+ o4 4) (+ o4 8) (+ o4 12)))
+
+;; Every Metal compute entry point the stub contract names refuses a NULL context with
+;; RT_METAL_ERR_UNAVAILABLE. Only the non-Apple contract calls this.
+(def- m13-metal-stubs-check () -> i64 !ffi
+  (let ((u (m13n-k 6)))
+    (if (and (fx= (mt-gemm-raw 0 0 0 0 1 1 1 nil nil) u)
+             (fx= (mt-q8-raw 0 0 0 0 0 1 1) u)
+             (fx= (mt-q4-raw 0 0 0 0 0 1 32 32) u)
+             (fx= (mt-rmsnorm-raw 0 0 0 0 1 1 0.00001) u)
+             (fx= (mt-rope-raw 0 0 0 0 0 1 1 2 nil) u)
+             (fx= (m13-metal-softmax 0 0 0 1 1) u)
+             (fx= (mt-sdpa-raw 0 0 0 0 0 1 1 1 1 1 4 0.5 t) u)
+             (fx= (mt-swiglu-raw 0 0 0 0 1) u))
+      1 0)))
 
 ;; Terminates with failure diagnostic on stderr.
 (def- fail! ((tag str) (detail str)) -> i64 (!io !ffi)
@@ -72,7 +302,7 @@
   (c-exit 1)
   1)
 
-;; Allocates a 1-slot u64 PRNG state seeded identically to m13_neon_parity_driver.c.
+;; Allocates a 1-slot u64 PRNG state with the driver seed.
 (def- rng-new () -> int !ffi
   (let ((st (c-calloc 1 8)))
     (ffi-write-u64 st 0 11400714819323198485)
@@ -476,8 +706,8 @@
          (exp-dot (fx* bk (fx* 128 128))))
     (c-memset ba 128 bk) (c-memset bw 128 (fx* bn bk))
     (write-f32-list bsw (list 1e-6 2e-6 0.5e-6 -1e-6 1.5e-6) 0)
-    (let ((gdot (m13-sdot-i8-row-i64 ba bw bk)))
-      (if (not (fx= gdot exp-dot)) (fail! "sdot_large_k" (cat "got " (str gdot) " expected " (str exp-dot))) 0))
+    (let ((gdot (m13-sdot-i8-row-i64-raw ba bw bk)))
+      (if (not (= gdot exp-dot)) (fail! "sdot_large_k" (cat "got " (str gdot) " expected " (str exp-dot))) 0))
     (m13-q8-sdot-gemv ba 0.001 bw bsw bo bn bk)
     (check-large-k-sdot bsw bo exp-dot 0 bn)
     (c-free ba) (c-free bw) (c-free bsw) (c-free bo))
@@ -776,7 +1006,7 @@
         0)
       (c-free eb)
       (metal-apple-sm-loop rng mctx (vec 255 256 511) 0)
-      (if (not (fx= (m13-metal-active mctx) 0)) (fail! "metal_live_handles" "active_handles != 0") 0)
+      (if (not (= (m13-metal-active mctx) 0)) (fail! "metal_live_handles" "active_handles != 0") 0)
       (m13-metal-destroy mctx)
       (print "[PASS] Live Apple Metal GPU probe (softmax D=255/256/511, active_handles==0)") 0)))
 
@@ -800,7 +1030,7 @@
         (ffi-write-u64 cp 0 1)
         (if (or (not (fx= (m13-metal-init cp eb 128) -1)) (not (= (ffi-read-u64 cp 0) 0)))
           (fail! "metal_stub" "rt_metal_init stub mismatch") 0)
-        (if (not (fx= (m13-metal-active 0) 0)) (fail! "metal_stub" "active_handles(NULL) != 0") 0)
+        (if (not (= (m13-metal-active 0) 0)) (fail! "metal_stub" "active_handles(NULL) != 0") 0)
         (ffi-write-u64 hp 0 99)
         (if (or (not (fx= (m13-metal-alloc 0 64 hp) -1)) (not (= (ffi-read-u64 hp 0) 0)))
           (fail! "metal_stub" "rt_metal_alloc stub mismatch") 0)
