@@ -7,7 +7,7 @@
   (export
     otel-u64-to-udec otel-u64-to-sdec
     otel-json-encode-trace-request otel-json-encode-trace-request-ex
-    otel-json-encode-span otel-json-trace-env-parts
+    otel-json-encode-span otel-json-trace-env-parts otel-json-trace-env-wrap
     otel-json-encode-metrics-request otel-json-encode-metrics-request-ex
     otel-json-encode-logs-request otel-json-encode-logs-request-ex)
 
@@ -41,12 +41,19 @@
 
   ;; Push a UTF-8-sanitized, RFC 8259 JSON-escaped double-quoted string into sb.
   (def- push-jstr ((sb !strbuf) (s str)) -> !strbuf
-    (let ((esc (j/json-escape (pw/otel-sanitize-utf8 s))))
-      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) esc) 34)))
+    (let* ((n (len s))
+           (esc (if (and (fx<= n 64) (fx= (bytes-find-json-special s 0 n) n))
+                  s
+                  (j/json-escape (pw/otel-sanitize-utf8 s)))))
+      (push-raw-qstr sb esc)))
 
   ;; Push a raw ASCII string wrapped in double quotes into sb (for hex, decimal strings, and base64).
   (def- push-raw-qstr ((sb !strbuf) (s str)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34))
+
+  ;; Quote a binary ID as lowercase hex without allocating a separate string.
+  (def- push-hex-qstr ((sb !strbuf) (s str)) -> !strbuf
+    (strbuf-push-byte! (ctx/otel-push-bytes-hex (strbuf-push-byte! sb 34) s) 34))
 
   ;; Push an IEEE-754 double from raw (hi32, lo32) bits as a Protobuf JSON number or "NaN"/"Infinity"/"-Infinity".
   (def- push-double-bits ((sb !strbuf) (u pw/OtelU64)) -> !strbuf
@@ -144,8 +151,8 @@
       (let* ((lk (at lks i))
              (lflags (fxor (fxand (pw/otellink-trace-flags lk) 255) (if (pw/otellink-remote lk) 768 256)))
              ((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 44)))
-             ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 "{\"traceId\":") (ctx/otel-bytes-to-hex (pw/otellink-trace-id lk))))
-             ((s3 !strbuf) (push-raw-qstr (strbuf-push-str! s2 ",\"spanId\":") (ctx/otel-bytes-to-hex (pw/otellink-span-id lk))))
+             ((s2 !strbuf) (push-hex-qstr (strbuf-push-str! s1 "{\"traceId\":") (pw/otellink-trace-id lk)))
+             ((s3 !strbuf) (push-hex-qstr (strbuf-push-str! s2 ",\"spanId\":") (pw/otellink-span-id lk)))
              (ts (pw/otellink-tracestate lk))
              ((s4 !strbuf) (if (fx> (len ts) 0) (push-jstr (strbuf-push-str! s3 ",\"traceState\":") ts) s3))
              (attrs (pw/otellink-attrs lk))
@@ -162,11 +169,11 @@
            (sflags (fxor (fxand (pw/otelrawspan-trace-flags sp) 255)
                      (fxor (if (pw/otelrawspan-has-is-remote sp) 256 0)
                            (if (pw/otelrawspan-is-remote sp) 512 0))))
-           ((s1 !strbuf) (push-raw-qstr (strbuf-push-str! sb "{\"traceId\":") (ctx/otel-bytes-to-hex (pw/otelrawspan-trace-id sp))))
-           ((s2 !strbuf) (push-raw-qstr (strbuf-push-str! s1 ",\"spanId\":") (ctx/otel-bytes-to-hex (pw/otelrawspan-span-id sp))))
+           ((s1 !strbuf) (push-hex-qstr (strbuf-push-str! sb "{\"traceId\":") (pw/otelrawspan-trace-id sp)))
+           ((s2 !strbuf) (push-hex-qstr (strbuf-push-str! s1 ",\"spanId\":") (pw/otelrawspan-span-id sp)))
            (ts (pw/otelrawspan-tracestate sp))
            ((s3 !strbuf) (if (fx> (len ts) 0) (push-jstr (strbuf-push-str! s2 ",\"traceState\":") ts) s2))
-           ((s4 !strbuf) (if has-pid (push-raw-qstr (strbuf-push-str! s3 ",\"parentSpanId\":") (ctx/otel-bytes-to-hex pid)) s3))
+           ((s4 !strbuf) (if has-pid (push-hex-qstr (strbuf-push-str! s3 ",\"parentSpanId\":") pid) s3))
            ((s5 !strbuf) (push-jstr (strbuf-push-str! s4 ",\"name\":") (pw/otelrawspan-name sp)))
            ((s6 !strbuf) (strbuf-push-i64! (strbuf-push-str! s5 ",\"kind\":") (pw/otelrawspan-span-kind sp)))
            ((s7 !strbuf) (push-raw-qstr (strbuf-push-str! s6 ",\"startTimeUnixNano\":") (otel-u64-to-udec (pw/otelrawspan-start-ns sp))))
@@ -237,6 +244,12 @@
            ((q3 !strbuf) (if (fx> (len schema-url) 0) (push-jstr (strbuf-push-str! q2 ",\"schemaUrl\":") schema-url) q2))
            (suff (strbuf-to-str (strbuf-push-str! q3 "}]}"))))
       (cons pref suff)))
+
+  ;; Encode spans directly between the reusable prefix and suffix of a trace request.
+  (def otel-json-trace-env-wrap ((pref str) (suff str) (spans (vec pw/OtelRawSpan))) -> str
+    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ (len pref) 256)) pref))
+           ((body !strbuf) (push-spans-loop sb spans 0 (len spans))))
+      (strbuf-to-str (strbuf-push-str! body suff))))
 
   ;; Push a JSON array of unsigned 64-bit decimal strings into sb.
   (def- push-u64-str-arr ((sb !strbuf) (xs (vec pw/OtelU64)) (i i64) (n i64)) -> !strbuf
@@ -392,9 +405,9 @@
            (fl (pw/otelwirelog-flags lg))
            ((s8 !strbuf) (if (fx> fl 0) (strbuf-push-i64! (strbuf-push-str! s7 ",\"flags\":") fl) s7))
            (tid (pw/otelwirelog-trace-id lg))
-           ((s9 !strbuf) (if (fx> (len tid) 0) (push-raw-qstr (strbuf-push-str! s8 ",\"traceId\":") (ctx/otel-bytes-to-hex tid)) s8))
+           ((s9 !strbuf) (if (fx> (len tid) 0) (push-hex-qstr (strbuf-push-str! s8 ",\"traceId\":") tid) s8))
            (sid (pw/otelwirelog-span-id lg))
-           ((s10 !strbuf) (if (fx> (len sid) 0) (push-raw-qstr (strbuf-push-str! s9 ",\"spanId\":") (ctx/otel-bytes-to-hex sid)) s9)))
+           ((s10 !strbuf) (if (fx> (len sid) 0) (push-hex-qstr (strbuf-push-str! s9 ",\"spanId\":") sid) s9)))
       (strbuf-push-byte! s10 125)))
 
   ;; Push comma-separated LogRecord JSON objects into sb.
