@@ -19,21 +19,15 @@
 
   ;; Push unsigned 16-bit LE integer.
   (def push-u16! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
+    (strbuf-push-u16! sb v))
 
   ;; Push unsigned 32-bit LE integer.
   (def push-u32! ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte!
-      (strbuf-push-byte!
-        (strbuf-push-byte!
-          (strbuf-push-byte! sb (fxand v 255))
-          (fxand (fxshr v 8) 255))
-        (fxand (fxshr v 16) 255))
-      (fxand (fxshr v 24) 255)))
+    (strbuf-push-u32! sb v))
 
   ;; Push unsigned 64-bit LE integer.
   (def push-u64! ((sb !strbuf) (v i64)) -> !strbuf
-    (push-u32! (push-u32! sb (fxand v 4294967295)) (fxand (fxshr v 32) 4294967295)))
+    (strbuf-push-u64! sb v))
 
   ;; Push signed/unsigned 64-bit LE integer (exact two's-complement for negative addends).
   (def push-s64! ((sb !strbuf) (v i64)) -> !strbuf
