@@ -297,6 +297,19 @@ header can't then pull libc in first.
   plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers until `--alien-s`
   adds Win64 COFF output.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
+  Compile [`adsp_coreaudio_host_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln)
+  for the matching Apple target. This command builds the macOS arm64 leaf.
+
+  ```sh
+  build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir \
+    --target aarch64-apple-darwin --minos 14.0 \
+    --file ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln \
+    --emit-header adsp_coreaudio_host_leaf_s.h --out-obj adsp_coreaudio_host_leaf_s.o
+  ```
+
+  For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
+  `--minos 17.0`. Put the generated header on the include path and link the leaf object with
+  `adsp_coreaudio_host.c`.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and

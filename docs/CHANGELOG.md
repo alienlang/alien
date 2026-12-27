@@ -11,6 +11,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   handles absolute sleeps, clock reads, and kernel callbacks.
 - The Oboe comparator now uses verified Typed Alien-S for channel and frame limits, callback actions, and stream
   shutdown decisions. Its C++ adapter applies those decisions through the Oboe SDK, render callback and gate.
+- The CoreAudio output host builds and validates planar float32 stream formats, checks the effective
+  sample rate and frame limit, and selects lifecycle actions in Typed Alien-S. The C adapter handles
+  AudioUnit calls and render callback marshalling. Callers compiling `adsp_coreaudio_host.c` must
+  generate the leaf header and link the compiled leaf object.
 
 - **Dual-arch P1-B Batch-2B Composed RecSys Pipelines certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
   Replaced the provisional `2.17.0a0` eager-only offline-host scorecards across all 7 Batch-2B composed pipeline JSONs

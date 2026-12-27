@@ -1,0 +1,60 @@
+;;; Zero-GC policy for the CoreAudio output AudioUnit adapter.
+
+;; Match the SDK's AudioStreamBasicDescription layout on the supported 64-bit targets.
+(struct-layout AdspCaStreamFormat
+  (mSampleRate f64) (mFormatID u32) (mFormatFlags u32) (mBytesPerPacket u32)
+  (mFramesPerPacket u32) (mBytesPerFrame u32) (mChannelsPerFrame u32)
+  (mBitsPerChannel u32) (mReserved u32))
+
+;; Build the planar float32 PCM client format, or return -1 for a short destination.
+(def adsp_s_cah_pcm_format ((dst (slice u8 mut)) (rate i64) (channels i64)) -> i64
+  (if (< (len dst) (sizeof AdspCaStreamFormat)) (return -1))
+  (put-u64! dst (offsetof AdspCaStreamFormat mSampleRate) (f64->bits (i64->f64 rate)))
+  (field-put! AdspCaStreamFormat mFormatID dst 0 1819304813)
+  (field-put! AdspCaStreamFormat mFormatFlags dst 0 41)
+  (field-put! AdspCaStreamFormat mBytesPerPacket dst 0 4)
+  (field-put! AdspCaStreamFormat mFramesPerPacket dst 0 1)
+  (field-put! AdspCaStreamFormat mBytesPerFrame dst 0 4)
+  (field-put! AdspCaStreamFormat mChannelsPerFrame dst 0 channels)
+  (field-put! AdspCaStreamFormat mBitsPerChannel dst 0 32)
+  (field-put! AdspCaStreamFormat mReserved dst 0 0)
+  (return 0))
+
+;; Check the effective channel count and the format properties the callback relies on.
+(def adsp_s_cah_format_ok ((channels i64) (bits i64) (flags i64) (speakers i64)) -> i64
+  (return (if (and (= channels speakers) (= bits 32) (= (bit-and flags 33) 33)) 1 0)))
+
+;; Prefer a positive device rate from a successful property read. Publish the observed
+;; values before rejecting a valid readback that exceeds the negotiated limits.
+(def adsp_s_cah_readback ((client_rate f64) (device_rate f64) (device_status i64)
+                         (sample_rate i64) (frames i64) (max_frames i64)
+                         (out_rate (ptr u32 mut)) (out_frames (ptr u32 mut))) -> i64
+  (let ((rate f64 (if (and (= device_status 0) (!= (f64-gt device_rate 0.0) 0)) device_rate client_rate)))
+    (if (not (and (!= (f64-gt rate 0.0) 0) (!= (f64-le rate 4294967295.0) 0))) (return -10))
+    (let ((rounded i64 (f64->i64 (f64+ rate 0.5))))
+      (if (not (ptr-null? out_rate)) (ptr-put-u32! out_rate 0 rounded))
+      (if (not (ptr-null? out_frames)) (ptr-put-u32! out_frames 0 frames))
+      (return (if (or (!= rounded sample_rate) (> frames max_frames)) -12 0)))))
+
+;; Require the context and sink for the AudioUnit handle before configuring it.
+(def adsp_s_cah_create_ok ((host c-ptr) (context c-ptr) (out_unit c-ptr)) -> i64
+  (return (if (or (= host 0) (= context 0) (= out_unit 0)) 0 1)))
+
+;; Require both sinks before allocating the platform state.
+(def adsp_s_cah_init_ok ((ops c-ptr) (out_host c-ptr)) -> i64
+  (return (if (or (= ops 0) (= out_host 0)) 0 1)))
+
+;; Live units use the device; manual GenericOutput is driven by the caller.
+(def adsp_s_cah_live ((manual i64)) -> i64
+  (return (if (= manual 0) 1 0)))
+
+;; Stop plan: 0 for no unit, 1 for uninitialize only, 2 for stop then uninitialize.
+;; A missing host state preserves the live-unit stop path.
+(def adsp_s_cah_stop_action ((unit c-ptr) (live (ptr i64))) -> i64
+  (if (= unit 0) (return 0))
+  (if (ptr-null? live) (return 2))
+  (return (if (= (ptr-load-i64 live 0) 0) 1 2)))
+
+;; Failed disposal takes precedence because the callback may still hold its context.
+(def adsp_s_cah_cleanup_error ((dispose_status i64) (error i64)) -> i64
+  (return (if (= dispose_status 0) error -100)))
