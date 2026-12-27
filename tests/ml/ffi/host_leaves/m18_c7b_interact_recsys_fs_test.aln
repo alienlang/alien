@@ -55,7 +55,7 @@
 ;; The linked executable must retain the migrated functions without exporting them.
 (def- recsys-binary-syms () -> (list str)
   (append (recsys-syms) (list "c7b_rs_run_validate" "c7b_rs_same_path" "c7b_rs_report_format_json"
-                             "rs_as_synthetic" "rs_as_random" "rs_option" "rs_valid_steps" "rs_preflight")))
+                             "rs_as_synthetic" "rs_as_tensors" "rs_as_init" "rs_option" "rs_valid_steps" "rs_preflight")))
 
 ;; Runtime and standalone symbol sets must stay disjoint.
 (def- all-c7b-syms () -> (list str)
@@ -982,7 +982,7 @@
           (equal got (s/sort-strings (list "rs_as_f64_exp_nonpos" "rs_as_f64_log" "rs_as_f64_log1p_unit"
                  "rs_as_softplus" "rs_as_sigmoid" "rs_as_metrics" "rs_as_metric_values" "rs_as_report_stats"
                  "rs_option" "rs_valid_steps" "c7b_rs_run_validate" "rs_preflight" "c7b_rs_same_path"
-                 "c7b_rs_report_format_json" "rs_as_synthetic" "rs_as_random")))) t))
+                 "c7b_rs_report_format_json" "rs_as_synthetic" "rs_as_tensors" "rs_as_init")))) t))
 
 ;; Builds one leaf .aln for (target, fmt) passing --compiler, and audits it purely in Alien.
 (def- build-and-audit-leaf! ((tmp str) (src str) (out-name str) (target str) (fmt str)
@@ -1348,7 +1348,6 @@
       "  if (graph != 0 && gpus > 1) return 2;"
       "  return 0;"
       "}"
-      "extern int64_t rs_as_random(int64_t);"
       "extern int64_t rs_valid_steps(int64_t, int64_t), rs_preflight(int64_t, int64_t, int64_t);"
       "extern int64_t rs_option(void *, int64_t, int64_t, const char *, int64_t, int64_t);"
       "extern int64_t rs_as_synthetic(uint8_t *, int64_t, const uint64_t *, int64_t);"
@@ -1360,7 +1359,6 @@
       "  CHK(\"bit-exact labels\", !fesetround(mode) && !memcmp(a, b, sizeof a));"
       "  for (int k = 4; k < 10; ++k) { uint64_t prev = p[k]; p[k] = k == 5 ? 0 : k < 7 ? UINT64_MAX : sizeof a;"
       "    CHK(\"reject before writing\", !rs_as_synthetic(a, sizeof a, p, 80) && !memcmp(a, b, sizeof a)); p[k] = prev; }"
-      "  CHK(\"full-width PRNG\", rs_as_random(INT64_MIN + 1) == rs_as_random(1));"
       "  CHK(\"full-width flags\", c7b_rs_run_validate(INT64_MIN, 2, 1, 0, INT64_MIN + 1) == 2);"
       "  CHK(\"full-width equality\", c7b_rs_same_path(INT64_MIN, 0, 0, 0, 1, 1) == 1);"
       "  CHK(\"counter bounds\", !rs_valid_steps(0,0) && !rs_valid_steps(-1,0) && !rs_valid_steps(1,-1) &&"

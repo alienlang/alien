@@ -13,6 +13,10 @@
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fwrite "fwrite" ((p c-ptr) (sz u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fseek "fseek" ((f c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
 (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
 (extern-c c-strstr "strstr" ((hay c-ptr) (needle c-str)) -> c-ptr)
 
@@ -27,19 +31,28 @@
 (extern-c as-softplus "rs_as_softplus" ((x u64)) -> u64)
 (extern-c as-sigmoid "rs_as_sigmoid" ((x u64)) -> u64)
 (extern-c as-bf16 "rs_as_bf16" ((bits i64)) -> i64)
+(extern-c as-sha-init "rs_as_sha_init" ((st c-ptr) (n i64)) -> i64)
+(extern-c as-sha-add "rs_as_sha_add" ((st c-ptr) (n i64) (work c-ptr) (wn i64) (p c-ptr) (len i64)) -> i64)
+(extern-c as-sha-end "rs_as_sha_end" ((st c-ptr) (n i64) (work c-ptr) (wn i64) (out c-ptr) (on i64)) -> i64)
+(extern-c as-sha-abc "rs_as_ck_selftest_sha" ((st c-ptr) (n i64) (work c-ptr) (wn i64) (out c-ptr) (on i64)) -> i64)
+(extern-c as-digest-ok "rse_as_ck_check_digest" ((which i64) (d c-ptr) (n i64)) -> i64)
+(extern-c as-test-frame "rs_as_shard_build_test_frame" ((tc i64) (buf c-ptr) (n i64)) -> i64)
+(extern-c as-test-out "rse_as_shard_check_test_out" ((x c-ptr) (xn i64) (ids c-ptr) (in i64) (lw c-ptr) (ln i64)) -> i64)
 
 ;; Thin C shim wrappers over alien_recsys_e2e.c and its headers
-(extern-c sh-config-test "rs_shim_config_test" () -> i32)
-(extern-c sh-checkpoint-test "rs_shim_checkpoint_test" ((dir c-str)) -> i32)
-(extern-c sh-shard-test "rs_shim_shard_test" ((dir c-str)) -> i32)
+(extern-c sh-config "rs_shim_config" ((argc i32) (argv c-ptr) (cfg c-ptr)) -> i32)
+(extern-c sh-cfg-json "rs_shim_cfg_json" ((text c-str) (cfg c-ptr)) -> i32)
+(extern-c sh-checkpoint "rs_shim_checkpoint" ((path c-str) (save i32) (metas c-ptr) (n u64) (strs c-ptr) (slen u64) (data c-ptr)) -> i32)
+(extern-c sh-open "rs_shim_open" ((path c-str)) -> c-ptr)
+(extern-c sh-shard-next "rs_shim_shard_next" ((f c-ptr) (x c-ptr) (ids c-ptr) (lw c-ptr)) -> i32)
 (extern-c sh-plan-default "rs_shim_plan_default" ((plan-out c-ptr) (cfg-out c-ptr)) -> i32)
 (extern-c sh-plan-with-batch "rs_shim_plan_with_batch" ((batch u32)) -> i32)
 (extern-c sh-state-create "rs_shim_state_create" () -> c-ptr)
 (extern-c sh-state-destroy "rs_shim_state_destroy" ((h c-ptr)) -> void)
 (extern-c sh-state-valid "rs_shim_state_valid" ((h c-ptr)) -> i32)
+(extern-c sh-state-resized "rs_shim_state_resized" ((h c-ptr) (idx i32) (by i32)) -> i32)
 (extern-c sh-state-tensor-data "rs_shim_state_tensor_data" ((h c-ptr) (idx i32)) -> c-ptr)
 (extern-c sh-state-emb-name "rs_shim_state_emb_name" ((h c-ptr) (dense-mean f32) (out c-ptr) (cap u64)) -> i32)
-(extern-c sh-bf16-u32 "rs_shim_bf16_u32" ((bits u32)) -> u32)
 (extern-c sh-paths-safe "rs_shim_paths_safe" ((shard c-str) (spec c-str) (ckpt-save c-str) (out-json c-str)) -> i32)
 (extern-c sh-cfg-spec "rs_shim_cfg_spec" ((path c-str)) -> i32)
 (extern-c sh-ckpt-load-dummy "rs_shim_ckpt_load_dummy" ((path c-str)) -> i32)
@@ -91,6 +104,144 @@
 ;; Converts an unsigned 32-bit bit pattern to signed i64 for ffi-write-i32.
 (def- u32-to-i32 ((u i64)) -> i64
   (if (fx>= u 2147483648) (fx- u 4294967296) u))
+
+;; ---------------------------------------------------------------------------
+;; Options, JSON, SHA-256, checkpoint files and ALDW frames
+;; ---------------------------------------------------------------------------
+
+;; Stores the strings as NUL-terminated texts from off on and their addresses in argv from slot i on.
+(def- put-args! ((argv int) (i i64) (text int) (off i64) (xs (list str))) -> bool !ffi
+  (or (null xs)
+      (let ((x (car xs)))
+        (ffi-write-bytes (ffi-ptr-add text off) (len x) x)
+        (ffi-write-u8 text (fx+ off (len x)) 0)
+        (ffi-write-u64 argv (fx* i 8) (ffi-ptr-add text off))
+        (put-args! argv (fx+ i 1) text (fx+ (fx+ off (len x)) 1) (cdr xs)))))
+
+;; Runs rs_config on these arguments.
+(def- config ((cfg int) (xs (list str))) -> i64 (!io !ffi)
+  (let ((argv (alloc-z! 16 8 "argv")) (text (alloc-z! 1 1024 "argv text")))
+    (put-args! argv 0 text 0 xs)
+    (let ((r (sh-config (length xs) argv cfg)))
+      (c-free text)
+      (c-free argv)
+      r)))
+
+;; Defaults, accepted options, refused options and strict JSON.
+(def- test-config! () -> bool (!io !ffi)
+  (let* ((c (alloc-z! 1 240 "cfg")) (u32? (lambda (off v) (fx= (ffi-read-u32 c off) v))) (u8? (lambda (off v) (fx= (ffi-read-u8 c off) v))))
+    (check! "defaults" (and (fx= (config c nil) 1) (u32? 0 63) (u32? 32 8)))
+    (check! "accepted options"
+            (and (fx= (config c '("recsys" "--mode=serve" "--gpus" "2,0" "--batch=16" "--cuda-graph=1" "--dtype=bf16")) 1)
+                 (u8? 232 0) (u8? 234 1) (u8? 233 0) (u32? 32 16) (u32? 44 2) (u32? 48 2) (u32? 52 0)))
+    (check! "duplicate GPU" (fx= (config c '("recsys" "--gpus=0,0")) 0))
+    (check! "step count overflow" (fx= (config c '("recsys" "--warmup=4294967295" "--steps=1")) 0))
+    (check! "JSON fields" (and (fx= (sh-cfg-json "{\"dense\":64,\"dense_mean\":-1.25e-1}" c) 1) (u32? 0 64)
+                               (f64= (f32-bits->f64 (ffi-read-u32 c 184)) -0.125)))
+    (check! "duplicate JSON key" (fx= (sh-cfg-json "{\"dense\":64,\"dense\":65}" c) 0))
+    (check! "JSON leading zero" (fx= (sh-cfg-json "{\"dim\":01}" c) 0))
+    (check! "unknown JSON key" (fx= (sh-cfg-json "{\"unknown\":1}" c) 0))
+    (check! "JSON trailing comma" (fx= (sh-cfg-json "{\"lr\":1,}" c) 0))
+    (c-free c)
+    (print "[PASS] CLI and JSON")
+    t))
+
+;; SHA-256 of the pieces of p with these lengths; requires FIPS vector which.
+(def- check-sha! ((which i64) (p int) (pieces (list i64))) -> bool (!io !ffi)
+  (let* ((st (alloc-z! 1 104 "sha")) (work (alloc-z! 1 512 "sha work")) (d (alloc-z! 1 32 "digest")))
+    (as-sha-init st 104)
+    (check-sha-pieces! st work p pieces)
+    (as-sha-end st 104 work 512 d 32)
+    (check! (cat "SHA-256 vector " (str which) " in " (str (length pieces)) " pieces") (fx= (as-digest-ok which d 32) 1))
+    (c-free d)
+    (c-free work)
+    (c-free st)
+    t))
+(def- check-sha-pieces! ((st int) (work int) (p int) (pieces (list i64))) -> bool !ffi
+  (or (null pieces)
+      (progn (as-sha-add st 104 work 512 p (car pieces))
+             (check-sha-pieces! st work (ffi-ptr-add p (car pieces)) (cdr pieces)))))
+
+;; True when the 3 bytes at p are a, b and c.
+(def- bytes3? ((p int) (a i64) (b i64) (c i64)) -> bool !ffi
+  (and (fx= (ffi-read-u8 p 0) a) (fx= (ffi-read-u8 p 1) b) (fx= (ffi-read-u8 p 2) c)))
+
+;; Digest vectors, then one tensor saved, refused with another shape, loaded, and refused after a payload byte changed. A
+;; refused load must not touch the destination.
+(def- test-checkpoint! ((dir str)) -> bool (!io !fs-ro !ffi)
+  (let* ((txt "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu")
+         (msg (alloc-z! 1 112 "msg")) (bulk (alloc-z! 1 1003 "bulk")) (src (alloc-z! 1 3 "src")) (dst (alloc-z! 1 3 "dst"))
+         (m (alloc-z! 11 8 "meta")) (strs (alloc-z! 1 9 "strs")) (path (cat dir "/checkpoint-test")))
+    (ffi-write-bytes msg 112 txt)
+    (ffi-memset bulk 97 1003)
+    (check! "SHA-256 of abc" (fx= (as-sha-abc bulk 104 (ffi-ptr-add bulk 104) 512 (ffi-ptr-add bulk 616) 32) 1))
+    (ffi-memset bulk 97 1003)
+    (check-sha! 0 msg '(112))
+    (check-sha! 0 msg '(13 77 22))
+    (check-sha! 1 (ffi-ptr-add bulk 3) '(17 983))
+    (ffi-write-u8 src 1 1)
+    (ffi-write-u8 src 2 255)
+    (ffi-memset dst 7 3)
+    (ffi-write-bytes strs 9 "test\"\\\nu8")
+    (ffi-write-u64 m 8 7)
+    (ffi-write-u64 m 16 7)
+    (ffi-write-u64 m 24 2)
+    (ffi-write-u64 m 32 1)
+    (ffi-write-u64 m 40 3)
+    (ffi-write-u64 m 72 3)
+    (ffi-write-u64 m 80 1)
+    (check! "save" (fx= (sh-checkpoint path 1 m 1 strs 9 src) 1))
+    (ffi-write-u64 m 40 2)
+    (check! "other shape refused" (and (fx= (sh-checkpoint path 0 m 1 strs 9 dst) 0) (bytes3? dst 7 7 7)))
+    (ffi-write-u64 m 40 3)
+    (check! "load" (and (fx= (sh-checkpoint path 0 m 1 strs 9 dst) 1) (bytes3? dst 0 1 255)))
+    (let ((f (c-fopen path "r+b")))
+      (check! "change one payload byte" (and (not (= f 0)) (fx= (c-fseek f -35 2) 0) (= (c-fwrite msg 1 1 f) 1) (fx= (c-fclose f) 0))))
+    (ffi-memset dst 7 3)
+    (check! "changed payload refused" (and (fx= (sh-checkpoint path 0 m 1 strs 9 dst) 0) (bytes3? dst 7 7 7)))
+    (check! "save again" (fx= (sh-checkpoint path 1 m 1 strs 9 src) 1))
+    (let ((f (c-fopen path "ab")))
+      (check! "append one byte" (and (not (= f 0)) (= (c-fwrite msg 1 1 f) 1) (fx= (c-fclose f) 0))))
+    (check! "trailing byte refused" (and (fx= (sh-checkpoint path 0 m 1 strs 9 dst) 0) (bytes3? dst 7 7 7)))
+    (check! "no temporary file left" (equal (sys-readdir dir) (list "checkpoint-test")))
+    (check! "unlink checkpoint" (fx= (sh-unlink path) 0))
+    (c-free strs)
+    (c-free m)
+    (c-free dst)
+    (c-free src)
+    (c-free bulk)
+    (c-free msg)
+    (print "[PASS] ALNCKPT integrity")
+    t))
+
+;; Reads the frames of test case tc from path: 0 is two valid frames with 32-bit offsets, 1 one with 64-bit offsets, and the
+;; others hold one defect each.
+(def- check-frames! ((path str) (buf int) (tc i64)) -> bool (!io !ffi)
+  (or (fx= tc 13)
+      (let* ((name (cat "ALDW case " (str tc))) (n (as-test-frame tc buf 264)) (_n (check! (cat name " size") (and (fx> n 0) (fx<= n 264))))
+             (w (c-fopen path "wb")) (copies (if (fx= tc 0) 2 1)))
+        (check! (cat name " written") (and (not (= w 0)) (= (c-fwrite buf n 1 w) 1) (or (fx= copies 1) (= (c-fwrite buf n 1 w) 1))
+                                           (fx= (c-fclose w) 0)))
+        (let ((f (sh-open path)) (x (alloc-z! 4 4 "x")) (ids (alloc-z! 8 8 "ids")) (lw (alloc-z! 12 4 "lw")))
+          (check! (cat name " opened") (not (= f 0)))
+          (if (fx>= tc 2) (check! (cat name " refused") (fx= (sh-shard-next f x ids lw) -1))
+            (progn
+              (check! (cat name " values") (and (fx= (sh-shard-next f x ids lw) 1) (fx= (as-test-out x 16 ids 64 lw 48) 1)))
+              (check! (cat name " second frame") (or (fx= copies 1) (fx= (sh-shard-next f x ids lw) 1)))
+              (check! (cat name " end") (fx= (sh-shard-next f x ids lw) 0))))
+          (check! (cat name " closed") (fx= (c-fclose f) 0))
+          (c-free lw)
+          (c-free ids)
+          (c-free x))
+        (check-frames! path buf (fx+ tc 1)))))
+(def- test-shard! ((dir str)) -> bool (!io !ffi)
+  (let ((buf (alloc-z! 1 264 "frame")) (path (cat dir "/shard-test")))
+    (check-frames! path buf 0)
+    (check! "a directory is not a shard" (= (sh-open dir) 0))
+    (check! "unlink shard" (fx= (sh-unlink path) 0))
+    (c-free buf)
+    (print "[PASS] ALDW parser")
+    t))
 
 ;; ---------------------------------------------------------------------------
 ;; Test 1: Plan layout & alignment (parity with retired rs_plan_test)
@@ -294,7 +445,15 @@
 ;; Test 3: Checkpoint model state & BF16 negative-NaN invariants
 ;; ---------------------------------------------------------------------------
 
-;; Verifies rs_initialize, rs_state_valid, BF16 boundary & negative NaNs, and embedding name sensitivity.
+;; Requires the state to be refused while word 0 of tensor k has these bits, and accepted again after.
+(def- refused-state! ((h int) (msg str) (k i64) (bits i64)) -> bool (!io !ffi)
+  (let* ((p (sh-state-tensor-data h k)) (saved (ffi-read-u32 p 0)))
+    (ffi-write-i32 p 0 (u32-to-i32 bits))
+    (check! msg (fx= (sh-state-valid h) 0))
+    (ffi-write-i32 p 0 (u32-to-i32 saved))
+    (check! (cat msg ": restored") (fx= (sh-state-valid h) 1))))
+
+;; Verifies the seeded start, the state checks, BF16 boundary & negative NaNs, and embedding name sensitivity.
 (def- test-state! () -> bool (!io !ffi)
   (let* ((h (sh-state-create))
          (_h (check! "state create" (not (= h 0))))
@@ -304,6 +463,9 @@
          (nm-a (alloc-z! 1 128 "nm-a"))
          (nm-b (alloc-z! 1 128 "nm-b")))
     (check! "initial state valid" (fx= (sh-state-valid h) 1))
+    (check! "tensor sizes that do not match refused"
+            (and (fx= (sh-state-resized h 0 0) 1) (fx= (sh-state-resized h 0 8) 0) (fx= (sh-state-resized h 1 -8) 0)
+                 (fx= (sh-state-resized h 4 4) 0) (fx= (sh-state-resized h 5 4) 0) (fx= (sh-state-resized h 6 4) 0) (fx= (sh-state-resized h 14 4) 0)))
     (check! "adam power[0] == 1.0f" (fx= (ffi-read-u32 pow-p 0) 1065353216))
     (let ((saved (ffi-read-u32 w0-p 0)))
       ;; 0x7f7f7fff = 0x1.fefffep127f (largest FP32 that rounds to finite BF16)
@@ -313,11 +475,20 @@
       (ffi-write-i32 w0-p 0 2139062272)
       (check! "0x1.ffp127f rejected" (fx= (sh-state-valid h) 0))
       (ffi-write-i32 w0-p 0 (u32-to-i32 saved)))
+    ;; 1065353217 is the next binary32 after 1, 3212836864 is -1. Tensors: 0 BF16 and 1 binary32 embeddings, 2 their variance,
+    ;; 3 beta powers, then weight, moment, variance and maximum variance of each layer from 4 on.
+    (refused-state! h "embedding differs from its BF16 copy" 1 1065353216)
+    (refused-state! h "negative embedding variance" 2 3212836864)
+    (refused-state! h "beta power above 1" 3 1065353217)
+    (refused-state! h "infinite moment" 5 2139095040)
+    (refused-state! h "variance above its maximum" 6 1065353216)
+    (refused-state! h "variance above its maximum in the last layer" 14 1065353216)
+    (refused-state! h "negative maximum variance in the last layer" 15 3212836864)
     ;; Negative NaN bit patterns must never wrap rs_bf16 to finite 0x0000
     (check! "rs_bf16(0xffff8000) == 0x7fff"
-            (and (fx= (sh-bf16-u32 4294934528) 32767) (fx= (as-bf16 4294934528) 32767)))
+            (fx= (as-bf16 4294934528) 32767))
     (check! "rs_bf16(0xffffffff) == 0x7fff"
-            (and (fx= (sh-bf16-u32 4294967295) 32767) (fx= (as-bf16 4294967295) 32767)))
+            (fx= (as-bf16 4294967295) 32767))
     ;; Embedding FP32 NaN rejected
     (ffi-write-i32 emb-p 0 2143289344)
     (check! "embedding FP32 NaN rejected" (fx= (sh-state-valid h) 0))
@@ -713,15 +884,12 @@
   (let* ((args (sys-argv))
          (dir (if (fx>= (len args) 2) (nth 1 args) "")))
     (check! "scratch temp dir argument required" (fx> (len dir) 0))
-    (check! "CLI and JSON (rs_config_test)" (fx= (sh-config-test) 1))
-    (print "[PASS] CLI and JSON")
+    (test-config!)
     (test-plan!)
     (test-synthetic-and-ring!)
-    (check! "ALNCKPT integrity (rs_checkpoint_test)" (fx= (sh-checkpoint-test dir) 1))
-    (print "[PASS] ALNCKPT integrity")
+    (test-checkpoint! dir)
     (test-state!)
-    (check! "ALDW parser (rs_shard_test)" (fx= (sh-shard-test dir) 1))
-    (print "[PASS] ALDW parser")
+    (test-shard! dir)
     (test-metrics!)
     (test-report-stats! dir)
     (test-paths! dir)

@@ -5,19 +5,10 @@
  * SHA-256, JSON escaping, manifest serialization/validation, and FIPS digest
  * oracles live in freestanding Typed Alien-S (rt_recsys_e2e_leaves.aln &
  * ext/ml/kernels/rt_ckpt_e2e_leaves.aln). */
-#include <fcntl.h>
-#include <inttypes.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "rt_recsys_e2e_config.h"
 
-typedef struct { const char *name, *dtype; uint32_t rank; uint64_t shape[4]; void *data; size_t bytes; } RsTensor;
 typedef struct { uint32_t h[8]; uint64_t bytes; unsigned char block[64]; } RsCkSha;
+/* One tensor of a checkpoint: spans of its name and dtype in a shared string, shape and size. Data follows in order. */
 typedef struct {
     uint64_t name_off, name_len, dtype_off, dtype_len, rank, shape[4], bytes, has_data;
 } RsCkMetaRec;
@@ -31,7 +22,6 @@ extern int64_t rs_as_sha_add(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t
 extern int64_t rs_as_sha_end(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen, uint8_t *out32, int64_t olen);
 extern int64_t rs_as_ck_selftest_sha(uint8_t *st, int64_t st_len, uint8_t *wbuf, int64_t wlen, uint8_t *out32, int64_t olen);
 extern int64_t rse_as_ck_build_manifest(const uint8_t *metas, int64_t mlen, const uint8_t *strs, int64_t slen, uint8_t *out, int64_t olen);
-extern int64_t rse_as_ck_check_digest(int64_t which, const uint8_t *got, int64_t glen);
 #else
 #error "ext/ml/rt_recsys_e2e_checkpoint.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_ckpt_e2e_leaves.o + rt_recsys_e2e_leaves.o"
 #endif
@@ -46,51 +36,31 @@ static inline void rs_ck_sha_end(RsCkSha *s, unsigned char out[32]) {
     rs_as_sha_end((uint8_t *)s, (int64_t)sizeof(*s), (uint8_t *)w, (int64_t)sizeof(w), out, 32);
 }
 
-static inline char *rs_ck_build_manifest_buf(const RsTensor *tensors, size_t count, size_t *out_len, size_t *out_total) {
-    size_t str_tot = 0, total = 0;
-    for (size_t i = 0; i < count; ++i) {
-        const RsTensor *t = &tensors[i];
-        if (!t->name || !t->dtype || t->rank > 4 || (t->bytes && !t->data) || t->bytes > SIZE_MAX - total) return NULL;
-        size_t nl = strlen(t->name), dl = strlen(t->dtype);
-        if (nl > SIZE_MAX - str_tot || dl > SIZE_MAX - (str_tot + nl)) return NULL;
-        str_tot += nl + dl; total += t->bytes;
-    }
-    if (count > SIZE_MAX / sizeof(RsCkMetaRec) || count > (size_t)INT64_MAX / sizeof(RsCkMetaRec) ||
-        str_tot > (size_t)INT64_MAX) return NULL;
-    RsCkMetaRec *ms = count ? (RsCkMetaRec *)malloc(count * sizeof(*ms)) : NULL;
-    uint8_t *sb = str_tot ? (uint8_t *)malloc(str_tot) : NULL;
-    if ((count && !ms) || (str_tot && !sb)) { free(ms); free(sb); return NULL; }
-    size_t so = 0;
-    for (size_t i = 0; i < count; ++i) {
-        size_t nl = strlen(tensors[i].name), dl = strlen(tensors[i].dtype);
-        if (nl) memcpy(sb + so, tensors[i].name, nl);
-        ms[i].name_off = so; ms[i].name_len = nl; so += nl;
-        if (dl) memcpy(sb + so, tensors[i].dtype, dl);
-        ms[i].dtype_off = so; ms[i].dtype_len = dl; so += dl;
-        ms[i].rank = tensors[i].rank;
-        for (int k = 0; k < 4; ++k) ms[i].shape[k] = tensors[i].shape[k];
-        ms[i].bytes = tensors[i].bytes; ms[i].has_data = tensors[i].data ? 1u : 0u;
-    }
-    if (str_tot > (SIZE_MAX - 64) / 6 || count > (SIZE_MAX - 64 - str_tot * 6) / 192) { free(ms); free(sb); return NULL; }
-    size_t cap = str_tot * 6 + count * 192 + 64;
-    if (cap > (size_t)INT64_MAX) { free(ms); free(sb); return NULL; }
-    char *mbuf = (char *)malloc(cap);
-    uint8_t z = 0;
-    int64_t mlen = mbuf ? rse_as_ck_build_manifest(ms ? (const uint8_t *)ms : &z, (int64_t)(count * sizeof(*ms)),
-                                                   sb ? sb : &z, (int64_t)str_tot, (uint8_t *)mbuf, (int64_t)cap) : -1;
-    free(ms); free(sb);
-    if (mlen < 2) { free(mbuf); return NULL; }
-    *out_len = (size_t)mlen; *out_total = total;
-    return mbuf;
+/* Returns the malloc'd manifest of the tensors, or NULL when one is not valid. */
+static inline char *rs_ck_manifest(const RsCkMetaRec *metas, size_t count, const char *strs, size_t slen, size_t *len) {
+    if (slen > INT64_MAX / 16 || count > INT64_MAX / 512) return NULL;
+    size_t cap = slen * 6 + count * 192 + 64;
+    char *buf = (char *)malloc(cap);
+    int64_t n = buf ? rse_as_ck_build_manifest((const uint8_t *)metas, (int64_t)(count * sizeof(*metas)), (const uint8_t *)strs,
+                                               (int64_t)slen, (uint8_t *)buf, (int64_t)cap) : -1;
+    if (n < 2) { free(buf); return NULL; }
+    *len = (size_t)n;
+    return buf;
 }
 
-static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *tensors, size_t count) {
+/* Saves or loads count tensors, packed without gaps in data. A failed load leaves data as it was. */
+static inline bool rs_checkpoint(const char *path, bool save, const RsCkMetaRec *metas, size_t count,
+                                 const char *strs, size_t slen, void *data) {
     static const unsigned char magic[] = "ALNCKPT\x01";
     unsigned char got[32], digest[32];
     size_t mlen = 0, total = 0;
-    if (!path || !*path || (count && !tensors)) return false;
-    char *mbuf = rs_ck_build_manifest_buf(tensors, count, &mlen, &total);
-    if (!mbuf || mlen > UINT64_MAX / 8 || total > UINT64_MAX / 8 - mlen) { free(mbuf); return false; }
+    if (!path || !*path || !metas || !strs || !data) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (metas[i].bytes > SIZE_MAX / 8 - total) return false;
+        total += metas[i].bytes;
+    }
+    char *mbuf = rs_ck_manifest(metas, count, strs, slen, &mlen);
+    if (!mbuf || mlen > UINT64_MAX / 8 - total) { free(mbuf); return false; }
     char *tmp = NULL; FILE *file = NULL;
     if (save) {
         size_t pn = strlen(path);
@@ -98,14 +68,7 @@ static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *te
         memcpy(tmp, path, pn); memcpy(tmp + pn, ".tmp.XXXXXX", 12);
         int fd = mkstemp(tmp);
         if (fd < 0 || !(file = fdopen(fd, "wb"))) { if (fd >= 0) { close(fd); unlink(tmp); } free(tmp); free(mbuf); return false; }
-    } else {
-        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC); struct stat st;
-        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || !(file = fdopen(fd, "rb"))) {
-            if (fd >= 0) close(fd);
-            free(mbuf);
-            return false;
-        }
-    }
+    } else if (!(file = rs_open_regular(path))) { free(mbuf); return false; }
     RsCkSha sha = rs_ck_sha_init();
     bool ok = save ? (fwrite(magic, 1, 8, file) == 8 && fwrite(mbuf, 1, mlen, file) == mlen)
                    : (fread(got, 1, 8, file) == 8 && memcmp(got, magic, 8) == 0);
@@ -116,17 +79,9 @@ static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *te
     }
     if (ok) rs_ck_sha_add(&sha, mbuf, mlen);
     free(mbuf);
-    unsigned char *stage = NULL;
-    if (ok && save) {
-        for (size_t i = 0; ok && i < count; ++i) if (tensors[i].bytes) {
-            ok = fwrite(tensors[i].data, 1, tensors[i].bytes, file) == tensors[i].bytes;
-            if (ok) rs_ck_sha_add(&sha, tensors[i].data, tensors[i].bytes);
-        }
-    } else if (ok && total) {
-        stage = (unsigned char *)malloc(total);
-        ok = stage && fread(stage, 1, total, file) == total;
-        if (ok) rs_ck_sha_add(&sha, stage, total);
-    }
+    unsigned char *stage = save ? data : ok ? malloc(total ? total : 1) : NULL;
+    if (ok) ok = stage && (save ? fwrite(stage, 1, total, file) : fread(stage, 1, total, file)) == total;
+    if (ok) rs_ck_sha_add(&sha, stage, total);
     if (ok) {
         rs_ck_sha_end(&sha, digest);
         ok = save ? (fwrite(digest, 1, 32, file) == 32 && fflush(file) == 0 && fsync(fileno(file)) == 0)
@@ -134,40 +89,8 @@ static inline bool rs_checkpoint(const char *path, bool save, const RsTensor *te
     }
     if (fclose(file) != 0) ok = false;
     if (save) { if (ok) ok = rename(tmp, path) == 0; if (!ok) unlink(tmp); free(tmp); }
-    else if (ok) { size_t off = 0; for (size_t i = 0; i < count; ++i) { if (tensors[i].bytes) memcpy(tensors[i].data, stage + off, tensors[i].bytes); off += tensors[i].bytes; } }
-    free(stage);
+    else { if (ok) memcpy(data, stage, total); free(stage); }
     return ok;
 }
 
-static inline bool rs_checkpoint_test(const char *dir) {
-    RsCkSha sha; uint32_t wbuf[128]; unsigned char digest[32], src[] = {0, 1, 255}, dst[] = {7, 7, 7};
-    static const unsigned char k112[] = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
-    unsigned char bulk[1003]; memset(bulk, 'a', sizeof bulk);
-    if (!rs_as_ck_selftest_sha((uint8_t *)&sha, (int64_t)sizeof(sha), (uint8_t *)wbuf, (int64_t)sizeof(wbuf), digest, 32) || !dir || !*dir) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 112); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(0, digest, 32)) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, k112, 13); rs_ck_sha_add(&sha, k112 + 13, 77); rs_ck_sha_add(&sha, k112 + 90, 22); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(0, digest, 32)) return false;
-    sha = rs_ck_sha_init(); rs_ck_sha_add(&sha, bulk + 3, 17); rs_ck_sha_add(&sha, bulk + 20, 983); rs_ck_sha_end(&sha, digest); if (!rse_as_ck_check_digest(1, digest, 32)) return false;
-    size_t n = strlen(dir);
-    char *path = (n <= SIZE_MAX - 24) ? (char *)malloc(n + 24) : NULL;
-    if (!path) return false;
-    memcpy(path, dir, n); memcpy(path + n, "/checkpoint-test.XXXXXX", 24);
-    int fd = mkstemp(path);
-    if (fd < 0) { free(path); return false; }
-    RsTensor t = {"test\"\\\n", "u8", 1, {3}, src, sizeof src};
-    bool ok = close(fd) == 0 && rs_checkpoint(path, true, &t, 1);
-    t.data = dst; t.shape[0] = 2;
-    ok = ok && !rs_checkpoint(path, false, &t, 1) && dst[0] == 7 && dst[1] == 7 && dst[2] == 7;
-    t.shape[0] = 3;
-    ok = ok && rs_checkpoint(path, false, &t, 1) && memcmp(src, dst, sizeof src) == 0;
-    if (ok) {
-        FILE *file = fopen(path, "r+b");
-        ok = file && fseek(file, -(long)(sizeof digest + sizeof src), SEEK_END) == 0 && fputc(42, file) != EOF;
-        if (file && fclose(file) != 0) ok = false;
-        memset(dst, 7, sizeof dst);
-        ok = ok && !rs_checkpoint(path, false, &t, 1) && dst[0] == 7 && dst[1] == 7 && dst[2] == 7;
-    }
-    if (unlink(path) != 0) ok = false;
-    free(path);
-    return ok;
-}
 #endif

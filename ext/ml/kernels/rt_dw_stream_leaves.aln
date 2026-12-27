@@ -11,7 +11,7 @@
 ;;;     +32:sparse_offset_dtype(i32) +40:max_sparse_ids(u64) +48:max_uhm_ids(u64)
 ;;;     +56:max_frame_bytes(u64) +64:table_rows(ptr) +72:hash_seed(u64)
 ;;;     +80:mean(ptr) +88:inv_std(ptr)
-;;;   Plan block inside rt_dw_stream (240B starting at input_layout):
+;;;   DwPlan (240B):
 ;;;     +0..+63:input_layout(at[7],bytes) +64..+127:output_layout(at[7],bytes)
 ;;;     +128..+191:stage_layout(at[7],bytes) +192:dense +200:sparse_rows
 ;;;     +208:uhm_rows +216:uhm_cells +224:labels +232:offset_width(u32)
@@ -996,7 +996,7 @@
 ;; ---------------------------------------------------------------------------
 ;; Queue and ring-buffer state machine (pinned DwQueue + DwOutput[2] layout)
 ;; ---------------------------------------------------------------------------
-;; DwQueue (48B starting at rt_dw_stream.produced):
+;; Queue block (48B starting at rt_dw_stream.produced):
 ;;   +0:produced(u64) +8:host_done(u64) +16:published(u64) +24:acquired(u64)
 ;;   +32:input_status(i32) +36:final_status(i32)
 ;;   +40:started(u8) +41:have_producer(u8) +42:have_uploader(u8) +43:stopping(u8)

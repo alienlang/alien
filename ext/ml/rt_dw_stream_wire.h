@@ -70,30 +70,28 @@ static void dw_source_close(void *ctx) {
     free(s);
 }
 
+/* The failed open: closes fd, if any, and sets errno. */
+static rt_dw_source_t dw_source_fail(int fd, int err) {
+    if (fd >= 0) close(fd);
+    errno = err;
+    return (rt_dw_source_t){0};
+}
+
 static rt_dw_source_t dw_source_open(DwSource spec) {
     DwSource *s = malloc(sizeof(*s));
-    if (!s) {
-        if (spec.fd >= 0) close(spec.fd);
-        errno = ENOMEM;
-        return (rt_dw_source_t){0};
-    }
+    if (!s) return dw_source_fail(spec.fd, ENOMEM);
     *s = spec;
     return (rt_dw_source_t){dw_read_batch, (spec.kind == DW_FILE || spec.kind == DW_MEM) ? dw_rewind : NULL,
                             dw_source_close, s};
 }
 
 rt_dw_source_t rt_dw_source_file_open(const char *path) {
-    if (!path) { errno = EINVAL; return (rt_dw_source_t){0}; }
+    if (!path) return dw_source_fail(-1, EINVAL);
     int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return (rt_dw_source_t){0};
     struct stat info;
     int rc = fstat(fd, &info);
-    if (rc || !S_ISREG(info.st_mode) || info.st_size < 0) {
-        int err = rc ? errno : EINVAL;
-        close(fd);
-        errno = err;
-        return (rt_dw_source_t){0};
-    }
+    if (rc || !S_ISREG(info.st_mode) || info.st_size < 0) return dw_source_fail(fd, rc ? errno : EINVAL);
     return dw_source_open((DwSource){.fd = fd, .kind = DW_FILE, .end = info.st_size});
 }
 
@@ -103,16 +101,12 @@ rt_dw_source_t rt_dw_source_fd_open(int fd) {
     int type;
     socklen_t size = sizeof(type);
     bool sock = getsockopt(copy, SOL_SOCKET, SO_TYPE, &type, &size) == 0;
-    if (sock && type != SOCK_STREAM) {
-        close(copy);
-        errno = EINVAL;
-        return (rt_dw_source_t){0};
-    }
+    if (sock && type != SOCK_STREAM) return dw_source_fail(copy, EINVAL);
     return dw_source_open((DwSource){.fd = copy, .kind = sock ? DW_SOCKET : DW_FD});
 }
 
 rt_dw_source_t rt_dw_source_mem_open(const void *buf, size_t len) {
-    if (!dw_fs_mem_open_ok(buf, len)) { errno = EINVAL; return (rt_dw_source_t){0}; }
+    if (!dw_fs_mem_open_ok(buf, len)) return dw_source_fail(-1, EINVAL);
     return dw_source_open((DwSource){.fd = -1, .kind = DW_MEM, .memory = buf, .len = len});
 }
 

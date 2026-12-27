@@ -202,9 +202,10 @@ static bool rs_paths_safe(const RsConfig *c) {
     return !rs_same_path(c->ckpt_save, c->shard) && !rs_same_path(c->ckpt_save, c->spec);
 }
 
-static bool rs_run(const RsConfig *c) {
+/* rs_run and rs_smoke keep their own frames: main needs little stack for a refused option. */
+__attribute__((noinline)) static bool rs_run(const RsConfig *c) {
     double start = rs_time(CLOCK_MONOTONIC);
-    RsEngine e = {0};
+    static RsEngine e;
     const uint32_t endian = 1;
     int64_t rv = c7b_rs_run_validate(c->graph, c->gpu_count, c->steps, c->warmup, *(const unsigned char *)&endian);
     bool paths = rv != 1 && rs_paths_safe(c);
@@ -215,7 +216,9 @@ static bool rs_run(const RsConfig *c) {
         case 3: fputs("invalid or oversized model/batch\n", stderr); return false;
         default: fputs("output paths conflict or telemetry path already exists\n", stderr); return false;
     }
-    FILE *file = c->shard ? rs_shard_open(c->shard) : NULL;
+    memset((unsigned char *)&e + offsetof(RsEngine, api), 0,
+           offsetof(RsEngine, rank) - offsetof(RsEngine, api) + c->gpu_count * sizeof(*e.rank));
+    FILE *file = c->shard ? rs_open_regular(c->shard) : NULL;
     if (c->shard && !file) { fputs("cannot open ALDW shard\n", stderr); return false; }
     double *samples = calloc(c->steps, sizeof(*samples));
     RsInput in;
@@ -234,6 +237,36 @@ static bool rs_run(const RsConfig *c) {
     return ok;
 }
 
+/* Quick pass over the options, JSON, SHA-256, checkpoint and ALDW code, with files in dir. */
+__attribute__((noinline)) static bool rs_smoke(const char *dir) {
+    char *args[] = {"recsys", "--mode=serve", "--gpus", "2,0", "--batch=16"}, path[64];
+    RsConfig c;
+    bool ok = rs_config(5, args, &c) && !c.train && c.gpu_count == 2 && c.batch == 16 &&
+              rs_cfg_json("{\"dense\":64,\"dense_mean\":-1.25e-1}", &c) && c.dense == 64 && c.dense_mean == -0.125f;
+    RsCkSha sha;
+    uint32_t work[128]; /* also the loaded tensor */
+    unsigned char digest[32], src[264];
+    int64_t n = rs_as_shard_build_test_frame(0, src, sizeof(src));
+    if (n <= 0 || n > (int64_t)sizeof(src)) return false;
+    ok = ok && rs_as_ck_selftest_sha((uint8_t *)&sha, sizeof(sha), (uint8_t *)work, sizeof(work), digest, 32);
+    const RsCkMetaRec t = {.name_len = 1, .dtype_off = 1, .dtype_len = 2, .rank = 1, .shape = {264}, .bytes = 264, .has_data = 1};
+    snprintf(path, sizeof(path), "%s/smoke", dir);
+    ok = ok && rs_checkpoint(path, true, &t, 1, "xu8", 3, src) && rs_checkpoint(path, false, &t, 1, "xu8", 3, work) &&
+         memcmp(src, work, sizeof(src)) == 0;
+    FILE *f = fopen(path, "wb");
+    ok = f && fwrite(src, 1, (size_t)n, f) == (size_t)n && ok;
+    ok = f && fclose(f) == 0 && ok && (f = rs_open_regular(path));
+    float x[4], lw[12];
+    uint64_t ids[8];
+    if (ok) {
+        ok = rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6) == RS_SHARD_OK &&
+             rse_as_shard_check_test_out((const uint8_t *)x, sizeof(x), (const uint8_t *)ids, sizeof(ids), (const uint8_t *)lw, sizeof(lw)) &&
+             rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6) == RS_SHARD_EOF;
+        ok = fclose(f) == 0 && ok;
+    }
+    return unlink(path) == 0 && ok;
+}
+
 int main(int argc, char **argv) {
     RsConfig c;
     if (argc == 2 && !strcmp(argv[1], "--dump-ptx=bf16")) return fputs(rs_ptx, stdout) == EOF || fflush(stdout) != 0;
@@ -243,7 +276,7 @@ int main(int argc, char **argv) {
     if (c.self_test) {
         char d[] = "/tmp/alien-recsys-e2e.XXXXXX";
         if (!mkdtemp(d)) return 1;
-        bool ok = rs_config_test() && rs_checkpoint_test(d) && rs_shard_test(d);
+        bool ok = rs_smoke(d);
         ok = rmdir(d) == 0 && ok;
         printf("[%s] CPU config/checkpoint/ALDW smoke (full suite: tests/ml/m18_recsys_e2e_ffi_test.aln)\n", ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;

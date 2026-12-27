@@ -5,23 +5,14 @@
  * Header/body validation, count overflow planning, ID unpacking, test-frame
  * generation & output verification live in freestanding Typed Alien-S
  * (rt_recsys_e2e_leaves.aln & ext/ml/kernels/rt_ckpt_e2e_leaves.aln). */
-#include <fcntl.h>
 #include <float.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "rt_recsys_e2e_config.h"
 
 _Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24 &&
                FLT_MAX_EXP == 128, "ALDW requires binary32 floats");
 
-enum { RS_SHARD_HEADER = 120, RS_SHARD_COLUMNS = 7 };
+enum { RS_SHARD_HEADER = 120 };
 typedef enum { RS_SHARD_BAD = -1, RS_SHARD_EOF = 0, RS_SHARD_OK = 1 } RsShardResult;
-#define RS_SHARD_I32 (UINT32_C(1) << 24)
-#define RS_SHARD_MAX_FRAME (UINT64_C(256) * 1024 * 1024)
 
 #ifdef ALIEN_ML_HAVE_W2C_LEAVES
 extern int64_t rs_as_shard_check_hdr(const uint8_t *h, int64_t hlen, const uint8_t *params, int64_t plen, uint8_t *out_meta, int64_t mlen);
@@ -33,15 +24,6 @@ extern int64_t rse_as_shard_check_test_out(const uint8_t *x, int64_t xl, const u
 #else
 #error "ext/ml/rt_recsys_e2e_shard.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_ckpt_e2e_leaves.o + rt_recsys_e2e_leaves.o"
 #endif
-
-static inline FILE *rs_shard_open(const char *path) {
-    if (!path) return NULL;
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    struct stat st;
-    FILE *f = (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) ? fdopen(fd, "rb") : NULL;
-    if (!f && fd >= 0) close(fd);
-    return f;
-}
 
 static inline RsShardResult rs_shard_next(FILE *f, uint32_t batch, uint32_t dense, uint32_t tables,
                                           uint32_t pool, float *x, uint64_t *ids, float *labels, float *weights) {
@@ -75,35 +57,4 @@ static inline RsShardResult rs_shard_next(FILE *f, uint32_t batch, uint32_t dens
     return ok ? RS_SHARD_OK : RS_SHARD_BAD;
 }
 
-static inline bool rs_shard_test(const char *dir) {
-    if (!dir) return false;
-    size_t n = strlen(dir);
-    char *path = (n <= SIZE_MAX - 18) ? (char *)malloc(n + 18) : NULL;
-    if (!path) return false;
-    memcpy(path, dir, n); memcpy(path + n, "/rs-shard-XXXXXX", 17);
-    int fd = mkstemp(path);
-    if (fd < 0) { free(path); return false; }
-    bool ok = close(fd) == 0;
-    for (unsigned tc = 0; ok && tc < 13; ++tc) {
-        unsigned char data[264];
-        int64_t end = rs_as_shard_build_test_frame((int64_t)tc, data, (int64_t)sizeof(data));
-        FILE *f = (end > 0) ? fopen(path, "wb") : NULL;
-        ok = f && fwrite(data, 1, (size_t)end, f) == (size_t)end && (tc != 0 || fwrite(data, 1, (size_t)end, f) == (size_t)end);
-        if (f && fclose(f) != 0) ok = false;
-        if (!ok || !(f = rs_shard_open(path))) { ok = false; break; }
-        float x[4], lw[12]; uint64_t ids[8];
-        RsShardResult got = rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6);
-        ok = got == (tc < 2 ? RS_SHARD_OK : RS_SHARD_BAD);
-        if (got == RS_SHARD_OK && ok) {
-            ok = rse_as_shard_check_test_out((const uint8_t *)x, sizeof(x), (const uint8_t *)ids, sizeof(ids), (const uint8_t *)lw, sizeof(lw)) != 0;
-            if (ok && tc == 0) ok = rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6) == RS_SHARD_OK;
-            if (ok) ok = rs_shard_next(f, 2, 2, 2, 2, x, ids, lw, lw + 6) == RS_SHARD_EOF;
-        }
-        if (fclose(f) != 0) ok = false;
-    }
-    FILE *nr = rs_shard_open(dir); if (nr) { fclose(nr); ok = false; }
-    if (unlink(path) != 0) ok = false;
-    free(path);
-    return ok;
-}
 #endif
