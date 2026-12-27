@@ -1346,6 +1346,44 @@
     (assert-true (f64= (f64-vec-ref (ok-v (la/mat-vec-mul alt (f64-vec-make 32 1.0)) "mv alt") 0) 0.0) "mv alternating stays Ok")
     (assert-err (la/mat-vec-mul alt (f64-vec-set (f64-vec-make 32 1.0) 20 (f64/ 1.0 0.0))) "mv Inf in x")))
 
+;; Verifies thin-shape mat-mul-par overflow/NaN checks, 0-row cols-to-mat fast exit, canonical hypot NaN, and empty-axis guards.
+(def- test-w369a-r2-guards () -> bool
+  (let* ((a1 (lc/make-matrix 16 3 (f64-vec-make 48 1.0e200)))
+         (b1 (lc/make-matrix 3 6000 (f64-vec-make 18000 1.0e200)))
+         (a2 (lc/make-matrix 5000 100 (f64-vec-make 500000 1.0e200)))
+         (b2 (lc/make-matrix 100 7 (f64-vec-make 700 1.0e200)))
+         (a3 (lc/make-matrix 65536 4 (f64-vec-make 262144 1.0e200)))
+         (b3 (lc/make-matrix 4 1 (f64-vec-make 4 1.0e200)))
+         (nan (f64/ 0.0 0.0))
+         (a3n (lc/make-matrix 65536 4 (f64-vec-set (f64-vec-make 262144 1.0) 7 nan)))
+         (b3n (lc/make-matrix 4 1 (f64-vec-make 4 1.0)))
+         (c0 (lc/cols-to-mat (vec) 0 1152921504606846975))
+         (m0 (lc/make-matrix 100000 0 (f64-vec-make 0 0.0)))
+         (mt0 (ok-m (lc/mat-transpose m0) "empty transpose"))
+         (r0 (lc/mat-to-rows m0))
+         (cs0 (lc/mat-to-cols mt0))
+         (snan (bits->f64 9218868437227405313))
+         (pnan (bits->f64 9221120237041090602))
+         (nnan-b (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 8 0) 0 42) 6 248) 7 255))
+         (nnan (f64-vec-ref (bc/unpack-f64-vec-le nnan-b) 0))
+         (cnan-bits (f64->bits (f64/ 0.0 0.0)))
+         (zmul (ok-m (lc/mat-mul (lc/make-matrix 4 0 (f64-vec-make 0 0.0)) (lc/make-matrix 0 5 (f64-vec-make 0 0.0))) "4x0 * 0x5")))
+    (progn
+      (assert-err (lc/mat-mul-par a1 b1) "mat-mul-par 16x3*3x6000 overflow")
+      (assert-err (lc/mat-mul-par a2 b2) "mat-mul-par 5000x100*100x7 overflow")
+      (assert-err (lc/mat-mul-par a3 b3) "mat-mul-par 65536x4*4x1 overflow")
+      (assert-err (lc/mat-mul-par a3n b3n) "mat-mul-par 65536x4*4x1 NaN")
+      (assert-true (and (fx= (lc/matrix-rows c0) 0) (fx= (lc/matrix-cols c0) 1152921504606846975)) "cols-to-mat 0x(2^60-1)")
+      (assert-true (and (fx= (lc/matrix-rows mt0) 0) (fx= (lc/matrix-cols mt0) 100000)) "transpose 100000x0")
+      (assert-true (and (fx= (len r0) 100000) (eq (vec-ref r0 0) (vec-ref r0 1))) "mat-to-rows 100000x0 shares empty vec")
+      (assert-true (and (fx= (len cs0) 100000) (eq (vec-ref cs0 0) (vec-ref cs0 1))) "mat-to-cols 0x100000 shares empty vec")
+      (assert-true (match (lc/mat-norm-inf m0) ((r/Ok v) (f64= v 0.0)) (_ nil)) "mat-norm-inf 100000x0")
+      (assert-true (u64= (f64->bits (lc/f64-hypot snan 0.0)) cnan-bits) "f64-hypot sNaN -> canonical NaN")
+      (assert-true (u64= (f64->bits (lc/f64-hypot pnan 0.0)) cnan-bits) "f64-hypot payload NaN -> canonical NaN")
+      (assert-true (u64= (f64->bits (lc/f64-hypot nnan 0.0)) cnan-bits) "f64-hypot negative NaN -> canonical NaN")
+      (assert-true (and (fx= (lc/matrix-rows zmul) 4) (fx= (lc/matrix-cols zmul) 5) (fx= (f64-vec-len (lc/matrix-data zmul)) 20)) "4x0*0x5")
+      t)))
+
 ;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1379,4 +1417,5 @@
     (test-transpose-shapes 1 1 38)
     (test-matvec-widths 1 70)
     (test-matvec-overflow)
+    (test-w369a-r2-guards)
     "ALL_TESTS_PASSED"))
