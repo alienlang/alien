@@ -148,9 +148,27 @@
       (cfg nil nil (list (extra "POST" "ok" (oa/OaString))) nil nil nil "http://localhost"))))
     (check "extra secret name rejected" (res/err-p (api/mvc-openapi-build
       (cfg nil nil (list (extra "Extra" "PASSWORD_HASH" (oa/OaString))) nil nil nil "http://localhost"))))
+    (check "secrets beyond the first schema field and model"
+      (and (res/err-p (api/mvc-openapi-build (cfg nil nil
+             (list (extra "Safe" "ok" (oa/OaString)) (extra "Extra" "PASSWORD_HASH" (oa/OaString))) nil nil nil "http://localhost")))
+           (res/err-p (api/mvc-openapi-build (cfg nil nil
+             (list (oa/make-oaschema "Extra" "" (list (oa/make-oafield "ok" (oa/OaString) nil nil "")
+                                                       (oa/make-oafield "PASSWORD_HASH" (oa/OaString) nil nil "")))) nil nil nil "http://localhost")))
+           (res/err-p (api/mvc-openapi-build (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil nil
+             (append (models) (list (api/api-model "Other" nil (list "token")))) nil nil nil nil t
+             (list (extra "Extra" "TOKEN" (oa/OaString))))))))
     (check "transitive request schema leak rejected" (res/err-p (api/mvc-openapi-build
       (cfg d out (list (extra "Extra" "nested" (oa/OaRef "Other"))
                   (extra "Other" "nested" (oa/OaRef (cat (post-api-name) "Create")))) nil nil nil "http://localhost"))))
+    (check "a hand-written secret field is in no schema"
+      (let* ((field (lambda ((n str)) -> core/ApiFieldMeta (core/make-apifieldmeta n 'str nil t t t nil)))
+             (model (api/api-model "M" (list (field "title") (field "Pass-Word")) (list "pass_word")))
+             (spec (must (api/mvc-openapi-build (api/make-mvcapicfg "T" "1" "" nil "http://localhost" nil nil
+                     (list model) nil nil nil nil nil nil))))
+             (j (oa/openapi-spec-json spec)))
+        (and (not (has-p j "Pass-Word")) (has-p j "title"))))
+    (check "a dangling extra reference fails validation" (res/err-p (api/mvc-openapi-build
+      (cfg nil nil (list (extra "Extra" "nested" (oa/OaRef "Nowhere"))) nil nil nil "http://localhost"))))
     (check "direct request schema leak rejected" (res/err-p (api/mvc-openapi-build
       (cfg d (list (api/make-apibinding "X" nil nil (oa/ShapeJsonObject (cat (post-api-name) "Update")) 200 "application/json" ""))
         nil nil nil nil "http://localhost"))))))

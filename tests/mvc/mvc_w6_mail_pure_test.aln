@@ -72,6 +72,14 @@
       (let ((ok (and (fx>= c 32) (fx< c 127))) (x (bytes-byte c)))
         (and (equal (mc/mail-sasl-credential-p x) ok) (equal (mc/mail-sasl-credential-p (cat "ab" x)) ok) (sasl-bytes (fx+ c 1))))))
 
+;; Byte b in a header value: printable ASCII only, and in an EHLO domain a space never passes.
+(def- all-header-bytes ((b i64)) -> bool
+  (or (fx= b 256)
+      (and (check (cat "header byte " (str b))
+                  (eq (mc/mail-http-headers-p (list (cons "X-A" (cat "a" (bytes-byte b) "z"))))
+                      (and (fx>= b 32) (fx< b 127))))
+           (all-header-bytes (fx+ b 1)))))
+
 ;; Assert envelope-only Bcc, bounded header folding, sanitized fields and exact JSON round-trip.
 (def main () -> i64
   (let* ((date "Thu, 01 Jan 1970 00:00:00 +0000") (id "<abc@example.com>")
@@ -113,12 +121,33 @@
     (check "unfoldable token" (res/err-p (mc/mail-build (draft "hi" (list (cons "X-A" (repeat "x" 1000 nil)))) "" nil)))
     (check "reserved override" (res/err-p (mc/mail-build (draft "hi" (list (cons "bCc" "bad@example.com"))) "" nil)))
     (check "subject injection" (res/err-p (mc/mail-build (draft "hi\r\nInjected: x" nil) "" nil)))
+    (all-header-bytes 0)
+    (check "header twice in another case" (res/err-p (mc/mail-build (draft "hi" (list (cons "X-A" "1") (cons "x-a" "2"))) "" nil)))
+    (check "EHLO with a space or a control" (and (not (mc/mail-ehlo-domain-p "a b.example"))
+                                                  (not (mc/mail-ehlo-domain-p (cat "a" (bytes-byte 13) "b")))
+                                                  (mc/mail-ehlo-domain-p "mail.example") (mc/mail-ehlo-domain-p "[127.0.0.1]")))
+    (check "SASL DEL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 127)))))
     (check "SASL NUL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 0) "pass"))))
     (check "SASL bytes" (sasl-bytes 0))
     (check "SASL UTF-8" (sasl-utf8 0))
     (check "SASL length" (and (not (mc/mail-sasl-credential-p "")) (mc/mail-sasl-credential-p (repeat "p" 180 nil))
                               (not (mc/mail-sasl-credential-p (repeat "p" 181 nil)))))
     (check "header DEL" (not (mc/mail-http-authorization-p (cat "Bearer test" (bytes-byte 127)))))
+    (check "header names cannot inject"
+      (and (res/err-p (mc/mail-build (draft "hi" (list (cons "X-A: 1" "v"))) "" nil))
+           (res/err-p (mc/mail-build (draft "hi" (list (cons "X A" "v"))) "" nil))
+           (res/err-p (mc/mail-build (draft "hi" (list (cons "X-A\r\nBcc" "v"))) "" nil))
+           (res/err-p (mc/mail-build (draft "hi" (list (cons "Content-Type" "v"))) "" nil))
+           (res/err-p (mc/mail-build (draft "hi" (list (cons "fRoM" "v"))) "" nil))
+           (not (mc/mail-http-headers-p (list (cons "Content-Length" "1"))))
+           (not (mc/mail-http-headers-p (list (cons "Host" "x"))))
+           (not (mc/mail-http-headers-p (list (cons "X-A: 1" "v"))))))
+    (check "EHLO literals"
+      (and (mc/mail-ehlo-domain-p "[IPv6:2001:db8::1]") (mc/mail-ehlo-domain-p "[127.0.0.1]")
+           (not (mc/mail-ehlo-domain-p "[IPv6:a\r\nb]")) (not (mc/mail-ehlo-domain-p "[IPv6:a\rb]"))
+           (not (mc/mail-ehlo-domain-p "[IPv6:a\nb]")) (not (mc/mail-ehlo-domain-p "[IPv6:a b]"))
+           (not (mc/mail-ehlo-domain-p (cat "[IPv6:a" (bytes-byte 0) "b]")))
+           (not (mc/mail-ehlo-domain-p "[127.0.0.1\r\n]"))))
     (check "HTTP override" (not (mc/mail-http-headers-p (list (cons "tRaNsFeR-EnCoDiNg" "chunked")))))
     (check "mixed line endings" (equal (mc/mail-smtp-dot-stuff ".a\r.b\n.c\r\n..d") "..a\r\n..b\r\n..c\r\n...d"))
     (check "empty idempotency key" (res/err-p (mc/mail-build-job-payload "mail" "hello" msg date id "" 3 0)))

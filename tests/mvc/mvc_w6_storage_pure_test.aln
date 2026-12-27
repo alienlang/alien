@@ -26,7 +26,25 @@
 (def- key-cases () -> bool
   (let* ((sha (repeat-str "a" 64 nil)) (gen (sc/storage-generation-id 256)))
     (check "noncanonical namespace" (res/err-p (sc/storage-object-key "../9" sha gen)))
+    (check "separators and dots in a namespace"
+      (and (res/err-p (sc/storage-object-key "t/9" sha gen)) (res/err-p (sc/storage-object-key "t.9" sha gen))
+           (res/err-p (sc/storage-object-key (cat "t" (bytes-byte 92) "9") sha gen))
+           (res/err-p (sc/storage-object-key (cat "t" (bytes-byte 0) "9") sha gen))
+           (res/err-p (sc/storage-object-key "T-9" sha gen)) (res/err-p (sc/storage-object-key "" sha gen))))
+    (check "hash and generation are lowercase hex of exact length"
+      (and (res/err-p (sc/storage-object-key "t-9" (repeat-str "A" 64 nil) gen))
+           (res/err-p (sc/storage-object-key "t-9" (repeat-str "a" 63 nil) gen))
+           (res/err-p (sc/storage-object-key "t-9" (repeat-str "a" 65 nil) gen))
+           (res/err-p (sc/storage-object-key "t-9" sha (repeat-str "a" 15 nil)))
+           (res/err-p (sc/storage-object-key "t-9" sha (repeat-str "a" 33 nil)))
+           (res/err-p (sc/storage-object-key "t-9" sha (repeat-str "G" 16 nil)))))
     (check "fixed width generation" (equal gen "0000000000000100"))
+    (check "generations differ at every byte"
+      (and (not (equal (sc/storage-generation-id 0) (sc/storage-generation-id 65536)))
+           (not (equal (sc/storage-generation-id 65535) (sc/storage-generation-id 65536)))
+           (not (equal (sc/storage-generation-id 16777215) (sc/storage-generation-id 16777216)))
+           (not (equal (sc/storage-generation-id 4294967295) (sc/storage-generation-id 4294967296)))
+           (equal (sc/storage-generation-id 65536) "0000000000010000")))
     (match (sc/storage-object-key "t-9" sha gen)
       ((res/Err _) (error "valid key rejected"))
       ((res/Ok k)
@@ -36,6 +54,7 @@
          ((res/Err _) (error "quota refused exact fit"))
          ((res/Ok s)
           (check "exclusive memory put" (res/err-p (sc/mem-store-put s k "b")))
+          (check "exclusive with room" (match (sc/mem-store-put (sc/mem-store-new 99) k "foo") ((res/Ok s2) (res/err-p (sc/mem-store-put s2 k "bar"))) (_ nil)))
           (check "delete releases quota" (fx= (sc/memstorepure-total-bytes (sc/mem-store-delete s k)) 0))))))))
 
 ;; Read wire headers case insensitively, including those emitted by the pure attachment response.

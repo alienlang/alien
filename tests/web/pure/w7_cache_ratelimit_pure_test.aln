@@ -7,6 +7,8 @@
 (import result :as res)
 (import web.types :as wt)
 (import web.cache_core :as cc)
+(import web.cache_http :as ch)
+(import web.http_cond :as hc)
 (import web.ratelimit_core :as rlc)
 (import web_unit_helpers :only (chk require-ok))
 
@@ -410,6 +412,7 @@
               (match k-raw ((res/Ok k) (and (fx= (len (rlc/ratekey-id k)) 258) (string-eq-at (rlc/ratekey-id k) 0 "r:"))) (_ nil)))
          (chk "hashed-principal-257"
               (match k-hash ((res/Ok k) (and (fx= (len (rlc/ratekey-id k)) 66) (string-eq-at (rlc/ratekey-id k) 0 "h:"))) (_ nil)))
+         (chk "make tenant 128 and 129" (and (res/ok-p (rlc/rate-key-make (rlc/KeyAnonymous) (repeat-byte 128 120 nil) "a:" "api")) (res/err-p (rlc/rate-key-make (rlc/KeyAnonymous) (repeat-byte 129 120 nil) "a:" "api"))))
          (chk "tenant-129-err" (match k-bad-ten ((res/Err (rlc/RateErrTenant)) t) (_ nil)))
          (chk "make-non-canonical-net-err" (match mk-bad-net ((res/Err (rlc/RateErrId)) t) (_ nil)))
          (chk "make-canonical-net-ok" (res/ok-p mk-ok-net))
@@ -556,6 +559,87 @@
          (chk "rl-429-status" (fx= (wt/webresp-status r429) 429))
          (chk "rl-503-status" (fx= (wt/webresp-status r503) 503)))))
 
+;; Bytes, not just entry count, force eviction, namespace records are charged, a remembered
+;; name returns to the main queue, and one main step spends exactly one use.
+(def- test-cache-bytes-and-queues () -> bool
+  (let* ((cfg (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 10 4096 2400 64 10 2 1000 60000 64))))
+         (ka (cc/make-cachekey "t" "n" "a")) (kb (cc/make-cachekey "t" "n" "b"))
+         (kc (cc/make-cachekey "t" "m" "c"))
+         (big (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg) ka (repeat-byte 2000 97 nil) 60000 100))
+                     kb (repeat-byte 2000 98 nil) 60000 101)))
+         (ns (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg) ka (repeat-byte 1930 97 nil) 60000 100))
+                    kc (repeat-byte 1930 99 nil) 60000 101)))
+         (cfg1 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 4096 512 64 10 2 1000 60000 64))))
+         (g1 (cdr (cc/cache-put (cc/cache-new cfg1) ka "a" 60000 100)))
+         (g2 (cdr (cc/cache-put (cdr (cc/cache-put g1 kb "b" 60000 101)) kc "c" 60000 102)))
+         (g3 (cdr (cc/cache-put g2 ka "a2" 60000 103)))
+         (cfg2 (require-ok (cc/cache-cfg-validate (cc/make-cachecfg 2 8192 256 64 50 2 1000 60000 1))))
+         (m0 (cdr (cc/cache-put (cdr (cc/cache-put (cc/cache-new cfg2) ka "va" 60000 10)) kb "vb" 60000 11)))
+         (m1 (cdr (cc/cache-get (cdr (cc/cache-get m0 ka 12)) kb 13)))
+         (m2 (cdr (cc/cache-put m1 kc "vc" 60000 14)))
+         (m3 (cdr (cc/cache-get (cdr (cc/cache-get (cdr (cc/cache-get m2 ka 15)) ka 16)) ka 17)))
+         (busy (cc/cache-put m3 kc "vc" 60000 18)))
+    (and (chk "bytes force eviction" (and (fx= (cc/cachestats-entries (cc/cache-stats big)) 1)
+                                           (fx<= (cc/cachestats-retained-bytes (cc/cache-stats big)) 4096)
+                                           (match (car (cc/cache-get big ka 102)) ((cc/CacheMiss) t) (_ nil))))
+         (chk "namespace record is charged" (fx= (cc/cachestats-entries (cc/cache-stats ns)) 1))
+         (chk "remembered name returns to main" (and (fx= (cc/cachestats-small-bytes (cc/cache-stats g3)) 74)
+                                                      (match (car (cc/cache-get g3 ka 104)) ((cc/CacheHit v) (equal v "a2")) (_ nil))))
+         (chk "exact retained bytes at the bounds"
+              (let ((run (lambda ((n i64) (v i64)) -> i64
+                           (let* ((c (require-ok (cc/cache-cfg-validate (cc/make-cachecfg n 4096 2048 64 10 1 1000 60000 8))))
+                                  (a (cdr (cc/cache-put (cc/cache-new c) ka (repeat-byte v 120 nil) 1000 100)))
+                                  (b (cc/cache-put a kb (repeat-byte v 120 nil) 1000 101)) (st (cc/cache-stats (cdr b))))
+                             (if (match (car b) ((cc/CachePutOk) t) (_ nil))
+                               (fx+ (fx* (cc/cachestats-entries st) 100000) (cc/cachestats-retained-bytes st)) 0)))))
+                (and (fx= (run 1 32) 100216) (fx= (run 4 2000) 102184) (fx= (run 4 32) 200264))))
+         (chk "one step drops potential by one" (and (match (car busy) ((cc/CachePutBusy) t) (_ nil))
+                                                      (fx= (cc/cache-potential (cdr busy)) (fx- (cc/cache-potential m3) 1)))))))
+
+;; HTTP keys keep every part apart, and HEAD may hit only a route certified as equivalent to GET.
+(def- test-http-cache-key () -> bool
+  (let* ((inv (list (hc/make-routekey "GET" "/public/items") (hc/make-routekey "GET" "/plain")))
+         (plan (require-ok (ch/response-cache-validate
+                 (ch/make-responsecachecfg (ch/CacheShared) "pub" "https" 60000 (list "Accept-Language") nil 2048 nil
+                   (list (ch/make-cacheroute "/public" t) (ch/make-cacheroute "/plain" nil)) "" nil) inv 4096)))
+         (env (wt/make-reqenv 0 0 "" nil "" ""))
+         (rq (lambda ((m str) (path str) (q str) (hs (list (pair str str)))) -> wt/WebReq
+               (wt/make-webreq (wt/ProtoH1) m path q "ex.test" (cons (cons "host" "ex.test") hs) #() (wt/ReqEmpty) "" "" 0 "")))
+         (key (lambda ((r wt/WebReq)) -> str (let ((k (ch/response-cache-lookup-key plan r env)))
+                                               (if (null k) "" (cc/cache-key-encode k))))))
+    (and (chk "repeated vary lines differ from one joined line"
+              (not (equal (key (rq "GET" "/public/items" "a=1" (list (cons "accept-language" "en") (cons "accept-language" "fr"))))
+                          (key (rq "GET" "/public/items" "a=1" (list (cons "accept-language" "en, fr")))))))
+         (chk "path and query borders"
+              (not (equal (key (rq "GET" "/public/items" "a" nil)) (key (rq "GET" "/public/item" "sa" nil)))))
+         (chk "path alone and query alone"
+              (and (not (equal (key (rq "GET" "/public/items" "a=1" nil)) (key (rq "GET" "/public/other" "a=1" nil))))
+                   (not (equal (key (rq "GET" "/public/items" "a=1" nil)) (key (rq "GET" "/public/items" "a=2" nil))))))
+         (chk "private key parts stay apart"
+              (let* ((mk (lambda ((scheme str) (realm str) (scope str)) -> ch/ResponseCachePlan
+                           (require-ok (ch/response-cache-validate
+                             (ch/make-responsecachecfg (ch/CachePerPrincipal) "pp" scheme 60000 nil nil 2048 nil
+                               (list (ch/make-cacheroute "/public" t)) realm
+                               (lambda ((_r wt/WebReq) (_e wt/ReqEnv)) -> (? str) scope)) inv 4096))))
+                     (k (lambda ((pl ch/ResponseCachePlan) (r wt/WebReq) (who str) (ten str)) -> str
+                          (let ((x (ch/response-cache-lookup-key pl r (wt/make-reqenv 0 0 "" t who ten))))
+                            (if (null x) "" (cc/cache-key-encode x)))))
+                     (base (mk "https" "r1" "read")) (r (rq "GET" "/public/items" "" nil))
+                     (h2 (wt/make-webreq (wt/ProtoH2) "GET" "/public/items" "" "ex.test" nil #() (wt/ReqEmpty) "" "" 0 ""))
+                     (other-host (wt/make-webreq (wt/ProtoH1) "GET" "/public/items" "" "other.test" nil #() (wt/ReqEmpty) "" "" 0 ""))
+                     (a (k base r "alice" "t1")))
+                (and (not (equal a ""))
+                     (not (equal a (k base r "bob" "t1"))) (not (equal a (k base r "alice" "t2")))
+                     (not (equal a (k (mk "https" "r2" "read") r "alice" "t1")))
+                     (not (equal a (k (mk "https" "r1" "write") r "alice" "t1")))
+                     (not (equal a (k (mk "http" "r1" "read") r "alice" "t1")))
+                     (not (equal a (k base h2 "alice" "t1"))) (not (equal a (k base other-host "alice" "t1")))
+                     (not (equal a (key r))))))
+         (chk "HEAD only where certified"
+              (and (not (equal (key (rq "HEAD" "/public/items" "" nil)) ""))
+                   (equal (key (rq "HEAD" "/plain" "" nil)) "")
+                   (equal (key (rq "POST" "/public/items" "" nil)) ""))))))
+
 ;; Main entrypoint returning 0 on success.
 (def main () -> i64
   (and (test-cache-key-codec)
@@ -569,5 +653,5 @@
        (test-rate-key-derivation)
        (test-rate-table-isolation-and-caps)
        (test-rate-migration-domination-and-min-shards)
-       (test-rate-headers))
+       (test-rate-headers) (test-http-cache-key) (test-cache-bytes-and-queues))
   0)

@@ -178,7 +178,25 @@
          (chk "family 15 stream_events_total" (has-p prom "# TYPE mvc_stream_events_total counter"))
          (chk "family 16 dropped_events_total" (has-p prom "mvc_telemetry_dropped_events_total 3"))
          (chk "unknown queues collapsed to __other__" (has-p prom "queue=\"__other__\""))
-         (chk "rogue queue absent" (not (has-p prom "rogue-queue-"))))))))
+         (chk "rogue queue absent" (not (has-p prom "rogue-queue-")))
+         (chk "unknown labels make no series" (not (or (has-p prom "unknown-reason") (has-p prom "bogus")))))))))
+
+;; Record n routes straight into the registry, all with one method and status.
+(def- flood-registry ((reg otel/OtelRegistry) (i i64) (n i64)) -> otel/OtelRegistry
+  (if (fx>= i n) reg (flood-registry (otel/otel-record-req reg (cat "/r" (str i)) "GET" "2xx" 1) (fx+ i 1) n)))
+
+;; The thirty-third queue is not registered, an unknown job outcome makes no series, and the registry
+;; keeps 2,048 series of its own plus the one overflow series this flood earns.
+(def- test-cardinality-edges () -> bool
+  (let* ((cfg0 (tc/telemetry-default-cfg "edge" (tc/MetricsAuthBearer (rep-str "a" 32))))
+         (cfg (tc/telemetrycfg-with-registered-queues cfg0 (make-queues 0 33 nil)))
+         (s1 (tc/telemetry-set-job-depth (tc/telemetry-state-new cfg #()) "q32" 1))
+         (s2 (tc/telemetry-record-job-run s1 "q0" "bogus-outcome"))
+         (prom (tc/telemetry-render-prometheus s2)))
+    (and (chk "queue 33 collapsed" (and (has-p prom "queue=\"__other__\"") (not (has-p prom "\"q32\""))))
+         (chk "unknown outcome absent" (not (has-p prom "bogus-outcome")))
+         (chk "2048 series plus one overflow"
+              (fx= (len (otel/otelregistry-req-counts (flood-registry (otel/otel-registry-new) 0 2100))) 2049)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Bucket Latency Quantiles (p50 / p95 / p99)
@@ -532,7 +550,7 @@
 (def main () -> i64
   (if (and (test-router-docs)
            (test-normalization)
-           (test-cardinality-flood)
+           (test-cardinality-flood) (test-cardinality-edges)
            (test-quantiles)
            (test-cfg-validate)
            (test-peer-and-headers)
