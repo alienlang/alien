@@ -5,7 +5,13 @@
   (export swift-to-q4 swift-scroll-mount-ext swift-scroll-jump-core
           swift-enqueue-tail swift-simple-dispatch kt-scroll-mount-pair
           kt-scroll-jump-methods kt-slide-spec rt-binop-call rt-strop-call rt-prim-call
-          native-struct-tag take-strs kt-opt-params kt-opt-args)
+          native-struct-tag take-strs kt-opt-params kt-opt-args spaces hex-digits)
+
+  ;; Pack the lowercase hex digits of the low byte in little-endian order.
+  (def hex-digits ((b i64)) -> i64
+    (let ((digits "0123456789abcdef"))
+      (fxor (byte digits (fxand (fxshr b 4) 15))
+            (fxshl (byte digits (fxand b 15)) 8))))
 
   ;; Build a string of n ASCII spaces in O(n).
   (def- spaces-sb ((n i64) (sb !strbuf)) -> str
@@ -13,47 +19,65 @@
       (spaces-sb (fx- n 1) (strbuf-push-byte! sb 32))))
 
   ;; Return a string of n spaces for exact parameterized template alignment.
-  (def- spaces ((n i64)) -> str
-    (spaces-sb n (strbuf-new (if (fx> n 0) n 1))))
+  (def spaces ((n i64)) -> str
+    (if (fx<= n 0) "" (spaces-sb n (strbuf-new n))))
 
   ;; Format a checked 59-bit runtime helper call for a non-equality binop (pre is "" or "try "); "" if unknown.
   (def rt-binop-call ((op str) (pre str) (r str) (a str) (b str)) -> str
-    (cond ((equal op "+") (cat pre r ".mobAdd(" a ", " b ")")) ((equal op "-") (cat pre r ".mobSub(" a ", " b ")"))
-      ((equal op "*") (cat pre r ".mobMul(" a ", " b ")")) ((equal op "/") (cat pre r ".mobDiv(" a ", " b ")"))
-      ((equal op "%") (cat pre r ".mobMod(" a ", " b ")")) ((equal op "shl") (cat pre r ".mobShl(" a ", " b ")"))
-      ((equal op "shr-a") (cat pre r ".mobShrArith(" a ", " b ")"))
-      ((equal op "shr-l") (cat pre r ".mobShrLog(" a ", " b ")"))
-      ((equal op "bit-and") (cat pre r ".mobBit(0, " a ", " b ")"))
-      ((equal op "bit-or") (cat pre r ".mobBit(1, " a ", " b ")"))
-      ((equal op "bit-xor") (cat pre r ".mobBit(2, " a ", " b ")"))
-      ((equal op "<") (cat pre r ".mobCmp(0, " a ", " b ")")) ((equal op "<=") (cat pre r ".mobCmp(1, " a ", " b ")"))
-      ((equal op ">") (cat pre r ".mobCmp(2, " a ", " b ")")) ((equal op ">=") (cat pre r ".mobCmp(3, " a ", " b ")"))
-      (t "")))
+    (let ((head (cond ((equal op "+") ".mobAdd(") ((equal op "-") ".mobSub(")
+                  ((equal op "*") ".mobMul(") ((equal op "/") ".mobDiv(")
+                  ((equal op "%") ".mobMod(") ((equal op "shl") ".mobShl(")
+                  ((equal op "shr-a") ".mobShrArith(") ((equal op "shr-l") ".mobShrLog(")
+                  ((equal op "bit-and") ".mobBit(0, ") ((equal op "bit-or") ".mobBit(1, ") ((equal op "bit-xor") ".mobBit(2, ")
+                  ((equal op "<") ".mobCmp(0, ") ((equal op "<=") ".mobCmp(1, ")
+                  ((equal op ">") ".mobCmp(2, ") ((equal op ">=") ".mobCmp(3, ")
+                  (t ""))))
+      (if (equal head "") "" (cat pre r head a ", " b ")"))))
 
-  ;; Format a runtime string helper call over lowered operands xs (pre is "" or "try "); "" if unknown.
+  ;; Format a call from its method prefix and the number of operands it owns.
+  (def- rt-call ((head str) (arity i64) (pre str) (r str) (xs (list str))) -> str
+    (case arity
+      ((1) (cat pre r head (nth 0 xs) ")"))
+      ((2) (cat pre r head (nth 0 xs) ", " (nth 1 xs) ")"))
+      ((3) (cat pre r head (nth 0 xs) ", " (nth 1 xs) ", " (nth 2 xs) ")"))
+      (else "")))
+
+  ;; Select the runtime string helper and its fixed operand count.
+  (def- rt-strop-signature ((op str)) -> (values str i64)
+    (cond ((equal op "byte-len") (values ".strByteLen(" 1))
+      ((equal op "codepoints") (values ".strCodepoints(ctx, " 1))
+      ((equal op "from-int") (values ".strFromInt(ctx, " 1))
+      ((equal op "eq") (values ".strEq(ctx, " 2))
+      ((equal op "cat") (values ".strCat(ctx, " 2))
+      ((equal op "slice") (values ".strSlice(ctx, " 3))
+      (t (values "" 0))))
+
+  ;; Format a runtime string helper call, or return "" for an unknown operation.
   (def rt-strop-call ((op str) (pre str) (r str) (xs (list str))) -> str
-    (cond ((equal op "byte-len") (cat pre r ".strByteLen(" (nth 0 xs) ")"))
-      ((equal op "codepoints") (cat pre r ".strCodepoints(ctx, " (nth 0 xs) ")"))
-      ((equal op "from-int") (cat pre r ".strFromInt(ctx, " (nth 0 xs) ")"))
-      ((equal op "eq") (cat pre r ".strEq(ctx, " (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "cat") (cat pre r ".strCat(ctx, " (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "slice") (cat pre r ".strSlice(ctx, " (nth 0 xs) ", " (nth 1 xs) ", " (nth 2 xs) ")")) (t "")))
+    (bind ((head str) (arity i64)) (rt-strop-signature op)
+      (rt-call head arity pre r xs)))
 
-  ;; Format a shared runtime primitive call (pre is "" or "try "; freeze never throws); "" if not shared.
+  ;; Select the shared runtime primitive and its fixed operand count.
+  (def- rt-prim-signature ((op str)) -> (values str i64)
+    (cond ((equal op "cons") (values ".mkPair(ctx, " 2))
+      ((equal op "car") (values ".car(" 1)) ((equal op "cdr") (values ".cdr(" 1))
+      ((equal op "vec-len") (values ".vecLen(" 1))
+      ((equal op "vec-get") (values ".vecGet(" 2))
+      ((equal op "vec-set") (values ".vecSet(ctx, " 3))
+      ((equal op "vec-push") (values ".vecPush(ctx, " 2))
+      ((equal op "vec-slice") (values ".vecSlice(ctx, " 3))
+      ((equal op "mob-abs") (values ".mobAbs(" 1))
+      ((equal op "mob-min") (values ".mobMin(" 2))
+      ((equal op "mob-max") (values ".mobMax(" 2))
+      ((equal op "mob-clamp") (values ".mobClamp(" 3))
+      ((equal op "make-effect") (values ".mkEffect(ctx, " 2))
+      (t (values "" 0))))
+
+  ;; Emit a shared primitive call. Freeze is non-throwing on both targets.
   (def rt-prim-call ((op str) (pre str) (r str) (xs (list str))) -> str
-    (cond ((equal op "cons") (cat pre r ".mkPair(ctx, " (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "car") (cat pre r ".car(" (nth 0 xs) ")")) ((equal op "cdr") (cat pre r ".cdr(" (nth 0 xs) ")"))
-      ((equal op "vec-len") (cat pre r ".vecLen(" (nth 0 xs) ")"))
-      ((equal op "vec-get") (cat pre r ".vecGet(" (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "vec-set") (cat pre r ".vecSet(ctx, " (nth 0 xs) ", " (nth 1 xs) ", " (nth 2 xs) ")"))
-      ((equal op "vec-push") (cat pre r ".vecPush(ctx, " (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "vec-slice") (cat pre r ".vecSlice(ctx, " (nth 0 xs) ", " (nth 1 xs) ", " (nth 2 xs) ")"))
-      ((equal op "mob-abs") (cat pre r ".mobAbs(" (nth 0 xs) ")"))
-      ((equal op "mob-min") (cat pre r ".mobMin(" (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "mob-max") (cat pre r ".mobMax(" (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "mob-clamp") (cat pre r ".mobClamp(" (nth 0 xs) ", " (nth 1 xs) ", " (nth 2 xs) ")"))
-      ((equal op "make-effect") (cat pre r ".mkEffect(ctx, " (nth 0 xs) ", " (nth 1 xs) ")"))
-      ((equal op "freeze") (cat r ".freeze(" (nth 0 xs) ")")) (t "")))
+    (if (equal op "freeze") (cat r ".freeze(" (nth 0 xs) ")")
+      (bind ((head str) (arity i64)) (rt-prim-signature op)
+        (rt-call head arity pre r xs))))
 
   ;; Swift/Kotlin runtime struct tag ((tid << 16) | cid); reserved event/effect/AMST type ids stay unshifted.
   (def native-struct-tag ((tidx i64) (cid i64)) -> i64

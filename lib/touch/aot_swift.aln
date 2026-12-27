@@ -34,28 +34,26 @@
   ;; Construct an empty Swift string-literal intern pool.
   (def- empty-sw-pool () -> SwStrPool (make-swstrpool nil (map) 0))
   ;; Internal mutable-style lowering state threaded functionally across a function.
-  (struct SwSt (lines (list str)) (indent i64) (next-tmp i64) (strs SwStrPool) (cur-params (list str)) (app-name str))
+  (struct SwSt (lines (list str)) (indent i64) (next-tmp i64) (strs SwStrPool) (cur-params (list str)) (rt str))
   ;; Lowering outcome carrying updated state and Swift value expression.
   (data SwLow (SwOk (st SwSt) (expr str)) (SwErr (code i64) (msg str)))
-  ;; Build indentation string of 2 * n spaces.
-  (def- ind-str ((n i64) (acc str)) -> str (if (fx<= n 0) acc (ind-str (fx- n 1) (cat "  " acc))))
   ;; Append one indented Swift source line.
   (def- emit-ln ((st SwSt) (ln str)) -> SwSt
-    (make-swst (cons (cat (ind-str (swst-indent st) "") ln) (swst-lines st))
-               (swst-indent st) (swst-next-tmp st) (swst-strs st) (swst-cur-params st) (swst-app-name st)))
+    (make-swst (cons (cat (eu/spaces (fx* 2 (swst-indent st))) ln) (swst-lines st))
+               (swst-indent st) (swst-next-tmp st) (swst-strs st) (swst-cur-params st) (swst-rt st)))
   ;; Increment indentation level by 1.
   (def- ind+ ((st SwSt)) -> SwSt
     (make-swst (swst-lines st) (fx+ (swst-indent st) 1) (swst-next-tmp st)
-               (swst-strs st) (swst-cur-params st) (swst-app-name st)))
+               (swst-strs st) (swst-cur-params st) (swst-rt st)))
   ;; Decrement indentation level by 1.
   (def- ind- ((st SwSt)) -> SwSt
     (make-swst (swst-lines st) (fx- (swst-indent st) 1) (swst-next-tmp st)
-               (swst-strs st) (swst-cur-params st) (swst-app-name st)))
+               (swst-strs st) (swst-cur-params st) (swst-rt st)))
   ;; Allocate a fresh Swift temporary variable name.
   (def- fresh-tmp ((st SwSt)) -> (pair SwSt str)
     (let* ((k (swst-next-tmp st)) (nm (cat "_t" (str k)))
            (st1 (make-swst (swst-lines st) (swst-indent st) (fx+ k 1)
-                           (swst-strs st) (swst-cur-params st) (swst-app-name st))))
+                           (swst-strs st) (swst-cur-params st) (swst-rt st))))
       (cons st1 nm)))
   ;; Intern string literal s in module string pool via O(1) map lookup.
   (def- intern-str ((st SwSt) (s str)) -> (pair SwSt i64)
@@ -64,7 +62,7 @@
         (let* ((idx (swstrpool-count sp))
                (sp1 (make-swstrpool (cons s (swstrpool-items sp)) (put imap s idx) (fx+ idx 1)))
                (st1 (make-swst (swst-lines st) (swst-indent st) (swst-next-tmp st)
-                               sp1 (swst-cur-params st) (swst-app-name st))))
+                               sp1 (swst-cur-params st) (swst-rt st))))
           (cons st1 idx)))))
   ;; Look up lexical variable name in env association list.
   (def- env-get ((env (list (pair str str))) (nm str)) -> (? str)
@@ -75,8 +73,8 @@
       (t (join-strs-acc (cdr xs) sep (cons (car xs) (cons sep acc))))))
   ;; Join strings with separator sep in O(1) stack and O(N) time.
   (def- join-strs ((xs (list str)) (sep str)) -> str (join-strs-acc xs sep nil))
-  ;; Prefix helper for <AppName>Runtime references inside emitted code.
-  (def- rt-pfx ((st SwSt)) -> str (cat (swst-app-name st) "Runtime"))
+  ;; Read the cached runtime prefix used across this source file.
+  (def- rt-pfx ((st SwSt)) -> str (swst-rt st))
   ;; True iff e lowers to a pure side-effect-free value safe to inline into args.
   (def- simple-val-expr? ((e fe/MirExpr)) -> bool
     (match e ((fe/MENil) t) ((fe/MEBool _) t) ((fe/MEInt _) t) ((fe/MEVar _) t) ((fe/MEStr _) t) (_ nil)))
@@ -416,7 +414,7 @@
     (let* ((r (rt-pfx st)) (pp (build-fn-params (fe/mirfn-params f) 0 r nil nil nil))
            (sigs (car pp)) (muts (car (cdr pp))) (env (cdr (cdr pp))) (use-loop (has-self-tail? (fe/mirfn-body f)))
            (sig-args (if (null sigs) (cat "_ ctx: " r ".ExecCtx") (cat "_ ctx: " r ".ExecCtx, " (join-strs sigs ", "))))
-           (st0 (make-swst (swst-lines st) 1 0 (swst-strs st) muts (swst-app-name st)))
+           (st0 (make-swst (swst-lines st) 1 0 (swst-strs st) muts (rt-pfx st)))
            (st1 (ind+ (emit-ln st0 (cat "static func fn_" (str (fe/mirfn-fn-idx f))
                                         "(" sig-args ") throws -> " r ".AlienVal {"))))
            (st2 (emit-ln st1 "try ctx.enterFn(); defer { ctx.leaveFn() }"))
@@ -647,7 +645,7 @@ public enum " app-name "ParityMain {
          (match (nc/validate-mir-mod m (nc/swiftemitopts-profile opts) (nc/swiftemitopts-host-policy-mask opts))
            ((nc/ValErr c msg) (SwiftErr c msg))
            ((nc/ValOk)
-            (let ((init-st (make-swst nil 1 0 (empty-sw-pool) nil app-name)))
+            (let ((init-st (make-swst nil 1 0 (empty-sw-pool) nil (cat app-name "Runtime"))))
               (match (lower-all-fns (fe/mirmod-fns m) init-st) ((res/Err ep) (SwiftErr (car ep) (cdr ep)))
                 ((res/Ok st-done)
                  (let* ((hdr (cat "// Generated by AlienTouch Backend #5 (Swift 6 + SwiftUI)\n"

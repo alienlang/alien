@@ -68,12 +68,9 @@
   ;; Result of lowering an ordered argument list (distinguishing early METrap termination).
   (data ArgsRes
     (ArgsOk (st KtSt) (exs (list str)) (sls (list i64))) (ArgsEnded (st KtSt)) (ArgsErr (code i64) (msg str)))
-  ;; Build indentation string of 2*n spaces.
-  (def- spaces-loop ((n i64) (acc (list str))) -> str
-    (if (fx<= n 0) (bytes-concat acc) (spaces-loop (fx- n 1) (cons "  " acc))))
   ;; Append one indented Kotlin source line to st.
   (def- emit-line ((st KtSt) (line str)) -> KtSt
-    (ktst-with-stmts st (cons (cat (spaces-loop (ktst-indent st) nil) line) (ktst-stmts st))))
+    (ktst-with-stmts st (cons (cat (eu/spaces (fx* 2 (ktst-indent st))) line) (ktst-stmts st))))
   ;; Increase indentation level by 1.
   (def- indent+1 ((st KtSt)) -> KtSt (ktst-with-indent st (fx+ (ktst-indent st) 1)))
   ;; Decrease indentation level by 1.
