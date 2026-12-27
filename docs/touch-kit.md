@@ -105,7 +105,7 @@ All measurements come from [`bench/touch/results_touch_kit.json`](../bench/touch
 - **Verified Across All Three Platforms:**
   - Live C11 [`ext/touch/core`](../ext/touch/core/) execution
     ([`render_showcase_gif.aln`](../examples/touch_kit_showcase/render_showcase_gif.aln) `--check`), durable
-    Tier-2 [`data_demo.aln`](../examples/touch_kit_showcase/data_demo.aln) `--self-test`, 26 Pure-Alien Web
+    Tier-2 [`data_demo.aln`](../examples/touch_kit_showcase/data_demo.aln) `--self-test`, 28 Pure-Alien Web
     adapter suites ([`test_web_adapter.aln`](../tests/touch_kit/test_web_adapter.aln)), 8 Pure-Alien
     Standing UI Regression Gate suites
     ([`test_ui_regression.aln`](../tests/touch_kit/test_ui_regression.aln): noisy touch traces, single pure

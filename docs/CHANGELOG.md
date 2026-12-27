@@ -275,6 +275,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   library, not two. No device has run such an APK yet.
 - CUDA launch and strided-copy refusals name the actual problem again, and the m6 and m9 mock-driver suites now run in the CPU test suite.
 
+- **Reused AlienTouch views start out like new ones.** With TouchKit on the web, a photo no longer goes blank at the
+  next update or stays while the next one loads, and an image that fails to load keeps its look, role, test ID, tap
+  action and disabled state. TouchKit icons on Android leave an image view's own name and tag alone, and iOS
+  views get their default border, clipping and picture back after reuse or a removed `chrome:` role. Apps need no changes.
 - **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
   XSAVE and FXSAVE helpers. The boot CPU caches the CPU profile once, after it sets `XCR0`, so a context
   switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and

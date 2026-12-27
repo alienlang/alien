@@ -287,19 +287,16 @@ public final class AndroidViewBackend implements AlienViewBackend {
     @Override public void setRefreshListener(RefreshListener l) { checkUiThread(); refreshListener = l; }
     @Override public void setProfile(int profile) { checkUiThread(); this.profile = profile; }
 
-    /** Configure immutable HTTPS host/exact-path allowlist for Wave 3 IMAGE views. */
     public void setImageHttpsAllowlist(Set<String> hosts, Set<String> exactPaths) {
         checkUiThread();
         imageLoader.setHttpsAllowlist(hosts, exactPaths);
     }
 
-    /** Cancel and free any active post-commit navigation transition overlay (resize/background/teardown). */
     public void cancelNavTransitionOverlay() {
         checkUiThread();
         modalPresenter.cancelNavTransitionOverlay();
     }
 
-    /** Trim cached bitmaps, pooled views, and measure caches in response to onTrimMemory(level). */
     public void onTrimMemory(int level) {
         checkUiThread();
         long plan = TextMeasureCache.scalarOp(6, 11, level, 0, 0, 0);
@@ -313,7 +310,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         trimViewPools(clear);
     }
 
-    /** Shut down background image workers and release all resources on Activity destroy. */
     public void destroy() {
         checkUiThread();
         ThreadPoolExecutor decodeExec;
@@ -532,7 +528,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (clear) drawableIdCache.clear();
     }
 
-    /** Mount a view with its kind-specific callbacks and a fresh record incarnation. */
     @Override
     public void createView(final long id, int kind) {
         checkUiThread();
@@ -1479,7 +1474,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         v.clearFocus();
     }
 
-    /** Apply integer properties on the UI thread, leaving unsupported IDs inert. */
     @Override
     public void setPropInt(long id, int propId, int value) {
         checkUiThread();
@@ -1598,7 +1592,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
         if (op == 12 && inTintedChrome(rec)) chromeDirty = true;
     }
 
-    /** Preserve selection and suppress callbacks while changing the field's input type. */
     private void applyInputType(NodeRecord rec, EditText et, int it) {
         if (et.getInputType() == it) return;
         int s0 = et.getSelectionStart();

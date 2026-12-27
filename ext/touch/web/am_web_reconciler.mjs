@@ -129,7 +129,7 @@ n.b[4]||el.readOnly||(el.amIme=0,el.value=el.amOk);
 OA(el,{inputMode:it-2?"":"numeric",enterKeyHint:IT[5+(p[31]|0)]||"",placeholder:str[101]??"",readOnly:!n.b[4]});
 if((prev?.p[32]|0)-fc)fQ.push([el,fc]);
 }
-if(k===7){const s=str[102]||"";if(/^[\w.-]+(\/[\w.-]+)*$/.test(s)&&!s.includes("..")){const u=this.assetUrl(s);if(el.amSrc!==u)el.src=el.amSrc=u;}el.style.objectFit=["","cover","fill"][p[18]|0]||"contain";}
+if(k===7){const s=str[102]||"",u=/^(?!.*\.\.)[\w.-]+(\/[\w.-]+)*$/.test(s)?this.assetUrl(s):"";if(!el.tkUri&&(el.amSrc||"")!==u)(el.amSrc=u)?el.src=u:el.removeAttribute("src");el.style.objectFit=["","cover","fill"][p[18]|0]||"contain";}
 if(k===8)r.box.style.height=qpx(p[17]|0);
 if(k===9&&n.lw)this.listWindow(n.lw,r,add);
 if(k===12)this.native(n,prev,add,r);
@@ -150,20 +150,20 @@ native(n,prev,add,r){
 const cfg=n.s[109]??"",w=n.f?n.f[2]/16:0,h=n.f?n.f[3]/16:0;
 if(add||!r.nat){
 const nat=(r.nat={mount:++this.gen,bind:++this.gen,scope:new AbortController()}),f=this.registry?.view(n.s[108]),m=nat.mount;
-if(f)try{const i=nat.inst=f.create(n.s[108],{signal:nat.scope.signal,emitEvent:(c,a1,a2,s,ev)=>this.cb.native(n.id,nat,m,c,a1,a2,s,ev)});r.el.appendChild(i.el);i.updateConfig(cfg);i.setFrame(w,h);}catch{this.kill(r,!0);}
+if(f)try{const i=nat.inst=f.create(n.s[108],{signal:nat.scope.signal,emitEvent:(c,a1,a2,s,ev)=>this.cb.native(n.id,nat,m,c,a1,a2,s,ev)});r.el.appendChild(i.el);i.updateConfig(cfg);i.setFrame(w,h);}catch{this.kill(r);}
 return;
 }
 const nat=r.nat,cfgC=(prev?.s[109]??"")!==cfg,i=nat.inst;
 if((prev?.b[18]|0)!==(n.b[18]|0))nat.bind=++this.gen;
-if(i)try{if(cfgC)i.updateConfig(cfg);if(cfgC||""+prev?.f!==""+n.f)i.setFrame(w,h);}catch{this.kill(r,!0);}
+if(i)try{if(cfgC)i.updateConfig(cfg);if(cfgC||""+prev?.f!==""+n.f)i.setFrame(w,h);}catch{this.kill(r);}
 }
-kill(r,d){const nat=r.nat,i=nat.inst;nat.mount=nat.bind=-1;nat.inst=null;nat.scope.abort();if(d)try{i?.destroy();}catch{}r.el.replaceChildren();}
-drop(id,r){this.gestures?.drop(id,r.el);if(r.nat)this.kill(r,!!r.nat.inst);r.el.remove();this.measurer?.unpin(id);this.els.delete(id);}
+kill(r){const nat=r.nat,i=nat.inst;nat.mount=nat.bind=-1;nat.inst=null;nat.scope.abort();try{i?.destroy();}catch{}r.el.replaceChildren();}
+drop(id,r){this.gestures?.drop(id,r.el);if(r.nat)this.kill(r);r.el.remove();this.measurer?.unpin(id);this.els.delete(id);}
 teardown(){for(const[id,r]of[...this.els])this.drop(id,r);for(const l of[...(this.mount.children||[])])if(l!==this.main)l.remove();this.layers=[];this.main.replaceChildren();this.main.className="am-m";this.committed=emptyShadow();}
 sizeL(l,e,sh){const n=sh.nodes.get(e.root),s=e.pres===2,kb=this.vp.kb|0;l.style.bottom=kb?kb+"px":"0";if(s)l.style.height=sheetGeometry(this.vp,n.p[29]|0).height+"px";if(l.firstChild)l.firstChild.style.height=s&&n?.f?qpx(n.f[1]+n.f[3]):"100%";}
 present(sh,reset){
 const m=this.els.get(sh.root)?.el,prev=new Map(this.layers.map((l)=>[l.amK,l])),red=this.red();
-if(m?this.main.firstChild!==m:this.main.firstChild)this.main.replaceChildren(...(m?[m]:[]));
+if(this.main.firstChild!=m)this.main.replaceChildren(...(m?[m]:[]));
 const next=sh.stack.map((e,i)=>{
 const k=lKey(e),tx=txOf(e,sh);let l=prev.get(k);
 if(l)prev.delete(k);else{

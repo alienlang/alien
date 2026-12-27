@@ -224,12 +224,15 @@
       "package android.widget;"
       "import android.content.Context;"
       "import android.content.res.ColorStateList;"
-      "import android.graphics.drawable.ColorDrawable;"
+      "import android.graphics.drawable.*;"
       (block "public class Button extends TextView"
+        "private final Drawable theme;"
+        ;; Like Android, take the padding that a themed background brings.
+        (block "public void setBackground(Drawable d)" "super.setBackground(d);" "if (d == theme) setPadding(9, 9, 9, 9);")
         (block "public Button(Context c)"
           "super(c);"
           "clickable = true;"
-          "bg = new ColorDrawable(0xFF010203);"
+          "bg = theme = new ColorDrawable(0xFF010203);"
           "colors = new ColorStateList(0xFF111111, true);"))))
 
   ;; C11 motion, animation-frame, and pool-reset parity blocks folded into one .rodata fixture.

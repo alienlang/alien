@@ -116,7 +116,7 @@ export function installTouchKitWebAdapter(host, opts = {}) {
 
   const mk = (t) => doc.createElement(t), mkSvg = (t) => doc.createElementNS(SVG_NS, t);
   const revoke = (el) => { if (el?.tkBlob) { try { urlApi.revokeObjectURL(el.tkBlob); } catch {} el.tkBlob = null; } };
-  const bumpImg = (el, uri = "") => { if (!el) return 0; const g = (el.tkSG = (el.tkSG | 0) + 1); el.tkOnErr = null; revoke(el); el.tkUri = uri; el.tkPol = polGen; return g; };
+  const bumpImg = (el, uri = "") => { if (!el) return 0; const g = (el.tkSG = (el.tkSG | 0) + 1); el.onerror = null; revoke(el); if (el.tkUri || uri) { el.removeAttribute("src"); el.amSrc = ""; } el.tkUri = uri; el.tkPol = polGen; return g; };
   const cancelHead = () => { if (headHandle) { timers.clearTimeout(headHandle); headHandle = 0; headDue = Infinity; } };
   const clearTimers = () => { cancelHead(); for (const e of heap.drain()) e.cancelled = true; };
   const schedHead = () => {
@@ -148,21 +148,17 @@ export function installTouchKitWebAdapter(host, opts = {}) {
   };
   const flushImgs = () => { for (const fn of imgQueue.splice(0)) fn(); };
   const swapEl = (r, el) => { if (r.el !== el) { r.el.parentNode?.replaceChild(el, r.el); r.el = el; } return el; };
-  const getImagePlaceholder = (s) => (s?.[107]?.startsWith("icon:") ? s[107] : s?.[102]?.startsWith("icon:") ? s[102] : "icon:sparkles");
+  const firstIcon = (...a) => a.find((x) => x?.startsWith("icon:")), placeholder = (s) => firstIcon(s[107], s[102]) || "icon:sparkles";
 
   function renderIcon(node, r, asset, aria) {
-    const prevEl = r.el, svg = swapEl(r, r.tkSvg || (r.tkImg = r.el, r.tkSvg = mkSvg("svg")));
-    if (prevEl && prevEl !== svg && prevEl.style && svg.style) {
-      for (const k of "position left top width height color opacity zIndex transform".split(" ")) {
-        if (prevEl.style[k] !== undefined) svg.style[k] = prevEl.style[k];
-      }
-    }
+    const svg = swapEl(r, r.tkSvg || (r.tkImg = r.el, r.tkSvg = mkSvg("svg")));
+    for (const k of ["position", "boxSizing", "margin", "padding"]) svg.style[k] = r.tkImg.style[k]; // apply() sets the rest
     svg.dataset.amId = node.id; bumpImg(r.tkImg);
     const name = asset.slice(5), sp = Object.hasOwn(TK_ICONS, name) ? TK_ICONS[name] : null, ch = mkSvg(sp ? "path" : "rect");
-    svg.replaceChildren(); setAttrs(svg, { viewBox: "0 0 24 24", class: "tk-icon" }); svg.dataset.tkIcon = name;
+    setAttrs(svg, { viewBox: "0 0 24 24", class: "tk-icon" }); svg.dataset.tkIcon = name;
     if (sp) {
       delete svg.dataset.tkIconFallback; delete r.tkFallbackAria;
-      setAttrs(svg, { "aria-hidden": aria ? "false" : "true" });
+      svg.setAttribute("aria-hidden", !aria && !Object.keys(node.b || {}).length);
       if (aria) svg.setAttribute("aria-label", aria); else svg.removeAttribute("aria-label");
       setAttrs(ch, sp[1] === ":" ? { d: sp.slice(2), fill: "currentColor", stroke: "none" } : { d: sp });
     } else {
@@ -171,7 +167,7 @@ export function installTouchKitWebAdapter(host, opts = {}) {
       setAttrs(svg, { role: "img", "aria-label": label }); svg.removeAttribute("aria-hidden");
       setAttrs(ch, { x: 4, y: 4, width: 16, height: 16, rx: 2 });
     }
-    svg.appendChild(ch); return svg;
+    svg.replaceChildren(ch); return svg;
   }
 
   function classifyUri(uri) {
@@ -196,12 +192,12 @@ export function installTouchKitWebAdapter(host, opts = {}) {
     const fail = () => {
       if (!live() || !img.isConnected) return false;
       revoke(img);
-      const cs = rec?.committed?.nodes?.get(node.id)?.s || r.tkS || node.s || {};
-      renderIcon(node, r, getImagePlaceholder(cs), cs[103] || "");
+      r.tkBad = 1; // the hook shows the placeholder for the newest node
+      if (rec?.els.has(node.id)) rec.apply(r.tkN); else host.mount.amHook(r.tkN, r);
+      pubOps || syncMode2();
       return true;
     };
-    img.tkOnErr = () => { if (isH) blobs.delete(key); fail(); };
-    if (!img.tkErrBound) { img.tkErrBound = 1; on(img, "error", () => img.tkOnErr?.(), { signal }); }
+    img.onerror = () => { if (isH) blobs.delete(key); fail(); };
     if (!isH) {
       img.src = opts.bundleResolver ? opts.bundleResolver(spec.id) : (opts.bundleBaseUrl || "./assets/") + spec.id + ".png";
       return;
@@ -234,18 +230,17 @@ export function installTouchKitWebAdapter(host, opts = {}) {
   host.mount.amHook = (node, r) => {
     let el = prevHook ? prevHook(node, r) || r.el : r.el;
     const s = node.s || {}, p = node.p || {}, asset = s[102] || "", uri = s[106] || "", ph = s[107] || "";
-    r.tkS = s;
+    r.tkN = node;
     if (node.kind === 7) {
-      const spec = classifyUri(uri), imgEl = r.tkImg || r.el;
-      if (spec) {
+      const spec = !r.tkBad && classifyUri(uri);
+      r.tkBad = 0;
+      const ico = spec ? "" : uri ? placeholder(s) : firstIcon(asset, ph);
+      if (ico) el = renderIcon(node, r, ico, s[103]);
+      else {
         if (r.tkImg) el = swapEl(r, r.tkImg);
         delete r.tkFallbackAria;
-        if (el.tkUri !== uri || el.tkPol !== polGen) loadImg(node, r, el, spec, uri);
-      } else {
-        if (imgEl && (imgEl.tkUri !== uri || imgEl.tkPol !== polGen || !uri)) bumpImg(imgEl, uri);
-        const ico = uri ? getImagePlaceholder(s) : asset.startsWith("icon:") ? asset : ph.startsWith("icon:") ? ph : "";
-        if (ico) el = renderIcon(node, r, ico, s[103]);
-        else { if (r.tkImg) el = swapEl(r, r.tkImg); delete r.tkFallbackAria; el.removeAttribute("src"); }
+        if (!spec) bumpImg(el);
+        else if (el.tkUri !== uri || el.tkPol !== polGen) loadImg(node, r, el, spec, uri);
       }
     }
     const rl = s[104];
@@ -297,7 +292,7 @@ export function installTouchKitWebAdapter(host, opts = {}) {
         const r = rec.els.get(n.id); if (!r) return;
         trackNode(n, r, r.el);
         if (TK_CHROME_ROLES.has(n.s?.[104])) r.el.removeAttribute("role");
-        if (r.tkFallbackAria && r.el?.dataset?.tkIconFallback === "1") setAttrs(r.el, { role: "img", "aria-label": r.tkFallbackAria });
+        if (r.tkFallbackAria) setAttrs(r.el, { role: "img", "aria-label": r.tkFallbackAria });
       },
       present(sh, rst) {
         oP.call(rec, sh, rst);

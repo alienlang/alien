@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tests/touch_kit/test_web_adapter.aln -- Pure-Alien Wave 4 Web Adapter Conformance Suite (27 suites).
+;;; tests/touch_kit/test_web_adapter.aln -- Pure-Alien Wave 4 Web Adapter Conformance Suite (28 suites).
 ;;; Owns every scenario script (as S-expression programs), the mock host/raf/timer/history doubles, all 27
-;;; canonical icon checks, 11 chrome role checks, and every assertion across Suites 1..26 (incl. 3b). The
+;;; canonical icon checks, 11 chrome role checks, and every assertion across Suites 1..27 (incl. 3b). The
 ;;; programs run against the real ext/touch{,_kit}/web modules through the thin tests/touch_kit/web_adapter_shim.mjs.
 
 (import sh :as sh)
@@ -215,7 +215,7 @@
            (def rev-has-b (call revoked includes "blob:tk/1:B"))
            (call ad set-allowed-image-hosts (arr))
            (call (call pending get "https://cdn.example.com/c.png") resolve (blob-ok "C")) (await (flush))
-           (def src-c (get img src)) (def bc-c bc)
+           (def src-c (?? (get img src) null)) (def bc-c bc) ;; neither the refused photo nor the last one
            (call ad set-allowed-image-hosts (arr "cdn.example.com"))
            (def img2 (call doc create-element "img")) (call (get host mount) append-child img2)
            (hook host 2 (obj 106 "https://cdn.example.com/d.png") (obj el img2))
@@ -728,6 +728,64 @@
            (pick a b c)))
     (list (quote caps) (quote (obj slider ^^tk_cap_slider picker ^^tk_cap_picker)))))
 
+;; Suite 27 (reused image nodes): the third of three states must leave the element that a new node with that state gets.
+;; Compare the tag, picture, attributes, data, style and listeners for every sequence, with the real gesture controller
+;; (the mock keeps dataset.testid when its attribute goes, so only the attribute counts).
+;; The last four facts cover an image that fails in its first update, inside a publish and in the nav bar, and a photo in
+;; flight.
+(def- progs-27 () -> (list any)
+  (list
+    (list 's27
+      '(do (def st (fn (s p b) (obj s s p p b b))) (def bad "https://cdn.example.com/bad.png")
+           (def states (arr (st (obj) (obj) (obj)) (st (obj 102 "hero") (obj) (obj 2 9))
+                            (st (obj 102 "hero" 103 "Hero" 104 "image" 105 "t1") (obj 1 287454207 6 16 7 1431655935 12 1) (obj))
+                            (st (obj 102 "icon:heart" 103 "Like" 104 "button" 105 "t2") (obj 8 128 5 64) (obj 2 9 16 7))
+                            (st (obj 102 "icon:pin" 104 "chrome:nav") (obj 11 0) (obj)) (st (obj 102 "icon:zzz" 105 "t3") (obj) (obj 2 9))
+                            (st (obj 106 "bundle://card_1" 104 "link" 105 "t4") (obj 12 1) (obj 15 3))
+                            (st (obj 102 "hero" 106 "bundle://card_2") (obj 9 3 23 512) (obj))
+                            (st (obj 106 bad 103 "Pic" 104 "link" 105 "t5") (obj 11 0 6 16 7 1431655935 1 287454207 12 1) (obj 2 9))
+                            (st (obj 106 bad 107 "icon:zzz" 104 "chrome:nav") (obj) (obj)) (st (obj 106 bad) (obj) (obj 2 9))
+                            (st (obj 106 "https://cdn.example.com/ok.png" 102 "hero" 103 "Ok") (obj) (obj))))
+           (def mk (fn ()
+                     (def dm (mock-dom)) (def doc (get dm doc)) (def win (get dm win)) (def host (std-host doc win))
+                     (put (get host rec) gestures (new ^gesture-controller host (obj timers win)))
+                     (put host ad (install-touch-kit-web-adapter host
+                       (obj doc doc win win allowed-image-hosts (arr "cdn.example.com")
+                            fetch (fn (u) (if (call u includes "ok") (call ^promise resolve (obj ok true blob (fn () (call ^promise resolve (obj tag "ok")))))
+                                              (call ^promise reject (new ^error "404"))))
+                            ^^url (obj create-object-u-r-l (fn (b) (+ "blob:" (get b tag))) revoke-object-u-r-l (fn () undefined)))))
+                     host))
+           (def show (fn (host x first)
+                       (def n (nd 1 7 0 (arr) (get x s) (arr 0 0 320 320))) (put n p (get x p)) (put n b (get x b))
+                       (pub host false (obj root 1 stack (arr) nodes (nmap n)) (arr 1) (if first (arr 1) (arr)) (arr 0) (arr))))
+           (def el-of (fn (host) (get (call (get host rec els) get 1) el)))
+           (def set-only (fn (es) (call (call es filter (fn (a) (and (!== (get a 0) "testid") (get a 1) (=== (str (get a 1)) (get a 1))))) sort)))
+           (def reads (fn (host)
+                        (def e (el-of host))
+                        (json (arr (get e local-name) (or (get e src) "") (=== (get e disabled) true)
+                                   (call (call (call ^array from (get e attrs)) filter (fn (a) (!== (get a 0) "src"))) sort)
+                                   (set-only (call ^object entries (get e dataset))) (set-only (call ^object entries (get e style)))
+                                   (call (call (get e _listeners) map (fn (l) (get l type))) sort) (bool (get e onerror))))))
+           (def runs (arr))
+           (for a states (for b states (for c states (call runs push (obj a a b b c c unused (mk) used (mk))))))
+           (for r runs (show (get r unused) (get r c) true) (show (get r used) (get r a) true)) (await (flush 12))
+           (for r runs (show (get r used) (get r b) false)) (await (flush 12))
+           (for r runs (show (get r used) (get r c) false)) (await (flush 12))
+           (def bad-runs (call runs filter (fn (r) (!== (reads (get r unused)) (reads (get r used))))))
+           (def lone (fn (i) (get (call runs find (fn (r) (=== (get r c) (at states i)))) unused)))
+           (def first-host (mk)) (def real-rec (get first-host rec)) (def real-present (get real-rec present))
+           (put real-rec present (fn (sh rst) (call real-present call real-rec sh rst) (call (el-of first-host) dispatch-event (obj type "error"))))
+           (show first-host (st (obj 106 "bundle://missing" 105 "t6") (obj 11 0) (obj 2 9)) true)
+           (def nav-host (mk)) (def header null) (show nav-host (st (obj 106 bad 104 "chrome:nav") (obj) (obj)) true)
+           (call (get nav-host ad) register-mode2 (obj) (obj set-header-el (fn (e) (set header e)))) (def header0 (get header local-name)) (await (flush 12))
+           (def fly (mk)) (show fly (get states 1) true) (def shown (get (el-of fly) src)) (show fly (get states 11) false)
+           (def in-flight (or (get (el-of fly) src) "")) (show fly (get states 11) false) (def still (or (get (el-of fly) src) "")) (await (flush 12))
+           (obj n (get runs length) bad (get bad-runs length)
+                first (call (call bad-runs slice 0 3) map (fn (r) (arr (get r a) (get r b) (get r c) (reads (get r unused)) (reads (get r used)))))
+                failed (reads (lone 8)) tappable (reads (lone 10)) mounted (reads first-host)
+                nav (arr header0 (get header local-name) (=== header (el-of nav-host)))
+                fly (arr shown in-flight still (get (el-of fly) src)))))))
+
 ;; Concatenate a list of suite-program lists in order.
 (def- concat-all ((xss (list any))) -> (list any)
   (if (null xss) nil (append (car xss) (concat-all (cdr xss)))))
@@ -736,7 +794,7 @@
 (def- program () -> any
   (cons (prog-prelude)
         (concat-all (list (progs-1-2) (progs-3) (progs-4-6) (progs-7-8) (progs-9-10) (progs-11)
-                          (progs-12-15) (progs-16-18) (progs-19-21) (progs-22-23) (progs-24-25) (progs-26)))))
+                          (progs-12-15) (progs-16-18) (progs-19-21) (progs-22-23) (progs-24-25) (progs-26) (progs-27)))))
 
 ;; Verify every Suite 1 icon fact row [name ns localName tkIcon fallback firstChild dLen].
 (def- chk-icons ((xs (vec any)) (i i64)) -> bool
@@ -791,7 +849,7 @@
                 (equal (j/jget-str ri "redirect" "") "error") (equal (j/jget-str ri "credentials" "") "omit")
                 (equal (j/jget-str ri "referrerPolicy" "") "no-referrer") (j/json-null-p (get s2 "srcRedir"))
                 (equal (j/jget-str s2 "srcB1" "") "blob:tk/1:B") (equal (j/jget-str s2 "srcB2" "") "blob:tk/1:B")
-                (jtrue s2 "revHasB") (equal (j/jget-str s2 "srcC" "") "blob:tk/1:B") (fx= (int (get s2 "bcC")) 1)
+                (jtrue s2 "revHasB") (j/json-null-p (get s2 "srcC")) (fx= (int (get s2 "bcC")) 1)
                 (jfalse s2 "discConn") (j/json-null-p (get s2 "srcD")))
            "Suite 2 image URI loader failed")
       (let* ((p2 (pass p1 "2. Image URI loader: bundled default, allowlist, redirect-blocked, in-flight revocation, retained A->B out-of-order swap"))
@@ -984,7 +1042,7 @@
 ;; unified fallback, repaired picker, clamp isolation).
 (def- check-part4 ((doc (map str any)) (p0 i64) (c-sl i64) (c-pk i64)) -> i64 (!io !fs-ro)
   (let* ((s19 (get doc "s19")) (s21 (get doc "s21")) (s22 (get doc "s22"))
-         (s23 (get doc "s23")) (s24 (get doc "s24")) (s25 (get doc "s25")) (s26 (get doc "s26"))
+         (s23 (get doc "s23")) (s24 (get doc "s24")) (s25 (get doc "s25")) (s26 (get doc "s26")) (s27 (get doc "s27"))
          (wsrc (read-file "ext/touch_kit/web/touch_kit_web.mjs")))
     (chk (and (equal (str (at (get s19 "a") 0)) "svg") (equal (str (at (get s19 "a") 1)) "camera")
               (equal (str (at (get s19 "b") 0)) "svg") (equal (str (at (get s19 "b") 1)) "sparkles")
@@ -1026,9 +1084,34 @@
                   (chk (and (ints-eq (get s26 "a") (list 320 1120 960) 0) (ints-eq (get s26 "b") (list 304 960) 0)
                             (ints-eq (get s26 "c") (list 320 800 320) 0))
                        (cat "Suite 26 Mode 2 clamp isolation failed: " (j/encode s26)))
-                  (pass p25 "26. Mode 2 clamp isolation: setHeaderEl preserves feedScrollQ4 & syncCommittedList preserves header state"))))))))))
+                  (check-s27 s27)
+                  (pass (pass p25 "26. Mode 2 clamp isolation: setHeaderEl preserves feedScrollQ4 & syncCommittedList preserves header state")
+                        "27. A reused image node ends up like a new one over 1,728 state sequences: look, label, role, data, listeners"))))))))))
 
-;; Run every scenario through the shared browser bridge and check all 27 results in Alien.
+;; Verify Suite 27: no difference anywhere, then what a failed image keeps, in and out of a publish, and a photo in flight.
+(def- check-s27 ((s27 (map str any))) -> bool
+  (let ((has-all (lambda ((k str) (xs (list str))) -> bool
+                   (let ((got (j/jget-str s27 k "")))
+                     (null (filter-missing got xs)))))
+        (fly (get s27 "fly")) (nav (get s27 "nav")))
+    (chk (and (fx= (int (get s27 "n")) 1728) (fx= (int (get s27 "bad")) 0)
+              (has-all "failed" (list "[\"svg\",\"\",true," "[\"aria-label\",\"Pic\"]" "[\"data-testid\",\"t5\"]" "[\"role\",\"link\"]"
+                                      "[\"border\",\"1px solid" "[\"backgroundColor\",\"rgba(17" "[\"overflow\",\"hidden\"]"
+                                      "[\"position\",\"absolute\"]" "[\"boxSizing\",\"border-box\"]"
+                                      "[\"margin\",\"0\"]" "[\"padding\",\"0\"]" "\"pointerup\""))
+              (has-all "tappable" (list "[\"svg\",\"\",false," "[\"aria-hidden\",\"false\"]" "\"click\""))
+              (has-all "mounted" (list "[\"svg\",\"\",true," "[\"data-testid\",\"t6\"]" "\"click\""))
+              (equal (str (at nav 0)) "img") (equal (str (at nav 1)) "svg") (eq (at nav 2) '__sjson_true)
+              (equal (str (at fly 0)) "./assets/hero") (equal (str (at fly 1)) "") (equal (str (at fly 2)) "")
+              (equal (str (at fly 3)) "blob:ok"))
+         (cat "Suite 27 reused image nodes failed: " (j/encode s27)))))
+
+;; Those of `xs` that `got` lacks.
+(def- filter-missing ((got str) (xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((s/contains got (car xs)) (filter-missing got (cdr xs)))
+    (t (cons (car xs) (filter-missing got (cdr xs))))))
+
+;; Run every scenario through the shared browser bridge and check all 28 results in Alien.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((node (sh/sys-which "node")))
     (if (null node)

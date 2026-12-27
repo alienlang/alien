@@ -13,7 +13,6 @@ enum { AMS_BORDER_W = 0x800, AMS_SHADOW = 0x1000, AMS_RADIUS = 0x2000, AMS_CONTI
        AMS_SYNC = 0x10000 };
 #define CHROME_ID(n) ((n).chromeBits & AMC_ID_MASK)
 
-/* One count-limited cache; name may be nil. */
 static NSCache *newCache(NSUInteger count, NSString *name) {
   NSCache *c = [NSCache new];
   c.countLimit = count;
@@ -77,19 +76,16 @@ static UIImage *sfTemplate(NSString *icon, BOOL burst) {
   return tmpl;
 }
 
-/* photoAssetCache() insert costed by the decoded-bitmap size (w * h * scale^2 * 4 B, >= 1). */
 static void cachePhoto(UIImage *img, NSString *key) {
   int64_t cost = am_uikit_s_img_cost(img.size.width, img.size.height, img.scale);
   [photoAssetCache() setObject:img forKey:key cost:(NSUInteger)cost];
 }
 
-/* iOS 15+ pre-decoded display bitmap off the main thread (falls back to the raw image). */
 static UIImage *preparedForDisplay(UIImage *raw) {
   if (@available(iOS 15.0, *)) return [raw imageByPreparingForDisplay] ?: raw;
   return raw;
 }
 
-/* Bundled JPEG path for key, else its PNG path, else nil. */
 static NSString *bundledPhotoPath(NSString *key) {
   return [[NSBundle mainBundle] pathForResource:key ofType:@"jpg"]
              ?: [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
@@ -185,7 +181,6 @@ static void walkDescendantColors(AMUIKitViewController *vc, UIView *v, UIColor *
   }
 }
 
-/* Tinted chrome color on n itself (images: icons only), else on its subview tree. */
 static void applyTintedChromeColor(AMUIKitViewController *vc, AMUIKitNode *n, UIColor *c) {
   if (setNodeFg(n, c, 1) == 0)
     walkDescendantColors(vc, n.view, c, NO);
@@ -290,23 +285,33 @@ static void restoreTintedChromeSubtree(AMUIKitViewController *vc, AMUIKitNode *n
     walkDescendantColors(vc, n.view, nil, YES);
 }
 
+static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z);
+static void showPlaceholder(AMUIKitViewController *vc, AMUIKitNode *n, UIImageView *iv);
 static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
-  NSString *oldRole = n.chromeRole;
-  int64_t oldBits = n.chromeBits;
+  if (!n.chromeRole) return;
+  int64_t oldBits = n.chromeBits, clips = n->_clips;
   [n.blurView removeFromSuperview];
   n.blurView = nil;
   n.chromeRole = nil;
   n.chromeBits = 0;
   n.chromeTinted = NO;
-  if (!oldRole.length) return;
-  UIView *v = n.view;
-  v.backgroundColor = PS_HAS(n, AM_PROP_BG_RGBA) ? color(PS_VAL(n, AM_PROP_BG_RGBA)) : nil;
-  v.layer.cornerRadius = PS_HAS(n, AM_PROP_RADIUS_Q4) ? pt(PS_VAL(n, AM_PROP_RADIUS_Q4)) : 0.0;
-  v.layer.borderWidth = PS_HAS(n, AM_PROP_BORDER_W_Q4) ? pt(PS_VAL(n, AM_PROP_BORDER_W_Q4)) : 0.0;
-  v.layer.borderColor = PS_HAS(n, AM_PROP_BORDER_RGBA) ? color(PS_VAL(n, AM_PROP_BORDER_RGBA)).CGColor : NULL;
-  v.layer.shadowOpacity = 0.0f;
-  v.layer.shadowRadius = 0.0;
-  v.layer.shadowOffset = CGSizeZero;
+  UIView *v = n.view, *d = unusedLike(v);
+  CALayer *ly = v.layer, *dl = d.layer;
+  v.backgroundColor = PS_HAS(n, AM_PROP_BG_RGBA) ? color(PS_VAL(n, AM_PROP_BG_RGBA)) : d.backgroundColor;
+  if ((oldBits & AMC_ID_MASK) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) { /* show the covered image again */
+    UIImageView *iv = (UIImageView *)v;
+    NSData *s = utf8(n->_source);
+    iv.image = nil;
+    if (s) (void)ui_str((__bridge void *)vc, n.nodeId, n->_sourceProp, s.bytes, (uint16_t)s.length);
+    if (!iv.image) showPlaceholder(vc, n, iv); /* nothing downloaded yet */
+  }
+  v.clipsToBounds = n->_clips = clips != 0;
+  ly.cornerRadius = pt(PS_VAL(n, AM_PROP_RADIUS_Q4));
+  ly.cornerCurve = PS_HAS(n, AM_PROP_RADIUS_Q4) ? kCACornerCurveContinuous : dl.cornerCurve;
+  ly.borderWidth = pt(PS_VAL(n, AM_PROP_BORDER_W_Q4));
+  ly.borderColor = PS_HAS(n, AM_PROP_BORDER_RGBA) ? color(PS_VAL(n, AM_PROP_BORDER_RGBA)).CGColor : dl.borderColor;
+  ly.shadowOpacity = 0; ly.shadowColor = dl.shadowColor;
+  ly.shadowRadius = dl.shadowRadius; ly.shadowOffset = dl.shadowOffset;
   UIColor *ancTint = (oldBits & AMC_TINTED) ? activeTintedChromeColorForNode(n.parent) : nil;
   if (ancTint)
     applyTintedChromeColor(vc, n, ancTint);
@@ -314,15 +319,11 @@ static void clearChromeRole(AMUIKitViewController *vc, AMUIKitNode *n) {
     restoreTintedChromeSubtree(vc, n);
 }
 
-/* role = x of ui_str with UTF-8 bytes (b, bl). */
 static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString *role, const uint8_t *b, uint16_t bl) {
-  BOOL sameRole = (n.chromeRole && [n.chromeRole isEqualToString:role]);
-  if (!sameRole && n.chromeRole.length)
+  if (![n.chromeRole isEqualToString:role]) {
     clearChromeRole(vc, n);
-  n.chromeRole = role;
-  if (!sameRole) {
+    n.chromeRole = role;
     n.chromeBits = am_uikit_s_chrome_bits(b, bl); /* ASCII 8..23 B chrome:* roles only */
-    n.chromeTinted = NO;
   }
   applyChromeStyle(vc, n, vc.overrideUserInterfaceStyle == UIUserInterfaceStyleDark);
   if (CHROME_ID(n) == AMC_ROOT && PS_HAS(n, AM_PROP_BG_RGBA))

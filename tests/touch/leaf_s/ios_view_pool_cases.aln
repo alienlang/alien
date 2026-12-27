@@ -1,0 +1,402 @@
+;;; What a recycled UIKit view looks like, worked out on Linux from the shipped AMUIKitHost source. The statements of
+;;; resetPooledView and ui_create run against a small property store whose defaults were read from unused views on
+;;; iOS 18 and iOS 27 simulators. A used view must end up equal to an unused one, for each pooled kind and property,
+;;; and eight tab changes must keep every VoiceOver element. Each reset statement is then removed, and each known
+;;; fault planted, to show that the checks notice.
+
+(module ios_view_pool_cases
+  (import str :as s)
+  (import ios_leaf_s_common)
+  (export view-pool-check)
+
+  (type Props (map str str))
+  (type Texts (list str))
+  (struct Host (reset str) (create str) (sync str))
+  (struct Stmt (kind i64) (keys Texts) (value str))
+  (struct Run (views (list Props)) (counts (list i64)) (same bool))
+
+  ;; Fold `f` over `xs` from the left.
+  (def- (foldl a b) ((f (fn (b a) b)) (acc b) (xs (list a))) -> b
+    (if (null xs) acc (foldl f (f acc (car xs)) (cdr xs))))
+
+  ;; Apply `f` to each element.
+  (def- (map-list a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (reverse (foldl (lambda ((acc (list b)) (x a)) -> (list b) (cons (f x) acc)) nil xs)))
+
+  ;; Keep the elements `f` accepts.
+  (def- (filter a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+    (reverse (foldl (lambda ((acc (list a)) (x a)) -> (list a) (if (f x) (cons x acc) acc)) nil xs)))
+
+  ;; Join the lists `f` returns.
+  (def- concat-map ((f (fn (str) Texts)) (xs Texts)) -> Texts
+    (foldl (lambda ((acc Texts) (x str)) -> Texts (append acc (f x))) nil xs))
+
+  ;; True when `xs` holds `k`.
+  (def- has-text ((xs Texts) (k str)) -> bool
+    (if (null xs) nil (or (equal (car xs) k) (has-text (cdr xs) k))))
+
+  ;; UIKit's defaults as (property UILabel UIImageView UIView); "-" marks a property the class lacks or never changes.
+  ;; UIKit computes isAccessibilityElement from the text until someone writes it, so no literal can stand for unused.
+  (def- unused-table () -> (list (vec str))
+    (list (vec "alpha" "1" "1" "1") (vec "hidden" "0" "0" "0") (vec "opaque" "1" "1" "1")
+          (vec "clipsToBounds" "0" "0" "0") (vec "userInteractionEnabled" "0" "0" "1")
+          (vec "backgroundColor" "clear" "nil" "nil") (vec "tintColor" "nil" "nil" "nil")
+          (vec "transform" "identity" "identity" "identity") (vec "frame" "zero" "zero" "zero")
+          (vec "tag" "0" "0" "0") (vec "autoresizingMask" "0" "0" "0") (vec "gestureRecognizers" "nil" "nil" "nil")
+          (vec "text" "nil" "-" "-") (vec "numberOfLines" "1" "-" "-") (vec "textColor" "labelColor" "-" "-")
+          (vec "textAlignment" "natural" "-" "-") (vec "font" "system 17" "-" "-") (vec "image" "-" "nil" "-")
+          (vec "contentMode" "-" "scaleToFill" "-")
+          (vec "layer.opaque" "0" "1" "1") (vec "layer.contents" "nil" "nil" "nil")
+          (vec "layer.borderColor" "black" "black" "black") (vec "layer.borderWidth" "0" "0" "0")
+          (vec "layer.cornerRadius" "0" "0" "0") (vec "layer.cornerCurve" "continuous" "continuous" "continuous")
+          (vec "layer.zPosition" "0" "0" "0") (vec "layer.shadowOpacity" "0" "0" "0")
+          (vec "layer.shadowRadius" "3" "3" "3") (vec "layer.shadowOffset" "0 -3" "0 -3" "0 -3")
+          (vec "layer.shadowColor" "black" "black" "black") (vec "layer.shadowPath" "nil" "nil" "nil")
+          (vec "layer.mask" "nil" "nil" "nil") (vec "layer.animations" "none" "none" "none")
+          (vec "isAccessibilityElement" "computed" "computed" "computed")
+          (vec "accessibilityTraits" "staticText" "image" "none") (vec "accessibilityElementsHidden" "0" "0" "0")
+          (vec "accessibilityViewIsModal" "0" "0" "0") (vec "accessibilityLabel" "nil" "nil" "nil")
+          (vec "accessibilityHint" "nil" "nil" "nil") (vec "accessibilityValue" "nil" "nil" "nil")
+          (vec "accessibilityIdentifier" "nil" "nil" "nil")))
+
+  ;; An unused view of pool kind 1 label, 2 image or 3 box.
+  (def- unused ((rows (list (vec str))) (kind i64) (acc Props)) -> Props
+    (if (null rows) acc
+      (let ((v (at (car rows) kind)))
+        (unused (cdr rows) kind (if (equal v "-") acc (put acc (at (car rows) 0) v))))))
+
+  ;; Drop C comments, which may name properties.
+  (def- uncomment ((src str)) -> str
+    (let ((parts (s/split-str src "/*")))
+      (foldl (lambda ((acc str) (p str)) -> str
+               (let ((i (s/index-of p "*/"))) (cat acc (if (fx< i 0) "" (sub p (fx+ i 2) (len p))))))
+             (car parts) (cdr parts))))
+
+  ;; Statements of a C function, without its signature and comments.
+  (def- fn-stmts ((m str) (head str)) -> str
+    (let ((f (c-fn-body m head))) (uncomment (sub f (fx+ (s/index-of f "{") 1) (len f)))))
+
+  ;; Property key of an assignment target on a node's view, or "" for any other target.
+  (def- target-key ((t str)) -> str
+    (cond
+      ((s/contains t ",") "") ;; a declaration
+      ((s/starts-with t "ly.") (cat "layer." (sub t 3 (len t))))
+      ((s/starts-with t "v.layer.") (sub t 2 (len t)))
+      ((s/starts-with t "v.") (sub t 2 (len t)))
+      ((s/starts-with t "((UILabel *)v).") (sub t 15 (len t)))
+      ((s/starts-with t "((UIImageView *)v).") (sub t 19 (len t)))
+      (t "")))
+
+  ;; Keep the nonempty keys of a chained assignment's targets.
+  (def- target-keys ((ts Texts) (acc Texts)) -> Texts
+    (if (or (null ts) (null (cdr ts))) (reverse acc)
+      (let ((k (target-key (car ts)))) (target-keys (cdr ts) (if (equal k "") acc (cons k acc))))))
+
+  ;; Last element of a nonempty list.
+  (def- last-of ((xs Texts)) -> str (if (null (cdr xs)) (car xs) (last-of (cdr xs))))
+
+  ;; One statement, with kind 0 for all pools or the kind its `if (pool == ...)` guard names.
+  (def- parse-stmt ((raw str)) -> Stmt
+    (let* ((t (s/trim raw))
+           (label (s/starts-with t "if (pool == AMP_LABEL) "))
+           (image (s/starts-with t "if (pool == AMP_IMAGE) "))
+           (body (if (or label image) (sub t 23 (len t)) t))
+           (parts (s/split-str body " = ")))
+      (if (equal body "[ly removeAllAnimations]")
+        (make-Stmt 0 (list "layer.animations") "none")
+        (make-Stmt (cond (label 1) (image 2) (t 0)) (target-keys parts nil) (last-of parts)))))
+
+  ;; The assignments of a C function body, in order.
+  (def- stmts ((body str)) -> (list Stmt)
+    (filter (lambda ((x Stmt)) -> bool (not (null (Stmt-keys x))))
+            (map-list parse-stmt (s/split-str (s/replace-all (s/replace-all (uncomment body) "{" ";") "}" ";") ";"))))
+
+  ;; Value of a right-hand side for `kind`: a read of the unused view d or its layer dl, or a literal.
+  (def- value-of ((v str) (kind i64) (d Props)) -> str
+    (cond
+      ((s/contains v " : ") (value-of (last-of (s/split-str v " : ")) kind d)) ;; the node has no such property
+      ((or (s/starts-with v "pt(PS_VAL(n, ") (equal v "clips != 0")) "0")
+      ((s/starts-with v "d.") (get-or d (sub v 2 (len v)) "missing"))
+      ((s/starts-with v "dl.") (get-or d (cat "layer." (sub v 3 (len v))) "missing"))
+      ((or (equal v "nil") (equal v "NULL")) "nil")
+      ((equal v "NO") "0")
+      ((equal v "YES") "1")
+      ((equal v "CGAffineTransformIdentity") "identity")
+      ((equal v "CGRectZero") "zero")
+      ((or (equal v "UIViewAutoresizingNone") (equal v "UIAccessibilityTraitNone")) "0")
+      ((equal v "pool == AMP_BOX") (if (fx= kind 3) "1" "0"))
+      (t v)))
+
+  ;; Store one write. A background decides whether the layer is opaque, a frame is only exact without a transform.
+  (def- store ((st Props) (k str) (v str)) -> Props
+    (cond
+      ((equal k "opaque") (put (put st k v) "layer.opaque" v))
+      ((equal k "backgroundColor")
+       (put (put st k v) "layer.opaque" (if (equal v "clear") "0" (get-or st "opaque" "missing"))))
+      ((and (equal k "frame") (not (equal (get-or st "transform" "") "identity"))) (put st k "skewed"))
+      (t (put st k v))))
+
+  ;; Run statements for `kind`.
+  (def- run-stmts ((xs (list Stmt)) (kind i64) (d Props) (st Props)) -> Props
+    (if (null xs) st
+      (let* ((x (car xs)) (g (Stmt-kind x)) (v (value-of (Stmt-value x) kind d)))
+        (run-stmts (cdr xs) kind d
+          (if (or (fx= g 0) (fx= g kind))
+            (foldl (lambda ((acc Props) (k str)) -> Props (store acc k v)) st (Stmt-keys x))
+            st)))))
+
+  ;; ui_create after the pool pop: the class case, the font, then the node's own accessibility state. A plain view
+  ;; takes its base traits from the view itself.
+  (def- create ((h Host) (kind i64) (d Props) (st Props)) -> Props
+    (let* ((src (Host-create h))
+           (cs (cond ((fx= kind 1) (c-span src "  case 1:" "break;")) ((fx= kind 2) (c-span src "  case 5:" "break;"))
+                     (t "")))
+           (a (run-stmts (stmts (s/replace-all (s/replace-all cs "  case 1:" "") "  case 5:" "")) kind d st))
+           (b (if (and (fx= kind 1) (s/contains src "applyFont(vc, n);")) (put a "font" "node font") a))
+           (traits (if (fx= kind 3) (get-or b "accessibilityTraits" "missing") "by kind")))
+      (if (not (s/contains src "\n  syncAccessibility(n);\n")) b
+        (foldl (lambda ((acc Props) (x Stmt)) -> Props
+                 (foldl (lambda ((m Props) (k str)) -> Props
+                          (put m k (if (equal k "accessibilityTraits") (cat "node " traits) "node")))
+                        acc (Stmt-keys x)))
+               b (stmts (Host-sync h))))))
+
+  ;; Properties whose value differs between two views.
+  (def- diff ((ks Texts) (a Props) (b Props) (acc Texts)) -> Texts
+    (if (null ks) (reverse acc)
+      (let ((k (car ks)))
+        (diff (cdr ks) a b (if (equal (get-or a k "") (get-or b k "")) acc
+                             (cons (cat k " " (get-or a k "") " -> " (get-or b k "")) acc))))))
+
+  ;; Leaks of one kind when the keys in `used` were changed before the view was recycled.
+  (def- leaks ((h Host) (kind i64) (d Props) (used Texts)) -> Texts
+    (let* ((dirty (foldl (lambda ((m Props) (k str)) -> Props (put m k "used")) d used))
+           (st (run-stmts (stmts (Host-reset h)) kind d dirty)))
+      (diff (map-keys d) (create h kind d d) (create h kind d st) nil)))
+
+  ;; Leaks of every kind after each single change and after all of them.
+  (def- all-leaks ((h Host) (kind i64) (acc Texts)) -> Texts
+    (if (fx> kind 3) acc
+      (let* ((d (unused (unused-table) kind (map))) (ks (map-keys d)))
+        (all-leaks h (fx+ kind 1)
+          (append acc (append (leaks h kind d ks)
+                              (concat-map (lambda ((k str)) -> Texts (leaks h kind d (list k))) ks)))))))
+
+  ;; VoiceOver reads a label that UIKit computes from its text or that the node claims, unless something said no.
+  (def- element-p ((v Props)) -> bool
+    (let ((e (get-or v "isAccessibilityElement" ""))) (or (equal e "computed") (equal e "node"))))
+
+  ;; Take five labels from the pool, last in first out, or make new ones; returns (page . pool).
+  (def- page ((h Host) (d Props) (pool (list Props)) (n i64) (acc (list Props))) -> (pair (list Props) (list Props))
+    (if (fx= n 0) (cons acc pool)
+      (page h d (if (null pool) nil (cdr pool)) (fx- n 1)
+            (cons (create h 1 d (if (null pool) d (car pool))) acc))))
+
+  ;; Change tabs `n` times. The new page is built before the old one goes, so the first change still gets new labels.
+  (def- tabs ((h Host) (d Props) (n i64) (pool (list Props)) (r Run)) -> Run
+    (let* ((pp (page h d pool 5 nil)) (now (car pp)) (old (Run-views r))
+           (gone (map-list (lambda ((v Props)) -> Props (run-stmts (stmts (Host-reset h)) 1 d v)) old))
+           (next (make-Run now (cons (fx+ 1 (len (filter element-p now))) (Run-counts r))
+                           (and (Run-same r) (or (null old) (equal now old))))))
+      (if (fx= n 0) next (tabs h d (fx- n 1) (append (reverse gone) (cdr pp)) next))))
+
+  ;; Elements per page over eight tab changes, the application included, and whether all pages dump the same.
+  (def- tab-run ((h Host)) -> Run
+    (tabs h (unused (unused-table) 1 (map)) 8 nil (make-Run nil nil t)))
+
+  ;; True when nothing leaks and all nine pages read alike with six elements.
+  (def- clean-p ((h Host)) -> bool
+    (let ((r (tab-run h)))
+      (and (null (all-leaks h 1 nil)) (Run-same r) (equal (Run-counts r) (list 6 6 6 6 6 6 6 6 6)))))
+
+  ;; Text after the last of the characters in `cs`.
+  (def- after-last ((t str) (cs Texts)) -> str
+    (foldl (lambda ((acc str) (c str)) -> str
+             (let ((i (s/last-index-of acc c))) (if (fx< i 0) acc (sub acc (fx+ i 1) (len acc)))))
+           t cs))
+
+  ;; What an "=" between `l` and `r` assigns to, with or without spaces or an operator; "" when it compares.
+  (def- assigned-to ((l str) (r str)) -> str
+    (let ((end (if (equal l "") "=" (sub l (fx- (len l) 1) (len l)))))
+      (cond
+        ((or (equal r "") (s/contains "=!<>" end)) "")
+        ((s/contains "+-*/|&^%" end) (assigned-to (sub l 0 (fx- (len l) 1)) r))
+        (t (after-last (s/trim-right l) (list " " "\n" "{" ";" ","))))))
+
+  ;; Assigned members of any receiver in `src`, as (receiver . property key).
+  (def- members ((parts Texts) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (null parts) (null (cdr parts))) acc
+      (let* ((t (assigned-to (car parts) (car (cdr parts)))) (i (s/last-index-of t ".")))
+        (members (cdr parts)
+          (if (fx< i 0) acc
+            (let* ((recv (sub t 0 i)) (name (sub t (fx+ i 1) (len t)))
+                   (layer (or (equal recv "ly") (s/ends-with recv ".layer"))))
+              (if (s/contains t "]") acc (cons (cons recv (if layer (cat "layer." name) name)) acc))))))))
+
+  ;; Property keys that `src` assigns on the view `v` or its layer `ly`.
+  (def- written ((src str)) -> Texts
+    (map-list (lambda ((m (pair str str))) -> str (cdr m))
+              (filter (lambda ((m (pair str str))) -> bool (or (equal (car m) "v") (equal (car m) "ly")))
+                      (members (s/split-str src "=") nil))))
+
+  ;; Host writes that could reach a pooled view and that neither the pool nor ui_create puts back, whatever the view is
+  ;; called. Listed are the receivers that are never such a view (records, controllers, gestures, controls, scroll
+  ;; views) and, for views, properties that follow the frame or that only controls, scroll views or the controller have.
+  (def- unowned ((src str)) -> Texts
+    (let* ((others (list "" "*)g)" "UIPasteboard.generalPasteboard" "a" "avc" "b" "body" "c" "cache" "control" "del" "f"
+                         "lbl.layer" "n" "parent" "patched" "pop" "proxy" "q" "s" "sc" "sc.view.bounds)" "sp" "tf" "vc" "wvc"))
+           (ok (append (list "bounds" "center" "rootNodeView" "suppressCallbacks" "suppressAnimations" "enabled"
+                             "delegate" "placeholder" "returnKeyType" "refreshControl" "contentSize"
+                             "preferredFrameRateRange"
+                             "contentInsetAdjustmentBehavior")
+                       (map-list (lambda ((r (vec str))) -> str (at r 0)) (unused-table))))
+           (calls (list "Title:" "TitleColor:" "On:" "DisableActions:" "Object:" "ContentOffset:" "WithArray:"
+                        "WithCapacity:")))
+      (append
+        (map-list (lambda ((m (pair str str))) -> str (cat (car m) "." (cdr m)))
+          (filter (lambda ((m (pair str str))) -> bool (not (or (has-text others (car m)) (has-text ok (cdr m)))))
+                  (members (s/split-str src "=") nil)))
+        (filter (lambda ((c str)) -> bool (not (or (equal c "") (has-text calls c))))
+                (map-list setter-name (cdr (s/split-str src " set")))))))
+
+  ;; "Name:" of a `setName:` message whose text after " set" is `t`, or "" for anything else.
+  (def- setter-name ((t str)) -> str
+    (let* ((i (s/index-of t ":")) (name (if (fx< i 1) "" (sub t 0 (fx+ i 1)))))
+      (if (or (equal name "") (s/contains name " ") (s/contains name "\n") (s/contains name "(")
+              (fx< (at name 0) 65) (fx> (at name 0) 90) (fx> (len name) 40))
+        "" name)))
+
+  ;; What clearChromeRole leaves on a view without own properties after a role changed all that applyChromeStyle writes.
+  ;; The node's own clip comes back by `restores`, the picture by `wrong-pictures`.
+  (def- chrome-leaks ((chrome str) (kind i64) (acc Texts)) -> Texts
+    (if (fx> kind 3) acc
+      (let* ((d (unused (unused-table) kind (map)))
+             (style (filter (lambda ((k str)) -> bool (has d k))
+                            (written (fn-stmts chrome "static void applyChromeStyle("))))
+             (dirty (foldl (lambda ((m Props) (k str)) -> Props (put m k "role")) d style))
+             (clear (fn-stmts chrome "static void clearChromeRole("))
+             (st (run-stmts (stmts clear) kind d dirty)))
+        (chrome-leaks chrome (fx+ kind 1)
+          (append acc (if (null style)
+                        (list "no chrome style found")
+                        (diff (map-keys d) d st nil)))))))
+
+  ;; Statements of clearChromeRole that show the image under chrome:heart_burst again.
+  (def- cover-stmts ((chrome str)) -> Texts
+    (map-list s/trim (s/split-str (c-span (fn-stmts chrome "static void clearChromeRole(")
+                                          "AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) {" "}") ";")))
+
+  ;; The picture after `xs` ran on an image that shows `img`. `src` is the last source: "none", "photo" in the cache, or
+  ;; "download" for an allowed address that is not in the cache or fails, which shows `miss` or, if "", changes nothing.
+  (def- uncover ((xs Texts) (src str) (hold str) (miss str) (img str)) -> str
+    (if (null xs) img
+      (let ((x (car xs)))
+        (uncover (cdr xs) src hold miss
+          (cond
+            ((equal x "iv.image = nil") "nil")
+            ((s/starts-with x "if (s) (void)ui_str(")
+             (cond ((equal src "photo") src) ((and (equal src "download") (not (equal miss ""))) miss) (t img)))
+            ((equal x "if (!iv.image) showPlaceholder(vc, n, iv)") (if (equal img "nil") hold img))
+            ((equal x "showPlaceholder(vc, n, iv)") hold)
+            (t img))))))
+
+  ;; Sources, with and without a placeholder, whose picture differs from that of an image that never had the role.
+  (def- wrong-pictures ((m str) (xs Texts)) -> Texts
+    (let ((fetch (fn-stmts m "static void fetchRemoteImage(")))
+      (concat-map
+        (lambda ((src str)) -> Texts
+          (concat-map
+            (lambda ((hold str)) -> Texts
+              (let* ((after (sub fetch (fx+ (s/index-of fetch "if (cached)") 1) (len fetch)))
+                     (miss (if (s/contains after "showPlaceholder(vc, n, iv)") hold ""))
+                     (got (uncover xs src hold miss "heart")))
+                (if (equal got (if (equal src "photo") src hold)) nil (list (cat src " over " hold " shows " got)))))
+            (list "nil" "placeholder")))
+        (list "none" "photo" "download"))))
+
+  ;; Statements of the image block that could go without a wrong picture.
+  (def- unnoticed-pictures ((m str) (xs Texts)) -> Texts
+    (filter (lambda ((x str)) -> bool
+              (and (or (s/starts-with x "iv.") (s/starts-with x "if ("))
+                   (null (wrong-pictures m (filter (lambda ((y str)) -> bool (not (equal y x))) xs)))))
+            xs))
+
+  ;; Statements that record a node's own clip and last image source, and that show the covered image again.
+  (def- restores ((m str) (chrome str)) -> Texts
+    (let ((clear (c-fn-body chrome "static void clearChromeRole(")) (put-str (c-fn-body m "static int ui_str(")))
+      (append
+        (filter (lambda ((x str)) -> bool (not (s/contains m x)))
+                (list "n.view = v; n->_clips = v.clipsToBounds;" ;; scroll views clip from the start
+                      "v.clipsToBounds = b, n->_clips = x != 0;"))
+        (append
+          (filter (lambda ((x str)) -> bool (not (s/contains put-str x)))
+                  (list "if (r & 8) iv.clipsToBounds = n->_clips = !n.isIcon;"
+                        "    n->_source = x, n->_sourceProp = p;\n"))
+          (filter (lambda ((x str)) -> bool (not (s/contains clear x)))
+                  (list "{\n  if (!n.chromeRole) return;\n" ;; any other role ends here too, on nodes that never had one
+                        "clips = n->_clips;"
+                        "if ((oldBits & AMC_ID_MASK) == AMC_HEART_BURST && n.kind == AM_VIEW_IMAGE) {"
+                        "utf8(n->_source);" "n.nodeId, n->_sourceProp, s.bytes, (uint16_t)s.length);"
+                        "v.clipsToBounds = n->_clips = clips != 0;"))))))
+
+  ;; Replace one unique span of a host function.
+  (def- plant ((h Host) (old str) (new str)) -> Host
+    (make-Host (s/replace-all (Host-reset h) old new) (s/replace-all (Host-create h) old new) (Host-sync h)))
+
+  ;; Faults seen in earlier versions or while writing the reset: (name, old, new).
+  (def- faults () -> (list (vec str))
+    (list (vec "border color" "ly.borderColor = dl.borderColor" "ly.borderColor = NULL")
+          (vec "corner curve" "ly.cornerCurve = dl.cornerCurve" "ly.cornerCurve = kCACornerCurveCircular")
+          (vec "shadow radius" "ly.shadowRadius = dl.shadowRadius" "ly.shadowRadius = 0")
+          (vec "shadow offset" "ly.shadowOffset = dl.shadowOffset" "ly.shadowOffset = CGSizeZero")
+          (vec "shadow color" "ly.shadowColor = dl.shadowColor" "ly.shadowColor = NULL")
+          (vec "opaque off" "v.opaque = d.opaque" "v.opaque = NO")
+          (vec "clear label drawn opaque" "v.opaque = d.opaque; v.backgroundColor = d.backgroundColor;"
+               "v.backgroundColor = d.backgroundColor; v.opaque = d.opaque;")
+          (vec "label background" "v.backgroundColor = d.backgroundColor" "v.backgroundColor = nil")
+          (vec "touch on labels" "v.userInteractionEnabled = d.userInteractionEnabled" "v.userInteractionEnabled = YES")
+          (vec "frame before transform" "v.transform = CGAffineTransformIdentity;" "v.frame = CGRectZero;")
+          (vec "label lines" "((UILabel *)v).numberOfLines = 0;" "")
+          (vec "image fit" "v.contentMode = UIViewContentModeScaleAspectFit;" "")))
+
+  ;; Planted faults and dropped reset statements that the checks fail to notice.
+  (def- survivors ((h Host)) -> Texts
+    (append
+      (filter-names h (faults) nil)
+      (foldl (lambda ((acc Texts) (raw str)) -> Texts
+               (if (or (null (Stmt-keys (parse-stmt raw))) (not (clean-p (plant h (cat raw ";") "")))) acc
+                 (cons (cat "dropped" raw) acc)))
+             nil (s/split-str (Host-reset h) ";"))))
+
+  ;; Names of the faults that change nothing or that leave the host clean.
+  (def- filter-names ((h Host) (fs (list (vec str))) (acc Texts)) -> Texts
+    (if (null fs) acc
+      (let* ((f (car fs)) (bad (plant h (at f 1) (at f 2))))
+        (filter-names h (cdr fs) (if (or (equal bad h) (clean-p bad)) (cons (at f 0) acc) acc)))))
+
+  ;; The reported loss: the pool says a label is no element and ui_create does not correct it.
+  (def- reported ((h Host)) -> (list i64)
+    (reverse (Run-counts (tab-run
+      (plant (plant h "\n  syncAccessibility(n);\n" "\n")
+             "  [ly removeAllAnimations];" "  [ly removeAllAnimations]; v.isAccessibilityElement = NO;")))))
+
+  ;; Check the shipped host `m` and `chrome`; `parts` is every other host source that writes to views. 0 ok, -1 fail.
+  (def view-pool-check ((m str) (chrome str) (parts str)) -> i64 !io
+    (let* ((h (make-Host (fn-stmts m "static void resetPooledView(") (fn-stmts m "static int ui_create(")
+                         (fn-stmts m "static void syncAccessibility(")))
+           (cover (cover-stmts chrome))
+           (bad (append (all-leaks h 1 nil)
+                        (append (append (append (chrome-leaks chrome 1 nil) (restores m chrome))
+                                        (append (wrong-pictures m cover) (unnoticed-pictures m cover)))
+                                (unowned (uncomment (cat m chrome parts))))))
+           (r (tab-run h)) (left (survivors h)) (seen (reported h)))
+      (if (and (null bad) (clean-p h) (null left) (equal seen (list 6 6 1 1 1 1 1 1 1)))
+        (progn (print (cat "[OK] test_ios_leaf_s view pool: 3 kinds x " (str (len (unused-table)))
+                           " properties equal an unused view, 6 elements on 9 pages, "
+                           (str (len (faults))) " planted faults and every dropped reset statement noticed, "
+                           "a cleared role leaves no style and shows the image or its placeholder again"))
+               0)
+        (progn (print-err (cat "[FAIL] view pool: leaks or unowned writes " (str bad) ", elements per page "
+                               (str (reverse (Run-counts r))) ", pages alike " (str (Run-same r)) ", unnoticed faults "
+                               (str left) ", reported loss " (str seen)))
+               -1)))))

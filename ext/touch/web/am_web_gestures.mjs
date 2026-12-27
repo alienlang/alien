@@ -29,10 +29,11 @@ h.mount?.addEventListener?.("click",this.gc,!0);h.mount?.addEventListener?.("poi
 }
 sw(e){const g=this.g,p=pt(e);return g&&dist(g,p)<=48&&(e.detail!==0||p.x||p.y)&&(--g.n||(this.g=0),1);}
 sync(el,id,b){
-el.style.touchAction=inScr(el)?"pan-y":touchActionFor(b[PINCH],b[PAN]);el.style.cursor=b[TAP]||b[DTAP]?"pointer":"";
-const on=(t,f,ps)=>el.addEventListener(t,f,{passive:ps});
-if(b[PINCH]&&!el.amP){el.amP=1;on("touchmove",e=>this.touch(e,id),!1);on("wheel",e=>this.wheel(e,id),!1);}
-if(el.amG)return;el.amG=new Map();
+const k=Object.keys(b).length&&(b[PINCH]?2:1);
+el.style.touchAction=k?inScr(el)?"pan-y":touchActionFor(b[PINCH],b[PAN]):el.dataset.amScr?"pan-y":"";el.style.cursor=b[TAP]||b[DTAP]?"pointer":"";
+if(el.amP===k)return;el.amP=k;el.amC?.abort();if(!k){this.drop(id,el);el.amG=null;return;}
+el.amG||=new Map();const{signal}=el.amC=new AbortController(),on=(t,f,passive)=>el.addEventListener(t,f,{passive,signal});
+if(k>1){on("touchmove",e=>this.touch(e,id),!1);on("wheel",e=>this.wheel(e,id),!1);}
 for(const p of "click,pointerdown:down,pointermove:move,pointerup:up,pointercancel:cancel,lostpointercapture:cancel,touchstart:touch,touchend:touch,touchcancel:touch,change,input".split(",")){const[t,f=t]=p.split(":");on(t,e=>this[f](e,id,el),!0);}
 for(const s of[0,1])on("composition"+(s?"start":"end"),e=>(el.amIme=s)||this.input(e,id,el),!0);
 }
