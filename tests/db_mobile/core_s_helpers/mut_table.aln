@@ -1,0 +1,74 @@
+;;; tests/db_mobile/core_s_helpers/mut_table.aln -- The macro behind the mutant tables of core_s_helpers/core_s_mutants.aln.
+
+(module core_s_helpers.mut_table
+  (export mut-table)
+
+  ;; Macro-time validators and unique substring patcher for fail-closed mutant tables.
+  (def- m-plist-p (xs) (cond ((null xs) t) ((pairp xs) (m-plist-p (cdr xs))) (t nil)))
+  (def- m-str (x) (if (stringp x) x (error "mut-table: expected string")))
+  (def- m-int (x) (if (fixnump x) x (error "mut-table: expected integer")))
+  (def- m-diag (mode suite e s)
+    (if (eq mode ':edge)
+      (cat "[FAIL] core_s " suite " edge " (str e))
+      (cat "[FAIL] core_s " suite " edge " (str e) " step " (str s))))
+  (def- m-patch (anchor old new)
+    (let* ((a (m-str anchor))
+           (o (m-str old))
+           (n (m-str new))
+           (i (string-find a o 0)))
+      (cond
+        ((or (= (len o) 0) (< i 0)) (error (cat "mut-table: patch target missing: " o)))
+        ((>= (string-find a o (+ i 1)) 0) (error (cat "mut-table: ambiguous patch target: " o)))
+        (t (cat (sub a 0 i) n (sub a (+ i (len o)) (len a)))))))
+
+  ;; Expand grouped replacement or :p patch variants under one shared anchor in linear time.
+  (def- m-mut-vars (mode suite anchor patch? vars acc)
+    (if (null vars)
+      acc
+      (let* ((v (car vars))
+             (k (if (and (pairp v) (m-plist-p v)) (len v) 0))
+             (step? (eq mode ':edge-step)))
+        (if (not (= k (+ (if step? 3 2) (if patch? 1 0))))
+          (error "mut-table: invalid variant arity")
+          (let* ((e (m-int (car v)))
+                 (t1 (cdr v))
+                 (s (if step? (m-int (car t1)) 0))
+                 (t2 (if step? (cdr t1) t1))
+                 (aft (if patch? (m-patch anchor (car t2) (car (cdr t2))) (m-str (car t2)))))
+            (m-mut-vars mode suite anchor patch? (cdr vars)
+              (cons (list 'vec anchor aft (m-diag mode suite e s)) acc)))))))
+
+  ;; Expand every row of a mutant table into (vec before after diag) literals; fail closed on bad tag/arity/type.
+  (def- m-mut-rows (mode suite rows acc)
+    (if (null rows)
+      (reverse acc)
+      (let* ((r (car rows))
+             (k (if (and (pairp r) (m-plist-p r)) (len r) 0))
+             (h (if (> k 0) (car r) nil))
+             (t1 (if (> k 0) (cdr r) nil)))
+        (cond
+          ((and (eq h ':raw) (= k 4))
+           (let ((t2 (cdr t1)))
+             (m-mut-rows mode suite (cdr rows)
+               (cons (list 'vec (m-str (car t2)) (m-str (car (cdr t2))) (m-str (car t1))) acc))))
+          ((and (eq h ':p) (>= k 3) (stringp (car t1)))
+           (m-mut-rows mode suite (cdr rows) (m-mut-vars mode suite (car t1) t (cdr t1) acc)))
+          ((and (stringp h) (>= k 2))
+           (m-mut-rows mode suite (cdr rows) (m-mut-vars mode suite h nil t1 acc)))
+          ((and (eq mode ':edge) (= k 3))
+           (m-mut-rows mode suite (cdr rows)
+             (cons (list 'vec (m-str (car t1)) (m-str (car (cdr t1))) (m-diag mode suite (m-int h) 0)) acc)))
+          ((and (eq mode ':edge-step) (= k 4))
+           (let ((t2 (cdr t1)))
+             (m-mut-rows mode suite (cdr rows)
+               (cons (list 'vec (m-str (car t2)) (m-str (car (cdr t2)))
+                           (m-diag mode suite (m-int h) (m-int (car t1)))) acc))))
+          (t (error "mut-table: invalid row tag or arity"))))))
+
+  ;; Compile-time mutant table builder. Mode is :edge or :edge-step; rows are singletons, grouped anchors, :p, or :raw.
+  (defmacro mut-table (mode suite &rest rows)
+    (cond
+      ((not (or (eq mode ':edge) (eq mode ':edge-step))) (error "mut-table: unknown mode"))
+      ((not (and (stringp suite) (> (len suite) 0))) (error "mut-table: suite must be a non-empty string"))
+      ((or (null rows) (not (m-plist-p rows))) (error "mut-table: rows must be a non-empty proper list"))
+      (t (cons 'list (m-mut-rows mode suite rows nil))))))

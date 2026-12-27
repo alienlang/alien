@@ -1,0 +1,351 @@
+;;; tests/touch/tooling/render_gif_video/codec_cases.aln -- Sources of the bounds programs for render_iteration_codec,
+;;; which test_render_iteration_gif_video.aln compiles and runs.
+
+(module render_gif_video.codec_cases
+  (import render_gif_video.support :only (aln-lines! bounds-fn!))
+  (export bounds-codec-gif-src bounds-codec-guard-pins-src bounds-codec-src bounds-codec-tight-gif-src
+          bounds-codec-tight-pal-src bounds-gif-edges-src bounds-palette-edges-src)
+
+  ;; Source part 5: pow-035, palette clamps, quantize, and histogram bounds tests.
+  (def bounds-codec-src () -> str
+    (bounds-fn! "test-codec-pow-hist"
+      ("  (let* ((inf (f64/ 1.0 0.0)) (nan (f64/ 0.0 0.0)) (sm (u8-vec-make 6 255))"
+       "         (maxfix 1152921504606846975) (nbig -1152921504606846970)"
+       "         (wrap5 (fx- maxfix 3))"
+       "         (ls (bits->f64 4503599627370495)) (dm (bits->f64 4503599627370496))"
+       "         (ss (bits->f64 1))"
+       "         (sp2 (i64-vec-from-list '(0 16842496)))"
+       "         (pq-ov (cd/make-palquant (i64-vec-from-list '(0 65280)) sp2 10))"
+       "         (sp4 (i64-vec-from-list '(0 33619712 50331903 33488896)))"
+       "         (pq4 (cd/make-palquant (i64-vec-from-list '(0 16711680 65280 255)) sp4 4))"
+       "         (pq-0 (cd/make-palquant (i64-vec-make 0 0) (i64-vec-make 0 0) 0))"
+       "         (pqr (cd/make-palquant (i64-vec-from-list '(16646144 16711680)) (i64-vec-from-list '(16646144 33488896)) 2))"
+       "         (pqg (cd/make-palquant (i64-vec-from-list '(65024 65280)) (i64-vec-from-list '(65024 16842496)) 2))"
+       "         (pqb (cd/make-palquant (i64-vec-from-list '(254 255)) (i64-vec-from-list '(254 16777471)) 2))"
+       "         (pq0r (cd/make-palquant (i64-vec-from-list '(0 65536)) (i64-vec-from-list '(0 16842752)) 2))"
+       "         (pq0g (cd/make-palquant (i64-vec-from-list '(0 256)) (i64-vec-from-list '(0 16777472)) 2))"
+       "         (pq0b (cd/make-palquant (i64-vec-from-list '(0 1)) (i64-vec-from-list '(0 16777217)) 2))"
+       "         (qc1 (cd/quantize-rgb24-cached! sm pq-ov 2 sm (u8-vec-make 2 0)))"
+       "         (qc2 (cd/quantize-rgb24-cached! (u8-vec-make 30 255) pq-ov 10 (cd/qcache-make) (u8-vec-make 2 0)))"
+       "         (qc3 (cd/quantize-rgb24-exact! sm pq-ov 10 (u8-vec-make 10 0)))"
+       "         (lut-s (cd/build-fixed-lut (i64-vec-from-list '(0 16777215))))"
+       "         (qf0 (cd/quantize-fixed! sm sm 2 (u8-vec-make 2 0)))"
+       "         (qf1 (cd/quantize-fixed! (u8-vec-make 30 255) lut-s 10 (u8-vec-make 2 0)))"
+       "         (qf2 (cd/quantize-fixed! sm lut-s 10 (u8-vec-make 10 0)))"
+       "         (hc (cd/hist-clone-mut (u8-vec-make 6 7)))"
+       "         (h-cl (cd/hist-add-rgb! (cd/hist-make) -8 300 -1 4))"
+       "         (h-hi (cd/hist-add-rgb! (cd/hist-make) 300 300 300 1))"
+       "         (h-lo (cd/hist-add-rgb! (cd/hist-make) -10 -10 -10 1))"
+       "         (r16 (u8-vec-make 16 1)) (r256 (u8-vec-make 256 1)))")
+      (pow "inf" "0.0")
+      (pow "nan" "0.0")
+      (pow "-1.0" "0.0")
+      (pow "1e308" "6.309573444801833e107")
+      (pow "1e-308" "1.5848931924611369e-108")
+      (pow "1e-320" "9.999961034998563e-113")
+      (pow "dm" "2.0968653877092523e-108")
+      (pow "ls" "2.0968653877092504e-108")
+      (pow "ss" "6.963452699380626e-114")
+      (pq-near pq-ov -50 300 -10 1 "")
+      (pq-near pq4 759250126 0 0 1 "")
+      (pq-near pq4 0 1500000000 0 2 "")
+      (pq-near pq4 0 0 1500000000 3 "")
+      (pq-near pqr 300 0 0 1 "")
+      (pq-near pqg 0 300 0 1 "")
+      (pq-near pqb 0 0 300 1 "")
+      (pq-near pq0r -5 0 0 0 "")
+      (pq-near pq0g 0 -5 0 0 "")
+      (pq-near pq0b 0 0 -5 0 "")
+      (pq-near pq-ov 0 0 0 0 "")
+      (pq-near pq-0 10 20 30 0 "")
+      (raw "(and (fx= (u8-vec-ref (car qc1) 0) 1) (fx= (u8-vec-len (cdr qc1)) 524288))")
+      (raw "(and (fx= (u8-vec-ref (car qc2) 1) 1) (fx= (u8-vec-ref qc3 1) 1) (fx= (u8-vec-ref qc3 2) 0))")
+      (raw "(and (fx= (u8-vec-len lut-s) 32768) (fx= (u8-vec-ref lut-s 32767) 1) (all-zero? qf0))")
+      (raw "(and (fx= (u8-vec-ref qf1 1) 1) (fx= (u8-vec-ref qf2 1) 1) (fx= (u8-vec-ref qf2 2) 0))")
+      (hist-crop-zero (u8-vec-make 16 0) r16 2 2 0 0 2 2 1 "")
+      (hist-crop-zero (hm) (u8-vec-make 15 1) 2 2 0 0 2 2 1 "")
+      (hist-crop-zero (hm) r16 nbig 2 10 0 1 1 1 "")
+      (hist-crop-zero (hm) r16 2 0 0 0 1 1 1 "")
+      (hist-crop-zero (hm) r256 8 8 5 0 wrap5 1 1 "")
+      (hist-crop-zero (hm) r256 8 8 0 5 1 wrap5 1 "")
+      (raw "(and (fx= (u8-vec-len hc) 1048576) (fx= (u8-vec-ref hc 5) 7))")
+      (raw "(all-zero? (cd/hist-add-rgb! (u8-vec-make 16 0) 10 20 30 1))")
+      (raw "(all-zero? (cd/hist-add-rgb! (cd/hist-make) 10 20 30 -5))")
+      (raw "(fx= (cd/palquant-ncolors (cd/build-unified-palette sm)) 1)")
+      (raw "(fx= (i64-vec-ref (cd/palquant-pal (cd/build-unified-palette h-cl)) 0) 65280)")
+      (raw "(fx= (i64-vec-ref (cd/palquant-pal (cd/build-unified-palette h-hi)) 0) 16777215)")
+      (raw "(fx= (i64-vec-ref (cd/palquant-pal (cd/build-unified-palette h-lo)) 0) 0)")))
+
+  ;; Source part 6: GIF header/frame/delta and delta-RLE bounds tests for codec.
+  (def bounds-codec-gif-src () -> str
+    (bounds-fn! "test-codec-gif-rle"
+      ("  (let* ((gh (cd/gif-header-bytes -1 70000 (i64-vec-from-list '(16711680)) 300))"
+       "         (b4 (u8-vec-make 4 1)) (b3 (u8-vec-make 3 0)) (b65 (u8-vec-make 65536 1))"
+       "         (p256 (i64-vec-make 256 0)) (p2 (i64-vec-make 2 0))"
+       "         (gf-ok (cd/gif-frame-lzw-bytes b4 2 0 0 65535 65535 2 2 10 t 300)))")
+      (raw "(and (fx= (len gh) 800) (fx= (byte gh 6) 0) (fx= (byte gh 8) 255) (fx= (byte gh 9) 255)"
+           "  (fx= (byte gh 11) 44) (fx= (byte gh 13) 255) (fx= (byte gh 16) 0))")
+      (lzw-empty b4 2 -1 0 0 0 1 1 10 "")
+      (lzw-empty b4 2 0 -1 0 0 1 1 10 "")
+      (lzw-empty b4 2 1 0 0 0 2 1 10 "")
+      (lzw-empty b4 2 0 1 0 0 1 2 10 "")
+      (lzw-empty b65 65536 0 0 0 0 65536 1 10 "")
+      (lzw-empty b65 1 0 0 0 0 1 65536 10 "")
+      (lzw-empty b4 2 0 0 -1 0 1 1 10 "")
+      (lzw-empty b4 2 0 0 65536 0 1 1 10 "")
+      (lzw-empty b4 2 0 0 0 -1 1 1 10 "")
+      (lzw-empty b4 2 0 0 0 65536 1 1 10 "")
+      (raw "(and (fx> (len gf-ok) 10) (fx= (byte gf-ok 6) 44))")
+      (raw "(fx= (len (car (cd/gif-delta-opaque-frame! b4 b3 2 2 10))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-opaque-frame! b3 b4 2 2 10))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-trans-frame! (u8-vec-make 4 1) b4 p256 0 2 10 0))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-opaque-frame! b4 b4 2 0 10))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-opaque-frame! b65 b65 65536 1 10))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-opaque-frame! b65 b65 1 65536 10))) 0)")
+      (raw "(fx= (len (car (cd/gif-delta-trans-frame! (u8-vec-make 3 1) b4 p256 2 2 10 0))) 0)")
+      (raw "(fx> (len (car (cd/gif-delta-trans-frame! (u8-vec-make 4 5) (u8-vec-make 4 0) p2 2 2 10 100))) 10)")
+      (raw "(fx= (len (cd/rle-encode-delta (u8-vec-make 8 1) (u8-vec-make 4 0))) 0)")
+      (rle-apply 4 0 (128 1) (zero) "")
+      (rle-apply 4 0 (128 2 0 130 9 8) ((at 2 9) (at 3 8)) "")
+      (rle-apply 4 0 (131 1 2) (zero) "")
+      (rle-apply 4 0 (133 1 2 3 4 5) (zero) "")
+      (rle-apply 4 0 (132 1 2 3 4) ((at 0 1) (at 3 4)) "")
+      (rle-apply 4 0 (128 2 0 129 9) ((at 2 9)) "")))
+
+  ;; Pins palette and crop decisions on inputs that distinguish adjacent boundaries.
+  (def bounds-palette-edges-src () -> str
+    (cat
+      (bounds-fn! "test-palette-edges"
+        ("  (let* ((red (cd/make-palquant (i64-vec-from-list '(256 65536)) (i64-vec-from-list '(256 16842752)) 2))"
+         "         (green (cd/make-palquant (i64-vec-from-list '(196352 65024)) (i64-vec-from-list '(16842240 196352)) 2))"
+         "         (spal (i64-vec-make 40 603979776))"
+         "         (empty (i64-vec-make 0 0))"
+         "         (pal (i64-vec-set (i64-vec-set (i64-vec-make 300 0) 255 16711680) 256 16777215))"
+         "         (lut (cd/build-fixed-lut pal)))")
+        (pq-near red -1 0 0 1 "clamp red to zero")
+        (pq-near green 0 256 0 1 "clamp green to 255")
+        (pq-near (pq empty spal -3) 0 0 0 0 "negative active colors with nonempty table")
+        (pq-near (pq empty spal 0) 0 0 0 0 "zero active colors with nonempty table")
+        (raw "(edge (fx= (u8-vec-ref lut 32767) 255) \"fixed LUT caps at 256 entries\")"))
+      (aln-lines!
+        "(def- cache-tail ((n i64)) -> i64"
+        "  (let* ((pq (cd/make-palquant (i64-vec-make 1 0) (i64-vec-make 1 0) 1))"
+        "         (cache (u8-vec-set (u8-vec-make n 0) (fx- n 1) 73))"
+        "         (got (cdr (cd/quantize-rgb24-cached! (u8-vec-make 0 0) pq 0 cache (u8-vec-make 0 0)))))"
+        "    (if (fx= (len got) 524288) (u8-vec-ref got (fx- n 1)) -1)))")
+      (bounds-fn! "test-sampled-crop"
+        ("  (let* ((src (u8-vec-make 24 20))"
+         "         (ok (cd/hist-add-rgba-crop! (cd/hist-make) src 3 2 2 1 1 1 0))"
+         "         (strided (cd/hist-add-rgba-crop! (cd/hist-make) src 3 2 0 0 3 2 2)))")
+        (raw "(edge (fx= (u8-vec-u56-at ok 67648) 1) \"crop reaches final pixel\")")
+        (raw "(edge (fx= (u8-vec-u56-at ok 67672) 20) \"crop samples blue\")")
+        (raw "(edge (fx= (u8-vec-u56-at strided 67648) 2) \"crop stride of two\")")
+        (hist-crop-zero (hm) src 3 2 2 1 2 1 1 "crop one column past right")
+        (hist-crop-zero (hm) src 3 2 2 1 1 2 1 "crop one row past bottom"))
+      (aln-lines!
+        "(def- test-quant-edges () -> bool"
+        "  (and (edge (fx= (cache-tail 524287) 0) \"short cache is replaced\")"
+        "       (edge (fx= (cache-tail 524288) 73) \"exact-size cache is preserved\")"
+        "       (edge (f64= (cd/f64-pow-035 (f64* -1.0 0.0)) 0.0) \"negative zero pow\")))")))
+
+  ;; Pins wrap rejection, nonempty RLE bytes, and exact-fit vs overlong literal runs.
+  (def bounds-gif-edges-src () -> str
+    (cat
+      (bounds-fn! "test-frame-edges"
+        ("  (let* ((p (u8-vec-make 12 7)) (far 1152921504606846974)"
+         "         (raw (cd/gif-frame-lzw-bytes p 4 1 2 17 33 3 1 256 t 9)))")
+        (raw "(edge (equal (sub raw 0 18) (mk-b '(33 249 4 5 0 1 9 0 44 17 0 33 0 3 0 1 0 0))) \"GIF crop touches right and bottom\")")
+        (lzw-empty p 4 far 0 0 0 3 1 0 "GIF wraps a far x plus width")
+        (lzw-empty p 4 0 far 0 0 1 3 0 "GIF wraps a far y plus height"))
+      (aln-lines!
+        "(def- check-delta ((old u8-vec) (new u8-vec) (xs (list i64))) -> bool"
+        "  (let* ((enc (cd/rle-encode-delta new old))"
+        "         ((buf !u8-vec) (u8-vec-copy (u8-vec-make (len old) 0) 0 old 0 (len old))))"
+        "    (and (equal enc (mk-b xs))"
+        "         (equal (cd/rle-apply-delta! buf enc) new))))")
+      (bounds-fn! "test-rle-edges"
+        ("  (let* ((old (u8-vec-from-list '(1 2 3 4))) (new (u8-vec-from-list '(1 9 3 5)))"
+         "         (s (u8-vec-make 129 1)) (l (u8-vec-make 130 1)))")
+        (raw "(edge (equal (cd/rle-encode-delta old old) \"\") \"equal input delta\")")
+        (raw "(edge (check-delta old new '(0 129 9 0 129 5)) \"mixed skip/literal delta\")")
+        (raw "(edge (check-delta s (u8-vec-set s 128 9) '(127 129 9)) \"128-byte skip\")")
+        (raw "(edge (check-delta l (u8-vec-set l 129 9) '(128 129 0 129 9)) \"129-byte skip\")")
+        (rle-apply 4 7 (1 131 9 8 6) ((bytes (7 7 7 7))) "literal one byte beyond remaining space")
+        (rle-apply 4 7 (1 130 9 8) ((bytes (7 7 9 8))) "literal exactly fits remaining space"))))
+
+  ;; Pins codec palette, quantization, and fixed-LUT boundaries.
+  (def bounds-codec-tight-pal-src () -> str
+    (bounds-fn! "test-codec-tight-pal"
+      ("  (let* ((em (i64-vec-make 0 0))"
+       "         (pq1 (cd/make-palquant em (i64-vec-from-list '(83886080)) 1))"
+       "         (pq-l (cd/make-palquant em (i64-vec-from-list '(0 16779776)) 1))"
+       "         (prh (cd/make-palquant em (i64-vec-from-list '(33423360 16711681)) 2))"
+       "         (pgl (cd/make-palquant em (i64-vec-from-list '(16777472 65537)) 2))"
+       "         (pbl (cd/make-palquant em (i64-vec-from-list '(16777217 256)) 2))"
+       "         (pbh (cd/make-palquant em (i64-vec-from-list '(16777470 511)) 2))"
+       "         (pwb (cd/make-palquant (i64-vec-from-list '(16777215 0)) (i64-vec-from-list '(16777216 16777215)) 2))"
+       "         (prgb (cd/make-palquant (i64-vec-from-list '(65280 16711680 255)) (i64-vec-from-list '(65280 33554687 33488896)) 3))"
+       "         (q1 (cd/quantize-rgb24-exact! (u8-vec-make 9 0) pwb 1 (u8-vec-make 3 0)))"
+       "         (qr-e (cd/quantize-rgb24-exact! (u8-vec-from-list '(255 0 0)) prgb 1 (u8-vec-make 1 0)))"
+       "         (qr-c (cd/quantize-rgb24-cached! (u8-vec-from-list '(255 0 0)) prgb 1 (cd/qcache-make) (u8-vec-make 1 0)))"
+       "         (qc0 (cd/quantize-rgb24-cached! (u8-vec-make 3 0) pwb 1 (cd/qcache-make) (u8-vec-make 1 0)))"
+       "         (c-ov (u8-vec-set (u8-vec-make 524289 0) 524287 73))"
+       "         (qce (cd/quantize-rgb24-cached! (u8-vec-make 0 0) pwb 0 c-ov (u8-vec-make 0 0)))"
+       "         (qee (cd/quantize-rgb24-exact! (u8-vec-make 0 0) pwb 0 (u8-vec-make 0 0)))"
+       "         (qslot (cd/quantize-rgb24-exact! (u8-vec-from-list '(0 197 117)) pwb 1 (u8-vec-make 1 0)))"
+       "         (l3 (cd/build-fixed-lut (i64-vec-from-list '(16711680 65280 255 0))))"
+       "         (lb0 (cd/build-fixed-lut (i64-vec-from-list '(10 458752))))"
+       "         (lb2 (cd/build-fixed-lut (i64-vec-from-list '(9 524288))))"
+       "         (l255 (cd/build-fixed-lut (i64-vec-make 255 0)))"
+       "         (l256 (cd/build-fixed-lut (i64-vec-set (i64-vec-make 256 0) 255 16777215)))"
+       "         (l257 (cd/build-fixed-lut (i64-vec-set (i64-vec-set (i64-vec-make 257 0) 0 8421504) 256 16777215)))"
+       "         (l0 (cd/build-fixed-lut (i64-vec-from-list '(16777215 0))))"
+       "         (qf-s (cd/quantize-fixed! (u8-vec-make 3 255) (u8-vec-make 32767 0) 1 (u8-vec-make 1 0)))"
+       "         (qf-e (cd/quantize-fixed! (u8-vec-make 0 0) l0 0 (u8-vec-make 0 0)))"
+       "         (qf-r (cd/quantize-fixed! (u8-vec-from-list '(255 0 0)) l3 1 (u8-vec-make 1 0)))"
+       "         (qf-2 (cd/quantize-fixed! (u8-vec-from-list '(0 0 0 255 255 255)) l0 2 (u8-vec-make 2 0))))")
+        (pq-near pq1 0 0 0 5 "nearest nc=1")
+        (pq-near pq-l 1 10 0 0 "nearest left end -1")
+        (pq-near prh 256 0 0 1 "clamp red 255")
+        (pq-near pgl 0 -1 0 1 "clamp green 0")
+        (pq-near pbl 0 0 -1 1 "clamp blue 0")
+        (pq-near pbh 0 0 256 1 "clamp blue 255")
+        (raw "(edge (and (fx= (u8-vec-ref q1 0) 1) (fx= (u8-vec-ref q1 1) 0)"
+             "  (fx= (u8-vec-ref qr-e 0) 1) (fx= (u8-vec-ref (car qr-c) 0) 1)) \"quant-cap + p=0\")")
+        (raw "(edge (fx= (u8-vec-ref (car qc0) 0) 1) \"cached last-c=-1\")")
+        (raw "(edge (fx= (u8-vec-ref (cdr qce) 524287) 73) \"cache len 524289 kept\")")
+        (raw "(edge (and (fx= (len qee) 0) (fx= (u8-vec-ref qslot 0) 1)) \"exact empty + slot 65535\")")
+        (raw "(edge (and (fx= (u8-vec-ref l3 31744) 0) (fx= (u8-vec-ref l3 992) 1)"
+             "  (fx= (u8-vec-ref l3 31) 2) (fx= (u8-vec-ref l3 0) 3)) \"lut rgb\")")
+        (raw "(edge (and (fx= (u8-vec-ref lb0 0) 1) (fx= (u8-vec-ref lb2 0) 0)) \"lut bw=1\")")
+        (raw "(edge (and (fx= (len l255) 32768) (fx= (u8-vec-ref l256 32767) 255)"
+             "  (fx= (u8-vec-ref l257 32767) 0) (fx= (u8-vec-ref l0 0) 1)) \"lut 255/256/257/0\")")
+        (raw "(edge (and (all-zero? qf-s) (fx= (len qf-e) 0) (fx= (u8-vec-ref qf-r 0) 0)"
+             "  (fx= (u8-vec-ref qf-2 0) 1) (fx= (u8-vec-ref qf-2 1) 0)) \"quant-fixed edges\")")))
+
+  ;; Pins codec histogram, GIF header/frame/delta, and delta-RLE boundaries.
+  (def bounds-codec-tight-gif-src () -> str
+    (bounds-fn! "test-codec-tight-hist-gif"
+      ("  (let* ((h1m (u8-vec-set (u8-vec-set (u8-vec-make 1048576 0) 0 11) 1048575 22))"
+       "         (hc0 (cd/hist-clone-mut (u8-vec-make 6 7)))"
+       "         (hcs (cd/hist-clone-mut (u8-vec-make 1048575 7)))"
+       "         (hc1 (cd/hist-clone-mut h1m))"
+       "         (hc2 (cd/hist-clone-mut (u8-vec-set (u8-vec-make 1048577 0) 1048575 33)))"
+       "         (hd (cd/hist-add-rgb! (cd/hist-make) 40 136 216 3))"
+       "         (hg (cd/hist-add-rgb! (cd/hist-make) 0 256 0 1))"
+       "         (hb (cd/hist-add-rgb! (cd/hist-make) 0 0 256 1))"
+       "         (s16 (u8-vec-make 16 20))"
+       "         (hr1 (cd/hist-add-rgba-crop! (cd/hist-make) (u8-vec-make 12 20) 3 1 0 0 3 1 1))"
+       "         (hr2 (cd/hist-add-rgba-crop! (cd/hist-make) (u8-vec-make 8 20) 1 2 0 0 1 2 1))"
+       "         (h00 (cd/build-unified-palette (cd/hist-add-rgb! (cd/hist-make) 7 7 7 1)))"
+       "         (hsm-p (cd/build-unified-palette (u8-vec-make 1048575 0)))"
+       "         (gh1 (cd/gif-header-bytes 70000 -1 (i64-vec-from-list '(66303)) 0))"
+       "         (gh2 (cd/gif-header-bytes 1 1 (i64-vec-make 1 0) 0))"
+       "         (b65 (u8-vec-make 65535 1)) (b6 (u8-vec-make 6 2))"
+       "         (u42 (u8-vec-make 4 2)) (u41 (u8-vec-make 4 1))"
+       "         (u32 (u8-vec-make 3 2)) (u31 (u8-vec-make 3 1))"
+       "         (op-ok (cd/gif-delta-opaque-frame! u42 u41 2 2 10))"
+       "         (op-bad (cd/gif-delta-opaque-frame! u42 u31 2 2 10))"
+       "         (op-ov (cd/gif-delta-opaque-frame! b6 b6 2 2 10))"
+       "         (op-31 (cd/gif-delta-opaque-frame! u32 u31 3 1 10))"
+       "         (op-13 (cd/gif-delta-opaque-frame! u32 u31 1 3 10))"
+       "         (op-w (cd/gif-delta-opaque-frame! b65 b65 65535 1 10))"
+       "         (op-h (cd/gif-delta-opaque-frame! b65 b65 1 65535 10))"
+       "         (p256 (i64-vec-set (i64-vec-make 256 0) 1 65536))"
+       "         (p255 (i64-vec-set (i64-vec-make 255 0) 1 65536))"
+       "         (p257 (i64-vec-set (i64-vec-make 257 0) 1 65536))"
+       "         (p0 (i64-vec-make 256 0)) (z2 (u8-vec-make 2 0))"
+       "         (tb (cd/gif-delta-trans-frame! (u8-vec-make 3 2) (u8-vec-make 2 1) p256 3 1 10 0))"
+       "         (t-s2 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p256 2 1 10 2))"
+       "         (t-s0 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p0 2 1 10 0))"
+       "         (t-sp (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p255 2 1 10 2))"
+       "         (t-s7 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p257 2 1 10 2))"
+       "         (t-s1 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p0 2 1 10 1))"
+       "         (t-sn (cd/gif-delta-trans-frame! (u8-vec-make 2 1) z2 p0 2 1 10 -1)))")
+        (raw "(edge (and (fx= (u8-vec-ref hc0 6) 0) (fx= (u8-vec-ref hcs 1048574) 7)"
+             "  (fx= (u8-vec-ref hc1 0) 11) (fx= (u8-vec-ref hc1 1048575) 22)"
+             "  (fx= (u8-vec-ref hc2 1048575) 33)) \"hist clone\")")
+        (raw "(edge (and (all-zero? (cd/hist-add-rgb! (u8-vec-make 1048575 0) 255 255 255 1))"
+             "  (fx= (u8-vec-u56-at hd 182112) 3) (fx= (u8-vec-u56-at hd 182120) 120)"
+             "  (fx= (u8-vec-u56-at hd 182128) 408) (fx= (u8-vec-u56-at hd 182136) 648)"
+             "  (fx= (u8-vec-u56-at hg 31760) 255) (fx= (u8-vec-u56-at hb 1016) 255)) \"hist-add-rgb clamps\")")
+        (hist-crop-zero (u8-vec-make 1048575 0) (u8-vec-make 16 255) 2 2 0 0 1 1 1 "hist-crop edges")
+        (raw "(edge (and (fx= (u8-vec-u56-at hr1 67648) 3) (fx= (u8-vec-u56-at hr2 67648) 2)) \"hist-crop edges\")")
+        (hist-crop-zero (hm) s16 1073741824 1073741824 0 0 1 1 1 "hist-crop edges")
+        (hist-crop-zero (hm) s16 2 2 -1 0 1 1 1 "hist-crop edges")
+        (hist-crop-zero (hm) s16 2 2 0 -1 1 1 1 "hist-crop edges")
+        (hist-crop-zero (hm) s16 2 2 0 0 0 1 1 "hist-crop edges")
+        (hist-crop-zero (hm) s16 2 2 0 0 1 0 1 "hist-crop edges")
+        (raw "(edge (and (fx= (i64-vec-ref (cd/palquant-pal h00) 0) 460551)"
+             "  (fx= (cd/palquant-ncolors h00) 1) (fx= (cd/palquant-ncolors hsm-p) 1)) \"unified bin 0\")")
+        (raw "(edge (and (fx= (byte gh1 6) 255) (fx= (byte gh1 7) 255) (fx= (byte gh1 8) 0)"
+             "  (fx= (byte gh1 15) 255) (fx= (byte gh1 18) 0)"
+             "  (fx= (byte gh2 6) 1) (fx= (byte gh2 8) 1)) \"gif header edges\")")
+        (raw "(edge (and (fx> (len (cd/gif-frame-lzw-bytes b65 65535 0 0 0 0 65535 1 1 nil 0)) 10)"
+             "  (fx> (len (cd/gif-frame-lzw-bytes b65 1 0 0 0 0 1 65535 1 nil 0)) 10)) \"gif frame 65535\")")
+        (raw "(edge (and (fx> (len (car op-ok)) 10) (fx= (u8-vec-ref (cdr op-ok) 0) 2)"
+             "  (fx= (len (car op-bad)) 0) (fx= (len (cdr op-bad)) 3) (fx> (len (car op-ov)) 10)"
+             "  (fx> (len (car op-31)) 10) (fx> (len (car op-13)) 10)"
+             "  (fx> (len (car op-w)) 10) (fx> (len (car op-h)) 10)) \"gif delta opaque\")")
+        (raw "(edge (and (fx= (len (car tb)) 0) (fx= (len (cdr tb)) 2)"
+             "  (fx= (u8-vec-ref (cdr t-s2) 0) 0) (fx= (u8-vec-ref (cdr t-s0) 0) 1)"
+             "  (fx= (u8-vec-ref (cdr t-sp) 0) 1) (fx= (u8-vec-ref (cdr t-s7) 0) 0)"
+             "  (fx= (u8-vec-ref (cdr t-s1) 0) 0) (fx= (u8-vec-ref (cdr t-sn) 0) 1)) \"gif delta trans tol\")")
+        (raw "(edge (and (equal (cd/rle-encode-delta (u8-vec-make 4 1) (u8-vec-make 8 0)) \"\")"
+             "  (equal (cd/rle-encode-delta (u8-vec-make 0 0) (u8-vec-make 0 0)) \"\")"
+             "  (check-delta (u8-vec-from-list '(1 2 3 4)) (u8-vec-from-list '(9 2 3 4)) '(129 9 2))) \"rle tight\")")
+        (rle-apply 6 7 (2 128 1 0 129 9) ((bytes (7 7 7 7 9 7))) "rle tight")
+        (rle-apply 10 7 (3 129 9 0 129 8) ((bytes (7 7 7 7 9 7 8 7 7 7))) "rle tight")))
+
+  ;; Pins nearest-in-spal tie, quant-cap out bound, hist shift wrap, GIF rw/rh, and snap dims.
+  (def bounds-codec-guard-pins-src () -> str
+    (bounds-fn! "test-codec-guard-pins"
+      ("  (let* ((w4a 288230376151711745) (w4b 576460752303423489)"
+       "         (lut-dup (cd/build-fixed-lut (i64-vec-from-list '(0 0))))"
+       "         (pq-dup (cd/make-palquant (i64-vec-from-list '(0 0)) (i64-vec-from-list '(0 16777216)) 2))"
+       "         (pq-tie (cd/make-palquant (i64-vec-from-list '(0 6553600)) (i64-vec-from-list '(0 23330816)) 2))"
+       "         (pq2 (cd/make-palquant (i64-vec-from-list '(0 65280)) (i64-vec-from-list '(0 16842496)) 2))"
+       "         (qe-cap (cd/quantize-rgb24-exact! (u8-vec-make 30 255) pq2 10 (u8-vec-make 5 0)))"
+       "         (qc-in (car (cd/quantize-rgb24-cached! (u8-vec-make 6 255) pq2 10 (cd/qcache-make) (u8-vec-make 10 0))))"
+       "         (qe-neg (cd/quantize-rgb24-exact! (u8-vec-make 6 255) pq2 -1 (u8-vec-make 2 0)))"
+       "         (qc-neg (car (cd/quantize-rgb24-cached! (u8-vec-make 6 255) pq2 -1 (cd/qcache-make) (u8-vec-make 2 0))))"
+       "         (qf-neg (cd/quantize-fixed! (u8-vec-make 6 255) lut-dup -1 (u8-vec-make 2 0)))"
+       "         (s16 (u8-vec-make 16 20))"
+       "         (h-1m (u8-vec-set (u8-vec-set (u8-vec-make 1048575 0) 0 1) 8 255))"
+       "         (up-1m (cd/build-unified-palette h-1m))"
+       "         (gh2 (cd/gif-header-bytes 2 2 (i64-vec-from-list '(16711680 65280)) 0))"
+       "         (b4 (u8-vec-make 4 1))"
+       "         (gf-dlo (cd/gif-frame-lzw-bytes b4 2 0 0 0 0 1 1 -5 nil 0))"
+       "         (gf-dhi (cd/gif-frame-lzw-bytes b4 2 0 0 0 0 1 1 70000 nil 0))"
+       "         (p256 (i64-vec-set (i64-vec-make 256 0) 1 65536))"
+       "         (t21 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) (u8-vec-make 2 0) p256 2 1 10 2))"
+       "         (t12 (cd/gif-delta-trans-frame! (u8-vec-make 2 1) (u8-vec-make 2 0) p256 1 2 10 2))"
+       "         (t23 (cd/gif-delta-trans-frame! (u8-vec-set (u8-vec-make 6 0) 5 1) (u8-vec-make 6 0) p256 2 3 10 2)))")
+        (raw "(edge (fx= (u8-vec-ref lut-dup 0) 0) \"nearest lb/tie\")")
+        (pq-near pq-dup 0 0 0 0 "nearest lb/tie")
+        (pq-near pq-tie 50 0 50 1 "nearest lb/tie")
+        (pq-near pq-tie 50 50 0 1 "nearest lb/tie")
+        (raw "(edge (and (bytes-are? qe-cap '(1 1 1 1 1)) (fx= (u8-vec-ref qc-in 0) 1)"
+             "  (fx= (u8-vec-ref qc-in 1) 1) (fx= (u8-vec-ref qc-in 2) 0)"
+             "  (all-zero? qe-neg) (all-zero? qc-neg) (all-zero? qf-neg)) \"quant-cap out/in/neg\")")
+        (hist-crop-zero (hm) s16 w4a 1 0 0 4 1 1 "hist wrap/1m + gct 2-entry")
+        (hist-crop-zero (hm) s16 w4b 1 0 0 4 1 1 "hist wrap/1m + gct 2-entry")
+        (hist-crop-zero (hm) s16 1 w4b 0 0 1 4 1 "hist wrap/1m + gct 2-entry")
+        (hist-crop-zero (hm) s16 -1 2 0 0 1 1 1 "hist wrap/1m + gct 2-entry")
+        (hist-crop-zero (hm) s16 2 -1 0 0 1 1 1 "hist wrap/1m + gct 2-entry")
+        (raw "(edge (and (fx= (i64-vec-ref (cd/palquant-pal up-1m) 0) 0) (fx= (byte gh2 13) 255)"
+             "  (fx= (byte gh2 17) 255) (fx= (byte gh2 19) 0)) \"hist wrap/1m + gct 2-entry\")")
+        (lzw-empty b4 2 0 0 0 0 -1 1 10 "gif-frame rw/rh/stride/delay")
+        (lzw-empty b4 2 0 0 0 0 1 -1 10 "gif-frame rw/rh/stride/delay")
+        (lzw-empty b4 2 0 0 0 0 0 1 10 "gif-frame rw/rh/stride/delay")
+        (lzw-empty b4 2 0 0 0 0 1 0 10 "gif-frame rw/rh/stride/delay")
+        (lzw-empty b4 0 0 0 0 0 1 1 10 "gif-frame rw/rh/stride/delay")
+        (lzw-empty b4 -1 0 0 0 0 1 1 10 "gif-frame rw/rh/stride/delay")
+        (raw "(edge (and (fx= (byte gf-dlo 4) 0) (fx= (byte gf-dlo 5) 0)"
+             "  (fx= (byte gf-dhi 4) 255) (fx= (byte gf-dhi 5) 255)) \"gif-frame rw/rh/stride/delay\")")
+        (raw "(edge (and (bytes-are? (cdr t21) '(0 0)) (bytes-are? (cdr t12) '(0 0))"
+             "  (bytes-are? (cdr t23) '(0 0 0 0 0 0))"
+             "  (equal (car (cd/gif-delta-opaque-frame! b4 b4 -1 2 10)) \"\")"
+             "  (equal (car (cd/gif-delta-opaque-frame! b4 b4 2 -1 10)) \"\"))"
+             "  \"delta-trans snap w/h + neg dims\")")
+        (rle-apply 4 0 (128 10 0 129 9) (zero) "rle skip past buf"))))

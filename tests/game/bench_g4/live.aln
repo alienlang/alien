@@ -1,0 +1,60 @@
+;;; tests/game/bench_g4/live.aln -- One real run in this checkout for bench_g4_test.aln.
+
+(module bench_g4.live
+  (import bench_g4_core :as core)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx StrList chk ctx-elf ctx-node ctx-root need pass src work))
+  (import bench_g4.checkout :only (digest))
+  (export check-live)
+
+  ;; ---- Live run ----
+
+  ;; Keys of an object and of the objects in it, in order.
+  (def- keys ((v js/Json)) -> str
+    (match v ((js/JObj ms) (cat "{" (member-keys ms "") "}")) (_ "")))
+
+  ;; Keys of members.
+  (def- member-keys ((ms (list (pair str js/Json))) (acc str)) -> str
+    (if (null ms) acc (member-keys (cdr ms) (cat acc (car (car ms)) (keys (cdr (car ms))) " "))))
+
+  ;; Report of one real run with --no-write, started below the checkout.
+  (def- live-run ((c Ctx) (tmp str) (argv StrList)) -> js/Json (!io !exec)
+    (let ((r (sh/exec-in-dir (src c "bench/games")
+               (list (cons "TMPDIR" tmp) (cons "NODE_BIN" (ctx-node c)) (cons "ALIEN_SCRIPT_PATH" nil))
+               (append (list "timeout" "-k" "5" "--" "600") (append argv (list "--no-write"))) "")))
+      (if (fx= (at r 0) 0) (need (js/decode (at r 1))) (error (cat "live run: " (at r 1) (at r 2))))))
+
+  ;; One real run of the compiled program and one through alien-run, with an unusual TMPDIR. The reports pass the checks
+  ;; of the consolidated runner, have the keys of the published one, and leave that one alone. The compilations of the
+  ;; first run, which are most of its work, take at least a twentieth of its duration and at most all of it, so a wrong
+  ;; unit of time cannot pass.
+  (def check-live ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((published (src c "bench/games/results_g4.json"))
+           (before (digest published))
+           (tmp (work c "live it's"))
+           (_games (if (sh/file-p (src c (core/livec-wasm)))
+                     nil
+                     (sh/exec-in-dir (ctx-root c) nil
+                       (list "timeout" "-k" "5" "--" "600" "build/alien-run" "tools/scripts/build-games-site.aln") "")))
+           (_tmp (sh/mkdir-p tmp))
+           (start (sys-time-ns))
+           (one (live-run c tmp (list (ctx-elf c))))
+           (wall (f64/ (f64 (- (sys-time-ns) start)) 1000000.0))
+           (two (live-run c tmp (list (src c "build/alien-run") "--lib-dir" (src c "lib") "--lib-dir"
+                                      (src c "bench/games") (src c "bench/games/bench_g4.aln"))))
+           (g (need (ck/parse-g4 one)))
+           (compiling (f64* (ck/compile-runs) (f64+ (ck/compile-lo (ck/g4-o1 g)) (ck/compile-lo (ck/g4-o2 g))))))
+      (need (ck/parse-g4 two))
+      (and (chk (f64= (ck/live-applied (ck/g4-live g)) 100.0)
+                (cat "live run applied " (js/num-text (ck/live-applied (ck/g4-live g))) " of 100 edits"))
+           (chk (and (f64> compiling (f64/ wall 20.0)) (js/le compiling wall))
+                (cat "compile times add up to at least " (js/num-text compiling) " ms in a run of " (js/num-text wall)
+                     " ms"))
+           (chk (equal (keys one) (keys (need (js/decode (read-file published)))))
+                "live keys differ from the published ones")
+           (chk (equal (keys one) (keys two)) "keys differ between the compiled program and alien-run")
+           (chk (equal (digest published) before) "--no-write changed the published report")
+           (chk (null (sys-readdir tmp)) "live run left files in TMPDIR")
+           (pass "live runs pass the checks of the consolidated runner")))))
