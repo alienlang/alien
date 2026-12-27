@@ -3190,9 +3190,9 @@
       (hyg-yml-fault "Windows instrumented-object builder not compiled" "/--out-elf build.win64-acr-build$/d"
         "windows-acr.yml: must compile build/win64_acr_build_all.aln into build/win64-acr-build exactly once")
       (hyg-yml-fault "live runner built as a test instead"
-        "s|--file tests/acr/win64/win64_acr_live|--file tests/acr/t01_basic_ping_pong|; s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
+        "s|--file tests/acr/win64/win64_acr_live|--file tests/acr/t01_basic_ping_pong|; s|tests/acr/win64/win64_fiber_abi.aln$|&\\n            tests/acr/win64/win64_acr_live.aln|"
         "windows-acr.yml: must build win64_acr_live exactly once as the live runner")
-      (hyg-yml-fault "live runner also built as a test" "s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
+      (hyg-yml-fault "live runner also built as a test" "s|tests/acr/win64/win64_fiber_abi.aln$|&\\n            tests/acr/win64/win64_acr_live.aln|"
         "windows-acr.yml: sources must not list win64_acr_live, which has its own build step")
       ;; The runner owns the number of cases, and the workflow reads its counts instead. Each fault below takes
       ;; one part of that check away, including the made-up logs it refuses on a Windows machine.
@@ -3233,7 +3233,7 @@
         "s|    runs-on: windows-latest|&\\n    \"continue-on-error\" : true|" job)
       ;; Each step needs what the one before it made, so a workflow with the same steps in another order is broken.
       (hyg-yml-fault "Windows objects built before the bootstrap"
-        "/- name: Bootstrap the compiler/,/ build.alien$/{H;d;}; /ls -lR stage/G" (cat "windows-acr.yml: " late "Emit COFF objects via public CLI"))
+        "/- name: Bootstrap the compiler/,/ build.alien$/{H;d;}; /ls -lR stage/G" (cat "windows-acr.yml: " late "Build the instrumented-object builder"))
       (hyg-yml-fault "Windows objects built before the CLI" "/^ *make NO_CACHE=1 .* build.alien$/{H;d;}; /ls -lR stage/G"
         "windows-acr.yml: compiler bootstrap: its lines must stand together in order exactly once, found 0 time(s)")
       (hyg-yml-fault "Windows objects linked before their download"
