@@ -147,6 +147,26 @@
          (m (if (eq (at tr 0) 'ok) (sm/serialize-map (at (at tr 1) 1)) (at tr 1))))
     (chk (s/contains m " 3 29 3 36 C \"__al_loop_f_go-next_0\"") (cat "recursive loop call spans its name, got " m) fails)))
 
+;; Test that carets sit under the reported text on a line that also has tabs and multi-byte characters.
+(def- test-caret-alignment ((fails i64)) -> i64 !io
+  (let* ((e2 (cat (bytes-byte 195) (bytes-byte 169)))
+         (e3 (cat (bytes-byte 226) (bytes-byte 152) (bytes-byte 131)))
+         (l2 (cat "\tlet s = cat(\"" e2 e3 "\", nope(1), \"" e2 "\");"))
+         (src (cat "fn f() -> str {\n" l2 "\n  s\n}\n"))
+         (tr (sp/transpile-al src "caret.alh" "caret.aln"))
+         (gen (at (at tr 1) 0))
+         (vm (at (sm/parse-and-validate-map (sm/serialize-map (at (at tr 1) 1)) gen src) 1))
+         (diag (lambda ((needle str)) -> str
+                 (let* ((p (string-find gen needle 0)) (ls (s/split-char (sub gen 0 p) "\n")))
+                   (cat "caret.aln:" (str (length ls)) ":" (str (fx+ 1 (len (car (reverse ls))))) ": oops\n"))))
+         (snip (lambda ((needle str)) -> str (sm/remap-diagnostics vm src (diag needle) nil)))
+         (want (lambda ((col str) (marks str)) -> str
+                 (cat "caret.alh:2:" col ": oops\n  --> caret.alh:2:" col "\n  2 | " l2 "\n    | \t" marks "\n")))
+         (g1 (snip "nope 1"))
+         (g2 (snip (cat "\"" e2 "\""))))
+    (chk (and (equal g1 (want "23" "                  ^^^^")) (equal g2 (want "6" (cat "    " (s/repeat "^" 27)))))
+         (cat "carets line up after tabs and multi-byte characters, got\n" g1 g2) fails)))
+
 ;; Verify every non-allowlisted CLI flag fails closed on `.alh` inputs with `"not supported on .alh"` and zero `--surface-bin` leak.
 (def- check-disallowed-flags ((al-p str) (cases (list (list str))) (fails i64)) -> i64 (!io !exec)
   (if (null cases)
@@ -512,7 +532,7 @@
                      (f5 (test-sidecar-budget-200k td f4))
                      (f6 (test-r3-smap-and-cli td f5))
                      (f7 (test-r4-smap-and-budget td f6))
-                     (f8 (test-loop-call-span (test-r5-smap-and-cli td f7))))
+                     (f8 (test-caret-alignment (test-loop-call-span (test-r5-smap-and-cli td f7)))))
                 (test-cli-security-and-routing td f8))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_e2e_cli") 0)

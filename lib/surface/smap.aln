@@ -809,6 +809,16 @@
            (if (and (fx> hit after-arr) (fx< after n) (string-eq-at line hit gen-path) (fx= (byte line after) 58))
              (parse-gen-coord line hit after n t) nil))))))
 
+  ;; Pads out below s[i..n): a tab stays a tab and every other character, however many bytes it has, becomes one space.
+  (def- push-caret-pad ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) out
+      (let ((b (byte s i)))
+        (push-caret-pad s (fx+ i 1) n (if (utf8-cont-p b) out (strbuf-push-byte! out (if (fx= b 9) 9 32)))))))
+
+  ;; Counts the characters that start in s[i..n), without their UTF-8 continuation bytes.
+  (def- count-chars ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (count-chars s (fx+ i 1) n (if (utf8-cont-p (byte s i)) acc (fx+ acc 1)))))
+
   ;; Appends the 2-line .alh source snippet and caret (plus optional "  --> ..." header) into out using eol.
   (def- push-al-snippet ((src-bytes str) (src-idx any) (src-path str) (row any)
                          (with-arrow bool) (eol str) (out !strbuf)) -> !strbuf
@@ -818,14 +828,15 @@
            (avail (if (fx> llen col0) (fx- llen col0) 1))
            (raw-w (if (fx= l1 l0) (fx- c1 c0) avail))
            (w0 (cond ((fx< raw-w 1) 1) ((fx> raw-w avail) avail) (t raw-w)))
-           (w (if (fx> w0 64) 64 w0))
+           (chars (count-chars ltxt col0 (if (fx> (fx+ col0 w0) llen) llen (fx+ col0 w0)) 0))
+           (w (cond ((fx< chars 1) 1) ((fx> chars 64) 64) (t chars)))
            ((o0 !strbuf) (if with-arrow
                            (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
                              (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "  --> ") src-path) 58) l0) 58) c0) eol)
                            out))
            ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! o0 "  ") lstr) " | ") ltxt) eol))
            ((o2 !strbuf) (push-rep 32 (len lstr) (strbuf-push-str! o1 "  ")))
-           ((o3 !strbuf) (push-rep 32 col0 (strbuf-push-str! o2 " | ")))
+           ((o3 !strbuf) (push-caret-pad ltxt 0 col0 (strbuf-push-str! o2 " | ")))
            ((o4 !strbuf) (push-rep 94 w o3)))
       (strbuf-push-str! o4 eol)))
 
