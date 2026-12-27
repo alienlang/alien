@@ -276,6 +276,15 @@ brackets, so the C compiler only finds them on the include path you give it: a b
 beside the sources. Keep one output directory per build and the parallel case takes care of itself, since two
 builds never write the same header.
 
+For the Android SDK adapter, also build the host policy object and its header. Add the output directory to the
+include path when compiling `adsp_aaudio_host.c` and link the policy object with the adapter and `libaaudio`.
+
+```bash
+build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
+  --file ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln \
+  --out-obj <out>/adsp_aaudio_host_leaf_s.o --emit-header <out>/adsp_aaudio_host_leaf_s.h
+```
+
 Windows is the exception, because its shims still default to C copies of the leaves. A default `_WIN32` build
 compiles no leaf object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
 `ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
@@ -343,7 +352,7 @@ header can't then pull libc in first.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (71 suites: 39 pure and 32 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (74 suites: 39 pure and 35 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)

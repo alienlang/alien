@@ -1,0 +1,457 @@
+#!/usr/bin/env alien-run
+;;; Check the shipped policy ABI against a scalar oracle and the NDK adapter against a fake SDK.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Enumerate one axis, carrying an input row assembled in reverse.
+(def- grid-axis ((values (list i64)) (axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
+  (if (null values) rows
+    (grid-axis (cdr values) axes prefix (grid-rows axes (cons (car values) prefix) rows))))
+
+;; Generate the Cartesian product of independent boundary-value axes.
+(def- grid-rows ((axes (list (list i64))) (prefix (list i64)) (rows (list (list i64)))) -> (list (list i64))
+  (if (null axes) (cons (reverse prefix) rows)
+    (grid-axis (car axes) (cdr axes) prefix rows)))
+
+;; Keep the iteration order from the input lists for deterministic witnesses.
+(def- grid ((axes (list (list i64)))) -> (list (list i64))
+  (reverse (grid-rows axes nil nil)))
+
+;; Exercise unsigned builder fields and signed SDK returns, including their 32-bit limits.
+(def- cases () -> (list (list i64))
+  (let ((rates (list 0 1 8000 44100 48000 96000 192000 2147483646 2147483647 2147483648 4294967295))
+        (caps (list -2147483648 -2 -1 0 1 2 3 4 5 127 128 129 255 256 257 2147483647))
+        (statuses (list -899 -892 -1 0 1))
+        (bits (list 0 1)))
+    (append
+      (grid (list (list 0) bits rates (list 0 1 2 3 4 8 16 30 31 32 33 4294967295)
+                  (list 0 1 2 64 128 512 4096 2147483646 2147483647 2147483648 4294967295)))
+      (grid (list (list 1) statuses bits (list 0) (list 0)))
+      (grid (list (list 2) caps (append caps (list 1073741823 1073741824))
+                  (list 0 1 3 64 128 256 2147483647 4294967295) (list 0)))
+      (grid (list (list 3) caps (list 0) (list 0) (list 0)))
+      (grid (list (list 4) statuses bits
+                  (list -2147483648 -1 0 1 44100 48000 96000 2147483647)
+                  (list 1 44100 48000 96000 2147483647)))
+      (grid (list (list 5) (list 0 1 2 3) (list 0) (list 0) (list 0))))))
+
+;; Model the old host behavior with signed-range arithmetic and a lifecycle result table.
+(def- expected ((row (list i64))) -> i64
+  (let ((op (nth 0 row)) (a (nth 1 row)) (b (nth 2 row)) (c (nth 3 row)) (d (nth 4 row)))
+    (cond
+      ((fx= op 0)
+       (if (and (fx= a 1) (fx<= 1 b) (fx< b 2147483648)
+                (fx<= 1 c) (fx< c 33) (fx<= 1 d) (fx< d 2147483648)) 1 0))
+      ((fx= op 1) (if (fx= a 0) b 0))
+      ((fx= op 2)
+       (let ((two-bursts (fx* 2 b)))
+         (cond ((or (fx< a 1) (fx< c a)) -3)
+               ((or (fx< two-bursts 2) (fx< a two-bursts)) a)
+               (t two-bursts))))
+      ((fx= op 3) (if (fx< a 1) 0 1))
+      ((fx= op 4) (if (fx= a 0) (if (fx= c d) 0 b) 1))
+      (t (at #(0 -892 12 -1) a)))))
+
+;; Serialize the independent answers in the same order as the stimuli.
+(def- answers ((rows (list (list i64))) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc)
+    (answers (cdr rows) (cons (str (expected (car rows))) acc))))
+
+;; Marshal integer vectors to the C caller with a fixed five-word row including the operation.
+(def- wire ((row (list i64))) -> str
+  (cat (str (nth 0 row)) " " (str (nth 1 row)) " " (str (nth 2 row)) " "
+       (str (nth 3 row)) " " (str (nth 4 row))))
+
+;; Marshal multiple rows in linear space.
+(def- stimuli ((rows (list (list i64))) (acc (list str))) -> (list str)
+  (if (null rows) (reverse acc)
+    (stimuli (cdr rows) (cons (wire (car rows)) acc))))
+
+;; The minimal C caller reads test arguments and prints actual values from the production object.
+(def- caller () -> str
+  (cat "#include <inttypes.h>\n#include <stdio.h>\n"
+       "#include \"adsp_aaudio.h\"\n#include \"adsp_aaudio_host_leaf_s.h\"\n"
+       "int main(void) {\n"
+       "  const char *fmt = \"%\" SCNd64 \" %\" SCNd64 \" %\" SCNd64 \" %\" SCNd64 \" %\" SCNd64;\n"
+       "  int64_t op, a, b, c, d, result;\n"
+       "  int n;\n"
+       "  while ((n = scanf(fmt, &op, &a, &b, &c, &d)) == 5) {\n"
+       "    switch (op) {\n"
+       "    case 0: result = adsp_s_aa_host_request_ok(a, b, c, d, ADSP_AA_MAX_CHANS); break;\n"
+       "    case 1: result = adsp_s_aa_host_handle_ok(a, b); break;\n"
+       "    case 2: result = adsp_s_aa_host_buffer_request(a, b, c); break;\n"
+       "    case 3: result = adsp_s_aa_host_buffer_set_ok(a); break;\n"
+       "    case 4: result = adsp_s_aa_host_retry_shared(a, b, c, d); break;\n"
+       "    case 5: result = adsp_s_aa_host_no_stream(a); break;\n"
+       "    default: return 2;\n"
+       "    }\n"
+       "    if (printf(\"%\" PRId64 \"\\n\", result) < 0) return 3;\n"
+       "  }\n"
+       "  return n == EOF && !ferror(stdin) ? 0 : 4;\n"
+       "}\n"))
+
+(type mutant (tuple str str str))
+
+;; Each mutant changes one production expression and must compile and return a wrong scalar result.
+(def- mutants () -> (list mutant)
+  (list #("zero rate" "(> rate 0)" "(>= rate 0)")
+        #("rate narrowing" "(<= rate 2147483647)" "(<= rate 2147483648)")
+        #("channel ceiling" "(<= channels max_channels)" "(< channels max_channels)")
+        #("frame narrowing" "(<= max_frames 2147483647)" "(<= max_frames 2147483648)")
+        #("missing handle" "(!= has_handle 0)" "(= has_handle 0)")
+        #("capacity ceiling" "(> capacity max_frames)" "(>= capacity max_frames)")
+        #("two-burst fit" "(<= burst (sar capacity 1))" "(< burst (sar capacity 1))")
+        #("zero set-size" "(if (> size 0) 1 0)" "(if (>= size 0) 1 0)")
+        #("absent rate info" "(and (!= has_info 0)" "(and (= has_info 0)")
+        #("null stream state" "(return 12)" "(return 10)")))
+
+;; Run a tool and require successful execution, retaining diagnostics on failure.
+(def- checked ((argv (list str)) (input str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv input)))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+;; Build the actual object and independently verify its MIR against that object.
+(def- compile-leaf ((alien str) (verifier str) (target str) (src str) (tmp str)) -> str (!io !exec)
+  (let ((obj (sh/path-join tmp "leaf.o")) (mir (sh/path-join tmp "leaf.mir"))
+        (header (sh/path-join tmp "adsp_aaudio_host_leaf_s.h")))
+    (checked (list alien "--alien-s" "--verify-ir" "--ir-verify-bin" verifier "--hidden" "-O2" "--target" target
+                   "--file" src "--out-obj" obj "--emit-mir" mir "--emit-header" header) "")
+    (checked (list verifier "--target" target "--strict-unpriv" "--air-file" mir "--obj-file" obj) "")
+    obj))
+
+;; Link the minimal C ABI caller and run every case against one verified object.
+(def- observe ((cc str) (inc str) (tmp str) (obj str) (input str)) -> (list str) (!io !exec)
+  (let ((bin (sh/path-join tmp "check-leaf")) (src (sh/path-join tmp "caller.c")))
+    (checked (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" inc "-I" tmp src obj "-o" bin) "")
+    (s/split-lines (checked (list bin) input))))
+
+;; Declare the SDK subset used by the shipped adapter with its public ABI values.
+(def- fake-sdk-header () -> str
+  (cat "#pragma once\n"
+       "#include <stdint.h>\n"
+       "\n"
+       "typedef struct AAudioStreamBuilder AAudioStreamBuilder;\n"
+       "typedef struct AAudioStream AAudioStream;\n"
+       "typedef int32_t aaudio_result_t, aaudio_data_callback_result_t, aaudio_stream_state_t;\n"
+       "typedef int32_t aaudio_sharing_mode_t;\n"
+       "enum {\n"
+       "  AAUDIO_CALLBACK_RESULT_CONTINUE = 0, AAUDIO_CALLBACK_RESULT_STOP = 1,\n"
+       "  AAUDIO_OK = 0, AAUDIO_ERROR_UNAVAILABLE = -889, AAUDIO_ERROR_DISCONNECTED = -899, AAUDIO_ERROR_INVALID_STATE = -895,\n"
+       "  AAUDIO_ERROR_INVALID_HANDLE = -892, AAUDIO_ERROR_TIMEOUT = -885,\n"
+       "  AAUDIO_STREAM_STATE_STOPPED = 10, AAUDIO_STREAM_STATE_CLOSING = 11,\n"
+       "  AAUDIO_STREAM_STATE_CLOSED = 12, AAUDIO_STREAM_STATE_DISCONNECTED = 13,\n"
+       "  AAUDIO_FORMAT_PCM_FLOAT = 2, AAUDIO_DIRECTION_OUTPUT = 0,\n"
+       "  AAUDIO_PERFORMANCE_MODE_LOW_LATENCY = 12,\n"
+       "  AAUDIO_SHARING_MODE_EXCLUSIVE = 0, AAUDIO_SHARING_MODE_SHARED = 1\n"
+       "};\n"
+       "typedef aaudio_data_callback_result_t (*AAudioStream_dataCallback)(AAudioStream *, void *, void *, int32_t);\n"
+       "typedef void (*AAudioStream_errorCallback)(AAudioStream *, void *, aaudio_result_t);\n"
+       "\n"
+       "aaudio_result_t AAudio_createStreamBuilder(AAudioStreamBuilder **);\n"
+       "#define SETTER(name) void AAudioStreamBuilder_set##name(AAudioStreamBuilder *, int32_t);\n"
+       "SETTER(Direction) SETTER(Format) SETTER(ChannelCount) SETTER(SampleRate)\n"
+       "SETTER(PerformanceMode) SETTER(SharingMode) SETTER(BufferCapacityInFrames)\n"
+       "#undef SETTER\n"
+       "void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder *, AAudioStream_dataCallback, void *);\n"
+       "void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *, AAudioStream_errorCallback, void *);\n"
+       "aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *, AAudioStream **);\n"
+       "aaudio_result_t AAudioStreamBuilder_delete(AAudioStreamBuilder *);\n"
+       "\n"
+       "#define GETTER(name) int32_t AAudioStream_get##name(AAudioStream *);\n"
+       "GETTER(FramesPerBurst) GETTER(BufferCapacityInFrames) GETTER(BufferSizeInFrames)\n"
+       "GETTER(Format) GETTER(SampleRate) GETTER(ChannelCount) GETTER(PerformanceMode)\n"
+       "GETTER(SharingMode) GETTER(XRunCount) GETTER(State)\n"
+       "#undef GETTER\n"
+       "int32_t AAudioStream_setBufferSizeInFrames(AAudioStream *, int32_t);\n"
+       "aaudio_result_t AAudioStream_requestStart(AAudioStream *);\n"
+       "aaudio_result_t AAudioStream_requestStop(AAudioStream *);\n"
+       "aaudio_result_t AAudioStream_close(AAudioStream *);\n"
+       "aaudio_result_t AAudioStream_waitForStateChange(AAudioStream *, aaudio_stream_state_t,\n"
+       "                                                aaudio_stream_state_t *, int64_t);\n"))
+
+;; Trace the adapter's SDK calls and configure the fake outcomes for each scenario.
+(def- fake-sdk () -> str
+  (cat "#include <assert.h>\n"
+       "#include <stdio.h>\n"
+       "#include <string.h>\n"
+       "#include \"adsp_aaudio.h\"\n"
+       "#include <aaudio/AAudio.h>\n"
+       "\n"
+       "struct AAudioStreamBuilder { int32_t sharing; };\n"
+       "struct AAudioStream { int32_t sharing; };\n"
+       "static AAudioStreamBuilder builder;\n"
+       "static AAudioStream streams[] = {{AAUDIO_SHARING_MODE_EXCLUSIVE}, {AAUDIO_SHARING_MODE_SHARED}};\n"
+       "static struct adsp_aa_ctx ctx;\n"
+       "static const char *scenario;\n"
+       "\n"
+       "static int is(const char *name) { return strcmp(scenario, name) == 0; }\n"
+       "static void trace(const char *name) { printf(\"%s \", name); }\n"
+       "static void value(const char *name, int n) { printf(\"%s=%d \", name, n); }\n"
+       "\n"
+       "aaudio_result_t AAudio_createStreamBuilder(AAudioStreamBuilder **out) {\n"
+       "  trace(\"create\");\n"
+       "  *out = is(\"null-builder\") ? NULL : &builder;\n"
+       "  return AAUDIO_OK;\n"
+       "}\n"
+       "\n"
+       "#define SETTER(name, label) \\\n"
+       "  void AAudioStreamBuilder_set##name(AAudioStreamBuilder *b, int32_t n) { \\\n"
+       "    assert(b == &builder); value(label, n); \\\n"
+       "  }\n"
+       "SETTER(Direction, \"dir\")\n"
+       "SETTER(Format, \"format\")\n"
+       "SETTER(ChannelCount, \"channels\")\n"
+       "SETTER(SampleRate, \"rate\")\n"
+       "SETTER(PerformanceMode, \"perf\")\n"
+       "SETTER(BufferCapacityInFrames, \"cap\")\n"
+       "#undef SETTER\n"
+       "void AAudioStreamBuilder_setSharingMode(AAudioStreamBuilder *b, int32_t n) {\n"
+       "  assert(b == &builder && (n == AAUDIO_SHARING_MODE_EXCLUSIVE || n == AAUDIO_SHARING_MODE_SHARED));\n"
+       "  value(\"sharing\", n);\n"
+       "  b->sharing = n;\n"
+       "}\n"
+       "void AAudioStreamBuilder_setDataCallback(AAudioStreamBuilder *b, AAudioStream_dataCallback cb, void *user) {\n"
+       "  assert(b == &builder); value(\"data\", cb != NULL && user == &ctx);\n"
+       "}\n"
+       "void AAudioStreamBuilder_setErrorCallback(AAudioStreamBuilder *b, AAudioStream_errorCallback cb, void *user) {\n"
+       "  assert(b == &builder); value(\"error\", cb != NULL && user == &ctx);\n"
+       "}\n"
+       "aaudio_result_t AAudioStreamBuilder_openStream(AAudioStreamBuilder *b, AAudioStream **out) {\n"
+       "  assert(b == &builder);\n"
+       "  trace(\"open\");\n"
+       "  if (is(\"open-retry\") && b->sharing == AAUDIO_SHARING_MODE_EXCLUSIVE) return AAUDIO_ERROR_UNAVAILABLE;\n"
+       "  if (!is(\"null-stream\")) *out = &streams[b->sharing];\n"
+       "  return AAUDIO_OK;\n"
+       "}\n"
+       "aaudio_result_t AAudioStreamBuilder_delete(AAudioStreamBuilder *b) {\n"
+       "  assert(b == &builder); trace(\"delete\"); return AAUDIO_OK;\n"
+       "}\n"
+       "\n"
+       "#define GETTER(name, label, result) \\\n"
+       "  int32_t AAudioStream_get##name(AAudioStream *s) { \\\n"
+       "    assert(s == &streams[0] || s == &streams[1]); trace(label); return (result); \\\n"
+       "  }\n"
+       "GETTER(FramesPerBurst, \"burst\", 48)\n"
+       "GETTER(BufferCapacityInFrames, \"capacity\", is(\"bad-capacity\") ? 257 : 192)\n"
+       "GETTER(BufferSizeInFrames, \"get-buffer\", 72)\n"
+       "GETTER(Format, \"fmt\", AAUDIO_FORMAT_PCM_FLOAT)\n"
+       "GETTER(SampleRate, \"sample\", s == &streams[0] && !is(\"exclusive\") ? 44100 : 48000)\n"
+       "GETTER(ChannelCount, \"channels\", 2)\n"
+       "GETTER(PerformanceMode, \"perf\", AAUDIO_PERFORMANCE_MODE_LOW_LATENCY)\n"
+       "GETTER(SharingMode, \"sharing\", s->sharing)\n"
+       "GETTER(XRunCount, \"xruns\", 7)\n"
+       "GETTER(State, \"state\", AAUDIO_STREAM_STATE_STOPPED)\n"
+       "#undef GETTER\n"
+       "\n"
+       "int32_t AAudioStream_setBufferSizeInFrames(AAudioStream *s, int32_t n) {\n"
+       "  assert(s == &streams[0] || s == &streams[1]); value(\"set\", n);\n"
+       "  return is(\"open-retry\") ? 0 : 80;\n"
+       "}\n"
+       "aaudio_result_t AAudioStream_close(AAudioStream *s) {\n"
+       "  assert(s == &streams[0] || s == &streams[1]); value(\"close\", s->sharing);\n"
+       "  return is(\"close-failure\") ? AAUDIO_ERROR_TIMEOUT : AAUDIO_OK;\n"
+       "}\n"
+       "aaudio_result_t AAudioStream_requestStart(AAudioStream *s) {\n"
+       "  assert(s == &streams[0] || s == &streams[1]); trace(\"start\"); return AAUDIO_OK;\n"
+       "}\n"
+       "aaudio_result_t AAudioStream_requestStop(AAudioStream *s) {\n"
+       "  assert(s == &streams[0] || s == &streams[1]); trace(\"stop\"); return AAUDIO_OK;\n"
+       "}\n"
+       "aaudio_result_t AAudioStream_waitForStateChange(AAudioStream *s, aaudio_stream_state_t in,\n"
+       "                                                aaudio_stream_state_t *out, int64_t ns) {\n"
+       "  assert(s == &streams[0] || s == &streams[1]); value(\"wait\", in); value(\"timeout\", (int)ns);\n"
+       "  *out = AAUDIO_STREAM_STATE_STOPPED;\n"
+       "  return AAUDIO_ERROR_TIMEOUT;\n"
+       "}\n"))
+
+;; Call the shipped adapter's ops and expose return values, handles and negotiated info.
+(def- sdk-driver () -> str
+  (cat "/* The host adapter owns callback forwarding. The audio engine is outside this fixture. */\n"
+       "int32_t adsp_aa_data_callback(struct adsp_aa_ctx *c, void *audio, int32_t frames) {\n"
+       "  (void)c; (void)audio; (void)frames; return ADSP_AA_CONTINUE;\n"
+       "}\n"
+       "void adsp_aa_error_callback(struct adsp_aa_ctx *c, int32_t code) { (void)c; (void)code; }\n"
+       "\n"
+       "static void lifecycle(const struct adsp_aa_platform_ops *ops, void *stream) {\n"
+       "  int32_t next = -1;\n"
+       "  int32_t start = ops->start_stream(ops->user, stream);\n"
+       "  int32_t state = ops->get_state(ops->user, stream);\n"
+       "  int32_t stop = ops->request_stop(ops->user, stream);\n"
+       "  int32_t wait = ops->wait_for_state_change(ops->user, stream, state, &next, 123);\n"
+       "  int32_t xruns = ops->get_xrun_count(ops->user, stream);\n"
+       "  int32_t close = ops->close_stream(ops->user, stream);\n"
+       "  printf(\"=> %d %d %d %d %d %d %d\\n\", start, state, stop, wait, next, xruns, close);\n"
+       "}\n"
+       "\n"
+       "int main(int argc, char **argv) {\n"
+       "  struct adsp_aa_platform_ops ops;\n"
+       "  struct adsp_aa_stream_info info = {0};\n"
+       "  void *host = &ctx;\n"
+       "  void *stream = &ctx;\n"
+       "  if (argc != 2 || adsp_aa_android_ops_init(&ops, &host) != 0 || host != NULL) return 2;\n"
+       "  scenario = argv[1];\n"
+       "  if (is(\"null-lifecycle\")) {\n"
+       "    lifecycle(&ops, NULL);\n"
+       "    return 0;\n"
+       "  }\n"
+       "  int rc = ops.open_stream(ops.user, &ctx, is(\"bad-request\") ? 0 : 48000, 2, 256,\n"
+       "                           is(\"no-info\") ? NULL : &info, &stream);\n"
+       "  char handle = stream == &streams[0] ? 'E' : stream == &streams[1] ? 'S' : stream == &ctx ? 'U' : '?';\n"
+       "  printf(\"=> %d %c:%d,%d,%d,%d,%d,%d,%d,%d,%d\\n\", rc, handle,\n"
+       "         info.format, info.sample_rate, info.channel_count, info.performance_mode, info.sharing_mode,\n"
+       "         info.frames_per_burst, info.buffer_capacity, info.buffer_size, info.xrun_probe_result);\n"
+       "  if (is(\"exclusive\") && rc == 0) lifecycle(&ops, stream);\n"
+       "  adsp_aa_android_ops_destroy(host);\n"
+       "  return 0;\n"
+       "}\n"))
+
+(type sdk-case (tuple str str))
+(type sdk-mutant (tuple str str str i64))
+
+;; Expected builder wiring and call order for one exclusive or shared attempt.
+(def- builder-trace ((sharing str)) -> str
+  (cat "create dir=0 format=2 channels=2 rate=48000 perf=12 sharing=" sharing
+       " cap=256 data=1 error=1 open delete "))
+
+;; Assert the exact call sequence, handle identity, return status and negotiated fields.
+(def- sdk-cases () -> (list sdk-case)
+  (let ((exclusive (builder-trace "0"))
+        (shared (builder-trace "1"))
+        (configured "burst capacity set=96 ")
+        (queries "fmt sample channels perf sharing xruns ")
+        (failed "=> -1 U:0,0,0,0,0,0,0,0,0\n"))
+    (list
+      (vec "exclusive" (cat exclusive configured queries "=> 0 E:2,48000,2,12,0,48,192,80,7\n"
+                         "start state stop wait=10 timeout=123 xruns close=0 => 0 10 0 -885 10 7 0\n"))
+      (vec "open-retry" (cat exclusive shared configured "get-buffer " queries "=> 0 S:2,48000,2,12,1,48,192,72,7\n"))
+      (vec "rate-retry" (cat exclusive configured queries "close=0 " shared configured queries
+                          "=> 0 S:2,48000,2,12,1,48,192,80,7\n"))
+      (vec "close-failure" (cat exclusive configured queries "close=0 => -2 U:2,44100,2,12,0,48,192,80,7\n"))
+      (vec "bad-capacity" (cat exclusive "burst capacity close=0 " shared "burst capacity close=1 " failed))
+      (vec "null-builder" (cat "create create " failed))
+      (vec "null-stream" (cat exclusive shared failed))
+      (vec "bad-request" failed)
+      (vec "no-info" (cat exclusive configured "=> 0 E:0,0,0,0,0,0,0,0,0\n"))
+      (vec "null-lifecycle" "=> -892 12 0 0 -1 -1 0\n"))))
+
+;; Each mutation targets a different way the SDK glue can misapply a correct leaf result.
+(def- sdk-mutants () -> (list sdk-mutant)
+  (list #("swap capacity and burst" "adsp_s_aa_host_buffer_request(cap, burst, h_max)"
+          "adsp_s_aa_host_buffer_request(burst, cap, h_max)" 0)
+        #("skip buffer size fallback" ": AAudioStream_getBufferSizeInFrames(s);" ": set_sz;" 1)
+        #("retry in exclusive mode" "h_max, AAUDIO_SHARING_MODE_SHARED, out_info, &s)"
+          "h_max, AAUDIO_SHARING_MODE_EXCLUSIVE, out_info, &s)" 2)
+        #("ignore exclusive close failure" "if (s && !adsp_s_aa_host_handle_ok(AAudioStream_close(s), 1)) return AA_RETRY_CLOSE_FAILED;"
+          "if (s) AAudioStream_close(s);" 3)))
+
+;; Compile the actual Android branch and link it against the fake SDK and the verified leaf.
+(def- link-sdk-host ((cc str) (inc str) (tmp str) (src str) (obj str)) -> str (!io !exec)
+  (let ((bin (sh/path-join tmp "check-sdk-host")))
+    (checked (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-D__ANDROID__"
+                   "-I" tmp "-I" inc src (sh/path-join tmp "sdk-driver.c") obj "-o" bin) "")
+    bin))
+
+;; Check real execution of the shipping adapter against each scenario.
+(def- check-sdk-cases ((bin str) (rows (list sdk-case))) -> i64 (!io !exec)
+  (if (null rows) 0
+    (let* ((row (car rows))
+           (got (checked (list bin (at row 0)) "")))
+      (if (not (equal got (at row 1)))
+        (error (cat "AAudio fake SDK " (at row 0) "\nexpected " (at row 1) "got " got)))
+      (check-sdk-cases bin (cdr rows)))))
+
+;; Require each planted C fault to compile, run and produce a wrong trace or result.
+(def- check-sdk-mutants ((cc str) (inc str) (tmp str) (obj str) (source str)
+                         (rows (list sdk-case)) (remaining (list sdk-mutant))) -> i64 (!io !fs !exec)
+  (if (null remaining) 0
+    (let* ((m (car remaining)) (parts (s/split-str source (at m 1)))
+           (path (sh/path-join tmp "host-mutant.c"))
+           (row (nth (at m 3) rows)))
+      (if (not (fx= (len parts) 2)) (error (cat "expected one C mutation site for " (at m 0))))
+      (write-file path (string-join parts (at m 2)))
+      (let* ((bin (link-sdk-host cc inc tmp path obj))
+             (got (checked (list bin (at row 0)) "")))
+        (if (equal got (at row 1)) (error (cat "surviving AAudio C mutant: " (at m 0))))
+        (print (cat "[OK] killed AAudio C mutant: " (at m 0) " (" (at row 0) ")")))
+      (check-sdk-mutants cc inc tmp obj source rows (cdr remaining)))))
+
+;; Generate the fixture in the suite's isolated directory and run baseline and mutation checks.
+(def- run-sdk-suite ((cc str) (inc str) (tmp str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((src (sh/path-join inc "adsp_aaudio_host.c"))
+        (dir (sh/path-join tmp "aaudio"))
+        (rows (sdk-cases)))
+    (sh/mkdir-p dir)
+    (write-file (sh/path-join dir "AAudio.h") (fake-sdk-header))
+    (write-file (sh/path-join tmp "sdk-driver.c") (cat (fake-sdk) "\n" (sdk-driver)))
+    (check-sdk-cases (link-sdk-host cc inc tmp src obj) rows)
+    (print (cat "[OK] AAudio fake SDK integration: " (str (len rows)) " scenarios"))
+    (check-sdk-mutants cc inc tmp obj (read-file src) rows (sdk-mutants))))
+
+;; Return the input index of the first unequal scalar or -1 on exact agreement.
+(def- first-diff ((want (list str)) (got (list str)) (index i64)) -> i64
+  (cond
+    ((null want) -1)
+    ((equal (car want) (car got)) (first-diff (cdr want) (cdr got) (fx+ index 1)))
+    (t index)))
+
+;; Reject lost or extra output even when a mutation is expected to disagree.
+(def- compare-rows ((want (list str)) (got (list str))) -> i64
+  (if (fx= (len want) (len got)) (first-diff want got 0)
+    (error (cat "expected " (str (len want)) " answers, got " (str (len got))))))
+
+;; Verify both ELF targets, compare the host ABI side by side, then rebuild and kill each mutant.
+(def- run-suite ((root str) (cc str) (tmp str) (host str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (verifier (or (sh/getenv "ALIEN_IR_VERIFY_BIN") (sh/path-join root "build/alien-ir-verify")))
+         (inc (sh/path-join root "ext/audio_rt/android"))
+         (src (sh/path-join inc "adsp_aaudio_host_leaf_s.aln"))
+         (other (if (equal host "x86-64-linux") "aarch64-linux" "x86-64-linux"))
+         (rows (cases))
+         (input (cat (string-join (stimuli rows nil) "\n") "\n"))
+         (want (answers rows nil))
+         (text (read-file src))
+         (m-path (sh/path-join tmp "mutant.aln")))
+    (if (fx< (len rows) 2000) (error "AAudio parity corpus has fewer than 2000 cases"))
+    (write-file (sh/path-join tmp "caller.c") (caller))
+    (compile-leaf alien verifier other src tmp)
+    (let* ((obj (compile-leaf alien verifier host src tmp))
+           (got (observe cc inc tmp obj input))
+           (diff (compare-rows want got)))
+      (if (fx>= diff 0)
+        (error (cat "AAudio parity failed for " (wire (nth diff rows))
+                    " expected " (nth diff want) " got " (nth diff got))))
+      (print (cat "[OK] AAudio strict IR verification for " host " and " other))
+      (print (cat "[OK] AAudio host differential parity: " (str (len rows)) " cases"))
+      (run-sdk-suite cc inc tmp obj))
+    (run-mutants (mutants) alien verifier host cc inc tmp m-path text input rows want)))
+
+;; Apply each source change in isolation and require a concrete wrong answer.
+(def- run-mutants ((remaining (list mutant)) (alien str) (verifier str)
+                   (host str) (cc str) (inc str) (tmp str) (m-path str) (text str)
+                   (input str) (rows (list (list i64))) (want (list str))) -> i64 (!io !fs !exec)
+  (if (null remaining) 0
+    (let* ((m (car remaining)) (parts (s/split-str text (at m 1))))
+      (if (not (fx= (len parts) 2)) (error (cat "expected one mutation site for " (at m 0))))
+      (write-file m-path (string-join parts (at m 2)))
+      (let* ((obj (compile-leaf alien verifier host m-path tmp))
+             (got (observe cc inc tmp obj input))
+             (diff (compare-rows want got)))
+        (if (fx< diff 0) (error (cat "surviving AAudio mutant: " (at m 0))))
+        (print (cat "[OK] killed " (at m 0) " on " (wire (nth diff rows))
+                    " expected " (nth diff want) " got " (nth diff got))))
+      (run-mutants (cdr remaining) alien verifier host cc inc tmp m-path text input rows want))))
+
+;; Run standalone from the repository root or under the audio suite's isolated runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
+         (os (s/trim (checked (list "uname" "-s") "")))
+         (arch (s/trim (checked (list "uname" "-m") "")))
+         (host (cond ((equal arch "x86_64") "x86-64-linux") ((equal arch "aarch64") "aarch64-linux") (t ""))))
+    (if (or (not (equal os "Linux")) (equal host ""))
+      (progn (print "[SKIP] AAudio host differential parity: needs x86-64 or AArch64 Linux") 0)
+      (if-some (cc (sh/which "cc"))
+        (sh/with-temp-dir "aaudio-host-leaf"
+          (lambda ((tmp str)) -> i64 (run-suite root cc tmp host)))
+        (progn (print "[SKIP] AAudio host differential parity: cc not found") 0)))))

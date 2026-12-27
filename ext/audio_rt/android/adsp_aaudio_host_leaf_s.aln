@@ -1,0 +1,32 @@
+;;; Zero-GC policy for the Android AAudio host. The SDK adapter owns all handles.
+;;; The generated header is the C ABI for these hidden leaves.
+
+;; Admit only requests that fit the AAudio builder's signed fields and channel limit.
+(def adsp_s_aa_host_request_ok ((has_ctx i64) (rate i64) (channels i64) (max_frames i64) (max_channels i64)) -> i64
+  (return (if (and (!= has_ctx 0) (> rate 0) (<= rate 2147483647)
+                   (> channels 0) (<= channels max_channels)
+                   (> max_frames 0) (<= max_frames 2147483647)) 1 0)))
+
+;; Both a successful SDK status and a returned handle are needed before using it.
+(def adsp_s_aa_host_handle_ok ((status i64) (has_handle i64)) -> i64
+  (return (if (and (= status 0) (!= has_handle 0)) 1 0)))
+
+;; Reject invalid capacities with -3. Otherwise request two bursts if they fit.
+(def adsp_s_aa_host_buffer_request ((capacity i64) (burst i64) (max_frames i64)) -> i64
+  (if (or (<= capacity 0) (> capacity max_frames)) (return -3))
+  (return (if (and (> burst 0) (<= burst (sar capacity 1))) (* burst 2) capacity)))
+
+;; A positive setBufferSizeInFrames result is already the effective size.
+(def adsp_s_aa_host_buffer_set_ok ((size i64)) -> i64
+  (return (if (> size 0) 1 0)))
+
+;; Retry in shared mode on exclusive failure or a measured exclusive rate mismatch.
+(def adsp_s_aa_host_retry_shared ((status i64) (has_info i64) (actual_rate i64) (requested_rate i64)) -> i64
+  (return (if (or (!= status 0) (and (!= has_info 0) (!= actual_rate requested_rate))) 1 0)))
+
+;; With no stream, start reports an invalid handle, state reports closed, and xruns are unavailable.
+;; Stop, wait and close are successful no-ops (operation 0).
+(def adsp_s_aa_host_no_stream ((operation i64)) -> i64
+  (if (= operation 1) (return -892))
+  (if (= operation 2) (return 12))
+  (return (if (= operation 3) -1 0)))
