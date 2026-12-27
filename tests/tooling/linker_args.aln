@@ -16,18 +16,18 @@
   (export arg-calls call-with call-with-suffix expand arg-in flag-kept version-scripts link-ok sections-ok selfcheck arg-after arg-ending)
 
   ;; True when arg is one of args, whole.
-  (def- arg-in ((arg str) (args (list str))) -> bool
+  (def arg-in ((arg str) (args (list str))) -> bool
     (and (pairp args) (or (equal arg (car args)) (arg-in arg (cdr args)))))
 
   ;; Recorded calls, each a list of whole arguments starting with the tool name.
-  (def- arg-calls ((lines (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+  (def arg-calls ((lines (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
     (cond ((null lines) (reverse (if (null cur) acc (cons (reverse cur) acc))))
           ((equal (car lines) "==CALL==")
            (arg-calls (cdr lines) nil (if (null cur) acc (cons (reverse cur) acc))))
           (t (arg-calls (cdr lines) (cons (car lines) cur) acc))))
 
   ;; The first recorded call carrying arg exactly, or nil.
-  (def- call-with ((calls (list (list str))) (arg str)) -> (? (list str))
+  (def call-with ((calls (list (list str))) (arg str)) -> (? (list str))
     (cond ((null calls) nil)
           ((arg-in arg (car calls)) (car calls))
           (t (call-with (cdr calls) arg))))
@@ -37,19 +37,19 @@
     (and (pairp args) (or (s/ends-with (car args) suffix) (any-suffix (cdr args) suffix))))
 
   ;; The first recorded call with an argument ending in suffix, or nil.
-  (def- call-with-suffix ((calls (list (list str))) (suffix str)) -> (? (list str))
+  (def call-with-suffix ((calls (list (list str))) (suffix str)) -> (? (list str))
     (cond ((null calls) nil)
           ((any-suffix (car calls) suffix) (car calls))
           (t (call-with-suffix (cdr calls) suffix))))
 
   ;; The argument after an exact flag, or "".
-  (def- arg-after ((args (list str)) (flag str)) -> str
+  (def arg-after ((args (list str)) (flag str)) -> str
     (cond ((or (null args) (null (cdr args))) "")
           ((equal (car args) flag) (car (cdr args)))
           (t (arg-after (cdr args) flag))))
 
   ;; The first argument ending with suffix, or "".
-  (def- arg-ending ((args (list str)) (suffix str)) -> str
+  (def arg-ending ((args (list str)) (suffix str)) -> str
     (cond ((null args) "") ((s/ends-with (car args) suffix) (car args))
           (t (arg-ending (cdr args) suffix))))
 
@@ -69,7 +69,7 @@
 
   ;; One invocation with -Wl lists and -Xlinker pairs expanded into single linker arguments.
   ;; -Xlinker at the end of a line has no argument to take, so it stays as it was and matches nothing.
-  (def- expand ((args (list str))) -> (list str)
+  (def expand ((args (list str))) -> (list str)
     (if (null args)
       nil
       (let ((a (car args)))
@@ -88,14 +88,14 @@
 
   ;; True when flag appears whole and nothing after it cancels it. A later --no-gc-sections wins with a
   ;; real linker, so presence alone wouldn't prove anything, and a flag in last place still counts.
-  (def- flag-kept ((args (list str)) (flag str) (cancels (list str)) (prefix str)) -> bool
+  (def flag-kept ((args (list str)) (flag str) (cancels (list str)) (prefix str)) -> bool
     (cond ((null args) nil)
           ((equal (car args) flag) (none-cancel (cdr args) cancels prefix))
           (t (flag-kept (cdr args) flag cancels prefix))))
 
   ;; Every version script an expanded invocation names, whichever spelling reached the linker. The
   ;; separated form, --version-script then its path, counts too, and so does -version-script.
-  (def- version-scripts ((args (list str))) -> (list str)
+  (def version-scripts ((args (list str))) -> (list str)
     (if (null args)
       nil
       (let ((a (car args)))
@@ -140,7 +140,7 @@
   ;; exactly one version script and it is the intended path, and every caller-named argument present.
   ;; Compiler section flags are the caller's to require, because a build may compile its C in a separate
   ;; call from the one that links.
-  (def- link-ok ((args (list str)) (script str) (required (list str)) (z-values (list str))) -> bool
+  (def link-ok ((args (list str)) (script str) (required (list str)) (z-values (list str))) -> bool
     (let ((xs (expand args)))
       (and (flag-kept xs "L:--gc-sections" (list "L:--no-gc-sections") "")
            (equal (version-scripts xs) (list script))
@@ -153,7 +153,7 @@
         (and (equal (z-last ops (z-key (car values)) "") (car values)) (all-z ops (cdr values)))))
 
   ;; True when compiler section flags survive to the end of a call, with hidden visibility.
-  (def- sections-ok ((args (list str))) -> bool
+  (def sections-ok ((args (list str))) -> bool
     (let ((xs (expand args)))
       (and (flag-kept xs "-ffunction-sections" (list "-fno-function-sections") "")
            (flag-kept xs "-fdata-sections" (list "-fno-data-sections") "")
@@ -161,7 +161,7 @@
 
   ;; The predicate on the spellings that used to slip past a substring search. Tests assert this beside
   ;; their real call, so a helper that stops expanding -Wl lists fails where it's used.
-  (def- selfcheck () -> bool
+  (def selfcheck () -> bool
     (let ((good (list "cc" "-shared" "-Wl,--gc-sections" "-Wl,--version-script=/x/a.map" "-Wl,-z,now")))
       (and (link-ok good "/x/a.map" (list "-shared") (list "now"))
            (not (link-ok (list "cc" "-Wl,--gc-sections-typo" "-Wl,--version-script=/x/a.map")
