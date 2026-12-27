@@ -14,7 +14,7 @@ function Install-Alien([bool]$ModifyPath) {
     $tools = 'alien', 'alien-run', 'alien-compiler', 'alien-fmt'
     $tagPattern = '\Av(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?\z'
 
-    # Follow redirects by hand so that every hop must be HTTPS.
+    # Follow redirects by hand so that every hop must be HTTPS. The timeouts bound each request and read, not the whole download.
     function Save-Url([string]$Url, [string]$Path) {
         $uri = [Uri]$Url
         for ($hop = 0; $hop -lt 10; $hop++) {
@@ -22,7 +22,7 @@ function Install-Alien([bool]$ModifyPath) {
             $request = [Net.HttpWebRequest][Net.WebRequest]::Create($uri)
             $request.AllowAutoRedirect = $false
             $request.UserAgent = 'alien-install'
-            $request.Timeout = 30000
+            $request.Timeout = 30000; $request.ReadWriteTimeout = 30000
             try { $response = $request.GetResponse() } catch { throw "alien-install: download failed: $Url ($($_.Exception.Message))" }
             try {
                 $status = [int]$response.StatusCode
@@ -32,7 +32,7 @@ function Install-Alien([bool]$ModifyPath) {
                 }
                 if ($status -ne 200) { throw "alien-install: download failed: $Url (HTTP $status)" }
                 $file = [IO.File]::Create($Path)
-                try { $response.GetResponseStream().CopyTo($file) } finally { $file.Dispose() }
+                try { $response.GetResponseStream().CopyTo($file) } catch { throw "alien-install: download failed: $Url ($($_.Exception.Message))" } finally { $file.Dispose() }
                 return
             } finally { $response.Close() }
         }
@@ -76,10 +76,9 @@ function Install-Alien([bool]$ModifyPath) {
     }
 
     function Test-Toolchain([string]$Bin, [string]$Tag) {
-        $output = & "$Bin\alien.exe" --version
-        if ($LASTEXITCODE -ne 0 -or "$output" -cne "alien $Tag") { throw "alien-install: $Tag failed its smoke test in $Bin" }
-        $null = & "$Bin\alien-run.exe" --help
-        if ($LASTEXITCODE -ne 0) { throw "alien-install: $Tag failed its smoke test in $Bin" }
+        try { $output = & "$Bin\alien.exe" --version; $first = $LASTEXITCODE; $null = & "$Bin\alien-run.exe" --help }
+        catch { throw "alien-install: $Tag failed its smoke test in $Bin" }
+        if ($first -ne 0 -or $LASTEXITCODE -ne 0 -or "$output" -cne "alien $Tag") { throw "alien-install: $Tag failed its smoke test in $Bin" }
     }
 
     # Toolchain name behind a junction made by this installer, empty when nothing exists. The rest belongs to the user.
@@ -97,39 +96,39 @@ function Install-Alien([bool]$ModifyPath) {
     }
 
     # Windows cannot replace a junction in one step: keep the old one as current.old until the new one works.
-    # Undo in finally, which also runs on Ctrl+C, and from what is on disk. After a kill, the next run repairs.
+    # Undo in finally, which also runs on Ctrl+C, only the moves this run completed. After a kill, the next run repairs.
     function Switch-Current([string]$Root, [string]$Target, [string]$Tag) {
         $current = "$Root\current"; $old = "$Root\current.old"; $new = "$Root\current.new"
-        if (Test-Link $new) { [IO.Directory]::Delete($new) }
-        $hadOld = Test-Link $current; $works = $false
+        if (Test-Link $new) { [IO.Directory]::Delete($new) }; if (Test-Link $old) { throw "alien-install: $old appeared while downloading" }
+        $hadOld = Test-Link $current; $works = $false; $movedOld = $false; $movedNew = $false
         try {
             $null = New-Item -ItemType Junction -Path $new -Target $Target
-            if ($hadOld) { [IO.Directory]::Move($current, $old) }
-            [IO.Directory]::Move($new, $current)
+            if ($hadOld) { [IO.Directory]::Move($current, $old); $movedOld = $true }
+            [IO.Directory]::Move($new, $current); $movedNew = $true
             Test-Toolchain "$current\bin" $Tag
             $works = $true
         } finally {
             if (-not $works) {
-                if ((Test-Link $current) -and ((Test-Link $old) -or -not $hadOld)) { [IO.Directory]::Delete($current) }
-                if (Test-Link $old) { [IO.Directory]::Move($old, $current) }
+                if ($movedNew -and (Test-Link $current) -ceq [IO.Path]::GetFileName($Target)) { [IO.Directory]::Delete($current) }
+                if ($movedOld -and -not [IO.Directory]::Exists($current) -and -not [IO.File]::Exists($current) -and (Test-Link $old) -ceq $hadOld) { [IO.Directory]::Move($old, $current) }
                 if ([IO.Directory]::Exists($new)) { [IO.Directory]::Delete($new) } # Perhaps not a junction yet.
             }
         }
-        try { if ($hadOld) { [IO.Directory]::Delete($old) } } catch { Write-Warning "alien-install: could not remove $old" -WarningAction Continue }
+        try { if ($movedOld -and (Test-Link $old) -ceq $hadOld) { [IO.Directory]::Delete($old) } } catch { Write-Warning "alien-install: could not remove $old" -WarningAction Continue }
     }
 
     # Edit the raw registry value to keep entries such as %USERPROFILE%\bin. Windows expands them only in ExpandString.
     function Add-UserPath([string]$Bin) {
-        if (($env:Path -split ';') -notcontains $Bin) { $env:Path = "$Bin;$env:Path" }
         $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')
         try {
             $path = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
             $kind = if ($key.GetValueNames() -contains 'Path') { $key.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+            if ($kind -ne 'String' -and $kind -ne 'ExpandString') { throw "alien-install: the user PATH has registry type $kind" }
             $parts = @($path -split ';' | ForEach-Object { $(if ($kind -eq 'ExpandString') { [Environment]::ExpandEnvironmentVariables($_) } else { $_ }).TrimEnd('\') })
-            if ($parts -notcontains $Bin) {
-                $key.SetValue('Path', "$Bin;$path".TrimEnd(';'), $kind)
-                Write-Host "alien-install: added $Bin to the user PATH"
-                # Tell running programs (WM_SETTINGCHANGE) so that new terminals see the change.
+            $changed = $parts -notcontains $Bin
+            if ($changed) { $key.SetValue('Path', "$Bin;$path".TrimEnd(';'), $kind); Write-Host "alien-install: added $Bin to the user PATH" }
+            if (($env:Path -split ';') -notcontains $Bin) { $env:Path = "$Bin;$env:Path".TrimEnd(';') }
+            if ($changed) { # Tell running programs (WM_SETTINGCHANGE) so that new terminals see the change.
                 $signature = '[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr ' +
                     'SendMessageTimeout(IntPtr w, uint m, UIntPtr p, string l, uint f, uint t, out UIntPtr r);'
                 $result = [UIntPtr]::Zero; $user32 = 'AlienInstall.User32' -as [type] # Already defined on a second run.
@@ -162,37 +161,38 @@ function Install-Alien([bool]$ModifyPath) {
         try { $lock = [IO.FileStream]::new("$root\.install.lock", [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose) }
         catch { throw "alien-install: another install is using $root ($($_.Exception.Message))" }
         do { $id = [Guid]::NewGuid().ToString('N').Substring(0, 8) } while ([IO.Directory]::GetFileSystemEntries("$root\toolchains", "*.$id"))
-        $stage = "$root\toolchains\.stage.$id"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $active = Test-Link "$root\current"
-        $null = Test-Link "$root\current.new"
+        if (Test-Link "$root\current.new") { [IO.Directory]::Delete("$root\current.new") }
         if (Test-Link "$root\current.old") { # An earlier run was killed. Keep current only if it works.
             try { Test-Toolchain "$root\current\bin" ($active -replace '\.[a-f0-9]{8}\z'); $works = $true } catch { $works = $false }
             if ($active -and -not $works) { [IO.Directory]::Delete("$root\current") }
             if ($works) { [IO.Directory]::Delete("$root\current.old") } else { [IO.Directory]::Move("$root\current.old", "$root\current") }
         }
-        $null = [IO.Directory]::CreateDirectory($stage)
+        $stageDir = "$root\toolchains\.stage.$id"; $null = New-Item -ItemType Directory -Path $stageDir; $stage = $stageDir
         Write-Host "alien-install: downloading $version for windows-x86_64"
         Save-Url "$base/SHA256SUMS.txt" "$stage\SHA256SUMS.txt"
         Save-Url "$base/$asset" "$stage\$asset"
         Test-Checksum $asset $stage
         $tag = Expand-Package "$stage\$asset" $stage $version
         Test-Toolchain "$stage\alien\bin" $tag
-        $target = "$root\toolchains\$tag.$id"
+        $destination = "$root\toolchains\$tag.$id"
         for ($try = 1; ; $try++) { # Virus scanners can briefly hold new files open.
-            try { [IO.Directory]::Move("$stage\alien", $target); break } catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 300 }
+            try { [IO.Directory]::Move("$stage\alien", $destination); $target = $destination; break }
+            catch { if ($try -ge 10) { throw "alien-install: could not move the new toolchain into place ($($_.Exception.Message))" }; Start-Sleep -Milliseconds 300 }
         }
         Switch-Current $root $target $tag
         try { if ($ModifyPath) { Add-UserPath "$root\current\bin" } }
         catch { Write-Warning "alien-install: check that the user PATH contains $root\current\bin ($($_.Exception.Message))" -WarningAction Continue }
         Write-Host "alien-install: installed alien $tag in $root; open a new terminal or run $root\current\bin\alien.exe --version"
-    } finally { # Never remove a toolchain that a junction names, or may name.
-        [Net.ServicePointManager]::SecurityProtocol = $protocol
-        if ($target -and -not (@('current', 'current.old', 'current.new' | ForEach-Object { try { Test-Link "$root\$_" } catch { $id } }) -match $id)) {
-            Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue
-        }
-        if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
-        if ($lock) { $lock.Dispose() }
+    } finally { # Never remove a toolchain that a junction names in full, or may name. Cleanup errors keep no lock.
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = $protocol
+            if ($target) { $name = [IO.Path]::GetFileName($target)
+                if (@('current', 'current.old', 'current.new' | ForEach-Object { try { Test-Link "$root\$_" } catch { $name } }) -notcontains $name) {
+                    Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction SilentlyContinue } }
+            if ($stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+        } finally { if ($lock) { $lock.Dispose() } }
     }
 }
 

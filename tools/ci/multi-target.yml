@@ -1911,12 +1911,14 @@ jobs:
             "$($environment.GetValueKind('Path')) $($environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))"
           }
           $userPath = Get-UserPath
-
-          # Windows packages are not published: the shipped script must refuse before it changes anything.
-          foreach ($shell in 'powershell', 'pwsh') {
-            $log = & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoModifyPath 2>&1 | Out-String
-            if ($LASTEXITCODE -eq 0 -or $log -notmatch 'not available' -or (Test-Path -LiteralPath $root)) { throw "$shell guard: $log" }
-          }
+          $env:PATH_CHECK = "$env:RUNNER_TEMP\check-user-path.ps1"
+          Set-Content -LiteralPath $env:PATH_CHECK @(
+            'function Assert-UserPath([string]$Want, [string]$When) {'
+            '  $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment")'
+            '  try { $got = if ($key.GetValueNames() -notcontains "Path") { "none" } else { "$($key.GetValueKind("Path")) $($key.GetValue("Path", "", "DoNotExpandEnvironmentNames"))" } }'
+            '  finally { $key.Dispose() }'
+            '  if ($got -cne $Want) { throw "user PATH $When is $got, expected $Want" }'
+            '}')
 
           # Test a copy that enables the installer as promotion will, but copies downloads from a local mirror.
           $errors = $null
@@ -1927,18 +1929,23 @@ jobs:
           if ($errors -or -not $save -or $guard -isnot [Management.Automation.Language.ThrowStatementAst]) { throw "install.ps1 has changed shape: $errors" }
           $from = $save.Extent.EndOffset
           $copy = $source.Substring(0, $save.Extent.StartOffset) +
-            'function Save-Url([string]$Url, [string]$Path) { Copy-Item -LiteralPath ($Url.Replace("https://github.com/alienlang/alien/releases", $env:MIRROR)) -Destination $Path }
+            'function Save-Url([string]$Url, [string]$Path) {
+              if ($env:EXTERNAL) { $null = New-Item -ItemType Directory -Force $env:EXTERNAL; [IO.File]::WriteAllText("$env:EXTERNAL\mine", "mine"); $env:EXTERNAL = "" }
+              if ($env:LATE_OLD) { $null = New-Item -ItemType Junction -Path "$env:ALIEN_INSTALL\current.old" -Target $env:LATE_OLD; $env:LATE_OLD = "" }
+              if ($env:FAULT -eq "download" -and $Url -like "*.zip") { [IO.File]::WriteAllText($Path, "partial"); Test-Fault download }
+              Copy-Item -LiteralPath ($Url.Replace("https://github.com/alienlang/alien/releases", $env:MIRROR)) -Destination $Path }
               # Fail once at the place that FAULT names.
               function Test-Fault([string]$Place) { if ($env:FAULT -eq $Place) { $env:FAULT = ""; throw "alien-install: injected fault at $Place" } }
-              # Creates the junction, then may fail before the caller learns of it.
-              function New-TestLink([string]$Path, [string]$Target) { New-Item -ItemType Junction -Path $Path -Target $Target; Test-Fault link }
+              # Creates the junction, then may plant a foreign current.old before the switch or fail before the caller learns of it.
+              function New-TestLink([string]$Path, [string]$Target) { New-Item -ItemType Junction -Path $Path -Target $Target; if ($env:RACE_OLD) { $null = New-Item -ItemType Junction -Path "$env:ALIEN_INSTALL\current.old" -Target $env:RACE_OLD; $env:RACE_OLD = "" }; Test-Fault link }
               # Runs right after the lock opens. Offers the ID in COLLIDE once, then random ones.
               function New-TestGuid { Test-Fault lock; $id = $env:COLLIDE; $env:COLLIDE = ""; if ($id) { [Guid]$id.PadRight(32, "0") } else { [Guid]::NewGuid() } }' +
             $source.Substring($from, $guard.Extent.StartOffset - $from) +
             'try { Install-Alien (-not $NoModifyPath) } catch { "REFUSED: $($_.Exception.Message)"; exit 1 }'
           $copy = $copy.Replace("[Guid]::NewGuid().ToString('N')", "(New-TestGuid).ToString('N')")
           $copy = $copy.Replace('New-Item -ItemType Junction -Path $new -Target $Target', 'New-TestLink $new $Target')
-          if (-not $copy.Contains("(New-TestGuid).ToString('N')") -or -not $copy.Contains('New-TestLink $new $Target')) { throw 'install.ps1 no longer has the expected fault points' }
+          $copy = $copy.Replace('if ($stage) { Remove-Item -LiteralPath $stage', 'Test-Fault cleanup; if ($stage) { Remove-Item -LiteralPath $stage')
+          if (-not $copy.Contains("(New-TestGuid).ToString('N')") -or -not $copy.Contains('New-TestLink $new $Target') -or -not $copy.Contains('Test-Fault cleanup;')) { throw 'install.ps1 no longer has the expected fault points' }
           $enabled = "$env:RUNNER_TEMP\install-enabled.ps1"
           [IO.File]::WriteAllText($enabled, $copy)
           $env:ENABLED = $enabled
@@ -1966,6 +1973,7 @@ jobs:
           }
           Publish-Package 'latest/download' 'v1.0.0'
           Publish-Package 'download/v1.1.0-rc.1' 'v1.1.0-rc.1'
+          Publish-Package 'download/v12345678.1.0' 'v12345678.1.0'
           $faults = [ordered]@{ tamper = 'checksum mismatch'; twice = 'exactly once'; escape = 'unsafe archive entry'; version = 'but got v9.9.9'; smoke = 'failed its smoke test in *\toolchains\.stage.*\alien\bin'; late = 'failed its smoke test in *\current\bin' }
           $i = 0
           foreach ($fault in $faults.Keys) { $i++; Publish-Package "download/v2.0.$i" "v2.0.$i" $fault }
@@ -1973,6 +1981,30 @@ jobs:
           # Record a failure with the installer's own output and go on, so that one run shows every problem.
           $script:bad = 0
           function Add-Failure([string]$What) { $script:bad++; Write-Host "[FAIL] $What" }
+
+          # Run script lines in one session of a shell and return what it printed.
+          function Invoke-Session([string]$Shell, [string[]]$Lines) {
+            $file = "$env:RUNNER_TEMP\install-session.ps1"
+            Set-Content -LiteralPath $file $Lines
+            & $Shell -NoProfile -ExecutionPolicy Bypass -File $file 2>&1 | Out-String
+          }
+
+          # An install that fails at the named place must still release the lock for the next one in the same
+          # session. PATH is checked after each invocation, not only at the end.
+          function Test-Retry([string]$Shell, [string]$Fault) {
+            $env:FAULT = $Fault; $env:ALIEN_VERSION = 'latest'; $env:USER_PATH = $userPath
+            $log = Invoke-Session $Shell @(
+              '. $env:PATH_CHECK'
+              '& $env:ENABLED -NoModifyPath'
+              'if ($LASTEXITCODE -ne 1) { throw "the faulted install exited with $LASTEXITCODE" }'
+              'Assert-UserPath $env:USER_PATH "after the failed install"'
+              '& $env:ENABLED -NoModifyPath'
+              'Assert-UserPath $env:USER_PATH "after the retry"'
+              'exit $LASTEXITCODE')
+            if ($LASTEXITCODE -or $log -notmatch "injected fault at $Fault" -or $log -notmatch 'installed alien v1\.0\.0') { Add-Failure "$Shell retry after a fault at ${Fault}: $log" }
+            else { Write-Host "[PASS] $Shell retry after a fault at $Fault, PATH checked after each invocation" }
+            $env:FAULT = ''
+          }
 
           # Run the copy, then require its outcome, the active version, an unchanged user PATH and no leftovers besides whole
           # toolchains. Refusal is a wildcard pattern.
@@ -1989,6 +2021,16 @@ jobs:
             } else { Write-Host "[PASS] $Shell $Version $Refusal" }
           }
           try {
+            # Windows packages are not published: the shipped script must refuse before it changes the disk or PATH.
+            # Both spellings run here, inside the restoring try, because a guard that edits PATH only when PATH
+            # modification is enabled must still fail and cannot leave the runner changed. The raw registry value
+            # and its kind get checked after each invocation.
+            foreach ($shell in 'powershell', 'pwsh') {
+              $log = & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoModifyPath 2>&1 | Out-String
+              if ($LASTEXITCODE -eq 0 -or $log -notmatch 'not available' -or (Test-Path -LiteralPath $root) -or (Get-UserPath) -cne $userPath) { throw "$shell guard with -NoModifyPath: $log" }
+              $log = & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1 2>&1 | Out-String
+              if ($LASTEXITCODE -eq 0 -or $log -notmatch 'not available' -or (Test-Path -LiteralPath $root) -or (Get-UserPath) -cne $userPath) { throw "$shell guard without -NoModifyPath: $log" }
+            }
             foreach ($shell in 'powershell', 'pwsh') {
               & $shell -NoProfile -Command '"$($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion), CLR $([Environment]::Version)"'
               try {
@@ -2036,12 +2078,66 @@ jobs:
                 if (-not (Test-Path -LiteralPath "$($first.FullName)\bin\alien.exe")) { Add-Failure "$shell removed $($first.Name)" }
 
                 # An install that fails just after it took the lock must release it for the next one in the same session.
-                $env:FAULT = 'lock'
-                $env:ALIEN_VERSION = 'latest'
-                $log = & $shell -NoProfile -ExecutionPolicy Bypass -Command '& $env:ENABLED -NoModifyPath; & $env:ENABLED -NoModifyPath; exit $LASTEXITCODE' 2>&1 | Out-String
-                if ($LASTEXITCODE -or $log -notmatch 'injected fault at lock' -or $log -notmatch 'installed alien v1\.0\.0') { Add-Failure "$shell retry after a fault at the lock: $log" }
-                else { Write-Host "[PASS] $shell retry after a fault at the lock" }
-                $env:FAULT = ''
+                Test-Retry $shell 'lock'
+
+                # Cleanup compares the whole toolchain name. The failed ID below appears in the restored version as
+                # well, and matching it as a substring once kept the failed toolchain.
+                Remove-Item -LiteralPath $root -Recurse -Force
+                $env:COLLIDE = 'abcdef01'; Test-Install $shell 'v12345678.1.0' '' 'v12345678.1.0' 1; $env:COLLIDE = ''
+                $env:COLLIDE = '12345678'; Test-Install $shell 'v2.0.6' $faults['late'] 'v12345678.1.0' 1; $env:COLLIDE = ''
+
+                # A stale current.new goes even when the install then refuses, and a download cut short leaves
+                # neither a partial file nor a stage behind.
+                $null = New-Item -ItemType Junction -Path "$root\current.new" -Target "$root\toolchains\v12345678.1.0.abcdef01"
+                Test-Install $shell 'v2.0.1' $faults['tamper'] 'v12345678.1.0' 1
+                $env:FAULT = 'download'; Test-Install $shell 'latest' 'injected fault at download' 'v12345678.1.0' 1; $env:FAULT = ''
+
+                # A directory that appears while downloading, where the toolchain would go, belongs to whoever made
+                # it. Cleanup once removed it, because the target was named before the move.
+                $env:COLLIDE = 'deadbeef'; $env:EXTERNAL = "$root\toolchains\v1.0.0.deadbeef"
+                Test-Install $shell 'latest' 'could not move the new toolchain into place' 'v12345678.1.0' 2
+                $env:COLLIDE = ''; $env:EXTERNAL = ''
+                if (Test-Path -LiteralPath "$root\toolchains\v1.0.0.deadbeef\mine") { Write-Host "[PASS] $shell a directory that appeared late stays" }
+                else { Add-Failure "$shell removed a directory that it did not create" }
+                Remove-Item -LiteralPath "$root\toolchains\v1.0.0.deadbeef" -Recurse -Force -ErrorAction SilentlyContinue
+
+                # A current.old that appeared while downloading is not this run's old junction. Trusting it would
+                # let rollback delete the working current and put the stranger in its place.
+                $env:LATE_OLD = "$root\toolchains\v12345678.1.0.abcdef01"; $env:ALIEN_VERSION = 'latest'
+                $log = & $shell -NoProfile -ExecutionPolicy Bypass -File $enabled -NoModifyPath 2>&1 | Out-String; $code = $LASTEXITCODE; $env:LATE_OLD = ''
+                $now = & "$root\current\bin\alien.exe" --version; $kept = @(Get-ChildItem -LiteralPath "$root\toolchains" -Force).Count
+                if ($code -ne 1 -or $log -notmatch 'appeared while downloading' -or $now -cne 'alien v12345678.1.0' -or $kept -ne 1 -or -not (Test-Path -LiteralPath "$root\current.old") -or (Get-UserPath) -cne $userPath) { Add-Failure "$shell a late current.old: $log" }
+                else { Write-Host "[PASS] $shell a late current.old keeps the working current" }
+                if (Test-Path -LiteralPath "$root\current.old") { [IO.Directory]::Delete("$root\current.old") }
+
+                # A foreign current.old can also appear after the preflight. The test hook plants one that points
+                # to a different retained toolchain just after current.new exists, so moving current throws
+                # because its destination exists. Rollback must undo only moves this run completed, or it deletes
+                # the untouched working current and puts the stranger in its place.
+                Test-Install $shell 'latest' '' 'v1.0.0' 2
+                $env:RACE_OLD = "$root\toolchains\v12345678.1.0.abcdef01"; $env:ALIEN_VERSION = 'latest'
+                $log = & $shell -NoProfile -ExecutionPolicy Bypass -File $enabled -NoModifyPath 2>&1 | Out-String; $code = $LASTEXITCODE; $env:RACE_OLD = ''
+                $now = & "$root\current\bin\alien.exe" --version; $kept = @(Get-ChildItem -LiteralPath "$root\toolchains" -Force).Count
+                $foreign = if (Test-Path -LiteralPath "$root\current.old") { [string]@((Get-Item -LiteralPath "$root\current.old" -Force).Target)[0] } else { 'nothing' }
+                if ($code -ne 1 -or $log -notmatch 'REFUSED:' -or $now -cne 'alien v1.0.0' -or $foreign -ine "$root\toolchains\v12345678.1.0.abcdef01" -or $kept -ne 2 -or (Test-Path -LiteralPath "$root\current.new") -or (Get-UserPath) -cne $userPath) { Add-Failure "$shell a current.old that races the switch, active '$now', current.old '$foreign': $log" }
+                else { Write-Host "[PASS] $shell a current.old that races the switch keeps the working current" }
+                if (Test-Path -LiteralPath "$root\current.old") { [IO.Directory]::Delete("$root\current.old") }
+                if (Test-Path -LiteralPath "$root\current.new") { [IO.Directory]::Delete("$root\current.new") }
+
+                # A terminating error at stage cleanup releases the lock too. It leaves its own stage behind, so
+                # this runs after the checks that count leftovers.
+                Test-Retry $shell 'cleanup'
+
+                # Without ALIEN_INSTALL the default sits under USERPROFILE, here a name with a space, an apostrophe
+                # and a letter outside ASCII.
+                $homeDir = "$env:RUNNER_TEMP\home $([char]0xE5)'s"
+                if (Test-Path -LiteralPath $homeDir) { Remove-Item -LiteralPath $homeDir -Recurse -Force }
+                $saved = $env:USERPROFILE; $env:USERPROFILE = $homeDir; $env:ALIEN_INSTALL = ''; $env:ALIEN_VERSION = 'latest'
+                $log = & $shell -NoProfile -ExecutionPolicy Bypass -File $enabled -NoModifyPath 2>&1 | Out-String; $code = $LASTEXITCODE
+                $env:USERPROFILE = $saved; $env:ALIEN_INSTALL = $root
+                $exe = "$homeDir\.alien\current\bin\alien.exe"; $now = if (Test-Path -LiteralPath $exe) { & $exe --version } else { 'nothing' }
+                if ($code -or $now -cne 'alien v1.0.0' -or (Get-UserPath) -cne $userPath) { Add-Failure "$shell default install for an awkward user name: $log" }
+                else { Write-Host "[PASS] $shell default install for an awkward user name" }
 
                 # A real directory named current belongs to the user.
                 Remove-Item -LiteralPath $root -Recurse -Force
@@ -2060,21 +2156,26 @@ jobs:
               @('ExpandString', $mine, $mine),
               @('String', $mine, "$root\current\bin;$mine"))
             $env:ALIEN_VERSION = 'latest'
-            # Install three times in one session. Undo the first PATH edit, so that the second repeats it there.
-            $session = "$env:RUNNER_TEMP\install-session.ps1"
-            Set-Content -LiteralPath $session @(
+            # Install three times in one session, checking the raw value and its type after each invocation. Undo
+            # the first PATH edit, so that the second repeats it there and the third must be a no-op.
+            $sessionLines = @(
+              '. $env:PATH_CHECK'
               '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
+              'Assert-UserPath $env:WANT_PATH "after the first install"'
               '[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true).SetValue("Path", $env:BEFORE, $env:KIND)'
               '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
-              '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }')
+              'Assert-UserPath $env:WANT_PATH "after the second install"'
+              '& $env:ENABLED; if ($LASTEXITCODE) { exit 1 }'
+              'Assert-UserPath $env:WANT_PATH "after the third install"')
             foreach ($shell in 'powershell', 'pwsh') {
               foreach ($case in $cases) {
                 $kind, $before, $want = $case
                 if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
                 $env:BEFORE = $before
                 $env:KIND = $kind
+                $env:WANT_PATH = "$kind $want"
                 $environment.SetValue('Path', $before, $kind)
-                $log = & $shell -NoProfile -ExecutionPolicy Bypass -File $session 2>&1 | Out-String
+                $log = Invoke-Session $shell $sessionLines
                 # A PATH problem is only a warning for users, but a failure here.
                 $ok = $LASTEXITCODE -eq 0 -and $log -notmatch 'check that the user PATH'
                 $after = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
@@ -2082,6 +2183,16 @@ jobs:
                 if ($ok -and $after -ceq $want -and "$now" -ceq $kind) { Write-Host "[PASS] $shell user PATH $kind $before" }
                 else { Add-Failure "$shell user PATH from $kind '$before' became $now '$after' (expected '$want'): $log" }
               }
+              # A registry type that cannot hold a PATH gets a warning, and neither the registry nor the session
+              # PATH may claim an edit that did not happen.
+              $environment.SetValue('Path', [byte[]](1, 2, 3), 'Binary')
+              $log = Invoke-Session $shell @(
+                '& $env:ENABLED'
+                'if ($LASTEXITCODE) { exit 1 }'
+                'if (($env:Path -split ";") -contains "$env:ALIEN_INSTALL\current\bin") { throw "session PATH changed without the registry" }')
+              $after = $environment.GetValue('Path')
+              if ($LASTEXITCODE -or $log -notmatch 'check that the user PATH' -or "$($environment.GetValueKind('Path'))" -cne 'Binary' -or [Convert]::ToBase64String([byte[]]$after) -cne 'AQID') { Add-Failure "$shell user PATH of registry type Binary: $log" }
+              else { Write-Host "[PASS] $shell user PATH of registry type Binary stays, with a warning" }
             }
           } finally {
             if ($had) { $environment.SetValue('Path', $path, $pathKind) } else { $environment.DeleteValue('Path', $false) }

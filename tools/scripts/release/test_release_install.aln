@@ -316,6 +316,98 @@
      (stray-commands (cdr lines) job (cons (cat "release.yml " job " job: unknown form of a checked command: " (car lines)) acc)))
     (t (stray-commands (cdr lines) job acc))))
 
+;; Text of a mapping field. A field that is present but not text gives empty text, so it cannot fall back to a default.
+(def- text-field (v (key str))
+  (match (y/yaml-get v key) ((res/None) (res/None)) ((res/Some (y/YStr text)) (res/Some text)) (_ (res/Some ""))))
+
+;; The defaults.run.shell of a workflow or a job, in the same form. A defaults or run that is present but not a
+;; mapping also gives empty text, so it cannot fall back to a wider default.
+(def- defaults-shell (v)
+  (match (y/yaml-get v "defaults")
+    ((res/None) (res/None))
+    ((res/Some defaults)
+     (match defaults
+       ((y/YMap _)
+        (match (y/yaml-get defaults "run")
+          ((res/None) (res/None))
+          ((res/Some run) (match run ((y/YMap _) (text-field run "shell")) (_ (res/Some ""))))))
+       (_ (res/Some ""))))))
+
+;; True when defaults is absent or a mapping whose run is in turn absent or a mapping. Every workflow and job
+;; must pass, including jobs whose shell this check never resolves.
+(def- defaults-ok-p (v) -> bool
+  (match (y/yaml-get v "defaults")
+    ((res/None) t)
+    ((res/Some defaults)
+     (match defaults
+       ((y/YMap _)
+        (match (y/yaml-get defaults "run") ((res/None) t) ((res/Some (y/YMap _)) t) (_ nil)))
+       (_ nil)))))
+
+;; Shell that GitHub gives a step: its own, then the job default, then the workflow default. Empty when none is
+;; written, because the runner default depends on the image and this check reads brace lists as Bash.
+(def- effective-shell (workflow job step) -> str
+  (match (text-field step "shell")
+    ((res/Some text) text)
+    (_ (match (defaults-shell job)
+         ((res/Some text) text) (_ (match (defaults-shell workflow) ((res/Some text) text) (_ "")))))))
+
+;; Job entries of a workflow, empty when the mapping is absent.
+(def- job-entries (workflow) (match (y/yaml-get-map workflow "jobs") ((res/Some kvs) kvs) (_ nil)))
+
+;; Steps of one job, empty when they are absent or not a sequence.
+(def- steps-of (job) (match (y/yaml-get job "steps") ((res/Some (y/YSeq steps)) steps) (_ nil)))
+
+;; True when text from i on is lower-case hexadecimal.
+(def- hex-p ((text str) (i i64)) -> bool
+  (or (fx>= i (len text)) (and (s/contains "0123456789abcdef" (sub text i (fx+ i 1))) (hex-p text (fx+ i 1)))))
+
+;; True for an action from a repository this check knows, written with a full commit SHA. The list holds
+;; repositories rather than reviewed action and revision pairs, so a new revision still needs its own review. A
+;; local composite action, a container or any other action could select release assets where no command here can
+;; see it. Widen the list only with a review of what the new action can do to the release.
+(def- known-action-p ((uses str)) -> bool
+  (let ((parts (s/split-str uses "@")))
+    (and (= (len parts) 2)
+      (not (null (member (car parts)
+                   '("actions/checkout" "actions/download-artifact" "actions/upload-artifact" "actions/setup-node" "actions/create-github-app-token"))))
+      (= (len (cadr parts)) 40) (hex-p (cadr parts) 0))))
+
+;; Adds a problem unless the check passed.
+(def- maybe ((ok bool) (problem str) (acc (list str))) -> (list str) (if ok acc (cons problem acc)))
+
+;; Problems of one step: an unknown action anywhere, and a script of a checked job without explicit Bash. Other jobs
+;; may use another shell, as a native Windows job will, but their scripts still go through the stray check below.
+(def- step-problems (workflow (name str) job step (acc (list str))) -> (list str)
+  (let* ((uses (text-field step "uses")) (run (y/yaml-get step "run"))
+         (script (match run ((res/Some (y/YStr _)) t) (_ nil))) (where (cat "release.yml " name " job: ")))
+    (maybe (or (not script) (not (or (equal name "verify") (equal name "publish"))) (equal (effective-shell workflow job step) "bash"))
+      (cat where "a run script does not get explicit Bash")
+      (maybe (match uses ((res/None) t) ((res/Some text) (known-action-p text)))
+        (cat where "action " (match uses ((res/Some text) text) (_ "")) " is not one this check knows")
+        (maybe (match step ((y/YMap _) t) (_ nil)) (cat where "a step is not a mapping") acc)))))
+
+;; Problems of steps in order, over the problems already found.
+(def- steps-problems (workflow (name str) job steps (acc (list str))) -> (list str)
+  (if (null steps) acc (steps-problems workflow name job (cdr steps) (step-problems workflow name job (car steps) acc))))
+
+;; Problems of one job. A job that is not a mapping hides whatever it was meant to hold, so it counts too, and
+;; every job needs a defaults and defaults.run that are mappings when present. A reusable workflow hides its
+;; commands in another file, so no job may call one, and a checksum or asset list belongs only to the known
+;; commands of its own job.
+(def- job-problems (workflow entry (acc (list str))) -> (list str)
+  (let* ((name (car entry)) (job (cdr entry)) (where (cat "release.yml " name " job: ")))
+    (steps-problems workflow name job (steps-of job)
+      (stray-commands (step-commands (steps-of job) nil) name
+        (maybe (match (y/yaml-get job "steps") ((res/None) t) ((res/Some (y/YSeq _)) t) (_ nil)) (cat where "steps are not a sequence")
+          (maybe (match (y/yaml-get job "uses") ((res/None) t) (_ nil)) (cat where "a reusable workflow can select release assets unseen")
+            (maybe (defaults-ok-p job) (cat where "defaults or defaults.run is not a mapping")
+              (maybe (match job ((y/YMap _) t) (_ nil)) (cat where "the job is not a mapping") acc))))))))
+
+;; Problems of every job, each read once.
+(def- jobs-problems (workflow entries (acc (list str))) -> (list str)
+  (if (null entries) acc (jobs-problems workflow (cdr entries) (job-problems workflow (car entries) acc))))
+
 ;; Reports each command that disagrees with want, has operands that cannot be evaluated or is missing.
 (def- command-problems ((cmds (list (vec any))) workflow (asset str) (want bool)) -> (list str)
   (if (null cmds) nil
@@ -323,12 +415,15 @@
       (if (> (count-command (job-commands workflow (at c 0)) (at c 2) asset want 0) 0) rest
         (cons (cat "install.ps1 and the release.yml " (at c 0) " " (at c 1) " disagree on Windows, or its operands are dynamic") rest)))))
 
-;; All problems of the release workflow. This reads commands, not control flow.
+;; All problems of the release workflow: the checked commands, the shell each checked script gets, the shape of
+;; every defaults, every action or workflow it calls, and stray asset commands in any job. This does not read
+;; control flow, runners or action inputs.
 (def- release-problems ((release str) (asset str) (want bool)) -> (list str)
   (match (y/yaml-parse release)
     ((res/Ok workflow)
-     (append (command-problems (release-commands) workflow asset want) (stray-commands (job-commands workflow "verify") "verify" nil)
-       (stray-commands (job-commands workflow "publish") "publish" nil)))
+     (append (command-problems (release-commands) workflow asset want)
+       (maybe (defaults-ok-p workflow) "release.yml defaults or defaults.run is not a mapping"
+         (jobs-problems workflow (job-entries workflow) nil))))
     ((res/Err why) (list (cat "release.yml cannot be read: " why)))))
 
 ;; Checks the evaluation of shell words on forms that release.yml may use and on forms that must stay unknown.
@@ -344,6 +439,58 @@
       (and (equal yes '("yes" "yes" "yes" "yes" "yes" "yes")) (equal no '("no" "no" "no" "no"))
         (equal unknown '("unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown" "unknown")))
       (list yes no unknown))))
+
+;; Number of times needle appears in text.
+(def- occurrences ((text str) (needle str)) -> i64 (fx- (len (s/split-str text needle)) 1))
+
+;; True when both pieces appear and a comes first.
+(def- ordered-p ((text str) (a str) (b str)) -> bool
+  (let ((i (s/index-of text a))) (and (fx>= i 0) (fx< i (s/index-of text b)))))
+
+;; True when text holds any of the needles.
+(def- any-contains-p ((text str) (needles (list str))) -> bool
+  (and (pairp needles) (or (s/contains text (car needles)) (any-contains-p text (cdr needles)))))
+
+;; Safety rules of install.ps1 that no Windows host is needed to see, each of which the Windows job also exercises
+;; where it can. The script stays at its 200-line cap, so these pin order and ownership rather than whole blocks: a
+;; cleanup error keeps no lock, cleanup removes only directories the run made, rollback undoes only the moves the
+;; run completed, a junction keeps only the toolchain it names in full, and PATH changes in the registry before
+;; this session or any other program hears of it. The last rule is a denylist of PowerShell 7 spellings rather than
+;; a parser, so parsing on Windows PowerShell 5.1 remains the real test. It also keeps out Expand-Archive, which
+;; 5.1 has, because the installer checks archive entries itself before it extracts anything.
+(def- installer-problems ((ps1 str)) -> (list str)
+  (append
+    (if (and (= (occurrences ps1 "$lock.Dispose()") 1)
+          (s/contains ps1 "        try {\n            [Net.ServicePointManager]::SecurityProtocol = $protocol")
+          (ordered-p ps1 "if ($stage) { Remove-Item" "} finally { if ($lock) { $lock.Dispose() } }"))
+      nil (list "install.ps1 does not release its lock from a finally below cleanup"))
+    (if (and (s/contains ps1 "$name = [IO.Path]::GetFileName($target)") (s/contains ps1 "catch { $name }")
+          (s/contains ps1 "-notcontains $name") (not (s/contains ps1 "-match $id")))
+      nil (list "install.ps1 does not compare the whole toolchain name, or drops its cautious fallback"))
+    (if (s/contains ps1 "New-Item -ItemType Directory -Path $stageDir; $stage = $stageDir") nil
+      (list "install.ps1 can remove a stage directory that it did not create"))
+    (if (s/contains ps1 "[IO.Directory]::Move(\"$stage\\alien\", $destination); $target = $destination") nil
+      (list "install.ps1 can remove a toolchain directory that it did not move into place"))
+    (if (and (s/contains ps1 "[IO.Directory]::Move($current, $old); $movedOld = $true")
+          (s/contains ps1 "[IO.Directory]::Move($new, $current); $movedNew = $true")
+          (s/contains ps1 "if ($movedNew -and (Test-Link $current) -ceq [IO.Path]::GetFileName($Target)) { [IO.Directory]::Delete($current) }")
+          (s/contains ps1 "if ($movedOld -and -not [IO.Directory]::Exists($current) -and -not [IO.File]::Exists($current) -and (Test-Link $old) -ceq $hadOld) { [IO.Directory]::Move($old, $current) }")
+          (s/contains ps1 "if ($movedOld -and (Test-Link $old) -ceq $hadOld) { [IO.Directory]::Delete($old) }"))
+      nil (list "install.ps1 rolls back a junction move that this run did not complete"))
+    (if (and (ordered-p ps1 "the user PATH has registry type" "$key.SetValue") (ordered-p ps1 "$key.SetValue" "$env:Path =")
+          (ordered-p ps1 "$env:Path =" "SendMessageTimeout([IntPtr]"))
+      nil (list "install.ps1 changes a PATH before the registry holds it"))
+    (if (and (s/contains ps1 "$request.ReadWriteTimeout = 30000") (s/contains ps1 "CopyTo($file) } catch { throw \"alien-install: download failed:"))
+      nil (list "install.ps1 does not bound and name a download that stops part-way"))
+    (if (s/contains ps1 "catch { throw \"alien-install: $Tag failed its smoke test in $Bin\" }") nil
+      (list "install.ps1 lets a tool that does not run escape its smoke test message"))
+    (if (and (s/contains ps1 "if (Test-Link \"$root\\current.new\") { [IO.Directory]::Delete(\"$root\\current.new\") }")
+          (s/contains ps1 "appeared while downloading"))
+      nil (list "install.ps1 keeps a stale current.new, or trusts a current.old that appeared late"))
+    (if (= (occurrences ps1 "Remove-Item") (occurrences ps1 "Remove-Item -LiteralPath")) nil
+      (list "install.ps1 removes a path that PowerShell could read as a wildcard"))
+    ;; Tabs count as spaces here, so a tab-delimited ternary or chain operator cannot slip past the needles.
+    (if (any-contains-p (s/replace-all ps1 "\t" " ") '("??" "?." " ? " " && " " || " "Expand-Archive" "-Parallel" "-AsByteStream")) (list "install.ps1 uses PowerShell 7 syntax, or Expand-Archive instead of checking entries itself") nil)))
 
 ;; Lists what is wrong with the Windows release state. install.ps1 must match the tools of install.sh. Its last line,
 ;; the release commands above and the npm stager must ship Windows together or not at all. accepts is what stager-accepts
@@ -361,6 +508,7 @@
       (if (and (> (len tools) 0) (s/contains ps1 (cat "$tools = '" (s/replace-all tools " " "', '") "'\n"))) nil
         (list "install.ps1 and install.sh list different tools"))
       (if (or enabled disabled) nil (list "the last line of install.ps1 neither installs nor refuses"))
+      (installer-problems ps1)
       (release-problems release asset enabled)
       (if (or (equal accepts "") (equal accepts (if enabled "no yes no" "yes no no"))) nil
         (list "install.ps1 and stage_release_packages.aln disagree on Windows")))))
@@ -379,7 +527,7 @@
 
 ;; A release workflow with the given operands for each of its five lists, independent of what the real one ships.
 (def- release-fixture ((inventory str) (sums str) (names str) (dist str) (live str)) -> str
-  (cat "jobs:\n  verify:\n    steps:\n      - run: |\n          (cd dist && test \"$(ls -A)\" = \"$(printf '%s\\n' " inventory
+  (cat "defaults:\n  run:\n    shell: bash\njobs:\n  verify:\n    steps:\n      - run: |\n          (cd dist && test \"$(ls -A)\" = \"$(printf '%s\\n' " inventory
     ")\" && sha256sum -- " sums " > SHA256SUMS.txt)\n  publish:\n    steps:\n      - run: |\n          names=$(printf '%s\\n' SHA256SUMS.txt "
     names ")\n            (cd dist && sha256sum " dist " | cmp - SHA256SUMS.txt)\n          (cd live && sha256sum " live
     " | cmp - SHA256SUMS.txt)\n  pages:\n    steps: []\n"))
@@ -437,7 +585,48 @@
                    (hidden (s/replace-all rel live-line run-dist)) (hidden (step (cat "      - run: >-\n          " live-cmd)))))
          (extra (lambda (text) (s/replace-all rel live-line (cat "\n          (cd dist && " text " | cmp - SHA256SUMS.txt)" live-line))))
          (broken (list (hidden (extra (cat "sha256\\\n          sum " asset))) (hidden (extra "sha256sum alien-win\\\n          dows-x86_64.zip"))
-                   (hidden (extra (cat "sha256sum \\\n          \t" asset))) (hidden (extra (cat "sha256\\\n          sum " u))))))
+                   (hidden (extra (cat "sha256sum \\\n          \t" asset))) (hidden (extra (cat "sha256\\\n          sum " u)))))
+         ;; The shell each checked script gets, at every level where GitHub lets a workflow write it, including a
+         ;; defaults or run that is not a mapping and so must not fall back. The last cases put malformed defaults
+         ;; under pages and the workflow, where resolving Bash would never look. A job that this check does not
+         ;; read commands from may use another shell, and an action step needs none.
+         (sha "3d3c42e5aac5ba805825da76410c181273ba90b1")
+         (job-shell (lambda (yml job shell) (s/replace-all yml (cat "\n  " job ":\n") (cat "\n  " job ":\n    defaults:\n      run:\n        shell: " shell "\n"))))
+         (step-shell (lambda (yml shell) (s/replace-all yml "      - run: |\n          names=" (cat "      - shell: " shell "\n        run: |\n          names="))))
+         (other (lambda (body) (hidden (s/replace-all rel "  pages:\n    steps: []\n" (cat "  pages:\n" body)))))
+         (shells (list (hidden (s/replace-all rel "shell: bash" "shell: sh")) (hidden (s/replace-all rel "defaults:\n  run:\n    shell: bash\n" ""))
+                   (hidden (job-shell rel "publish" "sh")) (hidden (step-shell rel "sh")) (hidden (job-shell (job-shell (s/replace-all rel "shell: bash" "shell: sh") "verify" "bash") "publish" "bash"))
+                   (hidden (step-shell (s/replace-all rel "shell: bash" "shell: sh") "bash")) (hidden (s/replace-all rel "shell: bash" "shell: [bash]"))
+                   (hidden (s/replace-all rel "shell: bash" "shell: \"bash -l {0}\"")) (other "    steps:\n      - shell: pwsh\n        run: Write-Host ok\n")
+                   (more (cat "shell: sh\n        uses: actions/checkout@" sha))
+                   (hidden (s/replace-all rel "\n  publish:\n" "\n  publish:\n    defaults: sh\n"))
+                   (hidden (s/replace-all rel "\n  publish:\n" "\n  publish:\n    defaults:\n      run: sh\n"))
+                   (hidden (s/replace-all rel "\n  publish:\n" "\n  publish:\n    defaults: [run]\n"))
+                   (other "    defaults: sh\n    steps: []\n") (other "    defaults: { run: sh }\n    steps: []\n")
+                   (hidden (s/replace-all (job-shell (job-shell rel "verify" "bash") "publish" "bash")
+                             "defaults:\n  run:\n    shell: bash\n" "defaults: sh\n"))))
+         ;; Actions and workflows that could select assets where the commands above cannot see them, asset
+         ;; commands in a job that has no business with them, and a job that is not a mapping at all. Actions from
+         ;; known repositories stay welcome in any job.
+         (calls (list (more (cat "uses: actions/checkout@" sha)) (more "uses: actions/checkout@v7") (more "uses: ./.github/actions/assets")
+                  (more (cat "uses: someone/assets@" sha)) (more "uses: docker://example/assets") (more (cat "uses: actions/checkout/sub@" sha))
+                  (more "uses: [actions/checkout]") (more "\"\\x75ses\": ./.github/actions/assets") (more "{uses: ./.github/actions/assets}")
+                  (other "    uses: ./.github/workflows/assets.yml\n") (other (cat "    uses: someone/repo/.github/workflows/assets.yml@" sha "\n"))
+                  (other "    steps:\n      - uses: ./.github/actions/assets\n") (other "    steps:\n      - run: sha256sum alien-windows-x86_64.zip\n")
+                  (other "    steps:\n      - run: names=$(ls dist)\n") (other "    steps: x\n") (other "    steps: [x]\n")
+                  (other (cat "    steps:\n      - uses: actions/download-artifact@" sha "\n"))
+                  (hidden (s/replace-all rel "  pages:\n    steps: []\n" "  pages: x\n"))
+                  (hidden (s/replace-all rel "  pages:\n    steps: []\n" "  pages: [x]\n"))))
+         ;; install.ps1 with each safety rule broken in turn, in the order the rules are written.
+         (ps (lambda (a b) (len (installer-problems (s/replace-all off a b)))))
+         (unsafe (list (len (installer-problems off)) (ps "} finally { if ($lock)" "} if ($lock)") (ps "-notcontains $name" "-match $id") (ps "catch { $name }" "catch { '' }")
+                   (ps "$stage = $stageDir" "$stage = $null") (ps "$target = $destination" "$target = $null")
+                   (ps "; $movedOld = $true" "") (ps "if ($movedOld -and -not" "if (-not") (ps "if ($movedNew -and " "if (")
+                   (ps "        $key = [Microsoft" "        $env:Path = $Bin\n        $key = [Microsoft") (ps "$request.ReadWriteTimeout = 30000" "$request.UserAgent = 'x'")
+                   (ps "CopyTo($file) } catch" "CopyTo($file) } if ($false) {") (ps "catch { throw \"alien-install: $Tag failed" "if ($false) { throw \"alien-install: $Tag failed")
+                   (ps "appeared while downloading" "was already there") (ps "Remove-Item -LiteralPath $stage" "Remove-Item $stage")
+                   (ps "$asset = " "$asset = $null ?? ") (ps "$asset = " "$asset = $true ? 'x' : ")
+                   (ps "$asset = " "$asset = $true\t?\t'x'\t:\t"))))
     (+ (check "Windows release state: whole states accepted, partial ones reported" (equal states '(0 0 0 5 4 4 1 1 4 4 4)) states)
       (check "Windows release state: a change to any one command is reported" (equal single '(1 1 1 1 1 1 1)) single)
       (check "Windows release state: wrapped commands are joined" (equal wrapped '(0 1 1 2 0 1)) wrapped)
@@ -453,7 +642,102 @@
       (check "install.ps1 contract: bad scripts reported"
         (equal (list (hidden rel) (count (cat off "\n") rel skip) (count (cat off "\nexit") rel skip) (count (cat (bytes-byte 226) off) rel skip)
                      (count (s/replace-all off "'alien-run', " "") rel skip) (count (s/replace-all off asset "alien-win.zip") rel skip))
-          '(0 0 1 1 1 1)) nil))))
+          '(0 0 1 1 1 1)) nil)
+      (check "Windows release state: checked scripts need explicit Bash, and every defaults is a mapping" (equal shells '(2 2 1 1 0 1 2 2 0 0 2 2 2 1 1 1)) shells)
+      (check "Windows release state: only actions from known repositories run, and no workflow is called" (equal calls '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 0 1 1)) calls)
+      (check "install.ps1 safety: each broken rule is reported once" (equal unsafe '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1)) unsafe))))
+
+;; True when text holds every needle.
+(def- all-contains-p ((text str) (needles (list str))) -> bool
+  (or (null needles) (and (s/contains text (car needles)) (all-contains-p text (cdr needles)))))
+
+;; True when a mapping holds the key, whatever its value is.
+(def- has-key-p (v (key str)) -> bool (match (y/yaml-get v key) ((res/None) nil) (_ t)))
+
+;; Script of the installer step among steps and whether GitHub may skip it or ignore its failure, as
+;; #(script skippable). The script is empty when the step is gone.
+(def- installer-step (steps)
+  (cond ((null steps) (vec "" nil))
+    ((equal (match (text-field (car steps) "name") ((res/Some text) text) (_ ""))
+       "Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7")
+     (vec (match (text-field (car steps) "run") ((res/Some text) text) (_ ""))
+       (or (has-key-p (car steps) "if") (has-key-p (car steps) "continue-on-error"))))
+    (t (installer-step (cdr steps)))))
+
+;; Time limit, installer script and skippability of the Windows job of multi-target CI, as #(minutes script skippable).
+(def- windows-job ((multi str))
+  (match (y/yaml-parse multi)
+    ((res/Ok workflow)
+     (let ((step (match (y/yaml-get-path workflow (list "jobs" "windows-x64-stock" "steps"))
+                   ((res/Some (y/YSeq steps)) (installer-step steps)) (_ (vec "" nil)))))
+       (vec (match (y/yaml-get-path workflow (list "jobs" "windows-x64-stock" "timeout-minutes")) ((res/Some (y/YInt n)) n) (_ 0))
+         (at step 0) (at step 1))))
+    (_ (vec 0 "" nil))))
+
+;; What the Windows job must keep, checked here because a green Windows run would not notice some of it going
+;; missing. The installer step itself must run unconditionally, or the rest of the job can stay green on a pull
+;; request without either PowerShell run. The shipped guard edits no PATH today in either spelling, so only its
+;; place inside the restoring try proves that a guard which did could not leave the runner changed. That only
+;; holds while the registry kind stays in the value the job captures, compares and restores, because a String
+;; that reads like the old ExpandString isn't the runner's PATH back. Sessions check PATH after every
+;; invocation, not only at the end, and the fault cases stay present without more time.
+(def- windows-job-problems ((minutes i64) (script str) (skippable bool)) -> (list str)
+  (let ((guard (lambda (switch label)
+                 (cat "    $log = & $shell -NoProfile -ExecutionPolicy Bypass -File install.ps1" switch " 2>&1 | Out-String\n"
+                   "    if ($LASTEXITCODE -eq 0 -or $log -notmatch 'not available' -or (Test-Path -LiteralPath $root) -or (Get-UserPath) -cne $userPath) { throw \"$shell guard "
+                   label ": $log\" }\n"))))
+    (append
+      (if (= minutes 20) nil (list "the Windows job no longer keeps its 20-minute limit"))
+      (if skippable (list "the Windows installer step has an if or continue-on-error key") nil)
+      (if (and (s/contains script (cat (guard " -NoModifyPath" "with -NoModifyPath") (guard "" "without -NoModifyPath")))
+            (ordered-p script "\ntry {\n  # Windows packages are not published" "$shell guard with -NoModifyPath")
+            (ordered-p script "$shell guard without -NoModifyPath" "} finally {\n  if ($had)"))
+        nil (list "the shipped guard does not run both spellings inside the try that restores PATH, or does not check PATH after each"))
+      (if (and (s/contains script
+                 ;; The leading newline anchors the capture to a line of its own, so a comment can't stand in for it.
+                 (cat "\n$had = $environment.GetValueNames() -contains 'Path'\n"
+                   "if ($had) { $path = $environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); $pathKind = $environment.GetValueKind('Path') }\n"
+                   "function Get-UserPath {\n  if ($environment.GetValueNames() -notcontains 'Path') { return 'none' }\n"
+                   "  \"$($environment.GetValueKind('Path')) $($environment.GetValue('Path', '', 'DoNotExpandEnvironmentNames'))\"\n}\n$userPath = Get-UserPath\n"))
+            (s/contains script "'  try { $got = if ($key.GetValueNames() -notcontains \"Path\") { \"none\" } else { \"$($key.GetValueKind(\"Path\")) $($key.GetValue(\"Path\", \"\", \"DoNotExpandEnvironmentNames\"))\" } }'")
+            (s/contains script "'  if ($got -cne $Want) { throw \"user PATH $When is $got, expected $Want\" }'")
+            (s/contains script "} finally {\n  if ($had) { $environment.SetValue('Path', $path, $pathKind) } else { $environment.DeleteValue('Path', $false) }\n"))
+        nil (list "the Windows job does not keep the registry kind in the PATH it captures, compares and restores"))
+      (if (and (= (occurrences script "Assert-UserPath $env:USER_PATH") 2) (= (occurrences script "Assert-UserPath $env:WANT_PATH") 3)
+            (s/contains script "'& $env:ENABLED -NoModifyPath'\n    'if ($LASTEXITCODE -ne 1) { throw \"the faulted install exited with $LASTEXITCODE\" }'")) nil
+        (list "a session does not check PATH after every invocation, or the exit code of the faulted install"))
+      (if (all-contains-p script
+            (list "Test-Retry $shell 'cleanup'" "$env:COLLIDE = '12345678'" "injected fault at download" "$env:EXTERNAL = \"$root"
+              "$env:LATE_OLD = \"$root" "$env:RACE_OLD = \"$root"
+              "if ($env:RACE_OLD) { $null = New-Item -ItemType Junction -Path \"$env:ALIEN_INSTALL\\current.old\""
+              "a current.old that races the switch keeps the working current" "'Binary'" "$homeDir =")) nil
+        (list "the Windows job lost a fault or path case")))))
+
+;; Checks the Windows job of the checkout, then each rule broken in turn. The conditional and ignored-failure
+;; cases go through the YAML reader again, because those keys sit beside the script rather than in it.
+(def- check-windows-job (repo) (!io !fs-ro)
+  (let* ((multi (read-file (cat repo "/.github/workflows/multi-target.yml"))) (job (windows-job multi))
+         (minutes (at job 0)) (script (at job 1)) (skippable (at job 2))
+         (count (lambda (j) (len (windows-job-problems (at j 0) (at j 1) (at j 2)))))
+         (ps (lambda (a b) (len (windows-job-problems minutes (s/replace-all script a b) skippable))))
+         (name "      - name: Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7\n")
+         (skipped (windows-job (s/replace-all multi name (cat name "        if: github.event_name == 'push'\n"))))
+         (ignored (windows-job (s/replace-all multi name (cat name "        continue-on-error: true\n")))))
+    (check "Windows job: an unconditional step, both guard spellings, PATH checks, fault cases and time limit stay"
+      (equal (list (count job) (len (windows-job-problems 21 script skippable)) (count skipped) (count ignored)
+               (ps "\ntry {\n  # Windows packages" "\n  # Windows packages")
+               (ps "-File install.ps1 2>&1" "-File install.ps1 -NoModifyPath 2>&1")
+               (ps "$had = $environment.GetValueNames() -contains 'Path'" "$had = $false")
+               (ps "$had = $environment.GetValueNames() -contains 'Path'" "# $had = $environment.GetValueNames() -contains 'Path'")
+               (ps "\"$($environment.GetValueKind('Path')) " "\"")
+               (ps "\"$($key.GetValueKind(\"Path\")) " "\"")
+               (ps "SetValue('Path', $path, $pathKind)" "SetValue('Path', $path, 'String')")
+               (ps "'Assert-UserPath $env:USER_PATH \"after the failed install\"'" "''")
+               (ps "$LASTEXITCODE -ne 1" "$LASTEXITCODE -ne 0")
+               (ps "$env:RACE_OLD = \"$root" "$env:RACE_OLD = \"$other")
+               (ps "Test-Retry $shell 'cleanup'" "Test-Retry $shell 'lock'"))
+        '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
+      (windows-job-problems minutes script skippable))))
 
 ;; Checks the Windows release state of the checkout, then the checks themselves.
 (def- check-windows-state (repo tmp) (!io !fs !fs-ro !exec !try)
@@ -469,7 +753,7 @@
          (found (windows-problems ps1 sh-text (read-file (cat repo "/.github/workflows/release.yml")) accepts)))
     (+ (check "Windows release state is consistent" (null found) (list found accepts))
       (if runs (check "Windows release state: an unused stager function does not count" (equal (stager-accepts repo tmp unused) accepts) accepts) 0)
-      (check-operands) (check-windows-mutants ps1 sh-text))))
+      (check-operands) (check-windows-mutants ps1 sh-text) (check-windows-job repo))))
 
 ;; Optional programs that are missing here, each of which made a check above print [SKIP].
 (def- missing-tools ((names (list str))) -> (list str) (!fs-ro !exec)
