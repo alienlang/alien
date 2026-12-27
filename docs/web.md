@@ -571,7 +571,7 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 - **Strict parameter & header grammar:** quoted parameter values may contain `;` (`filename="a;b.txt"`), and every `Content-Type` and `Content-Disposition` parameter, known or not, must be a token name with a token or quoted-string value.
   - An unclosed or misplaced quote is a `400`, so no parameter can hide a later `boundary=` or `filename=` that a `;`-splitting proxy would see.
   - Part headers containing control bytes are rejected, and RFC 2046 transport padding (up to 256 spaces or tabs) after a boundary delimiter is accepted.
-- **Filename sanitization:** `upload-sanitize-filename` strips path separators, `..` (also when it only appears after other bytes are stripped), control bytes, quotes and angle brackets. Never use a client filename as a path; store uploads under your own generated names.
+- **Filename sanitization:** `upload-sanitize-filename` strips path separators, `..` (also when it only appears after other bytes are stripped), control bytes, quotes and angle brackets, along with trailing dots and spaces. A name Windows would open as a device, such as `CON`, `nul.txt`, `COM1.tar.gz` or `Con .txt`, gets a `_` prefix; the check runs after truncation, because the cut itself can leave a device name behind. Never use a client filename as a path; store uploads under your own generated names.
 
 ### Trace Context, Prometheus and probes
 

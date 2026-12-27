@@ -1054,7 +1054,7 @@
       (and (fx<= e 7)
            (let ((stem (lower-str (sub s 0 e))))
              (or (equal stem "con") (equal stem "prn") (equal stem "aux") (equal stem "nul")
-                 (equal stem "conin$") (equal stem "conout$")
+                 (equal stem "conin$") (equal stem "conout$") (equal stem "clock$")
                  (and (or (string-eq-at stem 0 "com") (string-eq-at stem 0 "lpt"))
                       (or (and (fx= e 4) (fx>= (byte stem 3) 48) (fx<= (byte stem 3) 57))
                           (and (fx= e 5) (fx= (byte stem 3) 194)

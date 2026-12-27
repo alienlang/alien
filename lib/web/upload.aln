@@ -247,7 +247,30 @@
         ((fx= (fxand (byte s lim) 192) 128) (utf8-rewind-cont s lim))
         (t lim))))
 
-  ;; Sanitize an uploaded filename: strip paths, ':', bidi, leading dots/dashes, and clamp UTF-8 safely without trailing dots/spaces.
+  ;; True iff s is a Windows DOS device name the way http.mime's mime-safe-filename checks it: case-insensitive
+  ;; CON/PRN/AUX/NUL, COM/LPT plus 0..9 or a superscript 1/2/3, and CONIN$/CONOUT$/CLOCK$, bare or before the first '.'
+  ;; with spaces before that dot ignored, so "Con .txt" counts even though Windows would drop those spaces.
+  (def- win-device-name-p ((s str)) -> bool
+    (let* ((dot (bytes-find-byte s 0 46))
+           (e (strip-trailing-sp s (if (fx< dot 0) (len s) dot))))
+      (and (fx<= e 7)
+           (let ((stem (wt/ascii-lower (sub s 0 e))))
+             (or (equal stem "con") (equal stem "prn") (equal stem "aux") (equal stem "nul")
+                 (equal stem "conin$") (equal stem "conout$") (equal stem "clock$")
+                 (and (or (string-eq-at stem 0 "com") (string-eq-at stem 0 "lpt"))
+                      (or (and (fx= e 4) (fx>= (byte stem 3) 48) (fx<= (byte stem 3) 57))
+                          (and (fx= e 5) (fx= (byte stem 3) 194)
+                               (let ((d (byte stem 4))) (or (fx= d 185) (fx= d 178) (fx= d 179)))))))))))
+
+  ;; Cut s to max-len bytes without splitting UTF-8, then drop trailing dots and spaces the cut may have exposed.
+  (def- fit-filename ((s str) (max-len i64)) -> str
+    (let ((e (strip-trailing-sp s (utf8-safe-cut s max-len))))
+      (if (fx<= e 0) "" (sub s 0 e))))
+
+  ;; Sanitize an uploaded filename: strip paths, ':', bidi, leading dots/dashes, and clamp UTF-8 safely without
+  ;; trailing dots/spaces. A final name Windows would open as a device gets a '_' prefix and is fitted again, so the
+  ;; result stays within max-len. The check runs last because stripping or truncation can create the device name,
+  ;; as "-CON", "C:ON.txt" and "CON" followed by a long run of spaces all show.
   (def upload-sanitize-filename ((raw str) (max-len i64)) -> str
     (if (fx<= max-len 0)
       ""
@@ -260,10 +283,10 @@
              (b (strip-trailing-sp cleaned cn)))
         (if (fx>= a b)
           ""
-          (let* ((trimmed (sub cleaned a b))
-                 (cut-end (utf8-safe-cut trimmed max-len))
-                 (final-end (strip-trailing-sp trimmed cut-end)))
-            (if (fx<= final-end 0) "" (sub trimmed 0 final-end)))))))
+          (let ((fit (fit-filename (sub cleaned a b) max-len)))
+            (if (and (fx> (len fit) 0) (win-device-name-p fit))
+              (fit-filename (cat "_" fit) max-len)
+              fit))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Part Header Parsing (Content-Disposition & Content-Type)
