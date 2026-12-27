@@ -25,6 +25,7 @@
 ;;; PASSED-WITH-SKIPS; the last line is MEDIA_TESTS_OK on success.
 ;;; ALIEN defaults to build/alien and ALIEN_RUN to build/alien-run.
 
+(import codec_parity_driver :as dispatch)
 (import golden_set :as gs)
 (import png_rows_checks :as prc)
 (import sh :as sh)
@@ -110,10 +111,10 @@
         (t (suites))))
 
 ;; Test files this runner runs outside (suites), each in its own named check below: the core leaves, the
-;; SDK build and JNI fault scripts, the Lean mutants, full-tier routing scale, and wasm32 parity. A new
+;; SDK build and JNI fault scripts, dispatch parity, Lean mutants, full-tier routing scale, and wasm32 parity. A new
 ;; tests/media/*_test.aln file must join (suites) or this list, or the partition check fails.
 (def- suites-elsewhere () -> (list str)
-  (list "tests/media/core_leaf_s_test.aln" "tests/media/jni_fault_test.aln" "tests/media/media_lean_mutants_test.aln"
+  (list "tests/media/codec_parity_test.aln" "tests/media/core_leaf_s_test.aln" "tests/media/jni_fault_test.aln" "tests/media/media_lean_mutants_test.aln"
         "tests/media/routing_scale_test.aln" "tests/media/sdk_build_test.aln" "tests/media/wasm_parity_test.aln"))
 
 ;; True when xs has no duplicate.
@@ -1311,8 +1312,7 @@
 
 ;; Runs one R4 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
 (def- r4-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
-  (let* ((env (if (fx> (len env-val) 0) (list (cons "ALIEN_NO_HW_MEDIA" env-val)) nil))
-         (r (sh/exec-in-dir "." env (list (timeout-path) "180" bin "--call" "main") ""))
+  (let* ((r (dispatch/run-tier (timeout-path) bin env-val))
          (rec (terminal-record (at r 1)))
          (ws (words rec 0 nil)))
     (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R4_SIMD_OK") (hex64? (nth 1 ws)))
@@ -1391,8 +1391,7 @@
 
 ;; Runs one R5 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
 (def- r5-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
-  (let* ((env (if (fx> (len env-val) 0) (list (cons "ALIEN_NO_HW_MEDIA" env-val)) nil))
-         (r (sh/exec-in-dir "." env (list (timeout-path) "180" bin "--call" "main") ""))
+  (let* ((r (dispatch/run-tier (timeout-path) bin env-val))
          (rec (terminal-record (at r 1)))
          (ws (words rec 0 nil)))
     (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R5_SIMD_OK") (hex64? (nth 1 ws)))
@@ -1861,6 +1860,13 @@
          (r2 (if (null rest) nil (sh/run-parallel jobs (suite-specs self alien tmp full rest nil)))))
     (collect (append r1 r2) (if full "full" "fast") 0 0)))
 
+;; Build the strict codec probe once and reuse it for all dispatch masks.
+(def- codec-dispatch-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let ((bin (sh/path-join tmp "codec-parity")))
+    (if (fx= (build alien "codec dispatch parity" (list "-O2" "--verify-ir") "tests/media/codec_parity_test.aln" bin "240") 0)
+      (dispatch/check (timeout-path) bin)
+      (list 1 0))))
+
 ;; R4/R5 dispatch and sandbox matrices, the pool-cap matrix, the C11 SDK matrix, the SDK scripts, and the
 ;; full-tier routing-scale check, in their usual order.
 (def- run-sdk-phase ((alien str) (tmp str) (full bool)) -> (list i64) (!io !fs !fs-ro !exec)
@@ -1872,13 +1878,15 @@
          (prw (prc/env-and-heap-check (timeout-path) alien tmp))
          (_ (media-step! "main" "media sdk: r5 pool-cap matrix"))
          (r5e (r5-pool-cap-matrix-check alien tmp))
+         (_ (media-step! "main" "media sdk: codec dispatch parity"))
+         (parity (codec-dispatch-check alien tmp))
          (_ (media-step! "main" "media sdk: C11 SDK matrix"))
          (sdkc (sdk-c-check alien tmp))
          (_ (media-step! "main" "media sdk: core leaves, SDK builds and JNI faults"))
          (cls (sdk-scripts-check))
          (_ (media-step! "main" "media sdk: routing scale"))
          (rsl (routing-scale alien tmp full)))
-    (add-results prw (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl))))))))
+    (add-results parity (add-results prw (add-results r4e (add-results r5s (add-results r5e (add-results sdkc (add-results cls rsl)))))))))
 
 ;; Chart and extraction freshness, the Lean mutants, bench and classifier self-tests, the showcase GIF, the
 ;; W4 production check, results-validator negatives, oracle availability, and the inventory and size caps.

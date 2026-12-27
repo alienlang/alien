@@ -1,0 +1,93 @@
+;;; Compares encoded bytes and decoded pixels across native media dispatch tiers.
+
+(import bmp :as bmp)
+(import gif :as gif)
+(import image :as img)
+(import image_codec :as ic)
+(import jpeg :as jpeg)
+(import jpeg_enc :as jenc)
+(import media_simd_helpers :as simd)
+(import png :as png)
+(import result :as res)
+(import webp :as webp)
+(import webp_encode :as wenc)
+(import webp_vp8_enc :as vp8enc)
+
+;; Identifies the branch, codec, and source dimensions on any unexpected refusal.
+(def- (must-ok a) ((result (res/Result a str)) (tag str)) -> a
+  (match result
+    ((res/Ok x) x)
+    ((res/Err e) (error (cat tag ": " e)))))
+
+;; Returns the digest of the complete byte string, including any embedded NULs.
+(def- digest ((bytes str)) -> str
+  (simd/to-hex-loop (sha256 bytes) 0 32 (strbuf-new 64)))
+
+;; Include raster layout and length so equal hashes also imply equal geometry.
+(def- record ((name str) (im img/Image) (encoded (res/Result str str))
+              (decode (fn (str) (res/Result img/Image str)))) -> i64 !io
+  (let* ((bitstream (must-ok encoded (cat name " encode")))
+         (decoded (must-ok (decode bitstream) (cat name " decode")))
+         (pixels (img/image-bytes decoded))
+         (n (u8-vec-len pixels)))
+    (if (or (not (fx= (img/image-width im) (img/image-width decoded)))
+            (not (fx= (img/image-height im) (img/image-height decoded))))
+      (error (cat name ": wrong decoded dimensions"))
+      (print (cat name " " (str (len bitstream)) " " (digest bitstream) " "
+                  (str (img/image-channels decoded)) " " (str n) " " (digest (bytes-from-tvec pixels 0 n)))))
+    0))
+
+;; Tiled noise supplies repeated colors and matches alongside the full-noise fixtures.
+(def- tile-noise ((out !u8-vec) (tile u8-vec) (n i64) (i i64)) -> u8-vec
+  (if (fx>= i n) out
+    (tile-noise (u8-vec-set out i (u8-vec-ref tile (fxmod i (u8-vec-len tile)))) tile n (fx+ i 1))))
+
+;; Test lossy and lossless routes over reproducible Gray, RGB, and RGBA pictures.
+(def- run-case ((i i64)) -> i64 !io
+  (let* ((seed (simd/rng-next (fx+ i 17011)))
+         (w (fx+ (fxmod seed 247) 1)) (h (fx+ (fxmod (fxshr seed 9) 241) 1))
+         (rgba (fx>= i 48))
+         (ch (cond (rgba 4) ((fx= (fxand i 3) 0) 1) (t 3)))
+         (q (fx+ 1 (fxmod (fxshr seed 16) 100)))
+         (n (fx* (fx* w h) ch))
+         (px (if (fx= (fxand i 1) 0)
+               (tile-noise (u8-vec-make n 0) (simd/make-rand-u8 (fx* 47 ch) seed) n 0)
+               (simd/make-rand-u8 n seed)))
+         (im (must-ok (img/image-make w h ch 8 px) "fixture"))
+         (tag (cat (str i) " " (str w) "x" (str h) "x" (str ch) " Q" (str q) " "))
+         (limits (ic/codec-default-limits)))
+    (record (cat tag "png") im (png/png-encode im) png/png-decode-image)
+    (record (cat tag "webp-lossless") im (wenc/encode im t limits) webp/webp-decode)
+    (if rgba
+      (record (cat tag "webp-lossless-preset4") im
+        (wenc/encode-with-opts im (wenc/webp-encode-opts 4 nil t 0 0) limits) webp/webp-decode)
+      (progn
+        (record (cat tag "jpeg") im (jenc/jpeg-encode im q) jpeg/jpeg-decode-image)
+        (record (cat tag "jpeg-fast") im (jenc/jpeg-encode-fast im q) jpeg/jpeg-decode-image)
+        (record (cat tag "webp-lossy") im (vp8enc/webp-encode-vp8 im q) webp/webp-decode)))
+    (record (cat tag "gif") im (gif/gif-encode im) gif/gif-decode)
+    (record (cat tag "bmp") im (bmp/bmp-encode im) bmp/bmp-decode)
+    0))
+
+;; Runs deterministic fixtures across varied block alignments and entropy levels.
+(def- run-all ((i i64)) -> i64 !io
+  (if (fx= i 64) 0
+    (progn (run-case i) (run-all (fx+ i 1)))))
+
+;; The fused JPEG decoder runs only with the AVX2 flag on x86-64 or the ASIMD flag on AArch64.
+(def- jpeg-row-probe () -> i64
+  (let* ((raw (bytes-from-tvec (u8-vec-make 32 0) 0 32))
+         (out (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 raw 32 (simd/flat-jpeg-row-table) 384 1)))
+    (u8-vec-u32-at out 432)))
+
+;; Emits a per-image transcript so a single changed output identifies its reproducer.
+(def main () -> str !io
+  (let* ((probe (simd/vp8l-row-probe))
+         (status (u8-vec-u32-at (at probe 0) (fx+ (at probe 3) 72))))
+    (cond
+      ((fx= status 0) (print "MEDIA_CODEC_NATIVE_ROW=0"))
+      ((fx= status 1) (print "MEDIA_CODEC_NATIVE_ROW=1"))
+      (t (error (cat "unexpected VP8L row probe status " (str status))))))
+  (print (cat "MEDIA_CODEC_JPEG_ROW=" (str (jpeg-row-probe))))
+  (run-all 0)
+  "MEDIA_CODEC_PARITY_OK")
