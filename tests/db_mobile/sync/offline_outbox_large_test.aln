@@ -1,0 +1,142 @@
+;;; Large records are linked into the log and replayed without whole-record copies. Discovered by
+;;; run_db_mobile_tests.aln on native and Wasm. Full-size generations share one instance on purpose: they
+;;; exhaust the default wasm32 heap when encoding or recovery makes extra copies, so they run first.
+(import result :as res)
+(import json :as json)
+(import db_mobile.registers :as reg)
+(import db_mobile.log :as adml)
+(import offline_outbox :as mo)
+(import offline_outbox_fixtures :as f)
+(import offline_outbox_reserve_cases :as r)
+
+;; The payload of the last frame, which starts at byte offset `from` of the image.
+(def- body-at ((raw str) (from i64)) -> str (sub raw (fx+ from 20) (fx- (len raw) 4)))
+;; The image `raw` is `base` followed by exactly the frame the ADML codec writes for the same payload.
+(def- canonical? ((base str) (raw str) (opcode i64)) -> bool
+  (equal raw (cat base (f/ok (adml/adml-frame-encode "ADML0001" opcode 1 (body-at raw (len base)))))))
+
+;; Queued operations and both kinds of register write, whose text imitates the envelope around it.
+(def- round-trip ((text str)) -> bool
+  (let* ((st (f/fresh))
+         (base (mo/mo-wal-bytes st))
+         (id "a,\"p\":\"")
+         (g ",\"h\":1,\"v\":\"")
+         (op (car (f/ok (mo/mo-enqueue-op st id "k" g -8 text))))
+         (own (f/ok (mo/mo-put-lww st g text 1798402021000)))
+         (far (car (f/ok (mo/mo-merge-remote-lww st g (f/stamp 5) text 9 10))))
+         (delta (mo/mo-take-unflushed op))
+         (packed (f/restart (f/ok (mo/mo-compact op "ADML0002")) "ADML0002")))
+    (and (canonical? base (mo/mo-wal-bytes op) 1) (canonical? base (mo/mo-wal-bytes own) 1)
+         (canonical? base (mo/mo-wal-bytes far) 3) (equal (cdr delta) (mo/mo-wal-bytes op))
+         (equal (mo/mo-pending-ops (f/restart op "ADML0001")) (mo/mo-pending-ops op))
+         (equal (mo/mo-pending-ops packed) (mo/mo-pending-ops op))
+         (equal (mo/mo-get-lww (f/restart own "ADML0001") g) (mo/mo-get-lww own g))
+         (equal (mo/mo-get-lww (f/restart far "ADML0001") g) (mo/mo-get-lww far g)))))
+;; Plain, fully escaped and adversarial text on both sides of the 64 KiB record limit.
+(def- round-trips () -> bool
+  (and (round-trip (f/copies 65 65400)) (round-trip (f/copies 65 65536)) (round-trip (f/copies 1 11000))
+       (round-trip (cat (f/copies 34 40000) "\",\"h\":5}")) (round-trip (cat ",\"p\":\"" (f/copies 92 40000)))
+       (round-trip (cat (f/copies 65 70000) (f/copies 195 1) (f/copies 169 1) "\n\t"))))
+
+;; n bytes of valid UTF-8 from a random sequence x, with an escaped byte or a two-byte character once in about `gap`.
+(def- noise ((x i64) (n i64) (gap i64) (out !strbuf)) -> str
+  (let* ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)) (r (fxshr y 8)) (b (fxand (fxshr y 16) 127)))
+    (cond ((fx<= n 0) (strbuf-to-str out))
+          ((not (fx= (fxmod r gap) 0)) (noise y (fx- n 1) gap (strbuf-push-byte! out (fx+ 97 (fxmod b 26)))))
+          ((fx< b 32) (noise y (fx- n 1) gap (strbuf-push-byte! out b)))
+          ((fx< b 104) (noise y (fx- n 1) gap (strbuf-push-byte! out (if (fx< b 56) 34 (if (fx< b 80) 92 10)))))
+          (t (noise y (fx- n 2) gap (strbuf-push-byte! (strbuf-push-byte! out 195) (fx+ 128 (fxand b 63))))))))
+;; A record with 4 KiB of text holds exactly what the JSON encoder writes for its fields, and replays to the same state.
+(def- same-text? ((k str) (v str)) -> bool
+  (let* ((st (f/fresh)) (base (len (mo/mo-wal-bytes st))) (jk (json/quote-str k)) (jv (json/quote-str v))
+         (own (f/ok (mo/mo-put-lww st k v 1798402021000)))
+         (level (car (f/ok (mo/mo-bump-max st k -7))))
+         (op (car (f/ok (mo/mo-enqueue-op st "\"\\" "k" k 3 v)))))
+    (and (equal (body-at (mo/mo-wal-bytes own) base)
+                (cat "{\"t\":\"lww\",\"k\":" jk ",\"v\":" jv ",\"h\":117860074848256000,\"r\":1,\"lh\":117860074848256000}"))
+         (equal (body-at (mo/mo-wal-bytes level) base) (cat "{\"t\":\"max\",\"k\":" jk ",\"v\":-7}"))
+         (equal (body-at (mo/mo-wal-bytes op) base)
+                (cat "{\"t\":\"enq\",\"s\":1,\"id\":\"\\\"\\\\\",\"k\":\"k\",\"g\":" jk ",\"v\":3,\"p\":" jv "}"))
+         (equal (mo/mobileoutbox-lww (f/restart own "ADML0001")) (mo/mobileoutbox-lww own))
+         (equal (mo/mobileoutbox-max-crdt (f/restart level "ADML0001")) (mo/mobileoutbox-max-crdt level))
+         (equal (mo/mo-pending-ops (f/restart op "ADML0001")) (mo/mo-pending-ops op)))))
+;; Dense to sparse escapes at every tail length. One case in nine has a large key, large text or both.
+(def- same-texts ((i i64)) -> bool
+  (or (fx= i 0)
+      (let* ((gap (at #(1 2 5 9 17 40 90 700) (fxmod i 8))) (small (noise i (fxmod i 41) gap (strbuf-new 64)))
+             (v (noise (fx* i 7919) (fx+ 4096 (fx* 13 i)) gap (strbuf-new 8192)))
+             (big (if (fx= (fxmod i 9) 0) (noise i 70000 gap (strbuf-new 70008)) "")))
+        (and (same-text? (cat "k" small) v) (same-text? v small)
+             (or (equal big "") (and (same-text? (cat "k" small) big) (same-text? big small) (same-text? v big)))
+             (same-texts (fx- i 1))))))
+;; Each ASCII byte alone, doubled, and next to a two-byte character, at every offset of a word.
+(def- each-byte ((b i64) (accent str) (out !strbuf)) -> str
+  (if (fx= b 128) (strbuf-to-str out)
+    (let ((one (f/copies b 1)))
+      (each-byte (fx+ b 1) accent
+        (strbuf-push-str! out (cat one (f/copies 97 (fx+ 8 (fxmod b 45))) one one accent one "abcdefg"))))))
+;; Shift that text by 0 to 7 bytes.
+(def- each-offset ((n i64) (text str)) -> bool
+  (or (fx= n 0) (and (same-text? "k" (cat (f/copies 97 n) text)) (each-offset (fx- n 1) text))))
+;; Both families.
+(def- exact-texts () -> bool
+  (and (same-texts 72) (each-offset 8 (each-byte 0 (cat (f/copies 195 1) (f/copies 169 1)) (strbuf-new 9000)))))
+
+;; A valid CRC around a large malformed record must still fail semantic replay.
+(def- corrupt? ((body str)) -> bool
+  (let ((frame (f/ok (adml/adml-frame-encode "ADML0001" 1 1 body))))
+    (match (mo/mo-recover-from-wal "d" 1 "ADML0001" (cat (mo/mo-wal-bytes (f/fresh)) frame))
+      ((res/Err e) (match e ((mo/MoCorruptFrame _) t) (_ nil))) ((res/Ok _) nil))))
+;; An operation or register record around raw JSON text, with extra envelope bytes before and after it.
+(def- op-with ((head str) (text str) (tail str)) -> str
+  (cat "{\"t\":\"enq\",\"s\":1,\"id\":\"z\",\"k\":\"a\",\"g\":\"\"" head ",\"v\":0,\"p\":\"" text "\"" tail "}"))
+;; The register form, whose large text sits before the clock fields.
+(def- lww-with ((head str) (text str) (tail str)) -> str
+  (cat "{\"t\":\"lww\",\"k\":\"k\"" head ",\"v\":\"" text "\"" tail ",\"h\":400000,\"r\":1,\"lh\":400000}"))
+;; A register and a counter around a large raw key, whose own fields may be repeated or damaged.
+(def- keyed ((key str) (tail str)) -> str (cat "{\"t\":\"lww\",\"k\":\"" key "\"" tail ",\"h\":400000,\"r\":1,\"lh\":400000}"))
+;; The counter form.
+(def- level-with ((key str) (tail str)) -> str (cat "{\"t\":\"max\",\"k\":\"" key "\"" tail "}"))
+;; Damage in and after a large key.
+(def- malformed-keys () -> bool
+  (let ((x (f/copies 65 70000)) (v ",\"v\":\"y\""))
+    (and (not (corrupt? (keyed x v))) (not (corrupt? (keyed (cat x "\\\\") v))) (not (corrupt? (keyed (cat x "\\\"") v)))
+         (not (corrupt? (level-with x ",\"v\":7"))) (not (corrupt? (level-with x " , \"v\" : 7 "))) (not (corrupt? (keyed x " , \"v\" : \"y\"")))
+         (corrupt? (keyed (cat x "\\") v)) (corrupt? (keyed (cat x "\\\\\\") v)) (corrupt? (keyed (cat x "\n") v)) (corrupt? (keyed (cat x "\\q") v))
+         (corrupt? (keyed (cat x (f/copies 255 1)) v)) (corrupt? (keyed x "")) (corrupt? (keyed x (cat ",\"k\":\"z\"" v)))
+         (corrupt? (keyed x (cat ",\"\\u006b\":\"z\"" v))) (corrupt? (keyed x (cat v v))) (corrupt? (keyed x ",\"v\":{\"k\":\"\"}"))
+         (corrupt? (level-with x "")) (corrupt? (level-with x ",\"v\":\"7\"")) (corrupt? (level-with x ",\"v\":7,\"v\":7"))
+         (corrupt? (level-with x ",\"k\":\"\"")) (corrupt? (level-with x ",\"v\":7}")) (corrupt? (level-with (cat x "\\") ",\"v\":7")))))
+;; Repeated fields, bad escapes, raw controls, invalid UTF-8, nesting and trailing bytes.
+(def- malformed () -> bool
+  (let ((x (f/copies 65 70000)) (bad (f/copies 255 1)))
+    (and (not (corrupt? (op-with "" x ""))) (not (corrupt? (lww-with "" x "")))
+         (corrupt? (op-with ",\"v\":0" x "")) (corrupt? (lww-with ",\"r\":1" x ""))
+         (corrupt? (op-with ",\"p\":\"\"" x "")) (corrupt? (op-with "" x ",\"p\":\"\"")) (corrupt? (op-with "" x ",\"z\":0"))
+         (corrupt? (op-with "" (cat x "\\q") "")) (corrupt? (op-with "" (cat x "\n") "")) (corrupt? (op-with "" (cat x bad) ""))
+         (corrupt? (op-with "" (cat x "\"\"") "")) (corrupt? (op-with "" x "}")) (corrupt? (op-with bad x ""))
+         (corrupt? (lww-with ",\"v\":\"\"" x "")) (corrupt? (lww-with "" x ",\"v\":\"\"")) (corrupt? (lww-with "" x ",\"z\":0"))
+         (corrupt? (lww-with "" (cat x "\\") "")) (corrupt? (lww-with "" (cat x bad) "")) (corrupt? (lww-with "" x ","))
+         (corrupt? (cat "{\"t\":\"max\",\"k\":\"k\",\"v\":{\"z\":1,\"p\":\"" x "\"}}")))))
+
+;; Replace a nearly full log of large registers by checkpoint and recovery, n times over.
+(def- generations ((n i64)) -> bool
+  (or (fx= n 0)
+      (let* ((v (f/copies 65 2500000)) (w (f/copies 1 400000)) (st (f/ok (mo/mo-put-lww (f/fresh) "a" v 100)))
+             (b (f/ok (mo/mo-put-lww (f/ok (mo/mo-put-lww st "b" v 100)) "b" w 100)))
+             (full (f/ok (mo/mo-put-lww (f/ok (mo/mo-put-lww b "b" v 100)) "b" w 100)))
+             (slim (f/ok (mo/mo-compact full "ADML0002"))) (again (f/restart slim "ADML0002")))
+        (and (equal (mo/mobileoutbox-lww again) (mo/mobileoutbox-lww full)) (generations (fx- n 1))))))
+
+;; Short names made of escapes beside large text: 30 backslashes with 3 MB, and 128 quotes with 557,000 control bytes.
+;; Also a 20,000-byte key.
+(def- escaped-names () -> bool
+  (let* ((k (f/copies 92 30)) (g (f/copies 107 20000)) (v (f/copies 65 3000000)) (p (f/copies 1 557000)) (st (f/fresh))
+         (own (f/ok (mo/mo-put-lww (f/ok (mo/mo-put-lww (f/ok (mo/mo-put-lww st k v 100)) g v 100)) k v 101)))
+         (full (car (f/ok (mo/mo-enqueue-op own (f/copies 34 128) "k" "g" 1 p)))) (again (f/restart full "ADML0001")))
+    (and (equal (mo/mobileoutbox-lww again) (mo/mobileoutbox-lww full)) (equal (mo/mo-pending-ops again) (mo/mo-pending-ops full)))))
+
+;; The runner checks the printed result, not just the process exit code.
+(def main () -> i64
+  (cond ((not (generations 3)) 1) ((not (round-trips)) 2) ((not (malformed)) 3) ((not (malformed-keys)) 4)
+        ((not (exact-texts)) 5) ((not (r/explicit-batch)) 6) ((not (r/generated-batch)) 7) ((not (escaped-names)) 8) (t 0)))

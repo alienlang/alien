@@ -130,13 +130,54 @@
   ;; Bound raw input before UTF-8 validation or JSON escaping (at most 6x expansion).
   (def- text? ((s str)) -> bool
     (and (fx<= (len s) (adml/ADML-MAX-FRAME-BYTES)) (sl/dbm-utf8-valid-p s)))
-  ;; Reject over-escaped input without building an oversized string. O(1) short-circuit when 6x expansion fits.
-  (def- fits? ((a str) (b str) (c str)) -> bool
-    (let ((limit (fx- (adml/ADML-MAX-FRAME-BYTES) (adml/ADML-FRAME-OVERHEAD))))
-      (or (fx<= (fx+ (len a) (fx+ (len b) (len c))) (fx/ limit 6))
-          (let* ((r1 (json/json-escaped-slice-rem a 0 (len a) limit))
-                 (r2 (json/json-escaped-slice-rem b 0 (len b) r1)))
-            (fx>= (json/json-escaped-slice-rem c 0 (len c) r2) 0)))))
+  ;; Bit 7 of each lane of the result marks a byte of w that JSON escapes: a control byte, `"` or `\`.
+  (defmacro escapes (w)
+    `(let* ((es--w ,w) (es--7f 9187201950435737471) (es--lo (u64-and es--w es--7f)))
+       (u64-and (u64-not (u64-or es--w (u64-and (u64+ es--lo 6944656592455360608)
+                                                (u64-and (u64+ (u64-xor es--lo 2459565876494606882) es--7f)
+                                                         (u64+ (u64-xor es--lo 6655295901103053916) es--7f)))))
+                9259542123273814144)))
+  ;; The letter of a two-byte escape for byte b, 0 if b needs none, or 1 for a control byte written as \u00XX.
+  (def- letter ((b i64)) -> i64
+    (case b (10 110) (34 34) (92 92) (9 116) (13 114) (8 98) (12 102) (else (if (fx< b 32) 1 0))))
+  ;; Bytes that the escape of a byte with letter c adds.
+  (defmacro letter-growth (c) `(let ((lg--c ,c)) (cond ((fx= lg--c 0) 0) ((fx= lg--c 1) 5) (t 1))))
+  ;; Bytes that JSON escapes add to the few bytes s[i..n), plus acc.
+  (def- bytes-growth ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (bytes-growth s (fx+ i 1) n (fx+ acc (letter-growth (letter (byte s i)))))))
+  ;; Text is scanned by words while q > 0. Each word without an escape takes 2 off q, so a SIMD scan that starts with q < 0
+  ;; follows such words, and one that starts with q = 0 follows a previous scan. Return q after a SIMD scan from i to j:
+  ;; words are faster where escapes are dense, or where other text than ASCII would stop every scan.
+  (def- next-q ((s str) (i i64) (j i64) (q i64)) -> i64
+    (cond ((fx>= (byte s j) 128) 15) ((and (fx= q 0) (fx< (fx- j i) 32)) 7) (t 0)))
+  ;; Most escaped text a frame can hold.
+  (def- max-text () -> i64 (fx- (adml/ADML-MAX-FRAME-BYTES) (adml/ADML-FRAME-OVERHEAD)))
+  ;; Bytes that JSON escapes add to s from i on, plus acc, scanning as q says. The shifts move bits of each byte to bit 7
+  ;; of its lane: ctl keeps the escaped bytes below 32, and long those of them written as \u00XX.
+  (def- growth ((s str) (i i64) (q i64) (acc i64)) -> i64
+    (cond
+      ((fx> (fx+ i 8) (len s)) (bytes-growth s i (len s) acc))
+      ((fx<= q 0)
+       (let ((j (bytes-find-json-special s i (len s))))
+         (if (fx= j (len s)) acc (growth s (fx+ j 1) (next-q s i j q) (fx+ acc (letter-growth (letter (byte s j))))))))
+      (t (let* ((w (bytes-u64-at s i)) (esc (escapes w)))
+           (if (u64= esc 0) (growth s (fx+ i 8) (fx- q 2) acc)
+             (let* ((ctl (u64-and esc (u64-not (u64-or (u64-shl w 1) (u64-shl w 2)))))
+                    (long (if (u64= ctl 0) 0
+                            (i64-popcnt (u64-and ctl (u64-or (u64-or (u64-shl w 3) (u64-not (u64-shl w 4)))
+                                                             (u64-and (u64-shl w 6) (u64-or (u64-shl w 5) (u64-shl w 7)))))))))
+               (growth s (fx+ i 8) 7 (fx+ acc (fx+ (i64-popcnt esc) (fxshl long 2))))))))))
+  ;; Exact length of s with JSON escapes.
+  (def- escaped-len ((s str)) -> i64 (growth s 0 0 (len s)))
+  ;; Escaped length of s for the size check of a record with n bytes of text. Below a sixth of the limit even 6x growth
+  ;; fits, and far above it the raw length already fails, so both return the raw length without a scan.
+  (def- check-len ((s str) (n i64)) -> i64
+    (if (and (fx> n (fx/ (max-text) 6)) (fx<= n (fx* 2 (max-text)))) (escaped-len s) (len s)))
+  ;; Bytes to reserve for s in that record, given its check-len r, or -1 if there was no check. Text that outgrows its
+  ;; builder leaves megabytes of garbage, so with 4 KiB of text or more every field is sized exactly. Small records may
+  ;; double.
+  (def- room ((s str) (r i64) (n i64)) -> i64
+    (cond ((fx< n 4096) (len s)) ((or (fx< r 0) (fx<= n (fx/ (max-text) 6))) (escaped-len s)) (t r)))
   ;; Register keys are never empty.
   (def- key? ((s str)) -> bool (and (fx> (len s) 0) (text? s)))
 
@@ -161,15 +202,18 @@
   ;; Copy each byte exactly once into the pre-sized output.
   (def- flatten ((xs (list str)) (out !strbuf)) -> str
     (if (null xs) (strbuf-to-str out) (flatten (cdr xs) (strbuf-push-str! out (car xs)))))
+  ;; Join n bytes of oldest-first chunks. A lone chunk, such as a recovered prefix, is shared instead of copied.
+  (def- join-chunks ((xs (list str)) (n i64)) -> str
+    (if (and (not (null xs)) (null (cdr xs))) (car xs) (flatten xs (strbuf-new n))))
   ;; Produce a complete image only on request, in O(W).
   (def mo-wal-bytes ((st MobileOutbox)) -> str
-    (flatten (reverse (mobileoutbox-wal-chunks st)) (strbuf-new (mo-wal-byte-len st))))
+    (join-chunks (reverse (mobileoutbox-wal-chunks st)) (mo-wal-byte-len st)))
   ;; Return (clean state . new bytes) in O(delta). Adopt the state only after the host flush succeeds.
   (def mo-take-unflushed ((st MobileOutbox)) -> (pair MobileOutbox str)
     (let ((n (mobileoutbox-dirty-bytes st)))
       (if (fx= n 0) (cons st "")
         (cons (mobileoutbox-with-dirty-bytes st 0)
-              (flatten (chronological (mobileoutbox-wal-chunks st) n nil) (strbuf-new n))))))
+              (join-chunks (chronological (mobileoutbox-wal-chunks st) n nil) n)))))
 
   ;; Single-allocation update for WAL persistence fields (avoids 4-6 chained 21-word struct copies).
   (def- with-wal ((st MobileOutbox) (salt str) (chunks (list str)) (wlen i64) (dirty i64) (lsn i64) (lost i64)) -> MobileOutbox
@@ -179,20 +223,29 @@
                        (mobileoutbox-pending-by-id st) (mobileoutbox-pend-nodes st)
                        (mobileoutbox-pend-head st) (mobileoutbox-pend-tail st)
                        (mobileoutbox-acked st) (mobileoutbox-lww st) (mobileoutbox-max-crdt st)))
+  ;; Link one large frame onto newest-first chunks in exactly the adml-frame-encode layout. The payload itself becomes the
+  ;; middle chunk, between its 20-byte header and trailing CRC, because copying it would double every large write.
+  (def- link-large ((st MobileOutbox) (opcode i64) (lsn i64) (payload str)) -> (list str)
+    (let* ((n (len payload))
+           ((h0 !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) n) opcode) lsn))
+           (head (strbuf-to-str h0)) (hcrc (crc32c-str (crc32c-str 0 (mobileoutbox-wal-salt st) 0 8) head 0 16)))
+      (cons (sl/dbm-append-u32 "" (crc32c-str hcrc payload 0 n))
+            (cons payload (cons (sl/dbm-append-u32 head hcrc) (mobileoutbox-wal-chunks st))))))
+  ;; Account for one linked frame of fl bytes.
+  (def- grow-wal ((st MobileOutbox) (chunks (list str)) (fl i64) (lsn i64)) -> MobileOutbox
+    (with-wal st (mobileoutbox-wal-salt st) chunks (fx+ (mo-wal-byte-len st) fl)
+      (fx+ (mobileoutbox-dirty-bytes st) fl) (fx+ lsn 1) (mobileoutbox-lost-bytes st)))
   ;; Refuse frame and byte limits before linking a frame; cost is independent of prior log length.
   (def- append-wal ((st MobileOutbox) (opcode i64) (payload str) (byte-cap i64)) -> (res/Result MobileOutbox MoErr)
-    (let ((lsn (mobileoutbox-next-lsn st)))
+    (let ((lsn (mobileoutbox-next-lsn st)) (fl (fx+ (len payload) (adml/ADML-FRAME-OVERHEAD))))
       (cond
         ((fx> lsn (MO-MAX-WAL-FRAMES)) (res/Err (MoWalErr "frame ceiling exceeded")))
-        ((fx> (fx+ (len payload) (adml/ADML-FRAME-OVERHEAD)) (adml/ADML-MAX-FRAME-BYTES))
-         (res/Err (MoWalErr "escaped payload too large")))
+        ((fx> fl (adml/ADML-MAX-FRAME-BYTES)) (res/Err (MoWalErr "escaped payload too large")))
+        ((fx> (fx+ (mo-wal-byte-len st) fl) byte-cap) (res/Err (MoWalErr "log byte ceiling exceeded")))
+        ((fx>= fl 65536) (res/Ok (grow-wal st (link-large st opcode lsn payload) fl lsn)))
         (t (match (adml/adml-frame-encode (mobileoutbox-wal-salt st) opcode lsn payload)
              ((res/Err e) (res/Err (MoWalErr e)))
-             ((res/Ok frame)
-              (let ((fl (len frame)) (size (fx+ (mo-wal-byte-len st) (len frame))))
-                (if (fx> size byte-cap) (res/Err (MoWalErr "log byte ceiling exceeded"))
-                  (res/Ok (with-wal st (mobileoutbox-wal-salt st) (cons frame (mobileoutbox-wal-chunks st))
-                            size (fx+ (mobileoutbox-dirty-bytes st) fl) (fx+ lsn 1) (mobileoutbox-lost-bytes st)))))))))))
+             ((res/Ok frame) (res/Ok (grow-wal st (cons frame (mobileoutbox-wal-chunks st)) fl lsn))))))))
 
   ;; Number of unacknowledged operations.
   (def mo-pending-count ((st MobileOutbox)) -> i64 (len (mobileoutbox-pending-by-id st)))
@@ -253,13 +306,54 @@
 
   ;; The local clock can lag a quarantined version; keep them separate on disk.
   (def- packed ((h reg/Hlc)) -> i64 (fxor (fxshl (reg/hlc-ms h) 16) (reg/hlc-counter h)))
-  ;; Serialize a register and the post-event local clock directly into one !strbuf.
-  (def- enc-lww ((tag str) (k str) (e LwwEntry) (clock reg/Hlc)) -> str
-    (let* ((v (lwwentry-ver e)) (val (lwwentry-val e))
-           (cap0 (fx+ 64 (fx+ (len k) (len val)))) (cap (if (fx> cap0 4194304) 4194304 cap0))
+  ;; Append control byte b as \u00XX.
+  (def- push-control! ((out !strbuf) (b i64)) -> !strbuf
+    (let ((d (fxand b 15)))
+      (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor (fx+ 48 (fxshr b 4)) (fxshl (fx+ d (if (fx< d 10) 48 87)) 8)))))
+  ;; Append the escape of byte b, whose letter c is not 0.
+  (defmacro push-letter! (out b c)
+    `(let ((pl--c ,c)) (if (fx= pl--c 1) (push-control! ,out ,b) (strbuf-push-u16! ,out (fxor 92 (fxshl pl--c 8))))))
+  ;; Append the few bytes s[i..n) with JSON escapes.
+  (def- push-bytes! ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) out
+      (let* ((b (byte s i)) (c (letter b)))
+        (push-bytes! (if (fx= c 0) (strbuf-push-byte! out b) (push-letter! out b c)) s (fx+ i 1) n))))
+  ;; Append s from i on with JSON escapes, scanning as q says. In a word with one two-byte escape, a backslash goes in at
+  ;; bit `at` and moves the last byte out. No push takes 64 bits, because -Os would box them.
+  (def- push-escaped! ((out !strbuf) (s str) (i i64) (q i64)) -> !strbuf
+    (cond
+      ((fx> (fx+ i 8) (len s)) (push-bytes! out s i (len s)))
+      ((fx<= q 0)
+       (let* ((j (bytes-find-json-special s i (len s))) ((o !strbuf) (strbuf-push-slice! out s i j)))
+         (if (fx= j (len s)) o
+           (let* ((b (byte s j)) (c (letter b)) (q1 (next-q s i j q)))
+             (if (fx= c 0) (push-escaped! o s j q1) (push-escaped! (push-letter! o b c) s (fx+ j 1) q1))))))
+      (t (let* ((w (bytes-u64-at s i)) (m (escapes w)))
+           (if (u64= m 0)
+             (push-escaped! (strbuf-push-u32! (strbuf-push-u32! out (u64-and w 4294967295)) (u64-shr w 32)) s (fx+ i 8) (fx- q 2))
+             (let* ((at (fx- (i64-ctz m) 7)) (k (fx+ i (fxshr at 3))) (b (byte s k)) (c (letter b)))
+               (if (or (fx= c 1) (not (u64= (u64-and m (u64- m 1)) 0)))
+                 (let (((o !strbuf) (if (fx= k i) out (strbuf-push-slice! out s i k))))
+                   (push-escaped! (push-letter! o b c) s (fx+ k 1) 7))
+                 (let* ((bit (u64-shr m 7)) (a (u64-and w (u64- bit 1)))
+                        (u (u64-xor (u64-or a (u64-shl (u64-xor w a) 8)) (u64* bit (u64 (fxor 92 (fxshl (fxxor b c) 8))))))
+                        (last (if (fx= at 56) c (byte s (fx+ i 7)))))
+                   (push-escaped! (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-u32! out (u64-and u 4294967295)) (u64-shr u 32)) last)
+                                  s (fx+ i 8) 7)))))))))
+  ;; Append s as a JSON string, given its room r in a record with n bytes of text. In a large record r is exact, so text
+  ;; without escapes is copied with no second scan.
+  (def- push-text! ((out !strbuf) (s str) (r i64) (n i64)) -> !strbuf
+    (if (fx< n 4096) (json/strbuf-push-json-str! out s)
+      (let (((o !strbuf) (strbuf-push-byte! out 34)))
+        (strbuf-push-byte! (if (fx= r (len s)) (strbuf-push-str! o s) (push-escaped! o s 0 0)) 34))))
+  ;; Serialize a register and the post-event local clock directly into one !strbuf, given the check-len of key and value.
+  ;; The envelope and its three integers take at most 99 bytes.
+  (def- enc-lww ((tag str) (k str) (e LwwEntry) (clock reg/Hlc) (kc i64) (vc i64)) -> str
+    (let* ((v (lwwentry-ver e)) (val (lwwentry-val e)) (n (fx+ (len k) (len val))) (kr (room k kc n)) (vr (room val vc n))
+           (cap (fx+ 99 (fx+ kr vr)))
            ((s0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new cap) "{\"t\":\"") tag) "\",\"k\":"))
-           ((s1 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s0 k) ",\"v\":"))
-           ((s2 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s1 val) ",\"h\":"))
+           ((s1 !strbuf) (strbuf-push-str! (push-text! s0 k kr n) ",\"v\":"))
+           ((s2 !strbuf) (strbuf-push-str! (push-text! s1 val vr n) ",\"h\":"))
            ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! s2 (reg/regver-hlc v)) ",\"r\":"))
            ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 (reg/regver-replica v)) ",\"lh\":")))
       (strbuf-to-str (strbuf-push-byte! (strbuf-push-i64! s4 (packed clock)) 125))))
@@ -271,56 +365,59 @@
 
   ;; A local write must also supersede a previously quarantined value.
   (def mo-put-lww ((st MobileOutbox) (key str) (val str) (now-ms i64)) -> (res/Result MobileOutbox MoErr)
-    (if (not (and (key? key) (text? val) (fits? key val ""))) (res/Err (MoBadArg "invalid LWW key or value"))
-      (let* ((prev (get (mobileoutbox-lww st) key))
-             (old (if (null prev) (reg/hlc-zero)
-                    (match (reg/hlc-unpack (reg/regver-hlc (lwwentry-ver prev)))
-                      ((res/Ok h) h) ((res/Err _) (reg/hlc-zero))))))
-        (match (reg/hlc-write-version (mobileoutbox-hlc st) now-ms old (not (null prev)) (mobileoutbox-replica-id st))
-          ((res/Err e) (res/Err (MoClockErr e)))
-          ((res/Ok w)
-           (let ((clock (reg/writeverresult-local-clock w)) (entry (make-lwwentry (reg/writeverresult-version w) val)))
-             (append-wal (set-lww st key entry clock nil) (adml/ADML-OP-WRITE) (enc-lww "lww" key entry clock)
-                         (user-log-bytes))))))))
+    (let* ((n (fx+ (len key) (len val))) (kc (check-len key n)) (vc (check-len val n)))
+      (if (not (and (fx<= (fx+ kc vc) (max-text)) (key? key) (text? val))) (res/Err (MoBadArg "invalid LWW key or value"))
+        (let* ((prev (get (mobileoutbox-lww st) key))
+               (old (if (null prev) (reg/hlc-zero)
+                      (match (reg/hlc-unpack (reg/regver-hlc (lwwentry-ver prev)))
+                        ((res/Ok h) h) ((res/Err _) (reg/hlc-zero))))))
+          (match (reg/hlc-write-version (mobileoutbox-hlc st) now-ms old (not (null prev)) (mobileoutbox-replica-id st))
+            ((res/Err e) (res/Err (MoClockErr e)))
+            ((res/Ok w)
+             (let ((clock (reg/writeverresult-local-clock w)) (entry (make-lwwentry (reg/writeverresult-version w) val)))
+               (append-wal (set-lww st key entry clock nil) (adml/ADML-OP-WRITE) (enc-lww "lww" key entry clock kc vc)
+                           (user-log-bytes)))))))))
 
   ;; Never accept a remote stamp in the last millisecond: it may have no successor.
   (def- near-ceiling? ((h reg/Hlc)) -> bool (fx>= (reg/hlc-ms h) (fx- (reg/HLC-CEILING-MS) 1)))
   ;; Return (state . remote won?). The quarantine flag describes the latest receive, even on a stale observation.
   (def mo-merge-remote-lww ((st MobileOutbox) (key str) (ver reg/RegVer) (val str) (now i64) (skew i64))
       -> (res/Result (pair MobileOutbox bool) MoErr)
-    (if (not (and (key? key) (text? val) (fits? key val "") (fx> (reg/regver-replica ver) 0)
-                  (fx< (mobileoutbox-hlc-merges st) (sl/DBM-U60-MAX))))
-      (res/Err (MoBadArg "invalid remote register"))
-      (match (reg/hlc-unpack (reg/regver-hlc ver))
-        ((res/Err e) (res/Err (MoClockErr e)))
-        ((res/Ok h)
-         (if (near-ceiling? h) (res/Err (MoBadArg "remote HLC near ceiling"))
-           (match (reg/hlc-receive (mobileoutbox-hlc st) h now skew)
-             ((res/Err e) (res/Err (MoClockErr e)))
-             ((res/Ok rr)
-              (let* ((s (mobileoutbox-with-quarantined st (reg/hlcreceiveresult-quarantined rr)))
-                     (clock (reg/hlcreceiveresult-clock rr)) (entry (make-lwwentry ver val))
-                     (prev (get (mobileoutbox-lww st) key)))
-                (if (and (not (null prev)) (equal prev (lww-entry-join prev entry))) (res/Ok (cons s nil))
-                  (let-result ((out (append-wal (set-lww s key entry clock t) (adml/ADML-OP-SYNC-MERGE)
-                                               (enc-lww "mlww" key entry clock) (user-log-bytes))))
-                    (res/Ok (cons out t))))))))))))
+    (let* ((n (fx+ (len key) (len val))) (kc (check-len key n)) (vc (check-len val n)))
+      (if (not (and (fx<= (fx+ kc vc) (max-text)) (key? key) (text? val) (fx> (reg/regver-replica ver) 0)
+                    (fx< (mobileoutbox-hlc-merges st) (sl/DBM-U60-MAX))))
+        (res/Err (MoBadArg "invalid remote register"))
+        (match (reg/hlc-unpack (reg/regver-hlc ver))
+          ((res/Err e) (res/Err (MoClockErr e)))
+          ((res/Ok h)
+           (if (near-ceiling? h) (res/Err (MoBadArg "remote HLC near ceiling"))
+             (match (reg/hlc-receive (mobileoutbox-hlc st) h now skew)
+               ((res/Err e) (res/Err (MoClockErr e)))
+               ((res/Ok rr)
+                (let* ((s (mobileoutbox-with-quarantined st (reg/hlcreceiveresult-quarantined rr)))
+                       (clock (reg/hlcreceiveresult-clock rr)) (entry (make-lwwentry ver val))
+                       (prev (get (mobileoutbox-lww st) key)))
+                  (if (and (not (null prev)) (equal prev (lww-entry-join prev entry))) (res/Ok (cons s nil))
+                    (let-result ((out (append-wal (set-lww s key entry clock t) (adml/ADML-OP-SYNC-MERGE)
+                                                 (enc-lww "mlww" key entry clock kc vc) (user-log-bytes))))
+                      (res/Ok (cons out t)))))))))))))
 
-  ;; Encode a signed level directly into one !strbuf without converting to floating point.
-  (def- enc-max ((tag str) (key str) (v i64)) -> str
-    (let* ((cap0 (fx+ 40 (len key))) (cap (if (fx> cap0 4194304) 4194304 cap0))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new cap) "{\"t\":\"") tag) "\",\"k\":"))
-           ((s1 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s0 key) ",\"v\":")))
+  ;; Encode a signed level directly into one !strbuf without converting to floating point (at most 44 envelope bytes).
+  (def- enc-max ((tag str) (key str) (v i64) (kc i64)) -> str
+    (let* ((n (len key)) (kr (room key kc n))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new (fx+ 44 kr)) "{\"t\":\"") tag) "\",\"k\":"))
+           ((s1 !strbuf) (strbuf-push-str! (push-text! s0 key kr n) ",\"v\":")))
       (strbuf-to-str (strbuf-push-byte! (strbuf-push-i64! s1 v) 125))))
   ;; Only a changed counter needs a frame.
   (def- bump ((st MobileOutbox) (key str) (v i64) (remote bool)) -> (res/Result (pair MobileOutbox bool) MoErr)
-    (if (not (and (key? key) (fits? key "" ""))) (res/Err (MoBadArg "invalid counter key"))
-      (let ((pr (max-crdt-bump (mobileoutbox-max-crdt st) key v)))
-        (if (not (cdr pr)) (res/Ok (cons st nil))
-          (let-result ((out (append-wal (mobileoutbox-with-max-crdt st (car pr))
-                                       (if remote (adml/ADML-OP-SYNC-MERGE) (adml/ADML-OP-WRITE))
-                                       (enc-max (if remote "mmax" "max") key v) (user-log-bytes))))
-            (res/Ok (cons out t)))))))
+    (let ((kc (check-len key (len key))))
+      (if (not (and (fx<= kc (max-text)) (key? key))) (res/Err (MoBadArg "invalid counter key"))
+        (let ((pr (max-crdt-bump (mobileoutbox-max-crdt st) key v)))
+          (if (not (cdr pr)) (res/Ok (cons st nil))
+            (let-result ((out (append-wal (mobileoutbox-with-max-crdt st (car pr))
+                                         (if remote (adml/ADML-OP-SYNC-MERGE) (adml/ADML-OP-WRITE))
+                                         (enc-max (if remote "mmax" "max") key v kc) (user-log-bytes))))
+              (res/Ok (cons out t))))))))
   ;; Advance a local counter.
   (def mo-bump-max ((st MobileOutbox) (key str) (v i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
     (bump st key v nil))
@@ -328,28 +425,29 @@
   (def mo-merge-remote-max ((st MobileOutbox) (key str) (v i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
     (bump st key v t))
 
-  ;; The same wire representation preserves sequence gaps during compaction (single !strbuf).
-  (def- enc-op ((tag str) (op QueuedOp)) -> str
+  ;; The same wire representation preserves sequence gaps during compaction (single !strbuf, at most 89 envelope bytes).
+  (def- enc-op ((tag str) (op QueuedOp) (gc i64) (pc i64)) -> str
     (let* ((id (queuedop-op-id op)) (k (queuedop-kind op)) (g (queuedop-target op)) (p (queuedop-payload op))
-           (cap0 (fx+ 80 (fx+ (fx+ (len id) (len k)) (fx+ (len g) (len p)))))
-           (cap (if (fx> cap0 4194304) 4194304 cap0))
+           (n (fx+ (fx+ (len id) (len k)) (fx+ (len g) (len p)))) (gr (room g gc n)) (pr (room p pc n))
+           (cap (fx+ 89 (fx+ (fx+ (room id -1 n) (room k -1 n)) (fx+ gr pr))))
            ((s0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-new cap) "{\"t\":\"") tag) "\",\"s\":"))
            ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! s0 (queuedop-seq op)) ",\"id\":"))
            ((s2 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s1 id) ",\"k\":"))
            ((s3 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s2 k) ",\"g\":"))
-           ((s4 !strbuf) (strbuf-push-str! (json/strbuf-push-json-str! s3 g) ",\"v\":"))
+           ((s4 !strbuf) (strbuf-push-str! (push-text! s3 g gr n) ",\"v\":"))
            ((s5 !strbuf) (strbuf-push-str! (strbuf-push-i64! s4 (queuedop-value op)) ",\"p\":")))
-      (strbuf-to-str (strbuf-push-byte! (json/strbuf-push-json-str! s5 p) 125))))
-  ;; Check the aggregate raw bound before quoting. Escaped bytes are checked in append-wal.
+      (strbuf-to-str (strbuf-push-byte! (push-text! s5 p pr n) 125))))
+  ;; Check the aggregate text bound before quoting. The whole escaped record is checked in append-wal.
   (def- enqueue ((st MobileOutbox) (op QueuedOp)) -> (res/Result (pair MobileOutbox bool) MoErr)
-    (let ((id (queuedop-op-id op)) (k (queuedop-kind op)) (g (queuedop-target op)) (p (queuedop-payload op)))
+    (let* ((id (queuedop-op-id op)) (k (queuedop-kind op)) (g (queuedop-target op)) (p (queuedop-payload op))
+           (n (fx+ (fx+ (len id) (len k)) (fx+ (len g) (len p)))) (gc (check-len g n)) (pc (check-len p n)))
       (cond
         ((or (not (valid-op-id? id)) (fx>= (queuedop-seq op) (sl/DBM-U60-MAX))
-             (fx> (fx+ (len k) (fx+ (len g) (len p))) (adml/ADML-MAX-FRAME-BYTES))
-             (not (and (name? k) (text? g) (text? p) (fits? k g p)))) (res/Err (MoBadArg "invalid operation")))
+             (fx> (fx+ (check-len k n) (fx+ gc pc)) (max-text)) (not (and (name? k) (text? g) (text? p))))
+         (res/Err (MoBadArg "invalid operation")))
         ((known? st id) (res/Ok (cons st nil)))
         ((fx>= (mo-pending-count st) (MO-MAX-PENDING)) (res/Err (MoOutboxFull)))
-        (t (let-result ((s (append-wal st (adml/ADML-OP-WRITE) (enc-op "enq" op) (user-log-bytes))))
+        (t (let-result ((s (append-wal st (adml/ADML-OP-WRITE) (enc-op "enq" op gc pc) (user-log-bytes))))
              (res/Ok (cons (queue-push-mem s op) t)))))))
   ;; Explicit IDs support idempotent retry; the boolean distinguishes a new enqueue.
   (def mo-enqueue-op ((st MobileOutbox) (id str) (kind str) (target str) (value i64) (payload str))
@@ -415,7 +513,7 @@
           (t (res/Ok (make-batch (batch-out b) (cons line (cons "\n" (batch-lines b))) size)))))))
   ;; Rebuild the FIFO in sequence order, retaining holes left by out-of-order acks.
   (def- collect-ops ((acc (res/Result Batch MoErr)) (ops (list QueuedOp))) -> (res/Result Batch MoErr)
-    (if (null ops) acc (collect-ops (collect acc (enc-op "op" (car ops))) (cdr ops))))
+    (if (null ops) acc (collect-ops (collect acc (enc-op "op" (car ops) -1 -1)) (cdr ops))))
   ;; Oldest first, including after the ring has wrapped.
   (def- collect-ring ((acc (res/Result Batch MoErr)) (r Ring) (i i64) (n i64)) -> (res/Result Batch MoErr)
     (if (fx= n 0) acc
@@ -427,12 +525,12 @@
   ;; map-keys is bytewise ordered, so frame packing ignores insertion history and the per-process hash seed.
   (def- collect-levels ((acc (res/Result Batch MoErr)) (m MaxCrdt) (ks (list str))) -> (res/Result Batch MoErr)
     (if (null ks) acc
-      (collect-levels (collect acc (enc-max "ctr" (car ks) (max-crdt-get m (car ks) 0))) m (cdr ks))))
+      (collect-levels (collect acc (enc-max "ctr" (car ks) (max-crdt-get m (car ks) 0) -1)) m (cdr ks))))
   ;; Registers follow the same canonical key order.
   (def- collect-regs ((acc (res/Result Batch MoErr)) (m (map str LwwEntry)) (ks (list str)))
       -> (res/Result Batch MoErr)
     (if (null ks) acc
-      (collect-regs (collect acc (enc-lww "reg" (car ks) (get m (car ks)) (reg/hlc-zero))) m (cdr ks))))
+      (collect-regs (collect acc (enc-lww "reg" (car ks) (get m (car ks)) (reg/hlc-zero) -1 -1)) m (cdr ks))))
   ;; This final record is mandatory; an incomplete checkpoint is not a usable log prefix.
   (def- seal ((st MobileOutbox)) -> str
     (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-new 128) "{\"t\":\"seal\",\"lh\":") (packed (mobileoutbox-hlc st))) ",\"s\":"))
@@ -551,27 +649,58 @@
       ((equal tag "seal") 9)
       ((or (equal tag "max") (equal tag "mmax") (equal tag "ctr") (equal tag "ack")) 3)
       (t 2)))
+  ;; The text src[i,hi), shared when that is all of src.
+  (def- span ((src str) (i i64) (hi i64)) -> str (if (and (fx= i 0) (fx= hi (len src))) src (sub src i hi)))
+  ;; Offset just past the 5 bytes that start the first copy of lit at i or one of the next n-1 offsets, or -1.
+  (def- after-lit ((s str) (lit str) (i i64) (n i64)) -> i64
+    (cond ((fx<= n 0) -1) ((string-eq-at s i lit) (fx+ i 5)) (t (after-lit s lit (fx+ i 1) (fx- n 1)))))
+  ;; Backslashes that end s[lo..i).
+  (def- slashes ((s str) (lo i64) (i i64) (acc i64)) -> i64
+    (if (and (fx> i lo) (fx= (byte s (fx- i 1)) 92)) (slashes s lo (fx- i 1) (fx+ acc 1)) acc))
+  ;; Offset just past the quote that closes a JSON string whose text continues at i, or -1.
+  (def- after-string ((s str) (i i64) (hi i64)) -> i64
+    (let ((q (bytes-find-byte-in s i hi 34)))
+      (cond ((fx< q 0) -1) ((fx= (fxand (slashes s i q 0) 1) 0) (fx+ q 1)) (t (after-string s (fx+ q 1) hi)))))
+  ;; Decode the large record src[i,hi). Copying it out of the log first would hold a second image during recovery, so the
+  ;; key or target at [a,b) and the value or payload at [c,d) are decoded in place, and only the rest is copied and parsed,
+  ;; with "" for each. The writer puts them at fixed distances from the ends of the record or from each other. JSON text
+  ;; escapes its quotes, so each marker found is a real field name. It belongs to the record itself because no record type
+  ;; has a nested object: one would fail its field check. Any other layout takes the ordinary parser.
+  (def- (parse-large a) ((src str) (i i64) (hi i64)) -> (pair bool (map str a))
+    (let* ((op (fx= (byte src (fx- hi 2)) 34)) (k1 (if op "g" "k")) (k2 (if op "p" "v"))
+           (a (after-lit src (if op ",\"g\":\"" ",\"k\":\"") i 512)) (b (if (fx< a 0) -1 (after-string src (fx+ a 1) hi)))
+           (c (if (fx< b 0) -1 (after-lit src (if op ",\"p\":\"" ",\"v\":\"") b 32)))
+           (d (if op (fx- hi 1) (fx- (after-lit src ",\"h\":" (fx- hi 80) 80) 5))) (two (and (fx>= c 0) (fx< c d))))
+      (if (fx< b 0) (json/parse-unique (span src i hi))
+        (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-push-slice! (strbuf-new 640) src i a) "\"\""))
+               ((s1 !strbuf) (if two (strbuf-push-str! (strbuf-push-slice! s0 src b c) "\"\"") s0))
+               (obj (cdr (json/parse-unique (strbuf-to-str (strbuf-push-slice! s1 src (if two d b) hi)))))
+               (x (json/parse-range src a b)) (y (if two (json/parse-range src c d) x)))
+          (if (and (car x) (car y) (mapp obj) (equal (get obj k1) "") (or (not two) (equal (get obj k2) "")))
+            (cons t (let ((o (put obj k1 (cdr x)))) (if two (put o k2 (cdr y)) o)))
+            (json/parse-unique (span src i hi)))))))
   ;; Only checkpoint frames may contain multiple records. A seal must end its frame.
-  (def- replay-lines ((st MobileOutbox) (op i64) (body str) (i i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
-    (let* ((end (if (fx= op (adml/ADML-OP-CHECKPOINT-MARKER)) (bytes-find-byte body i 10) -1))
-           (line (if (and (fx= i 0) (fx< end 0)) body (sub body i (if (fx< end 0) (len body) end))))
-           (pr (json/parse-unique line)) (obj (cdr pr)))
+  (def- replay-lines ((st MobileOutbox) (op i64) (src str) (i i64) (hi i64)) -> (res/Result (pair MobileOutbox bool) MoErr)
+    (let* ((end (if (fx= op (adml/ADML-OP-CHECKPOINT-MARKER)) (bytes-find-byte src i 10) -1)) (e (if (fx< end 0) hi end))
+           (pr (if (fx< (fx- e i) 65536) (json/parse-unique (span src i e)) (parse-large src i e))) (obj (cdr pr)))
       (if (not (and (car pr) (mapp obj))) (res/Err (MoCorruptFrame "invalid JSON"))
         (let* ((tag (json/get-str obj "t" "")) (done (equal tag "seal")))
           (if (or (not (fx= op (opcode-for tag))) (not (fx= (len obj) (field-count tag))) (and done (fx>= end 0)))
             (res/Err (MoCorruptFrame "opcode/tag mismatch, extra field or misplaced seal"))
             (match (apply-record st obj tag)
-              ((res/Err e) (res/Err e))
-              ((res/Ok s) (if (fx< end 0) (res/Ok (cons s done)) (replay-lines s op body (fx+ end 1))))))))))
-  ;; Phase 0: first frame, 1: incomplete checkpoint, 2: ordinary events only.
+              ((res/Err err) (res/Err err))
+              ((res/Ok s) (if (fx< end 0) (res/Ok (cons s done)) (replay-lines s op src (fx+ end 1) hi)))))))))
+  ;; Phase 0: first frame, 1: incomplete checkpoint, 2: ordinary events only. A large ordinary frame is replayed
+  ;; straight from the log; checkpoint frames are copied so that a newline search stays inside its frame.
   (def- replay ((raw str) (fs (list adml/Frame)) (st MobileOutbox) (phase i64)) -> (res/Result MobileOutbox MoErr)
     (if (null fs)
       (if (fx= phase 1) (res/Err (MoCorruptFrame "incomplete checkpoint")) (res/Ok st))
       (let* ((fr (car fs)) (op (adml/frame-opcode fr)) (snap (fx= op (adml/ADML-OP-CHECKPOINT-MARKER)))
-             (body (adml/adml-frame-payload raw fr)))
+             (lo (fx+ (adml/frame-start fr) 20)) (hi (fx- (adml/frame-end fr) 4))
+             (whole (and (not snap) (fx>= (fx- hi lo) 65536))) (body (if whole "" (adml/adml-frame-payload raw fr))))
         (if (or (and snap (fx= phase 2)) (and (not snap) (fx= phase 1)) (not (text? body)))
           (res/Err (MoCorruptFrame "invalid checkpoint order or UTF-8"))
-          (match (replay-lines st op body 0)
+          (match (if whole (replay-lines st op raw lo hi) (replay-lines st op body 0 (len body)))
             ((res/Err e) (res/Err e))
             ((res/Ok p) (replay raw (cdr fs) (car p) (if (and snap (not (cdr p))) 1 2))))))))
 
