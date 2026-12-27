@@ -196,12 +196,18 @@
       (and (plain-entry-p a (fxshl idx 8) (sha3/shake128 (cat rho (bytes-byte (fxmod idx 5)) (bytes-byte (fx/ idx 5))) 1008) 0 0)
            (matrix-agrees a rho (fx+ idx 1)))))
 
+;; The matrix of the ML-DSA-65 public key pk agrees with that.
+(def- key-matrix-agrees ((pk str)) -> bool
+  (match (m/mldsa-expand-pk 65 pk) ((res/Ok vk) (matrix-agrees (vk-vec vk 4) (sub pk 0 32) 0)) ((res/Err _) nil)))
+
 ;; The matrices of n public keys. About one candidate in 1,000 is rejected, so each key has several rejections.
 (def- matrices-agree ((i i64) (n i64)) -> bool
-  (or (fx= i n)
-      (let ((pk (noise i 1952)))
-        (and (match (m/mldsa-expand-pk 65 pk) ((res/Ok vk) (matrix-agrees (vk-vec vk 4) (sub pk 0 32) 0)) ((res/Err _) nil))
-             (matrices-agree (fx+ i 1) n)))))
+  (or (fx= i n) (and (key-matrix-agrees (noise i 1952)) (matrices-agree (fx+ i 1) n))))
+
+;; A rho with a candidate equal to q, the smallest one to reject: candidate 39 of row 1, column 3. The sampler takes four
+;; at once and meets it as the last of four, then after each single step as the third, second and first.
+(def- matrix-at-q-agrees () -> bool
+  (key-matrix-agrees (cat (bytes-byte 54) (bytes-byte 92) (repeat-byte 1950 0))))
 
 ;; A hint of 0 leaves the high part alone, at r and every step after it: verification skips use-hint then.
 (def- zero-hint-p ((r i64) (step i64) (g i64)) -> bool
@@ -402,7 +408,7 @@
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (random-agree 0 400) (sparse-agree 0 400) (nibbles-agree 0 (noise 7 512)) (distances-agree 0)
-         (matrices-agree 0 20) (zero-hint-p 0 61 95232) (zero-hint-p 0 61 261888) (zero-hint-p 8380416 1 95232) (zero-hint-p 8380416 1 261888)
+         (matrices-agree 0 20) (matrix-at-q-agrees) (zero-hint-p 0 61 95232) (zero-hint-p 0 61 261888) (zero-hint-p 8380416 1 95232) (zero-hint-p 8380416 1 261888)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 -7) 2 7) -1)

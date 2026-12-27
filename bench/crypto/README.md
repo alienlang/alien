@@ -93,7 +93,7 @@ Like the OpenSSL `EVP_PKEY` and Go key objects, which decode and expand a key on
 
 ## Verification Invariants
 
-- **Bit-exact digest parity before any timing.** Each arm's `verify` action runs every workload at its timed iteration count and prints `<workload>/<iters>=<SHA-256 of final output>`. The runner takes Alien as the reference and fails closed on any digest, workload-name or iteration-count mismatch. Only an explicit `SKIP` is tolerated, and it is reported. On the reference host all 16 workloads match OpenSSL and 15/16 match Go (ChaCha20-Poly1305 skipped).
+- **Bit-exact digest parity before any timing.** Each arm's `verify` action runs every workload at its timed iteration count and prints `<workload>/<iters>=<SHA-256 of final output>`. The runner takes Alien as the reference and fails closed on any digest, workload-name or iteration-count mismatch. Only an explicit `SKIP` is tolerated, and it is reported. The suite has 17 workloads. The 16 of the recorded runs below all match OpenSSL on the reference host, and 15 of them match Go (ChaCha20-Poly1305 skipped). `mldsa65_keygen` is newer and has no recorded result yet.
 - **Known-answer anchor.** The `x25519` loop is the RFC 7748 1,000-iteration test, so its final output is the published `684cf59b...532c51` value in every arm.
 - **Fail-closed loops.** AEAD opens, decapsulations and every signature verification are checked inside the timed loop. A rejection aborts the arm, so a broken verifier cannot be timed as fast.
 - **Same work in every arm, except `x25519`, `p256_sign` in OpenSSL and `mlkem768_encaps` in Go** (these comparisons are withdrawn, see below; the other workloads are being checked again). Arms use identical inputs, iteration counts and chaining. The timed region is one call of the workload function, after a 10% warmup call. It includes the same small one-time setup (input generation, key derivation, one reference signature or encapsulation) in every arm, which is under about 2% of the timed region.
@@ -429,7 +429,7 @@ Verification remains bound by its 256 variable-base doublings (8 field products 
 
 ### Gaps (targets for follow-up optimization)
 
-Without the withdrawn comparisons (`x25519`, `p256_sign` against OpenSSL, `mlkem768_encaps` against Go), Alien is **faster than OpenSSL 3.5.9 on 13 of 14 workloads (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 12 of 13 (`1.18x` to `3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`**:
+Without the withdrawn comparisons (`x25519`, `p256_sign` against OpenSSL, `mlkem768_encaps` against Go), Alien is **faster than OpenSSL 3.5.9 on 13 of 14 workloads (`1.04x` to `3.50x`) and faster than Go 1.27.3 on 12 of 13 (`1.18x` to `3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`mldsa65_keygen` has no recorded result yet):
 
 - **AEAD (`aes128gcm_16k`, `aes256gcm_16k`, `chacha20poly1305_16k`):**
   - **Fastest baseline:** none (Alien leads OpenSSL by `1.14x`, `1.10x`, `1.33x` and Go by `3.67x`, `3.38x`)
