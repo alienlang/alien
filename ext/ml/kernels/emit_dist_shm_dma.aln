@@ -9,31 +9,39 @@
   (import ptx_emit_cabi :as cg)
   (export emit-dist-shm-dma-ptx emit-dist-shm-dma-ptx-header)
 
-  ;; Emits 1-thread spin-wait, abort check (escalating nonzero hab to FAULT=1), timeout watchdog, and nanosleep.
+  ;; Emits 1-thread fast spin-wait with throttled host-abort/timeout checks and delayed nanosleep backoff.
   (def- stmts-dma-wait-spin ((flag-ptr-e any) (need-e any)) -> (list any)
     (list
       (cg/c-let "sp_go" 'bool (cg/c-lit 'bool t))
+      (cg/c-let "sp_cnt" 'u32 (u/lu 0))
       (cg/c-while (u/vb "sp_go")
         (list
           (cg/c-let "fv" 'u64 (cg/c-ld 'u64 'global-acquire-sys flag-ptr-e))
           (cg/c-if (cg/c-cmp 'ge 'u64 (u/vp "fv") need-e)
             (list (cg/c-set "sp_go" 'bool (cg/c-lit 'bool nil)))
             (list
-              (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (u/vp "hab_p")))
-              (cg/c-if (cg/c-cmp 'ne 'u32 (u/vu "hab") (u/lu 0))
+              (cg/c-set "sp_cnt" 'u32 (u/au (u/vu "sp_cnt") (u/lu 1)))
+              (cg/c-if (cg/c-cmp 'eq 'u32 (cg/c-binop 'u32 'bit-and (u/vu "sp_cnt") (u/lu 255)) (u/lu 0))
                 (list
-                  (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
-                  (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
-                  (cg/c-return))
-                (list
-                  (cg/c-if (cg/c-binop 'bool 'bit-and
-                             (cg/c-cmp 'ne 'u64 (u/vp "tmo") (u/lp 0))
-                             (cg/c-cmp 'ge 'u64 (u/sp (cg/c-globaltimer) (u/vp "t0")) (u/vp "tmo")))
+                  (cg/c-let "hab" 'u32 (cg/c-ld 'u32 'global-acquire-sys (u/vp "hab_p")))
+                  (cg/c-if (cg/c-cmp 'ne 'u32 (u/vu "hab") (u/lu 0))
                     (list
                       (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
                       (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
                       (cg/c-return))
-                    (list (cg/c-nanosleep (u/lu 64))))))))))))
+                    (list
+                      (cg/c-if (cg/c-binop 'bool 'bit-and
+                                 (cg/c-cmp 'ne 'u64 (u/vp "tmo") (u/lp 0))
+                                 (cg/c-cmp 'ge 'u64 (u/sp (cg/c-globaltimer) (u/vp "t0")) (u/vp "tmo")))
+                        (list
+                          (cg/c-st 'global-release-sys 'u32 (u/vp "hab_p") (u/lu 1))
+                          (cg/c-st 'global-release-gpu 'u32 (u/vp "dab_p") (u/lu 1))
+                          (cg/c-return))
+                        nil))))
+                nil)
+              (cg/c-if (cg/c-cmp 'ge 'u32 (u/vu "sp_cnt") (u/lu 64))
+                (list (cg/c-nanosleep (u/lu 64)))
+                nil)))))))
 
   ;; Kernels 1 & 3: alien_dma_wait_slot_free (is-up=nil) and alien_dma_wait_all_up (is-up=t).
   (def- mk-dma-wait ((is-up bool)) -> any
@@ -183,6 +191,8 @@
                  (cg/c-let "g" 'u64 (u/ap (cg/c-ld 'u64 'global (u/vp "seq")) (u/lp 1)))
                  (cg/c-let "slot" 'u64 (cg/c-binop 'u64 'bit-and (u/vp "g") (u/lp 1))))
                (u/decl-v4 "w" 'u32 (u/lu 0))
+               (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
+                     (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
                (u/stmts-zc-cta-range (u/vp "nv"))
                (u/stmts-zc-p0-wait)
                (list (cg/c-let "my_sl" 'u64 (u/zc-slot-addr (u/vu "rank"))))
@@ -220,7 +230,10 @@
                             (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
                                   (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
                             (u/decl-f8 "a") (u/decl-f8 "b"))
-                    (append (u/decl-v4 "w" 'u32 (u/lu 0)) (u/decl-v4 "a" 'f32 (u/lf 0.0)) (u/decl-v4 "b" 'f32 (u/lf 0.0)))))
+                    (append (u/decl-v4 "w" 'u32 (u/lu 0))
+                            (list (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
+                                  (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0)))
+                            (u/decl-v4 "a" 'f32 (u/lf 0.0)) (u/decl-v4 "b" 'f32 (u/lf 0.0)))))
            (q-ld-acc
              (append
                (if is-bf16
@@ -317,12 +330,28 @@
                  (cg/c-let "step" 'u64 (cg/c-mul-wide 'u64 'u32 (cg/c-coord 'gdim-x) (cg/c-coord 'bdim-x))))
                (u/decl-v4 "w" 'u32 (u/lu 0))
                (list
-                 (cg/c-for "vi" 'u64 (u/vp "gid") (u/vp "nv") (u/vp "step")
+                 (cg/c-let "w4" 'u32 (u/lu 0)) (cg/c-let "w5" 'u32 (u/lu 0))
+                 (cg/c-let "w6" 'u32 (u/lu 0)) (cg/c-let "w7" 'u32 (u/lu 0))
+                 (cg/c-let "step2" 'u64 (cg/c-binop 'u64 'shl (u/vp "step") (u/lu 1)))
+                 (cg/c-let "vi" 'u64 (u/vp "gid"))
+                 (cg/c-while (cg/c-cmp 'lt 'u64 (u/ap (u/vp "vi") (u/vp "step")) (u/vp "nv"))
+                   (list
+                     (cg/c-let "bo0" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4)))
+                     (cg/c-let "bo1" 'u64 (cg/c-binop 'u64 'shl (u/ap (u/vp "vi") (u/vp "step")) (u/lu 4)))
+                     (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "src") (u/vp "bo0")))
+                     (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (u/ap (u/vp "src") (u/vp "bo1")))
+                     (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo0"))
+                               (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3")))
+                     (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo1"))
+                               (list (u/vu "w4") (u/vu "w5") (u/vu "w6") (u/vu "w7")))
+                     (cg/c-set "vi" 'u64 (u/ap (u/vp "vi") (u/vp "step2")))))
+                 (cg/c-if (cg/c-cmp 'lt 'u64 (u/vp "vi") (u/vp "nv"))
                    (list
                      (cg/c-let "bo" 'u64 (cg/c-binop 'u64 'shl (u/vp "vi") (u/lu 4)))
                      (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (u/ap (u/vp "src") (u/vp "bo")))
                      (cg/c-stv 'global 'u32 4 (u/ap (u/vp "dst") (u/vp "bo"))
-                               (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3")))))))))
+                               (list (u/vu "w0") (u/vu "w1") (u/vu "w2") (u/vu "w3"))))
+                   nil)))))
       (cg/make-cabikernel "alien_dma_copy_v4" ps nil nil nil body)))
 
   ;; Emits and verifies the complete PTX 7.0 sm_80 module for RT_DMA_CAP_PTX (12 SHM-DMA & ZC kernels).
