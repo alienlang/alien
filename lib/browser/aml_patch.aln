@@ -38,8 +38,9 @@
   (def- POP-REPLACE-SUBTREE () -> i64 7)
   (def- MAX-PATCH-BYTES () -> i64 262144)
   (def- MAX-PATCH-OPS () -> i64 1024)
-  ;; True when byte string s is valid UTF-8.
-  (def- utf8-ok? ((s str)) -> bool (fx>= (uc/valid-to s 0 (len s)) (len s)))
+  ;; Patch text must be valid UTF-8 without NULs.
+  (def- utf8-text? ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 0) 0) (fx>= (uc/valid-to s 0 (len s)) (len s))))
   ;; IEEE CRC-32 of s[0..end) (identical to deflate/crc32 of that prefix) with zero substring allocation.
   (def- patch-crc32 ((s str) (end i64)) -> i64 (crc32-ieee-str 0 s 0 end))
   (def- MAX-PATH-DEPTH () -> i64 64)
@@ -63,12 +64,8 @@
   ;; ===========================================================================
   ;; 1. Canonical AMLP1 Binary Encoder (AMLP + ver=1 + LEB128 + IEEE CRC-32)
   ;; ===========================================================================
-  (def- str-has-nul? ((s str) (i i64) (n i64)) -> bool (cond ((fx>= i n) nil) ((fx= (byte s i) 0) t)
-      (t (str-has-nul? s (fx+ i 1) n))))
-  (def- str-wire-ok? ((s str) (cap i64)) -> bool (and (fx<= (len s) cap) (not (str-has-nul? s 0 (len s))) (utf8-ok? s)))
-  (def- push-u32! ((sb !strbuf) (v i64)) -> !strbuf (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
-           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
-           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255)))) (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+  ;; Check the wire byte limit before scanning patch text.
+  (def- str-wire-ok? ((s str) (cap i64)) -> bool (and (fx<= (len s) cap) (utf8-text? s)))
   (def- push-lstr! ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-str! (enc/aml-push-uvarint! sb (len s)) s))
   (def- push-path-go! ((p (list i64)) (sb !strbuf)) -> !strbuf (if (null p) sb
       (push-path-go! (cdr p) (enc/aml-push-uvarint! sb (car p)))))
@@ -77,7 +74,7 @@
       (enc/aml-push-uvarint! sb zz)))
   ;; Prepend cs onto tail in original order in O(|cs|) time and O(1) stack.
   (def- prepend-nodes ((cs (list ast/AmlNode)) (tail (list ast/AmlNode))) -> (list ast/AmlNode)
-    (rev-append-nodes (reverse cs) tail))
+    (lim/lim-rev-cat (reverse cs) tail))
   ;; Strictly self-tail-recursive pre-order node serializer (O(1) Wasm32 stack).
   (def- push-nodes-work ((stk (list ast/AmlNode)) (sb !strbuf)) -> !strbuf (if (null stk) sb (let* ((nd (car stk))
              (cs (ast/amlnode-children nd)) ((s1 !strbuf) (enc/aml-push-uvarint! sb (ast/amlnode-kind nd)))
@@ -105,9 +102,6 @@
   ;; Prepend children paired with depth d onto work stack in original order in O(1) stack.
   (def- push-depth-children ((cs (list ast/AmlNode)) (d i64) (acc (list (pair ast/AmlNode i64))))
       -> (list (pair ast/AmlNode i64)) (if (null cs) acc (push-depth-children (cdr cs) d (cons (cons (car cs) d) acc))))
-  ;; Reverse-append depth-paired node frames onto tail in O(1) stack.
-  (def- rev-append-dnodes ((rev (list (pair ast/AmlNode i64))) (tail (list (pair ast/AmlNode i64))))
-      -> (list (pair ast/AmlNode i64)) (if (null rev) tail (rev-append-dnodes (cdr rev) (cons (car rev) tail))))
   ;; Strictly self-tail-recursive encoder pre-validation for AmlNode subtrees with cumulative byte budget (O(1) stack).
   ;; Returns (values rem-nodes rem-bytes): rem-nodes = -2 on invalid node, rem-bytes = -1 on MAX-PATCH-BYTES overflow.
   (def- check-node-work ((stk (list (pair ast/AmlNode i64))) (rem i64) (brem i64)) -> (values i64 i64) (if (null stk)
@@ -118,7 +112,7 @@
                (fx< (ast/amlnode-style-id nd) 0) (fx> (ast/amlnode-style-id nd) (MAX-SAFE-UVAR))
                (not (str-wire-ok? txt 65536))) (values -2 brem)) ((fx< brem1 0) (values rem -1)) (t
            (let ((kids (push-depth-children (ast/amlnode-children nd) (fx+ depth 1) nil)))
-             (check-node-work (rev-append-dnodes kids (cdr stk)) (fx- rem 1) brem1)))))))
+             (check-node-work (lim/lim-rev-cat kids (cdr stk)) (fx- rem 1) brem1)))))))
   ;; Validate an AmlNode subtree before encoding against depth 64, node budget, and remaining wire byte budget.
   (def- check-node-enc ((nd ast/AmlNode) (depth i64) (rem i64) (brem i64)) -> (values i64 i64)
     (check-node-work (list (cons nd depth)) rem brem))
@@ -155,7 +149,7 @@
                      ((s3 !strbuf) (enc/aml-push-uvarint! s2 bg)) ((s4 !strbuf) (enc/aml-push-uvarint! s3 ng))
                      ((s5 !strbuf) (enc/aml-push-uvarint! s4 (len ops))) ((s6 !strbuf) (push-ops! ops s5))
                      (body (strbuf-to-str s6)) (crc (patch-crc32 body (len body)))
-                     (out (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
+                     (out (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (len body) 4)) body) crc))))
                 (if (fx> (len out) (MAX-PATCH-BYTES)) (res/Err "ERR_PATCH_LIMIT:") (res/Ok out))))))))))
 
   ;; ===========================================================================
@@ -172,7 +166,7 @@
   (def- dec-uvarint ((s str) (pos i64) (end i64)) -> (values i64 i64) (dec-uvarint-go s pos end 0 0))
   (def- dec-lstr ((s str) (pos i64) (end i64)) -> (values str i64) (bind (n p1) (dec-uvarint s pos end) (cond
       ((fx< p1 0) (values "" p1)) ((or (fx> n 65536) (fx> (fx+ p1 n) end)) (values "" -1)) (t (let ((out (sub s p1 (fx+ p1 n))))
-         (values out (if (or (str-has-nul? out 0 n) (not (utf8-ok? out))) -2 (fx+ p1 n))))))))
+         (values out (if (not (utf8-text? out)) -2 (fx+ p1 n))))))))
   (def- dec-path-go ((s str) (pos i64) (end i64) (rem i64) (acc (list i64))) -> (values (list i64) i64)
     (if (or (fx<= rem 0) (fx< pos 0)) (values (reverse acc) pos)
       (bind (v p1) (dec-uvarint s pos end) (dec-path-go s p1 end (fx- rem 1) (cons v acc)))))
@@ -224,7 +218,7 @@
   ;; Decode and CRC-verify canonical AMLP1 binary patch payload.
   (def aml-patch-decode ((raw str)) -> (res/Result AmlPatch str) (let* ((n (len raw)) (end (fx- n 4)))
       (if (or (fx< n 12) (fx> n (MAX-PATCH-BYTES)) (not (string-eq-at raw 0 "AMLP")) (not (fx= (byte raw 4) 1))
-              (not (fx= (enc/aml-u32-le-str raw end) (patch-crc32 raw end)))) (res/Err "ERR_PATCH_BIN:")
+              (not (fx= (bytes-u32-at raw end) (patch-crc32 raw end)))) (res/Err "ERR_PATCH_BIN:")
         (bind (bg p1) (dec-uvarint raw 5 end) (bind (ng p2) (dec-uvarint raw p1 end) (cond ((fx< p2 0) (res/Err "ERR_PATCH_BIN:"))
             ((or (fx<= ng bg) (fx> ng (MAX-SAFE-UVAR))) (res/Err "ERR_PATCH_GEN:")) (t (bind (oc p3) (dec-uvarint raw p2 end) (cond
                ((fx< p3 0) (res/Err "ERR_PATCH_BIN:")) ((fx> oc (MAX-PATCH-OPS)) (res/Err "ERR_PATCH_LIMIT:")) (t
@@ -248,7 +242,7 @@
   (def- validate-node-payload ((k i64) (txt str) (ctx PatchCtx)) -> (res/Result bool str)
     (let ((max-sb (lim/browserlimits-max-string-bytes (patchctx-lims ctx))) (upol (patchctx-upol ctx))
           (top (patchctx-doc-origin ctx)) (cm (patchctx-granted-caps ctx))) (cond
-        ((or (fx> (len txt) max-sb) (str-has-nul? txt 0 (len txt)) (not (utf8-ok? txt))) (res/Err "ERR_PATCH_TEXT:"))
+        ((not (str-wire-ok? txt max-sb)) (res/Err "ERR_PATCH_TEXT:"))
         ((and (fx= k (ast/NK-SVG)) (sv/svg-has-external-ref? txt)) (res/Err "ERR_PATCH_SVG:"))
         ((and (fx= k (ast/NK-LINK)) (fx> (len txt) 0)) (match (u/sec-url-parse txt upol)
            ((res/Err e) (res/Err (cat "ERR_PATCH_URL: " e))) ((res/Ok su)
@@ -278,7 +272,7 @@
                 (or (not (patchctx-has-actn ctx)) (fx< aa 0) (fx>= aa (patchctx-n-exprs ctx)))) (res/Err "ERR_PATCH_EXPR:"))
           (t (match (validate-node-payload k (ast/amlnode-text nd) ctx) ((res/Err e) (res/Err e)) ((res/Ok _)
               (let ((kids (push-depth-children (ast/amlnode-children nd) (fx+ depth 1) nil)))
-                (validate-patch-work (rev-append-dnodes kids (cdr stk)) ctx)))))))))
+                (validate-patch-work (lim/lim-rev-cat kids (cdr stk)) ctx)))))))))
   ;; Validate an inserted/replaced AmlNode subtree in O(1) Wasm32 stack against granted caps, styles, tables & limits.
   (def- validate-patch-node ((nd ast/AmlNode) (depth i64) (ctx PatchCtx)) -> (res/Result bool str)
     (validate-patch-work (list (cons nd depth)) ctx))
@@ -287,19 +281,16 @@
     (cond ((or (null cs) (fx< idx 0)) nil) ((fx= idx 0) (car cs)) (t (nth-child (cdr cs) (fx- idx 1)))))
   (def- node-at-path ((nd ast/AmlNode) (path (list i64))) -> (? ast/AmlNode) (if (null path) nd
       (let ((c (nth-child (ast/amlnode-children nd) (car path)))) (if (null c) nil (node-at-path c (cdr path))))))
-  ;; Reverse-append prefix onto tail in O(|rev|) time and O(1) stack.
-  (def- rev-append-nodes ((rev (list ast/AmlNode)) (tail (list ast/AmlNode))) -> (list ast/AmlNode)
-    (if (null rev) tail (rev-append-nodes (cdr rev) (cons (car rev) tail))))
   ;; Tail-recursive sibling insertion at idx (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- insert-child-at-go ((cs (list ast/AmlNode)) (idx i64) (ins ast/AmlNode) (rev (list ast/AmlNode)))
       -> (res/Result (list ast/AmlNode) str) (cond ((fx< idx 0) (res/Err "ERR_PATCH_PATH:"))
-      ((fx= idx 0) (res/Ok (rev-append-nodes rev (cons ins cs)))) ((null cs) (res/Err "ERR_PATCH_PATH:"))
+      ((fx= idx 0) (res/Ok (lim/lim-rev-cat rev (cons ins cs)))) ((null cs) (res/Err "ERR_PATCH_PATH:"))
       (t (insert-child-at-go (cdr cs) (fx- idx 1) ins (cons (car cs) rev)))))
   (def- insert-child-at ((cs (list ast/AmlNode)) (idx i64) (ins ast/AmlNode)) -> (res/Result (list ast/AmlNode) str)
     (insert-child-at-go cs idx ins nil))
   ;; Tail-recursive sibling removal at idx (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- remove-child-at-go ((cs (list ast/AmlNode)) (idx i64) (rev (list ast/AmlNode))) -> (res/Result (list ast/AmlNode) str)
-    (cond ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH:")) ((fx= idx 0) (res/Ok (rev-append-nodes rev (cdr cs))))
+    (cond ((or (null cs) (fx< idx 0)) (res/Err "ERR_PATCH_PATH:")) ((fx= idx 0) (res/Ok (lim/lim-rev-cat rev (cdr cs))))
       (t (remove-child-at-go (cdr cs) (fx- idx 1) (cons (car cs) rev)))))
   (def- remove-child-at ((cs (list ast/AmlNode)) (idx i64)) -> (res/Result (list ast/AmlNode) str)
     (remove-child-at-go cs idx nil))
@@ -331,7 +322,7 @@
       (t (split-child-at (cdr cs) (fx- idx 1) (cons (car cs) rev)))))
   ;; Rebuild the ancestor chain from a transformed leaf up through zip frames in O(1) stack.
   (def- zip-up-path ((cur ast/AmlNode) (zips (list PathZipFrame))) -> ast/AmlNode (if (null zips) cur (let ((fr (car zips)))
-        (zip-up-path (node-with-children (pathzipframe-parent fr) (rev-append-nodes (pathzipframe-left-rev fr)
+        (zip-up-path (node-with-children (pathzipframe-parent fr) (lim/lim-rev-cat (pathzipframe-left-rev fr)
                                                            (cons cur (pathzipframe-right fr)))) (cdr zips)))))
   ;; Strictly self-tail-recursive path descent followed by O(1)-stack zipper reconstruction.
   (def- update-at-path-go ((nd ast/AmlNode) (path (list i64)) (op AmlPatchOp) (ctx PatchCtx)
@@ -346,8 +337,6 @@
       ((vm/VBool _) (match b ((vm/VBool _) t) (_ nil))) ((vm/VStr _) (match b ((vm/VStr _) t) (_ nil)))
       ((vm/VListI64 _) (match b ((vm/VListI64 _) t) (_ nil))) ((vm/VListStr _) (match b ((vm/VListStr _) t) (_ nil)))
       (_ nil)))
-  (def- vec-set-vmval ((fs (vec vm/VmVal)) (idx i64) (nv vm/VmVal) (i i64) (n i64) (acc (list vm/VmVal))) -> (vec vm/VmVal)
-    (if (fx>= i n) (apply vec (reverse acc)) (vec-set-vmval fs idx nv (fx+ i 1) n (cons (if (fx= i idx) nv (at fs i)) acc))))
   (def- add-dirty-root ((ds (list i64)) (path (list i64))) -> (list i64) (if (null path) (cons -1 ds) (cons (car path) ds)))
   ;; Shared tree-mutation commit helper for path-based patch ops (deduplicates 6 `update-at-path` sites).
   (def- apply-tree-op ((root ast/AmlNode) (path (list i64)) (op AmlPatchOp) (vst (? vm/VmState))
@@ -365,7 +354,7 @@
                            ((vm/VStr s) (str-wire-ok? s (lim/browserlimits-max-string-bytes lims))) (_ t)))) (cond
                ((or (fx< fidx 0) (fx>= fidx (len fs))) (res/Err "ERR_PATCH_STATE:")) ((not (vmval-same-tag? (at fs fidx) nv))
                 (res/Err "ERR_PATCH_STATE:")) ((not str-ok) (res/Err "ERR_PATCH_LIMIT:")) (t
-                (let ((vst1 (vm/make-vmstate (vec-set-vmval fs fidx nv 0 (len fs) nil) (vm/vmstate-cum-fuel vst))))
+                (let ((vst1 (vm/make-vmstate (vec-set fs fidx nv) (vm/vmstate-cum-fuel vst))))
                   (res/Ok (vec root vst1 cur-nodes (cons -1 dirty))))))))) ((PInsertChild path _idx ins)
          (match (validate-patch-node ins (fx+ (len path) 2) ctx) ((res/Err e) (res/Err e)) ((res/Ok _)
             (let ((add-n (count-node ins))) (if (fx> (fx+ cur-nodes add-n) (lim/browserlimits-max-nodes lims))
