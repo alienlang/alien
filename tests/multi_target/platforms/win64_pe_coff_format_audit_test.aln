@@ -1,0 +1,1178 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Audit the Win64 COFF compiler output and the PE32+ images linked from it.
+;;; Run from the checkout root. COFF and DWARF checks require only the built Alien tools.
+;;; Env, each tool a path or a bare name on PATH:
+;;;   ALIEN_WINE or WINE            runs the linked programs; WINEPREFIX (else a private prefix, stopped afterwards) and TMPDIR
+;;;   WIN64_LINK                    links a program as `$WIN64_LINK <obj> <exe>`, as in win64_fs_parity_test.aln
+;;;   ALIEN_LLD_LINK or LLD_LINK    lld-link, for DLLs and, without WIN64_LINK, programs; WIN64_IMPORT_LIBS, else MinGW libraries
+;;; DLLs need linker options. With WIN64_LINK but no usable lld-link they go through MinGW gcc, else through WIN64_LINK
+;;; with the lld-link options appended.
+;;; Missing tools are skips and exit 0, unless one of these asks for the full audit: --no-skip, ALIEN_REQUIRE_WINE=1, a tool
+;;; override above, or ALIEN_NO_SKIP=1. The shared CI runner sets ALIEN_NO_SKIP=1 for every suite, so under CI=true it does
+;;; not count on a host that has neither a usable linker nor Wine. An override that names no executable always fails.
+;;; The compiler rejects -O0 -g. Check that rejection and audit DWARF at -O1, -O2 and -Os.
+
+(import sh :as sh)
+(import str :as s)
+(import pe_checked :as pe)
+(import mt_test_helpers :only (env-or mingw-import-libs no-skip-mode-p tally3-check tally3-skip-reason which-or-empty wine-run))
+
+(struct Section (name str) (hdr i64) (number i64) (raw i64) (size i64)
+  (vaddr i64) (vsize i64) (flags i64) (rel i64) (nrel i64) (skip i64))
+(struct Symbols (primary (map i64 bool)) (sections (map i64 bool)) (exts (map str bool)))
+(struct Coff (sections (list Section)) (sym i64) (nsym i64) (symbols Symbols))
+(struct Member (name str) (hdr i64) (start i64) (end i64))
+(struct Rig (dir str) (wrapper str) (lld str) (libs (list str)) (gcc str) (wine str))
+
+;; Stop at the offending field and keep offsets relative to the object or image.
+(def- need ((ok bool) (p i64) (rule str)) -> bool
+  (if ok t (error (cat rule " at byte " (str p)))))
+
+;; Accept a half-open file, section or directory interval without overflowing its end.
+(def- fits ((lo i64) (end i64) (p i64) (n i64)) -> bool
+  (and (<= lo p) (<= p end) (<= 0 n) (<= n (- end p))))
+
+;; Decode a little-endian WORD after its enclosing extent has been checked.
+(def- word ((b str) (p i64)) -> i64
+  (+ (byte b p) (* (byte b (+ p 1)) 256)))
+
+;; Decode a little-endian DWORD as an unsigned value.
+(def- dword ((b str) (p i64)) -> i64
+  (fxand (bytes-u32-at b p) 4294967295))
+
+;; Decode a nonempty fixed-width inline name, which need not end with a NUL.
+(def- inline-name ((b str) (p i64) (end i64)) -> str
+  (let ((z (bytes-find-byte-in b p end 0)))
+    (sub b p (if (< z 0) end z))))
+
+;; Require a nonempty NUL-terminated name entirely within its owning table.
+(def- c-name ((b str) (p i64) (end i64)) -> str
+  (let* ((_ (need (< p end) p "missing string"))
+         (z (bytes-find-byte-in b p end 0)))
+    (need (> z p) p "missing or unterminated string")
+    (sub b p z)))
+
+;; Decode a bounded, nonempty decimal field containing only ASCII digits.
+(def- decimal ((b str) (p i64) (end i64) (n i64)) -> i64
+  (if (= p end) n
+    (let ((digit (- (byte b p) 48)))
+      (need (and (<= 0 digit) (<= digit 9)) p "invalid decimal field")
+      (decimal b (+ p 1) end (+ (* n 10) digit)))))
+
+;; Resolve an object name through the length-prefixed COFF string table.
+(def- long-name ((b str) (strings i64) (end i64) (offset i64) (field i64)) -> str
+  (need (and (>= offset 4) (< offset (- end strings))) field "string table name offset")
+  (c-name b (+ strings offset) end))
+
+;; Decode the count field and, for overflow, validate the sentinel relocation.
+(def- reloc-count ((b str) (p i64) (flags i64) (rel i64) (lo i64) (end i64)) -> i64
+  (let ((n (word b (+ p 32))))
+    (if (= (fxand flags 16777216) 0)
+      n
+      (progn
+        (need (and (= n 65535) (fits lo end rel 10)) (+ p 24) "relocation overflow header")
+        (need (and (>= (dword b rel) 65536) (= (dword b (+ rel 4)) 0) (= (word b (+ rel 8)) 0))
+          rel "relocation overflow sentinel")
+        (dword b rel)))))
+
+;; Exact characteristics of each emitted section, without its alignment and relocation overflow bits, or -1 for a name
+;; that the compiler does not emit. Only the leaf metadata may be LNK_REMOVE, and only it and DWARF discardable.
+(def- section-kind ((name str)) -> i64
+  (cond
+    ((equal name ".text") 1610612768)
+    ((equal name ".data") 3221225536)
+    ((equal name ".bss") 3221225600)
+    ((member name '(".rdata" ".pdata" ".xdata")) 1073741888)
+    ((member name (debug-names)) 1107296320)
+    ((equal name ".alienlf") 1107298368)
+    (t -1)))
+
+;; The DWARF 4 sections of a debug object.
+(def- debug-names () -> (list str)
+  '(".debug_abbrev" ".debug_info" ".debug_line" ".debug_ranges" ".debug_aranges" ".debug_frame" ".debug_loc" ".debug_str"))
+
+;; Least alignment encoding (1 is one byte, each step doubles) that a section contribution needs.
+(def- least-align ((name str)) -> i64
+  (cond ((equal name ".text") 5) ((member name '(".rdata" ".data")) 4) ((member name '(".pdata" ".xdata")) 3) (t 1)))
+
+;; Require the exact content, link and protection flags, so LNK_REMOVE, LNK_COMDAT or MEM_DISCARDABLE code is rejected.
+(def- check-section-flags ((name str) (flags i64) (p i64)) -> bool
+  (let ((align (fxand (fxshr flags 20) 15)) (kind (section-kind name)))
+    (need (>= kind 0) p (cat "unexpected COFF section " name))
+    (need (and (<= 1 align) (<= align 14)) p "invalid COFF alignment encoding")
+    (need (and (= (fxand flags 4262461439) kind) (>= align (least-align name))) p (cat name " characteristics or alignment"))))
+
+;; Parse a 40-byte COFF section header, distinguishing BSS space from file data.
+(def- object-section ((b str) (p i64) (number i64) (lo i64) (sym i64) (strings i64) (end i64)) -> Section
+  (let* ((short (inline-name b p (+ p 8)))
+         (_ (need (> (len short) 0) p "empty section name"))
+         (name (if (= (byte short 0) 47)
+                 (progn
+                   (need (> (len short) 1) p "empty long section name offset")
+                   (long-name b strings end (decimal short 1 (len short) 0) p))
+                 short))
+         (size (dword b (+ p 16)))
+         (raw (dword b (+ p 20)))
+         (rel (dword b (+ p 24)))
+         (flags (dword b (+ p 36)))
+         (bss (not (= (fxand flags 128) 0)))
+         (n (reloc-count b p flags rel lo sym)))
+    (need (and (= (dword b (+ p 8)) 0) (= (dword b (+ p 12)) 0)) (+ p 8) "COFF section virtual fields")
+    (need (and (= (dword b (+ p 28)) 0) (= (word b (+ p 34)) 0)) (+ p 28) "unexpected COFF line numbers")
+    (check-section-flags name flags (+ p 36))
+    ;; Object BSS records a logical size with no file bytes. File offsets have DWORD
+    ;; alignment independently of the section's contribution alignment bits.
+    (need (if (or bss (= size 0)) (= raw 0)
+            (and (= (mod raw 4) 0) (fits lo sym raw size)))
+      (+ p 20) "invalid section raw-data pointer or extent")
+    (need (if (= n 0) (= rel 0) (and (not bss) (fits lo sym rel (* n 10))))
+      (+ p 24) "invalid section relocation pointer or extent")
+    (make-section name p number raw size 0 0 flags rel n (if (= (fxand flags 16777216) 0) 0 1))))
+
+;; Read all sections after proving the complete header table is present.
+(def- object-sections (b p number count lo sym strings end acc) -> (list Section)
+  (if (> number count) (reverse acc)
+    (object-sections b (+ p 40) (+ number 1) count lo sym strings end
+      (cons (object-section b p number lo sym strings end) acc))))
+
+;; Compare a file interval with the previously collected section and relocation intervals.
+(def- intersects ((extents (list (pair i64 i64))) (start i64) (end i64)) -> bool
+  (and (not (null extents))
+       (or (and (< start (cdr (car extents))) (< (car (car extents)) end))
+           (intersects (cdr extents) start end))))
+
+;; Insert one nonempty extent after checking it against prior section data and relocation tables.
+(def- add-extent ((extents (list (pair i64 i64))) (start i64) (size i64) (p i64)) -> (list (pair i64 i64))
+  (if (= start 0) extents
+    (let ((end (+ start size)))
+      (need (not (intersects extents start end))
+        p "overlapping COFF file extents")
+      (cons (cons start end) extents))))
+
+;; Compare only the bounded set of sections, never pairs of symbols or relocations.
+(def- section-extents ((secs (list Section)) (seen (list (pair i64 i64)))) -> bool
+  (if (null secs) t
+    (let* ((sec (car secs))
+           (with-raw (add-extent seen (Section-raw sec) (Section-size sec) (+ (Section-hdr sec) 20)))
+           (with-rel (add-extent with-raw (Section-rel sec) (* (Section-nrel sec) 10) (+ (Section-hdr sec) 24))))
+      (section-extents (cdr secs) with-rel))))
+
+;; Index the sections by their 1-based number.
+(def- by-number ((secs (list Section)) (m (map i64 Section))) -> (map i64 Section)
+  (if (null secs) m (by-number (cdr secs) (put m (Section-number (car secs)) (car secs)))))
+
+;; Read the inline or string-table name of the symbol record at p.
+(def- symbol-name ((b str) (p i64) (strings i64) (end i64)) -> str
+  (if (= (dword b p) 0) (long-name b strings end (dword b (+ p 4)) (+ p 4))
+    (progn (need (> (byte b p) 0) p "empty inline symbol name") (inline-name b p (+ p 8)))))
+
+;; Compare a section symbol and its auxiliary record with the section header that they describe.
+(def- check-section-symbol ((b str) (p i64) (name str) (sec Section)) -> bool
+  (let ((aux (+ p 18)) (n (- (Section-nrel sec) (Section-skip sec))))
+    (need (and (equal name (Section-name sec)) (= (byte b (+ p 16)) 3) (= (dword b (+ p 8)) 0)
+               (= (word b (+ p 14)) 0) (= (byte b (+ p 17)) 1))
+      p "auxiliary record without a section symbol")
+    (need (= (dword b aux) (Section-size sec)) aux "auxiliary section length")
+    (need (= (word b (+ aux 4)) (if (< n 65535) n 65535)) (+ aux 4) "auxiliary relocation count")
+    (need (= (word b (+ aux 12)) (Section-number sec)) (+ aux 12) "auxiliary section number")
+    ;; Line numbers, checksum, COMDAT selection and the unused tail.
+    (need (and (= (word b (+ aux 6)) 0) (= (dword b (+ aux 8)) 0) (= (dword b (+ aux 14)) 0)) (+ aux 6)
+      "auxiliary section record has unexpected fields")))
+
+;; Validate the class, type and value of a symbol without auxiliary records. An undefined external with a value would be
+;; a common symbol, which the compiler never emits.
+(def- check-symbol ((b str) (p i64) (number i64) (sec (? Section))) -> bool
+  (let ((value (dword b (+ p 8))) (typ (word b (+ p 14))) (class (byte b (+ p 16))))
+    (need (or (= class 3) (and (= class 2) (not (= number 65535)))) (+ p 16) "unexpected symbol storage class")
+    (need (or (= typ 0) (= typ 32)) (+ p 14) "unexpected symbol type")
+    (match sec
+      (nil (if (= number 0) (need (and (= class 2) (= value 0) (= typ 0)) (+ p 8) "undefined symbol is not a plain external") t))
+      (sec
+       (need (or (< value (Section-size sec)) (and (= value (Section-size sec)) (= typ 0))) (+ p 8) "symbol value exceeds its section")
+       (need (or (= typ 0) (equal (Section-name sec) ".text")) (+ p 14) "function symbol outside .text")))))
+
+;; Walk 18-byte symbol records, skipping each auxiliary run. Collect the primary indices, the sections that have a section
+;; symbol and the names of the defined externals.
+(def- check-symbols (b sym i count (secs (map i64 Section)) strings end (acc Symbols)) -> Symbols
+  (if (= i count) acc
+    (let* ((p (+ sym (* i 18)))
+           (number (word b (+ p 12)))
+           (aux (byte b (+ p 17)))
+           (next (+ i 1 aux))
+           (_ (need (or (= number 0) (has secs number) (= number 65535)) (+ p 12) "invalid symbol section number"))
+           (_ (need (<= next count) (+ p 17) "auxiliary symbol count exceeds symbol table"))
+           (name (symbol-name b p strings end))
+           (sec (get-or secs number nil))
+           (seen (Symbols-sections acc))
+           (exts (Symbols-exts acc))
+           (global (and (not (null sec)) (= (byte b (+ p 16)) 2))))
+      (match (if (= aux 0) nil sec)
+        (nil
+         (need (= aux 0) (+ p 17) "auxiliary record without a section symbol")
+         (check-symbol b p number sec))
+        (sec
+         (need (not (has seen number)) p "duplicate section symbol")
+         (check-section-symbol b p name sec)))
+      (need (not (and global (has exts name))) p "duplicate external symbol")
+      (check-symbols b sym next count secs strings end
+        (make-symbols (put (Symbols-primary acc) i t) (if (= aux 0) seen (put seen number t))
+          (if global (put exts name t) exts))))))
+
+;; Validate the object header, table extents and symbol records before dereferencing them.
+(def- read-coff ((b str)) -> Coff
+  (let* ((n (len b))
+         (_ (need (>= n 20) 0 "truncated COFF header"))
+         (count (word b 2))
+         (hdr-end (+ 20 (* 40 count)))
+         (sym (dword b 8))
+         (nsym (dword b 12))
+         (strings (+ sym (* 18 nsym))))
+    (need (= (word b 0) 34404) 0 "COFF machine must be AMD64")
+    (need (= (word b 16) 0) 16 "COFF object has an optional header")
+    (need (= (word b 18) 0) 18 "unexpected COFF object file characteristics")
+    (need (and (<= 1 count) (<= count 96) (<= hdr-end n)) 2 "COFF section count or table bounds")
+    (need (and (> nsym 0) (fits hdr-end n sym (+ (* nsym 18) 4))) 8 "COFF symbol table pointer or count")
+    (let ((size (dword b strings)))
+      (need (and (>= size 4) (= size (- n strings))) strings "COFF string table length")
+      (let ((secs (object-sections b 20 1 count hdr-end sym strings n nil)))
+        (section-extents secs nil)
+        (let ((symbols (check-symbols b sym 0 nsym (by-number secs (map)) strings n (make-symbols (map) (map) (map)))))
+          (need (= (map-len (Symbols-sections symbols)) count) sym "section without a section symbol")
+          (make-coff secs sym nsym symbols))))))
+
+;; Return the write width in bytes of an AMD64 relocation type that the compiler emits in the named section, or -1: REL32 to
+;; REL32_5 in code, ADDR64 in data, ADDR32NB in .pdata, ADDR64 and SECREL in DWARF.
+(def- reloc-width ((name str) (typ i64)) -> i64
+  (cond
+    ((equal name ".text") (if (and (<= 4 typ) (<= typ 9)) 4 -1))
+    ((equal name ".data") (if (= typ 1) 8 -1))
+    ((equal name ".pdata") (if (= typ 3) 4 -1))
+    ((s/starts-with name ".debug_") (case typ (1 8) (11 4) (else -1)))
+    (t -1)))
+
+;; Validate every relocation and index .pdata entries by field offset for unwind resolution.
+(def- section-relocs (b (c Coff) (sec Section) i (pdata (map i64 i64))) -> (map i64 i64)
+  (if (= i (Section-nrel sec)) pdata
+    (let* ((p (+ (Section-rel sec) (* 10 i)))
+           (off (dword b p))
+           (idx (dword b (+ p 4)))
+           (width (reloc-width (Section-name sec) (word b (+ p 8)))))
+      (need (>= width 0) (+ p 8) (cat "unexpected relocation type in " (Section-name sec)))
+      (need (fits 0 (Section-size sec) off width) p "relocation write exceeds section")
+      (need (< idx (Coff-nsym c)) (+ p 4) "relocation symbol index outside table")
+      (need (has (Symbols-primary (Coff-symbols c)) idx) (+ p 4) "relocation references auxiliary symbol")
+      (section-relocs b c sec (+ i 1)
+        (if (equal (Section-name sec) ".pdata")
+          (progn
+            (need (and (= (mod off 4) 0) (not (has pdata off))) p "misaligned or duplicate .pdata relocation")
+            (put pdata off idx))
+          pdata)))))
+
+;; Find a named section in either container, or return hit (nil at the start). A second section of that name is an error.
+(def- find-section ((secs (list Section)) (name str) (hit (? Section))) -> (? Section)
+  (cond
+    ((null secs) hit)
+    ((equal name (Section-name (car secs)))
+     (need (null hit) (Section-hdr (car secs)) (cat "duplicate section " name))
+     (find-section (cdr secs) name (car secs)))
+    (t (find-section (cdr secs) name hit))))
+
+;; Require a unique section by name. Separate contributions in a PE are already merged.
+(def- require-section ((secs (list Section)) (name str)) -> Section
+  (match (find-section secs name nil)
+    (nil (error (cat "missing section " name)))
+    (sec sec)))
+
+;; Nonvolatile integer registers accepted for saves and frame pointers.
+(def- nonvolatile ((reg i64)) -> bool
+  (or (= reg 3) (= reg 5) (= reg 6) (= reg 7) (and (<= 12 reg) (<= reg 15))))
+
+;; Return the slot count for an AMD64 v1 unwind operation, or zero for invalid op info.
+(def- unwind-width ((op i64) (info i64)) -> i64
+  (case op
+    (0 (if (nonvolatile info) 1 0))
+    (1 (case info (0 2) (1 3) (else 0)))
+    (2 1)
+    (3 (if (= info 0) 1 0))
+    (4 (if (nonvolatile info) 2 0))
+    (5 (if (nonvolatile info) 3 0))
+    (8 (if (>= info 6) 2 0))
+    (9 (if (>= info 6) 3 0))
+    (10 (if (<= info 1) 1 0))
+    (else 0)))
+
+;; Require a nonzero, aligned size or offset in the operand slots that are not scaled, and a nonzero scaled ALLOC_LARGE.
+(def- unwind-operand ((b str) (p i64) (op i64) (info i64)) -> bool
+  (let ((slot (lambda () (word b (+ p 2)))) (far (lambda () (dword b (+ p 2)))))
+    (case op
+      (1 (need (if (= info 0) (> (slot) 0) (and (> (far) 0) (= (mod (far) 8) 0))) p "invalid UWOP_ALLOC_LARGE size"))
+      (5 (need (= (mod (far) 8) 0) p "misaligned UWOP_SAVE_NONVOL_FAR offset"))
+      (9 (need (= (mod (far) 16) 0) p "misaligned UWOP_SAVE_XMM128_FAR offset"))
+      (else t))))
+
+;; Follow opcode widths rather than interpreting operand slots as opcodes.
+(def- unwind-codes (b p slots prev frame nframe) -> i64
+  (if (= slots 0) nframe
+    (let* ((off (byte b p))
+           (tag (byte b (+ p 1)))
+           (op (fxand tag 15))
+           (n (unwind-width op (fxshr tag 4))))
+      (need (and (> n 0) (<= n slots)) p "invalid unwind opcode or slot count")
+      (unwind-operand b p op (fxshr tag 4))
+      (need (<= off prev) p "unordered unwind code or offset exceeds prologue")
+      (need (or (not (= op 3)) (and (> frame 0) (= nframe 0))) p "invalid frame setup unwind operation")
+      (unwind-codes b (+ p (* n 2)) (- slots n) off frame (if (= op 3) 1 nframe)))))
+
+;; Validate one aligned version-1 UNWIND_INFO and return its size, including slot padding.
+(def- unwind-info ((b str) (p i64) (end i64) (fn-size i64)) -> i64
+  (need (fits 0 end p 4) p "truncated UNWIND_INFO header")
+  (let* ((tag (byte b p))
+         (pro (byte b (+ p 1)))
+         (slots (byte b (+ p 2)))
+         (fr (byte b (+ p 3)))
+         (reg (fxand fr 15))
+         (size (+ 4 (* 2 (+ slots (mod slots 2))))))
+    (need (= (fxand tag 7) 1) p "UNWIND_INFO version must be 1")
+    ;; The compiler emits neither handlers nor chained records.
+    (need (= (fxshr tag 3) 0) p "unexpected UNWIND_INFO flags")
+    (need (<= pro fn-size) (+ p 1) "UNWIND_INFO prologue exceeds function range")
+    (need (fits 0 end p size) (+ p 2) "UNWIND_INFO slot array exceeds section")
+    (need (or (= fr 0) (nonvolatile reg)) (+ p 3) "invalid UNWIND_INFO frame register")
+    (need (= (unwind-codes b (+ p 4) slots pro reg 0) (if (= reg 0) 0 1)) (+ p 3) "missing unwind frame setup")
+    size))
+
+;; Resolve an object .pdata ADDR32NB field as symbol value plus its in-place addend.
+(def- object-rva (b (c Coff) (relocs (map i64 i64)) base off (target Section)) -> i64
+  (let* ((p (+ base off))
+         (_ (need (has relocs off) p "missing .pdata relocation"))
+         (sym (+ (Coff-sym c) (* 18 (get relocs off)))))
+    (need (= (word b (+ sym 12)) (Section-number target)) p "wrong .pdata relocation target section")
+    (+ (dword b p) (dword b (+ sym 8)))))
+
+;; Range ordering is checked after COFF relocation resolution and again on linked image RVAs.
+(def- function-range ((p i64) (begin i64) (end i64) (previous i64) (text-end i64)) -> bool
+  (need (and (<= previous begin) (< begin end) (<= end text-end)) p "invalid, unsorted or overlapping .pdata range"))
+
+;; Resolve object .pdata ranges and check that their unwind records cover .xdata in order.
+(def- object-functions (b c (p Section) (x Section) (text Section) relocs off previous next-x) -> bool
+  (if (= off (Section-size p))
+    (need (= next-x (Section-size x)) (+ (Section-raw x) next-x) "unreferenced .xdata bytes")
+    (let* ((raw (Section-raw p))
+           (begin (object-rva b c relocs raw off text))
+           (end (object-rva b c relocs raw (+ off 4) text))
+           (unwind (object-rva b c relocs raw (+ off 8) x))
+           (xp (+ (Section-raw x) unwind)))
+      (function-range (+ raw off) begin end previous (Section-size text))
+      (need (and (= unwind next-x) (= (mod unwind 4) 0)) (+ raw off 8) "invalid .xdata record offset")
+      (object-functions b c p x text relocs (+ off 12) end
+        (+ unwind (unwind-info b xp (+ (Section-raw x) (Section-size x)) (- end begin)))))))
+
+;; True when every byte of [p, end) is zero.
+(def- zeros ((b str) (p i64) (end i64)) -> bool
+  (cond ((= p end) t) ((= (byte b p) 0) (zeros b (+ p 1) end)) (t nil)))
+
+;; Walk the length-prefixed units that must fill [base, end) exactly, and run check on the start and end of each. Return
+;; the section offsets of the units. The 64-bit DWARF escape fails the length test.
+(def- dwarf-units ((b str) (base i64) (p i64) (end i64) (check (fn (i64 i64) bool)) (starts (map i64 bool))) -> (map i64 bool)
+  (if (= p end) starts
+    (let* ((_ (need (fits base end p 4) p "truncated DWARF unit"))
+           (n (dword b p))
+           (next (+ p 4 n)))
+      (need (and (>= n 12) (fits base end (+ p 4) n)) p "invalid DWARF unit length")
+      (funcall check p next)
+      (dwarf-units b base next end check (put starts (- p base) t)))))
+
+;; Check a DWARF 4 compilation unit header and that its first entry is a compile_unit in the abbreviation table it names.
+(def- info-unit ((b str) (abbrev Section) (p i64)) -> bool
+  (let ((table (dword b (+ p 6))))
+    (need (= (word b (+ p 4)) 4) (+ p 4) "invalid .debug_info version")
+    (need (= (byte b (+ p 10)) 8) (+ p 10) "invalid .debug_info address size")
+    (need (< table (- (Section-size abbrev) 1)) (+ p 6) "invalid .debug_info abbreviation offset")
+    (let ((entry (+ (Section-raw abbrev) table)) (code (byte b (+ p 11))))
+      (need (and (> code 0) (= code (byte b entry)) (= (byte b (+ entry 1)) 17)) (+ p 11) "unit does not start with DW_TAG_compile_unit"))))
+
+;; Check a DWARF 4 line program header and the DW_LNE_end_sequence that closes the program.
+(def- line-unit ((b str) (p i64) (next i64)) -> bool
+  (let ((program (+ p 10 (dword b (+ p 6)))))
+    (need (= (word b (+ p 4)) 4) (+ p 4) "invalid .debug_line version")
+    (need (and (<= (+ p 16) program) (<= (+ program 3) next)) (+ p 6) "invalid .debug_line header length")
+    (need (and (= (byte b (+ p 10)) 1) (= (byte b (+ p 11)) 1) (> (byte b (+ p 14)) 0)) (+ p 10) "invalid .debug_line parameters")
+    (need (and (= (byte b (- next 3)) 0) (= (byte b (- next 2)) 1) (= (byte b (- next 1)) 1))
+      (- next 3) "line program has no end sequence")))
+
+;; Check an address range table: it names a real unit and its 16-byte tuples end with a zero tuple.
+(def- aranges-unit ((b str) (units (map i64 bool)) (p i64) (next i64)) -> bool
+  (progn
+    (need (= (word b (+ p 4)) 2) (+ p 4) "invalid .debug_aranges version")
+    (need (has units (dword b (+ p 6))) (+ p 6) "address ranges of an unknown unit")
+    (need (and (= (byte b (+ p 10)) 8) (= (byte b (+ p 11)) 0)) (+ p 10) "invalid .debug_aranges address size")
+    (need (and (>= (- next p) 48) (= (mod (- next p) 16) 0) (zeros b (- next 16) next)) p "invalid .debug_aranges tuples")))
+
+;; Check the one common entry at the section start, or a frame entry that refers to it and covers code.
+(def- frame-unit ((b str) (base i64) (text-size i64) (p i64) (next i64)) -> bool
+  (if (= p base)
+    (need (and (= (dword b (+ p 4)) 4294967295) (= (byte b (+ p 8)) 1)) p "invalid .debug_frame CIE")
+    (need (and (>= (- next p) 24) (= (dword b (+ p 4)) 0) (= (dword b (+ p 12)) 0) (= (dword b (+ p 20)) 0)
+               (> (dword b (+ p 16)) 0) (fits 0 text-size (dword b (+ p 8)) (dword b (+ p 16))))
+      p "invalid .debug_frame FDE")))
+
+;; Check each 16-byte range pair against the code size. The last one closes a list.
+(def- range-lists ((b str) (p i64) (end i64) (text-size i64) (closed bool)) -> bool
+  (if (= p end) (need closed p "unterminated .debug_ranges list")
+    (let* ((_ (need (fits 0 end p 16) p "truncated .debug_ranges pair")) (lo (dword b p)) (hi (dword b (+ p 8))) (last (zeros b p (+ p 16))))
+      (need (or last (and (= (dword b (+ p 4)) 0) (= (dword b (+ p 12)) 0) (< lo hi) (<= hi text-size))) p "invalid .debug_ranges pair")
+      (range-lists b (+ p 16) end text-size last))))
+
+;; Check that debug builds really contain the DWARF sections and their address fixups, not zero filler.
+(def- debug-sections ((b str) (secs (list Section)) (names (list str))) -> bool
+  (if (null names) t
+    (let* ((name (car names))
+           (sec (require-section secs name))
+           (raw (Section-raw sec))
+           (with-rel '(".debug_info" ".debug_line" ".debug_aranges" ".debug_frame")))
+      ;; Location lists may be empty when the program has no variables with split lifetimes.
+      (need (or (equal name ".debug_loc") (> (Section-size sec) 0)) (Section-hdr sec) "empty DWARF section")
+      (need (or (= (Section-size sec) 0) (not (zeros b raw (+ raw (Section-size sec))))) raw (cat "only zero bytes in " name))
+      (need (or (null (member name with-rel)) (> (Section-nrel sec) 0)) (Section-hdr sec) "missing DWARF relocations")
+      (debug-sections b secs (cdr names)))))
+
+;; Walk the units of every DWARF section that has a unit structure.
+(def- audit-dwarf ((b str) (secs (list Section)) (text-size i64)) -> bool
+  (let* ((_ (debug-sections b secs (debug-names)))
+         (walk (lambda (name check)
+                 (let ((sec (require-section secs name)))
+                   (dwarf-units b (Section-raw sec) (Section-raw sec) (+ (Section-raw sec) (Section-size sec)) check (map)))))
+         (abbrev (require-section secs ".debug_abbrev"))
+         (frame (require-section secs ".debug_frame"))
+         (ranges (require-section secs ".debug_ranges"))
+         (names (require-section secs ".debug_str"))
+         (units (walk ".debug_info" (lambda (p next) (info-unit b abbrev p))))
+         (lines (walk ".debug_line" (lambda (p next) (line-unit b p next))))
+         (tables (walk ".debug_aranges" (lambda (p next) (aranges-unit b units p next))))
+         (frames (walk ".debug_frame" (lambda (p next) (frame-unit b (Section-raw frame) text-size p next)))))
+    (need (and (= (map-len lines) (map-len units)) (= (map-len tables) (map-len units))) (Section-raw abbrev)
+      "units, line programs and address range tables differ in number")
+    (need (> (map-len frames) 1) (Section-raw frame) "no .debug_frame FDE")
+    (range-lists b (Section-raw ranges) (+ (Section-raw ranges) (Section-size ranges)) text-size nil)
+    (need (= (byte b (+ (Section-raw names) (- (Section-size names) 1))) 0) (Section-raw names) "unterminated .debug_str")))
+
+;; Check every section's relocations. The .pdata relocations were additionally indexed above.
+(def- other-relocs (b (c Coff) (secs (list Section)) (pnum i64)) -> bool
+  (if (null secs) t
+    (let ((sec (car secs)))
+      (if (= (Section-number sec) pnum) nil (section-relocs b c sec (Section-skip sec) (map)))
+      (other-relocs b c (cdr secs) pnum))))
+
+;; Audit the complete object and return metadata for targeted negative tests.
+(def- audit-coff ((b str) (debug bool)) -> Coff
+  (let* ((c (read-coff b))
+         (secs (Coff-sections c))
+         (text (require-section secs ".text"))
+         (p (require-section secs ".pdata"))
+         (x (require-section secs ".xdata"))
+         (relocs (section-relocs b c p (Section-skip p) (map))))
+    (require-section secs ".rdata")
+    (require-section secs ".data")
+    (other-relocs b c secs (Section-number p))
+    (need (and (> (Section-size p) 0) (= (mod (Section-size p) 12) 0))
+      (+ (Section-hdr p) 16) ".pdata size must be a nonzero multiple of 12")
+    (object-functions b c p x text relocs 0 0 0)
+    (if debug (audit-dwarf b secs (Section-size text)) t)
+    c))
+
+;; Read PE section rows after the checked codec has validated the PE envelope.
+(def- image-sections (b p n acc) -> (list Section)
+  (if (= n 0) (reverse acc)
+    (image-sections b (+ p 40) (- n 1)
+      (cons (make-section (inline-name b p (+ p 8)) p 0 (dword b (+ p 20)) (dword b (+ p 16))
+              (dword b (+ p 12)) (dword b (+ p 8)) (dword b (+ p 36)) 0 0 0)
+        acc))))
+
+;; Bound a directory or table by bytes backed by both the section's raw and virtual extents.
+(def- backed-size ((sec Section)) -> i64
+  (if (< (Section-size sec) (Section-vsize sec)) (Section-size sec) (Section-vsize sec)))
+
+;; Find the one file-backed section holding an entire RVA span.
+(def- image-span ((secs (list Section)) (rva i64) (n i64) (where i64)) -> Section
+  (if (null secs) (error (cat "RVA " (str rva) " has no file-backed section at byte " (str where)))
+    (let* ((sec (car secs)) (start (Section-vaddr sec)))
+      (if (and (> (Section-raw sec) 0) (fits start (+ start (backed-size sec)) rva n))
+        sec
+        (image-span (cdr secs) rva n where)))))
+
+;; Translate an RVA after section containment is established.
+(def- image-offset ((sec Section) (rva i64)) -> i64
+  (+ (Section-raw sec) (- rva (Section-vaddr sec))))
+
+;; Resolve a table RVA to its complete byte range before reading entries.
+(def- table-offset (secs rva n where) -> i64
+  (image-offset (image-span secs rva n where) rva))
+
+;; Resolve a PE name and keep its terminator inside the backing section.
+(def- image-name ((b str) (secs (list Section)) (rva i64) (prefix i64) (where i64)) -> str
+  (let* ((sec (image-span secs rva (+ prefix 1) where))
+         (p (+ (image-offset sec rva) prefix)))
+    (c-name b p (+ (Section-raw sec) (backed-size sec)))))
+
+;; Validate a PE code target against the initialized executable bytes.
+(def- code-target (secs rva p) -> bool
+  (let ((sec (image-span secs rva 1 p)))
+    (need (> (fxand (Section-flags sec) 536870912) 0) p "RVA target is outside executable code")))
+
+;; Walk the exception directory in RVA order and resolve each UNWIND_INFO through its image section: .rdata, into which
+;; lld-link merges .xdata, or the .xdata that GNU ld keeps.
+(def- image-functions (b secs p end previous text-end) -> bool
+  (if (= p end) t
+    (let* ((begin (dword b p))
+           (finish (dword b (+ p 4)))
+           (unwind (dword b (+ p 8)))
+           (sec (image-span secs unwind 4 (+ p 8))))
+      (function-range p begin finish previous text-end)
+      (need (and (= (mod unwind 4) 0) (or (equal (Section-name sec) ".rdata") (equal (Section-name sec) ".xdata"))) (+ p 8) "invalid linked unwind INFO RVA")
+      (unwind-info b (image-offset sec unwind) (+ (Section-raw sec) (backed-size sec)) (- finish begin))
+      (image-functions b secs (+ p 12) end finish text-end))))
+
+;; Require the exception directory to describe all linked .pdata bytes.
+(def- image-exceptions (b secs d) -> bool
+  (let* ((p (require-section secs ".pdata"))
+         (text (require-section secs ".text"))
+         (size (dword b (+ d 4)))
+         (rva (dword b d))
+         (raw (Section-raw p))
+         (text-start (Section-vaddr text)))
+    (need (and (= rva (Section-vaddr p)) (= (mod rva 4) 0) (> size 0) (= (mod size 12) 0)
+               (= size (Section-vsize p)) (<= size (backed-size p)))
+      d "invalid .pdata exception directory")
+    (image-functions b secs raw (+ raw size) text-start (+ text-start (backed-size text)))))
+
+;; Walk ILT and IAT together until both terminate.
+;; Fresh linker output stores identical values in the two tables.
+(def- import-thunks (b secs ilt (iat Section) rva iat-end count) -> i64
+  (let* ((p (image-offset iat rva))
+         (q (table-offset secs ilt 8 p))
+         (_ (need (fits 0 iat-end rva 8) p "unterminated IAT thunk table"))
+         (lo (dword b p))
+         (hi (dword b (+ p 4))))
+    (need (and (= lo (dword b q)) (= hi (dword b (+ q 4)))) p "IAT differs from import lookup table")
+    (cond
+      ((and (= lo 0) (= hi 0))
+       (need (> count 0) p "empty import thunk table")
+       (+ rva 8))
+      ((= hi 2147483648)
+       (need (and (<= 1 lo) (<= lo 65535)) p "invalid import ordinal")
+       (import-thunks b secs (+ ilt 8) iat (+ rva 8) iat-end (+ count 1)))
+      (t
+       (need (and (= hi 0) (> lo 0) (= (mod lo 2) 0)) p "invalid hint/name RVA")
+       (image-name b secs lo 2 p)
+       (import-thunks b secs (+ ilt 8) iat (+ rva 8) iat-end (+ count 1))))))
+
+;; Enumerate exactly the Windows import libraries used by the stock and ACR link inputs.
+(def- allowed-dll ((name str)) -> bool
+  (not (null (member name '("kernel32.dll" "ws2_32.dll" "bcrypt.dll" "ntdll.dll"
+                 "synchronization.dll" "api-ms-win-core-synch-l1-2-0.dll")))))
+
+;; Validate all import descriptors and account for every entry in the unbound IAT directory. The import directory ends
+;; right after its descriptors, unless it is whole: GNU ld makes it span the entire .idata section.
+(def- import-descriptors (b secs p end whole (iat Section) next-iat iat-end seen)
+    -> (map str bool)
+  (need (fits 0 end p 20) p "missing import descriptor terminator")
+  (let* ((ilt (dword b p))
+         (stamp (dword b (+ p 4)))
+         (chain (dword b (+ p 8)))
+         (name (dword b (+ p 12)))
+         (thunk (dword b (+ p 16))))
+    (if (and (= ilt 0) (= stamp 0) (= chain 0) (= name 0) (= thunk 0))
+      (progn
+        (need (and (or whole (= (+ p 20) end)) (= next-iat iat-end)) p "import or IAT directory length")
+        seen)
+      (let* ((dll (string-downcase (image-name b secs name 0 (+ p 12))))
+             (_ (need (allowed-dll dll) (+ p 12) (cat "unexpected imported DLL " dll)))
+             (_ (need (not (has seen dll)) (+ p 12) "duplicate DLL import descriptor"))
+             (_ (need (and (= stamp 0) (= chain 0) (> ilt 0) (= (mod ilt 4) 0) (= thunk next-iat))
+                  p "invalid unbound import descriptor or IAT RVA"))
+             (next (import-thunks b secs ilt iat thunk iat-end 0)))
+        (import-descriptors b secs (+ p 20) end whole iat next iat-end (put seen dll t))))))
+
+;; Validate both import directories and require the calls used by the stock fixture.
+(def- image-imports (b secs dirs bcrypt) -> bool
+  (let* ((imp (+ dirs 8))
+         (iat (+ dirs 96))
+         (import-size (dword b (+ imp 4)))
+         (iat-size (dword b (+ iat 4)))
+         (iat-rva (dword b iat))
+         (p (table-offset secs (dword b imp) import-size imp))
+         (home (image-span secs (dword b imp) import-size imp))
+         (whole (and (= (dword b imp) (Section-vaddr home)) (= import-size (Section-vsize home))))
+         (sec (image-span secs iat-rva iat-size iat)))
+    (need (and (>= import-size 40) (or whole (= (mod import-size 20) 0))) imp "invalid import directory size")
+    ;; MinGW import libraries align their thunks to 4 bytes only, and lld-link keeps that.
+    (need (and (>= iat-size 16) (= (mod iat-rva 4) 0) (= (mod iat-size 8) 0)) iat "invalid IAT RVA or size")
+    (let ((seen (import-descriptors b secs p (+ p import-size) whole sec iat-rva (+ iat-rva iat-size) (map))))
+      (need (has seen "kernel32.dll") imp "missing kernel32.dll import")
+      (need (or (not bcrypt) (has seen "bcrypt.dll")) imp "missing bcrypt.dll import"))))
+
+;; A function export can leave ordinal holes but each populated address must point to code.
+(def- export-addresses (b secs p end) -> bool
+  (if (= p end) t
+    (let ((rva (dword b p)))
+      (if (= rva 0) t (code-target secs rva p))
+      (export-addresses b secs (+ p 4) end))))
+
+;; Validate the lexical name order and each name-to-ordinal-to-address reference.
+(def- export-names (b secs names ords addresses nfunc count (prev str) found) -> bool
+  (if (= count 0) found
+    (let* ((name (image-name b secs (dword b names) 0 names))
+           (ordinal (word b ords)))
+      (need (< (s/cmp prev name) 0) names "unsorted or duplicate export name")
+      (need (and (< ordinal nfunc) (> (dword b (+ addresses (* ordinal 4))) 0))
+        ords "export ordinal does not name a populated address")
+      (export-names b secs (+ names 4) (+ ords 2) addresses nfunc (- count 1)
+        name (or found (equal name "audit_add"))))))
+
+;; Require a complete DLL export directory containing the fixture's C ABI export.
+(def- image-exports (b secs dirs) -> bool
+  (let* ((rva (dword b dirs))
+         (size (dword b (+ dirs 4)))
+         (_ (need (>= size 40) dirs "missing DLL export directory"))
+         (p (table-offset secs rva size dirs))
+         (nfunc (dword b (+ p 20)))
+         (nnames (dword b (+ p 24)))
+         (addresses (table-offset secs (dword b (+ p 28)) (* nfunc 4) (+ p 28)))
+         (names (table-offset secs (dword b (+ p 32)) (* nnames 4) (+ p 32)))
+         (ords (table-offset secs (dword b (+ p 36)) (* nnames 2) (+ p 36))))
+    (need (and (> nfunc 0) (> nnames 0) (> (dword b (+ p 16)) 0)) (+ p 16) "invalid DLL export counts or base")
+    (image-name b secs (dword b (+ p 12)) 0 (+ p 12))
+    (export-addresses b secs addresses (+ addresses (* nfunc 4)))
+    (need (export-names b secs names ords addresses nfunc nnames "" nil) names "missing audit_add export")))
+
+;; Validate the entries of one base relocation block and return the DIR64 count. Each one must patch 8 file-backed bytes that
+;; hold an address inside the image. ABSOLUTE may only pad the end of the block.
+(def- block-entries (b secs (opt i64) page p end (previous i64) count) -> i64
+  (if (= p end) count
+    (let* ((entry (word b p)) (typ (fxshr entry 12)) (rva (+ page (fxand entry 4095))))
+      (if (= typ 0)
+        (progn (need (and (= entry 0) (= (+ p 2) end)) p "misplaced base relocation padding") count)
+        (let* ((_ (need (= typ 10) p "base relocation type must be DIR64"))
+               (_ (need (> rva previous) p "unsorted or duplicate base relocation"))
+               (at (table-offset secs rva 8 p))
+               (hi (- (dword b (+ at 4)) (dword b (+ opt 28))))
+               (_ (need (and (<= 0 hi) (<= hi 1)) at "relocated address is outside the image"))
+               (target (+ (* hi 4294967296) (- (dword b at) (dword b (+ opt 24))))))
+          (need (and (<= 0 target) (< target (dword b (+ opt 56)))) at "relocated address is outside the image")
+          (block-entries b secs opt page (+ p 2) end rva (+ count 1)))))))
+
+;; Walk the base relocation blocks to the exact end of the directory and return the DIR64 count.
+(def- reloc-blocks (b secs opt p end (next-page i64) count) -> i64
+  (if (= p end) count
+    (let* ((_ (need (fits 0 end p 8) p "truncated base relocation block"))
+           (page (dword b p))
+           (size (dword b (+ p 4))))
+      (need (and (= (mod page 4096) 0) (>= page next-page)) p "invalid or unsorted base relocation page")
+      (need (and (>= size 12) (= (mod size 4) 0) (fits 0 end p size)) (+ p 4) "invalid base relocation block size")
+      (reloc-blocks b secs opt (+ p size) end (+ page 4096)
+        (+ count (block-entries b secs opt page (+ p 8) (+ p size) -1 0))))))
+
+;; Require one DIR64 base relocation for each of the `want` absolute addresses in the object, or ASLR would break them.
+(def- image-relocs (b secs opt want) -> bool
+  (let* ((d (+ opt 152)) (rva (dword b d)) (size (dword b (+ d 4))))
+    (if (= size 0) (need (and (= rva 0) (= want 0)) d "missing base relocation directory")
+      (let ((sec (require-section secs ".reloc")) (p (table-offset secs rva size d)))
+        (need (and (= rva (Section-vaddr sec)) (= size (Section-vsize sec))) d "invalid base relocation directory")
+        (need (= (reloc-blocks b secs opt p (+ p size) 0 0) want) d "base relocation count differs from the object")))))
+
+;; End of the last section, rounded up to a page.
+(def- image-end ((secs (list Section)) (end i64)) -> i64
+  (if (null secs) (* (/ (+ end 4095) 4096) 4096)
+    (let ((e (+ (Section-vaddr (car secs)) (Section-vsize (car secs))))) (image-end (cdr secs) (if (> e end) e end)))))
+
+;; Validate the optional header fields that the shared codec leaves to the target.
+(def- image-header (b secs opt) -> bool
+  (progn
+    (need (= (word b opt) 523) opt "optional header magic must be PE32+")
+    (need (and (= (mod (dword b (+ opt 24)) 65536) 0) (> (+ (dword b (+ opt 24)) (dword b (+ opt 28))) 0))
+      (+ opt 24) "ImageBase must be a multiple of 64 KiB")
+    (need (= (dword b (+ opt 32)) 4096) (+ opt 32) "SectionAlignment must be 4096")
+    (need (= (dword b (+ opt 36)) 512) (+ opt 36) "FileAlignment must be 512")
+    (need (= (dword b (+ opt 56)) (image-end secs 0)) (+ opt 56) "SizeOfImage must end at the last section")
+    (need (= (word b (+ opt 68)) 3) (+ opt 68) "Subsystem must be the Windows console")))
+
+;; Use the shared checked codec for the PE envelope (PE32+, no writable code, NX and ASLR), then audit linker output and
+;; its directories.
+(def- audit-image ((b str) (dll bool) (bcrypt bool) (want i64)) -> bool
+  (let* ((n (len b))
+         (buf (u8-vec-copy-str (u8-vec-make n 0) 0 b))
+         (rc (pe/pe-validate buf 0 n 7 96 268435456))
+         (_ (need (> rc 0) 0 (pe/pe-err-msg rc)))
+         (coff (+ (dword b 60) 4))
+         (opt (+ coff 20))
+         (opt-size (word b (+ coff 16)))
+         (flags (word b (+ coff 18)))
+         (dirs (+ opt 112))
+         (secs (image-sections b (+ opt opt-size) (word b (+ coff 2)) nil)))
+    (need (= (word b coff) 34404) coff "PE machine must be AMD64")
+    (need (and (> (fxand flags 2) 0) (equal (> (fxand flags 8192) 0) dll))
+      (+ coff 18) "PE executable or DLL characteristics")
+    (need (and (>= opt-size 240) (= (dword b (+ opt 108)) 16)) (+ opt 108) "incomplete PE32+ data directories")
+    (image-header b secs opt)
+    (let ((entry (dword b (+ opt 16))))
+      (if (and dll (= entry 0)) t (code-target secs entry (+ opt 16))))
+    (need (and (= (dword b (+ dirs 88)) 0) (= (dword b (+ dirs 92)) 0)
+               (= (dword b (+ dirs 104)) 0) (= (dword b (+ dirs 108)) 0))
+      (+ dirs 88) "unexpected bound or delay imports")
+    (image-exceptions b secs (+ dirs 24))
+    (image-relocs b secs opt want)
+    (image-imports b secs dirs bcrypt)
+    (if dll (image-exports b secs dirs)
+      (need (and (= (dword b dirs) 0) (= (dword b (+ dirs 4)) 0)) dirs "unexpected executable export directory"))))
+
+;; Decode a big-endian DWORD of the first linker member.
+(def- be-dword ((b str) (p i64)) -> i64
+  (+ (* (+ (* (+ (* (byte b p) 256) (byte b (+ p 1))) 256) (byte b (+ p 2))) 256) (byte b (+ p 3))))
+
+;; Split a static library into its members, checking each header and the newline that pads odd sizes.
+(def- archive-members ((b str) (p i64) (acc (list Member))) -> (list Member)
+  (if (= p (len b)) (reverse acc)
+    (let* ((_ (need (fits 0 (len b) p 60) p "truncated archive member header"))
+           (name (s/trim (sub b p (+ p 16))))
+           (digits (s/trim (sub b (+ p 48) (+ p 58))))
+           (size (decimal digits 0 (len digits) 0))
+           (data (+ p 60))
+           (end (+ data size))
+           (next (+ end (mod size 2))))
+      (need (and (> (len digits) 0) (equal (sub b (+ p 58) data) (cat (bytes-byte 96) "\n")))
+        p "invalid archive member header")
+      (need (<= next (len b)) p "archive member exceeds file")
+      (need (or (= next end) (= (byte b end) 10)) end "invalid archive member padding")
+      (archive-members b next (cons (make-member name p data end) acc)))))
+
+;; Read n names, each a distinct external that the object defines, and then only one possible byte of zero padding.
+;; With `sorted`, they must also ascend.
+(def- index-names ((b str) (p i64) (end i64) (n i64) (exts (map str bool)) (sorted bool) (prev str) (seen (map str bool))) -> bool
+  (if (= n 0) (need (and (<= p end) (<= (- end p) 1) (zeros b p end)) p "archive symbol name table length")
+    (let ((name (c-name b p end)))
+      (need (and (has exts name) (not (has seen name))) p "archive symbol is not a distinct external of the object")
+      (need (or (not sorted) (< (s/cmp prev name) 0)) p "unsorted archive symbol names")
+      (index-names b (+ p (len name) 1) end (- n 1) exts sorted name (put seen name t)))))
+
+;; Require n big-endian offsets that all name the object member.
+(def- index-offsets ((b str) (p i64) (n i64) (hdr i64)) -> bool
+  (if (= n 0) t
+    (progn (need (= (be-dword b p) hdr) p "archive symbol offset does not name the object member")
+      (index-offsets b (+ p 4) (- n 1) hdr))))
+
+;; First linker member: a big-endian count, the member offset of each symbol and their names.
+(def- first-index ((b str) (m Member) (hdr i64) (exts (map str bool))) -> bool
+  (let* ((p (Member-start m)) (end (Member-end m)) (_ (need (fits p end p 4) p "truncated archive symbol index")) (n (be-dword b p)))
+    (need (and (= n (map-len exts)) (> n 0)) p "archive symbol count differs from the object")
+    (need (fits p end (+ p 4) (* n 4)) p "truncated archive symbol index")
+    (index-offsets b (+ p 4) n hdr)
+    (index-names b (+ p 4 (* n 4)) end n exts nil "" (map))))
+
+;; Require n member indices of 1, the only object.
+(def- index-ones ((b str) (p i64) (n i64)) -> bool
+  (if (= n 0) t (progn (need (= (word b p) 1) p "archive symbol names an unknown member") (index-ones b (+ p 2) (- n 1)))))
+
+;; Optional second linker member (llvm-ar writes one): little-endian, with the member offsets, then the sorted symbols.
+(def- second-index ((b str) (m Member) (hdr i64) (exts (map str bool))) -> bool
+  (let* ((p (Member-start m)) (end (Member-end m)) (n (map-len exts)))
+    (need (and (fits p end p (+ 12 (* n 2))) (= (dword b p) 1) (= (dword b (+ p 4)) hdr) (= (dword b (+ p 8)) n))
+      p "invalid second archive symbol index")
+    (index-ones b (+ p 12) n)
+    (index-names b (+ p 12 (* n 2)) end n exts t "" (map))))
+
+;; The compiler's static-library path must yield an indexed archive of one independently auditable COFF object.
+(def- audit-archive ((b str)) -> Coff
+  (need (and (>= (len b) 8) (equal (sub b 0 8) "!<arch>\n")) 0 "invalid static library signature")
+  (let* ((ms (archive-members b 8 nil))
+         (index-p (lambda ((xs (list Member))) -> bool (and (not (null xs)) (equal (Member-name (car xs)) "/"))))
+         (_ (need (index-p ms) 8 "archive does not start with a symbol index"))
+         (second (index-p (cdr ms)))
+         (rest (if second (cdr (cdr ms)) (cdr ms)))
+         (objs (if (and (not (null rest)) (equal (Member-name (car rest)) "//")) (cdr rest) rest))
+         (_1 (need (and (not (null objs)) (null (cdr objs))) 8 "archive must hold exactly one object"))
+         (obj (car objs))
+         (c (audit-coff (sub b (Member-start obj) (Member-end obj)) nil))
+         (exts (Symbols-exts (Coff-symbols c))))
+    (first-index b (car ms) (Member-hdr obj) exts)
+    (if second (second-index b (car (cdr ms)) (Member-hdr obj) exts) t)
+    c))
+
+;; Apply each (offset replacement reason) of a negative test alone and run the real parser on the damaged file.
+(def- expect-rejections ((b str) (audit (fn (str) any)) (what str) (cases (list any)) st) -> (list i64) (!io !try)
+  (if (null cases) st
+    (let* ((c (car cases))
+           (p (nth 0 c))
+           (new (nth 1 c))
+           (reason (nth 2 c))
+           (bad (cat (sub b 0 p) new (sub b (+ p (len new)) (len b))))
+           (r (xa-try (lambda () (funcall audit bad))))
+           (ok (and (eq (at r 0) 'err) (s/starts-with (at r 1) reason)))
+           (got (cond (ok "") ((eq (at r 0) 'ok) " (accepted)") (t (cat " (got " (str (at r 1)) ")")))))
+      (expect-rejections b audit what (cdr cases)
+        (tally3-check st (cat "reject " what ": " reason " at byte " (str p) got) ok)))))
+
+;; Index of the first symbol record from index i with this section number and storage class and no auxiliary records.
+(def- find-symbol ((b str) (c Coff) (i i64) (number i64) (class i64)) -> i64
+  (let ((p (+ (Coff-sym c) (* 18 i))))
+    (need (< i (Coff-nsym c)) p "negative checks need such a symbol")
+    (if (and (= (word b (+ p 12)) number) (= (byte b (+ p 16)) class) (= (byte b (+ p 17)) 0)) i
+      (find-symbol b c (+ i 1 (byte b (+ p 17))) number class))))
+
+;; Offset of the first UNWIND_INFO in .xdata with at least three code slots.
+(def- find-unwind ((b str) (p i64) (end i64)) -> i64
+  (progn
+    (need (< p end) p "negative checks need an unwind record with three slots")
+    (let ((slots (byte b (+ p 2)))) (if (>= slots 3) p (find-unwind b (+ p 4 (* 2 (+ slots (mod slots 2)))) end)))))
+
+;; Damage every COFF rule that a linker would not report by itself. Offsets come from an object that passed the audit.
+(def- coff-damage ((b str) (c Coff)) -> (list any)
+  (let* ((secs (Coff-sections c))
+         (text (require-section secs ".text"))
+         (p (require-section secs ".pdata"))
+         (x (require-section secs ".xdata"))
+         (raw (Section-raw p))
+         (rel (+ (Section-rel p) (* 10 (Section-skip p))))
+         (flags (lambda (bit) (bytes-u32 (+ (Section-flags text) bit))))
+         (aux (+ (Coff-sym c) 18))
+         (undef (+ (Coff-sym c) (* 18 (find-symbol b c 0 0 2))))
+         (func (+ (Coff-sym c) (* 18 (find-symbol b c 0 1 3))))
+         (code (+ 4 (find-unwind b (Section-raw x) (+ (Section-raw x) (Section-size x)))))
+         (op (lambda (tag operand) (cat (bytes-byte (byte b code)) (bytes-byte tag) (bytes-u32 operand)))))
+    (need (>= (Section-size p) 24) raw "negative checks need two .pdata records")
+    (list
+      (list 0 (bytes-byte 0) "COFF machine must be AMD64")
+      (list (+ raw 4) (bytes-u32 (+ (dword b (+ raw 12)) 1)) "invalid, unsorted or overlapping .pdata range")
+      (list (+ rel 4) (bytes-u32 (Coff-nsym c)) "relocation symbol index outside table")
+      (list (+ rel 4) (bytes-u32 1) "relocation references auxiliary symbol")
+      (list (+ rel 8) (bytes-byte 2) "unexpected relocation type in .pdata")
+      (list (+ (Section-rel text) (* 10 (Section-skip text)) 8) (bytes-byte 1) "unexpected relocation type in .text")
+      (list (+ (Section-hdr text) 36) (flags 2048) ".text characteristics")
+      (list (+ (Section-hdr text) 36) (flags 4096) ".text characteristics")
+      (list (+ (Section-hdr text) 36) (flags 33554432) ".text characteristics")
+      (list (Section-hdr text) ".tex2" "unexpected COFF section .tex2")
+      (list aux (bytes-u32 (+ (Section-size text) 1)) "auxiliary section length")
+      (list (+ aux 4) (bytes-byte (mod (+ (byte b (+ aux 4)) 1) 256)) "auxiliary relocation count")
+      (list (+ aux 8) (bytes-byte 1) "auxiliary section record has unexpected fields")
+      (list (+ aux 12) (bytes-byte 2) "auxiliary section number")
+      (list (- aux 10) (bytes-byte 1) "auxiliary record without a section symbol")
+      (list (+ aux 30) (bytes-byte 1) "duplicate section symbol")
+      (list (+ undef 8) (bytes-byte 1) "undefined symbol is not a plain external")
+      (list (+ func 8) (bytes-u32 (Section-size text)) "symbol value exceeds its section")
+      (list (+ func 12) (bytes-byte 2) "function symbol outside .text")
+      (list (+ func 12) (bytes-byte 99) "invalid symbol section number")
+      (list (+ func 14) (bytes-byte 1) "unexpected symbol type")
+      (list (+ func 16) (bytes-byte 105) "unexpected symbol storage class")
+      (list (- code 4) (bytes-byte 9) "unexpected UNWIND_INFO flags")
+      ;; Operation and register or size kind in one tag byte, then the operand slots.
+      (list code (op 1 0) "invalid UWOP_ALLOC_LARGE size")
+      (list code (op 17 0) "invalid UWOP_ALLOC_LARGE size")
+      (list code (op 17 4) "invalid UWOP_ALLOC_LARGE size")
+      (list code (op 53 4) "misaligned UWOP_SAVE_NONVOL_FAR offset")
+      (list code (op 105 8) "misaligned UWOP_SAVE_XMM128_FAR offset"))))
+
+;; Fill each DWARF section with zeros.
+(def- zero-damage ((secs (list Section)) (names (list str)) (acc (list any))) -> (list any)
+  (if (null names) acc
+    (let* ((sec (require-section secs (car names))) (n (Section-size sec)))
+      (zero-damage secs (cdr names)
+        (if (= n 0) acc (cons (list (Section-raw sec) (s/repeat (bytes-byte 0) n) (cat "only zero bytes in " (car names))) acc))))))
+
+;; Damage the headers of the first unit in each DWARF section.
+(def- dwarf-damage ((b str) (c Coff)) -> (list any)
+  (let* ((secs (Coff-sections c))
+         (at-of (lambda (name) (Section-raw (require-section secs name))))
+         (info (at-of ".debug_info"))
+         (line (at-of ".debug_line"))
+         (tables (at-of ".debug_aranges"))
+         (frame (at-of ".debug_frame"))
+         (ranges (at-of ".debug_ranges"))
+         (end-of (lambda (name) (let ((sec (require-section secs name))) (+ (Section-raw sec) (Section-size sec))))))
+    (append (zero-damage secs (debug-names) nil)
+      (list
+        (list info (bytes-u32 0) "invalid DWARF unit length")
+        (list info (bytes-u32 4294967295) "invalid DWARF unit length")
+        (list (+ info 4) (bytes-byte 3) "invalid .debug_info version")
+        (list (+ info 6) (bytes-u32 (Section-size (require-section secs ".debug_abbrev"))) "invalid .debug_info abbreviation offset")
+        (list (+ info 10) (bytes-byte 4) "invalid .debug_info address size")
+        (list (+ info 11) (bytes-byte 0) "unit does not start with DW_TAG_compile_unit")
+        (list (+ line 4) (bytes-byte 9) "invalid .debug_line version")
+        (list (+ line 6) (bytes-u32 (dword b line)) "invalid .debug_line header length")
+        (list (+ line 10) (bytes-byte 0) "invalid .debug_line parameters")
+        (list (+ line 1 (dword b line)) (bytes-byte 1) "line program has no end sequence")
+        (list (+ tables 4) (bytes-byte 3) "invalid .debug_aranges version")
+        (list (+ tables 6) (bytes-u32 1) "address ranges of an unknown unit")
+        (list (+ tables 10) (bytes-byte 4) "invalid .debug_aranges address size")
+        (list (+ tables 3 (dword b tables)) (bytes-byte 1) "invalid .debug_aranges tuples")
+        (list (+ frame 8) (bytes-byte 9) "invalid .debug_frame CIE")
+        (list (+ frame 4 (dword b frame) 4) (bytes-u32 1) "invalid .debug_frame FDE")
+        (list (+ ranges 8) (bytes-u32 4294967295) "invalid .debug_ranges pair")
+        (list (- (end-of ".debug_ranges") 16) (sub b ranges (+ ranges 16)) "unterminated .debug_ranges list")
+        (list (- (end-of ".debug_str") 1) (bytes-byte 1) "unterminated .debug_str")))))
+
+;; Damage the symbol index of a static library, and give two externals of its object one name.
+(def- archive-damage ((b str) (c Coff)) -> (list any)
+  (let* ((n (be-dword b 68))
+         (names (+ 72 (* 4 n)))
+         (z (bytes-find-byte-in b names (len b) 0))
+         (obj (+ (be-dword b 72) 60))
+         (body (sub b obj (len b)))
+         (one (find-symbol body c 0 1 2))
+         (record (lambda (i) (+ obj (Coff-sym c) (* 18 i)))))
+    (list
+      (list 71 (bytes-byte (- n 1)) "archive symbol count differs from the object")
+      (list 68 (bytes-byte n) "archive symbol count differs from the object")
+      (list 75 (bytes-byte (mod (+ (byte b 75) 2) 256)) "archive symbol offset does not name the object member")
+      (list names (bytes-byte 1) "archive symbol is not a distinct external of the object")
+      (list z (bytes-byte 95) "archive symbol is not a distinct external of the object")
+      (list (record (find-symbol body c (+ one 1) 1 2)) (sub b (record one) (+ (record one) 8)) "duplicate external symbol")
+      (list 8 "x" "archive does not start with a symbol index"))))
+
+;; Damage the header fields, protections and directories of a linked program that has base relocations.
+(def- image-damage ((b str)) -> (list any)
+  (let* ((coff (+ (dword b 60) 4))
+         (opt (+ coff 20))
+         (table (+ opt (word b (+ coff 16))))
+         (secs (image-sections b table (word b (+ coff 2)) nil))
+         (text (require-section secs ".text"))
+         (reloc (require-section secs ".reloc"))
+         (relocs (Section-raw reloc))
+         (iat (table-offset secs (dword b (+ opt 208)) 8 0))
+         (entry (+ relocs 8))
+         (last (+ relocs (- (dword b (+ relocs 4)) 2))))
+    (list
+      (list (+ (Section-hdr text) 36) (bytes-u32 (+ (Section-flags text) 2147483648)) (pe/pe-err-msg -8))
+      (list (+ opt 70) (cat (bytes-byte 32) (bytes-byte 0)) (pe/pe-err-msg -9))
+      (list (+ opt 70) (cat (bytes-byte 0) (bytes-byte 1)) (pe/pe-err-msg -9))
+      (list (+ opt 26) (bytes-byte (+ (byte b (+ opt 26)) 1)) "relocated address is outside the image")
+      (list (+ opt 25) (bytes-byte 16) "ImageBase must be a multiple of 64 KiB")
+      (list (+ opt 56) (bytes-u32 (+ (dword b (+ opt 56)) 4096)) "SizeOfImage must end at the last section")
+      (list (+ opt 68) (bytes-byte 2) "Subsystem must be the Windows console")
+      (list (+ opt 152) (s/repeat (bytes-byte 0) 8) "missing base relocation directory")
+      (list (+ opt 156) (bytes-u32 (- (Section-vsize reloc) 4)) "invalid base relocation directory")
+      (list (Section-hdr reloc) ".pdata" "duplicate section .pdata")
+      (list relocs (bytes-byte 1) "invalid or unsorted base relocation page")
+      (list (+ relocs 4) (bytes-u32 0) "invalid base relocation block size")
+      (list (+ entry 1) (bytes-byte (+ (mod (byte b (+ entry 1)) 16) 48)) "base relocation type must be DIR64")
+      (list entry (s/repeat (bytes-byte 0) 2) "misplaced base relocation padding")
+      ;; The last entry of an odd block is padding already. Then the one before it would leave a gap.
+      (if (= (word b last) 0) (list (- last 2) (s/repeat (bytes-byte 0) 2) "misplaced base relocation padding")
+        (list last (s/repeat (bytes-byte 0) 2) "base relocation count differs from the object"))
+      (list (+ entry 2) (sub b entry (+ entry 2)) "unsorted or duplicate base relocation")
+      (list (+ opt 208) (bytes-u32 (+ (dword b (+ opt 208)) 2)) "invalid IAT RVA or size")
+      (list iat (bytes-byte (mod (+ (byte b iat) 2) 256)) "IAT differs from import lookup table"))))
+
+;; Command that links obj. A program goes through WIN64_LINK as (obj exe). A DLL needs options, so it prefers lld-link, then
+;; MinGW gcc, and only then appends lld-link options to WIN64_LINK.
+(def- link-argv ((rig Rig) (obj str) (image str) (dll bool)) -> (list str)
+  (let* ((lld (Rig-lld rig))
+         (wrapper (Rig-wrapper rig))
+         (mode (if dll (list "/dll" "/entry:alien_abi_version" "/export:audit_add" (cat "/implib:" image ".lib")) '("/entry:main"))))
+    (cond
+      ((and (not dll) (not (equal wrapper ""))) (list wrapper obj image))
+      ((not (or (equal lld "") (null (Rig-libs rig))))
+       (append (list lld "/nologo" "/subsystem:console" "/nodefaultlib" (cat "/out:" image) obj) (append mode (Rig-libs rig))))
+      ((not (equal (Rig-gcc rig) ""))
+       (list (Rig-gcc rig) "-shared" "-nostdlib" "-Wl,-e,alien_abi_version" "-o" image obj
+         "-lkernel32" "-lws2_32" "-lbcrypt" "-lsynchronization"))
+      (t (append (list wrapper obj image) mode)))))
+
+;; Reason why no image can be linked, or "".
+(def- link-gap ((rig Rig)) -> str
+  (cond
+    ((not (equal (Rig-wrapper rig) "")) "")
+    ((equal (Rig-lld rig) "") "WIN64_LINK or lld-link not found")
+    ((null (Rig-libs rig)) "Windows import libraries not found (WIN64_IMPORT_LIBS or MinGW gcc)")
+    (t "")))
+
+;; Link and audit each available image even on a host without Wine. `want` counts the absolute addresses in the object.
+(def- check-image (st (rig Rig) (obj str) (base str) (kind str) (opt str) want) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((dll (equal kind "lib"))
+         (label (cat kind " " opt))
+         (image (cat base (if dll ".dll" ".exe")))
+         (name (cat label (if dll " PE32+ DLL" " PE32+ EXE")))
+         (smoke (cat label " Wine exit and stdout"))
+         (gap (link-gap rig)))
+    (if (not (equal gap ""))
+      (let ((skipped (tally3-skip-reason st name gap))) (if dll skipped (tally3-skip-reason skipped smoke gap)))
+      (let ((r (sh/exec-cmd (append '("timeout" "90") (link-argv rig obj image dll)) "")))
+        (if (not (= (at r 0) 0))
+          (tally3-check st (cat name " link failed: " (s/trim (cat (at r 1) (at r 2)))) nil)
+          (let* ((b (read-file image))
+                 (parse (lambda ((x str)) -> any (audit-image x dll (equal kind "stock") want)))
+                 (audit (xa-try (lambda () (parse b))))
+                 (ok (eq (at audit 0) 'ok))
+                 (st1 (tally3-check st (cat name (if ok "" (cat ": " (str (at audit 1))))) ok))
+                 (next (if (and ok (equal label "stock -O0")) (expect-rejections b parse "PE image" (image-damage b) st1) st1)))
+            (cond
+              (dll next)
+              ((equal (Rig-wine rig) "") (tally3-skip-reason next smoke "wine not found"))
+              (t
+               (let* ((run (wine-run (Rig-wine rig) (Rig-dir rig) image))
+                      (ok (and (= (at run 0) 0) (equal (at run 1) "42\n"))))
+                 (tally3-check next (cat smoke (if ok "" (cat ": " (format-sexp run)))) ok))))))))))
+
+;; -O0 bypasses the debug-capable path. Test the documented CLI rejection as part of the matrix.
+(def- check-debug-o0 ((r (tuple i64 str str)) (obj str) st) -> (list i64) (!io !fs-ro)
+  (let ((ok (and (not (= (at r 0) 0)) (not (sh/exists-p obj))
+                 (s/contains (at r 2) "-O0 cannot be combined with -g"))))
+    (tally3-check st (cat "debug -O0 CLI rejection" (if ok "" (cat ": " (s/trim (at r 2))))) ok)))
+
+;; Run the damaged variants of one artifact of each kind: they exercise the parser, not the optimization level.
+(def- check-damage ((b str) (c Coff) (kind str) (opt str) st) -> (list i64) (!io !try)
+  (cond
+    ((equal (cat kind opt) "stock-O0") (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil)) "COFF object" (coff-damage b c) st))
+    ((equal (cat kind opt) "debug-O1") (expect-rejections b (lambda ((x str)) -> any (audit-coff x t)) "DWARF object" (dwarf-damage b c) st))
+    ((equal (cat kind opt) "static-O0") (expect-rejections b (lambda ((x str)) -> any (audit-archive x)) "static library" (archive-damage b c) st))
+    (t st)))
+
+;; Generate each real artifact through the public CLI and audit its bytes.
+(def- check-object ((rig Rig) (src str) (opt str) (kind str) st) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((archive (equal kind "static"))
+         (debug (equal kind "debug"))
+         (base (sh/path-join (Rig-dir rig) (cat kind opt)))
+         (obj (cat base (if archive ".lib" ".obj")))
+         (name (cat kind " " opt (if archive " COFF archive member" " COFF object")))
+         (flags (case kind
+                  ("actor" '("--acr"))
+                  ("debug" '("-g"))
+                  (("lib" "static") '("--lib"))
+                  (else nil)))
+         (r (sh/exec-cmd
+              (append (list "timeout" "90" "build/alien" "--target" "win64" opt "--file" src
+                        (if archive "--link-staticlib" "--out-obj") obj) flags) "")))
+    (cond
+      ((and debug (equal opt "-O0")) (check-debug-o0 r obj st))
+      ((not (= (at r 0) 0))
+       (tally3-check st (cat name " compile failed: " (s/trim (at r 2))) nil))
+      (t
+       (let* ((b (read-file obj))
+              (audit (xa-try (lambda () (if archive (audit-archive b) (audit-coff b debug)))))
+              (ok (eq (at audit 0) 'ok))
+              (next (tally3-check st (cat name (if ok "" (cat ": " (str (at audit 1))))) ok)))
+         (if (not ok) next
+           (let* ((c (at audit 1)) (data (require-section (Coff-sections c) ".data")) (tested (check-damage b c kind opt next)))
+             (if (or archive debug) tested
+               (check-image tested rig obj base kind opt (- (Section-nrel data) (Section-skip data)))))))))))
+
+;; Cover all optimization levels; the actor executable modes in this audit are -O1 and -O2.
+(def- check-profiles (st (rig Rig) stock actor lib (opts (list str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null opts) st
+    (let* ((opt (car opts))
+           (next (->> st
+                   (check-object rig stock opt "stock")
+                   (check-object rig stock opt "debug")
+                   (check-object rig lib opt "lib")
+                   (check-object rig lib opt "static"))))
+      (check-profiles
+        (if (or (equal opt "-O1") (equal opt "-O2")) (check-object rig actor opt "actor" next) next)
+        rig stock actor lib (cdr opts)))))
+
+;; The first nonempty tool override among names as (name . value), or nil.
+(def- override ((names (list str))) -> (? (pair str str)) !exec
+  (if (null names) nil
+    (let ((v (env-or (car names) ""))) (if (equal v "") (override (cdr names)) (cons (car names) v)))))
+
+;; Executable of a tool override given as a path or a bare name, else of the bare name `tool` on PATH, else "".
+(def- find-tool ((names (list str)) (tool str)) -> str (!fs-ro !exec)
+  (match (override names)
+    (nil (which-or-empty tool))
+    (hit
+     (let ((v (cdr hit)))
+       (cond ((not (s/contains v "/")) (which-or-empty v)) ((sh/exec-p v) v) (t ""))))))
+
+;; Fail when an override names nothing executable, rather than testing with another tool or skipping.
+(def- check-override ((names (list str)) (found str) st) -> (list i64) (!io !exec)
+  (match (override names)
+    (nil st)
+    (hit (if (equal found "") (tally3-check st (cat (car hit) " is not an executable: " (cdr hit)) nil) st))))
+
+;; Import libraries in WIN64_IMPORT_LIBS that are not files.
+(def- lost-libs ((libs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null libs) (reverse acc) (lost-libs (cdr libs) (if (sh/file-p (car libs)) acc (cons (car libs) acc)))))
+
+;; Fail when WIN64_IMPORT_LIBS lists a missing file.
+(def- check-libs (st) -> (list i64) (!io !fs-ro !exec)
+  (let ((lost (lost-libs (given-libs) nil)))
+    (if (null lost) st (tally3-check st (cat "WIN64_IMPORT_LIBS names no file: " (string-join lost " ")) nil))))
+
+;; The import libraries that the caller chose.
+(def- given-libs () -> (list str) !exec
+  (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))
+
+;; Overrides of each tool, in order of preference.
+(def- wine-names () -> (list str) '("ALIEN_WINE" "WINE"))
+(def- lld-names () -> (list str) '("ALIEN_LLD_LINK" "LLD_LINK"))
+
+;; Find the optional tools.
+(def- find-rig ((dir str)) -> Rig (!fs-ro !exec)
+  (let* ((lld (find-tool (lld-names) "lld-link"))
+         (gcc (which-or-empty "x86_64-w64-mingw32-gcc"))
+         (given (given-libs))
+         (libs (cond
+                 ((equal lld "") nil)
+                 ((null given) (mingw-import-libs gcc '("kernel32" "ws2_32" "bcrypt" "synchronization") nil))
+                 ((null (lost-libs given nil)) given)
+                 (t nil))))
+    (make-rig dir (find-tool '("WIN64_LINK") "win64-link.sh") lld libs gcc (find-tool (wine-names) "wine"))))
+
+;; True when the environment variable is set to something other than "0".
+(def- set-p ((name str)) -> bool !exec
+  (not (member (env-or name "0") '("0"))))
+
+;; Why a skip must fail, or "". See the header.
+(def- strict-reason ((rig Rig)) -> str (!io !exec)
+  (cond
+    ((not (null (member "--no-skip" (sys-argv)))) "--no-skip")
+    ((set-p "ALIEN_REQUIRE_WINE") "ALIEN_REQUIRE_WINE")
+    ((override (append '("WIN64_LINK" "WIN64_IMPORT_LIBS") (append (lld-names) (wine-names)))) "a tool override is set, but not all tools work")
+    ((not (no-skip-mode-p)) "")
+    ((and (equal (env-or "CI" "") "true") (equal (Rig-wine rig) "") (not (equal (link-gap rig) ""))) "")
+    (t "ALIEN_NO_SKIP or CI=1")))
+
+;; End the Wine processes of the private prefix, then wait for them in a second command, so that the prefix can be removed.
+(def- stop-wine ((wine str) (prefix str)) -> bool (!fs-ro !exec)
+  (let* ((near (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver"))
+         (server (env-or "WINESERVER" (if (sh/exec-p near) near "wineserver")))
+         (run (lambda ((flag str)) -> any (sh/exec-cmd (list "timeout" "60" "env" (cat "WINEPREFIX=" prefix) server flag) ""))))
+    (if (not (sh/dir-p prefix)) t
+      (let* ((_k (run "-k")) (w (run "-w")))
+        (if (= (at w 0) 0) t (error (cat "private Wine prefix did not stop: " server " " (s/trim (at w 2)))))))))
+
+;; Keep the fixtures small while exercising a native import, ACR mailbox and C ABI export. Return the tally and the reason
+;; why its skips must fail. wine-run uses the caller's WINEPREFIX, which stays untouched, or else `wineprefix` in dir.
+(def- run-audit ((dir str)) -> (pair (list i64) str) (!io !fs !fs-ro !exec !try)
+  (let* ((rig (find-rig dir))
+         (stock (sh/path-join dir "stock.aln"))
+         (actor (sh/path-join dir "actor.aln"))
+         (lib (sh/path-join dir "lib.aln"))
+         (private (and (not (equal (Rig-wine rig) "")) (equal (env-or "WINEPREFIX" "") "")))
+         (st (->> '(0 0 0)
+               (check-override '("WIN64_LINK") (Rig-wrapper rig))
+               (check-override (lld-names) (Rig-lld rig))
+               (check-override (wine-names) (Rig-wine rig))
+               (check-libs))))
+    (write-file stock
+      (cat "(extern-c audit-random \"BCryptGenRandom\" ((alg c-ptr) (buf c-ptr) (n u32) (flags u32)) -> i32)\n"
+           "(def add2 (x y) (+ x y))\n"
+           "(def main () (!ffi !io)\n"
+           "  (let* ((buf (ffi-alloc-buf 1)) (rc (audit-random 0 buf 1 2)))\n"
+           "    (ffi-free-buf buf 1)\n"
+           "    (if (= rc 0) (progn (print (add2 20 22)) 0) 2)))\n"))
+    (write-file actor "(def main () (!actors !io) (send (self) 42) (print (recv)) 0)\n")
+    (write-file lib "(def add2 (x y) (+ x y))\n(export-c \"audit_add\" add2 ((x i64) (y i64)) -> i64)\n")
+    (cons
+      (unwind-protect (check-profiles st rig stock actor lib '("-O0" "-O1" "-O2" "-Os"))
+        (if private (stop-wine (Rig-wine rig) (sh/path-join dir "wineprefix")) nil))
+      (strict-reason rig))))
+
+;; Report each failed check or missing optional tool. Skips fail only in strict mode and otherwise show in the last line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((r (sh/with-temp-dir "alien-win64-format-audit" run-audit))
+         (st (car r))
+         (skips (nth 2 st))
+         (strict (if (> skips 0) (cdr r) ""))
+         (failed (or (not (equal strict "")) (> (nth 1 st) 0))))
+    (print (cat "=== SUMMARY: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str skips) " ==="))
+    (if (equal strict "") nil (print (cat "[FAIL] Skipped checks are not allowed: " strict)))
+    (print (cat (cond (failed "FAILED") ((> skips 0) "PASSED-WITH-SKIPS") (t "PASSED")) " win64_pe_coff_format_audit_test"))
+    (if failed 1 0)))
