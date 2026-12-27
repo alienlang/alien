@@ -305,6 +305,29 @@
     (chk (and (fx= (at rl 0) 0) (fx>= (string-find out "[PASS] check_pre_push" 0) 0))
          (cat "GIT_LITERAL_PATHSPECS=1 pre-push run: exit " (str (at rl 0)) ", output: " out) f6)))
 
+;; End-to-end check that tools/xao_linker/xa_xao_{build,build_b,cli}.aln require Tier 3 (reject 2-LLM, accept 3-LLM)
+;; while unrelated tools/xao_linker/xa_xao_helper.aln stays Tier 2 (rejects 1-LLM, passes with 2-LLM).
+(def- test-xao-linker-tier3 ((root str) (td str) (base str) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
+         (r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
+         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+         (chk-t3 (lambda ((rel str) (acc i64)) -> i64
+                   (let* ((_0 (reset-base td base)) (_w1 (wr td rel ";; xao build\n"))
+                          (c2 (commit-all td (cat "touch " rel "\n\n" r2)))
+                          (f1 (expect-pre-push root td (list "--base" base "--head" c2 "--trusted-ref" base) 1 "requires 3 distinct designated panel families" (cat "2-LLM rejected on Tier 3 " rel) acc))
+                          (_1 (reset-base td base)) (_w2 (wr td rel ";; xao build\n"))
+                          (c3 (commit-all td (cat "touch " rel "\n\n" r3))))
+                     (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "3-LLM accepted on Tier 3 " rel) f1))))
+         (f1 (->> (chk-t3 "tools/xao_linker/xa_xao_build.aln" fails)
+               (chk-t3 "tools/xao_linker/xa_xao_build_b.aln")
+               (chk-t3 "tools/xao_linker/xa_xao_cli.aln")))
+         (_h0 (reset-base td base)) (_wh1 (wr td "tools/xao_linker/xa_xao_helper.aln" ";; helper\n"))
+         (ch1 (commit-all td (cat "touch xao helper\n\n" r1)))
+         (f2 (expect-pre-push root td (list "--base" base "--head" ch1 "--trusted-ref" base) 1 "Tier 2" "1-LLM rejected on Tier 2 xao helper" f1))
+         (_h1 (reset-base td base)) (_wh2 (wr td "tools/xao_linker/xa_xao_helper.aln" ";; helper\n"))
+         (ch2 (commit-all td (cat "touch xao helper\n\n" r2))))
+    (expect-pre-push root td (list "--base" base "--head" ch2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "2-LLM accepted on Tier 2 xao helper" f2)))
+
 ;; End-to-end tests of check_pre_push.aln trusted-ref coverage gate: self-bypass resistance, 3-LLM scope, bound suite, unrelated edit, and staged guards.
 (def- test-pre-push-hook ((root str) (fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (sh/with-temp-dir "pg-cov-hook-"
@@ -344,7 +367,7 @@
              (f5 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 "perf-guard-coverage: bench/rogue_st/ has no entry" "staged unmapped suite blocked" f4))
              (_r4 (reset-base td base)) (_rm (git-ok td (list "rm" "-q" (cov/manifest-path))))
              (f6 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 "forbidden deletion of bench/perf_guard/coverage_manifest.sexp" "staged manifest deletion blocked" f5)))
-        (test-pre-push-hook-r2 root td base f6)))))
+        (test-xao-linker-tier3 root td base (test-pre-push-hook-r2 root td base f6))))))
 
 ;; Runs every group in one scratch repository and returns the number of failures.
 (def- run-all () -> i64 (!io !fs-ro !fs !exec !try)
