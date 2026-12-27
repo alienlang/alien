@@ -124,30 +124,11 @@
     (LeafWait (kind i64) (deadline-us i64))
     (LeafErr (code i64)))
 
-  ;; Encode an unsigned 64-bit integer as an 8-byte little-endian string.
-  (def- u64-le ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand v 255))
-            (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand (fxshr v 16) 255))
-            (bytes-byte (fxand (fxshr v 24) 255))
-            (bytes-byte (fxand (fxshr v 32) 255))
-            (bytes-byte (fxand (fxshr v 40) 255))
-            (bytes-byte (fxand (fxshr v 48) 255))
-            (bytes-byte (fxand (fxshr v 56) 255)))))
-
-  ;; Read an unsigned 32-bit little-endian integer from byte string b at offset off.
-  (def- rd-u32-le ((b str) (off i64)) -> i64
-    (fxor (byte b off)
-          (fxor (fxshl (byte b (fx+ off 1)) 8)
-                (fxor (fxshl (byte b (fx+ off 2)) 16)
-                      (fxshl (byte b (fx+ off 3)) 24)))))
-
   ;; Pack nine 64-bit fields into a 72-byte HalBusOpPkt buffer.
   (def- pack9 ((k i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (aux i64)) -> str
     (bytes-concat
-      (list (u64-le k) (u64-le a0) (u64-le a1) (u64-le a2)
-            (u64-le a3) (u64-le a4) (u64-le aux) (u64-le 0) (u64-le 0))))
+      (list (bytes-u64 k) (bytes-u64 a0) (bytes-u64 a1) (bytes-u64 a2)
+            (bytes-u64 a3) (bytes-u64 a4) (bytes-u64 aux) (bytes-u64 0) (bytes-u64 0))))
 
   ;; Validate and encode one frozen BusOp plus aux (pio_base for WIN-PIO or 0) into a 72-byte packet.
   (def hal-busop-pack ((op ht/BusOp) (aux i64)) -> (res/Result str i64)
@@ -184,7 +165,7 @@
 
   ;; True iff pkt upper padding words at bytes 60..63 and 68..71 are both zero.
   (def- pkt-res-pad-zero-p ((pkt str)) -> bool
-    (and (fx= (rd-u32-le pkt 60) 0) (fx= (rd-u32-le pkt 68) 0)))
+    (and (fx= (bytes-u32-at pkt 60) 0) (fx= (bytes-u32-at pkt 68) 0)))
 
   ;; Decode a BusOp leaf return code and 72-byte packet buffer into a typed LeafExecResult.
   ;; Validates op, requires EXEC-EVENT-READ for read ops, EXEC-WAIT for WaitEvent, EXEC-OK for others,
@@ -206,8 +187,8 @@
        (let ((tg (op-read-tag op)))
          (if (or (fx< tg 0) (not (pkt-res-pad-zero-p pkt)))
            (LeafErr (EXEC-ERR-ARG))
-           (let* ((lo (rd-u32-le pkt 56))
-                  (hi (rd-u32-le pkt 64))
+           (let* ((lo (bytes-u32-at pkt 56))
+                  (hi (bytes-u32-at pkt 64))
                   (ev (ht/EvRead tg lo hi)))
              (if (and (ht/dev-event-valid-p ev) (rd-val-ok op lo hi))
                (LeafEvent ev)
@@ -220,14 +201,6 @@
            (_ (LeafErr (EXEC-ERR-ARG))))))
       ((or (fx= rc (EXEC-ERR-ARG)) (fx= rc (EXEC-ERR-NOSYS))) (LeafErr rc))
       (t (LeafErr (EXEC-ERR-ARG)))))
-
-  ;; Encode a 32-bit unsigned word as 4 little-endian bytes.
-  (def- u32-le ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand v 255))
-            (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand (fxshr v 16) 255))
-            (bytes-byte (fxand (fxshr v 24) 255)))))
 
   ;; True iff line-sz is a valid power-of-two cache line stride in [16, 2048].
   (def- valid-line-sz-p ((line-sz i64)) -> bool
@@ -269,12 +242,12 @@
             (res/Err (EXEC-ERR-ARG))
             (res/Ok
               (bytes-concat
-                (list (u64-le iova-base)
-                      (u32-le va-lo) (u32-le va-hi)
-                      (u64-le win-len)
-                      (u64-le (if coherent 1 0))
-                      (u64-le hw-dmin-line)
-                      (u64-le own-granule)))))))))
+                (list (bytes-u64 iova-base)
+                      (bytes-u32 va-lo) (bytes-u32 va-hi)
+                      (bytes-u64 win-len)
+                      (bytes-u64 (if coherent 1 0))
+                      (bytes-u64 hw-dmin-line)
+                      (bytes-u64 own-granule)))))))))
 
   ;; Validate whether watchdog hardware kind is served by os.hal_leaf MMIO leaves.
   ;; Refuses WDT-KIND-ESB with EXEC-ERR-NOSYS because i6300ESB enable lives in PCI config space (os.hal_pci).
