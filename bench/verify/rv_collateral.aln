@@ -3,8 +3,9 @@
 ;;; entry of the trusted base has to survive, so none of them can be hollowed out while its proof stays registered.
 (module rv_collateral
   (import str :as s)
+  (import internal_util :as iu)
   (import rv_lean_scan :as ls)
-  (export lost-obligation)
+  (export lost-obligation pin-migration-p)
 
   ;; ---- Multisets of keys ----
 
@@ -74,6 +75,84 @@
   ;; Clause keys of a manifest, or nil when it does not parse.
   (def- pins-keys ((raw str)) -> (list str)
     (let ((pr (try-parse-lisp raw))) (if (eq (at pr 0) 'ok) (form-keys (at pr 1) 0 nil) nil)))
+
+  ;; Count lookups and removals are per occurrence, including duplicate pins.
+  (def- copies ((m (map str i64)) (k str)) -> i64
+    (map-get-or m k 0))
+
+  ;; Index exact candidate rows before any migrated row is matched.
+  (def- pin-tally ((rows (list (vec str))) (m (map str i64))) -> (map str i64)
+    (if (null rows) m
+      (let ((k (at (car rows) 1))) (pin-tally (cdr rows) (put m k (fx+ 1 (copies m k)))))))
+
+  ;; Consume a known occurrence and keep the multiset sparse.
+  (def- consume ((m (map str i64)) (k str)) -> (map str i64)
+    (let ((n (copies m k))) (if (fx= n 1) (del m k) (put m k (fx- n 1)))))
+
+  ;; Length-delimit strings so quotes, whitespace and delimiters inside fields cannot alias another tuple.
+  (def- field ((x str)) -> str (cat (str (len x)) ":" x))
+
+  ;; Only direct `const` clauses with an explicit integer can migrate. Keep the effective Lean file in their identity.
+  (def- numeric-pin ((c any) (lean-file str)) -> (? (vec str))
+    (if (and (pairp c) (eq (car c) 'const) (iu/proper-list-p c) (fx= (length c) 5))
+      (let ((src (nth 1 c)) (sym (nth 2 c)) (lean-sym (nth 3 c)) (v (nth 4 c)))
+        (if (and (stringp src) (stringp sym) (stringp lean-sym) (numberp v) (not (f64p v)))
+          (let ((binding (cat (field lean-file) (field lean-sym) (str v))))
+            (vec src (cat (field src) (field sym) binding) binding))
+          nil))
+      nil))
+
+  ;; Partition numeric constant rows from other clause keys, rejecting malformed Lean scope directives.
+  (def- migration-clauses ((cs (list any)) (lean-file str) (pins (list (vec str))) (other (list str))) -> (? (vec any))
+    (if (null cs)
+      (vec pins other)
+      (let* ((c (car cs)) (p (numeric-pin c lean-file)))
+        (cond
+          (p (migration-clauses (cdr cs) lean-file (cons p pins) other))
+          ((and (pairp c) (eq (car c) 'lean-file))
+           (if (and (iu/proper-list-p c) (fx= (length c) 2) (stringp (cadr c)))
+             (migration-clauses (cdr cs) (cadr c) pins (clause-keys c "0/lean-pins" other))
+             nil))
+          (t (migration-clauses (cdr cs) lean-file pins (clause-keys c "0/lean-pins" other)))))))
+
+  ;; The live checker recognizes migration clauses only in a single top-level `lean-pins` form.
+  (def- migration-manifest ((raw str) (lean-file str)) -> (? (vec any))
+    (let* ((pr (try-parse-lisp raw)) (fs (at pr 1)))
+      (if (and (eq (at pr 0) 'ok) (pairp fs) (null (cdr fs)) (pairp (car fs))
+               (eq (caar fs) 'lean-pins) (iu/proper-list-p (car fs)))
+        (migration-clauses (cdar fs) lean-file nil nil)
+        nil)))
+
+  ;; Reserve unchanged clauses first. Any missing base occurrence must come from a retired C source.
+  (def- migration-needs ((old (list (vec str))) (kept (map str i64)) (need (map str i64)) (retired? (fn (str) bool !fs-ro)) (seen (map str bool))) -> (? (map str i64)) !fs-ro
+    (if (null old)
+      need
+      (let* ((p (car old)) (src (at p 0)) (k (at p 1)) (b (at p 2)))
+        (cond
+          ((fx> (copies kept k) 0) (migration-needs (cdr old) (consume kept k) need retired? seen))
+          ((or (has seen src) (retired? src))
+           (migration-needs (cdr old) kept (put need b (fx+ 1 (copies need b))) retired? (put seen src t)))
+          (t nil)))))
+
+  ;; Block every base clause and every used destination. A distinct new Alien clause covers just one matching loss.
+  (def- cover-migrations ((new (list (vec str))) (blocked (map str i64)) (need (map str i64))) -> bool
+    (cond
+      ((fx= (len need) 0) t)
+      ((null new) nil)
+      (t
+       (let* ((p (car new)) (src (at p 0)) (k (at p 1)) (b (at p 2)))
+         (if (and (or (s/ends-with src ".aln") (s/ends-with src ".als"))
+                  (not (has blocked k)) (fx> (copies need b) 0))
+           (cover-migrations (cdr new) (put blocked k 1) (consume need b))
+           (cover-migrations (cdr new) blocked need))))))
+
+  ;; Check the complete collateral transition, not just the migrated clauses. The caller must also run the live checker.
+  (def pin-migration-p ((p str) (old-raw str) (new-raw str) (retired? (fn (str) bool !fs-ro))) -> bool !fs-ro
+    (let* ((lean-file (cat (sub p 0 (fx- (len p) 5)) ".lean"))
+           (old (migration-manifest old-raw lean-file)) (new (migration-manifest new-raw lean-file)))
+      (and old new (null (first-lost (at old 1) (tally (at new 1) (map))))
+           (let ((need (migration-needs (at old 0) (pin-tally (at new 0) (map)) (map) retired? (map))))
+             (and need (fx> (len need) 0) (cover-migrations (at new 0) (pin-tally (at old 0) (map)) need))))))
 
   ;; ---- Contract statements ----
 

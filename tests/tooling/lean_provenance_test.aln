@@ -2743,7 +2743,7 @@
 
 ;; Commit edits on top of base-sha in tmp, run the ratchet on that commit, and check rc, output and refusal rule. A case that
 ;; passes must show that the commit differs from its base and that the dependent proof was checked again.
-(def- pin-layout-case ((root str) (tmp str) (base-sha str) (label str) (edits (list any)) (want-rc i64) (want-sub str) (forbid-missing bool)) -> i64 (!io !fs !exec)
+(def- pin-commit-case ((root str) (tmp str) (base-sha str) (label str) (edits (list any)) (want-rc i64) (want-sub str) (forbid-missing bool) (proof str)) -> i64 (!io !fs !exec)
   (let* ((_r (git-must tmp (list "reset" "--hard" "-q" base-sha))) (_c (git-must tmp (list "clean" "-q" "-f" "-d" "-x")))
          (_e (apply-layout-edits tmp edits)) (_a (git-must tmp (list "add" "-A" "."))) (_m (git-must tmp (list "commit" "-q" "-m" (cat "test: " label))))
          (moved (not (equal (git-must tmp (list "rev-parse" "HEAD^{tree}")) (git-must tmp (list "rev-parse" (cat base-sha "^{tree}"))))))
@@ -2751,8 +2751,12 @@
          (rc (at res 0)) (out (cat (at res 1) "\n" (at res 2)))
          (ok (and moved (fx= rc want-rc) (s/contains out want-sub)
                   (or (not forbid-missing) (not (s/contains out "missing file inside repository root")))
-                  (or (not (fx= want-rc 0)) (s/contains out "[OK] dependent lib/touch/verify_touch_theorems.lean")))))
+                  (or (not (fx= want-rc 0)) (s/contains out (cat "[OK] dependent " proof))))))
     (check label ok (cat "changed=" (str moved) " rc=" (str rc) " (want " (str want-rc) "), sub='" want-sub "', out=" (s/trim out)))))
+
+;; The layout cases all use the same pinned proof.
+(def- pin-layout-case ((root str) (tmp str) (base-sha str) (label str) (edits (list any)) (want-rc i64) (want-sub str) (forbid-missing bool)) -> i64 (!io !fs !exec)
+  (pin-commit-case root tmp base-sha label edits want-rc want-sub forbid-missing "lib/touch/verify_touch_theorems.lean"))
 
 ;; Real-commit provenance-ratchet tests for pinned library sources across both flat and topic-folder layouts.
 (def- test-pin-layout-commits ((root str)) -> i64 (!io !fs !fs-ro !exec)
@@ -2844,6 +2848,184 @@
              (_rm (sh/rm-rf tmp)))
         f13))))
 
+;; Numeric pins in a real Git snapshot, with the manifest's own hash recorded in the lockfile.
+(def- migration-pin-edits ((prel str) (rows (list str)) (clauses str)) -> (list any)
+  (let ((pins (cat "(lean-pins\n" clauses ")\n")))
+    (list (cons prel pins)
+          (cons "bench/verify/proof_value.lock" (mk-lock-text (cons (mk-lock-row prel "contract:domain" "@surface" pins "") rows))))))
+
+;; Test C pin retirement and prove that structural acceptance still requires a live check on committed source bytes.
+(def- pin-migration-cases ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((lrel (d-path "Port.lean")) (prel (d-path "Port.pins"))
+         (hdr (d-path "old.h")) (hdr2 (d-path "old2.h")) (cs (d-path "old.c")) (old-aln (d-path "kept.aln"))
+         (dst (d-path "port.aln")) (dsts (d-path "port.als")) (other (d-path "other.aln"))
+         (tc "leanprover/lean4:v4.36.0\n")
+         (wide "18446744073709551614")
+         (ltxt (cat "-- @alien-proof: pinned-model\n-- @alien-pins: " prel "\n"
+                    "def limit : Nat := 32\ndef alternate : Nat := 32\ndef width : Nat := " wide "\n"))
+         (aux (d-path "OtherScope.lean")) (aux-txt "def limit : Nat := 32\n")
+         (scope (cat "  (lean-file \"" aux "\")\n"))
+         (rows (list (mk-lock-row "lean-toolchain" "contract:domain" "@surface" tc "")
+                     (mk-lock-row lrel "pinned:demo" "@surface" ltxt "")
+                     (mk-lock-row aux "support:driver" "@surface" aux-txt "")))
+         (clause (lambda ((p str) (src str) (lean str) (v str)) -> str
+                   (cat "  (const \"" p "\" \"" src "\" \"" lean "\" " v ")\n")))
+         (h-pin (clause hdr "LIMIT" "limit" "32")) (h2-pin (clause hdr2 "LIMIT2" "limit" "32"))
+         (c-pin (clause cs "WIDTH" "width" wide)) (kept-pin (clause old-aln "kept" "limit" "32"))
+         (kept-src "(def kept () -> i64 32)\n")
+         (version "  (lean-version \"4.36.0\")\n")
+         (sha (cat "  (sha256 \"" old-aln "\" \"" (crypto/sha256-hex kept-src) "\")\n"))
+         (harness (d-path "port_check.aln"))
+         (diff (cat "  (diff-harness \"" harness "\")\n"))
+         (kept (cat kept-pin h2-pin version sha diff))
+         (h-new (clause dst "port-limit" "limit" "32")) (c-new (clause dsts "port-width" "width" wide))
+         (header (cat "#define LIMIT 32\n#define PORT_MIN_SIZE 8\n#define PORT_PAGE_SIZE 4096\n"
+                      "#define PORT_MAX_BATCH_SIZE 128\n#define PORT_MAX_QUEUE_SIZE 1024\n"))
+         (header2 "#define LIMIT2 32\n")
+         (c-source (cat "const uint64_t WIDTH = " wide "ULL;\n"))
+         (aln "(module port (def port-limit () -> i64 32))\n")
+         (als (cat "(def port-width () -> u64 (return " wide "))\n")) (bad "(def port-limit () -> i64 31)\n")
+         (yml (read-file (sh/path-join root ".github/workflows/multi-target.yml")))
+         (_init (git-must tmp (list "init" "-q")))
+         (_name (git-must tmp (list "config" "user.name" "Alien Test")))
+         (_mail (git-must tmp (list "config" "user.email" "1+test@users.noreply.github.com")))
+         (_files (apply-layout-edits tmp
+                   (append (migration-pin-edits prel rows (cat version sha diff h-pin c-pin kept-pin h2-pin scope))
+                     (list (cons "lean-toolchain" tc) (cons lrel ltxt) (cons hdr header) (cons hdr2 header2)
+                           (cons cs c-source) (cons aux aux-txt) (cons old-aln kept-src)
+                           (cons harness (live-harness lrel ""))
+                           (cons "Makefile" (range-makefile "PRE_PUSH_BASE ?= origin/main\nexport PRE_PUSH_BASE\n"
+                                               (cat "\tbuild/alien-run --lib-dir lib " harness "; \\\n")))
+                           (cons ".github/workflows/multi-target.yml" yml) (cons "tools/ci/multi-target.yml" yml)
+                           (cons "bench/verify/run_verify.aln" "; rv\n") (cons "bench/verify/verif_targets.aln" "; marker\n")
+                           (cons "bench/verify/rv_proof_value.aln" "; pv\n") (cons "bench/verify/audit_proof_value.aln" "; apv\n")))))
+         (_a (git-must tmp (list "add" "-A" "."))) (_c (git-must tmp (list "commit" "-q" "-m" "base: live C and Alien pins")))
+         (base (git-must tmp (list "rev-parse" "HEAD")))
+         (f (check-cmd "migration fixture: base pins pass live"
+              (run-aln root tmp "bench/verify/check-lean-pins.aln" (list "--root" tmp "--expect-lean-file" lrel prel)) 0 "(7 check(s) verified)"))
+         (edits (list (cons hdr nil) (cons cs nil) (cons dst aln) (cons dsts als)))
+         (migrated (cat h-new c-new kept scope))
+         (judge (lambda ((label str) (clauses str) (over (list any)) (rc i64) (msg str)) -> i64
+                  (pin-commit-case root tmp base (cat "pin migration: " label)
+                    (append edits (append over (migration-pin-edits prel rows clauses))) rc msg nil lrel)))
+         (refused "missing or changed pin clause")
+         (f (fx+ f (judge "deleted .h/.c to live .aln/.als passes" migrated nil 0 (cat "[OK] migrated pins " prel))))
+         (ported (git-must tmp (list "rev-parse" "HEAD")))
+         (f (fx+ f (check-cmd "pin migration: retirement requires a committed --head tree"
+                       (run-aln root tmp "bench/verify/run_verify.aln" (list "--provenance-ratchet" base)) 1 refused)))
+         (f (fx+ f (judge "old header remains" migrated (list (cons hdr header)) 1 refused)))
+         (f (fx+ f (judge "old header was replaced by a directory" migrated (list (cons (cat hdr "/note.txt") "not a source\n")) 1 refused)))
+         (f (fx+ f (judge "explicit value changes" (cat (clause dst "port-limit" "limit" "31") c-new kept scope) (list (cons dst bad)) 1 refused)))
+         (f (fx+ f (judge "a one-unit change above signed 64-bit range is rejected"
+                       (cat h-new (clause dsts "port-width" "width" "18446744073709551615") kept scope) nil 1 refused)))
+         (f (fx+ f (judge "Lean constant changes even with the same value" (cat (clause dst "port-limit" "alternate" "32") c-new kept scope) nil 1 refused)))
+         (f (fx+ f (judge "destination is C" (cat (clause "replacement.c" "LIMIT" "limit" "32") c-new kept scope)
+                       (list (cons "replacement.c" "const int LIMIT = 32;\n")) 1 refused)))
+         (f (fx+ f (judge "an Alien pin was swapped to another Alien source"
+                       (cat h-pin c-pin (clause other "kept" "limit" "32") h2-pin version sha diff scope)
+                       (list (cons hdr header) (cons cs c-source) (cons other kept-src)) 1 refused)))
+         (twin (d-path "kept.als"))
+         (f (fx+ f (judge "a kept .aln -> .als twin rename can accompany a .h -> .aln pin migration"
+                       (s/replace-all migrated old-aln twin) (list (cons old-aln nil) (cons twin kept-src))
+                       0 (cat "[OK] migrated pins " prel))))
+         (f (fx+ f (judge "an existing Alien pin cannot also replace a retired C pin" (cat c-new kept scope) nil 1 refused)))
+         (f (fx+ f (judge "duplicating an unchanged Alien pin does not replace a retired header pin"
+                       (cat c-new kept kept-pin scope) nil 1 refused)))
+         ;; The two headers have different blobs and C symbols, but pin the same Lean constant and integer.
+         (shared (cat c-new kept-pin version sha diff)) (drop-h2 (list (cons hdr2 nil)))
+         (f (fx+ f (judge "one new clause cannot cover two retired pins with the same binding"
+                       (cat shared h-new scope) drop-h2 1 refused)))
+         (f (fx+ f (judge "duplicating one new clause cannot cover two retired pins with the same binding"
+                       (cat shared h-new h-new scope) drop-h2 1 refused)))
+         (f (fx+ f (judge "two distinct new clauses cover two retired pins with the same binding"
+                       (cat shared h-new (clause other "other-limit" "limit" "32") scope)
+                       (cons (cons other "(def other-limit () -> i64 32)\n") drop-h2) 0 (cat "[OK] migrated pins " prel))))
+         (f (fx+ f (judge "sha256 clause cannot disappear during migration"
+                       (s/replace-all migrated sha "") nil 1 "missing or changed pin clause: 0/lean-pins/(sha256")))
+         (f (fx+ f (judge "lean-version clause cannot disappear during migration"
+                       (s/replace-all migrated version "") nil 1 "missing or changed pin clause: 0/lean-pins/lean-version")))
+         (f (fx+ f (judge "diff-harness clause cannot disappear during migration"
+                       (s/replace-all migrated diff "") nil 1 "missing or changed pin clause: 0/lean-pins/(diff-harness")))
+         (f (fx+ f (judge "a kept lean-file directive cannot move a replacement to a different proof"
+                       (cat c-new kept scope h-new) nil 1 refused)))
+         (f (fx+ f (judge "lean-file rejects an extra argument before the live check"
+                       (cat migrated "  (lean-file \"a.lean\" \"extra\")\n") nil 1
+                       (cat "proof collateral weakened: " prel ": " refused))))
+         ;; The committed trees of delete + add with the same blob and a plain git mv are identical.
+         (f (fx+ f (judge "renamed old.h -> moved.h is not retired" migrated (list (cons (d-path "moved.h") header)) 1 refused)))
+         (f (fx+ f (judge "the exact C blob at a nested .cpp path is not retired" migrated
+                       (list (cons (d-path "moved files/old\tcopy.cpp") header)) 1 refused)))
+         (f (fx+ f (judge "the exact C blob moved unchanged to .inc is not retired" migrated
+                       (list (cons (d-path "moved.inc") header)) 1 refused)))
+         (f (fx+ f (judge "the exact C blob moved unchanged to .cu is not retired" migrated
+                       (list (cons (d-path "moved.cu") header)) 1 refused)))
+         (f (fx+ f (judge "the exact C blob moved unchanged to uppercase .HPP is not retired" migrated
+                       (list (cons (d-path "moved.HPP") header)) 1 refused)))
+         (f (fx+ f (judge "the exact C blob moved unchanged to any non-C path is not retired" migrated
+                       (list (cons (d-path "old.txt") header)) 1 refused)))
+         (f (fx+ f (judge "a Git-detected edited rename to .inc is not retired" migrated
+                       (list (cons (d-path "moved.inc") (cat header "/* moved inc */\n"))) 1 refused)))
+         (f (fx+ f (judge "a Git-detected edited rename to uppercase .HPP is not retired" migrated
+                       (list (cons (d-path "moved files/old\tcopy.HPP") (cat header "/* moved header */\n"))) 1 refused)))
+         ;; Verify rename detection holds even when GIT_LITERAL_PATHSPECS=1 is inherited from the environment.
+         (lit-head (progn
+                     (git-must tmp (list "reset" "--hard" "-q" base))
+                     (apply-edits tmp (append edits (append (list (cons (d-path "moved.HPP") (cat header "/* moved */\n")))
+                                                            (migration-pin-edits prel rows migrated))))
+                     (git-must tmp (list "add" "-A"))
+                     (git-must tmp (list "commit" "-q" "-m" "pin migration: literal pathspecs env"))
+                     (git-must tmp (list "rev-parse" "HEAD"))))
+         (f (fx+ f (check-cmd "pin migration: GIT_LITERAL_PATHSPECS=1 does not bypass edited rename detection"
+                       (run-aln-env root tmp (list (cons "GIT_LITERAL_PATHSPECS" "1"))
+                         "bench/verify/run_verify.aln" (list "--provenance-ratchet" base "--head" lit-head))
+                       1 refused)))
+         ;; Verify Git stderr warnings (e.g. diff.renameLimit=1 overflow) fail closed rather than authorizing retirement.
+         (lim-head (progn
+                     (git-must tmp (list "reset" "--hard" "-q" base))
+                     (apply-edits tmp (append edits (append (list (cons (d-path "extra1.h") "const int E1 = 1;\n")
+                                                                  (cons (d-path "extra2.h") "const int E2 = 2;\n")
+                                                                  (cons (d-path "extra3.h") "const int E3 = 3;\n"))
+                                                            (migration-pin-edits prel rows migrated))))
+                     (git-must tmp (list "add" "-A"))
+                     (git-must tmp (list "commit" "-q" "-m" "pin migration: renameLimit overflow"))
+                     (git-must tmp (list "rev-parse" "HEAD"))))
+         (f (fx+ f (check-cmd "pin migration: git diff.renameLimit warning fails closed"
+                       (progn
+                         (git-must tmp (list "config" "diff.renameLimit" "1"))
+                         (let ((rr (run-aln root tmp "bench/verify/run_verify.aln"
+                                     (list "--provenance-ratchet" base "--head" lim-head))))
+                           (git-must tmp (list "config" "--unset" "diff.renameLimit"))
+                           rr))
+                       1 refused)))
+         (f (fx+ f (judge "a missing destination fails the live check" migrated (list (cons dst nil)) 1 "pin migration failed live check")))
+         (f (fx+ f (judge "literal drift fails the live check" migrated (list (cons dst bad)) 1 "pin migration failed live check")))
+         (f (fx+ f (judge "a commented definition does not count" migrated (list (cons dst ";; (def port-limit () -> i64 32)\n")) 1 "(const) not found")))
+         (f (fx+ f (judge "a definition inside a string does not count" migrated (list (cons dst "(def decoy () \"(def port-limit () -> i64 32)\")\n")) 1 "(const) not found")))
+         (f (fx+ f (pin-commit-case root tmp ported "pin migration: source-only drift with unchanged .pins"
+                     (list (cons dst bad)) 1 "const mismatch" t lrel)))
+         ;; An exact copy that already existed in base triggers no Git rename, so the head blob-OID index must catch it.
+         (_reset-dup (git-must tmp (list "reset" "--hard" "-q" base)))
+         (_dup-add (apply-edits tmp (list (cons (d-path "preexisting_copy.txt") header))))
+         (_dup-stage (git-must tmp (list "add" "-A")))
+         (_dup-commit (git-must tmp (list "commit" "-q" "-m" "base fixture: preexisting exact copy of old.h")))
+         (dup-base (git-must tmp (list "rev-parse" "HEAD")))
+         (f (fx+ f (pin-commit-case root tmp dup-base "pin migration: preexisting exact blob copy in base blocks retirement"
+                     (append edits (migration-pin-edits prel rows migrated)) 1 refused nil lrel)))
+         ;; Keep the pin but remove its source from the hypothetical base. The candidate alone is valid.
+         (_reset (git-must tmp (list "reset" "--hard" "-q" base)))
+         (_missing (git-must tmp (list "rm" "-q" "--" hdr)))
+         (_commit (git-must tmp (list "commit" "-q" "-m" "base fixture: pin without its C source")))
+         (missing-base (git-must tmp (list "rev-parse" "HEAD"))))
+    (fx+ f (pin-commit-case root tmp missing-base "pin migration: a C path absent from base cannot retire"
+             (append edits (migration-pin-edits prel rows migrated)) 1 refused nil lrel))))
+
+;; Use the same immutable-snapshot path as the rest of the pin layout suite.
+(def- test-pin-migration-commits ((root str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((tmp (sh/mktemp-dir "pin_migration_commits")))
+    (if (null tmp)
+      (fail-unit)
+      (let ((f (pin-migration-cases root tmp))) (sh/rm-rf tmp) f))))
+
 ;; Each file is #(label path text reason). Adding it alone, to either layout, must be refused for that reason.
 (def- new-file-cases ((root str) (tmp str) (bases (list str)) (files (list (vec str))) (fails i64)) -> i64 (!io !fs !exec)
   (if (null bases) fails
@@ -2858,7 +3040,7 @@
 ;; Groups that run side by side, each as a process of its own with its own fixture. The slowest ones start first.
 (def- group-names () -> (list str)
   (list "links" "moves" "range:wiring" "range:proof" "range:printed" "range:declared" "range:origin" "range:rename" "range:role" "range:move" "range:context"
-        "range:tier" "range:round3" "range:r3hard" "pins" "cli" "audit" "layout"))
+        "range:tier" "range:round3" "range:r3hard" "pins" "cli" "audit" "layout" "migration"))
 
 ;; Packed tally of one group.
 (def- run-group ((root str) (g str)) -> i64 (!io !fs !exec)
@@ -2870,6 +3052,7 @@
     ((equal g "cli") (fx+ (test-provenance-cli root) (test-dup-selectors root)))
     ((equal g "audit") (fx+ (fx+ (test-audit-symlink-case-build root) (test-proof-value-migrations root)) (fx+ (fx+ (test-audit-ml-build root) (test-run-verify-users root)) (test-import-closure root))))
     ((equal g "layout") (fx+ (test-toolchain-pin root) (test-pin-layout-commits root)))
+    ((equal g "migration") (test-pin-migration-commits root))
     (t (check (cat "group " g " exists") nil ""))))
 
 ;; Mark of the line that ends the output of a group and carries its tally.
@@ -2887,10 +3070,12 @@
   (if (null rs)
     sum
     (let* ((r (car rs)) (out (at r 2)) (i (s/last-index-of out (tally-mark)))
-           (n (if (fx< i 0) nil (s/parse-pos-int (s/trim (sub out (fx+ i (len (tally-mark))) (len out))))))
+           (tally (if (fx< i 0) "" (s/trim (sub out (fx+ i (len (tally-mark))) (len out)))))
+           ;; A group that only reports a skip still completed and emits exactly zero.
+           (n (if (equal tally "0") 0 (s/parse-pos-int tally)))
            (_o (print (if (fx< i 0) out (s/trim-right (sub out 0 i))))) (_e (if (equal (at r 3) "") nil (print-err (s/trim-right (at r 3))))))
       (collect-groups (cdr rs)
-        (fx+ sum (if (and n (eq (fx= (at r 1) 0) (fx< n (fail-unit)))) n (check (cat "group " (str (at r 0)) " runs to its end") nil (cat "rc=" (str (at r 1)) " " (at r 3)))))))))
+        (fx+ sum (if (and (not (null n)) (eq (fx= (at r 1) 0) (fx< n (fail-unit)))) n (check (cat "group " (str (at r 0)) " runs to its end") nil (cat "rc=" (str (at r 1)) " " (at r 3)))))))))
 
 ;; Number of groups at a time: VERIFY_JOBS, or 8, but no more than there are processors.
 (def- group-jobs () -> i64 (!fs-ro !exec)
