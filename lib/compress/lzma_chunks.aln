@@ -4,53 +4,59 @@
   (import compress.lzma_model :as m)
   (import result :as res)
 
-  ;; Describes one checked chunk without slicing its compressed source bytes.
-  (struct Chunk (control i64) (size i64) (payload i64) (end i64) (props i64))
+  ;; Describes one checked chunk without slicing its compressed source bytes: (control, size, payload, end, props), with props
+  ;; -1 unless the chunk carries a properties byte. A plain vector needs no struct descriptor in small binaries.
+  (type Chunk (vec i64))
 
-  ;; Parses a checked big-endian LZMA2 length, stored minus one.
-  (def- size-at ((s str) (p i64)) -> i64
-    (fx+ 1 (bytes-u16be-at s p)))
+  ;; Control byte of a chunk; 0 marks the end of the payload.
+  (defmacro chunk-control (ch) `(vec-ref ,ch 0))
 
-  ;; Rejects reserved controls, truncated headers, and payloads crossing the caller's boundary.
+  ;; Decoded byte count of a chunk.
+  (defmacro chunk-size (ch) `(vec-ref ,ch 1))
+
+  ;; Cursor of a chunk's first payload byte.
+  (defmacro chunk-payload (ch) `(vec-ref ,ch 2))
+
+  ;; Cursor just past a chunk's payload.
+  (defmacro chunk-end (ch) `(vec-ref ,ch 3))
+
+  ;; Properties byte of a chunk, or -1.
+  (defmacro chunk-props (ch) `(vec-ref ,ch 4))
+
+  ;; Rejects reserved controls, truncated headers, and payloads crossing the caller's boundary. Both big-endian lengths are
+  ;; stored minus one.
   (def read-chunk ((s str) (p i64) (end i64)) -> (res/Option Chunk)
     (if (or (fx< p 0) (fx> end (len s)) (fx>= p end)) (res/None)
       (let ((ctrl (byte s p)))
-        (cond ((fx= ctrl 0) (res/Some (make-chunk 0 0 (fx+ p 1) (fx+ p 1) -1)))
-              ((fx< ctrl 3)
-               (let ((q (fx+ p 3)))
-                 (if (fx> q end) (res/None)
-                   (let* ((n (size-at s (fx+ p 1))) (next (fx+ q n)))
-                     (if (fx> next end) (res/None) (res/Some (make-chunk ctrl n q next -1)))))))
-              ((fx< ctrl 128) (res/None))
-              (t (let ((q (fx+ p (if (fx>= ctrl 192) 6 5))))
+        (cond ((fx= ctrl 0) (res/Some (vec 0 0 (fx+ p 1) (fx+ p 1) -1)))
+              ((or (fx> (fx+ p 3) end) (and (fx> ctrl 2) (fx< ctrl 128))) (res/None))
+              (t (let* ((lo (fx+ (bytes-u16be-at s (fx+ p 1)) 1)) (q (fx+ p (cond ((fx< ctrl 3) 3) ((fx< ctrl 192) 5) (t 6)))))
                    (if (fx> q end) (res/None)
-                     (let* ((n (fx+ (fxshl (fxand ctrl 31) 16) (size-at s (fx+ p 1))))
-                            (c (size-at s (fx+ p 3))) (next (fx+ q c))
-                            (prop (if (fx>= ctrl 192) (byte s (fx- q 1)) -1)))
-                       (if (or (fx< c 5) (fx> next end)) (res/None) (res/Some (make-chunk ctrl n q next prop)))))))))))
+                     (let* ((n (if (fx< ctrl 3) lo (fx+ (fxshl (fxand ctrl 31) 16) lo)))
+                            (c (if (fx< ctrl 3) lo (fx+ (bytes-u16be-at s (fx+ p 3)) 1))) (next (fx+ q c)))
+                       (if (or (fx> next end) (and (fx> ctrl 2) (fx< c 5))) (res/None)
+                         (res/Some (vec ctrl n q next (if (fx< ctrl 192) -1 (byte s (fx- q 1))))))))))))))
 
-  ;; Validates reset ordering and bounds the cumulative decoded length without decoding any chunk.
-  (def- scan-loop ((s str) (p i64) (end i64) (cap i64) (total i64)
-                   (need-dict bool) (need-props bool) (need-state bool)) -> (res/Result (pair i64 i64) str)
+  ;; Validates reset ordering and bounds the cumulative decoded length without decoding any chunk, returning (error, end
+  ;; cursor or 0, total). An LZMA control must reach need: 224 until a dictionary reset, 192 after a raw chunk's one, then 128.
+  (def- scan-loop ((s str) (p i64) (end i64) (cap i64) (total i64) (need i64)) -> (values str i64 i64)
     (match (read-chunk s p end)
-      ((res/None) (res/Err "lzma2: invalid or truncated chunk"))
+      ((res/None) (values "lzma2: invalid or truncated chunk" 0 0))
       ((res/Some ch)
-       (let* ((c (chunk-control ch)) (n (fx+ total (chunk-size ch))) (next (chunk-end ch))
-              (dreset (or (fx= c 1) (fx>= c 224))))
-         (cond ((fx= c 0) (res/Ok (cons next total)))
-               ((fx> n cap) (res/Err "lzma2: output exceeds limit"))
-               ((and need-dict (not dreset)) (res/Err "lzma2: missing dictionary reset"))
-               ((fx< c 128) (scan-loop s next end cap n nil (or dreset need-props) (or dreset need-state)))
-               ((and need-state (fx< c 160)) (res/Err "lzma2: missing state reset"))
-               ((and need-props (fx< c 192)) (res/Err "lzma2: missing properties reset"))
-               ((fx< c 192) (scan-loop s next end cap n nil nil nil))
-               (t (match (m/properties (chunk-props ch))
-                    ((res/None) (res/Err "lzma2: invalid LZMA properties"))
-                    ((res/Some _) (scan-loop s next end cap n nil nil nil)))))))))
+       (let* ((c (chunk-control ch)) (n (fx+ total (chunk-size ch))) (next (chunk-end ch)))
+         (cond ((fx= c 0) (values "" next total))
+               ((fx> n cap) (values "lzma2: output exceeds limit" 0 0))
+               ((and (fx= need 224) (fx< c 224) (not (fx= c 1))) (values "lzma2: missing dictionary reset" 0 0))
+               ((and (fx>= c 128) (fx< c need))
+                (values (if (fx< c 160) "lzma2: missing state reset" "lzma2: missing properties reset") 0 0))
+               ((and (fx>= c 192) (match (m/properties (chunk-props ch)) ((res/None) t) (_ nil)))
+                (values "lzma2: invalid LZMA properties" 0 0))
+               (t (scan-loop s next end cap n (cond ((fx= c 1) 192) ((fx= c 2) need) (t 128)))))))))
 
   ;; Returns the end-marker cursor and precise output count for an LZMA2 payload.
   (def scan ((s str) (p i64) (end i64) (cap i64)) -> (res/Result (pair i64 i64) str)
-    (scan-loop s p end cap 0 t t t))
+    (bind ((err str) (next i64) (total i64)) (scan-loop s p end cap 0 224)
+      (if (fx> next 0) (res/Ok (cons next total)) (res/Err err))))
 
   ;; Decodes the LZMA2 filter property without narrowing a possible 4 GiB dictionary.
   (def dictionary-size ((property i64)) -> i64

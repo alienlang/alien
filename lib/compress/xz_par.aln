@@ -1,6 +1,8 @@
-;;; Parallel multi-core XZ v1 encoder and decoder using pmap-vec with bit-exact sequential parity and bounded wave RSS.
+;;; Checked XZ block decoder shared with compress.xz, plus parallel multi-core XZ v1 encoding and decoding over pmap-vec.
+;;; Parallel output is bit-exact with the sequential codec: every parallel failure is replayed sequentially, so only the
+;;; sequential codec ever names an error, and waves keep the extra RSS bounded.
 (module compress.xz_par
-  (export encode-par decode-par)
+  (export decode-block encode-par decode-par)
   (import compress.xz_encode :as enc)
   (import compress.xz_wire :as w)
   (import compress.lzma :as lz)
@@ -11,189 +13,24 @@
   (import compress_output :as out)
   (import result :as res)
 
-  ;; Splits [base..base+total) into nc balanced contiguous (lo . hi) ranges.
-  (def- split-ranges ((base i64) (total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64))))
-      -> (vec (pair i64 i64))
-    (if (or (fx>= ci nc) (fx>= lo total))
-      (apply vec (reverse acc))
-      (let* ((rem (fx- total lo)) (left (fx- nc ci))
-             (step (fx/ (fx+ rem (fx- left 1)) left))
-             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
-        (split-ranges base total nc (fx+ ci 1) hi (cons (cons (fx+ base lo) (fx+ base hi)) acc)))))
+  ;; One worker's payload bytes and encoded index records (empty when decoding), or nil if it failed.
+  (type Part (? (pair str str)))
 
-  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
-  (def- pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (let ((n (vec-len ranges)))
-      (cond
-        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
-        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
-        (t ranges))))
-
-  ;; Builds canonical 12-byte LZMA2-only XZ block header matching compress.xz_encode.
-  (def- make-block-hdr ((prop i64)) -> str
-    (let ((body (cat (bytes-u32 18939906) (bytes-u32 prop))))
-      (cat body (bytes-u32 (w/crc32 body)))))
-
-  ;; Encodes blocks [idx..hi) into (bytes . records) within per-worker budget cap (no local index padding overshoot).
-  (def- encode-range-loop ((s str) (idx i64) (hi i64) (span i64) (dict i64) (check i64) (cklen i64)
-                           (bhdr str) (tab i64-vec) (cap i64) (out !strbuf) (rec !strbuf))
-      -> (res/Result (pair str str) str)
-    (if (fx>= idx hi)
-      (res/Ok (cons (strbuf-to-str out) (strbuf-to-str rec)))
-      (let* ((p (fx* idx span))
-             (q (b/min-size (fx+ p span) (len s)))
-             (fixed (fx+ 28 (fx+ (strbuf-len rec) cklen)))
-             (room (fx- (fx- cap (strbuf-len out)) fixed)))
-        (match (with-arena (lze/encode-block s p q dict room))
-          ((res/Err err) (res/Err err))
-          ((res/Ok coded)
-           (let* ((padded (fxand (fx- 0 (len coded)) 3))
-                  (unpadded (fx+ 12 (fx+ (len coded) cklen)))
-                  ((rec1 !strbuf) (w/append-vli (w/append-vli rec unpadded) (fx- q p)))
-                  (size (fx+ (strbuf-len out) (fx+ unpadded padded))))
-             (if (fx> (fx+ size (fx+ (strbuf-len rec1) 16)) cap)
-               (res/Err "xz: output exceeds limit")
-               (let* ((checksum (w/checksum-range s p q check tab))
-                      ((o1 !strbuf) (strbuf-push-str! out bhdr))
-                      ((o2 !strbuf) (strbuf-push-str! o1 coded))
-                      ((o3 !strbuf) (strbuf-push-slice! o2 (bytes-u32 0) 0 padded)))
-                 (encode-range-loop s (fx+ idx 1) hi span dict check cklen bhdr tab cap
-                                    (strbuf-push-str! o3 checksum) rec1)))))))))
-
-  ;; Checks wave encoder results parts[i..active) for any worker error or global output-cap overflow before mutating dst.
-  (def- check-enc-wave ((parts (vec (res/Result (pair str str) str))) (i i64) (active i64)
-                        (cap i64) (dst-len i64) (led-len i64)) -> str
-    (if (fx>= i active) ""
-      (match (vec-ref parts i)
-        ((res/Err e) e)
-        ((res/Ok pt)
-         (let* ((nl (fx+ dst-len (len (car pt))))
-                (rl (fx+ led-len (len (cdr pt))))
-                (idx-sz (fxand (fx+ rl 3) -4)))
-           (if (fx> (fx+ nl (fx+ idx-sz 16)) cap)
-             "xz: output exceeds limit"
-             (check-enc-wave parts (fx+ i 1) active cap nl rl)))))))
-
-  ;; Appends validated wave encoder byte chunks parts[i..active) directly onto dst (zero intermediate wave copy).
-  (def- push-enc-bytes ((parts (vec (res/Result (pair str str) str))) (i i64) (active i64) (dst !strbuf)) -> !strbuf
-    (if (fx>= i active) dst
-      (match (vec-ref parts i)
-        ((res/Err _) dst)
-        ((res/Ok pt)
-         (let ((bs (car pt)))
-           (push-enc-bytes parts (fx+ i 1) active (if (fx= (len bs) 0) dst (strbuf-push-str! dst bs))))))))
-
-  ;; Appends validated wave encoder index records parts[i..active) directly onto ledger.
-  (def- push-enc-recs ((parts (vec (res/Result (pair str str) str))) (i i64) (active i64) (ledger !strbuf)) -> !strbuf
-    (if (fx>= i active) ledger
-      (match (vec-ref parts i)
-        ((res/Err _) ledger)
-        ((res/Ok pt)
-         (let ((rc (cdr pt)))
-           (push-enc-recs parts (fx+ i 1) active (if (fx= (len rc) 0) ledger (strbuf-push-str! ledger rc))))))))
-
-  ;; Finalizes the padded XZ index and stream footer onto dst (identical to compress.xz_encode).
-  (def- finish-xz ((flags str) (ledger str) (cap i64) (dst !strbuf)) -> (res/Result str str)
-    (let* ((index (cat ledger (sub (bytes-u32 0) 0 (fxand (fx- 0 (len ledger)) 3))))
-           (idx (cat index (bytes-u32 (w/crc32 index))))
-           (footer (cat (bytes-u32 (fx- (fxshr (len idx) 2) 1)) flags))
-           (tail (cat idx (bytes-u32 (w/crc32 footer)) footer "YZ")))
-      (if (fx> (fx+ (strbuf-len dst) (len tail)) cap)
-        (res/Err "xz: output exceeds limit")
-        (res/Ok (strbuf-to-str (strbuf-push-str! dst tail))))))
-
-  ;; Wave-bounded parallel XZ block encoder loop over blocks [base..count) (never sends a 1-block tail to pmap-vec).
-  (def- encode-waves ((s str) (base i64) (count i64) (span i64) (dict i64) (check i64) (cklen i64)
-                      (flags str) (bhdr str) (tab i64-vec) (nc i64) (wave-blks i64) (cap i64)
-                      (ledger !strbuf) (dst !strbuf)) -> (res/Result str str)
-    (if (fx>= base count)
-      (finish-xz flags (strbuf-to-str ledger) cap dst)
-      (let* ((rem (fx- count base))
-             (take (if (fx< rem wave-blks) rem wave-blks))
-             (next (fx+ base take))
-             (rem-cap (fx- cap (fx+ (strbuf-len dst) (strbuf-len ledger)))))
-        (if (fx<= take 1)
-          (match (encode-range-loop s base next span dict check cklen bhdr tab rem-cap
-                                    (strbuf-new 64) (strbuf-new 16))
-            ((res/Err e) (res/Err e))
-            ((res/Ok pt)
-             (let* ((bs (car pt)) (rc (cdr pt))
-                    (nl (fx+ (strbuf-len dst) (len bs)))
-                    (rl (fx+ (strbuf-len ledger) (len rc)))
-                    (idx-sz (fxand (fx+ rl 3) -4)))
-               (if (fx> (fx+ nl (fx+ idx-sz 16)) cap)
-                 (res/Err "xz: output exceeds limit")
-                 (let* (((l1 !strbuf) (if (fx= (len rc) 0) ledger (strbuf-push-str! ledger rc)))
-                        ((d1 !strbuf) (if (fx= (len bs) 0) dst (strbuf-push-str! dst bs)))
-                        (_ (if (and (fx< next count) (fx>= span 4194304)) (gc-trim!) 0)))
-                   (encode-waves s next count span dict check cklen flags bhdr tab nc wave-blks cap l1 d1))))))
-          (let* ((wnc (if (fx< nc take) nc take))
-                 (ranges (split-ranges base take wnc 0 0 nil))
-                 (active (vec-len ranges))
-                 (empty-ok (res/Ok (cons "" "")))
-                 (parts (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> (res/Result (pair str str) str)
-                            (let ((lo (car rg)) (hi (cdr rg)))
-                              (if (fx>= lo hi) empty-ok
-                                (encode-range-loop s lo hi span dict check cklen bhdr tab rem-cap
-                                                   (strbuf-new 64) (strbuf-new 16)))))
-                          (pad-ranges ranges)))
-                 (err (check-enc-wave parts 0 active cap (strbuf-len dst) (strbuf-len ledger))))
-            (if (fx> (len err) 0)
-              (res/Err err)
-              (let* (((l1 !strbuf) (push-enc-recs parts 0 active ledger))
-                     ((d1 !strbuf) (push-enc-bytes parts 0 active dst))
-                     (_ (if (and (fx< next count) (fx>= (fx* take span) 4194304)) (gc-trim!) 0)))
-                (encode-waves s next count span dict check cklen flags bhdr tab nc wave-blks cap l1 d1))))))))
-
-  ;; Parallel XZ encoder producing 100% bit-exact and error-exact parity with compress.xz/xz-encode-opts.
-  (def encode-par ((s str) (check i64) (prop i64) (span i64) (options lim/CodecLimits) (threads i64)) -> (res/Result str str)
-    (let ((cap (lim/codeclimits-max-output-bytes options))
-          (dict (lzc/dictionary-size prop)))
-      (cond
-        ((or (fx< threads 1) (fx> threads 256)) (res/Err "xz: threads out of allowed range"))
-        ((not (lim/valid-limits? options)) (res/Err "xz: invalid codec limits"))
-        ((fx< (w/check-length check) 0) (res/Err "xz: unsupported Check"))
-        ((or (fx< dict 0) (fx> dict (lim/codeclimits-max-dict-bytes options))) (res/Err "xz: invalid or oversized dictionary"))
-        ((or (fx< span 1) (fx> span (lim/codeclimits-max-block-bytes options))) (res/Err "xz: invalid block size"))
-        ((fx< cap 32) (res/Err "xz: output exceeds limit"))
-        (t
-         (let ((count (fx/ (fx- (fx+ (len s) span) 1) span)))
-           (if (or (fx<= threads 1) (fx<= count 1) (fx<= cap 65542))
-             (enc/encode s check prop span options)
-             (let* ((nc0 (if (fx> threads 16) 16 threads))
-                    (nc (if (fx< nc0 count) nc0 count))
-                    (two-nc (fxshl nc 1))
-                    (wave-blks
-                      (if (fx<= (fx+ (fx* nc 786432) (fx* two-nc span)) 25165824)
-                        two-nc
-                        (let ((m (fx/ 20971520 (fx+ span 786432))))
-                          (cond
-                            ((fx< m 1) 1)
-                            ((fx< m nc) m)
-                            (t nc)))))
-                    (flags (cat (bytes-byte 0) (bytes-byte check)))
-                    (head (cat (w/magic) flags (bytes-u32 (w/crc32 flags))))
-                    (cklen (w/check-length check))
-                    (tab (w/check-table check))
-                    ((ledger !strbuf) (w/append-vli (strbuf-push-byte! (strbuf-new 16) 0) count))
-                    (res1 (encode-waves s 0 count span dict check cklen flags (make-block-hdr prop) tab nc wave-blks cap
-                                        ledger (strbuf-push-str! (strbuf-new 64) head))))
-               (match res1
-                 ((res/Err _)
-                  (let ((_ (gc-trim!)))
-                    (enc/encode s check prop span options)))
-                 ((res/Ok out)
-                  (if (fx> (fx+ (len out) 65542) cap)
-                    (let ((_ (gc-trim!)))
-                      (enc/encode s check prop span options))
-                    (res/Ok out)))))))))))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Parallel XZ decoder (O(num_blocks) backwards Footer+Index walk + flat i64-vec jobs + bounded pmap-vec waves)
-  ;; Flat job layout (stride 10): 0=start 1=payload 2=packed 3=unpacked 4=dict 5=delta 6=check 7=idx-unpad 8=idx-uncomp 9=bend
-  ;; Flat member index record layout (stride 5): 0=start 1=unpadded 2=padded 3=uncomp 4=check
-  ;; ---------------------------------------------------------------------------
+  ;; Parses the CRC-checked block header at p into (payload, packed, unpacked, dictionary, delta); packed 0, unpacked -1 and
+  ;; delta 0 mean absent. Payload is -1 for a bad header or any chain but LZMA2 with optional Delta (BCJ fails closed).
+  (def- block-header ((s str) (p i64)) -> (values i64 i64 i64 i64 i64)
+    (let ((end (fx+ p (fxshl (byte s p) 2))))
+      (if (not (w/sealed? s p (fx+ end 4))) (values -1 0 0 0 0)
+        (let* ((flags (byte s (fx+ p 1))) (c? (fx> (fxand flags 64) 0)) (u? (fx> (fxand flags 128) 0)) (q (fxshl (fx+ p 2) 28))
+               ;; An absent size keeps the packed VLI form: value zero at the unmoved cursor.
+               (c (if c? (w/vli s (w/vli-next q) end) q)) (r (fxshl (w/vli-next c) 28)) (u (if u? (w/vli s (w/vli-next r) end) r))
+               (delta? (fx= (fxand flags 1) 1)) (f0 (w/vli-next u)) (f (if delta? (fx+ f0 3) f0)))
+          (if (or (fx> (fxand flags 62) 0) (fx< u 0) (and c? (fx= (w/vli-value c) 0)) (fx> (fx+ f 3) end)
+                  (and delta? (not (fx= (bytes-u16-at s f0) 259))) (not (fx= (bytes-u16-at s f) 289))
+                  (fx> (byte s (fx+ f 2)) 40) (not (w/zeros? s (fx+ f 3) end)))
+            (values -1 0 0 0 0)
+            (values (fx+ end 4) (w/vli-value c) (if u? (w/vli-value u) -1) (lzc/dictionary-size (byte s (fx+ f 2)))
+                    (if delta? (fx+ 1 (byte s (fx+ f0 2))) 0)))))))
 
   ;; Delta prefilter inverse loop over !u8-vec using dst[p - dist] directly as history (4 params, 0 LICM fallbacks).
   (def- unfilter-loop ((s str) (p i64) (dist i64) (dst !u8-vec)) -> !u8-vec
@@ -201,375 +38,212 @@
       (let ((v (fxand (fx+ (byte s p) (u8-vec-ref dst (fx- p dist))) 255)))
         (unfilter-loop s (fx+ p 1) dist (u8-vec-set dst p v)))))
 
-  ;; Delta prefilter inverse matching compress.xz/unfilter with zero-copy !u8-vec freeze and zero separate history buffer.
+  ;; Undoes a Delta prefilter in a fresh !u8-vec whose zero-copy freeze needs no separate history buffer.
   (def- unfilter ((s str) (n i64) (dist i64)) -> str
     (if (fx= n 0) ""
-      (let* ((head (if (fx< dist n) dist n))
+      (let* ((head (b/min-size dist n))
              ((d0 !u8-vec) (u8-vec-copy-str (u8-vec-make n 0) 0 (sub s 0 head))))
         (bytes-from-tvec (unfilter-loop s head dist d0) 0 n))))
 
-  ;; Writes one validated job descriptor into jobs[off..off+10).
-  (def- write-job! ((jobs !i64-vec) (off i64) (start i64) (pay i64) (c i64) (u i64) (d i64)
-                    (delta i64) (check i64) (iu i64) (iuc i64) (bend i64)) -> !i64-vec
-    (let* (((j1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set jobs off start)
-                                                                              (fx+ off 1) pay)
-                                                                 (fx+ off 2) c)
-                                                    (fx+ off 3) u)
-                                       (fx+ off 4) d)))
-      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set j1 (fx+ off 5) delta)
-                                                          (fx+ off 6) check)
-                                             (fx+ off 7) iu)
-                                (fx+ off 8) iuc)
-                   (fx+ off 9) bend)))
+  ;; Decodes and verifies the block at p, whose payload may not pass end: header, limits, LZMA2 data, Delta, padding and Check.
+  ;; Returns (bytes, next cursor, unpadded record size), or (error, -1, 0).
+  (def decode-block ((s str) (p i64) (end i64) (cap i64) (max-dict i64) (check i64) (tab i64-vec)) -> (values str i64 i64)
+    (bind ((pay i64) (packed i64) (unpacked i64) (dict i64) (delta i64)) (block-header s p)
+      (let ((stop (if (fx= packed 0) end (fx+ pay packed))) (ck (w/check-length check)))
+        (cond ((fx< pay 0) (values "xz: invalid block header or unsupported filter chain" -1 0))
+              ((fx> dict max-dict) (values "xz: dictionary exceeds limit" -1 0))
+              ((fx> unpacked cap) (values "xz: declared size exceeds limit" -1 0))
+              ((fx> stop end) (values "xz: truncated block" -1 0))
+              (t (match (lz/decode-block s pay stop dict (if (fx< unpacked 0) cap unpacked))
+                   ((out/Invalid err) (values err -1 0))
+                   ((out/Decoded raw wire)
+                    (let* ((n (len raw)) (cp (fx+ wire (fxand (fx- p wire) 3))) (next (fx+ cp ck)))
+                      (cond ((or (and (fx> packed 0) (not (fx= wire stop))) (and (fx>= unpacked 0) (not (fx= unpacked n))))
+                             (values "xz: block size mismatch" -1 0))
+                            ((or (fx> next (len s)) (not (w/zeros? s wire cp)))
+                             (values "xz: truncated check or invalid block padding" -1 0))
+                            (t (let ((data (if (fx= delta 0) raw (unfilter raw n delta))))
+                                 (if (string-eq-at s cp (w/checksum-range data 0 n check tab))
+                                   (values data next (fx+ (fx- wire p) ck))
+                                   (values "xz: block check mismatch" -1 0)))))))))))))
 
-  ;; Parses final LZMA2 filter in block header and writes validated job into jobs[off..off+10) (sets jobs[off]=-1 on failure).
-  (def- last-filter-into ((s str) (p i64) (end i64) (start i64) (c i64) (u i64) (delta i64)
-                          (check i64) (iu i64) (iuc i64) (bend i64) (off i64) (jobs !i64-vec)) -> !i64-vec
-    (let* ((id (w/vli s p end)) (n (w/vli s (w/vli-next id) (if (fx< id 0) -1 end))) (q (w/vli-next n)))
-      (if (or (fx< id 0) (fx< n 0) (not (fx= (w/vli-value id) 33))
-              (not (fx= (w/vli-value n) 1)) (fx>= q end) (not (w/zeros? s (fx+ q 1) end)))
-        (i64-vec-set jobs off -1)
-        (let ((d (lzc/dictionary-size (byte s q))))
-          (if (fx< d 0)
-            (i64-vec-set jobs off -1)
-            (write-job! jobs off start (fx+ end 4) c u d delta check iu iuc bend))))))
+  ;; Splits lo.. into k contiguous (lo . hi) ranges of q items, the first r taking one more, then empty ones up to top.
+  ;; Ranges, and so a wave's parts, run newest first.
+  (def- split-ranges ((lo i64) (q i64) (r i64) (i i64) (k i64) (top i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i top) (apply vec acc)
+      (let ((hi (fx+ lo (cond ((fx< i r) (fx+ q 1)) ((fx< i k) q) (t 0)))))
+        (split-ranges hi q r (fx+ i 1) k top (cons (cons lo hi) acc)))))
 
-  ;; Parses optional Delta prefilter + LZMA2 filter chain into jobs[off..off+10) (sets jobs[off]=-1 on failure).
-  (def- parse-filters-into ((s str) (p i64) (end i64) (start i64) (c i64) (u i64) (flags i64)
-                            (check i64) (iu i64) (iuc i64) (bend i64) (off i64) (jobs !i64-vec)) -> !i64-vec
-    (cond
-      ((fx= (fxand flags 3) 0) (last-filter-into s p end start c u 0 check iu iuc bend off jobs))
-      ((fx= (fxand flags 3) 1)
-       (if (or (fx> (fx+ p 3) end) (not (fx= (byte s p) 3)) (not (fx= (byte s (fx+ p 1)) 1)))
-         (i64-vec-set jobs off -1)
-         (last-filter-into s (fx+ p 3) end start c u (fx+ 1 (byte s (fx+ p 2))) check iu iuc bend off jobs)))
-      (t (i64-vec-set jobs off -1))))
+  ;; Splits base..next for at most nc workers; pmap-vec keeps a single range on the caller. Two or three ranges gain empty
+  ;; no-ops up to the four items it needs before it forks.
+  (def- wave-ranges ((base i64) (next i64) (nc i64)) -> (vec (pair i64 i64))
+    (let* ((take (fx- next base)) (k (b/min-size nc take)) (q (fx/ take k)))
+      (split-ranges base q (fx- take (fx* k q)) 0 k (if (fx= (fxshr k 1) 1) 4 k) nil)))
 
-  ;; Read-only pass checking every XZ block header size and CRC32 before mutating jobs (0 PWF proof_killed notes).
-  (def- check-all-hdr-crcs ((s str) (ms (list i64-vec)) (mi i64)) -> bool
-    (if (null ms) t
-      (let* ((mrec (car ms))
-             (m-cnt (fx/ (i64-vec-len mrec) 5)))
-        (if (fx>= mi m-cnt)
-          (check-all-hdr-crcs s (cdr ms) 0)
-          (let* ((roff (fx* mi 5))
-                 (p (i64-vec-ref mrec roff))
-                 (pad (i64-vec-ref mrec (fx+ roff 2)))
-                 (bend (fx+ p pad))
-                 (hb (if (fx< p bend) (byte s p) 0))
-                 (n (fxshl (fx+ 1 hb) 2))
-                 (end (fx+ p (fx- n 4))))
-            (if (or (fx= hb 0) (fx> (fx+ end 4) bend) (not (fx= (w/crc32-range s p end) (bytes-u32-at s end))))
-              nil
-              (check-all-hdr-crcs s ms (fx+ mi 1))))))))
+  ;; Sums the payload bytes of the first n parts, or returns -1 if any worker failed, before dst is touched.
+  (def- wave-size ((parts (vec Part)) (n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc
+      (let ((pt (vec-ref parts (fx- n 1))))
+        (if (null pt) -1 (wave-size parts (fx- n 1) (fx+ acc (len (car pt))))))))
 
-  ;; Parses one CRC-verified XZ block header from mrec[roff..roff+5) into jobs[joff..joff+10) (jobs[joff]=-1 on error).
-  (def- parse-block-hdr-into ((s str) (mrec &i64-vec) (roff i64) (joff i64) (jobs !i64-vec)) -> !i64-vec
-    (let* ((p (i64-vec-ref mrec roff))
-           (iu (i64-vec-ref mrec (fx+ roff 1)))
-           (pad (i64-vec-ref mrec (fx+ roff 2)))
-           (iuc (i64-vec-ref mrec (fx+ roff 3)))
-           (check (i64-vec-ref mrec (fx+ roff 4)))
-           (bend (fx+ p pad))
-           (hb (byte s p))
-           (n (fxshl (fx+ 1 hb) 2))
-           (end (fx+ p (fx- n 4)))
-           (flags (byte s (fx+ p 1)))
-           (q (fx+ p 2))
-           (have-c (fx> (fxand flags 64) 0))
-           (have-u (fx> (fxand flags 128) 0))
-           (c (if have-c (w/vli s q end) 0)))
-      (if (or (fx> (fxand flags 60) 0) (fx< c 0) (and have-c (fx= (w/vli-value c) 0)))
-        (i64-vec-set jobs joff -1)
-        (let* ((r (if have-c (w/vli-next c) q)) (u (if have-u (w/vli s r end) 0)))
-          (if (fx< u 0)
-            (i64-vec-set jobs joff -1)
-            (parse-filters-into s (if have-u (w/vli-next u) r) end p
-                                (if have-c (w/vli-value c) -1) (if have-u (w/vli-value u) -1) flags
-                                check iu iuc bend joff jobs))))))
+  ;; Appends the payloads (or index records) of the first n parts onto dst in stream order without an intermediate copy.
+  (def- push-parts ((parts (vec Part)) (n i64) (records? bool) (dst !strbuf)) -> !strbuf
+    (if (fx= n 0) dst
+      (let ((pt (vec-ref parts (fx- n 1))))
+        (if (null pt) dst (push-parts parts (fx- n 1) records? (strbuf-push-str! dst (if records? (cdr pt) (car pt))))))))
 
-  ;; Strips trailing 4-byte zero Stream Padding words backwards from end.
-  (def- strip-pad-back ((s str) (end i64)) -> i64
-    (if (and (fx>= end 4) (fx= (bytes-u32-at s (fx- end 4)) 0))
-      (strip-pad-back s (fx- end 4))
-      end))
+  ;; Encodes blocks idx..hi into (bytes . records) within cap.
+  (def- encode-range ((s str) (idx i64) (hi i64) (span i64) (dict i64) (check i64) (hdr str) (tab i64-vec) (cap i64)
+                      (out !strbuf) (rec !strbuf)) -> Part
+    (if (fx>= idx hi)
+      (cons (strbuf-to-str out) (strbuf-to-str rec))
+      (let* ((p (fx* idx span)) (q (b/min-size (fx+ p span) (len s))))
+        (match (with-arena (lze/encode-block s p q dict (fx- cap (strbuf-len out))))
+          ((res/Err _) nil)
+          ((res/Ok coded)
+           (let* ((n (len coded))
+                  ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! out hdr) coded))
+                  ((o2 !strbuf) (strbuf-push-slice! o1 (bytes-u32 0) 0 (fxand (fx- 0 n) 3))))
+             (encode-range s (fx+ idx 1) hi span dict check hdr tab cap (strbuf-push-str! o2 (w/checksum-range s p q check tab))
+                           (w/append-vli (w/append-vli rec (fx+ (fx+ 12 n) (w/check-length check))) (fx- q p)))))))))
 
-  ;; Parses count (unpadded, uncomp) VLI pairs from an Index into ascending list + total padded block bytes.
-  (def- parse-idx-recs ((s str) (p i64) (end i64) (rem i64) (cklen i64) (tot-pad i64)
-                        (acc (list (pair i64 i64)))) -> (values bool i64 i64 (list (pair i64 i64)))
-    (if (fx= rem 0)
-      (values t p tot-pad (reverse acc))
-      (let* ((u (w/vli s p end))
-             (q (if (fx< u 0) -1 (w/vli-next u)))
-             (uc (if (fx< q 0) -1 (w/vli s q end))))
-        (if (or (fx< u 0) (fx< uc 0))
-          (values nil 0 0 nil)
-          (let* ((unpad (w/vli-value u))
-                 (uncomp (w/vli-value uc))
-                 (pad (fxand (fx+ unpad 3) -4)))
-            (if (fx< unpad (fx+ 12 cklen))
-              (values nil 0 0 nil)
-              (parse-idx-recs s (w/vli-next uc) end (fx- rem 1) cklen (fx+ tot-pad pad)
-                              (cons (cons unpad uncomp) acc))))))))
+  ;; Appends the padded index and stream footer to dst (identical to compress.xz_encode).
+  (def- finish ((check i64) (ledger str) (dst !strbuf)) -> str
+    (let* ((index (cat ledger (sub (bytes-u32 0) 0 (fxand (fx- 0 (len ledger)) 3))))
+           (footer (cat (bytes-u32 (fxshr (len index) 2)) (bytes-byte 0) (bytes-byte check))))
+      (strbuf-to-str (strbuf-push-str! dst (cat index (bytes-u32 (w/crc32 index)) (bytes-u32 (w/crc32 footer)) footer "YZ")))))
 
-  ;; Packs ascending member Index records into flat stride-5 i64-vec (start, unpadded, padded, uncomp, check).
-  (def- pack-member-recs ((pairs (list (pair i64 i64))) (pos i64) (check i64) (idx i64) (out !i64-vec)) -> i64-vec
-    (if (null pairs) out
-      (let* ((pr (car pairs)) (unpad (car pr)) (uncomp (cdr pr)) (pad (fxand (fx+ unpad 3) -4))
-             (off (fx* idx 5))
-             ((o1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set out off pos) (fx+ off 1) unpad) (fx+ off 2) pad))
-             ((o2 !i64-vec) (i64-vec-set (i64-vec-set o1 (fx+ off 3) uncomp) (fx+ off 4) check)))
-        (pack-member-recs (cdr pairs) (fx+ pos pad) check (fx+ idx 1) o2))))
+  ;; Encodes blocks base..count in waves of wave blocks, trimming after each big wave; returns "" on failure or past cap.
+  (def- encode-waves ((s str) (base i64) (count i64) (span i64) (dict i64) (check i64) (hdr str) (tab i64-vec) (nc i64) (wave i64)
+                      (cap i64) (ledger !strbuf) (dst !strbuf)) -> str
+    (if (fx>= base count)
+      (if (fx> (fx+ (strbuf-len dst) (strbuf-len ledger)) cap) "" (finish check (strbuf-to-str ledger) dst))
+      (let* ((next (b/min-size (fx+ base wave) count))
+             (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> Part
+                                (encode-range s (car rg) (cdr rg) span dict check hdr tab cap (strbuf-new 64) (strbuf-new 16)))
+                              (wave-ranges base next nc)))
+             (size (wave-size parts (vec-len parts) 0)))
+        (if (or (fx< size 0) (fx> (fx+ size (strbuf-len dst)) cap)) ""
+          (let* (((l1 !strbuf) (push-parts parts (vec-len parts) t ledger)) ((d1 !strbuf) (push-parts parts (vec-len parts) nil dst))
+                 (_ (if (and (fx>= (fx* wave span) 4194304) (fx< next count)) (gc-trim!) 0)))
+            (encode-waves s next count span dict check hdr tab nc wave cap l1 d1))))))
 
-  ;; Walks backwards across concatenated XZ members from end down to 0, verifying every Header, Index, Footer, and padding.
-  (def- walk-members-back ((s str) (end i64) (tot-blks i64) (member-recs (list i64-vec))) -> (values bool i64 (list i64-vec))
-    (let ((e1 (strip-pad-back s end)))
+  ;; Encodes s as count blocks on up to threads workers. The caller's cap already excludes the index tail and a 64 KiB margin
+  ;; in which the sequential encoder's choices could differ.
+  (def- encode-blocks ((s str) (check i64) (prop i64) (span i64) (count i64) (cap i64) (threads i64)) -> str
+    (let* ((nc (b/min-size threads count)) (fit (fx/ 20971520 (fx+ span 786432)))
+           ;; Two blocks per worker while tables and input stay within 24 MiB, else as many as fit in 20 MiB.
+           (wave (cond ((fx<= (fx* nc (fx+ 786432 (fx* 2 span))) 25165824) (fx* 2 nc)) ((fx< fit 1) 1) (t (b/min-size fit nc))))
+           (body (cat (bytes-u32 18939906) (bytes-u32 prop))) (flags (cat (bytes-byte 0) (bytes-byte check))))
+      (encode-waves s 0 count span (lzc/dictionary-size prop) check (cat body (bytes-u32 (w/crc32 body))) (w/check-table check)
+                    nc wave cap (w/append-vli (strbuf-push-byte! (strbuf-new 16) 0) count)
+                    (strbuf-push-str! (strbuf-new 64) (cat (w/magic) flags (bytes-u32 (w/crc32 flags)))))))
+
+  ;; Parallel XZ encoder with exact parity with compress.xz/xz-encode-opts, which also reports every invalid option.
+  (def encode-par ((s str) (check i64) (prop i64) (span i64) (options lim/CodecLimits) (threads i64)) -> (res/Result str str)
+    (let ((cap (lim/codeclimits-max-output-bytes options)) (dict (lzc/dictionary-size prop)))
       (cond
-        ((and (fx= e1 0) (fx= end 0)) (values t tot-blks member-recs))
-        ((fx< e1 24) (values nil 0 nil))
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "xz: threads out of allowed range"))
+        ((or (fx= threads 1) (not (lim/valid-limits? options)) (fx< (w/check-length check) 0)
+             (fx< dict 0) (fx> dict (lim/codeclimits-max-dict-bytes options)) (fx< span 1)
+             (fx> span (lim/codeclimits-max-block-bytes options)) (fx<= (len s) span) (fx<= cap 65561))
+         (enc/encode s check prop span options))
+        (t (let ((r (encode-blocks s check prop span (fx/ (fx- (fx+ (len s) span) 1) span) (fx- cap 65561) (b/min-size threads 16))))
+             (if (fx> (len r) 0) (res/Ok r) (let ((_ (gc-trim!))) (enc/encode s check prop span options))))))))
+
+  ;; A decode job is (start, unpadded, uncompressed, check, working-set cost).
+  (type Job (vec i64))
+
+  ;; Reads rem index records s[p..end) into a newest-first (unpadded . uncompressed) list; malformed records or padding yield
+  ;; one unpadded size of -1, which place-jobs rejects.
+  (def- read-records ((s str) (p i64) (end i64) (rem i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (fx= rem 0) (if (and (fx< (fx- end p) 4) (w/zeros? s p end)) acc (list (cons -1 0)))
+      (let* ((u (w/vli s p end)) (c (w/vli s (w/vli-next u) end)))
+        (if (fx< c 0) (list (cons -1 0))
+          (read-records s (w/vli-next c) end (fx- rem 1) (cons (cons (w/vli-value u) (w/vli-value c)) acc))))))
+
+  ;; Places one member's newest-first records back from pos, pre-validating each block header against its record and the limits.
+  ;; Returns (first block start, running total, jobs), with start -1 for anything the sequential decoder must judge.
+  (def- place-jobs ((s str) (lim lim/CodecLimits) (check i64) (recs (list (pair i64 i64))) (pos i64) (tot i64) (jobs (list Job)))
+      -> (values i64 i64 (list Job))
+    (if (null recs) (values pos tot jobs)
+      (let* ((unpad (car (car recs))) (n (cdr (car recs))) (size (fxand (fx+ unpad 3) -4)) (start (fx- pos size)) (sum (fx+ tot n)))
+        (if (or (fx< unpad (fx+ 12 (w/check-length check))) (fx< start 12) (fx> n (lim/codeclimits-max-block-bytes lim))
+                (fx> sum (lim/codeclimits-max-output-bytes lim)))
+          (values -1 0 nil)
+          (bind ((pay i64) (_c i64) (u i64) (dict i64) (delta i64)) (block-header s start)
+            (let ((cost (fx+ (fx+ n (if (and (fx>= n 2) (fx<= n (fxshl (fx- pos pay) 10))) 32768 (b/min-size dict n)))
+                             (if (fx= delta 0) 0 n))))
+              ;; Blocks over the 16 MiB wave budget stream through the sequential decoder instead.
+              (if (or (fx< pay 0) (fx> dict (lim/codeclimits-max-dict-bytes lim)) (and (fx>= u 0) (not (fx= u n))) (fx> cost 16777216))
+                (values -1 0 nil)
+                (place-jobs s lim check (cdr recs) start sum (cons (vec start unpad n check cost) jobs)))))))))
+
+  ;; Walks concatenated members back from end to 0, checking every footer, index, padding and stream header.
+  ;; Returns the decoded total and ascending jobs, or a total of -1 for the sequential decoder to judge.
+  (def- walk-back ((s str) (lim lim/CodecLimits) (end i64) (count i64) (tot i64) (jobs (list Job))) -> (values i64 (list Job))
+    (let* ((fp (fx- (w/skip-padding s end -4) 12)))
+      (cond
+        ((fx= end 0) (values tot jobs))
+        ((fx< fp 12) (values -1 nil))
         (t
-         (let* ((fp (fx- e1 12))
-                (check (byte s (fx+ fp 9)))
-                (cklen (w/check-length check)))
-           (if (or (not (string-eq-at s (fx+ fp 10) "YZ"))
-                   (not (fx= (byte s (fx+ fp 8)) 0))
-                   (fx< cklen 0)
-                   (not (fx= (bytes-u32-at s fp) (w/crc32-range s (fx+ fp 4) (fx+ fp 10)))))
-             (values nil 0 nil)
-             (let* ((bsize (bytes-u32-at s (fx+ fp 4)))
-                    (idx-sz (fxshl (fx+ bsize 1) 2))
-                    (idx-p (fx- fp idx-sz))
-                    (idx-crc-p (fx- fp 4)))
-               (if (or (fx< idx-p 12) (fx< idx-sz 8)
-                       (not (fx= (byte s idx-p) 0))
-                       (not (fx= (w/crc32-range s idx-p idx-crc-p) (bytes-u32-at s idx-crc-p))))
-                 (values nil 0 nil)
-                 (let ((cnt-v (w/vli s (fx+ idx-p 1) idx-crc-p)))
-                   (if (fx< cnt-v 0)
-                     (values nil 0 nil)
-                     (let ((n (w/vli-value cnt-v)))
-                       (if (fx> (fx+ tot-blks n) 131072)
-                         (values nil 0 nil)
-                         (bind ((ok bool) (r-end i64) (blk-bytes i64) (pairs (list (pair i64 i64))))
-                           (parse-idx-recs s (w/vli-next cnt-v) idx-crc-p n cklen 0 nil)
-                           (let* ((pad-end (fx+ r-end (fxand (fx- idx-p r-end) 3)))
-                                  (hdr-p (fx- (fx- idx-p blk-bytes) 12)))
-                             (cond
-                               ((or (not ok)
-                                    (not (fx= pad-end idx-crc-p))
-                                    (not (w/zeros? s r-end pad-end))
-                                    (fx< hdr-p 0)
-                                    (not (string-eq-at s hdr-p (w/magic)))
-                                    (not (fx= (byte s (fx+ hdr-p 6)) 0))
-                                    (not (fx= (byte s (fx+ hdr-p 7)) check))
-                                    (not (fx= (w/crc32-range s (fx+ hdr-p 6) (fx+ hdr-p 8))
-                                              (bytes-u32-at s (fx+ hdr-p 8)))))
-                                (values nil 0 nil))
-                               ((fx= n 0)
-                                (walk-members-back s hdr-p tot-blks member-recs))
-                               (t
-                                (let ((mvec (pack-member-recs pairs (fx+ hdr-p 12) check 0 (i64-vec-make (fx* n 5) 0))))
-                                  (walk-members-back s hdr-p (fx+ tot-blks n) (cons mvec member-recs)))))))))))))))))))
+         (let* ((check (byte s (fx+ fp 9))) (ip (fx- fp (fxshl (fx+ (bytes-u32-at s (fx+ fp 4)) 1) 2))))
+           (if (or (fx< (w/check-length check) 0) (not (w/footer? s ip fp check)) (fx< ip 12) (not (fx= (byte s ip) 0))
+                   (not (w/sealed? s ip fp)))
+             (values -1 nil)
+             (let* ((n (w/vli s (fx+ ip 1) (fx- fp 4))) (cnt (fx+ count (w/vli-value n))))
+               (if (or (fx< n 0) (fx> cnt 131072)) (values -1 nil)
+                 (bind ((start i64) (sum i64) (js (list Job)))
+                       (place-jobs s lim check (read-records s (w/vli-next n) (fx- fp 4) (w/vli-value n) nil) ip tot jobs)
+                   (if (or (fx< start 12) (not (fx= (w/stream-check s (fx- start 12)) check))) (values -1 nil)
+                     (walk-back s lim (fx- start 12) cnt sum js)))))))))))
 
-  ;; Pre-validates ALL block headers, dict caps, and cumulative uncompressed size into flat stride-10 jobs !i64-vec.
-  (def- validate-all-jobs ((s str) (ms (list i64-vec)) (mi i64) (ji i64) (lim lim/CodecLimits)
-                           (cum i64) (jobs !i64-vec)) -> (values bool i64 i64-vec)
-    (if (null ms)
-      (values t cum jobs)
-      (let* ((mrec (car ms))
-             (m-cnt (fx/ (i64-vec-len mrec) 5)))
-        (if (fx>= mi m-cnt)
-          (validate-all-jobs s (cdr ms) 0 ji lim cum jobs)
-          (let* ((roff (fx* mi 5))
-                 (joff (fx* ji 10))
-                 (maxo (lim/codeclimits-max-output-bytes lim))
-                 (maxb (lim/codeclimits-max-block-bytes lim))
-                 (maxd (lim/codeclimits-max-dict-bytes lim))
-                 (cap (b/min-size (fx- maxo cum) maxb))
-                 ((jobs1 !i64-vec) (parse-block-hdr-into s mrec roff joff jobs)))
-            (if (fx< (i64-vec-ref jobs1 joff) 0)
-              (values nil 0 jobs1)
-              (let ((pay (i64-vec-ref jobs1 (fx+ joff 1)))
-                    (u (i64-vec-ref jobs1 (fx+ joff 3)))
-                    (d (i64-vec-ref jobs1 (fx+ joff 4)))
-                    (cklen (w/check-length (i64-vec-ref jobs1 (fx+ joff 6))))
-                    (iuc (i64-vec-ref jobs1 (fx+ joff 8)))
-                    (bend (i64-vec-ref jobs1 (fx+ joff 9))))
-                (if (or (fx> d maxd)
-                        (fx> u cap)
-                        (fx> iuc cap)
-                        (and (fx>= u 0) (not (fx= u iuc)))
-                        (fx> (fx+ pay cklen) bend))
-                  (values nil 0 jobs1)
-                  (validate-all-jobs s ms (fx+ mi 1) (fx+ ji 1) lim (fx+ cum iuc) jobs1)))))))))
+  ;; Decodes one job and checks it against its index record, returning nil on any mismatch.
+  (def- decode-job ((s str) (job Job) (tab i64-vec)) -> (? str)
+    (let* ((start (vec-ref job 0)) (unpad (vec-ref job 1)) (n (vec-ref job 2)) (check (vec-ref job 3))
+           (next (fx+ start (fxand (fx+ unpad 3) -4))))
+      (bind ((data str) (got i64) (size i64)) (decode-block s start (fx- next (w/check-length check)) n 4294967295 check tab)
+        (if (and (fx= got next) (fx= size unpad) (fx= (len data) n)) data nil))))
 
-  ;; Decodes and verifies one pre-validated job at jobs[idx*10..+10) (LZMA2, Delta, padding, unpadded size, Check).
-  (def- decode-one-job ((s str) (jobs &i64-vec) (idx i64) (tab64 i64-vec)) -> (res/Result str str)
-    (let* ((off (fx* idx 10))
-           (start (i64-vec-ref jobs off))
-           (p (i64-vec-ref jobs (fx+ off 1)))
-           (packed (i64-vec-ref jobs (fx+ off 2)))
-           (unpacked (i64-vec-ref jobs (fx+ off 3)))
-           (dict (i64-vec-ref jobs (fx+ off 4)))
-           (delta (i64-vec-ref jobs (fx+ off 5)))
-           (check (i64-vec-ref jobs (fx+ off 6)))
-           (idx-unpad (i64-vec-ref jobs (fx+ off 7)))
-           (iuc (i64-vec-ref jobs (fx+ off 8)))
-           (bend (i64-vec-ref jobs (fx+ off 9)))
-           (ck (w/check-length check))
-           (max-end (fx- bend ck))
-           (end (if (fx< packed 0) max-end (fx+ p packed))))
-      (if (fx> end max-end)
-        (res/Err "xz: truncated block")
-        (match (lz/decode-block s p end dict iuc)
-          ((out/Invalid err) (res/Err err))
-          ((out/Decoded raw wire)
-           (let* ((got-c (fx- wire p)) (got-u (len raw))
-                  (check-p (fx+ wire (fxand (fx- start wire) 3)))
-                  (got-bend (fx+ check-p ck))
-                  (got-unpad (fx+ (fx- wire start) ck)))
-             (cond
-               ((or (and (fx>= packed 0) (not (fx= packed got-c)))
-                    (and (fx>= unpacked 0) (not (fx= unpacked got-u)))
-                    (not (fx= got-u iuc)))
-                (res/Err "xz: block size mismatch"))
-               ((or (not (fx= got-bend bend)) (not (w/zeros? s wire check-p)))
-                (res/Err "xz: truncated check or invalid block padding"))
-               ((not (fx= got-unpad idx-unpad))
-                (res/Err "xz: index record or padding mismatch"))
-               (t
-                (let ((data (if (fx= delta 0) raw (unfilter raw got-u delta))))
-                  (if (not (string-eq-at s check-p (w/checksum-range data 0 got-u check tab64)))
-                    (res/Err "xz: block check mismatch")
-                    (res/Ok data)))))))))))
+  ;; Decodes jobs[i..hi) in order, reclaiming each block's tables at once; a lone block is returned without a copy.
+  (def- decode-range ((s str) (jobs (vec Job)) (i i64) (hi i64) (tab i64-vec) (out !strbuf)) -> Part
+    (if (fx>= i hi) (cons (strbuf-to-str out) "")
+      (let* ((job (vec-ref jobs i)) (lone? (and (fx= (strbuf-len out) 0) (fx= (fx+ i 1) hi)))
+             (data (if lone? (decode-job s job tab) (with-arena (decode-job s job tab)))))
+        (cond ((null data) nil)
+              (lone? (cons data ""))
+              (t (decode-range s jobs (fx+ i 1) hi tab (strbuf-push-str! out data)))))))
 
-  ;; Decodes contiguous range jobs[i..hi) in order into one string (zero extra copy when hi == i + 1).
-  (def- decode-job-range ((s str) (jobs &i64-vec) (i i64) (hi i64) (tab64 i64-vec) (out !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx>= i hi) (res/Ok (strbuf-to-str out)))
-      ((and (fx= (strbuf-len out) 0) (fx= (fx+ i 1) hi)) (decode-one-job s jobs i tab64))
-      (t
-       (match (with-arena (decode-one-job s jobs i tab64))
-         ((res/Err e) (res/Err e))
-         ((res/Ok data)
-          (decode-job-range s jobs (fx+ i 1) hi tab64 (if (fx= (len data) 0) out (strbuf-push-str! out data))))))))
+  ;; Returns the end of the wave starting at i: at least one job, then as many as keep the summed cost within 16 MiB.
+  (def- wave-end ((jobs (vec Job)) (i i64) (room i64)) -> i64
+    (if (fx>= i (vec-len jobs)) i
+      (let ((left (fx- room (vec-ref (vec-ref jobs i) 4))))
+        (if (fx< left 0) i (wave-end jobs (fx+ i 1) left)))))
 
-  ;; Computes single-job working-set byte estimate (flat-aware min(dict, iuc) plus Delta copy).
-  (def- job-work-cost ((jobs &i64-vec) (idx i64)) -> i64
-    (let* ((off (fx* idx 10))
-           (pay (i64-vec-ref jobs (fx+ off 1)))
-           (dict (i64-vec-ref jobs (fx+ off 4)))
-           (delta (i64-vec-ref jobs (fx+ off 5)))
-           (iuc (i64-vec-ref jobs (fx+ off 8)))
-           (bend (i64-vec-ref jobs (fx+ off 9)))
-           (eff-dict (if (fx< dict iuc) dict iuc))
-           (flat (and (fx>= iuc 2) (fx<= iuc 16777216) (fx<= iuc (fxshl (fx- bend pay) 10))))
-           (ring-cost (if flat 32768 eff-dict)))
-      (fx+ (fx+ iuc ring-cost) (if (fx= delta 0) 0 iuc))))
+  ;; Decodes jobs[base..) in bounded waves, trimming whenever quota more bytes were decoded; returns "" on failure.
+  (def- decode-waves ((s str) (jobs (vec Job)) (tab i64-vec) (base i64) (nc i64) (quota i64) (since i64) (dst !strbuf)) -> str
+    (if (fx>= base (vec-len jobs)) (strbuf-to-str dst)
+      (let* ((next (wave-end jobs base 16777216))
+             (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> Part (decode-range s jobs (car rg) (cdr rg) tab (strbuf-new 0)))
+                              (wave-ranges base next nc)))
+             (size (wave-size parts (vec-len parts) 0)))
+        (if (fx< size 0) ""
+          (let* (((d1 !strbuf) (push-parts parts (vec-len parts) nil dst)) (acc (fx+ since size))
+                 (trim? (and (fx>= acc quota) (fx< next (vec-len jobs)))) (_ (if trim? (gc-trim!) 0)))
+            (decode-waves s jobs tab next nc quota (if trim? 0 acc) d1))))))
 
-  ;; True when any job exceeds the 16 MiB single-block / wave working-set cap (so scalar streaming avoids pre-allocating dst).
-  (def- has-oversized-job? ((jobs &i64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) nil
-      (let* ((iuc (i64-vec-ref jobs (fx+ (fx* i 10) 8)))
-             (cost (job-work-cost jobs i)))
-        (if (or (fx> iuc 16777216) (fx> cost 16777216)) t
-          (has-oversized-job? jobs (fx+ i 1) n)))))
+  ;; True when any member job in js uses CRC64 (Check == 4), so decode-par builds the 32 KiB table once across mixed streams.
+  (def- any-crc64? ((js (list Job))) -> bool
+    (and (not (null js)) (or (fx= (vec-ref (car js) 3) 4) (any-crc64? (cdr js)))))
 
-  ;; Counts jobs starting at base fitting within byte-cap (charging min(dict, iuc) and flat-mode single-buffer sizing).
-  (def- choose-dec-wave ((jobs &i64-vec) (base i64) (n i64) (byte-cap i64) (taken i64) (bytes i64)) -> i64
-    (if (fx>= (fx+ base taken) n)
-      taken
-      (let ((nb (fx+ bytes (job-work-cost jobs (fx+ base taken)))))
-        (if (and (fx>= taken 1) (fx> nb byte-cap))
-          taken
-          (choose-dec-wave jobs base n byte-cap (fx+ taken 1) nb)))))
-
-  ;; Returns first error message in worker parts[i..active), or "" if all succeeded.
-  (def- first-dec-err ((parts (vec (res/Result str str))) (i i64) (active i64)) -> str
-    (if (fx>= i active) ""
-      (match (vec-ref parts i)
-        ((res/Err e) e)
-        ((res/Ok _) (first-dec-err parts (fx+ i 1) active)))))
-
-  ;; Appends validated worker decode strings parts[i..active) directly onto pre-sized dst (zero intermediate wave copy).
-  (def- push-dec-parts ((parts (vec (res/Result str str))) (i i64) (active i64) (dst !strbuf)) -> !strbuf
-    (if (fx>= i active) dst
-      (match (vec-ref parts i)
-        ((res/Err _) dst)
-        ((res/Ok bs)
-         (push-dec-parts parts (fx+ i 1) active (if (fx= (len bs) 0) dst (strbuf-push-str! dst bs)))))))
-
-  ;; Wave-bounded parallel XZ decode across validated jobs[base..n) (<= 16 MiB payload wave; trims after >= 16 MiB decoded when tot > 32 MiB).
-  (def- decode-waves ((s str) (jobs i64-vec) (base i64) (n i64) (nc i64) (tab64 i64-vec) (trim? bool)
-                      (since-trim i64) (dst !strbuf)) -> (res/Result str str)
-    (if (fx>= base n)
-      (res/Ok (strbuf-to-str dst))
-      (let* ((take (choose-dec-wave jobs base n 16777216 0 0))
-             (next (fx+ base take)))
-        (if (fx<= take 1)
-          (match (with-arena (decode-one-job s jobs base tab64))
-            ((res/Err e) (res/Err e))
-            ((res/Ok data)
-             (let* ((acc1 (fx+ since-trim (len data)))
-                    ((d1 !strbuf) (if (fx= (len data) 0) dst (strbuf-push-str! dst data)))
-                    (do-trim (and trim? (fx< next n) (fx>= acc1 16777216)))
-                    (_ (if do-trim (gc-trim!) 0)))
-               (decode-waves s jobs next n nc tab64 trim? (if do-trim 0 acc1) d1))))
-          (let* ((wnc (if (fx< nc take) nc take))
-                 (ranges (split-ranges base take wnc 0 0 nil))
-                 (active (vec-len ranges))
-                 (parts (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> (res/Result str str)
-                            (let ((lo (car rg)) (hi (cdr rg)))
-                              (if (fx>= lo hi) (res/Ok "")
-                                (decode-job-range s jobs lo hi tab64 (strbuf-new 0)))))
-                          (pad-ranges ranges)))
-                 (err (first-dec-err parts 0 active)))
-            (if (fx> (len err) 0)
-              (res/Err err)
-              (let* ((prev-len (strbuf-len dst))
-                     ((d1 !strbuf) (push-dec-parts parts 0 active dst))
-                     (acc1 (fx+ since-trim (fx- (strbuf-len d1) prev-len)))
-                     (do-trim (and trim? (fx< next n) (fx>= acc1 16777216)))
-                     (_ (if do-trim (gc-trim!) 0)))
-                (decode-waves s jobs next n nc tab64 trim? (if do-trim 0 acc1) d1))))))))
-
-  ;; True when any job in jobs[i..n) uses Check ID 4 (CRC64), so we build the 32 KiB CRC64 table at most once.
-  (def- needs-crc64? ((jobs &i64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((fx= (i64-vec-ref jobs (fx+ (fx* i 10) 6)) 4) t)
-      (t (needs-crc64? jobs (fx+ i 1) n))))
-
-  ;; Parallel XZ decoder reading Stream Footer + Index backwards up front for wave-bounded parallel decoding.
-  ;; Delegates any decode or validation error to seq-fallback AFTER freeing dst via gc-trim! for <= +64 MiB RSS.
+  ;; Parallel XZ decoder: pre-validates every footer, index and header, then decodes bounded waves of blocks.
+  ;; Empty or single-block streams and every failure go to seq-fallback, after freeing dst via gc-trim! for <= +64 MiB RSS.
   (def decode-par ((s str) (lim lim/CodecLimits) (threads i64)
                    (seq-fallback (fn (str lim/CodecLimits) (res/Result str str)))) -> (res/Result str str)
-    (cond
-      ((or (fx< threads 1) (fx> threads 256)) (res/Err "xz: threads out of allowed range"))
-      ((not (lim/valid-limits? lim)) (res/Err "xz: invalid codec limits"))
-      ((or (fx<= threads 1) (fx< (len s) 32)) (funcall seq-fallback s lim))
-      (t
-       (bind ((ok bool) (n i64) (mrecs (list i64-vec))) (walk-members-back s (len s) 0 nil)
-         (cond
-           ((not ok) (funcall seq-fallback s lim))
-           ((fx= n 0) (res/Ok ""))
-           ((not (check-all-hdr-crcs s mrecs 0)) (funcall seq-fallback s lim))
-           (t
-            (bind ((vok bool) (tot i64) (jobs i64-vec))
-                  (validate-all-jobs s mrecs 0 0 lim 0 (i64-vec-make (fx* n 10) 0))
-              (if (or (not vok) (has-oversized-job? jobs 0 n))
-                (funcall seq-fallback s lim)
-                (let ((tab64 (if (needs-crc64? jobs 0 n) (w/check-table 4) (i64-vec-make 0 0))))
-                  (if (fx= n 1)
-                    (match (decode-one-job s jobs 0 tab64)
-                      ((res/Err _) (funcall seq-fallback s lim))
-                      ((res/Ok data) (res/Ok data)))
-                    (let* ((nc0 (if (fx> threads 16) 16 threads))
-                           (nc (if (fx< nc0 n) nc0 n))
-                           (par-res (decode-waves s jobs 0 n nc tab64 (fx> tot 33554432) 0 (strbuf-new tot))))
-                      (match par-res
-                        ((res/Ok data) (res/Ok data))
-                        ((res/Err _)
-                         (let ((_ (gc-trim!)))
-                           (funcall seq-fallback s lim))))))))))))))))
+    (if (or (fx< threads 1) (fx> threads 256)) (res/Err "xz: threads out of allowed range")
+      (bind ((tot i64) (js (list Job)))
+            (if (or (fx= threads 1) (fx< (len s) 32) (not (lim/valid-limits? lim))) (values -1 nil) (walk-back s lim (len s) 0 0 nil))
+        (if (or (fx< tot 1) (null js) (null (cdr js))) (funcall seq-fallback s lim)
+          (let ((r (decode-waves s (apply vec js) (w/check-table (if (any-crc64? js) 4 0)) 0 (b/min-size threads 16)
+                                 (if (fx> tot 33554432) 16777216 (fx+ tot 1)) 0 (strbuf-new tot))))
+            (if (fx= (len r) tot) (res/Ok r) (let ((_ (gc-trim!))) (funcall seq-fallback s lim)))))))))
