@@ -554,6 +554,225 @@
     (assert-true "stream-windows-ceiling"
       (and (eq (at r5 0) 'err) (fx= (string-find (str (at r5 1)) "eval-streaming-windowed-ne:" 0) 0)))))
 
+;; Fused ECE parity pins: every field below, ECE included, stays bit-identical to the
+;; standalone entry points. The fused pass keeps mp/sigmoid itself for the probability,
+;; since its double-double exp residual is not recoverable from the loss pass's rounded exp.
+
+;; True when both values are NaN or their f64 bits match exactly.
+(def same-f64-p (a b)
+  (or (and (num/f64-nan-p a) (num/f64-nan-p b)) (u64= (f64->bits a) (f64->bits b))))
+
+;; Asserts bit-identical f64 values, treating any two NaNs as the same result.
+(def assert-same-f64 (name expected actual)
+  (if (same-f64-p expected actual) t
+    (error (cat "ASSERTION FAILED in " name ": expected " (str expected) " got " (str actual)))))
+
+;; Compares fused eval-binary-logits against the independent NE, BCE, cal and ECE calls.
+(def assert-fused-parity (name logits labels weights n-bins)
+  (let ((s (ev/eval-binary-logits logits labels weights n-bins)))
+    (assert-same-f64 (cat name "-ne") (ev/weighted-ne-from-logits logits labels weights)
+      (ev/evalsummary-ne s))
+    (assert-same-f64 (cat name "-bce") (ev/weighted-bce-from-logits logits labels weights)
+      (ev/evalsummary-weighted-bce s))
+    (assert-same-f64 (cat name "-cal") (ev/weighted-cal-ratio-from-logits logits labels weights)
+      (ev/evalsummary-cal-ratio s))
+    (assert-same-f64 (cat name "-ece") (ev/weighted-ece-from-logits logits labels weights n-bins)
+      (ev/evalsummary-ece s))))
+
+;; Sweeps logits in [-50, 50], pinning both the loss bits and the sigmoid bits.
+(def sweep-sig-loss ((i i64)) -> bool
+  (if (fx> i 2000) t
+    (let* ((z (f64- (f64/ (f64 i) 20.0) 50.0))
+           (y (if (fx= (fxand i 1) 0) 0.0 1.0))
+           (zv (f64-vec-from-list (list z)))
+           (s (ev/eval-binary-logits zv (f64-vec-from-list '(1.0)) (f64-vec-from-list '(1.0)) 10)))
+      (assert-same-f64 "sweep-bce-bits" (ev/bce-logit-term z y)
+        (ev/weighted-bce-from-logits zv (f64-vec-from-list (list y)) (f64-vec-from-list '(1.0))))
+      ;; One positive row makes the calibration ratio the fused probability itself.
+      (assert-same-f64 "sweep-p-bits" (ev/sigmoid-clamped z) (ev/evalsummary-cal-ratio s))
+      (sweep-sig-loss (fx+ i 1)))))
+
+;; Clamped extremes, infinities, signed zero, NaN rows and zero weights keep old semantics.
+(def test-fused-exp-clamp-nan-zero ()
+  (let* ((z (f64-vec-from-list (list 50.0 -50.0 1e30 -1e30 (num/f64-inf) (num/f64-ninf)
+                                     (num/f64-neg-zero) 0.0 37.0 -37.0 0.5 -0.5)))
+         (y (f64-vec-from-list '(1.0 0.0 0.0 1.0 1.0 0.0 1.0 0.0 0.0 1.0 1.0 0.0)))
+         (w (f64-vec-from-list '(1.0 2.0 1.0 3.0 1.0 1.0 2.0 1.0 0.5 0.5 1.0 1.0)))
+         (z50 (f64-vec-from-list (list 50.0 -50.0 50.0 -50.0 50.0 -50.0
+                                       (num/f64-neg-zero) 0.0 37.0 -37.0 0.5 -0.5)))
+         (nan-v (num/f64-nan)))
+    (sweep-sig-loss 0)
+    (assert-fused-parity "clamp-extremes" z y w 10)
+    ;; 1e30 and infinities clamp before the shared exp, so they match literal +-50 rows.
+    (let ((a (ev/eval-binary-logits z y w 10)) (b (ev/eval-binary-logits z50 y w 10)))
+      (assert-same-f64 "clamp-ne-eq-50" (ev/evalsummary-ne b) (ev/evalsummary-ne a))
+      (assert-same-f64 "clamp-ece-eq-50" (ev/evalsummary-ece b) (ev/evalsummary-ece a))
+      (assert-same-f64 "clamp-cal-eq-50" (ev/evalsummary-cal-ratio b) (ev/evalsummary-cal-ratio a)))
+    (assert-fused-parity "nan-logit" (f64-vec-from-list (list nan-v 1.0 -1.0))
+      (f64-vec-from-list '(1.0 1.0 0.0)) (f64-vec-from-list '(1.0 1.0 1.0)) 10)
+    (assert-fused-parity "nan-logit-zero-w" (f64-vec-from-list (list nan-v 1.0 -1.0))
+      (f64-vec-from-list '(1.0 1.0 0.0)) (f64-vec-from-list '(0.0 1.0 1.0)) 10)
+    (assert-fused-parity "nan-label" (f64-vec-from-list '(0.5 1.0 -1.0))
+      (f64-vec-from-list (list nan-v 1.0 0.0)) (f64-vec-from-list '(1.0 1.0 1.0)) 10)
+    (assert-fused-parity "all-zero-w" z y (f64-vec-make 12 0.0) 10)
+    (assert-fused-parity "mixed-zero-w" z y
+      (f64-vec-from-list '(0.0 1.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0 1.0 0.0 1.0)) 7)
+    (assert-fused-parity "empty" (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) 10)
+    (assert-fused-parity "one-bin" z y w 1)
+    (assert-fused-parity "bins-clamp-low" z y w -5)))
+
+;; Every rescaling branch matches the standalone passes, including stats-only rescaling.
+(def test-fused-exp-rescaling ()
+  (let* ((z (f64-vec-from-list '(-50.0 50.0 3.0 -3.0 0.25 -0.25)))
+         (y (f64-vec-from-list '(1.0 0.0 1.0 0.0 0.3 0.9)))
+         (nan-v (num/f64-nan))
+         (z-nan (f64-vec-from-list (list nan-v 50.0 3.0 -3.0 0.25 -0.25))))
+    (assert-fused-parity "subnormal-min" z y (f64-vec-make 6 5e-324) 10)
+    (assert-fused-parity "subnormal-mixed" z y
+      (f64-vec-from-list '(5e-324 1e-320 2e-310 1e-310 5e-324 1e-310)) 10)
+    (assert-fused-parity "tiny-1e-210" z y (f64-vec-make 6 1e-210) 10)
+    (assert-fused-parity "wsum-overflow-1e308" z y (f64-vec-make 6 1e308) 10)
+    ;; Weight sum stays finite here while the loss sum overflows, so ECE keeps raw bins.
+    (assert-fused-parity "loss-only-overflow-1e307" z y (f64-vec-make 6 1e307) 10)
+    (assert-fused-parity "nan-wsum-overflow" z-nan y (f64-vec-make 6 1e308) 10)
+    (assert-fused-parity "nan-subnormal" z-nan y (f64-vec-make 6 5e-324) 10)
+    (assert-fused-parity "inf-label" (f64-vec-from-list '(0.5 1.0 -1.0))
+      (f64-vec-from-list (list (num/f64-inf) 1.0 0.0)) (f64-vec-from-list '(1.0 1.0 1.0)) 10)
+    (assert-fused-parity "ninf-label-zero-w" (f64-vec-from-list '(0.5 1.0 -1.0))
+      (f64-vec-from-list (list (num/f64-ninf) 1.0 0.0)) (f64-vec-from-list '(0.0 1.0 1.0)) 10)
+    (assert-fused-parity "inf-label-wsum-overflow" (f64-vec-from-list '(0.5 1.0 -1.0))
+      (f64-vec-from-list (list (num/f64-inf) 1.0 0.0)) (f64-vec-make 3 1e308) 10)
+    ;; Soft labels above 1 can drive the loss sum to -Inf while the weight sum is fine.
+    (assert-fused-parity "neg-loss-only-overflow" z (f64-vec-from-list '(0.0 2.0 1.0 0.0 0.3 0.9))
+      (f64-vec-make 6 1e307) 10)
+    (assert-fused-parity "many-bins" z y (f64-vec-make 6 1.0) 100000)))
+
+;; Exact bin boundaries land in the upper bin, and p = 1 stays in the last bin.
+(def test-fused-exp-bin-boundaries ()
+  (let* ((ln3 1.0986122886681098) (ln4 1.3862943611198906)
+         (mk (lambda (za zb nb) (ev/evalsummary-ece
+               (ev/eval-binary-logits (f64-vec-from-list (list za zb))
+                 (f64-vec-from-list '(0.0 1.0)) (f64-vec-from-list '(1.0 1.0)) nb)))))
+    ;; Each anchor sits in the bin below its boundary, so a boundary row that fell into
+    ;; the anchor's bin would merge the two rows and change ECE outright.
+    (assert-same-f64 "bin-p-fifth" (f64/ (f64+ 0.2 (f64- 1.0 (ev/sigmoid-clamped -2.0))) 2.0)
+      (mk (f64* -1.0 ln4) -2.0 5))
+    (assert-same-f64 "bin-p-half" (f64/ (f64+ 0.5 (f64- 1.0 (ev/sigmoid-clamped -0.5))) 2.0)
+      (mk 0.0 -0.5 4))
+    (assert-same-f64 "bin-p-three-quarter" (f64/ (f64+ 0.75 (f64- 1.0 (ev/sigmoid-clamped 0.5))) 2.0)
+      (mk ln3 0.5 4))
+    (assert-same-f64 "bin-p-four-fifths" (f64/ (f64+ 0.8 (f64- 1.0 (ev/sigmoid-clamped 0.5))) 2.0)
+      (mk ln4 0.5 5))
+    ;; Logits by exact bits for p = 0.25, 1 ULP below 0.5 and 1 ULP below 0.75.
+    (let* ((z-q (bits->f64 13830998565921293066)) (z-h -2.220446049250313e-16)
+           (z-t (bits->f64 4607626529066517255)))
+      (assert-same-f64 "p-exact-quarter" 0.25 (ev/sigmoid-clamped z-q))
+      (assert-same-f64 "p-below-half-bits" (bits->f64 4602678819172646911) (ev/sigmoid-clamped z-h))
+      (assert-same-f64 "p-below-3q-bits" (bits->f64 4604930618986332159) (ev/sigmoid-clamped z-t))
+      (assert-same-f64 "bin-p-quarter" (f64/ (f64+ 0.25 (f64- 1.0 (ev/sigmoid-clamped -2.0))) 2.0)
+        (mk z-q -2.0 4))
+      ;; The just-below rows share their anchor's bin instead of crossing the boundary.
+      (assert-same-f64 "bin-p-just-below-half"
+        (f64/ (num/f64-abs (f64- (f64+ (ev/sigmoid-clamped z-h) (ev/sigmoid-clamped -0.5)) 1.0)) 2.0)
+        (mk z-h -0.5 4))
+      (assert-same-f64 "bin-p-just-below-3q"
+        (f64/ (num/f64-abs (f64- (f64+ (ev/sigmoid-clamped z-t) (ev/sigmoid-clamped 0.5)) 1.0)) 2.0)
+        (mk z-t 0.5 4)))
+    ;; sigmoid(-ln3) sits 1 ULP below 0.25, so that row shares the anchor's first bin.
+    ;; Rebuilding p from the loss exp would round it up to exactly 0.25 and move the bin.
+    (assert-same-f64 "bin-p-just-below-quarter"
+      (f64/ (num/f64-abs (f64- (f64+ (ev/sigmoid-clamped (f64* -1.0 ln3))
+        (ev/sigmoid-clamped -2.0)) 1.0)) 2.0) (mk (f64* -1.0 ln3) -2.0 4))
+    ;; p = 1 shares the last bin with its anchor instead of spilling past the end.
+    (assert-same-f64 "bin-p-one-last" (f64/ (num/f64-abs (f64- (f64+ 1.0 (ev/sigmoid-clamped 2.0)) 1.0)) 2.0)
+      (mk 50.0 2.0 4))
+    (assert-same-f64 "bin-p-tiny-first" (f64/ (num/f64-abs (f64- (f64+ (ev/sigmoid-clamped -50.0)
+      (ev/sigmoid-clamped -2.0)) 1.0)) 2.0) (mk -50.0 -2.0 4))))
+
+;; Fills deterministic unsorted rows with correlated labels, varied weights and groups.
+(def fill-fused-rows ((z !f64-vec) (y !f64-vec) (w !f64-vec) (g !i64-vec) (i i64) (n i64)) -> vec
+  (if (fx>= i n) (vec z y w g)
+    (let* ((h1 (fxmod (fx* (fx+ i 1) 2654435761) 2000003))
+           (h2 (fxmod (fx* (fx+ i 7) 2246822519) 1000003))
+           (zi (f64/ (f64- (f64 (fxmod h1 20001)) 10000.0) 1250.0))
+           (u (f64/ (f64 (fxmod h2 100000)) 100000.0))
+           (yi (if (f64< u (f64+ 0.5 (f64* 0.09 zi))) 1.0 0.0)))
+      (fill-fused-rows (f64-vec-set z i zi) (f64-vec-set y i yi)
+        (f64-vec-set w i (f64+ 0.5 (f64* 0.31 (f64 (fxmod i 7)))))
+        (i64-vec-set g i (fxmod i 8)) (fx+ i 1) n))))
+
+;; Large unsorted parity, slice parity at extreme scales, Platt clamping and error order.
+(def test-fused-exp-large-slice-platt () !try
+  (let* ((n 20000)
+         (rows (fill-fused-rows (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                 (f64-vec-make n 0.0) (i64-vec-make n 0) 0 n))
+         (z (at rows 0)) (y (at rows 1)) (w (at rows 2)) (g (at rows 3))
+         (slices (ev/slice-ne-by-group z y w g 8)))
+    (assert-fused-parity "large-17-bins" z y w 17)
+    (assert-true "large-slices-finite"
+      (and (fx= (len slices) 8) (num/f64-finite-p (ev/slicemetric-ne (at slices 3))))))
+  (let* ((z (f64-vec-from-list (list 1e30 -1.0 2.0 (num/f64-ninf) 0.5 -0.5)))
+         (y (f64-vec-from-list '(0.0 0.0 1.0 1.0 1.0 0.0)))
+         (g (i64-vec-from-list '(0 1 0 1 0 1)))
+         (z0 (f64-vec-from-list (list 1e30 2.0 0.5))) (y0 (f64-vec-from-list '(0.0 1.0 1.0)))
+         (z1 (f64-vec-from-list (list -1.0 (num/f64-ninf) -0.5))) (y1 (f64-vec-from-list '(0.0 1.0 0.0))))
+    ;; Normal weights: each slice matches the fused eval of its own rows bit for bit.
+    (let* ((w (f64-vec-from-list '(1.0 2.0 3.0 1.0 2.0 3.0)))
+           (sl (ev/slice-ne-by-group z y w g 2))
+           (e0 (ev/eval-binary-logits z0 y0 (f64-vec-from-list '(1.0 3.0 2.0)) 10))
+           (e1 (ev/eval-binary-logits z1 y1 (f64-vec-from-list '(2.0 1.0 3.0)) 10)))
+      (assert-same-f64 "slice0-ne-bits" (ev/evalsummary-ne e0) (ev/slicemetric-ne (at sl 0)))
+      (assert-same-f64 "slice1-ne-bits" (ev/evalsummary-ne e1) (ev/slicemetric-ne (at sl 1)))
+      (assert-same-f64 "slice0-cal-bits" (ev/evalsummary-cal-ratio e0) (ev/slicemetric-cal-ratio (at sl 0))))
+    ;; Overflow and subnormal groups rescale by their own maxima, within rounding of eval.
+    (let* ((w (f64-vec-from-list '(1e307 5e-324 1e307 5e-324 1e307 5e-324)))
+           (sl (ev/slice-ne-by-group z y w g 2))
+           (e0 (ev/eval-binary-logits z0 y0 (f64-vec-make 3 1e307) 10))
+           (e1 (ev/eval-binary-logits z1 y1 (f64-vec-make 3 5e-324) 10)))
+      (assert-close "slice-overflow-ne" (ev/evalsummary-ne e0) (ev/slicemetric-ne (at sl 0)) 1e-12)
+      (assert-close "slice-subnormal-ne" (ev/evalsummary-ne e1) (ev/slicemetric-ne (at sl 1)) 1e-12)
+      (assert-close "slice-subnormal-cal" (ev/evalsummary-cal-ratio e1)
+        (ev/slicemetric-cal-ratio (at sl 1)) 1e-12)))
+  (let* ((y (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0)))
+         (w (f64-vec-from-list '(1.0 2.0 1.0 2.0 1.0 2.0 1.0 2.0)))
+         (big (ev/fit-platt-calibration
+                (f64-vec-from-list (list 1e30 -1e30 (num/f64-inf) (num/f64-ninf) 1.0 -1.0 0.0 (num/f64-neg-zero)))
+                y w 40))
+         (clamped (ev/fit-platt-calibration
+                    (f64-vec-from-list (list 50.0 -50.0 50.0 -50.0 1.0 -1.0 0.0 (num/f64-neg-zero)))
+                    y w 40))
+         (z2 (f64-vec-from-list '(0.0 0.0))) (y2 (f64-vec-from-list '(0.0 1.0)))
+         (r-ceil (xa-try (lambda () (ev/eval-binary-logits z2 y2 (f64-vec-from-list '(1.0 1.0)) 33554433))))
+         (r-order (xa-try (lambda () (ev/eval-binary-logits z2 y2 (f64-vec-from-list '(-1.0 1.0)) 33554433)))))
+    (assert-same-f64 "platt-clamp-scale" (ev/plattcal-scale clamped) (ev/plattcal-scale big))
+    (assert-same-f64 "platt-clamp-bias" (ev/plattcal-bias clamped) (ev/plattcal-bias big))
+    (assert-true "platt-clamp-iters" (fx= (ev/plattcal-iters clamped) (ev/plattcal-iters big)))
+    (assert-true "eval-bins-ceiling" (and (eq (at r-ceil 0) 'err)
+      (fx= (string-find (str (at r-ceil 1)) "weighted-ece-from-logits:" 0) 0)))
+    (let ((c-nan (ev/fit-platt-calibration (f64-vec-from-list (list (num/f64-nan) 1.0 -1.0))
+                   (f64-vec-from-list '(1.0 1.0 0.0)) (f64-vec-from-list '(1.0 1.0 1.0)) 40))
+          (c-zero (ev/fit-platt-calibration z2 y2 (f64-vec-make 2 0.0) 40)))
+      (assert-true "platt-nan-noop" (and (f64= (ev/plattcal-scale c-nan) 1.0)
+                                         (f64= (ev/plattcal-bias c-nan) 0.0)
+                                         (num/f64-nan-p (ev/plattcal-pre-ne c-nan))))
+      (assert-true "platt-zero-w-noop" (f64= (ev/plattcal-scale c-zero) 1.0)))
+    (assert-true "eval-weight-error-first" (and (eq (at r-order 0) 'err)
+      (fx= (string-find (str (at r-order 1)) "eval-recsys:" 0) 0)))))
+
+;; Large bin counts must not mask bad weights or double live bin storage on a rescale.
+;; Both cases were also run by hand under a 32 MiB hard heap cap (--gc-max-heap 33554432),
+;; where allocating 8,000,000 bins first, or replacing 1,000,000 raw bins, ran out of heap.
+(def test-fused-large-bins-heap () !try
+  (let* ((r (xa-try (lambda () (ev/eval-binary-logits (f64-vec-from-list '(0.0 0.0))
+                        (f64-vec-from-list '(0.0 1.0)) (f64-vec-from-list '(1.0 -1.0)) 8000000))))
+         (s (ev/eval-binary-logits (f64-vec-make 6 0.0) (f64-vec-make 6 1.0)
+              (f64-vec-make 6 1e308) 1000000)))
+    (assert-true "large-bins-bad-weight-error"
+      (and (eq (at r 0) 'err)
+           (equal (str (at r 1)) "eval-recsys: weights must be finite and non-negative")))
+    (assert-same-f64 "large-bins-rescale-ece" 0.5 (ev/evalsummary-ece s))
+    (assert-same-f64 "large-bins-rescale-cal" 0.5 (ev/evalsummary-cal-ratio s))))
+
 (def main () !try
   (test-constant-baseline)
   (test-weighted-auc-and-ne)
@@ -567,4 +786,9 @@
   (test-streaming-windowed-drift-and-edge-cases)
   (test-streaming-causal-and-numerical-hardening)
   (test-subnormal-nonstreaming-parity)
+  (test-fused-exp-clamp-nan-zero)
+  (test-fused-exp-rescaling)
+  (test-fused-exp-bin-boundaries)
+  (test-fused-exp-large-slice-platt)
+  (test-fused-large-bins-heap)
   "M19_EVAL_RECSYS_OK")
