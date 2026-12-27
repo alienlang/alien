@@ -240,6 +240,22 @@
               (skip "wave1_preflight_control_test: host_kvm_pcid" "unavailable without --require-kvm")))))
     (cons (list st1 st2) (and bins-ok tools-ok pcid-ok kvm-ok))))
 
+;; Preserve the child's results and skip reason whenever the KABI suite is incomplete.
+(def- check-kabi () -> sym (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 300 nil
+              (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/test_kabi.aln") ""))
+         (name "offline: test_kabi.aln (entry stubs, ABI locks, policy lookups and FPU state)")
+         (rc (at r 0))
+         (out (s/trim (at r 1)))
+         (lines (s/split-lines out)))
+    (if (and (fx= rc 0) (member "UNIFIED-KABI: PASS" lines))
+      (report t name "")
+      (progn
+        (if (fx> (len out) 0) (print out))
+        (if (and (fx= rc 77) (member "UNIFIED-KABI: PASSED-WITH-SKIPS" lines))
+          (skip name "see test_kabi output above")
+          (report nil name (why r)))))))
+
 ;; Run offline packer self-test (6 peer policies, AOSH1 pos+neg, SIG-HYBRID-1, NEG-1e) and leaf gate.
 (def- check-offline () -> (list sym) (!io !fs-ro !exec)
   (let* ((r1 (sh/exec-timeout 60 nil
@@ -278,12 +294,7 @@
                            (has-sub (at r6 1) "OS-WAVE19C-REGRESS: pass=12 fail=0"))
                       "offline: run_os_wave19c_regress_test.aln (MIR + 12/12 leaf cases)"
                       (if (fx= (at r6 0) 0) "" (why r6))))
-         (r7 (sh/exec-timeout 300 nil
-               (list "build/alien-run" "--lib-dir" "lib" "examples/alien_os/unified_x64/test_kabi.aln") ""))
-         (n7 "offline: test_kabi.aln (entry stub pins, ABI lock mutants, 6539/6539 policy lookups)")
-         (st7 (if (fx= (at r7 0) 77) (skip n7 "cc or objdump not found")
-                (report (and (fx= (at r7 0) 0) (has-sub (at r7 1) "UNIFIED-KABI: PASS")) n7
-                        (if (fx= (at r7 0) 0) "" (why r7))))))
+         (st7 (check-kabi)))
     (list st1 st2 st3 st4 st5 st6 st7)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
@@ -1476,14 +1487,16 @@
      (vec nil req-kvm afs-only work (cat "unexpected extra positional argument: " (car args))))
     (t (parse-cli-loop (cdr args) req-kvm afs-only (car args)))))
 
-;; Print summary and return 0 when zero failures (and zero skips under --require-kvm).
-(def- summarize ((st (list sym)) (req-kvm bool)) -> i64 !io
-  (let ((np (tally st 'pass))
-        (nf (tally st 'fail))
-        (ns (tally st 'skip)))
-    (progn
-      (print (cat "CAPSTONE-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns)))
-      (if (and (fx= nf 0) (or (not req-kvm) (fx= ns 0))) 0 1))))
+;; Print the aggregate status and fail on skips in strict runs.
+(def- summarize ((st (list sym)) (req-kvm bool)) -> i64 (!io !exec)
+  (let* ((np (tally st 'pass))
+         (nf (tally st 'fail))
+         (ns (tally st 'skip))
+         (strict (or req-kvm (equal (sh/getenv "ALIEN_NO_SKIP") "1")))
+         (ok (and (fx= nf 0) (or (not strict) (fx= ns 0))))
+         (status (cond ((not ok) "FAILED") ((fx> ns 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+    (print (cat "CAPSTONE-TEST SUMMARY: pass=" (str np) " fail=" (str nf) " skip=" (str ns) " " status))
+    (if ok 0 1)))
 
 ;; Run the live KVM suite inside workdir after build_unified.aln succeeds (afs-only runs release hygiene + all 19 afs: checks).
 (def- run-kvm-suite ((work str) (afs-only bool)) -> (list sym) (!io !fs !fs-ro !exec !try)

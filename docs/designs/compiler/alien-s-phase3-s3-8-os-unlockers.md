@@ -697,6 +697,12 @@ leaves on its context-switch path.
 - All other checks stay: length, 64-byte alignment, component mask, header words, and `MXCSR` bits.
 - **Preconditions:** all CPUs report the same features, and `XCR0` does not change after the probe.
 - Flat `--out-bin` images have no writable data and keep the S3-6 behavior.
+- **The unified kernel now uses this.** Its boot CPU probes once, after it sets `XCR0` and checks the save
+  size, and every CPU gets the same `CR4` and `XCR0` from that code. A CPU without a component would fault
+  on its own `XSETBV`, so it does not need a profile of its own. The FXSAVE fallback lives in a second
+  module, though. The probe traps when XSAVE or OSXSAVE is missing, and a transfer in the probe's module
+  traps until the probe has run, so one module would break exactly the CPUs the fallback serves. A kernel
+  that wants to keep both paths together needs a probe that records "no XSAVE" instead of trapping.
 
 ### 6.2 NEON State
 

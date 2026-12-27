@@ -17,13 +17,15 @@
   ;; Functions (+37..+71):
   ;; +37=memcpy +38=uart_write +39=kc6_leaf_call +40=kc6_tri_call +41=fs_kern_init_ctx
   ;; +42=fs_kern_init_kpa +43=kc7_kern_step +44=kc7_shell_kern +45=uk_in8 +46=uk_out8
-  ;; +47=uk_rdtsc +48=uk_rdmsr +49=uk_wrmsr +50=spin_lock +51=fpu_save_area +52=fpu_restore_area
+  ;; +47=uk_rdtsc +48=uk_rdmsr +49=uk_wrmsr +50=spin_lock +51=fpu_xsave_area +52=fpu_xrstor_area
   ;; +53=fs_cstr_len +54=sched_tick +55=sched_fault +56=tlb_ack +57=ipi_send
   ;; +58=kdom_dir +59=kdev_dir +60=capstone_boot_stage1 +61=capstone_timer_tick
   ;; +62=domain_fault +63=poweroff +64=panic +65=shell_loop +66=cpu_id
   ;; +67=stage_spawn +68=dom_spawn +69=dom_user_word +70=dom_pt +71=upt_map
   ;; +72=tlb_unmap +73=tlb_shoot +74=tlb_wait +75=cap_check +76=kpool_op
   ;; ISRs (+77..+107): isr_other, isr_0..21, isr_48, isr_64, isr_65, isr_80..83, isr_255
+  ;; FPU (+108..+110): fpu_probe, fpu_fxsave_area, fpu_fxrstor_area (the Typed Alien-S leaves
+  ;; in fpu_state_xsave.als and fpu_state_fxsave.als, linked into k_kernel.o with this object)
   (def- kern-exts () -> (list (pair str bool))
     (a/ext-pairs
       (list "kctl" "st" "mbox" "doms" "percpu" "caps_all" "objs" "gdt" "tss" "idt"
@@ -34,15 +36,15 @@
             "ist_stacks" "rsp0_stacks" "img_bench" "img_bench_end")
       (list "syscall_entry" "memcpy" "uart_write" "kc6_leaf_call" "kc6_tri_call"
             "fs_kern_init_ctx" "fs_kern_init_kpa" "kc7_kern_step" "kc7_shell_kern" "uk_in8"
-            "uk_out8" "uk_rdtsc" "uk_rdmsr" "uk_wrmsr" "spin_lock" "fpu_save_area"
-            "fpu_restore_area" "fs_cstr_len" "sched_tick" "sched_fault" "tlb_ack" "ipi_send"
+            "uk_out8" "uk_rdtsc" "uk_rdmsr" "uk_wrmsr" "spin_lock" "fpu_xsave_area"
+            "fpu_xrstor_area" "fs_cstr_len" "sched_tick" "sched_fault" "tlb_ack" "ipi_send"
             "kdom_dir" "kdev_dir" "capstone_boot_stage1" "capstone_timer_tick" "domain_fault"
             "poweroff" "panic" "shell_loop" "cpu_id" "stage_spawn" "dom_spawn" "dom_user_word"
             "dom_pt" "upt_map" "tlb_unmap" "tlb_shoot" "tlb_wait" "cap_check" "kpool_op"
             "isr_other" "isr_0" "isr_1" "isr_2" "isr_3" "isr_4" "isr_5" "isr_6" "isr_7" "isr_8"
             "isr_9" "isr_10" "isr_11" "isr_12" "isr_13" "isr_14" "isr_15" "isr_16" "isr_17"
             "isr_18" "isr_19" "isr_20" "isr_21" "isr_48" "isr_64" "isr_65" "isr_80" "isr_81"
-            "isr_82" "isr_83" "isr_255")))
+            "isr_82" "isr_83" "isr_255" "fpu_probe" "fpu_fxsave_area" "fpu_fxrstor_area")))
 
   ;; Emit emit_fmt(kind, a, alen, b, blen, hdr, hlen).
   (def- emit-fmt-fn ((eb i64)) -> (list any)
@@ -172,7 +174,8 @@
           (a/x-pop (a/R15)) (a/x-pop (a/R14)) (a/x-pop (a/R13))
           (a/x-pop (a/R12)) (a/x-pop (a/RBP)) (a/x-pop (a/RBX)) (a/x-ret)))))
 
-  ;; Actions 1 (I/O, TSC, MSR, CPUID), 2 (CR0/2/3/4, INVLPG, XGETBV/XSETBV, HLT, LGDT/LTR/LIDT, GS), 3 (locks/FPU).
+  ;; Actions 1 (I/O, TSC, MSR, CPUID), 2 (CR0/2/3/4, INVLPG, XGETBV/XSETBV, HLT, LGDT/LTR/LIDT, GS),
+  ;; 3 (locks, FPU switch and probe, flag leaks).
   (def- kern-act123 ((eb i64)) -> (list any)
     (list
       (a/lbl "act1")
@@ -265,16 +268,30 @@
       (a/x-cmp-rr (a/RAX) (a/RCX)) (a/x-je "loop")
       (a/x-test-rr (a/RAX) (a/RAX)) (a/x-js "a3_3r")
       (a/x-shl-ri (a/RAX) 12) (a/x-lea-rip (a/RDI) (fx+ eb 21) 0) (a/x-add-rr (a/RDI) (a/RAX))
-      (a/x-ld32-rip (a/RSI) (fx+ eb 17) 24) (a/x-call-sym (fx+ eb 51))
+      ;; The area goes to the Typed Alien-S leaf as a 4 KiB slice. kglob+24 is xsave_mode and
+      ;; kglob+32 is the XCR0 the kernel installed, which is also the component mask, because
+      ;; the CPU intersects the old all-ones mask with XCR0 anyway. fpu_area is 64-byte aligned
+      ;; and every domain sits 4 KiB further on, so the leaves' alignment guards hold here.
+      (a/x-mov-imm (a/RSI) 4096)
+      (a/x-ld32-rip (a/RAX) (fx+ eb 17) 24) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "a3_3s_fx")
+      (a/x-ld64-rip (a/RDX) (fx+ eb 17) 32) (a/x-call-sym (fx+ eb 51)) (a/x-jmp "a3_3r")
+      (a/lbl "a3_3s_fx") (a/x-call-sym (fx+ eb 109))
       (a/lbl "a3_3r")
       (a/x-ld64 (a/RAX) (a/R13) 16) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-js "loop")
       (a/x-shl-ri (a/RAX) 12) (a/x-lea-rip (a/RDI) (fx+ eb 21) 0) (a/x-add-rr (a/RDI) (a/RAX))
-      (a/x-ld32-rip (a/RSI) (fx+ eb 17) 24) (a/x-call-sym (fx+ eb 52)) (a/x-jmp "loop")
-      (a/lbl "a3_4") (a/x-cmp-ri (a/RAX) 4) (a/x-jne "a3_fl")
+      (a/x-mov-imm (a/RSI) 4096)
+      (a/x-ld32-rip (a/RAX) (fx+ eb 17) 24) (a/x-test-rr (a/RAX) (a/RAX)) (a/x-je "a3_3r_fx")
+      (a/x-ld64-rip (a/RDX) (fx+ eb 17) 32) (a/x-call-sym (fx+ eb 52)) (a/x-jmp "loop")
+      (a/lbl "a3_3r_fx") (a/x-call-sym (fx+ eb 110)) (a/x-jmp "loop")
+      (a/lbl "a3_4") (a/x-cmp-ri (a/RAX) 4) (a/x-jne "a3_6")
       (a/x-ld64 (a/RAX) (a/R13) 8) (a/x-imul-rri (a/RAX) (a/RAX) 1256)
       (a/x-lea-rip (a/RDX) (fx+ eb 3) 0) (a/x-add-rr (a/RDX) (a/RAX))
       (a/x-ld64 (a/RCX) (a/R13) 16) (a/x-mov-imm (a/RAX) 1) (a/x-shl-cl (a/RAX))
       (a/x-lock-or32 (a/RDX) 104 (a/RAX)) (a/x-jmp "loop")
+      ;; c[0] == 6 caches the FPU profile; cpu_init asks for it once, on the boot CPU, after it
+      ;; has set XCR0 and checked the save size. c[0] == 5 and anything else reads flag_leaks.
+      (a/lbl "a3_6") (a/x-cmp-ri (a/RAX) 6) (a/x-jne "a3_fl")
+      (a/x-call-sym (fx+ eb 108)) (a/x-jmp "loop")
       (a/lbl "a3_fl")
       (a/x-test-rr (a/RBX) (a/RBX)) (a/x-je "a3_fl2")
       (a/x-ld64-rip (a/RAX) (fx+ eb 4) 232) (a/x-st64 (a/R12) 992 (a/RAX))
@@ -512,8 +529,8 @@
             (vec "g_s1_par_ctx" 3 330232 8) (vec "sched_lock" 3 330240 4)
             (vec "print_lock" 3 330244 4))))
 
-  ;; Emit k_kernel.o exporting emit_fmt, kern_exec, scalar helpers, and Ring-0 kernel .bss state
-  ;; (0 SIMD/x87, 0 red-zone).
+  ;; Emit x64_kern.o exporting emit_fmt, kern_exec, scalar helpers, and Ring-0 kernel .bss state
+  ;; (0 SIMD/x87, 0 red-zone). The build links it with the FPU state leaves into k_kernel.o.
   (def emit-kern-obj ((out-path str)) -> bool !fs
     (let* ((defs (kern-bss-defs))
            (eb 10)

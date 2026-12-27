@@ -2,15 +2,15 @@
 ;;; irreducible hardware entry stubs of unified_x64 (0 assembler inputs):
 ;;;   entry.o:       Xen PVH 32-bit entry, the real-mode AP trampoline, the uniform 22-quadword trap
 ;;;                  frame stubs (SWAPGS decided by the entry and exit CS), the SYSCALL entry with its
-;;;                  SYSRETQ fast path (non-canonical RCX falls back to IRETQ), the fatal NMI/#MC paths
-;;;                  and the per-domain XSAVE/FXSAVE helpers.
+;;;                  SYSRETQ fast path (non-canonical RCX falls back to IRETQ) and the fatal NMI/#MC paths.
 ;;;   user_start.o:  Ring-3 entry of every unified test program.
 ;;;   user_fpu.o:    the live XMM/YMM/x87 preemption stress kernel.
 ;;;   user_images.o: the in-memory image table of SYS_DOMAIN_SPAWN.
 ;;;   x64_r3_bench.o: the CPL=3 SYS_KEYSTORE_OP benchmark stub that the test kernels copy to a user page.
 ;;; Typed Alien-S cannot express these yet: it has no 16/32-bit code, no context-switching trap frame
-;;; (hw-isr frames are read-only), no SYSCALL entry attribute, no GS-independent NMI/#MC stub, and
-;;; its fpu-state-transfer leaves must re-run CPUID (a VM exit) on every context switch.
+;;; (hw-isr frames are read-only), no SYSCALL entry attribute and no GS-independent NMI/#MC stub. The
+;;; per-domain FPU state transfer used to sit here too, but it now lives in fpu_state_xsave.als and
+;;; fpu_state_fxsave.als, because the cached CPU profile keeps CPUID off the context-switch path.
 
 (module x64_entry_emit
   (import x64_asm_lib :as a)
@@ -67,7 +67,7 @@
     (append '(("boot32" . 5) ("boot_info" . 2) ("kernel_pml4" . 3) ("kernel_pdpt" . 3) ("kernel_pd" . 3)
               ("kernel_pd_mmio" . 3) ("kstack_top0" . 3) ("ap64" . 5) ("kstacks" . 3)
               ("ap_tramp_start" . 6) ("isr_1" . 1) ("isr_2" . 1) ("isr_18" . 1) ("isr_other" . 1)
-              ("syscall_entry" . 1) ("fpu_save_area" . 1) ("fpu_restore_area" . 1)
+              ("syscall_entry" . 1)
               ("kernel_main" . 0) ("ap_main" . 0) ("trap_dispatch" . 0) ("syscall_dispatch" . 0))
             (isr-syms (isr-vecs) nil)))
 
@@ -277,15 +277,6 @@
             (a/x-ld64 (a/RSP) (a/RSP) 24)                ;; user RSP
             (i-swapgs) (i-sysretq))))
 
-  ;; One 64-byte aligned per-domain area transfer; ESI = 1 selects XSAVE/XRSTOR of every enabled
-  ;; component (`xop`), 0 selects FXSAVE/FXRSTOR (`fop`).
-  (def- fpu-xfer ((nm str) (xop i64) (fop i64)) -> (list any)
-    (let ((l (cat nm "_fx")))
-      (list (a/lbl nm) (i-test32 (a/RSI)) (a/x-br 4 l)
-            (i-mov-eax 4294967295) (i-mov-edx 4294967295)
-            (a/bs (list 72 15 174 xop)) (a/x-ret)
-            (a/lbl l) (a/bs (list 72 15 174 fop)) (a/x-ret))))
-
   ;; The complete .text stream of entry.o.
   (def- entry-text ((sx (map str i64))) -> (list any)
     (a/x-concat
@@ -295,9 +286,7 @@
             (isr-stubs (isr-vecs) nil)
             (list (a/lbl "isr_other") (i-push-i8 0) (push-vec 256) (a/x-br -1 "trap_common"))
             (trap-common sx)
-            (syscall-entry sx)
-            (fpu-xfer "fpu_save_area" 39 7)
-            (fpu-xfer "fpu_restore_area" 47 15))))
+            (syscall-entry sx))))
 
   ;; Boot GDT, its pseudo-descriptor, the saved hvm_start_info pointer and the rejection message.
   (def- entry-data ((sx (map str i64))) -> (list any)

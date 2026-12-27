@@ -767,7 +767,9 @@
           "x64_kdom_fsm.o" "x64_kks_fsm.o" "x64_kks_fsm_test.o"
           "x64_knb_fsm.o" "x64_knb_fsm_test.o" "x64_r3_bench.o"
           "k_knetbroker_c.o" "k_knetbroker_c_test.o"
-          "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o")))
+          "k_kcapstone_c_test.o" "k_kcapstone_c_pq_test.o"
+          "x64_kern.o" "fpu-state-xsave.o" "fpu-state-xsave.mir"
+          "fpu-state-fxsave.o" "fpu-state-fxsave.mir")))
 
 ;; Read and newline-concatenate each source filename under `unified_x64/` in O(N).
 (def- read-src-files-loop ((names (list str)) (acc (list str))) -> str !fs-ro
@@ -1518,7 +1520,10 @@
                  "capstone-nb-test-leaves" "capstone-kcore-leaves" "capstone-kcap-leaves"
                  "capstone-kcap-test-leaves"))
          (kcore/emit-kcore-shims-obj (cat work "/x64_kcore_shims.o"))
-         (kern/emit-kern-obj (cat work "/k_kernel.o"))
+         (kern/emit-kern-obj (cat work "/x64_kern.o"))
+         ;; The emitter object goes first, so its .bss keeps the offsets x64_kern_emit.aln
+         ;; assigns and the FPU profile words land behind the kernel state.
+         (link-reloc work ld (list "x64_kern.o" "fpu-state-xsave.o" "fpu-state-fxsave.o") "k_kernel.o")
          (kdev/emit-kdev-obj (cat work "/k_kdev.o"))
          (kdev/emit-kdev-obj (cat work "/k_kdev_test.o"))
          (kdom/emit-kdom-obj (cat work "/x64_kdom_fsm.o"))
@@ -2208,6 +2213,25 @@
 (def- build-typed-s-mods ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
   (build-typed-s-loop work (typed-s-specs) req-simd))
 
+;; Compile one x86-64-only FPU state module, verify its MIR and object a second time, and hold it to
+;; the outer-kernel zero-SIMD policy, which allows the state-transfer instructions and nothing else.
+(def- build-fpu-state-one ((work str) (src-name str) (stem str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (let ((o (cat work "/" stem ".o")) (mir (cat work "/" stem ".mir")))
+    (and (run-ok (list "build/alien" "--alien-s" "-O2" "--verify-ir" "--trap-mode" "inline" "--target"
+                       "x86-64-none" "--allow-priv-isa" "--file" (src src-name) "--out-obj" o "--emit-mir" mir)
+                 120)
+         (run-ok (list "build/alien-ir-verify" "--strict-unpriv" "--allow-priv-isa" "--target" "x86-64-none"
+                       "--air-file" mir "--obj-file" o)
+                 120)
+         (check-zero-simd-target o "" "kernel" nil req-simd))))
+
+;; The per-domain FPU state transfer, as two modules because the cached probe traps on a CPU
+;; without XSAVE and would take the FXSAVE fallback down with it. There is no AArch64 build of
+;; either file: the forms are x86-64 instructions, and the AArch64 kernel traps EL0 FP instead.
+(def- build-fpu-state ((work str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
+  (and (build-fpu-state-one work "fpu_state_xsave.als" "fpu-state-xsave" req-simd)
+       (build-fpu-state-one work "fpu_state_fxsave.als" "fpu-state-fxsave" req-simd)))
+
 ;; Clears every stale output first (including stale or unverified pq_leaf/), skips (exit 77) only on a missing
 ;; prerequisite, and cleans partial outputs (including pq_leaf/) again when any build, emission or gate fails.
 (def- build-clean ((work str) (pq-stage1 bool) (req-simd bool)) -> i64 (!fs-ro !fs !io !exec)
@@ -2243,6 +2267,7 @@
                     120)
             (check-zero-simd-target (cat work "/capstone-fs-cabi.o") "" "fs.cabi" t req-simd)
             (build-typed-s-mods work req-simd)
+            (build-fpu-state work req-simd)
             (check-leaf-layouts work (abi/leaf-layout-index) (typed-s-specs) 0 0)
             (build-abi-headers work)
             (run-ok (list "build/alien-run" "--lib-dir" "lib" "tools/os_capstone_pack.aln"
