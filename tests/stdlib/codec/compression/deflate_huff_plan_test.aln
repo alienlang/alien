@@ -1,0 +1,131 @@
+;;; Pure-Alien (--strict-types --caps none) checks of the DEFLATE block planner and token serializers in deflate_huff.
+;;; Covers pinned plans and code tables over skewed histograms (length limits, wide counts, radix pass limits, 0/1-symbol
+;;; alphabets, stale match counts), the token tally against a plain count, serialized token blocks and zero-range! limits.
+
+(import deflate :as z)
+(import deflate_huff :as h)
+(import result :as res)
+
+;; Next state of the 31-bit test LCG.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; FNV-1a style digest of w[i..e) from a.
+(def- dig ((w &i32-vec) (i i64) (e i64) (a i64)) -> i64
+  (if (fx>= i e) a
+    (dig w (fx+ i 1) e (fxand (fx* (fxxor a (fxand (i32-vec-ref w i) 4294967295)) 16777619) 4294967295))))
+
+;; Fills the histogram w[16..331] with one of six shapes, where about p in 256 symbols are unused.
+(def- fill ((w !i32-vec) (i i64) (x i64) (shape i64) (p i64)) -> !i32-vec
+  (if (fx>= i 332) w
+    (let* ((y (rnd x)) (q (fxand (fxshr y 9) 255)) (r (fxand (fxshr y 17) 255))
+           (v (cond ((fx= i 272) 1) ((fx< q p) 0) ((fx= shape 0) (fxand r 31)) ((fx= shape 1) (fxshl 1 (fxand r 15)))
+                    ((fx= shape 2) (fxshl 1 (fx/ r 13))) ((fx= shape 3) (fxand (fxshr y 11) 262143))
+                    ((fx= shape 4) (fxshr 1048576 (fxand r 31))) (t (fxand (fxshr y 20) 1)))))
+      (fill (i32-vec-set w i v) (fx+ i 1) y shape p))))
+
+;; Digest of everything a finished plan in w hands to a serializer: mode, sizes, cost, code tables and header items.
+(def- plan-dig ((w &i32-vec) (raw-all bool) (a i64)) -> i64
+  (let ((mode (fxand (i32-vec-ref w 5) 3)) (a1 (dig w 10 15 (dig w 5 6 a))))
+    (cond ((fx= mode 0) a1)
+          ((fx= mode 1) (dig w 336 655 a1))
+          (t (let* ((a2 (dig w 336 (fx+ 336 (i32-vec-ref w 6)) (dig w 6 10 a1)))
+                    (a3 (if raw-all (dig w 15 16 a2) (dig w 624 655 a2))))
+               (dig w 1296 (fx+ 1296 (i32-vec-ref w 9)) (dig w 1664 1683 (dig w 1616 1635 a3))))))))
+
+;; Digest of n plans over pseudo-random histograms. A quarter are raw-byte plans, whose match counts must not matter.
+(def- plans ((n i64) (x i64) (w !i32-vec) (a i64)) -> i64
+  (if (fx<= n 0) a
+    (let* ((y (rnd x)) (raw-all (fx= (fxand (fxshr y 25) 3) 0)) (raw (fx+ 1 (fxand (rnd y) 1048575)))
+           ((w1 !i32-vec) (h/huff-plan-tallied-u8! (fill w 16 y (fx/ (fxand (fxshr y 8) 255) 43) (fxand (fxshr y 16) 255))
+                                                   100 0 raw raw-all t))
+           (b (plan-dig w1 raw-all a)))
+      (plans (fx- n 1) y w1 b))))
+
+;; Digest of one plan where a third of the symbols count top, a third count 1 and the rest are unused. That leaves over 32
+;; used symbols, so they go through the radix sort, and top alone decides how many passes it needs.
+(def- radix-dig ((top i64)) -> i64
+  (plan-dig (h/huff-plan-tallied-u8! (radix-fill (i32-vec-make 4608 0) 16 top) 100 0 100000000 nil t) nil 2166136261))
+
+;; Fills w[i..331] in turn with top, 1 and 0.
+(def- radix-fill ((w !i32-vec) (i i64) (top i64)) -> !i32-vec
+  (if (fx>= i 332) w
+    (let ((k (fxmod i 3))) (radix-fill (i32-vec-set w i (if (fx= k 0) top (if (fx= k 1) 1 0))) (fx+ i 1) top))))
+
+;; Counts tokens w[4608+i..4608+ns) into w[16..331] one at a time.
+(def- count-toks! ((w !i32-vec) (i i64) (ns i64)) -> !i32-vec
+  (if (fx>= i ns) w
+    (let* ((v (i32-vec-ref w (fx+ 4608 i))) (p (if (fx< v 0) (fx+ 16 (fxand (fxshr v 23) 511)) (fx+ 16 v)))
+           ((w1 !i32-vec) (i32-vec-set w p (fx+ (i32-vec-ref w p) 1))) (q (fx+ 302 (fxand (fxshr v 13) 31))))
+      (count-toks! (if (fx< v 0) (i32-vec-set w1 q (fx+ (i32-vec-ref w1 q) 1)) w1) (fx+ i 1) ns))))
+
+;; Copies ln bytes from distance d at out[o..], overlap included.
+(def- copy-match! ((out !u8-vec) (o i64) (d i64) (ln i64)) -> !u8-vec
+  (if (fx<= ln 0) out
+    (let ((b (u8-vec-ref out (fx- o d)))) (copy-match! (u8-vec-set out o b) (fx+ o 1) d (fx- ln 1)))))
+
+;; Plans and serializes the ns tokens at w[4608..]. True when they plan like a plain count of them and inflate back to
+;; out[0..o), the bytes they stand for.
+(def- toks-back ((w !i32-vec) (ns i64) (out !u8-vec) (o i64)) -> bool
+  (let* (((w1 !i32-vec) (h/huff-plan-u8! "" w ns 0 o nil t))
+         (a (plan-dig w1 nil 0))
+         ((e !u8-vec) (h/emit-planned-u8! "" w1 (u8-vec-make 64 0) 0 0 0))
+         (n (h/u8-written e))
+         ((w2 !i32-vec) (h/huff-plan-tallied-u8! (count-toks! (h/zero-range! w1 16 332) 0 ns) ns 0 o nil t)))
+    (and (fx= a (plan-dig w2 nil 0)) (equal (z/deflate-decompress (h/tvec->str e n)) (res/Ok (h/tvec->str out o))))))
+
+;; Checks ns random tokens with toks-back. A quarter are matches, and literals are skewed towards small values.
+(def- toks-go ((w !i32-vec) (i i64) (ns i64) (x i64) (out !u8-vec) (o i64)) -> bool
+  (if (fx>= i ns) (toks-back w ns out o)
+    (let* ((y (rnd x)) (y1 (rnd y)) (r (fxand (fxshr y 12) 255)))
+      (if (and (fx> o 0) (fx= (fxand r 3) 0))
+        (let* ((ln (fx+ 3 (fxand (fxshr y1 9) 255))) (far (h/imin o 32768)) (z (fxshr y1 12)) (d (fx+ 1 (fx- z (fx* far (fx/ z far))))))
+          (toks-go (i32-vec-set w (fx+ 4608 i) (h/match-sym-u8 ln d)) (fx+ i 1) ns y1 (copy-match! out o d ln) (fx+ o ln)))
+        (let ((b (fxshr r (fxand (fxshr y1 14) 7))))
+          (toks-go (i32-vec-set w (fx+ 4608 i) b) (fx+ i 1) ns y1 (u8-vec-set out o b) (fx+ o 1)))))))
+
+;; toks-go from an empty workspace.
+(def- toks-ok ((ns i64) (seed i64)) -> bool
+  (toks-go (i32-vec-make 65536 0) 0 ns seed (u8-vec-make 4194304 0) 0))
+
+;; Checks 30000 literals with toks-back, where byte b is half as common as b - 1 except that the eight bytes at p occur
+;; once. Those get codes of about 15 bits, so four of them only fit in one store after few enough pending bits.
+(def- rare-go ((w !i32-vec) (i i64) (p i64) (x i64) (out !u8-vec)) -> bool
+  (if (fx>= i 30000) (toks-back w 30000 out 30000)
+    (let* ((y (rnd x)) (k (fx- i p)) (b (if (and (fx>= k 0) (fx< k 8)) (fx+ 200 k) (i64-ctz (fxor (fxshr y 8) 16384)))))
+      (rare-go (i32-vec-set w (fx+ 4608 i) b) (fx+ i 1) p y (u8-vec-set out i b)))))
+
+;; True when rare-go holds for the rare bytes at p..19, which moves them over the pending bit counts.
+(def- rare-ok ((p i64)) -> bool
+  (or (fx>= p 20) (and (rare-go (i32-vec-make 40000 0) 0 (fx+ 10000 p) 7 (u8-vec-make 30000 0)) (rare-ok (fx+ p 1)))))
+
+;; Four slots of 7 after zero-range! over [i, end), as one decimal number.
+(def- zeroed ((i i64) (end i64)) -> i64
+  (let (((w !i32-vec) (h/zero-range! (i32-vec-make 4 7) i end)))
+    (fx+ (fx* 1000 (i32-vec-ref w 0)) (fx+ (fx* 100 (i32-vec-ref w 1)) (fx+ (fx* 10 (i32-vec-ref w 2)) (i32-vec-ref w 3))))))
+
+;; Appends lbl to fails unless ok.
+(def- check ((lbl str) (ok bool) (fails str)) -> str (if ok fails (cat fails " " lbl)))
+
+;; Runs every check and names the failed ones.
+(def main () -> str
+  (let ((fails (->> ""
+                 (check "plans-1" (fx= (plans 3000 1 (i32-vec-make 4608 0) 2166136261) 2899832812))
+                 (check "plans-2" (fx= (plans 3000 977 (i32-vec-make 4608 0) 2166136261) 3637245188))
+                 (check "radix-255" (fx= (radix-dig 255) 178893268))
+                 (check "radix-256" (fx= (radix-dig 256) 1387610803))
+                 (check "radix-65535" (fx= (radix-dig 65535) 453392596))
+                 (check "radix-65536" (fx= (radix-dig 65536) 3391993267))
+                 (check "radix-65537" (fx= (radix-dig 65537) 1159731986))
+                 (check "toks-1" (toks-ok 1 5))
+                 (check "toks-3" (toks-ok 3 5))
+                 (check "toks-4" (toks-ok 4 5))
+                 (check "toks-7" (toks-ok 7 5))
+                 (check "toks-6001" (toks-ok 6001 12))
+                 (check "toks-20003" (toks-ok 20003 17))
+                 (check "rare" (rare-ok 0))
+                 (check "zero-range" (fx= (zeroed 1 3) 7007))
+                 (check "zero-range-all" (fx= (zeroed 0 4) 0))
+                 (check "zero-range-end" (fx= (zeroed 1 5) 7777))
+                 (check "zero-range-start" (fx= (zeroed -1 2) 7777))
+                 (check "zero-range-empty" (fx= (zeroed 3 1) 7777)))))
+    (if (fx= (len fails) 0) "ALL_TESTS_PASSED 19" (cat "FAIL:" fails))))

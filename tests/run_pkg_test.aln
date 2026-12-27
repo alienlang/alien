@@ -4360,6 +4360,9 @@
       (rat run-pure-wasm32-compact "deflate_w7u" "tests/stdlib/codec/compression/deflate_w7u_test.aln")
       (ra run-modes "deflate_r2 --strict-types --caps none" "tests/stdlib/codec/compression/deflate_r2_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-wasm32-compact "deflate_r2" "tests/stdlib/codec/compression/deflate_r2_test.aln")
+      (ra run-modes "deflate_huff_plan --strict-types --caps none" "tests/stdlib/codec/compression/deflate_huff_plan_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "deflate_huff_plan" "tests/stdlib/codec/compression/deflate_huff_plan_test.aln")
+      (rat run-pure-wasm32-compact "deflate_huff_plan" "tests/stdlib/codec/compression/deflate_huff_plan_test.aln")
       (rat run-pdf-compiles ("deflate_stream"))
       (ra run-modes "deflate_stream --strict-types --caps none" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-peak-live-cases-rt "deflate_stream bounded copy-volume (32k 1B stored + interleaved)" "tests/stdlib/codec/compression/deflate_stream_test.aln" strict
