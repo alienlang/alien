@@ -3,11 +3,12 @@
 ;;; mutator watchdogs, and livec worker init/timeout/error handling.
 
 (module game.site_gen_remote
+  (import game.site_gen :as site)
   (export gen-live-remote-html)
 
   ;; Emit Live Remote page section 1/2.
   (def- remote-part1 () -> str
-    (cat "<!doctype html>\n"
+    (site/site-cat "<!doctype html>\n"
          "<html lang=\"en\">\n"
          "<head>\n"
          "  <meta charset=\"utf-8\" />\n"
@@ -100,7 +101,7 @@
 
   ;; Emit Live Remote page section 2/2.
   (def- remote-part2 () -> str
-    (cat "        curWorker.onmessage = (ev) => {\n"
+    (site/site-cat "        curWorker.onmessage = (ev) => {\n"
          "          if (curWorker !== mutWorker) return;\n"
          "          const m = ev.data || {};\n"
          "          if (m.type === 'init_ok') { clearTimeout(initTimer); mutReady = true; resolve(); }\n"
@@ -170,4 +171,4 @@
 
   ;; Generate Live Remote HTML page (build/games-site/live-remote/index.html).
   (def gen-live-remote-html () -> str
-    (cat (remote-part1) (remote-part2))))
+    (site/site-cat (remote-part1) (remote-part2))))

@@ -3,11 +3,12 @@
 ;;; epoch-gated livec worker handshake, and textarea-safe keyboard routing.
 
 (module game.site_gen_saucer
+  (import game.site_gen :as site)
   (export gen-saucer-breaker-html)
 
   ;; Emit Saucer Breaker page section 1/3.
   (def- saucer-part1 () -> str
-    (cat "<!doctype html>\n"
+    (site/site-cat "<!doctype html>\n"
          "<html lang=\"en\">\n"
          "<head>\n"
          "  <meta charset=\"utf-8\" />\n"
@@ -100,7 +101,7 @@
 
   ;; Emit Saucer Breaker page section 2/3.
   (def- saucer-part2 () -> str
-    (cat "        const res = await new Promise((resolve, reject) => {\n"
+    (site/site-cat "        const res = await new Promise((resolve, reject) => {\n"
          "          const prev = w.onmessage, prevErr = w.onerror;\n"
          "          const timer = setTimeout(() => { dropWorker(w); reject(new Error('Watchdog 100 ms exceeded (worker cancelled)')); }, 100);\n"
          "          w.onerror = (e) => { clearTimeout(timer); if (prevErr) prevErr(e); reject(new Error((e && e.message) || 'worker error')); };\n"
@@ -193,7 +194,7 @@
 
   ;; Emit Saucer Breaker page section 3/3.
   (def- saucer-part3 () -> str
-    (cat "            statGen.textContent = String(Math.round(tel[19])); worldBtns.forEach((b, i) => b.classList.toggle('active', i === wi));\n"
+    (site/site-cat "            statGen.textContent = String(Math.round(tel[19])); worldBtns.forEach((b, i) => b.classList.toggle('active', i === wi));\n"
          "          }\n"
          "        }\n"
          "      }\n"
@@ -206,4 +207,4 @@
 
   ;; Generate Saucer Breaker HTML page (build/games-site/saucer_breaker/index.html).
   (def gen-saucer-breaker-html () -> str
-    (cat (saucer-part1) (saucer-part2) (saucer-part3))))
+    (site/site-cat (saucer-part1) (saucer-part2) (saucer-part3))))

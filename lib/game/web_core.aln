@@ -17,23 +17,18 @@
   (def wc-rb-target ((confirmed i64) (current i64) (mispred i64)) -> i64
     (rb/rb-clamp-rollback-target current confirmed mispred))
 
-  ;; Compute 32-bit FNV-1a hash over byte string s[i..n) using exact 32-bit shift-add multiply.
+  ;; Compute 32-bit FNV-1a hash over byte string s[i..n) with a 32-bit mask after each multiply.
   (def- fnv1a-loop ((s str) (i i64) (n i64) (h i64)) -> i64
     (if (fx>= i n)
-      (fxand h 4294967295)
+      h
       (let* ((x (fxxor h (byte s i)))
-             (nh (fxand (fx+ (fxshl (fxand x 255) 24) (fx* x 403)) 4294967295)))
+             (nh (fxand (fx* x 16777619) 4294967295)))
         (fnv1a-loop s (fx+ i 1) n nh))))
 
   ;; Compute 32-bit FNV-1a hash of byte string s (0 on empty string).
   (def wc-fnv1a-32 ((s str)) -> i64
     (let ((n (len s)))
-      (if (fx<= n 0) 0 (fnv1a-loop s 0 n 2166136261))))
-
-  ;; Read unsigned 32-bit little-endian integer at s[off..off+4).
-  (def- rd-u32 ((s str) (off i64)) -> i64
-    (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
-          (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+      (if (fx= n 0) 0 (fnv1a-loop s 0 n 2166136261))))
 
   ;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid. Delegates to Lean-verified lib/game/agdl_frame.aln (G-P2).
   (def wc-agdl-rec-bytes ((hdr i64)) -> i64
@@ -67,10 +62,9 @@
 
   ;; Check IEEE-754 binary32 bit pattern for finiteness (and >= 0.0 when nonneg? is true).
   (def wc-f32-bits-ok? ((bits i64) (nonneg? bool)) -> bool
-    (let* ((exp (fxand (fxshr bits 23) 255))
-           (mag (fxand bits 2147483647)))
-      (and (not (fx= exp 255))
-           (or (not nonneg?) (fx= (fxand (fxshr bits 31) 1) 0) (fx= mag 0)))))
+    (let ((mag (fxand bits 2147483647)))
+      (and (fx< mag 2139095040)
+           (or (not nonneg?) (fx= (fxand bits 2147483648) 0) (fx= mag 0)))))
 
   ;; Check slots k=1..6 of an AGDL command record in string s against wc-agdl-cmd-mask.
   (def- check-str-slots ((s str) (off i64) (mask i64) (k i64)) -> bool
@@ -79,7 +73,7 @@
       (let* ((bit (fxshl 1 k))
              (need-fin (not (fx= (fxand mask bit) 0)))
              (need-nn (not (fx= (fxand mask (fxshl bit 8)) 0))))
-        (if (and need-fin (not (wc-f32-bits-ok? (rd-u32 s (fx+ off (fxshl k 2))) need-nn)))
+        (if (and need-fin (not (wc-f32-bits-ok? (bytes-u32-at s (fx+ off (fxshl k 2))) need-nn)))
           nil
           (check-str-slots s off mask (fx+ k 1))))))
 
@@ -89,7 +83,7 @@
       ((fx<= rem 0) (fx= off total))
       ((fx> (fx+ off 4) total) nil)
       (t
-       (let* ((hdr (rd-u32 s off))
+       (let* ((hdr (bytes-u32-at s off))
               (op (fxand hdr 255))
               (rec (wc-agdl-rec-bytes hdr))
               (mask (wc-agdl-cmd-mask op))
@@ -102,15 +96,14 @@
   ;; Validate an entire AGDL v1 binary frame; returns 1 if valid, 0 if invalid.
   (def wc-validate-agdl ((s str)) -> i64
     (let ((n (len s)))
-      (if (fx< n 40)
-        0
-        (let* ((vf (rd-u32 s 4))
-               (cc (rd-u32 s 8))
-               (total (rd-u32 s 12)))
-          (if (and (wc-agdl-hdr-ok? n (rd-u32 s 0) (fxand vf 65535) (fxand (fxshr vf 16) 65535)
-                                    cc total (rd-u32 s 16) (rd-u32 s 20) (rd-u32 s 24))
-                   (validate-cmds-loop s 40 total cc 0))
-            1 0)))))
+      (if (and (fx>= n 40)
+               (let ((vf (bytes-u32-at s 4))
+                     (cc (bytes-u32-at s 8))
+                     (total (bytes-u32-at s 12)))
+                 (and (wc-agdl-hdr-ok? n (bytes-u32-at s 0) (fxand vf 65535) (fxshr vf 16)
+                                       cc total (bytes-u32-at s 16) (bytes-u32-at s 20) (bytes-u32-at s 24))
+                      (validate-cmds-loop s 40 total cc 0))))
+        1 0)))
 
   ;; Base frequency (Hz) for audio_rt harmonic cue id.
   (def wc-cue-freq ((id i64)) -> f64

@@ -10,8 +10,10 @@
 
   (def world-count () -> i64 6)
 
+  ;; Wrap signed world IDs and palette rows into the six-entry catalog.
   (def world-clamp-id ((wid i64)) -> i64
-    (let ((m (fxmod (fx+ (fxmod wid 6) 6) 6))) m))
+    (let ((m (fxmod wid 6)))
+      (fx+ m (fxand (fxshr m 60) 6))))
 
   (def world-name ((wid i64)) -> str
     (let ((w (world-clamp-id wid)))
@@ -26,11 +28,9 @@
   (def world-pilot ((wid i64)) -> str
     (let ((w (world-clamp-id wid)))
       (cond
-        ((fx= w 0) "@zorp")
+        ((or (fx= w 0) (fx= w 4)) "@zorp")
         ((fx= w 1) "@nova")
-        ((fx= w 2) "@xen")
         ((fx= w 3) "@lux")
-        ((fx= w 4) "@zorp")
         (t "@xen"))))
 
   (def world-tagline ((wid i64)) -> str
@@ -90,7 +90,7 @@
   ;; Row-indexed alien rune brick color (row 0..5) tuned to each world.
   (def world-brick-color ((wid i64) (row i64)) -> i64
     (let ((w (world-clamp-id wid))
-          (r (fxmod (fx+ (fxmod row 6) 6) 6)))
+          (r (world-clamp-id row)))
       (cond
         ((fx= w 0)
          (cond ((fx= r 0) 1592448255) ((fx= r 1) 769049599) ((fx= r 2) 347645695)
