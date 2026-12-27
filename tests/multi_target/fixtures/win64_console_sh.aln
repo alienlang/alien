@@ -1,0 +1,50 @@
+;;; tests/multi_target/fixtures/win64_console_sh.aln -- lib/sh from inside a child process
+;;; Run by platforms/win64_console_argv_test.aln on Linux and stock Windows. ACR on Windows refuses to
+;;; compile it, which the suite checks too, because sys-exec is not wired there.
+
+(import sh :as sh)
+
+;; Relative, rooted, drive, share and device spellings. platforms/win64_console_argv_test.aln lists what each
+;; must become, in this order.
+(def- path-cases () -> (list str)
+  (list "x.txt" "..\\y" "../y2" "a/b\\c" "." ""
+        "\\rooted" "/rooted2"
+        "T:rel" "t:rel" "T:" "Q:relative"
+        "C:/a/../b" "C:\\"
+        "\\\\srv\\share\\a\\..\\..\\b" "//srv/share/x" "\\\\srv" "\\\\srv\\..\\secret" "\\\\srv\\.\\secret"
+        "\\\\?\\C:\\x" "\\\\" "//" "\\\\\\srv\\share" "///foo" "\\\\\\?\\C:\\x"))
+
+;; sh/abs-path of every case in order.
+(def- abs-all ((paths (list str)) (acc (list any))) -> (list any) !fs-ro
+  (if (null paths) (reverse acc) (abs-all (cdr paths) (cons (sh/abs-path (car paths)) acc))))
+
+;; Entry point: env, paths, or exec and the command to start. The environment cases deliberately include names
+;; no shell accepts, since reading those went wrong here.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((mode (car (cdr (sys-argv)))))
+    (cond
+      ((equal mode "env")
+       (print (format-sexp
+                (list (sh/getenv "ALIEN_W11_A")
+                      (sh/getenv "alien_w11_a")
+                      (sh/getenv "ALIEN_W11_EMPTY")
+                      (sh/getenv "ALIEN_W11_MISSING")
+                      (sh/getenv "Clé")
+                      (sh/getenv "ProgramFiles(x86)")
+                      (sh/getenv "=C:")
+                      (sh/getenv "A B")
+                      (sh/getenv "-x")
+                      (sh/getenv "A=B")
+                      (sh/getenv "=")
+                      (sh/getenv "")
+                      (sh/getenv-or "ALIEN_W11_MISSING" "fallback")
+                      (let ((m (sh/getenv-many (list "Clé" "=C:" "ALIEN_W11_EMPTY" "ALIEN_W11_MISSING"))))
+                        (list (get m "Clé") (get m "=C:") (has m "ALIEN_W11_EMPTY")
+                              (has m "ALIEN_W11_MISSING") (len m))))))
+       0)
+      ((equal mode "paths")
+       (print (format-sexp (cons (sh/cwd) (abs-all (path-cases) nil))))
+       0)
+      (t
+       (print (format-sexp (sys-exec (cdr (cdr (sys-argv))) "")))
+       0))))

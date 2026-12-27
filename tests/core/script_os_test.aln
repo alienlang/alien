@@ -417,6 +417,10 @@
 (def helper-deleted-cwd () (!io !fs-ro)
   (print (if (and (null (sh/cwd)) (null (sh/abs-path "rel"))) "DEL-CWD-NIL-OK" "DEL-CWD-FAIL")))
 
+;; Subprocess helper printing sh/abs-path of rooted names, which never need the working directory.
+(def helper-deleted-cwd-rooted () (!io !fs-ro)
+  (print (format-sexp (list (sh/abs-path "/a/../b") (sh/abs-path "/") (sh/abs-path "//x/./y")))))
+
 ;; Exercise pure path manipulation and physical/lexical path resolution in sh.
 (def test-sh-paths (acc) (!io !fs-ro !exec)
   (let* ((cur (sh/cwd))
@@ -547,7 +551,9 @@
 
 ;; Exercise dash-dir mktemp, deleted-CWD nil handling, non-deleting rm-rf root guards, and with-temp-dir cleanup.
 (def test-sh-fs-wtd (td self-bin acc) (!io !fs !exec !actors !try !dyn)
-  (with-subpaths td ((dash-sub "-dashdir" mkdir) (del-cwd-dir "gone_cwd" mkdir))
+  (with-subpaths td
+    ((dash-sub "-dashdir" mkdir) (del-cwd-dir "gone_cwd" mkdir) (del-root-dir "gone_root" mkdir)
+     (del-noproc-dir "gone_noproc" mkdir) (del-nodev-dir "gone_nodev" mkdir) (del-filedev-dir "gone_filedev" mkdir))
     (let* ((tf-dash (sh/mktemp-file dash-sub "pfx"))
            (mk-dash-r (sh/exec-in-dir td (list (cons "TMPDIR" "-dashdir"))
                         (list self-bin "--call" "helper-mktemp-dash") ""))
@@ -556,6 +562,21 @@
                               "cd -- \"$1\" && rmdir -- \"$1\" && exec \"$2\" --call helper-deleted-cwd"
                               "_" del-cwd-dir self-bin)
                         ""))
+           (rooted-sh "cd -- \"$1\" && rmdir -- \"$1\" && exec \"$2\" --call helper-deleted-cwd-rooted")
+           (del-root-r (sh/exec-cmd (list "/bin/sh" "-c" rooted-sh "_" del-root-dir self-bin) ""))
+           (ush (unshare-ok-p (list "-Urm")))
+           (hide-proc "mount -t tmpfs none /proc && [ ! -e /proc/self ]")
+           (noproc (and ush (fx= (at (sh/exec-cmd (list ush "-Urm" "/bin/sh" "-c" hide-proc) "") 0) 0)))
+           (del-noproc-r (if noproc
+                           (sh/exec-cmd (list ush "-Urm" "/bin/sh" "-c" (cat hide-proc " && " rooted-sh)
+                                              "_" del-noproc-dir self-bin) "")
+                           nil))
+           (hide-dev (cat hide-proc " && mount -t tmpfs none /dev && [ ! -e /dev/null ]"))
+           (nodev (and noproc (fx= (at (sh/exec-cmd (list ush "-Urm" "/bin/sh" "-c" hide-dev) "") 0) 0)))
+           (nodev-run (lambda (setup dir)
+                        (if nodev (sh/exec-cmd (list ush "-Urm" "/bin/sh" "-c" (cat setup " && " rooted-sh) "_" dir self-bin) "") nil)))
+           (del-nodev-r (nodev-run hide-dev del-nodev-dir))
+           (del-filedev-r (nodev-run (cat hide-dev " && echo x > /dev/null") del-filedev-dir))
            (home (sh/getenv "HOME"))
            (tf-dash-ok (and (stringp tf-dash) (sh/file-p tf-dash)))
            (trail-refused (sh/rm-rf-allowed-p (cat td "/..")))
@@ -619,6 +640,14 @@
         (ok "mktemp-dir/file handle leading-dash dir & TMPDIR"
             (and tf-dash-ok (rc-out-has-p mk-dash-r "MKTEMP-DASH-OK")))
         (ok "cwd/abs-path return nil cleanly on deleted CWD" (rc-out-has-p del-cwd-r "DEL-CWD-NIL-OK"))
+        (ok "abs-path of a rooted name ignores a deleted CWD" (rc-out-has-p del-root-r "(\"/b\" \"/\" \"/x/y\")"))
+        (skip-unless noproc "[SKIP] abs-path on a deleted CWD without /proc: unshare -Urm cannot hide /proc"
+          (ok "abs-path of a rooted name ignores a deleted CWD without /proc"
+              (rc-out-has-p del-noproc-r "(\"/b\" \"/\" \"/x/y\")")))
+        (skip-unless nodev "[SKIP] abs-path on a deleted CWD without /proc and /dev/null: unshare -Urm cannot hide /dev"
+          (ok "abs-path of a rooted name ignores a deleted CWD without /proc, with /dev/null missing or a plain file"
+              (and (rc-out-has-p del-nodev-r "(\"/b\" \"/\" \"/x/y\")")
+                   (rc-out-has-p del-filedev-r "(\"/b\" \"/\" \"/x/y\")"))))
         (ok "rm-rf removes temp dir" (and rm-td (not (sh/exists-p td))))
         (eq "with-temp-dir ok value" (cdr wt-ok) "ok")
         (eq "with-temp-dir cleaned up on ok" (sh/exists-p (car wt-ok)) nil)

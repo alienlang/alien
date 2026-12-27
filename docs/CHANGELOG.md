@@ -211,6 +211,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   interposer keeps its copies in its C file, below the line that disables fortification. Every compiled shim
   object is byte-identical at `-O2`, after normalizing the four-byte COFF timestamp on Clang MinGW.
   Its parity test compiles that whole standalone file, so an inactive copy can't stand in for the leaves it ships.
+- `sh/cwd` and `sh/abs-path` now understand the Windows spellings the operating system returns, such as a drive
+  root or a share, while a drive spelling stays an ordinary relative name on POSIX. Reading the environment also
+  keeps the names an operating system hands out, so UTF-8 names, `ProgramFiles(x86)` and a per-drive `=C:` read
+  back, and records without an `=` no longer make the parser quadratic. A new suite runs the same console, argument
+  and environment child on Linux and Windows in both runtimes. It pins the runtime gaps it found, the largest being
+  that `lib/sh` still cannot read the environment on Windows.
 - Dynamic embedding tables (`DYN_EMB_*`) are now managed by Typed Alien-S leaves: hash table, LRU and LFU eviction,
   row init, planning and stats. Results on valid tables are bit-identical, except that the payload and sign of a NaN may
   differ. Most lookups are faster, and most damage to a table entry is now refused with `ERR_INVALID_ARG`.
