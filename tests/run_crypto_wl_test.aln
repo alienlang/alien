@@ -1161,7 +1161,8 @@
 ;; Encode 4 raw 64-bit unsigned limbs into `st` starting at lane `off` using 52-bit radix `pack` (avoiding 60-bit fixnum wrap).
 (def- p256-pack-be32 ((st i64-vec) (off i64) (be32 str)) -> i64-vec
   ;; Pack big-endian 32-byte value into 5 radix-2^52 lanes at `off..off+4` (little-endian 52-bit limbs).
-  (let* ((w0 (bytes-u64-at be32 24)) (w1 (bytes-u64-at be32 16))
+  (let* ((_len (if (fx= (len be32) 32) t (error (cat "p256-pack-be32: " (str (len be32)) " bytes, not 32"))))
+         (w0 (bytes-u64-at be32 24)) (w1 (bytes-u64-at be32 16))
          (w2 (bytes-u64-at be32 8))  (w3 (bytes-u64-at be32 0))
          (b0 (u64-bswap w0)) (b1 (u64-bswap w1)) (b2 (u64-bswap w2)) (b3 (u64-bswap w3))
          (m52 (u64 4503599627370495))
@@ -1213,7 +1214,7 @@
   (if (fx>= i 32)
     (cons ok-acc (strbuf-to-str sb))
     (let* ((h (sha256 (cat "p256-safegcd-kat-" (str i))))
-           (be (cat "\x00" (sub h 1 32)))
+           (be (cat (bytes-byte 0) (sub h 1 32)))
            (r (test-p256-inv-one code n-ins be t nil)))
       (p256-inv-rnd-loop code n-ins (fx+ i 1) (and ok-acc (car r)) (strbuf-push-str! sb (cdr r))))))
 
