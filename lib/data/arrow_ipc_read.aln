@@ -94,11 +94,10 @@
   ;; invalid, or the buffer is past the 64 MiB string limit either way.
   (def job-cost ((j Job)) -> i64
     (if (not (job-bounds-ok? j)) -1
-      (let* ((s (job-src j)) (p (job-pos j)) (n (job-len j))
-             (lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
-        (cond ((and (fx= lo 4294967295) (fx= hi 4294967295)) 0)
-              ((or (not (fx= hi 0)) (fx> lo 67108864) (fx> (fx- n 8) 67108864)) -1)
-              (t lo)))))
+      (let ((w (bytes-u64-at (job-src j) (job-pos j))))
+        (cond ((u64= w 18446744073709551615) 0)
+              ((or (u64> w 67108864) (fx> (fx- (job-len j) 8) 67108864)) -1)
+              (t (let ((n (u64->i64 w))) (if (fixnump n) n -1)))))))
 
   ;; Walks RFC 8878 3-byte block headers from bp to end (with trailing ck checksum bytes) BEFORE any allocation:
   ;; mode 0 = all Raw_Blocks (< 4096), 1 = Raw/RLE only, 2 = has Compressed block.
@@ -697,13 +696,13 @@
 
   ;; Resolves the next Buffer of the body: in bounds and 8-byte aligned; a pre-loaded or pre-decompressed buffer in pre
   ;; is taken first, otherwise uncompressed buffers slice body-src directly and compressed buffers plan or inflate.
-  (def- take-buffer ((b Body) (c Cur)) -> (r/Result (pair m/Buf Cur) str)
+  (def- take-buffer ((b Body) (c Cur) (read? bool)) -> (r/Result (pair m/Buf Cur) str)
     (let ((h (body-hdr b)) (i (cur-buf c)))
       (if (fx>= i (m/rbheader-buffer-count h)) (r/Err "arrow: missing buffer")
         (let* ((bf (m/buffer-at h i)) (off (car bf)) (n (cdr bf)) (c2 (skip c 0 1)) (pos (fx+ (body-start b) off)))
           (cond ((or (fx< off 0) (fx< n 0) (fx> off (body-size b)) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
                 ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
-                ((fx= n 0) (r/Ok (cons (m/empty-buf) c2)))
+                ((or (not read?) (fx= n 0)) (r/Ok (cons (m/empty-buf) c2)))
                 ((and (fx= (cur-mode c) 1) (fx>= (m/rbheader-codec h) 0))
                  (r/Ok (cons (m/empty-buf) (make-cur (cur-node c2) (cur-buf c2) (cur-used c2) (cur-pre c2) 1
                                                      (cons (cons i (make-job (body-src b) pos n (m/rbheader-codec h))) (cur-jobs c2))))))
@@ -714,14 +713,7 @@
   ;; The validity buffer: always checks the Buffer descriptor bounds and alignment; resolves and decompresses its
   ;; bytes only when the node has nulls, skipping payload reads otherwise.
   (def- take-validity ((b Body) (c Cur) (nulls i64)) -> (r/Result (pair m/Buf Cur) str)
-    (if (fx> nulls 0)
-      (take-buffer b c)
-      (let ((h (body-hdr b)) (i (cur-buf c)))
-        (if (fx>= i (m/rbheader-buffer-count h)) (r/Err "arrow: missing buffer")
-          (let* ((bf (m/buffer-at h i)) (off (car bf)) (n (cdr bf)))
-            (cond ((or (fx< off 0) (fx< n 0) (fx> off (body-size b)) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
-                  ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
-                  (t (r/Ok (cons (m/empty-buf) (skip c 0 1))))))))))
+    (take-buffer b c (fx> nulls 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Validation
@@ -794,30 +786,33 @@
            (qstop (fx- qend 60)))
       (if (fx< lim 0) -1 (offsets32-fast s p qstop qend 0 lim))))
 
-  ;; Checks remaining int64 offsets at byte offsets q..qend (step 8): nondecreasing and at most limit.
-  (def- offsets64-tail ((s str) (q i64) (qend i64) (prev i64) (limit i64)) -> i64
-    (if (fx>= q qend) prev
-      (let ((x (m/u60-at s q)))
-        (if (or (fx< x prev) (fx> x limit)) -1 (offsets64-tail s (fx+ q 8) qend x limit)))))
+  ;; Checks the remaining 64-bit offsets after the grouped scan.
+  (def- offsets64-tail ((s str) (p i64) (end i64) (prev i64)) -> i64
+    (if (fx>= p end) prev
+      (let ((x (m/u60-at s p)))
+        (if (fx< x prev) -1 (offsets64-tail s (fx+ p 8) end x)))))
 
-  ;; Checks 4 int64 offsets per iteration via untagged u64 loads: verifies all 4 < 2^60, nondecreasing, and <= limit.
-  (def- offsets64-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (limit i64)) -> i64
-    (if (fx>= q qstop) (offsets64-tail s q qend prev limit)
-      (let* ((up (u64 prev)) (ulim (u64 limit))
-             (x0 (bytes-u64-at s q)) (x1 (bytes-u64-at s (fx+ q 8)))
-             (x2 (bytes-u64-at s (fx+ q 16))) (x3 (bytes-u64-at s (fx+ q 24)))
+  ;; Checks groups of 4 offsets, rejecting an out-of-range lane or a negative adjacent difference.
+  (def- offsets64-loop ((s str) (p i64) (stop i64) (end i64) (prev i64)) -> i64
+    (if (fx> p stop) (offsets64-tail s p end prev)
+      (let* ((up (u64 prev))
+             (x0 (bytes-u64-at s p))
+             (x1 (bytes-u64-at s (fx+ p 8)))
+             (x2 (bytes-u64-at s (fx+ p 16)))
+             (x3 (bytes-u64-at s (fx+ p 24)))
              (hi (u64-shr (u64-or (u64-or x0 x1) (u64-or x2 x3)) 60))
-             (d (u64-or (u64-or (u64- x0 up) (u64- x1 x0))
-                        (u64-or (u64- x2 x1) (u64-or (u64- x3 x2) (u64- ulim x3))))))
-        (if (or (not (u64= hi 0)) (not (u64= (u64-shr d 63) 0))) -1
-          (let ((nx (u64-and x3 1152921504606846975)))
-            (offsets64-fast s (fx+ q 32) qstop qend (if (fixnump nx) nx 0) limit))))))
+             (d (u64-shr (u64-or (u64-or (u64- x0 up) (u64- x1 x0)) (u64-or (u64- x2 x1) (u64- x3 x2))) 63)))
+        (if (u64= (u64-or hi d) 0)
+          (let ((next (u64-and x3 1152921504606846975)))
+            (offsets64-loop s (fx+ p 32) stop end (if (fixnump next) next 0)))
+          -1))))
 
-  ;; Checks int64 offsets 0..n at p: nondecreasing, below 2^60 and at most limit; returns the last or -1.
+  ;; Checks int64 offsets 0..n at p. The monotonicity scan propagates the final upper bound to earlier offsets.
   (def- offsets64 ((s str) (p i64) (n i64) (limit i64)) -> i64
-    (let* ((qend (fx+ p (fxshl (fx+ n 1) 3)))
-           (qstop (fx- qend 24)))
-      (if (fx< limit 0) -1 (offsets64-fast s p qstop qend 0 limit))))
+    (let ((last (fx+ p (fxshl n 3))))
+      (if (or (fx< limit 0) (u64> (bytes-u64-at s last) (u64 limit))) -1
+        (let ((end (fx+ last 8)))
+          (offsets64-loop s p (fx- end 32) end 0)))))
 
   ;; Validates the offsets of n entries (w bytes wide) against limit: n + 1 offsets, or none at all for n = 0;
   ;; when scan? is nil, performs only the O(1) buffer-length check.
@@ -1003,93 +998,63 @@
         ((or (fx<= k 0) (fx< (fx- q p) 512)) (find-na-28 s (fx+ q 1) (fx- end 28) end))
         (t (find-na-simd s (fx+ q 1) end (fx- k 1))))))
 
-  ;; Finds the first non-ASCII byte in s[p..end), returning a position >= end when pure ASCII. Uses
-  ;; bytes-find-non-ascii when span >= 4096 and tail <= span (scanning at most 2 * span bytes), else SWAR
-  ;; find-na-28 strictly within [p..end) so follow-up cursor scans stay O(span) without re-arming find-na-simd.
-  (def- find-na-slice ((s str) (p i64) (end i64)) -> i64
-    (if (fx>= p end) end
-      (let ((span (fx- end p)))
-        (if (and (fx>= span 4096) (fx<= (fx- (len s) end) span))
-          (bytes-find-non-ascii s p)
-          (find-na-28 s p (fx- end 28) end)))))
-
-  ;; Initial column-wide scan for the first non-ASCII byte in s[p..end), returning >= end when pure ASCII.
-  ;; Uses bytes-find-non-ascii when tail <= span (<= 2 * span bytes scanned), bounded find-na-simd (budget k=8,
-  ;; stride >= 512) when tail > span >= 4096, and SWAR find-na-28 for spans < 4096.
-  (def- find-na-init ((s str) (p i64) (end i64)) -> i64
+  ;; Scans the remaining column for the first non-ASCII byte. Only the initial cursor gets
+  ;; a bounded SIMD probe when the unrelated bytes after the column outweigh the scan span.
+  (def- find-na ((s str) (p i64) (end i64) (initial? bool)) -> i64
     (if (fx>= p end) end
       (let ((span (fx- end p)))
         (cond
-          ((fx< span 4096) (find-na-28 s p (fx- end 28) end))
-          ((fx<= (fx- (len s) end) span) (bytes-find-non-ascii s p))
-          (t (find-na-simd s p end 8))))))
+          ((and (fx>= span 4096) (fx<= (fx- (len s) end) span)) (bytes-find-non-ascii s p))
+          ((and initial? (fx>= span 4096)) (find-na-simd s p end 8))
+          (t (find-na-28 s p (fx- end 28) end))))))
 
-  ;; Validates UTF-8 strictly inside entry s[i..e1) using monotonic non-ASCII cursor na (invariant: na >= i and
-  ;; s[i..na) is pure ASCII), bounded by column end-all. Returns updated monotonic cursor na' >= e1, or -1 on error.
-  (def- utf8-range-cursor ((s str) (i i64) (e1 i64) (end-all i64) (na i64)) -> i64
-    (if (or (fx>= i e1) (fx>= na e1))
-      na
-      (let ((j na)
-            (b (byte s na)))
-        (cond
-          ((and (fx>= b 194) (fx< b 224))
-           (if (and (fx< (fx+ j 1) e1) (fx= (fxand (byte s (fx+ j 1)) 192) 128))
-             (let* ((i1 (fx+ j 2))
-                    (na1
-                      (cond
-                        ((fx>= i1 end-all) end-all)
-                        ((fx>= (byte s i1) 128) i1)
-                        (t (find-na-slice s i1 end-all)))))
-               (utf8-range-cursor s i1 e1 end-all na1))
-             -1))
-          ((and (fx>= b 224) (fx< b 240))
-           (if (fx>= (fx+ j 2) e1)
-             -1
-             (let ((c1 (byte s (fx+ j 1)))
-                   (c2 (byte s (fx+ j 2))))
-               (if (and (fx>= c1 (if (fx= b 224) 160 128))
-                        (fx<= c1 (if (fx= b 237) 159 191))
-                        (fx= (fxand c2 192) 128))
-                 (let* ((i1 (fx+ j 3))
-                        (na1
-                          (cond
-                            ((fx>= i1 end-all) end-all)
-                            ((fx>= (byte s i1) 128) i1)
-                            (t (find-na-slice s i1 end-all)))))
-                   (utf8-range-cursor s i1 e1 end-all na1))
-                 -1))))
-          ((and (fx>= b 240) (fx<= b 244))
-           (if (fx>= (fx+ j 3) e1)
-             -1
-             (let ((c1 (byte s (fx+ j 1)))
-                   (c2 (byte s (fx+ j 2)))
-                   (c3 (byte s (fx+ j 3))))
-               (if (and (fx>= c1 (if (fx= b 240) 144 128))
-                        (fx<= c1 (if (fx= b 244) 143 191))
-                        (fx= (fxand c2 192) 128)
-                        (fx= (fxand c3 192) 128))
-                 (let* ((i1 (fx+ j 4))
-                        (na1
-                          (cond
-                            ((fx>= i1 end-all) end-all)
-                            ((fx>= (byte s i1) 128) i1)
-                            (t (find-na-slice s i1 end-all)))))
-                   (utf8-range-cursor s i1 e1 end-all na1))
-                 -1))))
-          (t -1)))))
+  ;; Checks each multibyte character against the entry end, then resumes the column-wide ASCII scan.
+  ;; Returns the next non-ASCII position at or after e1, or -1 on invalid UTF-8.
+  (def- utf8-range-cursor ((s str) (e1 i64) (end-all i64) (na i64)) -> i64
+    (if (fx>= na e1) na
+      (let* ((b (byte s na))
+             (next
+               (cond
+                 ((and (fx>= b 194) (fx< b 224) (fx< (fx+ na 1) e1)
+                       (fx= (fxand (byte s (fx+ na 1)) 192) 128))
+                  (fx+ na 2))
+                 ((and (fx>= b 224) (fx< b 240) (fx< (fx+ na 2) e1))
+                  (let ((c1 (byte s (fx+ na 1))))
+                    (if (and (fx>= c1 (if (fx= b 224) 160 128))
+                             (fx<= c1 (if (fx= b 237) 159 191))
+                             (fx= (fxand (byte s (fx+ na 2)) 192) 128))
+                      (fx+ na 3)
+                      -1)))
+                 ((and (fx>= b 240) (fx<= b 244) (fx< (fx+ na 3) e1))
+                  (let ((c1 (byte s (fx+ na 1))))
+                    (if (and (fx>= c1 (if (fx= b 240) 144 128))
+                             (fx<= c1 (if (fx= b 244) 143 191))
+                             (fx= (fxand (byte s (fx+ na 2)) 192) 128)
+                             (fx= (fxand (byte s (fx+ na 3)) 192) 128))
+                      (fx+ na 4)
+                      -1)))
+                 (t -1))))
+        (if (fx< next 0) -1
+          (utf8-range-cursor s e1 end-all
+                             (cond ((fx>= next end-all) end-all)
+                                   ((fx>= (byte s next) 128) next)
+                                   (t (find-na s next end-all nil))))))))
 
-  ;; Validates UTF-8 strictly per non-null entry i..n-1 in O(n + |bytes|) using monotonic non-ASCII cursor na.
-  (def- utf8-entries-ok? ((s str) (base i64) (o m/Buf) (w i64) (v m/Buf) (nulls i64)
+  ;; Validates UTF-8 with a monotonic non-ASCII cursor. Layout validation already checked both buffer extents.
+  (def- utf8-entries-ok? ((s str) (base i64) (offs str) (p i64) (w i64) (v m/Buf) (nullable? bool)
                           (i i64) (n i64) (prev i64) (end-all i64) (na i64)) -> bool
     (cond
       ((or (fx>= i n) (fx>= na end-all)) t)
-      (t (let* ((nxt (offset-at o (fx+ i 1) w)) (e0 (fx+ base prev)) (e1 (fx+ base nxt)))
-           (if (or (fx<= e1 na) (and (fx> nulls 0) (not (bit-set? v i))))
-             (utf8-entries-ok? s base o w v nulls (fx+ i 1) n nxt end-all na)
-             (let* ((na0 (if (fx< na e0) (find-na-slice s e0 end-all) na))
-                    (na1 (utf8-range-cursor s e0 e1 end-all na0)))
+      (t (let* ((nxt (if (fx= w 4) (bytes-u32-at offs p) (m/u60-at offs p)))
+                (e0 (fx+ base prev)) (e1 (fx+ base nxt)) (p1 (fx+ p w)) (i1 (fx+ i 1)))
+           (if (or (fx<= e1 na)
+                   (and nullable? (fx= (fxand (byte (m/buf-src v) (fx+ (m/buf-off v) (fxshr i 3)))
+                                             (fxshl 1 (fxand i 7))) 0)))
+             (utf8-entries-ok? s base offs p1 w v nullable? i1 n nxt end-all na)
+             (let* ((na0 (if (fx< na e0) (find-na s e0 end-all nil) na))
+                    (na1 (utf8-range-cursor s e1 end-all na0)))
                (and (fx>= na1 0)
-                    (utf8-entries-ok? s base o w v nulls (fx+ i 1) n nxt end-all na1))))))))
+                    (utf8-entries-ok? s base offs p1 w v nullable? i1 n nxt end-all na1))))))))
 
   ;; Validates UTF-8 over an already-offset-validated TUtf8 / TLargeUtf8 array in strictly O(n + |bytes|).
   (def- check-utf8 ((a m/Array) (w i64)) -> (r/Result bool str)
@@ -1102,16 +1067,17 @@
                (start-all (fx+ base a0)) (end-all (fx+ base an)))
           (if (fx= a0 an)
             (r/Ok t)
-            (let ((na0 (find-na-init s start-all end-all)))
+            (let ((na0 (find-na s start-all end-all t)))
               (cond
                 ((fx>= na0 end-all) (r/Ok t))
-                ((utf8-entries-ok? s base o w (m/array-validity a) nulls 0 n a0 end-all na0) (r/Ok t))
+                ((utf8-entries-ok? s base (m/buf-src o) (fx+ (m/buf-off o) w) w (m/array-validity a)
+                                   (fx> nulls 0) 0 n a0 end-all na0) (r/Ok t))
                 (t (r/Err "arrow: invalid UTF-8 bytes in utf8 array")))))))))
 
-  ;; Counts set bits in s[p..end) using 56-bit hardware i64-popcnt words and byte tail.
+  ;; Counts set bits in s[p..end) using full 64-bit words and a byte tail.
   (def- popcnt-bytes ((s str) (p i64) (end i64) (acc i64)) -> i64
     (cond
-      ((fx<= (fx+ p 7) end) (popcnt-bytes s (fx+ p 7) end (fx+ acc (i64-popcnt (bytes-u56-at s p)))))
+      ((fx<= (fx+ p 8) end) (popcnt-bytes s (fx+ p 8) end (fx+ acc (i64-popcnt (bytes-u64-at s p)))))
       ((fx< p end) (popcnt-bytes s (fx+ p 1) end (fx+ acc (i64-popcnt (byte s p)))))
       (t acc)))
 
@@ -1461,7 +1427,7 @@
   (def- load-indices ((b Body) (f m/Field) (de m/DictEnc) (ds Dicts) (c Cur) (n i64) (nulls i64)) -> (r/Result (pair m/Array Cur) str)
     (let ((d (get-or (dicts-table ds) (m/dictenc-id de) nil)))
       (if (and (null d) (not (fx= (cur-mode c) 1))) (r/Err "arrow: record batch refers to a dictionary not yet read")
-        (let-result ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v))))
+        (let-result ((v (take-validity b c nulls)) (ix (take-buffer b (cdr v) t)))
           (finish-array (m/make-array (m/field-type f) n nulls (car v) (car ix) (m/empty-buf) (vec) d) (cdr ix))))))
 
   ;; Loads a leaf (non-container) non-dictionary field after its FieldNode.
@@ -1471,8 +1437,8 @@
         ((m/TNull) (finish-array (m/make-array ty n nulls e e e (vec) nil) c))
         (_ (let-result ((v (take-validity b c nulls)))
              (if (fx= (layout-kind ty) 0)
-               (let-result ((d (take-buffer b (cdr v)))) (finish-array (m/make-array ty n nulls (car v) (car d) e (vec) nil) (cdr d)))
-               (let-result ((o (take-buffer b (cdr v))) (d (take-buffer b (cdr o))))
+               (let-result ((d (take-buffer b (cdr v) t))) (finish-array (m/make-array ty n nulls (car v) (car d) e (vec) nil) (cdr d)))
+               (let-result ((o (take-buffer b (cdr v) t)) (d (take-buffer b (cdr o) t)))
                  (finish-array (m/make-array ty n nulls (car v) (car o) (car d) (vec) nil) (cdr d)))))))))
 
   ;; Strictly self-tail-recursive field/array loader (O(1) Wasm32 stack under --wasm-no-tail-call).
@@ -1499,7 +1465,7 @@
                        (if (or (fx= lk 2) (fx= lk 3))
                          (let-result ((v (take-validity b c1 nulls)))
                            (if (fx= lk 2)
-                             (let-result ((o (take-buffer b (cdr v))))
+                             (let-result ((o (take-buffer b (cdr v) t)))
                                (load-loop b (m/field-children f) 0 ds (cdr o) nil
                                           (cons (make-loadfrm ty n nulls (car v) (car o) fs i1 acc) stk)))
                              (load-loop b (m/field-children f) 0 ds (cdr v) nil
