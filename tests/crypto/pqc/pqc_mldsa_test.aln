@@ -183,6 +183,30 @@
              (ball-agrees (sub (cat (hx "5a3c96f0e1d2b487") (repeat-byte r 255) (repeat-str ok 17)) 0 520) 60)
              (distances-agree (fx+ r 1))))))
 
+;; Entry idx of the matrix A by FIPS 204 Algorithm 30, one candidate after another from s: a[o + cnt ..] is right.
+(def- plain-entry-p ((a i64-vec) (o i64) (s str) (cnt i64) (pos i64)) -> bool
+  (or (fx= cnt 256)
+      (let ((r (fxor (byte s pos) (fxor (fxshl (byte s (fx+ pos 1)) 8) (fxshl (fxand 127 (byte s (fx+ pos 2))) 16)))))
+        (if (fx>= r 8380417) (plain-entry-p a o s cnt (fx+ pos 3))
+          (and (fx= (i64-vec-ref a (fx+ o cnt)) r) (plain-entry-p a o s (fx+ cnt 1) (fx+ pos 3)))))))
+
+;; Entries idx.. of the matrix of an ML-DSA-65 key for rho (6 rows of 5) agree with that.
+(def- matrix-agrees ((a i64-vec) (rho str) (idx i64)) -> bool
+  (or (fx= idx 30)
+      (and (plain-entry-p a (fxshl idx 8) (sha3/shake128 (cat rho (bytes-byte (fxmod idx 5)) (bytes-byte (fx/ idx 5))) 1008) 0 0)
+           (matrix-agrees a rho (fx+ idx 1)))))
+
+;; The matrices of n public keys. About one candidate in 1,000 is rejected, so each key has several rejections.
+(def- matrices-agree ((i i64) (n i64)) -> bool
+  (or (fx= i n)
+      (let ((pk (noise i 1952)))
+        (and (match (m/mldsa-expand-pk 65 pk) ((res/Ok vk) (matrix-agrees (vk-vec vk 4) (sub pk 0 32) 0)) ((res/Err _) nil))
+             (matrices-agree (fx+ i 1) n)))))
+
+;; A hint of 0 leaves the high part alone, at r and every step after it: verification skips use-hint then.
+(def- zero-hint-p ((r i64) (step i64) (g i64)) -> bool
+  (or (fx>= r 8380417) (and (fx= (n/use-hint 0 r g) (n/high-bits r g)) (zero-hint-p (fx+ r step) step g))))
+
 ;; n copies of s.
 (def- repeat-str ((s str) (n i64)) -> str (if (fx<= n 0) "" (cat s (repeat-str s (fx- n 1)))))
 
@@ -378,6 +402,7 @@
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (random-agree 0 400) (sparse-agree 0 400) (nibbles-agree 0 (noise 7 512)) (distances-agree 0)
+         (matrices-agree 0 20) (zero-hint-p 0 61 95232) (zero-hint-p 0 61 261888) (zero-hint-p 8380416 1 95232) (zero-hint-p 8380416 1 261888)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 7) 2 7) -1)
          (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 -7) 2 7) -1)
