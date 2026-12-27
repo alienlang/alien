@@ -1,6 +1,6 @@
 -- @alien-proof: design-spec
 /-
-  Poly1305Proofs: GF(2^130 - 5) arithmetic of `lib/crypto.aln` and `lib/acr_tls.aln`
+  Poly1305Proofs: GF(2^130 - 5) arithmetic of `lib/crypto.aln` and `lib/acr_tls_mods/acr_tls_poly1305.aln`
   (`poly1305-run`, `poly1305-loop`, `poly1305-finish`), modelled line for line.
   Init-only Lean 4 (no Mathlib, no Lake).
 
@@ -17,7 +17,7 @@
      strictly below `2^58 < 2^60`, `fxPolyStep` equals the exact natural-number step `polyStep`,
      `polyStep` preserves `LoopInv` (and therefore `ReachableDomain`: `h0,h2,h3,h4 < B`,
      `h1 < 2*B - 1`), and computes `((h + m) * r) mod (2^130 - 5)`.
-  4. Final reduction (`poly1305-finish`) on BOTH `lib/acr_tls.aln` (1-carry) and
+  4. Final reduction (`poly1305-finish`) on BOTH `acr_tls_poly1305.aln` (1-carry) and
      `lib/crypto.aln` (2-carry):
      - On `ReachableDomain` (`h0,h2,h3,h4 < B`, `h1 < 2*B - 1`), both finalizers agree, produce
        all five limbs strictly `< B`, and compute canonical `h mod (2^130 - 5)` via branch-free
@@ -27,12 +27,12 @@
        `lib/crypto.aln`'s 2-carry finalizer still produces canonical limbs `< B` and exact
        `(h mod (2^130 - 5) + s) mod 2^128`.
   5. Explicit out-of-domain regression witnesses:
-     - `(B, 2*B - 1, B - 2, 1, 0)` violates BOTH `lib/acr_tls.aln` (1-carry) and
+     - `(B, 2*B - 1, B - 2, 1, 0)` violates BOTH `acr_tls_poly1305.aln` (1-carry) and
        `lib/crypto.aln` (2-carry) on both canonical limb bounds and packed 128-bit output.
      - `(B, B - 1, 1, 0, 0)` lies in `lib/crypto.aln`'s standalone domain (passes 2-carry),
-       yet violates `lib/acr_tls.aln` (1-carry) on both limb bounds and packed output.
+       yet violates `acr_tls_poly1305.aln` (1-carry) on both limb bounds and packed output.
      - `(B - 1, 2*B - 1, B - 1, B - 1, B - 1)` has `h0,h2,h3,h4 < B` and `h1 = 2*B - 1`, yet
-       violates `lib/acr_tls.aln`'s canonical limb postcondition, proving `h1 < 2*B - 1` is sharp.
+       violates `acr_tls_poly1305.aln`'s canonical limb postcondition, proving `h1 < 2*B - 1` is sharp.
   6. Full RFC 8439 §2.5.2 test vector: kernel-checked exact 16-byte tag
      `a8061dc1305136c6c22b8baf0c0127a9` for `"Cryptographic Forum Research Group"`.
 -/
@@ -972,7 +972,7 @@ theorem polyBlocks_spec (r h : Limbs5) (ms : List Limbs5)
 -- 5. Final Reduction (`poly1305-finish`): BOTH `acr_tls` (1-carry) & `crypto` (2-carry)
 -- ============================================================================
 
--- 5-step carry chain (shared prefix; complete carry chain of `lib/acr_tls.aln:170-174`)
+-- 5-step carry chain (shared prefix; complete carry chain of `poly1305-finish` in `acr_tls_poly1305.aln`)
 def carry1 (h : Limbs5) : Limbs5 :=
   let h2 := h.h2 + h.h1 / B
   let h1 := h.h1 % B
@@ -1231,7 +1231,7 @@ theorem fxSelectCanon_exact (h : Limbs5) (hb : AllLtB h) :
         fxAnd_zero_right h.h4 (by omega), show fxOr 0 (fxAnd 0 (-1)) = 0 by decide]
     rfl
 
--- Final 32-bit packing & `+ s mod 2^128` (identical in BOTH `lib/crypto.aln` and `lib/acr_tls.aln`)
+-- Final 32-bit packing & `+ s mod 2^128` (identical in BOTH `lib/crypto.aln` and `acr_tls_poly1305.aln`)
 def fxPackTag (h : FxLimbs5) (s0 s1 s2 s3 : Int) : Int × Int × Int × Int :=
   let f0 := fxAdd (fxU32 (fxOr h.h0 (fxShl h.h1 26))) s0
   let f1 := fxAdd (fxAdd (fxU32 (fxOr (fxShr h.h1 6) (fxShl h.h2 20))) s1) (fxShr f0 32)
@@ -1299,7 +1299,7 @@ theorem fxPackTag_exact (h : Limbs5) (hb : AllLtB h)
   simp only [Int.natCast_add, Int.natCast_mul]
   rfl
 
--- End-to-end finalizer models for BOTH `lib/acr_tls.aln` (1-carry) and `lib/crypto.aln` (2-carry)
+-- End-to-end finalizer models for BOTH `acr_tls_poly1305.aln` (1-carry) and `lib/crypto.aln` (2-carry)
 def fxFinishTls (h : FxLimbs5) (s0 s1 s2 s3 : Int) : Int × Int × Int × Int :=
   fxPackTag (fxSelectCanon (fxCarry1 h)) s0 s1 s2 s3
 
@@ -1354,7 +1354,7 @@ theorem poly1305_finish_crypto_standalone (h : Limbs5) (hs : StandaloneDomain h)
 -- ============================================================================
 
 -- Witness 1 (v4.1 converged requirement): (B, 2*B - 1, B - 2, 1, 0)
--- Violates BOTH 1-carry (`lib/acr_tls.aln`) and 2-carry (`lib/crypto.aln`)!
+-- Violates BOTH 1-carry (`acr_tls_poly1305.aln`) and 2-carry (`lib/crypto.aln`)!
 def witnessOutOfDomain : Limbs5 := ⟨B, 2 * B - 1, B - 2, 1, 0⟩
 
 theorem witness_out_of_domain_not_in_domains :
@@ -1375,8 +1375,8 @@ theorem witness_out_of_domain_breaks_both :
   unfold AllLtB
   decide
 
--- Witness 2 (`lib/acr_tls.aln` vs `lib/crypto.aln` separation): (B, B - 1, 1, 0, 0)
--- Passes 2-carry (`StandaloneDomain`), FAILS 1-carry (`lib/acr_tls.aln`)!
+-- Witness 2 (`acr_tls_poly1305.aln` vs `lib/crypto.aln` separation): (B, B - 1, 1, 0, 0)
+-- Passes 2-carry (`StandaloneDomain`), FAILS 1-carry (`acr_tls_poly1305.aln`)!
 def witnessAcrTlsFail : Limbs5 := ⟨B, B - 1, 1, 0, 0⟩
 
 theorem witness_acr_tls_fails_crypto_passes :
