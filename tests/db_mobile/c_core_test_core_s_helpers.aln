@@ -1110,7 +1110,7 @@
   ;; c_core_test.aln already compiled into wd.
   (def- run-core-s-persist-wipe-check ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
     (let ((objs (append (list "-DADM_NO_NATIVE_ENGINE" (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
-                        (append (wd-objs wd (list "host_codec_native.o" "adm_core_leaf_s.o" "adm_store_leaf_s.o"
+                        (append (wd-objs wd (list "adm_codec_s.o" "adm_core_leaf_s.o" "adm_store_leaf_s.o"
                                                   "adm_store_posix_leaf_s.o" "adm_core_s.o"))
                                 (list "-pthread" "-lm")))))
       (run-c-drv root wd cc "core_s_persist_wipe_drv" (core-s-persist-wipe-src) objs nil

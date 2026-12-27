@@ -1,0 +1,145 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/codec_s_test.aln -- Differential gate for the shipped host codec ext/db_mobile/core/adm_codec_s.als.
+;;; Links it, with every symbol prefixed, beside its reference lib/db_mobile/host_codec_native.aln, and runs
+;;; c_core/codec_s_driver.aln: every export on accepted, near-miss, random and limit inputs, with guard pages after each
+;;; input and output, through the software and the CRC32C instruction paths. Also checks that the object of every mobile
+;;; target passes the IR verifier and needs no symbol from outside, and runs the iOS build script with stand-in Apple
+;;; tools to look at the object it really makes. The AArch64 code runs only on an AArch64 host.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run argv; print a failure under label and return whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] codec_s " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; Compile the leaf for target tgt with extra flags, as the Android and iOS builds do.
+(def- leaf ((root str) (tgt (list str)) (opt str) (extra (list str)) (obj str)) -> bool (!io !exec)
+  (ok (cat "leaf " (car tgt) " " opt)
+      (append (list (sh/path-join root "build/alien") "--hidden" "--target") tgt
+              (list opt "--allow-static-mut" "--allow-crc32" "--verify-ir" "--file"
+                    (sh/path-join root "ext/db_mobile/core/adm_codec_s.als") "--out-obj" obj)
+              extra)))
+
+;; Every shipped target at -O2 and -Os; the ELF object must have no undefined symbol.
+(def- check-targets ((root str) (wd str) (tgts (list (list str)))) -> bool (!io !fs-ro !exec)
+  (or (null tgts)
+      (let ((o2 (sh/path-join wd (cat (car (car tgts)) ".o"))) (nm (sh/which "llvm-nm")))
+        (and (leaf root (car tgts) "-O2" nil o2)
+             (leaf root (car tgts) "-Os" nil (sh/path-join wd "os.o"))
+             (if (null nm)
+               (progn (print "[SKIP] codec_s undefined symbols: llvm-nm not found") t)
+               (or (equal (at (sh/exec-cmd (list nm "-u" o2) "") 1) "")
+                   (progn (print-err (cat "[FAIL] codec_s " (car (car tgts)) " object has undefined symbols")) nil)))
+             (check-targets root wd (cdr tgts))))))
+
+;; One stand-in Apple tool: uname says Darwin, xcrun names the stand-in clang, clang writes empty objects, and libtool
+;; copies what it was given to the ios folder beside it and fails, which ends the build after its first slice.
+(def- apple-tool () -> str
+  (cat "#!/bin/sh\nd=$(dirname \"$0\")\ncase $(basename \"$0\") in\n"
+       "  uname) echo Darwin ;;\n"
+       "  xcrun) case \"$*\" in *--find*) echo \"$d/clang\" ;; *) echo / ;; esac ;;\n"
+       "  clang) while [ $# -gt 1 ]; do [ \"$1\" != -o ] || : > \"$2\"; shift; done ;;\n"
+       "  libtool) for a in \"$@\"; do case $a in *.o) cp \"$a\" \"$d/ios/\" ;; esac; done; exit 1 ;;\n"
+       "esac\n"))
+
+;; Install the stand-in under each name in bin.
+(def- install-apple ((bin str) (names (list str))) -> bool (!io !fs !exec)
+  (or (null names)
+      (let ((p (sh/path-join bin (car names))))
+        (write-file p (apple-tool))
+        (and (ok "chmod" (list "chmod" "+x" p)) (install-apple bin (cdr names))))))
+
+;; Text s with every (old . new) pair replaced, or nil when one of the old texts is missing.
+(def- swap ((s0 str) (pairs (list (pair str str)))) -> (? str)
+  (cond ((null pairs) s0)
+        ((not (s/contains s0 (car (car pairs)))) nil)
+        (t (swap (s/replace-all s0 (car (car pairs)) (cdr (car pairs))) (cdr pairs)))))
+
+;; Run the iOS build script as #(rc out err). Bare tool names never come from PATH, so this runs a copy of the script
+;; whose Apple tools are the stand-ins in bin, with the extra replacements.
+(def- ios-build ((root str) (wd str) (bin str) (extra (list (pair str str)))) -> (tuple i64 str str) (!io !fs !fs-ro !exec)
+  (let* ((q (lambda ((n str)) (cat "\"" (sh/path-join bin n) "\""))) (copy (sh/path-join wd "ios_build.aln"))
+         (text (swap (read-file (sh/path-join root "ext/db_mobile/ios/build_xcframework.aln"))
+                     (append (list (cons "(find-missing-tool (list \"xcodebuild\" \"xcrun\" \"libtool\"))" "nil")
+                                   (cons "(list \"uname\"" (cat "(list " (funcall q "uname"))) (cons "(list \"xcrun\"" (cat "(list " (funcall q "xcrun")))
+                                   (cons "(list \"libtool\"" (cat "(list " (funcall q "libtool"))))
+                             extra))))
+    (if (null text) (vec -1 "" "the script no longer has the text to replace")
+      (progn
+        (write-file copy text)
+        (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root (sh/path-join root "build/alien-run") "--lib-dir"
+                           (sh/path-join root "lib") copy "--profile" "local" "--out" (sh/path-join wd "x/Core.xcframework")) "")))))
+
+;; How many lines contain word.
+(def- count-with ((lines (list str)) (word str)) -> i64
+  (if (null lines) 0 (fx+ (if (s/contains (car lines) word) 1 0) (count-with (cdr lines) word))))
+
+;; The codec object in the framework must export the public functions, so that a dynamic framework can re-export them,
+;; and keep its helpers local. Without build/alien-ir-verify the script must stop with that reason first.
+(def- check-ios ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((nm (sh/which "llvm-nm")) (bin (sh/path-join wd "apple")))
+    (sh/mkdir-p (sh/path-join bin "ios"))
+    (if (null nm) (progn (print "[SKIP] codec_s iOS build script: llvm-nm not found") t)
+      (and (install-apple bin (list "uname" "xcrun" "clang" "libtool"))
+           (let* ((b (ios-build root wd bin (list (cons "root \"build/alien-ir-verify\"" "root \"build/no-verifier\"")))) (r (ios-build root wd bin nil))
+                  (syms (s/split-lines (at (sh/exec-cmd (list nm "-m" (sh/path-join bin "ios/adm_codec_s.o")) "") 1)))
+                  (all (count-with syms " external _adm_")) (hidden (count-with syms " private external _adm_"))
+                  (helpers (count-with syms " non-external _adm_c_")))
+             (if (and (fx= (at b 0) 1) (s/contains (at b 2) "build/no-verifier not found (run make build/alien-ir-verify first")
+                      (fx= (at r 0) 1) (s/contains (at r 2) "libtool ios-arm64")
+                      (fx= all 29) (fx= hidden 0) (fx> helpers 20) (fx= (count-with syms " external _adm_c_") 0))
+               t
+               (progn (print-err (cat "[FAIL] codec_s iOS build script: " (str all) " external, " (str hidden) " private, " (str helpers)
+                                      " helpers; without the verifier: " (at b 1) (at b 2) "\nwith it: " (at r 1) (at r 2))) nil)))))))
+
+;; Build the reference, the prefixed leaf and the driver for the host, link them and run the driver.
+(def- run-diff ((root str) (wd str) (cc str) (tgt str)) -> bool (!io !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien")) (lib (sh/path-join root "lib")) (exe (sh/path-join wd "codec_s_driver"))
+         (ref (sh/path-join wd "ref.o")) (new (sh/path-join wd "new.o")) (drv (sh/path-join wd "drv.o"))
+         (info (read-file "/proc/cpuinfo"))
+         (hw (if (or (s/contains info "sse4_2") (s/contains info "crc32")) "1" "0")))
+    (and (ok "reference" (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib" "--lib-prefix" "adm_hc_"
+                               "--lib-dir" lib "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln") "--out-obj" ref))
+         (leaf root (list tgt) "-O2" (list "--sym-prefix" "nw_") new)
+         (ok "driver" (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" lib "--file"
+                            (sh/path-join root "tests/db_mobile/c_core/codec_s_driver.aln") "--out-obj" drv))
+         (ok "link" (list cc drv new ref "-lm" "-pthread" "-o" exe))
+         (let ((r (sh/exec-cmd (list exe hw) "")))
+           (if (and (fx= (at r 0) 0) (s/starts-with (at r 1) "[PASS] codec_s: "))
+             (progn (print (s/trim (at r 1))) t)
+             (progn (print-err (cat "[FAIL] codec_s driver rc=" (str (at r 0)) ":\n" (at r 1) (at r 2))) nil))))))
+
+;; The target checks everywhere, the differential run on Linux hosts with a C linker.
+(def- run () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (find-root (if (null script) nil (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
+    (cond
+      ((null root) (progn (print-err "[FAIL] codec_s: run from the Alien checkout") 1))
+      (t (sh/with-temp-dir "adm-codec-s"
+           (lambda ((wd str))
+             (cond
+               ((not (check-targets root wd (list (list "aarch64-linux-android" "--android-api" "26")
+                                                  (list "aarch64-apple-ios" "--minos" "15.0") (list "aarch64-apple-ios-sim")
+                                                  (list "aarch64-apple-darwin") (list "x86-64-linux")))) 1)
+               ((not (check-ios root wd)) 1)
+               ((not (or (equal arch "Linux x86_64") (equal arch "Linux aarch64")))
+                (progn (print (cat "[SKIP] codec_s differential run: Linux host required (detected " arch ")")) 0))
+               ((null cc) (progn (print "[SKIP] codec_s differential run: C linker not found") 0))
+               ((run-diff root wd cc (if (equal arch "Linux aarch64") "aarch64-linux" "x86-64-linux")) 0)
+               (t 1))))))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((rc (run))) (print rc) rc))

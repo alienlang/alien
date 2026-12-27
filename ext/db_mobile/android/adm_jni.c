@@ -10,6 +10,14 @@
 
 #include "adm_core.h"
 #include "adm_jni_leaf_s.h"
+#include "adm_leaf_s.h"
+#ifdef __aarch64__
+#include <sys/auxv.h>
+/* Armv8.0 may lack CRC32C. Bit 7 is HWCAP_CRC32. */
+__attribute__((constructor)) static void adm_jni_cpu(void) {
+    (void)adm_codec_s_cpu(getauxval(AT_HWCAP) & 128u);
+}
+#endif
 
 /* ADM_SHARED keeps repeated JNI checks out of callers at -O2. All exports ignore clazz; some need no env. */
 #define ADM_JNI_ARGS JNIEnv *env ADM_UNUSED, jclass clazz ADM_UNUSED

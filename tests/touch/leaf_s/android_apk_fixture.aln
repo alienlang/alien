@@ -1,0 +1,103 @@
+;;; tests/touch/leaf_s/android_apk_fixture.aln -- APKs for the packaging tests, on hosts without an Android SDK: a builder
+;;; that writes an archive byte by byte, a model of `zipalign -P 16 -f 4`, and a replay of the jar commands the CLI ran.
+
+(module android_apk_fixture
+  (import sh :as sh)
+  (import touch.apk_check :as ac)
+  (export le zeros Item make-item elf apk so-name align replay-jar)
+
+  ;; Little-endian w-byte v.
+  (def le ((v i64) (w i64)) -> str
+    (if (= w 0) "" (cat (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255))) (le (fxshr v 8) (- w 1)))))
+
+  ;; n copies of c.
+  (def- fill ((c str) (n i64)) -> str
+    (cond ((<= n 0) "") ((= n 1) c) (t (cat (fill c (/ n 2)) (fill c (- n (/ n 2)))))))
+  (def zeros ((n i64)) -> str (fill (le 0 1) n))
+
+  ;; One archive entry: bytes start at a multiple of align plus skew.
+  (struct Item (name str) (method i64) (data str) (align i64) (skew i64))
+
+  ;; An arm64 ELF shared library whose one PT_LOAD segment (offset, address, alignment) holds its last 200 bytes.
+  (def elf ((off i64) (addr i64) (align i64)) -> str
+    (cat (le 127 1) "ELF" (le 2 1) (le 1 1) (le 1 1) (zeros 9) (le 3 2) (le 183 2) (le 1 4) (zeros 8) (le 64 8) (zeros 14) (le 56 2)
+         (le 1 2) (zeros 6) (le 1 4) (le 5 4) (le off 8) (le addr 8) (zeros 8) (le 200 8) (le 200 8) (le align 8) (zeros (+ off 80))))
+
+  ;; Local records of items from offset at, and the central records, as (locals . centrals).
+  (def- parts ((xs (list Item)) (at-off i64) (locals str) (centrals str)) -> (pair str str)
+    (if (null xs) (cons locals centrals)
+      (let* ((x (car xs)) (nm (item-name x)) (d (item-data x)) (base (+ at-off 30 (len nm)))
+             (pad (mod (- (+ (item-align x) (item-skew x)) (mod base (item-align x))) (item-align x)))
+             (mid (cat (le (item-method x) 2) (zeros 4) (le (crc32-ieee-str 0 d 0 (len d)) 4) (le (len d) 4) (le (len d) 4) (le (len nm) 2)))
+             (loc (cat "PK" (le 3 1) (le 4 1) (le 10 2) (le 0 2) mid (le pad 2) nm (zeros pad) d))
+             (cen (cat "PK" (le 1 1) (le 2 1) (le 10 2) (le 10 2) (le 0 2) mid (le 6 2) (le 4 2) (zeros 8) (le at-off 4) nm
+                       (le 51966 2) (le 2 2) "abnote")))
+        (parts (cdr xs) (+ at-off (len loc)) (cat locals loc) (cat centrals cen)))))
+
+  ;; The archive of items, with a gap before the directory (where a signing block goes) and a comment.
+  (def apk ((xs (list Item)) (gap i64) (note str)) -> str
+    (let* ((p (parts xs 0 "" "")) (cd (+ (len (car p)) gap)))
+      (cat (car p) (fill "s" gap) (cdr p) "PK" (le 5 1) (le 6 1) (zeros 4) (le (len xs) 2) (le (len xs) 2)
+           (le (len (cdr p)) 4) (le cd 4) (le (len note) 2) note)))
+
+  ;; Name of the library that the CLI packs.
+  (def so-name () -> str "lib/arm64-v8a/libalien_touch_jni.so")
+
+  ;; Little-endian loads.
+  (def- u16 ((b str) (i i64)) -> i64 (+ (byte b i) (* 256 (byte b (+ i 1)))))
+  (def- u32 ((b str) (i i64)) -> i64 (bytes-u32-at b i))
+
+  ;; b with the bytes at i replaced by v.
+  (def- patch ((b str) (i i64) (v str)) -> str (cat (sub b 0 i) v (sub b (+ i (len v)) (len b))))
+
+  ;; Offset of the local record after lfh, or cd when it is the last: the smallest later offset in the directory.
+  (def- next-local ((b str) (p i64) (i i64) (lfh i64) (best i64)) -> i64
+    (if (= i 0) best
+      (let ((o (u32 b (+ p 42))))
+        (next-local b (+ p 46 (u16 b (+ p 28)) (u16 b (+ p 30)) (u16 b (+ p 32))) (- i 1) lfh
+                    (if (and (> o lfh) (< o best)) o best)))))
+
+  ;; Move records i..n into acc, adding zero bytes to the local extra field until a stored entry's data is aligned (a
+  ;; folder keeps whatever place it lands on, as with the real tool), and point each directory record at its new place. Data descriptors move with their entry.
+  (def- realign ((b str) (p i64) (i i64) (n i64) (cd i64) (acc str) (dir str)) -> (pair str str)
+    (if (>= i n) (cons acc dir)
+      (let* ((next (+ p 46 (u16 b (+ p 28)) (u16 b (+ p 30)) (u16 b (+ p 32)))) (nm (sub b (+ p 46) (+ p 46 (u16 b (+ p 28)))))
+             (lfh (u32 b (+ p 42))) (ex (u16 b (+ lfh 28))) (data (+ lfh 30 (u16 b (+ lfh 26)) ex))
+             (to (if (string-eq-at nm (if (< (len nm) 3) 0 (- (len nm) 3)) ".so") 16384 4)) (at0 (+ (len acc) (- data lfh)))
+             (pad (if (and (= (u16 b (+ p 10)) 0) (not (string-eq-at nm (- (len nm) 1) "/"))) (mod (- to (mod at0 to)) to) 0))
+             (head (patch (sub b lfh data) 28 (le (+ ex pad) 2))))
+        (realign b next (+ i 1) n cd (cat acc head (zeros pad) (sub b data (next-local b cd n lfh cd)))
+                 (cat dir (patch (sub b p next) 42 (le (len acc) 4)))))))
+
+  ;; What `zipalign -P 16 -f 4` makes of archive b, which must have no comment.
+  (def align ((b str)) -> str
+    (let* ((e (- (len b) 22)) (cd (u32 b (+ e 16))) (r (realign b cd 0 (u16 b (+ e 10)) cd "" "")))
+      (cat (car r) (cdr r) (patch (sub b e (len b)) 16 (le (len (car r)) 4)))))
+
+  ;; The recorded command line with the archive after --file and every directory after -C replaced, for our jar.
+  (def- redirect ((words (list str)) (prev str) (raw str) (pack str)) -> (list str)
+    (if (null words) nil
+      (cons (cond ((equal prev "--file") raw) ((equal prev "-C") pack) (t (car words)))
+            (redirect (cdr words) (car words) raw pack))))
+
+  ;; Run every argument list of cmds with the real jar; true when all succeed.
+  (def- run-jars ((jar str) (cmds (list (list str))) (raw str) (pack str)) -> bool !exec
+    (or (null cmds)
+        (and (= (at (sh/exec-cmd (cons jar (redirect (car cmds) "" raw pack)) "") 0) 0)
+             (run-jars jar (cdr cmds) raw pack))))
+
+  ;; Repeat the CLI's recorded jar commands (their arguments) with a real jar on a base archive like aapt2's and a real
+  ;; file tree, align the result with the model above, and return what touch.apk_check says: "" for nothing wrong, "jar"
+  ;; when jar failed.
+  (def replay-jar ((jar str) (wd str) (cmds (list (list str)))) -> str (!fs !fs-ro !exec)
+    (let* ((pack (sh/path-join wd "payload")) (raw (sh/path-join wd "unsigned.apk"))
+           (so (sh/path-join pack (so-name))))
+      (sh/mkdir-p (sh/dirname so))
+      (sh/mkdir-p (sh/path-join pack "assets"))
+      (write-file so (cat (elf 0 0 16384) (zeros 50000)))
+      (write-file (sh/path-join pack "classes.dex") (zeros 3001))
+      (write-file (sh/path-join pack "assets/pulse_feed.ambc") "ambc")
+      (write-file raw (apk (list (make-item "AndroidManifest.xml" 0 "manifest" 1 0) (make-item "resources.arsc" 0 "arsc!" 1 0)) 0 ""))
+      (if (run-jars jar cmds raw pack)
+        (let ((bad (ac/apk-error (align (read-file raw))))) (if (null bad) "" bad))
+        "jar"))))

@@ -6,6 +6,7 @@
  * Guarded by #ifdef __APPLE__ so non-Apple builds compile cleanly with pure C11.
  */
 #include "adm_apple_hooks.h"
+#include "adm_leaf_s.h"
 
 #ifdef __APPLE__
 
@@ -34,10 +35,8 @@ AdmStatus adm_apple_exclude_backup(const char *path) {
     if (path == NULL || path[0] == '\0') {
         return ADM_ERR_BAD_ARG;
     }
-    int rc = setxattr(path, "com.apple.metadata:com_apple_backup_excludeItem",
-                      ADM_APPLE_BACKUP_EXCLUDE_PLIST, sizeof(ADM_APPLE_BACKUP_EXCLUDE_PLIST),
-                      0u, 0);
-    return (rc == 0) ? ADM_OK : ADM_ERR_PERSIST_FAILED;
+    return setxattr(path, "com.apple.metadata:com_apple_backup_excludeItem", ADM_APPLE_BACKUP_EXCLUDE_PLIST,
+                    sizeof(ADM_APPLE_BACKUP_EXCLUDE_PLIST), 0u, 0) == 0 ? ADM_OK : ADM_ERR_PERSIST_FAILED;
 }
 
 AdmStatus adm_apple_set_protection(const char *path) {
@@ -62,7 +61,6 @@ AdmStatus adm_apple_set_protection(const char *path) {
     (void)saved_err;
     return (rc == 0) ? ADM_OK : ADM_ERR_PERSIST_FAILED;
 #else
-    (void)path;
     return ADM_OK;
 #endif
 }
@@ -70,37 +68,28 @@ AdmStatus adm_apple_set_protection(const char *path) {
 uint64_t adm_apple_proc_available_memory(void) {
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR && !TARGET_OS_MACCATALYST
     if (@available(iOS 13.0, *)) {
-        size_t avail = os_proc_available_memory();
         /* os_proc_available_memory() returns 0 when no jetsam limit is reported. */
-        return (avail > 0u) ? (uint64_t)avail : UINT64_MAX;
+        uint64_t avail = os_proc_available_memory();
+        if (avail > 0u) return avail;
     }
-    return UINT64_MAX;
-#else
-    return UINT64_MAX;
 #endif
+    return UINT64_MAX;
 }
 
 bool adm_apple_read_boot_id(char *out, size_t cap) {
-    if (out == NULL || cap < 2u) {
-        return false;
-    }
     char buf[ADM_MAX_BOOT_BYTES + 1];
     size_t len = sizeof(buf);
-    if (sysctlbyname("kern.bootsessionuuid", buf, &len, NULL, 0) != 0 || len == 0u) {
-        return false;
-    }
-    if (len >= sizeof(buf)) {
-        len = sizeof(buf) - 1u;
-    }
-    buf[len] = '\0';
-    while (len > 0u && (buf[len - 1u] == '\n' || buf[len - 1u] == '\r' || buf[len - 1u] == '\0')) {
-        buf[--len] = '\0';
-    }
-    if (!adm_boot_id_valid(buf) || len + 1u > cap) {
-        return false;
-    }
-    memcpy(out, buf, len + 1u);
-    return true;
+    return sysctlbyname("kern.bootsessionuuid", buf, &len, NULL, 0) == 0 &&
+           adm_sp_s_boot_take((uint8_t *)out, (int64_t)cap, (const uint8_t *)buf, (int64_t)strnlen(buf, len)) > 0;
 }
+
+#ifdef __aarch64__
+/* Cores before A10 lack CRC32C. */
+__attribute__((constructor)) static void adm_apple_cpu(void) {
+    int hw = 0;
+    size_t len = sizeof(hw);
+    (void)adm_codec_s_cpu(sysctlbyname("hw.optional.armv8_crc32", &hw, &len, NULL, 0) == 0 && hw != 0);
+}
+#endif
 
 #endif /* __APPLE__ */

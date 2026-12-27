@@ -145,11 +145,12 @@
                  1)))))))))
 
 ;; Compile Alien objects, C core/JNI objects, and link libaliendb_mobile.so with 16 KiB ELF page alignment.
-;; The engine and host codec get per-function sections and the C gets function and data sections, so the
-;; linker's --gc-sections can drop what the JNI surface never reaches, along with the backtrace table that
-;; would otherwise keep every Alien function live. The library stays unstripped here on purpose: Gradle
-;; strips the copy it packages and extracts native debug symbols from this one, which the build id ties
-;; together.
+;; In a default build only the engine brings an Alien runtime (--with-seal adds a second one); the host codec and every
+;; leaf are Typed Alien-S. The engine gets per-function sections and the C gets function and data sections, so the
+;; linker's --gc-sections can drop what the JNI surface never reaches, along with the backtrace table that would
+;; otherwise keep every Alien function live.
+;; The library stays unstripped here on purpose: Gradle strips the copy it packages and extracts native debug symbols
+;; from this one, which the build id ties together.
 (def- build-in-workdir ((root str) (wd str) (ndk-clang str) (profile str) (api str)
                         (with-seal bool) (out-so str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (sh/path-join root "build/alien"))
@@ -157,7 +158,7 @@
          (core-dir (sh/path-join root "ext/db_mobile/core"))
          (android-dir (sh/path-join root "ext/db_mobile/android"))
          (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
-         (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
+         (hc-aln (sh/path-join core-dir "adm_codec_s.als"))
          (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
          (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
          (pleaf-aln (sh/path-join core-dir "adm_store_posix_leaf_s.aln"))
@@ -166,7 +167,7 @@
          (shleaf-aln (sh/path-join android-dir "adm_jni_shell_leaf_s.aln"))
          (seal-aln (sh/path-join root "lib/db_mobile/profile_seal_native.aln"))
          (eng-obj (sh/path-join wd "adm_engine.o"))
-         (hc-obj (sh/path-join wd "adm_host_codec.o"))
+         (hc-obj (sh/path-join wd "adm_codec_s.o"))
          (leaf-obj (sh/path-join wd "adm_core_leaf_s.o"))
          (sleaf-obj (sh/path-join wd "adm_store_leaf_s.o"))
          (pleaf-obj (sh/path-join wd "adm_store_posix_leaf_s.o"))
@@ -182,11 +183,9 @@
                      "--strict-types" "--strict-c-abi" "-O2" "--lib" "--function-sections" "--hidden"
                      "--lib-dir" lib-dir "--file" entry-aln "--out-obj" eng-obj)))
          (r2 (if (fx= r1 0)
-               (run-step "compile host_codec_native"
-                 (list alien-bin "--target" "aarch64-linux-android" "--android-api" api
-                       "--strict-types" "--strict-c-abi" "-Os" "--lib" "--function-sections" "--hidden"
-                       "--lib-prefix" "adm_hc_"
-                       "--lib-dir" lib-dir "--file" hc-aln "--out-obj" hc-obj))
+               (run-step "compile adm_codec_s"
+                 (list alien-bin "--hidden" "--target" "aarch64-linux-android" "--android-api" api
+                       "-O2" "--allow-static-mut" "--allow-crc32" "--verify-ir" "--file" hc-aln "--out-obj" hc-obj))
                r1))
          (r2b (if (fx= r2 0)
                 (run-step "compile adm_core_leaf_s"
@@ -296,7 +295,7 @@
                       (alien-bin (sh/path-join root "build/alien"))
                       (ir-verify-bin (sh/path-join root "build/alien-ir-verify"))
                       (entry-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" profile "_native.aln"))))
-                      (hc-aln (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
+                      (hc-aln (sh/path-join root "ext/db_mobile/core/adm_codec_s.als"))
                       (leaf-aln (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))
                       (sleaf-aln (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln"))
                       (pleaf-aln (sh/path-join root "ext/db_mobile/core/adm_store_posix_leaf_s.aln"))
@@ -322,7 +321,7 @@
                      (print-err (cat "[FAIL] build_android_so: missing entry module " entry-aln))
                      1)
                     ((not (sh/file-p hc-aln))
-                     (print-err (cat "[FAIL] build_android_so: missing host codec module " hc-aln))
+                     (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S host codec module " hc-aln))
                      1)
                     ((not (sh/file-p leaf-aln))
                      (print-err (cat "[FAIL] build_android_so: missing Typed Alien-S leaf module " leaf-aln))

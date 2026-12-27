@@ -3339,12 +3339,10 @@ int32_t adm_db_profile_level(const AdmShell *shell) {
 
 AdmStoreHandle *adm_db_store_handle(AdmDbHandle *h) { return (h != NULL) ? &h->store_h : NULL; }
 
-/* adm_bridge_validate_store_id is exported directly by pure-Alien lib/db_mobile/host_codec_native.aln. */
+/* adm_codec_s.als exports adm_bridge_validate_store_id. */
 int32_t adm_bridge_emit_hint(const char *store_id, const char *query_tag, uint64_t gen,
                              AdmLiveHintFn cb, void *user_ctx) {
-    int32_t st = adm_bridge_validate_store_id(store_id);
-    if (st != ADM_OK) return st;
-    if (!adm_bridge_query_tag_valid(query_tag)) return ADM_ERR_BAD_ARG;
+    if (adm_bridge_validate_store_id(store_id) != 0 || !adm_bridge_query_tag_valid(query_tag)) return ADM_ERR_BAD_ARG;
     if (cb != NULL) cb(user_ctx, store_id, query_tag, gen);
     return ADM_OK;
 }

@@ -11,6 +11,7 @@
 (import c_core_int_p2vec :as pv)
 (import c_core_int_seal :as sl)
 
+(extern-c c-raw-ok "adm_raw_name_valid" ((nm c-str)) -> bool)
 (extern-c c-sh-new "adm_shell_create" ((cfg c-ptr) (out c-ptr)) -> i32)
 (extern-c c-sh-del "adm_shell_destroy" ((sh c-ptr)) -> i32)
 (extern-c c-sh-st "adm_shell_store" ((sh c-ptr)) -> c-ptr)
@@ -90,6 +91,12 @@
              (pv/run-r2-p2-vector-host-tests chk sh root tmpdir flt-off)))
           (th/threads-stop)
           (tf/chk-ok chk (fx= (c-sh-del sh) 0) "adm_shell_destroy ok after all DBs closed")
+          ;; Destroying the shell shuts the engine's runtime down for good. The host codec must not depend on it: a codec
+          ;; compiled into the engine object answers every later call with its error value.
+          (let ((p (tf/xalloc 8)))
+            (tf/chk-ok chk (and (c-raw-ok "notes") (not (c-raw-ok "no/tes")) (fx= (tf/adm-crc32c p 8) 2351477386))
+                       "host codec works after adm_shell_destroy")
+            (tf/xfree p))
           (if (not keep-root) (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "cleanup temp root dir ok") nil)
           (tf/xfree cfg) (tf/xfree pr) (tf/xfree pt) (tf/xfree osh)
           (let ((checks (tf/chk-checks chk)) (fails (tf/chk-fails chk)))
