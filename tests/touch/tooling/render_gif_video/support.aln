@@ -1,0 +1,434 @@
+;;; tests/touch/tooling/render_gif_video/support.aln -- Macros, picture fixtures and process checks for
+;;; test_render_iteration_gif_video.aln.
+
+(module render_gif_video.support
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (import image :as img)
+  (import image_codec :as ic)
+  (import png :as png)
+  (import gif :as gif)
+  (import crypto :as crypto)
+  (export aln-lines! bounds-cases! bounds-fn! check check-gif-digest check-no-orphans check-ulimit-f1
+          expect-fail fail-cases! has-nonzero-byte make-classic-ios-dir make-photo-frames-dir str-append-rev
+          sum-checks! verify-gif-roundtrip vid-argv write-raw-video write-synth-png)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fail-closed compile-time macros for host runners and emitted .aln fixtures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return element `n` (0-indexed) of fixed-arity compile-time tuple `xs`.
+  (def- m-at (xs n) (if (= n 0) (car xs) (m-at (cdr xs) (- n 1))))
+
+  ;; Return compile-time list length in O(N) using car/cdr traversal.
+  (def- m-len (xs n) (if (null xs) n (m-len (cdr xs) (+ n 1))))
+
+  ;; Assert compile-time list `xs` has exact length `want`, failing closed with `ctx`.
+  (def- m-arity (ctx xs want)
+    (if (= (m-len xs 0) want) t (error (cat ctx ": expected " (str want) " args"))))
+
+  ;; Assert `x` is a string literal at macro-expansion time, failing closed with `ctx`.
+  (def- m-str (ctx x) (if (stringp x) x (error (cat ctx ": expected string literal"))))
+
+  ;; Append reversed compile-time list `xs` onto `ys` in O(len xs).
+  (def- m-rev-app (xs ys) (if (null xs) ys (m-rev-app (cdr xs) (cons (car xs) ys))))
+
+  ;; Split non-empty compile-time list `xs` into `(init-list . last-elem)` in O(N).
+  (def- m-split-last (xs acc)
+    (if (null (cdr xs)) (cons (reverse acc) (car xs)) (m-split-last (cdr xs) (cons (car xs) acc))))
+
+  ;; Right-fold a non-empty list of failure-count forms with `+`.
+  (def- m-sum-forms (xs) (if (null (cdr xs)) (car xs) (list '+ (car xs) (m-sum-forms (cdr xs)))))
+
+  ;; Sum one or more failure-count expressions without deep manual `(+ ... (+ ...))` nesting.
+  (defmacro sum-checks! (&rest exprs)
+    (if (null exprs) (error "sum-checks!: empty expression list") (m-sum-forms exprs)))
+
+  ;; Build one `vid-argv` call form (optionally prefixed with `timeout 5`) for `fail-cases!`.
+  (def- m-vid-expect (lbl rc vb plat ar nr pnr pna ams ntot extra with-to)
+    (let ((av (list 'vid-argv vb plat ar nr pnr pna ams ntot (cons 'list extra))))
+      (list 'expect-fail lbl (if with-to (list 'cons "timeout" (list 'cons "5" av)) av) rc)))
+
+  ;; Expand one negative CLI test row for `fail-cases!`.
+  (def- m-fail-row (gb vb ar nr np na rsym row)
+    (if (not (pairp row))
+      (error "fail-cases!: row must be a tagged list")
+      (let ((tag (car row))
+            (a (cdr row)))
+        (cond
+          ((eq tag 'raw)
+           (progn (m-arity "fail-cases! raw" a 3) (list 'expect-fail (car a) (car (cdr (cdr a))) (car (cdr a)))))
+          ((eq tag 'vid-dir)
+           (progn (m-arity "fail-cases! vid-dir" a 4)
+                  (list 'let (list (list rsym (list 'sh/exec-in-dir (m-at a 2) nil
+                                                    (list 'vid-argv vb "ios" "alien.rgb" "native.rgb" np na "5.0" "1.5"
+                                                          (list 'list "--max-frames" "1" "--out" (m-at a 3))) "")))
+                        (list 'check (list 'fx= (list 'at rsym 0) (m-at a 1))
+                              (list 'cat (m-at a 0) " rejected with rc=" (list 'str (list 'at rsym 0)))))))
+          ((or (eq tag 'drv) (eq tag 'gif-comb))
+           (if (< (m-len a 0) 2)
+             (error (cat "fail-cases! " (str tag) ": expected label rc arg..."))
+             (let ((pfx (if (eq tag 'drv)
+                          (list "build/alien-run" "--lib-dir" "lib" "bench/touch/render_iteration_gif.aln" "--combine")
+                          (list gb "--combine" "a.gif" "b.gif" "--out" "o.gif"))))
+               (list 'expect-fail (car a) (cons 'list (m-rev-app (reverse pfx) (cdr (cdr a)))) (car (cdr a))))))
+          ((eq tag 'vid)
+           (if (< (m-len a 0) 5)
+             (error "fail-cases! vid: expected label rc plat ams ntot extra...")
+             (let ((r (cdr (cdr a))))
+               (m-vid-expect (car a) (car (cdr a)) vb (car r) ar nr np na
+                             (car (cdr r)) (car (cdr (cdr r))) (cdr (cdr (cdr r))) nil))))
+          ((or (eq tag 'vid-in) (eq tag 'vid-to))
+           (if (< (m-len a 0) 6)
+             (error (cat "fail-cases! " (str tag) ": expected label rc nr-p na-p ams ntot extra..."))
+             (let ((r (cdr (cdr a))))
+               (m-vid-expect (car a) (car (cdr a)) vb "ios" ar nr (car r) (car (cdr r))
+                             (car (cdr (cdr r))) (car (cdr (cdr (cdr r)))) (cdr (cdr (cdr (cdr r))))
+                             (eq tag 'vid-to)))))
+          (t (error (cat "fail-cases!: unknown tag " (str tag))))))))
+
+  ;; Build the list of negative CLI check forms for `fail-cases!`.
+  (def- m-fail-rows (gb vb ar nr np na rsym rows acc)
+    (if (null rows) (reverse acc)
+      (m-fail-rows gb vb ar nr np na rsym (cdr rows) (cons (m-fail-row gb vb ar nr np na rsym (car rows)) acc))))
+
+  ;; Run a declarative table of negative CLI checks and return the total failure count.
+  (defmacro fail-cases! (ctx &rest rows)
+    (if (null rows)
+      (error "fail-cases!: empty row list")
+      (progn
+        (m-arity "fail-cases! ctx" ctx 6)
+        (let ((gb `gb#)
+              (vb `vb#)
+              (ar `ar#)
+              (nr `nr#)
+              (np `np#)
+              (na `na#)
+              (rs `res#))
+          (list 'let (list (list gb (m-at ctx 0)) (list vb (m-at ctx 1)) (list ar (m-at ctx 2))
+                           (list nr (m-at ctx 3)) (list np (m-at ctx 4)) (list na (m-at ctx 5)))
+                (m-sum-forms (m-fail-rows gb vb ar nr np na rs rows nil)))))))
+
+  ;; Validate that every element in `xs` is a string literal for `aln-lines!`.
+  (def- m-all-strs (ctx xs) (if (null xs) t (progn (m-str ctx (car xs)) (m-all-strs ctx (cdr xs)))))
+
+  ;; Fold compile-time Alien source lines into one newline-terminated string literal.
+  (defmacro aln-lines! (&rest xs)
+    (if (null xs) (error "aln-lines!: empty line list")
+      (progn (m-all-strs "aln-lines!" xs) (cat (string-join xs "\n") "\n"))))
+
+  ;; Format a compile-time S-expression atom or list as Alien source text.
+  (def- m-sexp (x)
+    (cond
+      ((stringp x) (cat "\"" x "\""))
+      ((pairp x)
+       (if (and (eq (car x) 'quote) (pairp (cdr x)) (null (cdr (cdr x))))
+         (let ((inner (car (cdr x))))
+           (if (or (pairp inner) (symbolp inner)) (cat "'" (m-sexp inner)) (str inner)))
+         (cat "(" (m-sexp-list x nil) ")")))
+      (t (str x))))
+
+  ;; Format a compile-time list of S-expressions separated by single spaces.
+  (def- m-sexp-list (xs acc)
+    (if (null xs) (string-join (reverse acc) " ") (m-sexp-list (cdr xs) (cons (m-sexp (car xs)) acc))))
+
+  ;; Wrap emitted predicate `expr-str` in `(edge ... label)` when `label` is non-empty.
+  (def- m-wrap-edge (expr-str label)
+    (let ((lbl (m-str "bounds-cases! label" label)))
+      (if (= (len lbl) 0) expr-str (cat "(edge " expr-str " \"" lbl "\")"))))
+
+  ;; Resolve an allowlisted draw op tag to its `dr/` module function name.
+  (def- m-draw-op (op)
+    (case op
+      (fill-rect "dr/fill-rect!") (blend-rect "dr/blend-rect!") (round-rect "dr/fill-round-rect!")
+      (stroke-rect "dr/stroke-rect!") (ring "dr/draw-touch-ring!") (ring-aa "dr/draw-touch-ring-aa!")
+      (blit-exact "dr/blit-exact-rgb!") (blit-box "dr/blit-resized-box!")
+      (blit-bilin "dr/blit-resized-bilinear!") (blit-area "dr/blit-area-rgba-crop!")
+      (else (error (cat "bounds-cases! draw: unknown op " (str op))))))
+
+  ;; Emit one check expression against buffer variable `vname` for `draw` / `rle-apply`.
+  ;; Rejects 2D pixel/rect checks (`px`, `not-px`, `out`) when `allow-2d` is nil (e.g. `rle-apply`).
+  (def- m-buf-check (vname w-str h-str allow-2d chk)
+    (cond
+      ((eq chk 'zero) (cat "(all-zero? " vname ")"))
+      ((eq chk 'nz) (cat "(not (all-zero? " vname "))"))
+      ((not (pairp chk)) (error (cat "bounds-cases! check: unknown atom " (str chk))))
+      (t (let ((tag (car chk))
+               (a (cdr chk)))
+           (cond
+             ((eq tag 'px)
+              (if (not allow-2d)
+                (error "bounds-cases! rle-apply: 2D check px requires canvas dimensions")
+                (progn (m-arity "check px" a 5) (cat "(px-is? " vname " " w-str " " (m-sexp-list a nil) ")"))))
+             ((eq tag 'not-px)
+              (if (not allow-2d)
+                (error "bounds-cases! rle-apply: 2D check not-px requires canvas dimensions")
+                (progn (m-arity "check not-px" a 5) (cat "(not (px-is? " vname " " w-str " " (m-sexp-list a nil) "))"))))
+             ((eq tag 'hash) (progn (m-arity "check hash" a 1) (cat "(fx= (buf-hash " vname ") " (m-sexp (car a)) ")")))
+             ((eq tag 'out)
+              (if (not allow-2d)
+                (error "bounds-cases! rle-apply: 2D check out requires canvas dimensions")
+                (progn (m-arity "check out" a 5) (cat "(out-eq-loop " vname " " w-str " " h-str " " (m-sexp-list a nil) " 0 0)"))))
+             ((eq tag 'bytes)
+              (progn (m-arity "check bytes" a 1)
+                     (if (not (pairp (car a))) (error "check bytes: expected byte list")
+                       (cat "(bytes-are? " vname " '(" (m-sexp-list (car a) nil) "))"))))
+             ((eq tag 'at)
+              (progn (m-arity "check at" a 2) (cat "(fx= (u8-vec-ref " vname " " (m-sexp (car a)) ") " (m-sexp (car (cdr a))) ")")))
+             (t (error (cat "bounds-cases! check: unknown tag " (str tag)))))))))
+
+  ;; Emit a conjunction of one or more buffer checks against `vname`.
+  (def- m-buf-checks (vname w-str h-str allow-2d chks acc)
+    (if (null chks)
+      (let ((xs (reverse acc))) (if (null (cdr xs)) (car xs) (cat "(and " (string-join xs " ") ")")))
+      (m-buf-checks vname w-str h-str allow-2d (cdr chks) (cons (m-buf-check vname w-str h-str allow-2d (car chks)) acc))))
+
+  ;; Emit `(let ((_bv call)) checks)` or inline single `zero`/`nz` check, wrapped with `edge`.
+  (def- m-emit-buf-case (call-str w-str h-str allow-2d chks label)
+    (if (or (not (pairp chks)) (null chks))
+      (error "bounds-cases!: checks list must be non-empty")
+      (m-wrap-edge
+        (cond
+          ((and (null (cdr chks)) (eq (car chks) 'zero)) (cat "(all-zero? " call-str ")"))
+          ((and (null (cdr chks)) (eq (car chks) 'nz)) (cat "(not (all-zero? " call-str "))"))
+          (t (cat "(let ((_bv " call-str ")) " (m-buf-checks "_bv" w-str h-str allow-2d chks nil) ")")))
+        label)))
+
+  ;; Emit one declarative bounds test case row as an Alien predicate string.
+  (def- m-bounds-row (row)
+    (if (not (pairp row))
+      (error "bounds-cases!: row must be a tagged list")
+      (let ((tag (car row))
+            (a (cdr row)))
+        (cond
+          ((eq tag 'raw)
+           (if (null a)
+             (error "bounds-cases! raw: expected at least 1 string literal")
+             (progn (m-all-strs "bounds-cases! raw" a) (string-join a "\n      "))))
+          ((eq tag 'round)
+           (progn (m-arity "bounds-cases! round" a 2)
+                  (cat "(fx= (dr/f64-round-i64 " (m-str "round x" (car a)) ") " (m-sexp (car (cdr a))) ")")))
+          ((eq tag 'pow)
+           (progn (m-arity "bounds-cases! pow" a 2)
+                  (cat "(f64= (cd/f64-pow-035 " (m-str "pow x" (car a)) ") " (m-str "pow exp" (car (cdr a))) ")")))
+          ((eq tag 'draw)
+           (progn (m-arity "bounds-cases! draw" a 8)
+                  (let ((op (m-draw-op (m-at a 0)))
+                        (w (m-sexp (m-at a 3)))
+                        (h (m-sexp (m-at a 4)))
+                        (da (m-at a 5)))
+                    (if (not (pairp da)) (error "bounds-cases! draw: args must be non-empty list")
+                      (m-emit-buf-case
+                        (cat "(" op " (u8-vec-make " (m-sexp (m-at a 1)) " " (m-sexp (m-at a 2)) ") " w " " h " " (m-sexp-list da nil) ")")
+                        w h t (m-at a 6) (m-at a 7))))))
+          ((or (eq tag 'plan-eq) (eq tag 'plan-neq))
+           (progn (m-arity "bounds-cases! plan" a 9)
+                  (let* ((sp (m-split-last a nil))
+                         (xs (car sp))
+                         (lbl (cdr sp))
+                         (dims (list (car xs) (car (cdr xs)) (car (cdr (cdr xs))) (car (cdr (cdr (cdr xs))))))
+                         (eqs (cat "(equal (ap 0 0 " (m-sexp-list dims nil) ") (mp 0 0 " (m-sexp-list xs nil) "))")))
+                    (m-wrap-edge (if (eq tag 'plan-neq) (cat "(not " eqs ")") eqs) lbl))))
+          ((eq tag 'area-hit)
+           (progn (m-arity "bounds-cases! area-hit" a 4)
+                  (cat "(ar-hit? rgba2 (mp 0 0 2 2 " (m-sexp (car a)) " " (m-sexp (car (cdr a)))
+                       " t t " (m-sexp (car (cdr (cdr a)))) " " (m-sexp (car (cdr (cdr (cdr a))))) "))")))
+          ((eq tag 'pq-near)
+           (progn (m-arity "bounds-cases! pq-near" a 6)
+                  (let* ((sp (m-split-last a nil))
+                         (sp2 (m-split-last (car sp) nil)))
+                    (m-wrap-edge (cat "(fx= (cd/palquant-nearest " (m-sexp-list (car sp2) nil) ") " (m-sexp (cdr sp2)) ")") (cdr sp)))))
+          ((eq tag 'hist-crop-zero)
+           (progn (m-arity "bounds-cases! hist-crop-zero" a 10)
+                  (let ((sp (m-split-last a nil)))
+                    (m-wrap-edge (cat "(all-zero? (cd/hist-add-rgba-crop! " (m-sexp-list (car sp) nil) "))") (cdr sp)))))
+          ((eq tag 'lzw-empty)
+           (progn (m-arity "bounds-cases! lzw-empty" a 10)
+                  (let ((sp (m-split-last a nil)))
+                    (m-wrap-edge (cat "(fx= (len (cd/gif-frame-lzw-bytes " (m-sexp-list (car sp) nil) " nil 0)) 0)") (cdr sp)))))
+          ((eq tag 'rle-apply)
+           (progn (m-arity "bounds-cases! rle-apply" a 5)
+                  (let ((bs (m-at a 2)))
+                    (if (not (pairp bs)) (error "bounds-cases! rle-apply: bytes must be non-empty list")
+                      (m-emit-buf-case
+                        (cat "(cd/rle-apply-delta! (u8-vec-make " (m-sexp (m-at a 0)) " " (m-sexp (m-at a 1))
+                             ") (mk-b '(" (m-sexp-list bs nil) ")))")
+                        "0" "0" nil (m-at a 3) (m-at a 4))))))
+          (t (error (cat "bounds-cases!: unknown tag " (str tag))))))))
+
+  ;; Emit a newline-separated list of bounds predicate rows in O(N).
+  (def- m-bounds-rows (rows acc)
+    (if (null rows) (cat (string-join (reverse acc) "\n") "\n")
+      (m-bounds-rows (cdr rows) (cons (cat "      " (m-bounds-row (car rows))) acc))))
+
+  ;; Compile-time declarative bounds-check table expanding to an `(and ...)` Alien source string.
+  (defmacro bounds-cases! (&rest rows)
+    (if (null rows) (error "bounds-cases!: empty row list") (cat "    (and\n" (m-bounds-rows rows nil) "    )\n")))
+
+  ;; Emit a complete `(def- <name> () -> bool ... (and ...))` fixture function from header lines + bounds rows.
+  (defmacro bounds-fn! (name hdr &rest rows)
+    (let ((fn (m-str "bounds-fn! name" name)))
+      (cond
+        ((= (len fn) 0) (error "bounds-fn!: empty function name"))
+        ((and (not (null hdr)) (not (pairp hdr))) (error "bounds-fn!: header must be a list of strings"))
+        ((null rows) (error "bounds-fn!: empty row list"))
+        (t (progn
+             (m-all-strs "bounds-fn! header" hdr)
+             (cat "(def- " fn " () -> bool\n"
+                  (if (null hdr) "" (cat (string-join hdr "\n") "\n"))
+                  "    (and\n" (m-bounds-rows rows nil) "    )\n"
+                  (if (null hdr) ")\n" "))\n")))))))
+
+  ;; Assert ok with diagnostic message, returning 0 on pass or 1 on failure.
+  (def check ((ok bool) (msg str)) -> i64 !io
+    (if ok
+      (progn (print (cat "  [OK] " msg)) 0)
+      (progn (print-err (cat "  [FAIL] " msg)) 1)))
+
+  ;; Fill a solid RGB24 buffer of size w*h*3 bytes with (r, g, b).
+  (def- fill-rgb-loop ((buf !u8-vec) (i i64) (n i64) (r i64) (g i64) (b i64)) -> u8-vec
+    (if (fx>= i n)
+      buf
+      (let* (((b1 !u8-vec) (u8-vec-set buf i r))
+             ((b2 !u8-vec) (u8-vec-set b1 (fx+ i 1) g))
+             ((b3 !u8-vec) (u8-vec-set b2 (fx+ i 2) b)))
+        (fill-rgb-loop b3 (fx+ i 3) n r g b))))
+
+  ;; Generate a solid w x h PNG file at path via lib/image_mods/png.
+  (def write-synth-png ((path str) (w i64) (h i64) (r i64) (g i64) (b i64)) -> bool (!fs !try)
+    (let ((rgb (fill-rgb-loop (u8-vec-make (fx* (fx* w h) 3) 0) 0 (fx* (fx* w h) 3) r g b)))
+      (match (img/image-make w h 3 8 rgb)
+        ((res/Err _) nil)
+        ((res/Ok im)
+         (match (png/png-encode im)
+           ((res/Err _) nil)
+           ((res/Ok bs) (progn (write-file path bs) t)))))))
+
+  ;; Write 8 numbered synthetic PNG frames (pfx0.png .. pfx7.png) inside dir.
+  (def- write-seq8-pngs ((dir str) (pfx str) (i i64) (base-r i64) (base-g i64) (base-b i64)) -> bool (!fs !try)
+    (if (fx>= i 8)
+      t
+      (let ((ok (write-synth-png (sh/path-join dir (cat pfx (str i) ".png"))
+                                 60 120 (fxand (fx+ base-r (fx* i 17)) 255)
+                                 (fxand (fx+ base-g (fx* i 11)) 255)
+                                 (fxand (fx+ base-b (fx* i 7)) 255))))
+        (if ok (write-seq8-pngs dir pfx (fx+ i 1) base-r base-g base-b) nil))))
+
+  ;; Write parallel `(rows names)` of `(vec r g b)` + filename as 60x120 PNGs in `dir`; fail closed on length mismatch.
+  (def- write-png-rows ((dir str) (rows (list (vec i64))) (names (list str))) -> bool (!fs !try)
+    (cond
+      ((and (null rows) (null names)) t)
+      ((or (null rows) (null names)) nil)
+      (t (let ((rgb (car rows)))
+           (if (write-synth-png (sh/path-join dir (car names)) 60 120 (at rgb 0) (at rgb 1) (at rgb 2))
+             (write-png-rows dir (cdr rows) (cdr names))
+             nil)))))
+
+  ;; Populate synthetic 3-Act PhotoGram PNG frame directory (35 PNGs) via lib/image_mods/png.
+  (def make-photo-frames-dir ((dir str)) -> bool (!fs !try)
+    (let ((_ (sh/mkdir-p dir)))
+      (and (write-seq8-pngs dir "a_s" 0 30 140 110)
+           (write-seq8-pngs dir "n_s" 0 40 90 180)
+           (write-seq8-pngs dir "a_g" 0 50 170 90)
+           (write-seq8-pngs dir "n_g" 0 60 110 190)
+           (write-png-rows dir
+             (list (vec 16 185 129) (vec 245 158 11) (vec 239 68 68))
+             (list "a_after.png" "n_restart.png" "n_after.png")))))
+
+  ;; Populate synthetic classic 6-frame iOS PNG directory via lib/image_mods/png.
+  (def make-classic-ios-dir ((dir str)) -> bool (!fs !try)
+    (let ((_ (sh/mkdir-p dir)))
+      (write-png-rows dir
+        (list (vec 50 60 180) (vec 16 185 129) (vec 34 211 153)
+              (vec 50 60 180) (vec 245 158 11) (vec 239 68 68))
+        (list "ios_alien_before.png" "ios_alien_after.png" "ios_alien_after_tap.png"
+              "ios_swiftui_before.png" "ios_swiftui_restarting.png" "ios_swiftui_after.png"))))
+
+  ;; Decode GIF at path via lib/image_mods/gif and verify dimensions, min frame count, and optional comment substring.
+  (def verify-gif-roundtrip ((path str) (exp-w i64) (exp-h i64) (min-frames i64) (need-sig str))
+      -> (pair bool str) (!fs-ro !try)
+    (if (not (sh/file-p path))
+      (cons nil (cat "missing output file " path))
+      (let* ((raw (read-file path))
+             (n (len raw))
+             (hdr-ok (and (fx> n 64) (s/starts-with raw "GIF89a") (fx= (byte raw (fx- n 1)) 59)))
+             (sig-ok (or (fx= (len need-sig) 0) (s/contains raw need-sig)))
+             (lim (ic/codec-limits 8192 8192 8388608 33554432 67108864 4096 1048576))
+             (dr (gif/gif-decode-fold raw lim (vec 0 0 0 0)
+                   (lambda ((acc (vec i64)) (fr gif/GifFrame)) -> (vec i64)
+                     (let ((im (gif/gifframe-image fr)))
+                       (vec (fx+ (at acc 0) 1) (fx+ (at acc 1) (gif/gifframe-delay fr))
+                            (img/image-width im) (img/image-height im)))))))
+        (match dr
+          ((res/Err e) (cons nil (cat "lib/gif decode failed: " e)))
+          ((res/Ok pair-r)
+           (let* ((a (car pair-r))
+                  (fc (at a 0)) (tcs (at a 1)) (w (at a 2)) (h (at a 3))
+                  (ok (and hdr-ok sig-ok (fx= w exp-w) (fx= h exp-h) (fx>= fc min-frames) (fx> tcs 0))))
+             (cons ok (cat path ": " (str w) "x" (str h) ", frames=" (str fc)
+                           ", cs=" (str tcs) ", bytes=" (str n)))))))))
+
+  ;; Check whether a binary string contains at least one non-zero byte (non-blank rendered frame).
+  (def has-nonzero-byte ((raw str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((not (fx= (byte raw i) 0)) t)
+      (t (has-nonzero-byte raw (fx+ i 1) n))))
+
+  ;; Write n-frames raw RGB24 frames (w x h) to path, injecting motion on frame 8 for onset detection.
+  (def write-raw-video ((path str) (w i64) (h i64) (n-frames i64)) -> bool !fs
+    (let* ((fsz (fx* (fx* w h) 3))
+           (f-still (fill-rgb-loop (u8-vec-make fsz 0) 0 fsz 30 40 60))
+           (f-move (fill-rgb-loop (u8-vec-make fsz 0) 0 fsz 180 210 140))
+           (fd (fd-open path 21 420)))
+      (if (fx< fd 0)
+        nil
+        (let* ((ok (write-raw-frames-loop fd f-still f-move fsz 0 n-frames))
+               (crc (fd-close fd)))
+          (and ok (fx= crc 0))))))
+
+  ;; Helper writing n-frames RGB24 frames into open fd.
+  (def- write-raw-frames-loop ((fd i64) (f-still u8-vec) (f-move u8-vec) (fsz i64)
+                               (i i64) (n i64)) -> bool !fs
+    (if (fx>= i n)
+      t
+      (let* ((buf (if (fx>= i 8) f-move f-still))
+             (w (fd-pwrite-u8 fd buf 0 fsz (fx* i fsz))))
+        (if (fx= w fsz) (write-raw-frames-loop fd f-still f-move fsz (fx+ i 1) n) nil))))
+
+  ;; Append reversed string list `xs` onto `ys` in O(len xs).
+  (def str-append-rev ((xs (list str)) (ys (list str))) -> (list str)
+    (if (null xs) ys (str-append-rev (cdr xs) (cons (car xs) ys))))
+
+  ;; Build standard render_iteration_video argv with optional trailing flags.
+  (def vid-argv ((vid-bin str) (plat str) (araw str) (nraw str) (nr-png str) (na-png str)
+                 (ams str) (ntot str) (extra (list str))) -> (list str)
+    (let ((base (list vid-bin plat araw nraw "64" "128" nr-png na-png
+                      "0.2" "0.1" "1.0" ams "0.5" "1.0" ntot "f")))
+      (str-append-rev (reverse base) extra)))
+
+  ;; Run a shell command under plain `ulimit -f 1` and verify it exits cleanly with rc=1.
+  (def check-ulimit-f1 ((label str) (cmd str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "ulimit -f 1; " cmd)) "")))
+      (check (fx= (at r 0) 1) (cat "plain ulimit -f 1 " label " exited cleanly rc=" (str (at r 0))))))
+
+  ;; Verify directory `dir` contains zero orphan `.tmp.*` or `.spool.*` files.
+  (def check-no-orphans ((dir str) (msg str)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list "sh" "-c" (cat "ls -A \"" dir "\" | grep -E '\\.(tmp|spool)\\.' || true")) "")))
+      (check (fx= (len (s/trim (at r 1))) 0) msg)))
+
+  ;; Run a command and assert it exits with a specific non-zero code (negative CLI test).
+  (def expect-fail ((label str) (argv (list str)) (exp-rc i64)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd argv ""))
+           (rc (at r 0)))
+      (check (fx= rc exp-rc) (cat label " rejected with rc=" (str rc)))))
+
+  ;; Verify a rendered GIF matches its exact golden byte size and SHA-256 digest.
+  (def check-gif-digest ((label str) (path str) (exp-bytes i64) (exp-sha str))
+      -> i64 (!io !fs-ro !try)
+    (let* ((raw (if (sh/file-p path) (read-file path) ""))
+           (got-bytes (len raw))
+           (got-sha (crypto/sha256-hex raw)))
+      (check (and (fx= got-bytes exp-bytes) (equal got-sha exp-sha))
+             (cat label " exact digest: bytes=" (str got-bytes) " sha256=" got-sha)))))

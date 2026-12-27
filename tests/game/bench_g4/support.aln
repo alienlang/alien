@@ -1,0 +1,70 @@
+;;; tests/game/bench_g4/support.aln -- Shared types, checks, paths and compiler calls of bench_g4_test.aln.
+
+(module bench_g4.support
+  (import result :as res)
+  (import sh :as sh)
+  (export Ctx EnvPairs Out StrList build chk ctx-dir ctx-elf ctx-fake ctx-node ctx-root ctx-unpriv fake has-text
+          make-ctx need pass shell skip src strict swap swap-all work)
+
+  ;; Shared paths: checkout, compiled benchmark, Node, private work directory, stand-in checkout and optional unpriv wrapper.
+  (struct Ctx (root str) (elf str) (node str) (dir str) (fake str) (unpriv StrList))
+
+  ;; Exit status, stdout and stderr.
+  (type Out (tuple i64 str str))
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  (type StrList (list str))
+
+  ;; ---- Checks ----
+
+  ;; Report a failed condition and return it.
+  (def chk ((ok bool) (msg str)) -> bool !io (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+  ;; Print a passing line.
+  (def pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_g4: " msg)) t))
+
+  ;; Print an explicit skip line when an environment-dependent check cannot run.
+  (def skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] bench_g4: " msg)) t))
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; Replace every occurrence of old in s from pos.
+  (def swap-all ((s str) (old str) (new str) (pos i64)) -> str
+    (let ((hit (string-find s old pos)))
+      (if (fx< hit 0)
+        s
+        (swap-all (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))) old new (fx+ hit (len new))))))
+
+  ;; Replace the first occurrence of old in s, which must exist.
+  (def swap ((s str) (old str) (new str)) -> str
+    (let ((hit (string-find s old 0)))
+      (if (fx< hit 0) (error (cat "fixture lacks: " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+  ;; Path of a file in the checkout, the work directory and the stand-in checkout.
+  (def src ((c Ctx) (name str)) -> str (sh/path-join (ctx-root c) name))
+  (def work ((c Ctx) (name str)) -> str (sh/path-join (ctx-dir c) name))
+  (def fake ((c Ctx) (name str)) -> str (sh/path-join (ctx-fake c) name))
+
+  ;; Run a shell program with arguments, which must succeed.
+  (def shell ((program str) (args StrList)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 60 nil (append (list "/bin/sh" "-c" program "_") args) "")))
+      (chk (fx= (at r 0) 0) (cat program ": " (at r 2)))))
+
+  ;; ---- Compile gates and pure checks ----
+
+  ;; Compiler command with strict types and IR verification.
+  (def strict ((c Ctx) (path str) (more StrList)) -> StrList
+    (append (list (src c "build/alien") "--lib-dir" (src c "lib") "--lib-dir" (src c "bench/games") "--strict-types"
+                  "--verify-ir" "--file" (src c path))
+            more))
+
+  ;; Compile one source at -O2.
+  (def build ((c Ctx) (path str) (more StrList)) -> bool (!io !fs-ro !exec)
+    (let ((r (sh/exec-timeout 300 nil (strict c path (cons "-O2" more)) "")))
+      (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+
+  ;; Unwrap a checked value or raise its error.
+  (def (need a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e)))))
