@@ -1,5 +1,5 @@
 ;;; tests/audio_rt/compiler/a64_smoke_s.aln -- Typed Alien-S logic for the Android and Apple AArch64
-;;; certification smoke harnesses (tests/audio_rt/a64_android_smoke.c and a64_mac_smoke.c).
+;;; hosted certification smoke driver (tests/audio_rt/a64_smoke_driver.aln).
 ;;; The leaves own the deterministic signal, the 512-frame parity plan, the hostile FPCR/FPSR words,
 ;;; the callee-saved sentinels and each call's verdict, block formatting, render-energy sums,
 ;;; --w3-size parsing, and all frame-pointer backtrace state. C keeps only what Typed Alien-S
@@ -48,7 +48,7 @@
 ;; Kernels run W1 biquad8, W2 svf16, W3 synth64, W6 comp_lim. Each gets an init at 48000 and
 ;; four 128-frame blocks, and W1 also gets the 999-frame error call between them, so the error
 ;; exit faces the same callee-saved and hostile-FP checks as the success exits. Expected codes
-;; are ADSP_OK (0) and ADSP_ERR_ARG (-2), pinned by static assertions in both C harnesses.
+;; are ADSP_OK (0) and ADSP_ERR_ARG (-2), pinned by static assertions in the C ABI binding.
 (def adsp_s_smoke_plan ((p (slice u8 mut))) -> i64
   (if (< (len p) 1344) (return -1))
   (let ((e i64 0) (ki i64 0) (nd i64 0))

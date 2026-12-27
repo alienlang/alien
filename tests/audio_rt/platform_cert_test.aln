@@ -3,14 +3,13 @@
 ;;; Emits audited direct AArch64 NEON Mach-O objects (macOS 14, iOS 17, iOS 17 Simulator) and Android
 ;;; API-29 ELF64 objects for W1 (`adsp_w1_gain_mix`, `adsp_w1_biquad8`), W2 (`adsp_w2_svf16`), W3
 ;;; (`adsp_w3_synth64`), and W6 (`adsp_w6_comp_lim`), checks ELF64 `.note.GNU-stack` & `.rodata` alignment
-;;; with `readelf`, builds and runs the portable `a64_android_smoke.c` harness on Linux hosts against the C11
-;;; kernels, and (when host Apple Xcode or Android API-29 NDK toolchains are installed) links and verifies
-;;; `a64_mac_smoke.c` (macOS run + FP backtrace, iOS link, iOS Simulator link) and `a64_android_smoke.c`
-;;; (`-Wl,-z,max-page-size=16384`, 0 TEXTREL, non-exec GNU_STACK, 16 KiB PT_LOAD). Every run's dumped
-;;; `TAG_k` block lines are compared 0-ULP in Pure Alien against the `audio_rt.sched` golden refs.
-;;; Without Xcode, `a64_mac_smoke.c` is still compiled to Mach-O with its undefined symbols resolved, and it
-;;; runs on qemu-aarch64 against a stand-in SDK (tests/audio_rt/apple/apple_sdk_stub.aln) with planted ABI,
-;;; FPCR/FPSR, and backtrace faults. The stand-in SDK has its own temporary directory, so an export never
+;;; with `readelf` and runs the hosted Alien smoke driver against Linux C11 kernels. With Xcode or the
+;;; Android API-29 NDK, it also links the driver to the SDKs (macOS run + FP backtrace, iOS link,
+;;; iOS Simulator link/run, and Android 0 TEXTREL, non-exec GNU_STACK and 16 KiB PT_LOAD).
+;;; Every run's dumped `TAG_k` block lines are compared 0-ULP against the `audio_rt.sched` golden refs.
+;;; The Apple objects get Mach-O symbol closure checks without Xcode. QEMU executes the Apple paths
+;;; against a stand-in SDK (tests/audio_rt/apple/apple_sdk_stub.aln), and the Android callback with
+;;; direct NEON kernels. Planted ABI, FPCR/FPSR, backtrace and render faults must fail. The stand-in SDK has its own temporary directory, so an export never
 ;;; contains it. tests/audio_rt/apple/a64_smoke_leaf_s_test.aln covers the smoke leaves.
 ;;; Missing optional SDKs report explicit `[SKIP]` lines; prints `0` on pass.
 ;;; Optional CLI mode (when invoked directly via `alien-run` or `ALIEN_ADSP_CERT_BUNDLE=<dir>`):
@@ -40,7 +39,7 @@
          (dig (lambda ((sh i64)) -> str (let ((d (fxand (fxshr u sh) 15))) (sub hx d (fx+ d 1))))))
     (cat (dig 28) (dig 24) (dig 20) (dig 16) (dig 12) (dig 8) (dig 4) (dig 0))))
 
-;; Deterministic rational signal matching `bench_native.c`, `a64_mac_smoke.c`, and `a64_android_smoke.c`.
+;; Deterministic rational signal matching the benchmark and the platform smoke plan.
 (def- make-sig ((mul i64) (add i64) (i i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 128) (reverse acc)
     (let* ((m (fx- (fx* 2 (mod (fx+ (fx* i mul) add) 16)) 15))
@@ -381,14 +380,36 @@
        (progn (print-err (cat "[FAIL] PT_LOAD missing 16 KiB (0x4000) alignment in " path)) 1))
       (t 0))))
 
-;; Optional Android NDK API-29 link & 16 KiB ELF64 verification (prints `[SKIP]` if NDK absent).
+;; This translation unit owns the typed SDK and machine ABI.
+(def- smoke-binding ((root str)) -> str
+  (sh/path-join root "tests/audio_rt/bridges/a64_smoke_native.h"))
+
+;; Use the same hosted program for normal builds and for source-level fault replays.
+(def- smoke-source ((root str)) -> str
+  (sh/path-join root "tests/audio_rt/a64_smoke_driver.aln"))
+
+;; Build a hosted Alien driver in the linker's native object format.
+(def- compile-smoke-object ((root str) (source str) (target str) (options (list str)) (obj str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--lib" "--target" target
+                                     "--strict-types" "--verify-ir" "-O2" "--caps" "ffi,io"
+                                     "--file" source "--out-obj" obj) options) "")))
+    (if (fx= (at r 0) 0) 0
+      (progn (print-err (cat "[FAIL] hosted audio smoke driver (" target "):\n" (at r 2))) 1))))
+
+;; Compile the checked-in driver for the requested platform.
+(def- compile-smoke-driver ((root str) (target str) (options (list str)) (obj str)) -> i64 (!io !exec)
+  (compile-smoke-object root (smoke-source root) target options obj))
+
+;; Link the actual Android API-29 NDK smoke binary and check ELF link hygiene.
 (def- check-android-ndk-link ((root str) (dir str) (re (? str))) -> i64 (!io !exec)
   (if-some (ndk (find-tool "aarch64-linux-android29-clang"))
     (let* ((inc (sh/path-join root "ext/audio_rt"))
            (out (sh/path-join dir "a64_android_smoke"))
+           (driver (cat out ".o"))
+           (rc-driver (compile-smoke-driver root "aarch64-linux-android" (list "--android-api" "29") driver))
            (r (sh/exec-cmd (list ndk "-std=c11" "-O2" "-fvisibility=hidden" "-Wl,-z,max-page-size=16384"
                                  (cat "-I" inc) (cat "-I" dir)
-                                 (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
+                                 "-D_POSIX_C_SOURCE=200809L" "-x" "c" (smoke-binding root) "-x" "none" driver
                                  (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                  (sh/path-join dir "adsp_native_leaf_s_android.o")
                                  (sh/path-join dir "adsp_shim_leaf_s_android.o") (sh/path-join dir "adsp_aaudio_core_leaf_s_android.o") (sh/path-join dir "a64_smoke_s_android.o")
@@ -401,7 +422,7 @@
                                  (sh/path-join dir "adsp_w3_synth64_android.o")
                                  (sh/path-join dir "adsp_w6_comp_lim_android.o")
                                  "-laaudio" "-lm" "-o" out) "")))
-      (if (not (fx= (at r 0) 0))
+      (if (not (and (fx= rc-driver 0) (fx= (at r 0) 0)))
         (progn (print-err (cat "[FAIL] Android NDK API-29 link failed:\n" (at r 2))) 1)
         (if-some (re-p re)
           (let ((rc (check-linked-android-elf re-p out)))
@@ -429,7 +450,7 @@
                                          "--emit-header"
                                          (sh/path-join (sh/dirname out) (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "") 0))
 
-;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
+;; Build + run `Android audio smoke driver` on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.
 (def- check-host-android-smoke ((root str) (dir str)) -> i64 (!io !fs-ro !exec)
   (let ((tgt (host-linux-target)) (cc (find-tool "clang")))
@@ -443,13 +464,15 @@
               (kl (sh/path-join dir "a64_smoke_s_host.o"))
               (cl (sh/path-join dir "adsp_aaudio_core_leaf_s_host.o"))
               (bin (sh/path-join dir "a64_android_smoke_host"))
+              (driver (cat bin ".o"))
+              (rc-driver (compile-smoke-driver root tgt nil driver))
               (rl (fx+ (compile-host-leaf ab root tgt "lib/audio_rt/adsp_native_leaf_s.aln" nl)
                        (fx+ (compile-host-leaf ab root tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" sl)
                             (fx+ (compile-host-leaf ab root tgt "tests/audio_rt/compiler/a64_smoke_s.aln" kl)
                                  (compile-host-leaf ab root tgt "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln" cl)))))
               (rb (sh/exec-cmd (list (or cc "clang") "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
-                                     (sh/path-join root "tests/audio_rt/a64_android_smoke.c")
+                                     "-D_POSIX_C_SOURCE=200809L" "-x" "c" (smoke-binding root) "-x" "none" driver
                                      (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                      (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") nl sl cl kl
                                      (sh/path-join dir "adsp_w1_gain_mix.c") (sh/path-join dir "adsp_w1_biquad8.c")
@@ -457,6 +480,7 @@
                                      (sh/path-join dir "adsp_w6_comp_lim.c") "-lm" "-o" bin) "")))
          (cond
            ((not (fx= rl 0)) (progn (print-err "[FAIL] host Typed Alien-S leaf compile for a64_android_smoke") 1))
+           ((not (fx= rc-driver 0)) 1)
            ((not (fx= (at rb 0) 0)) (progn (print-err (cat "[FAIL] host a64_android_smoke build:\n" (at rb 2))) 1))
            (t
             (let* ((rr (sh/exec-cmd (list bin) ""))
@@ -466,38 +490,34 @@
                 ((not (equal par "")) (progn (print-err (cat "[FAIL] host a64_android_smoke: " par)) 1))
                 (t (progn (print "[OK] platform_cert_test (host a64_android_smoke: 28-block 0-ULP parity vs audio_rt.sched + AAudio core callback)") 0)))))))))))
 
-;; Smoke variants for emulated AArch64: name, harness source, and defines. The two Apple ones run the
-;; shipped CoreAudio adapter against the stand-in SDK; the Android one adds the native ABI checks that
-;; the portable host run above leaves out.
+;; Emulated variants select the SDK branch to exercise in the common binding.
 (def- qemu-variants () -> (list (vec any))
-  (list (vec "a64_mac_smoke (macOS paths)" "a64_mac_smoke.c" (list "-D__APPLE__=1" "-DSTUB_OSX=1"))
-        (vec "a64_mac_smoke (iOS paths)" "a64_mac_smoke.c" (list "-D__APPLE__=1" "-DSTUB_OSX=0"))
-        (vec "a64_android_smoke (native checks)" "a64_android_smoke.c" nil)))
+  (list (vec "a64_mac_smoke (macOS paths)" (list "-D__APPLE__=1" "-DSTUB_OSX=1"))
+        (vec "a64_mac_smoke (iOS paths)" (list "-D__APPLE__=1" "-DSTUB_OSX=0"))
+        (vec "a64_android_smoke (native checks)" nil)))
 
 ;; Compiler flags for every emulated AArch64 build. Linux lets the compiler allocate x18, which Android
 ;; and Apple reserve, so -ffixed-x18 gives the emulated C code the same register contract.
 (def- qemu-cflags () -> (list str)
   (list "-std=gnu11" "-O2" "-ffp-contract=off" "-ffixed-x18" "-Wall" "-Wextra" "-Werror" "-DA64_SMOKE_NATIVE=1"))
 
-;; Statically link one harness variant with the audited NEON kernels and production leaves for AArch64
-;; Linux. `src-dir` holds the harness, so a planted fault can use its own copy, and `tmp` holds the
-;; stand-in SDK.
-(def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (src-dir str) (v (vec any)) (bin str)) -> (vec any) !exec
+;; Statically link the driver and ABI binding with the production leaves and audited NEON kernels.
+(def- build-qemu-smoke ((root str) (dir str) (tmp str) (cc str) (binding str) (driver str) (v (vec any)) (bin str)) -> (vec any) !exec
   (let* ((ext (sh/path-join root "ext/audio_rt"))
          (e (lambda ((p str)) -> str (sh/path-join ext p)))
          (d (lambda ((p str)) -> str (sh/path-join dir p)))
-         (platform (if (null (at v 2)) (list (e "android/adsp_aaudio_core.c") (d "adsp_aaudio_core_leaf_s_android.o"))
+         (platform (if (null (at v 1)) (list (e "android/adsp_aaudio_core.c") (d "adsp_aaudio_core_leaf_s_android.o"))
                      (list (sh/path-join tmp "stub_sdk.c") (e "apple/adsp_coreaudio_core.c") (e "apple/adsp_coreaudio_host.c")
                            (sh/path-join tmp "adsp_coreaudio_host_leaf_s_qemu.o")
                            (sh/path-join tmp "adsp_coreaudio_core_leaf_s_qemu.o")))))
     (sh/exec-cmd (append (cons cc (qemu-cflags))
                          (append (list "-static" (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" ext) (cat "-I" dir)
-                                       (sh/path-join src-dir (at v 1)) (e "native/adsp_gate.c")
+                                       "-x" "c" binding "-x" "none" driver (e "native/adsp_gate.c")
                                        (d "adsp_native_leaf_s_android.o") (d "adsp_shim_leaf_s_android.o")
                                        (d "a64_smoke_s_android.o") (d "adsp_w1_gain_mix_android.o")
                                        (d "adsp_w1_biquad8_android.o") (d "adsp_w2_svf16_android.o")
                                        (d "adsp_w3_synth64_android.o") (d "adsp_w6_comp_lim_android.o"))
-                                 (append (at v 2) (append platform (list "-lm" "-o" bin)))))
+                                 (append (at v 1) (append platform (list "-lm" "-o" bin)))))
                  "")))
 
 ;; Instructions of disassembly `lines` that name x18, in address order, with single spaces.
@@ -509,12 +529,12 @@
 
 ;; Compile one harness variant from `src-dir` alone and list its x18 instructions: "" when they are
 ;; exactly the two captures and the restore in call_captured, else what was found.
-(def- x18-audit ((root str) (dir str) (tmp str) (cc str) (src-dir str) (v (vec any))) -> str !exec
+(def- x18-audit ((root str) (dir str) (tmp str) (cc str) (binding str) (v (vec any))) -> str !exec
   (let* ((obj (sh/path-join tmp "x18_audit.o"))
          (r (sh/exec-cmd (append (cons cc (qemu-cflags))
-                                 (append (at v 2)
+                                 (append (at v 1)
                                          (list (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                               (cat "-I" dir) "-c" (sh/path-join src-dir (at v 1)) "-o" obj)))
+                                               (cat "-I" dir) "-c" "-x" "c" binding "-o" obj)))
                          ""))
          (od (s/trim (at (sh/exec-cmd (list cc "-print-prog-name=objdump") "") 1))))
     (if (not (fx= (at r 0) 0)) (cat "compile failed\n" (at r 2))
@@ -527,20 +547,8 @@
 ;; First harness variant whose x18 audit fails, with the reason, or "".
 (def- x18-variants-fault ((root str) (dir str) (tmp str) (cc str) (vs (list (vec any)))) -> str !exec
   (if (null vs) ""
-    (let ((bad (x18-audit root dir tmp cc (sh/path-join root "tests/audio_rt") (car vs))))
+    (let ((bad (x18-audit root dir tmp cc (smoke-binding root) (car vs))))
       (if (equal bad "") (x18-variants-fault root dir tmp cc (cdr vs)) (cat (at (car vs) 0) ": " bad)))))
-
-;; A function whose assembly leaves x18 as the only free register: it compiles only when the compiler
-;; may allocate x18.
-(def- x18-probe-c () -> str
-  "long f(long a);
-long f(long a) {
-  __asm__ volatile(\"\" : : \"r\"(a) : \"x0\", \"x1\", \"x2\", \"x3\", \"x4\", \"x5\", \"x6\", \"x7\", \"x8\", \"x9\", \"x10\",
-                   \"x11\", \"x12\", \"x13\", \"x14\", \"x15\", \"x16\", \"x17\", \"x19\", \"x20\", \"x21\", \"x22\", \"x23\",
-                   \"x24\", \"x25\", \"x26\", \"x27\", \"x28\", \"x30\");
-  return 0;
-}
-")
 
 ;; `flags` without -ffixed-x18.
 (def- without-fixed-x18 ((flags (list str)) (acc (list str))) -> (list str)
@@ -550,24 +558,22 @@ long f(long a) {
 
 ;; Require that the compiler never allocates x18 and that call_captured puts the caller's value back.
 (def- check-x18-contract ((root str) (dir str) (tmp str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((probe (sh/path-join tmp "x18_probe.c"))
-         (build (lambda ((flags (list str))) -> i64
-                  (at (sh/exec-cmd (append (cons cc flags) (list "-fno-omit-frame-pointer" "-c" probe "-o" (cat probe ".o"))) "") 0)))
-         (tests (sh/path-join root "tests/audio_rt"))
+  (let* ((build (lambda ((flags (list str))) -> i64
+                  (at (sh/exec-cmd (append (cons cc flags)
+                              (list "-DADSP_SMOKE_PROBE_X18" "-fno-omit-frame-pointer" "-c" "-x" "c"
+                                    (smoke-binding root) "-o" (sh/path-join tmp "x18_probe.o"))) "") 0)))
          (fdir (sh/path-join tmp "x18_fault"))
-         (hdr "bridges/a64_smoke_native.h")
+         (bad-hdr (sh/path-join fdir "a64_smoke_native.h"))
          (restore "\"ldr x18, [x10, #304]\\n\"")
          (mac (car (qemu-variants))))
-    (write-file probe (x18-probe-c))
-    (sh/mkdir-p (sh/path-join fdir "bridges"))
-    (write-file (sh/path-join fdir (at mac 1)) (read-file (sh/path-join tests (at mac 1))))
-    (write-file (sh/path-join fdir hdr) (s/replace-all (read-file (sh/path-join tests hdr)) restore ""))
+    (sh/mkdir-p fdir)
+    (write-file bad-hdr (s/replace-all (read-file (smoke-binding root)) restore ""))
     (let ((bad (x18-variants-fault root dir tmp cc (qemu-variants))))
       (cond
         ((not (and (fx= (build (without-fixed-x18 (qemu-cflags) nil)) 0) (not (fx= (build (qemu-cflags)) 0))))
          (progn (print-err "[FAIL] the emulated build flags do not reserve x18") 1))
         ((not (equal bad "")) (progn (print-err (cat "[FAIL] x18 contract, " bad)) 1))
-        ((not (equal (x18-audit root dir tmp cc fdir mac) "x18 used by: str x18, [x10, #304]; str x18, [x10, #312]"))
+        ((not (equal (x18-audit root dir tmp cc bad-hdr mac) "x18 used by: str x18, [x10, #304]; str x18, [x10, #312]"))
          (progn (print-err "[FAIL] x18 audit accepted a capture without the restore") 1))
         (t (progn (print "[OK] platform_cert_test (x18 reserved in emulated builds and restored after every captured call)") 0))))))
 
@@ -577,9 +583,9 @@ long f(long a) {
   (if (null vs) acc
     (let* ((v (car vs))
            (bin (sh/path-join tmp "smoke_qemu"))
-           (rb (build-qemu-smoke root dir tmp cc (sh/path-join root "tests/audio_rt") v bin))
+           (rb (build-qemu-smoke root dir tmp cc (smoke-binding root) (sh/path-join tmp "smoke_driver_qemu.o") v bin))
            (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-           (args (if (null (at v 2)) nil (list "--w3-size" size)))
+           (args (if (null (at v 1)) nil (list "--w3-size" size)))
            (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list qemu bin) args) "") rb))
            (par (if (fx= (at rr 0) 0) (refs-parity (at rr 1) (read-file (sh/path-join dir "refs_fused.txt")))
                   (cat (at rr 1) (at rr 2)))))
@@ -588,46 +594,62 @@ long f(long a) {
                            (progn (print (cat "[OK] platform_cert_test (qemu-aarch64 " (at v 0) ")")) acc)
                            (progn (print-err (cat "[FAIL] qemu-aarch64 " (at v 0) ": " par)) (fx+ acc 1)))))))
 
-;; Faults for the C boundary: name, file, unique text, replacement, and the diagnostic each must cause.
-;; Instructions added after the kernel call stand in for a kernel that breaks its ABI.
+;; Each fault must reach its diagnostic after the link succeeds. Instructions after the
+;; call stand in for a NEON kernel that breaks its ABI.
 (def- boundary-faults () -> (list (vec str))
-  (let ((hdr "bridges/a64_smoke_native.h") (blr "\"blr x9\\n\""))
-    (list (vec "x19 lost" hdr blr "\"blr x9\\nmov x19, xzr\\n\"" "kernel init ABI")
-          (vec "x28 lost" hdr blr "\"blr x9\\nmov x28, xzr\\n\"" "kernel init ABI")
-          (vec "d8 lost" hdr blr "\"blr x9\\nfmov d8, xzr\\n\"" "kernel init ABI")
-          (vec "d15 lost" hdr blr "\"blr x9\\nfmov d15, xzr\\n\"" "kernel init ABI")
-          (vec "x18 changed" hdr blr "\"blr x9\\neor x18, x18, #1\\n\"" "kernel init ABI")
-          (vec "wrong return code" hdr blr "\"blr x9\\nmov w0, #7\\n\"" "W1 err ABI")
-          (vec "FPCR changed" hdr blr "\"blr x9\\nmsr fpcr, xzr\\n\"" "hostile FPCR/FPSR")
-          (vec "FPSR changed" hdr blr "\"blr x9\\nmsr fpsr, xzr\\n\"" "hostile FPCR/FPSR")
-          (vec "wrong sampled frame" "a64_mac_smoke.c" "__ss.__fp;" "__ss.__fp + 16;" "backtrace chain"))))
+  (let ((blr "\"blr x9\\n\""))
+    (list (vec "x19 lost" blr "\"blr x9\\nmov x19, xzr\\n\"" "kernel init ABI")
+          (vec "x28 lost" blr "\"blr x9\\nmov x28, xzr\\n\"" "kernel init ABI")
+          (vec "d8 lost" blr "\"blr x9\\nfmov d8, xzr\\n\"" "kernel init ABI")
+          (vec "d15 lost" blr "\"blr x9\\nfmov d15, xzr\\n\"" "kernel init ABI")
+          (vec "x18 changed" blr "\"blr x9\\neor x18, x18, #1\\n\"" "kernel init ABI")
+          (vec "wrong return code" blr "\"blr x9\\nmov w0, #7\\n\"" "W1 err ABI")
+          (vec "FPCR changed" blr "\"blr x9\\nmsr fpcr, xzr\\n\"" "hostile FPCR/FPSR")
+          (vec "FPSR changed" blr "\"blr x9\\nmsr fpsr, xzr\\n\"" "hostile FPCR/FPSR")
+          (vec "wrong sampled frame" "__ss.__fp;" "__ss.__fp + 16;" "backtrace chain"))))
 
-;; Require every boundary fault to fail the macOS variant with its own diagnostic.
+;; Refuse to build a mutant if the original call site is absent or ambiguous.
+(def- patch-once ((src str) (out str) (old str) (new str)) -> bool (!fs !fs-ro)
+  (let* ((text (read-file src))
+         (pos (string-find text old 0)))
+    (and (fx>= pos 0) (fx< (string-find text old (fx+ pos 1)) 0)
+         (progn (write-file out (s/replace-all text old new)) t))))
+
+;; A mutant is killed only when the compiled program exits 1 with its expected failed assertion.
+(def- expect-smoke-fault ((row (vec str)) (rr (vec any))) -> i64 !io
+  (if (and (fx= (at rr 0) 1) (s/contains (at rr 2) (at row 3)))
+    (progn (print (cat "[OK] planted fault: " (at row 0) " -> " (at row 3))) 0)
+    (progn (print-err (cat "[FAIL] fault not caught: " (at row 0) " rc=" (str (at rr 0)) "\n" (at rr 2))) 1)))
+
+;; Link and run a planted fault in the same lane as its normal test.
+(def- run-smoke-fault ((root str) (dir str) (tmp str) (cc str) (qemu str) (binding str) (driver str)
+                      (v (vec any)) (row (vec str))) -> i64 (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "fault_qemu"))
+         (rb (build-qemu-smoke root dir tmp cc binding driver v bin))
+         (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
+         (args (if (null (at v 1)) nil (list "--w3-size" size))))
+    (expect-smoke-fault row (if (fx= (at rb 0) 0) (sh/exec-cmd (append (list qemu bin) args) "")
+                              (vec -1 "" (at rb 2))))))
+
+;; Replay the existing machine-boundary checks against the shared driver.
 (def- kill-boundary-faults ((root str) (dir str) (tmp str) (cc str) (qemu str) (rows (list (vec str)))) -> i64
     (!io !fs !fs-ro !exec)
-  (if (null rows)
-    (progn (print (cat "[OK] platform_cert_test (" (str (len (boundary-faults))) " planted boundary faults caught)")) 0)
-    (let* ((row (car rows))
-           (tests (sh/path-join root "tests/audio_rt"))
-           (fdir (sh/path-join tmp "fault"))
-           (copy (lambda ((p str))
-                   (write-file (sh/path-join fdir p) (read-file (sh/path-join tests p)))))
-           (text (read-file (sh/path-join tests (at row 1))))
-           (pos (string-find text (at row 2) 0))
-           (once (and (fx>= pos 0) (fx< (string-find text (at row 2) (fx+ pos 1)) 0)))
-           (bin (sh/path-join tmp "fault_qemu")))
-      (progn
-        (sh/mkdir-p (sh/path-join fdir "bridges"))
-        (copy "a64_mac_smoke.c")
-        (copy "bridges/a64_smoke_native.h")
-        (write-file (sh/path-join fdir (at row 1)) (s/replace-all text (at row 2) (at row 3)))
-        (let* ((rb (build-qemu-smoke root dir tmp cc fdir (car (qemu-variants)) bin))
-               (size (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
-               (rr (if (fx= (at rb 0) 0) (sh/exec-cmd (list qemu bin "--w3-size" size) "") (vec -1 "" (at rb 2)))))
-          (if (and once (fx= (at rr 0) 1) (s/contains (at rr 2) (at row 4)))
-            (kill-boundary-faults root dir tmp cc qemu (cdr rows))
-            (progn (print-err (cat "[FAIL] boundary fault not caught: " (at row 0) " rc=" (str (at rr 0)) "\n" (at rr 2)))
-                   1)))))))
+  (if (null rows) 0
+    (let* ((row (car rows)) (binding (sh/path-join tmp "fault_binding.h"))
+           (driver (sh/path-join tmp "smoke_driver_qemu.o")))
+      (if (not (patch-once (smoke-binding root) binding (at row 1) (at row 2)))
+        (progn (print-err (cat "[FAIL] could not plant " (at row 0))) 1)
+        (fx+ (run-smoke-fault root dir tmp cc qemu binding driver (car (qemu-variants)) row)
+             (kill-boundary-faults root dir tmp cc qemu (cdr rows)))))))
+
+;; A successful but silent W3 callback must fail independently on Apple and Android.
+(def- kill-render-fault ((root str) (dir str) (tmp str) (cc str) (qemu str) (v (vec any)) (row (vec str))) -> i64
+    (!io !fs !fs-ro !exec)
+  (let ((src (sh/path-join tmp "fault_driver.aln")) (obj (sh/path-join tmp "fault_driver.o")))
+    (if (and (patch-once (smoke-source root) src (at row 1) (at row 2))
+             (fx= (compile-smoke-object root src "aarch64-linux" nil obj) 0))
+      (run-smoke-fault root dir tmp cc qemu (smoke-binding root) obj v row)
+      (progn (print-err (cat "[FAIL] could not compile " (at row 0))) 1))))
 
 ;; Run the smoke harnesses live on AArch64 where a cross compiler with a static C library and qemu exist.
 (def- check-qemu-smoke ((root str) (dir str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -635,17 +657,27 @@ long f(long a) {
         (leaf (lambda ((nm str)) -> i64
                 (compile-host-leaf (sh/path-join root "build/alien") root "aarch64-linux" (cat "ext/audio_rt/apple/" nm ".aln")
                                    (sh/path-join tmp (cat nm "_qemu.o")))))
-        (probe (sh/path-join tmp "probe.c")))
-    (write-file probe "#include <signal.h>\n#include <stdio.h>\nint main(void) { return puts(\"ok\") < 0; }\n")
+        (probe (sh/path-join tmp "probe")))
     (cond
       ((or (equal cc "") (equal qemu ""))
        (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): aarch64-linux-gnu-gcc or qemu-aarch64 not found") 0))
-      ((not (fx= (at (sh/exec-cmd (list cc "-static" probe "-o" (sh/path-join tmp "probe")) "") 0) 0))
+      ((not (fx= (at (sh/exec-cmd (list cc "-static" "-nostartfiles" "-x" "c" "/dev/null" "-Wl,-e,0" "-o" probe) "") 0) 0))
        (progn (print "[SKIP] platform_cert_test (qemu-aarch64 smoke): static AArch64 C library not found") 0))
+      ((not (fx= (compile-smoke-driver root "aarch64-linux" nil (sh/path-join tmp "smoke_driver_qemu.o")) 0)) 1)
       ((not (and (fx= (leaf "adsp_coreaudio_host_leaf_s") 0) (fx= (leaf "adsp_coreaudio_core_leaf_s") 0)))
        (progn (print-err "[FAIL] CoreAudio leaf compile for aarch64-linux") 1))
       (t (let ((rc (fx+ (check-x18-contract root dir tmp cc) (run-qemu-variants root dir tmp cc qemu (qemu-variants) 0))))
-           (if (fx= rc 0) (kill-boundary-faults root dir tmp cc qemu (boundary-faults)) rc))))))
+           (if (not (fx= rc 0)) rc
+             (let ((apple (vec "macOS GenericOutput silent" "(mac-render unit buf right)"
+                               "(progn (mac-render unit buf right) (ffi-memset buf 0 1024) 0)"
+                               "CoreAudio GenericOutput rendered nonzero"))
+                   (android (vec "Android AAudio callback silent" "(ctx-render ctx slot buf right)"
+                                 "(progn (ctx-render ctx slot buf right) (ffi-memset buf 0 1024) 0)"
+                                 "AA direct NEON nonzero render"))
+                   (vs (qemu-variants)))
+               (fx+ (kill-boundary-faults root dir tmp cc qemu (boundary-faults))
+                    (fx+ (kill-render-fault root dir tmp cc qemu (car vs) apple)
+                         (kill-render-fault root dir tmp cc qemu (nth 2 vs) android))))))))))
 
 ;; Symbols the macOS harness may take from outside the emitted objects: the unchanged C shims, the C
 ;; library, and AudioToolbox. Anything else undefined would break the real link.
@@ -655,7 +687,12 @@ long f(long a) {
         "_adsp_ca_manager_destroy" "_adsp_shim_stats_init" "_adsp_ca_ctx_create" "_adsp_ca_ctx_destroy"
         "_adsp_ca_render_callback" "_adsp_gate_publish_ready" "_adsp_gate_open" "_AudioUnitRender" "___stderrp"
         "___stdoutp" "_printf" "_puts" "_putchar" "_fprintf" "_fwrite" "_strlen" "_bzero" "_memset" "_memcpy"
-        "_sigaction" "_setitimer" "___stack_chk_fail" "___stack_chk_guard"))
+        "_sigaction" "_setitimer" "___stack_chk_fail" "___stack_chk_guard"
+        "_calloc" "_free" "_posix_memalign" "_write" "___error" "__exit" "_close" "_dlsym"
+        "_getpagesize" "_madvise" "_mmap" "_munmap" "_pthread_cond_destroy" "_pthread_cond_init"
+        "_pthread_get_stackaddr_np" "_pthread_get_stacksize_np" "_pthread_getspecific"
+        "_pthread_key_create" "_pthread_key_delete" "_pthread_mutex_destroy" "_pthread_mutex_init"
+        "_pthread_self" "_pthread_setspecific" "_sched_yield" "_nanosleep"))
 
 ;; First of `names` that no emitted object defines and `mac-smoke-imports` does not list, or "".
 (def- first-unresolved ((names (list str)) (defs (list str))) -> str
@@ -687,7 +724,7 @@ long f(long a) {
                        (append defs
                                (list (cat "-I" (sh/path-join tmp "sdk")) (cat "-I" (sh/path-join tmp "libc"))
                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)
-                                     "-c" (sh/path-join root "tests/audio_rt/a64_mac_smoke.c") "-o" obj)))
+                                     "-c" "-x" "c" (smoke-binding root) "-o" obj)))
                ""))
 
 ;; Compile the harness to Mach-O for each `(target tag osx)` row with stand-in headers, resolve every
@@ -697,22 +734,26 @@ long f(long a) {
   (if (null rows) (check-macho-wrong-side root dir tmp cc)
     (let* ((tag (at (car rows) 1)) (osx (at (car rows) 2))
            (obj (sh/path-join tmp (cat "a64_mac_smoke_" tag ".o")))
+           (driver (cat obj ".driver"))
+           (target (cond ((equal tag "macos") "aarch64-apple-darwin")
+                         ((equal tag "ios") "aarch64-apple-ios") (t "aarch64-apple-ios-sim")))
+           (rc-driver (compile-smoke-driver root target (list "--minos" (if (fx= osx 1) "14.0" "17.0")) driver))
            (r (compile-macho-harness root dir tmp cc (at (car rows) 0) (list (cat "-DSTUB_OSX=" (str osx))) obj))
            (defs (lambda ((nm str)) -> (list str)
                    (ma/macho-exports (sh/path-join dir (cat nm "_" tag ".o"))))))
-      (if (not (fx= (at r 0) 0))
-        (progn (print-err (cat "[FAIL] a64_mac_smoke.c compile for " tag ":\n" (at r 2))) 1)
-        (let* ((und (ma/macho-undefined obj))
-               (miss (first-unresolved und
-                                       (append (append (defs "a64_smoke_s") (defs "adsp_w1_biquad8"))
-                                               (append (defs "adsp_w2_svf16")
-                                                       (append (defs "adsp_w3_synth64") (defs "adsp_w6_comp_lim"))))))
+      (if (not (and (fx= rc-driver 0) (fx= (at r 0) 0)))
+        (progn (print-err (cat "[FAIL] Apple audio smoke binding compile for " tag ":\n" (at r 2))) 1)
+        (let* ((und (append (ma/macho-undefined obj) (ma/macho-undefined driver)))
+               (defined (append (ma/macho-exports obj) (ma/macho-exports driver)))
+               (kernels (append (defs "a64_smoke_s") (append (defs "adsp_w1_biquad8")
+                                (append (defs "adsp_w2_svf16") (append (defs "adsp_w3_synth64") (defs "adsp_w6_comp_lim"))))))
+               (miss (first-unresolved und (append defined kernels)))
                (bad (platform-imports-fault und osx)))
           (cond
-            ((not (equal miss "")) (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " needs undefined symbol " miss)) 1))
-            ((not (equal bad "")) (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " " bad)) 1))
+            ((not (equal miss "")) (progn (print-err (cat "[FAIL] Apple audio smoke binding for " tag " needs undefined symbol " miss)) 1))
+            ((not (equal bad "")) (progn (print-err (cat "[FAIL] Apple audio smoke binding for " tag " " bad)) 1))
             ((equal (platform-imports-fault und (fx- 1 osx)) "")
-             (progn (print-err (cat "[FAIL] a64_mac_smoke.c for " tag " also passes the other platform's import check")) 1))
+             (progn (print-err (cat "[FAIL] Apple audio smoke binding for " tag " also passes the other platform's import check")) 1))
             (t (check-macho-harness root dir tmp cc (cdr rows)))))))))
 
 ;; Build the iOS paths for the macOS target, as a compiler that leaves TARGET_OS_OSX undefined would do
@@ -727,7 +768,7 @@ long f(long a) {
        (progn (print-err "[FAIL] the macOS import check accepted an object built from the iOS paths") 1))
       ((not (and (not (fx= (at r-none 0) 0)) (s/contains (at r-none 2) "pass -DSTUB_OSX=1")))
        (progn (print-err "[FAIL] the stand-in SDK accepted a compile that names no platform") 1))
-      (t (progn (print "[OK] platform_cert_test (a64_mac_smoke.c Mach-O compile + symbol closure + per-platform imports: macOS, iOS, iOS Simulator)") 0)))))
+      (t (progn (print "[OK] platform_cert_test (Apple audio smoke binding Mach-O compile + symbol closure + per-platform imports: macOS, iOS, iOS Simulator)") 0)))))
 
 ;; Without Xcode, check the Apple harness with the stand-in SDK: Mach-O compile, then live emulation.
 ;; `dir` holds the emitted objects and is only read. Everything built here goes to `tmp`.
@@ -738,7 +779,7 @@ long f(long a) {
       (t
        (fx+ (if (or (equal cc "")
                     (not (s/contains (at (sh/exec-cmd (list cc "--print-targets") "") 1) "aarch64")))
-              (progn (print "[SKIP] platform_cert_test (a64_mac_smoke.c Mach-O compile): AArch64-capable clang not found") 0)
+              (progn (print "[SKIP] platform_cert_test (Apple audio smoke binding Mach-O compile): AArch64-capable clang not found") 0)
               (check-macho-harness root dir tmp cc
                                    (list (vec "arm64-apple-macos14.0" "macos" 1) (vec "arm64-apple-ios17.0" "ios" 0)
                                          (vec "arm64-apple-ios17.0-simulator" "iossim" 0))))
@@ -783,10 +824,12 @@ long f(long a) {
 (def- check-iossim-link-run ((xc str) (root str) (dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (sim-bin (sh/path-join dir "a64_sim_smoke"))
+         (driver (cat sim-bin ".o"))
+         (rc-driver (compile-smoke-driver root "aarch64-apple-ios-sim" (list "--minos" "17.0") driver))
          (r (sh/exec-cmd (list xc "--sdk" "iphonesimulator" "clang" "-arch" "arm64"
                                "-mios-simulator-version-min=17.0" "-std=c11" "-O2"
                                (cat "-I" inc) (cat "-I" dir)
-                               (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
+                               "-D_DARWIN_C_SOURCE=1" "-x" "c" (smoke-binding root) "-x" "none" driver
                                (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                (sh/path-join dir "adsp_native_leaf_s_iossim.o")
                                (sh/path-join dir "adsp_shim_leaf_s_iossim.o") (sh/path-join dir "a64_smoke_s_iossim.o")
@@ -800,7 +843,7 @@ long f(long a) {
                                (sh/path-join dir "adsp_w3_synth64_iossim.o")
                                (sh/path-join dir "adsp_w6_comp_lim_iossim.o")
                                "-framework" "AudioToolbox" "-lm" "-o" sim-bin) "")))
-    (if (not (fx= (at r 0) 0))
+    (if (not (and (fx= rc-driver 0) (fx= (at r 0) 0)))
       (progn (print-err (cat "[FAIL] iOS Simulator arm64 link failed:\n" (at r 2))) 1)
       (let ((booted (sh/exec-cmd (list xc "simctl" "list" "devices" "booted") "")))
         (cond
@@ -822,9 +865,11 @@ long f(long a) {
   (if-some (xc (find-tool "xcrun"))
     (let* ((inc (sh/path-join root "ext/audio_rt"))
            (mac-bin (sh/path-join dir "a64_mac_smoke"))
+           (driver (cat mac-bin ".o"))
+           (rc-driver (compile-smoke-driver root "aarch64-apple-darwin" (list "--minos" "14.0") driver))
            (r-m (sh/exec-cmd (list xc "--sdk" "macosx" "clang" "-arch" "arm64" "-mmacosx-version-min=14.0"
                                    "-std=c11" "-O2" (cat "-I" inc) (cat "-I" dir)
-                                   (sh/path-join root "tests/audio_rt/a64_mac_smoke.c")
+                                   "-D_DARWIN_C_SOURCE=1" "-x" "c" (smoke-binding root) "-x" "none" driver
                                    (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                    (sh/path-join dir "adsp_native_leaf_s_macos.o")
                                    (sh/path-join dir "adsp_shim_leaf_s_macos.o") (sh/path-join dir "a64_smoke_s_macos.o")
@@ -841,7 +886,7 @@ long f(long a) {
                                    (sh/path-join dir "adsp_w3_synth64_macos.o")
                                    (sh/path-join dir "adsp_w6_comp_lim_macos.o")
                                    "-framework" "AudioToolbox" "-framework" "CoreAudio" "-lm" "-o" mac-bin) ""))
-           (rc-mac (if (not (fx= (at r-m 0) 0))
+           (rc-mac (if (not (and (fx= rc-driver 0) (fx= (at r-m 0) 0)))
                      (progn (print-err (cat "[FAIL] macOS arm64 link failed:\n" (at r-m 2))) 1)
                      (let* ((w3sz (s/trim (read-file (sh/path-join dir "w3_proc_size.txt"))))
                             (rr (sh/exec-cmd (list mac-bin "--w3-size" w3sz) ""))
