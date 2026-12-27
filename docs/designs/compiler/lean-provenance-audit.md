@@ -159,9 +159,13 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **Current `--provenance-audit` snapshot:** `475` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
-  - `166` generated: `113` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
-  - `293` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`, `109` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+- **Current `--provenance-audit` snapshot:** `477` files. Print it with
+  `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when counts are stale.
+  - `167` generated: `114` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates.
+    `2` support libraries. `14` negative fixtures.
+  - `294` proof files: `146` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`,
+    `109` `design-model-only`, `2` support proofs. None is untagged or invalid.
+    The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
 - **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 477 Lean files, including the U64

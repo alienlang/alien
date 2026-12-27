@@ -5,6 +5,7 @@
   (import at_state :as st)
   (import at_step_setup :as su)
   (import at_step :as sp)
+  (import train_planner_core :as tpc)
   (export
     at-reset-train-state-zero at-stage-microbatch-host at-validate-lr at-validate-window-inputs
     at-op-init-weights at-op-load-weights-f32 at-op-dump-weights-f32
@@ -99,61 +100,134 @@
            (blo (cu/at-narrow-int blo-i)) (bhi (cu/at-narrow-int (/ (- bu blo-i) m))))
       (+ (* (fxxor ahi bhi) m) (fxxor alo blo))))
 
-  (def- init-base-loop ((eng int) (tab int) (i i64) (n i64) (seed int) (is-bf16 bool) (dst int) (sc int)) -> i64 !ffi
+  ;; Helper: writes a 16-bit little-endian value at ptr+off.
+  (def- write-u16-le ((p int) (off i64) (v i64)) -> i64 !ffi
+    (ffi-write-u8 p off (fxand v 255))
+    (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255)) 0)
+
+  ;; Helper: computes max 2D layer projection BF16 byte size (for LoRA/GRPO FP8 1-projection staging).
+  (def- max-proj-bf16-bytes ((eng int)) -> i64 !ffi
+    (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+           (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
+           (e0 (fx* qkvd H)) (e1 (fx* H qd)) (e2 (fx* (fx* 2 I) H)) (e3 (fx* H I))
+           (m01 (if (fx> e0 e1) e0 e1)) (m23 (if (fx> e2 e3) e2 e3)))
+      (fx* (if (fx> m01 m23) m01 m23) 2)))
+
+  ;; Helper: returns budgeted A_work device staging pointer for 1-projection LoRA/GRPO FP8 staging.
+  ;; The planner guarantees sz_work >= max_proj_bf16_bytes for all LoRA/GRPO FP8 configs (zero unbudgeted cuMemAlloc).
+  (def- acquire-proj-stage ((eng int)) -> (pair i64 int) !ffi
+    (let ((need (max-proj-bf16-bytes eng))
+          (szw (st/at-plan-u64 eng 240)))
+      (if (fx<= need szw)
+        (cons 0 (+ (ffi-read-u64 eng (st/ENG_SLAB)) (st/at-plan-u64 eng 232)))
+        (cons (cu/AT_ERR_PLAN_INVALID) 0))))
+
+  ;; Helper: quantizes one staged BF16 projection [rows, cols] in tmp_bf into W_fp8[li, pidx] and W_fp8_t[li, pidx].
+  (def- quant-staged-proj ((eng int) (tmp-bf int) (li i64) (pidx i64) (sc int)) -> i64 !ffi
+    (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+           (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
+           (rows (cond ((fx= pidx 0) qkvd) ((fx= pidx 1) H) ((fx= pidx 2) (fx* 2 I)) (t H)))
+           (cols (cond ((fx= pidx 0) H) ((fx= pidx 1) qd) ((fx= pidx 2) H) (t I)))
+           (foff (cond ((fx= pidx 0) (st/at-mo-u64 eng 264))
+                       ((fx= pidx 1) (st/at-mo-u64 eng 272))
+                       ((fx= pidx 2) (st/at-mo-u64 eng 280))
+                       (t (st/at-mo-u64 eng 288))))
+           (nel (fx* rows cols))
+           (r0 (su/at-fp8-reduce-amax eng tmp-bf (st/at-fp8-w-amax eng li pidx) nel sc)))
+      (if (not (fx= r0 0)) r0
+        (su/at-fp8-transpose-quant eng nil t tmp-bf
+          (st/at-w-fp8-layer eng li foff) (st/at-w-fp8-t-layer eng li foff)
+          (st/at-fp8-w-amax eng li pidx) (st/at-fp8-w-inv-scale eng li pidx) 0 rows cols sc))))
+
+  ;; Initializes base tensors in Split-FP32 (pretrain), BF16 (LoRA/GRPO BF16), or W_base+staged-FP8 (LoRA/GRPO FP8).
+  (def- init-base-loop ((eng int) (tab int) (i i64) (n i64) (seed int) (is-bf16 bool) (fp8-lora bool)
+                        (dst-bf int) (dst-lo int) (tmp-bf int) (tab-2d-start i64) (sc int)) -> i64 !ffi
     (if (fx>= i n) 0
       (let* ((e (+ tab (fx* i 16))) (off (ffi-read-i64 e 0)) (nel (ffi-read-i64 e 8))
-             (is-n (if (fx>= off (st/at-mo-u64 eng 64)) 1 0))
+             (is-n (if (fx< off (st/at-mo-u64 eng 0)) 1 0))
              (g (min-i64 (fx/ (fx+ nel 255) 256) 4096))
              (sd (xor-u64 seed (* (+ i 1) 11400714819323198485)))
-             (fn (if is-bf16 "k_init_slice_bf16" "k_init_slice_f32"))
-             (es (if is-bf16 2 4)))
-        (st/at-karg-u64 eng 0 (+ dst (fx* off es))) (st/at-karg-u64 eng 1 nel)
-        (st/at-karg-u64 eng 2 sd) (st/at-karg-f32 eng 3 0.02) (st/at-karg-u32 eng 4 is-n)
-        (let ((r (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) fn g 1 1 256 1 1 0 sc)))
-          (if (not (fx= r 0)) r (init-base-loop eng tab (fx+ i 1) n seed is-bf16 dst sc))))))
+             (ldb (st/at-mo-u64 eng 56))
+             (r (cond
+                  ((and fp8-lora (fx>= off ldb))
+                   (let* ((k (fx- i tab-2d-start)) (li (fx/ k 4)) (pidx (fxmod k 4)))
+                     (st/at-karg-u64 eng 0 tmp-bf) (st/at-karg-u64 eng 1 nel)
+                     (st/at-karg-u64 eng 2 sd) (st/at-karg-f32 eng 3 0.02) (st/at-karg-u32 eng 4 0)
+                     (let ((r0 (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_init_slice_bf16"
+                                              g 1 1 256 1 1 0 sc)))
+                       (if (fx= r0 0) (quant-staged-proj eng tmp-bf li pidx sc) r0))))
+                  (is-bf16
+                   (progn
+                     (st/at-karg-u64 eng 0 (+ dst-bf (fx* off 2))) (st/at-karg-u64 eng 1 nel)
+                     (st/at-karg-u64 eng 2 sd) (st/at-karg-f32 eng 3 0.02) (st/at-karg-u32 eng 4 is-n)
+                     (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_init_slice_bf16" g 1 1 256 1 1 0 sc)))
+                  (t
+                   (progn
+                     (st/at-karg-u64 eng 0 (+ dst-bf (fx* off 2))) (st/at-karg-u64 eng 1 (+ dst-lo (fx* off 2)))
+                     (st/at-karg-u64 eng 2 nel) (st/at-karg-u64 eng 3 sd)
+                     (st/at-karg-f32 eng 4 0.02) (st/at-karg-u32 eng 5 is-n)
+                     (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_init_slice_f32" g 1 1 256 1 1 0 sc))))))
+        (if (not (fx= r 0)) r
+          (init-base-loop eng tab (fx+ i 1) n seed is-bf16 fp8-lora dst-bf dst-lo tmp-bf tab-2d-start sc)))))
 
-  (def- init-lora-loop ((eng int) (tab int) (i i64) (n i64) (seed int) (dst int) (sc int)) -> i64 !ffi
+  (def- init-lora-loop ((eng int) (tab int) (i i64) (n i64) (seed int) (dst-bf int) (dst-lo int) (sc int)) -> i64 !ffi
     (if (fx>= i n) 0
       (let ((sl (fxmod i 11)))
         (if (or (fx= sl 0) (fx= sl 4) (fx= sl 6) (fx= sl 9))
           (let* ((e (+ tab (fx* i 16))) (off (ffi-read-i64 e 0)) (nel (ffi-read-i64 e 8))
                  (g (min-i64 (fx/ (fx+ nel 255) 256) 4096))
                  (sd (xor-u64 seed (* (+ i 10001) 13787848793156543929))))
-            (st/at-karg-u64 eng 0 (+ dst (fx* off 4))) (st/at-karg-u64 eng 1 nel)
-            (st/at-karg-u64 eng 2 sd) (st/at-karg-f32 eng 3 0.02) (st/at-karg-u32 eng 4 0)
+            (st/at-karg-u64 eng 0 (+ dst-bf (fx* off 2))) (st/at-karg-u64 eng 1 (+ dst-lo (fx* off 2)))
+            (st/at-karg-u64 eng 2 nel) (st/at-karg-u64 eng 3 sd)
+            (st/at-karg-f32 eng 4 0.02) (st/at-karg-u32 eng 5 0)
             (let ((r (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_init_slice_f32" g 1 1 256 1 1 0 sc)))
-              (if (not (fx= r 0)) r (init-lora-loop eng tab (fx+ i 1) n seed dst sc))))
-          (init-lora-loop eng tab (fx+ i 1) n seed dst sc)))))
+              (if (not (fx= r 0)) r (init-lora-loop eng tab (fx+ i 1) n seed dst-bf dst-lo sc))))
+          (init-lora-loop eng tab (fx+ i 1) n seed dst-bf dst-lo sc)))))
 
   (def at-op-init-weights ((eng int) (seed int)) -> i64 !ffi
     (let* ((sc (ffi-read-u64 eng (st/ENG_S_COMP)))
            (s0 (cu/cu-stream-sync sc)))
       (if (not (fx= s0 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
         (let* ((pretrain (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)))
-               (ntr (st/at-plan-u64 eng 24))
-               (g (min-i64 (fx/ (fx+ ntr 255) 256) 4096))
-               (r0 (if pretrain
-                     (let ((z0 (cu/cu-memset-async (st/at-w-master-f32 eng) 0 (st/at-plan-u64 eng 80) sc)))
-                       (if (fx= z0 0)
-                         (init-base-loop eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) 0 (ffi-read-i64 eng (st/ENG_BASE_NTAB)) seed nil (st/at-w-master-f32 eng) sc)
-                         z0))
-                     (let* ((z0 (cu/cu-memset-async (st/at-w-model-bf16 eng) 0 (st/at-plan-u64 eng 48) sc))
-                            (z1 (if (fx= z0 0) (cu/cu-memset-async (st/at-w-master-f32 eng) 0 (st/at-plan-u64 eng 80) sc) z0))
-                            (z2 (if (fx= z1 0) (init-base-loop eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) 0 (ffi-read-i64 eng (st/ENG_BASE_NTAB)) seed t (st/at-w-model-bf16 eng) sc) z1)))
-                       (if (fx= z2 0) (init-lora-loop eng (ffi-read-u64 eng (st/ENG_LORA_TABS)) 0 (ffi-read-i64 eng (st/ENG_LORA_NTAB)) seed (st/at-w-master-f32 eng) sc) z2))))
-               (r1 (if (fx= r0 0)
-                     (progn
-                       (st/at-karg-u64 eng 0 (st/at-w-master-f32 eng)) (st/at-karg-u64 eng 1 (st/at-w-train-bf16 eng)) (st/at-karg-u64 eng 2 ntr)
-                       (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_cast_f32_to_bf16" g 1 1 256 1 1 0 sc))
-                     r0))
-               (r2 (if (and (fx= r1 0) (not (fx= (st/at-cfg-i32 eng 96) 0))) (su/at-refresh-fp8-weights eng sc) r1)))
-          (if (not (fx= r2 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
-            (let ((r3 (at-reset-train-state-zero eng)))
-              (if (not (fx= r3 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
-                (let ((zmet (+ eng (st/ENG_SCR))))
-                  (ffi-write-i64 eng (st/ENG_WIN_CTR) 0)
-                  (cu/c-memset zmet 0 104) (st/at-set-last-metrics eng zmet)
-                  (cu/AT_OK)))))))))
+               (use-fp8 (not (fx= (st/at-cfg-i32 eng 96) 0)))
+               (fp8-lora (and (not pretrain) use-fp8))
+               (tab-2d-start (if (not (fx= (st/at-cfg-i32 eng 48) 0)) 1 2))
+               (stg (if fp8-lora (acquire-proj-stage eng) (cons 0 0))))
+          (if (not (fx= (car stg) 0))
+            (car stg)
+            (let* ((tmp-bf (cdr stg))
+                   (r0 (if pretrain
+                         (let* ((z0 (cu/cu-memset-async (st/at-w-train-bf16 eng) 0 (st/at-plan-u64 eng 64) sc))
+                                (z1 (if (fx= z0 0)
+                                      (cu/cu-memset-async (st/at-w-master-f32 eng) 0 (st/at-plan-u64 eng 80) sc) z0)))
+                           (if (fx= z1 0)
+                             (init-base-loop eng (ffi-read-u64 eng (st/ENG_BASE_TABS))
+                                             0 (ffi-read-i64 eng (st/ENG_BASE_NTAB)) seed nil nil
+                                             (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng) 0 tab-2d-start sc)
+                             z1))
+                         (let* ((z0 (cu/cu-memset-async (st/at-w-model-bf16 eng) 0 (st/at-plan-u64 eng 48) sc))
+                                (z1 (if (fx= z0 0)
+                                      (cu/cu-memset-async (st/at-w-train-bf16 eng) 0 (st/at-plan-u64 eng 64) sc) z0))
+                                (z2 (if (fx= z1 0)
+                                      (cu/cu-memset-async (st/at-w-master-f32 eng) 0 (st/at-plan-u64 eng 80) sc) z1))
+                                (z3 (if (fx= z2 0)
+                                      (init-base-loop eng (ffi-read-u64 eng (st/ENG_BASE_TABS))
+                                                      0 (ffi-read-i64 eng (st/ENG_BASE_NTAB))
+                                                      seed t fp8-lora (st/at-w-model-bf16 eng) 0 tmp-bf tab-2d-start sc)
+                                      z2)))
+                           (if (fx= z3 0)
+                             (init-lora-loop eng (ffi-read-u64 eng (st/ENG_LORA_TABS))
+                                             0 (ffi-read-i64 eng (st/ENG_LORA_NTAB))
+                                             seed (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng) sc)
+                             z3)))))
+              (if (not (fx= r0 0))
+                (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                (let ((r3 (at-reset-train-state-zero eng)))
+                  (if (not (fx= r3 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                    (let ((zmet (+ eng (st/ENG_SCR))))
+                      (ffi-write-i64 eng (st/ENG_WIN_CTR) 0)
+                      (cu/c-memset zmet 0 104) (st/at-set-last-metrics eng zmet)
+                      (cu/AT_OK)))))))))))
 
   (def- check-f32-bf16-range ((src int) (i i64) (n i64)) -> bool !ffi
     (if (fx>= i n) t
@@ -173,31 +247,80 @@
         (cu/c-memcpy (+ dst (fx* pos es)) (+ src (fx* off es)) (fx* nel es))
         (unpack-tab-copy tab (fx+ i 1) n dst src (fx+ pos nel) es))))
 
-  (def- load-packed-f32 ((eng int) (tab int) (ntab i64) (lel i64) (pel i64) (src int) (nel i64) (df32 int) (dbf int)) -> i64 !ffi
+  ;; Split-FP32 host pack/unpack matching PTX emit-split-fp32-pack/unpack bit-for-bit,
+  ;; calling the Lean-extracted exact 2^32 bijection in train_planner_core.aln directly.
+  (def- pack-split-slice ((hbf int) (hlo int) (src int) (off i64) (pos i64) (j i64) (nel i64)) -> i64 !ffi
+    (if (fx>= j nel) 0
+      (let* ((u (ffi-read-u32 src (fx* (fx+ pos j) 4)))
+             (bf (tpc/split-fp32-pack-bf16 u))
+             (lo (tpc/split-fp32-pack-lo16 u))
+             (doff (fx* (fx+ off j) 2)))
+        (write-u16-le hbf doff bf)
+        (write-u16-le hlo doff lo)
+        (pack-split-slice hbf hlo src off pos (fx+ j 1) nel))))
+
+  (def- pack-tab-split ((tab int) (i i64) (n i64) (hbf int) (hlo int) (src int) (pos i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((e (+ tab (fx* i 16))) (off (ffi-read-i64 e 0)) (nel (ffi-read-i64 e 8)))
+        (pack-split-slice hbf hlo src off pos 0 nel)
+        (pack-tab-split tab (fx+ i 1) n hbf hlo src (fx+ pos nel)))))
+
+  (def- unpack-split-slice ((dst int) (hbf int) (hlo int) (off i64) (pos i64) (j i64) (nel i64)) -> i64 !ffi
+    (if (fx>= j nel) 0
+      (let* ((soff (fx* (fx+ off j) 2))
+             (bf (ffi-read-u16 hbf soff))
+             (lo (ffi-read-u16 hlo soff))
+             (u (tpc/split-fp32-unpack bf lo)))
+        (ffi-write-i32 dst (fx* (fx+ pos j) 4) u)
+        (unpack-split-slice dst hbf hlo off pos (fx+ j 1) nel))))
+
+  (def- unpack-tab-split ((tab int) (i i64) (n i64) (dst int) (hbf int) (hlo int) (pos i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (let* ((e (+ tab (fx* i 16))) (off (ffi-read-i64 e 0)) (nel (ffi-read-i64 e 8)))
+        (unpack-split-slice dst hbf hlo off pos 0 nel)
+        (unpack-tab-split tab (fx+ i 1) n dst hbf hlo (fx+ pos nel)))))
+
+  (def- load-packed-split ((eng int) (tab int) (ntab i64) (lel i64) (pel i64)
+                           (src int) (nel i64) (dbf int) (dlo int)) -> i64 !ffi
     (cond
       ((= src 0) (cu/AT_ERR_INVALID_ARG))
       ((not (fx= nel lel)) (cu/AT_ERR_BOUNDS))
       ((not (check-f32-bf16-range src 0 nel)) (cu/AT_ERR_NONFINITE))
       (t
-       (let ((hpad (cu/c-calloc pel 4)))
-         (if (= hpad 0) (cu/AT_ERR_OOM_HOST)
-           (let* ((_ (pack-tab-copy tab 0 ntab hpad src 0 4))
+       (let ((hbf (cu/c-calloc pel 2)) (hlo (cu/c-calloc pel 2)))
+         (if (or (= hbf 0) (= hlo 0))
+           (progn (cu/c-free hbf) (cu/c-free hlo) (cu/AT_ERR_OOM_HOST))
+           (let* ((_ (pack-tab-split tab 0 ntab hbf hlo src 0))
                   (sc (ffi-read-u64 eng (st/ENG_S_COMP)))
                   (r0 (cu/cu-stream-sync sc))
-                  (r1 (if (fx= r0 0) (cu/cu-htod-async df32 hpad (fx* pel 4) sc) r0))
-                  (r2 (if (and (fx= r1 0) (not (= dbf 0)))
-                        (let ((g (min-i64 (fx/ (fx+ pel 255) 256) 4096)))
-                          (st/at-karg-u64 eng 0 df32) (st/at-karg-u64 eng 1 dbf) (st/at-karg-u64 eng 2 pel)
-                          (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_cast_f32_to_bf16" g 1 1 256 1 1 0 sc))
-                        r1))
+                  (r1 (if (fx= r0 0) (cu/cu-htod-async dbf hbf (fx* pel 2) sc) r0))
+                  (r2 (if (fx= r1 0) (cu/cu-htod-async dlo hlo (fx* pel 2) sc) r1))
                   (r3 (if (fx= r2 0)
                         (progn (st/at-karg-u64 eng 0 (st/at-optim-state-ptr eng))
                                (st/at-klaunch eng (ffi-read-i64 eng (st/ENG_MOD1)) "k_invalidate_optim_bounds" 1 1 1 32 1 1 0 sc))
                         r2))
                   (rs (cu/cu-stream-sync sc)))
-             ;; Never free DMA-staged hpad if stream drain failed (quarantine active DMA buffer).
-             (if (fx= rs 0) (cu/c-free hpad))
+             ;; Never free DMA-staged hbf/hlo if stream drain failed (quarantine active DMA buffers).
+             (if (fx= rs 0) (progn (cu/c-free hbf) (cu/c-free hlo)))
              (if (and (fx= r3 0) (fx= rs 0)) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA)))))))))
+
+  (def- dump-packed-split ((eng int) (tab int) (ntab i64) (lel i64) (pel i64)
+                           (dbf int) (dlo int) (dst int) (nel i64)) -> i64 !ffi
+    (cond
+      ((= dst 0) (cu/AT_ERR_INVALID_ARG))
+      ((not (fx= nel lel)) (cu/AT_ERR_BOUNDS))
+      (t
+       (let ((s0 (cu/cu-stream-sync (ffi-read-u64 eng (st/ENG_S_COMP)))))
+         (if (not (fx= s0 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+           (let ((hbf (cu/c-calloc pel 2)) (hlo (cu/c-calloc pel 2)))
+             (if (or (= hbf 0) (= hlo 0))
+               (progn (cu/c-free hbf) (cu/c-free hlo) (cu/AT_ERR_OOM_HOST))
+               (let* ((r0 (cu/cu-dtoh hbf dbf (fx* pel 2)))
+                      (r1 (if (fx= r0 0) (cu/cu-dtoh hlo dlo (fx* pel 2)) r0)))
+                 (if (not (fx= r1 0))
+                   (progn (cu/c-free hbf) (cu/c-free hlo) (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                   (progn (unpack-tab-split tab 0 ntab dst hbf hlo 0)
+                          (cu/c-free hbf) (cu/c-free hlo) (cu/AT_OK)))))))))))
 
   (def- dump-packed-f32 ((eng int) (tab int) (ntab i64) (lel i64) (pel i64) (df32 int) (dst int) (nel i64)) -> i64 !ffi
     (cond
@@ -214,31 +337,82 @@
                    (progn (unpack-tab-copy tab 0 ntab dst hpad 0 4) (cu/c-free hpad) (cu/AT_OK)))))))))))
 
   (def at-op-load-weights-f32 ((eng int) (src int) (nel i64)) -> i64 !ffi
-    (let ((rc (load-packed-f32 eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) (ffi-read-i64 eng (st/ENG_BASE_NTAB))
-                               (ffi-read-i64 eng (st/ENG_BASE_LEL)) (st/at-plan-u64 eng 24)
-                               src nel (st/at-w-master-f32 eng) (st/at-w-train-bf16 eng))))
+    (let ((rc (load-packed-split eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) (ffi-read-i64 eng (st/ENG_BASE_NTAB))
+                                 (ffi-read-i64 eng (st/ENG_BASE_LEL)) (st/at-plan-u64 eng 24)
+                                 src nel (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng))))
       (if (not (fx= rc 0)) rc
-        (let* ((sc (ffi-read-u64 eng (st/ENG_S_COMP)))
-               (r1 (if (not (fx= (st/at-cfg-i32 eng 96) 0)) (su/at-refresh-fp8-weights eng sc) 0)))
-          (if (not (fx= r1 0)) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
-            (let ((r2 (at-reset-train-state-zero eng)))
-              (if (fx= r2 0) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA)))))))))
+        (let ((r2 (at-reset-train-state-zero eng)))
+          (if (fx= r2 0) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA)))))))
 
   (def at-op-dump-weights-f32 ((eng int) (dst int) (nel i64)) -> i64 !ffi
-    (dump-packed-f32 eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) (ffi-read-i64 eng (st/ENG_BASE_NTAB))
-                     (ffi-read-i64 eng (st/ENG_BASE_LEL)) (st/at-plan-u64 eng 24)
-                     (st/at-w-master-f32 eng) dst nel))
+    (dump-packed-split eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) (ffi-read-i64 eng (st/ENG_BASE_NTAB))
+                       (ffi-read-i64 eng (st/ENG_BASE_LEL)) (st/at-plan-u64 eng 24)
+                       (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng) dst nel))
 
   (def- check-bf16-finite ((src int) (i i64) (n i64)) -> bool !ffi
     (if (fx>= i n) t
       (let ((u (ffi-read-u16 src (fx* i 2))))
         (if (fx= (fxand u 32640) 32640) nil (check-bf16-finite src (fx+ i 1) n)))))
 
+  ;; Streams LoRA/GRPO FP8 base_bf16: packs emb/lm/1D-norms into hpad, copies each 2D layer proj into
+  ;; engine-owned hproj, uploads hproj -> budgeted A_work, quantizes into W_fp8/W_fp8_t, and drains sc.
+  ;; Caller src is never handed to CUDA; returns (status . quarantine-hproj?).
+  (def- load-base-fp8-loop ((eng int) (tab int) (i i64) (n i64) (hpad int) (hproj int) (src int) (pos i64)
+                            (tmp-bf int) (tab-2d-start i64) (sc int)) -> (pair i64 bool) !ffi
+    (if (fx>= i n) (cons 0 nil)
+      (let* ((e (+ tab (fx* i 16))) (off (ffi-read-i64 e 0)) (nel (ffi-read-i64 e 8))
+             (ldb (st/at-mo-u64 eng 56)))
+        (if (fx< off ldb)
+          (progn
+            (cu/c-memcpy (+ hpad (fx* off 2)) (+ src (fx* pos 2)) (fx* nel 2))
+            (load-base-fp8-loop eng tab (fx+ i 1) n hpad hproj src (fx+ pos nel) tmp-bf tab-2d-start sc))
+          (let* ((k (fx- i tab-2d-start)) (li (fx/ k 4)) (pidx (fxmod k 4))
+                 (nb (fx* nel 2))
+                 (_ (cu/c-memcpy hproj (+ src (fx* pos 2)) nb))
+                 (r0 (cu/cu-htod-async tmp-bf hproj nb sc))
+                 (r1 (if (fx= r0 0) (quant-staged-proj eng tmp-bf li pidx sc) r0))
+                 (rs (cu/cu-stream-sync sc)))
+            (if (and (fx= r1 0) (fx= rs 0))
+              (load-base-fp8-loop eng tab (fx+ i 1) n hpad hproj src (fx+ pos nel) tmp-bf tab-2d-start sc)
+              (cons (cu/AT_ERR_CUDA) (not (fx= rs 0)))))))))
+
   (def at-op-load-base-bf16 ((eng int) (src int) (nel i64)) -> i64 !ffi
-    (let ((lel (ffi-read-i64 eng (st/ENG_BASE_LEL))) (pel (st/at-plan-u64 eng 32)))
+    (let ((lel (ffi-read-i64 eng (st/ENG_BASE_LEL)))
+          (pel (st/at-plan-u64 eng 32))
+          (use-fp8 (not (fx= (st/at-cfg-i32 eng 96) 0))))
       (cond
         ((not (fx= nel lel)) (cu/AT_ERR_BOUNDS))
         ((not (check-bf16-finite src 0 nel)) (cu/AT_ERR_NONFINITE))
+        (use-fp8
+         (let* ((stg (acquire-proj-stage eng))
+                (proj-el (fx/ (max-proj-bf16-bytes eng) 2))
+                (hpad (if (fx= (car stg) 0) (cu/c-calloc pel 2) 0))
+                (hproj (if (not (= hpad 0)) (cu/c-calloc proj-el 2) 0)))
+           (cond
+             ((not (fx= (car stg) 0)) (car stg))
+             ((or (= hpad 0) (= hproj 0))
+              (cu/c-free hpad) (cu/c-free hproj) (cu/AT_ERR_OOM_HOST))
+             (t
+              (let* ((tmp-bf (cdr stg))
+                     (tab-2d-start (if (not (fx= (st/at-cfg-i32 eng 48) 0)) 1 2))
+                     (sc (ffi-read-u64 eng (st/ENG_S_COMP)))
+                     (r0 (cu/cu-stream-sync sc)))
+                (if (not (fx= r0 0))
+                  (progn (cu/c-free hpad) (cu/c-free hproj) (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                  (let* ((lr (load-base-fp8-loop eng (ffi-read-u64 eng (st/ENG_BASE_TABS)) 0
+                               (ffi-read-i64 eng (st/ENG_BASE_NTAB)) hpad hproj src 0 tmp-bf tab-2d-start sc))
+                         (lrc (car lr))
+                         (quar-proj (cdr lr)))
+                    (if (not quar-proj) (cu/c-free hproj))
+                    (if (not (fx= lrc 0))
+                      (progn (cu/c-free hpad) (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))
+                      (let* ((r2 (cu/cu-htod-async (st/at-w-model-bf16 eng) hpad (fx* pel 2) sc))
+                             (rs (cu/cu-stream-sync sc)))
+                        ;; Never free DMA-staged hpad if stream drain failed (quarantine active DMA buffer).
+                        (if (fx= rs 0) (cu/c-free hpad))
+                        (if (and (fx= r2 0) (fx= rs 0))
+                          (cu/AT_OK)
+                          (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))))))))))))
         (t
          (let ((hpad (cu/c-calloc pel 2)))
            (if (= hpad 0) (cu/AT_ERR_OOM_HOST)
@@ -246,24 +420,23 @@
                     (sc (ffi-read-u64 eng (st/ENG_S_COMP)))
                     (r0 (cu/cu-stream-sync sc))
                     (r1 (if (fx= r0 0) (cu/cu-htod-async (st/at-w-model-bf16 eng) hpad (fx* pel 2) sc) r0))
-                    (r2 (if (and (fx= r1 0) (not (fx= (st/at-cfg-i32 eng 96) 0))) (su/at-refresh-fp8-weights eng sc) r1))
                     (rs (cu/cu-stream-sync sc)))
                ;; Never free DMA-staged hpad if stream drain failed (quarantine active DMA buffer).
                (if (fx= rs 0) (cu/c-free hpad))
-               (if (and (fx= r2 0) (fx= rs 0)) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))))))))))
+               (if (and (fx= r1 0) (fx= rs 0)) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA))))))))))
 
   (def at-op-load-lora-f32 ((eng int) (src int) (nel i64)) -> i64 !ffi
-    (let ((rc (load-packed-f32 eng (ffi-read-u64 eng (st/ENG_LORA_TABS)) (ffi-read-i64 eng (st/ENG_LORA_NTAB))
-                               (ffi-read-i64 eng (st/ENG_LORA_LEL)) (st/at-plan-u64 eng 24)
-                               src nel (st/at-w-master-f32 eng) (st/at-w-train-bf16 eng))))
+    (let ((rc (load-packed-split eng (ffi-read-u64 eng (st/ENG_LORA_TABS)) (ffi-read-i64 eng (st/ENG_LORA_NTAB))
+                                 (ffi-read-i64 eng (st/ENG_LORA_LEL)) (st/at-plan-u64 eng 24)
+                                 src nel (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng))))
       (if (not (fx= rc 0)) rc
         (let ((r2 (at-reset-train-state-zero eng)))
           (if (fx= r2 0) (cu/AT_OK) (progn (st/at-poison-and-drain eng) (cu/AT_ERR_CUDA)))))))
 
   (def at-op-dump-lora-f32 ((eng int) (dst int) (nel i64)) -> i64 !ffi
-    (dump-packed-f32 eng (ffi-read-u64 eng (st/ENG_LORA_TABS)) (ffi-read-i64 eng (st/ENG_LORA_NTAB))
-                     (ffi-read-i64 eng (st/ENG_LORA_LEL)) (st/at-plan-u64 eng 24)
-                     (st/at-w-master-f32 eng) dst nel))
+    (dump-packed-split eng (ffi-read-u64 eng (st/ENG_LORA_TABS)) (ffi-read-i64 eng (st/ENG_LORA_NTAB))
+                       (ffi-read-i64 eng (st/ENG_LORA_LEL)) (st/at-plan-u64 eng 24)
+                       (st/at-w-train-bf16 eng) (st/at-w-master-f32 eng) dst nel))
 
   (def at-op-dump-grads-f32 ((eng int) (dst int) (nel i64)) -> i64 !ffi
     (if (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))

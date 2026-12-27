@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Training VRAM:** Reduce the static arena with split master weights, lifetime-based workspace reuse and smaller
+  FP8 buffers. Preserve exact FP32 bits at BF16 midpoint ties, reject shared-region size overflow, and check W1-W4
+  planner sizes against fresh typed Lean extraction.
 - **ML runtime daemon request path in Typed Alien-S:** Argument and state checks of the control verbs, their error replies,
   `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
   tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are

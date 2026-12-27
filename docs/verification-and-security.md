@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**464** Lean 4 proof files prove **17,437 public / 25,087 total deduplicated theorems** with
+**466** Lean 4 proof files prove **17,442 public / 25,106 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -816,7 +816,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 145 files, 5,799 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 146 files, 5,800 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -835,7 +835,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 180 files, 3,189 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 181 files, 3,193 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -1572,6 +1572,14 @@ the approved recovery process.
     `W1_1B_full`, `W2_3B_full`, `W3_8B_lora`, `W4_8B_grpo`, and boundary shapes; `0 sorry`,
     `0 native_decide`, `#print axioms` audited; see
     [AlienTrain-GPU Design](designs/ml/alien-train-gpu-design.md))
+- **AlienTrain-GPU Extracted Planner and Split-FP32 Codec:**
+  - **Directory / Files:** [`bench/verify/train_core/`](../bench/verify/train_core/)
+    (`TrainPlannerExtracted`, `TrainPlannerProof`)
+  - **Files:** 2
+  - **Public Theorems:** 5
+  - **Total Theorems:** 19
+  - **Make Target / Notes:** `make verify-train` checks byte-identical typed extraction, planner size parity on
+    ten workload presets, and the host codec's exact round trip over all 32-bit patterns.
 - **Checked Codec Token Emitter & Validator (Heuristic-vs-Checked Proof Split):**
   - **Directory / Files:** [`bench/verify/codec/`](../bench/verify/codec/) (`CodecEmitExtracted`, `CodecEmitProof`)
   - **Files:** 2
@@ -4465,9 +4473,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **464**
-  - **Public Theorems:** **17,437**
-  - **Total Theorems:** **25,087**
+  - **Files:** **466**
+  - **Public Theorems:** **17,442**
+  - **Total Theorems:** **25,106**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

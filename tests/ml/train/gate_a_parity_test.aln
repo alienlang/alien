@@ -3,8 +3,10 @@
 ;;; GPU or PyTorch. gate_a_parity_mock.aln stands in for libalien_train_cuda.so, with arena plans from the
 ;;; real planner, and gate_a_parity_mock_worker.aln for python3 with gate_a_parity.py:
 ;;;   - a Hopper run and a non-Hopper run print exactly what the Python program that this one replaced
-;;;     printed on the same stand-ins, and their call logs (454 and 264 calls, with a checksum of every
-;;;     configuration, plan, window and dump) and JSON reports hash to the recorded ones
+;;;     printed on the same stand-ins, and their JSON reports hash to the recorded ones. Their call logs
+;;;     (454 and 264 calls, with a checksum of every configuration, plan, window and dump) were recorded
+;;;     again for the split-weight arena: against the Python-era logs, only the plan checksum of each
+;;;     create call differs, because the stand-in plans come from the real planner
 ;;;   - the NumPy streams hash to bytes that NumPy itself produced, buffered uint32 and all
 ;;;   - every injected fault ends the run with status 1 and names the failed check, NaN references, unwritten
 ;;;     rollback dumps, incomplete torchao records and a cosine at its limit included
@@ -252,9 +254,9 @@
   (build! (list "--file" "bench/ml/train/gate_a_parity.aln" "--out-obj" (cat dir "/gate.o")))
   (let ((r (sh/exec-cmd (list "cc" "-O2" (cat dir "/gate.o") "-ldl" "-lpthread" "-lm" "-o" (cat dir "/gate")) "")))
     (require (fx= (at r 0) 0) (cat "linking the gate: " (at r 2))))
-  (check-run dir "9" (report-9) "adcd0f9bec10594396a2b3f6340f6a5c1a1e0e1cd4ef7bd627f3fb70bcda5012"
+  (check-run dir "9" (report-9) "dc0d0455cb0d1ce63d506f39bd9142b1454463559ef1438ff53155e34261dca4"
              "25d456ebd70abe9bdaf600f2b955739a37f199fa6ea124d0c31caaa4e319fd7f" 454 4)
-  (check-run dir "8" (report-8) "9d84acae512efd1fa5511c641cac12f7687b3a3357188a028ed57aa658934c47"
+  (check-run dir "8" (report-8) "48a545742755fd41b59ac5c8bf090d72fd9065e1744386ee082ec1ca365efcbb"
              "3757982f0de8adee5ccd202793230b6ca71948059aa11d5a6cd6d8749da5d93e" 264 3)
   ;; A torchao trajectory, which the recorded runs had no torchao for, still goes through the checks.
   (let* ((done (run dir (list (cons "AT_GATE_TORCHAO" "1")))) (r (at done 0)))
@@ -265,7 +267,7 @@
   ;; Inputs the driver owns stay in memory, so the worker truncating their files changes no native call.
   (let* ((done (run dir (list (cons "AT_GATE_FAULT" "kl-truncated")))) (r (at done 0)))
     (require (and (fx= (at r 0) 0)
-                  (equal (hash (at done 1)) "adcd0f9bec10594396a2b3f6340f6a5c1a1e0e1cd4ef7bd627f3fb70bcda5012"))
+                  (equal (hash (at done 1)) "dc0d0455cb0d1ce63d506f39bd9142b1454463559ef1438ff53155e34261dca4"))
              (cat "truncated KL inputs:\n" (at r 1) (at r 2))))
   (check-faults dir (faults))
   (check-cli dir)

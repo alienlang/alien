@@ -274,9 +274,9 @@
                                      (ir1 (if (fx= ir0 0) (init-slot-res eng 1) ir0))
                                      (rr (if (fx= ir1 0) (su/at-init-rope-tables eng) ir1))
                                      (zr (if (fx= rr 0) (op/at-reset-train-state-zero eng) rr))
-                                     (fr (if (and (fx= zr 0) use-fp8)
-                                           (let ((a (su/at-refresh-fp8-weights eng sc)))
-                                             (if (and (fx= a 0) (fx= (cu/cu-stream-sync sc) 0)) (cu/AT_OK) (cu/AT_ERR_CUDA)))
+                                     (fr (if (and (fx= zr 0) use-fp8
+                                                  (not (fx= (st/at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN))))
+                                           (su/at-init-fp8-scales-one eng sc)
                                            zr))
                                      (wr (if (fx= fr 0) (warmup-and-capture eng) fr)))
                                 (if (not (fx= wr 0)) wr

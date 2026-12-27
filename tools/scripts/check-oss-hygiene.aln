@@ -20,6 +20,9 @@
 (def is-lean-path? (p)
   (let ((n (len p)))
     (and (> n 5) (str/ends-with p ".lean") (not (= (byte p (- n 6)) 47)))))
+;; Return true if path p may contain valid Lean 4 math Unicode (`.lean` or declared-change quotes).
+(def is-lean-unicode-path? (p)
+  (or (is-lean-path? p) (equal p "bench/verify/provenance/changed_statements.txt")))
 ;; Return true if non-ASCII scalar cp is valid Lean 4 math (no BiDi/dashes/unused homoglyphs).
 ;; Retains kappa (U+03BA) and rho (U+03C1): actively used in tracked .lean proofs.
 (def lean-unicode-allowed-cp? (cp)
@@ -2383,11 +2386,11 @@
                                         (cat src-path (bytes-byte 0) dst-path) t)
                                       r100-moves))
                                (dm1 (if (and (or is-reg (equal dst-mode "120000"))
-                                             (is-lean-path? src-path)
-                                             (not (is-lean-path? dst-path)))
+                                             (is-lean-unicode-path? src-path)
+                                             (not (is-lean-unicode-path? dst-path)))
                                       (cons dst-oid dem-oids)
                                       dem-oids))
-                               (lr1 (if (and is-reg (is-lean-path? dst-path))
+                               (lr1 (if (and is-reg (is-lean-unicode-path? dst-path))
                                       (put lean-reg dst-path t)
                                       lean-reg)))
                           (parse-raw-diff-tokens
@@ -2877,6 +2880,8 @@
        (st-check-list ok-dsts allowed-r100-bin-dst? t 0)
        (st-check-list '("a.lean" "bench/verify/Foo.lean") is-lean-path? t 0)
        (st-check-list '(".lean" "dir/.lean" "a.LEAN" "a.lean.md" "a.aln") is-lean-path? nil 0)
+       (st-check-list '("a.lean" "bench/verify/provenance/changed_statements.txt") is-lean-unicode-path? t 0)
+       (st-check-list '("bench/verify/provenance/other.txt" "changed_statements.txt") is-lean-unicode-path? nil 0)
        (st-check-list ok-u u-chk nil 0) (st-check-list bad-u u-chk t 0) (if un-ok 0 1)
        (if (and (null (at p-ok 2)) (map-get-or rm (cat ta (bytes-byte 0) tb) nil)
                 (= (len (at p-dem 4)) 1) (null (at p-l2l 4))

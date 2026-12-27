@@ -162,19 +162,27 @@
                "  add.u64 %i, %i, %str; bra CFB_L;\n"
                "CFB_D:\n  ret;\n}\n")))
 
-  ;; 8 & 9. k_init_slice_{f32,bf16}(dst, numel, seed, std_dev, fill_one): stateless splitmix64 + Box-Muller.
+  ;; 8 & 9. k_init_slice_{f32(Split-FP32: dst_bf, dst_lo), bf16(dst)}: stateless splitmix64 + Box-Muller.
   (def- emit-init-slice ((is-bf16 bool)) -> (list str)
     (let ((name (if is-bf16 "k_init_slice_bf16" "k_init_slice_f32"))
           (pfx (if is-bf16 "ISB" "ISF"))
+          (params (cat "(.param .u64 dst, " (if is-bf16 "" ".param .u64 dst_lo, ")
+                       ".param .u64 numel, .param .u64 seed,\n  .param .f32 std_dev, .param .s32 fill_one)"))
+          (extra-regs (if is-bf16 "" "  .reg .u16 %h1, %h2; .reg .u32 %r_hi, %r_w; .reg .u64 %rd_lo, %rd_q;\n"))
+          (load-lo (if is-bf16 "" "  ld.param.u64 %rd_lo, [dst_lo];\n"))
           (store-op (if is-bf16
                       "  cvt.rn.bf16.f32 %h0, %fval;\n  shl.b64 %rd_p, %i, 1; add.u64 %rd_p, %rd_d, %rd_p; st.global.b16 [%rd_p], %h0;\n"
-                      "  shl.b64 %rd_p, %i, 2; add.u64 %rd_p, %rd_d, %rd_p; st.global.f32 [%rd_p], %fval;\n")))
-      (list (cat ".visible .entry " name "(.param .u64 dst, .param .u64 numel, .param .u64 seed,\n"
-                 "  .param .f32 std_dev, .param .s32 fill_one) {\n"
+                      (cat "  mov.b32 %r_w, %fval; add.u32 %r_hi, %r_w, 32768; shr.u32 %r_hi, %r_hi, 16;\n"
+                           "  cvt.u16.u32 %h2, %r_hi; cvt.u16.u32 %h1, %r_w;\n"
+                           "  shl.b64 %rd_p, %i, 1;\n"
+                           "  add.u64 %rd_q, %rd_d, %rd_p; st.global.u16 [%rd_q], %h2;\n"
+                           "  add.u64 %rd_q, %rd_lo, %rd_p; st.global.u16 [%rd_q], %h1;\n"))))
+      (list (cat ".visible .entry " name params " {\n"
                  "  .reg .pred %p0, %pf; .reg .u32 %bx, %nt, %tx, %gx, %u1, %u2; .reg .s32 %fo;\n"
                  "  .reg .b16 %h0; .reg .f32 %fstd, %fval, %fu1, %fu2, %fr, %fc;\n"
                  "  .reg .u64 %rd_d, %rd_n, %rd_sd, %i, %str, %z1, %z2, %t1, %rd_p;\n"
-                 "  ld.param.u64 %rd_d, [dst]; ld.param.u64 %rd_n, [numel]; ld.param.u64 %rd_sd, [seed];\n"
+                 extra-regs
+                 "  ld.param.u64 %rd_d, [dst];" load-lo " ld.param.u64 %rd_n, [numel]; ld.param.u64 %rd_sd, [seed];\n"
                  "  ld.param.f32 %fstd, [std_dev]; ld.param.s32 %fo, [fill_one];\n"
                  "  setp.ne.s32 %pf, %fo, 0;\n"
                  "  mov.u32 %bx, %ctaid.x; mov.u32 %nt, %ntid.x; mov.u32 %tx, %tid.x; mov.u32 %gx, %nctaid.x;\n"

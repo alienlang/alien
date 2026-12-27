@@ -5496,8 +5496,12 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 # contracts) in parallel. With UPDATE_BENCH_DOCS=0 (gate mode) run_verify extracts once and writes its JSON to a temp
 # file, leaving the tracked bench/verify/verif_results.json and docs untouched; otherwise (benchmark mode) it reports
 # the median of 5 extractions, rewrites verif_results.json and regenerates the benchmark docs itself.
-# Verify AlienTrain-GPU Lean 4 arena, LoRA/GRPO, and exact byte-level planner parity proofs.
-verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
+TRAIN_CORE_LEAN_FILES := bench/verify/train_core/TrainPlannerExtracted.lean \
+                         bench/verify/train_core/TrainPlannerProof.lean
+
+# Check the training design theorems, then fresh planner extraction and host codec exactness.
+verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-verify build/alien-lean \
+              $(TRAIN_CORE_LEAN_FILES)
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib --build-only bench/verify/run_verify.aln >/dev/null; \
@@ -5505,6 +5509,7 @@ verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-ve
 	  build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$f"; \
 	done; \
 	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/train/verify_lean.aln
+	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib bench/verify/train_core/check_extracted.aln
 
 # Verify AlienVLM Init-only Lean 4 arena, geometry/bijection/M-RoPE/allocator proofs,
 # and live 3-way Lean <-> Pure-Alien <-> C11 conformance bridge (zero .sh scripts).

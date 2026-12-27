@@ -577,21 +577,42 @@
          "  sqrt.rn.f32 %ft, " vc "; fma.rn.f32 %ft, %ft, %fisbc2, %feps; div.rn.f32 %ft, " mc ", %ft;\n"
          "  mul.f32 %ft, %flrbc1, %ft; sub.f32 " pc ", %fpdec, %ft;\n"))
 
-  ;; 7. k_flat_adamw_validate(master_w, grad, adam_m, adam_v, opt_sc, state, n_decay, n_train, wd, b1, b2, eps).
+  ;; Helper: decodes 2 Split-FP32 elements from (bf2: bf16x2, rs2: lo16x2) into (f0, f1).
+  ;; Exact 32-bit bijection inverse of emit-split-fp32-pack: bits(w) = ((bf16 << 16) + sext16(lo16)) mod 2^32.
+  (def- emit-split-fp32-unpack ((bf2 str) (rs2 str) (f0 str) (f1 str)) -> str
+    (cat "  shl.b32 %r_hi, " bf2 ", 16; shl.b32 %r_rs, " rs2 ", 16; shr.s32 %r_rs, %r_rs, 16;\n"
+         "  add.s32 %r_hi, %r_hi, %r_rs; mov.b32 " f0 ", %r_hi;\n"
+         "  and.b32 %r_hi, " bf2 ", 0xffff0000; mov.b32 %r_rs, " rs2 "; shr.s32 %r_rs, %r_rs, 16;\n"
+         "  add.s32 %r_hi, %r_hi, %r_rs; mov.b32 " f1 ", %r_hi;\n"))
+
+  ;; Helper: encodes 2 FP32 elements (f0, f1) into Split-FP32 (bf2: bf16x2, rs2: lo16x2).
+  ;; Exact 2^32 bijection (Nearest-Ties-Away BF16 + low 16 bits):
+  ;;   bf = ((bits(f) + 0x8000) >> 16) & 0xffff, lo = bits(f) & 0xffff.
+  (def- emit-split-fp32-pack ((f0 str) (f1 str) (bf2 str) (rs2 str)) -> str
+    (cat "  mov.b32 %r_d0, " f0 "; mov.b32 %r_d1, " f1 ";\n"
+         "  prmt.b32 " rs2 ", %r_d0, %r_d1, 0x5410;\n"
+         "  add.u32 %r_hi, %r_d0, 32768; add.u32 %r_rs, %r_d1, 32768;\n"
+         "  prmt.b32 " bf2 ", %r_hi, %r_rs, 0x7632;\n"))
+
+  ;; 7. k_flat_adamw_validate: checks candidate master weights and moments without committing them.
   (def- emit-adamw-validate () -> (list str)
-    (list (cat ".visible .entry k_flat_adamw_validate(.param .u64 master_w, .param .u64 grad,\n"
+    (list (cat ".visible .entry k_flat_adamw_validate(.param .u64 bf16_w, .param .u64 master_lo, .param .u64 grad,\n"
                "  .param .u64 adam_m, .param .u64 adam_v, .param .u64 opt_sc, .param .u64 state,\n"
-               "  .param .u64 n_decay, .param .u64 n_train, .param .f32 wd, .param .f32 b1, .param .f32 b2, .param .f32 eps) {\n"
-               "  .reg .pred %p0, %p1; .reg .u32 %bx, %nt, %tx, %gx, %nf, %cf, %ut; .reg .s32 %bad;\n"
+               "  .param .u64 n_nodecay, .param .u64 n_train, .param .f32 wd, "
+               ".param .f32 b1, .param .f32 b2, .param .f32 eps) {\n"
+               "  .reg .pred %p0, %p1; .reg .u32 %bx, %nt, %tx, %gx, %nf, %cf, %ut; .reg .s32 %bad, %r_hi, %r_rs;\n"
+               "  .reg .b32 %bu0, %bu1, %ru0, %ru1;\n"
                "  .reg .f32 %flr, %fclip, %fbc1, %fisbc2, %fwd, %fb1, %fb2, %feps, %f1mb1, %f1mb2, %flrbc1, %fdec, %fdec_d;\n"
                "  .reg .f32 %fg, %fg2, %fpdec, %ft, %mc, %vc, %pc;\n"
                "  .reg .f32 %gx0, %gx1, %gx2, %gx3, %wx0, %wx1, %wx2, %wx3, %mx0, %mx1, %mx2, %mx3, %vx0, %vx1, %vx2, %vx3;\n"
-               "  .reg .u64 %rd_w, %rd_g, %rd_m, %rd_v, %rd_sc, %rd_st, %nd4, %n4, %i4, %str, %rd_o, %rd_p;\n"
+               "  .reg .u64 %rd_bf, %rd_w, %rd_g, %rd_m, %rd_v, %rd_sc, %rd_st, "
+               "%nd4, %n4, %i4, %str, %rd_o, %rd_o8, %rd_p;\n"
                "  ld.param.u64 %rd_st, [state];\n"
                "  ld.relaxed.gpu.global.u32 %nf, [%rd_st+60]; ld.global.u32 %cf, [%rd_st+72];\n"
                "  or.b32 %ut, %nf, %cf; setp.ne.u32 %p0, %ut, 0; @%p0 bra AWV_D;\n"
-               "  ld.param.u64 %rd_w, [master_w]; ld.param.u64 %rd_g, [grad]; ld.param.u64 %rd_m, [adam_m]; ld.param.u64 %rd_v, [adam_v];\n"
-               "  ld.param.u64 %rd_sc, [opt_sc]; ld.param.u64 %nd4, [n_decay]; ld.param.u64 %n4, [n_train];\n"
+               "  ld.param.u64 %rd_bf, [bf16_w]; ld.param.u64 %rd_w, [master_lo]; ld.param.u64 %rd_g, [grad];\n"
+               "  ld.param.u64 %rd_m, [adam_m]; ld.param.u64 %rd_v, [adam_v];\n"
+               "  ld.param.u64 %rd_sc, [opt_sc]; ld.param.u64 %nd4, [n_nodecay]; ld.param.u64 %n4, [n_train];\n"
                "  ld.param.f32 %fwd, [wd]; ld.param.f32 %fb1, [b1]; ld.param.f32 %fb2, [b2]; ld.param.f32 %feps, [eps];\n"
                "  ld.global.f32 %flr, [%rd_sc+0]; ld.global.f32 %fclip, [%rd_st+48];\n"
                "  ld.global.f32 %fbc1, [%rd_st+52]; ld.global.f32 %fisbc2, [%rd_st+56];\n"
@@ -603,10 +624,13 @@
                "  mov.s32 %bad, 0;\n"
                "AWV_L:\n"
                "  setp.ge.u64 %p0, %i4, %n4; @%p0 bra AWV_F;\n"
-               "  setp.lt.u64 %p0, %i4, %nd4; selp.f32 %fdec, %fdec_d, 0f3F800000, %p0;\n"
-               "  shl.b64 %rd_o, %i4, 4;\n"
+               "  setp.ge.u64 %p0, %i4, %nd4; selp.f32 %fdec, %fdec_d, 0f3F800000, %p0;\n"
+               "  shl.b64 %rd_o, %i4, 4; shl.b64 %rd_o8, %i4, 3;\n"
                "  add.u64 %rd_p, %rd_g, %rd_o; ld.global.nc.v4.f32 {%gx0, %gx1, %gx2, %gx3}, [%rd_p];\n"
-               "  add.u64 %rd_p, %rd_w, %rd_o; ld.global.nc.v4.f32 {%wx0, %wx1, %wx2, %wx3}, [%rd_p];\n"
+               "  add.u64 %rd_p, %rd_bf, %rd_o8; ld.global.nc.v2.u32 {%bu0, %bu1}, [%rd_p];\n"
+               "  add.u64 %rd_p, %rd_w, %rd_o8; ld.global.nc.v2.u32 {%ru0, %ru1}, [%rd_p];\n"
+               (emit-split-fp32-unpack "%bu0" "%ru0" "%wx0" "%wx1")
+               (emit-split-fp32-unpack "%bu1" "%ru1" "%wx2" "%wx3")
                "  add.u64 %rd_p, %rd_m, %rd_o; ld.global.nc.v4.f32 {%mx0, %mx1, %mx2, %mx3}, [%rd_p];\n"
                "  add.u64 %rd_p, %rd_v, %rd_o; ld.global.nc.v4.f32 {%vx0, %vx1, %vx2, %vx3}, [%rd_p];\n"
                (emit-adamw-one "%gx0" "%wx0" "%mx0" "%vx0" "%mc" "%vc" "%pc")
@@ -627,24 +651,27 @@
                "  atom.relaxed.gpu.global.exch.b32 %ut, [%rd_st+60], 1;\n"
                "AWV_D:\n  ret;\n}\n")))
 
-  ;; 8. k_flat_adamw_commit(bf16_w, master_w, grad, adam_m, adam_v, opt_sc, state, out_slot, n_decay, n_train, wd, b1, b2, eps).
+  ;; 8. k_flat_adamw_commit: writes validated moments and the two halves of each master weight.
   (def- emit-adamw-commit () -> (list str)
     (let ((shfl-max (lambda ((reg str) (off str))
             (cat "  shfl.sync.bfly.b32 %ft, " reg ", " off ", 31, 0xffffffff; max.f32 " reg ", " reg ", %ft;\n"))))
-      (list (cat ".visible .entry k_flat_adamw_commit(.param .u64 bf16_w, .param .u64 master_w, .param .u64 grad,\n"
+      (list (cat ".visible .entry k_flat_adamw_commit(.param .u64 bf16_w, .param .u64 master_lo, .param .u64 grad,\n"
                  "  .param .u64 adam_m, .param .u64 adam_v, .param .u64 opt_sc, .param .u64 state, .param .u64 out_slot,\n"
-                 "  .param .u64 n_decay, .param .u64 n_train, .param .f32 wd, .param .f32 b1, .param .f32 b2, .param .f32 eps) {\n"
-                 "  .reg .pred %p0; .reg .u32 %bx, %nt, %tx, %gx, %nf, %ut, %lane; .reg .b32 %bu0, %bu1;\n"
+                 "  .param .u64 n_nodecay, .param .u64 n_train, .param .f32 wd, "
+                 ".param .f32 b1, .param .f32 b2, .param .f32 eps) {\n"
+                 "  .reg .pred %p0; .reg .u32 %bx, %nt, %tx, %gx, %nf, %ut, %lane;\n"
+                 "  .reg .b32 %bu0, %bu1, %ru0, %ru1, %r_hi, %r_rs, %r_d0, %r_d1;\n"
                  "  .reg .f32 %flr, %fclip, %fbc1, %fisbc2, %fwd, %fb1, %fb2, %feps, %f1mb1, %f1mb2, %flrbc1, %fdec, %fdec_d;\n"
                  "  .reg .f32 %fg, %fg2, %fpdec, %ft, %mw, %mm, %mv;\n"
                  "  .reg .f32 %gx0, %gx1, %gx2, %gx3, %wx0, %wx1, %wx2, %wx3, %mx0, %mx1, %mx2, %mx3, %vx0, %vx1, %vx2, %vx3;\n"
                  "  .reg .f32 %mc0, %mc1, %mc2, %mc3, %vc0, %vc1, %vc2, %vc3, %pc0, %pc1, %pc2, %pc3;\n"
                  "  .reg .f64 %d0, %d1;\n"
-                 "  .reg .u64 %rd_bf, %rd_w, %rd_g, %rd_m, %rd_v, %rd_sc, %rd_st, %rd_o, %nd4, %n4, %i4, %str, %rd_off, %rd_p, %st_v;\n"
-                 "  ld.param.u64 %rd_bf, [bf16_w]; ld.param.u64 %rd_w, [master_w]; ld.param.u64 %rd_g, [grad];\n"
+                 "  .reg .u64 %rd_bf, %rd_w, %rd_g, %rd_m, %rd_v, %rd_sc, %rd_st, %rd_o, "
+                 "%nd4, %n4, %i4, %str, %rd_off, %rd_o8, %rd_p, %st_v;\n"
+                 "  ld.param.u64 %rd_bf, [bf16_w]; ld.param.u64 %rd_w, [master_lo]; ld.param.u64 %rd_g, [grad];\n"
                  "  ld.param.u64 %rd_m, [adam_m]; ld.param.u64 %rd_v, [adam_v]; ld.param.u64 %rd_sc, [opt_sc];\n"
                  "  ld.param.u64 %rd_st, [state]; ld.param.u64 %rd_o, [out_slot];\n"
-                 "  ld.param.u64 %nd4, [n_decay]; ld.param.u64 %n4, [n_train];\n"
+                 "  ld.param.u64 %nd4, [n_nodecay]; ld.param.u64 %n4, [n_train];\n"
                  "  shr.u64 %nd4, %nd4, 2; shr.u64 %n4, %n4, 2;\n"
                  "  mov.u32 %bx, %ctaid.x; mov.u32 %nt, %ntid.x; mov.u32 %tx, %tid.x; mov.u32 %gx, %nctaid.x;\n"
                  "  mul.wide.u32 %i4, %bx, %nt; cvt.u64.u32 %rd_off, %tx; add.u64 %i4, %i4, %rd_off; mul.wide.u32 %str, %gx, %nt;\n"
@@ -657,10 +684,13 @@
                  "  mov.f32 %mw, 0f00000000; mov.f32 %mm, 0f00000000; mov.f32 %mv, 0f00000000;\n"
                  "AWC_L:\n"
                  "  setp.ge.u64 %p0, %i4, %n4; @%p0 bra AWC_RED;\n"
-                 "  setp.lt.u64 %p0, %i4, %nd4; selp.f32 %fdec, %fdec_d, 0f3F800000, %p0;\n"
-                 "  shl.b64 %rd_off, %i4, 4;\n"
+                 "  setp.ge.u64 %p0, %i4, %nd4; selp.f32 %fdec, %fdec_d, 0f3F800000, %p0;\n"
+                 "  shl.b64 %rd_off, %i4, 4; shl.b64 %rd_o8, %i4, 3;\n"
                  "  add.u64 %rd_p, %rd_g, %rd_off; ld.global.v4.f32 {%gx0, %gx1, %gx2, %gx3}, [%rd_p];\n"
-                 "  add.u64 %rd_p, %rd_w, %rd_off; ld.global.v4.f32 {%wx0, %wx1, %wx2, %wx3}, [%rd_p];\n"
+                 "  add.u64 %rd_p, %rd_bf, %rd_o8; ld.global.v2.u32 {%bu0, %bu1}, [%rd_p];\n"
+                 "  add.u64 %rd_p, %rd_w, %rd_o8; ld.global.v2.u32 {%ru0, %ru1}, [%rd_p];\n"
+                 (emit-split-fp32-unpack "%bu0" "%ru0" "%wx0" "%wx1")
+                 (emit-split-fp32-unpack "%bu1" "%ru1" "%wx2" "%wx3")
                  "  add.u64 %rd_p, %rd_m, %rd_off; ld.global.v4.f32 {%mx0, %mx1, %mx2, %mx3}, [%rd_p];\n"
                  "  add.u64 %rd_p, %rd_v, %rd_off; ld.global.v4.f32 {%vx0, %vx1, %vx2, %vx3}, [%rd_p];\n"
                  (emit-adamw-one "%gx0" "%wx0" "%mx0" "%vx0" "%mc0" "%vc0" "%pc0")
@@ -669,9 +699,10 @@
                  (emit-adamw-one "%gx3" "%wx3" "%mx3" "%vx3" "%mc3" "%vc3" "%pc3")
                  "  add.u64 %rd_p, %rd_m, %rd_off; st.global.v4.f32 [%rd_p], {%mc0, %mc1, %mc2, %mc3};\n"
                  "  add.u64 %rd_p, %rd_v, %rd_off; st.global.v4.f32 [%rd_p], {%vc0, %vc1, %vc2, %vc3};\n"
-                 "  add.u64 %rd_p, %rd_w, %rd_off; st.global.v4.f32 [%rd_p], {%pc0, %pc1, %pc2, %pc3};\n"
-                 "  cvt.rn.bf16x2.f32 %bu0, %pc1, %pc0; cvt.rn.bf16x2.f32 %bu1, %pc3, %pc2;\n"
-                 "  shl.b64 %rd_p, %i4, 3; add.u64 %rd_p, %rd_bf, %rd_p; st.global.cs.v2.u32 [%rd_p], {%bu0, %bu1};\n"
+                 (emit-split-fp32-pack "%pc0" "%pc1" "%bu0" "%ru0")
+                 (emit-split-fp32-pack "%pc2" "%pc3" "%bu1" "%ru1")
+                 "  add.u64 %rd_p, %rd_bf, %rd_o8; st.global.cs.v2.u32 [%rd_p], {%bu0, %bu1};\n"
+                 "  add.u64 %rd_p, %rd_w, %rd_o8; st.global.v2.u32 [%rd_p], {%ru0, %ru1};\n"
                  "  add.u64 %rd_p, %rd_g, %rd_off; st.global.cs.v4.f32 [%rd_p], {0f00000000, 0f00000000, 0f00000000, 0f00000000};\n"
                  "  abs.f32 %ft, %pc0; max.f32 %mw, %mw, %ft; abs.f32 %ft, %pc1; max.f32 %mw, %mw, %ft;\n"
                  "  abs.f32 %ft, %pc2; max.f32 %mw, %mw, %ft; abs.f32 %ft, %pc3; max.f32 %mw, %mw, %ft;\n"
