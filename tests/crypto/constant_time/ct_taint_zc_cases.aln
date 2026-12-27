@@ -2144,11 +2144,11 @@
            (g112 (zc-run-synth-lv ivf dir "r24-opnd-f64-fpx-ffloor-pos-zero-fails-air" fp6-air (ph-mir "rt_fp6") "rt_fp6:0P,1" t nil "secret operand to floating-point l.ffloor" "A"))
            (fp7-air "(func rt_fp7 ((p0 i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((p0 i64) (sec i64)) (= (pp ptr) (l.i64.to.ptr p0)) (l.store (type i64) pp (i 0) sec) (= (fx f64) (l.fadd (f \"#x0\") (f \"0e0\"))) (= (bi i64) (l.bitcast (type i64) fx)) (= (c b1) (l.eq bi (i 0))) (br c bt bf)) (block bt () (ret (i 1))) (block bf () (ret (i 0))))")
            (g113 (zc-run-synth-lv ivf dir "r24-opnd-f64-hex-sci-pos-zero-pub-after-secret-rawbuf-air" fp7-air (ph-mir "rt_fp7") "rt_fp7:0P,1" t t "" "A"))
-           ;; R25: malformed float strings (.0, >16-digit hex) fail closed through xcb-f64-av (exact xa-std-fl-lit-p / xa-air-hex-imm-p parity).
+           ;; Malformed AIR float strings (e.g. ".0", 17-digit "#x...") are refused by the IR verifier before the taint check runs.
            (fp8-air "(func rt_fp8 ((p0 i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((p0 i64) (sec i64)) (= (pp ptr) (l.i64.to.ptr p0)) (l.store (type i64) pp (i 0) sec) (= (fx f64) (l.fadd (f \".0\") (f 0.0))) (= (bi i64) (l.bitcast (type i64) fx)) (= (c b1) (l.eq bi (i 0))) (br c bt bf)) (block bt () (ret (i 1))) (block bf () (ret (i 0))))")
-           (g114 (zc-run-synth-lv ivf dir "r25-opnd-f64-malformed-dot0-fails-after-secret-rawbuf-air" fp8-air (ph-mir "rt_fp8") "rt_fp8:0P,1" t nil "secret operand to floating-point l.fadd" "A"))
+           (g114 (zc-run-synth-lv ivf dir "r25-opnd-f64-malformed-dot0-fails-after-secret-rawbuf-air" fp8-air (ph-mir "rt_fp8") "rt_fp8:0P,1" t nil "malformed AIR float literal" ""))
            (fp9-air "(func rt_fp9 ((p0 i64) (sec i64)) -> (i64) (attrs (effects read write)) (block entry ((p0 i64) (sec i64)) (= (pp ptr) (l.i64.to.ptr p0)) (l.store (type i64) pp (i 0) sec) (= (fx f64) (l.fadd (f \"#x00000000000000000\") (f 0.0))) (= (bi i64) (l.bitcast (type i64) fx)) (= (c b1) (l.eq bi (i 0))) (br c bt bf)) (block bt () (ret (i 1))) (block bf () (ret (i 0))))")
-           (g115 (zc-run-synth-lv ivf dir "r25-opnd-f64-overlong-hex-zero-fails-after-secret-rawbuf-air" fp9-air (ph-mir "rt_fp9") "rt_fp9:0P,1" t nil "secret operand to floating-point l.fadd" "A")))
+           (g115 (zc-run-synth-lv ivf dir "r25-opnd-f64-overlong-hex-zero-fails-after-secret-rawbuf-air" fp9-air (ph-mir "rt_fp9") "rt_fp9:0P,1" t nil "malformed AIR float literal" "")))
       (sum-groups (list g59 g60 g61 g62 g63 g64 g65 g66 g67 g68 g69 g70 g71 g72 g73 g73b g74 g75 g76 g77 g78 g79 g80 g81 g82 g83 g84 g85 g86 g87 g88 g89 g90 g91 g92 g93 g94 g95 g96 g97 g98 g99 g100 g101 g102 g103 g104 g105 g106 g107 g108 g109 g110 g111 g112 g113 g114 g115) nil 0)))
 
   ;; ChaCha20 HW leaf & C-ABI CT verifier regressions: Level A + Level B `alsz`/provenance/upper-bound checks on
