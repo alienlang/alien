@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/macos_host_test.aln -- native macOS Apple Silicon host support checks (MT3 W1)
+;;; tests/multi_target/platforms/apple/macos_host_test.aln -- native macOS Apple Silicon host support checks (MT3 W1)
 ;;; Every host: the `--call` dispatcher of object-built compilers (tools/cli/xa_compiler_main.aln) covers every
 ;;; compiler entry tools/**/*.aln passes to `--call` and runs `--args` / --emit-air[-l] like the packed ELF runtime
 ;;; (built into a packed ELF off macOS), xa-compile-air-obj-cli --eval-host admits the evaluator's actor stash ops,
@@ -8,7 +8,7 @@
 ;;; unchanged Linux defaults, and the macOS portability of tools/bootstrap/stage0_vm.c.
 ;;; On a macOS Apple Silicon host it also checks the native toolchain: Mach-O build/alien-compiler `--call`, default
 ;;; `--bin` and `--acr --bin` links, and live stat/readdir/par-let/sys-exec runs.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/macos_host_test.aln [--no-skip] [--heavy]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/apple/macos_host_test.aln [--no-skip] [--heavy]
 ;;;   --heavy (Linux + qemu-aarch64): build the dispatcher-enabled compiler as an AArch64 ELF and check it emits the
 ;;;   same Mach-O compiler object as build/alien-compiler (the cross-built stage1 the macOS bootstrap links).
 

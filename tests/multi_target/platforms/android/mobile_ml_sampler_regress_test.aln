@@ -1,5 +1,5 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln -- Regression tests for the mobile ML C-ABI sampler fixture
+;;; tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln -- Regression tests for the mobile ML C-ABI sampler fixture
 ;;;
 ;;; R61-3: ml_sample_argmax in tests/multi_target/fixtures/mobile_ml_sampler.aln compared logits scaled by 1/temp, so
 ;;;        an extreme temperature overflowed them to inf (or underflowed them to 0) and index 0 won the resulting
@@ -12,7 +12,7 @@
 ;;; tests/multi_target/fixtures/mobile_ml_sampler_host.aln checks both against the sampler's --lib object and the kernel
 ;;; bench, and mobile_ml_sampler_harness.c calls the sampler from C through its generated header. When a compiler links
 ;;; -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then clang, then cc), it runs again under ASan, UBSan and LSan.
-;;; Run from the repository root: ./tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln
+;;; Run from the repository root: ./tests/multi_target/platforms/android/mobile_ml_sampler_regress_test.aln
 
 (import sh :as sh)
 (import mt_test_helpers :only (build-lib-host find-host-cc lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link native-target tally3-check

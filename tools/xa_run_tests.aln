@@ -1752,7 +1752,7 @@
          (env (list (cons "PATH" (get cfg "script-path")))))
     (append
       (list
-      (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
+      (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/platforms/apple/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
       (xrt-cmd-job "p11-mt-gpu-fp16-wasm" "" (xrt-aln-script repo "tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
       (xrt-cmd-job "p12-wasm32-opt-w2" "" (xrt-aln-script repo "tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln" nil) env wd 120)
       (xrt-cmd-job "p2b-wasm-diet-speed" "" (xrt-aln-script repo "tests/multi_target/wasm32/p2b_wasm_diet_speed_test.aln" nil) env wd 120)

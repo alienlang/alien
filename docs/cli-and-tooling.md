@@ -84,7 +84,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically
   by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler`
   (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via
-  [`tests/multi_target/platforms/darwin_portable_test.aln`](../tests/multi_target/platforms/darwin_portable_test.aln)).
+  [`tests/multi_target/platforms/apple/darwin_portable_test.aln`](../tests/multi_target/platforms/apple/darwin_portable_test.aln)).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. Units compile from copies in `build/.compiler-fast` that make `def-` helpers visible across compiler modules, as in the packed compiler. Other `alien-link` programs keep `def-` private to its file.
 - **`make stdlib-cache`:** Prebuilds opt-in Linux ELF64 (`x86_64-linux` / `aarch64-linux`) FD-anchored HMAC
   `XAOA` + `ALNXIS1` stdlib artifacts into `STDLIB_CACHE_DIR` (default `~/.cache/alien-stdlib`, mode `0700`)

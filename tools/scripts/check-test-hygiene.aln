@@ -2724,7 +2724,7 @@
              (art-r (read-aln-code (sh/path-join root "tests/audio_rt/run_audio_rt_tests.aln")))
              (media-r (read-aln-code (sh/path-join root "tests/media/run_media_tests.aln")))
              (mt-r (cat (read-aln-code (sh/path-join root "tests/multi_target/toolchain/compiler_concat_test.aln"))
-                        (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/phase2b_apple_test.aln"))
+                        (cat (read-aln-code (sh/path-join root "tests/multi_target/platforms/apple/phase2b_apple_test.aln"))
                              (read-aln-code (sh/path-join root "tests/multi_target/runtime/embedded_perf_lib_test.aln")))))
              (f0 (check-flat-copies root "tests/compiler" (check-flat-copies root "tests/multi_target" 0)))
              (f1 (check-wired-paths "tests/compiler" (dir-matching (sh/path-join root "tests/compiler") "_test.aln") xrt f0))
