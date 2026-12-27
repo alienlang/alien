@@ -118,10 +118,6 @@
         (cell-clean-long? s (fx+ i 7) n msep mq)
         nil)
       (swar7-clean? (bytes-u56-at s (fx- n 7)) msep mq)))
-  ;; Byte-by-byte finish for the final 1..6 bytes of a quote-free CR-free line looking for sep.
-  (def- find-sep-tail ((s str) (i i64) (end i64) (sep i64)) -> i64
-    (if (or (fx>= i end) (fx= (byte s i) sep)) i
-      (find-sep-tail s (fx+ i 1) end sep)))
   ;; Scan a quote-free CR-free line for sep via branchless 1-target i64-ctz SWAR7.
   (def- find-sep-fast ((s str) (i i64) (lf i64) (sep i64) (msep i64) (n i64)) -> i64
     (cond
@@ -134,13 +130,7 @@
              (if (fx< i7 lf) (find-sep-fast s i7 lf sep msep n) lf))
            (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
              (if (fx< hit lf) hit lf)))))
-      (t (find-sep-tail s i lf sep))))
-  ;; Byte-by-byte finish for the final 1..6 bytes of a quote-free field looking for sep, LF, or CR.
-  (def- find-eol-tail ((s str) (i i64) (end i64) (sep i64)) -> i64
-    (if (fx>= i end) i
-      (let ((b (byte s i)))
-        (if (or (fx= b sep) (fx= b 10) (fx= b 13)) i
-          (find-eol-tail s (fx+ i 1) end sep)))))
+      (t (let ((j (bytes-find-byte-in s i lf sep))) (if (fx< j 0) lf j)))))
   ;; Scan a quote-free field for sep, LF, or CR via branchless i64-ctz 7-byte SWAR.
   (def- find-eol-swar ((s str) (i i64) (end i64) (sep i64) (msep i64) (slen i64)) -> i64
     (cond
@@ -152,7 +142,7 @@
              (if (fx< i7 end) (find-eol-swar s i7 end sep msep slen) end))
            (let ((hit (fx+ i (fxshr (i64-ctz m) 3))))
              (if (fx< hit end) hit end)))))
-      (t (find-eol-tail s i end sep))))
+      (t (bare-end-tail s i end sep sep))))
   ;; Find the closing quote via bounded SIMD byte search; -1 is unclosed quote and -2 is field limit.
   (def- quoted-end ((s str) (i i64) (n i64) (q i64) (left i64) (doubles i64)) -> (values i64 i64)
     (let* ((lim (fx+ i (fx+ left 1)))
@@ -238,8 +228,24 @@
                                     (cond
                                       ((not ok4) (values -1 (vec) 0 c4))
                                       ((not (fx= b4 sep)) (values 5 (vec c0 c1 c2 c3 c4) (next-record s e4 n b4) ""))
+                                      ((and (fx>= max-cols 8) (fx>= cell-budget 8))
+                                       (read-row-6to8 s (fx+ e4 1) n sep q msep mq max-field max-cols cell-budget c0 c1 c2 c3 c4))
                                       (t (read-row-more s (fx+ e4 1) n sep q msep mq max-field
                                            max-cols cell-budget 5 (list c4 c3 c2 c1 c0)))))))))))))))))))
+  ;; Decode columns 6..8 of a general row directly into a flat vector, matching the LF path.
+  (def- read-row-6to8 ((s str) (i i64) (n i64) (sep i64) (q i64) (msep i64) (mq i64) (max-field i64)
+                       (max-cols i64) (cell-budget i64) (c0 str) (c1 str) (c2 str) (c3 str) (c4 str)) -> (values i64 Row i64 str)
+    (bind ((ok5 bool) (c5 str) (e5 i64) (b5 i64)) (read-cell s i n sep q msep mq max-field)
+     (cond ((not ok5) (values -1 (vec) 0 c5))
+           ((not (fx= b5 sep)) (values 6 (vec c0 c1 c2 c3 c4 c5) (next-record s e5 n b5) ""))
+           (t (let ((i (fx+ e5 1))) (bind ((ok6 bool) (c6 str) (e6 i64) (b6 i64)) (read-cell s i n sep q msep mq max-field)
+              (cond ((not ok6) (values -1 (vec) 0 c6))
+                    ((not (fx= b6 sep)) (values 7 (vec c0 c1 c2 c3 c4 c5 c6) (next-record s e6 n b6) ""))
+                    (t (let ((i (fx+ e6 1))) (bind ((ok7 bool) (c7 str) (e7 i64) (b7 i64)) (read-cell s i n sep q msep mq max-field)
+                       (cond ((not ok7) (values -1 (vec) 0 c7))
+                             ((not (fx= b7 sep)) (values 8 (vec c0 c1 c2 c3 c4 c5 c6 c7) (next-record s e7 n b7) ""))
+                             (t (read-row-more s (fx+ e7 1) n sep q msep mq max-field max-cols cell-budget 8
+                                  (list c7 c6 c5 c4 c3 c2 c1 c0))))))))))))))
   ;; Decode a quote-free row via counted list and zero-alloc fill-rev-vec (handles arbitrary width and limits).
   (def- read-plain-more ((s str) (i i64) (n i64) (sep i64) (msep i64) (max-field i64)
                          (max-cols i64) (cell-budget i64) (width i64) (acc (list str))) -> (values i64 Row i64 str)
@@ -809,10 +815,6 @@
     (csv-parse-records-opts src (default-csv-opts)))
   ;; Prefix a risky cell with an apostrophe, with a checked string budget.
   (def (csv-escape-formula a) ((input a)) -> (res/Result str str) (csv-escape-formula-impl input))
-  ;; Count occurrences of quote byte q in s starting at offset i using SIMD byte search.
-  (def- count-quotes ((s str) (i i64) (q i64) (acc i64)) -> i64
-    (let ((j (bytes-find-byte s i q)))
-      (if (fx< j 0) acc (count-quotes s (fx+ j 1) q (fx+ acc 1)))))
   ;; Emit a quoted field tail in whole runs from offset i, doubling each internal quote byte and closing with q.
   (def- write-quoted ((s str) (i i64) (n i64) (q i64) (out !strbuf)) -> !strbuf
     (let ((j (bytes-find-byte s i q)))
@@ -926,7 +928,7 @@
                           (strbuf-push-u56! out (fxor (fxand pack 65535) (fxor (fxshl (bytes-u32-at cell 0) 16) (fxshl q 48))))))
                        ((or (fx<= (fx+ (fxshl clen 1) 4) rem)
                             (fx<= (fx+ clen (fx+ (if (and prefix (fx= q 39)) 1 0)
-                                                 (fx+ (count-quotes cell 0 q 0) (fx+ (if prefix 1 0) 2)))) rem))
+                                                 (fx+ (count-byte cell 0 clen q 0) (fx+ (if prefix 1 0) 2)))) rem))
                         (let* ((len0 (if (fx= c 0) (strbuf-len out) (fx+ (strbuf-len out) 1)))
                                ((o1 !strbuf) (if (fx= c 0) (strbuf-push-byte! out q)
                                                (strbuf-push-u16! out (fxand pack 65535))))
@@ -1001,7 +1003,7 @@
                                                (t (strbuf-push-str! o1 cell)))))
                           (fmt-std-rows rows hdr row r n pack max-field w budget expected rem1 (fx+ c 1) o2)))))
                    ((or (fx<= (fx+ (fxshl clen 1) 2) rem)
-                        (fx<= (fx+ clen (fx+ (count-quotes cell 0 34 0) 2)) rem))
+                        (fx<= (fx+ clen (fx+ (count-byte cell 0 clen 34 0) 2)) rem))
                     (let* ((len0 (if (fx= c 0) (strbuf-len out) (fx+ (strbuf-len out) 1)))
                            ((o1 !strbuf) (if (fx= c 0) (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)))
                            ((o2 !strbuf) (write-quoted cell 0 clen 34 o1)))
@@ -1286,7 +1288,7 @@
   (def- parse-small-int ((s str)) -> (values bool i64)
     (let* ((n (string-length s)) (b0 (byte s 0)) (neg (fx= b0 45)) (p (if (or neg (fx= b0 43)) 1 0)) (nd (fx- n p)))
       (if (and (fx> nd 0) (fx<= nd 15))
-        (bind ((mag i64) (end i64)) (scan-digits-acc s p n 0) (if (fx= end n) (values t (if neg (fx- 0 mag) mag)) (values nil 0)))
+        (let ((mag (parse-digits-fast s p n 0))) (if (fx= mag 100000000000000000) (values nil 0) (values t (if neg (fx- 0 mag) mag))))
         (values nil 0))))
   ;; Single-pass unboxed IEEE binary64 stats; records sum overflow while still validating remaining cells for parity.
   (def- float-stats ((rows Rows) (col i64) (i i64) (n i64) (count i64) (sum f64) (low f64) (high f64) (overflow bool)) -> (res/Result CsvStats str)
