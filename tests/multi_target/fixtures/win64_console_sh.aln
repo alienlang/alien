@@ -1,6 +1,6 @@
 ;;; tests/multi_target/fixtures/win64_console_sh.aln -- lib/sh from inside a child process
-;;; Run by platforms/win64_console_argv_test.aln on Linux and stock Windows. ACR on Windows refuses to
-;;; compile it, which the suite checks too, because sys-exec is not wired there.
+;;; Run by platforms/win64_console_argv_test.aln on Linux and Windows, stock and ACR. On Windows the env mode
+;;; cannot find a variable yet, because lib/sh asks /usr/bin/env, and only ACR can start a child for exec.
 
 (import sh :as sh)
 
