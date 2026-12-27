@@ -745,6 +745,82 @@
                           (and gone1 gone2 has-lwm (fx>= recl 3072))))))))
     (and ok-m2-mid ok-m2-exact ok-m1-refuse ok-h4-p3)))
 
+;; True when r restored a snapshot at exactly lsn.
+(def- lsn-is-p ((r (res/Result st/DbSnap dbt/DbErr)) (lsn i64)) -> bool
+  (match r ((res/Ok s) (fx= (st/dbsnap-lsn s) lsn)) ((res/Err _) nil)))
+
+;; Verify pitr-replay-wal-tail for LSN and time targets older than, equal to and newer than a snapshot that already holds
+;; the first two of three logged commits, and that pitr-restore to the backup time still skips a segment archived later.
+(def- test-pitr-target-vs-snapshot ((work str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "fedcba9876543210")
+         (s0 (res/result-unwrap-or
+               (st/db-create-table (st/db-empty-snap uuid) (accounts-schema))
+               (st/db-empty-snap uuid)))
+         (put (lambda ((s st/DbSnap) (ts i64) (id i64)) -> (pair st/DbSnap pitr/PitrTxnRecord)
+                (step-pitr-txn s ts (list (st/TxnPut 1 id (mk-acct id "row" id))))))
+         (log-of (lambda ((txns (list pitr/PitrTxnRecord))) -> str
+                   (match (pitr/pitr-encode-wal-seg uuid 1 1 txns)
+                     ((res/Ok pr) (cdr pr))
+                     ((res/Err e) (error (dbt/db-err-msg e))))))
+         (p1 (funcall put s0 100 1))
+         (p2 (funcall put (car p1) 200 2))
+         (p3 (funcall put (car p2) 300 3))
+         (snap (car p2))
+         (lsn2 (st/dbsnap-lsn snap))
+         (lsn3 (st/dbsnap-lsn (car p3)))
+         (tail (funcall log-of (list (cdr p1) (cdr p2) (cdr p3))))
+         (to-lsn (lambda ((n i64)) -> (res/Result st/DbSnap dbt/DbErr)
+                   (pitr/pitr-replay-wal-tail snap tail (pitr/PitrTargetLsn n))))
+         (to-ts (lambda ((log str) (n i64)) -> (res/Result st/DbSnap dbt/DbErr)
+                  (pitr/pitr-replay-wal-tail snap log (pitr/PitrTargetTs n))))
+         (older "target-ts precedes base snapshot")
+         (ok-lsn-old (chk "wal-tail-lsn-older-than-snapshot-fails"
+                       (err-has-p (funcall to-lsn (fx- lsn2 1)) "target-lsn precedes base-lsn")))
+         (ok-lsn-eq (chk "wal-tail-lsn-equal-to-snapshot-ok" (lsn-is-p (funcall to-lsn lsn2) lsn2)))
+         (ok-lsn-new (chk "wal-tail-lsn-newer-than-snapshot-ok" (lsn-is-p (funcall to-lsn lsn3) lsn3)))
+         (ok-ts-old (chk "wal-tail-ts-older-than-snapshot-fails"
+                      (and (err-has-p (funcall to-ts tail 199) older) (err-has-p (funcall to-ts tail 100) older)
+                           (err-has-p (funcall to-ts tail 0) older))))
+         (ok-ts-eq (chk "wal-tail-ts-equal-to-snapshot-ok" (lsn-is-p (funcall to-ts tail 200) lsn2)))
+         (ok-ts-new (chk "wal-tail-ts-newer-than-snapshot-ok"
+                      (and (lsn-is-p (funcall to-ts tail 299) lsn2) (lsn-is-p (funcall to-ts tail 300) lsn3)
+                           (err-has-p (funcall to-ts tail 301) "recovery target not reached"))))
+         ;; A negative time is refused with no commit that snap already holds, and with no commit at all.
+         (ok-ts-neg (chk "wal-tail-ts-negative-fails"
+                      (and (err-has-p (funcall to-ts tail -1) older)
+                           (err-has-p (funcall to-ts (funcall log-of (list (cdr p3))) -1) older)
+                           (err-has-p (funcall to-ts (sub tail 0 40) -1) older))))
+         ;; Commit times need not rise with the LSN: the newest one that snap holds decides, not the last one.
+         (q1 (funcall put s0 200 1))
+         (q2 (funcall put (car q1) 150 2))
+         (falling (funcall log-of (list (cdr q1) (cdr q2))))
+         (ok-ts-fall (chk "wal-tail-ts-falling-commit-times"
+                       (and (err-has-p (pitr/pitr-replay-wal-tail (car q2) falling (pitr/PitrTargetTs 175)) older)
+                            (lsn-is-p (pitr/pitr-replay-wal-tail (car q2) falling (pitr/PitrTargetTs 200))
+                                      (st/dbsnap-lsn (car q2))))))
+         ;; A segment archived after the backup stamps every commit with the archive time, also those the backup holds.
+         (bkp-dir (cat work "/target_bkp"))
+         (arch-dir (cat work "/target_arch"))
+         (d0 (match (stor/disk-db-create (cat work "/target_db") uuid (stor/DurableTier2Sync) 10000 1048576)
+               ((res/Ok d) d)
+               ((res/Err e) (error (dbt/db-err-msg e)))))
+         (d1 (exec-ops-ddb d0 (list (st/TxnSchemaReg (accounts-schema)))))
+         (bkp-lsn (st/dbsnap-lsn (stor/diskdb-snap d1)))
+         (_bkp (match (pitr/pitr-backup-online d1 bkp-dir 1000)
+                 ((res/Ok m) m)
+                 ((res/Err e) (error (dbt/db-err-msg e)))))
+         (d2 (exec-ops-ddb d1 (list (st/TxnPut 1 1 (mk-acct 1 "alice" 100)))))
+         (_arch (match (pitr/pitr-archive-disk-wal d2 arch-dir 1 0 2000)
+                  ((res/Ok x) x)
+                  ((res/Err e) (error (dbt/db-err-msg e)))))
+         (_cl (stor/disk-db-close d2))
+         (ok-restore (chk "restore-to-backup-ts-with-overlapping-archive-ok"
+                       (and (err-has-p (pitr/pitr-restore-to-ts bkp-dir arch-dir 999) "target-ts precedes backup-ts")
+                            (lsn-is-p (pitr/pitr-restore-to-ts bkp-dir arch-dir 1000) bkp-lsn)
+                            (lsn-is-p (pitr/pitr-restore-to-ts bkp-dir arch-dir 2000)
+                                      (st/dbsnap-lsn (stor/diskdb-snap d2)))))))
+    (and ok-lsn-old ok-lsn-eq ok-lsn-new ok-ts-old ok-ts-eq ok-ts-new ok-ts-neg ok-ts-fall ok-restore)))
+
 ;; Build one ADBF WAL frame with explicit reserved byte rsv for parity testing against wal-replay.
 (def- mk-adbf-rsv ((op i64) (rsv i64) (lsn i64) (tx-id i64)) -> str
   (let* ((hdr (cat "ADBF" (bytes-byte op) (bytes-byte rsv) (bytes-byte 0) (bytes-byte 0)
@@ -810,5 +886,6 @@
          (ok7 (in-storage-scratch "regr2" test-pitr-regressions-r2))
          (ok8 (in-storage-scratch "regm2" test-pitr-regressions-m2))
          (ok9 (in-storage-scratch "reghdr" test-pitr-regressions-hdr))
-         (ok10 (in-storage-scratch "regdos" test-pitr-apwr-scan-dos)))
-    (tk/finish! (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10) "ALL PITR TESTS PASSED" "PITR TESTS FAILED")))
+         (ok10 (in-storage-scratch "regdos" test-pitr-apwr-scan-dos))
+         (ok11 (in-storage-scratch "target" test-pitr-target-vs-snapshot)))
+    (tk/finish! (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11) "ALL PITR TESTS PASSED" "PITR TESTS FAILED")))

@@ -724,14 +724,19 @@
                                         (replayout-snap ro) (replayout-max-ts ro))))))))))))
 
   ;; Replay an unsealed/in-progress APWS WAL tail onto snap, stopping cleanly at any torn EOF tail or target.
-  ;; Fails closed if an explicit LSN target precedes snap's base LSN or if an explicit target exceeds the tail tip.
+  ;; Fails closed if an LSN target precedes snap's LSN, if a time target is negative or older than a commit in the tail
+  ;; that snap already holds, or if either exceeds the tail tip.
+  ;; snap has no time of its own, so a tail without such a commit (an empty one, say) cannot show that snap is too new.
   (def pitr-replay-wal-tail ((snap st/DbSnap) (wal-bytes str) (target PitrTarget))
       -> (res/Result st/DbSnap dbt/DbErr)
     (if (match target ((PitrTargetLsn tlsn) (fx< tlsn (st/dbsnap-lsn snap))) (_ nil))
       (res/Err (dbt/DbErrRange "target-lsn precedes base-lsn"))
       (try-ok ((hpr (validate-apws-hdr wal-bytes (st/dbsnap-db-uuid snap) -1))
                (ro (replay-apws-loop wal-bytes 40 (len wal-bytes) (car hpr) target t snap 0)))
-        (check-target-reached target ro))))
+        ;; Replay applies no record past the target time, so only one that snap already held can raise max-ts above it.
+        (if (match target ((PitrTargetTs tts) (fx> (replayout-max-ts ro) tts)) (_ nil))
+          (res/Err (dbt/DbErrRange "target-ts precedes base snapshot"))
+          (check-target-reached target ro)))))
 
   ;; Replay verified archived WAL segments in strict LSN order, re-verifying whole-segment CRC32C on read.
   (def- replay-archive-segs ((archive-dir str) (segs (list PitrSegEntry)) (target PitrTarget)
