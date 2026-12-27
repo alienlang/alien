@@ -1,7 +1,7 @@
 ;;; HTML element name table: interned tag ids, ASCII case-insensitive slice lookup, names, parser categories and the
 ;;; SVG/MathML case adjustments the HTML serializer applies to foreign elements and attributes.
 (module html5_tags
-  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name html-tag-name-eq-at? html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case html-fast-cat-table html-close-len-table html-close-words-table html-close-u64-table html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht html-fp-start-plan html-fp-end-plan)
+  (export tag tag-case pbit tag-unknown-base tag-count html-tag-id html-tag-id-i64 html-tag-name html-tag-name-eq-at? html-end-tag-at html-tag-props html-tag-props-i64 html-svg-tag-case html-foreign-attr-case html-svg-attr-cases html-case-at html-fast-cat-table html-close-len-table html-ser-facts html-close-words-table html-close-u64-table html-close-u64-slash html-close-mask-tid html-close-mask-tid7 html-tag-fast-ht html-fp-start-plan html-fp-end-plan)
 
   ;; Lists every element name the tree builder, serializer, sanitizer or selector engine names directly; ids are the
   ;; 1-based positions in this list and 0 means an unknown (interned) name.
@@ -164,6 +164,12 @@
           (and (or (fx= c w) (and (fx>= c 65) (fx<= c 90) (fx= (fx+ c 32) w)))
                (ci-eq-tb? s a tb t0 (fx+ k 1) e)))))
 
+  ;; Offset just past the `>` that directly follows the name of known tag id at s[a..n) (ASCII case-insensitive), else -1.
+  (def- html-end-tag-at ((s str) (a i64) (n i64) (id i64)) -> i64
+    (if (or (fx<= id 0) (fx>= id (tag-count))) -1
+      (let* ((tb (tag-pack-table)) (o (bytes-u16-at tb (fxshl id 1))) (ln (byte tb o)) (b (fx+ a ln)))
+        (if (and (fx< b n) (fx= (byte s b) 62) (ci-eq-tb? s a tb (fx+ o 2) 0 ln)) (fx+ b 1) -1))))
+
   ;; Linear-probe lookup in 512-slot tag hash table starting at `h`.
   (def- tag-ht-probe ((tb str) (ht-base i64) (h i64) (s str) (a i64) (ln i64)) -> i64
     (let ((o (bytes-u16-at tb (fx+ ht-base (fxshl h 1)))))
@@ -252,6 +258,20 @@
   ;; Returns the byte length of known tag id i, or 0 for unknown ids.
   (def- html-tag-close-len ((i i64)) -> i64
     (if (and (fx> i 0) (fx< i (len (html-close-len-table)))) (byte (html-close-len-table) i) 0))
+
+  ;; Builds the serializer's facts table: one byte per tag id with the name length (bits 0..3), 16 when void and 32 when its text is
+  ;; written raw.
+  (defmacro make-ser-facts ()
+    (let* ((void (car (tag-categories))) (raw (car (cdr (cdr (cdr (cdr (cdr (cdr (tag-categories)))))))))
+           (go (lambda (self xs acc)
+                 (if (null xs) (bytes-concat (reverse acc))
+                   (self self (cdr xs) (cons (bytes-byte (+ (len (symbol-to-string (car xs))) (if (member (car xs) void) 16 0)
+                                                            (if (member (car xs) raw) 32 0))) acc))))))
+      (go go (tag-list) (list (bytes-byte 0)))))
+
+  ;; Returns the static serializer facts table.
+  (def- html-ser-facts () -> str
+    (make-ser-facts))
 
   ;; Builds the static 7-byte-per-tag closing-match table: "<name>>" padded with NUL for len<=6, or first 7 bytes of name for len==7.
   (defmacro make-close-words ()
@@ -395,54 +415,61 @@
     (let ((off (fx* i 7)))
       (if (and (fx> i 0) (fx<= (fx+ off 7) (len (html-close-words-table)))) (bytes-u56-at (html-close-words-table) off) 0)))
 
-  ;; Finds name in an (lower . adjusted) table, returning the adjusted spelling or name itself.
-  (def- adjust ((name str) (tbl (list (pair str str)))) -> str
-    (cond ((null tbl) name) ((equal (car (car tbl)) name) (cdr (car tbl))) (t (adjust name (cdr tbl)))))
+  ;; Splits s on spaces and line feeds into its words, at macro-expansion time.
+  (def- words-of ((s str) (i i64) (a i64) (acc (list str))) -> (list str)
+    (let ((end? (fx>= i (len s))))
+      (if (not (or end? (fx= (byte s i) 32) (fx= (byte s i) 10))) (words-of s (fx+ i 1) a acc)
+        (let ((acc1 (if (fx> i a) (cons (sub s a i) acc) acc))) (if end? (reverse acc1) (words-of s (fx+ i 1) (fx+ i 1) acc1))))))
+
+  ;; Packs mixed-case names, listed by rising length (at most 19 bytes), into a table: 21 u16 offsets, where the names of length n lie
+  ;; between offsets n and n + 1, then the names themselves.
+  (defmacro make-case-table (names)
+    (let* ((u16b (lambda (v) (cat (bytes-byte (mod v 256)) (bytes-byte (/ v 256)))))
+           (strs (words-of names 0 0 nil))
+           (off (lambda (self xs n o) (if (or (null xs) (>= (len (car xs)) n)) o (self self (cdr xs) n (+ o (len (car xs)))))))
+           (hdr (lambda (self n acc) (if (> n 20) (bytes-concat (reverse acc)) (self self (+ n 1) (cons (u16b (off off strs n 42)) acc))))))
+      (bytes-concat (cons (hdr hdr 0 nil) strs))))
+
+  ;; SVG element names with upper case letters, which the tokenizer lowercases (WHATWG 13.2.6.5).
+  (def- svg-tag-cases () -> str
+    (make-case-table "feTile feBlend feFlood feFuncA feFuncB feFuncG feFuncR feImage feMerge altGlyph clipPath feOffset
+glyphRef textPath altGlyphDef feComposite feMergeNode feSpotLight altGlyphItem animateColor feDropShadow feMorphology
+fePointLight feTurbulence animateMotion feColorMatrix foreignObject feDistantLight feGaussianBlur linearGradient
+radialGradient animateTransform feConvolveMatrix feDiffuseLighting feDisplacementMap feSpecularLighting feComponentTransfer"))
+
+  ;; SVG attribute names with upper case letters.
+  (def- html-svg-attr-cases () -> str
+    (make-case-table "refX refY targetX targetY viewBox calcMode edgeMode glyphRef keyTimes keyPoints maskUnits pointsAtX
+pointsAtY pointsAtZ repeatDur keySplines numOctaves pathLength textLength viewTarget zoomAndPan baseProfile filterUnits
+markerUnits markerWidth repeatCount startOffset stitchTiles tableValues kernelMatrix lengthAdjust markerHeight patternUnits
+spreadMethod stdDeviation surfaceScale attributeName attributeType baseFrequency clipPathUnits gradientUnits preserveAlpha
+primitiveUnits systemLanguage diffuseConstant kernelUnitLength maskContentUnits patternTransform requiredFeatures
+specularConstant specularExponent xChannelSelector yChannelSelector gradientTransform limitingConeAngle requiredExtensions
+patternContentUnits preserveAspectRatio"))
+
+  ;; True when s[a..a+ln) is the lowercase form of tb[o..o+ln), from byte k on.
+  (def- case-eq? ((tb str) (o i64) (s str) (a i64) (ln i64) (k i64)) -> bool
+    (or (fx>= k ln) (and (fx= (byte s (fx+ a k)) (fxor (byte tb (fx+ o k)) 32)) (case-eq? tb o s a ln (fx+ k 1)))))
+
+  ;; Searches the names of length ln in tb[o..e) for the one s[a..a+ln) is the lowercase form of, returning its offset or -1.
+  (def- case-find ((tb str) (o i64) (e i64) (s str) (a i64) (ln i64)) -> i64
+    (cond ((fx>= o e) -1) ((case-eq? tb o s a ln 0) o) (t (case-find tb (fx+ o ln) e s a ln))))
+
+  ;; Offset in the case table tb of the mixed-case spelling of s[a..b), or -1 when it has none.
+  (def- html-case-at ((tb str) (s str) (a i64) (b i64)) -> i64
+    (let ((ln (fx- b a)))
+      (if (or (fx< ln 1) (fx> ln 19)) -1 (case-find tb (bytes-u16-at tb (fxshl ln 1)) (bytes-u16-at tb (fx+ (fxshl ln 1) 2)) s a ln))))
+
+  ;; Returns the spelling case table tb has for name, or name itself.
+  (def- adjust ((name str) (tb str)) -> str
+    (let ((o (html-case-at tb name 0 (len name)))) (if (fx< o 0) name (sub tb o (fx+ o (len name))))))
 
   ;; Restores the camel-case spelling of an SVG element name lowercased by the tokenizer (WHATWG 13.2.6.5).
-  (def- html-svg-tag-case ((name str)) -> str
-    (adjust name
-      '(("altglyph" . "altGlyph") ("altglyphdef" . "altGlyphDef") ("altglyphitem" . "altGlyphItem")
-        ("animatecolor" . "animateColor") ("animatemotion" . "animateMotion")
-        ("animatetransform" . "animateTransform") ("clippath" . "clipPath") ("feblend" . "feBlend")
-        ("fecolormatrix" . "feColorMatrix") ("fecomponenttransfer" . "feComponentTransfer")
-        ("fecomposite" . "feComposite") ("feconvolvematrix" . "feConvolveMatrix")
-        ("fediffuselighting" . "feDiffuseLighting") ("fedisplacementmap" . "feDisplacementMap")
-        ("fedistantlight" . "feDistantLight") ("fedropshadow" . "feDropShadow") ("feflood" . "feFlood")
-        ("fefunca" . "feFuncA") ("fefuncb" . "feFuncB") ("fefuncg" . "feFuncG") ("fefuncr" . "feFuncR")
-        ("fegaussianblur" . "feGaussianBlur") ("feimage" . "feImage") ("femerge" . "feMerge")
-        ("femergenode" . "feMergeNode") ("femorphology" . "feMorphology") ("feoffset" . "feOffset")
-        ("fepointlight" . "fePointLight") ("fespecularlighting" . "feSpecularLighting")
-        ("fespotlight" . "feSpotLight") ("fetile" . "feTile") ("feturbulence" . "feTurbulence")
-        ("foreignobject" . "foreignObject") ("glyphref" . "glyphRef") ("lineargradient" . "linearGradient")
-        ("radialgradient" . "radialGradient") ("textpath" . "textPath"))))
+  (def- html-svg-tag-case ((name str)) -> str (adjust name (svg-tag-cases)))
 
   ;; Restores the spelling of a foreign attribute name: SVG camel case (svg? true) or MathML definitionURL.
   (def- html-foreign-attr-case ((name str) (svg? bool)) -> str
-    (if (not svg?) (if (equal name "definitionurl") "definitionURL" name)
-      (adjust name
-        '(("attributename" . "attributeName") ("attributetype" . "attributeType") ("basefrequency" . "baseFrequency")
-          ("baseprofile" . "baseProfile") ("calcmode" . "calcMode") ("clippathunits" . "clipPathUnits")
-          ("diffuseconstant" . "diffuseConstant") ("edgemode" . "edgeMode") ("filterunits" . "filterUnits")
-          ("glyphref" . "glyphRef") ("gradienttransform" . "gradientTransform") ("gradientunits" . "gradientUnits")
-          ("kernelmatrix" . "kernelMatrix") ("kernelunitlength" . "kernelUnitLength") ("keypoints" . "keyPoints")
-          ("keysplines" . "keySplines") ("keytimes" . "keyTimes") ("lengthadjust" . "lengthAdjust")
-          ("limitingconeangle" . "limitingConeAngle") ("markerheight" . "markerHeight")
-          ("markerunits" . "markerUnits") ("markerwidth" . "markerWidth") ("maskcontentunits" . "maskContentUnits")
-          ("maskunits" . "maskUnits") ("numoctaves" . "numOctaves") ("pathlength" . "pathLength")
-          ("patterncontentunits" . "patternContentUnits") ("patterntransform" . "patternTransform")
-          ("patternunits" . "patternUnits") ("pointsatx" . "pointsAtX") ("pointsaty" . "pointsAtY")
-          ("pointsatz" . "pointsAtZ") ("preservealpha" . "preserveAlpha")
-          ("preserveaspectratio" . "preserveAspectRatio") ("primitiveunits" . "primitiveUnits") ("refx" . "refX")
-          ("refy" . "refY") ("repeatcount" . "repeatCount") ("repeatdur" . "repeatDur")
-          ("requiredextensions" . "requiredExtensions") ("requiredfeatures" . "requiredFeatures")
-          ("specularconstant" . "specularConstant") ("specularexponent" . "specularExponent")
-          ("spreadmethod" . "spreadMethod") ("startoffset" . "startOffset") ("stddeviation" . "stdDeviation")
-          ("stitchtiles" . "stitchTiles") ("surfacescale" . "surfaceScale") ("systemlanguage" . "systemLanguage")
-          ("tablevalues" . "tableValues") ("targetx" . "targetX") ("targety" . "targetY")
-          ("textlength" . "textLength") ("viewbox" . "viewBox") ("viewtarget" . "viewTarget")
-          ("xchannelselector" . "xChannelSelector") ("ychannelselector" . "yChannelSelector")
-          ("zoomandpan" . "zoomAndPan")))))
+    (cond (svg? (adjust name (html-svg-attr-cases))) ((equal name "definitionurl") "definitionURL") (t name)))
 
   ;; Validates and plans a start tag in full-document fast-path; returns packed (leaf-ok<<27) | (kind<<24) | (new-mode<<16) | new-flags
   ;; where kind: 0 bail, 1 push, 2 void, 4 raw/rcdata, 5 head-push, 6 form-push; leaf-ok=1 enables inline leaf-text scan.

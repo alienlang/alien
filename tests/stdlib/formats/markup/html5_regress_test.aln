@@ -1464,6 +1464,307 @@
                (ent-u8-ref-eq? (cat "a&#0000;b&#0128;c&#0150;d&#0159;e&#0160;f&#123a;g" pad)
                                (cat "a" fffd "b" euro "c" ndash "d" yuml "e" nbsp "f{a;g" pad))))))))
 
+;; Reference serializer escaping (13.3), one byte at a time; attr? adds the double quote.
+(def- ref-esc ((s str) (i i64) (attr? bool) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (let ((c (byte s i)))
+      (cond
+        ((fx= c 38) (ref-esc s (fx+ i 1) attr? (strbuf-push-str! sb "&amp;")))
+        ((fx= c 60) (ref-esc s (fx+ i 1) attr? (strbuf-push-str! sb "&lt;")))
+        ((fx= c 62) (ref-esc s (fx+ i 1) attr? (strbuf-push-str! sb "&gt;")))
+        ((and attr? (fx= c 34)) (ref-esc s (fx+ i 1) attr? (strbuf-push-str! sb "&quot;")))
+        ((and (fx= c 194) (fx< (fx+ i 1) (len s)) (fx= (byte s (fx+ i 1)) 160)) (ref-esc s (fx+ i 2) attr? (strbuf-push-str! sb "&nbsp;")))
+        (t (ref-esc s (fx+ i 1) attr? (strbuf-push-byte! sb c)))))))
+
+;; Serializes the body fragment parsed from s.
+(def- frag-out ((s str)) -> str
+  (match (h/html-parse-fragment s) ((res/Ok d) (out-of (h/html-serialize d))) ((res/Err e) (cat "PERR:" e))))
+
+;; Checks text and attribute values holding special piece x after k of l filler bytes: a value in each quote style, one in the
+;; string table, text before a tag and text that ends the source, all against ref-esc.
+(def- esc-case? ((x str) (raw str) (l i64) (k i64)) -> bool
+  (let* ((a (rep "x" k)) (b (rep "y" (fx- l k))) (v (cat a x b)) (r (cat a raw b)) (q? (equal x "\"")) (ea (ref-esc v 0 t (strbuf-new 64)))
+         (et (ref-esc v 0 nil (strbuf-new 64)))
+         (dq (if q? "" (cat " title=\"" r "\" id=\"" b "\"")))
+         (dqo (if q? "" (cat " title=\"" ea "\" id=\"" b "\"")))
+         (src (cat "<p" dq " lang='" r "' class=\"&lt;" (if q? b r) "\">" r "</p><b>&gt;" r "</b><i>" r)))
+    (equal (frag-out src)
+      (cat "<p" dqo " lang=\"" ea "\" class=\"&lt;" (if q? b ea) "\">" et "</p><b>&gt;" et "</b><i>" et "</i>"))))
+
+;; esc-case? for every position k of piece x in 0..l and every filler length l up to 27, so each lane of the 8 and 24 byte steps
+;; and every partial last word is hit.
+(def- esc-cases? ((x str) (raw str) (l i64) (k i64)) -> bool
+  (cond ((fx> l 27) t) ((fx> k l) (esc-cases? x raw (fx+ l 1) 0))
+        (t (and (esc-case? x raw l k) (esc-cases? x raw l (fx+ k 1))))))
+
+;; True when a NUL after k bytes of a value in either quote style is replaced by U+FFFD and the attribute after it is kept.
+(def- nul-values? ((fffd str) (k i64)) -> bool
+  (or (fx> k 20)
+      (let ((a (rep "x" k)) (z (bytes-byte 0)))
+        (and (equal (frag-out (cat "<p title=\"" a z "yy\" lang='" a z "' id=u>")) (cat "<p title=\"" a fffd "yy\" lang=\"" a fffd "\" id=\"u\"></p>"))
+             (nul-values? fffd (fx+ k 1))))))
+
+;; Serializer escaping: word-at-a-time copies equal the reference at every offset, length and quote style.
+(def- ser-escape-regress ((fails (list str))) -> (list str) !try
+  (let ((nbsp (cat (bytes-byte 194) (bytes-byte 160))) (copy (cat (bytes-byte 194) (bytes-byte 169))) (agrave (cat (bytes-byte 195) (bytes-byte 160)))
+        (fffd (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+    (->> fails
+      (probe "serializer escapes & at every offset" (lambda () -> bool (esc-cases? "&" "&" 0 0)))
+      (probe "serializer escapes > at every offset" (lambda () -> bool (esc-cases? ">" ">" 0 0)))
+      (probe "serializer escapes < at every offset" (lambda () -> bool (esc-cases? "<" "&lt;" 0 0)))
+      (probe "serializer escapes a quote in values only, at every offset" (lambda () -> bool (esc-cases? "\"" "\"" 0 0)))
+      (probe "serializer escapes U+00A0 at every offset" (lambda () -> bool (esc-cases? nbsp nbsp 0 0)))
+      (probe "serializer keeps other C2 and A0 sequences at every offset"
+        (lambda () -> bool (and (esc-cases? copy copy 0 0) (esc-cases? agrave agrave 0 0) (esc-cases? (cat copy nbsp ">") (cat copy nbsp ">") 0 0))))
+      (probe "a slice that ends between C2 and A0 keeps the C2"
+        (lambda () -> bool
+          (let* (((o !u8-vec) (ent/out-esc (u8-vec-make 64 0) 0 (cat "abc" nbsp) 0 4 0 60)) (n (ent/out-len o)))
+            (and (fx= n 4) (equal (bytes-from-tvec o 0 n) (cat "abc" (bytes-byte 194)))))))
+      (probe "NUL in a value becomes U+FFFD at every offset" (lambda () -> bool (nul-values? fffd 0))))))
+
+;; Start tags whose source spelling is, or only looks like, the serialized one; each pair is the source and its serialization.
+(def- attr-shapes () -> (list (pair str str))
+  (list
+    (cons "<a href=\"/u\" class=\"c d\">x</a>" "<a href=\"/u\" class=\"c d\">x</a>")
+    (cons "<a href=\"/u\"  class=\"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href=\"/u\"\nclass=\"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href=\"/u\"class=\"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href=\"/u\" class='c'>x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href='/u' class=\"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href=/u class=c>x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href = \"/u\" class= \"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a href class=\"\">x</a>" "<a href=\"\" class=\"\">x</a>")
+    (cons "<a HREF=\"/u\" class=\"c\">x</a>" "<a href=\"/u\" class=\"c\">x</a>")
+    (cons "<a a=\"1\" a=\"2\" b=\"3\">x</a>" "<a a=\"1\" b=\"3\">x</a>")
+    (cons "<a a=\"1&2\" b=\"3\">x</a>" "<a a=\"1&amp;2\" b=\"3\">x</a>")
+    (cons "<a a=\"<\" b=\"'\">x</a>" "<a a=\"&lt;\" b=\"'\">x</a>")
+    (cons "<a a<b=\"1\" c&d=\"2\">x</a>" "<a a<b=\"1\" c&d=\"2\">x</a>")
+    (cons "<a a<b=1 a-name-of-more-than-twenty-four-bytes&=2>x</a>" "<a a<b=\"1\" a-name-of-more-than-twenty-four-bytes&=\"2\">x</a>")
+    (cons "<br title=\"t\"><img alt=\"\">" "<br title=\"t\"><img alt=\"\">")
+    (cons "<x-y a=\"1\"></x-y><blockquote id=\"q\"><figcaption></figcaption></blockquote>"
+          "<x-y a=\"1\"></x-y><blockquote id=\"q\"><figcaption></figcaption></blockquote>")
+    (cons "<svg viewbox=\"0 0 1 1\" viewBOX=2 refx='1' refz=3><lineargradient gradientunits=u><path d=\"M0\"/></svg>"
+          "<svg viewBox=\"0 0 1 1\" refX=\"1\" refz=\"3\"><linearGradient gradientUnits=\"u\"><path d=\"M0\"></path></linearGradient></svg>")
+    (cons "<math definitionurl=\"a\" viewbox=1><mi definitionurls=b></math>" "<math definitionURL=\"a\" viewbox=\"1\"><mi definitionurls=\"b\"></mi></math>")
+    (cons "<style>a > b & c</style><script>1 < 2</script><xmp><b>&amp;</xmp><textarea>&lt;a></textarea>"
+          "<style>a > b & c</style><script>1 < 2</script><xmp><b>&amp;</xmp><textarea>&lt;a&gt;</textarea>")
+    (cons "<!--><!---->a<!-- b & > -->c<table>d<!--e-->f<tr>g</table>" "<!----><!---->a<!-- b & > -->cdfg<table><!--e--><tbody><tr></tr></tbody></table>")
+    (cons "<b>x</B>y<div><p>z</P ></di></divx></DIV>w" "<b>x</b>y<div><p>z</p></div>w")
+    (cons "<svg><title>a</title></svg><SPAN>b</SPAN/>c</span >d" "<svg><title>a</title></svg><span>b</span>cd")))
+
+;; True when every source of xs serializes to its expected form.
+(def- shapes? ((xs (list (pair str str)))) -> bool
+  (or (null xs) (and (equal (frag-out (car (car xs))) (cdr (car xs))) (shapes? (cdr xs)))))
+
+;; True when html-serialize-opts returns want for each output cap c >= len(want) up to top and Err below it.
+(def- caps-ok? ((d h/HtmlDoc) (want str) (c i64) (top i64)) -> bool
+  (or (fx> c top)
+      (let ((r (h/html-serialize-opts d (h/html-limits-i64 67108864 512 2000000 256 c))))
+        (and (if (fx< c (len want)) (is-err? r) (equal (out-of r) want)) (caps-ok? d want (fx+ c 1) top)))))
+
+;; Serializer output buffer: shapes, every output cap around every token kind, and growth from the 1 KiB start of inner HTML.
+(def- ser-buffer-regress ((fails (list str))) -> (list str) !try
+  (let* ((src (cat "<!DOCTYPE html><html lang=\"en\"><head><title>a &amp; b</title><script>if (1 < 2) go()</script></head><body class=q id='r'>"
+                "<custom-element data-x=1 title=\"a &lt; b\">text\"</custom-element><img src=\"a.png\" alt=\"" (cat (bytes-byte 194) (bytes-byte 160)) "\"><svg viewbox=1></svg>"
+                "<!-- note --><table>in<td>c</table>x & y &hellip; <br><i></i></body></html>"))
+         (d (doc-of (h/html-parse src))) (want (out-of (h/html-serialize d)))
+         (nm (rep "n" 700))
+         (big (cat (rep "<i>ab</i>" 300) "<x-" nm " a=\"" (rep "v" 3000) "\" " nm "='" (rep "w&" 900) "'>" (rep "t" 5000) "</x-" nm "><!--" (rep "c" 4000) "-->" (rep "&" 700) "<br>"))
+         (bd (doc-of (h/html-parse (cat "<!DOCTYPE html><html><head></head><body>" big "</body></html>")))) (all (out-of (h/html-serialize bd))) (hd "<!DOCTYPE html><html><head></head>")
+         (body (car (cdr (h/html-element-children bd (h/html-root-element bd))))))
+    (->> fails
+      (probe "start tags, comments, raw text and end tags keep their serialized form" (lambda () -> bool (shapes? (attr-shapes))))
+      (probe "every output cap from 0 past the document length" (lambda () -> bool (and (fx> (len want) 300) (caps-ok? d want 0 (fx+ (len want) 40)))))
+      (probe "outer and inner HTML grow past their first buffer"
+        (lambda () -> bool
+          (let ((o (out-of (h/html-outer-html bd body))) (i (out-of (h/html-inner-html bd body))))
+            (and (fx> (len o) 20000) (equal all (cat hd o "</html>")) (equal o (cat "<body>" i "</body>"))
+                 (equal i (cat (rep "<i>ab</i>" 300) "<x-" nm " a=\"" (rep "v" 3000) "\" " nm "=\"" (rep "w&amp;" 900) "\">" (rep "t" 5000) "</x-" nm "><!--"
+                                (rep "c" 4000) "-->" (rep "&amp;" 700) "<br>"))))))
+      (probe "outer HTML of a document, a text node and a comment"
+        (lambda () -> bool
+          (let ((dd (doc-of (h/html-parse-fragment "a<!--b--><p>c"))))
+            (and (equal (out-of (h/html-outer-html d (h/html-document d))) "") (equal (out-of (h/html-inner-html d (h/html-document d))) want)
+                 (equal (string-join (outers dd (h/html-children dd (h/html-document dd)) nil) "|") "a|<!--b-->|<p>c</p>"))))))))
+
+;; Outer HTML of each node of xs.
+(def- outers ((d h/HtmlDoc) (xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (outers d (cdr xs) (cons (out-of (h/html-outer-html d (car xs))) acc))))
+
+;; Splits s at the bytes c and at line feeds, dropping empty pieces.
+(def- split-on ((s str) (c i64) (i i64) (a i64) (acc (list str))) -> (list str)
+  (let ((e (fx>= i (len s))))
+    (if (not (or e (fx= (byte s i) c) (fx= (byte s i) 10))) (split-on s c (fx+ i 1) a acc)
+      (let ((acc1 (if (fx> i a) (cons (sub s a i) acc) acc))) (if e (reverse acc1) (split-on s c (fx+ i 1) (fx+ i 1) acc1))))))
+
+;; SVG element names and attribute names that have upper case letters (WHATWG 13.2.6.1 and 13.2.6.5).
+(def- svg-tags () -> str
+  "altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix
+feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood
+feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight
+feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient radialGradient textPath")
+(def- svg-attrs () -> str
+  "attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant edgeMode filterUnits glyphRef
+gradientTransform gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust limitingConeAngle
+markerHeight markerUnits markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits patternTransform
+patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur
+requiredExtensions requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles
+surfaceScale systemLanguage tableValues targetX targetY textLength viewBox viewTarget xChannelSelector yChannelSelector
+zoomAndPan")
+
+;; True when f restores the case of the lowercase form of every name of xs and leaves near misses alone.
+(def- case-ok? ((f (fn (str) str)) (xs (list str))) -> bool
+  (or (null xs)
+      (let* ((w (car xs)) (l (bytes-ascii-downcase w)) (n (len l)) (near (cat (sub l 0 (fx- n 1)) "q")) (up (cat (bytes-ascii-upcase (sub l 0 1)) (sub l 1 n))))
+        (and (equal (f l) w) (equal (f near) near) (equal (f (cat l "q")) (cat l "q")) (equal (f (sub l 0 (fx- n 1))) (sub l 0 (fx- n 1))) (equal (f up) up) (case-ok? f (cdr xs))))))
+
+;; Spelling of foreign names.
+(def- svg-case-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "SVG element names regain their case"
+      (lambda () -> bool (let ((xs (split-on (svg-tags) 32 0 0 nil))) (and (fx= (length xs) 37) (case-ok? (lambda ((s str)) -> str (tg/html-svg-tag-case s)) xs)))))
+    (probe "SVG attribute names regain their case"
+      (lambda () -> bool (let ((xs (split-on (svg-attrs) 32 0 0 nil))) (and (fx= (length xs) 58) (case-ok? (lambda ((s str)) -> str (tg/html-foreign-attr-case s t)) xs)))))
+    (probe "MathML and other names"
+      (lambda () -> bool (and (equal (tg/html-foreign-attr-case "definitionurl" nil) "definitionURL") (equal (tg/html-foreign-attr-case "viewbox" nil) "viewbox")
+                              (equal (tg/html-svg-tag-case "") "") (equal (tg/html-svg-tag-case (rep "a" 40)) (rep "a" 40)))))))
+
+;; The 106 named references that may omit `;`, with their scalars.
+(def- legacy-names () -> str
+  "AElig:198 AMP:38 Aacute:193 Acirc:194 Agrave:192 Aring:197 Atilde:195 Auml:196 COPY:169 Ccedil:199 ETH:208 Eacute:201
+Ecirc:202 Egrave:200 Euml:203 GT:62 Iacute:205 Icirc:206 Igrave:204 Iuml:207 LT:60 Ntilde:209 Oacute:211 Ocirc:212
+Ograve:210 Oslash:216 Otilde:213 Ouml:214 QUOT:34 REG:174 THORN:222 Uacute:218 Ucirc:219 Ugrave:217 Uuml:220
+Yacute:221 aacute:225 acirc:226 acute:180 aelig:230 agrave:224 amp:38 aring:229 atilde:227 auml:228 brvbar:166
+ccedil:231 cedil:184 cent:162 copy:169 curren:164 deg:176 divide:247 eacute:233 ecirc:234 egrave:232 eth:240 euml:235
+frac12:189 frac14:188 frac34:190 gt:62 iacute:237 icirc:238 iexcl:161 igrave:236 iquest:191 iuml:239 laquo:171 lt:60
+macr:175 micro:181 middot:183 nbsp:160 not:172 ntilde:241 oacute:243 ocirc:244 ograve:242 ordf:170 ordm:186 oslash:248
+otilde:245 ouml:246 para:182 plusmn:177 pound:163 quot:34 raquo:187 reg:174 sect:167 shy:173 sup1:185 sup2:178
+sup3:179 szlig:223 thorn:254 times:215 uacute:250 ucirc:251 ugrave:249 uml:168 uuml:252 yacute:253 yen:165 yuml:255")
+
+;; Named references that need `;`: every name length up to 11 and longer, one and two scalars, Greek and Cyrillic case pairs, and
+;; mathematical letters.
+(def- semi-names () -> str
+  "Acy:1040 Alpha:913 Cscr:119966 Dcaron:270 Dcy:1044 DoubleDot:168 Ecy:1069 Equilibrium:8652 Fcy:1060 Hfr:8460 Idot:304
+Im:8465 ImaginaryI:8520 LeftCeiling:8968 LeftFloor:8970 Ll:8920 Lleftarrow:8666 Longleftrightarrow:10234
+MinusPlus:8723 Mscr:8499 Mu:924 NegativeVeryThinSpace:8203 NotLessLess:8810+824 NotLessSlantEqual:10877+824
+NotPrecedesEqual:10927+824 NotSucceeds:8833 NotSuperset:8835+8402 OElig:338 Omega:937 OverBrace:9182 Pi:928
+Product:8719 Qopf:8474 RightArrowBar:8677 RightDownTeeVector:10589 Sscr:119982 Sup:8913 TSHcy:1035 UpArrow:8593
+UpArrowBar:10514 UpEquilibrium:10606 UpTeeArrow:8613 YUcy:1070 acy:1072 alpha:945 angmsd:8737 backepsilon:1014
+because:8757 between:8812 bigcap:8898 bowtie:8904 cdot:267 clubsuit:9827 comma:44 complement:8705 csub:10959
+curlyeqsucc:8927 curvearrowright:8631 dcaron:271 digamma:989 drbkarow:10512 dwangle:10662 el:10905 fallingdotseq:8786
+ffr:120099 ges:10878 gesdoto:10882 gg:8811 gla:10917 gnapprox:10890 hardcy:1098 heartsuit:9829 hellip:8230 hyphen:8208
+ic:8291 imagpart:8465 infintie:10717 kscr:120000 ldquo:8220 leftrightarrow:8596 leq:8804 lharu:8636 lnapprox:10889
+longmapsto:10236 lsquo:8216 mdash:8212 mstpos:8766 mu:956 nGt:8811+8402 nLeftarrow:8653 nang:8736+8402 ncap:10819
+ncongdot:10861+824 ndash:8211 nfr:120107 npart:8706+824 npreceq:10927+824 nrightarrow:8603 nsce:10928+824
+nsubseteq:8840 nsubseteqq:10949+824 ntrianglelefteq:8940 nvle:8804+8402 nvltrie:8884+8402 ofr:120108 omega:969
+omicron:959 pm:177 preccurlyeq:8828 range:10661 rarrw:8605 ratio:8758 rcedil:343 rdquo:8221 rpar:41 rppolint:10770
+rsquo:8217 rsquor:8217 scirc:349 searhk:10533 semi:59 sqcups:8852+65024 sqsubseteq:8849 subseteqq:10949 subsetneq:8842
+supmult:10946 thetasym:977 thickapprox:8776 triangleq:8796 tscr:120009 upsi:965 varsupsetneq:8843+65024 vfr:120115
+vsubnE:10955+65024 yucy:1102")
+
+;; html-entity-match on s from its start as "cp1 cp2 consumed".
+(def- em ((s str)) -> str
+  (bind (a b n) (ent/html-entity-match s 0 (len s)) (cat (str a) " " (str b) " " (str n))))
+
+;; Checks each `name:scalar` or `name:scalar+scalar` entry with and without `;` and before other bytes.
+(def- names-ok? ((xs (list str)) (legacy? bool)) -> bool
+  (or (null xs)
+      (let* ((x (car xs)) (k (bytes-find-byte x 0 58)) (nm (sub x 0 k)) (v (sub x (fx+ k 1) (len x))) (pl (bytes-find-byte v 0 43))
+             (cps (if (fx< pl 0) (cat v " 0 ") (cat (sub v 0 pl) " " (sub v (fx+ pl 1) (len v)) " "))) (n (len nm)) (open (cat cps (str n))))
+        (and (equal (em (cat nm ";")) (cat cps (str (fx+ n 1)))) (not (equal (em (cat (sub nm 0 (fx- n 1)) "Q;")) (cat cps (str (fx+ n 1))))) (equal (em (cat nm ";zzzzzzzz")) (cat cps (str (fx+ n 1))))
+             (or (not legacy?) (and (equal (em nm) open) (equal (em (cat nm "q1")) open) (equal (em (cat nm "=qqqqqqqq")) open) (equal (em (cat nm "q1;")) open)))
+             (names-ok? (cdr xs) legacy?)))))
+
+;; Folds html-entity-match over n pseudo-random strings of letters, digits and `;` from state x into a 40-bit hash.
+(def- em-random ((x i64) (n i64) (hash i64)) -> i64
+  (if (fx<= n 0) hash
+    (let* ((x1 (lcg31 x)) (s (em-string x1 (fx+ 1 (fxmod (fxshr x1 9) 9)) (strbuf-new 16))))
+      (bind (a b c) (ent/html-entity-match s 0 (len s))
+        (em-random (lcg31 (fx+ x1 n)) (fx- n 1) (fxand (fx+ (fx* (fxxor hash (fx+ a (fx+ (fxshl b 3) (fxshl c 22)))) 1000003) 13) 1099511627775))))))
+(def- lcg31 ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- em-string ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((x1 (lcg31 x))) (em-string x1 (fx- n 1) (strbuf-push-byte! sb (byte "aeioulgtnmpcrsdqGTLAMP12;;" (fxmod (fxshr x1 8) 26)))))))
+
+;; Named references: the legacy table with and without `;`, the length buckets, and a digest of random strings taken before the
+;; legacy names were indexed by first letter.
+(def- ent-names-regress ((fails (list str))) -> (list str) !try
+  (->> fails
+    (probe "106 legacy references with and without a semicolon"
+      (lambda () -> bool (let ((xs (split-on (legacy-names) 32 0 0 nil))) (and (fx= (length xs) 106) (names-ok? xs t)))))
+    (probe "semicolon-only references of every length bucket"
+      (lambda () -> bool (let ((xs (split-on (semi-names) 32 0 0 nil))) (and (fx= (length xs) 135) (names-ok? xs nil)))))
+    (probe "reference matching on random strings" (lambda () -> bool (fx= (em-random 20261227 30000 7) 381683934602)))
+    (probe "unmatched and unfinished references"
+      (lambda () -> bool
+        (and (equal (em "") "0 0 0") (equal (em "a") "0 0 0") (equal (em ";") "0 0 0") (equal (em "zz;") "0 0 0") (equal (em "am") "0 0 0") (equal (em "ampamp;") "38 0 3")
+             (equal (em "notit;") "172 0 3") (equal (em "noti") "172 0 3") (equal (em "Amp;") "0 0 0") (equal (em "bdash;") "0 0 0") (equal (em "xsquo;") "0 0 0")
+             (equal (em "xdquo;") "0 0 0") (equal (em "bdquo;") "8222 0 6") (equal (em "sbquo;") "8218 0 6")
+             (equal (em (cat "not" (rep "a" 40) ";")) "172 0 3"))))))
+
+;; Order, tag and signature words of every element of d, its quirks flag, node count and serialization.
+(def- doc-key ((d h/HtmlDoc)) -> str
+  (let ((n (h/html-doc-order-len d)) (o (h/html-doc-order-raw d)))
+    (cat (str (h/htmldoc-quirks d)) " " (str (h/html-node-count d)) " " (order-key d o 0 n nil) " " (out-of (h/html-serialize d)))))
+(def- order-key ((d h/HtmlDoc) (o i64-vec) (k i64) (n i64) (acc (list str))) -> str
+  (if (fx>= k n) (string-join acc ",")
+    (order-key d o (fx+ k 3) n
+      (cons (cat (str (fxand (i64-vec-ref o k) 1048575)) "." (str (i64-vec-ref o (fx+ k 1))) "." (str (i64-vec-ref o (fx+ k 2)))) acc))))
+
+;; True when html-parse and the standard tree builder agree on s.
+(def- same-parse? ((s str)) -> bool
+  (match (h/html-parse s)
+    ((res/Ok a) (match (h/html-parse-opts-std s (h/html-default-limits)) ((res/Ok b) (equal (doc-key a) (doc-key b))) ((res/Err _) nil)))
+    ((res/Err e) (match (h/html-parse-opts-std s (h/html-default-limits)) ((res/Ok _) nil) ((res/Err f) (equal e f))))))
+
+;; same-parse? on every string of xs, and on the first k bytes of s for each k.
+(def- all-same? ((xs (list str))) -> bool (or (null xs) (and (same-parse? (car xs)) (all-same? (cdr xs)))))
+(def- prefixes-same? ((s str) (k i64)) -> bool (or (fx> k (len s)) (and (same-parse? (sub s 0 k)) (prefixes-same? s (fx+ k 1)))))
+
+;; Documents without a DOCTYPE that begin with explicit html and head tags take the fast path in quirks mode.
+(def- no-doctype-regress ((fails (list str))) -> (list str) !try
+  (let ((d1 (cat "<html lang=\"en\">\n<head><meta charset=\"utf-8\">\n<title>a &amp; b</title></head>\n<body class=\"p q\"><div id=\"m\"><p>x <b>y</b></p>\n"
+                 "<ul><li>1</li><li>2</li></ul><table><tbody><tr><td>c</td></tr></tbody></table></div></body></html>")))
+    (->> fails
+      (probe "fast and standard parses agree on every prefix of a document without a DOCTYPE" (lambda () -> bool (prefixes-same? d1 0)))
+      (probe "a table stays inside an open p in quirks mode only"
+        (lambda () -> bool
+          (let* ((b "<html><head></head><body><p>a<table></table></p></body></html>") (q (doc-of (h/html-parse b))) (s (doc-of (h/html-parse (cat "<!DOCTYPE html>" b)))))
+            (and (fx= (h/htmldoc-quirks q) 1) (fx= (h/htmldoc-quirks s) 0) (equal (out-of (h/html-serialize q)) b)
+                 (equal (out-of (h/html-serialize s)) "<!DOCTYPE html><html><head></head><body><p>a</p><table></table><p></p></body></html>")))))
+      (probe "documents that leave the fast path early or never enter it"
+        (lambda () -> bool
+          (all-same? (list "<html><head></head><body><p>a<p>b<li>c<li>d</body></html>" "<html><head></head><body></body></html>\n" "<html><head></head><body></body></html> x<p>y"
+                           "<html ><head></head><body>a</body></html>" "<html\n\n>\n\n<head></head><body>a</body></html>" "<html a=\">\"><head></head><body>a</body></html>"
+                           "<html><header>x</header></html>" "<html><heads></heads></html>" "<htmlx><head></head></htmlx>" "<HTML><HEAD></HEAD><BODY>a</BODY></HTML>"
+                           (cat "<html a=\"" (rep "x" 300) "\"><head></head><body>a</body></html>") (cat "<html>" (rep " " 80) "<head></head><body>a</body></html>")
+                           "<html><!-- c --><head></head><body>a</body></html>" "<html><head><base><link><style>a</style></head><body>a<svg><title>b</svg></body></html>"
+                           "<html><head></head><frameset><frame></frameset></html>" "<html><head></head><body><template><td>x</template></body></html>" "<html><head"
+                           "<html><head></head><body>&notit; &ampx <a title=\"&amp;&lt\">y</a></body></html>" (cat "<html><head></head><body>" (bytes-byte 0) "</body></html>"))))))))
+
+;; Element handles of xs, in order.
+(def- elements-of ((d h/HtmlDoc) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (elements-of d (cdr xs) (if (eq (h/html-node-kind d (car xs)) 'element) (cons (car xs) acc) acc))))
+
+;; html-elements lists what a tree walk finds, also after foster parenting and the adoption agency moved nodes.
+(def- elements-regress ((fails (list str))) -> (list str) !try
+  (let* ((walk? (lambda ((r (res/Result h/HtmlDoc str))) -> bool
+                  (let ((d (doc-of r))) (equal (h/html-elements d) (elements-of d (h/html-descendants d (h/html-document d)) nil)))))
+         (s "<a>1<div>2<table>3<b>4<tr><td>5<i>6</table>7</a>8</div><p><b><i>9</b>0</p><svg><g><desc><u></desc></svg><x-y>"))
+    (->> fails
+      (probe "elements of moved nodes in document order"
+        (lambda () -> bool (and (walk? (h/html-parse s)) (walk? (h/html-parse (cat "<!DOCTYPE html>" s))) (walk? (h/html-parse-fragment s)) (walk? (h/html-parse ""))
+                                (null (h/html-elements (doc-of (h/html-parse-fragment "")))))))
+      (probe "character tokens next to each other make one text node"
+        (lambda () -> bool
+          (let* ((d (doc-of (h/html-parse-fragment (cat "a</x>&amp;b<!--c-->d" (bytes-byte 0) "e")))) (xs (h/html-children d (h/html-document d))))
+            (and (fx= (length xs) 3) (equal (h/html-text d (car xs)) "a&b") (equal (h/html-text d (car (cdr (cdr xs)))) "de")))))
+      (probe "the node limit counts text nodes"
+        (lambda () -> bool
+          (let ((lim (lambda ((n i64)) -> h/HtmlLimits (h/html-limits-i64 1000 512 n 256 1000))))
+            (and (is-err? (h/html-parse-opts-std "<p>a" (lim 5))) (not (is-err? (h/html-parse-opts-std "<p>a" (lim 6)))) (is-err? (h/html-parse-opts-std "<p>a<b>c" (lim 7)))
+                 (not (is-err? (h/html-parse-opts-std "<p>a<b>c" (lim 8)))))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (r361) (m5) (stack-safety)
@@ -1473,6 +1774,8 @@
                              (fastpath-ent-utf8-stack-regress) (nth-of-boundary-regress)
                              (slice-and-tidx-bounds-regress) (u64-ent-decode-regress)
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
-                             (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)))))
+                             (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
+                             (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
+                             (no-doctype-regress) (elements-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
