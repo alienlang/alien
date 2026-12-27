@@ -26,6 +26,7 @@
 ;;; Wave 13T: the ui_create class and pool plan in am_uikit_s_kind_bits_v2, simulator sample sorting and visibility,
 ;;; shared photo, suppression and standard-effects helpers, and owner checks before out-parameter writes. The new
 ;;; driver parts live in tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln.
+;;; Recycled views: ios_view_pool_cases.aln runs the shipped pool reset and ui_create over UIKit's measured defaults.
 ;;; Wave 14Z: native sheet dismissal runs as compiled Objective-C against an overriding subclass, in
 ;;; tests/touch/leaf_s/ios_uikit_leaf_s_sheet.aln.
 
@@ -35,6 +36,7 @@
 (import ios_uikit_leaf_s_fixtures_b :as ufxb)
 (import ios_uikit_leaf_s_fixtures_c :as ufxc)
 (import ios_uikit_leaf_s_sheet :as sheet)
+(import ios_view_pool_cases :as pool)
 (import ios_leaf_s_common)
 (import ios_mock_leaf_common :as mockleaf)
 
@@ -1283,7 +1285,7 @@
                          "f.updateBlock(n.nativeHostedView, x);" "nameHosted(n, n->_label);"
                          "destroyNativeHostedView(vc, n);") 0)))
 
-;; Verify both teardown paths, reset before pooling, and checkout/role/child transitions that restore accessibility.
+;; Verify both teardown paths, a reset before pooling (ios_view_pool_cases.aln checks what it resets), and checkout/role/child transitions that restore accessibility.
 (def- reuse-wired ((m str)) -> bool
   (and (host-order (c-fn-body m "static void detachNode(")
                    (list "if (vc->_pendingFocus == n) vc->_pendingFocus = nil;" "UITextField *)v).delegate = nil;"
@@ -1292,15 +1294,6 @@
        (s/contains (c-fn-body m "static int ui_reset(") "detachNode(v, n);")
        (host-order (c-fn-body m "static int ui_destroy(")
                    (list "detachNode(v, n);" "resetPooledView(n.view, pool);" "[pl addObject:n.view];") 0)
-       (host-order (c-fn-body m "static void resetPooledView(")
-                   (list "v.gestureRecognizers = nil;" "image = nil;" "text = nil;"
-                         "v.transform = CGAffineTransformIdentity;"
-                         "v.alpha = 1;" "v.backgroundColor = v.tintColor = nil;" "ly.contents = nil;"
-                         "ly.cornerRadius = ly.borderWidth = ly.zPosition = 0;" "[ly removeAllAnimations];"
-                         "v.isAccessibilityElement = v.accessibilityElementsHidden = v.accessibilityViewIsModal = NO;"
-                         (cat "v.accessibilityLabel = v.accessibilityHint = "
-                              "v.accessibilityValue = v.accessibilityIdentifier = nil;")
-                         "v.accessibilityTraits = UIAccessibilityTraitNone;") 0)
        (host-order (c-fn-body m "static int ui_create(")
                    (list "popPooled(" "UIAccessibilityTraitStaticText" "UIAccessibilityTraitImage"
                          "syncAccessibility(n);") 0)
@@ -1395,7 +1388,9 @@
          (m (read-file (sh/path-join ios "AMUIKitHost.m")))
          (cache-ok (sf-cache-isolated h m))
          (effects (effects-wired m))
-         (reuse (reuse-wired m))
+         (src (lambda ((n str)) -> str (read-file (sh/path-join ios n))))
+         (reuse (and (reuse-wired m)
+                     (fx= (pool/view-pool-check m h (cat (src "AMUIKitHostPresent.h") (src "AMUIKitHostAnim.h"))) 0)))
          (_ (print (cat "[CHECK] UIKit effects / reentry: " (str effects) ", VoiceOver / reuse / focus: " (str reuse))))
          (pins-ok (and effects reuse (s/contains m "UIImageSymbolWeightMedium == 5")
                        (s/contains m "UIImageSymbolWeightSemibold == 6") (img-bytes-pinned m) (prop-route-pinned m h)

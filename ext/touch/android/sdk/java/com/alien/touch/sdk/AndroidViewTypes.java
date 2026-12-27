@@ -517,7 +517,6 @@ final class AndroidViewTypes {
         }
     }
 
-    /** Remove `v` from its current ViewGroup parent, if any. */
     static void detach(View v) {
         if (v.getParent() instanceof ViewGroup) {
             ViewGroup parent = (ViewGroup) v.getParent();
@@ -806,7 +805,6 @@ final class AndroidViewTypes {
             return invalidate ? host.invalidateMeasureEnv(s, w, h, top, bot) : host.sendViewport(s, w, h, top, bot);
         }
 
-        /** Hook after a viewport was sent and committed. */
         void onViewportCommitted() {}
 
         private boolean isLive() {

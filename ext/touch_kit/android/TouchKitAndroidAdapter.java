@@ -7,7 +7,7 @@ import java.lang.reflect.*; import java.nio.ByteBuffer; import java.nio.charset.
 
 /** Opt-in Android companion adapter for AlienTouch Kit (touch_kit): isolation, allowlist, timers, Keystore vault, native views, commit probe, and origin-checked dismissal. */
 public final class TouchKitAndroidAdapter {
-    public static final int CAP_SLIDER = 1, CAP_PICKER = 2, TAG_ORIGIN_KEY = 0x7f0e7a01; private static final int PROBE_OK = 0, PROBE_DETACHED = 1, PROBE_BUSY = 2, PROBE_TERMINAL_FAIL = 3;
+    public static final int CAP_SLIDER = 1, CAP_PICKER = 2, TAG_ORIGIN_KEY = 0x7f0e7a01; private static final int TAG_ICON_KEY = 0x7f0e7a02, PROBE_OK = 0, PROBE_DETACHED = 1, PROBE_BUSY = 2, PROBE_TERMINAL_FAIL = 3;
     private static final String KEY_ALIAS = "com.alien.touch_kit.vault.aes", PREFS = "com.alien.touch_kit.vault.prefs";
     private static final Set<String> KNOWN_ICONS = new HashSet<String>(Arrays.asList("albums", "albums.fill", "bookmark", "bookmark.fill", "camera", "expand", "feed", "heart", "heart.fill", "moon", "pin", "refresh", "share", "sparkles", "studio", "sun", "verified", "worlds", "worlds.fill", "add", "bell", "comment", "home", "home.fill", "more", "search", "send"));
     private static final Set<String> GATED_SETTERS = new HashSet<String>(Arrays.asList("setTapListener", "setScrollListener", "setTextChangeListener", "setTextSubmitListener", "setToggleListener", "setLongPressListener", "setSwipeListener", "setRefreshListener"));
@@ -313,16 +313,19 @@ public final class TouchKitAndroidAdapter {
         int i = findFieldVal(cfg, field); if (i < 0 || i >= cfg.length() || cfg.charAt(i) != '[') return null; int[] p = new int[] { skipWs(cfg, i + 1) }; List<String> out = new ArrayList<String>(); if (p[0] < cfg.length() && cfg.charAt(p[0]) == ']') return out;
         while (p[0] < cfg.length() && out.size() < 32) { String item = readJsonStr(cfg, p); if (item == null) return null; out.add(item); p[0] = skipWs(cfg, p[0]); if (p[0] >= cfg.length()) return null; char ch = cfg.charAt(p[0]++); if (ch == ']') return out; if (ch != ',') return null; p[0] = skipWs(cfg, p[0]); } return null;
     }
-    /** Tier-B accessible icon fallback with clean mounted-swap restoration. */
+    /** Show an icon or a painted fallback, first taking back what the last call set: {drawable, name, name before}. A picture
+     * from before the icon does not return: it may be of a former use. */
     public void applyIconWithFallback(ImageView iv, String assetId, String explicitLabel) {
-        if (iv == null) return; if (assetId == null || !assetId.startsWith("icon:")) { if ("tk_icon_fallback".equals(iv.getTag())) { iv.setTag(null); iv.setImageDrawable(null); } return; }
+        if (iv == null) return; Object[] last = (Object[]) iv.getTag(TAG_ICON_KEY); iv.setTag(TAG_ICON_KEY, null);
+        if (last != null) { if (iv.getDrawable() == last[0]) iv.setImageDrawable(null); if (last[1] != null && last[1].equals(iv.getContentDescription())) iv.setContentDescription((CharSequence) last[2]); } if (assetId == null || !assetId.startsWith("icon:")) return;
         String name = assetId.substring(5); int resId = context.getResources().getIdentifier("ic_" + name.replace('.', '_'), "drawable", context.getPackageName());
-        if (resId != 0) { iv.setTag(null); iv.setImageResource(resId); if (explicitLabel != null && !explicitLabel.isEmpty()) iv.setContentDescription(explicitLabel); return; }
-        final boolean known = KNOWN_ICONS.contains(name); iv.setTag("tk_icon_fallback"); iv.setContentDescription((explicitLabel != null && !explicitLabel.isEmpty()) ? explicitLabel : name);
+        String label = explicitLabel != null && !explicitLabel.isEmpty() ? explicitLabel : resId != 0 ? null : name; Object before = iv.getContentDescription(); if (label != null) iv.setContentDescription(label);
+        final boolean known = KNOWN_ICONS.contains(name); if (resId != 0) iv.setImageResource(resId); else
         iv.setImageDrawable(new Drawable() { private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             @Override public void draw(Canvas c) { p.setStyle(known ? Paint.Style.FILL_AND_STROKE : Paint.Style.STROKE); p.setStrokeWidth(Math.max(2f, getBounds().width() * 0.08f)); p.setColor(0xFF334155); RectF r = new RectF(getBounds()); r.inset(r.width() * 0.18f, r.height() * 0.18f); c.drawRoundRect(r, r.width() * 0.18f, r.height() * 0.18f, p); }
             @Override public void setAlpha(int a) { p.setAlpha(a); } @Override public void setColorFilter(ColorFilter cf) { p.setColorFilter(cf); } @Override @SuppressWarnings("deprecation") public int getOpacity() { return PixelFormat.TRANSLUCENT; }
         });
+        iv.setTag(TAG_ICON_KEY, new Object[] {iv.getDrawable(), label, before});
     }
     private void onBackendPresentStack(AlienViewBackend.PresentationEntry[] entries) { if (!hasStagedEntries) { preStageEntries = committedEntries; hasStagedEntries = true; } committedEntries = (entries != null && entries.length > 0) ? new ArrayList<AlienViewBackend.PresentationEntry>(Arrays.asList(entries)) : Collections.<AlienViewBackend.PresentationEntry>emptyList(); long ep = host.getReconciler().getCommittedViewEpoch(); if (ep <= 0L) ep = lastCommittedViewEpoch; if (ep > 0L) syncPresentationCapture(ep); }
     private void onBackendCandidateAborted() { if (hasStagedEntries) { committedEntries = preStageEntries; preStageEntries = Collections.emptyList(); hasStagedEntries = false; } }

@@ -1503,13 +1503,13 @@
               ("int" "getMeasuredHeight" "measH") ("int" "getLeft" "left") ("int" "getTop" "top")
               ("int" "getRight" "right") ("int" "getBottom" "bottom") ("int" "getWidth" "right - left")
               ("int" "getHeight" "bottom - top") ("int" "getScrollX" "scrollX") ("int" "getScrollY" "scrollY")
-              ("int" "getPaddingLeft" "0") ("int" "getPaddingTop" "0") ("int" "getPaddingRight" "0")
-              ("int" "getPaddingBottom" "0") ("float" "getZ" "elev + tz") ("float" "getPivotX" "pivX")
+              ("int" "getPaddingLeft" "pad[0]") ("int" "getPaddingTop" "pad[1]") ("int" "getPaddingRight" "pad[2]")
+              ("int" "getPaddingBottom" "pad[3]") ("boolean" "hasOnClickListeners" "clickL != null") ("float" "getZ" "elev + tz") ("float" "getPivotX" "pivX")
               ("float" "getPivotY" "pivY") ("boolean" "isPivotSet" "pivSet") ("boolean" "isPressed" "pressed")
               ("boolean" "isFocused" "focused") ("boolean" "hasFocus" "focused")
               ("View" "findFocus" "focused ? this : null") ("WindowInsets" "getRootWindowInsets" "null")
               ("WindowInsetsController" "getWindowInsetsController" "null"))
-        (:noop "setPadding(int l, int t, int r, int b)" "setMinimumWidth(int w)" "setMinimumHeight(int h)"
+        (:noop "setMinimumWidth(int w)" "setMinimumHeight(int h)"
                "invalidate()" "invalidateOutline()" "setFocusable(boolean f)"
                "addOnLayoutChangeListener(OnLayoutChangeListener l)"
                "removeOnLayoutChangeListener(OnLayoutChangeListener l)"
@@ -1709,6 +1709,7 @@
     "    }"
     "    int draw = drawChecks(); chk(draw == 0, \"Android draw gates exit \" + draw);"
     "    System.out.println(\"[OK] Android draw (API 24..36 stubs): 130 animation pulses, 0 layouts/recordings; clips 3 -> 1\");"
+    "    TouchKitIconProbe.run();"
     "    /* 2. Direct live JNI boundary checks across scroll, modal, image, layout, touch FSM */"
     (:chk ("velQ4(Long.MIN_VALUE, 1L) == -512" "MIN_VALUE vel")
           ("velQ4(Long.MAX_VALUE, 1L) == 512" "MAX_VALUE vel")
@@ -2307,6 +2308,59 @@
 ;; JNI hardening, crossing instrumentation, and live JVM suite orchestration
 ;; ---------------------------------------------------------------------------
 
+;; Run TouchKit's shipped applyIconWithFallback on reused image views. Its drawable only paints, so a plain one stands
+;; in. After any two icons, the picture, name and test ID must be those of a new view given the third. The view's own
+;; name and test ID survive, and a picture set since the icon, but not one from before it.
+(def- emit-touch-kit-icons ((root str) (stubs str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((src (read-file (sh/path-join root "ext/touch_kit/android/TouchKitAndroidAdapter.java")))
+         (a (string-find src "    public void applyIconWithFallback(" 0))
+         (d (string-find src " {" (string-find src "new Drawable()" a)))
+         (e (string-find src "\n        });" d))
+         (z (string-find src "\n    }\n" e)))
+    (write-file (sh/path-join stubs "com/alien/touch/sdk/TouchKitIconProbe.java")
+      (cat
+        (j-code!
+          "package com.alien.touch.sdk;"
+          "import android.content.Context; import android.content.res.Resources;"
+          "import android.graphics.drawable.Drawable; import android.widget.ImageView; import java.util.*;"
+          "final class TouchKitIconProbe {"
+          "  private static final Set<String> KNOWN_ICONS = Collections.singleton(\"heart\");"
+          "  private static final int TAG_ICON_KEY = 0x7f0e7a02;"
+          "  private final Context context = new Context() {"
+          "    public Resources getResources() { return new Resources() {"
+          "      public int getIdentifier(String n, String d, String p) { return n.equals(\"ic_pin\") ? 7 : 0; } }; }"
+          "  };")
+        (sub src a d) ");" (sub src (fx+ e 12) z) "\n    }\n"
+        (j-code!
+          "  private static String read(ImageView v) {"
+          "    return v.getContentDescription() + \", \" + v.getTag() + (v.getDrawable() == null ? \", empty\" : \", drawn\");"
+          "  }"
+          "  private static void same(String what, Object got, Object want) {"
+          "    if (!want.equals(got)) throw new AssertionError(what + \": \" + got + \" not \" + want);"
+          "  }"
+          "  static void run() {"
+          "    TouchKitIconProbe p = new TouchKitIconProbe();"
+          "    String[] icons = {null, \"hero\", \"icon:pin\", \"icon:zzz\", \"icon:heart\"};"
+          "    for (String own : new String[] {null, \"Own\"}) for (String label : new String[] {null, \"Save\"})"
+          "      for (String a : icons) for (String b : icons) for (String c : icons) {"
+          "        ImageView used = new ImageView(p.context), unused = new ImageView(p.context);"
+          "        for (ImageView v : new ImageView[] {used, unused}) { v.setTag(\"id\"); v.setContentDescription(own); }"
+          "        p.applyIconWithFallback(used, a, label); p.applyIconWithFallback(used, b, label);"
+          "        p.applyIconWithFallback(used, c, null); p.applyIconWithFallback(unused, c, null);"
+          "        same(a + \" \" + b + \" \" + c, read(used), read(unused));"
+          "        p.applyIconWithFallback(used, null, null); same(\"cleared\", read(used), own + \", id, empty\");"
+          "        used.setImageDrawable(new Drawable()); p.applyIconWithFallback(used, \"icon:pin\", label);"
+          "        p.applyIconWithFallback(used, null, null); same(\"photo first\", read(used), own + \", id, empty\");"
+          "        p.applyIconWithFallback(used, a, label); Drawable photo = new Drawable();"
+          "        used.setImageDrawable(photo); used.setContentDescription(\"New\"); p.applyIconWithFallback(used, null, null);"
+          "        same(\"changed since\", used.getDrawable() == photo ? read(used) : null, \"New, id, drawn\");"
+          "        used.setContentDescription(label); p.applyIconWithFallback(used, null, null);"
+          "        same(\"own again\", read(used), label + \", id, drawn\");"
+          "      }"
+          "  }"
+          "}")))
+    (if (and (fx>= a 0) (fx> d a) (fx> e d) (fx> z e)) 0 (error "applyIconWithFallback not found"))))
+
 ;; Compile and run AndroidWave3ImageLoaderTest using existing stubs in tests/touch/wave3_loader_test.
 (def- run-wave3-loader ((root str) (wd str) (javac str) (java str) (so str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((lcls (sh/path-join wd "loader-classes"))
@@ -2454,6 +2508,7 @@
          (_ (sh/mkdir-p cls))
          (_ (emit-all-android-stubs stubs))
          (_ (emit-jvm-runner stubs))
+         (_ (emit-touch-kit-icons root stubs))
          (jcore (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
          (jsdk (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
          (jtest (sh/path-join root "ext/touch/android/sdk/tests/java/com/alien/touch/sdk"))
@@ -2468,7 +2523,8 @@
                                "AndroidViewModalPresenter.java" "AndroidWave3ImageLoader.java"
                                "AndroidViewBackend.java")
                        (append (paths! jtest "BackendReuseTest.java")
-                               (paths! stubs "com/alien/touch/sdk/SdkLeafExplicitLoadProbe.java"
+                               (paths! stubs "com/alien/touch/sdk/TouchKitIconProbe.java"
+                                       "com/alien/touch/sdk/SdkLeafExplicitLoadProbe.java"
                                        "com/alien/touch/sdk/SdkLeafJniProbe.java"
                                        "com/alien/touch/sdk/SdkLeafJvmRunner.java"))))))
     (exec-ok! (append (list javac "-d" cls) (paths! jcore "AmProtocol.java" "AlienJniBridge.java"))

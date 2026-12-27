@@ -110,7 +110,6 @@ static UIFontWeight weight(int32_t w) {
 @end
 @implementation AMUIKitNativeFactory @end
 
-/* The text styling accessors that UILabel and UITextField share. */
 @protocol AMTextStyle
 @property(nonatomic, strong) UIFont *font;
 @property(nonatomic, strong) UIColor *textColor;
@@ -126,10 +125,11 @@ static UIFontWeight weight(int32_t w) {
   uint32_t _tx[3]; /* local, applied and pending revisions */
   CGFloat _pinchStartScale;
   uint64_t _appTransformGen;
-  BOOL _appTransformAnimating, _hostBase;
+  BOOL _appTransformAnimating, _hostBase, _clips; /* own clipping, which some chrome roles turn off */
   UIAccessibilityTraits _intrinsic, _role;
-  NSString *_label, *_hostLabel, *_appliedLabel; /* node's, hosted view's own, last applied */
+  NSString *_label, *_hostLabel, *_appliedLabel, *_source; /* node's, hosted view's own, last applied, image source */
   uint32_t _bindings;
+  uint16_t _sourceProp; /* AM_PROP_* that set _source */
   uint64_t _nested, _weight; /* am_uikit_s_element weights: children, self */
 }
 @property(nonatomic) uint32_t nodeId;
@@ -202,7 +202,6 @@ static NSData *utf8(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncod
 @property(nonatomic, weak) AMUIKitViewController *controller;
 @end
 @implementation AMUIKitCallbackProxy
-/* Enforces host allowlist on every HTTP redirect for remote image fetches. */
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
@@ -246,7 +245,6 @@ static AMUIKitNode *nodeForView(AMUIKitViewController *vc, UIView *v) {
   return n.view == v ? n : nil;
 }
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n);
-/* Runs body with delegate callbacks suppressed, then restores the caller's setting. */
 static void withSuppressedCallbacks(AMUIKitViewController *vc, void (^body)(void)) {
   BOOL wasSuppressed = vc.suppressCallbacks;
   vc.suppressCallbacks = YES;
@@ -434,26 +432,34 @@ static int ui_reset(void *c) {
   v.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
+/* An unused view of v's class: UIKit's defaults vary by class and iOS release. */
+static UIView *unusedLike(UIView *v) {
+  static NSMutableDictionary<id<NSCopying>, UIView *> *views;
+  if (!views) views = [NSMutableDictionary new];
+  id<NSCopying> cls = (id<NSCopying>)v.class;
+  return views[cls] ?: (views[cls] = [v.class new]);
+}
+/* UIKit computes whether a view is a VoiceOver element until it is set, so only syncAccessibility may write that. */
 static void resetPooledView(UIView *v, int64_t pool) {
+  UIView *d = unusedLike(v);
   v.gestureRecognizers = nil;
   if (pool == AMP_IMAGE) ((UIImageView *)v).image = nil;
   if (pool == AMP_LABEL) ((UILabel *)v).text = nil;
   v.transform = CGAffineTransformIdentity;
-  v.alpha = 1; v.hidden = v.opaque = v.clipsToBounds = NO;
-  v.userInteractionEnabled = pool == AMP_BOX;
-  v.backgroundColor = v.tintColor = nil;
+  v.alpha = 1; v.hidden = v.clipsToBounds = NO;
+  v.userInteractionEnabled = d.userInteractionEnabled;
+  v.opaque = d.opaque; v.backgroundColor = d.backgroundColor; v.tintColor = nil;
   v.tag = 0; v.frame = CGRectZero; v.autoresizingMask = UIViewAutoresizingNone;
-  CALayer *ly = v.layer;
+  CALayer *ly = v.layer, *dl = d.layer;
   BOOL redraw = pool == AMP_BOX && ly.contents;
-  ly.contents = nil; ly.backgroundColor = ly.borderColor = NULL;
-  ly.cornerRadius = ly.borderWidth = ly.zPosition = 0;
-  ly.cornerCurve = kCACornerCurveCircular;
-  ly.shadowOpacity = ly.shadowRadius = 0; ly.shadowOffset = CGSizeZero;
-  ly.shadowColor = NULL; ly.shadowPath = NULL; ly.mask = nil;
+  ly.contents = nil;
+  ly.cornerRadius = ly.borderWidth = ly.zPosition = ly.shadowOpacity = 0;
+  ly.cornerCurve = dl.cornerCurve; ly.borderColor = dl.borderColor;
+  ly.shadowRadius = dl.shadowRadius; ly.shadowOffset = dl.shadowOffset;
+  ly.shadowColor = dl.shadowColor; ly.shadowPath = NULL; ly.mask = nil;
   [ly removeAllAnimations];
-  v.isAccessibilityElement = v.accessibilityElementsHidden = v.accessibilityViewIsModal = NO;
+  v.accessibilityTraits = d.accessibilityTraits; v.accessibilityElementsHidden = v.accessibilityViewIsModal = NO;
   v.accessibilityLabel = v.accessibilityHint = v.accessibilityValue = v.accessibilityIdentifier = nil;
-  v.accessibilityTraits = UIAccessibilityTraitNone;
   if (redraw) [v setNeedsDisplay];
 }
 /* Update ancestors only when subtree activity changes. Never rescan siblings on insert or rebind. */
@@ -532,7 +538,7 @@ static int ui_create(void *c, uint32_t id, AmViewKind k) {
     break;
   }
   AMUIKitNode *n = [AMUIKitNode new];
-  n.nodeId = id; n.kind = k; n.view = v;
+  n.nodeId = id; n.kind = k; n.view = v; n->_clips = v.clipsToBounds;
   (void)am_uikit_s_list_state(n->_ls, 0, NULL, (cp & 512) != 0, 0, 0);
   (void)am_uikit_s_prop_state(n->_ps, 1, 0, 0);
   n->_intrinsic = k == AM_VIEW_TEXT ? UIAccessibilityTraitStaticText : k == AM_VIEW_IMAGE ? UIAccessibilityTraitImage :
@@ -715,7 +721,7 @@ static int ui_i32(void *c, uint32_t id, uint16_t p, int32_t x) {
     syncAccessibility(n);
     if (b && n.kind == AM_VIEW_TEXT_FIELD) focusIfDesired(vc, n, NO);
   } else if (op == AM_PROP_CLIP)
-    v.clipsToBounds = b;
+    v.clipsToBounds = b, n->_clips = x != 0;
   else if (op == AM_PROP_TEXT_REV) {
     (void)am_uikit_s_text_state(n->_tx, 0, x);
     applyPendingText(vc, n);
@@ -899,15 +905,16 @@ static int ui_str(void *c, uint32_t id, uint16_t p, const uint8_t *s, uint16_t z
     uint16_t off = (uint16_t)(r >> 8);
     NSString *key = off ? [x substringFromIndex:off] : x; /* ASCII icon: / bundle:// prefix: off bytes == off units */
     n.isIcon = (r & 7) == 1;
+    n->_source = x, n->_sourceProp = p;
     if (n->_label) syncAccessibility(n);
     UIViewContentMode mode = (UIViewContentMode)((r >> 4) & 3);
     if ((r & 8) && iv.contentMode != mode) iv.contentMode = mode;
-    if ((r & 8) && iv.clipsToBounds == n.isIcon) iv.clipsToBounds = !n.isIcon;
+    if (r & 8) iv.clipsToBounds = n->_clips = !n.isIcon;
     UIColor *chromeTint = n.isIcon ? activeTintedChromeColorForNode(n) : nil;
     iv.tintColor = !n.isIcon ? nil : chromeTint ?: (PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor);
     switch (r & 7) {
     case 1: {
-      UIImage *tmpl = sfTemplate(key, CHROME_ID(n) == AMC_HEART_BURST); /* 68 pt burst */
+      UIImage *tmpl = sfTemplate(key, CHROME_ID(n) == AMC_HEART_BURST);
       if (iv.image != tmpl || (tmpl != nil && iv.layer.contents == nil))
         iv.image = tmpl;
       break;
@@ -1090,7 +1097,6 @@ static int ui_tap(void *c, uint32_t id, uint32_t hd, uint32_t ep) {
   if (!serviceId.length || !handler) return;
   _nativeEffectHandlers[serviceId] = [handler copy];
 }
-/* Validate the payload against the selected service before calling UIKit. */
 - (void)registerStandardNativeEffects {
   __weak AMUIKitViewController *weakSelf = self;
   AMNativeEffectHandlerBlock h = ^(uint32_t eid, NSString *svc, NSString *body, AMNativeEffectCompleteBlock done) {
@@ -1241,7 +1247,6 @@ static void deliverReceipt(AMUIKitViewController *vc, int kind, uint32_t eid, ui
   return am_ios_host_register_aot(_alienHost, vtable);
 }
 #if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
-/* Hot reload tail: success clears the error HUD and dispatches committed effects. */
 static int reloadTail(AMUIKitViewController *vc, int rc) {
   if (rc == AM_OK) {
     [vc clearDevErrorHud];

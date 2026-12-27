@@ -1,5 +1,5 @@
-// Node/Wasm32/Playwright host bridge shared by test_web_adapter.aln and test_ui_regression.aln.
-// stdin carries a JSON-encoded S-expression program ([prelude, [name, form]...]) authored in .aln; this file only evaluates
+// Node/Wasm32/Playwright bridge for test_web_adapter.aln and test_ui_regression.aln.
+// stdin carries a JSON-encoded S-expression program ([prelude, [name, form]...]) from .aln; this only evaluates
 // it against the real ext/touch{,_kit}/web modules, a CSP-strict mock DOM, the AOT Wasm32 core, and optional WebKit.
 import fs from "node:fs";
 import http from "node:http";
@@ -59,7 +59,7 @@ function mockDom({ dpr = 1, quantizeScroll = null } = {}) {
       let stop = false, stopImm = false; ev.stopPropagation = () => { stop = true; }; ev.stopImmediatePropagation = () => { stop = true; stopImm = true; };
       const p = []; for (let c = this; c; c = c.parentNode) p.unshift(c);
       for (const n of p) { for (const l of [...n._listeners]) if (l.type === ev.type && l.capture) { l.fn(ev); if (stopImm) return; } if (stop) return; }
-      for (const n of [...p].reverse()) { for (const l of [...n._listeners]) if (l.type === ev.type && !l.capture) { l.fn(ev); if (stopImm) return; } if (stop) return; }
+      for (const n of p.reverse()) { n["on" + ev.type]?.(ev); for (const l of [...n._listeners]) if (l.type === ev.type && !l.capture) { l.fn(ev); if (stopImm) return; } if (stop) return; }
     }
   }
   const winLs = [], doc = { createElement: (t) => new MockEl(t), createElementNS: (ns, t) => new MockEl(t, ns), activeElement: null };

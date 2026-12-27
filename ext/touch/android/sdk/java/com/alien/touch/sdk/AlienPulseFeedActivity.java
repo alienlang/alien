@@ -193,7 +193,6 @@ public final class AlienPulseFeedActivity extends AndroidViewTypes.HostActivity 
                 final long maxScroll = Math.max(0L, contentHQ4 - listVpHQ4);
                 final long warmupStride = Math.max(64L, maxScroll / Math.max(1, BENCH_WARMUP));
 
-                /* 32 untimed warmup turns driving ScrollView cleanly. */
                 for (int i = 0; i < BENCH_WARMUP; i++) {
                     long y = Math.min(maxScroll, (long) (i + 1) * warmupStride);
                     int rc = host.sendScroll(listNodeId, y, listVpHQ4, 512);
@@ -220,7 +219,6 @@ public final class AlienPulseFeedActivity extends AndroidViewTypes.HostActivity 
                 if (host == null || host.isClosed() || isDestroyed() || isFinishing()) {
                     return;
                 }
-                /* Reset scroll position cleanly before each run. */
                 int resetRc = host.sendScroll(listNodeId, 0L, listVpHQ4, 0);
                 if (resetRc != AmProtocol.AM_OK) {
                     Log.e(BENCH_TAG, "{\"error\":\"run reset scroll failed\",\"run\":" + run

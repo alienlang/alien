@@ -840,7 +840,7 @@
                 (cat "{\"op\":\"h_new\",\"boot\":true,\"share\":true,\"logEff\":true,\"tree\":" (j/encode p-pinch) "}")
                 (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode (w/ambp 0 1 2 nil)) ",\"effects\":" (j/encode ef-raf) "}]}")
                 "{\"op\":\"h_act\",\"acts\":[{\"k\":\"cont\",\"ev\":{\"kind\":15,\"target\":2,\"handler\":50,\"arg0\":256,\"arg3\":1,\"arg4\":0}},{\"k\":\"disp\",\"id\":3,\"t\":\"click\",\"ev\":{\"isTrusted\":true}},{\"k\":\"tick\"},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
-                ;; Unbind PAN -> pan-y + TEXT_CHANGE amRev rollover (all 6 inputs)
+                ;; Unbind PAN -> no touch action + TEXT_CHANGE amRev rollover (all 6 inputs)
                 (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode p-pan1) "}") "{\"op\":\"h_snap\"}"
                 (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":" (j/encode p-unb-pan) "}]}")
                 "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}" "{\"op\":\"h_snap\"}"
@@ -894,7 +894,7 @@
         (let ((ub0e2 (j/jget-map (j/jget-map s-ub0 "els" (map)) "2" (map)))
               (ube2 (j/jget-map (j/jget-map s-ub "els" (map)) "2" (map))))
           (w/chk-eq-s (j/jget-str (j/jget-map ub0e2 "style" (map)) "touchAction" "") "none" "PAN initial touchAction none")
-          (w/chk-eq-s (j/jget-str (j/jget-map ube2 "style" (map)) "touchAction" "") "pan-y" "unbind PAN -> pan-y")
+          (w/chk-eq-s (j/jget-str (j/jget-map ube2 "style" (map)) "touchAction" "x") "" "unbind PAN leaves no touch action")
           (w/chk-eq-i (len (j/jget-vec ube2 "bKeys" (vec))) 0 "unbind PAN clears committed binding") 1)
         (progn
           (chk-text-revs (filter-rec-kind (flat-recs (j/jget-vec s-ti "batches" (vec)) 1 (vec)) 4 0 (vec))
@@ -1638,6 +1638,100 @@
     (h/chk-svec (at r 1) (list "a|b" "160" "160" "linear") 0 "hanging spaces, unlimited")
     2))
 
+;; Give node 2 each integer (property value) in `ps`, or take the values back.
+(def- each-i32 ((ps (list (vec i64))) (on bool) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (let ((p (at (car ps) 0)))
+      (each-i32 (cdr ps) on (cons (if on (w/op-i32 2 p (at (car ps) 1)) (w/op-unset 2 p)) acc)))))
+
+;; The same for each string property.
+(def- each-str ((ps (list i64)) (on bool) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (each-str (cdr ps) on (cons (if on (w/op-str 2 (car ps) "old") (w/op-unset 2 (car ps))) acc))))
+
+;; Bind node 2 to each event in `es`, or unbind them all.
+(def- each-bind ((es (list i64)) (on bool) (acc (list str))) -> (list str)
+  (if (null es) acc (each-bind (cdr es) on (cons (w/op-bind 2 (car es) (if on 77 0)) acc))))
+
+;; Every property and gesture a node of `kind` may take and later lose. A text field keeps its text and revision.
+(def- node-changes ((kind i64) (on bool)) -> (list str)
+  (each-i32 (list (vec 1 287454207) (vec 2 287454207) (vec 3 320) (vec 4 700) (vec 5 64) (vec 6 16) (vec 7 287454207)
+                  (vec 8 128) (vec 9 3) (vec 10 1) (vec 11 0) (vec 12 1) (vec 14 2) (vec 15 2) (vec 17 640) (vec 18 1)
+                  (vec 22 7) (vec 23 512) (vec 24 160) (vec 25 160) (vec 26 1440)) on
+            (each-str (append (if (fx= kind 6) nil (list 100)) (list 101 102 103 104 105 107)) on
+                      (each-bind (append (list 2 3 15 16 17) (cond ((fx= kind 6) (list 4)) ((fx= kind 10) (list 5)) (t nil)))
+                                 on nil))))
+
+;; Root box 1 around node 2 of `kind`.
+(def- node-tree ((kind i64) (more (list str))) -> str
+  (w/ambp 1 1 1 (append (list (w/op-create 1 0) (w/op-create 2 kind) (w/op-root 1) (w/op-insert 1 2 0)
+                              (w/op-frame 1 0 0 6400 6400) (w/op-frame 2 0 0 1600 1600)) more)))
+
+;; The styles among `ks` that say anything: an empty one is the same as none.
+(def- set-styles ((style (map str any)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc
+    (let ((v (j/jget-str style (car ks) ""))) (set-styles style (cdr ks) (if (equal v "") acc (put acc (car ks) v))))))
+
+;; What a screen reader, a test and the page see of element `id`.
+(def- reads ((snap any) (id str)) -> str
+  (let* ((e (j/jget-map (j/jget-map snap "els" (map)) id (map))) (style (j/jget-map e "style" (map))))
+    (cat (j/jget-str e "tag" "") " " (j/encode (j/jget-map e "attrs" (map))) " "
+         (j/encode (set-styles style (map-keys style) (map))) " listeners=" (str (j/jget-int e "live" -1))
+         " src=" (j/jget-str e "src" "") " text=" (j/jget-str e "text" "") " value=" (j/jget-str e "val" "") " hint=" (j/jget-str e "ph" "")
+         (if (j/jget-bool e "off" nil) " disabled" "") (if (j/jget-bool e "on" nil) " checked" ""))))
+
+;; For kinds `k` to 11: a node that had every property and lost them reads like a node that never had one.
+(def- run-node-reuse-tests ((node-bin str) (k i64) (n i64)) -> i64 !exec
+  (if (fx> k 11) n
+    (let* ((boot (lambda ((more (list str))) -> str
+                   (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":" (j/encode (node-tree k more)) "}")))
+           (r (w/run-shim node-bin
+                (list (boot nil) "{\"op\":\"h_snap\"}" (boot (node-changes k t))
+                      (cat "{\"op\":\"h_cfg\",\"responses\":[{\"patch\":"
+                           (j/encode (w/ambp 0 1 2 (node-changes k nil))) "}]}")
+                      "{\"op\":\"h_snap\"}" "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}"
+                      "{\"op\":\"h_snap\"}")))
+           (fresh (reads (at r 1) "2")) (full (reads (at r 4) "2")) (used (reads (at r 6) "2")))
+      (w/chk (not (equal fresh full)) (cat "kind " (str k) " shows its properties"))
+      (w/chk (equal fresh used) (cat "kind " (str k) " unset: fresh " fresh "\n used " used))
+      (run-node-reuse-tests node-bin (fx+ k 1) (fx+ n 1)))))
+
+;; One tab page of six rows from id `base`, mounted before the old page at `old` goes.
+(def- tab-ops ((base i64) (old i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i 6) (reverse acc)
+    (let* ((id (fx+ base i)) (gone (fx+ old i))
+           (new (list (w/op-create id (if (fx< i 2) 5 4)) (w/op-str id 100 "Item") (w/op-str id 103 "Row")
+                      (w/op-frame id 0 0 1600 320) (w/op-insert 1 id i)))
+           (ops (if (fx< old 0) new (append new (list (w/op-remove 1 gone) (w/op-destroy gone))))))
+      (tab-ops base old (fx+ i 1) (append (reverse ops) acc)))))
+
+;; Rows of a page as read by `reads`.
+(def- tab-page ((snap any) (base i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i 6) (reverse acc) (tab-page snap base (fx+ i 1) (cons (reads snap (str (fx+ base i))) acc))))
+
+;; Require pages `p` to 8 to read like the first one, with its six rows and nothing else mounted.
+(def- check-tabs ((r (vec any)) (p i64) (first (list str))) -> i64
+  (if (fx> p 8) 1
+    (let ((snap (at r (if (fx= p 0) 2 (fx+ 2 (fx* 2 p))))))
+      (w/chk (fx= (len (j/jget-map snap "els" (map))) 7) (cat "tab page " (str p) " element count"))
+      (w/chk (equal (tab-page snap (fx+ 10 (fx* 10 p)) 0 nil) first) (cat "tab page " (str p) " reads alike"))
+      (check-tabs r (fx+ p 1) first))))
+
+;; Eight tab changes on one host.
+(def- run-tab-tests ((node-bin str)) -> i64 !exec
+  (let* ((patch (lambda ((p i64)) -> str
+                  (cat "{\"patch\":" (j/encode (w/ambp 0 1 (fx+ p 1) (tab-ops (fx+ 10 (fx* 10 p)) (fx* 10 p) 0 nil))) "}")))
+         (tick "{\"op\":\"h_act\",\"acts\":[{\"k\":\"enq\",\"ev\":{\"kind\":8}},{\"k\":\"tick\"}]}")
+         (snap "{\"op\":\"h_snap\"}")
+         (r (w/run-shim node-bin
+              (list (cat "{\"op\":\"h_new\",\"boot\":true,\"tree\":"
+                         (j/encode (w/ambp 1 1 1 (append (list (w/op-create 1 0) (w/op-root 1) (w/op-frame 1 0 0 6400 6400))
+                                                         (tab-ops 10 -100 0 nil)))) "}")
+                    (cat "{\"op\":\"h_cfg\",\"responses\":[" (patch 1) "," (patch 2) "," (patch 3) "," (patch 4) ","
+                         (patch 5) "," (patch 6) "," (patch 7) "," (patch 8) "]}")
+                    snap tick snap tick snap tick snap tick snap tick snap tick snap tick snap tick snap))))
+    (check-tabs r 0 (tab-page (at r 2) 10 0 nil))))
+
 ;; Print every line in list xs.
 (def- print-all ((xs (list str))) -> bool !io
   (if (null xs) t (progn (print (car xs)) (print-all (cdr xs)))))
@@ -1669,12 +1763,14 @@
              (n7c (run-plan-width-tests node-bin))
              (n7d (run-plan-reuse-tests node-bin))
              (n7e (run-wrap-linear-tests node-bin))
+             (n7f (run-node-reuse-tests node-bin 0 0))
+             (n7g (run-tab-tests node-bin))
              (n8 (ds/run-dev-client-tests node-bin))
              (n9 (ds/run-sw-tests node-bin))
              (n10 (run-reconciler-and-wave-tests node-bin))
              (st11 (w/run-static-gates node-bin root))
              (pass (w/t-sum (list n1 n2 n3a n3b n4 n5a n5a2 n5b n5c n5d n5e n5f n6 n7a (car n7b)
-                                  n7c n7d n7e n8 n9 n10 (car st11)) 0))
+                                  n7c n7d n7e n7f n7g n8 n9 n10 (car st11)) 0))
              (skip (cdr n7b)))
         (print-all (cdr st11))
         (print (cat "golden vectors verified: " (str golden)))
