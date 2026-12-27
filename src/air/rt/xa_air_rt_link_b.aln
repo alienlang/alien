@@ -869,7 +869,9 @@
          (cl-clo-p (and cl-p (or (xa-air-rt-refs-use-clo-p u-refs) (xa-air-rt-refs-use-clo-p extra-roots))))
          (core-roots (cond
                        (cl-p (if cl-clo-p (cons "rt_err_arity_clo" (xa-air-rt-compact-lib-core-roots)) (xa-air-rt-compact-lib-core-roots)))
-                       (cmp-p (xa-air-rt-compact-core-roots))
+                       ;; The object trampolines always contain rt_call_clo, which branches to rt_err_arity_clo even when no
+                       ;; routine calls a closure; the closure-free alias list binds it to rt_err_arity at no cost.
+                       (cmp-p (cons "rt_err_arity_clo" (xa-air-rt-compact-core-roots)))
                        (t (xa-air-rt-shake-core-roots))))
          (wl0 (if cmp-p
                 (xa-rev-prepend core-roots (xa-rev-prepend extra-roots u-refs))

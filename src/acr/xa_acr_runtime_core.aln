@@ -1093,7 +1093,7 @@ load-acq i64(i64->ptr(sym-addr\"acr_old_pool_bytes\"))0)(call\"rt_acr_old_warm_c
 (def- xa-acr-win-heap-data ()
   (xa-norm-insts (reverse (xa-acr-emit-qspecs (xa-acr-win-heap-data-labels) (xa-asm nil (align8))))))
 
-;; Use the raw Win64 PAL (VirtualAlloc and VirtualFree with size zero and MEM_RELEASE).
+;; Use the raw Win64 PAL: VirtualAlloc, and a munmap of the whole reservation, which releases it.
 ;; Consume only ledger entries, never the current cursor, logical limit or tagged alternate.
 (def- xa-acr-win-heap-slots ()
   (xa-std-parse-lisp
@@ -1298,9 +1298,9 @@ i64 (+ tc 130816)) (off i64 80) (bytes i64 (and (+ sz 4095) -4096))) (if (!= (@l
 own off) 0) 0) (let ((p i64 (call \"rt_pal_mmap_anon_raw\" bytes))) (if (<= p 0) (ret 0)) (@s (+ own off)
 0 p) (@s (+ own off) 8 bytes) (ret p))) (set! off (+ off 16))) (ret 0)))")))
 
-;; A message page inside a 64 KiB slab must never reach VirtualFree: an interior page leaks and the first
-;; page takes its fifteen neighbours with it. Pages overflowing the stock cache stay on its list; whole
-;; reservations keep the stock size classes and are released as before.
+;; A message page inside a 64 KiB slab stays on the stock list even past the stock cache size: munmap would only
+;; decommit it, and its slab stays reserved until all sixteen pages are free. Whole reservations keep the stock
+;; size classes and are released as before.
 (def- xa-acr-win-heap-block-release ()
   (xa-acr-rt-core-expand
     (xa-std-parse-lisp
@@ -1315,7 +1315,7 @@ sym-addr \"rt_xf_blk_cnt\") (shl cls 3))) (set! cap (if (== cls 0) 32 (if (== cl
 m bytes) (ret)))")))
 
 ;; Keep all sixteen pages of a fresh slab, even when a racing release has already refilled the list. The
-;; stock body unmaps the tail in that case, which Windows can only leak.
+;; stock body unmaps the tail in that case, but here free pages are never unmapped (rt_w2p_xf_blk_release).
 (def- xa-acr-win-heap-msg-alloc ()
   (xa-acr-rt-core-expand
     (xa-std-parse-lisp
@@ -1343,8 +1343,8 @@ cap_hint 4119) -4096)) (m i64 0) (k i64 1)) (if (== bytes 4096) (progn (@spin lk
       (xa-acr-win-rewrite-steps (car found) name subs))))
 
 ;; Stock bodies whose memory ownership differs on Windows: lazily mapped old spaces enter the TC
-;; ledger, 4 KiB future/message pages return to the slab freelist instead of VirtualFree, and
-;; partial tail munmap is disabled because VirtualFree cannot release an interior suffix.
+;; ledger, 4 KiB future/message pages return to the slab freelist instead of being unmapped, and
+;; partial tail munmap is disabled because the ledger owns and releases whole reservations.
 (def- xa-acr-win-heap-stock-overlay (stock)
   (xa-acr-rt-concat
     (list (xa-acr-win-heap-old-map) (xa-acr-win-heap-stock-routines) (xa-acr-win-heap-block-release)

@@ -887,6 +887,12 @@
     ;; Unmap a released reservation, so a pointer the collector failed to update faults instead of reading old bytes.
     (label "VirtualFree") (cmp-ri 8 32768) (jcc "ne" ".Lwah_vf") (push 7) (push 6) (mov-rr 7 1) (mov-rm 6 1 -8) (mov-ri 0 11)
     (ascii (wah-syscall)) (pop 6) (pop 7) (label ".Lwah_vf") (mov-ri 0 1) (ret)
+    ;; At a 64 KiB boundary: one committed region from there, whose size VirtualAlloc stored below it (one page when that
+    ;; word is 0). Elsewhere: a free page, so munmap releases whole reservations and only decommits interior pages.
+    (label "VirtualQuery") (mov-mr 2 8 1) (test-ri 1 65535) (jcc "e" ".Lwah_vq") (mov-ri 0 4096) (mov-mr 2 24 0)
+    (mov-ri 0 65536) (mov-mr 2 32 0) (mov-ri 0 48) (ret) (label ".Lwah_vq") (mov-rm 0 1 -8) (add-ri 0 4095)
+    (and-ri 0 -4096) (test-rr 0 0) (jcc "ne" ".Lwah_vqs") (mov-ri 0 4096) (label ".Lwah_vqs") (mov-mr 2 24 0)
+    (mov-ri 0 4096) (mov-mr 2 32 0) (mov-ri 0 48) (ret)
     (label "GetEnvironmentVariableA") (mov-ri 0 0) (ret)
     (label "GetCommandLineW") (lea-rip 0 "wah_cmdw") (ret)
     (label "WideCharToMultiByte") (mov-ri 0 1) (ret)

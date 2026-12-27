@@ -202,7 +202,8 @@
                   (s2 (if (or no-tc-p raw-mv-p) s1 (xa-be-a64-e4 'str-x 31 28 224 s1))))
              (->> s2 (xa-be-a64-emit-prof-exit fr) (xa-be-a64-emit-epilogue fr) (xa-be-a64-e1 'ret))))))
       (t
-       (let* ((st1 (if raw-mv-p st-fp (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st-fp)))
+       (let* ((st0 (xa-be-x64-mv-ret-chk no-tc-p raw-mv-p air-fn st-fp))
+              (st1 (if raw-mv-p st0 (xa-be-a64-store-mv-extra-typed gpr-items 0 loc-map vmap fr data-map st0)))
               (tret '("x0" "x1" "x2" "x3" "x4" "x5" "x6" "x7"))
               (mv-pairs (xa-be-a64-typed-reg-pairs gpr-items tret nil vmap loc-map nil nil))
               (reg-pairs (car mv-pairs))

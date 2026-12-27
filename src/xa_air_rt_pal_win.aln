@@ -15,7 +15,7 @@
 ;;; rt_pal_futex_table layout (8192 zero-initialized bytes): [0,512) SRWLOCK[64], [512,1024)
 ;;; CONDITION_VARIABLE[64] (SRWLOCK_INIT / CONDITION_VARIABLE_INIT are all zero, so no runtime init),
 ;;; 1032 QPC frequency, 1040 WSAStartup state, [1048,1456) WSADATA, 1568 fd table pointer,
-;;; [2048,2560) per-bucket waiter counts.
+;;; 1576 ALIEN_NODE_COOKIE block, 1584 munmap lock, [2048,2560) per-bucket waiter counts.
 
 ;; Return static (data ...) forms for the Win32 PAL (all Win32 PAL state lives inside rt_pal_futex_table).
 (def xa-air-rt-pal-win-data () nil)
@@ -61,9 +61,58 @@
     (routine "rt_pal_neg_errno_raw" () -> (i64) (attrs noguard no-tc) ($x9 (e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))) (ret (- 0 (call "rt_pal_map_os_errno" e)))))
     (routine "rt_pal_mmap_anon" ((sz i64)) i64 ($x9 (p (call-ext-raw "VirtualAlloc" 0 0 sz 12288 4)) (if (== p 0) (ret -12) (ret p))))
     (routine "rt_pal_mmap_anon_raw" ((sz i64)) -> (i64) (attrs noguard no-tc) ($x9 (p (call-ext-raw "VirtualAlloc" 0 0 sz 12288 4)) (if (== p 0) (ret -12) (ret p))))
-    (routine "rt_pal_munmap" (($x7 addr sz)) i64 ($x9 (ok (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 addr 0 32768)))) (if (== ok 0) (ret (call "rt_pal_neg_errno")) (ret 0))))
-    (routine "rt_pal_munmap_raw" (($x7 addr sz)) -> (i64) (attrs noguard no-tc)
-      ($x9 (ok (zext i64 (trunc i32 (call-ext-raw "VirtualFree" 0 addr 0 32768)))) (if (== ok 0) (ret (call "rt_pal_neg_errno_raw")) (ret 0))))
+    ;; State of the page at `p`: 4096 committed, 8192 reserved, 65536 free, or 0 when the query fails. Fills the
+    ;; 48-byte MEMORY_BASIC_INFORMATION at `mb`: AllocationBase at 8, RegionSize at 24, State at 32.
+    (routine "rt_win_state" (($x7 p mb)) -> (i64) (attrs noguard no-tc)
+      (if (== (call-ext-raw "VirtualQuery" 0 p mb 48) 0) (ret 0)) (ret ($x29 (i64->ptr mb) 32)))
+    ;; 1 when a page of the block at `base` in [p, stop) is committed or its state is unknown because the query failed,
+    ;; else 0. A `stop` of -1 means the block's end.
+    (routine "rt_win_live" (($x7 p stop base mb)) -> (i64) (attrs noguard no-tc)
+      (while (u< p stop)
+        (let ((st i64 (call "rt_win_state" p mb)))
+          (if (== st 0) (ret 1))
+          (if (or (!= (and st 12288) st) (!= ($x6 mb 8) base)) (ret 0))
+          (if (== st 4096) (ret 1)))
+        (set! p (+ p ($x6 mb 24))))
+      (ret 0))
+    ;; POSIX munmap of [addr, addr + sz). MEM_RELEASE frees a whole VirtualAlloc block, but the runtime also unmaps
+    ;; pieces of a block whose other pages stay live: 4 KiB messages carved from 64 KiB, and the unused tail of an
+    ;; old generation. So decommit the range, which returns its memory, or release the block when no page outside the
+    ;; range is committed. Whichever piece goes last releases the block, so no address space is left reserved.
+    ;; The lock at rt_pal_futex_table + 1584 makes check and free one step: two threads that unmap the last two pieces
+    ;; could otherwise both see the other's page. It is a spin lock because ACR and --lib objects must not import SRW
+    ;; locks. Blocks start at 64 KiB boundaries, so a committed page at an `end` inside a 64 KiB unit is in the same
+    ;; block: messages freed in arrival order need one query each. Size 0 releases the block at `addr` (ACR buffers).
+    ;; A range that wraps is refused, and one that reaches into another block is only decommitted, which Win32 refuses:
+    ;; no caller can release a block other than the one that holds the whole range. A query that fails leaves its
+    ;; buffer unset, so then nothing is released either.
+    (parse-s "rt_win_unmap" (($x7 addr sz)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_win_unmap\" (($x7 addr sz)) -> (i64) (attrs noguard no-tc)
+        (if (< sz 0) (ret -22))
+        (let* ((lk ptr (i64->ptr (+ (sym-addr \"rt_pal_futex_table\") 1584))) (mb i64 (ptr->i64 (alloca 48)))
+            ($x2 end (+ addr (and (+ sz 4095) -4096)) st 0 b addr live 0 ok 0 n 0))
+          (if (and (!= sz 0) (u<= end addr)) (ret -22))
+          (while (!= (xchg i64 lk 0 1) 0) (set! n 0)
+            (while (!= (load-acq i64 lk 0) 0)
+              (if (< n 64) (progn (spin-hint) (set! n (+ n 1))) (call-ext-raw-void \"SwitchToThread\" 0))))
+          (if (!= sz 0)
+            (progn
+              (if (!= (and end 65535) 0) (set! st (call \"rt_win_state\" end mb)))
+              (if (== st 4096) (set! live 1)
+                (progn (if (!= st 8192) (set! st (call \"rt_win_state\" addr mb))) (set! b ($x6 mb 8))
+                  (if (or (u> b addr) (and (!= st 4096) (!= st 8192))) (set! live 1)
+                    (progn (set! live (call \"rt_win_live\" b addr b mb))
+                      (if (== live 0) (set! live (call \"rt_win_live\" end -1 b mb)))
+                      (if (== live 0)
+                        (if (== (call \"rt_win_state\" (- end 4096) mb) 0) (set! live 1)
+                          (if (!= ($x6 mb 8) b) (set! live 1))))))))))
+          (if (== live 0)
+            (set! ok (zext i64 (trunc i32 (call-ext-raw \"VirtualFree\" 0 b 0 32768))))
+            (set! ok (zext i64 (trunc i32 (call-ext-raw \"VirtualFree\" 0 addr (- end addr) 16384)))))
+          (store-rel i64 lk 0 0)
+          (if (== ok 0) (tailcall \"rt_pal_neg_errno_raw\")) (ret 0)))")
+    (routine "rt_pal_munmap" (($x7 addr sz)) i64 (tailcall "rt_win_unmap" addr sz))
+    (routine "rt_pal_munmap_raw" (($x7 addr sz)) -> (i64) (attrs noguard no-tc) (tailcall "rt_win_unmap" addr sz))
     (routine "rt_pal_win_prot" ((prot i64)) -> (i64) (attrs noguard no-tc)
       ($x9 (p (and prot 7)) (if (== p 0) (ret 1)) (if (== p 1) (ret 2)) (if (or (== p 2) (== p 3)) (ret 4)) (if (== p 4) (ret 16)) (if (== p 5) (ret 32)) (ret 64)))
     (routine "rt_pal_mprotect" (($x7 addr sz prot)) i64
@@ -456,6 +505,43 @@
     (routine "rt_pal_spawn_thread" (($x7 entry arg sbase ssz tc counted)) i64 (ret -38))
     (routine "rt_pal_thread_handle" () i64 (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))))
 
+;; Read the actor node secret. No other setting comes from here.
+(def- xa-air-rt-pal-win-cookie ()
+  '(
+    ;; Zero the `n` bytes at `p` (a multiple of 8) with release stores, which dead-store elimination keeps.
+    (routine "rt_win_wipe" (($x7 p n)) -> () (attrs noguard no-tc)
+      (while (> n 0) (set! n (- n 8)) (store-rel i64 (i64->ptr (+ p n)) 0 0)) (ret))
+    ;; Wipe and release the cached secret.
+    (routine "rt_win_cookie_drop" () -> () (attrs noguard no-tc)
+      (let ((b i64 (xchg i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1576)) 0 0)))
+        (if (!= b 0) (progn (call-void "rt_win_wipe" b 1024) (call-ext-raw-void "VirtualFree" 0 b 0 32768)))) (ret))
+    ;; Address of the block that holds ALIEN_NODE_COOKIE as UTF-8 (length at 0, bytes at 8), or -errno. It is read
+    ;; once, lives as long as the process, and is published at rt_pal_futex_table + 1576. A missing or
+    ;; undecodable value, or one longer than 256 WCHARs, has length 0.
+    (parse-s "rt_win_cookie" () (i64) (attrs noguard)
+      "(routine \"rt_win_cookie\" () -> (i64) (attrs noguard)
+        (let* ((sp ptr (i64->ptr (+ (sym-addr \"rt_pal_futex_table\") 1576))) (b i64 (load-acq i64 sp 0))
+            (w ptr (alloca 560)) (nm ptr (i64->ptr (val->i64 (data \"rt_d_w2p_env_cookie\")))) (n i64 0))
+          (if (!= b 0) (ret b))
+          (while (< n 17) (store i16 w (shl n 1) (trunc i16 ($x5 nm n))) (set! n (+ n 1)))
+          (store i16 w 34 (trunc i16 0))
+          (set! b (call \"rt_pal_mmap_anon_raw\" 1024)) (if (< b 0) (ret b))
+          (set! n (zext i64 (trunc i32 (call-ext-raw \"GetEnvironmentVariableW\" 0
+            (ptr->i64 w) (+ (ptr->i64 w) 40) 257))))
+          (if (or (== n 0) (> n 256)) (set! n 0)
+            (set! n (zext i64 (trunc i32 (call-ext-raw \"WideCharToMultiByte\" 0 65001 128
+              (+ (ptr->i64 w) 40) n (+ b 8) 1000 0 0)))))
+          (store i64 (i64->ptr b) 0 n) (call-void \"rt_win_wipe\" (ptr->i64 w) 560)
+          (let-mv ((old i64) (ok b1)) (cas i64 sp 0 0 b) (if ok (ret b)) (call-void \"rt_win_wipe\" b 1024)
+            (call-ext-raw-void \"VirtualFree\" 0 b 0 32768) (ret old))))")
+    ;; Address and length of ALIEN_NODE_COOKIE (16..256 bytes), or 0 0. The portable reader scans envp, which Windows
+    ;; programs do not have. Keep every Win32 call in rt_win_cookie: a noguard routine that makes one itself is
+    ;; compiled as running without a TC, and then its second result never reaches the caller.
+    (routine "rt_w2p_cookie_get" () -> (i64 i64) (attrs noguard)
+      (let ((b i64 (call "rt_win_cookie")))
+        (if (< b 0) (ret 0 0))
+        (let ((n i64 (load i64 (i64->ptr b) 0))) (if (or (< n 16) (> n 256)) (ret 0 0)) (ret (+ b 8) n))))))
+
 ;; Provide Win32 futex waits and wakes using SRW locks and condition variables.
 (def- xa-air-rt-pal-win-futex ()
   '((routine "rt_pal_futex_table_init" () -> (i64) (attrs noguard no-tc) (ret 0))
@@ -838,7 +924,7 @@
                 (store i64 (i64->ptr (sym-addr "rt_ffi_state_root")) 0 7)
                 (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0)
                 (store-rel i64 (i64->ptr (sym-addr "rt_multicore_active")) 0 0)
-                (call-void "rt_lib_free_perm_slabs") (call-void "rt_ffi_slab_shutdown")
+                (call-void "rt_win_lib_drain") (call-void "rt_lib_free_perm_slabs") (call-void "rt_ffi_slab_shutdown")
                 (call-void "rt_pal_futex_table_destroy")
                 (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 (if (!= tr 0) 0 -1))
                 (ret -1)))))
@@ -849,7 +935,7 @@
             (if (!= sb 0)
               (progn (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0) (call-void "rt_pal_munmap_raw" sb 532480))))
           (store i64 (i64->ptr (sym-addr "rt_ffi_state_root")) 0 7)
-          (call-void "rt_ffi_slab_shutdown")
+          (call-void "rt_ffi_slab_shutdown") (call-void "rt_win_lib_drain")
           (call-void "rt_pal_futex_table_destroy") (call-void "rt_lib_free_perm_slabs")
           (call-void "rt_lib_set_init_err" (+ (- (val->i64 (data "rt_d_lib_init_fail")) 2) 16))
           (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1) (ret -1))
@@ -900,6 +986,13 @@
 ;; Detach threads, tear down library TLS, and report the last error.
 (def- xa-air-rt-pal-win-shutdown-and-error ()
   '(
+    ;; Free what actor code leaves outside any TC once no thread is attached: connections to peer nodes, cached
+    ;; message pages and transfer blocks, undelivered messages, and the node secret. Shutdown and both failed-init
+    ;; paths call it before rt_lib_free_perm_slabs, which frees the peer records. Aliased to a no-op in objects
+    ;; without actors (xa-air-rt-compact-nopar-alts).
+    (routine "rt_win_lib_drain" () -> () (attrs noguard no-tc)
+      (call-void "rt_lib_free_orphans_raw") (call-void "rt_lib_free_msg_slabs") (call-void "rt_lib_free_xf_blks")
+      (call-void "rt_win_cookie_drop") (ret))
     (routine "rt_lib_thread_detach" () -> (i64) (attrs noguard no-tc) (call-void "rt_lib_lock_acquire")
       (if (!= (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 1)
         (progn (call-void "rt_lib_lock_release") (ret 0)))
@@ -940,8 +1033,8 @@
         (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
           (if (!= sb 0)
             (progn (store i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0 0) (call-void "rt_pal_munmap_raw" sb 532480))))
-        (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0) (call-void "rt_lib_free_perm_slabs")
-        (call-void "rt_ffi_slab_shutdown") (call-void "rt_pal_futex_table_destroy")
+        (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0) (call-void "rt_win_lib_drain")
+        (call-void "rt_lib_free_perm_slabs") (call-void "rt_ffi_slab_shutdown") (call-void "rt_pal_futex_table_destroy")
         (call-void "rt_lib_lock_release") (ret 0)))
     (routine "rt_lib_last_error" () -> (i64) (attrs noguard no-tc)
       ;; Lock-free TLS fast path when library is initialized and current thread has a TC.
@@ -972,6 +1065,7 @@
     (xa-append-fast (xa-air-rt-pal-win-socket-io))
     (xa-append-fast (xa-air-rt-pal-win-socket-helpers))
     (xa-append-fast (xa-air-rt-pal-win-futex))
+    (xa-append-fast (xa-air-rt-pal-win-cookie))
     (xa-append-fast (xa-air-rt-pal-win-process-and-threads))
     (xa-append-fast (xa-air-rt-pal-win-paths-and-flags))
     (xa-append-fast (xa-air-rt-pal-win-argv))

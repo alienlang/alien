@@ -1,0 +1,46 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_blocks.aln
+;;; Windows x64 program that win64_stock_live_test.aln runs under Wine: repeated mailbox rounds must not leave message
+;;; blocks reserved. The runtime carves 4 KiB message pages from 64 KiB blocks and unmaps those past its cache one by
+;;; one. The cache is last in, first out, so sending again after a partial drain reverses or mixes the page order.
+
+(extern-c c-query "VirtualQuery" ((p i64) (info i64) (n i64)) -> i64)
+(extern-c c-alloc "VirtualAlloc" ((p i64) (n i64) (kind i32) (prot i32)) -> i64)
+
+;; 64 KiB blocks from address p up without a committed page, added to n. info is a MEMORY_BASIC_INFORMATION:
+;; BaseAddress at 0, AllocationBase at 8, RegionSize at 24, State at 32 (8192 is reserved).
+(def dead-blocks ((info i64) (p i64) (n i64)) -> i64 !ffi
+  (if (fx= (c-query p info 48) 0) n
+    (let ((base (ffi-read-i64 info 0)) (size (ffi-read-i64 info 24)))
+      (dead-blocks info (fx+ base size)
+        (if (and (fx= (ffi-read-u32 info 32) 8192) (fx= base (ffi-read-i64 info 8)) (fx= size 65536)) (fx+ n 1) n)))))
+
+;; Send n messages to pid me.
+(def fill ((me pid) (n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (send me n) (fill me (fx- n 1)))))
+
+;; Receive n messages.
+(def drain ((n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (recv) (drain (fx- n 1)))))
+
+;; Receive k messages and send k more, r times.
+(def swap ((me pid) (k i64) (r i64)) -> bool !actors
+  (if (fx<= r 0) t (progn (drain k) (fill me k) (swap me k (fx- r 1)))))
+
+;; i rounds that fill a mailbox of 6,000, reorder its pages with r swaps of k messages, and drain it.
+(def rounds ((k i64) (r i64) (i i64)) -> bool !actors
+  (if (fx<= i 0) t
+    (let ((me (self))) (progn (fill me 6000) (swap me k r) (drain 6000) (rounds k r (fx- i 1))))))
+
+;; Print the dead blocks after one round and after six.
+(def report ((info i64) (tag str) (k i64) (r i64)) -> any (!io !ffi !actors)
+  (let* ((_ (rounds k r 1)) (a (dead-blocks info 0 0)) (_2 (rounds k r 5)) (b (dead-blocks info 0 0)))
+    (print (cat tag ": " (str a) " " (str b)))))
+
+;; Page orders: arrival, reverse, and two mixtures.
+(def main () (!io !ffi !actors)
+  (let ((info (c-alloc 0 4096 12288 4)))
+    (report info "arrival" 0 0)
+    (report info "reverse" 1024 3)
+    (report info "mixed by 7" 7 700)
+    (report info "mixed by 1" 1 4001)
+    0))

@@ -325,8 +325,33 @@
       (cat "AIR verify failed for " tgt ": " (format-sexp (nth 1 vr))))
     m))
 
+;; Compile a two-result noguard routine f that makes a raw call and then runs the statement `end`; returns the error
+;; text, or "" when it compiles. attrs is the routine's attribute list.
+(def ws2-mv-compile (compile target attrs end) !try
+  (let ((r (xa-try (lambda ()
+             (funcall compile
+               (xa-air-rt-lower-routine
+                 (list 'routine "f" '((a i64)) '-> '(i64 i64) attrs
+                   (list 'let '((r i64 (call-ext-raw "GetLastError" 0))) end))
+                 target)
+               (map) (map) (xa-cmod-new) t nil)))))
+    (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+;; A routine without a TC cannot publish a second result: emitting such a `ret` is an error on both backends, while a
+;; tail call, whose target publishes the count, and an explicit no-tc routine are accepted.
+(def ws2-test-mv-without-tc (name compile target) !try
+  (let ((noguard '(attrs noguard)))
+    (ws2-assert (fx>= (string-find (ws2-mv-compile compile target noguard '(ret r a)) "several values without a TC" 0) 0)
+      (cat name ": two-value ret after a raw call must be rejected"))
+    (ws2-assert (equal (ws2-mv-compile compile target noguard '(tailcall "f" r)) "")
+      (cat name ": two-result tail call after a raw call must compile"))
+    (ws2-assert (equal (ws2-mv-compile compile target '(attrs noguard no-tc) '(ret r a)) "")
+      (cat name ": two-value ret of a no-tc routine must compile"))))
+
 ;; Test 3: Verify all required PAL, FFI, and --lib routines + invariants across all 4 targets + static x86-64.
-(def ws2-pal-test-main ()
+(def ws2-pal-test-main () !try
+  (ws2-test-mv-without-tc "x64" xa-be-x64-compile-fn-opts "x86-64-pc-windows-msvc")
+  (ws2-test-mv-without-tc "a64" xa-be-a64-compile-fn-opts "aarch64-apple-darwin")
   (ws2-test-impl-dispatch)
   (ws2-test-raw-direct)
   (ws2-test-raw-direct-verify)

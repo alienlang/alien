@@ -448,7 +448,7 @@
     "  {\"GetLastError\",(void*)s_gle},{\"SetLastError\",(void*)s_sle},{\"TlsAlloc\",(void*)s_ta},{\"TlsFree\",(void*)s_tf},\n"
     "  {\"TlsGetValue\",(void*)s_tg},{\"TlsSetValue\",(void*)s_ts},{\"VirtualAlloc\",(void*)s_va},{\"VirtualFree\",(void*)s_vf},\n"
     "  {\"GetCurrentThreadStackLimits\",(void*)s_sl},{\"SwitchToThread\",(void*)s_sw},{\"ExitProcess\",(void*)s_ep},\n"
-    "  {\"CloseHandle\",(void*)s_stub},{\"GetEnvironmentVariableA\",(void*)s_stub},{\"GetStdHandle\",(void*)s_stub},\n"
+    "  {\"CloseHandle\",(void*)s_stub},{\"VirtualQuery\",(void*)s_stub},{\"GetEnvironmentVariableA\",(void*)s_stub},{\"GetStdHandle\",(void*)s_stub},\n"
     "  {\"SetFilePointerEx\",(void*)s_stub},{\"WSAGetLastError\",(void*)s_stub},{\"WSAPoll\",(void*)s_stub},\n"
     "  {\"WriteFile\",(void*)s_stub},{\"closesocket\",(void*)s_stub},{\"sendto\",(void*)s_stub},{NULL,NULL}\n};\n"
     "static int skip_sec(const char *n){return !strncmp(n,\".pdata\",6)||!strncmp(n,\".xdata\",6)||!strncmp(n,\".alienlf\",8)||!strncmp(n,\".debug\",6);}\n"

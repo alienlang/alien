@@ -1256,7 +1256,7 @@ ret pick))))"))
     (routine "rt_acr_send_move" ((pid val) (msg val)) -> (val)
       (call-void "rt_w1s_chk_cap" 32) (tailcall "rt_acr_send" pid msg))))
 
-;; VirtualFree releases whole reservations only. Message slabs are therefore kept at their high-water
+;; A 64 KiB slab stays reserved until all its pages are free, so message slabs are kept at their high-water
 ;; mark, and descriptor magazines carry no slab or TC-pool accounting. All free 4 KiB message pages share the
 ;; stock list (xa-acr-win-page-list), whose pages are never unmapped here either. The common encoder takes an
 ;; actor's page from this pool but frees it with the stock routine when the message outgrows it or cannot be

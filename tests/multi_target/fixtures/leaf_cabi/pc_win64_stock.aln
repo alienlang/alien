@@ -1,0 +1,34 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_stock.aln
+;;; Stock program that win64_stock_live_test.aln runs on Linux and, under Wine, on Windows x64; both must print the
+;;; same text. It covers a mailbox larger than the message cache, old-generation trims, and node authentication.
+
+;; Print `tag=value`.
+(def say ((tag str) (v any)) -> any !io (print (cat tag "=" (str v))))
+
+;; Send messages (i "m<i>") for i in [i, n) to pid me.
+(def fill ((me pid) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n) t (progn (send me (list i (cat "m" (str i)))) (fill me (fx+ i 1) n))))
+
+;; Receive messages i..n-1; true when each has its own payload.
+(def drain ((i i64) (n i64) (ok bool)) -> bool !actors
+  (if (fx>= i n) ok
+    (let ((m (recv))) (drain (fx+ i 1) n (and ok (equal m (list i (cat "m" (str i)))))))))
+
+;; Rounds of 6,000 queued messages. The runtime caches 2,048 message pages (rt_w2p_msg_free) and unmaps the rest one
+;; page at a time, so the queue must stay longer than that cache to reach the partial unmaps.
+(def run-mail ((r i64) (ok bool)) -> bool !actors
+  (if (fx<= r 0) ok (progn (fill (self) 0 6000) (run-mail (fx- r 1) (drain 0 6000 ok)))))
+
+;; Length of a list of n live vectors of 8,000 bytes.
+(def grow ((n i64) (acc (list any))) -> i64
+  (if (fx<= n 0) (len acc) (grow (fx- n 1) (cons (i64-vec-make 1000 n) acc))))
+
+;; `-- listen <port>` accepts one authenticated peer (Linux only); `-- <port>` runs the checks and connects to it.
+(def main () (!io !try !actors !net)
+  (if (equal (car (cli-args)) "listen")
+    (progn (say "listen" (at (xa-try (lambda () (node-listen 5 (int (nth 1 (cli-args)))))) 1)) (recv-timeout 100000) 0)
+    (progn
+      (say "mail" (run-mail 5 t))
+      (say "grow" (list (grow 9000 nil) (grow 9000 nil)))
+      (say "node" (at (xa-try (lambda () (node-connect 5 "127.0.0.1" (int (car (cli-args)))))) 1))
+      0)))
