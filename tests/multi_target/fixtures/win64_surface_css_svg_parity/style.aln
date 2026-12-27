@@ -1,0 +1,214 @@
+;;; CSS stylesheet, cascade, color, media query and grid cases for win64_surface_css_svg_parity_test.aln.
+
+(import browser.css_color4 :as c4)
+(import browser.css_core :as css)
+(import browser.limits :as lim)
+(import browser.web_grid_table :as grid)
+(import result :as res)
+(import str :as s)
+(import surface_show :as w)
+
+;; A stylesheet with layers, nesting, media, supports, keyframes and bad rules; eol ends every line.
+(def- sheet-text ((eol str)) -> str
+  (string-join
+    (list "/* header comment with } and ; inside */"
+      "@charset 'utf-8';"
+      "@import url('base.css') layer(base);"
+      "@layer reset, theme;"
+      "@layer reset { * { margin: 0; padding: 0; box-sizing: border-box } }"
+      ":root { --gap: 12px; --ink: #123; --accent: var(--missing, teal); --pad: calc(var(--gap) * 2) }"
+      ".card, #hero > p { color: rgb(1 2 3 / 50%); margin: 1em 2px !important; background-image: url(\"a b.png\") }"
+      "p { color: red; color: blue; font: italic bold 14px/1.5 'A B', sans-serif; border: 1px solid #abc }"
+      ".card .title { font-size: clamp(1rem, 2vw + 1rem, 2rem) }"
+      ".nest { color: black; & > .kid { color: green } &:hover { color: lime } @media (min-width: 500px) { color: navy } }"
+      "@media (max-width: 600px) { .card { display: none } }"
+      "@media screen and (min-width: 601px) and (orientation: landscape) { .card { display: grid } }"
+      "@media (prefers-color-scheme: dark) { body { background: #111; color: #eee } }"
+      "@supports (display: grid) and (not (display: grid-lanes)) { .g { display: grid } }"
+      "@supports selector(.a:has(> b)) { .h { color: red } }"
+      "@font-face { font-family: 'My Font'; src: url(font.woff2) format('woff2'); font-weight: 100 900 }"
+      "@keyframes slide { from { transform: translateX(0) } 50% { opacity: .5 } to { transform: translateX(10px) } }"
+      "@page :first { margin: 1cm }"
+      "@container sidebar (min-width: 300px) { .card { padding: 8px } }"
+      "a[href^='https://']::after { content: ' (ext)'; }"
+      "ul li:nth-child(2n+1) { background: #f0f0f0 }"
+      ".bad,,.also { color: red }"
+      ".unclosed { color: red;"
+      ".after { color: purple }"
+      "??? { nonsense }"
+      ".esc\\:aped { content: '\\2014  \\1F600'; width: 1\\70 x }"
+      ".strings { content: \"semi;colon } brace\"; speak: none }"
+      ".urls { background: url(data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=) no-repeat, linear-gradient(45deg, red 0%, blue 100%) }"
+      "div { -webkit-transform: rotate(3deg); --custom: { ; }; z-index: calc(2 + 3) }")
+    eol))
+
+;; Rules, URLs and index keys of a sheet parsed at one viewport and theme.
+(def- sheet-at ((text str) (vw i64) (dark bool)) -> any
+  (let ((sh (css/css-parse-stylesheet-forgiving text vw dark (lim/browser-default-limits))))
+    (list (css/csssheet-rules sh) (css/csssheet-urls-found sh))))
+
+;; Strict parsing, forgiving parsing at several viewports, and declaration blocks.
+(def- sheet-cases () -> str
+  (let ((lims (lim/browser-default-limits)))
+    (cat (w/line "strict" (css/css-parse-stylesheet "p{color:red;margin:0}\r\n#i{color:blue}\r\n@media (min-width:100px){.x{top:1px}}" 500 nil lims))
+      (w/line "strict many rules" (match (css/css-parse-stylesheet (s/repeat "p{color:red}" 2000) 500 nil lims) ((res/Ok sh) (len (css/csssheet-rules sh))) ((res/Err e) e)))
+      (w/line "narrow" (sheet-at (sheet-text "\r\n") 320 nil))
+      (w/line "wide dark" (sheet-at (sheet-text "\r\n") 1280 t))
+      (w/check "crlf sheet rules as lf" (sheet-at (sheet-text "\r\n") 800 nil) (sheet-at (sheet-text "\n") 800 nil))
+      (w/line "two sheets" (car (css/css-parse-stylesheets-forgiving-m
+                                  (list "@layer a { .x{color:red} } .y{top:1px" ".z{color:blue} @layer a { .w{left:2px} }") 800 nil lims (map))))
+      (w/line "decls" (list (css/css-parse-decls-fast "color : red ; margin:1px 2px!important; --x: a;b; bad; : novalue; top:")
+                        (css/css-parse-decls-fast "/* c */ background: url(a;b.png); content:';}'")
+                        (css/css-parse-inline-decls "color:red;background-image:url('x.png');list-style:url(y.gif)")
+                        (css/css-parse-decls-fast "font: italic small-caps bold 12px/30px Georgia, serif")
+                        (css/css-parse-decls-fast "flex: 1 0 auto; grid-area: 1 / 2 / span 3 / -1; inset: 0 1px auto")
+                        (css/css-parse-decls-fast "COLOR: RED; Margin-Top: 1PX; z-index: -3; opacity: 37.5%")))
+      (w/line "specificity of" (texts (list "*" "p" ".c" "#i" "div.card#hero" "ul li:nth-child(2n+1)" "a[href]:hover"
+                                        ":where(#x) p" ":is(#x,.y) p" "p::first-line" ".a.b.c.d.e.f.g.h.i.j.k.l.m" "") spec-of))
+      (w/line "buckets" (texts (list "div.card" "#hero" ".card .title" "*" "ul > li" "p::after" ":root" "input[type=text]") bucket-of)))))
+
+;; Apply f to every text and keep the text beside the answer.
+(def- (texts a) ((xs (list str)) (f (fn (str) a))) -> (list any)
+  (if (null xs) nil (cons (list (car xs) (funcall f (car xs))) (texts (cdr xs) f))))
+
+;; Packed specificity of one selector.
+(def- spec-of ((x str)) -> i64 (css/css-specificity-of x))
+
+;; Rule index bucket of one selector.
+(def- bucket-of ((x str)) -> str (css/css-rule-bucket-key x))
+
+;; Cascade order, importance, layers and inline declarations for several elements.
+(def- cascade-cases () -> str
+  (let* ((lims (lim/browser-default-limits))
+         (sh (w/must (css/css-parse-stylesheet
+                       (cat "@layer a { p{color:layer-a; top:1px !important} } p{color:red;margin:0;top:9px}\r\n"
+                         "#i{color:blue}\r\n.x{margin:2px!important; left:3px} p.x{left:4px} *{padding:1px}\r\n"
+                         "@layer b { #i{color:layer-b} p{top:2px !important} }")
+                       800 nil lims)))
+         (elem (lambda ((tag str) (id str) (cs (list str)) (inl str)) -> any
+                 (list (css/css-elem-candidates sh tag id cs)
+                   (css/css-cascade-decls-for-elem sh tag id cs (css/css-parse-decls-fast inl) lims)))))
+    (cat (w/line "cascade p" (elem "p" "i" (list "x") "margin:9px;top:1px;color:inline"))
+      (w/line "cascade plain" (elem "p" "" nil ""))
+      (w/line "cascade other" (elem "div" "i" (list "x" "y") "color:green !important"))
+      (w/line "index" (css/css-index-rules (css/csssheet-rules sh)))
+      (w/line "sorted" (css/css-sort-rules (css/csssheet-rules sh) (len (css/csssheet-rules sh))))
+      (w/line "flattened" (css/css-flatten-rule-decls (css/csssheet-rules sh) nil nil))
+      (w/line "matches elem" (list (css/css-selector-matches-elem? "p.x" "P" "i" (list "x"))
+                               (css/css-selector-matches-elem? "#i" "p" "i" nil) (css/css-selector-matches-elem? "*" "p" "" nil)
+                               (css/css-selector-matches-elem? ".y" "p" "" (list "x")))))))
+
+;; Color value of one text in both modes, with the hsl round form.
+(def- color-of ((x str)) -> any (list (css/css-color-rgba x) (css/css-color-ext-rgba x) (c4/c4-rgb->hsl (css/css-color-rgba x)) (c4/c4-contrast-color (css/css-color-rgba x))))
+
+;; Named, hex, functional and modern colors, bad ones included.
+(def- color-cases () -> str
+  (cat (w/check "colors known" (list (css/css-color-rgba "#1e90ff80") (css/css-color-rgba "hsl(200 50% 40%)")
+                                  (css/css-color-rgba "RebeccaPurple") (css/css-color-rgba "nope") (css/css-color-rgba "red")
+                                  (css/css-color-rgba "transparent") (css/css-color-rgba "#f00") (css/css-color-rgba "#f008"))
+         (list 512819072 863476223 1714657791 -1 4278190335 0 4278190335 4278190216))
+    (w/line "colors" (texts (list "aliceblue" "antiquewhite" "aqua" "chartreuse" "cornflowerblue" "darkslateblue" "deeppink"
+                                "forestgreen" "goldenrod" "hotpink" "lavenderblush" "lightseagreen" "mediumorchid" "midnightblue"
+                                "olivedrab" "papayawhip" "peru" "rebeccapurple" "saddlebrown" "springgreen" "tomato" "yellowgreen"
+                                "#123" "#1234" "#112233" "#11223344" "#ggg" "#12" "#12345" "rgb(255,0,0)" "rgb(255 0 0)"
+                                "rgb(255 0 0 / 50%)" "rgba(10%,20%,30%,0.25)" "rgb(300 -20 128)" "rgb(1.5 2.5 3.5)"
+                                "hsl(120,100%,50%)" "hsl(120deg 100% 50%)" "hsl(0.5turn 100% 50%)" "hsl(3.14159rad 50% 50%)"
+                                "hsl(200grad 50% 50%)" "hsl(-120 100% 50%)" "hsla(240,100%,50%,0.5)" "hwb(120 0% 0%)"
+                                "lab(50% 20 -30)" "lch(50% 30 120)" "oklab(0.7 0.1 -0.1)" "oklch(0.7 0.15 180)"
+                                "color(srgb 1 0 0)" "color(srgb-linear 0.5 0.25 0.125)" "color(display-p3 1 0.5 0)"
+                                "color-mix(in srgb, red 25%, blue)" "color-mix(in oklch, red, blue 75%)"
+                                "light-dark(white, black)" "currentcolor" "inherit" "initial" "Canvas" "LinkText"
+                                "rgb(1,2)" "rgb()" "hsl(1 2 3)" "reddish" "" "  TEAL  ")
+                          color-of))
+    (w/line "bg layers" (texts (list "red" "url(x.png) red" "linear-gradient(red,blue)" "none" "#123456 url(y)") bg-of))))
+
+;; Background layer color of one shorthand.
+(def- bg-of ((x str)) -> i64 (css/css-bg-layer-color x))
+
+;; Length, calc, number, opacity and token answers for one text.
+(def- length-of ((x str)) -> any
+  (list (css/css-len-px x 16 640) (css/css-len-px x 10 100) (grid/css-calc-eval x 16 640 16) (css/css-milli x) (css/css-opacity-q8 x)))
+
+;; Lengths and math functions, variables and box shorthands.
+(def- value-cases () -> str
+  (let ((vars (map "--gap" "12px" "--c" "var(--d, teal)" "--a" "var(--b)" "--b" "var(--a)" "--n" "3" "--big" "calc(var(--gap) * 2 + 1em)")))
+    (cat (w/check "box sides" (list (css/css-box-sides "1px") (css/css-box-sides "1px 2px") (css/css-box-sides "1px 2px 3px")
+                                (css/css-box-sides "1px 2px 3px 4px"))
+           (list (vec "1px" "1px" "1px" "1px") (vec "1px" "2px" "1px" "2px") (vec "1px" "2px" "3px" "2px")
+             (vec "1px" "2px" "3px" "4px")))
+      ;; Library limitation: css-box-sides truncates a 5-value shorthand to its first 4 tokens instead of rejecting it.
+      (w/check "box sides 5-value truncation limitation" (css/css-box-sides "1px 2px 3px 4px 5px")
+        (vec "1px" "2px" "3px" "4px"))
+      (w/line "lengths" (texts (list "0" "1px" "-3.7px" "1.5em" "2rem" "50%" "10vw" "10vh" "10vmin" "10vmax" "1in" "2.54cm" "25.4mm"
+                                    "72pt" "6pc" "1ch" "1ex" "1lh" "auto" "none" "1" "1zz" "calc(1px + 2px)" "calc((100% - 24px) / 3 + 1em)"
+                                    "calc(2 * 3px + (4px - 1px) * 2)" "min(10px, 5%)" "max(10px, 5%)" "clamp(10px, 50%, 100px)"
+                                    "round(102px, 10px)" "round(up, 102px, 10px)" "mod(18px, 5px)" "rem(18px, 5px)" "abs(-7px)"
+                                    "sign(-7px)" "sqrt(16px)" "pow(2, 3px)" "hypot(3px, 4px)" "sin(30deg)" "cos(0.5turn)"
+                                    "calc(1px / 0)" "calc(1px + red)" "calc(" "37.5%" "0.375" "-0.25" "1e3" "1.5e-2" ".5" "5.")
+                             length-of))
+      (w/line "tokens" (list (css/css-value-tokens "1px solid rgb(1 2 3 / .5) 'a b' url(x y)")
+                         (css/css-value-tokens-cap "a b c d e f" 3) (css/css-value-tokens "  \r\n\t ")
+                         (css/css-grid-template "repeat(3, 1fr)") (css/css-grid-template "repeat(auto-fill, minmax(120px, 1fr))")
+                         (css/css-grid-template "100px 1fr 2fr") (css/css-display-id "grid") (css/css-display-id "nope")
+                         (css/css-prop-id "color") (css/css-prop-id "grid-template-columns") (css/css-prop-id "nope")
+                         (css/css-has-pseudo-elem? "p::after") (css/css-has-pseudo-elem? "p:hover")
+                         (css/css-z-index-valid? "calc(2+3)") (css/css-z-index-valid? "1.5") (css/css-z-index-valid? "auto")
+                         (css/css-unesc-ident "\\31 23") (css/css-unesc-ident "a\\:b") (css/css-escape-end "\\1F600 x" 0 8)
+                         (css/css-ident-end "-a1_b rest" 0 10) (c4/c4-eval-css-int "calc(2 + 3 * 4)") (c4/c4-angle-udeg "0.25turn")
+                         (c4/c4-angle-udeg "3.14159rad") (c4/c4-progress-pct "30px" "120px")))
+      (w/line "variables" (list (css/css-resolve-var "var(--gap)" vars) (css/css-resolve-var "calc(var(--gap) + var(--no, 4px))" vars)
+                            (css/css-resolve-var "var(--a)" vars) (css/css-resolve-var "var(--c)" vars)
+                            (css/css-resolve-var-computed "var(--big)" vars) (grid/css-var-resolve "var(--gap) solid var(--c)" vars)
+                            (css/css-has-var? "var(--x)") (css/css-var-syntax "var(--x, var(--y))")
+                            (css/css-apply-custom-props vars (css/css-parse-decls-fast "--gap:20px;--new:var(--gap);--a:1px")))))))
+
+;; Media query answer at five viewports and themes.
+(def- media-of ((x str)) -> any
+  (list (css/css-eval-mq4 x 320 640 0) (css/css-eval-mq4 x 1280 720 0) (css/css-eval-mq4 x 1280 720 1)
+    (css/css-eval-mq4 x 800 800 3) (css/css-eval-mq4 x 0 0 0)))
+
+;; Media queries and supports conditions.
+(def- media-cases () -> str
+  (cat (w/line "media" (texts (list "" "screen" "print" "all" "not print" "only screen" "(min-width: 600px)" "(max-width: 600px)"
+                                  "(600px <= width <= 900px)" "(width > 40em)" "(height >= 100vh)" "(orientation: portrait)"
+                                  "(orientation: landscape)" "(aspect-ratio: 16/9)" "(min-aspect-ratio: 1/1)"
+                                  "(prefers-color-scheme: dark)" "(prefers-color-scheme: light)" "(prefers-reduced-motion: reduce)"
+                                  "(hover: hover)" "(pointer: fine)" "(pointer: coarse)" "(scripting: none)" "(resolution: 1dppx)"
+                                  "(min-resolution: 2dppx)" "(color-gamut: srgb)" "(dynamic-range: high)" "(forced-colors: active)"
+                                  "screen and (min-width: 600px), print" "not screen and (color)" "((min-width: 1px))"
+                                  "(unknown-feature: 1)" "(min-width: )" "screen and" "(width: 800px)" "(max-height: 50em)")
+                            media-of))
+    (w/line "supports" (texts (list "(display: grid)" "(display: grid-lanes)" "not (display: grid)" "(a: b)"
+                                  "(color: oklch(0.7 0.1 180))" "(width: calc(1px + 1px))" "selector(.a:has(> b))"
+                                  "selector(::nope)" "font-tech(color-COLRv1)" "(display: grid) and ((color: red) or (x: y))"
+                                  "(--custom: value)" "(transform: rotate(1turn))" "")
+                            supports-of))))
+
+;; Supports answer for one condition.
+(def- supports-of ((x str)) -> bool (css/css-supports-matches? x))
+
+;; Parsed and resolved tracks of one grid template at two widths.
+(def- tracks-of ((x str)) -> any
+  (let ((vars (map "--col" "120px" "--n" "3")))
+    (list (grid/grid-parse-template x vars 16 800)
+      (grid/grid-resolve-tracks (grid/grid-parse-template x vars 16 800) 800 10)
+      (grid/grid-resolve-tracks (grid/grid-parse-template x vars 16 300) 300 8))))
+
+;; Grid track sizing, including minmax, repeat, auto-fill and percentages.
+(def- grid-cases () -> str
+  (cat (w/check "tracks known" (grid/grid-resolve-tracks
+                                  (grid/grid-parse-template "100px minmax(50px, 1fr) repeat(2, 2fr) 25%" (map) 16 800) 800 10)
+         (vec 100 92 184 184 200))
+    (w/line "tracks" (texts (list "1fr" "1fr 2fr 3fr" "100px 1fr" "repeat(4, 1fr)" "repeat(auto-fill, minmax(120px, 1fr))"
+                                "repeat(auto-fit, 100px)" "minmax(200px, 1fr) minmax(100px, 2fr)" "25% 25% 50%"
+                                "[a] 100px [b] 1fr [c]" "var(--col) 1fr" "calc(100px + 2em) 1fr" "auto auto 1fr"
+                                "fit-content(200px) 1fr" "repeat(2, 50px 1fr)" "0" "none" "subgrid" "10em 20ch 1fr"
+                                "minmax(0, 1fr) minmax(0, 1fr)" "500px 500px 500px")
+                          tracks-of))
+    (w/line "table columns" (list (grid/table-compute-col-widths
+                                    (list (list (vec 100 1 1) (vec 200 1 1) (vec 50 1 1)) (list (vec 300 2 1) (vec 80 1 1))) 3 800 t)
+                              (grid/table-compute-col-widths (list (list (vec 10 1 1) (vec 10 1 1))) 2 100 nil)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (sheet-cases) (cascade-cases) (color-cases) (value-cases) (media-cases) (grid-cases))))

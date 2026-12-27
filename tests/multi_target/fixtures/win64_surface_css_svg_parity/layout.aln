@@ -1,0 +1,285 @@
+;;; UI layout, diffing, motion, AML expression and text cases for win64_surface_css_svg_parity_test.aln.
+
+(import browser.a11y :as a11y)
+(import browser.aml_ast :as ast)
+(import browser.aml_bin :as ab)
+(import browser.aml_parse :as aml)
+(import browser.aml_patch :as patch)
+(import browser.aml_vm :as vm)
+(import browser.layout :as page)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.text_engine :as te)
+(import result :as res)
+(import str :as s)
+(import surface_show :as w)
+(import touch.anim :as anim)
+(import touch.layout :as lay)
+(import touch.layout_v2 :as v2)
+(import touch.reconcile :as rec)
+(import touch.ui :as ui)
+
+;; A screen whose count, order and checked state change between revisions.
+(def- screen ((rev i64)) -> ui/VNode
+  (let* ((st (ui/default-style))
+         (title (ui/v-text 2 (ui/style-with-pad st 16 32 16 32) (cat "Revision " (str rev) "\r\ncaf" (w/utf8 (list 233)))))
+         (btn (lambda ((k i64) (g i64)) -> ui/VNode
+                (ui/v-button k (ui/style-with-flex (ui/style-with-min st 320 160) g 1 0) (cat "B" (str k)) (fx+ 100 k))))
+         (row (ui/v-hstack 3 (ui/style-with-justify (ui/style-with-gap st 32) 1)
+                (cond ((fx= rev 0) (list (btn 10 1) (btn 11 2) (btn 12 3)))
+                  ((fx= rev 1) (list (btn 12 3) (btn 10 1) (btn 13 1)))
+                  (t (list (btn 13 2) (btn 12 3) (btn 10 1) (ui/v-spacer 14 st))))))
+         (body (ui/v-scroll-view 4 (ui/style-with-size st -1 2400)
+                 (append (list (ui/v-toggle 20 st (fx> rev 0) 7)
+                           (ui/v-text-field 21 (ui/style-with-size st -1 480) 5 (if (fx= rev 0) "name" "name, edited at length") 8)
+                           (ui/v-image 22 (ui/style-with-size st 640 480) "logo"))
+                   (items 0 (fx+ 6 (fx* rev 3)) nil))))
+         (foot (ui/v-zstack 5 (ui/style-with-size st -1 640)
+                 (list (ui/v-box 30 (ui/style-with-size st 1600 400) nil)
+                   (ui/v-text 31 st (cat "footer " (str rev)))))))
+    (ui/v-vstack 1 (ui/style-with-gap (ui/style-with-size st 5120 9600) 48)
+      (if (fx= rev 2) (list title body row foot) (list title row body foot)))))
+
+;; Numbered text rows.
+(def- items ((i i64) (n i64) (acc (list ui/VNode))) -> (list ui/VNode)
+  (if (fx>= i n) (reverse acc)
+    (items (fx+ i 1) n
+      (cons (ui/v-hstack (fx+ 100 i) (ui/style-with-gap (ui/default-style) 16)
+              (list (ui/v-text (fx+ 200 i) (ui/style-with-size (ui/default-style) 800 240) (cat "row " (str i)))
+                (ui/v-text (fx+ 300 i) (ui/default-style) (s/repeat "words that may wrap " (fx+ 1 (fxmod i 4))))))
+        acc))))
+
+;; Laid out screen at one revision and size.
+(def- frames ((rev i64) (vw i64) (vh i64)) -> lay/LayoutNode
+  (match (lay/layout-tree (screen rev) vw vh (lay/make-default-layout-ctx 32 nil (res/None)))
+    ((res/Ok n) n)
+    ((res/Err code) (error (str code)))))
+
+;; Key, frame and children of a laid out node.
+(def- frame-tree ((n lay/LayoutNode)) -> any
+  (cons (list (ui/vnode-key (lay/layoutnode-vnode n)) (lay/layoutnode-frame n)) (frame-trees (lay/layoutnode-children n))))
+
+;; Frame trees of each sibling.
+(def- frame-trees ((ns (list lay/LayoutNode))) -> (list any)
+  (if (null ns) nil (cons (frame-tree (car ns)) (frame-trees (cdr ns)))))
+
+;; Patch bytes of one reconciled step, with the snapshot it leaves behind.
+(def- step ((snap any) (rev i64) (seq i64)) -> (pair str any)
+  (match (rec/reconcile-trees snap (res/Some (frames rev 5120 9600)) nil (fx= seq 1) seq 1 nil)
+    ((res/Ok o) (cons (rec/reconcileoutput-bytes o) (rec/reconcileoutput-snapshot o)))
+    ((res/Err code) (error (str code)))))
+
+;; Native layout at several sizes and the patches between three revisions and a reset.
+(def- view-cases () -> str
+  (let* ((a (step (rec/empty-tree-snapshot) 0 1)) (b (step (cdr a) 1 2)) (c (step (cdr b) 2 3))
+         (same (step (cdr c) 2 4)))
+    (cat (w/line "phone frames" (frame-tree (frames 0 5120 9600)))
+      (w/line "narrow frames" (frame-tree (frames 1 2400 6400)))
+      (w/line "wide frames" (frame-tree (frames 2 16384 8192)))
+      (w/line "tiny frames" (frame-tree (frames 0 320 320)))
+      (w/line "mount patch" (car a))
+      (w/line "reorder patch" (car b))
+      (w/line "restructure patch" (car c))
+      (w/line "unchanged patch" (car same))
+      (w/line "recovery reset" (match (rec/emit-recovery-reset-patch (cdr c) 5)
+                            ((res/Ok o) (rec/reconcileoutput-bytes o))
+                            ((res/Err code) (str code))))
+      (w/check "child moves" (rec/compute-lis-indices (list 5 1 4 2 3 9 6)) (list 1 2 3 6))
+      (w/line "moves" (list (rec/compute-lis-indices nil) (rec/compute-lis-indices (list 3 2 1))
+                        (rec/compute-lis-indices (w/ints 77 200 500)) (rec/plan-child-moves (list 1 2 3 4) (list 4 1 3) (list 1 3))))
+      (w/line "style checks" (list (ui/style-ok? (ui/default-style))
+                               (ui/style-ok? (ui/style-with-size (ui/default-style) -99 10))
+                               (ui/default-style))))))
+
+;; Wrapped flex rows in every mode, virtual lists and right-to-left mirroring.
+(def- wrap-cases () -> str
+  (let* ((item (lambda ((base i64) (g i64)) -> v2/FlexWrapItem (v2/make-flexwrapitem base 100 2000 (fx+ 200 base) g 1)))
+         (xs (list (item 700 1) (item 900 0) (item 1100 2) (item 400 1) (item 1500 0) (item 300 3) (item 800 1)))
+         (heights (w/ints 71 5000 900)) (rows (v2/varlist-build heights)))
+    (cat (w/line "wrap modes" (wrap-modes xs (list 0 1 2)))
+      (w/line "wrap column" (v2/flex-wrap-layout (v2/make-flexwrapcfg 2600 4000 40 60 t 1 3 5) xs))
+      (w/line "wrap tight" (v2/flex-wrap-layout (v2/make-flexwrapcfg 900 900 0 0 nil 1 0 0) xs))
+      (w/check "mirrored" (v2/layout-mirror-rtl 5120 (list (v2/make-layoutrect 0 0 1000 200) (v2/make-layoutrect 1000 0 120 200)))
+        (list (v2/make-layoutrect 4120 0 1000 200) (v2/make-layoutrect 4000 0 120 200)))
+      (w/line "list" (list (v2/varlist-total-height rows) (v2/varlist-prefix rows 0) (v2/varlist-prefix rows 1234)
+                       (v2/varlist-prefix rows 5000) (v2/varlist-find-offset rows 0) (v2/varlist-find-offset rows 123456)
+                       (v2/varlist-find-offset rows 99999999) (v2/varlist-window rows 1000000 9600 3)
+                       (v2/varlist-window rows -500 9600 3) (v2/varlist-window rows 99999999 9600 0)
+                       (v2/varlist-total-height (v2/varlist-set-height rows 10 4000))
+                       (v2/varlist-anchor-scroll 5000 4000 6500 9600 100000) (v2/varlist-clamp-height -5)
+                       (v2/varlist-clamp-height 99999999) (v2/insets-logical->physical 1 100 200 10 20)
+                       (v2/layout-mirror-rtl-x 5120 300 700)))
+      (w/check "list offset by hand" (v2/varlist-find-offset rows 123456) (row-at heights 123456 0)))))
+
+;; Flex wrap in each wrap mode and justification.
+(def- wrap-modes ((xs (list v2/FlexWrapItem)) (modes (list i64))) -> (list any)
+  (if (null modes) nil
+    (cons (list (v2/flex-wrap-layout (v2/make-flexwrapcfg 2600 4000 40 60 nil (car modes) 0 0) xs)
+            (v2/flex-wrap-layout (v2/make-flexwrapcfg 2600 4000 40 60 nil (car modes) 3 5) xs)
+            (v2/flex-wrap-layout (v2/make-flexwrapcfg 2600 4000 40 60 nil (car modes) 5 3) xs))
+      (wrap-modes xs (cdr modes)))))
+
+;; Number of the row that covers offset y, found by adding the heights one by one.
+(def- row-at ((heights (list i64)) (y i64) (i i64)) -> i64
+  (if (or (null heights) (fx< y (car heights))) i (row-at (cdr heights) (fx- y (car heights)) (fx+ i 1))))
+
+;; Successive spring states.
+(def- springs ((st anim/SpringState) (cfg anim/SpringConfig) (n i64)) -> (list anim/SpringState)
+  (if (fx= n 0) nil (let ((next (anim/spring-step st cfg 16667))) (cons next (springs next cfg (fx- n 1))))))
+
+;; Successive decay states.
+(def- decays ((st anim/DecayState) (n i64)) -> (list anim/DecayState)
+  (if (fx= n 0) nil
+    (let ((next (anim/decay-step st (anim/decay-default 0.998) 16667))) (cons next (decays next (fx- n 1))))))
+
+;; Springs, decay, rubber bands, detents, hero rectangles and keyframes.
+(def- motion-cases () -> str
+  (let ((table (anim/keyframe-table-new (vec 0.0 0.25 0.5 1.0) (vec 0.0 90.0 -12.5 40.0))))
+    (cat (w/line "springs" (list (springs (anim/spring-start 0.0 250.0 100.0) (anim/spring-bouncy) 20)
+                             (springs (anim/spring-start 100.0 -900.0 0.0) (anim/spring-snappy) 12)
+                             (springs (anim/spring-start 0.0 0.0 0.0) (anim/spring-gentle) 3)
+                             (springs (anim/spring-retarget (anim/spring-start 10.0 100.0 50.0) -30.0) (anim/spring-stiff) 8)
+                             (anim/spring-preset 'bouncy) (anim/spring-preset 'nope)))
+      (w/line "decay" (list (decays (anim/decay-start 10.0 -900.0) 20) (decays (anim/decay-start 0.0 3000.0) 10)
+                        (anim/rubber-band 130.0 600.0 0.55) (anim/rubber-band -130.0 600.0 0.55)
+                        (anim/rubber-band 0.0 600.0 0.55) (anim/project-resting 100.0 800.0 0.998)
+                        (anim/project-resting 100.0 -800.0 0.99)))
+      (w/line "detents" (list (anim/snap-detent 210.0 -700.0 0.998 (vec 0.0 120.0 300.0))
+                          (anim/snap-detent 10.0 50.0 0.998 (vec 0.0 120.0 300.0))
+                          (anim/pick-detent 290.0 0.0 0.998 (vec 0.0 120.0 300.0))))
+      (w/line "hero" (heroes (list -0.5 0.0 0.25 0.5 0.75 1.0 1.5)))
+      (w/line "keyframes" (list (anim/keyframe-table-valid? table) (anim/keyframe-table-len table)
+                            (keys table (list -1.0 0.0 0.125 0.25 0.37 0.5 0.9 1.0 2.0))
+                            (anim/interp-piecewise 0.37 (vec 0.0 1.0) (vec 10.0 20.0) 'extend 'ease-in-out)
+                            (anim/to-q4 12.345) (anim/to-q4 -12.345) (anim/to-q8 0.5))))))
+
+;; Hero rectangle at each progress value.
+(def- heroes ((xs (list f64))) -> (list any)
+  (if (null xs) nil
+    (cons (anim/hero-eval (anim/make-herorect 10.0 20.0 100.0 50.0 8.0 1.0)
+            (anim/make-herorect 200.0 5.0 40.0 160.0 20.0 0.25) (car xs))
+      (heroes (cdr xs)))))
+
+;; Keyframe answers in each mode and easing.
+(def- keys ((table any) (xs (list f64))) -> (list any)
+  (if (null xs) nil
+    (cons (list (anim/interp-piecewise-table (car xs) table 'clamp 'linear)
+            (anim/interp-piecewise-table (car xs) table 'extend 'ease-in)
+            (anim/interp-piecewise-table (car xs) table 'wrap 'ease-out))
+      (keys table (cdr xs)))))
+
+;; A reactive AML document with styles, stacks, a grid, a table and bound text.
+(def- aml-text ((n i64)) -> str
+  (cat "(aml 1 (head (title \"Page\") (meta (lang \"fr\")) (caps none)"
+    " (theme (token bg #012) (token gap 3px) (style root (bg @bg) (pad 16px) (gap @gap))"
+    " (style kid (:extends root) (margin 4px) (border 2px #fff) (radius 6px) (font-size 20px) (cols 3) (w 200px))"
+    " (style ax (cols (auto-fit 120px)))))"
+    " (state (n i64 " (str n) ") (b bool true) (s str \"init\") (z i64 288230376151711743))"
+    " (update (on (Inc) (set n (+ n 1)) (set b (not b))) (on (Set v) (set s (cat v (int->str n))))"
+    " (on (Math) (set n (mod (/ (* (- n 3) 7) 2) 100)) (set b (and (or (= n 1) (< n 2)) (<= n 3)))))"
+    " (view (page :style root (header (h1 \"One\") (h2 \"Two\"))"
+    " (nav (link :to \"https://example.org/p\" \"go\"))"
+    " (p \"Long paragraph of words that must wrap over several lines at phone width and stay short at desktop width.\")"
+    " (p :style kid \"styled\") (ul (li \"x\") (li (p \"y\") (p \"z\")))"
+    " (table (thead (tr (th \"H\") (th \"I\"))) (tbody (tr (td \"1\") (td \"2\")) (tr (td \"3\") (td \"4\"))))"
+    " (vstack :gap 2px (box \"a\") (box \"b\")) (hstack :gap 4px (box \"a\") (box :w 50px \"b\") (box \"c\"))"
+    " (grid :style ax (box \"1\") (box \"2\") (box \"3\") (box \"4\") (box \"5\"))"
+    " (scroll :h 100px (p \"in\")) (lazy-list :item-h 40px :total-items 1000 (p \"r0\") (p \"r1\"))"
+    " (btn :on-tap (Inc) \"Tap\") (input :placeholder \"type\" :on-input (Set)) (toggle :on-toggle (Inc))"
+    " (bind-text (cat \"n=\" (int->str n))) (p (bind-text s))"
+    " (section :media-min-w 600px (p \"wide\")) (aside :media-max-w 600px (p \"thin\"))"
+    " (footer (p \"end\")))))"))
+
+;; Rectangle, kind, text, lines and action of each page box in preorder.
+(def- boxes ((b page/LayoutBox)) -> any
+  (cons (list (page/layoutbox-node-id b) (page/layoutbox-kind b) (page/layoutbox-rect b) (page/layoutbox-text b)
+          (page/layoutbox-lines b) (page/layoutbox-action-id b) (page/layoutbox-link-url b)
+          (page/layoutbox-content-h-q4 b))
+    (all-boxes (page/layoutbox-children b))))
+
+;; Page boxes of each sibling.
+(def- all-boxes ((bs (list page/LayoutBox))) -> (list any)
+  (if (null bs) nil (cons (boxes (car bs)) (all-boxes (cdr bs)))))
+
+;; Handler runs and expression answers of a reactive document.
+(def- vm-cases ((doc ast/AmlDoc)) -> any
+  (let* ((a (ast/amldoc-actn doc)) (lims (lim/browser-default-limits)))
+    (if (null a) nil
+      (let ((st (vm/aml-vm-init-state a)))
+        (list st (vm/aml-vm-verify a nil) (vm/aml-vm-verify a t)
+          (handlers a st 0 5) (exprs a st 0 6)
+          (vm/aml-vm-run-handler a st 1 (vm/VStr "typed ") nil lims)
+          (vm/aml-vm-run-handler a st 99 (vm/VI64 1) nil lims))))))
+
+;; Run handlers 0..n with an integer argument.
+(def- handlers ((a ast/AmlActn) (st vm/VmState) (i i64) (n i64)) -> (list any)
+  (if (fx>= i n) nil
+    (cons (vm/aml-vm-run-handler a st i (vm/VI64 7) nil (lim/browser-default-limits)) (handlers a st (fx+ i 1) n))))
+
+;; Evaluate expressions 0..n.
+(def- exprs ((a ast/AmlActn) (st vm/VmState) (i i64) (n i64)) -> (list any)
+  (if (fx>= i n) nil (cons (vm/aml-vm-eval-expr a st i (lim/browser-default-limits)) (exprs a st (fx+ i 1) n))))
+
+;; AML parsing, layout, expression evaluation, patches, wire bytes and accessibility.
+(def- aml-cases () -> str
+  (let* ((lims (lim/browser-default-limits)) (doc (w/must (aml/aml-parse (aml-text -5))))
+         (doc2 (w/must (aml/aml-parse (aml-text 41)))) (env (page/default-layout-env 375 700))
+         (box (page/layout-aml-doc doc env))
+         (patch1 (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) "Changed title")
+                                              (patch/PSetState 0 (vm/VI64 99)) (patch/PRemoveChild nil 3))))
+         (wire (w/must (ab/aml-encode-bin-v2 doc 1))))
+    (cat (w/line "aml doc" doc)
+      (w/line "aml errors" (aml-errors (list "" "(aml 2 (head) (view (page)))" "(aml 1 (head (caps none)) (view (nope)))"
+                                         "(aml 1 (head (caps none)) (state (n f64 1)) (view (page)))"
+                                         "(aml 1 (head (caps none)) (view (bind-text zz)))"
+                                         "(aml 1 (head (title \"t\")) (view (page)))")))
+      (w/line "phone boxes" (boxes box))
+      (w/line "desktop boxes" (boxes (page/layout-aml-doc doc (page/default-layout-env 1280 800))))
+      (w/line "narrow boxes" (boxes (page/layout-aml-doc doc (page/default-layout-env 37 100))))
+      (w/check "incremental matches full"
+        (boxes (page/layout-aml-doc-incremental doc env box doc2 env)) (boxes (page/layout-aml-doc doc2 env)))
+      (w/line "visible" (list (page/layoutbox-visible-in-y? box 0 1000) (page/layoutbox-visible-in-y? box 999999 1000000)
+                          (all-boxes (page/layoutbox-collect-visible-rev (list box) 0 4000 nil))))
+      (w/line "vm" (vm-cases doc))
+      (w/line "patch" (let ((raw (patch/aml-patch-encode patch1)))
+                    (list raw (match raw ((res/Ok b) (patch/aml-patch-decode b)) ((res/Err e) e))
+                      (patch/aml-patch-apply doc nil 1 patch1 (u/url-default-policy) lims)
+                      (patch/aml-patch-apply doc nil 7 patch1 (u/url-default-policy) lims)
+                      (patch/aml-patch-decode "garbage") (patch/aml-patch-encode (patch/make-amlpatch 2 1 nil)))))
+      (w/line "wire" (list (ab/aml-encode-bin doc 1) wire (ab/aml-decode-bin wire) (ab/aml-decode-bin "junk")))
+      (w/check "wire round trip" (w/must (ab/aml-encode-bin-v2 (w/must (ab/aml-decode-bin wire)) 1)) wire)
+      (w/line "a11y" (let ((tree (a11y/a11y-build-tree doc box lims)))
+                   (list (a11y/a11y-tree-to-text tree) (a11y/a11y-tree-to-json tree)
+                     (a11y/a11y-focus-step tree (a11y/a11y-focus-init tree) "Tab")
+                     (a11y/a11y-contrast-ratio-x100 255 4294967295) (a11y/a11y-wcag-aa? 255 4294967295)
+                     (a11y/a11y-wcag-aaa? 2000000000 4294967295) (ast/node-kind-name 7) (ast/node-kind-from-name "h1")
+                     (ast/node-kind-is-interactive? (ast/NK-BTN))))))))
+
+;; Parse error or document for every bad AML source.
+(def- aml-errors ((xs (list str))) -> (list any)
+  (if (null xs) nil (cons (aml/aml-parse (car xs)) (aml-errors (cdr xs)))))
+
+;; Line breaking, bidirectional runs, carets and selections in mixed scripts.
+(def- text-cases () -> str
+  (let* ((flag (w/utf8 (list 128105 8205 128187 127465 127466)))
+         (mixed (cat "Hello wide world, " (w/utf8 (list 1513 1500 1493 1501 32 26085 26412 35486))
+                  " (" flag ") e" (w/utf8 (list 769)) "\r\nend of line"))
+         (long (s/repeat "layout engines break lines at spaces, hyphens-and-long-words, and punctuation. " 8))
+         (lines (te/text-wrap-unicode-q4 mixed 1500 256 nil)))
+    (cat (w/line "wrapped" (list lines (te/text-wrap-unicode-q4 long 4000 256 nil)
+                             (te/text-wrap-unicode-q4 long 1200 256 nil) (te/text-wrap-unicode-q4 "" 1200 256 nil)
+                             (te/text-wrap-unicode-q4 "one\r\ntwo\rthree\nfour" 4000 256 nil)
+                             (te/text-wrap-unicode-q4 (s/repeat "x" 300) 1000 256 nil)))
+      (w/line "bidi" (list (te/text-bidi-runs mixed) (te/text-base-dir-rtl? mixed)
+                       (te/text-bidi-runs (w/utf8 (list 1488 1489 32 49 50 51 32 1488)))
+                       (te/text-base-dir-rtl? (w/utf8 (list 1488 1489)))))
+      (w/line "carets" (list (te/text-caret-clamp mixed -5) (te/text-caret-clamp mixed 9999)
+                         (te/text-caret-right mixed 0) (te/text-caret-right mixed (fx- (len mixed) 9))
+                         (te/text-caret-left mixed (len mixed)) (te/text-word-at-offset mixed 8)
+                         (te/text-word-at-offset mixed 0) (te/text-delete-prev-grapheme flag (len flag))
+                         (te/text-selection-rects mixed lines 0 0 320 4 40 256 nil)
+                         (te/text-selection-cmds mixed lines 0 0 320 4 40 256 nil 305420031))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (view-cases) (wrap-cases) (motion-cases) (aml-cases) (text-cases))))

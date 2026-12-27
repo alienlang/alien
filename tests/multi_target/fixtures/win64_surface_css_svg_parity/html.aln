@@ -1,0 +1,189 @@
+;;; HTML5 parsing, DOM access, sanitizing and safe rendering cases for win64_surface_css_svg_parity_test.aln.
+
+(import html5 :as h)
+(import html5_ent :as ent)
+(import html5_sanitize :as san)
+(import html5_tags :as tg)
+(import result :as res)
+(import str :as s)
+(import surface_show :as w)
+(import web.html :as html)
+
+;; Quirks mode, node count and serialized form of one source, or its error.
+(def- round ((src str)) -> any
+  (match (h/html-parse src)
+    ((res/Ok doc) (list (h/htmldoc-quirks doc) (h/html-node-count doc) (h/html-serialize doc)))
+    ((res/Err e) e)))
+
+;; Every source in a list, named by position through the value itself.
+(def- rounds ((srcs (list str))) -> (list any)
+  (if (null srcs) nil (cons (round (car srcs)) (rounds (cdr srcs)))))
+
+;; Tree construction: adoption, foster parenting, templates, select, foreign content and raw text.
+(def- tree-sources () -> (list str)
+  (list
+    "<!doctype html><p>one<b>two<i>three</b>four</i>five"
+    "<b><p>text</b>more"
+    "<a href=/1>one<a href=/2>two</a>three"
+    "<button>one<button>two</button>three"
+    "<form id=a><form id=b><input name=x></form><input name=y>"
+    "<table>stray<tr><td>1<td>2<tr><td>3</table>after"
+    "<table><form><input type=hidden><tr><td>c</td></tr></form></table>"
+    "<table><caption>cap<colgroup><col span=2><col><thead><tr><th>h<tbody><tr><td>a<tfoot><tr><td>f</table>"
+    "<select><option>u<option selected>v<optgroup label=g><option>w</optgroup><hr><option>x</select>tail"
+    "<select><table><tr><td>in</td></tr></table></select>"
+    "<template><tr><td>cell</td></tr><template><li>inner</template></template><p>after"
+    "<frameset cols='20%,*'><frame src=a><frame src=b><noframes>no</noframes></frameset>"
+    "<html><head><title>T</title><body>text<frameset><frame></frameset>"
+    "<svg><script>a<b</script><circle r=1/><foreignObject><p>html<div>more</div></foreignObject><desc><b>d</b></desc></svg>"
+    "<math><mi>x</mi><annotation-xml encoding='text/html'><p>p1<p>p2</annotation-xml><mtext><div>d</div></mtext></math>"
+    "<svg><![CDATA[raw <not> a tag]]><circle/></svg><![CDATA[bogus]]>"
+    "<title>a<b>&amp;c</title><textarea rows=2>\r\nfirst\r\n&lt;b&gt;</textarea>"
+    "<script>if (a</b) { s='</p>'; }<!--<script>nested</script>--></script><p>x"
+    "<style>p > a { content: '</div>'; }</style><xmp><p>raw</p></xmp><iframe><p>f</p></iframe><noembed>n</noembed>"
+    "<plaintext><p>never a tag &amp; stays"
+    "<h1>one<h2>two<h1>three</h2>four"
+    "<ul><li>a<ul><li>b<li>c</ul><li>d</ul><dl><dt>t<dd>d<dt>t2<dd>d2</dl>"
+    "<ruby>base<rt>text<rp>(<rt>more</ruby><marquee><p>m</marquee><object><p>o</object>"
+    "<nobr>a<nobr>b</nobr>c</nobr><font color=red>f<font color=blue>g</font>h"
+    "<isindex prompt='Search me'><listing>\r\nline1\r\nline2</listing><pre>\r\npre\r\n</pre>"
+    "</p></br><p>x</p></div><br/></body>trailing<!--end-->"
+    "<body><html lang=en><body class=late id=b>merged"
+    "<head><meta charset=utf-8><link rel=stylesheet href=x.css><base href=/><noscript><p>ns</p></noscript><p>body"
+    "<caption>orphan</caption><td>orphan cell</td><col><area><param><source><track><wbr><keygen>"
+    "<details open><summary>s</summary>d</details><dialog open>dlg</dialog><picture><source srcset=a><img src=b></picture>"
+    "<input type=image src=x><image src=y><br><hr><embed><col><link><meta><param><source><track><area><base><wbr>"
+    "<div><span>unclosed"
+    ""
+    "   \r\n\t  "
+    "text only, no tags &amp; entities"
+    "<!doctype HTML PUBLIC '-//W3C//DTD HTML 4.01//EN' 'http://www.w3.org/TR/html4/strict.dtd'><p>strict"
+    "<!DOCTYPE html PUBLIC '-//W3C//DTD HTML 4.01 Transitional//EN'><p>quirks"
+    "<!doctype html SYSTEM 'about:legacy-compat'><p>legacy"
+    "<!doctype><p>force quirks"
+    "<?php echo 1 ?><!bogus comment><p a=1 a=2 B='x' c=\"y z\" d e= f=/path/to/x.html g='unclosed"))
+
+;; Tokenizer and character references, including the Windows-1252 numeric remapping.
+(def- token-sources () -> (list str)
+  (list
+    "<p>&amp;&lt;&gt;&quot;&apos;&nbsp;&copy;&eacute;&NotEqualTilde;&CounterClockwiseContourIntegral;</p>"
+    "<p>&#65;&#x41;&#X41;&#0;&#xD800;&#x110000;&#150;&#151;&#x80;&#x9f;&#13;&#10;&#x1F600;</p>"
+    "<p>&amp without semi &ampx &unknown; &#; &#x; &#zz; &;</p>"
+    "<a href='?a=1&amp=2&amp;b=3&copy=4&copyx' title=\"&#65;&eacute;\">x</a>"
+    "<p title='a\r\nb\rc'>x\r\ny\rz</p>"
+    "<DIV CLASS=MixedCase ID=Top DATA-X=1>up</DIV><svg viewBox='0 0 1 1' preserveAspectRatio='xMidYMid'><linearGradient gradientUnits=userSpaceOnUse></linearGradient></svg>"
+    "<!--a--><!--a---><!--a--!><!--><!---><!-- a -- b --><p>x"
+    "<p\ta\f=\r\n1\nb = '2'  c=3/>x</p >"
+    "<p =oops a==b 'q'=v \"d\"=w>x</p>"
+    "<a href=/x/>slash</a><div/>self<span/>x"
+    "<p>&#x00000000041;&#0000065;&#xFFFFFFFFFFFFFFFFF;&#99999999999999999999;</p>"))
+
+;; Fragment parsing in each context, serialized from the root.
+(def- fragments ((ctxs (list str))) -> (list any)
+  (if (null ctxs) nil
+    (cons (list (car ctxs)
+            (match (h/html-parse-fragment-opts "<tr><td>c</td></tr><p>p<b>b<option>o<li>l<title>t</title>" (car ctxs) (h/html-default-limits))
+              ((res/Ok doc) (list (h/html-node-count doc) (h/html-serialize doc) (h/html-inner-html doc (h/html-root-element doc))))
+              ((res/Err e) e)))
+      (fragments (cdr ctxs)))))
+
+;; Kind, tag, namespace, attributes and text of a subtree in preorder.
+(def- walk ((doc h/HtmlDoc) (id i64)) -> any
+  (cons (list id (h/html-node-kind doc id) (h/html-tag-name doc id) (h/html-namespace doc id) (h/html-attrs doc id) (h/html-text doc id))
+    (walks doc (h/html-children doc id))))
+
+;; Subtrees of each sibling.
+(def- walks ((doc h/HtmlDoc) (ids (list i64))) -> (list any)
+  (if (null ids) nil (cons (walk doc (car ids)) (walks doc (cdr ids)))))
+
+;; DOM accessors the serializer does not show, plus limits and the tag and entity tables.
+(def- dom-cases () -> str
+  (let* ((doc (w/must (h/html-parse "<!doctype html><!--c--><html lang=en><body><div id=a class='x y' data-n=7>hi <b>bold</b> bye</div><svg><circle r=2/></svg></body></html>")))
+         (root (h/html-root-element doc)) (els (h/html-elements doc)) (div (nth 3 els)) (b (nth 4 els)) (lim (h/html-limits 40 3 12 2 30)))
+    (cat (w/line "walk" (walk doc (h/html-document doc)))
+      (w/line "accessors" (list root els (h/html-descendants doc root) (h/html-children-rev doc div) (h/html-element-children doc div)
+                            (h/html-parent doc b) (h/html-prev-sibling doc b) (h/html-next-sibling doc b) (h/html-attr doc div "data-n")
+                            (h/html-attr doc div "missing") (h/html-attr-names doc div) (h/html-text-content doc div)
+                            (h/html-inner-html doc div) (h/html-outer-html doc b) (h/html-node? doc -1) (h/html-node? doc 999999)
+                            (h/html-tag-name doc -1) (h/html-children doc -1) (h/html-doc-src doc) (h/html-doc-strs doc)
+                            (h/html-doc-ctags doc) (h/html-tag-id-of doc "div") (h/html-tag-id-of doc "custom-thing")))
+      (w/line "limits" (list (h/html-parse-opts "<p>this input is longer than forty bytes for sure" lim)
+                         (h/html-parse-opts "<div><div><div><div>x" (h/html-limits 10000 3 100 10 10000))
+                         (h/html-parse-opts "<p>a<p>b<p>c<p>d<p>e<p>f<p>g" (h/html-limits 10000 100 8 10 10000))
+                         (h/html-parse-opts "<p a=1 b=2 c=3 d=4>x" (h/html-limits 10000 100 100 2 10000))
+                         (h/html-serialize-opts doc lim) (h/html-limits -5 0 0 -1 -9) (h/html-default-limits)))
+      (w/line "serialized reparse" (match (h/html-parse-serialized (w/must (h/html-serialize doc))) ((res/Ok d) (h/html-serialize d)) ((res/Err e) e)))
+      (w/check "serialize is a fixpoint"
+        (w/must (h/html-serialize (w/must (h/html-parse (w/must (h/html-serialize doc)))))) (w/must (h/html-serialize doc)))
+      (w/line "tag table" (list (tg/tag-count) (tg/html-tag-id "div" 0 3) (tg/html-tag-id "DIV" 0 3) (tg/html-tag-id "nope" 0 4)
+                             (tg/html-tag-name 1) (tg/html-tag-name (tg/tag-count)) (tg/html-svg-tag-case "lineargradient")
+                             (tg/html-foreign-attr-case "viewbox" t) (tg/html-tag-props (tg/html-tag-id "br" 0 2))))
+      (w/line "entities" (list (ent/html-decode-refs "&amp;&eacute;&#x1F600;&unknown;&#150;" 0 37 t)
+                           (ent/html-decode-refs "&amp;&eacute;" 0 13 nil) (ent/html-ref-needs-decode? "plain" 0 5)
+                           (ent/html-ref-needs-decode? "a&amp;b" 0 7))))))
+
+;; Sanitizer inputs, custom options and URL checks.
+(def- sanitize-cases () -> str
+  (let ((bad (cat "<p onclick=steal()>hi <script>alert(1)</script><style>x{}</style>"
+               "<a href='javascript:alert(1)'>j</a><a href=' JaVaScRiPt&#58;alert(1)'>k</a>"
+               "<a href='https://example.org/?a=1&b=2' title='\"t\"'>ok</a><a href='//evil.example/x'>proto</a>"
+               "<img src=x onerror=alert(1) alt='a<b'><svg><animate onbegin=alert(1)></svg><math><mtext><script>s</script></mtext></math>"
+               "<!-- comment --><iframe srcdoc='<script>1</script>'></iframe><form action=data:text/html,x><input></form>"
+               "<div style='color:red' class=keep id=keep data-x=drop><b>bold</b></div><unknown-tag>u</unknown-tag>"
+               "<a href='mailto:a@example.org'>m</a><a href='#frag'>f</a><a href='vbscript:x'>v</a><a href='data:image/png;base64,AAAA'>d</a>"))
+        (mine (san/sanitize-opts (list "p" "a" "b") (list "href" "class") (list "https") t)))
+    (cat (w/line "sanitized" (san/html-sanitize bad))
+      (w/line "sanitized mine" (san/html-sanitize-opts bad mine))
+      (w/line "sanitized no verify" (san/html-sanitize-opts bad (san/sanitize-opts-with-verify (san/sanitize-default-opts) nil)))
+      (w/line "sanitized limits" (san/html-sanitize-opts bad (san/sanitize-opts-with-limits (san/sanitize-default-opts) (h/html-limits 30 10 100 10 1000))))
+      (w/line "url safe" (urls (list "https://x.example" "http://x" "javascript:x" " javascript:x" "java\tscript:x" "/local" "#f" "?q=1"
+                                 "//x.example" "mailto:a@b" "data:text/html,x" "HTTPS://X" "" "a/b:c" "./x" "../x")))
+      (w/check "sanitize drops script" (s/contains (w/must (san/html-sanitize bad)) "alert") nil))))
+
+;; Whether each URL survives the default schemes.
+(def- urls ((xs (list str))) -> (list any)
+  (if (null xs) nil
+    (cons (list (car xs) (san/html-url-safe? (car xs) (map "http" t "https" t "mailto" t))) (urls (cdr xs)))))
+
+;; Safe rendering from the closed AST and from the builder, forms and JSON scripts included.
+(def- render-cases () -> str
+  (let* ((tree (html/h-el 'div (list (html/AAttr 'class "a\"b") (html/AData "n" "7") (html/AAria "label" "<x>") (html/ABool 'hidden t) (html/ABool 'open nil))
+                 (list (html/h-text "a<b>&\"'\r\n") (html/h-el 'a (list (html/AUrl 'href "javascript:alert(1)")) (list (html/h-text "bad")))
+                   (html/h-el 'a (list (html/AUrl 'href "https://example.org/?a=1&b=<2>")) (list (html/h-text "ok")))
+                   (html/h-el 'br nil nil) (html/h-el 'img (list (html/AUrl 'src "/x.png") (html/AAttr 'alt "p")) nil)
+                   (html/h-frag (list (html/h-json-script "data" "{\"x\":\"</script><b>&\"}") (html/h-text "end"))))))
+         (b0 (html/html-sb-doctype (html/html-builder-new)))
+         (b1 (html/html-sb-form-open b0 "/go?a=1&b=2" "post" "tok\"en"))
+         (b2 (html/html-sb-form-label b1 "name" "Your <name>"))
+         (b3 (html/html-sb-form-input b2 "text" "name" "a\"b" t))
+         (b4 (html/html-sb-form-textarea b3 "bio" "l1\r\n</textarea>"))
+         (b5 (html/html-sb-form-err b4 "bad <input>"))
+         (built (html/html-sb-finish (html/html-sb-close (html/html-sb-form-submit b5 "Send & go")))))
+    (cat (w/check "escape text known" (html/html-escape-text "a<b>&\"'") "a&lt;b&gt;&amp;&quot;&#x27;")
+      (w/line "escapes" (list (html/html-escape-attr "a\"<'>&\r\n`=/") (html/html-escape-text (cat "caf" (w/utf8 (list 233 128512)) "<"))
+                          (html/html-escape-json-script "{\"a\":\"</script>\"}") (html/html-escape-json-script "not json at all {{{")
+                          (html/html-safe-url "javascript:x") (html/html-safe-url "/ok?x=1&y=2") (html/html-safe-url "//host/x")
+                          (html/html-safe-url "https://example.org/a b")))
+      (w/line "tree" (html/html-render tree))
+      (w/line "builder" (list (html/safehtml-bytes built) (html/safehtml-byte-len built) (html/safehtml-part-count built)))
+      (w/line "allowed" (list (html/html-tag-allowed-p 'div) (html/html-tag-allowed-p 'script) (html/html-void-tag-p 'br)
+                          (html/html-void-tag-p 'div) (html/html-attr-allowed-p 'class) (html/html-attr-allowed-p 'onclick)
+                          (html/html-url-attr-p 'href) (html/html-nonce-valid-p "abcDEF123-_") (html/html-nonce-valid-p "a b")
+                          (html/html-render (html/h-el 'script nil (list (html/h-text "alert(1)"))))))
+      (w/line "builder limit" (html/html-sb-finish-checked
+                            (html/html-sb-text (html/html-sb-end-open (html/html-sb-open (html/html-builder-new-with-limit 16) 'div))
+                              (s/repeat "0123456789" 10)))))))
+
+;; Long and deep generated documents, where the arena has to grow.
+(def- big-cases () -> str
+  (let* ((rows (s/repeat "<tr><td class=c>cell &amp; value<td>12345<td><a href=/item/x>link</a>" 900))
+         (deep (cat (s/repeat "<div class=d>" 300) "core" (s/repeat "</div>" 300)))
+         (text (s/repeat "words &eacute; and <b>bold</b> " 2000)))
+    (w/line "generated" (rounds (list (cat "<!doctype html><table>" rows "</table>") deep (cat "<p>" text))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (w/line "trees" (rounds (tree-sources))) (w/line "tokens" (rounds (token-sources)))
+              (w/line "fragments" (fragments (list "body" "div" "table" "tbody" "tr" "select" "title" "textarea" "script" "style"
+                                                "template" "svg" "math" "plaintext" "unknown-context" "caption" "colgroup")))
+              (dom-cases) (sanitize-cases) (render-cases) (big-cases))))
