@@ -58,7 +58,8 @@
                (4 (app/mvcruntimehandle-with-maintenance r (spawn deaf-care nil)))
                (else r)))
          ((fw (? (pid appu/FlagWatchCmd))) (if (fx= who 1) (spawn deaf-flag nil) nil))
-         ((sw (? (pid appu/SigWatchCmd))) (if (fx= who 2) (spawn deaf-signal nil) nil)))
+         ((sw (? (pid appu/SigWatchCmd))) (if (fx= who 2) (spawn deaf-signal nil) nil))
+         (_held (if (fx= who 5) (proxy/drain-enter-req (app/mvc-runtime-drain-coord r)) nil)))
     (match (appu/execute-drain-stop r1 (appu/mvcunifiedhandle-uh h) fw sw (lambda ((_dl i64)) -> bool t) 1000)
       ((trc/ShutdownGraceful) t) (_ nil))))
 
@@ -69,4 +70,5 @@
   (check "the watcher of signals does not end" (not (graceful 2)))
   (check "the supervisor of jobs does not end" (not (graceful 3)))
   (check "the actor for maintenance does not end" (not (graceful 4)))
+  (check "a request that never ends" (not (graceful 5)))
   42)

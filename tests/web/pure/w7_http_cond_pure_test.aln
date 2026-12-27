@@ -23,6 +23,7 @@
        (chk "OWS, case and exact 1.000" (equal (chosen (list " GZIP ; Q=1.000 \t, deflate;q=0.9")) "gzip"))
        (chk "lowest alias weight across fields; q=0 and q=0. override wildcard"
          (equal (chosen (list "gzip,*" "X-GZIP;q=0." "br;q=0,zstd;q=0")) "deflate"))
+       (chk "a later higher weight does not revive a refused coding" (equal (chosen (list "gzip;q=0" "gzip")) "identity"))
        (chk "malformed weight excludes the named coding even under wildcard"
          (equal (chosen (list "br;q=1.001,zstd;q=1.0000,gzip;level=5,deflate;q=1.,*")) "deflate"))
        (chk "explicit, implicit and refused identity" (and (equal (chosen (list "gzip;q=0.001")) "gzip")

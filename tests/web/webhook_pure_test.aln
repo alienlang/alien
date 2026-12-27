@@ -422,6 +422,9 @@
          (http-only (wh/make-ssrfpolicy t (list 80 443) nil 0 nil))
          (loop-only (wh/make-ssrfpolicy nil (list 443) nil 0 t)))
     (and (chk "extra-block-v4" (not (ip-allowed-p v4-block "8.8.8.8")))
+         (chk "second denylist entry applies"
+              (not (ip-allowed-p (wh/make-ssrfpolicy nil (list 443)
+                     (list (must-cidr "1.1.1.0/24") (must-cidr "8.8.8.0/24")) 0 nil) "::ffff:8.8.8.8")))
          (chk "extra-block-v4-other" (ip-allowed-p v4-block "8.8.4.4"))
          (chk "extra-block-mapped-by-v4" (not (ip-allowed-p v4-block "::ffff:8.8.8.8")))
          (chk "extra-block-mapped-by-v6" (not (ip-allowed-p v6-block "::ffff:8.8.8.8")))

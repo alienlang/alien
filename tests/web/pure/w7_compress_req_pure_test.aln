@@ -140,5 +140,13 @@
 (def main () -> str
   (let ((small (checked-plan (small-cfg 64))) (default (checked-plan (dec/req-decode-cfg-default))))
     (if (and (chk "reject unsafe cap below the floor" (match (dec/req-decode-cfg-validate (small-cfg 63)) ((res/Err _) t) (_ nil)))
+             (chk "ratio and caps are bounded" (and (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 128 64 1025 0 (list (hc/CodingGzip)) 8388608)) ((res/Err _) t) (_ nil))
+                    (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 128 64 1024 0 (list (hc/CodingGzip)) 8388608)) ((res/Ok _) t) (_ nil))))
+             (chk "input and output caps at their borders"
+                  (and (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 1048576 4194304 1 0 (list (hc/CodingGzip)) 8388608)) ((res/Ok _) t) (_ nil))
+                       (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 1048577 4194304 1 0 (list (hc/CodingGzip)) 8388608)) ((res/Err _) t) (_ nil))
+                       (match (dec/req-decode-cfg-validate (dec/make-reqdecodecfg 1048576 4194305 1 0 (list (hc/CodingGzip)) 8388608)) ((res/Err _) t) (_ nil))))
+             (chk "a known coding outside the allow set is 415"
+                  (reject-p (decode (checked-plan (dec/make-reqdecodecfg 128 64 1 0 (list (hc/CodingGzip)) 8388608)) "zstd" "x") 415 "unsupported"))
              (test-flush-blocks default) (test-data-block-budget small) (test-zstd small) (test-rewrite small) (test-codings small))
       "PASS w7_compress_req_pure_test" (error "FAIL w7_compress_req_pure_test"))))

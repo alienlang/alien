@@ -161,7 +161,11 @@
                 ((cc/CompressSkip (cc/SkipFloor) eligible) (not eligible))
                 (_ nil)))
          (chk "legacy sensitivity remains the floor" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Set-Cookie" "x=1")))
-         (chk "no-transform is never overridden" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Cache-Control" "PUBLIC, NO-TRANSFORM"))))))
+         (chk "no-transform is never overridden" (cc/compress-floor-blocked-p g env (wt/resp-with-header r "Cache-Control" "PUBLIC, NO-TRANSFORM")))
+         (chk "never and HTML policies" (let ((html (wt/make-webresp 200 (list (cons "content-type" "text/html")) nil (wt/RespBytes (b/repeat-byte 65 1024)) nil)))
+           (and (match (cc/compress-decide p (cc/CompressNever) g env r) ((cc/CompressSkip _ _) t) (_ nil))
+                (match (cc/compress-decide p (cc/CompressPublic "public") g env html) ((cc/CompressApply _) t) (_ nil))
+                (match (cc/compress-decide p (cc/CompressExplicitOptInNoSecrets "audited") g env html) ((cc/CompressSkip _ _) t) (_ nil))))))))
 
 ;; Construct one encoder for a literal route, optionally certifying its metadata.
 (def- encoder-with-plan ((p cc/CompressPlan) (policy cc/CompressPolicy) (cert bool) (gen (? hc/EtagGen))) -> cmp/CompressEncoder
@@ -210,7 +214,17 @@
          (chk "startup recheck uses the actual session keys and filter"
            (and (match (cmp/compress-encoder-validate-routes ne (list key) (list key) nil) ((res/Err _) t) (_ nil))
                 (match (cmp/compress-encoder-validate-routes ne (list key) nil t) ((res/Err _) t) (_ nil))))
+         (chk "a 304 has no body and keeps its validators" (and (match (wt/webresp-body h304) ((wt/RespEmpty) t) (_ nil))
+                (equal (hd h304 "etag") "W/\"x\"") (equal (hd h304 "vary") "Accept-Encoding")))
+         (chk "extra-blocked selection does not encode"
+              (null (hd (cmp/compress-result-apply (cmp/compress-select weaken nil t get (wt/make-reqenv 0 0 "" nil "" "") r) r) "content-encoding")))
          (chk "untagged present resource" (fx= (wt/webresp-status untagged) 304))
+         (chk "cookie header prevents 304"
+              (fx= (wt/webresp-status (selection weaken nil (req "GET" "/a" (list inm) (wt/ReqEmpty))
+                     (wt/resp-with-header (wt/resp-with-header (wt/resp-text 200 body) "etag" "\"x\"") "Set-Cookie" "x=1"))) 200))
+         (chk "304 keeps cache control"
+              (equal (hd (selection weaken nil (req "GET" "/a" (list inm) (wt/ReqEmpty))
+                            (wt/resp-with-header r "Cache-Control" "max-age=7")) "cache-control") "max-age=7"))
          (chk "cookie trailer prevents 304" (fx= (wt/webresp-status (selection weaken nil (req "GET" "/a" (list inm) (wt/ReqEmpty)) cookie)) 200))
          (chk "412 retains cache directives and trailer cookies" (and (fx= (wt/webresp-status failed) 412)
            (equal (hd failed "cache-control") "private, no-store") (equal (wt/webresp-trailers failed) (wt/webresp-trailers cookie))
