@@ -47,6 +47,9 @@
   ;; Return the ampk_model offset lp on LP64 targets or ilp on Wasm32.
   (def- moff ((tb TkBufs) (lp i64) (ilp i64)) -> i64 (if (TkBufs-is32 tb) ilp lp))
 
+  ;; Offset of role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH] in the pinned model layouts.
+  (def- scratch-offset ((tb TkBufs)) -> i64 (moff tb 2272 2184))
+
   ;; Run ampk_tokenize on the bound model. Its size_t length needs one declaration per target, so each entry
   ;; point supplies tok-fn.
   (def- x-tok ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)
@@ -165,6 +168,66 @@
   (def- write-str-raw ((dst int) (s str) (i i64) (n i64)) -> i64 !ffi
     (if (fx>= i n) 0 (progn (ffi-write-u8 dst i (byte s i)) (write-str-raw dst s (fx+ i 1) n))))
 
+  ;; Check the exact public error and require the caller's output words to survive the refusal.
+  (def- tok-refuses ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)
+                     (text int) (n i64) (flags i64) (out int) (cap i64) (code i64) (message str)) -> bool !ffi
+    (let* ((count (TkBufs-gn tb)) (word (TkBufs-gout tb)) (err (TkBufs-err tb)))
+      (ffi-write-i32 count 0 -777)
+      (ffi-write-i32 word 0 305419896)
+      (write-ptr tb err (moff tb 8 4) 0)
+      (let* ((rc (x-tok tok-fn tb text n flags out cap count))
+             (msg (read-ptr tb err (moff tb 8 4))))
+        (and (fx= rc code) (fx= (ffi-read-i32 err 0) code) (not (= msg 0))
+             (equal (ffi-read-cstr msg 256) message) (fx= (ffi-read-i32 count 0) -777)
+             (fx= (ffi-read-i32 word 0) 305419896)))))
+
+  ;; Both buffer orders must encode successfully when the intervals touch at an endpoint.
+  (def- tok-adjacent ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)
+                      (text int) (out int)) -> bool !ffi
+    (let ((n (TkBufs-gn tb)))
+      (ffi-write-i32 n 0 -777)
+      (ffi-write-i32 out 0 -777)
+      (ffi-write-u8 text 0 97)
+      (and (fx= (x-tok tok-fn tb text 1 0 out 1 n) 0) (fx= (ffi-read-i32 n 0) 1)
+           (fx= (ffi-read-i32 out 0) 97) (fx= (ffi-read-u8 text 0) 97))))
+
+  ;; Disable scratch during refusals so a missed guard cannot enter the encoder.
+  (def- run-overlap-checks ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)) -> bool !ffi
+    (let* ((m (TkBufs-model tb)) (slot (scratch-offset tb)) (scratch (read-ptr tb m slot))
+           (out (TkBufs-gout tb)) (p4 (ffi-ptr-add out 4)) (p8 (ffi-ptr-add out 8))
+           (why "tokenize text and out buffers overlap"))
+      (write-ptr tb m slot 0)
+      (let ((refused
+              (and (tok-refuses tok-fn tb out 4 0 out 1 1 why)
+                   (tok-refuses tok-fn tb p4 8 0 out 2 1 why) ; output starts before text
+                   (tok-refuses tok-fn tb out 8 0 p4 2 1 why) ; output ends after text
+                   (tok-refuses tok-fn tb out 12 0 p4 1 1 why) ; output inside text
+                   (tok-refuses tok-fn tb p4 4 0 out 3 1 why) ; output surrounds text
+                   (tok-refuses tok-fn tb (ffi-ptr-add out 3) 4 0 out 1 1 why) ; fourth byte overlaps
+                   ;; cap fits on Wasm32, but the output end exceeds UINTPTR_MAX.
+                   (or (not (TkBufs-is32 tb))
+                       (tok-refuses tok-fn tb p4 4 0 p8 1073741823 1 why)))))
+        (write-ptr tb m slot scratch)
+        (and refused (tok-adjacent tok-fn tb p4 out)
+             (tok-adjacent tok-fn tb (ffi-ptr-add out 3) p4)))))
+
+  ;; Reject malformed requests in API order, including conflicts between two invalid arguments.
+  (def- run-arg-checks ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)) -> bool !ffi
+    (let* ((text (TkBufs-gbig tb)) (out (TkBufs-gout tb)) (m (TkBufs-model tb))
+           (bounds (and (tok-refuses tok-fn tb 0 1 2 0 1 1 "unknown tokenize flags")
+                        (tok-refuses tok-fn tb 0 1 0 0 1 1 "null text")
+                        (tok-refuses tok-fn tb text 65537 0 out -1 1 "invalid output buffer")
+                        (tok-refuses tok-fn tb text 65537 0 0 1 1 "invalid output buffer")
+                        (tok-refuses tok-fn tb text 65537 0 out 1 1 "tokenize input exceeds 65536 bytes")
+                        (run-overlap-checks tok-fn tb)
+                        (or (not (TkBufs-is32 tb))
+                            (tok-refuses tok-fn tb text 1 0 out 1073741824 1 "tokenize output capacity overflow"))))
+           (saved (ffi-read-u32 m 24)))
+      (ffi-write-i32 m 24 0)
+      (let ((unsupported (tok-refuses tok-fn tb text 65537 0 out 1 4 "model lacks an encoding tokenizer")))
+        (ffi-write-i32 m 24 saved)
+        (and bounds unsupported))))
+
   ;; Worst-case 65,536-byte BPE stress, 65,537-byte/overlap/32-bit-cap/tight-cap rejection, & post-error trie immutability.
   (def- run-stress-64k ((tok-fn (fn (int int i64 i64 int i64 int int) i64 !ffi)) (tb TkBufs)) -> bool !ffi
     (let ((gout (TkBufs-gout tb)) (gbig (TkBufs-gbig tb)) (gov (TkBufs-gov tb)) (gn (TkBufs-gn tb)))
@@ -269,7 +332,7 @@
     (let ((m (TkBufs-model tb)))
       (x-build-idx (ffi-ptr-add m 976) (TkBufs-vidx tb) (k-vidx-n))
       (ffi-write-i32 m 24 1)
-      (write-ptr tb m (moff tb 2272 2184) (TkBufs-scratch tb))
+      (write-ptr tb m (scratch-offset tb) (TkBufs-scratch tb))
       (ffi-write-u64 m (moff tb 2384 2288) (k-scratch-n))
       (if (= (read-ptr tb m (moff tb 1072 1068)) 0) 0 1)))
 
@@ -327,7 +390,9 @@
                       ((fx= p3 -2) (cons 2 tot))
                       ((fx< p3 0) (cons 1 tot))
                       ((and (fx= mi 0) (not stress-done))
-                       (if (run-stress-64k tok-fn tb)
+                       (if (and (if (run-arg-checks tok-fn tb) t
+                                  (progn (x-puts 2 "[FAIL] tok_harness tokenize argument checks\n") nil))
+                                (run-stress-64k tok-fn tb))
                          (run-models tok-fn tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) t)
                          (cons 1 tot)))
                       (t (run-models tok-fn tb buf nlen p3 (fx+ mi 1) n-models (fx+ tot n-cases) stress-done))))))))))))

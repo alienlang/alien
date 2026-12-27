@@ -24,11 +24,14 @@ _Static_assert(sizeof(ampk_tok_e9_desc) == 80u && offsetof(ampk_tok_e9_desc, fam
                offsetof(ampk_tok_e9_desc, out_cap) == 76u, "ampk_tok_e9_desc ABI layout mismatch");
 _Static_assert(sizeof(ampk_trie_node) == 16u && sizeof(((ampk_tok_info *)0)->byte_tok) == 1024u &&
                AMPK_TOKENIZER_INPUT_CAP == 65536u && AMPK_TOKENIZER_SCRATCH_BYTES == 1572864u &&
-               AMPK_META_PREFIX_BYTES == 512u, "tokenizer ABI constant mismatch");
+               AMPK_META_PREFIX_BYTES == 512u && AMPK_TOK_PARSE_SPECIAL == 1u &&
+               SIZE_MAX == UINTPTR_MAX, "tokenizer ABI constant mismatch");
 
 /* Section 7.8. Lean-verified pre-tokenizer piece scanner in ampk_view_s.aln (hidden definition). */
 AMPK_INTERNAL int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, const uint8_t *r_base,
                                       int64_t r_len, int64_t family);
+AMPK_INTERNAL int64_t ampk_view_tokenize_args(uint64_t text, uint64_t size, int64_t flags, uint64_t out,
+                                            int64_t cap, int64_t family, int64_t ranges, uint64_t address_max);
 /* Validation, vocab index, trie scan and BPE leaves in ml_mobile_tok_native.aln (hidden definitions). */
 int64_t ampk_tok_e9_validate(const uint8_t *meta, int64_t meta_len, const uint8_t *sec, int64_t sec_len,
                              uint8_t *rank_bmp, int64_t rank_bmp_len, uint8_t *trie_mem, int64_t trie_len,
@@ -168,19 +171,13 @@ static int tokenize_pass(const ampk_tok_info *tok, ampk_tok_e9_desc *d, uint8_t 
 
 int ampk_tokenize(ampk_model *m, const uint8_t *text, size_t len, uint32_t flags, int32_t *out, int32_t cap,
                   int32_t *out_n, ampk_err *e) {
+    static const char *const errors[] = {NULL, "unknown tokenize flags", "null text", "invalid output buffer",
+        "model lacks an encoding tokenizer", "tokenize input exceeds 65536 bytes",
+        "tokenize output capacity overflow", "tokenize text and out buffers overlap"};
     if (!m || !out_n) return tok_arg(e, "null model or out_n");
-    if ((flags & ~AMPK_TOK_PARSE_SPECIAL) != 0u) return tok_arg(e, "unknown tokenize flags");
-    if (len > 0u && !text) return tok_arg(e, "null text");
-    if (cap < 0 || (cap > 0 && !out)) return tok_arg(e, "invalid output buffer");
-    if (!m->has_tok || !m->tok.family || m->tok.family > 3u || !m->tok.ranges)
-        return tok_err(e, AMPK_ERR_UNSUPPORTED, "model lacks an encoding tokenizer");
-    if (len > AMPK_TOKENIZER_INPUT_CAP) return tok_arg(e, "tokenize input exceeds 65536 bytes");
-    if (len > 0u && cap > 0) {
-        if ((size_t)cap > SIZE_MAX / sizeof(int32_t) || (size_t)cap > UINTPTR_MAX / sizeof(int32_t))
-            return tok_arg(e, "tokenize output capacity overflow");
-        uintptr_t ts = (uintptr_t)text, te = ts + len, os = (uintptr_t)out, oe = os + (size_t)cap * sizeof(int32_t);
-        if (te < ts || oe < os || (ts < oe && os < te)) return tok_arg(e, "tokenize text and out buffers overlap");
-    }
+    int64_t rc = ampk_view_tokenize_args((uintptr_t)text, len, flags, (uintptr_t)out, cap,
+                                       m->has_tok ? m->tok.family : 0u, m->tok.ranges, UINTPTR_MAX);
+    if (rc) return tok_err(e, rc == 4 ? AMPK_ERR_UNSUPPORTED : AMPK_ERR_ARG, errors[rc]);
     uint8_t *scratch = m->role_ptr[AMPK_ROLE_TOKENIZER_SCRATCH];
     if (!scratch || m->role_size[AMPK_ROLE_TOKENIZER_SCRATCH] < AMPK_TOKENIZER_SCRATCH_BYTES)
         return tok_err(e, AMPK_ERR_BACKEND, "tokenizer scratch unavailable");

@@ -544,10 +544,33 @@
           (set! rec (+ rec 12))))
       (return 0))))
 
+;; Check the tokenizer request before entering the piece scanner or writing caller output.
+(def xa-mlm-tokenize-args-src ()
+  '(;; Return zero or the public adapter's error index. The caller supplies its uintptr_t ceiling.
+    (def ampk_view_tokenize_args ((text u64) (size u64) (flags i64) (out u64) (cap i64)
+                                  (family i64) (ranges i64) (address_max u64)) -> i64
+      (if (u> flags 1) (return 1))
+      (if (and (!= size 0) (= text 0)) (return 2))
+      (if (or (< cap 0) (and (> cap 0) (= out 0))) (return 3))
+      (if (or (= family 0) (> family 3) (= ranges 0)) (return 4))
+      (if (u> size 65536) (return 5))
+      (if (and (!= size 0) (> cap 0))
+        (progn
+          (if (u> cap (shr address_max 2)) (return 6))
+          (let ((out-bytes i64 (shl cap 2)))
+            (if (or (u> size (- address_max text)) (u> out-bytes (- address_max out))
+                    (and (u< text (+ out out-bytes)) (u< out (+ text size))))
+              (return 7)))))
+      (return 0))))
+
+;; Build the tokenizer checks and scanner together for isolated component links.
+(def xa-mlm-tokenize-view-src ()
+  (append (xa-mlm-piece-src) (xa-mlm-tokenize-args-src)))
+
 ;; Standalone validators and execution do not have an open driver to supply the variable META tail.
 (def xa-mlm-view-core-src ()
   (append (xa-mlm-geometry-src) (xa-mlm-tensors-src) (xa-mlm-memory-src) (xa-mlm-plan-src)
-          (xa-mlm-meta-src) (xa-mlm-prefix-src) (xa-mlm-scratch-src) (xa-mlm-piece-src)))
+          (xa-mlm-meta-src) (xa-mlm-prefix-src) (xa-mlm-scratch-src) (xa-mlm-tokenize-view-src)))
 
 ;; Native and Wasm open drivers also validate the variable META tail supplied by their reader.
 (def xa-mlm-view-src ()

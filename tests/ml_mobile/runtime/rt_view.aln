@@ -34,6 +34,57 @@
 ;; Family 1/2/3 literal piece lengths in bytes, before BPE merges can hide a wrong boundary.
 (extern-c piece "ampk_view_piece" ((s c-ptr) (n i64) (r c-ptr) (bytes i64) (family i64)) -> i64)
 
+;; The argument leaf takes integer addresses and never dereferences them.
+(extern-c tokenize-args "ampk_view_tokenize_args" ((text u64) (size u64) (flags i64) (out u64)
+                                                   (cap i64) (family i64) (ranges i64) (address-max u64)) -> i64)
+
+;; Pin preflight status and precedence, including empty intervals and the last valid input size.
+(def- tokenize-arg-status ((max-address int)) -> bool !ffi
+  (and (fx= (tokenize-args 0 1 2 0 -1 0 0 max-address) 1)
+       (fx= (tokenize-args 100 4 2147483648 200 1 1 1 max-address) 1)
+       (fx= (tokenize-args 0 1 0 0 1 1 1 max-address) 2)
+       (fx= (tokenize-args 0 0 1 0 0 1 1 max-address) 0)
+       (fx= (tokenize-args 100 4 0 200 -1 1 1 max-address) 3)
+       (fx= (tokenize-args 100 4 0 0 1 1 1 max-address) 3)
+       (fx= (tokenize-args 100 65537 0 200 1 0 1 max-address) 4)
+       (fx= (tokenize-args 100 4 0 200 1 4 1 max-address) 4)
+       (fx= (tokenize-args 100 4 0 200 1 4294967295 1 max-address) 4)
+       (fx= (tokenize-args 100 4 0 200 1 1 0 max-address) 4)
+       (fx= (tokenize-args 100 65537 0 100 1 1 1 max-address) 5)
+       (fx= (tokenize-args 100 65536 1 65636 1 3 1 max-address) 0)
+       (fx= (tokenize-args 100 4 0 100 0 1 1 max-address) 0)
+       (fx= (tokenize-args 100 0 0 100 1 1 1 max-address) 0)))
+
+;; Exercise both orders of partial overlap, containment, exact alias, adjacency and a one-byte gap.
+(def- tokenize-arg-intervals ((max-address int)) -> bool !ffi
+  (and (fx= (tokenize-args 100 8 0 96 2 1 1 max-address) 7)
+       (fx= (tokenize-args 100 8 0 104 2 1 1 max-address) 7)
+       (fx= (tokenize-args 100 12 0 104 1 1 1 max-address) 7)
+       (fx= (tokenize-args 100 4 0 96 3 1 1 max-address) 7)
+       (fx= (tokenize-args 103 4 0 100 1 1 1 max-address) 7) ; The last byte of the i32 slot overlaps.
+       (fx= (tokenize-args 100 4 0 100 1 1 1 max-address) 7)
+       (fx= (tokenize-args 100 8 0 96 1 1 1 max-address) 0)
+       (fx= (tokenize-args 100 8 0 108 1 1 1 max-address) 0)
+       (fx= (tokenize-args 101 8 0 96 1 1 1 max-address) 0)))
+
+;; Use ceiling-relative addresses and the last whole i32 capacity for each address width.
+(def- tokenize-arg-bounds ((max-address int) (max-cap int)) -> bool !ffi
+  (let ((fits (u64- max-address 4)) (wraps (u64- max-address 3)) (too-many (+ max-cap 1)))
+    (and (fx= (tokenize-args fits 4 0 100 1 1 1 max-address) 0)
+         (fx= (tokenize-args wraps 4 0 100 1 1 1 max-address) 7)
+         (fx= (tokenize-args 100 4 0 fits 1 1 1 max-address) 0)
+         (fx= (tokenize-args 100 4 0 wraps 1 1 1 max-address) 7)
+         (fx= (tokenize-args 1 2 0 3 max-cap 1 1 max-address) 0)
+         (fx= (tokenize-args 1 2 0 4 max-cap 1 1 max-address) 7)
+         (fx= (tokenize-args 1 2 0 3 too-many 1 1 max-address) 6)
+         (fx= (tokenize-args 0 0 0 wraps too-many 1 1 max-address) 0)
+         (fx= (tokenize-args wraps 4 0 0 0 1 1 max-address) 0))))
+
+;; Replay the same expectations with both C address ceilings, independently of the host ABI.
+(def- tokenize-arg-limits ((max-address int) (max-cap int)) -> bool !ffi
+  (and (tokenize-arg-status max-address) (tokenize-arg-intervals max-address)
+       (tokenize-arg-bounds max-address max-cap)))
+
 ;; Compare every cut, including suffixes following invalid UTF-8. Each match proves forward progress.
 (def- cuts ((p int) (n i64) (r int) (bytes i64) (family i64) (pieces (list str))) -> bool !ffi
   (if (null pieces) (fx= n 0)
@@ -330,6 +381,8 @@
     (cond
       ((not (piece-limits args)) (print "view oracle mismatch") 1)
       (args 0)
-      ((and (tail-limits) (scratch-limits) (work-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
+      ((and (tokenize-arg-limits 4294967295 1073741823)
+            (tokenize-arg-limits 18446744073709551615 4611686018427387903)
+            (tail-limits) (scratch-limits) (work-limits) (memory-limits) (limits) (records) (fuzz 100000 13849))
        (print "view oracle passed") 0)
       (t (print "view oracle mismatch") 1))))
