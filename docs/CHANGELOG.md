@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The CLAP adapter uses Typed Alien-S for event scheduling, note-off drain, and batch transitions.
+
 - Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.
   The Wasm engines grew 1.5% to 1.8% gzipped, and a small full turn took about 3% longer.
 

@@ -231,11 +231,11 @@
     "}\n"))
 
 ;; Build and run the CLAP atomic note-batching regression under RT-interpose, UBSan trap, and Valgrind.
-(def- run-atomic-batch-suite ((clang str) (root str) (tmp str) (k3 str) (leaf-obj str) (plg-obj str) (iso-so str)) -> i64 (!io !fs !fs-ro !exec)
+(def- run-atomic-batch-suite ((clang str) (root str) (tmp str) (k3 str) (leaf-obj str) (plg-obj str) (clap-obj str) (iso-so str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (src (sh/path-join tmp "clap_atomic_batch_test.c"))
          (_w (write-file src (clap-atomic-batch-source)))
-         (srcs (list leaf-obj plg-obj
+         (srcs (list leaf-obj plg-obj clap-obj
                      (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                      (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                      src k3))
@@ -453,6 +453,20 @@
         (if (fx= (at r 0) 0)
           obj
           (progn (print-err (cat "[FAIL] compile adsp_native_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
+
+;; Compile the CLAP adapter's own leaves the same way, with the header its C includes. The CLAP
+;; suites cover the leaves themselves; here the object only has to link into the plugin and driver.
+(def- compile-clap-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
+  (let ((tgt (host-alien-target)))
+    (if (equal tgt "")
+      nil
+      (let* ((obj (sh/path-join tmp "adsp_clap_leaf_s.o"))
+             (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                                   "--target" tgt "--file" (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
+                                   "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_clap_leaf_s.h")) "")))
+        (if (fx= (at r 0) 0)
+          obj
+          (progn (print-err (cat "[FAIL] compile adsp_clap_leaf_s.aln:\n" (at r 1) (at r 2))) nil))))))
 
 ;; True iff every `adsp_s_plg_` line in `readelf -sW` carries `HIDDEN` and zero `DEFAULT` (count == 25).
 (def- plg-syms-hidden-p ((lines (list str)) (seen i64)) -> bool
@@ -2017,11 +2031,11 @@
 ;; Build both the loadable CLAP `.so` plugin (NO version script: `--hidden` alone seals `.dynsym` & PLT!)
 ;; and the Pure-Alien test driver binary, then run under optional `LD_PRELOAD`.
 (def- build-and-run-mode ((clang str) (root str) (tmp str) (k1 str) (k3 str) (k5 str) (bsrc str) (drv-obj str)
-                          (leaf-obj str) (plg-obj str) (xtra (list str)) (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
+                          (leaf-obj str) (plg-obj str) (clap-obj str) (xtra (list str)) (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (clap-so (sh/path-join tmp (cat "libadsp_clap_" tag ".so")))
          (bin (sh/path-join tmp (cat "plugin_shim_" tag)))
-         (so-srcs (list leaf-obj plg-obj
+         (so-srcs (list leaf-obj plg-obj clap-obj
                         (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                         (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                         bsrc k1 k3 k5))
@@ -2034,7 +2048,7 @@
        (progn (print-err (cat "[FAIL] compile CLAP .so (" tag "):\n" (at r-so 2))) 1))
       ((not (fx= (audit-clap-so-relocs clap-so tag) 0)) 1)
       (t
-       (let* ((bin-srcs (list drv-obj leaf-obj plg-obj (at xtra 0) (at xtra 1)
+       (let* ((bin-srcs (list drv-obj leaf-obj plg-obj clap-obj (at xtra 0) (at xtra 1)
                               (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
@@ -2126,22 +2140,23 @@
                          (let* ((drv-obj (compile-driver-obj root abs-tmp))
                                 (leaf-obj (compile-leaf-s-obj root abs-tmp))
                                 (plg-obj (compile-plugin-leaf-s-obj root abs-tmp))
+                                (clap-obj (compile-clap-leaf-s-obj root abs-tmp))
                                 (r-au (compile-auv3-render-leaf root abs-tmp tgt))
                                 (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (xtra (compile-bridge-objs root abs-tmp))
-                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra) (not (fx= r-au 0))) 1
-                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj xtra "rt_interpose"
+                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
+                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                                                                    (cat "-Wl,-rpath," abs-tmp))
                                                              iso-so)))
-                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra) (not (fx= r-au 0))) 1
-                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj xtra "ubsan_trap"
+                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null clap-obj) (null xtra) (not (fx= r-au 0))) 1
+                                        (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj clap-obj xtra "ubsan_trap"
                                                             (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                                 (r-vg (if (fx= r-ub 0)
                                         (run-valgrind (sh/path-join abs-tmp "plugin_shim_ubsan_trap")
                                                       (sh/path-join abs-tmp "libadsp_clap_ubsan_trap.so"))
                                         1))
-                                (r-ab (if (or (null leaf-obj) (null plg-obj)) 1 (run-atomic-batch-suite clang root abs-tmp k3 leaf-obj plg-obj iso-so)))
+                                (r-ab (if (or (null leaf-obj) (null plg-obj) (null clap-obj)) 1 (run-atomic-batch-suite clang root abs-tmp k3 leaf-obj plg-obj clap-obj iso-so)))
                                 (r-pu (if (null plg-obj) 1 (run-plugin-leaf-unit-suite clang root abs-tmp plg-obj)))
                                 (r-wr (fx+ (run-web-r2-regress root abs-tmp) (run-disasm-ret-selftest)))
                                 (r-apl (probe-apple-auv3 root)))

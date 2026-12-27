@@ -1,0 +1,450 @@
+;;; tests/audio_rt/bridges/clap_adapter_host_driver.aln -- the recording CLAP host and kernel that
+;;; `tests/audio_rt/clap/clap_adapter_host_test.aln` links against the real adapter.
+;;; The driver is C because it is a C-ABI caller: it hands the adapter host vtables, event lists and
+;;; streams through the public header, and it records every callback the kernel receives. Nothing in
+;;; it decides anything the adapter should decide, so a wrong port name, a dropped shadow replay or
+;;; a batch retry that resends the first entry shows up as a trace the test didn't expect.
+(module bridges.clap_adapter_host_driver
+  (export clap-host-source)
+
+  ;; The host program. It prints one line on success and names the failed check otherwise.
+  (def clap-host-source () -> str
+    "#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include \"clap/adsp_clap_adapter.h\"
+
+/* A recording kernel. Its shape comes from globals, so one vtable can present a mono input,
+   a stereo output, 32 outputs, or a shape activation must refuse. */
+static uint32_t g_in = 1, g_out = 2, g_max = 64, g_ring = 256, g_pos = 0;
+static int g_fail_multi = 0, g_push_rc = 0;
+static uint32_t g_refuse_target = UINT32_MAX;
+static struct { uint32_t id; double v; } g_sets[512];
+static int g_nsets = 0;
+static struct { uint32_t target, when, n; double v; } g_push[1024];
+static int g_npush = 0, g_push_calls = 0, g_init = 0;
+static uint32_t g_chunks[128];
+static int g_nchunks = 0;
+
+static uint32_t k_abi(void) { return 1; }
+static uint64_t k_hash(void) { return 7; }
+static uint32_t k_bytes(void) { return 4096; }
+static uint32_t k_align(void) { return 128; }
+static uint32_t k_max(void) { return g_max; }
+static uint32_t k_in(void) { return g_in; }
+static uint32_t k_out(void) { return g_out; }
+static uint32_t k_zero(void) { return 0; }
+static uint32_t k_ring(void) { return g_ring; }
+static int32_t k_init(void *s, uint32_t sr) { (void)s; (void)sr; g_init++; return 0; }
+static int32_t k_set(void *s, uint32_t id, double v) {
+  (void)s; if (g_nsets < 512) { g_sets[g_nsets].id = id; g_sets[g_nsets].v = v; g_nsets++; } return 0;
+}
+static int32_t k_table(void *s, uint32_t id, const float *d, uint32_t n) { (void)s;(void)id;(void)d;(void)n; return 0; }
+static int32_t k_bank(void *s, uint32_t id, const double *d, uint32_t n) { (void)s;(void)id;(void)d;(void)n; return 0; }
+static int32_t k_prefault(const void *s) { (void)s; return 0; }
+static int32_t k_position(const void *s, uint32_t *p) { (void)s; *p = g_pos; return 0; }
+static int32_t k_push(void *s, const struct adsp_event *e, uint32_t n) {
+  (void)s; g_push_calls++;
+  if (g_push_rc) return g_push_rc;
+  if (g_fail_multi && n > 1) return ADSP_ERR_ARG;
+  if (n == 1 && e[0].target == g_refuse_target) return ADSP_ERR_FULL;
+  for (uint32_t i = 0; i < n && g_npush < 1024; i++) {
+    g_push[g_npush].target = e[i].target; g_push[g_npush].when = e[i].when;
+    g_push[g_npush].n = n; g_push[g_npush].v = e[i].value; g_npush++;
+  }
+  return 0;
+}
+static int32_t k_process(void *s, const float *const *in, float *const *out, uint32_t frames) {
+  (void)s;
+  if (g_nchunks < 128) g_chunks[g_nchunks++] = frames;
+  for (uint32_t c = 0; c < g_out; c++)
+    for (uint32_t i = 0; i < frames; i++)
+      out[c][i] = (in && g_in) ? in[c < g_in ? c : 0][i] + (float)c : (float)(c * 1000 + g_pos + i);
+  g_pos += frames;
+  return 0;
+}
+static int32_t k_inter(void *s, const float *in, float *out, uint32_t f) { (void)s;(void)in;(void)out;(void)f; return 0; }
+static struct adsp_kernel_vtable g_vt = { k_abi, k_hash, k_bytes, k_align, k_max, k_in, k_out, k_zero, k_ring,
+                                           k_init, k_set, k_table, k_bank, k_prefault, k_position, k_push,
+                                           k_process, k_inter };
+
+static const struct adsp_param_desc g_params[3] = {
+  {100u, \"gain\", 0.0, 1.0, 0.25}, {200u, \"pan\", -2.0, 2.0, -0.5}, {300u, \"tone\", 0.0, 10.0, 3.0} };
+static const struct adsp_note_map g_notes = { 8u, 1000u, 10u, 2u, 0u, 1u, ADSP_PITCH_DT_NORM };
+static const struct adsp_plugin_desc g_desc = { ADSP_ABI_VERSION_V1, \"org.example.host\", \"Host\", 3u, g_params, &g_notes, 5u };
+static const clap_plugin_descriptor_t g_cdesc = { {1u,2u,0u}, \"org.example.host\", \"Host\", \"E\", \"\", \"\", \"\", \"1\", \"t\", NULL };
+
+#define CHK(c) do { if (!(c)) { printf(\"MISMATCH line %d: %s\\n\", __LINE__, #c); return 1; } } while (0)
+static int close_d(double a, double b) { return fabs(a - b) < 1e-12; }
+static void clear_trace(void) { g_nsets = g_npush = g_push_calls = g_nchunks = 0; }
+static const clap_plugin_t *make(void) {
+  g_in = 1; g_out = 2; g_max = 64; g_ring = 256; g_pos = 0; g_fail_multi = 0; g_push_rc = 0;
+  g_refuse_target = UINT32_MAX; clear_trace();
+  return adsp_clap_plugin_create(&g_vt, &g_desc, &g_cdesc, NULL, 0);
+}
+
+/* Record the order and kernel position of every host get. */
+struct evs {
+  const clap_event_header_t *items[320]; uint32_t n; int gets[320];
+  uint32_t order[640], positions[640], ngets;
+};
+static uint32_t ev_size(const clap_input_events_t *l) { return ((struct evs *)l->ctx)->n; }
+static const clap_event_header_t *ev_get(const clap_input_events_t *l, uint32_t i) {
+  struct evs *e = (struct evs *)l->ctx;
+  if (i >= e->n) return NULL;
+  e->gets[i]++;
+  if (e->ngets < 640) {
+    e->order[e->ngets] = i;
+    e->positions[e->ngets++] = g_pos;
+  }
+  return e->items[i];
+}
+static void ev_init(struct evs *e, clap_input_events_t *in) {
+  memset(e, 0, sizeof(*e)); in->ctx = e; in->size = ev_size; in->get = ev_get;
+}
+static clap_event_param_value_t mk_param(uint32_t time, uint32_t id, double v) {
+  clap_event_param_value_t e; memset(&e, 0, sizeof(e));
+  e.header.size = sizeof(e); e.header.time = time; e.header.type = CLAP_EVENT_PARAM_VALUE;
+  e.param_id = id; e.note_id = -1; e.port_index = -1; e.channel = -1; e.key = -1; e.value = v; return e;
+}
+static clap_event_note_t mk_note(uint16_t type, uint32_t time, int32_t nid, int16_t key, double vel) {
+  clap_event_note_t e; memset(&e, 0, sizeof(e));
+  e.header.size = sizeof(e); e.header.time = time; e.header.type = type;
+  e.note_id = nid; e.port_index = 0; e.channel = 0; e.key = key; e.velocity = vel; return e;
+}
+struct expr { clap_event_header_t header; uint32_t expression_id; int32_t note_id;
+              int16_t port_index, channel, key; double value; };
+static struct expr mk_expr(uint32_t time, int32_t nid, double v) {
+  struct expr e; memset(&e, 0, sizeof(e));
+  e.header.size = sizeof(e); e.header.time = time; e.header.type = CLAP_EVENT_NOTE_EXPRESSION;
+  e.note_id = nid; e.channel = 0; e.key = 60; e.value = v; return e;
+}
+
+/* One process call over caller storage sized for the widest case here. */
+static float g_inbuf[32][4096], g_outbuf[32][4096];
+static float *g_inp[32], *g_outp[32];
+static clap_process_status run_io(const clap_plugin_t *p, uint32_t frames, clap_input_events_t *in, uint32_t input_channels) {
+  for (int c = 0; c < 32; c++) { g_inp[c] = g_inbuf[c]; g_outp[c] = g_outbuf[c]; }
+  clap_audio_buffer_t ab_in = { g_inp, NULL, input_channels, 0, ~0ull };
+  clap_audio_buffer_t ab_out = { g_outp, NULL, g_out, 0, ~0ull };
+  clap_process_t pr; memset(&pr, 0, sizeof(pr));
+  pr.frames_count = frames;
+  pr.audio_inputs = &ab_in; pr.audio_outputs = &ab_out;
+  pr.audio_inputs_count = g_in ? 1 : 0; pr.audio_outputs_count = g_out ? 1 : 0;
+  pr.in_events = in;
+  clap_process_status st = p->process(p, &pr);
+  if (st == CLAP_PROCESS_CONTINUE && frames && g_out && ab_out.constant_mask != 0) return CLAP_PROCESS_ERROR;
+  return st;
+}
+static clap_process_status run(const clap_plugin_t *p, uint32_t frames, clap_input_events_t *in) {
+  return run_io(p, frames, in, g_in);
+}
+
+static int ports_and_activation(void) {
+  const clap_plugin_t *p = make(); CHK(p != NULL);
+  const clap_plugin_audio_ports_t *ap = (const clap_plugin_audio_ports_t *)p->get_extension(p, CLAP_EXT_AUDIO_PORTS);
+  const clap_plugin_note_ports_t *np = (const clap_plugin_note_ports_t *)p->get_extension(p, CLAP_EXT_NOTE_PORTS);
+  const clap_plugin_params_t *pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
+  CHK(ap && np && pm && p->get_extension(p, CLAP_EXT_STATE));
+  CHK(p->get_extension(p, \"clap.unknown\") == NULL && p->get_extension(p, NULL) == NULL);
+  clap_audio_port_info_t info;
+  /* Mono in, stereo out: swapping the two names in the adapter must not pass. */
+  CHK(ap->count(p, true) == 1 && ap->count(p, false) == 1);
+  CHK(ap->get(p, 0, true, &info) && info.channel_count == 1 && info.port_type &&
+      strcmp(info.port_type, CLAP_PORT_MONO) == 0 && strcmp(info.name, \"Main Input\") == 0);
+  CHK(ap->get(p, 0, false, &info) && info.channel_count == 2 && info.port_type &&
+      strcmp(info.port_type, CLAP_PORT_STEREO) == 0 && strcmp(info.name, \"Main Output\") == 0);
+  g_in = 2; g_out = 1;
+  CHK(ap->get(p, 0, true, &info) && strcmp(info.port_type, CLAP_PORT_STEREO) == 0);
+  CHK(ap->get(p, 0, false, &info) && strcmp(info.port_type, CLAP_PORT_MONO) == 0);
+  g_in = 0; g_out = 32;
+  CHK(ap->count(p, true) == 0 && ap->get(p, 0, false, &info) && info.channel_count == 32 && info.port_type == NULL);
+  clap_note_port_info_t ni;
+  CHK(np->count(p, true) == 1 && np->count(p, false) == 0 && np->get(p, 0, true, &ni));
+  CHK(pm->count(p) == 3);
+  clap_param_info_t pi;
+  CHK(pm->get_info(p, 1, &pi) && pi.id == 200 && strcmp(pi.name, \"pan\") == 0 && close_d(pi.default_value, -0.5));
+  double v = 0;
+  CHK(pm->get_value(p, 300, &v) && close_d(v, 3.0) && !pm->get_value(p, 999, &v));
+
+  /* Shapes activation refuses. No channels and no frames matters most, because nothing
+     downstream of the guard would have failed on its own. */
+  g_in = 0; g_out = 0; g_max = 0;
+  CHK(!p->activate(p, 48000.0, 1, 64));
+  g_max = 64; g_out = 33;
+  CHK(!p->activate(p, 48000.0, 1, 64));
+  g_out = 2; g_in = 33;
+  CHK(!p->activate(p, 48000.0, 1, 64));
+  g_in = 1;
+  CHK(!p->activate(p, 0.0, 1, 64));
+
+  /* Activation replays every shadow parameter, then zeroes the voice gates. One value moves
+     off its default first, so a dropped or partial replay shows up in the trace. */
+  CHK(adsp_clap_set_param_offthread(p, 200, 1.5) == 1);
+  CHK(adsp_clap_set_param_offthread(p, 999, 1.5) == 0);
+  clear_trace();
+  CHK(p->activate(p, 48000.0, 1, 64));
+  CHK(g_nsets == 3 + 8);
+  CHK(g_sets[0].id == 100 && close_d(g_sets[0].v, 0.25));
+  CHK(g_sets[1].id == 200 && close_d(g_sets[1].v, 1.5));
+  CHK(g_sets[2].id == 300 && close_d(g_sets[2].v, 3.0));
+  for (int i = 0; i < 8; i++) CHK(g_sets[3 + i].id == 1002u + (uint32_t)i * 10u && g_sets[3 + i].v == 0.0);
+  p->destroy(p);
+
+  /* All 32 outputs, rendered over two chunks. */
+  p = make(); CHK(p);
+  g_in = 0; g_out = 32; g_max = 64;
+  CHK(p->activate(p, 48000.0, 1, 64));
+  clear_trace(); g_pos = 0;
+  CHK(run(p, 100, NULL) == CLAP_PROCESS_CONTINUE);
+  CHK(g_nchunks == 2 && g_chunks[0] == 64 && g_chunks[1] == 36);
+  for (uint32_t c = 0; c < 32; c++)
+    CHK(g_outbuf[c][0] == (float)(c * 1000) && g_outbuf[c][99] == (float)(c * 1000 + 99));
+  p->destroy(p);
+  return 0;
+}
+
+static int chunked_events(void) {
+  const clap_plugin_t *p = make(); CHK(p);
+  g_max = 64;
+  CHK(p->activate(p, 48000.0, 1, 64));
+  struct evs e; clap_input_events_t in; ev_init(&e, &in);
+  /* Index 0 is missing, 1 runs in the third chunk, 2 in the first, 3 clamps to the last
+     frame, and 4 sits exactly on a chunk end so it belongs to the next chunk. */
+  static clap_event_param_value_t ev[4];
+  ev[0] = mk_param(130, 100, 0.5);
+  ev[1] = mk_param(10, 200, 9.0);
+  ev[2] = mk_param(100000, 300, 7.0);
+  ev[3] = mk_param(64, 100, 0.75);
+  e.items[0] = NULL; e.items[1] = &ev[0].header; e.items[2] = &ev[1].header;
+  e.items[3] = &ev[2].header; e.items[4] = &ev[3].header; e.n = 5;
+  for (int i = 0; i < 192; i++) g_inbuf[0][i] = (float)i;
+  clear_trace(); g_pos = 1000;
+  CHK(run(p, 192, &in) == CLAP_PROCESS_CONTINUE);
+  CHK(e.ngets == 8);
+  for (uint32_t i = 0; i < 5; ++i) CHK(e.order[i] == i && e.positions[i] == 1000);
+  CHK(e.order[5] == 4 && e.positions[5] == 1064);
+  CHK(e.order[6] == 1 && e.order[7] == 3 && e.positions[6] == 1128 && e.positions[7] == 1128);
+  CHK(e.gets[0] == 1 && e.gets[2] == 1 && e.gets[1] == 2 && e.gets[3] == 2 && e.gets[4] == 2);
+  CHK(g_npush == 4);
+  CHK(g_push[0].target == 200 && g_push[0].when == 1010 && close_d(g_push[0].v, 2.0));
+  CHK(g_push[1].target == 100 && g_push[1].when == 1064 && close_d(g_push[1].v, 0.75));
+  CHK(g_push[2].target == 100 && g_push[2].when == 1130 && close_d(g_push[2].v, 0.5));
+  CHK(g_push[3].target == 300 && g_push[3].when == 1191 && close_d(g_push[3].v, 7.0));
+  CHK(g_nchunks == 3 && g_outbuf[0][191] == 191.0f && g_outbuf[1][191] == 192.0f);
+
+  /* An undersized input advertises zero channels even though the backing pointers are valid. */
+  clear_trace();
+  CHK(run_io(p, 64, NULL, 0) == CLAP_PROCESS_ERROR && g_nchunks == 0);
+
+  /* A refused push restores both the slot attempted and the untouched dirty slot. */
+  CHK(adsp_clap_set_param_offthread(p, 100, 0.125) == 1);
+  CHK(adsp_clap_set_param_offthread(p, 300, 6.5) == 1);
+  clear_trace(); g_push_rc = ADSP_ERR_FULL;
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 1);
+  g_push_rc = 0; clear_trace();
+  uint32_t next_pos = g_pos;
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
+  CHK(g_npush == 2 && g_push[0].target == 100 && close_d(g_push[0].v, 0.125));
+  CHK(g_push[1].target == 300 && close_d(g_push[1].v, 6.5));
+  CHK(g_push[0].when == next_pos && g_push[1].when == next_pos);
+  p->destroy(p);
+  return 0;
+}
+
+static int notes(void) {
+  const clap_plugin_t *p = make(); CHK(p);
+  CHK(p->activate(p, 48000.0, 1, 64));
+  struct evs e; clap_input_events_t in; ev_init(&e, &in);
+  static clap_event_note_t on[4];
+  for (int i = 0; i < 4; i++) { on[i] = mk_note(CLAP_EVENT_NOTE_ON, 0, 10 + i, (int16_t)(69 + i), 0.5); e.items[i] = &on[i].header; }
+  e.n = 4;
+  clear_trace(); g_pos = 0;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
+  /* Freq, velocity and gate travel as one batch per note, with pitch normalized by the rate. */
+  CHK(g_npush == 12 && g_push_calls == 4 && g_push[0].n == 3);
+  CHK(g_push[0].target == 1000 && close_d(g_push[0].v, 440.0 / 48000.0));
+  CHK(g_push[1].target == 1001 && close_d(g_push[1].v, 0.5));
+  CHK(g_push[2].target == 1002 && close_d(g_push[2].v, 1.0));
+  CHK(adsp_clap_get_active_voice_mask(p) == 0xFull);
+
+  /* Expression volume reaches the kernel with its own value, not zero. */
+  static struct expr ex;
+  ex = mk_expr(0, 11, 0.25);
+  ev_init(&e, &in); e.items[0] = &ex.header; e.n = 1;
+  clear_trace();
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
+  CHK(g_npush == 1 && g_push[0].target == 1011 && close_d(g_push[0].v, 0.25));
+  CHK(adsp_clap_get_active_voice_mask(p) == 0xFull);
+
+  /* The kernel refuses groups, so a four-voice note-off retries as singles. Each retry must
+     carry its own batch entry, in order. */
+  static clap_event_note_t off;
+  off = mk_note(CLAP_EVENT_NOTE_OFF, 0, -1, -1, 0.0); off.channel = -1;
+  ev_init(&e, &in); e.items[0] = &off.header; e.n = 1;
+  clear_trace(); g_fail_multi = 1; g_refuse_target = 1012;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
+  g_fail_multi = 0;
+  CHK(g_push_calls == 5 && g_npush == 3);
+  CHK(g_push[0].target == 1002 && g_push[1].target == 1022 && g_push[2].target == 1032);
+  for (int i = 0; i < 3; i++) CHK(g_push[i].v == 0.0 && g_push[i].n == 1);
+  CHK(adsp_clap_get_active_voice_mask(p) == 2 && adsp_clap_get_pending_note_off_mask(p) == 2);
+  clear_trace();
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 1 && g_npush == 0);
+  CHK(adsp_clap_get_active_voice_mask(p) == 2 && adsp_clap_get_pending_note_off_mask(p) == 2);
+  clear_trace(); g_refuse_target = UINT32_MAX;
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_npush == 1 && g_push[0].target == 1012);
+  CHK(adsp_clap_get_active_voice_mask(p) == 0 && adsp_clap_get_pending_note_off_mask(p) == 0);
+
+  /* The last prefix parameter runs, and a choke in the suffix arms the pending mask. */
+  ev_init(&e, &in); e.items[0] = &on[0].header; e.n = 1;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
+  CHK(adsp_clap_get_active_voice_mask(p) == 1);
+  static clap_event_param_value_t filler[256];
+  ev_init(&e, &in);
+  for (int i = 0; i < 256; i++) { filler[i] = mk_param(0, 999, 0.0); e.items[i] = &filler[i].header; }
+  filler[255] = mk_param(0, 100, 0.75);
+  static clap_event_note_t soff;
+  soff = mk_note(CLAP_EVENT_NOTE_CHOKE, 0, 10, 69, 0.0);
+  e.items[256] = &soff.header; e.n = 257;
+  clear_trace();
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE);
+  CHK(e.gets[255] == 1 && g_npush == 1 && g_push[0].target == 100);
+  CHK(adsp_clap_get_pending_note_off_mask(p) == 1);
+  clear_trace();
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
+  CHK(g_npush == 1 && g_push[0].target == 1002 && g_push[0].v == 0.0);
+  CHK(adsp_clap_get_pending_note_off_mask(p) == 0 && adsp_clap_get_active_voice_mask(p) == 0);
+  p->destroy(p);
+  return 0;
+}
+
+/* Drain with a ring smaller than the number of pending voices, then reset active state. */
+static int drain_and_reset(void) {
+  const clap_plugin_t *p = make(); CHK(p);
+  g_ring = 1; CHK(p->activate(p, 48000.0, 1, 64));
+  struct evs e; clap_input_events_t in; ev_init(&e, &in);
+  clap_event_note_t on[3];
+  for (int i = 0; i < 3; ++i) {
+    on[i] = mk_note(CLAP_EVENT_NOTE_ON, 0, 10 + i, (int16_t)(69 + i), 0.5);
+    e.items[i] = &on[i].header;
+  }
+  e.n = 3;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_active_voice_mask(p) == 7);
+  clap_event_note_t off = mk_note(CLAP_EVENT_NOTE_OFF, 0, -1, -1, 0.0); off.channel = -1;
+  ev_init(&e, &in); e.items[0] = &off.header; e.n = 1;
+  g_push_rc = ADSP_ERR_FULL;
+  CHK(run(p, 64, &in) == CLAP_PROCESS_CONTINUE && adsp_clap_get_pending_note_off_mask(p) == 7);
+  clear_trace(); g_push_rc = 0;
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE);
+  CHK(g_push_calls == 1 && g_npush == 1 && g_push[0].target == 1002);
+  CHK(adsp_clap_get_active_voice_mask(p) == 6 && adsp_clap_get_pending_note_off_mask(p) == 6);
+  int before_reset = g_init; p->reset(p);
+  CHK(g_init == before_reset + 1);
+  CHK(adsp_clap_get_active_voice_mask(p) == 0 && adsp_clap_get_pending_note_off_mask(p) == 0);
+  clear_trace();
+  CHK(run(p, 64, NULL) == CLAP_PROCESS_CONTINUE && g_push_calls == 0);
+  p->destroy(p);
+  return 0;
+}
+
+/* Streams that move only a few bytes per call, or none at all. */
+struct stream { uint8_t buf[256]; uint64_t n, pos; int64_t step; int calls; };
+static int64_t st_write(const clap_ostream_t *s, const void *b, uint64_t size) {
+  struct stream *t = (struct stream *)s->ctx; t->calls++;
+  if (t->step <= 0) return t->step;
+  uint64_t n = size < (uint64_t)t->step ? size : (uint64_t)t->step;
+  memcpy(t->buf + t->pos, b, n); t->pos += n; t->n = t->pos; return (int64_t)n;
+}
+static int64_t st_read(const clap_istream_t *s, void *b, uint64_t size) {
+  struct stream *t = (struct stream *)s->ctx; t->calls++;
+  if (t->step <= 0) return t->step;
+  uint64_t left = t->n - t->pos, n = size < (uint64_t)t->step ? size : (uint64_t)t->step;
+  if (n > left) n = left;
+  memcpy(b, t->buf + t->pos, n); t->pos += n; return (int64_t)n;
+}
+
+static int flush_and_state(void) {
+  const clap_plugin_t *p = make(); CHK(p);
+  CHK(p->activate(p, 48000.0, 1, 64));
+  const clap_plugin_params_t *pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
+  const clap_plugin_state_t *stt = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
+
+  /* Flush marks what it stored dirty, then applies exactly those parameters to the slab. */
+  struct evs e; clap_input_events_t in; ev_init(&e, &in);
+  static clap_event_param_value_t fe[2];
+  fe[0] = mk_param(0, 300, 8.0); fe[1] = mk_param(0, 999, 1.0);
+  e.items[0] = &fe[0].header; e.items[1] = &fe[1].header; e.n = 2;
+  clear_trace();
+  pm->flush(p, &in, NULL);
+  CHK(g_nsets == 1 && g_sets[0].id == 300 && close_d(g_sets[0].v, 8.0));
+
+  /* Save through a stream that takes five bytes at a time, then check every byte landed
+     where it belongs. A wrong offset step skips or repeats payload instead. */
+  CHK(adsp_clap_set_param_offthread(p, 100, 0.625) == 1);
+  struct stream out; memset(&out, 0, sizeof(out)); out.step = 5;
+  clap_ostream_t os = { &out, st_write };
+  CHK(stt->save(p, &os));
+  CHK(out.n == 12 + 3 * 12 && out.calls > 8);
+  uint32_t hdr[3]; memcpy(hdr, out.buf, 12);
+  CHK(hdr[1] == 5 && hdr[2] == 3);
+  const uint32_t ids[3] = {100, 200, 300};
+  const double vals[3] = {0.625, -0.5, 8.0};
+  for (int i = 0; i < 3; i++) {
+    uint32_t id; double v;
+    memcpy(&id, out.buf + 12 + i * 12, 4); memcpy(&v, out.buf + 16 + i * 12, 8);
+    CHK(id == ids[i] && close_d(v, vals[i]));
+  }
+  /* A host that reports no progress, or an error, ends the call instead of spinning. */
+  struct stream stuck; memset(&stuck, 0, sizeof(stuck)); stuck.step = 0;
+  clap_ostream_t os0 = { &stuck, st_write };
+  CHK(!stt->save(p, &os0) && stuck.calls == 1);
+  stuck.step = -1; stuck.calls = 0;
+  CHK(!stt->save(p, &os0) && stuck.calls == 1);
+  p->destroy(p);
+
+  /* Load the same bytes a few at a time into a fresh instance. The values arrive, and the
+     dirty bits they carry make a bare flush apply them to the active slab. */
+  p = make(); CHK(p);
+  CHK(p->activate(p, 48000.0, 1, 64));
+  pm = (const clap_plugin_params_t *)p->get_extension(p, CLAP_EXT_PARAMS);
+  stt = (const clap_plugin_state_t *)p->get_extension(p, CLAP_EXT_STATE);
+  struct stream inc; memset(&inc, 0, sizeof(inc));
+  memcpy(inc.buf, out.buf, out.n); inc.n = out.n; inc.step = 7;
+  clap_istream_t is = { &inc, st_read };
+  CHK(stt->load(p, &is));
+  CHK(inc.pos == inc.n && inc.calls > 6);
+  double v = 0;
+  CHK(pm->get_value(p, 100, &v) && close_d(v, 0.625));
+  CHK(pm->get_value(p, 300, &v) && close_d(v, 8.0));
+  clear_trace();
+  pm->flush(p, NULL, NULL);
+  CHK(g_nsets == 3);
+  CHK(g_sets[0].id == 100 && close_d(g_sets[0].v, 0.625));
+  CHK(g_sets[1].id == 200 && close_d(g_sets[1].v, -0.5));
+  CHK(g_sets[2].id == 300 && close_d(g_sets[2].v, 8.0));
+  /* Truncated, stuck and wrong-version streams are refused. */
+  struct stream bad; memset(&bad, 0, sizeof(bad));
+  memcpy(bad.buf, out.buf, out.n); bad.n = 20; bad.step = 7;
+  clap_istream_t ib = { &bad, st_read };
+  CHK(!stt->load(p, &ib));
+  memset(&bad, 0, sizeof(bad)); memcpy(bad.buf, out.buf, out.n); bad.n = out.n; bad.step = 0;
+  CHK(!stt->load(p, &ib) && bad.calls == 1);
+  memset(&bad, 0, sizeof(bad)); memcpy(bad.buf, out.buf, out.n); bad.n = out.n; bad.step = 64;
+  uint32_t ver = 6; memcpy(bad.buf + 4, &ver, 4);
+  CHK(!stt->load(p, &ib));
+  /* Reset replays the shadow and zeroes the gates. */
+  clear_trace();
+  p->reset(p);
+  CHK(g_nsets == 8 + 3 && g_sets[8].id == 100 && close_d(g_sets[8].v, 0.625));
+  p->destroy(p);
+  return 0;
+}
+
+int main(void) {
+  if (ports_and_activation() || chunked_events() || notes() || drain_and_reset() || flush_and_state()) return 1;
+  printf(\"clap adapter host cases passed\\n\");
+  return 0;
+}
+"))

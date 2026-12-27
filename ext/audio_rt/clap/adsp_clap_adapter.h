@@ -1,13 +1,4 @@
-/* ext/audio_rt/clap/adsp_clap_adapter.h -- zero-dependency MIT CLAP v1.2 real-time audio plugin adapter
- * over any audited `audio_rt` kernel (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.2).
- *
- * Implements the binary-compatible CLAP v1.2.0 C ABI (MIT License) with:
- * - UAF-free per-activation `struct adsp_active_ctx` retired-list `adsp_gate` lifecycle;
- * - Lock-free `_Atomic uint64_t param_bits[64]` + `param_dirty_mask` indexed strictly by descriptor `slot_idx`;
- * - Bounded `ADSP_SHIM_MAX_EVENTS_PER_CALL = 256` prefix + `[256..2048)` type-only Note Off suffix scan;
- * - Audio-thread-owned `uint64_t pending_note_off_mask` priority monotonic drain (clearing only on `ADSP_OK`);
- * - Preallocated in-place scratch buffers, `data64`-only rejection, `params->flush()`, and state save/load.
- */
+/* Minimal MIT CLAP v1.2 C ABI and audio_rt adapter. */
 #ifndef ALIEN_AUDIO_RT_ADSP_CLAP_ADAPTER_H
 #define ALIEN_AUDIO_RT_ADSP_CLAP_ADAPTER_H
 
@@ -25,7 +16,7 @@
 extern "C" {
 #endif
 
-/* ---- Bounded RT event-processing ceilings (Phase 3 Design §4.2) ---- */
+/* Bounded RT event processing. */
 #define ADSP_SHIM_MAX_EVENTS_PER_CALL 256u
 #define ADSP_SHIM_MAX_SUFFIX_SCAN     2048u
 #define ADSP_SHIM_NOTE_OFF_DRAIN_CAP  16u
@@ -293,8 +284,8 @@ uint64_t adsp_clap_get_active_voice_mask(const clap_plugin_t *plugin);
 void adsp_clap_set_load_hook(const clap_plugin_t *plugin, adsp_clap_load_hook_fn hook, void *user);
 
 #if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
-/* Inline copies of the Typed Alien-S CLAP leaves, from both the native and the plugin module;
- * see adsp_gate.h for why Windows needs them. */
+/* Inline copies of the Typed Alien-S CLAP leaves; see adsp_gate.h for why Windows needs them.
+ * The tail mirrors `adsp_clap_leaf_s.aln`, and the CLAP leaf suite runs both forms. */
 static inline int64_t adsp_s_clap_ctz64(int64_t x) {
   return x ? (int64_t)__builtin_ctzll((uint64_t)x) : 64;
 }
@@ -492,6 +483,111 @@ static inline int64_t adsp_s_plg_clap_ev_decode(const uint8_t *ev, int64_t n, ui
   memcpy(&o[2], ev + 32, 8); o[3] = (int64_t)(int16_t)key; memcpy(out, o, 32);
   return ty == 0u ? 2 : (ty == 4u ? 4 : 3);
 }
+static inline int64_t adsp_s_clap_cap_u32(int64_t n, int64_t c) { uint32_t a = (uint32_t)n, b = (uint32_t)c; return a < b ? a : b; }
+static inline int64_t adsp_s_clap_param_bytes(int64_t has, int64_t pc) { return has ? adsp_s_clap_cap_u32(pc, 64) * 40 : 0; }
+static inline int64_t adsp_s_clap_activate_ok(int64_t ci, int64_t co, int64_t mf) { return (uint32_t)ci <= 32u && (uint32_t)co <= 32u && (uint32_t)mf; }
+static inline int64_t adsp_s_clap_scratch_floats(int64_t ch, int64_t mf) { return (int64_t)((uint64_t)(uint32_t)ch * (uint32_t)mf); }
+static inline int64_t adsp_s_clap_gate_id(const uint8_t *nm, int64_t nl, int64_t v) {
+  if (nl < 28 || v < 0 || v >= 64) return -1;
+  return (uint32_t)(adsp_s_w32_ru32(nm, 4) + (uint32_t)v * adsp_s_w32_ru32(nm, 8) + adsp_s_w32_ru32(nm, 12));
+}
+static inline int64_t adsp_s_clap_drain_step(uint8_t *st, int64_t sl, const uint8_t *nm, int64_t nl, int64_t rc) {
+  if (sl < 48 || nl < 28) return -1;
+  uint64_t pnd = adsp_s_w32_ru64(st, 0), act = adsp_s_w32_ru64(st, 8), scan = adsp_s_w32_ru64(st, 16);
+  int64_t drained = (int64_t)adsp_s_w32_ru64(st, 24), cur = (int64_t)adsp_s_w32_ru64(st, 40), answer = -1;
+  if (cur >= 0) {
+    if (rc != 0 || cur >= 64) return -1;
+    pnd &= ~(1ull << cur); act &= ~(1ull << cur); drained += drained < INT64_MAX; cur = -1;
+  }
+  int64_t budget = adsp_s_clap_cap_u32((int64_t)adsp_s_w32_ru64(st, 32), 16), vc = adsp_s_clap_cap_u32(adsp_s_w32_ru32(nm, 0), 64);
+  while (scan && drained < budget && answer < 0) {
+    int64_t v = adsp_s_clap_ctz64((int64_t)scan); scan &= scan - 1u;
+    if (v >= vc) pnd &= ~(1ull << v); else { cur = v; answer = adsp_s_clap_gate_id(nm, nl, v); }
+  }
+  adsp_s_w32_wu64(st, 0, pnd); adsp_s_w32_wu64(st, 8, act); adsp_s_w32_wu64(st, 16, scan);
+  adsp_s_w32_wu64(st, 24, (uint64_t)drained); adsp_s_w32_wu64(st, 40, (uint64_t)cur); return answer;
+}
+static inline int64_t adsp_s_clap_batch_rc(uint8_t *st, int64_t sl, int64_t is_vel, int64_t rc, int64_t cnt, int64_t bm) {
+  if (sl < 16) return 0;
+  if (rc == -2 && cnt > 1) return 1;
+  if (!is_vel && rc == 0) { adsp_s_w32_wu64(st, 0, adsp_s_w32_ru64(st, 0) & ~(uint64_t)bm); adsp_s_w32_wu64(st, 8, adsp_s_w32_ru64(st, 8) & ~(uint64_t)bm); }
+  else if (!is_vel) adsp_s_w32_wu64(st, 8, adsp_s_w32_ru64(st, 8) | (uint64_t)bm);
+  return 0;
+}
+static inline int64_t adsp_s_clap_single_rc(uint8_t *st, int64_t sl, int64_t pvs, int64_t j, int64_t is_vel, int64_t rc) {
+  if (j < 0 || j > 7) return 0;
+  return adsp_s_clap_batch_rc(st, sl, is_vel, rc, 1, (int64_t)(1ull << (((uint64_t)pvs >> (j * 8)) & 63u)));
+}
+static inline int64_t adsp_s_clap_slot_next(uint8_t *mask, int64_t ml, int64_t np) {
+  if (ml < 8) return -1;
+  uint64_t m = adsp_s_w32_ru64(mask, 0); int64_t answer = -1;
+  while (m && answer < 0) { int64_t v = adsp_s_clap_ctz64((int64_t)m); m &= m - 1u; if (v < np) answer = v; }
+  adsp_s_w32_wu64(mask, 0, m); return answer;
+}
+static inline int64_t adsp_s_clap_first_event(int64_t time, int64_t frames, int64_t chunk) {
+  if (time < 0 || !frames) return -1;
+  int64_t ev = time >= frames ? frames - 1 : time;
+  return ev | (ev < chunk ? 1ll << 32 : 0);
+}
+static inline void adsp_s_clap_sift(uint8_t *q, int64_t root, int64_t n, uint64_t key) {
+  for (int64_t child = root * 2 + 1; child < n; child = root * 2 + 1) {
+    uint64_t v = adsp_s_w32_ru64(q, (size_t)child * 8u);
+    if (child + 1 < n) {
+      uint64_t r = adsp_s_w32_ru64(q, (size_t)(child + 1) * 8u);
+      if (r > v) { v = r; ++child; }
+    }
+    if (v <= key) break;
+    adsp_s_w32_wu64(q, (size_t)root * 8u, v); root = child;
+  }
+  adsp_s_w32_wu64(q, (size_t)root * 8u, key);
+}
+static inline int64_t adsp_s_clap_chunk_due(const uint8_t *times, int64_t tl, uint8_t *q, int64_t ql,
+                                             int64_t n, int64_t chunk, int64_t prev, int64_t end) {
+  int64_t lim = n > 256 ? 256 : n, count = prev >> 32, start = (prev >> 16) & 65535;
+  if (lim <= 0 || chunk <= 0 || end <= 0 || tl < lim * 4 || ql < lim * 8) return 0;
+  if (prev < 0) {
+    uint64_t prior = 0; int ordered = 1;
+    count = 0; start = 0;
+    for (int64_t i = 0; i < lim; ++i) {
+      uint64_t t = adsp_s_w32_ru32(times, (size_t)i * 4u);
+      if (t < (uint64_t)chunk || t == UINT32_MAX) continue;
+      uint64_t bucket = t / (uint64_t)chunk;
+      if (bucket < prior) ordered = 0;
+      prior = bucket; adsp_s_w32_wu64(q, (size_t)count++ * 8u, (bucket << 8) | (uint64_t)i);
+    }
+    if (!ordered) {
+      for (int64_t p = count / 2; p-- > 0;) adsp_s_clap_sift(q, p, count, adsp_s_w32_ru64(q, (size_t)p * 8u));
+      for (int64_t j = count - 1; j > 0; --j) {
+        uint64_t key = adsp_s_w32_ru64(q, (size_t)j * 8u);
+        adsp_s_w32_wu64(q, (size_t)j * 8u, adsp_s_w32_ru64(q, 0)); adsp_s_clap_sift(q, 0, j, key);
+      }
+    }
+  }
+  if (count > lim || start > count) return 0;
+  int64_t next = start; uint64_t bucket = (uint64_t)(end - 1) / (uint64_t)chunk;
+  while (next < count && adsp_s_w32_ru64(q, (size_t)next * 8u) >> 8 <= bucket) ++next;
+  return (count << 32) | (next << 16) | start;
+}
+static inline int64_t adsp_s_clap_ev_action(int64_t kind, const uint8_t *nm, int64_t nl) {
+  if (kind == 1) return 1;
+  if (nl < 28 || !adsp_s_w32_ru32(nm, 0)) return 0;
+  return kind == 2 ? 2 : (kind == 3 ? 3 : (kind == 4 && adsp_s_w32_ru32(nm, 20) != 0xFFFFFFFFu ? 4 : 0));
+}
+static inline int64_t adsp_s_clap_suffix_plan(int64_t n_in, const uint8_t *nm, int64_t nl) {
+  uint32_t n = (uint32_t)n_in;
+  if (n <= 256u || nl < 28 || !adsp_s_w32_ru32(nm, 0)) return 0;
+  return adsp_s_clap_cap_u32(n, 2048) | (n > 2048u ? (1ll << 32) : 0);
+}
+static inline int64_t adsp_s_clap_stream_next(int64_t off, int64_t sz, int64_t n) { return (off < 0 || sz < off || n <= 0 || n > sz - off) ? -1 : off + n; }
+static inline int64_t adsp_s_clap_f64_finite(int64_t b) { return ((uint64_t)b & 0x7FF0000000000000ull) == 0x7FF0000000000000ull ? 0 : 1; }
+static inline int64_t adsp_s_clap_port_type(int64_t ch) { uint32_t n = (uint32_t)ch; return (n == 1u || n == 2u) ? n : 0; }
+static inline int64_t adsp_s_clap_ext_id(const uint8_t *id) {
+  if (!id) return 0;
+  const char *s = (const char *)id;
+  return !strcmp(s, CLAP_EXT_AUDIO_PORTS) ? 1 : (!strcmp(s, CLAP_EXT_NOTE_PORTS) ? 2 :
+         (!strcmp(s, CLAP_EXT_PARAMS) ? 3 : (!strcmp(s, CLAP_EXT_STATE) ? 4 : 0)));
+}
+static inline double adsp_s_plg_midi_pitch(double hz, int64_t sr, int64_t dt) { return (dt && sr > 0) ? hz / (double)sr : hz; }
 #endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 
 #ifdef __cplusplus

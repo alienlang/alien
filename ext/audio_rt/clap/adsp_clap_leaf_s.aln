@@ -1,0 +1,228 @@
+;;; ext/audio_rt/clap/adsp_clap_leaf_s.aln -- Freestanding Typed Alien-S zero-GC decisions for the
+;;; CLAP v1.2 adapter in `adsp_clap_adapter.c`. Parameter clamping, the parameter hash table, voice
+;;; allocation, event decode and descriptor packing already live in `lib/audio_rt/adsp_native_leaf_s.aln`
+;;; and `ext/audio_rt/native/adsp_plugin_leaf_s.aln`; this module owns what was left between those leaves:
+;;; count and channel bounds, pending note-off drain, note-batch result transitions, dirty slots,
+;;; event scheduling, suffix planning, and extension and port classification. C keeps the vtable and
+;;; host callbacks, allocation, shared atomics, buffer copies, and text conversion.
+;;; Objects compile with `--alien-s --hidden -O2 --verify-ir`, and the verifier inside `--verify-ir` runs
+;;; its strict unprivileged policy. `--emit-header adsp_clap_leaf_s.h` generates the only C declaration;
+;;; `_WIN32`, which has no Typed Alien-S object yet, uses the inline copies in the adapter header.
+
+;; The smaller of two counts, each taken at its C `uint32_t` width. Every adapter ceiling goes through
+;; this leaf, from 64 parameters or voices to a chunk of at most `max_frames`.
+(def adsp_s_clap_cap_u32 ((n i64) (cap i64)) -> i64
+  (let ((a i64 (bit-and n 4294967295)) (b i64 (bit-and cap 4294967295)))
+    (return (if (< a b) a b))))
+
+;; Byte length of the descriptor's parameter array as the other leaves may read it, or 0 when the
+;; descriptor carries no array at all. A descriptor claiming more than 64 parameters reads as 64.
+(def adsp_s_clap_param_bytes ((has_params i64) (param_count i64)) -> i64
+  (if (= has_params 0) (return 0))
+  (return (* (call-leaf adsp_s_clap_cap_u32 param_count 64) 40)))
+
+;; Whether an activation's shape fits the adapter: at most 32 channels each way, because the context
+;; holds 32 scratch pointers a side, and at least one frame per kernel call.
+(def adsp_s_clap_activate_ok ((ch_in i64) (ch_out i64) (max_frames i64)) -> i64
+  (if (or (> (bit-and ch_in 4294967295) 32) (> (bit-and ch_out 4294967295) 32)
+          (= (bit-and max_frames 4294967295) 0))
+    (return 0))
+  (return 1))
+
+;; Floats in one side's scratch allocation, `ch * max_frames` at `uint32_t` inputs and the C
+;; `size_t` width the caller allocates with.
+(def adsp_s_clap_scratch_floats ((ch i64) (max_frames i64)) -> i64
+  (return (* (bit-and ch 4294967295) (bit-and max_frames 4294967295))))
+
+;; Gate parameter id of voice `v` in a 28-byte note map, with the C code's 32-bit wraparound, or -1
+;; when there is no note map to read.
+(def adsp_s_clap_gate_id ((nm (slice u8)) (v i64)) -> i64
+  (if (or (< (len nm) 28) (< v 0) (>= v 64)) (return -1))
+  (return (bit-and (+ (+ (load-u32 nm 4) (* v (load-u32 nm 8))) (load-u32 nm 12)) 4294967295)))
+
+;; One step of the pending note-off drain, which runs before ordinary events in every chunk. The state
+;; is six words the caller seeds as pending, active, scan = pending, drained = 0, ring capacity, and
+;; current = -1. Each call first settles the previous push: success clears that voice from both masks,
+;; while a refusal ends the drain with the rest still pending. The step then drops voices the note map
+;; doesn't cover and returns the next gate id to push, or -1 when the scan or the budget of
+;; min(ring capacity, 16) runs out. Voices past the map keep their pending bit when the budget stops
+;; the scan first, exactly as the C loop left them.
+(def adsp_s_clap_drain_step ((st (slice u8 mut)) (nm (slice u8)) (rc i64)) -> i64
+  (if (or (< (len st) 48) (< (len nm) 28)) (return -1))
+  (let ((pending i64 (load-u64 st 0)) (active i64 (load-u64 st 8)) (scan i64 (load-u64 st 16))
+        (drained i64 (load-u64 st 24)) (cur i64 (load-u64 st 40)) (answer i64 -1))
+    (if (>= cur 0)
+      (progn
+        (if (or (!= rc 0) (>= cur 64)) (return -1))
+        (set! pending (bit-and pending (bit-not (shl 1 cur))))
+        (set! active (bit-and active (bit-not (shl 1 cur))))
+        (set! drained (if (< drained 9223372036854775807) (+ drained 1) drained))
+        (set! cur -1)))
+    (let ((budget i64 (call-leaf adsp_s_clap_cap_u32 (load-u64 st 32) 16))
+          (vc i64 (call-leaf adsp_s_clap_cap_u32 (load-u32 nm 0) 64)))
+      (while (and (!= scan 0) (< drained budget) (< answer 0))
+        (let ((v i64 (ctz scan)))
+          (set! scan (bit-and scan (- scan 1)))
+          (if (>= v vc)
+            (set! pending (bit-and pending (bit-not (shl 1 v))))
+            (progn (set! cur v) (set! answer (call-leaf adsp_s_clap_gate_id nm v)))))))
+    (put-u64! st 0 pending)
+    (put-u64! st 8 active)
+    (put-u64! st 16 scan)
+    (put-u64! st 24 drained)
+    (put-u64! st 40 cur)
+    (return answer)))
+
+;; Settle one note-mask batch push in the two-word active and pending state. The result is 1 only when
+;; the caller must retry the batch as singles, which happens when the kernel refuses a multi-event
+;; group as an argument error. A refused note-off stays pending, a landed one leaves both masks, and
+;; note-expression volume never touches either mask.
+(def adsp_s_clap_batch_rc ((st (slice u8 mut)) (is_vel i64) (rc i64) (cnt i64) (bmask i64)) -> i64
+  (if (< (len st) 16) (return 0))
+  (if (and (= rc -2) (> cnt 1)) (return 1))
+  (if (= is_vel 0)
+    (if (= rc 0)
+      (progn (put-u64! st 0 (bit-and (load-u64 st 0) (bit-not bmask)))
+             (put-u64! st 8 (bit-and (load-u64 st 8) (bit-not bmask))))
+      (put-u64! st 8 (bit-or (load-u64 st 8) bmask))))
+  (return 0))
+
+;; Settle entry `j` of a batch the caller retried as singles. The packed voice word carries one voice
+;; per byte, and the transition matches the batch one: landed note-offs leave both masks, refused
+;; ones stay pending, and volume changes neither.
+(def adsp_s_clap_single_rc ((st (slice u8 mut)) (pvs i64) (j i64) (is_vel i64) (rc i64)) -> i64
+  (if (or (< j 0) (> j 7)) (return 0))
+  (return (call-leaf adsp_s_clap_batch_rc st is_vel rc 1 (shl 1 (bit-and (shr pvs (shl j 3)) 63)))))
+;; Pop the lowest dirty parameter slot below `np` from a one-word mask, or -1 when none remains. Bits
+;; at or past `np` stay in the mask while a lower slot is returned, because a refused push puts the
+;; whole remainder back; they fall away only once no lower slot is left.
+(def adsp_s_clap_slot_next ((mask (slice u8 mut)) (np i64)) -> i64
+  (if (< (len mask) 8) (return -1))
+  (let ((m i64 (load-u64 mask 0)) (answer i64 -1))
+    (while (and (!= m 0) (< answer 0))
+      (let ((v i64 (ctz m)))
+        (set! m (bit-and m (- m 1)))
+        (if (< v np) (set! answer v))))
+    (put-u64! mask 0 m)
+    (return answer)))
+
+;; Clamp a host timestamp to the block and flag it if it belongs to chunk zero.
+;; -1 records an absent header. The low 32 bits are the cache entry for a split block.
+(def adsp_s_clap_first_event ((time i64) (frames i64) (chunk i64)) -> i64
+  (if (or (< time 0) (= frames 0)) (return -1))
+  (let ((ev i64 (if (>= time frames) (- frames 1) time)))
+    (return (bit-or ev (if (< ev chunk) 4294967296 0)))))
+
+;; Restore the max heap below a hole after its root has moved. Keys order by
+;; chunk number and then original host index, preserving order within a chunk.
+(def- clap-sift ((queue (slice u8 mut)) (hole i64) (n i64) (key i64)) -> i64
+  (let ((root i64 hole) (child i64 (+ (shl hole 1) 1)))
+    (while (< child n)
+      (let ((v i64 (load-u64 queue (shl child 3))) (right i64 (+ child 1)))
+        (if (< right n)
+          (let ((r i64 (load-u64 queue (shl right 3))))
+            (if (> r v) (progn (set! v r) (set! child right)))))
+        (if (<= v key) (break))
+        (put-u64! queue (shl root 3) v)
+        (set! root child)
+        (set! child (+ (shl child 1) 1))))
+    (put-u64! queue (shl root 3) key)
+    (return 0)))
+
+;; Pack only deferred events. Monotone chunk numbers need no sort. For an
+;; unsorted host use in-place heapsort, with bounded O(n log n) preparation.
+(def- clap-queue ((times (slice u8)) (queue (slice u8 mut)) (n i64) (chunk i64)) -> i64
+  (let ((used i64 0) (prev i64 0) (ordered i64 1) (i i64 0))
+    (while (< i n)
+      (let ((time i64 (load-u32 times (shl i 2))))
+        (if (and (>= time chunk) (!= time 4294967295))
+          (let ((bucket i64 (udiv time chunk)))
+            (if (< bucket prev) (set! ordered 0))
+            (set! prev bucket)
+            (put-u64! queue (shl used 3) (bit-or (shl bucket 8) i))
+            (set! used (+ used 1)))))
+      (set! i (+ i 1)))
+    (if (= ordered 0)
+      (let ((parent i64 (shr used 1)) (end i64 (- used 1)))
+        (while (> parent 0)
+          (set! parent (- parent 1))
+          (call-leaf clap-sift queue parent used (load-u64 queue (shl parent 3))))
+        (while (> end 0)
+          (let ((key i64 (load-u64 queue (shl end 3))))
+            (put-u64! queue (shl end 3) (load-u64 queue 0))
+            (call-leaf clap-sift queue 0 end key))
+          (set! end (- end 1)))))
+    (return used)))
+
+;; Advance through the due indices exactly once across all later chunks.
+;; -1 initializes the queue from chunk zero's times. Each result packs the
+;; total count, the end of this chunk's range and its start in 16-bit fields.
+(def adsp_s_clap_chunk_due ((times (slice u8)) (queue (slice u8 mut)) (n i64)
+                           (chunk i64) (prev i64) (end i64)) -> i64
+  (let ((lim i64 (if (> n 256) 256 n)))
+    (if (or (<= lim 0) (<= chunk 0) (<= end 0)
+            (< (len times) (shl lim 2)) (< (len queue) (shl lim 3)))
+      (return 0))
+    (let* ((count i64 (if (< prev 0) (call-leaf clap-queue times queue lim chunk) (shr prev 32)))
+           (start i64 (if (< prev 0) 0 (bit-and (shr prev 16) 65535)))
+           (next i64 start) (bucket i64 (udiv (- end 1) chunk)))
+      (if (or (> count lim) (> start count)) (return 0))
+      (while (< next count)
+        (if (> (shr (load-u64 queue (shl next 3)) 8) bucket) (break))
+        (set! next (+ next 1)))
+      (return (bit-or (shl count 32) (bit-or (shl next 16) start))))))
+
+;; What a decoded host event asks for, given the note map (an empty slice when the plugin has none):
+;; 1 sets a parameter, 2 starts a note, 3 ends the matched voices, and 4 changes their volume. Notes
+;; need a note map with voices, volume also needs a velocity parameter, and everything else is 0.
+(def adsp_s_clap_ev_action ((kind i64) (nm (slice u8))) -> i64
+  (if (= kind 1) (return 1))
+  (if (or (< (len nm) 28) (= (load-u32 nm 0) 0)) (return 0))
+  (if (= kind 2) (return 2))
+  (if (= kind 3) (return 3))
+  (if (and (= kind 4) (!= (load-u32 nm 20) 4294967295)) (return 4))
+  (return 0))
+
+;; Plan the note-off scan past the 256-event prefix as a limit plus an overflow bit at 2^32, or 0 when
+;; no scan is due. The scan reads at most 2048 events and only matters for a plugin with voices; past
+;; 2048 a note-off may hide anywhere, so the overflow bit tells the caller to arm every active voice.
+(def adsp_s_clap_suffix_plan ((in_count i64) (nm (slice u8))) -> i64
+  (let ((n i64 (bit-and in_count 4294967295)))
+    (if (or (<= n 256) (< (len nm) 28) (= (load-u32 nm 0) 0)) (return 0))
+    (return (bit-or (call-leaf adsp_s_clap_cap_u32 n 2048) (if (> n 2048) 4294967296 0)))))
+
+;; Advance a state stream by the `n` bytes a host callback reports, or -1 when it reports no progress
+;; or more than the caller asked for. Either report would otherwise spin or overrun the state buffer.
+(def adsp_s_clap_stream_next ((off i64) (sz i64) (n i64)) -> i64
+  (if (or (< off 0) (< sz off) (<= n 0) (> n (- sz off))) (return -1))
+  (return (+ off n)))
+
+;; Whether binary64 bits name a finite value, read from the exponent alone. Text a host types may parse
+;; as infinity or NaN, and neither may reach a parameter; signaling NaNs raise nothing here.
+(def adsp_s_clap_f64_finite ((bits i64)) -> i64
+  (return (if (= (bit-and bits 9218868437227405312) 9218868437227405312) 0 1)))
+
+;; Port type code for a channel count: 1 for mono, 2 for stereo, and 0 when CLAP has no name for the
+;; layout and the caller must hand over a null type.
+(def adsp_s_clap_port_type ((ch i64)) -> i64
+  (let ((n i64 (bit-and ch 4294967295)))
+    (return (if (or (= n 1) (= n 2)) n 0))))
+
+;; Whether a NUL-terminated host string equals a literal. The read stops at the literal's end or at
+;; the first differing byte, so a host string of any length costs at most the literal's bytes.
+(def- clap-id-eq ((id (ptr u8)) (key (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len key))
+      (if (!= (ptr-load-u8 id i) (at key i)) (return 0))
+      (set! i (+ i 1)))
+    (return (if (= (ptr-load-u8 id i) 0) 1 0))))
+
+;; Extension a host asks for by name: 1 audio ports, 2 note ports, 3 parameters, 4 state, and 0 for a
+;; null or unknown name. C answers with the vtable the code names, because only C holds those pointers.
+(def adsp_s_clap_ext_id ((id (ptr u8))) -> i64
+  (if (ptr-null? id) (return 0))
+  (if (!= (call-leaf clap-id-eq id (bytes "clap.audio-ports")) 0) (return 1))
+  (if (!= (call-leaf clap-id-eq id (bytes "clap.note-ports")) 0) (return 2))
+  (if (!= (call-leaf clap-id-eq id (bytes "clap.params")) 0) (return 3))
+  (if (!= (call-leaf clap-id-eq id (bytes "clap.state")) 0) (return 4))
+  (return 0))
