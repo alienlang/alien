@@ -7,7 +7,9 @@
 ;;;      and fx/ zero-div, followed by heavy post-catch allocation under GC64K;
 ;;;   4) xa-jit-sandbox trap through nested r12/r13 frames + post-sandbox GC64K alloc;
 ;;;   5) catch-return inside with-arena unwinding through r12/r13 frames;
-;;;   6) x86-64 (-O1, -O2, GC64K) + alien-ir-verify + AArch64 QEMU parity.
+;;;   6) x86-64 (-O1, -O2, GC64K) + alien-ir-verify + AArch64 QEMU parity;
+;;;   7) a scanner which leaves r12/r13 untouched on some paths returns with both intact (-O1, -O2, -Os, AArch64), and
+;;;      alien-ir-verify accepts it and lib/os/display_commit.aln (every return restores the callee-saved registers).
 
 (import sh :as sh)
 (import runner_fixtures :only (count-substr-from))
@@ -138,6 +140,56 @@
             (print (cat "[FAIL] " (cat label (cat " rc=" (cat (str (at rr 0)) (cat " got=" (cat got (cat " exp=" expected))))))))
             nil))))))
 
+;; `scan` tests a byte three times against the same set, and some of its exits never write a saved register. `run`
+;; allocates after it, so a lost nursery pointer or limit shows.
+(def- w10a-exit-prog () -> str
+  "(def- scan ((s str) (i i64) (n i64) (sep i64) (lo i64) (hi i64)) -> i64
+  (cond
+    ((fx< n -1) (scan s i n sep lo hi))
+    ((fx= (byte s i) sep) -1)
+    (t
+     (let* ((j (fx+ i 1)) (b0 (byte s j)))
+       (cond
+         ((fx>= b0 49) (if (fx> (fxshr j 13) hi) -1 j))
+         ((fx= b0 48) (let ((q (fx+ j 1))) (if (and (fx< q n) (let ((c (byte s q))) (or (fx= c 46) (fx= c 101) (fx= c 69)))) -1 q)))
+         ((and (fx< (fx- 0 (fx+ j 1)) lo) (let ((c (byte s (fx+ j 1)))) (or (fx= c 46) (fx= c 101) (fx= c 69)))) (if (fx> hi 7) -2 (fx+ j 3)))
+         (t -1))))))
+(def- mk ((n i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (mk (fx- n 1) (cons n acc))))
+(def- sum ((xs (list i64)) (a i64)) -> i64 (if (null xs) a (sum (cdr xs) (fx+ a (car xs)))))
+(def run ((s str) (i i64) (hi i64)) -> i64
+  (let* ((p (scan s i (len s) 58 1 hi)) (q (scan s i (len s) 44 -536870912 536870911)))
+    (fx+ (fx+ p q) (sum (mk 100 nil) 0))))
+")
+
+;; Build the scanner with option `opt` (and the `target` options) and run it through `runner`.
+(def- w10a-exit-lane ((src str) (out str) (opt str) (target (list str)) (runner (list str)) (label str)) -> bool (!io !fs-ro !exec)
+  (let* ((cr (sh/exec-cmd (append (list "./build/alien" "--file" src opt "--out-elf" out) target) ""))
+         (rr (if (= (at cr 0) 0)
+               (sh/exec-cmd (append runner (list out "--call" "run" "--args" "(\"0aa1:2,3\" 1 7)")) "") cr))
+         (ok (and (= (at rr 0) 0) (equal (at rr 1) "5054\n"))))
+    (print (if ok (cat "[PASS] exits restore r12/r13 " label)
+             (cat "[FAIL] exits restore r12/r13 " label " rc=" (str (at rr 0)) " got=" (at rr 1) (at rr 2))))
+    ok))
+
+;; Run alien-ir-verify on one source file.
+(def- w10a-exit-verify ((src str) (label str)) -> bool (!io !fs-ro !exec)
+  (let* ((iv (sh/exec-cmd (list "./build/alien-ir-verify" "--file" src) "")) (ok (= (at iv 0) 0)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") "exits restore r12/r13 alien-ir-verify " label
+             (if ok "" (cat ": " (at iv 1) (at iv 2)))))
+    ok))
+
+;; Verify that every exit restores a borrowed r12/r13: program results, the verifier on it, and on the shipped library.
+(def- w10a-run-exits ((tmp str)) -> bool (!io !fs-ro !fs-rw !exec)
+  (let* ((src (cat tmp "/exits.aln")) (out (cat tmp "/exits_bin")) (qemu (sh/which "qemu-aarch64"))
+         (_ (write-file src (w10a-exit-prog)))
+         (ok1 (w10a-exit-lane src out "-O1" nil nil "x86-64 -O1"))
+         (ok2 (w10a-exit-lane src out "-O2" nil nil "x86-64 -O2"))
+         (ok3 (w10a-exit-lane src out "-Os" nil nil "x86-64 -Os"))
+         (ok4 (if (null qemu) (progn (print "[SKIP] exits aarch64-linux -O2 (qemu-aarch64 not found)") t)
+                (w10a-exit-lane src out "-O2" (list "--target" "aarch64-linux") (list qemu) "aarch64-linux -O2")))
+         (ok5 (w10a-exit-verify src "scanner")) (ok6 (w10a-exit-verify "lib/os/display_commit.aln" "display_commit")))
+    (and ok1 ok2 ok3 ok4 ok5 ok6)))
+
 ;; Verify xa-jit-sandbox trap inside r12/r13 noheap frame does not truncate host nursery limit r13.
 (def- w10a-run-sandbox ((tmp str)) -> bool (!io !fs-ro !fs-rw !exec)
   (let* ((src (cat tmp "/sb.aln"))
@@ -259,7 +311,7 @@
               (progn (print "[PASS] rt_restore_heap_regs 0x5A5A5A23 trap + rt_err_arity_clo/vsz/expects fail-closed") t)
               (progn (print (cat "[FAIL] trap-hardening rc=" (cat (str (at rr 0)) (cat " got=" got)))) nil))))))))
 
-;; Entry point: verify ir-verify, objdump, x86-64 O1/O2/GC64K, unwind, sandbox, trap hardening, and AArch64 parity.
+;; Entry point: verify ir-verify, objdump, x86-64 O1/O2/GC64K, unwind, sandbox, trap hardening, AArch64 parity and exits.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((tmp (sh/mktemp-dir "w10a_noheap_"))
          (src (cat tmp "/e2e.aln"))
@@ -276,8 +328,9 @@
          (ok-sb (w10a-run-sandbox tmp))
          (ok-sec (w10a-run-trap-hardening tmp))
          (ok-a64 (w10a-run-aarch64 src tmp expected))
+         (ok-ex (w10a-run-exits tmp))
          (_ (sh/rm-rf tmp))
-         (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-sec ok-a64)))
+         (all-ok (and ok-dis ok-jit ok-o1 ok-o2 ok-gc ok-sb ok-sec ok-a64 ok-ex)))
     (if all-ok
       (progn (print "W10A r12/r13 noheap: all passed") 0)
       (progn (print "W10A r12/r13 noheap: FAILED") 1))))

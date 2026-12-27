@@ -1746,7 +1746,37 @@
                      (add-i 16 0 11) (ldr-rx 6 16 1 0) (add-r 3 3 6) (add-i 1 1 8) (cmp-r 1 2) (bcond "lt" 91)
                      (b 92) (lbl 92) (mov-rr 0 3) (ret)
                      (lbl 96) (stp-pre 29 30 31 -2) (mov-rr 29 31) (bl "rt_prim_oob") (brk 0)))))
+      (xa-be-a64-cs-ret-selftest)
       (xa-be-a64-wave2-selftest))))
+
+;; Callee-saved registers keep the caller's value at every exit, so no pass may treat them as dead there: an earlier pass
+;; drops the reload on a path which never wrote the register.
+(def- xa-be-a64-cs-ret-selftest ()
+  (let ((dead (lambda (r xs sr) (xa-be-a64-pp-dead-after-p r xs (map) (map) nil sr sr nil 16)))
+        (epi '((mov-rr 31 29) (ldp-post 29 30 31 8) (ret))))
+    (and
+      (xa-a64a-all-p
+        (lambda (r)
+          (and (null (funcall dead r '((ret)) t)) (null (funcall dead r '((ret)) nil))
+               (null (funcall dead r epi t)) (null (funcall dead r (cons '(str-x 31 28 224) epi) nil))
+               (null (funcall dead r '((b "xfn_g")) t)) (null (funcall dead r '((br 16)) t))))
+        '(19 20 21 22 23 24 25 26 27 28))
+      (xa-a64a-all-p (lambda (r) (funcall dead r (cons (list 'ldur-x r 29 -24) epi) t)) '(19 20 21 22 23 24 25))
+      (xa-a64a-all-p (lambda (r) (and (funcall dead r epi t) (funcall dead r epi nil))) '(8 9 15 16 17))
+      (funcall dead 1 epi t) (null (funcall dead 1 epi nil)) (null (funcall dead 0 epi t))
+      ;; Only the saved `x19` is free for the loop base. Any exit without its reload keeps it from being borrowed.
+      (not (null (xa-be-a64-lh-selftest-run (xa-be-a64-cs-ret-loop nil (cons '(ldur-x 19 29 -24) epi)))))
+      (null (xa-be-a64-lh-selftest-run (xa-be-a64-cs-ret-loop nil epi)))
+      (null (xa-be-a64-lh-selftest-run (xa-be-a64-cs-ret-loop (cons '(cbnz 4 93) (append epi '((lbl 93))))
+                                         (cons '(ldur-x 19 29 -24) epi)))))))
+
+;; A framed loop which saves `x19` and keeps `x0..x15` busy, with the code `early` inside the loop and `last` at the end.
+(def- xa-be-a64-cs-ret-loop (early last)
+  (append '((lbl "f") (stp-pre 29 30 31 -8) (mov-rr 29 31) (stur-x 19 29 -24)
+            (lbl 91) (add-i 16 1 11) (ldr-rx 6 16 2 0) (add-r 4 4 6))
+    (append early
+      (append '((add-i 2 2 8) (cmp-r 2 3) (bcond "lt" 91))
+        (append (xa-air-map-list-loop (lambda (r) (list 'add-r 0 0 r)) '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) nil) last)))))
 
 ;; Selftest helper: run `xa-be-a64-pp-hoist-base-off` on `ir` with fresh liveness, returning the rewrite or nil if unchanged.
 (def- xa-be-a64-lh-selftest-run (ir)
