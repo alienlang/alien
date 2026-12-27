@@ -292,11 +292,10 @@
   ;; 4. Frame Commands, Scan Windows & RX Intake
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff gen is non-increasing relative to the highest generation previously armed for buf-id.
+  ;; Compare with the last armed generation, using -1 for a missing entry.
   (def- slot-gen-reused-p ((lgen (map i64 i64)) (buf-id i64) (gen i64)) -> bool
-    (match (res/map-get-opt lgen buf-id)
-      ((res/None) (fx< gen 0))
-      ((res/Some prev) (fx<= gen prev))))
+    (let ((prev (get lgen buf-id)))
+      (fx<= gen (if (or (not (null prev)) (has lgen buf-id)) prev -1))))
 
   ;; Process a link FrameCmd: unconditionally reject FramePostTx and arm monotonic FrameRepostRx slots.
   (def wlan-drv-handle-frame-cmd ((st WlanDrvState) (cmd nabi/FrameCmd))
