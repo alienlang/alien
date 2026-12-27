@@ -11,6 +11,7 @@
 (module leaf_cabi_w4d
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export w4d-run)
 
   ;; Record one check into (pass fail mand-skip opt-skip) counters and print it.
@@ -65,7 +66,7 @@
   (def w4d-live-x64 (st alien oc gcc dir tag tgt extra) (!io !fs-ro !exec)
     (let* ((src (cat (w4d-fix) "/pc_w4d.aln"))
            (host (cat (w4d-fix) "/hosts/host_w4d.aln"))
-           (stub (cat (w4d-fix) "/cabi_x64_stub.c"))
+           (rt (cat dir "/w4d_x64_rt.o"))
            (hobj (cat dir "/w4d_x64_host.o"))
            (obj (cat dir "/w4d_" tag ".o"))
            (gobj (cat dir "/w4d_" tag "_g.o"))
@@ -77,7 +78,8 @@
                      (t (w4d-run-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (w4d-fix)
                                        "--caps" "io,ffi" "--out-obj" hobj "--file" host)))))
            (gr (if (w4d-ok-p hr) (w4d-run-cmd (append (cons oc (w4d-slow-flags)) (list obj gobj))) hr))
-           (lr (if (w4d-ok-p gr) (w4d-run-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj stub gobj "-lm" "-pthread")) gr))
+           (rr (if (w4d-ok-p gr) (hb/x64-rt-obj alien rt) gr))
+           (lr (if (w4d-ok-p rr) (w4d-run-cmd (list gcc "-o" exe hobj rt gobj "-lm" "-pthread")) rr))
            (rs (if (w4d-ok-p lr) (w4d-run-cmd (list exe "--st2-first")) lr))
            (rx (if (w4d-ok-p rs) (w4d-run-cmd (list exe)) rs))
            (ok (and (w4d-ok-p lr) (w4d-ok-p rs) (s/contains (at rs 1) "W4D_ST2_OK")
@@ -96,7 +98,6 @@
         (w4d-opt-skip st "W4D live aarch64-linux (qemu-aarch64)" "llvm-objcopy/aarch64-linux-gnu-objcopy, clang, ld.lld or qemu-aarch64")
         (let* ((src (cat (w4d-fix) "/pc_w4d.aln"))
                (host (cat (w4d-fix) "/hosts/host_w4d.aln"))
-               (stub (cat (w4d-fix) "/cabi_a64_stub.c"))
                (obj (cat dir "/w4d_a64.o"))
                (gobj (cat dir "/w4d_a64_g.o"))
                (ho (cat dir "/w4d_a64_host.o"))
@@ -109,11 +110,7 @@
                      (w4d-run-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (w4d-fix)
                                     "--caps" "io,ffi" "--out-obj" ho "--file" host))
                      gr))
-               (cr (if (w4d-ok-p hr)
-                     (w4d-run-cmd (list clang "--target=aarch64-linux-gnu"
-                                    "-ffreestanding" "-fno-stack-protector" "-nostdlib"
-                                    "-O2" "-Wall" "-Wextra" "-c" stub "-o" so))
-                     hr))
+               (cr (if (w4d-ok-p hr) (hb/a64-rt-obj alien clang lld so) hr))
                (lr (if (w4d-ok-p cr) (w4d-run-cmd (list lld "-static" "-e" "_start" "-o" exe so ho gobj)) cr))
                (rs (if (w4d-ok-p lr) (w4d-run-cmd (list qemu exe "--st2-first")) lr))
                (rx (if (w4d-ok-p rs) (w4d-run-cmd (list qemu exe)) rs))

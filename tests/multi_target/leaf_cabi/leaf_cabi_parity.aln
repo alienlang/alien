@@ -10,6 +10,7 @@
 (module leaf_cabi_parity
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export par-run)
 
   (def- par-chk (st name ok) !io
@@ -60,17 +61,18 @@
                         (cat "--redefine-sym=xa_lf_slow_" n "=lf_slow_" n))
                   acc)))))
 
-  ;; Compile the Pure-Alien host (once per dir) and link it with the shared glibc stub, cs_x64.S, and gobj into exe.
+  ;; Compile the Pure-Alien host (once per dir) and link it with cabi_x64_rt.als, cs_x64.S, and gobj into exe.
   (def- par-link-x64 (alien gcc dir gobj exe) (!fs-ro !exec)
     (let* ((ho (cat dir "/par_x64_host.o"))
+           (rt (cat dir "/par_x64_rt.o"))
            (hr (if (sh/file-p ho)
                  (vec 0 "" "")
                  (par-cmd (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" ho
-                                "--file" (cat (par-fix) "/hosts/host_parity.aln"))))))
-      (if (par-ok-p hr)
-        (par-cmd (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" exe ho (cat (par-fix) "/cabi_x64_stub.c")
-                       (cat (par-fix) "/cs_x64.S") gobj "-lm" "-pthread"))
-        hr)))
+                                "--file" (cat (par-fix) "/hosts/host_parity.aln")))))
+           (rr (if (par-ok-p hr) (hb/x64-rt-obj alien rt) hr)))
+      (if (par-ok-p rr)
+        (par-cmd (list gcc "-o" exe ho rt (cat (par-fix) "/cs_x64.S") gobj "-lm" "-pthread"))
+        rr)))
 
   ;; Pure-Alien ELF64 `.text` file-offset reader + hex parser for live SIMD trap-patch verification.
   (def- par-u16-le (b o) (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
@@ -278,7 +280,7 @@
                      (par-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" (par-fix) "--caps" "io,ffi" "--out-obj" hobj
                                     "--file" (cat (par-fix) "/hosts/host_parity.aln")))
                      gr))
-               (cr (if (par-ok-p hr) (par-cmd (append cc (list (cat (par-fix) "/cabi_a64_stub.c") "-o" sobj))) hr))
+               (cr (if (par-ok-p hr) (hb/a64-rt-obj alien clang lld sobj) hr))
                (ar (if (par-ok-p cr) (par-cmd (append cc (list (cat (par-fix) "/cs_a64.S") "-o" cobj))) cr))
                (lr (if (par-ok-p ar) (par-cmd (append (list lld "-static" "-nostdlib" "-e" "_start" "-o" exe) (append hobjs (list gobj)))) ar))
                (rx (if (par-ok-p lr) (par-cmd (list qemu exe)) lr))
@@ -323,6 +325,34 @@
       (if (not ok) (print (cat "    par-diam48: rc=" (str (at br 0)) " dt=" (str dt) "ms " (s/trim (par-out br)))) nil)
       (par-chk st (cat "Parity compile-time O(|body|): 48-step shared-DAG diamond compiled in " (str dt) " ms (no exponential blowup)") ok)))
 
+  ;; The full AArch64 probe on its own, for hosts that link a libc: it must assemble for Linux and for macOS, where
+  ;; x18 is reserved, and both objects must carry the probe and its three 64-bit words.
+  (def- par-full-probe (st dir) (!io !fs-ro !exec)
+    (let ((name "Full AArch64 probe (-DCS_FULL_PROBE) assembles for Linux and macOS arm64, with cs_bad/cs_fill/cs_open and no x18 on macOS")
+          (clang (par-tool "CLANG" '("clang") '("/opt/llvm/bin/clang" "/usr/bin/clang")))
+          (nm (par-tool "LLVM_NM" '("llvm-nm") '("/opt/llvm/bin/llvm-nm" "/usr/bin/llvm-nm")))
+          (od (par-tool "LLVM_OBJDUMP" '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump" "/usr/bin/llvm-objdump"))))
+      (if (or (null clang) (null nm) (null od))
+        (par-opt-skip st name "clang, llvm-nm or llvm-objdump")
+        (let* ((src (cat (par-fix) "/cs_a64.S"))
+               (lin (cat dir "/cs_full_linux.o")) (mac (cat dir "/cs_full_macos.o"))
+               (rl (par-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-DCS_FULL_PROBE" "-c" src "-o" lin)))
+               (rm (if (par-ok-p rl)
+                     (par-cmd (list clang "--target=aarch64-apple-darwin" "-ffreestanding" "-DCS_FULL_PROBE" "-c" src "-o" mac))
+                     rl))
+               (sl (if (par-ok-p rm) (at (par-cmd (list nm lin)) 1) ""))
+               (sm (if (par-ok-p rm) (at (par-cmd (list nm mac)) 1) ""))
+               (dis (if (par-ok-p rm) (at (par-cmd (list od "-d" mac)) 1) ""))
+               (ok (and (par-ok-p rm)
+                        (s/contains sl " T cs_probe4\n") (s/contains sl " D cs_bad\n") (s/contains sl " D cs_fill\n")
+                        (s/contains sl " D cs_open\n") (s/contains sm " T _cs_probe4\n") (s/contains sm " D _cs_bad\n")
+                        (s/contains sm " D _cs_fill\n") (s/contains sm " D _cs_open\n")
+                        (fx> (len dis) 0) (not (s/contains dis "\tx18")) (not (s/contains dis " x18,")) (not (s/contains dis " x18\n"))
+                        (not (s/contains dis "[x18")) (not (s/contains dis " x18]")) (not (s/contains dis "\tw18"))
+                        (not (s/contains dis " w18,")) (not (s/contains dis " w18\n")))))
+          (if ok nil (print (cat "    full-probe: " (s/trim (par-out rm)) "\n" sl sm)))
+          (par-chk st name ok)))))
+
   (def par-run (st _comp alien dir) (!io !fs !fs-ro !exec)
     (let* ((s1 (par-qualify st alien dir "x64_o2" "x86-64-linux" "-O2" nil))
            (s2 (par-qualify s1 alien dir "x64_o1" "x86-64-linux" "-O1" nil))
@@ -340,4 +370,4 @@
                  (par-live-x64 s7 alien oc gcc dir "r15" "x86-64-linux" "-O2" '("--lib-tc=r15"))))
            (s9 (if (or (null oc) (null gcc)) (par-skip s8 "Parity live android" "objcopy or gcc")
                  (par-live-x64 s8 alien oc gcc dir "android" "x86-64-linux-android" "-O2" nil))))
-      (par-live-a64 s9 alien dir))))
+      (par-full-probe (par-live-a64 s9 alien dir) dir))))

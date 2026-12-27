@@ -1,0 +1,68 @@
+;;; Host side of the Test #11 per-PC signal probe on freestanding AArch64 (a64_sig_probe.als), shared by host_pc_a64.aln and
+;;; host_w4a3_a64.aln: register the fast ranges, install the handler and timer, and report the instructions still to be hit.
+
+(module a64_sig_util
+  (import cabi_host_util :as u)
+  (export sig-add-ranges sig-start sig-stop sig-miss sig-miss-str)
+
+  (extern-c c-add "cabi_sig_add" ((lo u64) (hi u64)) -> i32)
+  (extern-c c-decode "cabi_sig_decode" ((on i64) (lo u64) (hi u64)) -> i64)
+  (extern-c c-action "cabi_sig_action" ((act c-ptr)) -> i64)
+  (extern-c c-timer "cabi_sig_timer" ((itv c-ptr)) -> i64)
+  (extern-c c-seen "cabi_sig_seen" ((k i64) (i i64)) -> i64)
+
+  ;; Fast range [lo . bytes) of each leaf, from xa_lf_fast_<f> up to lf_slow_<f>, registered with the handler.
+  (def sig-add-ranges ((sy any) (fs (list str))) -> (list (pair int int)) (!io !ffi)
+    (if (null fs)
+      nil
+      (let* ((lo (u/cabi-sym sy (cat "xa_lf_fast_" (car fs)))) (hi (u/cabi-sym sy (cat "lf_slow_" (car fs)))))
+        (u/cabi-chk (and (> hi lo) (<= (- hi lo) 1024) (fx>= (c-add lo hi) 0)) (cat "range " (car fs)))
+        (cons (cons lo (- hi lo)) (sig-add-ranges sy (cdr fs))))))
+
+  ;; Install the handler and a 20 us timer. sp0 (0 = none) is the address of the probe's saved entry sp, for depth tracking;
+  ;; decode turns on the decoder for stores below sp, over the main thread's stack.
+  (def sig-start ((sy any) (sp0 int) (decode bool)) -> bool (!io !ffi)
+    (let ((act (ffi-alloc-buf 32)) (itv (ffi-alloc-buf 32)) (sp (ffi-read-u64 (u/cabi-sym sy "entry_sp") 0)))
+      (c-decode (if decode 1 0) (- (u64-and sp 18446744073709547520) 4194304) (+ sp 4096))
+      (ffi-write-u64 (u/cabi-sym sy "cabi_sig_sp0") 0 sp0)
+      (ffi-write-u64 act 0 (u/cabi-sym sy "cabi_sig_entry"))
+      (ffi-write-u64 act 8 335544324)     ; SA_RESTART, SA_RESTORER, SA_SIGINFO
+      (ffi-write-u64 act 16 (u/cabi-sym sy "cabi_sig_restorer"))
+      (ffi-write-u64 act 24 0)
+      (ffi-memset itv 0 32)
+      (ffi-write-u64 itv 8 20)
+      (ffi-write-u64 itv 24 20)
+      (u/cabi-chk (and (fx= (c-action act) 0) (fx= (c-timer itv) 0)) "sigaction / setitimer")))
+
+  ;; Disarm the timer; the handler stays.
+  (def sig-stop () -> bool (!io !ffi)
+    (let ((itv (ffi-alloc-buf 32)))
+      (ffi-memset itv 0 32)
+      (u/cabi-chk (fx= (c-timer itv) 0) "stop setitimer")))
+
+  ;; State of instruction i of range k at lo: 0 for padding (a NOP or zero word), 1 when never interrupted, 2 when it was.
+  (def- word-state ((lo int) (k i64) (i i64)) -> i64 !ffi
+    (let ((w (ffi-read-u32 lo (fx* i 4))))
+      (cond
+        ((or (= w 3573751839) (= w 0)) 0)
+        ((fx= (c-seen k i) 0) 1)
+        (t 2))))
+
+  ;; (need missing) instruction counts over the registered ranges.
+  (def sig-miss ((rs (list (pair int int)))) -> (list i64) !ffi (miss-loop rs 0 0 0 0))
+  (def- miss-loop ((rs (list (pair int int))) (k i64) (i i64) (need i64) (miss i64)) -> (list i64) !ffi
+    (cond
+      ((null rs) (list need miss))
+      ((>= (fx* i 4) (cdr (car rs))) (miss-loop (cdr rs) (fx+ k 1) 0 need miss))
+      (t (let ((w (word-state (car (car rs)) k i)))
+           (miss-loop rs k (fx+ i 1) (if (fx> w 0) (fx+ need 1) need) (if (fx= w 1) (fx+ miss 1) miss))))))
+
+  ;; " miss k+off" for every missed instruction, collected in reverse and joined once.
+  (def sig-miss-str ((rs (list (pair int int)))) -> str !ffi (string-join (reverse (miss-acc rs 0 0 nil)) ""))
+  (def- miss-acc ((rs (list (pair int int))) (k i64) (i i64) (acc (list str))) -> (list str) !ffi
+    (cond
+      ((null rs) acc)
+      ((>= (fx* i 4) (cdr (car rs))) (miss-acc (cdr rs) (fx+ k 1) 0 acc))
+      ((fx= (word-state (car (car rs)) k i) 1)
+       (miss-acc rs k (fx+ i 1) (cons (cat " miss " (str k) "+" (str (fx* i 4))) acc)))
+      (t (miss-acc rs k (fx+ i 1) acc)))))

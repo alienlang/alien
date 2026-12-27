@@ -1,0 +1,140 @@
+;;; tests/multi_target/cabi_host_build.aln -- Builds the runtime objects of the leaf_cabi hosts (x86-64: cabi_x64_rt.als;
+;;; freestanding AArch64: a64_host_rt.als, a64_sig_probe.als and cs_a64.S -DA64_HOST_RT) and the live Wave 4B host
+;;; host_w4b_a64.aln, for leaf_cabi_test.aln and a64_os_size_and_tramp_test.aln. Every function that runs a command returns
+;;; its #(rc stdout stderr), or that of the first command that failed.
+
+(module cabi_host_build
+  (import sh :as sh)
+  (import str :as s)
+  (export x64-rt-obj a64-rt-obj a64-w4b-host a64-w4b-exe a64-w4b-run)
+
+  (type CmdResult (vec any))
+
+  (def- run ((argv (list any))) -> CmdResult (!fs-ro !exec) (sh/exec-timeout 180 nil argv ""))
+  (def- ok? ((r CmdResult)) -> bool (equal (at r 0) 0))
+  (def- fix () -> str "tests/multi_target/fixtures/leaf_cabi")
+
+  ;; Run commands in order up to the first failure.
+  (def- run-all ((cmds (list (list any))) (r CmdResult)) -> CmdResult (!fs-ro !exec)
+    (if (or (null cmds) (not (ok? r))) r (run-all (cdr cmds) (run (car cmds)))))
+
+  ;; Command lines for a Typed Alien-S leaf file, an assembly file (defs: preprocessor options), and a relocatable link.
+  (def- a64-als ((alien str) (name str) (out str)) -> (list any) (als-cmd alien "aarch64-linux" name out))
+  (def- als-cmd ((alien str) (tgt str) (name str) (out str)) -> (list any)
+    (list alien "--target" tgt "-O2" "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline" "--verify-ir"
+          "--out-obj" out "--file" (cat (fix) "/hosts/" name)))
+  (def- asm-cmd ((clang str) (defs (list str)) (name str) (out str)) -> (list any)
+    (append (list clang "--target=aarch64-linux-gnu" "-c" (cat (fix) "/" name) "-o" out) defs))
+  (def- join-cmd ((lld str) (out str) (objs (list str))) -> (list any) (append (list lld "-r" "-o" out) objs))
+
+  ;; Build the x86-64 platform object out.
+  (def x64-rt-obj ((alien str) (out str)) -> CmdResult (!fs-ro !exec)
+    (run (als-cmd alien "x86-64-linux" "cabi_x64_rt.als" out)))
+
+  ;; Build _start, threads, TLS and the signal probe into the single object out.
+  (def a64-rt-obj ((alien str) (clang str) (lld str) (out str)) -> CmdResult (!fs-ro !exec)
+    (a64-rt alien clang lld nil out))
+  (def- a64-rt ((alien str) (clang str) (lld str) (defs (list str)) (out str)) -> CmdResult (!fs-ro !exec)
+    (let ((a (cat out ".S.o")) (b (cat out ".als.o")) (c (cat out ".sig.o")))
+      (run-all (list (asm-cmd clang (cons "-DA64_HOST_RT" defs) "cs_a64.S" a) (a64-als alien "a64_host_rt.als" b)
+                     (a64-als alien "a64_sig_probe.als" c)
+                     (join-cmd lld out (list a b c)))
+        (vec 0 "" ""))))
+
+  ;; Build the live Wave 4B host as objects around the library: base.pre0.o or base.pre1.o goes before the library under
+  ;; test and base.post.o after it, so that the host's state words and cs_pad follow the library's zeroed data. The matching
+  ;; base.page object goes in between. Only the first prefix probes thread functions and destructors. The second enters them
+  ;; right at the top of their stack, as the C host did, because a probe frame there would absorb a load from far too high.
+  (def a64-w4b-host ((alien str) (clang str) (lld str) (base str)) -> CmdResult (!fs-ro !exec)
+    (let ((rt (cat base ".rt.o")) (h (cat base ".host.o")) (raw (cat base ".raw.o")) (st (cat base ".st.o")) (cs (cat base ".cs.o"))
+          (live (list "-DW4B_LIVE")))
+      (run-all
+        (list (asm-cmd clang (list "-DCS_PAGE_WORDS=2" "-DCS_PAGE_ZEROS=0") "cs_a64.S" (cat base ".page0.o"))
+              (asm-cmd clang (list "-DCS_PAGE_WORDS=350" "-DCS_PAGE_ZEROS=1984") "cs_a64.S" (cat base ".page1.o"))
+              (asm-cmd clang nil "w4a3_cs_a64.S" raw) (asm-cmd clang live "cs_a64.S" cs)
+              (a64-als alien "w4b_host_state.als" st)
+              (list alien "--target" "aarch64-linux" "-O2" "--lib" "--lib-prefix" "h_" "--caps" "io,ffi" "--strict-types"
+                    "--verify-ir" "--out-obj" h "--file" (cat (fix) "/hosts/host_w4b_a64.aln"))
+              (asm-cmd clang (list "-DA64_HOST_RT") "cs_a64.S" (cat base ".start.o"))
+              (join-cmd lld (cat base ".rt1.o") (list (cat base ".start.o") (cat rt ".als.o") (cat rt ".sig.o")))
+              (join-cmd lld (cat base ".pre0.o") (list h raw rt))
+              (join-cmd lld (cat base ".pre1.o") (list h raw (cat base ".rt1.o")))
+              (join-cmd lld (cat base ".post.o") (list st cs)))
+        (a64-rt alien clang lld live rt))))
+
+  ;; The library's pthread imports, which cs_a64.S provides as w4b_<name>.
+  (def- imports () -> (list str)
+    (list "self" "create" "join" "tryjoin_np" "getspecific" "setspecific" "key_create" "key_delete" "getattr_np" "attr_init"
+          "attr_destroy" "attr_getstack" "attr_setstack"))
+  (def- redefs ((ns (list str))) -> (list str)
+    (if (null ns) nil (cons (cat "--redefine-sym=pthread_" (car ns) "=w4b_pthread_" (car ns)) (redefs (cdr ns)))))
+
+  ;; First undefined symbol of an `objdump -t` listing that does not go through a w4b_ stub, or nil.
+  (def- unstubbed ((rows (list str))) -> (? str)
+    (cond
+      ((null rows) nil)
+      ((and (s/contains (car rows) "*UND*") (not (s/contains (car rows) " w4b_"))) (car rows))
+      (t (unstubbed (cdr rows)))))
+
+  ;; Link executable n of a64-w4b-exe; at-text places its code.
+  (def- link-cmd ((lld str) (base str) (lib str) (exe str) (n str) (at-text str)) -> (list any)
+    (list lld "-static" "--defsym=main=w4b_host_main" at-text "-o" (cat exe "." n) (cat base ".pre" n ".o") (cat base ".page" n ".o")
+          lib (cat base ".post.o")))
+
+  ;; Link library object obj (a build of w4b_a64.aln) with the host at base into exe.0 and exe.1, whose code and data lie at
+  ;; different page offsets, so that a wrong address hits something else in each: send its pthread imports to the stubs,
+  ;; make the runtime names that the host reads global, and check that no import bypasses the stubs.
+  (def a64-w4b-exe ((oc str) (od str) (lld str) (base str) (obj str) (exe str)) -> CmdResult (!fs-ro !exec)
+    (let* ((g (cat exe ".lib.o"))
+           (r (run-all
+                (list (append (list oc "--globalize-symbol=rt_lib_tc_count" "--globalize-symbol=rt_lib_err_active"
+                                "--globalize-symbol=rt_lib_tc_key" "--globalize-symbol=xa_lf_slow_a64_leaf_read"
+                                "--globalize-symbol=xa_lf_slow_a64_one_gpr_trap" "--globalize-symbol=xfn_1")
+                        (append (redefs (imports)) (list obj g)))
+                      (link-cmd lld base g exe "0" "-Ttext=0x400000")
+                      (link-cmd lld base g exe "1" "-Ttext=0x400a40")
+                      (list od "-t" g))
+                (vec 0 "" "")))
+           (u (if (ok? r) (unstubbed (s/split-lines (at r 1))) nil)))
+      (if (null u) r (vec 1 "" (cat "unstubbed import: " u)))))
+
+  ;; Run exe.0 and exe.1 under qemu, a command with options, each with its own kind of leftovers. rc is 0 only when both exit
+  ;; 0, print exactly the success line, and show no failed munmap in the system call trace; such a munmap means that the
+  ;; library lost the address or size of something it had mapped. An unknown system call fails too, since a dropped
+  ;; munmap number otherwise looks like a call that was never made. On failure stderr holds the reason.
+  ;;
+  ;; Each thread gets its own trace file. Qemu prints a call and its result separately, so one shared stream joins lines
+  ;; from different threads together: a healthy run can blame munmap for another call's error, and a real failed munmap
+  ;; can land on a line where nobody sees it.
+  (def a64-w4b-run ((qemu (list any)) (exe str)) -> CmdResult (!fs-ro !exec)
+    (let ((r0 (run-fill qemu exe "0"))) (if (ok? r0) (run-fill qemu exe "1") r0)))
+  (def- run-fill ((qemu (list any)) (exe str) (fill str)) -> CmdResult (!fs-ro !exec)
+    (let ((dir (sh/mktemp-dir "a64-w4b-trace")))
+      (if (null dir)
+        (vec 1 "" (cat "fill " fill " no trace directory"))
+        (let* ((r (run (append qemu (list "-d" "strace,tid" "-D" (cat dir "/log.%d") (cat exe "." fill) fill))))
+               (trace (trace-of dir (sys-readdir dir) nil))
+               (_c (sh/rm-rf dir))
+               (bad (first-bad (s/split-lines trace)))
+               (err (first-bad (s/split-lines (at r 2))))
+               ;; A host that dies before its first munmap leaves a trace without one. Its own message says more.
+               (why (cond (bad bad) (err err) ((not (s/contains trace "munmap(")) "no system call trace") (t nil))))
+          (if (and (ok? r) (null why) (equal (at r 1) "W4B_A64_OK\n"))
+            r
+            (vec 1 (at r 1) (cat "fill " fill " rc=" (str (at r 0)) " " (if (null why) "" why))))))))
+
+  ;; Every thread's trace in dir, one file after another.
+  (def- trace-of ((dir str) (ns (list str)) (acc (list str))) -> str !fs-ro
+    (if (null ns) (string-join (reverse acc) "\n") (trace-of dir (cdr ns) (cons (read-file (cat dir "/" (car ns))) acc))))
+
+  ;; First trace line with the host's own message, a fatal signal, a failed munmap or an unknown system call, or nil.
+  ;; Qemu prints "Unknown syscall N" for a number it doesn't know. The errno text appears only when a known call's
+  ;; handler returns ENOSYS, so the check needs both forms.
+  (def- first-bad ((rows (list str))) -> (? str)
+    (cond
+      ((null rows) nil)
+      ((or (s/contains (car rows) "W4B_FAIL") (s/contains (car rows) "uncaught target signal")
+           (s/contains (car rows) "Unknown syscall ") (s/contains (car rows) ") = -1 errno=38")
+           (and (s/contains (car rows) "munmap(") (s/contains (car rows) ") = -1 errno")))
+       (car rows))
+      (t (first-bad (cdr rows))))))

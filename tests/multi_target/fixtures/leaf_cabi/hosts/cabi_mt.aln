@@ -1,0 +1,18 @@
+;;; Multi-threaded fuzz arm of the x86-64 leaf_cabi hosts (host_g2w1, host_g2w2, host_g2w3), which are `--lib` objects so
+;;; that Alien code may run on foreign pthreads: eight threads run the host's worker, and every iteration must be counted.
+
+(module cabi_mt
+  (import cabi_host_util :as u)
+  (import w4b_host_util :only (run-threads))
+  (export mt-run mt-done)
+
+  ;; Store a worker's result in its argument block (w4b_host_util run-threads): 0 for the success sentinel, else the failed
+  ;; step, or 99.
+  (def mt-done ((a int) (rc i64)) -> int !ffi
+    (ffi-write-i64 a 16 (cond ((fx= rc 1515852340) 0) ((fx= rc 0) 99) (t rc)))
+    0)
+
+  ;; Run the thread entry at address fn on eight pthreads; together they must finish exactly n iterations.
+  (def mt-run ((fn int) (n i64)) -> bool (!io !ffi)
+    (run-threads 8 fn "worker")
+    (u/cabi-chk-eq (u/cabi-mt-tick) (fx+ n 1) "worker iterations")))

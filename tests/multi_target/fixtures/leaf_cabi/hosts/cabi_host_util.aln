@@ -3,7 +3,7 @@
 
 (module cabi_host_util
   (export
-    cabi-init cabi-err cabi-tls cabi-is-fs cabi-mt-tick cabi-run-mt-wk
+    cabi-init cabi-err cabi-tls cabi-is-fs cabi-mt-tick cabi-scrub
     cabi-chk cabi-chk-eq cabi-fast-chk cabi-bail-chk cabi-cstr-has cabi-alloc-str
     cabi-elf-syms cabi-sym)
 
@@ -12,7 +12,7 @@
   (extern-c c-tls "cabi_tls_reads" () -> u32)
   (extern-c c-is-fs "cabi_is_fs" () -> i32)
   (extern-c c-mt-tick "cabi_mt_tick" () -> i64)
-  (extern-c c-run-mt-wk "cabi_run_mt_wk" ((n i32) (exp_ticks i64)) -> i32)
+  (extern-c c-scrub "cabi_scrub" ((v i64)) -> i64)
 
   ;; Lifecycle & platform stub wrappers.
   (def cabi-init () -> i64 !ffi (c-init))
@@ -20,7 +20,8 @@
   (def cabi-tls () -> i64 !ffi (c-tls))
   (def cabi-is-fs () -> bool !ffi (not (fx= (c-is-fs) 0)))
   (def cabi-mt-tick () -> i64 !ffi (c-mt-tick))
-  (def cabi-run-mt-wk ((n i64) (exp-ticks i64)) -> i64 !ffi (c-run-mt-wk n exp-ticks))
+  ;; Overwrite 4 KiB of dead stack with a value that is no canonical address.
+  (def cabi-scrub () -> i64 !ffi (c-scrub 1152921504606846968))
 
   ;; Assert ok or abort with msg.
   (def cabi-chk ((ok bool) (msg str)) -> bool !io

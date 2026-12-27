@@ -1,7 +1,7 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4a3.aln
 ;;; Pure-Alien dual-arch core of the Wave 4A-3 live host for pc_w4a3.aln, imported by host_w4a3_x64.aln (glibc SysV and
 ;;; Android tc-r15, w4a3_cs_x64.S) and host_w4a3_a64.aln (freestanding AArch64 under qemu-aarch64, w4a3_cs_a64.S, with
-;;; the cabi_a64_stub.c pthread_getspecific counter proving zero TC lookups on fast calls and > 0 on bailouts):
+;;; the a64_host_rt.als pthread_getspecific counter proving zero TC lookups on fast calls and > 0 on bailouts):
 ;;;   "parity"   typed fast vs forced-slow parity across all 13 exports -> W4A3_OK
 ;;;   "cs"       Test #11 raw-slot callee-saved + caller-stack immutability canary through w4a3_raw_call with dirty
 ;;;              upper 32/56 bits in i32/u32/bool register and stack slots, plus canary negative controls -> W4A3_CS_OK
@@ -95,6 +95,7 @@
   (def w4a3-raw-call ((c int) (fn int)) -> (list int) !ffi
     (let ((l (lay)))
       (ffi-write-u64 c 0 fn)
+      (u/cabi-scrub)
       (c-raw-call c)
       (list (ffi-read-u64 c (nth 4 l)) (ffi-read-u64 c (nth 5 l)) (ffi-read-u64 c (nth 6 l)))))
 

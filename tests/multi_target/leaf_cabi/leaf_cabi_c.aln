@@ -29,6 +29,7 @@
 (module leaf_cabi_c
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export lcc-partc)
 
   ;; ===========================================================================================================
@@ -119,15 +120,16 @@
                                     "--out-obj" out "--file" (cat (lcc-fix) "/hosts/" host)) flags))))
 
   ;; Link Pure-Alien host host (fixtures dir) against obj for x86-64 glibc: exe on success, nil otherwise. extra are
-  ;; additional C / asm sources linked with the shared cabi_x64_stub.c.
-  (def lcc-ahost-x64 (tools arun dir obj host tag extra) (!fs-ro !exec) (lcc-ahost-x64-g tools arun dir obj host tag extra nil "-O2"))
-  ;; lcc-ahost-x64 with extra Alien host flags aflags and C optimization level copt.
-  (def lcc-ahost-x64-g (tools arun dir obj host tag extra aflags copt) (!fs-ro !exec)
+  ;; additional asm sources linked with cabi_x64_rt.als.
+  (def lcc-ahost-x64 (tools arun dir obj host tag extra) (!fs-ro !exec) (lcc-ahost-x64-g tools arun dir obj host tag extra nil))
+  ;; lcc-ahost-x64 with extra Alien host flags aflags.
+  (def lcc-ahost-x64-g (tools arun dir obj host tag extra aflags) (!fs-ro !exec)
     (let* ((oc (nth 0 tools)) (gcc (nth 1 tools)) (alien (nth 8 tools))
-           (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (exe (cat dir "/" tag "_ahost")))
+           (go (cat dir "/" tag "_aglob.o")) (ho (cat dir "/" tag "_ahost.o")) (rt (cat dir "/" tag "_rt.o")) (exe (cat dir "/" tag "_ahost")))
       (if (and (lcc-globalize-a oc obj go (lcc-records arun obj))
                (lcc-build-host alien "x86-64-linux" host ho aflags)
-               (lcc-ok-p (lcc-run (append (list gcc "-std=gnu11" copt "-Wall" "-Wextra" "-Werror" "-no-pie" "-o" exe ho (cat (lcc-fix) "/cabi_x64_stub.c"))
+               (lcc-ok-p (hb/x64-rt-obj alien rt))
+               (lcc-ok-p (lcc-run (append (list gcc "-no-pie" "-o" exe ho rt)
                                           (append extra (list go "-lm" "-pthread"))))))
         exe
         nil)))
@@ -139,8 +141,7 @@
            (xo (lcc-a64-objs clang dir tag extra 0 nil)))
       (if (and (lcc-globalize-a oc obj go (lcc-records arun obj))
                (lcc-build-host alien "aarch64-linux" host ho nil)
-               (lcc-ok-p (lcc-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-Wall" "-Wextra" "-Werror"
-                                        "-c" (cat (lcc-fix) "/cabi_a64_stub.c") "-o" so)))
+               (lcc-ok-p (hb/a64-rt-obj alien clang lld so))
                (not (lcc-in nil xo))
                (lcc-ok-p (lcc-run (append (list lld "-static" "-e" "_start" "-o" exe so ho) (append xo (list go))))))
         exe
@@ -481,7 +482,7 @@
     (let ((gdb (nth 2 tools)))
       (if (null gdb)
         (lcc-opt-skip st (cat "T12 " target ": live gdb CFI stepping") "gdb")
-        (let ((exe (lcc-ahost-x64-g tools arun dir obj "host_pc_x64.aln" (cat "hostg_" target) (list (cat (lcc-fix) "/cs_x64.S")) (list "-g") "-O0")))
+        (let ((exe (lcc-ahost-x64-g tools arun dir obj "host_pc_x64.aln" (cat "hostg_" target) (list (cat (lcc-fix) "/cs_x64.S")) (list "-g"))))
           (if (null exe)
             (lcc-chk st (cat "T12 " target ": gdb host links") nil)
             (lcc-gdb-steps (lcc-gdb-steps st tools exe "add_ovf" "cs_add_ovf" t target) tools exe "add_ovf" "cs_add_ok" nil target))))))
@@ -1062,10 +1063,10 @@
       (if (or (null clang) (null lld) (null qemu))
         (lcc-opt-skip s1 (cat label " [aarch64-linux]") "clang, ld.lld or qemu-aarch64")
         (let* ((a (cat dir "/" tag "_a64")) (ah (cat a "_host.o"))
-               (stub (lcc-a64-objs clang dir tag (list (cat (lcc-fix) "/cabi_a64_stub.c")) 0 nil))
-               (ok (and (car stub) (lcc-replay-obj oc comp "aarch64" writer names a)
+               (rt (cat a "_rt.o"))
+               (ok (and (lcc-ok-p (hb/a64-rt-obj alien clang lld rt)) (lcc-replay-obj oc comp "aarch64" writer names a)
                         (lcc-build-host alien "aarch64-linux" host ah nil)
-                        (lcc-ok-p (lcc-run (list lld "-static" "-e" "_start" "-o" a (car stub) ah (cat a ".o"))))
+                        (lcc-ok-p (lcc-run (list lld "-static" "-e" "_start" "-o" a rt ah (cat a ".o"))))
                         (lcc-marked-ok (list qemu a) marker))))
           (lcc-chk s1 (cat label " [aarch64-linux, qemu]") ok)))))
 

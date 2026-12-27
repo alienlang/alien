@@ -8,7 +8,7 @@
 (module w4b_host_util
   (export
     st-get st-set st-add w-calls w-bad w-last w-probes w-probe-bad w-phase w-cb-ok w-cb-bad w-buf w-mode w-str1 w-str2
-    bind-lib junk set-fill arg-fill arch-prctl gs-base lib-call lib-call2 lib-ok? raw-call protect guard cstr-block cstr-ok? cur-tc
+    bind-lib junk set-fill spare-junk! arg-fill arch-prctl gs-base lib-call lib-call2 lib-ok? raw-call protect guard cstr-block cstr-ok? cur-tc
     tc-limit limit-ok? sym-addr sym-word last-err? cb-call chk run-threads barrier-wait check-saved auxval-no-fsgsbase
     scan-call-e8)
 
@@ -104,9 +104,12 @@
   ;; show only with one of them, so every host runs its groups under both. The spare keys get
   ;; junk as this thread's value, so a library that looks up its context under a stale key crashes.
   (def set-fill ((i i64)) -> i64 !ffi
-    (spare-junk (st-get (w-key)) 4)
+    (spare-junk!)
     (ffi-write-u64 (st-get (w-fill)) 0 (if (fx= (fxand i 1) 0) (junk) 0))
     0)
+  ;; Give the spare keys junk on this thread, without touching the process-wide fill. Worker threads do this for
+  ;; themselves; only a thread that runs alone chooses a fill.
+  (def spare-junk! () -> i64 !ffi (spare-junk (st-get (w-key)) 4))
   (def- spare-junk ((k int) (n i64)) -> i64 !ffi
     (if (fx= n 0) 0 (progn (c-setspecific k (junk)) (spare-junk (- k 1) (fx- n 1)))))
 

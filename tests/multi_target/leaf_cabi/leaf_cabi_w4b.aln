@@ -18,6 +18,7 @@
 (module leaf_cabi_w4b
   (import sh :as sh)
   (import str :as s)
+  (import cabi_host_build :as hb)
   (export w4b-run)
 
   ;; ===========================================================================================================
@@ -1265,31 +1266,17 @@
   ;; 6. Live Multi-Threaded AArch64 Host under qemu-aarch64 (Tests #13a, #13b, #13c, #13g, #13h)
   ;; ===========================================================================================================
 
-  (def w4b-live-a64 (st oc dir) (!io !fs-ro !exec)
+  (def w4b-live-a64 (st alien oc od dir) (!io !fs-ro !exec)
     (let* ((clang (w4b-tool "CLANG" '("clang") '("/usr/bin/clang")))
            (lld (w4b-tool "LLD" '("ld.lld") '("/usr/bin/ld.lld")))
            (qemu (sh/find-qemu-aarch64)))
       (if (or (null clang) (null lld) (null qemu))
         (w4b-opt-skip st "13a/13b/13c/13g/13h live AArch64 host" "clang, ld.lld or qemu-aarch64")
-        (let* ((a64-o (cat dir "/w4b_a64.o"))
-               (a64-g (cat dir "/w4b_a64_g.o"))
-               (ho (cat dir "/host_w4b_a64.o"))
-               (exe (cat dir "/host_w4b_a64"))
-               (rg (w4b-run-cmd (list oc
-                                  "--globalize-symbol=rt_lib_tc_count"
-                                  "--globalize-symbol=rt_lib_err_active"
-                                  "--globalize-symbol=rt_lib_tc_key"
-                                  "--globalize-symbol=xa_lf_slow_a64_leaf_read"
-                                  "--globalize-symbol=xfn_1"
-                                  a64-o a64-g)))
-               (rc (if (w4b-ok-p rg)
-                     (w4b-run-cmd (list clang "--target=aarch64-linux-gnu" "-ffreestanding"
-                                    "-fno-stack-protector" "-mno-outline-atomics" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c"
-                                    (cat (w4b-fix) "/host_w4b_a64.c") "-o" ho))
-                     rg))
-               (rl (if (w4b-ok-p rc) (w4b-run-cmd (list lld "-static" "-o" exe ho a64-g)) rc))
-               (rx (if (w4b-ok-p rl) (w4b-run-cmd (list qemu exe)) rl))
-               (ok (and (w4b-ok-p rx) (s/contains (at rx 1) "W4B_A64_OK"))))
+        (let* ((base (cat dir "/host_w4b_a64"))
+               (rh (hb/a64-w4b-host alien clang lld base))
+               (rl (if (w4b-ok-p rh) (hb/a64-w4b-exe oc od lld base (cat dir "/w4b_a64.o") base) rh))
+               (rx (if (w4b-ok-p rl) (hb/a64-w4b-run (list qemu) base) rl))
+               (ok (w4b-ok-p rx)))
           (if (not ok) (print (cat "    a64: " (s/trim (w4b-out rx)))) nil)
           (w4b-chk st "13a/13b/13c/13g/13h live AArch64 (qemu-aarch64): 8-thr isolation, actors, classified-lane staging, TC[70064] guard, nested sb 0/1/2/3 + live xfn_1 witness" ok)))))
 
@@ -1318,4 +1305,4 @@
                 (s6 (w4b-live-x64-arm s5 alien oc od gcc dir host state "android-r15" "x86-64-linux-android" nil "any" "320(%r15)"))
                 (s7 (w4b-live-win64-emu s6 alien gcc dir))
                 (s8 (w4b-mixed-and-r15-only s7 alien od oc gcc strace state dir)))
-           (w4b-live-a64 s8 oc dir)))))))
+           (w4b-live-a64 s8 alien oc od dir)))))))

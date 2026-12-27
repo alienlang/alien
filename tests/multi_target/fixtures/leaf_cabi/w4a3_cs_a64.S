@@ -96,6 +96,9 @@ w4a3_a64_call:
         fmov d14, x9
         ldr x9, =0x1515151515151515
         fmov d15, x9
+        .irp r, 8, 10, 11, 12, 13, 14, 15, 17   /* nothing left in the scratch registers by an earlier call */
+        mov x\r, x9
+        .endr
         blr x16
         adrp x9, w4a3_a64_ctx
         ldr x9, [x9, :lo12:w4a3_a64_ctx]

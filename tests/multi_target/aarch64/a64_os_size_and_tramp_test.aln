@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; Regression suite for `-Os` code-size discipline & AArch64 outlined `-Os` export-c trampolines:
-;;;   1. Live qemu-aarch64 execution of Wave 4B hostile multi-threaded host (`w4b_a64.aln` + `host_w4b_a64.c`)
+;;;   1. Live qemu-aarch64 execution of Wave 4B hostile multi-threaded host (`w4b_a64.aln` + `host_w4b_a64.aln`)
 ;;;      compiled at `-Os` under LL/SC (`--no-a64-lse`), LSE (`--a64-lse`), and GC64K (`--gc-size 65536`),
 ;;;      trampoline size reduction vs `-O2`, plus `-Os -g` `llvm-dwarfdump --verify` and `.eh_frame`/`.debug_frame`
 ;;;      unwind-rule verification (zero `W29=undefined`/`W30=undefined` across `__xa_a64_tramp_{enter,exit,catch}_os`
@@ -21,6 +21,7 @@
 (import result :as r)
 (import str :as s)
 (import sh :as sh)
+(import cabi_host_build :as hb)
 (import runner_fixtures :only (count-substr-from))
 (import mt_test_helpers :only (disasm-fn-slice rd-u32))
 
@@ -171,7 +172,6 @@
 (def- os-check-a64-tramps ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((fix "tests/multi_target/fixtures/leaf_cabi")
          (src (cat fix "/w4b_a64.aln"))
-         (csrc (cat fix "/host_w4b_a64.c"))
          (o-o2 (cat dir "/w4b_o2.o"))
          (o-llsc (cat dir "/w4b_os_llsc.o"))
          (o-lse (cat dir "/w4b_os_lse.o"))
@@ -179,6 +179,7 @@
          (o-dbg (cat dir "/w4b_os_g.o"))
          (o-ios (cat dir "/w4b_ios_g.o"))
          (oc (os-tool '("llvm-objcopy") '("/opt/llvm/bin/llvm-objcopy")))
+         (od (os-tool '("llvm-objdump") '("/opt/llvm/bin/llvm-objdump")))
          (clang (os-tool '("clang") '("/usr/bin/clang")))
          (lld (os-tool '("ld.lld") '("/usr/bin/ld.lld")))
          (qemu (sh/find-qemu-aarch64))
@@ -223,29 +224,26 @@
         (os-chk "AArch64 rt_slab_pool resides in .bss (b), not .data"
           (and (s/contains ss " b rt_slab_pool") (not (s/contains ss " d rt_slab_pool")))))
       t)
-    (if (and (not (null oc)) (not (null clang)) (not (null lld)) (not (null qemu)))
-      (let ((ho (cat dir "/host_w4b_a64.o")))
-        (os-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector"
-                      "-mno-outline-atomics" "-nostdlib" "-O2" "-Wall" "-Wextra" "-c" csrc "-o" ho))
-        (os-run-w4b-variant dir oc lld qemu ho o-llsc "llsc")
-        (os-run-w4b-variant dir oc lld qemu ho o-lse "lse")
-        (os-run-w4b-variant dir oc lld qemu ho o-gc "gc64k"))
-      (progn (print "  [SKIP] live qemu-aarch64 -Os trampoline host (missing clang/ld.lld/llvm-objcopy/qemu-aarch64)") t))))
+    (if (and (not (null oc)) (not (null od)) (not (null clang)) (not (null lld)) (not (null qemu)))
+      (let ((base (cat dir "/host_w4b_a64")))
+        (os-ok (hb/a64-w4b-host alien clang lld base) "host_w4b_a64 build")
+        (os-run-w4b-variant (list oc od lld base) (list qemu) o-llsc "llsc")
+        (os-run-w4b-variant (list oc od lld base) (list qemu "-cpu" "max") o-lse "lse")
+        (os-run-w4b-variant (list oc od lld base) (list qemu) o-gc "gc64k"))
+      (progn (print "  [SKIP] live qemu-aarch64 -Os trampoline host (missing clang/ld.lld/llvm-objcopy/llvm-objdump/qemu-aarch64)") t))))
 
-(def- os-run-w4b-variant ((dir str) (oc str) (lld str) (qemu str) (ho str) (obj str) (tag str)) -> bool (!io !exec !try)
-  (let* ((og (cat dir "/w4b_g_" tag ".o"))
-         (exe (cat dir "/w4b_exe_" tag)))
-    (os-run (list oc
-                  "--globalize-symbol=rt_lib_tc_count"
-                  "--globalize-symbol=rt_lib_err_active"
-                  "--globalize-symbol=rt_lib_tc_key"
-                  "--globalize-symbol=xa_lf_slow_a64_leaf_read"
-                  "--globalize-symbol=xfn_1"
-                  obj og))
-    (os-run (list lld "-static" "-o" exe ho og))
-    (let ((out (os-run (list qemu exe))))
-      (os-chk (cat "live qemu-aarch64 -Os (" tag ") multi-thread + reentry + trap + cleanup passes")
-        (s/contains out "W4B_A64_OK")))))
+;; Stop with the command output unless result r of cabi_host_build is a success.
+(def- os-ok ((r any) (what str)) -> bool !io
+  (if (equal (at r 0) 0) t (error (cat what " failed: " (at r 1) (at r 2)))))
+
+;; Link one `-Os` build of w4b_a64.aln with the host and run it. The LSE build needs a CPU model with LSE, which the default
+;; model of some qemu builds lacks.
+(def- os-run-w4b-variant ((tools (list str)) (qemu (list str)) (obj str) (tag str)) -> bool (!io !fs-ro !exec)
+  (let ((exe (cat (nth 3 tools) "_" tag)))
+    (os-ok (hb/a64-w4b-exe (nth 0 tools) (nth 1 tools) (nth 2 tools) (nth 3 tools) obj exe) (cat tag " link"))
+    (let ((r (hb/a64-w4b-run qemu exe)))
+      (if (equal (at r 0) 0) nil (print (cat "    " tag ": " (at r 1) (at r 2))))
+      (os-chk (cat "live qemu-aarch64 -Os (" tag ") multi-thread + reentry + trap + cleanup passes") (equal (at r 0) 0)))))
 
 ;; Dead-helper pruning (zero-export object omits all `__xa_a64_tramp_*` helpers) + live standalone (`lib-p=nil`) -Os run.
 (def- os-check-leaf-and-standalone ((dir str) (alien str) (nm (or str nil))) -> bool (!io !fs !fs-ro !exec !try)
