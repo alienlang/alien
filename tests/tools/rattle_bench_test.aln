@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/tools/rattle_bench_test.aln -- End-to-end regression tests for the Rattle
 ;;; benchmark tools under bench/rattle/: the SVG chart generator, the measurement
-;;; runner, and the five standalone harnesses.
+;;; runner, and the six standalone harnesses. The zlib driver gets compiled the way
+;;; the README documents and then runs over inputs this suite generates itself, so
+;;; nothing here depends on a benchmark corpus being present.
 ;;;
 ;;; The chart cases mutate the live results.json structurally, in a private temp
 ;;; root that also holds copies of the checked-in cards, so they don't depend on
@@ -12,6 +14,8 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import deflate :as z)
+(import crypto :as crypto)
 
 ;; Walk up from dir until bench/rattle/gen_charts.aln turns up, or return nil.
 (def- find-root ((dir (? str))) -> (? str) !fs-ro
@@ -467,6 +471,138 @@
          (harness-fail runner root name usage (list "coupled" "extra"))
          (vec-harnesses runner root (cdr names))))))
 
+;; The value of the first KEY=value token in toks, or the empty string. Matching whole
+;; tokens keeps sha256 from being satisfied by the tail of out_sha256.
+(def- token-field ((toks (list str)) (pfx str)) -> str
+  (cond
+    ((null toks) "")
+    ((and (fx>= (len (car toks)) (len pfx)) (equal (sub (car toks) 0 (len pfx)) pfx))
+     (sub (car toks) (len pfx) (len (car toks))))
+    (t (token-field (cdr toks) pfx))))
+
+;; One KEY=value field from driver output.
+(def- driver-field ((txt str) (key str)) -> str (token-field (s/split-ws txt) (cat key "=")))
+
+;; One unsigned driver field, or -1 when it's missing or isn't a plain decimal.
+(def- driver-uint ((txt str) (key str)) -> i64
+  (let ((v (s/parse-uint (driver-field txt key)))) (if (null v) -1 v)))
+
+;; One successful driver run: the raw digest in both spellings, verify=OK, a real
+;; output digest, the expected byte count where the task pins one, and a timer that
+;; never reports less than a microsecond.
+(def- driver-ok ((label str) (r (tuple i64 str str)) (sha str) (want i64) (out-sha str)) -> i64 !io
+  (let ((txt (at r 1)))
+    (report label
+      (and (fx= (at r 0) 0)
+           (equal (driver-field txt "checksum") sha)
+           (equal (driver-field txt "sha256") sha)
+           (equal (driver-field txt "verify") "OK")
+           (fx= (len (driver-field txt "out_sha256")) 64)
+           (or (equal out-sha "") (equal (driver-field txt "out_sha256") out-sha))
+           (fx> (driver-uint txt "out_bytes") 0)
+           (or (fx< want 0) (fx= (driver-uint txt "out_bytes") want))
+           (fx>= (driver-uint txt "elapsed_us") 1))
+      r)))
+
+;; Run the compiled driver once.
+(def- run-driver ((bin str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (cons bin args) ""))
+
+;; Every driver run, over inputs generated here. The 100-byte decompress cases matter
+;; most, because a call that small can finish inside a microsecond and used to be
+;; truncated to 0 and rejected, even though it had decoded perfectly.
+(def- zlib-driver-runs ((bin str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((raw (s/repeat "Alien deflate regression 0123456789: the quick brown fox.\n" 2500))
+         (small (s/repeat "0123456789" 10))
+         (n (str (len raw)))
+         (sha (crypto/sha256-hex raw))
+         (small-sha (crypto/sha256-hex small))
+         (stream (z/zlib-compress-level raw 6))
+         (raw-path (sh/path-join work "driver-raw.bin"))
+         (z-path (sh/path-join work "driver-zlib.bin"))
+         (r-path (sh/path-join work "driver-deflate.bin"))
+         (small-z (sh/path-join work "driver-small-zlib.bin"))
+         (small-r (sh/path-join work "driver-small-deflate.bin"))
+         (trunc (sh/path-join work "driver-truncated.bin"))
+         (corrupt (sh/path-join work "driver-corrupt.bin"))
+         (fifo (sh/path-join work "driver-fifo")))
+    (write-file raw-path raw)
+    (write-file z-path stream)
+    (write-file r-path (z/deflate-compress-level raw 6))
+    (write-file small-z (z/zlib-compress-level small 6))
+    (write-file small-r (z/deflate-compress-level small 6))
+    (write-file trunc (sub stream 0 (fx/ (len stream) 2)))
+    (write-file corrupt
+      (cat (sub stream 0 (fx- (len stream) 1)) (bytes-byte (fxxor (byte stream (fx- (len stream) 1)) 255))))
+    (sh/exec-cmd (list "mkfifo" fifo) "")
+    (let* ((l1 (run-driver bin (list "compress-zlib" "1" n raw-path)))
+           (l6 (run-driver bin (list "compress-zlib" "6" n raw-path))))
+      (+ (driver-ok "zlib_driver compress-zlib L1" l1 sha -1 "")
+         (report "zlib_driver levels 1 and 6 produce different streams"
+           (and (fx= (at l6 0) 0)
+                (not (equal (driver-field (at l1 1) "out_sha256") (driver-field (at l6 1) "out_sha256")))
+                (not (fx= (driver-uint (at l1 1) "out_bytes") (driver-uint (at l6 1) "out_bytes"))))
+           l6)
+         (driver-ok "zlib_driver compress-raw L6" (run-driver bin (list "compress-raw" "6" n raw-path)) sha -1 "")
+         (driver-ok "zlib_driver decompress-zlib L6" (run-driver bin (list "decompress-zlib" "6" n z-path))
+           sha (len raw) sha)
+         (driver-ok "zlib_driver decompress-raw L6" (run-driver bin (list "decompress-raw" "6" n r-path))
+           sha (len raw) sha)
+         (driver-ok "zlib_driver decompresses 100 zlib bytes in at least 1 us"
+           (run-driver bin (list "decompress-zlib" "6" "100" small-z)) small-sha 100 small-sha)
+         (driver-ok "zlib_driver decompresses 100 raw bytes in at least 1 us"
+           (run-driver bin (list "decompress-raw" "6" "100" small-r)) small-sha 100 small-sha)
+         (driver-ok "zlib_driver accepts a leading -- from a script runner"
+           (run-driver bin (list "--" "compress-zlib" "6" n raw-path)) sha -1 "")
+         (expect-fail "zlib_driver rejects level 01" (run-driver bin (list "compress-zlib" "01" n raw-path))
+           "LEVEL has to be exactly 1 or 6" "verify=OK")
+         (expect-fail "zlib_driver rejects level 06" (run-driver bin (list "compress-zlib" "06" n raw-path))
+           "LEVEL has to be exactly 1 or 6" "verify=OK")
+         (expect-fail "zlib_driver rejects level 2" (run-driver bin (list "compress-zlib" "2" n raw-path))
+           "LEVEL has to be exactly 1 or 6" "verify=OK")
+         (expect-fail "zlib_driver rejects a missing file"
+           (run-driver bin (list "compress-zlib" "1" n (sh/path-join work "no-such-corpus.bin")))
+           "input file not found" "verify=OK")
+         (expect-fail "zlib_driver rejects an unknown task" (run-driver bin (list "gzip" "1" n raw-path))
+           "unknown task" "verify=OK")
+         (expect-fail "zlib_driver rejects an extra argument" (run-driver bin (list "compress-zlib" "1" n raw-path "x"))
+           "usage: zlib_driver" "verify=OK")
+         (expect-fail "zlib_driver rejects a RAW_BYTES that isn't the input"
+           (run-driver bin (list "compress-zlib" "1" (str (fx+ (len raw) 1)) raw-path))
+           "not RAW_BYTES" "verify=OK")
+         (expect-fail "zlib_driver rejects a truncated zlib stream" (run-driver bin (list "decompress-zlib" "6" n trunc))
+           "unexpected end of stream" "verify=OK")
+         (expect-fail "zlib_driver rejects a corrupt zlib trailer" (run-driver bin (list "decompress-zlib" "6" n corrupt))
+           "adler-32 mismatch" "verify=OK")
+         (expect-fail "zlib_driver rejects a decompress RAW_BYTES that isn't the output"
+           (run-driver bin (list "decompress-zlib" "6" (str (fx+ (len raw) 1)) z-path))
+           "not RAW_BYTES" "verify=OK")
+         (expect-fail "zlib_driver rejects a FIFO instead of waiting for a writer"
+           (sh/exec-cmd (list "timeout" "10" bin "compress-zlib" "1" n fifo) "")
+           "input must be a regular file" "verify=OK")
+         (expect-fail "zlib_driver rejects /dev/zero"
+           (sh/exec-cmd (list "timeout" "10" bin "compress-zlib" "1" n "/dev/zero") "")
+           "input must be a regular file" "verify=OK")
+         (expect-fail "zlib_driver validates arguments before it touches the file"
+           (sh/exec-cmd (list "timeout" "10" bin "gzip" "1" n fifo) "")
+           "unknown task" "verify=OK")))))
+
+;; Compile the checked-in driver with the documented command, capabilities included,
+;; then run it. A missing compiler is a broken checkout rather than a skippable host.
+(def- zlib-driver-cases ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alien (if (sh/exec-p (sh/path-join root "build/alien"))
+                  (sh/path-join root "build/alien")
+                  (or (sh/which "alien") (error "rattle_bench_test: could not find the alien compiler"))))
+         (bin (sh/path-join work "zlib-driver"))
+         (r (sh/exec-cmd (list alien "-O2" "--strict-types" "--verify-ir" "--caps" "io,fs-ro"
+                               "--lib-dir" (sh/path-join root "lib")
+                               "--file" (sh/path-join root "bench/rattle/harnesses/zlib_driver.aln")
+                               "--out-elf" bin) "")))
+    (if (fx= (at r 0) 0)
+      (+ (report "zlib_driver compiles at -O2 with strict types and io,fs-ro caps" t r)
+         (zlib-driver-runs bin work))
+      (report "zlib_driver compiles at -O2 with strict types and io,fs-ro caps" nil r))))
+
 ;; Entry point: find the checkout, run every case in private scratch, and say plainly whether one was skipped.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
@@ -486,7 +622,8 @@
                                (print "[SKIP] measure --parse-us success: perf stat or /usr/bin/time not usable")
                                0))
                            (plain-harnesses runner root (list "fib42" "hashmap_u64" "json_xlang"))
-                           (vec-harnesses runner root (list "vec_f64_scalar" "vec_f64_simd")))))))
+                           (vec-harnesses runner root (list "vec_f64_scalar" "vec_f64_simd"))
+                           (zlib-driver-cases root work))))))
         (cond
           ((fx> fails 0)
            (progn (print (cat "[FAIL] rattle_bench_test: " (str fails) " FAILED")) 1))

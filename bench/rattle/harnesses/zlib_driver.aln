@@ -1,0 +1,189 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/harnesses/zlib_driver.aln -- Checked-in zlib driver for bench/rattle/rebench_wip.aln.
+;;;
+;;; Usage: zlib_driver [--] TASK LEVEL RAW_BYTES FILE
+;;;   TASK      = compress-zlib | decompress-zlib | compress-raw | decompress-raw
+;;;   LEVEL     = exactly "1" or "6", the only levels the recorded zlib rows use
+;;;   RAW_BYTES = exact uncompressed byte count, from 1 to 67108864 (64 MiB). The input file and the
+;;;               codec output have to fit that same cap, so an incompressible 64 MiB payload whose
+;;;               stream would run past it gets a clean error rather than a runtime allocation failure
+;;;   FILE      = the raw input for a compress task, or the compressed stream for a decompress task
+;;;
+;;; rebench_wip.aln calls this driver exactly that way, with FILE set to CORPUS/<row>.in. Its measure.aln
+;;; runner owns the external warmup and reps, and each of those is a fresh process, so the driver also runs
+;;; two untimed warmup calls in process. All three calls reuse one output !u8-vec, pre-sized from RAW_BYTES
+;;; the way the original batch driver sized it, plus one fixed-Huffman DeflateCtx. The timer covers only
+;;; the third lib deflate -into! codec call, which keeps reading, verification and hashing out of the time.
+;;;
+;;; Verification happens after the timer and fails closed. A compress task must decode back to the exact
+;;; input bytes. A decompress task must produce exactly RAW_BYTES, then recompress at LEVEL in the same
+;;; format and decode back to the exact output, since a compressed stream isn't a canonical byte string.
+;;; That re-encoding stays in a !u8-vec, and it verifies in halves when the fresh stream itself would
+;;; outgrow the 64 MiB string cap, so a valid 64 MiB decompress isn't punished for being incompressible.
+;;; Raw DEFLATE carries no Adler-32, so that round trip only proves the decoded bytes are stable, and it
+;;; can't spot tampering that still decodes cleanly. The caller's expected raw digest below is what
+;;; proves a raw row used the right corpus. A corrupt stream, a size mismatch, a bad argument, an
+;;; unsupported level or a missing file all exit non-zero without printing a result, so measure.aln
+;;; can't record any of them as a row.
+;;;
+;;; Output is two lines. The first carries "checksum=<raw sha256> verify=OK out_bytes=<n>", which is the
+;;; line measure.aln reports and rebench_wip.aln checks against the recorded raw digest. That line also
+;;; repeats the raw digest as sha256= and adds out_sha256= for the bytes the timed call produced, because
+;;; the compressed bytes themselves never leave the process. The second line is "elapsed_us=<n>" for
+;;; --parse-us. Whole-process perf counters and peak RSS do include the warmups and verification, which
+;;; is why rebench_wip.aln doesn't present its perf numbers as the recorded zlib perf counters.
+(import deflate :as z)
+(import crypto :as crypto)
+(import result :as res)
+
+;; Largest decoder output cap accepted by the deflate library (64 MiB), as in the original batch driver.
+(def- max-out () -> i64 67108864)
+
+;; True when task compresses rather than decompresses.
+(def- compress? ((task str)) -> bool
+  (or (equal task "compress-zlib") (equal task "compress-raw")))
+
+;; True when task uses the RFC 1950 zlib framing rather than a raw DEFLATE stream.
+(def- zlib? ((task str)) -> bool
+  (or (equal task "compress-zlib") (equal task "decompress-zlib")))
+
+;; True when task is one of the four tasks the zlib rows run.
+(def- task? ((task str)) -> bool
+  (or (compress? task) (equal task "decompress-zlib") (equal task "decompress-raw")))
+
+;; Parse digits from i onward into acc, returning -1 for an empty run or any other byte.
+(def- digits-loop ((v str) (i i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((fx>= i (len v)) (if seen acc -1))
+    ((and (fx>= (at v i) 48) (fx<= (at v i) 57))
+     (digits-loop v (fx+ i 1) (fx+ (fx* acc 10) (fx- (at v i) 48)) t))
+    (t -1)))
+
+;; An unsigned decimal of at most fifteen digits, or -1. The built-in int conversion reads "4194304x"
+;; as a plausible byte count, which would turn a typo into a row.
+(def- uint ((v str)) -> i64 (if (fx<= (len v) 15) (digits-loop v 0 0 nil) -1))
+
+;; A regular file's byte size. Checking S_IFREG rather than just ruling out a directory matters here,
+;; because a FIFO would hang in read-file waiting for a writer, while a character device such as
+;; /dev/zero would run straight into the runtime string cap with nothing useful to say about it.
+(def- regular-file-size ((p str)) -> i64 !fs-ro
+  (let ((s1 (sys-stat p)))
+    (cond
+      ((not (pairp s1)) (error (cat "zlib_driver: input file not found: " p)))
+      ((not (fx= (fxand (nth 2 s1) 61440) 32768))
+       (error (cat "zlib_driver: input must be a regular file: " p)))
+      (t (nth 0 s1)))))
+
+;; Run one codec call for task over src into the reused dst buffer.
+(def- run-task-into! ((task str) (lvl i64) (src str) (dst !u8-vec) (cx z/DeflateCtx)) -> !u8-vec
+  (cond
+    ((equal task "compress-zlib") (z/zlib-compress-into! src lvl dst))
+    ((equal task "compress-raw") (z/deflate-compress-into! src lvl dst))
+    ((equal task "decompress-zlib") (z/zlib-decompress-into-ctx! src dst (max-out) cx))
+    (t (z/deflate-decompress-into-ctx! src 0 (len src) dst (max-out) cx))))
+
+;; The byte count a codec call produced, or the codec's own error. Corrupt input stops here, and so does
+;; an incompressible payload whose stream outgrows the 64 MiB string the driver verifies and hashes.
+(def- checked-len ((o &u8-vec)) -> i64
+  (let ((n (z/deflate-into-len o)))
+    (cond
+      ((fx< n 0) (error (cat "zlib_driver: " (z/deflate-into-err o))))
+      ((fx> n (max-out))
+       (error (cat "zlib_driver: codec produced " (str n) " bytes, past the 67108864 byte driver cap")))
+      (t n))))
+
+;; Decode a stream the driver itself produced or just verified, where an error means the round trip failed.
+(def- decode ((task str) (s str) (lim i64)) -> str
+  (match (if (zlib? task) (z/zlib-decompress-limit s lim) (z/deflate-decompress-limit s lim))
+    ((res/Ok o) o)
+    ((res/Err e) (error (cat "zlib_driver: round trip failed: " e)))))
+
+;; Prove decoded bytes survive a fresh encode and decode. The fresh stream goes into a !u8-vec
+;; rather than a string, because incompressible bytes near the cap expand past 64 MiB and no string
+;; can hold them. Decoders take strings, though, so an oversized stream means verifying the two
+;; halves instead, which still covers every byte and never asks the runtime for a string it refuses.
+(def- verify-stable ((task str) (lvl i64) (out str)) -> bool
+  (let* ((n (len out))
+         (cap (fx+ (fx+ n (fx/ n 64)) 65536))
+         ((o !u8-vec) (if (zlib? task)
+                        (z/zlib-compress-into! out lvl (u8-vec-make cap 0))
+                        (z/deflate-compress-into! out lvl (u8-vec-make cap 0))))
+         (m (z/deflate-into-len o)))
+    (cond
+      ((fx< m 0) (error (cat "zlib_driver: round trip failed: " (z/deflate-into-err o))))
+      ((fx<= m (max-out)) (equal (decode task (bytes-from-tvec o 0 m) n) out))
+      ((fx<= n 1) nil)
+      (t (let ((mid (fx/ n 2)))
+           (and (verify-stable task lvl (sub out 0 mid)) (verify-stable task lvl (sub out mid n))))))))
+
+;; Check the timed output byte for byte. Compressing has to invert exactly, while a decompressed output has
+;; to survive a fresh compress and decode, because the input stream's exact encoding carries no meaning.
+(def- verify-round-trip ((task str) (lvl i64) (src str) (out str) (raw-bytes i64)) -> bool
+  (if (compress? task) (equal (decode task out raw-bytes) src) (verify-stable task lvl out)))
+
+;; Whole microseconds for a positive nanosecond duration, with a positive sub-microsecond call rounded
+;; up to 1. A tiny decompress really can finish inside a microsecond, and truncating it to 0 would throw
+;; away a valid call, while rounding every duration up would bias the rows measure.aln records.
+(def- elapsed-us ((dt i64)) -> i64 (if (fx< dt 1000) 1 (fx/ dt 1000)))
+
+;; Warm up twice, time the third codec call, then verify and hash outside the timer.
+(def- run ((task str) (lvl i64) (raw-bytes i64) (src str)) -> i64 !io
+  (let* ((cx (z/deflate-fixed-ctx))
+         (cap (fx+ (fx+ raw-bytes (fx/ raw-bytes 64)) 65536))
+         ((o1 !u8-vec) (run-task-into! task lvl src (u8-vec-make cap 0) cx))
+         (n1 (checked-len o1))
+         ((o2 !u8-vec) (run-task-into! task lvl src o1 cx))
+         (n2 (checked-len o2))
+         (t0 (sys-time-ns))
+         ((o !u8-vec) (run-task-into! task lvl src o2 cx))
+         (t1 (sys-time-ns))
+         (n (checked-len o))
+         (dt (fx- t1 t0))
+         (us (elapsed-us dt)))
+    (cond
+      ((not (and (fx= n n1) (fx= n n2)))
+       (error "zlib_driver: warmup and timed calls produced different byte counts"))
+      ((and (not (compress? task)) (not (fx= n raw-bytes)))
+       (error (cat "zlib_driver: decompress produced " (str n) " bytes, not RAW_BYTES " (str raw-bytes))))
+      ((fx<= dt 0) (error "zlib_driver: the clock didn't advance during the timed codec call"))
+      (t (let* ((out (bytes-from-tvec o 0 n))
+                (raw (if (compress? task) src out)))
+           (if (not (verify-round-trip task lvl src out raw-bytes))
+             (error "zlib_driver: round trip doesn't reproduce the raw bytes")
+             (let* ((digest (crypto/sha256-hex raw))
+                    (out-digest (if (compress? task) (crypto/sha256-hex out) digest)))
+               (print (cat "checksum=" digest " verify=OK out_bytes=" (str n)
+                           " sha256=" digest " out_sha256=" out-digest))
+               (print (cat "elapsed_us=" (str us)))
+               0)))))))
+
+;; Entry point. Exactly four arguments after an optional leading --, which belongs to a script runner
+;; rather than this driver, and each argument gets validated before the file is read.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((raw (cdr (sys-argv)))
+         (args (if (and (pairp raw) (equal (car raw) "--")) (cdr raw) raw)))
+    (if (not (fx= (len args) 4))
+      (error "usage: zlib_driver [--] TASK LEVEL RAW_BYTES FILE")
+      (let* ((task (nth 0 args))
+             (lvl (if (equal (nth 1 args) "1") 1 6))
+             (raw-bytes (uint (nth 2 args)))
+             (path (nth 3 args)))
+        (cond
+          ((not (task? task))
+           (error (cat "zlib_driver: unknown task '" task
+                       "' (expected compress-zlib, decompress-zlib, compress-raw or decompress-raw)")))
+          ((not (or (equal (nth 1 args) "1") (equal (nth 1 args) "6")))
+           (error (cat "zlib_driver: LEVEL has to be exactly 1 or 6, got '" (nth 1 args) "'")))
+          ((or (fx< raw-bytes 1) (fx> raw-bytes (max-out)))
+           (error (cat "zlib_driver: RAW_BYTES has to be from 1 to 67108864, got '" (nth 2 args) "'")))
+          (t (let ((size (regular-file-size path)))
+               (if (fx> size (max-out))
+                 (error (cat "zlib_driver: input file is " (str size)
+                             " bytes, past the 67108864 byte driver cap"))
+                 (let ((src (read-file path)))
+                   (cond
+                     ((fx= (len src) 0) (error (cat "zlib_driver: input file is empty: " path)))
+                     ((and (compress? task) (not (fx= (len src) raw-bytes)))
+                      (error (cat "zlib_driver: compress input is " (str (len src))
+                                  " bytes, not RAW_BYTES " (str raw-bytes))))
+                     (t (run task lvl raw-bytes src))))))))))))
