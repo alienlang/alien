@@ -573,25 +573,15 @@
   (def hist-tokens-single! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec)) -> i32-vec
     (hist-s1-loop! tok-a tok-b i ntok h 0))
 
-  ;; Pure 1-field bit-buffer step accumulating up to two 32-bit output words (max total bits <= 91 < 96 -> cnt in 0..2).
-  (def- pack1-bit ((cnt i64) (w0 i64) (w1 i64) (bb i64) (nb i64) (v i64) (k i64)) -> (values i64 i64 i64 i64 i64)
-    (let* ((a (fxor bb (fxshl v nb))) (n (fx+ nb k)))
-      (if (fx>= n 32)
-        (let ((wd (fxand a 4294967295)))
-          (if (fx= cnt 0)
-            (values 1 wd w1 (fxshr a 32) (fx- n 32))
-            (values 2 w0 wd (fxshr a 32) (fx- n 32))))
-        (values cnt w0 w1 a n))))
-
-  ;; Pure 4-field bit-buffer packer returning (cnt w0 w1 new-bb new-nb) with cnt in 0..2 (non-acyclic: shared at -Os/Wasm32).
-  (def- pack4-bits ((bb i64) (nb i64) (v1 i64) (k1 i64) (v2 i64) (k2 i64)
-                    (v3 i64) (k3 i64) (v4 i64) (k4 i64)) -> (values i64 i64 i64 i64 i64)
+  ;; Non-acyclic 64-bit bit-buffer step accumulating 0..1 32-bit word (shared across cold/match sites, -1.2 KB -Os).
+  (def- pack1-u64 ((cnt i64) (w0 i64) (w1 i64) (bb i64) (nb i64) (v i64) (k i64)) -> (values i64 i64 i64 i64 i64)
     (if (fx< nb 0)
-      (pack4-bits 0 0 0 0 0 0 0 0 0 0)
-      (bind ((c1 i64) (a1 i64) (b1 i64) (bb1 i64) (nb1 i64)) (pack1-bit 0 0 0 bb nb v1 k1)
-        (bind ((c2 i64) (a2 i64) (b2 i64) (bb2 i64) (nb2 i64)) (pack1-bit c1 a1 b1 bb1 nb1 v2 k2)
-          (bind ((c3 i64) (a3 i64) (b3 i64) (bb3 i64) (nb3 i64)) (pack1-bit c2 a2 b2 bb2 nb2 v3 k3)
-            (pack1-bit c3 a3 b3 bb3 nb3 v4 k4))))))
+      (pack1-u64 0 0 0 0 0 0 0)
+      (let* ((a (u64-or bb (u64-shl v nb))) (n (fx+ nb k)))
+        (if (fx>= n 32)
+          (let ((wd (u64-fx a 4294967295)))
+            (values (fx+ cnt 1) (if (fx= cnt 0) wd w0) (if (fx= cnt 1) wd w1) (u64-fx (u64-shr a 32) 4294967295) (fx- n 32)))
+          (values cnt w0 w1 (u64-fx a 4294967295) n)))))
 
   ;; Appends cnt (0..2) packed 32-bit words into affine !strbuf out.
   (def- push-words! ((out !strbuf) (cnt i64) (w0 i64) (w1 i64)) -> !strbuf
@@ -605,7 +595,7 @@
     (if (fx>= i n) dst (copy-ctab-seg! (i32-vec-set dst (fx+ doff i) (i32-vec-ref src i)) src (fx+ i 1) n doff)))
 
   ;; Fills 8192-entry rgb13 combined LUT at ctab[832..9024) for G in [-16..+15], R,B in [-8..+7] (+ optional alpha=0 code a0e).
-  ;; Skips all 16 b entries at once whenever gl + rl + al > 26 (zero extra function/.data slot).
+  ;; Skips all 16 b entries at once whenever gl + rl + al > 26 (compact single function at -Os/Wasm32).
   (def- fill-rgb12! ((gt i32-vec) (rt i32-vec) (bt i32-vec) (a0e i64) (idx i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= idx 8192) dst
       (let* ((ge (i32-vec-ref gt (fxand (fx- (fxand (fxshr idx 4) 31) 16) 255)))
@@ -639,15 +629,18 @@
   (def- pfx-enc-fn ((v i64)) -> i64
     (if (fx< v -2147483649) (pfx-enc-fn 0) (pfx-enc-inl v)))
 
-  ;; Shared pure match bit-packer (non-acyclic + pfx-enc-fn: shared across cold/meta emitters, saves ~2KB -Os/Wasm32!).
+  ;; Shared pure match bit-packer (non-acyclic + pfx-enc-fn + 3-step pack1-u64: compact at -Os/Wasm32, fast at -O2).
   (def- pack-match-gc ((bb i64) (nb i64) (tb i64) (dcode i64) (gt i32-vec) (dt i32-vec) (doff i64))
                       -> (values i64 i64 i64 i64 i64)
     (if (fx< nb 0)
       (pack-match-gc 0 0 0 0 gt dt 0)
-      (let* ((lp (pfx-enc-fn tb)) (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
+      (let* ((lp (pfx-enc-fn tb)) (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24)))) (gl (fxand ge 15))
              (dp (pfx-enc-fn dcode)) (de (i32-vec-ref dt (fx+ doff (fxshr dp 24)))))
-        (pack4-bits bb nb (fxshr ge 4) (fxand ge 15) (fxand lp 524287) (fxand (fxshr lp 19) 31)
-                    (fxshr de 4) (fxand de 15) (fxand dp 524287) (fxand (fxshr dp 19) 31)))))
+        (bind ((c1 i64) (a1 i64) (b1 i64) (bb1 i64) (nb1 i64))
+          (pack1-u64 0 0 0 bb nb (fxor (fxshr ge 4) (fxshl (fxand lp 524287) gl)) (fx+ gl (fxand (fxshr lp 19) 31)))
+          (bind ((c2 i64) (a2 i64) (b2 i64) (bb2 i64) (nb2 i64))
+            (pack1-u64 c1 a1 b1 bb1 nb1 (fxshr de 4) (fxand de 15))
+            (pack1-u64 c2 a2 b2 bb2 nb2 (fxand dp 524287) (fxand (fxshr dp 19) 31)))))))
 
   ;; Unified safe-tail fallback for packed opaque (alpha?=nil) and ESC-alpha (alpha?=t) tokens.
   (def- emit-tok-safe ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
@@ -662,12 +655,13 @@
               (if is-m
                 (let ((m (if alpha? (i32-vec-ref tok (fx+ i 1)) (fx- -1 tk))))
                   (pack-match-gc bb nb (fx+ (fxshr m 17) 2) (fxand m 131071) ctab ctab 792))
-                (let* ((ge (i32-vec-ref ctab (fxand (fxshr tk 8) 255)))
+                (let* ((ge (i32-vec-ref ctab (fxand (fxshr tk 8) 255))) (lg (fxand ge 15))
                        (re (i32-vec-ref ctab (fx+ 280 (fxand (fxshr tk 16) 255))))
-                       (be (i32-vec-ref ctab (fx+ 536 (fxand tk 255))))
+                       (be (i32-vec-ref ctab (fx+ 536 (fxand tk 255)))) (lb (fxand be 15))
                        (ae (if alpha? (i32-vec-ref ctab (fx+ 9024 (fxand (fxshr tk 24) 255))) 0)))
-                  (pack4-bits bb nb (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
-                              (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15))))
+                  (bind ((c1 i64) (a1 i64) (b1 i64) (bb1 i64) (nb1 i64))
+                    (pack1-u64 0 0 0 bb nb (fxor (fxshr ge 4) (fxshl (fxshr re 4) lg)) (fx+ lg (fxand re 15)))
+                    (pack1-u64 c1 a1 b1 bb1 nb1 (fxor (fxshr be 4) (fxshl (fxshr ae 4) lb)) (fx+ lb (fxand ae 15))))))
               (let ((nwr (fx+ wr (fxshl cnt 2))))
                 (if (fx> nwr cap) ""
                   (emit-tok-safe (push-words! out cnt w0 w1) nwr cap b1 m1 tok ctab ni ntok alpha?)))))))))
@@ -852,12 +846,12 @@
              (if (fx> e1 0)
                (let* ((l01 (fx+ l0 (fxand e1 31)))
                       (b01 (u64-or (u64-shr e0 5) (u64-shl (u64-shr e1 5) l0)))
-                      (e2 (if (and (fx<= l01 30) (fx< (fx+ i 2) ntok))
-                            (rgb12-al ctab (i32-vec-ref tok (fx+ i 2))) 0)))
-                 (if (fx> e2 0)
+                      (e2 (if (and (fx<= l01 44) (fx< (fx+ i 2) ntok))
+                            (rgb12-al ctab (i32-vec-ref tok (fx+ i 2))) 0))
+                      (n3 (fx+ nb (fx+ l01 (fxand e2 31)))))
+                 (if (and (fx> e2 0) (fx<= n3 63))
                    (u8-emit-step emit-tok-alpha-u8 out tok ctab (fx+ i 3) ntok pos
-                                 (u64-or bb (u64-shl (u64-or b01 (u64-shl (u64-shr e2 5) l01)) nb))
-                                 (fx+ nb (fx+ l01 (fxand e2 31))))
+                                 (u64-or bb (u64-shl (u64-or b01 (u64-shl (u64-shr e2 5) l01)) nb)) n3)
                    (u8-emit-step emit-tok-alpha-u8 out tok ctab (fx+ i 2) ntok pos
                                  (u64-or bb (u64-shl b01 nb)) (fx+ nb l01))))
                (u8-emit-step emit-tok-alpha-u8 out tok ctab (fx+ i 1) ntok pos
@@ -967,18 +961,6 @@
                                (gc GroupCodes) (cap i64)) -> str
     (emit-packed-exact-sb bw hist hoff tok i0 ntok gc cap 1))
 
-  ;; Shared literal ARGB bit-packer for single-group and Meta-Huffman emitters (non-acyclic: shared at -Os/Wasm32).
-  (def- pack-lit-gc ((bb i64) (nb i64) (px i64) (gt i32-vec) (rt i32-vec) (bt i32-vec) (at0 i32-vec))
-                    -> (values i64 i64 i64 i64 i64)
-    (if (fx< nb 0)
-      (pack-lit-gc 0 0 0 gt rt bt at0)
-      (let* ((ge (i32-vec-ref gt (fxand (fxshr px 8) 255)))
-             (re (i32-vec-ref rt (fxand (fxshr px 16) 255)))
-             (be (i32-vec-ref bt (fxand px 255)))
-             (ae (i32-vec-ref at0 (fxand (fxshr px 24) 255))))
-        (pack4-bits bb nb (fxshr ge 4) (fxand ge 15) (fxshr re 4) (fxand re 15)
-                    (fxshr be 4) (fxand be 15) (fxshr ae 4) (fxand ae 15)))))
-
   ;; Overlapping-u64 step macro for 5-GP-param emit-tok-pal1-u8 (packs (ntok<<28)|ni and (pos<<11)|(bb<<3)|nb).
   (defmacro pal1-step (out tok ctab in-next pos w n)
     `(let* ((__w ,w) (__n ,n) (__by (fxshr __n 3))
@@ -1037,29 +1019,50 @@
                           (i32-vec-make 1 0) (vec gc) i 0)
         "")))
 
-  ;; Advances (x, y) by step pixels across raster width w, returning (y << 16) | x.
-  (def- advance-xy ((x i64) (y i64) (step i64) (w i64)) -> i64
-    (let ((nx (fx+ x step)))
-      (if (fx< nx w) (fxor (fxshl y 16) nx)
-        (let ((dy (fx/ nx w))) (fxor (fxshl (fx+ y dy) 16) (fx- nx (fx* dy w)))))))
+  ;; Cold row-wrap division for raster coordinate advance (non-acyclic: keeps nx < w fast path tiny at -Os/Wasm32).
+  (def- advance-xy-wrap ((nx i64) (y i64) (w i64)) -> i64
+    (if (fx<= w 0) (advance-xy-wrap nx y 1)
+      (let ((dy (fx/ nx w))) (fxor (fxshl (fx+ y dy) 16) (fx- nx (fx* dy w))))))
 
-  ;; Meta-Huffman token emitter with single 13-param tail call across literal, cache, and match tokens (compact -Os).
+  ;; Zero-call inline raster coordinate advance macro returning (ny << 16) | nx (fast-paths nx < w without division).
+  (defmacro advance-xy-inl (x y step w)
+    `(let* ((__y ,y) (__w ,w) (__nx (fx+ ,x ,step)))
+       (if (fx< __nx __w) (fxor (fxshl __y 16) __nx) (advance-xy-wrap __nx __y __w))))
+
+  ;; Single-tail-call Meta-Huffman & single-group token emitter using acyclic pack4-u64 (inlines at -O2, compact at -Os).
   (def- emit-tok-meta-go ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                           (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (geom i64)
                           (meta i32-vec) (groups (vec GroupCodes)) (i i64) (xy i64)) -> str
     (if (fx>= i ntok) (finish-bits-sb out wr cap bb nb)
-      (let* ((tb (i32-vec-ref tok-b i)) (tw (fxand (fxshr geom 16) 65535)) (hbits (fxshr geom 32))
-             (gid (fxand (fxshr (i32-vec-ref meta (fx+ (fx* (fxshr (fxshr xy 16) hbits) tw)
-                                                       (fxshr (fxand xy 65535) hbits))) 8) 255))
-             (gc (at groups gid))
-             (nxy (advance-xy (fxand xy 65535) (fxshr xy 16) (if (fx> tb 0) tb 1) (fxand geom 65535))))
+      (let* ((tb (i32-vec-ref tok-b i))
+             (single? (fx= (len groups) 1))
+             (gc (if single?
+                   (at groups 0)
+                   (let ((tw (fxand (fxshr geom 16) 65535)) (hbits (fxshr geom 32)))
+                     (at groups (fxand (fxshr (i32-vec-ref meta (fx+ (fx* (fxshr (fxshr xy 16) hbits) tw)
+                                                                     (fxshr (fxand xy 65535) hbits))) 8) 255)))))
+             (nxy (if single? 0 (advance-xy-inl (fxand xy 65535) (fxshr xy 16) (if (fx> tb 0) tb 1) (fxand geom 65535)))))
         (bind ((cnt i64) (w0 i64) (w1 i64) (b1 i64) (m1 i64))
           (cond
             ((fx= tb 0)
-             (pack-lit-gc bb nb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-r gc) (groupcodes-b gc) (groupcodes-a gc)))
+             (let* ((px (i32-vec-ref tok-a i))
+                    (ge (i32-vec-ref (groupcodes-g gc) (fxand (fxshr px 8) 255))) (lg (fxand ge 15))
+                    (re (i32-vec-ref (groupcodes-r gc) (fxand (fxshr px 16) 255)))
+                    (a0 (u64-or bb (u64-shl (fxor (fxshr ge 4) (fxshl (fxshr re 4) lg)) nb)))
+                    (n0 (fx+ nb (fx+ lg (fxand re 15)))) (f0 (fx>= n0 32))
+                    (c0 (if f0 1 0)) (w0a (if f0 (u64-fx a0 4294967295) 0))
+                    (b0 (if f0 (u64-fx (u64-shr a0 32) 4294967295) (u64-fx a0 4294967295))) (m0 (if f0 (fx- n0 32) n0))
+                    (be (i32-vec-ref (groupcodes-b gc) (fxand px 255))) (lb (fxand be 15))
+                    (ae (i32-vec-ref (groupcodes-a gc) (fxand (fxshr px 24) 255)))
+                    (a1 (u64-or b0 (u64-shl (fxor (fxshr be 4) (fxshl (fxshr ae 4) lb)) m0)))
+                    (n1 (fx+ m0 (fx+ lb (fxand ae 15)))))
+               (if (fx>= n1 32)
+                 (let ((wd (u64-fx a1 4294967295)))
+                   (values (fx+ c0 1) (if f0 w0a wd) (if f0 wd 0) (u64-fx (u64-shr a1 32) 4294967295) (fx- n1 32)))
+                 (values c0 w0a 0 (u64-fx a1 4294967295) n1))))
             ((fx< tb 0)
              (let ((ge (i32-vec-ref (groupcodes-g gc) (fx+ 280 (fx- -1 tb)))))
-               (pack1-bit 0 0 0 bb nb (fxshr ge 4) (fxand ge 15))))
+               (pack1-u64 0 0 0 bb nb (fxshr ge 4) (fxand ge 15))))
             (t (pack-match-gc bb nb tb (i32-vec-ref tok-a i) (groupcodes-g gc) (groupcodes-d gc) 0)))
           (let ((nwr (fx+ wr (fxshl cnt 2))))
             (if (fx> nwr cap) ""
@@ -1139,7 +1142,9 @@
       (let* ((ao (cond ((fx= ch 0) 0) ((fx= ch 1) 536) ((fx= ch 2) 792) ((fx= ch 3) 1048) (t 1304)))
              (an (cond ((fx= ch 0) gsz) ((fx= ch 4) 40) (t 256)))
              (ct (i64-vec-ref cstate (fx+ ck ch)))
-             (ttv (if use-th? (i32-vec-ref tt (fx+ tk ch)) (i64-vec-ref cstate (fx+ tk ch))))
+             (ttv (if use-th?
+                    (i32-vec-ref tt (fx+ tk (if (or (fx= ch 2) (fx= ch 3)) 1 ch)))
+                    (i64-vec-ref cstate (fx+ tk ch))))
              ((s1 !i64-vec)
               (if (or (fx<= ct 0) (fx<= ttv 0))
                 cstate
@@ -1171,11 +1176,12 @@
           (add-hist-flat! (i64-vec-set cstate (fx+ coff i) (fx+ (i64-vec-ref cstate (fx+ coff i)) v))
                           coff th toff (fx+ i 1))))))
 
-  ;; Adds 5 tile totals tt[tk..tk+5) into flat cluster totals cstate[ck..ck+5) in place.
+  ;; Adds 5 tile totals tt[tk..tk+5) into flat cluster totals cstate[ck..ck+5) in place (lit channels 1..3 share tt[tk+1]).
   (def- add-tots-loop! ((cstate !i64-vec) (ck i64) (tt i32-vec) (tk i64) (k i64)) -> !i64-vec
     (if (fx>= k 5) cstate
-      (add-tots-loop! (i64-vec-set cstate (fx+ ck k) (fx+ (i64-vec-ref cstate (fx+ ck k)) (i32-vec-ref tt (fx+ tk k))))
-                      ck tt tk (fx+ k 1))))
+      (let ((tkk (fx+ tk (if (or (fx= k 2) (fx= k 3)) 1 k))))
+        (add-tots-loop! (i64-vec-set cstate (fx+ ck k) (fx+ (i64-vec-ref cstate (fx+ ck k)) (i32-vec-ref tt tkk)))
+                        ck tt tk (fx+ k 1)))))
 
   ;; Copies 1344-entry slice from frozen cstate at coff into a fresh i32-vec.
   (def- slice-cluster-hist ((cstate i64-vec) (coff i64) (i i64) (out !i32-vec)) -> i32-vec
@@ -1189,11 +1195,13 @@
       (apply vec (reverse acc))
       (unpack-clusters cstate (fx+ k 1) nk (cons (slice-cluster-hist cstate (fx* k 1344) 0 (i32-vec-make 1344 0)) acc))))
 
-  ;; Increments v[idx] by 1 in place (non-acyclic so accum-band! avoids 14x inline expansion).
+  ;; Non-acyclic histogram increment for cold cache/match/tt paths in accum-band! (compact at -Os/Wasm32).
   (def- inc-i32! ((v !i32-vec) (idx i64)) -> !i32-vec
-    (if (fx< (i32-vec-len v) 0)
-      (inc-i32! v idx)
-      (i32-vec-set v idx (fx+ (i32-vec-ref v idx) 1))))
+    (if (fx< (i32-vec-len v) 0) (inc-i32! v idx) (i32-vec-set v idx (fx+ (i32-vec-ref v idx) 1))))
+
+  ;; Inline literal histogram increment for the 4 hot G/R/B/A channels in accum-band!.
+  (defmacro inc-lit! (v idx)
+    `(let* (((__v !i32-vec) ,v) (__i ,idx)) (i32-vec-set __v __i (fx+ (i32-vec-ref __v __i) 1))))
 
   ;; Accumulates tokens belonging to tile-row ty into th[0..tw*1344) and tt[0..tw*5), returning next (i, x, y, rem).
   (def- accum-band! ((tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (hbits i64) (y-end i64)
@@ -1206,21 +1214,19 @@
              (to (fx* tx 5))
              (tb (i32-vec-ref tok-b i))
              (step (if (fx> tb 0) tb 1))
-             (nxy (advance-xy x y step w))
+             (nxy (advance-xy-inl x y step w))
              (nx (fxand nxy 65535))
              (ny (fxshr nxy 16)))
         (cond
           ((fx= tb 0)
            (let* ((px (i32-vec-ref tok-a i))
-                  ((h1 !i32-vec) (inc-i32! th (fx+ bo (fxand (fxshr px 8) 255))))
-                  ((h2 !i32-vec) (inc-i32! h1 (fx+ bo (fx+ 536 (fxand (fxshr px 16) 255)))))
-                  ((h3 !i32-vec) (inc-i32! h2 (fx+ bo (fx+ 792 (fxand px 255)))))
-                  ((h4 !i32-vec) (inc-i32! h3 (fx+ bo (fx+ 1048 (fxand (fxshr px 24) 255)))))
+                  ((h1 !i32-vec) (inc-lit! th (fx+ bo (fxand (fxshr px 8) 255))))
+                  ((h2 !i32-vec) (inc-lit! h1 (fx+ bo (fx+ 536 (fxand (fxshr px 16) 255)))))
+                  ((h3 !i32-vec) (inc-lit! h2 (fx+ bo (fx+ 792 (fxand px 255)))))
+                  ((h4 !i32-vec) (inc-lit! h3 (fx+ bo (fx+ 1048 (fxand (fxshr px 24) 255)))))
                   ((t1 !i32-vec) (inc-i32! tt to))
-                  ((t2 !i32-vec) (inc-i32! t1 (fx+ to 1)))
-                  ((t3 !i32-vec) (inc-i32! t2 (fx+ to 2)))
-                  ((t4 !i32-vec) (inc-i32! t3 (fx+ to 3))))
-             (accum-band! tok-a tok-b ntok w hbits y-end (fx+ i 1) nx ny h4 t4 (fx- rem 1))))
+                  ((t2 !i32-vec) (inc-i32! t1 (fx+ to 1))))
+             (accum-band! tok-a tok-b ntok w hbits y-end (fx+ i 1) nx ny h4 t2 (fx- rem 1))))
           ((fx< tb 0)
            (let* (((h1 !i32-vec) (inc-i32! th (fx+ bo (fx+ 280 (fx- -1 tb)))))
                   ((t1 !i32-vec) (inc-i32! tt to)))

@@ -197,7 +197,7 @@
     (oid-hex-loop sb oid 0 (len oid)))
 
   ;; Encode a raw binary OID (20 bytes for SHA-1, or 32 bytes for SHA-256) as lowercase hex (returns "" if > 32 MiB).
-  ;; 20-byte SHA-1 fast path unrolls 5 SWAR u64 pushes straight into one zero-copy-frozen strbuf (0 loop overhead).
+  ;; 20-byte SHA-1 fast path unrolls 5 SWAR u64 pushes straight into one zero-copy-frozen strbuf (0 spills across strbuf-new).
   (def oid-to-hex ((oid str)) -> str
     (let ((n (len oid)))
       (cond
@@ -220,8 +220,7 @@
            (lm (u64-and (u64-and (u64+ lo 2242545357980376863) (u64-not (u64+ lo 1808504320951916825))) c80)))
       (if (and (u64= (u64-and w c80) 0) (u64= (u64-or dm lm) c80))
         (let* ((nib (u64+ (u64-and w 1085102592571150095) (u64* (u64-shr lm 7) 9)))
-               (p1 (u64-or (u64-shl (u64-and nib 71777214294589695) 4)
-                           (u64-and (u64-shr nib 8) 71777214294589695)))
+               (p1 (u64-and (u64-or (u64-shl nib 4) (u64-shr nib 8)) 71777214294589695))
                (p2 (u64-and (u64-or p1 (u64-shr p1 8)) 281470681808895))
                (u (u64-and (u64-or p2 (u64-shr p2 16)) 4294967295)))
           (if (fixnump u) u -1))
@@ -531,20 +530,22 @@
                   ((fx= sp2 ts0) (values 0 0 0 -5))
                   (t (values 0 0 0 -6))))))))))
 
-  ;; Branchless 10-digit Unix timestamp + +-dddd timezone SWAR fast-path at s[end-18..end) (covers all 2001..2286 commits!).
-  ;; Validates '> ' + 10 ASCII digits + ' (+|-)4 digits' (mathematically guaranteeing no later '>' exists); returns ts >= 0 or -1.
+  ;; Branchless 3-load SWAR 10-digit Unix timestamp + +-dddd timezone fast-path at s[end-18..end) (covers 2001..2286 commits!).
+  ;; Loads s[end-8..end) first (dominating-BCE!) and validates all 14 ASCII digits in one 64-bit check; returns ts >= 0 or -1.
   (def- swar-ident-ts10 ((s str) (start i64) (end i64)) -> i64
-    (if (and (fx>= (fx- end start) 19) (fx= (bytes-u16-at s (fx- end 18)) 8254) (fx= (byte s (fx- end 6)) 32))
-      (let ((sgn (byte s (fx- end 5))) (tz4 (bytes-u32-at s (fx- end 4))))
-        (if (and (or (fx= sgn 43) (fx= sgn 45)) (fx= (fxand (fxor (fx- tz4 808464432) (fx- 960051513 tz4)) 2155905152) 0))
-          (let* ((w8 (bytes-u64-at s (fx- end 16))) (d8 (fx- (byte s (fx- end 8)) 48)) (d9 (fx- (byte s (fx- end 7)) 48))
+    (if (fx>= (fx- end start) 19)
+      (let* ((wh (bytes-u64-at s (fx- end 8)))
+             (ss (let ((v (u64-and (u64-shr wh 16) 65535))) (if (fixnump v) v 0))))
+        (if (and (or (fx= ss 11040) (fx= ss 11552)) (fx= (bytes-u16-at s (fx- end 18)) 8254))
+          (let* ((w8 (bytes-u64-at s (fx- end 16))) (wd (u64-or (u64-and wh 18446744069414649855) 808452096))
                  (c30 3472328296227680304) (c39 4123389851770370361) (c80 9259542123273814144))
-            (if (and (u64= (u64-and (u64-or (u64- w8 c30) (u64- c39 w8)) c80) 0) (fx>= d8 0) (fx<= d8 9) (fx>= d9 0) (fx<= d9 9))
+            (if (u64= (u64-and (u64-or (u64-or (u64- w8 c30) (u64- c39 w8)) (u64-or (u64- wd c30) (u64- c39 wd))) c80) 0)
               (let* ((v0 (u64- w8 c30))
                      (v1 (u64+ (u64* (u64-and v0 71777214294589695) 10) (u64-and (u64-shr v0 8) 71777214294589695)))
                      (v2 (u64+ (u64* (u64-and v1 281470681808895) 100) (u64-and (u64-shr v1 16) 281470681808895)))
-                     (v3 (u64+ (u64* (u64-and v2 4294967295) 10000) (u64-shr v2 32))))
-                (fx+ (fx* (if (fixnump v3) v3 0) 100) (fx+ (fx* d8 10) d9)))
+                     (v3 (u64+ (u64* (u64-and v2 4294967295) 10000) (u64-shr v2 32)))
+                     (d89 (let ((v (u64-and wh 65535))) (if (fixnump v) v 0))))
+                (fx+ (fx* (if (fixnump v3) v3 0) 100) (fx+ (fx* (fx- (fxand d89 255) 48) 10) (fx- (fxshr d89 8) 48))))
               -1))
           -1))
       -1))
@@ -810,12 +811,12 @@
         (if (fx< sp 0) (values m sp "")
           (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm)))))))
 
-  ;; Parse binary tree entries sequentially from pos: inline 1-word u56 mode match + inline 24B SWAR NUL/'/' scan (0 calls on <=24B names!).
-  (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
+  ;; Parse binary tree entries sequentially from pos: 5-param zero-spill loop + inline u56 mode + 24B SWAR NUL/'/' scan.
+  (def- tree-loop ((data str) (pos i64) (n i64) (rem i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
     (cond
       ((fx>= pos n) (res/Ok (reverse acc)))
-      ((fx>= cnt max-ents) (res/Err "git: tree exceeds max-tree-entries"))
+      ((fx<= rem 0) (res/Err "git: tree exceeds max-tree-entries"))
       (t
        (bind ((cmode i64) (sp i64) (mstr str))
          (if (fx<= (fx+ pos 7) n)
@@ -857,16 +858,16 @@
                      (let* ((nm (sub data name-start nul))
                             (oid (sub data (fx+ nul 1) (fx+ nul 21)))
                             (ent (make-gittreeentry cmode mstr nm oid)))
-                       (tree-loop data (fx+ nul 21) n (fx+ cnt 1) max-ents (cons ent acc))))))))))))))
+                       (tree-loop data (fx+ nul 21) n (fx- rem 1) (cons ent acc))))))))))))))
 
   ;; Parse a raw Git tree payload under lim, returning entries in exact on-disk order.
   (def parse-tree-with ((data str) (lim GitLimits)) -> (res/Result (list GitTreeEntry) str)
     (let ((cl (clamp-limits lim)))
-      (tree-loop data 0 (len data) 0 (gitlimits-max-tree-entries cl) nil)))
+      (tree-loop data 0 (len data) (gitlimits-max-tree-entries cl) nil)))
 
   ;; Parse a raw Git tree payload using default-limits (fast-path: 262144 is pre-clamped, zero GitLimits alloc!).
   (def parse-tree ((data str)) -> (res/Result (list GitTreeEntry) str)
-    (tree-loop data 0 (len data) 0 262144 nil))
+    (tree-loop data 0 (len data) 262144 nil))
 
   ;; Finalize a parsed annotated tag object once headers complete.
   (def- finish-tag ((oid str) (target str) (ttype (? GitObjType)) (tname str) (has-name bool)
