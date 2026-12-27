@@ -262,6 +262,21 @@
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f6c (+ f7 (+ f8 (+ f8b (+ f8c (+ f8d (+ f9 (+ f10 (+ f11
       (+ f12 (+ f13 f14)))))))))))))))))))
 
+;; Run a check. Exit 77 with its [SKIP] line means a tool is missing, and only that skip gets reported.
+(def- run-or-skip ((label str) (argv (list str)) (skip str)) -> i64 (!io !exec)
+  (let* ((_ (print (cat "\n=== " label " ===")))
+         (r (sh/exec-timed argv ""))
+         (rc (at r 0))
+         (out (at r 1))
+         (err (at r 2))
+         (ms (at r 3)))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    (cond
+      ((= rc 0) (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0))
+      ((and (= rc 77) (s/contains out skip)) 0)
+      (t (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
+
 ;; Compile desktop JNI libraries and run both Java suites against dev and release.
 (def- android-suite ((dir str) (assets str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((javac-opt (find-java-bin "javac"))
@@ -405,8 +420,12 @@
                         "-cp" classes "com.alien.touch.AndroidUiV1Test" uiv1)) 1))
          (f15 (android-wave3-gates dir jni-common javac java classes dev-dir rel-dir f1 f2 f4))
          (f16 (if (= (+ f1 f2) 0)
-                (bk/run-back (cat dir "/back") javac java (cat assets "/back_stack.ambc") (list dev-dir rel-dir)) 1)))
-    (+ f16 (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15))))))))))))))))))
+                (bk/run-back (cat dir "/back") javac java (cat assets "/back_stack.ambc") (list dev-dir rel-dir)) 1))
+         (f17 (if (and (= f1 0) (= f4 0))
+                (run-or-skip "Android host after R8 -Xcheck:jni"
+                  (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln" "--jni" dev-dir classes)
+                  "[SKIP] rules_test JVM run:") 1)))
+    (+ f17 (+ f16 (+ f0 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 f15)))))))))))))))))))
 
 ;; Compile and run AndroidWave3ImageLoader multi-threaded MED-1/MED-2 regression suite in an isolated scratch dir.
 (def- android-wave3-loader-gate ((dir str) (javac str) (java str) (dev-dir str)) -> i64 (!io !exec !fs !fs-ro)
@@ -1734,24 +1753,11 @@
   (run "Pure-Alien Desktop host suite (touch.desktop_host)"
     (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_desktop_host.aln")))
 
-;; Run the generated-Kotlin turn-runner probe. Exit 77 with its [SKIP]
-;; line means a tool is missing, and only that skip gets reported.
+;; Run the generated-Kotlin turn-runner probe.
 (def- kotlin-turn-runner-suite ((root str)) -> i64 (!io !exec)
-  (let* ((label "Generated Kotlin AlienTurnRunner queued close, errors, and interruption")
-         (_ (print (cat "\n=== " label " ===")))
-         (r (sh/exec-timed
-              (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                    "tests/touch/aot/test_kotlin_turn_runner.aln" (cat root "/kotlin_turn_runner")) ""))
-         (rc (at r 0))
-         (out (at r 1))
-         (err (at r 2))
-         (ms (at r 3)))
-    (if (> (len out) 0) (print out) nil)
-    (if (> (len err) 0) (print-err err) nil)
-    (cond
-      ((= rc 0) (progn (print (cat "[PASS] " label " (" (str ms) " ms)")) 0))
-      ((and (= rc 77) (s/contains out "[SKIP] Kotlin AlienTurnRunner probe:")) 0)
-      (t (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
+  (run-or-skip "Generated Kotlin AlienTurnRunner queued close, errors, and interruption"
+    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_kotlin_turn_runner.aln" (cat root "/kotlin_turn_runner"))
+    "[SKIP] Kotlin AlienTurnRunner probe:"))
 
 ;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration, web bundler, Kotlin turn runner & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -1767,8 +1773,10 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_web_bundle.aln")))
          (f43 (kotlin-turn-runner-suite root))
          (f44 (run "Every Swift, Kotlin and Java host file of the mobile SDKs and examples compiles"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/host_sources_test.aln"))))
-    (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 (+ f43 f44))))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/host_sources_test.aln")))
+         (f45 (run "R8 rules of the Android SDKs"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/android/rules_test.aln"))))
+    (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 (+ f43 (+ f44 f45)))))))))
 
 ;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
 (def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)

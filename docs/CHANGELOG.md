@@ -515,6 +515,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `AlienMediaWasm` at the heap limit. A call that finds the heap full of earlier results runs again in a new instance,
   at most once per call. Twenty 12 MP pictures in a row equal the results of new objects, with linear memory flat and
   limits and Wasm size unchanged. `decodeRegion` results above the output buffer decode once instead of twice.
+- **Android apps that shrink their release build with R8 work again.** R8 could drop or reorder parameters of our
+  native methods, and C read the wrong ones. An AlienTouch app then stopped at start, for example with
+  "out-of-envelope or rollover Wave 3 insets tuple". AlienDB Mobile and AlienMedia had the same fault. In an app with
+  TouchKit, R8 also renamed what TouchKit finds by name, so its input gating and its Back handler for sheets did
+  nothing. Each SDK now has a `consumer-rules.pro`. The Android module that `touch_cli.aln pack` writes carries it, so
+  pack again. An app that compiles our sources itself must add the file to `proguardFiles`. With `shrinkResources`, R8
+  also removed `ic_*` icons that only bytecode names. The SDK's `res` folder, which has our icons, and the module,
+  which has none, now carry a file that keeps every `ic_*` drawable of the app. An app must still keep its own
+  pictures that only bytecode or a server names, in its `res/raw/keep.xml`. A new test fails when a native method, or
+  a name that C code or reflection looks up directly, has no rule. It also runs R8 on sample apps, and the shrunken
+  host classes on a JVM.
 - **Typed Lean extraction with shared preludes:** `alien-lean --import-prelude` emits native Lean definitions by default. Use `--untyped` for legacy boxed output. The extraction and mutation gates pin the output mode and check the generated bridges.
 - Added a 38-request default-limit thumbnail test at 12 MP and 48 MP. Fourteen baseline JPEG requests work, including EXIF orientation and grouped 4:4:4 and 4:2:2 sampling. Progressive JPEG, PNG, and lossy and lossless WebP hit the 16 MiB working-memory limit. The PNG fixtures also exceed the 536,870,912-unit work budget. The media guide shows how to set full-decode limits and Web SDK buffers. Reduced-size and row-wise decoding improvements are in progress.
 - **Default AlienDB Mobile builds ship one Alien runtime instead of two.** The host codec (names, adapter records,

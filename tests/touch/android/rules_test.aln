@@ -1,0 +1,598 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/android/rules_test.aln -- An app that shrinks its release build with R8 keeps what our Android SDKs need.
+;;;
+;;; - Rules: rules_scan.aln reads every native method, name that C looks up and reflective use of each SDK, and fails for
+;;;   one that consumer-rules.pro does not cover. Faults planted in the rules and in the sources must be found.
+;;; - R8: small apps that use the SDKs go through R8 in full mode. The DEX must have the native methods and the looked-up
+;;;   names of the sources. The rules travel inside the SDK jar, so the apps have none for it. With a rule that keeps names
+;;;   only, R8 must change the parameters, which is the crash that the rules fix.
+;;; - JVM (--jni LIBRARY_DIR CLASSES_DIR): the shrunken host classes run against the real JNI library.
+;;;
+;;; - Resources: with aapt2 at hand, R8 also shrinks the icons. alien_touch_keep.xml must keep them all.
+;;;
+;;; R8 comes from $R8_JAR or $ALIEN_R8_JAR, else from the d8.jar of the newest build-tools, 35 or later, of an Android SDK.
+;;; android.jar comes from $ANDROID_JAR, else from the newest platform. The SDK is $ANDROID_HOME, $ANDROID_SDK_ROOT or
+;;; /usr/local/lib/android/sdk. JDK 21 needs R8 8.6 or later. What is missing is named in a [SKIP] line, and a --jni run
+;;; that is skipped exits with 77. Run from the root of the checkout.
+
+(import dex_names :as dex)
+(import rules_scan :as rs)
+(import sh :as sh)
+(import str :as s)
+
+;; An SDK: its name, rule file, source folders, and leaf modules outside of them.
+(struct Sdk (name str) (rules str) (roots (list str)) (leaves (list str)))
+
+;; Paths of the tools that the R8 checks use. An absent one is "".
+(struct Tools (java str) (javac str) (jar str) (r8 str) (platform str) (kotlinc str) (aapt2 str))
+
+;; TouchKit wraps the AlienTouch host, so the rules of the host cover it too.
+(def- sdks () -> (list Sdk)
+  (list (make-sdk "touch" "ext/touch/android/consumer-rules.pro" (list "ext/touch/android" "ext/touch_kit/android")
+                  (list "lib/touch/am_jni_leaf_s.aln"))
+        (make-sdk "db_mobile" "ext/db_mobile/android/consumer-rules.pro" (list "ext/db_mobile/android")
+                  (list "lib/db_mobile/adm_jni_leaf_s.aln"))
+        (make-sdk "media_mobile" "ext/media_mobile/android/consumer-rules.pro" (list "ext/media_mobile/android")
+                  (list "lib/media_mods/media_core_leaf_s.aln"))))
+
+;; Files with native methods that are apps or samples, not part of an SDK that brings rules.
+(def- apps () -> (list str)
+  (list "ext/game/android/java/org/alienlang/games/AlienGamesActivity.java" "examples/ml_mobile/android/Ampk.java"))
+
+;; The elements that pass f.
+(def- (only a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+  (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (only f (cdr xs)))) (t (only f (cdr xs)))))
+
+;; Print a labelled failure and return 1, or 0 when ok holds.
+(def- need ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] rules_test: " what)) 1)))
+
+;; need, with a [PASS] line.
+(def- check ((ok bool) (what str) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] rules_test: " what)) 0) (need nil (cat what (if (equal detail "") "" ":\n") detail))))
+
+;; Source files below the folders. Tests and build output are not shipped.
+(def- files-below ((roots (list str)) (names (list str))) -> (list str) (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (append (cons "find" roots)
+                                (append (list "(" "-name" "build" "-o" "-name" "tests" ")" "-prune" "-o" "-type" "f" "(")
+                                        names)) "")))
+    (if (fx= (at r 0) 0) (s/sort-strings (s/split-ws (at r 1))) (error (cat "rules_test: find failed: " (at r 2))))))
+
+;; Each path with its text.
+(def- read-all ((paths (list str))) -> (list (pair str str)) !fs-ro
+  (if (null paths) nil (cons (cons (car paths) (read-file (car paths))) (read-all (cdr paths)))))
+
+;; The sources of an SDK.
+(def- sources-of ((k Sdk)) -> (list (pair str str)) (!fs-ro !exec)
+  (read-all (append (files-below (sdk-roots k)
+                                 (list "-name" "*.java" "-o" "-name" "*.kt" "-o" "-name" "*.c" "-o" "-name" "*.h" "-o"
+                                       "-name" "*.aln" "-o" "-name" "*.als" ")" "-print"))
+                    (sdk-leaves k))))
+
+;; The native methods in the files, as the DEX spells them: "Lpackage/Class;.name(".
+(def- native-names ((fs (list (pair str str)))) -> (list str)
+  (cond ((null fs) nil)
+        ((or (s/ends-with (car (car fs)) ".java") (s/ends-with (car (car fs)) ".kt"))
+         (append (spell (rs/natives (cdr (car fs)))) (native-names (cdr fs))))
+        (t (native-names (cdr fs)))))
+(def- spell ((ns (list (pair str str)))) -> (list str)
+  (if (null ns) nil (cons (cat "L" (s/replace-all (car (car ns)) "." "/") ";." (cdr (car ns)) "(") (spell (cdr ns)))))
+
+;; The rules of each SDK cover its sources.
+(def- check-sdks ((ks (list Sdk)) (acc i64)) -> i64 (!io !fs-ro !exec)
+  (if (null ks) acc
+    (let* ((k (car ks)) (src (sources-of k)) (bad (rs/problems (read-file (sdk-rules k)) src)) (n (len (native-names src))))
+      (check-sdks (cdr ks)
+        (fx+ acc (check (and (null bad) (fx> n 0))
+                        (cat (sdk-name k) ": the rules cover " (str n) " native methods and every looked-up name")
+                        (string-join bad "\n")))))))
+
+;; True when path lies in a folder of an SDK.
+(def- in-sdk ((ks (list Sdk)) (path str)) -> bool
+  (and (not (null ks))
+       (or (not (null (only (lambda ((r str)) -> bool (s/starts-with path (cat r "/"))) (sdk-roots (car ks)))))
+           (in-sdk (cdr ks) path))))
+
+;; A Java or Kotlin file with native methods belongs to an SDK above, or is listed as an app.
+(def- check-homeless () -> i64 (!io !fs-ro !exec)
+  (let* ((all (files-below (list "ext" "examples") (list "-name" "*.java" "-o" "-name" "*.kt" ")" "-print")))
+         (left (only (lambda ((p str)) -> bool (and (not (in-sdk (sdks) p)) (null (member p (apps))))) all))
+         (bad (only (lambda ((f (pair str str))) -> bool (not (null (rs/natives (cdr f))))) (read-all left))))
+    (check (null bad) "every file with native methods belongs to an SDK with rules"
+           (if (null bad) "" (cat (car (car bad)) " does not")))))
+
+;; A fault: its name, the SDK, text of the rules and its replacement, a source file to add, and the expected problem.
+(type Fault (tuple str str str str (pair str str) str))
+
+;; A callback that only C calls. problems for it under a rule with the options and the member.
+(def- callback-problems ((opts str) (member str)) -> (list str)
+  (rs/problems (cat opts " class com.alien.dbmobile.Cb { " member "; }\n")
+    (list (cons "x/Cb.java" "package com.alien.dbmobile; class Cb { void onLoss(long from, long to) {} }")
+          (cons "x/cb.c" "m = (*env)->GetMethodID(env, cls, \"onLoss\", \"(JJ)V\");"))))
+
+;; Faults in rules and in sources, one for each thing that the scan covers.
+(def- faults () -> (list Fault)
+  (let ((none (cons "" "")) (opts "-keepclasseswithmembers,allowshrinking,includedescriptorclasses"))
+    (list
+      (vec "no rule for native methods" "media_mobile" "native <methods>;" "" none "AlienMedia.nativeDecode,")
+      (vec "a rule that lets R8 change parameters" "touch" opts "-keepclasseswithmembers,allowshrinking,allowoptimization"
+           none "AlienJniBridge.nativeLeafUri,")
+      (vec "a rule that does not keep the class name" "touch" opts "-keepclassmembers,allowshrinking" none
+           "AmProtocol.plan,")
+      (vec "a rule without the types of the parameters" "touch" opts "-keepclasseswithmembers,allowshrinking" none "AmProtocol.plan,")
+      (vec "a directive that keeps no class name" "db_mobile" opts "-keepclassmembernames,includedescriptorclasses" none
+           "AlienDBNative.nativeDbOpen,")
+      (vec "a directive that keeps nothing" "media_mobile" opts "-dontwarn,includedescriptorclasses" none "AlienMedia.nativeDecode,")
+      (vec "a condition on a class that is not there" "touch" "-if class com.alien.touch.kit.TouchKitAndroidAdapter"
+           "-if class com.alien.touch.kit.TouchKitAdapter" none "'activeSheetDialogs'")
+      (vec "a field rule with the wrong type" "touch" "sdk.AndroidViewModalPresenter modalPresenter;" "sdk.AndroidViewTypes modalPresenter;"
+           none "'modalPresenter'")
+      (vec "a member rule for a class in the wrong package" "touch" "class com.alien.touch.sdk.AndroidViewBackend {"
+           "class com.alien.wrong.AndroidViewBackend {" none "'modalPresenter'")
+      (vec "a field rule with a type of the wrong package" "touch" "{ java.util.List activeSheetDialogs;" "{ java.lang.List activeSheetDialogs;"
+           none "'activeSheetDialogs'")
+      (vec "a field rule with an imported type in the package of the class" "touch" "{ java.util.List activeSheetDialogs;"
+           "{ com.alien.touch.sdk.List activeSheetDialogs;" none "'activeSheetDialogs'")
+      (vec "a field rule with an imported type without a package" "touch" "{ java.util.List activeSheetDialogs;" "{ List activeSheetDialogs;"
+           none "'activeSheetDialogs'")
+      (vec "a native method in a companion object" "media_mobile" "" ""
+           (cons "x/K.kt" "package com.alien.x\nclass K { companion object { external fun go(): Int } }") "com.alien.x.K$Companion.go,")
+      (vec "a rule for another package" "db_mobile" "com.alien.dbmobile.**" "com.alien.db.**" none
+           "AlienDBNative.nativeDbOpen,")
+      (vec "a native method in a new package" "touch" "" ""
+           (cons "x/N.java" "package com.alien.fresh; class N { /* native */ static native int go(int a); }")
+           "com.alien.fresh.N.go,")
+      (vec "a callback that C looks up" "db_mobile" "" ""
+           (cons "x/cb.c" "m = (*env)->GetMethodID(env, cls, \"onLoss\", \"(JJ)V\");") "'onLoss'")
+      (vec "a field name that C computes" "db_mobile" "" "" (cons "x/cb.c" "f = (*env)->GetFieldID(env, cls, name, \"J\");")
+           "GetFieldID looks up ''")
+      (vec "an exception class that a generator's C code throws" "media_mobile" "" ""
+           (cons "x/gen.aln" "(def- c () -> str \"  throw_it(env, \\\"dev/alien/media/MediaError\\\");\\n\")")
+           "class dev.alien.media.MediaError,")
+      (vec "a class name that C computes" "touch" "" "" (cons "x/f.c" "c = (*env)->FindClass(env, name);") "computed name 'name'")
+      (vec "an uncovered class in the true branch" "touch" "" ""
+           (cons "x/f.c" "c = (*env)->FindClass(env, code ? \"com/alien/touch/Foo\" : \"java/lang/String\");")
+           "class com.alien.touch.Foo,")
+      (vec "an uncovered class in the false branch" "touch" "" ""
+           (cons "x/f.c" "c = (*env)->FindClass(env, code ? \"java/lang/String\" : \"com/alien/touch/Foo\");")
+           "class com.alien.touch.Foo,")
+      (vec "a computed class in the true branch" "touch" "" ""
+           (cons "x/f.c" "c = (*env)->FindClass(env, code ? name : \"java/lang/String\");") "FindClass of a computed name")
+      (vec "a computed class in the false branch" "touch" "" ""
+           (cons "x/f.c" "c = (*env)->FindClass(env, code ? \"java/lang/String\" : name);") "FindClass of a computed name")
+      (vec "a class name in two literals" "touch" "" "" (cons "x/f.c" "c = (*env)->FindClass(env, \"com/alien/\" \"touch/Foo\");")
+           "FindClass of a computed name")
+      (vec "a class in a descriptor" "touch" "" "" (cons "x/f.c" "c = (*env)->FindClass(env, \"[Lcom/alien/touch/Foo;\");")
+           "class com.alien.touch.Foo,")
+      (vec "a table of native methods" "touch" "" "" (cons "x/f.c" "(*env)->RegisterNatives(env, c, table, 1);") "RegisterNatives")
+      (vec "a constructor reached by reflection" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = Foo.class.getDeclaredConstructor(); }") "getDeclaredConstructor")
+      (vec "a field name in two literals" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = c.getDeclaredField(\"modal\" + \"Presenter\"); }") "getDeclaredField reaches ''")
+      (vec "a field that TouchKit's rule keeps for TouchKit only" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = c.getDeclaredField(\"modalPresenter\"); }") "x/R.java: getDeclaredField")
+      (vec "a class reached by reflection" "touch" "" ""
+           (cons "x/R.java" "package x; class R { Object o = Class.forName(\"com.alien.touch.sdk.AndroidViewBackend\"); }")
+           "forName reaches")
+      (vec "the sheet list that TouchKit reads" "touch" "java.util.List activeSheetDialogs;" "" none "'activeSheetDialogs'")
+      (vec "a rule for a class without the field" "touch" "sdk.AndroidViewModalPresenter { java" "sdk.AndroidViewTypes { java"
+           none "'activeSheetDialogs'")
+      (vec "the presenter that TouchKit reads" "touch" "modalPresenter;" "presenter;" none "'modalPresenter'")
+      (vec "backend methods that TouchKit compares by name" "touch" "-keep,allowshrinking interface"
+           "-keep,allowshrinking,allowobfuscation interface" none "method names of com.alien.touch.AlienViewBackend,")
+      (vec "listeners that TouchKit stands in for" "touch" "-keep,allowobfuscation interface"
+           "-keep,allowobfuscation,allowshrinking interface" none "AlienViewBackend$ScrollListener,")
+      (vec "a proxy of a computed interface" "db_mobile" "" ""
+           (cons "x/P.java" "package x; class P { Object o = Proxy.newProxyInstance(l, new Class<?>[] { c }, h); }")
+           "no literal names")
+      (vec "a computed proxy beside a named one" "touch" "" ""
+           (cons "x/P.java" (cat "package x; class P { Object o = Proxy.newProxyInstance(l, new Class<?>[] { AlienViewBackend.class }, h);\n"
+                                 "Object q = Proxy.newProxyInstance(l, new Class<?>[] { c }, h); }")) "x/P.java: a proxy of an interface that no")
+      (vec "a proxy of two interfaces" "touch" "" ""
+           (cons "x/P.java" "package x; class P { Object o = Proxy.newProxyInstance(l, new Class<?>[] { A.class, B.class }, h); }")
+           "no literal names")
+      (vec "a proxied callback that is not named Listener" "touch" "" ""
+           (cons "x/Host.java" (cat "package x; interface Host { void setTap(final TapHandler h); }\n"
+                                    "class P { Object o = Proxy.newProxyInstance(l, new Class<?>[] { Host.class }, h); String s = \"setTap\"; }"))
+           "x.Host$TapHandler,"))))
+
+;; A ternary can choose a class that the rules keep or a class from the platform.
+(def- check-class-ternary () -> i64 !io
+  (need (null (rs/problems "-keep class com.alien.touch.Foo\n"
+                (list (cons "x/f.c" "c = (*env)->FindClass(env, (flags & 1) ? \"com/alien/touch/Foo\" : \"java/lang/String\");"))))
+        "FindClass with two covered branches"))
+
+;; A callback with a rule that keeps it is no problem, so the scan does not refuse every lookup. A rule that lets R8 drop
+;; it, or that has another type, is one.
+(def- check-callback () -> i64 !io
+  (let ((ok "void onLoss(long, long)"))
+    (need (and (null (callback-problems "-keepclassmembers" ok)) (not (null (callback-problems "-keepclassmembers,allowshrinking" ok)))
+               (not (null (callback-problems "-keepclassmembernames" ok)))
+               (not (null (callback-problems "-keepclassmembers" "int onLoss(long, long)"))))
+          "a callback that only C calls")))
+
+;; True when the scan takes the rule member for f of class x.Owner, whose source has the head after its package and the body.
+;; x.Same is another class of that package.
+(def- takes-member ((member str) (head str) (body str)) -> bool
+  (null (rs/problems (cat "-keepclassmembers class x.Owner { " member "; }\n")
+          (list (cons "x/Owner.java" (cat "package x;\n" head "\nclass Owner { " body " Object o = Owner.class.getDeclaredField(\"f\"); }"))
+                (cons "x/Same.java" "package x; class Same {}")))))
+(def- takes ((ty str) (head str) (body str)) -> bool (takes-member (cat ty " f") head body))
+
+;; A rule must have the one full type that its source means: a primitive, a name that is imported alone, a dotted name, or a
+;; class of the same package, in this order.
+(def- check-types () -> i64 !io
+  (let ((list1 "import java.util.List;") (gen "List<String> f = null;"))
+    (need (and (takes "java.util.List" list1 gen) (takes "int" "" "int f;") (takes "x.Same" "" "Same f;")
+               (takes "java.util.List" "" "java.util.List<String> f;") (takes "y.Same" "import y.Same;" "Same f;")
+               (takes "java.util.List" "import java.util.List;\nimport java.util.ListIterator;" gen)
+               (not (takes "Owner.Inner" "" "class Inner {} Owner.Inner f;")) (not (takes "x.List" list1 gen)) (not (takes "List" list1 gen)) (not (takes "List" "" gen)) (not (takes "x.List" "" gen))
+               (not (takes "java.util.List" "import java.util.ListIterator;" "List f;"))
+               (not (takes "java.util.List" list1 "com.other.List f;")) (not (takes "x.Same" "import y.Same;" "Same f;"))
+               (not (takes "Same" "" "Same f;")) (not (takes "int" "" "int[] f;")) (not (takes "long" "" "int f;"))
+               (not (takes "java.util.List" list1 "Object f = null; int g() { return (List) f; }"))
+               ;; R8 requires java.util.Map$Entry, so the dotted nested type counts in neither spelling.
+               (not (takes "java.util.Map.Entry" "" "java.util.Map.Entry f;"))
+               (not (takes "java.util.Map.Entry" "import java.util.Map.Entry;" "Entry f;"))
+               ;; The kind has to match the declaration, and a matching method still counts.
+               (takes-member "int f()" "" "int f() { return 0; }") (not (takes-member "int f()" "" "int f;"))
+               (not (takes-member "int f" "" "int f() { return 0; }")))
+          "the full type and kind of a member")))
+
+;; Correct rules that the scan refuses, as its header says. A change that accepts one has to change the header.
+(def- check-refused () -> i64 !io
+  (need (not (or (takes "java.lang.String" "" "String f;") (takes "java.util.List" "import java.util.*;" "List f;")
+                 (takes "x.Owner$Inner" "" "class Inner {} Inner f;") (takes "x.Owner$Inner" "" "Owner.Inner f;")
+                 (takes "int" "" "int f, g;") (takes "Com.Same" "" "Com.Same f;")
+                 (takes "x.Second" "class Second {}" "Second f;")))
+        "the refused types of a member"))
+
+;; The scan must report each fault in the rules and sources of its SDK.
+(def- check-faults ((fs (list Fault)) (acc i64)) -> i64 (!io !fs-ro !exec)
+  (if (null fs) acc
+    (let* ((f (car fs)) (k (car (only (lambda ((x Sdk)) -> bool (equal (sdk-name x) (at f 1))) (sdks))))
+           (rules (read-file (sdk-rules k)))
+           (planted (or (equal (at f 2) "") (s/contains rules (at f 2)))) (extra (at f 4))
+           (bad (rs/problems (if (equal (at f 2) "") rules (s/replace-all rules (at f 2) (at f 3)))
+                  (if (equal (car extra) "") (sources-of k) (cons extra (sources-of k))))))
+      (check-faults (cdr fs) (fx+ acc
+                                  (need (and planted (s/contains (string-join bad "\n") (at f 5)))
+                                        (cat "missed fault: " (at f 0))))))))
+
+;; Run a command with a time limit. Fails the test unless it exits with 0.
+(def- must ((what str) (argv (list str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) (cat (at r 1) (at r 2))
+        (error (cat "rules_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+;; An app with TouchKit between the host and the backend.
+(def- kit-app () -> str
+  (cat "package app;\nimport com.alien.touch.*;\nimport com.alien.touch.kit.TouchKitAndroidAdapter;\nimport com.alien.touch.sdk.AndroidViewBackend;\n"
+       "import java.util.concurrent.atomic.AtomicReference;\npublic class Main extends android.app.Activity {\n"
+       "  @Override protected void onCreate(android.os.Bundle b) {\n    super.onCreate(b);\n"
+       "    android.widget.FrameLayout root = new android.widget.FrameLayout(this);\n    AndroidViewBackend inner = new AndroidViewBackend(this, root);\n"
+       "    AtomicReference<TouchKitAndroidAdapter> slot = new AtomicReference<TouchKitAndroidAdapter>();\n"
+       "    AlienTouchHost host = new AlienTouchHost(0, TouchKitAndroidAdapter.wrapBackend(inner, slot));\n"
+       "    slot.set(new TouchKitAndroidAdapter(this, host, inner));\n    setContentView(root);\n  }\n}\n"))
+
+;; An app that uses AlienDB and AlienMedia.
+(def- kotlin-app () -> str
+  (cat "package app\nimport com.alien.dbmobile.AlienDB\nimport dev.alien.media.AlienMedia\nimport kotlinx.coroutines.runBlocking\n"
+       "class Main : android.app.Activity() {\n  override fun onCreate(b: android.os.Bundle?) {\n    super.onCreate(b)\n"
+       "    println(AlienMedia.probe(AlienMedia.decodeThumbnail(ByteArray(9), 64, 64).pixels))\n    runBlocking {\n"
+       "      val db = AlienDB.create(this@Main)\n      try { db.open(\"notes\"); println(db.stats()); println(db.newId()); db.flush() } finally { db.shutdown() }\n"
+       "    }\n  }\n}\n"))
+
+;; What an app keeps for itself: the Activity of its manifest. sdk-app is the one of `touch_cli.aln build --target android-apk`.
+(def- app-rules () -> str "-keep class app.Main { <init>(); }\n")
+(def- sdk-app () -> str "-keep class com.alien.touch.sdk.AlienPulseFeedActivity { <init>(); }\n")
+
+;; The rule that brought the crash: names stay, parameters are free. The stricter rule of the SDK must win over it, and
+;; over the options that move classes and widen access.
+(def- names-only () -> str "-keepclasseswithmembernames,allowoptimization,includedescriptorclasses class * { native <methods>; }\n-repackageclasses\n-allowaccessmodification\n")
+
+;; Write rules beside the output and return the path.
+(def- conf ((wd str) (name str) (text str)) -> str !fs (let ((p (sh/path-join wd name))) (write-file p text) p))
+
+;; One job for sh/run-parallel: name, argv, environment, directory and time limit in seconds.
+(type Job (tuple str (list str) (list (pair str str)) str i64))
+
+;; A tool from the jar of R8. The first compiler tier is enough for runs of a few seconds, and takes a fifth of the CPU time.
+(def- jar-tool ((t0 Tools) (cls str)) -> (list str)
+  (list (tools-java t0) "-XX:TieredStopAtLevel=1" "-XX:+UseParallelGC" "-cp" (tools-r8 t0) (cat "com.android.tools.r8." cls)
+        "--release"))
+
+;; Shrink the jars in full mode with the rule files, to wd/out/classes.dex and the map wd/out.map.
+(def- r8 ((t0 Tools) (wd str) (out str) (confs (list str)) (jars (list str))) -> Job (!fs !fs-ro !exec)
+  (let ((dir (sh/path-join wd out)))
+    (sh/mkdir-p dir)
+    (vec out (append (jar-tool t0 "R8")
+                     (append (list "--lib" (tools-platform t0) "--min-api" "29" "--output" dir "--pg-map-output"
+                                   (cat dir ".map")) (append (conf-args confs) jars))) nil wd 300)))
+
+;; Translate the jars without shrinking, to wd/out/classes.dex.
+(def- d8 ((t0 Tools) (wd str) (out str) (jars (list str))) -> Job (!fs !fs-ro !exec)
+  (let ((dir (sh/path-join wd out)))
+    (sh/mkdir-p dir)
+    (vec out (append (jar-tool t0 "D8") (append (list "--lib" (tools-platform t0) "--min-api" "29" "--output" dir) jars))
+         nil wd 300)))
+
+;; Run the jobs, three at a time. All must succeed.
+(def- run-jobs ((jobs (list Job))) -> i64 (!io !fs-ro !exec !actors !try) (all-ran (sh/run-parallel 3 jobs)))
+(def- all-ran ((rs (list (tuple str i64 str str i64)))) -> i64
+  (cond ((null rs) 0) ((fx= (at (car rs) 1) 0) (all-ran (cdr rs)))
+        (t (error (cat "rules_test: " (at (car rs) 0) ":\n" (at (car rs) 2) (at (car rs) 3))))))
+
+;; Native methods of the DEX that a job wrote.
+(def- natives-in ((wd str) (out str)) -> (list str) !fs-ro (dex/native-methods (dex-of (sh/path-join wd out))))
+
+;; --pg-conf before each rule file.
+(def- conf-args ((confs (list str))) -> (list str)
+  (if (null confs) nil (append (list "--pg-conf" (car confs)) (conf-args (cdr confs)))))
+
+;; Text of the DEX in dir.
+(def- dex-of ((dir str)) -> str !fs-ro (read-file (sh/path-join dir "classes.dex")))
+
+;; The lines of a that b lacks.
+(def- minus ((a (list str)) (b (list str))) -> (list str) (only (lambda ((x str)) -> bool (null (member x b))) a))
+
+;; True when some line has the text.
+(def- some-line ((xs (list str)) (part str)) -> bool (s/contains (string-join xs "\n") part))
+
+;; The shrunken app calls the native methods of the SDK under the names and parameters of the source.
+(def- check-natives ((what str) (src (list str)) (out (list str)) (wanted (list str))) -> i64 !io
+  (check (and (null (minus out src)) (null (only (lambda ((w str)) -> bool (not (some-line out w))) wanted)))
+         (cat what ": " (str (len out)) " native methods as in the source") (string-join (minus out src) "\n")))
+
+;; With names only, R8 changes the parameters of the named methods, which C then reads wrong.
+(def- check-changed ((what str) (src (list str)) (named (list str)) (victims (list str))) -> i64 !io
+  (let ((changed (minus named src)))
+    (check (null (only (lambda ((v str)) -> bool (not (some-line changed v))) victims))
+           (cat what ": without our rules R8 changes the parameters of " (string-join victims " and "))
+           (string-join named "\n"))))
+
+;; Compile Java files into wd/name.jar. extra goes on the class path.
+(def- java-jar ((t0 Tools) (wd str) (name str) (extra str) (files (list str))) -> str (!fs !fs-ro !exec)
+  (let ((cls (sh/path-join wd (cat name "-classes"))) (out (sh/path-join wd (cat name ".jar"))))
+    (sh/mkdir-p cls)
+    (must (cat "javac " name) (append
+                                (list (tools-javac t0) "--release" "8" "-Xlint:-options" "-nowarn" "-encoding" "UTF-8" "-cp"
+                                      (cat (tools-platform t0) extra) "-d" cls) files))
+    (must (cat "jar " name) (list (tools-jar t0) "cfM" out "-C" cls "."))
+    out))
+
+;; Copy of jar with the rules at the place where R8 and Gradle look for them.
+(def- with-rules ((t0 Tools) (wd str) (jar str) (rules (list str))) -> str (!fs !fs-ro !exec)
+  (let* ((out (s/replace-all jar ".jar" "-rules.jar")) (root (cat out ".d")) (dir (sh/path-join root "META-INF/proguard")))
+    (sh/mkdir-p dir)
+    (must "copy jar" (list "cp" jar out))
+    (copy-rules rules dir 0)
+    (must "add rules" (list (tools-jar t0) "ufM" out "-C" root "META-INF"))
+    out))
+
+;; Copy each rule file to dir.
+(def- copy-rules ((rules (list str)) (dir str) (i i64)) -> i64 (!fs !fs-ro)
+  (if (null rules) i (progn (write-file (sh/path-join dir (cat (str i) ".pro")) (read-file (car rules)))
+                            (copy-rules (cdr rules) dir (fx+ i 1)))))
+
+;; The app class in its own jar.
+(def- app-jar ((t0 Tools) (wd str) (name str) (src str) (sdk str)) -> str (!fs !fs-ro !exec)
+  (let ((dir (sh/path-join wd (cat name "-src"))))
+    (sh/mkdir-p dir)
+    (java-jar t0 wd name (cat ":" sdk) (list (conf dir "Main.java" src)))))
+
+;; Every native method that the scan finds is one that javac or kotlinc compiled, and the other way round.
+(def- check-scan ((what str) (src (list str)) (ks (list Sdk))) -> i64 (!io !fs-ro !exec)
+  (let* ((names (names-of ks)) (lost (only (lambda ((n str)) -> bool (not (some-line src n))) names)))
+    (check (and (null lost) (fx= (len names) (len src))) (cat what ": the scan finds all " (str (len src)) " compiled native methods")
+           (cat "the scan has " (str (len names)) "; not compiled: " (string-join lost " ")))))
+(def- names-of ((ks (list Sdk))) -> (list str) (!fs-ro !exec)
+  (if (null ks) nil (append (native-names (sources-of (car ks))) (names-of (cdr ks)))))
+
+;; Methods that the shrunken DEX defines for a class of the source, found through the map of R8. Nil when it is gone.
+(def- mapped-methods ((dir str) (all (list str)) (cls str)) -> (list str) !fs-ro
+  (let* ((m (read-file (cat dir ".map"))) (key (cat "\n" cls " -> ")) (i (string-find m key 0)))
+    (if (fx< i 0) (only (lambda ((x str)) -> bool (s/starts-with x (cat "L" (s/replace-all cls "." "/") ";."))) all)
+      (let* ((a (fx+ i (len key))) (name (sub m a (string-find m ":" a))))
+        (only (lambda ((x str)) -> bool (s/starts-with x (cat "L" (s/replace-all name "." "/") ";."))) all)))))
+
+;; What TouchKit reaches by reflection, in a shrunken app: names of the backend, listeners that a proxy can stand in for,
+;; and two fields. Returns the first thing that is broken, or "".
+(def- kit-fault ((dir str)) -> str !fs-ro
+  (let* ((d (dex-of dir)) (all (dex/all-methods d)) (fields (string-join (dex/all-fields d) "\n"))
+         (scroll (mapped-methods dir all "com.alien.touch.AlienViewBackend$ScrollListener"))
+         (tap (mapped-methods dir all "com.alien.touch.AlienViewBackend$TapListener"))
+         (names (list "setTapListener(" "setScrollListener(" "setDismissModalListener(" "clearAll()" "destroyView(J)"
+                      "bindEvent(JIJJ)" "setPropString(JI" "onCommitPublished(JJJ)" "presentStackEntries("
+                      "onCandidateAborted()"))
+         (gone (only (lambda ((n str)) -> bool (not (some-line all (cat "Lcom/alien/touch/AlienViewBackend;." n)))) names)))
+    (cond ((not (null gone)) (cat "backend method " (car gone)))
+          ((not (some-line scroll "(JJJIIJJJ)V")) "ScrollListener")
+          ((not (some-line tap "(JJJ)V")) "TapListener")
+          ((not (s/contains fields ".activeSheetDialogs:Ljava/util/List;")) "field activeSheetDialogs")
+          ((not (s/contains fields ".modalPresenter:")) "field modalPresenter")
+          (t ""))))
+
+;; The icons of the SDK that stay when R8 shrinks the resources of an app that names none, with the files of res/raw or
+;; without them. An app calls this shrinkResources.
+(def- icons-left ((t0 Tools) (wd str) (out str) (raw bool) (sdk str) (own str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((dir (sh/path-join wd out)) (res (sh/path-join dir "res")) (in (cat dir "/in.ap_")) (left (cat dir "/out.ap_"))
+         (manifest "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"app.main\"><application/></manifest>\n"))
+    (sh/mkdir-p (sh/path-join dir "dex"))
+    (must "copy res" (list "cp" "-R" "ext/touch/android/sdk/res" res))
+    (if raw nil (sh/rm-rf (sh/path-join res "raw")))
+    (must "aapt2 compile" (list (tools-aapt2 t0) "compile" "--dir" res "-o" (cat dir "/res.zip")))
+    (must "aapt2 link" (list (tools-aapt2 t0) "link" "--proto-format" "-I" (tools-platform t0) "--min-sdk-version" "29" "--manifest"
+                             (conf dir "AndroidManifest.xml" manifest) "-o" in (cat dir "/res.zip")))
+    (must "R8 resources" (append (jar-tool t0 "R8") (list "--lib" (tools-platform t0) "--min-api" "29" "--pg-conf" own
+                                                         "--android-resources" in left "--output" (sh/path-join dir "dex") sdk)))
+    (len (s/split-str (must "jar tf" (list (tools-jar t0) "tf" left)) "res/drawable/ic_"))))
+
+;; alien_touch_keep.xml keeps every icon, and without it R8 removes them.
+(def- check-icons ((t0 Tools) (wd str) (sdk str) (own str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (equal (tools-aapt2 t0) "") (skip "resources" "aapt2 (build-tools of an Android SDK)")
+    (let ((all (len (files-below (list "ext/touch/android/sdk/res/drawable") (list "-name" "ic_*.xml" ")" "-print"))))
+          (with (fx- (icons-left t0 wd "res-keep" t sdk own) 1)) (without (fx- (icons-left t0 wd "res-bare" nil sdk own) 1)))
+      (check (and (fx= with all) (fx= without 0)) (cat "resources: alien_touch_keep.xml keeps all " (str all) " icons, and without it R8 removes them")
+             (cat (str with) " kept, " (str without) " without the file")))))
+
+;; R8 on an app with the Java SDKs.
+(def- run-java ((t0 Tools) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((k (car (sdks))) (sdk (java-jar t0 wd "touch" "" (files-below (sdk-roots k) (list "-name" "*.java" ")" "-print"))))
+         (ruled (with-rules t0 wd sdk (list (sdk-rules k))))
+         (own (conf wd "app.pro" (sdk-app))) (kits (conf wd "kit.pro" (app-rules)))
+         (weak (conf wd "names.pro" (names-only))) (kit (app-jar t0 wd "kit" (kit-app) sdk))
+         (_ (run-jobs (list (d8 t0 wd "source" (list sdk)) (r8 t0 wd "good" (list own weak) (list ruled))
+                            (r8 t0 wd "named" (list own weak) (list sdk)) (r8 t0 wd "bare" (list own) (list sdk))
+                            (r8 t0 wd "kit-good" (list kits weak) (list kit ruled))
+                            (r8 t0 wd "kit-bare" (list kits weak) (list kit sdk)))))
+         (src (natives-in wd "source")) (kf (kit-fault (sh/path-join wd "kit-good")))
+         (kb (kit-fault (sh/path-join wd "kit-bare"))) (bare (natives-in wd "bare")))
+    (fx+ (fx+ (fx+ (check-icons t0 wd ruled own) (check-scan "touch" src (list k)))
+              (check-natives "touch" src (natives-in wd "good")
+                             (list "nativeLeafCall(ILjava/lang/Object;IILjava/lang/Object;Ljava/lang/Object;JJJJJJ)J"
+                                   "nativeLeafUri(Ljava/lang/String;I)J" "TextMeasureCache;.stateOp(")))
+         (fx+ (fx+ (check-changed "touch" src (natives-in wd "named") (list "nativeLeafCall" "nativeLeafUri"))
+                   (check (fx= (len (minus bare src)) (len bare)) "touch: without any rule no native method keeps its name"
+                          (string-join bare "\n")))
+              (fx+ (check (equal kf "") "TouchKit: names, listeners and fields that it reaches by reflection are as in the source" kf)
+                   (check (not (equal kb "")) (cat "TouchKit: without our rules R8 breaks " kb) ""))))))
+
+;; R8 on an app with the Kotlin SDKs, Kotlin and its coroutines, whose jars bring their own rules.
+(def- run-kotlin ((t0 Tools) (wd str) (lib str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ks (cdr (sdks))) (what "db_mobile and media_mobile") (sdk (sh/path-join wd "kotlin.jar"))
+         (std (list (cat lib "kotlin-stdlib.jar") (cat lib "kotlinx-coroutines-core-jvm.jar")
+                    (cat lib "annotations-13.0.jar")))
+         (files (files-below (append (sdk-roots (car ks)) (sdk-roots (nth 1 ks))) (list "-name" "*.kt" ")" "-print")))
+         (_ (must "kotlinc" (append (list (tools-kotlinc t0) "-nowarn" "-cp" (cat (tools-platform t0) ":" (nth 1 std)) "-d"
+                                          sdk (conf wd "Main.kt" (kotlin-app))) files)))
+         (ruled (with-rules t0 wd sdk (list (sdk-rules (car ks)) (sdk-rules (nth 1 ks)))))
+         (own (conf wd "app.pro" (app-rules))) (weak (conf wd "names.pro" (names-only)))
+         (_j (run-jobs (list (d8 t0 wd "source" (list sdk)) (r8 t0 wd "good" (list own weak) (cons ruled std))
+                             (r8 t0 wd "named" (list own weak) (cons sdk std))))) (src (natives-in wd "source")))
+    (fx+ (fx+ (check-scan what src ks)
+              (check-natives what src (natives-in wd "good")
+                             (list "AlienDBNative;.nativeDbOpen(JLjava/lang/String;Z[I)J"
+                                   "AlienMedia;.nativeDecodeThumbnail([BIIZ[I)[B")))
+         (check-changed what src (natives-in wd "named") (list "nativeDbOpen" "nativeDecodeThumbnail")))))
+
+;; An app that commits one window size, and prints the generation that the native tracker gave it.
+(def- insets-app () -> str
+  (cat "package app;\npublic class Main { public static void main(String[] a) {\n    com.alien.touch.AlienInsetsTracker t = new com.alien.touch.AlienInsetsTracker();\n"
+       "    t.setPendingFromAbsolutes(32, 6000, 12000, 100, 100, 0, 0, 0);\n    System.out.println(\"gen=\" + t.commitTuple().measureEnvGen);\n} }\n"))
+
+;; Shrink the host classes to class files, and run a main class on the JVM against the JNI library.
+(def- run-shrunk ((t0 Tools) (wd str) (out str) (lib str) (confs (list str)) (jars (list str)) (main str)) ->
+      (tuple i64 str str) (!fs !fs-ro !exec)
+  (let ((jar (sh/path-join wd (cat out ".jar"))))
+    (must (cat "R8 " out) (append (append (jar-tool t0 "R8")
+                                          (list "--classfile" "--lib" (sh/dirname (sh/dirname (sh/realpath (tools-java t0)))) "--output"
+                                                jar)) (append (conf-args confs) jars)))
+    (sh/exec-timeout 120 nil (list (tools-java t0) "-Xcheck:jni" (cat "-Djava.library.path=" lib) "-cp" jar main) "")))
+
+;; The crash and its fix, on a JVM: the same shrunken classes, library and calls as on a device.
+(def- run-jni ((t0 Tools) (wd str) (lib str) (classes str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((rules (sdk-rules (car (sdks)))) (host (sh/path-join wd "host.jar"))
+         (_h (must "jar host" (list (tools-jar t0) "cfM" host "-C" classes ".")))
+         (ruled (with-rules t0 wd host (list rules))) (dir (sh/path-join wd "insets")) (_d (sh/mkdir-p dir))
+         (_c (must "javac insets" (list (tools-javac t0) "-cp" classes "-d" dir (conf wd "Main.java" (insets-app)))))
+         (app (sh/path-join wd "insets.jar")) (_a (must "jar insets" (list (tools-jar t0) "cfM" app "-C" dir ".")))
+         (own (conf wd "app.pro" "-keep class app.Main { public static void main(java.lang.String[]); }\n"))
+         (suite (conf wd "suite.pro" "-keep class com.alien.touch.AndroidWave3Test { public static void main(java.lang.String[]); }\n"))
+         (weak (conf wd "names.pro" (names-only)))
+         (good (run-shrunk t0 wd "insets-good" lib (list own weak) (list app ruled) "app.Main"))
+         (broken (run-shrunk t0 wd "insets-named" lib (list own weak) (list app host) "app.Main"))
+         (all (run-shrunk t0 wd "suite-good" lib (list suite weak) (list ruled) "com.alien.touch.AndroidWave3Test")))
+    (fx+ (check (and (fx= (at good 0) 0) (s/contains (at good 1) "gen=1"))
+                "JVM: a shrunken app commits its insets through the JNI library" (cat (at good 1) (at good 2)))
+         (fx+ (check (and (not (fx= (at broken 0) 0))
+                          (s/contains (at broken 2) "out-of-envelope or rollover Wave 3 insets tuple"))
+                          "JVM: without our rules it stops with the reported insets error"
+                          (cat (at broken 1) (at broken 2)))
+              (check (and (fx= (at all 0) 0) (s/contains (at all 1) "[PASS] AndroidWave3Test"))
+                     "JVM: AndroidWave3Test passes after R8" (cat (at all 1) (at all 2)))))))
+
+;; The first path that is a file, or "".
+(def- first-file ((ps (list str))) -> str !fs-ro
+  (cond ((null ps) "") ((sh/file-p (car ps)) (car ps)) (t (first-file (cdr ps)))))
+
+;; $JAVA_HOME/bin/name first, so a pinned JDK stays pinned, then PATH.
+(def- jdk-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((near (cat (or (sh/getenv "JAVA_HOME") "") "/bin/" name))) (if (sh/exec-p near) near (or (sh/which name) ""))))
+
+;; The parts of a version as one number, two for each step: 35.0.1 is above 35.0.0.
+(def- parts ((ps (list str)) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (parts (if (null ps) nil (cdr ps)) (fx- n 1) (fx+ (fx* acc 1000) (if (null ps) 0 (or (s/parse-uint (car ps)) 0))))))
+
+;; The version of a folder name such as 36.0.0-rc1 or android-35, as a number that grows with it. A preview is below its
+;; release and above an earlier preview. A name without a version comes first.
+(def- version ((name str)) -> i64
+  (let ((words (s/split-char (s/replace-all name "android-" "") 45)))
+    (fx+ (fx* 1000 (parts (s/split-char (car words) 46) 3 0))
+         (if (null (cdr words)) 999 (or (s/parse-uint (s/replace-all (nth 1 words) "rc" "")) 0)))))
+
+;; Versions are compared as numbers, part by part, and previews come first.
+(def- check-version () -> i64 !io
+  (need (and (fx> (version "35.0.1") (version "35.0.0")) (fx> (version "36.1.0") (version "36.0.0-rc1")) (fx> (version "36.0.0") (version "36.0.0-rc1"))
+             (fx> (version "36.0.0-rc2") (version "36.0.0-rc1")) (fx> (version "36.0.0-rc10") (version "36.0.0-rc9"))
+             (fx> (version "android-100") (version "android-99")) (fx< (version "android-Baklava") (version "android-34")))
+        "the order of SDK versions"))
+
+;; dir/<version>/file with the highest version above top, or best when there is none. names are the sorted folders of dir.
+(def- newest ((dir str) (names (list str)) (file str) (top i64) (best str)) -> str !fs-ro
+  (if (null names) best
+    (let ((v (version (car names))) (p (cat dir "/" (car names) "/" file)))
+      (if (and (fx> v top) (sh/file-p p)) (newest dir (cdr names) file v p) (newest dir (cdr names) file top best)))))
+
+;; The newest file below folder sub of the first Android SDK that has one, or "".
+(def- sdk-file ((homes (list str)) (sub str) (file str)) -> str !fs-ro
+  (if (null homes) ""
+    (let* ((dir (cat (car homes) "/" sub)) (hit (if (sh/dir-p dir) (newest dir (s/sort-strings (sys-readdir dir)) file (version "34.999") "") "")))
+      (if (equal hit "") (sdk-file (cdr homes) sub file) hit))))
+
+;; The tools at hand. A missing one is "".
+(def- find-tools () -> Tools (!fs-ro !exec)
+  (let ((homes (list (or (sh/getenv "ANDROID_HOME") "") (or (sh/getenv "ANDROID_SDK_ROOT") "") "/usr/local/lib/android/sdk")))
+    (make-tools (jdk-tool "java") (jdk-tool "javac") (jdk-tool "jar")
+                (first-file (list (or (sh/getenv "R8_JAR") "") (or (sh/getenv "ALIEN_R8_JAR") "") (sdk-file homes "build-tools" "lib/d8.jar")))
+                (first-file (list (or (sh/getenv "ANDROID_JAR") "") (sdk-file homes "platforms" "android.jar")))
+                (or (sh/which "kotlinc") "") (sdk-file homes "build-tools" "aapt2"))))
+
+;; Name of the first missing tool, or "".
+(def- missing ((t0 Tools) (platform bool)) -> str
+  (cond ((equal (tools-java t0) "") "java") ((equal (tools-javac t0) "") "javac") ((equal (tools-jar t0) "") "jar")
+        ((equal (tools-r8 t0) "") "R8 ($R8_JAR or build-tools 35 or later of an Android SDK)")
+        ((and platform (equal (tools-platform t0) "")) "android.jar ($ANDROID_JAR or a platform 35 or later of an Android SDK)") (t "")))
+
+;; Print why a part is skipped.
+(def- skip ((part str) (tool str)) -> i64 !io (progn (print (cat "[SKIP] rules_test " part ": " tool " not found")) 0))
+
+;; The lib folder of kotlinc, or "". With JAVACMD=echo its launcher prints its java command, whose -cp has the folder.
+(def- kotlin-lib ((kotlinc str)) -> str (!fs-ro !exec)
+  (let* ((out (if (equal kotlinc "") "" (at (sh/exec-env (list (cons "JAVACMD" "echo")) (list kotlinc "-version") "") 1)))
+         (i (s/index-of out " -cp ")) (j (s/index-of out "kotlin-preloader.jar"))
+         (dir (if (and (fx>= i 0) (fx> j i)) (sub out (fx+ i 5) j) "")))
+    (if (sh/file-p (cat dir "kotlinx-coroutines-core-jvm.jar")) dir "")))
+
+;; The rule checks, then R8 on the apps that the tools can build.
+(def- run-static ((t0 Tools)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((bad (fx+ (fx+ (check-sdks (sdks) 0) (check-homeless)) (check-version)))
+         (missed (check-faults (faults) (fx+ (check-class-ternary) (fx+ (check-callback) (fx+ (check-types) (check-refused))))))
+         (gap (missing t0 t))
+         (lib (kotlin-lib (tools-kotlinc t0))))
+    (if (fx= missed 0) (print (cat "[PASS] rules_test: the scan finds " (str (len (faults))) " planted faults")) nil)
+    (fx+ (fx+ bad missed)
+         (if (not (equal gap "")) (skip "R8 apps" gap)
+           (fx+ (sh/with-temp-dir "r8-java" (lambda ((wd str)) (run-java t0 wd)))
+                (if (equal lib "") (skip "R8 Kotlin app" "kotlinc with kotlinx-coroutines-core-jvm.jar")
+                  (sh/with-temp-dir "r8-kotlin" (lambda ((wd str)) (run-kotlin t0 wd lib)))))))))
+
+;; Entry point. Exits with 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (t0 (find-tools)) (jni (and (fx= (len args) 3) (equal (car args) "--jni")))
+         (gap (missing t0 nil)))
+    (cond ((and (not jni) (not (null args))) (progn (print-err "usage: rules_test.aln [--jni LIBRARY_DIR CLASSES_DIR]") 2))
+          ((not jni) (if (fx= (run-static t0) 0) 0 1))
+          ((not (equal gap "")) (progn (skip "JVM run" gap) 77))
+          (t (if (fx= (sh/with-temp-dir "r8-jni" (lambda ((wd str)) (run-jni t0 wd (nth 1 args) (nth 2 args)))) 0) 0 1)))))

@@ -1,0 +1,76 @@
+;;; tests/touch/android/dex_names.aln -- Lists the methods and fields that a DEX file defines, with their types.
+;;; Shows what R8 did to names and parameters without a tool of the Android SDK. Layout: dalvik "dex format", 35 to 41.
+
+(module dex_names
+  (import str :as s)
+  (export native-methods all-methods all-fields)
+
+  ;; 16-bit word at offset o. Counts and tables of the header are 32-bit words.
+  (def- u16 ((d str) (o i64)) -> i64 (bytes-u16-at d o))
+  (def- u32 ((d str) (o i64)) -> i64 (bytes-u32-at d o))
+
+  ;; ULEB128 number at o, and the offset after it.
+  (def- uleb-loop ((d str) (o i64) (shift i64) (acc i64)) -> (pair i64 i64)
+    (let* ((b (byte d o)) (v (fx+ acc (fxshl (fxand b 127) shift))))
+      (if (fx< b 128) (cons v (fx+ o 1)) (uleb-loop d (fx+ o 1) (fx+ shift 7) v))))
+  (def- uleb ((d str) (o i64)) -> (pair i64 i64) (uleb-loop d o 0 0))
+
+  ;; Offset of the first zero byte from o.
+  (def- zero-at ((d str) (o i64)) -> i64 (if (fx= (byte d o) 0) o (zero-at d (fx+ o 1))))
+
+  ;; String i. All names here are ASCII, where MUTF-8 ends at the first zero byte.
+  (def- text ((d str) (i i64)) -> str
+    (let ((o (cdr (uleb d (u32 d (fx+ (u32 d 60) (fx* i 4))))))) (sub d o (zero-at d o))))
+
+  ;; Descriptor of type i.
+  (def- type-name ((d str) (i i64)) -> str (text d (u32 d (fx+ (u32 d 68) (fx* i 4)))))
+
+  ;; Descriptors of the n types of a type list.
+  (def- type-list ((d str) (o i64) (n i64)) -> str
+    (if (fx<= n 0) "" (cat (type-name d (u16 d o)) (type-list d (fx+ o 2) (fx- n 1)))))
+
+  ;; Parameters and result of prototype i.
+  (def- proto ((d str) (i i64)) -> str
+    (let* ((p (fx+ (u32 d 76) (fx* i 12))) (ps (u32 d (fx+ p 8))))
+      (cat "(" (if (fx= ps 0) "" (type-list d (fx+ ps 4) (u32 d ps))) ")" (type-name d (u32 d (fx+ p 4))))))
+
+  ;; "Lclass;.name(params)result" of method i.
+  (def- method-line ((d str) (cls str) (i i64)) -> str
+    (let ((m (fx+ (u32 d 92) (fx* i 8)))) (cat cls "." (text d (u32 d (fx+ m 4))) (proto d (u16 d (fx+ m 2))))))
+
+  ;; "Lclass;.name:type" of field i.
+  (def- field-line ((d str) (cls str) (i i64)) -> str
+    (let ((f (fx+ (u32 d 84) (fx* i 8)))) (cat cls "." (text d (u32 d (fx+ f 4))) ":" (type-name d (u16 d (fx+ f 2))))))
+
+  ;; Read n members at o. Fields have two numbers each, methods a third. mask picks methods by access flag, or all for 0.
+  (def- members ((d str) (cls str) (o i64) (n i64) (idx i64) (method bool) (mask i64) (acc (list str))) ->
+        (pair i64 (list str))
+    (if (fx<= n 0) (cons o acc)
+      (let* ((a (uleb d o)) (b (uleb d (cdr a))) (i (fx+ idx (car a))) (end (if method (cdr (uleb d (cdr b))) (cdr b))))
+        (members d cls end (fx- n 1) i method mask
+          (cond ((and (not (fx= mask 0)) (fx= (fxand (car b) mask) 0)) acc)
+                (method (cons (method-line d cls i) acc))
+                (t (cons (field-line d cls i) acc)))))))
+
+  ;; Fields or methods of one class: static and instance fields, then direct and virtual methods.
+  (def- class-members ((d str) (cls str) (o i64) (method bool) (mask i64) (acc (list str))) -> (list str)
+    (let* ((a (uleb d o)) (b (uleb d (cdr a))) (c (uleb d (cdr b))) (e (uleb d (cdr c)))
+           (f1 (members d cls (cdr e) (car a) 0 nil 0 nil)) (f2 (members d cls (car f1) (car b) 0 nil 0 (cdr f1))))
+      (if (not method) (append (cdr f2) acc)
+        (let ((m1 (members d cls (car f2) (car c) 0 t mask acc)))
+             (cdr (members d cls (car m1) (car e) 0 t mask (cdr m1)))))))
+
+  ;; Members of the classes from i.
+  (def- classes ((d str) (i i64) (method bool) (mask i64) (acc (list str))) -> (list str)
+    (if (fx>= i (u32 d 96)) (s/sort-strings acc)
+      (let* ((c (fx+ (u32 d 100) (fx* i 32))) (o (u32 d (fx+ c 24))))
+        (classes d (fx+ i 1) method mask (if (fx= o 0) acc (class-members d (type-name d (u32 d c)) o method mask acc))))))
+
+  ;; Every native method (access flag 0x100).
+  (def native-methods ((d str)) -> (list str) (classes d 0 t 256 nil))
+
+  ;; Every method.
+  (def all-methods ((d str)) -> (list str) (classes d 0 t 0 nil))
+
+  ;; Every field.
+  (def all-fields ((d str)) -> (list str) (classes d 0 nil 0 nil)))

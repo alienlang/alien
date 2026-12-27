@@ -273,6 +273,8 @@ build/alien-run --lib-dir lib examples/touch/emit_wasm.aln \
   examples/touch/widget_gallery.aln /tmp/widget_gallery.wasm
 ```
 
+Android apps that shrink their release build need no R8 rules of their own with the module from `touch_cli.aln pack`; an app that compiles the SDK sources itself must list [`consumer-rules.pro`](../ext/touch/android/consumer-rules.pro) in `proguardFiles`, or R8 changes the parameters of native methods and the app stops at start. With `shrinkResources`, keep your own pictures that only bytecode or a server names in a `res/raw/keep.xml` with `tools:keep="@drawable/photo_*"`; our `ic_*` icons are kept by [`alien_touch_keep.xml`](../ext/touch/android/sdk/res/raw/alien_touch_keep.xml), which the packed module has too.
+
 - **Related Guides:** [AlienTouch Quickstart](touch-quickstart.md) | [Mobile FAQ](touch-faq.md) | [SwiftUI & Compose Native Codegen](designs/touch/touch-native-codegen.md) | [Direct ARM64 AOT](designs/touch/touch-wave3.md) | [AlienTouch Kit (`touch_kit`)](touch-kit.md) | [Kit Design Spec](designs/touch/alien-touch-kit-design.md)
 
 ---

@@ -1,0 +1,447 @@
+;;; tests/touch/android/rules_scan.aln -- What an Android SDK needs R8 to keep, read from its sources, and what its rules keep.
+;;; Three things break when R8 renames or changes them, and no compiler sees it:
+;;;   - a native method: C binds the names of its class and method, and reads the parameters in source order;
+;;;   - a class or member that C looks up by name (FindClass, GetMethodID, GetFieldID and their static forms);
+;;;   - a class or member that Java or Kotlin reaches by reflection, including through java.lang.reflect.Proxy.
+;;; `problems` returns one line for each of these that no rule covers. What it cannot read, such as RegisterNatives, a
+;;; computed name or a computed proxy, is a problem too.
+;;;
+;;; Not covered: C++ files, names that pass through another function or file, method parameters that differ between a rule
+;;; and its class, and a proxied callback whose setter does not start with "set". Two computed names of today's code pass by
+;;; the name of their variable: FindClass of cls_name or leaf_cls_name, whose literals the scan reads in the same file, and a
+;;; proxy of iface in a file with a named proxy, whose setters it follows. The scan does not know the object that code reads
+;;; a member from: a rule for a member counts in any class that declares it, and a local variable counts like a field.
+;;; Also not covered: whether a lookup asks for a field or a method (when a class declares both with the same name), nested
+;;; types whose outer class does not begin with a capital letter, and annotated constructors (counted like methods).
+;;; The scan reads source text and does not resolve names as a compiler does: a type parameter or a nested class that
+;;; hides an import, and similar cases, are not covered. Where R8 is available, the DEX check of the same test finds them.
+;;;
+;;; Refused although R8 would accept them: rules with private, public, an array, a wildcard or <init> among the members,
+;;; newInstance, a member declared after a < or > that is no type argument, a declaration such as `int f, g;`, and a member of
+;;; a Kotlin or a nested class. So is a member whose type comes from java.lang without its package, from a wildcard import,
+;;; from a nested class, from a package with a capital segment, or from a class of the same package that has no file of its own name.
+
+(module rules_scan
+  (import str :as s)
+  (export natives problems)
+
+  ;; One keep rule: its -if class ("" when unconditional), the option with its modifiers, the class pattern and members.
+  (struct Rule (cond str) (opts (list str)) (cls str) (members (list str)))
+
+  ;; A native method, by the full name of its class.
+  (type Native (pair str str))
+
+  ;; f of each element.
+  (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (each f (cdr xs)))))
+
+  ;; The elements that pass f.
+  (def- (only a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
+    (cond ((null xs) nil) ((funcall f (car xs)) (cons (car xs) (only f (cdr xs)))) (t (only f (cdr xs)))))
+
+  ;; True for the bytes of a Java, Kotlin or C identifier.
+  (def- ident-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 36)))
+
+  ;; End of the identifier that starts at i.
+  (def- ident-end ((x str) (i i64)) -> i64
+    (if (and (fx< i (len x)) (ident-p (byte x i))) (ident-end x (fx+ i 1)) i))
+
+  ;; Index after the literal whose closing quote is q.
+  (def- quote-end ((x str) (i i64) (q i64)) -> i64
+    (cond ((fx>= i (len x)) (len x)) ((fx= (byte x i) 92) (quote-end x (fx+ i 2) q)) ((fx= (byte x i) q) (fx+ i 1))
+          (t (quote-end x (fx+ i 1) q))))
+
+  ;; Index of needle from i, or the end of x.
+  (def- find-or-end ((x str) (needle str) (i i64)) -> i64
+    (let ((k (string-find x needle i))) (if (fx< k 0) (len x) k)))
+
+  ;; Tokens of a Java, Kotlin or C text, reversed onto acc: identifiers, single punctuation bytes, and string literals
+  ;; that keep their opening quote. Comments, blanks and character literals are dropped.
+  (def- tokens-loop ((x str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len x)) acc
+      (let ((c (byte x i)) (d (if (fx< (fx+ i 1) (len x)) (byte x (fx+ i 1)) 0)))
+        (cond
+          ((ident-p c) (let ((e (ident-end x i))) (tokens-loop x e (cons (sub x i e) acc))))
+          ((and (fx= c 47) (fx= d 47)) (tokens-loop x (find-or-end x "\n" i) acc))
+          ((and (fx= c 47) (fx= d 42)) (tokens-loop x (fx+ (find-or-end x "*/" (fx+ i 2)) 2) acc))
+          ((fx= c 34) (let ((e (quote-end x (fx+ i 1) 34))) (tokens-loop x e (cons (sub x i (fx- e 1)) acc))))
+          ((fx= c 39) (tokens-loop x (quote-end x (fx+ i 1) 39) acc))
+          ((fx<= c 32) (tokens-loop x (fx+ i 1) acc))
+          (t (tokens-loop x (fx+ i 1) (cons (sub x i (fx+ i 1)) acc)))))))
+
+  ;; Tokens of a text in source order.
+  (def- tokens ((x str)) -> (list str) (reverse (tokens-loop x 0 nil)))
+
+  ;; The string literals of an Alien file, unescaped and joined. A generator keeps its C code in them.
+  (def- alien-text ((x str) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i (len x)) (string-join (reverse acc) ""))
+      ((fx= (byte x i) 59) (alien-text x (find-or-end x "\n" i) acc))
+      ((fx= (byte x i) 34)
+       (let ((e (quote-end x (fx+ i 1) 34)))
+         (alien-text x e (cons (s/replace-all (s/replace-all (sub x (fx+ i 1) (fx- e 1)) "\\n" "\n") "\\\"" "\"") acc))))
+      (t (alien-text x (fx+ i 1) acc))))
+
+  ;; First token of ts, or "".
+  (def- head ((ts (list str))) -> str (if (null ts) "" (car ts)))
+
+  ;; True for a token that starts like a name.
+  (def- name-p ((tok str)) -> bool
+    (and (not (equal tok "")) (ident-p (byte tok 0)) (not (and (fx>= (byte tok 0) 48) (fx<= (byte tok 0) 57)))))
+
+  ;; The name before the first "(" of ts.
+  (def- name-before-paren ((ts (list str)) (last str)) -> str
+    (if (or (null ts) (equal (car ts) "(")) last (name-before-paren (cdr ts) (car ts))))
+
+  ;; The words that introduce a named type in Java or Kotlin.
+  (def- type-word-p ((tok str)) -> bool (not (null (member tok (list "class" "interface" "enum" "object")))))
+
+  ;; Full class name for the open blocks, innermost first. Blocks that are not types are "".
+  (def- class-name ((pkg str) (stack (list str))) -> str
+    (let ((named (only (lambda ((x str)) -> bool (not (equal x ""))) (reverse stack))))
+      (cat pkg "." (string-join named "$"))))
+
+  ;; Native methods of one source file. A type name waits in `wait` until its block opens.
+  (def- natives-loop ((ts (list str)) (pkg str) (stack (list str)) (wait str) (prev str) (acc (list Native))) ->
+        (list Native)
+    (if (null ts) (reverse acc)
+      (let ((tok (car ts)) (more (cdr ts)))
+        (cond
+          ((and (type-word-p tok) (name-p (head more)) (not (equal prev ".")) (not (equal prev ":")))
+           (natives-loop (cdr more) pkg stack (if (type-word-p (head more)) (head (cdr more)) (head more)) tok acc))
+          ((and (equal tok "object") (equal prev "companion")) (natives-loop more pkg stack "Companion" tok acc))
+          ((equal tok "{") (natives-loop more pkg (cons wait stack) "" tok acc))
+          ((equal tok "}") (natives-loop more pkg (if (null stack) nil (cdr stack)) "" tok acc))
+          ((or (equal tok "native") (equal tok "external"))
+           (natives-loop more pkg stack wait tok (cons (cons (class-name pkg stack) (name-before-paren more "")) acc)))
+          (t (natives-loop more pkg stack (if (equal tok "fun") "" wait) tok acc))))))
+
+  ;; The package that a source file declares.
+  (def- package-loop ((ts (list str)) (acc str)) -> str
+    (if (equal (head (cdr ts)) ".") (package-loop (cdr (cdr ts)) (cat acc (car ts) ".")) (cat acc (car ts))))
+  (def- package-of ((ts (list str))) -> str
+    (cond ((null ts) "") ((equal (car ts) "package") (package-loop (cdr ts) "")) (t (package-of (cdr ts)))))
+
+  ;; Every native method that a Java or Kotlin text declares.
+  (def natives ((text str)) -> (list Native)
+    (let ((ts (tokens text))) (natives-loop ts (package-of ts) nil "" "" nil)))
+
+  ;; Rule text without comments, in single blanks.
+  (def- rule-words ((text str)) -> str
+    (string-join (s/split-ws (string-join (each (lambda ((ln str)) -> str (car (s/split-char ln 35))) (s/split-lines text))
+                                          " ")) " "))
+
+  ;; The class pattern of a rule: the word after class or interface, past any modifiers.
+  (def- rule-class ((words (list str))) -> str
+    (cond ((null words) "") ((member (car words) (list "class" "interface")) (head (cdr words))) (t (rule-class (cdr words)))))
+
+  ;; Parse the statements of a rule file. An -if applies to the next statement only, and one with members is never met
+  ;; here. Only the three directives below count: the ...names forms let R8 drop what they name.
+  (def- rules-loop ((stmts (list str)) (condition str) (acc (list Rule))) -> (list Rule)
+    (if (null stmts) (reverse acc)
+      (let* ((st (car stmts)) (words (s/split-ws st)) (opt (head words)) (open (s/index-of st "{"))
+             (body (if (fx< open 0) "" (sub st (fx+ open 1) (find-or-end st "}" open))))
+             (cls (rule-class words)) (opts (s/split-char opt 44)))
+        (cond
+          ((equal opt "") (rules-loop (cdr stmts) condition acc))
+          ((equal opt "if") (rules-loop (cdr stmts) (cat cls body) acc))
+          ((null (member (car opts) (list "keep" "keepclassmembers" "keepclasseswithmembers"))) (rules-loop (cdr stmts) "" acc))
+          (t (rules-loop (cdr stmts) "" (cons (make-rule condition opts cls (each s/trim (s/split-char body 59))) acc)))))))
+  (def- parse-rules ((text str)) -> (list Rule)
+    (rules-loop (s/split-str (cat " " (rule-words text)) " -") "" nil))
+
+  ;; R8 class patterns: ** matches any text, * any text without a dot.
+  (def- glob ((p str) (x str)) -> bool
+    (cond
+      ((equal p "") (equal x ""))
+      ((s/starts-with p "**") (or (glob (sub p 2 (len p)) x) (and (not (equal x "")) (glob p (sub x 1 (len x))))))
+      ((s/starts-with p "*")
+       (or (glob (sub p 1 (len p)) x) (and (not (equal x "")) (not (fx= (byte x 0) 46)) (glob p (sub x 1 (len x))))))
+      (t (and (not (equal x "")) (fx= (byte p 0) (byte x 0)) (glob (sub p 1 (len p)) (sub x 1 (len x)))))))
+
+  ;; True when the rule has none of the modifiers.
+  (def- without ((r Rule) (mods (list str))) -> bool
+    (null (only (lambda ((m str)) -> bool (not (null (member m (rule-opts r))))) mods)))
+
+  ;; True when the rule keeps the name of a class that it matches. -keepclassmembers does not.
+  (def- names-class ((r Rule)) -> bool
+    (and (not (equal (car (rule-opts r)) "keepclassmembers")) (without r (list "allowobfuscation"))))
+
+  ;; True when some rule passes f.
+  (def- any-rule ((rs (list Rule)) (f (fn (Rule) bool))) -> bool
+    (and (not (null rs)) (or (funcall f (car rs)) (any-rule (cdr rs) f))))
+
+  ;; True when a rule keeps the class name, the method name and the parameters of a native method in every app.
+  (def- native-ok ((rs (list Rule)) (n Native)) -> bool
+    (any-rule rs
+      (lambda ((r Rule)) -> bool
+        (and (equal (rule-cond r) "") (names-class r) (without r (list "allowoptimization")) (glob (rule-cls r) (car n))
+             (not (null (member "includedescriptorclasses" (rule-opts r))))
+             (not (null (member "native <methods>" (rule-members r))))))))
+
+  ;; The (type . kind) pairs that ts declares name with, as written. A "(" after the name makes a method, and ";" or "="
+  ;; makes a field. `last` is the dotted name just before the current token, outside of <...>, and "" after anything but a
+  ;; type argument, so an array or a cast is no type.
+  (def- declared ((ts (list str)) (name str) (last str) (prev str) (depth i64) (acc (list (pair str str)))) ->
+        (list (pair str str))
+    (if (null ts) acc
+      (let ((tok (car ts)) (more (cdr ts)))
+        (cond ((equal tok "<") (declared more name last tok (fx+ depth 1) acc))
+              ((equal tok ">") (declared more name last tok (fx- depth 1) acc))
+              ((fx> depth 0) (declared more name last tok depth acc))
+              ((not (name-p tok)) (declared more name (if (equal tok ".") last "") tok depth acc))
+              ((equal prev ".") (declared more name (cat last "." tok) tok depth acc))
+              (t (declared more name tok tok depth
+                   (if (and (equal tok name) (not (equal last "")) (member (head more) (list ";" "=" "(")))
+                     (cons (cons last (if (equal (head more) "(") "method" "field")) acc) acc)))))))
+
+  ;; The part of a class name after the last dot.
+  (def- simple ((cls str)) -> str (sub cls (fx+ (s/last-index-of cls ".") 1) (len cls)))
+
+  ;; The source files of the class with the full name cls, which has a file of its own name.
+  (def- files-of ((sources (list (pair str str))) (cls str)) -> (list (pair str str))
+    (only (lambda ((f (pair str str))) -> bool
+            (and (s/contains (car f) (cat "/" (simple cls) ".")) (equal cls (cat (package-of (tokens (cdr f))) "." (simple cls)))))
+          sources))
+
+  ;; The full names that ts imports one by one.
+  (def- imports ((ts (list str)) (acc (list str))) -> (list str)
+    (cond ((or (null ts) (null (cdr ts))) acc)
+          ((equal (car ts) "import") (imports (cdr ts) (cons (package-loop (cdr ts) "") acc)))
+          (t (imports (cdr ts) acc))))
+
+  ;; The words for a type that has no package.
+  (def- primitive-p ((ty str)) -> bool
+    (not (null (member ty (list "void" "boolean" "byte" "short" "char" "int" "long" "float" "double")))))
+
+  ;; True when a segment before the last starts with a capital. R8 spells java.util.Map.Entry with a "$", so a dotted
+  ;; nested type must not count, whether the source writes it out or imports it.
+  (def- capital-before-last ((parts (list str))) -> bool
+    (and (not (null parts)) (not (null (cdr parts)))
+         (or (and (not (equal (car parts) "")) (fx>= (byte (car parts) 0) 65) (fx<= (byte (car parts) 0) 90))
+             (capital-before-last (cdr parts)))))
+
+  ;; The full name of the type that the source ts writes as ty, or "" when the scan cannot tell. As in Java, a name that is
+  ;; imported alone hides a class of the same package. A dotted name counts only when it starts with a package, and no
+  ;; segment before the last may start with a capital.
+  (def- full-type ((sources (list (pair str str))) (ts (list str)) (ty str)) -> str
+    (let* ((hit (only (lambda ((x str)) -> bool (equal (simple x) ty)) (imports ts nil))) (own (cat (package-of ts) "." ty))
+           (full (cond ((primitive-p ty) ty)
+                       ((s/contains ty ".") (if (fx>= (byte ty 0) 97) ty ""))
+                       ((not (null hit)) (car hit))
+                       ((not (null (files-of sources own))) own)
+                       (t ""))))
+      (if (capital-before-last (s/split-char full 46)) "" full)))
+
+  ;; True when member m of a rule for cls is "type name", with parameters for a method, as the source of cls declares it.
+  ;; The kind has to match too: R8 keeps nothing for `int f();` when the class has only the field `int f;`.
+  (def- names-member ((sources (list (pair str str))) (cls str) (m str) (name str)) -> bool
+    (let ((words (s/split-ws (car (s/split-char m 40)))) (kind (if (s/contains m "(") "method" "field")))
+      (and (fx= (len words) 2) (equal (nth 1 words) name)
+           (not (null (only (lambda ((f (pair str str))) -> bool
+                              (let ((ts (tokens (cdr f))))
+                                (not (null (only (lambda ((d (pair str str))) -> bool
+                                                   (and (equal (cdr d) kind) (equal (full-type sources ts (car d)) (car words))))
+                                                 (declared ts name "" "" 0 nil))))))
+                            (files-of sources cls)))))))
+
+  ;; True when a rule spells out a member of the class that declares it. A member that only C uses must not be shrinkable.
+  (def- member-ok ((rs (list Rule)) (sources (list (pair str str))) (name str) (from-c bool)) -> bool
+    (any-rule rs
+      (lambda ((r Rule)) -> bool
+        (and (without r (list "allowobfuscation" "allowoptimization")) (or (not from-c) (without r (list "allowshrinking")))
+             (not (null (only (lambda ((m str)) -> bool (names-member sources (rule-cls r) m name)) (rule-members r))))))))
+
+  ;; True when a rule keeps the name of class cls while the class is in use.
+  (def- class-named ((rs (list Rule)) (cls str)) -> bool
+    (any-rule rs (lambda ((r Rule)) -> bool
+                   (and (equal (car (rule-opts r)) "keep") (names-class r) (glob (rule-cls r) cls)))))
+
+  ;; True when a rule keeps a class that nothing but a name reaches.
+  (def- class-ok ((rs (list Rule)) (cls str)) -> bool
+    (any-rule rs (lambda ((r Rule)) -> bool (and (class-named (list r) cls) (without r (list "allowshrinking"))))))
+
+  ;; True for a class of the platform, which R8 never changes.
+  (def- platform-p ((cls str)) -> bool
+    (or (s/starts-with cls "java.") (s/starts-with cls "javax.") (s/starts-with cls "android.")))
+
+  ;; True for a literal that spells a class for JNI, such as java/lang/String.
+  (def- jni-class-p ((x str)) -> bool
+    (let ((k (s/last-index-of x "/")))
+      (and (fx> k 0) (fx< (fx+ k 1) (len x)) (fx>= (byte x (fx+ k 1)) 65) (fx<= (byte x (fx+ k 1)) 90)
+           (fx= (ident-end (s/replace-all x "/" "_") 0) (len x)))))
+
+  ;; Classes that a C literal spells: java/lang/String itself, or each Lcom/x/Y; of a descriptor.
+  (def- jni-classes ((lit str)) -> (list str)
+    (each (lambda ((c str)) -> str (s/replace-all c "/" "."))
+          (only jni-class-p (if (not (s/contains lit ";")) (list lit)
+                              (each (lambda ((p str)) -> str (sub p (fx+ (s/index-of p "L") 1) (len p))) (s/split-char lit 59))))))
+
+  ;; The literal at the head of ts when nothing is joined to it, else "".
+  (def- lone-literal ((ts (list str))) -> str
+    (if (and (s/starts-with (head ts) "\"") (member (head (cdr ts)) (list "," ")"))) (sub (car ts) 1 (len (car ts))) ""))
+
+  ;; True when a FindClass argument ends in a top-level ternary with two literal branches.
+  ;; The scan checks both literals as it walks the rest of the tokens.
+  (def- class-ternary-p ((ts (list str)) (depth i64)) -> bool
+    (let ((tok (head ts)))
+      (cond
+        ((or (equal tok "") (equal tok ";")) nil)
+        ((member tok (list "(" "[")) (class-ternary-p (cdr ts) (fx+ depth 1)))
+        ((fx> depth 0) (class-ternary-p (cdr ts) (if (member tok (list ")" "]")) (fx- depth 1) depth)))
+        ((member tok (list ")" ",")) nil)
+        ((equal tok "?")
+         (and (s/starts-with (nth 1 ts) "\"") (equal (nth 2 ts) ":")
+              (s/starts-with (nth 3 ts) "\"") (equal (nth 4 ts) ")")))
+        (t (class-ternary-p (cdr ts) depth)))))
+
+  ;; Third argument of a JNI lookup, (env, class, name, type), when it is a literal, else "".
+  (def- name-arg ((ts (list str)) (commas i64)) -> str
+    (cond ((or (null ts) (equal (car ts) ";")) "")
+          ((fx= commas 2) (lone-literal ts))
+          (t (name-arg (cdr ts) (if (equal (car ts) ",") (fx+ commas 1) commas)))))
+
+  ;; One problem line when ok is nil.
+  (def- unless-ok ((ok bool) (line str) (acc (list str))) -> (list str) (if ok acc (cons line acc)))
+
+  ;; Names that C code looks up and no rule keeps. Class names are found as literals, because helpers pass them on.
+  (def- c-problems ((ts (list str)) (file str) (sources (list (pair str str))) (rs (list Rule)) (acc (list str))) -> (list str)
+    (if (null ts) acc
+      (let* ((tok (car ts)) (lit (if (fx= (byte tok 0) 34) (sub tok 1 (len tok)) "")))
+        (cond
+          ((not (equal lit ""))
+           (let ((bad (only (lambda ((c str)) -> bool (not (or (platform-p c) (class-ok rs c)))) (jni-classes lit))))
+             (c-problems (cdr ts) file sources rs
+               (unless-ok (null bad) (cat file ": C looks up class " (head bad) ", and no rule keeps it") acc))))
+          ;; The bridge's cls_name and the generator's leaf_cls_name[kind] refer to literals read above.
+          ((and (equal tok "FindClass") (equal (nth 1 ts) "(") (equal (nth 3 ts) ","))
+           (let* ((args (cdr (cdr (cdr (cdr ts))))) (name (head args))
+                  (known (or (and (equal name "cls_name") (equal (nth 1 args) ")"))
+                             (and (equal name "leaf_cls_name") (equal (nth 1 args) "[") (equal (nth 2 args) "kind")
+                                  (equal (nth 3 args) "]") (equal (nth 4 args) ")")))))
+             (c-problems (cdr ts) file sources rs
+               (unless-ok (or known (not (equal (lone-literal args) "")) (class-ternary-p args 0))
+                          (cat file ": FindClass of a computed name '" name "'") acc))))
+          ((equal tok "RegisterNatives")
+           (c-problems (cdr ts) file sources rs (cons (cat file ": RegisterNatives binds methods from a table that this scan does not read") acc)))
+          ((and (member tok (list "GetMethodID" "GetStaticMethodID" "GetFieldID" "GetStaticFieldID"))
+                (equal (head (cdr ts)) "("))
+           (let ((name (name-arg (cdr ts) 0)))
+             (c-problems (cdr ts) file sources rs
+               (unless-ok (and (not (equal name "")) (member-ok rs sources name t))
+                          (cat file ": " tok " looks up '" name "', and no rule names it") acc))))
+          (t (c-problems (cdr ts) file sources rs acc))))))
+
+  ;; Reflection calls whose first argument is a member or class name.
+  (def- reflect-p ((tok str)) -> bool
+    (not (null (member tok (list "forName" "loadClass" "getField" "getDeclaredField" "getMethod" "getDeclaredMethod")))))
+
+  ;; Reflection that gives no name to check, so any use needs a look.
+  (def- nameless-p ((tok str)) -> bool
+    (not (null (member tok (list "getConstructor" "getDeclaredConstructor" "newInstance" "getFields" "getDeclaredFields" "getMethods"
+                                 "getDeclaredMethods" "MethodHandles")))))
+
+  ;; Names that Java or Kotlin reaches by reflection and no rule keeps.
+  (def- reflect-problems ((ts (list str)) (file str) (sources (list (pair str str))) (rs (list Rule)) (acc (list str))) -> (list str)
+    (cond
+      ((null ts) acc)
+      ((nameless-p (car ts))
+       (reflect-problems (cdr ts) file sources rs (cons (cat file ": " (car ts) " reaches members that no literal names") acc)))
+      ((and (reflect-p (car ts)) (equal (head (cdr ts)) "("))
+       (let* ((name (lone-literal (cdr (cdr ts))))
+              (by-class (member (car ts) (list "forName" "loadClass"))))
+         (reflect-problems (cdr ts) file sources rs
+           (unless-ok (and (not (equal name ""))
+                           (if by-class (or (platform-p name) (class-ok rs name)) (member-ok rs sources name nil)))
+             (cat file ": " (car ts) " reaches '" name "', and no rule names it") acc))))
+      (t (reflect-problems (cdr ts) file sources rs acc))))
+
+  ;; The interface X of `{ X.class }` in the call that ts starts with, "?v" for `{ v }`, and "?" for anything else.
+  (def- proxied ((ts (list str))) -> str
+    (cond ((null ts) "?") ((not (equal (car ts) "{")) (proxied (cdr ts)))
+          ((equal (nth 2 ts) "}") (cat "?" (nth 1 ts)))
+          ((and (equal (nth 2 ts) ".") (equal (nth 3 ts) "class") (equal (nth 4 ts) "}")) (nth 1 ts))
+          (t "?")))
+
+  ;; Interfaces that the file wraps in proxies.
+  (def- proxies ((ts (list str)) (acc (list str))) -> (list str)
+    (cond ((null ts) acc) ((equal (car ts) "newProxyInstance") (proxies (cdr ts) (cons (proxied ts) acc)))
+          (t (proxies (cdr ts) acc))))
+
+  ;; First parameter type of the method that ts declares under name, or nil when there is none.
+  (def- param-type ((ts (list str)) (name str)) -> (? str)
+    (cond ((null ts) nil)
+          ((and (equal (car ts) name) (equal (head (cdr ts)) "(")) (if (equal (nth 2 ts) "final") (nth 3 ts) (nth 2 ts)))
+          (t (param-type (cdr ts) name))))
+
+  ;; True when a rule keeps the live methods of interface cls with their names and parameters.
+  (def- interface-ok ((rs (list Rule)) (cls str)) -> bool
+    (any-rule rs
+      (lambda ((r Rule)) -> bool
+        (and (class-named (list r) cls) (without r (list "allowoptimization"))
+             (not (null (member "<methods>" (rule-members r))))))))
+
+  ;; True when a rule keeps every use of interface cls as an interface, which only an unshrunk rule does.
+  (def- opaque-ok ((rs (list Rule)) (cls str)) -> bool
+    (any-rule rs
+      (lambda ((r Rule)) -> bool
+        (and (equal (car (rule-opts r)) "keep") (without r (list "allowoptimization" "allowshrinking"))
+             (glob (rule-cls r) cls)
+             (not (null (member "<methods>" (rule-members r))))))))
+
+  ;; Callback types of the proxied interface that ts names by a setter, and that no rule keeps. Any class but String is one.
+  (def- listener-problems ((ts (list str)) (iface (list str)) (cls str) (file str) (rs (list Rule)) (acc (list str))) ->
+        (list str)
+    (if (null ts) acc
+      (let* ((tok (car ts)) (ty (if (s/starts-with tok "\"set") (param-type iface (sub tok 1 (len tok))) nil)))
+        (listener-problems (cdr ts) iface cls file rs
+          (if (or (null ty) (equal ty "String") (fx> (byte ty 0) 90)) acc
+            (unless-ok (opaque-ok rs (cat cls "$" ty))
+                       (cat file ": a proxy stands in for " cls "$" ty ", and no rule keeps its methods") acc))))))
+
+  ;; Computed proxies give no name to check. `iface` is a setter's parameter type in TouchKit, which listener-problems checks.
+  (def- computed ((ps (list str)) (file str)) -> (list str)
+    (let ((named (not (null (only (lambda ((p str)) -> bool (not (s/starts-with p "?"))) ps)))))
+      (each (lambda ((p str)) -> str (cat file ": a proxy of an interface that no literal names"))
+            (only (lambda ((p str)) -> bool (and (s/starts-with p "?") (not (and named (equal p "?iface"))))) ps))))
+
+  ;; Problems of the proxies in one file. `sources` finds the text of an interface by its simple name.
+  (def- proxy-problems ((ps (list str)) (ts (list str)) (file str) (sources (list (pair str str))) (rs (list Rule))
+                        (acc (list str))) -> (list str)
+    (cond
+      ((null ps) acc)
+      ((s/starts-with (car ps) "?") (proxy-problems (cdr ps) ts file sources rs acc))
+      (t
+       (let ((src (only (lambda ((f (pair str str))) -> bool (s/ends-with (car f) (cat "/" (car ps) ".java"))) sources)))
+         (if (null src) (proxy-problems (cdr ps) ts file sources rs
+                                        (cons (cat file ": proxied interface " (car ps) " has no source file") acc))
+           (let* ((its (tokens (cdr (car src)))) (cls (cat (package-of its) "." (car ps)))
+                  (a1 (unless-ok (interface-ok rs cls)
+                                 (cat file ": a proxy compares method names of " cls ", and no rule keeps them") acc)))
+             (proxy-problems (cdr ps) ts file sources rs (listener-problems ts its cls file rs a1))))))))
+
+  ;; Problems of one file. A rule with a condition counts only for the file of the class that the condition names.
+  (def- file-problems ((f (pair str str)) (sources (list (pair str str))) (all (list Rule))) -> (list str)
+    (let* ((file (car f)) (text (cdr f)) (own (cat (package-of (tokens text)) "." (car (s/split-char (sub file (fx+ (s/last-index-of file "/") 1) (len file)) 46))))
+           (rs (only (lambda ((r Rule)) -> bool (or (equal (rule-cond r) "") (equal (rule-cond r) own))) all)))
+      (if (or (s/ends-with file ".java") (s/ends-with file ".kt"))
+        (let* ((ts (tokens text)) (ps (proxies ts nil))
+               (bad (only (lambda ((n Native)) -> bool (not (native-ok rs n))) (natives text)))
+               (a (each (lambda ((n Native)) -> str
+                                (cat file ": native method " (car n) "." (cdr n)
+                                     ", and no rule keeps its name and parameters")) bad)))
+          (append a (append (reflect-problems ts file sources rs nil)
+                            (proxy-problems ps ts file sources rs (computed ps file)))))
+        (c-problems (tokens (if (or (s/ends-with file ".aln") (s/ends-with file ".als")) (alien-text text 0 nil) text)) file sources
+                    rs nil))))
+
+  ;; Problems of the files left.
+  (def- problems-loop ((fs (list (pair str str))) (sources (list (pair str str))) (rs (list Rule)) (acc (list str))) ->
+        (list str)
+    (if (null fs) acc (problems-loop (cdr fs) sources rs (append acc (file-problems (car fs) sources rs)))))
+
+  ;; One line for each native method, looked-up name and reflective use in the sources, as (path . text), that the rules
+  ;; do not cover. Nil when the rules cover all.
+  (def problems ((rules str) (sources (list (pair str str)))) -> (list str)
+    (problems-loop sources sources (parse-rules rules) nil)))

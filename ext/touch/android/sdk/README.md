@@ -45,6 +45,8 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
    ```
 2. In an Android Studio app module (`namespace 'com.alien.touch.sdk'`, `minSdk 29`, `compileSdk 35` / NDK r27b recommended):
    - Add `ext/touch/android/src/main/java` and `ext/touch/android/sdk/java` to `sourceSets.main.java.srcDirs`.
+   - Add `ext/touch/android/sdk/res` to `sourceSets.main.res.srcDirs`. It has the `ic_*` icons and keeps them when the release build sets `shrinkResources true`. List your own pictures that only bytecode or a server names in `tools:keep` of a `res/raw/keep.xml`.
+   - If the release build sets `minifyEnabled true`, add `ext/touch/android/consumer-rules.pro` to its `proguardFiles`.
    - Copy `counter.ambc` and `pulse_feed.ambc` into `app/src/main/assets/`.
    - Use the supplied `AndroidManifest.xml` (registers both `AlienPulseFeedActivity` and `AlienCounterActivity`).
    - Point `android.externalNativeBuild.cmake.path` at `ext/touch/android/sdk/CMakeLists.txt` (do not enable `ALIEN_TOUCH_ANDROID_SHIM` in an APK).

@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AlienTouch finds icons by a name that only the app's bytecode has, so shrinkResources would remove them. -->
+<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@drawable/ic_*" />

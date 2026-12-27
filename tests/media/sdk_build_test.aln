@@ -56,6 +56,7 @@
     (must (list "cp" "-R" (cat root "/lib") (cat d "/lib")))
     (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
     (must (list "ln" "-s" (cat mm "android/jni") (cat dm "android/jni")))
+    (must (list "cp" (cat mm "android/consumer-rules.pro") (cat dm "android/consumer-rules.pro")))
     (install-tools (cat tmp "/fake_sdk_tool") (cat d "/bin/") tools)
     d))
 
@@ -142,11 +143,13 @@
          (cons (cons "ANDROID_NDK_HOME" (cat d "/ndk")) (fake-env d cc))
          d 240)))
 
-;; Checks what a packager left behind: only the library beside the app, and only public headers in the framework.
-(def- shipped-ok ((d str) (kind str)) -> str !exec
+;; Checks what a packager left behind: only the library beside the app with the R8 rules of the SDK, and only public
+;; headers in the framework.
+(def- shipped-ok ((d str) (kind str)) -> str (!fs-ro !exec !try)
   (let ((b (cat d "/ext/media_mobile/" kind "/build")))
     (if (equal kind "android")
-      (cat (listing (cat b "/jniLibs/arm64-v8a")) " | " (listing (cat b "/obj/arm64-v8a")))
+      (cat (listing (cat b "/jniLibs/arm64-v8a")) " | " (listing (cat b "/obj/arm64-v8a"))
+           (if (sh/files-equal-p (cat b "/proguard.txt") (cat d "/ext/media_mobile/android/consumer-rules.pro")) "" " | no R8 rules in proguard.txt"))
       (cat (listing (cat b "/headers")) " | " (listing (cat b "/ios"))))))
 
 ;; Expected result of shipped-ok.
@@ -170,7 +173,7 @@
 
 ;; Reports every finished job. A README job must also leave two objects for its target, and a packager job exactly the
 ;; expected files.
-(def- check-jobs ((rs (list Done)) (tmp str) (fails i64)) -> i64 (!io !fs-ro !exec)
+(def- check-jobs ((rs (list Done)) (tmp str) (fails i64)) -> i64 (!io !fs-ro !exec !try)
   (if (null rs) fails
     (let* ((r (car rs)) (name (at r 0)) (d (sh/path-join tmp name))
            (decode (s/starts-with name "readme-decode-")) (readme (s/starts-with name "readme-"))
