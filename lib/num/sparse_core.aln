@@ -26,6 +26,7 @@
           grid2d-cand-w grid2d-hdr-ok? grid2d-apply-full-blocks grid2d-apply-gen-interior)
 
   (import result :as res)
+  (import internal_util :only (u64->fx))
   (import num.sparse_spmm :as spmm)
 
   ;; Largest stored entry count: the runtime packed-vector lane cap (33,554,432).
@@ -253,11 +254,12 @@
       (let ((key (fx+ (i32-vec-ref keys k) 1)))
         (count-keys keys (i32-vec-set cnt key (fx+ (i32-vec-ref cnt key) 1)) (fx+ k 1) n))))
 
-  ;; Turns per-key counts in cnt[1..m] into exclusive prefix starts in place.
-  (def- prefix-sum ((cnt !i32-vec) (i i64) (m i64)) -> !i32-vec
+  ;; Turns counts in cnt[1..m] into exclusive prefix starts, carrying the previous sum.
+  (def- prefix-sum ((cnt !i32-vec) (i i64) (m i64) (sum i64)) -> !i32-vec
     (if (fx> i m)
       cnt
-      (prefix-sum (i32-vec-set cnt i (fx+ (i32-vec-ref cnt i) (i32-vec-ref cnt (fx- i 1)))) (fx+ i 1) m)))
+      (let ((next (fx+ sum (i32-vec-ref cnt i))))
+        (prefix-sum (i32-vec-set cnt i next) (fx+ i 1) m next))))
 
   ;; Shifts the advanced scatter cursors right by one lane in place so they again hold the starts (cnt[0] = 0).
   (def- unshift ((cnt !i32-vec) (i i64)) -> !i32-vec
@@ -269,28 +271,30 @@
   (def- check-coords-only ((src i64-vec) (k i64) (n i64) (lim i64)) -> bool
     (if (fx>= k n)
       t
-      (let ((v (i64-vec-ref src k)))
-        (if (and (fixnump v) (fx>= v 0) (fx< v lim))
+      (let ((v (u64 (i64-vec-ref src k))))
+        (if (u64< v (u64 lim))
           (check-coords-only src (fx+ k 1) n lim)
           nil))))
 
-  ;; Zero-TLS-spill 6-GPR row/col validation + both column & row histogram counts (row OOR beats col OOR!).
+  ;; Validates coordinates while counting both histograms. An invalid row takes precedence over an invalid column.
+  ;; A checked coordinate plus one fits in 25 bits because each dimension is at most 2^25 - 1.
   (def- check-rows-count-both ((rows i64-vec) (cols i64-vec) (ccnt !i32-vec) (rcnt !i32-vec)
-                               (k i64) (n i64)) -> (res/Result (pair i32-vec i32-vec) str)
+                               (k i64) (n i64) (vals f64-vec)) -> (res/Result CsrMatrix str)
     (let ((nr (fx- (i32-vec-len rcnt) 1))
           (nc (fx- (i32-vec-len ccnt) 1)))
       (if (fx>= k n)
-        (res/Ok (cons (prefix-sum ccnt 1 nc) (prefix-sum rcnt 1 nr)))
-        (let ((r (i64-vec-ref rows k)))
-          (if (and (fixnump r) (fx>= r 0) (fx< r nr))
-            (let ((c (i64-vec-ref cols k)))
+        (coo-build-checked rows cols vals ccnt rcnt n)
+        (let ((r (u64 (i64-vec-ref rows k))))
+          (if (u64< r (u64 nr))
+            (let ((c (u64 (i64-vec-ref cols k))))
               (cond
-                ((and (fixnump c) (fx>= c 0) (fx< c nc))
-                 (let ((c1 (fx+ c 1)) (r1 (fx+ r 1)))
+                ((u64< c (u64 nc))
+                 (let ((c1 (u64->fx (u64-and (u64+ c 1) 33554431)))
+                       (r1 (u64->fx (u64-and (u64+ r 1) 33554431))))
                    (check-rows-count-both rows cols
                      (i32-vec-set ccnt c1 (fx+ (i32-vec-ref ccnt c1) 1))
                      (i32-vec-set rcnt r1 (fx+ (i32-vec-ref rcnt r1) 1))
-                     (fx+ k 1) n)))
+                     (fx+ k 1) n vals)))
                 ((check-coords-only rows (fx+ k 1) n nr)
                  (res/Err "sparse: COO column index out of range"))
                 (t (res/Err "sparse: COO row index out of range"))))
@@ -309,10 +313,6 @@
           (i32-vec-set out-r pos (i64-vec-ref rows k))
           (f64-vec-set out-v pos (f64-vec-ref vals k))
           (fx+ k 1) n))))
-
-  ;; Copies an i32-vec into a fresh unique !i32-vec for in-place scatter cursors.
-  (def- clone-i32 ((src i32-vec) (dst !i32-vec) (k i64) (n i64)) -> !i32-vec
-    (if (fx>= k n) dst (clone-i32 src (i32-vec-set dst k (i32-vec-ref src k)) (fx+ k 1) n)))
 
   ;; Lean 8-GPR transpose scatter (derives nmajor/nminor only at row boundaries -> 3 fewer TLS spills per entry!).
   (def- transpose-scatter ((p i32-vec) (ind i32-vec) (dat f64-vec) (cur !i32-vec)
@@ -361,27 +361,26 @@
   (def- minor-in-range ((ind i32-vec) (k i64) (n i64) (lim i64)) -> bool
     (minor-in-range-loop ind k n (fx- lim 1)))
 
-  ;; Exclusive prefix starts of the minor keys of n lanes (length nminor + 1, last lane = n).
-  (def- key-starts ((keys i32-vec) (n i64) (nminor i64)) -> !i32-vec
-    (prefix-sum (count-keys keys (i32-vec-make (fx+ nminor 1) 0) 0 n) 1 nminor))
-
   ;; Transposes already-range-checked compressed lanes without re-scanning minor indices.
-  (def- compressed-transpose-checked ((nmajor i64) (nminor i64) (p i32-vec) (ind i32-vec) (dat f64-vec))
+  (def- compressed-transpose-checked ((nminor i64) (p i32-vec) (ind i32-vec) (dat f64-vec))
       -> (tuple i32-vec i32-vec f64-vec)
-    (let ((nnz (f64-vec-len dat)))
-      (if (fx<= nmajor 0)
-        (vec (i32-vec-make (fx+ nminor 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0))
-        (transpose-scatter p ind dat (key-starts ind nnz nminor) (i32-vec-make nnz 0) (f64-vec-make nnz 0.0)
-                           0 0 (i32-vec-ref p 1)))))
+    (let* ((nnz (f64-vec-len dat))
+           ((cur !i32-vec) (i32-vec-make (fx+ nminor 1) 0))
+           ((out-i !i32-vec) (i32-vec-make nnz 0))
+           ((out-v !f64-vec) (f64-vec-make nnz 0.0)))
+      (if (fx= nnz 0)
+        (vec cur out-i out-v)
+        (transpose-scatter p ind dat (prefix-sum (count-keys ind cur 0 nnz) 1 nminor 0)
+                           out-i out-v 0 0 (i32-vec-ref p 1)))))
 
   ;; Transposes compressed lanes (nmajor x nminor) into (nminor x nmajor) lanes in O(nnz + nminor); minor order is
   ;; ascending and stable, so entries with equal coordinates keep their relative order.
-  (def- compressed-transpose ((nmajor i64) (nminor i64) (p i32-vec) (ind i32-vec) (dat f64-vec))
+  (def- compressed-transpose ((nminor i64) (p i32-vec) (ind i32-vec) (dat f64-vec))
       -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
     (let ((nnz (f64-vec-len dat)))
       (if (not (minor-in-range ind 0 nnz nminor))
         (res/Err "sparse: index out of range")
-        (res/Ok (compressed-transpose-checked nmajor nminor p ind dat)))))
+        (res/Ok (compressed-transpose-checked nminor p ind dat)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Builders
@@ -433,37 +432,36 @@
         ((not (vec-finite-p vals)) (res/Err "sparse: COO values must be finite"))
         (t (res/Ok nnz)))))
 
-  ;; Builds a canonical CsrMatrix from COO triplets in 3 O(nnz) passes (zero dedup scan on duplicate-free COO!).
+  ;; Stably scatters into columns and then rows, reusing both histograms as scatter cursors.
+  (def- coo-build-checked ((rows i64-vec) (cols i64-vec) (vals f64-vec)
+                           (ccnt !i32-vec) (rcnt !i32-vec) (nnz i64)) -> (res/Result CsrMatrix str)
+    (let ((nrows (fx- (i32-vec-len rcnt) 1)) (ncols (fx- (i32-vec-len ccnt) 1)))
+      (let* ((bycol (scatter-by-col-i64 rows cols vals (prefix-sum ccnt 1 ncols 0)
+                                       (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 nnz))
+             (cp (at bycol 0)) (br (at bycol 1)) (bv (at bycol 2))
+             (tr (transpose-scatter cp br bv (prefix-sum rcnt 1 nrows 0)
+                                    (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 0 (i32-vec-ref cp 1)))
+             (rp (at tr 0)) (ci (at tr 1)) (cd (at tr 2))
+             (dups (count-adj-dups rp ci 0 nrows 1 (i32-vec-ref rp 1) 0)))
+        (if (fx= dups 0)
+          (res/Ok (maybe-plan (make-csrmatrix nrows ncols rp ci cd)))
+          (let* ((w (fx- nnz dups))
+                 (sd (sum-dups rp ci cd (i32-vec-make (fx+ nrows 1) 0) (i32-vec-make w 0) (f64-vec-make w 0.0)
+                               0 nrows 0 0 0))
+                 (nd (at sd 2)))
+            (if (vec-finite-p nd)
+              (res/Ok (maybe-plan (make-csrmatrix nrows ncols (at sd 0) (at sd 1) nd)))
+              (res/Err "sparse: COO duplicate sum overflows")))))))
+
+  ;; Builds a canonical CsrMatrix from COO triplets, summing duplicate coordinates in input order.
   (def csr-from-coo ((nrows i64) (ncols i64) (rows i64-vec) (cols i64-vec) (vals f64-vec)) -> (res/Result CsrMatrix str)
     (match (coo-precheck nrows ncols rows cols vals)
       ((res/Err e) (res/Err e))
       ((res/Ok nnz)
-       (match (check-rows-count-both rows cols (i32-vec-make (fx+ ncols 1) 0) (i32-vec-make (fx+ nrows 1) 0) 0 nnz)
-         ((res/Err e) (res/Err e))
-         ((res/Ok hists)
-          (if (or (fx<= nnz 0) (fx<= ncols 0) (fx<= nrows 0))
-            (res/Ok (maybe-plan (make-csrmatrix nrows ncols (i32-vec-make (fx+ nrows 1) 0)
-                                                (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
-            (let* ((cp0 (car hists)) (rp (cdr hists))
-                   (bycol (scatter-by-col-i64 rows cols vals
-                                              (clone-i32 cp0 (i32-vec-make (fx+ ncols 1) 0) 0 (fx+ ncols 1))
-                                              (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 nnz))
-                   (cp (at bycol 0)) (br (at bycol 1)) (bv (at bycol 2))
-                   (tr (transpose-scatter cp br bv
-                                          (clone-i32 rp (i32-vec-make (fx+ nrows 1) 0) 0 (fx+ nrows 1))
-                                          (i32-vec-make nnz 0) (f64-vec-make nnz 0.0)
-                                          0 0 (i32-vec-ref cp 1)))
-                   (ci (at tr 1)) (cd (at tr 2))
-                   (dups (count-adj-dups rp ci 0 nrows (fx+ (i32-vec-ref rp 0) 1) (i32-vec-ref rp 1) 0)))
-              (if (fx= dups 0)
-                (res/Ok (maybe-plan (make-csrmatrix nrows ncols rp ci cd)))
-                (let* ((w (fx- nnz dups))
-                       (sd (sum-dups rp ci cd (i32-vec-make (fx+ nrows 1) 0) (i32-vec-make w 0) (f64-vec-make w 0.0)
-                                     0 nrows 0 0 0))
-                       (nd (at sd 2)))
-                  (if (vec-finite-p nd)
-                    (res/Ok (maybe-plan (make-csrmatrix nrows ncols (at sd 0) (at sd 1) nd)))
-                    (res/Err "sparse: COO duplicate sum overflows")))))))))))
+       (let (((rcnt !i32-vec) (i32-vec-make (fx+ nrows 1) 0)))
+         (if (fx= nnz 0)
+           (res/Ok (maybe-plan (make-csrmatrix nrows ncols rcnt (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+           (check-rows-count-both rows cols (i32-vec-make (fx+ ncols 1) 0) rcnt 0 nnz vals))))))
 
   ;; Counts the non-zero lanes of a dense row-major buffer per row into cnt[row + 1].
   (def- dense-count ((d f64-vec) (cnt !i32-vec) (k i64) (n i64) (cols i64)) -> !i32-vec
@@ -491,7 +489,7 @@
       ((not (vec-finite-p d)) (res/Err "sparse: dense buffer contains non-finite values"))
       (t
        (let* ((n (fx* rows cols))
-              (cnt (prefix-sum (dense-count d (i32-vec-make (fx+ rows 1) 0) 0 n cols) 1 rows))
+              (cnt (prefix-sum (dense-count d (i32-vec-make (fx+ rows 1) 0) 0 n cols) 1 rows 0))
               (nnz (i32-vec-ref cnt rows))
               (fill (dense-fill d (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 n cols 0)))
          (res/Ok (maybe-plan (make-csrmatrix rows cols cnt (car fill) (cdr fill))))))))
@@ -667,7 +665,7 @@
       ((res/Ok _nnz)
        (if (not (vec-finite-p (csrmatrix-data a)))
          (res/Err "sparse: matrix contains non-finite values")
-         (match (compressed-transpose (csrmatrix-nrows a) (csrmatrix-ncols a) (csrmatrix-indptr a)
+         (match (compressed-transpose (csrmatrix-ncols a) (csrmatrix-indptr a)
                                       (csrmatrix-indices a) (csrmatrix-data a))
            ((res/Err e) (res/Err e))
            ((res/Ok tr) (res/Ok (make-cscmatrix (csrmatrix-nrows a) (csrmatrix-ncols a) (at tr 0) (at tr 1) (at tr 2)))))))))
@@ -680,7 +678,7 @@
       ((res/Ok _nnz)
        (if (not (vec-finite-p (cscmatrix-data c)))
          (res/Err "sparse: matrix contains non-finite values")
-         (match (compressed-transpose (cscmatrix-ncols c) (cscmatrix-nrows c) (cscmatrix-indptr c)
+         (match (compressed-transpose (cscmatrix-nrows c) (cscmatrix-indptr c)
                                       (cscmatrix-indices c) (cscmatrix-data c))
            ((res/Err e) (res/Err e))
            ((res/Ok tr) (res/Ok (make-csrmatrix (cscmatrix-nrows c) (cscmatrix-ncols c) (at tr 0) (at tr 1) (at tr 2)))))))))
@@ -1238,7 +1236,7 @@
                       (f64-vec-make (i32-vec-ref ap nr) 0.0))
            op))
         ((and (fx>= nr 64) (fx> nc 0) (fx>= nnz (fxshl nr 3)))
-         (let* (((cnt !i32-vec) (prefix-sum (sell-deg-cnt ap (i32-vec-make 259 0) 0 nr) 1 258))
+         (let* (((cnt !i32-vec) (prefix-sum (sell-deg-cnt ap (i32-vec-make 259 0) 0 nr) 1 258 0))
                 (n-nz (i32-vec-ref cnt 257)))
            (mv-let (ord _o) (sell-deg-ord ap cnt (i32-vec-make nr 0) 0 nr)
              (let* ((b0 (fx+ nnz (fx+ (fxshr nnz 2) 96)))
@@ -1543,48 +1541,48 @@
   (def csr-spmm ((a CsrMatrix) (b CsrMatrix)) -> (res/Result CsrMatrix str)
     (car (csr-spmm-with-mode a b)))
 
-  ;; Two-pointer merge of alpha*A + beta*B over all rows: counting pass writes cp once, emit pass reuses cp.
-  (def- merge-count ((a CsrMatrix) (b CsrMatrix) (alpha f64) (beta f64) (i i64) (ka i64) (kb i64)
-                     (cp !i32-vec) (w i64)) -> (pair i32-vec i64)
-    (if (fx>= i (csrmatrix-nrows a))
-      (cons (i32-vec-set cp i w) w)
-      (let ((ea (i32-vec-ref (csrmatrix-indptr a) (fx+ i 1)))
-            (eb (i32-vec-ref (csrmatrix-indptr b) (fx+ i 1))))
-        (if (and (fx>= ka ea) (fx>= kb eb))
-          (merge-count a b alpha beta (fx+ i 1) ka kb (i32-vec-set cp (fx+ i 1) w) w)
-          (let* ((ja (if (fx< ka ea) (i32-vec-ref (csrmatrix-indices a) ka) 2147483647))
-                 (jb (if (fx< kb eb) (i32-vec-ref (csrmatrix-indices b) kb) 2147483647))
-                 (v (cond
-                      ((fx= ja jb) (f64+ (f64* alpha (f64-vec-ref (csrmatrix-data a) ka))
-                                         (f64* beta (f64-vec-ref (csrmatrix-data b) kb))))
-                      ((fx< ja jb) (f64* alpha (f64-vec-ref (csrmatrix-data a) ka)))
-                      (t (f64* beta (f64-vec-ref (csrmatrix-data b) kb)))))
-                 (na (if (fx<= ja jb) (fx+ ka 1) ka))
-                 (nb (if (fx<= jb ja) (fx+ kb 1) kb)))
-            (merge-count a b alpha beta i na nb cp (if (f64= v 0.0) w (fx+ w 1))))))))
+  ;; Read one pair of sorted columns and advance the input cursors in stable order.
+  (defmacro with-merge-entry (a b alpha beta ka kb ea eb j v na nb body)
+    `(let* ((merge--ja (if (fx< ,ka ,ea) (i32-vec-ref (csrmatrix-indices ,a) ,ka) 2147483647))
+            (merge--jb (if (fx< ,kb ,eb) (i32-vec-ref (csrmatrix-indices ,b) ,kb) 2147483647))
+            (,j (if (fx< merge--ja merge--jb) merge--ja merge--jb))
+            (,v (cond
+                  ((fx= merge--ja merge--jb)
+                   (f64+ (f64* ,alpha (f64-vec-ref (csrmatrix-data ,a) ,ka))
+                         (f64* ,beta (f64-vec-ref (csrmatrix-data ,b) ,kb))))
+                  ((fx< merge--ja merge--jb) (f64* ,alpha (f64-vec-ref (csrmatrix-data ,a) ,ka)))
+                  (t (f64* ,beta (f64-vec-ref (csrmatrix-data ,b) ,kb)))))
+            (,na (if (fx<= merge--ja merge--jb) (fx+ ,ka 1) ,ka))
+            (,nb (if (fx<= merge--jb merge--ja) (fx+ ,kb 1) ,kb)))
+       ,body))
 
-  ;; Emit pass of alpha*A + beta*B directly into pre-sized (ci, cd) without reallocating cp.
-  (def- merge-emit ((a CsrMatrix) (b CsrMatrix) (alpha f64) (beta f64) (i i64) (ka i64) (kb i64)
+  ;; Count each row's nonzero result lanes, loading its input row ends once.
+  (def- merge-count ((a CsrMatrix) (b CsrMatrix) (alpha f64) (beta f64)
+                     (i i64) (ka i64) (kb i64) (ea i64) (eb i64) (cp !i32-vec) (w i64)) -> (pair i32-vec i64)
+    (if (or (fx< ka ea) (fx< kb eb))
+      (with-merge-entry a b alpha beta ka kb ea eb _j v na nb
+        (merge-count a b alpha beta i na nb ea eb cp (if (f64= v 0.0) w (fx+ w 1))))
+      (let* ((i1 (fx+ i 1))
+             ((p1 !i32-vec) (i32-vec-set cp i1 w))
+             (next (fx+ i1 1)))
+        (if (fx= next (i32-vec-len p1)) (cons p1 w)
+          (merge-count a b alpha beta i1 ka kb (i32-vec-ref (csrmatrix-indptr a) next)
+            (i32-vec-ref (csrmatrix-indptr b) next) p1 w)))))
+
+  ;; Emit nonzero lanes into exact-size vectors, carrying row ends across the inner loop.
+  (def- merge-emit ((a CsrMatrix) (b CsrMatrix) (alpha f64) (beta f64)
+                    (i i64) (ka i64) (kb i64) (ea i64) (eb i64)
                     (ci !i32-vec) (cd !f64-vec) (w i64)) -> (pair i32-vec f64-vec)
-    (if (fx>= i (csrmatrix-nrows a))
-      (cons ci cd)
-      (let ((ea (i32-vec-ref (csrmatrix-indptr a) (fx+ i 1)))
-            (eb (i32-vec-ref (csrmatrix-indptr b) (fx+ i 1))))
-        (if (and (fx>= ka ea) (fx>= kb eb))
-          (merge-emit a b alpha beta (fx+ i 1) ka kb ci cd w)
-          (let* ((ja (if (fx< ka ea) (i32-vec-ref (csrmatrix-indices a) ka) 2147483647))
-                 (jb (if (fx< kb eb) (i32-vec-ref (csrmatrix-indices b) kb) 2147483647))
-                 (j (if (fx< ja jb) ja jb))
-                 (v (cond
-                      ((fx= ja jb) (f64+ (f64* alpha (f64-vec-ref (csrmatrix-data a) ka))
-                                         (f64* beta (f64-vec-ref (csrmatrix-data b) kb))))
-                      ((fx< ja jb) (f64* alpha (f64-vec-ref (csrmatrix-data a) ka)))
-                      (t (f64* beta (f64-vec-ref (csrmatrix-data b) kb)))))
-                 (na (if (fx<= ja jb) (fx+ ka 1) ka))
-                 (nb (if (fx<= jb ja) (fx+ kb 1) kb)))
-            (if (f64= v 0.0)
-              (merge-emit a b alpha beta i na nb ci cd w)
-              (merge-emit a b alpha beta i na nb (i32-vec-set ci w j) (f64-vec-set cd w v) (fx+ w 1))))))))
+    (if (or (fx< ka ea) (fx< kb eb))
+      (with-merge-entry a b alpha beta ka kb ea eb j v na nb
+        (if (f64= v 0.0)
+          (merge-emit a b alpha beta i na nb ea eb ci cd w)
+          (merge-emit a b alpha beta i na nb ea eb (i32-vec-set ci w j) (f64-vec-set cd w v) (fx+ w 1))))
+      (let ((i1 (fx+ i 1)))
+        (if (fx>= i1 (csrmatrix-nrows a))
+          (cons ci cd)
+          (merge-emit a b alpha beta i1 ka kb (i32-vec-ref (csrmatrix-indptr a) (fx+ i1 1))
+            (i32-vec-ref (csrmatrix-indptr b) (fx+ i1 1)) ci cd w)))))
 
   ;; Computes alpha*A + beta*B on canonical inputs, dropping exact zeros like scipy csr_plus_csr.
   (def csr-axpby ((alpha f64) (a CsrMatrix) (beta f64) (b CsrMatrix)) -> (res/Result CsrMatrix str)
@@ -1599,12 +1597,12 @@
              (res/Err "sparse: add dimensions differ"))
             ((not (and (finite-p alpha) (finite-p beta))) (res/Err "sparse: axpby scalars must be finite"))
             (t
-             (let* ((cnt (merge-count a b alpha beta 0 0 0 (i32-vec-make (fx+ (csrmatrix-nrows a) 1) 0) 0))
+             (let* ((cnt (merge-count a b alpha beta -1 0 0 0 0 (i32-vec-make (fx+ (csrmatrix-nrows a) 1) 0) 0))
                     (cp (car cnt))
                     (w (cdr cnt)))
                (if (fx> w (sparse-max-nnz))
                  (res/Err "sparse: add result exceeds nnz limit")
-                 (let ((r (merge-emit a b alpha beta 0 0 0 (i32-vec-make w 0) (f64-vec-make w 0.0) 0)))
+                 (let ((r (merge-emit a b alpha beta -1 0 0 0 0 (i32-vec-make w 0) (f64-vec-make w 0.0) 0)))
                    (if (vec-finite-p (cdr r))
                      (res/Ok (make-csrmatrix (csrmatrix-nrows a) (csrmatrix-ncols a) cp (car r) (cdr r)))
                      (res/Err "sparse: add overflow"))))))))))))
