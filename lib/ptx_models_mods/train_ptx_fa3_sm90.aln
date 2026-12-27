@@ -32,35 +32,25 @@
         (list (cat "  mov.f32 %" pfx (str b) ", 0f00000000; mov.f32 %" pfx (str (fx+ b 1)) ", 0f00000000;"
                    " mov.f32 %" pfx (str (fx+ b 2)) ", 0f00000000; mov.f32 %" pfx (str (fx+ b 3)) ", 0f00000000;"))))))
 
-  (def- reg-tuple ((pfx str) (lo i64) (hi i64)) -> str
-    (let ((xs (ac/emit-range lo hi (lambda ((i i64)) (list (cat "%" pfx (str i)))))))
-      (cat "{" (string-join xs ",") "}")))
+  ;; Walk backward so each register is allocated once and the list is already in order.
+  (def- reg-tuple ((pfx str) (n i64) (regs (list str))) -> str
+    (if (fx= n 0) (cat "{" (string-join regs ",") "}")
+      (let ((i (fx- n 1))) (reg-tuple pfx i (cons (cat pfx (str i)) regs)))))
 
   ;; Emits SWIZZLE_128B WGMMA descriptor: dst = hi-hex | ((addr & 0x3FFFF) >> 4).
   (def- emit-desc ((dst str) (addr str) (hi-hex str)) -> str
     (cat "  and.b32 %u_t0, " addr ", 0x3FFFF; shr.u32 %u_t0, %u_t0, 4;\n"
          "  cvt.u64.u32 " dst ", %u_t0; or.b64 " dst ", " dst ", " hi-hex ";\n"))
 
-  ;; Emits wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 SS (trans-ab=t -> 1,1 else 0,0).
-  (def- emit-wgmma-ss64 ((pfx str) (da str) (db str) (scale-d i64) (trans-ab bool)) -> str
-    (let ((dlist (reg-tuple pfx 0 32))
-          (tr (if trans-ab "1, 1" "0, 0")))
-      (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
-           dlist ", " da ", " db ", " (str scale-d) ", 1, 1, " tr ";\n")))
+  ;; Emits an SS WGMMA using the shared accumulator register tuple for this tile.
+  (def- emit-wgmma-ss64 ((dst str) (da str) (db str) (scale-d i64) (trans-ab bool)) -> str
+    (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+         dst ", " da ", " db ", " (str scale-d) ", 1, 1, " (if trans-ab "1, 1" "0, 0") ";\n"))
 
-  ;; Emits wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 RS trans_b=1.
-  (def- emit-wgmma-rs64 ((pfx str) (lo i64) (ar-pfx str) (db str) (scale-d i64)) -> str
-    (let ((dlist (reg-tuple pfx lo (fx+ lo 32)))
-          (alist (cat "{%" ar-pfx "0,%" ar-pfx "1,%" ar-pfx "2,%" ar-pfx "3}")))
-      (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
-           dlist ", " alist ", " db ", " (str scale-d) ", 1, 1, 1;\n")))
-
-  ;; Emits wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 RS trans_b=1 (64 regs).
-  (def- emit-wgmma-rs128 ((pfx str) (ar-pfx str) (db str) (scale-d i64)) -> str
-    (let ((dlist (reg-tuple pfx 0 64))
-          (alist (cat "{%" ar-pfx "0,%" ar-pfx "1,%" ar-pfx "2,%" ar-pfx "3}")))
-      (cat "  wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16 "
-           dlist ", " alist ", " db ", " (str scale-d) ", 1, 1, 1;\n")))
+  ;; Emits an RS WGMMA for a 64- or 128-column tile, with trans_b=1 and scale-d=1.
+  (def- emit-wgmma-rs ((D i64) (dst str) (ar-pfx str) (db str)) -> str
+    (cat "  wgmma.mma_async.sync.aligned.m64n" (if (fx= D 128) "128" "64") "k16.f32.bf16.bf16 "
+         dst ", {%" ar-pfx "0,%" ar-pfx "1,%" ar-pfx "2,%" ar-pfx "3}, " db ", 1, 1, 1, 1;\n"))
 
   ;; Stages [rows, D] BF16 into (D/64) contiguous [rows, 64] SWIZZLE_128B halves (256 threads).
   (def- emit-stage-128b ((D i64) (rows i64) (dst-reg str) (src-reg str) (val-reg str) (ld-b-reg str) (lbl str)) -> (list str)
@@ -161,7 +151,10 @@
 
   ;; 2 & 3b. Hopper FA3 Forward KV loop (prefetch, WGMMA QK^T, online softmax, WGMMA PV).
   (def- emit-fa3-fwd-kv-loop ((D i64) (pfx str)) -> (list str)
-    (let* ((halves (fx/ D 64)) (nt-acc (fx* halves 8)) (q-hb 16384) (kv-hb 8192))
+    (let* ((halves (fx/ D 64)) (nt-acc (fx* halves 8)) (q-hb 16384) (kv-hb 8192)
+           (score-regs (reg-tuple "%sc" 32 nil))
+           (acc-regs (reg-tuple "%ac" (fx* halves 32) nil))
+           (desc-hi (if (fx= D 128) "0x4000004002000000" "0x4000004000010000")))
       (pu/cat-lines
         (list
           (list (cat "  shl.b32 %wgr0, %u_wg, 6; shl.b32 %qr0, %u_wiw, 4; add.s32 %qr0, %wgr0, %qr0;\n"
@@ -191,13 +184,13 @@
                          (emit-desc "%dq0" "%u_sa" "0x4000004000010000")
                          "  add.u32 %u_sd, %u_sk, " koff ";\n"
                          (emit-desc "%dk0" "%u_sd" "0x4000004000010000")
-                         (emit-wgmma-ss64 "sc" "%dq0" "%dk0" sd0 nil)
+                         (emit-wgmma-ss64 score-regs "%dq0" "%dk0" sd0 nil)
                          "  add.u64 %da, %dq0, 2; add.u64 %db, %dk0, 2;\n"
-                         (emit-wgmma-ss64 "sc" "%da" "%db" 1 nil)
+                         (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil)
                          "  add.u64 %da, %dq0, 4; add.u64 %db, %dk0, 4;\n"
-                         (emit-wgmma-ss64 "sc" "%da" "%db" 1 nil)
+                         (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil)
                          "  add.u64 %da, %dq0, 6; add.u64 %db, %dk0, 6;\n"
-                         (emit-wgmma-ss64 "sc" "%da" "%db" 1 nil))))))
+                         (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil))))))
           (list (cat "  wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;\n"
                      "  add.s32 %qlo, %q0, %qr0; add.s32 %qlo, %qlo, %u_g; add.s32 %qhi, %qlo, 8;\n"
                      "  mov.f32 %tmlo, 0fFF800000; mov.f32 %tmhi, 0fFF800000;\n"))
@@ -252,17 +245,11 @@
                      "  shfl.sync.bfly.b32 %ft, %pshi, 1, 31, 0xffffffff; add.f32 %pshi, %pshi, %ft;\n"
                      "  shfl.sync.bfly.b32 %ft, %pshi, 2, 31, 0xffffffff; add.f32 %pshi, %pshi, %ft; add.f32 %lhi, %lhi, %pshi;\n"
                      "  wgmma.fence.sync.aligned;\n"
-                     (if (fx= D 128)
-                       (cat (emit-desc "%dv0" "%u_sv" "0x4000004002000000")
-                            (emit-wgmma-rs128 "ac" "pa0_" "%dv0" 1)
-                            "  add.u64 %db, %dv0, 128;\n" (emit-wgmma-rs128 "ac" "pa1_" "%db" 1)
-                            "  add.u64 %db, %dv0, 256;\n" (emit-wgmma-rs128 "ac" "pa2_" "%db" 1)
-                            "  add.u64 %db, %dv0, 384;\n" (emit-wgmma-rs128 "ac" "pa3_" "%db" 1))
-                       (cat (emit-desc "%dv0" "%u_sv" "0x4000004000010000")
-                            (emit-wgmma-rs64 "ac" 0 "pa0_" "%dv0" 1)
-                            "  add.u64 %db, %dv0, 128;\n" (emit-wgmma-rs64 "ac" 0 "pa1_" "%db" 1)
-                            "  add.u64 %db, %dv0, 256;\n" (emit-wgmma-rs64 "ac" 0 "pa2_" "%db" 1)
-                            "  add.u64 %db, %dv0, 384;\n" (emit-wgmma-rs64 "ac" 0 "pa3_" "%db" 1)))
+                     (emit-desc "%dv0" "%u_sv" desc-hi)
+                     (emit-wgmma-rs D acc-regs "pa0_" "%dv0")
+                     "  add.u64 %db, %dv0, 128;\n" (emit-wgmma-rs D acc-regs "pa1_" "%db")
+                     "  add.u64 %db, %dv0, 256;\n" (emit-wgmma-rs D acc-regs "pa2_" "%db")
+                     "  add.u64 %db, %dv0, 384;\n" (emit-wgmma-rs D acc-regs "pa3_" "%db")
                      "  wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;\n"
                      pfx "_NEXT:\n"
                      "  add.s32 %u_t0, %kt, 1; setp.ge.s32 %p0, %u_t0, %nkt; @%p0 bra " pfx "_INC;\n"
@@ -396,7 +383,11 @@
 
   ;; 4..7b. Hopper FA3 Backward Q-tile loop (Q/dO staging, WGMMA S/dP, P/dS, WGMMA dK/dV).
   (def- emit-fa3-bwd-qloop ((D i64) (write-dq bool) (pfx str)) -> (list str)
-    (let* ((halves (fx/ D 64)) (kv-hb 16384) (q-hb 8192))
+    (let* ((halves (fx/ D 64)) (kv-hb 16384) (q-hb 8192)
+           (score-regs (reg-tuple "%st" 32 nil)) (grad-regs (reg-tuple "%dp" 32 nil))
+           (dv-regs (reg-tuple "%av" (fx* halves 32) nil))
+           (dk-regs (reg-tuple "%ak" (fx* halves 32) nil))
+           (desc-hi (if (fx= D 128) "0x4000004002000000" "0x4000004000010000")))
       (pu/cat-lines
         (list
           (list (cat "  shl.b32 %wgkr0, %u_wg, 6; add.s32 %wgks, %k0, %wgkr0; shl.b32 %u_kvwo, %wgkr0, 7;\n"
@@ -445,14 +436,14 @@
                          (emit-desc "%dvd" "%u_sa" "0x4000004000010000")
                          "  add.u32 %u_sd, %u_sdo, " qoff ";\n"
                          (emit-desc "%ddod" "%u_sd" "0x4000004000010000")
-                         (emit-wgmma-ss64 "st" "%dkd" "%dqd" sd0 nil)
-                         (emit-wgmma-ss64 "dp" "%dvd" "%ddod" sd0 nil)
-                         "  add.u64 %da, %dkd, 2; add.u64 %db, %dqd, 2;\n" (emit-wgmma-ss64 "st" "%da" "%db" 1 nil)
-                         "  add.u64 %da, %dvd, 2; add.u64 %db, %ddod, 2;\n" (emit-wgmma-ss64 "dp" "%da" "%db" 1 nil)
-                         "  add.u64 %da, %dkd, 4; add.u64 %db, %dqd, 4;\n" (emit-wgmma-ss64 "st" "%da" "%db" 1 nil)
-                         "  add.u64 %da, %dvd, 4; add.u64 %db, %ddod, 4;\n" (emit-wgmma-ss64 "dp" "%da" "%db" 1 nil)
-                         "  add.u64 %da, %dkd, 6; add.u64 %db, %dqd, 6;\n" (emit-wgmma-ss64 "st" "%da" "%db" 1 nil)
-                         "  add.u64 %da, %dvd, 6; add.u64 %db, %ddod, 6;\n" (emit-wgmma-ss64 "dp" "%da" "%db" 1 nil))))))
+                         (emit-wgmma-ss64 score-regs "%dkd" "%dqd" sd0 nil)
+                         (emit-wgmma-ss64 grad-regs "%dvd" "%ddod" sd0 nil)
+                         "  add.u64 %da, %dkd, 2; add.u64 %db, %dqd, 2;\n" (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil)
+                         "  add.u64 %da, %dvd, 2; add.u64 %db, %ddod, 2;\n" (emit-wgmma-ss64 grad-regs "%da" "%db" 1 nil)
+                         "  add.u64 %da, %dkd, 4; add.u64 %db, %dqd, 4;\n" (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil)
+                         "  add.u64 %da, %dvd, 4; add.u64 %db, %ddod, 4;\n" (emit-wgmma-ss64 grad-regs "%da" "%db" 1 nil)
+                         "  add.u64 %da, %dkd, 6; add.u64 %db, %dqd, 6;\n" (emit-wgmma-ss64 score-regs "%da" "%db" 1 nil)
+                         "  add.u64 %da, %dvd, 6; add.u64 %db, %ddod, 6;\n" (emit-wgmma-ss64 grad-regs "%da" "%db" 1 nil))))))
           (list "  wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;\n")
           (ac/emit-range 0 4 (lambda ((j i64))
             (let* ((js (str j))
@@ -491,30 +482,21 @@
                          "  cvt.rn.bf16x2.f32 %ds" js "_2, %dv5, %dv4; cvt.rn.bf16x2.f32 %ds" js "_3, %dv7, %dv6;\n"
                          ds-st)))))
           (list (cat "  wgmma.fence.sync.aligned;\n"
-                     (if (fx= D 128)
-                       (cat (emit-desc "%ddod" "%u_sdo" "0x4000004002000000")
-                            (emit-desc "%dqd" "%u_sq" "0x4000004002000000")
-                            (emit-wgmma-rs128 "av" "pt0_" "%ddod" 1) (emit-wgmma-rs128 "ak" "ds0_" "%dqd" 1)
-                            "  add.u64 %da, %ddod, 128; add.u64 %db, %dqd, 128;\n"
-                            (emit-wgmma-rs128 "av" "pt1_" "%da" 1) (emit-wgmma-rs128 "ak" "ds1_" "%db" 1)
-                            "  add.u64 %da, %ddod, 256; add.u64 %db, %dqd, 256;\n"
-                            (emit-wgmma-rs128 "av" "pt2_" "%da" 1) (emit-wgmma-rs128 "ak" "ds2_" "%db" 1)
-                            "  add.u64 %da, %ddod, 384; add.u64 %db, %dqd, 384;\n"
-                            (emit-wgmma-rs128 "av" "pt3_" "%da" 1) (emit-wgmma-rs128 "ak" "ds3_" "%db" 1))
-                       (cat (emit-desc "%ddod" "%u_sdo" "0x4000004000010000")
-                            (emit-desc "%dqd" "%u_sq" "0x4000004000010000")
-                            (emit-wgmma-rs64 "av" 0 "pt0_" "%ddod" 1) (emit-wgmma-rs64 "ak" 0 "ds0_" "%dqd" 1)
-                            "  add.u64 %da, %ddod, 128; add.u64 %db, %dqd, 128;\n"
-                            (emit-wgmma-rs64 "av" 0 "pt1_" "%da" 1) (emit-wgmma-rs64 "ak" 0 "ds1_" "%db" 1)
-                            "  add.u64 %da, %ddod, 256; add.u64 %db, %dqd, 256;\n"
-                            (emit-wgmma-rs64 "av" 0 "pt2_" "%da" 1) (emit-wgmma-rs64 "ak" 0 "ds2_" "%db" 1)
-                            "  add.u64 %da, %ddod, 384; add.u64 %db, %dqd, 384;\n"
-                            (emit-wgmma-rs64 "av" 0 "pt3_" "%da" 1) (emit-wgmma-rs64 "ak" 0 "ds3_" "%db" 1)))
+                     (emit-desc "%ddod" "%u_sdo" desc-hi)
+                     (emit-desc "%dqd" "%u_sq" desc-hi)
+                     (emit-wgmma-rs D dv-regs "pt0_" "%ddod") (emit-wgmma-rs D dk-regs "ds0_" "%dqd")
+                     "  add.u64 %da, %ddod, 128; add.u64 %db, %dqd, 128;\n"
+                     (emit-wgmma-rs D dv-regs "pt1_" "%da") (emit-wgmma-rs D dk-regs "ds1_" "%db")
+                     "  add.u64 %da, %ddod, 256; add.u64 %db, %dqd, 256;\n"
+                     (emit-wgmma-rs D dv-regs "pt2_" "%da") (emit-wgmma-rs D dk-regs "ds2_" "%db")
+                     "  add.u64 %da, %ddod, 384; add.u64 %db, %dqd, 384;\n"
+                     (emit-wgmma-rs D dv-regs "pt3_" "%da") (emit-wgmma-rs D dk-regs "ds3_" "%db")
                      "  wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;\n"))))))
 
   ;; 4..7c. Hopper FA3 Backward epilogue (optional WGMMA dQ red.add + dK/dV global stores).
   (def- emit-fa3-bwd-epilogue ((D i64) (write-dq bool) (pfx str)) -> (list str)
-    (let* ((halves (fx/ D 64)) (nt-acc (fx* halves 8)) (kv-hb 16384))
+    (let* ((halves (fx/ D 64)) (nt-acc (fx* halves 8)) (kv-hb 16384)
+           (dq-regs (if write-dq (reg-tuple "%dqf" 32 nil) "")))
       (pu/cat-lines
         (list
           (if write-dq
@@ -534,10 +516,10 @@
                         (list (cat "  add.u32 %u_sa, %u_sk, %u_kvwo; add.u32 %u_sa, %u_sa, " koff ";\n"
                                    (emit-desc "%dkd" "%u_sa" "0x4000004000010000")
                                    "  wgmma.fence.sync.aligned;\n"
-                                   (emit-wgmma-ss64 "dqf" "%dsd" "%dkd" 0 t)
-                                   "  add.u64 %da, %dsd, 128; add.u64 %db, %dkd, 128;\n" (emit-wgmma-ss64 "dqf" "%da" "%db" 1 t)
-                                   "  add.u64 %da, %dsd, 256; add.u64 %db, %dkd, 256;\n" (emit-wgmma-ss64 "dqf" "%da" "%db" 1 t)
-                                   "  add.u64 %da, %dsd, 384; add.u64 %db, %dkd, 384;\n" (emit-wgmma-ss64 "dqf" "%da" "%db" 1 t)
+                                   (emit-wgmma-ss64 dq-regs "%dsd" "%dkd" 0 t)
+                                   "  add.u64 %da, %dsd, 128; add.u64 %db, %dkd, 128;\n" (emit-wgmma-ss64 dq-regs "%da" "%db" 1 t)
+                                   "  add.u64 %da, %dsd, 256; add.u64 %db, %dkd, 256;\n" (emit-wgmma-ss64 dq-regs "%da" "%db" 1 t)
+                                   "  add.u64 %da, %dsd, 384; add.u64 %db, %dkd, 384;\n" (emit-wgmma-ss64 dq-regs "%da" "%db" 1 t)
                                    "  wgmma.commit_group.sync.aligned; wgmma.wait_group.sync.aligned 0;\n"))
                         (ac/emit-range 0 8 (lambda ((t i64))
                           (let ((b0 (str (fx* t 4))) (b1 (str (fx+ (fx* t 4) 1)))
