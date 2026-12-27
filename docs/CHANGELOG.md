@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Zstandard compression is now a separate module:** `import zstd_compress` provides `compress`, `compress-level`, the
+  reusable `CCtx` with its functions, and `zstd-compress-par` with its variants. `zstd` only decodes. Names, arguments and
+  output bytes stay the same, so a caller that compresses adds the import and uses its alias. The levels 1 to 19 encoder
+  had joined the imports of `zstd`, so every program that only decodes compiled it too. Splitting it off takes 31% of
+  the compile instructions off the data warehouse benchmark and 19% off the full browser, and both outputs stay byte for
+  byte the same. The small `encode-frame` of `zstd_fse`, which only tests use, moves to `compress.zstd_fse_frame` for
+  the same reason. A new check walks the imports of both programs and of the library decoders.
 - The Linux RT-safety interposer now uses Typed Alien-S for allocator precedence, fortified abort or
   forward decisions, and fallback routes. C still looks up symbols and checks their presence. The
   `__fread_unlocked_chk` fallback dispatches locally when the checked libc symbol is absent, avoiding
@@ -455,13 +462,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   anchors that fused onto a neighbour's select, and carries a tag-test fact across an exact `and -8`. No verifier
   invariant changed. A wrong-polarity select, a stale entry root or a copy anchor offered as a root, and a heap select
   arm renamed as a raw parameter all still fail.
-- **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
+- **Zstandard compression, levels 1 to 19:** `compress`, `compress-level` and the reusable `CCtx` now encode complete
   RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
   every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees
   with an optimal parser from level 16. Level 0 and negative levels select 3. A warm context allocates nothing per frame
   at `-O1` and `-O2`; `-Os` still boxes 64-bit stores.
   The Huffman and FSE writers below now work on that shared context.
-  `z/zstd-compress-par` and its variants use the same encoder, so their output bytes change and levels up to 19 are
+  `zstd-compress-par` and its variants use the same encoder, so their output bytes change and levels up to 19 are
   accepted. Decoder code is unchanged.
 - AlienDB Mobile live queries now report a change only when the visible result changed, so Web
   subscriptions emit fewer `update` events. Callers of the raw subscription check read the current

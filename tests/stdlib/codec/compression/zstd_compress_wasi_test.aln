@@ -1,6 +1,7 @@
 ;;; All Zstandard compression levels in one context, small enough for the default WebAssembly memory. Built without tail
 ;;; calls and with a small stack, it also shows that every encoder loop is a direct self call.
-(import zstd :as z)
+(import zstd :as zd)
+(import zstd_compress :as z)
 (import compress_bytes :as b)
 (import result :as r)
 
@@ -24,7 +25,7 @@
 (def- levels ((x z/CCtx) (s str) (lv i64) (label str)) -> z/CCtx
   (if (fx> lv 19) x
     (let* (((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv))
-           (ok (with-arena (match (z/decompress (frame-of x1)) ((r/Ok q) (equal q s)) ((r/Err _) nil)))))
+           (ok (with-arena (match (zd/decompress (frame-of x1)) ((r/Ok q) (equal q s)) ((r/Err _) nil)))))
       (if ok (levels x1 s (fx+ lv 1) label) (error (cat "FAIL " label " L" (str lv)))))))
 
 ;; Long runs, periods, noise and mixed data of more than one block each.

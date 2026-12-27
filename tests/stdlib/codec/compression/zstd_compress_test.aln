@@ -1,5 +1,6 @@
 ;;; Differential tests for the affine Zstandard compression API, with no ambient capabilities.
-(import zstd :as z)
+(import zstd :as zd)
+(import zstd_compress :as z)
 (import compress_bytes :as b)
 (import compress.zstd_cctx :as cc)
 (import compress.zstd_comp :as zc)
@@ -41,7 +42,7 @@
 (def- check-context ((x &u8-vec) (s str) (lv i64) (label str)) -> bool
   (let ((f (ctx-str x)))
     (need (and (equal (z/cctx-err x) "") (fx> (len f) 0) (fx<= (len f) (z/compress-bound (len s)))
-               (equal f (want-ok (z/compress-level s lv) label)) (equal s (want-ok (z/decompress f) label))) label)))
+               (equal f (want-ok (z/compress-level s lv) label)) (equal s (want-ok (zd/decompress f) label))) label)))
 
 ;; Repeats one payload across a contiguous range of supported levels without rebuilding scratch each time.
 (def- check-levels ((x z/CCtx) (s str) (lv i64) (last i64) (label str)) -> z/CCtx
@@ -96,7 +97,7 @@
     (and (need (and (equal d zero) (equal d (want-ok (z/compress-level s -1) "negative"))) "level 0 and negative levels default to 3")
          (need (equal (z/compress-level s 999) (z/compress-level s 19)) "high level clamps")
          (need (and (fx= (bytes-u32-at d 0) 4247762216) (fx= (fxand (byte d 4) 4) 4)) "magic and checksum")
-         (need (and (fx<= (len empty) (z/compress-bound 0)) (equal "" (want-ok (z/decompress empty) "empty"))) "empty frame")
+         (need (and (fx<= (len empty) (z/compress-bound 0)) (equal "" (want-ok (zd/decompress empty) "empty"))) "empty frame")
          (need (and (fx= (z/compress-bound -1) 0) (fx= (z/compress-bound 67108865) 0)) "bound domain"))))
 
 ;; Checks that the frame can be read in place and that a foreign vector is replaced rather than trusted.
@@ -132,7 +133,7 @@
     (let* ((c (car cases)) (n (at c 0)) (fsz (at c 1)) (lv (at c 2)) (s (payload 5 n 0)) (unit (own-frames s 0 (fx* 27 fsz) fsz lv (strbuf-new 65536)))
            (k (fx/ n (fx* 27 fsz))) (want (cat (b/repeat-pattern unit (fx* k (len unit))) (own-frames s (fx* k (fx* 27 fsz)) n fsz lv (strbuf-new 65536))))
            (got (zc/encode-span s 0 n fsz lv)) (label (cat "wrapped span of " (str n) " L" (str lv))))
-      (and (need (equal got want) label) (need (equal s (want-ok (z/decompress got) label)) (cat label " decode")) (wrapped-spans (cdr cases))))))
+      (and (need (equal got want) label) (need (equal s (want-ok (zd/decompress got) label)) (cat label " decode")) (wrapped-spans (cdr cases))))))
 
 ;; Two slices of one string in one context must give the frames of their copies at a level of every match finder.
 (def- slice-reuse ((levels (list i64))) -> bool
@@ -155,7 +156,7 @@
 (def- long-matches ((lv i64)) -> bool
   (if (fx> lv 19) t
     (let* ((s (order1 0 (if (fx< lv 10) 786432 200000) 7 (strbuf-new 800000))) (f (want-ok (z/compress-level s lv) "long matches")))
-      (and (need (equal s (want-ok (z/decompress f) "long matches")) (cat "long matches L" (str lv))) (long-matches (fx+ lv 1))))))
+      (and (need (equal s (want-ok (zd/decompress f) "long matches")) (cat "long matches L" (str lv))) (long-matches (fx+ lv 1))))))
 
 ;; An invalid range must clear the published length and not disturb the ability to encode again.
 (def- reset-error ((x z/CCtx) (s str) (kind i64)) -> z/CCtx
@@ -201,7 +202,7 @@
            (size (fxmod (fxshr s1 4) (if (fx= (fxand (fxshr s2 9) 3) 0) 400000 9000))) (lo (fxand (fxshr s2 20) 63)) (lv (fx+ 1 (fxmod (fxshr s2 8) 19)))
            (s (grow s2 (fx+ (fx+ lo size) 9) (fx+ 1 (fxmod (fxshr s1 11) 256)) (strbuf-new (fx+ size 9000)))) (p (sub s lo (fx+ lo size)))
            ((x1 z/CCtx) (z/compress-into-cctx! x s lo (fx+ lo size) lv)) (f (ctx-str x1)) (label (cat "mixed " (str i) " L" (str lv))))
-      (if (and (need (equal p (want-ok (z/decompress f) label)) label)
+      (if (and (need (equal p (want-ok (zd/decompress f) label)) label)
                (or (not (fx= (fxand i 3) 0)) (need (equal f (want-ok (z/compress-level p lv) label)) (cat label " reuse"))))
         (mixed-fuzz x1 (fx+ i 1) n s2) (error label)))))
 
@@ -216,22 +217,22 @@
                (cat "checksum descriptor " (str (byte without 4)) " vs " (str (byte with 4))))
          (need (fx= (len with) (fx+ (len without) 4)) "checksum trailer length")
          (need (equal (sub without 5 (len without)) (sub with 5 (len without))) "unchanged block bytes")
-         (need (equal s (want-ok (z/decompress without) "no checksum")) "decode without checksum")
-         (need (equal s (want-ok (z/decompress with) "checksum")) "decode with checksum"))))
+         (need (equal s (want-ok (zd/decompress without) "no checksum")) "decode without checksum")
+         (need (equal s (want-ok (zd/decompress with) "checksum")) "decode with checksum"))))
 
 ;; Checks deterministic output at every worker count and decodes both sequentially and in parallel.
 (def- par-threads ((s str) (wire str) (fsz i64) (lv i64) (counts (list i64))) -> bool
   (if (null counts) t
     (let* ((n (car counts)) (got (want-ok (z/zstd-compress-opts-par s lv fsz n) "parallel encode")))
       (and (need (equal wire got) (cat "parallel bytes T" (str n)))
-           (need (equal s (want-ok (z/zstd-decompress-par got n) "parallel decode")) "parallel round trip")
+           (need (equal s (want-ok (zd/zstd-decompress-par got n) "parallel decode")) "parallel round trip")
            (par-threads s wire fsz lv (cdr counts))))))
 
 ;; Checks each selected level using T=1 as a reference for T=2,4,8, including worker spans with multiple frames.
 (def- par-levels ((s str) (fsz i64) (levels (list i64))) -> bool
   (if (null levels) t
     (let* ((lv (car levels)) (f (want-ok (z/zstd-compress-opts-par s lv fsz 1) "sequential frames")))
-      (and (need (equal s (want-ok (z/decompress f) "sequential frames")) "frame concatenation")
+      (and (need (equal s (want-ok (zd/decompress f) "sequential frames")) "frame concatenation")
            (par-threads s f fsz lv (list 2 4 8)) (par-levels s fsz (cdr levels))))))
 
 ;; Checks exact public parameter errors for the multi-frame encoder.
@@ -243,7 +244,7 @@
 
 ;; Rejects arbitrary malformed input without accepting incorrect output from a damaged real frame.
 (def- rejected-or-exact ((wire str) (s str)) -> bool
-  (match (z/decompress-limits wire (len s) 8388608) ((r/Err _) t) ((r/Ok p) (equal p s))))
+  (match (zd/decompress-limits wire (len s) 8388608) ((r/Err _) t) ((r/Ok p) (equal p s))))
 
 ;; Exercises every single-bit flip of a checksummed frame, and every nonempty truncation.
 (def- damage ((wire str) (s str) (i i64)) -> bool
@@ -263,9 +264,9 @@
 ;; Detects accidental window and total-output limit bypasses on a tiny, high-expansion input.
 (def- bomb () -> bool
   (let* ((s (payload 1 262145 10)) (f (want-ok (z/compress s) "bomb fixture")))
-    (and (need (want-err (z/decompress-limits f (fx- (len s) 1) 8388608) "compression: output exceeds limit") "output cap")
+    (and (need (want-err (zd/decompress-limits f (fx- (len s) 1) 8388608) "compression: output exceeds limit") "output cap")
          (need (rejected-or-exact f s) "full output cap")
-         (need (want-err (z/zstd-decompress-opts-par f 100 8388608 4) "compression: output exceeds limit") "parallel output cap"))))
+         (need (want-err (zd/zstd-decompress-opts-par f 100 8388608 4) "compression: output exceeds limit") "parallel output cap"))))
 
 ;; Keeps specialized compressor scratch vectors affine across calls without packaging them in a tuple.
 (z/def-comp-runner spin ((s str) (i i64)) -> i64
@@ -320,15 +321,15 @@
 
 ;; Checks an externally emitted frame without exposing file I/O to the pure test module.
 (def oracle-decode ((wire str) (expected str)) -> str
-  (if (need (equal expected (want-ok (z/decompress wire) "oracle decoder")) "reference output") "ZSTD_ORACLE_OK" "FAIL"))
+  (if (need (equal expected (want-ok (zd/decompress wire) "oracle decoder")) "reference output") "ZSTD_ORACLE_OK" "FAIL"))
 
 ;; Noise that occurs twice, 200,000 bytes apart, and noise with a period of 5,000 bytes. No byte of it compresses alone, so
 ;; a matcher that skips noise too quickly finds neither. The size must stay near that of the first copy.
 (def- repeated-noise ((x z/CCtx) (lv i64)) -> z/CCtx
   (if (fx> lv 19) x
     (let* ((a (payload 0 200000 4242)) (s (cat a a)) (q (b/repeat-pattern (sub a 0 5000) 300000))
-           ((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv)) (n (z/cctx-compressed-len x1)) (ok1 (equal (want-ok (z/decompress (ctx-str x1)) "twice") s))
-           ((x2 z/CCtx) (z/compress-into-cctx! x1 q 0 (len q) lv)) (k (z/cctx-compressed-len x2)) (ok2 (equal (want-ok (z/decompress (ctx-str x2)) "period") q)))
+           ((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv)) (n (z/cctx-compressed-len x1)) (ok1 (equal (want-ok (zd/decompress (ctx-str x1)) "twice") s))
+           ((x2 z/CCtx) (z/compress-into-cctx! x1 q 0 (len q) lv)) (k (z/cctx-compressed-len x2)) (ok2 (equal (want-ok (zd/decompress (ctx-str x2)) "period") q)))
       (if (need (and ok1 ok2 (fx< n 240000) (fx< k 12000)) (cat "repeated noise L" (str lv) ": " (str n) " and " (str k))) (repeated-noise x2 (fx+ lv 1))
         (error "repeated noise")))))
 
