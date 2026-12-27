@@ -182,7 +182,7 @@ AlienDB Mobile ships four opt-in compile profiles (`lib/db_mobile/profile_{local
 - **`search`** (ABI level `2`; `624.2 KiB` raw / **`242.0 KiB` `gzip -9`** on `wasm32 -O1`; **`557.5 KiB`** `.text+.data` `gzip -9` on `aarch64`):
   - Everything in `core`, plus Unicode normalization, unboxed CSR `CompactSeg` BM25 instant prefix search, zero-copy `ext-bytes` paired `ADMF`/`ADMD` segments (`SegMapped`), and the 64 KiB keystroke prefix cache.
 - **`full`** (ABI level `3`; `776.0 KiB` raw / **`301.0 KiB` `gzip -9`** on `wasm32 -O1`; **`680.2 KiB`** `.text+.data` `gzip -9` on `aarch64`):
-  - Everything in `search`, plus the local HNSW vector index sidecar ([`db_mobile.vector`](../lib/db_mobile/vector.aln)), persistent `ADMH v1` HNSW snapshots ([`db_mobile.vector_seg`](../lib/db_mobile/vector_seg.aln)), and Reciprocal Rank Fusion (RRF) hybrid search.
+  - Everything in `search`, plus the local HNSW vector index sidecar ([`db_mobile.vector`](../lib/db_mobile/vector_mods/vector.aln)), persistent `ADMH v1` HNSW snapshots ([`db_mobile.vector_seg`](../lib/db_mobile/vector_mods/vector_seg.aln)), and Reciprocal Rank Fusion (RRF) hybrid search.
 - **`seal` add-on (`ADME v1`)**:
   - Opt-in authenticated encryption wired end-to-end across C11
     (`adm_db_{create,open,sync_step,sync_pass}_sealed`, `adm_db_sync_{seal,open}`), Swift (`createSealed`,
@@ -514,7 +514,7 @@ were looked at.
 
 ### 3.7 Pure Alien Usage
 
-Use [`db_mobile.hybrid_search`](../lib/db_mobile/hybrid_search.aln) to reconcile immediate local results with a remote
+Use [`db_mobile.hybrid_search`](../lib/db_mobile/search_mods/hybrid_search.aln) to reconcile immediate local results with a remote
 page. Give every request a fresh epoch. On completion, pass `hybrid-merge-held` the current local hits and the keys of
 all writes the reply might predate: unsynced edits, deletes, and writes acknowledged after the request was sent. A stale
 ticket returns `nil`.
@@ -525,7 +525,7 @@ against writes since the original request, not the next page's request. Page loc
 display can cut off even an acknowledged local row. See the
 [executable examples](../tests/db_mobile/query/hybrid_search_test.aln).
 
-Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_full.aln) directly with `--lib-dir lib`:
+Inside Alien programs, import [`db_mobile.search`](../lib/db_mobile/search_mods/search.aln), [`db_mobile.engine`](../lib/db_mobile/engine.aln), [`db_mobile.sync`](../lib/db_mobile/sync.aln), or [`db_mobile.step_full`](../lib/db_mobile/step_full.aln) directly with `--lib-dir lib`:
 
 ```lisp
 (import db_mobile.search :as srch)
@@ -548,7 +548,7 @@ import db.types as dbt;
 
 #### Applying a schema migration plan
 
-During writable open, call `migrate-apply-plan-resumable` from [`db_mobile.sql_migrate`](../lib/db_mobile/sql_migrate.aln)
+During writable open, call `migrate-apply-plan-resumable` from [`db_mobile.sql_migrate`](../lib/db_mobile/misc_mods/sql_migrate.aln)
 and match the successful outcome.
 
 - `MigPlanComplete(result)` means every step is complete. Append and durably flush
@@ -583,7 +583,7 @@ Who may write that checkpoint depends on the database:
 - **`search`:** also search indexes. It refuses vector structures.
 - **`full`:** every database. Sealed databases need the seal add-on in addition.
 - **Engine-level code** (an Alien program that imports [`db_mobile.engine`](../lib/db_mobile/engine.aln) or
-  [`db_mobile.sim`](../lib/db_mobile/sim.aln) directly) knows rows, not sync registers or indexes. On a database that has
+  [`db_mobile.sim`](../lib/db_mobile/misc_mods/sim.aln) directly) knows rows, not sync registers or indexes. On a database that has
   such state:
   - It can read, write local tables and add columns.
   - It cannot write a checkpoint, nor rows of a synced table once sync state exists. With search or vector entries it

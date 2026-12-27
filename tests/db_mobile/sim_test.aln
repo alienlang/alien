@@ -1,4 +1,4 @@
-;;; End-to-end pure Wave 1 crash-injected integration tests for lib/db_mobile/sim.aln:
+;;; End-to-end pure Wave 1 crash-injected integration tests for lib/db_mobile/misc_mods/sim.aln:
 ;;; 1. Full/normal/none modes, lost writeback, process-crash read-only non-confirmation of unflushed tail,
 ;;;    do-append=nil, torn frames, and zero durable-layer/flush writes in DUR-MODE-NONE.
 ;;; 2. Mid-checkpoint & interrupted-rotation crashes (both chk arms asserted), obsolete cleanup (inspectsummary,

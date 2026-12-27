@@ -10,7 +10,7 @@ from FDLIBM (SunPro / Sun Microsystems, Inc.), including `exp`, `log`, `sin`,
 - `lib/audio_rt/opus_mods/opus_celt_tables.aln`
 - `lib/num/autodiff.aln`
 - `lib/num/autodiff_rev.aln`
-- `lib/db_mobile/search_norm.aln`
+- `lib/db_mobile/search_mods/search_norm.aln`
 - `lib/num/dsp_core.aln`
 - `lib/f32_math.aln`
 - `lib/math_tabs.aln`

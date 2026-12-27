@@ -1,4 +1,4 @@
-;;; Comprehensive verification suite for lib/db_mobile/search_seg.aln (ADMF v1 + ADMD v1 + zero-copy views):
+;;; Comprehensive verification suite for lib/db_mobile/search_mods/search_seg.aln (ADMF v1 + ADMD v1 + zero-copy views):
 ;;; Group 1: ADMF v1 round-trip, empty-term/16-field/i61-extreme/UTF-8 multi-block encoding, & ADMS envelopes.
 ;;; Group 2: Zero-copy in-place SearchSegView lookups (pk->ord, doc-at, term, prefix-range, postings, pref12).
 ;;; Group 3: ADMD v1 deletion bitmaps, per-term adjustments, attach, live-df, and 0/partial/all deletes.

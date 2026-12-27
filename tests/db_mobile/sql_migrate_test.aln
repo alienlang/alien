@@ -1,4 +1,4 @@
-;;; Pure unit tests for lib/db_mobile/sql_migrate.aln (declarative versioned schema migration runner,
+;;; Pure unit tests for lib/db_mobile/misc_mods/sql_migrate.aln (declarative versioned schema migration runner,
 ;;; multi-table hash INNER EQUI-JOIN, multi-column GROUP BY, and lightweight SQL query adapter).
 ;;; Pure (--caps none --strict-types). Runs natively (-O2) AND on wasm32-wasi under Node.js.
 

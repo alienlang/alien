@@ -1,4 +1,4 @@
-;;; Pure tests + independent brute-force bit-identical BM25 oracle for lib/db_mobile/search.aln (section 7.7):
+;;; Pure tests + independent brute-force bit-identical BM25 oracle for lib/db_mobile/search_mods/search.aln (section 7.7):
 ;;; 1. Definition/arg/UTF-8/unavailable validation, empty queries, exact multi-field BM25 bit-for-bit equality
 ;;;    vs independent brute-force oracle, fold-v1 ligatures, combining marks, multi-byte UTF-8 (Greek & CJK)
 ;;;    1/2/3-cp prefixes, weight 0.0 & 1000.0, all-NULL docs (avglen=0), and high-token norm quantization.
