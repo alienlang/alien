@@ -1,6 +1,6 @@
 ;;; lib/touch/ambp_stream.aln -- Wave 12C Pure-Alien Mirror:
 ;;;   1. Fail-Closed Multi-Chunk AMBP Streaming Envelope (AMBS v2, CONTINUES)
-;;;   2. Compact Read-Only AOT Source-Location Line Map (O(log N) lookup)
+;;;   2. Compact Read-Only AOT Source-Location Line Map
 ;;; 100% pure (--caps none), --strict-types, 0 !dyn, bit-exact with ext/touch/core/am_ambp_stream.c.
 
 (module touch.ambp_stream
@@ -72,26 +72,23 @@
        (if (and (fx>= chunk-idx 0) (fx> total-chunks 0) (fx< chunk-idx (fx- total-chunks 1)))
          (AMBS-FLAG-CONTINUES) 0)))
 
+  ;; Check the flag and index invariants before testing the continuation bit.
   (def ambs-validate-chunk ((c AmbsChunk)) -> bool
     (let* ((fl (ambschunk-flags c))
            (idx (ambschunk-chunk-idx c))
            (tot (ambschunk-total-chunks c))
-           (ops (ambschunk-op-count c))
-           (pb (ambschunk-payload-bytes c))
-           (has-cont (not (= (fxand fl (AMBS-FLAG-CONTINUES)) 0)))
-           (exp-cont (and (fx>= idx 0) (fx> tot 0) (fx< idx (fx- tot 1))))
-           (has-rst (not (= (fxand fl (AMBS-FLAG-FULL-RESET)) 0))))
+           (ops (ambschunk-op-count c)))
       (and (>= fl 0)
-           (= (fxand fl (AMBS-FLAG-MASK)) fl)
+           (<= fl (AMBS-FLAG-MASK))
            (> tot 0)
            (<= tot (AM-AMBS-MAX-CHUNKS))
            (>= idx 0)
            (< idx tot)
-           (equal has-cont exp-cont)
-           (or (not has-rst) (= idx 0))
+           (equal (>= fl (AMBS-FLAG-CONTINUES)) (fx< (fx+ idx 1) tot))
+           (or (= (fxand fl (AMBS-FLAG-FULL-RESET)) 0) (= idx 0))
            (>= ops 0)
            (<= ops (AM-MAX-PATCH-OPS))
-           (>= pb 0))))
+           (>= (ambschunk-payload-bytes c) 0))))
 
   (def ambs-reader-init ((dst-cap i64)) -> AmbsReader
     (make-ambsreader 0 (if (< dst-cap 0) 0 dst-cap) 0 0 0 0 0 nil nil nil nil))
@@ -101,40 +98,40 @@
                      0 (ambsreader-expected-idx r) (ambsreader-total-chunks r)
                      (ambsreader-started r) nil t (ambsreader-full-reset r)))
 
+  ;; Check remaining capacity before adding the incoming byte and operation counts.
   (def ambs-reader-feed ((r AmbsReader) (c AmbsChunk)) -> AmbsReader
-    (cond
-      ((or (ambsreader-aborted r) (ambsreader-complete r)) (ambs-abort r))
-      ((or (fx< (ambsreader-dst-cap r) 0) (fx< (ambsreader-dst-used r) 0)
-           (fx> (ambsreader-dst-used r) (ambsreader-dst-cap r))
-           (fx< (ambsreader-total-ops r) 0) (fx> (ambsreader-total-ops r) (AM-MAX-PATCH-OPS)))
-       (ambs-abort r))
-      ((not (ambs-validate-chunk c)) (ambs-abort r))
-      (t
-       (let* ((started (ambsreader-started r))
-              (idx (ambschunk-chunk-idx c))
-              (tot (ambschunk-total-chunks c))
-              (ep (ambschunk-view-epoch c))
-              (sq (ambschunk-frame-seq c))
-              (ops (ambschunk-op-count c))
-              (pb (ambschunk-payload-bytes c))
-              (seq-ok (if (not started)
-                        (= idx 0)
-                        (and (= idx (ambsreader-expected-idx r))
-                             (= tot (ambsreader-total-chunks r))
-                             (= ep (ambsreader-view-epoch r))
-                             (= sq (ambsreader-frame-seq r)))))
-              (ops-ok (<= ops (fx- (AM-MAX-PATCH-OPS) (ambsreader-total-ops r))))
-              (cap-ok (<= pb (fx- (ambsreader-dst-cap r) (ambsreader-dst-used r)))))
-         (if (not (and seq-ok ops-ok cap-ok))
-           (ambs-abort r)
-           (let* ((new-used (fx+ (ambsreader-dst-used r) pb))
-                  (new-ops (fx+ (ambsreader-total-ops r) ops))
-                  (new-exp (fx+ (ambsreader-expected-idx r) 1))
-                  (done (= new-exp tot))
-                  (rst (if started
-                         (ambsreader-full-reset r)
-                         (not (= (fxand (ambschunk-flags c) (AMBS-FLAG-FULL-RESET)) 0)))))
-             (make-ambsreader new-used (ambsreader-dst-cap r) ep sq new-ops new-exp tot t done nil rst)))))))
+    (let ((cap (ambsreader-dst-cap r))
+          (used (ambsreader-dst-used r))
+          (prior-ops (ambsreader-total-ops r)))
+      (cond
+        ((or (ambsreader-aborted r) (ambsreader-complete r)) (ambs-abort r))
+        ((or (fx< cap 0) (fx< used 0) (fx> used cap)
+             (fx< prior-ops 0) (fx> prior-ops (AM-MAX-PATCH-OPS)))
+         (ambs-abort r))
+        ((not (ambs-validate-chunk c)) (ambs-abort r))
+        (t
+         (let* ((started (ambsreader-started r))
+                (expected (ambsreader-expected-idx r))
+                (idx (ambschunk-chunk-idx c))
+                (tot (ambschunk-total-chunks c))
+                (ep (ambschunk-view-epoch c))
+                (sq (ambschunk-frame-seq c))
+                (ops (ambschunk-op-count c))
+                (pb (ambschunk-payload-bytes c))
+                (seq-ok (if started
+                          (and (= idx expected)
+                               (= tot (ambsreader-total-chunks r))
+                               (= ep (ambsreader-view-epoch r))
+                               (= sq (ambsreader-frame-seq r)))
+                          (= idx 0))))
+           (if (and seq-ok (<= ops (fx- (AM-MAX-PATCH-OPS) prior-ops)) (<= pb (fx- cap used)))
+             (let* ((new-exp (fx+ expected 1))
+                    (rst (if started
+                           (ambsreader-full-reset r)
+                           (not (= (fxand (ambschunk-flags c) (AMBS-FLAG-FULL-RESET)) 0)))))
+               (make-ambsreader (fx+ used pb) cap ep sq (fx+ prior-ops ops) new-exp tot
+                                t (= new-exp tot) nil rst))
+             (ambs-abort r)))))))
 
   (def ambs-reader-complete? ((r AmbsReader)) -> bool
     (and (ambsreader-complete r) (not (ambsreader-aborted r))))
@@ -146,21 +143,18 @@
     (LineNone)
     (LineHit (entry AotLineEntry)))
 
-  ;; Exact upper-bound lookup over any list of AotLineEntry (matches Lean 4 w26LookupLine and C on sorted maps).
+  ;; Scan any ordering, retaining the last matching entry at the greatest eligible offset.
   (def- aot-lookup-loop ((entries (list AotLineEntry)) (fn-id i64) (pc i64)
-                         (best AotLineHit)) -> AotLineHit
+                         (best (? AotLineEntry)) (best-pc i64)) -> AotLineHit
     (if (null entries)
-      best
+      (if (null best) (LineNone) (LineHit best))
       (let* ((e (car entries))
-             (next-best (if (and (= (aotlineentry-fn-id e) fn-id)
-                                 (<= (aotlineentry-pc-offset e) pc))
-                          (match best
-                            ((LineNone) (LineHit e))
-                            ((LineHit b) (if (<= (aotlineentry-pc-offset b) (aotlineentry-pc-offset e))
-                                           (LineHit e)
-                                           best)))
-                          best)))
-        (aot-lookup-loop (cdr entries) fn-id pc next-best))))
+             (offset (aotlineentry-pc-offset e)))
+        (if (and (= (aotlineentry-fn-id e) fn-id) (<= offset pc)
+                 (or (null best) (<= best-pc offset)))
+          (aot-lookup-loop (cdr entries) fn-id pc e offset)
+          (aot-lookup-loop (cdr entries) fn-id pc best best-pc)))))
 
+  ;; Find the source location for the closest preceding instruction in a function.
   (def aot-lookup-line ((entries (list AotLineEntry)) (fn-id i64) (pc i64)) -> AotLineHit
-    (aot-lookup-loop entries fn-id pc (LineNone))))
+    (aot-lookup-loop entries fn-id pc nil 0)))

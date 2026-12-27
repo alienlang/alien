@@ -55,25 +55,36 @@
            (lc (bytes-byte (if (< lo 10) (+ 48 lo) (+ 87 lo)))))
       (cat "0x" hc lc)))
 
+  ;; Append one lowercase 0xHH literal in a single buffer write.
+  (def- push-hex! ((sb !strbuf) (b i64)) -> !strbuf
+    (let* ((lo (fxand b 15))
+           (hi (fxand (fxshr b 4) 15))
+           (hc (fx+ hi (if (fx< hi 10) 48 87)))
+           (lc (fx+ lo (if (fx< lo 10) 48 87))))
+      (strbuf-push-u32! sb (fxor 30768 (fxor (fxshl hc 16) (fxshl lc 24))))))
+
   ;; Emit a comma-joined C byte-array initializer with up to 16 bytes per line.
-  (def emit-byte-array-loop ((s str) (i i64) (n i64) (col i64) (acc (list str))) -> str
+  (def- emit-byte-array-sb ((s str) (i i64) (n i64) (col i64) (sb !strbuf)) -> str
     (if (>= i n)
-      (join (reverse acc) "" nil)
-      (let* ((b (byte s i))
-             (sep (cond ((= i 0) "    ")
+      (strbuf-to-str sb)
+      (let* ((sep (cond ((= i 0) "    ")
                         ((= col 0) ",\n    ")
                         (t ", ")))
-             (hex (byte-hex b))
              (col1 (+ col 1))
              (col2 (if (>= col1 16) 0 col1)))
-        (emit-byte-array-loop s (+ i 1) n col2 (cons (cat sep hex) acc)))))
+        (emit-byte-array-sb s (+ i 1) n col2
+                            (push-hex! (strbuf-push-str! sb sep) (byte s i))))))
+
+  ;; Start the buffer with any initializer fragments already accumulated by the caller.
+  (def emit-byte-array-loop ((s str) (i i64) (n i64) (col i64) (acc (list str))) -> str
+    (emit-byte-array-sb s i n col (strbuf-push-str! (strbuf-new 0) (bytes-concat (reverse acc)))))
 
   ;; Emit a C initializer body for a static const uint8_t array holding exact bytes of s.
   (def emit-byte-array ((s str)) -> str
     (let ((n (len s)))
       (if (= n 0)
         "    0"
-        (emit-byte-array-loop s 0 n 0 nil))))
+        (emit-byte-array-sb s 0 n 0 (strbuf-new n)))))
 
   ;; Mangle one Alien identifier byte into its injective C-identifier encoding:
   ;;   [A-Za-z0-9]  -> byte passed through unchanged
@@ -85,7 +96,7 @@
   ;; duplicate-declaration C compile error (Opus M-2).
   (def mangle-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (>= i n)
-      (join (reverse acc) "" nil)
+      (bytes-concat (reverse acc))
       (let* ((b (byte s i))
              (ch (cond
                    ((or (and (>= b 97) (<= b 122))
@@ -103,7 +114,7 @@
   ;; comment however the MIR was built (R15 C-1).
   (def c-comment-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
     (if (>= i n)
-      (join (reverse acc) "" nil)
+      (bytes-concat (reverse acc))
       (let* ((b (byte s i))
              (ok (or (and (>= b 97) (<= b 122))
                      (and (>= b 65) (<= b 90))
@@ -197,7 +208,7 @@
   ;; Indentation string for current depth.
   (def indent-str ((n i64) (acc (list str))) -> str
     (if (<= n 0)
-      (join (reverse acc) "" nil)
+      (bytes-concat (reverse acc))
       (indent-str (- n 1) (cons "    " acc))))
 
   ;; Push one C statement line (already punctuated) onto the state in order.

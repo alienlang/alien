@@ -173,8 +173,16 @@
   (def emit-w ((st FnEmit) (w i64)) -> FnEmit
     (upd-fe st words-rev (cons w (fnemit-words-rev st)) wlen (+ (fnemit-wlen st) 1)))
 
+  ;; Reverse incoming words onto the pending instruction list before rebuilding the emitter state.
+  (def- emit-ws-loop ((st FnEmit) (ws (list i64)) (rev (list i64)) (n i64)) -> FnEmit
+    (if (null ws)
+      (upd-fe st words-rev rev wlen n)
+      (emit-ws-loop st (cdr ws) (cons (car ws) rev) (+ n 1))))
+
+  ;; Append an instruction sequence in its original order.
   (def emit-ws ((st FnEmit) (ws (list i64))) -> FnEmit
-    (if (null ws) st (emit-ws (emit-w st (car ws)) (cdr ws))))
+    (if (null ws) st
+      (emit-ws-loop st ws (fnemit-words-rev st) (fnemit-wlen st))))
 
   (def emit-imm64 ((st FnEmit) (rd i64) (v i64)) -> FnEmit
     (emit-ws st (enc/encode-imm64-words rd v)))
@@ -192,9 +200,10 @@
   (def bind-lbl ((st FnEmit) (lbl i64)) -> FnEmit
     (fnemit-with-labels st (put (fnemit-labels st) lbl (fnemit-wlen st))))
 
+  ;; Record a local fixup and reserve its instruction slot in one state update.
   (def emit-lfix ((st FnEmit) (fx LocalFixup)) -> FnEmit
-    (let ((st1 (emit-w st (enc/ins-nop))))
-      (fnemit-with-lfix st1 (cons fx (fnemit-lfix st1)))))
+    (upd-fe st words-rev (cons (enc/ins-nop) (fnemit-words-rev st))
+            wlen (+ (fnemit-wlen st) 1) lfix (cons fx (fnemit-lfix st))))
 
   (def emit-b ((st FnEmit) (lbl i64)) -> FnEmit
     (emit-lfix st (FixB (fnemit-wlen st) lbl)))
@@ -325,10 +334,12 @@
            (s2 (push-treloc s1 (TRCallExt off (cdr ir)))))
       (emit-w s2 (enc/ins-bl 0))))
 
+  ;; Reserve the branch-and-link slot and record its target in one state update.
   (def emit-call-fn ((st FnEmit) (fn-idx i64)) -> FnEmit
-    (let* ((fx (make-fncallfixup (fnemit-wlen st) fn-idx))
-           (s1 (emit-w st (enc/ins-bl 0))))
-      (fnemit-with-fcalls s1 (cons fx (fnemit-fcalls s1)))))
+    (let* ((n (fnemit-wlen st))
+           (fix (make-fncallfixup n fn-idx)))
+      (upd-fe st words-rev (cons (enc/ins-bl 0) (fnemit-words-rev st))
+              wlen (+ n 1) fcalls (cons fix (fnemit-fcalls st)))))
 
   ;; Error checks: 1-insn TBZ for allocating C calls (returns AM_NIL=1 on err),
   ;; 1-insn CBNZ w1 for internal calls & stubs, 2-insn *err load fallback.

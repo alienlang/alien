@@ -266,18 +266,16 @@
                               (env (list (pair str em/VarLoc)))
                               (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (low-map (lower-expr e env st nil)
-             (lambda ((s1 em/FnEmit)) -> em/FnEmit
-               (em/emit-bcond (emit-cmp-i59-imm (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? e)) v)
-                              (enc/cc-invert cc) false-lbl))))
+             s1 (em/emit-bcond (emit-cmp-i59-imm (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? e)) v)
+                              (enc/cc-invert cc) false-lbl)))
 
   ;; Lower two compare operands into (x1, x0), check fixnum tags, and branch if comparison is falsy.
   (def- lower-branch-cmp-pair ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
                                (env (list (pair str em/VarLoc)))
                                (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (low-map (lower-pair-x1-x0 l r env st)
-             (lambda ((s1 em/FnEmit)) -> em/FnEmit
-               (let ((s4 (emit-check-fixnum-pair s1 (opt/expr-is-known-fixnum? l) (opt/expr-is-known-fixnum? r))))
-                 (em/emit-bcond (em/emit-w s4 (enc/ins-cmp-reg 1 0)) (enc/cc-invert cc) false-lbl)))))
+             s1 (let ((s4 (emit-check-fixnum-pair s1 (opt/expr-is-known-fixnum? l) (opt/expr-is-known-fixnum? r))))
+                 (em/emit-bcond (em/emit-w s4 (enc/ins-cmp-reg 1 0)) (enc/cc-invert cc) false-lbl))))
 
   ;; Lower comparison condition in branch position, using small-immediate fast paths when available.
   (def- lower-branch-cmp-falsy ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
@@ -297,20 +295,19 @@
   ;; Fallback branch-on-falsy lowering evaluating ce into x0 then branching on AM_NIL/AM_FALSE.
   (def- lower-branch-falsy-gen ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
                                 (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (low-map (lower-expr ce env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (em/emit-br-falsy s1 false-lbl))))
+    (low-map (lower-expr ce env st nil) s1 (em/emit-br-falsy s1 false-lbl)))
 
   ;; Fused conditional branch: jump directly to false-lbl if cond expression is falsy.
   (def- lower-branch-falsy ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
                             (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (match ce
       ((fe/MENot inner)
-       (low-map (lower-expr inner env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (em/emit-br-truthy s1 false-lbl))))
+       (low-map (lower-expr inner env st nil) s1 (em/emit-br-truthy s1 false-lbl)))
       ((fe/MEAnd es) (lower-branch-falsy-and es env st false-lbl))
       ((fe/MEStrOp op args)
        (if (equal op "eq")
          (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                    (em/emit-cbz (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ))) 0 nil false-lbl)))
+                  s1 (em/emit-cbz (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ))) 0 nil false-lbl))
          (lower-branch-falsy-gen ce env st false-lbl)))
       ((fe/MEBinOp op l r)
        (let ((cc (cmp-op-cc op)))
@@ -323,13 +320,12 @@
                 (or (equal op "nilp") (equal op "intp") (equal op "strp")
                     (equal op "vecp") (equal op "structp") (equal op "pairp")))
          (low-map (lower-expr (car args) env st nil)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                    (if (equal op "nilp")
+                  s1 (if (equal op "nilp")
                       (em/emit-bcond (em/emit-w s1 (enc/ins-cmp-imm 0 1)) (enc/cc-ne) false-lbl)
                       (let ((tag (cond ((equal op "intp") 0) ((equal op "strp") 2)
                                        ((equal op "vecp") 3) ((equal op "structp") 4) (t 6))))
                         (em/emit-bcond (em/emit-w (em/emit-w s1 (enc/ins-and-7 9 0)) (enc/ins-cmp-imm 9 tag))
-                                       (enc/cc-ne) false-lbl)))))
+                                       (enc/cc-ne) false-lbl))))
          (lower-branch-falsy-gen ce env st false-lbl)))
       (_ (lower-branch-falsy-gen ce env st false-lbl))))
 
@@ -346,12 +342,11 @@
   (def- emit-eq-const-falsy ((e fe/MirExpr) (v i64) (env (list (pair str em/VarLoc)))
                              (st em/FnEmit) (false-lbl i64)) -> em/LowRes
     (low-map (lower-expr e env st nil)
-             (lambda ((s1 em/FnEmit)) -> em/FnEmit
-               (let ((s1w (em/emit-charge-work1 s1)))
+             s1 (let ((s1w (em/emit-charge-work1 s1)))
                  (if (and (>= v -511) (<= v 511))
                    (em/emit-bcond (emit-cmp-i59-imm s1w v) (enc/cc-ne) false-lbl)
                    (em/emit-bcond (em/emit-w (em/emit-fixnum s1w 9 v) (enc/ins-cmp-reg 0 9))
-                                  (enc/cc-ne) false-lbl))))))
+                                  (enc/cc-ne) false-lbl)))))
 
   ;; Fast fused branch for (= l r): constant-fixnum path charges 1 work unit inline;
   ;; general path delegates to leaf-metered STUB-VAL-EQ (12-insn ARM64 leaf for immediates/identity).
@@ -721,9 +716,12 @@
            (s3 (em/emit-w s2 (enc/ins-cset 0 (enc/cc-eq)))))
       (em/emit-bool-box s3)))
 
-  ;; Map a pure FnEmit transition over a LowRes without duplicating LowErr propagation.
-  (def- low-map ((r em/LowRes) (f (fn (em/FnEmit) em/FnEmit))) -> em/LowRes
-    (match r ((em/LowErr c m) (em/LowErr c m)) ((em/LowOk s1) (em/LowOk (funcall f s1)))))
+  ;; Apply an emitter expression to successful lowering without allocating a closure.
+  (defmacro low-map (result state body)
+    `(let ((result# ,result))
+       (match result#
+         ((em/LowOk ,state) (em/LowOk ,body))
+         (_ result#))))
 
   ;; Finish a stub call with either emit-err-w1 (tbz-bit <= 0) or emit-err-tbz.
   (def- emit-stub-err ((st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/FnEmit
@@ -733,20 +731,19 @@
   ;; Lower one operand into x0 and invoke a runtime stub with error checking.
   (def- low-stub-1 ((e fe/MirExpr) (env (list (pair str em/VarLoc)))
                     (st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/LowRes
-    (low-map (lower-expr e env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err s1 sid tbz-bit))))
+    (low-map (lower-expr e env st nil) s1 (emit-stub-err s1 sid tbz-bit)))
 
   ;; Lower two operands into (x1, x0) and invoke a runtime stub with error checking.
   (def- low-stub-2 ((a fe/MirExpr) (b fe/MirExpr) (env (list (pair str em/VarLoc)))
                     (st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/LowRes
-    (low-map (lower-pair-x1-x0 a b env st) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err s1 sid tbz-bit))))
+    (low-map (lower-pair-x1-x0 a b env st) s1 (emit-stub-err s1 sid tbz-bit)))
 
   ;; Lower immediate add/sub (+/- v, |v| <= 511) on one operand, preserving exact eff-sub sign.
   (def- low-addsub-imm ((e fe/MirExpr) (v i64) (is-sub bool)
                         (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (low-map (lower-expr e env st nil)
-             (lambda ((s1 em/FnEmit)) -> em/FnEmit
-               (emit-inline-addsub-imm s1 (if (>= v 0) is-sub (not is-sub))
-                                       (if (>= v 0) v (- 0 v)) (opt/expr-is-known-fixnum? e)))))
+             s1 (emit-inline-addsub-imm s1 (if (>= v 0) is-sub (not is-sub))
+                                       (if (>= v 0) v (- 0 v)) (opt/expr-is-known-fixnum? e))))
 
   ;; Lower constant multiply (pow2 shift 1..4 or small signed const |v| <= 32767) on one operand.
   (def- low-mul-const ((e fe/MirExpr) (v i64) (op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
@@ -755,10 +752,10 @@
       (cond
         ((and (>= k 1) (<= k 4))
          (low-map (lower-expr e env st nil)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-mul-pow2 s1 k (opt/expr-is-known-fixnum? e)))))
+                  s1 (emit-inline-mul-pow2 s1 k (opt/expr-is-known-fixnum? e))))
         ((and (>= v -32767) (<= v 32767))
          (low-map (lower-expr e env st nil)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-mul-const s1 v (opt/expr-is-known-fixnum? e)))))
+                  s1 (emit-inline-mul-const s1 v (opt/expr-is-known-fixnum? e))))
         (t (lower-binop-pair op lhs rhs env st)))))
 
   ;; Return immediate i59 integer v when e is MEInt in [-511, 511], else -1000 sentinel.
@@ -783,22 +780,22 @@
            ((fe/MEInt v)
             (if (and (>= v -511) (<= v 511))
               (low-map (lower-expr lhs env st nil)
-                       (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-cmp-imm s1 cmp-cc v (opt/expr-is-known-fixnum? lhs))))
+                       s1 (emit-inline-cmp-imm s1 cmp-cc v (opt/expr-is-known-fixnum? lhs)))
               (lower-binop-pair op lhs rhs env st)))
            (_ (let ((lv (small-imm511 lhs)))
                 (if (>= lv -511)
                   (low-map (lower-expr rhs env st nil)
-                           (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-cmp-imm s1 (cmp-cc-swap cmp-cc) lv (opt/expr-is-known-fixnum? rhs))))
+                           s1 (emit-inline-cmp-imm s1 (cmp-cc-swap cmp-cc) lv (opt/expr-is-known-fixnum? rhs)))
                   (lower-binop-pair op lhs rhs env st))))))
         ((equal op "=")
          (match rhs
            ((fe/MEInt v)
             (if (and (>= v -511) (<= v 511))
-              (low-map (lower-expr lhs env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-eq-imm s1 v)))
+              (low-map (lower-expr lhs env st nil) s1 (emit-inline-eq-imm s1 v))
               (lower-binop-pair op lhs rhs env st)))
            (_ (let ((lv (small-imm511 lhs)))
                 (if (>= lv -511)
-                  (low-map (lower-expr rhs env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-eq-imm s1 lv)))
+                  (low-map (lower-expr rhs env st nil) s1 (emit-inline-eq-imm s1 lv))
                   (lower-binop-pair op lhs rhs env st))))))
         ((equal op "*")
          (match rhs
@@ -813,7 +810,7 @@
            ((fe/MEInt k)
             (if (and (>= k 0) (<= k 58))
               (low-map (lower-expr lhs env st nil)
-                       (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-inline-shift-imm s1 op k (opt/expr-is-known-fixnum? lhs))))
+                       s1 (emit-inline-shift-imm s1 op k (opt/expr-is-known-fixnum? lhs)))
               (lower-binop-pair op lhs rhs env st)))
            (_ (lower-binop-pair op lhs rhs env st))))
         (t (lower-binop-pair op lhs rhs env st)))))
@@ -915,29 +912,25 @@
       ((equal op "cat") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-STR-CAT) 1))
       ((equal op "eq")
        (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (em/emit-bool-box (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ)))))))
+                s1 (em/emit-bool-box (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ))))))
       ((equal op "from-int")
        (low-map (lower-expr (car args) env st nil)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let* ((u2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
+                s1 (let* ((u2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
                          (u3 (em/emit-w u2 (enc/ins-asr3 1 0))))
-                    (emit-stub-err u3 (stubs/STUB-STR-FROM-INT) 1)))))
+                    (emit-stub-err u3 (stubs/STUB-STR-FROM-INT) 1))))
       ((equal op "byte-len") (low-stub-1 (car args) env st (stubs/STUB-STR-BYTE-LEN) 0))
       ((equal op "codepoints")
        (low-map (lower-expr (car args) env st nil)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let* ((t3 (em/emit-w (em/emit-w (em/emit-w s1 (enc/ins-mov 1 0)) (enc/ins-mov 0 19)) (enc/ins-mov 2 20)))
+                s1 (let* ((t3 (em/emit-w (em/emit-w (em/emit-w s1 (enc/ins-mov 1 0)) (enc/ins-mov 0 19)) (enc/ins-mov 2 20)))
                          (t5 (em/emit-err-check (em/emit-call-ext t3 "am_rt_str_codepoints"))))
-                    (em/emit-w t5 (enc/ins-lsl3 0 0))))))
+                    (em/emit-w t5 (enc/ins-lsl3 0 0)))))
       ((equal op "slice")
        (let* ((saved (em/fnemit-cur-slot st)) (ar (em/alloc-slots st 3)) (base (cdr ar)))
          (low-map (lower-into-slots args env (car ar) base)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                    (let* ((t4 (emit-load-slots-regs (em/emit-w s1 (enc/ins-mov 0 19)) base 1 0 3))
+                  s1 (let* ((t4 (emit-load-slots-regs (em/emit-w s1 (enc/ins-mov 0 19)) base 1 0 3))
                            (t7 (em/emit-br-trap-inv (em/emit-w (em/emit-w t4 (enc/ins-orr-reg 9 2 3)) (enc/ins-tst-7 9)) (enc/cc-ne)))
                            (t10 (em/emit-w (em/emit-w (em/emit-w t7 (enc/ins-asr3 2 2)) (enc/ins-asr3 3 3)) (enc/ins-mov 4 20))))
-                      (em/set-slot (em/emit-err-tbz (em/emit-call-ext t10 "am_rt_str_slice") 1) saved))))))
+                      (em/set-slot (em/emit-err-tbz (em/emit-call-ext t10 "am_rt_str_slice") 1) saved)))))
       (t (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported strop " op)))))
 
   ;; Emit an inline runtime tag predicate checking x0 and boxing AM_FALSE/AM_TRUE.
@@ -954,7 +947,7 @@
     (cond
       ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
            (equal op "strp") (equal op "intp") (equal op "structp"))
-       (low-map (lower-expr (car args) env st nil) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-tag-pred s1 op))))
+       (low-map (lower-expr (car args) env st nil) s1 (emit-tag-pred s1 op)))
       ((equal op "car") (low-stub-1 (car args) env st (stubs/STUB-CAR) 0))
       ((equal op "cdr") (low-stub-1 (car args) env st (stubs/STUB-CDR) 0))
       ((equal op "freeze") (low-stub-1 (car args) env st (stubs/STUB-FREEZE) 0))
@@ -964,10 +957,9 @@
       ((equal op "vec-get") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-VEC-GET) 0))
       ((equal op "make-effect")
        (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let ((t2 (if (opt/expr-is-known-fixnum? (car args)) s1
+                s1 (let ((t2 (if (opt/expr-is-known-fixnum? (car args)) s1
                               (em/emit-br-trap-inv (em/emit-w s1 (enc/ins-tst-7 1)) (enc/cc-ne)))))
-                    (emit-stub-err (em/emit-w t2 (enc/ins-asr3 1 1)) (stubs/STUB-MK-EFFECT) 2)))))
+                    (emit-stub-err (em/emit-w t2 (enc/ins-asr3 1 1)) (stubs/STUB-MK-EFFECT) 2))))
       ((and (equal op "vec") (> (len args) 0) (opt/all-const-amvals? args))
        (let* ((ir (em/pool-intern-kvec (em/fnemit-pool st) (opt/encode-kvec-bytes args)))
               (t1 (em/emit-imm64 (em/with-pool st (car ir)) 1 (cdr ir))))
@@ -977,21 +969,19 @@
       ((and (equal op "vec") (>= (len args) 3) (<= (len args) 6))
        (let ((sid (cond ((= (len args) 3) (stubs/STUB-MK-VEC3)) ((= (len args) 4) (stubs/STUB-MK-VEC4))
                         ((= (len args) 5) (stubs/STUB-MK-VEC5)) (t (stubs/STUB-MK-VEC6)))))
-         (low-map (lower-args-rev-regs args env st) (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err s1 sid 1)))))
+         (low-map (lower-args-rev-regs args env st) s1 (emit-stub-err s1 sid 1))))
       ((or (equal op "mob-min") (equal op "mob-max"))
        (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let* ((cc (if (equal op "mob-min") (enc/cc-lt) (enc/cc-gt)))
+                s1 (let* ((cc (if (equal op "mob-min") (enc/cc-lt) (enc/cc-gt)))
                          (t3 (emit-check-fixnum-pair s1 (opt/expr-is-known-fixnum? (car args))
                                                      (opt/expr-is-known-fixnum? (cadr args)))))
-                    (em/emit-w (em/emit-w t3 (enc/ins-cmp-reg 1 0)) (enc/ins-csel 0 1 0 cc))))))
+                    (em/emit-w (em/emit-w t3 (enc/ins-cmp-reg 1 0)) (enc/ins-csel 0 1 0 cc)))))
       ((equal op "mob-abs")
        (low-map (lower-expr (car args) env st nil)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let* ((t2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
+                s1 (let* ((t2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
                          (t5 (em/emit-w (em/emit-w (em/emit-w t2 (enc/ins-negs 9 0)) (enc/ins-cmp-imm 0 0))
                                         (enc/ins-csel 0 9 0 (enc/cc-lt)))))
-                    (emit-check-tagged-i59 t5 0 10)))))
+                    (emit-check-tagged-i59 t5 0 10))))
       (t
        (let* ((saved (em/fnemit-cur-slot st))
               (n (len args))
@@ -1311,40 +1301,36 @@
                 (em/LowOk (em/emit-err-tbz t6 2))))
              ((= n 1)
               (low-map (lower-expr (car args) env st nil)
-                       (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err (em/emit-imm64 s1 1 tag) (stubs/STUB-MK-STRUCT1) 2))))
+                       s1 (emit-stub-err (em/emit-imm64 s1 1 tag) (stubs/STUB-MK-STRUCT1) 2)))
              ((= n 2)
               (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                       (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err (em/emit-imm64 s1 2 tag) (stubs/STUB-MK-STRUCT2) 2))))
+                       s1 (emit-stub-err (em/emit-imm64 s1 2 tag) (stubs/STUB-MK-STRUCT2) 2)))
              ((and (>= n 3) (<= n 6))
               (let ((sid (cond ((= n 3) (stubs/STUB-MK-STRUCT3)) ((= n 4) (stubs/STUB-MK-STRUCT4))
                                ((= n 5) (stubs/STUB-MK-STRUCT5)) (t (stubs/STUB-MK-STRUCT6)))))
                 (low-map (lower-args-rev-regs args env st)
-                         (lambda ((s1 em/FnEmit)) -> em/FnEmit (emit-stub-err (em/emit-imm64 s1 n tag) sid 2)))))
+                         s1 (emit-stub-err (em/emit-imm64 s1 n tag) sid 2))))
              (t
               (let* ((saved (em/fnemit-cur-slot st)) (ar (em/alloc-slots st n)) (base (cdr ar)))
                 (low-map (lower-into-slots args env (car ar) base)
-                         (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                           (let* ((t2 (em/emit-imm64 s1 1 tag))
+                         s1 (let* ((t2 (em/emit-imm64 s1 1 tag))
                                   (t3 (if (= n 0) (em/emit-w t2 (enc/ins-movz 2 0 0)) (em/emit-slot-addr t2 2 base))))
-                             (em/set-slot (emit-stub-err (em/emit-imm64 t3 3 n) (stubs/STUB-MK-STRUCT) 2) saved))))))))))
+                             (em/set-slot (emit-stub-err (em/emit-imm64 t3 3 n) (stubs/STUB-MK-STRUCT) 2) saved)))))))))
       ((fe/MEStructGet obj fidx _)
        (low-map (lower-expr obj env st nil)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (if (= fidx 255)
+                s1 (if (= fidx 255)
                     (em/emit-w (emit-stub-err s1 (stubs/STUB-STRUCT-TAG-OF) 0) (enc/ins-lsl3 0 0))
-                    (emit-stub-err (em/emit-imm64 s1 1 fidx) (stubs/STUB-STRUCT-GET) 0)))))
+                    (emit-stub-err (em/emit-imm64 s1 1 fidx) (stubs/STUB-STRUCT-GET) 0))))
       ((fe/MEStructPred obj tidx cid)
        (low-map (lower-expr obj env st nil)
-                (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                  (let* ((sh (if (< cid 0) 16 0))
+                s1 (let* ((sh (if (< cid 0) 16 0))
                          (exp (fxshr (opt/runtime-struct-tag tidx (if (< cid 0) 0 cid)) sh)))
-                    (emit-stub-err (em/emit-imm64 (em/emit-imm64 s1 1 exp) 2 sh) (stubs/STUB-STRUCT-PRED) 0)))))
+                    (emit-stub-err (em/emit-imm64 (em/emit-imm64 s1 1 exp) 2 sh) (stubs/STUB-STRUCT-PRED) 0))))
       ((fe/MEMkVNode kind key props binds children style extra)
        (let* ((exs (opt/trim-vnode-args kind key props binds children style extra))
               (saved (em/fnemit-cur-slot st)) (n (len exs)) (ar (em/alloc-slots st n)) (base (cdr ar)))
          (low-map (lower-into-slots exs env (car ar) base)
-                  (lambda ((s1 em/FnEmit)) -> em/FnEmit
-                    (em/set-slot (emit-stub-err (em/emit-imm64 (em/emit-slot-addr s1 1 base) 2 n) (stubs/STUB-MK-VNODE) 2) saved)))))
+                  s1 (em/set-slot (emit-stub-err (em/emit-imm64 (em/emit-slot-addr s1 1 base) 2 n) (stubs/STUB-MK-VNODE) 2) saved))))
       ((fe/MECall _ fn-idx args _ is-self-tail)
        (lower-internal-call fn-idx args is-self-tail env st in-tail))
       ((fe/METrap code) (em/LowOk (em/emit-trap st code)))))

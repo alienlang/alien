@@ -471,16 +471,17 @@
     (n i64)
     (valid bool))
 
-  ;; Validate that input/output keyframe vectors are finite and monotonically non-decreasing.
-  (def- keyframes-valid? ((inputs (vec f64)) (outputs (vec f64)) (i i64) (n i64)) -> bool
+  ;; Check that both vectors are finite and that the inputs are non-decreasing.
+  ;; Start prev at the least finite f64, then carry the last input to avoid reloading it.
+  (def- keyframes-valid? ((inputs (vec f64)) (outputs (vec f64)) (i i64) (n i64) (prev f64)) -> bool
     (if (fx>= i n)
       t
       (let ((xi (vec-ref inputs i))
             (yi (vec-ref outputs i)))
         (if (or (not (f-finite? xi)) (not (f-finite? yi))
-                (and (fx> i 0) (f64< xi (vec-ref inputs (fx- i 1)))))
+                (f64< xi prev))
           nil
-          (keyframes-valid? inputs outputs (fx+ i 1) n)))))
+          (keyframes-valid? inputs outputs (fx+ i 1) n xi)))))
 
   ;; Copy boxed (vec f64) into packed f64-vec once during table creation.
   (def- copy-vec-to-f64v ((src (vec f64)) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
@@ -489,7 +490,8 @@
   ;; Construct a pre-validated KeyframeTable once in O(N) so per-frame interpolation runs in O(log N) unboxed.
   (def keyframe-table-new ((inputs (vec f64)) (outputs (vec f64))) -> KeyframeTable
     (let* ((n (vec-len inputs))
-           (ok (and (fx= n (vec-len outputs)) (fx> n 0) (keyframes-valid? inputs outputs 0 n))))
+           (ok (and (fx= n (vec-len outputs)) (fx> n 0)
+                    (keyframes-valid? inputs outputs 0 n -1.7976931348623157e+308))))
       (if ok
         (make-keyframetable (copy-vec-to-f64v inputs 0 n (f64-vec-make n 0.0))
                             (copy-vec-to-f64v outputs 0 n (f64-vec-make n 0.0)) n t)
@@ -604,7 +606,7 @@
                          (mode sym) (ease sym)) -> f64
     (let ((n (len inputs)))
       (if (or (not (= n (len outputs))) (<= n 0) (not (f-finite? x))
-              (not (keyframes-valid? inputs outputs 0 n)))
+              (not (keyframes-valid? inputs outputs 0 n -1.7976931348623157e+308)))
         0.0
         (interp-piecewise-core x inputs outputs n mode ease))))
 
