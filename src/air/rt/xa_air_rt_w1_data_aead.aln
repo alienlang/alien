@@ -124,8 +124,9 @@
   (list 'or (list 'and (list 'shr p 8) 71777214294589695) (list 'and (list 'shl p 8) -71777214294589696)))
 
 ;; Shared constant-time bitsliced Boyar-Peralta AES S-box over 8 bit-planes in `pl[0..56]` with XNOR mask `m`.
-;; `wasm-unchecked` here and in `rt_w1d_aes_enc_planes` / `rt_w1d_ghash_mul_sw`: they touch only runtime-owned state (stack
-;; buffers, key schedules, contexts). Pack and unpack can take caller pointers, so they keep the Wasm bounds checks.
+;; `wasm-unchecked` here and in `rt_w1d_aes_enc_planes` / `rt_w1d_ghash_mul_sw`: they touch only runtime stack buffers and
+;; key schedules. The one exception is a zero-copy context, which the caller owns: the `rt_ffi_zc_*` wrappers check its
+;; whole span first (2,048 bytes for GCM). Pack and unpack can take caller pointers, so they keep the Wasm bounds checks.
 (def- xa-air-rt-w1d-aes-bp-sbox-routine ()
   (list 'routine "rt_w1d_aes_bp_sbox_planes" '((pl ptr) (m i64)) '-> '()
     '(attrs noguard no-tc noinline wasm-unchecked)
@@ -276,6 +277,10 @@
   '(
     ;; Low 64 bits of the carry-less product of `x` and `y`: 16 integer products of every-4th-bit parts. A column sums at
     ;; most 16 ones, so a carry reaches a kept bit only past bit 63. No table or branch; `x` and `y` may be secret.
+    ;; This relies on a 64-bit low multiply (IMUL on x86-64, MUL on AArch64) whose time does not depend on its operands.
+    ;; Intel lists IMUL as such, but from Ice Lake and Gracemont on only in DOITM mode, which only the kernel can set.
+    ;; Arm lists MUL as such only while PSTATE.DIT is set, which this runtime does not do; Arm knows of no older core
+    ;; (without DIT) where it varies. WebAssembly promises no timing, so constant time cannot be guaranteed there.
     (routine "rt_w1d_clmul64_lo" (($x7 x y)) -> (i64) (attrs noguard no-tc noinline)
       (let* (($x2 m0 1229782938247303441 m1 (shl m0 1) m2 (shl m0 2) m3 (shl m0 3)
                   x0 (and x m0) x1 (and x m1) x2 (and x m2) x3 (and x m3)

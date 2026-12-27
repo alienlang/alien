@@ -192,6 +192,26 @@
                   (null (bytes-chacha20-poly1305-open key nonce bad-aad ech))) "AEAD empty PT + AAD")
     t))
 
+;; Bytes 13 i + 5 mod 256 for i below n.
+(def- ramp ((n i64) (i i64) (b !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str b) (ramp n (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 13) 5) 255)))))
+
+;; Seal and open 85 bytes under a 16-byte IV, and compare SHA-256(ct || tag) with OpenSSL.
+(def- gcm-wrap-check ((k str) (iv str) (want str)) -> bool
+  (let* ((k16 (= (len k) 16)) (pt (ramp 85 0 (strbuf-new 85)))
+         (ct (if k16 (bytes-aes128-gcm-seal-iv k iv "" pt) (bytes-aes256-gcm-seal-iv k iv "" pt))))
+    (require (and (equal (hx want) (sha256 ct))
+                  (equal pt (if k16 (bytes-aes128-gcm-open-iv k iv "" ct) (bytes-aes256-gcm-open-iv k iv "" ct))))
+             "AES-GCM 32-bit counter wrap")))
+
+;; Counter wrap inside a batch of four blocks (vectors of tests/crypto/aes_gcm_any_iv_test.aln, slots 2 and 1).
+(def- gcm-wrap-checks () -> bool
+  (let ((k (hx "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")))
+    (gcm-wrap-check (sub k 0 16) (hx "692c6cb138f873ba97f2c9c8c6e9caf6")
+      "9ea16864345f1e6e44fcbab7c1a80ffeacb6600af8c6cf27ef18a08b1716104d")
+    (gcm-wrap-check k (hx "54533b5e205c50d134d4a3fc642ac18b")
+      "841f99e2b29781bdb0203329a3fa44b8c249c9ee77356b5dd4cebf23a7e99294")))
+
 ;; Compare native accelerated AEAD with the portable and library paths, including hostile-input parity.
 (def- aead-row ((key str) (msg str)) -> (pair str str)
   (let* ((k16 (sub key 0 16)) (nonce (sub key 16 28)) (aad "odd-length AAD!")
@@ -209,6 +229,7 @@
                   (equal msg (ok (c/chacha20-poly1305-open key nonce aad ch)))
                   (equal msg (ok (c/chacha20-poly1305-open-sw key nonce aad ch 0 (len ch))))) "AEAD open")
     (aead-hostile-checks k16 key nonce aad a128 a256 ch)
+    (gcm-wrap-checks)
     (row "aead" (list a128 a256 ch (aes/aes128-ct-block k16 k16) (aes/aes256-ct-block key k16)))))
 
 ;; Reject all 14 RFC 7748 X25519 low-order u-coordinate encodings with the exact fail-closed diagnostic.

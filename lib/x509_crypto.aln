@@ -299,7 +299,8 @@
     (strbuf-to-str (push-repeat (strbuf-new n) 0 n)))
 
   ;; Raw RSA public operation s^e mod n as len(sig) big-endian bytes, where s < n is the value of sig, n is odd and
-  ;; e >= 3 is odd. The last product takes s itself instead of s R, which also leaves the Montgomery domain.
+  ;; fits in len(sig) bytes, and e >= 3 is odd. The caller checks these conditions. The last product takes s itself
+  ;; instead of s R, which also leaves the Montgomery domain.
   (def rsa-public-op ((sig str) (e i64) (n int)) -> str
     (let* ((k (fx/ (fx+ (len sig) 7) 8))
            (len8 (fx* 8 k))
