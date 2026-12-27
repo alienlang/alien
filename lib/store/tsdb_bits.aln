@@ -39,7 +39,7 @@
         (bw64-finish (strbuf-push-byte! sb (u64->fx (u64-and u 255)))
                      (bits->f64 (u64-shr u 8)) (fx- bc 8)))))
 
-  ;; Appends width (1..63) low bits of u64 val to 64-bit LSB-first writer (sb, bbu, bc) without duplicating body.
+  ;; Appends width (0..63; width 0 requires val == 0 as a no-op) low bits of u64 val to 64-bit LSB-first writer.
   ;; Because width <= 63, bc + width >= 64 guarantees 1 <= bc <= 63, so 64 - bc is in [1..63] with ZERO branch!
   (defmacro bw64-put (sb bbu bc val width sb2 bbu2 bc2 body)
     `(let* ((v# ,val) (w# ,width) (bc0# ,bc)
@@ -78,37 +78,37 @@
   (defmacro vec-load-off (vs idx off)
     `(canon-f64-bits (f64-vec-ref ,vs ,idx)))
 
-  ;; Single unified value emitter for legacy strbuf encoder (avoids 3x macro expansion in enc64-sb-step).
+  ;; Single unified value emitter for legacy strbuf encoder (2 bw64-put expansions instead of 6 -> huge -Os win).
   (defmacro enc64-sb-val-body (loop s0 b0 c0 ts src i1 n xf cf fm pred2 pd2 wm)
-    `(let ((x# (f64->bits ,xf)) (b0u# (f64->bits ,b0)))
-       (cond
-         ((u64= x# 0)
-          (bw64-put ,s0 b0u# ,c0 (u64 0) 1 s2 b2 c2
-            (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf ,fm ,pred2 ,pd2 ,wm)))
-         ((u64= (u64-and x# (f64->bits ,fm)) 0)
-          (let* ((wmu# (f64->bits ,wm)) (ptz# (u64->fx (u64-and wmu# 63)))
-                 (m# (fx- (u64->fx (u64-shr wmu# 6)) 3)) (sh# (u64-shr x# ptz#)))
-            (if (fx<= m# 61)
-              (bw64-put ,s0 b0u# ,c0 (u64-or (u64 1) (u64-shl sh# 2)) (fx+ m# 2) s2 b2 c2
-                (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf ,fm ,pred2 ,pd2 ,wm))
-              (bw64-put ,s0 b0u# ,c0 (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)) 34 s1 b1 c1
-                (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- m# 32) s2 b2 c2
-                  (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf ,fm ,pred2 ,pd2 ,wm))))))
-         (t
-          (let* ((lz# (i64-clz x#)) (tz# (i64-ctz x#))
-                 (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#))) (sh# (u64-shr x# tz#))
-                 (hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
-                 (wm2# (bits->f64 (u64 (fxor tz# (fxshl (fx+ sig# 3) 6)))))
-                 (fm2# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#)))))
-            (if (fx<= sig# 50)
-              (bw64-put ,s0 b0u# ,c0 (u64-or hb# (u64-shl sh# 13)) (fx+ sig# 13) s2 b2 c2
-                (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf fm2# ,pred2 ,pd2 wm2#))
-              (bw64-put ,s0 b0u# ,c0 (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)) 45 s1 b1 c1
-                (bw64-put s1 b1 c1 (u64-shr sh# 32) (fx- sig# 32) s2 b2 c2
-                  (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf fm2# ,pred2 ,pd2 wm2#)))))))))
+    `(let* ((x# (f64->bits ,xf)) (b0u# (f64->bits ,b0))
+            (rfm# (f64->bits ,fm))
+            (is-z# (u64= x# 0))
+            (is-new# (and (not is-z#) (not (u64= (u64-and x# rfm#) 0))))
+            (lz# (i64-clz x#)) (tz# (i64-ctz x#))
+            (l2# (if (fx> lz# 31) 31 lz#)) (sig# (fx- 64 (fx+ l2# tz#)))
+            (wm2# (if is-new# (bits->f64 (u64 (fxor tz# (fxshl (fx+ sig# 3) 6)))) ,wm))
+            (fm2# (if is-new# (bits->f64 (u64-not (u64-shl (u64-shr 18446744073709551615 (fx+ l2# tz#)) tz#))) ,fm)))
+       (bind ((v1# f64) (vws# i64) (v2# f64))
+           (cond
+             (is-z# (values (bits->f64 (u64 0)) 1 (bits->f64 (u64 0))))
+             (is-new#
+              (let* ((hb# (u64 (fxor 3 (fxor (fxshl l2# 2) (fxshl (fxand sig# 63) 7)))))
+                     (sh# (u64-shr x# tz#)) (lo# (if (fx> sig# 32) 32 sig#)))
+                (values (bits->f64 (u64-or hb# (u64-shl (u64-and sh# 4294967295) 13)))
+                        (fxor (fx+ 13 lo#) (fxshl (fx- sig# lo#) 8)) (bits->f64 (u64-shr sh# 32)))))
+             (t
+              (let* ((wmu# (f64->bits ,wm)) (ptz# (u64->fx (u64-and wmu# 63)))
+                     (m# (fx- (u64->fx (u64-shr wmu# 6)) 3)) (sh# (u64-shr x# ptz#))
+                     (lo# (if (fx> m# 32) 32 m#)))
+                (values (bits->f64 (u64-or (u64 1) (u64-shl (u64-and sh# 4294967295) 2)))
+                        (fxor (fx+ 2 lo#) (fxshl (fx- m# lo#) 8)) (bits->f64 (u64-shr sh# 32))))))
+         (bw64-put ,s0 b0u# ,c0 (f64->bits v1#) (fxand vws# 255) s1 b1 c1
+           (bw64-put s1 b1 c1 (f64->bits v2#) (fxshr vws# 8) s2 b2 c2
+             (,loop s2 ,ts ,src ,i1 ,n c2 (bits->f64 b2) ,cf fm2# ,pred2 ,pd2 wm2#))))))
 
-  ;; Compact strbuf Gorilla encoder step shared by legacy exported gorilla-enc-{raw,vec}-fx entry points.
-  (defmacro enc64-sb-step (val-fn sb ts src i n bc bb pv fm pred pd wm cur-u)
+  ;; Strictly self-tail-recursive strbuf Gorilla encoder step shared by legacy exported gorilla-enc-{raw,vec}-fx.
+  ;; Emits timestamp DoD into (s0, b0, c0) then emits value once (zero mutual recursion, 1x value-body expansion).
+  (defmacro enc64-sb-step (loop sb ts src i n bc bb pv fm pred pd wm cur-u)
     `(if (fx>= ,i ,n)
        (bw64-finish ,sb ,bb ,bc)
        (let* ((pu# (f64->bits ,pred)) (pdu# (f64->bits ,pd)) (pvu# (f64->bits ,pv))
@@ -117,34 +117,23 @@
               (dd# (u64- tr# pu#)) (d# (u64+ pdu# dd#))
               (pred2# (bits->f64 (u64+ tr# d#))) (pd2# (bits->f64 d#))
               (i1# (fx+ ,i 1)))
-         (cond
-           ((u64= dd# 0)
-            (bw64-put ,sb bbu# ,bc (u64 0) 1 s0 b0 c0
-              (,val-fn s0 ,ts ,src i1# ,n c0 (bits->f64 b0) (bits->f64 x#) cf# ,fm pred2# pd2# ,wm)))
-           ((not (u64<= (u64+ dd# 2147483647) 4294967295))
-            (bw64-put ,sb bbu# ,bc (u64 15) 36 s0a b0a c0a
-              (bw64-put s0a b0a c0a (u64-and dd# 4294967295) 32 s0b b0b c0b
-                (bw64-put s0b b0b c0b (u64-shr dd# 32) 32 s0 b0 c0
-                  (,val-fn s0 ,ts ,src i1# ,n c0 (bits->f64 b0) (bits->f64 x#) cf# ,fm pred2# pd2# ,wm)))))
-           (t
-            (bind ((tb2# i64) (tw# i64))
-                (cond
-                  ((u64<= (u64+ dd# 63) 127) (values (fxor 1 (fxshl (u64->fx (u64-and dd# 127)) 2)) 9))
-                  ((u64<= (u64+ dd# 255) 511) (values (fxor 3 (fxshl (u64->fx (u64-and dd# 511)) 3)) 12))
-                  ((u64<= (u64+ dd# 2047) 4095) (values (fxor 7 (fxshl (u64->fx (u64-and dd# 4095)) 4)) 16))
-                  (t (values (fxor 15 (fxshl (u64->fx (u64-and dd# 4294967295)) 4)) 36)))
-              (bw64-put ,sb bbu# ,bc (u64 tb2#) tw# s0 b0 c0
-                (,val-fn s0 ,ts ,src i1# ,n c0 (bits->f64 b0) (bits->f64 x#) cf# ,fm pred2# pd2# ,wm))))))))
+         (bind ((t1# f64) (tw1# i64) (t2# f64) (tw2# i64))
+             (cond
+               ((u64= dd# 0) (values (bits->f64 (u64 0)) 1 (bits->f64 (u64 0)) 0))
+               ((u64<= (u64+ dd# 63) 127) (values (bits->f64 (u64-or (u64 1) (u64-shl (u64-and dd# 127) 2))) 9 (bits->f64 (u64 0)) 0))
+               ((u64<= (u64+ dd# 255) 511) (values (bits->f64 (u64-or (u64 3) (u64-shl (u64-and dd# 511) 3))) 12 (bits->f64 (u64 0)) 0))
+               ((u64<= (u64+ dd# 2047) 4095) (values (bits->f64 (u64-or (u64 7) (u64-shl (u64-and dd# 4095) 4))) 16 (bits->f64 (u64 0)) 0))
+               ((u64<= (u64+ dd# 2147483647) 4294967295)
+                (values (bits->f64 (u64-or (u64 15) (u64-shl (u64-and dd# 4294967295) 4))) 36 (bits->f64 (u64 0)) 0))
+               (t (values (bits->f64 (u64-or (u64 15) (u64-shl (u64-and dd# 1048575) 36))) 56 (bits->f64 (u64-shr dd# 20)) 44)))
+           (bw64-put ,sb bbu# ,bc (f64->bits t1#) tw1# sa ba ca
+             (bw64-put sa ba ca (f64->bits t2#) tw2# s0 b0 c0
+               (enc64-sb-val-body ,loop s0 (bits->f64 b0) c0 ,ts ,src i1# ,n (bits->f64 x#) cf# ,fm pred2# pd2# ,wm)))))))
 
-  ;; Value emitter for legacy strbuf raw-bytes Gorilla encoder.
-  (def- gorilla-enc-raw-val ((sb !strbuf) (ts i64-vec) (raw str) (i1 i64) (n i64) (bc i64)
-                              (bb f64) (xf f64) (cf f64) (fm f64) (pred2 f64) (pd2 f64) (wm f64)) -> str
-    (enc64-sb-val-body gorilla-enc-raw-loop sb bb bc ts raw i1 n xf cf fm pred2 pd2 wm))
-
-  ;; Inner strbuf Gorilla encoder loop for raw value bytes (backing gorilla-enc-raw-fx).
+  ;; Strictly self-tail-recursive strbuf Gorilla encoder loop for raw value bytes (backing gorilla-enc-raw-fx).
   (def- gorilla-enc-raw-loop ((sb !strbuf) (ts i64-vec) (raw str) (i i64) (n i64) (bc i64)
                                (bb f64) (pv f64) (fm f64) (pred f64) (pd f64) (wm f64)) -> str
-    (enc64-sb-step gorilla-enc-raw-val sb ts raw i n bc bb pv fm pred pd wm (bytes-u64-at raw (fxshl i 3))))
+    (enc64-sb-step gorilla-enc-raw-loop sb ts raw i n bc bb pv fm pred pd wm (bytes-u64-at raw (fxshl i 3))))
 
   ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for raw value bytes into a caller-supplied strbuf.
   (def gorilla-enc-raw-fx ((sb !strbuf) (ts i64-vec) (raw str) (i i64) (n i64) (bb i64) (bc i64)
@@ -158,15 +147,10 @@
            (gorilla-enc-raw-loop sb ts raw i n bc (bits->f64 (u64 bb)) pv (init-fmask win)
                                  (bits->f64 (u64+ pu pdu)) (bits->f64 pdu) (init-wm win))))))
 
-  ;; Value emitter for legacy strbuf f64-vec Gorilla encoder.
-  (def- gorilla-enc-vec-val ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i1 i64) (n i64) (bc i64)
-                              (bb f64) (xf f64) (cf f64) (fm f64) (pred2 f64) (pd2 f64) (wm f64)) -> str
-    (enc64-sb-val-body gorilla-enc-vec-loop sb bb bc ts vs i1 n xf cf fm pred2 pd2 wm))
-
-  ;; Inner strbuf Gorilla encoder loop for f64-vec values (backing gorilla-enc-vec-fx).
+  ;; Strictly self-tail-recursive strbuf Gorilla encoder loop for f64-vec values (backing gorilla-enc-vec-fx).
   (def- gorilla-enc-vec-loop ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bc i64)
                                (bb f64) (pv f64) (fm f64) (pred f64) (pd f64) (wm f64)) -> str
-    (enc64-sb-step gorilla-enc-vec-val sb ts vs i n bc bb pv fm pred pd wm (canon-f64-bits (f64-vec-ref vs i))))
+    (enc64-sb-step gorilla-enc-vec-loop sb ts vs i n bc bb pv fm pred pd wm (canon-f64-bits (f64-vec-ref vs i))))
 
   ;; Compact self-tail-recursive 64-bit u64 Gorilla encoder for f64-vec values into a caller-supplied strbuf.
   (def gorilla-enc-vec-fx ((sb !strbuf) (ts i64-vec) (vs f64-vec) (i i64) (n i64) (bb i64) (bc i64)
@@ -667,19 +651,8 @@
   ;; Zero-copy native 64-bit u64 Gorilla decoder with padded tail transition
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads m (1..64) bits starting at bit q from string s at byte base off (caller guarantees off + q/8 + 8 <= len s).
-  (defmacro u64-read-bits (s off q m)
-    `(let* ((ur--q ,q) (ur--m ,m)
-            (ur--w (u64-shr (bytes-u64-at ,s (fx+ ,off (fxshr ur--q 3))) (fxand ur--q 7))))
-       (if (fx<= ur--m 57)
-         (u64-and ur--w (u64-shr 18446744073709551615 (fx- 64 ur--m)))
-         (let* ((ur--q2 (fx+ ur--q 32))
-                (ur--hi (u64-and (u64-shr (bytes-u64-at ,s (fx+ ,off (fxshr ur--q2 3))) (fxand ur--q2 7))
-                                 (u64-shr 18446744073709551615 (fx- 96 ur--m)))))
-           (u64-or (u64-and ur--w 4294967295) (u64-shl ur--hi 32))))))
-
-  ;; Reads m (1..64) bits starting at absolute bit q from string s (zero +24 offset add!).
-  (defmacro u64-read-abs (s q m)
+  ;; Reads m (1..64) bits starting at bit q from padded string s (caller guarantees q/8 + 8 <= len s).
+  (defmacro u64-read-bits (s q m)
     `(let* ((ur--q ,q) (ur--m ,m)
             (ur--w (u64-shr (bytes-u64-at ,s (fxshr ur--q 3)) (fxand ur--q 7))))
        (if (fx<= ur--m 57)
@@ -732,7 +705,7 @@
         ((fx= (fxand b0 8) 0) (let ((f (u64->fx (u64-and (u64-shr w 4) 4095)))) (values (if (fx> f 2048) (fx- f 4096) f) 16)))
         (t (let ((f (u64->fx (u64-and (u64-shr w 4) 4294967295))))
              (if (fx= f 0)
-               (let ((u (u64-read-bits s 0 (fx+ p 36) 64))) (values (wrap64 u) 100))
+               (let ((u (u64-read-bits s (fx+ p 36) 64))) (values (wrap64 u) 100))
                (values (if (fx> f 2147483648) (fx- f 4294967296) f) 36)))))))
 
   ;; Decodes one value at bit p1 of padded string s against prev-bits and packed window win (pt | m<<6): (values next-f64 win2 used).
@@ -744,7 +717,7 @@
         ((fx= tag 1)
          (if (fx< win 0) (values 0.0 win -1)
            (let* ((pt (fxand win 63)) (m (fxshr win 6))
-                  (pay (u64-read-bits s 0 (fx+ p1 2) m)))
+                  (pay (u64-read-bits s (fx+ p1 2) m)))
              (values (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay pt))) win (fx+ 2 m)))))
         (t
          (let* ((l (u64->fx (u64-and (u64-shr w 2) 31)))
@@ -752,7 +725,7 @@
                 (sig (if (fx= s6 0) 64 s6))
                 (tz (fx- 64 (fx+ l sig))))
            (if (fx< tz 0) (values 0.0 win -1)
-             (let ((pay (u64-read-bits s 0 (fx+ p1 13) sig)))
+             (let ((pay (u64-read-bits s (fx+ p1 13) sig)))
                (values (bits->f64 (u64-xor (f64->bits pv) (u64-shl pay tz))) (fxor tz (fxshl sig 6)) (fx+ 13 sig)))))))))
 
   ;; Cold padded tail decoder handling both fixnum (tsl == nil) and BigInt (tsl != nil) timestamps in one compact loop.
@@ -1250,7 +1223,7 @@
 
   ;; Dominating 0-BCE preheader proving 0 <= k <= m <= len(src) and dst+m <= len(out) for copy-tail-fv-loop.
   (def- copy-tail-fv ((out !f64-vec) (src f64-vec) (dst i64) (k i64) (m i64)) -> !f64-vec
-    (if (or (fx< k 0) (fx< m k) (fx< dst 0) (fx> m (f64-vec-len src)) (fx> (fx+ dst m) (f64-vec-len out)))
+    (if (or (fx< k 0) (fx<= m k) (fx< dst 0) (fx> m (f64-vec-len src)) (fx> (fx+ dst m) (f64-vec-len out)))
       out
       (copy-tail-fv-loop out src dst k m)))
 
