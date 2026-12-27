@@ -252,7 +252,7 @@ static inline bool am_profile_prop_str_admitted(uint32_t profile, uint16_t prop_
 #if defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
 bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind);
 #else
-AM_OUT_LINK bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind) {
+AM_SHARED(AM_OUT_LINK, bool, am_profile_event_admitted, (uint32_t profile, uint32_t ev_kind)) {
     bool legacy = (ev_kind >= AM_EV_VIEWPORT && ev_kind <= AM_EV_EFFECT_RESULT);
     if (profile == AM_PROFILE_LEGACY_V1) return legacy;
     if (profile == AM_PROFILE_WAVE3_V1)  return legacy || (ev_kind >= AM_EV_SWIPE && ev_kind <= AM_EV_DEEP_LINK);
@@ -261,7 +261,7 @@ AM_OUT_LINK bool am_profile_event_admitted(uint32_t profile, uint32_t ev_kind) {
 }
 #endif
 
-static inline bool am_profile_event_bindable(uint32_t profile, uint32_t view_kind, uint32_t ev_kind) {
+AM_SHARED(static inline, bool, am_profile_event_bindable, (uint32_t profile, uint32_t view_kind, uint32_t ev_kind)) {
     if (!am_profile_view_admitted(profile, view_kind)) return false;
     bool base = (ev_kind >= AM_EV_TAP && ev_kind <= AM_EV_SCROLL);
     bool w3   = (ev_kind == AM_EV_SWIPE || ev_kind == AM_EV_REFRESH);
@@ -442,7 +442,7 @@ AM_OUT_LINK int32_t am_prop_i32_default(uint16_t prop_id) {
 }
 AM_OUT_LINK
 #else
-static inline int32_t am_prop_i32_default(uint16_t prop_id) {
+AM_SHARED(static inline, int32_t, am_prop_i32_default, (uint16_t prop_id)) {
     static const int32_t k_def[33] = {
         0,                  /* 0: unused */
         0,                  /* 1: BG_RGBA */

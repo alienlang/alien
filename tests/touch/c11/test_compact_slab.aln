@@ -380,6 +380,21 @@
     (print "[PASS] AmSlabConfig size envelope (widget <1 MiB, compact <4 MiB, feed <8 MiB, max = legacy)")
     0))
 
+;; Sweep one slab field through zero and one past the AM_SLAB_MAX ceiling. The cache entry
+;; count answers to the caller's slot count instead of the preset, and a release build
+;; ignores the reload buffer size, so those two fields accept the larger value.
+(def- slab-field-bounds ((pm int) (tmp int) (rel bool) (off i64)) -> i64 (!io !ffi)
+  (if (fx> off 64)
+    0
+    (let ((ceiling (fc/rd-u32 pm off)) (loose (or (fx= off 36) (and rel (fx= off 44)))))
+      (fc/c-memcpy tmp pm 68)
+      (fc/wr-u32! tmp off 0)
+      (need! (fx= (fc/c-am-slab-valid tmp) (if (and rel (fx= off 44)) 1 0)) (cat "slab field zero at " (str off)))
+      (fc/c-memcpy tmp pm 68)
+      (fc/wr-u32! tmp off (fx+ ceiling 1))
+      (need! (fx= (fc/c-am-slab-valid tmp) (if loose 1 0)) (cat "slab field ceiling at " (str off)))
+      (slab-field-bounds pm tmp rel (fx+ off 4)))))
+
 ;; Verify am_slab_config_valid and am_app_init_with_config fail closed on invalid configs.
 (def- test-validation () -> i64 (!io !ffi)
   (let ((pw (fc/c-slab-preset 0))
@@ -392,6 +407,18 @@
                 (not (fx= (fc/c-am-slab-valid pf) 0)) (not (fx= (fc/c-am-slab-valid pm) 0))
                 (fx= (fc/c-am-slab-valid 0) 0))
            "preset validity")
+    (slab-field-bounds pm tmp rel 0)
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 16 19) (need! (fx= (fc/c-am-slab-valid tmp) 0) "patch hdr-1")
+    (fc/wr-u32! tmp 16 20) (need! (not (fx= (fc/c-am-slab-valid tmp) 0)) "patch hdr")
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 20 15) (need! (fx= (fc/c-am-slab-valid tmp) 0) "effect hdr-1")
+    (fc/wr-u32! tmp 20 16) (need! (not (fx= (fc/c-am-slab-valid tmp) 0)) "effect hdr")
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 24 200) (need! (fx= (fc/c-am-slab-valid tmp) 0) "tree under one node")
+    (fc/wr-u32! tmp 24 208) (need! (not (fx= (fc/c-am-slab-valid tmp) 0)) "tree one node")
+    ;; One past these two ceilings also breaks alignment or the power of two, so step to the next legal shape.
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 24 (fx+ (fc/rd-u32 pm 24) 8)) (need! (fx= (fc/c-am-slab-valid tmp) 0) "tree max+8")
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 32 (fx* (fc/rd-u32 pm 32) 2)) (need! (fx= (fc/c-am-slab-valid tmp) 0) "slots max*2")
+    (fc/c-memcpy tmp pm 68) (fc/wr-u32! tmp 48 79) (need! (fx= (fc/c-am-slab-valid tmp) 0) "bc hdr+sha-1")
+    (fc/wr-u32! tmp 48 80) (need! (not (fx= (fc/c-am-slab-valid tmp) 0)) "bc hdr+sha")
     (fc/c-memcpy tmp pc 68) (fc/wr-u32! tmp 0 0) (need! (fx= (fc/c-am-slab-valid tmp) 0) "0 frame")
     (fc/c-memcpy tmp pc 68) (fc/wr-u32! tmp 32 513) (need! (fx= (fc/c-am-slab-valid tmp) 0) "non-pow2")
     (fc/c-memcpy tmp pc 68) (fc/wr-u32! tmp 36 (fc/rd-u32 tmp 32)) (need! (fx= (fc/c-am-slab-valid tmp) 0) "max>=slots")

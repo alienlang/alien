@@ -40,7 +40,7 @@ int am_rt_charge_fuel(AmExecCtx *ctx, int64_t units) {
     return AM_OK;
 }
 
-static AmVal rt_err(AmExecCtx *ctx, int *err, int code) {
+AM_SIZE_NOINLINE static AmVal rt_err(AmExecCtx *ctx, int *err, int code) {
     if (err != NULL) *err = code;
     am_ctx_fail(ctx, code);
     return AM_NIL;

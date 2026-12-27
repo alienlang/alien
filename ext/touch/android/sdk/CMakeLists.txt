@@ -265,7 +265,11 @@ target_compile_options(alien_touch_jni PRIVATE
     -Wextra
     -Werror
     -fvisibility=hidden
+    -ffunction-sections
+    -fdata-sections
 )
+# Size builds need this to drop the spare weak helper copies.
+target_link_options(alien_touch_jni PRIVATE "-Wl,--gc-sections")
 
 if(ANDROID AND AM_ANDROID_ABI STREQUAL "arm64-v8a")
     # The JNI class cache and the runtime busy flag must not import __aarch64_cas* helpers.

@@ -119,7 +119,7 @@ static inline const AmArena *am_ctx_space_of(const AmExecCtx *ctx, const void *p
 /* Resolves v to its provenance-checked header or NULL.
  * Fuses space lookup with header/payload bounds using one unsigned offset. */
 #if !defined(AM_WASM_OUTLINE_HELPERS) || defined(AM_WASM_OUTLINE_IMPL)
-AM_OUT_LINK AmObjHdr *am_val_obj(const AmExecCtx *ctx, AmVal v, AmValTag tag) {
+AM_SHARED(AM_OUT_LINK, AmObjHdr *, am_val_obj, (const AmExecCtx *ctx, AmVal v, AmValTag tag)) {
     if (am_val_tag(v) != tag) return NULL;
     void *p = am_val_raw_ptr(v); /* & ~7U guarantees 8-byte alignment */
     const AmArena *s = am_ctx_space_of(ctx, p);
