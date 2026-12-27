@@ -6,6 +6,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `make test-os-wasm` passes on Node 22 again. Its check that every timed arm has its own function code read V8's call
+  feedback with `%GetFeedback`, which Node 22 lacks, and then failed with a bare file error. It now reads the same
+  slots from `%DebugPrint` there, and a failed engine run reports the engine's own error.
+- `test_os_wasm.aln` and `run_os_bpk_bench_wasm_test.aln`, both in `make test-os-wasm`, now run the Node that `NODE_BIN`
+  names by absolute path, else the first one on `PATH`. Both ignored `NODE_BIN`. The first also got the bare name `node`
+  instead of a path when a shell function of that name was exported and `/bin/sh` is Bash, and the second preferred
+  `/usr/bin/node` to `PATH`. A `NODE_BIN` that is not an executable at an absolute path is now an error in both.
+- `make test-os-desktop` no longer fails on a busy host while it builds the Pages bundle a second time. That build takes
+  about 40 s on an idle host and had 120 s; it now has 600 s. A build that the limit stops (exit 124) says that it timed
+  out. One that SIGKILL ends (exit 137) names both possible causes: the limit, when the build does not exit within 5 s
+  of SIGTERM, or a kill from outside, such as by the kernel when memory runs out.
 - **AlienFS service policy in Typed Alien-S:** `capstone_fs/user_cap_files_leaves.aln` now holds the context setup, state
   commits, ticket and grant checks, and effect decoding of the ring-3 Files service in `examples/alien_os/unified_x64`.
   Each storage FSM action becomes one record that one C executor runs. Buffer addresses and lengths in a record are

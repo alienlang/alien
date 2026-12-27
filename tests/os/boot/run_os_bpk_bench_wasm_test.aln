@@ -9,7 +9,7 @@
 ;;; and the output of the JavaScript program that it replaced, when git still has it. A trace of the work in every
 ;;; timed interval must equal that program's too. Compares statistics with Node, plants faults in the module, the
 ;;; bridge and the engine's results, and checks refusals. Works in a directory whose name holds a quote and a space.
-;;; Needs Node. Uses Bun when present.
+;;; Needs Node: the absolute path in NODE_BIN, else the first one on PATH. Uses Bun when present.
 
 (import sh :as sh)
 (import crypto :as c)
@@ -676,10 +676,25 @@
 
 ;; Preload for Node with --allow-natives-syntax that records the loop and the clock wrapper of every arm. At exit it
 ;; writes how many arms there were, how many source texts, how many arms have seen one function at every call site of
-;; both, and the number of those call sites.
+;; both, and the number of those call sites. V8 before %GetFeedback (Node 22) shows the same slots only in the text of
+;; %DebugPrint, which goes to the C stdout. By then the engine has printed its version, so a file takes the place of fd 1.
+;; The function's source text comes before its feedback vector there and may hold any line, so only what follows the
+;; last such heading counts. An engine that failed writes no log and keeps its stdout.
 (def- watch-source () -> str
   (string-join
-    (list "const sources = [], lanes = [];"
+    (list "const fs = require('fs'), sources = [], lanes = [];"
+          "let slots;"
+          "try { slots = new Function('f', 'return %GetFeedback(f);'); } catch { slots = printed; }"
+          "function printed(f) {"
+          "  const log = `${process.env.WATCH_LOG}.slots`;"
+          "  fs.closeSync(1);"
+          "  if (fs.openSync(log, 'w') !== 1) throw new Error('stdout is not redirected');"
+          "  %DebugPrint(f);"
+          "  const text = fs.readFileSync(log, 'utf8');"
+          "  const start = text.lastIndexOf('\\n - feedback vector:');"
+          "  if (start < 0) return [];"
+          "  return Array.from(text.slice(start).matchAll(/^ - slot #\\d+ (\\w+) (\\w+)/gm), (slot) => slot.slice(1));"
+          "}"
           "globalThis.Function = new Proxy(Function, {"
           "  construct(target, args) {"
           "    const make = Reflect.construct(target, args);"
@@ -687,39 +702,54 @@
           "    return () => { const lane = make(); lanes.push(lane); return lane; };"
           "  },"
           "});"
-          "process.on('exit', () => {"
+          "process.on('exit', (code) => {"
+          "  if (code !== 0) return;"
           "  let sites = 0;"
           "  const single = lanes.filter(({ run, time }) => [run, time].every((f) => {"
-          "    const calls = %GetFeedback(f).filter((slot) => slot?.[0] === 'Call');"
+          "    const calls = slots(f).filter((slot) => slot?.[0] === 'Call');"
           "    sites += calls.length;"
           "    return calls.length > 0 && calls.every((slot) => slot[1] === 'MONOMORPHIC');"
           "  }));"
-          "  require('fs').writeFileSync(process.env.WATCH_LOG, `${sources.length} arms, ${new Set(sources).size} `"
+          "  fs.writeFileSync(process.env.WATCH_LOG, `${sources.length} arms, ${new Set(sources).size} `"
           "    + `sources, ${single.length} monomorphic, ${sites} call sites`);"
           "});")
     "\n"))
+
+;; Run the engine called watched. Returns its result and its log, which is empty when the engine wrote none.
+(def- watched-run ((ctx Ctx)) -> (pair Out str) (!fs !fs-ro !exec)
+  (let* ((log (work ctx "watch.log"))
+         (_u (sys-unlink log))
+         (r (run ctx (inside ctx) "/" (list (cons "WATCH_LOG" log)) (bench-args ctx "watched"))))
+    (cons r (if (sh/file-p log) (read-file log) ""))))
 
 ;; V8 sees one target per call site. Without the arm's number in the source text it would not, which the second run
 ;; shows. Feedback is allocated from the first run on, because some arms run too seldom to get it otherwise.
 (def- check-arms ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
   (let* ((bridge (home ctx "bench/alien_os/bpk_bench_wasm.mjs"))
          (text (read-file bridge))
-         ((env EnvPairs) (list (cons "WATCH_LOG" (work ctx "watch.log"))))
          (_w (write-file (work ctx "watch.cjs") (watch-source)))
          (_e (script (work ctx "watched")
                      (cat "exec " (quoted (ctx-node ctx)) " --allow-natives-syntax --no-lazy-feedback-allocation -r "
                           (quoted (work ctx "watch.cjs")) " \"$@\"")))
-         (r (run ctx (inside ctx) "/" env (bench-args ctx "watched")))
-         (arms (read-file (work ctx "watch.log")))
+         (first (watched-run ctx))
+         (r (car first))
+         (arms (cdr first))
          (_s (write-file bridge (swap text " /* arm ${armCount++} */" "")))
-         (r2 (run ctx (inside ctx) "/" env (bench-args ctx "watched")))
-         (shared (read-file (work ctx "watch.log"))))
+         (second (watched-run ctx))
+         (r2 (car second))
+         (shared (cdr second)))
     (write-file bridge text)
     (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat "watched run: " (at r 2)))
          (chk (has-text arms "7 arms, 7 sources, 7 monomorphic, ") (cat "timed arms share function code: " arms))
-         (chk (and (fx= (at r2 0) 0) (has-text shared "7 arms, 4 sources, ") (not (has-text shared "7 monomorphic")))
+         (chk (and (fx= (at r2 0) 0) (quiet-p (at r2 2))) (cat "shared watched run: " (at r2 2)))
+         (chk (and (has-text shared "7 arms, 4 sources, ") (not (has-text shared "7 monomorphic")))
               (cat "the check misses shared function code: " shared))
          (pass (cat "V8 feedback: " arms)))))
+
+;; Name of the Node under test for --engine: the bare name when the benchmark's own lookup finds the same file, which
+;; tests that lookup too, else its path.
+(def- live-node ((ctx Ctx)) -> str (!fs-ro !exec)
+  (if (equal (or (sh/which "node") "") (ctx-node ctx)) "node" (ctx-node ctx)))
 
 ;; The benchmark passes on the real clock of the engine called name.
 (def- check-live ((ctx Ctx) (name str)) -> bool (!io !fs-ro !exec)
@@ -943,7 +973,7 @@
        (check-engines ctx)
        (check-work ctx)
        (check-arms ctx)
-       (check-live ctx "node")
+       (check-live ctx (live-node ctx))
        (or (null (sh/which "bun")) (check-live ctx "bun"))
        (record ctx)
        (check-starts ctx)
@@ -959,10 +989,21 @@
     ((equal (sh/dirname dir) dir) nil)
     (t (climb (sh/dirname dir)))))
 
+;; Absolute path of the Node that NODE_BIN names, else of the first one on PATH, or nil. An exported shell function
+;; called node is ignored, and a NODE_BIN that cannot run is an error, not a reason to test another Node.
+(def- find-node () -> (? str) (!fs-ro !exec)
+  (let* ((named (or (sh/getenv "NODE_BIN") ""))
+         (probe "unset -f node command printf; p=$(command -v node) && printf %s \"$p\"")
+         (path (if (equal named "") (at (sh/exec-cmd (list "/bin/sh" "-c" probe) "") 1) named)))
+    (cond
+      ((and (string-eq-at path 0 "/") (sh/file-p path) (sh/exec-p path)) path)
+      ((equal named "") nil)
+      (t (error (cat "NODE_BIN must name an executable at an absolute path: " named))))))
+
 ;; Exit status 0 when every check passes.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((root (or (climb (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "/"))) (climb (or (sh/cwd) "/"))))
-        (node (sh/which "node")))
+        (node (find-node)))
     (cond
       ((null root) (progn (print-err "[FAIL] os_bpk_bench_wasm: run from the Alien checkout") 1))
       ((null node) (progn (skip "node not found") 0))
