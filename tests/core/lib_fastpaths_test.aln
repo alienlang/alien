@@ -187,8 +187,25 @@
     (expect "SSE stream split inside BOM and CRLF" wanted
             (append (cdr first) (append (cdr second) (cdr third))))))
 
-;; Checks macro short circuiting, shadowing and the nil/absent distinction in Option.
+;; Parity through a three-function cycle whose only calls are last as-> forms: without tail calls it overflows the stack,
+;; and -O2 inlining cannot turn the cycle into one loop.
+(def- as-even-p ((n i64)) -> bool
+  (if (fx= n 0) t (m/as-> n x (fx- x 1) (list x) (as-odd-p (car x)))))
+
+;; Second function of the as-even-p cycle; passes n on unchanged through a single form.
+(def- as-odd-p ((n i64)) -> bool
+  (if (fx= n 0) nil (m/as-> n x (as-odd-step x))))
+
+;; Third function of the as-even-p cycle; reached only with n > 0.
+(def- as-odd-step ((n i64)) -> bool
+  (m/as-> (fx- n 1) x (as-even-p x)))
+
+;; Checks macro short circuiting, shadowing, tail calls and the nil/absent distinction in Option.
 (def check-stdlib ()
+  (expect "as-> with no form returns the initial value" 5 (m/as-> 5 x))
+  (expect "as-> rebinds in any argument slot" '((7 7) 5) (m/as-> 3 x (fx- 10 x) (list x x) (list x 5)))
+  (expect "as-> last form may ignore the name" 'done (m/as-> 3 x (fx+ x 1) 'done))
+  (expect "as-> last form is a tail call" nil (as-even-p 1000001))
   (expect "bodyless zero bindings returns true" t (m/and-let* ()))
   (expect "bodyless final result" 'value (m/and-let* ((x t) (x 'value))))
   (expect "bodyless final nil" nil (m/and-let* ((x t) (x nil))))
