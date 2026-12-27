@@ -3191,23 +3191,23 @@ Pure lexical path manipulation and directory confinement (`100% pure`, `--caps n
 
 Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends on `json`).
 
-- **[`parse-lines`](../lib/jtools/jsonl.aln#L71):**
+- **[`parse-lines`](../lib/jtools/jsonl.aln#L75):**
   - **Signature:** `(parse-lines text)`
   - **Cap:** `pure`
   - **Description:** Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1.
-- **[`parse-lines-recover`](../lib/jtools/jsonl.aln#L75):**
+- **[`parse-lines-recover`](../lib/jtools/jsonl.aln#L79):**
   - **Signature:** `(parse-lines-recover text)`
   - **Cap:** `pure`
   - **Description:** Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error.
-- **[`fold-lines`](../lib/jtools/jsonl.aln#L96):**
+- **[`fold-lines`](../lib/jtools/jsonl.aln#L100):**
   - **Signature:** `(fold-lines text init f)`
   - **Cap:** `pure` (inherits `f`'s effects)
   - **Description:** Streaming fold: calls `(f acc record line)` for each record in order (1-based physical line), returning `(cons t acc)` or the `parse-lines` error `(cons nil err-msg)`; no record list is built.
-- **[`encode-line`](../lib/jtools/jsonl.aln#L101):**
+- **[`encode-line`](../lib/jtools/jsonl.aln#L105):**
   - **Signature:** `(encode-line val)`
   - **Cap:** `pure`
   - **Description:** Serialize `val` to JSON string terminated by newline `\n`.
-- **[`encode-lines`](../lib/jtools/jsonl.aln#L118):**
+- **[`encode-lines`](../lib/jtools/jsonl.aln#L122):**
   - **Signature:** `(encode-lines vals)`
   - **Cap:** `pure`
   - **Description:** Serialize list of values into multi-line JSONL document string.
@@ -3352,51 +3352,51 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
   - **Signature:** `(err-internal)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Internal error code `-32603`.
-- **[`valid-id-p`](../lib/jtools/jsonrpc.aln#L131):**
+- **[`valid-id-p`](../lib/jtools/jsonrpc.aln#L127):**
   - **Signature:** `(valid-id-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols).
-- **[`valid-error-code-p`](../lib/jtools/jsonrpc.aln#L141):**
+- **[`valid-error-code-p`](../lib/jtools/jsonrpc.aln#L137):**
   - **Signature:** `(valid-error-code-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers).
-- **[`valid-params-p`](../lib/jtools/jsonrpc.aln#L149):**
+- **[`valid-params-p`](../lib/jtools/jsonrpc.aln#L145):**
   - **Signature:** `(valid-params-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols.
-- **[`parse-single-frame`](../lib/jtools/jsonrpc.aln#L297):**
+- **[`parse-single-frame`](../lib/jtools/jsonrpc.aln#L282):**
   - **Signature:** `(parse-single-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`).
-- **[`parse-frame`](../lib/jtools/jsonrpc.aln#L325):**
+- **[`parse-frame`](../lib/jtools/jsonrpc.aln#L310):**
   - **Signature:** `(parse-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`).
-- **[`dispatch-frame`](../lib/jtools/jsonrpc.aln#L851):**
+- **[`dispatch-frame`](../lib/jtools/jsonrpc.aln#L824):**
   - **Signature:** `(dispatch-frame line handler)`
   - **Cap:** `!e` *(pure for a pure handler)*
   - **Description:** Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through an effect-polymorphic handler. Returns an encoded response or `nil` if no reply is required.
-- **[`encode-request`](../lib/jtools/jsonrpc.aln#L758) / [`try-encode-request`](../lib/jtools/jsonrpc.aln#L557):**
+- **[`encode-request`](../lib/jtools/jsonrpc.aln#L731) / [`try-encode-request`](../lib/jtools/jsonrpc.aln#L537):**
   - **Signature:** `(encode-request id method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-notification`](../lib/jtools/jsonrpc.aln#L763) / [`try-encode-notification`](../lib/jtools/jsonrpc.aln#L584):**
+- **[`encode-notification`](../lib/jtools/jsonrpc.aln#L736) / [`try-encode-notification`](../lib/jtools/jsonrpc.aln#L564):**
   - **Signature:** `(encode-notification method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-result`](../lib/jtools/jsonrpc.aln#L768) / [`try-encode-result`](../lib/jtools/jsonrpc.aln#L625):**
+- **[`encode-result`](../lib/jtools/jsonrpc.aln#L741) / [`try-encode-result`](../lib/jtools/jsonrpc.aln#L602):**
   - **Signature:** `(encode-result id result)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error`](../lib/jtools/jsonrpc.aln#L773) / [`try-encode-error`](../lib/jtools/jsonrpc.aln#L667):**
+- **[`encode-error`](../lib/jtools/jsonrpc.aln#L746) / [`try-encode-error`](../lib/jtools/jsonrpc.aln#L644):**
   - **Signature:** `(encode-error id code message)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error-data`](../lib/jtools/jsonrpc.aln#L778) / [`try-encode-error-data`](../lib/jtools/jsonrpc.aln#L697):**
+- **[`encode-error-data`](../lib/jtools/jsonrpc.aln#L751) / [`try-encode-error-data`](../lib/jtools/jsonrpc.aln#L674):**
   - **Signature:** `(encode-error-data id code message data)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-batch`](../lib/jtools/jsonrpc.aln#L783) / [`try-encode-batch`](../lib/jtools/jsonrpc.aln#L736):**
+- **[`encode-batch`](../lib/jtools/jsonrpc.aln#L756) / [`try-encode-batch`](../lib/jtools/jsonrpc.aln#L709):**
   - **Signature:** `(encode-batch frames)`
   - **Cap:** `pure`
   - **Description:** Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`).

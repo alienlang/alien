@@ -28,35 +28,6 @@
       ((fx> (byte s i) 32) i)
       (t (bytes-skip-ws s i))))
 
-  ;; Decodes 4 hex digits at s[i..i+4), or -1 on invalid hex / truncation.
-  (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n)
-      -1
-      (let ((d0 (_cu/hex-val (byte s i)))
-            (d1 (_cu/hex-val (byte s (fx+ i 1))))
-            (d2 (_cu/hex-val (byte s (fx+ i 2))))
-            (d3 (_cu/hex-val (byte s (fx+ i 3)))))
-        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0))
-          -1
-          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
-
-  ;; Encodes a Unicode scalar value to a 1-to-4 byte UTF-8 string.
-  (def- utf8-encode ((cp i64)) -> str
-    (cond
-      ((fx< cp 128) (bytes-byte cp))
-      ((fx< cp 2048)
-       (bytes-concat (list (bytes-byte (fxor 192 (fxshr cp 6)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))
-      ((fx< cp 65536)
-       (bytes-concat (list (bytes-byte (fxor 224 (fxshr cp 12)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))
-      (t
-       (bytes-concat (list (bytes-byte (fxor 240 (fxshr cp 18)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 12) 63)))
-                           (bytes-byte (fxor 128 (fxand (fxshr cp 6) 63)))
-                           (bytes-byte (fxor 128 (fxand cp 63))))))))
-
   ;; Collapses the newest k chunks in acc into one string to bound list growth on escape-heavy strings.
   (def- collapse-top ((acc (list str)) (k i64) (out (list str))) -> (list str)
     (if (or (fx<= k 0) (null acc))
@@ -93,20 +64,20 @@
                  ((114) (parse-str-loop s (fx+ j 2) n (cons "\r" acc1) k1))
                  ((116) (parse-str-loop s (fx+ j 2) n (cons "\t" acc1) k1))
                  ((117)
-                  (let ((u1 (parse-hex4 s (fx+ j 2) n)))
+                  (let ((u1 (lex/hex4 s (fx+ j 2) n)))
                     (cond
                       ((fx< u1 0) (values nil "invalid \\uXXXX escape" j))
                       ((and (fx>= u1 55296) (fx<= u1 56319))
                        (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
-                         (let ((u2 (parse-hex4 s (fx+ j 8) n)))
+                         (let ((u2 (lex/hex4 s (fx+ j 8) n)))
                            (if (and (fx>= u2 56320) (fx<= u2 57343))
                              (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
-                               (parse-str-loop s (fx+ j 12) n (cons (utf8-encode cp) acc1) k1))
+                               (parse-str-loop s (fx+ j 12) n (cons (lex/utf8-encode cp) acc1) k1))
                              (values nil "invalid low surrogate in JSON string" j)))
                          (values nil "unpaired high surrogate in JSON string" j)))
                       ((and (fx>= u1 56320) (fx<= u1 57343))
                        (values nil "unpaired low surrogate in JSON string" j))
-                      (t (parse-str-loop s (fx+ j 6) n (cons (utf8-encode u1) acc1) k1)))))
+                      (t (parse-str-loop s (fx+ j 6) n (cons (lex/utf8-encode u1) acc1) k1)))))
                  (else (values nil "unknown escape in JSON string" j))))))))))
 
   ;; Scans contiguous ASCII digits starting at i.

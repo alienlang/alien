@@ -49,6 +49,10 @@
            (canon-str s (bytes-find-json-special s (if (fx= b 92) (fx+ j 2) j1) end) end))
           (t -1)))))
 
+  ;; Formats a parse failure with its 1-based physical line, shared by the list, fold and filter loops.
+  (def- (line-err a) ((line-no i64) (val a)) -> str
+    (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))
+
   ;; Parses each raw line slice in place; on recover=t with an unterminated malformed tail, returns (nil . (records . tail)).
   ;; s[pos..end) has no LF (end = next LF), so bytes-skip-json-ws reaching end matches SP/HTAB/CR-only blank lines.
   (def- (parse-lines-loop v r) ((s str) (pos i64) (n i64) (line-no i64) (acc (ValueList v)) (recover bool)) -> (ParseResult r)
@@ -65,7 +69,7 @@
               (cons nil (jsonl-node
                           (if (and recover (fx< nl 0))
                             (cons (reverse acc) (sub s pos end))
-                            (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))))))))))
+                            (line-err line-no val))))))))))
 
   ;; Parses JSONL, reporting errors by 1-based physical line and zero-based byte offset in that line when available.
   (def (parse-lines r) ((text str)) -> (ParseResult r)
@@ -90,7 +94,7 @@
           (bind ((ok bool) val) (json/parse-range-vals s pos end)
             (if ok
               (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc (jsonl-node val) line-no) f)
-              (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
+              (cons nil (jsonl-node (line-err line-no val)))))))))
 
   ;; Folds f over the JSON value of every non-blank line in order as (f acc value line-no) with 1-based line numbers.
   (def (fold-lines a v r !e) ((text str) (init a) (f (fn (a v i64) a !e))) -> (ParseResult r) !e
@@ -124,10 +128,8 @@
   (def- encode-err ((out !strbuf)) -> (ParseResult str)
     (let ((code (byte (strbuf-to-str out) 0)))
       (cons nil
-        (cond
-          ((fx= code 1) "json/stringify: nesting depth exceeds 128")
-          ((fx= code 2) "json/stringify: integer exceeds 4300 digits")
-          (t "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
+        (case code ((1) "json/stringify: nesting depth exceeds 128") ((2) "json/stringify: integer exceeds 4300 digits")
+              (else "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
 
   ;; Scans ASCII digits in s[i..lim); when p0 >= 0 allows a 1- or 2-digit non-zero-ending fraction if <= 6 int digits.
   ;; In fraction mode (p0 < 0), encodes last digit as (-2 - c) so p0 == -50 rejects empty or trailing-'0' fractions.
@@ -313,7 +315,7 @@
                 (values rc0 val0)
                 (bind ((ok bool) rval) (json/parse-range-vals s pos end) (values (if ok 1 0) rval)))
               (if (fx= rc 0)
-                (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))
+                (cons nil (line-err line-no val))
                 (let ((keep (funcall pred (jsonl-node val) line-no))
                       (sh0 (if shaped (let (((f (FastShape c sh)) (jsonl-node shape))) (at f 3)) shape)))
                   (bind (sh1 (bud1 i64))

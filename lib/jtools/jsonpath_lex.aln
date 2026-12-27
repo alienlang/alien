@@ -7,7 +7,7 @@
           byte-in? byte-is? name-char-len name-end blank?
           parse-opt-int parse-int scan-number parse-string cmp-op-at
           fn-result fn-name-end fn-id fn-params slice-norm
-          utf8-count POk PFail)
+          utf8-count POk PFail hex4 utf8-encode f64-integral? f64-floor-exact)
   (import json_scan :as scan)
   (import common_util :as _cu)
 
@@ -21,14 +21,7 @@
 
   ;; True when every byte of s in [i, n) is an ASCII digit (strictly bounded 8-byte u64 SWAR, O(1) stack).
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (if (u64= (u64-xor (scan/swar8-range (bytes-u64-at s i) 48 57) (scan/swar8-u64 128)) (u64 0))
-         (all-digits? s (fx+ i 8) n)
-         nil))
-      ((fx>= i n) t)
-      ((digit? (byte s i)) (all-digits? s (fx+ i 1) n))
-      (t nil)))
+    (or (fx>= i n) (fx= (digit-run s i n) n)))
 
   ;; Decimal value of the digits s[i, n) added to acc (callers bound the digit count).
   (def- digits-val ((s str) (i i64) (n i64) (acc i64)) -> i64
