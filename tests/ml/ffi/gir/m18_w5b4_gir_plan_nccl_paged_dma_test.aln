@@ -499,6 +499,586 @@
     (check! (cat "rowwise_adagrad_param NaN wd must produce NaN out (got " (str p-val) ")") (not (= p-val p-val)))
     t))
 
+;; ---------------------------------------------------------------------------
+;; Live ml.ptx_interp CPU value tests for all 5 RT_DMA_CAP_PTX W=2 fast paths
+;; ---------------------------------------------------------------------------
+
+(def- norm-dma-ptx-lines ((ls (list str)) (sb !strbuf)) -> !strbuf
+  (if (null ls)
+    sb
+    (let* ((ln (car ls)) (tln (s/trim ln)))
+      (cond
+        ((equal tln "{")
+         (norm-dma-ptx-lines (cdr ls)
+           (strbuf-push-str! sb ".maxntid 256, 1, 1\n{\n.reg .u64 %nzu<2>;\n.reg .b16 %nbf<2>;\n.reg .u32 %nbu<2>;\n")))
+        ((s/starts-with tln "nanosleep.") (norm-dma-ptx-lines (cdr ls) sb))
+        ((s/starts-with tln "mul.wide.u32 ")
+         (let* ((body (sub tln 13 (fx- (len tln) 1))) (as (s/split-str body ",")))
+           (norm-dma-ptx-lines (cdr ls)
+             (strbuf-push-str! sb
+               (cat "cvt.u64.u32 %nzu0, " (s/trim (cadr as)) ";\n"
+                    "cvt.u64.u32 %nzu1, " (s/trim (nth 2 as)) ";\n"
+                    "mul.lo.u64 " (s/trim (car as)) ", %nzu0, %nzu1;\n")))))
+        ((s/starts-with tln "cvt.rn.bf16x2.f32 ")
+         (let* ((body (sub tln 18 (fx- (len tln) 1))) (as (s/split-str body ",")))
+           (norm-dma-ptx-lines (cdr ls)
+             (strbuf-push-str! sb
+               (cat "cvt.rn.bf16.f32 %nbf0, " (s/trim (nth 2 as)) ";\n"
+                    "cvt.rn.bf16.f32 %nbf1, " (s/trim (cadr as)) ";\n"
+                    "cvt.u32.u16 %nbu0, %nbf0;\n"
+                    "cvt.u32.u16 %nbu1, %nbf1;\n"
+                    "shl.b32 %nbu1, %nbu1, 16;\n"
+                    "or.b32 " (s/trim (car as)) ", %nbu0, %nbu1;\n")))))
+        (t
+         (let* ((r1 (s/replace-all ln "ld.acquire.gpu.global." "ld.global."))
+                (r2 (s/replace-all r1 "ld.acquire.sys.global." "ld.global."))
+                (r3 (s/replace-all r2 "st.release.gpu.global." "st.global."))
+                (r4 (s/replace-all r3 "st.release.sys.global." "st.global."))
+                (r5 (s/replace-all r4 "ld.global.nc." "ld.global."))
+                (r6 (s/replace-all r5 "atom.acq_rel.gpu.global." "atom.global."))
+                (r7 (s/replace-all r6 "atom.acq_rel.gpu." "atom.global.")))
+           (norm-dma-ptx-lines (cdr ls) (strbuf-push-byte! (strbuf-push-str! sb r7) 10))))))))
+
+(def- dma-entry-ptx-str ((emap any) (kname str)) -> str
+  (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+       (strbuf-to-str (norm-dma-ptx-lines (s/split-lines (at (get emap kname) 5)) (strbuf-new 4096)))))
+
+(def- pv-fill-go ((n i64) (v i64) (p any)) -> any
+  (if (fx<= n 0) p (pv-fill-go (fx- n 1) v (pvec-push p v))))
+
+(def- pv-fill ((n i64) (v i64)) -> any (pv-fill-go n v (pvec-empty)))
+
+(def- pv-put-list ((at-i i64) (xs (list i64)) (p any)) -> any
+  (if (null xs) p (pv-put-list (fx+ at-i 1) (cdr xs) (pvec-set p at-i (car xs)))))
+
+(def- pv-slice-list ((p any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (pv-slice-list p (fx+ i 1) n (cons (pvec-ref p i) acc))))
+
+(def- mk-u32-ptr ((id i64) (pv any)) -> any (pi/ptx-arg-ptr (sim/make-simbuf id 'u32 pv)))
+
+(def- pk-bf16 ((lo i64) (hi i64)) -> i64
+  (fxor (fxand lo 65535) (fxshl (fxand hi 65535) 16)))
+
+(def- bf16-bits->f32 ((h i64)) -> f64 (bc/bits-to-f32 (fxshl (fxand h 65535) 16)))
+
+(def- ref-ptx-fmax ((a f64) (b f64)) -> f64
+  (cond
+    ((not (f64= a a)) b) ((not (f64= b b)) a) ((f64> a b) a) ((f64> b a) b)
+    ((f64= (num/f64-abs a) 0.0) (if (fx= (bc/f32-to-bits a) 0) a b)) (t a)))
+
+(def- ref-red2-f32 ((a f64) (b f64) (op i64) (sc f64)) -> f64
+  (let ((r (if (fx= op 2) (ref-ptx-fmax a b) (num/f32-round (f64+ a b)))))
+    (if (fx= op 1) (num/f32-round (f64* r sc)) r)))
+
+(def- ref-red3-f32 ((a f64) (b f64) (c f64) (op i64) (sc f64)) -> f64
+  (let* ((ab (if (fx= op 2) (ref-ptx-fmax a b) (num/f32-round (f64+ a b))))
+         (r (if (fx= op 2) (ref-ptx-fmax ab c) (num/f32-round (f64+ ab c)))))
+    (if (fx= op 1) (num/f32-round (f64* r sc)) r)))
+
+(def- f32-bits-nan? ((bits i64)) -> bool
+  (and (fx= (fxand bits 2139095040) 2139095040) (not (fx= (fxand bits 8388607) 0))))
+
+(def- bf16-bits-nan? ((h i64)) -> bool
+  (and (fx= (fxand h 32640) 32640) (not (fx= (fxand h 127) 0))))
+
+(def- verify-f32-words! ((lbl str) (got (list i64)) (exp (list i64)) (idx i64)) -> bool !io
+  (cond
+    ((and (null got) (null exp)) t)
+    ((or (null got) (null exp))
+     (check! (cat lbl " length mismatch at idx=" (str idx)) nil))
+    (t
+     (let ((g (fxand (car got) 4294967295)) (e (fxand (car exp) 4294967295)))
+       (if (f32-bits-nan? e)
+         (check! (cat lbl " lane " (str idx) " expected NaN, got " (str g)) (f32-bits-nan? g))
+         (check! (cat lbl " lane " (str idx) " bits mismatch got=" (str g) " exp=" (str e)) (fx= g e)))
+       (verify-f32-words! lbl (cdr got) (cdr exp) (fx+ idx 1))))))
+
+(def- verify-bf16-words! ((lbl str) (got (list i64)) (exp (list i64)) (idx i64)) -> bool !io
+  (cond
+    ((and (null got) (null exp)) t)
+    ((or (null got) (null exp))
+     (check! (cat lbl " length mismatch at idx=" (str idx)) nil))
+    (t
+     (let* ((gw (fxand (car got) 4294967295)) (ew (fxand (car exp) 4294967295))
+            (gl (fxand gw 65535)) (gh (fxand (fxshr gw 16) 65535))
+            (el (fxand ew 65535)) (eh (fxand (fxshr ew 16) 65535)))
+       (if (bf16-bits-nan? el)
+         (check! (cat lbl " word " (str idx) " lo expected NaN, got " (str gl)) (bf16-bits-nan? gl))
+         (check! (cat lbl " word " (str idx) " lo mismatch got=" (str gl) " exp=" (str el)) (fx= gl el)))
+       (if (bf16-bits-nan? eh)
+         (check! (cat lbl " word " (str idx) " hi expected NaN, got " (str gh)) (bf16-bits-nan? gh))
+         (check! (cat lbl " word " (str idx) " hi mismatch got=" (str gh) " exp=" (str eh)) (fx= gh eh)))
+       (verify-bf16-words! lbl (cdr got) (cdr exp) (fx+ idx 1))))))
+
+(def- ref-bf16-list2 ((xs (list i64)) (ys (list i64)) (op i64) (sc f64)) -> (list i64)
+  (if (null xs)
+    nil
+    (let* ((xw (car xs)) (yw (car ys))
+           (lo (bc/bf16-to-bits (ref-red2-f32 (bf16-bits->f32 xw) (bf16-bits->f32 yw) op sc)))
+           (hi (bc/bf16-to-bits (ref-red2-f32 (bf16-bits->f32 (fxshr xw 16)) (bf16-bits->f32 (fxshr yw 16)) op sc))))
+      (cons (pk-bf16 lo hi) (ref-bf16-list2 (cdr xs) (cdr ys) op sc)))))
+
+(def- ref-bf16-list3 ((xs (list i64)) (ys (list i64)) (zs (list i64)) (op i64) (sc f64)) -> (list i64)
+  (if (null xs)
+    nil
+    (let* ((xw (car xs)) (yw (car ys)) (zw (car zs))
+           (lo (bc/bf16-to-bits (ref-red3-f32 (bf16-bits->f32 xw) (bf16-bits->f32 yw) (bf16-bits->f32 zw) op sc)))
+           (hi (bc/bf16-to-bits (ref-red3-f32 (bf16-bits->f32 (fxshr xw 16)) (bf16-bits->f32 (fxshr yw 16))
+                                              (bf16-bits->f32 (fxshr zw 16)) op sc))))
+      (cons (pk-bf16 lo hi) (ref-bf16-list3 (cdr xs) (cdr ys) (cdr zs) op sc)))))
+
+(def- ref-f32-list2 ((xs (list i64)) (ys (list i64)) (op i64) (sc f64)) -> (list i64)
+  (if (null xs)
+    nil
+    (cons (bc/f32-to-bits (ref-red2-f32 (bc/bits-to-f32 (car xs)) (bc/bits-to-f32 (car ys)) op sc))
+          (ref-f32-list2 (cdr xs) (cdr ys) op sc))))
+
+(def- ref-f32-list3 ((xs (list i64)) (ys (list i64)) (zs (list i64)) (op i64) (sc f64)) -> (list i64)
+  (if (null xs)
+    nil
+    (cons (bc/f32-to-bits (ref-red3-f32 (bc/bits-to-f32 (car xs)) (bc/bits-to-f32 (car ys))
+                                        (bc/bits-to-f32 (car zs)) op sc))
+          (ref-f32-list3 (cdr xs) (cdr ys) (cdr zs) op sc))))
+
+(def- launch-dma-bufs ((ptx str) (gdim i64) (bdim i64) (args (list any)) (lbl str)) -> any !io
+  (let ((r (pi/ptx-launch ptx (list gdim 1 1) (list bdim 1 1) args 40000000)))
+    (if (eq (car r) 'err)
+      (error (cat "FAIL m18_w5b4 dma_interp " lbl ": " (str r)))
+      (nth 1 (cdr r)))))
+
+(def- buf-u32-slice ((bs any) (nm str) (start i64) (nwords i64)) -> (list i64)
+  (pv-slice-list (sim/simbuf-data (get bs nm)) start (fx+ start nwords) nil))
+
+(def- buf-u32-at ((bs any) (nm str) (idx i64)) -> i64
+  (let ((v (pvec-ref (sim/simbuf-data (get bs nm)) idx)))
+    (if (pairp v) (let ((o (num/u64-to-fixnum-opt v))) (if (null o) -1 (cdr o))) v)))
+
+(def- gen-pat-words ((is-bf16 bool) (nw i64) (i i64) (stream i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i nw)
+    (reverse acc)
+    (let ((w (if is-bf16
+               (let* ((lo (fx+ (if (fx= stream 0) 16128 48896) (fx* 32 (mod (fx+ i (fx* 5 stream)) 17))))
+                      (hi (fx+ (if (fx= stream 0) 49024 16256) (fx* 32 (mod (fx+ (fx* 3 i) stream) 19)))))
+                 (pk-bf16 lo hi))
+               (bc/f32-to-bits
+                 (f64* (if (fx= (mod (fx+ i stream) 2) 0) 1.0 -1.0)
+                       (f64+ 0.25 (f64* 0.125 (f64 (mod (fx+ (fx* 7 i) (fx* 11 stream)) 29)))))))))
+      (gen-pat-words is-bf16 nw (fx+ i 1) stream (cons w acc)))))
+
+(def- rn-pattern ((nw i64) (i i64) (stream i64) (row i64) (acc (list i64))) -> (list i64)
+  ;; Non-uniform warp- and row-dependent BF16 words so stride/row/warp bugs cannot hide.
+  (if (fx>= i nw)
+    (reverse acc)
+    (let* ((warp (mod (fx/ i 128) 8))
+           (tweak (fx* 128 (mod (fx+ (fx/ i 4) (fx* 2 row)) 3)))
+           (lo (cond
+                 ((fx= stream 0) (fx+ (if (fx= warp 1) 16640 16256) tweak))
+                 ((fx= stream 1) (fx+ (if (fx= row 0) 16000 48896) (fx* 128 (mod i 2))))
+                 ((fx= stream 2) (if (fx= row 0) 16128 16384))
+                 (t (fx+ 16128 (fx* 128 (mod i 5))))))
+           (hi (cond
+                 ((fx= stream 0) (if (fx= row 0) 16384 49280))
+                 ((fx= stream 1) (fx+ 16128 (fx* 128 (mod (fx/ i 4) 3))))
+                 ((fx= stream 2) (if (fx= row 0) 48896 48960))
+                 (t (fx+ 16128 (fx* 128 (mod i 3)))))))
+      (rn-pattern nw (fx+ i 1) stream row (cons (pk-bf16 lo hi) acc)))))
+
+;; Distinct per-rank, per-shard, per-lane BF16 patterns (8 u32 words = 16 BF16 elements = 2 v4 vectors):
+;; includes +0.0/-0.0, -0.0/-0.0, +Inf/-Inf, +Inf/finite, -Inf/finite, subnormals (0x0001/0x8001/0x0002),
+;; single qNaN vs finite, dual qNaN (0x7fc1 vs 0x7fc2), and distinct asymmetric finite lanes.
+(def- bf16-pat ((which i64)) -> (list i64)
+  (cond
+    ((fx= which 0) ;; rank 0 shard 0
+     (list (pk-bf16 0 32768) (pk-bf16 32640 32640) (pk-bf16 65408 1) (pk-bf16 32705 32705)
+           (pk-bf16 16320 49168) (pk-bf16 16000 16512) (pk-bf16 48896 16448) (pk-bf16 49024 16416)))
+    ((fx= which 1) ;; rank 1 shard 0
+     (list (pk-bf16 32768 32768) (pk-bf16 65408 16384) (pk-bf16 49088 32769) (pk-bf16 16480 32706)
+           (pk-bf16 48896 16256) (pk-bf16 16480 49088) (pk-bf16 16384 48960) (pk-bf16 16128 49216)))
+    ((fx= which 2) ;; rank 0 shard 1
+     (list (pk-bf16 32768 0) (pk-bf16 65408 49024) (pk-bf16 32640 2) (pk-bf16 16256 32707)
+           (pk-bf16 16384 16128) (pk-bf16 49216 16288) (pk-bf16 16544 49184) (pk-bf16 16192 48768)))
+    ((fx= which 3) ;; rank 1 shard 1
+     (list (pk-bf16 0 32768) (pk-bf16 32640 65408) (pk-bf16 16384 3) (pk-bf16 32705 32708)
+           (pk-bf16 49056 16448) (pk-bf16 16192 49296) (pk-bf16 16000 16320) (pk-bf16 49152 16512)))
+    (t             ;; rank 2 (W=3 non-fast-path coverage)
+     (list (pk-bf16 16256 16384) (pk-bf16 16128 49024) (pk-bf16 16448 4) (pk-bf16 16000 16320)
+           (pk-bf16 16256 48896) (pk-bf16 49024 16384) (pk-bf16 16128 16448) (pk-bf16 48960 16256)))))
+
+;; Distinct per-rank, per-shard, per-lane F32 patterns (8 u32 words = 8 F32 elements = 2 v4 vectors):
+;; includes +0.0/-0.0, -0.0/-0.0, +Inf/-Inf, -Inf/finite, subnormals (1/2/0x80000001), single/dual qNaNs, asymmetric finites.
+(def- f32-pat ((which i64)) -> (list i64)
+  (cond
+    ((fx= which 0) ;; rank 0 shard 0
+     (list 0 2147483648 2139095040 4286578688 1 2143289345 2143289345 1071644672))
+    ((fx= which 1) ;; rank 1 shard 0
+     (list 2147483648 2147483648 4286578688 1069547520 2 3223322624 2143289346 3226468352))
+    ((fx= which 2) ;; rank 0 shard 1
+     (list 2147483648 0 4286578688 1073741824 2147483649 1077936128 2143289347 3221225472))
+    ((fx= which 3) ;; rank 1 shard 1
+     (list 0 2147483648 2139095040 3225419776 3 2143289345 2143289348 1082130432))
+    (t             ;; rank 2 (W=3 non-fast-path coverage)
+     (list 1065353216 1073741824 1056964608 3212836864 4 1077936128 1069547520 3217031168))))
+
+(def- run-dma-red-case! ((krn str) (is-bf16 bool) (w i64) (op i64)) -> bool !io
+  (let* ((xs (if is-bf16 (bf16-pat 0) (f32-pat 0)))
+         (ys (if is-bf16 (bf16-pat 1) (f32-pat 1)))
+         (zs (if is-bf16 (bf16-pat 4) (f32-pat 4)))
+         (sc (f64/ 1.0 (f64 w)))
+         (args (list (mk-u32-ptr 1 (pv-put-list 0 xs (pv-fill 8 0)))
+                     (mk-u32-ptr 2 (pv-put-list 0 ys (pv-fill 8 0)))
+                     (if (fx= w 3) (mk-u32-ptr 3 (pv-put-list 0 zs (pv-fill 8 0))) (sim/sim-arg-scalar 'u64 0))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                     (mk-u32-ptr 4 (pv-fill 8 3735928559))
+                     (sim/sim-arg-scalar 'u64 2) (sim/sim-arg-scalar 'u32 w) (sim/sim-arg-scalar 'u32 op)
+                     (sim/sim-arg-scalar 'f32 sc)
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-scalar 'u32 0) (sim/sim-arg-scalar 'u32 0)))
+         (lbl (cat (if is-bf16 "dma_red_bf16" "dma_red_f32") " w=" (str w) " op=" (str op)))
+         (bs (launch-dma-bufs krn 1 2 args lbl))
+         (got (buf-u32-slice bs "dst" 0 8))
+         (exp (cond
+                ((and is-bf16 (fx= w 2)) (ref-bf16-list2 xs ys op sc))
+                (is-bf16 (ref-bf16-list3 xs ys zs op sc))
+                ((fx= w 2) (ref-f32-list2 xs ys op sc))
+                (t (ref-f32-list3 xs ys zs op sc)))))
+    (if is-bf16 (verify-bf16-words! lbl got exp 0) (verify-f32-words! lbl got exp 0))))
+
+;; Multi-CTA + multi-iteration staged reduction with real ctl & seq buffers verifying the signal store
+;; (slot=1, rank=1 -> seq[(1+4)*2]=42 published to ctl[(2048 + ((1<<3)+1)*64)/4 = 656]) and abort early-return.
+(def- run-dma-red-multi-signal! ((krn str) (is-bf16 bool)) -> bool !io
+  (let* ((nv 10) (nw (fx* nv 4))
+         (xs (gen-pat-words is-bf16 nw 0 0 nil))
+         (ys (gen-pat-words is-bf16 nw 0 1 nil))
+         (ctl (pv-fill 1040 0))
+         (seq (pvec-set (pv-fill 84 0) 10 42))
+         (args (list (mk-u32-ptr 1 (pv-put-list 0 xs (pv-fill nw 0)))
+                     (mk-u32-ptr 2 (pv-put-list 0 ys (pv-fill nw 0)))
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                     (mk-u32-ptr 4 (pv-fill nw 3735928559))
+                     (sim/sim-arg-scalar 'u64 nv) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 0)
+                     (sim/sim-arg-scalar 'f32 0.5)
+                     (mk-u32-ptr 5 ctl) (mk-u32-ptr 6 seq)
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)))
+         (lbl (cat (if is-bf16 "dma_red_bf16" "dma_red_f32") " 2cta+multi+sig"))
+         ;; grid=2, bdim=2 -> step=4, nv=10 -> 2-3 loop iterations per thread across 2 CTAs.
+         (bs (launch-dma-bufs krn 2 2 args lbl))
+         (got (buf-u32-slice bs "dst" 0 nw))
+         (exp (if is-bf16 (ref-bf16-list2 xs ys 0 0.5) (ref-f32-list2 xs ys 0 0.5)))
+         (sig (buf-u32-at bs "ctl" 656))
+         ;; Abort guard: seq[82] (byte 328) != 0 must return early leaving dst and ctl untouched.
+         (seq-ab (pvec-set seq 82 1))
+         (args-ab (list (mk-u32-ptr 1 (pv-put-list 0 xs (pv-fill nw 0)))
+                        (mk-u32-ptr 2 (pv-put-list 0 ys (pv-fill nw 0)))
+                        (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                        (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0) (sim/sim-arg-scalar 'u64 0)
+                        (mk-u32-ptr 4 (pv-fill nw 3735928559))
+                        (sim/sim-arg-scalar 'u64 nv) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 0)
+                        (sim/sim-arg-scalar 'f32 0.5)
+                        (mk-u32-ptr 5 ctl) (mk-u32-ptr 6 seq-ab)
+                        (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1)))
+         (bs-ab (launch-dma-bufs krn 2 2 args-ab (cat lbl " abort"))))
+    (check! (cat lbl " ctl signal store == 42 (got " (str sig) ")") (fx= sig 42))
+    (check! (cat lbl " abort skips ctl signal") (fx= (buf-u32-at bs-ab "ctl" 656) 0))
+    (check! (cat lbl " abort leaves all dst words untouched")
+      (equal (buf-u32-slice bs-ab "dst" 0 nw) (pv-slice-list (pv-fill nw 3735928559) 0 nw nil)))
+    (if is-bf16 (verify-bf16-words! lbl got exp 0) (verify-f32-words! lbl got exp 0))))
+
+(def- run-zc-red-launch ((krn str) (is-bf16 bool) (rank i64) (w i64) (op i64) (is-rs i64) (slot i64)) -> (list i64) !io
+  ;; ZC slot stride = 1048576 bytes = 262144 u32 words; slot 0 -> seq=1 (g=2), slot 1 -> seq=0 (g=1).
+  ;; Poisons own slot with 0xdeadbeef before launch and verifies BOTH `out` AND own published slot in `zbase`.
+  (let* ((s0r0 (if is-bf16 (bf16-pat 0) (f32-pat 0)))
+         (s0r1 (if is-bf16 (bf16-pat 1) (f32-pat 1)))
+         (s1r0 (if is-bf16 (bf16-pat 2) (f32-pat 2)))
+         (s1r1 (if is-bf16 (bf16-pat 3) (f32-pat 3)))
+         (s0r2 (if is-bf16 (bf16-pat 4) (f32-pat 4)))
+         (my-in (cond
+                  ((and (fx= is-rs 1) (fx= w 3) (fx= rank 2)) (append s0r0 (append s0r1 s0r2)))
+                  ((and (fx= is-rs 1) (fx= rank 0)) (append s0r0 s1r0))
+                  ((and (fx= is-rs 1) (fx= rank 1)) (append s0r1 s1r1))
+                  ((fx= rank 0) s0r0)
+                  ((fx= rank 1) s0r1)
+                  (t s0r2)))
+         ;; Expected own-slot payload after Phase 1 copy:
+         ;; - AR: rank's input at offset 0.
+         ;; - RS (W=2): peer's shard at offset 0 (s1r0 for rank 0, s0r1 for rank 1).
+         ;; - RS (W=3, rank 2): shards 0 and 1 (s0r0 ++ s0r1) at offsets 0 and sh_b.
+         (exp-sl (cond
+                   ((and (fx= is-rs 1) (fx= w 3) (fx= rank 2)) (append s0r0 s0r1))
+                   ((and (fx= is-rs 1) (fx= rank 0)) s1r0)
+                   ((and (fx= is-rs 1) (fx= rank 1)) s0r1)
+                   (t my-in)))
+         (p0-sl (cond
+                  ((and (fx= is-rs 1) (fx= w 3) (fx= rank 2)) (append s1r0 s0r0))
+                  ((and (fx= is-rs 1) (fx= rank 1)) s1r0)
+                  (t s0r0)))
+         (p1-sl (cond
+                  ((and (fx= is-rs 1) (fx= w 3) (fx= rank 2)) (append s1r1 s0r1))
+                  (t s0r1)))
+         (dead8 (list 3735928559 3735928559 3735928559 3735928559 3735928559 3735928559 3735928559 3735928559))
+         (dead16 (append dead8 dead8))
+         (stride 262144)
+         (zlen (fx+ 24 (fx* (fx+ (fx* (fx- w 1) 2) slot) stride)))
+         (z0 (pv-put-list (fx* slot stride) (if (fx= rank 0) dead8 p0-sl) (pv-fill zlen 0)))
+         (z1 (pv-put-list (fx* (fx+ 2 slot) stride) (if (fx= rank 1) dead8 p1-sl) z0))
+         (z2 (if (fx= w 3) (pv-put-list (fx* (fx+ 4 slot) stride) (if (fx= rank 2) dead16 s0r2) z1) z1))
+         (gen (if (fx= slot 0) 2 1))
+         ;; Pre-populate only peers' arrival flags; own arrival (1040+rank*16) and done (5136+rank*16) start at 0.
+         (ctl0 (pvec-set (pvec-set (pvec-set (pv-fill 5280 0) 1040 gen) 1056 gen) 1072 gen))
+         (ctl (pvec-set ctl0 (fx+ 1040 (fx* rank 16)) 0))
+         (seq (pvec-set (pv-fill 84 0) 0 (if (fx= slot 0) 1 0)))
+         (in-len (if (fx= w 3) 24 16))
+         (args (list (mk-u32-ptr 1 (pv-put-list 0 my-in (pv-fill in-len 0)))
+                     (mk-u32-ptr 2 (pv-fill 8 3735928559))
+                     (mk-u32-ptr 3 ctl) (mk-u32-ptr 4 z2) (mk-u32-ptr 5 seq)
+                     (sim/sim-arg-scalar 'u64 32) (sim/sim-arg-scalar 'u64 2)
+                     (sim/sim-arg-scalar 'u32 rank) (sim/sim-arg-scalar 'u32 w)
+                     (sim/sim-arg-scalar 'u32 op) (sim/sim-arg-scalar 'f32 (f64/ 1.0 (f64 w)))
+                     (sim/sim-arg-scalar 'u32 is-rs) (sim/sim-arg-scalar 'u64 0)))
+         (lbl (cat (if is-bf16 "zc_red_bf16" "zc_red_f32") " w=" (str w) " r=" (str rank)
+                   " rs=" (str is-rs) " sl=" (str slot) " op=" (str op)))
+         (bs (launch-dma-bufs krn 1 2 args lbl))
+         (my-off (fx* (fx+ (fx* rank 2) slot) stride))
+         (got-sl (buf-u32-slice bs "zbase" my-off (length exp-sl))))
+    (check! (cat lbl " published own slot mismatch") (equal got-sl exp-sl))
+    (check! (cat lbl " own arrival flag == gen") (fx= (buf-u32-at bs "ctl" (fx+ 1040 (fx* rank 16))) gen))
+    (check! (cat lbl " own done flag == gen") (fx= (buf-u32-at bs "ctl" (fx+ 5136 (fx* rank 16))) gen))
+    (buf-u32-slice bs "out" 0 8)))
+
+;; Multi-iteration wide ZC reduction (nv=260 > bdim=256) so threads 0..3 execute vi and vi+256
+;; (catches stride 256->512 bugs in both copy and reduction loops) + checks full published slot.
+(def- verify-zc-red-wide! ((krn str) (is-bf16 bool) (is-rs i64)) -> bool !io
+  (let* ((nv 260) (nw (fx* nv 4)) (sh-b (fx* nv 16))
+         (s0r0 (gen-pat-words is-bf16 nw 0 0 nil))
+         (s0r1 (gen-pat-words is-bf16 nw 0 1 nil))
+         (s1r0 (gen-pat-words is-bf16 nw 0 2 nil))
+         (my-in (if (fx= is-rs 1) (append s0r0 s1r0) s0r0))
+         (exp-sl (if (fx= is-rs 1) s1r0 s0r0))
+         (stride 262144)
+         (zlen (fx+ (fx* 2 stride) nw))
+         (z0 (pv-put-list 0 (pv-slice-list (pv-fill nw 3735928559) 0 nw nil) (pv-fill zlen 0)))
+         (z1 (pv-put-list (fx* 2 stride) s0r1 z0))
+         (ctl (pvec-set (pvec-set (pv-fill 5280 0) 1040 2) 1056 2))
+         (seq (pvec-set (pv-fill 84 0) 0 1))
+         (args (list (mk-u32-ptr 1 (pv-put-list 0 my-in (pv-fill (length my-in) 0)))
+                     (mk-u32-ptr 2 (pv-fill nw 3735928559))
+                     (mk-u32-ptr 3 ctl) (mk-u32-ptr 4 z1) (mk-u32-ptr 5 seq)
+                     (sim/sim-arg-scalar 'u64 sh-b) (sim/sim-arg-scalar 'u64 nv)
+                     (sim/sim-arg-scalar 'u32 0) (sim/sim-arg-scalar 'u32 2)
+                     (sim/sim-arg-scalar 'u32 0) (sim/sim-arg-scalar 'f32 0.5)
+                     (sim/sim-arg-scalar 'u32 is-rs) (sim/sim-arg-scalar 'u64 0)))
+         (lbl (cat (if is-bf16 "zc_red_bf16" "zc_red_f32") " wide nv=260 rs=" (str is-rs)))
+         (bs (launch-dma-bufs krn 1 256 args lbl))
+         (got (buf-u32-slice bs "out" 0 nw))
+         (got-sl (buf-u32-slice bs "zbase" 0 nw))
+         (exp (if is-bf16 (ref-bf16-list2 s0r0 s0r1 0 0.5) (ref-f32-list2 s0r0 s0r1 0 0.5))))
+    (check! (cat lbl " published own slot (all 1040 words)") (equal got-sl exp-sl))
+    (if is-bf16 (verify-bf16-words! lbl got exp 0) (verify-f32-words! lbl got exp 0))))
+
+(def- verify-zc-red-w2-op! ((krn str) (is-bf16 bool) (op i64)) -> bool !io
+  (let* ((s0r0 (if is-bf16 (bf16-pat 0) (f32-pat 0)))
+         (s0r1 (if is-bf16 (bf16-pat 1) (f32-pat 1)))
+         (s1r0 (if is-bf16 (bf16-pat 2) (f32-pat 2)))
+         (s1r1 (if is-bf16 (bf16-pat 3) (f32-pat 3)))
+         (exp-s0 (if is-bf16 (ref-bf16-list2 s0r0 s0r1 op 0.5) (ref-f32-list2 s0r0 s0r1 op 0.5)))
+         (exp-s1 (if is-bf16 (ref-bf16-list2 s1r0 s1r1 op 0.5) (ref-f32-list2 s1r0 s1r1 op 0.5)))
+         (ar0 (run-zc-red-launch krn is-bf16 0 2 op 0 0))
+         (ar1 (run-zc-red-launch krn is-bf16 1 2 op 0 1))
+         (rs0 (run-zc-red-launch krn is-bf16 0 2 op 1 1))
+         (rs1 (run-zc-red-launch krn is-bf16 1 2 op 1 0))
+         (pfx (cat (if is-bf16 "zc_red_bf16" "zc_red_f32") " op=" (str op))))
+    (if is-bf16
+      (progn (verify-bf16-words! (cat pfx " AR r0") ar0 exp-s0 0)
+             (verify-bf16-words! (cat pfx " AR r1") ar1 exp-s0 0)
+             (verify-bf16-words! (cat pfx " RS r0") rs0 exp-s0 0)
+             (verify-bf16-words! (cat pfx " RS r1") rs1 exp-s1 0))
+      (progn (verify-f32-words! (cat pfx " AR r0") ar0 exp-s0 0)
+             (verify-f32-words! (cat pfx " AR r1") ar1 exp-s0 0)
+             (verify-f32-words! (cat pfx " RS r0") rs0 exp-s0 0)
+             (verify-f32-words! (cat pfx " RS r1") rs1 exp-s1 0)))
+    ;; Rank-0-then-rank-1 operand ordering guarantees cross-rank bit-exact equality across all lanes.
+    (check! (cat pfx " AR r0==r1 bit-exact") (equal ar0 ar1))
+    ;; RS shards 0 and 1 have distinct inputs and must produce distinct outputs.
+    (check! (cat pfx " RS r0!=r1 distinct shards") (not (equal rs0 rs1)))
+    t))
+
+;; Exact pure-Alien BF16/F32 RMSNorm reference matching alien_dma_zc_ar_rmsnorm_bf16.
+(def- rn-bf16-step ((r0-w i64) (r1-w i64) (r2-w i64) (w i64) (res-w i64) (has-res bool)) -> any
+  (let* ((a0 (bf16-bits->f32 r0-w)) (b0 (bf16-bits->f32 r1-w))
+         (a1 (bf16-bits->f32 (fxshr r0-w 16))) (b1 (bf16-bits->f32 (fxshr r1-w 16)))
+         (s0 (if (fx= w 3) (num/f32-round (f64+ (num/f32-round (f64+ a0 b0)) (bf16-bits->f32 r2-w)))
+               (num/f32-round (f64+ a0 b0))))
+         (s1 (if (fx= w 3) (num/f32-round (f64+ (num/f32-round (f64+ a1 b1)) (bf16-bits->f32 (fxshr r2-w 16))))
+               (num/f32-round (f64+ a1 b1))))
+         ;; Matches stmts-pack-bf16x8 + stmts-bf16-unpack8 before optional residual add.
+         (q0 (bf16-bits->f32 (bc/bf16-to-bits s0)))
+         (q1 (bf16-bits->f32 (bc/bf16-to-bits s1)))
+         (x0 (if has-res (num/f32-round (f64+ q0 (bf16-bits->f32 res-w))) q0))
+         (x1 (if has-res (num/f32-round (f64+ q1 (bf16-bits->f32 (fxshr res-w 16)))) q1)))
+    (cons x0 x1)))
+
+(def- rn-sum-sq ((r0 (list i64)) (r1 (list i64)) (r2 (list i64)) (w i64) (res (list i64)) (has-res bool) (acc f64)) -> f64
+  (if (null r0)
+    acc
+    (let* ((xy (rn-bf16-step (car r0) (car r1) (car r2) w (car res) has-res))
+           (x0 (car xy)) (x1 (cdr xy))
+           (acc1 (num/f32-round (f64+ (num/f32-round (f64* x0 x0)) acc)))
+           (acc2 (num/f32-round (f64+ (num/f32-round (f64* x1 x1)) acc1))))
+      (rn-sum-sq (cdr r0) (cdr r1) (cdr r2) w (cdr res) has-res acc2))))
+
+(def- rn-ref-words ((r0 (list i64)) (r1 (list i64)) (r2 (list i64)) (w i64) (res (list i64)) (has-res bool)
+                    (wts (list i64)) (inv f64)) -> (list i64)
+  (if (null r0)
+    nil
+    (let* ((xy (rn-bf16-step (car r0) (car r1) (car r2) w (car res) has-res))
+           (wt (car wts))
+           (y0 (num/f32-round (f64* (num/f32-round (f64* (car xy) inv)) (bf16-bits->f32 wt))))
+           (y1 (num/f32-round (f64* (num/f32-round (f64* (cdr xy) inv)) (bf16-bits->f32 (fxshr wt 16))))))
+      (cons (pk-bf16 (bc/bf16-to-bits y0) (bc/bf16-to-bits y1))
+            (rn-ref-words (cdr r0) (cdr r1) (cdr r2) w (cdr res) has-res (cdr wts) inv)))))
+
+(def- rn-row-ref ((r0 (list i64)) (r1 (list i64)) (r2 (list i64)) (w i64) (res (list i64)) (has-res bool)
+                  (wts (list i64)) (cols i64)) -> (list i64)
+  (let* ((ss (rn-sum-sq r0 r1 r2 w res has-res 0.0))
+         (inv (num/f32-round (f64/ 1.0 (f64sqrt (f64+ (f64/ ss (f64 cols)) 1e-6))))))
+    (rn-ref-words r0 r1 r2 w res has-res wts inv)))
+
+(def- verify-bf16-1ulp! ((lbl str) (got (list i64)) (exp (list i64)) (idx i64)) -> bool !io
+  (cond
+    ((and (null got) (null exp)) t)
+    ((or (null got) (null exp))
+     (check! (cat lbl " length mismatch at idx=" (str idx)) nil))
+    (t
+     (let* ((gw (car got)) (ew (car exp))
+            (gl (fxand gw 65535)) (gh (fxand (fxshr gw 16) 65535))
+            (el (fxand ew 65535)) (eh (fxand (fxshr ew 16) 65535))
+            (dl (if (fx>= gl el) (fx- gl el) (fx- el gl)))
+            (dh (if (fx>= gh eh) (fx- gh eh) (fx- eh gh))))
+       (check! (cat lbl " word " (str idx) " lo non-NaN got=" (str gl)) (not (bf16-bits-nan? gl)))
+       (check! (cat lbl " word " (str idx) " hi non-NaN got=" (str gh)) (not (bf16-bits-nan? gh)))
+       (check! (cat lbl " word " (str idx) " lo got=" (str gl) " exp=" (str el)) (fx<= dl 1))
+       (check! (cat lbl " word " (str idx) " hi got=" (str gh) " exp=" (str eh)) (fx<= dh 1))
+       (verify-bf16-1ulp! lbl (cdr got) (cdr exp) (fx+ idx 1))))))
+
+;; Runs alien_dma_zc_ar_rmsnorm_bf16 on full multi-row payloads, poisoning own ZC slot with 0xdeadbeef
+;; before launch and asserting that ALL rows*nw words of own ZC slot match `in` after launch.
+(def- run-zc-rmsnorm-launch ((krn str) (rows i64) (cols i64) (bdim i64) (rank i64) (w i64) (has-res bool)
+                             (r0-all (list i64)) (r1-all (list i64)) (r2-all (list i64))
+                             (res-all (list i64)) (wt-row (list i64))) -> (list i64) !io
+  (let* ((nw (fx/ cols 2)) (tot (fx* rows nw))
+         (my-in (cond ((fx= rank 0) r0-all) ((fx= rank 1) r1-all) (t r2-all)))
+         (in-pv (pv-put-list 0 my-in (pv-fill tot 0)))
+         (res-arg (if has-res (mk-u32-ptr 2 (pv-put-list 0 res-all (pv-fill tot 0))) (sim/sim-arg-scalar 'u64 0)))
+         (wt-pv (pv-put-list 0 wt-row (pv-fill nw 0)))
+         (ctl0 (pvec-set (pvec-set (pvec-set (pv-fill 5280 0) 1040 2) 1056 2) 1072 2))
+         (ctl (pvec-set ctl0 (fx+ 1040 (fx* rank 16)) 0))
+         (stride 262144)
+         (zlen (fx+ tot (fx* (fx* (fx- w 1) 2) stride)))
+         (dead-all (pv-slice-list (pv-fill tot 3735928559) 0 tot nil))
+         (z0 (pv-put-list 0 (if (fx= rank 0) dead-all r0-all) (pv-fill zlen 0)))
+         (z1 (pv-put-list (fx* 2 stride) (if (fx= rank 1) dead-all r1-all) z0))
+         (z2 (if (fx= w 3) (pv-put-list (fx* 4 stride) (if (fx= rank 2) dead-all r2-all) z1) z1))
+         (seq (pvec-set (pv-fill 84 0) 0 1))
+         (args (list (mk-u32-ptr 1 in-pv) res-arg (mk-u32-ptr 3 wt-pv)
+                     (mk-u32-ptr 4 (pv-fill tot 3735928559))
+                     (mk-u32-ptr 5 ctl) (mk-u32-ptr 6 z2) (mk-u32-ptr 7 seq)
+                     (sim/sim-arg-scalar 'u64 rows) (sim/sim-arg-scalar 'u64 cols)
+                     (sim/sim-arg-scalar 'u32 rank) (sim/sim-arg-scalar 'u32 w)
+                     (sim/sim-arg-scalar 'f32 1e-6) (sim/sim-arg-scalar 'u64 0)))
+         (lbl (cat "zc_ar_rmsnorm rows=" (str rows) " cols=" (str cols) " w=" (str w) " r=" (str rank) " res=" (str has-res)))
+         (bs (launch-dma-bufs krn 1 bdim args lbl))
+         (my-off (fx* (fx* rank 2) stride))
+         (got-sl (buf-u32-slice bs "zbase" my-off tot)))
+    (check! (cat lbl " published own slot mismatch") (equal got-sl my-in))
+    (check! (cat lbl " own arrival flag == 2") (fx= (buf-u32-at bs "ctl" (fx+ 1040 (fx* rank 16))) 2))
+    (check! (cat lbl " own done flag == 2") (fx= (buf-u32-at bs "ctl" (fx+ 5136 (fx* rank 16))) 2))
+    (buf-u32-slice bs "out" 0 tot)))
+
+;; Full 2-row patterned RMSNorm check across EVERY column + published slot at boundary (8192) and wide (8208).
+(def- verify-zc-rmsnorm-wide2! ((krn str) (cols i64)) -> bool !io
+  (let* ((nw (fx/ cols 2))
+         (x0 (rn-pattern nw 0 0 0 nil)) (x1 (rn-pattern nw 0 0 1 nil))
+         (y0 (rn-pattern nw 0 1 0 nil)) (y1 (rn-pattern nw 0 1 1 nil))
+         (r0 (rn-pattern nw 0 2 0 nil)) (r1 (rn-pattern nw 0 2 1 nil))
+         (ws (rn-pattern nw 0 3 0 nil))
+         (xa (append x0 x1)) (ya (append y0 y1)) (ra (append r0 r1))
+         (o0-nr (run-zc-rmsnorm-launch krn 2 cols 256 0 2 nil xa ya xa ra ws))
+         (o1-nr (run-zc-rmsnorm-launch krn 2 cols 256 1 2 nil xa ya xa ra ws))
+         (o0-wr (run-zc-rmsnorm-launch krn 2 cols 256 0 2 t xa ya xa ra ws))
+         (o1-wr (run-zc-rmsnorm-launch krn 2 cols 256 1 2 t xa ya xa ra ws))
+         (exp-nr (append (rn-row-ref x0 y0 x0 2 r0 nil ws cols) (rn-row-ref x1 y1 x1 2 r1 nil ws cols)))
+         (exp-wr (append (rn-row-ref x0 y0 x0 2 r0 t ws cols) (rn-row-ref x1 y1 x1 2 r1 t ws cols)))
+         (pfx (cat "zc_ar_rmsnorm 2row cols=" (str cols))))
+    (check! (cat pfx " no-res r0==r1 bit-exact") (equal o0-nr o1-nr))
+    (check! (cat pfx " with-res r0==r1 bit-exact") (equal o0-wr o1-wr))
+    (check! (cat pfx " with-res != no-res") (not (equal o0-nr o0-wr)))
+    (verify-bf16-1ulp! (cat pfx " no-res all words") o0-nr exp-nr 0)
+    (verify-bf16-1ulp! (cat pfx " with-res all words") o0-wr exp-wr 0)))
+
+(def- run-dma-w2-interp-check! ((dma-emap any)) -> bool !io
+  (let* ((k-rb (dma-entry-ptx-str dma-emap "alien_dma_red_bf16_v8"))
+         (k-rf (dma-entry-ptx-str dma-emap "alien_dma_red_f32_v4"))
+         (k-zb (dma-entry-ptx-str dma-emap "alien_dma_zc_red_bf16_v8"))
+         (k-zf (dma-entry-ptx-str dma-emap "alien_dma_zc_red_f32_v4"))
+         (k-rn (dma-entry-ptx-str dma-emap "alien_dma_zc_ar_rmsnorm_bf16")))
+    ;; 1. Staged reductions: BF16 & F32 at W=2/W=3 for SUM/AVG/MAX + 2-CTA multi-iter + ctl/seq signal & abort guard.
+    (run-dma-red-case! k-rb t 2 0) (run-dma-red-case! k-rb t 2 1) (run-dma-red-case! k-rb t 2 2)
+    (run-dma-red-case! k-rb t 3 0) (run-dma-red-case! k-rb t 3 1) (run-dma-red-case! k-rb t 3 2)
+    (run-dma-red-multi-signal! k-rb t)
+    (run-dma-red-case! k-rf nil 2 0) (run-dma-red-case! k-rf nil 2 1) (run-dma-red-case! k-rf nil 2 2)
+    (run-dma-red-case! k-rf nil 3 0) (run-dma-red-case! k-rf nil 3 1) (run-dma-red-case! k-rf nil 3 2)
+    (run-dma-red-multi-signal! k-rf nil)
+    ;; 2. Zero-copy reductions: BF16 & F32 at W=2 (both ranks, AR & RS, both slots, SUM/AVG/MAX, own-slot check),
+    ;;    wide nv=260 > bdim=256 (AR & RS), plus W=3 SUM/AVG/MAX (AR) and W=3 RS.
+    (verify-zc-red-w2-op! k-zb t 0) (verify-zc-red-w2-op! k-zb t 1) (verify-zc-red-w2-op! k-zb t 2)
+    (verify-zc-red-wide! k-zb t 0) (verify-zc-red-wide! k-zb t 1)
+    (verify-bf16-words! "zc_red_bf16 w=3 r=2 AR SUM"
+      (run-zc-red-launch k-zb t 2 3 0 0 0) (ref-bf16-list3 (bf16-pat 0) (bf16-pat 1) (bf16-pat 4) 0 (f64/ 1.0 3.0)) 0)
+    (verify-bf16-words! "zc_red_bf16 w=3 r=2 AR AVG"
+      (run-zc-red-launch k-zb t 2 3 1 0 0) (ref-bf16-list3 (bf16-pat 0) (bf16-pat 1) (bf16-pat 4) 1 (f64/ 1.0 3.0)) 0)
+    (verify-bf16-words! "zc_red_bf16 w=3 r=2 AR MAX"
+      (run-zc-red-launch k-zb t 2 3 2 0 0) (ref-bf16-list3 (bf16-pat 0) (bf16-pat 1) (bf16-pat 4) 2 (f64/ 1.0 3.0)) 0)
+    (verify-bf16-words! "zc_red_bf16 w=3 r=2 RS SUM"
+      (run-zc-red-launch k-zb t 2 3 0 1 0) (ref-bf16-list3 (bf16-pat 0) (bf16-pat 1) (bf16-pat 4) 0 (f64/ 1.0 3.0)) 0)
+    (verify-zc-red-w2-op! k-zf nil 0) (verify-zc-red-w2-op! k-zf nil 1) (verify-zc-red-w2-op! k-zf nil 2)
+    (verify-zc-red-wide! k-zf nil 0) (verify-zc-red-wide! k-zf nil 1)
+    (verify-f32-words! "zc_red_f32 w=3 r=2 AR SUM"
+      (run-zc-red-launch k-zf nil 2 3 0 0 0) (ref-f32-list3 (f32-pat 0) (f32-pat 1) (f32-pat 4) 0 (f64/ 1.0 3.0)) 0)
+    (verify-f32-words! "zc_red_f32 w=3 r=2 AR AVG"
+      (run-zc-red-launch k-zf nil 2 3 1 0 0) (ref-f32-list3 (f32-pat 0) (f32-pat 1) (f32-pat 4) 1 (f64/ 1.0 3.0)) 0)
+    (verify-f32-words! "zc_red_f32 w=3 r=2 AR MAX"
+      (run-zc-red-launch k-zf nil 2 3 2 0 0) (ref-f32-list3 (f32-pat 0) (f32-pat 1) (f32-pat 4) 2 (f64/ 1.0 3.0)) 0)
+    (verify-f32-words! "zc_red_f32 w=3 r=2 RS SUM"
+      (run-zc-red-launch k-zf nil 2 3 0 1 0) (ref-f32-list3 (f32-pat 0) (f32-pat 1) (f32-pat 4) 0 (f64/ 1.0 3.0)) 0)
+    ;; 3. Fused ZC AR+RMSNorm BF16: cols=16 (signed zeros & subnormals, +/-res, both ranks, W=2 & W=3),
+    ;;    plus full 2-row patterned comparison across EVERY word + published slot at cols=8192 (boundary) & cols=8208.
+    (let* ((r0-h (list (pk-bf16 0 32768) (pk-bf16 1 16448) (pk-bf16 16128 49152) (pk-bf16 16320 48896)
+                       (pk-bf16 16512 49088) (pk-bf16 16192 16384) (pk-bf16 48960 16288) (pk-bf16 16416 49024)))
+           (r1-h (list (pk-bf16 32768 32768) (pk-bf16 2 49024) (pk-bf16 16448 16256) (pk-bf16 49152 16320)
+                       (pk-bf16 49024 16192) (pk-bf16 16384 48960) (pk-bf16 16256 49152) (pk-bf16 48896 16448)))
+           (r2-h (list (pk-bf16 16256 16384) (pk-bf16 16128 49024) (pk-bf16 16448 16256) (pk-bf16 16000 16320)
+                       (pk-bf16 16256 48896) (pk-bf16 49024 16384) (pk-bf16 16128 48960) (pk-bf16 48960 16256)))
+           (res-h (list (pk-bf16 16256 48896) (pk-bf16 16384 16128) (pk-bf16 49024 16320) (pk-bf16 16192 49088)
+                        (pk-bf16 16320 16256) (pk-bf16 48896 16384) (pk-bf16 16128 49024) (pk-bf16 16384 16192)))
+           (wt-h (list (pk-bf16 16320 16256) (pk-bf16 16192 16384) (pk-bf16 16416 16128) (pk-bf16 16288 16352)
+                       (pk-bf16 16384 16192) (pk-bf16 16256 16416) (pk-bf16 16320 16288) (pk-bf16 16128 16384)))
+           (o0-nr (run-zc-rmsnorm-launch k-rn 1 16 32 0 2 nil r0-h r1-h r0-h res-h wt-h))
+           (o1-nr (run-zc-rmsnorm-launch k-rn 1 16 32 1 2 nil r0-h r1-h r0-h res-h wt-h))
+           (o0-wr (run-zc-rmsnorm-launch k-rn 1 16 32 0 2 t r0-h r1-h r0-h res-h wt-h))
+           (o1-wr (run-zc-rmsnorm-launch k-rn 1 16 32 1 2 t r0-h r1-h r0-h res-h wt-h))
+           (o3 (run-zc-rmsnorm-launch k-rn 1 16 32 2 3 t r0-h r1-h r2-h res-h wt-h)))
+      (check! "zc_ar_rmsnorm cols=16 no-res r0==r1 bit-exact" (equal o0-nr o1-nr))
+      (check! "zc_ar_rmsnorm cols=16 with-res r0==r1 bit-exact" (equal o0-wr o1-wr))
+      (check! "zc_ar_rmsnorm cols=16 with-res != no-res" (not (equal o0-nr o0-wr)))
+      (verify-bf16-1ulp! "zc_ar_rmsnorm cols=16 no-res" o0-nr (rn-row-ref r0-h r1-h r0-h 2 res-h nil wt-h 16) 0)
+      (verify-bf16-1ulp! "zc_ar_rmsnorm cols=16 with-res" o0-wr (rn-row-ref r0-h r1-h r0-h 2 res-h t wt-h 16) 0)
+      (verify-bf16-1ulp! "zc_ar_rmsnorm cols=16 w=3 r=2 with-res" o3 (rn-row-ref r0-h r1-h r2-h 3 res-h t wt-h 16) 0))
+    (verify-zc-rmsnorm-wide2! k-rn 8192)
+    (verify-zc-rmsnorm-wide2! k-rn 8208)
+    (print "[PASS] live ml.ptx_interp RT_DMA_CAP_PTX W=2/W=3 value + slot + signal checks: dma_red(2CTA+sig), zc_red(AR+RS+nv260+slot), zc_ar_rmsnorm(16, 2x8192, 2x8208, +/-res, slot)")
+    t))
+
 (def- push-vec-elts ((v any) (i i64) (n i64) (stk (list any))) -> (list any)
   (if (fx>= i n) stk (push-vec-elts v (fx+ i 1) n (cons (at v i) stk))))
 
@@ -710,6 +1290,7 @@
         (check! "HSTU zero 32-bit mad.lo.s32" (not (s/contains p-rec "mad.lo.s32 ")))
         (check! "RECSYS_CORE single smem_pr extern" (fx= (count-sub-go p-rec ".extern .shared .align 16 .b8 smem_pr[];" 0 0) 1))
         (run-interp-check! (cdr ops-idx))
+        (run-dma-w2-interp-check! (cdr dma-idx))
         (verify-live-ptxas! td
           (list (vec "plan_ops" p-ops (car ops-idx)) (vec "recsys_core" p-rec (car rec-idx))
                 (vec "p2p_ar" p-ar (car ar-idx)) (vec "bf16_cast" p-cast (car cast-idx))

@@ -247,21 +247,30 @@
   (def- stmts-rn-q-reduce ((bo-e any)) -> (list any)
     (append
       (list
-        (cg/c-for "rq" 'u32 (lu 0) (vu "world") (lu 1)
+        (cg/c-if (vb "is_w2")
           (append
             (list
-              (cg/c-let "qp" 'u64
-                (ap (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (vu "rq") (vu "rank")) (vp "in") (zc-slot-addr (vu "rq")))
-                    bo-e))
-              (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (vp "qp")))
+              (cg/c-ldv 'global 'u32 4 '("w0" "w1" "w2" "w3") (ap (vp "r0_p") bo-e))
+              (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (ap (vp "r1_p") bo-e)))
+            (stmts-bf16-unpack8 0 "a" 0)
             (stmts-bf16-unpack8 4 "b" 0)
-            (list
-              (cg/c-if (cg/c-cmp 'eq 'u32 (vu "rq") (lu 0))
-                (list (cg/c-set "a0" 'f32 (vf "b0")) (cg/c-set "a1" 'f32 (vf "b1"))
-                      (cg/c-set "a2" 'f32 (vf "b2")) (cg/c-set "a3" 'f32 (vf "b3"))
-                      (cg/c-set "a4" 'f32 (vf "b4")) (cg/c-set "a5" 'f32 (vf "b5"))
-                      (cg/c-set "a6" 'f32 (vf "b6")) (cg/c-set "a7" 'f32 (vf "b7")))
-                (stmts-add8 0))))))
+            (stmts-add8 0))
+          (list
+            (cg/c-for "rq" 'u32 (lu 0) (vu "world") (lu 1)
+              (append
+                (list
+                  (cg/c-let "qp" 'u64
+                    (ap (cg/c-select 'u64 (cg/c-cmp 'eq 'u32 (vu "rq") (vu "rank")) (vp "in") (zc-slot-addr (vu "rq")))
+                        bo-e))
+                  (cg/c-ldv 'global 'u32 4 '("w4" "w5" "w6" "w7") (vp "qp")))
+                (stmts-bf16-unpack8 4 "b" 0)
+                (list
+                  (cg/c-if (cg/c-cmp 'eq 'u32 (vu "rq") (lu 0))
+                    (list (cg/c-set "a0" 'f32 (vf "b0")) (cg/c-set "a1" 'f32 (vf "b1"))
+                          (cg/c-set "a2" 'f32 (vf "b2")) (cg/c-set "a3" 'f32 (vf "b3"))
+                          (cg/c-set "a4" 'f32 (vf "b4")) (cg/c-set "a5" 'f32 (vf "b5"))
+                          (cg/c-set "a6" 'f32 (vf "b6")) (cg/c-set "a7" 'f32 (vf "b7")))
+                    (stmts-add8 0))))))))
       (stmts-pack-bf16x8)
       (stmts-bf16-unpack8 0 "a" 0)
       (list
@@ -412,6 +421,11 @@
                (list
                  (cg/c-let "has_res" 'bool (cg/c-cmp 'ne 'u64 (vp "res") (lp 0)))
                  (cg/c-let "cache_sm" 'bool (cg/c-cmp 'le 'u64 (vp "cols") (lp 8192)))
+                 (cg/c-let "is_w2" 'bool (cg/c-cmp 'eq 'u32 (vu "world") (lu 2)))
+                 (cg/c-let "peer_sl" 'u64 (zc-slot-addr (cg/c-binop 'u32 'bit-xor (vu "rank") (lu 1))))
+                 (cg/c-let "is_r0" 'bool (cg/c-cmp 'eq 'u32 (vu "rank") (lu 0)))
+                 (cg/c-let "r0_p" 'u64 (cg/c-select 'u64 (vb "is_r0") (vp "in") (vp "peer_sl")))
+                 (cg/c-let "r1_p" 'u64 (cg/c-select 'u64 (vb "is_r0") (vp "peer_sl") (vp "in")))
                  (cg/c-let "srow_b" 'u32 (cg/c-smem-base "s_row"))
                  row-loop)
                (stmts-zc-last-cta-done))))
