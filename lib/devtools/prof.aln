@@ -26,6 +26,9 @@
   (import macros :only (let-result))
   (import internal_util :as _iu)
 
+  ;; One string literal joined at compile time from adjacent parts, so long constant text costs no code.
+  (defmacro lit-join (&rest parts) (bytes-concat parts))
+
   ;; ---------------------------------------------------------------------------
   ;; Types
   ;; ---------------------------------------------------------------------------
@@ -99,28 +102,20 @@
     (if (and (fx> v -1000) (fx< v 1000))
       (str v)
       (let* ((raw (str v))
-             (rn (len raw))
-             (start (if (fx< v 0) 1 0))
-             (dlen (fx- rn start))
-             (g (fxmod dlen 3))
-             (g0 (if (fx= g 0) 3 g))
-             (cut (fx+ start g0))
-             ((sb !strbuf) (strbuf-push-slice! (strbuf-new (fx+ rn (fx/ dlen 3))) raw 0 cut)))
-        (push-commas-d! raw cut rn sb))))
+             (n (len raw))
+             (sign (if (fx< v 0) 1 0))
+             (cut (fx+ (fx+ sign 1) (fxmod (fx- (fx- n sign) 1) 3))))
+        (push-commas-d! raw cut n (strbuf-push-slice! (strbuf-new (fx+ n 6)) raw 0 cut)))))
 
-  ;; Appends v / 100 with exactly two decimals ("12.05", "-0.50") directly into sb (safe for -2^60).
+  ;; Appends v / 100 with exactly two decimals ("12.05", "-0.50") directly into sb (safe for -2^60: fx/ floors, and the
+  ;; remainder wraps back into range).
   (def- push-cent! ((sb !strbuf) (v i64)) -> !strbuf
-    (if (fx= v -1152921504606846976)
-      (strbuf-push-str! sb "-11529215046068469.76")
-      (let* ((neg (fx< v 0))
-             (u (if neg (fx- 0 v) v))
-             (whole (fx/ u 100))
-             (rem (fx- u (fx* whole 100)))
-             (d1 (fx/ rem 10))
-             (d0 (fx- rem (fx* d1 10)))
-             ((s1 !strbuf) (if neg (strbuf-push-byte! sb 45) sb))
-             ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 whole) 46)))
-        (strbuf-push-u16! s2 (fxor (fx+ d1 48) (fxshl (fx+ d0 48) 8))))))
+    (let* ((neg (fx< v 0))
+           (q (if neg (fx- 0 (fx/ (fx+ v 99) 100)) (fx/ v 100)))
+           (r (fx- (if neg (fx- 0 v) v) (fx* q 100)))
+           ((s1 !strbuf) (if neg (strbuf-push-byte! sb 45) sb))
+           ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s1 q) 46)))
+      (strbuf-push-u16! s2 (fx+ (fx+ (fx/ r 10) 12336) (fxshl (fxmod r 10) 8)))))
 
   ;; Formats v / 100 with exactly two decimals ("12.05", "-0.50") from one !strbuf, safe for -2^60.
   (def fmt-cent ((v i64)) -> str
@@ -130,9 +125,13 @@
   (def fmt-bytes ((v i64)) -> str
     (cond
       ((fx< v 1024) (cat (str v) " B"))
-      ((fx< v 1048576) (cat (fmt-cent (mul-div v 100 1024)) " KiB"))
-      ((fx< v 1073741824) (cat (fmt-cent (mul-div v 100 1048576)) " MiB"))
-      (t (cat (fmt-cent (mul-div v 100 1073741824)) " GiB"))))
+      ((fx< v 1048576) (fmt-unit v 1024 " KiB"))
+      ((fx< v 1073741824) (fmt-unit v 1048576 " MiB"))
+      (t (fmt-unit v 1073741824 " GiB"))))
+
+  ;; v in units of `unit` with two decimals, then the suffix.
+  (def- fmt-unit ((v i64) (unit i64) (suffix str)) -> str
+    (cat (fmt-cent (mul-div v 100 unit)) suffix))
 
   ;; Signed overflow-free v * scale / total, truncating toward zero (|v| is clamped to 2^59 before negating, so the
   ;; most negative fixnum is safe); used for percentages, pixels and colors.
@@ -152,13 +151,11 @@
   ;; XML-escapes s for element text and quoted attributes: & < > " ' become entities, while C0 controls other than
   ;; tab/LF/CR, DEL, invalid UTF-8 and U+FFFE/U+FFFF become U+FFFD, so no symbol name can inject markup.
   (def xml-escape ((s str)) -> str
-    (let ((n (len s)))
-      (if (plain-p s 0 n nil) s (string-join (reverse (esc-loop s 0 n 0 nil nil)) ""))))
+    (escape s nil))
 
   ;; JSON string literal for s: quote, backslash and control bytes escaped, invalid UTF-8 replaced by U+FFFD.
   (def json-str ((s str)) -> str
-    (let ((n (len s)))
-      (cat "\"" (if (plain-p s 0 n t) s (string-join (reverse (esc-loop s 0 n 0 t nil)) "")) "\"")))
+    (cat "\"" (escape s t) "\""))
 
   ;; ---------------------------------------------------------------------------
   ;; JSON decoder (RFC 8259, depth-limited, never raises)
@@ -193,8 +190,12 @@
                    (JPErr err)
                    (jp-str-buf s nx n nx
                      (_iu/push-utf8! (strbuf-push-slice! (strbuf-new (fx+ (fx- j seg) 64)) s seg j) cp)))))
-              ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str j))))
+              ((fx< b 32) (JPErr (at-byte "raw control byte inside JSON string" j)))
               (t (jp-str-loop s (fx+ j 1) n seg))))))))
+
+  ;; Byte i of s[0..n), or -1 past its end.
+  (def- byte-at ((s str) (i i64) (n i64)) -> i64
+    (if (fx< i n) (byte s i) -1))
 
   ;; Scans the rest of a string that had an escape, copying each unescaped run from seg into out.
   (def- jp-str-buf ((s str) (i i64) (n i64) (seg i64) (out !strbuf)) -> JP
@@ -208,7 +209,7 @@
              (if (fx< cp 0)
                (JPErr err)
                (jp-str-buf s nx n nx (_iu/push-utf8! (strbuf-push-slice! out s seg i) cp)))))
-          ((fx< b 32) (JPErr (cat "raw control byte inside JSON string at byte " (str i))))
+          ((fx< b 32) (JPErr (at-byte "raw control byte inside JSON string" i)))
           (t (jp-str-buf s (fx+ i 1) n seg out))))))
 
   ;; Finishes a decoded string, keeping the 64 MiB limit and the runtime's exact error text (trailing newline
@@ -238,14 +239,14 @@
              (rep (jp-escape-byte e)))
         (cond
           ((fx= e 117) (jp-unicode s j n))
-          ((fx< rep 0) (values -1 (cat "invalid JSON escape at byte " (str (fx- i 1))) i))
+          ((fx< rep 0) (values -1 (at-byte "invalid JSON escape" (fx- i 1)) i))
           (t (values rep "" j))))))
 
   ;; Decodes \uXXXX at s[i] (joining a following low surrogate; lone surrogates become U+FFFD), returning (cp, err, next).
   (def- jp-unicode ((s str) (i i64) (n i64)) -> (values i64 str i64)
     (let ((cp (hex4 s i n)))
       (cond
-        ((fx< cp 0) (values -1 (cat "invalid \\u escape at byte " (str i)) i))
+        ((fx< cp 0) (values -1 (at-byte "invalid \\u escape" i) i))
         ((and (fx>= cp 55296) (fx<= cp 56319))
          (let ((lo (if (string-eq-at s (fx+ i 4) "\\u") (hex4 s (fx+ i 6) n) -1)))
            (if (and (fx>= lo 56320) (fx<= lo 57343))
@@ -258,38 +259,22 @@
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (digit-p (byte s i))) (scan-digits s (fx+ i 1) n) i))
 
-  ;; Scans digits from i up to n while accumulating up to 18 digits in one pass; returns (values end-idx val).
-  (def- scan-uint-acc ((s str) (i i64) (n i64) (d0 i64) (acc i64)) -> (values i64 i64)
-    (if (fx>= i n)
-      (values i acc)
-      (let ((d (fx- (byte s i) 48)))
-        (if (and (fx>= d 0) (fx<= d 9))
-          (if (fx< (fx- i d0) 18)
-            (scan-uint-acc s (fx+ i 1) n d0 (fx+ (fx* acc 10) d))
-            (values (scan-digits s (fx+ i 1) n) -1))
-          (values i acc)))))
-
-  ;; Parses an RFC 8259 number at s[i] in a single digit pass: up to 18-digit integers become JInt, else JNum text.
+  ;; Parses an RFC 8259 number at s[i]: up to 18-digit integers become JInt, else JNum text.
   (def- jp-number ((s str) (i i64) (n i64)) -> JP
     (let* ((neg (fx= (byte s i) 45))
-           (d0 (if neg (fx+ i 1) i)))
-      (bind (d1 v) (scan-uint-acc s d0 n d0 0)
-        (cond
-          ((fx= d1 d0) (JPErr (cat "invalid JSON number at byte " (str i))))
-          ((and (fx= (byte s d0) 48) (fx> (fx- d1 d0) 1)) (JPErr (cat "leading zero in JSON number at byte " (str i))))
-          (t
-           (let ((b1 (if (fx< d1 n) (byte s d1) 0)))
-             (if (and (fx>= v 0) (not (fx= b1 46)) (not (fx= b1 101)) (not (fx= b1 69)))
-               (JPOk (JInt (if neg (fx- 0 v) v)) d1)
-               (let* ((f0 (if (fx= b1 46) (fx+ d1 1) d1))
-                      (f1 (if (fx= f0 d1) d1 (scan-digits s f0 n)))
-                      (e0 (if (and (fx< f1 n) (or (fx= (byte s f1) 101) (fx= (byte s f1) 69))) (fx+ f1 1) f1))
-                      (e1 (if (and (fx> e0 f1) (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
-                      (e2 (if (fx> e0 f1) (scan-digits s e1 n) e1)))
-                 (cond
-                   ((or (and (fx> f0 d1) (fx= f1 f0)) (and (fx> e0 f1) (fx= e2 e1)))
-                    (JPErr (cat "invalid JSON number at byte " (str i))))
-                   (t (JPOk (JNum (sub s i e2)) e2)))))))))))
+           (d0 (if neg (fx+ i 1) i))
+           (d1 (scan-digits s d0 n))
+           (f (if (fx= (byte-at s d1 n) 46) (scan-digits s (fx+ d1 1) n) d1))
+           (exp-p (fx= (fxor (byte-at s f n) 32) 101))
+           (sg (if exp-p (byte-at s (fx+ f 1) n) 0))
+           (e0 (fx+ f (if (or (fx= sg 43) (fx= sg 45)) 2 1)))
+           (e (if exp-p (scan-digits s e0 n) f)))
+      (cond
+        ((or (fx= d1 d0) (fx= f (fx+ d1 1)) (and exp-p (fx= e e0)))
+         (JPErr (at-byte (if (and (fx> d1 (fx+ d0 1)) (fx= (byte s d0) 48)) "leading zero in JSON number" "invalid JSON number") i)))
+        ((and (fx> d1 (fx+ d0 1)) (fx= (byte s d0) 48)) (JPErr (at-byte "leading zero in JSON number" i)))
+        ((and (fx= e d1) (fx<= (fx- d1 d0) 18)) (let ((v (uint-loop s d0 d1 0))) (JPOk (JInt (if neg (fx- 0 v) v)) d1)))
+        (t (JPOk (JNum (sub s i e)) e)))))
 
   ;; String payload of a JSON string value, or "" for any other kind.
   (def- jval-str ((v JVal)) -> str
@@ -302,85 +287,74 @@
     (JpArrF (acc (list JVal)))
     (JpObjF (key str) (acc (list (pair str JVal)))))
 
+  ;; skip-ws behind a one-compare test for the common token that follows without whitespace.
+  (def- jp-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx> (byte s i) 32)) i (skip-ws s i n)))
+
+  ;; Error for a container that ends (b < 0) or continues without a separator at byte e.
+  (def- jp-sep-err ((b i64) (open str) (sep str) (e i64)) -> JP
+    (JPErr (if (fx< b 0) open (at-byte sep e))))
+
   ;; Single self-tail-recursive JSON parser (phase 0 value, 1 return value to parent, 2 object key).
-  (def- jp-loop ((phase i64) (s str) (i i64) (n i64) (depth i64) (val JVal) (stk (list JpFrame))) -> JP
-    (cond
-      ((fx= phase 1)
-       (if (null stk)
-         (JPOk val i)
-         (let ((e (skip-ws s i n)) (rest (cdr stk)) (pd (fx- depth 1)))
+  (def- jp-loop ((phase i64) (s str) (i0 i64) (n i64) (depth i64) (val JVal) (stk (list JpFrame))) -> JP
+    (let* ((i (jp-ws s i0 n))
+           (b (byte-at s i n))
+           (nx (fx+ i 1)))
+      (cond
+        ((fx= phase 1)
+         (if (null stk)
+           (JPOk val i)
            (match (car stk)
              ((JpArrF acc)
               (let ((acc2 (cons val acc)))
                 (cond
-                  ((fx>= e n) (JPErr "unterminated JSON array"))
-                  ((fx= (byte s e) 44) (jp-loop 0 s (fx+ e 1) n depth val (cons (JpArrF acc2) rest)))
-                  ((fx= (byte s e) 93) (jp-loop 1 s (fx+ e 1) n pd (JArr (reverse acc2)) rest))
-                  (t (JPErr (cat "expected ',' or ']' at byte " (str e)))))))
+                  ((fx= b 44) (jp-loop 0 s nx n depth val (cons (JpArrF acc2) (cdr stk))))
+                  ((fx= b 93) (jp-loop 1 s nx n (fx- depth 1) (JArr (reverse acc2)) (cdr stk)))
+                  (t (jp-sep-err b "unterminated JSON array" "expected ',' or ']'" i)))))
              ((JpObjF key acc)
               (let ((acc2 (cons (cons key val) acc)))
                 (cond
-                  ((fx>= e n) (JPErr "unterminated JSON object"))
-                  ((fx= (byte s e) 44) (jp-loop 2 s (fx+ e 1) n pd val (cons (JpObjF "" acc2) rest)))
-                  ((fx= (byte s e) 125) (jp-loop 1 s (fx+ e 1) n pd (JObj (reverse acc2)) rest))
-                  (t (JPErr (cat "expected ',' or '}' at byte " (str e)))))))))))
-      ((fx= phase 2)
-       (let ((j (skip-ws s i n)))
-         (if (or (fx>= j n) (not (fx= (byte s j) 34)))
-           (JPErr (cat "expected a JSON object key at byte " (str j)))
-           (match (jp-str-loop s (fx+ j 1) n (fx+ j 1))
+                  ((fx= b 44) (jp-loop 2 s nx n (fx- depth 1) val (cons (JpObjF "" acc2) (cdr stk))))
+                  ((fx= b 125) (jp-loop 1 s nx n (fx- depth 1) (JObj (reverse acc2)) (cdr stk)))
+                  (t (jp-sep-err b "unterminated JSON object" "expected ',' or '}'" i))))))))
+        ((fx= phase 2)
+         (if (not (fx= b 34))
+           (JPErr (at-byte "expected a JSON object key" i))
+           (match (jp-str-loop s nx n nx)
              ((JPErr m) (JPErr m))
              ((JPOk kv k1)
-              (let ((c (skip-ws s k1 n)))
-                (if (or (fx>= c n) (not (fx= (byte s c) 58)))
-                  (JPErr (cat "expected ':' at byte " (str c)))
+              (let ((c (jp-ws s k1 n)))
+                (if (not (fx= (byte-at s c n) 58))
+                  (JPErr (at-byte "expected ':'" c))
                   (match (car stk)
                     ((JpObjF _ acc)
                      (jp-loop 0 s (fx+ c 1) n (fx+ depth 1) val (cons (JpObjF (jval-str kv) acc) (cdr stk))))
-                    (_ (JPErr "internal JSON object frame error"))))))))))
-      (t
-       (let ((j (skip-ws s i n)))
-         (cond
-           ((fx>= j n) (JPErr "unexpected end of JSON input"))
-           ((fx> depth 64) (JPErr "JSON nesting deeper than 64 levels"))
-           (t
-            (let ((b (byte s j)))
-              (cond
-                ((fx= b 123)
-                 (let ((k (skip-ws s (fx+ j 1) n)))
-                   (if (and (fx< k n) (fx= (byte s k) 125))
-                     (jp-loop 1 s (fx+ k 1) n depth (JObj nil) stk)
-                     (jp-loop 2 s k n depth val (cons (JpObjF "" nil) stk)))))
-                ((fx= b 91)
-                 (let ((k (skip-ws s (fx+ j 1) n)))
-                   (if (and (fx< k n) (fx= (byte s k) 93))
-                     (jp-loop 1 s (fx+ k 1) n depth (JArr nil) stk)
-                     (jp-loop 0 s k n (fx+ depth 1) val (cons (JpArrF nil) stk)))))
-                ((fx= b 34)
-                 (match (jp-str-loop s (fx+ j 1) n (fx+ j 1))
-                   ((JPErr m) (JPErr m))
-                   ((JPOk v nx) (jp-loop 1 s nx n depth v stk))))
-                ((or (fx= b 45) (digit-p b))
-                 (match (jp-number s j n)
-                   ((JPErr m) (JPErr m))
-                   ((JPOk v nx) (jp-loop 1 s nx n depth v stk))))
-                ((string-eq-at s j "true") (jp-loop 1 s (fx+ j 4) n depth (JBool t) stk))
-                ((string-eq-at s j "false") (jp-loop 1 s (fx+ j 5) n depth (JBool nil) stk))
-                ((string-eq-at s j "null") (jp-loop 1 s (fx+ j 4) n depth (JNull) stk))
-                (t (JPErr (cat "unexpected character in JSON at byte " (str j))))))))))))
+                    (_ (JPErr "internal JSON object frame error")))))))))
+        ((fx< b 0) (JPErr "unexpected end of JSON input"))
+        ((fx> depth 64) (JPErr "JSON nesting deeper than 64 levels"))
+        ((or (fx= b 123) (fx= b 91))
+         (let* ((k (jp-ws s nx n))
+                (obj-p (fx= b 123)))
+           (cond
+             ((fx= (byte-at s k n) (fx+ b 2)) (jp-loop 1 s (fx+ k 1) n depth (if obj-p (JObj nil) (JArr nil)) stk))
+             (obj-p (jp-loop 2 s k n depth val (cons (JpObjF "" nil) stk)))
+             (t (jp-loop 0 s k n (fx+ depth 1) val (cons (JpArrF nil) stk))))))
+        ((or (fx= b 34) (fx= b 45) (digit-p b))
+         (match (if (fx= b 34) (jp-str-loop s nx n nx) (jp-number s i n))
+           ((JPErr m) (JPErr m))
+           ((JPOk v k) (jp-loop 1 s k n depth v stk))))
+        ((string-eq-at s i "true") (jp-loop 1 s (fx+ i 4) n depth (JBool t) stk))
+        ((string-eq-at s i "false") (jp-loop 1 s (fx+ i 5) n depth (JBool nil) stk))
+        ((string-eq-at s i "null") (jp-loop 1 s (fx+ i 4) n depth (JNull) stk))
+        (t (JPErr (at-byte "unexpected character in JSON" i))))))
 
-  ;; Parses any JSON value at i, refusing nesting deeper than 64 levels with O(1) call stack.
-  (def- jp-value ((s str) (i i64) (n i64) (depth i64)) -> JP
-    (jp-loop 0 s i n depth (JNull) nil))
-
-  ;; Decodes one complete JSON document, rejecting empty input and trailing non-whitespace.
+  ;; Decodes one complete JSON document (nesting up to 64 levels, O(1) call stack), rejecting empty input and trailing
+  ;; non-whitespace.
   (def json-decode ((s str)) -> (r/Result JVal str)
     (let ((n (len s)))
-      (match (jp-value s 0 n 0)
+      (match (jp-loop 0 s 0 n 0 (JNull) nil)
         ((JPErr m) (r/Err m))
-        ((JPOk v i)
-         (let ((j (skip-ws s i n)))
-           (if (fx< j n) (r/Err (cat "trailing data after JSON value at byte " (str j))) (r/Ok v)))))))
+        ((JPOk v i) (if (fx< i n) (err-at "trailing data after JSON value" i) (r/Ok v))))))
 
   ;; First value bound to key in a decoded object's members, or nil.
   (def- jfield ((kvs (list (pair str JVal))) (key str)) -> (? JVal)
@@ -389,14 +363,18 @@
       ((equal (car (car kvs)) key) (cdr (car kvs)))
       (t (jfield (cdr kvs) key))))
 
-  ;; Exact integer payload in 0..2^59 of an optional JSON value, or -1 (absent, negative, too large or not an
-  ;; integer).
-  (def- jval-uint ((v (? JVal))) -> i64
-    (if (null v)
-      -1
-      (match v
-        ((JInt k) (if (or (fx< k 0) (fx> k (cap59))) -1 k))
-        (_ -1))))
+  ;; Exact integer in 0..2^59 bound to key, or -1 (absent, negative, too large or not an integer).
+  (def- field-uint ((kvs (list (pair str JVal))) (key str)) -> i64
+    (let ((v (jfield kvs key)))
+      (if (null v)
+        -1
+        (match v
+          ((JInt k) (if (or (fx< k 0) (fx> k (cap59))) -1 k))
+          (_ -1)))))
+
+  ;; String bound to "fn", or "" when absent or not a string.
+  (def- field-fn ((kvs (list (pair str JVal)))) -> str
+    (let ((v (jfield kvs "fn"))) (if (null v) "" (jval-str v))))
 
   ;; ---------------------------------------------------------------------------
   ;; Rows and the Profile model
@@ -408,58 +386,50 @@
 
   ;; Merges two rows of the same function by summing their counters.
   (def- add-rows ((a Row) (b Row)) -> Row
-    (make-row (row-name a) (add-known (row-calls a) (row-calls b)) (add-known (row-self a) (row-self b))
-      (sat-add (row-total a) (row-total b))))
+    (match a
+      ((Row n c s w)
+       (match b ((Row _ c2 s2 w2) (make-row n (add-known c c2) (add-known s s2) (sat-add w w2)))))))
 
   ;; Indexes rows by function name in place via !map, summing duplicates (several profile documents of one run).
   (def- merge-rows ((rows (list Row)) (m (!map str Row))) -> (map str Row)
     (if (null rows)
       (let (((done (map str Row)) m)) done)
       (let* ((x (car rows))
-             (old (get m (row-name x))))
-        (merge-rows (cdr rows) (put m (row-name x) (if (null old) x (add-rows old x)))))))
+             (n (row-name x))
+             (old (get m n)))
+        (merge-rows (cdr rows) (put m n (if (null old) x (add-rows old x)))))))
 
-  ;; Fills a unique !map keyed by (negated sort weight . name) so canonical map-keys order is hottest first.
-  (def- sort-fill ((rows (list Row)) (by-self bool) (m (!map (pair i64 str) Row))) -> (map (pair i64 str) Row)
+  ;; Fills a unique !map keyed by (negated sort weight . name) with the row m holds for each name of rows (the row itself
+  ;; without one), so canonical map-keys order is hottest first.
+  (def- sort-fill ((rows (list Row)) (m (map str Row)) (by-self bool) (out (!map (pair i64 str) Row))) -> (map (pair i64 str) Row)
     (if (null rows)
-      (let (((done (map (pair i64 str) Row)) m)) done)
-      (let ((x (car rows)))
-        (sort-fill (cdr rows) by-self (put m (cons (fx- 0 (if by-self (row-self x) (row-total x))) (row-name x)) x)))))
+      (let (((done (map (pair i64 str) Row)) out)) done)
+      (let* ((x (get-or m (row-name (car rows)) (car rows)))
+             (key (match x ((Row n _ s w) (cons (fx- 0 (if by-self s w)) n)))))
+        (sort-fill (cdr rows) m by-self (put out key x)))))
 
-  ;; Collects the rows of a sort map in key order.
-  (def- vals-in-order ((ks (list (pair i64 str))) (m (map (pair i64 str) Row)) (acc (list Row))) -> (list Row)
+  ;; Collects the values of the keys ks of m in key order.
+  (def- (vals-of a b) ((ks (list a)) (m (map a b)) (acc (list b))) -> (list b)
     (if (null ks)
       (reverse acc)
-      (let ((v (get m (car ks))))
-        (vals-in-order (cdr ks) m (if (null v) acc (cons v acc))))))
+      (let ((v (get m (car ks)))) (vals-of (cdr ks) m (if (null v) acc (cons v acc))))))
 
-  ;; Orders rows hottest first by self (or total) weight, ties broken by name; names must be unique.
-  (def- sort-rows ((rows (list Row)) (by-self bool)) -> (list Row)
+  ;; Orders the rows of m named in rows hottest first by self (or total) weight, ties broken by name.
+  (def- sort-rows ((rows (list Row)) (m (map str Row)) (by-self bool)) -> (list Row)
     (let* (((m0 (!map (pair i64 str) Row)) (map))
-           (m (sort-fill rows by-self m0)))
-      (vals-in-order (map-keys m) m nil)))
-
-  ;; Collects the rows of a name-keyed map in key order.
-  (def- str-map-rows ((ks (list str)) (m (map str Row)) (acc (list Row))) -> (list Row)
-    (if (null ks)
-      (reverse acc)
-      (let ((v (get m (car ks))))
-        (str-map-rows (cdr ks) m (if (null v) acc (cons v acc))))))
-
-  ;; Unique-name rows sorted hottest first.
-  (def- normalize-rows ((rows (list Row)) (by-self bool)) -> (list Row)
-    (let* (((m0 (!map str Row)) (map))
-           (m (merge-rows rows m0)))
-      (sort-rows (str-map-rows (map-keys m) m nil) by-self)))
+           (s (sort-fill rows m by-self m0)))
+      (vals-of (map-keys s) s nil)))
 
   ;; Shared caveat for Alien's instrumented flat profiles.
   (def- flat-note () -> str
     "flat profile: inclusive time per function without call stacks (self time unknown; tail calls end a frame, recursion counts every nested level)")
 
-  ;; Builds a flat (call-path-free) profile from per-function rows.
+  ;; Builds a flat (call-path-free) profile from per-function rows, merged by name.
   (def- flat-profile ((src str) (unit str) (rows (list Row)) (gc (list (pair str i64))) (notes (list str))) -> Profile
-    (let (((st (map str i64)) (map)))
-      (make-profile src unit nil st (normalize-rows rows nil) gc notes)))
+    (let* (((m0 (!map str Row)) (map))
+           (m (merge-rows rows m0))
+           ((st (map str i64)) (map)))
+      (make-profile src unit nil st (sort-rows rows m nil) gc notes)))
 
   ;; Number of function rows in a profile.
   (def frame-count ((p Profile)) -> i64
@@ -471,35 +441,39 @@
 
   ;; Largest inclusive weight among rows.
   (def- max-row-total ((rows (list Row)) (best i64)) -> i64
-    (if (null rows) best (max-row-total (cdr rows) (if (fx> (row-total (car rows)) best) (row-total (car rows)) best))))
+    (if (null rows) best (max-row-total (cdr rows) (match (car rows) ((Row _ _ _ w) (if (fx> w best) w best))))))
 
   ;; Reference weight of a profile: every sample of a hierarchical profile, or the hottest row of a flat one.
   (def profile-total ((p Profile)) -> i64
-    (if (profile-hier p)
-      (sum-stacks (map-keys (profile-stacks p)) (profile-stacks p) 0)
-      (max-row-total (profile-rows p) 0)))
+    (match p
+      ((Profile _ _ hier stacks rows _ _) (if hier (sum-stacks (map-keys stacks) stacks 0) (max-row-total rows 0)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Alien --profile-json, --profile, --trace and --gc-stats parsers
   ;; ---------------------------------------------------------------------------
 
+  ;; Error about the --profile-json entry idx.
+  (def- (entry-err a) ((idx i64) (msg str)) -> (r/Result a str)
+    (r/Err (cat "profile entry " (str idx) msg)))
+
+  ;; Error about the input line no.
+  (def- (line-err a) ((no i64) (msg str)) -> (r/Result a str)
+    (r/Err (cat "line " (str no) msg)))
+
   ;; Converts one decoded --profile-json entry into (unit . Row); the weight is cycles, else ns.
   (def- pj-entry ((v JVal) (idx i64)) -> (r/Result (pair str Row) str)
     (match v
       ((JObj kvs)
-       (let* ((fv (jfield kvs "fn"))
-              (name (if (null fv) "" (jval-str fv)))
-              (calls (jval-uint (jfield kvs "calls")))
-              (cyc (jval-uint (jfield kvs "cycles")))
-              (ns (jval-uint (jfield kvs "ns")))
-              (w (if (fx>= cyc 0) cyc ns))
-              (label (cat "profile entry " (str idx))))
+       (let* ((name (field-fn kvs))
+              (calls (field-uint kvs "calls"))
+              (cyc (field-uint kvs "cycles"))
+              (w (if (fx>= cyc 0) cyc (field-uint kvs "ns"))))
          (cond
-           ((fx= (len name) 0) (r/Err (cat label ": missing or empty \"fn\" string")))
-           ((fx< calls 0) (r/Err (cat label " (" (clean-name name) "): \"calls\" must be an integer in 0..2^59")))
-           ((fx< w 0) (r/Err (cat label " (" (clean-name name) "): \"cycles\" must be an integer in 0..2^59")))
+           ((fx= (len name) 0) (entry-err idx ": missing or empty \"fn\" string"))
+           ((or (fx< calls 0) (fx< w 0))
+            (entry-err idx (cat " (" (clean-name name) "): \"" (if (fx< calls 0) "calls" "cycles") "\" must be an integer in 0..2^59")))
            (t (r/Ok (cons (if (fx>= cyc 0) "cycles" "ns") (make-row (clean-name name) calls -1 w)))))))
-      (_ (r/Err (cat "profile entry " (str idx) " is not a JSON object")))))
+      (_ (entry-err idx " is not a JSON object"))))
 
   ;; Converts every entry of one "profile" array, requiring a single weight unit.
   (def- pj-entries ((xs (list JVal)) (idx i64) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
@@ -507,19 +481,17 @@
       (r/Ok (cons unit acc))
       (let-result ((p (pj-entry (car xs) idx)))
         (if (and (fx> (len unit) 0) (not (equal unit (car p))))
-          (r/Err (cat "profile entry " (str idx) " mixes cycles and ns weights"))
+          (entry-err idx " mixes cycles and ns weights")
           (pj-entries (cdr xs) (fx+ idx 1) (car p) (cons (cdr p) acc))))))
 
-  ;; Extracts (unit . rows) from one decoded {"profile":[...]} document.
-  (def- pj-doc ((v JVal) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
-    (match v
-      ((JObj kvs)
-       (let ((pv (jfield kvs "profile")))
-         (if (null pv)
-           (r/Err "JSON object has no \"profile\" array")
-           (match pv
-             ((JArr xs) (pj-entries xs 0 unit acc))
-             (_ (r/Err "\"profile\" is not a JSON array"))))))
+  ;; Decodes one {"profile":[...]} document into (unit . rows), prepending its rows to acc.
+  (def- pj-doc ((text str) (unit str) (acc (list Row))) -> (r/Result (pair str (list Row)) str)
+    (match (json-decode text)
+      ((r/Err e) (r/Err (cat "malformed profile JSON: " e)))
+      ((r/Ok (JObj kvs))
+       (match (jfield kvs "profile")
+         ((JArr xs) (pj-entries xs 0 unit acc))
+         (v (r/Err (if (null v) "JSON object has no \"profile\" array" "\"profile\" is not a JSON array")))))
       (_ (r/Err "profile JSON is not an object"))))
 
   ;; True for a line that holds a one-line Alien --profile-json document.
@@ -535,14 +507,9 @@
       ((null lines) (vec unit acc found first-err skipped))
       ((not (pj-line-p (car lines))) (pj-lines (cdr lines) unit acc found first-err skipped))
       (t
-       (match (json-decode (trim (car lines)))
-         ((r/Err e)
-          (pj-lines (cdr lines) unit acc found (if (fx= (len first-err) 0) (cat "malformed profile JSON: " e) first-err)
-            (fx+ skipped 1)))
-         ((r/Ok v)
-          (match (pj-doc v unit acc)
-            ((r/Err e) (pj-lines (cdr lines) unit acc found (if (fx= (len first-err) 0) e first-err) (fx+ skipped 1)))
-            ((r/Ok p) (pj-lines (cdr lines) (car p) (cdr p) (fx+ found 1) first-err skipped))))))))
+       (match (pj-doc (trim (car lines)) unit acc)
+         ((r/Err e) (pj-lines (cdr lines) unit acc found (if (fx= (len first-err) 0) e first-err) (fx+ skipped 1)))
+         ((r/Ok p) (pj-lines (cdr lines) (car p) (cdr p) (fx+ found 1) first-err skipped))))))
 
   ;; Text without its --gc-stats lines, so a pretty-printed document followed by GC counters still decodes whole.
   (def- non-gc-text ((lines (list str)) (acc (list str))) -> str
@@ -559,22 +526,20 @@
 
   ;; Wraps parsed --profile-json rows into a flat profile, rejecting an empty one; skipped counts candidate lines that
   ;; were not profile documents.
-  (def- pj-finish ((unit str) (rows (list Row)) (text str) (skipped i64)) -> (r/Result Profile str)
+  (def- pj-finish ((unit str) (rows (list Row)) (lines (list str)) (skipped i64)) -> (r/Result Profile str)
     (if (null rows)
       (r/Err "profile is empty: was the program built with --profile-json?")
       (let* ((n1 (if (fx> skipped 0)
                    (list (cat "ignored " (str skipped) " line(s) that mention \"profile\" but are not profile documents"))
                    nil))
              (n2 (if (fx>= (length rows) 25) (cons "the runtime reports only its 25 hottest functions" n1) n1)))
-        (r/Ok (flat-profile "alien-profile-json" unit rows (parse-gc-stats text) (cons (flat-note) n2))))))
+        (r/Ok (flat-profile "alien-profile-json" unit rows (gc-lines lines nil) (cons (flat-note) n2))))))
 
   ;; Decodes the whole text as one (possibly pretty-printed) profile document, or reports fallback.
-  (def- pj-whole ((whole str) (text str) (fallback str)) -> (r/Result Profile str)
-    (if (not (starts-p whole "{"))
-      (r/Err fallback)
-      (match (json-decode whole)
-        ((r/Err e) (r/Err (cat "malformed profile JSON: " e)))
-        ((r/Ok v) (let-result ((p (pj-doc v "" nil))) (pj-finish (car p) (cdr p) text 0))))))
+  (def- pj-whole ((whole str) (lines (list str)) (fallback str)) -> (r/Result Profile str)
+    (if (starts-p whole "{")
+      (let-result ((p (pj-doc whole "" nil))) (pj-finish (car p) (cdr p) lines 0))
+      (r/Err fallback)))
 
   ;; Parses Alien --profile-json output: every valid {"profile":[...]} line (or the whole text, without --gc-stats
   ;; lines, when it is one pretty-printed document) is decoded and merged by function name; GC lines become counters.
@@ -583,8 +548,8 @@
            (res (pj-lines lines "" nil 0 "" 0))
            (first-err (at res 3)))
       (if (fx> (at res 2) 0)
-        (pj-finish (at res 0) (at res 1) text (at res 4))
-        (pj-whole (trim (non-gc-text lines nil)) text
+        (pj-finish (at res 0) (at res 1) lines (at res 4))
+        (pj-whole (trim (non-gc-text lines nil)) lines
           (if (fx> (len first-err) 0)
             first-err
             "no {\"profile\":[...]} document found (expected Alien --profile-json output)")))))
@@ -612,50 +577,50 @@
           ((and in-sec (starts-p line "  at "))
            (let ((row (pt-line line)))
              (if (null row)
-               (r/Err (cat "line " (str no) ": malformed --profile row"))
+               (line-err no ": malformed --profile row")
                (pt-lines (cdr lines) (fx+ no 1) seen in-sec (cons row acc)))))
           (t (pt-lines (cdr lines) (fx+ no 1) seen nil acc))))))
 
   ;; Parses Alien --profile text output (PROFILE_TOP: section) into a flat profile.
   (def parse-profile-text ((text str)) -> (r/Result Profile str)
-    (let-result ((rows (pt-lines (split-lines text) 1 nil nil nil)))
-      (if (null rows)
-        (r/Err "profile is empty: was the program built with --profile?")
-        (r/Ok (flat-profile "alien-profile" "cycles" rows (parse-gc-stats text) (list (flat-note)))))))
+    (let ((lines (split-lines text)))
+      (let-result ((rows (pt-lines lines 1 nil nil nil)))
+        (if (null rows)
+          (r/Err "profile is empty: was the program built with --profile?")
+          (r/Ok (flat-profile "alien-profile" "cycles" rows (gc-lines lines nil) (list (flat-note))))))))
 
   ;; Adds one decoded TRACE event (one call and its inclusive ns) to the per-function map.
   (def- tr-event ((v JVal) (no i64) (m (map str Row))) -> (r/Result (map str Row) str)
     (match v
       ((JObj kvs)
-       (let* ((fv (jfield kvs "fn"))
-              (name (if (null fv) "" (jval-str fv)))
-              (ns (jval-uint (jfield kvs "ns"))))
+       (let ((name (field-fn kvs))
+             (ns (field-uint kvs "ns")))
          (if (or (fx= (len name) 0) (fx< ns 0))
-           (r/Err (cat "line " (str no) ": TRACE event needs \"fn\" and an \"ns\" integer in 0..2^59"))
+           (line-err no ": TRACE event needs \"fn\" and an \"ns\" integer in 0..2^59")
            (let* ((nm (clean-name name))
                   (old (get m nm))
                   (row (make-row nm 1 -1 ns)))
              (r/Ok (put m nm (if (null old) row (add-rows old row))))))))
-      (_ (r/Err (cat "line " (str no) ": TRACE event is not a JSON object")))))
+      (_ (line-err no ": TRACE event is not a JSON object"))))
 
   ;; Folds every TRACE {...} line into per-function rows.
-  (def- tr-lines ((lines (list str)) (no i64) (m (map str Row)) (seen i64)) -> (r/Result (pair (map str Row) i64) str)
+  (def- tr-lines ((lines (list str)) (no i64) (m (map str Row))) -> (r/Result (map str Row) str)
     (cond
-      ((null lines) (r/Ok (cons m seen)))
-      ((not (starts-p (car lines) "TRACE {")) (tr-lines (cdr lines) (fx+ no 1) m seen))
+      ((null lines) (r/Ok m))
+      ((not (starts-p (car lines) "TRACE {")) (tr-lines (cdr lines) (fx+ no 1) m))
       (t
-       (let ((line (car lines)))
-         (match (json-decode (sub line 6 (len line)))
-           ((r/Err e) (r/Err (cat "line " (str no) ": malformed TRACE event: " e)))
-           ((r/Ok v) (let-result ((m2 (tr-event v no m))) (tr-lines (cdr lines) (fx+ no 1) m2 (fx+ seen 1)))))))))
+       (match (json-decode (sub (car lines) 6 (len (car lines))))
+         ((r/Err e) (line-err no (cat ": malformed TRACE event: " e)))
+         ((r/Ok v) (let-result ((m2 (tr-event v no m))) (tr-lines (cdr lines) (fx+ no 1) m2)))))))
 
   ;; Aggregates Alien --trace output (TRACE {"fn":..,"ns":..} per return) into exact call counts and inclusive ns.
   (def parse-trace ((text str)) -> (r/Result Profile str)
-    (let (((m0 (map str Row)) (map)))
-      (let-result ((p (tr-lines (split-lines text) 1 m0 0)))
-        (if (fx= (cdr p) 0)
+    (let ((lines (split-lines text))
+          ((m0 (map str Row)) (map)))
+      (let-result ((m (tr-lines lines 1 m0)))
+        (if (fx= (len m) 0)
           (r/Err "no TRACE events found (expected Alien --trace output)")
-          (r/Ok (flat-profile "alien-trace" "ns" (str-map-rows (map-keys (car p)) (car p) nil) (parse-gc-stats text)
+          (r/Ok (flat-profile "alien-trace" "ns" (vals-of (map-keys m) m nil) (gc-lines lines nil)
                   (list "trace profile: exact call counts; trace builds keep every frame, so recursion and loops count each nested level")))))))
 
   ;; Most distinct GC counter names kept (the runtime prints six), so a crafted line with thousands of KEY=VALUE names
@@ -663,19 +628,16 @@
   (def- gc-max-keys () -> i64
     64)
 
-  ;; Adds one counter to an ordered association list (PEAK_* keep the maximum, other counters are summed); a name
-  ;; that is new once gc-max-keys names are present is dropped.
-  (def- gc-add ((acc (list (pair str i64))) (k str) (v i64)) -> (list (pair str i64))
-    (gc-add-loop acc k v nil 0))
-
-  ;; gc-add's tail-recursive scan: pre holds the counters before xs (reversed) and seen their number.
-  (def- gc-add-loop ((xs (list (pair str i64))) (k str) (v i64) (pre (list (pair str i64))) (seen i64)) -> (list (pair str i64))
-    (cond
-      ((null xs) (reverse (if (fx>= seen (gc-max-keys)) pre (cons (cons k v) pre))))
-      ((equal (car (car xs)) k)
-       (let ((old (cdr (car xs))))
-         (append (reverse pre) (cons (cons k (if (starts-p k "PEAK") (if (fx> v old) v old) (sat-add v old))) (cdr xs)))))
-      (t (gc-add-loop (cdr xs) k v (cons (car xs) pre) (fx+ seen 1)))))
+  ;; Adds one counter to an ordered association list of at most gc-max-keys names (PEAK_* keep the maximum, other counters
+  ;; are summed); seen counts the names passed, and a name that is new once the list is full is dropped.
+  (def- gc-add ((xs (list (pair str i64))) (k str) (v i64) (seen i64)) -> (list (pair str i64))
+    (if (null xs)
+      (if (fx>= seen (gc-max-keys)) nil (list (cons k v)))
+      (let* ((x (car xs))
+             (old (cdr x)))
+        (if (equal (car x) k)
+          (cons (cons k (cond ((not (starts-p k "PEAK")) (sat-add v old)) ((fx> v old) v) (t old))) (cdr xs))
+          (cons x (gc-add (cdr xs) k v (fx+ seen 1)))))))
 
   ;; Parses the KEY=VALUE tokens of one GC statistics line into acc.
   (def- gc-tokens ((toks (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
@@ -684,7 +646,7 @@
       (let* ((tk (car toks))
              (eqp (string-find tk "=" 0))
              (v (if (fx<= eqp 0) -1 (parse-count (sub tk (fx+ eqp 1) (len tk))))))
-        (gc-tokens (cdr toks) (if (fx< v 0) acc (gc-add acc (clean-name (sub tk 0 eqp)) v))))))
+        (gc-tokens (cdr toks) (if (fx< v 0) acc (gc-add acc (clean-name (sub tk 0 eqp)) v 0))))))
 
   ;; Collects counters from every GC statistics line.
   (def- gc-lines ((lines (list str)) (acc (list (pair str i64)))) -> (list (pair str i64))
@@ -699,7 +661,7 @@
 
   ;; Merges the GC counters of b into a.
   (def merge-gc ((a (list (pair str i64))) (b (list (pair str i64)))) -> (list (pair str i64))
-    (if (null b) a (merge-gc (gc-add a (car (car b)) (cdr (car b))) (cdr b))))
+    (if (null b) a (merge-gc (gc-add a (car (car b)) (cdr (car b)) 0) (cdr b))))
 
   ;; ---------------------------------------------------------------------------
   ;; Folded stacks and perf script
@@ -726,18 +688,11 @@
   (def- add-stack ((m (!map str i64)) (key str) (w i64)) -> (!map str i64)
     (put m key (fx+ (get-or m key 0) w)))
 
-  ;; Scans line[a+1..i] backwards for a tab (9), returning its index or a if none.
-  (def- last-tab-after ((line str) (i i64) (a i64)) -> i64
-    (cond
-      ((fx<= i a) a)
-      ((fx= (byte line i) 9) i)
-      (t (last-tab-after line (fx- i 1) a))))
-
-  ;; Index of the last space or tab in line, or -1 (uses 4-byte SWAR last-byte for space).
+  ;; Index of the last space or tab in line, or -1.
   (def- last-ws ((line str)) -> i64
     (let* ((n (len line))
-           (a (last-byte line 32 n)))
-      (if (fx< a 0) (last-byte line 9 n) (last-tab-after line (fx- n 1) a))))
+           (a (fx+ (last-byte line 32 n) 1)))
+      (fx+ a (last-byte (sub line a n) 9 (fx- n a)))))
 
   ;; Builds a call-path key directly from semicolon-delimited stack[i..n) into one !strbuf (capping at 256 frames).
   (def- folded-path-key-loop ((stack str) (i i64) (n i64) (depth i64) (sb !strbuf)) -> str
@@ -771,10 +726,10 @@
                  (w (if (fx< k 0) -1 (dec-uint (sub line (fx+ k 1) (len line)))))
                  (se (if (fx< k 0) 0 (trim-end line 0 k))))
             (cond
-              ((or (fx< k 0) (fx= se 0)) (r/Err (cat "line " (str no) ": expected '<frame;frame;...> <count>'")))
-              ((fx< w 0) (r/Err (cat "line " (str no) ": sample count must be a non-negative integer")))
-              ((fx> w 1000000000000000) (r/Err (cat "line " (str no) ": sample count exceeds 10^15")))
-              ((fx> (fx+ total w) 576460752303423488) (r/Err (cat "line " (str no) ": total weight exceeds 2^59")))
+              ((or (fx< k 0) (fx= se 0)) (line-err no ": expected '<frame;frame;...> <count>'"))
+              ((fx< w 0) (line-err no ": sample count must be a non-negative integer"))
+              ((fx> w 1000000000000000) (line-err no ": sample count exceeds 10^15"))
+              ((fx> (fx+ total w) 576460752303423488) (line-err no ": total weight exceeds 2^59"))
               ((fx= w 0) (fold-lines (cdr lines) (fx+ no 1) m total))
               (t (fold-lines (cdr lines) (fx+ no 1)
                    (add-stack m (folded-path-key-loop line 0 se 0 (strbuf-new (fx+ se 16))) w)
@@ -811,18 +766,18 @@
         (stack-rows-loop (cdr keys) stacks s2 t2))))
 
   ;; Builds a hierarchical profile from call-path weights; rows rank by self weight.
-  (def- hier-profile ((src str) (unit str) (stacks (map str i64)) (notes (list str))) -> Profile
+  (def- hier-profile ((src str) (stacks (map str i64)) (gc (list (pair str i64))) (notes (list str))) -> Profile
     (let* (((s0 (!map str i64)) (map))
            ((t0 (!map str i64)) (map))
            (rows (stack-rows-loop (map-keys stacks) stacks s0 t0)))
-      (make-profile src unit t stacks (sort-rows rows t) nil notes)))
+      (make-profile src "samples" t stacks (sort-rows rows (map) t) gc notes)))
 
   ;; Parses folded stacks ("root;child;leaf 42" per line; blank and # lines ignored) into a hierarchical profile;
   ;; frames deeper than 256 levels fold into one "[+N frames]" frame, and --gc-stats lines are kept as GC counters.
   (def parse-folded ((text str)) -> (r/Result Profile str)
-    (let (((m0 (!map str i64)) (map)))
-      (let-result ((m (fold-lines (split-lines text) 1 m0 0)))
-        (r/Ok (profile-with-gc (hier-profile "folded" "samples" m nil) (parse-gc-stats text))))))
+    (let ((lines (split-lines text))
+          ((m0 (!map str i64)) (map)))
+      (let-result ((m (fold-lines lines 1 m0 0))) (r/Ok (hier-profile "folded" m (gc-lines lines nil) nil)))))
 
   ;; Folded lines ("a;b;c 42") of call paths, writing ';' inside a frame name as ':'.
   (def- folded-lines ((ks (list str)) (m (map str i64)) (acc (list str))) -> (list str)
@@ -869,76 +824,53 @@
     (and (fx> (len target) 0) (fx> (len dso) 0)
          (or (equal dso target) (let ((b (base-name target))) (and (fx> (len b) 0) (equal (base-name dso) b))))))
 
-  ;; Parses an indented perf call-chain line in one pass, returning "" when line is not a frame line.
-  (def- perf-frame-try ((line str) (syms Symtab)) -> str
-    (let ((nl (len line)))
-      (if (or (fx= nl 0) (not (ws-p (byte line 0))))
-        ""
-        (let* ((b (skip-ws line 0 nl))
-               (e (trim-end line b nl)))
-          (if (or (fx>= b e) (not (fx= (byte line (fx- e 1)) 41)))
-            ""
-            (let* ((sp (bytes-find-byte line b 32))
-                   (alen (fx- sp b)))
-              (if (or (fx< sp 0) (fx>= sp e) (fx<= alen 0) (fx> alen 16) (not (hex-digits-p line b sp)))
-                ""
-                (let* ((rb (skip-ws line (fx+ sp 1) e))
-                       (rest (sub line rb e))
-                       (dp (last-index rest " (" 0 -1))
-                       (sym0 (if (fx< dp 0) rest (sub rest 0 dp)))
-                       (dso (if (fx< dp 0) "" (sub rest (fx+ dp 2) (fx- (len rest) 1))))
-                       (off (last-index sym0 "+0x" 0 -1))
-                       (sym (if (fx> off 0) (sub sym0 0 off) sym0))
-                       (tab (symtab-starts syms)))
-                  (cond
-                    ((or (starts-p dso "[kernel") (ends-p dso ".ko")) (cat (clean-name sym) "_[k]"))
-                    ((and (or (equal sym "[unknown]") (fx= (len sym) 0)) (fx> (vec-len tab) 0)
-                          (dso-match-p dso (symtab-dso syms)))
-                     (let* ((a (parse-hex (sub line b sp)))
-                            (nm (if (fx< a 0) "" (sym-lookup tab a 0 (vec-len tab)))))
-                       (if (fx= (len nm) 0) "[alien-rt]" nm)))
-                    ((fx= (len sym) 0) "[unknown]")
-                    (t (clean-name sym)))))))))))
+  ;; End of the hex address of an indented perf call-chain line ("\t<hex> sym (dso)"), or -1 for any other line.
+  (def- frame-addr-end ((line str)) -> i64
+    (let* ((n (len line))
+           (b (skip-ws line 0 n))
+           (e (trim-end line b n))
+           (sp (if (and (fx> b 0) (fx< b e) (fx= (byte line (fx- e 1)) 41)) (bytes-find-byte line b 32) -1)))
+      (if (and (fx> sp b) (fx<= (fx- sp b) 16) (fx< sp e) (hex-digits-p line b sp)) sp -1)))
 
-  ;; Folds perf script sample blocks into call paths in place via !map.
-  (def- perf-lines ((lines (list str)) (syms Symtab) (frames (list str)) (m (!map str i64)) (n i64)) -> (pair (map str i64) i64)
-    (if (null lines)
-      (if (null frames)
-        (let (((done (map str i64)) m)) (cons done n))
-        (let (((done (map str i64)) (add-stack m (path-key frames) 1))) (cons done (fx+ n 1))))
-      (let ((line (car lines)))
-        (cond
-          ((starts-p line "#") (perf-lines (cdr lines) syms frames m n))
-          (t
-           (let ((fr (perf-frame-try line syms)))
-             (cond
-               ((fx> (len fr) 0)
-                (perf-lines (cdr lines) syms (cons fr frames) m n))
-               ((null frames) (perf-lines (cdr lines) syms nil m n))
-               (t
-                (perf-lines (cdr lines) syms nil (add-stack m (path-key frames) 1) (fx+ n 1))))))))))
+  ;; Name of the frame of a perf call-chain line whose address ends at sp.
+  (def- perf-frame ((line str) (sp i64) (syms Symtab)) -> str
+    (let* ((e (trim-end line sp (len line)))
+           (rest (sub line (skip-ws line sp e) e))
+           (dp (last-index rest " (" 0 -1))
+           (sym0 (if (fx< dp 0) rest (sub rest 0 dp)))
+           (dso (if (fx< dp 0) "" (sub rest (fx+ dp 2) (fx- (len rest) 1))))
+           (off (last-index sym0 "+0x" 0 -1))
+           (sym (if (fx> off 0) (sub sym0 0 off) sym0))
+           (tab (symtab-starts syms)))
+      (cond
+        ((or (starts-p dso "[kernel") (ends-p dso ".ko")) (cat (clean-name sym) "_[k]"))
+        ((and (or (equal sym "[unknown]") (fx= (len sym) 0)) (fx> (vec-len tab) 0) (dso-match-p dso (symtab-dso syms)))
+         (let* ((a (parse-hex (trim (sub line 0 sp))))
+                (nm (if (fx< a 0) "" (sym-lookup tab a 0 (vec-len tab)))))
+           (if (fx= (len nm) 0) "[alien-rt]" nm)))
+        (t (clean-name sym)))))
+
+  ;; Folds perf script sample blocks into call paths of one sample each, in place via !map.
+  (def- perf-lines ((lines (list str)) (syms Symtab) (frames (list str)) (m (!map str i64))) -> (map str i64)
+    (let* ((line (if (null lines) "" (car lines)))
+           (sp (frame-addr-end line)))
+      (cond
+        ((fx>= sp 0) (perf-lines (cdr lines) syms (cons (perf-frame line sp syms) frames) m))
+        ((starts-p line "#") (perf-lines (cdr lines) syms frames m))
+        ((pairp frames) (perf-lines (if (null lines) nil (cdr lines)) syms nil (add-stack m (path-key frames) 1)))
+        ((null lines) (let (((done (map str i64)) m)) done))
+        (t (perf-lines (cdr lines) syms nil m)))))
 
   ;; Collapses `perf script` call chains into a hierarchical profile with one sample per block.
   (def parse-perf ((text str) (syms Symtab)) -> (r/Result Profile str)
     (let* (((m0 (!map str i64)) (map))
-           (p (perf-lines (split-lines text) syms nil m0 0)))
-      (if (fx= (cdr p) 0)
+           (m (perf-lines (split-lines text) syms nil m0)))
+      (if (fx= (len m) 0)
         (r/Err "no perf samples found (expected `perf script` output with call chains)")
-        (r/Ok (hier-profile "perf-script" "samples" (car p)
+        (r/Ok (hier-profile "perf-script" m nil
                 (if (fx> (vec-len (symtab-starts syms)) 0)
                   (list "user frames named from the binary's BTBL backtrace table; [alien-rt] marks runtime code")
                   nil))))))
-
-  ;; True when a line looks like an indented perf call-chain frame ("\t<hex> sym (dso)").
-  (def- perf-frame-line-p ((line str)) -> bool
-    (let ((nl (len line)))
-      (if (or (fx= nl 0) (not (ws-p (byte line 0))))
-        nil
-        (let* ((b (skip-ws line 0 nl))
-               (e (trim-end line b nl))
-               (sp (if (and (fx< b e) (fx= (byte line (fx- e 1)) 41)) (bytes-find-byte line b 32) -1))
-               (alen (fx- sp b)))
-          (and (fx> alen 0) (fx<= alen 16) (fx< sp e) (hex-digits-p line b sp))))))
 
   ;; True when every byte of s[i..n) is an ASCII hex digit.
   (def- hex-digits-p ((s str) (i i64) (n i64)) -> bool
@@ -948,7 +880,7 @@
   (def- perf-text-p ((lines (list str)) (k i64)) -> bool
     (cond
       ((or (null lines) (fx>= k 200)) nil)
-      ((perf-frame-line-p (car lines)) t)
+      ((fx>= (frame-addr-end (car lines)) 0) t)
       (t (perf-text-p (cdr lines) (fx+ k 1)))))
 
   ;; Text without a leading UTF-8 byte order mark (Windows editors and PowerShell write one), so a saved JSON document
@@ -1022,99 +954,102 @@
   (def- name-hash ((s str) (i i64) (n i64) (h i64)) -> i64
     (if (fx>= i n) h (name-hash s (fx+ i 1) n (fxand (fx* (fxxor h (byte s i)) 16777619) 1073741823))))
 
-  ;; Clamps v0 to 0..255 and packs its two lowercase hex ASCII bytes into one u16.
-  (def- hex2-u16 ((v0 i64)) -> i64
-    (let* ((v (cond ((fx< v0 0) 0) ((fx> v0 255) 255) (t v0)))
-           (hi (fxshr v 4))
-           (lo (fxand v 15))
-           (c0 (fx+ hi (if (fx< hi 10) 48 87)))
-           (c1 (fx+ lo (if (fx< lo 10) 48 87))))
-      (fxor c0 (fxshl c1 8))))
+  ;; CSS #rrggbb text of a 24-bit color, whose k remaining low nibbles are moved as hex digits into the little-endian word w.
+  (def- css ((v i64) (k i64) (w i64)) -> str
+    (if (fx= k 0)
+      (strbuf-to-str (strbuf-push-u56! (strbuf-new 7) (fxor (fxshl w 8) 35)))
+      (let ((d (fxand v 15))) (css (fxshr v 4) (fx- k 1) (fx+ (fxshl w 8) (fx+ d (if (fx< d 10) 48 87)))))))
 
-  ;; CSS #rrggbb color built in one 7-byte !strbuf.
-  (def- rgb ((r0 i64) (g0 i64) (b0 i64)) -> str
-    (strbuf-to-str
-      (strbuf-push-u16!
-        (strbuf-push-u16!
-          (strbuf-push-u16! (strbuf-push-byte! (strbuf-new 7) 35) (hex2-u16 r0))
-          (hex2-u16 g0))
-        (hex2-u16 b0))))
+  ;; One palette channel at bits 0..7: base + span * k / 1000, from the bytes sh + 24 and sh of palette word pal.
+  (def- chan ((pal i64) (sh i64) (k i64)) -> i64
+    (fx+ (fxand (fxshr pal (fx+ sh 24)) 255) (fx/ (fx* (fxand (fxshr pal sh) 255) k) 1000)))
 
-  ;; base + span * k / 1000 for a palette channel.
-  (def- chan ((base i64) (span i64) (k i64)) -> i64
-    (fx+ base (fx/ (fx* span k) 1000)))
-
-  ;; Fill color of a frame: warm user code, blue runtime, green GC, purple compiler, magenta ML, gold ACR and gray
-  ;; kernel frames, varied by a name hash so neighbouring frames stay distinguishable.
+  ;; Fill color of a frame: warm user code, blue runtime, green GC, purple compiler, magenta ML, gold ACR and gray kernel
+  ;; frames, varied by a name hash so neighbouring frames stay distinguishable. A palette word holds the base and then the
+  ;; span bytes of r, g and b; a kernel frame uses the same hash digits for all three.
   (def frame-color ((kind str) (name str)) -> str
-    (let* ((h (name-hash name 0 (len name) 2166136261))
-           (a (fxmod h 1000))
-           (b (fxmod (fx/ h 1000) 1000))
-           (c (fxmod (fx/ h 1000000) 1000)))
-      (cond
-        ((equal kind "root") "#c8c8c8")
-        ((equal kind "kernel") (let ((v (chan 150 60 a))) (rgb v v v)))
-        ((equal kind "gc") (rgb (chan 70 60 a) (chan 175 60 b) (chan 60 50 c)))
-        ((equal kind "acr") (rgb (chan 215 40 a) (chan 175 55 b) (chan 40 50 c)))
-        ((equal kind "ml") (rgb (chan 210 45 a) (chan 80 60 b) (chan 180 60 c)))
-        ((equal kind "runtime") (rgb (chan 70 50 a) (chan 140 60 b) (chan 200 55 c)))
-        ((equal kind "compiler") (rgb (chan 140 50 a) (chan 110 40 b) (chan 200 55 c)))
-        (t (rgb (chan 205 50 a) (chan 0 230 b) (chan 0 55 c))))))
+    (let* ((h0 (name-hash name 0 (len name) 2166136261))
+           (h (if (equal kind "kernel") (fx* (fxmod h0 1000) 1001001) h0))
+           (pal (cond
+                  ((equal kind "root") 220764674457600)
+                  ((equal kind "kernel") 165573509790780)
+                  ((equal kind "gc") 77718443801650)
+                  ((equal kind "acr") 237147292972850)
+                  ((equal kind "ml") 231244062080060)
+                  ((equal kind "runtime") 77570468101175)
+                  ((equal kind "compiler") 154407433021495)
+                  (t 225399887029815))))
+      (css (fxor (fxshl (chan pal 16 (fxmod h 1000)) 16)
+                 (fxor (fxshl (chan pal 8 (fxmod (fx/ h 1000) 1000)) 8) (chan pal 0 (fxmod (fx/ h 1000000) 1000))))
+           6 0)))
 
   ;; Diff fill: red when a frame grew, green when it shrank, light gray when unchanged; intensity follows
   ;; |delta| / maxabs.
   (def- diff-color ((delta i64) (maxabs i64)) -> str
-    (let* ((k0 (mul-div (if (fx< delta 0) (fx- 0 delta) delta) 1000 maxabs))
-           (k (if (fx> k0 1000) 1000 k0))
-           (fade (fx- 215 (fx/ (fx* 175 k) 1000))))
-      (cond
-        ((or (fx= delta 0) (fx<= maxabs 0)) "#dcdcdc")
-        ((fx> delta 0) (rgb 255 (fx+ fade 10) fade))
-        (t (rgb fade 240 fade)))))
+    (let* ((k (mul-div (iabs delta) 1000 maxabs))
+           (fade (fx- 215 (fx/ (fx* 175 (if (fx> k 1000) 1000 k)) 1000))))
+      (css (cond
+             ((or (fx= delta 0) (fx<= maxabs 0)) 14474460)
+             ((fx> delta 0) (fx+ 16714240 (fx* fade 257)))
+             (t (fx+ 61440 (fx* fade 65537))))
+           6 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Text and JSON reports
   ;; ---------------------------------------------------------------------------
 
-  ;; Count text, or "-" when unknown.
-  (def- num-or-dash ((v i64)) -> str
-    (if (fx< v 0) "-" (fmt-num v)))
+  ;; Text of template s from byte i with each '~' replaced by the next argument.
+  (def- fill ((s str) (i i64) (args (list (or i64 str))) (sb !strbuf)) -> str
+    (if (null args)
+      (strbuf-to-str (strbuf-push-slice! sb s i (len s)))
+      (let ((j (bytes-find-byte s i 126)))
+        (fill s (fx+ j 1) (cdr args) (strbuf-push-str! (strbuf-push-slice! sb s i j) (str (car args)))))))
 
-  ;; Formats the hotspot table lines for rows starting at rank i.
-  (def- table-lines ((rows (list Row)) (i i64) (total i64) (hier bool) (acc (list str))) -> (list str)
-    (if (null rows)
+  ;; Template s with its '~' placeholders filled by args, in order.
+  (def- tpl ((s str) (args (list (or i64 str)))) -> str
+    (fill s 0 args (strbuf-new (fx+ (len s) 160))))
+
+  ;; One table line of cells two spaces apart, padded on the left to the widths ws packs in decimal digit pairs, first
+  ;; column lowest; the last packed column pads on the right and any later one not at all.
+  (def- cells ((xs (list str)) (ws i64) (acc (list str))) -> str
+    (if (null xs)
+      (string-join (reverse acc) "  ")
+      (let ((w (fxmod ws 100)))
+        (cells (cdr xs) (fx/ ws 100) (cons (if (fx< ws 100) (pad-right (car xs) w) (pad-left (car xs) w)) acc)))))
+
+  ;; Column widths of the hotspot tables of hierarchical and flat profiles.
+  (def- top-widths ((hier bool)) -> i64
+    (if hier 91407140703 91412160703))
+
+  ;; Hotspot table lines of the rows xs ranked from i.
+  (def- top-lines ((xs (list Row)) (i i64) (hier bool) (total i64) (acc (list str))) -> (list str)
+    (if (null xs)
       (reverse acc)
-      (let* ((x (car rows))
-             (calls (row-calls x))
-             (line (if hier
-                     (cat "  " (pad-left (str i) 3) "  " (pad-left (pct (row-self x) total) 7) "  "
-                          (pad-left (fmt-num (row-self x)) 14) "  " (pad-left (pct (row-total x) total) 7) "  "
-                          (pad-left (fmt-num (row-total x)) 14) "  " (pad-right (classify (row-name x)) 9) "  " (row-name x))
-                     (cat "  " (pad-left (str i) 3) "  " (pad-left (pct (row-total x) total) 7) "  "
-                          (pad-left (fmt-num (row-total x)) 16) "  " (pad-left (num-or-dash calls) 12) "  "
-                          (pad-left (if (fx> calls 0) (fmt-num (fx/ (row-total x) calls)) "-") 14) "  "
-                          (pad-right (classify (row-name x)) 9) "  " (row-name x)))))
-        (table-lines (cdr rows) (fx+ i 1) total hier (cons line acc)))))
+      (let ((x (car xs)))
+        (match x
+          ((Row n calls s w)
+           (let* ((tail (list (classify n) n))
+                  (pc (pct w total))
+                  (wt (fmt-num w))
+                  (ys (if hier
+                        (cons (pct s total) (cons (fmt-num s) (cons pc (cons wt tail))))
+                        (cons pc (cons wt (cons (if (fx< calls 0) "-" (fmt-num calls))
+                                                (cons (if (fx> calls 0) (fmt-num (fx/ w calls)) "-") tail)))))))
+             (top-lines (cdr xs) (fx+ i 1) hier total (cons (cells (cons (str i) ys) (top-widths hier) (list "")) acc))))))))
 
   ;; Terminal hotspot table of the n hottest functions: by self weight for hierarchical profiles, by inclusive
   ;; weight (as % of the hottest row) for flat ones.
   (def top-table ((p Profile) (n i64)) -> str
-    (let* ((total (profile-total p))
-           (rows (take-n (profile-rows p) n nil))
-           (hier (profile-hier p))
-           (unit (profile-unit p))
-           (head (if hier
-                   (cat "Top " (str (length rows)) " hotspots by self " unit " (" (profile-src p) ", total "
-                        (fmt-num total) " " unit "):")
-                   (cat "Top " (str (length rows)) " hotspots by inclusive " unit " (" (profile-src p)
-                        "; % of the hottest row):")))
-           (cols (if hier
-                   (cat "  " (pad-left "#" 3) "  " (pad-left "self%" 7) "  " (pad-left "self" 14) "  "
-                        (pad-left "total%" 7) "  " (pad-left "total" 14) "  " (pad-right "subsystem" 9) "  function")
-                   (cat "  " (pad-left "#" 3) "  " (pad-left "%max" 7) "  " (pad-left unit 16) "  "
-                        (pad-left "calls" 12) "  " (pad-left (cat unit "/call") 14) "  " (pad-right "subsystem" 9)
-                        "  function"))))
-      (string-join (cons head (cons cols (table-lines rows 1 total hier nil))) "\n")))
+    (match p
+      ((Profile src unit hier _ all _ _)
+       (let* ((total (profile-total p))
+              (rows (take-n all n nil))
+              (head (tpl (if hier "Top ~ hotspots by self ~ (~, total ~ ~):" "Top ~ hotspots by inclusive ~ (~; % of the hottest row):")
+                      (cons (length rows) (cons unit (cons src (if hier (list (fmt-num total) unit) nil))))))
+              (cols (if hier
+                      "    #    self%            self   total%           total  subsystem  function"
+                      (cells (list "#" "%max" unit "calls" (cat unit "/call") "subsystem" "function") (top-widths nil) (list "")))))
+         (string-join (cons head (cons cols (top-lines rows 1 hier total nil))) "\n")))))
 
   ;; Display name of a GC counter ("GC_COLLECTIONS" -> "collections", "ALLOC_BYTES" -> "alloc").
   (def- gc-key-label ((k str)) -> str
@@ -1135,21 +1070,13 @@
   (def gc-summary ((gc (list (pair str i64)))) -> str
     (if (null gc) "" (cat "GC: " (string-join (gc-parts gc nil) ", "))))
 
+  ;; Comma-separated list elements.
+  (def- commas ((xs (list str))) -> str
+    (string-join xs ","))
+
   ;; JSON number or null for an optional count.
   (def- json-num ((v i64)) -> str
     (if (fx< v 0) "null" (str v)))
-
-  ;; JSON objects for the top rows.
-  (def- rows-json ((rows (list Row)) (i i64) (total i64) (acc (list str))) -> (list str)
-    (if (null rows)
-      (reverse acc)
-      (let* ((x (car rows))
-             (o (cat "{\"rank\":" (str i) ",\"name\":" (json-str (row-name x)) ",\"subsystem\":"
-                     (json-str (classify (row-name x))) ",\"calls\":" (json-num (row-calls x)) ",\"self\":"
-                     (json-num (row-self x)) ",\"total\":" (str (row-total x)) ",\"self_pct\":"
-                     (if (fx< (row-self x) 0) "null" (pct (row-self x) total)) ",\"total_pct\":"
-                     (pct (row-total x) total) "}")))
-        (rows-json (cdr rows) (fx+ i 1) total (cons o acc)))))
 
   ;; JSON members for GC counters.
   (def- gc-json ((xs (list (pair str i64))) (acc (list str))) -> (list str)
@@ -1157,46 +1084,58 @@
 
   ;; JSON array of strings.
   (def- strs-json ((xs (list str)) (acc (list str))) -> str
-    (if (null xs) (cat "[" (string-join (reverse acc) ",") "]") (strs-json (cdr xs) (cons (json-str (car xs)) acc))))
+    (if (null xs) (cat "[" (commas (reverse acc)) "]") (strs-json (cdr xs) (cons (json-str (car xs)) acc))))
 
-  ;; Preformatted extra members ("key" . raw JSON value) appended by the shell.
-  (def- extra-json ((xs (list (pair str str))) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (extra-json (cdr xs) (cons (cat "," (json-str (car (car xs))) ":" (cdr (car xs))) acc))))
+  ;; Preformatted extra members ("key" . raw JSON value) appended linearly in O(n) via list + string-join.
+  (def- extra-json-parts ((xs (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (extra-json-parts (cdr xs) (cons (cat "," (json-str (car (car xs))) ":" (cdr (car xs))) acc))))
+  (def- extra-json ((xs (list (pair str str))) (prefix str)) -> str
+    (if (null xs) prefix (string-join (extra-json-parts xs (list prefix)) "")))
+
+  ;; JSON objects of the rows xs ranked from i.
+  (def- top-objs ((xs (list Row)) (i i64) (total i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (match x
+          ((Row n calls s w)
+           (top-objs (cdr xs) (fx+ i 1) total
+             (cons (cat "{\"rank\":" (str i) ",\"name\":" (json-str n) ",\"subsystem\":\"" (classify n) "\",\"calls\":" (json-num calls)
+                        ",\"self\":" (json-num s) ",\"total\":" (str w) ",\"self_pct\":" (if (fx< s 0) "null" (pct s total))
+                        ",\"total_pct\":" (pct w total) "}")
+                   acc)))))))
 
   ;; One-line JSON summary for agents: format, unit, totals, the n hottest rows, GC counters, notes and extra members.
   (def summary-json ((p Profile) (n i64) (extra (list (pair str str)))) -> str
-    (let ((total (profile-total p)))
-      (cat "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"mode\":\"profile\",\"source\":" (json-str (profile-src p))
-           ",\"unit\":" (json-str (profile-unit p)) ",\"hierarchical\":" (if (profile-hier p) "true" "false")
-           ",\"total\":" (str total) ",\"functions\":" (str (frame-count p)) ",\"top\":["
-           (string-join (rows-json (take-n (profile-rows p) n nil) 1 total nil) ",") "],\"gc\":{"
-           (string-join (gc-json (profile-gc p) nil) ",") "},\"notes\":" (strs-json (profile-notes p) nil)
-           (string-join (extra-json extra nil) "") "}")))
+    (match p
+      ((Profile src unit hier _ rows gc notes)
+       (let ((total (profile-total p)))
+         (tpl (lit-join "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"mode\":\"profile\",\"source\":~,\"unit\":~,\"hierarchical\":~,"
+                   "\"total\":~,\"functions\":~,\"top\":[~],\"gc\":{~},\"notes\":~}")
+           (list (json-str src) (json-str unit) (if hier "true" "false") total (frame-count p)
+                 (commas (top-objs (take-n rows n nil) 1 total nil))
+                 (commas (gc-json gc nil)) (extra-json extra (strs-json notes nil))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Differential profiles
   ;; ---------------------------------------------------------------------------
 
-  ;; Diff weight of a row: self for hierarchical comparisons, inclusive otherwise.
-  (def- diff-weight ((x Row) (use-self bool)) -> i64
-    (if use-self (row-self x) (row-total x)))
-
-  ;; Accumulates (before . after) weights per function name; side 0 is before.
+  ;; Accumulates (before . after) weights per function name (self weights with use-self, else inclusive); side 0 is before.
   (def- diff-fill ((rows (list Row)) (use-self bool) (side i64) (m (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-    (if (null rows)
-      m
-      (let* ((x (car rows))
-             (old (get-or m (row-name x) (cons 0 0)))
-             (w (diff-weight x use-self)))
-        (diff-fill (cdr rows) use-self side
-          (put m (row-name x) (if (fx= side 0) (cons (sat-add (car old) w) (cdr old)) (cons (car old) (sat-add (cdr old) w))))))))
+    (if (null rows) m (diff-fill (cdr rows) use-self side (diff-add (car rows) use-self side m))))
+
+  ;; Adds the weight of row x to its side of m.
+  (def- diff-add ((x Row) (use-self bool) (side i64) (m (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+    (match x
+      ((Row n _ s w0)
+       (let* ((old (get-or m n (cons 0 0)))
+              (w (if use-self s w0)))
+         (put m n (if (fx= side 0) (cons (sat-add (car old) w) (cdr old)) (cons (car old) (sat-add (cdr old) w))))))))
 
   ;; Absolute value clamped to 2^59 (never negates the most negative fixnum).
   (def- iabs ((v i64)) -> i64
-    (cond
-      ((fx>= v 0) v)
-      ((fx< v (fx- 0 (cap59))) (cap59))
-      (t (fx- 0 v))))
+    (cond ((fx>= v 0) v) ((fx< v (fx- 0 (cap59))) (cap59)) (t (fx- 0 v))))
 
   ;; Builds the |delta|-ordered sort map of (name before after) triples, scaling before by after/before totals.
   (def- diff-sort ((ks (list str)) (m (map str (pair i64 i64))) (num i64) (den i64) (acc (map (pair i64 str) (tuple str i64 i64)))) -> (map (pair i64 str) (tuple str i64 i64))
@@ -1208,13 +1147,6 @@
              (a (cdr ba)))
         (diff-sort (cdr ks) m num den (put acc (cons (fx- 0 (iabs (fx- a b))) k) (vec k b a))))))
 
-  ;; Values of a diff sort map in key order.
-  (def- diff-vals ((ks (list (pair i64 str))) (m (map (pair i64 str) (tuple str i64 i64))) (acc (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
-    (if (null ks)
-      (reverse acc)
-      (let ((v (get m (car ks))))
-        (diff-vals (cdr ks) m (if (null v) acc (cons v acc))))))
-
   ;; Per-function (name before after) weights, largest absolute change first; self weights when both profiles are
   ;; hierarchical, inclusive otherwise; with normalize the before side is scaled to the after total.
   (def- diff-rows ((pa Profile) (pb Profile) (normalize bool)) -> (list (tuple str i64 i64))
@@ -1223,7 +1155,7 @@
            (m (diff-fill (profile-rows pb) use-self 1 (diff-fill (profile-rows pa) use-self 0 m0)))
            ((s0 (map (pair i64 str) (tuple str i64 i64))) (map))
            (s (diff-sort (map-keys m) m (if normalize (profile-total pb) 1) (if normalize (profile-total pa) 0) s0)))
-      (diff-vals (map-keys s) s nil)))
+      (vals-of (map-keys s) s nil)))
 
   ;; Relative change text: "+12.34%", "new" or "gone".
   (def- change-text ((b i64) (a i64)) -> str
@@ -1237,59 +1169,56 @@
   (def- signed-num ((v i64)) -> str
     (cat (if (fx> v 0) "+" "") (fmt-num v)))
 
-  ;; Formats diff table lines.
+  ;; Delta table lines of the (name before after) triples xs ranked from i.
   (def- diff-lines ((xs (list (tuple str i64 i64))) (i i64) (acc (list str))) -> (list str)
     (if (null xs)
       (reverse acc)
       (let* ((x (car xs))
              (b (at x 1))
              (a (at x 2))
-             (tag (cond ((fx> a b) "regression") ((fx< a b) "speedup") (t "same")))
-             (line (cat "  " (pad-left (str i) 3) "  " (pad-left (fmt-num b) 14) "  " (pad-left (fmt-num a) 14) "  "
-                        (pad-left (signed-num (fx- a b)) 14) "  " (pad-left (change-text b a) 9) "  " (pad-right tag 10)
-                        "  " (at x 0))))
-        (diff-lines (cdr xs) (fx+ i 1) (cons line acc)))))
+             (tag (cond ((fx> a b) "regression") ((fx< a b) "speedup") (t "same"))))
+        (diff-lines (cdr xs) (fx+ i 1)
+          (cons (cells (list (str i) (fmt-num b) (fmt-num a) (signed-num (fx- a b)) (change-text b a) tag (at x 0)) 100914141403
+                  (list ""))
+                acc)))))
 
   ;; Why two profiles cannot be diffed ("" when they can): deltas subtract weights, so both sides need the same unit
   ;; (cycles, ns or samples); a flat profile's inclusive cycles never compare with a sampled flamegraph's samples.
   (def diff-mismatch ((pa Profile) (pb Profile)) -> str
     (if (equal (profile-unit pa) (profile-unit pb))
       ""
-      (cat "cannot diff profiles with different weight units (before: " (profile-src pa) " in " (profile-unit pa)
-           ", after: " (profile-src pb) " in " (profile-unit pb) "); profile both runs the same way")))
+      (tpl "cannot diff profiles with different weight units (before: ~ in ~, after: ~ in ~); profile both runs the same way"
+        (list (profile-src pa) (profile-unit pa) (profile-src pb) (profile-unit pb)))))
 
   ;; Terminal table of the n largest per-function changes between two profiles (after minus before).
   (def diff-table ((pa Profile) (pb Profile) (n i64) (normalize bool)) -> str
-    (let* ((use-self (and (profile-hier pa) (profile-hier pb)))
-           (rows (take-n (diff-rows pa pb normalize) n nil))
-           (metric (cat (if use-self "self " "inclusive ") (profile-unit pb)))
-           (head (cat "Top " (str (length rows)) " changes in " metric " (after - before"
-                      (if normalize "; before scaled to the after total" "") "): before total "
-                      (fmt-num (profile-total pa)) ", after total " (fmt-num (profile-total pb))))
-           (cols (cat "  " (pad-left "#" 3) "  " (pad-left "before" 14) "  " (pad-left "after" 14) "  "
-                      (pad-left "delta" 14) "  " (pad-left "change" 9) "  " (pad-right "verdict" 10) "  function")))
+    (let* ((rows (take-n (diff-rows pa pb normalize) n nil))
+           (head (tpl "Top ~ changes in ~ ~ (after - before~): before total ~, after total ~"
+                   (list (length rows) (if (and (profile-hier pa) (profile-hier pb)) "self" "inclusive") (profile-unit pb)
+                         (if normalize "; before scaled to the after total" "") (fmt-num (profile-total pa))
+                         (fmt-num (profile-total pb)))))
+           (cols "    #          before           after           delta     change  verdict     function"))
       (string-join (cons head (cons cols (diff-lines rows 1 nil))) "\n")))
 
-  ;; JSON objects for diff triples.
-  (def- diffs-json ((xs (list (tuple str i64 i64))) (acc (list str))) -> (list str)
+  ;; JSON objects of the diff triples xs.
+  (def- diff-objs ((xs (list (tuple str i64 i64))) (acc (list str))) -> str
     (if (null xs)
-      (reverse acc)
+      (commas (reverse acc))
       (let* ((x (car xs))
              (b (at x 1))
              (a (at x 2)))
-        (diffs-json (cdr xs)
-          (cons (cat "{\"name\":" (json-str (at x 0)) ",\"before\":" (str b) ",\"after\":" (str a) ",\"delta\":"
-                     (str (fx- a b)) ",\"change\":" (json-str (change-text b a)) "}")
+        (diff-objs (cdr xs)
+          (cons (cat "{\"name\":" (json-str (at x 0)) ",\"before\":" (str b) ",\"after\":" (str a) ",\"delta\":" (str (fx- a b))
+                     ",\"change\":\"" (change-text b a) "\"}")
                 acc)))))
 
   ;; One-line JSON diff summary with the n largest changes and extra members.
   (def diff-json ((pa Profile) (pb Profile) (n i64) (normalize bool) (extra (list (pair str str)))) -> str
-    (cat "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"mode\":\"diff\",\"before_source\":" (json-str (profile-src pa))
-         ",\"after_source\":" (json-str (profile-src pb)) ",\"unit\":" (json-str (profile-unit pb))
-         ",\"normalized\":" (if normalize "true" "false") ",\"before_total\":" (str (profile-total pa))
-         ",\"after_total\":" (str (profile-total pb)) ",\"changes\":["
-         (string-join (diffs-json (take-n (diff-rows pa pb normalize) n nil) nil) ",") "]"
-         (string-join (extra-json extra nil) "") "}"))
+    (tpl (lit-join "{\"tool\":\"alien-flamegraph\",\"ok\":true,\"mode\":\"diff\",\"before_source\":~,\"after_source\":~,\"unit\":~,"
+              "\"normalized\":~,\"before_total\":~,\"after_total\":~,\"changes\":[~]~}")
+      (list (json-str (profile-src pa)) (json-str (profile-src pb)) (json-str (profile-unit pb)) (if normalize "true" "false")
+            (profile-total pa) (profile-total pb) (diff-objs (take-n (diff-rows pa pb normalize) n nil) nil)
+            (extra-json extra ""))))
 
   ;; ---------------------------------------------------------------------------
   ;; Flamegraph layout
@@ -1329,17 +1258,12 @@
             (cons (make-box (open-key open nil) (open-name f) (fx- nopen 1) (open-start f) w (open-self f)) acc)
             acc)))))
 
-  ;; Opens frames (root-first names) at offset x.
-  (def- push-frames ((names (list str)) (x i64) (open (list Open))) -> (list Open)
-    (if (null names) open (push-frames (cdr names) x (cons (make-open (car names) x 0) open))))
-
-  ;; Drops the first k names.
-  (def- drop-strs ((xs (list str)) (k i64)) -> (list str)
-    (if (or (null xs) (fx<= k 0)) xs (drop-strs (cdr xs) (fx- k 1))))
-
-  ;; Adds w to the self weight of the deepest open frame.
-  (def- add-self ((open (list Open)) (w i64)) -> (list Open)
-    (if (null open) open (cons (open-with-self (car open) (fx+ (open-self (car open)) w)) (cdr open))))
+  ;; Opens the frames of names (root-first) past the first k at offset x; the deepest one has self weight w.
+  (def- push-frames ((names (list str)) (k i64) (x i64) (w i64) (open (list Open))) -> (list Open)
+    (if (null names)
+      open
+      (push-frames (cdr names) (fx- k 1) x w
+        (if (fx> k 0) open (cons (make-open (car names) x (if (null (cdr names)) w 0)) open)))))
 
   ;; Sweeps call paths in canonical (bytewise, hence pre-order) key order, merging adjacent shared prefixes like
   ;; flamegraph.pl: memory stays O(depth) and keys are only built for frames wide enough to draw.
@@ -1351,16 +1275,12 @@
              (frames (split-byte k 1))
              (common (common-frames prev k))
              (cl (close-frames open nopen common x grand ucp acc))
-             (open2 (add-self (push-frames (drop-strs frames common) x (at cl 0)) w)))
+             (open2 (push-frames frames common x w (at cl 0))))
         (flow-loop (cdr keys) stacks k open2 (length frames) (fx+ x w) grand ucp (at cl 1)))))
 
-  ;; Boxes of a hierarchical profile scaled to ucp centipixels for grand weight (narrower than 0.1 px dropped).
-  (def- layout ((stacks (map str i64)) (grand i64) (ucp i64)) -> (list Box)
-    (flow-loop (map-keys stacks) stacks "" nil 0 0 grand ucp nil))
-
-  ;; Deepest box depth (-1 when there are none).
+  ;; Deepest box depth (0 when there are none).
   (def- max-depth ((boxes (list Box)) (best i64)) -> i64
-    (if (null boxes) best (max-depth (cdr boxes) (if (fx> (box-depth (car boxes)) best) (box-depth (car boxes)) best))))
+    (if (null boxes) best (max-depth (cdr boxes) (match (car boxes) ((Box _ _ d _ _ _) (if (fx> d best) d best))))))
 
   ;; Bytewise comparison (negative, zero or positive) in canonical map-keys order (shorter prefix first).
   (def- str-cmp ((a str) (b str)) -> i64
@@ -1386,22 +1306,14 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Rendering context of one flamegraph: scale, geometry, interactivity and (for diffs) the before profile's sorted
-  ;; path keys with weight prefix sums, the num/den scale and the largest absolute delta.
-  (struct Fctx (grand i64) (usable-cp i64) (top i64) (maxd i64) (js bool) (unit str) (diff bool) (bkeys (vec str))
-    (bcum (vec i64)) (num i64) (den i64) (maxabs i64))
-
-  ;; Embedded stylesheet with light and dark (prefers-color-scheme) palettes; frame labels stay dark on fills.
-  (def- svg-style () -> str
-    (cat "<style>.bg{fill:#ffffff}text{fill:#1f2328}.fr text{fill:#000000;pointer-events:none}"
-         ".sub{fill:#59636e;font-size:11px}.hd{font-size:17px;font-weight:bold}.btn{fill:#0969da;cursor:pointer}"
-         ".fr{cursor:pointer}.fr:hover rect{stroke:#000000;stroke-width:0.7}.hb:hover rect{stroke:#000000}"
-         "@media (prefers-color-scheme:dark){.bg{fill:#0d1117}text{fill:#e6edf3}.sub{fill:#9198a1}.btn{fill:#4493f8}"
-         ".fr text{fill:#000000}.fr:hover rect{stroke:#ffffff}.hb:hover rect{stroke:#ffffff}}</style>\n"))
+  ;; path keys with weight prefix sums and the num/den scale.
+  (struct Fctx (grand i64) (ucp i64) (maxd i64) (js bool) (unit str) (diff bool) (bkeys (vec str)) (bcum (vec i64)) (num i64)
+    (den i64))
 
   ;; Click-to-zoom, hover details and substring search; reads all data from the DOM (textContent only, no regex,
   ;; no innerHTML), so escaped symbol names can never become code.
   (def- svg-script () -> str
-    (cat "<script type=\"text/ecmascript\"><![CDATA[\n"
+    (lit-join "<script type=\"text/ecmascript\"><![CDATA[\n"
          "(function(){var d=document,sv=d.documentElement,L=parseFloat(sv.getAttribute('data-l')),"
          "W=parseFloat(sv.getAttribute('data-w')),CW=parseFloat(sv.getAttribute('data-cw')),"
          "det=d.getElementById('details'),unz=d.getElementById('unzoom'),sr=d.getElementById('search'),"
@@ -1432,108 +1344,110 @@
          "mt.textContent=q===''?'':'Matched: '+(100*tot/W).toFixed(1)+'%';});})();\n"
          "]]></script>\n"))
 
-  ;; Opening of a standalone SVG document (XML prolog, root element with zoom metadata, stylesheet, background).
-  (def- svg-open ((width i64) (height i64)) -> str
+  ;; Head of a standalone SVG document: XML prolog, root element with zoom metadata, stylesheet with light and dark palettes
+  ;; (frame labels stay dark on fills), background, centered title and subtitle, and the zoom/search controls when js.
+  (def- svg-head ((width i64) (height i64) (title str) (subtitle str) (js bool)) -> str
     (cat "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n"
          "<svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" width=\"" (str width) "\" height=\"" (str height)
          "\" viewBox=\"0 0 " (str width) " " (str height)
          "\" font-family=\"ui-monospace,SFMono-Regular,Menlo,Consolas,monospace\" font-size=\"12\" data-l=\"10\" data-w=\""
-         (str (fx- width 20)) "\" data-cw=\"7.25\">\n" (svg-style) "<rect class=\"bg\" x=\"0\" y=\"0\" width=\""
-         (str width) "\" height=\"" (str height) "\"/>\n"))
-
-  ;; Centered title and subtitle, plus the zoom/search controls when interactive.
-  (def- svg-header ((width i64) (title str) (subtitle str) (js bool)) -> str
-    (cat "<text class=\"hd\" x=\"" (str (fx/ width 2)) "\" y=\"24\" text-anchor=\"middle\">" (xml-escape title) "</text>\n"
-         "<text class=\"sub\" x=\"" (str (fx/ width 2)) "\" y=\"42\" text-anchor=\"middle\">" (xml-escape subtitle)
+         (str (fx- width 20)) "\" data-cw=\"7.25\">\n"
+         (lit-join "<style>.bg{fill:#ffffff}text{fill:#1f2328}.fr text{fill:#000000;pointer-events:none}"
+                   ".sub{fill:#59636e;font-size:11px}.hd{font-size:17px;font-weight:bold}.btn{fill:#0969da;cursor:pointer}"
+                   ".fr{cursor:pointer}.fr:hover rect{stroke:#000000;stroke-width:0.7}.hb:hover rect{stroke:#000000}"
+                   "@media (prefers-color-scheme:dark){.bg{fill:#0d1117}text{fill:#e6edf3}.sub{fill:#9198a1}.btn{fill:#4493f8}"
+                   ".fr text{fill:#000000}.fr:hover rect{stroke:#ffffff}.hb:hover rect{stroke:#ffffff}}</style>\n")
+         "<rect class=\"bg\" x=\"0\" y=\"0\" width=\"" (str width) "\" height=\"" (str height)
+         "\"/>\n<text class=\"hd\" x=\"" (str (fx/ width 2)) "\" y=\"24\" text-anchor=\"middle\">" (xml-escape title)
+         "</text>\n<text class=\"sub\" x=\"" (str (fx/ width 2)) "\" y=\"42\" text-anchor=\"middle\">" (xml-escape subtitle)
          "</text>\n"
          (if js
-           (cat "<text id=\"unzoom\" class=\"btn\" x=\"10\" y=\"24\" style=\"display:none\">Reset Zoom</text>\n"
-                "<text id=\"search\" class=\"btn\" x=\"" (str (fx- width 10)) "\" y=\"24\" text-anchor=\"end\">Search</text>\n"
-                "<text id=\"matched\" class=\"sub\" x=\"" (str (fx- width 10)) "\" y=\"42\" text-anchor=\"end\"> </text>\n")
+           (tpl (lit-join "<text id=\"unzoom\" class=\"btn\" x=\"10\" y=\"24\" style=\"display:none\">Reset Zoom</text>\n"
+                     "<text id=\"search\" class=\"btn\" x=\"~\" y=\"24\" text-anchor=\"end\">Search</text>\n"
+                     "<text id=\"matched\" class=\"sub\" x=\"~\" y=\"42\" text-anchor=\"end\"> </text>\n")
+             (list (fx- width 10) (fx- width 10)))
            "")))
 
-  ;; Footer text lines starting at y, one per non-empty string.
+  ;; Footer texts: the profile notes, its GC summary, then extra, without empty strings.
+  (def- foot-texts ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (foot-texts (cdr xs) (if (fx= (len (car xs)) 0) acc (cons (car xs) acc)))))
+
+  ;; Footer lines 16 px apart starting at y.
   (def- svg-lines ((xs (list str)) (y i64) (acc (list str))) -> (list str)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (len (car xs)) 0) (svg-lines (cdr xs) y acc))
-      (t (svg-lines (cdr xs) (fx+ y 16)
-           (cons (cat "<text class=\"sub\" x=\"10\" y=\"" (str y) "\">" (xml-escape (car xs)) "</text>\n") acc)))))
+    (if (null xs)
+      (reverse acc)
+      (svg-lines (cdr xs) (fx+ y 16)
+        (cons (cat "<text class=\"sub\" x=\"10\" y=\"" (str y) "\">" (xml-escape (car xs)) "</text>\n") acc))))
 
-  ;; Number of non-empty strings.
-  (def- count-nonempty ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (count-nonempty (cdr xs) (if (fx> (len (car xs)) 0) (fx+ acc 1) acc))))
-
-  ;; Appends one frame group directly into sb without intermediate per-attribute string allocations.
+  ;; Appends one frame group directly into sb without intermediate per-attribute string allocations: a tooltip, a rectangle
+  ;; at centipixel x-cp and, when js or wide enough, a label.
   (def- push-frame-g! ((sb !strbuf) (name str) (info str) (fill str) (x-cp i64) (w-cp i64) (y i64) (js bool)) -> !strbuf
-    (let* ((chars (fx/ (fx- w-cp 600) 725))
-           (label (fit-label name chars))
+    (let* ((label (fit-label name (fx/ (fx- w-cp 600) 725)))
            ((s1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb "<g class=\"fr\"><title>") (xml-escape name)))
            ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 "&#10;") (xml-escape info)))
            ((s3 !strbuf) (push-cent! (strbuf-push-str! s2 "</title><rect x=\"") x-cp))
            ((s4 !strbuf) (strbuf-push-i64! (strbuf-push-str! s3 "\" y=\"") y))
            ((s5 !strbuf) (push-cent! (strbuf-push-str! s4 "\" width=\"") w-cp))
-           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s5 "\" height=\"15\" rx=\"2\" fill=\"") fill) "\"/>"))
-           ((s7 !strbuf) (if (and (not js) (fx= (len label) 0))
-                           s6
-                           (let* (((t1 !strbuf) (push-cent! (strbuf-push-str! s6 "<text x=\"") (fx+ x-cp 300)))
-                                  ((t2 !strbuf) (strbuf-push-i64! (strbuf-push-str! t1 "\" y=\"") (fx+ y 11))))
-                             (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! t2 "\">") (xml-escape label)) "</text>")))))
-      (strbuf-push-str! s7 "</g>\n")))
+           ((s6 !strbuf) (strbuf-push-str! (strbuf-push-str! s5 "\" height=\"15\" rx=\"2\" fill=\"") fill)))
+      (if (and (not js) (fx= (len label) 0))
+        (strbuf-push-str! s6 "\"/></g>\n")
+        (let* (((t1 !strbuf) (push-cent! (strbuf-push-str! s6 "\"/><text x=\"") (fx+ x-cp 300)))
+               ((t2 !strbuf) (strbuf-push-i64! (strbuf-push-str! t1 "\" y=\"") (fx+ y 11))))
+          (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! t2 "\">") (xml-escape label)) "</text></g>\n")))))
 
-  ;; Inclusive before weight of a call path (scaled by num/den unless den is 0): the keys equal to it or below it form
-  ;; one contiguous range [key, key + byte 2) of the sorted before keys.
+  ;; Inclusive before weight of a call path (scaled by num/den unless den is 0), or 0 outside a diff: the keys equal to it
+  ;; or below it form one contiguous range [key, key + byte 2) of the sorted before keys.
   (def- before-w ((c Fctx) (key str)) -> i64
-    (let* ((ks (fctx-bkeys c))
-           (n (vec-len ks))
-           (lo (lower-bound ks key 0 n))
-           (hi (lower-bound ks (cat key (bytes-byte 2)) lo n))
-           (b (fx- (at (fctx-bcum c) hi) (at (fctx-bcum c) lo))))
-      (if (fx> (fctx-den c) 0) (mul-div b (fctx-num c) (fctx-den c)) b)))
+    (match c
+      ((Fctx _ _ _ _ _ _ ks cum num den)
+       (let* ((n (vec-len ks))
+              (lo (lower-bound ks key 0 n))
+              (b (fx- (at cum (lower-bound ks (cat key (bytes-byte 2)) lo n)) (at cum lo))))
+         (if (fx> den 0) (mul-div b num den) b)))))
 
-  ;; Tooltip details and fill of one box (subsystem palette, or delta colors in a diff).
-  (def- box-style ((c Fctx) (bx Box)) -> (pair str str)
-    (let ((grand (fctx-grand c))
-          (unit (fctx-unit c))
-          (key (box-key bx))
-          (name (box-name bx))
-          (w (box-w bx)))
-      (if (fctx-diff c)
-        (let* ((b (before-w c key))
-               (delta (fx- w b)))
-          (cons (cat "before " (fmt-num b) " -> after " (fmt-num w) " " unit " (" (signed-num delta) ", "
-                     (change-text b w) ")")
-                (diff-color delta (fctx-maxabs c))))
-        (let ((self (box-self bx)))
-          (cons (cat (fmt-num w) " " unit ", " (pct w grand) "% of total"
-                     (if (fx> self 0) (cat "; self " (fmt-num self) " (" (pct self grand) "%)") ""))
-                (frame-color (classify name) name))))))
+  ;; "before B -> after A UNIT (DELTA, CHANGE)" prefixed by lead.
+  (def- delta-text ((lead str) (mid str) (b i64) (a i64) (unit str)) -> str
+    (cat lead (fmt-num b) mid (fmt-num a) " " unit " (" (signed-num (fx- a b)) ", " (change-text b a) ")"))
 
-  ;; Appends all visible boxes directly into sb in box order, keeping parent/child edge rounding exact.
-  (def- frames-svg! ((boxes (list Box)) (c Fctx) (sb !strbuf)) -> !strbuf
+  ;; Tooltip details of a box of w weight units, self of them its own, whose before weight is b in a diff.
+  (def- box-info ((c Fctx) (w i64) (self i64) (b i64)) -> str
+    (match c
+      ((Fctx grand _ _ _ unit diff _ _ _ _)
+       (if diff
+         (delta-text "before " " -> after " b w unit)
+         (cat (fmt-num w) " " unit ", " (pct w grand) "% of total"
+              (if (fx> self 0) (cat "; self " (fmt-num self) " (" (pct self grand) "%)") ""))))))
+
+  ;; (tooltip details, fill, x and width in centipixels, y) of box bx (subsystem palette, or delta colors in a diff), with
+  ;; no text when it is narrower than 0.1 px; keeps parent/child edge rounding exact.
+  (def- box-view ((bx Box) (c Fctx) (maxabs i64)) -> (tuple str str i64 i64 i64)
+    (match bx
+      ((Box key name depth x w self)
+       (match c
+         ((Fctx grand ucp maxd _ _ diff _ _ _ _)
+          (let* ((x0 (mul-div x ucp grand))
+                 (w-cp (fx- (mul-div (sat-add x w) ucp grand) x0))
+                 (b (if (and diff (fx>= w-cp 10)) (before-w c key) 0))
+                 (y (fx+ 64 (fx* 16 (fx- maxd depth)))))
+            (cond
+              ((fx< w-cp 10) (vec "" "" x0 w-cp y))
+              (diff (vec (box-info c w self b) (diff-color (fx- w b) maxabs) (fx+ 1000 x0) w-cp y))
+              (t (vec (box-info c w self b) (frame-color (classify name) name) (fx+ 1000 x0) w-cp y)))))))))
+
+  ;; Appends all visible boxes directly into sb in box order.
+  (def- frames-svg! ((boxes (list Box)) (c Fctx) (maxabs i64) (js bool) (sb !strbuf)) -> !strbuf
     (if (null boxes)
       sb
-      (let* ((bx (car boxes))
-             (x0 (mul-div (box-x bx) (fctx-usable-cp c) (fctx-grand c)))
-             (w-cp (fx- (mul-div (sat-add (box-x bx) (box-w bx)) (fctx-usable-cp c) (fctx-grand c)) x0)))
-        (if (fx< w-cp 10)
-          (frames-svg! (cdr boxes) c sb)
-          (let* ((x-cp (fx+ 1000 x0))
-                 (y (fx+ (fctx-top c) (fx* 16 (fx- (fctx-maxd c) (box-depth bx)))))
-                 (st (box-style c bx)))
-            (frames-svg! (cdr boxes) c
-              (push-frame-g! sb (box-name bx) (car st) (cdr st) x-cp w-cp y (fctx-js c))))))))
-
-  ;; Appends a list of strings directly into sb.
-  (def- push-strs! ((xs (list str)) (sb !strbuf)) -> !strbuf
-    (if (null xs) sb (push-strs! (cdr xs) (strbuf-push-str! sb (car xs)))))
+      (let ((v (box-view (car boxes) c maxabs)))
+        (frames-svg! (cdr boxes) c maxabs js
+          (if (fx< (at v 3) 10) sb (push-frame-g! sb (box-name (car boxes)) (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) js))))))
 
   ;; Largest absolute after-minus-before delta over the boxes.
   (def- max-delta ((boxes (list Box)) (c Fctx) (best i64)) -> i64
     (if (null boxes)
       best
-      (let ((d (iabs (fx- (box-w (car boxes)) (before-w c (box-key (car boxes)))))))
-        (max-delta (cdr boxes) c (if (fx> d best) d best)))))
+      (max-delta (cdr boxes) c
+        (match (car boxes) ((Box key _ _ _ w _) (let ((d (iabs (fx- w (before-w c key))))) (if (fx> d best) d best)))))))
 
   ;; Subsystems present among the boxes.
   (def- box-kinds ((boxes (list Box)) (m (!map str bool))) -> (map str bool)
@@ -1541,189 +1455,158 @@
       (let (((done (map str bool)) m)) done)
       (box-kinds (cdr boxes) (put m (classify (box-name (car boxes))) t))))
 
-  ;; Legend swatches for the listed (label . fill) entries starting at x.
-  (def- legend-items ((xs (list (pair str str))) (x i64) (y i64) (acc (list str))) -> (list str)
-    (if (null xs)
-      (reverse acc)
-      (legend-items (cdr xs) (fx+ x 120) y
-        (cons (cat "<rect x=\"" (str x) "\" y=\"" (str (fx- y 10)) "\" width=\"12\" height=\"12\" rx=\"2\" fill=\""
-                   (cdr (car xs)) "\"/><text class=\"sub\" x=\"" (str (fx+ x 17)) "\" y=\"" (str y) "\">"
-                   (xml-escape (car (car xs))) "</text>\n")
-              acc))))
-
   ;; Legend entries for the subsystems present, in a fixed order.
   (def- kind-legend ((kinds (map str bool)) (order (list str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (cond
-      ((null order) (reverse acc))
-      ((has kinds (car order))
-       (kind-legend kinds (cdr order) (cons (cons (car order) (frame-color (car order) (car order))) acc)))
-      (t (kind-legend kinds (cdr order) acc))))
+    (if (null order)
+      (reverse acc)
+      (kind-legend kinds (cdr order)
+        (if (has kinds (car order)) (cons (cons (car order) (frame-color (car order) (car order))) acc) acc))))
 
-  ;; Full flamegraph SVG of a hierarchical profile streamed into one !strbuf; diff contexts color by per-path delta.
-  (def- flame-svg ((p Profile) (title str) (subtitle str) (width i64) (js bool) (diff bool) (bkeys (vec str)) (bcum (vec i64)) (num i64) (den i64) (extra (list str))) -> str
-    (let* ((grand (profile-total p))
+  ;; Legend entries (label . color) 120 px apart from x on the line y.
+  (def- swatches ((es (list (pair str str))) (x i64) (y i64) (acc (list str))) -> (list str)
+    (if (null es)
+      (reverse acc)
+      (swatches (cdr es) (fx+ x 120) y
+        (cons (cat "<rect x=\"" (str x) "\" y=\"" (str (fx- y 10)) "\" width=\"12\" height=\"12\" rx=\"2\" fill=\"" (cdr (car es))
+                   "\"/><text class=\"sub\" x=\"" (str (fx+ x 17)) "\" y=\"" (str y) "\">" (xml-escape (car (car es))) "</text>\n")
+              acc))))
+
+  ;; Full flamegraph SVG of the call-path weights stacks of nfun functions, streamed into one !strbuf; with a before
+  ;; profile's stacks, colored by per-path delta (normalize scales those to the after total).
+  (def- flame-svg ((stacks (map str i64)) (unit str) (nfun i64) (notes (list str)) (title str) (subtitle str) (width i64) (js bool)
+                   (before (? (map str i64))) (normalize bool)) -> str
+    (let* ((ks (map-keys stacks))
+           (grand (sum-stacks ks stacks 0))
            (ucp (fx* 100 (fx- width 20)))
-           (boxes (layout (profile-stacks p) grand ucp))
-           (maxd (let ((d (max-depth boxes -1))) (if (fx< d 0) 0 d)))
-           (top 64)
-           (c0 (make-fctx grand ucp top maxd js (profile-unit p) diff bkeys bcum num den 0))
-           (c (if diff (fctx-with-maxabs c0 (max-delta boxes c0 0)) c0))
-           (root-y (fx+ top (fx* 16 (fx+ maxd 1))))
-           (foot (append (profile-notes p) (cons (gc-summary (profile-gc p)) extra)))
-           (det-y (fx+ root-y 34))
-           (leg-y (fx+ det-y 20))
-           (height (fx+ leg-y (fx+ 14 (fx* 16 (count-nonempty foot 0)))))
+           (boxes (flow-loop ks stacks "" nil 0 0 grand ucp nil))
+           (diff (not (null before)))
+           ((bst (map str i64)) (if (null before) (map) before))
+           (bks (map-keys bst))
+           (c (make-fctx grand ucp (max-depth boxes 0) js unit diff (list-to-vec bks) (list-to-vec (cum-loop bks bst 0 nil)) grand
+                (if normalize (sum-stacks bks bst 0) 0)))
+           (root-y (fx+ 80 (fx* 16 (fctx-maxd c))))
+           (foot (foot-texts notes nil))
            ((k0 (!map str bool)) (map))
            (legend (if diff
                      (list (cons "grew (regression)" (diff-color 1 1)) (cons "shrank (speedup)" (diff-color -1 1))
                            (cons "unchanged" (diff-color 0 1)))
                      (kind-legend (box-kinds boxes k0) (list "user" "runtime" "gc" "compiler" "ml" "acr" "kernel") nil)))
-           (root-info (cat (fmt-num grand) " " (profile-unit p) " in " (str (frame-count p)) " functions"))
-           ((s0 !strbuf) (strbuf-push-str!
-                           (strbuf-push-str!
-                             (strbuf-push-str! (strbuf-new 8192) (svg-open width height))
-                             (svg-header width title subtitle js))
-                           "<g id=\"frames\">\n"))
-           ((s1 !strbuf) (push-frame-g! s0 "all" root-info (frame-color "root" "all") 1000 ucp root-y js))
-           ((s2 !strbuf) (frames-svg! boxes c s1))
-           ((s3 !strbuf) (strbuf-push-str!
-                           (strbuf-push-i64!
-                             (strbuf-push-str! s2 "</g>\n<text id=\"details\" class=\"sub\" x=\"10\" y=\"")
-                             det-y)
-                           "\"> </text>\n"))
-           ((s4 !strbuf) (push-strs! (legend-items legend 10 leg-y nil) s3))
-           ((s5 !strbuf) (push-strs! (svg-lines foot (fx+ leg-y 20) nil) s4))
-           ((s6 !strbuf) (if js (strbuf-push-str! s5 (svg-script)) s5)))
-      (strbuf-to-str (strbuf-push-str! s6 "</svg>\n"))))
+           (head (svg-head width (fx+ root-y (fx+ 68 (fx* 16 (length foot)))) title subtitle js))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 8192) head) "<g id=\"frames\">\n"))
+           ((s1 !strbuf) (push-frame-g! s0 "all" (cat (fmt-num grand) " " unit " in " (str nfun) " functions")
+                           (frame-color "root" "all") 1000 ucp root-y js))
+           ((s2 !strbuf) (frames-svg! boxes c (if diff (max-delta boxes c 0) 0) js s1)))
+      (strbuf-to-str
+        (strbuf-push-str! s2
+          (cat (tpl "</g>\n<text id=\"details\" class=\"sub\" x=\"10\" y=\"~\"> </text>\n" (list (fx+ root-y 34)))
+               (string-join (append (swatches legend 10 (fx+ root-y 54) nil) (svg-lines foot (fx+ root-y 74) nil)) "") (if js (svg-script) "") "</svg>\n")))))
 
-  ;; One hotspot bar row: name column, bar scaled to the hottest row, value text after the bar.
-  (def- bar-g ((name str) (info str) (label str) (fill str) (bar-x i64) (bar-cp i64) (ghost-cp i64) (y i64) (name-chars i64)) -> str
-    (cat "<g class=\"hb\"><title>" (xml-escape name) "&#10;" (xml-escape info) "</title><text x=\"10\" y=\""
-         (str (fx+ y 12)) "\">" (xml-escape (fit-label name name-chars)) "</text>"
-         (if (fx> ghost-cp 0)
-           (cat "<rect x=\"" (str bar-x) "\" y=\"" (str (fx- y 1)) "\" width=\"" (fmt-cent ghost-cp)
-                "\" height=\"18\" rx=\"2\" fill=\"none\" stroke=\"#8c959f\" stroke-dasharray=\"3,2\"/>")
-           "")
-         "<rect x=\"" (str bar-x) "\" y=\"" (str y) "\" width=\"" (fmt-cent (if (fx< bar-cp 100) 100 bar-cp))
-         "\" height=\"16\" rx=\"2\" fill=\"" fill "\"/><text class=\"sub\" x=\""
-         (fmt-cent (fx+ (fx* 100 bar-x) (fx+ (if (fx> ghost-cp bar-cp) ghost-cp (if (fx< bar-cp 100) 100 bar-cp)) 600)))
-         "\" y=\"" (str (fx+ y 12)) "\">" (xml-escape label) "</text></g>\n"))
-
-  ;; Hotspot rows of a flat profile.
-  (def- flat-rows-svg ((rows (list Row)) (i i64) (maxw i64) (unit str) (bar-x i64) (bar-cp i64) (name-chars i64) (acc (list str))) -> (list str)
-    (if (null rows)
-      (reverse acc)
-      (let* ((x (car rows))
-             (calls (row-calls x))
-             (w-cp (mul-div (row-total x) bar-cp maxw))
-             (label (cat (fmt-num (row-total x)) " " unit (if (fx>= calls 0) (cat " | " (fmt-num calls) " calls") "")
-                         (if (fx> calls 0) (cat " | " (fmt-num (fx/ (row-total x) calls)) "/call") "") " | "
-                         (pct (row-total x) maxw) "%"))
-             (y (fx+ 64 (fx* 22 i))))
-        (flat-rows-svg (cdr rows) (fx+ i 1) maxw unit bar-x bar-cp name-chars
-          (cons (bar-g (row-name x) label label (frame-color (classify (row-name x)) (row-name x)) bar-x w-cp 0 y
-                  name-chars)
-                acc)))))
-
-  ;; Geometry shared by hotspot charts: (bar x in px, bar span in centipixels, name column width in characters).
-  (def- bar-geom ((width i64)) -> (tuple i64 i64 i64)
+  ;; Hotspot bar row i of a chart: name column, a bar for w (with a dashed outline for ghost > 0) scaled to maxw over the
+  ;; space right of the names, and label after it.
+  (def- bar-g ((name str) (label0 str) (fill str) (w i64) (ghost i64) (maxw i64) (width i64) (i i64)) -> str
     (let* ((name-px (let ((v (fx/ (fx* width 30) 100))) (if (fx> v 420) 420 v)))
-           (bar-x (fx+ 20 name-px))
-           (span (fx- (fx- width bar-x) 330)))
-      (vec bar-x (fx* 100 (if (fx< span 120) 120 span)) (fx/ (fx* 100 name-px) 725))))
+           (x (fx+ 20 name-px))
+           (span (let ((v (fx- (fx- width x) 330))) (if (fx< v 120) 12000 (fx* 100 v))))
+           (w-cp (mul-div w span maxw))
+           (bar-cp (if (fx< w-cp 100) 100 w-cp))
+           (ghost-cp (mul-div ghost span maxw))
+           (y (fx+ 64 (fx* 22 i)))
+           (label (xml-escape label0)))
+      (cat "<g class=\"hb\"><title>" (xml-escape name) "&#10;" label "</title><text x=\"10\" y=\"" (str (fx+ y 12)) "\">"
+           (xml-escape (fit-label name (fx/ (fx* 100 name-px) 725))) "</text>"
+           (if (fx> ghost-cp 0)
+             (cat "<rect x=\"" (str x) "\" y=\"" (str (fx- y 1)) "\" width=\"" (fmt-cent ghost-cp)
+                  "\" height=\"18\" rx=\"2\" fill=\"none\" stroke=\"#8c959f\" stroke-dasharray=\"3,2\"/>")
+             "")
+           "<rect x=\"" (str x) "\" y=\"" (str y) "\" width=\"" (fmt-cent bar-cp) "\" height=\"16\" rx=\"2\" fill=\"" fill
+           "\"/><text class=\"sub\" x=\"" (fmt-cent (fx+ (fx* 100 x) (fx+ (if (fx> ghost-cp w-cp) ghost-cp bar-cp) 600)))
+           "\" y=\"" (str (fx+ y 12)) "\">" label "</text></g>\n")))
 
-  ;; Hotspot chart SVG of a flat profile (no call stacks), one bar per function.
-  (def- flat-svg ((p Profile) (title str) (subtitle str) (width i64) (extra (list str))) -> str
-    (let* ((rows (take-n (profile-rows p) 200 nil))
-           (g (bar-geom width))
-           (foot (append (profile-notes p) (cons (gc-summary (profile-gc p)) extra)))
-           (body-end (fx+ 64 (fx* 22 (length rows))))
-           (height (fx+ body-end (fx+ 24 (fx* 16 (count-nonempty foot 0))))))
+  ;; Hotspot chart SVG of the given bar rows.
+  (def- chart-svg ((title str) (subtitle str) (width i64) (bars (list str)) (notes (list str))) -> str
+    (let* ((foot (foot-texts notes nil))
+           (end (fx+ 64 (fx* 22 (length bars)))))
       (string-join
-        (append (list (svg-open width height) (svg-header width title subtitle nil))
-          (append (flat-rows-svg rows 0 (profile-total p) (profile-unit p) (at g 0) (at g 1) (at g 2) nil)
-            (append (svg-lines foot (fx+ body-end 16) nil) (list "</svg>\n"))))
+        (cons (svg-head width (fx+ end (fx+ 24 (fx* 16 (length foot)))) title subtitle nil)
+              (append bars (svg-lines foot (fx+ end 16) nil) (list "</svg>\n")))
         "")))
 
   ;; Subtitle describing a profile.
   (def- subtitle-of ((p Profile) (js bool)) -> str
-    (if (profile-hier p)
-      (cat "source: " (profile-src p) " | " (fmt-num (profile-total p)) " " (profile-unit p) " | "
-           (str (frame-count p)) " functions" (if js " | click a frame to zoom, Search to highlight" ""))
-      (cat "source: " (profile-src p) " | unit: " (profile-unit p) " | " (str (frame-count p))
-           " functions | bars: inclusive " (profile-unit p) " relative to the hottest row")))
+    (match p
+      ((Profile src unit hier _ rows _ _)
+       (if hier
+         (tpl "source: ~ | ~ ~ | ~ functions~"
+           (list src (fmt-num (profile-total p)) unit (str (length rows)) (if js " | click a frame to zoom, Search to highlight" "")))
+         (tpl "source: ~ | unit: ~ | ~ functions | bars: inclusive ~ relative to the hottest row"
+           (list src unit (str (length rows)) unit))))))
 
   ;; SVG width clamped to the supported 400..20000 px so direct library calls never produce negative geometry.
   (def- clamp-width ((w i64)) -> i64
-    (cond
-      ((fx< w 400) 400)
-      ((fx> w 20000) 20000)
-      (t w)))
+    (cond ((fx< w 400) 400) ((fx> w 20000) 20000) (t w)))
+
+  ;; Chart bars of the rows xs from bar i.
+  (def- hot-bars ((xs (list Row)) (i i64) (unit str) (maxw i64) (width i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (match x
+          ((Row n calls _ w)
+           (let ((label (cat (fmt-num w) " " unit (if (fx>= calls 0) (cat " | " (fmt-num calls) " calls") "")
+                             (if (fx> calls 0) (cat " | " (fmt-num (fx/ w calls)) "/call") "") " | " (pct w maxw) "%")))
+             (hot-bars (cdr xs) (fx+ i 1) unit maxw width
+               (cons (bar-g n label (frame-color (classify n) n) w 0 maxw width i) acc))))))))
 
   ;; Self-contained SVG for a profile: an interactive flamegraph for call stacks, a hotspot chart for flat profiles.
   (def render-svg ((p Profile) (title str) (width0 i64) (js bool) (extra (list str))) -> str
-    (let ((width (clamp-width width0)))
-      (render-svg-w p title width js extra)))
-
-  ;; render-svg at an already clamped width.
-  (def- render-svg-w ((p Profile) (title str) (width i64) (js bool) (extra (list str))) -> str
-    (if (profile-hier p)
-      (flame-svg p title (subtitle-of p js) width js nil (list-to-vec nil) (list-to-vec (list 0)) 0 0 extra)
-      (flat-svg p title (subtitle-of p nil) width extra)))
-
-  ;; Paired before (dashed outline) and after (delta-colored) bars for the largest changes.
-  (def- diff-rows-svg ((xs (list (tuple str i64 i64))) (i i64) (maxw i64) (maxabs i64) (unit str) (bar-x i64) (bar-cp i64) (name-chars i64) (acc (list str))) -> (list str)
-    (if (null xs)
-      (reverse acc)
-      (let* ((x (car xs))
-             (b (at x 1))
-             (a (at x 2))
-             (label (cat (fmt-num b) " -> " (fmt-num a) " " unit " (" (signed-num (fx- a b)) ", " (change-text b a) ")"))
-             (y (fx+ 64 (fx* 22 i))))
-        (diff-rows-svg (cdr xs) (fx+ i 1) maxw maxabs unit bar-x bar-cp name-chars
-          (cons (bar-g (at x 0) label label (diff-color (fx- a b) maxabs) bar-x (mul-div a bar-cp maxw)
-                  (mul-div b bar-cp maxw) y name-chars)
-                acc)))))
+    (let ((width (clamp-width width0))
+          (sub0 (subtitle-of p js)))
+      (match p
+        ((Profile _ unit hier stacks rows gc notes)
+         (let ((foot (append notes (cons (gc-summary gc) extra)))
+               (maxw (max-row-total rows 0)))
+           (if hier
+             (flame-svg stacks unit (frame-count p) foot title sub0 width js nil nil)
+             (chart-svg title sub0 width (hot-bars (take-n rows 200 nil) 0 unit maxw width nil) foot)))))))
 
   ;; Largest before or after weight among diff triples.
   (def- diff-max ((xs (list (tuple str i64 i64))) (best i64)) -> i64
     (if (null xs)
       best
-      (let* ((x (car xs))
-             (m (if (fx> (at x 1) (at x 2)) (at x 1) (at x 2))))
+      (let* ((b (at (car xs) 1))
+             (a (at (car xs) 2))
+             (m (if (fx> b a) b a)))
         (diff-max (cdr xs) (if (fx> m best) m best)))))
 
-  ;; Largest absolute change among diff triples.
-  (def- diff-maxabs ((xs (list (tuple str i64 i64))) (best i64)) -> i64
-    (if (null xs) best (diff-maxabs (cdr xs) (let ((d (iabs (fx- (at (car xs) 2) (at (car xs) 1))))) (if (fx> d best) d best)))))
+  ;; Paired chart bars of the diff triples xs from bar i.
+  (def- diff-bars ((xs (list (tuple str i64 i64))) (i i64) (unit str) (maxabs i64) (maxw i64) (width i64) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let* ((x (car xs))
+             (b (at x 1))
+             (a (at x 2)))
+        (diff-bars (cdr xs) (fx+ i 1) unit maxabs maxw width
+          (cons (bar-g (at x 0) (delta-text "" " -> " b a unit) (diff-color (fx- a b) maxabs) a b maxw width i) acc)))))
 
   ;; Differential SVG: for two hierarchical profiles the after flamegraph colored by per-path delta (red grew,
-  ;; green shrank); otherwise paired before/after bars of the 60 largest per-function changes.
+  ;; green shrank); otherwise paired before (dashed outline) and after (delta-colored) bars of the 60 largest per-function
+  ;; changes, whose first one is the largest.
   (def render-diff-svg ((pa Profile) (pb Profile) (title str) (width0 i64) (js bool) (normalize bool) (extra (list str))) -> str
-    (let ((width (clamp-width width0)))
-      (render-diff-svg-w pa pb title width js normalize extra)))
-
-  ;; render-diff-svg at an already clamped width.
-  (def- render-diff-svg-w ((pa Profile) (pb Profile) (title str) (width i64) (js bool) (normalize bool) (extra (list str))) -> str
-    (if (and (profile-hier pa) (profile-hier pb))
-      (let* ((bks (map-keys (profile-stacks pa)))
-             (sub0 (cat "differential: " (profile-src pa) " -> " (profile-src pb) " | before " (fmt-num (profile-total pa))
-                        ", after " (fmt-num (profile-total pb)) " " (profile-unit pb)
-                        (if normalize " | before scaled to the after total" "") " | red grew, green shrank")))
-        (flame-svg pb title sub0 width js t (list-to-vec bks) (list-to-vec (cum-loop bks (profile-stacks pa) 0 nil))
-          (if normalize (profile-total pb) 1) (if normalize (profile-total pa) 0) extra))
-      (let* ((xs (take-n (diff-rows pa pb normalize) 60 nil))
-             (g (bar-geom width))
-             (body-end (fx+ 64 (fx* 22 (length xs))))
-             (foot (cons "dashed outline: before, filled bar: after (red grew, green shrank)" extra))
-             (height (fx+ body-end (fx+ 24 (fx* 16 (count-nonempty foot 0)))))
-             (sub0 (cat "differential: " (profile-src pa) " -> " (profile-src pb) " | inclusive " (profile-unit pb)
-                        (if normalize " | before scaled to the after total" ""))))
-        (string-join
-          (append (list (svg-open width height) (svg-header width title sub0 nil))
-            (append (diff-rows-svg xs 0 (diff-max xs 1) (diff-maxabs xs 0) (profile-unit pb) (at g 0) (at g 1) (at g 2) nil)
-              (append (svg-lines foot (fx+ body-end 16) nil) (list "</svg>\n"))))
-          ""))))
+    (let* ((width (clamp-width width0))
+           (hier (and (profile-hier pa) (profile-hier pb)))
+           (unit (profile-unit pb))
+           (sub0 (tpl "differential: ~ -> ~ | ~ ~~~"
+                   (list (profile-src pa) (profile-src pb)
+                         (if hier (cat "before " (fmt-num (profile-total pa)) ", after " (fmt-num (profile-total pb))) "inclusive")
+                         unit (if normalize " | before scaled to the after total" "") (if hier " | red grew, green shrank" "")))))
+      (if hier
+        (flame-svg (profile-stacks pb) unit (frame-count pb) (append (profile-notes pb) (cons (gc-summary (profile-gc pb)) extra)) title sub0
+          width js (profile-stacks pa) normalize)
+        (let* ((xs (take-n (diff-rows pa pb normalize) 60 nil))
+               (maxw (diff-max xs 1))
+               (maxabs (if (null xs) 0 (iabs (fx- (at (car xs) 2) (at (car xs) 1))))))
+          (chart-svg title sub0 width (diff-bars xs 0 unit maxabs maxw width nil)
+            (cons "dashed outline: before, filled bar: after (red grew, green shrank)" extra))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Zero-dependency XML well-formedness check (self-test for emitted SVG)
@@ -1734,11 +1617,7 @@
   ;; script elements, on* event-handler attributes and javascript:/vbscript: URLs in href, to, from or values, so callers
   ;; can assert that no symbol name became active content (a structural check, not a complete SVG sanitizer).
   (def xml-check ((s0 str)) -> (r/Result (pair i64 i64) str)
-    (let* ((s (strip-bom s0))
-           (n (len s)))
-      (if (not (xml-chars-ok s 0 n))
-        (r/Err "document holds invalid UTF-8 or a character XML forbids")
-        (xc-loop s 0 n nil 0 0))))
+    (xml-scan (strip-bom s0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Command line (pure part of tools/scripts/alien-flamegraph.aln)
@@ -1746,124 +1625,110 @@
 
   ;; Usage text of tools/scripts/alien-flamegraph.aln.
   (def usage-text () -> str
-    (string-join
-      (list "Usage: alien-flamegraph.aln (--in FILE | --diff BEFORE AFTER | --run [OPTIONS] -- PROG [ARGS...] | --check SVG) [OPTIONS]"
-            ""
-            "Zero-dependency profiler front end: parses Alien --profile-json/--profile/--trace output, --gc-stats lines,"
-            "folded stacks (a;b;c 123) or perf script text, prints a hotspot table and writes a self-contained SVG."
-            ""
-            "Modes:"
-            "  --in FILE            Profile one input ('-' reads stdin)"
-            "  --diff BEFORE AFTER  Differential flamegraph and delta table (red regressions, green speedups)"
-            "  --run -- PROG ARGS   Build PROG.aln with --profile-json (or run an instrumented binary) under"
-            "                       ALIEN_PROFILE_JSON=1 ALIEN_GC_STATS=1, then report hotspots and GC counters"
-            "  --check SVG          Verify that a file is well-formed XML and count its scripts (script elements,"
-            "                       on* event handlers and javascript: URLs)"
-            ""
-            "'--in -' reads stdin (alien-run gives its scripts an empty stdin: pipe into the binary printed by"
-            "'alien-run --build-only tools/scripts/alien-flamegraph.aln'). With '--out -' the SVG is the only stdout output."
-            "ALIEN_PERF=PATH selects the perf binary for --perf; without perf, --perf falls back to instrumentation."
-            ""
-            "Options:"
-            "  --out FILE           SVG output path ('-' for stdout; --run defaults to flame.svg)"
-            "  --title TEXT         SVG title"
-            "  --format FMT         auto (default), profile-json, profile, trace, folded or perf"
-            "  --top N              Rows in the hotspot or delta table (default 15)"
-            "  --json               Print one JSON summary object instead of tables"
-            "  --width PX           SVG width, 400..20000 (default 1200)"
-            "  --normalize          Diff: scale BEFORE to the AFTER total"
-            "  --no-js              Omit the zoom/search script (tooltips still work)"
-            "  --save FILE          --run: keep the captured profile and GC lines for a later --diff"
-            "  --perf               --run: sample with perf record --call-graph fp instead of instrumentation"
-            "  -O2                  --run: compile PROG.aln with -O2"
-            "  -h, --help           Show this help")
-      "\n"))
+    (lit-join "Usage: alien-flamegraph.aln (--in FILE | --diff BEFORE AFTER | --run [OPTIONS] -- PROG [ARGS...] | --check SVG) [OPTIONS]\n"
+         "\n"
+         "Zero-dependency profiler front end: parses Alien --profile-json/--profile/--trace output, --gc-stats lines,\n"
+         "folded stacks (a;b;c 123) or perf script text, prints a hotspot table and writes a self-contained SVG.\n"
+         "\n"
+         "Modes:\n"
+         "  --in FILE            Profile one input ('-' reads stdin)\n"
+         "  --diff BEFORE AFTER  Differential flamegraph and delta table (red regressions, green speedups)\n"
+         "  --run -- PROG ARGS   Build PROG.aln with --profile-json (or run an instrumented binary) under\n"
+         "                       ALIEN_PROFILE_JSON=1 ALIEN_GC_STATS=1, then report hotspots and GC counters\n"
+         "  --check SVG          Verify that a file is well-formed XML and count its scripts (script elements,\n"
+         "                       on* event handlers and javascript: URLs)\n"
+         "\n"
+         "'--in -' reads stdin (alien-run gives its scripts an empty stdin: pipe into the binary printed by\n"
+         "'alien-run --build-only tools/scripts/alien-flamegraph.aln'). With '--out -' the SVG is the only stdout output.\n"
+         "ALIEN_PERF=PATH selects the perf binary for --perf; without perf, --perf falls back to instrumentation.\n"
+         "\n"
+         "Options:\n"
+         "  --out FILE           SVG output path ('-' for stdout; --run defaults to flame.svg)\n"
+         "  --title TEXT         SVG title\n"
+         "  --format FMT         auto (default), profile-json, profile, trace, folded or perf\n"
+         "  --top N              Rows in the hotspot or delta table (default 15)\n"
+         "  --json               Print one JSON summary object instead of tables\n"
+         "  --width PX           SVG width, 400..20000 (default 1200)\n"
+         "  --normalize          Diff: scale BEFORE to the AFTER total\n"
+         "  --no-js              Omit the zoom/search script (tooltips still work)\n"
+         "  --save FILE          --run: keep the captured profile and GC lines for a later --diff\n"
+         "  --perf               --run: sample with perf record --call-graph fp instead of instrumentation\n"
+         "  -O2                  --run: compile PROG.aln with -O2\n"
+         "  -h, --help           Show this help"))
 
-  ;; Default options.
-  (def- default-opts () -> Opts
-    (make-opts "" nil "" "" "auto" 15 nil 1200 nil t nil nil "" nil))
+  ;; Records mode k, rejecting a second, different mode.
+  (def- set-mode ((m (map str str)) (k str)) -> (r/Result (map str str) str)
+    (let ((old (get-or m "mode" k)))
+      (if (equal old k) (r/Ok (put m "mode" k)) (r/Err (cat "--" k " cannot be combined with --" old)))))
 
-  ;; Sets the mode, rejecting a second, different mode.
-  (def- set-mode ((o Opts) (m str) (inputs (list str))) -> (r/Result Opts str)
-    (if (and (fx> (len (opts-mode o)) 0) (not (equal (opts-mode o) m)))
-      (r/Err (cat "--" m " cannot be combined with --" (opts-mode o)))
-      (r/Ok (opts-with-inputs (opts-with-mode o m) inputs))))
+  ;; Records option k with its checked value.
+  (def- set-value ((m (map str str)) (k str) (v str)) -> (r/Result (map str str) str)
+    (let* ((n (dec-uint v))
+           (top-p (equal k "--top")))
+      (cond
+        ((equal k "--format")
+         (if (member v (list "auto" "profile-json" "profile" "trace" "folded" "perf"))
+           (r/Ok (put m k v))
+           (r/Err (cat "--format must be auto, profile-json, profile, trace, folded or perf (got " (clean-name v) ")"))))
+        ((and top-p (or (fx< n 1) (fx> n 1000))) (r/Err "--top must be an integer in 1..1000"))
+        ((and (equal k "--width") (or (fx< n 400) (fx> n 20000))) (r/Err "--width must be an integer in 400..20000"))
+        (t (r/Ok (put m k v))))))
 
-  ;; True for an option that takes one value.
-  (def- value-opt-p ((k str)) -> bool
-    (member k (list "--in" "--out" "--title" "--format" "--top" "--width" "--save" "--check")))
+  ;; Options record of the recorded settings m, or defaults for those not given.
+  (def- to-opts ((m (map str str)) (inputs (list str)) (prog (list str))) -> Opts
+    (make-opts (get-or m "mode" "") inputs (get-or m "--out" "") (get-or m "--title" "") (get-or m "--format" "auto")
+      (dec-uint (get-or m "--top" "15")) (has m "--json") (dec-uint (get-or m "--width" "1200")) (has m "--normalize")
+      (not (has m "--no-js")) (has m "-O2") (has m "--perf") (get-or m "--save" "") prog))
 
-  ;; Applies one option with its value.
-  (def- apply-value ((o Opts) (k str) (v str)) -> (r/Result Opts str)
-    (cond
-      ((equal k "--in") (set-mode o "in" (list v)))
-      ((equal k "--check") (set-mode o "check" (list v)))
-      ((equal k "--out") (r/Ok (opts-with-out o v)))
-      ((equal k "--title") (r/Ok (opts-with-title o v)))
-      ((equal k "--save") (r/Ok (opts-with-save o v)))
-      ((equal k "--format")
-       (if (member v (list "auto" "profile-json" "profile" "trace" "folded" "perf"))
-         (r/Ok (opts-with-fmt o v))
-         (r/Err (cat "--format must be auto, profile-json, profile, trace, folded or perf (got " (clean-name v) ")"))))
-      ((equal k "--top")
-       (let ((n (dec-uint v)))
-         (if (and (fx>= n 1) (fx<= n 1000)) (r/Ok (opts-with-top o n)) (r/Err "--top must be an integer in 1..1000"))))
-      (t
-       (let ((n (dec-uint v)))
-         (if (and (fx>= n 400) (fx<= n 20000)) (r/Ok (opts-with-width o n)) (r/Err "--width must be an integer in 400..20000"))))))
-
-  ;; Walks the argument list, then validates the chosen mode.
-  (def- cli-loop ((args (list str)) (o Opts)) -> (r/Result Opts str)
+  ;; Walks the argument list, recording each option in m, then validates the chosen mode.
+  (def- cli-loop ((args (list str)) (m (map str str)) (inputs (list str))) -> (r/Result Opts str)
     (if (null args)
-      (cli-finish o)
+      (cli-finish m inputs nil)
       (let* ((a (car args))
              (rest (cdr args))
              (eqp (if (starts-p a "--") (string-find a "=" 0) -1))
              (k (if (fx> eqp 0) (sub a 0 eqp) a)))
         (cond
-          ((or (equal a "-h") (equal a "--help")) (r/Ok (opts-with-mode o "help")))
+          ((or (equal a "-h") (equal a "--help")) (r/Ok (to-opts (put m "mode" "help") inputs nil)))
           ((equal a "--")
-           (if (equal (opts-mode o) "run") (cli-finish (opts-with-prog o rest)) (r/Err "'--' is only valid after --run")))
-          ((and (fx> eqp 0) (value-opt-p k))
-           (let-result ((o2 (apply-value o k (sub a (fx+ eqp 1) (len a))))) (cli-loop rest o2)))
-          ((value-opt-p a)
-           (if (null rest)
+           (if (equal (get-or m "mode" "") "run") (cli-finish m inputs rest) (r/Err "'--' is only valid after --run")))
+          ((or (equal k "--in") (equal k "--check") (equal k "--out") (equal k "--title") (equal k "--format") (equal k "--top")
+               (equal k "--width") (equal k "--save"))
+           (if (and (fx< eqp 0) (null rest))
              (r/Err (cat "missing value for " a))
-             (let-result ((o2 (apply-value o a (car rest)))) (cli-loop (cdr rest) o2))))
+             (let ((v (if (fx< eqp 0) (car rest) (sub a (fx+ eqp 1) (len a))))
+                   (more (if (fx< eqp 0) (cdr rest) rest)))
+               (if (or (equal k "--in") (equal k "--check"))
+                 (let-result ((m2 (set-mode m (sub k 2 (len k))))) (cli-loop more m2 (list v)))
+                 (let-result ((m2 (set-value m k v))) (cli-loop more m2 inputs))))))
           ((equal a "--diff")
            (if (or (null rest) (null (cdr rest)))
              (r/Err "--diff needs BEFORE and AFTER files")
-             (let-result ((o2 (set-mode o "diff" (list (car rest) (car (cdr rest)))))) (cli-loop (cdr (cdr rest)) o2))))
-          ((equal a "--run") (let-result ((o2 (set-mode o "run" nil))) (cli-loop rest o2)))
-          ((equal a "--json") (cli-loop rest (opts-with-json o t)))
-          ((equal a "--normalize") (cli-loop rest (opts-with-normalize o t)))
-          ((equal a "--no-js") (cli-loop rest (opts-with-js o nil)))
-          ((equal a "--perf") (cli-loop rest (opts-with-perf o t)))
-          ((or (equal a "-O2") (equal a "--O2")) (cli-loop rest (opts-with-o2 o t)))
+             (let-result ((m2 (set-mode m "diff"))) (cli-loop (cddr rest) m2 (list (car rest) (cadr rest))))))
+          ((equal a "--run") (let-result ((m2 (set-mode m "run"))) (cli-loop rest m2 nil)))
+          ((or (equal a "--json") (equal a "--normalize") (equal a "--no-js") (equal a "--perf") (equal a "-O2"))
+           (cli-loop rest (put m a "") inputs))
+          ((equal a "--O2") (cli-loop rest (put m "-O2" "") inputs))
           ((starts-p a "-") (r/Err (cat "unknown option: " (clean-name a))))
           (t (r/Err (cat "unexpected argument: " (clean-name a) " (use --in FILE, or --run -- PROG ARGS)")))))))
 
   ;; Final validation: a mode is required and --run needs a program after '--'.
-  (def- cli-finish ((o Opts)) -> (r/Result Opts str)
-    (cond
-      ((fx= (len (opts-mode o)) 0) (r/Err "expected one of --in FILE, --diff BEFORE AFTER, --run -- PROG or --check SVG"))
-      ((and (equal (opts-mode o) "run") (null (opts-prog o))) (r/Err "--run needs '-- PROG [ARGS...]'"))
-      ((and (not (equal (opts-mode o) "run")) (or (opts-perf o) (opts-o2 o) (fx> (len (opts-save o)) 0)))
-       (r/Err "--perf, -O2 and --save only apply to --run"))
-      ((and (opts-json o) (equal (opts-out o) "-")) (r/Err "--out - writes the SVG to stdout, so it cannot be combined with --json"))
-      (t (r/Ok o))))
-
-  (def- last-slash ((p str) (i i64)) -> i64
-    (if (or (fx< i 0) (fx= (at p i) 47)) i (last-slash p (fx- i 1))))
+  (def- cli-finish ((m (map str str)) (inputs (list str)) (prog (list str))) -> (r/Result Opts str)
+    (let ((run-p (equal (get-or m "mode" "") "run")))
+      (cond
+        ((not (has m "mode")) (r/Err "expected one of --in FILE, --diff BEFORE AFTER, --run -- PROG or --check SVG"))
+        ((and run-p (null prog)) (r/Err "--run needs '-- PROG [ARGS...]'"))
+        ((and (not run-p) (or (has m "--perf") (has m "-O2") (fx> (len (get-or m "--save" "")) 0)))
+         (r/Err "--perf, -O2 and --save only apply to --run"))
+        ((and (has m "--json") (equal (get-or m "--out" "") "-"))
+         (r/Err "--out - writes the SVG to stdout, so it cannot be combined with --json"))
+        (t (r/Ok (to-opts m inputs prog))))))
 
   ;; True when path names an Alien source file (.aln or .als) with a non-empty, non-dotfile basename stem
   ;; (matches devtools.mod_path/alien-source-p; rejects .aln, .als, dir/.als, and .hidden.als).
   (def alien-source-p ((path str)) -> bool
-    (let* ((start (fx+ (last-slash path (fx- (len path) 1)) 1))
-           (n (fx- (len path) start)))
-      (and (fx> n 4)
-           (not (fx= (at path start) 46))
-           (or (ends-p path ".aln") (ends-p path ".als")))))
+    (let ((leaf (base-name path)))
+      (and (fx> (len leaf) 4) (not (fx= (byte leaf 0) 46)) (or (ends-p leaf ".aln") (ends-p leaf ".als")))))
 
   ;; True when a --run target is Alien source (.aln or .als) that must be built with profiling first.
   (def ends-with-aln ((path str)) -> bool
@@ -1871,7 +1736,7 @@
 
   ;; Parses the arguments after the script name into Opts, or a usage error message.
   (def parse-cli ((args (list str))) -> (r/Result Opts str)
-    (cli-loop args (default-opts)))
+    (cli-loop args (map) nil))
 
   ;; ---------------------------------------------------------------------------
   ;; Static Alien ELF64 symbolizer (BTBL backtrace table)
@@ -1881,9 +1746,9 @@
   ;; export tables (the same tables runtime backtraces use), sorted by start address, with "" marking runtime or
   ;; non-user code.
   (def elf-symtab ((img str)) -> (r/Result (vec (pair i64 str)) str)
-    (parse-symtab img))
+    (parse-symtab img nil))
 
   ;; Strict fail-closed ELF64 BTBL symbolizer used by PGO tooling: rejects malformed BTBL2 function or name pointers
   ;; (preserving explicit name_vaddr == 1 runtime barrier semantics) and truncated tables.
   (def elf-symtab-strict ((img str)) -> (r/Result (vec (pair i64 str)) str)
-    (parse-symtab-strict img)))
+    (parse-symtab img t)))

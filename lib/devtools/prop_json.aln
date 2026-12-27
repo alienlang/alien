@@ -13,28 +13,19 @@
   (import sjson :as j)
   (export prop-report-json-value prop-suite-json-value prop-format-report-json prop-format-suite-json)
 
-  ;; JSON array (vector) of the shrink path.
-  (def- path-vec ((path (list i64))) -> (vec i64)
-    (apply vec path))
+  ;; JSON string value of a shown text, made valid UTF-8 first.
+  (def- text ((s str)) -> str
+    (p/utf8-sanitize s nil))
 
   ;; JSON object for one report, with keys name, status, seed, trials, passed, discarded, trial, size, shrink-steps,
   ;; shrink-attempts, shrink-exhausted, shrink-path, original, minimal and error.
   (def prop-report-json-value ((rep p/PropReport)) -> (map str any)
-    (map "name" (p/utf8-sanitize (p/propreport-name rep) nil)
-         "status" (p/prop-status-name (p/propreport-status rep))
-         "seed" (p/propreport-seed rep)
-         "trials" (p/propreport-trials rep)
-         "passed" (p/propreport-passed rep)
-         "discarded" (p/propreport-discarded rep)
-         "trial" (p/propreport-trial rep)
-         "size" (p/propreport-size rep)
-         "shrink-steps" (p/propreport-shrink-steps rep)
-         "shrink-attempts" (p/propreport-shrink-attempts rep)
-         "shrink-exhausted" (j/json-bool (p/propreport-shrink-exhausted rep))
-         "shrink-path" (path-vec (p/propreport-shrink-path rep))
-         "original" (p/utf8-sanitize (p/propreport-original rep) nil)
-         "minimal" (p/utf8-sanitize (p/propreport-minimal rep) nil)
-         "error" (p/utf8-sanitize (p/propreport-error rep) nil)))
+    (match rep
+      ((p/PropReport name status seed trials passed discarded trial size steps attempts exhausted path original minimal err)
+       (map "name" (text name) "status" (p/prop-status-name status) "seed" seed "trials" trials "passed" passed
+            "discarded" discarded "trial" trial "size" size "shrink-steps" steps "shrink-attempts" attempts
+            "shrink-exhausted" (j/json-bool exhausted) "shrink-path" (apply vec path) "original" (text original)
+            "minimal" (text minimal) "error" (text err)))))
 
   ;; Report objects in order.
   (def- report-values ((reps (list p/PropReport)) (acc (list any))) -> (list any)

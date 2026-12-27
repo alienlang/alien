@@ -29,7 +29,7 @@
 
   ;; prop-check with every evaluation trapped by xa-try.
   (def prop-check-try ((pc p/PropCase) (cfg p/PropConfig)) -> p/PropReport !try
-    (p/prop-check-with pc cfg (lambda ((c p/PropCand)) -> p/Verdict (prop-eval-try c))))
+    (p/prop-check-with pc cfg (lambda ((c p/PropCand)) (prop-eval-try c))))
 
   ;; prop-check-try over every property in order.
   (def prop-check-suite-try ((cases (list p/PropCase)) (cfg p/PropConfig)) -> (list p/PropReport) !try
