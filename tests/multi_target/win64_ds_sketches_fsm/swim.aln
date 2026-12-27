@@ -1,0 +1,195 @@
+;;; Membership state machine cases for win64_ds_sketches_fsm_parity_test.aln. The protocol takes its
+;;; clock as an argument, so suspicion, refutation and probe expiry replay exactly; the program's own
+;;; mailbox collects outgoing protocol messages, with process handles omitted from the transcript.
+
+(import acr_swim :as swim)
+(import ds_show :as w)
+
+;; Milliseconds to nanoseconds.
+(def- ms ((x i64)) -> i64 (fx* x 1000000))
+
+;; Apply one membership rumor.
+(def- rumor ((st swim/SwimState) (me swim/SwimPid) (id str) (status sym) (inc i64) (now i64)) -> swim/SwimState !actors
+  (swim/swim-state-handle st (swim/SwimGossip (list (swim/make-swimrumor id me status inc)) (map)) now))
+
+;; A member in words.
+(def- member ((m swim/SwimMember)) -> any
+  (list (swim/swimmember-id m) (swim/swimmember-status m) (swim/swimmember-incarnation m) (swim/swimmember-since-ns m)))
+
+;; Members in words, in the order the machine gives them.
+(def- members ((xs (list swim/SwimMember))) -> any
+  (if (null xs) nil (cons (member (car xs)) (members (cdr xs)))))
+
+;; The whole observable state of the machine.
+(def- snapshot ((st swim/SwimState)) -> any
+  (list (members (swim/swim-state-members st)) (swim/swim-state-incarnation st)
+    (swim/swim-state-probe-phase st) (swim/swim-state-probe-target st) (swim/swim-state-probe-seq st)
+    (swim/swim-state-relay-count st) (swim/swim-state-next-tick-ns st)))
+
+;; Membership rumors carry a process handle, which varies from run to run.
+(def- rumors ((xs (list swim/SwimRumor))) -> any
+  (if (null xs) nil
+    (match (car xs)
+      ((swim/SwimRumor id _ status inc) (cons (list id status inc) (rumors (cdr xs)))))))
+
+;; Record each outgoing message's wire fields that are stable across executions.
+(def- message ((msg swim/SwimMsg)) -> any
+  (match msg
+    ((swim/SwimPing seq id _ rs wire) (list 'ping seq id (rumors rs) wire))
+    ((swim/SwimAck seq id _ rs wire) (list 'ack seq id (rumors rs) wire))
+    ((swim/SwimPingReq seq id _ _ rs) (list 'ping-req seq id (rumors rs)))
+    ((swim/SwimIndirectPing seq _ _) (list 'indirect-ping seq))
+    ((swim/SwimIndirectAck seq id _ _) (list 'indirect-ack seq id))
+    ((swim/SwimGossip rs wire) (list 'gossip (rumors rs) wire))
+    (_ (error "unexpected outgoing SWIM message"))))
+
+;; Drain the mailbox, keeping message order.
+(def- drain ((acc (list any))) -> (list any) !actors
+  (let ((msg (recv-timeout 0)))
+    (if (null msg) (reverse acc) (drain (cons (message (cdr msg)) acc)))))
+
+;; A machine that knows the given peers as alive.
+(def- known ((me swim/SwimPid) (cfg swim/SwimConfig) (ids (list str))) -> swim/SwimState !actors
+  (learn (swim/swim-state-new "a" me cfg 0) me ids))
+
+;; Learn each peer in turn.
+(def- learn ((st swim/SwimState) (me swim/SwimPid) (ids (list str))) -> swim/SwimState !actors
+  (if (null ids) st (learn (rumor st me (car ids) 'alive 0 0) me (cdr ids))))
+
+;; Probe rounds where every probe is answered, which is how the rotation becomes visible.
+(def- rounds ((st swim/SwimState) (me swim/SwimPid) (k i64) (n i64) (acc (list any))) -> any !actors
+  (if (fx>= k n) (list (reverse acc) (snapshot st))
+    (let* ((s1 (swim/swim-state-tick st (ms (fx* 1000 (fx+ k 1))))) (tgt (swim/swim-state-probe-target s1))
+           (s2 (swim/swim-state-handle s1 (swim/SwimAck (swim/swim-state-probe-seq s1) tgt me nil (map))
+                 (ms (fx+ 1 (fx* 1000 (fx+ k 1)))))))
+      (rounds s2 me (fx+ k 1) n
+        (cons (list tgt (swim/swim-state-probe-phase s1) (swim/swim-state-probe-seq s1) (swim/swim-state-probe-phase s2)) acc)))))
+
+;; Probing, expiry into the indirect phase, and answers that name the wrong peer.
+(def- probe-cases ((me swim/SwimPid)) -> str !actors
+  (let* ((cfg (swim/make-swimconfig 1000 60 80 100000 3 3))
+         (rotation (rounds (known me cfg (list "b" "c" "d" "e")) me 0 10 nil))
+         (sent (drain nil))
+         (s0 (known me cfg (list "b" "c"))) (s1 (swim/swim-state-tick s0 (ms 1000)))
+         (s2 (swim/swim-state-tick s1 (ms 1061))) (s3 (swim/swim-state-tick s2 (ms 1142)))
+         (s4 (swim/swim-state-tick s3 (ms 2000)))
+         (tgt (swim/swim-state-probe-target s4)) (q (swim/swim-state-probe-seq s4))
+         (wrong (swim/swim-state-handle s4 (swim/SwimAck q (if (equal tgt "b") "c" "b") me nil (map)) (ms 2001)))
+         (stale (swim/swim-state-handle wrong (swim/SwimAck (fx+ q 1) tgt me nil (map)) (ms 2002)))
+         (done (swim/swim-state-handle stale (swim/SwimAck q tgt me nil (map)) (ms 2003)))
+         (dead (swim/swim-state-tick (rumor (known me cfg (list "b")) me "b" 'dead 0 0) (ms 1000))))
+    (cat (w/check "rotation covers every peer" (targets (nth 0 rotation))
+           (list "b" "c" "d" "e" "b" "c" "d" "e" "b" "c"))
+      (w/line "rounds" (list rotation sent (drain nil)))
+      (w/line "probe expiry" (list (snapshot s1) (snapshot s2) (snapshot s3) (snapshot s4)))
+      (w/check "only a matching answer clears a probe"
+        (list (swim/swim-state-probe-phase wrong) (swim/swim-state-probe-phase stale) (swim/swim-state-probe-phase done))
+        (list 'direct 'direct 'idle))
+      (w/line "dead peers are not probed" (list (snapshot dead) (drain nil))))))
+
+;; The target of each round.
+(def- targets ((xs (list any))) -> any
+  (if (null xs) nil (cons (nth 0 (car xs)) (targets (cdr xs)))))
+
+;; Suspicion, refutation, incarnation caps and rumors that must be ignored.
+(def- rumor-cases ((me swim/SwimPid)) -> str !actors
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 300 3 3)) (imax (swim/swim-incarnation-max))
+         (s0 (known me cfg (list "b" "c")))
+         (s1 (rumor s0 me "b" 'suspect 0 0)) (s2 (rumor s1 me "b" 'suspect 1 (ms 299)))
+         (s3 (swim/swim-state-tick s2 (ms 300))) (s4 (swim/swim-state-tick s3 (ms 599)))
+         (s5 (swim/swim-state-tick s4 (ms 600)))
+         (r1 (rumor s0 me "a" 'suspect 0 0)) (r2 (rumor r1 me "a" 'dead 0 0))
+         (cap (rumor (rumor s0 me "a" 'suspect (fx- imax 1) 0) me "a" 'suspect imax 0))
+         (junk (rumor (rumor (rumor s0 me "b" 'suspect -5 0) me "b" 'bogus 7 0) me "b" 'alive -1 0))
+         (older (rumor (rumor s0 me "b" 'suspect 5 0) me "b" 'alive 4 (ms 10)))
+         (newer (rumor older me "b" 'alive 6 (ms 20))))
+    (cat (w/line "suspicion timer" (list (snapshot s1) (snapshot s2) (snapshot s3) (snapshot s4) (snapshot s5)))
+      (w/line "refutation" (list (snapshot r1) (snapshot r2) (swim/swim-state-incarnation cap) imax))
+      (w/line "ignored and ordered rumors" (list (snapshot junk) (snapshot older) (snapshot newer) (drain nil))))))
+
+;; Indirect relays, their cap and their expiry.
+(def- relay-cases ((me swim/SwimPid)) -> str !actors
+  (let* ((cfg (swim/make-swimconfig 40 60 80 400 3 3)) (s0 (swim/swim-state-new "h" me cfg 0))
+         (unsolicited (swim/swim-state-handle s0 (swim/SwimIndirectAck 7 "b" me me) 0)) (n0 (drain nil))
+         (s1 (swim/swim-state-handle unsolicited (swim/SwimPingReq 7 "b" me me nil) 0)) (n1 (drain nil))
+         (s2 (swim/swim-state-handle s1 (swim/SwimIndirectAck 7 "b" me me) (ms 1))) (n2 (drain nil))
+         (s3 (swim/swim-state-handle s2 (swim/SwimIndirectAck 7 "b" me me) (ms 2))) (n3 (drain nil))
+         (full (fill-relays (swim/swim-state-new "h" me cfg 0) me 0 200)) (n4 (drain nil))
+         (expired (swim/swim-state-tick full (ms 81))))
+    (cat (w/check "relay forwarding"
+           (list n0 n1 (swim/swim-state-relay-count s1) (ack-headers n2) (swim/swim-state-relay-count s2) n3)
+           (list nil (list (list 'indirect-ping 7)) 1 (list (list 'ack 7 "b")) 0 nil))
+      (w/check "relays expire at the 80 ms deadline"
+        (list (swim/swim-state-relay-count (swim/swim-state-tick full (ms 79)))
+          (swim/swim-state-relay-count (swim/swim-state-tick full (ms 80))))
+        (list (swim/swim-relay-cap) 0))
+      (w/line "relay bounds" (list n2 n4 (swim/swim-relay-cap) (swim/swim-state-relay-count full)
+                               (swim/swim-state-relay-count expired) (snapshot s3) (drain nil))))))
+
+;; The kind, sequence and sender ID are the first three fields of a forwarded ACK.
+(def- ack-headers ((msgs (list any))) -> any
+  (if (null msgs) nil
+    (cons (list (nth 0 (car msgs)) (nth 1 (car msgs)) (nth 2 (car msgs))) (ack-headers (cdr msgs)))))
+
+;; Offer the machine more relays than it will hold.
+(def- fill-relays ((st swim/SwimState) (me swim/SwimPid) (i i64) (n i64)) -> swim/SwimState !actors
+  (if (fx>= i n) st
+    (fill-relays (swim/swim-state-handle st (swim/SwimPingReq i (cat "p" (str (fxmod i 9))) me me nil) 0) me (fx+ i 1) n)))
+
+;; Dead records: retention, the cap, and resurrection only at a higher incarnation.
+(def- dead-cases ((me swim/SwimPid)) -> str !actors
+  (let* ((cfg (swim/make-swimconfig 1000 1000 1000 10 3 3)) (ret (swim/swim-dead-retention-ns cfg))
+         (s0 (rumor (known me cfg (list "b")) me "b" 'dead 0 0))
+         (s1 (swim/swim-state-tick s0 (fx- ret 1))) (s2 (swim/swim-state-tick s1 ret))
+         (s3 (rumor s2 me "b" 'dead 0 ret)) (s4 (rumor s3 me "b" 'alive 1 ret))
+         (many (swim/swim-state-tick (many-dead (swim/swim-state-new "a" me cfg 0) me 0 300) (ms 2))))
+    (cat (w/line "retention" (list ret (snapshot s1) (snapshot s2) (snapshot s3) (snapshot s4)))
+      (w/line "dead cap" (list (swim/swim-dead-cap) (len (swim/swim-state-members many))
+                           (dead-count (swim/swim-state-members many)) (drain nil))))))
+
+;; Learn of more dead peers than the machine retains.
+(def- many-dead ((st swim/SwimState) (me swim/SwimPid) (i i64) (n i64)) -> swim/SwimState !actors
+  (if (fx>= i n) st
+    (let ((id (cat "d" (str i))))
+      (many-dead (rumor (rumor st me id 'alive 0 0) me id 'dead 0 0) me (fx+ i 1) n))))
+
+;; How many members are dead.
+(def- dead-count ((xs (list swim/SwimMember))) -> i64
+  (cond ((null xs) 0) ((eq (swim/swimmember-status (car xs)) 'dead) (fx+ 1 (dead-count (cdr xs))))
+        (t (dead-count (cdr xs)))))
+
+;; A longer generated conversation: rumors, ticks, answers and pings with piggybacked state, with the
+;; machine snapshotted after every step.
+(def- generated ((st swim/SwimState) (me swim/SwimPid) (seed i64) (i i64) (n i64) (acc (list any))) -> any !actors
+  (if (fx>= i n) (list (reverse acc) (snapshot st))
+    (let* ((s (w/lcg seed)) (now (ms (fx* i 37))) (id (nth (fxmod (fxshr s 4) 6) (list "b" "c" "d" "e" "f" "a")))
+           (next (cond
+                   ((fx= (fxmod s 4) 0) (swim/swim-state-tick st now))
+                   ((fx= (fxmod s 4) 1)
+                    (rumor st me id (nth (fxmod (fxshr s 8) 3) (list 'alive 'suspect 'dead)) (fxmod (fxshr s 12) 4) now))
+                   ((fx= (fxmod s 4) 2)
+                    (swim/swim-state-handle st
+                      (swim/SwimPing (fxmod s 100) id me
+                        (list (swim/make-swimrumor "c" me 'alive (fxmod i 3))) (map))
+                      now))
+                   ((equal (swim/swim-state-probe-target st) "") st)
+                   (t (swim/swim-state-handle st
+                        (swim/SwimAck (swim/swim-state-probe-seq st) (swim/swim-state-probe-target st) me nil (map))
+                        now)))))
+      (generated next me s (fx+ i 1) n (cons (snapshot next) acc)))))
+
+;; Generated conversations under two timings.
+(def- generated-cases ((me swim/SwimPid)) -> str !actors
+  (let* ((peers (list "b" "c" "d"))
+         (a (generated (known me (swim/make-swimconfig 230 170 220 940 3 3) peers) me 17 0 160 nil))
+         (sent-a (drain nil))
+         (b (generated (known me (swim/swim-default-config) peers) me 17 0 160 nil))
+         (sent-b (drain nil)))
+    (cat (w/holds "longer timings change the conversation" (and (pairp sent-a) (pairp sent-b) (not (equal sent-a sent-b)))
+           (list a sent-a))
+      (w/line "default timings" (list b sent-b)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec !actors)
+  (let ((me (self)))
+    (w/finish (cat (probe-cases me) (rumor-cases me) (relay-cases me) (dead-cases me) (generated-cases me)))))

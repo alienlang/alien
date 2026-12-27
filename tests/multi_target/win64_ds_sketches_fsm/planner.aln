@@ -1,0 +1,276 @@
+;;; Relational plan optimizer cases for win64_ds_sketches_fsm_parity_test.aln. Plans are printed node by
+;;; node, because a rewrite that moved a filter to the wrong side of a join would still leave a plan of
+;;; the same size behind.
+
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import ds_show :as w)
+
+;; A columnar value in words.
+(def- val ((v s/DwVal)) -> any
+  (match v
+    ((s/DwValNull) 'null) ((s/DwValI64 n) (list 'i64 n)) ((s/DwValI32 n) (list 'i32 n))
+    ((s/DwValF64 x) (list 'f64 x)) ((s/DwValF32 x) (list 'f32 x)) ((s/DwValBool b) (list 'bool b))
+    ((s/DwValDec64 n k) (list 'dec n k)) ((s/DwValStr x) (list 'str x)) ((s/DwValBytes x) (list 'bytes x))))
+
+;; An arithmetic operator in words.
+(def- bin ((o p/DwBinOp)) -> sym
+  (match o ((p/BinAdd) '+) ((p/BinSub) '-) ((p/BinMul) '*) ((p/BinDivSafe) 'div)
+    ((p/BinDivChecked) 'div!) ((p/BinMod) 'mod)))
+
+;; A comparison operator in words.
+(def- cmp ((o p/DwCmpOp)) -> sym
+  (match o ((p/CmpEq) '=) ((p/CmpNe) '<>) ((p/CmpLt) '<) ((p/CmpLe) '<=) ((p/CmpGt) '>) ((p/CmpGe) '>=)))
+
+;; An expression tree in words.
+(def- expr ((e p/DwExpr)) -> any
+  (match e
+    ((p/ExprCol i) (list 'col i))
+    ((p/ExprLit v) (list 'lit (val v)))
+    ((p/ExprBin o a b) (list (bin o) (expr a) (expr b)))
+    ((p/ExprNeg x) (list 'neg (expr x)))
+    ((p/ExprCastF64 x) (list 'f64-of (expr x)))
+    ((p/ExprCase q a b) (list 'case (pred q) (expr a) (expr b)))
+    ((p/ExprFunc nm args) (list 'call nm (exprs args 0)))))
+
+;; Expressions of a vector from i.
+(def- exprs ((es (pvec p/DwExpr)) (i i64)) -> any
+  (if (fx>= i (pvec-len es)) nil (cons (expr (pvec-ref es i)) (exprs es (fx+ i 1)))))
+
+;; A predicate tree in words, with its three-valued shape kept.
+(def- pred ((q p/DwPred)) -> any
+  (match q
+    ((p/PredTrue) 'true)
+    ((p/PredFalse) 'false)
+    ((p/PredCmp o a b) (list (cmp o) (expr a) (expr b)))
+    ((p/PredBetween x a b) (list 'between (expr x) (expr a) (expr b)))
+    ((p/PredIsNull x) (list 'is-null (expr x)))
+    ((p/PredIsNotNull x) (list 'is-not-null (expr x)))
+    ((p/PredPrefix i x) (list 'prefix i x))
+    ((p/PredLike i x e) (list 'like i x e))
+    ((p/PredIn x vs neg) (list 'in (expr x) (vals vs 0) neg))
+    ((p/PredAnd a b) (list 'and (pred a) (pred b)))
+    ((p/PredOr a b) (list 'or (pred a) (pred b)))
+    ((p/PredNot x) (list 'not (pred x)))))
+
+;; Values of a vector from i.
+(def- vals ((vs (pvec s/DwVal)) (i i64)) -> any
+  (if (fx>= i (pvec-len vs)) nil (cons (val (pvec-ref vs i)) (vals vs (fx+ i 1)))))
+
+;; An optional predicate.
+(def- maybe-pred ((q (? p/DwPred))) -> any (if (null q) nil (pred q)))
+
+;; A join kind in words.
+(def- join-kind ((k p/DwJoinKind)) -> sym
+  (match k ((p/JoinInner) 'inner) ((p/JoinLeft) 'left) ((p/JoinSemi) 'semi)
+    ((p/JoinAnti) 'anti) ((p/JoinNullAwareAnti) 'null-anti)))
+
+;; An aggregate specification.
+(def- agg ((a p/DwAggSpec)) -> any
+  (list (match (p/dwaggspec-op a)
+          ((p/AggCountStar) 'count-star) ((p/AggCount) 'count) ((p/AggCountDistinct) 'count-distinct)
+          ((p/AggSum) 'sum) ((p/AggAvg) 'avg) ((p/AggMin) 'min) ((p/AggMax) 'max))
+    (p/dwaggspec-col a) (let ((e (p/dwaggspec-expr a))) (if (null e) nil (expr e))) (p/dwaggspec-alias a)))
+
+;; Aggregate specifications from i.
+(def- aggs ((as (pvec p/DwAggSpec)) (i i64)) -> any
+  (if (fx>= i (pvec-len as)) nil (cons (agg (pvec-ref as i)) (aggs as (fx+ i 1)))))
+
+;; Sort keys from i.
+(def- keys ((ks (pvec p/DwSortKey)) (i i64)) -> any
+  (if (fx>= i (pvec-len ks)) nil
+    (let ((k (pvec-ref ks i)))
+      (cons (list (p/dwsortkey-col k) (p/dwsortkey-desc k) (p/dwsortkey-nulls-first k)) (keys ks (fx+ i 1))))))
+
+;; Window specifications from i.
+(def- wins ((ws (pvec p/DwWinSpec)) (i i64)) -> any
+  (if (fx>= i (pvec-len ws)) nil
+    (let ((x (pvec-ref ws i)))
+      (cons (list (match (p/dwwinspec-op x)
+                    ((p/WinRowNumber) 'row-number) ((p/WinRank) 'rank) ((p/WinDenseRank) 'dense-rank)
+                    ((p/WinSum) 'sum) ((p/WinAvg) 'avg) ((p/WinMin) 'min) ((p/WinMax) 'max)
+                    ((p/WinLag) 'lag) ((p/WinLead) 'lead))
+              (p/dwwinspec-col x) (s/dw-pvec-to-list (p/dwwinspec-part-cols x)) (keys (p/dwwinspec-order-keys x) 0)
+              (p/dwwinspec-frame-pre x) (p/dwwinspec-frame-fol x) (p/dwwinspec-offset x)
+              (val (p/dwwinspec-default-val x)) (p/dwwinspec-alias x))
+        (wins ws (fx+ i 1))))))
+
+;; A whole plan, node by node.
+(def- plan ((q p/DwPlan)) -> any
+  (match q
+    ((p/PlanScan nm cols pushed) (list 'scan nm (s/dw-pvec-to-list cols) (maybe-pred pushed)))
+    ((p/PlanFilter x r) (list 'filter (pred r) (plan x)))
+    ((p/PlanProject x es ns) (list 'project (exprs es 0) (s/dw-pvec-to-list ns) (plan x)))
+    ((p/PlanHashAgg x gs as) (list 'agg (s/dw-pvec-to-list gs) (aggs as 0) (plan x)))
+    ((p/PlanHashJoin k a b lk rk on bloom)
+     (list 'hash-join (join-kind k) (s/dw-pvec-to-list lk) (s/dw-pvec-to-list rk) (maybe-pred on) bloom (plan a) (plan b)))
+    ((p/PlanAsofJoin left a b lk rk lt rt o tol avail cut tie)
+     (list 'asof left (s/dw-pvec-to-list lk) (s/dw-pvec-to-list rk) lt rt
+       (match o ((p/AsofLe) '<=) ((p/AsofLt) '<) ((p/AsofGe) '>=) ((p/AsofGt) '>)) tol avail cut
+       (match tie ((p/TieLastSeq) 'last) ((p/TieFirstSeq) 'first)) (plan a) (plan b)))
+    ((p/PlanTopN x ks n off) (list 'top (keys ks 0) n off (plan x)))
+    ((p/PlanSort x ks) (list 'sort (keys ks 0) (plan x)))
+    ((p/PlanLimit x n off) (list 'limit n off (plan x)))
+    ((p/PlanEmpty n) (list 'empty n))
+    ((p/PlanDistinct x) (list 'distinct (plan x)))
+    ((p/PlanSetOp o a b)
+     (list (match o ((p/SetUnion) 'union) ((p/SetUnionAll) 'union-all) ((p/SetIntersect) 'intersect) ((p/SetExcept) 'except))
+       (plan a) (plan b)))
+    ((p/PlanWindow x ws) (list 'window (wins ws 0) (plan x)))
+    ((p/PlanWith nm ns cte body) (list 'with nm (s/dw-pvec-to-list ns) (plan cte) (plan body)))))
+
+;; A scan of table nm projecting n columns.
+(def- scan ((nm str) (n i64)) -> p/DwPlan (p/PlanScan nm (s/dw-pvec-from-list (upto 0 n)) nil))
+
+;; The integers from i to n.
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx>= i n) nil (cons i (upto (fx+ i 1) n))))
+
+;; Column i compared with a literal.
+(def- over ((i i64) (n i64)) -> p/DwPred (p/PredCmp (p/CmpGt) (p/ExprCol i) (p/ExprLit (s/DwValI64 n))))
+
+;; Column i equal to a literal.
+(def- is ((i i64) (n i64)) -> p/DwPred (p/PredCmp (p/CmpEq) (p/ExprCol i) (p/ExprLit (s/DwValI64 n))))
+
+;; Predicates that between them cover every node, plus the analyses run over them.
+(def- pred-cases () -> str
+  (let* ((deep (p/PredAnd (p/PredAnd (over 0 5) (p/PredIsNotNull (p/ExprCol 1)))
+                 (p/PredOr (p/PredPrefix 2 "os") (p/PredNot (p/PredIn (p/ExprCol 3)
+                 (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValNull) (s/DwValStr "x"))) nil)))))
+         (checked (p/PredCmp (p/CmpGt) (p/ExprBin (p/BinDivChecked) (p/ExprCol 0) (p/ExprCol 1)) (p/ExprLit (s/DwValI64 0))))
+         (safe (p/PredCmp (p/CmpGt) (p/ExprBin (p/BinDivSafe) (p/ExprCol 0) (p/ExprCol 1)) (p/ExprLit (s/DwValI64 0))))
+         (casey (p/ExprCase (over 0 5) (p/ExprFunc "abs" (s/dw-pvec-from-list (list (p/ExprNeg (p/ExprCol 2)))))
+                  (p/ExprCastF64 (p/ExprBin (p/BinMod) (p/ExprCol 1) (p/ExprLit (s/DwValI64 7)))))))
+    (cat (w/check "conjunction splits" (len (p/dw-pred-split-and deep)) 3)
+      (w/check "arithmetic is not total" (list (p/dw-pred-total-p checked) (p/dw-pred-total-p safe) (p/dw-pred-total-p (over 0 1))) (list nil nil t))
+      (w/line "predicate" (list (pred deep) (preds (p/dw-pred-split-and deep))
+                             (pred (p/dw-pred-join-and (p/dw-pred-split-and deep)))
+                             (pred (p/dw-pred-join-and nil)) (pred (p/dw-pred-join-and (list (over 0 1))))))
+      (w/line "expressions" (list (expr casey) (p/dw-expr-total-p casey)
+                               (p/dw-expr-total-p (p/ExprBin (p/BinDivChecked) (p/ExprCol 0) casey))
+                               (pred (p/PredBetween (p/ExprCol 2) (p/ExprLit (s/DwValF64 -0.0)) (p/ExprLit (s/DwValF64 1.5))))
+                               (pred (p/PredLike 2 "o\\%o_" 92)) (pred (p/PredIsNull (p/ExprCol 0)))))
+      (w/line "null rejection" (rejects (list deep (over 4 1) (p/PredIsNull (p/ExprCol 4)) (p/PredIsNotNull (p/ExprCol 4))
+                                          (p/PredOr (over 4 1) (p/PredIsNull (p/ExprCol 4))) (p/PredTrue) (p/PredFalse)
+                                          (p/PredNot (over 4 1)) (p/PredPrefix 4 "x"))))
+      (w/line "zone checks" (list (checks deep) (checks (p/PredAnd (p/PredBetween (p/ExprCol 2) (p/ExprLit (s/DwValI64 5)) (p/ExprLit (s/DwValI64 9)))
+                                                            (p/PredCmp (p/CmpLe) (p/ExprLit (s/DwValI64 3)) (p/ExprCol 1))))
+                              (checks (p/PredOr (over 0 1) (over 1 2))) (checks checked))))))
+
+;; Predicates of a list in words.
+(def- preds ((qs (list p/DwPred))) -> any
+  (if (null qs) nil (cons (pred (car qs)) (preds (cdr qs)))))
+
+;; Whether each predicate rejects nulls in columns from 0, 4 and 5 on.
+(def- rejects ((qs (list p/DwPred))) -> any
+  (if (null qs) nil
+    (cons (list (p/dw-pred-null-rejecting-on-col-p (car qs) 0) (p/dw-pred-null-rejecting-on-col-p (car qs) 4)
+            (p/dw-pred-null-rejecting-on-col-p (car qs) 5) (p/dw-pred-total-p (car qs)))
+      (rejects (cdr qs)))))
+
+;; The zone-map checks a predicate yields.
+(def- checks ((q p/DwPred)) -> any (check-list (p/dw-pred-extract-zone-checks q)))
+
+;; Zone checks in words.
+(def- check-list ((xs (list (tuple i64 c/DwZoneOp s/DwVal s/DwVal)))) -> any
+  (if (null xs) nil
+    (let ((x (car xs)))
+      (cons (list (at x 0)
+              (match (at x 1)
+                ((c/ZmEq) '=) ((c/ZmNe) '<>) ((c/ZmLt) '<) ((c/ZmLe) '<=) ((c/ZmGt) '>) ((c/ZmGe) '>=)
+                ((c/ZmBetween) 'between) ((c/ZmIsNull) 'is-null) ((c/ZmIsNotNull) 'is-not-null))
+              (val (at x 2)) (val (at x 3)))
+        (check-list (cdr xs))))))
+
+;; A hash join of the two scans on their first columns.
+(def- joined ((k p/DwJoinKind)) -> p/DwPlan
+  (p/PlanHashJoin k (scan "sales" 4) (scan "city" 3) (s/dw-pvec-from-list (list 0)) (s/dw-pvec-from-list (list 0)) nil nil))
+
+;; Every rewrite the optimizer claims, over plans built to trigger it and neighbours built not to.
+(def- rewrite-cases () -> str
+  (let* ((both (p/PredAnd (over 1 10) (over 5 20)))
+         (plans (list
+                  (p/PlanFilter (scan "sales" 4) (p/PredAnd (p/PredTrue) (over 1 10)))
+                  (p/PlanFilter (scan "sales" 4) (p/PredFalse))
+                  (p/PlanFilter (scan "sales" 4) (p/PredAnd (is 1 5) (is 1 6)))
+                  (p/PlanHashAgg (p/PlanFilter (scan "sales" 4) (p/PredFalse)) (pvec-empty)
+                    (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggCountStar) -1 nil "n"))))
+                  (p/PlanFilter (joined (p/JoinInner)) both)
+                  (p/PlanFilter (joined (p/JoinLeft)) both)
+                  (p/PlanFilter (joined (p/JoinLeft)) (p/PredOr (over 5 20) (p/PredIsNull (p/ExprCol 5))))
+                  (p/PlanFilter (joined (p/JoinSemi)) both)
+                  (p/PlanFilter (joined (p/JoinAnti)) both)
+                  (p/PlanFilter (joined (p/JoinNullAwareAnti)) both)
+                  (p/PlanFilter (joined (p/JoinInner))
+                    (p/PredCmp (p/CmpGt) (p/ExprBin (p/BinDivChecked) (p/ExprCol 1) (p/ExprCol 2)) (p/ExprLit (s/DwValI64 0))))
+                  (p/PlanProject (p/PlanFilter (scan "sales" 6) (over 4 3))
+                    (s/dw-pvec-from-list (list (p/ExprCol 2) (p/ExprBin (p/BinAdd) (p/ExprCol 0) (p/ExprCol 4))))
+                    (s/dw-pvec-from-list (list "c" "t")))
+                  (p/PlanFilter (p/PlanProject (scan "sales" 6)
+                                  (s/dw-pvec-from-list (list (p/ExprCol 2) (p/ExprCol 0))) (s/dw-pvec-from-list (list "c" "i")))
+                    (over 0 9))
+                  (p/PlanLimit (p/PlanSort (p/PlanFilter (scan "sales" 4) (over 1 1))
+                                 (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil)))) 10 5)
+                  (p/PlanDistinct (p/PlanSetOp (p/SetUnion) (scan "a" 2) (p/PlanFilter (scan "b" 2) (over 0 1))))))
+         (kept (p/PlanFilter (scan "sales" 6) (p/PredFalse)))
+         (plain (plan (p/dw-optimize-plan kept)))
+         (schema (plan (p/dw-optimize-plan-keep-schema kept)))
+         (expected (p/PlanScan "sales" (s/dw-pvec-from-list (list 0 1 2 3 4 5)) (p/PredFalse))))
+    (cat (w/line "rewrites" (rewritten plans))
+      (w/line "idempotent" (stable plans))
+      (w/check "schema kept" (list plain schema) (list (plan (p/PlanEmpty 6)) (plan expected)))
+      (w/check "bloom eligibility" (eligibility (list (p/JoinInner) (p/JoinLeft) (p/JoinSemi) (p/JoinAnti) (p/JoinNullAwareAnti)))
+        (list t nil t nil nil)))))
+
+;; Each plan beside its optimized form.
+(def- rewritten ((qs (list p/DwPlan))) -> any
+  (if (null qs) nil (cons (list (plan (car qs)) (plan (p/dw-optimize-plan (car qs)))) (rewritten (cdr qs)))))
+
+;; True for each plan when optimizing the optimized plan changes nothing.
+(def- stable ((qs (list p/DwPlan))) -> any
+  (if (null qs) nil
+    (let ((o (p/dw-optimize-plan (car qs))))
+      (cons (equal (w/show (plan o)) (w/show (plan (p/dw-optimize-plan o)))) (stable (cdr qs))))))
+
+;; Bloom pushdown eligibility of each join kind.
+(def- eligibility ((ks (list p/DwJoinKind))) -> any
+  (if (null ks) nil (cons (p/dw-plan-bloom-eligible-p (car ks)) (eligibility (cdr ks)))))
+
+;; The plan nodes a filter cannot move through, and deep nesting.
+(def- shape-cases () -> str
+  (let* ((window (p/PlanWindow (p/PlanFilter (scan "sales" 4) (over 1 2))
+                   (s/dw-pvec-from-list (list (p/make-dwwinspec (p/WinSum) 2 (s/dw-pvec-from-list (list 0))
+                                                (s/dw-pvec-from-list (list (p/make-dwsortkey 1 nil t))) -1 0 0 (s/DwValNull) "run")
+                                          (p/make-dwwinspec (p/WinLag) 2 (pvec-empty)
+                                            (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil))) 1 1 2 (s/DwValI64 -1) "before")))))
+         (asof (p/PlanAsofJoin t (scan "trades" 4) (p/PlanFilter (scan "quotes" 4) (over 2 0))
+                 (s/dw-pvec-from-list (list 0)) (s/dw-pvec-from-list (list 0)) 3 3 (p/AsofLe) 5000 -1 -1 (p/TieLastSeq)))
+         (cte (p/PlanWith "big" (s/dw-pvec-from-list (list "id" "amt")) (p/PlanFilter (scan "sales" 2) (over 1 100))
+                (p/PlanTopN (p/PlanFilter (scan "big" 2) (over 0 3)) (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil))) 5 0)))
+         (grouped (p/PlanHashAgg (p/PlanFilter (scan "sales" 5) (p/PredIsNotNull (p/ExprCol 2)))
+                    (s/dw-pvec-from-list (list 1 0))
+                    (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggSum) 2 nil "total")
+                                           (p/make-dwaggspec (p/AggAvg) -1 (p/ExprBin (p/BinMul) (p/ExprCol 2) (p/ExprCol 3)) "w")
+                                           (p/make-dwaggspec (p/AggCountDistinct) 4 nil "seen"))))))
+    (cat (w/line "windows and joins" (list (plan (p/dw-optimize-plan window)) (plan (p/dw-optimize-plan asof))))
+      (w/line "common table expression" (plan (p/dw-optimize-plan cte)))
+      (w/line "grouped" (plan (p/dw-optimize-plan grouped)))
+      (w/line "deep nesting" (plan (p/dw-optimize-plan (deep-plan 0 60))))
+      (w/line "deep predicate" (list (len (p/dw-pred-split-and (deep-pred 0 200))) (p/dw-pred-total-p (deep-pred 0 200))
+                                  (checks (deep-pred 0 12)))))))
+
+;; Filters and distinct nodes alternate n levels deep to exercise the optimizer stack.
+(def- deep-plan ((i i64) (n i64)) -> p/DwPlan
+  (cond
+    ((fx>= i n) (scan "sales" 4))
+    ((fx= (fxmod i 2) 0)
+     (p/PlanFilter (deep-plan (fx+ i 1) n) (over (fxmod i 4) i)))
+    (t (p/PlanDistinct (deep-plan (fx+ i 1) n)))))
+
+;; A conjunction n deep.
+(def- deep-pred ((i i64) (n i64)) -> p/DwPred
+  (if (fx>= i n) (p/PredTrue) (p/PredAnd (over (fxmod i 6) i) (deep-pred (fx+ i 1) n))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (pred-cases) (rewrite-cases) (shape-cases))))

@@ -1,0 +1,269 @@
+;;; Compact binary document and row cases for win64_ds_sketches_fsm_parity_test.aln: sorted-key binary
+;;; JSON with its expression and inverted indexes, and flat packed rows with their transport framing.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
+(import db.rowpack :as rp)
+(import ds_show :as w)
+
+;; A parsed document, stopping the program when the fixture itself is malformed.
+(def- doc ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; The value of a call that must succeed.
+(def- (need a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; A document in words: its type, its JSON text and a digest of the packed bytes.
+(def- shown ((j (? jb/Jsonb))) -> any
+  (if (null j) nil (list (jb/jsonb-type j) (jb/jsonb-to-json j) (w/bytes-digest (jb/jsonb-raw j)))))
+
+;; One generated document, with nesting, arrays, unicode escapes and numbers of several shapes.
+(def- generated ((i i64)) -> jb/Jsonb
+  (doc (cat "{\"id\":" (str i) ",\"city\":\"" (nth (fxmod (fx* i 31) 5) (list "oslo" "lima" "kyiv" "suva" "quito"))
+         "\",\"lvl\":" (str (fxmod i 7)) ",\"score\":" (str (fxmod (fx* i 7919) 1000)) ".25"
+         ",\"tags\":[\"t" (str (fxmod i 11)) "\",\"t" (str (fxmod (fx* i 7) 11)) "\""
+         (if (fx= (fxmod i 13) 0) ",\"rare\"" "") "]"
+         ",\"nested\":{\"deep\":{\"flag\":" (if (fx= (fxmod i 3) 0) "true" "false") ",\"n\":null}}"
+         (if (fx= (fxmod i 19) 0) ",\"extra\":[1,-0.0,1e300,123456789012345678901234567890]" "")
+         "}")))
+
+;; Generated documents from i to n as a vector.
+(def- documents ((i i64) (n i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx>= i n) (apply vec (reverse acc)) (documents (fx+ i 1) n (cons (generated i) acc))))
+
+;; Reading, writing and editing single documents.
+(def- document-cases () -> str
+  (let* ((j (doc "{\"b\":1,\"a\":[true,null,\"x\\u00e9\\ud83d\\ude00\",-0.0,1.5e-7,123456789012345678901234567890],\"a/b\":{\"\":[]},\"z\":{}}"))
+         (set (need (jb/jsonb-set j (list "a" "1") (doc "{\"new\":[1,2]}"))))
+         (deep (jb/jsonb-set j (list "fresh" "path") (doc "42"))))
+    (cat (w/line "document" (list (shown j) (jb/jsonb-raw j)))
+      (w/line "navigation" (list (shown (jb/jsonb-get j "a")) (shown (jb/jsonb-get j "absent"))
+                              (jb/jsonb-get-text j "b") (shown (jb/jsonb-get-path j (list "a" "2")))
+                              (jb/jsonb-get-path-text j (list "a" "2")) (shown (jb/jsonb-get-idx (need-doc (jb/jsonb-get j "a")) 4))
+                              (shown (jb/jsonb-get-idx (need-doc (jb/jsonb-get j "a")) 99))
+                              (shown (jb/jsonb-get-path j (list "a/b" "")))))
+      (w/line "keys" (list (jb/jsonb-has-key? j "a") (jb/jsonb-has-key? j "absent")
+                       (jb/jsonb-has-any-key? j (list "absent" "z")) (jb/jsonb-has-all-keys? j (list "a" "b" "z"))
+                       (jb/jsonb-has-all-keys? j (list "a" "absent"))))
+      (w/line "containment" (contains j (list "{}" "{\"b\":1}" "{\"b\":1.0}" "{\"b\":2}" "{\"a\":[null]}"
+                                      "{\"a\":[\"x\\u00e9\\ud83d\\ude00\"]}" "{\"z\":{}}" "[]" "1")))
+      (w/line "edits" (list (shown set) (match deep ((res/Ok x) (shown x)) ((res/Err e) (dbt/db-err-msg e))) (shown (need (jb/jsonb-set j (list "fresh") (doc "42")))) (shown (jb/jsonb-delete-key j "a"))
+                        (shown (jb/jsonb-delete-path j (list "a" "0"))) (shown (jb/jsonb-delete-key j "absent"))))
+      (w/line "scalars" (scalars (list "null" "true" "false" "0" "-0" "-0.0" "1e-400" "\"\"" "\"\\u0000\\u001f\""
+                                   "[] " "{}" "9007199254740993" "-9223372036854775808" "1.0000000000000002")))
+      (w/line "refusals" (refusals (list "" "{" "{\"a\":}" "[1,]" "01" "1." "tru" "\"\\ud83d\"" "{\"a\":1} x" "1e400" "NaN" "+1" ".5"
+                                     (cat "[" (w/repeat 600 91) "]"))))
+      (w/line "damaged bytes" (damaged (jb/jsonb-raw j))))))
+
+;; A document that must be there.
+(def- need-doc ((j (? jb/Jsonb))) -> jb/Jsonb (if (null j) (error "missing document") j))
+
+;; Whether the document contains each needle.
+(def- contains ((j jb/Jsonb) (xs (list str))) -> any
+  (if (null xs) nil (cons (jb/jsonb-contains? j (doc (car xs))) (contains j (cdr xs)))))
+
+;; Each scalar as a document, with its packed bytes whole.
+(def- scalars ((xs (list str))) -> any
+  (if (null xs) nil
+    (let ((j (doc (car xs))))
+      (cons (list (jb/jsonb-type j) (jb/jsonb-to-json j) (jb/jsonb-raw j) (jb/jsonb-to-u8-vec j)) (scalars (cdr xs))))))
+
+;; The error of each malformed document.
+(def- refusals ((xs (list str))) -> any
+  (if (null xs) nil
+    (cons (match (jb/jsonb-parse (car xs)) ((res/Ok j) (jb/jsonb-to-json j)) ((res/Err e) (dbt/db-err-msg e)))
+      (refusals (cdr xs)))))
+
+;; Packed bytes with damage, read back through both entry points.
+(def- damaged ((s str)) -> any
+  (list (from-raw "") (from-raw (sub s 0 8)) (from-raw (sub s 0 (fx- (len s) 1))) (from-raw (cat s "x"))
+    (from-raw (cat "XXXX" (sub s 4 (len s))))
+    (from-raw (cat (sub s 0 12) (bytes-byte (fxxor (byte s 12) 255)) (sub s 13 (len s))))
+    (match (jb/jsonb-from-u8-vec (jb/jsonb-to-u8-vec (doc "{\"a\":1}")))
+      ((res/Ok j) (jb/jsonb-to-json j)) ((res/Err e) (dbt/db-err-msg e)))))
+
+;; A document read from raw bytes, or its error.
+(def- from-raw ((s str)) -> any
+  (match (jb/jsonb-from-raw s) ((res/Ok j) (jb/jsonb-to-json j)) ((res/Err e) (dbt/db-err-msg e))))
+
+;; Expression, composite and inverted indexes over the same generated documents. Every inverted answer
+;; is also checked against a linear scan, because a hash index that only selects candidates can be
+;; wrong in a way two targets would agree on.
+(def- index-cases () -> str
+  (let* ((docs (documents 0 400 nil)) (gin (jg/jsonb-gin-build docs))
+         (city (jb/jsonb-expr-idx-build docs (list "city"))) (lvl (jb/jsonb-expr-idx-build docs (list "lvl")))
+         (multi (jg/jsonb-multi-expr-idx-build docs (list (list "city") (list "lvl"))))
+         (needles (list "{\"city\":\"oslo\"}" "{\"city\":\"oslo\",\"lvl\":3}" "{\"tags\":[\"rare\"]}"
+                    "{\"nested\":{\"deep\":{\"flag\":true}}}" "{}" "{\"lvl\":99}" "{\"extra\":[-0.0]}"
+                    "{\"tags\":[\"t3\",\"t10\"]}"))
+         (key (doc "{\"city\":\"oslo\",\"lvl\":3}"))
+         (removed (jg/jsonb-multi-expr-idx-del multi 10))
+         (edited-city (jb/jsonb-expr-idx-put (jb/jsonb-expr-idx-del city 0) 400 (doc "{\"city\":\"suva\"}")))
+         (edited (jg/jsonb-gin-del (jg/jsonb-gin-put gin 400 (doc "{\"city\":\"oslo\",\"lvl\":3,\"tags\":[\"rare\"]}")) 5)))
+    (cat (w/check "indexed documents" (list (jg/jsonb-gin-doc-count gin) (jg/jsonb-gin-exact-p gin)) (list 400 t))
+      (w/holds "inverted index matches a scan" (scans-agree gin docs needles) (answers gin needles))
+      (w/line "expression index" (list (jb/jsonb-expr-idx-lookup city "suva") (jb/jsonb-expr-idx-lookup city "absent")
+                                   (jb/jsonb-expr-idx-range lvl "2" "4" -1) (jb/jsonb-expr-idx-range lvl "2" "4" 10)
+                                   (jb/jsonb-expr-idx-range city "k" "p" -1)
+                                   (jb/jsonb-expr-idx-lookup edited-city "suva")
+                                   (jb/jsonb-expr-idx-range edited-city "oslo" "oslo" 4)))
+      (w/check "range with equal endpoints" (jb/jsonb-expr-idx-range city "oslo" "oslo" 4) (list 0 5 10 15))
+      (w/check "composite delete"
+        (list (car (jg/jsonb-multi-expr-idx-lookup multi key)) (car (jg/jsonb-multi-expr-idx-lookup removed key)))
+        (list 10 45))
+      (w/line "composite index" (list (jg/jsonb-multi-expr-idx-lookup multi key)
+                                  (jg/jsonb-multi-expr-idx-key multi key)
+                                  (jg/jsonb-multi-expr-idx-lookup multi (doc "{\"city\":\"oslo\"}"))
+                                  (jg/jsonb-multi-expr-idx-lookup removed key)))
+      (w/line "edited index" (list (jg/jsonb-gin-doc-count edited) (jg/jsonb-gin-contains edited (doc "{\"tags\":[\"rare\"]}"))
+                               (jg/jsonb-gin-has-key gin "extra") (jg/jsonb-gin-has-key gin "absent")
+                               (jg/jsonb-gin-has-key edited "city"))))))
+
+;; The inverted answer for each needle.
+(def- answers ((gin jg/JsonbGinIdx) (xs (list str))) -> any
+  (if (null xs) nil (cons (jg/jsonb-gin-contains gin (doc (car xs))) (answers gin (cdr xs)))))
+
+;; True when every inverted answer is the linear scan's answer.
+(def- scans-agree ((gin jg/JsonbGinIdx) (docs (vec jb/Jsonb)) (xs (list str))) -> bool
+  (or (null xs)
+      (and (equal (jg/jsonb-gin-contains gin (doc (car xs))) (scan docs (doc (car xs)) 0 nil))
+           (scans-agree gin docs (cdr xs)))))
+
+;; Identifiers of the documents from i that contain the needle.
+(def- scan ((docs (vec jb/Jsonb)) (needle jb/Jsonb) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len docs)) (reverse acc)
+    (scan docs needle (fx+ i 1) (if (jb/jsonb-contains? (at docs i) needle) (cons i acc) acc))))
+
+;; A database value in words.
+(def- val ((v dbt/DbVal)) -> any
+  (match v
+    ((dbt/DbNull) 'null) ((dbt/DbInt n) n) ((dbt/DbReal x) x) ((dbt/DbText x) x)
+    ((dbt/DbBool b) (list 'bool b)) ((dbt/DbBytes x) (list 'bytes x))))
+
+;; One packed row in words.
+(def- packed-row ((r dbt/DbRow)) -> any (list (dbt/dbrow-pk r) (cols (dbt/dbrow-vals r) 0)))
+
+;; Columns from i.
+(def- cols ((vs (vec dbt/DbVal)) (i i64)) -> any
+  (if (fx>= i (len vs)) nil (cons (val (at vs i)) (cols vs (fx+ i 1)))))
+
+;; Rows in words.
+(def- packed-rows ((rs (list dbt/DbRow))) -> any
+  (if (null rs) nil (cons (packed-row (car rs)) (packed-rows (cdr rs)))))
+
+;; One generated row, wide every eighth time and holding every value type between them.
+(def- gen-row ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow (fx- i 100)
+    (apply vec
+      (if (fx= (fxmod i 8) 0) (gen-vals i 0 24 nil)
+        (list (dbt/DbInt (fx* i 104729)) (dbt/DbText (cat "row " (str i)))
+          (nth (fxmod i 6) (list (dbt/DbNull) (dbt/DbReal -0.0) (dbt/DbReal (f64/ 1.0 0.0)) (dbt/DbBool t)
+                             (dbt/DbBytes (cat "b" (bytes-byte 0) "c")) (dbt/DbInt (dbt/DB-I61-MAX))))
+          (dbt/DbReal (f64/ (f64 i) 37.0)))))))
+
+;; Generated column values from j to n.
+(def- gen-vals ((i i64) (j i64) (n i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+  (if (fx>= j n) (reverse acc)
+    (gen-vals i (fx+ j 1) n
+      (cons (nth (fxmod (fx+ i j) 7)
+              (list (dbt/DbNull) (dbt/DbInt (fx- (fx* j 7919) 5000)) (dbt/DbText (w/repeat (fxmod (fx* j 13) 40) 121))
+                (dbt/DbBool (fx= (fxmod j 2) 0)) (dbt/DbReal (f64/ (f64 j) 3.0)) (dbt/DbBytes "") (dbt/DbInt (dbt/DB-I61-MIN))))
+        acc))))
+
+;; Generated rows from i to n.
+(def- gen-rows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx>= i n) (reverse acc) (gen-rows (fx+ i 1) n (cons (gen-row i) acc))))
+
+;; Flat rows, chunk framing, groups and the exact-generation read cache.
+(def- row-cases () -> str
+  (let* ((rs (gen-rows 0 300 nil)) (wire (strbuf-to-str (rp/rowpack-push-rows! (strbuf-new 8192) rs)))
+         (back (w/must (rp/rowpack-read-rows wire 0))) (chunks (rp/rowpack-pack-rows-chunks rs 3840))
+         (groups (put (put (put (map) 7 (gen-rows 0 40 nil)) -3 (gen-rows 40 90 nil)) 1000000 (gen-rows 90 95 nil)))
+         (gwire (strbuf-to-str (rp/rowpack-pack-groups! (strbuf-new 4096) groups (map-keys groups))))
+         (gback (w/must (rp/rowpack-unpack-groups gwire 0 3 (map))))
+         (one (strbuf-to-str (rp/rowpack-push-row! (strbuf-push-str! (strbuf-new 64) "prefix!")
+                               (dbt/make-dbrow -7 (vec (dbt/DbInt -7) (dbt/DbText "x") (dbt/DbBool t) (dbt/DbNull)))))))
+    (cat (w/holds "rows round trip" (equal (w/show (packed-rows (car back))) (w/show (packed-rows rs)))
+           (list (w/bytes-digest wire) (cdr back) (packed-rows (first-rows rs))))
+      (w/check "row at an offset precheck" (rp/rowpack-row-check one 7 "1340") "")
+      (w/check "row precheck refusals"
+        (list (rp/rowpack-row-check "" 0 "1340")
+          (rp/rowpack-row-check one 7 "") (rp/rowpack-row-check one 7 "1140"))
+        (list "rowpack: truncated or malformed row header" "dbrow: too many columns" "dbrow: column 1 is not i64"))
+      (w/check "cache key for integer range bounds"
+        (rp/read-cache-key-index-range t 1 "idx_amt" (dbt/DbInt 0) (dbt/DbInt 5000) 10)
+        "D:1:7:idx_amt:10:I:0:I:5000")
+      (w/line "row at an offset" (list one (rp/rowpack-row-pk one 7) (rp/rowpack-row-ncols one 7) (rp/rowpack-row-end one 7)
+                                   (rp/rowpack-row-next one 7) (rp/rowpack-col-tag one 7 1) (rp/rowpack-col-i64 one 7 0)
+                                   (rp/rowpack-col-str one 7 1) (rp/rowpack-col-bool one 7 2)
+                                   (rp/rowpack-col-str-bounds one 7 1)
+                                   (packed-row (w/must (rp/rowpack-read-row one 7)))))
+      (w/line "chunks" (list (chunk-shapes (car chunks)) (cdr chunks) (rp/rowpack-chunks-json-cap (car chunks))
+                         (bounded (rp/rowpack-pack-rows-chunks-bounded rs 3840 100 1000000))
+                         (bounded (rp/rowpack-pack-rows-chunks-bounded rs 3840 2 1000000))
+                         (bounded (rp/rowpack-pack-rows-chunks-bounded rs 3840 100 100))
+                         (bounded (rp/rowpack-pack-rows-chunks-bounded nil 3840 1 9))
+                         (rp/rowpack-pack-rows-chunks nil 3840) (rp/rowpack-pack-groups-chunks (map) 3840)))
+      (w/line "groups" (list (w/bytes-digest gwire) (cdr gback) (group-shapes (car gback))
+                         (chunk-shapes (car (rp/rowpack-pack-groups-chunks groups 1024)))
+                         (bounded (rp/rowpack-pack-groups-chunks-bounded groups 1024 1 1000000))))
+      (w/line "damaged rows" (list (read-err (rp/rowpack-read-rows "" 0)) (read-err (rp/rowpack-read-rows (sub wire 0 30) 0))
+                               (read-err (rp/rowpack-read-row one 0)) (read-err (rp/rowpack-read-row one 999))
+                               (rp/rowpack-i64-ok one 7) (rp/rowpack-i64-ok one 999) (rp/rowpack-chunk-row-end one 7)))
+      (w/line "read cache" (cache-cases chunks)))))
+
+;; The first few rows, since the digest already covers the rest.
+(def- first-rows ((rs (list dbt/DbRow))) -> (list dbt/DbRow) (take rs 4))
+
+;; The first n rows.
+(def- take ((rs (list dbt/DbRow)) (n i64)) -> (list dbt/DbRow)
+  (if (or (fx<= n 0) (null rs)) nil (cons (car rs) (take (cdr rs) (fx- n 1)))))
+
+;; Kind, size and digest of each chunk.
+(def- chunk-shapes ((cs (list str))) -> any
+  (if (null cs) nil
+    (cons (list (rp/rowpack-chunk-kind2-p (car cs)) (rp/rowpack-chunk-kind4-p (car cs)) (w/bytes-digest (car cs)))
+      (chunk-shapes (cdr cs)))))
+
+;; A bounded packing in words.
+(def- bounded ((r (res/Result (pair (list str) i64) str))) -> any
+  (match r ((res/Ok p) (list (len (car p)) (cdr p))) ((res/Err e) e)))
+
+;; Keys and row counts of unpacked groups.
+(def- group-shapes ((g (map i64 (list dbt/DbRow)))) -> any (group-list g (map-keys g)))
+
+;; One group shape per key.
+(def- group-list ((g (map i64 (list dbt/DbRow))) (ks (list i64))) -> any
+  (if (null ks) nil
+    (cons (list (car ks) (len (get g (car ks))) (packed-rows (take (get g (car ks)) 2))) (group-list g (cdr ks)))))
+
+;; The error of a refused read.
+(def- (read-err a) ((r (res/Result a str))) -> any (match r ((res/Ok _) 'accepted) ((res/Err e) e)))
+
+;; Cache keys and exact-generation lookups.
+(def- cache-cases ((chunks (pair (list str) i64))) -> any
+  (let* ((k (rp/read-cache-key-index-eq 1 "idx_city" (dbt/DbText "oslo") 50))
+         (c0 (rp/read-cache-put (rp/read-cache-empty 7) 7 k (car chunks) (cdr chunks)))
+         (c1 (rp/read-cache-put c0 7 k (list "other") 5)) (c2 (rp/read-cache-reset c1 8)))
+    (list k (rp/read-cache-key-get 1 -42) (rp/read-cache-key-pk-scan 1 100 25) (rp/read-cache-key-count 1)
+      (rp/read-cache-key-batch-get 1 (list 1 2 3 -4)) (rp/read-cache-key-preload-fk 2 "city" (list 10 11) 100)
+      (rp/read-cache-key-index-range t 1 "idx_amt" (dbt/DbInt 0) (dbt/DbReal -0.0) 10)
+      (rp/read-cache-key-index-eq 1 "i" (dbt/DbText (w/repeat 400 97)) 1)
+      (cache-shape c0) (cache-shape c1) (cache-shape c2)
+      (chunk-shapes (or (rp/read-cache-get c0 7 k) nil)) (rp/read-cache-get c0 8 k) (rp/read-cache-get c0 7 "absent")
+      (lens (rp/read-cache-slice-chunks (w/repeat 10000 97) 3840 100000))
+      (lens (rp/read-cache-slice-chunks (w/repeat 10000 97) 3840 100)))))
+
+;; The counters of a read cache.
+(def- cache-shape ((c rp/ReadCache)) -> any
+  (list (rp/readcache-tx-id c) (rp/readcache-count c) (rp/readcache-total-bytes c)))
+
+;; Lengths of chunk strings.
+(def- lens ((xs (list str))) -> any (if (null xs) nil (cons (len (car xs)) (lens (cdr xs)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (document-cases) (index-cases) (row-cases))))

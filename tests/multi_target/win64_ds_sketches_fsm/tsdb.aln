@@ -1,0 +1,248 @@
+;;; Time-series store cases for win64_ds_sketches_fsm_parity_test.aln. Gorilla chunks are compared as
+;;; bytes, and range queries cut through sealed chunks and the open head.
+
+(import result :as res)
+(import store.tsdb :as db)
+(import store.tsdb_gorilla :as g)
+(import store.tsdb_index :as ix)
+(import store.tsdb_query :as q)
+(import ds_show :as w)
+
+;; Labels in words.
+(def- labels ((xs (list ix/Label))) -> any
+  (if (null xs) nil (cons (list (ix/label-name (car xs)) (ix/label-value (car xs))) (labels (cdr xs)))))
+
+;; Samples as timestamps beside float bits, so a NaN payload cannot hide.
+(def- samples ((sm g/Samples)) -> any (list (g/samples-ts sm) (g/samples-vals sm)))
+
+;; Query output in words.
+(def- series-data ((ds (list db/SeriesData))) -> any
+  (if (null ds) nil
+    (cons (list (labels (db/seriesdata-labels (car ds))) (samples (db/seriesdata-samples (car ds))))
+      (series-data (cdr ds)))))
+
+;; A query result, or its error.
+(def- answered ((r (res/Result (list db/SeriesData) str))) -> any
+  (match r ((res/Ok ds) (series-data ds)) ((res/Err e) e)))
+
+;; Timestamps from i, with the gaps a Gorilla encoder has distinct codes for.
+(def- times ((i i64) (n i64) (t i64) (acc (list i64))) -> i64-vec
+  (if (fx>= i n) (i64-vec-from-list (reverse acc))
+    (times (fx+ i 1) n (fx+ t (nth (fxmod i 8) (list 10000 10000 10001 9000 10000 100000 1 10000))) (cons t acc))))
+
+;; Values from i: a counter that resets, with jitter.
+(def- counter ((i i64) (n i64) (seed i64) (acc (list f64))) -> f64-vec
+  (if (fx>= i n) (f64-vec-from-list (reverse acc))
+    (let ((s (w/lcg seed)))
+      (counter (fx+ i 1) n s
+        (cons (f64+ (f64 (fx* (fxmod i 173) 13)) (f64/ (f64 (fxmod s 1000)) 37.0)) acc)))))
+
+;; Chunk codecs over the timestamps and values that need every code width.
+(def- codec-cases () -> str
+  (let* ((lim (g/default-limits)) (ts (times 0 400 1700000000000 nil)) (vs (counter 0 400 5 nil))
+         (chunk (w/must (g/gorilla-encode ts vs lim))) (back (w/must (g/gorilla-decode chunk lim)))
+         (special (f64-vec-from-list (list 0.0 -0.0 (bits->f64 1) (f64/ 1.0 0.0) (f64- 0.0 (f64/ 1.0 0.0))
+                                       1.5 1.5 -2.25 1.0e300 1.0e-300)))
+         (sts (i64-vec-from-list (list -9223372036854775807 -1000000000 -1 0 1 2 1000000 1700000000000 4000000000000 9223372036854775807)))
+         (schunk (w/must (g/gorilla-encode sts special lim)))
+         (ints (i64-vec-from-list (list 0 1 -1 63 64 -64 8192 -8192 1000000 -1000000 1152921504606846975 -1152921504606846976 7 7 7)))
+         (ichunk (w/must (g/int-encode ints lim))))
+    (cat (w/holds "chunk round trips" (and (equal (g/samples-ts back) ts) (equal (g/samples-vals back) vs))
+           (list (w/bytes-digest chunk) (g/gorilla-count chunk) (g/gorilla-magic-p chunk)))
+      (w/check "integer round trip" (w/must (g/int-decode ichunk lim)) ints)
+      (w/line "special chunk" (list schunk (samples (w/must (g/gorilla-decode schunk lim))) ichunk))
+      (w/line "empty and single" (list (g/gorilla-encode (i64-vec-make 0 0) (f64-vec-make 0 0.0) lim)
+                                   (g/gorilla-encode (i64-vec-from-list (list 42)) (f64-vec-from-list (list -0.0)) lim)
+                                   (g/int-encode (i64-vec-make 0 0) lim) (g/int-encode (i64-vec-from-list (list -7)) lim)))
+      (w/line "raw bits" (raw-bits lim))
+      (w/line "zigzag" (zigzags (list 0 -1 1 -2 2 4611686018427387903 -4611686018427387904)))
+      (w/line "damaged chunks" (list (err-of (g/gorilla-decode "" lim)) (err-of (g/gorilla-decode (sub chunk 0 6) lim))
+                                 (err-of (g/gorilla-decode (cat "XXXX" (sub chunk 4 (len chunk))) lim))
+                                 (err-of (g/gorilla-decode (sub chunk 0 (fx- (len chunk) 3)) lim))
+                                 (err-of (g/int-decode chunk lim)) (g/gorilla-count "nope") (g/gorilla-magic-p ""))))))
+
+;; Little-endian IEEE bits for each (high . low) word pair.
+(def- payload-bits ((xs (list (pair i64 i64))) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (payload-bits (cdr xs) (strbuf-push-u32! (strbuf-push-u32! sb (cdr (car xs))) (car (car xs))))))
+
+;; NaN payloads through the raw-bit path, which is the only path that promises to keep them.
+(def- raw-bits ((lim g/TsdbLimits)) -> any
+  (let* ((bits (payload-bits (list (cons 2146959360 77) (cons 4293918720 5) (cons 0 1) (cons 2147483648 0) (cons 1072693248 0)) (strbuf-new 40))) (ts (i64-vec-from-list (list 0 10 20 30 40)))
+         (chunk (w/must (g/gorilla-encode-bits ts bits lim))) (back (w/must (g/gorilla-decode-bits chunk lim))))
+    (list chunk (g/bitsamples-ts back) (g/bitsamples-bits back) (equal (g/bitsamples-bits back) bits))))
+
+;; The error of a refused decode, or a marker when it was accepted.
+(def- (err-of a) ((r (res/Result a str))) -> any (match r ((res/Ok _) 'accepted) ((res/Err e) e)))
+
+;; ZigZag coding of each integer, there and back.
+(def- zigzags ((xs (list int))) -> any
+  (if (null xs) nil (cons (list (g/zigzag-encode (car xs)) (g/zigzag-decode (g/zigzag-encode (car xs)))) (zigzags (cdr xs)))))
+
+;; A store with several series, small chunks and a head that is still open.
+(def- store () -> db/Tsdb
+  (let* ((o (db/make-tsdboptions 64 3600000 (g/default-limits) 0)) (d0 (db/tsdb-new-with o))
+         (d1 (w/must (db/tsdb-ingest-series d0 (list (cons "__name__" "requests") (cons "host" "web1") (cons "env" "prod"))
+                       (times 0 400 1700000000000 nil) (counter 0 400 5 nil))))
+         (d2 (w/must (db/tsdb-ingest-series d1 (list (cons "__name__" "requests") (cons "host" "web2") (cons "env" "prod"))
+                       (times 0 400 1700000000000 nil) (counter 0 400 9 nil))))
+         (d3 (w/must (db/tsdb-ingest-series d2 (list (cons "__name__" "requests") (cons "host" "db1") (cons "env" "dev"))
+                       (times 0 200 1700000500000 nil) (counter 0 200 13 nil))))
+         (d4 (w/must (db/tsdb-ingest-series d3 (list (cons "__name__" "temperature") (cons "host" "web1"))
+                       (times 0 300 1700000000000 nil) (gauge 0 300 nil)))))
+    (append-tail d4 0 25)))
+
+;; A gauge with a spike, so anomaly detection has something to find.
+(def- gauge ((i i64) (n i64) (acc (list f64))) -> f64-vec
+  (if (fx>= i n) (f64-vec-from-list (reverse acc))
+    (gauge (fx+ i 1) n
+      (cons (if (fx= i 211) 900.0 (f64+ 20.0 (f64/ (f64 (fxmod (fx* i 37) 50)) 10.0))) acc))))
+
+;; Append single samples, which land in the open head rather than a sealed chunk.
+(def- append-tail ((d db/Tsdb) (i i64) (n i64)) -> db/Tsdb
+  (if (fx>= i n) d
+    (append-tail (w/must (db/tsdb-append d (list (cons "__name__" "requests") (cons "host" "web1") (cons "env" "prod"))
+                           (fx+ 1700010000000 (fx* i 10000)) (f64 (fx* i 3))))
+      (fx+ i 1) n)))
+
+;; Matchers, selectors and the inverted index.
+(def- select-cases ((d db/Tsdb)) -> str
+  (cat (w/check "store shape" (list (db/tsdb-series-count d) (db/tsdb-sample-count d))
+         (list 4 1325))
+    (w/line "series" (series-list (db/tsdb-series d)))
+    (w/line "selectors" (selectors d (list "requests" "requests{env=\"prod\"}" "requests{host=~\"web.*\"}"
+                                      "requests{host!~\"web.*\"}" "{env!=\"prod\"}" "requests{host=\"\"}"
+                                      "temperature{host=\"web1\"}" "absent" "requests{" "requests{env=}" "{9bad=\"x\"}")))
+    (w/line "matchers" (list (picked d (list (ix/matcher-prefix "host" "web")))
+                         (picked d (list (ix/matcher-glob "host" "w?b*"))) (picked d (list (ix/matcher-neq "env" "prod")))
+                         (picked d (list (w/must (ix/matcher-re "host" "web|db1"))))
+                         (ix/glob-match-p "a*c" "abbbc") (ix/glob-match-p "a*c" "abbbd") (ix/glob-match-p "?" "")
+                         (labels (w/must (ix/labels-canonical (list (cons "b" "2") (cons "a" "1") (cons "c" "")) 64 4096)))
+                         (err-of (ix/labels-canonical (list (cons "a" "1") (cons "a" "2")) 64 4096))
+                         (err-of (ix/matcher-re "host" "[unclosed"))))))
+
+;; Series identities and chunk metadata.
+(def- series-list ((ss (list db/Series))) -> any
+  (if (null ss) nil
+    (let ((x (car ss)))
+      (cons (list (db/series-id x) (labels (db/series-labels x)) (db/series-nsamples x) (chunk-meta (db/series-chunks x) 0))
+        (series-list (cdr ss))))))
+
+;; Chunk metadata from i, with a digest of each chunk's bytes.
+(def- chunk-meta ((cs (pvec db/Chunk)) (i i64)) -> any
+  (if (fx>= i (pvec-len cs)) nil
+    (let ((x (pvec-ref cs i)))
+      (cons (list (db/chunk-start x) (db/chunk-end x) (db/chunk-count x) (db/chunk-vmin x) (db/chunk-vmax x)
+              (db/chunk-vsum x) (w/bytes-digest (db/chunk-data x)))
+        (chunk-meta cs (fx+ i 1))))))
+
+;; The series each selector picks, or its parse error.
+(def- selectors ((d db/Tsdb) (xs (list str))) -> any
+  (if (null xs) nil
+    (cons (match (ix/parse-selector (car xs))
+            ((res/Ok ms) (picked d ms))
+            ((res/Err e) e))
+      (selectors d (cdr xs)))))
+
+;; Identifiers of the series a matcher list picks.
+(def- picked ((d db/Tsdb) (ms (list ix/Matcher))) -> any (ids (db/tsdb-select d ms)))
+
+;; Series identifiers.
+(def- ids ((ss (list db/Series))) -> any
+  (if (null ss) nil (cons (db/series-id (car ss)) (ids (cdr ss)))))
+
+;; Range, rate, rollup and group queries over ranges that cut chunks in half.
+(def- query-cases ((d db/Tsdb)) -> str
+  (let* ((prod (list (ix/matcher-eq "__name__" "requests") (ix/matcher-eq "env" "prod")))
+         (web1 (cons (ix/matcher-eq "host" "web1") prod))
+         (all (list (ix/matcher-eq "__name__" "requests")))
+         (lo 1700001000000) (hi 1700004000000)
+         (ranged (w/must (db/tsdb-range d prod lo hi)))
+         (head (w/must (db/tsdb-range d web1 1700010200000 1700010225000))))
+    (cat (w/line "range" (series-data ranged))
+      (w/check "range ending inside the open head"
+        (if (null head) nil (samples (db/seriesdata-samples (car head))))
+        (list (i64-vec-from-list (list 1700010200000 1700010210000 1700010220000))
+          (f64-vec-from-list (list 60.0 63.0 66.0))))
+      (sealed-to-head-cases d web1)
+      (w/line "rates" (list (answered (db/tsdb-rate d prod lo hi 300000 600000))
+                        (answered (db/tsdb-increase d prod lo hi 300000 600000))
+                        (answered (db/tsdb-irate d prod lo hi 300000 600000))))
+      (w/line "rollups" (rollups d prod lo hi (list 'avg 'min 'max 'sum 'count 'first 'last 'p50 'p95 'p99)))
+      (w/line "grouped" (list (answered (db/tsdb-group-by (w/must (db/tsdb-range d all lo hi)) (list "env") 'sum))
+                          (answered (db/tsdb-group-by (w/must (db/tsdb-range d all lo hi)) (list "env") 'avg))
+                          (answered (db/tsdb-group-by ranged nil 'count))
+                          (answered (db/tsdb-group-by ranged (list "env") 'median))))
+      (w/line "statistics" (match (db/tsdb-stats d all lo hi)
+                             ((res/Ok xs) (stat-list xs))
+                             ((res/Err e) e)))
+      (w/line "query refusals" (list (err-of (db/tsdb-range d prod hi lo)) (err-of (db/tsdb-rate d prod lo hi 0 600000))
+                                 (err-of (db/tsdb-downsample d prod lo hi -1 'avg))
+                                 (err-of (db/tsdb-downsample d prod lo hi 1000 'nope))
+                                 (err-of (db/tsdb-roll-ewma (car ranged) 0.0))
+                                 (err-of (db/tsdb-roll-stddev (car ranged) 0))
+                                 (err-of (db/tsdb-zscore-anomalies (car ranged) 1 2.0)))))))
+
+;; The final sealed sample and the first two head samples, ending exactly at the second head timestamp.
+(def- sealed-to-head-cases ((d db/Tsdb) (web1 (list ix/Matcher))) -> str
+  (let* ((lo 1700007940100) (hi 1700010010000)
+         (last-sealed (f64+ 689.0 (f64/ 853.0 37.0)))
+         (ranged (w/must (db/tsdb-range d web1 lo hi)))
+         (stats (w/must (db/tsdb-stats d web1 lo hi))))
+    (cat (w/check "range from sealed chunk to inclusive head endpoint"
+           (if (null ranged) nil (samples (db/seriesdata-samples (car ranged))))
+           (list (i64-vec-from-list (list lo 1700010000000 hi))
+             (f64-vec-from-list (list last-sealed 0.0 3.0))))
+      (w/check "stats from sealed chunk to inclusive head endpoint"
+        (if (null stats) nil
+          (let ((st (cdr (car stats)))) (list (db/stats-count st) (db/stats-min st) (db/stats-max st))))
+        (list 3 0.0 last-sealed)))))
+
+;; One rollup per aggregation.
+(def- rollups ((d db/Tsdb) (ms (list ix/Matcher)) (lo i64) (hi i64) (aggs (list sym))) -> any
+  (if (null aggs) nil
+    (cons (list (car aggs) (answered (db/tsdb-downsample d ms lo hi 600000 (car aggs))))
+      (rollups d ms lo hi (cdr aggs)))))
+
+;; Per-series statistics in words.
+(def- stat-list ((xs (list (pair (list ix/Label) db/Stats)))) -> any
+  (if (null xs) nil
+    (cons (list (labels (car (car xs))) (db/stats-count (cdr (car xs))) (db/stats-min (cdr (car xs))) (db/stats-max (cdr (car xs))))
+      (stat-list (cdr xs)))))
+
+;; Smoothing, rolling deviation, anomalies and the snapshot codec.
+(def- analysis-cases ((d db/Tsdb)) -> str
+  (let* ((temp (car (w/must (db/tsdb-range d (list (ix/matcher-eq "__name__" "temperature")) 0 2000000000000))))
+         (wire (w/must (db/tsdb-encode d))) (back (w/must (db/tsdb-decode wire (db/tsdb-options d))))
+         (flushed (w/must (db/tsdb-flush d)))
+         (spikes (w/must (db/tsdb-zscore-anomalies temp 20 3.0)))
+         (extremes (w/must (db/tsdb-zscore-anomalies temp 20 1000.0))))
+    (cat (w/holds "snapshot round trips"
+           (equal (w/show (series-list (db/tsdb-series back))) (w/show (series-list (db/tsdb-series flushed))))
+           (list (w/bytes-digest wire) (db/tsdb-chunk-count d) (db/tsdb-chunk-count flushed) (db/tsdb-chunk-count back)))
+      (w/line "smoothed" (list (series-data (list (w/must (db/tsdb-roll-ewma temp 0.25))))
+                           (series-data (list (w/must (db/tsdb-roll-ewma temp 1.0))))
+                           (series-data (list (w/must (db/tsdb-roll-stddev temp 16))))))
+      (w/holds "anomalies"
+        (and (fx= (len spikes) 1) (f64= (q/anomaly-value (car spikes)) 900.0) (null extremes))
+        (list (anomalies spikes) (anomalies extremes)))
+      (w/line "damaged snapshots"
+        (list (err-of (db/tsdb-decode "" (db/tsdb-options d)))
+          (err-of (db/tsdb-decode (sub wire 0 20) (db/tsdb-options d)))
+          (err-of (db/tsdb-decode (cat "XXXX" (sub wire 4 (len wire))) (db/tsdb-options d)))
+          (err-of (db/tsdb-decode (cat (sub wire 0 40) (bytes-byte (fxxor (byte wire 40) 255)) (sub wire 41 (len wire))) (db/tsdb-options d)))
+          (err-of (db/tsdb-decode (cat wire "x") (db/tsdb-options d)))))
+      (w/line "append refusals"
+        (list (err-of (db/tsdb-append d (list (cons "__name__" "requests") (cons "host" "web1") (cons "env" "prod")) 1000 1.0))
+          (err-of (db/tsdb-ingest-series d (list (cons "__name__" "x")) (i64-vec-from-list (list 2 1)) (f64-vec-from-list (list 1.0 2.0))))
+          (err-of (db/tsdb-ingest-series d (list (cons "__name__" "x")) (i64-vec-from-list (list 1 2)) (f64-vec-from-list (list 1.0)))))))))
+
+;; Anomalies in words.
+(def- anomalies ((xs (list q/Anomaly))) -> any
+  (if (null xs) nil
+    (cons (list (q/anomaly-ts (car xs)) (q/anomaly-value (car xs)) (q/anomaly-z (car xs))) (anomalies (cdr xs)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((d (store)))
+    (w/finish (cat (codec-cases) (select-cases d) (query-cases d) (analysis-cases d)))))

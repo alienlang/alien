@@ -1,0 +1,155 @@
+;;; Bounded S3-FIFO cache cases for win64_ds_sketches_fsm_parity_test.aln. Every clock reading is given
+;;; explicitly, so eviction, ghosts, expiry and namespace purges are pure functions of the trace.
+
+(import result :as res)
+(import web.cache_core :as cc)
+(import ds_show :as w)
+
+;; A get outcome in words, keeping the value of a hit.
+(def- got ((r cc/CacheGetRes)) -> any
+  (match r ((cc/CacheHit v) (list 'hit v)) ((cc/CacheMiss) 'miss) ((cc/CacheBadClock) 'bad-clock)))
+
+;; A put outcome in words.
+(def- put-res ((r cc/CachePutRes)) -> sym
+  (match r
+    ((cc/CachePutOk) 'ok) ((cc/CachePutBadKey) 'bad-key) ((cc/CachePutTooLarge) 'too-large)
+    ((cc/CachePutBadTtl) 'bad-ttl) ((cc/CachePutBusy) 'busy) ((cc/CachePutBadClock) 'bad-clock)))
+
+;; Every statistic of a cache, with its eviction potential, because the byte accounting is where a
+;; target difference in integer width or map order would show up first.
+(def- stats ((c cc/CacheCore)) -> any
+  (let ((s (cc/cache-stats c)))
+    (list (cc/cachestats-entries s) (cc/cachestats-live-bytes s) (cc/cachestats-small-bytes s)
+      (cc/cachestats-ghost-entries s) (cc/cachestats-ghost-bytes s) (cc/cachestats-stale-slots s)
+      (cc/cachestats-stale-bytes s) (cc/cachestats-ns-records s) (cc/cachestats-ns-bytes s)
+      (cc/cachestats-retained-bytes s) (cc/cachestats-hits s) (cc/cachestats-misses s)
+      (cc/cachestats-evictions s) (cc/cachestats-purges s) (cc/cache-potential c))))
+
+;; Key framing, decoded keys and every refusal a configuration can earn.
+(def- codec-cases () -> str
+  (let* ((keys (list (cc/make-cachekey "" "" "") (cc/make-cachekey "t:1" (cat "ns" (bytes-byte 0) "x") "10:fake:key")
+                 (cc/make-cachekey "ab" "" "c") (cc/make-cachekey "a" "b" "c")
+                 (cc/make-cachekey "ten" "ns" (w/repeat 64 122))))
+         (bad (list "00:0:0:" "01:a0:0:" "0:0:0:x" "5:abc0:0:" "1:a1:b" "" "-1:0:0:" "999999999999:x0:0:")))
+    (cat (w/check "empty key" (cc/cache-key-encode (car keys)) "0:0:0:")
+      (w/holds "key round trips" (all-round keys) (encodings keys))
+      (w/line "namespace prefixes" (list (cc/cache-ns-prefix "ten" "ns") (cc/cache-ns-prefix "" "") (cc/cache-ns-prefix "a:b" "c")))
+      (w/line "malformed keys" (decodings bad))
+      (w/line "configurations"
+        (list (cfg-fields (cc/cache-cfg-default))
+          (verdict 10 4096 2500 512 10 5 1000 60000 100) (verdict 10 4096 2400 512 10 5 1000 60000 100)
+          (verdict 0 8192 100 64 10 0 1000 60000 100) (verdict 10 8192 100 64 51 5 1000 60000 100)
+          (verdict 10 8192 100 64 10 11 1000 60000 100) (verdict 10 8192 100 64 10 5 0 60000 100)
+          (verdict 10 8192 100 64 10 5 1000 60000 0) (verdict -1 -1 -1 -1 -1 -1 -1 -1 -1)
+          (list (cc/cache-ghost-reserve 4096) (cc/cache-ghost-reserve 0) (cc/cache-ghost-reserve (cc/CACHE-MAX-BYTES-LIMIT))))))))
+
+;; True when every key survives its encoding, and the two keys that share a naive join do not collide.
+(def- all-round ((keys (list cc/CacheKey))) -> bool
+  (and (round-keys keys)
+       (not (equal (cc/cache-key-encode (nth 2 keys)) (cc/cache-key-encode (nth 3 keys))))))
+
+;; True when each key of the list round-trips.
+(def- round-keys ((keys (list cc/CacheKey))) -> bool
+  (or (null keys)
+      (and (equal (cc/cache-key-decode (cc/cache-key-encode (car keys))) (car keys)) (round-keys (cdr keys)))))
+
+;; The encoding and the decoded fields of each key.
+(def- encodings ((keys (list cc/CacheKey))) -> any
+  (if (null keys) nil
+    (let* ((e (cc/cache-key-encode (car keys))) (d (cc/cache-key-decode e)))
+      (cons (list e (if (null d) nil (list (cc/cachekey-tenant d) (cc/cachekey-ns d) (cc/cachekey-key d))))
+        (encodings (cdr keys))))))
+
+;; What each malformed encoding decodes to.
+(def- decodings ((xs (list str))) -> any
+  (if (null xs) nil
+    (let ((d (cc/cache-key-decode (car xs))))
+      (cons (if (null d) nil (cc/cachekey-key d)) (decodings (cdr xs))))))
+
+;; Every field of a configuration.
+(def- cfg-fields ((c cc/CacheCfg)) -> any
+  (list (cc/cachecfg-max-entries c) (cc/cachecfg-max-bytes c) (cc/cachecfg-max-value-bytes c) (cc/cachecfg-max-key-bytes c)
+    (cc/cachecfg-small-pct c) (cc/cachecfg-ghost-entries c) (cc/cachecfg-default-ttl-ms c) (cc/cachecfg-max-ttl-ms c)
+    (cc/cachecfg-evict-budget c) (match (cc/cache-cfg-validate c) ((res/Ok _) 'ok) ((res/Err m) m))))
+
+;; Whether a configuration is accepted, with the error when it is not.
+(def- verdict ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (i i64)) -> any
+  (match (cc/cache-cfg-validate (cc/make-cachecfg a b c d e f g h i))
+    ((res/Ok _) 'ok)
+    ((res/Err m) m)))
+
+;; Clock guards, TTL expiry at the exact deadline, replacement and a namespace purge.
+(def- directed-cases () -> str
+  (let* ((cfg (w/must (cc/cache-cfg-validate (cc/make-cachecfg 32 16384 512 128 10 16 1000 60000 64))))
+         (c0 (cc/cache-new cfg)) (ka (cc/make-cachekey "t1" "alpha" "k1")) (kb (cc/make-cachekey "t1" "alpha" "k2"))
+         (kc (cc/make-cachekey "t1" "beta" "k1"))
+         (bad (list (got (car (cc/cache-get c0 ka -1))) (put-res (car (cc/cache-put c0 ka "v" 1000 (cc/CACHE-MAX-NOW-NS))))
+                (put-res (car (cc/cache-put c0 ka "v" 0 1000))) (put-res (car (cc/cache-put c0 ka "v" -5 1000)))
+                (put-res (car (cc/cache-put c0 ka (w/repeat 513 97) 1000 1000)))
+                (put-res (car (cc/cache-put c0 (cc/make-cachekey "t1" "n" (w/repeat 200 97)) "v" 1000 1000)))))
+         (c1 (cdr (cc/cache-put c0 ka "va1" 100 1000000000)))
+         (before (got (car (cc/cache-get c1 ka 1099999999)))) (at (cc/cache-get c1 ka 1100000000))
+         (c2 (cdr (cc/cache-put (cdr at) ka "va1" 60000 1100000001)))
+         (c3 (cdr (cc/cache-put c2 kb "va2" 60000 1100000002)))
+         (c4 (cdr (cc/cache-put c3 kc "vb1" 60000 1100000003))) (c5 (cc/cache-purge-ns c4 "t1" "alpha"))
+         (c6 (cdr (cc/cache-put c5 ka "va1-new" 60000 1100000004)))
+         (c7 (cc/cache-reclaim (cc/cache-del (cc/cache-del c6 ka) kc) 64)))
+    (cat (w/check "refusals" bad (list 'bad-clock 'bad-clock 'bad-ttl 'bad-ttl 'too-large 'bad-key))
+      (w/check "expiry boundary" (list before (got (car at))) (list (list 'hit "va1") 'miss))
+      (w/line "after purge" (list (got (car (cc/cache-get c5 ka 1100000003))) (got (car (cc/cache-get c5 kc 1100000003))) (stats c5)))
+      (w/line "post-purge put" (list (got (car (cc/cache-get c6 ka 1100000005))) (got (car (cc/cache-get c6 kb 1100000005))) (stats c6)))
+      (w/holds "reclaimed to empty" (fx= (cc/cachestats-entries (cc/cache-stats c7)) 0) (stats c7)))))
+
+;; One step of a generated trace. The outcome of every operation is kept, so the whole eviction order
+;; is compared rather than only the state it happens to end in.
+(def- trace ((c cc/CacheCore) (seed i64) (step i64) (limit i64) (acc (list any))) -> any
+  (if (fx>= step limit) (list (reverse acc) (stats c))
+    (let* ((s (w/lcg seed)) (op (fxmod s 7)) (ki (fxmod (fxshr s 4) 40))
+           (ns (if (fx= (fxmod (fxshr s 10) 2) 0) "n0" "n1"))
+           (k (cc/make-cachekey "ten" ns (cat "k" (str ki)))) (now (fx+ 1000000 (fx* step 500000)))
+           (next (cond
+                   ((fx< op 3) (let ((r (cc/cache-put c k (w/repeat (fx+ 10 (fxmod s 200)) 120) (fx+ 100 (fxmod s 5000)) now)))
+                                 (cons (cdr r) (put-res (car r)))))
+                   ((fx= op 3) (let ((r (cc/cache-get c k now))) (cons (cdr r) (got (car r)))))
+                   ((fx= op 4) (cons (cc/cache-del c k) 'del))
+                   ((fx= op 5) (cons (cc/cache-sweep c now 8) 'sweep))
+                   (t (cons (if (fx= (fxmod step 97) 0) (cc/cache-purge-ns c "ten" ns) (cc/cache-reclaim c 4)) 'trim)))))
+      (trace (car next) s (fx+ step 1) limit
+        (cons (if (fx= (fxmod step 251) 0) (list (cdr next) (stats (car next))) (cdr next)) acc)))))
+
+;; A scan of one-hit keys after a hot set, which is the workload S3-FIFO exists to resist.
+(def- scan ((c cc/CacheCore) (i i64) (n i64)) -> cc/CacheCore
+  (if (fx>= i n) c
+    (scan (cdr (cc/cache-put c (cc/make-cachekey "t" "scan" (cat "s" (str i))) "scan-payload-1234567890" 60000 (fx+ 2000000 i)))
+      (fx+ i 1) n)))
+
+;; Read the hot keys back in order.
+(def- hot ((c cc/CacheCore) (i i64) (n i64) (acc (list any))) -> any
+  (if (fx>= i n) (list (reverse acc) (stats c))
+    (let ((r (cc/cache-get c (cc/make-cachekey "t" "hot" (cat "h" (str i))) 3000000)))
+      (hot (cdr r) (fx+ i 1) n (cons (got (car r)) acc)))))
+
+;; Put and then read the hot keys, so their frequency counters are not all the same.
+(def- warm ((c cc/CacheCore) (i i64) (n i64)) -> cc/CacheCore
+  (if (fx>= i n) c
+    (let* ((k (cc/make-cachekey "t" "hot" (cat "h" (str i))))
+           (c1 (cdr (cc/cache-put c k (cat "value-" (str i)) 60000 (fx+ 1000 i)))))
+      (warm (if (fx= (fxmod i 2) 0) (cdr (cc/cache-get (cdr (cc/cache-get c1 k 2000)) k 2001)) c1) (fx+ i 1) n))))
+
+;; Generated traces under three shapes of limit, and scan resistance.
+(def- trace-cases () -> str
+  (let* ((a (w/must (cc/cache-cfg-validate (cc/make-cachecfg 16 4096 256 64 10 8 1000 60000 128))))
+         (b (w/must (cc/cache-cfg-validate (cc/make-cachecfg 12 4096 256 64 25 0 1000 60000 32))))
+         (d (w/must (cc/cache-cfg-validate (cc/make-cachecfg 1 4096 512 64 50 1 1000 5000 64))))
+         (e (w/must (cc/cache-cfg-validate (cc/make-cachecfg 24 16384 256 64 10 12 1000 60000 64)))))
+    (cat (w/line "trace with ghosts" (trace (cc/cache-new a) 42 0 3000 nil))
+      (w/line "trace without ghosts" (trace (cc/cache-new b) 99 0 1500 nil))
+      (w/line "trace at one entry" (trace (cc/cache-new d) 7 0 600 nil))
+      (w/line "scan after hot set" (hot (scan (warm (cc/cache-new e) 0 20) 0 400) 0 20 nil))
+      (w/line "limits" (list (cc/CACHE-MAX-NOW-NS) (cc/CACHE-ENTRY-OVERHEAD) (cc/CACHE-GHOST-OVERHEAD)
+                          (cc/CACHE-SLOT-OVERHEAD) (cc/CACHE-NS-OVERHEAD) (cc/CACHE-MAX-TTL-MS)
+                          (cc/CACHE-MAX-ENTRIES-LIMIT) (cc/CACHE-MIN-BYTES) (cc/CACHE-MAX-BYTES-LIMIT)
+                          (cc/CACHE-MAX-VALUE-BYTES-LIMIT) (cc/CACHE-MAX-KEY-BYTES-LIMIT) (cc/CACHE-MAX-EVICT-BUDGET))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec) (w/finish (cat (codec-cases) (directed-cases) (trace-cases))))

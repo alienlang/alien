@@ -1,0 +1,196 @@
+;;; State-based CRDT cases for win64_ds_sketches_fsm_parity_test.aln. Replicas diverge from a generated
+;;; operation stream and then merge in different orders, so both the converged state and the order it
+;;; was reached by have to agree. The replicated text type is not repeated here: it already runs on
+;;; both targets in the search and text suite.
+
+(import result :as res)
+(import store.crdt :as cr)
+(import acr_crdt :as ac)
+(import ds_show :as w)
+
+;; A clock comparison in words.
+(def- ord ((o cr/VcOrd)) -> sym
+  (match o ((cr/Before) 'before) ((cr/After) 'after) ((cr/Equal) 'equal) ((cr/Concurrent) 'concurrent)))
+
+;; Vector and Lamport clocks, including the bounds on replica ids and counters.
+(def- clock-cases () -> str
+  (let* ((a (w/must (cr/vc-from-entries (list (cons 2 5) (cons 0 1) (cons 7 0)))))
+         (b (w/must (cr/vc-inc (w/must (cr/vc-inc a 2)) 3))) (c (w/must (cr/vc-set a 0 9)))
+         (m (cr/vc-merge b c)) (l0 (w/must (cr/lamport-new 4)))
+         (l1 (w/must (cr/lamport-tick (w/must (cr/lamport-tick l0)))))
+         (l2 (w/must (cr/lamport-observe l1 100))) (l3 (w/must (cr/lamport-observe l2 3))))
+    (cat (w/check "merged clock" (cr/vc-entries m) (list (cons 0 9) (cons 2 6) (cons 3 1)))
+      (w/check "concurrent clocks" (list (ord (cr/vc-compare b c)) (ord (cr/vc-compare a m)) (ord (cr/vc-compare m a))
+                                     (ord (cr/vc-compare m m)) (cr/vc-leq a m) (cr/vc-leq m a) (cr/vc-get m 99))
+        (list 'concurrent 'before 'after 'equal t nil 0))
+      (w/line "lamport" (list (stamp l0) (stamp l1) (stamp l2) (stamp l3)
+                          (cr/lamport-compare l1 l2) (cr/lamport-compare l2 l1) (cr/lamport-compare l2 l2)
+                          (cr/lamport-compare l2 (w/must (cr/lamport-observe (w/must (cr/lamport-new 5)) 100)))))
+      (w/check "duplicate replica keeps the last counter"
+        (cr/vc-entries (w/must (cr/vc-from-entries (list (cons 1 2) (cons 1 3)))))
+        (list (cons 1 3)))
+      (w/check "clock refusals"
+        (list (refusal (cr/vc-inc a -1)) (refusal (cr/vc-inc a 16777216)) (refusal (cr/vc-set a 1 -1))
+          (refusal (cr/vc-set a 1 68719476736)) (refusal (cr/vc-from-entries (list (cons 1 2) (cons 16777216 3))))
+          (refusal (cr/lamport-new -1)) (refusal (cr/lamport-observe l0 -1)))
+        (list "crdt: replica id out of range" "crdt: replica id out of range" "crdt: counter out of range"
+          "crdt: counter out of range" "crdt: replica id out of range" "crdt: replica id out of range"
+          "crdt: Lamport time out of range"))
+      (w/line "clock limits"
+        (list (cr/crdt-max-replica) (cr/crdt-max-counter) (cr/crdt-valid-replica-p 0)
+          (cr/crdt-valid-replica-p 16777215) (cr/crdt-valid-replica-p 16777216))))))
+
+;; The time and replica of a Lamport stamp.
+(def- stamp ((l cr/Lamport)) -> any (list (cr/lamport-time l) (cr/lamport-replica l)))
+
+;; The error of a refused call, or a marker when it was accepted after all.
+(def- (refusal a) ((r (res/Result a str))) -> any (match r ((res/Ok _) 'accepted) ((res/Err e) e)))
+
+;; One replica's counter, set and map, which diverge and merge together.
+(struct Replica (pn cr/PNCounter) (os cr/ORSet) (lw cr/LwwMap))
+
+;; Apply generated operations of one replica to a counter, a set and a map at once.
+(def- diverge ((r i64) (seed i64) (i i64) (n i64) (pn cr/PNCounter) (os cr/ORSet) (lw cr/LwwMap)) -> Replica
+  (if (fx>= i n) (make-replica pn os lw)
+    (let* ((s (w/lcg seed)) (k (cat "k" (str (fxmod (fxshr s 5) 12)))) (op (fxmod s 5)))
+      (diverge r s (fx+ i 1) n
+        (cond ((fx= op 0) (w/must (cr/pn-inc pn r (fx+ 1 (fxmod s 1000)))))
+              ((fx= op 1) (w/must (cr/pn-dec pn r (fxmod s 300))))
+              (t pn))
+        (cond ((fx= op 2) (w/must (cr/orset-add os r k))) ((fx= op 3) (cr/orset-remove os k)) (t os))
+        (if (fx= op 4)
+          (if (fx= (fxmod (fxshr s 9) 4) 0) (w/must (cr/lww-remove lw k (fx+ i (fx* r 100000)) r))
+            (w/must (cr/lww-set lw k (cat "v" (str s)) (fx+ i (fx* r 100000)) r)))
+          lw)))))
+
+;; The readable state of one replica triple.
+(def- state ((x Replica)) -> any
+  (list (cr/pn-value (replica-pn x)) (cr/orset-members (replica-os x)) (cr/lww-entries (replica-lw x))))
+
+;; Merge two replicas component by component.
+(def- joined ((a Replica) (b Replica)) -> Replica
+  (make-replica (cr/pn-merge (replica-pn a) (replica-pn b)) (cr/orset-merge (replica-os a) (replica-os b))
+    (cr/lww-merge (replica-lw a) (replica-lw b))))
+
+;; True when two replicas are the same state, not merely the same readable value.
+(def- same-state ((a Replica) (b Replica)) -> bool
+  (and (cr/pn-equal (replica-pn a) (replica-pn b)) (cr/orset-equal (replica-os a) (replica-os b))
+       (cr/lww-equal (replica-lw a) (replica-lw b))))
+
+;; Three replicas that share a prefix, diverge, and then merge in every order that matters.
+(def- replica-cases () -> str
+  (let* ((base (diverge 0 11 0 200 (cr/pn-empty) (cr/orset-empty) (cr/lww-empty)))
+         (a (diverge 1 101 0 900 (replica-pn base) (replica-os base) (replica-lw base)))
+         (b (diverge 2 202 0 900 (replica-pn base) (replica-os base) (replica-lw base)))
+         (c (diverge 3 303 0 900 (replica-pn a) (replica-os a) (replica-lw a)))
+         (all (joined (joined a b) c)) (other (joined a (joined c b))) (again (joined all b))
+         (huge (w/must (cr/pn-inc (cr/pn-empty) 0 1180591620717411303424))))
+    (cat (w/line "replicas" (list (state base) (state a) (state b) (state c)))
+      (w/holds "merge order does not matter" (and (same-state all other) (same-state all again)) (state all))
+      (w/line "lookups" (lookups all (list "k0" "k1" "k5" "k11" "absent" "")))
+      (w/check "exact counter" (cr/pn-value (w/must (cr/pn-dec huge 1 1))) 1180591620717411303423)
+      (w/line "counter refusals" (list (refusal (cr/pn-inc (cr/pn-empty) -1 1)) (refusal (cr/pn-inc (cr/pn-empty) 0 -1))
+                                    (refusal (cr/orset-add (cr/orset-empty) 16777216 "x"))
+                                    (refusal (cr/lww-set (cr/lww-empty) "k" "v" -1 0)))))))
+
+;; Membership and value of each key in a converged state.
+(def- lookups ((x Replica) (ks (list str))) -> any
+  (if (null ks) nil
+    (cons (list (car ks) (cr/orset-contains (replica-os x) (car ks)) (cr/lww-get (replica-lw x) (car ks)))
+      (lookups x (cdr ks)))))
+
+;; Add-wins and last-write-wins under the ties that decide them.
+(def- tie-cases () -> str
+  (let* ((s0 (w/must (cr/orset-add (cr/orset-empty) 1 "x"))) (removed (cr/orset-remove s0 "x"))
+         (readded (w/must (cr/orset-add s0 2 "x")))
+         (m1 (w/must (cr/lww-set (cr/lww-empty) "k" "one" 10 1)))
+         (m2 (w/must (cr/lww-set (cr/lww-empty) "k" "two" 10 2)))
+         (dead (w/must (cr/lww-remove (cr/lww-empty) "k" 10 3))))
+    (cat (w/check "concurrent add wins" (cr/orset-members (cr/orset-merge removed readded)) (list "x"))
+      (w/check "observed remove wins" (cr/orset-members (cr/orset-merge s0 removed)) nil)
+      (w/line "timestamp ties" (list (cr/lww-entries (cr/lww-merge m1 m2)) (cr/lww-entries (cr/lww-merge m2 m1))
+                                  (cr/lww-entries (cr/lww-merge m2 dead)) (cr/lww-get (cr/lww-merge m2 dead) "k"))))))
+
+;; The actor library's own state types, whose wire form gossip actually carries.
+(def- wire-cases () -> str
+  (let* ((g (ac/gcounter-merge (ac/gcounter-inc (ac/gcounter-inc (ac/gcounter-new) "a" 7) "b" 3)
+              (ac/gcounter-inc (ac/gcounter-new) "a" 5)))
+         (pn (ac/pncounter-merge (ac/pncounter-dec (ac/pncounter-inc (ac/pncounter-new) "a" 100) "a" 1)
+               (ac/pncounter-inc (ac/pncounter-new) "b" 20)))
+         (lw (ac/lww-merge (ac/lww-new "old" 10 "a") (ac/lww-new "new" 10 "b")))
+         (os0 (ac/orset-add (ac/orset-add (ac/orset-new) "a" "x") "a" (cat "y" (bytes-byte 0) "z")))
+         (os (ac/orset-merge (ac/orset-remove os0 "x") (ac/orset-add os0 "b" "x")))
+         (mv0 (ac/mvreg-set (ac/mvreg-new) "a" "first"))
+         (mv (ac/mvreg-merge (ac/mvreg-set mv0 "a" "left") (ac/mvreg-set mv0 "b" "right")))
+         (settled (ac/mvreg-set mv "c" "chosen"))
+         (vals (list (ac/CrdtGCounter g) (ac/CrdtPNCounter pn) (ac/CrdtLWW lw) (ac/CrdtORSet os) (ac/CrdtMVReg mv))))
+    (cat (w/check "grow-only counter" (ac/gcounter-value g) 10)
+      (w/check "pn counter" (ac/pncounter-value pn) 119)
+      (w/check "concurrent register values" (ac/mvreg-get mv) (list "left" "right"))
+      (w/check "settled register" (ac/mvreg-get settled) (list "chosen"))
+      (w/line "states" (list (list (ac/lww-get lw) (ac/lww-ts lw) (ac/lww-replica lw)) (ac/orset-elements os)
+                          (ac/orset-contains os "x") (ac/mvreg-get mv0)))
+      (w/holds "wire round trips" (wire-round vals) (wires vals))
+      (w/line "mixed merges" (mixed vals))
+      (w/line "damaged wire" (damaged (ac/crdt-encode (ac/CrdtMVReg mv))))
+      (w/line "saturation" (list (ac/gcounter-value (ac/gcounter-inc (ac/gcounter-new) "a" (ac/crdt-fx-cap)))
+                              (ac/gcounter-value (ac/gcounter-inc (ac/gcounter-inc (ac/gcounter-new) "a" (ac/crdt-fx-cap)) "a" 10))
+                              (ac/crdt-mv-max-entries))))))
+
+;; True when every tagged value survives its wire form as the same variant.
+(def- wire-round ((vs (list ac/CrdtVal))) -> bool
+  (or (null vs)
+      (let ((d (ac/crdt-decode (ac/crdt-encode (car vs)))))
+        (and (not (null d)) (ac/crdt-same-variant (car vs) d)
+             (equal (ac/crdt-encode d) (ac/crdt-encode (car vs))) (wire-round (cdr vs))))))
+
+;; The wire bytes and tag rank of each value.
+(def- wires ((vs (list ac/CrdtVal))) -> any
+  (if (null vs) nil (cons (list (ac/crdt-tag-rank (car vs)) (ac/crdt-encode (car vs))) (wires (cdr vs)))))
+
+;; Merging each value with the next one, where the higher tag has to win the same way in both orders.
+(def- mixed ((vs (list ac/CrdtVal))) -> any
+  (if (or (null vs) (null (cdr vs))) nil
+    (cons (list (ac/crdt-encode (ac/crdt-merge (car vs) (car (cdr vs))))
+            (equal (ac/crdt-encode (ac/crdt-merge (car vs) (car (cdr vs))))
+              (ac/crdt-encode (ac/crdt-merge (car (cdr vs)) (car vs)))))
+      (mixed (cdr vs)))))
+
+;; Cuts and single-byte damage to a wire form, each of which must be refused or read differently.
+(def- damaged ((s str)) -> any
+  (list (decoded "") (decoded (sub s 0 1)) (decoded (sub s 0 (fx- (len s) 1))) (decoded (cat s "x"))
+    (decoded (cat "Z" (sub s 1 (len s))))
+    (decoded (cat (sub s 0 3) (bytes-byte (if (fx= (byte s 3) 48) 49 48)) (sub s 4 (len s))))))
+
+;; A decoded value as its canonical wire form, or nil.
+(def- decoded ((s str)) -> any (let ((d (ac/crdt-decode s))) (if (null d) nil (ac/crdt-encode d))))
+
+;; One gossiping replica's set and multi-value register.
+(struct Gossip (os ac/ORSet) (mv ac/MVRegister))
+
+;; A longer generated gossip exchange over the actor types, merged pairwise until one state is left.
+(def- gossip ((os ac/ORSet) (mv ac/MVRegister) (replica str) (seed i64) (i i64) (n i64)) -> Gossip
+  (if (fx>= i n) (make-gossip os mv)
+    (let* ((s (w/lcg seed)) (k (cat "e" (str (fxmod (fxshr s 4) 20)))))
+      (gossip (cond ((fx= (fxmod s 3) 0) (ac/orset-remove os k))
+                    ((fx= (fxmod s 3) 1) (ac/orset-add os replica k))
+                    (t os))
+        (if (fx= (fxmod (fxshr s 8) 17) 0) (ac/mvreg-set mv replica (cat "m" (str i))) mv)
+        replica s (fx+ i 1) n))))
+
+;; Generated gossip among four replicas.
+(def- gossip-cases () -> str
+  (let* ((a (gossip (ac/orset-new) (ac/mvreg-new) "a" 17 0 700))
+         (b (gossip (gossip-os a) (gossip-mv a) "b" 27 0 700)) (c (gossip (gossip-os a) (gossip-mv a) "c" 37 0 700))
+         (d (gossip (ac/orset-new) (ac/mvreg-new) "d" 47 0 700))
+         (os (ac/orset-merge (ac/orset-merge (gossip-os b) (gossip-os c)) (gossip-os d)))
+         (mv (ac/mvreg-merge (ac/mvreg-merge (gossip-mv b) (gossip-mv c)) (gossip-mv d)))
+         (os2 (ac/orset-merge (gossip-os d) (ac/orset-merge (gossip-os c) (gossip-os b)))))
+    (cat (w/holds "gossip converges" (equal (ac/orset-encode os) (ac/orset-encode os2))
+           (list (ac/orset-elements os) (w/bytes-digest (ac/orset-encode os))))
+      (w/line "gossip register" (list (ac/mvreg-get mv) (w/bytes-digest (ac/mvreg-encode mv))
+                                   (ac/mvreg-get (ac/mvreg-set mv "a" "final")))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (clock-cases) (replica-cases) (tie-cases) (wire-cases) (gossip-cases))))

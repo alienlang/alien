@@ -1,0 +1,254 @@
+;;; Scheduler cases for win64_ds_sketches_fsm_parity_test.aln: the hierarchical timing wheel, a virtual
+;;; clock, and a deterministic fault simulator. All timestamps and random seeds are fixed by the fixture.
+
+(import acr_ets_wheel :as wh)
+(import acr_chaos :as ch)
+(import ds_show :as w)
+
+;; Schedule each (key . expiry) pair.
+(def- schedule-all ((x !i64-vec) (xs (list (pair i64 i64)))) -> !i64-vec
+  (if (null xs) x (schedule-all (wh/wheel-schedule x -1 (car (car xs)) (cdr (car xs))) (cdr xs))))
+
+;; Advance through each tick in turn, recording what expires at each one. The ticks walk every level
+;; boundary, because cascading between levels is where a wheel loses entries.
+(def- advances ((x !i64-vec) (ticks (list i64)) (acc (list any))) -> any
+  (if (null ticks) (list (reverse acc) (wh/wheel-live x) (wh/wheel-cur x))
+    (let* (((x1 !i64-vec) (wh/wheel-advance x (car ticks))) (n (wh/wheel-exp-cnt x1)))
+      (drain-advances x1 ticks n acc nil))))
+
+;; Pop what expired at the head tick, then advance to the rest.
+(def- drain-advances ((x !i64-vec) (ticks (list i64)) (n i64) (acc (list any)) (gone (list i64))) -> any
+  (if (fx< (wh/wheel-exp-head x) 0) (advances x (cdr ticks) (cons (list (car ticks) n (reverse gone)) acc))
+    (let* (((x1 !i64-vec) (wh/wheel-pop-expired x)) (k (wh/wheel-ret0 x1)))
+      (drain-advances x1 ticks n acc (cons k gone)))))
+
+;; Directed wheel cases: level boundaries, refresh, cancellation and overflow.
+(def- wheel-cases () -> str
+  (let* (((x !i64-vec) (schedule-all (wh/wheel-new 0 16)
+              (list (cons 1 1) (cons 2 31) (cons 3 32) (cons 4 1023) (cons 5 1024) (cons 6 32767)
+                (cons 7 32768) (cons 8 1048575) (cons 9 1048576) (cons 10 33554431) (cons 11 33554432)
+                (cons 12 100000000) (cons 13 32) (cons 14 32))))
+         ((y0 !i64-vec) (wh/wheel-new 1000 16)) ((y1 !i64-vec) (wh/wheel-schedule y0 -1 42 1100))
+         (nid (wh/wheel-ret0 y1)) ((y !i64-vec) (refresh y1 nid 0 3000)))
+    (cat (w/line "level boundaries" (advances x (list 0 1 30 31 32 1023 1024 32767 32768 1048575 1048576
+                                                   33554431 33554432 99999999 100000000 200000000) nil))
+      (w/holds "refresh does not leak" (and (fx= (wh/wheel-live y) 1) (fx<= (i64-vec-len y) 300))
+        (list (wh/wheel-live y) (i64-vec-len y) (wh/wheel-cur y) (wh/wheel-node-exp y nid) (wh/wheel-node-ht y nid)))
+      (w/line "cancellation" (cancel-cases))
+      (w/line "generated wheel" (generated (wh/wheel-new 0 16) (map) (map) 0 0 2500 12345 nil)))))
+
+;; Refresh one node across every level, three thousand times.
+(def- refresh ((x !i64-vec) (nid i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) x
+    (let* (((x1 !i64-vec) (wh/wheel-schedule x nid 42 (fx+ 1010 (fxmod (fx* i 131) 5000000)))) (n1 (wh/wheel-ret0 x1)))
+      (refresh x1 n1 (fx+ i 1) n))))
+
+;; Cancelling live, expired, absent and already-cancelled nodes.
+(def- cancel-cases () -> any
+  (let* (((a !i64-vec) (wh/wheel-schedule (wh/wheel-new 0 16) -1 1 10)) (n1 (wh/wheel-ret0 a))
+         ((b !i64-vec) (wh/wheel-schedule a -1 2 10)) (n2 (wh/wheel-ret0 b))
+         ((c !i64-vec) (wh/wheel-schedule b -1 3 5000)) (n3 (wh/wheel-ret0 c))
+         ((d !i64-vec) (wh/wheel-cancel (wh/wheel-cancel c n1) n1))
+         (live-d (wh/wheel-live d)) ((e !i64-vec) (wh/wheel-advance d 10)) (exp-e (wh/wheel-exp-cnt e))
+         ((f !i64-vec) (wh/wheel-cancel e n2))
+         (seen (list (list n1 n2 n3) live-d exp-e (wh/wheel-exp-cnt f))))
+    (drain-cancel (wh/wheel-advance (wh/wheel-cancel f 9999) 5000) seen nil)))
+
+;; Pop the last expiries of the cancellation case.
+(def- drain-cancel ((x !i64-vec) (seen (list any)) (gone (list i64))) -> any
+  (if (fx< (wh/wheel-exp-head x) 0) (append seen (list (reverse gone) (wh/wheel-live x) (wh/wheel-can-alloc-p x)))
+    (let* (((x1 !i64-vec) (wh/wheel-pop-expired x)) (k (wh/wheel-ret0 x1)))
+      (drain-cancel x1 seen (cons k gone)))))
+
+;; How many reference entries are due.
+(def- due-count ((ref (map i64 i64)) (ks (list i64)) (now i64) (acc i64)) -> i64
+  (if (null ks) acc
+    (due-count ref (cdr ks) now (if (fx<= (get-or ref (car ks) 0) now) (fx+ acc 1) acc))))
+
+;; The reference map without its due entries.
+(def- pruned ((ref (map i64 i64)) (ks (list i64)) (now i64)) -> (map i64 i64)
+  (if (null ks) ref (pruned (if (fx<= (get-or ref (car ks) 0) now) (del ref (car ks)) ref) (cdr ks) now)))
+
+;; Drop node identifiers for keys that just expired.
+(def- forget ((nids (map i64 i64)) (ks (list i64))) -> (map i64 i64)
+  (if (null ks) nids (forget (del nids (car ks)) (cdr ks))))
+
+;; A generated trace checked against a reference map at every advance, so the wheel has to be right
+;; and not merely the same on both targets. Expiry order is kept whole.
+(def- generated ((x !i64-vec) (ref (map i64 i64)) (nids (map i64 i64)) (cur i64) (i i64) (n i64) (seed i64) (acc (list any))) -> any
+  (if (fx>= i n)
+    (if (fx= (wh/wheel-live x) (len ref)) (list (reverse acc) (wh/wheel-live x) (wh/wheel-cur x) (i64-vec-len x))
+      (error "wheel live count left the reference"))
+    (let* ((s (w/lcg seed)) (op (fxand s 15)) (k (fxmod (fxshr s 4) 128)))
+      (cond
+        ((fx<= op 9)
+         (let* ((lvl (fxmod (fxshr s 12) 6))
+                (exp (fx+ cur (fx+ (at (vec 1 32 1024 32768 1048576 33554432) lvl)
+                                 (fxand (fxshr s 16) (at (vec 31 1023 32767 1048575 33554431 67108863) lvl)))))
+                ((x1 !i64-vec) (wh/wheel-schedule x (get-or nids k -1) k exp)) (nid (wh/wheel-ret0 x1)))
+           (generated x1 (put ref k exp) (put nids k nid) cur (fx+ i 1) n s acc)))
+        ((fx<= op 11)
+         (let ((nid (get-or nids k -1)))
+           (if (fx< nid 0) (generated x ref nids cur (fx+ i 1) n s acc)
+             (generated (wh/wheel-cancel x nid) (del ref k) (del nids k) cur (fx+ i 1) n s acc))))
+        (t
+         (let* ((kind (fxand (fxshr s 12) 7))
+                (now (fx+ cur (fx+ (at (vec 1 1 32 1024 32768 1048576 1048576 1048576) kind)
+                                 (fxand (fxshr s 16) (at (vec 0 31 1023 32767 524287 40000000 40000000 40000000) kind)))))
+                (want (due-count ref (map-keys ref) now 0)) ((x1 !i64-vec) (wh/wheel-advance x now)))
+           (if (not (fx= (wh/wheel-exp-cnt x1) want)) (error "wheel expired a different set than the reference")
+             (drain-generated x1 ref nids now i n s acc nil))))))))
+
+;; Pop one advance of the generated trace, then keep generating.
+(def- drain-generated ((x !i64-vec) (ref (map i64 i64)) (nids (map i64 i64)) (now i64) (i i64) (n i64) (seed i64)
+                       (acc (list any)) (gone (list i64))) -> any
+  (if (fx< (wh/wheel-exp-head x) 0)
+    (generated x (pruned ref (map-keys ref) now) (forget nids (reverse gone)) now (fx+ i 1) n seed
+      (cons (list now (reverse gone)) acc))
+    (let* (((x1 !i64-vec) (wh/wheel-pop-expired x)) (k (wh/wheel-ret0 x1)))
+      (drain-generated x1 ref nids now i n seed acc (cons k gone)))))
+
+;; The generator and the virtual clock.
+(def- clock-cases () -> str
+  (let* ((c0 (ch/sim-clock-new 1000))
+         (c1 (ch/sim-clock-schedule-at (ch/sim-clock-schedule-at (ch/sim-clock-schedule c0 50 "a" 'ping "one")
+                                         1050 "b" 'ping "two")
+               900 "c" 'timer "early"))
+         (c2 (ch/sim-clock-schedule c1 0 "a" 'tick "now")))
+    (cat (w/line "generator" (list (draws (ch/chaos-rng-new 42) 0 24 nil) (draws (ch/chaos-rng-splitmix -7) 0 12 nil)
+                               (ranges (ch/chaos-rng-new 1) 0 16 nil)))
+      (w/line "clock" (list (ch/sim-clock-now c2) (ch/sim-clock-pending c2) (popped c2)
+                        (popped (ch/chaos-clock-cancel c2 1)) (ch/sim-clock-now (ch/sim-clock-advance c2 5000))
+                        (popped (ch/sim-clock-advance c2 -5000)))))))
+
+;; Generated words and bounded draws.
+(def- draws ((r ch/ChaosRng) (i i64) (n i64) (acc (list any))) -> any
+  (if (fx>= i n) (reverse acc)
+    (let* ((a (ch/chaos-rng-next64 r)) (b (ch/chaos-rng-next (car a))) (c (ch/chaos-rng-prob (cdr b) 30))
+           (d (ch/chaos-rng-chance (cdr c) 250)))
+      (draws (cdr d) (fx+ i 1) n
+        (cons (list (ch/chaosrng-hi (cdr a)) (ch/chaosrng-lo (cdr a)) (car b) (car c) (car d)) acc)))))
+
+;; Bounded draws, including empty and reversed ranges.
+(def- ranges ((r ch/ChaosRng) (i i64) (n i64) (acc (list any))) -> any
+  (if (fx>= i n) (reverse acc)
+    (let* ((a (ch/chaos-rng-range r -10 10)) (b (ch/chaos-rng-range (cdr a) 5 5)) (c (ch/chaos-rng-range (cdr b) 10 -10)))
+      (ranges (cdr c) (fx+ i 1) n (cons (list (car a) (car b) (car c)) acc)))))
+
+;; Every timer a clock gives up, in order.
+(def- popped ((c ch/SimClock)) -> any (pop-loop c nil))
+
+;; Timers from a clock until it is empty.
+(def- pop-loop ((c ch/SimClock) (acc (list any))) -> any
+  (let* ((p (ch/sim-clock-pop c)) (t1 (car p)))
+    (if (null t1) (list (reverse acc) (ch/sim-clock-now (cdr p)) (ch/sim-clock-pending (cdr p)))
+      (pop-loop (cdr p)
+        (cons (list (ch/simtimer-fire-ms t1) (ch/simtimer-seq t1) (ch/simtimer-node t1) (ch/simtimer-tag t1) (ch/simtimer-payload t1))
+          acc)))))
+
+;; A trace in words.
+(def- trace ((x ch/SimWorld)) -> any (entries (ch/sim-world-trace x)))
+
+;; Trace entries in words.
+(def- entries ((xs (list ch/TraceEntry))) -> any
+  (if (null xs) nil
+    (cons (list (ch/traceentry-step (car xs)) (ch/traceentry-virtual-ms (car xs)) (ch/traceentry-kind (car xs))
+            (ch/traceentry-src (car xs)) (ch/traceentry-dst (car xs)) (ch/traceentry-payload (car xs)))
+      (entries (cdr xs)))))
+
+;; Run a world until its queue is empty or the step budget runs out.
+(def- run-world ((x ch/SimWorld) (n i64)) -> ch/SimWorld
+  (if (or (fx<= n 0) (fx= (ch/sim-world-pending x) 0)) x
+    (run-world (cdr (ch/sim-world-step x)) (fx- n 1))))
+
+;; Sends from each node to each other, round by round.
+(def- chatter ((x ch/SimWorld) (i i64) (n i64)) -> ch/SimWorld
+  (if (fx>= i n) x
+    (chatter (ch/sim-world-schedule-timer
+               (ch/sim-world-send (ch/sim-world-send (ch/sim-world-send x "a" "b" (cat "m" (str i)))
+                                    "b" "c" (cat "n" (str i)))
+                 "c" "a" (cat "o" (str i)))
+               (fxmod (fx* i 37) 200) "b" (cat "t" (str i)))
+      (fx+ i 1) n)))
+
+;; Partitions, crashes, clock skew and transport faults over the same conversation.
+(def- world-cases () -> str
+  (let* ((clean (run-world (chatter (ch/sim-world-new 1 (ch/fault-config-default)) 0 20) 500))
+         (faulty (run-world (chatter (ch/sim-world-new 42 (ch/fault-config-make 20 15 1 40 30)) 0 60) 2000))
+         (again (run-world (chatter (ch/sim-world-new 42 (ch/fault-config-make 20 15 1 40 30)) 0 60) 2000))
+         (split0 (chatter (ch/sim-world-new 7 (ch/fault-config-make 0 0 5 5 0)) 0 10))
+         (split1 (ch/chaos-partition split0 "a" "b")) (split2 (run-world (chatter split1 10 20) 40))
+         (split3 (ch/chaos-crash (ch/chaos-heal-oneway split2 "a" "b") "c"))
+         (split4 (run-world (chatter split3 20 30) 40))
+         (split (run-world (chatter (ch/chaos-restart (ch/chaos-heal-all split4) "c") 30 40) 500))
+         (skewed (ch/sim-world-set-skew (ch/sim-world-set-skew clean "a" -5000) "b" 123456)))
+    (cat (w/holds "a seed replays exactly" (ch/sim-trace-equal (ch/sim-world-trace faulty) (ch/sim-world-trace again))
+           (list (ch/sim-world-now faulty) (ch/sim-world-step-count faulty) (ch/sim-world-pending faulty)))
+      (w/line "clean trace" (trace clean))
+      (w/line "faulty trace" (trace faulty))
+      (w/line "partition and crash" (list (trace split) (ch/chaos-is-partitioned split "a" "b") (ch/chaos-is-crashed split "c")))
+      (w/line "skew" (list (ch/sim-world-node-time skewed "a") (ch/sim-world-node-time skewed "b")
+                       (ch/sim-world-node-time skewed "absent") (ch/sim-world-now skewed)))
+      (w/line "formatted fault trace" (ch/sim-trace-format (ch/sim-world-trace faulty)))
+      (w/line "configurations" (list (cfg (ch/fault-config-make -5 500 40 5 101)) (cfg (ch/fault-config-default)))))))
+
+;; A fault configuration as the trace it produces over four rounds of messages and timers.
+(def- cfg ((c ch/FaultConfig)) -> any
+  (trace (run-world (chatter (ch/sim-world-new 3 c) 0 4) 100)))
+
+;; Explicit fault schedules, the seed checker and schedule shrinking.
+(def- schedule-cases () -> str
+  (let* ((sched (list (ch/make-FaultOp 0 'partition "a" "b" 0) (ch/make-FaultOp 2 'delay "b" "c" 500)
+                  (ch/make-FaultOp 2 'skew "a" "" -100) (ch/make-FaultOp 5 'heal "a" "b" 0)
+                  (ch/make-FaultOp 6 'crash "c" "" 0) (ch/make-FaultOp 9 'restart "c" "" 0)
+                  (ch/make-FaultOp 10 'inject "b" "wake" 25) (ch/make-FaultOp 12 'drop "a" "b" 0)
+                  (ch/make-FaultOp 14 'heal-all "" "" 0)))
+         (played (play (chatter (ch/sim-world-new 11 (ch/fault-config-make 0 0 3 3 0)) 0 30) sched 200))
+         (checked (check-workload 0 40)) (broken (check-workload 5 40))
+         (shrunk (ch/chaos-shrink sched
+                   (lambda ((xs (list ch/FaultOp))) -> bool (has-kind xs 'crash)))))
+    (cat (w/line "scheduled faults" (trace played))
+      (w/line "seed checker" (list (verdict checked) (verdict broken)))
+      (w/line "shrunk schedule" (list (ch/shrinkresult-reproduced shrunk) (ch/shrinkresult-orig-len shrunk)
+                                   (ch/shrinkresult-min-len shrunk) (ch/shrinkresult-evals shrunk)
+                                   (ops (ch/shrinkresult-schedule shrunk))
+                                   (ch/shrinkresult-min-len (ch/chaos-shrink sched (lambda ((xs (list ch/FaultOp))) -> bool nil)))
+                                   (ch/shrinkresult-min-len (ch/chaos-shrink sched (lambda ((xs (list ch/FaultOp))) -> bool t))))))))
+
+;; Apply due faults and dispatch, until the world is quiet.
+(def- play ((x ch/SimWorld) (sched (list ch/FaultOp)) (n i64)) -> ch/SimWorld
+  (let ((p (ch/chaos-schedule-step x sched)))
+    (if (or (fx<= n 0) (and (fx= (ch/sim-world-pending (cdr p)) 0) (null (car p)))) (cdr p)
+      (play (cdr (ch/sim-world-step (cdr p))) (car p) (fx- n 1)))))
+
+;; True when a schedule still holds a fault of the given kind.
+(def- has-kind ((xs (list ch/FaultOp)) (k sym)) -> bool
+  (and (pairp xs) (or (eq (ch/faultop-kind (car xs)) k) (has-kind (cdr xs) k))))
+
+;; Fault operations in words.
+(def- ops ((xs (list ch/FaultOp))) -> any
+  (if (null xs) nil
+    (cons (list (ch/faultop-at-step (car xs)) (ch/faultop-kind (car xs)) (ch/faultop-a (car xs))
+            (ch/faultop-b (car xs)) (ch/faultop-param (car xs)))
+      (ops (cdr xs)))))
+
+;; Count delivered messages over many seeds; the invariant fails once a workload sees more than cap allows.
+(def- check-workload ((cap i64) (seeds i64)) -> ch/CheckResult
+  (ch/chaos-check-seeds 100 seeds 300 (ch/fault-config-make 25 10 1 30 20)
+    (lambda ((seed i64) (x ch/SimWorld)) -> (pair i64 ch/SimWorld) (cons 0 (chatter x 0 25)))
+    (lambda ((ev ch/SimEvent) (seen i64) (x ch/SimWorld)) -> (pair i64 ch/SimWorld)
+      (cons (fx+ seen 1)
+        (if (eq (ch/simevent-kind ev) 'msg)
+          (ch/sim-world-send x (ch/simevent-dst ev) (ch/simevent-src ev) (cat "ack:" (ch/simevent-payload ev)))
+          x)))
+    (lambda ((seen i64) (x ch/SimWorld)) -> (? str)
+      (if (and (fx> cap 0) (fx> seen cap)) (cat "saw " (str seen)) nil))))
+
+;; A seed-check verdict, with the trace only where it failed.
+(def- verdict ((r ch/CheckResult)) -> any
+  (list (ch/checkresult-ok r) (ch/checkresult-seed r) (ch/checkresult-step r) (ch/checkresult-detail r)
+    (entries (ch/checkresult-trace r))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (wheel-cases) (clock-cases) (world-cases) (schedule-cases))))

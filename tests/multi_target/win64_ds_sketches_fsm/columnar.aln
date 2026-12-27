@@ -1,0 +1,325 @@
+;;; Columnar compact data structure cases for win64_ds_sketches_fsm_parity_test.aln: validity bitmaps,
+;;; zone maps, split-block Bloom filters and the exact accumulators beside them. The streaming sketches
+;;; in query.sketch already run on both targets elsewhere, so the persisted filter here is the one
+;;; sketch with no Windows coverage at all.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import ds_show :as w)
+
+;; A schema result, naming the error in words.
+(def- (either a) ((r (res/Result a s/DwErr))) -> any
+  (match r ((res/Ok _) 'ok) ((res/Err e) (s/dw-err-msg e))))
+
+;; The value of a call that must succeed.
+(def- (need a) ((r (res/Result a s/DwErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (s/dw-err-msg e)))))
+
+;; A columnar value in words, keeping float bits.
+(def- val ((v s/DwVal)) -> any
+  (match v
+    ((s/DwValNull) 'null) ((s/DwValI64 n) (list 'i64 n)) ((s/DwValI32 n) (list 'i32 n))
+    ((s/DwValF64 x) (list 'f64 x)) ((s/DwValF32 x) (list 'f32 x)) ((s/DwValBool b) (list 'bool b))
+    ((s/DwValDec64 n k) (list 'dec n k)) ((s/DwValStr x) (list 'str x)) ((s/DwValBytes x) (list 'bytes x))))
+
+;; A zone map in words.
+(def- zone ((z c/DwZoneMap)) -> any
+  (match z
+    ((c/IntZone a b n u f) (list 'int a b n u f))
+    ((c/FltZone a b n u q f) (list 'flt a b n u q f))
+    ((c/StrZone a b x y h n u f) (list 'str a b x y h n u f))))
+
+;; Validity bitmaps at the word boundaries, where 56-bit words make the arithmetic easy to get wrong.
+(def- bitmap-cases () -> str
+  (let* ((sizes (list 0 1 55 56 57 111 112 113 2048 2049 65536))
+         (bm (clear (fresh (c/dw-valid-make-all 300)) (list 0 55 56 57 111 112 200 299))))
+    (cat (w/check "bitmap words" (words sizes) (list 0 1 1 1 2 2 2 3 37 37 1171))
+      (w/check "cleared bits" (list (c/dw-valid-count bm 300) (bits bm (list 0 1 55 56 58 111 112 200 298 299)))
+        (list 292 (list nil t nil nil t nil nil nil t nil)))
+      (w/line "whole bitmaps" (list (c/dw-valid-count nil 1234) (c/dw-valid-all-set-p nil 1234)
+                                 (c/dw-valid-count (c/dw-valid-make-none 300) 300)
+                                 (c/dw-valid-all-set-p (c/dw-valid-make-all 300) 300)
+                                 (c/dw-valid-all-set-p bm 300) (c/dw-valid-get nil 999999)
+                                 (sel (c/dw-sel-all 5)) (sel (c/dw-sel-all 0)))))))
+
+;; Words needed for each row count.
+(def- words ((ns (list i64))) -> any
+  (if (null ns) nil (cons (c/dw-valid-words (car ns)) (words (cdr ns)))))
+
+;; A unique copy of a bitmap, because the constructors hand back a shared one.
+(def- fresh ((bm i64-vec)) -> !i64-vec (fresh-into bm (i64-vec-make (i64-vec-len bm) 0) 0))
+
+;; Copy the words of bm from i.
+(def- fresh-into ((bm i64-vec) (out !i64-vec) (i i64)) -> !i64-vec
+  (if (fx>= i (i64-vec-len bm)) out (fresh-into bm (i64-vec-set out i (i64-vec-ref bm i)) (fx+ i 1))))
+
+;; Clear each named bit.
+(def- clear ((bm !i64-vec) (is (list i64))) -> !i64-vec
+  (if (null is) bm (clear (c/dw-valid-set bm (car is) nil) (cdr is))))
+
+;; The bits at the named rows.
+(def- bits ((bm i64-vec) (is (list i64))) -> any
+  (if (null is) nil (cons (c/dw-valid-get bm (car is)) (bits bm (cdr is)))))
+
+;; A selection vector as its length and indices.
+(def- sel ((v c/DwSelVec)) -> any (list (c/dwselvec-len v) (c/dwselvec-idx v)))
+
+;; Integer, float and string zone maps, their merges and every pruning question asked of them.
+(def- zone-cases () -> str
+  (let* ((ints (i64-vec-from-list (list -5 3 3 100 (s/DW-I61-MIN) (s/DW-I61-MAX) 0)))
+         (sorted (i64-vec-from-list (list -9 -9 0 4 4 77))) (down (i64-vec-from-list (list 77 4 4 0 -9)))
+         (bm (clear (fresh (c/dw-valid-make-all 7)) (list 3 6)))
+         (flts (f64-vec-from-list (list -0.0 0.0 1.5 (f64/ 1.0 0.0) (f64- 0.0 (f64/ 1.0 0.0)) (f64/ 0.0 0.0) -2.25 (bits->f64 1))))
+         (zi (c/dw-zone-build-i64 ints bm)) (zs (c/dw-zone-build-i64 sorted nil))
+         (zf (c/dw-zone-build-f64 flts nil))
+         (finite (c/dw-zone-build-f64 (f64-vec-from-list (list -2.25 0.0 1.5)) nil))
+         (fruit (c/dw-zone-build-str (c/dw-col-make-str-view (s/dw-pvec-from-list (list "apple" "kiwi" "pear")) nil)))
+         (st (c/dw-col-make-str-view (s/dw-pvec-from-list (list "pear" "" "apple" (cat "ap" (bytes-byte 0) "z") "zebra" "apple")) nil))
+         (zt (c/dw-zone-build-str st)))
+    (cat (w/line "zone maps" (list (zone zi) (zone zs) (zone (c/dw-zone-build-i64 down nil)) (zone zf) (zone zt)
+                               (zone (c/dw-zone-build-i32 (i32-vec-from-list (list -2147483648 5 2147483647)) nil))
+                               (zone (c/dw-zone-build-i64 (i64-vec-make 0 0) nil))))
+      (w/line "merged zones" (list (zone (c/dw-zone-merge zi zs)) (zone (c/dw-zone-merge zs zi))
+                               (zone (c/dw-zone-merge zf zf)) (zone (c/dw-zone-merge zt zt))))
+      (w/line "pruning" (probes (list zi zs zf zt finite fruit)))
+      (w/check "reversed BETWEEN prunes the integer zone"
+        (c/dw-zone-may-match zs (c/ZmBetween) (s/DwValI64 4) (s/DwValI64 0)) nil)
+      (w/check "float zone edges"
+        (edge-probes finite (s/DwValF64 -3.0) (s/DwValF64 -2.25) (s/DwValF64 1.5) (s/DwValF64 2.5))
+        (list nil t t nil nil t nil t nil t t nil))
+      (w/check "string zone edges"
+        (edge-probes fruit (s/DwValStr "aardvark") (s/DwValStr "apple") (s/DwValStr "pear") (s/DwValStr "zebra"))
+        (list nil t t nil nil t nil t nil t t nil))
+      (w/line "span questions" (list (c/dw-zone-span-below-p -10 10 21) (c/dw-zone-span-below-p -10 10 20)
+                                  (c/dw-zone-span-below-p (s/DW-I61-MIN) (s/DW-I61-MAX) 100)
+                                  (c/dw-zone-all-in-p zs -9 77) (c/dw-zone-all-in-p zs -8 77) (c/dw-zone-all-in-p zf 0 1))))))
+
+;; Outside and inclusive-edge comparisons, including intervals that touch only one endpoint.
+(def- edge-probes ((z c/DwZoneMap) (below s/DwVal) (lo s/DwVal) (hi s/DwVal) (above s/DwVal)) -> any
+  (list (c/dw-zone-may-match z (c/ZmEq) below below)
+    (c/dw-zone-may-match z (c/ZmEq) lo lo)
+    (c/dw-zone-may-match z (c/ZmEq) hi hi)
+    (c/dw-zone-may-match z (c/ZmEq) above above)
+    (c/dw-zone-may-match z (c/ZmLt) lo lo)
+    (c/dw-zone-may-match z (c/ZmLe) lo lo)
+    (c/dw-zone-may-match z (c/ZmGt) hi hi)
+    (c/dw-zone-may-match z (c/ZmGe) hi hi)
+    (c/dw-zone-may-match z (c/ZmBetween) below below)
+    (c/dw-zone-may-match z (c/ZmBetween) below lo)
+    (c/dw-zone-may-match z (c/ZmBetween) hi above)
+    (c/dw-zone-may-match z (c/ZmBetween) above above)))
+
+;; Every operator against each zone, with bounds inside, outside and exactly on the edge.
+(def- probes ((zs (list c/DwZoneMap))) -> any
+  (if (null zs) nil
+    (cons (ops (car zs) (list (c/ZmEq) (c/ZmNe) (c/ZmLt) (c/ZmLe) (c/ZmGt) (c/ZmGe) (c/ZmBetween) (c/ZmIsNull) (c/ZmIsNotNull)))
+      (probes (cdr zs)))))
+
+;; One zone under every operator and several bounds.
+(def- ops ((z c/DwZoneMap) (os (list c/DwZoneOp))) -> any
+  (if (null os) nil
+    (cons (list (c/dw-zone-may-match z (car os) (s/DwValI64 3) (s/DwValI64 100))
+            (c/dw-zone-may-match z (car os) (s/DwValI64 -1000000) (s/DwValI64 -999999))
+            (c/dw-zone-may-match z (car os) (s/DwValF64 1.5) (s/DwValF64 2.5))
+            (c/dw-zone-may-match z (car os) (s/DwValStr "apple") (s/DwValStr "pear"))
+            (c/dw-zone-may-match z (car os) (s/DwValNull) (s/DwValNull)))
+      (ops z (cdr os)))))
+
+;; Generated hashes into a split-block Bloom filter, then probes that must all hit and a wider sweep
+;; whose false positives are counted exactly.
+(def- bloom-cases () -> str
+  (let* ((tbl (s/dw-sbbf-make-table)) (bf (fill (c/dw-sbbf-make 64) tbl 0 3000))
+         (wire (c/dw-sbbf-encode bf)) (back (need (c/dw-sbbf-decode wire))))
+    (cat (w/holds "no false negatives" (fx= (hits bf tbl 0 3000) 3000) (list (c/dwsbbf-n-blocks bf) (w/bytes-digest wire)))
+      (w/holds "filter round trips" (equal (c/dw-sbbf-encode back) wire) (hits back tbl 3000 9000))
+      (w/line "false positives" (list (hits bf tbl 3000 9000) (hits (c/dw-sbbf-make 64) tbl 0 100)
+                                   (hits (fill (c/dw-sbbf-make 1) tbl 0 300) tbl 300 1300)
+                                   (hits (fill (c/dw-sbbf-make 2048) tbl 0 300) tbl 300 5300)))
+      (w/line "hashes" (hashes tbl))
+      (w/line "damaged filters" (list (either (c/dw-sbbf-decode "")) (either (c/dw-sbbf-decode (sub wire 0 3)))
+                                  (either (c/dw-sbbf-decode (sub wire 0 (fx- (len wire) 1))))
+                                  (either (c/dw-sbbf-decode (cat wire "x"))) (s/dw-sbbf-table-sha256-hex tbl))))))
+
+;; Insert the hashes of the keys from i to n.
+(def- fill ((bf c/DwSbbf) (tbl i64-vec) (i i64) (n i64)) -> c/DwSbbf
+  (if (fx>= i n) bf (fill (c/dw-sbbf-insert-u56 bf (key-hash tbl i)) tbl (fx+ i 1) n)))
+
+;; The hash of key i, alternating the types a filter is built over.
+(def- key-hash ((tbl i64-vec) (i i64)) -> i64
+  (cond ((fx= (fxmod i 3) 0) (s/dw-sbbf-hash-i64 tbl (fx* i 2654435761)))
+        ((fx= (fxmod i 3) 1) (s/dw-sbbf-hash-bytes tbl (cat "key-" (str i))))
+        (t (s/dw-sbbf-hash-f64 tbl (f64/ (f64 i) 7.0)))))
+
+;; How many of the keys from i to n the filter admits.
+(def- hits ((bf c/DwSbbf) (tbl i64-vec) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0 (fx+ (if (c/dw-sbbf-probe-u56 bf (key-hash tbl i)) 1 0) (hits bf tbl (fx+ i 1) n))))
+
+;; Every hash entry point over values chosen for their bit patterns.
+(def- hashes ((tbl i64-vec)) -> any
+  (list (s/dw-sbbf-hash-i64 tbl 0) (s/dw-sbbf-hash-i64 tbl -1) (s/dw-sbbf-hash-i64 tbl (s/DW-I61-MIN))
+    (s/dw-sbbf-hash-i32 tbl -2147483648) (s/dw-sbbf-hash-bool tbl t) (s/dw-sbbf-hash-bool tbl nil)
+    (s/dw-sbbf-hash-f64 tbl -0.0) (s/dw-sbbf-hash-f64 tbl 0.0) (s/dw-sbbf-hash-f64 tbl (f64/ 0.0 0.0))
+    (s/dw-sbbf-hash-f32 tbl 1.5) (s/dw-sbbf-hash-bytes tbl "") (s/dw-sbbf-hash-bytes tbl (w/repeat 300 200))
+    (s/dw-sbbf-hash-val tbl (s/DwI64) (s/DwValI64 42)) (s/dw-sbbf-hash-val tbl (s/DwStrDict) (s/DwValStr "x"))
+    (s/dw-sbbf-block 123456789 64) (lanes 123456789 0) (s/dw-query-hash-i64 tbl 9 -42) (s/dw-fast-hash-i64 9 -42)
+    (s/dw-query-hash-str tbl 9 "hello world" 2 5) (s/dw-query-hash-f64 tbl 9 -0.0) (s/dw-str-prefix7 "abcdefghij")
+    (s/dw-str-prefix7 "") (s/dw-str-cmp (cat "a" (bytes-byte 255)) "b") (s/dw-str-cmp "a" "a")
+    (s/dw-str-starts-with "hello" "he") (s/dw-str-starts-with "he" "hello")))
+
+;; The eight lanes of a hash.
+(def- lanes ((h i64) (k i64)) -> any
+  (if (fx>= k 8) nil (cons (s/dw-sbbf-lane h k) (lanes h (fx+ k 1)))))
+
+;; Exact integer sums past the fixnum range, decimal arithmetic and compensated float sums.
+(def- number-cases () -> str
+  (let* ((big (sum-ints (s/dw-isum-zero) 0 5000)) (half (s/dw-isum-merge (sum-ints (s/dw-isum-zero) 0 2500) (sum-ints (s/dw-isum-zero) 2500 5000)))
+         (sn (sum-floats (s/dw-sn-zero) 0 4000))
+         (cancel (s/dw-sn-add (s/dw-sn-add (s/dw-sn-add (s/dw-sn-zero) 1.0e16) 1.0) -1.0e16)))
+    (cat (w/check "compensated cancellation" (s/dw-sn-finalize cancel) 1.0)
+      (w/holds "split sum agrees" (equal (s/dw-isum-finalize big) (s/dw-isum-finalize half))
+        (list (s/dw-isum-finalize big) (s/intsum117-cnt big)))
+      (w/line "integer sums" (list (s/dw-isum-finalize (s/dw-isum-zero))
+                               (s/dw-isum-finalize (s/dw-isum-add (s/dw-isum-add (s/dw-isum-zero) (s/DW-I61-MAX)) (s/DW-I61-MAX)))
+                               (s/dw-isum-finalize (s/dw-isum-add (s/dw-isum-zero) (s/DW-I61-MIN)))))
+      (w/line "float sums" (list (s/dw-sn-finalize sn) (s/dw-sn-avg sn) (s/dw-sn-finalize (s/dw-sn-zero))
+                             (s/dw-sn-finalize (s/dw-sn-merge sn (s/dw-sn-zero)))
+                             (s/dw-sn-finalize (s/dw-sn-add sn (f64/ 1.0 0.0)))
+                             (s/dw-sn-finalize (s/dw-sn-add (s/dw-sn-add sn (f64/ 1.0 0.0)) (f64- 0.0 (f64/ 1.0 0.0))))
+                             (s/dw-sn-finalize (s/dw-sn-add sn (f64/ 0.0 0.0)))))
+      (w/line "decimals" (list (decs (list (list 12345 2) (list -1000 3) (list 999999999 9) (list 5 0)))
+                           (s/dw-dec-strip-zeros 123000 3) (s/dw-dec-strip-zeros 0 5) (s/dw-dec-scale-pow10 9)
+                           (s/dw-dec-valid-p (s/DW-I61-MAX)) (either (s/dw-dec-add (s/DW-I61-MAX) 1))
+                           (either (s/dw-dec-mul (s/DW-I61-MAX) (s/DW-I61-MAX) 2))))
+      (w/line "canonical floats" (canon (list -0.0 0.0 (f64/ 0.0 0.0) (bits->f64 9221120237041090561) (f64/ 1.0 0.0)
+                                         (f64- 0.0 (f64/ 1.0 0.0)) (bits->f64 1) 1.5 -1.5))))))
+
+;; Sum generated integers whose total fits in the fixnum range.
+(def- sum-ints ((acc s/IntSum117) (i i64) (n i64)) -> s/IntSum117
+  (if (fx>= i n) acc
+    (sum-ints (s/dw-isum-add acc (fx- (fx* (fxmod (fx* i 7919) 1000003) 1000000007) 500000000000000)) (fx+ i 1) n)))
+
+;; Sum generated floats with a wide spread of exponents.
+(def- sum-floats ((acc s/SafeNeumaier) (i i64) (n i64)) -> s/SafeNeumaier
+  (if (fx>= i n) acc
+    (sum-floats (s/dw-sn-add acc (f64* (f64- (f64 (fxmod (fx* i 104729) 2000003)) 1000001.0)
+                                   (nth (fxmod i 5) (list 1.0e12 1.0 1.0e-8 37.5 1.0e-300))))
+      (fx+ i 1) n)))
+
+;; Decimal addition, subtraction and multiplication for each pair.
+(def- decs ((xs (list (list i64)))) -> any
+  (if (null xs) nil
+    (let* ((a (nth 0 (car xs))) (k (nth 1 (car xs))))
+      (cons (list (need-or (s/dw-dec-add a a)) (need-or (s/dw-dec-sub a 7)) (need-or (s/dw-dec-mul a 12345 k))
+              (need-or (s/dw-dec-mul a -999 k)))
+        (decs (cdr xs))))))
+
+;; A decimal result, or its error.
+(def- need-or ((r (res/Result i64 s/DwErr))) -> any
+  (match r ((res/Ok v) v) ((res/Err e) (s/dw-err-msg e))))
+
+;; Canonical bits and total order for each float.
+(def- canon ((xs (list f64))) -> any
+  (if (null xs) nil
+    (cons (list (s/dw-f64-canon (car xs)) (s/dw-f64-canon-bits (car xs)) (s/dw-f32-canon-bits (car xs))
+            (s/dw-f64-cmp-total (car xs) 0.0) (s/dw-f64-nan-p (car xs)) (s/dw-f64-finite-p (car xs))
+            (s/dw-f64-neg-zero-p (car xs)))
+      (canon (cdr xs)))))
+
+;; A whole table built from generated rows: stripes, chunks, dictionaries, zones and filters together.
+(def- table-cases () -> str
+  (let* ((tbl (s/dw-sbbf-make-table))
+         (sc (need (s/dw-make-schema "sales"
+                     (s/dw-pvec-from-list (list (s/make-dwcoldef "id" (s/DwI64) nil) (s/make-dwcoldef "city" (s/DwStrDict) t)
+                                            (s/make-dwcoldef "price" (s/DwF64) t) (s/make-dwcoldef "note" (s/DwStrView) t)
+                                            (s/make-dwcoldef "ok" (s/DwBool) nil)))
+                     (s/dw-pvec-from-list (list 0)))))
+         (t1 (c/dw-build-table-from-rows tbl sc (rows 0 5000 (pvec-empty)) 32))
+         (st (pvec-ref (c/dwtable-stripes t1) 0)))
+    (cat (w/check "table rows" (list (c/dwtable-total-rows t1) (c/dwstripe-rows st) (pvec-len (c/dwstripe-chunks st)))
+           (list 5000 5000 3))
+      (w/line "schema" (list (s/dwschema-name sc) (s/dwschema-hash sc) (s/dw-schema-col-count sc)
+                          (s/dw-schema-col-idx sc "price") (s/dw-schema-col-idx sc "absent") (c/dwtable-has-deletes t1)
+                          (either (s/dw-make-schema "x" (pvec-empty) (pvec-empty)))
+                          (either (s/dw-make-schema "x" (s/dw-pvec-from-list (list (s/make-dwcoldef "a" (s/DwI64) nil)
+                                                                               (s/make-dwcoldef "a" (s/DwF64) nil))) (pvec-empty)))))
+      (w/line "types" (types (list (s/DwI64) (s/DwI32) (s/DwF64) (s/DwF32) (s/DwBool) (s/DwDate32) (s/DwTsUs)
+                              (s/DwDec64 2) (s/DwStrDict) (s/DwStrView) (s/DwBytes) (s/DwFixedF32 4) (s/DwListI64))))
+      (w/line "stripe zones" (zoned (c/dwstripe-zones st) 0))
+      (w/line "stripe filters" (filtered (c/dwstripe-blooms st) 0))
+      (w/line "chunk shapes" (shapes (c/dwstripe-chunks st) 0))
+      (w/line "read back" (read-rows st (list 0 1 97 2047 2048 4096 4999)))
+      (w/line "value order" (ordered (list (s/DwValNull) (s/DwValBool nil) (s/DwValI64 -5) (s/DwValF64 -0.0)
+                                       (s/DwValF64 (f64/ 0.0 0.0)) (s/DwValDec64 12345 2) (s/DwValStr "a")
+                                       (s/DwValBytes (bytes-byte 0))))))))
+
+;; Generated rows from i to n, with nulls in every nullable column.
+(def- rows ((i i64) (n i64) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (fx>= i n) acc
+    (rows (fx+ i 1) n
+      (pvec-push acc
+        (s/dw-pvec-from-list
+          (list (s/DwValI64 (fx* i 37))
+            (if (fx= (fxmod i 97) 0) (s/DwValNull) (s/DwValStr (nth (fxmod (fx* i 31) 7) (list "oslo" "lima" "kyiv" "suva" "oslo" "quito" ""))))
+            (if (fx= (fxmod i 89) 0) (s/DwValNull) (s/DwValF64 (f64/ (f64 (fxmod (fx* i 104729) 1000003)) 113.0)))
+            (if (fx= (fxmod i 61) 0) (s/DwValNull) (s/DwValStr (cat "note " (str i) " " (w/repeat (fxmod i 23) 120))))
+            (s/DwValBool (fx= (fxmod i 3) 0))))))))
+
+;; Tag, name and width of each type.
+(def- types ((ts (list s/DwType))) -> any
+  (if (null ts) nil
+    (cons (list (s/dw-type-tag (car ts)) (s/dw-type-name (car ts)) (s/dw-type-fixed-bytes (car ts)) (s/dw-type-sbbf-ok-p (car ts)))
+      (types (cdr ts)))))
+
+;; Zone maps of a stripe from column i.
+(def- zoned ((zs (pvec c/DwZoneMap)) (i i64)) -> any
+  (if (fx>= i (pvec-len zs)) nil (cons (zone (pvec-ref zs i)) (zoned zs (fx+ i 1)))))
+
+;; Filters of a stripe from column i, as digests of their wire form.
+(def- filtered ((bs (pvec (? c/DwSbbf))) (i i64)) -> any
+  (if (fx>= i (pvec-len bs)) nil
+    (cons (let ((b (pvec-ref bs i))) (if (null b) nil (list (c/dwsbbf-n-blocks b) (w/bytes-digest (c/dw-sbbf-encode b)))))
+      (filtered bs (fx+ i 1)))))
+
+;; Row count and column lengths of each chunk.
+(def- shapes ((cs (pvec c/DwChunk)) (i i64)) -> any
+  (if (fx>= i (pvec-len cs)) nil
+    (let ((ch (pvec-ref cs i)))
+      (cons (list (c/dwchunk-rows ch) (col-lens (c/dwchunk-cols ch) 0)) (shapes cs (fx+ i 1))))))
+
+;; Length and valid count of each column of a chunk.
+(def- col-lens ((cs (pvec c/DwColChunk)) (i i64)) -> any
+  (if (fx>= i (pvec-len cs)) nil
+    (let ((x (pvec-ref cs i)))
+      (cons (list (c/dw-col-len x) (c/dw-valid-count (c/dw-col-valid x) (c/dw-col-len x)) (chunk-kind x))
+        (col-lens cs (fx+ i 1))))))
+
+;; Which representation a column chunk ended up in, with its dictionary where it has one.
+(def- chunk-kind ((x c/DwColChunk)) -> any
+  (match x
+    ((c/ChunkI64 _ _) 'i64) ((c/ChunkI32 _ _) 'i32) ((c/ChunkF64 _ _) 'f64) ((c/ChunkF32 _ _) 'f32)
+    ((c/ChunkBool _ _) 'bool) ((c/ChunkStrDict _ d _) (list 'dict (s/dw-pvec-to-list d) (c/dw-dict-unique-p d) (c/dw-dict-sha256 d)))
+    ((c/ChunkStrView _ b _ _) (list 'view (w/bytes-digest b))) ((c/ChunkBytes _ _ _) 'bytes)
+    ((c/ChunkFixedF32 d _ _) (list 'fixed d)) ((c/ChunkListI64 _ _ _) 'list)))
+
+;; Whole rows read back out of the chunks they landed in.
+(def- read-rows ((st c/DwStripe) (is (list i64))) -> any
+  (if (null is) nil
+    (let* ((i (car is)) (ch (pvec-ref (c/dwstripe-chunks st) (fx/ i 2048))) (j (fxmod i 2048))
+           (cs (c/dwchunk-cols ch)))
+      (cons (list i (c/dw-col-i64-at (pvec-ref cs 0) j) (c/dw-col-str-at (pvec-ref cs 1) j)
+              (c/dw-col-f64-at (pvec-ref cs 2) j) (c/dw-col-str-at (pvec-ref cs 3) j)
+              (val (c/dw-col-val-at (s/DwBool) (pvec-ref cs 4) j))
+              (val (c/dw-col-val-at (s/DwStrDict) (pvec-ref cs 1) j)))
+        (read-rows st (cdr is))))))
+
+;; Comparison, text form and numeric reading of each value against the next.
+(def- ordered ((vs (list s/DwVal))) -> any
+  (if (null vs) nil
+    (cons (list (val (car vs)) (s/dw-val-to-str (car vs)) (s/dw-val-num-f64 (car vs)) (s/dw-val-null-p (car vs))
+            (if (null (cdr vs)) nil (list (s/dw-val-cmp (car vs) (car (cdr vs))) (s/dw-val-eq (car vs) (car (cdr vs))))))
+      (ordered (cdr vs)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (bitmap-cases) (zone-cases) (bloom-cases) (number-cases) (table-cases))))

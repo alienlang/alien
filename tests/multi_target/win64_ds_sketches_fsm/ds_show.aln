@@ -1,0 +1,96 @@
+;;; Lossless text form of data structure results, for win64_ds_sketches_fsm_parity_test.aln.
+
+(module ds_show
+  (export must show line check holds finish lcg bytes-digest repeat)
+  (import result :as res)
+
+  ;; Value of a call that must succeed, stopping the program with its error when it does not.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; One hex digit.
+  (def- hex-digit ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
+
+  ;; Append the bytes of s from i, escaping everything that is not printable ASCII.
+  (def- put-bytes! ((b !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s)) b
+      (let ((c (byte s i)))
+        (put-bytes!
+          (strbuf-push-str! b
+            (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c)
+              (cat "\\x" (hex-digit (fxshr c 4)) (hex-digit (fxand c 15)))))
+          s (fx+ i 1)))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in the order map-keys gives them, which is itself part of the answer.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x. A float carries its decimal text and its IEEE bits, and a string carries its byte length
+  ;; with every non-printable byte escaped, so packed wire bytes stay visible without ending a line early.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not a Result, which put! has already named.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok and Err are named at every depth.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong. Without this a
+  ;; fault that both targets share would print the same wrong bytes twice and pass.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Record a case that must hold, printing the value it was judged on.
+  (def holds ((name str) (ok-p bool) (x any)) -> str
+    (if ok-p (line name x) (error (cat "wrong " name ": " (show x)))))
+
+  ;; Next state of a 31-bit linear congruential generator, the one generator every trace below draws from.
+  (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Fold the bytes of s from i into an order-dependent word, so a large packed result is compared whole.
+  (def- digest-from ((s str) (i i64) (h int)) -> int
+    (if (fx>= i (len s)) h
+      (digest-from s (fx+ i 1) (u64* (u64-rotl (u64-xor h (byte s i)) 23) 11400714819323198485))))
+
+  ;; Digest of a byte string with its length, so a truncated result cannot agree by accident.
+  (def bytes-digest ((s str)) -> any (list (len s) (digest-from s 0 1469598103934665603)))
+
+  ;; A string of n copies of the byte c, for payloads of an exact size.
+  (def repeat ((n i64) (c i64)) -> str (repeat-into (strbuf-new n) n c))
+
+  ;; Append the copies that are still missing.
+  (def- repeat-into ((b !strbuf) (n i64) (c i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str b) (repeat-into (strbuf-push-byte! b c) (fx- n 1) c)))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
