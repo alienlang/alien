@@ -103,11 +103,10 @@
   (def- valid-buf-id-p ((buf-id i64)) -> bool
     (and (fx>= buf-id 0) (fx< buf-id (WPAN-DRV-MAX-RX-RING))))
 
-  ;; True iff gen is negative or non-increasing relative to the highest generation armed for buf-id.
+  ;; Compare with the last armed generation, using -1 for a missing entry.
   (def- slot-gen-reused-p ((lgen (map i64 i64)) (buf-id i64) (gen i64)) -> bool
-    (match (res/map-get-opt lgen buf-id)
-      ((res/None) (fx< gen 0))
-      ((res/Some prev) (fx<= gen prev))))
+    (let ((prev (get lgen buf-id)))
+      (fx<= gen (if (or (not (null prev)) (has lgen buf-id)) prev -1))))
 
   ;; True iff buf-id currently holds an armed one-use slot matching exact (buf-id, gen).
   (def- slot-armed-match-p ((slots (map i64 WpanRxSlot)) (buf-id i64) (gen i64)) -> bool

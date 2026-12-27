@@ -83,10 +83,10 @@
   (def os-net-wasm-v2-handle-p ((handle i64)) -> bool
     (fx>= handle (WASM-V2-HANDLE-BASE)))
 
-  ;; Parse canonical unsigned base-10 ASCII digits into [1, 2^52 - 1].
+  ;; Parse a nonempty decimal string with no leading zero, checking the upper bound per digit.
   (def- parse-u52-loop ((s str) (i i64) (n i64) (acc i64)) -> (res/Result i64 str)
     (if (fx>= i n)
-      (if (and (fx>= acc 1) (fx<= acc (WASM-U52-MAX))) (res/Ok acc) (res/Err "ERR_ARG"))
+      (res/Ok acc)
       (let ((b (byte s i)))
         (if (or (fx< b 48) (fx> b 57))
           (res/Err "ERR_ARG")
@@ -103,13 +103,11 @@
         (res/Err "ERR_ARG")
         (parse-u52-loop s 0 n 0))))
 
-  ;; Parse canonical unsigned base-10 ASCII digits into split 28-bit limbs (hi28, lo28) for [1, 2^56 - 1].
+  ;; Parse a nonempty decimal string with no leading zero into two checked 28-bit limbs.
   (def- parse-nav-limbs-loop ((s str) (i i64) (n i64) (hi i64) (lo i64))
       -> (res/Result (pair i64 i64) str)
     (if (fx>= i n)
-      (if (or (fx> hi 0) (fx> lo 0))
-        (res/Ok (cons hi lo))
-        (res/Err "ERR_ARG"))
+      (res/Ok (cons hi lo))
       (let ((b (byte s i)))
         (if (or (fx< b 48) (fx> b 57))
           (res/Err "ERR_ARG")
