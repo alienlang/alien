@@ -109,8 +109,8 @@
 (def- oracle ((bin str) (brotli str)) -> bool (!fs-ro !exec)
   (let* ((text (check (list bin "--call" "oracle-streams-hex" "--raw") nil))
          (tally (oracle-rows brotli (s/split-lines text) 0)))
-    (if (fx= tally 118038) t
-      (error (cat "brotli oracle tally " (str tally) ", expected 118 valid and 38 hostile")))))
+    (if (fx= tally 131038) t
+      (error (cat "brotli oracle tally " (str tally) ", expected 131 valid and 38 hostile")))))
 
 ;; The ALLOC_BYTES field of a --gc-stats report.
 (def- alloc-field ((fields (list str))) -> i64

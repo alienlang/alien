@@ -1191,374 +1191,432 @@
 
   ;; ---------------------------------------------------------------------------
   ;; Pure RFC 7932 Brotli encoder (Uncompressed + LZ77 & Canonical Huffman)
-  ;; Zero new structs/data -> +0 B scalar -Os on x86-64 and AArch64.
+  ;; Each meta-block takes five passes over one !u8-vec workspace: br-scan! finds matches and gathers the literals,
+  ;; br-code! turns the matches into symbols, br-count! counts the literals, enc-tree! builds and writes the three
+  ;; prefix codes, and br-emit! writes the data. Workspace byte offsets:
+  ;;   0..32767      16384 u16 hash slots, each the low half of the last position with that hash
+  ;;   32768..36863  1024 u32 symbol slots: literals 0..255, commands 256..959, distances 960..1023. They hold
+  ;;                 counts, then code lengths, then code | length << 16 with the code already bit-reversed
+  ;;   36864..42495  1408 u32 Huffman tree nodes, leaves first
+  ;;   42496..42559  next canonical code of each length, with the end of the leaves in slot 0
+  ;;   42560..42591  distance ring, and what it held at the start of the meta-block
+  ;;   42592..42599  result of the scan passes
+  ;;   42600..42603  bit writer state: op << 10 | bits << 3 | count, with count < 8
+  ;;   42608..cb     output, which also collects the literals until the scan is over
+  ;;   cb..          16-byte command records, after a blank one
   ;; ---------------------------------------------------------------------------
 
-  ;; Appends nb bits (0 <= nb <= 24, val < 2^nb) into the LSB-first bit writer, whose whole state
-  ;; (op << 10 | bb << 3 | bc, with bc < 8 and bb < 128) lives in the one u32 at buf[u-12..u-8).
-  ;; Output stays below that state slot, so one u32 store flushes every full byte at once.
-  (def- enc-bw-put! ((buf !u8-vec) (val i64) (nb i64)) -> !u8-vec
-    (if (fx<= nb 0) buf
-      (let* ((u (u8-vec-len buf))
-             (st (u8-vec-u32-at buf (fx- u 12)))
-             (bc (fx+ (fxand st 7) nb))
-             (bb (fxor (fxand (fxshr st 3) 127) (fxshl val (fxand st 7))))
-             (n (fxshr bc 3)) (op (fxshr st 10))
-             ((b1 !u8-vec) (if (fx= n 0) buf (u8-vec-set-u32 buf op bb))))
-        (u8-vec-set-u32 b1 (fx- u 12)
-                        (fxor (fxshl (fx+ op n) 10)
-                              (fxor (fxshl (fxshr bb (fxshl n 3)) 3) (fxand bc 7)))))))
+  ;; The u32 at w[i]. This is a function so that -Os shares one copy of the load and its checks.
+  (def- enc-u32 ((w &u8-vec) (i i64)) -> i64 (u8-vec-u32-at w i))
 
-  ;; Aligns bit writer to next byte boundary with zero bits.
-  (def- enc-bw-align! ((buf !u8-vec)) -> !u8-vec
-    (let* ((u (u8-vec-len buf)) (bc (fxand (u8-vec-u32-at buf (fx- u 12)) 7)))
-      (if (fx= bc 0) buf (enc-bw-put! buf 0 (fx- 8 bc)))))
+  ;; What the slot of symbol i holds.
+  (def- enc-at ((w &u8-vec) (i i64)) -> i64 (enc-u32 w (fx+ 32768 (fxshl i 2))))
 
-  ;; Appends raw slice s[p..end) into byte-aligned bit writer buf.
-  (def- enc-bw-copy-str! ((buf !u8-vec) (op i64) (s str) (p i64) (end i64)) -> !u8-vec
-    (let* ((n (fx- end p))
-           ((b1 !u8-vec) (if (fx= n 0) buf (br-copy-str-slice! buf op s p n)))
-           (u (u8-vec-len b1)))
-      (u8-vec-set-u32 b1 (fx- u 12)
-                      (fxor (fxand (u8-vec-u32-at b1 (fx- u 12)) 1023) (fxshl (fx+ op n) 10)))))
+  ;; Stores v in the slot of symbol i.
+  (def- enc-set! ((w !u8-vec) (i i64) (v i64)) -> !u8-vec (u8-vec-set-u32 w (fx+ 32768 (fxshl i 2)) v))
 
-  ;; Finds insert-length code (0..23) and packs (code | (eb << 8) | (ev << 16)) per RFC 7932 Section 5.
-  ;; Short inserts carry no extra bits, and they are most of what a scanner produces.
-  (def- enc-ins-code ((x i64)) -> i64
-    (if (fx< x 6) x
-    (let* ((bs #(0 1 2 3 4 5 6 8 10 14 18 26 34 50 66 98 130 194 322 578 1090 2114 6210 22594))
-           (es #(0 0 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 7 8 9 10 12 14 24))
-           (c (cond
-                ((fx< x 10) (fx+ 6 (fxshr (fx- x 6) 1)))
-                ((fx< x 18) (fx+ 8 (fxshr (fx- x 10) 2))) ((fx< x 34) (fx+ 10 (fxshr (fx- x 18) 3)))
-                ((fx< x 66) (fx+ 12 (fxshr (fx- x 34) 4))) ((fx< x 130) (fx+ 14 (fxshr (fx- x 66) 5)))
-                ((fx< x 194) 16) ((fx< x 322) 17) ((fx< x 578) 18) ((fx< x 1090) 19)
-                ((fx< x 2114) 20) ((fx< x 6210) 21) ((fx< x 22594) 22) (t 23))))
-      (fxor c (fxor (fxshl (vec-ref es c) 8) (fxshl (fx- x (vec-ref bs c)) 16))))))
+  ;; Counts symbol i.
+  (def- enc-inc! ((w !u8-vec) (i i64)) -> !u8-vec
+    (let ((p (fx+ 32768 (fxshl i 2)))) (u8-vec-set-u32 w p (fx+ (enc-u32 w p) 1))))
 
-  ;; Finds copy-length code (0..23) and packs (code | (eb << 8) | (ev << 16)) per RFC 7932 Section 5.
-  (def- enc-cpy-code ((x i64)) -> i64
-    (if (fx< x 10) (fx- x 2)
-    (let* ((bs #(2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118))
-           (es #(0 0 0 0 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 7 8 9 10 24))
-           (c (cond
-                ((fx< x 14) (fx+ 8 (fxshr (fx- x 10) 1)))
-                ((fx< x 22) (fx+ 10 (fxshr (fx- x 14) 2))) ((fx< x 38) (fx+ 12 (fxshr (fx- x 22) 3)))
-                ((fx< x 70) (fx+ 14 (fxshr (fx- x 38) 4))) ((fx< x 134) (fx+ 16 (fxshr (fx- x 70) 5)))
-                ((fx< x 198) 18) ((fx< x 326) 19) ((fx< x 582) 20) ((fx< x 1094) 21)
-                ((fx< x 2118) 22) (t 23))))
-      (fxor c (fxor (fxshl (vec-ref es c) 8) (fxshl (fx- x (vec-ref bs c)) 16))))))
+  ;; Appends the nb bits of val (nb <= 52) to the output.
+  (def- enc-put! ((w !u8-vec) (val i64) (nb i64)) -> !u8-vec
+    (let* ((st (enc-u32 w 42600)) (bc (fxand st 7)) (op (fxshr st 10))
+           (bb (fxor (fxand (fxshr st 3) 127) (fxshl val bc)))
+           (c (fx+ bc nb)) (n (fxshr c 3)))
+      (u8-vec-set-u32 (u8-vec-set-u64 w op bb) 42600
+                      (fxor (fxshl (fx+ op n) 10) (fxor (fxshl (fxshr bb (fxshl n 3)) 3) (fxand c 7))))))
 
-  ;; Combines (ic, cc, implicit-d0?) into RFC 7932 insert-and-copy command symbol (0..703).
-  (def- enc-cmd-sym ((ic i64) (cc i64) (imp0 bool)) -> i64
-    (let* ((ir (fxshr ic 3)) (cr (fxshr cc 3))
-           (r (cond
-                ((and imp0 (fx= ir 0) (fx= cr 0)) 0)
-                ((and imp0 (fx= ir 0) (fx= cr 1)) 1)
-                (t (fx- (byte "23645879:" (fx+ (fx* ir 3) cr)) 48)))))
-      (fxor (fxshl r 6) (fxor (fxshl (fxand ic 7) 3) (fxand cc 7)))))
+  ;; Low 32 bits of the u64 x.
+  (defmacro enc-lo32 (x)
+    `(let ((m# (u64-and ,x 4294967295))) (if (fixnump m#) m# 0)))
 
-  ;; Maps explicit distance d (>= 1, NPOSTFIX=0, NDIRECT=0) to packed (dcode | (eb << 8) | (ev << 16)).
-  (def- enc-dist-explicit ((d i64)) -> i64
-    (let* ((dp3 (fx+ d 3))
-           (nb (fx- (fx- 63 (i64-clz dp3)) 1))
-           (bit (fxand (fxshr dp3 nb) 1))
-           (c (fxor (fxshl (fx- nb 1) 1) bit))
-           (ev (fx- dp3 (fxshl (fx+ 2 bit) nb))))
-      (fxor (fx+ 16 c) (fxor (fxshl nb 8) (fxshl ev 16)))))
+  ;; Offset of a hash slot from the product of x and k.
+  (defmacro enc-slot (x k)
+    `(let ((m# (u64-and (u64-shr (u64* ,x ,k) 49) 32766))) (if (fixnump m#) m# 0)))
 
-  ;; Initializes Huffman bit lengths from frequency histogram freq[0..alph) and immediately rebalances to Kraft 32768.
-  (def- huff-init-lens ((freq &i32-vec) (i i64) (alph i64) (tot-lg i64) (k-sum i64) (lens !i32-vec)) -> i32-vec
-    (if (fx>= i alph) (huff-rebal freq alph k-sum lens)
-      (let ((f (i32-vec-ref freq i)))
-        (if (fx<= f 0)
-          (huff-init-lens freq (fx+ i 1) alph tot-lg k-sum lens)
-          (let* ((l0 (fx- tot-lg (fx- 63 (i64-clz f))))
-                 (l (cond ((fx< l0 1) 1) ((fx> l0 15) 15) (t l0))))
-            (huff-init-lens freq (fx+ i 1) alph tot-lg (fx+ k-sum (fxshl 1 (fx- 15 l))) (i32-vec-set lens i l)))))))
+  ;; Slot for the low five bytes of x, the only ones that count because the multiplier is a multiple of 2^24.
+  (defmacro enc-hash (x) `(enc-slot ,x 14923729446438436864))
 
-  ;; Finds symbol with smallest length < 15 (breaking ties by lowest freq) to increment when Kraft > 32768.
-  ;; Callers seed (best-l, best-f) = (14, 2^30), so l <= best-l alone enforces the length bound and
-  ;; skips the frequency load for every symbol that cannot win.
-  (def- huff-pick-inc ((freq &i32-vec) (lens &i32-vec) (i i64) (alph i64) (best-i i64) (best-l i64) (best-f i64)) -> i64
-    (if (fx>= i alph) best-i
-      (let ((l (i32-vec-ref lens i)))
-        (if (and (fx> l 0) (fx<= l best-l))
-          (let ((f (i32-vec-ref freq i)))
-            (if (or (fx< l best-l) (fx< f best-f))
-              (huff-pick-inc freq lens (fx+ i 1) alph i l f)
-              (huff-pick-inc freq lens (fx+ i 1) alph best-i best-l best-f)))
-          (huff-pick-inc freq lens (fx+ i 1) alph best-i best-l best-f)))))
+  ;; Enters positions i and i + 1 into the hash table.
+  (def- enc-enter! ((s str) (w !u8-vec) (i i64)) -> !u8-vec
+    (let ((x (bytes-u64-at s i)))
+      (u8-vec-set-u16 (u8-vec-set-u16 w (enc-hash x) i) (enc-hash (u64-shr x 8)) (fx+ i 1))))
 
-  ;; Finds symbol with largest length > 1 (breaking ties by highest freq) to decrement when Kraft < 32768.
-  ;; Callers seed (best-l, best-f) = (2, -1). The deficit test this once carried was redundant: every
-  ;; Kraft unit is a multiple of the largest length's unit, so a nonzero deficit always fits it.
-  (def- huff-pick-dec ((freq &i32-vec) (lens &i32-vec) (i i64) (alph i64) (best-i i64) (best-l i64) (best-f i64)) -> i64
-    (if (fx>= i alph) best-i
-      (let ((l (i32-vec-ref lens i)))
-        (if (fx>= l best-l)
-          (let ((f (i32-vec-ref freq i)))
-            (if (or (fx> l best-l) (fx> f best-f))
-              (huff-pick-dec freq lens (fx+ i 1) alph i l f)
-              (huff-pick-dec freq lens (fx+ i 1) alph best-i best-l best-f)))
-          (huff-pick-dec freq lens (fx+ i 1) alph best-i best-l best-f)))))
+  ;; End of the match at distance d whose bytes are known to agree up to b, at most end. Too close to the end of s
+  ;; for a full word, it compares the last eight bytes, some of them again. No match starts later than those.
+  (def- br-enc-match-end ((s str) (d i64) (b i64) (end i64)) -> i64
+    (let ((n8 (fx- (len s) 8)))
+      (if (fx> b n8)
+        (if (fx>= b end) end (br-enc-match-end s d n8 end))
+        (let ((x (u64-xor (bytes-u64-at s (fx- b d)) (bytes-u64-at s b))))
+          (if (u64= x 0)
+            (if (fx>= (fx+ b 8) end) end (br-enc-match-end s d (fx+ b 8) end))
+            (let* ((c (i64-ctz x)) (e (fx+ b (if (fixnump c) (fxshr c 3) 0)))) (if (fx< e end) e end)))))))
 
-  ;; Rebalances lens[0..alph) to exact Kraft sum 32768 (1 <= l <= 15).
-  (def- huff-rebal ((freq &i32-vec) (alph i64) (k-sum i64) (lens !i32-vec)) -> i32-vec
+  ;; Distance from ip to the position in hash slot value e if the four bytes there are x, those at ip, and else 0. An
+  ;; unused slot reads as position 0, and a position 65536 back as distance 65536.
+  (def- enc-cand ((s str) (x i64) (ip i64) (e i64)) -> i64
+    (let* ((d (fx+ (fxand (fx- (fx- ip 1) e) 65535) 1)) (ref (fx- ip d)))
+      (if (and (fx>= ref 0) (fx= (bytes-u32-at s ref) x) (fx<= d 65520)) d 0)))
+
+  ;; Finds the next match from ip on, at the last distance r0 one byte ahead, which is the cheapest to write, or else at
+  ;; the hash slot of ip. Leaves q | d << 32 for a match at q with distance d, or 0 past lim, which keeps q at least
+  ;; eight bytes from the end of s. Steps grow as misses add up.
+  (def- br-find! ((s str) (w !u8-vec) (ip i64) (lim i64) (skip i64) (r0 i64)) -> !u8-vec
+    (if (or (fx< ip 0) (fx> ip lim) (fx< (u8-vec-len w) 42608) (fx> lim (fx- (len s) 8)))
+      (u8-vec-set-u64 w 42592 0)
+      (let* ((x (bytes-u64-at s ip)) (h (enc-hash x))
+             (e (u8-vec-u16-at w h))
+             ((w1 !u8-vec) (u8-vec-set-u16 w h ip))
+             (rp (fx- (fx+ ip 1) r0)))
+        (if (and (fx>= rp 0) (fx= (bytes-u32-at s rp) (enc-lo32 (u64-shr x 8))))
+          (u8-vec-set-u64 w1 42592 (fxor (fx+ ip 1) (fxshl r0 32)))
+          (let ((d (enc-cand s (enc-lo32 x) ip e)))
+            (if (fx> d 0)
+              (u8-vec-set-u64 w1 42592 (fxor ip (fxshl d 32)))
+              (br-find! s w1 (fx+ ip (fxshr skip 7)) lim (fx+ skip 1) r0)))))))
+
+  ;; End of the match at q whose first four bytes are known to agree. Most end within the word compared in place.
+  (defmacro enc-extend (s d q end)
+    `(if (fx> (fx+ ,q 12) (len ,s)) (br-enc-match-end ,s ,d (fx+ ,q 4) ,end)
+       (let ((x# (u64-xor (bytes-u64-at ,s (fx- (fx+ ,q 4) ,d)) (bytes-u64-at ,s (fx+ ,q 4)))))
+         (if (u64= x# 0) (br-enc-match-end ,s ,d (fx+ ,q 12) ,end)
+           (let* ((c# (i64-ctz x#)) (e# (fx+ (fx+ ,q 4) (if (fixnump c#) (fxshr c# 3) 0))))
+             (if (fx< e# ,end) e# ,end))))))
+
+  ;; How many bytes, up to four, the match at q can start earlier without passing an.
+  (def- br-enc-back ((s str) (q i64) (ref i64) (an i64)) -> i64
+    (if (fx< ref 4)
+      0
+      (let* ((x (fxxor (bytes-u32-at s (fx- q 4)) (bytes-u32-at s (fx- ref 4))))
+             (k (fxshr (fx- (i64-clz x) 32) 3))
+             (m (fx- q an)))
+        (cond
+          ((fx< k 4) (if (fx< k m) k m))
+          ((fx< m 4) m)
+          (t 4)))))
+
+  ;; Copies s[p..le) to w[lp..], seven bytes at a time because a 56-bit value is never boxed. The next run overwrites
+  ;; bytes stored past the end.
+  (def- br-lits! ((s str) (w !u8-vec) (lp i64) (p i64) (le i64)) -> !u8-vec
     (cond
-      ((fx= k-sum 32768) lens)
-      ((fx> k-sum 32768)
-       (let* ((idx (huff-pick-inc freq lens 0 alph -1 14 1073741824))
-              (nl (fx+ (i32-vec-ref lens idx) 1)))
-         (huff-rebal freq alph (fx- k-sum (fxshl 1 (fx- 15 nl))) (i32-vec-set lens idx nl))))
-      (t
-       (let* ((idx (huff-pick-dec freq lens 0 alph -1 2 -1))
-              (ol (i32-vec-ref lens idx)))
-         (huff-rebal freq alph (fx+ k-sum (fxshl 1 (fx- 15 ol))) (i32-vec-set lens idx (fx- ol 1)))))))
+      ((fx<= p (fx- (len s) 8))
+       (let* ((m (u64-and (bytes-u64-at s p) 72057594037927935))
+              ((w1 !u8-vec) (u8-vec-set-u64 w lp (if (fixnump m) m 0))))
+         (if (fx>= (fx+ p 7) le) w1 (br-lits! s w1 (fx+ lp 7) (fx+ p 7) le))))
+      ((fx>= p le) w)
+      (t (br-lits! s (u8-vec-set w lp (byte s p)) (fx+ lp 1) (fx+ p 1) le))))
 
-  ;; Counts frequencies sum and active symbols; returns (tot << 16) | nsym.
-  (def- huff-freq-stats ((freq &i32-vec) (i i64) (alph i64) (tot i64) (ns i64)) -> i64
-    (if (fx>= i alph) (fxor (fxshl tot 16) ns)
-      (let ((f (i32-vec-ref freq i)))
-        (huff-freq-stats freq (fx+ i 1) alph (fx+ tot f) (if (fx> f 0) (fx+ ns 1) ns)))))
+  ;; Parses greedily from an on, one record ll | (ml - 1) << 16 | d << 32 per match, with the literals going to lp.
+  ;; The last record is the length of the literal tail, and cp | lp << 32 is left as the result.
+  ;; The match found at q is the latest one, and need not be the longest. Any longer one has the same eight bytes
+  ;; around the end e0 of this one, so those bytes have a hash slot as well, and its position is tried from q on.
+  ;; Without this, periodic data can stay on short matches for good. The choice is packed as m = end | d << 32, so that
+  ;; it depends on a predictable branch and the next round need not wait for the lookup.
+  (def- br-scan! ((s str) (w !u8-vec) (an i64) (lim i64) (mend i64) (cp i64) (lp i64) (r0 i64)) -> !u8-vec
+    (let* (((w0 !u8-vec) (br-find! s w an lim 128 r0))
+           (q (enc-u32 w0 42592)) (d0 (enc-u32 w0 42596)))
+      (if (fx= d0 0)
+        (u8-vec-set-u64 (u8-vec-set-u64 w0 cp (fx- mend an)) 42592 (fxor cp (fxshl lp 32)))
+        (let* ((e0 (enc-extend s d0 q mend)) (m0 (fxor e0 (fxshl d0 32)))
+               (z (fx- (if (fx< e0 lim) e0 lim) 4)) (x (bytes-u64-at s z)) (h (enc-slot x 11400714785074694791))
+               (d1 (fx+ (fxand (fx- (fx- z 1) (u8-vec-u16-at w0 h)) 65535) 1)) (ref (fx- z d1))
+               (m (if (and (fx>= q d1) (fx>= ref 0) (fx<= d1 65520) (u64= (bytes-u64-at s ref) x))
+                    (let ((e1 (br-enc-match-end s d1 q mend))) (if (fx> e1 e0) (fxor e1 (fxshl d1 32)) m0))
+                    m0))
+               (me (fxand m 4294967295)) (d (fxshr m 32))
+               (q1 (fx- q (br-enc-back s q (fx- q d) an))) (ll (fx- q1 an))
+               ((w1 !u8-vec) (br-lits! s (u8-vec-set-u16 w0 h z) lp an q1))
+               ((w2 !u8-vec) (u8-vec-set-u64 w1 cp (fxor ll (fxor (fxshl (fx- (fx- me q1) 1) 16) (fxshl d 32)))))
+               ((w3 !u8-vec) (if (fx> me lim) w2 (enc-enter! s (enc-enter! s w2 (fx+ q 1)) (fx- me 2)))))
+          (br-scan! s w3 me lim mend (fx+ cp 16) (fx+ lp ll) d)))))
 
-  ;; Finds first or second active symbol in freq[i..alph).
-  (def- huff-next-sym ((freq &i32-vec) (i i64) (alph i64)) -> i64
+  ;; Entry for a length with code c and the nb extra bits val. The insert part of its command symbol is in bits 0..8,
+  ;; the copy part (for copy code c + 2) in 9..17, nb in 18..22, and val from 23 on.
+  (defmacro enc-len-entry (c nb val)
+    `(let* ((c# ,c) (k# (fx+ c# 2)))
+       (fxor (fxor (fxshl (fxshr c# 3) 7) (fxshl (fxand c# 7) 3))
+             (fxor (fxshl (fxor (fxand k# 7) (if (fx< k# 16) (fx+ 128 (fxshl (fxshr k# 3) 6)) 384)) 9)
+                   (fxor (fxshl ,nb 18) (fxshl ,val 23))))))
+
+  ;; The entries of lengths 0..65 as a compile-time table of u32s.
+  (defmacro mk-len-lut ()
+    (let ((go (lambda (self x sb)
+                (if (fx>= x 66) (strbuf-to-str sb)
+                  (let* ((y (fx- x 2)) (nb (fx- 62 (i64-clz (if (fx< y 2) 2 y)))) (q (fxshr y nb)))
+                    (self self (fx+ x 1)
+                          (strbuf-push-u32! sb (enc-len-entry (fx+ (fx+ (fxshl nb 1) q) 2)
+                                                              nb (fx- y (fxshl q nb))))))))))
+      (go go 0 (strbuf-new 264))))
+
+  ;; Walks from code c, which starts at length base, to the code of length x. The letters are the extra bit counts of
+  ;; the 24 codes, except that copy code 23 has 24 extra bits where insert code 21 has 12.
+  (def- enc-len-walk ((x i64) (cpy bool) (c i64) (base i64)) -> i64
+    (let* ((nb (if (and cpy (fx= c 21)) 24 (fx- (byte "AAAAAABBCCDDEEFFGHIJKMOY" c) 65)))
+           (next (fx+ base (fxshl 1 nb))))
+      (if (fx< x next) (enc-len-entry c nb (fx- x base)) (enc-len-walk x cpy (fx+ c 1) next))))
+
+  ;; Entry of insert length x, or of copy length x + 4 when cpy. Both kinds follow one table up to 2113.
+  (def- enc-len ((x i64) (cpy bool)) -> i64
+    (if (fx< x 66) (bytes-u32-at (mk-len-lut) (fxshl x 2)) (enc-len-walk x cpy 14 66)))
+
+  ;; Command symbol for insert entry xi and copy entry xc. The parts add up, except that insert codes from 16 on use a
+  ;; row of the RFC's table that is out of step in two of its three columns.
+  (def- enc-sym ((xi i64) (xc i64)) -> i64
+    (let ((y (fx+ (fxand xi 511) (fxand (fxshr xc 9) 511))))
+      (if (and (fx>= (fxand xi 511) 256) (fx< y 512)) (fx+ y (fxand (fx- y 320) -64)) y)))
+
+  ;; Stores record cp as sym | dcode << 10 | dextra << 16 | ll << 32 (dt is dcode | dextra << 6), followed by the
+  ;; extra bits of xi and xc as nx | extra << 6. Counts sym.
+  (def- enc-rec! ((w !u8-vec) (cp i64) (sym i64) (dt i64) (ll i64) (xi i64) (xc i64)) -> !u8-vec
+    (let* ((ni (fxand (fxshr xi 18) 31))
+           ((w1 !u8-vec) (u8-vec-set-u64 w cp (fxor (fxor sym (fxshl dt 10)) (fxshl ll 32))))
+           ((w2 !u8-vec) (u8-vec-set-u64 w1 (fx+ cp 8) (fxor (fx+ ni (fxand (fxshr xc 18) 31))
+                                                             (fxshl (fxor (fxshr xi 23) (fxshl (fxshr xc 23) ni)) 6)))))
+      (enc-inc! w2 (fx+ 256 sym))))
+
+  ;; Turns the match records cp..ce into symbols, counts them, and moves the ring, whose first entry is r0. Distance
+  ;; code 15 is never used, so it stands for no distance and costs nothing.
+  (def- br-code! ((w !u8-vec) (cp i64) (ce i64) (r0 i64)) -> !u8-vec
+    (if (fx>= cp ce) (u8-vec-set-u32 w 42560 r0)
+      (let* ((a (enc-u32 w cp)) (d (enc-u32 w (fx+ cp 4))) (ll (fxand a 65535))
+             (xi (enc-len ll nil)) (xc (enc-len (fx- (fxshr a 16) 3) t)) (sy (enc-sym xi xc)))
+        (cond
+          ((not (fx= d r0))
+           (let* ((r1 (enc-u32 w 42564)) (r2 (enc-u32 w 42568)) (r3 (enc-u32 w 42572))
+                  (d3 (fx+ d 3)) (nb (fx- 62 (i64-clz d3)))
+                  (dt (cond ((fx= d r1) 1) ((fx= d r2) 2) ((fx= d r3) 3)
+                            (t (fxor (fx+ (fx+ 12 (fxshl nb 1)) (fxshr d3 nb))
+                                     (fxshl (fxand d3 (fx- (fxshl 1 nb) 1)) 6)))))
+                  ((w1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 w 42564 r0) 42568 r1) 42572 r2))
+                  ((w2 !u8-vec) (enc-rec! w1 cp sy dt ll xi xc)))
+             (br-code! (enc-inc! w2 (fx+ 960 (fxand dt 63))) (fx+ cp 16) ce d)))
+          ;; symbols 0..127 repeat the last distance without a distance code
+          ((fx< sy 256) (br-code! (enc-rec! w cp (fx- sy 128) 15 ll xi xc) (fx+ cp 16) ce r0))
+          (t (let (((w1 !u8-vec) (enc-rec! w cp sy 0 ll xi xc)))
+               (br-code! (enc-inc! w1 960) (fx+ cp 16) ce r0)))))))
+
+  ;; Adds the literal tail as a command without a distance, and a closing record that writes nothing, because its
+  ;; symbol 719 is the slot of distance code 15.
+  (def- br-code-tail! ((w !u8-vec) (cp i64) (ll i64)) -> !u8-vec
+    (if (fx= ll 0) (u8-vec-set-u64 (u8-vec-set-u64 w cp 16079) (fx+ cp 8) 0)
+      (let* ((xi (enc-len ll nil)) (sy (enc-sym xi 65536)))
+        (br-code-tail! (enc-rec! w cp (if (fx< sy 256) (fx- sy 128) sy) 15 ll xi 65536) (fx+ cp 16) 0))))
+
+  ;; Counts the literals w[p..le).
+  (def- br-count! ((w !u8-vec) (p i64) (le i64)) -> !u8-vec
+    (if (fx>= p le) w
+      (let ((b (u8-vec-ref w p))) (br-count! (enc-inc! w b) (fx+ p 1) le))))
+
+  ;; Collects max(count, least) << 10 | symbol for the used symbols off + sym as leaves up to le.
+  (def- huff-leaves! ((w !u8-vec) (off i64) (sym i64) (alph i64) (least i64) (le i64)) -> !u8-vec
+    (if (fx>= sym alph) (u8-vec-set-u32 w 42496 le)
+      (let ((f (enc-at w (fx+ off sym))))
+        (if (fx= f 0) (huff-leaves! w off (fx+ sym 1) alph least le)
+          (huff-leaves! (u8-vec-set-u32 w le (fxor (fxshl (if (fx< f least) least f) 10) sym))
+                        off (fx+ sym 1) alph least (fx+ le 4))))))
+
+  ;; Moves larger leaves up by gap, from j down, and puts key in the hole.
+  (def- huff-sift! ((w !u8-vec) (j i64) (gap i64) (key i64)) -> !u8-vec
+    (let ((p (fx- j gap)))
+      (if (and (fx>= p 36864) (fx> (enc-u32 w p) key))
+        (huff-sift! (u8-vec-set-u32 w j (enc-u32 w p)) p gap key)
+        (u8-vec-set-u32 w j key))))
+
+  ;; Shell sort of the leaves up to le with gaps of 121, 40, 13, 4 and 1.
+  (def- huff-sort! ((w !u8-vec) (i i64) (le i64) (gap i64)) -> !u8-vec
     (cond
-      ((fx>= i alph) 0)
-      ((fx> (i32-vec-ref freq i) 0) i)
-      (t (huff-next-sym freq (fx+ i 1) alph))))
+      ((fx< i le) (let ((key (enc-u32 w i))) (huff-sort! (huff-sift! w i gap key) (fx+ i 4) le gap)))
+      ((fx> gap 4) (huff-sort! w 36864 le (fxshl (fx/ gap 12) 2)))
+      (t w)))
 
-  ;; Assigns canonical bit-reversed codes packed as (rev-code | (len << 16)) into codes[0..alph).
-  (def- huff-assign-codes ((lens &i32-vec) (i i64) (alph i64) (nc !i32-vec) (codes !i32-vec)) -> i32-vec
-    (if (fx>= i alph) codes
-      (let ((l (i32-vec-ref lens i)))
-        (if (fx= l 0)
-          (huff-assign-codes lens (fx+ i 1) alph nc codes)
-          (let* ((c (i32-vec-ref nc l))
-                 (rc (rev-bits-loop c l 0)))
-            (huff-assign-codes lens (fx+ i 1) alph (i32-vec-set nc l (fx+ c 1))
-                               (i32-vec-set codes i (fxor rc (fxshl l 16)))))))))
+  ;; Joins the two lightest nodes until one is left. They come from the sorted leaves at i or the inner nodes at j,
+  ;; which are made in order of weight at nx. acc is the first of a pair. A joined node trades its weight for its
+  ;; parent.
+  (def- huff-join! ((w !u8-vec) (i i64) (j i64) (nx i64) (le i64) (acc i64)) -> !u8-vec
+    (if (fx>= nx (fx- (fxshl le 1) 36868)) w
+      (let* ((a (if (fx< i le) (enc-u32 w i) 4294967295))
+             (b (if (fx< j nx) (enc-u32 w j) 4294967295))
+             (leaf (fx<= a b)) (v (if leaf a b))
+             ((w1 !u8-vec) (u8-vec-set-u32 w (if leaf i j) (fxor (fxand v 1023) (fxshl nx 10))))
+             (i1 (if leaf (fx+ i 4) i)) (j1 (if leaf j (fx+ j 4)))
+             (sum (fx+ acc (fxand v -1024))))
+        (if (fx= acc 0)
+          (huff-join! w1 i1 j1 nx le sum)
+          (huff-join! (u8-vec-set-u32 w1 nx sum) i1 j1 (fx+ nx 4) le 0)))))
 
-  ;; Computes starting canonical code per bit length 1..15 into nc[1..15].
-  (def- huff-start-codes ((cnt &i32-vec) (l i64) (code i64) (nc !i32-vec)) -> !i32-vec
-    (if (fx> l 15) nc
-      (let ((c (i32-vec-ref cnt l)))
-        (huff-start-codes cnt (fx+ l 1) (fxshl (fx+ code c) 1) (i32-vec-set nc l code)))))
+  ;; Trades the parents of the inner nodes from i down to le for depths.
+  (def- huff-depths! ((w !u8-vec) (i i64) (le i64)) -> !u8-vec
+    (if (fx< i le) w
+      (huff-depths! (u8-vec-set-u32 w i (fx+ (enc-u32 w (fxshr (enc-u32 w i) 10)) 1)) (fx- i 4) le)))
 
-  ;; Emits lens[0..alph) using the uniform 4-bit code-length tree, stopping immediately when space hits 0.
-  (def- huff-emit-lens ((lens &i32-vec) (i i64) (alph i64) (space i64) (buf !u8-vec)) -> !u8-vec
-    (if (or (fx>= i alph) (fx<= space 0)) buf
-      (let* ((l (i32-vec-ref lens i))
-             (r4 (fx- (byte "AIEMCKGOBJFNDLHP" l) 65))
-             (ns (if (fx> l 0) (fx- space (fxshl 1 (fx- 15 l))) space)))
-        (huff-emit-lens lens (fx+ i 1) alph ns (enc-bw-put! buf r4 4)))))
+  ;; Moves the leaf depths to the symbol slots. The longest codes come first, so the room left after the last leaf of
+  ;; a length is where its canonical codes start, as a 15-bit value.
+  (def- huff-lens! ((w !u8-vec) (off i64) (i i64) (le i64) (room i64)) -> !u8-vec
+    (if (fx>= i le) w
+      (let* ((v (enc-u32 w i)) (l (fx+ (enc-u32 w (fxshr v 10)) 1)) (r (fx- room (fxshl 1 (fx- 15 l)))))
+        (huff-lens! (u8-vec-set-u32 (enc-set! w (fx+ off (fxand v 1023)) l) (fx+ 42496 (fxshl l 2)) r)
+                    off (fx+ i 4) le r))))
 
-  ;; Builds canonical Huffman (codes . lens) for freq[0..alph) (lens empty when nsym <= 2).
-  (def- enc-build-huff ((freq &i32-vec) (alph i64)) -> (pair i32-vec i32-vec)
-    (let* ((st (huff-freq-stats freq 0 alph 0 0))
-           (tot (fxshr st 16)) (ns (fxand st 65535)))
+  ;; Writes z code lengths of zero, runs of three or more as base-8 digits of code length symbol 17, top digit first.
+  (def- enc-zeros! ((w !u8-vec) (z i64)) -> !u8-vec
+    (cond
+      ((fx<= z 0) w)
+      ((fx< z 3) (enc-zeros! (enc-put! w 2 4) (fx- z 1)))
+      (t (let ((q (fx- z 3)))
+           (enc-put! (enc-zeros! w (if (fx< q 8) 0 (fx+ (fxshr q 3) 2))) (fxor 4 (fxshl (fxand q 7) 3)) 6)))))
+
+  ;; Writes the code lengths of symbols i..end after z zeros, and trades each for its bit-reversed canonical code. The
+  ;; string has the fixed code for lengths 0..15, as 35 + (its length - 3) * 32 + (its bits ^ 31).
+  (def- huff-codes! ((w !u8-vec) (i i64) (end i64) (z i64)) -> !u8-vec
+    (if (fx>= i end) w
+      (let ((l (enc-at w i)))
+        (if (fx= l 0) (huff-codes! w (fx+ i 1) end (fx+ z 1))
+          (let* ((k (fx- (byte "`wg{X\\TaYB]U_ksc" (fxand l 15)) 35))
+                 ((w1 !u8-vec) (enc-put! (enc-zeros! w z) (fxxor (fxand k 31) 31) (fx+ 3 (fxshr k 5))))
+                 (np (fx+ 42496 (fxshl l 2))) (c (enc-u32 w1 np))
+                 ((w2 !u8-vec) (u8-vec-set-u32 w1 np (fx+ c (fxshl 1 (fx- 15 l))))))
+            (huff-codes! (enc-set! w2 i (fxor (rev-bits-loop c 15 0) (fxshl l 16))) (fx+ i 1) end 0))))))
+
+  ;; Builds and writes the prefix code of the alph symbols from off on, whose numbers take abits bits. Raises the least
+  ;; count until no code is longer than 15 bits.
+  (def- enc-tree! ((w !u8-vec) (off i64) (alph i64) (abits i64) (least i64)) -> !u8-vec
+    (let* (((w0 !u8-vec) (huff-leaves! w off 0 alph least 36864))
+           (le (enc-u32 w0 42496)) (st (enc-u32 w0 42600)) (end (fx+ off alph)))
+      (if (fx<= le 36868)
+        ;; a lone symbol, or symbol 0 when none is used, takes no bits
+        (let ((a (if (fx= le 36864) 0 (fxand (enc-u32 w0 36864) 1023))))
+          (enc-put! (enc-set! w0 (fx+ off a) 0) (fxor 1 (fxshl a 4)) (fx+ 4 abits)))
+        (let* (((w1 !u8-vec) (huff-join! (huff-sort! w0 36864 le 484) 36864 le le le 0))
+               (root (fx- (fxshl le 1) 36872))
+               ((w2 !u8-vec) (huff-depths! (u8-vec-set-u32 w1 root 0) (fx- root 4) le)))
+          (if (fx> (enc-u32 w2 (fxshr (enc-u32 w2 36864) 10)) 14)
+            (enc-tree! w2 off alph abits (fxshl least 1))
+            (let (((w3 !u8-vec) (huff-lens! w2 off 36864 le 32768)))
+              (if (fx> le 36872)
+                ;; the constant is the fixed code for code lengths: 3 bits for 9 and 17, 5 for 1..3 and 13..15, else 4
+                (huff-codes! (enc-put! w3 1125717712928764 50) off end 0)
+                ;; two symbols take a simple code, written over the lengths that huff-codes! puts out
+                (let* ((a (fxand (enc-u32 w3 36864) 1023)) (b (fxand (enc-u32 w3 36868) 1023))
+                       ((w4 !u8-vec) (huff-codes! w3 off end 0)))
+                  (enc-put! (u8-vec-set-u32 w4 42600 st) (fxor 5 (fxor (fxshl a 4) (fxshl b (fx+ 4 abits))))
+                            (fx+ 4 (fxshl abits 1)))))))))))
+
+  ;; Writes records cp..ce with the literals from lp on. Each step writes up to three of the literals lp..le of record
+  ;; cp, then its distance and the command of the next record. Before it could overwrite literals that are still to
+  ;; come, it gives up with a state that no output reaches. The rare path has no calls either, since they would slow
+  ;; down the whole loop.
+  (def- br-emit! ((w !u8-vec) (lp i64) (le i64) (cp i64) (ce i64) (op i64) (bb i64) (bc i64)) -> !u8-vec
+    (if (fx> op (fx- lp 16)) (u8-vec-set-u32 w 42600 2147483648)
+      (let* ((r (fx- le lp)) (x (enc-u32 w lp))
+             (t0 (enc-at w (fxand x 255))) (t1 (enc-at w (fxand (fxshr x 8) 255)))
+             (t2 (enc-at w (fxand (fxshr x 16) 255)))
+             (e0 (if (fx< r 1) 0 t0)) (e1 (if (fx< r 2) 0 t1)) (e2 (if (fx< r 3) 0 t2))
+             (l0 (fxshr e0 16)) (l1 (fxshr e1 16))
+             (v0 (fxor (fxand e0 65535) (fxshl (fxor (fxand e1 65535) (fxshl (fxand e2 65535) l1)) l0)))
+             (b0 (fxor bb (fxshl v0 bc))) (c0 (fx+ (fx+ bc l0) (fx+ l1 (fxshr e2 16))))
+             ((w0 !u8-vec) (u8-vec-set-u64 w op b0))
+             (op1 (fx+ op (fxshr c0 3))) (bb1 (fxshr b0 (fxand c0 56))) (bc1 (fxand c0 7)))
+        (cond
+          ((fx> r 3) (br-emit! w0 (fx+ lp 3) le cp ce op1 bb1 bc1))
+          ((fx>= cp ce) (u8-vec-set-u32 w0 42600 (fxor (fxshl op1 10) (fxor (fxshl bb1 3) bc1))))
+          (t
+           (let* ((y (enc-u32 w0 cp)) (dc (fxand (fxshr y 10) 63))
+                  (de (enc-at w0 (fx+ 960 dc))) (dl (fxshr de 16))
+                  (k (fx- (fxshr dc 1) 7)) (nb (if (fx< k 0) 0 k))
+                  (ae (enc-at w0 (fx+ 256 (fxand (enc-u32 w0 (fx+ cp 16)) 1023))))
+                  (v1 (fxor (fxand de 65535) (fxshl (fxor (fxshr y 16) (fxshl (fxand ae 65535) nb)) dl)))
+                  (n1 (fx+ (fx+ dl nb) (fxshr ae 16)))
+                  (m (u64-and (u8-vec-u64-at w0 (fx+ cp 24)) 1152921504606846975)) (xx (if (fixnump m) m 0))
+                  (nx (fxand xx 63)) (le1 (fx+ le (enc-u32 w0 (fx+ cp 20)))))
+             (if (fx<= nx 8)
+               (let* ((b2 (fxor bb1 (fxshl (fxor v1 (fxshl (fxshr xx 6) n1)) bc1))) (c2 (fx+ (fx+ bc1 n1) nx)))
+                 (br-emit! (u8-vec-set-u64 w0 op1 b2) le le1 (fx+ cp 16) ce
+                           (fx+ op1 (fxshr c2 3)) (fxshr b2 (fxand c2 56)) (fxand c2 7)))
+               ;; longer extra fields take a store of their own
+               (let* ((b2 (fxor bb1 (fxshl v1 bc1))) (c2 (fx+ bc1 n1)) (op2 (fx+ op1 (fxshr c2 3)))
+                      (b3 (fxor (fxshr b2 (fxand c2 56)) (fxshl (fxshr xx 6) (fxand c2 7)))) (c3 (fx+ (fxand c2 7) nx)))
+                 (br-emit! (u8-vec-set-u64 (u8-vec-set-u64 w0 op1 b2) op2 b3) le le1 (fx+ cp 16) ce
+                           (fx+ op2 (fxshr c3 3)) (fxshr b3 (fxand c3 56)) (fxand c3 7))))))))))
+
+  ;; Counts k bytes of s from p on in runs of 16, and leaves the number of equal pairs among them as the result. The
+  ;; gaps between runs average gap bytes and shrink from one to the next, so that they cannot keep in step with
+  ;; records of a fixed size. The few counts stay in the slots, where they hardly change the literal code.
+  (def- br-sample! ((s str) (w !u8-vec) (p i64) (k i64) (gap i64) (pairs i64)) -> !u8-vec
+    (if (fx<= k 0) (u8-vec-set-u32 w 42592 pairs)
+      (let* ((b (byte s p)) (c (enc-at w b)) (k1 (fx- k 1))
+             (skip (if (fx= (fxand k1 15) 0) (fxshr (fx* gap (fx+ k1 1536)) 11) 0)))
+        (br-sample! s (enc-inc! w b) (fx+ (fx+ p 1) skip) k1 gap (fx+ pairs c)))))
+
+  ;; Moves the nl literals from the start of the output to lp.
+  (def- br-move! ((w !u8-vec) (lp i64) (nl i64)) -> !u8-vec (u8-vec-copy w lp w 42608 nl))
+
+  ;; Writes s[pos..mend), at least 24 bytes, as a compressed meta-block. The writer state and the ring stay as they
+  ;; were when that would save nothing.
+  (def- br-enc-block! ((s str) (pos i64) (mend i64) (cb i64) (w !u8-vec)) -> !u8-vec
+    (let* ((n (len s)) (l0 (fx- mend 5)) (l1 (fx- n 9)) (lim (if (fx< l0 l1) l0 l1)) (mlen (fx- mend pos))
+           (st0 (enc-u32 w 42600)) (r0 (enc-u32 w 42560)) (c0 (fx+ cb 16))
+           ((w1 !u8-vec) (br-scan! s (u8-vec-fill (u8-vec-copy w 42576 w 42560 16) 32768 4096 0)
+                                   pos lim mend c0 42608 r0))
+           (cp (enc-u32 w1 42592)) (lp (enc-u32 w1 42596)) (tail (enc-u32 w1 cp))
+           (nl (fx- (fx+ lp tail) 42608)) (plain (fx<= (fx- mlen nl) (fxshr mlen 8)))
+           (k (if (fx< mlen 1024) mlen 1024))
+           ((w2 !u8-vec) (if plain (br-sample! s w1 pos k (fxshr (fx- mlen k) 6) 0) w1)))
+      ;; next to no matches, and hardly more equal pairs in a sample of k bytes than the k * k / 512 of random data
+      (if (and plain (fx<= (fx* (enc-u32 w2 42592) 448) (fx* k k))) w2
+        (let* ((lit (fx- (fx- cb 4) nl))
+               ((w3 !u8-vec) (br-code! (br-lits! s w2 lp (fx- mend tail) mend) c0 cp r0))
+               ((w4 !u8-vec) (br-move! (br-count! (br-code-tail! w3 cp tail) 42608 (fx+ 42608 nl)) lit nl))
+               ;; ISLAST, MLEN - 1 in 16 bits, and zeros for one block type and one tree of each kind
+               ((w5 !u8-vec) (enc-put! w4 (if (fx= mend n) (fxor 1 (fxshl (fx- mlen 1) 4)) (fxshl (fx- mlen 1) 3)) 33))
+               ((w6 !u8-vec) (enc-tree! (enc-tree! (enc-tree! w5 0 256 8 1) 256 704 10 1) 960 64 6 1))
+               (st (enc-u32 w6 42600))
+               ((w7 !u8-vec) (br-emit! w6 lit lit cb (if (fx= tail 0) cp (fx+ cp 16))
+                                       (fxshr st 10) (fxand (fxshr st 3) 127) (fxand st 7))))
+          (if (fx>= (fxshr (enc-u32 w7 42600) 10) (fx+ 42608 mlen))
+            (u8-vec-set-u32 (u8-vec-copy w7 42560 w7 42576 16) 42600 st0)
+            w7)))))
+
+  ;; Appends the output bytes w[i..e) to acc.
+  (def- enc-flush! ((w &u8-vec) (i i64) (e i64) (acc !strbuf)) -> !strbuf
+    (cond
+      ((fx<= (fx+ i 4) e) (enc-flush! w (fx+ i 4) e (strbuf-push-u32! acc (enc-u32 w i))))
+      ((fx< i e) (enc-flush! w (fx+ i 1) e (strbuf-push-byte! acc (u8-vec-ref w i))))
+      (t acc)))
+
+  ;; Appends s[pos..] to acc in meta-blocks of up to 65536 bytes. One that would not shrink is stored, and because a
+  ;; stored meta-block cannot be the last one, an empty last block follows it at the end.
+  (def- br-enc-metas! ((s str) (pos i64) (cb i64) (w !u8-vec) (acc !strbuf)) -> !strbuf
+    (let* ((n (len s)) (e (fx+ pos 65536)) (mend (if (fx< e n) e n)) (last? (fx= mend n)) (mlen (fx- mend pos))
+           (st0 (enc-u32 w 42600))
+           ((w1 !u8-vec) (if (fx< mlen 24) w (br-enc-block! s pos mend cb w)))
+           (raw (fx= (enc-u32 w1 42600) st0))
+           ((w2 !u8-vec) (if raw (enc-put! w1 (fxor (fxshl (fx- mlen 1) 3) 524288) 20) w1))
+           (pad (fxand (fx- 0 (enc-u32 w2 42600)) 7))
+           ((w3 !u8-vec) (if (or raw last?) (enc-put! w2 0 pad) w2))
+           (st (enc-u32 w3 42600))
+           ((a1 !strbuf) (enc-flush! w3 42608 (fxshr st 10) acc))
+           ((a2 !strbuf) (if raw (strbuf-push-slice! a1 s pos mend) a1)))
       (cond
-        ((fx<= ns 1) (cons (i32-vec-make alph 0) (i32-vec-make 0 0)))
-        ((fx= ns 2)
-         (let* ((s0 (huff-next-sym freq 0 alph))
-                (s1 (huff-next-sym freq (fx+ s0 1) alph))
-                ((cd !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make alph 0) s0 65536) s1 65537)))
-           (cons cd (i32-vec-make 0 0))))
-        (t
-         (let* ((tlg (fx- 63 (i64-clz tot)))
-                (lens (huff-init-lens freq 0 alph (fx+ tlg 1) 0 (i32-vec-make alph 0)))
-                (cnt (count-lens lens 0 alph (i32-vec-make 16 0)))
-                ((nc !i32-vec) (huff-start-codes cnt 1 0 (i32-vec-make 16 0))))
-           (cons (huff-assign-codes lens 0 alph nc (i32-vec-make alph 0)) lens))))))
+        ((not last?) (br-enc-metas! s mend cb (u8-vec-set-u32 w3 42600 (fxor 43630592 (fxand st 1023))) a2))
+        (raw (strbuf-push-byte! a2 3))
+        (t a2))))
 
-  ;; Writes RFC 7932 prefix code header for freq[0..alph) and prebuilt lens directly into unique !u8-vec buf.
-  (def- enc-emit-prefix-code! ((freq &i32-vec) (lens &i32-vec) (alph i64) (abits i64) (buf !u8-vec)) -> !u8-vec
-    (if (fx> (i32-vec-len lens) 0)
-      (let (((b1 !u8-vec) (enc-bw-put! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 0 2) 1365 12) 4 6) 87381 18)))
-        (huff-emit-lens lens 0 alph 32768 b1))
-      (let* ((ns (fxand (huff-freq-stats freq 0 alph 0 0) 65535))
-             (s0 (if (fx= ns 0) 0 (huff-next-sym freq 0 alph))))
-        (if (fx<= ns 1)
-          (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 1 2) 0 2) s0 abits)
-          (let ((s1 (huff-next-sym freq (fx+ s0 1) alph)))
-            (enc-bw-put! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 1 2) 1 2) s0 abits) s1 abits))))))
+  ;; Encodes s, at least 24 bytes, in one workspace. It starts with the ring (4, 11, 15, 16), a blank record without a
+  ;; distance, and the one 0 bit that stands for WBITS = 16. The output has 10 KB more than the block needs, as
+  ;; literals that come first and are rare later on take more than eight bits each, up to 4.3 KB extra in all.
+  (def- br-enc-run ((s str) (n i64)) -> str
+    (let* ((m (if (fx< n 65536) n 65536)) (cb (fx+ 53296 (fxand m -8)))
+           ((w0 !u8-vec) (u8-vec-make (fx+ cb (fx+ (fxshl m 2) 64)) 0))
+           ((w1 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 w0 42560 47244640260) 42568 68719476751))
+           ((w2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 w1 cb 15360) 42600 43630593)))
+      (strbuf-to-str (br-enc-metas! s 0 cb w2 (strbuf-new (fx+ 64 (fx+ n (fxshr n 14))))))))
 
-  ;; Extends Brotli match forward from s[a..] and s[b..] up to end.
-  (def- br-enc-match-end ((s str) (a i64) (b i64) (end i64)) -> i64
-    (cond
-      ((fx<= (fx+ b 8) end)
-       (let ((x (u64-xor (bytes-u64-at s a) (bytes-u64-at s b))))
-         (if (u64= x 0)
-           (br-enc-match-end s (fx+ a 8) (fx+ b 8) end)
-           (fx+ b (let ((c (i64-ctz x))) (if (fixnump c) (fxshr c 3) 0))))))
-      ((and (fx< b end) (fx= (byte s a) (byte s b)))
-       (br-enc-match-end s (fx+ a 1) (fx+ b 1) end))
-      (t b)))
-
-  ;; Increments literal byte frequencies for s[p..end) in fl[0..256).
-  (def- br-count-lits! ((s str) (p i64) (end i64) (fl !i32-vec)) -> !i32-vec
-    (if (fx>= p end) fl
-      (let ((b (byte s p)))
-        (br-count-lits! s (fx+ p 1) end (i32-vec-set fl b (fx+ (i32-vec-ref fl b) 1))))))
-
-  ;; Greedy LZ77 scanner for one <= 65536 B Brotli meta-block s[mstart..mend), recording commands & updating histograms.
-  ;; cmds layout: 4 i32s per command [anchor, ins-len, cpy-len, dpacked (-1 if trailing/implicit-d0, else dcode|eb<<8|ev<<16)].
-  ;; Final 5 slots of cmds hold [ncmd, r0, r1, r2, r3]. ip only moves forward and htab is fresh
-  ;; per meta-block, so any nonzero entry names an earlier position.
-  (def- br-lz77-scan ((s str) (ip i64) (anchor i64) (mend i64) (slim i64) (snb i64)
-                      (r0 i64) (r1 i64) (r2 i64) (r3 i64) (htab !i32-vec)
-                      (cmds !i32-vec) (ncmd i64) (fl !i32-vec) (fi !i32-vec) (fd !i32-vec))
-      -> (pair (pair i32-vec i32-vec) (pair i32-vec i32-vec))
-    (if (fx> ip slim)
-      (let* ((ll (fx- mend anchor))
-             (u (i32-vec-len cmds)))
-        (if (fx= ll 0)
-          (let (((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds (fx- u 5) ncmd)
-                                                                                   (fx- u 4) r0) (fx- u 3) r1)
-                                                          (fx- u 2) r2) (fx- u 1) r3)))
-            (cons (cons cm1 fl) (cons fi fd)))
-          (let* ((icp (enc-ins-code ll)) (ic (fxand icp 255))
-                 (csym (enc-cmd-sym ic 0 nil))
-                 (cb (fx* ncmd 4))
-                 ((fl1 !i32-vec) (br-count-lits! s anchor mend fl))
-                 ((fi1 !i32-vec) (i32-vec-set fi csym (fx+ (i32-vec-ref fi csym) 1)))
-                 ((cm0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds cb anchor) (fx+ cb 1) ll)
-                                                           (fx+ cb 2) 0) (fx+ cb 3) -1))
-                 ((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cm0 (fx- u 5) (fx+ ncmd 1))
-                                                                                   (fx- u 4) r0) (fx- u 3) r1)
-                                                          (fx- u 2) r2) (fx- u 1) r3)))
-            (cons (cons cm1 fl1) (cons fi1 fd)))))
-      (let* ((w32 (bytes-u32-at s ip))
-             (h (fxand (fxshr (fx* w32 2654435761) 20) 4095))
-             (prev (i32-vec-ref htab h))
-             ((ht1 !i32-vec) (i32-vec-set htab h (fx+ ip 1)))
-             (ref (fx- prev 1)) (dist (fx- ip ref))
-             (hit (and (fx> prev 0) (fx<= dist 65520) (fx= (bytes-u32-at s ref) w32))))
-        (if (not hit)
-          (let ((s0 (fxand snb 262143)))
-            (br-lz77-scan s (fx+ ip (fx+ 1 (fxshr s0 7))) anchor mend slim (fx+ s0 1) r0 r1 r2 r3 ht1 cmds ncmd fl fi fd))
-          (let* ((me (br-enc-match-end s (fx+ ref 4) (fx+ ip 4) mend))
-                 (ml (fx- me ip)) (ll (fx- ip anchor))
-                 (icp (enc-ins-code ll)) (ccp (enc-cpy-code ml))
-                 (ic (fxand icp 255)) (cc (fxand ccp 255))
-                 (imp0 (and (fx= dist r0) (fx< ic 8) (fx< cc 16)))
-                 (csym (enc-cmd-sym ic cc imp0))
-                 (dp (cond (imp0 -1) ((fx= dist r0) 0) ((fx= dist r1) 1) ((fx= dist r2) 2) ((fx= dist r3) 3)
-                           (t (enc-dist-explicit dist))))
-                 (nr0 (if (fx= dist r0) r0 dist))
-                 (nr1 (if (fx= dist r0) r1 r0))
-                 (nr2 (if (fx= dist r0) r2 r1))
-                 (nr3 (if (fx= dist r0) r3 r2))
-                 ((fl1 !i32-vec) (if (fx= ll 0) fl (br-count-lits! s anchor ip fl)))
-                 ((fi1 !i32-vec) (i32-vec-set fi csym (fx+ (i32-vec-ref fi csym) 1)))
-                 ((fd1 !i32-vec) (if (fx< dp 0) fd (let ((dc (fxand dp 255))) (i32-vec-set fd dc (fx+ (i32-vec-ref fd dc) 1)))))
-                 (cb (fx* ncmd 4))
-                 ((cm1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set cmds cb anchor) (fx+ cb 1) ll)
-                                                           (fx+ cb 2) ml) (fx+ cb 3) dp)))
-            (br-lz77-scan s me me mend slim 0 nr0 nr1 nr2 nr3 ht1 cm1 (fx+ ncmd 1) fl1 fi1 fd1))))))
-
-  ;; Emits Huffman-coded literal bytes s[p..end) using code table cl into bit writer buf.
-  (def- br-emit-lits! ((s str) (p i64) (end i64) (cl &i32-vec) (buf !u8-vec)) -> !u8-vec
-    (if (fx>= p end) buf
-      (let ((e (i32-vec-ref cl (byte s p))))
-        (br-emit-lits! s (fx+ p 1) end cl (enc-bw-put! buf (fxand e 65535) (fxshr e 16))))))
-
-  ;; Emits all ncmd LZ77 commands into bit writer buf using canonical code tables (cl, ci, cd).
-  (def- br-emit-cmds! ((s str) (cmds &i32-vec) (i i64) (ncmd i64) (cl &i32-vec) (ci &i32-vec) (cd &i32-vec)
-                       (buf !u8-vec)) -> !u8-vec
-    (if (fx>= i ncmd) buf
-      (let* ((cb (fx* i 4))
-             (anc (i32-vec-ref cmds cb)) (ll (i32-vec-ref cmds (fx+ cb 1)))
-             (ml (i32-vec-ref cmds (fx+ cb 2))) (dp (i32-vec-ref cmds (fx+ cb 3)))
-             (icp (enc-ins-code ll)) (ic (fxand icp 255))
-             (ccp (if (fx= ml 0) 0 (enc-cpy-code ml))) (cc (fxand ccp 255))
-             (imp0 (and (fx> ml 0) (fx< dp 0)))
-             (ce (i32-vec-ref ci (enc-cmd-sym ic cc imp0)))
-             ((b1 !u8-vec) (enc-bw-put! (enc-bw-put! (enc-bw-put! buf (fxand ce 65535) (fxshr ce 16))
-                                                     (fxshr icp 16) (fxand (fxshr icp 8) 31))
-                                        (fxshr ccp 16) (fxand (fxshr ccp 8) 31)))
-             ((b2 !u8-vec) (if (fx= ll 0) b1 (br-emit-lits! s anc (fx+ anc ll) cl b1)))
-             ((b3 !u8-vec) (if (or (fx= ml 0) (fx< dp 0)) b2
-                            (let ((de (i32-vec-ref cd (fxand dp 255))))
-                              (enc-bw-put! (enc-bw-put! b2 (fxand de 65535) (fxshr de 16))
-                                           (fxshr dp 16) (fxand (fxshr dp 8) 31))))))
-        (br-emit-cmds! s cmds (fx+ i 1) ncmd cl ci cd b3))))
-
-  ;; Emits one uncompressed RFC 7932 meta-block (ISLAST=0, MNIBBLES=0, 16-bit MLEN-1, ISUNCOMPRESSED=1, align, raw bytes).
-  (def- br-emit-uncomp! ((s str) (p i64) (mlen i64) (buf !u8-vec)) -> !u8-vec
-    (let* (((b1 !u8-vec) (enc-bw-align! (enc-bw-put! (enc-bw-put! (enc-bw-put! buf 0 3) (fx- mlen 1) 16) 1 1)))
-           (op (fxshr (u8-vec-u32-at b1 (fx- (u8-vec-len b1) 12)) 10)))
-      (enc-bw-copy-str! b1 op s p (fx+ p mlen))))
-
-  ;; Packs finalized local meta-block bit writer m1 and distance ring (r0..r3) into ((r0|r1<<20|bb<<40|bc<<48 . r2|r3<<20) . bytes).
-  (def- br-finish-meta ((m1 !u8-vec) (r0 i64) (r1 i64) (r2 i64) (r3 i64)) -> (pair (pair i64 i64) str)
-    (let* ((u (u8-vec-len m1))
-           (st (u8-vec-u32-at m1 (fx- u 12)))
-           (op (fxshr st 10)) (bb (fxand (fxshr st 3) 127)) (bc (fxand st 7))
-           (n01 (fxor r0 (fxor (fxshl r1 20) (fxor (fxshl bb 40) (fxshl bc 48)))))
-           (n23 (fxor r2 (fxshl r3 20))))
-      (cons (cons n01 n23) (if (fx= op 0) "" (bytes-from-tvec m1 0 op)))))
-
-  ;; Encodes one <= 65536 B RFC 7932 meta-block s[pos..mend) inside a scratch arena starting from bit state (bb, bc).
-  (def- br-enc-one-meta ((s str) (pos i64) (mend i64) (last? bool)
-                         (r0 i64) (r1 i64) (r2 i64) (r3 i64) (bb i64) (bc i64)) -> (pair (pair i64 i64) str)
-    (let* ((mlen (fx- mend pos))
-           (cap (fx+ (fxshl mlen 1) 4108))
-           ((m0 !u8-vec) (let* (((b !u8-vec) (u8-vec-make cap 0)) (u (u8-vec-len b)))
-                           (u8-vec-set-u32 b (fx- u 12) (fxor (fxshl bb 3) bc)))))
-      (if (fx< mlen 24)
-        (let* (((b1 !u8-vec) (br-emit-uncomp! s pos mlen m0))
-               ((b2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! b1 3 2)) b1)))
-          (br-finish-meta b2 r0 r1 r2 r3))
-        (let* ((max-c (fx+ (fx/ mlen 3) 4))
-               (sp (br-lz77-scan s pos pos mend (fx- mend 5) 0 r0 r1 r2 r3 (i32-vec-make 4096 0)
-                                 (i32-vec-make (fx+ (fx* max-c 4) 5) 0) 0
-                                 (i32-vec-make 256 0) (i32-vec-make 704 0) (i32-vec-make 64 0)))
-               (cmds (car (car sp))) (fl (cdr (car sp))) (fi (car (cdr sp))) (fd (cdr (cdr sp)))
-               (cu (i32-vec-len cmds)) (ncmd (i32-vec-ref cmds (fx- cu 5))))
-          (if (or (fx= ncmd 0) (and (fx= ncmd 1) (fx= (i32-vec-ref cmds 2) 0)))
-            (let* (((b1 !u8-vec) (br-emit-uncomp! s pos mlen m0))
-                   ((b2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! b1 3 2)) b1)))
-              (br-finish-meta b2 r0 r1 r2 r3))
-            (let* ((pl (enc-build-huff fl 256))
-                   (pi (enc-build-huff fi 704))
-                   (pd (enc-build-huff fd 64))
-                   ((b0 !u8-vec) (if last?
-                                   (enc-bw-put! (enc-bw-put! (enc-bw-put! m0 1 4) (fx- mlen 1) 16) 0 13)
-                                   (enc-bw-put! (enc-bw-put! (enc-bw-put! m0 0 3) (fx- mlen 1) 16) 0 14)))
-                   ((b0a !u8-vec) (enc-emit-prefix-code! fl (cdr pl) 256 8 b0))
-                   ((b0b !u8-vec) (enc-emit-prefix-code! fi (cdr pi) 704 10 b0a))
-                   ((b0c !u8-vec) (enc-emit-prefix-code! fd (cdr pd) 64 6 b0b))
-                   ((b1 !u8-vec) (br-emit-cmds! s cmds 0 ncmd (car pl) (car pi) (car pd) b0c))
-                   (u1 (u8-vec-len b1))
-                   (new-op (fxshr (u8-vec-u32-at b1 (fx- u1 12)) 10)))
-              (if (fx>= new-op mlen)
-                ;; Fallback to uncompressed meta-block if compressed expanded.
-                (let* (((br0 !u8-vec) (u8-vec-set-u32 b1 (fx- u1 12) (fxor (fxshl bb 3) bc)))
-                       ((br1 !u8-vec) (br-emit-uncomp! s pos mlen br0))
-                       ((br2 !u8-vec) (if last? (enc-bw-align! (enc-bw-put! br1 3 2)) br1)))
-                  (br-finish-meta br2 r0 r1 r2 r3))
-                (let ((nr0 (i32-vec-ref cmds (fx- cu 4))) (nr1 (i32-vec-ref cmds (fx- cu 3)))
-                      (nr2 (i32-vec-ref cmds (fx- cu 2))) (nr3 (i32-vec-ref cmds (fx- cu 1)))
-                      ((bf !u8-vec) (if last? (enc-bw-align! b1) b1)))
-                  (br-finish-meta bf nr0 nr1 nr2 nr3)))))))))
-
-  ;; Encodes s[pos..n) in <= 65536 B RFC 7932 meta-blocks into !strbuf acc with per-meta-block with-arena reclamation.
-  (def- br-enc-metas! ((s str) (pos i64) (n i64) (r0 i64) (r1 i64) (r2 i64) (r3 i64)
-                       (bb i64) (bc i64) (acc !strbuf)) -> !strbuf
-    (if (fx>= pos n)
-      (if (fx= bc 0) acc (strbuf-push-byte! acc bb))
-      (let* ((mend (if (fx< (fx+ pos 65536) n) (fx+ pos 65536) n))
-             (last? (fx= mend n))
-             (pr (with-arena (br-enc-one-meta s pos mend last? r0 r1 r2 r3 bb bc)))
-             (meta (car pr)) (chunk (cdr pr))
-             (n01 (car meta)) (n23 (cdr meta))
-             (nr0 (fxand n01 1048575)) (nr1 (fxand (fxshr n01 20) 1048575))
-             (nbb (fxand (fxshr n01 40) 255)) (nbc (fxshr n01 48))
-             (nr2 (fxand n23 1048575)) (nr3 (fxshr n23 20))
-             ((a1 !strbuf) (if (fx= (len chunk) 0) acc (strbuf-push-str! acc chunk))))
-        (if last? a1 (br-enc-metas! s mend n nr0 nr1 nr2 nr3 nbb nbc a1)))))
+  ;; Stores s, 1 to 23 bytes, as one uncompressed meta-block and an empty last one.
+  (def- br-enc-tiny ((s str) (n i64)) -> str
+    (let (((sb !strbuf) (strbuf-push-u16! (strbuf-new (fx+ n 4)) (fxshl (fx- n 1) 4))))
+      (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 16) s) 3))))
 
   ;; Compresses a byte string (up to 67,043,328 bytes = 64 MiB - 64 KiB so worst-case uncompressed meta-block framing
   ;; stays within the 67,108,864-byte Alien string ceiling) into a valid RFC 7932 Brotli stream (WBITS=16, 65520 B window).
@@ -1567,8 +1625,5 @@
       (cond
         ((fx= n 0) (res/Ok (bytes-byte 6)))
         ((fx> n 67043328) (res/Err "brotli: input exceeds 67043328-byte encoder limit"))
-        (t
-         (let (((sb !strbuf) (br-enc-metas! s 0 n 4 11 15 16 0 1 (strbuf-new (fx+ 64 (fxshr n 1))))))
-           (if (fx> (strbuf-len sb) 67108864)
-             (res/Err "String length limit exceeded (limit 67108864 bytes)")
-             (res/Ok (strbuf-to-str sb)))))))))
+        ((fx< n 24) (res/Ok (br-enc-tiny s n)))
+        (t (res/Ok (with-arena (br-enc-run s n))))))))

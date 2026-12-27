@@ -9,6 +9,12 @@
 ;;; control and its malformed neighbor differ by one field rather than by
 ;;; whatever a reference encoder happened to emit.
 ;;;
+;;; brotli-compress is covered from the other side. Its rows join the valid
+;;; half, so each encoded stream meets the same caps, trailing-byte, and
+;;; reference checks as a hand-built one. Their inputs aim at the parts of
+;;; the encoder that ordinary text rarely reaches, and sweeps cover short
+;;; inputs, late matches, and stream sizes.
+;;;
 ;;; One registry drives everything. The valid half pins empty, metadata,
 ;;; uncompressed, and multi-meta-block streams, every simple prefix-code
 ;;; arity, complex codes, all four literal context modes, static
@@ -661,6 +667,149 @@
       (end-cases 0 (list (make-mcase "grow-mid-command" (grow-stream)
                                      (cat (grow-want (hist64) 0 61) (rep-str "z" 32)) 0))))))
 
+;; Compress s, which none of these inputs may fail to do.
+(def- enc ((s str)) -> str
+  (match (br/brotli-compress s) ((res/Ok z) z) ((res/Err e) (error (cat "FAIL: brotli-compress: " e)))))
+
+;; One step of a Lehmer generator, so that every run sees the same bytes.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Append k pseudo-random bytes from base to base + span - 1.
+(def- noise! ((sb !strbuf) (x i64) (k i64) (base i64) (span i64)) -> !strbuf
+  (if (fx<= k 0) sb
+    (noise! (strbuf-push-byte! sb (fx+ base (fxmod (fxshr x 8) span))) (rng x) (fx- k 1) base span)))
+
+;; Build k pseudo-random bytes from base to base + span - 1.
+(def- noise ((k i64) (seed i64) (base i64) (span i64)) -> str
+  (strbuf-to-str (noise! (strbuf-new k) (rng seed) k base span)))
+
+;; Append rows of numbers and words up to n bytes or a little more.
+(def- rows! ((sb !strbuf) (x i64) (n i64)) -> !strbuf
+  (if (fx>= (strbuf-len sb) n) sb
+    (let* ((y (rng x)) (w (at #("alpha" "beta" "gamma" "delta" "window" "literal" "distance" "ring") (fxmod (fxshr y 9) 8))))
+      (rows! (strbuf-push-str! sb (cat "{\"id\":" (str (fxmod y 9973)) ",\"kind\":\"" w "\"},\n")) y n))))
+
+;; Build n bytes of such rows, which compress well with many distances.
+(def- rows ((n i64) (seed i64)) -> str
+  (sub (strbuf-to-str (rows! (strbuf-new (fx+ n 64)) seed n)) 0 n))
+
+;; Append, for each length, that many noise bytes and then a copy as long
+;; from twice as far back, which walks the insert and copy length codes.
+(def- classes! ((sb !strbuf) (x i64) (ls (list i64))) -> !strbuf
+  (if (null ls) sb
+    (let* ((n (car ls)) ((s1 !strbuf) (noise! sb x n 0 256)))
+      (classes! (strbuf-push-backref! s1 (fx+ n 7) (fx+ n 4)) (rng (fx+ x n)) (cdr ls)))))
+
+;; Append byte b as often as the first count says, b + 1 as often as the
+;; second, and so on, each time with 40 noise bytes below 128 after it.
+(def- rare! ((sb !strbuf) (x i64) (b i64) (k i64) (cs (list i64))) -> !strbuf
+  (cond ((null cs) sb)
+        ((fx>= k (car cs)) (rare! sb x (fx+ b 1) 0 (cdr cs)))
+        (t (rare! (noise! (strbuf-push-byte! sb b) x 40 0 128) (rng (fx+ x k)) b (fx+ k 1) cs))))
+
+;; Noise with twelve rare bytes, each about as common as the two rarer ones
+;; before it together, which is what makes a Huffman tree a chain. It hangs
+;; seven bits deep, so without its limit the code would go past 15 bits.
+(def- skewed () -> str
+  (strbuf-to-str (rare! (strbuf-new 65536) 77 128 0 (list 1 1 2 3 5 8 13 21 34 55 89 144))))
+
+;; Append bytes that count from 65 to 72 with the position, up to n bytes.
+(def- eights! ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx>= (strbuf-len sb) n) sb
+    (eights! (strbuf-push-byte! sb (fx+ 65 (fxand (strbuf-len sb) 7))) n)))
+
+;; Rows, 45000 bytes that match at every multiple of eight, and 37 noise
+;; bytes twice. The second meta-block goes on with the eights, so it would
+;; match at almost anything left where the last distance, 37, ought to be.
+(def- ring-kept () -> str
+  (let* (((a !strbuf) (eights! (rows! (strbuf-new 70000) 7 20000) 65462)))
+    (strbuf-to-str (eights! (strbuf-push-backref! (noise! a 23 37 0 256) 37 37) 66000))))
+
+;; Append 60 marks, each eight noise bytes and twelve fixed ones.
+(def- marks! ((sb !strbuf) (x i64) (i i64)) -> !strbuf
+  (if (fx>= i 60) sb
+    (marks! (strbuf-push-str! (noise! sb x 8 0 256) "0123456789ab") (rng (fx+ x i)) (fx+ i 1))))
+
+;; Append up to 25 noise bytes and the first five bytes of a mark, for 58
+;; of the marks at m.
+(def- quotes! ((sb !strbuf) (x i64) (i i64) (m i64)) -> !strbuf
+  (if (fx>= i 58) sb
+    (let (((s1 !strbuf) (noise! sb x (fx+ 1 (fxmod (fx* i 7) 25)) 0 256)))
+      (quotes! (strbuf-push-backref! s1 (fx- (strbuf-len s1) (fx+ m (fx* 20 i))) 5) (rng (fx+ x i)) (fx+ i 1) m))))
+
+;; Append byte b until there are n bytes.
+(def- fill! ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx>= (strbuf-len sb) n) sb (fill! (strbuf-push-byte! sb b) b n)))
+
+;; Three meta-blocks, where the second is noise with just enough quotes from
+;; the first to be worth coding, until the result turns out larger. The third
+;; opens at the distance of the last quote, which the stored block has not
+;; put into the decoder's ring.
+(def- stored-after-coding () -> str
+  (let* (((r !strbuf) (rows! (strbuf-new 160000) 7 20000)) (m (strbuf-len r))
+         ((q !strbuf) (quotes! (fill! (marks! r 31 0) 122 65536) 41 0 m))
+         (d (fx- (strbuf-len q) (fx+ m 1145))) (k (fx- 131072 (strbuf-len q))))
+    (strbuf-to-str (rows! (strbuf-push-backref! (noise! q 51 k 0 256) d 40) 9 140000))))
+
+;; Append noise and copies of random lengths up to n bytes or some more,
+;; with copies from the last distance d or a new one.
+(def- mix! ((sb !strbuf) (x i64) (n i64) (span i64) (d i64)) -> !strbuf
+  (let ((l (strbuf-len sb)))
+    (if (fx>= l n) sb
+      (let* ((a (rng x)) (b (rng a)) (c (rng b)) (r (fxmod (fxshr a 8) 20))
+             (k (fx+ 1 (fxmod (fxshr b 8) (cond ((fx< r 14) 14) ((fx< r 19) 200) (t 4000)))))
+             (d1 (if (fx< (fxmod (fxshr c 8) 4) 2) d (fx+ 1 (fxmod (fxshr c 10) l)))))
+        (if (fx< (fxmod (fxshr c 5) 5) 2)
+          (mix! (noise! sb b k 0 span) c n span d)
+          (mix! (strbuf-push-backref! sb d1 k) c n span d1))))))
+
+;; An input of two or three meta-blocks over 3, 16, 70, or 256 byte values.
+(def- mixed ((seed i64)) -> str
+  (let ((x (rng (fx* seed 7919))))
+    (strbuf-to-str (mix! (strbuf-push-str! (strbuf-new 160000) "0123") x (fx+ 66000 (fxmod (fxshr x 8) 70000))
+                         (at #(3 16 70 256) (fxmod seed 4)) 1))))
+
+;; 8 KiB of noise and 56 KiB over sixteen letters. The noise bytes are rare
+;; in the whole block, so they take about eleven bits each, and the output
+;; runs some 3 KB ahead of the literals before the letters make up for it.
+(def- dear-first () -> str (cat (noise 8192 19 0 256) (noise 57344 5 97 16)))
+
+;; Append k bytes in records of 33, one of any value and then 32 letters
+;; out of 32.
+(def- records! ((sb !strbuf) (x i64) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb
+    (let ((b (fxshr x 8)))
+      (records! (strbuf-push-byte! sb (if (fx= (fxmod (strbuf-len sb) 33) 0) (fxand b 255) (fx+ 65 (fxand b 31))))
+                (rng x) (fx- k 1)))))
+
+;; One full block of such records. A sample of every 33rd byte would see
+;; nothing but noise in it.
+(def- records () -> str (strbuf-to-str (records! (strbuf-new 65536) (rng 7) 65536)))
+
+;; An encoder row: whatever comes out has to decode to s again.
+(def- enc-case ((name str) (s str)) -> MCase (make-mcase name (enc s) s 0))
+
+;; Encoder inputs for the oracle and for every check on valid streams.
+(def- encoder-cases () -> (list MCase)
+  (let ((text (rows 65536 7)))
+    (list
+      (enc-case "encoder-empty" "")
+      (enc-case "encoder-tiny-stored" (sub text 0 23))
+      (enc-case "encoder-one-byte-last-block" (cat text "x"))
+      (enc-case "encoder-length-codes"
+        (strbuf-to-str (classes! (strbuf-push-str! (strbuf-new 65536) "0123456789") 11
+          (list 1 2 3 4 5 6 8 10 14 18 26 34 50 66 98 130 194 322 578 1090 2114 6210))))
+      ;; 24 extra bits in both halves of one command
+      (enc-case "encoder-long-insert-and-copy" (cat (noise 23000 3 0 256) (rep-str "z" 4000)))
+      (enc-case "encoder-deep-literal-code" (skewed))
+      (enc-case "encoder-ring-kept" (ring-kept))
+      (enc-case "encoder-literals-only" (noise 3000 5 97 16))
+      (enc-case "encoder-dear-literals-first" (dear-first))
+      (enc-case "encoder-noise-every-33-bytes" (records))
+      (enc-case "encoder-one-symbol" (rep-str "A" 65537))
+      (enc-case "encoder-stored-middle" (cat text (cat (noise 65536 9 0 256) text)))
+      (enc-case "encoder-stored-after-coding" (stored-after-coding)))))
+
 ;; A stream cut short inside a plain payload, and its metadata twin.
 (def- trunc-payload ((metadata bool)) -> str
   (if metadata
@@ -763,7 +912,7 @@
 
 ;; Decode with room for the largest fixture and any legal window.
 (def- dec ((d br/BrotliDict) (s str)) -> br/BrotliOutcome
-  (br/brotli-decompress-limits d s 131072 16777216))
+  (br/brotli-decompress-limits d s 262144 16777216))
 
 ;; Check one row against the outcome its kind names.
 (def- check-case ((d br/BrotliDict) (c MCase)) -> bool
@@ -911,6 +1060,74 @@
                 (chk "negative context-map index" (fx= (i32-vec-ref packed 3) 0))
                 (check-tree-reader (cdr widths)))))))))
 
+;; Whether s comes back from the encoder and the decoder, with the window
+;; that the encoder promises.
+(def- round-trips? ((d br/BrotliDict) (s str)) -> bool
+  (equal (br/brotli-decompress-limits d (enc s) (len s) 65536) (br/BrotliOk s)))
+
+;; Every prefix of text and of noise up to 90 bytes, across the switch from
+;; stored to coded streams at 24 bytes.
+(def- check-short ((d br/BrotliDict) (text str) (rand str) (n i64)) -> bool
+  (if (fx> n 90) t
+    (and (chk (cat "encoder text prefix " (str n)) (round-trips? d (sub text 0 n)))
+         (chk (cat "encoder noise prefix " (str n)) (round-trips? d (sub rand 0 n)))
+         (check-short d text rand (fx+ n 1)))))
+
+;; A second copy of a, with byte k from the end changed. The match breaks
+;; off there and can resume one byte later at the same distance, which puts
+;; a match start on each of the last bytes in turn.
+(def- check-late-match ((d br/BrotliDict) (a str) (k i64)) -> bool
+  (if (fx> k 24) t
+    (let ((n (len a)))
+      (and (chk (cat "encoder match " (str k) " from the end")
+                (round-trips? d (cat a (cat (sub a 0 (fx- n k)) (cat "#" (sub a (fx- n (fx- k 1)) n))))))
+           (check-late-match d a (fx+ k 1))))))
+
+;; A match that starts k bytes before the end of the first meta-block and
+;; goes on for three bytes after it, for every alignment of that end within
+;; the words the encoder compares.
+(def- check-block-end ((d br/BrotliDict) (k i64)) -> bool
+  (if (fx> k 30) t
+    (let ((mark (noise 40 17 0 256)))
+      (and (chk (cat "encoder match over a block end from " (str k))
+                (round-trips? d (cat mark (cat (rep-str "z" (fx- 65496 k)) (cat (sub mark 0 (fx+ k 3)) "#0123456789")))))
+           (check-block-end d (fx+ k 1))))))
+
+;; Mixed inputs from seed on. Seeds up to 64 include ones that go wrong when
+;; the ring is lost between meta-blocks or a distance reaches past the
+;; window.
+(def- check-mixed ((d br/BrotliDict) (seed i64)) -> bool
+  (if (fx> seed 64) t
+    (and (chk (cat "encoder mixed input " (str seed)) (round-trips? d (mixed seed)))
+         (check-mixed d (fx+ seed 1)))))
+
+;; Encoder sweeps, and stream sizes with a little room above what they are
+;; today. Sixteen letters need four bits each, so a stream near half its
+;; input shows that literals without matches are coded instead of stored.
+(def- check-encoder ((d br/BrotliDict)) -> bool
+  (let ((text (rows 65536 7)))
+    (and (check-short d text (noise 90 13 0 256) 0)
+         (check-late-match d (sub text 0 61) 1)
+         (check-block-end d 5)
+         (check-mixed d 1)
+         (chk "encoder rows size" (fx<= (len (enc text)) 10600))
+         (chk "encoder literals-only size" (fx<= (len (enc (noise 3000 5 97 16))) 1560))
+         ;; stored instead, it would take 65540 bytes
+         (chk "encoder dear literals first size" (fx<= (len (enc (dear-first))) 41600))
+         (chk "encoder noise every 33 bytes size" (fx<= (len (enc (records))) 43500))
+         (chk "encoder one-symbol size" (fx<= (len (enc (rep-str "A" 65536))) 20))
+         (chk "encoder noise is stored" (fx= (len (enc (noise 65536 9 0 256))) 65540))
+         ;; coding the middle block does not pay, so it has to cost its own size and no more
+         (chk "encoder stored-after-coding size" (fx<= (len (enc (stored-after-coding))) 71010))
+         ;; the last distance matches five bytes at a time, and 36 bytes back it goes on for good
+         (chk "encoder interleaved size"
+              (fx<= (len (enc (rep-str "abcdePabcdeOabcdePabcdeNabcdeOabcdeP" 1500))) 80))
+         ;; any five bytes turn up again seven or eight bytes later, and all of it after fifteen
+         (chk "encoder period size" (fx<= (len (enc (rep-str "110011011100110" 4000))) 40))
+         ;; matching has to stay alert through 60000 bytes of noise to find the repeat of its end
+         (let ((s (noise 60000 5 0 256)))
+           (chk "encoder repeated noise size" (fx<= (len (enc (cat s (sub s 55000 60000)))) 60700))))))
+
 ;; Append the lowercase hex form of s starting at i.
 (def- hex-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i (len s)) sb
@@ -937,7 +1154,7 @@
 ;; decode there to the hashed output, and kinds 1 and 2 have to come back
 ;; as corrupt input.
 (def oracle-streams-hex () -> str
-  (oracle-loop (append (all-valid-cases) (hostile-cases)) (strbuf-new 65536)))
+  (oracle-loop (append (all-valid-cases) (append (encoder-cases) (hostile-cases))) (strbuf-new 65536)))
 
 ;; Load the dictionary or stop.
 (def- dict () -> br/BrotliDict
@@ -966,9 +1183,9 @@
   (match (br/brotli-dict-load)
     ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
     ((res/Ok d)
-     (let ((valid (all-valid-cases)) (hostile (hostile-cases)))
+     (let ((valid (append (all-valid-cases) (encoder-cases))) (hostile (hostile-cases)))
        (if (and (chk "valid case count" (fx= (check-cases d valid 0) (len valid)))
-                (chk "valid registry is complete" (fx= (len valid) 118))
+                (chk "valid registry is complete" (fx= (len valid) 131))
                 (chk "hostile case count" (fx= (check-cases d hostile 0) (len hostile)))
                 (chk "hostile registry is not empty" (fx>= (len hostile) 30))
                 (check-caps d valid)
@@ -985,6 +1202,7 @@
                 (check-tree-headroom 254 (bh/HuffCorrupt "eof"))
                 (check-tree-reader (list 8 9 10))
                 (chk "tree flood output" (fx= (tree-probe 1) 96))
-                (check-policy d))
+                (check-policy d)
+                (check-encoder d))
          "BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED"
          (error "FAIL: brotli_malformed_matrix_test"))))))
