@@ -179,20 +179,23 @@
   (def otel-http-parse-url ((url str) (default-path str)) -> (res/Result OtelHttpTarget str)
     (let* ((u (wt/trim-ows url))
            (n (len u)))
-      (cond
-        ((or (fx= n 0) (not (url-clean-loop u 0 n)) (not (valid-default-path-p default-path)))
-         (res/Err "invalid-otlp-url"))
-        ((and (fx>= n 7) (equal (wt/ascii-lower (sub u 0 7)) "http://"))
-         (let ((ap (split-auth-path (sub u 7 n))))
-           (match (parse-authority (car ap) 80)
-             ((res/Err e) (res/Err e))
-             ((res/Ok hp) (res/Ok (make-otelhttptarget nil (car hp) (cdr hp) (resolve-http-path (cdr ap) default-path)))))))
-        ((and (fx>= n 8) (equal (wt/ascii-lower (sub u 0 8)) "https://"))
-         (let ((ap (split-auth-path (sub u 8 n))))
-           (match (parse-authority (car ap) 443)
-             ((res/Err e) (res/Err e))
-             ((res/Ok hp) (res/Ok (make-otelhttptarget t (car hp) (cdr hp) (resolve-http-path (cdr ap) default-path)))))))
-        (t (res/Err "unsupported-otlp-url-scheme")))))
+      (if (or (fx= n 0) (not (url-clean-loop u 0 n)) (not (valid-default-path-p default-path)))
+        (res/Err "invalid-otlp-url")
+        (let ((off
+                (if (and (fx>= n 7) (fx= (fxor (bytes-u32-at u 0) 538976288) 1886680168))
+                  (cond
+                    ((and (fx= (bytes-u16-at u 4) 12090) (fx= (byte u 6) 47)) 7)
+                    ((and (fx>= n 8) (fx= (fxor (byte u 4) 32) 115) (fx= (bytes-u16-at u 5) 12090) (fx= (byte u 7) 47)) 8)
+                    (t 0))
+                  0)))
+          (if (fx= off 0)
+            (res/Err "unsupported-otlp-url-scheme")
+            (let ((tls (fx= off 8))
+                  (ap (split-auth-path (sub u off n))))
+              (match (parse-authority (car ap) (if tls 443 80))
+                ((res/Err e) (res/Err e))
+                ((res/Ok hp)
+                 (res/Ok (make-otelhttptarget tls (car hp) (cdr hp) (resolve-http-path (cdr ap) default-path)))))))))))
 
   ;; Validate that tgt uses a transport-supported host (IPv4 literal or localhost) and pinned key for HTTPS.
   (def- validate-http-target ((tgt OtelHttpTarget) (pinned-pub str)) -> (res/Result OtelHttpTarget str)
@@ -344,21 +347,24 @@
         (cond
           ((or (null ps) (j/json-null-p ps)) (HcOk))
           ((not (mapp ps)) (HcFail "otlp-http-malformed-response"))
+          ((fx= (len ps) 0) (HcOk))
           (t (check-json-ps-keys ps
                (list "rejectedSpans" "rejected_spans"
                      "rejectedDataPoints" "rejected_data_points"
                      "rejectedLogRecords" "rejected_log_records")))))))
 
-  ;; Validate an OTLP/HTTP JSON 2xx response body: only exact empty "" is skipped; checks camelCase & snake_case.
+  ;; Validate an OTLP/HTTP JSON 2xx response body: empty "" and exact "{}" fast-pass; checks camelCase & snake_case.
   (def- check-json-2xx-body ((bd str)) -> HttpClass
-    (if (fx= (len bd) 0)
-      (HcOk)
-      (let ((dec (j/decode bd)))
-        (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
-          (HcFail "otlp-http-malformed-response")
-          (let* ((obj (cdr dec))
-                 (r1 (check-json-ps-obj obj "partialSuccess")))
-            (match r1 ((HcOk) (check-json-ps-obj obj "partial_success")) (_ r1)))))))
+    (let ((n (len bd)))
+      (cond
+        ((or (fx= n 0) (and (fx= n 2) (fx= (bytes-u16-at bd 0) 32123))) (HcOk))
+        (t
+         (let ((dec (j/decode bd)))
+           (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+             (HcFail "otlp-http-malformed-response")
+             (let* ((obj (cdr dec))
+                    (r1 (check-json-ps-obj obj "partialSuccess")))
+               (match r1 ((HcOk) (check-json-ps-obj obj "partial_success")) (_ r1)))))))))
 
   ;; True iff s[i..n) is non-empty and consists solely of ASCII decimal digits.
   (def- all-digits-p ((s str) (i i64) (n i64)) -> bool

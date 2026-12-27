@@ -1,0 +1,317 @@
+;;; tests/stdlib/net/otel/otel_sdk_perf_regress_test.aln -- Regression tests for Wave 7 Pure-Alien lib/otel/ optimizations
+;;; Pure (--caps none --strict-types): runs on x86-64 (-O1, -O2, GC64K, -Os), AArch64, and compact Wasm32.
+
+(import result :as res)
+(import otel.context :as ctx)
+(import otel.sampler :as smp)
+(import otel.proto_wire :as pw)
+(import otel.proto_json :as pj)
+(import otel.metrics :as met)
+(import otel.sdk :as sdk)
+(import otel.export_http :as ohttp)
+
+(def- chk ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " label))))
+
+(def- (ok-p a b) ((r (res/Result a b))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+(def- (ok-eq-str a) ((r (res/Result str a)) (want str)) -> bool
+  (match r ((res/Ok s) (equal s want)) ((res/Err _) nil)))
+
+;; Compare exact public error text.
+(def- (err-eq-str a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (equal e want))))
+
+(def- make-seq-bytes ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (make-seq-bytes (fx+ i 1) n (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) 13) 255)))))
+
+(def- pvec-eq-loop ((a (pvec i64)) (b (pvec i64)) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (pvec-ref a i) (pvec-ref b i))) nil)
+    (t (pvec-eq-loop a b (fx+ i 1) n))))
+
+(def- store-eq-p ((a met/ExpBucketStore) (b met/ExpBucketStore)) -> bool
+  (let ((ca (met/expbucketstore-counts a))
+        (cb (met/expbucketstore-counts b)))
+    (and (fx= (met/expbucketstore-offset a) (met/expbucketstore-offset b))
+         (fx= (pvec-len ca) (pvec-len cb))
+         (pvec-eq-loop ca cb 0 (pvec-len ca)))))
+
+(def- record-vec-loop ((h met/ExpHistState) (vs (vec f64)) (i i64) (n i64)) -> met/ExpHistState
+  (if (fx>= i n)
+    h
+    (record-vec-loop (met/otel-exp-hist-record h (at vs i)) vs (fx+ i 1) n)))
+
+(def- exp-downscale-parity-p ((max-b i64) (start-sc i64) (vs (vec f64))) -> bool
+  (let* ((h0 (match (met/otel-exp-hist-new max-b start-sc 0.0) ((res/Ok h) h) ((res/Err e) (error e))))
+         (hd (record-vec-loop h0 vs 0 (len vs)))
+         (final-sc (met/exphiststate-scale hd))
+         (h1 (match (met/otel-exp-hist-new max-b final-sc 0.0) ((res/Ok h) h) ((res/Err e) (error e))))
+         (hr (record-vec-loop h1 vs 0 (len vs))))
+    (and (fx= (met/exphiststate-scale hd) (met/exphiststate-scale hr))
+         (fx= (met/exphiststate-count hd) (met/exphiststate-count hr))
+         (fx= (met/exphiststate-zero-count hd) (met/exphiststate-zero-count hr))
+         (store-eq-p (met/exphiststate-pos hd) (met/exphiststate-pos hr))
+         (store-eq-p (met/exphiststate-neg hd) (met/exphiststate-neg hr)))))
+
+(def- test-proto-json () -> i64
+  (let* ((c 0)
+         ;; Unsigned 64-bit decimal boundaries: 0, fixnum ceiling 2^60-1, 2^60, 10^18 + zero-pad edge cases, UINT64_MAX.
+         (c (fx+ c (chk "udec 0" (equal (pj/otel-u64-to-udec (pw/make-otelu64 0 0)) "0"))))
+         (c (fx+ c (chk "udec 1" (equal (pj/otel-u64-to-udec (pw/make-otelu64 0 1)) "1"))))
+         (c (fx+ c (chk "udec 2^32-1" (equal (pj/otel-u64-to-udec (pw/make-otelu64 0 4294967295)) "4294967295"))))
+         (c (fx+ c (chk "udec 2^32" (equal (pj/otel-u64-to-udec (pw/make-otelu64 1 0)) "4294967296"))))
+         (c (fx+ c (chk "udec 2^60-1" (equal (pj/otel-u64-to-udec (pw/make-otelu64 268435455 4294967295)) "1152921504606846975"))))
+         (c (fx+ c (chk "udec 2^60" (equal (pj/otel-u64-to-udec (pw/make-otelu64 268435456 0)) "1152921504606846976"))))
+         (c (fx+ c (chk "udec 10^18" (equal (pj/otel-u64-to-udec (pw/make-otelu64 232830643 2808348672)) "1000000000000000000"))))
+         (c (fx+ c (chk "udec 2e18 r=0" (equal (pj/otel-u64-to-udec (pw/make-otelu64 465661287 1321730048)) "2000000000000000000"))))
+         (c (fx+ c (chk "udec 2e18+5" (equal (pj/otel-u64-to-udec (pw/make-otelu64 465661287 1321730053)) "2000000000000000005"))))
+         (c (fx+ c (chk "udec 2e18+10" (equal (pj/otel-u64-to-udec (pw/make-otelu64 465661287 1321730058)) "2000000000000000010"))))
+         (c (fx+ c (chk "udec 2e18+9999999" (equal (pj/otel-u64-to-udec (pw/make-otelu64 465661287 1331730047)) "2000000000009999999"))))
+         (c (fx+ c (chk "udec 2e18+1e7" (equal (pj/otel-u64-to-udec (pw/make-otelu64 465661287 1331730048)) "2000000000010000000"))))
+         (c (fx+ c (chk "udec INT64_MAX" (equal (pj/otel-u64-to-udec (pw/make-otelu64 2147483647 4294967295)) "9223372036854775807"))))
+         (c (fx+ c (chk "udec 2^63" (equal (pj/otel-u64-to-udec (pw/make-otelu64 2147483648 0)) "9223372036854775808"))))
+         (c (fx+ c (chk "udec UINT64_MAX" (equal (pj/otel-u64-to-udec (pw/make-otelu64 4294967295 4294967295)) "18446744073709551615"))))
+         ;; Signed 64-bit decimal boundaries.
+         (c (fx+ c (chk "sdec 0" (equal (pj/otel-u64-to-sdec (pw/make-otelu64 0 0)) "0"))))
+         (c (fx+ c (chk "sdec INT64_MAX" (equal (pj/otel-u64-to-sdec (pw/make-otelu64 2147483647 4294967295)) "9223372036854775807"))))
+         (c (fx+ c (chk "sdec INT64_MIN" (equal (pj/otel-u64-to-sdec (pw/make-otelu64 2147483648 0)) "-9223372036854775808"))))
+         (c (fx+ c (chk "sdec -1" (equal (pj/otel-u64-to-sdec (pw/make-otelu64 4294967295 4294967295)) "-1"))))
+         (c (fx+ c (chk "sdec -2^60" (equal (pj/otel-u64-to-sdec (pw/make-otelu64 4026531840 0)) "-1152921504606846976"))))
+         ;; Exact JSON output check exercising push-u64-dec! / push-dec8-pad! / push-u64-sdec! / push-jstr (>64 B) / push-double-bits.
+         (long-ascii "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_extra")
+         (long-escaped (cat long-ascii "\"\n" (bytes-byte 255)))
+         (replacement (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))
+         (res0 (pw/make-otelresource (vec (pw/make-otelattr "long" (pw/OVStr long-ascii))
+                                          (pw/make-otelattr "longEscaped" (pw/OVStr long-escaped))
+                                          (pw/make-otelattr "esc" (pw/OVStr "a\"b\\c\nd"))
+                                          (pw/make-otelattr "imin" (pw/OVInt64 (pw/make-otelu64 2147483648 0)))
+                                          (pw/make-otelattr "m1" (pw/OVInt64 (pw/make-otelu64 4294967295 4294967295)))
+                                          (pw/make-otelattr "negd" (pw/OVDoubleBits (met/otel-f64-to-u64 -12.5)))
+                                          (pw/make-otelattr "pinf" (pw/OVDoubleBits (pw/make-otelu64 2146435072 0)))
+                                          (pw/make-otelattr "ninf" (pw/OVDoubleBits (pw/make-otelu64 4293918720 0)))
+                                          (pw/make-otelattr "nan" (pw/OVDoubleBits (pw/make-otelu64 2146959360 1)))) 0))
+         (sc0 (pw/make-otelscope "s" "1" (vec) 0))
+         (z8 (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) (u64 0))))
+         (sp-root (pw/make-otelrawspan "0123456789abcdef" "01234567" z8 1 t nil 2 0 "" "" "root"
+                    (pw/make-otelu64 465661287 1321730048) (pw/make-otelu64 465661287 1321730053) 0 0 0 (vec) (vec) (vec)))
+         (j0 (pj/otel-json-encode-trace-request res0 sc0 (vec sp-root) ""))
+         (want-j0 (cat "{\"resourceSpans\":[{\"resource\":{\"attributes\":["
+                       "{\"key\":\"long\",\"value\":{\"stringValue\":\"" long-ascii "\"}},"
+                       "{\"key\":\"longEscaped\",\"value\":{\"stringValue\":\"" long-ascii "\\\"\\n" replacement "\"}},"
+                       "{\"key\":\"esc\",\"value\":{\"stringValue\":\"a\\\"b\\\\c\\nd\"}},"
+                       "{\"key\":\"imin\",\"value\":{\"intValue\":\"-9223372036854775808\"}},"
+                       "{\"key\":\"m1\",\"value\":{\"intValue\":\"-1\"}},"
+                       "{\"key\":\"negd\",\"value\":{\"doubleValue\":-12.5}},"
+                       "{\"key\":\"pinf\",\"value\":{\"doubleValue\":\"Infinity\"}},"
+                       "{\"key\":\"ninf\",\"value\":{\"doubleValue\":\"-Infinity\"}},"
+                       "{\"key\":\"nan\",\"value\":{\"doubleValue\":\"NaN\"}}]},"
+                       "\"scopeSpans\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},"
+                       "\"spans\":[{\"traceId\":\"30313233343536373839616263646566\","
+                       "\"spanId\":\"3031323334353637\",\"name\":\"root\",\"kind\":2,"
+                       "\"startTimeUnixNano\":\"2000000000000000000\","
+                       "\"endTimeUnixNano\":\"2000000000000000005\",\"flags\":257}]}]}]}"))
+         (c (fx+ c (chk "json exact trace request" (equal j0 want-j0))))
+         ;; Exact metrics JSON check with signed INT64_MIN asInt and push-u64-dec! r=10 zero padding.
+         (m0 (pw/make-otelwiremetric "cnt" "" "1"
+               (pw/OMSum (vec (pw/make-otelnumberpoint (vec)
+                                (pw/make-otelu64 465661287 1321730058)
+                                (pw/make-otelu64 465661287 1331730047)
+                                nil (pw/make-otelu64 2147483648 0) 0))
+                 1 t)))
+         (jm (pj/otel-json-encode-metrics-request (pw/make-otelresource (vec) 0) sc0 (vec m0) ""))
+         (want-jm (cat "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[]},\"scopeMetrics\":[{\"scope\":{\"name\":\"s\",\"version\":\"1\"},"
+                       "\"metrics\":[{\"name\":\"cnt\",\"unit\":\"1\",\"sum\":{\"dataPoints\":[{\"startTimeUnixNano\":\"2000000000000000010\","
+                       "\"timeUnixNano\":\"2000000000009999999\",\"asInt\":\"-9223372036854775808\"}],"
+                       "\"aggregationTemporality\":1,\"isMonotonic\":true}}]}]}]}"))
+         (c (fx+ c (chk "json exact metrics request" (equal jm want-jm)))))
+    c))
+
+(def- test-metrics () -> i64
+  (let* ((c 0)
+         (u-pos0 (met/otel-f64-to-u64 0.0))
+         (u-neg0 (met/otel-f64-to-u64 -0.0))
+         (u-sub (met/otel-f64-to-u64 5e-324))
+         (u-neg (met/otel-f64-to-u64 -1.5))
+         (c (fx+ c (chk "f64->u64 +0.0" (and (fx= (pw/otelu64-hi32 u-pos0) 0) (fx= (pw/otelu64-lo32 u-pos0) 0)))))
+         (c (fx+ c (chk "f64->u64 -0.0" (and (fx= (pw/otelu64-hi32 u-neg0) 2147483648) (fx= (pw/otelu64-lo32 u-neg0) 0)))))
+         (c (fx+ c (chk "f64->u64 subnormal" (and (fx= (pw/otelu64-hi32 u-sub) 0) (fx= (pw/otelu64-lo32 u-sub) 1)))))
+         (c (fx+ c (chk "f64->u64 -1.5" (and (fx= (pw/otelu64-hi32 u-neg) 3220701184) (fx= (pw/otelu64-lo32 u-neg) 0)))))
+         ;; exp-fit-loop +/-1 ulp boundary parity across scale 20 -> 1 -> 0 -> -1 .. -11 around powers of 2 & subnormals.
+         (half-lo (bits->f64 (u64- (f64->bits 0.5) (u64 1))))
+         (half-hi (bits->f64 (u64+ (f64->bits 0.5) (u64 1))))
+         (one-lo (bits->f64 (u64- (f64->bits 1.0) (u64 1))))
+         (one-hi (bits->f64 (u64+ (f64->bits 1.0) (u64 1))))
+         (two-lo (bits->f64 (u64- (f64->bits 2.0) (u64 1))))
+         (two-hi (bits->f64 (u64+ (f64->bits 2.0) (u64 1))))
+         (sq2-lo (bits->f64 (u64- (f64->bits 1.4142135623730951) (u64 1))))
+         (sq2-hi (bits->f64 (u64+ (f64->bits 1.4142135623730951) (u64 1))))
+         (dmin-lo (bits->f64 (u64- (f64->bits 2.2250738585072014e-308) (u64 1))))
+         (dmin-hi (bits->f64 (u64+ (f64->bits 2.2250738585072014e-308) (u64 1))))
+         (c (fx+ c (chk "exphist ulp parity pos scale 20->pos"
+                     (exp-downscale-parity-p 16 20 (vec one-lo 1.0 one-hi sq2-lo sq2-hi two-lo 2.0 two-hi)))))
+         (c (fx+ c (chk "exphist ulp parity cross 1->0->neg"
+                     (exp-downscale-parity-p 4 20 (vec half-lo 0.5 half-hi one-lo 1.0 one-hi 8.0 64.0)))))
+         (c (fx+ c (chk "exphist ulp parity subnormal+huge"
+                     (exp-downscale-parity-p 8 20 (vec dmin-lo 2.2250738585072014e-308 dmin-hi 1.0 1e200 -1.0 -1e200)))))
+         ;; Instrument name boundary checks around ASCII 44..58 ('-'=45, '.'=46, '/'=47, '0'..'9'=48..57, '_'=95).
+         (c (fx+ c (chk "inst name valid punct" (ok-p (met/otel-meter-register-counter (met/otel-meter-new) "a-b.c/09_Z" "" "1" 1)))))
+         (c (fx+ c (chk "inst name reject comma 44" (not (ok-p (met/otel-meter-register-counter (met/otel-meter-new) "a,b" "" "1" 1))))))
+         (c (fx+ c (chk "inst name reject colon 58" (not (ok-p (met/otel-meter-register-counter (met/otel-meter-new) "a:b" "" "1" 1))))))
+         ;; Canonical attr key: 0, 1, 2, 3 attrs + exact meter value merge (3.0 + 4.0 == 7.0).
+         (a1 (pw/make-otelattr "b" (pw/OVStr "2")))
+         (a2 (pw/make-otelattr "a" (pw/OVStr "1")))
+         (a2-dup (pw/make-otelattr "a" (pw/OVStr "9")))
+         (a3 (pw/make-otelattr "c" (pw/OVInt64 (pw/make-otelu64 0 3))))
+         (c (fx+ c (chk "canon 0" (equal (met/otel-canonical-attr-key (vec)) ""))))
+         (c (fx+ c (chk "canon 1" (equal (met/otel-canonical-attr-key (vec a2)) "1:a=s1:1;"))))
+         (c (fx+ c (chk "canon 2 sorted" (equal (met/otel-canonical-attr-key (vec a1 a2)) "1:a=s1:1;1:b=s1:2;"))))
+         (c (fx+ c (chk "canon 2 dup last-wins" (equal (met/otel-canonical-attr-key (vec a2 a2-dup)) "1:a=s1:9;"))))
+         (c (fx+ c (chk "canon 3 sorted" (equal (met/otel-canonical-attr-key (vec a3 a1 a2)) "1:a=s1:1;1:b=s1:2;1:c=i0:3;"))))
+         (m0 (match (met/otel-meter-register-counter (met/otel-meter-new) "req.cnt" "" "1" 2) ((res/Ok m) m) ((res/Err e) (error e))))
+         (m1 (match (met/otel-meter-record-num m0 "req.cnt" (vec a1 a2) 3.0) ((res/Ok m) m) ((res/Err e) (error e))))
+         (m2 (match (met/otel-meter-record-num m1 "req.cnt" (vec a2 a1) 4.0) ((res/Ok m) m) ((res/Err e) (error e))))
+         (col (met/otel-meter-collect m2 (pw/otel-u64-zero) (pw/otel-u64-from-i64 10)))
+         (wm (at (cdr col) 0))
+         (c (fx+ c (chk "meter exact merged sum 7.0"
+                     (match (pw/otelwiremetric-data wm)
+                       ((pw/OMSum pts _ _)
+                        (and (fx= (len pts) 1)
+                             (let ((v (pw/otelnumberpoint-val (at pts 0))))
+                               (and (fx= (pw/otelu64-hi32 v) 1075576832) (fx= (pw/otelu64-lo32 v) 0)))))
+                       (_ nil))))))
+    c))
+
+(def- test-sampler () -> i64
+  (let* ((c 0)
+         (c (fx+ c (chk "val-cfg ok" (ok-p (smp/otel-sampler-validate-cfg (fxor 3 (fxor (fxshl 2 5) (fxor (fxshl 1 7) (fxor (fxshl 2 9) (fxshl 0 11))))) 500000)))))
+         (c (fx+ c (chk "val-cfg bad arm0" (not (ok-p (smp/otel-sampler-validate-cfg (fxor 3 (fxshl 3 5)) 0))))))
+         (c (fx+ c (chk "val-cfg bad arm1" (not (ok-p (smp/otel-sampler-validate-cfg (fxor 3 (fxshl 3 7)) 0))))))
+         (c (fx+ c (chk "val-cfg bad arm2" (not (ok-p (smp/otel-sampler-validate-cfg (fxor 3 (fxshl 3 9)) 0))))))
+         (c (fx+ c (chk "val-cfg bad arm3" (not (ok-p (smp/otel-sampler-validate-cfg (fxor 3 (fxshl 3 11)) 0))))))
+         (w (match (smp/otel-sampler-parent-based-word 2 500000 2 1 0 2) ((res/Ok x) x) ((res/Err e) (error e))))
+         (o-rs (smp/otel-sampler-eval w t t 5 0 0))
+         (o-ru (smp/otel-sampler-eval w t t 4 0 0))
+         (o-ls (smp/otel-sampler-eval w t nil 7 0 0))
+         (o-lu (smp/otel-sampler-eval w t nil 6 0 0))
+         (o-r0 (smp/otel-sampler-eval w nil nil 0 0 0))
+         (o-r1 (smp/otel-sampler-eval w nil nil 0 262143 4294967295))
+         (c (fx+ c (chk "pb rem-s" (and (fx= (smp/sampleoutcome-decision o-rs) 2) (fx= (smp/sampleoutcome-trace-flags o-rs) 5)))))
+         (c (fx+ c (chk "pb rem-u" (and (fx= (smp/sampleoutcome-decision o-ru) 1) (fx= (smp/sampleoutcome-trace-flags o-ru) 4)))))
+         (c (fx+ c (chk "pb loc-s" (and (fx= (smp/sampleoutcome-decision o-ls) 0) (fx= (smp/sampleoutcome-trace-flags o-ls) 6)))))
+         (c (fx+ c (chk "pb loc-u" (and (fx= (smp/sampleoutcome-decision o-lu) 2) (fx= (smp/sampleoutcome-trace-flags o-lu) 7)))))
+         (c (fx+ c (chk "pb root ratio low" (and (fx= (smp/sampleoutcome-decision o-r0) 2) (fx= (smp/sampleoutcome-trace-flags o-r0) 1)))))
+         (c (fx+ c (chk "pb root ratio high" (and (fx= (smp/sampleoutcome-decision o-r1) 0) (fx= (smp/sampleoutcome-trace-flags o-r1) 0))))))
+    c))
+
+(def- test-context-hex-loop ((n i64) (acc i64)) -> i64
+  (if (fx> n 26)
+    acc
+    (let* ((raw (make-seq-bytes 0 n (strbuf-new n)))
+           (hx (ctx/otel-bytes-to-hex raw))
+           (rt (ctx/otel-hex-to-bytes hx))
+           (ok (and (fx= (len hx) (fxshl n 1)) (ok-eq-str rt raw))))
+      (test-context-hex-loop (fx+ n 1) (fx+ acc (chk (cat "hex rt len=" (str n)) ok))))))
+
+(def- test-context () -> i64
+  (let* ((c (test-context-hex-loop 0 0))
+         (c (fx+ c (chk "hex reject upper" (not (ok-p (ctx/otel-hex-to-bytes "00AB"))))))
+         (c (fx+ c (chk "hex reject odd" (not (ok-p (ctx/otel-hex-to-bytes "abc"))))))
+         (c (fx+ c (chk "hex reject bad low nibble"
+                     (err-eq-str (ctx/otel-hex-to-bytes "0g") "otel: invalid lowercase hex byte"))))
+         (c (fx+ c (chk "hex reject bad high nibble"
+                     (err-eq-str (ctx/otel-hex-to-bytes "g0") "otel: invalid lowercase hex byte"))))
+         (c (fx+ c (chk "byte-to-hex2 0" (equal (ctx/otel-byte-to-hex2 0) "00"))))
+         (c (fx+ c (chk "byte-to-hex2 ff" (equal (ctx/otel-byte-to-hex2 255) "ff"))))
+         (tp "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (ctx26 (match (ctx/otel-traceparent-to-ctx tp t) ((res/Ok s) s) ((res/Err e) (error e))))
+         (c (fx+ c (chk "ctx valid" (ctx/otel-ctx-valid-p ctx26))))
+         (c (fx+ c (chk "ctx tid hex" (ok-eq-str (ctx/otel-ctx-trace-id-hex ctx26) "4bf92f3577b34da6a3ce929d0e0e4736"))))
+         (c (fx+ c (chk "ctx sid hex" (ok-eq-str (ctx/otel-ctx-span-id-hex ctx26) "00f067aa0ba902b7"))))
+         (c (fx+ c (chk "ctx invalid short" (not (ctx/otel-ctx-valid-p "short")))))
+         (c (fx+ c (chk "ctx reject paired oversized limbs"
+                     (err-eq-str (ctx/otel-ctx-encode (ctx/make-otelctxparts 4294967297 0 0 0 4294967298 0 1 t))
+                       "otel: context limb out of u32 range"))))
+         (c (fx+ c (chk "ctx reject paired negative limbs"
+                     (err-eq-str (ctx/otel-ctx-encode (ctx/make-otelctxparts -1 -2 0 0 1 0 1 t))
+                       "otel: context limb out of u32 range"))))
+         ;; General >3-member baggage with %XX and ;props exercising inlined bag-valid-sm.
+         (bag5 "k1=v1%20a;p1=x;p1b,k2=v2;p2,k3=v3%2Fc,k4=v4,k5=v5%3D1;p5=ok")
+         (c (fx+ c (chk "bag5 valid" (ctx/otel-baggage-valid-p bag5))))
+         (c (fx+ c (chk "bag5 parse" (ok-p (ctx/otel-parse-baggage bag5)))))
+         (c (fx+ c (chk "bag bad pct" (not (ctx/otel-baggage-valid-p "k1=v1,k2=v2,k3=v3,k4=v%2G")))))
+         (c (fx+ c (chk "ts multi-tenant" (ctx/otel-tracestate-valid-strict-p "1a@vendor=ok,rojo=00f067aa0ba902b7")))))
+    c))
+
+(def- test-sdk-and-http () -> i64
+  (let* ((c 0)
+         (res0 (pw/make-otelresource (vec (pw/make-otelattr "service.name" (pw/OVStr "svc"))) 0))
+         (sc0 (pw/make-otelscope "sc" "1.0" (vec) 0))
+         (z8 (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) (u64 0))))
+         (sp0 (pw/make-otelrawspan "0123456789abcdef" "01234567" z8 1 t nil 2 0 "" "" "op0"
+                (pw/make-otelu64 395812094 100) (pw/make-otelu64 395812094 200) 0 0 0 (vec) (vec) (vec)))
+         (raw0 (match (pw/otel-raw-v1-encode sp0) ((res/Ok s) s) ((res/Err e) (error e))))
+         ;; otel-decode-raw-batch with mixed valid + malformed records.
+         (dec (sdk/otel-decode-raw-batch (vec raw0 "bad-raw" raw0)))
+         (c (fx+ c (chk "sdk decode valid=2 err=1" (and (fx= (len (car dec)) 2) (fx= (cdr dec) 1)))))
+         ;; otel-subbatch-encode PB & JSON exact parity with single-request encoders.
+         (sb-pb (sdk/otel-subbatch-encode res0 sc0 "" 0 (car dec) 0))
+         (want-pb (pw/otel-pb-encode-trace-request res0 sc0 (car dec) ""))
+         (c (fx+ c (chk "sdk subbatch pb exact"
+                     (match sb-pb
+                       ((res/Ok xs) (and (fx= (len xs) 1) (fx= (cdr (car xs)) 2) (equal (car (car xs)) want-pb)))
+                       ((res/Err _) nil)))))
+         (sb-js (sdk/otel-subbatch-encode res0 sc0 "" 1 (car dec) 0))
+         (want-js (pj/otel-json-encode-trace-request res0 sc0 (car dec) ""))
+         (c (fx+ c (chk "sdk subbatch json exact"
+                     (match sb-js
+                       ((res/Ok xs) (and (fx= (len xs) 1) (fx= (cdr (car xs)) 2) (equal (car (car xs)) want-js)))
+                       ((res/Err _) nil)))))
+         (c (fx+ c (chk "sdk subbatch cap reject" (not (ok-p (sdk/otel-subbatch-encode res0 sc0 "" 0 (car dec) 16))))))
+         ;; Wasm staging queue FIFO parity.
+         (st0 (sdk/otel-wasm-staging-push (sdk/otel-wasm-staging-push (sdk/otel-wasm-staging-new) "b1") "b2"))
+         (tk1 (sdk/otel-wasm-take-batch st0))
+         (tk2 (sdk/otel-wasm-take-batch (cdr tk1)))
+         (c (fx+ c (chk "sdk wasm staging fifo"
+                     (and (equal (car tk1) "b1") (equal (car tk2) "b2")
+                          (fx= (sdk/otelwasmstaging-count (cdr tk2)) 0)
+                          (fx= (sdk/otelwasmstaging-total-bytes (cdr tk2)) 0)))))
+         ;; otel.export_http URL parser case-insensitive scheme, default ports, query path, and rejections.
+         (c (fx+ c (chk "http url mixed case"
+                     (match (ohttp/otel-http-parse-url "HtTp://127.0.0.1/base?x=1" "/v1/traces")
+                       ((res/Ok t0)
+                        (and (not (ohttp/otelhttptarget-tls-p t0))
+                             (equal (ohttp/otelhttptarget-host t0) "127.0.0.1")
+                             (fx= (ohttp/otelhttptarget-port t0) 80)
+                             (equal (ohttp/otelhttptarget-path t0) "/base/v1/traces?x=1")))
+                       ((res/Err _) nil)))))
+         (c (fx+ c (chk "https url upper case"
+                     (match (ohttp/otel-http-parse-url "HTTPS://[::1]:4318" "/v1/metrics")
+                       ((res/Ok t0)
+                        (and (ohttp/otelhttptarget-tls-p t0)
+                             (equal (ohttp/otelhttptarget-host t0) "::1")
+                             (fx= (ohttp/otelhttptarget-port t0) 4318)
+                             (equal (ohttp/otelhttptarget-path t0) "/v1/metrics")))
+                       ((res/Err _) nil)))))
+         (c (fx+ c (chk "http url bad scheme ftp" (not (ok-p (ohttp/otel-http-parse-url "ftp://127.0.0.1" "/v1/traces"))))))
+         (c (fx+ c (chk "http url bad scheme httx" (not (ok-p (ohttp/otel-http-parse-url "httx://127.0.0.1" "/v1/traces"))))))
+         (c (fx+ c (chk "http url bad slash" (not (ok-p (ohttp/otel-http-parse-url "http:/127.0.0.1" "/v1/traces"))))))
+         (c (fx+ c (chk "http url userinfo reject" (not (ok-p (ohttp/otel-http-parse-url "http://u@127.0.0.1" "/v1/traces"))))))
+         (c (fx+ c (chk "http retry-after clamp"
+                     (and (fx= (ohttp/otel-http-parse-retry-after-ms "5") 5000)
+                          (fx= (ohttp/otel-http-parse-retry-after-ms "99999") 60000)
+                          (fx= (ohttp/otel-http-parse-retry-after-ms "5abc") 0))))))
+    c))
+
+(def main () -> str
+  (let* ((n1 (test-proto-json))
+         (n2 (test-metrics))
+         (n3 (test-sampler))
+         (n4 (test-context))
+         (n5 (test-sdk-and-http))
+         (tot (fx+ (fx+ n1 n2) (fx+ (fx+ n3 n4) n5))))
+    (cat "OTEL_SDK_PERF_REGRESS checks=" (str tot) " ALL_TESTS_PASSED")))

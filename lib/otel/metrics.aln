@@ -135,14 +135,12 @@
   (def- f64-finite-p ((x f64)) -> bool
     (let ((d (f64- x x))) (f64= d d)))
 
-  ;; Convert an f64 into exact IEEE-754 (hi32, lo32) OtelU64 limbs without BigInt allocation.
+  ;; Convert an f64 into exact IEEE-754 (hi32, lo32) OtelU64 limbs directly via f64->bits (zero heap buffer).
   (def otel-f64-to-u64 ((x f64)) -> pw/OtelU64
-    (let ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x))))
-      (pw/make-otelu64 (bytes-u32-at b 4) (bytes-u32-at b 0))))
-
-  ;; Reconstruct an f64 from unsigned (hi32, lo32) words without BigInt allocation.
-  (def- u32s-to-f64 ((hi i64) (lo i64)) -> f64
-    (bytes-f64-at (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) lo) hi)) 0))
+    (let* ((bits (f64->bits x))
+           (hi0 (u64->i64 (u64-shr bits 32)))
+           (lo0 (u64->i64 (u64-and bits (u64 4294967295)))))
+      (pw/make-otelu64 (if (fixnump hi0) hi0 0) (if (fixnump lo0) lo0 0))))
 
   ;; Convert a non-negative i64 count to OtelU64.
   (def- count-to-u64 ((c i64)) -> pw/OtelU64
@@ -402,15 +400,10 @@
   ;; 3. ExponentialHistogram (<= 160 buckets/sign, ~58-bit split ln, O(1) pvec, scale >= -11)
   ;; ---------------------------------------------------------------------------
 
-  ;; Pure floor(x) as signed i64 for finite f64 values within integer range (clamped at +-2^52).
+  ;; Hardware floor(x) as signed i64 for finite bounded f64 values inside exp-map-index.
   (def- f64-floor-i64 ((x f64)) -> i64
-    (cond
-      ((not (f64-finite-p x)) 0)
-      ((not (f64< x 4503599627370496.0)) 4503599627370496)
-      ((not (f64> x -4503599627370496.0)) -4503599627370496)
-      (t (let* ((t0 (f64->int x))
-                (q (if (fixnump t0) t0 0)))
-           (if (and (f64< x 0.0) (not (f64= (f64 q) x))) (fx- q 1) q)))))
+    (let ((q (f64->int (f64-floor x))))
+      (if (fixnump q) q 0)))
 
   ;; Error-free Dekker TwoProd (a * b = p_hi + p_lo) for bounded magnitudes (|a|, |b| < 1e100, zero FMA required).
   (def- f64-two-prod ((a f64) (b f64)) -> (values f64 f64)
@@ -462,16 +455,19 @@
                (ln-lo (f64- s-lo (f64- ln-hi s-hi))))
           (values ln-hi ln-lo)))))
 
-  ;; Extract the IEEE-754 unbiased exponent and power-of-two flag. Build the normalized mantissa only for log2.
+  ;; Extract the IEEE-754 unbiased exponent and power-of-two flag directly from raw bits (zero allocation).
   (def- f64-frexp-bin ((v f64) (scale i64)) -> (values i64 f64 bool)
     (let* ((subnormal (f64< v 2.2250738585072014e-308))
-           (u (otel-f64-to-u64 (if subnormal (f64* v 18014398509481984.0) v)))
-           (hi (pw/otelu64-hi32 u))
-           (lo (pw/otelu64-lo32 u))
-           (e (fx- (fxand (fxshr hi 20) 2047) (if subnormal 1077 1023)))
-           (mhi (fxand hi 1048575))
-           (exact-p2 (fx= (fxor mhi lo) 0)))
-      (values e (if (or (fx<= scale 0) exact-p2) 1.0 (u32s-to-f64 (fxor 1072693248 mhi) lo)) exact-p2)))
+           (bits (f64->bits (if subnormal (f64* v 18014398509481984.0) v)))
+           (exp0 (u64->i64 (u64-and (u64-shr bits 52) (u64 2047))))
+           (e (fx- (if (fixnump exp0) exp0 0) (if subnormal 1077 1023)))
+           (mant (u64-and bits (u64 4503599627370495)))
+           (exact-p2 (u64= mant (u64 0))))
+      (values e
+        (if (or (fx<= scale 0) exact-p2)
+          1.0
+          (bits->f64 (u64-or mant (u64-shl (u64 1023) 52))))
+        exact-p2)))
 
   ;; Map positive finite v > 0 to its OTel ExponentialHistogram bucket index at scale using ~58-bit split log2 (OTel <= 1-bucket error bound).
   (def- exp-map-index ((v f64) (scale i64)) -> i64
@@ -563,13 +559,13 @@
           (fx<= (fx+ (fx- new-hi new-off) 1) max-b)))))
 
   ;; Tail-recursive downscale loop preserving exact scale alignment down to scale -11 (fits full IEEE-754 range in 2 buckets).
+  ;; Uses idx' = floor(idx / 2) = (fxshr idx 1) on downscale instead of recomputing ~58-bit ln per scale step.
   (def- exp-fit-loop ((sc i64) (pos ExpBucketStore) (neg ExpBucketStore) (max-b i64)
-                      (abs-v f64) (is-pos bool)) -> (values i64 ExpBucketStore ExpBucketStore)
-    (let* ((idx (exp-map-index abs-v sc))
-           (target (if is-pos pos neg)))
+                      (idx i64) (is-pos bool)) -> (values i64 ExpBucketStore ExpBucketStore)
+    (let ((target (if is-pos pos neg)))
       (if (or (store-fits-p target idx max-b) (fx<= sc -11))
         (if is-pos (values sc (store-inc-idx pos idx) neg) (values sc pos (store-inc-idx neg idx)))
-        (exp-fit-loop (fx- sc 1) (downscale-store pos) (downscale-store neg) max-b abs-v is-pos))))
+        (exp-fit-loop (fx- sc 1) (downscale-store pos) (downscale-store neg) max-b (fxshr idx 1) is-pos))))
 
   ;; Record one finite sample v into an ExponentialHistogram in O(1) steady-state (omits sum if v < 0).
   (def otel-exp-hist-record ((h ExpHistState) (v f64)) -> ExpHistState
@@ -587,12 +583,13 @@
           (make-exphiststate (exphiststate-scale h) (exphiststate-max-buckets h)
             (exphiststate-zero-threshold h) cnt sm hn t mn mx
             (fx+ (exphiststate-zero-count h) 1) (exphiststate-pos h) (exphiststate-neg h))
-          (bind ((sc2 i64) (pos2 ExpBucketStore) (neg2 ExpBucketStore))
-                (exp-fit-loop (exphiststate-scale h) (exphiststate-pos h) (exphiststate-neg h)
-                  (exphiststate-max-buckets h) abs-v (f64> v 0.0))
-            (make-exphiststate sc2 (exphiststate-max-buckets h)
-              (exphiststate-zero-threshold h) cnt sm hn t mn mx
-              (exphiststate-zero-count h) pos2 neg2))))))
+          (let ((sc0 (exphiststate-scale h)))
+            (bind ((sc2 i64) (pos2 ExpBucketStore) (neg2 ExpBucketStore))
+                  (exp-fit-loop sc0 (exphiststate-pos h) (exphiststate-neg h)
+                    (exphiststate-max-buckets h) (exp-map-index abs-v sc0) (f64> v 0.0))
+              (make-exphiststate sc2 (exphiststate-max-buckets h)
+                (exphiststate-zero-threshold h) cnt sm hn t mn mx
+                (exphiststate-zero-count h) pos2 neg2)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Bounded Meter Registry (<= 256 Instruments, <= 2048 Total Series incl. Overflow)
@@ -601,13 +598,13 @@
   ;; Construct an empty OtelMeter.
   (def otel-meter-new () -> OtelMeter (make-otelmeter (map)))
 
-  ;; True iff s[i..n) holds only instrument-name tail bytes: alphanumeric, "_", ".", "-", or "/".
+  ;; True iff s[i..n) holds only instrument-name tail bytes: alphanumeric, "_", ".", "-", or "/" (45..57 is '-', '.', '/', '0'..'9').
   (def- instrument-name-tail-p ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (byte s i)))
         (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-                 (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 46) (fx= b 45) (fx= b 47))
+                 (and (fx>= b 45) (fx<= b 57)) (fx= b 95))
              (instrument-name-tail-p s (fx+ i 1) n)))))
 
   ;; True iff nm matches ALPHA 0*254 ("_" / "." / "-" / "/" / ALPHA / DIGIT), the instrument name syntax.
@@ -668,16 +665,19 @@
         ((res/Ok _)
          (register-inst m (make-metricinstrument name desc unit (IKExpHist) temp (vec) max-buckets scale (map) 0))))))
 
-  ;; Resolve canonical series key, reserving slot 2048 for "__overflow__" so (len sm) NEVER exceeds 2048.
+  ;; Resolve canonical series key, effective attrs, overflow flag, and existing entry in ONE map lookup on hits,
+  ;; reserving slot 2048 for "__overflow__" so (len sm) NEVER exceeds 2048.
   (def- resolve-series-key ((sm (map str SeriesEntry)) (attrs (vec pw/OtelAttr)))
-    -> (values str (vec pw/OtelAttr) bool)
-    (let ((k0 (otel-canonical-attr-key attrs)))
+    -> (values str (vec pw/OtelAttr) bool (? SeriesEntry))
+    (let* ((k0 (otel-canonical-attr-key attrs))
+           (is-ov (equal k0 "__overflow__"))
+           (old (if is-ov nil (get sm k0))))
       (cond
-        ((equal k0 "__overflow__") (values "__overflow__" (overflow-attrs) t))
-        ((has sm k0) (values k0 attrs nil))
-        ((fx>= (if (has sm "__overflow__") (fx- (len sm) 1) (len sm)) 2047)
-         (values "__overflow__" (overflow-attrs) t))
-        (t (values k0 attrs nil)))))
+        ((not (null old)) (values k0 attrs nil old))
+        ((and (not is-ov)
+              (let ((n (len sm))) (or (fx< n 2047) (and (fx= n 2047) (has sm "__overflow__")))))
+         (values k0 attrs nil nil))
+        (t (values "__overflow__" (overflow-attrs) t (get sm "__overflow__"))))))
 
   ;; Replace inst's series map and overflow counter cleanly.
   (def- inst-with-series ((inst MetricInstrument) (sm (map str SeriesEntry)) (ov bool)) -> MetricInstrument
@@ -708,9 +708,8 @@
   (def- update-num-series ((m OtelMeter) (inst MetricInstrument) (attrs (vec pw/OtelAttr))
                            (v f64) (replace bool)) -> OtelMeter
     (let ((sm (metricinstrument-series inst)))
-      (bind ((k str) (eff-attrs (vec pw/OtelAttr)) (ov bool)) (resolve-series-key sm attrs)
-        (let* ((old (get sm k))
-               (next-v (if (or replace (null old)) v
+      (bind ((k str) (eff-attrs (vec pw/OtelAttr)) (ov bool) (old (? SeriesEntry))) (resolve-series-key sm attrs)
+        (let* ((next-v (if (or replace (null old)) v
                          (match (seriesentry-val old) ((SVNum cur) (f64+ cur v)) (_ v))))
                (entry (make-seriesentry (if (null old) eff-attrs (seriesentry-attrs old)) (SVNum next-v))))
           (make-otelmeter (put (otelmeter-instruments m) (metricinstrument-name inst)
@@ -725,29 +724,24 @@
         ((not (f64-finite-p v)) (res/Err "otel: non-finite histogram sample"))
         (t
          (let ((sm (metricinstrument-series inst)))
-           (bind ((k str) (eff-attrs (vec pw/OtelAttr)) (ov bool)) (resolve-series-key sm attrs)
-             (let ((old (get sm k)))
+           (bind ((k str) (eff-attrs (vec pw/OtelAttr)) (ov bool) (old (? SeriesEntry))) (resolve-series-key sm attrs)
+             (let ((eattrs (if (null old) eff-attrs (seriesentry-attrs old))))
                (match (metricinstrument-kind inst)
                  ((IKExplicitHist)
                   (let* ((bs (metricinstrument-bounds inst))
-                         (h0 (if (null old)
-                               (make-explicithiststate bs (pvec-zeros (fx+ (len bs) 1)) 0 0.0 nil nil 0.0 0.0)
-                               (match (seriesentry-val old) ((SVExplicit eh) eh)
-                                 (_ (make-explicithiststate bs (pvec-zeros (fx+ (len bs) 1)) 0 0.0 nil nil 0.0 0.0)))))
-                         (entry (make-seriesentry (if (null old) eff-attrs (seriesentry-attrs old))
-                                  (SVExplicit (otel-explicit-hist-record h0 v)))))
+                         (h0 (match (if (null old) nil (seriesentry-val old))
+                               ((SVExplicit eh) eh)
+                               (_ (make-explicithiststate bs (pvec-zeros (fx+ (len bs) 1)) 0 0.0 nil nil 0.0 0.0))))
+                         (entry (make-seriesentry eattrs (SVExplicit (otel-explicit-hist-record h0 v)))))
                     (res/Ok (make-otelmeter (put (otelmeter-instruments m) name
                                               (inst-with-series inst (put sm k entry) ov))))))
                  ((IKExpHist)
-                  (let* ((eb (make-expbucketstore 0 (pvec-empty)))
-                         (h0 (if (null old)
-                               (make-exphiststate (metricinstrument-exp-scale inst)
-                                 (metricinstrument-exp-max-buckets inst) 0.0 0 0.0 nil nil 0.0 0.0 0 eb eb)
-                               (match (seriesentry-val old) ((SVExp eh) eh)
-                                 (_ (make-exphiststate (metricinstrument-exp-scale inst)
+                  (let* ((h0 (match (if (null old) nil (seriesentry-val old))
+                               ((SVExp eh) eh)
+                               (_ (let ((eb (make-expbucketstore 0 (pvec-empty))))
+                                    (make-exphiststate (metricinstrument-exp-scale inst)
                                       (metricinstrument-exp-max-buckets inst) 0.0 0 0.0 nil nil 0.0 0.0 0 eb eb)))))
-                         (entry (make-seriesentry (if (null old) eff-attrs (seriesentry-attrs old))
-                                  (SVExp (otel-exp-hist-record h0 v)))))
+                         (entry (make-seriesentry eattrs (SVExp (otel-exp-hist-record h0 v)))))
                     (res/Ok (make-otelmeter (put (otelmeter-instruments m) name
                                               (inst-with-series inst (put sm k entry) ov))))))
                  (_ (res/Err "otel: instrument is not a histogram"))))))))))
