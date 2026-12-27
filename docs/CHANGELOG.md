@@ -72,6 +72,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   instructions), with `11%` to `15%` fewer in the emitter and byte-identical traces. Failing runtime stubs return
   straight to the function's error exit, metering, allocation and arena checks exist once per module, and a complete
   fast path traps instead of repeating its test in the C runtime.
+- **Standard library parity on Windows x64:** A new gate builds 41 library workloads for Linux and Windows at `-O1` and
+  `-O2`, runs the Windows programs under Wine, and requires the expected exit status and last line plus identical standard
+  output and standard error. It covers `sh/cwd` and `sh/abs-path` in both runtimes. The Windows path rules are public as
+  the pure `sh/win-abs-path`, which works on any host. `sh/cwd` itself is unchanged, and new tests pin what it does on Linux:
+  `nil` once the path of the working directory no longer exists, which includes the `/proc` directory of an ended
+  process, and an error when a parent directory cannot be searched.
 - **Hopper `sm_90a` WGMMA grouped GEMM serpentine swizzle, TMA L2 hints, FA3 hoist, and FP8 autotune:**
   Added serpentine (zigzag) `GROUP_M=16` N-tile swizzle, TMA `.L2::cache_hint` (`evict_last` for A,
   `evict_normal` for B via `wgmma_isa/tma-l2`), fast shift/mask decoding for `gmr in {8, 16}`, and

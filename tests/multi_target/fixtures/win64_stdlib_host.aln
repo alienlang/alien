@@ -1,0 +1,48 @@
+;;; Host-facing standard library workload for the Windows parity suite.
+;;; The program runs in a fresh directory on each platform and prints only values that must not depend on the host, so Linux and Windows output can be compared byte for byte. Working directory and path rules live in win64_stdlib_paths.aln, which also runs under --acr. It returns 7 on purpose, which checks exit-status parity as well as output.
+
+(import sh :as sh)
+(import str :as s)
+(import path :as path)
+(import cli :as cli)
+(import result :as res)
+(import testkit :as tk)
+(import bench :as bench)
+
+;; Print one labelled result.
+(def- show ((label str) (v any)) -> i64 !io
+  (print (cat label " " (format-sexp v)))
+  0)
+
+;; Filesystem round trip with CRLF and binary bytes, which no layer may translate.
+(def- fs-cases () -> i64 (!io !fs-ro !fs !try)
+  (let* ((body (cat "hello\r\nworld\n" (bytes-byte 0) (bytes-byte 255) (bytes-byte 128)))
+         (made (sh/mkdir-p "a/b/c"))
+         (wrote (write-file "a/b/f.bin" body))
+         (back (read-file "a/b/f.bin"))
+         (atomic (sh/write-atomic "a/b/f.bin" "second\r\n" nil))
+         (again (read-file "a/b/f.bin")))
+    (show "fs"
+      (list made wrote (equal back body) (len back) atomic again
+            (sh/file-p "a/b/f.bin") (sh/dir-p "a/b") (sh/exists-p "a/b/c")
+            (sh/file-size "a/b/f.bin") (sh/symlink-p "a/b/f.bin")
+            (equal (sh/abs-path "a/b/f.bin") (sh/abs-path "a/x/../b/./f.bin"))
+            (nth 0 (sys-stat "a/b/f.bin"))))))
+
+;; Pure helpers from the scripting modules, plus clock and randomness checks that print shapes rather than values.
+(def- pure-cases () -> i64 (!io !fs-ro)
+  (show "pure"
+    (list (path/normalize-lexical "/a//b/./c/..") (path/resolve-lexical "/work" "a/../../etc")
+          (sh/dirname "/a/b/c") (sh/basename "/a/b/c.txt") (sh/path-join "/a" "b")
+          (s/split-lines "a\r\nb\nc\r\n") (s/trim "  x\r\n") (s/bytes-to-hex "Az")
+          (cli/format-usage "tool" "does things" nil)
+          (tk/expect-eq "n" 42 42) (bench/median-i64 (list 5 1 3)) (bench/ratio-str 3.0 2.0)
+          (fx> (sys-time-ns) 0) (fx> (sys-wall-seconds) 1700000000)
+          (len (sys-random-bytes 16)) (len (sh/rand-hex 8)))))
+
+;; Run every host case and return a distinctive status. The gate reads its verdict from the last line.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+  (fs-cases)
+  (pure-cases)
+  (print "HOST_FIXTURE_DONE")
+  7)

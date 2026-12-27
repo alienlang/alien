@@ -1,0 +1,47 @@
+;;; Working directory and path workload for the Windows parity suite, built for the stock and the actor runtime.
+;;; Both runtimes answer sys-getcwd and sys-lstat through different code on Windows, so each must pass the same cases. The program checks sh/cwd and sh/abs-path against the table of its own host and prints only the cases that went wrong, so all outputs can be compared byte for byte.
+
+(import sh :as sh)
+
+;; One case of sh/abs-path: the path and what this host must answer.
+(type PathCase (pair str (? str)))
+
+;; The working directory as the system reports it. This does not ask sh, so a wrong answer there cannot also pick the wrong expectations here.
+(def- windows-p ((d str)) -> bool (and (fx> (len d) 2) (fx= (byte d 1) 58) (fx= (byte d 2) 92)))
+
+;; Cases that this host got wrong, as (path got want) lists.
+(def- wrong-paths ((cases (list PathCase)) (acc (list any))) -> (list any) !fs-ro
+  (if (null cases)
+    (reverse acc)
+    (let* ((c (car cases)) (got (sh/abs-path (car c))))
+      (wrong-paths (cdr cases) (if (equal got (cdr c)) acc (cons (list (car c) got (cdr c)) acc))))))
+
+;; What Windows must answer in directory here, whose drive is c, such as Z:. Another drive is Q:, or R: when Q: is the current one.
+(def- windows-cases ((c str) (here str)) -> (list PathCase)
+  (let* ((q (fx= (fxand (byte c 0) 223) 81)) (o (if q "R:" "Q:")) (lo (if q "r:" "q:")))
+    (list (cons "." here) (cons "x\\..\\y" (cat here "\\y")) (cons "a/b" (cat here "\\a\\b"))
+          (cons (cat c "rel") (cat here "\\rel")) (cons "1:rel" (cat here "\\1:rel"))
+          (cons (cat o "\\a\\b\\..\\c") (cat o "\\a\\c")) (cons (cat lo "/..") (cat lo "\\")) (cons (cat o "a") nil)
+          (cons "/a\\b\\..\\c" (cat c "\\a\\c")) (cons "\\a\\..\\..\\c" (cat c "\\c")) (cons "/" (cat c "\\"))
+          (cons "\\\\srv\\share\\a" "\\\\srv\\share\\a") (cons "//srv/share/a/../../b" "\\\\srv\\share\\b")
+          (cons "\\\\srv" nil) (cons "\\\\srv\\.." nil) (cons "\\\\\\srv\\share" nil) (cons "//./NUL" nil)
+          (cons "\\\\?\\C:\\x" nil) (cons "" nil))))
+
+;; What a POSIX host must answer for the same spellings, where a drive, a share and a backslash are ordinary names.
+(def- posix-cases ((here str)) -> (list PathCase)
+  (list (cons "." here) (cons "x\\..\\y" (cat here "/x\\..\\y")) (cons "a/b" (cat here "/a/b"))
+        (cons "Q:\\a\\b\\..\\c" (cat here "/Q:\\a\\b\\..\\c")) (cons "q:/.." here) (cons "Q:a" (cat here "/Q:a"))
+        (cons "/a\\b\\..\\c" "/a\\b\\..\\c") (cons "\\a" (cat here "/\\a")) (cons "/" "/")
+        (cons "\\\\srv\\share\\a" (cat here "/\\\\srv\\share\\a")) (cons "//srv/share/a/../../b" "/srv/b")
+        (cons "//./NUL" "/NUL") (cons "" nil)))
+
+;; Print whether sh/cwd names the real directory, the pure rules, and the cases that sh/abs-path got wrong.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((here (sys-getcwd)) (win (windows-p here)))
+    (print (cat "cwd " (format-sexp (list (equal (sh/cwd) here) (sh/dir-p here)))))
+    (print (cat "win-abs-path "
+                (format-sexp (list (sh/win-abs-path "a\\..\\b" "Z:\\w") (sh/win-abs-path "/a\\..\\b" "\\\\srv\\share\\w")
+                                   (sh/win-abs-path "\\\\srv\\.." "Z:\\w") (sh/win-abs-path "Z:b" "Y:\\w")))))
+    (print (cat "wrong-paths "
+                (format-sexp (wrong-paths (if win (windows-cases (sub here 0 2) here) (posix-cases here)) nil))))
+    0))
