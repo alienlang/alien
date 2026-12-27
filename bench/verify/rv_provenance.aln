@@ -2365,19 +2365,19 @@
     (let ((r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":bench/verify/run_verify.aln")) "")))
       (if (fx= (at r 0) 0) (parse-rv-extract-set (at r 1)) (map))))
 
-  ;; Parse NUL-delimited `git diff -z -M20% --name-status --diff-filter=R` triplets `(R<score> old new)` into `(old . new)` pairs.
-  (def- parse-rename-pairs ((toks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  ;; Parse NUL-delimited Git rename triplets `(R<score> old new)` for which both paths match keep?.
+  (def- parse-rename-pairs ((toks (list str)) (keep? (fn (str) bool)) (acc (list (pair str str)))) -> (list (pair str str))
     (if (null toks)
       (reverse acc)
       (let ((st (car toks)))
         (if (and (s/starts-with st "R") (pairp (cdr toks)) (pairp (cdr (cdr toks))))
           (let ((oldp (car (cdr toks)))
                 (newp (car (cdr (cdr toks)))))
-            (parse-rename-pairs (cdr (cdr (cdr toks)))
-              (if (and (pv/lean-path-p oldp) (pv/lean-path-p newp))
+            (parse-rename-pairs (cdr (cdr (cdr toks))) keep?
+              (if (and (keep? oldp) (keep? newp))
                 (cons (cons oldp newp) acc)
                 acc)))
-          (parse-rename-pairs (cdr toks) acc)))))
+          (parse-rename-pairs (cdr toks) keep? acc)))))
 
   ;; `move-error` for proof p between the base text old-raw and the snapshot. The base text is judged by the registrations
   ;; of the base, in bctx.
@@ -3015,8 +3015,8 @@
         (lower-loop x (fx+ i 1) n
           (cons (if (and (fx>= c 65) (fx<= c 90)) (sub "abcdefghijklmnopqrstuvwxyz" (fx- c 65) (fx- c 64)) (sub x i (fx+ i 1))) acc)))))
 
-  ;; Transition state #(git-root snapshot base-sha base-lock head-lock ctx spec-stems moves kept-lock). The last two come
-  ;; from debt-moves.
+  ;; Transition state #(git-root snapshot base-sha base-lock head-lock ctx spec-stems moves kept-lock base-c-paths head-sources).
+  ;; `moves` and `kept-lock` come from debt-moves; `head-sources` holds #(head-c-oids c-renames).
   (def- tr-ctx (tr) -> (vec any) (at tr 5))
 
   ;; Number of public statements in raw that use the extracted code named by an `extract:<name>` role, or -1 when the
@@ -3364,14 +3364,38 @@
       ((and (pairp old) (equal (car old) (car new))) (first-gained (cdr old) (cdr new)))
       (t (car new))))
 
-  ;; Changed collateral keeps every base clause and statement unless the proof it belongs to is debt that this range
-  ;; retires. New collateral has nothing to keep.
+  ;; Retirement needs a Git snapshot: the old path, its exact blob at any path in the head tree, and detected C-family
+  ;; renames must all be absent. An edited move below Git's similarity threshold cannot be fully detected automatically.
+  (def- retired-c-pin-p ((tr (vec any)) (p str)) -> bool !fs-ro
+    (let* ((snap (at tr 1)) (segs (s/split-char p 47))
+           (oid (map-get-or (at tr 9) p nil)) (head-sources (at tr 10))
+           (head-blobs (at head-sources 0)) (renames (at head-sources 1)))
+      (and renames oid (or (s/ends-with p ".h") (s/ends-with p ".c"))
+           (not (has head-blobs oid)) (not (has renames p)) (not (has-nul-p p 0 (len p))) (not (has-bad-seg-p segs))
+           (no-symlink-components-p snap segs) (not (sh/exists-p (sh/path-join snap p))))))
+
+  ;; The trusted checker must resolve every destination and compare real source definitions with Lean in the snapshot.
+  (def- check-pin-migration ((tr (vec any)) (p str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (exec-pins-check (at tr 1) (at (tr-ctx tr) 0) nil p)))
+      (if (eq (car r) 'ok)
+        (progn (print (cat "  [OK] migrated pins " p)) 0)
+        (range-fail (cat "pin migration failed live check: " (cdr r))))))
+
+  ;; Changed collateral keeps every base clause and statement unless its debt proof retires. A retired C constant pin
+  ;; keeps its exact Lean file, constant and integer value. Since .pins has no C-to-Alien symbol map, any live Alien
+  ;; constant with that same binding and value can be the destination.
   (def- check-collateral-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
     (if (or (null b-ent) (equal b-ent h-ent) (retired-collateral-p p (at tr 3) (at tr 8)))
       0
       (let* ((old-raw (or (blob-at (at tr 0) (at tr 2) p) (blob-at (at tr 0) (at tr 2) (pv/twin-path p))))
-             (lost (if (null old-raw) "cannot read base blob" (rvc/lost-obligation p (renamed-text (at tr 1) old-raw 0 0 nil) new-raw))))
-        (if (null lost) 0 (range-fail (cat "proof collateral weakened: " p ": " lost))))))
+             (base-text (if (null old-raw) nil (renamed-text (at tr 1) old-raw 0 0 nil)))
+             (lost (if (null base-text) "cannot read base blob" (rvc/lost-obligation p base-text new-raw))))
+        (cond
+          ((null lost) 0)
+          ((and base-text (s/ends-with p ".pins")
+                (rvc/pin-migration-p p base-text new-raw (lambda ((src str)) -> bool (retired-c-pin-p tr src))))
+           (check-pin-migration tr p))
+          (t (range-fail (cat "proof collateral weakened: " p ": " lost)))))))
 
   ;; txt from byte p on, scanned from byte i, with the other extension in every path of an Alien source that the candidate
   ;; tree only has under that extension. A clause about a renamed source is the same clause.
@@ -3462,7 +3486,7 @@
             (t fails))))))
 
   ;; Validate trusted base->head lockfile transition: monotone debt shrinkage + fail-closed guards on all non-debt changes.
-  (def- check-lock-transition ((root str) (snap str) (bsha str) (base-reg (map str any)) (head-reg (map str any)) (ctx (vec any))) -> i64 (!io !fs-ro !exec)
+  (def- check-lock-transition ((root str) (snap str) (bsha str) (base-reg (map str any)) (head-reg (map str any)) (ctx (vec any)) (base-c (map str str)) (head-sources (vec any))) -> i64 (!io !fs-ro !exec)
     (let* ((base-sorted (s/sort-strings (map-keys base-reg)))
            (head-sorted (s/sort-strings (map-keys head-reg)))
            (b-debt (count-debt-entries base-sorted base-reg 0))
@@ -3472,7 +3496,7 @@
            (mv (if (fx= (len gone) 0)
                  (vec (map) head-reg)
                  (debt-moves root snap bsha head-sorted gone base-reg head-reg (map) head-reg (map))))
-           (tr (vec root snap bsha base-reg head-reg ctx specs (at mv 0) (at mv 1)))
+           (tr (vec root snap bsha base-reg head-reg ctx specs (at mv 0) (at mv 1) base-c head-sources))
            (f0 (if (fx> h-debt b-debt)
                  (range-fail (cat "Debt increased (" (str b-debt) " -> " (str h-debt) ")"))
                  0))
@@ -3590,15 +3614,75 @@
       (drop-untagged-moves root snap bsha (cdr ps)
         (if (untagged-move-p root snap bsha (car ps)) acc (cons (car ps) acc)))))
 
+  ;; Case-insensitive C-family extensions for rename detection (exact copies are blocked at any path by blob OID).
+  (def- c-family-suffixes () -> (list str)
+    '(".c" ".h" ".m" ".mm" ".cc" ".cpp" ".cxx" ".c++" ".hh" ".hpp" ".hxx" ".h++" ".inc" ".inl" ".cu" ".cuh" ".metal"))
+
+  ;; Lowercase an ASCII byte for case-insensitive suffix comparison.
+  (def- ascii-lower-byte ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; True iff equal-length ASCII strings a and b match case-insensitively from byte i to n.
+  (def- ascii-ieq-p ((a str) (b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (ascii-lower-byte (byte a i)) (ascii-lower-byte (byte b i))) (ascii-ieq-p a b (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff extension ext matches any lowercase suffix in xs without case sensitivity.
+  (def- c-suffix-match-p ((ext str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (len ext) (len (car xs))) (ascii-ieq-p ext (car xs) 0 (len ext))) t)
+      (t (c-suffix-match-p ext (cdr xs)))))
+
+  ;; Recognize C-family paths case-insensitively in the base inventory and the rename scan.
+  (def- c-blob-path-p ((p str)) -> bool
+    (let ((dot (s/last-index-of p ".")))
+      (and (fx>= dot 0) (c-suffix-match-p (sub p dot (len p)) (c-family-suffixes)))))
+
+  ;; Read `ls-tree -r -z` records once. Index C-family blobs by path in the base and every blob by OID in the head,
+  ;; so an unchanged move to any path (including .inc/.cu/.txt or uppercase suffixes) cannot masquerade as retirement.
+  (def- tree-inventory ((entries (list str)) (by-path bool) (paths (list str)) (blobs (map str str))) -> (vec any)
+    (if (null entries)
+      (vec (reverse paths) blobs)
+      (let* ((entry (car entries)) (tab (bytes-find-byte entry 0 9)) (p (sub entry (fx+ tab 1) (len entry))))
+        (tree-inventory (cdr entries) by-path (cons p paths)
+          (if (and (string-eq-at entry 6 " blob ") (or (not by-path) (c-blob-path-p p)))
+            (let ((oid (sub entry 12 tab))) (if by-path (put blobs p oid) (put blobs oid p)))
+            blobs)))))
+
+  ;; Index detected moves by their old paths so each potential retirement needs only a lookup.
+  (def- rename-sources ((pairs (list (pair str str))) (m (map str bool))) -> (map str bool)
+    (if (null pairs) m (rename-sources (cdr pairs) (put m (car (car pairs)) t))))
+
+  ;; Match each C-family extension case-insensitively at any depth, including at the repository root.
+  (def- c-diff-specs ((suffixes (list str)) (acc (list str))) -> (list str)
+    (if (null suffixes) acc (c-diff-specs (cdr suffixes) (cons (cat ":(glob,icase)**/*" (car suffixes)) acc))))
+
+  ;; Compare all C-family paths in both trees, so Git sees destinations and unrelated paths cannot take a match.
+  ;; Clear inherited Git pathspec env vars so :(glob,icase) always applies, and fail closed on any Git warning.
+  (def- c-rename-sources ((root str) (base str) (head str)) -> (? (map str bool)) !exec
+    (let* ((cmd (list "env" "-u" "GIT_LITERAL_PATHSPECS" "-u" "GIT_NOGLOB_PATHSPECS"
+                      "-u" "GIT_GLOB_PATHSPECS" "-u" "GIT_ICASE_PATHSPECS"
+                      "git" "-C" root "diff" "--no-ext-diff" "--no-textconv" "--find-renames"
+                      "--name-status" "--diff-filter=R" "-z" base head "--"))
+           (r (sh/exec-cmd (append cmd (c-diff-specs (c-family-suffixes) nil)) "")))
+      (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+        (rename-sources (parse-rename-pairs (split-nul (at r 1)) c-blob-path-p nil) (map))
+        nil)))
+
   ;; Enumerate both Git trees and reconcile trusted base lockfile against candidate snapshot.
   ;; Post-bootstrap: allows debt retirement, byte-identical debt moves and valid coupled Tier-A/Support/collateral updates while failing closed on debt growth/swaps/tampering.
   ;; Bootstrap: requires zero .lean changes while installing wired gates and byte-exact lockfile.
-  (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str))) -> i64 (!io !fs-ro !exec)
-    (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z" "--name-only"))
+  (def- tree-check ((root str) (base str) (head (? str)) (snap str) (ctx (vec any)) (modded (list str)) (pins-chg (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((ls (list "git" "-C" root "ls-tree" "-r" "-z"))
            (a (sh/exec-cmd (append ls (list base)) ""))
            (b (sh/exec-cmd (if head (append ls (list head)) (list "git" "-C" root "ls-files" "-z")) ""))
-           (old (split-nul (at a 1)))
-           (new (split-nul (at b 1)))
+           (a-tree (tree-inventory (split-nul (at a 1)) t nil (map)))
+           (b-tree (if head (tree-inventory (split-nul (at b 1)) nil nil (map)) (vec (split-nul (at b 1)) nil)))
+           (old (at a-tree 0))
+           (new (at b-tree 0))
            (base-has-lock (not (null (member (pv/lock-path) old))))
            (head-has-lock (or (not (null (member (pv/lock-path) new)))
                               (sh/file-p (sh/path-join snap (pv/lock-path)))))
@@ -3625,7 +3709,8 @@
                       moves
                       (check-tracked-inventory new head-reg
                         (check-lock-transition root snap base (renamed-all snap (follow-moves (map-keys base-reg) base-reg head-reg (map)) head-reg)
-                                               head-reg ctx))))))))))
+                                               head-reg ctx (at a-tree 1)
+                                               (vec (at b-tree 1) (if (and head (pairp pins-chg)) (c-rename-sources root base head) nil))))))))))))
         (head-has-lock
          (cond
            ((or (not (equal (filter-paths old 'lean (map) nil) (filter-paths new 'lean (map) nil)))
@@ -4158,10 +4243,10 @@
                                (added (drop-untagged-moves root snap bsha
                                         (filter-paths (append (split-nul (at r-add 1)) unt-l) 'lean (map) nil) nil))
                                (modded (filter-paths (split-nul (at r-mod 1)) 'lean (map) nil))
-                               (renames (parse-rename-pairs (split-nul (at r-ren 1)) nil))
+                               (renames (parse-rename-pairs (split-nul (at r-ren 1)) pv/lean-path-p nil))
                                (chg-all (filter-paths (append (split-nul (at r-all 1)) unt-l) 'all (map) nil))
                                (pins-chg (filter-paths chg-all 'pins (map) nil))
-                               (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap ctx modded)))
+                               (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap ctx modded pins-chg)))
                                (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
                                (m-res (ratchet-check-modified root snap bsha (base-ctx ctx root bsha base-rv-ext modded) modded ctx (at rn-res 1) (at rn-res 0)))
                                (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (at ctx 19) (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
