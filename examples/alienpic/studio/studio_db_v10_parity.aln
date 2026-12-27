@@ -250,7 +250,7 @@
   err-rc)
 
 ;; Verify foreign worker pthread actually entered serve_loop (non-NULL ctx), last_error, and thread_detach
-;; (plus main-thread thread_detach inside adm_shell_destroy).
+;; (plus main-thread thread_detach once at the end of adm_shell_create and once inside adm_shell_destroy).
 (def- verify-worker-ops-ran () -> i64 (!io !ffi)
   (let ((s-n (c-worker-count 0))
         (e-n (c-worker-count 1))
@@ -262,7 +262,7 @@
       ((not (fx= c-n 1)) (fail "foreign worker pthread serve_loop did not receive non-NULL ctx" c-n))
       ((not (fx= e-n 1)) (fail "foreign worker pthread did not enter last_error exactly once" e-n))
       ((not (fx= dw-n 1)) (fail "foreign worker pthread did not enter thread_detach exactly once" dw-n))
-      ((not (fx= dm-n 1)) (fail "main thread did not enter thread_detach exactly once on destroy" dm-n))
+      ((not (fx= dm-n 2)) (fail "main thread did not enter thread_detach once on create and once on destroy" dm-n))
       (t 0))))
 
 ;; CLI entrypoint: run native shell smoke, bridge hint contract, and CRC32C/ADMF wire fixture export.
