@@ -1,0 +1,88 @@
+;;; Shared assertions for the dynamic and static callers on Win64 and Linux.
+(module interop_probe
+  (export check crt-case mixed-float-bits buffer-case record-case math-case probe)
+
+  (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c c-strlen "strlen" ((a c-str)) -> u64)
+
+  ;; memcmp must reach the differing byte after an embedded NUL. strlen uses a converted C string.
+  (def crt-case ((p int) (q int)) -> bool !ffi
+    (ffi-write-bytes p 4 (cat "A" (bytes-byte 0) "BC"))
+    (ffi-write-bytes q 4 (cat "A" (bytes-byte 0) "BD"))
+    (and (= (c-memcmp p q 3) 0) (< (c-memcmp p q 4) 0) (= (c-strlen "Alien") 5)))
+
+  ;; Report the exact assertion before the caller emits the success marker.
+  (def check (ok label) !io
+    (if ok t (progn (print (cat "FAIL " label)) nil)))
+
+  ;; Every address comes from the loader. Keep failed lookups away from call-c-fn.
+  (def- symbol ((lookup (fn (str) int !ffi)) (name str)) -> int (!io !ffi !try)
+    (let ((p (lookup name)))
+      (if (= p 0) (error (cat "missing export: " name)) p)))
+
+  ;; Bits of ffi_mix_float(2.5, 3, 0.1f, -2, 1.25) = 2.5 * 3 - 0.1f - 2 * 1.25. Every step after rounding 0.1 to
+  ;; binary32 is exact in binary64. Without that rounding the bits would be 4617202927970916762.
+  (def mixed-float-bits () -> int 4617202927969239040)
+
+  ;; Check return values, the interior address, and all bytes on either side of the edit.
+  (def buffer-case ((edit (fn (int i64) int !ffi))) -> bool !ffi
+    (let ((p (ffi-alloc-buf 5)))
+      (ffi-write-bytes p 5 (cat "A" (bytes-byte 0) "BC!"))
+      (let* ((short (edit p 3))
+             (before (ffi-read-str p 5))
+             (interior (edit p 4))
+             (after (ffi-read-str p 5)))
+        (ffi-free-buf p 5)
+        (and (= short 0) (equal before (cat "A" (bytes-byte 0) "BC!"))
+             (= interior (+ p 1)) (equal after (cat "A" (bytes-byte 0) (bytes-byte 255) "C!"))))))
+
+  ;; Test failure before success using a pad canary, a negative count and an exact binary fraction.
+  (def record-case ((edit (fn (int) i64 !ffi))) -> bool !ffi
+    (let ((p (ffi-alloc-buf 24)))
+      (ffi-write-i32 p 0 0)
+      (ffi-write-i32 p 4 305419896)
+      (ffi-write-f64 p 8 3.25)
+      (ffi-write-i64 p 16 -100)
+      (let* ((null-status (edit 0))
+             (bad-status (edit p))
+             (unchanged (and (f64= (ffi-read-f64 p 8) 3.25) (= (ffi-read-i64 p 16) -100))))
+        (ffi-write-i32 p 0 43981)
+        (let* ((ok-status (edit p))
+               (ok (and (= null-status -11) (= bad-status -22) unchanged (= ok-status 0)
+                        (= (ffi-read-u32 p 0) 43981) (= (ffi-read-u32 p 4) 305419896)
+                        (f64= (ffi-read-f64 p 8) 6.5) (= (ffi-read-i64 p 16) -107))))
+          (ffi-free-buf p 24)
+          ok))))
+
+  ;; Call the C math library, which no Alien compiler built. ldexp mixes a double with an int, and fmodf takes and
+  ;; returns floats: fmodf(5.1f, 2.0f) is exactly 5.1f - 4, so its bits also pin the rounding of 5.1 to binary32.
+  (def math-case ((lookup (fn (str) int !ffi))) -> bool (!io !ffi !try)
+    (let ((ldexp (symbol lookup "ldexp")) (fmodf (symbol lookup "fmodf")))
+      (and (f64= (call-c-fn (c-fn (f64 i32) -> f64) ldexp -1.5 4) -24.0)
+           (= (f64->bits (call-c-fn (c-fn (f32 f32) -> f32) fmodf 5.1 2.0)) 4607632778333257728))))
+
+  ;; Initialize the library before entering its exports and release its context before unloading.
+  (def probe ((lookup (fn (str) int !ffi))) -> bool (!io !ffi !try)
+    (let* ((start (symbol lookup "interop_alien_lib_init"))
+           (detach (symbol lookup "interop_alien_lib_thread_detach"))
+           (stop (symbol lookup "interop_alien_lib_shutdown"))
+           (ints (symbol lookup "ffi_mix_int"))
+           (floats (symbol lookup "ffi_mix_float"))
+           (buffer (symbol lookup "ffi_edit_buffer"))
+           (record (symbol lookup "ffi_edit_record"))
+           (missing (check (= (lookup "ffi_symbol_that_does_not_exist") 0) "missing symbol returns NULL")))
+      (and (check (= (call-c-fn (c-fn () -> i32) start) 0) "library init")
+           (let* ((i (check (= (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64)
+                                ints 4294967296 -2 3 -4 5 -6)
+                              4294967274) "integer arguments and return"))
+                  (f (check (= (f64->bits (call-c-fn (c-fn (f64 i64 f32 i32 f64) -> f64)
+                                            floats 2.5 3 0.1 -2 1.25))
+                              (mixed-float-bits)) "mixed floating-point arguments and return bits"))
+                  (b (check (buffer-case (lambda ((p int) (n i64)) -> int !ffi
+                                           (call-c-fn (c-fn (c-ptr i64) -> c-ptr) buffer p n)))
+                       "buffer bytes and returned pointer"))
+                  (r (check (record-case (lambda ((p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) record p)))
+                       "struct layout, writes and signed status"))
+                  (d (check (= (call-c-fn (c-fn () -> i32) detach) 0) "library thread detach"))
+                  (s (check (= (call-c-fn (c-fn () -> i32) stop) 0) "library shutdown")))
+             (and missing i f b r d s))))))

@@ -1,0 +1,96 @@
+;;; A stock Win64 executable imports only system APIs. Library exports come from GetProcAddress.
+(import interop_probe :as probe)
+
+(extern-c load-dll "LoadLibraryW" ((path c-ptr)) -> c-ptr)
+(extern-c dll-symbol "GetProcAddress" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c free-dll "FreeLibrary" ((handle c-ptr)) -> i32)
+(extern-c module-handle "GetModuleHandleW" ((name c-ptr)) -> c-ptr)
+(extern-c last-error "GetLastError" () -> u32)
+(extern-c utf8-to-wide "MultiByteToWideChar" ((code u32) (flags u32) (src c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c ticks "GetTickCount64" () -> u64)
+(extern-c process-id "GetCurrentProcessId" () -> u32)
+(extern-c perf-frequency "QueryPerformanceFrequency" ((frequency c-ptr)) -> i32)
+(extern-c virtual-alloc "VirtualAlloc" ((addr c-ptr) (size u64) (kind u32) (protect u32)) -> c-ptr)
+(extern-c virtual-free "VirtualFree" ((addr c-ptr) (size u64) (kind u32)) -> i32)
+
+;; UTF-16 length of valid UTF-8 plus the terminator: one unit per lead byte, and a second one for a surrogate pair.
+(def- utf16-units ((text str) (i i64) (acc i64)) -> i64
+  (if (= i (len text)) (+ acc 1)
+    (let ((b (byte text i)))
+      (utf16-units text (+ i 1) (+ acc (cond ((and (>= b 128) (< b 192)) 0) ((>= b 240) 2) (t 1)))))))
+
+;; Strict CP_UTF8 conversion must write exactly the expected number of code units, terminator included.
+(def- widen ((text str) (dst int)) -> bool !ffi
+  (= (utf8-to-wide 65001 8 text -1 dst 1024) (utf16-units text 0 0)))
+
+;; "A", e with acute (U+00E9) and a rocket (U+1F680) take five code units with a surrogate pair at the end. A lone
+;; 0xFF byte is not UTF-8, so the strict conversion returns 0 with ERROR_NO_UNICODE_TRANSLATION (1113).
+(def- wide-case ((p int)) -> bool !ffi
+  (let* ((count (utf8-to-wide 65001 8 (cat "A" (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159)
+                                       (bytes-byte 154) (bytes-byte 128)) -1 p 1024))
+         (units (list (ffi-read-u16 p 0) (ffi-read-u16 p 2) (ffi-read-u16 p 4) (ffi-read-u16 p 6) (ffi-read-u16 p 8)))
+         (bad (utf8-to-wide 65001 8 (bytes-byte 255) -1 p 1024))
+         (code (last-error)))
+    (and (= count 5) (equal units (list 65 233 55357 56960 0)) (= bad 0) (= code 1113))))
+
+;; A guaranteed-absent sibling DLL must cause ERROR_MOD_NOT_FOUND (126).
+;; Capture the error before calls to any other Win32 routine.
+(def- missing-dll ((path int)) -> bool !ffi
+  (and (widen ".\\alien-ffi-parity-absent.dll" path)
+       (let* ((h (load-dll path)) (code (last-error)))
+         (if (= h 0) (= code 126) (progn (free-dll h) nil)))))
+
+;; Load, probe and unload once. The module basename verifies the state before, during and after.
+(def- load-cycle ((path int) (name int)) -> bool (!io !ffi !try)
+  (and (probe/check (= (module-handle name) 0) "DLL absent before load")
+       (let ((h (load-dll path)))
+         (if (probe/check (not (= h 0)) "LoadLibraryW")
+           (let* ((loaded (probe/check (= (module-handle name) h) "module handle while loaded"))
+                  (calls (probe/probe (lambda ((symbol str)) -> int !ffi (dll-symbol h symbol))))
+                  (freed (probe/check (not (= (free-dll h) 0)) "FreeLibrary"))
+                  (gone (probe/check (= (module-handle name) 0) "DLL absent after unload")))
+             (and loaded calls freed gone))
+           nil))))
+
+;; Keep a non-ASCII UTF-16 path and the module basename separate. The second cycle starts from a fresh image, so a
+;; library that needs state from the first one fails.
+(def- dll-cycles ((text str)) -> bool (!io !ffi !try)
+  (let ((path (ffi-alloc-buf 2048)) (name (ffi-alloc-buf 2048)))
+    (let ((ok
+            (and (probe/check (wide-case path) "UTF-16 code units, surrogate pair and invalid UTF-8")
+                 (probe/check (missing-dll path) "LoadLibraryW missing DLL and GetLastError")
+                 (probe/check (and (widen text path) (widen "alien-ffi-parity.dll" name)) "UTF-8 to UTF-16 path")
+                 (load-cycle path name)
+                 (probe/check (load-cycle path name) "reload after FreeLibrary"))))
+      (ffi-free-buf name 2048)
+      (ffi-free-buf path 2048)
+      ok)))
+
+;; msvcrt.dll is a system DLL on every Windows x64 version. Take its math functions from the loader, since import
+;; libraries differ in which of them they provide.
+(def- math-case ((page int)) -> bool (!io !ffi !try)
+  (let ((h (if (widen "msvcrt.dll" page) (load-dll page) 0)))
+    (if (probe/check (not (= h 0)) "LoadLibraryW msvcrt.dll")
+      (let ((ok (probe/check (probe/math-case (lambda ((name str)) -> int !ffi (dll-symbol h name))) "ldexp and fmodf")))
+        (free-dll h)
+        ok)
+      nil)))
+
+;; Verify that Win32 writes a positive LARGE_INTEGER, that allocated pages are writable and that MEM_RELEASE succeeds.
+(def- system-cases () -> bool (!io !ffi !try)
+  (let* ((start (ticks)) (pid (probe/check (> (process-id) 0) "GetCurrentProcessId"))
+         (page (virtual-alloc 0 4096 12288 4)))
+    (and (probe/check (not (= page 0)) "VirtualAlloc")
+         (let* ((freq (probe/check (and (not (= (perf-frequency page) 0)) (> (ffi-read-i64 page 0) 0))
+                        "QueryPerformanceFrequency writes LARGE_INTEGER"))
+                (crt (probe/check (probe/crt-case page (+ page 8)) "memcmp and strlen"))
+                (math (math-case page))
+                (released (probe/check (not (= (virtual-free page 0 32768) 0)) "VirtualFree"))
+                (finish (ticks))
+                (clock (probe/check (and (> finish 0) (>= finish start)) "GetTickCount64 monotonic")))
+           (and pid freq crt math released clock)))))
+
+;; The runner executes this image twice with different pathname shapes.
+(def main () -> i64 (!io !ffi !try)
+  (let* ((dll (dll-cycles (cadr (sys-argv)))) (system (system-cases)))
+    (if (and dll system) (progn (print "ffi-dynamic-ok") 0) 1)))

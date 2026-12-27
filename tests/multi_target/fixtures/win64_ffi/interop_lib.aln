@@ -1,0 +1,30 @@
+;;; C-ABI payload shared by the Windows DLL and COFF tests and their Linux counterparts.
+
+;; Distinct weights expose reordered arguments, including the Win64 stack arguments.
+(def mix-int ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64
+  (+ a (* 2 b) (* 3 c) (* 4 d) (* 5 e) (* 6 f)))
+
+;; Use mixed argument classes and put the last double on the Win64 stack.
+(def mix-float ((a f64) (b i64) (c f64) (d i64) (e f64)) -> f64
+  (f64+ (f64- (f64* a (f64 b)) c) (f64* (f64 d) e)))
+
+;; Mutate a raw byte and return an interior pointer to the caller.
+(def edit-buffer ((p int) (n i64)) -> int !ffi
+  (if (or (= p 0) (< n 4)) 0
+    (progn (ffi-write-u8 p 2 255) (+ p 1))))
+
+;; ABI layout is that of { uint32_t tag; double value; int64_t count; }.
+;; Leave alignment padding untouched and reject a wrong tag or a null pointer.
+(def edit-record ((p int)) -> i64 !ffi
+  (cond
+    ((= p 0) -11)
+    ((not (= (ffi-read-u32 p 0) 43981)) -22)
+    (t
+      (ffi-write-f64 p 8 (f64* (ffi-read-f64 p 8) 2.0))
+      (ffi-write-i64 p 16 (- (ffi-read-i64 p 16) 7))
+      0)))
+
+(export-c "ffi_mix_int" mix-int ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)
+(export-c "ffi_mix_float" mix-float ((a f64) (b i64) (c f32) (d i32) (e f64)) -> f64)
+(export-c "ffi_edit_buffer" edit-buffer ((p c-ptr) (n i64)) -> c-ptr)
+(export-c "ffi_edit_record" edit-record ((p c-ptr)) -> i32)

@@ -1,0 +1,554 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Run the same Alien C-ABI library through a dynamic loader and a two-object static link on Linux and Win64.
+;;; Every host compiles the three Win64 objects at -O1 and -O2 and audits their COFF header and symbols. Only linking
+;;; and running them needs optional tools: Wine, lld-link, MinGW ld and import libraries. The Linux reference needs cc.
+;;; Tool overrides are a command name or a path to a file that this user may execute. An empty value counts as unset, and
+;;; any other value that names no such file fails the suite:
+;;;   CC           C compiler for the Linux links, optionally followed by arguments
+;;;   WINE         default wine
+;;;   WINESERVER   default wineserver next to wine, else on PATH. With a private prefix the suite passes this server to
+;;;                Wine and stops it at the end. With a caller's WINEPREFIX the suite does neither, but an override is
+;;;                still checked, and Wine itself still reads the variable.
+;;;   LLD_LINK     default lld-link. A file named exactly lld or lld-VERSION is run as `lld -flavor link`. Any other name
+;;;                has to accept lld-link options itself.
+;;;   MINGW_LD     default x86_64-w64-mingw32-ld
+;;;   WIN64_LINK   wrapper run as `$WIN64_LINK OBJ EXE OBJ` that adds the system import libraries itself. It replaces
+;;;                lld-link for the static pair only, since DLLs need linker options.
+;;;   WIN64_IMPORT_LIBS   space-separated kernel32, ws2_32, bcrypt and msvcrt archives, default from MinGW gcc
+;;; A set WINEPREFIX is used and left alone. Otherwise all Wine runs share a private temporary prefix. It is removed
+;;; only after its server is known to be gone. If that cannot be confirmed, the suite fails, keeps the prefix and prints
+;;; its path.
+;;; A missing optional tool is a visible skip, and the suite exits 0 with PASSED-WITH-SKIPS. It is fatal with --no-skip
+;;; or ALIEN_REQUIRE_WINE=1, and with ALIEN_NO_SKIP=1 unless CI is set too, because hosted Linux CI has no Wine.
+;;; A missing cc is fatal with --no-skip or ALIEN_NO_SKIP=1, also on CI.
+;;; A full live run takes about 5 seconds with a new prefix. All stages together may take 180 seconds, which leaves time
+;;; to stop the server before the 300 second limit in the Makefile.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (cstr env-or host-arch mingw-import-libs rd-u16 rd-u32 tally3-check tally3-skip))
+
+;; Resolved host tools. An empty path or list means that the tool is missing. Work stops at end, in sys-time-ns time.
+(struct Tools (cc (list str)) (wine str) (server str) (prefix str) (private bool) (lld str) (gnu str) (wrapper str)
+  (libs (list str)) (end i64))
+
+;; Time for all compile, link and run stages. A stage may overrun it by the 2 seconds between SIGTERM and SIGKILL.
+(def- work-seconds () -> i64 180)
+
+;; Limits for wineserver -k and -w. With the same 2 seconds each, everything ends within 246 seconds, which has to stay
+;; well below the 300 seconds in the Makefile.
+(def- kill-seconds () -> i64 20)
+(def- wait-seconds () -> i64 40)
+
+;; Fixture imports are resolved explicitly so the same sources compile for both platforms.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_ffi")
+
+;; A pathname where CP_ACP conversion, truncation at a space or losing a surrogate pair must fail.
+(def- unicode-dir () -> str
+  (cat "dll fixture " (bytes-byte 195) (bytes-byte 169)
+    (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128)))
+
+;; The filename is unique to this test and the object is never linked into the dynamic callers.
+(def- dll-name () -> str "alien-ffi-parity.dll")
+
+;; Share a known-value reference so two equally wrong ABIs cannot pass by agreeing. The second value holds the bits of
+;; the double from ffi_mix_float, whose third argument must round 0.1 to binary32.
+(def- static-output () -> str "(4294967274 4617202927969239040 t t 0 0)\n")
+
+;; This marker is emitted only after loader, ABI, lifecycle and CRT assertions pass.
+(def- dynamic-output () -> str "ffi-dynamic-ok\n")
+
+;; Exports that the DLL link and both loaders use. The same names are undefined in the static caller.
+(def- exports () -> (list str)
+  (list "interop_alien_lib_init" "interop_alien_lib_thread_detach" "interop_alien_lib_shutdown" "ffi_mix_int"
+        "ffi_mix_float" "ffi_edit_buffer" "ffi_edit_record"))
+
+;; Win32 and CRT functions that the dynamic caller declares with extern-c.
+(def- system-imports () -> (list str)
+  (list "LoadLibraryW" "GetProcAddress" "FreeLibrary" "GetModuleHandleW" "GetLastError" "MultiByteToWideChar"
+        "GetTickCount64" "GetCurrentProcessId" "QueryPerformanceFrequency" "VirtualAlloc" "VirtualFree" "memcmp" "strlen"))
+
+;; ---- COFF audit ----
+
+;; File offset of the name of the COFF symbol at p: inline, or in the string table at strs.
+(def- name-offset ((b str) (p i64) (strs i64)) -> i64
+  (if (= (rd-u32 b p) 0) (+ strs (rd-u32 b (+ p 4))) p))
+
+;; Add the name and record offset of every external symbol in [p, strs) to acc, stepping over auxiliary records.
+(def- external-symbols ((b str) (p i64) (strs i64) (acc (map str i64))) -> (map str i64)
+  (if (>= p strs) acc
+    (let ((at (name-offset b p strs)))
+      (external-symbols b (+ p (* 18 (+ 1 (byte b (+ p 17))))) strs
+        (if (= (byte b (+ p 16)) 2) (put acc (cstr b at (if (= at p) (+ p 8) (len b))) p) acc)))))
+
+;; Offset of the string table that follows the symbols of an AMD64 (0x8664) object and ends the file, or -1.
+(def- string-table ((b str)) -> i64
+  (if (or (< (len b) 20) (not (= (rd-u16 b 0) 34404)) (= (rd-u32 b 8) 0)) -1
+    (let ((at (+ (rd-u32 b 8) (* 18 (rd-u32 b 12)))))
+      (if (or (> (+ at 4) (len b)) (not (= (+ at (rd-u32 b at)) (len b)))) -1 at))))
+
+;; Offset of the header of section n, counted from 1.
+(def- section-header ((b str) (n i64)) -> i64 (+ 20 (rd-u16 b 16) (* 40 (- n 1))))
+
+;; True when the section at sec has the flag.
+(def- section-flag-p ((b str) (sec i64) (flag i64)) -> bool (not (= (fxand (rd-u32 b (+ sec 36)) flag) 0)))
+
+;; True when size bytes at offset at lie between the section headers and the symbol table. An empty range has no place.
+(def- body-range-p ((b str) (at i64) (size i64)) -> bool
+  (or (= size 0) (and (> size 0) (>= at (section-header b (+ (rd-u16 b 2) 1))) (<= (+ at size) (rd-u32 b 8)))))
+
+;; Number of 10-byte relocations of the section at sec, or -1 when it is malformed. With flag 0x01000000 the 16-bit count
+;; is 65535 and the first record holds the real count. It includes that record, so it is at least 65536.
+(def- reloc-count ((b str) (sec i64)) -> i64
+  (let ((n (rd-u16 b (+ sec 32))) (at (rd-u32 b (+ sec 24))))
+    (cond ((not (section-flag-p b sec 16777216)) n)
+      ((and (= n 65535) (body-range-p b at 10) (> (rd-u32 b at) 65535)) (rd-u32 b at))
+      (t -1))))
+
+;; First problem in the file ranges of sections n and up, or "". Uninitialized data (flag 0x80) has a size but no bytes.
+;; Code (flag 0x20 or 0x20000000) must have bytes, so it may not carry that flag.
+(def- section-problem ((b str) (n i64)) -> str
+  (let ((sec (section-header b n)))
+    (cond ((> n (rd-u16 b 2)) "")
+      ((> (+ sec 40) (rd-u32 b 8)) "section headers outside the file")
+      ((and (section-flag-p b sec 128) (or (section-flag-p b sec 32) (section-flag-p b sec 536870912)))
+       (cat "code marked as uninitialized data in section " (str n)))
+      ((not (or (section-flag-p b sec 128) (body-range-p b (rd-u32 b (+ sec 20)) (rd-u32 b (+ sec 16)))))
+       (cat "data outside the file in section " (str n)))
+      ((not (body-range-p b (rd-u32 b (+ sec 24)) (* 10 (reloc-count b sec))))
+       (cat "relocations outside the file or miscounted in section " (str n)))
+      (t (section-problem b (+ n 1))))))
+
+;; True when the symbol record at p is a function inside the raw data of an executable code section (flags 0x20000020).
+(def- code-symbol-p ((b str) (p i64)) -> bool
+  (let ((n (rd-u16 b (+ p 12))))
+    (and (> n 0) (<= n (rd-u16 b 2)) (= (rd-u16 b (+ p 14)) 32)
+         (let ((sec (section-header b n)))
+           (and (<= (+ sec 40) (len b)) (= (fxand (rd-u32 b (+ sec 36)) 536870944) 536870944)
+                (< (rd-u32 b (+ p 8)) (rd-u32 b (+ sec 16))))))))
+
+;; First name that is not an external symbol of the wanted kind (code definition, or undefined import), or nil.
+(def- wrong-symbol ((b str) (syms (map str i64)) (names (list str)) (defined bool)) -> (? str)
+  (if (null names) nil
+    (let ((p (get-or syms (car names) -1)))
+      (if (and (>= p 0) (if defined (code-symbol-p b p) (and (= (rd-u16 b (+ p 12)) 0) (= (rd-u32 b (+ p 8)) 0))))
+        (wrong-symbol b syms (cdr names) defined)
+        (car names)))))
+
+;; "" when b is an AMD64 COFF object that defines and imports the given functions, else the first problem.
+(def- coff-problem ((b str) (defs (list str)) (imports (list str))) -> str
+  (let ((strs (string-table b)))
+    (if (< strs 0) "not a complete AMD64 COFF object"
+      (let* ((syms (external-symbols b (rd-u32 b 8) strs (make-map)))
+             (range-err (section-problem b 1))
+             (def-err (wrong-symbol b syms defs t))
+             (import-err (wrong-symbol b syms imports nil)))
+        (cond ((not (equal range-err "")) range-err)
+          (def-err (cat "no code definition of " def-err))
+          (import-err (cat "no undefined symbol " import-err))
+          (t ""))))))
+
+;; Replace the bytes of b at offset at.
+(def- patch ((b str) (at i64) (new str)) -> str
+  (cat (sub b 0 at) new (sub b (+ at (len new)) (len b))))
+
+;; Damaged copies of a valid library object, each with one fault that the audit must report. The ranges past the end of
+;; the file belong to the code section of ffi_mix_float and are one byte too long.
+(def- mutants ((b str)) -> (list (pair str str))
+  (let* ((strs (string-table b)) (syms (external-symbols b (rd-u32 b 8) strs (make-map)))
+         (def-at (get-or syms "ffi_mix_float" 0)) (import-at (get-or syms "VirtualAlloc" 0))
+         (sec (section-header b (rd-u16 b (+ def-at 12)))) (zero (bytes-byte 0))
+         ;; The code section with the flag for a relocation count in the first record.
+         (extended (patch b (+ sec 36) (bytes-u32 (fxor (rd-u32 b (+ sec 36)) 16777216)))))
+    (list (cons "i386 machine type" (patch b 0 (cat (bytes-byte 76) (bytes-byte 1))))
+          (cons "truncated string table" (sub b 0 (- (len b) 1)))
+          (cons "section headers past the end" (patch b 2 (cat (bytes-byte 255) (bytes-byte 255))))
+          (cons "code past the end" (patch b (+ sec 20) (bytes-u32 (+ 1 (- (len b) (rd-u32 b (+ sec 16)))))))
+          (cons "relocations past the end"
+            (patch b (+ sec 24) (bytes-u32 (+ 1 (- (len b) (* 10 (rd-u16 b (+ sec 32))))))))
+          (cons "code marked as uninitialized data" (patch b (+ sec 36) (bytes-u32 (fxor (rd-u32 b (+ sec 36)) 128))))
+          (cons "extended relocation count of zero"
+            (patch (patch extended (+ sec 32) (bytes-u32 65535)) (rd-u32 b (+ sec 24)) (bytes-u32 0)))
+          (cons "extended relocation flag with a short count" extended)
+          (cons "export left undefined" (patch b (+ def-at 12) (cat zero zero)))
+          (cons "export at the start of a data section" (patch b (+ def-at 8) (cat zero zero zero zero (bytes-byte 2) zero)))
+          (cons "export past its section" (patch b (+ def-at 11) (bytes-byte 127)))
+          (cons "export with internal linkage" (patch b (+ def-at 16) (bytes-byte 3)))
+          (cons "export with another name" (patch b (name-offset b def-at strs) "F"))
+          (cons "import with another name" (patch b (name-offset b import-at strs) "v"))
+          (cons "import turned into a definition" (patch b (+ import-at 12) (cat (bytes-byte 1) zero))))))
+
+;; Labels of the mutants that the audit accepts.
+(def- accepted-mutants ((ms (list (pair str str)))) -> (list str)
+  (cond ((null ms) nil)
+    ((equal (coff-problem (cdr (car ms)) (exports) (list "VirtualAlloc")) "")
+     (cons (car (car ms)) (accepted-mutants (cdr ms))))
+    (t (accepted-mutants (cdr ms)))))
+
+;; ---- Commands ----
+
+;; Include the failed command, its status, and both streams in diagnostics.
+(def- result-ok ((argv (list str)) (r vec) (ok bool)) -> bool !io
+  (if ok t
+    (progn
+      (print-err (cat (format-sexp argv) " exited " (str (at r 0)) "\n" (at r 1) (at r 2)))
+      nil)))
+
+;; Whole seconds for a stage that starts at now and may take cap seconds, or 0 when less than one is left before end.
+(def- stage-seconds ((end i64) (now i64) (cap i64)) -> i64
+  (let ((left (/ (- end now) 1000000000)))
+    (cond ((< end now) 0) ((< left cap) left) (t cap))))
+
+;; Run a stage for at most cap seconds and never past end. It does not start when no time is left.
+(def- bounded ((end i64) (cap i64) (argv (list str))) -> vec (!io !fs-ro !exec)
+  (let ((secs (stage-seconds end (sys-time-ns) cap)))
+    (if (> secs 0) (sh/exec-timeout secs nil argv "")
+      (vec 124 "" "not started: the time for all stages is used up\n"))))
+
+;; Compile and link stages have bounded execution and stop a dependent stage on failure.
+(def- build ((end i64) (argv (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (bounded end 60 argv)))
+    (result-ok argv r (= (at r 0) 0))))
+
+;; List flags keep the options for the library and executable compilations independent.
+(def- compile-object ((end i64) (target (list str)) (opt str) (source str) (out str) (flags (list str))) -> bool
+    (!io !fs-ro !exec)
+  (build end (append (list "./build/alien" opt "--lib-dir" "lib" "--lib-dir" (fixtures))
+               (append target (append flags (list "--file" (cat (fixtures) "/" source ".aln") "--out-obj" out))))))
+
+;; The Linux programs must exit successfully and print exactly the known result.
+(def- run-native ((end i64) (argv (list str)) (expected str)) -> bool (!io !fs-ro !exec)
+  (let ((r (bounded end 100 argv)))
+    (result-ok argv r (and (= (at r 0) 0) (equal (at r 1) expected)))))
+
+;; Text of a capture file, or "" when the program never started.
+(def- captured ((path str)) -> str !fs-ro
+  (if (sh/file-p path) (read-file path) ""))
+
+;; Command that runs argv with no input and with its output in files. A background process that outlives it, such as
+;; those of Wine, then holds no pipe, so the caller never waits for that process.
+(def- detached ((out str) (err str) (argv (list str))) -> (list str)
+  (append (list "/bin/sh" "-c" "out=$1 err=$2; shift 2; exec \"$@\" </dev/null >\"$out\" 2>\"$err\"" "sh" out err) argv))
+
+;; Run a Windows program in dir. Each run of one image needs its own name for the output files, so that none can read the
+;; output of another.
+(def- run-windows ((ts Tools) (dir str) (image str) (run str) (args (list str)) (expected str)) -> bool
+    (!io !fs-ro !exec)
+  (let* ((out (cat image "." run ".stdout")) (err (cat image "." run ".stderr"))
+         (argv (append (list "/usr/bin/env" "-C" dir "--" (cat "WINEPREFIX=" (tools-prefix ts)) "WINEDEBUG=-all")
+                 (append (if (tools-private ts) (list (cat "WINESERVER=" (tools-server ts))) nil)
+                   (detached out err (append (list (tools-wine ts) image) args)))))
+         (r (bounded (tools-end ts) 100 argv))
+         (text (captured out)))
+    (result-ok argv (vec (at r 0) text (cat (captured err) (at r 2))) (and (= (at r 0) 0) (equal text expected)))))
+
+;; Run `server flag` for a prefix for at most secs seconds. Its output files are in the prefix and go or stay with it.
+(def- run-server ((server str) (prefix str) (flag str) (secs i64)) -> vec (!fs-ro !exec)
+  (let* ((out (cat prefix "/wineserver" flag ".stdout")) (err (cat prefix "/wineserver" flag ".stderr"))
+         (r (sh/exec-timeout secs (list (cons "WINEPREFIX" prefix)) (detached out err (list server flag)) "")))
+    (vec (at r 0) (captured out) (cat (captured err) (at r 2)))))
+
+;; Stop the server of a private prefix, wait for it in a second command, then remove the prefix. -k exits 1 when no server
+;; runs, and only the exit status of -w proves that none is left. Returns "", else why the prefix could not be removed.
+(def- retire-prefix ((server str) (prefix str)) -> str (!fs-ro !exec)
+  (let* ((killed (run-server server prefix "-k" (kill-seconds))) (waited (run-server server prefix "-w" (wait-seconds))))
+    (cond ((not (and (or (= (at killed 0) 0) (= (at killed 0) 1)) (= (at waited 0) 0)))
+           (cat "could not confirm that the private wineserver stopped: " server " -k exited " (str (at killed 0))
+             ", -w exited " (str (at waited 0)) "\n" (at killed 2) (at waited 2) "kept its prefix " prefix))
+      ((sh/rm-rf prefix) "")
+      (t (cat "could not remove the private prefix " prefix)))))
+
+;; A prefix is removed after a clean stop, and kept when -w fails. The servers are stand-ins. The first one leaves a child
+;; with its open output for 15 seconds, which must not delay the result.
+(def- retire-ok ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((gone (cat dir "/prefix-stopped")) (kept (cat dir "/prefix-unknown")) (server (cat dir "/lingering-server"))
+        (start (sys-time-ns)))
+    (write-file server "#!/bin/sh\nif [ \"$1\" = -w ]; then sleep 15 & fi\nexit 0\n")
+    (and (sh/chmod "0700" server) (sh/mkdir-p gone) (sh/mkdir-p kept)
+         (equal (retire-prefix server gone) "") (not (sh/exists-p gone)) (< (- (sys-time-ns) start) 10000000000)
+         (s/ends-with (retire-prefix (or (sh/which "false") "") kept) (cat "kept its prefix " kept)) (sh/dir-p kept))))
+
+;; ---- Tools ----
+
+;; True when name holds only digits and dots from position i on.
+(def- version-p ((name str) (i i64)) -> bool
+  (or (>= i (len name))
+      (let ((c (byte name i))) (and (or (= c 46) (and (>= c 48) (<= c 57))) (version-p name (+ i 1))))))
+
+;; True for the generic LLVM driver, which needs -flavor: a file named lld or lld-VERSION. Judge the name as given, because
+;; lld-link, ld.lld and wrappers choose their own mode, also when they are links to lld.
+(def- generic-lld-p ((path str)) -> bool
+  (let ((name (sh/basename path)))
+    (or (equal name "lld") (and (s/starts-with name "lld-") (> (len name) 4) (version-p name 4)))))
+
+;; Absolute form of a path without resolving links, since Windows programs run in another directory.
+(def- absolute ((path str)) -> str !fs-ro
+  (if (s/starts-with path "/") path (cat (or (sh/cwd) ".") "/" path)))
+
+;; True for a regular file that this user may execute. sh/exec-p accepts any execute bit, such as that of mode 0010.
+(def- runnable-p ((path str)) -> bool !exec
+  (= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$1\" ] && [ -x \"$1\" ]" "sh" path) "") 0) 0))
+
+;; Path of a command name on PATH, or of a runnable file for a name with a slash. Links stay unresolved.
+(def- resolve ((name str)) -> (? str) (!fs-ro !exec)
+  (if (s/contains name "/")
+    (let ((path (absolute name)))
+      (if (runnable-p path) path nil))
+    (sh/which name)))
+
+;; The tool from an override that is set, else the default command, or "" when it is missing.
+(def- tool ((key str) (fallback str)) -> str (!fs-ro !exec)
+  (let ((name (env-or key "")))
+    (or (resolve (if (equal name "") fallback name)) "")))
+
+;; Every configured archive must exist.
+(def- all-files ((paths (list str))) -> bool !fs-ro
+  (or (null paths) (and (sh/file-p (car paths)) (all-files (cdr paths)))))
+
+;; True when the override key is set to something unusable.
+(def- bad-override-p ((key str)) -> bool (!fs-ro !exec)
+  (let* ((value (env-or key "")) (words (s/split-ws value)))
+    (cond ((equal value "") nil)
+      ((null words) t)
+      ((equal key "WIN64_IMPORT_LIBS") (not (all-files words)))
+      (t (null (resolve (if (equal key "CC") (car words) value)))))))
+
+;; Print each unusable override and count them.
+(def- bad-overrides ((keys (list str)) (n i64)) -> i64 (!io !fs-ro !exec)
+  (cond ((null keys) n)
+    ((bad-override-p (car keys))
+     (print (cat "  [FAIL] " (car keys) " names no usable file: " (env-or (car keys) "")))
+     (bad-overrides (cdr keys) (+ n 1)))
+    (t (bad-overrides (cdr keys) n))))
+
+;; The explicit archives, else those of MinGW gcc, or nil when one is missing.
+(def- import-libs () -> (list str) (!fs-ro !exec)
+  (let ((explicit (s/split-ws (env-or "WIN64_IMPORT_LIBS" ""))))
+    (or explicit
+        (mingw-import-libs (or (sh/which "x86_64-w64-mingw32-gcc") "") (list "kernel32" "ws2_32" "bcrypt" "msvcrt") nil))))
+
+;; The wineserver that belongs to wine: an override, else next to wine or its link target, else on PATH.
+(def- wine-server ((wine str)) -> str (!fs-ro !exec)
+  (if (not (equal (env-or "WINESERVER" "") "")) (tool "WINESERVER" "")
+    (or (resolve (cat (sh/dirname wine) "/wineserver"))
+        (resolve (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver"))
+        (sh/which "wineserver") "")))
+
+;; Only a file that this user may execute counts as a tool. Mode 0010 grants its owner nothing, but root may run it.
+(def- access-ok ((dir str)) -> bool (!fs !fs-ro !exec)
+  (let* ((file (cat dir "/access")) (root (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
+         (usable (lambda ((mode str)) -> bool (!fs !fs-ro !exec)
+                   (and (sh/chmod mode file) (not (null (resolve file)))))))
+    (and (= (at (sh/exec-cmd (list "cp" "/bin/sh" file) "") 0) 0)
+         (usable "0700") (not (usable "0600")) (eq (usable "0010") root) (null (resolve dir)))))
+
+;; Resolve every tool once. Wine needs an absolute prefix. A private one is created only for a Wine that can be stopped.
+(def- find-tools ((end i64)) -> Tools (!fs-ro !exec)
+  (let* ((cc (s/split-ws (env-or "CC" "cc"))) (cc-path (resolve (car cc))) (wine (tool "WINE" "wine"))
+         (caller (env-or "WINEPREFIX" "")) (private (equal caller ""))
+         (server (if (and private (have wine)) (wine-server wine) ""))
+         (lld (tool "LLD_LINK" "lld-link")) (gnu (tool "MINGW_LD" "x86_64-w64-mingw32-ld"))
+         (wrapper (tool "WIN64_LINK" "")) (libs (import-libs))
+         (prefix (cond ((not private) (absolute caller)) ((have server) (new-prefix)) (t ""))))
+    (make-tools (if cc-path (cons cc-path (cdr cc)) nil) wine server prefix private lld gnu wrapper libs end)))
+
+;; Absolute form of a new temporary directory. TMPDIR may be relative, but Windows programs run in another directory.
+(def- temp-root ((dir (? str))) -> str !exec
+  (or (sh/realpath-existing dir)
+      (error (cat "no absolute path for the temporary directory " (or dir "that was not created")))))
+
+;; An empty private directory outside the scratch directory, whose removal does not depend on the server.
+(def- new-prefix () -> str !exec (temp-root (sh/mktemp-dir "alien-win64-prefix")))
+
+;; True for a tool that was found.
+(def- have ((path str)) -> bool (not (equal path "")))
+
+;; First missing requirement in rows of (name . present), or "".
+(def- missing-tool ((rows (list (pair str bool)))) -> str
+  (cond ((null rows) "") ((cdr (car rows)) (missing-tool (cdr rows))) (t (car (car rows)))))
+
+;; Requirements of every Windows run, followed by those of one case.
+(def- wine-and ((ts Tools) (rows (list (pair str bool)))) -> str
+  (missing-tool
+    (append (list (cons "Wine" (have (tools-wine ts)))
+              (cons "wineserver" (or (not (tools-private ts)) (have (tools-server ts))))) rows)))
+
+;; ---- Skip policy ----
+
+;; True for a switch in the environment that is set to anything but 0 or false.
+(def- on-p ((value str)) -> bool (not (or (equal value "") (equal value "0") (equal value "false"))))
+
+;; Whether a skipped case fails the suite, given --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI.
+(def- strict-skips-p ((flag bool) (require str) (no-skip str) (ci str)) -> bool
+  (or flag (on-p require) (and (on-p no-skip) (not (on-p ci)))))
+
+;; True when each row of (flag require no-skip ci expected) agrees with the policy.
+(def- policy-ok ((rows (list any))) -> bool
+  (or (null rows)
+      (let ((r (car rows)))
+        (and (eq (strict-skips-p (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-ok (cdr rows))))))
+
+;; Pin the exit policy, the linker flavor and the time left for a stage, which no single run of this suite can cover.
+(def- driver-ok () -> bool
+  (and (policy-ok
+         (list (list nil "" "" "" nil) (list nil "" "" "true" nil) (list nil "" "1" "true" nil) (list nil "" "1" "1" nil)
+               (list nil "" "1" "" t) (list nil "" "1" "false" t) (list nil "0" "0" "" nil) (list nil "1" "" "" t)
+               (list nil "1" "1" "true" t) (list t "" "" "" t) (list t "" "1" "true" t)))
+       (generic-lld-p "/opt/lld-link/lld") (generic-lld-p "/usr/bin/lld-18") (generic-lld-p "lld-18.1")
+       (not (generic-lld-p "/opt/lld/lld-link")) (not (generic-lld-p "/usr/bin/lld-link-18")) (not (generic-lld-p "/lld/link"))
+       (not (generic-lld-p "ld.lld")) (not (generic-lld-p "/opt/company-lld-wrapper")) (not (generic-lld-p "lld-18-wrapper"))
+       (not (generic-lld-p "lld-")) (= (stage-seconds 90000000000 0 60) 60) (= (stage-seconds 90000000000 40000000000 60) 50)
+       (= (stage-seconds 90000000000 89500000000 60) 0) (= (stage-seconds 90000000000 99000000000 60) 0)))
+
+;; ---- Cases ----
+
+;; Exercise standalone ELF loading and two-object linking with the native C toolchain. need-cc turns a missing
+;; compiler into a failure.
+(def- linux-cases ((st (list i64)) (end i64) (cc (list str)) (need-cc bool) (dir str) (opt str)) -> (list i64)
+    (!io !fs-ro !exec)
+  (let ((dynamic (cat "Linux " opt " .so with spaces and UTF-8, loaded twice"))
+        (static (cat "Linux " opt " linked Alien .o pair")))
+    (cond
+      ((and (null cc) need-cc)
+       (print-err "the Linux reference requires cc (--no-skip or ALIEN_NO_SKIP=1)")
+       (tally3-check (tally3-check st dynamic nil) static nil))
+      ((null cc) (tally3-skip (tally3-skip st dynamic "cc") static "cc"))
+      (t
+       (let* ((lib (cat dir "/lib.o")) (dyn-obj (cat dir "/dyn.o")) (static-obj (cat dir "/static.o"))
+              (so (cat dir "/" (unicode-dir) "/alien-ffi-parity.so"))
+              (dyn-exe (cat dir "/dynamic")) (static-exe (cat dir "/static"))
+              ;; Independent contexts prevent an ELF GS library from taking over the stock caller's GS.
+              (flags (append (list "--lib" "--lib-prefix" "interop_")
+                       (if (equal (host-arch) "x86_64") (list "--lib-tc=r15") nil)))
+              (lib-ok (compile-object end nil opt "interop_lib" lib flags))
+              (dyn-ok (and lib-ok (build end (append cc (list "-shared" "-pthread" "-Wl,-z,text" lib "-o" so)))
+                        (compile-object end nil opt "interop_linux" dyn-obj nil)
+                        (build end (append cc (list "-pthread" dyn-obj "-ldl" "-o" dyn-exe)))
+                        (run-native end (list dyn-exe so) (dynamic-output))))
+              (static-ok (and lib-ok (compile-object end nil opt "interop_static" static-obj nil)
+                           (build end (append cc (list "-pthread" static-obj lib "-o" static-exe)))
+                           (run-native end (list static-exe) (static-output)))))
+         (tally3-check (tally3-check st dynamic dyn-ok) static static-ok))))))
+
+;; Compile one fixture for Win64 on any host and audit the object.
+(def- coff-ok ((end i64) (opt str) (source str) (obj str) (flags (list str)) (defs (list str)) (imports (list str))) -> bool
+    (!io !fs-ro !exec)
+  (and (compile-object end (list "--target" "win64") opt source obj flags)
+       (let ((problem (coff-problem (read-file obj) defs imports)))
+         (or (equal problem "") (progn (print-err (cat source ".obj " opt ": " problem)) nil)))))
+
+;; The audit has to report every damaged copy of the library object.
+(def- mutants-ok ((obj str)) -> bool (!io !fs-ro)
+  (let ((accepted (accepted-mutants (mutants (read-file obj)))))
+    (or (null accepted) (progn (print-err (cat "the COFF audit accepts: " (string-join accepted ", "))) nil))))
+
+;; One live case: a visible skip that names the missing tool, else the result of check.
+(def- live-case ((st (list i64)) (label str) (missing str) (check (fn () bool (!io !fs-ro !exec)))) -> (list i64)
+    (!io !fs-ro !exec)
+  (if (equal missing "") (tally3-check st label (check)) (tally3-skip st label missing)))
+
+;; Start of an lld command line in its Windows linker mode.
+(def- lld-command ((lld str)) -> (list str)
+  (append (if (generic-lld-p lld) (list lld "-flavor" "link") (list lld)) (list "/nologo" "/nodefaultlib")))
+
+;; Link a stock entry point without a CRT initializer. The Alien object supplies main.
+(def- lld-exe ((end i64) (lld str) (exe str) (inputs (list str))) -> bool (!io !fs-ro !exec)
+  (build end (append (lld-command lld)
+               (append (list "/subsystem:console" "/entry:main" "/stack:8388608" (cat "/out:" exe)) inputs))))
+
+;; Linker option for each export.
+(def- export-options ((names (list str))) -> (list str)
+  (if (null names) nil (cons (cat "/export:" (car names)) (export-options (cdr names)))))
+
+;; Export explicitly since the COFF producer may omit the linker directives.
+;; alien_abi_version returns TRUE for DllMain. Alien runtime init is explicit in the caller.
+(def- lld-dll ((end i64) (lld str) (dll str) (inputs (list str))) -> bool (!io !fs-ro !exec)
+  (build end (append (lld-command lld)
+               (append (list "/dll" "/entry:interop_alien_abi_version" (cat "/out:" dll))
+                 (append (export-options (exports)) inputs)))))
+
+;; Run the same unlinked caller once per pathname, with a fresh loader state on each invocation.
+(def- dll-cases ((st (list i64)) (ts Tools) (dir str) (opt str) (obj str) (caller str) (objs-ok bool)) -> (list i64)
+    (!io !fs-ro !exec)
+  (let* ((end (tools-end ts)) (lld (tools-lld ts)) (libs (tools-libs ts))
+         (missing (wine-and ts (list (cons "lld-link" (have lld)) (cons "Win64 import libraries" (not (null libs))))))
+         (exe (cat dir "/dynamic.exe")) (dll (cat dir "/" (dll-name)))
+         (ready (and (equal missing "") objs-ok (lld-dll end lld dll (cons obj libs))
+                  (build end (list "cp" dll (cat dir "/" (unicode-dir) "/" (dll-name))))
+                  (lld-exe end lld exe (cons caller libs))))
+         (st1 (live-case st (cat "Win64 " opt " DLL ASCII path, loaded twice, and system imports") missing
+                (lambda () -> bool (!io !fs-ro !exec)
+                  (and ready (run-windows ts dir exe "ascii" (list (cat ".\\" (dll-name))) (dynamic-output)))))))
+    (live-case st1 (cat "Win64 " opt " DLL path with spaces and UTF-8, loaded twice, and system imports") missing
+      (lambda () -> bool (!io !fs-ro !exec)
+        (and ready (run-windows ts dir exe "unicode" (list (cat ".\\" (unicode-dir) "\\" (dll-name)))
+               (dynamic-output)))))))
+
+;; Reuse precisely the same COFF inputs in lld-link (or the wrapper) and the GNU PE linker.
+(def- static-cases ((st (list i64)) (ts Tools) (dir str) (opt str) (obj str) (caller str) (objs-ok bool)) -> (list i64)
+    (!io !fs-ro !exec)
+  (let* ((end (tools-end ts)) (lld (tools-lld ts)) (gnu (tools-gnu ts)) (wrapper (tools-wrapper ts))
+         (libs (tools-libs ts))
+         (wrapped (have wrapper)) (have-libs (not (null libs)))
+         (exe (cat dir "/static-lld.exe")) (gnu-exe (cat dir "/static-gnu.exe"))
+         (st1 (live-case st (cat "Win64 " opt (if wrapped " WIN64_LINK" " lld-link") " Alien .obj pair")
+                (wine-and ts (list (cons "lld-link" (or wrapped (have lld)))
+                               (cons "Win64 import libraries" (or wrapped have-libs))))
+                (lambda () -> bool (!io !fs-ro !exec)
+                  (and objs-ok
+                       (if wrapped (build end (list wrapper caller exe obj))
+                         (lld-exe end lld exe (cons caller (cons obj libs))))
+                       (run-windows ts dir exe "static" nil (static-output)))))))
+    (live-case st1 (cat "Win64 " opt " GNU ld Alien .obj pair")
+      (wine-and ts (list (cons "x86_64-w64-mingw32-ld" (have gnu)) (cons "Win64 import libraries" have-libs)))
+      (lambda () -> bool (!io !fs-ro !exec)
+        (and objs-ok
+             (build end (append (list gnu "-m" "i386pep" "--subsystem" "console" "--entry" "main"
+                                  "--stack" "8388608" "-o" gnu-exe caller obj) libs))
+             (run-windows ts dir gnu-exe "static" nil (static-output)))))))
+
+;; Compile and audit the three objects before looking at any optional tool, then link and run the same files. Outputs
+;; for the two optimizer profiles are in separate directories.
+(def- at-opt ((st (list i64)) (ts Tools) (need-cc bool) (dir str) (opt str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((root (cat dir "/" opt)) (lib (cat root "/library.obj")) (dyn (cat root "/dynamic.obj"))
+         (static (cat root "/static.obj")) (end (tools-end ts)))
+    (if (not (sh/mkdir-p (cat root "/" (unicode-dir)))) (error (cat "could not create fixture directory " root))
+      (let* ((st1 (linux-cases st end (tools-cc ts) need-cc root opt))
+             (lib-ok (coff-ok end opt "interop_lib" lib (list "--lib" "--lib-prefix" "interop_") (exports)
+                       (list "VirtualAlloc")))
+             (dyn-ok (coff-ok end opt "interop_win64" dyn nil (list "main") (system-imports)))
+             (static-ok (coff-ok end opt "interop_static" static nil (list "main") (exports)))
+             (st2 (tally3-check st1 (cat "Win64 " opt " library COFF exports and imports") lib-ok))
+             (st3 (tally3-check st2 (cat "Win64 " opt " library COFF audit reports every damaged copy") (and lib-ok (mutants-ok lib))))
+             (st4 (tally3-check st3 (cat "Win64 " opt " dynamic caller COFF Win32 and CRT imports") dyn-ok))
+             (st5 (tally3-check st4 (cat "Win64 " opt " static caller COFF library imports") static-ok)))
+        (static-cases (dll-cases st5 ts root opt lib dyn (and lib-ok dyn-ok)) ts root opt lib static (and lib-ok static-ok))))))
+
+;; Run both optimizer profiles. Tools holds a server only for a private prefix. Retire that prefix also after an error.
+(def- suite ((ts Tools) (need-cc bool) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (unwind-protect
+    (let* ((st1 (tally3-check (list 0 0 0) "skip policy, linker flavor and stage time tables" (driver-ok)))
+           (st2 (tally3-check st1 "tools need execute access for this user" (access-ok dir)))
+           (st3 (tally3-check st2 "private prefix is kept unless its server is gone" (retire-ok dir))))
+      (at-opt (at-opt st3 ts need-cc dir "-O1") ts need-cc dir "-O2"))
+    (if (have (tools-server ts))
+      (let ((problem (retire-prefix (tools-server ts) (tools-prefix ts))))
+        (if (equal problem "") t (progn (print-err problem) (error "private Wine prefix cleanup failed"))))
+      t)))
+
+;; Reject unusable overrides before any work, then apply the skip policy to the totals.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((end (+ (sys-time-ns) (* (work-seconds) 1000000000)))
+         (flag (not (null (member "--no-skip" (sys-argv))))) (no-skip (env-or "ALIEN_NO_SKIP" ""))
+         (strict (strict-skips-p flag (env-or "ALIEN_REQUIRE_WINE" "") no-skip (env-or "CI" "")))
+         (bad (bad-overrides (list "CC" "WINE" "WINESERVER" "LLD_LINK" "MINGW_LD" "WIN64_LINK" "WIN64_IMPORT_LIBS") 0))
+         (st (if (> bad 0) (list 0 bad 0)
+               (sh/with-temp-dir "alien-win64-ffi"
+                 (lambda ((dir str)) -> (list i64)
+                   (let ((root (temp-root dir))) (suite (find-tools end) (or flag (on-p no-skip)) root))))))
+         (skips (> (nth 2 st) 0)) (failed (or (> (nth 1 st) 0) (and skips strict))))
+    (print (cat (cond (failed "FAILED") (skips "PASSED-WITH-SKIPS") (t "PASSED"))
+             " win64_ffi_dll_interop_test: " (str (nth 0 st)) " passed, " (str (nth 1 st))
+             " failed, " (str (nth 2 st)) " skipped"))
+    (if (and skips strict) (print-err "skipped cases are fatal here (--no-skip, ALIEN_REQUIRE_WINE or ALIEN_NO_SKIP)") nil)
+    (if failed 1 0)))
