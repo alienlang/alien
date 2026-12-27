@@ -35,9 +35,16 @@
         (push-sleb (strbuf-push-byte! sb (fxor b 128)) v1))))
 
   (def- b1 ((sb !strbuf) (a i64)) -> !strbuf (strbuf-push-byte! sb a))
-  (def- b2 ((sb !strbuf) (a i64) (b i64)) -> !strbuf (b1 (b1 sb a) b))
+  ;; Write adjacent opcodes or immediates as a single packed word.
+  (def- b2 ((sb !strbuf) (a i64) (b i64)) -> !strbuf
+    (strbuf-push-u16! sb (fxor a (fxshl b 8))))
+
+  ;; Write three consecutive instruction bytes.
   (def- b3 ((sb !strbuf) (a i64) (b i64) (c i64)) -> !strbuf (b1 (b2 sb a b) c))
-  (def- b4 ((sb !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf (b2 (b2 sb a b) c d))
+
+  ;; Write four consecutive instruction bytes in little-endian order.
+  (def- b4 ((sb !strbuf) (a i64) (b i64) (c i64) (d i64)) -> !strbuf
+    (strbuf-push-u32! sb (fxor (fxor a (fxshl b 8)) (fxor (fxshl c 16) (fxshl d 24)))))
 
   ;; Wrap u32/i64 literal into exact signed 32-bit range [-2^31, 2^31 - 1] for valid Wasm i32.const SLEB32.
   (def- i32-wrap ((v i64)) -> i64
@@ -524,8 +531,7 @@
            ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc f0) f1) f2) f3))
            ((sc !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sc f4) f5) f6) f7-body))
            ;; Full module
-           ((m !strbuf) (strbuf-new 4096))
-           ((m !strbuf) (b4 (b4 m 0 97 115 109) 1 0 0 0)) ;; \0asm\1\0\0\0
+           ((m !strbuf) (strbuf-push-u64! (strbuf-new 4096) 6131245312)) ;; Wasm magic and version 1
            ((m !strbuf) (push-section m 1 (strbuf-to-str st)))
            ((m !strbuf) (push-section m 3 (strbuf-to-str sf)))
            ((m !strbuf) (push-section m 5 (strbuf-to-str sm)))

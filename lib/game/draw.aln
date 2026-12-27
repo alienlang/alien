@@ -133,16 +133,16 @@
   ;; Start a new AGDL v1 draw-list builder with validated viewport and frame metadata.
   ;; Invalid viewport or alpha-q16 bounds return a sticky-overflow buffer.
   (def agdl-begin ((vw i64) (vh i64) (alpha-q16 i64) (tick i64)
-                   (commit-seq i64) (mutator-gen i64) (cap-hint i64)) -> AgDrawBuf
-    (let ((_cap cap-hint))
-      (if (and (fx> vw 0) (fx<= vw 8192) (fx> vh 0) (fx<= vh 8192)
-               (fx>= alpha-q16 0) (fx<= alpha-q16 65535))
-        (let* (((sb0 !strbuf) (strbuf-new 24))
-               ((sb1 !strbuf) (strbuf-push-u64! sb0 (fxor vw (fxshl vh 32))))
-               ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb1 alpha-q16) (fxand tick 4294967295)))
-               ((sb3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb2 (fxand commit-seq 4294967295)) (fxand mutator-gen 4294967295))))
-          (cons 2621440 (cons (strbuf-to-str sb3) nil)))
-        (cons 4097 nil))))
+                   (commit-seq i64) (mutator-gen i64) (_cap-hint i64)) -> AgDrawBuf
+    ;; Subtract one so valid dimensions fit in 13 bits.
+    (if (and (fx= (fxand (fxor (fx- vw 1) (fx- vh 1)) -8192) 0)
+             (fx= (fxand alpha-q16 65535) alpha-q16))
+      (let* (((sb0 !strbuf) (strbuf-new 24))
+             ((sb1 !strbuf) (strbuf-push-u64! sb0 (fxor vw (fxshl vh 32))))
+             ((sb2 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb1 alpha-q16) (fxand tick 4294967295)))
+             ((sb3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb2 (fxand commit-seq 4294967295)) (fxand mutator-gen 4294967295))))
+        (cons 2621440 (cons (strbuf-to-str sb3) nil)))
+      (cons 4097 nil)))
 
   ;; Append AGDL v1 opcode 0x01 CLEAR (8 bytes).
   (def agdl-clear ((db AgDrawBuf) (rgba i64)) -> AgDrawBuf

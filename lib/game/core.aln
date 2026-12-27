@@ -499,9 +499,10 @@
             (cons (make-agfx kind rgba (norm0-fin x) (norm0-fin y) (norm0-fin sz)) acc))
           (r/None)))))
 
+  ;; Validate the implied AGOV length before reading any optional records.
   (def ag-parse-agov ((buf str) (contract str) (for-snapshot bool)) -> (r/Option AgOverride)
     (let ((n (len buf)))
-      (if (or (fx< n 16) (fx> n 2320) (not (fx= (fxand n 3) 0))
+      (if (or (fx< n 16) (fx> n 2320)
               (not (fx= (u32-at buf 0) (magic-agov))))
         (r/None)
         (let* ((ver (u16-at buf 4))
@@ -515,7 +516,7 @@
             ((or (not (fx= ver 1)) (not (fx= (fxand flags 1) flags))
                  (fx> scnt 16) (fx> fcnt 32) (not (fx= n expected)))
              (r/None))
-            ((and for-snapshot (or (not has-p) (not (fx= scnt 0)) (not (fx= fcnt 0)) (not (fx= n 528))))
+            ((and for-snapshot (or (not has-p) (not (fx= scnt 0)) (not (fx= fcnt 0))))
              (r/None))
             ((and has-p (not (ag-param-contract-valid? contract)))
              (r/None))
@@ -558,6 +559,7 @@
     (body-len i64)
     (commit-seq i64))
 
+  ;; Serialize the snapshot and append its checksum to the same buffer.
   (def ag-encode-agst ((schema-hash str) (tick i64) (score i64) (world-id i64)
                        (pending-edges i64) (accum-us i64) (catchup-rem i64)
                        (fixed-dt i64) (commit-seq i64) (params-agov str) (body str)) -> str
@@ -571,9 +573,10 @@
                ((sb2 !strbuf) (push-2u16! (push-u32! (push-2u16! sb1 world-id pending-edges) accum-us) catchup-rem fixed-dt))
                ((sb3 !strbuf) (push-u32! (push-u32! sb2 blen) commit-seq))
                ((sb4 !strbuf) (if (fx= has-agov 1) (strbuf-push-str! sb3 params-agov) sb3))
-               (payload (strbuf-to-str (strbuf-push-str! sb4 body)))
+               ((sb5 !strbuf) (strbuf-push-str! sb4 body))
+               (payload (strbuf-to-str sb5))
                (crc (crc32-ieee-str 0 payload 0 (len payload))))
-          (strbuf-to-str (push-u32! (strbuf-push-str! (strbuf-new total) payload) crc))))))
+          (strbuf-to-str (push-u32! sb5 crc))))))
 
   (def ag-decode-agst-header ((buf str)) -> (r/Option AgSnapshotHeader)
     (if (or (fx< (len buf) 72) (not (fx= (u32-at buf 0) (magic-agst))))
