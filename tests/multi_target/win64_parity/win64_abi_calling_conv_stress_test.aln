@@ -1,0 +1,518 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 x64 calling conventions under load: two Alien DLLs that collect, call each other and come
+;;; and go while an assembled caller judges every nonvolatile register around each export.
+;;;
+;;; The lighter suite in platforms/win64_abi_calling_conv_test.aln checks every arity with exports
+;;; that only compare their arguments, and its guard passes one integer. This suite covers what that
+;;; shape cannot reach. The guard here takes any mixed signature of up to twelve arguments, so RBX,
+;;; RBP, RDI, RSI, R12 to R15 and all 128 bits of XMM6 to XMM15 are checked around 0, 1, 4, 5, 6, 8
+;;; and 12 arguments whose register banks and stack slots both carry doubles and wide integers. Each
+;;; export allocates more than the 4 MiB nursery that a library thread starts with, with heap values
+;;; live in a mutually recursive chain, before it checks the arguments it was given. The client reads
+;;; the collection counters of the DLLs around every call, and a call without a collection fails.
+;;; The client links no Alien library. LoadLibraryW and GetProcAddress supply both DLLs, which then
+;;; hop between each other through the C ABI, re-enter their own exports, run a host callback that
+;;; overwrites XMM6 to XMM15 on the return and error paths, and raise across the boundary. Each
+;;; library is also shut down and unloaded while the other keeps working, then loaded again. A library
+;;; that says it stopped must have freed its TLS slot and its memory, and must refuse further calls.
+;;; The guard has to be sound too: Windows must be able to unwind through it to its caller's
+;;; registers, and a misaligned entry must come back as bit 16 instead of a crash.
+;;; The same payload runs directly on Linux at -O1. Every Win64 level must print exactly those bytes,
+;;; and the driver checks the Linux bytes against values written down here, so two wrong sides
+;;; cannot pass by agreeing. A flipped byte, a callee that breaks three rules, a wrong expected
+;;; result, a flipped stack argument and a call that does not collect are all noticed on purpose.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;          tests/multi_target/win64_parity/win64_abi_calling_conv_stress_test.aln [--no-skip]
+;;; Every host compiles the Linux reference and all of the Win64 objects. Assembling and linking the
+;;; rest needs MinGW and lld-link, and running it needs Wine. Each step whose tools are there runs, and
+;;; the others are visible skips. A skip counts as a failure with --no-skip or ALIEN_REQUIRE_WINE, and
+;;; with ALIEN_NO_SKIP or CI set unless CI is exactly "true", since hosted Linux machines set that and
+;;; have no Wine. A variable below that names a tool or library which is not there, or a compiler or
+;;; linker which cannot do its job, always fails, as does an unknown argument (exit 2).
+;;; All the work shares a deadline, so the suite still has time to stop its Wine server.
+;;; A supervisor in its own session cleans up after the suite, also when the suite or its alien-run is
+;;; killed: it ends the running command, stops Wine and removes the scratch directory and the private
+;;; Wine prefix beside it. If the server does not stop, the prefix stays, and its path is reported.
+;;; Env:
+;;;   WINE, WINESERVER   The runner and its server. Else wine on PATH and the server that belongs to it.
+;;;                      WINEPREFIX is not used: every run has a private prefix.
+;;;   WIN64_AS           Assembler for the register guard. Else x86_64-w64-mingw32-as.
+;;;   LLD_LINK           Linker for the DLLs, which need linker options, and for the programs when
+;;;                      there is no wrapper. A generic lld is run with -flavor link.
+;;;   WIN64_LINK         Optional wrapper run as `$WIN64_LINK OBJ EXE [more objects]`, adding the system
+;;;                      import libraries itself. It replaces lld-link for the programs only.
+;;;   WIN64_CC, WIN64_IMPORT_LIBS
+;;;                      MinGW compiler that locates the import libraries, or the libraries themselves.
+;;;   TMPDIR             Parent of the scratch directory and the Wine prefix.
+
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import win64_abi_calling_conv.stress_asm :only (register-guard-source))
+(import mt_test_helpers :only (env-or first-exe list-has-str-p mingw-import-libs rd-u16 tally3-check tally3-skip-reason))
+
+;; Exit status, output and errors of a command.
+(type Run (tuple i64 str str))
+
+;; Variables to set for a command.
+(type Vars (list (pair str (? str))))
+
+;; Resolved tools. An empty path or list means the tool is missing.
+(struct Tools (wine str) (server str) (assembler str) (lld str) (wrapper str) (libs (list str)))
+
+;; What every step shares: the tools, the scratch directory, the private Wine prefix or "" when nothing
+;; can run under Wine, whether a skip is a failure, and the end of the work in sys-time-ns time.
+(struct Host (tools Tools) (dir str) (prefix str) (strict bool) (end i64))
+
+;; Seconds for all compiling, linking and running. Stopping the server comes after that, and the total
+;; stays well inside the 600 seconds that run-mt-ci.aln gives a suite.
+(def- work-seconds () -> i64 420)
+
+(def- fixtures () -> str "tests/multi_target/win64_abi_calling_conv")
+(def- opts () -> (list str) (list "-O0" "-O1" "-O2" "-Os"))
+
+;; The payload output, worked out here rather than taken from a run. The bignum pins the arithmetic
+;; the churn depends on, and the two bit patterns pin the NaN payload and the negative zero.
+(def- parity-output () -> str
+  (cat "arity-0 7100\narity-1 7101\narity-4 7104\narity-5 7105\narity-6 7106\narity-8 7108\n"
+       "arity-12 7112\nagain-12 7112\nwork t\n"
+       "fact 206366724933884643619047997440000000\n"
+       "nan-bits 9221120237041095220\nnegzero-bits 9223372036854775808\n"))
+
+;; Every record the client has to print, in order. Exact text matters: a client that stops early,
+;; prints a failure, or reaches a case twice cannot pass.
+(def- client-output () -> str
+  (apply cat
+    (map-list (lambda ((name str)) -> str (cat "PASS " name "\n"))
+      (list "two-dlls-loaded" "lazy-and-idempotent-init" "second-load-is-a-reference"
+            "guarded-stress_0" "guarded-stress_1" "guarded-stress_4" "guarded-stress_5"
+            "guarded-stress_6" "guarded-stress_8" "guarded-stress_12" "guarded-b-stress_12"
+            "guarded-hop-a-b" "guarded-hop-b-a" "guarded-recurse-a" "guarded-recurse-b"
+            "guarded-dirty-a" "guarded-dirty-b" "guarded-call-throw-a" "guarded-call-throw-b"
+            "guarded-throw-a" "throw-leaves-its-message" "library-works-after-a-throw"
+            "thread-reattaches-after-detach" "guard-has-unwind-data" "guard-unwinds-to-its-caller"
+            "misaligned-entry-is-bit-16" "guard-notices-clobbers" "guard-notices-wrong-result"
+            "export-rejects-flipped-stack-argument" "client-notices-no-collection" "missing-symbol"
+            "shutdown-and-unload-b" "a-works-without-b" "reload-b" "hop-after-reloading-b"
+            "shutdown-and-unload-a" "b-works-without-a" "reload-a" "hop-after-reloading-a"
+            "shutdown-and-unload-b-again" "shutdown-and-unload-a-again"))))
+
+;; Results of f for each element of xs.
+(def- map-list ((f (fn (str) str)) (xs (list str))) -> (list str)
+  (if (null xs) nil (cons (f (car xs)) (map-list f (cdr xs)))))
+
+;; ---- Skip policy ----
+
+;; True for a switch that is set to something other than empty, 0 or false.
+(def- on-p ((value str)) -> bool (not (list-has-str-p (list "" "0" "false") (string-downcase value))))
+
+;; Whether a skipped live case fails the suite. Hosted Linux CI sets CI=true and ALIEN_NO_SKIP=1 but
+;; has no Wine, so only an explicit --no-skip or ALIEN_REQUIRE_WINE is fatal there. Any other CI
+;; value, and ALIEN_NO_SKIP on its own, keep the skip fatal.
+(def- strict-p ((flag bool) (require str) (no-skip str) (ci str)) -> bool
+  (or flag (on-p require) (and (or (on-p no-skip) (on-p ci)) (not (equal ci "true")))))
+
+;; True when each row of (flag require no-skip ci expected) agrees with the policy.
+(def- policy-ok ((rows (list any))) -> bool
+  (or (null rows)
+      (let ((row (car rows)))
+        (and (eq (strict-p (nth 0 row) (nth 1 row) (nth 2 row) (nth 3 row)) (nth 4 row)) (policy-ok (cdr rows))))))
+
+;; Record a case whose tool is missing. This is the only place that skips, so a skip that is not
+;; allowed always counts as a failure.
+(def- missing ((st (list i64)) (h Host) (name str) (what str)) -> (list i64) !io
+  (if (host-strict h) (tally3-check st (cat name ": " what " not found, and skips are not allowed here") nil)
+    (tally3-skip-reason st name (cat what " not found"))))
+
+;; ---- Output comparison ----
+
+;; True when a run ended cleanly and printed exactly want, which must not be empty.
+(def- same-output-p ((want str) (rc i64) (got str)) -> bool
+  (and (fx= rc 0) (not (equal want "")) (equal got want)))
+
+;; A copy of text with one bit of an interior byte flipped.
+(def- flipped ((text str)) -> str
+  (let ((i (fx/ (len text) 2)))
+    (cat (sub text 0 i) (bytes-byte (fxxor (byte text i) 1)) (sub text (fx+ i 1) (len text)))))
+
+;; The comparison has to be able to fail, and in the ways a real run could go wrong: one flipped
+;; byte, a missing last line, an extra line, empty output and a nonzero status.
+(def- comparison-ok () -> bool
+  (let ((want (client-output)))
+    (and (same-output-p want 0 want)
+         (not (same-output-p want 0 (flipped want)))
+         (not (same-output-p want 0 (sub want 0 (fx- (len want) 10))))
+         (not (same-output-p want 0 (cat want "PASS extra\n")))
+         (not (same-output-p want 0 "")) (not (same-output-p want 1 want))
+         (not (same-output-p "" 0 "")))))
+
+;; Checks of the driver itself, which no single run of the suite can cover.
+(def- driver-ok () -> bool
+  (and (comparison-ok)
+       (policy-ok
+         (list (list nil "" "" "" nil) (list nil "" "" "true" nil) (list nil "" "1" "true" nil)
+               (list nil "" "1" "1" t) (list nil "" "1" "" t) (list nil "" "1" "false" t)
+               (list nil "0" "0" "0" nil) (list nil "1" "" "true" t) (list t "" "1" "true" t)
+               (list t "" "" "" t) (list nil "" "" "1" t)))))
+
+;; ---- Commands ----
+
+;; The end of a text, for a failure.
+(def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 3000) (sub text (fx- n 3000) n) text)))
+
+;; Whole seconds for a stage that starts now and may take cap, or 0 when the deadline has passed.
+(def- stage-seconds ((end i64) (cap i64)) -> i64 (!io !exec)
+  (let ((left (/ (- end (sys-time-ns)) 1000000000)))
+    (cond ((< left 0) 0) ((< left cap) left) (t cap))))
+
+;; Run a command in directory cwd for at most cap seconds and never past the end of the work, with its
+;; output and errors in files named after base. A pipe would not do, since the first Wine run starts
+;; services that live as long as the server and keep it open. The variable by which the supervisor finds
+;; the commands of this run is set around `timeout` and not below it, because the supervisor stops that
+;; one, which ends its whole group. Temporary files go to the scratch directory and vanish with it.
+(def- run-in ((h Host) (cwd str) (cap i64) (vars Vars) (base str) (argv (list str))) -> Run (!io !fs-ro !exec !try)
+  (let ((secs (stage-seconds (host-end h) cap)) (out (cat base ".stdout")) (err (cat base ".stderr")))
+    (if (fx<= secs 0) (vec 124 "" "not started: the suite used up its time\n")
+      (let ((res (sh/exec-env
+                   (cons (cons "ALIEN_PARITY_DIR" (host-dir h)) (cons (cons "TMPDIR" (host-dir h)) vars))
+                   (append (list "/bin/sh" "-c"
+                             "secs=$1 out=$2 err=$3; cd \"$4\" || exit 127; shift 4; exec timeout -k 5 \"$secs\" \"$@\" </dev/null >\"$out\" 2>\"$err\""
+                             "sh" (str secs) out err cwd)
+                     argv)
+                   "")))
+        (vec (at res 0) (sh/read-file-or out "") (cat (sh/read-file-or err "") (at res 2)))))))
+
+;; The same in the current directory, for the tools.
+(def- run ((h Host) (cap i64) (base str) (argv (list str))) -> Run (!io !fs-ro !exec !try) (run-in h "." cap nil base argv))
+
+;; Record a check, with the status and both streams when it fails.
+(def- check ((st (list i64)) (name str) (ok bool) (res Run)) -> (list i64) !io
+  (progn
+    (if ok nil (print (cat "    status " (str (at res 0)) "\n" (tail (at res 1)) (tail (at res 2)))))
+    (tally3-check st name ok)))
+
+;; Run a Windows program in the directory that holds it.
+(def- run-windows ((h Host) (dir str) (exe str)) -> Run (!io !fs-ro !exec !try)
+  (run-in h dir 120
+    (list (cons "WINEPREFIX" (host-prefix h)) (cons "WINESERVER" (tools-server (host-tools h))) (cons "WINEARCH" "win64")
+          (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml="))
+    (cat dir "/" exe) (list (tools-wine (host-tools h)) exe)))
+
+;; ---- Supervisor ----
+
+;; Stop the Wine server of the private prefix, wait for it, and only then remove the prefix. -k fails
+;; when no server was running, so -w decides. Otherwise the prefix stays and `why` names it.
+(def- wine-stop-script () -> str
+  (cat "server() { WINEARCH=win64 WINEPREFIX=$prefix timeout -k 5 20 \"$server\" \"$1\" >/dev/null 2>&1; }\n"
+       "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return; server -k; k=$?; server -w; w=$?\n"
+       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" ;; esac\n"
+       "  [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; }\n"))
+
+;; The supervisor watches the suite and the alien-run that started it, through /proc. alien-run passes
+;; no signal on, so the supervisor kills a suite that lost its parent. A live suite asks it to stop Wine
+;; with the file `stop` and reads the answer in `stopped`. Once the suite is gone it stops the marked
+;; commands that still run, which are a `timeout` or the shell before it, then Wine if that is still to
+;; do, and removes the scratch directory. A prefix that it has to keep is named on the errors of the
+;; suite, or on those of alien-run when nobody reads the first.
+(def- supervisor () -> str
+  (cat "trap '' HUP INT TERM PIPE\nunset ALIEN_PARITY_DIR\nsuite=$1 parent=$2 dir=$3 prefix=$4 server=$5 why=\n"
+       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
+       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
+       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
+       "watch() { while alive \"$suite\" && [ ! -e \"$1\" ]; do called || kill -KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
+       "ours() { for e in $(grep -lszxF \"ALIEN_PARITY_DIR=$dir\" /proc/[0-9]*/environ); do p=${e#/proc/}; p=${p%/environ}\n"
+       "  case $(cat \"/proc/$p/comm\" 2>/dev/null) in timeout | sh) echo \"$p\" ;; esac; done; }\n"
+       (wine-stop-script)
+       "called && sleep 0.3 && called && echo watching\nexec >/dev/null\nwatch \"$dir/stop\"\n"
+       "if alive \"$suite\"; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi\n"
+       "watch ''\n"
+       "n=0; while [ $n -lt 200 ]; do p=$(ours); [ -n \"$p\" ] || break; kill -TERM $p 2>/dev/null; sleep 0.3; n=$((n+1)); done\n"
+       "say=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrm -rf -- \"$dir\"\n"
+       "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
+
+;; Process that started this one, or "" without /proc.
+(def- parent-pid () -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
+    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
+
+;; Create the prefix, start the supervisor in a session of its own, and wait until it has seen the suite
+;; and its parent twice. Work starts only after that. The error outputs are opened for reading too at
+;; first, since opening a pipe that nobody reads would wait forever.
+(def- supervise ((caller str) (dir str) (prefix str) (server str)) -> nil !exec
+  (let ((res (sh/exec-cmd (list "/bin/sh" "-c" (cat "{ exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
+                                                    "command exec 5<>\"/proc/$5/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
+                                                    "own=setsid; command -v setsid >/dev/null || own=; "
+                                                    "[ -z \"$3\" ] || mkdir -m 700 -- \"$3\" || exit 1; "
+                                                    "{ $own timeout 1200 /bin/sh -c \"$1\" sh $PPID \"$5\" \"$2\" \"$3\" \"$4\" </dev/null 2>&3 3>&4 4>&- & } | read -r _")
+                             "sh" (supervisor) dir prefix server caller) "")))
+    (if (fx= (at res 0) 0) nil
+      (error (cat "cannot start the supervisor: " (if (equal (at res 2) "") "it does not see the suite" (at res 2)))))))
+
+;; Ask the supervisor to stop Wine, and wait longer than its two bounded commands can take. Answers ""
+;; or what went wrong.
+(def- stop-wine ((dir str)) -> str (!fs-ro !exec !try)
+  (progn
+    (sh/exec-cmd (list "/bin/sh" "-c" (cat ": >\"$1/stop\"; n=0; until [ -e \"$1/stopped\" ] || [ ! -d \"$1\" ] || [ $n -ge 280 ]; do sleep 0.2; n=$((n+1)); done")
+                   "sh" dir) "")
+    (let* ((file (cat dir "/stopped")) (why (sh/read-file-or file "no answer from the supervisor")))
+      (sh/rm-rf file)
+      why)))
+
+;; The same without a supervisor, on a system without /proc.
+(def- stop-wine-direct ((prefix str) (server str)) -> str !exec
+  (let ((res (sh/exec-cmd (list "/bin/sh" "-c" (cat "prefix=$1 server=$2\n" (wine-stop-script) "stop; printf %s \"$why\"")
+                            "sh" prefix server) "")))
+    (if (fx= (at res 0) 0) (at res 1) (cat "Wine cleanup failed for " prefix ": " (at res 2)))))
+
+;; Create the prefix without a supervisor.
+(def- make-prefix ((prefix str)) -> nil !exec
+  (let ((res (sh/exec-cmd (list "mkdir" "-m" "700" "--" prefix) "")))
+    (if (fx= (at res 0) 0) nil (error (cat "cannot make Wine prefix " prefix ": " (at res 2))))))
+
+;; ---- Tools ----
+
+;; Absolute path of a tool given by path or bare name, or "".
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (if (equal name "") ""
+    (let ((found (first-exe (list name)))) (if (equal found "") "" (or (sh/abs-path found) found)))))
+
+;; The tool an override names, else the default, or "".
+(def- tool-or ((key str) (fallback str)) -> str (!fs-ro !exec)
+  (let ((given (env-or key ""))) (tool (if (equal given "") fallback given))))
+
+;; What is wrong with each variable that names no program, a program that cannot do its job, or a
+;; library that is not a file. No other tool may quietly replace the one that was named.
+(def- wrong-names () -> (list str) (!fs-ro !exec)
+  (append (wrong-tools (list "WINE" "WINESERVER" "WIN64_AS" "LLD_LINK" "WIN64_LINK" "WIN64_CC"))
+    (append (missing-libs (s/split-ws (env-or "WIN64_IMPORT_LIBS" ""))) (append (wrong-cc) (wrong-lld)))))
+
+;; Problems with the overrides in keys.
+(def- wrong-tools ((keys (list str))) -> (list str) (!fs-ro !exec)
+  (if (null keys) nil
+    (let ((value (env-or (car keys) "")) (more (wrong-tools (cdr keys))))
+      (if (or (equal value "") (not (equal (tool value) ""))) more
+        (cons (cat (car keys) " names " value ", which is not a program") more)))))
+
+;; Problems with the explicit import libraries.
+(def- missing-libs ((fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil
+    (let ((more (missing-libs (cdr fs))))
+      (if (sh/file-p (car fs)) more
+        (cons (cat "WIN64_IMPORT_LIBS names " (car fs) ", which is not a file") more)))))
+
+;; Import libraries that a MinGW compiler knows, or nil.
+(def- libs-of ((cc str)) -> (list str) (!fs-ro !exec)
+  (mingw-import-libs cc (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil))
+
+;; The problem with a given compiler that does not locate the import libraries. Without this it would
+;; look like a host that has none, and turn into a skip.
+(def- wrong-cc () -> (list str) (!fs-ro !exec)
+  (let* ((value (env-or "WIN64_CC" "")) (cc (tool value)))
+    (if (or (equal cc "") (not (null (libs-of cc)))) nil
+      (list (cat "WIN64_CC names " value ", which does not locate the Win64 import libraries")))))
+
+;; The problem with a given linker that is no LLD in its Windows mode.
+(def- wrong-lld () -> (list str) (!fs-ro !exec)
+  (let* ((value (env-or "LLD_LINK" "")) (lld (tool value)))
+    (if (or (equal lld "")
+            (let ((res (sh/exec-timeout 60 nil (append (lld-command lld) (list "--version")) "")))
+              (and (fx= (at res 0) 0) (s/contains (at res 1) "LLD ")))) nil
+      (list (cat "LLD_LINK names " value ", which is not an LLD that links for Windows")))))
+
+;; The wineserver that belongs to wine: an override, else next to it or its link target, else on PATH.
+(def- wine-server ((wine str)) -> str (!fs-ro !exec)
+  (let ((given (env-or "WINESERVER" "")))
+    (cond
+      ((equal wine "") "")
+      ((not (equal given "")) (tool given))
+      (t (tool (first-exe (list (cat (sh/dirname wine) "/wineserver")
+                                (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver") "wineserver")))))))
+
+;; Resolve everything once. Import libraries come from the environment, or from MinGW's compiler.
+(def- find-tools () -> Tools (!fs-ro !exec)
+  (let ((wine (tool-or "WINE" "wine")))
+    (make-tools wine (wine-server wine) (tool-or "WIN64_AS" "x86_64-w64-mingw32-as") (tool-or "LLD_LINK" "lld-link")
+      (tool (env-or "WIN64_LINK" ""))
+      (or (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")) (libs-of (tool-or "WIN64_CC" "x86_64-w64-mingw32-gcc"))))))
+
+;; Why Windows programs cannot run, or "".
+(def- no-wine ((ts Tools)) -> str
+  (cond ((equal (tools-wine ts) "") "Wine") ((equal (tools-server ts) "") "wineserver") (t "")))
+
+;; Why DLLs cannot be linked, or "". They need linker options, so a wrapper does not stand in.
+(def- no-lld ((ts Tools)) -> str
+  (cond ((equal (tools-lld ts) "") "lld-link") ((null (tools-libs ts)) "Win64 import libraries") (t "")))
+
+;; ---- Building ----
+
+;; Compile one fixture. Compiler errors are in the result, and every caller prints them on failure.
+(def- compile ((h Host) (opt str) (source str) (flags (list str)) (base str) (out (list str))) -> Run (!io !fs-ro !exec !try)
+  (run h 180 (cat base ".cc")
+    (append (list "./build/alien" opt "--lib-dir" "lib" "--lib-dir" (fixtures))
+      (append flags (append (list "--file" (cat (fixtures) "/" source ".aln")) out)))))
+
+;; The parity program runs on its own main thread, which --gc-size does size. The smallest nursery makes
+;; it collect often. A library ignores that option, so the DLLs are built without it.
+(def- small-nursery () -> (list str) (list "--gc-size" "65536"))
+
+;; True when path is an AMD64 COFF object with sections in it.
+(def- coff-p ((path str)) -> bool (!fs-ro !try)
+  (let ((b (sh/read-file-or path ""))) (and (fx> (len b) 20) (fx= (rd-u16 b 0) 34404) (fx> (rd-u16 b 2) 0))))
+
+;; True when each path is a linked Windows image. A tool that answers 0 and writes nothing is broken.
+(def- images-p ((paths (list str))) -> bool (!fs-ro !try)
+  (or (null paths) (and (s/starts-with (sh/read-file-or (car paths) "") "MZ") (images-p (cdr paths)))))
+
+;; Compile one Win64 object and record that it came out as COFF.
+(def- check-object ((st (list i64)) (h Host) (dir str) (opt str) (source str) (flags (list str))) -> (list i64)
+    (!io !fs-ro !exec !try)
+  (let* ((base (cat dir "/" source)) (obj (cat base ".obj"))
+         (res (compile h opt source (append (list "--target" "win64") flags) base (list "--out-obj" obj))))
+    (check st (cat "Win64 " opt " " source " compiles to AMD64 COFF")
+      (and (fx= (at res 0) 0) (coff-p obj)) res)))
+
+;; The start of an lld command in its Windows linker mode. Only a generic lld needs the flavor.
+(def- lld-command ((lld str)) -> (list str)
+  (if (s/contains (sh/basename lld) "lld-link") (list lld) (list lld "-flavor" "link")))
+
+;; Link name in dir from objects with the given options.
+(def- link-lld ((h Host) (dir str) (name str) (options (list str)) (objects (list str))) -> Run (!io !fs-ro !exec !try)
+  (run h 120 (cat dir "/" name ".ld")
+    (append (lld-command (tools-lld (host-tools h)))
+      (append (append (list "/nologo" "/nodefaultlib" (cat "/out:" dir "/" name)) options)
+        (append objects (tools-libs (host-tools h)))))))
+
+;; Link a DLL. A --lib object carries its own export directives and has no DllMain, so the host
+;; drives the lifecycle itself, which is exactly what the client is here to judge.
+(def- link-dll ((h Host) (dir str) (source str) (name str)) -> Run (!io !fs-ro !exec !try)
+  (link-lld h dir name (list "/dll" "/noentry") (list (cat dir "/" source ".obj"))))
+
+;; Link a program from objects, through the wrapper when one was given.
+(def- link-exe ((h Host) (dir str) (exe str) (objects (list str))) -> Run (!io !fs-ro !exec !try)
+  (let ((wrapper (tools-wrapper (host-tools h))))
+    (if (equal wrapper "")
+      (link-lld h dir exe (list "/subsystem:console" "/entry:main" "/stack:8388608") objects)
+      (run h 120 (cat dir "/" exe ".ld") (append (list wrapper (car objects) (cat dir "/" exe)) (cdr objects))))))
+
+;; The first failed result in steps, or a success. Each step is a finished command, so this runs them
+;; all and a broken link does not hide the next one.
+(def- first-failure ((steps (list Run))) -> Run
+  (cond ((null steps) (vec 0 "" "")) ((fx= (at (car steps) 0) 0) (first-failure (cdr steps))) (t (car steps))))
+
+;; Assemble the register guard, which every level links.
+(def- check-guard ((st (list i64)) (h Host)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((source (cat (host-dir h) "/guard.s")) (obj (cat (host-dir h) "/guard.obj")) (as (tools-assembler (host-tools h)))
+        (name "the register guard assembles to AMD64 COFF"))
+    (if (equal as "") (missing st h name "x86_64-w64-mingw32-as")
+      (progn
+        (write-file source (register-guard-source))
+        (let ((res (run h 60 (cat (host-dir h) "/guard") (list as "-o" obj source))))
+          (check st name (and (fx= (at res 0) 0) (coff-p obj)) res))))))
+
+;; ---- Running ----
+
+;; Record the links of one program, and when they worked its run, which has to print want. The program is
+;; the first image. Whatever it writes to its errors is shown, since the client counts its collections there.
+(def- check-program ((st (list i64)) (h Host) (dir str) (names (pair str str)) (linked Run) (images (list str)) (want str)) -> (list i64)
+    (!io !fs-ro !exec !try)
+  (let* ((ok (and (fx= (at linked 0) 0) (images-p (map-list (lambda ((f str)) -> str (cat dir "/" f)) images))))
+         (st1 (check st (car names) ok linked)) (why (no-wine (host-tools h))))
+    (cond
+      ((not ok) st1)
+      ((not (equal why "")) (missing st1 h (cdr names) why))
+      (t
+       (let* ((ran (run-windows h dir (car images))) (same (same-output-p want (at ran 0) (at ran 1))))
+         (if (or (not same) (equal (at ran 2) "")) nil (print (cat "    " (s/trim (at ran 2)))))
+         (check st1 (cdr names) same ran))))))
+
+;; Link and run the parity program of one level, as far as the tools allow.
+(def- check-parity ((st (list i64)) (h Host) (dir str) (label str) (linux str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let ((why (if (equal (tools-wrapper (host-tools h)) "") (no-lld (host-tools h)) ""))
+        (names (cons (cat label " payload program links") (cat label " payload prints the Linux bytes"))))
+    (if (not (equal why "")) (missing st h (cdr names) why)
+      (check-program st h dir names (link-exe h dir "parity.exe" (list (cat dir "/stress_parity.obj"))) (list "parity.exe") linux))))
+
+;; Link both DLLs and the client of one level and run it in their directory, so that each level loads the
+;; DLLs that were built for it.
+(def- check-client ((st (list i64)) (h Host) (dir str) (label str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((ts (host-tools h)) (why (if (equal (tools-assembler ts) "") "x86_64-w64-mingw32-as" (no-lld ts)))
+         (guard (cat (host-dir h) "/guard.obj")) (a "alien-abi-stress-a.dll") (b "alien-abi-stress-b.dll")
+         (names (cons (cat label " guard, DLLs and client link") (cat label " guarded DLL stress"))))
+    (if (not (equal why "")) (missing st h (cdr names) why)
+      (check-program st h dir names
+        (first-failure (list (link-dll h dir "stress_lib_a" a) (link-dll h dir "stress_lib_b" b)
+                             (link-exe h dir "client.exe" (list (cat dir "/stress_client.obj") guard))))
+        (list "client.exe" a b) (client-output)))))
+
+;; One optimizer level: every object first, since no Windows tool is needed for those, then the runs.
+(def- check-opt ((st (list i64)) (h Host) (opt str) (linux str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((dir (cat (host-dir h) "/" opt)) (label (cat "Win64 " opt)))
+    (if (not (sh/mkdir-p dir)) (error (cat "could not create " dir))
+      (let* ((st1 (check-object st h dir opt "stress_parity" (small-nursery)))
+             (st2 (check-object st1 h dir opt "stress_lib_a" (list "--lib" "--lib-prefix" "sa_")))
+             (st3 (check-object st2 h dir opt "stress_lib_b" (list "--lib" "--lib-prefix" "sb_")))
+             (st4 (check-object st3 h dir opt "stress_client" nil)))
+        (if (fx> (nth 1 st4) (nth 1 st)) st4 (check-client (check-parity st4 h dir label linux) h dir label))))))
+
+;; Every level in turn, against the same Linux reference.
+(def- check-opts ((st (list i64)) (h Host) (levels (list str)) (linux str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (if (null levels) st (check-opts (check-opt st h (car levels) linux) h (cdr levels) linux)))
+
+;; Build and run the Linux reference, then every Win64 level. The reference has to match what the
+;; driver wrote down, since otherwise the byte comparison would only prove that two runs agree.
+(def- check-all ((h Host)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((bin (cat (host-dir h) "/parity-linux"))
+         (st0 (tally3-check (list 0 0 0) "skip policy and output comparison can fail" (driver-ok)))
+         (built (compile h "-O1" "stress_parity" (small-nursery) bin (list "--bin" bin)))
+         (st1 (check st0 "Linux -O1 payload compiles" (fx= (at built 0) 0) built))
+         (ran (run h 120 bin (list bin)))
+         (st2 (check st1 "Linux -O1 payload prints the written-down values" (same-output-p (parity-output) (at ran 0) (at ran 1)) ran)))
+    (check-opts (check-guard st2 h) h (opts) (at ran 1))))
+
+;; Run everything in a new scratch directory below a supervisor. The prefix is beside that directory, so
+;; that it can stay when its server does not stop.
+(def- suite ((caller str) (ts Tools) (strict bool)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-abi-stress"
+    (lambda ((made str)) -> (list i64)
+      (let* ((dir (or (sh/realpath made) (error (cat "cannot resolve " made)))) (server (tools-server ts))
+             (prefix (if (equal (no-wine ts) "") (cat dir "-wine") "")))
+        (cond ((not (equal caller "")) (supervise caller dir prefix server)) ((not (equal prefix "")) (make-prefix prefix)))
+        (let ((st (match (r/from-try (xa-try (lambda () -> (list i64)
+                           (check-all (make-host ts dir prefix strict (+ (sys-time-ns) (* (work-seconds) 1000000000)))))))
+                    ((r/Ok done) done)
+                    ((r/Err why) (tally3-check (list 0 0 0) (cat "the checks stopped with an error: " why) nil)))))
+          (if (equal prefix "") st
+            (let ((why (if (equal caller "") (stop-wine-direct prefix server) (stop-wine dir))))
+              (check st "the private Wine server stops and its prefix is gone" (equal why "") (vec 1 "" (cat why "\n"))))))))))
+
+;; True when alien-run started this suite and was killed before the suite could read its parent. It sets
+;; ALIEN_SCRIPT_PATH for each script that it runs.
+(def- orphaned-p ((caller str)) -> bool (!fs-ro !exec)
+  (and (not (equal caller "")) (not (equal (env-or "ALIEN_SCRIPT_PATH" "") ""))
+       (not (s/contains (str (sys-readlink (cat "/proc/" caller "/exe"))) "/alien-run"))))
+
+;; Record one failure per unusable name.
+(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
+
+;; Print the counts and answer the exit status.
+(def- finish ((st (list i64))) -> i64 !io
+  (let ((bad (fx> (nth 1 st) 0)) (skipped (fx> (nth 2 st) 0)))
+    (print (cat "=== win64_abi_calling_conv_stress_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st))
+             " SKIP=" (str (nth 2 st)) " " (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
+
+;; The parent is read before anything else, because it changes when alien-run is killed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((caller (parent-pid)) (args (cdr (sys-argv))))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip"))))
+       (print-err "usage: win64_abi_calling_conv_stress_test.aln [--no-skip]") 2)
+      ((orphaned-p caller) (finish (check-names (list 0 0 0) (list "alien-run ended before the suite started"))))
+      (t
+       (let ((wrong (wrong-names)))
+         (finish
+           (if (not (null wrong)) (check-names (list 0 0 0) wrong)
+             (suite caller (find-tools)
+               (strict-p (not (null args)) (env-or "ALIEN_REQUIRE_WINE" "") (env-or "ALIEN_NO_SKIP" "") (env-or "CI" ""))))))))))

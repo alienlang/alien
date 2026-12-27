@@ -1,0 +1,41 @@
+;;; The first stress DLL. It carries every arity export, and its identity is 1000, which the
+;;; cross-DLL hops add up, so the client can tell which library answered each level.
+(import stress_payload :as p)
+(import stress_ffi :as f)
+(import stress_gc :as g)
+
+;; The identity this library adds to a hop sum.
+(def- who () -> i64 1000)
+;; Report the identity, which also initializes the library lazily.
+(def- who-export () -> i64 (who))
+;; One hop to the peer library, and back through the C ABI.
+(def- hop-export ((peer int) (mine int) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+  (f/hop (who) peer mine depth x a y b))
+;; Re-enter this export through its own C address.
+(def- recurse-export ((self-addr int) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+  (f/recurse (who) self-addr depth x a y b))
+;; Collect, let the callback overwrite XMM6 to XMM15, and raise.
+(def- throw-export ((dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 (!ffi !try)
+  (f/throw-after-dirty (who) dirty x a y b))
+;; The same callback on the ordinary return path.
+(def- dirty-export ((dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+  (f/dirty-gc (who) dirty x a y b))
+;; Call a peer that raises, and keep working with its sentinel.
+(def- call-throw-export ((peer int) (dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+  (f/call-throw (who) peer dirty x a y b))
+
+(export-c "stress_0" p/arity-0 () -> i64)
+(export-c "stress_1" p/arity-1 ((a f64)) -> i64)
+(export-c "stress_4" p/arity-4 ((a f64) (b i64) (c f64) (d i64)) -> i64)
+(export-c "stress_5" p/arity-5 ((a i64) (b f64) (c i64) (d f64) (e f64)) -> i64)
+(export-c "stress_6" p/arity-6 ((a f64) (b f64) (c i64) (d i64) (e i64) (f f64)) -> i64)
+(export-c "stress_8" p/arity-8 ((a i64) (b i64) (c f64) (d f64) (e f64) (f i64) (g f64) (h i64)) -> i64)
+(export-c "stress_12" p/arity-12 ((a f64) (b i64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64) (k i64) (l f64)) -> i64)
+(export-c "stress_who" who-export () -> i64)
+(export-c "stress_collections" g/collections () -> i64)
+(export-c "stress_nursery" g/nursery () -> i64)
+(export-c "stress_hop" hop-export ((peer c-ptr) (mine c-ptr) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64)
+(export-c "stress_recurse" recurse-export ((self-addr c-ptr) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64)
+(export-c "stress_throw" throw-export ((dirty c-ptr) (x f64) (a i64) (y f64) (b i64)) -> i64 :on-error -77)
+(export-c "stress_dirty" dirty-export ((dirty c-ptr) (x f64) (a i64) (y f64) (b i64)) -> i64)
+(export-c "stress_call_throw" call-throw-export ((peer c-ptr) (dirty c-ptr) (x f64) (a i64) (y f64) (b i64)) -> i64)

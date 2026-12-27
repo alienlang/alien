@@ -1,0 +1,22 @@
+;;; Reads how often the runtime of a stress DLL has collected. Only the DLLs use it, since it asks
+;;; Windows for the registers. The thread context of an Alien library is in R15, at offset 240 of a
+;;; CONTEXT, and its first slot holds its own address. docs/air.md lists the others: 32 is the size of
+;;; the nursery, and 144 and 152 count minor and major collections.
+(module stress_gc
+  (export collections nursery)
+
+  (extern-c capture "RtlCaptureContext" ((context c-ptr)) -> void)
+
+  ;; The sum of two slots of the thread context, or -1 when R15 does not hold one.
+  (def- slots ((a i64) (b i64)) -> i64 !ffi
+    (let* ((buf (ffi-alloc-buf 1248)) (context (fxand (fx+ buf 15) -16)) (_ (capture context))
+           (tc (ffi-read-i64 context 240))
+           (n (if (fx= (ffi-read-i64 tc 0) tc) (fx+ (ffi-read-i64 tc a) (ffi-read-i64 tc b)) -1)))
+      (ffi-free-buf buf 1248)
+      n))
+
+  ;; Collections of this library on this thread since the thread was attached.
+  (def collections () -> i64 !ffi (slots 144 152))
+
+  ;; Bytes in the nursery of this library on this thread.
+  (def nursery () -> i64 !ffi (fx/ (slots 32 32) 2)))
