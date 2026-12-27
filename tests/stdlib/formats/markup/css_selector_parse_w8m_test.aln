@@ -1,6 +1,8 @@
 ;;; Wave-8M differential, carry-free SWAR, 0-idiv Bloom, cap-boundary, and O(1)-stack Wasm32 parity test for css_selector_parse.
 
 (import css_selector_parse :as cp)
+(import css_selector :as css)
+(import html5 :as html)
 (import result :as res)
 
 ;; Raises on failed assertion so every backend exits non-zero on mismatch.
@@ -442,10 +444,33 @@
          (_ (check-len-bounds 0)))
     0))
 
+;; Checks that a chain reaches exactly the leaf with every hop succeeding.
+(def- assert-matching-chain ((doc html/HtmlDoc) (chain str) (label str)) -> i64
+  (match (css/css-query-one doc "#leaf")
+    ((res/Ok id)
+     (match (css/css-query-all doc chain)
+       ((res/Ok xs) (assert-eq (and (fx>= id 0) (equal xs (list id))) label))
+       ((res/Err e) (error e))))
+    ((res/Err e) (error e))))
+
+;; Matching child, descendant and adjacent chains must fit the compact Wasm stack.
+(def- check-match-stack () -> i64
+  (let* ((src (cat "<!doctype html>" (rep-str "<div>" 500 (strbuf-new 2500)) "<i id=leaf></i>"
+                   (rep-str "</div>" 500 (strbuf-new 3000))))
+         (doc (match (html/html-parse-std-i64 src 10000 600 2000 16)
+                ((res/Ok d) d) ((res/Err e) (error e))))
+         (siblings (cat "<!doctype html>" (rep-str "<b></b>" 500 (strbuf-new 3500)) "<i id=leaf></i>"))
+         (sibling-doc (match (html/html-parse-std-i64 siblings 10000 64 2000 16)
+                        ((res/Ok d) d) ((res/Err e) (error e))))
+         (_ (assert-matching-chain doc (cat (rep-str "div > " 500 (strbuf-new 3000)) "i") "matching-child-chain"))
+         (_ (assert-matching-chain doc (cat (rep-str "div " 500 (strbuf-new 2000)) "i") "matching-descendant-chain")))
+    (assert-matching-chain sibling-doc (cat (rep-str "b + " 500 (strbuf-new 2000)) "i") "matching-adjacent-chain")))
+
 ;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
 (def main () -> str
   (let* ((_ (check-o1-stack))
-         (_ (check-r2-regressions)))
+         (_ (check-r2-regressions))
+         (_ (check-match-stack)))
     (bind (dg cnt) (compute-golden)
       (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
              (_ (assert-eq (equal dg "d3665668af36e75a277d6c9cbceceabe35eb2fd330e3bf5b68e9f7e1dc005484")
