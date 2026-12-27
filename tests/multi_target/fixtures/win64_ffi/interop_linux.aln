@@ -1,0 +1,41 @@
+;;; Load the ELF shared object using the same FFI probe as the Windows caller.
+(import interop_probe :as probe)
+
+(extern-c dl-open "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c dl-symbol "dlsym" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c dl-close "dlclose" ((handle c-ptr)) -> i32)
+
+;; Pass raw bytes through memcmp and a NUL-terminated string through strlen on both targets.
+(def- crt-case () -> bool !ffi
+  (let* ((p (ffi-alloc-buf 8)) (ok (probe/crt-case p (+ p 4))))
+    (ffi-free-buf p 8)
+    ok))
+
+;; Call the C math library through addresses from the loader, as on Windows.
+(def- math-case () -> bool (!io !ffi !try)
+  (let ((h (dl-open "libm.so.6" 2)))
+    (if (probe/check (not (= h 0)) "dlopen libm.so.6")
+      (let ((ok (probe/check (probe/math-case (lambda ((name str)) -> int !ffi (dl-symbol h name))) "ldexp and fmodf")))
+        (dl-close h)
+        ok)
+      nil)))
+
+;; Load with RTLD_NOW, probe and unload. RTLD_NOW | RTLD_NOLOAD (6) returns NULL only while the library is not loaded.
+(def- load-cycle ((path str)) -> bool (!io !ffi !try)
+  (let ((h (dl-open path 2)))
+    (if (probe/check (not (= h 0)) "dlopen")
+      (let* ((ok (probe/probe (lambda ((name str)) -> int !ffi (dl-symbol h name))))
+             (closed (probe/check (= (dl-close h) 0) "dlclose"))
+             (gone (probe/check (= (dl-open path 6) 0) "library absent after dlclose")))
+        (and ok closed gone))
+      nil)))
+
+;; A separate loader process must work for absolute paths with spaces and non-ASCII bytes. The second cycle starts
+;; from a fresh image, so a library that needs state from the first one fails.
+(def main () -> i64 (!io !ffi !try)
+  (let* ((path (cadr (sys-argv)))
+         (first (load-cycle path))
+         (again (and first (probe/check (load-cycle path) "reload after dlclose")))
+         (crt (probe/check (crt-case) "memcmp and strlen"))
+         (math (math-case)))
+    (if (and again crt math) (progn (print "ffi-dynamic-ok") 0) 1)))
