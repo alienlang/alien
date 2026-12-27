@@ -910,6 +910,8 @@
     (srv-expect-goaway-raw port "H6 RST_STREAM on idle stream -> GOAWAY(PROTOCOL_ERROR)"
       (cat ps (h2/acr-h2-frame-rst-stream 1 8)) 1)
     (srv-expect-goaway-raw port "H6 DATA on idle stream -> GOAWAY(PROTOCOL_ERROR)" (cat ps (dfr 1 1 "x")) 1)
+    (srv-expect-goaway-raw port "H6 PUSH_PROMISE from a client -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (h2/acr-h2-encode-frame 5 4 1 (cat (hex-bytes "00000002") (hblk (rq "GET" "/pushed"))))) 1)
     (srv-expect-goaway-raw port "H8 INITIAL_WINDOW_SIZE delta overflow -> GOAWAY(FLOW_CONTROL_ERROR)"
       (cat pre s0 (hfr 1 5 (rq "GET" "/large-download")) (h2/acr-h2-frame-window-update 1 2147483647)
            (h2/acr-h2-frame-settings (list (cons 4 2147483647)))) 3)

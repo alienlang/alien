@@ -157,7 +157,11 @@
     (same "a loss from after it does" (w/qcong-cwnd next) 49000)
     (same "an acknowledgement from before the event frees its bytes" (w/qcong-bif old) 48800)
     (same "and does not grow the window" (w/qcong-cwnd old) 70000)
-    (check "one from after it does" (fx> (w/qcong-cwnd (slow-start-ack c1)) 70000))))
+    (check "one from after it does" (fx> (w/qcong-cwnd (slow-start-ack c1)) 70000))
+    ;; Both sides of the floor: 0.7 of 3,428 is 2,399, and 0.7 of 3,430 is 2,401.
+    (same "a small window stops at two datagrams" (w/qcong-cwnd (qcc/cubic-on-loss (cong 3428 0) 500 1000)) 2400)
+    (same "one just above the floor keeps its own value" (w/qcong-cwnd (qcc/cubic-on-loss (cong 3430 0) 500 1000)) 2401)
+    (same "again from the floor" (w/qcong-cwnd (qcc/cubic-on-loss (cong 2400 0) 500 1000)) 2400)))
 ;; State after the acknowledgement of a packet sent after the event, in slow start.
 (def- slow-start-ack ((c w/QCong)) -> w/QCong
   (qcc/cubic-on-ack (w/qcong-with-ssthresh c 1000000) (w/make-qsent 9 1001 1200 (list 0)) 2000))
