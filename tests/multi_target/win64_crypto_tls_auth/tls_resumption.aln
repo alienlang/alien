@@ -1,0 +1,159 @@
+;;; TLS 1.3 resumption cases for win64_crypto_tls_auth_parity_test.aln.
+;;; A live resumed handshake already runs on Windows, but it cannot compare bytes, because
+;;; its keys and clocks are real. Fixed secrets and clocks here pin the key schedule, sealed
+;;; tickets, NewSessionTicket, client ticket storage and the binder in a ClientHello.
+
+(import acr_tls_psk :as psk)
+(import ca_show :as w)
+(import crypto :as c)
+
+;; One secret from a derived map, in a fixed order rather than map order.
+(def- secret ((m (map sym str)) (k sym)) -> str (get-or m k ""))
+
+;; Key schedule for one suite, as one digest over every secret and record key.
+(def- schedule ((cipher i64) (psk-v str) (th str)) -> str
+  (let ((m (psk/tls-psk-derive-hs-secrets psk-v (w/pattern 32) th cipher)))
+    (cat (secret m 'hs-secret) (secret m 'c-hs) (secret m 's-hs) (secret m 'c-key)
+         (secret m 'c-iv) (secret m 's-key) (secret m 's-iv))))
+
+;; Three big-endian bytes.
+(def- u16 ((n i64)) -> str (cat (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255))))
+(def- u24 ((n i64)) -> str (cat (bytes-byte (fxshr n 16)) (u16 (fxand n 65535))))
+
+;; Minimal well-formed ClientHello offering one suite and no extensions. The resumption
+;; code only needs its framing, and building it here keeps the actor runtime out.
+(def- client-hello ((cipher i64)) -> str
+  (let ((body (cat (w/hx "0303") (w/pattern 32) (bytes-byte 0)
+                   (u16 2) (u16 cipher) (w/hx "0100") (u16 0))))
+    (cat (bytes-byte 1) (u24 (len body)) body)))
+
+;; Body of the pre_shared_key extension, which must be the last one.
+(def- psk-body ((ch str)) -> str
+  (let ((at (string-find ch (psk/tls-psk-kex-modes-ext) 0)))
+    (sub ch (fx+ at 10) (len ch))))
+
+;; Selection result for a ClientHello, or -9 when no identity is eligible.
+(def- select ((ch str) (tkey str) (cipher i64) (now i64)) -> i64
+  (let ((parsed (psk/tls-psk-parse-ch-ext ch (psk-body ch))))
+    (if (null parsed) -8
+      (let ((sel (psk/tls-psk-select-identity parsed ch "" tkey cipher "h2" nil now)))
+        (if (null sel) -9 (car sel))))))
+
+;; Key schedule and binder derivation for both hash lengths.
+(def- schedule-cases () -> str
+  (let* ((th32 (c/sha256 "client hello and server hello"))
+         (th48 (c/sha384 "client hello and server hello"))
+         (master32 (psk/tls-psk-resumption-master (w/pattern 32) th32))
+         (master48 (psk/tls-psk-resumption-master (w/pattern 48) th48)))
+    (cat (w/check-hex "tls schedule aes128" (schedule 4865 (w/pattern 32) th32) (cat
+      "76aabd5d4e715580e1fa400ceb1a07b608e6fa5e97364ef92ab31db85abcae53c90b28264ca0e93ac6744326d591993a"
+      "2fd78cb2889e97e7e91a96df8be7d8b356556007dd393ef516268952fb2bb41e099105199a1230a2ad8dcffe460f08a3"
+      "ba13069abd31e9482ef991cc23a3102a242e9490d5ee92066ed00b2cd78fed37117e3695aebfc22c2464fb5f03f8fbf1" "a4f70a5a00e8dc2a"))
+      (w/check-hex "tls schedule aes256" (schedule 4866 (w/pattern 48) th48) (cat
+        "12f9ea33ea798681501c7ded96f9c21e91e7e55c2e9e5e38cba975a097cf627723669a0ad3564eec1bcdf9f226c827bc"
+        "3759cff112833ad7359f6adf8232410f8694acd047372674e8c136c61186f0fd63e6aac78534f88fddb2934b0233c66b"
+        "3e8b5fdd6747ab9c3bfff520a8a73ac29e26a21ab52c338582f4a8a90b48731e560d22343d698c30790678f5a584fa1f"
+        "b33379cc6d140e71ba0302a26023f4ff0b48d55ec44fe5db51f664db85044e6502e965c2c3076e7a6b6ee261c0b7a63a"
+        "03460b35d5bb8643e1d5b4c9898d92c417a157197a41d1c8b47adf79b702fd56b73b15d9b4b5cb1ab723"))
+      (w/check-hex "tls schedule chacha" (schedule 4867 "" th32) (cat
+        "b633706caefab78066740b0b4563940e3695e9debd3eb3a7638959b8a30c7a5e0a0ce0d015d1e4331598d61164203d19"
+        "73006102f627876f831ebadb62881aa4be1853dea136c57e7ce340cf19e6494fe4832e75488b4d8664e53269c71bb0b2"
+        "3d06d538291f9b1add780f9432e33d95f31fba2f90ceacf08486da88ef882b2d9c4743826b2df180e77d793dda839bca"
+        "f0fe2bbd05dd53337cf08c01c1b2c2e31fd087b674bfda66b4cbd4ee91102bbf33f74fd6de38aeaf"))
+      (w/check-hex "tls resumption master 32" master32 "d9639dfdcd0a9167a6906b1b2c991db9b36eee6dae68b065666b7d5945d7b0af")
+      (w/check-hex "tls resumption master 48" master48
+        "82e0d25e6f49f6e0d18f7193e5ade805ed850da859ab34d59e51771958a53d3598aec2a8f027f4ce7765b41b10dad16e")
+      (w/check-hex "tls psk from nonce" (psk/tls-psk-from-nonce master32 "nonce")
+        "05a0504d18eae60d6e545f824d28a16c7c7323dc50f68d511ed156f104ae5b03")
+      (w/check-hex "tls psk from nonce 48" (psk/tls-psk-from-nonce master48 "nonce")
+        "5bf51239f2133a950bede59cd9970bccf6ffafa61e4b202751da5d10f3813a7ccad91342c229fd2fb579d25fac3cc1bd")
+      (w/check-hex "tls binder key" (psk/tls-psk-binder-key (w/pattern 32))
+        "5af01a348c1b830513115d0e78315c0b22fdfc73fb435dd22c7998bf6b696fc0")
+      (w/check-hex "tls binder" (psk/tls-psk-compute-binder (w/pattern 32) th32)
+        "9ceb4d19b77e935407ccf8c91a5aa39e0709f0b9c819619e2162791106f9f26c")
+      (w/check-ints "tls psk lengths" (list (psk/tls-psk-len 4865) (psk/tls-psk-len 4866) (psk/tls-psk-len 4867)
+              (psk/tls-psk-max-lifetime)) (list 32 48 32 604800)))))
+
+;; Sealed server tickets, NewSessionTicket and stored client tickets.
+(def- ticket-cases () -> str
+  (let* ((tkey (psk/tls-psk-ticket-key-32 "parity ticket key"))
+         (now 1000000)
+         (server (psk/make-tlsserverticket 4865 (fx- now 1) 3600 4294967290 (w/pattern 32) "h2" ""))
+         (blob (psk/tls-psk-seal-server-ticket tkey (w/pattern 12) server))
+         (opened (psk/tls-psk-open-server-ticket tkey blob now))
+         (nst (psk/tls-psk-build-nst 3600 4294967290 "nonce" blob))
+         (client (psk/tls-psk-parse-nst nst (psk/tls-psk-resumption-master (w/pattern 32) (c/sha256 "th"))
+                                        4865 "h2" "" now))
+         (stored (if (null client) "" (psk/tls-psk-encode-client-ticket client)))
+         (back (psk/tls-psk-decode-client-ticket stored now))
+         (over (let ((body (w/hx "00093a8100000001016e0001740000")))
+                 (cat (bytes-byte 4) (u24 (len body)) body))))
+    (cat (w/check-hex "tls new session ticket framing" (psk/tls-psk-build-nst 3600 7 "nonce" "ticket")
+           "0400001800000e1000000007056e6f6e636500067469636b65740000")
+      (w/check-hex "tls ticket key" tkey "b1d15c17c98ac2ac2e10e99a70b14d4429c5517dc72a3a80af8e6c8f73e3c977")
+      (w/check-hex "tls sealed ticket" blob (cat
+        "0b30557a9fc4e90e33587da28abc0741c9e92e71b1bbceef797a7a22444154985fbdae0ebc5117d81acdba467ae7bea2"
+        "06a2e67fe940c86d300326c1097080adf0280a4da6b18e7d52afadf55b18322c06c3d0b42244cb7e58a3"))
+      (w/check-text "tls opened ticket" (if (null opened) "refused"
+          (w/hex (psk/tlsserverticket-psk opened))) "0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186")
+      (w/check-ints "tls ticket refusals" (list (if (null (psk/tls-psk-open-server-ticket (w/pattern 32) blob now)) 1 0)
+              (if (null (psk/tls-psk-open-server-ticket tkey (w/flip blob (fx- (len blob) 1)) now)) 1 0)
+              (if (null (psk/tls-psk-open-server-ticket tkey blob (fx+ now 3601))) 1 0)
+              (if (null (psk/tls-psk-open-server-ticket tkey (sub blob 0 40) now)) 1 0)
+              (if (null (psk/tls-psk-parse-nst over (w/pattern 32) 4865 "" "" now)) 1 0)
+              (if (null (psk/tls-psk-parse-nst (w/flip nst 0) (w/pattern 32) 4865 "" "" now)) 1 0)
+              (if (null (psk/tls-psk-decode-client-ticket (cat "X" (sub stored 1 (len stored))) now)) 1 0)
+              (if (null (psk/tls-psk-decode-client-ticket stored (fx+ now 7200))) 1 0)) (list 1 1 1 1 1 1 1 1))
+      (w/check-hex "tls new session ticket" nst (cat
+        "0400006c00000e10fffffffa056e6f6e6365005a0b30557a9fc4e90e33587da28abc0741c9e92e71b1bbceef797a7a22"
+        "444154985fbdae0ebc5117d81acdba467ae7bea206a2e67fe940c86d300326c1097080adf0280a4da6b18e7d52afadf5"
+        "5b18322c06c3d0b42244cb7e58a30000"))
+      (w/check-hex "tls stored client ticket" stored (cat
+        "41435431130100000000000f424000000e10fffffffaf4872c1d75d5f0386e7924235147c154b0228881721da046a3dc"
+        "8753f885efa200026832005a0b30557a9fc4e90e33587da28abc0741c9e92e71b1bbceef797a7a22444154985fbdae0e"
+        "bc5117d81acdba467ae7bea206a2e67fe940c86d300326c1097080adf0280a4da6b18e7d52afadf55b18322c06c3d0b4" "2244cb7e58a300000000"))
+      (w/check-text "tls client ticket" (if (null back) "refused"
+          (cat (str (psk/tlsclientticket-cipher back)) " " (psk/tlsclientticket-alpn back) " "
+               (w/hex (psk/tlsclientticket-psk back)) " "
+               (if (psk/tls-psk-client-fresh-p back now) "fresh" "stale")))
+                 "4865 h2 f4872c1d75d5f0386e7924235147c154b0228881721da046a3dc8753f885efa2 fresh"))))
+
+;; A ClientHello carrying a ticket, then binder, suite, age and extension order checks.
+(def- hello-cases () -> str
+  (let* ((tkey (psk/tls-psk-ticket-key-32 "parity ticket key"))
+         (now 1000000)
+         (server (psk/make-tlsserverticket 4865 (fx- now 1) 3600 4294967290 (w/pattern 32) "h2" ""))
+         (blob (psk/tls-psk-seal-server-ticket tkey (w/pattern 12) server))
+         (client (psk/make-tlsclientticket 4865 (fx- now 1) 3600 4294967290 (w/pattern 32) "h2" blob ""))
+         (base (client-hello 4865))
+         (ch (psk/tls-psk-append-ch-ext base client now ""))
+         (bad-binder (w/flip ch (fx- (len ch) 1)))
+         (bad-order (let* ((exts (w/hx "00290000002d0000"))
+                           (body (cat (w/hx "0303") (w/pattern 32) (w/hx "00000213010100")
+                                      (u16 (len exts)) exts)))
+                      (cat (bytes-byte 1) (u24 (len body)) body))))
+    (cat (w/check-hex "tls client hello" base
+      "0100002b03030b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186000002130101000000")
+      (w/check-hex "tls client hello with psk" ch (cat
+        "010000ba03030b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c618600000213010100008f00"
+        "2d00020101002900850060005a0b30557a9fc4e90e33587da28abc0741c9e92e71b1bbceef797a7a22444154985fbdae"
+        "0ebc5117d81acdba467ae7bea206a2e67fe940c86d300326c1097080adf0280a4da6b18e7d52afadf55b18322c06c3d0"
+        "b42244cb7e58a3000003e20021203bd20c3a67f83bc2c25922602063d6a1fce9fbb7872691441966581da8c5fc8b"))
+      (w/check-hex "tls psk modes" (psk/tls-psk-kex-modes-ext) "002d00020101")
+      (w/check-ints "tls hello verdicts" (list (if (psk/tls-psk-check-last-ext ch) 1 0)
+              (if (psk/tls-psk-check-last-ext bad-order) 1 0)
+              (select ch tkey 4865 now)
+              (select bad-binder tkey 4865 now)
+              (select ch (w/pattern 32) 4865 now)
+              (select ch tkey 4867 now)
+              (select ch tkey 4865 (fx+ now 30))
+              (select ch tkey 4865 (fx- now 2))
+              (len (psk/tls-psk-append-ch-ext "short" client now ""))
+              (len (psk/tls-psk-append-ch-ext base
+                     (psk/make-tlsclientticket 9999 now 3600 0 (w/pattern 32) "h2" blob "") now ""))
+              (len (psk/tls-psk-append-ch-ext base
+                     (psk/make-tlsclientticket 4865 now 3600 0 (w/pattern 31) "h2" blob "") now ""))
+              (len base)) (list 1 0 0 -1 -9 -9 -9 -9 5 47 47 47)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (schedule-cases) (ticket-cases) (hello-cases))))

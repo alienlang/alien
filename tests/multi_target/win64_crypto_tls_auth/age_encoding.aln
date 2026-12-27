@@ -1,0 +1,185 @@
+;;; Age files and byte encodings for win64_crypto_tls_auth_parity_test.aln.
+;;; Age, Bech32, the standalone Base64 codec, SHA-1 spans and constant-time comparison had
+;;; no Windows coverage, although the primitives underneath them did.
+
+(import age :as age)
+(import base64 :as b64)
+(import bech32 :as b32)
+(import ca_show :as w)
+(import crypto :as c)
+(import crypto_hash :as ch)
+(import ct :as ct)
+(import result :as res)
+
+;; Decoded Bech32 value as text, keeping the encoding tag beside the bytes, or its refusal.
+(def- decoded ((r (res/Result b32/Bech32Decoded str))) -> str
+  (match r
+    ((res/Ok d) (cat (b32/bech32decoded-hrp d) " " (str (b32/bech32decoded-encoding d))
+                     " " (w/hex (b32/bech32decoded-data d))))
+    ((res/Err e) (cat "Err " e))))
+
+;; Render each string in order, separated by spaces.
+(def- each ((f (fn (str) str)) (xs (list str)) (acc str)) -> str
+  (if (null xs) acc (each f (cdr xs) (cat acc (if (equal acc "") "" " ") (f (car xs))))))
+
+;; Published BIP-173 and BIP-350 strings, byte forms and refusals.
+(def- bech32-cases () -> str
+  (let ((valid (list "A12UEL5L" "a12uel5l" "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw"
+                     "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w" "?1ezyfcl"))
+        (valid-m (list "A1LQFN3A" "a1lqfn3a" "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx"
+                       "split1checkupstagehandshakeupstreamerranterredcaperredlc445v" "?1v759aa")))
+    (cat (w/check-text "bip173 valid" (each (lambda ((s str)) -> str
+                               (match (b32/bech32-decode s)
+                                 ((res/Ok d) (cat s "=" (b32/bech32decoded-hrp d) ":" (w/hex (b32/bech32decoded-data d))))
+                                 ((res/Err e) (cat s "=Err:" e)))) valid "") (cat
+                                "A12UEL5L=a: a12uel5l=a: abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw=abcdef:0001020304050607080"
+                                "90a0b0c0d0e0f101112131415161718191a1b1c1d1e1f split1checkupstagehandshakeupstreamerranterredcape"
+                                "rred2y9e3w=split:18171918161c01100b1d0819171d130d10171d16191c01100b03191d1b1903031d130b190303190"
+                                "d181d01190303190d ?1ezyfcl=?:"))
+      (w/check-text "bip350 valid" (each (lambda ((s str)) -> str
+                            (match (b32/bech32m-decode s)
+                              ((res/Ok d) (cat s "=" (b32/bech32decoded-hrp d) ":" (w/hex (b32/bech32decoded-data d))))
+                              ((res/Err e) (cat s "=Err:" e)))) valid-m "") (cat
+                                "A1LQFN3A=a: a1lqfn3a=a: abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx=abcdef:1f1e1d1c1b1a1918171"
+                                "61514131211100f0e0d0c0b0a09080706050403020100 split1checkupstagehandshakeupstreamerranterredcape"
+                                "rredlc445v=split:18171918161c01100b1d0819171d130d10171d16191c01100b03191d1b1903031d130b190303190"
+                                "d181d01190303190d ?1v759aa=?:"))
+      (w/check-ints "bech32 cross refusals" (list (if (res/err-p (b32/bech32m-decode "a12uel5l")) 1 0)
+              (if (res/err-p (b32/bech32-decode "a1lqfn3a")) 1 0)
+              (b32/bech32-default-max-len)) (list 1 1 90))
+      (w/check-text "bech32 bytes" (w/must (b32/bech32-encode-bytes "age" (w/pattern 32)))
+        "age1pvc9275lcn5suv6c0k3v0mq3xedcpfw2au2rjh5r4rxly9euvxrqkg9q2z")
+      (w/check-text "bech32 bytes upper" (w/must (b32/bech32-encode-bytes-upper "AGE-SECRET-KEY-" (w/pattern 32)))
+        "AGE-SECRET-KEY-1PVC9275LCN5SUV6C0K3V0MQ3XEDCPFW2AU2RJH5R4RXLY9EUVXRQ98K663")
+      (w/check-text "bech32m bytes" (w/must (b32/bech32m-encode-bytes "age" (w/pattern 32)))
+        "age1pvc9275lcn5suv6c0k3v0mq3xedcpfw2au2rjh5r4rxly9euvxrqr54v0q")
+      (w/check-text "bech32 roundtrip" (decoded (b32/bech32-decode-bytes (w/must (b32/bech32-encode-bytes "age" (w/pattern 32)))))
+        "age bech32 0b30557a9fc4e90e33587da2c7ec11365b80a5caef14395e83a8cdf2173c6186")
+      (w/check-text "bech32 bad checksum" (decoded (b32/bech32-decode "A1G7SGD8")) "Err bech32: invalid checksum")
+      (w/check-text "bech32 mixed case" (decoded (b32/bech32-decode "A12UEL5l")) "Err bech32: mixed case")
+      (w/check-text "bech32 no separator" (decoded (b32/bech32-decode "pzry9x0s0muk")) "Err bech32: missing or empty hrp")
+      (w/check-text "bech32 bad character" (decoded (b32/bech32-decode "x1b4n0q5v")) "Err bech32: invalid data character")
+      (w/check-hex "convert bits" (w/must (b32/bech32-convert-bits (w/pattern 20) 8 5 t))
+        "010c18050a1e141f181314101c0c1a180f16110c0f1b001106190d1801090e0a")
+      (w/check-err "convert bits padding" (b32/bech32-convert-bits (cat (bytes-byte 31) (bytes-byte 1)) 5 8 nil)
+        "bech32: non-zero padding bits in convert-bits"))))
+
+;; Age identity from an obvious test secret, with fixed file key, ephemeral keys and nonce.
+;; Fixed inputs are the point here, because the library takes its randomness from the caller.
+(def- age-cases () -> str
+  (let* ((id1 (w/must (age/age-identity-from-secret (w/rep 66 32))))
+         (id2 (w/must (age/age-identity-from-secret (w/rep 67 32))))
+         (id3 (w/must (age/age-identity-from-secret (w/rep 68 32))))
+         (fk (w/hx "000102030405060708090a0b0c0d0e0f"))
+         (nonce (w/hx "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"))
+         (rec (age/ageidentity-recipient id1))
+         (sec (age/ageidentity-identity-str id1))
+         (empty (w/must (age/age-encrypt-x25519 rec "" fk (w/rep 17 32) nonce)))
+         (hello (w/must (age/age-encrypt-x25519 rec "hello age v1 world\n" fk (w/rep 17 32) nonce)))
+         (big-pt (w/pattern 140000))
+         (big (w/must (age/age-encrypt-x25519 rec big-pt fk (w/rep 17 32) nonce)))
+         (hdr (w/must (age/age-parse-header big)))
+         (poff (age/ageheader-payload-offset hdr))
+         (c0 (sub big (fx+ poff 16) (fx+ poff (fx+ 16 65552))))
+         (c1 (sub big (fx+ poff (fx+ 16 65552)) (fx+ poff (fx+ 16 (fx* 2 65552)))))
+         (rest (sub big (fx+ poff (fx+ 16 (fx* 2 65552))) (len big)))
+         (multi (w/must (age/age-encrypt-x25519-multi
+                          (list rec (age/ageidentity-recipient id2))
+                          "multi-recipient test" fk (list (w/rep 17 32) (w/rep 18 32)) nonce))))
+    (cat (w/check-hex "age public key" (age/ageidentity-public-key id1)
+           "132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f472")
+      (w/check-text "age recipient" rec "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj")
+      (w/check-text "age hello header" (sub hello 0 (age/ageheader-payload-offset (w/must (age/age-parse-header hello)))) (cat
+        "age-encryption.org/v1\n-> X25519 e06Qm75//kTEZaIgA31gjuNYl9Me+XLwf3SJLLD3PxM\nzw3s2oNQfzumwYB4fS"
+        "Z7NIniyYSQyvVWqCurxhFsnK4\n--- 687MrlX0uGrj91aFZePO4qTMKTILpwUy5koJUgtFYww\n"))
+      (w/check-hex "age empty digest" (c/sha256 empty)
+        "5b657e0a08bb8fdfd6936ef33e3c4b025545dca6458de59b6522954d71dd3e7d")
+      (w/check-hex "age hello digest" (c/sha256 hello)
+        "171725e4c7de78f2e99dec9a49d15e21fd6a64581254661d2e7507909bf9f8a2")
+      (w/check-hex "age hello ciphertext" hello (cat
+        "6167652d656e6372797074696f6e2e6f72672f76310a2d3e2058323535313920653036516d37352f2f6b54455a614967"
+        "413331676a754e596c394d652b584c776633534a4c4c443350784d0a7a773373326f4e51667a756d7759423466535a37"
+        "4e496e69795953517976565771437572786846736e4b340a2d2d2d203638374d726c58307547726a393161465a65504f"
+        "3471544d4b54494c70775579356b6f4a556774465977770aa0a1a2a3a4a5a6a7a8a9aaabacadaeaff1ea1b9e291ac243"
+        "250381b3a509d8c224895017e59ba51398559864560d72f76f5853"))
+      (w/check-hex "age decrypt hello" (w/must (age/age-decrypt-x25519 sec hello)) "68656c6c6f2061676520763120776f726c640a")
+      (w/check-hex "age big digest" (c/sha256 big) "73d1cca265b1c8c02fb92635d7b120a6ddd857b502d30d0a63daf132fa9e974f")
+      (w/check-hex "age big plaintext digest" (c/sha256 (w/must (age/age-decrypt-x25519 sec big)))
+        "f540a62cbc0f76e29c3a86c6b8fa49ee4f2b640b551f6aee76997b0bea7c78b5")
+      (w/check-hex "age multi ciphertext" multi (cat
+        "6167652d656e6372797074696f6e2e6f72672f76310a2d3e2058323535313920653036516d37352f2f6b54455a614967"
+        "413331676a754e596c394d652b584c776633534a4c4c443350784d0a7a773373326f4e51667a756d7759423466535a37"
+        "4e496e69795953517976565771437572786846736e4b340a2d3e205832353531392042537051647a72493252647a3874"
+        "79575975457644652f7046655156754b4849346770615057717975454d0a62342f77413842594c6b3534576442564e46"
+        "397a7948584d3267673959536243475a67416c2b467a2f4c4d0a2d2d2d20646c3832544f5148674b5363457875433656"
+        "4c727a7664345162664433714c2b77493857764b324f2f39300aa0a1a2a3a4a5a6a7a8a9aaabacadaeaff4fa1b862f17"
+        "d141234a87ebe010c3903c88294d1282f81fb0e6f76c9917e68683ec9e90"))
+      (w/check-hex "age multi second" (w/must (age/age-decrypt-x25519 (age/ageidentity-identity-str id2) multi))
+        "6d756c74692d726563697069656e742074657374")
+      (w/check-err "age wrong identity" (age/age-decrypt-x25519 (age/ageidentity-identity-str id3) multi)
+        "age: no identity matched any recipient stanza")
+      (w/check-err "age tampered chunk" (age/age-decrypt-x25519 sec (w/flip hello (fx- (len hello) 1)))
+        "age: final payload chunk authentication failed")
+      (w/check-err "age reordered chunks" (age/age-decrypt-x25519 sec (cat (sub big 0 (fx+ poff 16)) c1 c0 rest))
+        "age: payload chunk authentication failed")
+      (w/check-err "age truncated chunk" (age/age-decrypt-x25519 sec (sub big 0 (fx+ poff (fx+ 16 65552))))
+        "age: final payload chunk authentication failed")
+      (w/check-err "age trailing byte" (age/age-decrypt-x25519 sec (cat hello "X"))
+        "age: final payload chunk authentication failed")
+      (w/check-err "age crlf header" (age/age-decrypt-x25519 sec (cat "age-encryption.org/v1\r\n" (sub hello 22 (len hello))))
+        "age: missing or invalid version header")
+      (w/check-err "age uppercase recipient" (age/age-parse-recipient (bytes-ascii-upcase rec))
+        "age: recipient must be canonical lowercase age1...")
+      (w/check-ints "age header fields" (list poff (len (age/ageheader-stanzas hdr)) (len (age/ageheader-mac hdr))) (list 168 1
+        32)))))
+
+;; Encodings of every length up to n, folded into one digest so the line stays readable.
+(def- b64-sweep ((n i64) (acc str)) -> str
+  (if (fx< n 0) acc
+    (let ((raw (w/pattern n)))
+      (b64-sweep (fx- n 1)
+        (c/sha256 (cat acc (b64/base64-encode raw) (b64/base64url-encode raw)
+                       (b64/base64url-nopad-encode raw) (b64/base64-encode-ct raw)
+                       (or (b64/base64-decode-ct (b64/base64-encode-ct raw)) "refused")))))))
+
+;; Standalone Base64, SHA-1 spans and constant-time comparison.
+(def- encoding-cases () -> str
+  (let ((all (w/pattern 256)))
+    (cat (w/check-text "base64 rfc4648"
+           (cat (b64/base64-encode "f") " " (b64/base64-encode "fo") " " (b64/base64-encode "foo") " "
+                (b64/base64-encode "foob") " " (b64/base64-encode "fooba") " " (b64/base64-encode "foobar"))
+           "Zg== Zm8= Zm9v Zm9vYg== Zm9vYmE= Zm9vYmFy")
+      (w/check-text "base64 alphabets"
+        (cat (b64/base64-encode (w/hx "fbffbf")) " " (b64/base64url-encode (w/hx "fbffbf")) " "
+             (b64/base64url-nopad-encode "foob"))
+        "+/+/ -_-_ Zm9vYg")
+      (w/check-hex "base64 sweep digest" (b64-sweep 160 "") "0cfb47cc1dada3d6c105be025a61e01e3383a2667b189579f3125542bdd6b8e4")
+      (w/check-text "base64 pattern" (b64/base64-encode all) (cat
+        "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYar0PUaP2SJrtP4HUJnjLHW+yBFao+02f4jSG2St9wBJktwlbrfBClO"
+        "c5i94gcsUXabwOUKL1R5nsPoDTJXfKHG6xA1Wn+kye4TOF2Cp8zxFjtgharP9Bk+Y4it0vccQWaLsNX6H0RpjrPY/SJHbJG2"
+        "2wAlSm+Uud4DKE1yl7zhBitQdZq/5AkuU3idwucMMVZ7oMXqDzRZfqPI7RI3XIGmy/AVOl+Eqc7zGD1ih6zR9htAZYqv1Pke"
+        "Q2iNstf8IUZrkLXa/yRJbpO43QInTHGWu+AFKk90mb7jCC1Sd5zB5g=="))
+      (w/check-err "base64 noncanonical" (b64/base64-decode "Zh==") "base64: non-canonical base64 padding")
+      (w/check-err "base64 newline" (b64/base64-decode "Zm9v\n") "base64: invalid base64 length")
+      (w/check-err "base64 crlf" (b64/base64-decode "Zm9v\r\n") "base64: invalid base64 length")
+      (w/check-err "base64url wrong alphabet" (b64/base64url-decode "+/+/") "base64: invalid base64 character")
+      (w/check-err "base64url nopad padded" (b64/base64url-nopad-decode "Zg==") "base64: invalid base64 character")
+      (w/check-ints "base64 ct refusals" (list (if (null (b64/base64-decode-ct "UB==")) 1 0) (if (null (b64/base64-decode-ct
+        "====")) 1 0)
+              (if (b64/pem-secret-label? "PRIVATE KEY") 1 0) (if (b64/pem-secret-label? "CERTIFICATE") 1 0)) (list 1 1 1 0))
+      (w/check-hex "sha1 abc" (ch/sha1 "abc") "a9993e364706816aba3e25717850c26c9cd0d89d")
+      (w/check-hex "sha1 empty" (ch/sha1 "") "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+      (w/check-hex "sha1 span" (ch/sha1-span "xxabcyy" 2 5) "a9993e364706816aba3e25717850c26c9cd0d89d")
+      (w/check-hex "sha1 span clamped" (ch/sha1-span "abc" -5 99) "a9993e364706816aba3e25717850c26c9cd0d89d")
+      (w/check-hex "sha1 pair" (ch/sha1-pair "ab" "c") "a9993e364706816aba3e25717850c26c9cd0d89d")
+      (w/check-text "sha1 hex" (ch/sha1-hex (w/pattern 1000)) "2c4169b2993df842a68ce33d5a1120339ab1057f")
+      (w/check-hex "crypto hash digest" (ch/digest (w/pattern 1000))
+        "57799de80e3dd6e2ac4d40c41a150d1662f7f87d0d994776a2fdc37c39b0ea4e")
+      (w/check-hex "crypto hash hmac" (ch/hmac (w/pattern 65) (w/pattern 1000))
+        "6c1bd3712777950edf6b96270418bdf8bd0a5e7120c5e6a373599b26130bf6f6")
+      (w/check-ints "ct equality" (list (if (ct/ct-eq "" "") 1 0) (if (ct/ct-eq all all) 1 0)
+              (if (ct/ct-eq all (w/flip all 0)) 1 0) (if (ct/ct-eq all (w/flip all 255)) 1 0)
+              (if (ct/ct-eq "abc" "abcd") 1 0) (if (c/ct-eq all (w/flip all 128)) 1 0)) (list 1 1 0 0 0 0)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (bech32-cases) (age-cases) (encoding-cases))))

@@ -1,0 +1,168 @@
+;;; Wireless cryptography cases for win64_crypto_tls_auth_parity_test.aln.
+;;; CMAC, CCM*, key wrap, the Bluetooth toolbox, SHA-384 key derivation and the P-256 and
+;;; P-384 wireless curves dispatch to hardware leaves on x86-64, so they are exactly the
+;;; code that a different target can plausibly get wrong.
+
+(import ca_show :as w)
+(import crypto :as c)
+(import crypto_wl :as wl)
+(import crypto_wl_ecc :as ecc)
+(import result :as res)
+
+;; RFC 4493 CMAC and the Bluetooth Core appendix D toolbox.
+(def- mac-cases () -> str
+  (let* ((k (w/hx "2b7e151628aed2a6abf7158809cf4f3c"))
+         (m16 (w/hx "6bc1bee22e409f96e93d7e117393172a"))
+         (m40 (w/hx "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411"))
+         (m64 (cat m40 (w/hx "e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710")))
+         (ck (w/must (wl/aes128-cmac-init k)))
+         (u (w/hx "20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6"))
+         (v (w/hx "55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd"))
+         (x (w/hx "d5cb8454d177733effffb2ec712baeab"))
+         (f5 (w/must (wl/ble-f5 (w/hx "ec0234a357c8ad05341010a60a397d9b99796b13b4f866f1868d34f373bfa698")
+                                x (w/hx "a6e8e7cc25a75f6e216583f7ff3dc4cf")
+                                (w/hx "0056123737bfce") (w/hx "00a713702dcfc1"))))
+         (irk (w/hx "ec0234a357c8ad05341010a60a397d9b")))
+    (cat (w/check-hex "cmac empty" (w/must (wl/aes128-cmac k "")) "bb1d6929e95937287fa37d129b756746")
+      (w/check-hex "cmac 16" (w/must (wl/aes128-cmac k m16)) "070a16b46b4d4144f79bdd9dd04a287c")
+      (w/check-hex "cmac 40" (w/must (wl/aes128-cmac k m40)) "dfa66747de9ae63030ca32611497c827")
+      (w/check-hex "cmac 64" (w/must (wl/aes128-cmac k m64)) "51f0bebf7e3b9d92fc49741779363cfe")
+      (w/check-hex "cmac prebound 17" (w/must (wl/aes128-cmac-mac ck (sub m40 0 17))) "bc72cc168ec5a1434dcdb20bc1a2c2a4")
+      (w/check-hex "cmac tag 8" (w/must (wl/aes128-cmac-tag k m16 8)) "070a16b46b4d4144")
+      (w/check-err "cmac short key" (wl/aes128-cmac "short" m16) "crypto_wl: aes128-cmac requires a 16-byte key")
+      (w/check-hex "ble f4" (w/must (wl/ble-f4 u v x 0)) "f2c916f107a9bd1cf1eda1bea974872d")
+      (w/check-hex "ble f5 mackey" (car f5) "2965f176a1084a02fd3f6a20ce636e20")
+      (w/check-hex "ble f5 ltk" (cdr f5) "6986791169d7cd23980522b594750a38")
+      (w/check-hex "ble f6"
+        (w/must (wl/ble-f6 (car f5) x (w/hx "a6e8e7cc25a75f6e216583f7ff3dc4cf")
+                           (w/hx "12a3343bb453bb5408da42d20c2d0fc8") (w/hx "010102")
+                           (w/hx "0056123737bfce") (w/hx "00a713702dcfc1")))
+        "e3c473989cd0e8c5d26c0b09da958f61")
+      (w/check-ints "ble g2" (list (w/must (wl/ble-g2-u32 u v x (w/hx "a6e8e7cc25a75f6e216583f7ff3dc4cf")))
+              (w/must (wl/ble-g2 u v x (w/hx "a6e8e7cc25a75f6e216583f7ff3dc4cf")))) (list 798938554 938554))
+      (w/check-hex "ble ah" (w/must (wl/ble-ah irk (w/hx "708194"))) "0dfbaa")
+      (w/check-ints "ble rpa" (list (if (w/must (wl/ble-resolve-rpa irk (w/hx "aafb0d948170"))) 1 0)
+              (if (w/must (wl/ble-resolve-rpa irk (w/hx "abfb0d948170"))) 1 0)) (list 1 0)))))
+
+;; RFC 3610 CCM packets, every tag length, key wrap and inverse AES.
+(def- cipher-cases () -> str
+  (let* ((k (w/hx "c0c1c2c3c4c5c6c7c8c9cacbcccdcecf"))
+         (n1 (w/hx "00000003020100a0a1a2a3a4a5"))
+         (aad (w/hx "0001020304050607"))
+         (p1 (w/hx "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e"))
+         (c1 (w/must (wl/aes128-ccm-star-seal k n1 aad p1 8)))
+         (k128 (w/hx "000102030405060708090a0b0c0d0e0f"))
+         (d128 (w/hx "00112233445566778899aabbccddeeff"))
+         (k256 (w/hx "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+         (d256 (cat d128 k128))
+         (w128 (w/must (wl/aes128-kw-wrap k128 d128))))
+    (cat (w/check-hex "ccm rfc3610 1" c1 "588c979a61c663d2f066d0c2c0f989806d5f6b61dac38417e8d12cfdf926e0")
+      (w/check-hex "ccm rfc3610 2"
+        (w/must (wl/aes128-ccm-star-seal k (w/hx "00000004030201a0a1a2a3a4a5") aad (cat p1 (bytes-byte 31)) 8))
+        "72c91a36e135f8cf291ca894085c87e3cc15c439c9e43a3ba091d56e10400916")
+      (w/check-hex "ccm rfc3610 3"
+        (w/must (wl/aes128-ccm-star-seal k (w/hx "00000005040302a0a1a2a3a4a5") aad
+                                         (cat p1 (w/hx "1f20")) 8))
+        "51b1e5f44a197d1da46b0f8e2d282ae871e838bb64da8596574adaa76fbd9fb0c5")
+      (w/check-hex "ccm open" (w/must (wl/aes128-ccm-star-open k n1 aad c1 8)) "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e")
+      (w/check-err "ccm tampered body" (wl/aes128-ccm-star-open k n1 aad (w/flip c1 0) 8) "crypto_wl: ccm* authentication failed")
+      (w/check-err "ccm tampered tag" (wl/aes128-ccm-star-open k n1 aad (w/flip c1 (fx- (len c1) 1)) 8)
+        "crypto_wl: ccm* authentication failed")
+      (w/check-err "ccm wrong aad" (wl/aes128-ccm-star-open k n1 (w/flip aad 0) c1 8) "crypto_wl: ccm* authentication failed")
+      (w/check-hex "ccm tag lengths digest" (c/sha256 (cat (w/must (wl/aes128-ccm-star-seal k n1 aad p1 0))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 4))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 6))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 10))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 12))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 14))
+                       (w/must (wl/aes128-ccm-star-seal k n1 aad p1 16))
+                       (w/must (wl/aes128-ccm-star-seal k (w/hx "01020304050607") aad (w/pattern 4097) 16))))
+                         "4577b3cec5c79df43ba478a108706c237fa30a4ea8e664aa094a0b973b67bbd6")
+      (w/check-hex "aes128 inverse"
+        (w/must (wl/aes128-ct-decrypt-block k128 (w/hx "69c4e0d86a7b0430d8cdb78070b4c55a")))
+        "00112233445566778899aabbccddeeff")
+      (w/check-hex "aes256 inverse"
+        (w/must (wl/aes256-ct-decrypt-block k256 (w/hx "8ea2b7ca516745bfeafc49904b496089")))
+        "00112233445566778899aabbccddeeff")
+      (w/check-hex "key wrap 128" w128 "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5")
+      (w/check-hex "key wrap 256" (w/must (wl/aes256-kw-wrap k256 d256))
+        "28c9f404c4b810f4cbccb35cfb87f8263f5786e2d80ed326cbc7f0e71a99f43bfb988b9b7a02dd21")
+      (w/check-hex "key unwrap" (w/must (wl/aes128-kw-unwrap k128 w128)) "00112233445566778899aabbccddeeff")
+      (w/check-err "key unwrap tampered" (wl/aes128-kw-unwrap k128 (w/flip w128 0)) "crypto_wl: aes-kw integrity check failed")
+      (w/check-err "key wrap short" (wl/aes128-kw-wrap k128 "too-short")
+        "crypto_wl: aes-kw plaintext must be a multiple of 8 bytes and >= 16 bytes"))))
+
+;; HMAC and HKDF with SHA-384, plus the IEEE 802.11 derivations.
+(def- kdf-cases () -> str
+  (let* ((prk (wl/hkdf-sha384-extract (w/hx "000102030405060708090a0b0c") (w/rep 11 22)))
+         (k256 (w/rep 1 32))
+         (r256 (w/must (wl/ieee80211-kdf-sha256-512 k256 "SAE KCK and PMK" (w/rep 170 32))))
+         (r384 (w/must (wl/ieee80211-kdf-sha384-704 (w/rep 2 48) "Pairwise key expansion" (w/rep 187 76)))))
+    (cat (w/check-hex "hmac sha384 rfc4231 1" (wl/hmac-sha384 (w/rep 11 20) "Hi There")
+           "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6")
+      (w/check-hex "hmac sha384 rfc4231 2" (wl/hmac-sha384 "Jefe" "what do ya want for nothing?")
+        "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649")
+      (w/check-hex "hmac sha384 prebound" (w/must (wl/hmac-sha384-mac (wl/hmac-sha384-init (w/rep 170 131)) (w/pattern 1000)))
+        "a02fcb99ad5e9d859fbb3d50e0b64d9acf060ae52340bacb01b33eea6fd9de56eaab8541aa69e2d2f91404e79864e674")
+      (w/check-hex "hkdf sha384 prk" prk
+        "704b39990779ce1dc548052c7dc39f303570dd13fb39f7acc564680bef80e8dec70ee9a7e1f3e293ef68eceb072a5ade")
+      (w/check-hex "hkdf sha384 okm" (w/must (wl/hkdf-sha384-expand prk (w/hx "f0f1f2f3f4f5f6f7f8f9") 42))
+        "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5")
+      (w/check-err "hkdf sha384 short prk" (wl/hkdf-sha384-expand "short" "" 16)
+        "crypto_wl: hkdf-sha384-expand requires PRK >= 48 bytes")
+      (w/check-hex "ieee kdf 256" (cat (car r256) (cdr r256)) (cat
+        "4a1a44de216bb048bc88f1162fc99b58aec01796c39b83e6347fb68ea6de18529dd11cd485567733ee490cd1e807e739"
+        "58ab849b2f6b40309195b660cb238f32"))
+      (w/check-hex "ieee kdf 384" (cat (car r384) (car (cdr r384)) (car (cdr (cdr r384)))) (cat
+        "6edf6eaa5c738c60bcf9de97c8df80ca4cb5b13326f1d6be2092e3cb6dd52e7568fb2bc138cdc0e1df794bebad637f8f"
+        "5d84397823bc01058301f04ce7dadf9752835604eaec1c43364908978dd0eca50381055d8bc19890"))
+      (w/check-hex "wireless boot mac" (w/must (wl/wl-boot-mac-derive k256 "parity")) "76db0e6e3343")
+      (w/check-hex "wireless fingerprint" (wl/wl-key-fingerprint k256) "1fa3cf67eb06ba36a999407522f951bc"))))
+
+;; P-256 and P-384 key agreement, hash to curve and invalid curve refusals.
+(def- curve-cases () -> str
+  (let* ((a256 (w/hx "f790eac562b86cd3a7553a9ee8184f8274963380554412578335ef5a1ff97291"))
+         (b256 (w/hx "155a701df82d59af8cec28b6490e63d4818146d3bb7f5dea4a830877ccc13b08"))
+         (pb256 (w/hx "04924b40afb070553f2762be6b366fd0e272cb4ac10b4095bc48e23298fcc6c071138ba862b490b9c567676576275bae3c3529cc33d058374181fe2e36ca33112e"))
+         (g256 (w/hx "046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5"))
+         (a384 (w/hx "aa67a4bc535106a179fc75552cbf47c3ed71b80ff549bd02833c0ac8b94d1912e4144b76f9802c992986013d7f452694"))
+         (b384 (w/hx "9e8c4013335e9d4ac8d37f7751723ac3b638db52b30a31815cce8922b039ca6a0ecbb04d021b40be5c8019f4ee308683"))
+         (pb384 (w/hx "041aa6cfcbec631370c4d6691e6c41d0de50f939a515531675c628259af94f3be96f51419236b1ed352981e3b48ff8b2ed0d12d59f7d2d22833874d15a8bfca5ff9821d42014ad6472be3473328801a370203a0d0930d4189e80b598395cdfa743"))
+         (pa256 (w/must (ecc/p256-point-mul a256 g256)))
+         (pa384 (w/must (ecc/p384-public-key a384))))
+    (cat (w/check-hex "p256 public" pa256
+           "0490141aa2db2ea181c28984fe1c7e1d8eebd6eaf004fa4907d523d106b0d8a5a404272dcb59b55328ef76833f9a83257ae25e8b37f8eff14920aaf86d33f804d0")
+      (w/check-hex "p256 ecdh" (w/must (ecc/p256-ecdh a256 pb256))
+        "7eb05fb72d8a922c651f881922ecb75e6fb9cccf77e99ac4ca8d34c590f6c7eb")
+      (w/check-hex "p256 ecdh other side" (w/must (ecc/p256-ecdh b256 pa256))
+        "7eb05fb72d8a922c651f881922ecb75e6fb9cccf77e99ac4ca8d34c590f6c7eb")
+      (w/check-hex "p256 doubled" (w/must (ecc/p256-point-add g256 g256)) (cat
+        "047cf27b188d034f7e8a52380304b51ac3c08969e277f21b35a60b48fc4766997807775510db8ed040293d9ac69f7430"
+        "dbba7dade63ce982299e04b79d227873d1"))
+      (w/check-hex "p256 sswu zero" (w/must (ecc/p256-sswu-map (w/rep 0 32)))
+        "04a528bd8696bdaf996c65b982d94959d3146fe6a020693090bdba13132375f2240e5fb73d16791ce358fb5adb2d33668a3b24099fd8d401f6685e0e994fb4d756")
+      (w/check-hex "p256 sae point" (w/must (ecc/sae-h2e-derive-pt-p256 "mekmitasdigoat" "byteme" "psk4internet")) (cat
+        "04b6e38c98750c684b5d17c3d8c9a4100b39931279187ca6cced5f37ef46ddfa975687e972e50f73e3898861e7edad21"
+        "bea7d5f622df88243bb804920ae8e647fa"))
+      (w/check-hex "p384 public" pa384
+        "049fa6e285a8a97d11d9af286930300a38532a593863fa4d29345f60bff5d4eba035ffbce1f22296c467e26f60db849676697381d361b72d41ab4dd9c84063606668996e1ac69cc7161274ada705040e7f81799cc47aac211b234e214935ee4bb1")
+      (w/check-hex "p384 ecdh" (w/must (ecc/p384-ecdh a384 pb384))
+        "6cadc9a0fbe29175a55bb4f47c4b38e66fe7c0ec2699a414926baaa75d21c37a07e06a73e3a851246dcc85d18efca1b1")
+      (w/check-hex "p384 ecdh other side" (w/must (ecc/p384-ecdh b384 pa384))
+        "6cadc9a0fbe29175a55bb4f47c4b38e66fe7c0ec2699a414926baaa75d21c37a07e06a73e3a851246dcc85d18efca1b1")
+      (w/check-hex "p384 sswu zero" (w/must (ecc/p384-sswu-map (w/rep 0 48))) (cat
+        "04533324e11b9e311baee780268d718f799600d2914e2e41ceb8f97203fb1cfca5c58265272e814cef084ad3ce05e301"
+        "310bf600b6070ed397168c364b85c7a53e32644c636590b388ec8a685253a9e72d4f41d9290e65f865553840f71c95ab" "9c"))
+      (w/check-hex "p384 sae point" (w/must (ecc/sae-ext-derive-pt-p384 "mekmitasdigoat" "byteme" "psk4internet")) (cat
+        "04c20f7de2ff2c6a2482c81aeaa525fb969c0897cec0f05f32942c3dcd4f3a3c83ac68a9ad918eb4b0ac068c9fef93f5"
+        "847e9bc499f475bc3fe4f345bb14007dabdc7568f7f74f3e5dbb046475903736a395f3570d2c778dc96641d8d2910c75" "e8"))
+      (w/check-err "p256 off curve" (ecc/p256-ecdh a256 (w/flip pb256 64)) "crypto_wl_ecc: invalid P-256 point")
+      (w/check-err "p256 zero scalar" (ecc/p256-ecdh (w/rep 0 32) pb256) "crypto_wl_ecc: invalid P-256 scalar")
+      (w/check-err "p384 off curve" (ecc/p384-ecdh a384 (w/flip pb384 96)) "crypto_wl_ecc: invalid P-384 point")
+      (w/check-err "p384 zero scalar" (ecc/p384-ecdh (w/rep 0 48) pb384) "crypto_wl_ecc: invalid P-384 scalar")
+      (w/check-ints "curve validity" (list (if (ecc/p256-point-valid-p g256) 1 0) (if (ecc/p256-point-valid-p (w/flip g256 64)) 1 0)
+              (if (ecc/p384-point-valid-p pa384) 1 0) (if (ecc/p384-scalar-ok-p a384) 1 0)
+              (if (ecc/p384-scalar-ok-p (w/rep 0 48)) 1 0)) (list 1 0 1 1 0)))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (mac-cases) (cipher-cases) (kdf-cases) (curve-cases))))
