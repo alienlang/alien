@@ -398,7 +398,7 @@
         (t (put s lo (cons hi v))))))
 
   ;; Returns t iff tensor x is in the active set (checking id-hi only when 60-bit lo collisions occurred).
-  (def- active-has ((active any) (coll-p bool) (x ten/Tensor)) -> bool
+  (def- active-has ((active (&map i64 any)) (coll-p bool) (x ten/Tensor)) -> bool
     (let ((v (get active (ten/tensor-id-lo x))))
       (cond
         ((null v) nil)
@@ -522,99 +522,63 @@
                     (t (i64-member-p v (ten/tensor-id-hi t0))))))
         (if hit t (topo-any-active (cdr ins) active coll-p)))))
 
-  ;; Pops a completed stack frame inline inside topo-loop (preserves affine id->node/active, zero mutual recursion).
-  (defmacro topo-pop-m (stack-nodes tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-    `(let* (((act# (!map i64 any)) ,active)
-            (x# (car ,stack-nodes))
-            (node# (ten/tensor-node x#))
-            (hit# (if (eq (car node#) 'op)
-                    (topo-any-active (car (cdr (cdr node#))) act# ,coll-p)
-                    (let* ((primal# (car (cdr node#)))
-                           (pv# (get act# (ten/tensor-id-lo primal#))))
-                      (cond
-                        ((null pv#) nil)
-                        ((not ,coll-p) t)
-                        ((numberp pv#) (fx= pv# (ten/tensor-id-hi primal#)))
-                        (t (i64-member-p pv# (ten/tensor-id-hi primal#))))))))
-       (if hit#
-         (topo-loop (cdr ,stack-nodes) ,tail-kids ,trace-tag ,leaf-id-set ,id->node
-                    (id-set-put act# (ten/tensor-id-lo x#) (ten/tensor-id-hi x#))
-                    ,coll-p (cons x# ,active-topo-rev))
-         (topo-loop (cdr ,stack-nodes) ,tail-kids ,trace-tag ,leaf-id-set ,id->node
-                    act# ,coll-p ,active-topo-rev))))
+  ;; Parents store only the unvisited siblings at each descent. Advancing across
+  ;; siblings keeps the new cursor in an argument without allocating a frame.
+  (type TopoParents (list (pair ten/Tensor (list ten/Tensor))))
 
-  ;; Advances after a child finishes without pushing inline inside topo-loop (zero mutual recursion).
-  (defmacro topo-after-m (stack-nodes rest-kids tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-    `(let (((act# (!map i64 any)) ,active)
-           ((idn# (!map i64 any)) ,id->node))
-       (if (null ,rest-kids)
-         (topo-pop-m ,stack-nodes ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)
-         (topo-loop ,stack-nodes (cons ,rest-kids ,tail-kids) ,trace-tag ,leaf-id-set
-                    idn# act# ,coll-p ,active-topo-rev))))
-
-  ;; Inspects a newly discovered node c inline inside topo-loop (zero mutual recursion).
-  (defmacro topo-visit-m (c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-    `(let* (((idn# (!map i64 any)) ,id->node)
-            ((act# (!map i64 any)) ,active)
-            (node# (ten/tensor-node ,c)))
-       (cond
-         ((and (pairp node#) (eq (car node#) 'op))
-          (let ((ins# (car (cdr (cdr node#)))))
-            (if (null ins#)
-              (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)
-              (topo-loop (cons ,c ,stack-nodes) (cons ins# (cons ,rest-kids ,tail-kids)) ,trace-tag ,leaf-id-set
-                         idn# act# ,coll-p ,active-topo-rev))))
-         ((and (pairp node#) (eq (car node#) 'tag-leaf))
-          (if (num/hash120-eq (car (cdr (cdr (cdr node#)))) ,trace-tag)
-            (if (id-set-has ,leaf-id-set ,c-lo ,c-hi)
-              (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set
-                            idn# (id-set-put act# ,c-lo ,c-hi) ,coll-p ,active-topo-rev)
-              (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
-            (topo-loop (cons ,c ,stack-nodes) (cons (list (car (cdr node#))) (cons ,rest-kids ,tail-kids))
-                       ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)))
-         (t
-          (topo-after-m ,stack-nodes ,rest-kids ,tail-kids ,trace-tag ,leaf-id-set idn# act# ,coll-p ,active-topo-rev)))))
-
-  ;; Iterative post-order DFS checking 120-bit collisions and marking active nodes (pure self-tail, O(1) Wasm32 stack).
-  (def- topo-loop ((stack-nodes (list ten/Tensor)) (stack-kids (list (list ten/Tensor)))
+  ;; Iterative post-order DFS checking 120-bit collisions and marking active nodes (O(1) call stack).
+  (def- topo-loop ((cur ten/Tensor) (kids (list ten/Tensor)) (parents TopoParents)
                    (trace-tag Id120) (leaf-id-set any)
-                   (id->node (!map i64 any)) (active (!map i64 any))
+                   (seen (!map i64 any)) (active (!map i64 any))
                    (coll-p bool) (active-topo-rev (list ten/Tensor))) -> vec
-    (if (null stack-nodes)
-      (vec active-topo-rev active coll-p)
-      (let ((kids (car stack-kids)))
-        (if (null kids)
-          (topo-pop-m stack-nodes (cdr stack-kids) trace-tag leaf-id-set id->node active coll-p active-topo-rev)
-          (let* ((c (car kids)) (rest-kids (cdr kids)) (tail-kids (cdr stack-kids))
-                 (c-lo (ten/tensor-id-lo c)) (c-hi (ten/tensor-id-hi c))
-                 (v (get id->node c-lo)))
+    (if (null kids)
+      (let* ((node (ten/tensor-node cur))
+             (hit (if (eq (car node) 'op)
+                    (topo-any-active (car (cddr node)) active coll-p)
+                    (active-has active coll-p (cadr node))))
+             ((act (!map i64 any))
+              (if hit
+                (let ((lo (ten/tensor-id-lo cur)) (hi (ten/tensor-id-hi cur)))
+                  (if coll-p (id-set-put active lo hi) (put active lo hi)))
+                active))
+             (rev1 (if hit (cons cur active-topo-rev) active-topo-rev)))
+        (if (null parents)
+          (vec rev1 act coll-p)
+          (let ((parent (car parents)))
+            (topo-loop (car parent) (cdr parent) (cdr parents) trace-tag leaf-id-set seen act coll-p rev1))))
+      (let* ((c (car kids)) (rest (cdr kids))
+             (lo (ten/tensor-id-lo c)) (hi (ten/tensor-id-hi c))
+             (v (get seen lo))
+             (same (cond
+                     ((null v) nil)
+                     ((pairp v) (node-bucket-find v hi))
+                     ((or (eq v c) (fx= (ten/tensor-id-hi v) hi)) v)
+                     (t nil))))
+        (if (not (null same))
+          (if (or (eq same c) (shallow-node-eq-p same c))
+            (topo-loop cur rest parents trace-tag leaf-id-set seen active coll-p active-topo-rev)
+            (error "autograd: 120-bit tensor ID hash collision detected"))
+          (let* ((coll1 (or coll-p (not (null v))))
+                 (entry (cond ((null v) c) ((pairp v) (cons c v)) (t (list c v))))
+                 ((seen1 (!map i64 any)) (put seen lo entry))
+                 (node (ten/tensor-node c))
+                 (kind (if (pairp node) (car node) nil)))
             (cond
-              ((null v)
-               (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                             (put id->node c-lo c) active coll-p active-topo-rev))
-              ((not (pairp v))
-               (cond
-                 ((eq v c)
-                  (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                id->node active coll-p active-topo-rev))
-                 ((fx= (ten/tensor-id-hi v) c-hi)
-                  (if (shallow-node-eq-p v c)
-                    (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                  id->node active coll-p active-topo-rev)
-                    (error "autograd: 120-bit tensor ID hash collision detected")))
-                 (t
-                  (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                (put id->node c-lo (list c v)) active t active-topo-rev))))
-              (t
-               (let ((hit (node-bucket-find v c-hi)))
-                 (cond
-                   ((null hit)
-                    (topo-visit-m c c-lo c-hi stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                  (put id->node c-lo (cons c v)) active t active-topo-rev))
-                   ((or (eq hit c) (shallow-node-eq-p hit c))
-                    (topo-after-m stack-nodes rest-kids tail-kids trace-tag leaf-id-set
-                                  id->node active coll-p active-topo-rev))
-                   (t (error "autograd: 120-bit tensor ID hash collision detected")))))))))))
+              ((eq kind 'op)
+               (let ((ins (car (cddr node))))
+                 (if (null ins)
+                   (topo-loop cur rest parents trace-tag leaf-id-set seen1 active coll1 active-topo-rev)
+                   (topo-loop c ins (cons (cons cur rest) parents) trace-tag leaf-id-set
+                              seen1 active coll1 active-topo-rev))))
+              ((eq kind 'tag-leaf)
+               (if (num/hash120-eq (car (cddr (cdr node))) trace-tag)
+                 (if (id-set-has leaf-id-set lo hi)
+                   (let (((act (!map i64 any)) (if coll1 (id-set-put active lo hi) (put active lo hi))))
+                     (topo-loop cur rest parents trace-tag leaf-id-set seen1 act coll1 active-topo-rev))
+                   (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
+                 (topo-loop c (list (cadr node)) (cons (cons cur rest) parents) trace-tag leaf-id-set
+                            seen1 active coll1 active-topo-rev)))
+              (t (topo-loop cur rest parents trace-tag leaf-id-set seen1 active coll1 active-topo-rev))))))))
 
   ;; Runs fused topological sort and active propagation from root, returning #(active-topo-rev active coll-p).
   (def- topo-sort-and-mark ((root ten/Tensor) (trace-tag Id120) (leaf-id-set any)) -> vec
@@ -628,14 +592,14 @@
          (let ((ins (car (cdr (cdr node)))))
            (if (null ins)
              (vec nil act nil)
-             (topo-loop (list root) (list ins) trace-tag leaf-id-set
+             (topo-loop root ins nil trace-tag leaf-id-set
                         (put seen r-lo root) act nil nil))))
         ((and (pairp node) (eq (car node) 'tag-leaf))
          (if (num/hash120-eq (car (cdr (cdr (cdr node)))) trace-tag)
            (if (id-set-has leaf-id-set r-lo r-hi)
              (vec nil (id-set-put act r-lo r-hi) nil)
              (error "autograd: foreign TagLeaf sharing trace-tag encountered (use distinct :tag for nested AD)"))
-           (topo-loop (list root) (list (list (car (cdr node)))) trace-tag leaf-id-set
+           (topo-loop root (list (cadr node)) nil trace-tag leaf-id-set
                       (put seen r-lo root) act nil nil)))
         (t
          (vec nil act nil)))))
@@ -681,17 +645,68 @@
       (reverse acc)
       (invert-perm-loop order (fx+ i 1) n (cons (find-index-i64 order i 0) acc))))
 
-  ;; Computes the inverse permutation for t-permute VJP.
-  (def- invert-perm ((order (list i64))) -> (list i64)
-    (invert-perm-loop order 0 (length order) '()))
+  ;; Records each axis's zero-based position in a packed inverse index.
+  (def- index-perm ((xs (list i64)) (i i64) (n i64) (inv !i64-vec)) -> i64-vec
+    (if (null xs)
+      inv
+      (let ((axis (car xs)))
+        (if (or (fx< axis 0) (fx>= axis n) (not (fx= (i64-vec-ref inv axis) -1)))
+          (error "autograd: invalid permutation")
+          (index-perm (cdr xs) (fx+ i 1) n (i64-vec-set inv axis i))))))
 
-  ;; Accumulates cotangent din into grads for a known-active input tensor.
-  (def- accum-grad-known ((grads (!map any ten/Tensor)) (coll-p bool) (in-t ten/Tensor) (din ten/Tensor)) -> (!map any ten/Tensor)
+  ;; Scatters one metadata list into inverse-permutation order.
+  (def- permute-metadata ((xs (list i64)) (order (list i64)) (dst !i64-vec)) -> i64-vec
+    (if (null order)
+      dst
+      (permute-metadata (cdr xs) (cdr order) (i64-vec-set dst (car order) (car xs)))))
+
+  ;; Reads packed axes, dimensions or strides back into a list.
+  (def- metadata-axes ((v i64-vec) (i i64) (axes (list i64))) -> (list i64)
+    (if (fx< i 0)
+      axes
+      (metadata-axes v (fx- i 1) (cons (i64-vec-ref v i) axes))))
+
+  ;; Checks length and fixnum representation before copying metadata into packed vectors.
+  (def- packable-axes-p ((xs any) (n i64)) -> bool
+    (cond
+      ((fx= n 0) (null xs))
+      ((and (pairp xs) (fixnump (car xs))) (packable-axes-p (cdr xs) (fx- n 1)))
+      (t nil)))
+
+  ;; Uses packed inverse axes and metadata to avoid repeated list walks at high rank.
+  (def- permute-cotangent ((dout ten/Tensor) (order (list i64))) -> ten/Tensor
+    (let ((n (length order)))
+      (if (or (fx<= n 8) (not (packable-axes-p order n)))
+        (ten/t-permute dout (invert-perm-loop order 0 n nil))
+        (let* ((last (fx- n 1))
+               (axes (metadata-axes (index-perm order 0 n (i64-vec-make n -1)) last nil))
+               (sh (ten/tensor-shape dout))
+               (st (ten/tensor-strides dout)))
+          (if (and (packable-axes-p sh n) (packable-axes-p st n))
+            (ten/make-view-tensor 'permute dout
+              (metadata-axes (permute-metadata sh order (i64-vec-make n 0)) last nil)
+              (metadata-axes (permute-metadata st order (i64-vec-make n 0)) last nil)
+              (ten/tensor-offset dout) (list axes))
+            (ten/t-permute dout axes))))))
+
+  ;; Appends the next cotangent in the original floating-point accumulation order.
+  (def- add-cotangent ((prev ten/Tensor) (din ten/Tensor)) -> ten/Tensor
+    (ten/make-op-tensor-raw 'add (ten/tensor-dtype prev) (ten/tensor-shape prev) (list prev din) nil))
+
+  ;; Adds a cotangent to the running sum for a known-active input.
+  (def- accum-grad-known ((grads (!map any ten/Tensor)) (coll-p bool) (in-t ten/Tensor) (din ten/Tensor))
+    -> (!map any ten/Tensor)
     (let* ((k (if coll-p (ten/tensor-id in-t) (ten/tensor-id-lo in-t)))
            (prev (get grads k)))
-      (if (null prev)
-        (put grads k din)
-        (put grads k (ten/make-op-tensor-raw 'add (ten/tensor-dtype prev) (ten/tensor-shape prev) (list prev din) '())))))
+      (put grads k (if (null prev) din (add-cotangent prev din)))))
+
+  ;; Adds both edges of a repeated operand in order with a single map lookup and update.
+  (def- accum-grad-twice ((grads (!map any ten/Tensor)) (coll-p bool) (in-t ten/Tensor) (din ten/Tensor))
+    -> (!map any ten/Tensor)
+    (let* ((k (if coll-p (ten/tensor-id in-t) (ten/tensor-id-lo in-t)))
+           (prev (get grads k))
+           (next (if (null prev) din (add-cotangent prev din))))
+      (put grads k (add-cotangent next din))))
 
   ;; Builds a same-shape unary op Tensor directly without redundant validation checks.
   (def- fast-uop ((op sym) (dt sym) (sh (list i64)) (x ten/Tensor)) -> ten/Tensor
@@ -947,7 +962,7 @@
     (let* ((a (car inputs))
            (b (car (cdr inputs))))
       (if (eq a b)
-        (accum-grad-known (accum-grad-known grads coll-p a dout) coll-p a dout)
+        (accum-grad-twice grads coll-p a dout)
         (let (((g1 (!map any ten/Tensor)) (accum-active grads a dout)))
           (accum-active g1 b dout)))))
 
@@ -960,7 +975,7 @@
            (sh (ten/tensor-shape out)))
       (if (eq a b)
         (let ((d (dout-bop mul ops/t-mul a)))
-          (accum-grad-known (accum-grad-known grads coll-p a d) coll-p a d))
+          (accum-grad-twice grads coll-p a d))
         (let (((g1 (!map any ten/Tensor)) (accum-active grads a (dout-bop mul ops/t-mul b))))
           (accum-active g1 b (dout-bop mul ops/t-mul a))))))
 
@@ -1322,7 +1337,7 @@
       (contiguous
        (accum-grad-known grads coll-p (car inputs) dout))
       (permute
-       (accum-grad-known grads coll-p (car inputs) (ten/t-permute dout (invert-perm (car attrs)))))
+       (accum-grad-known grads coll-p (car inputs) (permute-cotangent dout (car attrs))))
       (reduce-max
        (vjp-reduce-max out inputs attrs dout coll-p dt0 cpool grads))
       (gather
