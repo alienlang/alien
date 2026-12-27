@@ -171,9 +171,11 @@
     (make-sealkey 0 (lambda () -> str "")))
 
   ;; Backend vtable abstracting native SecretSlot and wasm32 Option 6A key operations. new-ring derives a ring from the two
-  ;; input keys: new-ring-guarded for a backend whose keys take SecretSlots, new-ring-plain for one that has nothing to give
-  ;; back. A Wasm32 build has only the plain one: `unwind-protect` would double its size and stop its uncaught errors from
-  ;; trapping.
+  ;; input keys and is one of two functions of this module:
+  ;; - new-ring-guarded wipes every key when a step raises. The native backend has it, and so must any other whose keys take
+  ;;   SecretSlots or something else that runs out.
+  ;; - new-ring-plain does nothing in that case. Both Wasm32 backends have it. A --wasm-no-eh module must not contain the
+  ;;   guarded one: its `unwind-protect` would double the size and stop uncaught errors from trapping.
   (struct SealBackend
     (from-bytes (fn (str) SealKey))
     (hkdf-expand-32 (fn (SealKey str) SealKey))
@@ -455,7 +457,8 @@
 
   ;; Body of the two set-ups below: a ring from the keys that dek-in and sy-in return (nil: none), which it consumes. It is
   ;; written once, so that both derive the same keys. input and role are the steps to use. dek-k is wiped as soon as it is
-  ;; used, prk-ar last.
+  ;; used. The result is complete before the last source key, prk-ar or sy-k, is wiped, so running out of memory while it is
+  ;; built still counts as unfinished.
   (defmacro ring-set-up (input role)
     `(let* ((hkdf (sealbackend-hkdf-expand-32 be))
            (emp (seal-key-empty))
@@ -465,7 +468,10 @@
           (cond
             ((null dek-k)
              (if (null sy-k) (res/Err (SealBadKey))
-               (res/Ok (make-sealkeyring be suite-id nil "" emp emp emp t group-id (sync-prk sy-k) nil nil))))
+               (,role be sy-k prk-sy (sync-prk sy-k)
+                 (let ((done (res/Ok (make-sealkeyring be suite-id nil "" emp emp emp t group-id prk-sy nil nil))))
+                   (wipe-key be sy-k)
+                   done))))
             ((and (not (null sy-k)) (funcall (sealbackend-ct-eq be) dek-k sy-k)) (res/Err (SealKeySeparationViolation)))
             (t
              (,input be prk-ar (funcall hkdf dek-k (cat "adme-v1-prk-atrest" db-id))
@@ -474,18 +480,21 @@
                  (,role be prk-ar prk-man (funcall hkdf prk-ar "adme-v1-prk-manifest")
                    (,role be prk-ar prk-seg (funcall hkdf prk-ar "adme-v1-prk-segment")
                      (,role be prk-ar prk-log (funcall hkdf prk-ar "adme-v1-prk-log")
-                       (let* ((prk-sy (if (null sy-k) emp (sync-prk sy-k)))
-                              (kr (make-sealkeyring be suite-id t db-id prk-man prk-seg prk-log
-                                    (not (null sy-k)) (if (null sy-k) 0 group-id) prk-sy nil nil)))
-                         (wipe-key be prk-ar)
-                         (res/Ok kr)))))))))))))
+                       (,role be prk-ar prk-sy (if (null sy-k) emp (sync-prk sy-k))
+                         (let ((done (res/Ok (make-sealkeyring be suite-id t db-id prk-man prk-seg prk-log
+                                               (not (null sy-k)) (if (null sy-k) 0 group-id) prk-sy nil nil))))
+                           (wipe-key be prk-ar)
+                           done)))))))))))))
 
-  ;; Derive a ring and leave no key behind when a step raises because the process has no SecretSlot left.
+  ;; Derive a ring and leave no key behind when a step raises because the process has no SecretSlot left. For SealBackend
+  ;; only: it does not validate suite-id, db-id, group-id or the keys, except that the two keys must differ. Callers use
+  ;; seal-keyring-new or a constructor that takes handles, which validate everything first.
   (def new-ring-guarded ((be SealBackend) (suite-id i64) (db-id str) (dek-in (fn () (? SealKey))) (group-id i64)
                          (sy-in (fn () (? SealKey)))) -> (res/Result SealKeyRing SealErr)
     (ring-set-up guarded-input guarded-role))
 
-  ;; Derive a ring; when a step raises, the keys derived so far stay as they are.
+  ;; Derive a ring; when a step raises, the keys derived so far stay as they are. For SealBackend only; it
+  ;; validates no more than new-ring-guarded.
   (def new-ring-plain ((be SealBackend) (suite-id i64) (db-id str) (dek-in (fn () (? SealKey))) (group-id i64)
                        (sy-in (fn () (? SealKey)))) -> (res/Result SealKeyRing SealErr)
     (ring-set-up plain-input plain-role))
