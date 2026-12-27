@@ -76,20 +76,12 @@
     ((symbolp spec) (xae-cap-sym-mask spec effset))
     (t (xae-cap-list-mask spec effset 0))))
 
-;; Capability clause at the head of a definition or lambda tail (after any `-> RetType`), or nil.
+;; Capability clause at the head of a definition tail (after any `-> RetType`), or nil.
 (def xae-caps-clause (after1)
-  (if (and (pairp after1) (pairp (cdr after1)) (xae-cap-spec-shape-p (car after1)))
+  (if (and (pairp after1) (pairp (cdr after1))
+           (or (xae-sym-bang-p (car after1)) (and (pairp (car after1)) (xae-sym-bang-p (car (car after1))))))
     (car after1)
     nil))
-
-;; Runtime capability narrowing mask carried by an annotated `lambda`: its declared concrete capability mask when
-;; `spec` names no effect variables, else -1 (keep caller's capability context).
-(def xae-caps-of-lam (spec effset) -> i64
-  (if (null spec)
-    -1
-    (let* ((slist (if (pairp spec) spec (list spec)))
-           (seff (xae-caps-spec-effset slist effset (map))))
-      (if (fx> (len seff) 0) -1 (xae-caps-spec-mask spec (map) nil)))))
 
 ;; Subset of header effect variables `effset` that actually appear in capability clause list `xs`.
 (def xae-caps-spec-effset (xs effset acc)
@@ -296,10 +288,8 @@
     ((xae-caps-plain-form-p s) (xae-caps-scan (xae-caps-push-forms (cdr e) locals rem) clenv genv (fx+ n 1) acc))
     ((equal s "cond") (xae-caps-scan (xae-caps-push-clauses (cdr e) locals rem) clenv genv (fx+ n 1) acc))
     ((and (equal s "lambda") (pairp (cdr e)))
-     (let* ((rest (xae-t12s-body (cddr e)))
-            (lbody (if (null (xae-caps-clause rest)) rest (cdr rest))))
-       (xae-caps-scan (xae-caps-push-forms lbody (xae-caps-param-names (cadr e) locals) rem)
-                      clenv genv (fx+ n 1) acc)))
+     (xae-caps-scan (xae-caps-push-forms (xae-t12s-body (cddr e)) (xae-caps-param-names (cadr e) locals) rem)
+                    clenv genv (fx+ n 1) acc))
     ((and (equal s "let") (pairp (cdr e)))
      (let ((l2 (xae-caps-param-names (cadr e) locals)))
        (xae-caps-scan (xae-t12e-push-inits (cadr e) locals (xae-caps-push-forms (cddr e) l2 rem)) clenv genv (fx+ n 1) acc)))
@@ -488,129 +478,29 @@
         (xae-t12c-push (cdr (car cls)) (if pat (xae-t12s-bind-all-syms (list (car (car cls))) shadow) shadow) rem)
         rem))))
 
-;; Collects effect variable names from `effset` mentioned anywhere in type expression stack `stk`.
-(def- xae-t12c-type-evars (stk effset acc)
-  (cond
-    ((not (pairp stk)) acc)
-    ((symbolp (car stk))
-     (let ((s (if (null (car stk)) "" (string-downcase (str (car stk))))))
-       (xae-t12c-type-evars (cdr stk) effset (if (has effset s) (cons s acc) acc))))
-    ((pairp (car stk))
-     (xae-t12c-type-evars (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) effset acc))
-    (t (xae-t12c-type-evars (cdr stk) effset acc))))
-
-;; Maps each parameter name whose type mentions effect variables in `effset` to those `!e` names.
-(def- xae-t12c-param-evars (ps effset acc)
-  (if (not (pairp ps))
-    acc
-    (let ((p (car ps)))
-      (if (and (pairp p) (xae-t12s-nm (car p)) (pairp (cdr p)))
-        (let ((evs (xae-t12c-type-evars (list (cadr p)) effset nil)))
-          (xae-t12c-param-evars (cdr ps) effset (if (null evs) acc (put acc (xae-t12s-nm (car p)) evs))))
-        (xae-t12c-param-evars (cdr ps) effset acc)))))
-
-;; Removes binder names introduced by `bs` from callback effect-variable map `pevs` when shadowed.
-(def- xae-t12c-drop-pevs (bs pevs)
-  (if (or (not (pairp bs)) (fx= (len pevs) 0))
-    pevs
-    (let ((nm (xae-t12s-nm (car bs))))
-      (xae-t12c-drop-pevs (cdr bs)
-        (cond
-          (nm (if (has pevs nm) (del pevs nm) pevs))
-          ((and (pairp (car bs)) (xae-t12s-nm (car (car bs))))
-           (let ((bn (xae-t12s-nm (car (car bs))))) (if (has pevs bn) (del pevs bn) pevs)))
-          (t pevs))))))
-
-;; First effect variable in `evs` not permitted by `levs`, or nil when all are allowed.
-(def- xae-t12c-missing-evar (evs levs)
-  (cond
-    ((not (pairp evs)) nil)
-    ((has levs (car evs)) (xae-t12c-missing-evar (cdr evs) levs))
-    (t (sub (car evs) 1 (len (car evs))))))
-
-;; Intersects two allowed effect-variable maps (nil denotes "all header effect variables allowed").
-(def- xae-t12c-levs-join (outer inner)
-  (cond
-    ((null outer) inner)
-    ((null inner) outer)
-    (t
-     (map-fold
-       (lambda (acc k _v) (if (has outer k) (put acc k t) acc))
-       (map)
-       inner))))
-
-;; Finds the innermost active capability frame missing concrete capability `miss`, for diagnostic reporting.
-(def- xae-t12c-blame-cap (frames (miss str) fallback)
-  (if (not (pairp frames))
-    fallback
-    (let* ((fr (car frames))
-           (pm (xae-cap-name-mask miss)))
-      (if (not (and (fx>= pm 0) (fx= (fxand (at fr 0) pm) pm)))
-        (at fr 1)
-        (xae-t12c-blame-cap (cdr frames) miss fallback)))))
-
-;; Finds the innermost active capability frame missing effect variable `ev`, for diagnostic reporting.
-(def- xae-t12c-blame-evar (frames (ev str) fallback)
-  (if (not (pairp frames))
-    fallback
-    (let* ((fr (car frames))
-           (flevs (at fr 2)))
-      (if (and (not (null flevs)) (not (has flevs (cat "!" ev))))
-        (at fr 1)
-        (xae-t12c-blame-evar (cdr frames) ev fallback)))))
-
-;; Worklist scan of a definition or annotated lambda body for the capabilities it needs directly, using single-pass
-;; ENTER/EXIT capability-frame markers on `stk` so nested annotated lambdas run in O(N) total time.
-(def xae-t12c-scan (stk cx (fname str) (m i64) spec effset pevs levs frames)
+;; Worklist scan of a definition body for the capabilities it needs directly (lambda bodies and `xa-try` thunks
+;; included, as the compiler charges them to the enclosing definition); calls the checker `k` on each one.
+(def xae-t12c-scan (stk cx (fname str) (m i64) spec)
   (if (not (pairp stk))
     t
-    (let* ((it (car stk))
-           (e (car it))
-           (sh (cdr it))
-           (rem (cdr stk)))
+    (let* ((e (car (car stk)))
+           (sh (cdr (car stk)))
+           (rem (cdr stk))
+           (hn (xae-t12s-hd e)))
       (cond
-        ((and (null e) (vecp sh))
-         (xae-t12c-scan rem cx fname (at sh 0) (at sh 1) effset (at sh 2) (at sh 3) (at sh 4)))
-        ((not (pairp e)) (xae-t12c-scan rem cx fname m spec effset pevs levs frames))
-        (t
-         (let ((hn (xae-t12s-hd e)))
-           (cond
-             ((null hn) (xae-t12c-scan (xae-t12c-push e sh rem) cx fname m spec effset pevs levs frames))
-             ((has sh hn)
-              (let* ((ev-miss (if (and (not (null levs)) (has pevs hn))
-                                (xae-t12c-missing-evar (get pevs hn) levs)
-                                nil)))
-                (if (null ev-miss)
-                  (xae-t12c-scan (xae-t12c-push (cdr e) sh rem) cx fname m spec effset pevs levs frames)
-                  (xae-t12c-fail fname ev-miss (xae-t12c-blame-evar frames ev-miss spec)))))
-             ((and (equal hn "lambda") (pairp (cdr e)))
-              (let* ((rest (xae-t12s-body (cddr e)))
-                     (lspec (xae-caps-clause rest))
-                     (lbody (if (null lspec) rest (cdr rest)))
-                     (nsh (xae-t12c-shadow-binders (cadr e) sh))
-                     (npevs (xae-t12c-drop-pevs (cadr e) pevs))
-                     (lconc (if (null lspec) -1 (xae-caps-concrete lspec effset))))
-                (if (fx< lconc 0)
-                  (let ((rem1 (if (fx> (len pevs) 0) (cons (cons nil (vec m spec pevs levs frames)) rem) rem)))
-                    (xae-t12c-scan (xae-t12c-push lbody nsh rem1) cx fname m spec effset npevs levs frames))
-                  (let* ((hasdyn (not (fx= (fxand lconc (xae-caps-dyn-bit)) 0)))
-                         (lm (xae-caps-eff (fxand lconc (fxxor (xae-caps-all) (xae-caps-dyn-bit)))))
-                         (slist (if (pairp lspec) lspec (list lspec)))
-                         (llevs0 (if hasdyn nil (xae-caps-spec-effset slist effset (map))))
-                         (nm (fxand m lm))
-                         (nlevs (xae-t12c-levs-join levs llevs0))
-                         (nframes (cons (vec lm lspec llevs0) frames))
-                         (rem1 (cons (cons nil (vec m spec pevs levs frames)) rem)))
-                    (xae-t12c-scan (xae-t12c-push lbody nsh rem1) cx fname nm lspec effset npevs nlevs nframes)))))
-             (t (xae-t12c-scan (xae-t12c-step hn e sh rem cx fname m spec pevs levs frames)
-                               cx fname m spec effset pevs levs frames)))))))))
+        ((not (pairp e)) (xae-t12c-scan rem cx fname m spec))
+        ((null hn) (xae-t12c-scan (xae-t12c-push e sh rem) cx fname m spec))
+        ((has sh hn) (xae-t12c-scan (xae-t12c-push (cdr e) sh rem) cx fname m spec))
+        (t (xae-t12c-scan (xae-t12c-step hn e sh rem cx fname m spec) cx fname m spec))))))
 
-;; One non-lambda form of `xae-t12c-scan`: returns the new worklist, raising on a disallowed capability.
-(def xae-t12c-step ((hn str) e sh rem cx (fname str) (m i64) spec pevs levs frames)
+;; One form of `xae-t12c-scan`: returns the new worklist, raising on a capability the definition does not declare.
+(def xae-t12c-step ((hn str) e sh rem cx (fname str) (m i64) spec)
   (cond
     ((or (xae-t12s-opaque-p hn) (xae-t12s-def-head-p hn) (equal hn "requires") (equal hn "ensures")
          (equal hn "decreases"))
      rem)
+    ((and (equal hn "lambda") (pairp (cdr e)))
+     (xae-t12c-push (xae-t12s-body (cddr e)) (xae-t12c-shadow-binders (cadr e) sh) rem))
     ((and (or (equal hn "let") (equal hn "par-let")) (pairp (cdr e)))
      (let ((s2 (xae-t12c-shadow-binders (cadr e) sh)))
        (xae-t12c-push (cddr e) s2 (xae-t12c-push (xae-t12c-inits (cadr e) nil) sh rem))))
@@ -624,16 +514,8 @@
     ((equal hn "recv-match") (xae-t12c-push-arms (cdr e) sh t rem))
     (t
      (let* ((cn (xae-t12c-head-cap hn (cdr e) sh cx))
-            (miss (if (null cn) nil (xae-t12c-missing-part cn m)))
-            (fc-ev (if (and (null miss) (not (null levs)) (or (equal hn "funcall") (equal hn "apply"))
-                            (pairp (cdr e)) (symbolp (cadr e)) (not (null (cadr e))))
-                     (let ((tn (string-downcase (str (cadr e)))))
-                       (if (has pevs tn) (xae-t12c-missing-evar (get pevs tn) levs) nil))
-                     nil)))
-       (cond
-         ((not (null miss)) (xae-t12c-fail fname miss (xae-t12c-blame-cap frames miss spec)))
-         ((not (null fc-ev)) (xae-t12c-fail fname fc-ev (xae-t12c-blame-evar frames fc-ev spec)))
-         (t (xae-t12c-push (cdr e) sh rem)))))))
+            (miss (if (null cn) nil (xae-t12c-missing-part cn m))))
+       (if (null miss) (xae-t12c-push (cdr e) sh rem) (xae-t12c-fail fname miss spec))))))
 
 ;; Initializer expressions of a binding list.
 (def xae-t12c-inits (bnds acc)
@@ -660,10 +542,8 @@
          (conc (xae-caps-concrete spec effset)))
     (if (or (and (null spec) (not typed)) (fx< conc 0) (fx> (get-or (xae-t12s-cx-counts cx) (string-downcase fname) 0) 1))
       t
-      (let ((m0 (xae-caps-eff (fxand conc (fxxor (xae-caps-all) (xae-caps-dyn-bit))))))
-        (xae-t12c-scan (xae-t12c-push (if (null spec) rest (cdr rest)) (xae-t12c-shadow-binders params (map)) nil)
-                       cx fname m0 spec effset (xae-t12c-param-evars params effset (map)) nil
-                       (list (vec m0 spec nil)))))))
+      (xae-t12c-scan (xae-t12c-push (if (null spec) rest (cdr rest)) (xae-t12c-shadow-binders params (map)) nil)
+                     cx fname (xae-caps-eff (fxand conc (fxxor (xae-caps-all) (xae-caps-dyn-bit)))) spec))))
 
 ;; Static check of a concrete single-type `(impl (Trait Type) (def m ...) ...)`: each method's own body, named as
 ;; the compiler names the lowered method (`__xat_impl_<trait>_<type>_<m>`).

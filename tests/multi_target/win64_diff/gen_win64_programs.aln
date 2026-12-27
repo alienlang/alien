@@ -406,7 +406,7 @@
            "  (let ((z (- n n)) (v (vec 1 2 3)))\n"
            "    (format-sexp\n"
            "      (list (xa-try (lambda () (@P-boom @D n)))\n"
-           "            (xa-try (lambda () (@P-thru @E n (lambda ((m i64)) -> i64 !try (@P-boom 4 m)))))\n"
+           "            (xa-try (lambda () (@P-thru @E n (lambda ((m i64)) -> i64 (@P-boom 4 m)))))\n"
            "            (xa-try (lambda () (@P-cleanup n))) (@P-deferred n) (@P-escape @F n)\n"
            "            (xa-try (lambda () (xa-try (lambda () (@P-boom 3 n)))))\n"
            "            (xa-try (lambda () (/ 1 z))) (xa-try (lambda () (mod 5 z)))\n"

@@ -15,6 +15,6 @@
       (rounds "futures" (lambda ((k i64)) -> i64 (futures 4 k)))
       (rounds "symbols" (lambda ((k i64)) -> i64 (symbols 8 nil k)))
       (rounds "large" (lambda ((k i64)) -> i64 (large-cycles 0 6 k)))
-      (rounds "arenas" (lambda ((k i64)) -> i64 !try (arenas 4 1 k)))))
+      (rounds "arenas" (lambda ((k i64)) -> i64 (arenas 4 1 k)))))
   (print "complete")
   0)

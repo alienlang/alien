@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Reject a lambda declaring `(!io)` whose body performs `!fs-ro`.
-
-;; Attempts to read a file inside a lambda declaring only `(!io)`.
-(def main () -> i64 (!io !fs-ro)
-  (let ((f (lambda ((p str)) -> str (!io) (read-file p))))
-    (len (f "/tmp/x"))))

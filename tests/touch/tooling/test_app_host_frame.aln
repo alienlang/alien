@@ -171,7 +171,7 @@
 
 (def main () -> i64 (!fs !fs-ro !io !exec !try)
   (sh/with-temp-dir "app-host-frame"
-    (lambda ((dir str)) -> i64 (!fs !fs-ro !io !exec !try)
+    (lambda ((dir str)) -> i64
       (let* ((arch (at (sh/exec-cmd (list "uname" "-m") "") 1))
              (tgt (if (or (>= (string-find arch "aarch64" 0) 0) (>= (string-find arch "arm64" 0) 0))
                     "aarch64-linux" "x86-64-linux"))

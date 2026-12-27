@@ -188,23 +188,29 @@
     (pairp (cdr rest))
     (pairp (cdr (cdr rest)))))
 
-;; Parses a `lambda` argument tail `(params [-> RetType] [eff-spec] body...)` into
-;; `(rawps pnames hasret rawret body hascap rawcap)`.
+;; Parses a `lambda` argument tail `(params [-> RetType] body...)` into `(rawps pnames hasret rawret body)`.
 (def xa-parse-lambda-hdr (args)
   (if (null (pairp args))
-    (list nil nil nil nil nil nil nil)
+    (list nil nil nil nil nil)
     (let* ((rawps (car args))
            (pnames (xa-pure-param-names rawps nil))
-           (sig (xa-split-defun-sig (cdr args))))
-      (list rawps pnames (car sig) (nth 1 sig) (nth 4 sig) (nth 2 sig) (nth 3 sig)))))
+           (rest (cdr args))
+           (hasret (xa-defun-has-ret-p rest))
+           (rawret (if hasret (nth 1 rest) nil))
+           (body (if hasret (cdr (cdr rest)) rest)))
+      (list rawps pnames hasret rawret body))))
 
 ;; Tests whether a datum is a `!`-prefixed annotation symbol (capability or uniqueness).
 (def xa-sym-bang-p (x) (and (symbolp x) (let ((s (str x))) (and (> (len s) 0) (equal (at s 0) 33)))))
 
-;; Separates an optional `!cap` or `(!c1 !c2)` capability annotation from a `defun`/`lambda` body.
+;; Separates an optional `!cap` or `(!c1 !c2)` capability annotation from a `defun` body.
 (def- xa-defun-split-cap (rest)
-  (if (and (pairp rest) (pairp (cdr rest)) (xa-tr-cap-spec-p (car rest)))
-    (list t (car rest) (cdr rest))
+  (if (and (pairp rest) (pairp (cdr rest)))
+    (let ((c0 (car rest)))
+      (cond
+        ((xa-sym-bang-p c0) (list t c0 (cdr rest)))
+        ((and (pairp c0) (xa-sym-bang-p (car c0))) (list t c0 (cdr rest)))
+        (t (list nil nil rest))))
     (list nil nil rest)))
 
 ;; Parses a `defun` tail after its parameter list into `(has-ret raw-ret has-cap raw-cap body)`.

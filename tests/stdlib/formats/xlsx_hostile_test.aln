@@ -184,7 +184,7 @@
          (wb (match (xw/xlsx-make-workbook (list sh)) ((r/Ok w) w) ((r/Err e) (error e))))
          (pat (cat "\"z" (rep-str "a" 30000) "?\""))
          (na (xt/XErr "#N/A"))
-         (run (lambda ((nm str) (form str) (exp xt/XlsxCellVal)) -> bool !io
+         (run (lambda ((nm str) (form str) (exp xt/XlsxCellVal)) -> bool
                 (let ((us (best-us 3 (lambda () -> bool
                                        (chk nm (match (xf/xlsx-eval-formula wb "S1" form)
                                                  ((r/Ok v) (xlsx/xlsx-cell-val-equal? v exp)) (_ nil)))) -1)))

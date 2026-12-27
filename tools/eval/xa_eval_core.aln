@@ -265,13 +265,13 @@
   (xae-make-clo-tr params body lenv genv name reqs ens decs ptypes rt -1))
 
 ;; Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
-;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). `caps` is
-;; the declared capability mask when the lambda carries a concrete capability clause, else -1 (keep caller's context).
-(def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt (rest-idx i64) caps) -> xae-callable
+;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart). A lambda
+;; keeps the capability context of whoever calls it, as its latent effects are charged to that caller.
+(def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt (rest-idx i64)) -> xae-callable
   (let* ((f0 (xae-clo-flags nil nil nil ptypes rt rest-idx))
          (f1 (if (null ptypes) f0 (fxor f0 8)))
          (f2 (if (or (xae-any-hot-bi-p params) (xae-lenv-has-hot-bi-p lenv nil)) (fxor f1 32) f1))
-         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt f2 rest-idx caps)))
+         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt f2 rest-idx -1)))
     (lambda () desc)))
 
 ;; Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
@@ -1467,7 +1467,7 @@
               (is-lam (vec-get-or sval 9 nil))
               (rest-idx (vec-get-or sval 10 -1)))
          (if is-lam
-           (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt rest-idx (vec-get-or sval 11 -1))
+           (xae-make-lam-clo (at sval 1) (at sval 2) rlenv genv ptypes rt rest-idx)
            (xae-make-clo-trc (at sval 1) (at sval 2) rlenv genv (at sval 4) reqs ens nil ptypes rt rest-idx
              (vec-get-or sval 11 -1))))))))
 

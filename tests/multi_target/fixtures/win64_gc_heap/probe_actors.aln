@@ -55,12 +55,12 @@
 
 (def xa-cli-main () -> i64 (!io !actors)
   (let ((me (self)))
-    (rounds "deaths" (lambda ((k i64)) -> i64 !actors (deaths me 0 12 k)))
+    (rounds "deaths" (lambda ((k i64)) -> i64 (deaths me 0 12 k)))
     (if (equal (list-head-or (cli-args) "all") "first") nil
       (progn
-        (rounds "workers" (lambda ((k i64)) -> i64 !actors (finished 'small 24 nil)))
-        (rounds "copies" (lambda ((k i64)) -> i64 !actors (finished 'read 6 (texts 20000 nil))))
-        (rounds "large" (lambda ((k i64)) -> i64 !actors (finished 'large 3 nil)))
-        (rounds "mailboxes" (lambda ((k i64)) -> i64 !actors (killed 8)))))
+        (rounds "workers" (lambda ((k i64)) -> i64 (finished 'small 24 nil)))
+        (rounds "copies" (lambda ((k i64)) -> i64 (finished 'read 6 (texts 20000 nil))))
+        (rounds "large" (lambda ((k i64)) -> i64 (finished 'large 3 nil)))
+        (rounds "mailboxes" (lambda ((k i64)) -> i64 (killed 8)))))
     (print "complete")
     0))

@@ -1023,7 +1023,7 @@
                    (xa-ffi-check-cb-calls-loop (xa-ffi-push-env-exprs (cdr args) (car bound) (cdr bound)) ext-map)))
                 ((and (equal hn "lambda") (pairp args))
                  (xa-ffi-check-cb-calls-loop
-                   (xa-ffi-push-env-exprs (nth 4 (xa-parse-lambda-hdr args)) (xa-ffi-cb-env-unbind-params (car args) cb-env) rem) ext-map))
+                   (xa-ffi-push-env-exprs (cdr args) (xa-ffi-cb-env-unbind-params (car args) cb-env) rem) ext-map))
                 ((and (equal hn "mv-let") (pairp args) (pairp (cdr args)))
                  (xa-ffi-check-cb-calls-loop
                    (cons (cons (nth 1 args) cb-env)

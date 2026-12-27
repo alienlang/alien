@@ -1840,16 +1840,15 @@
 (def- xa-mtp-params (ps sc mlex env tpset)
   (let ((psc (xa-mtp-params-scope ps sc))) (cons (xa-mtp-params-loop ps psc mlex env tpset nil) psc)))
 
-;; Rewrites a `(lambda params [-> ret] [eff-spec] body...)` form inside a macro template with parameter scoping,
-;; falling back to opaque on exotic shapes.
+;; Rewrites a `(lambda params [-> ret] body...)` form inside a macro template with parameter scoping, falling back to
+;; opaque on exotic shapes.
 (def- xa-mtp-lambda (f sc mlex env tpset)
   (if (and (pairp (cdr f)) (xa-mtp-params-ok (nth 1 f)))
-    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset))
-           (sig (xa-split-defun-sig (cdr (cdr f))))
-           (body (xa-mtp-list (nth 4 sig) (cdr pr) mlex env tpset))
-           (b1 (if (nth 2 sig) (cons (nth 3 sig) body) body))
-           (tl (if (car sig) (cons '-> (cons (xa-mtp-ret (nth 1 sig) (cdr pr) mlex env tpset) b1)) b1)))
-      (cons (car f) (cons (car pr) tl)))
+    (let* ((pr (xa-mtp-params (nth 1 f) sc mlex env tpset)) (rest (cdr (cdr f))))
+      (if (xa-defun-has-ret-p rest)
+        (cons (car f) (cons (car pr) (cons '-> (cons (xa-mtp-ret (nth 1 rest) (cdr pr) mlex env tpset)
+                                                  (xa-mtp-list (cdr (cdr rest)) (cdr pr) mlex env tpset)))))
+        (cons (car f) (cons (car pr) (xa-mtp-list rest (cdr pr) mlex env tpset)))))
     (xa-mtp-opaque f mlex env)))
 
 ;; Validates a template def header: a symbol, a hole, or a generic `(name tp...)` whose head is a symbol or hole
@@ -2524,19 +2523,9 @@
              ((and (equal hn "lambda") (pairp args) (xa-mod-proper-list-p (car args)))
               (let* ((lh (xa-parse-lambda-hdr args))
                      (pr (xa-mod-rw-params (nth 0 lh) lex env))
-                     (_col (if (and (nth 5 lh) (pairp (nth 6 lh)) (null (cdr (nth 6 lh))))
-                             (let* ((cs (car (nth 6 lh)))
-                                    (cn (string-downcase (str cs))))
-                               (if (or (xa-sb-has-p cn (nth 1 pr))
-                                       (and (not (null (nth 0 env))) (xa-sb-has-p cn (nth 1 env)))
-                                       (not (null (xa-avl-get cn (nth 4 env)))))
-                                 (error (cat "Capability error: (" (cat (str cs) ") collides with a defined function")))
-                                 t))
-                             t))
-                     (pfx0 (if (nth 2 lh)
-                             (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
-                             (list hd (nth 0 pr))))
-                     (pfx (if (nth 5 lh) (xa-append-fast pfx0 (list (nth 6 lh))) pfx0)))
+                     (pfx (if (nth 2 lh)
+                            (list hd (nth 0 pr) '-> (xa-mod-rw-ret-sig (nth 3 lh) (nth 1 pr) env))
+                            (list hd (nth 0 pr)))))
                 (xa-mod-rw-expr-list (nth 4 lh) (nth 1 pr) env (cons (list 1 pfx) kstk))))
              ((and (equal hn "case") (pairp args) (xa-mod-all-proper-pairs-p (cdr args)))
               (xa-mod-rw-expr-eval (car args) lex env (cons (list 4 hd (cdr args) lex) kstk)))

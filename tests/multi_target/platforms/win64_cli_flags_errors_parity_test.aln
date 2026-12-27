@@ -929,7 +929,7 @@
 ;; Stop the Wine server of the private prefix and wait until it is gone. `-k` exits 1 when there is none, so only `-w` proves that
 ;; none is left. Returns "" or the error.
 (def- stop-wine ((rig Rig)) -> str (!io !fs-ro !exec !try)
-  (let* ((ask (lambda ((secs str) (flag str)) -> (tuple i64 str str) (!io !fs-ro !exec !try) (to-files rig (rig-tmp rig) (cat "wineserver" flag) (limited rig secs (list (rig-server rig) flag)) "")))
+  (let* ((ask (lambda ((secs str) (flag str)) -> (tuple i64 str str) (to-files rig (rig-tmp rig) (cat "wineserver" flag) (limited rig secs (list (rig-server rig) flag)) "")))
          (k (ask "30" "-k")) (w (ask "60" "-w")))
     (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) ""
       (cat "wineserver -k: " (str (at k 0)) " " (at k 1) (at k 2) "\nwineserver -w: " (str (at w 0)) " " (at w 1) (at w 2)))))
@@ -980,7 +980,7 @@
 ;; Read the flags and choose what must be there. ALIEN_NO_SKIP=1 outside a hosted runner demands the same as --no-skip.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((av (cdr (sys-argv))) (args (if (and (pairp av) (equal (car av) "--")) (cdr av) av)) (bad (unknown-flag args)) (flag (lambda ((f str)) -> bool (not (null (member f args)))))
-         (fatal (lambda ((f bool)) -> bool !exec (fatal-skips-p f (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")))))
+         (fatal (lambda ((f bool)) -> bool (fatal-skips-p f (env-or "ALIEN_NO_SKIP" "") (env-or "CI" "")))))
     (if (stringp bad)
       (progn (print-err (cat "win64_cli_flags_errors_parity_test: unknown argument: " bad " (expected --require-wine, --no-skip or --build-compiler)")) 2)
       (run-suite (make-need (fatal (or (flag "--require-wine") (flag "--no-skip") (flag "--build-compiler"))) (fatal (flag "--no-skip")) (flag "--build-compiler"))))))

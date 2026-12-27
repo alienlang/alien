@@ -930,8 +930,10 @@
          (t (xae-has-defmacro-p (cdr forms))))))
     (t (xae-has-defmacro-p (cdr forms)))))
 
-;; Detects !cap or (!c1 !c2 ...) capability annotations so impure macros/helpers can be rejected and def/lambda headers skipped.
-(def xae-mac-cap-spec-p (x) (xae-cap-spec-shape-p x))
+;; Detects !cap annotations on defmacro bodies so impure macros can be rejected.
+(def xae-mac-cap-spec-p (x)
+  (or (xae-sym-bang-p x)
+      (and (pairp x) (xae-sym-bang-p (car x)))))
 
 ;; Checks whether a symbol carries the reserved __xam_ internal macro-expander prefix.
 (def xae-mac-xam-pfx-p (s)
@@ -1651,21 +1653,13 @@
               (let* ((after (cdr args))
                      (hasret (and (pairp after) (symbolp (car after))
                                   (equal (string-downcase (str (car after))) "->")
-                                  (pairp (cdr after)) (pairp (cddr after))))
-                     (after1 (if hasret (cddr after) after))
-                     (hascap (and (pairp after1) (pairp (cdr after1)) (xae-cap-spec-shape-p (car after1))))
-                     (nlex (xae-mac-bind-ps (car args) lex))
-                     (_mcol (if (and hascap (pairp (car after1)) (null (cdr (car after1))))
-                              (let ((mn (string-downcase (str (car (car after1))))))
-                                (if (and (has mmap mn) (not (has nlex mn)))
-                                  (xae-raise (cat "Capability error: (" (str (car (car after1))) ") collides with a defined function"))
-                                  t))
-                              t))
-                     (body0 (if hascap (cdr after1) after1)))
-                (bind (nbody m1 t1) (xae-mac-exp-list body0 mmap nlex mid tot menv nil)
-                  (let* ((wcap (if hascap (cons (car after1) nbody) nbody))
-                         (wret (if hasret (cons (car after) (cons (cadr after) wcap)) wcap)))
-                    (values (cons hd (cons (car args) wret)) m1 t1)))))
+                                  (pairp (cdr after))))
+                     (nlex (xae-mac-bind-ps (car args) lex)))
+                (if hasret
+                  (bind (nbody m1 t1) (xae-mac-exp-list (cddr after) mmap nlex mid tot menv nil)
+                    (values (cons hd (cons (car args) (cons (car after) (cons (cadr after) nbody)))) m1 t1))
+                  (bind (nbody m1 t1) (xae-mac-exp-list after mmap nlex mid tot menv nil)
+                    (values (cons hd (cons (car args) nbody)) m1 t1)))))
              ((equal hn "cond")
               (bind (ncls m1 t1) (xae-mac-exp-cond args mmap lex mid tot menv nil)
                 (values (cons hd ncls) m1 t1)))
