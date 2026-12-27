@@ -6,6 +6,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Context-Parallel Ring Attention backward workspace reclamation & live 2x A100 certification:**
+  Released the full BF16 layer weight slab (`w-lay`) and pre-attention RMSNorm activation (`h1`)
+  prior to `ring-attn-alloc-bwd!` in `lib/ml/train_mods/cp_train_8gpu.aln` (re-casting only the
+  compact `rms1+rms2+wqkv` prefix and recomputing `rms1` after `ring-attn-free-bwd!`), trimming an
+  extra 122-346 MiB off long-context peak VRAM (`cp8_s64k` 12.10 GiB, `cp8_s128k` 14.08 GiB /
+  -30.4% vs legacy / 1.085x vs the frozen 8x A100 PyTorch 2.8 baseline; live 2x A100-80GB CP=2
+  4K-128K 1.22x-1.69x lower peak VRAM than live PyTorch 2.17 with exact byte-for-byte
+  `cp-vram-accounting` match, 0 handle leaks, and 4-tool `compute-sanitizer` 0/0/0/0 across Alien
+  kernels). Added optional `--live-2gpu` physical multi-GPU hardware certification mode to
+  `tests/ml/llm/multi_gpu/m15_ring_attn_vram_cert_test.aln`.
 - Protobuf checks the full raw-field list shape before sizing and keeps schema token spans at four bytes per token.
 - Typed Alien-S adds an opt-in cached x86-64 FPU profile for relocatable objects, AArch64 FPSIMD state transfer,
   and FP environment save and restore on hosted and freestanding native targets. The integration suite checks

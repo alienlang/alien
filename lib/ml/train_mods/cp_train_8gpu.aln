@@ -1419,19 +1419,23 @@
         (list g-head dx dxl))))
 
   ;; Runs one lean backward layer l with explicit buffer b and phase-split MLP/Attn recompute,
-  ;; releasing sa[l] and xs[l] immediately; returns (g-lay . dxl-next).
-  (def- lean-bwd-layer! ((e CpEngine) (l i64) (b CpBuf) (x-in i64) (sa-l (list i64)) (w-lay i64)
-                          (h1 i64) (inv1 i64) (dx i64) (dxl i64)) -> (pair i64 i64) (!io !net !try)
+  ;; releasing w-lay and h1 before ring-attn-alloc-bwd! (re-casting only the rms1+rms2+wqkv prefix
+  ;; afterwards) and releasing sa[l] and xs[l] immediately; returns (g-lay . dxl-next).
+  (def- lean-bwd-layer! ((e CpEngine) (l i64) (b CpBuf) (x-in i64) (sa-l (list i64))
+                          (inv1 i64) (dx i64) (dxl i64)) -> (pair i64 i64) (!io !net !try)
     (let* ((sess (es e)) (nl (cpbuf-n b))
            (m-loc (eg e "m-loc")) (m-c (eg e "m-c")) (bm (eg e "bm")) (c (eg e "c"))
            (roff0 (eg e "rope-off0")) (roff1 (eg e "rope-off1"))
            (d (dv e "d")) (dh (dv e "dh")) (hl (dv e "hl")) (kvl (dv e "kvl"))
            (qkvl (dv e "qkvl")) (hdl (dv e "hdl")) (ffl (dv e "ffl"))
+           (wqkv-n (fx+ (dv e "o-qkv") (fx* qkvl d)))
            (eps (pt/ptmodel-eps (cpengine-model e)))
            (nq-c (fx* bm (fx* hl (fx* c dh)))) (nkv-c (fx* bm (fx* kvl (fx* c dh))))
            (q-rows (fx* bm (fx* hl c))) (mc (eg e "mlp-chunk")) (n-ch (fx/ m-loc mc))
            (so0 (nth 0 sa-l)) (so1 (nth 1 sa-l)) (sl0 (nth 2 sa-l)) (sl1 (nth 3 sa-l))
-           (g-lay (alloc! sess "bf16" nl "cp lean g-lay")))
+           (g-lay (alloc! sess "bf16" nl "cp lean g-lay"))
+           (w-lay (alloc! sess "bf16" nl "cp lean w-lay-b"))
+           (h1 (alloc! sess "bf16" (fx* m-loc d) "cp lean h1-b")))
       (must (xf/xf-zero! sess g-lay nl) "cp lean zero g-lay")
       (must (xf/xf-cast! sess (cpbuf-p b) w-lay nl) "cp lean cast w bwd")
       ;; Phase 4A: MLP recompute + backward (ring-b NOT live!)
@@ -1461,7 +1465,7 @@
           (must (xf/xf-rope-fwd! sess (list (at om (fx* m-c hdl)) nil nil) (list do1 nil nil)
                                  nil nil bm c hl dh 0 0 hdl 1 0 nil 0) "cp lean split do1")
           (must (rt/rt-free sess om) "cp lean free om")
-          ;; Recompute QKV + RoPE, free qkv before allocating ring-b!
+          ;; Recompute QKV + RoPE, then free qkv, w-lay, and h1 BEFORE allocating ring-b!
           (must (xf/xf-rmsnorm-fwd! sess x-in (at w-lay 0) h1 inv1 m-loc d eps) "cp lean bwd rms1")
           (let* ((qkv (alloc! sess "bf16" (fx* m-loc qkvl) "cp lean bwd qkv"))
                  (qkv1 (at qkv (fx* m-c qkvl)))
@@ -1480,7 +1484,7 @@
                                               (at qkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
                                    (list k1 v1 nil) (eg e "cos") (eg e "sin")
                                    bm c kvl dh 1 0 qkvl 1 0 nil roff1) "cp lean brope kv1")
-            (must (rt/rt-free sess qkv) "cp lean free bwd qkv")
+            (free-slots! sess (list qkv w-lay h1))
             (let* ((rb (ra/ring-attn-alloc-bwd! (eg e "ring")))
                    (_n0 (must (ra/ring-attn-lse-to-norm! sess sl0 (ra/ring-attn-norm0 rb) q-rows t) "cp lean norm0"))
                    (_n1 (must (ra/ring-attn-lse-to-norm! sess sl1 (ra/ring-attn-norm1 rb) q-rows t) "cp lean norm1"))
@@ -1501,13 +1505,17 @@
                                              (at dqkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
                                        (eg e "cos") (eg e "sin") bm c kvl dh 1 1 0 0 qkvl nil roff1) "cp lean rbwd kv1")
                 (ra/ring-attn-free-bwd! rb)
-                (let ((dh-s (alloc! sess "bf16" (fx* m-loc d) "cp lean dh")))
-                  (lin-dx! e dqkv (at w-lay (dv e "o-qkv")) dh-s m-loc qkvl d)
-                  (lin-dw! e dqkv h1 (at g-lay (dv e "o-qkv")) m-loc qkvl d)
-                  (must (rt/rt-free sess dqkv) "cp lean free dqkv")
+                (let* ((w-qkv (alloc! sess "bf16" wqkv-n "cp lean w-qkv"))
+                       (h1-q (alloc! sess "bf16" (fx* m-loc d) "cp lean h1-q"))
+                       (dh-s (alloc! sess "bf16" (fx* m-loc d) "cp lean dh")))
+                  (must (xf/xf-cast! sess (cpbuf-p b) w-qkv wqkv-n) "cp lean cast w-qkv")
+                  (must (xf/xf-rmsnorm-fwd! sess x-in (at w-qkv 0) h1-q inv1 m-loc d eps) "cp lean bwd rms1-q")
+                  (lin-dx! e dqkv (at w-qkv (dv e "o-qkv")) dh-s m-loc qkvl d)
+                  (lin-dw! e dqkv h1-q (at g-lay (dv e "o-qkv")) m-loc qkvl d)
+                  (free-slots! sess (list dqkv h1-q))
                   (let ((dxl-next (if (fx> l 0) (alloc! sess "bf16" (fx* m-loc d) "cp lean dxl-nxt") 0)))
-                    (norm-bwd-to! e dh-s x-in (at w-lay 0) inv1 dx dx (if (fx> l 0) dxl-next nil) (ng-tok e l 0))
-                    (free-slots! sess (list dh-s x-in))
+                    (norm-bwd-to! e dh-s x-in (at w-qkv 0) inv1 dx dx (if (fx> l 0) dxl-next nil) (ng-tok e l 0))
+                    (free-slots! sess (list dh-s x-in w-qkv))
                     (must (xf/xf-cast! sess (ng-tok e l 0) (at g-lay 0) (fx* 2 d)) "cp lean cast ng")
                     (maybe-ov-ar-slot! e g-lay)
                     (cons g-lay dxl-next))))))))))
@@ -1515,15 +1523,14 @@
   ;; Backward loop over lean layers l down to 0 in O(L) by walking reversed checkpoints/buffers,
   ;; returning ordered list [g-L0 .. g-L(L-1)].
   (def- lean-bwd-layers! ((e CpEngine) (l i64) (xs-rev (list i64)) (sas-rev (list (list i64)))
-                          (bs-rev (list CpBuf)) (w-lay i64) (h1 i64) (inv1 i64)
-                          (dx i64) (dxl i64) (g-acc (list i64)))
+                          (bs-rev (list CpBuf)) (inv1 i64) (dx i64) (dxl i64) (g-acc (list i64)))
     -> (list i64) (!io !net !try)
     (if (fx< l 0)
       g-acc
       (let ((res (lean-bwd-layer! e l (car bs-rev) (car xs-rev) (car sas-rev)
-                                  w-lay h1 inv1 dx dxl)))
+                                  inv1 dx dxl)))
         (lean-bwd-layers! e (fx- l 1) (cdr xs-rev) (cdr sas-rev) (cdr bs-rev)
-                          w-lay h1 inv1 dx (cdr res) (cons (car res) g-acc)))))
+                          inv1 dx (cdr res) (cons (car res) g-acc)))))
 
   ;; Zips layer parameter buffers [L0..L(L-1)] with matching gradient handles in O(L).
   (def- zip-lay-items ((bs (list CpBuf)) (gs (list i64)) (acc (list any))) -> (list any)
@@ -1622,13 +1629,11 @@
           ;; Phase 3: Chunked LM head -> frees xL, logits, nll, w-head
           (let* ((hres (lean-head! e xL))
                  (g-head (nth 0 hres)) (dx (nth 1 hres)) (dxl (nth 2 hres))
-                 ;; Phase 4: Backward layers L-1..0 -> frees sa[l] & xs[l] per layer in O(L)
-                 (w-lay-b (alloc! sess "bf16" (dv e "n-layer") "cp lean w-lay-b"))
-                 (h1-b (alloc! sess "bf16" (fx* m-loc d) "cp lean h1-b"))
+                 ;; Phase 4: Backward layers L-1..0 -> frees sa[l], xs[l], w-lay, h1 per layer in O(L)
                  (inv1-b (alloc! sess "f32" m-loc "cp lean inv1-b"))
                  (g-lays (lean-bwd-layers! e (fx- nlay 1) xs-rev sas-rev bs-rev
-                                           w-lay-b h1-b inv1-b dx dxl nil)))
-            (free-slots! sess (list w-lay-b h1-b inv1-b))
+                                           inv1-b dx dxl nil)))
+            (must (rt/rt-free sess inv1-b) "cp lean free inv1-b")
             ;; Phase 5: Embedding backward (after all xs, sa, ring, scratch freed!)
             (let ((g-emb (alloc! sess "bf16" ne "cp lean g-emb"))
                   (dE (alloc! sess "f32" ne "cp lean dE")))
@@ -1904,9 +1909,20 @@
                                       (fx+ (fx* m-loc (fx* d 2))
                                            (fx+ x-lay
                                                 (fx+ (fx* mc (fx* w1rows 2)) (fx* mc (fx* ffl 2)))))))))
-           (bwd-attn-ws (fx+ bwd-common
-                             (fx+ (fx* (fx+ (fx* 4 nq-c) (fx* 4 nkv-c)) 2)
-                                  (get rv "lean-bwd"))))
+           (bwd-qkv-ws (fx+ bwd-common
+                            (fx+ (fx* m-loc (fx* qkvl 2))
+                                 (fx* (fx+ (fx* 4 nq-c) (fx* 4 nkv-c)) 2))))
+           (bwd-ring-ws (fx+ (fx* m-loc 4)
+                             (fx+ x-lay
+                                  (fx+ (fx* (fx+ (fx* 4 nq-c) (fx* 4 nkv-c)) 2)
+                                       (get rv "lean-bwd")))))
+           (bwd-post-ws (fx- (fx+ (fx* (fx+ (get dm "o-qkv") (fx* qkvl d)) 2)
+                                  (fx+ (fx* m-loc 4)
+                                       (fx+ x-lay
+                                            (fx+ (fx* m-loc (fx* qkvl 2))
+                                                 (fx* 2 (fx* m-loc (fx* d 2)))))))
+                             sa-lay))
+           (bwd-attn-ws (i64-max bwd-qkv-ws (i64-max bwd-ring-ws bwd-post-ws)))
            (pk-bwd (sim-lean-bwd-peak (fx- nlay 1) nlay base-lean w-head w-lay x-lay sa-lay bwd-mlp-ws bwd-attn-ws 0))
            (pk-emb (fx+ base-lean (fx+ g-all (fx+ (fx* n-emb 4) x-lay))))
            (lean-peak (i64-max (i64-max pk-fwd pk-head) (i64-max pk-bwd pk-emb))))
