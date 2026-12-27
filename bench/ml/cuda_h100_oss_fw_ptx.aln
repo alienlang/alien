@@ -1,9 +1,9 @@
-;;; bench/ml/cuda_h100_oss_fw_ptx.aln -- Pure-Alien Dual-Arch (sm_80/sm_90a) Wave B3 OSS Frameworks PTX Composer.
+;;; bench/ml/cuda_h100_oss_fw_ptx.aln -- Pure-Alien Dual-Arch (sm_80/sm_90a) Wave B4 OSS Frameworks PTX Composer.
 ;;;
-;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Composes Wave B3's
-;;; W8A16, BF16, Turbo, W4 BM=8 SwiGLU, Parallel-Warp GQA v2, Fast SwiGLU, Sum4+Add+RMSNorm,
-;;; and Hopper sm_90a WGMMA/b32-WGMMA/Fused-RoPE-FA3 kernels into one dual-arch
-;;; (sm_80: 37 entries, sm_90a: 61 entries) PTX module paired with Wave A's W4A16 & shared suite.
+;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Composes Wave B1-B4's
+;;; W8A16, BF16, Turbo, W4 BM=8/u2 SwiGLU, Parallel-Warp GQA v2, Fast SwiGLU v2, 1-Barrier RMSNorm,
+;;; In-Place QKV RoPE, Async L2 Evict, and Hopper sm_90a WGMMA/FA3-qkv64/FA3-br128 kernels into one
+;;; dual-arch (sm_80: 47 entries, sm_90a: 77 entries) PTX module paired with Wave A's shared suite.
 
 (module cuda_h100_oss_fw_ptx
   (import ptx_emit_cabi :as cg)
@@ -14,23 +14,28 @@
   (import cuda_h100_oss_fw_decode_ptx :as dc)
   (import cuda_h100_oss_fw_fa3_v2_ptx :as v2)
   (import cuda_h100_oss_fw_b3_ptx :as b3)
+  (import infer.cuda_h100_oss_fw_b4_ptx :as b4)
   (export oss-fw-wave-b-ptx oss-fw-wave-b-schemas)
 
-  ;; Emits Wave B3 PTX bundle for target ('sm_80 PTX 7.8: 37 kernels; 'sm_90a PTX 8.5: 61 kernels).
+  ;; Emits Wave B4 PTX bundle for target ('sm_80 PTX 7.8: 47 kernels; 'sm_90a PTX 8.5: 77 kernels).
   (def oss-fw-wave-b-ptx ((target sym)) -> (pair sym any)
     (let* ((is90 (eq target 'sm_90a))
            (ver (if is90 "8.5" "7.8"))
            (ks (append (w8/w8-core-kernels) (bf/bf16-core-kernels) (tb/turbo-core-kernels)
-                       (dc/oss-fw-decode-core-kernels) (v2/oss-fw-v2-core-kernels) (b3/oss-fw-b3-core-kernels)
+                       (dc/oss-fw-decode-core-kernels) (v2/oss-fw-v2-core-kernels)
+                       (b3/oss-fw-b3-core-kernels) (b4/oss-fw-b4-core-kernels)
                        (if is90 (append (wg/oss-fw-wgmma-kernels) (tb/turbo-sm90-kernels)
-                                        (dc/oss-fw-decode-sm90-kernels) (v2/oss-fw-v2-sm90-kernels) (b3/oss-fw-b3-sm90-kernels))
+                                        (dc/oss-fw-decode-sm90-kernels) (v2/oss-fw-v2-sm90-kernels)
+                                        (b3/oss-fw-b3-sm90-kernels) (b4/oss-fw-b4-sm90-kernels))
                          nil))))
       (cg/emit-cabi-module-ver target ver ks)))
 
-  ;; Returns ordered ABI schema tuples (name param-types-csv req-ntid) for all Wave B3 kernels on target.
+  ;; Returns ordered ABI schema tuples (name param-types-csv req-ntid) for all Wave B4 kernels on target.
   (def oss-fw-wave-b-schemas ((target sym)) -> (list any)
     (append (w8/w8-core-schemas) (bf/bf16-core-schemas) (tb/turbo-core-schemas)
-            (dc/oss-fw-decode-core-schemas) (v2/oss-fw-v2-core-schemas) (b3/oss-fw-b3-core-schemas)
+            (dc/oss-fw-decode-core-schemas) (v2/oss-fw-v2-core-schemas)
+            (b3/oss-fw-b3-core-schemas) (b4/oss-fw-b4-core-schemas)
             (if (eq target 'sm_90a) (append (wg/oss-fw-wgmma-schemas) (tb/turbo-sm90-schemas)
-                                            (dc/oss-fw-decode-sm90-schemas) (v2/oss-fw-v2-sm90-schemas) (b3/oss-fw-b3-sm90-schemas))
+                                            (dc/oss-fw-decode-sm90-schemas) (v2/oss-fw-v2-sm90-schemas)
+                                            (b3/oss-fw-b3-sm90-schemas) (b4/oss-fw-b4-sm90-schemas))
               nil))))
