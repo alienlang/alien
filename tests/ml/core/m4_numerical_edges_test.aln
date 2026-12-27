@@ -175,6 +175,171 @@
       (and (eq (ten/tensor-dtype (car step)) 'f16)
            (close-p (scalar (car step)) 1.860009999 5e-4)))))
 
+;; Compares native floating-point bits, treating all NaN encodings as the same numerical result.
+(def- exact-float-p ((x f64) (y f64)) -> bool
+  (if (num/f64-nan-p x) (num/f64-nan-p y) (equal (f64->bits x) (f64->bits y))))
+
+;; Compares each lane in order, including signed zeros and infinities.
+(def- exact-lanes-p ((xs (list f64)) (ys (list f64))) -> bool
+  (cond
+    ((null xs) (null ys))
+    ((or (null ys) (not (exact-float-p (car xs) (car ys)))) nil)
+    (t (exact-lanes-p (cdr xs) (cdr ys)))))
+
+;; Compares a packed result and its independently evaluated graph.
+(def- check-tensor-bits ((label str) (x ten/Tensor) (y ten/Tensor)) -> bool
+  (check label (and (eq (ten/tensor-dtype x) (ten/tensor-dtype y))
+                    (equal (ten/tensor-shape x) (ten/tensor-shape y))
+                    (exact-lanes-p (ops/tensor-to-list x) (ops/tensor-to-list y)))))
+
+;; Keeps the floating-point input values while forcing the original deferred optimizer path.
+(def- defer-float ((x ten/Tensor)) -> ten/Tensor
+  (ops/t-neg (ops/t-neg x)))
+
+;; Exercises both dense precisions with signed zeros, nonfinite values, and nonzero moments.
+(def- test-packed-updates ((dt sym)) -> bool
+  (let* ((make (if (eq dt 'f32) ten/tensor-from-f32-list ten/tensor-from-f64-list))
+         (p (make '(8) (list 0.91 -0.0 0.0 -0.125 (num/f64-inf) 3.0 -7.25 0.0061)))
+         (g (make '(8) (list -0.71 -0.0 0.0 1e-40 0.0 (num/f64-inf) (num/f64-nan) 0.52341)))
+         (m (make '(8) '(0.3 -0.0 0.0 -0.23 0.0 2.0 -1.0 0.4142)))
+         (v (make '(8) '(0.125 0.0 -0.0 0.13 0.0 7.0 0.25 0.7171)))
+         (dp (defer-float p)) (dg (defer-float g)) (dm (defer-float m)) (dv (defer-float v))
+         (sgd (opt/sgd-step p g (opt/make-sgdstate 7 m) 0.023 0.93 0.013))
+         (sgd-graph (opt/sgd-step dp dg (opt/make-sgdstate 7 dm) 0.023 0.93 0.013))
+         (first (opt/sgd-step p g (opt/sgd-init p) 0.023 0.93 0.013))
+         (first-graph (opt/sgd-step dp dg (opt/sgd-init dp) 0.023 0.93 0.013))
+         (plain (opt/sgd-step p g (opt/sgd-init p) 0.023 0.0 0.013))
+         (plain-graph (opt/sgd-step dp dg (opt/sgd-init dp) 0.023 0.0 0.013))
+         (no-decay (opt/sgd-step p g (opt/sgd-init p) 0.023 0.0 0.0))
+         (no-decay-graph (opt/sgd-step dp dg (opt/sgd-init dp) 0.023 0.0 0.0))
+         (state (opt/make-adamstate 7 m v))
+         (graph-state (opt/make-adamstate 7 dm dv))
+         (w (opt/adamw-step p g state 0.023 0.91 0.99857 3e-8 0.013))
+         (w-graph (opt/adamw-step dp dg graph-state 0.023 0.91 0.99857 3e-8 0.013))
+         (a (opt/adamw-step p g state 0.023 0.91 0.99857 3e-8 0.0))
+         (a-graph (opt/adamw-step dp dg graph-state 0.023 0.91 0.99857 3e-8 0.0)))
+    (check "AdamW dense output is realized" (ten/tensor-is-pure-p (car w)))
+    (check "AdamW step is advanced" (fx= (opt/adamstate-step (cdr w)) 8))
+    (check-tensor-bits "AdamW bias correction and decay" (car w) (car w-graph))
+    (check-tensor-bits "AdamW first moment" (opt/adamstate-m (cdr w)) (opt/adamstate-m (cdr w-graph)))
+    (check-tensor-bits "AdamW second moment" (opt/adamstate-v (cdr w)) (opt/adamstate-v (cdr w-graph)))
+    (check-tensor-bits "AdamW with zero decay" (car a) (car a-graph))
+    (check-tensor-bits "SGD momentum update" (car sgd) (car sgd-graph))
+    (check-tensor-bits "SGD momentum buffer" (opt/sgdstate-bufs (cdr sgd)) (opt/sgdstate-bufs (cdr sgd-graph)))
+    (check-tensor-bits "first SGD momentum update" (car first) (car first-graph))
+    (check-tensor-bits "first SGD momentum buffer"
+      (opt/sgdstate-bufs (cdr first)) (opt/sgdstate-bufs (cdr first-graph)))
+    (check-tensor-bits "SGD without momentum" (car plain) (car plain-graph))
+    (check-tensor-bits "SGD without weight decay" (car no-decay) (car no-decay-graph))))
+
+;; Compares the wide reduction and leaf clipping on a mixed-dtype PyTree.
+(def- test-packed-mixed-clip () -> bool
+  (let* ((g (ten/tensor-from-f32-list '(4) '(-0.0 3e19 -4e19 1.0)))
+         (h (ten/tensor-from-f64-list '(3) '(2e19 3e-201 -4e19)))
+         (grads (map "f32" g 'f64 (list h)))
+         (graph (map "f32" (defer-float g) 'f64 (list (defer-float h))))
+         (r (opt/clip-grad-norm grads 2.125))
+         (ref (opt/clip-grad-norm graph 2.125))
+         (supplied (ten/tensor-scalar-f32 6.25))
+         (with-total (opt/clip-grad-norm-with-total g supplied 2.125))
+         (with-total-graph (opt/clip-grad-norm-with-total (defer-float g) (defer-float supplied) 2.125))
+         (out (car r)) (expected (car ref)))
+    (check "dense mixed reduction is realized" (ten/tensor-is-pure-p (cdr r)))
+    (check-tensor-bits "mixed global norm" (opt/global-grad-norm grads) (opt/global-grad-norm graph))
+    (check-tensor-bits "mixed clip total" (cdr r) (cdr ref))
+    (check-tensor-bits "mixed clip f32 leaf" (get out "f32") (get expected "f32"))
+    (check "clip with supplied total returns it by identity and realizes the gradient"
+      (and (eq (cdr with-total) supplied) (ten/tensor-is-pure-p (car with-total))))
+    (check-tensor-bits "clip uses supplied f32 total" (car with-total) (car with-total-graph))
+    (check-tensor-bits "mixed clip f64 leaf" (car (get out 'f64)) (car (get expected 'f64)))))
+
+;; Checks clipping of an offset-zero prefix that shares a larger packed buffer.
+(def- test-packed-clip-prefix ((a ten/Tensor) (label str)) -> bool
+  (let* ((g (ten/t-slice a 0 0 1))
+         (r (opt/clip-grad-norm g 1.0))
+         (ref (opt/clip-grad-norm (defer-float g) 1.0)))
+    (check-tensor-bits (cat label " norm") (cdr r) (cdr ref))
+    (check-tensor-bits (cat label " gradient") (car r) (car ref))))
+
+;; Reconstructs the deferred output from its graph node to check both halves of its ID.
+(def- check-packed-sgd-id ((x ten/Tensor)) -> bool
+  (let* ((node (ten/tensor-node x))
+         (graph (ten/make-op-tensor-raw (cadr node) (ten/tensor-dtype x) (ten/tensor-shape x)
+                                        (at node 2) (at node 3))))
+    (check "packed SGD preserves both graph ID halves"
+      (and (ten/tensor-is-pure-p x) (equal (ten/tensor-id x) (ten/tensor-id graph))))))
+
+;; Exercises view fallback, the clip coefficient limits, and deferred graph IDs.
+(def- test-packed-guards () -> bool
+  (let* ((p (ten/tensor-from-f64-list '(2 2) '(8.0 8.0 8.0 8.0)))
+         (a (ten/tensor-from-f64-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (g (ten/t-transpose a 0 1))
+         (state (opt/sgd-init p))
+         (view-step (car (opt/sgd-step p g state 0.5 0.0 0.0)))
+         (graph-step (car (opt/sgd-step p (defer-float g) state 0.5 0.0 0.0)))
+         (fast (car (opt/sgd-step p a state 0.5 0.0 0.0)))
+         (slow (car (opt/sgd-step p a state 0.25 0.0 0.0)))
+         (small (ten/tensor-from-f64-list '(2) '(0.25 -0.5)))
+         (inf (num/f64-inf))
+         (infinite (ten/tensor-from-f64-list '(2) (list inf 1.0)))
+         (finite-limit (opt/clip-grad-norm infinite 1.0))
+         (finite-ref (opt/clip-grad-norm (defer-float infinite) 1.0))
+         (infinite-limit (opt/clip-grad-norm infinite inf))
+         (infinite-ref (opt/clip-grad-norm (defer-float infinite) inf)))
+    (check-tensor-bits "SGD reads the transposed gradient in stride order" view-step graph-step)
+    (test-packed-clip-prefix (ten/tensor-from-f32-list '(2) '(2.0 8.0)) "f32 clip prefix")
+    (test-packed-clip-prefix (ten/tensor-from-f64-list '(2) '(2.0 8.0)) "f64 clip prefix")
+    (check-tensor-bits "clipping leaves gradients below the limit unchanged" (car (opt/clip-grad-norm small 1.0)) small)
+    (check-tensor-bits "infinite gradient has an infinite norm" (cdr finite-limit) (cdr finite-ref))
+    (check-tensor-bits "clip infinite gradient with a finite limit" (car finite-limit) (car finite-ref))
+    (check-tensor-bits "clip infinite gradient with an infinite limit" (car infinite-limit) (car infinite-ref))
+    (check "packed SGD learning rates produce distinct IDs" (not (equal (ten/tensor-id fast) (ten/tensor-id slow))))
+    (check-packed-sgd-id fast)
+    (check-packed-sgd-id slow)))
+
+;; Exercises the absolute f64 peak and a mixed tree whose f32 leaf sets the scale.
+(def- test-packed-norm-peaks () -> bool
+  (let* ((negative (ten/tensor-from-f64-list '(2) '(-1e200 1.0)))
+         (wide (ten/tensor-from-f64-list '(1) '(1e-200)))
+         (narrow (ten/tensor-from-f32-list '(2) '(3.0 4.0))))
+    (check-tensor-bits "negative f64 lane sets the norm scale"
+      (opt/global-grad-norm negative) (opt/global-grad-norm (defer-float negative)))
+    (check-tensor-bits "f32 peak sets the mixed norm scale"
+      (opt/global-grad-norm (list wide narrow))
+      (opt/global-grad-norm (list (defer-float wide) (defer-float narrow))))))
+
+;; Exercises AdamW rounding of the corrected f32 moment and scaling before squaring in f64.
+(def- test-packed-adamw-edges () -> bool
+  (let* ((p32 (ten/tensor-from-f32-list '(1) '(0.0)))
+         (g32 (ten/tensor-from-f32-list '(1) '(0.1)))
+         (p64 (ten/tensor-from-f64-list '(1) '(0.0)))
+         (g64 (ten/tensor-from-f64-list '(1) '(1.5e154)))
+         (a32 (opt/adamw-step p32 g32 (opt/make-adamstate 0 p32 p32) 1.0 0.9 0.999 1e-8 0.0))
+         (ref32 (opt/adamw-step (defer-float p32) (defer-float g32)
+                  (opt/make-adamstate 0 p32 p32) 1.0 0.9 0.999 1e-8 0.0))
+         (a64 (opt/adamw-step p64 g64 (opt/make-adamstate 0 p64 p64) 1.0 0.9 0.999 1e-8 0.0))
+         (ref64 (opt/adamw-step (defer-float p64) (defer-float g64)
+                  (opt/make-adamstate 0 p64 p64) 1.0 0.9 0.999 1e-8 0.0)))
+    (check-tensor-bits "AdamW rounds the corrected f32 first moment" (car a32) (car ref32))
+    (check-tensor-bits "AdamW scales a large f64 gradient before squaring"
+      (opt/adamstate-v (cdr a64)) (opt/adamstate-v (cdr ref64)))))
+
+;; Checks every element in the packed clip output without boxing the vector into a list.
+(def- clip-filled-p ((v f32-vec) (expected f64) (i i64) (n i64)) -> bool
+  (or (fx= i n) (and (f64= (f32-vec-ref v i) expected) (clip-filled-p v expected (fx+ i 1) n))))
+
+;; Checks lane counts and exact results across the benchmark size range, without wall clock thresholds.
+(def- test-packed-clip-size ((n i64)) -> bool
+  (let* ((g (ten/tensor-from-f32-vec (list n) (f32-vec-make n -0.25)))
+         (clipped (opt/clip-grad-norm g 1.0))
+         (out (car clipped))
+         (buf (cadr (ten/tensor-storage out)))
+         (norm (f64* 0.25 (f64sqrt (f64 n))))
+         (expected (f32-round (f64* -0.25 (f64/ 1.0 (f64+ norm 1e-6))))))
+    (check "dense clip returns a packed vector at every size"
+      (and (f32-vecp buf) (fx= (f32-vec-len buf) n) (clip-filled-p buf expected 0 n)))
+    (check "norm scales as sqrt of the element count" (exact-float-p (scalar (cdr clipped)) (f32-round norm)))))
+
 ;; Checks the hot intrinsic IDs against the uncached hash, including an extension symbol.
 (def- test-op-hash-prefixes ((ops (list sym))) -> bool
   (if (null ops)
@@ -237,6 +402,15 @@
   (test-step-and-model)
   (test-narrow-normalization)
   (test-half-adamw)
+  (test-packed-guards)
+  (test-packed-norm-peaks)
+  (test-packed-adamw-edges)
+  (test-packed-updates 'f32)
+  (test-packed-updates 'f64)
+  (test-packed-mixed-clip)
+  (test-packed-clip-size 4096)
+  (test-packed-clip-size 65536)
+  (test-packed-clip-size 262144)
   (test-i64-bigint-ops)
   (test-deep-pytree-o1-stack)
   "ML_NUMERICAL_EDGES_OK")

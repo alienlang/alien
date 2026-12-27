@@ -52,6 +52,26 @@
 
   ;; Internal helpers
 
+  ;; The dense kernels accept exact packed buffers; views and deferred inputs use the graph.
+  (type PackedFloat (or f32-vec f64-vec))
+
+  ;; Returns the original buffer when row-major indexing covers it exactly.
+  (def- packed-float ((x ten/Tensor)) -> (? PackedFloat)
+    (let ((storage (ten/tensor-storage x)))
+      (if (and (ten/tensor-is-pure-p x) (pairp (cdr storage)) (null (cddr storage))
+               (fx= (ten/tensor-offset x) 0) (ten/tensor-contiguous-p x))
+        (let ((buf (cadr storage)) (dt (ten/tensor-dtype x)) (n (ten/tensor-numel x)))
+          (cond
+            ((and (eq dt 'f32) (f32-vecp buf) (fx= (f32-vec-len buf) n)) buf)
+            ((and (eq dt 'f64) (f64-vecp buf) (fx= (f64-vec-len buf) n)) buf)
+            (t nil)))
+        nil)))
+
+  ;; Publishes a computed buffer under the same graph identity and shape as the deferred result.
+  (def- with-packed-float ((x ten/Tensor) (buf PackedFloat)) -> ten/Tensor
+    (ten/make-tensor (ten/tensor-id-lo x) (ten/tensor-id-hi x) (ten/tensor-dtype x) (ten/tensor-shape x)
+                     (ten/tensor-strides x) 0 (list 'pure-buf buf) (ten/tensor-node x)))
+
   ;; Pushes ('v . val) frames for reversed map keys rks onto stk.
   (def- push-map-v-rev ((m any) (rks (list any)) (stk (list any))) -> (list any)
     (if (null rks) stk (push-map-v-rev m (cdr rks) (cons (cons 'v (get m (car rks))) stk))))
@@ -166,7 +186,7 @@
     (if (fx< i 0) stk (push-vec-elems v (fx- i 1) (cons (at v i) stk))))
 
   ;; Explicit-worklist single-pass PyTree leaf collector (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- collect-wide-work ((stk (list any)) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
+  (def- collect-grad-work ((stk (list any)) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
     (if (null stk)
       (cons has-f64 acc)
       (let ((x (car stk))
@@ -175,16 +195,16 @@
           ((ten/tensor-p x)
            (let ((dt (ten/tensor-dtype x)))
              (if (float-dtype-p dt)
-               (collect-wide-work rest (or has-f64 (eq dt 'f64)) (cons (cast-if-needed-impl x 'f64 "") acc))
+               (collect-grad-work rest (or has-f64 (eq dt 'f64)) (cons x acc))
                (error "global-grad-norm: gradients must have floating-point dtype"))))
-          ((null x) (collect-wide-work rest has-f64 acc))
-          ((mapp x) (collect-wide-work (push-map-vals-rev x (reverse (clip-map-keys x)) rest) has-f64 acc))
-          ((vecp x) (collect-wide-work (push-vec-elems x (fx- (len x) 1) rest) has-f64 acc))
+          ((null x) (collect-grad-work rest has-f64 acc))
+          ((mapp x) (collect-grad-work (push-map-vals-rev x (reverse (clip-map-keys x)) rest) has-f64 acc))
+          ((vecp x) (collect-grad-work (push-vec-elems x (fx- (len x) 1) rest) has-f64 acc))
           ((pairp x)
            (if (_iu/proper-list-p x)
-             (collect-wide-work (rev-onto-any (reverse x) rest) has-f64 acc)
-             (collect-wide-work (cons (car x) (cons (cdr x) rest)) has-f64 acc)))
-          (t (collect-wide-work rest has-f64 acc))))))
+             (collect-grad-work (rev-onto-any (reverse x) rest) has-f64 acc)
+             (collect-grad-work (cons (car x) (cons (cdr x) rest)) has-f64 acc)))
+          (t (collect-grad-work rest has-f64 acc))))))
 
   ;; Finds the largest absolute entry across widened f64 leaves, returning nil if all leaves are empty.
   (def- max-abs-wide ((wgs (list ten/Tensor)) (acc (? ten/Tensor))) -> (? ten/Tensor)
@@ -228,6 +248,12 @@
                  (acc1 (if (null acc) sq (bin-op-impl 'add 'f64 '() acc sq ""))))
             (sum-sq-wide (cdr wgs) acc1 scale c1))))))
 
+  ;; Widens reversed gradient leaves and restores their original traversal order in one pass.
+  (def- widen-grad-leaves ((gs (list ten/Tensor)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null gs)
+      acc
+      (widen-grad-leaves (cdr gs) (cons (cast-if-needed-impl (car gs) 'f64 "") acc))))
+
   ;; Computes the f64 scalar L2 norm from widened f64 leaves; only f64 trees need max-abs scaling.
   (def- wide-norm-from-wgs ((wgs (list ten/Tensor)) (has-f64 bool)) -> ten/Tensor
     (cond
@@ -252,6 +278,84 @@
          (if (null ssq)
            (ten/tensor-full '() 'f64 0.0)
            (ten/make-op-tensor-raw 'sqrt 'f64 '() (list ssq) '()))))))
+
+  ;; Restores traversal order for dense buffers, or returns nil when a leaf needs graph evaluation.
+  (def- packed-grad-leaves ((rgs (list ten/Tensor)) (acc (list PackedFloat))) -> (? (list PackedFloat))
+    (if (null rgs)
+      acc
+      (let ((buf (packed-float (car rgs))))
+        (if (null buf) nil (packed-grad-leaves (cdr rgs) (cons buf acc))))))
+
+  ;; Finds the largest absolute f32 lane, propagating NaN.
+  ;; @opt-hot
+  (def- peak-f32-loop ((g f32-vec) (i i64) (n i64) (peak f64)) -> f64
+    (if (fx>= i n)
+      peak
+      (let ((x (num/f64-abs (f32-vec-ref g i))))
+        (if (f64= x x) (peak-f32-loop g (fx+ i 1) n (if (f64> x peak) x peak)) x))))
+
+  ;; Finds the largest absolute f64 lane, propagating NaN.
+  ;; @opt-hot
+  (def- peak-f64-loop ((g f64-vec) (i i64) (n i64) (peak f64)) -> f64
+    (if (fx>= i n)
+      peak
+      (let ((x (num/f64-abs (f64-vec-ref g i))))
+        (if (f64= x x) (peak-f64-loop g (fx+ i 1) n (if (f64> x peak) x peak)) x))))
+
+  ;; Carries the maximum across leaves and stops when a NaN makes the scale unusable.
+  (def- packed-peak ((bufs (list PackedFloat)) (peak f64)) -> f64
+    (if (or (null bufs) (not (f64= peak peak)))
+      peak
+      (let ((g (car bufs)))
+        (packed-peak (cdr bufs)
+          (if (f32-vecp g) (peak-f32-loop g 0 (f32-vec-len g) peak)
+            (peak-f64-loop g 0 (f64-vec-len g) peak))))))
+
+  ;; Widens f32 lanes and accumulates their squares in the graph's original order.
+  ;; @opt-hot
+  (def- sum-sq-f32-loop ((g f32-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((x (f32-vec-ref g i)))
+        (sum-sq-f32-loop g (fx+ i 1) n (f64+ acc (f64* x x))))))
+
+  ;; Scales widened f32 lanes when the tree also contains f64 gradients.
+  ;; @opt-hot
+  (def- sum-sq-scaled-f32-loop ((g f32-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((x (f64/ (f32-vec-ref g i) scale)))
+        (sum-sq-scaled-f32-loop g (fx+ i 1) n scale (f64+ acc (f64* x x))))))
+
+  ;; Divides before squaring so finite f64 inputs near either exponent extreme remain accurate.
+  ;; @opt-hot
+  (def- sum-sq-scaled-f64-loop ((g f64-vec) (i i64) (n i64) (scale f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((x (f64/ (f64-vec-ref g i) scale)))
+        (sum-sq-scaled-f64-loop g (fx+ i 1) n scale (f64+ acc (f64* x x))))))
+
+  ;; Sums each leaf from zero before adding it to the tree total, matching the graph's grouping.
+  (def- packed-sum-sq ((bufs (list PackedFloat)) (scale f64) (scaled bool) (acc f64)) -> f64
+    (if (null bufs)
+      acc
+      (let* ((g (car bufs))
+             (ss (if (f32-vecp g)
+                   (if scaled (sum-sq-scaled-f32-loop g 0 (f32-vec-len g) scale 0.0)
+                     (sum-sq-f32-loop g 0 (f32-vec-len g) 0.0))
+                   (sum-sq-scaled-f64-loop g 0 (f64-vec-len g) scale 0.0))))
+        (packed-sum-sq (cdr bufs) scale scaled (f64+ acc ss)))))
+
+  ;; Realizes the scalar norm of a fully packed tree using the same scaling and reduction order.
+  (def- realize-packed-norm ((norm ten/Tensor) (rgs (list ten/Tensor)) (has-f64 bool)) -> ten/Tensor
+    (let ((bufs (packed-grad-leaves rgs nil)))
+      (if (null bufs)
+        norm
+        (let* ((peak (if has-f64 (packed-peak bufs 0.0) 1.0))
+               (scale (if (and (f64> peak 0.0) (num/f64-finite-p peak)) peak 1.0))
+               (root (f64sqrt (packed-sum-sq bufs scale has-f64 0.0)))
+               (value (if has-f64 (f64* scale root) root)))
+          (with-packed-float norm (f64-vec-make 1 value))))))
 
   ;; Single-pass SGD optimizer
 
@@ -299,6 +403,146 @@
                (ss (make-sgdshapescalars t-lr t-mom t-wd)))
           (cons ss (put cache key ss))))))
 
+  ;; Updates the f32 momentum buffer and parameters using the effective gradient.
+  ;; @opt-hot
+  (def- sgd-f32-loop ((p f32-vec) (g f32-vec) (b f32-vec) (i i64) (n i64)
+                      (lr f64) (mom f64) (out !f32-vec) (buf !f32-vec)) -> (values f32-vec f32-vec)
+    (if (fx>= i n)
+      (values out buf)
+      (let* ((prev (f32-round (f64* mom (f32-vec-ref b i))))
+             (u (f32-round (f64+ prev (f32-vec-ref g i))))
+             (delta (f32-round (f64* lr u)))
+             (y (f64- (f32-vec-ref p i) delta)))
+        (sgd-f32-loop p g b (fx+ i 1) n lr mom (f32-vec-set out i y) (f32-vec-set buf i u)))))
+
+  ;; Updates the f64 momentum buffer and parameters using the effective gradient.
+  ;; @opt-hot
+  (def- sgd-f64-loop ((p f64-vec) (g f64-vec) (b f64-vec) (i i64) (n i64)
+                      (lr f64) (mom f64) (out !f64-vec) (buf !f64-vec)) -> (values f64-vec f64-vec)
+    (if (fx>= i n)
+      (values out buf)
+      (let* ((prev (f64* mom (f64-vec-ref b i)))
+             (u (f64+ prev (f64-vec-ref g i)))
+             (delta (f64* lr u))
+             (y (f64- (f64-vec-ref p i) delta)))
+        (sgd-f64-loop p g b (fx+ i 1) n lr mom (f64-vec-set out i y) (f64-vec-set buf i u)))))
+
+  ;; Adds the coupled weight decay before the f32 momentum update.
+  ;; @opt-hot
+  (def- sgd-grad-f32-loop ((p f32-vec) (g f32-vec) (i i64) (n i64) (wd f64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((decay (f32-round (f64* wd (f32-vec-ref p i))))
+             (u (f64+ (f32-vec-ref g i) decay)))
+        (sgd-grad-f32-loop p g (fx+ i 1) n wd (f32-vec-set out i u)))))
+
+  ;; Applies a single f32 SGD update with no momentum and no further decay.
+  ;; @opt-hot
+  (def- sgd-plain-f32-loop ((p f32-vec) (g f32-vec) (i i64) (n i64) (lr f64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      out
+      (let ((delta (f32-round (f64* lr (f32-vec-ref g i)))))
+        (sgd-plain-f32-loop p g (fx+ i 1) n lr (f32-vec-set out i (f64- (f32-vec-ref p i) delta))))))
+
+  ;; Adds the coupled weight decay before the f64 momentum update.
+  ;; @opt-hot
+  (def- sgd-grad-f64-loop ((p f64-vec) (g f64-vec) (i i64) (n i64) (wd f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((decay (f64* wd (f64-vec-ref p i)))
+             (u (f64+ (f64-vec-ref g i) decay)))
+        (sgd-grad-f64-loop p g (fx+ i 1) n wd (f64-vec-set out i u)))))
+
+  ;; Applies a single f64 SGD update with no momentum and no further decay.
+  ;; @opt-hot
+  (def- sgd-plain-f64-loop ((p f64-vec) (g f64-vec) (i i64) (n i64) (lr f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let ((delta (f64* lr (f64-vec-ref g i))))
+        (sgd-plain-f64-loop p g (fx+ i 1) n lr (f64-vec-set out i (f64- (f64-vec-ref p i) delta))))))
+
+  ;; Fuses weight decay and the SGD update without storing a momentum buffer.
+  ;; @opt-hot
+  (def- sgd-decay-f32-loop ((p f32-vec) (g f32-vec) (i i64) (n i64) (lr f64) (wd f64)
+                            (out !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f32-vec-ref p i))
+             (decay (f32-round (f64* wd x)))
+             (u (f32-round (f64+ (f32-vec-ref g i) decay)))
+             (delta (f32-round (f64* lr u))))
+        (sgd-decay-f32-loop p g (fx+ i 1) n lr wd (f32-vec-set out i (f64- x delta))))))
+
+  ;; Fuses weight decay and the SGD update without storing a momentum buffer.
+  ;; @opt-hot
+  (def- sgd-decay-f64-loop ((p f64-vec) (g f64-vec) (i i64) (n i64) (lr f64) (wd f64)
+                            (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f64-vec-ref p i))
+             (decay (f64* wd x))
+             (u (f64+ (f64-vec-ref g i) decay))
+             (delta (f64* lr u)))
+        (sgd-decay-f64-loop p g (fx+ i 1) n lr wd (f64-vec-set out i (f64- x delta))))))
+
+  ;; Chooses the f32 kernels once per leaf and publishes the original graph outputs.
+  (def- realize-sgd-f32 ((p f32-vec) (g f32-vec) (b f32-vec) (cfg SgdConfig)
+                         (np ten/Tensor) (nb ten/Tensor) (n i64)) -> (values ten/Tensor ten/Tensor)
+    (let* ((lr (f32-round (sgdconfig-lr cfg)))
+           (wd (f32-round (sgdconfig-wd cfg)))
+           (has-wd (sgdconfig-has-wd cfg)))
+      (cond
+        ((sgdconfig-save-mom cfg)
+         (let ((eg (if has-wd (sgd-grad-f32-loop p g 0 n wd (f32-vec-make n 0.0)) g)))
+           (if (sgdconfig-read-mom cfg)
+             (bind (out buf)
+               (sgd-f32-loop p eg b 0 n lr (f32-round (sgdconfig-momentum cfg))
+                             (f32-vec-make n 0.0) (f32-vec-make n 0.0))
+               (values (with-packed-float np out) (with-packed-float nb buf)))
+             (let ((out (sgd-plain-f32-loop p eg 0 n lr (f32-vec-make n 0.0))))
+               (values (with-packed-float np out) (if has-wd (with-packed-float nb eg) nb))))))
+        (t
+         (let ((out (if has-wd
+                      (sgd-decay-f32-loop p g 0 n lr wd (f32-vec-make n 0.0))
+                      (sgd-plain-f32-loop p g 0 n lr (f32-vec-make n 0.0)))))
+           (values (with-packed-float np out) nb))))))
+
+  ;; Chooses the f64 kernels once per leaf and publishes the original graph outputs.
+  (def- realize-sgd-f64 ((p f64-vec) (g f64-vec) (b f64-vec) (cfg SgdConfig)
+                         (np ten/Tensor) (nb ten/Tensor) (n i64)) -> (values ten/Tensor ten/Tensor)
+    (let* ((lr (sgdconfig-lr cfg))
+           (wd (sgdconfig-wd cfg))
+           (has-wd (sgdconfig-has-wd cfg)))
+      (cond
+        ((sgdconfig-save-mom cfg)
+         (let ((eg (if has-wd (sgd-grad-f64-loop p g 0 n wd (f64-vec-make n 0.0)) g)))
+           (if (sgdconfig-read-mom cfg)
+             (bind (out buf)
+               (sgd-f64-loop p eg b 0 n lr (sgdconfig-momentum cfg)
+                             (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+               (values (with-packed-float np out) (with-packed-float nb buf)))
+             (let ((out (sgd-plain-f64-loop p eg 0 n lr (f64-vec-make n 0.0))))
+               (values (with-packed-float np out) (if has-wd (with-packed-float nb eg) nb))))))
+        (t
+         (let ((out (if has-wd
+                      (sgd-decay-f64-loop p g 0 n lr wd (f64-vec-make n 0.0))
+                      (sgd-plain-f64-loop p g 0 n lr (f64-vec-make n 0.0)))))
+           (values (with-packed-float np out) nb))))))
+
+  ;; Realizes both SGD outputs when the inputs have compatible dense buffers.
+  (def- realize-packed-sgd ((p ten/Tensor) (g ten/Tensor) (b ten/Tensor) (cfg SgdConfig)
+                            (np ten/Tensor) (nb ten/Tensor)) -> (values ten/Tensor ten/Tensor)
+    (let* ((pv (packed-float p)) (gv (packed-float g))
+           (bv (if (sgdconfig-read-mom cfg)
+                 (if (_cu/cpu-shape-eq (ten/tensor-shape b) (ten/tensor-shape p)) (packed-float b) nil)
+                 pv))
+           (n (ten/tensor-numel p)))
+      (cond
+        ((fx= n 0) (values np nb))
+        ((and (f32-vecp pv) (f32-vecp gv) (f32-vecp bv)) (realize-sgd-f32 pv gv bv cfg np nb n))
+        ((and (f64-vecp pv) (f64-vecp gv) (f64-vecp bv)) (realize-sgd-f64 pv gv bv cfg np nb n))
+        (t (values np nb)))))
+
   ;; Updates one SGD parameter leaf and its optional momentum buffer using cached scalar views.
   (def- sgd-leaf ((p ten/Tensor) (g ten/Tensor) (b ten/Tensor) (cfg SgdConfig) (cache any)) -> SgdWalkRes
     (let* ((ag (cast-grad-to-param p g))
@@ -310,20 +554,21 @@
            (eff-g (if (sgdconfig-has-wd cfg)
                     (bin-op-impl 'add pdt sh ag (bin-op-impl 'mul pdt sh (sgdshapescalars-t-wd ss) p "") "")
                     ag))
+           (b1 (if (sgdconfig-read-mom cfg) (cast-if-needed-impl b pdt "") b))
            (nb (cond
                  ((not (sgdconfig-save-mom cfg)) b)
                  ((fx= (sgdconfig-step cfg) 0) eff-g)
                  (t
-                  (let ((b1 (cast-if-needed-impl b pdt "")))
-                    (if (_cu/cpu-shape-eq (ten/tensor-shape b1) sh)
-                      (bin-op-impl 'add pdt sh (bin-op-impl 'mul pdt sh (sgdshapescalars-t-mom ss) b1 "") eff-g "")
-                      (ops/t-add (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-momentum cfg)) b1) eff-g))))))
+                  (if (_cu/cpu-shape-eq (ten/tensor-shape b1) sh)
+                    (bin-op-impl 'add pdt sh (bin-op-impl 'mul pdt sh (sgdshapescalars-t-mom ss) b1 "") eff-g "")
+                    (ops/t-add (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-momentum cfg)) b1) eff-g)))))
            (upd (if (sgdconfig-save-mom cfg) nb eff-g))
            (u1 (cast-if-needed-impl upd pdt ""))
            (np (if (_cu/cpu-shape-eq (ten/tensor-shape u1) sh)
                  (bin-op-impl 'sub pdt sh p (bin-op-impl 'mul pdt sh (sgdshapescalars-t-lr ss) u1 "") "")
                  (ops/t-sub p (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-lr cfg)) u1)))))
-      (make-sgdwalkres np nb cache1)))
+      (bind (p2 b2) (realize-packed-sgd p ag b1 cfg np nb)
+        (make-sgdwalkres p2 b2 cache1))))
 
   ;; Pops n values from vals into forward order, returning (values elems rest-vals).
   (def- opt-pop-n ((vals (list any)) (n i64) (acc (list any))) -> (values (list any) (list any))
@@ -562,6 +807,70 @@
              (np (cast-if-needed-impl (ops/t-sub p-dec delta) (ten/tensor-dtype p) "")))
         (adam-walk-id (make-adamwalkres np m1 v1 cache) ""))))
 
+  ;; Updates packed f32 parameters and moments with the graph's operation order and precision.
+  ;; @opt-hot
+  (def- adamw-f32-loop ((p f32-vec) (g f32-vec) (m f32-vec) (v f32-vec) (i i64) (n i64)
+                        (b1 f64) (mb1 f64) (b2 f64) (mb2 f64) (bc1 f64) (sbc2 f64)
+                        (eps f64) (lr f64) (decay f64) (np !f32-vec) (nm !f32-vec) (nv !f32-vec))
+    -> (values f32-vec f32-vec f32-vec)
+    (if (fx>= i n)
+      (values np nm nv)
+      (let* ((dx (f32-vec-ref g i))
+             (bm (f32-round (f64* b1 (f32-vec-ref m i)))) (dm (f32-round (f64* mb1 dx))) (m1 (f32-round (f64+ bm dm)))
+             (sg (f32-round (f64* mb2 dx))) (bv (f32-round (f64* b2 (f32-vec-ref v i))))
+             (dv (f32-round (f64* sg dx))) (v1 (f32-round (f64+ bv dv)))
+             (mh (f32-round (f64/ m1 bc1))) (sv (f32-round (f64sqrt v1)))
+             (svh (f32-round (f64/ sv sbc2))) (denom (f32-round (f64+ svh eps)))
+             (ratio (f32-round (f64/ mh denom))) (delta (f32-round (f64* lr ratio)))
+             (p1 (f32-round (f64* (f32-vec-ref p i) decay))))
+        (adamw-f32-loop p g m v (fx+ i 1) n b1 mb1 b2 mb2 bc1 sbc2 eps lr decay
+                        (f32-vec-set np i (f64- p1 delta)) (f32-vec-set nm i m1) (f32-vec-set nv i v1)))))
+
+  ;; Updates packed f64 parameters and moments with the graph's operation order and precision.
+  ;; @opt-hot
+  (def- adamw-f64-loop ((p f64-vec) (g f64-vec) (m f64-vec) (v f64-vec) (i i64) (n i64)
+                        (b1 f64) (mb1 f64) (b2 f64) (mb2 f64) (bc1 f64) (sbc2 f64)
+                        (eps f64) (lr f64) (decay f64) (np !f64-vec) (nm !f64-vec) (nv !f64-vec))
+    -> (values f64-vec f64-vec f64-vec)
+    (if (fx>= i n)
+      (values np nm nv)
+      (let* ((dx (f64-vec-ref g i))
+             (bm (f64* b1 (f64-vec-ref m i))) (dm (f64* mb1 dx)) (m1 (f64+ bm dm))
+             (sg (f64* mb2 dx)) (bv (f64* b2 (f64-vec-ref v i)))
+             (dv (f64* sg dx)) (v1 (f64+ bv dv))
+             (mh (f64/ m1 bc1)) (sv (f64sqrt v1))
+             (svh (f64/ sv sbc2)) (denom (f64+ svh eps))
+             (ratio (f64/ mh denom)) (delta (f64* lr ratio))
+             (p1 (f64* (f64-vec-ref p i) decay)))
+        (adamw-f64-loop p g m v (fx+ i 1) n b1 mb1 b2 mb2 bc1 sbc2 eps lr decay
+                        (f64-vec-set np i (f64- p1 delta)) (f64-vec-set nm i m1) (f64-vec-set nv i v1)))))
+
+  ;; Publishes the packed CPU parameter and moment results when all four inputs are dense.
+  (def- realize-packed-adamw ((p ten/Tensor) (g ten/Tensor) (m ten/Tensor) (v ten/Tensor) (sc AdamScalars)
+                              (np ten/Tensor) (nm ten/Tensor) (nv ten/Tensor))
+    -> (values ten/Tensor ten/Tensor ten/Tensor)
+    (let ((pv (packed-float p)) (gv (packed-float g)) (mv (packed-float m)) (vv (packed-float v))
+          (n (ten/tensor-numel p)))
+      (cond
+        ((fx= n 0) (values np nm nv))
+        ((and (f32-vecp pv) (f32-vecp gv) (f32-vecp mv) (f32-vecp vv))
+         (bind (out mo vo)
+           (adamw-f32-loop pv gv mv vv 0 n
+             (f32-round (f64-vec-ref sc 0)) (f32-round (f64-vec-ref sc 1))
+             (f32-round (f64-vec-ref sc 2)) (f32-round (f64-vec-ref sc 3))
+             (f32-round (f64-vec-ref sc 4)) (f32-round (f64sqrt (f32-round (f64-vec-ref sc 5))))
+             (f32-round (f64-vec-ref sc 6)) (f32-round (f64-vec-ref sc 7)) (f32-round (f64-vec-ref sc 8))
+             (f32-vec-make n 0.0) (f32-vec-make n 0.0) (f32-vec-make n 0.0))
+           (values (with-packed-float np out) (with-packed-float nm mo) (with-packed-float nv vo))))
+        ((and (f64-vecp pv) (f64-vecp gv) (f64-vecp mv) (f64-vecp vv))
+         (bind (out mo vo)
+           (adamw-f64-loop pv gv mv vv 0 n (f64-vec-ref sc 0) (f64-vec-ref sc 1)
+             (f64-vec-ref sc 2) (f64-vec-ref sc 3) (f64-vec-ref sc 4) (f64sqrt (f64-vec-ref sc 5))
+             (f64-vec-ref sc 6) (f64-vec-ref sc 7) (f64-vec-ref sc 8)
+             (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0))
+           (values (with-packed-float np out) (with-packed-float nm mo) (with-packed-float nv vo))))
+        (t (values np nm nv)))))
+
   ;; Updates a leaf with cached hyperparameters, retaining per-op rounding and bias-correction order.
   (def- adamw-leaf ((p ten/Tensor) (g ten/Tensor) (m ten/Tensor) (v ten/Tensor) (sc AdamScalars) (cache any)) -> AdamWalkRes
     (let* ((ag (adam-grad p g))
@@ -597,7 +906,8 @@
                (new-p (if (and fuse (f32-adam-param-scalars-p sc))
                         (fuse-adam-param updated p1 m1 v1 sc "")
                         updated)))
-          (adam-walk-id (make-adamwalkres (cast-if-needed-impl new-p (ten/tensor-dtype p) "") m1 v1 cache1) ""))
+          (bind (np nm nv) (realize-packed-adamw p1 ag m0 v0 sc new-p m1 v1)
+            (adam-walk-id (make-adamwalkres (cast-if-needed-impl np (ten/tensor-dtype p) "") nm nv cache1) "")))
         (adamw-leaf-fallback p ag m0 v0 dt sc cache ""))))
 
   ;; Validates and pushes reversed map entries onto the AdamW worklist.
@@ -757,6 +1067,36 @@
 
   ;; Gradient norm and clipping
 
+  ;; Carries the graph coefficient and its f64 value when already known.
+  (struct ClipScale
+    (tensor ten/Tensor)
+    (value (? f64)))
+
+  ;; Multiplies by the f64 coefficient and narrows once, as the clip graph does.
+  ;; @opt-hot
+  (def- clip-f32-loop ((g f32-vec) (coef f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n)
+      out
+      (clip-f32-loop g coef (fx+ i 1) n (f32-vec-set out i (f64* (f32-vec-ref g i) coef)))))
+
+  ;; Applies the same f64 coefficient without materializing a broadcast buffer.
+  ;; @opt-hot
+  (def- clip-f64-loop ((g f64-vec) (coef f64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (clip-f64-loop g coef (fx+ i 1) n (f64-vec-set out i (f64* (f64-vec-ref g i) coef)))))
+
+  ;; Attaches an independent dense result when the coefficient and source are both available.
+  (def- realize-packed-clip ((out ten/Tensor) (src ten/Tensor) (coef (? f64))) -> ten/Tensor
+    (if (null coef)
+      out
+      (let ((buf (packed-float src)) (n (ten/tensor-numel src)))
+        (cond
+          ((fx= n 0) out)
+          ((f32-vecp buf) (with-packed-float out (clip-f32-loop buf coef 0 n (f32-vec-make n 0.0))))
+          ((f64-vecp buf) (with-packed-float out (clip-f64-loop buf coef 0 n (f64-vec-make n 0.0))))
+          (t out)))))
+
   ;; Return bundle for path-free gradient scaling threading pre-widened leaves and expanded-coef cache.
   (struct ClipWalkRes
     (tree any)
@@ -764,7 +1104,7 @@
     (cache any))
 
   ;; Explicit-stack PyTree gradient clipper (strictly O(1) call stack on Wasm32 --wasm-no-tail-call).
-  (def- clip-walk-step ((mode sym) (cur any) (frames (list any)) (coef ten/Tensor)
+  (def- clip-walk-step ((mode sym) (cur any) (frames (list any)) (scale ClipScale)
                         (use-wgs bool) (wgs (list ten/Tensor)) (cache any)) -> ClipWalkRes
     (cond
       ((eq mode 'down)
@@ -779,30 +1119,32 @@
                       (error "global-grad-norm: gradients must have floating-point dtype"))))
                  (wgs1 (if use-wgs (cdr wgs) wgs))
                  (sh (ten/tensor-shape cur))
-                 (cr (get-expanded-scalar coef sh cache))
+                 (cr (get-expanded-scalar (clipscale-tensor scale) sh cache))
                  ;; Keep empty views in the graph too; the output must not alias a donated leaf.
-                 (scaled (bin-op-impl 'mul 'f64 sh wg (car cr) "")))
-            (clip-walk-step 'up (cast-if-needed-impl scaled (ten/tensor-dtype cur) "") frames coef use-wgs wgs1 (cdr cr))))
-         ((null cur) (clip-walk-step 'up nil frames coef use-wgs wgs cache))
+                 (scaled (bin-op-impl 'mul 'f64 sh wg (car cr) ""))
+                 (out (cast-if-needed-impl scaled (ten/tensor-dtype cur) ""))
+                 (packed (realize-packed-clip out cur (clipscale-value scale))))
+            (clip-walk-step 'up packed frames scale use-wgs wgs1 (cdr cr))))
+         ((null cur) (clip-walk-step 'up nil frames scale use-wgs wgs cache))
          ((mapp cur)
           (let ((ks (clip-map-keys cur)))
             (if (null ks)
-              (clip-walk-step 'up (make-map) frames coef use-wgs wgs cache)
+              (clip-walk-step 'up (make-map) frames scale use-wgs wgs cache)
               (clip-walk-step 'down (get cur (car ks))
                               (cons (list 'map (car ks) (cdr ks) cur (make-map)) frames)
-                              coef use-wgs wgs cache))))
+                              scale use-wgs wgs cache))))
          ((vecp cur)
           (let ((n (len cur)))
             (if (fx<= n 0)
-              (clip-walk-step 'up (vec) frames coef use-wgs wgs cache)
+              (clip-walk-step 'up (vec) frames scale use-wgs wgs cache)
               (clip-walk-step 'down (at cur 0)
                               (cons (list 'vec 1 n cur nil) frames)
-                              coef use-wgs wgs cache))))
+                              scale use-wgs wgs cache))))
          ((pairp cur)
           (if (_iu/proper-list-p cur)
-            (clip-walk-step 'down (car cur) (cons (list 'list (cdr cur) nil) frames) coef use-wgs wgs cache)
-            (clip-walk-step 'down (car cur) (cons (list 'pair-l (cdr cur)) frames) coef use-wgs wgs cache)))
-         (t (clip-walk-step 'up cur frames coef use-wgs wgs cache))))
+            (clip-walk-step 'down (car cur) (cons (list 'list (cdr cur) nil) frames) scale use-wgs wgs cache)
+            (clip-walk-step 'down (car cur) (cons (list 'pair-l (cdr cur)) frames) scale use-wgs wgs cache)))
+         (t (clip-walk-step 'up cur frames scale use-wgs wgs cache))))
       ((null frames) (make-clipwalkres cur wgs cache))
       (t
        (let* ((fr (car frames))
@@ -812,25 +1154,35 @@
            ((eq tag 'map)
             (let* ((k (nth 1 fr)) (rks (nth 2 fr)) (orig (nth 3 fr)) (acc1 (put (nth 4 fr) k cur)))
               (if (null rks)
-                (clip-walk-step 'up acc1 rest-fr coef use-wgs wgs cache)
+                (clip-walk-step 'up acc1 rest-fr scale use-wgs wgs cache)
                 (clip-walk-step 'down (get orig (car rks))
                                 (cons (list 'map (car rks) (cdr rks) orig acc1) rest-fr)
-                                coef use-wgs wgs cache))))
+                                scale use-wgs wgs cache))))
            ((eq tag 'vec)
             (let* ((i (nth 1 fr)) (n (nth 2 fr)) (orig (nth 3 fr)) (acc1 (cons cur (nth 4 fr))))
               (if (fx>= i n)
-                (clip-walk-step 'up (apply vec (reverse acc1)) rest-fr coef use-wgs wgs cache)
+                (clip-walk-step 'up (apply vec (reverse acc1)) rest-fr scale use-wgs wgs cache)
                 (clip-walk-step 'down (at orig i)
                                 (cons (list 'vec (fx+ i 1) n orig acc1) rest-fr)
-                                coef use-wgs wgs cache))))
+                                scale use-wgs wgs cache))))
            ((eq tag 'list)
             (let* ((rxs (nth 1 fr)) (acc1 (cons cur (nth 2 fr))))
               (if (null rxs)
-                (clip-walk-step 'up (reverse acc1) rest-fr coef use-wgs wgs cache)
-                (clip-walk-step 'down (car rxs) (cons (list 'list (cdr rxs) acc1) rest-fr) coef use-wgs wgs cache))))
+                (clip-walk-step 'up (reverse acc1) rest-fr scale use-wgs wgs cache)
+                (clip-walk-step 'down (car rxs) (cons (list 'list (cdr rxs) acc1) rest-fr) scale use-wgs wgs cache))))
            ((eq tag 'pair-l)
-            (clip-walk-step 'down (nth 1 fr) (cons (list 'pair-r cur) rest-fr) coef use-wgs wgs cache))
-           (t (clip-walk-step 'up (cons (nth 1 fr) cur) rest-fr coef use-wgs wgs cache)))))))
+            (clip-walk-step 'down (nth 1 fr) (cons (list 'pair-r cur) rest-fr) scale use-wgs wgs cache))
+           (t (clip-walk-step 'up (cons (nth 1 fr) cur) rest-fr scale use-wgs wgs cache)))))))
+
+  ;; Computes the clip coefficient immediately when the norm is already a packed scalar.
+  (def- packed-clip-coef ((total-norm ten/Tensor) (max-norm f64)) -> (? f64)
+    (if (not (num/f64-finite-p max-norm))
+      1.0
+      (let* ((buf (packed-float total-norm))
+             (value (cond ((f64-vecp buf) (f64-vec-ref buf 0))
+                          ((f32-vecp buf) (f32-vec-ref buf 0))
+                          (t nil))))
+        (if (null value) nil (num/f64-min-nan 1.0 (f64/ max-norm (f64+ value 1e-6)))))))
 
   ;; Computes the f64 clip coefficient and scales every gradient leaf before narrowing back to its dtype.
   (def- scale-grad-tree-core ((grads any) (total-norm ten/Tensor) (max-norm f64)
@@ -845,18 +1197,19 @@
              (coef (if (num/f64-finite-p max-norm)
                      (bin-op-impl 'min 'f64 '() one-t
                                   (bin-op-impl 'div 'f64 '() max-t (bin-op-impl 'add 'f64 '() norm eps-t "") "") "")
-                     one-t)))
-        (clipwalkres-tree (clip-walk-step 'down grads nil coef use-wgs wgs (map))))))
+                     one-t))
+             (scale (make-clipscale coef (packed-clip-coef total-norm max-norm))))
+        (clipwalkres-tree (clip-walk-step 'down grads nil scale use-wgs wgs (map))))))
 
   ;; Computes a stable global L2 norm; returns f64 if any leaf is f64, otherwise f32.
   (def global-grad-norm ((grads any)) -> ten/Tensor
-    (let* ((col (collect-wide-work (list grads) nil nil))
+    (let* ((col (collect-grad-work (list grads) nil nil))
            (has-f64 (car col))
-           (wgs (reverse (cdr col)))
+           (wgs (widen-grad-leaves (cdr col) nil))
            (dt (if has-f64 'f64 'f32)))
       (if (null wgs)
         (ten/tensor-full '() dt 0.0)
-        (cast-if-needed-impl (wide-norm-from-wgs wgs has-f64) dt ""))))
+        (cast-if-needed-impl (realize-packed-norm (wide-norm-from-wgs wgs has-f64) (cdr col) has-f64) dt ""))))
 
   ;; Clips using a supplied floating-point scalar L2 norm and returns (clipped . total-norm).
   (def clip-grad-norm-with-total ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> (pair any ten/Tensor)
@@ -866,9 +1219,9 @@
 
   ;; Clips all leaves using the global L2 norm before rounding it to its public dtype.
   (def clip-grad-norm ((grads any) (max-norm f64)) -> (pair any ten/Tensor)
-    (let* ((col (collect-wide-work (list grads) nil nil))
+    (let* ((col (collect-grad-work (list grads) nil nil))
            (has-f64 (car col))
-           (wgs (reverse (cdr col)))
+           (wgs (widen-grad-leaves (cdr col) nil))
            (dt (if has-f64 'f64 'f32))
-           (norm (wide-norm-from-wgs wgs has-f64)))
+           (norm (realize-packed-norm (wide-norm-from-wgs wgs has-f64) (cdr col) has-f64)))
       (cons (scale-grad-tree-core grads norm max-norm t wgs) (cast-if-needed-impl norm dt "")))))
