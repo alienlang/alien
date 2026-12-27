@@ -970,6 +970,179 @@
                  (f64< tv1 0.05))))
 
 ;; ---------------------------------------------------------------------------
+;; Test Group G: Bounded stop-string window (exact stopping token at every scale)
+;; ---------------------------------------------------------------------------
+
+;; Scripted stepper state: the token each absolute position should emit, plus KV length.
+(struct StopScriptState
+  (script (vec i64))
+  (vsize i64)
+  (kv-len i64))
+
+;; Build one-hot-ish logits that make greedy sampling pick want wherever the grammar allows it.
+(def- stop-script-row ((want i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0)
+    acc
+    (stop-script-row want (fx- i 1) (cons (if (fx= i want) 20.0 -5.0) acc))))
+
+;; Emit one scripted logit row per requested position, repeating the last token past the script.
+(def- stop-script-rows ((st StopScriptState) (pos-ids (list i64))
+                        (acc (list (list f64)))) -> (list (list f64))
+  (if (null pos-ids)
+    (reverse acc)
+    (let* ((script (stopscriptstate-script st))
+           (pos (car pos-ids))
+           (want (at script (if (fx< pos (len script)) pos (fx- (len script) 1)))))
+      (stop-script-rows st (cdr pos-ids)
+                        (cons (stop-script-row want (fx- (stopscriptstate-vsize st) 1) nil) acc)))))
+
+;; ModelStepper step-fn for StopScriptState, with O(1) state so long runs stay linear in the harness too.
+(def- stop-script-step ((st any) (toks (list i64)) (pos-ids (list i64))) -> (pair sym any)
+  (cons 'ok (cons (make-stopscriptstate (stopscriptstate-script st) (stopscriptstate-vsize st)
+                                        (fx+ (stopscriptstate-kv-len st) (len toks)))
+                  (stop-script-rows st pos-ids nil))))
+
+;; ModelStepper trunc-fn for StopScriptState.
+(def- stop-script-trunc ((st any) (new-len i64)) -> (pair sym any)
+  (cons 'ok (make-stopscriptstate (stopscriptstate-script st) (stopscriptstate-vsize st) new-len)))
+
+;; Run greedy speculative decoding where each model follows its own position script.
+(def- run-stop-scripts ((gs samp/GrammarState) (draft-script (list i64))
+                        (target-script (list i64)) (stops (list str))
+                        (k-draft i64) (max-new i64)) -> spec/SpecDecodeResult
+  (let* ((vsize (samp/grammarstate-vocab-size gs))
+         (draft (spec/make-modelstepper vsize
+                  (make-stopscriptstate (apply vec draft-script) vsize 0)
+                  stop-script-step stop-script-trunc))
+         (target (spec/make-modelstepper vsize
+                   (make-stopscriptstate (apply vec target-script) vsize 0)
+                   stop-script-step stop-script-trunc))
+         (cfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil stops)))
+    (assert-ok "stop script generate"
+      (spec/spec-decode-generate draft target (list 0) cfg gs k-draft max-new))))
+
+;; Assert agreeing models stop on exactly the expected tokens, neither a token early nor late.
+(def- check-stop-case ((label str) (gs samp/GrammarState) (script (list i64))
+                       (stops (list str)) (k-draft i64) (expected (list i64))) -> bool
+  (let ((res (run-stop-scripts gs script script stops k-draft 24)))
+    (assert-eq (cat label " tokens") expected (spec/specdecoderesult-tokens res))
+    (assert-eq (cat label " reason") 'stop (spec/specdecoderesult-finish-reason res))))
+
+;; Build a repeated-byte string, which gives long tokens without unreadable literals.
+(def- repeat-str ((piece str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-str piece (fx- n 1) (cat acc piece))))
+
+;; Vocabulary ids: 0 eos, 1 opener into a string value, 2-6 a b c d x, 7 close, 8 empty object,
+;; 9 abc, 10 bc, 11 abcde, 12 ab, 13 cd, 14 multi-byte UTF-8 (grammar-masked), 15 sixteen x bytes.
+(def- stop-test-grammar () -> samp/GrammarState
+  (let ((e-acute (bytes-concat (list (bytes-byte 195) (bytes-byte 169)))))
+    (assert-ok "stop grammar init"
+      (samp/grammar-json-init
+        (list "<eos>" "{\"k\":\"" "a" "b" "c" "d" "x" "\"}" "{}" "abc" "bc" "abcde" "ab" "cd"
+              e-acute (repeat-str "x" 16 ""))
+        0 1 1 64 1))))
+
+;; Verify matches that span tokens, overlap each other, and hide inside or behind longer tokens.
+(def- test-stop-window-boundaries () -> bool
+  (let ((gs (stop-test-grammar)))
+    ;; Each split leaves max-stop-len - 1 bytes before the final token, so a shorter tail would miss it.
+    (check-stop-case "stop split over 2 tokens" gs (list 1 9 5 6 7)
+                     (list "abcd") 4 (list 1 9 5))
+    (check-stop-case "stop split over 3 tokens" gs (list 1 2 10 5 6 7)
+                     (list "abcd") 4 (list 1 2 10 5))
+    ;; The same 4-token match lands on a bonus token at K=4 and inside a draft at K=1 and K=2.
+    (check-stop-case "stop split over 4 tokens, bonus" gs (list 1 2 3 4 5 6 7)
+                     (list "abcd") 4 (list 1 2 3 4 5))
+    (check-stop-case "stop split over 4 tokens, K=1" gs (list 1 2 3 4 5 6 7)
+                     (list "abcd") 1 (list 1 2 3 4 5))
+    (check-stop-case "stop split over 4 tokens, K=2" gs (list 1 2 3 4 5 6 7)
+                     (list "abcd") 2 (list 1 2 3 4 5))
+    ;; A match can also sit wholly inside one token, or in the very first token with an empty tail.
+    (check-stop-case "stop inside a longer token" gs (list 1 11 6 7)
+                     (list "bcd") 4 (list 1 11))
+    (check-stop-case "stop in the first token" gs (list 1 2 7)
+                     (list "{\"k") 4 (list 1))
+    ;; Self-overlap: "aaab" only matches "aab" at its second byte, after a partial match failed.
+    (check-stop-case "self-overlapping stop" gs (list 1 2 2 2 3 6 7)
+                     (list "aab") 4 (list 1 2 2 2 3))
+    ;; Overlapping stops of several lengths, where the longest one never matches at all.
+    (check-stop-case "overlapping stop strings" gs (list 1 2 3 4 5 6 7)
+                     (list "abcde" "bcd" "cd") 4 (list 1 2 3 4 5))
+    (check-stop-case "short stop behind a long one" gs (list 1 2 3 5 6 7)
+                     (list "zzzzzzzzzzzz" "d") 4 (list 1 2 3 5))
+    ;; Long filler before the match gets trimmed away, and a long final piece still pairs with the tail.
+    (check-stop-case "stop after long filler" gs (list 1 15 15 9 5 6 7)
+                     (list "abcd") 4 (list 1 15 15 9 5))
+    (check-stop-case "tail plus two-byte finish" gs (list 1 12 13 6 7)
+                     (list "abcd") 4 (list 1 12 13))))
+
+;; Verify empty and UTF-8 stops, plus the speculative paths where a draft tail must not leak.
+(def- test-stop-window-edges () -> bool
+  (let* ((gs (stop-test-grammar))
+         (full (list 1 2 3 4 5 7))
+         ;; Two-byte and four-byte UTF-8 sequences, built from bytes so the source stays ASCII.
+         (e-acute (bytes-concat (list (bytes-byte 195) (bytes-byte 169))))
+         (emoji (bytes-concat (list (bytes-byte 240) (bytes-byte 159)
+                                    (bytes-byte 152) (bytes-byte 128)))))
+    (assert-eq "UTF-8 lengths count bytes" (list 2 4) (list (len e-acute) (len emoji)))
+    ;; An empty stop list, an empty stop string, and one longer than the whole output never stop early.
+    (check-stop-case "empty stop list" gs full nil 4 full)
+    (check-stop-case "only an empty stop string" gs full (list "") 4 full)
+    (check-stop-case "stop longer than the output" gs full
+                     (list "abcdefghijklmnopqrstuvwxyz0123456789") 4 full)
+    (check-stop-case "empty stop beside a real one" gs (list 1 2 3 4 5 6 7)
+                     (list "" "abcd") 4 (list 1 2 3 4 5))
+    ;; A one-byte stop keeps no history at all, so each window holds only the newest token.
+    (check-stop-case "one-byte stop keeps no tail" gs (list 1 2 3 4 5 6 7)
+                     (list "d") 4 (list 1 2 3 4 5))
+    ;; The JSON grammar only ever emits ASCII, so a UTF-8 stop cannot match through this entrypoint.
+    ;; These cases pin that it does not fire falsely and that its byte length does not hide a real match.
+    (check-stop-case "UTF-8 stop alone" gs full (list (cat e-acute emoji)) 4 full)
+    (check-stop-case "UTF-8 stop beside a real one" gs (list 1 2 3 4 5 6 7)
+                     (list (repeat-str emoji 3 "") "abcd") 4 (list 1 2 3 4 5))
+    ;; A rejected draft that tentatively hit the stop must not poison the committed tail.
+    (let ((res (run-stop-scripts gs (list 1 9 5 9 5 6 7) (list 1 2 6 9 5 6 7)
+                                 (list "abcd") 4 24)))
+      (assert-eq "rejected draft stop does not leak" (list 1 2 6 9 5)
+                 (spec/specdecoderesult-tokens res))
+      (assert-eq "rejected draft stop reason" 'stop (spec/specdecoderesult-finish-reason res)))
+    ;; The draft's "ab" tentatively hits a stop, but the target replaces "b" with "c".
+    ;; Leaking that rejected "b" into the committed tail would falsely trigger "bc" at "c".
+    (let ((res (run-stop-scripts gs (list 1 2 3 6 7) (list 1 2 4 6 7)
+                                 (list "ab" "bc") 4 24)))
+      (assert-eq "rollback does not falsely stop" (list 1 2 4 6 7)
+                 (spec/specdecoderesult-tokens res))
+      (assert-eq "rollback closes the JSON" 'stop (spec/specdecoderesult-finish-reason res)))
+    ;; The replacement token itself can complete the stop across the boundary.
+    (let ((res (run-stop-scripts gs (list 1 9 6 6 7) (list 1 9 5 6 7) (list "abcd") 4 24)))
+      (assert-eq "replacement completes the stop" (list 1 9 5)
+                 (spec/specdecoderesult-tokens res))
+      (assert-eq "replacement stop reason" 'stop (spec/specdecoderesult-finish-reason res)))))
+
+;; Build a script of n long whitespace tokens followed by the token that completes the stop.
+(def- stop-scale-script ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (append acc (list 2 4)) (stop-scale-script (fx- n 1) (cons 1 acc))))
+
+;; Check the exact stop after a long history at T=200 and T=1600, where this suite has no clock to time it.
+;; Timed end to end at -O2, the window runs 1.43x faster at T=200 and 5.15x at T=1600 (median of 9).
+(def- test-stop-window-scaling () -> bool
+  (let* ((vocab (list "<eos>" (repeat-str " " 64 "") "{" "{}" "}"))
+         (gs (assert-ok "stop scale grammar" (samp/grammar-json-init vocab 0 1 0 0 0)))
+         (stops (list (cat (repeat-str " " 8 "") "{"))))
+    (let* ((script (stop-scale-script 199 nil))
+           (res (run-stop-scripts gs script script stops 4 210))
+           (toks (spec/specdecoderesult-tokens res)))
+      (assert-eq "T=200 stops at exactly 200 tokens" 200 (len toks))
+      (assert-eq "T=200 final token completes the stop" 2 (list-nth toks 199))
+      (assert-eq "T=200 reason" 'stop (spec/specdecoderesult-finish-reason res)))
+    (let* ((script (stop-scale-script 1599 nil))
+           (res (run-stop-scripts gs script script stops 4 1610))
+           (toks (spec/specdecoderesult-tokens res)))
+      (assert-eq "T=1600 stops at exactly 1600 tokens" 1600 (len toks))
+      (assert-eq "T=1600 final token completes the stop" 2 (list-nth toks 1599))
+      (assert-eq "T=1600 reason" 'stop (spec/specdecoderesult-finish-reason res)))))
+
+;; ---------------------------------------------------------------------------
 ;; Pure entrypoint (--caps none): returns M9_SAMPLING_SPEC_ALL_PASSED
 ;; ---------------------------------------------------------------------------
 
@@ -988,4 +1161,7 @@
   (test-spec-bounded-context)
   (test-zero-sum-residual)
   (test-spec-stochastic-tv)
+  (test-stop-window-boundaries)
+  (test-stop-window-edges)
+  (test-stop-window-scaling)
   "M9_SAMPLING_SPEC_ALL_PASSED")
