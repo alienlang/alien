@@ -277,6 +277,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   the parser or the generic `+`, `-` and `*` helpers.
 - `alien-run` also refuses scripts that hold only `defstruct`, `newtype`, `trait` or `impl` declarations and helper functions.
   They exited 0 without running anything.
+- The native Windows host tools have a [Wine parity suite](multi-target.md#native-windows-x64-host-build)
+  for formatting, compilation, and script execution. It checks the package manifest and current build inputs
+  before reusing any Windows binaries.
 - **Native Windows host CI:** a manual and `win-host-live-*` workflow cross-builds the Windows tools, verifies their manifest, and runs a 43-check suite against the real tools on hosted Windows. It links the tools and their programs with both MSVC `link.exe` and `lld-link.exe`. The tools themselves still have no real-Windows result until that workflow runs.
 - **Native Windows x64 tools:** `make windows-host` cross-builds `alien.exe`, `alien-run.exe`, `alien-fmt.exe` and
   `alien-compiler.exe`. They have run only under Wine 11.22. There the native compiler wrote the same objects as the cross

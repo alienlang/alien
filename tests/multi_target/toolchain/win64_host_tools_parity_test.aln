@@ -1,0 +1,762 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/toolchain/win64_host_tools_parity_test.aln -- differential parity tests for native Windows x64 host tools
+;;; Runs the real native Win64 binaries (alien-fmt.exe, alien.exe, alien-compiler.exe, alien-run.exe) under Wine against
+;;; the native Linux host tools on identical workspaces and asserts byte-for-byte / semantic parity.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_host_tools_parity_test.aln [--no-skip]
+;;; Env:
+;;;   ALIEN_REPO              Checkout root (default: working directory)
+;;;   ALIEN_WINE              Wine executable or wrapper script (default: wine on PATH)
+;;;   WINESERVER              Wine server for a wrapper without one beside it (default: wineserver on PATH)
+;;;   ALIEN_WINDOWS_HOST_DIR  Installed Windows host root holding bin/*.exe and lib/ (default: <repo>/build/windows-host/alien)
+;;;   ALIEN_LLD_LINK          Host lld-link executable (builds a fresh package if needed)
+;;;   ALIEN_WIN_LIBS          Directory holding kernel32.lib, ws2_32.lib, bcrypt.lib (and synchronization.lib for --acr)
+;;;   ALIEN_WIN_LLD_LINK      Windows PE lld-link.exe runnable under Wine (enables end-to-end alien-run.exe and --link-exe)
+;;;   ALIEN_WIN_LLD_PATH      Extra Wine executable search path for ALIEN_WIN_LLD_LINK
+;;;   ALIEN_NO_SKIP           Set to 1 to fail if any cases skip. Hosted CI (CI=true) sets it for every suite but has no Wine,
+;;;                           so there a missing Wine stays a visible skip. --no-skip always counts
+
+(import sh :as sh)
+(import str :as s)
+
+;; Runtime harness configuration for Wine and native Linux differential runs.
+(struct Env
+  (repo str)
+  (wine str)
+  (dir str)
+  (env (list (pair str str)))
+  (pkg str)
+  (wpath str))
+
+;; Print one test check result and return 0 on pass or 1 on failure.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (print (if ok (cat "  [PASS] " label) (cat "  [FAIL] " label ": " (s/trim detail))))
+  (if ok 0 1))
+
+;; Combined stdout and stderr of a command result vector `#(rc out err)`.
+(def- out-of ((r (vec any))) -> str
+  (cat (at r 1) (at r 2)))
+
+;; Replace `/` with `\` for native Windows path arguments.
+(def- to-win-path ((p str)) -> str
+  (s/replace-all p "/" "\\"))
+
+;; Run a Windows binary under Wine from `cwd` (empty means drive T: root), capturing stdout/stderr via files.
+(def- win-in ((e Env) (cwd str) (extra (list (pair str str))) (args (list str)) (stdin str)) -> (vec any) (!fs-ro !exec)
+  (let* ((wd (if (equal cwd "") (env-dir e) cwd))
+         (out (cat (env-dir e) "/_w_out.txt"))
+         (err (cat (env-dir e) "/_w_err.txt"))
+         (r (sh/exec-in-dir wd (append (env-env e) extra)
+              (append (list "/bin/sh" "-c" "o=$1 e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"" "_" out err (env-wine e)) args)
+              stdin)))
+    (vec (at r 0) (read-file out) (read-file err))))
+
+;; Run one installed Windows host tool (`alien-fmt`, `alien`, `alien-compiler`, `alien-run`) on drive P:.
+(def- win-tool ((e Env) (extra (list (pair str str))) (name str) (args (list str)) (stdin str)) -> (vec any) (!fs-ro !exec)
+  (win-in e "" extra (cons (cat "P:\\bin\\" name ".exe") args) stdin))
+
+;; Run a native Linux host tool from `<repo>/build/<name>`.
+(def- lin-tool ((e Env) (name str) (args (list str)) (stdin str)) -> (vec any) !exec
+  (sh/exec-cmd (cons (cat (env-repo e) "/build/" name) args) stdin))
+
+;; Report one skipped case or group and count it toward strict mode.
+(def- skip ((label str) (reason str)) -> i64 !io
+  (print (cat "  [SKIP] " label ": " reason))
+  1)
+
+;; Sweep every test workspace after the final case, including the external Z: workspace.
+(def- check-leftovers ((tmp str) (zdir str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "find" tmp) (if (equal zdir "") nil (list zdir))
+                               (list "-type" "d" "-name" ".alien-*" "-print")) "")))
+    (check "no leftover .alien-* stage directories"
+      (and (fx= (at r 0) 0) (equal (at r 1) "")) (out-of r))))
+
+;; True if the string contains a byte outside ASCII.
+(def- non-ascii-p ((text str) (i i64)) -> bool
+  (and (fx< i (len text))
+       (or (fx>= (byte text i) 128) (non-ascii-p text (fx+ i 1)))))
+
+;; Build a UTF-8 fixture using decimal bytes to keep this test source ASCII.
+(def- unicode-name () -> str
+  (cat "caf" (bytes-byte 195) (bytes-byte 169) "_"
+       (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)
+       (bytes-byte 230) (bytes-byte 156) (bytes-byte 172)
+       (bytes-byte 232) (bytes-byte 170) (bytes-byte 158)))
+
+;; Keep fixture generation and host arguments on the same relative paths.
+(def- fmt-unicode-rel () -> str (cat "fmt/dir with spaces/" (unicode-name) ".aln"))
+(def- work-unicode-cwd () -> str (cat "work/dir with spaces " (unicode-name)))
+(def- work-unicode-script () -> str (cat (work-unicode-cwd) "/app.aln"))
+(def- work-unicode-temp () -> str (cat "work/tmp " (unicode-name)))
+
+;; Verify the stock libraries needed to cross-link Windows executables.
+(def- import-libs-p ((libs str)) -> bool !fs-ro
+  (and (not (equal libs ""))
+       (sh/file-p (cat libs "/kernel32.lib"))
+       (sh/file-p (cat libs "/ws2_32.lib"))
+       (sh/file-p (cat libs "/bcrypt.lib"))))
+
+;; Check whether a directory contains all four native Windows host executables.
+(def- full-host-p ((pkg str)) -> bool !fs-ro
+  (and (sh/file-p (cat pkg "/bin/alien.exe"))
+       (sh/file-p (cat pkg "/bin/alien-compiler.exe"))
+       (sh/file-p (cat pkg "/bin/alien-fmt.exe"))
+       (sh/file-p (cat pkg "/bin/alien-run.exe"))))
+
+;; Absolute form of a path from the environment, because the children run in other directories. Links stay, and "" stays "".
+(def- host-path ((path str)) -> str !fs-ro (or (sh/abs-path path) path))
+
+;; Absolute path of a program given as a path or as a bare name on PATH, or "".
+(def- host-program ((name str)) -> str (!fs-ro !exec)
+  (if (s/contains name "/") (host-path name) (or (sh/which name) "")))
+
+;; Wine's server: beside the resolved Wine or, when that is a wrapper script, from WINESERVER or PATH. "" if there is none.
+(def- find-wineserver ((wine str)) -> str (!fs-ro !exec)
+  (let ((beside (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver"))
+        (named (host-program (sh/getenv-or "WINESERVER" "wineserver"))))
+    (cond ((sh/exec-p beside) beside) ((sh/exec-p named) named) (t ""))))
+
+;; Call the packager from the checkout that owns the build inputs.
+(def- prepare-host ((repo str) (out str) (args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-in-dir repo
+    (list (cons "ALIEN_LLD_LINK" (host-program (sh/getenv-or "ALIEN_LLD_LINK" "")))
+          (cons "ALIEN_WIN_LIBS" (host-path (sh/getenv-or "ALIEN_WIN_LIBS" ""))))
+    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib")
+                  (cat repo "/tools/scripts/prepare_windows_host.aln") "--" "--out" out)
+            args)
+    ""))
+
+;; Reuse only an intact package whose manifest and inputs match this checkout.
+(def- fresh-host-p ((repo str) (pkg str)) -> bool (!io !fs-ro !exec)
+  (and (full-host-p pkg)
+       (equal (sh/realpath pkg) (sh/realpath (cat (sh/dirname pkg) "/alien")))
+       (let ((r (prepare-host repo (sh/dirname pkg) (list "--check-package"))))
+         (if (fx= (at r 0) 0) t
+           (progn (print (cat "  Windows host package will be ignored: " (s/trim (out-of r)))) nil)))))
+
+;; Cross-build into the test's private workspace, keeping any pre-existing package intact.
+(def- build-host ((repo str) (lld str) (libs str) (tmp str)) -> str (!io !fs-ro !exec)
+  (let* ((out (cat tmp "/windows-host"))
+         (r (prepare-host repo out (list "--linker" lld "--lib-path" libs))))
+    (if (fx= (at r 0) 0) (cat out "/alien")
+      (error (cat "failed to build a fresh Windows host package: " (out-of r))))))
+
+;; Check whether `/var/tmp` shares `/` device (no mount point crossing for Wine Z:\) and is writable.
+(def- same-root-dev-p ((dir str)) -> bool !exec
+  (let* ((a (sh/exec-cmd (list "stat" "-c" "%d" "/") ""))
+         (b (sh/exec-cmd (list "stat" "-c" "%d" dir) "")))
+    (and (fx= (at a 0) 0) (fx= (at b 0) 0) (equal (s/trim (at a 1)) (s/trim (at b 1))))))
+
+;; True when stderr contains no LispError or Backtrace lines.
+(def- clean-err-p ((err str)) -> bool
+  (and (not (s/contains err "LispError")) (not (s/contains err "Backtrace:"))))
+
+;;; Group 1: alien-fmt.exe differential parity -----------------------------------------------------------------
+
+;; Build a >70 KiB CRLF source file that exercises the large-file fast path in `xaf-format-source`.
+(def- big-crlf-loop ((i i64) (acc (list str))) -> str
+  (if (fx> i 1550)
+    (bytes-concat (reverse (cons "(def dirty-tail (x)\r\n (let ((a 1))\r\n  (let ((b 2))\r\n   (+ a b))))\r\n" acc)))
+    (let ((s-i (str i)))
+      (big-crlf-loop (fx+ i 1) (cons (cat "(def fn-" s-i " ((x i64)) -> i64\r\n  (fx+ x " s-i "))\r\n") acc)))))
+
+;; Populate fixtures for `alien-fmt.exe` differential parity checks.
+(def- seed-fmt-fixtures ((dir str)) -> any (!fs !exec)
+  (let ((u-dir (cat dir "/fmt/dir with spaces")))
+    (sh/mkdir-p u-dir)
+    (write-file (cat dir "/fmt/clean.aln") "(def f ((x i64)) -> i64\n  (fx+ x 1))\n")
+    (write-file (cat dir "/fmt/dirty.aln") "(def f (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (write-file (cat dir "/fmt/crlf_dirty.aln") "(def f (x)\r\n (let ((a 1))\r\n  (let ((b 2))\r\n   (+ a b))))\r\n")
+    (write-file (cat dir "/fmt/crlf_clean.aln") "(def f (x)\r\n  (let* ((a 1)\r\n         (b 2))\r\n    (+ a b)))\r\n")
+    (write-file (cat dir "/fmt/crlf_mix.aln")
+      "#!/usr/bin/env alien-run\r\n;; header\r\n(def clean ((x i64)) -> i64\r\n  (+ x 1)) ; ok\r\n\r\n(def dirty (x)\r\n (let ((a 1))\r\n  (let ((b 2))\r\n   (+ a b))))\r\n\r\n(def ml ()\r\n  \"a\r\nb\")\r\n")
+    (write-file (cat dir "/fmt/crlf_reindent.aln")
+      "(def f (x)\r\n   (if (fx> x 0)\r\n     (let ((a 1))\r\n       (let ((b 2))\r\n         (list \"m1\r\nm2\"\r\n               (+ a b))))\r\n     0))\r\n")
+    (write-file (cat dir "/fmt/crlf_big.aln") (big-crlf-loop 1 nil))
+    (write-file (cat dir "/fmt/empty.aln") "")
+    (write-file (cat dir "/fmt/nonl.aln") "(def f () 1)")
+    (write-file (cat dir "/fmt/bad.aln") "(def broken (x\n")
+    (write-file (cat dir "/fmt/fold.aln")
+      "(import macros)\n(def f ((x i64)) -> i64\n  (if (fx> x 0) (fx+ x 1) nil))\n(def g ((a i64) (b i64)) -> i64\n  (list (+ (* a 7) 3) (+ (* b 7) 3) (+ (* a 7) 3)))\n(def h ((a i64) (b i64)) -> i64\n  (list (+ (* a 7) 3) (+ (* b 7) 3) (+ (* a 7) 3)))\n")
+    (write-file (cat dir "/" (fmt-unicode-rel))
+      "(def f (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (write-file (cat dir "/root_fmt.aln") "(def r (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (write-file (cat dir "/fmt/ro.aln") "(def ro (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (sh/exec-cmd (list "chmod" "444" (cat dir "/fmt/ro.aln")) "")
+    (write-file (cat dir "/fmt/hl_a.aln") "(def hl (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (sh/hardlink (cat dir "/fmt/hl_a.aln") (cat dir "/fmt/hl_b.aln"))
+    (write-file (cat dir "/fmt/sym_tgt.aln") "(def sym (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")
+    (sh/exec-cmd (list "ln" "-s" "sym_tgt.aln" (cat dir "/fmt/sym_lnk.aln")) "")
+    (sh/mkdir-p (cat dir "/fmt/real_junc"))
+    (write-file (cat dir "/fmt/real_junc/a.aln") "(def jn (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n")))
+
+;; Compare Linux `alien-fmt` and Win64 `alien-fmt.exe` stdout formatting byte-for-byte on one relative path.
+(def- cmp-fmt-stdout ((e Env) (label str) (flags (list str)) (rel str)) -> i64 (!io !fs-ro !exec)
+  (let* ((l (lin-tool e "alien-fmt" (append flags (list (cat (env-dir e) "/" rel))) ""))
+         (w (win-tool e nil "alien-fmt" (append flags (list (cat "T:\\" (to-win-path rel)))) "")))
+    (check label (and (fx= (at l 0) 0) (fx= (at w 0) 0) (equal (at l 1) (at w 1)) (equal (at l 2) (at w 2)))
+      (cat "rc=" (str (at l 0)) "/" (str (at w 0)) " err=" (at l 2) (at w 2)))))
+
+;; Run `alien-fmt.exe` stdout, CRLF, multi-file, and mode-flag parity checks.
+(def- check-fmt-stdout ((e Env)) -> i64 (!io !fs !exec)
+  (let* ((l-help (lin-tool e "alien-fmt" (list "--help") ""))
+         (w-help (win-tool e nil "alien-fmt" (list "--help") ""))
+         (l-none (lin-tool e "alien-fmt" nil ""))
+         (w-none (win-tool e nil "alien-fmt" nil ""))
+         (l-mul (lin-tool e "alien-fmt" (list (cat (env-dir e) "/fmt/nonl.aln") (cat (env-dir e) "/fmt/nonl.aln")) ""))
+         (w-mul (win-tool e nil "alien-fmt" (list "T:\\fmt\\nonl.aln" "T:\\fmt\\nonl.aln") ""))
+         (mix-w (win-tool e nil "alien-fmt" (list "T:\\fmt\\crlf_mix.aln") ""))
+         (_wm (write-file (cat (env-dir e) "/fmt/crlf_mix_out.aln") (at mix-w 1)))
+         (mix-id-l (lin-tool e "alien-fmt" (list "--check" (cat (env-dir e) "/fmt/crlf_mix_out.aln")) ""))
+         (mix-id-w (win-tool e nil "alien-fmt" (list "--check" "T:\\fmt\\crlf_mix_out.aln") "")))
+    (fx+ (check "alien-fmt --help byte-for-byte parity"
+           (and (fx= (at l-help 0) 0) (fx= (at w-help 0) 0) (equal (at l-help 1) (at w-help 1))) (out-of w-help))
+      (fx+ (check "alien-fmt no-args usage parity"
+             (and (fx= (at l-none 0) 0) (fx= (at w-none 0) 0) (equal (at l-none 1) (at w-none 1))) (out-of w-none))
+        (fx+ (cmp-fmt-stdout e "alien-fmt dirty LF stdout parity" nil "fmt/dirty.aln")
+          (fx+ (cmp-fmt-stdout e "alien-fmt empty file parity" nil "fmt/empty.aln")
+            (fx+ (check "alien-fmt multi-file no-trailing-newline parity"
+                   (and (fx= (at l-mul 0) 0) (fx= (at w-mul 0) 0) (equal (at l-mul 1) (at w-mul 1))) (out-of w-mul))
+              (fx+ (cmp-fmt-stdout e "alien-fmt CRLF dirty stdout parity" nil "fmt/crlf_dirty.aln")
+                (fx+ (cmp-fmt-stdout e "alien-fmt CRLF mixed shebang/comment/string parity" nil "fmt/crlf_mix.aln")
+                  (fx+ (check "alien-fmt CRLF mixed output is idempotent on both hosts"
+                         (and (fx= (at mix-id-l 0) 0) (fx= (at mix-id-w 0) 0)) (cat (out-of mix-id-l) (out-of mix-id-w)))
+                    (fx+ (cmp-fmt-stdout e "alien-fmt CRLF reindent shift parity" nil "fmt/crlf_reindent.aln")
+                      (fx+ (cmp-fmt-stdout e "alien-fmt large (>70 KiB) CRLF fast-path parity" nil "fmt/crlf_big.aln")
+                        (fx+ (cmp-fmt-stdout e "alien-fmt --no-letstar parity" (list "--no-letstar") "fmt/dirty.aln")
+                          (fx+ (cmp-fmt-stdout e "alien-fmt --fold-macros parity" (list "--fold-macros") "fmt/fold.aln")
+                            (fx+ (cmp-fmt-stdout e "alien-fmt --discover-macros parity"
+                                   (list "--discover-macros" "--discover-min-gain" "1") "fmt/fold.aln")
+                              (let ((rel (fmt-unicode-rel)))
+                                (if (and (non-ascii-p (cat (env-dir e) "/" rel) 0)
+                                         (non-ascii-p (cat "T:\\" (to-win-path rel)) 0))
+                                  (cmp-fmt-stdout e "alien-fmt spaces+UTF-8 path stdout parity" nil rel)
+                                  (check "alien-fmt spaces+UTF-8 path stdout parity" nil "ASCII fixture"))))))))))))))))))
+
+;; Require mklink and a Windows-side read through the link before testing refusal to rewrite it.
+(def- check-reparse-rewrite ((e Env) (kind str) (mkcmd str) (src str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let* ((before (read-file target))
+         (mk (win-in e "" nil (list "cmd" "/c" mkcmd) ""))
+         (label (cat "alien-fmt.exe -i refuses Windows " kind)))
+    (if (not (fx= (at mk 0) 0))
+      (check label nil (cat "mklink failed: " (out-of mk)))
+      (let ((seen (win-in e "" nil (list "cmd" "/c" (cat "type " src)) "")))
+        (if (not (and (fx= (at seen 0) 0) (equal (at seen 1) before)))
+          (check label nil (cat "cannot read through the new " kind ": " (out-of seen)))
+          (let ((r (win-tool e nil "alien-fmt" (list "-i" src) "")))
+            (check label
+              (and (fx= (at r 0) 1) (s/contains (at r 2) "refusing to format symlink or non-regular file in place")
+                   (equal (read-file target) before))
+              (out-of r))))))))
+
+;; Run `alien-fmt.exe --check` and `-i` atomic rewrite parity checks (including guards and leftovers).
+(def- check-fmt-check-and-inplace ((e Env)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (env-dir e))
+         (clean (cat dir "/fmt/clean.aln"))
+         (clean-before (read-file clean))
+         (l-unicode (cat dir "/" (fmt-unicode-rel)))
+         (w-unicode (cat "T:\\" (to-win-path (fmt-unicode-rel))))
+         (lc0 (lin-tool e "alien-fmt" (list "--check" (cat dir "/fmt/clean.aln")) ""))
+         (wc0 (win-tool e nil "alien-fmt" (list "--check" "T:\\fmt\\clean.aln") ""))
+         (lc1 (lin-tool e "alien-fmt" (list "--check" (cat dir "/fmt/dirty.aln")) ""))
+         (wc1 (win-tool e nil "alien-fmt" (list "--check" "T:\\fmt\\dirty.aln") ""))
+         (lcr (lin-tool e "alien-fmt" (list "--check" (cat dir "/fmt/crlf_clean.aln")) ""))
+         (wcr (win-tool e nil "alien-fmt" (list "--check" "T:\\fmt\\crlf_clean.aln") ""))
+         (want-u (at (lin-tool e "alien-fmt" (list l-unicode) "") 1))
+         (wi-u (win-tool e nil "alien-fmt" (list "-i" w-unicode) ""))
+         (want-r (at (lin-tool e "alien-fmt" (list (cat dir "/root_fmt.aln")) "") 1))
+         (wi-r (win-tool e nil "alien-fmt" (list "-i" "T:\\root_fmt.aln") ""))
+         (wi-c (win-tool e nil "alien-fmt" (list "-i" "T:\\fmt\\clean.aln") ""))
+         (ro-before (read-file (cat dir "/fmt/ro.aln")))
+         (l-ro (lin-tool e "alien-fmt" (list "-i" (cat dir "/fmt/ro.aln")) ""))
+         (w-ro (win-tool e nil "alien-fmt" (list "-i" "T:\\fmt\\ro.aln") ""))
+         (hl-before (read-file (cat dir "/fmt/hl_a.aln")))
+         (l-hl (lin-tool e "alien-fmt" (list "-i" (cat dir "/fmt/hl_a.aln")) ""))
+         (w-hl (win-tool e nil "alien-fmt" (list "-i" "T:\\fmt\\hl_a.aln") ""))
+         (sym-before (read-file (cat dir "/fmt/sym_tgt.aln")))
+         (sym-lnk (cat dir "/fmt/sym_lnk.aln"))
+         ;; Without the link the formatter would also fail, on a missing file.
+         (l-sym (if (and (sh/symlink-p sym-lnk) (equal (sh/read-file-or sym-lnk "") sym-before))
+                  (lin-tool e "alien-fmt" (list "-i" sym-lnk) "")
+                  (vec -1 "" "ln -s did not create a link to the fixture")))
+         (link (check-reparse-rewrite e "symlink" "mklink T:\\fmt\\win_sym.aln T:\\fmt\\sym_tgt.aln"
+                   "T:\\fmt\\win_sym.aln" (cat dir "/fmt/sym_tgt.aln")))
+         (junction (check-reparse-rewrite e "directory junction" "mklink /J T:\\fmt\\junc_dir T:\\fmt\\real_junc"
+                     "T:\\fmt\\junc_dir\\a.aln" (cat dir "/fmt/real_junc/a.aln"))))
+    (sh/exec-cmd (list "chmod" "644" (cat dir "/fmt/ro.aln")) "")
+    (fx+ (check "alien-fmt --check clean file exits 0 on both hosts"
+           (and (fx= (at lc0 0) 0) (fx= (at wc0 0) 0) (equal (at lc0 1) "") (equal (at wc0 1) "")) (out-of wc0))
+      (fx+ (check "alien-fmt --check dirty file exits 1 with [DIFF] on both hosts"
+             (and (fx= (at lc1 0) 1) (fx= (at wc1 0) 1) (s/contains (at lc1 1) "[DIFF]") (s/contains (at wc1 1) "[DIFF]")
+                  (s/contains (at wc1 2) "1 file(s) need formatting") (clean-err-p (at wc1 2))) (out-of wc1))
+        (fx+ (check "alien-fmt --check clean CRLF file parity"
+               (and (fx= (at lcr 0) (at wcr 0)) (fx= (at wcr 0) 0)) (out-of wcr))
+          (fx+ (check "alien-fmt -i atomic rewrite on spaces+UTF-8 Windows path"
+                 (and (fx= (at wi-u 0) 0)
+                      (non-ascii-p l-unicode 0) (non-ascii-p w-unicode 0)
+                      (equal (read-file l-unicode) want-u))
+                 (out-of wi-u))
+            (fx+ (check "alien-fmt -i atomic rewrite on drive root T:\\root_fmt.aln"
+                   (and (fx= (at wi-r 0) 0) (equal (read-file (cat dir "/root_fmt.aln")) want-r))
+                   (out-of wi-r))
+              (fx+ (check "alien-fmt -i on clean file is a no-op exit 0"
+                     (and (fx= (at wi-c 0) 0) (equal (at wi-c 1) "") (equal (read-file clean) clean-before)) (out-of wi-c))
+                (fx+ (check "alien-fmt -i refuses read-only file on both hosts"
+                       (and (fx= (at l-ro 0) 1) (fx= (at w-ro 0) 1) (s/contains (at w-ro 2) "read-only")
+                            (equal (read-file (cat dir "/fmt/ro.aln")) ro-before)) (out-of w-ro))
+                  (fx+ (check "alien-fmt -i refuses hard-linked file on both hosts"
+                         (and (fx= (at l-hl 0) 1) (fx= (at w-hl 0) 1) (s/contains (at w-hl 2) "multiple hard links")
+                              (equal (read-file (cat dir "/fmt/hl_a.aln")) hl-before)) (out-of w-hl))
+                    (fx+ (check "Linux alien-fmt -i refuses symlink"
+                           (and (fx= (at l-sym 0) 1) (s/contains (at l-sym 2) "refusing to format symlink")
+                                (equal (read-file (cat dir "/fmt/sym_tgt.aln")) sym-before))
+                           (out-of l-sym))
+                      (fx+ link junction))))))))))))
+
+;; Run `alien-fmt.exe` error and exit-code parity checks.
+(def- check-fmt-errors ((e Env)) -> i64 (!io !fs-ro !exec)
+  (let* ((dir (env-dir e))
+         (l-syn (lin-tool e "alien-fmt" (list (cat dir "/fmt/bad.aln")) ""))
+         (w-syn (win-tool e nil "alien-fmt" (list "T:\\fmt\\bad.aln") ""))
+         (l-mis (lin-tool e "alien-fmt" (list (cat dir "/fmt/absent.aln")) ""))
+         (w-mis (win-tool e nil "alien-fmt" (list "T:\\fmt\\absent.aln") ""))
+         (l-dir (lin-tool e "alien-fmt" (list (cat dir "/fmt")) ""))
+         (w-dir (win-tool e nil "alien-fmt" (list "T:\\fmt") ""))
+         (l-dsh (lin-tool e "alien-fmt" (list "-") ""))
+         (w-dsh (win-tool e nil "alien-fmt" (list "-") ""))
+         (l-unk (lin-tool e "alien-fmt" (list "--bogus-flag" (cat dir "/fmt/clean.aln")) ""))
+         (w-unk (win-tool e nil "alien-fmt" (list "--bogus-flag" "T:\\fmt\\clean.aln") ""))
+         (l-mix (lin-tool e "alien-fmt" (list "-i" "--check" (cat dir "/fmt/clean.aln")) ""))
+         (w-mix (win-tool e nil "alien-fmt" (list "-i" "--check" "T:\\fmt\\clean.aln") ""))
+         (w-st (win-tool e nil "alien-fmt" (list "--self-test") "")))
+    (fx+ (check "alien-fmt syntax error exits 1 cleanly on both hosts"
+           (and (fx= (at l-syn 0) 1) (fx= (at w-syn 0) 1) (s/contains (at l-syn 2) "parse error")
+                (s/contains (at w-syn 2) "parse error") (clean-err-p (at w-syn 2))) (out-of w-syn))
+      (fx+ (check "alien-fmt missing file exits 1 with file not found parity"
+             (and (fx= (at l-mis 0) 1) (fx= (at w-mis 0) 1) (s/contains (at l-mis 2) "file not found")
+                  (s/contains (at w-mis 2) "file not found")) (out-of w-mis))
+        (fx+ (check "alien-fmt directory input exits 1 with is a directory parity"
+               (and (fx= (at l-dir 0) 1) (fx= (at w-dir 0) 1) (s/contains (at l-dir 2) "is a directory")
+                    (s/contains (at w-dir 2) "is a directory")) (out-of w-dir))
+          (fx+ (check "alien-fmt literal '-' parity (no stdin mode)"
+                 (and (fx= (at l-dsh 0) 1) (fx= (at w-dsh 0) 1) (equal (at l-dsh 2) (at w-dsh 2))) (out-of w-dsh))
+            (fx+ (check "alien-fmt unknown option exits 2 on both hosts"
+                   (and (fx= (at l-unk 0) 2) (fx= (at w-unk 0) 2) (equal (at l-unk 2) (at w-unk 2))) (out-of w-unk))
+              (fx+ (check "alien-fmt conflicting -i --check exits 2 on both hosts"
+                     (and (fx= (at l-mix 0) 2) (fx= (at w-mix 0) 2) (equal (at l-mix 2) (at w-mix 2))) (out-of w-mix))
+                (check "alien-fmt --self-test reports POSIX-only exit 2 on Windows"
+                  (and (fx= (at w-st 0) 2) (s/contains (at w-st 2) "POSIX host")) (out-of w-st))))))))))
+
+;; Exercise stdout on a Z: alias and in-place formatting on the root filesystem.
+(def- check-fmt-z-drive ((e Env) (zdir str)) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((dirty (cat (env-dir e) "/fmt/dirty.aln"))
+         (z-stdout (win-tool e nil "alien-fmt" (list (cat "Z:" (to-win-path dirty))) ""))
+         (l-stdout (lin-tool e "alien-fmt" (list dirty) ""))
+         (c1 (check "alien-fmt Z:\\ path stdout formatting parity"
+               (and (fx= (at z-stdout 0) 0) (fx= (at l-stdout 0) 0)
+                    (equal (at z-stdout 1) (at l-stdout 1))) (out-of z-stdout))))
+    (if (equal zdir "")
+      (cons c1 (skip "alien-fmt -i over Z:\\var\\tmp" "/var/tmp is unavailable on the root filesystem"))
+      (let* ((f (cat zdir "/z_fmt.aln"))
+             (_w (write-file f "(def zf (x)\n (let ((a 1))\n  (let ((b 2))\n   (+ a b))))\n"))
+             (want (lin-tool e "alien-fmt" (list f) ""))
+             (r (win-tool e nil "alien-fmt" (list "-i" (cat "Z:" (to-win-path f))) "")))
+        (cons (fx+ c1 (check "alien-fmt -i over Z:\\var\\tmp path"
+                        (and (fx= (at r 0) 0) (fx= (at want 0) 0) (equal (read-file f) (at want 1)))
+                        (cat (out-of r) (out-of want)))) 0)))))
+
+;; Run all `alien-fmt.exe` differential parity checks.
+(def- check-fmt-group ((e Env) (zdir str)) -> (pair i64 i64) (!io !fs !exec !try)
+  (seed-fmt-fixtures (env-dir e))
+  (let* ((stdout (check-fmt-stdout e))
+         (inplace (check-fmt-check-and-inplace e))
+         (errors (check-fmt-errors e))
+         (zdrive (check-fmt-z-drive e zdir)))
+    (cons (fx+ stdout (fx+ inplace (fx+ errors (car zdrive)))) (cdr zdrive))))
+
+;;; Group 2: alien.exe & alien-compiler.exe differential parity ------------------------------------------------
+
+;; Populate source fixtures for `alien.exe`, `alien-compiler.exe`, and `alien-run.exe`.
+(def- seed-comp-fixtures ((dir str)) -> any (!fs !exec)
+  (sh/mkdir-p (cat dir "/work/dir with spaces"))
+  (sh/mkdir-p (cat dir "/" (work-unicode-cwd)))
+  (sh/mkdir-p (cat dir "/work/lib a"))
+  (sh/mkdir-p (cat dir "/work/lib1"))
+  (sh/mkdir-p (cat dir "/work/lib2"))
+  (sh/mkdir-p (cat dir "/" (work-unicode-temp)))
+  (write-file (cat dir "/work/lib a/mathmod.aln")
+    "(module mathmod\n  (export add-mul)\n  (def add-mul ((a i64) (b i64)) -> i64\n    (fx+ (fx* a 10) b)))\n")
+  (write-file (cat dir "/" (work-unicode-script))
+    (cat "(import mathmod :as mm)\n(import str :as s)\n"
+         "(def- show-args ((xs (list str))) -> i64 !io\n"
+         "  (if (null xs) 0 (progn (print (cat \"arg:\" (car xs))) (show-args (cdr xs)))))\n"
+         "(def xa-cli-main () -> i64 !io\n"
+         "  (print (cat \"sum=\" (str (mm/add-mul 4 2))))\n"
+         "  (print (cat \"trim=\" (s/trim \"  hello  \")))\n"
+         "  (print-err \"stderr-line-1\")\n"
+         "  (show-args (cdr (sys-argv)))\n"
+         "  7)\n"))
+  (write-file (cat dir "/work/o2_app.aln")
+    (cat "(def- fib ((n i64) (a i64) (b i64)) -> i64\n"
+         "  (if (fx<= n 0) a (fib (fx- n 1) b (fx+ a b))))\n"
+         "(def xa-cli-main () -> i64 !io\n"
+         "  (print (cat \"fib20=\" (str (fib 20 0 1))))\n"
+         "  0)\n"))
+  (write-file (cat dir "/work/actor_app.aln")
+    (cat "(def worker ((parent pid)) -> i64 (!io !actors)\n"
+         "  (let ((msg (recv)))\n"
+         "    (send parent (fx* msg 3))\n"
+         "    0))\n"
+         "(def xa-cli-main () -> i64 (!io !actors)\n"
+         "  (let* ((me (self))\n"
+         "         (p (spawn worker (list me))))\n"
+         "    (send p 14)\n"
+         "    (let ((ans (recv)))\n"
+         "      (print (cat \"actor=\" (str ans)))\n"
+         "      (if (fx= ans 42) 0 1))))\n"))
+  (write-file (cat dir "/work/type_err.aln")
+    "(def f ((x i64)) -> i64 (fx+ x \"oops\"))\n(def xa-cli-main () -> i64 (f 1))\n")
+  (write-file (cat dir "/work/syn_err.aln") "(def broken (x\n")
+  (write-file (cat dir "/work/miss_mod.aln") "(import no_such_mod)\n(def xa-cli-main () -> i64 0)\n")
+  (write-file (cat dir "/work/no_entry.aln") "(def main () -> i64 1)\n")
+  (write-file (cat dir "/work/-dash.aln") "(def xa-cli-main () -> i64 !io (print \"dash-script-ok\") 0)\n")
+  (write-file (cat dir "/work/lib1/dup.aln") "(module dup (export who) (def who () -> str \"from-lib1\"))\n")
+  (write-file (cat dir "/work/lib2/dup.aln") "(module dup (export who) (def who () -> str \"from-lib2\"))\n")
+  (write-file (cat dir "/" (work-unicode-cwd) "/crlf_lib.aln")
+    "#!/usr/bin/env alien-run\r\n(import dup :as d)\r\n(def xa-cli-main () -> i64 !io\r\n  (print (cat \"who=\" (d/who)))\r\n  0)\r\n")
+  (write-file (cat dir "/" (work-unicode-cwd) "/stdin_run.aln")
+    "#!/usr/bin/env alien-run\r\n(import dup :as d)\r\n(def xa-cli-main () -> i64 !io\r\n  (print (cat \"who=\" (d/who)))\r\n  (print (cat \"in=\" (read-line)))\r\n  0)\r\n")
+  (write-file (cat dir "/work/exit_rc.aln")
+    "(def xa-cli-main () -> i64 !io (let ((a (cdr (sys-argv)))) (if (null a) 0 (string-to-number (car a)))))\n"))
+
+;; Check that `alien.exe` rejects each unsupported flag in `flags` with exit 2 and no side effects.
+(def- check-closed-flags ((e Env) (flags (list (list str)))) -> i64 (!io !fs-ro !exec)
+  (if (null flags)
+    0
+    (let* ((f (car flags))
+           (r (win-tool e nil "alien" (append (list "--file" "T:\\work\\o2_app.aln" "--out-obj" "T:\\work\\nope.obj") f) "")))
+      (fx+ (check (cat "alien.exe refuses unsupported flag " (car f) " with exit 2")
+             (and (fx= (at r 0) 2) (not (sh/file-p (cat (env-dir e) "/work/nope.obj")))
+                  (or (s/contains (at r 2) "unsupported option") (s/contains (at r 2) "--target is not accepted")))
+             (out-of r))
+        (check-closed-flags e (cdr flags))))))
+
+;; True for a COFF object for AMD64 (machine 0x8664) with at least one section.
+(def- coff-p ((path str)) -> bool !fs-ro
+  (and (sh/file-p path)
+       (let ((b (read-file path)))
+         (and (fx> (len b) 60) (fx= (bytes-u16-at b 0) 34404) (fx> (bytes-u16-at b 2) 0)))))
+
+;; True when both hosts wrote the same real object. Equal files alone could both be empty or hold something else.
+(def- same-coff-p ((dir str) (a str) (b str)) -> bool (!fs-ro !try)
+  (let ((pa (cat dir "/work/" a)) (pb (cat dir "/work/" b)))
+    (and (coff-p pa) (coff-p pb) (sh/files-equal-p pa pb))))
+
+;; Run `alien.exe` and `alien-compiler.exe` COFF determinism, diagnostics, and atomic overwrite parity checks.
+(def- check-compiler-group ((e Env)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (env-dir e))
+         (repo (env-repo e))
+         (l-script (cat dir "/" (work-unicode-script)))
+         (w-script (cat "T:\\" (to-win-path (work-unicode-script))))
+         (ver-want (cat "alien " (s/trim (read-file (cat (env-pkg e) "/VERSION"))) "\n"))
+         (w-ver (win-tool e nil "alien" (list "--version") ""))
+         (w-hlp (win-tool e nil "alien" (list "--help") ""))
+         (w-o1 (win-tool e nil "alien"
+                 (list "--file" w-script
+                       "--lib-dir" "T:\\work\\lib a" "--lib-dir" "P:\\lib"
+                       "--out-obj" "T:\\work\\win_o1.obj" "-O1") ""))
+         (l-o1 (lin-tool e "alien"
+                 (list "--target" "win64" "--no-macro-cache" "-O1"
+                       "--lib-dir" (cat dir "/work/lib a") "--lib-dir" (cat repo "/lib")
+                       "--file" l-script
+                       "--out-obj" (cat dir "/work/lin_o1.obj")) ""))
+         (w-o2 (win-tool e nil "alien" (list "--file" "T:\\work\\o2_app.aln" "--out-obj" "T:\\work\\win_o2.obj" "-O2") ""))
+         (l-o2 (lin-tool e "alien"
+                 (list "--target" "win64" "--no-macro-cache" "-O2"
+                       "--file" (cat dir "/work/o2_app.aln") "--out-obj" (cat dir "/work/lin_o2.obj")) ""))
+         (w-acr (win-tool e nil "alien" (list "--acr" "--file" "T:\\work\\actor_app.aln" "--out-obj" "T:\\work\\win_acr.obj" "-O1") ""))
+         (l-acr (lin-tool e "alien"
+                  (list "--acr" "--target" "win64" "--no-macro-cache" "-O1"
+                        "--file" (cat dir "/work/actor_app.aln") "--out-obj" (cat dir "/work/lin_acr.obj")) ""))
+         (w-dc (win-tool e nil "alien-compiler"
+                 (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc" "-O2"
+                       "--file" "T:\\work\\o2_app.aln" "--out-obj" "T:\\work\\direct_o2.obj") ""))
+         (w-bc (win-tool e nil "alien-compiler"
+                 (list "--call" "xa-compile-air-m4b-elf-packed" "--" "--target" "x86-64-pc-windows-msvc" "-O1"
+                       "--file" "T:\\work\\o2_app.aln" "--out-obj" "T:\\work\\bad.obj") ""))
+         (_ws (write-file (cat dir "/work/keep.obj") "SENTINEL-OLD-OBJ"))
+         (w-te (win-tool e nil "alien" (list "--file" "T:\\work\\type_err.aln" "--out-obj" "T:\\work\\keep.obj") ""))
+         (kept (equal (read-file (cat dir "/work/keep.obj")) "SENTINEL-OLD-OBJ"))
+         (w-se (win-tool e nil "alien" (list "--file" "T:\\work\\syn_err.aln" "--out-obj" "T:\\work\\se.obj") ""))
+         (w-mm (win-tool e nil "alien" (list "--file" "T:\\work\\miss_mod.aln" "--out-obj" "T:\\work\\mm.obj") ""))
+         (w-ow (win-tool e nil "alien" (list "--file" "T:\\work\\o2_app.aln" "--out-obj" "T:\\work\\keep.obj" "-O2") "")))
+    (fx+ (check "alien.exe --version matches installed VERSION"
+           (and (fx= (at w-ver 0) 0) (equal (at w-ver 1) ver-want)) (out-of w-ver))
+      (fx+ (check "alien.exe --help prints usage"
+             (and (fx= (at w-hlp 0) 0) (s/contains (at w-hlp 1) "Usage: alien")) (out-of w-hlp))
+        (fx+ (check "alien.exe -O1 multi-module COFF matches Linux cross-compiler byte-for-byte"
+               (and (fx= (at w-o1 0) 0) (fx= (at l-o1 0) 0)
+                    (non-ascii-p l-script 0) (non-ascii-p w-script 0)
+                    (same-coff-p dir "win_o1.obj" "lin_o1.obj"))
+               (cat (out-of w-o1) (out-of l-o1)))
+          (fx+ (check "alien.exe -O2 stock COFF matches Linux cross-compiler byte-for-byte"
+                 (and (fx= (at w-o2 0) 0) (fx= (at l-o2 0) 0)
+                      (same-coff-p dir "win_o2.obj" "lin_o2.obj"))
+                 (cat (out-of w-o2) (out-of l-o2)))
+            (fx+ (check "alien.exe --acr -O1 COFF matches Linux cross-compiler byte-for-byte"
+                   (and (fx= (at w-acr 0) 0) (fx= (at l-acr 0) 0)
+                        (same-coff-p dir "win_acr.obj" "lin_acr.obj"))
+                   (cat (out-of w-acr) (out-of l-acr)))
+              (fx+ (check "alien-compiler.exe direct -O2 COFF matches Linux cross-compiler byte-for-byte"
+                     (and (fx= (at w-dc 0) 0)
+                          (same-coff-p dir "direct_o2.obj" "lin_o2.obj"))
+                     (out-of w-dc))
+                (fx+ (check "alien-compiler.exe refuses unsupported --call with exit 2"
+                       (and (fx= (at w-bc 0) 2) (s/contains (at w-bc 2) "not available on a Windows host")) (out-of w-bc))
+                  (fx+ (check "alien.exe type error exits 1 and preserves existing output"
+                         (and (fx= (at w-te 0) 1) (s/contains (at w-te 2) "Type error") kept)
+                         (out-of w-te))
+                    (fx+ (check "alien.exe syntax error exits 1 without writing output"
+                           (and (fx= (at w-se 0) 1) (not (sh/file-p (cat dir "/work/se.obj")))) (out-of w-se))
+                      (fx+ (check "alien.exe missing module exits 1 with diagnostic"
+                             (and (fx= (at w-mm 0) 1) (s/contains (at w-mm 2) "not found")
+                                  (not (sh/file-p (cat dir "/work/mm.obj")))) (out-of w-mm))
+                        (fx+ (check "alien.exe atomically overwrites existing output on success"
+                               (and (fx= (at w-ow 0) 0)
+                                    (same-coff-p dir "keep.obj" "lin_o2.obj"))
+                               (out-of w-ow))
+                          (check-closed-flags e
+                            (list (list "--check") (list "--warn") (list "--json")
+                                  (list "--error-format=json") (list "--diag-format=json")
+                                  (list "--target" "win64"))))))))))))))))
+
+;;; Group 3: alien-run.exe & alien.exe --link-exe end-to-end parity --------------------------------------------
+
+;; Build Wine environment variables for invoking the Windows-side `lld-link.exe`.
+(def- link-env ((e Env) (use-path bool)) -> (list (pair str str))
+  (let ((wp (if (equal (env-wpath e) "") "T:\\winbin" (cat (env-wpath e) ";T:\\winbin"))))
+    (if use-path
+      (list (cons "WINEPATH" wp) (cons "ALIEN_LINKER" "") (cons "LIB" "L:\\"))
+      (list (cons "WINEPATH" (env-wpath e)) (cons "ALIEN_LINKER" "T:\\winbin\\lld-link.exe") (cons "LIB" "L:\\")))))
+
+;; Run `alien-run.exe` end-to-end parity checks against Linux `build/alien-run`.
+(def- check-run-parity ((e Env)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (env-dir e))
+         (repo (env-repo e))
+         (le (link-env e nil))
+         (l-script (cat dir "/" (work-unicode-script)))
+         (w-script (cat "T:\\" (to-win-path (work-unicode-script))))
+         (cwd (cat dir "/" (work-unicode-cwd)))
+         (w-cwd (cat "T:\\" (to-win-path (work-unicode-cwd))))
+         (temp (cat "T:\\" (to-win-path (work-unicode-temp))))
+         (temp-env (list (cons "TEMP" temp) (cons "TMP" temp)))
+         (unicode-arg (unicode-name))
+         (argv (list "--" "a b" "q\"uote" "back\\" unicode-arg "" "--help"))
+         (w-hlp (win-tool e nil "alien-run" (list "--help") ""))
+         (l-app (lin-tool e "alien-run"
+                  (append (list "--lib-dir" (cat dir "/work/lib a") "--lib-dir" (cat repo "/lib")
+                                l-script) argv) ""))
+         (w-app (win-tool e le "alien-run"
+                  (append (list "--lib-dir" "T:\\work\\lib a\\" "--lib-dir" "P:\\lib"
+                                w-script) argv) ""))
+         (l-lib (lin-tool e "alien-run"
+                  (list "--lib-dir" (cat dir "/work/lib1") "--lib-dir" (cat dir "/work/lib2")
+                        (cat dir "/" (work-unicode-cwd) "/crlf_lib.aln")) ""))
+         (w-lib (win-tool e le "alien-run"
+                  (list "--lib-dir" "T:\\work\\lib1" "--lib-dir" "T:\\work\\lib2"
+                        (cat w-cwd "\\crlf_lib.aln")) ""))
+         (w-in (win-tool e (append le temp-env)
+                 "alien-run" (list "--lib-dir" "T:\\work\\lib1" (cat w-cwd "\\stdin_run.aln")) "hello-stdin\n"))
+         (w-rel (win-in e cwd le
+                  (list "P:\\bin\\alien-run.exe" "--lib-dir" "..\\lib1" "stdin_run.aln") "rel-cwd\n"))
+         (w-dsh (win-in e (cat dir "/work") le (list "P:\\bin\\alien-run.exe" "--" "-dash.aln") ""))
+         (w-pth (win-tool e (link-env e t) "alien-run" (list "T:\\work\\o2_app.aln") ""))
+         (l-rc (lin-tool e "alien-run" (list (cat dir "/work/exit_rc.aln") "42") ""))
+         (w-rc (win-tool e le "alien-run" (list "T:\\work\\exit_rc.aln" "42") ""))
+         (w-ne (win-tool e le "alien-run" (list "T:\\work\\no_entry.aln") ""))
+         (w-ef (win-tool e le "alien-run" (list "--error-format=json" "T:\\work\\o2_app.aln") ""))
+         (w-df (win-tool e le "alien-run" (list "--diag-format" "json" "T:\\work\\o2_app.aln") "")))
+    (fx+ (check "alien-run.exe --help prints usage"
+           (and (fx= (at w-hlp 0) 0) (s/contains (at w-hlp 1) "Usage: alien-run")) (out-of w-hlp))
+      (fx+ (check "alien-run.exe multi-module spaces+UTF-8+argv+stdout/stderr parity"
+             (and (fx= (at l-app 0) 7) (fx= (at w-app 0) 7)
+                  (non-ascii-p l-script 0) (non-ascii-p w-script 0) (non-ascii-p unicode-arg 0)
+                  (s/contains (at w-app 1) (cat "arg:" unicode-arg "\n"))
+                  (equal (at l-app 1) (at w-app 1)) (equal (at l-app 2) (at w-app 2)))
+             (cat "rc=" (str (at l-app 0)) "/" (str (at w-app 0)) " out=" (at w-app 1) " err=" (at w-app 2)))
+        (fx+ (check "alien-run.exe CRLF shebang + --lib-dir precedence parity"
+               (and (non-ascii-p cwd 0) (non-ascii-p w-cwd 0) (fx= (at l-lib 0) 0) (fx= (at w-lib 0) 0) (equal (at l-lib 1) (at w-lib 1)) (equal (at w-lib 1) "who=from-lib1\n"))
+               (out-of w-lib))
+          (fx+ (check "alien-run.exe forwards stdin with UTF-8 TEMP/TMP"
+                 (and (non-ascii-p (cdr (car temp-env)) 0) (non-ascii-p (cdr (cadr temp-env)) 0)
+                      (non-ascii-p w-cwd 0) (fx= (at w-in 0) 0) (equal (at w-in 1) "who=from-lib1\nin=hello-stdin\n")) (out-of w-in))
+            (fx+ (check "alien-run.exe relative path from spaces+UTF-8 cwd"
+                   (and (non-ascii-p cwd 0) (s/contains cwd " ") (fx= (at w-rel 0) 0) (equal (at w-rel 1) "who=from-lib1\nin=rel-cwd\n")) (out-of w-rel))
+              (fx+ (check "alien-run.exe -- before dash-leading script name"
+                     (and (fx= (at w-dsh 0) 0) (equal (at w-dsh 1) "dash-script-ok\n")) (out-of w-dsh))
+                (fx+ (check "alien-run.exe discovers lld-link.exe via PATH"
+                       (and (fx= (at w-pth 0) 0) (equal (at w-pth 1) "fib20=6765\n")) (out-of w-pth))
+                  (fx+ (check "alien-run.exe exit code 42 parity"
+                         (and (fx= (at l-rc 0) 42) (fx= (at w-rc 0) 42)) (cat (str (at w-rc 0)) (out-of w-rc)))
+                    (fx+ (check "alien-run.exe refuses script without xa-cli-main"
+                           (and (fx= (at w-ne 0) 1) (s/contains (at w-ne 2) "defines main but no xa-cli-main")) (out-of w-ne))
+                      (check "alien-run.exe refuses unsupported --error-format=json / --diag-format with exit 2"
+                        (and (fx= (at w-ef 0) 2) (s/contains (at w-ef 2) "unsupported option")
+                             (fx= (at w-df 0) 2) (s/contains (at w-df 2) "unsupported option"))
+                        (cat (out-of w-ef) (out-of w-df))))))))))))))
+
+;; Link with the native driver, then run the resulting executable.
+(def- check-linked-app ((e Env) (flags (list str)) (src str) (dst str) (want str) (label str))
+  -> i64 (!io !fs-ro !exec)
+  (let* ((w (win-tool e (link-env e nil) "alien"
+              (append flags (list "--file" src "--link-exe" dst)) ""))
+         (r (if (fx= (at w 0) 0) (win-in e "" nil (list dst) "") w)))
+    (check label (and (fx= (at w 0) 0) (fx= (at r 0) 0) (equal (at r 1) want))
+      (cat (out-of w) (out-of r)))))
+
+;; Exercise alien-run with a Z: path and keep the workspace until the final stage-dir sweep.
+(def- check-z-run ((e Env) (zdir str)) -> i64 (!io !fs !exec)
+  (let* ((f (cat zdir "/z_script.aln"))
+         (_w (write-file f "(def xa-cli-main () -> i64 !io (print \"from-z-run\") 0)\n"))
+         (l (lin-tool e "alien-run" (list f) ""))
+         (w (win-tool e (link-env e nil) "alien-run" (list (cat "Z:" (to-win-path f))) "")))
+    (check "alien-run.exe over Z:\\var\\tmp path parity"
+      (and (fx= (at l 0) 0) (fx= (at w 0) 0) (equal (at l 1) (at w 1)))
+      (cat (out-of l) (out-of w)))))
+
+;; Run the native linker and Z: cases or count each unavailable case.
+(def- check-link-group ((e Env) (zdir str) (has-link bool) (has-synch bool)) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((link-gap "Windows host tools, ALIEN_WIN_LLD_LINK or ALIEN_WIN_LIBS unavailable")
+         (run (if has-link (check-run-parity e) 0))
+         (stock (if has-link
+                  (check-linked-app e (list "-O2") "T:\\work\\o2_app.aln"
+                    "T:\\work\\dir with spaces\\o2_built.exe" "fib20=6765\n"
+                    "alien.exe --link-exe -O2 builds and runs native Win64 executable")
+                  0))
+         (acr (if has-synch
+                (check-linked-app e (list "--acr" "-O1") "T:\\work\\actor_app.aln"
+                  "T:\\work\\acr_built.exe" "actor=42\n"
+                  "alien.exe --acr --link-exe -O1 builds and runs actor executable")
+                0))
+         (has-z (and has-link (not (equal zdir ""))))
+         (zrun (if has-z (check-z-run e zdir) 0))
+         (s-run (if has-link 0 (skip "alien-run.exe / --link-exe parity" link-gap)))
+         (s-acr (if has-synch 0 (skip "alien.exe --acr --link-exe"
+                                (if has-link "synchronization.lib not found" link-gap))))
+         (s-z (if has-z 0 (skip "alien-run.exe over Z:\\var\\tmp"
+                            (if has-link "/var/tmp is unavailable on the root filesystem" link-gap)))))
+    (cons (fx+ run (fx+ stock (fx+ acr zrun))) (fx+ s-run (fx+ s-acr s-z)))))
+
+;;; Setup and orchestration ------------------------------------------------------------------------------------
+
+;; Run a command required for setting up or shutting down the private Wine instance.
+(def- require-command ((dir str) (env (list (pair str str))) (args (list str))) -> any !exec
+  (let ((r (sh/exec-in-dir dir env args "")))
+    (if (fx= (at r 0) 0) t
+      (error (cat (format-sexp args) " failed, exit " (str (at r 0)) ": " (out-of r))))))
+
+;; Map native drives and run the cases while both workspaces are still live.
+(def- check-workspaces ((e Env) (tmp str) (zdir str) (has-link bool) (has-synch bool))
+  -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((fmt (check-fmt-group e zdir))
+         (_seed (seed-comp-fixtures (env-dir e)))
+         (comp (check-compiler-group e))
+         (links (check-link-group e zdir has-link has-synch))
+         (left (check-leftovers tmp zdir)))
+    (cons (fx+ (car fmt) (fx+ comp (fx+ (car links) left)))
+          (fx+ (cdr fmt) (cdr links)))))
+
+;; Use a persistent wineserver tied to the new private prefix and wait for it before removing the workspace.
+(def- run-in-wine ((repo str) (tmp str) (zdir str) (wine str) (server str) (pkg str) (libs str) (win-lld str) (wpath str))
+  -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((dir (cat tmp "/t"))
+         (prefix (cat tmp "/prefix"))
+         (has-link (and (sh/file-p win-lld) (import-libs-p libs)))
+         (has-synch (and has-link (sh/file-p (cat libs "/synchronization.lib"))))
+         (wenv (list (cons "WINEPREFIX" prefix) (cons "WINESERVER" server) (cons "WINEDEBUG" "-all")))
+         (e (make-env repo wine dir wenv pkg wpath)))
+    (sh/mkdir-p dir)
+    (sh/mkdir-p prefix)
+    ;; The persistent daemon inherits stderr, so give it a file rather than the capture pipe.
+    (require-command dir wenv
+      (list "/bin/sh" "-c" "\"$1\" -p </dev/null >\"$2\" 2>&1 || { rc=$?; cat -- \"$2\" >&2; exit \"$rc\"; }"
+            "_" server (cat tmp "/wineserver.log")))
+    (unwind-protect
+      (let ((boot (win-in e "" nil (list "cmd" "/c" "exit 0") "")))
+        (if (not (fx= (at boot 0) 0))
+          (cons (check "Wine prefix boot" nil (out-of boot)) 0)
+          (progn
+            (require-command dir nil (list "ln" "-sfn" "--" dir (cat prefix "/dosdevices/t:")))
+            (require-command dir nil (list "ln" "-sfn" "--" (or (sh/realpath pkg) pkg) (cat prefix "/dosdevices/p:")))
+            (if has-link
+              (progn
+                (require-command dir nil (list "ln" "-sfn" "--" (or (sh/realpath libs) libs) (cat prefix "/dosdevices/l:")))
+                (sh/mkdir-p (cat dir "/winbin"))
+                (sh/cp-file win-lld (cat dir "/winbin/lld-link.exe")))
+              nil)
+            (check-workspaces e tmp zdir has-link has-synch))))
+      (unwind-protect
+        (require-command dir wenv (list "timeout" "30" server "-k"))
+        (require-command dir wenv (list "timeout" "30" server "-w"))))))
+
+;; Reserve the Z: workspace on the root filesystem and keep it through the final sweep.
+(def- run-with-z-workspace ((repo str) (tmp str) (wine str) (server str) (pkg str) (libs str) (win-lld str) (wpath str))
+  -> (pair i64 i64) (!io !fs !exec !try)
+  (let ((parent "/var/tmp"))
+    (if (and (sh/dir-p parent) (same-root-dev-p parent)
+             (fx= (at (sh/exec-cmd (list "test" "-w" parent) "") 0) 0))
+      (sh/with-temp-dir-in parent "alien-win64-parity"
+        (lambda ((zdir str)) (run-in-wine repo tmp zdir wine server pkg libs win-lld wpath)))
+      (run-in-wine repo tmp "" wine server pkg libs win-lld wpath))))
+
+;; Parse CLI arguments (`--no-skip` only).
+(def- parse-no-skip ((args (list str))) -> (pair bool str)
+  (cond
+    ((null args) (cons nil ""))
+    ((and (null (cdr args)) (equal (car args) "--no-skip")) (cons t ""))
+    (t (cons nil (cat "unknown argument: " (car args))))))
+
+;; A missing prerequisite is fatal only when the caller requested full coverage.
+(def- finish ((no-skip bool) (fails i64) (skips i64)) -> i64 !io
+  (let ((bad (or (fx> fails 0) (and no-skip (fx> skips 0)))))
+    (print (cat (cond (bad "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_host_tools_parity_test"))
+    (if bad 1 0)))
+
+;; Discover host tools, rebuild stale packages, and fail closed when strict coverage is requested.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((pa (parse-no-skip (cdr (sys-argv))))
+         (no-skip (or (car pa) (equal (sh/getenv-or "ALIEN_NO_SKIP" "") "1")))
+         (arg-err (cdr pa)))
+    (if (not (equal arg-err ""))
+      (progn (print-err (cat "win64_host_tools_parity_test: " arg-err)) 2)
+      (let* ((repo (host-path (sh/getenv-or "ALIEN_REPO" (sh/cwd))))
+             (wine (host-program (sh/getenv-or "ALIEN_WINE" "wine")))
+             (server (if (equal wine "") "" (find-wineserver wine)))
+             (lld (host-program (sh/getenv-or "ALIEN_LLD_LINK" "lld-link")))
+             (libs (host-path (sh/getenv-or "ALIEN_WIN_LIBS" "")))
+             (explicit-host (host-path (sh/getenv-or "ALIEN_WINDOWS_HOST_DIR" "")))
+             (host-dir (if (equal explicit-host "") (cat repo "/build/windows-host/alien") explicit-host))
+             (win-lld (host-path (sh/getenv-or "ALIEN_WIN_LLD_LINK" "")))
+             (wpath (sh/getenv-or "ALIEN_WIN_LLD_PATH" ""))
+             (missing-lld (if (equal lld "") (sh/getenv-or "ALIEN_LLD_LINK" "") "")))
+        (cond
+          ;; An empty path would make the packager check the linker it recorded instead of the one named here.
+          ((not (equal missing-lld ""))
+           (print-err (cat "win64_host_tools_parity_test: ALIEN_LLD_LINK not found on PATH: " missing-lld))
+           1)
+          ((or (not (sh/exec-p wine)) (equal server ""))
+           (finish (and no-skip (or (car pa) (not (equal (sh/getenv-or "CI" "") "true")))) 0
+             (skip "win64_host_tools_parity"
+               (if (sh/exec-p wine) "wineserver not found beside Wine or on PATH (set WINESERVER)" "wine not found (set ALIEN_WINE)"))))
+          (t
+           (let ((fresh (fresh-host-p repo host-dir)))
+             (if (and (not fresh) (not (and (sh/exec-p lld) (import-libs-p libs))))
+               (finish no-skip 0 (skip "win64_host_tools_parity"
+                                  "no fresh Windows host package and lld-link or ALIEN_WIN_LIBS unavailable"))
+               (sh/with-temp-dir "alien-win64-parity"
+                 (lambda ((tmp str))
+                   (let* ((pkg (if fresh host-dir (build-host repo lld libs tmp)))
+                          (res (run-with-z-workspace repo tmp wine server pkg libs win-lld wpath)))
+                     (finish no-skip (car res) (cdr res)))))))))))))
