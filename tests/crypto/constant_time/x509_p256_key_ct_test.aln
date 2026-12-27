@@ -3,9 +3,14 @@
 ;;;
 ;;; 1. Loads SEC1 and PKCS#8 keys with full-length, short, over-long, zero and out-of-range scalars, and compares the scalar
 ;;;    bytes and the public key.
-;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64 over the step in
-;;;    lib/x509.aln that extracts the scalar, and over the range check and public-key derivation that follow it. A mutant that
-;;;    converts the scalar through a big integer must fail.
+;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64:
+;;;    - the three steps on the scalar (padding, range check, public-key derivation) must pass;
+;;;    - with the scalar secret, x509/p256-key-at, which joins them, may only branch on whether the scalar is in range;
+;;;    - with the whole DER secret, x509/parse-sec1-p256 must pass the scalar to that function, and nothing derived from the DER
+;;;      may reach x509_crypto, where the big-integer conversions are. The checker cannot mark one field of a string as secret,
+;;;      so it also reports the header parsing there, which only reads tags and lengths.
+;;;    Four mutants that bring the big integer back must fail on both targets: inside the padding, after it, in the parser with
+;;;    the helper left unused, and in the parser after the helper.
 ;;; PEM decoding is outside this suite.
 
 (import crypto :as crypto)
@@ -78,40 +83,126 @@
                       (fx+ (load-check "33 bytes rejected" (cat (rep "00" 1) full) full "x509: SEC1 P-256 private scalar length invalid")
                         (load-check "empty scalar rejected" "" full "x509: SEC1 P-256 private scalar length invalid")))))))))))))
 
+;; Load a SEC1 key whose [1] publicKey field holds pub, as PKCS#8.
+(def- pub-check ((label str) (pub str) (want str)) -> i64 !io
+  (let* ((k (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (got (verdict (x509/pkcs8-parse-der (pkcs8 k (der 161 (der 3 (cat (bytes-byte 0) pub))))) k))
+         (ok (equal got want)))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat ": " got))))
+    (if ok 0 1)))
+
+;; A public key stored next to the scalar must match it in full.
+(def- pub-tests () -> i64 !io
+  (let* ((pub (match (xc/p256-public-key (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")) ((r/Ok p) p) ((r/Err e) (error e))))
+         (flip (lambda ((i i64)) -> str (cat (sub pub 0 i) (bytes-byte (fxxor (byte pub i) 1)) (sub pub (fx+ i 1) 65))))
+         (bad "x509: SEC1 publicKey does not match privateKey"))
+    (fx+ (pub-check "matching public key" pub "ok")
+      (fx+ (pub-check "public key wrong in its first byte rejected" (funcall flip 0) bad)
+        (fx+ (pub-check "public key wrong in its last byte rejected" (funcall flip 64) bad)
+          (fx+ (pub-check "shortened public key rejected" (sub pub 0 64) bad)
+            (pub-check "empty public key rejected" "" bad)))))))
+
 ;; Program that reaches the loader, so that the checked functions are compiled.
 (def- probe-src () -> str
   (cat "(import x509 :as x)\n(import result :as r)\n"
        "(def main () -> i64 (match (x/pkcs8-parse-der \"0\") ((r/Ok _) 1) ((r/Err e) (len e))))\n"))
 
-;; Run the checker on scalar extraction, range check and public-key derivation with the library from lib-dir.
-(def- ct-check ((ivf str) (comp str) (dir str) (lib-dir str) (target str) (specs str) (want-rc i64) (marker str) (label str))
-                -> i64 (!io !exec)
-  (let* ((r (sh/exec-cmd (list ivf "--compiler" comp "--target" target "--lib-dir" lib-dir "--lib-dir" "lib"
-                               "--file" (cat dir "/probe.aln") "--ct-check" specs) nil))
-         (out (cat (at r 1) (at r 2)))
-         (ok (and (fx= (at r 0) want-rc) (s/contains out marker))))
-    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat " (rc=" (str (at r 0)) ")\n" out))))
-    (if ok 0 1)))
+;; One library to check: want-ok for the shipped loader, or a mutant that must be refused.
+(struct Case (label str) (lib-dir str) (want-ok bool))
 
-;; Check that a loader which goes through a big integer is rejected.
-(def- ct-mutant ((ivf str) (comp str) (dir str)) -> i64 (!io !exec !fs)
-  (let* ((src (read-file "lib/x509.aln"))
-         (old "(strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve))")
-         (new "(match (xcrypto/uint->bytes-be (xcrypto/bytes->uint (sub s vs ve)) 32) ((r/Ok b) b) ((r/Err e) e))"))
-    (if (fx< (string-find src old 0) 0)
-      (progn (print "[FAIL] big-integer mutant: mutation site not found") 1)
+;; What the checker reported for one library and target: steps that passed, and the functions with a violation when the scalar
+;; (key-fns) or the whole DER (der-fns) is secret.
+(struct Report (steps i64) (key-fns (list str)) (der-fns (list str)))
+
+;; Function named by a checker line "violation: [A] <fn>: ..." or "violation: [B] <fn> (...", or "" for any other line.
+(def- violating-fn ((line str)) -> str
+  (let ((i (string-find line "violation: [" 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((st (fx+ i 15)) (e (string-find line " " st)) (name (sub line st (if (fx< e 0) (len line) e))))
+        (if (s/ends-with name ":") (sub name 0 (fx- (len name) 1)) name)))))
+
+;; Fold checker output into rp. Each "CT-CHECK PASS" or "CT-CHECK FAIL" line starts the section of one function, sec.
+(def- read-report ((lines (list str)) (sec str) (rp Report)) -> Report
+  (if (null lines)
+    rp
+    (let* ((ln (car lines)) (f (violating-fn ln)))
+      (cond
+        ((s/starts-with ln "CT-CHECK PASS")
+         (read-report (cdr lines) "" (make-report (fx+ (report-steps rp) 1) (report-key-fns rp) (report-der-fns rp))))
+        ((s/starts-with ln "CT-CHECK FAIL")
+         (read-report (cdr lines)
+           (cond ((s/contains ln " fn=x509/p256-key-at ") "key") ((s/contains ln " fn=x509/parse-sec1-p256 ") "der") (t "")) rp))
+        ((equal f "") (read-report (cdr lines) sec rp))
+        ((equal sec "key") (read-report (cdr lines) sec (make-report (report-steps rp) (cons f (report-key-fns rp)) (report-der-fns rp))))
+        ((equal sec "der") (read-report (cdr lines) sec (make-report (report-steps rp) (report-key-fns rp) (cons f (report-der-fns rp)))))
+        (t (read-report (cdr lines) sec rp))))))
+
+;; First name outside allowed, or "".
+(def- outside ((names (list str)) (allowed (list str))) -> str
+  (cond ((null names) "") ((member (car names) allowed) (outside (cdr names) allowed)) (t (car names))))
+
+;; First name that starts with prefix, or "".
+(def- with-prefix ((names (list str)) (prefix str)) -> str
+  (cond ((null names) "") ((s/starts-with (car names) prefix) (car names)) (t (with-prefix (cdr names) prefix))))
+
+;; Why a loader with this report is not constant-time, or "" when all three rules hold.
+(def- problem ((rp Report)) -> str
+  (let ((bad (outside (report-key-fns rp) (list "x509/p256-key-at" "crypto_p256/p256-public-key")))
+        (big (with-prefix (report-der-fns rp) "x509_crypto/")))
+    (cond
+      ((not (fx= (report-steps rp) 6)) (cat "only " (str (report-steps rp)) " of 6 checks of the steps on the scalar pass"))
+      ((null (report-key-fns rp)) "p256-key-at shows no accept-bit branch: it is missing or the output was not understood")
+      ((not (equal bad "")) (cat "p256-key-at: the scalar affects " bad))
+      ((not (equal big "")) (cat "parse-sec1-p256: key bytes reach " big))
+      ((not (member "x509/pad-scalar32" (report-der-fns rp))) "parse-sec1-p256 does not use pad-scalar32")
+      (t ""))))
+
+;; Checker job for one case and target, as a sh/run-parallel spec whose id is (label want-ok).
+(def- job ((ivf str) (comp str) (dir str) (c Case) (target str)) -> any
+  (vec (cons (cat (case-label c) " " target) (case-want-ok c))
+    (list ivf "--compiler" comp "--target" target "--lib-dir" (case-lib-dir c) "--lib-dir" "lib" "--file" (cat dir "/probe.aln")
+          "--ct-check" (cat "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s,"
+                            "x509/p256-key-at:0s,x509/parse-sec1-p256:0s"))
+    nil nil 900))
+
+;; Jobs for every case on x86-64 and on AArch64.
+(def- jobs ((ivf str) (comp str) (dir str) (cs (list Case)) (acc (list any))) -> (list any)
+  (if (null cs)
+    (reverse acc)
+    (jobs ivf comp dir (cdr cs)
+      (cons (job ivf comp dir (car cs) "aarch64-linux") (cons (job ivf comp dir (car cs) "x86-64-linux") acc)))))
+
+;; Judge every result and count failures. A run without the checker's summary line is a failure, also for a mutant.
+(def- judge ((rs (list any)) (fails i64)) -> i64 !io
+  (if (null rs)
+    fails
+    (let* ((r (car rs)) (id (at r 0)) (want-ok (cdr id)) (out (at r 2))
+           (ran (s/contains out "CT-CHECK SUMMARY"))
+           (p (if ran (problem (read-report (s/split-lines out) "" (make-report 0 nil nil))) (cat "the checker did not finish: " out (at r 3))))
+           (ok (and ran (eq (equal p "") want-ok))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") (car id) (cond ((and ok want-ok) "") (ok (cat " (" p ")")) (t (cat ": " p)))))
+      (judge (cdr rs) (if ok fails (fx+ fails 1))))))
+
+;; Write lib/x509.aln with the only occurrence of old replaced by new into dir/name, as a case that must be refused.
+(def- mutant ((dir str) (name str) (old str) (new str) (label str)) -> Case !fs
+  (let* ((src (read-file "lib/x509.aln")) (i (string-find src old 0)) (d (cat dir "/" name)))
+    (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0))
+      (error (cat "x509_p256_key_ct_test: mutation site not found once: " label))
       (progn
-        (sh/mkdir-p (cat dir "/m"))
-        (write-file (cat dir "/m/x509.aln") (s/replace-all src old new))
-        (ct-check ivf comp dir (cat dir "/m") "x86-64-linux" "x509/pad-scalar32:0s" 1 "CT-CHECK SUMMARY FAIL" "big-integer mutant rejected")))))
+        (sh/mkdir-p d)
+        (write-file (cat d "/x509.aln") (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))
+        (make-case (cat "mutant refused: " label) d nil)))))
+
+;; Source that turns the string expression e into 32 bytes through a big integer.
+(def- via-int ((e str)) -> str
+  (cat "(match (xcrypto/uint->bytes-be (xcrypto/bytes->uint " e ") 32) ((r/Ok b) b) ((r/Err e) e))"))
 
 ;; Load tests, then the constant-time checks when the tools are built.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
-  (let ((f0 (load-tests))
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
+  (let ((f0 (fx+ (load-tests) (pub-tests)))
         (ivf (sh/realpath-existing "build/alien-ir-verify"))
-        (comp (sh/realpath-existing "build/alien-compiler"))
-        (specs "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s")
-        (pass "CT-CHECK SUMMARY PASS: 6 of 6"))
+        (comp (sh/realpath-existing "build/alien-compiler")))
     (cond
       ((not (fx= f0 0)) 1)
       ((or (null ivf) (null comp) (not (sh/safe-exe-p ivf)) (not (sh/safe-exe-p comp)))
@@ -120,9 +211,20 @@
        (sh/with-temp-dir "x509-p256-ct"
          (lambda ((dir str)) -> i64
            (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))
-                  (f1 (ct-check ivf comp dir "lib" "x86-64-linux" specs 0 pass "P-256 key load CT x86-64"))
-                  (f2 (ct-check ivf comp dir "lib" "aarch64-linux" specs 0 pass "P-256 key load CT aarch64"))
-                  (f3 (ct-mutant ivf comp dir)))
-             (if (fx= (fx+ f1 (fx+ f2 f3)) 0)
+                  (site "(p256-key-at der (tlv-val-start ktlv) (tlv-val-end ktlv))")
+                  (pad "(strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve))")
+                  (derive "(match (xcrypto/p256-public-key d) ((r/Err e) (r/Err e)) ((r/Ok pub) (r/Ok (cons d pub))))")
+                  (cases (list
+                           (make-case "P-256 key load" "lib" t)
+                           (mutant dir "m1" pad (via-int "(sub s vs ve)") "big integer in the padding")
+                           (mutant dir "m2" "(let ((priv32 (pad-scalar32 s vs ve)))" (cat "(let ((priv32 " (via-int "(pad-scalar32 s vs ve)") "))")
+                             "big integer after the padding")
+                           (mutant dir "m3" site (cat "(let ((d " (via-int "(sub der (tlv-val-start ktlv) (tlv-val-end ktlv))") ")) " derive ")")
+                             "big integer in the parser, helper unused")
+                           (mutant dir "m4" site
+                             (cat "(match " site " ((r/Err e) (r/Err e)) ((r/Ok kp) (let ((d " (via-int "(car kp)") ")) " derive ")))")
+                             "big integer in the parser after the helper")))
+                  (fails (judge (sh/run-parallel 5 (jobs ivf comp dir cases nil)) 0)))
+             (if (fx= fails 0)
                (progn (print "X509_P256_KEY_CT_PASSED") 0)
                1))))))))
