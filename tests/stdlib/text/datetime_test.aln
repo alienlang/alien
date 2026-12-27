@@ -34,11 +34,14 @@
                  (ok= (dt/date-to-iso-week start) (dt/make-isoweek -1 52 6))
                  (ok= (dt/iso-week-to-date (dt/make-isoweek -1 52 6)) start)
                  (err? (dt/iso-week-to-date (dt/make-isoweek 2021 53 5)))
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 2014 53 1)) "datetime: ISO week does not exist")
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 2025 53 1)) "datetime: ISO week does not exist")
                  (err? (dt/iso-week-to-date (dt/make-isoweek -1 52 5)))
                  (err? (dt/iso-week-to-date (dt/make-isoweek 2020 1 0))))) "ISO week rule")
       ((not (and (ok= (dt/date-add-days jan1 -1) (dt/make-civildate 2020 12 31))
                  (ok= (dt/date-add-months jan31 1) (dt/make-civildate 2000 2 29))
                  (ok= (dt/date-add-months jan31 13) (dt/make-civildate 2001 2 28))
+                 (ok= (dt/date-add-months (dt/make-civildate 2023 1 29) 1) (dt/make-civildate 2023 2 28))
                  (ok= (dt/date-add-months jan31 -2) (dt/make-civildate 1999 11 30))
                  (ok= (dt/date-add-months start 119999) (dt/make-civildate 9999 12 1))
                  (err? (dt/date-add-months start -1)) (err? (dt/date-add-days end 1)))) "civil arithmetic")
@@ -91,13 +94,17 @@
 (def- codec-cases () -> str
   (cond
     ((not (and (ok= (dt/date-parse "0000-02-29") (dt/make-civildate 0 2 29))
+               (ok= (dt/date-parse "1234-02-03") (dt/make-civildate 1234 2 3))
                (ok= (dt/date-format (dt/make-civildate 4 1 9)) "0004-01-09")
                (ok= (dt/time-parse "00:00:00.01") (dt/make-civiltime 0 0 0 10000000))
+               (ok= (dt/time-format (dt/make-civiltime 12 34 56 0)) "12:34:56")
+               (ok= (dt/time-format (dt/make-civiltime 12 34 56 10000000)) "12:34:56.01")
                (ok= (dt/time-format (dt/make-civiltime 23 59 59 1)) "23:59:59.000000001"))) "civil codecs")
     ((not (and (stamp-case "1969-12-31t23:59:59.999999999z" "1969-12-31T23:59:59.999999999Z" -1 0 999999999)
                (stamp-case "2038-01-19 04:14:08+01:00" "2038-01-19T04:14:08+01:00" 2147483648 3600 0)
                (stamp-case "2100-03-01T00:00:00-23:59" "2100-03-01T00:00:00-23:59" 4107628740 -86340 0)
                (stamp-case "1970-01-01T00:00:00.0100+00:00" "1970-01-01T00:00:00.01Z" 0 0 10000000)
+               (stamp-case "1970-01-01T00:00:03.50-05:00" "1970-01-01T00:00:03.5-05:00" 18003 -18000 500000000)
                (stamp-case "0000-01-01T00:00:00+23:59" "0000-01-01T00:00:00+23:59" -62167305540 86340 0)
                (stamp-case "9999-12-31T23:59:59-23:59" "9999-12-31T23:59:59-23:59" 253402387139 -86340 0))) "epoch and RFC 3339 round trips")
     ((not (and (stamp-compare "1970-01-01T00:00:00+01:00" "1969-12-31T23:00:00Z" 0)
@@ -176,9 +183,34 @@
                     (ok= (dt/datetime-to-epoch-secs (car (cdr xs))) 3600)
                     (ok= (dt/datetime-to-epoch-secs (car (cdr (cdr xs)))) 7140)))))))))
 
+;; Compares every mixed-case name against the separately parsed numeric endpoint.
+(def- cron-name-cases ((prefix str) (suffix str) (names (list str)) (digit i64)) -> bool
+  (if (null names) t
+    (match (dt/cron-parse (cat prefix (str digit) suffix))
+      ((res/Err _) nil)
+      ((res/Ok want)
+       (and (ok= (dt/cron-parse (cat prefix (car names) suffix)) want)
+            (cron-name-cases prefix suffix (cdr names) (fx+ digit 1)))))))
+
+;; Checks the exact midnight rollover and the first year in a 50-year calendar block.
+(def- cron-boundary-fires () -> bool
+  (and (match (dt/cron-parse "0 0 * * *")
+         ((res/Err _) nil)
+         ((res/Ok c)
+          (let ((midnight (dt/make-civiltime 0 0 0 0)))
+            (ok= (dt/cron-next-n c (dt/make-datetime (dt/make-civildate 2024 1 1) midnight 0) 1)
+                 (list (dt/make-datetime (dt/make-civildate 2024 1 2) midnight 0))))))
+       (match (dt/cron-parse "0 0 */31 FEB TUE")
+         ((res/Err _) nil)
+         ((res/Ok c)
+          (fire= (dt/cron-prev c (dt/make-datetime (dt/make-civildate 2050 3 1) (dt/make-civiltime 0 0 0 0) 0))
+                 "2050-02-01T00:00:00Z")))))
+
 ;; Covers Vixie day flags, relative boundaries, ranges, aliases and impossible months.
 (def- cron-cases () -> str
   (cond
+    ((not (and (cron-name-cases "0 0 * " " *" (list "JaN" "fEb" "MaR" "aPr" "MaY" "jUn" "JuL" "aUg" "SeP" "oCt" "NoV" "dEc") 1)
+               (cron-name-cases "0 0 * * " "" (list "SuN" "mOn" "TuE" "wEd" "ThU" "fRi" "SaT") 0))) "exact cron name values")
     ((not (and (cron-case "0 0 13 * FRI" "2024-05-13T00:00:00Z" "2024-05-17T00:00:00Z" "2024-05-10T00:00:00Z" t)
                (cron-case "0 0 */2 * fRI" "2024-05-17T00:00:00Z" "2024-05-31T00:00:00Z" "2024-05-03T00:00:00Z" t)
                (cron-case "0 0 13 * */2" "2024-05-13T00:00:00Z" "2024-06-13T00:00:00Z" "2024-04-13T00:00:00Z" nil)
@@ -205,6 +237,7 @@
                (cron-case "@daily  " "2024-01-07T00:00:00Z" "2024-01-08T00:00:00Z" "2024-01-06T00:00:00Z" t)
                (cron-case "@midnight" "2024-01-07T00:00:00Z" "2024-01-08T00:00:00Z" "2024-01-06T00:00:00Z" t)
                (cron-case "@hourly" "2024-01-07T00:00:00Z" "2024-01-07T01:00:00Z" "2024-01-06T23:00:00Z" t))) "cron macros")
+    ((not (cron-boundary-fires)) "cron midnight or 50-year block")
     ((not (reject-all dt/cron-parse
             (list "" "* * * *" "* * * * * *" "* * * * *\n" "@daily#" "@reboot" "60 * * * *" "* 24 * * *"
                   "* * 0 * *" "* * * 13 *" "* * * * 8" "* * * * FRI-SUN" "* * * MAY-APR *" "0-99 * * * *"
@@ -391,9 +424,113 @@
          ((not (res/err-p (dt/cron-next fc-mask ts))) "zero-minute forged CronExpr accepted")
          (t ""))))))
 
+;; Compares an Err Result against an exact diagnostic message.
+(def- (err= a) ((r (res/Result a str)) (want str)) -> bool
+  (match r ((res/Err msg) (equal msg want)) ((res/Ok _) nil)))
+
+;; Builds a string with raw byte b inserted at pos inside s (verifies non-ASCII handling).
+(def- with-raw-byte ((s str) (pos i64) (b i64)) -> str
+  (let* ((n (len s))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ n 1)) (sub s 0 pos)))
+         ((sb1 !strbuf) (strbuf-push-byte! sb0 b))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 (sub s (fx+ pos 1) n))))
+    (strbuf-to-str sb2)))
+
+;; Rejects a non-digit independently in each lane of the six-digit SWAR validator.
+(def- bad-six-digit-lanes? ((i i64)) -> bool
+  (or (fx= i 7)
+      (and (not (dt/datetime-valid-frac-span? (with-raw-byte "x123456Z" i 58) 1 7))
+           (bad-six-digit-lanes? (fx+ i 1)))))
+
+;; Regression tests for fast-path boundaries, error precedence, 63-bit duration limits, and raw non-ASCII bytes.
+(def- fastpath-regress-cases () -> str
+  (let* ((huge 123456789012345678901234567890)
+         ((yr int) 2024) ((one int) 1)
+         (badd (dt/make-civildate yr huge one))
+         (okd (dt/make-civildate 2024 2 29))
+         (raw-ts (with-raw-byte "2024-02-29T12:00:00Z" 10 255))
+         (raw-date (with-raw-byte "2024-02-29" 4 173))
+         (raw-cron (with-raw-byte "0 0 * jan *" 6 234))
+         (imp-cron (dt/cron-parse "0 0 30 2 *"))
+         (ok-dt (dt/make-datetime okd (dt/make-civiltime 0 0 0 0) 0)))
+    (cond
+      ((not (and (ok= (dt/date-to-iso-week (dt/make-civildate 2004 12 31)) (dt/make-isoweek 2004 53 5))
+                 (ok= (dt/date-to-iso-week (dt/make-civildate 2015 12 31)) (dt/make-isoweek 2015 53 4))
+                 (ok= (dt/date-to-iso-week (dt/make-civildate 2020 12 31)) (dt/make-isoweek 2020 53 4))
+                 (ok= (dt/date-to-iso-week (dt/make-civildate 2000 12 31)) (dt/make-isoweek 2000 52 7))
+                 (ok= (dt/date-to-iso-week (dt/make-civildate 9999 12 31)) (dt/make-isoweek 9999 52 5))
+                 (ok= (dt/iso-week-to-date (dt/make-isoweek 2004 53 5)) (dt/make-civildate 2004 12 31))
+                 (ok= (dt/iso-week-to-date (dt/make-isoweek 2020 53 4)) (dt/make-civildate 2020 12 31))
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 2000 53 1)) "datetime: ISO week does not exist")
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 2100 53 1)) "datetime: ISO week does not exist")
+                 (err= (dt/iso-week-to-date (dt/make-isoweek -1 52 5)) "datetime: civil day out of range")
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 10000 1 1)) "datetime: civil day out of range")
+                 (err= (dt/iso-week-to-date (dt/make-isoweek 2024 54 1)) "datetime: invalid ISO week")))
+       "ISO week fast-path boundaries")
+      ((not (and (err= (dt/date-parse "2024/02/29") "datetime: expected YYYY-MM-DD")
+                 (err= (dt/date-parse raw-date) "datetime: expected YYYY-MM-DD")
+                 (err= (dt/date-parse "2024-02-2x") "datetime: invalid civil date")
+                 (err= (dt/time-parse "12/34:56") "datetime: expected HH:MM:SS[.fraction]")
+                 (err= (dt/time-parse "24:00:00.bad") "datetime: invalid civil time")
+                 (err= (dt/datetime-parse raw-ts) "datetime: invalid timestamp syntax")
+                 (err= (dt/datetime-parse "2024-02-29T00:00:00x123Z") "datetime: invalid civil time")
+                 (err= (dt/datetime-parse "2024-02-29T00:00:00,123Z") "datetime: invalid civil time")
+                 (err= (dt/datetime-parse "2024-02-29T00:00:00.12aZ") "datetime: invalid civil time")
+                 (err= (dt/datetime-parse "xxxx/xx/xxT99:99:99-00:00") "datetime: invalid or unknown UTC offset")
+                 (err= (dt/datetime-parse "2024/02/29T99:99:99Z") "datetime: expected YYYY-MM-DD")
+                 (err= (dt/datetime-parse "1900-02-29T99:99:99Z") "datetime: invalid civil date")
+                 (err= (dt/datetime-parse "2024-02-29T00/00:00Z") "datetime: expected HH:MM:SS[.fraction]")
+                 (err= (dt/date-add-days badd huge) "datetime: invalid civil date")
+                 (err= (dt/date-add-days okd huge) "datetime: civil day overflow")
+                 (err= (dt/date-add-months badd huge) "datetime: invalid civil date")
+                 (err= (dt/date-add-months okd huge) "datetime: civil month overflow")
+                 (err= (dt/epoch-secs-to-datetime huge huge) "datetime: offset out of range")
+                 (err= (dt/epoch-secs-to-datetime huge 0) "datetime: epoch second out of range")))
+       "error precedence and raw bytes")
+      ((not (and (dt/datetime-valid-frac-span? "x123456Z" 1 7) (bad-six-digit-lanes? 1)))
+       "six-digit fraction mask")
+      ((not (and (ok= (dt/time-format (dt/make-civiltime 0 0 0 700000000)) "00:00:00.7")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 120000000)) "00:00:00.12")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 125000000)) "00:00:00.125")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 100000)) "00:00:00.0001")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123450000)) "00:00:00.12345")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456000)) "00:00:00.123456")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456700)) "00:00:00.1234567")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456780)) "00:00:00.12345678")
+                 (ok= (dt/time-format (dt/make-civiltime 0 0 0 123456789)) "00:00:00.123456789")))
+       "fraction format trimming")
+      ((not (and (duration-case "PT1152921504606846975S" "P13343998895912DT13H56M15S")
+                 (duration-case "PT1152921504606846976S" "P13343998895912DT13H56M16S")
+                 (duration-case "P106751991167300DT55807S" "P106751991167300DT15H30M7S")
+                 (duration-case "PT2562047788015215H1807S" "P106751991167300DT15H30M7S")
+                 (duration-case "PT153722867280912930M7S" "P106751991167300DT15H30M7S")
+                 (duration-case "P00000000000000000000000001DT0S" "P1D")
+                 (duration-case "P99D" "P99D")
+                 (duration-case "P100D" "P100D")
+                 (err= (dt/duration-parse "P999999999999999999D!") "datetime: invalid duration suffix")
+                 (err= (dt/duration-parse "P999999999999999999D") "datetime: duration overflow")
+                 (err= (dt/duration-parse "P106751991167300DT55808S") "datetime: duration overflow")
+                 (err= (dt/duration-parse "P106751991167300DT24H") "datetime: duration overflow")
+                 (err= (dt/duration-parse "PT2562047788015216H") "datetime: duration overflow")
+                 (err= (dt/duration-parse "PT153722867280912931M") "datetime: duration overflow")
+                 (err= (dt/duration-parse "PT1H9223372036854775807.X") "datetime: invalid fractional seconds in duration")
+                 (ok= (dt/duration-format (dt/make-duration 1 106751991167300 55807 999999999))
+                      "P106751991167300DT15H30M7.999999999S")
+                 (err= (dt/duration-format (dt/make-duration 1 106751991167300 55808 0))
+                       "datetime: invalid or overflowing duration")))
+       "duration 63-bit and precedence")
+      ((not (and (res/ok-p (dt/cron-parse "*/1152921504606846976 * * * *"))
+                 (err= (dt/cron-parse raw-cron) "datetime: invalid cron month field")
+                 (match imp-cron
+                   ((res/Err _) nil)
+                   ((res/Ok c) (and (ok= (dt/cron-next-n c ok-dt 0) nil)
+                                    (err= (dt/cron-next-n c ok-dt 1) "datetime: impossible cron calendar"))))))
+       "cron raw bytes and next-n")
+      (t ""))))
+
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
                   (span-append-cases) (packed-api-cases) (span-wrap-cases) (fraction-width-cases 1 100000000 10000000) (macro-boundary-cases)
-                  (forged-cron-cases))))
+                  (forged-cron-cases) (fastpath-regress-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))
