@@ -439,8 +439,7 @@ static int rec_finalize(Rec *R, bool full, bool *need_reset) {
     uint32_t old_n = (R->ob != NULL) ? R->oh->node_count : 0U;
     size_t po_bytes = 4U * ((size_t)N + 1U);
     size_t lis_reserve = full ? 0U : (56U * (size_t)N + 4U * (size_t)old_n + 136U);
-    size_t po_avail = R->app->scratch.cap - R->app->scratch.used;
-    R->pre_order = (po_bytes <= po_avail && lis_reserve <= po_avail - po_bytes)
+    R->pre_order = am_arena_fits(&R->app->scratch, po_bytes + lis_reserve)
         ? (uint32_t *)am_arena_alloc_raw(&R->app->scratch, po_bytes) : NULL;
     AssignArg a = {0};
     a.full = full;
@@ -874,9 +873,7 @@ int am_reconcile_recovery(AmApp *app) {
     am_arena_reset(&app->scratch);
     Rec R;
     rec_setup(&R, app, NULL, dst);
-    size_t po_bytes = 4U * ((size_t)sh->node_count + 1U);
-    R.pre_order = (po_bytes <= app->scratch.cap - app->scratch.used)
-        ? (uint32_t *)am_arena_alloc_raw(&app->scratch, po_bytes) : NULL;
+    R.pre_order = (uint32_t *)am_arena_alloc_raw(&app->scratch, 4U * ((size_t)sh->node_count + 1U));
     AssignArg a = { true, true, 1U, 0, 0, 0, 0, R.pre_order };
     int rc = rec_walk(&R, dst, v_assign, &a, false);
     if (rc != AM_OK) return rc;

@@ -1,0 +1,904 @@
+;;; tests/touch/allocfail/test_allocfail.aln -- Every allocation of a turn fails once, and nothing is lost.
+;;;
+;;;   test_allocfail <dir of emit.aln> [edges|fast]
+;;;
+;;; For each arena and buffer of the engine, the sweep shrinks that one until the turn's first allocation fails,
+;;; then grows it eight bytes at a time until the turn succeeds, so every allocation that sets a new high mark is
+;;; once the one that fails. The turns are the boot of a module, a step with four events, layout and reconcile on
+;;; their own, four reloads, a tape replay and a recovery reset, on the bytecode VM and on the C11 AOT module.
+;;;
+;;; After each failure the exact error code has to match, the memory past the shrunk capacity has to be untouched,
+;;; every committed byte (state, tree, code, epochs, queues) has to be the same, and the same turn with enough
+;;; memory has to give the patch of a run that never failed. All memory that the engine has given back is
+;;; overwritten before each turn, so a stale read changes the patch. The runner repeats this under UBSan, ASan
+;;; and Valgrind.
+;;;
+;;; A turn that runs short twice reports only the first shortage, and its rollback repairs what a callee left behind.
+;;; So the checks that such a turn hides are called on their own: the configured string budget, the scratch of
+;;; reconcile, the room of the tree buffer, a compaction that fails, and a node in a damaged arena.
+
+(import touch_ffi_core :as fc)
+(import touch_abi :only (abi-field abi-set abi-size abi-off extern-abi))
+
+(extern-c c-poison "allocfail_poison" ((p c-ptr) (n u64)) -> void)
+(extern-c c-unpoison "allocfail_unpoison" ((p c-ptr) (n u64)) -> void)
+(extern-abi c-anim-init "am_anim_init")
+(extern-abi c-anim-tick "am_anim_tick")
+(extern-abi c-spring-start "am_t_anim_spring_start")
+(extern-abi c-decay-start "am_t_anim_decay_start")
+(extern-abi c-snap "am_t_anim_snap_detent")
+(extern-abi c-hero-start "am_t_anim_hero_start")
+(extern-abi c-cancel "am_anim_cancel")
+(extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
+(extern-c c-reload-live "am_app_hot_reload_live"
+  ((app c-ptr) (bc c-ptr) (bl u64) (vp c-ptr) (vl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+(extern-c c-tape-init "am_dev_tape_init" ((t c-ptr)) -> void)
+(extern-c c-tape-ckpt "am_dev_tape_checkpoint" ((t c-ptr) (app c-ptr)) -> i32)
+(extern-c c-tape-rec "am_dev_tape_record" ((t c-ptr) (ev c-ptr) (n u64)) -> i32)
+(extern-c c-tape-replay "am_dev_tape_replay_reload"
+  ((app c-ptr) (t c-ptr) (bc c-ptr) (bl u64) (fl u32) (pe c-ptr) (me c-ptr) (rep c-ptr)) -> i32)
+
+;; Fixed buffers of the run: the slab config, the app, both envelopes, the saved committed bytes, the expected
+;; patch (length first), 16 KiB of 0xa5, a tape and a reload report. label names the engine in messages.
+(struct Env
+  (label str)
+  (cfg int)
+  (app int)
+  (pe int)
+  (me int)
+  (saved int)
+  (want int)
+  (fill int)
+  (tape int)
+  (rep int)
+  (edges int))
+
+;; One turn to repeat: kind 0 steps the event batch ev, 1 reloads module `code` with `flags`, 2 replays the tape on it
+;; and 3 emits a recovery reset.
+(struct Turn (name str) (kind i64) (code (pair int i64)) (flags i64) (ev int))
+
+;; One thing to shrink: arenas, or the config field at offset `field` (else -1) with the buffer it bounds (else 0), in
+;; units of `unit` bytes. `lo` is the smallest value the engine admits, `full` the real one, and code the error that a
+;; shortage gives. The sweep goes by `step`, or by `leap` steps where few allocations share much memory: nothing
+;; changes between two limits that fail with the same memory filled, and around every other pair it goes back to
+;; single steps.
+(struct Limit
+  (name str)
+  (arenas (list int))
+  (field i64)
+  (buf int)
+  (unit i64)
+  (lo i64)
+  (step i64)
+  (leap i64)
+  (full i64)
+  (code i64))
+
+;; Stop with the engine, turn and limit at hand.
+(def- need! ((env Env) (ok bool) (what str)) -> bool (!io !ffi) (fc/require! ok (cat (Env-label env) ": " what)))
+
+;; ---------------------------------------------------------------------------
+;; The app's memory
+;; ---------------------------------------------------------------------------
+
+(def- cfg-ptr ((app int)) -> int !ffi
+  (fc/ptr-add app (fx- (abi-off "AmApp" "cfg.patch_buf_bytes") (abi-off "AmSlabConfig" "patch_buf_bytes"))))
+(def- cfg-get ((app int) (field i64)) -> i64 !ffi (fc/rd-u32 (cfg-ptr app) field))
+
+;; The nursery, old generation, tree buffer, code slot, its string arena or its string table number i, the scratch arena, and which
+;; number is active.
+(def- nursery ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app (fx+ 5 i)))
+(def- old-gen ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app (fx+ 7 i)))
+(def- tree ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app i))
+(def- code-slot ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app (fx+ 9 i)))
+(def- code-strings ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app (fx+ 11 i)))
+(def- scratch-of ((app int)) -> int !ffi (fc/ptr-add app (fx- (abi-off "AmApp" "scratch.cap") (abi-off "AmArena" "cap"))))
+(def- slot-strs ((app int) (i i64)) -> int !ffi (fc/c-app-ptr app (fx+ 13 i)))
+(def- active-code ((app int)) -> i64 !ffi (abi-field "AmApp" "code_active" app))
+(def- active-state ((app int)) -> i64 !ffi (abi-field "AmApp" "state_active" app))
+(def- active-old ((app int)) -> i64 !ffi (abi-field "AmApp" "old_active" app))
+(def- active-tree ((app int)) -> i64 !ffi (abi-field "AmApp" "tree_active" app))
+(def- arena-base ((a int)) -> int !ffi (abi-field "AmArena" "base" a))
+(def- arena-region ((a int)) -> (pair int i64) !ffi (cons (arena-base a) (fc/c-arena-used a)))
+
+;; Every committed byte as (address . length): the committed fields of the app in one run, the code slot with its
+;; strings and schema, the live parts of both state spaces, and the tree. An AOT module interns the strings of its
+;; view while it mounts, so until then its slot is left out.
+(def- committed ((app int)) -> (list (pair int i64)) !ffi
+  (let* ((from (abi-off "AmApp" "code_active")) (slot (code-slot app (active-code app)))
+         (mounting (and (fx= (abi-field "AmCodeSlot" "is_aot" slot) 1) (fx= (abi-field "AmApp" "has_tree" app) 0))))
+    (list (cons (fc/ptr-add app from) (fx- (fx+ (abi-off "AmApp" "effect_len") 4) from))
+          (cons slot (if mounting 0 (abi-size "AmCodeSlot")))
+          (if mounting (cons slot 0) (arena-region (code-strings app (active-code app))))
+          (cons (abi-field "AmCodeSlot" "desc" slot) (abi-field "AmCodeSlot" "desc_len" slot))
+          (arena-region (nursery app (active-state app)))
+          (arena-region (old-gen app (active-old app)))
+          (cons (tree app (active-tree app)) (cfg-get app (abi-off "AmSlabConfig" "tree_snapshot_bytes"))))))
+
+;; Copy the regions to `to`, one after the other.
+(def- save! ((rs (list (pair int i64))) (to int)) -> i64 !ffi
+  (if (null rs) 0
+    (progn (fc/c-memcpy to (car (car rs)) (cdr (car rs)))
+           (save! (cdr rs) (fc/ptr-add to (cdr (car rs)))))))
+
+;; Number of the first region that differs from its copy, or -1.
+(def- changed-region ((rs (list (pair int i64))) (was int) (i i64)) -> i64 !ffi
+  (cond
+    ((null rs) -1)
+    ((not (fx= (fc/c-memcmp (car (car rs)) was (cdr (car rs))) 0)) i)
+    (t (changed-region (cdr rs) (fc/ptr-add was (cdr (car rs))) (fx+ i 1)))))
+
+;; Empty the measure cache and overwrite all memory that holds nothing committed, as if it had been freed and used by
+;; someone else.
+(def- scribble! ((app int) (byte i64)) -> i64 !ffi
+  (let* ((cp (cfg-ptr app)) (spare (code-slot app (fx- 1 (active-code app)))) (old (old-gen app (active-old app)))
+         (used (fc/c-arena-used old)) (old-cap (abi-field "AmSlabConfig" "old_gen_bytes" cp)))
+    (fill-arena! (fc/c-app-ptr app 4) byte (abi-field "AmSlabConfig" "frame_arena_bytes" cp))
+    (fill-arena! (scratch-of app) byte (abi-field "AmSlabConfig" "layout_scratch_bytes" cp))
+    (fill-arena! (nursery app (fx- 1 (active-state app))) byte (abi-field "AmSlabConfig" "state_nursery_bytes" cp))
+    (fc/c-memset (fc/ptr-add (arena-base old) used) byte (fx- old-cap used))
+    (fill-arena! (old-gen app (fx- 1 (active-old app))) byte old-cap)
+    (fill-arena! (code-strings app (fx- 1 (active-code app))) byte (abi-field "AmSlabConfig" "code_str_arena_bytes" cp))
+    (fc/c-memset (tree app (fx- 1 (active-tree app))) byte (abi-field "AmSlabConfig" "tree_snapshot_bytes" cp))
+    (fc/c-memset (abi-field "AmCodeSlot" "bc" spare) byte (abi-field "AmSlabConfig" "bc_max_bytes" cp))
+    (fc/c-memset (abi-field "AmCodeSlot" "consts" spare) byte (fx* 8 (abi-field "AmSlabConfig" "bc_max_consts" cp)))
+    (fc/c-memset (slot-strs app (fx- 1 (active-code app))) byte (fx* 8 (abi-field "AmSlabConfig" "bc_max_strs" cp)))
+    (fc/c-memset (abi-field "AmApp" "verify_scratch" app) byte (abi-field "AmSlabConfig" "bc_verify_scratch_bytes" cp))
+    (fc/c-memset (abi-field "AmApp" "patch_buf" app) byte (abi-field "AmSlabConfig" "patch_buf_bytes" cp))
+    (fc/c-memset (abi-field "AmApp" "effect_buf" app) byte (abi-field "AmSlabConfig" "effect_buf_bytes" cp))
+    (fc/c-memset (abi-field "AmApp" "mmq_buf" app) byte (abi-field "AmSlabConfig" "mmq_buf_bytes" cp))
+    (fc/c-memset (abi-field "AmApp" "reload_buf" app) byte (abi-field "AmSlabConfig" "reload_amst_bytes" cp))
+    (fc/c-am-mcache-flush app (abi-field "AmApp" "mcache_env_gen" app))
+    (fc/c-memset (abi-field "AmApp" "mcache_pool" app) byte (abi-field "AmSlabConfig" "mcache_pool_bytes" cp))
+    0))
+
+;; Fill the n bytes of an arena.
+(def- fill-arena! ((a int) (byte i64) (n i64)) -> i64 !ffi (progn (fc/c-memset (arena-base a) byte n) 0))
+
+;; Nothing of a turn is left: idle and not busy, both turn arenas and the spare nursery empty, no spare code.
+(def- idle! ((env Env) (what str)) -> i64 (!io !ffi)
+  (let ((app (Env-app env)))
+    (need! env (and (fx= (abi-field "AmApp" "turn_state" app) 0) (fx= (abi-field "AmApp" "busy" app) 0))
+           (cat what " leaves the turn open"))
+    (need! env (and (fx= (fc/c-arena-used (fc/c-app-ptr app 4)) 0) (fx= (fc/c-arena-used (scratch-of app)) 0)
+                    (fx= (fc/c-arena-used (nursery app (fx- 1 (active-state app)))) 0))
+           (cat what " leaves an arena in use"))
+    (need! env (fx= (abi-field "AmCodeSlot" "loaded" (code-slot app (fx- 1 (active-code app)))) 0)
+           (cat what " leaves spare code loaded"))
+    0))
+
+;; The committed bytes are those that were saved.
+(def- intact! ((env Env) (what str)) -> i64 (!io !ffi)
+  (let ((r (changed-region (committed (Env-app env)) (Env-saved env) 0)))
+    (need! env (fx= r -1) (cat what " changes committed region " (str r)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Limits
+;; ---------------------------------------------------------------------------
+
+;; Set the capacity of every arena in as.
+(def- set-caps! ((as (list int)) (v i64)) -> i64 !ffi
+  (if (null as) 0 (progn (fc/c-arena-set-cap (car as) v) (set-caps! (cdr as) v))))
+
+;; Give the arenas or the field of l the value v.
+(def- set-limit! ((app int) (l Limit) (v i64)) -> i64 !ffi
+  (set-caps! (Limit-arenas l) v)
+  (if (fx< (Limit-field l) 0) 0 (fc/wr-u32! (cfg-ptr app) (Limit-field l) v)))
+
+;; Nothing past the limit l at v was written.
+(def- limit-kept? ((env Env) (l Limit) (v i64)) -> bool !ffi
+  (and (tails-clean? env (Limit-arenas l) v (Limit-full l))
+       (or (= (Limit-buf l) 0) (tail-clean? env (Limit-buf l) (fx* (Limit-unit l) v) (fx* (Limit-unit l) (Limit-full l))))))
+
+;; Under ASan, make the memory from v to the real end of the limited arenas or buffer unreadable, so that the limit is
+;; an exact allocation; then give it back.
+(def- guard! ((l Limit) (v i64)) -> i64 !ffi
+  (guard-arenas! (Limit-arenas l) v (Limit-full l))
+  (if (= (Limit-buf l) 0) nil
+    (c-poison (fc/ptr-add (Limit-buf l) (fx* (Limit-unit l) v)) (fx* (Limit-unit l) (fx- (Limit-full l) v))))
+  0)
+(def- guard-arenas! ((as (list int)) (v i64) (full i64)) -> i64 !ffi
+  (if (null as) 0 (progn (c-poison (fc/ptr-add (arena-base (car as)) v) (fx- full v)) (guard-arenas! (cdr as) v full))))
+(def- unguard! ((l Limit)) -> i64 !ffi
+  (unguard-arenas! (Limit-arenas l) (Limit-full l))
+  (if (= (Limit-buf l) 0) nil (c-unpoison (Limit-buf l) (fx* (Limit-unit l) (Limit-full l))))
+  0)
+(def- unguard-arenas! ((as (list int)) (full i64)) -> i64 !ffi
+  (if (null as) 0 (progn (c-unpoison (arena-base (car as)) full) (unguard-arenas! (cdr as) full))))
+
+;; The bytes of [base + v, base + full) still hold 0xa5. An arena's committed part comes first and is skipped.
+(def- tail-clean? ((env Env) (base int) (v i64) (full i64)) -> bool !ffi
+  (or (fx>= v full) (fx= (fc/c-memcmp (fc/ptr-add base v) (Env-fill env) (fx- full v)) 0)))
+(def- tails-clean? ((env Env) (as (list int)) (v i64) (full i64)) -> bool !ffi
+  (or (null as)
+      (let ((used (fc/c-arena-used (car as))))
+        (and (tail-clean? env (arena-base (car as)) (if (fx< v used) used v) full) (tails-clean? env (cdr as) v full)))))
+
+;; A limit on arenas, and one on the config field at offset field.
+(def- arena-limit ((name str) (as (list int)) (leap i64) (full i64)) -> Limit (make-Limit name as -1 0 1 8 8 leap full -7))
+(def- field-limit ((app int) (name str) (field i64) (buf int) (unit i64) (lo i64) (step i64) (code i64))
+  -> Limit !ffi
+  (make-Limit name nil field buf unit lo step (if (equal name "patch") 64 1) (cfg-get app field) code))
+
+;; The arenas a turn allocates from. Which nursery it fills depends on the active state.
+(def- arena-limits ((app int) (nurseries (list int))) -> (list Limit) !ffi
+  (let ((cp (cfg-ptr app)))
+    (list (arena-limit "frame" (list (fc/c-app-ptr app 4)) 1 (abi-field "AmSlabConfig" "frame_arena_bytes" cp))
+          (arena-limit "scratch" (list (scratch-of app)) 16 (abi-field "AmSlabConfig" "layout_scratch_bytes" cp))
+          (arena-limit "nursery" nurseries 1 (abi-field "AmSlabConfig" "state_nursery_bytes" cp))
+          (make-Limit "old" (list (old-gen app 0) (old-gen app 1)) -1 0 1
+                      (fx+ 8 (fc/c-arena-used (old-gen app (active-old app)))) 8 1
+                      (abi-field "AmSlabConfig" "old_gen_bytes" cp) -7))))
+
+;; The patch buffer. This profile reports a reset that cannot fit as out of memory, but a recovery finds out while it
+;; writes and reports the frame limit.
+(def- patch-limit ((app int) (code i64)) -> Limit !ffi
+  (field-limit app "patch" (abi-off "AmSlabConfig" "patch_buf_bytes") (abi-field "AmApp" "patch_buf" app) 1 20 1 code))
+
+;; The bounded buffers a turn writes.
+(def- buffer-limits ((app int)) -> (list Limit) !ffi
+  (list (patch-limit app -7)
+        (field-limit app "tree" (abi-off "AmSlabConfig" "tree_snapshot_bytes") (tree app (fx- 1 (active-tree app))) 1 208 8 -8)
+        (field-limit app "measure" (abi-off "AmSlabConfig" "mmq_buf_bytes") (abi-field "AmApp" "mmq_buf" app) 1 44 1 -7)
+        (field-limit app "cache" (abi-off "AmSlabConfig" "mcache_pool_bytes") (abi-field "AmApp" "mcache_pool" app) 1 1 1 -7)
+        (field-limit app "cache entries" (abi-off "AmSlabConfig" "mcache_max_entries") 0 1 1 1 -7)))
+
+;; ---------------------------------------------------------------------------
+;; Turns
+;; ---------------------------------------------------------------------------
+
+;; Answer measure requests until the turn stages a patch or fails.
+(def- measured ((env Env) (rc i64) (rounds i64)) -> i64 (!io !ffi)
+  (if (and (fx= rc 1) (fx< rounds 32))
+    (measured env (fc/measure-cell (Env-app env) (Env-pe env) (Env-me env) nil) (fx+ rounds 1))
+    rc))
+
+;; Run the turn: 2 for a staged patch, else its error.
+(def- run-turn ((env Env) (tn Turn)) -> i64 (!io !ffi)
+  (let ((app (Env-app env)) (pe (Env-pe env)) (me (Env-me env)) (bc (car (Turn-code tn))) (n (cdr (Turn-code tn))))
+    (cond
+      ((fx= (Turn-kind tn) 0) (measured env (fc/c-am-step app (fc/ev-buf (Turn-ev tn)) (fc/ev-len (Turn-ev tn)) pe me) 0))
+      ((fx= (Turn-kind tn) 1) (measured env (c-reload-live app bc n 0 0 (Turn-flags tn) pe me (Env-rep env)) 0))
+      ((fx= (Turn-kind tn) 2) (measured env (c-tape-replay app (Env-tape env) bc n (Turn-flags tn) pe me (Env-rep env)) 0))
+      (t (fc/c-am-recovery-reset app pe)))))
+
+;; Keep the staged patch as the expected one, or compare it with that.
+(def- keep-patch! ((env Env)) -> i64 !ffi
+  (let ((n (fc/rd-u32 (Env-pe env) 24)))
+    (fc/wr-u32! (Env-want env) 0 n)
+    (fc/c-memcpy (fc/ptr-add (Env-want env) 8) (ffi-read-ptr (Env-pe env) 16) n)
+    n))
+(def- same-patch? ((env Env)) -> bool !ffi
+  (let ((n (fc/rd-u32 (Env-pe env) 24)))
+    (and (fx= n (fc/rd-u32 (Env-want env) 0))
+         (fx= (fc/c-memcmp (fc/ptr-add (Env-want env) 8) (ffi-read-ptr (Env-pe env) 16) n) 0))))
+
+;; Abort the staged patch. A full reset spends a view epoch even then, so give it back to keep later patches equal.
+(def- drop-patch! ((env Env) (epoch i64) (what str)) -> i64 (!io !ffi)
+  (need! env (fx= (fc/c-am-abort (Env-app env) (fc/rd-u64 (Env-pe env) 0) 1) 0) (cat what " aborts"))
+  (abi-set "AmApp" "next_view_epoch" (Env-app env) epoch)
+  0)
+
+;; The turn with all its memory gives the expected patch and leaves no trace when it is aborted.
+(def- good-turn! ((env Env) (tn Turn) (epoch i64) (what str)) -> i64 (!io !ffi)
+  (if (and (fx= (fc/rd-u32 (Env-edges env) 0) 2) (not (fx= (fxand (fc/c-slot-inc 3) 3) 1)))
+    0
+    (progn
+      (scribble! (Env-app env) 90)
+      (let ((rc (run-turn env tn)))
+        (need! env (fx= rc 2) (cat what " then gives " (str rc)))
+        (need! env (same-patch? env) (cat what " then gives another patch"))
+        (drop-patch! env epoch what)
+        (intact! env (cat what ", retried and aborted,"))))))
+
+;; One turn under limit l at v: 1 when it failed as it should, 0 when it succeeded with the expected patch.
+(def- limited-turn! ((env Env) (tn Turn) (l Limit) (v i64) (epoch i64)) -> i64 (!io !ffi)
+  (let ((app (Env-app env)) (what (cat (Turn-name tn) " with " (Limit-name l) " " (str v))))
+    (scribble! app 165)
+    (set-limit! app l v)
+    (guard! l v)
+    (let ((rc (run-turn env tn)))
+      (unguard! l)
+      (set-limit! app l (Limit-full l))
+      (fc/c-slot-set 2 (if (or (fx= rc 2) (replaying? env)) 0 (high-water env l v)))
+      (need! env (limit-kept? env l v) (cat what " writes past the limit"))
+      (if (fx= rc 2)
+        (progn (need! env (same-patch? env) (cat what " gives another patch"))
+               (drop-patch! env epoch what)
+               (intact! env (cat what ", aborted,"))
+               0)
+        (progn (need! env (fx= rc (Limit-code l)) (cat what " gives " (str rc)))
+               (need! env (and (= (fc/rd-u64 (Env-pe env) 0) 0) (= (ffi-read-ptr (Env-pe env) 16) 0))
+                      (cat what " leaves an envelope"))
+               (idle! env what)
+               (intact! env what)
+               (good-turn! env tn epoch what)
+               1)))))
+
+;; The edges buffer holds a mode (0 records, 1 replays, 2 replays and repeats the turn after every fourth failure
+;; only), a write or read position and then, for each sweep, a count and its limits. A recording run tries every limit
+;; and keeps the last one at which each allocation fails, one step short of enough, plus the first that succeeds. A
+;; replaying run, under a slow checker, tries only those.
+(def- replaying? ((env Env)) -> bool !ffi (fx> (fc/rd-u32 (Env-edges env) 0) 0))
+(def- edge-at ((env Env) (i i64)) -> i64 !ffi (fc/rd-u32 (Env-edges env) (fx+ 8 (fx* 4 i))))
+(def- edge-put! ((env Env) (i i64) (v i64)) -> i64 !ffi (fc/wr-u32! (Env-edges env) (fx+ 8 (fx* 4 i)) v))
+(def- edge-pos ((env Env)) -> i64 !ffi (fc/rd-u32 (Env-edges env) 4))
+(def- edge-pos! ((env Env) (i i64)) -> i64 !ffi (fc/wr-u32! (Env-edges env) 4 i))
+
+;; How much of the shrunk arenas or buffer the turn filled, or 0 for a limit without memory. It changes when another
+;; allocation is the one that fails. Of two arenas either can be the one in use, so their sum counts. A tree fills from
+;; both ends, and its header counts both.
+(def- high-water ((env Env) (l Limit) (v i64)) -> i64 !ffi
+  (let ((base (Limit-buf l)))
+    (cond ((not (null (Limit-arenas l))) (arenas-water (Limit-arenas l) v))
+          ((= base 0) 0)
+          ((equal (Limit-name l) "tree")
+           (fx+ (fx* 144 (abi-field "AmTreeHdr" "node_count" base)) (abi-field "AmTreeHdr" "back_bytes" base)))
+          (t (water-loop base (fx* (Limit-unit l) v))))))
+(def- arenas-water ((as (list int)) (v i64)) -> i64 !ffi
+  (if (null as) 0 (fx+ (water-loop (arena-base (car as)) v) (arenas-water (cdr as) v))))
+(def- water-loop ((base int) (v i64)) -> i64 !ffi
+  (if (or (fx= v 0) (not (fx= (fc/rd-u8 base (fx- v 1)) 165))) v (water-loop base (fx- v 1))))
+
+;; Try the limit at v on tn (vt -1), on reconcile alone (vt -2) or on a new app; each returns 1 for a failure.
+(def- attempt! ((env Env) (vt int) (tn Turn) (l Limit) (v i64) (epoch i64)) -> i64 (!io !ffi)
+  (cond ((= vt -1) (limited-turn! env tn l v epoch))
+        ((= vt -2) (limited-stage! env l v))
+        (t (limited-boot! env vt tn l v))))
+
+;; Add an edge to a sweep whose edges start at `at` and number n; returns their new number.
+(def- edge! ((env Env) (at i64) (n i64) (v i64)) -> i64 !ffi
+  (edge-put! env (fx+ (fx+ at n) 1) v)
+  (fx+ n 1))
+
+;; Grow the limit from v until the turn succeeds, then try more memory, which must not fail again. was is the last
+;; limit that failed (-1 before the first), water its high mark, fine the limit up to which single steps go. No limit
+;; is above the real size, at which the turn has to succeed. Returns the number of different failures.
+(def- record ((env Env) (vt int) (tn Turn) (l Limit) (v i64) (epoch i64) (was i64) (water i64) (fine i64) (at i64) (n i64))
+  -> i64 (!io !ffi)
+  (let* ((bad (attempt! env vt tn l v epoch)) (h (fc/c-slot-get 2)) (step (Limit-step l))
+         (new (or (fx= bad 0) (and (fx>= was 0) (not (fx= h water)))))
+         (next (fx+ v (if (fx< v fine) step (fx* step (Limit-leap l))))))
+    (need! env (or (fx= bad 0) (fx< v (Limit-full l))) (cat (Turn-name tn) " fails with all of " (Limit-name l)))
+    (cond
+      ((and new (fx>= was 0) (fx> (fx- v was) step)) (record env vt tn l (fx+ was step) epoch was water v at n))
+      ((fx= bad 0)
+       (let ((m (edge! env at (if (fx< was 0) n (edge! env at n was)) v)))
+         (edge-put! env at m)
+         (edge-pos! env (fx+ (fx+ at m) 1))
+         (more-memory! env vt tn l (fx+ v (fx* step 25)) epoch 0)
+         (fx- m 1)))
+      (t (record env vt tn l (if (fx> next (Limit-full l)) (Limit-full l) next) epoch v h fine at
+                 (if new (edge! env at n was) n))))))
+
+;; Eight larger limits after the first success, as far as the real one, all succeed.
+(def- more-memory! ((env Env) (vt int) (tn Turn) (l Limit) (v i64) (epoch i64) (i i64)) -> i64 (!io !ffi)
+  (if (or (fx>= v (Limit-full l)) (fx= i 8))
+    0
+    (progn
+      (need! env (fx= (attempt! env vt tn l v epoch) 0) (cat (Turn-name tn) " fails again with " (Limit-name l) " " (str v)))
+      (more-memory! env vt tn l (fx+ v (fx* (Limit-step l) 25)) epoch (fx+ i 1)))))
+
+;; Repeat the recorded limits from edge i to end: all fail but the last, which succeeds.
+(def- replay ((env Env) (vt int) (tn Turn) (l Limit) (epoch i64) (i i64) (end i64)) -> i64 (!io !ffi)
+  (if (fx>= i end)
+    0
+    (let ((v (edge-at env i)))
+      (need! env (fx= (attempt! env vt tn l v epoch) (if (fx= i (fx- end 1)) 0 1))
+             (cat (Turn-name tn) " with " (Limit-name l) " " (str v) " differs from the recording"))
+      (replay env vt tn l epoch (fx+ i 1) end))))
+
+;; Sweep one limit in either mode. Returns the number of failures.
+(def- sweep ((env Env) (vt int) (tn Turn) (l Limit) (epoch i64)) -> i64 (!io !ffi)
+  (let ((at (edge-pos env)))
+    (if (replaying? env)
+      (let ((n (edge-at env at)))
+        (replay env vt tn l epoch (fx+ at 1) (fx+ (fx+ at 1) n))
+        (edge-pos! env (fx+ (fx+ at 1) n))
+        (if (fx= n 0) 0 (fx- n 1)))
+      (record env vt tn l (Limit-lo l) epoch -1 0 0 at 0))))
+
+;; Sweep the turn over every limit. Returns "name:failures" words for the summary.
+(def- sweep-all ((env Env) (vt int) (tn Turn) (ls (list Limit)) (epoch i64) (acc str)) -> str (!io !ffi)
+  (if (null ls)
+    acc
+    (sweep-all env vt tn (cdr ls) epoch (cat acc " " (Limit-name (car ls)) ":" (str (sweep env vt tn (car ls) epoch))))))
+
+;; Save the committed bytes and the turn's patch, then sweep every limit in ls.
+(def- check-turn! ((env Env) (tn Turn) (ls (list Limit))) -> i64 (!io !ffi)
+  (let* ((app (Env-app env)) (epoch (abi-field "AmApp" "next_view_epoch" app)) (rc0 (run-turn env tn)))
+    (need! env (fx= rc0 2) (cat (Turn-name tn) " gives " (str rc0)))
+    (keep-patch! env)
+    (drop-patch! env epoch (Turn-name tn))
+    (save! (committed app) (Env-saved env))
+    (print (cat (Env-label env) " " (Turn-name tn) ":" (sweep-all env -1 tn ls epoch "")))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; The app under test
+;; ---------------------------------------------------------------------------
+
+;; A module file of the emit step, in a buffer of just its size.
+(def- module-of ((dir str) (name str)) -> (pair int i64) (!io !ffi)
+  (let* ((m (fc/slurp-file-bytes (cat dir "/" name ".ambc"))) (n (cdr m)) (p (fc/xalloc n)))
+    (fc/require! (fx> n 0) (cat "cannot read " name ".ambc"))
+    (fc/c-memcpy p (car m) n)
+    (fc/xfree (car m))
+    (cons p n)))
+
+;; Load the app's own code: AOT when vt is not 0.
+(def- load ((app int) (vt int) (code (pair int i64))) -> i64 !ffi
+  (if (= vt 0) (fc/c-am-load-bc app (car code) (cdr code)) (fc/c-am-reg-aot app vt)))
+
+;; The first batch, a viewport with insets, in a buffer of just its size.
+(def- viewport! () -> int (!io !ffi)
+  (let ((ev (fc/ev-new 108)))
+    (fc/ev-begin! ev 0 0 0)
+    (fc/ev-viewport! ev 16 6400 13440 1)
+    (fc/ev-insets! ev 16 32 48 1)
+    ev))
+
+;; node_id of the committed node with this kind and key.
+(def- node-id ((env Env) (kind i64) (key i64)) -> i64 (!io !ffi)
+  (let ((n (fc/find-node (Env-app env) kind key)))
+    (need! env (not (= n 0)) (cat "has no node " (str kind) "/" (str key)))
+    (abi-field "AmTNode" "node_id" n)))
+
+;; A tap, an edit and a scroll of the lazy list and of a scroll view, in one batch.
+(def- events! ((env Env)) -> int (!io !ffi)
+  (let* ((ev (fc/ev-new 201)) (app (Env-app env)) (ep (fc/c-am-ve app)))
+    (fc/ev-sync! ev app 0)
+    (fc/ev-ui! ev 2 (node-id env 5 3) 1 0 0 ep)
+    (fc/ev-text! ev (node-id env 6 4) 2 2 "typed" ep)
+    (fc/ev-scroll-lazy-h! ev (node-id env 9 7) 5 800 ep (abi-field "AmTNode" "scroll_gen" (fc/find-node app 9 7)) 1)
+    (fc/ev-ui! ev 6 (node-id env 8 8) 0 320 0 ep)
+    ev))
+
+;; The widget preset with every buffer cut to about what this app needs, so a sweep covers all of it quickly.
+(def- small-config () -> int (!io !ffi)
+  (let ((c (fc/xalloc (abi-size "AmSlabConfig"))))
+    (fc/c-memcpy c (fc/c-slab-preset 0) (abi-size "AmSlabConfig"))
+    (abi-set "AmSlabConfig" "frame_arena_bytes" c 16384)
+    (abi-set "AmSlabConfig" "state_nursery_bytes" c 1024)
+    (abi-set "AmSlabConfig" "old_gen_bytes" c 1024)
+    (abi-set "AmSlabConfig" "layout_scratch_bytes" c 8192)
+    (abi-set "AmSlabConfig" "patch_buf_bytes" c 2560)
+    (abi-set "AmSlabConfig" "effect_buf_bytes" c 256)
+    (abi-set "AmSlabConfig" "tree_snapshot_bytes" c 6656)
+    (abi-set "AmSlabConfig" "mmq_buf_bytes" c 1024)
+    (abi-set "AmSlabConfig" "mcache_pool_bytes" c 512)
+    (abi-set "AmSlabConfig" "reload_amst_bytes" c 1024)
+    (abi-set "AmSlabConfig" "code_str_arena_bytes" c 1024)
+    (abi-set "AmSlabConfig" "bc_max_bytes" c 4096)
+    (abi-set "AmSlabConfig" "bc_max_consts" c 64)
+    (abi-set "AmSlabConfig" "bc_max_strs" c 64)
+    (abi-set "AmSlabConfig" "bc_verify_scratch_bytes" c 1024)
+    c))
+
+;; Build an empty app on the slab, which holds garbage and is refused when it is one byte short.
+(def- fresh! ((env Env)) -> i64 (!io !ffi)
+  (let* ((cfg (Env-cfg env)) (n (fc/c-am-req-bytes-for cfg)) (app (Env-app env)))
+    (fc/c-memset app 165 n)
+    (need! env (= (fc/c-am-init-cfg-prof 2 63 app (- n 1) cfg) 0) "app init in a slab one byte short")
+    (need! env (= (fc/c-am-init-cfg-prof 2 63 app n cfg) app) "app init")
+    0))
+
+;; Limits of a module load on top of those of a turn: code slot i's string arena and the module sizes. A shortage of
+;; the latter is a module this tier does not admit.
+(def- code-limits ((app int) (i i64)) -> (list Limit) !ffi
+  (let ((slot (code-slot app i)))
+    (list (arena-limit "code strings" (list (code-strings app i)) 1 (cfg-get app (abi-off "AmSlabConfig" "code_str_arena_bytes")))
+          (field-limit app "module" (abi-off "AmSlabConfig" "bc_max_bytes") (abi-field "AmCodeSlot" "bc" slot) 1 80 64 -22)
+          (field-limit app "constants" (abi-off "AmSlabConfig" "bc_max_consts") (abi-field "AmCodeSlot" "consts" slot) 8 1 1 -22)
+          (field-limit app "strings" (abi-off "AmSlabConfig" "bc_max_strs") (slot-strs app i) 8 1 1 -22)
+          (field-limit app "verifier" (abi-off "AmSlabConfig" "bc_verify_scratch_bytes")
+                       (abi-field "AmApp" "verify_scratch" app) 1 1 8 -22))))
+
+;; Code slot i's string arena with the configured budget that goes with it, by the byte.
+(def- string-budget ((app int) (i i64)) -> Limit !ffi
+  (let ((field (abi-off "AmSlabConfig" "code_str_arena_bytes")))
+    (make-Limit "string budget" (list (code-strings app i)) field 0 1 1 1 8 (cfg-get app field) -7)))
+
+;; Load and mount under l at v on a new app: 1 when that failed, 0 when it gave the expected patch. A failed load is
+;; repeated on the same app with all the memory; a failed mount must first leave the loaded state alone.
+(def- limited-boot! ((env Env) (vt int) (tn Turn) (l Limit) (v i64)) -> i64 (!io !ffi)
+  (fresh! env)
+  (let ((app (Env-app env)) (what (cat "boot with " (Limit-name l) " " (str v))))
+    (set-limit! app l v)
+    (guard! l v)
+    (let ((rc (load app vt (Turn-code tn))))
+      (unguard! l)
+      (if (fx= rc 0)
+        (progn (set-limit! app l (Limit-full l))
+               (save! (committed app) (Env-saved env))
+               (limited-turn! env tn l v 1))
+        (progn
+          (set-limit! app l (Limit-full l))
+          (fc/c-slot-set 2 (if (replaying? env) 0 (high-water env l v)))
+          (need! env (limit-kept? env l v) (cat what " writes past the limit"))
+          (need! env (fx= rc (Limit-code l)) (cat what " gives " (str rc)))
+          (idle! env what)
+          (need! env (and (fx= (abi-field "AmApp" "has_tree" app) 0) (= (fc/c-app-u64 app 0) 1)
+                          (fx= (abi-field "AmApp" "code[0].loaded" app) 0)) (cat what " commits something"))
+          (scribble! app 90)
+          (need! env (fx= (load app vt (Turn-code tn)) 0) (cat what " cannot load again"))
+          (save! (committed app) (Env-saved env))
+          (good-turn! env tn 1 what)
+          1)))))
+
+;; Boot under every limit, then leave the app mounted with its first tree committed.
+(def- check-boot! ((env Env) (vt int) (code (pair int i64))) -> i64 (!io !ffi)
+  (let* ((app (Env-app env)) (ev (viewport!)) (tn (make-Turn "mount" 0 code 0 ev)))
+    (fresh! env)
+    (need! env (fx= (load app vt code) 0) "loads")
+    (need! env (fx= (run-turn env tn) 2) "mounts")
+    (keep-patch! env)
+    (check-admission! env vt tn)
+    (fresh! env)
+    (print (cat (Env-label env) " boot:"
+             (sweep-all env vt tn
+               (cons (string-budget app 0)
+                     (append (arena-limits app (list (nursery app 0) (nursery app 1)))
+                             (append (buffer-limits app) (code-limits app 0))))
+               1 "")))
+    (fresh! env)
+    (need! env (and (fx= (load app vt code) 0) (fx= (run-turn env tn) 2)) "mounts for good")
+    (fc/ev-free ev)
+    (commit! env)))
+
+;; The configured string budget, on apps that really are built with it. `need` is what the module's literals take: a
+;; budget one byte short is refused, twice and without a trace, by the VM as it copies them and by AOT code before its
+;; init runs. The exact budget mounts with the expected patch.
+(def- check-admission! ((env Env) (vt int) (tn Turn)) -> i64 (!io !ffi)
+  (let* ((app (Env-app env)) (cfg (Env-cfg env)) (code (Turn-code tn))
+         (field (abi-off "AmSlabConfig" "code_str_arena_bytes")) (was (fc/rd-u32 cfg field)))
+    (fresh! env)
+    (need! env (fx= (load app 0 code) 0) "loads the bytecode")
+    (let ((need (fc/c-arena-used (code-strings app 0))))
+      (fc/wr-u32! cfg field (fx- need 1))
+      (fresh! env)
+      (let ((fields (list (car (committed app)))))
+        (save! fields (Env-saved env))
+        (refused-load! env vt code fields "a string budget one byte short")
+        (refused-load! env vt code fields "the same budget again"))
+      (fc/wr-u32! cfg field need)
+      (fresh! env)
+      (need! env (and (fx= (load app vt code) 0) (fx= (run-turn env tn) 2) (same-patch? env)) "mounts with the exact string budget")
+      (print (cat (Env-label env) " admission: strings " (str need))))
+    (fc/wr-u32! cfg field was)))
+(def- refused-load! ((env Env) (vt int) (code (pair int i64)) (fields (list (pair int i64))) (what str)) -> i64 (!io !ffi)
+  (let ((rc (load (Env-app env) vt code)))
+    (need! env (fx= rc -7) (cat what " gives " (str rc)))
+    (idle! env what)
+    (need! env (fx= (abi-field "AmApp" "code[0].loaded" (Env-app env)) 0) (cat what " leaves code loaded"))
+    (need! env (fx= (changed-region fields (Env-saved env) 0) -1) (cat what " changes the app"))
+    0))
+
+;; Commit the staged patch and take its effects.
+(def- commit! ((env Env)) -> i64 (!io !ffi)
+  (need! env (fx= (fc/c-am-commit (Env-app env) (fc/rd-u64 (Env-pe env) 0)) 0) "commits")
+  (fc/c-am-ack-effects (Env-app env))
+  0)
+
+;; The limits of a turn that keeps its code.
+(def- turn-limits ((app int)) -> (list Limit) !ffi
+  (append (arena-limits app (list (nursery app (fx- 1 (active-state app))))) (buffer-limits app)))
+
+;; Layout and reconcile of a toggle, which adds three nodes before others: no moves, but the ids need sorting.
+(def- check-insert! ((env Env) (code (pair int i64))) -> i64 (!io !ffi)
+  (let* ((ev (fc/ev-new 64)) (app (Env-app env)))
+    (fc/ev-sync! ev app 0)
+    (fc/ev-ui! ev 5 (node-id env 10 10) 6 1 0 (fc/c-am-ve app))
+    (check-turn! env (make-Turn "toggle" 0 code 0 ev) (list (nth 1 (turn-limits app)) (nth 0 (turn-limits app))))
+    (check-stages! env (make-Turn "toggle" 0 code 0 ev) -1)
+    (fc/ev-free ev)))
+
+;; Scratch that reconcile cannot do without in the step to the mixed order, when it walks the tree instead of keeping
+;; its preorder: a match link per old node and one more, the index of one lazy list, and the move plan of eleven old
+;; and eleven new cells (one rank per old cell and one more, 14 words per new one, eight words).
+(def- least-scratch ((app int)) -> i64 !ffi
+  (let ((old (abi-field "AmTreeHdr" "node_count" (tree app (active-tree app)))))
+    (fx+ (fxand (fx+ (fx* 4 (fx+ old 1)) 7) -8) (fx+ 32 (fx* 4 (fx+ 12 (fx+ (fx* 14 11) 8)))))))
+
+;; Layout and reconcile of a staged step again, with the scratch shrunk only for reconcile, which needs less than
+;; layout when the tree buffer is mostly empty. Kept apart, each of its allocations can be the one that fails. The
+;; first success needs exactly `least` bytes, unless that is -1. With more scratch reconcile keeps its preorder, so
+;; every limit up to 4 KiB has to succeed too.
+(def- check-stages! ((env Env) (tn Turn) (least i64)) -> i64 (!io !ffi)
+  (let* ((app (Env-app env)) (l (nth 1 (arena-limits app nil))) (epoch (abi-field "AmApp" "next_view_epoch" app))
+         (at (edge-pos env)))
+    (need! env (fx= (run-turn env tn) 2) "steps before its stages")
+    (let* ((fails (sweep env -2 tn l epoch)) (first (edge-at env (fx+ at (edge-at env at)))) (from (edge-pos env)))
+      (need! env (or (fx= least -1) (fx= least first))
+             (cat (Turn-name tn) " reconcile needs " (str first) " bytes of scratch, not " (str least)))
+      (if (replaying? env) (replay-good env tn l (fx+ from 1) (fx+ (fx+ from 1) (edge-at env from)))
+        (edge-put! env from (record-good env tn l first -1 from 0)))
+      (print (cat (Env-label env) " " (Turn-name tn) " reconcile: scratch:" (str fails) " kept:" (str (edge-at env from))))
+      (edge-pos! env (fx+ (fx+ from 1) (edge-at env from))))
+    (drop-patch! env epoch "stages")
+    (intact! env "stages, aborted,")))
+
+;; Reconcile with v bytes of scratch: 1 for -7, 0 for the expected patch, and nothing else.
+(def- limited-stage! ((env Env) (l Limit) (v i64)) -> i64 (!io !ffi)
+  (let ((app (Env-app env)) (what (cat "reconcile with scratch " (str v))))
+    (need! env (fx= (fc/c-am-layout-run app) 0) (cat what " cannot lay out"))
+    (fc/c-memset (arena-base (scratch-of app)) 165 (Limit-full l))
+    (set-limit! app l v)
+    (guard! l v)
+    (let ((rc (fc/c-am-reconcile-emit app)))
+      (unguard! l)
+      (set-limit! app l (Limit-full l))
+      (fc/c-slot-set 2 (if (replaying? env) 0 (high-water env l v)))
+      (need! env (limit-kept? env l v) (cat what " writes past the limit"))
+      (need! env (or (fx= rc -7) (and (fx= rc (fc/rd-u32 (Env-want env) 0)) (same-patch? env))) (cat what " gives " (str rc)))
+      (if (fx= rc -7) 1 0))))
+
+;; Every limit from the first success to 4 KiB succeeds. Keep the pairs between which the memory filled changes, where
+;; reconcile starts to use more. Returns how many limits were kept.
+(def- record-good ((env Env) (tn Turn) (l Limit) (v i64) (water i64) (at i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx> v 4096) n
+    (progn
+      (need! env (fx= (limited-stage! env l v) 0) (cat (Turn-name tn) " reconcile fails again with scratch " (str v)))
+      (let ((h (fc/c-slot-get 2)))
+        (record-good env tn l (fx+ v 8) h at
+          (if (or (fx= water -1) (fx= h water)) n (edge! env at (edge! env at n (fx- v 8)) v)))))))
+(def- replay-good ((env Env) (tn Turn) (l Limit) (i i64) (end i64)) -> i64 (!io !ffi)
+  (if (fx>= i end) 0
+    (let ((v (edge-at env i)))
+      (need! env (fx= (limited-stage! env l v) 0) (cat (Turn-name tn) " reconcile fails again with scratch " (str v)))
+      (replay-good env tn l (fx+ i 1) end))))
+
+;; Reconcile of the small app after a tap: a match link per old node and one more, then for matching seven children to
+;; eight a table of 16 slots and a pair for each new child.
+(def- check-small! ((env Env) (dir str)) -> i64 (!io !ffi)
+  (let* ((code (module-of dir "small")) (app (Env-app env)) (vp (viewport!)))
+    (fresh! env)
+    (need! env (and (fx= (load app 0 code) 0) (fx= (run-turn env (make-Turn "small mount" 0 code 0 vp)) 2)) "mounts the small app")
+    (commit! env)
+    (let* ((ev (fc/ev-new 64)) (tap (make-Turn "small tap" 0 code 0 ev)))
+      (fc/ev-sync! ev app 0)
+      (fc/ev-ui! ev 2 (node-id env 1 1) 1 0 0 (fc/c-am-ve app))
+      (check-turn! env tap (list (nth 1 (turn-limits app))))
+      (check-stages! env tap (fx+ 40 (fx+ (fx* 4 16) (fx* 8 8))))
+      (fc/ev-free ev))
+    (fc/ev-free vp)
+    (fc/xfree (car code))))
+
+;; Reload into each target: the same schema, a new field with and without a migrate function, and a reset, then replay
+;; the step from a tape. The new code runs on the VM, so the AOT app only leaves by the first and the last. Layout and
+;; the patch take the same memory as in a step, so one reload is enough for their buffers.
+(def- check-reloads! ((env Env) (dir str) (ev int)) -> i64 (!io !ffi)
+  (let* ((app (Env-app env)) (same (module-of dir "same")) (auto (module-of dir "auto")) (migrate (module-of dir "migrate"))
+         (code (code-limits app (fx- 1 (active-code app)))) (turn (turn-limits app)) (tape (Env-tape env))
+         (some (list (nth 0 turn) (nth 2 turn) (nth 3 turn) (nth 0 code)))
+         (saved (field-limit app "saved state" (abi-off "AmSlabConfig" "reload_amst_bytes") (abi-field "AmApp" "reload_buf" app)
+                             1 1 1 -9)))
+    (check-turn! env (make-Turn "reload diff" 1 same 1 ev) (cons saved some))
+    (if (fx= (abi-field "AmApp" "code[0].is_aot" app) 1) nil
+      (progn (check-turn! env (make-Turn "reload migrate" 1 migrate 0 ev) some)
+             (check-turn! env (make-Turn "reload auto" 1 auto 3 ev) (cons saved (append turn code)))
+             (check-turn! env (make-Turn "reload reset" 1 auto 4 ev) some)))
+    (c-tape-init tape)
+    (abi-set "AmApp" "ctx.work" app 0)
+    (abi-set "AmApp" "ctx.trap" app -5)
+    (need! env (fx= (c-tape-ckpt tape app) 0) "saves a tape checkpoint after a turn that ran out of work")
+    (need! env (fx= (c-tape-rec tape (fc/ev-buf ev) (fc/ev-len ev)) 0) "records a tape")
+    (check-turn! env (make-Turn "tape" 2 same 1 ev) some)
+    (free-all! (list (car same) (car auto) (car migrate)))))
+
+;; All of it on one engine: vt is the AOT module, or 0 for bytecode.
+(def- check-engine ((dir str) (vt int) (label str) (edges int)) -> i64 (!io !ffi)
+  (let* ((cfg (small-config))
+         (env (make-Env label cfg (fc/c-calloc 1 (fc/c-am-req-bytes-for cfg)) (fc/xalloc 72) (fc/xalloc 32)
+                        (fc/xalloc 16384) (fc/xalloc 2568) (fc/xalloc 16384) (fc/xalloc (abi-size "AmDevTape"))
+                        (fc/xalloc 24) edges))
+         (code (module-of dir "app")) (app (Env-app env)))
+    (fc/c-memset (Env-fill env) 165 16384)
+    (check-boot! env vt code)
+    (check-insert! env code)
+    (let* ((ev (events! env)) (step (make-Turn "step" 0 code 0 ev)))
+      (check-turn! env step
+        (cons (field-limit app "effects" (abi-off "AmSlabConfig" "effect_buf_bytes") (abi-field "AmApp" "effect_buf" app) 1 16 1 -7)
+              (turn-limits app)))
+      (check-stages! env step (least-scratch app))
+      (check-turn! env (make-Turn "recovery" 3 code 0 0) (list (nth 1 (arena-limits app nil)) (patch-limit app -8)))
+      (need! env (fx= (run-turn env step) 2) "steps for good")
+      (commit! env)
+      (fc/ev-free ev))
+    (let ((ev (events! env)))
+      (check-turn! env (make-Turn "step back" 0 code 0 ev) (turn-limits app))
+      (check-reloads! env dir ev)
+      (fc/ev-free ev))
+    (if (= vt 0) (check-small! env dir) 0)
+    (fc/c-am-destroy app)
+    (fc/xfree (car code))
+    (free-all! (list cfg app (Env-pe env) (Env-me env) (Env-saved env) (Env-want env) (Env-fill env) (Env-tape env)
+                     (Env-rep env)))))
+
+;; Free every block in ps.
+(def- free-all! ((ps (list int))) -> i64 !ffi (if (null ps) 0 (progn (fc/xfree (car ps)) (free-all! (cdr ps)))))
+
+;; ---------------------------------------------------------------------------
+;; Memory outside a turn
+;; ---------------------------------------------------------------------------
+
+;; A node with a property and a child, built into arena `ar` of the turn's context: its error, or 0.
+(def- node-in ((ctx int) (ar int) (args int) (ep int)) -> i64 (!io !ffi)
+  (fc/c-ctx-set-arena ctx ar)
+  (fc/c-ctx-set-trap ctx 0)
+  (fc/wr-i32! ep 0 99)
+  (let ((v (fc/c-rt-mk-vnode ctx args 5 ep)))
+    (fc/require! (eq (= v (fc/k-nil)) (not (fx= (fc/rd-i32 ep 0) 0))) "a node or an error")
+    (fc/rd-i32 ep 0)))
+
+;; An arena that says it used more than it has, as after a stray write or a wrong context, must not be written at all.
+;; The node constructor fills its slot before it takes it, so it checks the room itself.
+(def- damaged! ((ctx int) (args int) (ep int) (mem int) (ar int) (cap i64) (used i64)) -> i64 (!io !ffi)
+  (fc/c-memset mem 165 8192)
+  (fc/c-arena-init ar mem cap 0)
+  (fc/c-arena-set-used ar used)
+  (c-poison (fc/ptr-add mem cap) (fx- 8192 cap))
+  (let ((rc (node-in ctx ar args ep)) (what (cat "a node in an arena with " (str used) " of " (str cap) " bytes used")))
+    (c-unpoison mem 8192)
+    (fc/require! (fx= rc -7) (cat what " gives " (str rc)))
+    (fc/require! (and (fx= (fc/c-ctx-get-trap ctx) -7) (fx= (fc/c-arena-used ar) used)) (cat what " moves the arena"))
+    (fc/require! (fx= (changed-region (list (cons mem 4096)) (fc/ptr-add mem 4096) 0) -1) (cat what " writes to it"))
+    0))
+
+;; The room of the tree buffer, laid out on its own with `work` units: a root whose one property takes 16 bytes from
+;; the end, and a child without any. The child's node must be refused before its fill charges for it, or it would
+;; overlap that property; nothing later in this tree would notice.
+(def- tree-room ((app int) (view int) (cap i64) (work i64)) -> i64 (!io !ffi)
+  (let* ((field (abi-off "AmSlabConfig" "tree_snapshot_bytes"))
+         (cp (cfg-ptr app))
+         (buf (tree app (fx- 1 (active-tree app))))
+         (full (fc/rd-u32 cp field)))
+    (fc/c-memset buf 165 full)
+    (abi-set "AmApp" "turn.view_root" app view)
+    (abi-set "AmApp" "turn.frame_mark" app (fc/c-arena-used (fc/c-app-ptr app 4)))
+    (abi-set "AmApp" "turn.fuel_mark" app 1000)
+    (abi-set "AmApp" "turn.work_mark" app work)
+    (fc/c-ctx-set-trap (fc/c-app-ptr app 3) 0)
+    (fc/wr-u32! cp field cap)
+    (c-poison (fc/ptr-add buf cap) (fx- full cap))
+    (let ((rc (fc/c-am-layout-run app)))
+      (c-unpoison buf full)
+      (fc/wr-u32! cp field full)
+      rc)))
+(def- check-tree-room ((app int) (view int)) -> i64 (!io !ffi)
+  (fc/require! (fx= (tree-room app view 352 1) -8) "two nodes and a property do not fit in 352 bytes")
+  (fc/require! (fx= (tree-room app view 360 1) -8) "nor in 360")
+  (fc/require! (fx= (tree-room app view 368 1) -5) "in 368 the child is reached, and then the work runs out")
+  (fc/require! (fx= (tree-room app view 368 1000) 0) "with work, 368 bytes are enough")
+  0)
+
+;; A compaction that cannot fit gives back what the attempt before it took. A whole turn hides that, because its
+;; rollback restores the same field. The frozen vector of n elements goes straight to the old generation.
+(def- check-compaction ((app int)) -> i64 (!io !ffi)
+  (let* ((ctx (fc/c-app-ptr app 3)) (el (fc/xalloc 80)) (ep (fc/xalloc 4)) (out (fc/xalloc 8))
+         (old (old-gen app (active-old app))) (spare (old-gen app (fx- 1 (active-old app))))
+         (cap (abi-field "AmArena" "cap" old)) (used (fc/c-arena-used old)))
+    (fc/c-am-turn-begin app 0)
+    (let ((v (fc/c-rt-freeze ctx (fc/c-rt-mk-vec ctx el 10 ep) ep)))
+      (fc/require! (fx= (fc/rd-i32 ep 0) 0) "a frozen vector")
+      (fc/c-arena-set-cap old (fx+ used 88)) (fc/c-arena-set-cap spare 88)
+      (fc/require! (fx= (fc/c-am-gc-stage-state app v out) -7) "a compaction over the threshold runs out of memory")
+      (fc/require! (and (fx= (fc/c-arena-used old) used) (fx= (fc/c-arena-used spare) 0) (= (fc/rd-u64 out 0) (fc/k-nil)))
+                   "a failed compaction gives back both old spaces")
+      (fc/c-arena-set-cap old cap) (fc/c-arena-set-cap spare cap)
+      (fc/require! (and (fx= (fc/c-am-gc-stage-state app v out) 0) (fx= (fc/c-arena-used old) (fx+ used 88)))
+                   "with memory the vector is promoted"))
+    (fc/c-am-turn-rollback app)
+    (free-all! (list el ep out))))
+
+;; Full, overrun by a word and by a lot, and without memory; then the exact room, and one word less.
+(def- check-node-room () -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create-cfg 63 (fc/c-slab-preset 0))) (ctx (fc/c-app-ptr app 3)) (frame (fc/c-app-ptr app 4))
+         (args (fc/xalloc 40)) (ep (fc/xalloc 4)) (mem (fc/xalloc 8192)) (ar (fc/xalloc (abi-size "AmArena"))))
+    (fc/c-am-turn-begin app 0)
+    (ffi-write-u64 args 8 (fc/val-from-i59 1))
+    (ffi-write-u64 args 16 (fc/k-nil)) (ffi-write-u64 args 24 (fc/k-nil)) (ffi-write-u64 args 32 (fc/k-nil))
+    (fc/require! (fx= (node-in ctx frame args ep) 0) "a child node")
+    (let ((child (fc/c-rt-mk-vnode ctx args 5 ep))
+          (prop (fc/c-rt-mk-pair ctx (fc/val-from-i59 1) (fc/val-from-i59 255) ep)))
+      (ffi-write-u64 args 16 prop)
+      (ffi-write-u64 args 16 (fc/c-rt-mk-vec ctx (fc/ptr-add args 16) 1 ep))
+      (ffi-write-u64 args 32 child)
+      (ffi-write-u64 args 32 (fc/c-rt-mk-vec ctx (fc/ptr-add args 32) 1 ep)))
+    (check-tree-room app (fc/c-rt-mk-vnode ctx args 5 ep))
+    (damaged! ctx args ep mem ar 1024 1024)
+    (damaged! ctx args ep mem ar 1024 1032)
+    (damaged! ctx args ep mem ar 0 2048)
+    (fc/c-arena-init ar 0 4096 0)
+    (fc/require! (fx= (node-in ctx ar args ep) -7) "a node in an arena without memory")
+    (fc/c-arena-init ar mem 4096 0)
+    (fc/require! (fx= (node-in ctx ar args ep) 0) "a node with room")
+    (let ((n (fc/c-arena-used ar)))
+      (damaged! ctx args ep mem ar 4096 (fx- 4104 n))
+      (fc/c-arena-init ar mem n 0)
+      (fc/require! (and (fx= (node-in ctx ar args ep) 0) (fx= (fc/c-arena-used ar) n)) "a node that just fits"))
+    (ffi-write-u64 args 16 (fc/k-true))
+    (fc/c-arena-set-used ar 8000)
+    (fc/require! (fx= (node-in ctx ar args ep) -1) "bad properties come before the lack of room")
+    (check-compaction app)
+    (fc/c-am-destroy app)
+    (free-all! (list args ep mem ar))))
+
+;; Start animation `kind` for node nid: its handle, or 65535 when no slot is free. cfg holds a spring at 0, a decay at
+;; 64, detents at 128 and two rectangles at 144 and 168.
+(def- start ((eng int) (cfg int) (kind i64) (nid i64)) -> i64 !ffi
+  (cond
+    ((fx= kind 0) (c-spring-start eng nid 24 0 0.0 0.0 100.0 cfg))
+    ((fx= kind 1) (c-decay-start eng nid 31 0 0.0 900.0 (fc/ptr-add cfg 64)))
+    ((fx= kind 2) (c-snap eng nid 31 0 10.0 50.0 0.998 (fc/ptr-add cfg 128) 2 cfg 0))
+    (t (c-hero-start eng nid (fc/ptr-add cfg 144) (fc/ptr-add cfg 168) 0.0 0.0 1.0 cfg))))
+
+;; Start 64 animations of all kinds; returns the last handle.
+(def- fill-engine! ((eng int) (cfg int) (i i64) (last i64)) -> i64 (!io !ffi)
+  (if (fx= i 64) last
+    (let ((h (start eng cfg (fxand i 3) (fx+ i 1))))
+      (fc/require! (not (fx= h 65535)) "an animation slot is free")
+      (fill-engine! eng cfg (fx+ i 1) h))))
+
+;; No kind starts on a full engine or changes it.
+(def- all-refused! ((eng int) (was int) (cfg int) (kind i64)) -> i64 (!io !ffi)
+  (if (fx= kind 4) 0
+    (progn (fc/require! (fx= (start eng cfg kind 99) 65535) (cat "animation kind " (str kind) " starts on a full engine"))
+           (fc/require! (fx= (fc/c-memcmp eng was (abi-size "AmAnimEngine")) 0)
+             (cat "refused kind " (str kind) " changes the engine"))
+           (all-refused! eng was cfg (fx+ kind 1)))))
+
+;; Tick a copy of the engine with room for n of its 64 records, for each n: the first n records of a full tick, and
+;; nothing after them.
+(def- short-ticks! ((was int) (eng int) (want int) (out int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 64) 0
+    (progn
+      (fc/c-memcpy eng was (abi-size "AmAnimEngine"))
+      (fc/c-memset out 165 1536)
+      (c-poison (fc/ptr-add out (fx* 12 n)) (fx- 1536 (fx* 12 n)))
+      (fc/require! (fx= (c-anim-tick eng 8333 out n) n) (cat "a tick with room for " (str n)))
+      (c-unpoison out 1536)
+      (fc/require! (and (fx= (fc/c-memcmp out want (fx* 12 n)) 0)
+                        (fx= (fc/c-memcmp (fc/ptr-add out (fx* 12 n)) (fc/ptr-add out 768) (fx- 768 (fx* 12 n))) 0))
+                   (cat "the records of a tick with room for " (str n)))
+      (short-ticks! was eng want out (fx+ n 1)))))
+
+;; The 65th animation is refused, whatever its kind, and the 64 others go on as if nobody had asked. A cancelled slot
+;; is free again.
+(def- check-animation () -> i64 (!io !ffi)
+  (let* ((n (abi-size "AmAnimEngine")) (eng (fc/xalloc n)) (was (fc/xalloc n)) (cfg (fc/xalloc 192)) (out (fc/xalloc 1536))
+         (want (fc/xalloc 768)))
+    (ffi-write-f64 cfg 0 400.0) (ffi-write-f64 cfg 8 36.0) (ffi-write-f64 cfg 16 1.0)
+    (ffi-write-f64 cfg 24 0.01) (ffi-write-f64 cfg 32 0.01)
+    (ffi-write-f64 cfg 64 0.998) (ffi-write-f64 cfg 72 1.0)
+    (ffi-write-f64 cfg 128 0.0) (ffi-write-f64 cfg 136 100.0)
+    (ffi-write-f32 cfg 152 50.0) (ffi-write-f32 cfg 156 50.0) (ffi-write-f32 cfg 164 1.0)
+    (ffi-write-f32 cfg 168 100.0) (ffi-write-f32 cfg 176 90.0) (ffi-write-f32 cfg 180 90.0) (ffi-write-f32 cfg 188 1.0)
+    (c-anim-init eng)
+    (let ((h (fill-engine! eng cfg 0 0)))
+      (fc/c-memcpy was eng n)
+      (all-refused! eng was cfg 0)
+      (fc/require! (fx= (c-anim-tick eng 8333 want 64) 64) "a full tick")
+      (short-ticks! was eng want out 0)
+      (fc/c-memcpy eng was n)
+      (fc/require! (c-cancel eng h) "an animation is cancelled")
+      (fc/require! (and (not (fx= (start eng cfg 0 99) 65535)) (fx= (start eng cfg 0 99) 65535)) "a cancelled slot is free once"))
+    (free-all! (list eng was cfg out want))))
+
+;; Entrypoint. Without a second argument every limit is tried and the edges go to <dir>/edges.bin. With "edges" only
+;; those of that file are, and with "fast" the turn is also repeated less often.
+(def main () -> i64 (!io !ffi !fs !fs-ro)
+  (let* ((av (sys-argv)) (dir (nth 1 av)) (path (cat dir "/edges.bin")) (edges (fc/xalloc 65536)))
+    (if (fx= (len av) 2) nil
+      (let ((b (read-file path)))
+        (ffi-write-bytes edges (len b) b)
+        (fc/wr-u32! edges 0 (if (equal (nth 2 av) "fast") 2 1)) (fc/wr-u32! edges 4 0)))
+    (check-engine dir 0 "bytecode" edges)
+    (check-engine dir (c-vtable 0) "C11 AOT" edges)
+    (if (fx= (len av) 2) (write-file path (ffi-read-str edges (fx+ 8 (fx* 4 (fc/rd-u32 edges 4))))) nil)
+    (fc/xfree edges)
+    (check-node-room)
+    (check-animation)
+    (print "[PASS] allocation failure")
+    0))

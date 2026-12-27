@@ -178,6 +178,8 @@ C(AM_BC_MAX_CODE_WORDS, 524288) C(AM_BC_MAX_LOCALS, 64) C(AM_BC_MAX_ARITY, 16) C
 C(AM_MAX_PATCH_OPS, 65536)
 FN(am_engine_view, i32, AmApp *, AmCodeSlot *, u64, u64 *) FN(am_engine_render_row, i32, AmApp *, AmCodeSlot *, u64, u32, u32, u64 *)
 FN(am_engine_migrate, i32, AmApp *, AmCodeSlot *, u64, u64, u64 *) FN(am_engine_has_render_row, bool, const AmCodeSlot *)
+A(effect_buf, 328, u8 *) A(mmq_buf, 352, u8 *) A(verify_scratch, 400, u8 *) A(reload_buf, 408, u8 *)
+A(mcache_pool, 424, u8 *) A(effect_len, 195492, u32) M(AmTreeHdr, back_bytes, 24, u32) M(AmTNode, scroll_gen, 88, u32)
 A(scratch.base, 288, u8 *) A(scratch.cap, 296, size_t) M(AmExecCtx, cap_mask, 104, u32)
 S(AmEfWriter, 24) M(AmEfWriter, len, 12, u32) M(AmAotVTable, abi_version, 0, u32) M(AmAotVTable, cap_mask, 4, u32)
 M(AmAotVTable, schema_hash, 8, u64) M(AmAotVTable, schema_desc, 16, const u8 *)
@@ -205,7 +207,7 @@ FN(am_app_hot_reload, i32, AmApp *, const u8 *, size_t, const u8 *, size_t, AmPa
 FN(am_sd_index, i32, AmExecCtx *, const u8 *, u32, u32 **, u32 *)
 FN(am_reload_client_mac, void, const u8 *, const u8 *, const u8 *, u64, const u8 *, u32, u8 *)
 S(AmDevTape, 197152) M(AmDevTape, ckpt_amst[0], 0, u8) M(AmDevTape, ckpt_len, 65536, u32)
-S(AmTapeReplayReport, 24) M(AmTapeReplayReport, failed_turn_idx, 4, i32) M(AmTapeReplayReport, reload, 8, AmLiveReloadReport)
+S(AmLiveReloadReport, 16) S(AmTapeReplayReport, 24) M(AmTapeReplayReport, failed_turn_idx, 4, i32) M(AmTapeReplayReport, reload, 8, AmLiveReloadReport)
 M(AmDevTape, ckpt_schema_hash, 65544, u64) M(AmDevTape, has_ckpt, 131092, bool)
 M(AmDevTape, ev_off[0], 196632, u32) M(AmDevTape, ev_len[0], 196888, u32) M(AmDevTape, turn_count, 197144, u32)
 C(sizeof(((AmDevTape *)0)->ckpt_amst), 65536) C(sizeof(((AmDevTape *)0)->ev_buf), 65536)
@@ -250,7 +252,7 @@ FN(am_ios_host_enqueue_deep_link, i32, AmIosHost *, const u8 *, u16)
 #endif
 
 int32_t am_t_errno(void) { return errno; }
-/* Opens a regular file without blocking and stores its size, or returns -1. */
+/* Opens a regular file without blocking and stores its size, else -1. */
 int32_t am_t_open_file(const char *path, int64_t *size) {
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     struct stat st;
@@ -267,17 +269,15 @@ const AmSlabConfig *am_t_slab_preset(int32_t id) {
     return &AM_SLAB_MAX;
 }
 
-void am_t_arena_init(AmArena *ar, uint8_t *base, uint64_t cap, uint32_t id) { am_arena_init(ar, base, (size_t)cap, (uint8_t)id); }
-void am_t_arena_reset(AmArena *ar) { am_arena_reset(ar); }
 int32_t am_t_arena_contains(const AmArena *ar, const void *p, uint64_t n) { return am_arena_contains(ar, p, (size_t)n) ? 1 : 0; }
 int32_t am_t_ptr_valid(const AmArena *s, const void *p, uint32_t tag) { return am_ptr_valid(s, p, (uint8_t)tag) ? 1 : 0; }
-int64_t am_t_lazy_logical_base(int64_t sy, int64_t lb, int64_t ch, int32_t sc) { return am_lazy_logical_base_q4(sy, lb, ch, sc); }
 void *am_t_val_obj(const AmExecCtx *c, AmVal v, int32_t tag) { return am_val_obj(c, v, (AmValTag)tag); }
-int32_t am_t_val_get_i64(AmVal v, int64_t *out) { return am_val_get_i64(v, out) ? 1 : 0; }
 int32_t am_t_val_get_str(const AmExecCtx *c, AmVal v, const uint8_t **b, uint32_t *n) { return am_val_get_str(c, v, b, n) ? 1 : 0; }
 int32_t am_t_val_get_vec(const AmExecCtx *c, AmVal v, AmVal **e, uint32_t *n) { return am_val_get_vec(c, v, e, n) ? 1 : 0; }
 
 AmTFn am_t_fn(const char *name) {
+    AM_T_FN(am_lazy_logical_base_q4, i64, i64, i64, i64, i64)
+    AM_T_FN(am_val_get_i64, bool, u64, i64 *)
 #ifndef ALIEN_TOUCH_RELEASE
     AM_T_FN(am_reload_auth_init, void, AmReloadAuth *, const u8 *)
     AM_T_FN(am_reload_challenge, void, AmReloadAuth *, const u8 *)

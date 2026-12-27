@@ -30,7 +30,10 @@
        ("nursery[0]" 160 "AmArena") ("nursery[0].base" 160 (* u8)) ("nursery[0].used" 176 size) ("nursery[1]" 192 "AmArena")
        ("nursery[1].base" 192 (* u8)) ("nursery[1].used" 208 size) ("old_gen[0]" 224 "AmArena")
        ("old_gen[0].base" 224 (* u8)) ("old_gen[0].used" 240 size) ("old_gen[1]" 256 "AmArena")
-       ("old_gen[1].base" 256 (* u8)) ("old_gen[1].used" 272 size) ("patch_buf" 320 (* u8)) ("tree_buf[0]" 336 (* u8))
+       ("old_gen[1].base" 256 (* u8)) ("old_gen[1].used" 272 size) ("patch_buf" 320 (* u8))
+       ("effect_buf" 328 (* u8)) ("mmq_buf" 352 (* u8))
+       ("verify_scratch" 400 (* u8)) ("reload_buf" 408 (* u8)) ("mcache_pool" 424 (* u8))
+       ("effect_len" 195492 u32) ("tree_buf[0]" 336 (* u8))
        ("tree_buf[1]" 344 (* u8)) ("mcache_count" 436 u32) ("mcache_env_gen" 440 u32)
        ("staged_scroll[0].list_id" 119264 u32) ("staged_scroll[0].scroll_y" 119272 i64)
        ("staged_scroll[0].velocity" 119280 i32) ("staged_scroll[0].sample_seq" 119284 u32)
@@ -72,6 +75,7 @@
        ("len" 12 u32) ("count" 16 u32))
       ("AmEvRec" nil 64
        ("kind" 0 u8) ("arg0" 16 i64) ("arg3_u" 44 u32) ("aux_seq" 52 u32) ("str" 56 (*c u8)))
+      ("AmLiveReloadReport" dev 16)
       ("AmTapeReplayReport" dev 24 ("failed_turn_idx" 4 i32) ("reload" 8 "AmLiveReloadReport"))
       ("AmDevTape" dev 197152
        ("ckpt_amst[0]" 0 u8) ("ckpt_len" 65536 u32) ("ckpt_schema_hash" 65544 u64) ("has_ckpt" 131092 bool)
@@ -112,9 +116,9 @@
        ("prop_id" 0 u16) ("is_str" 2 u8) ("i32_val" 4 i32) ("str_val" 8 u64))
       ("AmTNode" nil 144
        ("key" 0 i64) ("node_id" 8 u32) ("first_child" 16 u32) ("child_count" 20 u32) ("kind" 32 u8) ("flags" 33 u8)
-       ("x" 44 i32) ("y" 48 i32) ("w" 52 i32) ("h" 56 i32) ("jump_seq" 96 u32) ("eff_scroll" 104 i64) ("max_scroll" 112 i64))
+       ("x" 44 i32) ("y" 48 i32) ("w" 52 i32) ("h" 56 i32) ("scroll_gen" 88 u32) ("jump_seq" 96 u32) ("eff_scroll" 104 i64) ("max_scroll" 112 i64))
       ("AmTreeHdr" nil 64
-       ("node_count" 4 u32) ("main_root" 12 u32) ("present_count" 16 u32) ("present_off" 20 u32)
+       ("node_count" 4 u32) ("back_bytes" 24 u32) ("main_root" 12 u32) ("present_count" 16 u32) ("present_off" 20 u32)
        ("env_off" 56 u32))
       ("AmTPresent" nil 16
        ("root" 4 u32))
@@ -228,6 +232,8 @@
       ("am_reload_auth_init" dev void (* "AmReloadAuth") (*c u8))
       ("am_reload_challenge" dev void (* "AmReloadAuth") (*c u8))
       ("am_reload_verify_request" dev i32 (* "AmReloadAuth") (*c u8) size (* (*c u8)) (* u32) (* u64) (* u8))
+      ("am_lazy_logical_base_q4" nil i64 i64 i64 i64 i64)
+      ("am_val_get_i64" nil bool u64 (* i64))
       ("am_reload_check_prebody" dev i32 (*c u8) size (* u32))
       ("am_reload_host_mac" dev void (*c u8) (*c u8) (*c u8) u64 i32 (* u8))
       ("am_app_hot_reload_authenticated" dev i32 (* "AmApp") (* "AmReloadAuth") (*c u8) size (*c u8) size

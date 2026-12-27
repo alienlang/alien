@@ -5,7 +5,6 @@
 (import touch_ffi_core :as fc)
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
-(extern-c c-val-get-i64 "am_t_val_get_i64" ((v u64) (out c-ptr)) -> i32)
 
 ;; Run one VM == AOT branch metering parity fixture; returns 0 on PASS, 1 on FAIL.
 (def- check-one ((dir str) (name str) (idx i64) (want-rc i64) (want-st i64)) -> i64 (!io !fs-ro !ffi)
@@ -20,8 +19,8 @@
              (vr (if (= vm 0) -7 (fc/c-am-load-bc vm ambc n)))
              (ar (if (= aot 0) -7 (fc/c-am-reg-aot aot (c-vtable idx))))
              (outv (fc/xalloc 16))
-             (vo (and (fx= vr 0) (fx= (c-val-get-i64 (fc/c-app-u64 vm 0) outv) 1)))
-             (ao (and (fx= ar 0) (fx= (c-val-get-i64 (fc/c-app-u64 aot 0) (fc/ptr-add outv 8)) 1)))
+             (vo (and (fx= vr 0) (fx= (fc/c-val-get-i64 (fc/c-app-u64 vm 0) outv) 1)))
+             (ao (and (fx= ar 0) (fx= (fc/c-val-get-i64 (fc/c-app-u64 aot 0) (fc/ptr-add outv 8)) 1)))
              (vs (if vo (fc/rd-i64 outv 0) 0))
              (as (if ao (fc/rd-i64 outv 8) 0))
              (wo (fx= want-rc 0))

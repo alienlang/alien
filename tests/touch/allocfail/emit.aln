@@ -1,0 +1,57 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/allocfail/emit.aln -- Compiles app.aln and its reload targets for test_allocfail.aln.
+;;;
+;;;   build/alien-run --lib-dir lib tests/touch/allocfail/emit.aln <dir>
+;;;
+;;; Writes app.ambc and app.c (vtable app_vtable), and three modules to reload into: same.ambc keeps the
+;;; schema, auto.ambc adds a State field, and migrate.ambc adds it with a migrate function. Deriving them from
+;;; app.aln keeps every module equally demanding. small.ambc is a separate app of few nodes.
+
+(import str :as s)
+(import touch.aot_c11 :as aot)
+(import touch.bc_emit :as bc)
+
+;; Compile src to bytecode at path, or fail with the compiler's message.
+(def- emit-bc! ((src str) (path str)) -> i64 (!io !fs)
+  (let ((r (bc/bc-compile-src src)))
+    (if (bc/bc-ok? r)
+      (progn (write-file path (bc/bc-ok-bytes r)) 0)
+      (error (cat path ": " (bc/bc-err-msg r))))))
+
+;; src with every old replaced by new, or an error when there is none, so a changed app cannot turn a target into a copy.
+(def- swapped ((src str) (old str) (new str)) -> str
+  (if (s/contains src old) (s/replace-all src old new) (error (cat "allocfail/emit.aln: app.aln has no " old))))
+
+;; A migration that reads the old tree and the hash of its schema.
+(def- migrate-src () -> str
+  (cat "\n(def migrate ((old AmstVal) (hex str)) -> State\n"
+       "  (match old\n"
+       "    ((AmstStruct name fields) (make-State hex 5 (str-cat name \"?\") (cons hex nil) (vec 7 8) (Mixed 4)))\n"
+       "    (_ (make-State hex 0 hex nil (vec 1) (Plain)))))\n"))
+
+;; A root with seven children, or eight after a tap (every event counts, the insets of the mount too). Matching them takes more scratch than anything after it, so in
+;; this app, unlike in app.aln, a match that ignores its own shortage succeeds.
+(def- small-src () -> str
+  (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+       "(def update ((s State) (ev Event)) (cons (make-State (+ (State-n s) 1)) nil))\n"
+       "(def b ((k i64)) (v-box k (default-style) nil))\n"
+       "(def view ((s State))\n"
+       "  (v-node 1 1 nil (vec (make-bind 2 1))\n"
+       "    (if (= (% (State-n s) 2) 1) (vec (b 1) (b 2) (b 3) (b 4) (b 5) (b 6) (b 7))\n"
+       "      (vec (b 1) (b 2) (b 3) (b 4) (b 5) (b 6) (b 7) (b 8)))\n"
+       "    (default-style) nil))\n"))
+
+;; Compile everything into the directory of the first argument.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((dir (car (cdr (sys-argv)))) (src (read-file "tests/touch/allocfail/app.aln"))
+         (wider (swapped (swapped src "(struct State (n i64)" "(struct State (extra str) (n i64)")
+                         "make-State " "make-State \"new\" "))
+         (c (aot/aot-compile-src src "app")))
+    (emit-bc! src (cat dir "/app.ambc"))
+    (emit-bc! (swapped src "\"Mix\"" "\"Go\"") (cat dir "/same.ambc"))
+    (emit-bc! wider (cat dir "/auto.ambc"))
+    (emit-bc! (cat wider (migrate-src)) (cat dir "/migrate.ambc"))
+    (emit-bc! (small-src) (cat dir "/small.ambc"))
+    (if (aot/aot-ok? c)
+      (progn (write-file (cat dir "/app.c") (aot/aot-ok-c c)) 0)
+      (error (aot/aot-err-msg c)))))

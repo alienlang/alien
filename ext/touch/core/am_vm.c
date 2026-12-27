@@ -755,23 +755,20 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     }
 
     size_t base = am_align8(sizeof(AmVNodeObj) - 8U);
-    size_t props_raw = (size_t)pn * sizeof(AmPropEntry);
-    size_t props_al = am_align8(props_raw);
+    size_t props_al = am_align8((size_t)pn * sizeof(AmPropEntry));
     size_t binds_raw = (size_t)bn * sizeof(AmBindEntry);
     size_t binds_al = am_align8(binds_raw);
     size_t payload = base + props_al + binds_al + 8U * (size_t)cn;
-    /* Peek at the slot without bumping arena->used: the region stays outside [base, base + used) while the
-     * inputs are validated, so no forged AmVal can pass am_arena_contains into it. A NULL or full arena takes
-     * the stack-scratch path, keeping INVALID > OOM precedence; the OOM trap is raised only once that path
-     * knows the node cannot fit, so a prior sticky trap is never touched. */
+    /* Fill the slot before taking it: it stays outside [base, base + used) while the inputs are validated, so
+     * no forged AmVal can pass am_arena_contains into it. A NULL or full arena takes the stack-scratch path,
+     * keeping INVALID > OOM precedence; the OOM trap is raised only once that path knows the node cannot fit,
+     * so a prior sticky trap is never touched. */
     AmArena *fa = ctx->arena;
-    size_t saved_used = (fa != NULL) ? fa->used : 0U;
-    AmObjHdr *h = (fa != NULL && 8U + payload <= fa->cap - saved_used)
-                      ? (AmObjHdr *)(void *)(fa->base + saved_used) : NULL;
-    if (h == NULL) {
+    if (!am_arena_fits(fa, 8U + payload)) {
         return mk_vnode_oom_slow(ctx, fa, s0_base, s0_used, s0_aid, profile, k, key, pv, pn, bv, bn, cv, cn,
                                  arg_style, arg_extra, base, props_al, err);
     }
+    AmObjHdr *h = (AmObjHdr *)(void *)(fa->base + fa->used);
     AmVNodeObj *vn = (AmVNodeObj *)h;
     AmPropEntry *props = (AmPropEntry *)(void *)((uint8_t *)h + 8U + base);
     AmBindEntry *binds = (AmBindEntry *)(void *)((uint8_t *)h + 8U + base + props_al);
@@ -785,7 +782,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
     h->arena_id = fa->arena_id;
     h->flags = 0;
     h->payload_len = (uint32_t)exact_payload;
-    fa->used = saved_used + 8U + exact_payload;
+    fa->used += 8U + exact_payload;
     vn_init_fields(vn, k, key, cn, &m, props, binds,
                    (AmVal *)(void *)((uint8_t *)h + 8U + base + props_al + exact_binds));
     if (cn != 0U) am_memcpy(vn->children, cv, 8U * (size_t)cn);

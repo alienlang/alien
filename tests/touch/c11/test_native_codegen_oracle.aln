@@ -26,7 +26,6 @@
 (extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
 (extern-c c-strtoul "strtoul" ((s c-str) (end c-ptr) (base i32)) -> u64)
 (extern-c c-oracle-vtable "am_t_oracle_vtable" () -> c-ptr)
-(extern-c c-val-get-i64 "am_t_val_get_i64" ((v u64) (out c-ptr)) -> i32)
 (extern-abi c-engine-view "am_engine_view")
 (extern-abi c-engine-render-row "am_engine_render_row")
 (extern-abi c-engine-migrate "am_engine_migrate")
@@ -228,7 +227,7 @@
 
 ;; The integer in a value, or 0 when it is not one, keeping the full 64 bits.
 (def- val-i64 ((v int)) -> int (!io !ffi)
-  (let* ((o (fc/xalloc 8)) (_ (c-val-get-i64 v o)) (r (ffi-read-i64 o 0))) (fc/xfree o) r))
+  (let* ((o (fc/xalloc 8)) (_ (fc/c-val-get-i64 v o)) (r (ffi-read-i64 o 0))) (fc/xfree o) r))
 
 ;; A fresh out-parameter holding AM_NIL, as the C locals started out.
 (def- out-nil () -> int (!io !ffi)
