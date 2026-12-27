@@ -437,8 +437,9 @@
                  ((g/DirectRef oid) (res/Ok oid))
                  ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
               ((res/None)
+               ;; Git reads FETCH_HEAD and MERGE_HEAD only as files; every other name may be packed.
                (let ((pr (get (gitfsrepo-packed-refs repo) name)))
-                 (if (not (null pr))
+                 (if (not (or (null pr) (equal name "FETCH_HEAD") (equal name "MERGE_HEAD")))
                    (res/Ok pr)
                    (res/Err (cat "git: unresolved ref " name))))))))))))
 
