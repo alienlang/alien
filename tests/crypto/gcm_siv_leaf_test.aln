@@ -1,0 +1,185 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/gcm_siv_leaf_test.aln -- The x86-64 AES-256-GCM-SIV leaf, called directly and through the runtime
+;;;
+;;; Run from the repository root with build/alien-run --lib-dir lib tests/crypto/gcm_siv_leaf_test.aln.
+;;; 1. A C harness takes the bytes of rt_aead_aes256_gcm_siv_hw out of an executable and out of --lib-tc=gs and --lib-tc=r15
+;;;    objects, the two encodings that `xcl-reviewed` pins, and calls them: RFC 8452 known answers with AAD and with a counter that
+;;;    wraps, then OpenSSL parity for every length from 0 to 1100, for AAD lengths around every block up to 1100, and for a 64 KiB
+;;;    message whose counter wraps, apart and in place. Every message is opened again with each of its 16 tag bytes changed in both
+;;;    open modes, some with each of the 128 bits: the leaf must return 0 and leave zeros in the output and nothing beyond it. Callers
+;;;    wipe too, so only a direct call shows that the leaf does. All of it runs on the 4-block and the 16-block loops.
+;;; 2. One transcript of seals and opens, directly and through a SecretSlot, must be the same with automatic AEAD
+;;;    dispatch and with ALIEN_NO_HW_AEAD=1, 2, 3 and 4; 1 runs the portable code.
+;;; Prints "GCM_SIV_LEAF PASS". A part that cannot run prints [SKIP]: it needs an x86-64 host, gcc and OpenSSL 3.2 or later with its
+;;; headers, and VAES, VPCLMULQDQ and AVX-512 for the 16-block loops.
+
+(import sh :as sh)
+
+;; Run a command with a deadline and return its output, or fail with it.
+(def- run ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "300") argv) "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat "gcm_siv_leaf: " (str argv) "\n" (at r 1) (at r 2))))))
+
+;; Program whose `transcript` seals and opens at lengths around every block of the 16-block loops.
+(def- guest-src () -> str
+  (cat "(def- fill ((n i64) (i i64) (b !strbuf)) -> str (if (fx= i n) (strbuf-to-str b) (fill n (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 7) (fxshr i 8)) 255)))))\n"
+       "(def- step ((d str) (n i64) (acc str)) -> str\n"
+       "  (if (fx> n 1100) acc\n"
+       "    (let* ((k (sha256 (str n))) (iv (sub (sha256 k) 0 12)) (a (sub d 3 (fx+ 3 (fxmod (fx* n 5) 700)))) (p (sub d 0 n))\n"
+       "           (s (bytes-aes256-gcm-siv-seal k iv a p)) (h (secret-slot-from-bytes k)) (s2 (secret-slot-aead-seal 4 h iv a p))\n"
+       "           (bad (cat (sub s 0 n) (bytes-byte (fxxor (byte s n) 1)) (sub s (fx+ n 1) (len s)))) (o2 (secret-slot-aead-open 4 h iv a s))\n"
+       "           (x2 (secret-slot-aead-open 4 h iv a bad)) (_w (secret-slot-wipe! h)))\n"
+       "      (if (and (equal s s2) (equal p (bytes-aes256-gcm-siv-open k iv a s)) (equal p o2) (null x2) (null (bytes-aes256-gcm-siv-open k iv a bad)))\n"
+       "        (step d (fx+ n (if (fx< (fxand (fx+ n 1) 15) 3) 1 7)) (sha256 (cat acc s)))\n"
+       "        (error (cat \"length \" (str n)))))))\n"
+       "(def transcript () -> str (let ((d (step (fill 1200 0 (strbuf-new 1200)) 0 \"\"))) (cat (str (bytes-u32-at d 0)) \" \" (str (bytes-u32-at d 4)) \" \" (str (bytes-u32-at d 8)))))\n"))
+
+;; C harness: see part 1 above.
+(def- probe-src () -> str
+  (cat
+    "#include <openssl/evp.h>\n"
+    "#include <elf.h>\n"
+    "#include <fcntl.h>\n"
+    "#include <stdint.h>\n"
+    "#include <stdio.h>\n"
+    "#include <string.h>\n"
+    "#include <sys/mman.h>\n"
+    "#include <sys/stat.h>\n"
+    "#include <unistd.h>\n"
+    "typedef uint8_t u8;\n"
+    "typedef uint64_t u64;\n"
+    "typedef u64 (*leaf_t)(u64 *);\n"
+    "enum { MAX = 65536 };\n"
+    "static u8 key[32], iv[12], aad[1200], pt[MAX], ct[MAX + 64], out[MAX + 64], tag[16], ref[MAX], reft[16];\n"
+    "static EVP_CIPHER *siv;\n"
+    "static long checks, forged;\n"
+    "#define CHK(c, ...) do { if (!(c)) { printf(\"FAIL \" __VA_ARGS__); printf(\"\\n\"); return 0; } checks++; } while (0)\n"
+    "/* Copy of leaf nm from the .symtab of ELF file path (executable or object), in executable memory; it has no relocations. */\n"
+    "static leaf_t load(const char *path, const char *nm) {\n"
+    "  struct stat sb; int fd = open(path, O_RDONLY);\n"
+    "  if (fd < 0 || fstat(fd, &sb)) return 0;\n"
+    "  const u8 *b = mmap(0, (size_t)sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);\n"
+    "  if (b == MAP_FAILED) return 0;\n"
+    "  const Elf64_Ehdr *eh = (const void *)b; const Elf64_Shdr *sh = (const void *)(b + eh->e_shoff);\n"
+    "  for (int i = 0; i < eh->e_shnum; i++) {\n"
+    "    if (sh[i].sh_type != SHT_SYMTAB) continue;\n"
+    "    const Elf64_Sym *sy = (const void *)(b + sh[i].sh_offset); const char *st = (const char *)(b + sh[sh[i].sh_link].sh_offset);\n"
+    "    for (u64 k = 0; k < sh[i].sh_size / sizeof *sy; k++) {\n"
+    "      if (strcmp(st + sy[k].st_name, nm)) continue;\n"
+    "      const Elf64_Shdr *s = &sh[sy[k].st_shndx]; void *x = mmap(0, 1 << 16, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "      memcpy(x, b + s->sh_offset + (sy[k].st_value - s->sh_addr), sy[k].st_size);\n"
+    "      return mprotect(x, 1 << 16, PROT_READ | PROT_EXEC) ? 0 : (leaf_t)x;\n"
+    "    }\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "static void fill(u8 *p, size_t n, u64 s) { for (size_t i = 0; i < n; i++) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; p[i] = (u8)(s >> 24); } }\n"
+    "static u64 call(leaf_t f, const u8 *in, u64 n, u64 al, u8 *o, u8 *t, u64 mode, u64 flags) {\n"
+    "  u64 c[10] = {(u64)key, (u64)iv, (u64)aad, al, (u64)in, n, (u64)o, (u64)t, mode, flags};\n"
+    "  return f(c);\n"
+    "}\n"
+    "static int reference(u64 n, u64 al) {\n"
+    "  EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, f = 0;\n"
+    "  int ok = c && EVP_EncryptInit_ex2(c, siv, key, iv, 0) && (!al || EVP_EncryptUpdate(c, 0, &l, aad, (int)al))\n"
+    "    && EVP_EncryptUpdate(c, ref, &l, pt, (int)n) && EVP_EncryptFinal_ex(c, ref + l, &f) && EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_AEAD_GET_TAG, 16, reft);\n"
+    "  EVP_CIPHER_CTX_free(c); return ok;\n"
+    "}\n"
+    "static int is(const u8 *p, u8 v, u64 n) { u8 d = 0; for (u64 i = 0; i < n; i++) d |= p[i] ^ v; return !d; }\n"
+    "/* Seal and open n bytes with al bytes of AAD against OpenSSL, apart and in place, then open with tag bits flipped: one in each\n"
+    "   of the 16 bytes, or all 128 when every. A refused message must leave zeros in the output and nothing beyond it. */\n"
+    "static int one(leaf_t f, u64 n, u64 al, u64 flags, int every) {\n"
+    "  CHK(reference(n, al), \"OpenSSL n=%lu\", (long)n);\n"
+    "  memset(ct, 0x5a, n + 64);\n"
+    "  CHK(call(f, pt, n, al, ct, tag, 0, flags) == 1 && !memcmp(ct, ref, n) && !memcmp(tag, reft, 16) && is(ct + n, 0x5a, 64), \"seal n=%lu aad=%lu\", (long)n, (long)al);\n"
+    "  for (u64 m = 1; m <= 2; m++) {\n"
+    "    memset(out, 0x5a, n + 64);\n"
+    "    CHK(call(f, ct, n, al, out, tag, m, flags) == 1 && !memcmp(out, pt, n) && is(out + n, 0x5a, 64), \"open n=%lu aad=%lu mode=%lu\", (long)n, (long)al, (long)m);\n"
+    "    for (int b = 0; b < 128; b += every ? 1 : 8) {\n"
+    "      int bit = every ? b : b + (int)((n + (u64)b / 8) & 7);\n"
+    "      tag[bit / 8] ^= (u8)(1 << (bit & 7)); memset(out, 0x5a, n + 64);\n"
+    "      CHK(call(f, ct, n, al, out, tag, m, flags) == 0, \"forged tag bit %d accepted, n=%lu aad=%lu mode=%lu\", bit, (long)n, (long)al, (long)m);\n"
+    "      CHK(is(out, 0, n) && is(out + n, 0x5a, 64), \"output after a forged tag, n=%lu aad=%lu mode=%lu\", (long)n, (long)al, (long)m);\n"
+    "      tag[bit / 8] ^= (u8)(1 << (bit & 7)); forged++;\n"
+    "    }\n"
+    "  }\n"
+    "  memcpy(out, pt, n);\n"
+    "  CHK(call(f, out, n, al, out, tag, 0, flags) == 1 && !memcmp(out, ref, n) && !memcmp(tag, reft, 16), \"seal in place n=%lu\", (long)n);\n"
+    "  CHK(call(f, out, n, al, out, tag, 1, flags) == 1 && !memcmp(out, pt, n), \"open in place n=%lu\", (long)n);\n"
+    "  if (n) { ct[n - 1] ^= 1; CHK(call(f, ct, n, al, out, tag, 1, flags) == 0 && is(out, 0, n), \"changed ciphertext accepted, n=%lu\", (long)n); }\n"
+    "  if (al) { aad[al - 1] ^= 1; CHK(call(f, ref, n, al, out, tag, 1, flags) == 0 && is(out, 0, n), \"changed AAD accepted, aad=%lu\", (long)al); aad[al - 1] ^= 1; }\n"
+    "  return 1;\n"
+    "}\n"
+    "static int near(u64 n) { u64 r = n & 15; return n < 2 || r < 2 || r == 15; }\n"
+    "static void hex(const char *h, u8 *o) { unsigned v; for (; *h; h += 2, o++) { sscanf(h, \"%2x\", &v); *o = (u8)v; } }\n"
+    "/* RFC 8452 C.2 with AAD, then C.3 with a counter that wraps after the first block. */\n"
+    "static int known(leaf_t f, u64 flags) {\n"
+    "  u8 w[64];\n"
+    "  memset(key, 0, 32); key[0] = 1; memset(iv, 0, 12); iv[0] = 3; memset(aad, 0, 16); aad[0] = 1; hex(\"0200000000000000\", pt); hex(\"1de22967237a813291213f267e3b452f02d01ae33e4ec854\", w);\n"
+    "  CHK(call(f, pt, 8, 1, ct, tag, 0, flags) == 1 && !memcmp(ct, w, 8) && !memcmp(tag, w + 8, 16), \"RFC 8452 C.2\");\n"
+    "  memset(key, 0, 32); memset(iv, 0, 12); memset(pt, 0, 16); hex(\"4db923dc793ee6497c76dcc03a98e108\", pt + 16);\n"
+    "  hex(\"f3f80f2cf0cb2dd9c5984fcda908456cc537703b5ba70324a6793a7bf218d3eaffffffff000000000000000000000000\", w);\n"
+    "  CHK(call(f, pt, 32, 0, ct, tag, 0, flags) == 1 && !memcmp(ct, w, 32) && !memcmp(tag, w + 32, 16), \"RFC 8452 C.3\");\n"
+    "  return 1;\n"
+    "}\n"
+    "static int run(leaf_t f, u64 flags) {\n"
+    "  if (!known(f, flags)) return 0;\n"
+    "  fill(key, 32, 11); fill(iv, 12, 12); fill(aad, sizeof aad, 13); fill(pt, sizeof pt, 14);\n"
+    "  for (u64 n = 0; n <= 1100; n++) if (!one(f, n, (n * 7) % 97, flags, n == 0 || n == 5 || n == 300)) return 0;\n"
+    "  for (u64 a = 0; a <= 1100; a++) if (near(a) && !one(f, a % 67, a, flags, 0)) return 0;\n"
+    "  for (u64 n = 224; n <= 1100; n += 31) if (!one(f, n, n, flags, 0)) return 0;\n"
+    "  /* A 64 KiB message whose tag starts the counter less than 4096 blocks below 2^32, so that it wraps in the long loop. */\n"
+    "  fill(key, 32, 21); fill(aad, 16, 22); fill(pt, MAX, 23); u64 w = 486263; memset(iv, 0, 12); memcpy(iv, &w, 8);\n"
+    "  if (!one(f, MAX, 16, flags, 0)) return 0;\n"
+    "  CHK(tag[3] == 0xff && tag[2] == 0xff && tag[1] >= 0xf0, \"the long message does not wrap the counter\");\n"
+    "  return 1;\n"
+    "}\n"
+    "int main(int argc, char **argv) {\n"
+    "  siv = EVP_CIPHER_fetch(0, \"AES-256-GCM-SIV\", 0);\n"
+    "  if (!siv) { printf(\"[SKIP] OpenSSL has no AES-256-GCM-SIV\\n\"); return 3; }\n"
+    "  __builtin_cpu_init();\n"
+    "  if (!__builtin_cpu_supports(\"aes\") || !__builtin_cpu_supports(\"pclmul\")) { printf(\"[SKIP] no AES-NI\\n\"); return 3; }\n"
+    "  int wide = __builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512vl\") && __builtin_cpu_supports(\"avx512bw\") && __builtin_cpu_supports(\"avx512dq\") && __builtin_cpu_supports(\"vaes\") && __builtin_cpu_supports(\"vpclmulqdq\");\n"
+    "  if (!wide) printf(\"[SKIP] the 16-block loops need VAES, VPCLMULQDQ and AVX-512\\n\");\n"
+    "  for (int i = 1; i < argc; i++) {\n"
+    "    leaf_t f = load(argv[i], \"rt_aead_aes256_gcm_siv_hw\");\n"
+    "    if (!f) { printf(\"FAIL no leaf in %s\\n\", argv[i]); return 1; }\n"
+    "    if (!run(f, 2) || (wide && !run(f, 2 | 64))) return 1;\n"
+    "  }\n"
+    "  printf(\"LEAF_PROBE_OK files=%d wide=%d checks=%ld forged=%ld\\n\", argc - 1, wide, checks, forged);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Transcript of guest bin at one AEAD dispatch level ("" = automatic).
+(def- level ((bin str) (lvl str)) -> str !exec
+  (run (append (list "env" "-u" "ALIEN_NO_HW_AEAD") (append (if (equal lvl "") nil (list (cat "ALIEN_NO_HW_AEAD=" lvl))) (list bin "--call" "transcript")))))
+
+;; Build everything in dir and run both parts.
+(def- suite ((gcc (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/guest.aln")) (exe (cat dir "/guest")) (gs (cat dir "/gs.o")) (r15 (cat dir "/r15.o")) (c (cat dir "/probe.c")) (probe (cat dir "/probe"))
+         (lib (lambda ((tc str) (obj str)) -> str
+                (run (list "./build/alien" "-O2" "-g" "--lib" tc "--strict-types" "--strict-c-abi" "--file" "lib/crypto_cabi.aln" "--out-obj" obj)))))
+    (write-file src (guest-src))
+    (run (list "./build/alien" "-O2" "-g" "--file" src "--bin" exe))
+    (let ((want (level exe "1")))
+      (if (and (equal want (level exe "")) (equal want (level exe "2")) (equal want (level exe "3")) (equal want (level exe "4"))) nil
+        (error "gcm_siv_leaf: transcripts differ between ALIEN_NO_HW_AEAD levels")))
+    (print "[RUN] transcripts agree: automatic dispatch and ALIEN_NO_HW_AEAD=4, 3, 2, 1")
+    (write-file c (probe-src))
+    (cond
+      ((null gcc) (print "[SKIP] gcm_siv_leaf: gcc not found, the leaf was not called directly"))
+      ((not (fx= (at (sh/exec-cmd (list gcc "-O2" "-Wall" "-Wextra" "-Werror" "-o" probe c "-lcrypto") "") 0) 0))
+       (print "[SKIP] gcm_siv_leaf: no OpenSSL headers, the leaf was not called directly"))
+      (t (lib "--lib-tc=gs" gs) (lib "--lib-tc=r15" r15)
+         (let ((r (sh/exec-cmd (list "timeout" "300" probe exe gs r15) "")))
+           (print (at r 1))
+           (if (or (fx= (at r 0) 3) (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "LEAF_PROBE_OK files=3 " 0) 0))) nil
+             (error (cat "gcm_siv_leaf: direct calls failed: " (at r 1) (at r 2)))))))
+    (print "GCM_SIV_LEAF PASS")
+    0))
+
+;; Host entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((not (sh/exec-p "./build/alien")) (progn (print "[SKIP] gcm_siv_leaf: build/alien not found") 0))
+    ((not (equal (at (sh/exec-cmd (list "uname" "-sm") "") 1) "Linux x86_64\n")) (progn (print "[SKIP] gcm_siv_leaf: needs Linux on x86-64") 0))
+    (t (let ((gcc (sh/sys-which "gcc"))) (sh/with-temp-dir "gcm_siv_leaf" (lambda ((dir str)) -> i64 (suite gcc dir)))))))
