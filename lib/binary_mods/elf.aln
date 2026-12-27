@@ -34,6 +34,7 @@
           elffile-relas elffile-dynamic elffile-notes elffile-interp
           ElfAddrIndex make-elfaddrindex elfaddrindex-p elfaddrindex-syms elfaddrindex-max-ends
           elf-parse-ehdr elf-parse elf-parse-opts elf-parse-lenient elf-parse-lenient-opts
+          elf-loader-dynsym
           elf-section-by-name elf-section-bytes elf-shdr-bytes elf-section-compressed-p elf-build-id
           elf-needed elf-soname elf-rpath elf-runpath elf-vaddr-to-offset
           elf-build-sym-index elf-build-sym-index-arch elf-build-addr-index
@@ -922,6 +923,148 @@
   ;; Leniently parse an ELF image with default BinfmtLimits.
   (def elf-parse-lenient ((s str)) -> (r/Result (pair ElfFile (list str)) str)
     (elf-parse-lenient-opts s (w/binfmt-default-limits)))
+
+  ;; The dynamic symbols a loader sees: PT_DYNAMIC, DT_SYMTAB and the hash tables, never the section headers
+
+  ;; File offset of the n bytes at address va when the file part of one PT_LOAD segment holds all of them, else -1, also for
+  ;; n < 1. Between two segments nothing is mapped, so bytes that start in one and end in the next don't count.
+  (def- loaded-span ((phdrs (vec ElfPhdr)) (va int) (n i64)) -> i64 (if (fx< n 1) -1 (span-from phdrs va n 0)))
+  (def- span-from ((phdrs (vec ElfPhdr)) (va int) (n i64) (i i64)) -> i64
+    (if (fx>= i (len phdrs)) -1
+      (let* ((p (at phdrs i)) (d (- va (elfphdr-vaddr p))))
+        (if (and (fx= (elfphdr-type p) 1) (>= d 0) (<= (+ d n) (elfphdr-filesz p))) (fx+ (elfphdr-offset p) (fit-i64 d))
+          (span-from phdrs va n (fx+ i 1))))))
+
+  ;; Value of the last entry with this tag before DT_NULL, or found when there is none. A loader keeps the last one too.
+  (def- dyn-value ((dyns (vec ElfDyn)) (tag int) (i i64) (found int)) -> int
+    (cond ((or (fx>= i (len dyns)) (= (elfdyn-tag (at dyns i)) 0)) found)
+          (t (dyn-value dyns tag (fx+ i 1) (if (= (elfdyn-tag (at dyns i)) tag) (elfdyn-val (at dyns i)) found)))))
+
+  ;; Largest of the n GNU hash buckets at off, or -1 if a nonempty bucket precedes the first hashed symbol.
+  (def- max-gnu-bucket ((s str) (off i64) (n i64) (be bool) (first i64) (best i64)) -> i64
+    (if (fx<= n 0) best
+      (let ((v (w/u32-at s off be)))
+        (if (and (fx> v 0) (fx< v first)) -1
+          (max-gnu-bucket s (fx+ off 4) (fx- n 1) be first (if (fx> v best) v best))))))
+
+  ;; One more than the index of the first chain word from address va on that ends its chain, or -1 when none does.
+  (def- chain-end ((s str) (phdrs (vec ElfPhdr)) (va int) (i i64) (cap i64) (be bool)) -> i64
+    (let ((o (if (fx>= i cap) -1 (loaded-span phdrs va 4))))
+      (cond ((fx< o 0) -1)
+            ((fx= (fxand (w/u32-at s o be) 1) 1) (fx+ i 1))
+            (t (chain-end s phdrs (+ va 4) (fx+ i 1) cap be)))))
+
+  ;; A usable hash table: file offsets of its parts, how many bloom words and buckets there are, and how many symbols it
+  ;; covers. first is the lowest index that DT_GNU_HASH covers. DT_HASH has no bloom words and no shift.
+  (struct ElfHash (count i64) (buckets i64) (nb i64) (chain i64) (first i64) (bloom i64) (words i64) (shift i64))
+
+  ;; The DT_GNU_HASH table at va, or nil when a loader can't use it: no bucket, bloom words that are no power of two, or a
+  ;; part outside its segment. It stores no count: the last symbol is the end of the chain that starts last.
+  (def- gnu-table ((s str) (phdrs (vec ElfPhdr)) (va int) (cap i64) (be bool)) -> (? ElfHash)
+    (let ((h (loaded-span phdrs va 16)))
+      (if (fx< h 0) nil
+        (let* ((nb (w/u32-at s h be)) (first (w/u32-at s (fx+ h 4) be)) (words (w/u32-at s (fx+ h 8) be)) (shift (w/u32-at s (fx+ h 12) be))
+               (bva (+ va (fx+ 16 (fx* 8 words)))) (cva (+ bva (fx* 4 nb)))
+               (bloom (loaded-span phdrs (+ va 16) (fx* 8 words))) (b (if (fx> nb cap) -1 (loaded-span phdrs bva (fx* 4 nb))))
+               (top (if (or (fx< b 0) (fx= first 0)) -1 (max-gnu-bucket s b nb be first 0)))
+               (count (cond ((fx= top 0) first) ((fx< top 0) -1) (t (chain-end s phdrs (+ cva (fx* 4 (fx- top first))) top cap be))))
+               (chain (if (fx<= top 0) 0 (loaded-span phdrs cva (fx* 4 (fx- count first))))))
+          (if (or (fx< bloom 0) (not (fx= (fxand words (fx- words 1)) 0)) (fx> shift 31) (fx< count 0) (fx< chain 0)) nil
+            (make-elfhash count b nb chain first bloom words shift))))))
+
+  ;; The DT_HASH table at va, or nil when it has no bucket or doesn't fit in its segment.
+  (def- sysv-table ((s str) (phdrs (vec ElfPhdr)) (va int) (cap i64) (be bool)) -> (? ElfHash)
+    (let* ((h (loaded-span phdrs va 8)) (nb (if (fx< h 0) 0 (w/u32-at s h be))) (count (if (fx< h 0) 0 (w/u32-at s (fx+ h 4) be))))
+      (if (or (fx= nb 0) (fx> nb cap) (fx> count cap) (fx< (loaded-span phdrs va (fx+ 8 (fx* 4 (fx+ nb count)))) 0)) nil
+        (make-elfhash count (fx+ h 8) nb (fx+ h (fx+ 8 (fx* 4 nb))) 1 0 0 0))))
+
+  ;; The two hashes of name, from byte i on.
+  (def- gnu-hash ((name str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len name)) h (gnu-hash name (fx+ i 1) (fxand (fx+ (fx* h 33) (byte name i)) 4294967295))))
+  (def- sysv-hash ((name str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len name)) h
+      (let ((v (fx+ (fx* h 16) (byte name i))))
+        (sysv-hash name (fx+ i 1) (fxand (fxxor v (fxshr (fxand v 4026531840) 24)) 268435455)))))
+
+  ;; True for a symbol that other libraries can find by name: defined and not local.
+  (def- findable-p ((y ElfSym)) -> bool (and (not (fx= (elfsym-shndx y) 0)) (not (fx= (elfsym-bind y) 0))))
+
+  ;; Bit k of the 64-bit word at offset o.
+  (def- bit-at ((s str) (o i64) (k i64) (be bool)) -> i64
+    (fxand (fxshr (w/u32-at s (fx+ o (if (eq (fx>= k 32) be) 0 4)) be) (fxand k 31)) 1))
+
+  ;; First findable symbol from i on that a lookup through DT_GNU_HASH table g misses, or -1. The chain that holds symbol i
+  ;; starts at index start or later, so its bucket has to say start..i.
+  (def- gnu-miss ((s str) (g ElfHash) (syms (vec ElfSym)) (be bool) (i i64) (start i64)) -> i64
+    (if (fx>= i (len syms)) -1
+      (let* ((in (and (fx>= i (elfhash-first g)) (fx< i (elfhash-count g)))) (find (findable-p (at syms i)))
+             (h (if (and in find) (gnu-hash (elfsym-name (at syms i)) 0 5381) 0))
+             (c (if in (w/u32-at s (fx+ (elfhash-chain g) (fx* 4 (fx- i (elfhash-first g)))) be) 0))
+             (b (if (and in find) (w/u32-at s (fx+ (elfhash-buckets g) (fx* 4 (mod h (elfhash-nb g)))) be) 0))
+             (o (fx+ (elfhash-bloom g) (fx* 8 (fxand (fxshr h 6) (fx- (elfhash-words g) 1))))))
+        (if (and find (not (and in (fx>= b start) (fx<= b i) (fx= (fxshr c 1) (fxshr h 1)) (fx= (bit-at s o (fxand h 63) be) 1)
+                                (fx= (bit-at s o (fxand (fxshr h (elfhash-shift g)) 63) be) 1)))) i
+          (gnu-miss s g syms be (fx+ i 1) (if (and in (fx= (fxand c 1) 0)) start (fx+ i 1)))))))
+
+  ;; Walk every chain of DT_HASH table v, now at bucket b and symbol i, and mark each symbol in its own bucket. Returns no
+  ;; marks when an index is out of range or comes twice, which would be a loop or two chains in one.
+  (def- sysv-marks ((s str) (v ElfHash) (syms (vec ElfSym)) (be bool) (b i64) (i i64) (marks (!vec i64))) -> (vec i64)
+    (cond ((and (fx= i 0) (fx>= (fx+ b 1) (elfhash-nb v))) marks)
+          ((fx= i 0) (sysv-marks s v syms be (fx+ b 1) (w/u32-at s (fx+ (elfhash-buckets v) (fx* 4 (fx+ b 1))) be) marks))
+          ((or (fx>= i (elfhash-count v)) (not (fx= (at marks i) 0))) (vec))
+          (t (sysv-marks s v syms be b (w/u32-at s (fx+ (elfhash-chain v) (fx* 4 i)) be)
+               (vec-set marks i (if (fx= (mod (sysv-hash (elfsym-name (at syms i)) 0 0) (elfhash-nb v)) b) 2 1))))))
+
+  ;; First findable symbol from i on without a mark of 2, or -1.
+  (def- sysv-miss ((syms (vec ElfSym)) (marks (vec i64)) (i i64)) -> i64
+    (cond ((fx>= i (len syms)) -1)
+          ((and (findable-p (at syms i)) (not (and (fx< i (len marks)) (fx= (at marks i) 2)))) i)
+          (t (sysv-miss syms marks (fx+ i 1)))))
+
+  ;; Sum of the lengths of all names from i on, which bounds the work of hashing them.
+  (def- name-bytes ((syms (vec ElfSym)) (i i64) (n i64)) -> i64
+    (if (fx>= i (len syms)) n (name-bytes syms (fx+ i 1) (fx+ n (len (elfsym-name (at syms i)))))))
+
+  ;; syms when a lookup by name finds every defined symbol that isn't local through each hash table there is, else why not.
+  (def- all-found ((s str) (g (? ElfHash)) (v (? ElfHash)) (syms (vec ElfSym)) (be bool) (cap i64)) -> (r/Result (vec ElfSym) str)
+    (if (fx> (name-bytes syms 0 0) cap) (r/Err "elf: dynamic symbol names exceed limit")
+      (let* ((marks (if (null v) (vec) (sysv-marks s v syms be -1 0 (vec-make (elfhash-count v) 0))))
+             (gm (if (null g) -1 (gnu-miss s g syms be 0 0))) (vm (if (null v) -1 (sysv-miss syms marks 0))))
+        (cond ((and (not (null v)) (not (fx= (len marks) (elfhash-count v)))) (r/Err "elf: damaged dynamic hash table"))
+              ((fx>= gm 0) (r/Err (cat "elf: DT_GNU_HASH doesn't lead to " (elfsym-name (at syms gm)))))
+              ((fx>= vm 0) (r/Err (cat "elf: DT_HASH doesn't lead to " (elfsym-name (at syms vm)))))
+              (t (r/Ok syms))))))
+
+  ;; Dynamic symbols of the ELF64 image s, parsed as f, as a loader finds them: through PT_DYNAMIC, so section headers that
+  ;; leave some out make no difference. With two hash tables, the larger one counts. A table that a loader can't use, or that
+  ;; doesn't lead to every defined symbol that isn't local, is an error.
+  (def elf-loader-dynsym ((s str) (f ElfFile)) -> (r/Result (vec ElfSym) str)
+    (let* ((be (fx= (elfehdr-data (elffile-ehdr f)) 2)) (phdrs (elffile-phdrs f)) (lim (w/binfmt-default-limits))
+           (cap (w/binfmtlimits-max-syms lim)) (pool (w/strpool-new (w/binfmtlimits-max-str-bytes lim))))
+      (match (if (fx= (elfehdr-class (elffile-ehdr f)) 2) (find-dyn-phdr phdrs 0) (r/None))
+        ((r/None) (r/Err "elf: no PT_DYNAMIC segment"))
+        ((r/Some d)
+         (let ((off (loaded-span phdrs (elfphdr-vaddr d) (elfphdr-filesz d))))
+           (if (fx< off 0) (r/Err "elf: PT_DYNAMIC is outside every load segment")
+             (match (parse-dyn-loop s off (fx+ off (elfphdr-filesz d)) be nil 0 0 0 (w/binfmtlimits-max-imports lim) 0 pool nil)
+               ((r/Err e) (r/Err e))
+               ((r/Ok pr)
+                (let* ((dyns (car pr)) (gnu (dyn-value dyns 1879047925 0 -1)) (sysv (dyn-value dyns 4 0 -1))
+                       (g (if (< gnu 0) nil (gnu-table s phdrs gnu cap be)))
+                       (v (if (< sysv 0) nil (sysv-table s phdrs sysv cap be)))
+                       (gn (if (null g) 0 (elfhash-count g))) (vn (if (null v) 0 (elfhash-count v)))
+                       (cnt (if (fx> gn vn) gn vn)) (str-sz (fit-i64 (dyn-value dyns 10 0 -1)))
+                       (sym-off (if (fx> cnt cap) -1 (loaded-span phdrs (dyn-value dyns 6 0 -1) (fx* 24 cnt))))
+                       (str-off (loaded-span phdrs (dyn-value dyns 5 0 -1) str-sz)))
+                  (cond
+                    ((or (fx= (len dyns) 0) (not (= (elfdyn-tag (at dyns (fx- (len dyns) 1))) 0))) (r/Err "elf: dynamic table without DT_NULL"))
+                    ((and (< gnu 0) (< sysv 0)) (r/Err "elf: no DT_GNU_HASH and no DT_HASH"))
+                    ((or (and (>= gnu 0) (null g)) (and (>= sysv 0) (null v))) (r/Err "elf: damaged dynamic hash table"))
+                    ((not (= (dyn-value dyns 11 0 24) 24)) (r/Err "elf: DT_SYMENT is not 24"))
+                    ((or (fx< sym-off 0) (fx< str-off 0)) (r/Err "elf: dynamic symbols or their names are outside every load segment"))
+                    (t (match (parse-symtab s sym-off 24 cnt be str-off (fx+ str-off str-sz) nil 0 (w/binfmtlimits-max-str-len lim) pool)
+                         ((r/Err e) (r/Err e))
+                         ((r/Ok sp) (all-found s g v (car sp) be (w/binfmtlimits-max-str-bytes lim)))))))))))))))
 
   ;; Query helpers: sections, notes, dynamic entries, and O(log N) symbol lookup
 

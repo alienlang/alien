@@ -414,6 +414,10 @@ Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 
 
 If the app shrinks its release build, list [`consumer-rules.pro`](../ext/db_mobile/android/consumer-rules.pro) in `proguardFiles`, or in `consumerProguardFiles` of the library module that has `AlienDB.kt`, because R8 may otherwise change the parameters that the native library reads.
 
+The script reads the linked library before it puts it in place. It stops, and keeps the previous one, if a
+segment doesn't fit 16 KiB pages, the stack is executable, or anything but the JNI names is exported. The
+refused library is beside it, with `.refused` added to the name.
+
 Use `com.alien.dbmobile.AlienDB` from a Kotlin coroutine. As in the Swift
 example, provision `notes_app` with `create` and an encoded ADMQ create request
 before its first open.

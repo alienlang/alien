@@ -1,0 +1,314 @@
+;;; tests/stdlib/codec/android_so_test.aln -- Pure cases for lib/binary_mods/android_so.aln, the packagers' check of a
+;;; finished Android library: each fault alone, next to the closest library that passes.
+;;; Compile/run: build/alien -O2 --strict-types --caps none --lib-dir lib --lib-dir tests/tooling \
+;;;   --file tests/stdlib/codec/android_so_test.aln --run main
+;;; The packager tests give the same check libraries that a real linker wrote (tests/tooling/android_so_link.aln).
+
+(import android_so :as aso)
+(import android_so_image :as f)
+
+;; The prefix, the one extra name and a JNI name of these cases.
+(def- PREFIX () -> str "Java_com_x_")
+(def- extras () -> (list str) (list "am_extra"))
+(def- jni () -> f/DynSym (f/make-dynsym "Java_com_x_call" 18 0 1))
+
+;; b with the bytes at i replaced by v.
+(def- patch ((b str) (i i64) (v str)) -> str (cat (sub b 0 i) v (sub b (+ i (len v)) (len b))))
+
+;; A library whose only fault, if any, is one more dynamic symbol.
+(def- with-sym ((name str) (info i64) (other i64) (section i64)) -> str
+  (f/so-image 16384 0 6 (list (jni) (f/make-dynsym name info other section))))
+
+;; Failure text unless the check of so says want: "" for nothing wrong, else a part of the reason.
+(def- expect ((name str) (so str) (want str)) -> str
+  (let ((got (or (aso/android-so-error so (PREFIX) (extras)) "")))
+    (if (if (equal want "") (equal got "") (>= (string-find got want 0) 0)) ""
+      (cat "FAIL " name ": expected '" want "', got '" got "'\n"))))
+
+;; Little-endian number of w bytes at offset i of b.
+(def- num ((b str) (i i64) (w i64)) -> i64 (if (= w 0) 0 (+ (byte b i) (* 256 (num b (+ i 1) (- w 1))))))
+
+;; b with program header i replaced: 0 is LOAD, 1 DYNAMIC and 2 GNU_STACK.
+(def- header ((b str) (i i64) (h str)) -> str (patch b (+ 64 (* 56 i)) h))
+
+;; b with GNU_STACK turned into a second LOAD segment of size bytes at offset off and address addr.
+(def- second ((b str) (off i64) (addr i64) (size i64)) -> str (header b 2 (f/segment 1 6 off addr size 16384)))
+
+;; Offset of dynamic entry tag of b, whose table starts at offset at.
+(def- entry-at ((b str) (at i64) (tag i64)) -> i64 (if (= (num b at 8) tag) at (entry-at b (+ at 16) tag)))
+
+;; b with another tag or another value in dynamic entry tag.
+(def- retag ((b str) (tag i64) (new i64)) -> str (patch b (entry-at b (num b 128 8) tag) (f/le new 8)))
+(def- revalue ((b str) (tag i64) (v i64)) -> str (patch b (+ (entry-at b (num b 128 8) tag) 8) (f/le v 8)))
+
+;; File offset of what dynamic entry tag points at, in an image whose addresses are file offsets.
+(def- target ((b str) (tag i64)) -> i64 (num b (+ (entry-at b (num b 128 8) tag) 8) 8))
+
+;; One 64-bit word whose set bits are those of the two numbers below 64.
+(def- bits ((a i64) (c i64)) -> str (cat (half a c 0) (half a c 32)))
+(def- half ((a i64) (c i64) (from i64)) -> str
+  (f/le (fxor (bit a from) (bit c from)) 4))
+(def- bit ((k i64) (from i64)) -> i64 (if (and (>= k from) (< k (+ from 32))) (fxshl 1 (- k from)) 0))
+
+;; Words for buckets 0 to 2 when symbol 1 belongs in bucket a and symbol 2 in bucket c.
+(def- buckets ((a i64) (c i64) (i i64)) -> str (if (= i 3) "" (cat (f/le (cond ((= i a) 1) ((= i c) 2) (t 0)) 4) (buckets a c (+ i 1)))))
+
+;; Hashes of a name.
+(def- gnu-of ((name str)) -> i64 (f/gnu-name name 0 5381))
+(def- sysv-of ((name str)) -> i64 (f/sysv-name name 0 0))
+
+;; A library with two functions, whose DT_GNU_HASH has three buckets and one chain for each. a and c
+;; are the buckets that name them.
+(def- gnu-three ((name str) (other str) (a i64) (c i64)) -> str
+  (let ((b (short-section (f/so-image 16384 0 6 (list (f/make-dynsym name 18 0 1) (f/make-dynsym other 18 0 1))))) (last (lambda ((h i64)) -> str (f/le (fxor h 1) 4))))
+    (patch b (target b 1879047925) (cat (f/le 3 4) (f/le 1 4) (f/le 1 4) (f/le 0 4) (f/le 4294967295 4) (f/le 4294967295 4) (buckets a c 0)
+                                        (funcall last (gnu-of name)) (funcall last (gnu-of other))))))
+
+;; The same with DT_HASH and the JNI name as the first function. It is written over the DT_GNU_HASH table before it, which this library doesn't name.
+(def- sysv-three ((name str) (a i64) (c i64)) -> str
+  (let* ((b (f/so-hashed 16384 0 6 (list (jni) (f/make-dynsym name 18 0 1)) "sysv" "")) (o (- (target b 4) 40)))
+    (revalue (patch b o (cat (f/le 3 4) (f/le 3 4) (buckets a c 0) (f/le 0 12))) 4 o)))
+
+;; A library with the JNI name alone, whose DT_GNU_HASH has these bloom words and this shift.
+(def- bloomed ((words i64) (shift i64) (bloom str)) -> str
+  (let ((b (f/so-image 16384 0 6 (list (jni)))))
+    (patch b (target b 1879047925) (cat (f/le 1 4) (f/le 1 4) (f/le words 4) (f/le shift 4) bloom (f/le 1 4) (f/le (fxor (gnu-of "Java_com_x_call") 1) 4)))))
+
+;; A library whose string table is said to go on into a second LOAD segment, at 16 KiB, when crossing is true. Addresses are
+;; file offsets in both segments, so only the unmapped gap between them is wrong.
+(def- gap ((crossing bool)) -> str
+  (let* ((b (f/so-hashed 16384 0 6 (list (jni)) "gnu" (f/segment 1 4 16384 16384 64 16384))) (all (cat b (f/le 0 (- (+ 16384 64) (len b))))))
+    (if crossing (revalue all 10 (- (+ 16384 64) (target all 5))) all)))
+
+;; A library whose tables are all in the second of two LOAD segments, 16 KiB on.
+(def- behind () -> str
+  (let ((b (f/so-hashed 16384 16384 6 (list (jni)) "gnu" (f/segment 0 0 0 0 0 0)))) (header (header b 3 (sub b 64 120)) 0 (f/segment 1 4 0 0 64 16384))))
+
+;; A library whose first symbol, with this binding and section, comes before those that DT_GNU_HASH covers.
+(def- unhashed ((info i64) (section i64)) -> str
+  (let* ((b (f/so-image 16384 0 6 (list (f/make-dynsym "am_core" info 0 section) (jni)))) (g (target b 1879047925)))
+    (patch (patch b (+ g 4) (f/le 2 4)) (+ g 24) (cat (f/le 2 4) (f/le (fxor (gnu-of "Java_com_x_call") 1) 4)))))
+
+;; b with a copy of its table of n headers, size bytes each, at the end and every header followed by pad zero bytes. The
+;; file header says where the table is at at and how far apart its entries are at ent.
+(def- spread ((b str) (at i64) (ent i64) (n i64) (size i64) (pad i64)) -> str
+  (cat (patch (patch b at (f/le (len b) 8)) ent (f/le (+ size pad) 2)) (padded b (num b at 8) n size pad)))
+(def- padded ((b str) (o i64) (n i64) (size i64) (pad i64)) -> str
+  (if (= n 0) "" (cat (sub b o (+ o size)) (f/le 0 pad) (padded b (+ o size) (- n 1) size pad))))
+
+;; n copies of b.
+(def- repeat ((b str) (n i64)) -> str
+  (cond ((= n 0) "") ((= (mod n 2) 0) (repeat (cat b b) (/ n 2))) (t (cat b (repeat b (- n 1))))))
+
+;; A library with n more symbols that all have one name of 16,000 bytes.
+(def- long-names ((n i64)) -> str
+  (let* ((b (f/so-image 16384 0 6 (cons (f/make-dynsym (cat "Java_com_x_" (repeat "a" 16000)) 18 0 1) (nameless n)))) (o (+ (target b 6) 24)))
+    (patch b o (repeat (sub b o (+ o 24)) (+ n 1)))))
+(def- nameless ((n i64)) -> (list f/DynSym) (if (= n 0) nil (cons (f/make-dynsym "" 18 0 1) (nameless (- n 1)))))
+
+;; b whose .dynsym section leaves out the last symbol, which the dynamic table still has.
+(def- short-section ((b str)) -> str
+  (let ((o (+ (num b 40 8) 128 32))) (patch b o (f/le (- (num b o 8) 24) 8))))
+
+;; Check b with each byte from i on changed, and cut off there. No answer may raise, which would end the test, and the
+;; result is the number of refused cuts.
+(def- damage ((b str) (i i64) (refused i64)) -> i64
+  (if (>= i (len b)) refused
+    (progn (aso/android-so-error (patch b i (f/le (- 255 (byte b i)) 1)) (PREFIX) (extras))
+           (damage b (+ i 1) (if (null (aso/android-so-error (sub b 0 i) (PREFIX) (extras))) refused (+ refused 1))))))
+
+;; Segments and stack.
+(def- segment-cases () -> str
+  (let* ((ok (f/so-image 16384 0 6 (list (jni)))) (page "16 KiB pages cannot map: ") (share "share a 16 KiB page"))
+    (cat
+      (expect "minimal" ok "")
+      ;; A 64 KiB alignment also suits 16 KiB pages, when address and offset agree modulo all of it.
+      (expect "64 KiB alignment" (f/so-image 65536 0 6 (list (jni))) "")
+      (expect "64 KiB alignment, address one block on" (f/so-image 65536 65536 6 (list (jni))) "")
+      (expect "64 KiB alignment, address 16 KiB on" (f/so-image 65536 16384 6 (list (jni))) (cat page "its address and file offset differ modulo its alignment of 65536"))
+      (expect "4 KiB alignment" (f/so-image 4096 0 6 (list (jni))) (cat page "its alignment is 4096"))
+      (expect "8 KiB alignment" (f/so-image 8192 0 6 (list (jni))) (cat page "its alignment is 8192"))
+      (expect "no alignment" (f/so-image 0 0 6 (list (jni))) (cat page "its alignment is 0"))
+      (expect "alignment that is no power of two" (f/so-image 24576 0 6 (list (jni))) (cat page "its alignment is 24576"))
+      (expect "address one page on" (f/so-image 16384 16384 6 (list (jni))) "")
+      (expect "address off by 4 KiB" (f/so-image 16384 4096 6 (list (jni))) (cat page "its address and file offset"))
+      ;; LOAD has its size in memory at 64 + 40.
+      (expect "larger in memory" (patch ok 104 (f/le 100000 8)) "")
+      (expect "larger in the file" (patch ok 104 (f/le (- (len ok) 1) 8)) (cat page "it has more bytes in the file"))
+      ;; LOAD has its access rights at 64 + 4, and its address at 64 + 16.
+      (expect "no access rights" (patch ok 68 (f/le 0 4)) (cat page "it can't be read, written or run"))
+      (expect "write only" (patch ok 68 (f/le 2 4)) "")
+      (expect "ends at 4 GiB" (patch ok 104 (f/le 4294967296 8)) "")
+      (expect "ends beyond 4 GiB" (patch ok 104 (f/le 4294967297 8)) (cat page "it ends beyond 4 GiB"))
+      (expect "2^48 bytes in memory" (patch ok 104 (f/le 281474976710656 8)) (cat page "it ends beyond 4 GiB"))
+      (expect "last page ends at 2^64" (patch ok 104 (cat (f/le 61440 2) (f/le 281474976710655 6))) (cat page "it ends beyond 4 GiB"))
+      (expect "address and size wrap at 2^64" (patch (patch ok 80 (cat (f/le 0 2) (f/le 281474976710655 6))) 104 (f/le 131072 8)) (cat page "it ends beyond 4 GiB"))
+      (expect "no LOAD segment" (patch ok 64 (f/le 6 4)) "has no LOAD segment")
+      ;; These lose their GNU_STACK header, so a good second segment gets as far as that.
+      (expect "second LOAD segment on the next page" (second ok 0 16384 64) "has no GNU_STACK")
+      (expect "second LOAD segment on the same page" (second ok 128 128 64) share)
+      ;; The first one holds only 64 bytes here, so the two share a page without sharing a byte.
+      (expect "second LOAD segment after the first on its page" (second (patch (patch ok 96 (f/le 64 8)) 104 (f/le 64 8)) 128 128 64) share)
+      (expect "first LOAD segment reaches into the page of the second" (second (patch ok 104 (f/le 16385 8)) 0 16384 64) share)
+      (expect "first LOAD segment ends with its page" (second (patch ok 104 (f/le 16384 8)) 0 16384 64) "has no GNU_STACK")
+      (expect "second LOAD segment below the first" (second (f/so-image 16384 32768 6 (list (jni))) 0 0 64) "out of order")
+      (expect "second LOAD segment with 4 KiB alignment" (patch (second ok 0 16384 64) (+ 64 112 48) (f/le 4096 8)) (cat page "its alignment is 4096"))
+      (expect "executable stack" (f/so-image 16384 0 7 (list (jni))) "executable stack")
+      (expect "no GNU_STACK" (f/so-image 16384 0 -1 (list (jni))) "has no GNU_STACK"))))
+
+;; Exports. st_info 18 is GLOBAL FUNC, 34 WEAK FUNC, 2 LOCAL FUNC, 17 GLOBAL OBJECT.
+(def- export-cases () -> str
+  (cat
+    (expect "no dynamic symbols" (f/so-image 16384 0 6 nil) "exports no Java_com_x_* name")
+    (expect "JNI name only imported" (f/so-image 16384 0 6 (list (f/make-dynsym "Java_com_x_call" 18 0 0))) "exports no Java_com_x_* name")
+    (expect "listed name alone" (f/so-image 16384 0 6 (list (f/make-dynsym "am_extra" 18 0 1))) "exports no Java_com_x_* name")
+    (expect "listed name" (with-sym "am_extra" 18 0 1) "")
+    (expect "import" (with-sym "malloc" 18 0 0) "")
+    (expect "local symbol" (with-sym "am_core" 2 0 1) "")
+    (expect "extra function" (with-sym "am_core" 18 0 1) "exports am_core, which is not a Java_com_x_* name")
+    (expect "extra weak function" (with-sym "am_core" 34 0 1) "exports am_core,")
+    (expect "extra object" (with-sym "am_table" 17 0 1) "exports am_table,")
+    (expect "extra absolute symbol" (with-sym "am_abs" 16 0 65521) "exports am_abs,")
+    ;; A linker makes hidden symbols local. One that is still global here can be found by name.
+    (expect "extra internal function" (with-sym "am_core" 18 1 1) "exports am_core,")
+    (expect "extra hidden function" (with-sym "am_core" 18 2 1) "exports am_core,")
+    (expect "extra protected function" (with-sym "am_core" 18 3 1) "exports am_core,")
+    (expect "extra symbol without a name" (with-sym "" 18 0 1) "exports a symbol without a name")
+    (expect "longer than a listed name" (with-sym "am_extra2" 18 0 1) "exports am_extra2,")
+    (expect "JNI name of another package" (with-sym "Java_com_y_call" 18 0 1) "exports Java_com_y_call,")
+    (expect "prefix inside a name" (with-sym "x_Java_com_x_call" 18 0 1) "exports x_Java_com_x_call,")))
+
+;; The table the loader reads, against the section that readelf shows, and damage to it.
+(def- dynamic-cases () -> str
+  (let* ((leaky (list (jni) (f/make-dynsym "am_core" 18 0 1))) (leak "exports am_core,") (bad "a loader cannot use: elf: ")
+         (ok (f/so-image 16384 0 6 (list (jni) (f/make-dynsym "am_extra" 18 0 1)))) (sysv (f/so-hashed 16384 0 6 leaky "sysv" ""))
+         (both (f/so-hashed 16384 0 6 leaky "both" "")) (gnu (target ok 1879047925)) (far 1073741824))
+    (cat
+      (expect "section without the last export" (short-section (f/so-image 16384 0 6 leaky)) leak)
+      (expect "section without it, DT_HASH only" (short-section sysv) leak)
+      (expect "DT_HASH only" (f/so-hashed 16384 0 6 (list (jni)) "sysv" "") "")
+      (expect "moved image, DT_HASH only" (f/so-hashed 16384 32768 6 (list (jni)) "sysv" "") "")
+      ;; Of two tables, the one that covers less must not hide a symbol: the chain or the chain count stops after the first.
+      (expect "both tables" (f/so-hashed 16384 0 6 (list (jni)) "both" "") "")
+      (expect "both tables, leaking" both leak)
+      (expect "both tables, DT_GNU_HASH short" (patch both (+ (target both 1879047925) 28) (f/le (fxor (gnu-of "Java_com_x_call") 1) 4)) (cat bad "DT_GNU_HASH doesn't lead to am_core"))
+      (expect "both tables, DT_HASH short" (patch (patch both (+ (target both 4) 4) (f/le 2 4)) (+ (target both 4) 16) (f/le 0 4)) (cat bad "DT_HASH doesn't lead to am_core"))
+      ;; Of three buckets, Java_com_x_open belongs in the last, am_leak in the middle one and Java_com_x_call in the first.
+      (expect "last symbol in a lower bucket" (gnu-three "Java_com_x_open" "am_leak" 2 1) "exports am_leak,")
+      (expect "last symbol in a higher bucket" (gnu-three "Java_com_x_call" "am_leak" 0 1) "exports am_leak,")
+      (expect "buckets exchanged" (gnu-three "Java_com_x_call" "am_leak" 1 0) (cat bad "DT_GNU_HASH doesn't lead to Java_com_x_call"))
+      ;; Bucket 1 says symbol 1, whose chain ends there, one before am_leak. Bucket 2 still says how far the table goes.
+      (expect "bucket of the chain before" (let ((b (gnu-three "Java_com_x_call" "am_leak" 0 2))) (patch b (+ (target b 1879047925) 28) (f/le 1 4))) (cat bad "DT_GNU_HASH doesn't lead to am_leak"))
+      (expect "local symbol outside DT_GNU_HASH" (unhashed 2 1) "")
+      (expect "import outside DT_GNU_HASH" (unhashed 18 0) "")
+      (expect "function outside DT_GNU_HASH" (unhashed 18 1) (cat bad "DT_GNU_HASH doesn't lead to am_core"))
+      (expect "DT_HASH with three buckets" (sysv-three "am_abs" 0 2) "exports am_abs,")
+      (expect "DT_HASH with exchanged buckets" (sysv-three "am_abs" 2 0) (cat bad "DT_HASH doesn't lead to Java_com_x_call"))
+      (expect "no PT_DYNAMIC" (patch ok 120 (f/le 6 4)) (cat bad "no PT_DYNAMIC"))
+      (expect "PT_DYNAMIC outside the load segment" (patch ok (+ 120 16) (f/le far 8)) (cat bad "PT_DYNAMIC is outside"))
+      (expect "no DT_NULL" (retag ok 0 1) (cat bad "dynamic table without DT_NULL"))
+      (expect "no hash table" (retag ok 1879047925 7) (cat bad "no DT_GNU_HASH"))
+      (expect "no symbol table" (retag ok 6 7) (cat bad "dynamic symbols"))
+      (expect "symbol table outside" (revalue ok 6 far) (cat bad "dynamic symbols"))
+      (expect "no string table" (retag ok 5 7) (cat bad "dynamic symbols"))
+      (expect "string table too long" (revalue ok 10 far) (cat bad "dynamic symbols"))
+      (expect "other symbol size" (revalue ok 11 32) (cat bad "DT_SYMENT is not 24"))
+      (expect "DT_GNU_HASH outside" (revalue ok 1879047925 far) (cat bad "damaged dynamic hash table"))
+      (expect "DT_SYMENT missing" (retag ok 11 7) "")
+      ;; A loader keeps the last of two entries with one tag. The entry after DT_SYMTAB takes its tag here.
+      (expect "second DT_SYMTAB good, first far" (second-symtab ok far (target ok 6)) "")
+      (expect "second DT_SYMTAB far, first good" (second-symtab ok (target ok 6) far) (cat bad "dynamic symbols"))
+      (expect "two LOAD segments" (gap nil) "")
+      (expect "tables in the second LOAD segment" (behind) "")
+      (expect "string table across the gap between two LOAD segments" (gap t) (cat bad "dynamic symbols"))
+      ;; LOAD has its size in the file at 64 + 32. The dynamic table ends 192 bytes before the end of the file.
+      (expect "LOAD segment ends with the dynamic table" (patch ok 96 (f/le (- (len ok) 192) 8)) "")
+      (expect "LOAD segment ends inside the dynamic table" (patch ok 96 (f/le (- (len ok) 193) 8)) (cat bad "PT_DYNAMIC is outside"))
+      (expect "names of more than 16 MiB in all" (long-names 1100) (cat bad "dynamic symbol names exceed limit"))
+      (expect "2^32 - 1 buckets" (patch ok gnu (f/le 4294967295 4)) (cat bad "damaged dynamic hash table"))
+      (expect "no buckets" (patch ok gnu (f/le 0 4)) (cat bad "damaged dynamic hash table"))
+      (expect "bucket before the first hashed symbol" (patch ok (+ gnu 4) (f/le 2 4)) (cat bad "damaged dynamic hash table"))
+      (expect "chain that starts outside" (patch ok (+ gnu 24) (f/le 100000 4)) (cat bad "damaged dynamic hash table"))
+      (expect "empty DT_GNU_HASH bucket" (patch ok (+ gnu 24) (f/le 0 4)) "exports no Java_com_x_* name")
+      (expect "other hash in the chain" (patch ok (+ gnu 28) (f/le 2 4)) (cat bad "DT_GNU_HASH doesn't lead to Java_com_x_call"))
+      (expect "first hashed symbol is the second" (patch (patch ok (+ gnu 4) (f/le 2 4)) (+ gnu 24) (cat (f/le 2 4) (f/le (fxor (gnu-of "am_extra") 1) 4)))
+              (cat bad "DT_GNU_HASH doesn't lead to Java_com_x_call")))))
+
+;; b, whose DT_SYMTAB says a and whose DT_SYMENT entry, which comes next, is a second DT_SYMTAB that says c.
+(def- second-symtab ((b str) (a i64) (c i64)) -> str
+  (let ((o (entry-at b (num b 128 8) 6))) (patch b o (cat (f/le 6 8) (f/le a 8) (f/le 6 8) (f/le c 8)))))
+
+;; What a loader needs of the two hash tables besides the right words: bloom words, and chains that end.
+(def- hash-cases () -> str
+  (let* ((bad "a loader cannot use: elf: damaged dynamic hash table") (lost "a loader cannot use: elf: DT_GNU_HASH doesn't lead to Java_com_x_call")
+         (h (gnu-of "Java_com_x_call")) (k (mod h 64)) (k7 (mod (/ h 128) 64)) (word (bits k k7)) (ones (cat (f/le 4294967295 4) (f/le 4294967295 4))) (none (f/le 0 8))
+         (odd (= (mod (/ h 64) 2) 1)) (sysv (f/so-hashed 16384 0 6 (list (jni) (f/make-dynsym "am_extra" 18 0 1)) "sysv" "")) (o (target sysv 4)))
+    (cat
+      (expect "bloom word with just the two bits" (bloomed 1 7 word) "")
+      (expect "bloom word without the first bit" (bloomed 1 7 (bits k7 k7)) lost)
+      (expect "bloom word without the shifted bit" (bloomed 1 7 (bits k k)) lost)
+      (expect "two bloom words, the right one set" (bloomed 2 7 (if odd (cat none word) (cat word none))) "")
+      (expect "two bloom words, the wrong one set" (bloomed 2 7 (if odd (cat word none) (cat none word))) lost)
+      (expect "no bloom words" (bloomed 0 0 "") bad)
+      (expect "three bloom words" (bloomed 3 0 (cat ones ones ones)) bad)
+      (expect "bloom shift 31" (bloomed 1 31 ones) "")
+      (expect "bloom shift 32" (bloomed 1 32 ones) bad)
+      (expect "2^32 - 1 bloom words" (bloomed 4294967295 0 ones) bad)
+      ;; DT_HASH: bucket count, chain count, one bucket, and chain words for symbols 0, 1 and 2.
+      (expect "DT_HASH" sysv "")
+      (expect "DT_HASH without buckets" (patch sysv o (f/le 0 4)) bad)
+      (expect "DT_HASH with 100,000 buckets" (patch sysv o (f/le 100000 4)) bad)
+      (expect "DT_HASH with 2^32 - 1 chain words" (patch sysv (+ o 4) (f/le 4294967295 4)) bad)
+      (expect "DT_HASH with 100,000 chain words" (patch sysv (+ o 4) (f/le 100000 4)) bad)
+      (expect "DT_HASH outside" (revalue sysv 4 1073741824) bad)
+      (expect "DT_HASH with an empty bucket" (patch sysv (+ o 8) (f/le 0 4)) "a loader cannot use: elf: DT_HASH doesn't lead to Java_com_x_call")
+      (expect "DT_HASH chain that ends early" (patch sysv (+ o 16) (f/le 0 4)) "a loader cannot use: elf: DT_HASH doesn't lead to am_extra")
+      (expect "DT_HASH chain that goes round" (patch sysv (+ o 20) (f/le 1 4)) bad)
+      (expect "DT_HASH chain that leaves the table" (patch sysv (+ o 20) (f/le 3 4)) bad))))
+
+;; Symbol 0 is reserved. Every nonempty bucket must start at or after symoffset, including unused buckets.
+(def- gnu-index-cases () -> str
+  (let* ((single (f/so-image 16384 0 6 (list (jni)))) (g (target single 1879047925))
+         (last (f/le (fxor (gnu-of "Java_com_x_call") 1) 4))
+         (zero-first (patch (patch single (+ g 4) (f/le 0 4)) (+ g 28) (cat (f/le 0 4) last)))
+         (two (unhashed 18 0)) (o (target two 1879047925))
+         ;; The JNI name hashes to bucket 1. Symbol 1 is an import, before the first hashed symbol (2).
+         (empty (patch (patch two o (f/le 2 4)) (+ o 24) (cat (f/le 0 4) (f/le 2 4) last)))
+         (bad "a loader cannot use: elf: damaged dynamic hash table"))
+    (cat
+      (expect "DT_GNU_HASH with symoffset zero" zero-first bad)
+      (expect "DT_GNU_HASH with an unused empty bucket" empty "")
+      (expect "DT_GNU_HASH with a nonempty bucket below symoffset" (patch empty (+ o 24) (f/le 1 4)) bad))))
+
+;; File and table header sizes, and the section table fields Android reads directly.
+(def- header-cases () -> str
+  (let* ((ok (f/so-image 16384 0 6 (list (jni)))) (size "has headers of a size that no loader expects: ")
+         (none "has no section headers or no names for them") (zero-count (patch ok 60 (f/le 0 2))))
+    (cat
+      (expect "tables at the end" (spread (spread ok 32 54 3 56 0) 40 58 3 64 0) "")
+      (expect "file header of 0 bytes" (patch ok 52 (f/le 0 2)) (cat size "0, 56 and 64"))
+      (expect "program headers of 64 bytes" (spread ok 32 54 3 56 8) (cat size "64, 64 and 64"))
+      (expect "section headers of 128 bytes" (spread ok 40 58 3 64 64) (cat size "64, 56 and 128"))
+      (expect "zero section count at a nonzero offset" zero-count none)
+      (expect "no section table with a nonzero name index" (patch zero-count 40 (f/le 0 8)) none)
+      ;; shdr[0].sh_size supplies a nonzero count to the generic reader. Android still sees the raw zero.
+      (expect "extended section count" (patch zero-count (+ (num ok 40 8) 32) (f/le 3 8)) none)
+      (expect "no section names" (patch ok 62 (f/le 0 2)) none))))
+
+;; Files of another kind, and every byte of a good one changed or cut away.
+(def- file-cases () -> str
+  (let ((ok (f/so-image 16384 0 6 (list (jni)))) (kind "is not a 64-bit little-endian arm64 ELF shared library"))
+    (cat
+      (expect "empty" "" "is not a readable ELF file")
+      (expect "cut short" (sub ok 0 (- (len ok) 1)) "is not a readable ELF file")
+      (expect "executable" (patch ok 16 (f/le 2 2)) kind)
+      (expect "x86-64" (patch ok 18 (f/le 62 2)) kind)
+      (expect "ELF version 99" (patch ok 20 (f/le 99 4)) kind)
+      ;; Headers only: the other byte order and the 32-bit class leave no tables to read.
+      (expect "big-endian" (cat (sub ok 0 5) (f/le 2 1) (sub ok 6 16) (f/le 768 2) (f/le 46848 2) (f/le 16777216 4) (f/le 0 40)) kind)
+      (expect "32-bit" (cat (sub ok 0 4) (f/le 1 1) (sub ok 5 24) (f/le 0 40)) kind)
+      (if (= (damage ok 0 0) (len ok)) "" "FAIL damage: a file cut short was accepted\n"))))
+
+;; Entry point for run_pkg_test.
+(def main () -> str
+  (let ((bad (cat (segment-cases) (export-cases) (dynamic-cases) (hash-cases) (gnu-index-cases) (header-cases) (file-cases)))) (if (equal bad "") "ANDROID_SO_OK ALL_TESTS_PASSED" bad)))

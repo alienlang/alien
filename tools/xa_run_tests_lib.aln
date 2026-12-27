@@ -312,7 +312,7 @@
       "tests/stdlib/math/fft_test.aln" "tests/stdlib/math/linalg_test.aln" "tests/stdlib/math/linalg_fft_oracle_test.aln"
       "tests/stdlib/math/autodiff_test.aln" "tests/stdlib/math/autodiff_edge_test.aln" "tests/stdlib/math/autodiff_review_test.aln"
       "tests/stdlib/data/ann_test.aln" "tests/stdlib/data/ann_edge_test.aln"
-      "tests/stdlib/codec/binfmt_test.aln" "tests/stdlib/codec/binfmt_hostile_test.aln" "tests/stdlib/codec/binfmt_oracle_test.aln"
+      "tests/stdlib/codec/binfmt_test.aln" "tests/stdlib/codec/android_so_test.aln" "tests/stdlib/codec/binfmt_hostile_test.aln" "tests/stdlib/codec/binfmt_oracle_test.aln"
       "tests/stdlib/media/audio_test.aln" "tests/stdlib/media/audio_hostile_test.aln" "tests/stdlib/media/audio_oracle_test.aln"
       "tests/stdlib/media/audio_regress_test.aln" "tests/stdlib/media/audio_mem_test.aln"
       "tests/stdlib/data/tsdb_test.aln" "tests/stdlib/data/tsdb_hostile_test.aln" "tests/stdlib/data/tsdb_regress_test.aln"

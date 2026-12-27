@@ -247,6 +247,26 @@
                     (le32 0) (le16 64) (le16 56) (le16 3) (le16 64) (le16 0) (le16 0))))
     (bytes-concat (list ehdr phdrs dynstr dyns note))))
 
+;; Minimal ELF64 BE dynamic lookup. The GNU hash of "x" is 177693, so shift 7 needs bloom bits 29 and 44.
+(def- test-elf-gnu-be ((fails (list str))) -> (list str)
+  (let* ((eh (cat (sub (build-synth-elf64-be) 0 16) (be16 3) (be16 21) (be32 1) (be64 0 0) (be64 0 64)
+                  (rep-byte 0 12) (be16 64) (be16 56) (be16 2) (be16 64) (be16 0) (be16 0)))
+         (phdr (lambda ((kind i64) (off i64) (size i64)) -> str
+                 (cat (be32 kind) (be32 4) (be64 0 off) (be64 0 off) (be64 0 off)
+                      (be64 0 size) (be64 0 size) (be64 0 8))))
+         (dyn (lambda ((tag i64) (val i64)) -> str (cat (be64 0 tag) (be64 0 val))))
+         (names (cat (bytes-byte 0) "x" (rep-byte 0 6)))
+         (syms (cat (rep-byte 0 24) (be32 1) (bytes-byte 18) (bytes-byte 0) (be16 1) (be64 0 64) (be64 0 4)))
+         (hash (cat (be32 1) (be32 1) (be32 1) (be32 7) (be64 4096 536870912) (be32 1) (be32 177693)))
+         (tags (cat (funcall dyn 5 176) (funcall dyn 10 3) (funcall dyn 6 184) (funcall dyn 1879047925 232) (funcall dyn 0 0)))
+         (image (cat eh (funcall phdr 1 0 344) (funcall phdr 2 264 (len tags)) names syms hash tags)))
+    (match (elf/elf-parse image)
+      ((r/Err e) (cons (cat "elf64 BE parse: " e) fails))
+      ((r/Ok ef)
+       (match (elf/elf-loader-dynsym image ef)
+         ((r/Err e) (cons (cat "elf64 BE GNU hash: " e) fails))
+         ((r/Ok ys) (chk (and (= (len ys) 2) (equal (elf/elfsym-name (at ys 1)) "x")) "elf64 BE GNU hash finds x" fails)))))))
+
 ;; Test ELF64 LE/BE, ELF32, gABI extended numbering, SHN_XINDEX, relas, dynamic, build-id, and O(log N) lookup.
 (def- test-elf ((fails (list str))) -> (list str)
   (let* ((e64 (build-synth-elf64))
@@ -1523,7 +1543,7 @@
 (def main () -> str
   (let* ((f0 nil)
          (f1 (test-wire f0))
-         (f2 (test-elf f1))
+         (f2 (test-elf-gnu-be (test-elf f1)))
          (f3 (test-dwarf f2))
          (f4 (test-macho f3))
          (f5 (->> (test-pe f4) (test-coff-edges) (test-coff-reloc-ovfl) (test-coff-no-syms) (test-pe-ovfl-image) (test-pe-long-names) (test-pe-stale-once)))

@@ -979,6 +979,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   932,936 B), while every JNI name and the debug hot-reload surface stayed. A packed app now attaches
   through `bindEmbeddedAot()`, and a release APK build strips what it ships with `llvm-strip` and publishes
   `libalien_touch_jni.so.unstripped` beside the APK for crash symbolication.
+- The three Android packagers now read the library the linker wrote, and stop if a segment doesn't fit 16 KiB pages, the
+  stack is executable, the section headers or their names are missing, a dynamic hash table is unusable, or the library
+  exports an unexpected name ([`android_so`](../lib/binary_mods/android_so.aln)). They keep a refused library under another name.
+  A debug APK built over a release one no longer leaves the release's unstripped library beside it, also when both builds
+  run at once. A release whose files can't be staged says what is in the way.
 - AArch64 `-O2` programs no longer allocate a closure per iteration for a local lambda that never escapes, matching
   x86-64. Bounds checks on a plain vector's window inside a loop now merge again, and 8-lane `f32` copy loops keep their
   paired 128-bit code on Wasm32.

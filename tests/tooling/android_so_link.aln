@@ -1,0 +1,105 @@
+;;; tests/tooling/android_so_link.aln -- Runs a link command that a stand-in linker recorded with the real clang and ld.lld.
+;;;
+;;; The packager tests run without an NDK, so they record the link command instead of running it. linker_args judges the
+;;; arguments; link-check asks what a linker makes of them. It gives the recorded options and one stub source to the clang
+;;; driver, then reads the library with the packagers' own check (lib/binary_mods/android_so.aln), and also looks for what
+;;; crash reports need: a build id, a symbol table and the right soname. The stub exports a JNI name and a name that isn't
+;;; one, so only the recorded version script can hide the second. The libraries of the recorded link go, so --as-needed
+;;; does nothing here. Import it with --lib-dir tests/tooling.
+
+(module android_so_link
+  (import android_so :as aso)
+  (import elf :as elf)
+  (import linker_args :as la)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export link-check options-selfcheck)
+
+  ;; Driver options that take the next argument as their operand when it isn't joined on. Without this list the operand looks
+  ;; like an input file.
+  (def- operand-flags () -> (list str)
+    (list "-Xlinker" "--for-linker" "-z" "-I" "-L" "-D" "-U" "-F" "-B" "-T" "-u" "-e" "-x" "-A" "-G" "-target" "--sysroot" "-isysroot"
+          "-isystem" "-iquote" "-idirafter" "-iprefix" "-iwithprefix" "-iwithprefixbefore" "-cxx-isystem" "-include" "-imacros" "-resource-dir"
+          "-rpath" "-mllvm" "-arch" "--param" "-MF" "-MT" "-MQ" "-Xclang" "-Xassembler" "-Xpreprocessor" "-Xarch_host" "-working-directory"))
+
+  ;; The options of a recorded link, for another output and other inputs: libraries, inputs and -o go, and every version
+  ;; script it names becomes map-p, because the packager's own copy may be gone.
+  (def- options ((args (list str)) (scripts (list str)) (map-p str)) -> (list str)
+    (if (null args) nil
+      (let ((a (car args)) (more (cdr args)))
+        (cond ((and (equal a "-o") (pairp more)) (options (cdr more) scripts map-p))
+              ((and (member a (operand-flags)) (pairp more))
+               (cons a (cons (rename (car more) scripts map-p) (options (cdr more) scripts map-p))))
+              ((or (not (s/starts-with a "-")) (s/starts-with a "-l") (s/starts-with a "-o")) (options more scripts map-p))
+              (t (cons (rename a scripts map-p) (options more scripts map-p)))))))
+
+  ;; a with every name in scripts replaced by map-p.
+  (def- rename ((a str) (scripts (list str)) (map-p str)) -> str
+    (if (null scripts) a (rename (s/replace-all a (car scripts) map-p) (cdr scripts) map-p)))
+
+  ;; options on a line that has its operands both joined and apart, next to inputs, libraries and outputs in both forms.
+  (def options-selfcheck () -> bool
+    (let ((kept (list "-I" "/tmp" "-shared" "-u" "am_core" "--sysroot" "/s" "-target" "aarch64-linux-android35" "-L" "/lib" "-D" "X=1" "-isystem" "/i"
+                      "-I/j" "-Xlinker" "-soname" "-Xlinker" "libx.so" "-z" "now" "-T" "/t.ld" "-Wl,--version-script=/new.map" "-Xlinker" "--version-script=/new.map")))
+      (and (equal (options (list "-I" "/tmp" "-shared" "a.o" "-u" "am_core" "--sysroot" "/s" "-l" "log" "-target" "aarch64-linux-android35" "-L" "/lib" "-D" "X=1"
+                                 "-isystem" "/i" "-I/j" "b.c" "-lm" "-o" "/out.so" "-o/out2.so" "-Xlinker" "-soname" "-Xlinker" "libx.so" "-z" "now" "-T" "/t.ld"
+                                 "-Wl,--version-script=/old.map" "-Xlinker" "--version-script=/old.map") (list "/old.map") "/new.map") kept)
+           ;; A flag in last place has no operand.
+           (equal (options (list "-g" "-I") nil "/m") (list "-g" "-I")))))
+
+  ;; opts without the version script.
+  (def- unscripted ((opts (list str)) (map-p str)) -> (list str)
+    (cond ((null opts) nil) ((s/contains (car opts) map-p) (unscripted (cdr opts) map-p)) (t (cons (car opts) (unscripted (cdr opts) map-p)))))
+
+  ;; A stub that defines names, all with default visibility.
+  (def- stub ((names (list str))) -> str
+    (if (null names) "" (cat "__attribute__((visibility(\"default\"))) void " (car names) "(void) {}\n" (stub (cdr names)))))
+
+  ;; What the packagers' check doesn't read but crash reports need: a SHA-1 build id, a symbol table, and soname when it
+  ;; isn't "". Returns "" or what is wrong.
+  (def- report-error ((so str) (soname str)) -> str
+    (match (elf/elf-parse so)
+      ((r/Err e) e)
+      ((r/Ok f)
+       (let ((name (match (elf/elf-soname f) ((r/Some n) n) ((r/None) ""))) (id (match (elf/elf-build-id f) ((r/Some n) n) ((r/None) ""))))
+         (cond ((not (= (len id) 40)) (cat "has no SHA-1 build id: '" id "'")) ((= (len (elf/elffile-symtab f)) 0) "has no symbol table")
+               ((and (not (equal soname "")) (not (equal name soname))) (cat "has the soname '" name "'")) (t ""))))))
+
+  ;; Link the stub with opts and extra, and return what the packagers' check and report-error say: "" when both pass.
+  (def- link-stub ((tools (pair str str)) (wd str) (opts (list str)) (extra (list str)) (jni str) (also (list str)) (soname str)) -> str (!fs-ro !exec)
+    (let* ((so (sh/path-join wd "link-check.so"))
+           (r (sh/exec-cmd (append (list (car tools) "--target=aarch64-linux-gnu" "-nostdlib" (cat "--ld-path=" (cdr tools)))
+                                   (append opts (append extra (list (sh/path-join wd "link-check.c") "-o" so)))) "")))
+      (if (not (= (at r 0) 0)) (cat "link failed: " (at r 1) (at r 2))
+        (let ((b (read-file so))) (or (aso/android-so-error b jni also) (report-error b soname))))))
+
+  ;; First of cases, each extra arguments and the text of the refusal they must cause, that doesn't cause it, or "".
+  (def- refusals ((cases (list (pair (list str) str))) (tools (pair str str)) (wd str) (opts (list str)) (jni str) (also (list str)) (soname str))
+      -> str (!fs-ro !exec)
+    (if (null cases) ""
+      (let ((got (link-stub tools wd opts (car (car cases)) jni also soname)))
+        (if (s/contains got (cdr (car cases))) (refusals (cdr cases) tools wd opts jni also soname)
+          (cat "with " (string-join (car (car cases)) " ") " expected '" (cdr (car cases)) "', got '" got "'")))))
+
+  ;; Link one stub with the options of the recorded link args and the version script saved as map-p, using clang and
+  ;; ld.lld (tools). Returns "" when the library passes both checks, and the same link without the script, or with an option
+  ;; that undoes one of the settings in any spelling the driver takes, is refused for that reason. Otherwise says what
+  ;; failed. soname is the name that the link gives the library, or "" when it gives none.
+  (def link-check ((tools (pair str str)) (wd str) (args (list str)) (map-p str) (jni str) (also (list str)) (soname str)) -> str (!fs !fs-ro !exec)
+    (let* ((opts (options (cdr args) (la/version-scripts (la/linker-view (la/expand args))) map-p))
+           (_ (write-file (sh/path-join wd "link-check.c") (stub (cons (cat jni "Stub_call") (cons "am_not_a_jni_name" also)))))
+           (good (link-stub tools wd opts nil jni also soname)) (page "16 KiB pages cannot map")
+           (open (link-stub tools wd (unscripted opts map-p) nil jni also soname)))
+      (cond
+        ((la/opaque-p (la/expand args)) "the link command names a response file or a configuration file")
+        ((not (options-selfcheck)) "the options of a recorded link lose or gain an operand")
+        ((not (equal good "")) good)
+        ((not (s/contains open "exports am_not_a_jni_name,")) (cat "without the version script: '" open "'"))
+        (t (refusals (list (cons (list "-Wl,-z,max-page-size=4096") page) (cons (list "-z" "max-page-size=4096") page)
+                        (cons (list "-Wl,-z" "-O2" "-Wl,max-page-size=4096") page)
+                        (cons (list "-Wl,-z,,max-page-size=4096") page) (cons (list "--for-linker=-zmax-page-size=4096") page)
+                        (cons (list "-z" "execstack") "executable stack") (cons (list "-Wl,-z,nognustack") "no GNU_STACK")
+                        (cons (list "-Wl,--build-id=none") "no SHA-1 build id") (cons (list "-s") "no symbol table")
+                        (cons (list "-Wl,-soname,libevil.so") (if (equal soname "") "" "has the soname 'libevil.so'")))
+                  tools wd opts jni also soname))))))

@@ -5,13 +5,17 @@
 ;;;   Each block also runs once per other documented target, with only the target name replaced and with stand-ins for gcc
 ;;;   and ar. Both Alien objects must always have the architecture of the target.
 ;;; - Packagers: build_aar.aln and build_xcframework.aln run with stand-in SDK tools. They must keep intermediates out of
-;;;   the directories that ship. This does not replace a build with the real Android NDK or Xcode.
+;;;   the directories that ship, and build_aar.aln must refuse a linked library that exports a name of another package. The
+;;;   Android link options also run through the real clang and ld.lld on a stub source. This does not replace a build with
+;;;   the real Android NDK or Xcode.
 ;;; - Byte order: amm_core.c and amm_jni.c must refuse to compile for a big-endian target.
 ;;; - Web records: index.mjs must decode the same results when the page has replaced array methods and iterators.
 ;;; - Skips: a [SKIP] line from a build that succeeds is passed on, so the media runner counts it.
 ;;; The stand-ins are copies of fake_sdk_tool.aln, which checks C sources against the generated headers.
 ;;; Run from the repository root. The last line is SDK_BUILD_TEST_OK.
 
+(import android_so_image :as asi)
+(import android_so_link :as asl)
 (import mock_jni :as mj)
 (import linker_args :as la)
 (import sh :as sh)
@@ -45,7 +49,7 @@
 ;; Environment in which the tree's stand-ins hide the real tools.
 (def- fake-env ((d str) (cc str)) -> (list (pair str str)) !exec
   (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)
-        (cons "FAKE_LOG" (cat d "/tools.log"))))
+        (cons "FAKE_LOG" (cat d "/tools.log")) (cons "FAKE_SO" (cat d "/linked.so"))))
 
 ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
 ;; symlinked --lib-dir, so lib is copied with its topic folders. bin holds one stand-in per name in tools.
@@ -126,7 +130,9 @@
 (def- sdk-tools () -> (list str) (list "xcrun" "libtool" "xcodebuild" "aarch64-linux-android35-clang"))
 
 ;; Prepares a tree for one packager profile, plants a stale private file where only shipped files belong, and returns
-;; the job that runs the packager with stand-in tools.
+;; the job that runs the packager with stand-in tools. The "refused" profile is the decode build with a linker whose
+;; library also exports a JNI name of another package. In the "blocked" one nobody can read that library either, and a
+;; folder is where it should be kept.
 (def- packager-job ((root str) (tmp str) (kind str) (prof str) (cc str)) -> Job (!fs !fs-ro !exec)
   (let* ((name (cat kind "-" prof)) (d (make-tree root tmp name (sdk-tools))) (bin (cat d "/bin"))
          (ndk (cat d "/ndk/toolchains/llvm/prebuilt/linux-x86_64"))
@@ -138,9 +144,12 @@
     (must (list "ln" "-s" bin (cat ndk "/bin")))
     (write-file (cat stale "/amm_leaf_s.h") "stale\n")
     (write-file (cat d "/jni.h") (mj/mock-jni-header))
+    (write-file (cat d "/linked.so") (asi/so-with (cons "Java_dev_alien_media_AlienMedia_nativeDecode"
+                                                        (if (member prof (list "refused" "blocked")) (list "Java_dev_alien_medias_x") nil))))
+    (if (equal prof "blocked") (must (list "mkdir" "-p" (cat d "/ext/media_mobile/android/build/obj/arm64-v8a/libalien_media_jni.so.refused"))) nil)
     (write-file (sh/path-join d rel) (if aar src (as-darwin src bin)))
     (vec name (append (list (cat root "/build/alien-run") "--lib-dir" "lib" rel) (if (equal prof "full") (list "full") nil))
-         (cons (cons "ANDROID_NDK_HOME" (cat d "/ndk")) (fake-env d cc))
+         (cons (cons "ANDROID_NDK_HOME" (cat d "/ndk")) (if (equal prof "blocked") (cons (cons "FAKE_MODE" "0") (fake-env d cc)) (fake-env d cc)))
          d 240)))
 
 ;; Checks what a packager left behind: only the library beside the app with the R8 rules of the SDK, and only public
@@ -172,15 +181,20 @@
       (cat "[FAIL] sdk_build_test " name " (rc=" (str (at r 1)) "):\n" (at r 2) (at r 3) extra))))
 
 ;; Reports every finished job. A README job must also leave two objects for its target, and a packager job exactly the
-;; expected files.
+;; expected files. A refused job must fail for the export it was given and keep the library only in obj. A blocked one must
+;; fail in the same orderly way and leave the library nowhere.
 (def- check-jobs ((rs (list Done)) (tmp str) (fails i64)) -> i64 (!io !fs-ro !exec !try)
   (if (null rs) fails
     (let* ((r (car rs)) (name (at r 0)) (d (sh/path-join tmp name))
            (decode (s/starts-with name "readme-decode-")) (readme (s/starts-with name "readme-"))
            (kind (if (s/starts-with name "android") "android" "ios"))
            (left (if readme (readme-archs d (if decode 0 1)) (shipped-ok d kind)))
-           (want (if readme (want-archs (sub name (if decode 14 12) (len name))) (shipped-want kind)))
-           (ok (and (fx= (at r 1) 0) (or readme (s/contains (at r 2) "Built ")) (equal left want))))
+           (blocked (s/ends-with name "-blocked")) (refused (or blocked (s/ends-with name "-refused")))
+           (all (if readme (want-archs (sub name (if decode 14 12) (len name))) (shipped-want kind)))
+           (want (if refused (cat (s/replace-all all "libalien_media_jni.so |" " |") " libalien_media_jni.so.refused") all))
+           (ok (and (fx= (at r 1) (if refused 1 0)) (equal left want)
+                    (cond (readme t) (blocked (and (s/contains (at r 3) "build_aar: the linked library ") (s/contains (at r 3) "/libalien_media_jni.so.refused, so it is removed"))) (refused (s/contains (at r 3) "the linked library exports Java_dev_alien_medias_x, which is not a Java_dev_alien_media_* name"))
+                          (t (s/contains (at r 2) "Built "))))))
       (print (job-text ok r (cat "want " want "\ngot  " left)))
       (check-jobs (cdr rs) tmp (if ok fails (fx+ fails 1))))))
 
@@ -283,7 +297,7 @@
 (def- media-link-ok ((args (list str))) -> bool
   (and (la/sections-ok args)
        (la/link-ok args "ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map"
-                   (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname" "L:libalien_media_jni.so")
+                   (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--soname=libalien_media_jni.so")
                    (list "max-page-size=16384" "noexecstack" "relro" "now"))))
 
 ;; The Android packager must export only JNI names and give the engine per-function sections. Nothing really
@@ -303,9 +317,21 @@
     (report (and (equal map-t "{\n  global:\n    Java_dev_alien_media_*;\n  local:\n    *;\n};\n")
                  (s/contains eng-t ".text.")
                  (not (null args)) (media-link-ok args)
-                 (la/selfcheck))
+                 (la/selfcheck) (asl/options-selfcheck))
             "android packager links JNI names only, with section collection, and splits the engine"
             (cat "map=" map-t " log=" log-t " engine bytes=" (str (len eng-t))))))
+
+;; The recorded link options, run by the real clang and ld.lld on a stub, must make a library that the packager's check
+;; accepts, and must stop doing so when one of the settings is undone.
+(def- check-android-link ((tmp str) (d str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((clang (or (sh/which "clang") "")) (lld (or (sh/which "ld.lld") "")) (log-p (cat d "/tools.log"))
+        (so "ext/media_mobile/android/build/jniLibs/arm64-v8a/libalien_media_jni.so"))
+    (if (or (equal clang "") (equal lld ""))
+      (progn (print "[SKIP] sdk_build_test android link options: clang or ld.lld not found") 0)
+      (let* ((args (la/call-with (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil) so))
+             (bad (if (null args) "no link call" (asl/link-check (cons clang lld) tmp args
+                    (cat d "/ext/media_mobile/android/build/obj/arm64-v8a/alien_media_jni.map") "Java_dev_alien_media_" nil "libalien_media_jni.so"))))
+        (report (equal bad "") "android link options give a 16 KiB library with JNI names only under the real linker" bad)))))
 
 ;; Both README blocks for every target in the list.
 (def- readme-jobs ((root str) (tmp str) (targets (list str)) (cc str)) -> (list Job) (!fs !fs-ro !exec)
@@ -319,14 +345,15 @@
     (must (list (cat root "/build/alien") "--caps" "io,fs,exec" "--lib-dir" (cat root "/lib")
                 "--file" (cat root "/tests/media/fake_sdk_tool.aln") "--bin" (cat tmp "/fake_sdk_tool")))
     (let* ((readme (readme-jobs root tmp (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin") cc))
-           (android (list (packager-job root tmp "android" "decode" cc) (packager-job root tmp "android" "full" cc)))
+           (android (list (packager-job root tmp "android" "decode" cc) (packager-job root tmp "android" "full" cc)
+                          (packager-job root tmp "android" "refused" cc) (packager-job root tmp "android" "blocked" cc)))
            (ios (if (s/contains target "linux") (list (packager-job root tmp "ios" "decode" cc) (packager-job root tmp "ios" "full" cc))
                   (progn (print "[SKIP] sdk_build_test ios stand-in: needs a Linux host") nil)))
            (jobs (check-jobs (sh/run-parallel 6 (append readme (append android ios))) tmp 0))
            (d (sh/path-join tmp "android-full")))
       (fx+ (fx+ jobs (fx+ (check-tamper root tmp) (fx+ (check-skips tmp) (check-tool tmp cc))))
            (fx+ (fx+ (check-guide root) (check-be-target root))
-                (fx+ (check-android-exports d)
+                (fx+ (fx+ (check-android-exports d) (check-android-link tmp d))
                      (fx+ (check-order cc root d "core/amm_core.c") (check-order cc root d "android/jni/amm_jni.c"))))))))
 
 ;; Entry point.

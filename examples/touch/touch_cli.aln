@@ -1,4 +1,5 @@
 #!/usr/bin/env alien-run
+(import android_so :as aso)
 (import touch.fe :as fe)
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
@@ -192,15 +193,40 @@
        (progn (print path) 0))
       (t (progn (sys-unlink tmp) (fail (cat "cannot publish " path)))))))
 
-;; Stage a copy of src beside path and return the staging file, or nil when path is a directory or a link.
-;; Refusing those up front is what lets a pair fail before either destination changes.
-(def- stage-publish ((src str) (path str)) -> (? str) (!fs !fs-ro !exec)
-  (if (or (sh/dir-p path) (sh/symlink-p path))
-    nil
-    (let ((tmp (sh/mktemp-file (sh/dirname path) ".mobile")))
-      (if (and (not (null tmp)) (sh/cp-file src tmp))
-        tmp
-        (progn (if (null tmp) nil (sys-unlink tmp)) nil)))))
+;; What is at path, without following a link: "absent", "link", "folder", "file", "other", or "unknown" when the folder
+;; that holds it can't be searched.
+(def- kind-at ((path str)) -> str (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (sys-lstat path)))) (st (if (eq (at r 0) 'ok) (at r 1) nil))
+         (type (if (null st) 0 (fxand (nth 2 st) 61440))))
+    (cond ((not (eq (at r 0) 'ok)) "unknown") ((null st) "absent")
+          ((= type 40960) "link") ((= type 16384) "folder") ((= type 32768) "file") (t "other"))))
+
+;; Stage a copy of src beside path: Ok with the staging file, or Err with what stands in the way. A folder or a link at
+;; path is refused up front, which is what lets a pair fail before either destination changes.
+(def- stage-publish ((src str) (path str)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (let ((kind (kind-at path)))
+    (cond
+      ((equal kind "link") (res/Err (cat path " is a symbolic link")))
+      ((equal kind "folder") (res/Err (cat path " is a folder")))
+      ((equal kind "unknown") (res/Err (cat "cannot look into " (sh/dirname path))))
+      (t
+       (let ((tmp (sh/mktemp-file (sh/dirname path) ".mobile")))
+         (cond
+           ((null tmp) (res/Err (cat "cannot create a file in " (sh/dirname path))))
+           ((sh/cp-file src tmp) (res/Ok tmp))
+           (t (progn (sys-unlink tmp) (res/Err (cat "cannot copy " src " into " (sh/dirname path)))))))))))
+
+;; Remove every file in paths.
+(def- unlink-all ((paths (list str))) -> i64 !fs
+  (if (null paths) 0 (progn (sys-unlink (car paths)) (unlink-all (cdr paths)))))
+
+;; Stage every (source . destination) of pairs: Ok with the staging files in order, or Err with the first cause and
+;; nothing left behind.
+(def- stage-all ((pairs (list (pair str str))) (done (list str))) -> (res/Result (list str) str) (!fs !fs-ro !exec !try)
+  (if (null pairs) (res/Ok (reverse done))
+    (match (stage-publish (car (car pairs)) (cdr (car pairs)))
+      ((res/Ok tmp) (stage-all (cdr pairs) (cons tmp done)))
+      ((res/Err why) (progn (unlink-all done) (res/Err why))))))
 
 ;; Put the previous symbols back after a failed pair publish, or remove the new ones when there weren't any.
 ;; The backup is a copy staged beside the destination, so restoring it is the same rename that just failed
@@ -214,33 +240,60 @@
 ;; their destinations and both destinations are checked before anything moves, and the previous symbols are
 ;; kept aside until both renames are done. A failure at either rename therefore leaves the old pair in
 ;; place, rather than a new APK nobody can symbolicate or new symbols describing an APK that isn't there.
-(def- publish-apk-pair ((dir str) (out str)) -> i64 (!fs !fs-ro !exec !io)
+;; Only a process killed between the two renames can leave the new symbols beside the old APK.
+(def- publish-apk-pair ((dir str) (out str)) -> i64 (!fs !fs-ro !exec !io !try)
   (let* ((apk (cat out "/app.apk"))
-         (syms (cat out "/libalien_touch_jni.so.unstripped"))
-         (apk-tmp (stage-publish (cat dir "/app.apk") apk))
-         (syms-tmp (if (null apk-tmp) nil
-                     (stage-publish (cat dir "/libalien_touch_jni.so.unstripped") syms)))
-         (backup (if (or (null syms-tmp) (not (sh/file-p syms))) nil (stage-publish syms syms))))
-    (cond
-      ((or (null apk-tmp) (null syms-tmp) (and (sh/file-p syms) (null backup)))
-       (if (null apk-tmp) nil (sys-unlink apk-tmp))
-       (if (null syms-tmp) nil (sys-unlink syms-tmp))
-       (if (null backup) nil (sys-unlink backup))
-       (fail (cat "cannot publish " apk " with its unstripped library")))
-      ((not (sys-rename syms-tmp syms))
-       (sys-unlink apk-tmp) (sys-unlink syms-tmp)
-       (if (null backup) nil (sys-unlink backup))
-       (fail (cat "cannot publish " syms)))
-      ((not (sys-rename apk-tmp apk))
-       (sys-unlink apk-tmp)
-       (if (restore-syms syms backup)
-         (fail (cat "cannot publish " apk))
-         (fail (if (null backup)
-                 (cat "cannot publish " apk "; the new symbols couldn't be removed either, so " syms
-                      " describes a build that isn't beside it")
-                 (cat "cannot publish " apk "; the previous symbols didn't go back either, and they're still at "
-                      backup " beside the old " apk)))))
-      (t (if (null backup) nil (sys-unlink backup)) (print syms) (print apk) 0))))
+         (syms (cat out "/libalien_touch_jni.so.unstripped")))
+    (match (stage-all (append (list (cons (cat dir "/app.apk") apk) (cons (cat dir "/libalien_touch_jni.so.unstripped") syms))
+                              (if (equal (kind-at syms) "file") (list (cons syms syms)) nil)) nil)
+      ((res/Err why) (fail (cat "cannot publish " apk " with its unstripped library: " why)))
+      ((res/Ok staged)
+       (let ((apk-tmp (nth 0 staged)) (syms-tmp (nth 1 staged)) (backup (if (> (len staged) 2) (nth 2 staged) nil)))
+         (cond
+           ((not (sys-rename syms-tmp syms))
+            (unlink-all staged)
+            (fail (cat "cannot publish " syms)))
+           ((not (sys-rename apk-tmp apk))
+            (sys-unlink apk-tmp)
+            (if (restore-syms syms backup)
+              (fail (cat "cannot publish " apk))
+              (fail (if (null backup)
+                      (cat "cannot publish " apk "; the new symbols couldn't be removed either, so " syms
+                           " describes a build that isn't beside it")
+                      (cat "cannot publish " apk "; the previous symbols didn't go back either, and they're still at "
+                           backup " beside the old " apk)))))
+           (t (if (null backup) nil (sys-unlink backup)) (print syms) (print apk) 0)))))))
+
+;; Publish a debug APK, which needs no second file because its library isn't stripped. An unstripped library that an
+;; earlier release build left here has another build id, so it goes with the release APK it described. The APK is copied
+;; and renamed first, so whenever the release APK is still here, its symbols are too: a build killed in between leaves
+;; symbols of no use, never an APK without them. What is at the symbols path is read again after that, because where
+;; publish-apk can't lock the folder, a release build may have put its own there while the APK was copied.
+(def- publish-debug-apk ((dir str) (out str)) -> i64 (!fs !fs-ro !exec !io !try)
+  (let* ((apk (cat out "/app.apk"))
+         (syms (cat out "/libalien_touch_jni.so.unstripped")))
+    (match (if (equal (kind-at syms) "folder") (res/Err (cat syms " is a folder")) (stage-publish (cat dir "/app.apk") apk))
+      ((res/Err why) (fail (cat "cannot publish " apk ": " why)))
+      ((res/Ok tmp)
+       (cond
+         ((not (sys-rename tmp apk)) (sys-unlink tmp) (fail (cat "cannot publish " apk)))
+         ((equal (kind-at syms) "absent") (print apk) 0)
+         ((or (sys-unlink syms) (equal (kind-at syms) "absent"))
+          (print apk)
+          (print (cat "removed " syms ", which belonged to the release APK that was here"))
+          0)
+         (t (fail (cat "published " apk ", but cannot remove " syms ", which belonged to the release APK that was here"))))))))
+
+;; Publish the APK of a build while holding a lock on the output folder, so that two builds into one folder do it one after
+;; the other and the APK and symbols of one never mix with those of the other. The lock ends with the process, whatever
+;; ends it, and leaves no file. A folder that can't be locked, as on some systems and network drives, gets a warning.
+(def- publish-apk ((dir str) (out str) (release bool)) -> i64 (!fs !fs-ro !exec !io !try)
+  (let ((fd (fd-open out 0 0)))
+    (if (or (< fd 0) (< (fd-flock fd 2) 0))
+      (print-err (cat "warning: cannot lock " out ", so don't let another build publish into it at the same time")) nil)
+    (let ((rc (if release (publish-apk-pair dir out) (publish-debug-apk dir out))))
+      (if (< fd 0) nil (fd-close fd))
+      rc)))
 
 ;; Compile through the checked frontend and print rich file:line:col caret diagnostics on error.
 (def- emit-bc-at ((path str) (source str)) -> (? str) !io
@@ -369,8 +422,27 @@
          (sh/cp-file lib (cat dir "/libalien_touch_jni.so.unstripped"))
          (run (list strip "--strip-unneeded" lib)))))
 
+;; The bytes of the linked library, or "" when it isn't a regular file that can be read, which the check refuses too.
+(def- read-lib ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (if (sh/file-p path) (read-file path) ""))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; True when the library that goes into the APK can be mapped with 16 KiB pages, has no executable stack and exports only
+;; what android-jni-map lists. The flags asked for that; this reads what the linker and the strip tool wrote. The build
+;; folder goes away, so a refused library is copied to out, for someone to look at.
+(def- library-ok ((lib str) (out str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((bad (aso/android-so-error (read-lib lib) "Java_com_alien_touch_" (list "am_jni_register_aot_vtable")))
+        (kept (cat out "/libalien_touch_jni.so.refused")))
+    (if (null bad)
+      (progn (if (equal (kind-at kept) "file") (sys-unlink kept) nil) t)
+      (progn
+        (fail (cat "the linked library " bad
+                   (match (if (sh/file-p lib) (stage-publish lib kept) (res/Err "not a regular file"))
+                     ((res/Ok tmp) (if (sys-rename tmp kept) (cat "; it is kept as " kept) (progn (sys-unlink tmp) "")))
+                     ((res/Err _) ""))))
+        nil))))
+
 ;; Build the Android JNI library from runtime sources; release embeds the checked AOT module.
-(def- apk-native ((cc str) (pack str) (dir str) (src str) (release bool)) -> bool (!io !exec !fs !fs-ro)
+(def- apk-native ((cc str) (pack str) (dir str) (src str) (out str) (release bool)) -> bool (!io !exec !fs !fs-ro !try)
   (let* ((lib (cat pack "/lib/arm64-v8a/libalien_touch_jni.so"))
          (c (cat dir "/apk-aot.c"))
          (leaf-o (cat dir "/am_jni_leaf_s.o"))
@@ -423,7 +495,7 @@
                          leaf-o sdk-o host-o core-o aot-o anim-o layout-o rec-o codec-o vm-o "-o" lib))))
     (cond
       ((not ok-leaf) nil)
-      ((not release) (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))))
+      ((not release) (and (run (append args (list "ext/touch/core/am_reload.c" rl-o delta-o))) (library-ok lib out)))
       (t
        (match (aot/aot-compile-src src "am_aot")
          ((aot/AotErr code msg) (progn (fail (cat "APK AOT (" (str code) "): " msg)) nil))
@@ -432,7 +504,8 @@
           (and (run (append args (list "-DALIEN_TOUCH_ANDROID_EMBED_AOT"
                                        "-DAM_ANDROID_EMBEDDED_AOT_NAME=\"pulse_feed\"" c)))
                (audit lib nil)
-               (strip-release-lib cc lib dir))))))))
+               (strip-release-lib cc lib dir)
+               (library-ok lib out))))))))
 
 ;; Install one debug signing identity per output directory, without clobbering a concurrent build.
 (def- create-debug-key ((keytool str) (ks str) (dir str)) -> bool (!io !exec !fs !fs-ro)
@@ -507,7 +580,7 @@
   (or (null tools) (and (require-tool (car tools)) (tools-ready (cdr tools)))))
 
 ;; Build an actual arm64-v8a installable APK, never a cross-object labeled APK.
-(def- build-apk ((src str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+(def- build-apk ((src str) (release bool) (dir str) (out str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((sdk (sh/getenv "ANDROID_HOME"))
          (java (sh/getenv "JAVA_HOME"))
          (ndk (ndk-bin)))
@@ -520,6 +593,7 @@
              (pack (cat dir "/payload")))
         (cond
           ((not (sh/file-p platform)) (fail (cat "SDK platform not found: " platform)))
+          ((equal (kind-at (cat out "/app.apk")) "unknown") (fail (cat "cannot look into " out)))
           ((not (tools-ready (append (list cc (cat tools "d8") (cat tools "aapt2") (cat tools "zipalign")
                                           (cat tools "apksigner") (cat jdk "javac") (cat jdk "jar"))
                                      (if release (list (cat ndk "llvm-strip")) (list (cat jdk "keytool")))))) 1)
@@ -529,10 +603,8 @@
                      (not (sh/mkdir-p (cat pack "/lib/arm64-v8a")))) 1
                (progn
                  (write-file (cat pack "/assets/pulse_feed.ambc") data)
-                 (if (and (apk-native cc pack dir src release) (assemble-apk tools jdk platform dir pack out release))
-                   (if release
-                     (publish-apk-pair dir out)
-                     (publish (cat dir "/app.apk") (cat out "/app.apk")))
+                 (if (and (apk-native cc pack dir src out release) (assemble-apk tools jdk platform dir pack out release))
+                   (publish-apk dir out release)
                    1))))))))))
 
 ;; Emit a Direct Wasm32 AOT module (`app.aot.wasm`), verify Wasm v1 magic & zero VM/reload/tape symbols.

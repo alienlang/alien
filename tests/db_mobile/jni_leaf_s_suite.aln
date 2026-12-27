@@ -9,6 +9,8 @@
 ;;; each ask for one --shard k/8 instead, which lets the directory runner put the shards beside each
 ;;; other and keeps every process, deadline and exit status under the runner that already handles them.
 
+(import android_so_image :as asi)
+(import android_so_link :as asl)
 (import linker_args :as la)
 (import sh :as sh)
 (import str :as s)
@@ -320,11 +322,58 @@
       (progn (print-err (cat "[FAIL] JVM javac:\n" (at jc 1) (at jc 2))) -1)
       (run-jvm-classes wd java jdir (list dbdir creq) (list "JniLeafSmoke" "JniHandleChurn")))))
 
+;; One run of build_android_so.aln with the stand-in NDK under wd, whose linker's result is a copy of so.
+(def- stand-in-build ((root str) (wd str) (so str) (map-p str) (log-p str) (objs str)) -> (tuple i64 str str) !exec
+  (sh/exec-env (list (cons "ANDROID_NDK_HOME" (sh/path-join wd "stub-ndk")) (cons "ADM_MAP_CAPTURE" map-p)
+                     (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs) (cons "ADM_SO" so))
+               (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                     (sh/path-join root "ext/db_mobile/android/build_android_so.aln")
+                     "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) ""))
+
+;; The packager must refuse a library that also exports a name of another package, name it, and keep the library that the
+;; capture run published, with the refused one beside it and no staging file. The name differs from ours in one letter,
+;; so a check for "Java_", or for our prefix without its last character, would let it pass.
+(def- refuses-extra-export ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bad (sh/path-join wd "stand-in-bad.so")) (dir (sh/path-join wd "stub")) (out (sh/path-join dir "libaliendb_mobile.so"))
+         (old (if (sh/file-p out) (read-file out) ""))
+         (objs (sh/path-join wd "refused_objs"))
+         (_ (sh/mkdir-p objs))
+         (_ (write-file bad (asi/so-with (list "Java_com_alien_dbmobile_AlienDBNative_nativeOpen" "Java_com_alien_dbmobiles_x"))))
+         (r (stand-in-build root wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") objs))
+         (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
+    (or (and (fx= (at r 0) 1) (s/contains (at r 2) "the linked library exports Java_com_alien_dbmobiles_x, which is not a Java_com_alien_dbmobile_* name; it is kept as ")
+             (not (equal old "")) (equal old (read-file out)) (equal names (list "libaliendb_mobile.so" "libaliendb_mobile.so.refused"))
+             (equal (read-file (cat out ".refused")) (read-file bad)))
+        (progn (print-err (cat "[FAIL] build_android_so.aln with an extra export: rc=" (str (at r 0)) " " (at r 1) (at r 2)
+                               "left: " (string-join names " ")))
+               nil))))
+
+;; A library that nobody can read must be refused like any other, without an exception, and the published one stays. It holds
+;; an extra export, so root, who can read it, sees it refused too.
+(def- refuses-unreadable ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bad (sh/path-join wd "stand-in-bad.locked")) (dir (sh/path-join wd "stub")) (out (sh/path-join dir "libaliendb_mobile.so")) (old (if (sh/file-p out) (read-file out) ""))
+         (_ (write-file bad (asi/so-with (list "Java_com_alien_dbmobiles_x"))))
+         (r (stand-in-build root wd bad (sh/path-join wd "refused.map") (sh/path-join wd "refused.log") (sh/path-join wd "refused_objs")))
+         (names (s/split-ws (at (sh/exec-cmd (list "env" "LC_ALL=C" "ls" "-A" dir) "") 1))))
+    (or (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] build_android_so: the linked library ") (s/contains (at r 2) "; it is kept as ")
+             (not (equal old "")) (equal old (read-file out)) (equal names (list "libaliendb_mobile.so" "libaliendb_mobile.so.refused")))
+        (progn (print-err (cat "[FAIL] build_android_so.aln with an unreadable library: rc=" (str (at r 0)) " " (at r 1) (at r 2) "left: " (string-join names " "))) nil))))
+
+;; The recorded link options, run by the real clang on a stub, must make a library that the packager's check accepts, and
+;; must stop doing so when one of the settings is undone. Returns 0 ok, 1 skip, -1 fail.
+(def- real-link ((wd str) (ld str) (map-p str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc (find-tool "clang")) (log-p (sh/path-join wd "captured_tools.log"))
+         (args (la/call-with (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil) "-shared")))
+    (if (null cc) (progn (print "[SKIP] jni_leaf_s_test (packager link options under the real linker): clang not found") 1)
+      (let ((bad (if (null args) "no link call" (asl/link-check (cons cc ld) wd args map-p "Java_com_alien_dbmobile_" nil "libaliendb_mobile.so"))))
+        (if (equal bad "") 0 (progn (print-err (cat "[FAIL] packager link options under the real linker: " bad)) -1))))))
+
 ;; Capture what build_android_so.aln really does, using a stand-in NDK clang that records every command line,
 ;; copies the version script and each object it's handed, and stubs every -o output. The Alien objects are
 ;; real, because build/alien compiled them before the stand-in saw them, so a test can look at their sections
 ;; one by one rather than trusting a flag to appear somewhere in the script. API 99 matches no real NDK, so
-;; the stand-in is always the compiler found. Returns nil on failure.
+;; the stand-in is always the compiler found. For the library it writes a small good one, which the packager reads.
+;; Returns nil on failure.
 (def- capture-version-script ((root str) (wd str)) -> (? str) (!io !fs !fs-ro !exec)
   (let* ((ndk (sh/path-join wd "stub-ndk"))
          (bin (sh/path-join ndk "toolchains/llvm/prebuilt/host/bin"))
@@ -332,19 +381,18 @@
          (map-p (sh/path-join wd "captured_adm_jni.map"))
          (log-p (sh/path-join wd "captured_tools.log"))
          (objs (sh/path-join wd "captured_objs"))
+         (so (sh/path-join wd "stand-in.so"))
+         (_ (write-file so (asi/so-with (list "Java_com_alien_dbmobile_AlienDBNative_nativeOpen"))))
          (_ (sh/mkdir-p bin))
          (_ (sh/mkdir-p objs))
          (_ (write-file cc (cat "#!/bin/sh\n{ echo ==CALL==; echo \"$0\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$ADM_LOG_CAPTURE\"\nprev=\nfor a in \"$@\"; do\n"
                                 "  case $a in -Wl,--version-script=*) "
                                 "cp \"${a#*=}\" \"$ADM_MAP_CAPTURE\" || exit 1 ;; "
                                 "*.o) [ -f \"$a\" ] && [ -s \"$a\" ] && cp \"$a\" \"$ADM_OBJ_CAPTURE/\" ;; esac\n"
-                                "  if [ \"$prev\" = -o ]; then : > \"$a\" || exit 1; fi\n  prev=$a\ndone\n")))
+                                "  if [ \"$prev\" = -o ]; then case $a in *.so|*.so.tmp.*) cp \"$ADM_SO\" \"$a\" && case $ADM_SO in *.locked) chmod 0 \"$a\" ;; esac ;; *) : > \"$a\" ;; esac || exit 1; fi\n"
+                                "  prev=$a\ndone\n")))
          (cm (sh/exec-cmd (list "chmod" "+x" cc) ""))
-         (r (sh/exec-env (list (cons "ANDROID_NDK_HOME" ndk) (cons "ADM_MAP_CAPTURE" map-p)
-                               (cons "ADM_LOG_CAPTURE" log-p) (cons "ADM_OBJ_CAPTURE" objs))
-                         (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                               (sh/path-join root "ext/db_mobile/android/build_android_so.aln")
-                               "--api" "99" "--out" (sh/path-join wd "stub/libaliendb_mobile.so")) "")))
+         (r (stand-in-build root wd so map-p log-p objs)))
     (if (and (fx= (at cm 0) 0) (fx= (at r 0) 0) (sh/file-p map-p))
       map-p
       (progn (print-err (cat "[FAIL] build_android_so.aln version-script capture:\n" (at r 1) (at r 2))) nil))))
@@ -378,7 +426,7 @@
     (and (s/contains (if (sh/file-p eng) (read-file eng) "") ".text.")
          (s/contains hc "adm_raw_name_valid")
          (not (s/contains hc "rt_lib_attach_tc"))
-         (la/selfcheck)
+         (la/selfcheck) (asl/options-selfcheck)
          (not (null core-c)) (la/sections-ok core-c) (la/arg-in "-mno-outline-atomics" core-c)
          (not (null link))
          ;; The packager writes the script beside its objects, so the engine object names the folder and
@@ -387,37 +435,38 @@
            (and (not (equal eng-o ""))
                 (la/link-ok link (cat (sh/dirname eng-o) "/adm_jni.map")
                             (list "-shared" "L:--as-needed" "L:--build-id=sha1"
-                                  "L:--soname" "L:libaliendb_mobile.so")
+                                  "L:--soname=libaliendb_mobile.so")
                             (list "max-page-size=16384" "noexecstack" "relro" "now")))))))
 
 ;; Link the real objects with the generated version script under ld.lld --no-undefined-version (the NDK r27c
-;; default): only the 34 JNI methods export, and an undefined literal must fail. Returns 0 ok, 1 skip, -1 fail.
+;; default): only the 34 JNI methods export, and an undefined literal must fail. The checks of the packager itself come
+;; first, because they need neither tool. Returns 0 ok, 1 skip, -1 fail.
 (def- check-version-script-link ((root str) (wd str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((ld (find-tool "ld.lld"))
-        (re (find-tool "readelf")))
-    (if (or (null ld) (null re))
-      (progn (print "[SKIP] jni_leaf_s_test (version script): ld.lld or readelf not found") 1)
-      (let ((map-p (capture-version-script root wd)))
-        (if (null map-p)
-          -1
-          (let* ((so (sh/path-join wd "libaliendb_mobile_vs.so"))
-                 (link (append (list ld "-shared" "--no-undefined-version" "-o" so) objs))
-                 (rl (sh/exec-cmd (append link (list (cat "--version-script=" map-p))) ""))
-                 (rs (if (fx= (at rl 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") rl))
-                 (n (count-exports (s/split-lines (at rs 1)) 0 0))
-                 (bad-p (sh/path-join wd "undefined_adm_jni.map"))
-                 (_ (write-file bad-p (s/replace-all (read-file map-p) "global:" "global:\n    JNI_OnLoad;")))
-                 (rb (sh/exec-cmd (append link (list (cat "--version-script=" bad-p))) "")))
-            (cond
-              ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
-               (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
-              ((not (check-captured-build wd))
-               (progn (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1))
-              ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
-               (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
-              ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
-               (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
-              (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only)") 0)))))))))
+  (let ((map-p (capture-version-script root wd)) (ld (find-tool "ld.lld")) (re (find-tool "readelf")))
+    (cond
+      ((null map-p) -1)
+      ((not (check-captured-build wd))
+       (print-err "[FAIL] build_android_so.aln captured objects or link line lost section collection") -1)
+      ((not (and (refuses-extra-export root wd) (refuses-unreadable root wd))) -1)
+      ((or (null ld) (null re)) (print "[SKIP] jni_leaf_s_test (version script): ld.lld or readelf not found") 1)
+      (t
+       (let* ((so (sh/path-join wd "libaliendb_mobile_vs.so"))
+              (link (append (list ld "-shared" "--no-undefined-version" "-o" so) objs))
+              (rl (sh/exec-cmd (append link (list (cat "--version-script=" map-p))) ""))
+              (rs (if (fx= (at rl 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") rl))
+              (n (count-exports (s/split-lines (at rs 1)) 0 0))
+              (bad-p (sh/path-join wd "undefined_adm_jni.map"))
+              (_ (write-file bad-p (s/replace-all (read-file map-p) "global:" "global:\n    JNI_OnLoad;")))
+              (rb (sh/exec-cmd (append link (list (cat "--version-script=" bad-p))) "")))
+         (cond
+           ((not (and (fx= (at rl 0) 0) (fx= (at rs 0) 0)))
+            (progn (print-err (cat "[FAIL] version-script link:\n" (at rs 2))) -1))
+           ((not (and (fx= (car n) 34) (fx= (cdr n) 0)))
+            (progn (print-err (cat "[FAIL] version-script exports beyond 34 JNI methods:\n" (at rs 1))) -1))
+           ((not (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad")))
+            (progn (print-err "[FAIL] ld.lld accepted an undefined JNI_OnLoad version-script entry") -1))
+           (t (progn (print "[OK] jni_leaf_s_test (ld.lld --no-undefined-version: 34 JNI exports only; packager refuses an extra one)")
+                     (real-link wd ld map-p)))))))))
 
 ;; Build real libaliendb_mobile.so without --version-script and audit 0 JUMP_SLOT & 0 dynsym.
 (def- build-real-so ((root str) (wd str) (cc str) (htgt str) (jleaf-o str) (shleaf-o str)) -> i64

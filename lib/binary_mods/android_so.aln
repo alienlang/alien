@@ -1,0 +1,92 @@
+;;; lib/binary_mods/android_so.aln -- Pure check of a finished arm64 Android JNI library.
+;;;
+;;; The packagers under ext/ and examples/touch pass linker flags for 16 KiB pages, a non-executable stack and a version
+;;; script. Flags say what was asked for; this reads what the linker wrote, through the one ELF reader in `elf`:
+;;; - it is a little-endian ELF64 shared library for arm64, with headers of the standard sizes and the section headers that
+;;;   newer Android loaders want;
+;;; - every PT_LOAD segment has a power-of-two alignment of at least 16 KiB, an address that equals its file offset modulo
+;;;   that alignment, no more bytes in the file than in memory, some access right and an end below 4 GiB, as apk_check
+;;;   wants too, so no address can wrap; the segments ascend and no two share a 16 KiB page, so mapping one can't change the
+;;;   rights or the bytes of another;
+;;; - PT_GNU_STACK is there and does not ask for an executable stack;
+;;; - the symbols the loader finds, through PT_DYNAMIC and by name in the hash tables, define at least one JNI name of the
+;;;   caller's package, and nothing else except the names the caller lists.
+;;; This check assumes the standard Android link. Its linker output has executable text and externally visible JNI entry
+;;; points. The check does not verify those two properties, interpret custom linker scripts, or resolve undefined symbols
+;;; on a device.
+
+(module android_so
+  (import binfmt_wire :as w)
+  (import elf :as elf)
+  (import result :as r)
+  (export android-so-error)
+
+  ;; Page size every loadable segment must allow.
+  (def- PAGE () -> i64 16384)
+
+  ;; Problem with loadable segment p alone, or nil.
+  (def- load-error ((p elf/ElfPhdr)) -> (? str)
+    (let ((al (elf/elfphdr-align p)) (bad "has a LOAD segment that 16 KiB pages cannot map: "))
+      (cond
+        ((not (and (fixnump al) (>= al (PAGE)) (= (fxand al (- al 1)) 0))) (cat bad "its alignment is " (str al)))
+        ((not (= (mod (- (elf/elfphdr-vaddr p) (elf/elfphdr-offset p)) al) 0))
+         (cat bad "its address and file offset differ modulo its alignment of " (str al)))
+        ((= (fxand (elf/elfphdr-flags p) 7) 0) (cat bad "it can't be read, written or run"))
+        ((> (page-end p) 4294967296) (cat bad "it ends beyond 4 GiB"))
+        ((> (elf/elfphdr-filesz p) (elf/elfphdr-memsz p)) (cat bad "it has more bytes in the file than in memory"))
+        (t nil))))
+
+  ;; First address after segment p, rounded up to a page.
+  (def- page-end ((p elf/ElfPhdr)) -> int
+    (* (PAGE) (/ (+ (elf/elfphdr-vaddr p) (elf/elfphdr-memsz p) (- (PAGE) 1)) (PAGE))))
+
+  ;; First problem in program headers i and up, or nil. end is where the pages of the PT_LOAD headers seen so far end, or
+  ;; -1 before the first one, and stacks counts the PT_GNU_STACK headers.
+  (def- segments-error ((ps (vec elf/ElfPhdr)) (i i64) (end int) (stacks i64)) -> (? str)
+    (cond
+      ((>= i (len ps))
+       (cond ((< end 0) "has no LOAD segment")
+             ((= stacks 0) "has no GNU_STACK header, so its stack may be executable")
+             (t nil)))
+      ((= (elf/elfphdr-type (at ps i)) 1)
+       (or (load-error (at ps i))
+           (if (< (elf/elfphdr-vaddr (at ps i)) end) "has LOAD segments that share a 16 KiB page or are out of order"
+             (segments-error ps (+ i 1) (page-end (at ps i)) stacks))))
+      ((= (elf/elfphdr-type (at ps i)) 1685382481)
+       (if (= (fxand (elf/elfphdr-flags (at ps i)) 1) 0) (segments-error ps (+ i 1) end (+ stacks 1))
+         "asks for an executable stack"))
+      (t (segments-error ps (+ i 1) end stacks))))
+
+  ;; First export in symbols i and up that is neither a JNI name nor one of also, or nil when there is none and at least
+  ;; one JNI name was found. Count every defined nonlocal symbol regardless of its visibility.
+  (def- exports-error ((syms (vec elf/ElfSym)) (jni str) (also (list str)) (i i64) (found i64)) -> (? str)
+    (if (>= i (len syms)) (if (= found 0) (cat "exports no " jni "* name") nil)
+      (let* ((s (at syms i)) (nm (elf/elfsym-name s)))
+        (cond
+          ((or (= (elf/elfsym-shndx s) 0) (= (elf/elfsym-bind s) 0)) (exports-error syms jni also (+ i 1) found))
+          ((string-eq-at nm 0 jni) (exports-error syms jni also (+ i 1) (+ found 1)))
+          ((member nm also) (exports-error syms jni also (+ i 1) found))
+          ((equal nm "") "exports a symbol without a name")
+          (t (cat "exports " nm ", which is not a " jni "* name"))))))
+
+  ;; nil when so holds an arm64 Android library that 16 KiB devices can map and that exports only names starting with jni
+  ;; or listed in also, else what is wrong with it.
+  (def android-so-error ((so str) (jni str) (also (list str))) -> (? str)
+    (match (elf/elf-parse so)
+      ((r/Err e) (cat "is not a readable ELF file: " e))
+      ((r/Ok f)
+       (let ((h (elf/elffile-ehdr f)))
+         (cond
+           ((not (and (= (elf/elfehdr-class h) 2) (= (elf/elfehdr-data h) 1) (= (elf/elfehdr-version h) 1)
+                      (= (elf/elfehdr-type h) 3) (= (elf/elfehdr-machine h) 183)))
+            "is not a 64-bit little-endian arm64 ELF shared library")
+           ;; Android needs the table and its names, and reads e_shnum without resolving extended numbering.
+           ((or (= (elf/elfehdr-shoff h) 0) (= (w/u16-at so 60 nil) 0) (= (elf/elfehdr-shstrndx h) 0))
+            "has no section headers or no names for them, and newer Android loaders refuse such a file")
+           ((not (and (= (elf/elfehdr-ehsize h) 64) (= (elf/elfehdr-phentsize h) 56) (= (elf/elfehdr-shentsize h) 64)))
+            (cat "has headers of a size that no loader expects: " (str (elf/elfehdr-ehsize h)) ", " (str (elf/elfehdr-phentsize h))
+                 " and " (str (elf/elfehdr-shentsize h)) " bytes, not 64, 56 and 64"))
+           (t (or (segments-error (elf/elffile-phdrs f) 0 -1 0)
+                  (match (elf/elf-loader-dynsym so f)
+                    ((r/Err e) (cat "has a dynamic table that a loader cannot use: " e))
+                    ((r/Ok syms) (exports-error syms jni also 0 0)))))))))))
