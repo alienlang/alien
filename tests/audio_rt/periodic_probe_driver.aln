@@ -1,21 +1,23 @@
-;;; tests/audio_rt/periodic_probe_driver.aln -- Pure-Alien driver for unit & E2E regression tests of the real
-;;; ext/audio_rt/linux/adsp_linux_periodic.c wrappers (fnv1a_f32_buf, period_offset_checked, run) plus raw
-;;; Typed Alien-S adsp_s_sh_{fnv1a_f32,period_off} parity (NaN poisoning and 128-bit span overflow protection).
-;;; The fake kernel vtable, configuration, and result handling live here, and the sample loop is the
-;;; Alien-S leaf `atcb_probe_proc`. What remains in C is the include that exposes the two static
-;;; wrappers, which no Alien object can link or resolve, plus a one-line `process` wrapper that
-;;; unpacks the channel arrays on the harness audio thread, because a leaf cannot turn a loaded
-;;; address word back into a pointer and a standalone Alien callback does not run on that thread.
+;;; tests/audio_rt/periodic_probe_driver.aln -- Pure-Alien driver for unit & E2E regression tests of
+;;; ext/audio_rt/linux/adsp_linux_periodic.c plus Typed Alien-S adsp_s_sh_{fnv1a_f32,period_off}
+;;; (NaN poisoning and 128-bit span overflow protection) and Typed Alien-S `adsp_probe_k_proc`
+;;; (`tests/audio_rt/periodic_probe_s.als`, zero C bridge). The fake kernel vtable, configuration,
+;;; and result handling live here; `adsp_probe_k_proc` and the two-channel `adsp_probe_k_seq` are resolved
+;;; via `dlsym` and run directly on the RT audio thread, as is `adsp_probe_k_play`, which repeats a fixed pattern.
+;;; `ops->replay_setup` copies the eight-word probe setup (`nan_at`, period counter, active period, active channel,
+;;; then the 4-word pattern) into the slab. Expected hashes come from `ref-fnv1a` here, never from the leaf under test.
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io`.
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-fnv1a "adsp_probe_fnv1a" ((seed u64) (buf c-ptr) (n u32) (max-abs c-ptr)) -> u64)
-(extern-c c-period-off "adsp_probe_period_offset" ((sr u32) (frames u32) (p-ns u32) (p-idx u64) (out-ns c-ptr)) -> i32)
-(extern-c c-s-fnv1a "adsp_s_sh_fnv1a_f32" ((seed i64) (buf c-ptr) (n i64) (peak c-ptr)) -> u64)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-sinf "sinf" ((x f32)) -> f32)
+(extern-c c-s-fnv1a "adsp_s_sh_fnv1a_f32" ((seed u64) (buf c-ptr) (n i64) (peak c-ptr)) -> u64)
 (extern-c c-s-period-off "adsp_s_sh_period_off" ((sr i64) (frames i64) (p-ns i64) (idx i64) (out-ns c-ptr)) -> i64)
-(extern-c c-set-nan "adsp_probe_set_nan_at" ((nan-at i32)) -> void)
-(extern-c c-probe-proc "adsp_probe_proc" () -> c-ptr)
+(extern-c c-layout-ok "adsp_probe_layout_ok" () -> i64)
+(extern-c c-k-proc "adsp_probe_k_proc" ((slab c-ptr) (in-arr c-ptr) (out-arr c-ptr) (n i64)) -> i64)
+(extern-c c-k-seq "adsp_probe_k_seq" ((slab c-ptr) (in-arr c-ptr) (out-arr c-ptr) (n i64)) -> i64)
+(extern-c c-atcb-proc "atcb_probe_proc" ((in0 c-ptr) (out0 c-ptr) (n i64) (nan-at i64)) -> i64)
 (extern-c c-periodic-run "adsp_linux_periodic_run" ((ops c-ptr) (cfg c-ptr) (res c-ptr)) -> i32)
 
 ;; Write a 32-bit unsigned bit pattern at p + off via ffi-write-i32.
@@ -38,113 +40,330 @@
 (def- f32-finite-bits-p ((u i64)) -> bool
   (not (fx= (fxand u 2139095040) 2139095040)))
 
-;; Fake kernel shape: a 64-byte slab at 16-byte alignment, one channel each way, 4096 frames at most.
+;; Fake kernel shape: a 64-byte slab at 16-byte alignment, one input, one or two outputs, 4096 frames at most.
 ;; The harness reads these on the calling thread, so ordinary Alien callbacks are enough.
 (def- cb-64 () -> i64 64)
 (def- cb-16 () -> i64 16)
 (def- cb-1 () -> i64 1)
+(def- cb-2 () -> i64 2)
 (def- cb-4096 () -> i64 4096)
 (def- cb-init ((s int) (sr i64)) -> i64 0)
 (def- cb-prefault ((s int)) -> i64 0)
 
-;; Run the real periodic harness over the fake kernel and copy out the period count and output peak.
-;; ABI version, layout hash, ring, position, and replay stay null, exactly as the harness allows;
-;; its overflow case must fail before any thread sleeps, so the count reads 0 there.
-(def- c-probe-run-fake ((sr i64) (frames i64) (periods i64) (p-ns i64) (nan-at i64)
-                        (out-done int) (out-peak int)) -> i64 !ffi
-  (let* ((ops (c-calloc 1 160)) (cfg (c-calloc 1 40)) (res (c-calloc 1 128)))
-    (if (or (= ops 0) (= cfg 0) (= res 0))
-      (progn (c-free ops) (c-free cfg) (c-free res) -1)
+;; Copy the 32-byte probe setup from `ops->user_ctx` into the slab, which also zeroes the period counter after warm-up.
+(def- cb-replay-setup ((s int) (sr i64) (uctx int)) -> i64 !ffi
+  (progn
+    (if (and (not (= s 0)) (not (= uctx 0)))
+      (progn (ffi-write-u64 s 0 (ffi-read-u64 uctx 0)) (ffi-write-u64 s 8 (ffi-read-u64 uctx 8))
+             (ffi-write-u64 s 16 (ffi-read-u64 uctx 16)) (ffi-write-u64 s 24 (ffi-read-u64 uctx 24))))
+    0))
+
+;; Run the real periodic harness over the fake kernel `kproc` with `chans` outputs and the 4-word pattern `pat`
+;; (read only by `adsp_probe_k_play`). Return its status and fill the 16-byte `out` with periods_completed (u32 at 0), max_abs_output bits (u32 at 4) and output_fnv1a (u64 at 8).
+(def- probe-run-fake ((kproc int) (chans i64) (sr i64) (frames i64) (periods i64) (p-ns i64)
+                      (nan-at i64) (hot-period i64) (hot-ch i64) (pat (vec i64)) (out int)) -> i64 !ffi
+  (let* ((ops (c-calloc 1 160)) (cfg (c-calloc 1 40)) (res (c-calloc 1 128)) (uctx (c-calloc 1 32)))
+    (if (or (= kproc 0) (= ops 0) (= cfg 0) (= res 0) (= uctx 0))
+      (progn (c-free ops) (c-free cfg) (c-free res) (c-free uctx) -1)
       (progn
+        (ffi-write-i32 uctx 0 nan-at) (ffi-write-i32 uctx 8 hot-period) (ffi-write-i32 uctx 12 hot-ch)
+        (fill-pattern (ffi-ptr-add uctx 16) pat 0 4)
         (ffi-write-bytes (ffi-ptr-add ops 120) 32 "periodic_probe_fake")
         (ffi-write-ptr ops 0 (ffi-ptr-add ops 120))
         (ffi-write-ptr ops 24 (ffi-callback cb-64 () -> u32))
         (ffi-write-ptr ops 32 (ffi-callback cb-16 () -> u32))
         (ffi-write-ptr ops 40 (ffi-callback cb-1 () -> u32))
-        (ffi-write-ptr ops 48 (ffi-callback cb-1 () -> u32))
+        (ffi-write-ptr ops 48 (if (fx= chans 2) (ffi-callback cb-2 () -> u32) (ffi-callback cb-1 () -> u32)))
         (ffi-write-ptr ops 56 (ffi-callback cb-4096 () -> u32))
         (ffi-write-ptr ops 64 (ffi-callback cb-init ((s c-ptr) (sr u32)) -> i32))
         (ffi-write-ptr ops 72 (ffi-callback cb-prefault ((s c-ptr)) -> i32))
-        (ffi-write-ptr ops 88 (c-probe-proc))
+        (ffi-write-ptr ops 88 kproc)
+        (ffi-write-ptr ops 104 (ffi-callback cb-replay-setup ((s c-ptr) (sr u32) (u c-ptr)) -> i32))
+        (ffi-write-ptr ops 112 uctx)
         (ffi-write-i32 cfg 0 sr) (ffi-write-i32 cfg 4 frames)
         (ffi-write-i32 cfg 8 periods) (ffi-write-i32 cfg 12 p-ns)
-        (c-set-nan nan-at)
         (let ((rc (c-periodic-run ops cfg res)))
-          (if (not (= out-done 0)) (ffi-write-i32 out-done 0 (ffi-read-i32 res 16)))
-          (if (not (= out-peak 0)) (ffi-write-i32 out-peak 0 (ffi-read-i32 res 112)))
-          (c-free ops) (c-free cfg) (c-free res) rc)))))
+          (ffi-write-i32 out 0 (ffi-read-i32 res 16))
+          (ffi-write-i32 out 4 (ffi-read-i32 res 112))
+          (ffi-write-u64 out 8 (ffi-read-u64 res 120))
+          (c-free ops) (c-free cfg) (c-free res) (c-free uctx) rc)))))
 
-;; Entry point running all 14 NaN poisoning and 128-bit span-overflow checks via the real C wrappers + raw leaf parity.
-(def main () -> i64 (!io !ffi)
-  (let* ((buf (c-calloc 8 4))
-         (mp (c-calloc 1 4))
-         (outp (c-calloc 1 8))
-         (donep (c-calloc 1 4))
-         (peakp (c-calloc 1 4))
-         ;; FNV-1a 64-bit offset basis 0xcbf29ce484222325 as u64 (C wrapper) and signed i64 (raw leaf).
-         (fnv-seed 14695981039346656037) (fnv-seed-s -3750763034362895579)
+;; Fill `dst` with the exact channel-0 stimulus `0.25f * sinf(0.05f * (float)(i + 1))` of `adsp_linux_periodic_run`.
+(def- fill-harness-in ((dst int) (tmp int) (c05 f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (ffi-write-f32 tmp 0 (f64* c05 (f64 (fx+ i 1))))
+      (ffi-write-f32 dst (fx* i 4) (f64* 0.25 (c-sinf (ffi-read-f32 tmp 0))))
+      (fill-harness-in dst tmp c05 (fx+ i 1) n))))
+
+;; Peak bits of `buf[i..n-1]` starting from `pk`, folded on integer bit patterns so it shares no code with the leaf: the last
+;; NaN word wins and is returned unchanged, otherwise the largest magnitude.
+(def- ref-peak-bits ((buf int) (i i64) (n i64) (pk i64)) -> i64 !ffi
+  (if (fx>= i n) pk
+    (let* ((w (ffi-read-u32 buf (fx* i 4))) (ab (fxand w 2147483647)))
+      (ref-peak-bits buf (fx+ i 1) n (cond ((f32-nan-bits-p w) w) ((f32-nan-bits-p pk) pk) ((fx> ab pk) ab) (t pk))))))
+
+;; Fold bytes `b..nb-1` of the harness output stream into the 64-bit FNV-1a state `hi:lo`, without calling the leaf under
+;; test: the prime 2^40 + 435 is applied to two 32-bit halves. The stream is `n`-sample blocks in harness order (each
+;; period, then each channel). A block is `hot` when `hot-k` is -1 or its own index, else it is silent (all zero bytes).
+(def- ref-fnv1a ((hi i64) (lo i64) (hot int) (n i64) (hot-k i64) (b i64) (nb i64)) -> int !ffi
+  (if (fx>= b nb) (+ (* hi 4294967296) lo)
+    (let* ((k (fx/ b (fx* n 4)))
+           (byte-in (if (or (fx= hot-k -1) (fx= k hot-k)) (ffi-read-u8 hot (mod b (fx* n 4))) 0))
+           (x (fxxor lo byte-in))
+           (m (fx* x 435)))
+      (ref-fnv1a (fxand (fx+ (fx+ (fx* hi 435) (fxshr m 32)) (fxshl x 8)) 4294967295) (fxand m 4294967295)
+                 hot n hot-k (fx+ b 1) nb))))
+
+;; Hash `total` blocks of `n` samples with `ref-fnv1a` from the FNV-1a offset basis 0xcbf29ce484222325.
+(def- ref-hash ((hot int) (n i64) (hot-k i64) (total i64)) -> int !ffi
+  (ref-fnv1a 3421674724 2216829733 hot n hot-k 0 (fx* (fx* n 4) total)))
+
+;; Compute the exact `max_abs_output` bits (u32 at `out` + 4) and `output_fnv1a` (u64 at 8) for `total` blocks of
+;; `atcb_probe_proc` output on the harness input. Return t unless allocation fails.
+(def- expected-probe ((frames i64) (nan-at i64) (hot-k i64) (total i64) (out int)) -> bool !ffi
+  (let* ((in0 (c-calloc frames 4)) (hot (c-calloc frames 4)) (tmp (c-calloc 1 4))
+         (ok (not (or (= in0 0) (= hot 0) (= tmp 0)))))
+    (if ok
+      (progn
+        (ffi-write-f32 tmp 0 0.05)
+        (fill-harness-in in0 tmp (ffi-read-f32 tmp 0) 0 frames)
+        (c-atcb-proc in0 hot frames nan-at)
+        (wr-u32 out 4 (ref-peak-bits hot 0 frames 0))
+        (ffi-write-u64 out 8 (ref-hash hot frames hot-k total))))
+    (c-free in0) (c-free hot) (c-free tmp)
+    ok))
+
+;; Write `n` words at `dst`, repeating the 4-word pattern `pat`.
+(def- fill-pattern ((dst int) (pat (vec i64)) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (wr-u32 dst (fx* i 4) (at pat (fxand i 3))) (fill-pattern dst pat (fx+ i 1) n))))
+
+;; Fill `n` floats in `dst` with deterministic edge and LCG bit patterns seeded by `seed`.
+(def- fill-probe-in ((dst int) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) seed
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (bits (cond
+                   ((fx= i 0) 2147483648)
+                   ((fx= i 1) 1)
+                   ((fx= i 2) 3212836864)
+                   ((fx= i 3) 1065353216)
+                   ((fx= i 4) 4286578688)
+                   ((fx= i 5) 2143289344)
+                   (t (fxor (fxand s1 8388607) (fxshl (fx+ 118 (mod s1 20)) 23))))))
+      (wr-u32 dst (fx* i 4) bits)
+      (fill-probe-in dst (fx+ i 1) n s1))))
+
+;; Compare `n` f32 bit words between `a` and `b`, returning t when every slot is bit-identical.
+(def- u32-eq-loop ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (ffi-read-u32 a (fx* i 4)) (ffi-read-u32 b (fx* i 4)))) nil)
+    (t (u32-eq-loop a b (fx+ i 1) n))))
+
+;; Fill `n` words at `p` with 0xdeadbeef, so a write past the block shows up.
+(def- fill-canary ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (wr-u32 p (fx* i 4) 3735928559) (fill-canary p (fx+ i 1) n))))
+
+;; True when `p` holds `n` zero words and then the canary up to word 1024.
+(def- silent-p ((p int) (i i64) (n i64)) -> bool !ffi
+  (cond
+    ((fx>= i 1024) t)
+    ((not (fx= (ffi-read-u32 p (fx* i 4)) (if (fx< i n) 0 3735928559))) nil)
+    (t (silent-p p (fx+ i 1) n))))
+
+;; Map case index `k` in `0..63` to an edge length `n` and `nan_at` index, then assert parity of both kernels with
+;; `atcb_probe_proc`. All 1024 output words are compared, which covers every `nan_at` used, so a write past `n` fails.
+(def- parity-loop ((k i64) (slab int) (in-arr int) (out-arr int)
+                   (in0 int) (out-a int) (out-b int) (cold int) (seed i64)) -> bool !ffi
+  (if (fx>= k 64) t
+    (let* ((lens (vec 0 1 2 7 15 16 31 64))
+           (n (at lens (mod k 8)))
+           (mode (fxshr k 3))
+           (nan-at (cond ((fx= mode 0) -2) ((fx= mode 1) -1) ((fx= mode 2) 0) ((fx= mode 3) 1)
+                         ((fx= mode 4) (fx- n 1)) ((fx= mode 5) n) ((fx= mode 6) (fxshr n 1)) (t 999)))
+           (s1 (fill-probe-in in0 0 n seed))
+           (_ (fill-canary out-a 0 1024)) (_ (fill-canary out-b 0 1024)) (_ (fill-canary cold 0 1024))
+           (_ (ffi-write-i32 slab 0 nan-at))
+           (_ (ffi-write-ptr in-arr 0 in0))
+           (_ (ffi-write-ptr out-arr 0 out-a)) (_ (ffi-write-ptr out-arr 8 cold))
+           (rc-a (c-k-proc slab in-arr out-arr (fxor n 4294967296)))
+           (rc-b (c-atcb-proc in0 out-b n nan-at))
+           (ok-a (u32-eq-loop out-a out-b 0 1024))
+           (_ (fill-canary out-a 0 1024)) (_ (ffi-write-u64 slab 4 0)) (_ (ffi-write-i32 slab 12 0))
+           (rc-c (c-k-seq slab in-arr out-arr (fxor n 4294967296))))
+      (if (and (fx= rc-a 0) (fx= rc-b 0) (fx= rc-c 0) ok-a (u32-eq-loop out-a out-b 0 1024) (silent-p cold 0 n))
+        (parity-loop (fx+ k 1) slab in-arr out-arr in0 out-a out-b cold s1)
+        nil))))
+
+;; Run layout, 64-case parity of `adsp_probe_k_proc` and `adsp_probe_k_seq` with `atcb_probe_proc`, and 5 null-pointer checks.
+(def- run-kproc-checks () -> i64 (!io !ffi)
+  (let* ((slab (c-calloc 1 64)) (in-arr (c-calloc 2 8)) (out-arr (c-calloc 2 8))
+         (in0 (c-calloc 64 4)) (out-a (c-calloc 1024 4)) (out-b (c-calloc 1024 4)) (cold (c-calloc 1024 4)))
+    (if (or (= slab 0) (= in-arr 0) (= out-arr 0) (= in0 0) (= out-a 0) (= out-b 0) (= cold 0))
+      (progn (c-free slab) (c-free in-arr) (c-free out-arr) (c-free in0) (c-free out-a) (c-free out-b) (c-free cold) 1)
+      (let* ((e15 (chk (fx= (c-layout-ok) 1) "periodic_probe_s: ABI struct-layout check"))
+             (e16 (chk (parity-loop 0 slab in-arr out-arr in0 out-a out-b cold 1337)
+                       "adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity with atcb_probe_proc"))
+             (_ (ffi-write-ptr in-arr 0 in0)) (_ (ffi-write-ptr out-arr 0 out-a))
+             (n1 (c-k-proc (ffi-null-ptr) in-arr out-arr 8))
+             (n2 (c-k-proc slab (ffi-null-ptr) out-arr 8))
+             (n3 (c-k-proc slab in-arr (ffi-null-ptr) 8))
+             (_ (ffi-write-ptr in-arr 0 (ffi-null-ptr)))
+             (n4 (c-k-proc slab in-arr out-arr 8))
+             (_ (ffi-write-ptr in-arr 0 in0)) (_ (ffi-write-ptr out-arr 0 (ffi-null-ptr)))
+             (n5 (c-k-proc slab in-arr out-arr 8))
+             (e17 (chk (and (fx= n1 -1) (fx= n2 -1) (fx= n3 -1) (fx= n4 -1) (fx= n5 -1))
+                       "adsp_probe_k_proc: all 5 null-pointer guards return -1")))
+        (c-free slab) (c-free in-arr) (c-free out-arr) (c-free in0) (c-free out-a) (c-free out-b) (c-free cold)
+        (fx+ e15 (fx+ e16 e17))))))
+
+;; Fold the two words at `buf` (or only the first when `n` is 1) into a carried peak and require the peak bits `want`.
+(def- peak-is ((buf int) (mp int) (carry i64) (w0 i64) (w1 i64) (n i64) (want i64)) -> bool !ffi
+  (progn (wr-u32 buf 0 w0) (wr-u32 buf 4 w1) (wr-u32 mp 0 carry) (c-s-fnv1a 1 buf n mp) (fx= (ffi-read-u32 mp 0) want)))
+
+;; Run the 14 unit checks on `adsp_s_sh_fnv1a_f32` peaks, NaN poisoning and guards, the `ref-fnv1a` reference hash and
+;; `adsp_s_sh_period_off` 128-bit bounds.
+(def- run-unit-checks () -> i64 (!io !ffi)
+  (let* ((buf (c-calloc 8 4)) (mp (c-calloc 1 4)) (outp (c-calloc 1 8))
+         (fnv-seed 14695981039346656037)
          (want-hash 11769147475545551010)
          (qnan 2143289344) (nqnan 4290772992) (ninf 4286578688)
          (f1 1065353216) (f2 1073741824) (f3 1077936128) (f5 1084227584)
          (fm0 2147483648) (f025 1048576000) (fm075 3208642560) (f075 1061158912))
-    (if (or (= buf 0) (= mp 0) (= outp 0) (= donep 0) (= peakp 0))
-      (progn (c-free buf) (c-free mp) (c-free outp) (c-free donep) (c-free peakp) 1)
+    (if (or (= buf 0) (= mp 0) (= outp 0))
+      (progn (c-free buf) (c-free mp) (c-free outp) 1)
       (let* ((_ (wr-u32 buf 0 f1)) (_ (wr-u32 buf 4 qnan)) (_ (wr-u32 buf 8 f2)) (_ (wr-u32 mp 0 0))
-             (_ (c-fnv1a fnv-seed buf 3 mp))
+             (_ (c-s-fnv1a fnv-seed buf 3 mp))
              (e1 (chk (f32-nan-bits-p (ffi-read-u32 mp 0)) "fnv1a: NaN in the middle poisons max_abs"))
              (_ (wr-u32 buf 0 qnan)) (_ (wr-u32 buf 4 f1)) (_ (wr-u32 mp 0 0))
-             (_ (c-fnv1a fnv-seed buf 2 mp))
+             (_ (c-s-fnv1a fnv-seed buf 2 mp))
              (e2 (chk (f32-nan-bits-p (ffi-read-u32 mp 0)) "fnv1a: leading NaN stays sticky over a later finite sample"))
              (_ (wr-u32 buf 0 f1)) (_ (wr-u32 buf 4 f2)) (_ (wr-u32 buf 8 nqnan)) (_ (wr-u32 mp 0 0))
-             (_ (c-fnv1a fnv-seed buf 3 mp))
+             (_ (c-s-fnv1a fnv-seed buf 3 mp))
              (e3 (chk (f32-nan-bits-p (ffi-read-u32 mp 0)) "fnv1a: trailing negative NaN poisons max_abs"))
              (_ (wr-u32 buf 0 f5)) (_ (wr-u32 mp 0 qnan))
-             (_ (c-fnv1a fnv-seed buf 1 mp))
+             (_ (c-s-fnv1a fnv-seed buf 1 mp))
              (e4 (chk (f32-nan-bits-p (ffi-read-u32 mp 0)) "fnv1a: carried-in NaN survives a finite buffer"))
              (_ (wr-u32 buf 0 ninf)) (_ (wr-u32 buf 4 f3)) (_ (wr-u32 mp 0 0))
-             (_ (c-fnv1a fnv-seed buf 2 mp))
+             (_ (c-s-fnv1a fnv-seed buf 2 mp))
              (e5 (chk (f32-pos-inf-bits-p (ffi-read-u32 mp 0)) "fnv1a: -Inf records +Inf"))
              (_ (wr-u32 buf 0 fm0)) (_ (wr-u32 buf 4 f025)) (_ (wr-u32 buf 8 fm075)) (_ (wr-u32 mp 0 0))
-             (h6 (c-fnv1a fnv-seed buf 3 mp))
+             (h6 (c-s-fnv1a fnv-seed buf 3 mp))
              (pk6 (ffi-read-u32 mp 0))
-             (_ (wr-u32 mp 0 0))
-             (h6s (c-s-fnv1a fnv-seed-s buf 3 mp))
-             (pk6s (ffi-read-u32 mp 0))
-             (e6 (chk (and (fx= pk6 f075) (fx= pk6s f075) (= h6 want-hash) (= h6s h6))
-                      "fnv1a: finite max_abs and hash unchanged (C wrapper == raw leaf)"))
+             (e6 (chk (and (fx= pk6 f075) (= h6 want-hash)) "fnv1a: finite max_abs and hash unchanged"))
+             (e6r (chk (= (ref-hash buf 3 -1 1) want-hash) "ref-fnv1a: independent reference matches the pinned hash"))
+             ;; One-sample block; one ulp larger; smallest negative NaN word, new and carried; carried -0.5, -Inf and -0.0.
+             (e6p (chk (and (peak-is buf mp 0 f025 0 1 f025) (peak-is buf mp 0 f1 1065353217 2 1065353217)
+                            (peak-is buf mp 0 4286578689 0 2 4286578689) (peak-is buf mp 4286578689 f1 0 1 4286578689)
+                            (peak-is buf mp 3204448256 f025 0 1 f025) (peak-is buf mp ninf f025 0 1 f025)
+                            (peak-is buf mp fm0 0 0 1 fm0))
+                       "fnv1a: peak follows |x| > peak at its edges"))
+             (_ (wr-u32 mp 0 f5))
+             (e6g (chk (and (= (c-s-fnv1a fnv-seed (ffi-null-ptr) 1 mp) fnv-seed) (= (c-s-fnv1a fnv-seed buf 1 (ffi-null-ptr)) fnv-seed)
+                            (= (c-s-fnv1a fnv-seed buf 0 mp) fnv-seed) (= (c-s-fnv1a fnv-seed buf -1 mp) fnv-seed)
+                            (fx= (ffi-read-u32 mp 0) f5))
+                       "fnv1a: null or empty input returns the seed and keeps the peak"))
              (_ (ffi-write-u64 outp 0 0))
-             (rc7 (c-period-off 48000 480 0 100 outp))
-             (off7 (ffi-read-u64 outp 0))
-             (_ (ffi-write-u64 outp 0 0))
-             (rc7s (c-s-period-off 48000 480 0 100 outp))
-             (off7s (ffi-read-u64 outp 0))
-             (e7 (chk (and (fx= rc7 0) (fx= rc7s 0) (= off7 1000000000) (= off7s 1000000000)
-                           (fx= (c-s-period-off 1 4096 0 4503600 outp) -1))
-                      "period_offset_checked: 100 x 480/48000 = 1s exact (C wrapper == raw leaf)"))
-             (rc8 (c-period-off 48000 480 4294967295 4294967296 outp))
+             (rc7 (c-s-period-off 48000 480 0 100 outp))
+             (e7 (chk (and (fx= rc7 0) (= (ffi-read-u64 outp 0) 1000000000))
+                      "adsp_s_sh_period_off: 100 x 480/48000 = 1s exact"))
+             (rc8 (c-s-period-off 48000 480 4294967295 4294967296 outp))
              (e8 (chk (and (fx= rc8 0) (= (ffi-read-u64 outp 0) 18446744069414584320))
-                      "period_offset_checked: largest uint32 override x 2^32 fits u64"))
-             (rc9 (c-period-off 1 4096 0 4294967296 outp))
-             (e9 (chk (fx= rc9 -1) "period_offset_checked: 128-bit quotient above u64 is rejected"))
-             (rc10 (c-period-off 1 4096 0 4503599 outp))
-             (e10 (chk (fx= rc10 0) "period_offset_checked: just below u64 bound is accepted"))
-             (rc11 (c-period-off 1 4096 0 4503600 outp))
-             (e11 (chk (fx= rc11 -1) "period_offset_checked: just above u64 bound is rejected"))
-             (rc12 (c-probe-run-fake 48000 64 8 200000 -1 donep peakp))
-             (pk12-bits (ffi-read-u32 peakp 0))
-             (pk12 (ffi-read-f32 peakp 0))
-             (e12 (chk (and (fx= rc12 0) (f32-finite-bits-p pk12-bits) (f64> pk12 0.0001))
-                       "harness: finite kernel passes"))
-             (rc13 (c-probe-run-fake 48000 64 8 200000 7 donep peakp))
-             (e13 (chk (and (fx= rc13 0) (not (f32-finite-bits-p (ffi-read-u32 peakp 0))))
-                       "harness: single NaN sample poisons max_abs_output"))
-             (rc14 (c-probe-run-fake 1 4096 4503600 0 -1 donep peakp))
-             (e14 (chk (and (fx= rc14 -21) (fx= (ffi-read-u32 donep 0) 0))
-                       "harness: cumulative span overflow fails closed with -21 before any sleep"))
-             (fails (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4))
-                         (fx+ (fx+ (fx+ e5 e6) (fx+ e7 e8))
-                              (fx+ (fx+ (fx+ e9 e10) (fx+ e11 e12)) (fx+ e13 e14))))))
-        (c-free buf) (c-free mp) (c-free outp) (c-free donep) (c-free peakp)
-        (if (fx= fails 0)
-          (progn (print "[OK] periodic_probe: all 14 NaN and span-overflow checks passed") 0)
-          (progn (print-err (cat "[FAIL] periodic_probe: " (str fails) " check(s) failed")) 1))))))
+                      "adsp_s_sh_period_off: largest uint32 override x 2^32 fits u64"))
+             (rc9 (c-s-period-off 1 4096 0 4294967296 outp))
+             (e9 (chk (fx= rc9 -1) "adsp_s_sh_period_off: 128-bit quotient above u64 is rejected"))
+             (rc10 (c-s-period-off 1 4096 0 4503599 outp))
+             (e10 (chk (fx= rc10 0) "adsp_s_sh_period_off: just below u64 bound is accepted"))
+             (rc11 (c-s-period-off 1 4096 0 4503600 outp))
+             (e11 (chk (fx= rc11 -1) "adsp_s_sh_period_off: just above u64 bound is rejected")))
+        (c-free buf) (c-free mp) (c-free outp)
+        (fx+ (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (fx+ e6r (fx+ e6p e6g))))
+             (fx+ (fx+ (fx+ e5 e6) (fx+ e7 e8)) (fx+ (fx+ e9 e10) e11)))))))
+
+;; Run one harness case and require status 0, every period completed, and exact peak bits and hash. `hot-period` = -1
+;; runs the one-channel kernel, active in every period; otherwise two channels are active in only one block. A NaN case
+;; must expect the injected quiet NaN and a finite case a nonzero finite peak, so a broken reference can't agree by accident.
+(def- chk-harness ((kproc int) (frames i64) (periods i64) (nan-at i64) (hot-period i64) (hot-ch i64)
+                   (got int) (want int) (msg str)) -> i64 (!io !ffi)
+  (let* ((one (fx< hot-period 0)) (chans (if one 1 2))
+         (hot-k (if one -1 (fx+ (fx* hot-period 2) hot-ch)))
+         (rc (probe-run-fake kproc chans 48000 frames periods 200000 nan-at hot-period hot-ch (vec 0 0 0 0) got))
+         (ref-ok (expected-probe frames nan-at hot-k (fx* periods chans) want))
+         (pk (ffi-read-u32 want 4)))
+    (chk (and (fx= rc 0) ref-ok (fx= (ffi-read-u32 got 0) periods)
+              (if (fx>= nan-at 0) (fx= pk 2143289344) (and (fx> pk 0) (f32-finite-bits-p pk)))
+              (fx= (ffi-read-u32 got 4) pk)
+              (= (ffi-read-u64 got 8) (ffi-read-u64 want 8)))
+         msg)))
+
+;; Run 8 harness periods of `frames` samples repeating the 4-word pattern `pat`. Both the harness and the reference must
+;; give the pinned peak bits `want-pk` and hash `want-h`, which a separate FNV-1a implementation computed. The pattern
+;; avoids `sinf`, so the pins do not depend on the host math library.
+(def- chk-pattern ((kplay int) (frames i64) (pat (vec i64)) (want-pk i64) (want-h int) (got int) (msg str)) -> i64 (!io !ffi)
+  (let* ((rc (probe-run-fake kplay 1 48000 frames 8 200000 -1 -1 0 pat got))
+         (hot (c-calloc frames 4))
+         (ref-ok (if (= hot 0) nil
+                   (progn (fill-pattern hot pat 0 frames)
+                          (and (fx= (ref-peak-bits hot 0 frames 0) want-pk) (= (ref-hash hot frames -1 8) want-h))))))
+    (c-free hot)
+    (chk (and (fx= rc 0) ref-ok (fx= (ffi-read-u32 got 0) 8)
+              (fx= (ffi-read-u32 got 4) want-pk) (= (ffi-read-u64 got 8) want-h))
+         msg)))
+
+;; Run the 13 periodic harness E2E checks: exact peak bits and chained `output_fnv1a` for finite and NaN output, odd
+;; frame count 63, silence after an early peak or NaN across channels and periods, patterns whose largest magnitude is
+;; negative, -Inf or beside one or two NaN words, and span overflow rejection.
+(def- run-harness-checks ((kproc int) (kseq int) (kplay int)) -> i64 (!io !ffi)
+  (let* ((got (c-calloc 1 16)) (want (c-calloc 1 16)))
+    (if (or (= got 0) (= want 0))
+      (progn (c-free got) (c-free want) 1)
+      (let* ((e12 (chk-harness kproc 64 8 -1 -1 0 got want
+                               "harness: finite kernel passes with exact peak bits and output_fnv1a"))
+             (e13 (chk-harness kproc 64 8 7 -1 0 got want
+                               "harness: single NaN sample poisons max_abs_output and matches output_fnv1a"))
+             (e14 (chk-harness kproc 63 8 -1 -1 0 got want
+                               "harness: odd frame count (63) matches exact peak bits and output_fnv1a"))
+             (e15 (chk-harness kproc 63 8 62 -1 0 got want
+                               "harness: odd frame count (63) NaN in last sample poisons max_abs_output and matches output_fnv1a"))
+             (e16 (chk-harness kseq 64 4 -1 3 0 got want
+                               "harness: channel 0 peak survives a silent channel 1 in the final period"))
+             (e17 (chk-harness kseq 63 4 -1 0 1 got want
+                               "harness: period 0 peak on the last channel survives silent later periods"))
+             (e18 (chk-harness kseq 64 4 7 0 0 got want
+                               "harness: period 0 channel 0 NaN survives silent later channels and periods"))
+             ;; Patterns: 0.25 -0.75 -0.5 0.125; 0.25 -Inf 3.0 -0.75; 0.25 NaN -0.75 3.0.
+             (p1 (chk-pattern kplay 64 (vec 1048576000 3208642560 3204448256 1040187392) 1061158912 2415086320675670821 got
+                              "harness: dominant negative sample -0.75 records peak 0.75"))
+             (p2 (chk-pattern kplay 63 (vec 1048576000 4286578688 1077936128 3208642560) 2139095040 11826838530347166181 got
+                              "harness: -Inf sample records peak +Inf"))
+             (p3 (chk-pattern kplay 64 (vec 1048576000 2143289344 3208642560 1077936128) 2143289344 6868945406382547749 got
+                              "harness: NaN words enter output_fnv1a with their own bits"))
+             ;; 0.25 0x7fc00001 0xffc01234 -0.75: two different NaN words. 64 frames end on the second, 62 frames on the first.
+             (p4 (chk-pattern kplay 64 (vec 1048576000 2143289345 4290777652 3208642560) 4290777652 13437404956055512869 got
+                              "harness: the last of two different NaN words is the peak and both enter output_fnv1a"))
+             (p5 (chk-pattern kplay 62 (vec 1048576000 2143289345 4290777652 3208642560) 2143289345 12580582995867508133 got
+                              "harness: a block that ends on the first NaN word records that word as the peak"))
+             (rc19 (probe-run-fake kproc 1 1 4096 4503600 0 -1 -1 0 (vec 0 0 0 0) got))
+             (e19 (chk (and (fx= rc19 -21) (fx= (ffi-read-u32 got 0) 0))
+                       "harness: cumulative span overflow fails closed with -21 before any sleep")))
+        (c-free got) (c-free want)
+        (fx+ (fx+ (fx+ e12 e13) (fx+ e14 e15)) (fx+ (fx+ (fx+ e16 e17) (fx+ e18 e19)) (fx+ (fx+ p1 p2) (fx+ p3 (fx+ p4 p5)))))))))
+
+;; Entry point resolving the Typed Alien-S probe kernels and running all 30 probe checks.
+(def main () -> i64 (!io !ffi)
+  (let* ((kproc (c-dlsym (ffi-null-ptr) "adsp_probe_k_proc"))
+         (kseq (c-dlsym (ffi-null-ptr) "adsp_probe_k_seq"))
+         (kplay (c-dlsym (ffi-null-ptr) "adsp_probe_k_play"))
+         (e0 (chk (not (or (= kproc 0) (= kseq 0) (= kplay 0)))
+                  "dlsym could not resolve adsp_probe_k_proc, adsp_probe_k_seq or adsp_probe_k_play"))
+         (f-unit (if (fx= e0 0) (run-unit-checks) 1))
+         (f-harn (if (fx= e0 0) (run-harness-checks kproc kseq kplay) 1))
+         (f-kp (run-kproc-checks))
+         (fails (fx+ e0 (fx+ (fx+ f-unit f-harn) f-kp))))
+    (if (fx= fails 0)
+      (progn
+        (print "[OK] periodic_probe: all 27 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
+        (print "[OK] periodic_probe: layout + 64-case k_proc and k_seq parity + 5 null-guard checks passed")
+        0)
+      (progn (print-err (cat "[FAIL] periodic_probe: " (str fails) " check(s) failed")) 1))))

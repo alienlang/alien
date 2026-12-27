@@ -55,10 +55,6 @@ typedef struct audio_thread_ctx {
 static uint64_t fnv1a_f32_buf(uint64_t h, const float *buf, uint32_t n, float *max_abs) {
   return (uint64_t)adsp_s_sh_fnv1a_f32((int64_t)h, (const uint32_t *)(const void *)buf, (int64_t)n, (uint32_t *)(void *)max_abs);
 }
-static __attribute__((unused)) int period_offset_checked(const adsp_periodic_cfg_t *cfg, uint64_t idx, uint64_t *out) {
-  return (int)adsp_s_sh_period_off((int64_t)cfg->sample_rate, (int64_t)cfg->frames,
-                                   (int64_t)cfg->period_ns_override, (int64_t)idx, out);
-}
 static const char *policy_name(int pol) {
   return (pol == SCHED_FIFO) ? "SCHED_FIFO" : (pol == SCHED_RR ? "SCHED_RR" : (pol == SCHED_OTHER ? "SCHED_OTHER" : "OTHER"));
 }
