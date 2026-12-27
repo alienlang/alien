@@ -53,6 +53,7 @@
   (import result :as r)
   (import acr_tls_crypto :as tc)
   (import acr_tls_pqc :as pqc)
+  (import secret_slots :as ssl)
   (import crypto :as c)
   (import crypto_mlkem :as kem)
   (import x509 :as x509)
@@ -1219,21 +1220,17 @@
                                           (d-hs (tc/hkdf-expand-label-h hl hs-sec "derived" empty-h hl))
                                           (master (tc/hkdf-extract-h hl d-hs z))
                                           (cf-wrap-k (tc/hkdf-expand-label-h hl c-hs "alien cf wrap" "" 32))
-                                          (s-master (secret-slot-from-bytes master))
-                                          (s-cfw (secret-slot-from-bytes cf-wrap-k))
-                                          (s-shs (secret-slot-from-bytes s-hs))
-                                          (s-shk (if (fx> s-shs 0)
-                                                   (secret-slot-hkdf-expand halg s-shs (sansio-hkdf-label kl "key" "") kl)
-                                                   0))
-                                          (wchs (if (fx> s-cfw 0)
-                                                  (secret-slot-aead-seal 3 s-cfw (cf-wrap-nonce) (cf-wrap-aad) c-hs)
-                                                  "")))
-                                     (cons (make-slotbag ctag s-master s-cfw s-shs s-shk) wchs))))
+                                          (key-info (sansio-hkdf-label kl "key" "")))
+                                     (ssl/fresh-slots
+                                       ((s-master (secret-slot-from-bytes master))
+                                        (s-cfw (secret-slot-from-bytes cf-wrap-k))
+                                        (s-shs (secret-slot-from-bytes s-hs))
+                                        (s-shk (secret-slot-hkdf-expand halg s-shs key-info kl)))
+                                       (cons (make-slotbag ctag s-master s-cfw s-shs s-shk)
+                                             (secret-slot-aead-seal 3 s-cfw (cf-wrap-nonce) (cf-wrap-aad) c-hs))))))
                                 (bag1 (car slots-and-wrap))
                                 (wrapped-chs (cdr slots-and-wrap)))
-                           (if (or (fx<= (slotbag-s0 bag1) 0) (fx<= (slotbag-s1 bag1) 0)
-                                   (fx<= (slotbag-s2 bag1) 0) (fx<= (slotbag-s3 bag1) 0)
-                                   (not (fx= (len wrapped-chs) (fx+ hl 16))))
+                           (if (not (fx= (len wrapped-chs) (fx+ hl 16)))
                              (progn (wipe-slot-bag! bag1) (SansStepFatal cid "ERR_STATE"))
                              (let* ((hs1 (make-hsstate
                                            (SANSIO-STAGE-SH-DONE)
@@ -1251,12 +1248,10 @@
            (halg (cipher->halg cipher)))
       (if (or (not (fx= (len verify-data) hl)) (fx<= s-shs 0) (not (secret-slot-live-p s-shs)))
         nil
-        (let* ((fk-sl (secret-slot-hkdf-expand halg s-shs (sansio-hkdf-label hl "finished" "") hl))
-               (mac-sl (if (fx> fk-sl 0) (secret-slot-hmac-into halg fk-sl th-cv) 0))
-               (got-sl (if (fx> mac-sl 0) (secret-slot-from-bytes verify-data) 0))
-               (ok (if (fx> got-sl 0) (secret-slot-ct-eq mac-sl got-sl) nil))
-               (_w (pqc/tls-slot-wipe-all! fk-sl mac-sl got-sl 0)))
-          ok))))
+        (ssl/with-temp-slots ((fk-sl (secret-slot-hkdf-expand halg s-shs (sansio-hkdf-label hl "finished" "") hl))
+                              (mac-sl (secret-slot-hmac-into halg fk-sl th-cv))
+                              (got-sl (secret-slot-from-bytes verify-data)))
+          (secret-slot-ct-eq mac-sl got-sl)))))
 
   ;; Build encrypted Client flight record (optional mTLS Certificate + CertificateVerify, plus Client Finished).
   (def- build-client-flight-rec ((cipher i64) (c-hs str) (tr-sf str)
@@ -1303,14 +1298,13 @@
                (vd (tc/tls-hmac hl fk (tc/tls-hash hl tr-fin)))
                (flight (cat cc-msg (cat ccv-msg (hs-msg 20 vd))))
                (inner (cat flight (bytes-byte 22)))
-               (ckey-sl (pqc/tls-slot-from-key (tc/tls-traffic-key cipher c-hs)))
                (civ (tc/tls-traffic-iv cipher c-hs))
                (hdr (sansio-build-record 23 3 (tc/zero-bytes 0)))
                (aad (cat (sub hdr 0 3) (tc/bytes-u16-be (fx+ (len inner) 16)))))
-          (if (or (fx<= ckey-sl 0) (not (fx= (len civ) 12)) (fx> (len flight) (MAX-PLAINTEXT)))
-            (progn (if (fx> ckey-sl 0) (secret-slot-wipe! ckey-sl) nil) nil)
-            (let* ((ct (pqc/tls-slot-seal cipher ckey-sl (sansio-tls-nonce civ 0) aad inner))
-                   (_w (secret-slot-wipe! ckey-sl)))
+          (if (or (not (fx= (len civ) 12)) (fx> (len flight) (MAX-PLAINTEXT)))
+            nil
+            (let ((ct (ssl/with-last-slot ckey-sl (pqc/tls-slot-from-key (tc/tls-traffic-key cipher c-hs))
+                        (pqc/tls-slot-seal cipher ckey-sl (sansio-tls-nonce civ 0) aad inner))))
               (if (not (fx= (len ct) (fx+ (len inner) 16))) nil (cat aad ct)))))))))
 
   ;; Complete handshake at Server Finished: verify MAC & identity, derive app SecretSlots, build Client flight.
@@ -1354,25 +1348,17 @@
                                       nil)))
                      (if (null cfin-rec)
                        (fail! "ERR_STATE")
-                       (let* ((c-ap-sec (secret-slot-hkdf-expand halg s-master
-                                          (sansio-hkdf-label hl "c ap traffic" th-sf) hl))
-                              (s-ap-sec (if (fx> c-ap-sec 0)
-                                          (secret-slot-hkdf-expand halg s-master
-                                            (sansio-hkdf-label hl "s ap traffic" th-sf) hl)
-                                          0))
-                              (pair-sl (if (and (fx> c-ap-sec 0) (fx> s-ap-sec 0))
-                                         (secret-slot-concat c-ap-sec s-ap-sec)
-                                         0))
-                              (_wt (pqc/tls-slot-wipe-all! c-ap-sec s-ap-sec 0 0)))
-                         ;; Wipe all four handshake SecretSlots unconditionally now; hs-state is "" in READY.
-                         (progn
-                           (wipe-slot-bag! bag0)
-                           (if (fx<= pair-sl 0)
-                             (SansStepFatal cid "ERR_STATE")
-                             (let ((ctx-rdy (make-sansiocorectx
-                                              cid 1 0 0 (cipher->aead-limit cipher)
-                                              (cipher->suite-id cipher) nil pair-sl "" nil 0)))
-                               (SansStepDone ctx-rdy cfin-rec pinfo))))))))))))))))
+                       (let* ((pair-sl (ssl/with-temp-slots
+                                         ((c-ap-sec (secret-slot-hkdf-expand halg s-master
+                                                      (sansio-hkdf-label hl "c ap traffic" th-sf) hl))
+                                          (s-ap-sec (secret-slot-hkdf-expand halg s-master
+                                                      (sansio-hkdf-label hl "s ap traffic" th-sf) hl)))
+                                         (secret-slot-concat c-ap-sec s-ap-sec)))
+                              ;; Wipe all four handshake SecretSlots now; hs-state is "" in READY.
+                              (_w (wipe-slot-bag! bag0)))
+                         (SansStepDone (make-sansiocorectx cid 1 0 0 (cipher->aead-limit cipher)
+                                         (cipher->suite-id cipher) nil pair-sl "" nil 0)
+                                       cfin-rec pinfo)))))))))))))
 
   ;; Push fragment s onto reversed piece stack (newest first), keeping O(log N) pieces and O(N log N) copies.
   (def- frag-piece-push ((pieces (list str)) (s str)) -> (list str)
@@ -1657,14 +1643,19 @@
                            (let ((bag0 (car cur)) (hs (cdr cur)))
                              (if (or (fx= (hsstate-stage hs) (SANSIO-STAGE-CH-SENT))
                                      (fx= (hsstate-stage hs) (SANSIO-STAGE-HRR-SENT)))
-                               (match (step-server-hello ctx cfg bag0 hs rec out-cap)
-                                 ((SansStepOk ctx1 out1 _)
-                                  (on-hs-records-loop ctx1 cfg cred buf end (if (fx= (len out1) 0) out-acc (cat out-acc out1))
-                                                      nil tq lo-ms hi-ms out-cap))
-                                 ((SansStepDone ctx-rdy _ _) (fail-step ctx-rdy "ERR_NET_PROTO"))
-                                 ;; A retry repeats all of buf, with the ChangeCipherSpec that may come first in it.
-                                 ((SansStepRetry ctx-r code) (SansStepRetry (if (fx> off 0) (ctx-with-hs ctx-r bag0 hs) ctx-r) code))
-                                 ((SansStepFatal fid code) (SansStepFatal fid code)))
+                               ;; ctx1 has slots of its own: a later record that raises must not lose them.
+                               (ssl/with-temp-slots ((guard (secret-slot-from-bytes "g")))
+                                 (match (step-server-hello ctx cfg bag0 hs rec out-cap)
+                                   ((SansStepOk ctx1 out1 _)
+                                    (let ((out2 (cat out-acc out1)))
+                                      (defer (if (secret-slot-live-p guard) (sansio-wipe-ctx-slots! ctx1) nil))
+                                      (let ((step (on-hs-records-loop ctx1 cfg cred buf end out2 nil tq lo-ms hi-ms out-cap)))
+                                        (secret-slot-wipe! guard)
+                                        step)))
+                                   ((SansStepDone ctx-rdy _ _) (fail-step ctx-rdy "ERR_NET_PROTO"))
+                                   ;; A retry repeats all of buf, with the ChangeCipherSpec that may come first in it.
+                                   ((SansStepRetry ctx-r code) (SansStepRetry (if (fx> off 0) (ctx-with-hs ctx-r bag0 hs) ctx-r) code))
+                                   ((SansStepFatal fid code) (SansStepFatal fid code))))
                                (match (step-enc-hs-record ctx cfg cred bag0 hs rec tq lo-ms hi-ms out-cap)
                                  ((r/Err e) (progn (wipe-slot-bag! bag0) (fail-step ctx e)))
                                  ((r/Ok pr)
@@ -1719,6 +1710,21 @@
   ;; True iff body consists of 1..8 valid RFC 8446 NewSessionTicket handshake messages (discarded cleanly).
   (def- valid-nst-p ((body str)) -> bool
     (valid-nst-loop body 0 (len body) 0))
+
+  ;; The next RFC 8446 Section 7.2 generation of the traffic secret at [off..off+hl) of pair-sl, in a new slot.
+  (def- next-half-slot ((pair-sl i64) (off i64) (hl i64) (halg i64)) -> i64
+    (let ((info (sansio-hkdf-label hl "traffic upd" "")))
+      (ssl/with-temp-slots ((sec (secret-slot-slice pair-sl off hl))) (secret-slot-hkdf-expand halg sec info hl))))
+
+  ;; A new pair slot (tx-secret || rx-secret) with one half moved to its next key generation. pair-sl stays as it is: the
+  ;; caller wipes it once the new one exists, so an update that raises leaves the old keys usable.
+  (def- next-pair-slot ((pair-sl i64) (cipher i64) (tx bool)) -> i64
+    (let ((hl (tc/tls-cipher-hash-len cipher)) (halg (cipher->halg cipher)))
+      (if tx
+        (ssl/with-temp-slots ((next (next-half-slot pair-sl 0 hl halg)) (rx-sec (secret-slot-slice pair-sl hl hl)))
+          (secret-slot-concat next rx-sec))
+        (ssl/with-temp-slots ((next (next-half-slot pair-sl hl hl halg)) (tx-sec (secret-slot-slice pair-sl 0 hl)))
+          (secret-slot-concat tx-sec next)))))
 
   ;; Decrypt and authenticate one post-handshake ApplicationData record (type 23) via SecretSlot.
   ;; Uses cached epoch RX key/IV/AES-GCM schedule with zero-copy in-place RFC 8446 §5.4 padding strip inside
@@ -1775,30 +1781,14 @@
                       (cond
                         ((and (fx= (len body) 5) (fx= (byte body 0) 24)
                               (fx= (tc/u24-be-at body 1) 1) (fx<= (byte body 4) 1))
-                         (let* ((req (fx= (byte body 4) 1))
-                                (cipher (ctag->cipher stag))
-                                (hl (tc/tls-cipher-hash-len cipher))
-                                (halg (cipher->halg cipher))
-                                (tx-sec (secret-slot-slice pair-sl 0 hl))
-                                (rx-sec (secret-slot-slice pair-sl hl hl))
-                                (nrx-sec (if (fx> rx-sec 0)
-                                           (secret-slot-hkdf-expand halg rx-sec
-                                             (sansio-hkdf-label hl "traffic upd" "") hl)
-                                           0))
-                                (new-pair (if (and (fx> tx-sec 0) (fx> nrx-sec 0))
-                                            (secret-slot-concat tx-sec nrx-sec)
-                                            0))
-                                (_w (pqc/tls-slot-wipe-all! tx-sec rx-sec nrx-sec 0)))
-                           (if (fx<= new-pair 0)
-                             (fail-step ctx "ERR_STATE")
-                             (progn
-                               (secret-slot-wipe! pair-sl)
-                               (let ((ctx-ku (make-sansiocorectx
-                                               cid (fx+ (sansiocorectx-epoch ctx) 1)
-                                               (sansiocorectx-tx-seq ctx) 0
-                                               (sansiocorectx-aead-limit ctx)
-                                               (sansiocorectx-suite-id ctx) nil new-pair "" nil 0)))
-                                 (SansStepOk ctx-ku "" (SansEvKeyUpdate req)))))))
+                         (let* ((new-pair (next-pair-slot pair-sl (ctag->cipher stag) nil))
+                                (ctx-ku (make-sansiocorectx
+                                          cid (fx+ (sansiocorectx-epoch ctx) 1)
+                                          (sansiocorectx-tx-seq ctx) 0
+                                          (sansiocorectx-aead-limit ctx)
+                                          (sansiocorectx-suite-id ctx) nil new-pair "" nil 0)))
+                           (secret-slot-wipe! pair-sl)
+                           (SansStepOk ctx-ku "" (SansEvKeyUpdate (fx= (byte body 4) 1)))))
                         ((valid-nst-p body) (SansStepOk ctx-next "" (SansEvNone)))
                         (t (fail-step ctx "ERR_NET_PROTO"))))
                      (t (fail-step ctx "ERR_NET_PROTO"))))))))))))
@@ -1839,18 +1829,11 @@
          (match (seal-inner-record ctx 22 ku-body out-cap)
            ((SansStepOk _ wire _)
             (let* ((cipher (ready-slot-cipher (sansiocorectx-suite-id ctx) (secret-slot-len pair-sl)))
-                   (hl (tc/tls-cipher-hash-len cipher)) (halg (cipher->halg cipher))
-                   (tx-sec (secret-slot-slice pair-sl 0 hl)) (rx-sec (secret-slot-slice pair-sl hl hl))
-                   (ntx-sec (if (fx> tx-sec 0)
-                              (secret-slot-hkdf-expand halg tx-sec (sansio-hkdf-label hl "traffic upd" "") hl) 0))
-                   (new-pair (if (and (fx> ntx-sec 0) (fx> rx-sec 0)) (secret-slot-concat ntx-sec rx-sec) 0))
-                   (_w (pqc/tls-slot-wipe-all! tx-sec rx-sec ntx-sec 0)))
-              (if (fx<= new-pair 0) (fail-step ctx "ERR_STATE")
-                (progn
-                  (secret-slot-wipe! pair-sl)
-                  (SansStepOk (make-sansiocorectx cid (fx+ (sansiocorectx-epoch ctx) 1) 0 (sansiocorectx-rx-seq ctx)
-                                (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx)
-                                nil new-pair "" nil 0) wire (SansEvNone))))))
+                   (new-pair (next-pair-slot pair-sl cipher t))
+                   (ctx-ku (make-sansiocorectx cid (fx+ (sansiocorectx-epoch ctx) 1) 0 (sansiocorectx-rx-seq ctx)
+                             (sansiocorectx-aead-limit ctx) (sansiocorectx-suite-id ctx) nil new-pair "" nil 0)))
+              (secret-slot-wipe! pair-sl)
+              (SansStepOk ctx-ku wire (SansEvNone))))
            ((SansStepRetry ctx-r code) (SansStepRetry ctx-r code))
            ((SansStepFatal fid code) (SansStepFatal fid code))
            ((SansStepDone _ _ _) (fail-step ctx "ERR_STATE")))))))
@@ -1963,13 +1946,11 @@
                           (s-ap (tc/hkdf-expand-label-h hl master "s ap traffic" th-sf hl))
                           (c-ap (tc/hkdf-expand-label-h hl master "c ap traffic" th-sf hl))
                           (inner (cat ee-msg (cat cert-msg (cat cv-msg (cat sfin-msg (bytes-byte 22))))))
-                          (skey-sl (pqc/tls-slot-from-key (tc/tls-traffic-key cipher s-hs)))
                           (siv (tc/tls-traffic-iv cipher s-hs))
                           (aad (cat (bytes-byte 23) (cat (bytes-byte 3) (cat (bytes-byte 3) (tc/bytes-u16-be (fx+ (len inner) 16)))))))
-                     (if (or (fx<= skey-sl 0) (not (fx= (len siv) 12)))
-                       (progn (if (fx> skey-sl 0) (secret-slot-wipe! skey-sl) nil) (r/Err "ERR_STATE"))
-                       (let* ((ct (pqc/tls-slot-seal cipher skey-sl (sansio-tls-nonce siv 0) aad inner))
-                              (_w (secret-slot-wipe! skey-sl)))
+                     (if (not (fx= (len siv) 12)) (r/Err "ERR_STATE")
+                       (let ((ct (ssl/with-last-slot skey-sl (pqc/tls-slot-from-key (tc/tls-traffic-key cipher s-hs))
+                                   (pqc/tls-slot-seal cipher skey-sl (sansio-tls-nonce siv 0) aad inner))))
                          (if (not (fx= (len ct) (fx+ (len inner) 16))) (r/Err "ERR_STATE")
                            (r/Ok (cons (cat (sansio-build-record 22 3 sh-msg) (cat aad ct)) (cons s-ap c-ap)))))))))))))))))
 
