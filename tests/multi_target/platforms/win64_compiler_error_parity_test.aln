@@ -1,0 +1,418 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Compare diagnostics from Linux ELF and Win64 COFF object builds at -O1 and -O2.
+;;; Wine is optional. WIN64_LINK takes an object and an output executable. WIN64_COMPILER
+;;; defaults to build/windows-host/alien/bin/alien-compiler.exe. ALIEN_WINE and ALIEN_WINESERVER
+;;; can select tools outside PATH. Every Wine invocation uses a private prefix.
+;;; A missing Wine tool is a visible [SKIP] with exit 0, also under the generic ALIEN_NO_SKIP of
+;;; run-mt-ci and in CI. --no-skip or REQUIRE_WIN64=1 makes it a failure. An override that is set
+;;; but names no usable tool always fails.
+
+(import json :as j)
+(import sh :as sh)
+(import str :as s)
+
+;; One rejected program and its expected diagnostic.
+(struct Bad (name str) (src str) (code str) (line i64) (col i64) (message str))
+
+;; Reader errors include CRLF input and a dotted hash-vector.
+(def- reader-cases () -> (list Bad)
+  (list
+    (make-bad "open-list" "(def main () 0\n" "parse_error" 1 1 "Unclosed '(' or '#(' or dangling quote")
+    (make-bad "nested-open" "(def main ()\n  (let ((x 1))\n    (+ x 2" "parse_error" 3 5 "Unclosed '(' or '#(' or dangling quote")
+    (make-bad "open-vector" "(def main ()\n  #(1 2" "parse_error" 2 3 "Unclosed '(' or '#(' or dangling quote")
+    (make-bad "stray-close" "(def main () 0)\n  )\n" "parse_error" 2 3 "Unexpected ')'")
+    (make-bad "dangling-quote" "(def main () ')\n" "parse_error" 1 14 "Dangling quote before ')'")
+    (make-bad "dangling-quasiquote" "(def main () `)\n" "parse_error" 1 14 "Dangling quote before ')'")
+    (make-bad "unclosed-string" "(def main ()\n  \"oops)\n" "parse_error" 2 3 "Unterminated string literal")
+    (make-bad "escaped-string-end" "(def main () \"escaped\\\"" "parse_error" 1 14 "Unterminated string literal")
+    (make-bad "unclosed-bar" "(def main ()\n  |missing)\n" "parse_error" 2 3 "unterminated |symbol|")
+    (make-bad "escaped-bar-end" "(def main () |one\\|" "parse_error" 1 14 "unterminated |symbol|")
+    (make-bad "dotted-vector" "(def main () #(1 . 2))\n" "parse_error" 1 18 "Dotted pair syntax not allowed inside vector literal")
+    (make-bad "crlf-close" ";; CRLF fixture\r\n(def main () 0)\r\n   )\r\n" "parse_error" 3 4 "Unexpected ')'")
+    (make-bad "hash-token" "(def main () #bogus)\n" "name_error" 1 14 "Unbound variable: #bogus")))
+
+;; Scope, arity and import errors include names in reader escapes and line breaks.
+(def- name-cases () -> (list Bad)
+  (list
+    (make-bad "unbound-value" "(def main ()\n  absent)\n" "name_error" 2 3 "Unbound variable: absent")
+    (make-bad "unbound-call" "(def main ()\n  (missing-call 9))\n" "name_error" 2 4 "Unbound variable: missing-call")
+    (make-bad "unbound-bar" "(def main ()\n  |two words|)\n" "name_error" 2 3 "Unbound variable: two words")
+    (make-bad "crlf-unbound" ";; CRLF fixture\r\n(def main ()\r\n    missing-crlf)\r\n" "name_error" 3 5 "Unbound variable: missing-crlf")
+    (make-bad "let-scope" "(def main ()\n  (progn (let ((inside 1)) inside)\n         inside))\n" "name_error" 0 0 "Unbound variable: inside")
+    (make-bad "lambda-scope" "(def main ()\n  (funcall (lambda (inside) outside) 3))\n" "name_error" 2 29 "Unbound variable: outside")
+    (make-bad "arity-too-few" "(def combine (a b) (+ a b))\n(def main ()\n  (combine 1))\n" "arity_error" 3 4 "Arity mismatch: combine expects 2 arguments, got 1")
+    (make-bad "arity-too-many" "(def single (a) a)\n(def main ()\n  (single 1 2))\n" "arity_error" 3 4 "Arity mismatch: single expects 1 argument, got 2")
+    (make-bad "arity-nullary" "(def zero () 0)\n(def main ()\n  (zero 1))\n" "arity_error" 3 4 "Arity mismatch: zero expects 0 arguments, got 1")
+    (make-bad "arity-builtin" "(def main ()\n  (car nil nil))\n" "arity_error" 2 4 "Arity mismatch: car expects 1 argument, got 2")
+    (make-bad "import-missing" "(import parity_missing)\n(def main () 0)\n" "module_error" 0 0 "Module error: module 'parity_missing' not found in . or .")
+    (make-bad "import-missing-export" "(import parity_dep :only (absent-export))\n(def main () 0)\n" "module_error" 0 0 "Module error: symbol absent-export is not exported by module parity_dep")
+    (make-bad "import-cycle" "(import parity_cycle_a)\n(def main () 0)\n" "module_error" 0 0 "Module error: circular import detected: parity_cycle_a -> parity_cycle_b -> parity_cycle_a")
+    (make-bad "import-self" "(import parity_self)\n(def main () 0)\n" "module_error" 0 0 "Module error: circular import detected: parity_self -> parity_self")))
+
+;; Type checks cover return values, arguments and a closed set in an ADT arm.
+(def- type-cases () -> (list Bad)
+  (list
+    (make-bad "type-return-i64" "(def main () -> i64\n  \"oops\")\n" "type_error" 1 6 "Type error in main: return expected i64, got str")
+    (make-bad "type-return-str" "(def want-text () -> str 7)\n(def main () (want-text))\n" "type_error" 1 6 "Type error in want-text: return expected str, got i64")
+    (make-bad "type-call-argument" "(def identity ((x i64)) -> i64 x)\n(def main () (identity \"text\"))\n" "type_error" 2 6 "Type error in main: argument to identity expected i64, got str")
+    (make-bad "type-let-binding" "(def main () (let (((n i64) \"text\")) n))\n" "type_error" 1 6 "Type error in main: let binding expected i64, got str")
+    (make-bad "type-record-field" "(struct point (x i64))\n(def main () (make-point \"text\"))\n" "type_error" 2 6 "Type error in main: argument to make-point expected i64, got str")
+    (make-bad "type-adt-field" "(data Parcel (Box (n i64)))\n(def main () (Box \"text\"))\n" "type_error" 2 6 "Type error in main: argument to box expected i64, got str")
+    (make-bad "case-non-exhaustive" "(type Verb (or 'get 'post))\n(data Res (Err (v Verb)))\n(def rc ((r Res)) -> i64 (match r ((Err v) (+ 1 (case v ((get) 1))))))\n(def main () -> i64 (rc (Err 'get)))\n" "type_error" 0 0 "Type error: non-exhaustive case on (or 'get 'post): missing 'post")
+    (make-bad "case-duplicate-arm" "(type Verb (or 'get 'post))\n(def pick ((v Verb)) -> i64 (case v ((get) 1) ((get) 2) ((post) 3)))\n(def main () -> i64 (pick 'get))\n" "compile_error" 0 0 "Duplicate case key get")
+    (make-bad "match-non-exhaustive" "(data Flag (On) (Off))\n(def pick ((v Flag)) -> i64 (match v ((On) 1)))\n(def main () -> i64 (pick (On)))\n" "match_error" 0 0 "Non-exhaustive match on flag: missing variant off")))
+
+;; Effect mismatches cover direct and transitive calls.
+(def- effect-cases () -> (list Bad)
+  (list
+    (make-bad "effect-io" "(def main () -> i64 (!fs-ro) (print \"no\") 0)\n" "capability_error" 1 6 "Capability error in main: requires !io not in (!fs-ro)")
+    (make-bad "effect-fs-ro" "(def main () -> i64 !io (len (read-file \"missing\")))\n" "capability_error" 1 6 "Capability error in main: requires !fs-ro not in !io")
+    (make-bad "effect-actors" "(def worker () -> i64 0)\n(def main () -> i64 !io (spawn worker nil) 0)\n" "capability_error" 2 6 "Capability error in main: requires !actors not in !io")
+    (make-bad "effect-fs-write" "(def main () -> i64 !fs-ro (write-file \"out\" \"no\") 0)\n" "capability_error" 1 6 "Capability error in main: requires !fs-rw not in !fs-ro")
+    (make-bad "effect-transitive" "(def loud () -> i64 !io (print \"no\") 0)\n(def main () -> i64 !fs-ro (loud))\n" "capability_error" 2 6 "Capability error in main: requires !io not in !fs-ro")))
+
+;; Ill-formed C declarations must fail before linking or calling any foreign code.
+(def- ffi-cases () -> (list Bad)
+  (list
+    (make-bad "ffi-param" "(extern-c foreign-fn \"foreign_fn\" ((x str)) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: invalid FFI parameter type str")
+    (make-bad "ffi-return" "(extern-c foreign-fn \"foreign_fn\" () -> (list i64))\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: invalid FFI return type (list i64)")
+    (make-bad "ffi-untyped" "(extern-c foreign-fn \"foreign_fn\" (x) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: parameter must be (name type)")
+    (make-bad "ffi-conflicting" "(extern-c call-a \"foreign_fn\" ((x i64)) -> i64)\n(extern-c call-b \"foreign_fn\" ((x f64)) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error: conflicting extern-c signatures for C symbol foreign_fn")
+    (make-bad "ffi-shadow" "(extern-c foreign-fn \"foreign_fn\" () -> i64)\n(def foreign-fn () 0)\n(def main () -> i64 !ffi (foreign-fn))\n" "compile_error" 0 0 "FFI error: extern-c binding foreign-fn collides with a defined function")))
+
+;; Fix one fault at a time. Each partial repair must expose the next diagnostic.
+(def- recovery-cases () -> (list Bad)
+  (list
+    (make-bad "recover-type-first" "(def first () -> i64 \"one\")\n(def second () -> i64 \"two\")\n(def main () (+ (first) (second)))\n" "type_error" 1 6 "Type error in first: return expected i64, got str")
+    (make-bad "recover-type-next" "(def first () -> i64 1)\n(def second () -> i64 \"two\")\n(def main () (+ (first) (second)))\n" "type_error" 2 6 "Type error in second: return expected i64, got str")
+    (make-bad "recover-reader-first" "(def main ()\n    lost))\n" "parse_error" 2 10 "Unexpected ')'")
+    (make-bad "recover-reader-next" "(def main ()\n    lost)\n" "name_error" 2 5 "Unbound variable: lost")
+    (make-bad "recover-name-first" "(def main ()\n  (+ missing-left missing-right))\n" "name_error" 2 6 "Unbound variable: missing-left")
+    (make-bad "recover-name-next" "(def main ()\n  (+ 1 missing-right))\n" "name_error" 2 8 "Unbound variable: missing-right")
+    (make-bad "recover-name-left" "(def main ()\n  (+ missing-left 2))\n" "name_error" 2 6 "Unbound variable: missing-left")))
+
+;; Supporting files make missing-export and import cycles independent of the stdlib.
+(def- write-modules ((dir str)) !fs
+  (write-file (cat dir "/parity_dep.aln") "(module parity_dep (export present) (def present () 1))\n")
+  (write-file (cat dir "/parity_cycle_a.aln") "(module parity_cycle_a (import parity_cycle_b) (export a) (def a () 1))\n")
+  (write-file (cat dir "/parity_cycle_b.aln") "(module parity_cycle_b (import parity_cycle_a) (export b) (def b () 1))\n")
+  (write-file (cat dir "/parity_self.aln") "(module parity_self (import parity_self) (export a) (def a () 1))\n"))
+
+;; All subprocesses get a deadline, including tools supplied by the caller.
+(def- run ((dir str) (env (list (pair str str))) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let ((timeout (sh/sys-which "timeout")))
+    (if (null timeout) (vec 127 "" "timeout not found")
+      (sh/exec-in-dir dir env (append (list timeout "-k" "2" "60") args) ""))))
+
+;; Keep rendering stable across the caller's diagnostic and macro cache settings.
+(def- compile-env () -> (list (pair str str))
+  (list (cons "ALIEN_DIAG_PLAIN" "0") (cons "ALIEN_NO_MACRO_CACHE" "1")))
+
+;; A distinct output per invocation keeps one unexpected artifact from masking later checks.
+(def- compile-bad ((alien str) (dir str) (b Bad) (src-args (list str)) (opt str) (target str) (mode str) (flags (list str))) (!fs-ro !exec)
+  (let* ((obj (cat (bad-name b) opt "." target "." mode ".obj"))
+         (r (run dir (compile-env)
+              (append (list alien opt "--target" target "--out-obj" obj "--lib-dir" ".")
+                (append src-args (append flags (if (equal mode "text") nil (list mode))))))))
+    (vec (at r 0) (at r 1) (at r 2) (not (null (sys-lstat (cat dir "/" obj)))))))
+
+;; Validate the legacy envelope and replace only the volatile elapsed-time field.
+(def- legacy-without-time ((text str) (b Bad)) -> (? str)
+  (let* ((p (j/parse-unique text)) (v (cdr p))
+         (ms (if (mapp v) (get v "ms") nil))
+         (i (string-find text ",\"ms\":" 0))
+         (start (fx+ i 6))
+         (next (string-find text "," start))
+         (end (if (fx>= next 0) next (string-find text "}" start))))
+    (if (and (car p) (mapp v) (j/json-false-p (get v "ok"))
+             (fx= (j/get-int v "rc" -1) 1) (not (equal (j/get-str v "kind" "") ""))
+             (s/contains (j/get-str v "error" "") (bad-message b))
+             (or (f64p ms) (numberp ms)) (fx>= i 0) (fx> end start))
+      (cat (sub text 0 start) "0" (sub text end (len text)))
+      nil)))
+
+;; Require one structured error; 0:0 explicitly means the compiler supplied no location.
+(def- diagnostic-p ((text str) (file str) (b Bad)) -> bool
+  (let* ((p (j/parse-unique text)) (v (cdr p)) (ds (if (mapp v) (get v "diagnostics") nil)))
+    (and (car p) (mapp v) (j/json-false-p (get v "ok")) (vecp ds) (fx= (len ds) 1)
+         (let ((d (at ds 0)))
+           (and (equal (j/get-str d "file" "") file)
+                (equal (j/get-str d "severity" "") "error")
+                (equal (j/get-str d "code" "") (bad-code b))
+                (fx= (j/get-int d "line" -1) (bad-line b))
+                (fx= (j/get-int d "col" -1) (bad-col b))
+                (s/contains (j/get-str d "message" "") (bad-message b)))))))
+
+;; Show both output streams tagged with the process status.
+(def- describe-run (r) -> str
+  (cat "rc=" (str (at r 0)) "\nstdout:\n" (at r 1) "\nstderr:\n" (at r 2)))
+
+;; Report a single check, with command output on failure.
+(def- check ((label str) (ok bool) (detail str)) -> i64 !io
+  (if ok (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label "\n" detail)) 1)))
+
+;; Check the exit code, output channel, expected diagnostic and absence of an artifact.
+(def- rejection-p (r (file str) (b Bad) (mode str)) -> bool
+  (and (fx= (at r 0) 1) (not (at r 3))
+       (cond
+         ((equal mode "--json") (and (equal (at r 2) "") (not (null (legacy-without-time (at r 1) b)))))
+         ((equal mode "--error-format=json") (and (equal (at r 2) "") (diagnostic-p (at r 1) file b)))
+         (t (and (equal (at r 1) "") (s/contains (at r 2) (bad-message b)))))))
+
+;; Compare raw output streams, except for the elapsed time in --json.
+(def- streams-equal-p (left right (b Bad) (mode str)) -> bool
+  (and (equal (at left 2) (at right 2))
+       (if (equal mode "--json")
+         (equal (legacy-without-time (at left 1) b) (legacy-without-time (at right 1) b))
+         (equal (at left 1) (at right 1)))))
+
+;; Check both targets with the same diagnostics contract at this optimization level.
+(def- compare-mode ((alien str) (dir str) (b Bad) (src-args (list str)) (file str) (opt str) (mode str)) -> i64 (!io !fs-ro !exec)
+  (let* ((linux (compile-bad alien dir b src-args opt "x86-64-linux" mode nil))
+         (win (compile-bad alien dir b src-args opt "win64" mode nil))
+         (ok (and (rejection-p linux file b mode) (rejection-p win file b mode)
+                  (streams-equal-p linux win b mode))))
+    (check (cat (bad-name b) " " opt " " mode) ok
+      (cat "Linux " (describe-run linux) "\nWin64 " (describe-run win)
+           "\nObject written: Linux=" (str (at linux 3)) " Win64=" (str (at win 3))))))
+
+;; Test all three output modes for this source and profile.
+(def- run-modes ((alien str) (dir str) (b Bad) (args (list str)) (file str) (opt str)) -> i64 (!io !fs-ro !exec)
+  (fx+ (compare-mode alien dir b args file opt "text")
+       (fx+ (compare-mode alien dir b args file opt "--json")
+            (compare-mode alien dir b args file opt "--error-format=json"))))
+
+;; Run the entire matrix for a fixture. The two-name witness pins each tier's first error.
+(def- run-case ((alien str) (dir str) (b Bad)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((file (cat (bad-name b) ".aln")) (args (list "--file" file))
+         (o2 (if (equal (bad-name b) "recover-name-first")
+               (make-bad (bad-name b) (bad-src b) "name_error" 2 19 "Unbound variable: missing-right")
+               b)))
+    (write-file (cat dir "/" file) (bad-src b))
+    (fx+ (run-modes alien dir b args file "-O1") (run-modes alien dir o2 args file "-O2"))))
+
+;; Compile each case even after a preceding failure.
+(def- run-cases ((alien str) (dir str) (cases (list Bad)) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cases) fails
+    (run-cases alien dir (cdr cases) (fx+ fails (run-case alien dir (car cases))))))
+
+;; Top-level duplicates are rejected across different files in a single program.
+(def- run-duplicate ((alien str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((b (make-bad "duplicate-def" "" "compile_error" 0 0 "Duplicate definition of repeated (in dup1.aln and dup2.aln)"))
+        (args (list "--aln-manifest" "duplicates.txt")))
+    (write-file (cat dir "/dup1.aln") "(def repeated () 1)\n(def main () 0)\n")
+    (write-file (cat dir "/dup2.aln") "(def repeated () 2)\n")
+    (write-file (cat dir "/duplicates.txt") "dup1.aln\ndup2.aln\n")
+    (fx+ (run-modes alien dir b args "" "-O1") (run-modes alien dir b args "" "-O2"))))
+
+;; Pin CLI rejections whose expected contract is target-specific.
+(def- run-flag ((alien str) (dir str) (b Bad) (file str) (target str) (flags (list str)) (opt str) (mode str)) -> i64 (!io !fs-ro !exec)
+  (let ((r (compile-bad alien dir b (list "--file" "valid-flag.aln") opt target mode flags)))
+    (check (cat (bad-name b) " " opt " " mode) (rejection-p r file b mode) (describe-run r))))
+
+;; The Linux spelling must fail in argument parsing and Win64 must refuse unsupported ACR TV hooks.
+(def- run-flags ((alien str) (dir str) (opt str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((alias (make-bad "linux-target-spelling" "" "cli_error" 0 0 "invalid --target value: x86-64-linux-gnu"))
+         (hook (make-bad "win64-unsupported-hook" "" "compile_error" 0 0
+                 "--acr on x86-64-pc-windows-msvc does not support --no-shake or --verify-ir-tv-dir"))
+         (flags (list "--acr" "--verify-ir-tv-dir" "unused")))
+    (write-file (cat dir "/valid-flag.aln") "(def main () 0)\n")
+    (fx+ (run-flag alien dir alias "" "x86-64-linux-gnu" nil opt "--error-format=json")
+         (fx+ (run-flag alien dir hook "valid-flag.aln" "win64" flags opt "text")
+              (fx+ (run-flag alien dir hook "valid-flag.aln" "win64" flags opt "--json")
+                   (run-flag alien dir hook "valid-flag.aln" "win64" flags opt "--error-format=json"))))))
+
+;; Valid negative controls give an exact nonzero status and separate output streams.
+(struct Control (name str) (src str) (rc i64) (out str) (err str))
+
+;; Fully repair the type and name witnesses, then test the programs' own error responses.
+(def- controls () -> (list Control)
+  (list
+    (make-control "control-type" "(def first () -> i64 1)\n(def second () -> i64 2)\n(def xa-cli-main () -> i64 !io (print (str (+ (first) (second)))) (print-err \"bad argument\") 7)\n"
+      7 "3\n" "bad argument\n")
+    (make-control "control-name" "(def xa-cli-main () -> i64 !io (let ((left 20) (right 22)) (print (str (+ left right)))) (print-err \"request declined\") 9)\n"
+      9 "42\n" "request declined\n")))
+
+;; Absolute path of an executable given by name or path, or "". Resolve it before changing directories.
+(def- executable ((name str)) -> str (!fs-ro !exec)
+  (cond
+    ((equal name "") "")
+    ((s/contains name "/") (if (and (sh/file-p name) (sh/exec-p name)) (or (sh/abs-path name) "") ""))
+    (t (or (sh/which name) ""))))
+
+;; Absolute path of the native compiler, which needs no execute permission, or "".
+(def- compiler-file ((path str)) -> str !fs-ro
+  (if (sh/file-p path) (or (sh/abs-path path) "") ""))
+
+;; Name of the first override that is set and not empty but names no usable tool, or "".
+(def- bad-override ((keys (list str))) -> str (!fs-ro !exec)
+  (if (null keys) ""
+    (let* ((key (car keys)) (value (sh/getenv-or key ""))
+           (found (if (equal key "WIN64_COMPILER") (compiler-file value) (executable value))))
+      (if (and (not (equal value "")) (equal found "")) key (bad-override (cdr keys))))))
+
+;; Wine, its matching server, a native compiler and a host linker wrapper. A missing one is "".
+(struct WindowsTools (wine str) (server str) (compiler str) (link str))
+
+;; The server beside Wine, then beside the file a Wine link leads to, then on PATH.
+(def- wineserver-for ((wine str)) -> str (!fs-ro !exec)
+  (let ((near (cat (sh/dirname wine) "/wineserver"))
+        (real (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")))
+    (cond
+      ((equal wine "") "")
+      ((sh/exec-p near) near)
+      ((sh/exec-p real) real)
+      (t (executable "wineserver")))))
+
+;; Take each tool from its override, or from its usual place when that is unset or empty.
+(def- windows-tools ((repo str)) -> WindowsTools (!fs-ro !exec)
+  (let* ((pick (lambda ((key str) (fallback str)) -> str !exec
+                 (let ((value (sh/getenv-or key ""))) (if (equal value "") fallback value))))
+         (wine (executable (pick "ALIEN_WINE" "wine"))))
+    (make-windowstools wine
+      (executable (pick "ALIEN_WINESERVER" (wineserver-for wine)))
+      (compiler-file (pick "WIN64_COMPILER" (cat repo "/build/windows-host/alien/bin/alien-compiler.exe")))
+      (executable (pick "WIN64_LINK" "win64-link")))))
+
+;; The first missing tool that every Wine check needs, or "".
+(def- missing-tool ((tools WindowsTools)) -> str
+  (cond
+    ((equal (windowstools-wine tools) "") "wine")
+    ((equal (windowstools-link tools) "") "WIN64_LINK")
+    ((equal (windowstools-server tools) "") "wineserver")
+    (t "")))
+
+;; Only programs built by the native compiler need it. Cross-built ones run without it.
+(def- native-p ((tools WindowsTools)) -> bool
+  (not (equal (windowstools-compiler tools) "")))
+
+;; Use the suite-owned prefix for every Wine and wineserver invocation.
+(def- wine-env ((dir str) (tools WindowsTools)) -> (list (pair str str))
+  (list (cons "WINEPREFIX" (cat dir "/wine")) (cons "WINEDEBUG" "-all") (cons "WINESERVER" (windowstools-server tools))))
+
+;; A spawn failure can leave no output files.
+(def- wine-output ((dir str) (name str)) -> str !fs-ro
+  (let ((path (cat dir "/" name))) (if (sh/file-p path) (read-file path) "")))
+
+;; The first number that no earlier Wine call in `dir` has used for its output files.
+(def- wine-call ((dir str) (i i64)) -> i64 !fs-ro
+  (if (sh/exists-p (cat dir "/wine." (str i) ".stdout")) (wine-call dir (fx+ i 1)) i))
+
+;; Use files for Wine output because its background services can inherit the pipes. Each call has its own files, so a
+;; service that outlives one call cannot write into the output of the next.
+(def- wine-run ((dir str) (tools WindowsTools) (args (list str))) -> (tuple i64 str str) (!fs-ro !exec)
+  (let* ((stem (cat "wine." (str (wine-call dir 0)))) (out (cat stem ".stdout")) (err (cat stem ".stderr"))
+         (r (run dir (wine-env dir tools)
+              (append (list "/bin/sh" "-c" "out=$1 err=$2; shift 2; exec \"$@\" >\"$out\" 2>\"$err\"" "sh" out err
+                        (windowstools-wine tools))
+                args))))
+    (vec (at r 0) (cat (at r 1) (wine-output dir out)) (cat (at r 2) (wine-output dir err)))))
+
+;; Win64 uses the same byte strings and exit statuses as Linux for these controls.
+(def- control-result-p (r (c Control)) -> bool
+  (and (fx= (at r 0) (control-rc c)) (equal (at r 1) (control-out c)) (equal (at r 2) (control-err c))))
+
+;; Link either the native-generated or cross-generated Win64 object into an executable and run it.
+(def- link-and-run ((dir str) (tools WindowsTools) (c Control) (stem str) (built any)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (cat stem ".obj")) (exe (cat stem ".exe"))
+         (link (if (fx= (at built 0) 0) (run dir nil (list (windowstools-link tools) obj exe)) built))
+         (r (if (fx= (at link 0) 0) (wine-run dir tools (list (cat "./" exe))) link)))
+    (check stem (and (fx= (at built 0) 0) (fx= (at link 0) 0) (control-result-p r c)) (describe-run r))))
+
+;; Build with the native compiler through its entry contract, then run the resulting program.
+(def- native-control ((dir str) (tools WindowsTools) (file str) (opt str) (c Control) (stem str)) -> i64 (!io !fs-ro !exec)
+  (link-and-run dir tools c stem
+    (wine-run dir tools
+      (list (windowstools-compiler tools) "--call" "xa-compile-air-obj-cli" "--"
+        "--target" "x86-64-pc-windows-msvc" opt "--file" file "--out-obj" (cat stem ".obj")))))
+
+;; Cross compilation and the Linux run remain mandatory on hosts without Wine.
+(def- run-control ((alien str) (dir str) (tools WindowsTools) (wine bool) (opt str) (c Control)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((stem (cat (control-name c) opt)) (file (cat stem ".aln"))
+         (_src (write-file (cat dir "/" file) (control-src c)))
+         (base (list alien opt "--file" file)) (env (compile-env))
+         (linux (run dir env (append base (list "--target" "x86-64-linux" "--bin" stem))))
+         (win (run dir env (append base (list "--target" "win64" "--out-obj" (cat stem "-cross.obj")))))
+         (r (if (fx= (at linux 0) 0) (run dir nil (list (cat dir "/" stem))) linux)))
+    (fx+ (check (cat stem " Linux") (and (fx= (at linux 0) 0) (control-result-p r c)) (describe-run r))
+      (fx+ (check (cat stem " COFF") (and (fx= (at win 0) 0) (sh/file-p (cat dir "/" stem "-cross.obj"))) (describe-run win))
+        (fx+ (if wine (link-and-run dir tools c (cat stem "-cross") win) 0)
+             (if (and wine (native-p tools)) (native-control dir tools file opt c (cat stem "-native")) 0))))))
+
+;; Run the controls at both optimization levels.
+(def- run-controls ((alien str) (dir str) (tools WindowsTools) (wine bool) (cs (list Control)) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) fails
+    (run-controls alien dir tools wine (cdr cs)
+      (fx+ fails (fx+ (run-control alien dir tools wine "-O1" (car cs))
+                      (run-control alien dir tools wine "-O2" (car cs)))))))
+
+;; Stop the server of the private prefix and wait for it. "" or what went wrong. `-k` exits with 1 when no server runs, for
+;; example because it has already left after its last client.
+(def- stop-wine ((dir str) (tools WindowsTools)) -> str (!fs-ro !exec)
+  (let* ((env (wine-env dir tools)) (server (windowstools-server tools))
+         (stop (run dir env (list server "-k"))) (wait (run dir env (list server "-w"))))
+    (if (and (or (fx= (at stop 0) 0) (fx= (at stop 0) 1)) (fx= (at wait 0) 0)) ""
+      (cat "private Wine prefix shutdown failed\n" (describe-run stop) "\n" (describe-run wait)))))
+
+;; Boot the prefix once, then shut it down before with-temp-dir removes it. An earlier error stays the reported one.
+(def- with-wine ((alien str) (dir str) (tools WindowsTools) (cs (list Control))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((body (xa-try (lambda () -> i64
+                 (let ((boot (wine-run dir tools (list "cmd" "/c" "exit" "0"))))
+                   (if (fx= (at boot 0) 0)
+                     (progn (print "[PASS] private Wine prefix starts") (run-controls alien dir tools t cs 0))
+                     (error (cat "private Wine prefix failed to start\n" (describe-run boot))))))))
+         (stopped (stop-wine dir tools)))
+    (cond
+      ((not (eq (at body 0) 'ok))
+       (if (equal stopped "") nil (print-err (cat "note: " stopped)))
+       (error (at body 1)))
+      ((not (equal stopped "")) (error stopped))
+      (t (at body 1)))))
+
+;; True when a missing Wine tool must fail the run. ALIEN_NO_SKIP and CI ask for the tools that every host has, not for Wine.
+(def- strict-p ((args (list str))) -> bool !exec
+  (let ((required (sh/getenv-or "REQUIRE_WIN64" "")))
+    (or (not (null (member "--no-skip" args))) (not (or (equal required "") (equal required "0"))))))
+
+;; Run the matrix and report separate diagnostic, control and skip counts.
+(def- suite ((repo str) (dir str) (tools WindowsTools) (strict bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (cat repo "/build/alien"))
+         (cases (append (reader-cases) (append (name-cases) (append (type-cases) (append (effect-cases) (append (ffi-cases) (recovery-cases)))))))
+         (cs (controls))
+         (missing (missing-tool tools))
+         (wine (equal missing ""))
+         (skip (not (and wine (native-p tools))))
+         (_modules (write-modules dir))
+         (diag (run-cases alien dir cases 0))
+         (dup (run-duplicate alien dir))
+         (cli (fx+ (run-flags alien dir "-O1") (run-flags alien dir "-O2")))
+         (control (if wine (with-wine alien dir tools cs) (run-controls alien dir tools nil cs 0)))
+         (fail (fx+ diag (fx+ dup (fx+ cli control))))
+         (total (fx+ (fx* (fx+ (len cases) 1) 6) (fx+ 8 (fx+ (fx* (len cs) (if wine (if skip 6 8) 4)) (if wine 1 0))))))
+    (cond
+      ((not wine) (print (cat "[SKIP] Win64 native and cross-built execution: " missing " not found")))
+      (skip (print "[SKIP] Win64 native-built execution: alien-compiler.exe not found"))
+      (t nil))
+    (print (cat "win64_compiler_error_parity_test: PASS=" (str (fx- total fail)) " FAIL=" (str fail)
+             " SKIP=" (if skip "1" "0") " INVALID=" (str (fx+ (len cases) 1))))
+    (cond
+      ((fx> fail 0) 1)
+      ((and skip strict) (print "[FAIL] skips are not allowed") 1)
+      (skip (print "PASSED-WITH-SKIPS") 0)
+      (t 0))))
+
+;; Validate options and preflight the mandatory host driver.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (repo (or (sh/cwd) "."))
+         (bad (bad-override (list "ALIEN_WINE" "ALIEN_WINESERVER" "WIN64_LINK" "WIN64_COMPILER"))))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip"))))
+       (print-err "usage: win64_compiler_error_parity_test.aln [--no-skip]") 2)
+      ((not (sh/exec-p (cat repo "/build/alien")))
+       (print-err "[FAIL] build/alien not found") 1)
+      ((not (equal bad ""))
+       (print-err (cat "[FAIL] " bad " names no usable tool: " (sh/getenv-or bad ""))) 1)
+      (t
+       (let ((tools (windows-tools repo)) (strict (strict-p args)))
+         (sh/with-temp-dir "alien-win64-error-parity" (lambda ((dir str)) (suite repo dir tools strict))))))))
