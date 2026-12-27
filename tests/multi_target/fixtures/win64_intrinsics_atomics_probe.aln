@@ -1,0 +1,189 @@
+;;; Stock Linux/Win64 probe. Each line is a named record of exact results.
+;;; The vector API must match on Windows, where SIMD operations can use scalar lowering.
+
+;; Include exact integers and raw float bit patterns in the comparison.
+(def- emit ((label str) value) !io
+  (print (cat label " " (format-sexp value))))
+
+;; Observe the bit operations and the low six bits of the shift and rotate counts.
+(def- bit-row ((x int) (k i64)) -> (list int)
+  (list (i64-clz x) (i64-ctz x) (i64-popcnt x) (u64-bswap x)
+        (u64-shl x k) (u64-shr x k) (u64->i64 (u64-sar x k))
+        (u64-rotl x k) (u64-rotr x k)))
+
+;; Contrast signed floor division with unsigned quotient and remainder.
+(def- div-row ((a int) (b int)) -> (list int)
+  (list (/ a b) (mod a b) (u64-div a b) (u64-rem a b)))
+
+;; Observe exact promotion as well as wrapped low/high halves and status bits.
+(def- wide-row ((a int) (b int)) -> (list int)
+  (list (+ a b) (- a b) (* a b) (u64+ a b) (u64-add-carry a b)
+        (u64- a b) (u64-sub-borrow a b) (u64* a b) (u64-mulhi a b)))
+
+;; Round-trip the count through foreign memory to keep it opaque to the optimizer.
+(def- opaque-bit-row ((p int) (x int) (k i64)) -> (list int) !ffi
+  (ffi-write-i64 p 0 k)
+  (bit-row x (ffi-read-i64 p 0)))
+
+;; Cover signed and unsigned edges, including the i128-to-bignum boundary.
+(def- integer-cases ((p int)) (!io !ffi)
+  (let ((xmin -9223372036854775808) (xmax 9223372036854775807)
+        (umax 18446744073709551615) (s 81985529216486895))
+    (emit "bits-zero" (bit-row 0 0))
+    (emit "bits-min" (bit-row xmin 63))
+    (emit "bits-max" (bit-row xmax 63))
+    (emit "bits-ones" (bit-row -1 0))
+    (emit "bits-pattern" (bit-row s 63))
+    (emit "bits-pattern-zero" (bit-row s 0))
+    (emit "bits-shift-13" (opaque-bit-row p -81985529216486895 13))
+    (emit "bits-shift-32" (opaque-bit-row p -81985529216486895 32))
+    (emit "bits-shift-64" (opaque-bit-row p -81985529216486895 64))
+    (emit "bits-shift-neg1" (opaque-bit-row p -81985529216486895 -1))
+    (emit "division-negative" (div-row -19 4))
+    (emit "division-both-negative" (div-row -19 -4))
+    (emit "division-min" (div-row xmin -1))
+    (emit "division-max" (div-row xmax 3))
+    (emit "arithmetic-max" (wide-row xmax 1))
+    (emit "arithmetic-min" (wide-row xmin 1))
+    (emit "arithmetic-u64" (wide-row umax umax))
+    (emit "arithmetic-borrow" (wide-row 0 umax))
+    (emit "arithmetic-fixnum" (wide-row 1152921504606846975 2))
+    (emit "arithmetic-i128" (wide-row 170141183460469231731687303715884105727 2))))
+
+;; Updating a packed byte or halfword must leave all adjacent bits untouched.
+(def- rmw32 ((p int) (off i64) (mask i64) (shift i64) (op sym) (arg i64)) -> i64 !ffi
+  (let* ((word (ffi-atomic-load-acq-u32 p off))
+         (old (fxand (fxshr word shift) mask))
+         (new (case op
+                ((and) (fxand old arg))
+                ((or) (fxor old arg))
+                ((xor) (fxxor old arg))
+                ((add) (fx+ old arg))
+                ((sub) (fx- old arg))
+                (else arg)))
+         (bits (fxand new mask))
+         (cleared (fxand word (fxxor 4294967295 (fxshl mask shift))))
+         (desired (fxor cleared (fxshl bits shift))))
+    (if (fx= word (ffi-atomic-cas-u32! p off word desired))
+      old
+      (rmw32 p off mask shift op arg))))
+
+;; Report packed subword fetch results, the final field, and both guard regions.
+(def- packed-atomics ((p int) (mask i64) (shift i64)) !ffi
+  (ffi-atomic-store-rel-u32! p 4 2779096485)
+  (let* ((xchg (rmw32 p 4 mask shift 'xchg mask))
+         (add (rmw32 p 4 mask shift 'add 1))
+         (sub (rmw32 p 4 mask shift 'sub 2))
+         (and-old (rmw32 p 4 mask shift 'and 23))
+         (or-old (rmw32 p 4 mask shift 'or 64))
+         (xor-old (rmw32 p 4 mask shift 'xor 5)))
+    (ffi-atomic-fence!)
+    (list xchg add sub and-old or-old xor-old (ffi-atomic-load-acq-u32 p 4))))
+
+;; Reinterpret the desired bits as signed before calling the hosted i64 CAS.
+(def- rmw64 ((p int) (op sym) (arg int)) -> int !ffi
+  (let* ((old (ffi-atomic-load-acq-i64 p 16))
+         (new (u64->i64 (case op
+                          ((and) (u64-and old arg))
+                          ((or) (u64-or old arg))
+                          ((xor) (u64-xor old arg))
+                          (else arg)))))
+    (if (= old (ffi-atomic-cas-i64! p 16 old new)) old (rmw64 p op arg))))
+
+;; Record successful and unsuccessful CAS returns and both directions of wrapping fetch-add.
+(def- atomic32 ((p int)) !ffi
+  (ffi-atomic-store-rel-u32! p 4 4294967295)
+  (let* ((loaded (ffi-atomic-load-acq-u32 p 4))
+         (miss (ffi-atomic-cas-u32! p 4 0 11))
+         (added (ffi-atomic-xadd-u32! p 4 2))
+         (subtracted (ffi-atomic-xadd-u32! p 4 -3))
+         (hit (ffi-atomic-cas-u32! p 4 4294967294 2147483648))
+         (xchg (rmw32 p 4 4294967295 0 'xchg 4294967295))
+         (and-old (rmw32 p 4 4294967295 0 'and 1431655765))
+         (or-old (rmw32 p 4 4294967295 0 'or 2147483648))
+         (xor-old (rmw32 p 4 4294967295 0 'xor 1)))
+    (ffi-atomic-fence!)
+    (list loaded miss added subtracted hit xchg and-old or-old xor-old (ffi-atomic-load-acq-u32 p 4))))
+
+;; Force boxing on both sides of the signed 64-bit wrapping boundary.
+(def- atomic64 ((p int)) !ffi
+  (ffi-atomic-store-rel-i64! p 16 9223372036854775807)
+  (let* ((loaded (ffi-atomic-load-acq-i64 p 16))
+         (added (ffi-atomic-xadd-i64! p 16 1))
+         (miss (ffi-atomic-cas-i64! p 16 0 11))
+         (subtracted (ffi-atomic-xadd-i64! p 16 -1))
+         (hit (ffi-atomic-cas-i64! p 16 9223372036854775807 -1))
+         (xchg (rmw64 p 'xchg -2))
+         (and-old (rmw64 p 'and 6148914691236517205))
+         (or-old (rmw64 p 'or 9223372036854775808))
+         (xor-old (rmw64 p 'xor 4)))
+    (ffi-atomic-fence!)
+    (list loaded added miss subtracted hit xchg and-old or-old xor-old (ffi-atomic-load-acq-i64 p 16))))
+
+;; Reuse the foreign buffer for opaque shift counts, then check atomic widths against guard bytes.
+(def- word-cases () (!io !ffi !try)
+  (let ((p (ffi-alloc-buf 32)))
+    (if (ffi-ptr-null? p) (error "atomic buffer allocation failed") nil)
+    (integer-cases p)
+    (ffi-write-u64 p 0 2779096485)
+    (ffi-write-u64 p 8 11936128518282651045)
+    (ffi-write-u64 p 24 6510615555426900570)
+    (emit "atomic-packed8" (packed-atomics p 255 8))
+    (emit "atomic-packed16" (packed-atomics p 65535 16))
+    (emit "atomic32" (atomic32 p))
+    (emit "atomic64" (atomic64 p))
+    (emit "atomic-guards" (list (ffi-read-u32 p 0) (ffi-read-u64 p 8) (ffi-read-u64 p 24)))
+    (ffi-free-buf p 32)))
+
+;; Store wrapping byte sums. A 37-byte length also covers vector-width tails where vectorized.
+(def- add-lanes ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx< i n)
+    (let ((v (fxand (fx+ (u8-vec-ref a i) (u8-vec-ref b i)) 255)))
+      (add-lanes (u8-vec-set dst i v) a b (fx+ i 1) n))
+    dst))
+
+;; Preserve every lane in the transcript, including unchanged guard bytes.
+(def- byte-lanes ((v u8-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (byte-lanes v (fx- i 1) (cons (u8-vec-ref v i) acc))))
+
+;; Include variable, out-of-range shuffle selectors and unaligned source/destination indices.
+(def- byte-simd () !io
+  (let* ((src (u8-vec-from-list '(99 128 1 255 3 4 128 6 7 8 128 10 11 12 13 14 255 88)))
+         (mask (u8-vec-from-list '(77 15 0 16 1 255 14 2 13 3 12 4 11 5 10 6 9 77)))
+         ((dst !u8-vec) (u8-vec-make 20 99))
+         (out (u8-vec-swizzle16 dst 3 src 1 mask 1))
+         (a (u8-vec-from-list '(0 255 1 254 2 253 3 252 4 251 5 250 6 249 7 248 8 247 9
+                                246 10 245 11 244 12 243 13 242 14 241 15 240 16 239 17 238 18)))
+         (tail (add-lanes (u8-vec-make 37 0) a (u8-vec-make 37 7) 0 37)))
+    (emit "simd-masks" (list (u8-vec-msb16-mask src 1) (u8-vec-eq16-mask src 1 128)
+                            (u8-vec-msb16-mask out 3) (u8-vec-eq16-mask out 3 0)))
+    (emit "simd-swizzle" (byte-lanes out 19 nil))
+    (emit "simd-loop" (byte-lanes tail 36 nil))))
+
+;; Exercise both saturating and ordinary biased-u32 lanes at a non-multiple of the vector width.
+(def- saturating-simd () !io
+  (let* ((a (i32-vec-from-list '(-2147483648 2147483647 2147483646 0 -1 2147483640 -10 9 10)))
+         (b (i32-vec-from-list '(-2147483648 -2147483647 -2147483647 0 -2147483647 -2147483638 -8 -7 7)))
+         (out (i32-vec-simd-batch 2 (i32-vec-make 9 0) a b 9)))
+    (emit "simd-saturating" (list (i32-vec-ref out 0) (i32-vec-ref out 1) (i32-vec-ref out 2)
+                                 (i32-vec-ref out 3) (i32-vec-ref out 4) (i32-vec-ref out 5)
+                                 (i32-vec-ref out 6) (i32-vec-ref out 7) (i32-vec-ref out 8)))))
+
+;; Record every binary32 lane and preserve signed zero in the comparison.
+(def- float-lanes ((v f32-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (float-lanes v (fx- i 1) (cons (f64->f32-bits (f32-vec-ref v i)) acc))))
+
+;; Compare rounded binary32 sums, signed zero, and the binary64 reductions.
+(def- float-simd () !io
+  (let* ((a (f32-vec-from-list '(0.1 -2.0 3.5 -4.5 -0.0 -6.0 7.25 -8.25 9.5)))
+         (b (f32-vec-from-list '(0.2 3.0 4.5 5.0 -0.0 8.0 2.75 8.25 0.5)))
+         (c (f32-vec-add a b)))
+    (emit "simd-float" (list (float-lanes c 8 nil) (f64->bits (f32-vec-sum c)) (f64->bits (f32-vec-dot a b))))))
+
+;; Emit the records in a fixed order for byte-exact comparisons.
+(def xa-cli-main () (!io !ffi !try)
+  (word-cases)
+  (byte-simd)
+  (saturating-simd)
+  (float-simd)
+  0)

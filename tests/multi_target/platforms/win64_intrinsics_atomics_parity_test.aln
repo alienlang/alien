@@ -1,0 +1,335 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compile the same hosted Alien probe to native Linux and stock Win64 COFF at each optimization level.
+;;; Windows runner precedence is WIN64_RUN, ALIEN_WINE, WINE, then wine.
+;;; WIN64_LINK takes OBJ EXE [EXTRA_OBJ...]. Defaults are win64-link, MinGW ld, then lld-link.
+;;; CLANG selects the XMM caller assembler. WINEPREFIX can select an existing Wine prefix.
+;;; Native and COFF checks always run. --no-skip requires the live checks too.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or exec-argv mingw-import-libs safe-override tally3-check tally3-skip-reason))
+
+(type Linker (fn (str str (list str)) (list str)))
+(struct Runner (tool str) (prefix (? str)) (private bool))
+
+;; Exact outputs from 64-bit word arithmetic, IEEE-754 bit patterns, and scalar lane calculations.
+(def- stock-oracle () -> str
+  (cat
+    "bits-zero (64 64 0 0 0 0 0 0 0)\n"
+    "bits-min (0 63 1 128 0 1 -1 4611686018427387904 1)\n"
+    "bits-max (1 0 63 18446744073709551487 9223372036854775808 0 0 13835058055282163711 18446744073709551614)\n"
+    "bits-ones (0 0 64 18446744073709551615 18446744073709551615 18446744073709551615 -1 18446744073709551615 18446744073709551615)\n"
+    "bits-pattern (7 0 32 17279655951921914625 9223372036854775808 0 0 9264364801463019255 163971058432973790)\n"
+    "bits-pattern-zero (7 0 32 17279655951921914625 81985529216486895 81985529216486895 81985529216486895 81985529216486895 81985529216486895)\n"
+    "bits-shift-13 (0 0 33 1239145715825564926 10904075385792765952 2241791814513313 -10007999171935 10904075385792774107 10416815930108785313)\n"
+    "bits-shift-32 (0 0 33 1239145715825564926 8526495043115024384 4275878552 -19088744 8526495047390902936 8526495047390902936)\n"
+    "bits-shift-64 (0 0 33 1239145715825564926 18364758544493064721 18364758544493064721 -81985529216486895 18364758544493064721 18364758544493064721)\n"
+    "bits-shift-neg1 (0 0 33 1239145715825564926 9223372036854775808 1 -1 18405751309101308168 18282773015276577827)\n"
+    "division-negative (-5 1 4611686018427387899 1)\n"
+    "division-both-negative (4 -3 0 18446744073709551597)\n"
+    "division-min (9223372036854775808 0 0 9223372036854775808)\n"
+    "division-max (3074457345618258602 1 3074457345618258602 1)\n"
+    "arithmetic-max (9223372036854775808 9223372036854775806 9223372036854775807 9223372036854775808 0 9223372036854775806 0 9223372036854775807 0)\n"
+    "arithmetic-min (-9223372036854775807 -9223372036854775809 -9223372036854775808 9223372036854775809 0 9223372036854775807 0 9223372036854775808 0)\n"
+    "arithmetic-u64 (36893488147419103230 0 340282366920938463426481119284349108225 18446744073709551614 1 0 0 1 18446744073709551614)\n"
+    "arithmetic-borrow (18446744073709551615 -18446744073709551615 0 18446744073709551615 0 1 1 0 0)\n"
+    "arithmetic-fixnum (1152921504606846977 1152921504606846973 2305843009213693950 1152921504606846977 0 1152921504606846973 0 2305843009213693950 0)\n"
+    "arithmetic-i128 (170141183460469231731687303715884105729 170141183460469231731687303715884105725 340282366920938463463374607431768211454 1 1 18446744073709551613 0 18446744073709551614 1)\n"
+    "atomic-packed8 (165 255 0 254 22 86 2779075493)\n"
+    "atomic-packed16 (42405 65535 0 65534 22 86 5481893)\n"
+    "atomic32 (4294967295 4294967295 4294967295 1 4294967294 2147483648 4294967295 1431655765 3579139413 3579139412)\n"
+    "atomic64 (9223372036854775807 9223372036854775807 -9223372036854775808 -9223372036854775808 9223372036854775807 -1 -2 6148914691236517204 -3074457345618258604 -3074457345618258608)\n"
+    "atomic-guards (2779096485 11936128518282651045 6510615555426900570)\n"
+    "simd-masks (33317 545 36931 20)\n"
+    "simd-swizzle (99 99 99 255 128 0 1 0 14 255 13 3 12 4 11 128 10 6 128 99)\n"
+    "simd-loop (7 6 8 5 9 4 10 3 11 2 12 1 13 0 14 255 15 254 16 253 17 252 18 251 19 250 20 249 21 248 22 247 23 246 24 245 25)\n"
+    "simd-saturating (-2147483648 2147483647 2147483647 2147483647 0 2147483647 2147483630 2147483647 2147483647)\n"
+    "simd-float ((1050253722 1065353216 1090519040 1056964608 2147483648 1073741824 1092616192 0 1092616192) 4629644121944883200 13860398191904219464)\n"))
+
+;; Keep commands bounded, including hung ACR processes and cold Wine initialization.
+(def- run ((argv (list str))) -> (list any) !exec
+  (exec-argv (append (list "timeout" "--kill-after=5s" "90s") argv)))
+
+;; Report captured diagnostics for compile, link, or execution failures.
+(def- command-ok ((label str) (r (list any))) -> bool !io
+  (or (fx= (nth 0 r) 0)
+      (progn
+        (print-err (cat label " exited " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r)))
+        nil)))
+
+;; Require the whole transcript, including its final newline.
+(def- output-ok ((label str) (r (list any)) (got str) (want str)) -> bool !io
+  (and (command-ok label r)
+       (or (equal got want)
+           (progn (print-err (cat label "\nExpected:\n" want "Actual:\n" got)) nil))))
+
+;; Wine services can retain the capture pipes after the requested program exits.
+(def- run-wine-exe ((exe str) (cmd (list str))) -> (list any) (!exec !fs-ro)
+  (let* ((out (cat exe ".stdout"))
+         (err (cat exe ".stderr"))
+         (r (run (append (list "/bin/sh" "-c" "out=$1; err=$2; shift 2; exec \"$@\" >\"$out\" 2>\"$err\""
+                           "sh" out err) cmd))))
+    (list (nth 0 r)
+          (if (sh/file-p out) (read-file out) "")
+          (cat (nth 2 r) (if (sh/file-p err) (read-file err) "")))))
+
+;; Keep actor settings fixed for every execution, including the Linux reference.
+(def- run-exe ((exe str) (wine (list str))) -> (list any) (!exec !fs-ro)
+  (let ((cmd (append (list "env" "--" "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_IO_URING=off")
+               (append wine (list exe)))))
+    (if (null wine) (run cmd) (run-wine-exe exe cmd))))
+
+;; Compile and check the stock object or the exact ACR refusal before looking at live prerequisites.
+(def- coff-check ((label str) (args (list str)) (obj str) (acr bool)) -> bool (!io !exec !fs-ro)
+  (let ((r (run (append args (list "--target" "win64" "--out-obj" obj)))))
+    (if acr
+      (or (and (fx= (nth 0 r) 1)
+               (s/contains (nth 2 r) "acr-coff: unsupported Windows user target: rt_ffi_")
+               (not (sh/file-p obj)))
+          (progn
+            (print-err (cat label " expected the ACR Windows runtime target refusal and no object; exit "
+                         (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r)))
+            nil))
+      (and (command-ok label r) (sh/file-p obj)))))
+
+;; Test live behavior after checking COFF output, even when the Linux or assembly prerequisite failed.
+(def- run-windows ((st (list i64)) (name str) (args (list str)) (base str) (link (? Linker))
+                   (runner (? Runner)) (want (? str)) (skip-reason (? str)) (extra (list str)))
+    -> (list i64) (!io !exec !fs-ro !try)
+  (let* ((label (cat "Win64 " name))
+         (obj (cat base ".obj"))
+         (exe (cat base ".exe"))
+         (coff-label (cat label " COFF compile"))
+         (ok (coff-check coff-label args obj nil))
+         (st1 (tally3-check st coff-label ok)))
+    (cond
+      ((not ok) st1)
+      (skip-reason (tally3-skip-reason st1 label skip-reason))
+      ((null want) st1)
+      ((null runner) (tally3-skip-reason st1 label "Win64 runner (WIN64_RUN, ALIEN_WINE, WINE or wine) not found"))
+      ((null link) (tally3-skip-reason st1 label "COFF linker and import libraries not found"))
+      ((not (command-ok (cat label " link") (run (funcall link obj exe extra)))) (tally3-check st1 label nil))
+      (t
+       (let ((r (run-live exe runner)))
+         (tally3-check st1 label (output-ok label r (s/replace-all (nth 1 r) "\r\n" "\n") want)))))))
+
+;; Require the fixed Linux oracle before comparing the actual Linux output with Wine.
+(def- parity ((st (list i64)) (dir str) (src str) (name str) (opt str) (oracle str) (acr bool)
+              (link (? Linker)) (runner (? Runner))) -> (list i64) (!io !exec !fs-ro !try)
+  (let* ((base (cat dir "/" name opt))
+         (args (append (list "build/alien" opt "--file" src) (if acr (list "--acr") nil)))
+         (c (run (append args (list "--bin" base))))
+         (label (cat "Linux " name " " opt))
+         (native (if (command-ok (cat label " compile") c)
+                   (let ((r (run-exe base nil)))
+                     (if (output-ok label r (nth 1 r) oracle) (nth 1 r) nil))
+                   nil))
+         (st1 (tally3-check st label (stringp native))))
+    (if acr
+      (let ((refusal (cat "Win64 ACR " opt " COFF rejects unsupported rt_ffi_ target")))
+        (tally3-check st1 refusal (coff-check refusal args (cat base ".obj") t)))
+      (run-windows st1 (cat name " " opt) args base link runner native nil nil))))
+
+;; Emit the COFF caller with unwind directives and separate sentinels for both halves.
+(def- xmm-asm () -> str
+  (cat
+    "# Microsoft x64 caller for the exported Alien vector callee.\n"
+    "# Preserve our caller's XMM values and reserve the 32-byte outgoing home area.\n"
+    ".text\n"
+    ".globl win64_xmm_check\n"
+    ".seh_proc win64_xmm_check\n"
+    "win64_xmm_check:\n"
+    "    subq $200, %rsp\n"
+    "    .seh_stackalloc 200\n"
+    "    .set slot,32\n"
+    "    .irp r,6,7,8,9,10,11,12,13,14,15\n"
+    "    movdqu %xmm\\r, slot(%rsp)\n"
+    "    .seh_savexmm %xmm\\r, slot\n"
+    "    .set slot,slot+16\n"
+    "    .endr\n"
+    "    .seh_endprologue\n"
+    "\n"
+    "    .set slot,0\n"
+    "    .irp r,6,7,8,9,10,11,12,13,14,15\n"
+    "    movdqu .Lpatterns+slot(%rip), %xmm\\r\n"
+    "    .set slot,slot+16\n"
+    "    .endr\n"
+    "    call win64_xmm_callee\n"
+    "\n"
+    "    # Bit 0 reports a bad result; bits 1..10 report changed registers.\n"
+    "    xorl %edx, %edx\n"
+    "    cmpq $17, %rax\n"
+    "    setne %dl\n"
+    "    .set slot,32\n"
+    "    .set mask,2\n"
+    "    .irp r,6,7,8,9,10,11,12,13,14,15\n"
+    "    pcmpeqb .Lpatterns+slot-32(%rip), %xmm\\r\n"
+    "    pmovmskb %xmm\\r, %eax\n"
+    "    cmpl $65535, %eax\n"
+    "    je 1f\n"
+    "    orl $mask, %edx\n"
+    "1:\n"
+    "    movdqu slot(%rsp), %xmm\\r\n"
+    "    .set slot,slot+16\n"
+    "    .set mask,mask*2\n"
+    "    .endr\n"
+    "    movl %edx, %eax\n"
+    "    addq $200, %rsp\n"
+    "    retq\n"
+    ".seh_endproc\n"
+    "\n"
+    "# Deliberately violate the nonvolatile-register contract inside the export.\n"
+    ".globl win64_xmm_trash\n"
+    "win64_xmm_trash:\n"
+    "    .irp r,6,7,8,9,10,11,12,13,14,15\n"
+    "    pxor %xmm\\r, %xmm\\r\n"
+    "    .endr\n"
+    "    retq\n"
+    "\n"
+    ".section .rdata,\"dr\"\n"
+    ".p2align 4\n"
+    ".Lpatterns:\n"
+    "    .set lane,6\n"
+    "    .rept 10\n"
+    "    .quad (0x0123456789abcdef ^ lane), (0xfedcba9876543210 ^ lane)\n"
+    "    .set lane,lane+1\n"
+    "    .endr\n"))
+
+;; Assemble the independent Win64 caller and clobber helper once for all optimization levels.
+(def- assemble-xmm ((dir str) (clang str) (shim str)) -> bool (!io !exec !fs-ro !fs)
+  (let ((asm (cat dir "/xmm.s")))
+    (write-file asm (xmm-asm))
+    (and (command-ok "Win64 XMM assemble" (run (list clang "--target=x86_64-pc-windows-msvc" "-c" asm "-o" shim)))
+         (sh/file-p shim))))
+
+;; Thread the pass/fail/skip tally through each optimization level.
+(def- check-options ((opts (list str)) (st (list i64)) (check (fn ((list i64) str) (list i64) (!io !exec !fs-ro !try))))
+    -> (list i64) (!io !exec !fs-ro !try)
+  (if (null opts) st (check-options (cdr opts) (funcall check st (car opts)) check)))
+
+;; Run the compile-only checks and use the same XMM shim at every level.
+(def- suite ((dir str) (link (? Linker)) (runner (? Runner)) (clang str)) -> (list i64) (!io !exec !fs-ro !fs !try)
+  (let* ((fixtures "tests/multi_target/fixtures/")
+         (stock (cat fixtures "win64_intrinsics_atomics_probe.aln"))
+         (actors (cat fixtures "win64_intrinsics_atomic_actors.aln"))
+         (xmm (cat fixtures "win64_intrinsics_xmm_probe.aln"))
+         (shim (cat dir "/xmm-shim.obj"))
+         (missing-clang (equal clang ""))
+         (assembled (and (not missing-clang) (assemble-xmm dir clang shim)))
+         (st0 (if missing-clang
+                (tally3-skip-reason (list 0 0 0) "Win64 XMM COFF assemble" "clang not found")
+                (tally3-check (list 0 0 0) "Win64 XMM COFF assemble" assembled)))
+         (oracle (stock-oracle))
+         (opts (list "-O0" "-O1" "-O2" "-Os"))
+         (st (check-options opts st0
+               (lambda (st opt) (parity st dir stock "stock" opt oracle nil link runner))))
+         (st1 (check-options (list "-O1" "-O2") st
+                (lambda (st opt)
+                  (parity st dir actors "ACR" opt "actor-counters (16384 16384 (15 406))\n" t link runner)))))
+    (check-options opts st1
+      (lambda (st opt)
+        (run-windows st (cat "xmm6-xmm15 " opt) (list "build/alien" opt "--file" xmm)
+          (cat dir "/xmm" opt) link runner (if assembled "xmm-preservation 0\n" nil)
+          (if missing-clang "XMM caller assembly requires clang" nil) (list shim))))))
+
+;; An explicitly configured executable must resolve before any fallback can be used.
+(def- select-tool ((overrides (list str)) (fallback str)) -> str (!exec !fs-ro !try)
+  (if (null overrides) (or (sh/which fallback) "")
+    (let* ((name (car overrides))
+           (value (sh/getenv name)))
+      (if (null value)
+        (select-tool (cdr overrides) fallback)
+        (or (safe-override value) (error (cat name " is not a usable executable: " value)))))))
+
+;; Use the wrapper interface, GNU PE flags, or lld-link flags with the installed import libraries.
+(def- select-linker () -> (? Linker) (!exec !fs-ro !try)
+  (let ((wrapper (select-tool (list "WIN64_LINK") "win64-link")))
+    (if (not (equal wrapper ""))
+      (lambda ((obj str) (exe str) (extra (list str))) (append (list wrapper obj exe) extra))
+      (let* ((ld (sh/which "x86_64-w64-mingw32-ld"))
+             (lld (sh/which "lld-link"))
+             (gcc (or (sh/which "x86_64-w64-mingw32-gcc") ""))
+             (libs (mingw-import-libs gcc (list "kernel32" "ws2_32" "bcrypt") nil)))
+        (cond
+          (ld
+           (lambda ((obj str) (exe str) (extra (list str)))
+             (append (list ld "-e" "main" "--subsystem" "console" "--stack" "8388608" "-o" exe obj)
+               (append extra (or libs (list "-lkernel32" "-lws2_32" "-lbcrypt"))))))
+          ;; Tool lookup may resolve the lld-link symlink to the generic lld driver.
+          ((and lld (or libs (not (equal (env-or "LIB" "") ""))))
+           (lambda ((obj str) (exe str) (extra (list str)))
+             (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                       "/stack:8388608" (cat "/out:" exe) obj)
+               (append extra (or libs (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib"))))))
+          (t nil))))))
+
+;; Resolve the server belonging to the selected runner before starting a private Wine instance.
+(def- wine-server ((runner str)) -> str (!exec !fs-ro !try)
+  (let* ((configured (sh/getenv "WINESERVER"))
+         (sibling (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")))
+    (if (null configured)
+      (or (safe-override sibling) (sh/which "wineserver") (error "wineserver required for a private WINEPREFIX"))
+      (select-tool (list "WINESERVER") "wineserver"))))
+
+;; Add Wine settings only when launching a linked executable through Wine.
+(def- run-live ((exe str) (runner Runner)) -> (list any) (!exec !fs-ro !try)
+  (let ((tool (runner-tool runner))
+        (prefix (runner-prefix runner)))
+    (run-exe exe
+      (if (null prefix) (list tool)
+        (append (list (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all")
+          (if (runner-private runner) (list (cat "WINESERVER=" (wine-server tool)) tool) (list tool)))))))
+
+;; Signal and reap only the server for this suite's private prefix, before removing the scratch directory.
+(def- stop-wine ((prefix str) (runner str)) (!io !exec !fs-ro !try)
+  (if (sh/dir-p prefix)
+    (let* ((cmd (list "env" "--" (cat "WINEPREFIX=" prefix) (wine-server runner)))
+           (killed (run (append cmd (list "-k"))))
+           ;; Wine returns 1 when no server is running for this prefix.
+           (kill-ok (or (fx= (nth 0 killed) 1) (command-ok "wineserver -k" killed)))
+           (wait-ok (command-ok "wineserver -w" (run (append cmd (list "-w"))))))
+      (if (and kill-ok wait-ok) nil (error "private wineserver cleanup failed")))
+    nil))
+
+;; A generic WIN64_RUN can also point directly at Wine or at a symlink to it.
+(def- wine-runner-p ((runner str)) -> bool (!fs-ro !exec)
+  (or (null (sh/getenv "WIN64_RUN"))
+      (not (null (member (sh/basename runner) (list "wine" "wine64"))))
+      (not (null (member (sh/basename (sh/realpath runner)) (list "wine" "wine64"))))))
+
+;; Resolve wineserver only after a successful link and clean up only a private Wine prefix.
+(def- suite-with-wine ((dir str) (link (? Linker)) (runner str) (clang str)) -> (list i64)
+    (!io !exec !fs-ro !fs !try)
+  (cond
+    ((equal runner "") (suite dir link nil clang))
+    ((not (wine-runner-p runner)) (suite dir link (make-runner runner nil nil) clang))
+    (t
+     (let* ((caller-prefix (env-or "WINEPREFIX" ""))
+            (private (equal caller-prefix ""))
+            (prefix (if private (cat dir "/wineprefix") caller-prefix)))
+       (unwind-protect (suite dir link (make-runner runner prefix private) clang)
+         (if private (stop-wine prefix runner) nil))))))
+
+;; Permit the inherited strict setting on hosted Linux CI when a live prerequisite is missing.
+(def- strict-skips ((link (? Linker)) (runner str)) -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+      (and (equal (sh/getenv "ALIEN_NO_SKIP") "1")
+           (not (and (equal (sh/getenv "CI") "true") (or (null link) (equal runner ""))
+                     (let ((r (run (list "uname" "-s"))))
+                       (and (fx= (nth 0 r) 0) (equal (nth 1 r) "Linux\n"))))))))
+
+;; Validate tool selection and keep required-check failures fatal in every environment.
+(def xa-cli-main () -> i64 (!io !exec !fs-ro !fs !try)
+  (let* ((link (select-linker))
+         (runner (select-tool (list "WIN64_RUN" "ALIEN_WINE" "WINE") "wine"))
+         (clang (select-tool (list "CLANG") "clang"))
+         (strict (strict-skips link runner))
+         (st (sh/with-temp-dir "alien-win64-intrinsics" (lambda (dir) (suite-with-wine dir link runner clang))))
+         (pass (nth 0 st))
+         (fail (nth 1 st))
+         (skip (nth 2 st))
+         (bad (or (fx> fail 0) (and strict (fx> skip 0))))
+         (status (cond (bad "FAILED") ((fx> skip 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+    (print (cat "Win64 intrinsics and atomics: " status " PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)))
+    (if (and strict (fx> skip 0)) (print-err "--no-skip or ALIEN_NO_SKIP=1 requires all checks to run") nil)
+    (if bad 1 0)))
