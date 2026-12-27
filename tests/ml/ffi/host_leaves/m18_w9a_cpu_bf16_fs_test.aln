@@ -1,12 +1,12 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/host_leaves/m18_w9a_cpu_bf16_fs_test.aln
 ;;; Certification suite for Wave 9A freestanding Typed Alien-S CPU BF16 + FFI leaves:
-;;;   - ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln (15 GLOBAL HIDDEN bf16ffi_as_* symbols)
+;;;   - ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln (14 GLOBAL HIDDEN bf16ffi_as_* symbols)
 ;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
 ;;; 0 w3_* symbols, 0 rt_prim_oob/ud2 traps, Mach-O64 LC_SEGMENT_64 nreloc == 0 + LC_SYMTAB exact
-;;; 15/15 N_PEXT census, ELF64 exact 15/15 GLOBAL HIDDEN census, --batch-w2 w9a & w1b, standalone
-;;; portable -O2 U AVX-512_BF16 15/15 compiled-ELF call-liveness probes, optional runtime artifact
-;;; .symtab/.dynsym/sidecar audit, 15/15 live-call audit (0 dead, 0 (void) discards), 15/15 direct
+;;; 14/14 N_PEXT census, ELF64 exact 14/14 GLOBAL HIDDEN census, --batch-w2 w9a & w1b, standalone
+;;; portable -O2 U AVX-512_BF16 14/14 compiled-ELF call-liveness probes, optional runtime artifact
+;;; .symtab/.dynsym/sidecar audit, 14/14 live-call audit (0 dead, 0 (void) discards), 14/14 direct
 ;;; Pure-Alien C-ABI driver, 4-rounding-mode + x87-vs-MXCSR Direct-A IEEE-754 parity under GCC
 ;;; SSP+fortify, Clang trapping-UBSan, Valgrind Memcheck (0 errors, 0 leaks), and #error checks.
 
@@ -21,10 +21,10 @@
 (def- chk! ((msg str) (ok bool)) -> bool
   (if ok t (error (cat "m18_w9a_cpu_bf16_fs_test FAIL: " msg))))
 
-;; Exact list of 15 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln.
+;; Exact list of 14 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln.
 (def- w9a-syms () -> (list str)
   (list "bf16ffi_as_work_range" "bf16ffi_as_ws_round_page" "bf16ffi_as_scratch_grow_cap"
-        "bf16ffi_as_hugepage_span" "bf16ffi_as_wpack_bf16_bytes" "bf16ffi_as_wp_decode_cap"
+        "bf16ffi_as_hugepage_span" "bf16ffi_as_wpack_bf16_bytes"
         "bf16ffi_as_hstu_rhs_nonfinite" "bf16ffi_as_pool_workers"
         "bf16ffi_as_pp_setup" "bf16ffi_as_pp_shard" "bf16ffi_as_pp_directa_plan"
         "bf16ffi_as_gemv_slice" "bf16ffi_as_gemv_dispatch_cap" "bf16ffi_as_wpb_gemm_plan"
@@ -207,7 +207,7 @@
       (assert-nm-und-live! tag (cdr syms) nm-und))))
 
 ;; Standalone compiled-ELF call-liveness probes (zero reliance on prebuilt alien-ml-rt):
-;; verifies portable -O2 (3/3) and AVX-512_BF16 (15/15) probes in tmp emit real ELF U call references.
+;; verifies portable -O2 (3/3) and AVX-512_BF16 (14/14) probes in tmp emit real ELF U call references.
 (def- audit-elf-union-liveness! ((tmp str) (all-syms (list str))) -> bool (!io !fs !fs-ro !exec)
   (let ((cc (or (sh/which "gcc") (sh/which "clang") (sh/which "cc")))
         (nm (sh/which "nm")))
@@ -221,7 +221,7 @@
                           "#include \"rt_common.h\""
                           "#include \"rt_cpu_bf16.h\""
                           "void *w9a_live_refs(void) {"
-                          "  static void *refs[10];"
+                          "  static void *refs[9];"
                           "  refs[0] = (void *)&rt_hstu_bf16_rhs_nonfinite;"
                           "  refs[1] = (void *)&rt_wpack_bf16_bytes;"
                           "  refs[2] = (void *)&rt_wp_hugepage_hint;"
@@ -230,9 +230,8 @@
                           "  refs[4] = (void *)&rt_cpu_bf16_gemv_pool_task;"
                           "  refs[5] = (void *)&rt_bf16_acquire_gemm_scratch;"
                           "  refs[6] = (void *)&rt_wp_bf16_gemm_epi;"
-                          "  refs[7] = (void *)&rt_wp_decode_cap;"
-                          "  refs[8] = (void *)&rt_cpu_bf16_gemv_dispatch;"
-                          "  refs[9] = (void *)&rt_bf16_ws_acquire;"
+                          "  refs[7] = (void *)&rt_cpu_bf16_gemv_dispatch;"
+                          "  refs[8] = (void *)&rt_bf16_ws_acquire;"
                           "#endif"
                           "  return refs;"
                           "}")
@@ -252,7 +251,7 @@
                (_na (chk! (cat "nm -u on AVX-512 probe failed: " (at na 2)) (fx= (at na 0) 0))))
           (assert-nm-und-live! "portable -O2 probe" (w9a-portable-syms) (at np 1))
           (assert-nm-und-live! "AVX-512_BF16 probe" all-syms (at na 1))
-          (print "[OK] Standalone ELF call-liveness verified: portable -O2 (3/3) + AVX-512_BF16 (15/15) -> 15/15 union live-called")
+          (print "[OK] Standalone ELF call-liveness verified: portable -O2 (3/3) + AVX-512_BF16 (14/14) -> 14/14 union live-called")
           t)))))
 
 ;; Audits one built runtime artifact (daemon or shared lib) when present: freshness, sidecar, .symtab/.dynsym (portable- or native-agnostic).
@@ -274,7 +273,7 @@
              (assert-present-no-leak! bin all-syms
                (collect-nm-syms (s/split-lines (at ra 1)) (map))
                (collect-nm-syms (s/split-lines (at rd 1)) (map)))
-             (print (cat "[OK] Fresh " bin ": all 15/15 W9A symbols locally present, 0/15 leaked dynsyms, .o SHA-256 verified"))
+             (print (cat "[OK] Fresh " bin ": all 14/14 W9A symbols locally present, 0/14 leaked dynsyms, .o SHA-256 verified"))
              t)))
         ((not (and (stringp nm) (stringp re)))
          (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
@@ -283,8 +282,8 @@
                 (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
                 (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
            (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
-           (print (cat "[OK] Fresh " bin ": 15/15 " (if is-so "LOCAL" "GLOBAL HIDDEN")
-                       " in .symtab, 0/15 in .dynsym, .o SHA-256 verified"))
+           (print (cat "[OK] Fresh " bin ": 14/14 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/14 in .dynsym, .o SHA-256 verified"))
            t))))))
 
 ;; Counts occurrences of needle in text lines excluding extern declarations.
@@ -313,14 +312,14 @@
                    ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
                    (t "ext/ml/build/libalien_ml_rt.so"))))
     (audit-header-liveness! all-syms hdr-lines)
-    (print "[OK] 15/15 bf16ffi_as_* exports verified live-called in ext/ml/rt_cpu_bf16.h (0 dead, 0 (void) discards)")
+    (print "[OK] 14/14 bf16ffi_as_* exports verified live-called in ext/ml/rt_cpu_bf16.h (0 dead, 0 (void) discards)")
     (audit-macho-symtab! m1 all-syms)
-    (print "[OK] Exact 15/15 Mach-O64 LC_SEGMENT_64 (nreloc=0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
+    (print "[OK] Exact 14/14 Mach-O64 LC_SEGMENT_64 (nreloc=0) + LC_SYMTAB census passed (0 UND, all N_PEXT)")
     (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
       (progn
         (audit-elf-obj-census! x1 all-syms t)
         (audit-elf-obj-census! a1 all-syms nil)
-        (print "[OK] Exact 15/15 ELF64 census passed (x86-64 + AArch64, 0 UND, 0 w3_*, 0 rt_prim_oob/ud2, all HIDDEN)"))
+        (print "[OK] Exact 14/14 ELF64 census passed (x86-64 + AArch64, 0 UND, 0 w3_*, 0 rt_prim_oob/ud2, all HIDDEN)"))
       (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
     (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac all-syms)
     (audit-rt-artifact! so t is-mac all-syms)
@@ -355,7 +354,7 @@
     (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w9a emits flag+.o; --batch-w2 w1b omits -DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES")
     t))
 
-;; Direct Pure-Alien C-ABI driver declarations for all 15/15 live W9A bf16ffi_as_* leaves.
+;; Direct Pure-Alien C-ABI driver declarations for all 14/14 live W9A bf16ffi_as_* leaves.
 (def- cabi-decls () -> str
   (string-join
     (list
@@ -366,7 +365,6 @@
       "(extern-c f-sc \"bf16ffi_as_scratch_grow_cap\" ((b i64)) -> i64)"
       "(extern-c f-hp \"bf16ffi_as_hugepage_span\" ((pa i64) (b i64) (pg i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c f-wb \"bf16ffi_as_wpack_bf16_bytes\" ((n i64) (k i64) (o c-ptr) (ol i64)) -> i64)"
-      "(extern-c f-dc \"bf16ffi_as_wp_decode_cap\" ((nt i64) (m i64) (w i64)) -> i64)"
       "(extern-c f-nf \"bf16ffi_as_hstu_rhs_nonfinite\" ((r c-ptr) (rl i64) (st i64) (rows i64) (d i64)) -> i64)"
       "(extern-c f-pw \"bf16ffi_as_pool_workers\" ((mt i64) (pn i64) (pm i64)) -> i64)"
       "(extern-c f-ps \"bf16ffi_as_pp_setup\" ((m i64) (n i64) (k i64) (ta i64) (nt i64) (mb i64) (o c-ptr) (ol i64)) -> i64)"
@@ -379,7 +377,7 @@
       "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W9A CABI FAIL: \" msg))))")
     "\n"))
 
-;; Direct Pure-Alien C-ABI tests exercising all 15/15 live W9A leaves.
+;; Direct Pure-Alien C-ABI tests exercising all 14/14 live W9A leaves.
 (def- cabi-tests-src () -> str
   (string-join
     (list
@@ -389,7 +387,6 @@
       "    (chk! \"scratch_grow_cap\" (and (fx= (f-sc 0) 4096) (fx= (f-sc 4096) 8192)))"
       "    (chk! \"hugepage_span\" (and (fx= (f-hp 4096 8388608 4096 rg 16) 1) (fx= (ffi-read-i64-fx rg 0) 4096) (fx= (ffi-read-i64-fx rg 8) 8388608)))"
       "    (chk! \"wpack_bf16_bytes\" (and (fx= (f-wb 64 128 rg 8) 1) (fx= (ffi-read-i64-fx rg 0) 16384)))"
-      "    (chk! \"wp_decode_cap\" (and (fx= (f-dc 8 1 4697254411347427328) 4) (fx= (f-dc 8 5 0) 8)))"
       "    (chk! \"work_range\" (and (fx= (f-wr 10 1 3 rg 16) 0) (fx= (ffi-read-i64-fx rg 0) 3) (fx= (ffi-read-i64-fx rg 8) 6)))"
       "    (ffi-write-i32 b1 0 1073758080)"
       "    (chk! \"hstu_rhs_nonfinite finite\" (fx= (f-nf b1 16 4 1 2) 0))"
@@ -405,7 +402,7 @@
       "    (chk! \"wpb_gemm_plan\" (and (fx= (f-wp 4 4096 4096 8 pl 72) 0) (fx= (ffi-read-i64-fx pl 32) 8)))"
       "    (chk! \"wpb_worker_range\" (and (fx= (f-ww 64 1 8 rg 16) 0) (fx= (ffi-read-i64-fx rg 0) 8) (fx= (ffi-read-i64-fx rg 8) 16)))"
       "    (c-free rg) (c-free pl) (c-free b1))"
-      "  (print \"[OK] Direct Pure-Alien C-ABI W9A leaves (15/15)\")"
+      "  (print \"[OK] Direct Pure-Alien C-ABI W9A leaves (14/14)\")"
       "  (print \"W9A_DIRECT_CABI_OK\") 0)")
     "\n"))
 
@@ -427,7 +424,7 @@
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9A_DIRECT_CABI_OK"))))
     t))
 
-;; C11 parity + adversarial harness part 1: externs, IEEE-754 decode_cap parity, and SWAR non-finite sweep.
+;; C11 parity + adversarial harness part 1: externs, sizing parity, and SWAR non-finite sweep.
 (def- c11-parity-part1 () -> str
   (string-join
     (list
@@ -451,7 +448,6 @@
       "extern int64_t bf16ffi_as_scratch_grow_cap(int64_t);"
       "extern int64_t bf16ffi_as_hugepage_span(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t bf16ffi_as_wpack_bf16_bytes(int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t bf16ffi_as_wp_decode_cap(int64_t, int64_t, int64_t);"
       "extern int64_t bf16ffi_as_work_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t bf16ffi_as_hstu_rhs_nonfinite(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t bf16ffi_as_pool_workers(int64_t, int64_t, int64_t);"
@@ -465,12 +461,6 @@
       "#if defined(__x86_64__) || defined(__SSE__)"
       "extern int64_t w9a_prod_fenv_rm(void);"
       "#endif"
-      "static int ref_decode_cap(int nt, int64_t m, double wb) {"
-      "  if (m > 4 || nt <= 1) return nt;"
-      "  double cap = wb / 262144.0;"
-      "  if (cap < 1.0) return 1;"
-      "  return cap < (double)nt ? (int)cap : nt;"
-      "}"
       "static void test_parity_core(void) {"
       "  /* Workspace & scratch rounding + unsigned overflow boundaries. */"
       "  assert(bf16ffi_as_ws_round_page(0) == 0 && bf16ffi_as_ws_round_page(1) == 4096);"
@@ -489,17 +479,6 @@
       "  assert(bf16ffi_as_wpack_bf16_bytes(33, 3, (uint8_t *)&wb_out, 8) == 1 && wb_out == 2 * 2 * 128);"
       "  assert(bf16ffi_as_wpack_bf16_bytes(0, 3, (uint8_t *)&wb_out, 8) == 0);"
       "  assert(bf16ffi_as_wpack_bf16_bytes(INT64_MAX, INT64_MAX, (uint8_t *)&wb_out, 8) == 0);"
-      "  /* Bit-exact IEEE-754 decode_cap across NaN/Inf/0/subnormals/exact boundaries. */"
-      "  double dvals[] = {0.0, -0.0, -1e9, DBL_TRUE_MIN, 262143.999999, 262144.0, 262144.0 * 1.99999,"
-      "                    262144.0 * 2.0, 262144.0 * 7.5, 262144.0 * 8.0, 1e30, 1e300, INFINITY, -INFINITY, NAN};"
-      "  for (size_t i = 0; i < sizeof(dvals) / sizeof(dvals[0]); ++i) {"
-      "    uint64_t u = 0; memcpy(&u, &dvals[i], 8);"
-      "    for (int nt = 1; nt <= 16; nt += 3) {"
-      "      for (int64_t m = 1; m <= 5; ++m) {"
-      "        assert(bf16ffi_as_wp_decode_cap(nt, m, (int64_t)u) == ref_decode_cap(nt, m, dvals[i]));"
-      "      }"
-      "    }"
-      "  }"
       "  /* SWAR 4x BF16 non-finite sweep across every length 0..67 and every bit pattern & lane. */"
       "  uint16_t nf_patterns[] = {0x7f80u, 0xff80u, 0x7fc0u, 0x7f81u, 0xff81u, 0xffffu};"
       "  uint16_t fin_patterns[] = {0x0000u, 0x8000u, 0x0001u, 0x8001u, 0x3f80u, 0x7f7fu, 0xff7fu};"
@@ -634,7 +613,6 @@
       "static void test_hostile_inputs(void) {"
       "  uint8_t b[128]; memset(b, 0, sizeof(b));"
       "  int64_t n1 = -1, imin = INT64_MIN, imax = INT64_MAX;"
-      "  assert(bf16ffi_as_wp_decode_cap((1LL << 40), 1, 0x4300000000000000LL) < 0);"
       "  assert(bf16ffi_as_wpb_gemm_plan(4, 64, 64, (1LL << 40), b, 72) < 0);"
       "  assert(bf16ffi_as_work_range(10, 0, 1, b, n1) < 0 && bf16ffi_as_work_range(10, 0, 1, NULL, 16) < 0 && bf16ffi_as_work_range(10, 1, 1, b, 16) < 0);"
       "  assert(bf16ffi_as_hugepage_span(4096, 8388608, 4096, b, n1) < 0 && bf16ffi_as_hugepage_span(4096, 8388608, 4096, NULL, 16) < 0);"
@@ -709,7 +687,7 @@
              (rr (sh/exec-cmd (list bin) "")))
         (chk! (cat "GCC SSP+fortify run failed: " (at rr 1) (at rr 2))
               (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W9A_C11_PARITY_OK")))
-        (print "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 W9A parity + prod rt_bf16_fenv_rm x87-vs-MXCSR + 15-leaf hostile harness passed")
+        (print "[OK] GCC -fstack-protector-all -D_FORTIFY_SOURCE=2 W9A parity + prod rt_bf16_fenv_rm x87-vs-MXCSR + 14-leaf hostile harness passed")
         (if (stringp vg)
           (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                        "--errors-for-leak-kinds=definite,indirect" bin) "")))

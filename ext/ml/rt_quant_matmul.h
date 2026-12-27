@@ -119,38 +119,12 @@ _Static_assert(sizeof(W4dQmPlan) == 48 && offsetof(W4dQmPlan, mk) == 0 && offset
 _Static_assert(DT_F32 == 0 && DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9, "QM RtDtype pin");
 
 #ifdef ALIEN_ML_HAVE_W4D_LEAVES
-extern int64_t w4d_qm_parse_mode(const uint8_t *s, int64_t len);
 extern int64_t w4d_qm_validate_op(const uint8_t *req, int64_t rlen, const uint8_t *slots, int64_t slen,
                                   uint8_t *out, int64_t olen);
 extern int64_t w4d_qm_lt_plan(int64_t m, int64_t n, int64_t k, int64_t aq_ptr, int64_t wq_ptr);
 extern int64_t w4d_qm_lru_pick(const uint8_t *stamps, int64_t slen, int64_t count);
 extern int64_t w4d_qm_align256(int64_t need);
 #endif
-
-/* Parses a QUANT_MATMUL mode token ("w8a16", "w8a8"/"w8a8_static", "w8a8_dyn"/"w8a8_dynamic"). */
-static inline bool rt_qm_parse_mode(const char *s, uint32_t *out_mode) {
-    if (!s || !out_mode) return false;
-#ifdef ALIEN_ML_HAVE_W4D_LEAVES
-    int64_t m = w4d_qm_parse_mode((const uint8_t *)s, (int64_t)strlen(s));
-    if (m < 0) return false;
-    *out_mode = (uint32_t)m;
-    return true;
-#else
-    if (strcmp(s, "w8a16") == 0) {
-        *out_mode = RT_QM_MODE_W8A16;
-        return true;
-    }
-    if (strcmp(s, "w8a8") == 0 || strcmp(s, "w8a8_static") == 0) {
-        *out_mode = RT_QM_MODE_W8A8_STATIC;
-        return true;
-    }
-    if (strcmp(s, "w8a8_dyn") == 0 || strcmp(s, "w8a8_dynamic") == 0) {
-        *out_mode = RT_QM_MODE_W8A8_DYNAMIC;
-        return true;
-    }
-    return false;
-#endif
-}
 
 /* Loads one F32, F16, or BF16 activation element from a CPU slot buffer as float. */
 static inline float rt_qm_load_act_cpu(const void *ptr, RtDtype dt, int64_t idx) {
@@ -219,6 +193,13 @@ static void rt_qm_lt_entry_destroy(struct RtCublasLt *lt, RtQmLtEntry *e) {
     memset(e, 0, sizeof(*e));
 }
 
+/* Frees the device scratch of one stream record. */
+static void rt_qm_free_ws(RtState *st, RtQmStreamWs *sw) {
+    if (sw->aq_buf) (void)rt_cuda_free_quiesced(st, sw->aq_buf);
+    if (sw->as_buf) (void)rt_cuda_free_quiesced(st, sw->as_buf);
+    if (sw->i32_buf) (void)rt_cuda_free_quiesced(st, sw->i32_buf);
+}
+
 /* Session CUDA teardown hook: frees cuBLASLt INT8 cache, per-stream scratch, and PTX module. */
 static void rt_quant_matmul_teardown(void *st_ptr) {
     RtState *st = (RtState *)st_ptr;
@@ -230,13 +211,7 @@ static void rt_quant_matmul_teardown(void *st_ptr) {
         }
     }
     bool cap_blocked = st->cu.is_capturing || st->cu.capture_stuck;
-    for (int i = 0; i < qs->n_sw; ++i) {
-        if (!cap_blocked) {
-            if (qs->sw[i].aq_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].aq_buf);
-            if (qs->sw[i].as_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].as_buf);
-            if (qs->sw[i].i32_buf) (void)rt_cuda_free_quiesced(st, qs->sw[i].i32_buf);
-        }
-    }
+    for (int i = 0; !cap_blocked && i < qs->n_sw; ++i) rt_qm_free_ws(st, &qs->sw[i]);
     if (qs->mod) {
         if (st->cu.loaded && !st->poisoned && !cap_blocked && st->cu.cuModuleUnload) {
             (void)st->cu.cuModuleUnload(qs->mod);
@@ -315,9 +290,7 @@ static RtQmStreamWs *rt_qm_stream_ws(RtState *st, RtQuantMatmulState *qs) {
         }
         int oldest = (int)w4d_qm_lru_pick((const uint8_t *)stamps, (int64_t)sizeof(stamps), qs->n_sw);
         sw = &qs->sw[oldest];
-        if (sw->aq_buf) (void)rt_cuda_free_quiesced(st, sw->aq_buf);
-        if (sw->as_buf) (void)rt_cuda_free_quiesced(st, sw->as_buf);
-        if (sw->i32_buf) (void)rt_cuda_free_quiesced(st, sw->i32_buf);
+        rt_qm_free_ws(st, sw);
     }
     memset(sw, 0, sizeof(*sw));
     sw->stream = stream;
@@ -358,6 +331,19 @@ static bool rt_qm_lt_ready(const struct RtCublasLt *lt) {
            lt->layout_create && lt->layout_destroy && lt->heuristic && lt->matmul && lt->pref;
 }
 
+/* Launches one kernel of the module and counts it. */
+static CUresult rt_qm_launch(RtState *st, CUfunction fn, uint64_t gx, uint64_t gy, unsigned bx, unsigned by,
+                             void **params) {
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)gx, (unsigned)gy, 1u, bx, by, 1u, 0u, st->cu.stream, params, NULL);
+    if (r == CUDA_SUCCESS) st->cuda_launches++;
+    return r;
+}
+
+/* Reports a failed launch. fmt takes the driver code. Runs after the launch frame is gone, to keep the stack small. */
+static inline bool rt_qm_launched(CUresult r, const char *fmt, char *errcode, char *errbuf, size_t errsz) {
+    return r == CUDA_SUCCESS || rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", fmt, (int)r);
+}
+
 /* Attempts cuBLASLt INT8 (CUBLAS_COMPUTE_32I) + qm_dequant_i32_bias on real CUDA hardware.
  * Skipped during capture and for unaligned pointers; returns 1 if dispatched, 0 to fall back to dp4a,
  * or -1 on a hard kernel/workspace error after dispatch setup. */
@@ -390,13 +376,8 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
     if (!hit) {
         int oi = (int)w4d_qm_lru_pick((const uint8_t *)lt_stamps, (int64_t)sizeof(lt_stamps), RT_QM_LT_CACHE);
         RtQmLtEntry *oldest = &qs->lt_cache[oi];
-        RtQmLtEntry fresh;
-        memset(&fresh, 0, sizeof(fresh));
-        fresh.m = m;
-        fresh.n = n;
-        fresh.k = k;
-        int32_t ta = CUBLAS_OP_T;
-        int32_t tb = CUBLAS_OP_N;
+        RtQmLtEntry fresh = {.m = m, .n = n, .k = k};
+        int32_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
         cublasStatus_t cst = lt->op_create(&fresh.op, CUBLAS_COMPUTE_32I, CUDA_R_32I);
         if (cst == CUBLAS_STATUS_SUCCESS) cst = lt->op_set(fresh.op, RT_LT_DESC_TRANSA, &ta, sizeof(ta));
         if (cst == CUBLAS_STATUS_SUCCESS) cst = lt->op_set(fresh.op, RT_LT_DESC_TRANSB, &tb, sizeof(tb));
@@ -449,21 +430,14 @@ static int rt_qm_try_cublaslt_w8a8(RtState *st, RtQuantMatmulState *qs,
     if (cst != CUBLAS_STATUS_SUCCESS) return 0; /* Fall back cleanly to dp4a PTX kernel. */
     st->cublas_calls++;
 
-    uint32_t um = (uint32_t)m;
-    uint32_t un = (uint32_t)n;
     if (dq_gx == 0u || dq_gx > 0x7fffffffULL) {
         rt_op_errf(errcode, errbuf, errsz, "ERR_INVALID_ARG", "QUANT_MATMUL dequant grid overflow");
         return -1;
     }
+    uint32_t um = (uint32_t)m, un = (uint32_t)n;
     void *params[] = { &sw->i32_buf, &as_ptr, &ws_ptr, &bias_ptr, &out_ptr, &um, &un, &as_len, &out_dt };
-    CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DEQUANT], (unsigned)dq_gx, 1u, 1u, 256u, 1u, 1u, 0u,
-                                       st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dequant launch failed: %d", (int)r);
-        return -1;
-    }
-    st->cuda_launches++;
-    return 1;
+    CUresult r = rt_qm_launch(st, qs->fn[RT_QM_FN_DEQUANT], dq_gx, 1u, 256u, 1u, params);
+    return rt_qm_launched(r, "QUANT_MATMUL dequant launch failed: %d", errcode, errbuf, errsz) ? 1 : -1;
 }
 
 /* Dynamically quantizes CPU float activations A[M,K] per-row to int8 [-127,127] and F32 scales[M]. */
@@ -531,21 +505,14 @@ static bool rt_qm_exec_cpu(uint32_t mode, const RtSlot *sa, const RtSlot *sw,
         return true;
     }
 
+    const int8_t *a_i8 = (const int8_t *)sa->host_ptr;
+    const float *a_scale = sas ? (const float *)sas->host_ptr : NULL;
     int8_t *dyn_aq = NULL;
     float *dyn_as = NULL;
-    const int8_t *a_i8 = NULL;
-    const float *a_scale = NULL;
-    int64_t as_len = 0;
-
-    if (mode == RT_QM_MODE_W8A8_STATIC) {
-        a_i8 = (const int8_t *)sa->host_ptr;
-        a_scale = (const float *)sas->host_ptr;
-        as_len = sas->numel;
-    } else {
-        size_t mk_bytes = (size_t)(m * k);
-        size_t m_bytes = (size_t)m * sizeof(float);
-        dyn_aq = (int8_t *)malloc(mk_bytes ? mk_bytes : 1u);
-        dyn_as = (float *)malloc(m_bytes ? m_bytes : 1u);
+    const int64_t as_len = sas ? sas->numel : m;
+    if (mode == RT_QM_MODE_W8A8_DYNAMIC) {
+        dyn_aq = (int8_t *)malloc((size_t)(m * k));
+        dyn_as = (float *)malloc((size_t)m * sizeof(float));
         if (!dyn_aq || !dyn_as) {
             free(dyn_aq);
             free(dyn_as);
@@ -554,7 +521,6 @@ static bool rt_qm_exec_cpu(uint32_t mode, const RtSlot *sa, const RtSlot *sw,
         rt_qm_dyn_quant_cpu(sa, dyn_aq, dyn_as, m, k);
         a_i8 = dyn_aq;
         a_scale = dyn_as;
-        as_len = m;
     }
 
     for (int64_t row = 0; row < m; ++row) {
@@ -577,63 +543,36 @@ static bool rt_qm_exec_cpu(uint32_t mode, const RtSlot *sa, const RtSlot *sw,
     return true;
 }
 
-/* CUDA SM80 PTX + optional cuBLASLt INT8 execution for W8A16, W8A8_STATIC, and W8A8_DYNAMIC. */
-static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *sw_ws,
-                            uint32_t mode, const RtSlot *sa, const RtSlot *sw,
-                            const RtSlot *sws, const RtSlot *sas, const RtSlot *sbias,
-                            const RtSlot *out, int64_t m, int64_t n, int64_t k,
-                            const W4dQmPlan *pl, char *errcode, char *errbuf, size_t errsz) {
-    uint32_t um = (uint32_t)m;
-    uint32_t un = (uint32_t)n;
-    uint32_t uk = (uint32_t)k;
-    uint32_t a_dt = (uint32_t)sa->dtype;
-    uint32_t out_dt = (uint32_t)out->dtype;
+/* CUDA SM80 PTX + optional cuBLASLt INT8 execution for W8A16, W8A8_STATIC, and W8A8_DYNAMIC. Each launch keeps its
+ * device addresses in its own scope, so that they can share stack slots. */
+static bool rt_qm_exec_cuda(RtState *st, RtQuantMatmulState *qs, RtQmStreamWs *sw_ws, uint32_t mode, const RtSlot *sa,
+                            const RtSlot *sw, const RtSlot *sws, const RtSlot *sas, const RtSlot *sbias, const RtSlot *out,
+                            int64_t m, int64_t n, int64_t k, const W4dQmPlan *pl, char *errcode, char *errbuf, size_t errsz) {
+    uint32_t um = (uint32_t)m, un = (uint32_t)n, uk = (uint32_t)k;
+    uint32_t a_dt = (uint32_t)sa->dtype, out_dt = (uint32_t)out->dtype;
     CUdeviceptr bias_ptr = sbias ? sbias->dev_ptr : 0;
-    unsigned gx = (unsigned)pl->gx;
-    unsigned gy = (unsigned)pl->gy;
-
     if (mode == RT_QM_MODE_W8A16) {
         CUdeviceptr pa = sa->dev_ptr, pw = sw->dev_ptr, pws = sws->dev_ptr, pout = out->dev_ptr;
         void *params[] = { &pa, &pw, &pws, &bias_ptr, &pout, &um, &un, &uk, &a_dt, &out_dt };
-        CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_W8A16], gx, gy, 1u, 16u, 16u, 1u, 0u,
-                                           st->cu.stream, params, NULL);
-        if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL w8a16 launch failed: %d", (int)r);
-        st->cuda_launches++;
-        return true;
+        CUresult r = rt_qm_launch(st, qs->fn[RT_QM_FN_W8A16], pl->gx, pl->gy, 16u, 16u, params);
+        return rt_qm_launched(r, "QUANT_MATMUL w8a16 launch failed: %d", errcode, errbuf, errsz);
     }
-
-    CUdeviceptr aq_ptr = 0;
-    CUdeviceptr as_ptr = 0;
-    uint32_t as_len = 0;
-
-    if (mode == RT_QM_MODE_W8A8_STATIC) {
-        aq_ptr = sa->dev_ptr;
-        as_ptr = sas->dev_ptr;
-        as_len = (uint32_t)sas->numel;
-    } else {
-        CUdeviceptr pa = sa->dev_ptr;
-        void *dq_params[] = { &pa, &sw_ws->aq_buf, &sw_ws->as_buf, &um, &uk, &a_dt };
-        CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_DYN_QUANT], um, 1u, 1u, 256u, 1u, 1u, 0u,
-                                           st->cu.stream, dq_params, NULL);
-        if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL dyn_quant launch failed: %d", (int)r);
-        st->cuda_launches++;
+    CUdeviceptr aq_ptr = sa->dev_ptr, as_ptr = sas ? sas->dev_ptr : 0;
+    uint32_t as_len = sas ? (uint32_t)sas->numel : um;
+    if (mode == RT_QM_MODE_W8A8_DYNAMIC) {
+        void *params[] = { &aq_ptr, &sw_ws->aq_buf, &sw_ws->as_buf, &um, &uk, &a_dt };
+        CUresult r = rt_qm_launch(st, qs->fn[RT_QM_FN_DYN_QUANT], um, 1u, 256u, 1u, params);
+        if (!rt_qm_launched(r, "QUANT_MATMUL dyn_quant launch failed: %d", errcode, errbuf, errsz)) return false;
         aq_ptr = sw_ws->aq_buf;
         as_ptr = sw_ws->as_buf;
-        as_len = um;
     }
-
-    int lt_res = rt_qm_try_cublaslt_w8a8(st, qs, aq_ptr, sw->dev_ptr, as_ptr, sws->dev_ptr,
-                                         bias_ptr, out->dev_ptr, (int)m, (int)n, (int)k, as_len, out_dt, pl->dq_gx,
-                                         errcode, errbuf, errsz);
+    int lt_res = rt_qm_try_cublaslt_w8a8(st, qs, aq_ptr, sw->dev_ptr, as_ptr, sws->dev_ptr, bias_ptr, out->dev_ptr,
+                                         (int)m, (int)n, (int)k, as_len, out_dt, pl->dq_gx, errcode, errbuf, errsz);
     if (lt_res != 0) return lt_res > 0;
-
     CUdeviceptr pw = sw->dev_ptr, pws = sws->dev_ptr, pout = out->dev_ptr;
     void *params[] = { &aq_ptr, &pw, &as_ptr, &pws, &bias_ptr, &pout, &um, &un, &uk, &as_len, &out_dt };
-    CUresult r = st->cu.cuLaunchKernel(qs->fn[RT_QM_FN_W8A8_DP4A], gx, gy, 1u, 16u, 16u, 1u, 0u,
-                                       st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return rt_op_errf(errcode, errbuf, errsz, "ERR_CUDA", "QUANT_MATMUL w8a8 dp4a launch failed: %d", (int)r);
-    st->cuda_launches++;
-    return true;
+    CUresult r = rt_qm_launch(st, qs->fn[RT_QM_FN_W8A8_DP4A], pl->gx, pl->gy, 16u, 16u, params);
+    return rt_qm_launched(r, "QUANT_MATMUL w8a8 dp4a launch failed: %d", errcode, errbuf, errsz);
 }
 #endif
 
@@ -678,31 +617,26 @@ static bool rt_op_quant_matmul(RtState *st, uint32_t mode,
                                      (const uint8_t *)sm, (int64_t)sizeof(sm),
                                      (uint8_t *)&pl, (int64_t)sizeof(pl));
     if (vrc != 0) {
-        static const char *const qm_err_codes[13] = {
-            "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_STALE_HANDLE",
-            "ERR_INVALID_ARG", "ERR_INVALID_ARG", "ERR_SHAPE", "ERR_SHAPE",
-            "ERR_SHAPE", "ERR_DTYPE", "ERR_INVALID_ARG", "ERR_DTYPE", "ERR_SHAPE"
-        };
-        static const char *const qm_err_msgs[13] = {
-            "QUANT_MATMUL unknown mode",
-            "QUANT_MATMUL dims out of range",
-            "QUANT_MATMUL dimension product overflow",
-            "QUANT_MATMUL missing required input handle",
-            "QUANT_MATMUL operand cannot be mmap, kv_pool, or Metal tensor",
-            "QUANT_MATMUL operand backend mismatch",
-            "QUANT_MATMUL W must be u8[N*K]",
-            "QUANT_MATMUL w_scale must be f32[N]",
-            "QUANT_MATMUL bias must be f32[N]",
-            "QUANT_MATMUL A dtype or shape mismatch",
-            "QUANT_MATMUL mode does not accept a_scale",
-            "QUANT_MATMUL unsupported out_dtype for mode",
-            "QUANT_MATMUL a_scale must be f32[M] or f32[1]"
+        static const struct { const char *code, *msg; } qm_err[13] = {
+            {"ERR_INVALID_ARG", "QUANT_MATMUL unknown mode"},
+            {"ERR_INVALID_ARG", "QUANT_MATMUL dims out of range"},
+            {"ERR_INVALID_ARG", "QUANT_MATMUL dimension product overflow"},
+            {"ERR_STALE_HANDLE", "QUANT_MATMUL missing required input handle"},
+            {"ERR_INVALID_ARG", "QUANT_MATMUL operand cannot be mmap, kv_pool, or Metal tensor"},
+            {"ERR_INVALID_ARG", "QUANT_MATMUL operand backend mismatch"},
+            {"ERR_SHAPE", "QUANT_MATMUL W must be u8[N*K]"},
+            {"ERR_SHAPE", "QUANT_MATMUL w_scale must be f32[N]"},
+            {"ERR_SHAPE", "QUANT_MATMUL bias must be f32[N]"},
+            {"ERR_DTYPE", "QUANT_MATMUL A dtype or shape mismatch"},
+            {"ERR_INVALID_ARG", "QUANT_MATMUL mode does not accept a_scale"},
+            {"ERR_DTYPE", "QUANT_MATMUL unsupported out_dtype for mode"},
+            {"ERR_SHAPE", "QUANT_MATMUL a_scale must be f32[M] or f32[1]"}
         };
         int idx = (vrc <= -1 && vrc >= -13) ? (int)(-vrc - 1) : 0;
-        return rt_op_errf(errcode, errbuf, errsz, qm_err_codes[idx],
+        return rt_op_errf(errcode, errbuf, errsz, qm_err[idx].code,
                           "%s (M=%" PRId64 " N=%" PRId64 " K=%" PRId64 " out_dt=%d A:%d[%" PRId64 "] W:%d[%" PRId64
                           "] ws:%d[%" PRId64 "] as:%d[%" PRId64 "] b:%d[%" PRId64 "])",
-                          qm_err_msgs[idx], m, n, k, (int)out_dtype,
+                          qm_err[idx].msg, m, n, k, (int)out_dtype,
                           sa ? (int)sa->dtype : -1, sa ? sa->numel : -1,
                           sw ? (int)sw->dtype : -1, sw ? sw->numel : -1,
                           sws ? (int)sws->dtype : -1, sws ? sws->numel : -1,

@@ -135,6 +135,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   emergency fence, and a device submission naming no real ticket fails closed instead of handing
   back an unbacked token. The differential suite covers 19,057 boundary and fuzz cases and kills
   twelve planted mutations, but no live KVM kernel boot was run on this host.
+- **Packed CPU GEMM and quant dispatch cleanup:** f32 and bf16 weight packs share one set of AVX-512 register blocks, one
+  plan layout and one driver (`ext/ml/rt_cpu_bf16.h`). Each format keeps its own Alien-S planner. QUANT_MATMUL and the Q3
+  BF16 MoE verbs each launch from one place. Results are bit-identical. Packed products up to 4x4x4 take 6% to 45% less
+  time, and Clang builds no longer spill registers in the 12-row bf16 block. A new trace test compares every driver call
+  with the previous C and fails each load, lookup, launch, allocation, fill, synchronize and cuBLASLt setup call in turn.
+  Module unload, device free and cuBLASLt destroy calls are recorded but not made to fail.
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that
