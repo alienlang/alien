@@ -428,4 +428,122 @@
             (if (and (>= op 10) (<= op 14))
               (set! rc (call-leaf w4b_hstup_plan_pipe op req out)))))
         (if (= rc 0) (field-put! W4bHstupPlan pad out 0 0))
-        (return rc)))))
+        (return rc)))
+
+    ;; Verb contract (24 bytes, RtVfVerb) and one queued driver call (40 bytes, RtVfStep) of ext/ml/rt_cuda_rl.h. lo and hi name
+    ;; the kernel parameters by 4-byte call-frame word, one byte each from the low end. fn -1 sets gy words at lo to gx, and fn -2
+    ;; copies gy bytes (both 64-bit with gz) from hi to lo.
+    (struct-layout W4bHstupVerb (meta u64) (lo u64) (hi u64))
+    (struct-layout W4bHstupStep (lo u64) (hi u64) (fn i32) (gx u32) (gy u32) (gz u32) (bx u32) (smem u32))
+
+    ;; Classifies a verb and stores its contract: argument count, tensor count, trailing dtype count and argument kinds (one
+    ;; digit each from the low end, RT_VF_* in ext/ml/rt_cuda_rl.h). Verbs compare as their first and last 8 bytes, then the
+    ;; middle ones. Returns the op, or -1 for an unknown verb.
+    (def w4b_hstup_verb ((v (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len v)) (id i64 -1) (meta i64 0) (lo i64 0) (hi i64 0) (a i64 0) (b i64 0) (c i64 0) (d i64 0))
+        (if (or (slice-null? v) (slice-null? out) (< (len out) (sizeof W4bHstupVerb)) (< n 13) (> n 26)) (return -1))
+        (set! a (load-u64 v 0))
+        (set! b (load-u64 v (- n 8)))
+        (if (> n 16) (set! c (load-u64 v 8)))
+        (if (> n 24) (set! d (load-u64 v 16)))
+        (cond
+          ((= n 20)
+           (cond
+             ((and (= b 0x3231355f45475245) (= c 0x454752454d5f4b50) (= a 0x4f545f5055545348)) ;; HSTUP_TOPK_MERGE_512
+              (set! id 8) (set! meta 0x40007) (set! lo 0x4441111))
+             ((and (= b 0x5253435f4542545f) (= c 0x4542545f52454854) (= a 0x41475f5055545348)) ;; HSTUP_GATHER_TBE_CSR
+              (set! id 10) (set! meta 0x40008) (set! lo 0x44441111))
+             ((and (= b 0x5441434e4f435f4b) (= c 0x4f435f4b4e415245) (= a 0x52505f5055545348)) ;; HSTUP_PRERANK_CONCAT
+              (set! id 11) (set! meta 0x50009) (set! lo 0x444411111))))
+          ((= n 15)
+           (cond
+             ((and (= b 0x4d524f4e52455941) (= a 0x414c5f5055545348)) ;; HSTUP_LAYERNORM
+              (set! id 1) (set! meta 0x100040008) (set! lo 0x8441111))
+             ((and (= b 0x4e5454415f444e41) (= a 0x41435f5055545348)) ;; HSTUP_CAND_ATTN
+              (set! id 4) (set! meta 0x1000a0014) (set! lo 0x4444441111111111) (set! hi 0x584))))
+          ((= n 17)
+           (cond
+             ((and (= b 0x4e5454415f584946) (= c 0x5454415f58494645) (= a 0x52505f5055545348)) ;; HSTUP_PREFIX_ATTN
+              (set! id 3) (set! meta 0x10007000e) (set! lo 0x8444441111111))
+             ((and (= b 0x3233465f44315f4b) (= c 0x33465f44315f4b50) (= a 0x4f545f5055545348)) ;; HSTUP_TOPK_1D_F32
+              (set! id 9) (set! meta 0x30005) (set! lo 0x44111))))
+          ((= n 16)
+           (cond
+             ((and (= b 0x444145485f45524f) (= a 0x43535f5055545348)) ;; HSTUP_SCORE_HEAD
+              (set! id 7) (set! meta 0x100050009) (set! lo 0x84412111))
+             ((and (= b 0x45474e41525f5950) (= a 0x4f435f5055545348)) ;; HSTUP_COPY_RANGE
+              (set! id 14) (set! meta 0x20005) (set! lo 0x77171))))
+          ((= n 13)
+           (cond
+             ((and (= b 0x455241504552505f) (= a 0x52505f5055545348)) ;; HSTUP_PREPARE
+              (set! id 0) (set! meta 0x0))))
+          ((= n 26)
+           (cond
+             ((and (= b 0x4b5156555f54494c) (= c 0x5f554c49535f5341) (= d 0x56555f54494c5053) (= a 0x49425f5055545348)) ;; HSTUP_BIAS_SILU_SPLIT_UVQK
+              (set! id 2) (set! meta 0x10006000a) (set! lo 0x444111111))))
+          ((= n 18)
+           (cond
+             ((and (= b 0x455441475f4e4c5f) (= c 0x41475f4e4c5f5453) (= a 0x4f505f5055545348)) ;; HSTUP_POST_LN_GATE
+              (set! id 5) (set! meta 0x10005000a) (set! lo 0x844411111))))
+          ((= n 14)
+           (cond
+             ((and (= b 0x534149425f534552) (= a 0x45525f5055545348)) ;; HSTUP_RES_BIAS
+              (set! id 6) (set! meta 0x100040007) (set! lo 0x441111))))
+          ((= n 19)
+           (cond
+             ((and (= b 0x3233465f554c4953) (= c 0x5f554c49535f5341) (= a 0x49425f5055545348)) ;; HSTUP_BIAS_SILU_F32
+              (set! id 12) (set! meta 0x30005) (set! lo 0x44111))))
+          ((= n 21)
+           (cond
+             ((and (= b 0x424d455f444e4143) (= c 0x4e41435f52454854) (= a 0x41475f5055545348)) ;; HSTUP_GATHER_CAND_EMB
+              (set! id 13) (set! meta 0x20005000a) (set! lo 0x44411111)))))
+        (if (< id 0) (return -1))
+        (field-put! W4bHstupVerb meta out 0 meta) (field-put! W4bHstupVerb lo out 0 lo) (field-put! W4bHstupVerb hi out 0 hi)
+        (return id)))
+
+    ;; Queues launch k of kernel fn on the planned grid.
+    (def- w4b_hstup_step_plan ((out (slice u8 mut)) (k i64) (fn i64) (lo i64) (hi i64)) -> i64
+      (slice-sub q out (+ 80 (* k 40)) 40)
+      (field-put! W4bHstupStep lo q 0 lo) (field-put! W4bHstupStep hi q 0 hi) (field-put! W4bHstupStep fn q 0 fn)
+      (field-put! W4bHstupStep gx q 0 (field-get W4bHstupPlan gx out 0))
+      (field-put! W4bHstupStep gy q 0 (field-get W4bHstupPlan gy out 0))
+      (field-put! W4bHstupStep gz q 0 (field-get W4bHstupPlan gz out 0))
+      (field-put! W4bHstupStep bx q 0 (field-get W4bHstupPlan bx out 0))
+      (field-put! W4bHstupStep smem q 0 (field-get W4bHstupPlan smem out 0))
+      (put-u64! out 72 (+ k 1))
+      (return 0))
+
+    ;; Plans the op held in req and queues its driver calls. out holds the plan, the attention scale that C fills in, the call
+    ;; count and 2 calls, and is the tail of the call frame that starts with req. Returns the w4b_hstup_plan_op code.
+    (def w4b_hstup_run ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (< (len out) 160)) (return -1))
+      (put-u64! out 72 0)
+      (slice-sub plan out 0 64)
+      (let ((rc i64 (call-leaf w4b_hstup_plan_op req plan)))
+        (if (!= rc 0) (return rc)))
+      (let ((op i64 (field-get W4bHstupReq op req 0)) (fn i64 (field-get W4bHstupPlan fn_id out 0))
+            (bf i64 (if (= (field-get W4bHstupReq dt0 req 0) 8) 1 0)) (lo i64 0) (hi i64 0))
+        (cond
+          ((= op 1) (set! lo 0x306043e32261a))
+          ((= op 2) (set! lo 0x604564a3e32261a) (set! hi 0x8))
+          ((= op 3) (set! lo 0x462564a3e32261a) (set! hi (if (!= bf 0) 0x39c0c0a06 0x39c0c0a0806)))
+          ((= op 4)
+           (call-leaf w4b_hstup_step_plan out 0 fn 0x47a6e62564a3e1a (if (!= bf 0) 0x129c100e0c0806 0x129c100e0c0a0806))
+           (call-leaf w4b_hstup_step_plan out 1 (field-get W4bHstupPlan fn_id2 out 0) 0x4866e6232261a7a 0x39c120e0c0a08)
+           (put-u64! out 140 (bit-or (field-get W4bHstupReq p0 req 0) (shl (field-get W4bHstupReq p2 req 0) 32))) ;; gx, gy
+           (field-put! W4bHstupStep gz out 120 1) (field-put! W4bHstupStep bx out 120 32) (field-put! W4bHstupStep smem out 120 0)
+           (return 0))
+          ((= op 5) (set! lo 0x806044a3e32261a) (set! hi 0x3))
+          ((= op 6) (set! lo 0x6043e32261a))
+          ((= op 7) (set! lo 0x306044a3e32261a))
+          ((= op 8) (set! lo 0x806043e32261a))
+          ((= op 9) (set! lo 0x60432261a))
+          ((= op 10) (set! lo 0xa0806043e32261a))
+          ((= op 11) (set! lo 0x806044a3e32261a) (set! hi 0xa))
+          ((= op 12) (set! lo 0x60432261a))
+          ((= op 13) (set! lo 0x806044a3e32261a) (set! hi 0x93))
+          (else
+           (call-leaf w4b_hstup_step_plan out 0 -2 (field-get W4bHstupPlan dst_ptr out 0) (field-get W4bHstupPlan src_ptr out 0))
+           (put-u64! out 104 (field-get W4bHstupPlan copy_bytes out 0)) ;; gy, gz
+           (return 0)))
+        (return (call-leaf w4b_hstup_step_plan out 0 fn lo hi))))))

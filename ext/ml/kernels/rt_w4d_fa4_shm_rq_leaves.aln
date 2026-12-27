@@ -693,4 +693,90 @@
                 (gy i64 (field-get W4dRqPlan gy out 0)))
             (if (or (= gx 0) (or (u> gx 2147483647) (or (= gy 0) (u> gy 65535)))) (return -1))))
         (return rc)))
+
+    ;; Verb contract (24 bytes, RtVfVerb) and queued driver call (40 bytes, RtVfStep) of ext/ml/rt_cuda_rl.h. lo and hi name the
+    ;; kernel parameters by 4-byte call-frame word, one byte each from the low end. fn -1 sets gy words at lo to gx.
+    (struct-layout W4dRqVerb (meta u64) (lo u64) (hi u64))
+    (struct-layout W4dRqStep (lo u64) (hi u64) (fn i32) (gx u32) (gy u32) (gz u32) (bx u32) (smem u32))
+
+    ;; Classifies an RQ verb and stores its contract: argument count, tensor count and argument kinds (one digit each from the
+    ;; low end, RT_VF_* in ext/ml/rt_cuda_rl.h). Verbs compare as their first and last 8 bytes, then the middle ones.
+    ;; Returns the op, or -1 for an unknown verb.
+    (def w4d_rq_verb ((v (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len v)) (id i64 -1) (meta i64 0) (lo i64 0) (hi i64 0) (a i64 0) (b i64 0) (c i64 0))
+        (if (or (slice-null? v) (slice-null? out) (< (len out) (sizeof W4dRqVerb)) (< n 14) (> n 20)) (return -1))
+        (set! a (load-u64 v 0))
+        (set! b (load-u64 v (- n 8)))
+        (if (> n 16) (set! c (load-u64 v 8)))
+        (cond
+          ((= n 16)
+           (cond
+             ((and (= b 0x363146425f544341) (= a 0x5f534149425f5152)) ;; RQ_BIAS_ACT_BF16
+              (set! id 1) (set! meta 0x40007) (set! lo 0x4441221))
+             ((and (= b 0x544e4155515f4d52) (= a 0x4f4e534d525f5152)) ;; RQ_RMSNORM_QUANT
+              (set! id 3) (set! meta 0x7000a) (set! lo 0x8442222121))
+             ((and (= b 0x363146425f444152) (= a 0x475f45534d5f5152)) ;; RQ_MSE_GRAD_BF16
+              (set! id 8) (set! meta 0x30005) (set! lo 0x86111))))
+          ((= n 17)
+           (cond
+             ((and (= b 0x363146425f4d465f) (= c 0x3146425f4d465f47) (= a 0x4e4f4b55575f5152)) ;; RQ_WUKONG_FM_BF16
+              (set! id 4) (set! meta 0x30007) (set! lo 0x4444111))
+             ((and (= b 0x363146425f4e5454) (= c 0x3146425f4e545441) (= a 0x5f555453485f5152)) ;; RQ_HSTU_ATTN_BF16
+              (set! id 5) (set! meta 0x40008) (set! lo 0x44441111))))
+          ((= n 20)
+           (cond
+             ((and (= b 0x38535f544e415551) (= c 0x4e4155515f544341) (= a 0x5f534149425f5152)) ;; RQ_BIAS_ACT_QUANT_S8
+              (set! id 0) (set! meta 0x7000a) (set! lo 0x4441122221))))
+          ((= n 19)
+           (cond
+             ((and (= b 0x363146425f445746) (= c 0x425f4457465f3850) (= a 0x465f4542545f5152)) ;; RQ_TBE_FP8_FWD_BF16
+              (set! id 2) (set! meta 0x6000c) (set! lo 0x444444111111))))
+          ((= n 15)
+           (cond
+             ((and (= b 0x363146425f445742) (= a 0x425f5443415f5152)) ;; RQ_ACT_BWD_BF16
+              (set! id 6) (set! meta 0x40007) (set! lo 0x4442111))))
+          ((= n 14)
+           (cond
+             ((and (= b 0x444152475f4c4b5f) (= a 0x4b5f4543425f5152)) ;; RQ_BCE_KL_GRAD
+              (set! id 7) (set! meta 0x50007) (set! lo 0x8421211)))))
+        (if (< id 0) (return -1))
+        (field-put! W4dRqVerb meta out 0 meta) (field-put! W4dRqVerb lo out 0 lo) (field-put! W4dRqVerb hi out 0 hi)
+        (return id)))
+
+    ;; Plans the op held in req and queues its driver calls. out holds the plan, two scales that C fills in, the call count and 2
+    ;; calls, and is the tail of the call frame that starts with req and 7 tensors. Returns the w4d_rq_plan_op code.
+    (def w4d_rq_run ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? slots) (slice-null? out) (< (len out) 152) (< (len slots) 336)) (return -1))
+      (put-u64! out 64 0)
+      (slice-sub plan out 0 56)
+      (let ((rc i64 (call-leaf w4d_rq_plan_op req slots plan)))
+        (if (!= rc 0) (return rc)))
+      (let ((op i64 (field-get W4dRqReq op req 0)) (k i64 0) (lo i64 0) (hi i64 0))
+        (cond
+          ((= op 0) (set! lo 0x26054483c302418) (set! hi 0x6c0604))
+          ((= op 1) (set! lo 0x6c0604023c302418) (set! hi 0x6e))
+          ((= op 2) (set! lo 0x40254483c302418) (set! hi 0x72706e6c0c0a0806))
+          ((= op 3) (set! lo 0x26054483c302418) (set! hi 0xe04))
+          ((= op 4) (set! lo 0x7408060402302418))
+          ((= op 5) (set! lo 0x80604023c302418) (set! hi 0x7574))
+          ((= op 6) (set! lo 0x604023c302418))
+          ((= op 7)
+           (set! lo 0x6c0e02483c302418)
+           (if (!= (field-get W4dRqSlot present slots 192) 0) ;; clear the loss
+             (progn
+               (put-u64! out 72 (field-get W4dRqSlot ptr slots 192))
+               (field-put! W4dRqStep fn out 72 -1)
+               (field-put! W4dRqStep gx out 72 0)
+               (put-u64! out 96 1) ;; gy, gz
+               (set! k 1))))
+          (else (set! lo 0xe02302418)))
+        (slice-sub q out (+ 72 (* k 40)) 40)
+        (field-put! W4dRqStep lo q 0 lo) (field-put! W4dRqStep hi q 0 hi) (field-put! W4dRqStep fn q 0 op)
+        (field-put! W4dRqStep gx q 0 (field-get W4dRqPlan gx out 0))
+        (field-put! W4dRqStep gy q 0 (field-get W4dRqPlan gy out 0))
+        (field-put! W4dRqStep gz q 0 1)
+        (field-put! W4dRqStep bx q 0 (field-get W4dRqPlan bx out 0))
+        (field-put! W4dRqStep smem q 0 0)
+        (put-u64! out 64 (+ k 1))
+        (return 0)))
   ))

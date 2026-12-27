@@ -485,4 +485,165 @@
               (if (and (>= op 14) (<= op 16))
                 (set! rc (call-leaf w4b_ann_plan_kmeans_gen op req out))))))
         (if (= rc 0) (field-put! W4bAnnPlan pad out 0 0))
-        (return rc)))))
+        (return rc)))
+
+    ;; Verb contract (24 bytes, RtVfVerb) and one queued driver call (40 bytes, RtVfStep) of ext/ml/rt_cuda_rl.h. lo and hi name
+    ;; the kernel parameters by 4-byte call-frame word, one byte each from the low end. fn -1 sets gy words at lo to gx, and fn -2
+    ;; copies gy bytes (both 64-bit with gz) from hi to lo.
+    (struct-layout W4bAnnVerb (meta u64) (lo u64) (hi u64))
+    (struct-layout W4bAnnStep (lo u64) (hi u64) (fn i32) (gx u32) (gy u32) (gz u32) (bx u32) (smem u32))
+
+    ;; Classifies a verb and stores its contract: argument count, tensor count and argument kinds (one digit each from the
+    ;; low end, RT_VF_* in ext/ml/rt_cuda_rl.h). Verbs compare as their first and last 8 bytes, then the middle ones.
+    ;; Returns the op, or -1 for an unknown verb.
+    (def w4b_ann_verb ((v (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len v)) (id i64 -1) (meta i64 0) (lo i64 0) (hi i64 0) (a i64 0) (b i64 0) (c i64 0) (d i64 0))
+        (if (or (slice-null? v) (slice-null? out) (< (len out) (sizeof W4bAnnVerb)) (< n 11) (> n 26)) (return -1))
+        (set! a (load-u64 v 0))
+        (set! b (load-u64 v (- n 8)))
+        (if (> n 16) (set! c (load-u64 v 8)))
+        (if (> n 24) (set! d (load-u64 v 16)))
+        (cond
+          ((= n 18)
+           (cond
+             ((and (= b 0x3233465f45475245) (= c 0x465f454752454d5f) (= a 0x4b504f545f4e4e41)) ;; ANN_TOPK_MERGE_F32
+              (set! id 7) (set! meta 0x40007) (set! lo 0x4441111))
+             ((and (= b 0x4d55535f58494645) (= c 0x535f584946455250) (= a 0x5f4656495f4e4e41)) ;; ANN_IVF_PREFIX_SUM
+              (set! id 10) (set! meta 0x20003) (set! lo 0x411))
+             ((and (= b 0x3851535f48435241) (= c 0x535f484352414553) (= a 0x5f4656495f4e4e41)) ;; ANN_IVF_SEARCH_SQ8
+              (set! id 13) (set! meta 0xe0013) (set! lo 0x4422211111111111) (set! hi 0x444))))
+          ((= n 13)
+           (cond
+             ((and (= b 0x4e414c505f4b504f) (= a 0x4b504f545f4e4e41)) ;; ANN_TOPK_PLAN
+              (set! id 5) (set! meta 0x3) (set! lo 0x444))
+             ((and (= b 0x544e554f435f4656) (= a 0x5f4656495f4e4e41)) ;; ANN_IVF_COUNT
+              (set! id 9) (set! meta 0x20004) (set! lo 0x4411))))
+          ((= n 12)
+           (cond
+             ((and (= b 0x3233465f4b504f54) (= a 0x4b504f545f4e4e41)) ;; ANN_TOPK_F32
+              (set! id 6) (set! meta 0x50008) (set! lo 0x44422111))
+             ((and (= b 0x4e414c505f465649) (= a 0x5f4656495f4e4e41)) ;; ANN_IVF_PLAN
+              (set! id 12) (set! meta 0x4) (set! lo 0x4444))))
+          ((= n 19)
+           (cond
+             ((and (= b 0x3851535f59524555) (= c 0x5f59524555515f54) (= a 0x4e4155515f4e4e41)) ;; ANN_QUANT_QUERY_SQ8
+              (set! id 8) (set! meta 0x30005) (set! lo 0x44111))
+             ((and (= b 0x3851535f52455454) (= c 0x5f52455454414353) (= a 0x5f4656495f4e4e41)) ;; ANN_IVF_SCATTER_SQ8
+              (set! id 11) (set! meta 0x6000a) (set! lo 0x4444111113))))
+          ((= n 11)
+           (cond
+             ((and (= b 0x455241504552505f) (= a 0x504552505f4e4e41)) ;; ANN_PREPARE
+              (set! id 0) (set! meta 0x0))))
+          ((= n 26)
+           (cond
+             ((and (= b 0x363146425f54494c) (= c 0x5f45504f525f4d52) (= d 0x46425f54494c5053) (= a 0x4f4e4b515f4e4e41)) ;; ANN_QKNORM_ROPE_SPLIT_BF16
+              (set! id 1) (set! meta 0x9000e) (set! lo 0x84444111111111))))
+          ((= n 23)
+           (cond
+             ((and (= b 0x363146425f45534c) (= c 0x4c5f454752454d5f) (= a 0x4e5454415f4e4e41)) ;; ANN_ATTN_MERGE_LSE_BF16
+              (set! id 2) (set! meta 0x50008) (set! lo 0x44411111))))
+          ((= n 20)
+           (cond
+             ((and (= b 0x363146425f4d524f) (= c 0x5f4d524f4e324c5f) (= a 0x4c4f4f505f4e4e41)) ;; ANN_POOL_L2NORM_BF16
+              (set! id 3) (set! meta 0x40008) (set! lo 0x84442211))))
+          ((= n 21)
+           (cond
+             ((and (= b 0x363146425f45524f) (= c 0x45524f43535f4b4e) (= a 0x415245525f4e4e41)) ;; ANN_RERANK_SCORE_BF16
+              (set! id 4) (set! meta 0x60009) (set! lo 0x444211111))))
+          ((= n 16)
+           (cond
+             ((and (= b 0x4d554343415f534e) (= a 0x41454d4b5f4e4e41)) ;; ANN_KMEANS_ACCUM
+              (set! id 14) (set! meta 0x40007) (set! lo 0x4441113))))
+          ((= n 15)
+           (cond
+             ((and (= b 0x4d524f4e5f534e41) (= a 0x41454d4b5f4e4e41)) ;; ANN_KMEANS_NORM
+              (set! id 15) (set! meta 0x30005) (set! lo 0x44111))))
+          ((= n 22)
+           (cond
+             ((and (= b 0x363146425f444552) (= c 0x4552455453554c43) (= a 0x5f4e45475f4e4e41)) ;; ANN_GEN_CLUSTERED_BF16
+              (set! id 16) (set! meta 0x30009) (set! lo 0x84444211)))))
+        (if (< id 0) (return -1))
+        (field-put! W4bAnnVerb meta out 0 meta) (field-put! W4bAnnVerb lo out 0 lo) (field-put! W4bAnnVerb hi out 0 hi)
+        (return id)))
+
+    ;; Writes launch k of kernel fn on gx blocks of 256 threads.
+    (def- w4b_ann_step ((out (slice u8 mut)) (k i64) (fn i64) (gx i64) (lo i64) (hi i64)) -> i64
+      (slice-sub q out (+ 72 (* k 40)) 40)
+      (field-put! W4bAnnStep lo q 0 lo) (field-put! W4bAnnStep hi q 0 hi)
+      (field-put! W4bAnnStep fn q 0 fn) (field-put! W4bAnnStep gx q 0 gx)
+      (put-u64! q (offsetof W4bAnnStep gy) 0x100000001) ;; gy, gz
+      (put-u64! q (offsetof W4bAnnStep bx) 256) ;; bx, smem
+      (return 0))
+
+    ;; Queues launch 0 of kernel fn on the planned grid.
+    (def- w4b_ann_step_plan ((out (slice u8 mut)) (fn i64) (lo i64) (hi i64)) -> i64
+      (call-leaf w4b_ann_step out 0 fn (field-get W4bAnnPlan gx out 0) lo hi)
+      (field-put! W4bAnnStep gy out 72 (field-get W4bAnnPlan gy out 0))
+      (field-put! W4bAnnStep bx out 72 (field-get W4bAnnPlan bx out 0))
+      (put-u64! out 64 1)
+      (return 0))
+
+    ;; Writes call k: fn -1 or -2 on n words or bytes at dst.
+    (def- w4b_ann_step_mem ((out (slice u8 mut)) (k i64) (fn i64) (dst i64) (src i64) (n i64)) -> i64
+      (slice-sub q out (+ 72 (* k 40)) 40)
+      (field-put! W4bAnnStep lo q 0 dst) (field-put! W4bAnnStep hi q 0 src)
+      (put-u64! q (offsetof W4bAnnStep fn) (bit-and fn 0xffffffff)) ;; fn, gx
+      (put-u64! q (offsetof W4bAnnStep gy) n) ;; gy, gz
+      (return 0))
+
+    ;; Queues an IVF search: one scan per query slice, or a scan grouped by list after a counting sort of the probes, then the
+    ;; top-K merge of the partial results.
+    (def- w4b_ann_emit_search ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((p0 i64 (field-get W4bAnnReq p0 req 0)) (nl i64 (field-get W4bAnnReq p2 req 0)) (k i64 1)
+            (gqp i64 (shr (+ (field-get W4bAnnPlan aux2 out 0) 255) 8)) (cnt i64 (field-get W4bAnnSlot dev_ptr req 680)))
+        (if (= (field-get W4bAnnPlan mode out 0) 0)
+          (progn
+            (call-leaf w4b_ann_step out 0 10 (* (field-get W4bAnnReq p3 req 0) (field-get W4bAnnPlan slices out 0))
+                       0x786a5c4e40322416 0xdb0ad50806040286)
+            (field-put! W4bAnnStep gy out 72 p0)
+            (field-put! W4bAnnStep smem out 72 (field-get W4bAnnPlan smem out 0)))
+          (progn
+            (call-leaf w4b_ann_step_mem out 0 -1 cnt 0 nl)
+            (call-leaf w4b_ann_step_mem out 1 -1 (field-get W4bAnnSlot dev_ptr req 512) 0 (field-get W4bAnnPlan part_elems out 0))
+            (field-put! W4bAnnStep gx out 112 4294967295)
+            (call-leaf w4b_ann_step out 2 7 gqp 0x6ddb032 0)
+            (call-leaf w4b_ann_step out 3 8 1 0x6beb0 0)
+            (call-leaf w4b_ann_step_mem out 4 -2 cnt (field-get W4bAnnSlot dev_ptr req 736) (shl nl 2))
+            (call-leaf w4b_ann_step out 5 11 gqp 0xdd080602ccb032 0)
+            (call-leaf w4b_ann_step out 6 12 nl 0x6a5c4eccbe402416 0xdb0a080604028678)
+            (field-put! W4bAnnStep smem out 312 (field-get W4bAnnPlan smem out 0))
+            (set! k 7)))
+        (put-u64! out 64 (+ k 1))
+        (return (call-leaf w4b_ann_step out k 5 p0 0xadc02a2948678 0))))
+
+    ;; Plans the op held in req and queues its driver calls. out holds the plan, the call count and 2 calls (8 for the IVF
+    ;; search), and is the tail of the call frame that starts with req. The two planning ops queue nothing. Returns 0, or the
+    ;; w4b_ann_plan_op error.
+    (def w4b_ann_run ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (< (len out) 152)) (return -1))
+      (put-u64! out 64 0)
+      (slice-sub plan out 0 64)
+      (let ((rc i64 (call-leaf w4b_ann_plan_op req plan)))
+        (if (!= rc 0) (return rc)))
+      (let ((op i64 (field-get W4bAnnReq op req 0)))
+        (cond
+          ((= op 1) (return (call-leaf w4b_ann_step_plan out 0 0x786a5c4e40322416 0xcdb0806040286)))
+          ((= op 2) (return (call-leaf w4b_ann_step_plan out 1 0x604024e40322416 0)))
+          ((= op 3) (return (call-leaf w4b_ann_step_plan out 2 0xc06040240322416 0)))
+          ((= op 4) (return (call-leaf w4b_ann_step_plan out 3 0x4025c4e40322416 0x6)))
+          ((= op 6)
+           (if (= (field-get W4bAnnPlan c out 0) 1)
+             (return (call-leaf w4b_ann_step_plan out 4 0xd6060402322416 0)))
+           (call-leaf w4b_ann_step_plan out 4 0xd60604024e4016 0)
+           (put-u64! out 64 2)
+           (return (call-leaf w4b_ann_step out 1 5 (field-get W4bAnnReq p0 req 0) 0x6dc0232244e40 0)))
+          ((= op 7) (return (call-leaf w4b_ann_step_plan out 5 0x6040240322416 0)))
+          ((= op 8) (return (call-leaf w4b_ann_step_plan out 6 0xdb0402322416 0)))
+          ((= op 9) (return (call-leaf w4b_ann_step_plan out 7 0x4022416 0)))
+          ((= op 10) (return (call-leaf w4b_ann_step_plan out 8 0x22416 0)))
+          ((= op 11) (return (call-leaf w4b_ann_step_plan out 9 0x4025c4e403224e0 0xdc08db06)))
+          ((= op 13) (if (< (len out) 392) (return -1)) (return (call-leaf w4b_ann_emit_search req out)))
+          ((= op 14) (return (call-leaf w4b_ann_step_plan out 13 0x60402403224e0 0)))
+          ((= op 15) (return (call-leaf w4b_ann_step_plan out 14 0x402322416 0)))
+          ((= op 16) (return (call-leaf w4b_ann_step_plan out 15 0xc08060402322416 0xd))))
+        (return 0)))))

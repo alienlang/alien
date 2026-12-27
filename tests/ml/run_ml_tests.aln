@@ -2613,6 +2613,7 @@
              ("Wave 7-RT freestanding Typed Alien-S daemon leaves (m18_w7_rt_daemon_fs_test)" "runtime_leaves" "m18_w7_rt_daemon_fs_test" ok)
              ("Wave 7-TBE-ANN freestanding Typed Alien-S leaves (m18_w7_tbe_ann_fs_test)" "runtime_leaves" "m18_w7_tbe_ann_fs_test" ok)
              ("Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves (m18_w9c)" "ffi/cuda_leaves" "m18_w9c_cuda_recsys_fast_fs_test" ok)
+             ("ANN/HSTU-prefix/RQ/RL verb call frames against C reference traces (m18_ann_rl_verb_frames)" "ffi/cuda_leaves" "m18_ann_rl_verb_frames_fs_test" ok)
              ("Jagged attention verb call frames against C reference traces (m18_jagged_frames)" "ffi/cuda_leaves" "m18_jagged_frames_fs_test" ok)
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
              ("Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" "runtime_leaves" "m18_w8a_cublas_fs_test" ok)

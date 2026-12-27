@@ -1427,4 +1427,100 @@
       (if (<= rem 8) (return (bit-or (shl 4 8) rem)))
       (let ((c i64 (if (<= rem 16) rem 16)))
         (return (bit-or (shl 5 8) c))))
+
+    ;; Verb contract (24 bytes, RtVfVerb) and queued launch (40 bytes, RtVfStep) of ext/ml/rt_cuda_rl.h. lo and hi name the kernel
+    ;; parameters by 4-byte call-frame word, one byte each from the low end.
+    (struct-layout W4dRlVerb (meta u64) (lo u64) (hi u64))
+    (struct-layout W4dRlStep (lo u64) (hi u64) (fn i32) (gx u32) (gy u32) (gz u32) (bx u32) (smem u32))
+
+    ;; Classifies an RL verb and stores its contract: argument count, tensor count and argument kinds (one digit each from the
+    ;; low end, RT_VF_* in ext/ml/rt_cuda_rl.h). Verbs compare as their first and last 8 bytes, then the middle ones.
+    ;; Returns the op, or -1 for an unknown verb.
+    (def w4d_rl_verb ((v (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((n i64 (len v)) (id i64 -1) (meta i64 0) (lo i64 0) (hi i64 0) (a i64 0) (b i64 0) (c i64 0))
+        (if (or (slice-null? v) (slice-null? out) (< (len out) (sizeof W4dRlVerb)) (< n 11) (> n 20)) (return -1))
+        (set! a (load-u64 v 0))
+        (set! b (load-u64 v (- n 8)))
+        (if (> n 16) (set! c (load-u64 v 8)))
+        (cond
+          ((= n 14)
+           (cond
+             ((and (= b 0x4457465f424f5250) (= a 0x5250474f4c5f4c52)) ;; RL_LOGPROB_FWD
+              (set! id 0) (set! meta 0x30006) (set! lo 0x644111))
+             ((and (= b 0x534b4f545f44524f) (= a 0x524f4345525f4c52)) ;; RL_RECORD_TOKS
+              (set! id 11) (set! meta 0x40008) (set! lo 0x44441111))
+             ((and (= b 0x363146425f415f41) (= a 0x5f41524f4c5f4c52)) ;; RL_LORA_A_BF16
+              (set! id 12) (set! meta 0x30006) (set! lo 0x444111))))
+          ((= n 17)
+           (cond
+             ((and (= b 0x4d4d45475f45444f) (= c 0x4d45475f45444f43) (= a 0x45445f34575f4c52)) ;; RL_W4_DECODE_GEMM
+              (set! id 3) (set! meta 0x6000c) (set! lo 0x944444111111))
+             ((and (= b 0x4457425f58414d54) (= c 0x57425f58414d5446) (= a 0x4f535f50545f4c52)) ;; RL_TP_SOFTMAX_BWD
+              (set! id 9) (set! meta 0x50009) (set! lo 0x644411111))
+             ((and (= b 0x535448474945575f) (= c 0x5448474945575f4f) (= a 0x50445f50545f4c52)) ;; RL_TP_DPO_WEIGHTS
+              (set! id 10) (set! meta 0x50009) (set! lo 0x964411111))))
+          ((= n 18)
+           (cond
+             ((and (= b 0x545241505f424f52) (= c 0x41505f424f525047) (= a 0x4f4c5f50545f4c52)) ;; RL_TP_LOGPROB_PART
+              (set! id 6) (set! meta 0x40008) (set! lo 0x64441111))
+             ((and (= b 0x535448474945575f) (= c 0x48474945575f4f50) (= a 0x52475f50545f4c52)) ;; RL_TP_GRPO_WEIGHTS
+              (set! id 8) (set! meta 0x7000c) (set! lo 0x999641111111))
+             ((and (= b 0x363146425f444441) (= c 0x46425f4444415f42) (= a 0x5f41524f4c5f4c52)) ;; RL_LORA_B_ADD_BF16
+              (set! id 13) (set! meta 0x30007) (set! lo 0x9444111))))
+          ((= n 20)
+           (cond
+             ((and (= b 0x4457425f544e4558) (= c 0x544e45585f444554) (= a 0x48474945575f4c52)) ;; RL_WEIGHTED_XENT_BWD
+              (set! id 1) (set! meta 0x40007) (set! lo 0x6441111))
+             ((and (= b 0x4853494e49465f42) (= c 0x49465f424f525047) (= a 0x4f4c5f50545f4c52)) ;; RL_TP_LOGPROB_FINISH
+              (set! id 7) (set! meta 0x7000a) (set! lo 0x6411111115))))
+          ((= n 15)
+           (cond
+             ((and (= b 0x4457425f4457465f) (= a 0x5f4f5052475f4c52)) ;; RL_GRPO_FWD_BWD
+              (set! id 2) (set! meta 0x8000e) (set! lo 0x99964411111111))
+             ((and (= b 0x5453414344414f52) (= a 0x52425f564b5f4c52)) ;; RL_KV_BROADCAST
+              (set! id 4) (set! meta 0x20008) (set! lo 0x44444411))))
+          ((= n 11)
+           (cond
+             ((and (= b 0x564b515f4b434150) (= a 0x5f4b4341505f4c52)) ;; RL_PACK_QKV
+              (set! id 5) (set! meta 0x40007) (set! lo 0x4441111)))))
+        (if (< id 0) (return -1))
+        (field-put! W4dRlVerb meta out 0 meta) (field-put! W4dRlVerb lo out 0 lo) (field-put! W4dRlVerb hi out 0 hi)
+        (return id)))
+
+    ;; Queues the launch of kernel fn on the planned grid.
+    (def- w4d_rl_step ((out (slice u8 mut)) (fn i64) (lo i64) (hi i64)) -> i64
+      (field-put! W4dRlStep lo out 88 lo) (field-put! W4dRlStep hi out 88 hi) (field-put! W4dRlStep fn out 88 fn)
+      (field-put! W4dRlStep gx out 88 (field-get W4dRlPlan gx out 0))
+      (field-put! W4dRlStep gy out 88 (field-get W4dRlPlan gy out 0))
+      (field-put! W4dRlStep gz out 88 1)
+      (field-put! W4dRlStep bx out 88 (field-get W4dRlPlan bx out 0))
+      (field-put! W4dRlStep smem out 88 0)
+      (return 0))
+
+    ;; Plans the op held in req and queues its launch, which the caller completes per 16 rows for W4_DECODE_GEMM. out holds the
+    ;; plan, 6 derived words and one launch, and is the tail of the call frame that starts with req and 8 tensors. Returns the
+    ;; w4d_rl_plan_op code.
+    (def w4d_rl_run ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? slots) (slice-null? out) (< (len out) 128) (< (len slots) 320)
+              (< (len req) (sizeof W4dRlReq))) (return -1))
+      (slice-sub plan out 0 40)
+      (let ((rc i64 (call-leaf w4d_rl_plan_op req slots plan)))
+        (if (!= rc 0) (return rc)))
+      (let ((op i64 (field-get W4dRlReq op req 0)))
+        (cond
+          ((= op 0) (return (call-leaf w4d_rl_step out 0 0x6c06040230261c 0)))
+          ((= op 1) (return (call-leaf w4d_rl_step out 1 0x6c0604023a30261c 0)))
+          ((= op 2) (return (call-leaf w4d_rl_step out 2 0x62584e443a30261c 0x6c12100e060402)))
+          ((= op 3) (return (call-leaf w4d_rl_step out 3 0x478767472302670 0xe0a6c06)))
+          ((= op 4) (return (call-leaf w4d_rl_step out 6 0xc0a08060402261c 0)))
+          ((= op 5) (return (call-leaf w4d_rl_step out 7 0x604023a30261c 0)))
+          ((= op 6) (return (call-leaf w4d_rl_step out 8 0x80604023a30261c 0x6c)))
+          ((= op 7) (return (call-leaf w4d_rl_step out 9 0x584e443a30261c02 0x604)))
+          ((= op 8) (return (call-leaf w4d_rl_step out 10 0x2584e443a30261c 0x12100e04)))
+          ((= op 9) (return (call-leaf w4d_rl_step out 11 0x60402443a30261c 0x6c08)))
+          ((= op 10) (return (call-leaf w4d_rl_step out 12 0x60402443a30261c 0xe)))
+          ((= op 11) (return (call-leaf w4d_rl_step out 13 0x80604023a30261c 0)))
+          ((= op 12) (return (call-leaf w4d_rl_step out 14 0x6040230261c 0)))
+          ((= op 13) (return (call-leaf w4d_rl_step out 15 0xe06040230261c 0))))
+        (return 0)))
   ))
