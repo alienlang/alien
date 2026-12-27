@@ -1,0 +1,329 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/ml/check_shape_mutants.aln -- per-claim fault gate for ShapeProofs.lean
+;;; Each case plants one semantic fault in a scratch copy of the shipped lib/ml/shape.aln or lib/ml/shape_fast.aln
+;;; and repeats the checked extraction on it. Lean must then derive False from the exact statement of each listed
+;;; theorem, copied from ShapeProofs.lean with its hypotheses, at concrete arguments. A refuted statement has no proof,
+;;; so the proofs are not replayed per fault. A stale anchor, a failed extraction, a timeout or a statement that still
+;;; holds is an error, never a kill. The clean run replays the proofs, checks that the copied statements are the proved
+;;; ones, and requires every public theorem to be refuted by some case.
+;;; Run from the repo root:
+;;;   build/alien-run --lib-dir lib bench/verify/ml/check_shape_mutants.aln [--lean /abs/path] [--jobs N]
+(import sh :as sh)
+(import str :as s)
+
+;; Fault row: #(module anchor replacement claims), each claim being a theorem name followed by its arguments.
+(type Fault (tuple str str str (list str)))
+
+;; Unchanged proof module and the roots of the checked extraction.
+(def- proof-path () -> str "bench/verify/ml/ShapeProofs.lean")
+(def- roots-path () -> str "bench/verify/ml/shape_roots.txt")
+
+;; Faults in the checked product, the dimension rule and the scalar offsets. checked_prod_comm covers all 61-bit
+;; integers, but its witness (5, 0) also meets the nonnegative contract that --check-contracts enforces.
+(def- scalar-faults () -> (list Fault)
+  (list
+    (vec "shape" "((> a (/ 1125899906842623 b)) 0)" "((> a (/ 1125899906842623 b)) 1)"
+         (list "checked_prod_exact 562949953421312 4" "checked_prod_nonzero 562949953421312 4"))
+    (vec "shape" "((<= b 0) 0)" "((<= b 0) a)" (list "checked_prod_comm 5 0"))
+    (vec "shape" "((= a 1) b)" "((= a 1) a)"
+         (list "dim_rule_comm 1 5" "dim_rule_max 1 5" "dim_rule_assoc 2 1 3"))
+    (vec "shape" "((= b 1) a)\n      (t 0)" "((= b 1) a)\n      (t a)" (list "dim_rule_incompatible 2 3"))
+    (vec "shape" "(off (* (- dim 1) stride))" "(off (* dim stride))" (list "stride_extent_bound 4 3 2"))
+    (vec "shape" "(<= result dim)))\n    (- end start)" "(<= result dim)))\n    end" (list "slice_len_exact 10 2 5"))
+    (vec "shape" "\n    (+ (* i s0) (* j s1)))" "\n    (* i s0))"
+         (list "offset_2d_in_buffer 0 1 2 3" "offset_2d_injective 0 0 0 1 2 3"))
+    (vec "shape" "\n    (+ (+ (* i s0) (* j s1)) (* k s2)))" "\n    (+ (* i s0) (* j s1)))"
+         (list "offset_3d_in_buffer 0 0 1 2 2 2"))))
+
+;; Faults in validity, element counts, strides and contiguity.
+(def- layout-faults () -> (list Fault)
+  (list
+    (vec "shape" "((= d 0) (shape-valid-loop (cdr xs) prod))" "((= d 0) nil)" (list "shape_valid_iff [0, 3] 10"))
+    (vec "shape" "(shape-numel-loop (cdr xs) (* acc (car xs)))" "(shape-numel-loop (cdr xs) (car xs))"
+         (list "numel_exact [2, 3] 10" "numel_never_wraps [2, 3] 3 10" "numel_zero_iff [0, 3] 10"
+               "numel_append [2] [3] 10"))
+    (vec "shape" "(* acc-stride d) (cons acc-stride out)" "(* acc-stride d) (cons d out)"
+         (list "strides_exact [2, 3] 10" "strides_descend [2, 3] 0 10" "strides_in_buffer [2, 3] [1, 2] 10"
+               "strides_injective [2, 2] [0, 1] [1, 0] 10" "contiguous_accepts_strides [2, 3] 10"))
+    (vec "shape" "(* acc-stride d) (cons acc-stride out)" "(* acc-stride d) out" (list "strides_rank [2, 3] 10"))
+    (vec "shape" "((= s expected)" "((<= s expected)"
+         (list "contiguous_iff_layout [2, 3] [1, 1] 10" "contiguous_addresses [2, 3] [1, 1] [1, 0] 10"))
+    (vec "shape" "((not (= (length shape) (length strides))) nil)" "((not (= (length shape) (length strides))) t)"
+         (list "contiguous_needs_rank [2] [] 10"))))
+
+;; Faults in broadcasting and expanded views.
+(def- broadcast-faults () -> (list Fault)
+  (list
+    (vec "shape" "((= da 1) (broadcast-rev (cdr ra) (cdr rb) (cons db acc)))"
+         "((= da 1) (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))"
+         (list "broadcast_comm [1] [5] 12" "broadcast_dims [1] [5] [1] 0 12"))
+    (vec "shape" "((= db 1) (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))"
+         "((= db 1) (broadcast-rev (cdr ra) (cdr rb) (cons db acc)))" (list "broadcast_assoc [5] [1] [7] [1] [7] 12"))
+    (vec "shape" "((= da db) (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))"
+         "((= da db) (broadcast-rev (cdr ra) (cdr rb) (cons 1 acc)))" (list "broadcast_self [3] 12"))
+    (vec "shape" "((null rb) (broadcast-rev (cdr ra) rb (cons (car ra) acc)))"
+         "((null rb) (broadcast-rev (cdr ra) rb acc))" (list "broadcast_scalar [3] 12"))
+    (vec "shape" "((and (not (stringp val)) (shape-valid-p val)) res)" "((not (stringp val)) res)"
+         (list "broadcast_rank_valid [1099511627776, 1] [1, 1099511627776] [1099511627776, 1099511627776] 14"))
+    (vec "shape" "(t (err-ints \"broadcast: incompatible dimensions\"))"
+         "(t (broadcast-rev (cdr ra) (cdr rb) (cons da acc)))" (list "broadcast_incompatible [2] [3] 0 12"))
+    (vec "shape" "(broadcast-strides-rev (cdr rs) (cdr rst) (cdr rt) (cons 0 acc))"
+         "(broadcast-strides-rev (cdr rs) (cdr rst) (cdr rt) (cons ss acc))"
+         (list "broadcast_strides_address [1] [7] [4] [7] [3] 12" "expand_stays_in_buffer [1] [4] [1] [3] 12"))))
+
+;; Faults in matmul, reductions, transpose and slice views, and reshape.
+(def- view-faults () -> (list Fault)
+  (list
+    (vec "shape" "(push-se (se-i64 ka)" "(push-se (se-i64 m)" (list "matmul_matrix 2 3 4 14"))
+    (vec "shape" "(if (not (= ka kb))" "(if nil" (list "matmul_inner_mismatch [2, 3] [4, 5] 14"))
+    (vec "shape" "(drop-ints shape (+ norm-axis 1))" "(drop-ints shape norm-axis)"
+         (list "reduce_covers_input [2, 3, 4] 1 true 1 14"))
+    (vec "shape" "(set-nth-int shape norm-axis 1)" "shape" (list "reduce_output_numel [2, 3] 0 true 0 14"))
+    (vec "shape" "(set-nth-int (set-nth-int shape a0 s1) a1 s0)" "(set-nth-int (set-nth-int shape a0 s1) a1 s1)"
+         (list "transpose_exact [2, 3] [3, 1] 0 1 0 1 14" "transpose_numel [2, 3] [3, 1] [3, 3] [1, 3] 0 1 14"
+               "transpose_involutive [2, 3] [3, 1] [3, 3] [1, 3] 0 1 14"))
+    (vec "shape" "(+ offset (* start st))" "(+ offset start)"
+         (list "slice_exact [4, 5] [5, 1] 0 0 1 3 0 14"
+               "slice_address [4, 5] [5, 1] [2, 5] [5, 1] [1, 0] 0 1 3 1 0 14"))
+    (vec "shape" "(new-len (- end start))" "(new-len end)"
+         (list "slice_numel [4, 5] [5, 1] [3, 5] [5, 1] 0 1 3 5 0 14"))
+    (vec "shape" "(< end start) (> end dim))" "(< end start))" (list "slice_rejects_bounds [4, 5] [5, 1] 0 0 1 9 0 14"))
+    (vec "shape" "(if (= known-prod numel)" "(if (<= known-prod numel)"
+         (list "reshape_preserves_numel [6] [5] [5] 14" "reshape_rejects_mismatch [6] [5] 14"
+               "reshape_round_trip [6] [5] [5] 14"))
+    (vec "shape" "(if (= known-prod numel)" "(if (< known-prod numel)"
+         (list "reshape_accepts_equal_numel [6] [2, 3] 14"))))
+
+;; Faults planted only in the fast paths, so agreement with the untouched reference must break.
+(def- fast-faults () -> (list Fault)
+  (list
+    (vec "shape_fast" "(fx* p d2)" "(fx* p d1)" (list "fast_numel_agrees [2, 3, 5] 10"))
+    (vec "shape_fast" "(list (fx* d1 d2) d2 1)" "(list (fx* d1 d2) d1 1)" (list "fast_strides_agrees [2, 3, 5] 10"))
+    (vec "shape_fast" "(if (fx> p 1125899906842623) 0 (shape-valid-scan (cdr xs) p))" "(shape-valid-scan (cdr xs) p)"
+         (list "fast_valid_agrees [536870912, 536870912] 10"))
+    (vec "shape_fast" "((fx<= d 1) exp)" "((fx<= d 2) exp)" (list "fast_contiguous_agrees [2, 2] [1, 9] 10"))
+    (vec "shape_fast" "((fx= da 1) db)" "((fx= da 1) da)" (list "fast_broadcast_agrees [1] [5] 14"))
+    (vec "shape_fast" "((fx= sd 1) 0)" "((fx= sd 1) s)" (list "fast_expand_agrees [1] [7] [4] 16"))
+    (vec "shape_fast" "(list out (cdr br) m ka n)" "(list out (cdr br) m n ka)"
+         (list "fast_matmul_agrees [2, 3] [3, 4] 18"))
+    (vec "shape_fast" "(if (fx> p 1125899906842623) -1 (fast-reshape-prod (cdr dims) p))"
+         "(if (fx> p 1125899906842623) -1 (fast-reshape-prod (cdr dims) prod))" (list "fast_reshape_agrees [1] [7] 14"))
+    (vec "shape_fast" "((fx= i a1) v0)" "((fx= i a1) v1)" (list "fast_swap_agrees [2, 3, 5] [15, 5, 1] 0 2 14"))))
+
+;; Every fault row in order.
+(def- faults () -> (list Fault)
+  (append (scalar-faults) (append (layout-faults) (append (broadcast-faults) (append (view-faults) (fast-faults))))))
+
+;; Replace one exact anchor, failing closed when it is missing or ambiguous.
+(def- change ((src str) (old str) (new str)) -> str !try
+  (if (fx= (len (s/split-str src old)) 2) (s/replace-all src old new) (error (cat "anchor is not unique: " old))))
+
+;; Closed statement of one public theorem, read from the proof file: its binders and hypotheses, then its conclusion.
+(def- statement ((proof str) (name str)) -> str !try
+  (let* ((parts (s/split-str proof (cat "\ntheorem " name " ")))
+         (body (if (fx= (len parts) 2) (nth 1 parts) (error (cat "missing or ambiguous theorem: " name))))
+         (halves (s/split-str (car (s/split-str body " :=")) " :\n")))
+    (if (fx= (len halves) 2)
+      (cat "forall " (car halves) ",\n" (nth 1 halves))
+      (error (cat "expected one statement delimiter: " name)))))
+
+;; Lean source for claims: `clean` proves each statement with its theorem, otherwise derives False from it.
+(def- probes ((proof str) (claims (list str)) (clean bool) (acc str)) -> str !try
+  (if (null claims)
+    acc
+    (let* ((claim (car claims))
+           (name (car (s/split-ws claim)))
+           (ty (statement proof name))
+           (args (sub claim (len name) (len claim)))
+           (probe (if clean
+                    (cat "example [AValModel] : " ty " := ShapeProofs." name "\n")
+                    (cat "example (h : forall [AValModel], " ty ") : False := by\n  have h := @h probeModel" args
+                         "\n  revert h\n  decide +kernel\n"))))
+      (probes proof (cdr claims) clean (cat acc "-- " claim "\n" probe)))))
+
+;; Definitions of the proof file up to its first private theorem, so statements keep their meaning without its proofs.
+(def- probe-header ((proof str) (clean bool)) -> str
+  (let ((defs (car (s/split-str proof "/-! ## Support -/")))
+        (opens "open AlienPrelude AlienTypedPrelude AlienSimp ShapeExtracted\n"))
+    (if clean
+      (cat "import ShapeProofs\nset_option linter.all false\n" opens "open ShapeProofs\n")
+      (cat (s/replace-all defs "\nnamespace ShapeProofs\n" "\nset_option linter.all false\nnamespace ShapeProofs\n")
+           "@[instance_reducible] def probeModel : AValModel :=\n"
+           "  AValModel.mk (fun _ v => v) (fun _ => false) (fun _ _ => false)\n"
+           (late-defs (cdr (s/split-str proof "\ndef "))
+                      (list "msg" "okList" "errMsg" "fields" "okInfo" "swapAt" "project") "")))))
+
+;; Public definitions declared later in the proof file, copied verbatim in file order.
+(def- late-defs ((chunks (list str)) (keep (list str)) (acc str)) -> str
+  (if (null chunks)
+    acc
+    (late-defs (cdr chunks) keep
+      (if (late-p (car chunks) keep) (cat acc "def " (car (s/split-str (car chunks) "\n\n")) "\n\n") acc))))
+
+;; True when a definition chunk starts with one of the kept names.
+(def- late-p ((d str) (keep (list str))) -> bool
+  (and (not (null keep)) (or (s/starts-with d (car keep)) (late-p d (cdr keep)))))
+
+;; Run one command, returning its output on success.
+(def- run! ((argv (list str)) (what str)) -> str (!exec !fs-ro !try)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (fx= (at r 0) 0) (cat (at r 1) (at r 2)) (error (cat what ": " (at r 1) (at r 2))))))
+
+;; Repeat the checked extraction on the scratch library under dir.
+(def- extract! ((dir str) (roots str)) -> bool (!fs !exec !try)
+  (let ((expanded (sh/path-join dir "expanded.aln")))
+    (progn
+      (run! (list (sh/abs-path "build/alien") "--expand-macros" "--file" (sh/path-join dir "lib/ml/shape_fast.aln")
+                  "--lib-dir" (sh/path-join dir "lib") "--out" expanded) "alien --expand-macros")
+      (run! (list (sh/abs-path "build/alien-lean") "--file" expanded "--module" "ShapeExtracted" "--import-prelude"
+                  "--typed" "--roots" roots "--out" (sh/path-join dir "ShapeExtracted.lean")) "alien-lean")
+      t)))
+
+;; Seed one case directory with both sources, the fault, its fresh extraction and the probes.
+(def- prepare! ((tmp str) (id str) (fault (? Fault)) (claims (list str)) (proof str) (roots str)) -> bool
+  (!fs !exec !try)
+  (let* ((dir (sh/path-join tmp id)) (lib (sh/path-join dir "lib/ml")))
+    (progn
+      (sh/mkdir-p lib)
+      (write-file (sh/path-join lib "shape.aln") (read-file "lib/ml/shape.aln"))
+      (write-file (sh/path-join lib "shape_fast.aln") (read-file "lib/ml/shape_fast.aln"))
+      (if (null fault)
+        nil
+        (let ((path (sh/path-join lib (cat (at fault 0) ".aln"))))
+          (write-file path (change (read-file path) (at fault 1) (at fault 2)))))
+      (extract! dir roots)
+      (if (null fault) (write-file (sh/path-join dir "ShapeProofs.lean") proof) nil)
+      (write-file (sh/path-join dir "Probe.lean")
+                  (cat (probe-header proof (null fault)) (probes proof claims (null fault) "")
+                       (if (null fault) "" "end ShapeProofs\n")))
+      t)))
+
+;; Prepare every fault case in order.
+(def- prepare-all! ((tmp str) (rows (list Fault)) (n i64) (proof str) (roots str)) -> bool (!fs !exec !try)
+  (if (null rows)
+    t
+    (progn (prepare! tmp (case-id n) (car rows) (at (car rows) 3) proof roots)
+           (prepare-all! tmp (cdr rows) (fx+ n 1) proof roots))))
+
+;; Directory name of case n; case 0 is the clean run.
+(def- case-id ((n i64)) -> str (cat "case-" (str n)))
+
+;; Compile job for one module of case n, writing an olean that later modules import.
+(def- lean-job ((lean str) (tmp str) (n i64) (name str)) -> any
+  (let ((dir (sh/path-join tmp (case-id n))))
+    (vec (cat (case-id n) "/" name)
+         (list lean "-DwarningAsError=true" (cat "--root=" dir) "-o" (sh/path-join dir (cat name ".olean"))
+               (sh/path-join dir (cat name ".lean")))
+         (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join tmp "shared")))) nil 600)))
+
+;; One job per case from n to last.
+(def- jobs-for ((lean str) (tmp str) (n i64) (last i64) (name str)) -> (list any)
+  (if (fx> n last) nil (cons (lean-job lean tmp n name) (jobs-for lean tmp (fx+ n 1) last name))))
+
+;; Result of a job by id, or a failing placeholder when it never ran.
+(def- result-of ((rs (list any)) (id str)) -> any
+  (cond
+    ((null rs) (vec id 127 "" "job did not run" 0))
+    ((equal (at (car rs) 0) id) (car rs))
+    (t (result-of (cdr rs) id))))
+
+;; Output of the first failed job, or "".
+(def- first-failure ((rs (list any))) -> str
+  (cond
+    ((null rs) "")
+    ((fx= (at (car rs) 1) 0) (first-failure (cdr rs)))
+    (t (cat (at (car rs) 0) " rc=" (str (at (car rs) 1)) ": "
+            (s/trunc (cat (at (car rs) 2) (at (car rs) 3)) 900 "...")))))
+
+;; Compile the shared preludes once.
+(def- preludes! ((lean str) (shared str) (names (list str))) -> bool (!fs !exec !try)
+  (if (null names)
+    t
+    (let ((path (sh/path-join shared (car names))))
+      (progn
+        (write-file (cat path ".lean") (read-file (cat "bench/verify/" (car names) ".lean")))
+        (let ((r (sh/exec-timeout 300 (list (cons "LEAN_PATH" shared))
+                   (list lean "-DwarningAsError=true" (cat "--root=" shared) "-o" (cat path ".olean")
+                         (cat path ".lean")) "")))
+          (if (fx= (at r 0) 0)
+            (preludes! lean shared (cdr names))
+            (error (cat (car names) ": " (at r 1) (at r 2)))))))))
+
+;; A kill needs a compiled refutation of every listed claim.
+(def- report ((rs (list any)) (rows (list Fault)) (n i64) (killed i64)) -> i64 !io
+  (if (null rows)
+    killed
+    (let* ((probe (result-of rs (cat (case-id n) "/Probe")))
+           (ok (fx= (at probe 1) 0)))
+      (print (cat (if ok "[KILLED] " "[SURVIVED] ") (at (car rows) 0) ": " (string-join (at (car rows) 3) "; ")
+                  (if ok "" (cat "\n  refutation rc=" (str (at probe 1)) ": "
+                                 (s/trunc (cat (at probe 2) (at probe 3)) 900 "...")))))
+      (report rs (cdr rows) (fx+ n 1) (if ok (fx+ killed 1) killed)))))
+
+;; All claims, in row order.
+(def- all-claims ((rows (list Fault))) -> (list str)
+  (if (null rows) nil (append (at (car rows) 3) (all-claims (cdr rows)))))
+
+;; Leading words of text chunks, such as theorem names.
+(def- first-words ((chunks (list str)) (acc (list str))) -> (list str)
+  (if (null chunks) (reverse acc) (first-words (cdr chunks) (cons (car (s/split-ws (car chunks))) acc))))
+
+;; Public theorem names of the proof file.
+(def- public-names ((proof str)) -> (list str)
+  (first-words (cdr (s/split-str proof "\ntheorem ")) nil))
+
+;; Public theorems that no claim refutes.
+(def- uncovered ((names (list str)) (refuted (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (uncovered (cdr names) refuted (if (member (car names) refuted) acc (cons (car names) acc)))))
+
+;; Value following flag in args, or nil.
+(def- flag-value ((args (list str)) (flag str)) -> (? str)
+  (cond
+    ((or (null args) (null (cdr args))) nil)
+    ((equal (car args) flag) (cadr args))
+    (t (flag-value (cdr args) flag))))
+
+;; Prepare all cases, compile their extractions, then judge the clean proofs and every probe in parallel.
+(def- run-gate! ((tmp str) (lean str) (jobs i64) (proof str) (roots str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((rows (faults)) (last (len rows)) (claims (all-claims rows)) (names (public-names proof))
+         (missing (uncovered names (first-words claims nil) nil)) (shared (sh/path-join tmp "shared")))
+    (if (not (null missing))
+      (progn (print-err (cat "[FAIL] public theorems without a refuting fault: " (string-join missing ", "))) 1)
+      (progn
+        (sh/mkdir-p shared)
+        (preludes! lean shared (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp"))
+        (prepare! tmp (case-id 0) nil claims proof roots)
+        (prepare-all! tmp rows 1 proof roots)
+        (let ((bad (first-failure (sh/run-parallel jobs (jobs-for lean tmp 0 last "ShapeExtracted")))))
+          (if (fx> (len bad) 0)
+            (progn (print-err (cat "[FAIL] faulty extraction does not compile: " bad)) 1)
+            (let* ((rs (sh/run-parallel jobs (cons (lean-job lean tmp 0 "ShapeProofs")
+                                                   (jobs-for lean tmp 1 last "Probe"))))
+                   (clean (result-of rs (cat (case-id 0) "/ShapeProofs")))
+                   (same (if (fx= (at clean 1) 0)
+                           (sh/run-parallel 1 (list (lean-job lean tmp 0 "Probe")))
+                           (list clean)))
+                   (cbad (first-failure same))
+                   (killed (report rs rows 1 0)))
+              (print (if (equal cbad "") "[PASS] clean proofs replay and every probed statement is the proved one"
+                       (cat "[FAIL] clean run: " cbad)))
+              (print (cat "check_shape_mutants: " (str killed) "/" (str last) " faults killed; faults cover all "
+                          (str (len names)) " public theorems"))
+              (if (and (equal cbad "") (fx= killed last)) 0 1))))))))
+
+;; Entry point: fail closed without lean, the proofs or the roots.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (lean-arg (flag-value args "--lean"))
+         (lean (cond ((null lean-arg) (sh/find-lean)) ((sh/safe-exe-p lean-arg) lean-arg) (t nil)))
+         (n (s/parse-pos-int (or (flag-value args "--jobs") "4")))
+         (row (s/split-str (s/trim (sh/read-file-or (roots-path) "")) "|"))
+         (proof (sh/read-file-or (proof-path) "")))
+    (cond
+      ((or (equal proof "") (not (fx= (len row) 4)))
+       (progn (print-err "[FAIL] missing shape proofs or roots") 1))
+      ((null lean) (progn (print-err "[FAIL] lean not found (this gate needs it)") 1))
+      (t (sh/with-temp-dir "shape-mutants"
+           (lambda ((tmp str)) -> i64 (run-gate! tmp lean (if (null n) 4 n) proof (nth 3 row))))))))

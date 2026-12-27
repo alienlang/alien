@@ -1,0 +1,60 @@
+#!/usr/bin/env alien-run
+;;; Regenerate or compare the typed alien-lean extraction of lib/ml/shape_fast.aln and lib/ml/shape.aln.
+;;; build/alien expands shape_fast.aln together with the ml.shape module it imports, and build/alien-lean
+;;; --typed --import-prelude extracts the roots of shape_roots.txt with every callee. The result must equal
+;;; ShapeExtracted.lean byte for byte.
+(import sh :as sh)
+(import str :as s)
+
+;; Checked-in extraction and the row that names its module, output, sources and roots.
+(def- target () -> str "bench/verify/ml/ShapeExtracted.lean")
+(def- roots-path () -> str "bench/verify/ml/shape_roots.txt")
+
+;; Read the single `module|output|sources|roots` row, or nil when any field does not match this gate.
+(def- roots-row () -> (? (list str)) (!fs-ro !try)
+  (let* ((lines (s/split-lines (s/trim (sh/read-file-or (roots-path) ""))))
+         (row (if (fx= (len lines) 1) (s/split-str (car lines) "|") nil)))
+    (if (and (fx= (len row) 4) (equal (car row) "ShapeExtracted") (equal (nth 1 row) (target))
+             (equal (nth 2 row) "lib/ml/shape_fast.aln") (fx> (len (nth 3 row)) 0))
+      row
+      nil)))
+
+;; Compare one fresh extraction with the checked-in file, rewriting it only under --generate.
+(def- compare ((fresh str) (update bool)) -> i64 (!io !fs !try)
+  (cond
+    ((equal fresh "") (progn (print-err "[FAIL] missing or empty shape extraction output") 1))
+    ((equal (sh/read-file-or (target) "") fresh)
+     (progn (print "[PASS] ShapeExtracted is byte-identical to a fresh alien-lean extraction") 0))
+    ((and update (sh/write-atomic (target) fresh 420)) (progn (print (cat "Updated " (target))) 0))
+    (update (progn (print-err (cat "[FAIL] cannot write " (target))) 1))
+    (else (progn (print-err (cat "[FAIL] " (target) " is stale or hand-edited (rerun with --generate)")) 1))))
+
+;; Expand both shipped modules, extract the listed roots, then compare.
+(def- extract ((alien str) (lean str) (roots str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
+  (let* ((expanded (sh/path-join dir "ShapeExtracted.expanded.aln"))
+         (out (sh/path-join dir "ShapeExtracted.lean"))
+         (r1 (sh/exec-cmd (list alien "--expand-macros" "--file" "lib/ml/shape_fast.aln" "--lib-dir" "lib"
+                                "--out" expanded) "")))
+    (if (not (fx= (at r1 0) 0))
+      (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)
+      (let ((r2 (sh/exec-cmd (list lean "--file" expanded "--module" "ShapeExtracted" "--import-prelude" "--typed"
+                                   "--roots" roots "--out" out) "")))
+        (if (not (fx= (at r2 0) 0))
+          (progn (print-err (cat "[FAIL] alien-lean ShapeExtracted: " (at r2 1) (at r2 2))) 1)
+          (compare (sh/read-file-or out "") update))))))
+
+;; Use the repository tools from the checkout root and fail closed when anything is missing.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (update (or (equal args (list "--generate")) (equal args (list "--update"))))
+         (alien (sh/abs-path "build/alien"))
+         (lean (sh/abs-path "build/alien-lean"))
+         (row (roots-row)))
+    (cond
+      ((not (or update (null args) (equal args (list "--check"))))
+       (progn (print-err "usage: check-shape-extraction.aln [--check | --generate]") 2))
+      ((null row) (progn (print-err (cat "[FAIL] shape extraction: missing or malformed " (roots-path))) 1))
+      ((not (sh/exec-p alien)) (progn (print-err "[FAIL] shape extraction: build/alien not found") 1))
+      ((not (sh/exec-p lean)) (progn (print-err "[FAIL] shape extraction: build/alien-lean not found") 1))
+      (else (sh/with-temp-dir "shape-extract"
+              (lambda ((dir str)) (extract alien lean (nth 3 row) dir update)))))))

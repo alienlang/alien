@@ -5464,8 +5464,8 @@ sync-doc-links: build/alien-compiler build/alien build/alien-run
 
 # Verify the Alien-ML Lean 4 proofs bench/verify/ml/*.lean (arena/plan memory safety, lossless speculative decoding,
 # Q8_0/Q4 quantization bounds, TP4 serving safety, RecSys, RecSys serving-kernel contracts with a fifteen-fault
-# mutation gate, OCP MXFP/CDNA4 and DCN launch contracts with per-claim refutations, and quantization layouts with an
-# extraction freshness check and an eleven-fault source mutation suite) and
+# mutation gate, OCP MXFP/CDNA4, DCN launch and tensor shape contracts with per-claim refutations, and quantization
+# layouts with an extraction freshness check and an eleven-fault source mutation suite) and
 # bench/verify/serve_scale/*.lean (AlienServe-Scale TP
 # sharding, staging slab, and collective protocol safety) through the m13 driver: one parallel batch (VERIFY_JOBS
 # workers) compiles and audits each file exactly once with `run_verify.aln --verify-acr-file` (the verify-acr gate:
@@ -5483,7 +5483,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 		command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 		set --; \
 	fi; \
-	for req in ArenaPlanProofs QuantBoundProofs QuantProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs RecSysServingKernelExtracted RecSysServingKernelProofs OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs DcnLaunchExtracted DcnLaunchProofs DcnWideExtracted DcnWideProofs DlrmLaunchExtracted DlrmLaunchProofs FlashAttnLaunchExtracted FlashAttnLaunchProofs PureAlnGpuProofs PureAlnGpuSm90aProofs; do \
+	for req in ArenaPlanProofs QuantBoundProofs QuantProofs SpecDecodeProofs ServingSafetyProofs RecSysProofs RecSysServingKernelExtracted RecSysServingKernelProofs OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs DcnLaunchExtracted DcnLaunchProofs DcnWideExtracted DcnWideProofs DlrmLaunchExtracted DlrmLaunchProofs FlashAttnLaunchExtracted FlashAttnLaunchProofs ShapeExtracted ShapeProofs PureAlnGpuProofs PureAlnGpuSm90aProofs; do \
 		[ -f "bench/verify/ml/$$req.lean" ] || { echo "ERROR: missing bench/verify/ml/$$req.lean" >&2; exit 1; }; \
 	done; \
 	for req in bench/verify/serve_scale/TpShardArenaProofs.lean bench/verify/serve_scale/TpCollectiveProtocolProofs.lean; do \
@@ -5493,6 +5493,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	build/alien-run --lib-dir lib bench/verify/ml/check-quant-extraction.aln --mutants "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check-recsys-serving-extraction.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln --check; \
+	build/alien-run --lib-dir lib bench/verify/ml/check-shape-extraction.aln --check; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DcnLaunchExtracted; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DcnWideExtracted; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DlrmLaunchExtracted; \
@@ -5500,6 +5501,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_recsys_serving_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
+	build/alien-run --lib-dir lib bench/verify/ml/check_shape_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_wide_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_dlrm_launch_mutants.aln "$$@"; \

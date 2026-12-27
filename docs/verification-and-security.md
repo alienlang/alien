@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**468** Lean 4 proof files prove **17,480 public / 25,235 total deduplicated theorems** with
+**470** Lean 4 proof files prove **17,546 public / 25,476 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -816,7 +816,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 148 files, 5,838 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 149 files, 5,897 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -835,7 +835,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 181 files, 3,193 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 182 files, 3,200 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -992,10 +992,11 @@ the approved recovery process.
     `QuantProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`,
     `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`,
     `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`,
-    `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
-  - **Files:** 20
-  - **Public Theorems:** 1,038
-  - **Total Theorems:** 1,135
+    `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `ShapeExtracted`, `ShapeProofs`, `PureAlnGpuProofs`,
+    `PureAlnGpuSm90aProofs`)
+  - **Files:** 22
+  - **Public Theorems:** 1,104
+  - **Total Theorems:** 1,376
   - **Quantization layout:** [QuantProofs.lean](../bench/verify/ml/QuantProofs.lean) has eight public
     theorems and 19 total. It checks scheme recognition and aliases, packed row sizes, GGML row padding,
     and Q8 descriptor extents over the typed extraction of [quant.aln](../lib/ml/quant.aln).
@@ -1095,6 +1096,26 @@ the approved recovery process.
     an exact set of fixtures. It checks clean witnesses and refutes every public claim and the generated bridge.
     Reduction splits written inline in the planner are checked by the plans, not proved. PTX and GPU
     execution are not proved.
+  - **Tensor shape math:** [`ShapeProofs`](../bench/verify/ml/ShapeProofs.lean) has 59 public theorems about
+    [`lib/ml/shape.aln`](../lib/ml/shape.aln) and [`lib/ml/shape_fast.aln`](../lib/ml/shape_fast.aln):
+    exact element counts and strides, in-buffer offsets, broadcasting, views, and agreement of the fast versions
+    with the reference. [`ShapeExtracted`](../bench/verify/ml/ShapeExtracted.lean) holds the extraction.
+    - **Scope:** the claims cover the extracted helpers, not every tensor view. In
+      [`lib/ml/tensor.aln`](../lib/ml/tensor.aln), the inline fast path of `t-slice` and the layouts built by
+      `t-unsqueeze` and `t-squeeze` are not covered. Neither are tensor kernels or emitted machine code.
+    - **Helpers not covered:** `shape-permute`, `shape-has-zero-stride-p`, `shape-rank`, `dim-nonneg`,
+      `flat-offset-1d-safe`, and the scalar `matmul-*`, `flash-*`, `kv-cache-*` and `shard-*` helpers.
+    - **Contiguity:** `contiguous_iff_layout` needs every dimension to be at least 1. With a zero dimension the
+      shipped check accepts any strides of the same rank.
+    - **Checked product:** the theorems hold for all 61-bit integers. The public contract is narrower: it takes
+      nonnegative arguments, and `--check-contracts` enforces that.
+    - **Fast-path agreement:** element count, validity and contiguity agree on all machine-integer lists. Strides
+      need a valid shape. Broadcast, expand and matmul need fewer than 10^9 entries in total. Axis swap needs equal
+      ranks of 2 to 4 and axes in range. Reshape agreement covers only a valid source whose element count equals the
+      fast product.
+
+    The [fault gate](../bench/verify/ml/check_shape_mutants.aln) refutes every public theorem on at least one of
+    40 source faults.
   - **Make Target / Notes:** `make verify-ml` (also run by `make verify`; includes pure Lean + Alien [`tests/ml/gpu/pure_aln_gpu_bridge_test.aln`](../tests/ml/gpu/pure_aln_gpu_bridge_test.aln) and [`tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`](../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln) Oracle 1 & 2 bridges; `RecSysServingKernelProofs` proves the typed mechanical extraction of the shipped `lib/ml/recsys_serve_mods/recsys_serving_contracts.aln` host contracts called by the serving pool, jagged attention planner, reload coordinator, sparse request validator, MXFP4 wrappers, tensor alignment, and double-buffered dataloader, with byte-exact extraction freshness and fifteen planted production faults, one per extracted function, killed by checked counterexamples in [`bench/verify/ml/check_recsys_serving_mutants.aln`](../bench/verify/ml/check_recsys_serving_mutants.aln); `OcpMxfpCdna4Proofs` (57 public / 76 total, plus 13 generated bridges in the extracted module) proves the typed mechanical extraction of the shipped `lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln` scalars called by the OCP MXFP codec and the CDNA planner, including the UE8M0 NaN and clamp rules, the nibble pack/unpack bijection, 128 alignment, CTA row coverage, pairwise-disjoint LDS bank groups for every phase in the 4,096-lane domain on both gfx950 and gfx942 under the shipped eight-element skew, the LDS capacity check, uniform HIP priorities, and MFMA tile and K counts, with byte-exact extraction freshness and 28 planted shipped-source faults plus seven native-only bridge divergences, with a direct checked refutation of every one of the 57 public theorems, in [`bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln`](../bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln); GPU kernel execution isn't in scope)
 - **AlienMVC Safety:**
   - **Directory / Files:** [`bench/verify/mvc/`](../bench/verify/mvc/) (`AlienMvcSafety`, `MvcGuardProofs`, `SyncCursorProofs`)
@@ -4481,9 +4502,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **468**
-  - **Public Theorems:** **17,480**
-  - **Total Theorems:** **25,235**
+  - **Files:** **470**
+  - **Public Theorems:** **17,546**
+  - **Total Theorems:** **25,476**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
