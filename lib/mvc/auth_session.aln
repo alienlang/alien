@@ -869,14 +869,14 @@
     (JwProbe (ref i64) (provider str) (reply (pid JwksReply)))
     (JwStop (ref i64) (reply (pid JwksReply))))
 
-  ;; JWKS replies: a document (nil = 503 or 401), a probe (state, fetch-gen, fetcher) and the stop acknowledgement.
-  (data JwksReply (JwDoc (ref i64) (doc (? str))) (JwState (ref i64) (state sym) (gen i64) (fetcher (? (pid sym))))
+  ;; JWKS replies: an indexed key set (nil = 503 or 401), a probe (state, fetch-gen, fetcher) and the stop acknowledgement.
+  (data JwksReply (JwDoc (ref i64) (doc (? ao/OidcJwks))) (JwState (ref i64) (state sym) (gen i64) (fetcher (? (pid sym))))
     (JwStopped (ref i64)))
 
   ;; One waiter of an in-flight fetch.
   (struct JwWait (ref i64) (kid (? str)) (deadline-ms i64) (reply (pid JwksReply)))
 
-  ;; One provider slot: 'idle, 'fetching or 'reclaiming; cached document (with its usable kids) and times; current fetch.
+  ;; One provider slot: 'idle, 'fetching or 'reclaiming; cached key set (parsed, with its usable kids) and times; current fetch.
   (struct JwSlot (state sym) (doc (? ao/OidcJwks)) (fetched-ms i64) (attempt-ms i64) (gen i64) (fetcher (? (pid sym))) (deadline-ms i64)
     (waiters (list JwWait)))
 
@@ -899,9 +899,9 @@
   (def jwks-refresh-entry ((doc (? ao/OidcJwks)) (cached (? ao/OidcJwks)) (fetched-ms i64) (now i64)) -> (pair (? ao/OidcJwks) i64)
     (cons (jwks-refresh-doc doc cached fetched-ms now) (if (null doc) fetched-ms now)))
 
-  ;; Return the document text iff doc is non-nil and satisfies the requested kid (or kid is nil); else nil.
-  (def jwks-doc-for-kid ((doc (? ao/OidcJwks)) (kid (? str))) -> (? str)
-    (if (and (not (null doc)) (or (null kid) (ao/oidc-jwks-has-kid doc kid))) (ao/oidcjwks-doc doc) nil))
+  ;; Return doc iff it is non-nil and satisfies the requested kid (or kid is nil); else nil.
+  (def jwks-doc-for-kid ((doc (? ao/OidcJwks)) (kid (? str))) -> (? ao/OidcJwks)
+    (if (and (not (null doc)) (or (null kid) (ao/oidc-jwks-has-kid doc kid))) doc nil))
 
   ;; True iff the slot is fresh and lists the requested key, when specified.
   (def- jw-slot-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
@@ -909,14 +909,14 @@
       (and (jw-fresh-p d (jwslot-fetched-ms sl) now) (not (null d)) (or (null kid) (ao/oidc-jwks-has-kid d kid)))))
 
   ;; Answer every waiter (dropping those past their deadline).
-  (def- jw-answer ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
+  (def- jw-answer ((ws (list JwWait)) (doc (? ao/OidcJwks)) (now i64)) -> bool (!actors !try)
     (if (null ws) t
       (progn (if (fx<= now (jwwait-deadline-ms (car ws))) (safe-send (jwwait-reply (car ws)) (JwDoc (jwwait-ref (car ws)) doc)) nil)
              (jw-answer (cdr ws) doc now))))
 
   ;; Fetcher body: one bounded GET of the JWKS URI, then the result and JwExit (both inside xa-try). Only a 200 body
   ;; that parses to at least one usable key is a document; anything else is nil, so the cache keeps its last good one. The
-  ;; one parse happens here, outside the cache actor, which only looks kids up.
+  ;; one parse happens here, outside the cache actor, which only looks kids up; logins verify against the parsed keys.
   (def- jw-fetch ((c wc/Client) (cache (pid JwksMsg)) (p str) (url str) (gen i64)) -> bool (!io !actors !fs-ro !try)
     (let* ((r (wc/client-request c (cc/make-clientreq "GET" url (list (cons "accept" "application/json")) "" nil (cat "oidc:" p) nil)))
            (doc (match r ((cc/ClientOk st _ body _ _) (if (fx= st 200) (ao/oidc-jwks-index body) nil)) (_ nil))))
@@ -1078,8 +1078,8 @@
   (def- drain-jw () -> bool !actors
     (recv-match ((JwDoc _ _) (drain-jw)) ((JwState _ _ _ _) (drain-jw)) ((JwStopped _) (drain-jw)) ((:after 0) t)))
 
-  ;; JWKS document of provider p listing kid; nil on invalid arguments, timeout, overload or an unknown kid.
-  (def jwks-get ((j (pid JwksMsg)) (p str) (kid (? str)) (wait-ms i64)) -> (? str) (!io !actors !try)
+  ;; Indexed JWKS of provider p listing kid, ready for ao/oidc-verify-claims; nil on invalid arguments, timeout, overload or an unknown kid.
+  (def jwks-get ((j (pid JwksMsg)) (p str) (kid (? str)) (wait-ms i64)) -> (? ao/OidcJwks) (!io !actors !try)
     (if (or (fx<= wait-ms 0) (fx= (len p) 0) (fx> (len p) 256)
             (and (not (null kid)) (or (fx= (len kid) 0) (fx> (len kid) 256))))
       nil
