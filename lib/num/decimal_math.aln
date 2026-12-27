@@ -392,17 +392,24 @@
     (let ((ay (iabs y)))
       (if (fx<= rr 8) (>= (* ay (fxshl 1 (fx- 8 rr))) m) (>= (* ay 256) (* m p2r)))))
 
-  ;; Shared CLZ-seeded integer sqrt estimate for top0 * 10^(2*k) (reused by both ilog-reduce and sqrt-pos fallback).
+  ;; Binary64 seeds the root within one unit for a positive fixnum.
+  ;; The integer gap to the square and the next square determine the exact floor.
+  (def- isqrt-fix ((x i64)) -> i64
+    (let ((n (ix (f64->int (f64sqrt (f64 x))))))
+      (if (fx= n 1073741824) 1073741823
+        (let ((gap (fx- x (fx* n n))))
+          (cond ((fx< gap 0) (fx- n 1))
+                ((fx> gap (fx* n 2)) (fx+ n 1))
+                (t n))))))
+
+  ;; Integer sqrt upper bound for top0 * 10^(2*k), shared by log reduction and decimal sqrt.
   (def- isqrt-top-seed ((top0 int) (k i64) (fallback int)) -> int
     (if (and (fixnump top0) (fx> top0 0))
-      (let* ((bits (fx- 64 (i64-clz top0)))
-             (r0 (fxshl 1 (fx+ (fxshr bits 1) 1)))
-             (rt (fx+ (isqrt-fix-loop top0 r0) 1)))
-        (* rt (c/pow10 k)))
+      (* (fx+ (isqrt-fix top0) 1) (c/pow10 k))
       fallback))
 
   ;; Applies log1p(y) = 2 log1p(y / (1 + sqrt(1 + y))) until y is small; returns (y . R).
-  ;; Threads p2r = 2^R and uses CLZ-seeded Newton sqrt to minimize BigInt divisions.
+  ;; Threads p2r = 2^R and uses a tight integer sqrt seed to minimize BigInt divisions.
   (def- ilog-reduce ((y int) (m int) (p i64) (rr i64) (p2r int)) -> (pair int i64)
     (if (not (ilog-big-p y m rr p2r)) (cons y rr)
       (let* ((d (div-nearest y p2r))
@@ -519,14 +526,10 @@
   (def- isqrt-from ((cc int) (n int)) -> int
     (let ((q (/ cc n))) (if (<= n q) n (isqrt-from cc (/ (+ n q) 2)))))
 
-  ;; Exact integer floor(sqrt(top)) for positive fixnum top via CLZ-seeded Newton iteration.
-  (def- isqrt-fix-loop ((top i64) (n i64)) -> i64
-    (let ((q (fx/ top n))) (if (fx<= n q) n (isqrt-fix-loop top (fxshr (fx+ n q) 1)))))
-
   ;; A tight integer-only upper bound for floor(sqrt(cc)) reusing shared isqrt-top-seed.
   (def- isqrt-seed ((cc int) (prec i64)) -> int
     (if (fx<= prec 9)
-      (if (fixnump cc) (fxshl 1 (fx+ (fxshr (fx- 64 (i64-clz cc)) 1) 1)) (c/pow10 prec))
+      (c/pow10 prec)
       (let ((k (fx- prec 8)))
         (isqrt-top-seed (+ (/ cc (c/pow10 (fx* 2 k))) 1) k (c/pow10 prec)))))
 
@@ -541,17 +544,24 @@
   ;; Square root of a positive value: c * 100^e with the coefficient scaled to prec + 1 base-100 digits.
   (def- sqrt-pos ((ctx c/DecCtx) (x c/Dec)) -> (r/Result c/Dec str)
     (let* ((prec (fx+ (c/decctx-prec ctx) 1)) (xe (c/dec-ex x)) (nd (c/dec-nd x)) (odd (= (mod xe 2) 1))
-           (e0 (/ xe 2)) (cc0 (if odd (* (c/dec-coef x) 10) (c/dec-coef x)))
+           (e0 (/ xe 2)) (coef (c/dec-coef x)) (cc0 (if odd (* coef 10) coef))
            (l (if odd (fx+ (fxshr nd 1) 1) (fxshr (fx+ nd 1) 1))) (shift (fx- prec l))
-           (cc (if (fx>= shift 0) (* cc0 (c/pow10 (fx* 2 shift))) (/ cc0 (c/pow10 (fx* -2 shift)))))
-           (exact0 (if (fx>= shift 0) t (= (* cc (c/pow10 (fx* -2 shift))) cc0)))
-           (n (isqrt-from cc (isqrt-seed cc prec))) (e (- e0 shift))
-           (exact (and exact0 (= (* n n) cc))))
-      (if exact
-        (let ((n2 (if (fx>= shift 0) (/ n (c/pow10 shift)) (* n (c/pow10 (fx- 0 shift))))))
-          (c/dec-fix (half-even ctx) 0 n2 (+ e shift) (c/ndigits n2)))
+           (hc (half-even ctx))
+           (root (if (and (fx>= shift 0) (fixnump cc0)) (isqrt-fix cc0) 0)))
+      (if (and (fx> root 0) (= (fx* root root) cc0))
+        (c/dec-fix hc 0 root e0 (c/ndigits root))
+        (sqrt-scaled hc cc0 e0 shift prec))))
+
+  ;; Rounds the square root using one extra decimal digit and sticky information from the square.
+  (def- sqrt-scaled ((hc c/DecCtx) (cc0 int) (e0 int) (shift i64) (prec i64)) -> (r/Result c/Dec str)
+    (let* ((k (if (fx< shift 0) (fx- 0 shift) shift)) (p (c/pow10 (fx* 2 k)))
+           (cc (if (fx>= shift 0) (* cc0 p) (/ cc0 p)))
+           (n (if (fixnump cc) (isqrt-fix cc) (isqrt-from cc (isqrt-seed cc prec)))))
+      (if (and (= (* n n) cc) (or (fx>= shift 0) (= (* cc p) cc0)))
+        (let* ((p1 (c/pow10 k)) (n2 (if (fx>= shift 0) (/ n p1) (* n p1))))
+          (c/dec-fix hc 0 n2 e0 (c/ndigits n2)))
         (let ((n2 (if (= (mod n 5) 0) (+ n 1) n)))
-          (c/dec-fix (half-even ctx) 0 n2 e (c/ndigits n2))))))
+          (c/dec-fix hc 0 n2 (- e0 shift) (c/ndigits n2))))))
 
   ;; ---------------------------------------------------------------------------
   ;; exp
@@ -752,8 +762,10 @@
                 (let* ((k (- (if (< e (- adju p)) e (- adju p)) 2)) (wc (- (* uc (c/pow10 (ix (- e k)))) 1)))
                   (c/dec-fix (half-even ctx) (if (< wc 0) 1 0) (iabs wc) k (c/ndigits (iabs wc)))))))))))
 
-  ;; True when x is exactly one.
-  (def- one-p ((x c/Dec)) -> bool (c/dec-eq x (c/dec-one)))
+  ;; Tests magnitude one by comparing the coefficient with the power of ten at the same scale.
+  (def- unit-magnitude-p ((x c/Dec)) -> bool
+    (let ((nd (fx- (c/dec-nd x) 1)))
+      (and (= (c/dec-ex x) (fx- 0 nd)) (= (c/dec-coef x) (c/pow10 nd)))))
 
   ;; Normalizes positive Q4.220 a >= 0.01 into [1, 10) returning (values w3 w2 w1 w0 e10).
   (def- ln-q-scale ((a3 i64) (a2 i64) (a1 i64) (a0 i64) (e10 i64)) -> (values i64 i64 i64 i64 i64)
@@ -791,7 +803,7 @@
       ((not (c/ctx-ok-p ctx)) (r/Err "decimal: invalid context"))
       ((c/dec-zero-p x) (r/Err "decimal: Special: the logarithm of zero is -Infinity"))
       ((c/dec-neg-p x) (r/Err "decimal: InvalidOperation: logarithm of a negative value"))
-      ((and (not ten) (one-p x)) (r/Ok (c/dec-zero)))
+      ((and (not ten) (unit-magnitude-p x)) (r/Ok (c/dec-zero)))
       ((and ten (= (c/dec-coef x) (c/pow10 (fx- (c/dec-nd x) 1))))
        (let ((a (c/dec-adjusted x))) (c/dec-fix (half-even ctx) (if (< a 0) 1 0) (iabs a) 0 (c/ndigits (iabs a)))))
       (t (let ((fast (if ten nil (ln-q220-direct (half-even ctx) x))))
@@ -826,8 +838,10 @@
 
   ;; |y| as an exact integer (y integral, |y| below 10^1100).
   (def- int-value ((y c/Dec)) -> int
-    (let ((e (c/dec-ex y)))
-      (if (>= e 0) (* (c/dec-coef y) (c/pow10 (ix e))) (/ (c/dec-coef y) (c/pow10 (ix (- 0 e)))))))
+    (let ((e (c/dec-ex y)) (coef (c/dec-coef y)))
+      (cond ((= e 0) coef)
+            ((> e 0) (* coef (c/pow10 (ix e))))
+            (t (/ coef (c/pow10 (ix (- 0 e))))))))
 
   ;; x^y for |x| == 1 (libmpdec _qcheck_pow_one): one with shift trailing zeros, where shift is 0 for a negative
   ;; integral y, prec - 1 for a non-integral y, and otherwise y * -exp(x) multiplied in ctx itself (so a product
@@ -854,7 +868,7 @@
 
   ;; libmpdec _qcheck_pow_bounds: Err on certain overflow, the underflow result on certain underflow, else nil.
   (def- pow-bounds ((ctx c/DecCtx) (x c/Dec) (y c/Dec) (rs i64)) -> (? (r/Result c/Dec str))
-    (let* ((lb (+ (lower-bound-zeta (c/dec-copy-abs x)) (c/dec-adjusted y)))
+    (let* ((lb (+ (lower-bound-zeta x) (c/dec-adjusted y)))
            (big (if (< (c/dec-adjusted x) 0) (c/dec-neg-p y) (not (c/dec-neg-p y)))))
       (cond
         (big
@@ -875,28 +889,29 @@
             (ok-let ((m (wmul w sq base))) (pow-ltr-bits w m base hi lo (fx- k 1)))
             (pow-ltr-bits w sq base hi lo (fx- k 1)))))))
 
-  ;; Left-to-right binary exponentiation over the bits of n < 2^64 below bit k (libmpdec _mpd_qpow_uint).
-  (def- pow-ltr ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int) (k i64)) -> (r/Result c/Dec str)
+  ;; Starts left-to-right exponentiation below the leading bit of 0 < n < 2^64.
+  (def- pow-ltr ((w c/DecCtx) (base c/Dec) (n int)) -> (r/Result c/Dec str)
     (if (fixnump n)
-      (pow-ltr-bits w acc base (fxshr n 32) (fxand n 4294967295) k)
+      (pow-ltr-bits w base base (fxshr n 32) (fxand n 4294967295) (fx- 62 (i64-clz n)))
       (let* ((hi (ix (/ n 4294967296))) (lo (ix (- n (* hi 4294967296)))))
-        (pow-ltr-bits w acc base hi lo k))))
+        (pow-ltr-bits w base base hi lo (fx- 94 (i64-clz hi))))))
 
   ;; Right-to-left binary exponentiation (libmpdec _mpd_qpow_mpd, exponents of 2^64 and above).
   (def- pow-rtl ((w c/DecCtx) (acc c/Dec) (base c/Dec) (n int)) -> (r/Result c/Dec str)
     (if (= n 0) (r/Ok acc)
-      (ok-let ((acc2 (if (= (mod n 2) 1) (wmul w acc base) (r/Ok acc))))
-        (if (= (/ n 2) 0) (r/Ok acc2)
-          (ok-let ((b2 (wmul w base base))) (pow-rtl w acc2 b2 (/ n 2)))))))
+      (let ((next (/ n 2)))
+        (ok-let ((acc2 (if (= (mod n 2) 1) (wmul w acc base) (r/Ok acc))))
+          (if (= next 0) (r/Ok acc2)
+            (ok-let ((b2 (wmul w base base))) (pow-rtl w acc2 b2 next)))))))
 
   ;; x^y for integral y (libmpdec _mpd_qpow_int): the working precision grows by digits(y) + 2 (+1 when y < 0).
   (def- pow-int ((ctx c/DecCtx) (x c/Dec) (y c/Dec) (rs i64)) -> (r/Result c/Dec str)
     (let ((ydig (+ (c/dec-nd y) (c/dec-ex y))))
       (if (> ydig 1000) (r/Err "decimal: limit: integral exponent too large")
         (let* ((neg (c/dec-neg-p y)) (wp (fx+ (fx+ (c/decctx-prec ctx) (ix ydig)) (if neg 3 2)))
-               (w (c/ctx-work ctx wp (c/RHalfEven) nil)) (n (int-value y)) (ax (c/dec-copy-abs x)))
+               (w (c/ctx-work ctx wp (c/RHalfEven) nil)) (n (int-value y)) (ax (if (c/dec-neg-p x) (c/dec-copy-abs x) x)))
           (ok-let ((tb (if neg (c/dec-div w (c/dec-one) ax) (r/Ok ax)))
-                   (res (if (< n 18446744073709551616) (pow-ltr w tb tb n (fx- (nbits n) 2))
+                   (res (if (< n 18446744073709551616) (pow-ltr w tb n)
                           (pow-rtl w (c/dec-one) tb n))))
             (c/dec-fix ctx rs (c/dec-coef res) (c/dec-ex res) (c/dec-nd res)))))))
 
@@ -909,7 +924,7 @@
       (if (fx> wp (fx+ (c/declimits-max-prec (c/decctx-lim ctx)) 23)) (r/Err "decimal: limit: base has too many digits")
         (let ((w (c/ctx-work ctx wp (c/RHalfEven) t)))
           (ok-let ((l (dec-ln w x)) (m (c/dec-mul w l y)) (e (dec-exp w m)))
-            (if (one-p e) (r/Ok (c/dec-make 0 (c/pow10 (fx- p 1)) (- 1 p)))
+            (if (unit-magnitude-p e) (r/Ok (c/dec-make 0 (c/pow10 (fx- p 1)) (- 1 p)))
               (c/dec-fix ctx 0 (c/dec-coef e) (c/dec-ex e) (c/dec-nd e))))))))
 
   ;; x^y (Python's ** under the C decimal module): 0^0 and negative bases with non-integral exponents are
@@ -924,7 +939,7 @@
                  (t (r/Ok (c/dec-make rs 0 0)))))
           ((and (c/dec-neg-p x) (not intexp)) (r/Err "decimal: InvalidOperation: negative base with a non-integral exponent"))
           ((c/dec-zero-p y) (r/Ok (c/dec-make rs 1 0)))
-          ((one-p (c/dec-copy-abs x)) (pow-one ctx x y intexp rs))
+          ((unit-magnitude-p x) (pow-one ctx x y intexp rs))
           (t (let ((b (pow-bounds ctx x y rs)))
                (cond ((not (null b)) b)
                      (intexp (pow-int ctx x y rs))
