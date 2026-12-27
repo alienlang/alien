@@ -806,17 +806,17 @@
     (let ((s (cat pad (xae-format-pretty (car xs) ind))))
       (xae-fmt-pretty-items (cdr xs) ind pad (cons s acc)))))
 
-;; 88-column pretty printer for def/let/par-let/if/progn forms matching native format-program.
+;; 88-column pretty printer breaking long defun, let, if and progn forms. As in native format-program, def, def-,
+;; defun-local and par-let always stay on one line.
 (def xae-format-pretty (val (ind i64)) -> str
-  (if (and (pairp val) (or (eq (car val) 'defun) (eq (car val) 'defun-local) (eq (car val) 'def) (eq (car val) 'def-)))
+  (if (and (pairp val) (eq (car val) 'defun))
     (let ((n (xae-proper-list-len-loop val 0)))
       (if (fx>= n 4)
-        (let* ((kw (str (car val)))
-               (nm (xae-format-sexp (nth 1 val)))
+        (let* ((nm (xae-format-sexp (nth 1 val)))
                (ps (nth 2 val))
                (pstr (xae-format-sexp ps))
                (body (cdr (cddr val)))
-               (hdr (cat "(" kw " " nm " " pstr))
+               (hdr (cat "(defun " nm " " pstr))
                (flat (cat hdr " " (xae-fmt-list-sep body " " nil) ")")))
           (if (fx<= (fx+ (len flat) ind) 88)
             flat
@@ -834,15 +834,14 @@
                    (nind (fx+ ind 2))
                    (pad (cat "\n" (xae-spaces nind))))
               (cond
-                ((and (or (eq hd 'let) (eq hd 'par-let)) (fx>= n 3) (pairp (nth 1 val)))
-                 (let* ((kw (str hd))
-                        (bnds (nth 1 val))
-                        (bindind (fx+ ind (if (eq hd 'let) 6 10)))
+                ((and (eq hd 'let) (fx>= n 3) (pairp (nth 1 val)))
+                 (let* ((bnds (nth 1 val))
+                        (bindind (fx+ ind 6))
                         (bpad (cat "\n" (xae-spaces bindind)))
                         (first-b (xae-format-pretty (car bnds) bindind))
                         (rest-b (xae-fmt-pretty-items (cdr bnds) bindind bpad nil))
                         (body (cddr val)))
-                   (cat "(" kw " (" first-b rest-b ")"
+                   (cat "(let (" first-b rest-b ")"
                                   (xae-fmt-pretty-items body nind pad nil) ")")))
                 ((and (eq hd 'if) (or (fx= n 3) (fx= n 4)))
                  (let ((tst (xae-format-pretty (nth 1 val) (fx+ ind 4)))
