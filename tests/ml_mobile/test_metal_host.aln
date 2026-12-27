@@ -334,9 +334,9 @@
 ;; Verify pinned Metal C-header constants match BOTH ext/ml_mobile headers (exact integer tokens via
 ;; tc/check-header-constants) AND tests/ml_mobile/runtime/rt_metal_host_abi.aln definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
-  (let* ((h-mtl (read-file "ext/ml_mobile/ampk_metal.h"))
-         (h-abi (read-file "ext/ml_mobile/ampk_metal_abi.h"))
-         (h-msl (read-file "ext/ml_mobile/ampk_metal_msl.h"))
+  (let* ((h-mtl (read-file "ext/ml_mobile/include/ampk_metal.h"))
+         (h-abi (read-file "ext/ml_mobile/include/ampk_metal_abi.h"))
+         (h-msl (read-file "ext/ml_mobile/include/ampk_metal_msl.h"))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
          (c-hdr (cat h-pub (cat "\n" (cat h-mtl (cat "\n" h-abi)))))
@@ -446,7 +446,7 @@
                  c3))
            (c5 (if (and is-mac (fx= (at c4 0) 0))
                  (sh/exec-cmd (cons cc (append extra (list opt "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                           "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Wall" "-Wextra" "-Werror"
+                                                           "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Wall" "-Wextra" "-Werror"
                                                            "-c" "ext/ml_mobile/ampk_metal.m" "-o" mt-o))) "")
                  c4))
            (mac-objs (if is-mac (list ap-o mt-o "-framework" "Foundation" "-framework" "Metal") nil))
@@ -488,7 +488,7 @@
               (e3-o (cat fdir "/metal_e3_native.o"))
               (bin (cat fdir "/fs_nolibc_bin"))
               (fl (list "-std=c11" "-Os" "-ffreestanding" "-fno-builtin" "-fno-stack-protector"
-                        "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"))
+                        "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"))
               (c1 (sh/exec-cmd (cons cc (append fl (list "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" meta-o))) ""))
               (c2 (if (fx= (at c1 0) 0)
                     (sh/exec-cmd (cons cc (append fl (list "-c" stub-c "-o" stub-o))) "")

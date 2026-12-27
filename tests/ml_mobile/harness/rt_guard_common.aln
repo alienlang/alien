@@ -16,7 +16,7 @@
 
   ;; Canonical &ampk_tier_scalar from dispatch_bridge.c (ABI constants pinned in mlm_abi_pins.aln).
   (extern-c x-scalar-tier "dt_scalar_tier" () -> c-ptr)
-  ;; Direct AMPK tier lookup (ext/ml_mobile/ampk_kernels.h).
+  ;; Direct AMPK tier lookup (ext/ml_mobile/include/ampk_kernels.h).
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
 
   ;; Allocate bytes ending flush against a trailing PROT_NONE guard page.
@@ -162,7 +162,7 @@
         nil)
       0))
 
-  ;; Layout byte constants (checked by tests/ml_mobile/mlm_abi_pins.aln against ext/ml_mobile/ampk_kernels.h).
+  ;; Layout byte constants (checked by tests/ml_mobile/mlm_abi_pins.aln against ext/ml_mobile/include/ampk_kernels.h).
   (def k-a8-32 () -> i64 36)
   ;; A8_256 block byte width.
   (def k-a8-256 () -> i64 276)

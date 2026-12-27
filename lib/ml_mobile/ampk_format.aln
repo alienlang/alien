@@ -1,6 +1,6 @@
 ;;; lib/ml_mobile/ampk_format.aln -- the AMPK v1 container writer.
 ;;;
-;;; Pure (--caps none). Mirrors the byte layout of ext/ml_mobile/ampk_format.h (docs/ALIEN-ML-MOBILE-DESIGN.md,
+;;; Pure (--caps none). Mirrors the byte layout of ext/ml_mobile/include/ampk_format.h (docs/ALIEN-ML-MOBILE-DESIGN.md,
 ;;; Section 4 and Appendix A) and lays out a package as one byte string: the 128-byte header, 16 section
 ;;; descriptors, META at offset 640, every later section at align_up(previous end, 2^align) with zero gaps,
 ;;; WEIGHTS last among the known sections, weight spans on 16 KiB boundaries holding 64-byte aligned arrays,

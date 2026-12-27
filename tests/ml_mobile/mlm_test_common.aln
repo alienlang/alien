@@ -78,14 +78,14 @@
       ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
       (t (mk-find (cdr as) cnd name))))
 
-  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include path.
+  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include paths.
   (def prod-flags () -> (list str) !fs-ro
-    (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile")))
+    (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile" "-Iext/ml_mobile/include")))
 
-  ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus -Iext/ml_mobile,
-  ;; for suites that pass an explicit optimization level per build.
+  ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus the same include
+  ;; paths, for suites that pass an explicit optimization level per build.
   (def base-flags () -> (list str) !fs-ro
-    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Iext/ml_mobile")))
+    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Iext/ml_mobile" "-Iext/ml_mobile/include")))
 
   ;; Drop -O* flags from a compiler flag list.
   (def- drop-opt-flags ((fs (list str))) -> (list str)
