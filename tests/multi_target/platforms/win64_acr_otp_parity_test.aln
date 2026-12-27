@@ -10,8 +10,8 @@
 ;;;   pubsub       topics of the message broker, unsubscribing, a killed subscriber
 ;;;   lanes        a scheduler with priority lanes
 ;;; One more program, names, uses the cluster name registry, which the Win64 actor runtime does not support yet. It runs on
-;;; Linux, and the Win64 build must refuse it by the name of the missing call. Once the build accepts it, it has to pass the
-;;; comparison like the others.
+;;; Linux, and the Win64 build must refuse it by the names of one or more missing runtime calls, all of them known here. Once
+;;; the build accepts it, it has to pass the comparison like the others.
 ;;; The Win64 programs run under Wine, which is not Windows: it builds threads, waits and sockets on those of Linux. A pass
 ;;; here does not replace a run on real Windows.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_acr_otp_parity_test.aln [-- --no-skip]
@@ -55,8 +55,8 @@
 ;; Runs that must print the same transcript, and the line that ends it.
 (struct Group (last str) (setups (list Setup)))
 
-;; A fixture and its runs. missing names the runtime calls that the Win64 build refuses in it, one of them first, and is
-;; empty for a supported program.
+;; A fixture and its runs. missing names every runtime call that the Win64 build may refuse in it, and is empty for a
+;; supported program.
 (struct Program (name str) (groups (list Group)) (missing (list str)))
 
 ;; Command line that links an object into an executable.
@@ -73,6 +73,9 @@
 ;; One damaged field of the sample executable: what it stands for, the offset of a 32-bit field and its new value, and the
 ;; fault that has to be found.
 (struct Damage (what str) (offset i64) (value i64) (fault str))
+
+;; Output of a build that refuses calls: what it stands for, the text, and the list of calls to accept in it, or nil.
+(struct Refusal (what str) (text str) (calls (? str)))
 
 ;; Counts so far, and the Linux transcript of each group (nil when it failed).
 (type Progress (pair Tally (list (? str))))
@@ -92,6 +95,9 @@
     (list (make-Setup "cap8-w1" (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_MAX_MBOX=8") (list "--" "cap"))
           (make-Setup "cap8-w4" (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_MBOX=8") (list "--" "cap")))))
 
+;; Runtime calls of the cluster name registry that the Win64 build refuses.
+(def- node-calls () -> (list str) (list "rt_acr_node_listen" "rt_acr_node_connect"))
+
 ;; Every program. All but names must run on both targets.
 (def- programs () -> (list Program)
   (list
@@ -104,7 +110,7 @@
     ;; A node needs a cookie.
     (make-Program "names"
       (list (make-Group "PASS names" (list (make-Setup "w4" (list "ALIEN_ACR_WORKERS=4" "ALIEN_NODE_COOKIE=win64-acr-otp-parity") nil))))
-      (list "rt_acr_node_listen"))))
+      (node-calls))))
 
 ;; What a failed command did, as text to print below its check.
 (def- outcome ((what str) (r (list any))) -> str (cat "    " what ": exit " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r)))
@@ -194,16 +200,16 @@
         ((null (cdr at)) (first-runs st tl label bin (Program-groups pg) nil))
         (t (cons (compare-groups st tl label nil bin (Program-groups pg) (cdr at)) (cdr at)))))))
 
-;; First of names that text reports as the refused call, or nil.
-(def- refused ((text str) (names (list str))) -> (? str)
-  (cond
-    ((null names) nil)
-    ((s/contains text (cat "acr-coff: unsupported Windows user target: " (car names) "\n")) (car names))
-    (t (refused text (cdr names)))))
-
 ;; The strings of xs that ok accepts, in reverse order.
 (def- keep ((ok (fn (str) bool)) (xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) acc (keep ok (cdr xs) (if (funcall ok (car xs)) (cons (car xs) acc) acc))))
+
+;; The runtime calls that the build error in text refuses, as it lists them, or nil. The list is one or more names with ", "
+;; between them up to the end of the line, and each has to be in names, so that no other missing call goes unnoticed.
+(def- refused ((text str) (names (list str))) -> (? str)
+  (let* ((lead "acr-coff: unsupported Windows user target: ") (found (string-find text lead 0)) (start (fx+ found (len lead)))
+         (end (if (fx< found 0) -1 (string-find text "\n" start))) (calls (if (fx< end 0) "" (sub text start end))))
+    (if (null (keep (lambda ((name str)) -> bool (null (member name names))) (s/split-str calls ", ") nil)) calls nil)))
 
 ;; Win32 calls that every actor program makes: memory, output, exit, threads, fibers, waits and sockets.
 (def- win32-calls () -> (list str)
@@ -319,6 +325,35 @@
       (if ok nil (print (cat "    want: " (Damage-fault d) "\n    got:  " fault)))
       (check-damages (tally3-check st (cat "the executable check refuses " (Damage-what d)) ok) exe (cdr ds)))))
 
+;; Refusals of the names program. The first is what the compiler prints today.
+(def- refusals () -> (list Refusal)
+  (let* ((lead "LispError: acr-coff: unsupported Windows user target: ") (one "rt_acr_node_listen") (two "rt_acr_node_connect")
+         (both (cat one ", " two)) (swapped (cat two ", " one)) (extra "rt_ffi_alloc_buf"))
+    (list
+      (make-Refusal "the error of the compiler" (cat lead both "\nBacktrace:\n    at xa-acr-coff-check-refs\n") both)
+      (make-Refusal "both calls in the other order" (cat lead swapped "\n") swapped)
+      (make-Refusal "only the first call" (cat lead one "\n") one)
+      (make-Refusal "only the second call" (cat lead two "\n") two)
+      (make-Refusal "an unknown call before the others" (cat lead extra ", " both "\n") nil)
+      (make-Refusal "an unknown call between the others" (cat lead one ", " extra ", " two "\n") nil)
+      (make-Refusal "an unknown call after the others" (cat lead both ", " extra "\n") nil)
+      (make-Refusal "an unknown call instead of the second" (cat lead one ", " extra "\n") nil)
+      (make-Refusal "a second call that only starts like a known one" (cat lead both "_all\n") nil)
+      (make-Refusal "only an unknown call" (cat lead extra "\n") nil)
+      (make-Refusal "a list that ends in a separator" (cat lead one ", \n") nil)
+      (make-Refusal "a list that ends in a comma" (cat lead one ",\n") nil)
+      (make-Refusal "an empty name between the calls" (cat lead one ", , " two "\n") nil)
+      (make-Refusal "an empty list" (cat lead "\n") nil)
+      (make-Refusal "a list without a line end" (cat lead both) nil)
+      (make-Refusal "another error" (cat "LispError: " both "\n") nil))))
+
+;; Check that refused accepts the calls of each refusal, or none.
+(def- check-refusals ((st Tally) (rs (list Refusal))) -> Tally !io
+  (if (null rs) st
+    (let* ((want (Refusal-calls (car rs))) (got (refused (Refusal-text (car rs)) (node-calls))) (ok (equal got want)))
+      (if ok nil (print (cat "    want: " (or want "(none)") "\n    got:  " (or got "(none)"))))
+      (check-refusals (tally3-check st (cat "the refusal check " (if (null want) "rejects " "accepts ") (Refusal-what (car rs))) ok) (cdr rs)))))
+
 ;; Record that the check name cannot run without what, a linker or a runner. This is the only place that skips. Hosted CI
 ;; may lack both.
 (def- missing ((st Tally) (tl Tools) (name str) (what str)) -> Tally !io
@@ -337,7 +372,7 @@
           ((null wants) (tally3-check st1 (cat label " has a Linux transcript") nil))
           (t (compare-groups st1 tl label (Tools-run tl) exe (Program-groups pg) wants)))))))
 
-;; Build a program for Win64 and run it, or check that the build refuses it for the known reason.
+;; Build a program for Win64 and run it, or check that the build refuses it for known reasons only.
 (def- win-side ((pg Program) (opt str) (tl Tools) (at Progress)) -> Progress (!io !fs-ro !exec !try)
   (let* ((name (Program-name pg)) (label (cat "Win64 " opt " " name)) (obj (cat (Tools-dir tl) "/" name opt ".obj"))
          (r (compile tl name opt (list "--target" "win64" "--out-obj" obj))) (ok (and (fx= (nth 0 r) 0) (amd64-coff-p obj)))
@@ -643,7 +678,8 @@
 ;; Check the parts of this test that decide what counts as a failure.
 (def- check-self () -> Tally !io
   (let* ((exe (sample-exe)) (note "wine: created the configuration directory '/p'\n") (ok (lambda ((err str)) -> bool (startup-ok-p "/p" err)))
-         (st (check-damages (tally3-check (list 0 0 0) "the executable check accepts a valid executable" (equal (exe-fault exe) "")) exe (damages)))
+         (st0 (check-damages (tally3-check (list 0 0 0) "the executable check accepts a valid executable" (equal (exe-fault exe) "")) exe (damages)))
+         (st (check-refusals st0 (refusals)))
          (st1 (tally3-check st "only whole Wine startup notes about the prefix are accepted"
                 (and (funcall ok "") (funcall ok note) (funcall ok (cat note "wine: configuration in L\"/p\" has been updated.\n"))
                      (not (funcall ok (cat "wine: configuration in " note "'/p' has been updated.\n"))) (not (funcall ok (cat note "\n")))
