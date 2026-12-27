@@ -525,14 +525,16 @@
                (sst (car sp)) (ns (vec-len sst)) (nc (cdr sp)))
           (if (fx= nc 0)
             (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
-            (let* ((trim (and (fx> w 1) (fx< seg-cap 132)))
+            (let* ((rgs (lane-ranges nc events seg-cap))
+                   ;; Trim only when multi-lane and keep < 528 - keep (2*seg-cap < 264 => seg-cap < 132).
+                   (trim (and (fx> w 1) (not (null (cdr rgs))) (fx< seg-cap 132)))
                    (keep (fxshl seg-cap 1))
                    (probe (lambda ((rg (pair i64 i64))) -> f64-vec
                             (let* ((lo (fx+ (car rg) 0)) (s0 (q2-find-stripe sst 0 (fx- ns 1) lo))
                                    (acc (ej/dw-q4-u8-walk sst s0 (fx- lo (vec-ref (vec-ref sst s0) 1)) (fx- (cdr rg) lo)
                                                           lut qcfg (s/dw-make-f64-vec-mut 528 0.0))))
                               (if trim (ej/dw-q4-copy-f64 acc 0 keep (s/dw-make-f64-vec-mut keep 0.0)) acc))))
-                   (ps (map-jobs w probe (lane-ranges nc events seg-cap))))
+                   (ps (map-jobs w probe rgs)))
               (if (and ps (null (cdr ps))) (ea/dw-unpack-inter (car ps) seg-cap)
                 (fold-inter ps seg-cap (s/dw-make-f64-vec-mut keep 0.0))))))
         (let* ((u-chs (all-table-chunks ust 0 (pvec-empty) 0 (pvec-empty)))

@@ -467,7 +467,7 @@
     (if (fx< (pvec-len stripes) 0) (dw-q4-surv-stripes stripes qcfg)
       (q4-surv-stripes-lp stripes 0 (pvec-len stripes) qcfg 0 0 nil)))
 
-  ;; Copy f64-vec src[i..n) into dst[i..n) (shared by dw-q4-u8-walk padding and exec_par Q4 lane trimming).
+  ;; Copy f64-vec src[i..n) into dst[i..n); requires 0 <= i <= n <= len(src), len(dst).
   (def dw-q4-copy-f64 ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst (dw-q4-copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
 
