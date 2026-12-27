@@ -185,26 +185,18 @@
   ;; 2. Byte, Address & Checksum Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Read unsigned 16-bit big-endian integer from s at offset off via native bswap word load.
-  (def- u16-be ((s str) (off i64)) -> i64
-    (bytes-u16be-at s off))
-
-  ;; Read unsigned 32-bit big-endian integer from s at offset off via native bswap word load.
-  (def- u32-be ((s str) (off i64)) -> i64
-    (bytes-u32be-at s off))
-
   ;; Append unsigned 16-bit big-endian integer to an affine strbuf in one u16 store.
   (def- push-u16-be ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
-  ;; Append unsigned 32-bit big-endian integer to an affine strbuf in one u32 store.
-  (def- push-u32-be ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-u32! sb (fxor (fxor (fxand (fxshr v 24) 255) (fxshl (fxand (fxshr v 16) 255) 8))
-                               (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24)))))
-
   ;; Read big-endian 16-bit hextet idx (0..7) from 16-byte IPv6 address b.
   (def- v6-hextet ((b str) (idx i64)) -> i64
     (bytes-u16be-at b (fxshl idx 1)))
+
+  ;; Raw effective zone of a 16-byte source address, from the shared access kernel.
+  (def- v6-zone-of ((a str)) -> i64
+    (acc/os-net-zone-v6 (v6-hextet a 0) (v6-hextet a 1) (v6-hextet a 2) (v6-hextet a 3)
+                        (v6-hextet a 4) (v6-hextet a 5) (v6-hextet a 6) (v6-hextet a 7)))
 
   ;; True iff s is a 16-byte raw IPv6 address.
   (def os-net-ipv6-valid-p ((s str)) -> bool
@@ -257,39 +249,19 @@
     (and (fx= (len target) 16) (fx= (len own) 16) (fx>= plen 1) (fx<= plen 128)
          (v6-pfx-eq-loop target own 0 plen)))
 
-  ;; Append n zero bytes to an affine strbuf.
-  (def- push-zero-bytes ((sb !strbuf) (n i64)) -> !strbuf
-    (if (fx<= n 0)
-      sb
-      (push-zero-bytes (strbuf-push-byte! sb 0) (fx- n 1))))
-
-  ;; Derive solicited-node multicast address ff02::1:ffXX:XXXX for 16-byte unicast ip.
+  ;; Derive solicited-node multicast address ff02::1:ffXX:XXXX for 16-byte unicast ip
+  ;; (one u64 and one u32 store cover the fixed prefix, then the low 24 bits are copied in one go).
   (def os-net-ipv6-solicited-node-mcast ((ip str)) -> str
     (if (not (fx= (len ip) 16))
       ""
-      (let* (((sb !strbuf) (strbuf-new 16))
-             ((s1 !strbuf) (strbuf-push-byte! sb 255))
-             ((s2 !strbuf) (strbuf-push-byte! s1 2))
-             ((s3 !strbuf) (push-zero-bytes s2 9))
-             ((s4 !strbuf) (strbuf-push-byte! s3 1))
-             ((s5 !strbuf) (strbuf-push-byte! s4 255))
-             ((s6 !strbuf) (strbuf-push-byte! s5 (byte ip 13)))
-             ((s7 !strbuf) (strbuf-push-byte! s6 (byte ip 14)))
-             ((s8 !strbuf) (strbuf-push-byte! s7 (byte ip 15))))
-        (strbuf-to-str s8))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-byte!
+                       (strbuf-push-u32! (strbuf-push-u64! (strbuf-new 16) 767) 16777216) 255) (sub ip 13 16)))))
 
   ;; Derive RFC 2464 Ethernet multicast MAC 33:33:XX:XX:XX:XX from a 16-byte IPv6 multicast address.
   (def os-net-ipv6-mcast-mac ((ip str)) -> str
     (if (not (fx= (len ip) 16))
       ""
-      (let* (((sb !strbuf) (strbuf-new 6))
-             ((s1 !strbuf) (strbuf-push-byte! sb 51))
-             ((s2 !strbuf) (strbuf-push-byte! s1 51))
-             ((s3 !strbuf) (strbuf-push-byte! s2 (byte ip 12)))
-             ((s4 !strbuf) (strbuf-push-byte! s3 (byte ip 13)))
-             ((s5 !strbuf) (strbuf-push-byte! s4 (byte ip 14)))
-             ((s6 !strbuf) (strbuf-push-byte! s5 (byte ip 15))))
-        (strbuf-to-str s6))))
+      (strbuf-to-str (strbuf-push-str! (strbuf-push-u16! (strbuf-new 6) 13107) (sub ip 12 16)))))
 
   ;; True iff 16-byte ip is admitted on the native IPv6 wire (rejects ::ffff:0:0/96 and 64:ff9b::/96).
   (def- wire-addr-admit-p ((ip str)) -> bool
@@ -373,44 +345,38 @@
       (if (fx< blen (IPV6-HDR-LEN))
         (res/Err "ERR_NET_PROTO")
         (let* ((ver (fxshr (byte buf 0) 4))
-               (plen (u16-be buf 4))
+               (plen (bytes-u16be-at buf 4))
                (nh (byte buf 6))
                (hlim (byte buf 7))
                (src (sub buf 8 24))
                (dst (sub buf 24 40))
                (udp-cs (if (and (fx= nh (IPV6-NEXT-UDP)) (fx>= plen 8)
                                 (fx<= (fx+ (IPV6-HDR-LEN) plen) blen))
-                         (u16-be buf (fx+ (IPV6-HDR-LEN) 6))
+                         (bytes-u16be-at buf (fx+ (IPV6-HDR-LEN) 6))
                          1)))
-          (cond
-            ((not (v6a/os-net-v6-hdr-ok ver nh hlim udp-cs)) (res/Err "ERR_NET_PROTO"))
-            ((fx> (fx+ (IPV6-HDR-LEN) plen) blen) (res/Err "ERR_NET_PROTO"))
-            ((os-net-ipv6-martian-src-p src own-ip own-ll) (res/Err "ERR_NET_PROTO"))
-            ((not (wire-addr-admit-p dst)) (res/Err "ERR_NET_PROTO"))
-            (t (res/Ok (make-ipv6packet src dst nh hlim plen
-                                        (sub buf (IPV6-HDR-LEN) (fx+ (IPV6-HDR-LEN) plen))))))))))
+          (if (or (not (v6a/os-net-v6-hdr-ok ver nh hlim udp-cs))
+                  (fx> (fx+ (IPV6-HDR-LEN) plen) blen)
+                  (os-net-ipv6-martian-src-p src own-ip own-ll)
+                  (not (wire-addr-admit-p dst)))
+            (res/Err "ERR_NET_PROTO")
+            (res/Ok (make-ipv6packet src dst nh hlim plen
+                                     (sub buf (IPV6-HDR-LEN) (fx+ (IPV6-HDR-LEN) plen)))))))))
 
   ;; Build a fixed 40-byte IPv6 packet (delegates wire address & header checks to os.net_ipv6_access).
   (def os-net-ipv6-build ((src-ip str) (dst-ip str) (next-hdr i64) (hop-limit i64)
                           (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
       (cond
-        ((or (not (wire-addr-admit-p src-ip)) (not (wire-addr-admit-p dst-ip))) (res/Err "ERR_ARG"))
-        ((not (v6a/os-net-v6-hdr-ok 6 next-hdr hop-limit 1)) (res/Err "ERR_ARG"))
+        ((or (not (wire-addr-admit-p src-ip)) (not (wire-addr-admit-p dst-ip))
+             (not (v6a/os-net-v6-hdr-ok 6 next-hdr hop-limit 1))) (res/Err "ERR_ARG"))
         ((fx> plen 65535) (res/Err "ERR_SIZE"))
         (t
-         (let* (((sb !strbuf) (strbuf-new (fx+ 40 plen)))
-                ((s1 !strbuf) (strbuf-push-byte! sb 96))
-                ((s2 !strbuf) (strbuf-push-byte! s1 0))
-                ((s3 !strbuf) (strbuf-push-byte! s2 0))
-                ((s4 !strbuf) (strbuf-push-byte! s3 0))
-                ((s5 !strbuf) (push-u16-be s4 plen))
-                ((s6 !strbuf) (strbuf-push-byte! s5 next-hdr))
-                ((s7 !strbuf) (strbuf-push-byte! s6 hop-limit))
-                ((s8 !strbuf) (strbuf-push-str! s7 src-ip))
-                ((s9 !strbuf) (strbuf-push-str! s8 dst-ip))
-                ((s10 !strbuf) (strbuf-push-str! s9 payload)))
-           (res/Ok (strbuf-to-str s10)))))))
+         ;; Header validation above bounds next-hdr and hop-limit to one byte each.
+         (let* (((sb !strbuf) (strbuf-push-u32! (strbuf-new (fx+ 40 plen)) 96))
+                ((sb !strbuf) (strbuf-push-u16! (push-u16-be sb plen)
+                                                (fxor next-hdr (fxshl hop-limit 8))))
+                ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb src-ip) dst-ip)))
+           (res/Ok (strbuf-to-str (strbuf-push-str! sb payload))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. IPv6 UDP (Zero-Checksum Rejected) & TCP Ethernet Frame Builders
@@ -421,26 +387,24 @@
     (let ((plen (len payload)))
       (if (fx< plen 8)
         (res/Err "ERR_NET_PROTO")
-        (let* ((sport (u16-be payload 0))
-               (dport (u16-be payload 2))
-               (ulen (u16-be payload 4))
-               (csum (u16-be payload 6)))
-          (cond
-            ((or (fx< ulen 8) (not (fx= ulen plen))) (res/Err "ERR_NET_PROTO"))
-            ((not (v6a/os-net-v6-hdr-ok 6 (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) csum))
-             (res/Err "ERR_NET_PROTO"))
-            ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) payload) 0))
-             (res/Err "ERR_NET_PROTO"))
-            (t (res/Ok (make-ipv6udpdatagram src-ip dst-ip sport dport ulen csum
-                                             (sub payload 8 ulen)))))))))
+        (let* ((sport (bytes-u16be-at payload 0))
+               (dport (bytes-u16be-at payload 2))
+               (ulen (bytes-u16be-at payload 4))
+               (csum (bytes-u16be-at payload 6)))
+          (if (or (fx< ulen 8) (not (fx= ulen plen))
+                  (not (v6a/os-net-v6-hdr-ok 6 (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) csum))
+                  (not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-UDP) payload) 0)))
+            (res/Err "ERR_NET_PROTO")
+            (res/Ok (make-ipv6udpdatagram src-ip dst-ip sport dport ulen csum
+                                          (sub payload 8 ulen))))))))
 
   ;; Build a UDP datagram over IPv6, writing 0xffff when the one's-complement sum is 0.
   (def os-net-ipv6-udp-build ((src-ip str) (dst-ip str) (src-port i64) (dst-port i64)
                               (data str)) -> (res/Result str str)
     (let ((ulen (fx+ 8 (len data))))
       (cond
-        ((or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))) (res/Err "ERR_ARG"))
-        ((or (fx< src-port 1) (fx> src-port 65535) (fx< dst-port 1) (fx> dst-port 65535))
+        ((or (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))
+             (fx< src-port 1) (fx> src-port 65535) (fx< dst-port 1) (fx> dst-port 65535))
          (res/Err "ERR_ARG"))
         ((fx> ulen 65535) (res/Err "ERR_SIZE"))
         (t
@@ -456,6 +420,14 @@
                 ((b5 !strbuf) (strbuf-push-str! b4 data)))
            (res/Ok (strbuf-to-str b5)))))))
 
+  ;; Wrap one validated IPv6 payload in a zero-padded Ethernet II frame (EtherType 0x86dd),
+  ;; propagating the IPv6 builder's error unchanged.
+  (def- ipv6-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
+                        (next-hdr i64) (hop-limit i64) (payload str)) -> (res/Result str str)
+    (match (os-net-ipv6-build src-ip dst-ip next-hdr hop-limit payload)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ip6-bytes) (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))
+
   ;; Build a zero-padded Ethernet II frame carrying IPv6 + UDP (EtherType 0x86dd).
   (def os-net-ipv6-build-udp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
                                         (src-port i64) (dst-port i64) (data str))
@@ -463,18 +435,12 @@
     (match (os-net-ipv6-udp-build src-ip dst-ip src-port dst-port data)
       ((res/Err e) (res/Err e))
       ((res/Ok ubytes)
-       (match (os-net-ipv6-build src-ip dst-ip (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) ubytes)
-         ((res/Err e) (res/Err e))
-         ((res/Ok ip6-bytes)
-          (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))))
+       (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-UDP) (IPV6-TX-HOP-LIMIT) ubytes))))
 
   ;; Build a zero-padded Ethernet II frame carrying IPv6 + pre-built TCP segment (EtherType 0x86dd).
   (def os-net-ipv6-build-tcp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str)
                                         (tcp-seg str)) -> (res/Result str str)
-    (match (os-net-ipv6-build src-ip dst-ip (IPV6-NEXT-TCP) (IPV6-TX-HOP-LIMIT) tcp-seg)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ip6-bytes)
-       (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))
+    (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-TCP) (IPV6-TX-HOP-LIMIT) tcp-seg))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. ICMPv6 & NDP Packet Codecs
@@ -486,12 +452,11 @@
       (res/Err "ERR_NET_PROTO")
       (let ((tp (byte payload 0))
             (code (byte payload 1))
-            (csum (u16-be payload 2)))
-        (cond
-          ((not (fx= code 0)) (res/Err "ERR_NET_PROTO"))
-          ((not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-ICMPV6) payload) 0))
-           (res/Err "ERR_NET_PROTO"))
-          (t (res/Ok (make-icmpv6packet tp code csum (sub payload 4 (len payload)))))))))
+            (csum (bytes-u16be-at payload 2)))
+        (if (or (not (fx= code 0))
+                (not (fx= (os-net-ipv6-pseudo-checksum src-ip dst-ip (IPV6-NEXT-ICMPV6) payload) 0)))
+          (res/Err "ERR_NET_PROTO")
+          (res/Ok (make-icmpv6packet tp code csum (sub payload 4 (len payload))))))))
 
   ;; Build an ICMPv6 packet with computed IPv6 pseudo-header checksum (single alloc/copy; O(1) >256 MiB check first).
   (def os-net-icmpv6-build ((src-ip str) (dst-ip str) (icmp-type i64) (code i64)
@@ -500,24 +465,26 @@
            (total (fx+ 4 blen)))
       (if (fx> total 268435456)
         (error "Index out of bounds\n")
-        (let* ((t8 (fxand icmp-type 255))
-               (c8 (fxand code 255))
+        (let* ((tc (fxor (fxshl (fxand icmp-type 255) 8) (fxand code 255)))
                (ps (ipv6-pseudo-sum src-ip dst-ip (IPV6-NEXT-ICMPV6) total))
-               (cs (csum-fold (csum-sum-loop body 0 blen (fx+ ps (fxor (fxshl t8 8) c8)))))
-               ((sb1 !strbuf) (strbuf-new total))
-               ((b1 !strbuf) (strbuf-push-byte! sb1 t8))
-               ((b2 !strbuf) (strbuf-push-byte! b1 c8))
-               ((b3 !strbuf) (push-u16-be b2 cs))
-               ((b4 !strbuf) (strbuf-push-str! b3 body)))
-          (strbuf-to-str b4)))))
+               (cs (csum-fold (csum-sum-loop body 0 blen (fx+ ps tc)))))
+          (strbuf-to-str (strbuf-push-str!
+                           (push-u16-be (push-u16-be (strbuf-new total) tc) cs) body))))))
 
-  ;; Build an 8-byte NDP link-layer address option (type 1 = SLLA or 2 = TLLA, len = 1, 6-byte MAC).
-  (def- ndp-build-lla-opt ((opt-type i64) (mac str)) -> str
-    (let* (((sb !strbuf) (strbuf-new 8))
-           ((s1 !strbuf) (strbuf-push-byte! sb opt-type))
-           ((s2 !strbuf) (strbuf-push-byte! s1 1))
-           ((s3 !strbuf) (strbuf-push-str! s2 mac)))
-      (strbuf-to-str s3)))
+  ;; Build one NDP Ethernet frame from already-validated inputs: a 28-byte body holding the
+  ;; flags word, the 16-byte target, and the 8-byte link-layer option (SLLA or TLLA, len = 1),
+  ;; carried as ICMPv6 at hop_limit = 255.
+  (def- ndp-eth-frame ((dst-mac str) (src-mac str) (src-ip str) (dst-ip str) (target-ip str)
+                       (icmp-type i64) (flags i64) (opt-type i64)) -> (res/Result str str)
+    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-new 28)
+                              (fxor (fxor (fxand (fxshr flags 24) 255)
+                                          (fxshl (fxand (fxshr flags 16) 255) 8))
+                                    (fxor (fxshl (fxand (fxshr flags 8) 255) 16)
+                                          (fxshl (fxand flags 255) 24)))) target-ip))
+           ((sb !strbuf) (strbuf-push-str!
+                           (push-u16-be sb (fxor (fxshl (fxand opt-type 255) 8) 1)) src-mac))
+           (icmp (os-net-icmpv6-build src-ip dst-ip icmp-type 0 (strbuf-to-str sb))))
+      (ipv6-eth-frame dst-mac src-mac src-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)))
 
   ;; True iff 16-byte ip is invalid as an NDP target (wrong len, multicast, ::, ::1, ::ffff:0:0/96, or 64:ff9b::/96).
   (def- ndp-target-invalid-p ((ip str)) -> bool
@@ -535,17 +502,9 @@
 
   ;; Build an NS frame assuming src-mac, src-ll-ip, and target-ip have already been validated.
   (def- build-ns-frame-raw ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
-    (let* ((dst-ip (os-net-ipv6-solicited-node-mcast target-ip))
-           (dst-mac (os-net-ipv6-mcast-mac dst-ip))
-           ((sb !strbuf) (strbuf-new 28))
-           ((s1 !strbuf) (push-u32-be sb 0))
-           ((s2 !strbuf) (strbuf-push-str! s1 target-ip))
-           ((s3 !strbuf) (strbuf-push-str! s2 (ndp-build-lla-opt (NDP-OPT-SLLA) src-mac)))
-           (icmp (os-net-icmpv6-build src-ll-ip dst-ip (ICMPV6-TYPE-NS) 0 (strbuf-to-str s3))))
-      (match (os-net-ipv6-build src-ll-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ip6-bytes)
-         (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes)))))
+    (let ((dst-ip (os-net-ipv6-solicited-node-mcast target-ip)))
+      (ndp-eth-frame (os-net-ipv6-mcast-mac dst-ip) src-mac src-ll-ip dst-ip target-ip
+                     (ICMPV6-TYPE-NS) 0 (NDP-OPT-SLLA))))
 
   ;; Build a zero-padded Ethernet II Neighbor Solicitation frame (hop_limit = 255) for target-ip.
   (def os-net-ndp-build-ns-frame ((src-mac str) (src-ll-ip str) (target-ip str)) -> (res/Result str str)
@@ -562,37 +521,38 @@
             (not (fx= (len src-ip) 16)) (not (fx= (len dst-ip) 16))
             (ndp-target-invalid-p target-ip))
       (res/Err "ERR_ARG")
-      (let* ((flags (fxor (NDP-FLAG-SOLICITED) (NDP-FLAG-OVERRIDE)))
-             ((sb !strbuf) (strbuf-new 28))
-             ((s1 !strbuf) (push-u32-be sb flags))
-             ((s2 !strbuf) (strbuf-push-str! s1 target-ip))
-             ((s3 !strbuf) (strbuf-push-str! s2 (ndp-build-lla-opt (NDP-OPT-TLLA) src-mac)))
-             (icmp (os-net-icmpv6-build src-ip dst-ip (ICMPV6-TYPE-NA) 0 (strbuf-to-str s3))))
-        (match (os-net-ipv6-build src-ip dst-ip (IPV6-NEXT-ICMPV6) 255 icmp)
-          ((res/Err e) (res/Err e))
-          ((res/Ok ip6-bytes)
-           (l2/l2l3-eth-build-padded dst-mac src-mac (l2/ETH-TYPE-IPV6) ip6-bytes))))))
+      (ndp-eth-frame dst-mac src-mac src-ip dst-ip target-ip (ICMPV6-TYPE-NA)
+                     (fxor (NDP-FLAG-SOLICITED) (NDP-FLAG-OVERRIDE)) (NDP-OPT-TLLA))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Bounded Neighbor Cache & Rate-Limited Solicitation
   ;; ---------------------------------------------------------------------------
 
-  ;; Create a fresh bounded Neighbor Cache for ifc-epoch with T1 (8/2) or T2 (256/32) bounds.
-  (def os-net-ndp-cache-new ((t1-mode bool) (ifc-epoch i64) (now-ms i64)) -> NdpCache
-    (let ((max-e (if t1-mode (NDP-MAX-ENTRIES-T1) (NDP-MAX-ENTRIES-T2)))
-          (max-p (if t1-mode (NDP-MAX-PENDING-T1) (NDP-MAX-PENDING-T2))))
-      (make-ndpcache max-e max-p t1-mode ifc-epoch now-ms nil
-                     (l2/l2l3-rate-window-new now-ms (NDP-MAX-SOLICIT-PER-SEC))
-                     (l2/l2l3-rate-window-new now-ms (IFC-MAX-CTRL-PKTS-PER-SEC))
-                     (l2/l2l3-rate-window-new now-ms (ICMPV6-MAX-ECHO-PER-SEC)))))
-
-  ;; Flush every Neighbor Cache entry unconditionally on ifc_epoch bump (Section 4.3).
-  (def os-net-ndp-cache-invalidate-epoch ((c NdpCache) (new-epoch i64) (now-ms i64)) -> NdpCache
+  ;; Rebuild c at now-ms with the given entries and rate windows, keeping its bounds,
+  ;; mode, and interface epoch exactly as they were.
+  (def- cache-at ((c NdpCache) (now-ms i64) (es (list NdpEntry)) (sr l2/RateWindow)
+                  (cr l2/RateWindow) (er l2/RateWindow)) -> NdpCache
     (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                   (ndpcache-t1-mode c) new-epoch now-ms nil
+                   (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms es sr cr er))
+
+  ;; An empty Neighbor Cache with all three rate windows restarted at now-ms.
+  (def- cache-fresh ((max-e i64) (max-p i64) (t1-mode bool) (epoch i64) (now-ms i64)) -> NdpCache
+    (make-ndpcache max-e max-p t1-mode epoch now-ms nil
                    (l2/l2l3-rate-window-new now-ms (NDP-MAX-SOLICIT-PER-SEC))
                    (l2/l2l3-rate-window-new now-ms (IFC-MAX-CTRL-PKTS-PER-SEC))
                    (l2/l2l3-rate-window-new now-ms (ICMPV6-MAX-ECHO-PER-SEC))))
+
+  ;; Create a fresh bounded Neighbor Cache for ifc-epoch with T1 (8/2) or T2 (256/32) bounds.
+  (def os-net-ndp-cache-new ((t1-mode bool) (ifc-epoch i64) (now-ms i64)) -> NdpCache
+    (cache-fresh (if t1-mode (NDP-MAX-ENTRIES-T1) (NDP-MAX-ENTRIES-T2))
+                 (if t1-mode (NDP-MAX-PENDING-T1) (NDP-MAX-PENDING-T2))
+                 t1-mode ifc-epoch now-ms))
+
+  ;; Flush every Neighbor Cache entry unconditionally on ifc_epoch bump (Section 4.3),
+  ;; keeping whatever bounds the caller configured rather than the mode defaults.
+  (def os-net-ndp-cache-invalidate-epoch ((c NdpCache) (new-epoch i64) (now-ms i64)) -> NdpCache
+    (cache-fresh (ndpcache-max-entries c) (ndpcache-max-pending c)
+                 (ndpcache-t1-mode c) new-epoch now-ms))
 
   ;; Filter live Neighbor Cache entries for epoch and expiry.
   (def- sweep-entries-loop ((es (list NdpEntry)) (epoch i64) (now-ms i64)
@@ -610,10 +570,9 @@
     (if (and (ndpcache-t1-mode c)
              (l2/l2l3-clock-discontinuity-p (ndpcache-last-service-ms c) now-ms))
       (os-net-ndp-cache-invalidate-epoch c (ndpcache-ifc-epoch c) now-ms)
-      (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                     (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                     (sweep-entries-loop (ndpcache-entries c) (ndpcache-ifc-epoch c) now-ms nil)
-                     (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
+      (cache-at c now-ms
+                (sweep-entries-loop (ndpcache-entries c) (ndpcache-ifc-epoch c) now-ms nil)
+                (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
 
   ;; Look up a resolved MAC for 16-byte ip in the Neighbor Cache at now-ms.
   (def- lookup-loop ((es (list NdpEntry)) (ip str) (epoch i64) (now-ms i64)) -> (? str)
@@ -688,13 +647,10 @@
                        es1)))
            (if (fx>= (length es2) max-e)
              (cons nil c)
-             (let* ((ent (make-ndpentry ip "" 1 ep (ndp-expiry-at now-ms) now-ms))
-                    (c2 (make-ndpcache max-e (ndpcache-max-pending c)
-                                       (ndpcache-t1-mode c) ep now-ms
-                                       (cons ent es2)
-                                       (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c)
-                                       (ndpcache-echo-rate c))))
-               (cons t c2))))))))
+             (cons t (cache-at c now-ms
+                               (cons (make-ndpentry ip "" 1 ep (ndp-expiry-at now-ms) now-ms) es2)
+                               (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c)
+                               (ndpcache-echo-rate c)))))))))
 
   ;; Record a pending Neighbor Solicitation entry for ip if pending capacity permits.
   (def os-net-ndp-cache-note-pending ((c0 NdpCache) (ip str) (now-ms i64)) -> (pair bool NdpCache)
@@ -706,10 +662,27 @@
     (match (l2/l2l3-rate-window-try (ndpcache-ctrl-rate c) now-ms)
       ((res/Err _e) (cons nil c))
       ((res/Ok rw2)
-       (cons t (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                              (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                              (ndpcache-entries c) (ndpcache-solicit-rate c)
-                              rw2 (ndpcache-echo-rate c))))))
+       (cons t (cache-at c now-ms (ndpcache-entries c) (ndpcache-solicit-rate c)
+                         rw2 (ndpcache-echo-rate c))))))
+
+  ;; Build one Echo Reply IPv6 packet under the echo and control rate windows, consuming
+  ;; the echo token first. A failure returns its drop reason beside a cache that keeps
+  ;; every token the attempt actually consumed, and the MTU check runs on the built packet.
+  (def- echo-reply-bytes ((c NdpCache) (src-ip str) (dst-ip str) (body str) (mtu i64)
+                          (now-ms i64)) -> (pair (res/Result str str) NdpCache)
+    (match (l2/l2l3-rate-window-try (ndpcache-echo-rate c) now-ms)
+      ((res/Err _e) (cons (res/Err "echo_rate") c))
+      ((res/Ok er2)
+       (let ((cb (try-ctrl-budget (cache-at c now-ms (ndpcache-entries c)
+                                            (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c) er2)
+                                  now-ms)))
+         (if (not (car cb))
+           (cons (res/Err "ctrl_rate") (cdr cb))
+           (match (os-net-ipv6-build src-ip dst-ip (IPV6-NEXT-ICMPV6) (IPV6-TX-HOP-LIMIT)
+                                     (os-net-icmpv6-build src-ip dst-ip (ICMPV6-TYPE-ECHO-REPLY) 0 body))
+             ((res/Err _e) (cons (res/Err "echo_build") (cdr cb)))
+             ((res/Ok b)
+              (cons (if (fx> (len b) mtu) (res/Err "echo_mtu") (res/Ok b)) (cdr cb)))))))))
 
   ;; Try to emit a rate-limited Neighbor Solicitation for target-ip (blocked when quarantined).
   ;; Auto-flushes cache on ifc_epoch mismatch or T1 clock discontinuity before rate/pending updates.
@@ -721,13 +694,14 @@
                 (os-net-ndp-cache-invalidate-epoch c0 lf-ep now-ms))
                ((and (not (ndpcache-t1-mode c0)) (null (ndpcache-entries c0)))
                 c0)
-               (t (os-net-ndp-cache-sweep c0 now-ms)))))
+               (t (os-net-ndp-cache-sweep c0 now-ms))))
+           (n (length (ndpcache-entries c))))
       (if (not (and (v6a/os-net-v6-ndp-tx-ok
-                      (length (ndpcache-entries c))
+                      n
                       (if (linkfactsv6-quarantined lf) 1 0)
                       (if (linkfactsv6-link-up lf) 0 1))
                     (v6a/os-net-v6-ndp-cache-ok
-                      (length (ndpcache-entries c)) (ndpcache-max-entries c)
+                      n (ndpcache-max-entries c)
                       (count-pending (ndpcache-entries c) 0) (ndpcache-max-pending c))))
         (cons nil c)
         (let ((mac (linkfactsv6-mac lf))
@@ -743,15 +717,11 @@
               ((res/Ok sr2)
                (match (l2/l2l3-rate-window-try (ndpcache-ctrl-rate c) now-ms)
                  ((res/Err _e)
-                  (cons nil (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                           (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                           (ndpcache-entries c) sr2
-                                           (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
+                  (cons nil (cache-at c now-ms (ndpcache-entries c) sr2
+                                      (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
                  ((res/Ok cr2)
-                  (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                            (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                            (ndpcache-entries c) sr2 cr2
-                                            (ndpcache-echo-rate c)))
+                  (let* ((c1 (cache-at c now-ms (ndpcache-entries c) sr2 cr2
+                                       (ndpcache-echo-rate c)))
                          (pn (note-pending-valid c1 target-ip now-ms)))
                     (if (not (car pn))
                       (cons nil (cdr pn))
@@ -829,10 +799,11 @@
 
   ;; Handle incoming Neighbor Advertisement (136): completes ONLY a live PENDING entry on current epoch.
   ;; Drops off-link/unsolicited NAs, missing/duplicate/conflicting TLLA options, and bad eth src MAC.
-  (def- handle-ndp-na ((lf LinkFactsV6) (c0 NdpCache) (eth-src-mac str)
+  ;; The dispatcher has already swept or flushed c at now-ms, and a second sweep at the
+  ;; same instant would return it unchanged, so this handler doesn't sweep again.
+  (def- handle-ndp-na ((lf LinkFactsV6) (c NdpCache) (eth-src-mac str)
                        (pkt Ipv6Packet) (icmp Icmpv6Packet) (now-ms i64)) -> Ipv6RxOutcome
-    (let* ((c (os-net-ndp-cache-sweep c0 now-ms))
-           (body (icmpv6packet-body icmp)))
+    (let ((body (icmpv6packet-body icmp)))
       (cond
         ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "ndp_hop_limit" c))
         ((fx< (len body) 20) (Ipv6RxDrop "ndp_na_short" c))
@@ -841,7 +812,7 @@
                   (equal (ipv6packet-dst-ip pkt) (linkfactsv6-link-local-ipv6 lf))))
          (Ipv6RxDrop "ndp_na_bad_dst" c))
         (t
-         (let* ((flags (u32-be body 0))
+         (let* ((flags (bytes-u32be-at body 0))
                 (solicited (not (fx= (fxand flags (NDP-FLAG-SOLICITED)) 0)))
                 (target (sub body 4 20))
                 (opts (parse-ndp-lla-opts body 20 (len body) (NDP-OPT-TLLA) 0 ""))
@@ -866,11 +837,8 @@
               (let* ((es1 (remove-entry (ndpcache-entries c) target nil))
                      (ent (make-ndpentry target tlla-mac (NDP-STATE-RESOLVED)
                                          (ndpcache-ifc-epoch c) (ndp-expiry-at now-ms) now-ms))
-                     (c2 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                        (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                        (cons ent es1)
-                                        (ndpcache-solicit-rate c) (ndpcache-ctrl-rate c)
-                                        (ndpcache-echo-rate c))))
+                     (c2 (cache-at c now-ms (cons ent es1) (ndpcache-solicit-rate c)
+                                   (ndpcache-ctrl-rate c) (ndpcache-echo-rate c))))
                 (Ipv6RxNdpNaResolved target tlla-mac c2)))))))))
 
   ;; Compute saturated 60 s NDP entry expiry timestamp (prevents 61-bit fixnum wraparound).
@@ -882,10 +850,7 @@
   ;; Handle incoming ICMPv6 Echo Request (128): rate-limited reply to on-link unicast non-DENY sources.
   (def- handle-icmpv6-echo ((lf LinkFactsV6) (c NdpCache) (eth-src-mac str)
                             (pkt Ipv6Packet) (icmp Icmpv6Packet) (now-ms i64)) -> Ipv6RxOutcome
-    (let* ((src (ipv6packet-src-ip pkt))
-           (z (acc/os-net-zone-v6 (v6-hextet src 0) (v6-hextet src 1) (v6-hextet src 2)
-                                  (v6-hextet src 3) (v6-hextet src 4) (v6-hextet src 5)
-                                  (v6-hextet src 6) (v6-hextet src 7))))
+    (let ((src (ipv6packet-src-ip pkt)))
       (cond
         ((linkfactsv6-quarantined lf) (Ipv6RxDrop "quarantined" c))
         ((not (fx= (ipv6packet-hop-limit pkt) 255)) (Ipv6RxDrop "echo_bad_hop" c))
@@ -893,49 +858,22 @@
         ((or (not (l2/l2l3-mac-unicast-p eth-src-mac))
              (equal eth-src-mac (linkfactsv6-mac lf))
              (not (src-on-link-unicast-p lf src))
-             (fx= z 0))
+             (fx= (v6-zone-of src) 0))
          (Ipv6RxDrop "echo_bad_src" c))
         (t
-         (match (l2/l2l3-rate-window-try (ndpcache-echo-rate c) now-ms)
-           ((res/Err _e) (Ipv6RxDrop "echo_rate" c))
-           ((res/Ok er2)
-            (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                      (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                      (ndpcache-entries c) (ndpcache-solicit-rate c)
-                                      (ndpcache-ctrl-rate c) er2))
-                   (cb (try-ctrl-budget c1 now-ms)))
-              (if (not (car cb))
-                (Ipv6RxDrop "ctrl_rate" (cdr cb))
-                (let ((reply (os-net-icmpv6-build (linkfactsv6-ipv6 lf) src
-                                                  (ICMPV6-TYPE-ECHO-REPLY) 0
-                                                  (icmpv6packet-body icmp))))
-                  (match (os-net-ipv6-build (linkfactsv6-ipv6 lf) src (IPV6-NEXT-ICMPV6)
-                                            (IPV6-TX-HOP-LIMIT) reply)
-                    ((res/Err _e) (Ipv6RxDrop "echo_build" (cdr cb)))
-                    ((res/Ok ip6-bytes)
-                     (if (fx> (len ip6-bytes) (linkfactsv6-mtu lf))
-                       (Ipv6RxDrop "echo_mtu" (cdr cb))
-                       (match (l2/l2l3-eth-build-padded eth-src-mac (linkfactsv6-mac lf)
-                                                        (l2/ETH-TYPE-IPV6) ip6-bytes)
-                         ((res/Err _e) (Ipv6RxDrop "echo_eth" (cdr cb)))
-                         ((res/Ok frame) (Ipv6RxEchoReply frame (cdr cb))))))))))))))))
+         (let ((rb (echo-reply-bytes c (linkfactsv6-ipv6 lf) src (icmpv6packet-body icmp)
+                                     (linkfactsv6-mtu lf) now-ms)))
+           (match (car rb)
+             ((res/Err reason) (Ipv6RxDrop reason (cdr rb)))
+             ((res/Ok ip6-bytes)
+              (match (l2/l2l3-eth-build-padded eth-src-mac (linkfactsv6-mac lf)
+                                               (l2/ETH-TYPE-IPV6) ip6-bytes)
+                ((res/Err _e) (Ipv6RxDrop "echo_eth" (cdr rb)))
+                ((res/Ok frame) (Ipv6RxEchoReply frame (cdr rb)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Top-Level EtherType 0x86dd RX Dispatcher (Wired to os.net_l2l3 Seam)
   ;; ---------------------------------------------------------------------------
-
-  ;; True iff dst-ip is accepted for this interface: own ipv6, own link-local, or solicited-node mcast.
-  (def- ipv6-dst-for-us-p ((lf LinkFactsV6) (dst-ip str) (nh i64)) -> bool
-    (let ((own-sn (os-net-ipv6-solicited-node-mcast (linkfactsv6-ipv6 lf)))
-          (ll-sn (os-net-ipv6-solicited-node-mcast (linkfactsv6-link-local-ipv6 lf))))
-      (cond
-        ((equal dst-ip (linkfactsv6-ipv6 lf)) t)
-        ((and (fx= nh (IPV6-NEXT-ICMPV6))
-              (or (equal dst-ip (linkfactsv6-link-local-ipv6 lf))
-                  (equal dst-ip own-sn)
-                  (equal dst-ip ll-sn)))
-         t)
-        (t nil))))
 
   ;; Dispatch one parsed Ethernet II IPv6 payload (EtherType 0x86dd) through IPv6/ICMPv6/NDP/UDP/TCP.
   (def os-net-ipv6-handle-eth-frame ((lf LinkFactsV6) (c0 NdpCache) (eth-src-mac str)
@@ -948,7 +886,15 @@
         (match (os-net-ipv6-parse eth-payload (linkfactsv6-ipv6 lf) (linkfactsv6-link-local-ipv6 lf))
           ((res/Err _e) (Ipv6RxDrop "ipv6_bad_hdr" c))
           ((res/Ok pkt)
-           (if (not (ipv6-dst-for-us-p lf (ipv6packet-dst-ip pkt) (ipv6packet-next-hdr pkt)))
+           ;; Own ipv6 always counts, and ICMPv6 also counts the link-local address and
+           ;; either solicited-node group, deriving those only once the cheaper checks miss.
+           (if (not (let ((dst (ipv6packet-dst-ip pkt)))
+                      (or (equal dst (linkfactsv6-ipv6 lf))
+                          (and (fx= (ipv6packet-next-hdr pkt) (IPV6-NEXT-ICMPV6))
+                               (or (equal dst (linkfactsv6-link-local-ipv6 lf))
+                                   (equal dst (os-net-ipv6-solicited-node-mcast (linkfactsv6-ipv6 lf)))
+                                   (equal dst (os-net-ipv6-solicited-node-mcast
+                                                (linkfactsv6-link-local-ipv6 lf))))))))
              (Ipv6RxDrop "ipv6_dst_mismatch" c)
              (let ((nh (ipv6packet-next-hdr pkt)))
                (cond
@@ -966,13 +912,12 @@
                     ((res/Err _e) (Ipv6RxDrop "icmpv6_bad" c))
                     ((res/Ok icmp)
                      (let ((tp (icmpv6packet-icmp-type icmp)))
+                       ;; The access kernel admits only Echo Request, NS, and NA.
                        (cond
                          ((not (v6a/os-net-v6-icmp-type-ok tp)) (Ipv6RxDrop "icmpv6_drop_type" c))
                          ((fx= tp (ICMPV6-TYPE-NS)) (handle-ndp-ns lf c eth-src-mac pkt icmp now-ms))
                          ((fx= tp (ICMPV6-TYPE-NA)) (handle-ndp-na lf c eth-src-mac pkt icmp now-ms))
-                         ((fx= tp (ICMPV6-TYPE-ECHO-REQ))
-                          (handle-icmpv6-echo lf c eth-src-mac pkt icmp now-ms))
-                         (t (Ipv6RxDrop "icmpv6_drop_type" c)))))))
+                         (t (handle-icmpv6-echo lf c eth-src-mac pkt icmp now-ms)))))))
                  (t (Ipv6RxDrop "ipv6_bad_nh" c))))))))))
 
   ;; Wire Wave 1 os.net_l2l3 L2L3V2Ipv6Frame seam directly into os.net_ipv6 handling.
@@ -987,71 +932,30 @@
   ;; 9. Static-Peer Zero-NDP L3 Resolution & Direct IPv6 Packet Dispatch
   ;; ---------------------------------------------------------------------------
 
-  ;; Scan peers for an exact 16-byte dst-ipv6 match with a valid 8-byte ext-addr.
-  (def- static-peer-resolve-loop ((dst-ipv6 str) (peers (list StaticPeerEntry))) -> (? str)
+  ;; Scan peers for ip, returning the first extended address that the caller accepts.
+  ;; An empty want-ext accepts any 8-byte address and skips malformed rows, while a
+  ;; non-empty want-ext keeps scanning until a row matches it exactly, so a duplicate
+  ;; row for the same peer cannot hide a later correct one.
+  (def- static-peer-scan ((peers (list StaticPeerEntry)) (ip str) (want-ext str)) -> (? str)
     (if (null peers)
       nil
-      (let ((e (car peers)))
-        (if (and (equal (staticpeerentry-peer-ipv6 e) dst-ipv6)
-                 (fx= (len (staticpeerentry-ext-addr e)) 8))
-          (staticpeerentry-ext-addr e)
-          (static-peer-resolve-loop dst-ipv6 (cdr peers))))))
+      (let* ((e (car peers)) (ext (staticpeerentry-ext-addr e)))
+        (if (and (equal (staticpeerentry-peer-ipv6 e) ip)
+                 (if (equal want-ext "") (fx= (len ext) 8) (equal ext want-ext)))
+          ext
+          (static-peer-scan (cdr peers) ip want-ext)))))
 
   ;; Resolve dst-ipv6 to its configured 8-byte extended address via static peer table (zero NDP).
   (def os-net-ipv6-static-peer-resolve ((dst-ipv6 str) (peers (list StaticPeerEntry))) -> (? str)
     (if (not (fx= (len dst-ipv6) 16))
       nil
-      (static-peer-resolve-loop dst-ipv6 peers)))
-
-  ;; Scan peers for an exact (src-ipv6, src-ext-addr) pair match.
-  (def- static-peer-verify-loop ((src-ipv6 str) (src-ext-addr str)
-                                 (peers (list StaticPeerEntry))) -> bool
-    (if (null peers)
-      nil
-      (let ((e (car peers)))
-        (if (and (equal (staticpeerentry-peer-ipv6 e) src-ipv6)
-                 (equal (staticpeerentry-ext-addr e) src-ext-addr))
-          t
-          (static-peer-verify-loop src-ipv6 src-ext-addr (cdr peers))))))
+      (static-peer-scan peers dst-ipv6 "")))
 
   ;; Verify that (src-ipv6, src-ext-addr) matches a static peer entry (exact 16 B and 8 B).
   (def os-net-ipv6-static-peer-verify-src ((src-ipv6 str) (src-ext-addr str)
                                            (peers (list StaticPeerEntry))) -> bool
-    (if (or (not (fx= (len src-ipv6) 16)) (not (fx= (len src-ext-addr) 8)))
-      nil
-      (static-peer-verify-loop src-ipv6 src-ext-addr peers)))
-
-  ;; True iff dst-ip is a valid unicast address matching our own ipv6 or link-local-ipv6.
-  (def- ipv6-l3-dst-for-us-p ((facts LinkFactsV6) (dst-ip str)) -> bool
-    (and (not (ndp-target-invalid-p dst-ip))
-         (or (equal dst-ip (linkfactsv6-ipv6 facts))
-             (equal dst-ip (linkfactsv6-link-local-ipv6 facts)))))
-
-  ;; Build a rate-limited raw L3 ICMPv6 Echo Reply IPv6 packet (no Ethernet header), respecting link MTU.
-  (def- handle-l3-icmpv6-echo ((c NdpCache) (pkt Ipv6Packet) (icmp Icmpv6Packet) (mtu i64)
-                               (now-ms i64)) -> (pair NdpCache Ipv6RxOutcome)
-    (match (l2/l2l3-rate-window-try (ndpcache-echo-rate c) now-ms)
-      ((res/Err _e) (cons c (Ipv6RxDrop "echo_rate" c)))
-      ((res/Ok er2)
-       (let* ((c1 (make-ndpcache (ndpcache-max-entries c) (ndpcache-max-pending c)
-                                 (ndpcache-t1-mode c) (ndpcache-ifc-epoch c) now-ms
-                                 (ndpcache-entries c) (ndpcache-solicit-rate c)
-                                 (ndpcache-ctrl-rate c) er2))
-              (cb (try-ctrl-budget c1 now-ms))
-              (c2 (cdr cb)))
-         (if (not (car cb))
-           (cons c2 (Ipv6RxDrop "ctrl_rate" c2))
-           (let* ((reply-src (ipv6packet-dst-ip pkt))
-                  (reply-dst (ipv6packet-src-ip pkt))
-                  (reply (os-net-icmpv6-build reply-src reply-dst (ICMPV6-TYPE-ECHO-REPLY) 0
-                                              (icmpv6packet-body icmp))))
-             (match (os-net-ipv6-build reply-src reply-dst (IPV6-NEXT-ICMPV6)
-                                       (IPV6-TX-HOP-LIMIT) reply)
-               ((res/Err _e) (cons c2 (Ipv6RxDrop "echo_build" c2)))
-               ((res/Ok ip6-bytes)
-                (if (fx> (len ip6-bytes) mtu)
-                  (cons c2 (Ipv6RxDrop "echo_mtu" c2))
-                  (cons c2 (Ipv6RxEchoReply ip6-bytes c2)))))))))))
+    (and (fx= (len src-ipv6) 16) (fx= (len src-ext-addr) 8)
+         (not (null (static-peer-scan peers src-ipv6 src-ext-addr)))))
 
   ;; Dispatch one raw L3 IPv6 packet (zero NDP) with persistent rate limits, static-peer
   ;; source verification, and DENY-zone source rejection.
@@ -1070,17 +974,15 @@
            ((res/Err _e) (cons c (Ipv6RxDrop "ipv6_bad_hdr" c)))
            ((res/Ok pkt)
             (let* ((src (ipv6packet-src-ip pkt))
-                   (dst (ipv6packet-dst-ip pkt))
-                   (z (acc/os-net-zone-v6 (v6-hextet src 0) (v6-hextet src 1)
-                                          (v6-hextet src 2) (v6-hextet src 3)
-                                          (v6-hextet src 4) (v6-hextet src 5)
-                                          (v6-hextet src 6) (v6-hextet src 7))))
+                   (dst (ipv6packet-dst-ip pkt)))
               (cond
-                ((not (ipv6-l3-dst-for-us-p facts dst))
+                ((or (ndp-target-invalid-p dst)
+                     (not (or (equal dst (linkfactsv6-ipv6 facts))
+                              (equal dst (linkfactsv6-link-local-ipv6 facts)))))
                  (cons c (Ipv6RxDrop "ipv6_dst_mismatch" c)))
                 ((not (os-net-ipv6-static-peer-verify-src src src-ext peers))
                  (cons c (Ipv6RxDrop "ipv6_src_peer_mismatch" c)))
-                ((fx= z 0)
+                ((fx= (v6-zone-of src) 0)
                  (cons c (Ipv6RxDrop "ipv6_src_deny_zone" c)))
                 (t
                  (let ((nh (ipv6packet-next-hdr pkt)))
@@ -1096,6 +998,10 @@
                         ((res/Err _e) (cons c (Ipv6RxDrop "icmpv6_bad" c)))
                         ((res/Ok icmp)
                          (if (fx= (icmpv6packet-icmp-type icmp) (ICMPV6-TYPE-ECHO-REQ))
-                           (handle-l3-icmpv6-echo c pkt icmp (linkfactsv6-mtu facts) now-ms)
+                           (let ((rb (echo-reply-bytes c dst src (icmpv6packet-body icmp)
+                                                       (linkfactsv6-mtu facts) now-ms)))
+                             (match (car rb)
+                               ((res/Err reason) (cons (cdr rb) (Ipv6RxDrop reason (cdr rb))))
+                               ((res/Ok b) (cons (cdr rb) (Ipv6RxEchoReply b (cdr rb))))))
                            (cons c (Ipv6RxDrop "icmpv6_drop_type" c))))))
                      (t (cons c (Ipv6RxDrop "ipv6_bad_nh" c)))))))))))))))
