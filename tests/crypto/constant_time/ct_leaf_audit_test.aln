@@ -92,7 +92,7 @@
     (cons (leaf-lines (car r) arch names f) (fx+ 3 (len names)))))
 
 ;; ELF-level fail-closed checks: compiled runtime code (fs/gs prefixes, calls), a missing symbol, a non-ELF file and an ELF without
-;; .symtab.
+;; .symtab. Also a byte stream with two leaf names, of which only the first would be used.
 (def- check-elf-neg ((alien str) (ivf str) (dir str)) -> (pair (list str) i64) (!fs !exec)
   (let* ((src (cat dir "/fixture.aln"))
          (bin (cat dir "/fixture_x86-64"))
@@ -103,7 +103,9 @@
               "CT-LEAF FAIL x86-64 rt_b_bytes_aes128_gcm_seal" "compiled runtime routine (TLS prefix, calls) fails closed")
             (make-CommandCheck (list "--ct-leaf" bin "--leaf" "rt_no_such_leaf") 1 "symbol not found" "missing --leaf symbol fails")
             (make-CommandCheck (list "--ct-leaf" src) 1 "not an ELF64" "non-ELF input fails")
-            (make-CommandCheck (list "--ct-leaf" nog) 1 "no .symtab" "ELF without -g symbols fails"))
+            (make-CommandCheck (list "--ct-leaf" nog) 1 "no .symtab" "ELF without -g symbols fails")
+            (make-CommandCheck (list "--ct-leaf-hex" "c3" "--leaf" "rt_keccak1x_hw" "--leaf" "rt_aead_aes128_gcm_hw") nil
+              "--ct-leaf-hex takes at most one --leaf" "--ct-leaf-hex with two leaves is refused"))
       nil 0)))
 
 ;; Synthetic x86-64 machine-code cases (label hex expect-pass needle [leaf policy]).
@@ -748,20 +750,46 @@
             "__xa_a64_tramp_tc_rest")
       nil)))
 
-;; Build `lib/crypto_cabi.aln` as a `--lib -g` `.o` for one target/TC flavor and audit every HW leaf + C-ABI shim.
+;; Every AEAD leaf that a `lib/crypto_cabi.aln` object must define. The default audit takes the leaves it finds by symbol name,
+;; so one whose symbol is missing would pass by omission.
+(def- cabi-aead-leaves ((a64-p bool)) -> (list str)
+  (append (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw" "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw"
+                "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2")
+    (if a64-p nil
+      (list "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
+            "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"))))
+
+;; ELF object s with the first letter of name nm changed in .strtab, "" when it is not there.
+(def- hide-symbol ((s str) (nm str)) -> str
+  (let* ((st (find-elf-sec s (bytes-u64-at s 40) (bytes-u16-at s 60) (shstr-off s) 0 ".strtab")) (z (bytes-byte 0))
+         (k (if (fx< (car st) 0) -1 (string-find s (cat z nm z) (car st)))))
+    (if (fx< k 0) "" (patch-at s (fx+ k 1) "R"))))
+
+;; File offset of the section-name table of ELF64 image s.
+(def- shstr-off ((s str)) -> i64
+  (bytes-u64-at s (fx+ (fx+ (bytes-u64-at s 40) (fx* (bytes-u16-at s 62) 64)) 24)))
+
+;; Build `lib/crypto_cabi.aln` as a `--lib -g` `.o` for one target/TC flavor and audit every HW leaf + C-ABI shim. Every shim
+;; and AEAD leaf must be present, and the same object with one AEAD leaf's symbol renamed must fail.
 (def- check-cabi-obj ((alien str) (ivf str) (repo str) (dir str) (tag str) (arch str) (extra (list str)) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((obj (cat dir "/cabi_" tag ".o"))
          (cb (run (append (list alien "-O2" "--lib" "-g" "--strict-types" "--strict-c-abi"
                             "--lib-dir" (cat repo "/lib") "--out-obj" obj)
                     (append extra (list "--file" (cat repo "/lib/crypto_cabi.aln"))))))
-         (shims (cabi-shim-names a64-p))
+         (shims (append (cabi-aead-leaves a64-p) (cabi-shim-names a64-p)))
+         (hid (cat dir "/cabi_" tag "_hidden.o"))
+         (hs (if (fx= (cdr cb) 0) (hide-symbol (read-file obj) "rt_aead_aes256_gcm_hw") ""))
+         (_h (write-file hid hs))
          (rd (run (list ivf "--ct-leaf" obj)))
          (rs (run (append (list ivf "--ct-leaf" obj) (leaf-args shims))))
+         (rh (run (append (list ivf "--ct-leaf" hid) (leaf-args shims))))
          (f (->> nil
               (chk (fx= (cdr cb) 0) (cat "cabi-" tag " compiles: " (car cb)))
               (chk (and (fx= (cdr rd) 0) (str-has (car rd) "all pass")) (cat "cabi-" tag " default leaf+shim audit: " (car rd)))
-              (chk (fx= (cdr rs) 0) (cat "cabi-" tag " explicit shim audit: " (car rs))))))
-    (cons (leaf-lines (car rs) arch shims f) (fx+ 3 (len shims)))))
+              (chk (fx= (cdr rs) 0) (cat "cabi-" tag " explicit leaf and shim audit: " (car rs)))
+              (chk (and (fx> (len hs) 0) (fx= (cdr rh) 1) (str-has (car rh) (cat "CT-LEAF FAIL " arch " rt_aead_aes256_gcm_hw: symbol not found")))
+                   (cat "cabi-" tag " renamed AEAD leaf symbol: " (car rh))))))
+    (cons (leaf-lines (car rs) arch shims f) (fx+ 4 (len shims)))))
 
 ;; Find section file offset + size by section name in an ELF64 little-endian image, or `(cons -1 0)`.
 (def- find-elf-sec ((s str) (shoff i64) (shnum i64) (shstr-off i64) (i i64) (want str)) -> (pair i64 i64)

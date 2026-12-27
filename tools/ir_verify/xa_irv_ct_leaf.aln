@@ -2509,6 +2509,21 @@
       (let* ((name (if (null nm) "hex" nm)) (pol (let ((p (if (null nm) nil (xcl-policy arch nm)))) (if (null p) (vec 2 0) p))))
         (xcl-report arch name (xcl-audit code 0 (len code) 4194304 arch name pol) (len code))))))
 
+;; Message for options of the leaf audit that do not go together, or nil.
+(def xcl-args-err ((cfg xai-cfg-map))
+  (if (and (not (null (get cfg "ct-leaf-hex"))) (pairp (get cfg "leaves")) (pairp (cdr (get cfg "leaves")))) "--ct-leaf-hex takes at most one --leaf" nil))
+
+;; Help lines of the leaf audit.
+(def xcl-print-help () -> i64 !io
+  (progn
+    (print "  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
+    (print "                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped")
+    (print "                      vector registers and stack frame at every ret")
+    (print "  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
+    (print "  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
+    (print "                      --ct-leaf-hex: use the policy of this known leaf (at most one)")
+    0))
+
 ;; CT-taint abstract step for 32-bit memory-operand x86-64 ops `cmp-mi32` (390) and `or32-rm` (391).
 (def xcb-step-mem32 ((c xai-cfg-map) st (idx i64) (op i64) ins (al i64))
   (if (not (and (fx= al 4) (xav-reg-ok-p (nth 1 ins))
