@@ -112,7 +112,7 @@
   (if (fx>= f 60)
     (strbuf-to-str sb)
     (match (opus/opus-encode-packet enc (at frames f) 960)
-      ((res/Err _) (strbuf-to-str sb))
+      ((res/Err e) (error (cat "bench_opus: quality encode failed at frame " (str f) ": " e)))
       ((res/Ok ep)
        (match (opus/opus-decode-packet dec (opus/opusencodedpacket-bytes ep))
          ((res/Err _) (strbuf-to-str sb))
@@ -137,7 +137,7 @@
     (let ((f (fx- i (fx* (fx/ i 60) 60))))
       (match (opus/opus-encode-packet enc (at frames f) 960)
         ((res/Ok ep) (time-enc-loop frames (fx+ i 1) n (opus/opusencodedpacket-encoder ep)))
-        ((res/Err _) enc)))))
+        ((res/Err e) (error (cat "bench_opus: timed encode failed at iteration " (str i) ": " e)))))))
 
 ;; Benchmark one mode against staged `bench_opus_ref` bitstreams & `opus_compare`.
 (def- bench-mode ((dir str) (cmp-bin str) (tag str) (ch i64) (mode toc/OpusMode) (bw toc/OpusBw)

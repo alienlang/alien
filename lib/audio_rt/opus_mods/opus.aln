@@ -393,7 +393,21 @@
   (def- samples-to-half-ms ((nsam i64)) -> i64
     (case nsam (120 5) (240 10) (480 20) (960 40) (else -1)))
 
+  ;; A final flush can exhaust the payload even if every symbol write fit.
+  (def- finish-range-frame ((enc rc/EcEnc)) -> str
+    (bind (frame final) (rc/ec-enc-done enc)
+      (if (rc/ecenc-error final) "" frame)))
+
+  ;; Report the payload budget and the next byte boundary within the supported bitrate range.
+  (def- frame-fit-error ((nb-bytes i64) (frame-samples i64)) -> str
+    (let ((msg (cat "opus: encoded frame does not fit in " (str nb-bytes) " bytes."))
+          (rate (fx/ (fx+ (fx* (fx+ nb-bytes 1) 384000) (fx- frame-samples 1)) frame-samples)))
+      (if (or (fx= nb-bytes 1275) (fx> rate 510000))
+        msg
+        (cat msg " The next payload size starts at " (str rate) " bps and the frame may still not fit."))))
+
   ;; Encode one 48 kHz interleaved float PCM frame (`120/240/480/960` samples) into an RFC 6716 Opus packet.
+  ;; On a fit error the input encoder is unchanged. The next payload size may still be too small.
   (def opus-encode-packet ((enc OpusEncoder) (pcm f64-vec) (frame-samples i64)) -> (res/Result OpusEncodedPacket str)
     (let* ((cc (opusencoder-channels enc))
            (dur (samples-to-half-ms frame-samples))
@@ -415,36 +429,31 @@
                         ((fx> raw-bytes 1275) 1275)
                         (t raw-bytes)))
                     (end-b (match bw ((toc/BwNb) 13) ((toc/BwMb) 17) ((toc/BwWb) 17) ((toc/BwSwb) 19) ((toc/BwFb) 21))))
-               (match mode
-                 ((toc/ModeCelt)
-                  (bind (frame celt1) (cenc/celt-encode-frame (opusencoder-celt enc) pcm (dur-to-lm dur) nb-bytes end-b)
-                    (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok pkt)
-                       (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br (opusencoder-silk enc)
-                                                                             celt1 (opusencoder-delay-buf enc))))))))
-                 ((toc/ModeSilk)
-                  (bind (frame silk1) (senc/silk-encode-frame (opusencoder-silk enc) pcm dur nb-bytes)
-                    (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok pkt)
-                       (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1
-                                                                             (opusencoder-celt enc)
-                                                                             (opusencoder-delay-buf enc))))))))
-                 ((toc/ModeHybrid)
-                  (let* ((ec0 (rc/ec-enc-init nb-bytes))
-                         (silk-bits (fx/ (fx* (fxshl nb-bytes 3) 75) 100)))
-                    (bind (silk1 ec1) (senc/silk-encode-with-ec (opusencoder-silk enc) pcm dur silk-bits ec0)
-                      (let ((ec2 (if (fx<= (fx+ (rc/ec-enc-tell ec1) 37) (fxshl nb-bytes 3))
-                                   (rc/ec-enc-bit-logp ec1 0 12) ec1)))
-                        (bind (celt1 ec3) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
-                                                                    nb-bytes 17 end-b ec2)
-                          (bind (frame _ef) (rc/ec-enc-done ec3)
-                            (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok pkt)
-                               (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1
-                                                                                     (opusencoder-delay-buf enc))))))))))))))))))))
+               (bind (frame silk1 celt1)
+                 (match mode
+                   ((toc/ModeCelt)
+                    (bind (celt1 ec1) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
+                                                                nb-bytes 0 end-b (rc/ec-enc-init nb-bytes))
+                      (values (finish-range-frame ec1) (opusencoder-silk enc) celt1)))
+                   ((toc/ModeSilk)
+                    (bind (frame silk1) (senc/silk-encode-frame (opusencoder-silk enc) pcm dur nb-bytes)
+                      (values frame silk1 (opusencoder-celt enc))))
+                   ((toc/ModeHybrid)
+                    (let* ((ec0 (rc/ec-enc-init nb-bytes))
+                           (silk-bits (fx/ (fx* (fxshl nb-bytes 3) 75) 100)))
+                      (bind (silk1 ec1) (senc/silk-encode-with-ec (opusencoder-silk enc) pcm dur silk-bits ec0)
+                        (let ((ec2 (if (fx<= (fx+ (rc/ec-enc-tell ec1) 37) (fxshl nb-bytes 3))
+                                     (rc/ec-enc-bit-logp ec1 0 12) ec1)))
+                          (bind (celt1 ec3) (cenc/celt-encode-with-ec (opusencoder-celt enc) pcm (dur-to-lm dur)
+                                                                      nb-bytes 17 end-b ec2)
+                            (values (finish-range-frame ec3) silk1 celt1)))))))
+                 (if (fx= (len frame) 0)
+                   (res/Err (frame-fit-error nb-bytes frame-samples))
+                   (match (toc/opus-packet-serialize cfg (fx= cc 2) (list frame))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pkt)
+                      (res/Ok (make-opusencodedpacket pkt (make-opusencoder cc mode bw br silk1 celt1
+                                                                            (opusencoder-delay-buf enc)))))))))))))))
 
   ;; RFC 7845 Ogg Opus End-to-End Decode & Encode
 
@@ -542,6 +551,7 @@
                          (cons (opusencodedpacket-bytes ep) acc)))))))
 
   ;; Encode 48 kHz interleaved float PCM (`1 <= tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip`) into an RFC 7845 Ogg Opus stream.
+  ;; A packet error is returned to the caller before muxing the stream.
   (def opus-encode-ogg ((enc OpusEncoder) (pcm f64-vec) (tot-fr i64) (serial i64) (vendor str))
     -> (res/Result str str)
     (let* ((cc (opusencoder-channels enc))

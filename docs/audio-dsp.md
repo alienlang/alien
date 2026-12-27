@@ -165,6 +165,10 @@
     `3.11 vs 3.91 us` `1.26x`, `pitch_xcorr` `1.22 vs 1.98 us` `1.62x`, `silk_resamp_{8,12,16}k`
     `0.58/0.59/0.65 vs 3.45/3.71/3.99 us` `5.95x-6.29x`; M4 Pro direct NEON vs Apple Clang `-O3`:
     `1.27x-1.89x`; Galaxy S25 Android 17 direct NEON vs NDK Clang `-O3`: `1.45x-2.31x`).
+    Packet and Ogg encoding return an error when a frame exceeds its payload budget. The error gives the
+    budget in bytes and, when available for that frame duration, the bitrate at which the next payload size
+    starts. The frame may still fail to fit at that rate. A refused frame leaves the input encoder unchanged.
+    Changing the bitrate requires a fresh encoder.
 - **Spectral and Reverb ([`nodes_fft.aln`](../lib/audio_rt/nodes_mods/nodes_fft.aln), [`nodes_spectral.aln`](../lib/audio_rt/nodes_mods/nodes_spectral.aln), [`nodes_reverb.aln`](../lib/audio_rt/nodes_mods/nodes_reverb.aln), [`kernels_w4.aln`](../lib/audio_rt/kernels_w4.aln))**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against [`lib/num/fft.aln`](../lib/num/fft.aln) in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).

@@ -88,6 +88,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   warpgroup leaders, ratcheting `ext/ml/` raw PTX bytes down from `47,046` to `46,998`. Enabled
   `"sm_90a"` in `sk_as_abba_eligible` and expanded `n_samples=3` in `lt_as_plain_tune_cfg` up to
   `2.5e12` FMAs across GPU architectures to reduce single-sample autotuning jitter.
+- Opus packet and Ogg encoding reject overfull frames. The error reports the payload budget and, when available, the bitrate where the next payload size starts. The frame may still exceed that budget. Standalone CELT and SILK return empty bytes and keep the input encoder state on overflow.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few

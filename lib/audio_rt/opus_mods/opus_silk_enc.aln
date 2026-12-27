@@ -1636,7 +1636,7 @@
 
   ;; Encode one standalone 10 ms or 20 ms SILK frame (`nb-bytes` max payload), shrinking to exact
   ;; range-coder byte length so trailing zero padding never triggers RFC 6716 section 4.5.1 CELT redundancy.
-  ;; Fails closed with empty bytes on invalid `dur-half-ms`, `nb-bytes`, or short `pcm`.
+  ;; Empty bytes leave the input state intact on invalid input or range-coder overflow.
   (def silk-encode-frame ((st SilkEncState) (pcm f64-vec) (dur-half-ms i64) (nb-bytes i64))
     -> (values str SilkEncState)
     (let* ((cc (silkencstate-channels st))
@@ -1657,5 +1657,5 @@
                                              (silkencstate-pred-prev-q13 st1) new-la
                                              (silkencstate-tbl st1) (silkencstate-ds-fir st1)
                                              (silkencstate-cos256 st1) (silkencstate-tukey-w st1))))
-                (bind (bytes _ef) (rc/ec-enc-done enc-use)
-                  (values bytes st2))))))))))
+                (bind (bytes ef) (rc/ec-enc-done enc-use)
+                  (if (rc/ecenc-error ef) (values "" st) (values bytes st2)))))))))))
