@@ -425,35 +425,22 @@
       ((_cu/str-in-list? name seen) (res/Err "git: symbolic ref cycle detected"))
       ((not (g/valid-ref-name? name)) (res/Err "git: invalid ref name"))
       (t
-       (let* ((gd (gitfsrepo-gitdir repo))
-              (cd (gitfsrepo-commondir repo))
-              (p1 (path-join gd name))
-              ;; Per-worktree refs never fall back to commondir; FETCH_HEAD holds a line per fetched ref.
-              (own (per-worktree-ref? name))
-              (cap (if own 67108864 4096)))
-         (match (read-loose-ref-file p1 cap)
+       ;; A ref is stored in one place: per-worktree refs in gitdir, all others in commondir. FETCH_HEAD holds a line per ref.
+       (let* ((own (per-worktree-ref? name))
+              (path (path-join (if own (gitfsrepo-gitdir repo) (gitfsrepo-commondir repo)) name)))
+         (match (read-loose-ref-file path (if own 67108864 4096))
            ((res/Err m) (res/Err m))
-           ((res/Ok opt1)
-            (match opt1
+           ((res/Ok opt)
+            (match opt
               ((res/Some tgt)
                (match tgt
                  ((g/DirectRef oid) (res/Ok oid))
                  ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
               ((res/None)
-               (let ((p2 (if (or own (equal gd cd)) p1 (path-join cd name))))
-                 (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2 cap))
-                   ((res/Err m) (res/Err m))
-                   ((res/Ok opt2)
-                    (match opt2
-                      ((res/Some tgt)
-                       (match tgt
-                         ((g/DirectRef oid) (res/Ok oid))
-                         ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
-                      ((res/None)
-                       (let ((pr (get (gitfsrepo-packed-refs repo) name)))
-                         (if (not (null pr))
-                           (res/Ok pr)
-                           (res/Err (cat "git: unresolved ref " name)))))))))))))))))
+               (let ((pr (get (gitfsrepo-packed-refs repo) name)))
+                 (if (not (null pr))
+                   (res/Ok pr)
+                   (res/Err (cat "git: unresolved ref " name))))))))))))
 
   ;; Resolve a full Git ref name (such as "HEAD" or "refs/heads/main") to its 20-byte raw OID.
   (def git-fs-resolve-ref ((repo GitFsRepo) (name str)) -> (res/Result str str) (!fs-ro !try)
