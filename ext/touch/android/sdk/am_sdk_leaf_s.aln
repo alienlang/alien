@@ -328,6 +328,7 @@
 
 ;; Plan applyBackground (mode=0) or applyRoundedClip (mode=1) state transitions.
 ;; in_flags: b0=mode, b1=hasBgDrawable, b2=isImageView, b3=isBtnWithDefBg, b4=hasRoundRectOutline.
+;; b5 selects a PROP_CLIP write in clip mode, or a layout group in background mode.
 ;; Writes out[0]=newDirtyFlags, out[1]=bgColor/radBits, out[2]=radBits, out[3]=borderW, out[4]=borderColor.
 (def am_sdk_s_bg_clip_plan ((st (ptr i64 mut)) (st_len i64) (dirty i64) (in_flags i64) (out (ptr i64 mut))) -> i64
   (if (or (ptr-null? st) (< st_len 36) (ptr-null? out)) (return 0))
@@ -342,7 +343,14 @@
              (uses_rc i64 (bit-or (bit-and dirty 512) (bit-or (bit-and in_flags 4) (bit-and cf 32))))
              (eff_rad i64 (if (!= uses_rc 0) rad_bits 0))
              (app_rad i64 (bit-and (ptr-load-i64 st 11) 4294967295)))
-        (if (= eff_rad app_rad) (return 0))
+        (if (= eff_rad app_rad)
+          (progn
+            (if (and (= eff_rad 0) (!= (bit-and in_flags 32) 0))
+              (progn
+                (if (!= (bit-and dirty 512) 0)
+                  (progn (ptr-put-i64! out 0 (bit-or dirty 256)) (return 2)))
+                (if (!= (bit-and dirty 256) 0) (return 4))))
+            (return 0)))
         (ptr-put-i64! st 11 eff_rad)
         (if (= (call-leaf am_sdk_s_f32_pos eff_rad) 1)
           (progn
@@ -362,7 +370,7 @@
     (let* ((has_bg i64 (if (!= (bit-and flags 1) 0) 1 0))
            (bw i64 (if (and (!= (bit-and flags 4) 0) (> (ptr-load-i64 st 7) 0)) (ptr-load-i64 st 7) 0))
            (app_mode i64 (ptr-load-i64 st 12)))
-      (if (and (= has_bg 0) (= rad_bits 0) (= bw 0))
+      (if (and (= has_bg 0) (= bw 0) (or (= rad_bits 0) (!= (bit-and in_flags 32) 0)))
         (progn
           (if (or (!= (bit-and in_flags 2) 0) (!= app_mode 0))
             (progn
@@ -834,7 +842,7 @@
 (def am_sdk_s_pool_typo_op ((buf (ptr i64 mut)) (buf_len i64) (op i64) (idx i64) (a0 i64) (a1 i64)) -> i64
   (if (ptr-null? buf) (return -1))
   ;; Reuse stateOp 6's bounded scratch copy for animated view properties. Never pass the live node here.
-  (if (= op 18) (return (call-leaf am_sdk_s_anim_frame buf buf_len idx a0 a1)))
+  (if (= op 18) (return (call-leaf sdk_anim_frame_checked buf buf_len idx a0 a1)))
   (if (< op 10)
     (progn
       (if (< buf_len 8) (return -1))
@@ -1468,6 +1476,27 @@
                        (ptr-load-i64 buf 10) (ptr-load-i64 buf 11) cx cy cr cs (ptr-load-i64 buf 12) dirty)))
       (return (bit-or 4194304 plan)))))
 
+;; Validate the animation reply before the SDK applies any properties.
+(def- sdk_anim_frame_checked ((buf (ptr i64 mut)) (n i64) (curve i64) (u i64) (dirty i64)) -> i64
+  (if (!= n 13) (return -1))
+  (let* ((cx i64 (ptr-load-i64 buf 8)) (cy i64 (ptr-load-i64 buf 9))
+         (cr i64 (ptr-load-i64 buf 10)) (cs i64 (ptr-load-i64 buf 11))
+         (cs_y i64 (ptr-load-i64 buf 12))
+         (m i64 (call-leaf am_sdk_s_anim_frame buf n curve u dirty))
+         (x i64 (ptr-load-i64 buf 8)) (y i64 (ptr-load-i64 buf 9))
+         (r i64 (ptr-load-i64 buf 10)) (s i64 (ptr-load-i64 buf 11)))
+    (if (or (< m 4194304) (>= m 8388608) (!= (shr (bit-or (bit-or x y) (bit-or r s)) 32) 0))
+      (return -1))
+    (let* ((next i64 (+ (+ (if (!= (bit-and x 2147483647) 0) 4 0) (if (!= (bit-and y 2147483647) 0) 8 0))
+                       (+ (if (!= (bit-and r 2147483647) 0) 16 0) (if (!= s 1065353216) 32 0))))
+           (moved i64 (+ (+ (if (= (call-leaf am_sdk_s_f32_eq cx x) 0) 1 0)
+                            (if (= (call-leaf am_sdk_s_f32_eq cy y) 0) 2 0))
+                         (+ (if (= (call-leaf am_sdk_s_f32_eq cr r) 0) 4 0)
+                            (if (or (= (call-leaf am_sdk_s_f32_eq cs s) 0)
+                                    (= (call-leaf am_sdk_s_f32_eq cs_y s) 0)) 8 0)))))
+      (return (if (and (= (bit-and (shr m 4) 262143) (bit-or (bit-and dirty -61) next))
+                       (= (bit-and m 15) (bit-and (shr (bit-or dirty next) 2) moved))) m -1)))))
+
 ;; applyCompositorTransform planner: float32 targets tx=(txQ4/16f)*d, ty=(tyQ4/16f)*d, rot=rotQ4/16f,
 ;; scale=scaleQ8/256f (slots hold Java int32 values, so i64->f32 via f64 has zero double rounding) vs the
 ;; current View bits, then am_sdk_s_xform_op op 0 (in_flags b0=hasAnim, b1=animOn, bits 4..=dirtyFlags).
@@ -1514,20 +1543,6 @@
       (if (and (!= (bit-and want 16) 0) (= (bit-and eqm 4) 0)) (set! m (bit-or m 4)))
       (if (and (!= (bit-and want 32) 0) (!= (bit-and eqm 24) 24)) (set! m (bit-or m 8)))
       (return (bit-or act (shl (bit-or m (shl (bit-or (bit-and dirty (bit-not 60)) nz) 4)) 4))))))
-
-;; PROP_CLIP outline planner for non-scroll ViewGroups (reads flags, chrome role, radius, applied clip radius):
-;; returns 1=pin BOUNDS outline + clipToOutline, 2=disable clipToOutline (in_flags b0=outline dirty), 0=none.
-(def am_sdk_s_clip_plan ((st (ptr i64)) (st_len i64) (value i64) (in_flags i64)) -> i64
-  (if (or (ptr-null? st) (< st_len 36)) (return 0))
-  (let* ((flags i64 (ptr-load-i64 st 1))
-         (cf i64 (call-leaf am_sdk_s_chrome_flags (ptr-load-i64 st 2)))
-         (rounded i64 (if (and (!= (bit-and flags 8) 0) (= (call-leaf am_sdk_s_f32_pos (ptr-load-i64 st 9)) 1)
-                               (!= (bit-and cf 32) 0)) 1 0))
-         (ab i64 (bit-and (ptr-load-i64 st 11) 4294967295))
-         (app_le0 i64 (if (or (= ab 0) (and (>= ab 2147483648) (<= ab 4286578688))) 1 0)))
-    (if (or (!= rounded 0) (= app_le0 0)) (return 0))
-    (if (!= value 0) (return 1))
-    (return (if (!= (bit-and in_flags 1) 0) 2 0))))
 
 ;; Exact AlienInsetsTracker.pxToQ4Android: round-half-away rational q4 = (px * 256) / scaleQ4,
 ;; returning -2147483649 (out-of-int sentinel) when scale or the result leaves the q4 coordinate envelope.

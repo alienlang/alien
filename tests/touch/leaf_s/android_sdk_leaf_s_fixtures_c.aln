@@ -48,10 +48,12 @@
       "  public View(Context c) { context = c; } public Context getContext() { return context; }\n"
       "  public Drawable getForeground() { return foreground; }\n"
       "  public void setForeground(Drawable d) { foreground = d; }\n"
-      "  public boolean attached = true, window = true, defer;\n"
-      "  public boolean isAttachedToWindow() { return attached; }\n"
+      "  public boolean attached, window = true, defer;\n"
+      "  boolean transientState; public boolean hasTransientState() { return transientState; }\n"
+      "  public boolean isAttachedToWindow() { return getParent() instanceof View\n"
+      "      ? ((View) getParent()).isAttachedToWindow() : attached; }\n"
       "  public boolean hasWindowFocus() { return window; }\n"
-      "  public Object getWindowToken() { return attached ? this : null; }\n"
+      "  public Object getWindowToken() { return isAttachedToWindow() ? this : null; }\n"
       "  public void onWindowFocusChanged(boolean focus) { window = focus; }\n"
       "  private final java.util.ArrayDeque<Runnable> pending = new java.util.ArrayDeque<>();\n"
       "  protected void onFocusChanged(boolean gain, int dir, android.graphics.Rect rect) {}\n"
@@ -61,7 +63,7 @@
       "  public void turn() { pending.remove().run(); }\n"
       "  public void drain() { for (int i = 0; !pending.isEmpty(); i++) {\n"
       "    if (i > 12) throw new AssertionError(\"unbounded posts\"); turn(); } }\n"
-      "  public boolean post(Runnable r) { if (!attached || defer) pending.add(r); else r.run(); return true; }\n"))
+      "  public boolean post(Runnable r) { if (!isAttachedToWindow() || defer) pending.add(r); else r.run(); return true; }\n"))
 
   ;; Fault one scalar-plan op after `skip` matches (arg -1 = any second arg) with a chosen reply; count op 12 calls.
   (def add-reject-hook ((jni-c str)) -> str
@@ -1536,7 +1538,7 @@
     (cat
       "  private static int imeRetries(AndroidViewBackend b, Context ctx) {\n"
       "    b.createView(11, AmProtocol.VIEW_TEXT_FIELD); b.createView(12, AmProtocol.VIEW_TEXT_FIELD);\n"
-      "    View et = b.getMountedView(11), other = b.getMountedView(12); et.defer = true;\n"
+      "    View et = b.getMountedView(11), other = b.getMountedView(12); et.defer = true; et.attached = true;\n"
       "    AndroidViewTypes.TextFieldState st = recOf(b, 11).textField;\n"
       "    int n = ctx.ime.shows; ctx.ime.refusals = 1;\n"
       "    b.setPropInt(11, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
@@ -1569,6 +1571,7 @@
       "      if (mode < 3) { b.insertChild(20, 21, 0); b.setRoot(20); }\n"
       "      else b.presentStackEntries(new PresentationEntry[]{new PresentationEntry(1, 21,\n"
       "          mode == 5 ? AmProtocol.PRES_SHEET : AmProtocol.PRES_ALERT, null)});\n"
+      "      if (mode == 5) android.app.Dialog.all.get(android.app.Dialog.all.size() - 1).traverse();\n"
       "      View et = b.getMountedView(22); et.defer = true;\n"
       "      b.setPropInt(22, AmProtocol.PROP_FOCUSED, 1); et.drain();\n"
       "      if (ctx.ime.shown != et) return 214;\n"
@@ -1643,7 +1646,7 @@
   (def- jvm-rounded-box () -> str
     (cat
       "  private static int androidQa(Context ctx) {\n"
-      "    AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+      "    AndroidViewBackend b = new AndroidViewBackend(ctx, windowRoot(ctx));\n"
       "    b.setProfile(AmProtocol.PROFILE_UI_V1);\n"
       "    int code = assetPaths(b, ctx);\n"
       "    if (code == 0) code = nativeEvents(b, ctx);\n"
@@ -1951,8 +1954,8 @@
       (vec "host" "ime.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)" "true" "8")
       (vec "host" "ime.hideSoftInputFromWindow(v.getWindowToken(), 0);" "v.clearFocus();" "10")
       (vec "leaf" "(bit-and dirty 512) (bit-or" "0 (bit-or" "201")
-      (vec "host" "\n                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);" "" "12")
-      (vec "chrome" "rec.view.setForeground(edge);" "rec.view.invalidate();" "13")
+      (vec "host" "\n                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool, true);" "" "12")
+      (vec "chrome" "v.setForeground(edge);" "v.invalidate();" "13")
       (vec "chrome" "edge.setCornerRadius(rad);" "edge.setCornerRadius(0);" "14")
       (vec "host" "AndroidViewChromeStyle.clearBorder(rec, viewPool);" "" "18")))
 

@@ -47,6 +47,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   sample rate and frame limit, and selects lifecycle actions in Typed Alien-S. The C adapter handles
   AudioUnit calls and render callback marshalling. Callers compiling `adsp_coreaudio_host.c` must
   generate the leaf header and link the compiled leaf object.
+- **Android draw:** Animate tap feedback through view scale, respect reduced motion, and avoid stacking identical rounded clips around undecorated single-child groups. Tap, opacity, and modal animations now avoid a crash on Android API 24 and 25, and translucent or transformed wrappers keep their rounded clips.
 
 - **Dual-arch P1-B Batch-2B Composed RecSys Pipelines certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
   Replaced the provisional `2.17.0a0` eager-only offline-host scorecards across all 7 Batch-2B composed pipeline JSONs

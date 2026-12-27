@@ -229,7 +229,6 @@ final class AndroidViewTypes {
     /** Unified per-node state; scalar/flag props live in `state` and are managed by Typed Alien-S. */
     static final class NodeRecord {
         final long[] state = new long[TextMeasureCache.NODE_WORDS];
-        final long[] bgClipOut = new long[5];
         final long[] xformOut = new long[6];
         /* LONG_PRESS / SWIPE / REFRESH / DISMISS_MODAL bindings and the touch FSM (am_sdk_s_gesture_op). */
         final long[] binds = new long[TextMeasureCache.BIND_WORDS];

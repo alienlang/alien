@@ -3,6 +3,9 @@ package com.alien.touch.sdk;
 import android.content.Context;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.ImageView;
+
+import com.alien.touch.sdk.AndroidViewTypes.RoundRectOutlineProvider;
 
 /**
  * Exact-frame ViewGroup positioning every child from AlienTouch's fixed-point
@@ -31,6 +34,33 @@ public final class AlienLayoutViewGroup extends ViewGroup {
         super(context);
         setClipChildren(false);
         setClipToPadding(false);
+    }
+
+    static void refreshRoundedClips(View view) {
+        for (Object node = view; node instanceof View; node = ((View) node).getParent()) {
+            if (node instanceof AlienLayoutViewGroup) ((AlienLayoutViewGroup) node).refreshRoundedClip();
+        }
+    }
+
+    private void refreshRoundedClip() {
+        if (!(getOutlineProvider() instanceof RoundRectOutlineProvider)) return;
+        RoundRectOutlineProvider parent = (RoundRectOutlineProvider) getOutlineProvider();
+        View child = getChildCount() == 1 ? getChildAt(0) : null;
+        // An undecorated wrapper can delegate to a child whose outline fits the same frame.
+        boolean elide = !isFocused() && child != null && child.getOutlineProvider() instanceof RoundRectOutlineProvider
+            && getBackground() == null && getForeground() == null && getZ() == 0f && child.getZ() == 0f
+            && (child instanceof AlienLayoutViewGroup || child.getClass() == ImageView.class && child.getClipToOutline())
+            && getAlpha() == 1f && child.getAlpha() == 1f && !hasTransientState()
+            && getMatrix().isIdentity() && child.getMatrix().isIdentity() && child.getLeft() == 0 && child.getTop() == 0
+            && child.getRight() == getWidth() && child.getBottom() == getHeight()
+            && ((RoundRectOutlineProvider) child.getOutlineProvider()).radius >= parent.radius;
+        if (getClipToOutline() == elide) setClipToOutline(!elide);
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gain, int direction, android.graphics.Rect old) {
+        super.onFocusChanged(gain, direction, old);
+        refreshRoundedClip();
     }
 
     /** Configure bounded physical surface size and rebase anchors for LAZY_LIST / SCROLL_VIEW. */
@@ -83,6 +113,7 @@ public final class AlienLayoutViewGroup extends ViewGroup {
             int dy = yPx - child.getTop();
             if (dx != 0) child.offsetLeftAndRight(dx);
             if (dy != 0) child.offsetTopAndBottom(dy);
+            refreshRoundedClips(child);
             return;
         }
         lp.width = Math.max(0, wPx);
@@ -131,12 +162,9 @@ public final class AlienLayoutViewGroup extends ViewGroup {
                 2, raw != null ? raw.width : 0, raw != null ? raw.height : 0,
                 isAlien ? 1 : 0, lpX, lpY,
                 child.getMeasuredWidth(), child.getMeasuredHeight(), pwh, out);
-            int cl = (int) out[0];
-            int ct = (int) out[1];
-            int cr = (int) out[2];
-            int cb = (int) out[3];
-            child.layout(cl, ct, cr, cb);
+            child.layout((int) out[0], (int) out[1], (int) out[2], (int) out[3]);
         }
+        refreshRoundedClip();
     }
 
     @Override

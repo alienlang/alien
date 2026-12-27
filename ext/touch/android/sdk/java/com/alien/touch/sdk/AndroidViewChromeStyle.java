@@ -2,13 +2,17 @@ package com.alien.touch.sdk;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Handler;
+import android.provider.Settings;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -30,9 +34,11 @@ import com.alien.touch.sdk.AndroidViewTypes.PooledButton;
 import com.alien.touch.sdk.AndroidViewTypes.PooledTextView;
 import com.alien.touch.sdk.AndroidViewTypes.RoundRectOutlineProvider;
 import com.alien.touch.sdk.AndroidViewTypes.TextFieldState;
+import com.alien.touch.sdk.AndroidViewTypes.ViewPool;
 
 import java.util.IdentityHashMap;
 
+import static com.alien.touch.sdk.AlienLayoutViewGroup.refreshRoundedClips;
 import static com.alien.touch.sdk.TextMeasureCache.B_LONG_PRESS;
 import static com.alien.touch.sdk.TextMeasureCache.B_REFRESH;
 import static com.alien.touch.sdk.TextMeasureCache.B_SWIPE;
@@ -166,55 +172,46 @@ final class AndroidViewChromeStyle {
 
     static void updateZDirty(NodeRecord rec) {
         rec.setDirty(AndroidViewTypes.DIRTY_Z, AndroidViewTypes.zChanged(rec.view));
+        refreshRoundedClips(rec.view);
     }
 
-    static void applyRoundedClip(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
-        ViewOutlineProvider existing = rec.view.getOutlineProvider();
-        int inFlags = 1
-            | (rec.view instanceof ImageView ? 4 : 0)
-            | (existing instanceof RoundRectOutlineProvider ? 16 : 0);
-        long[] out = rec.bgClipOut;
-        int act = TextMeasureCache.bgClipPlan(rec.state, rec.dirtyFlags, inFlags, out);
-        if (act == 0) {
-            return;
+    static void applyRoundedClip(NodeRecord rec, ViewPool pool, boolean groupChanged) {
+        View v = rec.view;
+        ViewOutlineProvider old = v.getOutlineProvider();
+        long[] out = rec.xformOut;
+        int act = TextMeasureCache.bgClipPlan(rec.state, rec.dirtyFlags, 1 | (v instanceof ImageView ? 4 : 0)
+            | (groupChanged ? 32 : 0) | (old instanceof RoundRectOutlineProvider ? 16 : 0), out);
+        if (act != 0) {
+            rec.dirtyFlags = (int) out[0];
+            float radius = intBitsToFloat((int) out[1]);
+            if (act == 1 && old instanceof RoundRectOutlineProvider) {
+                ((RoundRectOutlineProvider) old).radius = radius;
+                v.invalidateOutline();
+            } else if (act != 4) {
+                v.setOutlineProvider(act == 1 ? pool.obtainOutlineProvider(radius)
+                    : act == 2 ? ViewOutlineProvider.BOUNDS : ViewOutlineProvider.BACKGROUND);
+                if (old instanceof RoundRectOutlineProvider) pool.recycleOutlineProvider((RoundRectOutlineProvider) old);
+            }
+            v.setClipToOutline(act <= 2);
         }
-        rec.dirtyFlags = (int) out[0];
-        float rad = Float.intBitsToFloat((int) out[1]);
-        if (act == 1) {
-            if (existing instanceof RoundRectOutlineProvider) {
-                ((RoundRectOutlineProvider) existing).radius = rad;
-                rec.view.invalidateOutline();
-            } else {
-                RoundRectOutlineProvider provider = (pool != null)
-                    ? pool.obtainOutlineProvider(rad) : new RoundRectOutlineProvider(rad);
-                rec.view.setOutlineProvider(provider);
-            }
-            rec.view.setClipToOutline(true);
-        } else {
-            if (act == 2 || act == 3) {
-                rec.view.setOutlineProvider(act == 2 ? ViewOutlineProvider.BOUNDS : ViewOutlineProvider.BACKGROUND);
-                rec.view.setClipToOutline(act == 2);
-            }
-            if (pool != null && existing instanceof RoundRectOutlineProvider) {
-                pool.recycleOutlineProvider((RoundRectOutlineProvider) existing);
-            }
-        }
+        refreshRoundedClips(v);
     }
 
     // Android draws backgrounds before children and image content. Keep their stroke in a separate foreground.
-    static void clearBorder(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
+    static void clearBorder(NodeRecord rec, ViewPool pool) {
         GradientDrawable old = rec.borderDrawable;
         if (old == null) return;
         rec.borderDrawable = null;
         if (rec.view.getForeground() == old) rec.view.setForeground(null);
-        if (pool != null) pool.recycleBgDrawable(old);
+        pool.recycleBgDrawable(old);
     }
 
-    static void applyBackground(NodeRecord rec, AndroidViewTypes.ViewPool pool) {
-        int inFlags = (rec.bgDrawable != null ? 2 : 0)
-            | (rec.view instanceof ImageView ? 4 : 0)
-            | ((rec.view instanceof PooledButton && ((PooledButton) rec.view).defaultBackground != null) ? 8 : 0);
-        long[] out = rec.bgClipOut;
+    static void applyBackground(NodeRecord rec, ViewPool pool) {
+        View v = rec.view;
+        Object defBg = v instanceof PooledButton ? ((PooledButton) v).defaultBackground : null;
+        int inFlags = (rec.bgDrawable != null ? 2 : 0) | (defBg != null ? 8 : 0)
+            | (v instanceof AlienLayoutViewGroup ? 32 : 0);
+        long[] out = rec.xformOut;
         int act = TextMeasureCache.bgClipPlan(rec.state, rec.dirtyFlags, inFlags, out);
         rec.dirtyFlags = (int) out[0];
         int bgColor = (int) out[1];
@@ -227,35 +224,31 @@ final class AndroidViewChromeStyle {
             rec.bgDrawable = null;
             /* Act 2 is the solid fast path (no radius or border): setBackgroundColor instead of GradientDrawable. */
             /* Never mutate a PooledButton's themed ColorDrawable defaultBackground in place. */
-            Object defBg = rec.view instanceof PooledButton ? ((PooledButton) rec.view).defaultBackground : null;
-            if (act == 1 || (defBg instanceof ColorDrawable && rec.view.getBackground() == defBg)) {
-                rec.view.setBackground(null);
+            if (act == 1 || (defBg instanceof ColorDrawable && v.getBackground() == defBg)) {
+                v.setBackground(null);
             }
-            if (act == 2) rec.view.setBackgroundColor(bgColor);
-            if (pool != null) pool.recycleBgDrawable(old);
+            if (act == 2) v.setBackgroundColor(bgColor);
+            pool.recycleBgDrawable(old);
         } else if (act == 3) {
+            boolean newlyBound = rec.bgDrawable == null;
+            if (newlyBound) rec.bgDrawable = pool.obtainBgDrawable();
             GradientDrawable d = rec.bgDrawable;
-            boolean newlyBound = (d == null);
-            if (newlyBound) {
-                d = (pool != null) ? pool.obtainBgDrawable() : new GradientDrawable();
-                rec.bgDrawable = d;
-            }
             d.setColor(bgColor);
             d.setCornerRadius(rad);
-            if (bw > 0 && (rec.view instanceof ViewGroup || rec.view instanceof ImageView)) {
+            if (bw > 0 && (v instanceof ViewGroup || v instanceof ImageView)) {
                 d.setStroke(0, 0);
                 GradientDrawable edge = rec.borderDrawable;
-                if (edge == null) edge = pool != null ? pool.obtainBgDrawable() : new GradientDrawable();
+                if (edge == null) edge = pool.obtainBgDrawable();
                 edge.setColor(0);
                 edge.setCornerRadius(rad);
                 edge.setStroke(bw, bc);
                 rec.borderDrawable = edge;
-                if (rec.view.getForeground() != edge) rec.view.setForeground(edge);
+                if (v.getForeground() != edge) v.setForeground(edge);
             } else d.setStroke(bw, bc);
-            if (newlyBound) rec.view.setBackground(d);
-            else rec.view.invalidate();
+            if (newlyBound) v.setBackground(d);
+            else v.invalidate();
         }
-        applyRoundedClip(rec, pool);
+        applyRoundedClip(rec, pool, false);
     }
 
     static void applyEditTextValueSuppressed(EditText et, TextFieldState st, String target) {
@@ -311,9 +304,14 @@ final class AndroidViewChromeStyle {
         rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
     }
 
+    static boolean animatorsEnabled(View v) {
+        return Build.VERSION.SDK_INT >= 26 ? ValueAnimator.areAnimatorsEnabled()
+            : Settings.Global.getFloat(v.getContext().getContentResolver(), Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f;
+    }
+
     /** Feedback and app transforms share cancellation and incarnation fences, independent of View.animate() alpha. */
     static void startFeedbackScale(NodeRecord rec, float fromScale, long durationMs) {
-        if (rec == null || rec.view == null || !ValueAnimator.areAnimatorsEnabled()) return;
+        if (!animatorsEnabled(rec.view)) return;
         cancelTransformAnimation(rec);
         runTransform(rec, fromScale, durationMs, null);
     }
@@ -324,42 +322,28 @@ final class AndroidViewChromeStyle {
         int curve = (int) rec.state[TextMeasureCache.NS_ANIM_CURVE];
         // Native writes only reach scratch, never the immutable starts and targets.
         long[] frame = init == null ? null : new long[13];
-        ValueAnimator va = ValueAnimator.ofFloat(from, 1f);
+        ValueAnimator va = init == null ? ObjectAnimator.ofPropertyValuesHolder(v,
+            PropertyValuesHolder.ofFloat(View.SCALE_X, 1f), PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f))
+            : ValueAnimator.ofFloat(0f, 1f);
         va.setDuration(duration);
         if (frame == null) {
             rec.dirtyFlags |= AndroidViewTypes.DIRTY_SCALE;
             AndroidViewTypes.setScale(v, from);
+            refreshRoundedClips(v);
             va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));
-        }
-        va.addUpdateListener(anim -> {
+        } else va.addUpdateListener(anim -> {
             if (rec.transformAnimator != anim || rec.incarnation != inc || rec.view != v) return;
             float u = (Float) anim.getAnimatedValue();
-            if (frame == null) {
-                AndroidViewTypes.setScale(v, u);
-                return;
-            }
             System.arraycopy(init, 0, frame, 0, 8);
-            float tx = v.getTranslationX(), ty = v.getTranslationY(), rot = v.getRotation();
-            float sx = v.getScaleX(), sy = v.getScaleY();
-            frame[8] = floatToRawIntBits(tx);
-            frame[9] = floatToRawIntBits(ty);
-            frame[10] = floatToRawIntBits(rot);
-            frame[11] = floatToRawIntBits(sx);
-            frame[12] = floatToRawIntBits(sy);
-            int dirty = rec.dirtyFlags;
-            int m = TextMeasureCache.poolTypoOp(frame, 18, curve, floatToRawIntBits(u), dirty);
+            frame[8] = floatToRawIntBits(v.getTranslationX());
+            frame[9] = floatToRawIntBits(v.getTranslationY());
+            frame[10] = floatToRawIntBits(v.getRotation());
+            frame[11] = floatToRawIntBits(v.getScaleX());
+            frame[12] = floatToRawIntBits(v.getScaleY());
+            int m = TextMeasureCache.poolTypoOp(frame, 18, curve, floatToRawIntBits(u), rec.dirtyFlags);
+            if ((m & ~0x3fffff) != 0x400000) throw new UnsatisfiedLinkError("Invalid SDK animation frame");
             float x = intBitsToFloat((int) frame[8]), y = intBitsToFloat((int) frame[9]);
             float r = intBitsToFloat((int) frame[10]), s = intBitsToFloat((int) frame[11]);
-            int next = (x != 0f ? AndroidViewTypes.DIRTY_TRANSLATE_X : 0)
-                | (y != 0f ? AndroidViewTypes.DIRTY_TRANSLATE_Y : 0)
-                | (r != 0f ? AndroidViewTypes.DIRTY_ROTATION : 0) | (s != 1f ? AndroidViewTypes.DIRTY_SCALE : 0);
-            int moved = (tx != x ? 1 : 0) | (ty != y ? 2 : 0) | (rot != r ? 4 : 0) | (sx != s || sy != s ? 8 : 0);
-            // Exact dirty bits and setters, before any write.
-            if ((m & ~0x3fffff) != 0x400000 || ((m >>> 4) & 0x3ffff) != (dirty & ~0x3c | next)
-                    || (m & 15) != ((dirty | next) >>> 2 & moved)
-                    || ((frame[8] | frame[9] | frame[10] | frame[11]) >>> 32) != 0) {
-                throw new UnsatisfiedLinkError("Invalid SDK animation frame");
-            }
             setTransformValues(rec, m & 0x3fffff, x, y, r, s);
         });
         va.addListener(new AnimatorListenerAdapter() {
@@ -370,7 +354,10 @@ final class AndroidViewChromeStyle {
                 if (rec.transformAnimator != a || rec.incarnation != inc || rec.view != v) return;
                 rec.transformAnimator = null;
                 if (frame != null) rec.setFlag(TextMeasureCache.NF_HAS_ANIM_TARGET, false);
-                else rec.setDirty(AndroidViewTypes.DIRTY_SCALE, rec.state[TextMeasureCache.NS_SCALE_Q8] != 256L);
+                else {
+                    rec.setDirty(AndroidViewTypes.DIRTY_SCALE, rec.state[TextMeasureCache.NS_SCALE_Q8] != 256L);
+                    refreshRoundedClips(v);
+                }
             }
         });
         rec.transformAnimator = va;
@@ -384,13 +371,14 @@ final class AndroidViewChromeStyle {
         if ((m & 4) != 0) v.setRotation(rot);
         if ((m & 8) != 0) AndroidViewTypes.setScale(v, sc);
         rec.dirtyFlags = m >>> 4;
+        if ((m & 15) != 0) refreshRoundedClips(v);
     }
 
     static void applyCompositorTransform(final NodeRecord rec, float density) {
         final View v = rec.view;
         long[] xo = rec.xformOut;
         int inFlags = (rec.transformAnimator != null ? 1 : 0)
-            | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0)
+            | (animatorsEnabled(v) ? 2 : 0)
             | (rec.dirtyFlags << 4);
         // One call plans targets [0..3], lazy pivot [4..5], setters and dirty bits, without allocating.
         int act = TextMeasureCache.compositorPlan(rec.state, density, v.getTranslationX(), v.getTranslationY(),
