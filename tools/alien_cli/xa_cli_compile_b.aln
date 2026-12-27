@@ -72,6 +72,12 @@
   (list "file" "bin" "out-obj" "mod-cache" "lib-dir" "compiler" "json" "error-format" "no-macro-cache" "emit-lib-rt" "rt-from-rev"
         "fast" "native" "orig-file" "target-set" "_mc-dir" "_mc-comp-fp"))
 
+;; These stdlib cache options are inert for Windows COFF builds and do not change the module cache key.
+(def- xac-mc-win-stdlib-opt-p ((opts xac-Opts) (k str)) -> bool
+  (and (xac-windows-target-p opts)
+       (or (equal k "stdlib-cache") (equal k "no-stdlib-cache") (equal k "stdlib-cache-strict")
+           (equal k "stdlib-cache-verify-ir") (equal k "_sc-json"))))
+
 ;; Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
 (def- xac-mc-opts-allowed-loop ((opts xac-Opts) (ks xac-StrList) (hashed xac-StrList) (driver xac-StrList)) -> bool
   (if (null ks)
@@ -80,7 +86,7 @@
       (cond
         ((null (get opts k))
          (xac-mc-opts-allowed-loop opts (cdr ks) hashed driver))
-        ((or (xac-str-list-contains-p hashed k) (xac-str-list-contains-p driver k))
+        ((or (xac-str-list-contains-p hashed k) (xac-str-list-contains-p driver k) (xac-mc-win-stdlib-opt-p opts k))
          (xac-mc-opts-allowed-loop opts (cdr ks) hashed driver))
         (t nil)))))
 
@@ -190,18 +196,36 @@
 (def- xac-mc-pair-cdrs ((ps (list any)) (acc xac-StrList)) -> xac-StrList
   (if (null ps) (reverse acc) (xac-mc-pair-cdrs (cdr ps) (cons (cdr (car ps)) acc))))
 
-;; Best-effort pruning of the oldest `--mod-cache` files beyond 4096. Each call lists the whole directory, so
-;; callers publish a batch first.
-(def xac-mc-prune-dir ((dir str) (keep str)) -> nil (!fs !try)
+;; Reap only our abandoned writes. Fresh files may still belong to another compiler process.
+(def- xac-mc-prune-stale ((dir str) (names xac-StrList) (cutoff i64)) -> nil (!fs !try)
+  (if (null names) nil
+    (let* ((name (car names)) (end (fx- (len name) 4)))
+      (if (and (fx>= end 41) (fx<= end 69) (xac-starts-with-p name ".tmp.")
+               (or (xac-str-ends-with-p name ".mc1") (xac-str-ends-with-p name ".mc3"))
+               (xac-uuid-chars-p name 5 end))
+        (let* ((p (xac-path-join dir name)) (st (xac-try-lstat p)))
+          (if (and st (fx= (nth 2 st) 33152) (fx< (nth 1 st) cutoff)) (sys-unlink p) nil))
+        nil)
+      (xac-mc-prune-stale dir (cdr names) cutoff))))
+
+;; Best-effort pruning of the oldest artifacts beyond 4096. For Win64 publications, also reap day-old staging files.
+(def- xac-mc-prune-dir-ex ((dir str) (keep str) (reap bool)) -> nil (!fs !try)
   (xa-try (lambda ()
-            (let* ((files (xac-mc-prune-files (sys-readdir dir) nil))
-                   (n (len files)))
+            (let* ((names (sys-readdir dir))
+                   (files (xac-mc-prune-files names nil))
+                   (n (len files))
+                   (published (if reap (xac-try-lstat keep) nil)))
+              (if published (xac-mc-prune-stale dir names (fx- (nth 1 published) 86400)) nil)
               (if (fx> n 4096)
                 (xac-macro-prune-comp-loop dir (xac-mc-oldest-first dir files) keep (fx- n 4096)) nil))))
   nil)
 
+;; Prune artifacts after publishing the import metadata batch.
+(def xac-mc-prune-dir ((dir str) (keep str)) -> nil (!fs !try)
+  (xac-mc-prune-dir-ex dir keep nil))
+
 ;; Atomically write a key-bound mode-0600 `ALNMC3` artifact via random UUID temp + `sys-rename` + bounded pruning.
-(def- xac-mc-art-write ((dir str) (path str) (key str) (payload str)) -> nil (!fs !try)
+(def- xac-mc-art-write ((dir str) (path str) (key str) (payload str) (reap bool)) -> nil (!fs !try)
   (let ((id (xac-read-proc-uuid)))
     (if (null id)
       nil
@@ -211,7 +235,7 @@
              (tmp (xac-path-join dir (cat ".tmp." id ".mc3")))
              (wr (xa-try (lambda () (and (bytes-write-file body tmp 384) (sys-rename tmp path))))))
         (if (and (eq (at wr 0) 'ok) (at wr 1))
-          (xac-mc-prune-dir dir path)
+          (xac-mc-prune-dir-ex dir path reap)
           (progn (xa-try (lambda () (sys-unlink tmp))) nil))))))
 
 ;; Atomically publish a Layer-3 cache hit via zero-fork CSPRNG sibling staging + `sys-rename` when the parent directory
@@ -260,9 +284,12 @@
 ;; Execute the miss path for `--file`: run optional E-Graph opt / Tier-2 macro pass (reusing `pre-src` when non-nil),
 ;; rebind cached Tier-2 input-form ordinals against live origins, compile, and publish Layer-3 artifact.
 (def- xac-compile-staged-miss ((eff-opts xac-Opts) (compiler str) (self-dir str) (t0 i64) (mc-dir any) (comp-fp any) (art-key any) (art-path any) (eff-work-path str) (bpair any) (direct-stage any) (pre-src any)) -> i64 (!io !fs !net !exec !try)
-  (let* ((opts-mc (if (and (stringp mc-dir) (stringp comp-fp))
+  (let* ((win-obj (and (get eff-opts "out-obj") (xac-windows-target-p eff-opts)))
+         (cache-art (and (stringp art-path) (stringp art-key) (stringp mc-dir)))
+         (opts-mc (if (and (stringp mc-dir) (stringp comp-fp))
                     (put (put eff-opts "_mc-dir" mc-dir) "_mc-comp-fp" comp-fp)
                     eff-opts))
+         (opts-mc (if (and win-obj cache-art) (put opts-mc "_mc-staged-art" (vec mc-dir art-path art-key)) opts-mc))
          (opts-w (put (put opts-mc "orig-file" (xac-orig-label eff-opts "file")) "file" eff-work-path))
          (rc (if (get opts-w "opt")
                (let ((mac (xac-macro-source-input-src opts-w (cons nil compiler) eff-work-path bpair t pre-src)))
@@ -286,11 +313,11 @@
                           (run-opts (if mpair (put opts-m "file" (cdr mpair)) opts-m))
                           (r2 (xac-do-compile-with run-opts compiler self-dir t0)))
                      (xac-cleanup-mac mpair) (xac-cleanup-source-stage direct-stage) (xac-cleanup-bundle bpair) r2))))))
-    (if (and (fx= rc 0) (stringp art-path) (stringp art-key) (stringp mc-dir))
+    (if (and (fx= rc 0) cache-art (not win-obj))
       (let* ((out-p (or (get eff-opts "out-obj") (get eff-opts "bin")))
              (rd (xa-try (lambda () (read-file out-p)))))
         (if (and (eq (at rd 0) 'ok) (stringp (at rd 1)))
-          (xac-mc-art-write mc-dir art-path art-key (at rd 1))
+          (xac-mc-art-write mc-dir art-path art-key (at rd 1) nil)
           nil))
       nil)
     rc))
@@ -522,8 +549,9 @@
 
 ;; Compile a single --file input, routing through opt-in --stdlib-cache, XAO dependency caching, or import bundling.
 (def- xac-do-compile-file-ex ((opts xac-Opts) (file-p str) (compiler str) (self-dir str) (t0 i64) (lib-ok bool)) -> i64 (!io !fs !net !exec !try)
-  (bind (sc-dir _sc-bypass) (xac-sc-resolve-mode opts)
+  (bind (sc-dir sc-bypass) (xac-sc-resolve-mode opts)
     (let* ((sc-rc (cond
+                    ((and sc-bypass (xac-windows-target-p opts)) (cat "stdlib-cache-bypass: " sc-bypass))
                     ((not (stringp sc-dir)) -3)
                     ((pairp (cdr (xac-lib-dirs opts))) (xac-sc-multi-root-bypass))
                     (t (xac-do-stdlib-cache-build opts sc-dir file-p compiler self-dir t0 lib-ok))))

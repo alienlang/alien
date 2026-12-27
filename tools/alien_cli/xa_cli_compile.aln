@@ -2129,6 +2129,16 @@
                  (if emit-ok (xac-emit-build-ok opts dest bname lerr t0) nil)
                  (if will-run (xac-run-built opts dest tmp-link bname t0) 0))))))))))
 
+;; Cache the bytes from this build's private stage. Once renamed, a concurrent build can replace the destination.
+(def- xac-publish-staged-obj ((opts xac-Opts) (staged str) (out str)) -> bool (!fs !try)
+  (let* ((art (get opts "_mc-staged-art"))
+         (rd (if art (xac-try-read-file staged) nil))
+         (ok (sys-rename staged out)))
+    (if (and ok rd (car rd) (stringp (cdr rd)))
+      (xac-mc-art-write (at art 0) (at art 1) (at art 2) (cdr rd) t)
+      nil)
+    ok))
+
 ;; `xac-do-compile-obj` for a resolved destination: a temporary macOS link runs only under --run or --acr (like the
 ;; Linux temporary ELF), prints no build line, and its executable is unlinked after the run.
 (def- xac-do-compile-obj-at ((opts xac-Opts) (compiler str) (t0 i64)) -> i64 (!io !fs !exec !try)
@@ -2186,7 +2196,7 @@
                   (xac-rm-temp-dir tmp-dir)
                   (xac-emit-check-ok (cdr onr) t0))
                  (t
-                  (let ((pub-ok (sys-rename staged-obj out-obj)))
+                  (let ((pub-ok (xac-publish-staged-obj (cdr onr) staged-obj out-obj)))
                     (xac-rm-temp-dir tmp-dir)
                     (if (not pub-ok)
                       (xac-err-opts (cdr onr) "compile" (cat "could not publish output: " out-obj) 1 t0)
