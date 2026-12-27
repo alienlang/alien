@@ -498,6 +498,277 @@
                  (splan (ast/make-dlplan sparse (ast/dlplan-preds plan) (ast/dlplan-pred-map plan)
                           (ast/dlplan-facts plan) (ast/dlplan-rules plan) (ast/dlplan-strata plan))))
             (same-aggregate? (dl/dl-eval-plan splan lim) (dl/dl-eval-plan plan lim)))))))))
+;; ---------------------------------------------------------------------------
+;; Fast-path boundaries of the parser and of dl-stratify
+;; ---------------------------------------------------------------------------
+
+;; First argument of the only fact in src, or DlSym "!<error>".
+(def- arg0 ((src str)) -> ast/DlVal
+  (match (par/dl-parse src)
+    ((r/Ok pr) (vec-ref (ast/dlfact-args (car (ast/dlprogram-facts pr))) 0))
+    ((r/Err e) (ast/DlSym (cat "!" e)))))
+
+;; Reference decimal value of the digits s[i..n).
+(def- dec-of ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (dec-of s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Checks 1..18-digit integers of both signs with 0..9 bytes between the literal and the end of the source.
+(def- int-widths-ok? ((d i64) (pad i64)) -> bool
+  (cond
+    ((fx> d 18) t)
+    ((fx> pad 9) (int-widths-ok? (fx+ d 1) 0))
+    (t (let* ((ds (sub "987654321012345678" 0 d)) (v (dec-of ds 0 d 0)) (tail (cat ")." (mk-b 32 pad))))
+         (and (equal (arg0 (cat "p(" ds tail)) (ast/DlInt v))
+              (equal (arg0 (cat "p(-" ds tail)) (ast/DlInt (fx- 0 v)))
+              (equal (arg0 (cat "p(000000000" ds tail)) (ast/DlInt v))
+              (int-widths-ok? d (fx+ pad 1)))))))
+
+;; Reference result of `p(<ds>).`: the value of ds, or the overflow error at the first digit that exceeds
+;; the 61-bit range.
+(def- ref-int ((ds str) (i i64) (acc i64)) -> ast/DlVal
+  (if (fx>= i (len ds)) (ast/DlInt acc)
+    (let ((d (fx- (byte ds i) 48)))
+      (if (fx> acc (fx/ (fx- 1152921504606846975 d) 10))
+        (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ i 2)) ": integer literal out of 61-bit fixnum range"))
+        (ref-int ds (fx+ i 1) (fx+ (fx* acc 10) d))))))
+
+;; Checks integers whose leading zeros move the accumulated value across the overflow guard of the 8-digit step.
+(def- int-guard-ok? ((as (list str)) (bs (list str))) -> bool
+  (cond
+    ((null as) t)
+    ((null bs) (int-guard-ok? (cdr as) (list "12345678" "00000000" "15046068" "99999999")))
+    (t (let ((a (cat (car as) (car bs))))
+         (if (and (equal (arg0 (cat "p(" a "46975).")) (ref-int (cat a "46975") 0 0))
+                  (equal (arg0 (cat "p(" a "87654321).        ")) (ref-int (cat a "87654321") 0 0))
+                  (equal (arg0 (cat "p(" a "684697599).        ")) (ref-int (cat a "684697599") 0 0)))
+           (int-guard-ok? as (cdr bs)) nil)))))
+
+;; Checks every byte value after 1..9 digits: a digit extends the integer, ',' and ')' end it, whitespace
+;; and comments may follow it, and anything else is an error at exactly that offset.
+(def- int-stop-ok? ((k i64) (b i64)) -> bool
+  (cond
+    ((fx> k 9) t)
+    ((fx> b 255) (int-stop-ok? (fx+ k 1) 0))
+    (t (let* ((ds (sub "123456789" 0 k)) (got (arg0 (cat "p(" ds (bytes-byte b) "7654321).      "))))
+         (if (cond
+               ((and (fx>= b 48) (fx<= b 57))
+                (equal got (ast/DlInt (dec-of (cat ds (bytes-byte b) "7654321") 0 (fx+ k 8) 0))))
+               ((fx= b 44) (equal got (ast/DlInt (dec-of ds 0 k 0))))
+               ((oracle-ws? b)
+                (equal got (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ k 3)) ": expected ',' or ')' in head"))))
+               ((fx= b 37)
+                (equal got (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ k 18)) ": expected ',' or ')' in head"))))
+               ((fx= b 41)
+                (equal got (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ k 3)) ": expected '.' or ':-' after head"))))
+               (t (equal got (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ k 2)) ": expected ',' or ')' in head")))))
+           (int-stop-ok? k (fx+ b 1)) nil)))))
+
+;; Checks 300-byte strings with one special byte at each position of ps: newline and non-ASCII bytes are
+;; kept, an escape is decoded, NUL is an error at its offset, and a missing quote is an error at the end.
+(def- long-str-ok? ((ps (vec i64)) (i i64)) -> bool
+  (if (fx>= i (vec-len ps)) t
+    (let* ((p (vec-ref ps i)) (a (mk-b 120 p)) (z (mk-b 121 (fx- 299 p)))
+           (keep (lambda ((c str)) (equal (arg0 (cat "p(\"" a c z "\").")) (ast/DlStr (cat a c z))))))
+      (if (and (keep "x") (keep "\n") (keep (bytes-byte 1)) (keep (bytes-byte 195)) (keep (bytes-byte 255))
+               (equal (arg0 (cat "p(\"" a "\\t" z "\").")) (ast/DlStr (cat a "\t" z)))
+               (equal (arg0 (cat "p(\"" a "\\\\\\\"" z "\\n\").")) (ast/DlStr (cat a "\\\"" z "\n")))
+               (equal (arg0 (cat "p(\"" a "\").")) (ast/DlStr a))
+               (equal (arg0 (cat "p(\"" a (bytes-byte 0) z "\")."))
+                      (ast/DlSym (cat "!datalog: parse error at offset " (str (fx+ p 3)) ": NUL byte in string literal")))
+               (equal (arg0 (cat "p(\"" a "x" z))
+                      (ast/DlSym "!datalog: parse error at offset 303: unterminated string literal")))
+        (long-str-ok? ps (fx+ i 1)) nil))))
+
+;; Checks that names of k bytes that differ only at byte p stay distinct predicates, and that equal names agree.
+(def- name-reuse-ok? ((k i64) (p i64)) -> bool
+  (cond
+    ((fx> k 36) t)
+    ((fx>= p k) (name-reuse-ok? (fx+ k 1) 0))
+    (t (let* ((a (mk-b 97 k)) (b (cat (sub a 0 p) "b" (sub a (fx+ p 1) k)))
+              (src (cat a "(1). " a "(2). " b "(3). " a "(4). " a "x(5). ")))
+         (match (par/dl-parse src)
+           ((r/Err _) nil)
+           ((r/Ok pr)
+            (match (par/dl-validate pr)
+              ((r/Err _) nil)
+              ((r/Ok pl)
+               (let ((nm (lambda ((j i64)) (ast/dlfact-pred (nth j (ast/dlprogram-facts pr)))))
+                     (id (lambda ((j i64)) (ast/dlfactrow-pred-id (vec-ref (ast/dlplan-facts pl) j)))))
+                 (if (and (equal (nm 0) a) (equal (nm 1) a) (equal (nm 2) b) (equal (nm 3) a) (equal (nm 4) (cat a "x"))
+                          (fx= (id 0) 0) (fx= (id 1) 0) (fx= (id 2) 1) (fx= (id 3) 0) (fx= (id 4) 2)
+                          (fx= (get (ast/dlplan-pred-map pl) b) 1)
+                          (equal (ast/dlpredmeta-name (vec-ref (ast/dlplan-preds pl) 2)) (cat a "x")))
+                   (name-reuse-ok? k (fx+ p 1)) nil))))))))))
+
+;; Error of stratifying `h(<head>) :- b(<body vars>), <extra literals>, <filters>.`, or "" when it is accepted.
+(def- rule-err ((ht ast/DlHeadTerm) (vars (list str)) (neg (list ast/DlTerm)) (cds (vec ast/DlCond))) -> str
+  (let* ((pos (ast/make-dllit "b" (apply vec (map-vars vars nil)) nil))
+         (body (if (null neg) (vec pos) (vec (ast/make-dllit "n" (apply vec neg) t) pos))))
+    (match (par/dl-stratify (ast/make-dlprogram nil (list (ast/make-dlrule "h" (vec ht) body cds)))
+                            (ast/dataloglimits-with-max-arity (ast/default-datalog-limits) 64))
+      ((r/Err e) e) ((r/Ok _) ""))))
+
+;; Maps names to variables, preserving order.
+(def- map-vars ((xs (list str)) (acc (list ast/DlTerm))) -> (list ast/DlTerm)
+  (if (null xs) (reverse acc) (map-vars (cdr xs) (cons (ast/DlVar (car xs)) acc))))
+
+;; Checks range restriction for every one-byte variable name b, against itself and against its neighbours.
+(def- var-bytes-ok? ((b i64)) -> bool
+  (if (fx> b 255) t
+    (let* ((v (bytes-byte b)) (o (bytes-byte (fxand (fx+ b 1) 255))) (o2 (bytes-byte (fxxor b 64)))
+           (ht (ast/HTTerm (ast/DlVar v))) (zt (ast/HTTerm (ast/DlConst (ast/DlInt 0))))
+           (cd (vec (ast/make-dlcond (ast/CmpLt) (ast/DlConst (ast/DlInt 1)) (ast/DlVar v)))))
+      (if (and (equal (rule-err ht (list v) nil (vec)) "")
+               (equal (rule-err (ast/HTAgg (ast/AggSum) v) (list o v) (list (ast/DlVar v)) cd) "")
+               (equal (rule-err ht (list o o2 "" (cat v v)) nil (vec)) (cat "datalog: unsafe head variable " v " in rule for h"))
+               (equal (rule-err (ast/HTAgg (ast/AggSum) v) (list o o2) nil (vec))
+                      (cat "datalog: unsafe aggregate variable " v " in rule for h"))
+               (equal (rule-err zt (list o o2) (list (ast/DlVar v)) (vec)) (cat "datalog: unsafe negated variable " v " in !n of rule h"))
+               (equal (rule-err zt (list o o2) nil cd) (cat "datalog: unsafe filter variable " v " in rule for h")))
+        (var-bytes-ok? (fx+ b 1)) nil))))
+
+;; Emits m pseudo-random rules over k predicates; one in seven body literals is negated when neg is true.
+(def- graph-src ((i i64) (m i64) (k i64) (s i64) (neg bool) (sb !strbuf)) -> str
+  (if (fx>= i m) (strbuf-to-str sb)
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)) (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (a (fxmod (fxshr s1 8) k)) (b (fxmod (fxshr s2 8) k)) (c (fxmod (fxshr s2 18) k)))
+      (graph-src (fx+ i 1) m k s2 neg
+        (strbuf-push-str! sb (cat "n" (str a) "(X) :- n" (str b) "(X), " (if (and neg (fx= (fxmod i 7) 0)) "!" "") "n" (str c) "(X).\n"))))))
+
+;; Plan summary: predicate names in id order, then each stratum's predicates, rules and recursion flag.
+(def- plan-text ((src str)) -> str
+  (match (par/dl-parse src)
+    ((r/Err e) e)
+    ((r/Ok pr)
+     (match (par/dl-validate pr)
+       ((r/Err e) e)
+       ((r/Ok pl) (strata-text (ast/dlplan-strata pl) 0 (preds-text (ast/dlplan-preds pl) 0 (strbuf-new 256))))))))
+
+;; Appends predicate names in id order.
+(def- preds-text ((ps (vec ast/DlPredMeta)) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len ps)) sb
+    (let ((m (vec-ref ps i)))
+      (preds-text ps (fx+ i 1) (strbuf-push-str! sb (cat (str (ast/dlpredmeta-id m)) "=" (ast/dlpredmeta-name m) " "))))))
+
+;; Appends strata in evaluation order.
+(def- strata-text ((ss (vec ast/DlStratum)) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (vec-len ss)) (strbuf-to-str sb)
+    (let ((x (vec-ref ss i)))
+      (strata-text ss (fx+ i 1)
+        (strbuf-push-str! sb (cat "| " (str (ast/dlstratum-preds x)) (str (ast/dlstratum-rule-idxs x))
+                                  (if (ast/dlstratum-recursive x) "r" "")))))))
+
+;; Predicate names of src in id order, or the error, under a max-preds limit.
+(def- preds-err ((src str) (max-preds i64)) -> str
+  (match (par/dl-parse src)
+    ((r/Err e) e)
+    ((r/Ok pr)
+     (match (par/dl-stratify pr (ast/dataloglimits-with-max-preds (ast/default-datalog-limits) max-preds))
+       ((r/Err e) e)
+       ((r/Ok pl) (strbuf-to-str (preds-text (ast/dlplan-preds pl) 0 (strbuf-new 64))))))))
+
+;; Interned atoms of src in id order, or the error, under a max-atoms limit.
+(def- atoms-text ((src str) (max-atoms i64)) -> str
+  (match (par/dl-parse src)
+    ((r/Err e) e)
+    ((r/Ok pr)
+     (match (par/dl-stratify pr (ast/dataloglimits-with-max-atoms (ast/default-datalog-limits) max-atoms))
+       ((r/Err e) e)
+       ((r/Ok pl)
+        (let ((tab (ast/dlplan-interner pl)))
+          (vals-text (ast/dlinterner-vals tab) 0 (ast/dlinterner-count tab) (rows-text (ast/dlplan-facts pl) 0 (strbuf-new 64)))))))))
+
+;; Appends every fact row as `pred:ids;`.
+(def- rows-text ((rs (vec ast/DlFactRow)) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (vec-len rs)) sb
+    (let* ((rw (vec-ref rs i)) (v (ast/dlfactrow-vals rw)))
+      (rows-text rs (fx+ i 1)
+        (strbuf-push-byte! (ids-text v 0 (strbuf-push-byte! (strbuf-push-i64! sb (ast/dlfactrow-pred-id rw)) 58)) 59)))))
+
+;; Appends the atom ids of one row.
+(def- ids-text ((v i32-vec) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (i32-vec-len v)) sb (ids-text v (fx+ i 1) (strbuf-push-byte! (strbuf-push-i64! sb (i32-vec-ref v i)) 44))))
+
+;; Appends interned values in id order.
+(def- vals-text ((vs (pvec ast/DlVal)) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (vals-text vs (fx+ i 1) n (strbuf-push-str! (strbuf-push-byte! sb 32) (ast/dl-format-val (pvec-ref vs i))))))
+
+;; Boundaries, fallbacks and malformed input of the parser fast paths.
+(def- t-parse-fast ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (->> tl
+    (ck "int 1..18 digits x 0..9 trailing bytes x sign" (int-widths-ok? 1 0))
+    (ck "int overflow guard of the 8-digit step"
+      (int-guard-ok? (list "00000001" "00000114" "00000115" "00000116" "00000500" "00001152" "00001153" "00099999" "11529215" "99999999")
+                     (list "12345678" "00000000" "15046068" "99999999")))
+    (ck "int stop byte, all 256 values after 1..9 digits" (int-stop-ok? 1 0))
+    (ck "300-byte strings with a special byte at word boundaries"
+      (long-str-ok? (vec 0 1 2 3 4 5 6 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 290 291 292 298 299) 0))
+    (ck "dense escapes in a long string"
+      (equal (arg0 (cat "p(\"" (rep-s "\\n" 9000 (strbuf-new 64)) "\").")) (ast/DlStr (mk-b 10 9000))))
+    (ck "predicate reuse keeps near-equal names apart, 1..36 bytes" (name-reuse-ok? 1 0))
+    (ck "gaps of one space, tab, comment and end of source"
+      (and (equal (arg0 "p( 1 ) . ") (ast/DlInt 1)) (equal (arg0 " p\t(\t1\t)\t.\t") (ast/DlInt 1))
+           (equal (arg0 "p /**/ ( %\n 1 //\n ) /* */ . %") (ast/DlInt 1))
+           (equal (arg0 "p/**/(/**/1/**/)//\n.%") (ast/DlInt 1)) (equal (arg0 "p%\n(%\n1%\n)%\n.//") (ast/DlInt 1))
+           (match (dl/dl-eval-src "e(1,2). q(X/**/,Y%\n):-e(X//\n,Y/**/)/**/.") ((r/Ok db) (fx= (dl/dl-rel-count db "q") 1)) ((r/Err _) nil))
+           (parse-err-eq? "p( 1 /" "datalog: parse error at offset 5: expected ',' or ')' in head")
+           (parse-err-eq? "p( /*1)." "datalog: parse error at offset 2: unterminated block comment")
+           (parse-err-eq? "p( " "datalog: parse error at offset 3: unexpected end of input while parsing term")
+           (parse-err-eq? "p " "datalog: parse error at offset 2: expected '('")
+           (parse-err-eq? "q(X) :- p(X /*" "datalog: parse error at offset 11: unterminated block comment")))))
+
+;; Repeats s k times.
+(def- rep-s ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-s s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Predicate registration, safety masks, interning order and SCC order of dl-stratify.
+(def- t-stratify-fast ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (->> tl
+    (ck "range restriction for every one-byte variable name" (var-bytes-ok? 0))
+    (ck "256 distinct variables pass, 257 fail"
+      (and (equal (var-count-err "A, B, C, D" 126) "")
+           (equal (var-count-err "A, B, C, D, E" 126) "datalog: rule for h exceeds max 256 distinct variables")
+           (equal (var-count-err "A, B, A, D" 127) "datalog: rule for h exceeds max 256 distinct variables")))
+    (ck "atom ids follow facts, then rule head, body and filter constants"
+      (equal (atoms-text "e(1, b, \"b\"). f(b). e(2, 1, 1). r(7, X) :- e(X, z, 7), f(\"q\"), X != 9, w < X, 4 != 3. s(z) :- f(b)." 100)
+             "0:0,1,2,;1:1,;0:3,0,0,; 1 b \"b\" 2 7 z \"q\" 9 w 4 3"))
+    (ck "max-preds boundary and shorter names after longer ones"
+      (and (equal (preds-err "abc(1). ab(2). a(3). abc(4)." 3) "0=abc 1=ab 2=a ")
+           (equal (preds-err "abc(1). ab(2). a(3). abc(4)." 2) "datalog: max-preds exceeded")
+           (equal (preds-err "e(1). r(X) :- e(X), f(X)." 3) "0=e 1=r 2=f ")
+           (equal (preds-err "e(1). r(X) :- e(X), f(X)." 2) "datalog: max-preds exceeded")))
+    (ck "max-atoms boundary and first error"
+      (and (equal (atoms-text "e(1, 2). e(2, 3)." 3) "0:0,1,;0:1,2,; 1 2 3")
+           (equal (atoms-text "e(1, 2). e(2, 3)." 2) "datalog: max-atoms exceeded")
+           (equal (atoms-text "e(1). r(X) :- e(X), X < 5." 1) "datalog: max-atoms exceeded")
+           (equal (atoms-text "e(1). e(2, 3)." 0) "datalog: arity mismatch for predicate e (expected 1, got 2)")
+           (equal (atoms-text "e(1). e(1). f(1, 2). r(X) :- e(X), f(X)." 0) "datalog: arity mismatch for predicate f (expected 2, got 1)")
+           (equal (atoms-text "e(1). r(Y) :- e(X)." 0) "datalog: unsafe head variable Y in rule for r")))
+    (ck "strata order on a cyclic 24-predicate graph"
+      (equal (plan-text (graph-src 0 26 24 5 nil (strbuf-new 256)))
+             (cat "0=n8 1=n2 2=n7 3=n15 4=n1 5=n4 6=n11 7=n10 8=n18 9=n12 10=n0 11=n19 12=n21 13=n5 14=n13 15=n22 16=n6 17=n3 18=n23 19=n20 20=n9 21=n16 "
+                  "| #(6)#()| #(16)#()| #(19)#()| #(14)#()| #(1)#()| #(3)#()| #(12)#()| #(18)#(24)| #(0 2 4 5 8 9 13 15"
+                  " 17)#(0 1 2 6 7 8 10 12 13 15 17 23 25)r| #(10)#(4 11)| #(7)#(3 9 14 19)| #(11)#(5 16 22)| #(20)#(18"
+                  " 21)| #(21)#(20)")))
+    (ck "strata order with stratified negation" (equal (plan-text (graph-src 0 18 26 4 t (strbuf-new 256)))
+             (cat "0=n13 1=n2 2=n9 3=n0 4=n17 5=n19 6=n6 7=n5 8=n25 9=n3 10=n16 11=n20 12=n15 13=n12 14=n11 15=n7 16=n23 17=n24 18=n1 19=n14 20=n8 21=n10 "
+                  "| #(6)#()| #(10)#()| #(15)#()| #(14)#(11)| #(11)#()| #(16)#()| #(13)#(12)| #(2)#()| #(1)#(9)| #(0)#("
+                  "0 7 10)r| #(12)#()| #(4)#()| #(3)#(1 8 14)r| #(19)#(17)| #(17)#()| #(5)#(2 5 6 15)| #(18)#()| #(8)#("
+                  ")| #(7)#(3 13)| #(9)#(4)| #(21)#()| #(20)#(16)")))
+    (ck "negation cycle names the same predicate" (equal (plan-text (graph-src 0 60 12 3 t (strbuf-new 256))) "datalog: unstratifiable negation/aggregation cycle involving predicate n7"))))
+
+;; Stratifies `h(A) :- k(<ks>), w(V0, _), ...` with n two-variable w literals.
+(def- var-count-err ((ks str) (n i64)) -> str
+  (let ((lim (ast/dataloglimits-with-max-body-lits (ast/default-datalog-limits) 128)))
+    (match (par/dl-parse-limits (cat "h(A) :- k(" ks "), " (many-long 0 n (strbuf-new 64)) ".") lim)
+      ((r/Err e) e)
+      ((r/Ok pr) (match (par/dl-stratify pr lim) ((r/Err e) e) ((r/Ok _) ""))))))
+
+;; Appends n literals `w(V<i>, _)`.
+(def- many-long ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (many-long (fx+ i 1) n (strbuf-push-str! sb (cat (if (fx= i 0) "" ", ") "w(V" (str i) ", _)")))))
 
 ;; Joins failure labels for error reporting.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
@@ -518,7 +789,9 @@
                (t-sort-tuples)
                (t-o1-stack)
                (t-chain-strides)
-               (ck "empty interner maps resolve rule constants at their original IDs" (sparse-interner-ok?)))))
+               (ck "empty interner maps resolve rule constants at their original IDs" (sparse-interner-ok?))
+               (t-parse-fast)
+               (t-stratify-fast))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))
