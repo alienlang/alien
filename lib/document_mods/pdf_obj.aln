@@ -211,15 +211,12 @@
       (let ((c (byte s i)) (sig (fxand dsig 31)) (dot (fx>= dsig 32)))
         (cond
           ((fx= c 46) (long-real-scan sb s (fx+ i 1) j (fxor dsig 32) exp))
-          ((fx= sig 0)
-           (if (fx= c 48)
-             (long-real-scan sb s (fx+ i 1) j dsig (if (and dot (fx> exp -400)) (fx- exp 1) exp))
-             (long-real-scan (strbuf-push-byte! sb c) s (fx+ i 1) j (fx+ dsig 1) (if dot exp (fx+ exp 1)))))
+          ((and (fx= sig 0) (fx= c 48))
+           (long-real-scan sb s (fx+ i 1) j dsig (if (and dot (fx> exp -400)) (fx- exp 1) exp)))
           (t
-           (let ((e1 (if (and (not dot) (fx< exp 400)) (fx+ exp 1) exp)))
-             (if (fx< sig 24)
-               (long-real-scan (strbuf-push-byte! sb c) s (fx+ i 1) j (fx+ dsig 1) e1)
-               (long-real-scan sb s (fx+ i 1) j dsig e1))))))))
+           (let ((keep? (fx< sig 24)) (e1 (if (and (not dot) (fx< exp 400)) (fx+ exp 1) exp)))
+             (long-real-scan (if keep? (strbuf-push-byte! sb c) sb) s (fx+ i 1) j
+               (if keep? (fx+ dsig 1) dsig) e1)))))))
   ;; Converts a validated >15-byte unsigned decimal token s[k, j) to f64 without dropping integer or leading-zero digits.
   (def- long-real ((s str) (k i64) (j i64)) -> f64
     (bind ((ds str) (sig i64) (exp i64)) (long-real-scan (strbuf-new 24) s k j 0 0)
@@ -251,21 +248,17 @@
     (let ((j (scan-reg-raw s i n))) (values (parse-num-raw s i j) j)))
   ;; Zero-spill 6-arg single-pass fractional tail starting right after '.': meta packs fdigs(0..4)|neg(5)|has-dig(6)|signed(7).
   (def- parse-frac-scan ((s str) (i i64) (p i64) (n i64) (val i64) (meta i64)) -> (values Obj i64)
-    (if (fx>= p n)
-      (if (fx= (fxand meta 64) 0) (values (PReal 0.0) p)
-        (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
-          (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p)))
-      (let* ((c (byte s p)) (d (fx- c 48)))
-        (cond
-          ((and (fx>= d 0) (fx<= d 9))
-           (if (fx< (fx- p (fx+ i (fxshr meta 7))) 15)
-             (parse-frac-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) (fxor (fx+ meta 1) 64))
-             (parse-num-fallback s i n)))
-          ((or (fx= c 32) (fx= c 10) (not (fx= (byte (classes) c) 114)))
-           (if (fx= (fxand meta 64) 0) (values (PReal 0.0) p)
-             (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
-               (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p))))
-          (t (parse-num-fallback s i n))))))
+    (let* ((c (if (fx>= p n) 32 (byte s p))) (d (fx- c 48)))
+      (cond
+        ((and (fx>= d 0) (fx<= d 9))
+         (if (fx< (fx- p (fx+ i (fxshr meta 7))) 15)
+           (parse-frac-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) (fxor (fx+ meta 1) 64))
+           (parse-num-fallback s i n)))
+        ((or (fx= c 32) (fx= c 10) (not (fx= (byte (classes) c) 114)))
+         (if (fx= (fxand meta 64) 0) (values (PReal 0.0) p)
+           (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
+             (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p))))
+        (t (parse-num-fallback s i n)))))
   ;; Zero-spill 6-arg single-pass number scanner: flags packs neg(0)|signed(1)|allow-ref(2); avoids double scan-reg-raw pass.
   (def- parse-num-scan ((s str) (i i64) (p i64) (n i64) (val i64) (flags i64)) -> (values Obj i64)
     (let ((k (fx+ i (fxand (fxshr flags 1) 1))))
@@ -349,12 +342,11 @@
                 (if (fx>= j n) (values (PErr "pdf: unterminated literal string") n)
                   (let ((e (byte s j)))
                     (case e
-                      ((110) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 10))) ((114) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 13)))
-                      ((116) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 9))) ((98) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 8)))
-                      ((102) (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb 12))) ((10) (lit-slow s (fx+ j 1) n depth sb))
+                      ((10) (lit-slow s (fx+ j 1) n depth sb))
                       ((13) (lit-slow s (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)) n depth sb))
                       ((48 49 50 51 52 53 54 55) (bind ((v i64) (k i64)) (octal-esc s j n 0 0) (lit-slow s k n depth (strbuf-push-byte! sb v))))
-                      (else (lit-slow s (fx+ j 1) n depth (strbuf-push-byte! sb e))))))))
+                      (else (lit-slow s (fx+ j 1) n depth
+                              (strbuf-push-byte! sb (case e ((110) 10) ((114) 13) ((116) 9) ((98) 8) ((102) 12) (else e))))))))))
              ((40) (lit-slow s (fx+ i 1) n (fx+ depth 1) (strbuf-push-byte! sb 40)))
              ((41) (if (fx= depth 0) (values (PStr (strbuf-to-str sb)) (fx+ i 1)) (lit-slow s (fx+ i 1) n (fx- depth 1) (strbuf-push-byte! sb 41))))
              ((13) (lit-slow s (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) n depth (strbuf-push-byte! sb 10)))
@@ -733,12 +725,11 @@
       (t i)))
   ;; Writes one byte that needs an escape (parentheses, backslash, CR/LF/TAB/BS/FF, or 3-digit octal).
   (def- esc-byte ((sb !strbuf) (b i64)) -> !strbuf
-    (case b
-      ((40 41 92) (strbuf-push-byte! (strbuf-push-byte! sb 92) b))
-      ((10) (strbuf-push-u16! sb 28252)) ((13) (strbuf-push-u16! sb 29276)) ((9) (strbuf-push-u16! sb 29788))
-      ((8) (strbuf-push-u16! sb 25180)) ((12) (strbuf-push-u16! sb 26204))
-      (else (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb 92) (fx+ 48 (fxshr b 6))) (fx+ 48 (fxand (fxshr b 3) 7)))
-                               (fx+ 48 (fxand b 7))))))
+    (let ((ch (case b ((40 41 92) b) ((10) 110) ((13) 114) ((9) 116) ((8) 98) ((12) 102) (else -1))))
+      (if (fx>= ch 0) (strbuf-push-u16! sb (fxor 92 (fxshl ch 8)))
+        ;; Insert the octal digit values into the packed bytes for "\\000".
+        (strbuf-push-u32! sb (fxor 808464476 (fxor (fxshl (fxshr b 6) 8)
+                                          (fxor (fxshl (fxand b 56) 13) (fxshl (fxand b 7) 24))))))))
   ;; Writes literal-string bytes, copying runs that need no escape in one slice; bytes 128..255 stay raw.
   (def- lit-into ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) sb

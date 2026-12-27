@@ -44,8 +44,7 @@
         (d/redo-at
           (case ek
             ((0) (initial-else m1))
-            ((1) (before-html-else m1))
-            ((2) (before-head-else m1))
+            ((1 2) (before-element-else m1 (fx= ek 1)))
             ((3) (in-head-else m1))
             ((4) (noscript-else m1))
             (else (after-head-else m1)))
@@ -80,33 +79,24 @@
            (e (d/reg m1 tmp0)) (doc (d/reg m1 doc)))
       (go-mode (d/push-open (d/append-child m1 doc e) e) (d/md before-head) nil)))
 
-  ;; Before html "anything else": an implied root element.
-  (def- before-html-else ((m !i64-vec)) -> !i64-vec (make-root m (empty-ps) nil))
-
-  ;; The before html insertion mode (13.2.6.4.2).
-  (def- before-html-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
-    (cond
-      ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil 1))
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (make-root m ps t))
-      ((and (fx= k (d/tt end)) (not (head-end-reproc? t0))) m)
-      (t (d/set-redo (before-html-else m)))))
-
   ;; Inserts the head element (from a token or implied when use-attrs? is nil) and switches to in head.
   (def- make-head ((m !i64-vec) (ps d/ParseSrc) (use-attrs? bool)) -> !i64-vec
     (let* (((m1 !i64-vec) (if use-attrs? (bd/ins m ps (tg/tag head)) (bd/ins-empty m ps (tg/tag head))))
            (e (d/reg m1 tmp0)))
       (go-mode (d/set-reg m1 head e) (d/md in-head) nil)))
 
-  ;; Before head "anything else": an implied head.
-  (def- before-head-else ((m !i64-vec)) -> !i64-vec (make-head m (empty-ps) nil))
+  ;; Inserts the implied root or head element.
+  (def- before-element-else ((m !i64-vec) (root? bool)) -> !i64-vec
+    (let ((ps (empty-ps))) (if root? (make-root m ps nil) (make-head m ps nil))))
 
-  ;; The before head insertion mode (13.2.6.4.3).
-  (def- before-head-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
+  ;; Before html and before head (13.2.6.4.2-3) differ only in the element they create.
+  (def- before-element-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64) (root? bool)) -> !i64-vec
     (cond
-      ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil 2))
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag head))) (make-head m ps t))
+      ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil (if root? 1 2)))
+      ((and (fx= k (d/tt start)) (fx= t0 (if root? (tg/tag html) (tg/tag head))))
+       (if root? (make-root m ps t) (make-head m ps t)))
       ((and (fx= k (d/tt end)) (not (head-end-reproc? t0))) m)
-      (t (d/set-redo (before-head-else m)))))
+      (t (d/set-redo (before-element-else m root?)))))
 
   ;; In head "anything else": pops the head and switches to after head.
   (def- in-head-else ((m !i64-vec)) -> !i64-vec (pop-mode m (d/md after-head) nil))
@@ -148,8 +138,7 @@
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b t 4))
       ((fx= k (d/tt start))
        (cond ((or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag noscript))) m)
-             ((and (head-start-tag? t0) (not (or (fx= t0 (tg/tag base)) (fx= t0 (tg/tag script))
-                                                 (fx= t0 (tg/tag template)) (fx= t0 (tg/tag title)))))
+             ((tg/tag-case t0 ((basefont bgsound link meta noframes style) t) (else nil))
               (d/set-use m (d/md in-head)))
              (t (d/set-redo (noscript-else m)))))
       ((fx= k (d/tt end))
@@ -328,8 +317,7 @@
   (def- tree-mode ((mode i64) (m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (case mode
       ((0) (initial-mode m ps k t0 src a b))
-      ((1) (before-html-mode m ps k t0 src a b))
-      ((2) (before-head-mode m ps k t0 src a b))
+      ((1 2) (before-element-mode m ps k t0 src a b (fx= mode 1)))
       ((3) (in-head-mode m ps k t0 src a b))
       ((4) (in-head-noscript-mode m ps k t0 src a b))
       ((5) (after-head-mode m ps k t0 src a b))
@@ -338,6 +326,5 @@
       ((18) (after-body-mode m ps k t0 src a b))
       ((19) (in-frameset-mode m ps k t0 src a b))
       ((20) (after-frameset-mode m ps k t0 src a b))
-      ((21) (after-after-mode m ps k t0 src a b nil))
-      ((22) (after-after-mode m ps k t0 src a b t))
+      ((21 22) (after-after-mode m ps k t0 src a b (fx= mode 22)))
       (else m))))
