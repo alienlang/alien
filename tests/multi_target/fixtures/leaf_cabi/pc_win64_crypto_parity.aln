@@ -1,0 +1,289 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_crypto_parity.aln
+;;; Crypto and random-number checks that must behave alike on Linux and Win64. Built for both by
+;;; win64_crypto_tls_parity_test.aln, which compares the output.
+;;; Usage: <program> -- vectors | random
+;;; `vectors` prints one line per item of `item`: a published test vector, or a digest over many sizes of one primitive.
+;;; `random` checks the system random source. Its last line, `draw=<hex>`, differs in every process.
+;;; The test appends an entry point that calls `run-mode`, or pc_win64_crypto_abi.aln with the calling-convention checks.
+
+(import crypto :as c)
+(import crypto_blake3 :as b3)
+(import crypto_secret :as sec)
+(import pem :as pem)
+(import result :as res)
+
+;; The bytes of a hex constant.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s) ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; The value of a successful result. A failure becomes a complaint: text that starts with "error: ".
+(def- ok ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (cat "error: " e))))
+
+;; True for a complaint. A complaint is never hashed or compared with Linux, where it could be the same.
+(def- complaint ((s str)) -> bool (and (fx>= (len s) 7) (equal (sub s 0 7) "error: ")))
+
+;; The parts in one string, or the first complaint among them.
+(def- joined ((parts (list str)) (acc str)) -> str
+  (cond ((null parts) acc) ((complaint (car parts)) (car parts)) (t (joined (cdr parts) (cat acc (car parts))))))
+
+;; n bytes that depend on the seed.
+(def- pattern ((n i64) (seed i64)) -> str (pattern-loop 0 n seed (strbuf-new n)))
+(def- pattern-loop ((i i64) (n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (pattern-loop (fx+ i 1) n (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)
+      (strbuf-push-byte! sb (fxand (fxshr x 16) 255)))))
+
+;; s with the lowest bit of byte i flipped.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; ---- AEAD ----
+
+;; Encrypt with suite 0 (AES-128-GCM), 1 (AES-256-GCM), or 2 (ChaCha20-Poly1305).
+(def- seal ((suite i64) (key str) (nonce str) (aad str) (pt str)) -> str
+  (cond
+    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (ok (c/aes128-gcm-key-seal k nonce aad pt))) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (ok (c/aes256-gcm-key-seal k nonce aad pt))) ((res/Err e) (cat "error: " e))))
+    (t (ok (c/chacha20-poly1305-seal key nonce aad pt)))))
+
+;; Decrypt with the same suites; "error: ..." when the tag is wrong.
+(def- open ((suite i64) (key str) (nonce str) (aad str) (ct str)) -> str
+  (cond
+    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (ok (c/aes128-gcm-key-open k nonce aad ct))) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (ok (c/aes256-gcm-key-open k nonce aad ct))) ((res/Err e) (cat "error: " e))))
+    (t (ok (c/chacha20-poly1305-open key nonce aad ct)))))
+
+;; Ciphertext in hex, or a complaint when it does not decrypt or a changed tag is accepted.
+(def- aead ((suite i64) (key str) (nonce str) (aad str) (pt str)) -> str
+  (let ((ct (seal suite key nonce aad pt)))
+    (cond
+      ((complaint ct) ct)
+      ((not (equal (open suite key nonce aad ct) pt)) "error: does not decrypt")
+      ((not (complaint (open suite key nonce aad (flip ct (fx- (len ct) 1))))) "error: accepts a bad tag")
+      (t (c/hex-encode ct)))))
+
+;; ---- Digests over many sizes ----
+
+;; Output of primitive group k for an n-byte input, or a complaint. Sizes that are not multiples of a block reach the tail paths.
+;; The strict PEM decoder refuses an empty block.
+(def- at-size ((k i64) (n i64)) -> str
+  (let ((m (pattern n (fx+ n 7))))
+    (cond
+      ((fx= k 0) (cat (c/sha256 m) (c/sha512 m) (c/sha384 m)))
+      ((fx= k 1) (joined (list (b3/blake3 m) (ok (b3/blake3-xof m (fx+ 1 (fxand n 127)))) (ok (b3/blake3-keyed (pattern 32 n) m))) ""))
+      ((fx= k 2) (joined (list (c/hmac-sha256 (pattern (fxand n 191) 3) m) (c/hmac-sha512 (pattern (fxand n 255) 5) m)
+                           (ok (c/hkdf-sha256 (pattern 13 n) m "info" (fx+ 1 (fxand n 255))))) ""))
+      ((fx< k 6) (aead (fx- k 3) (pattern (if (fx= k 3) 16 32) n) (pattern 12 n) (pattern (fxand n 63) 9) m))
+      ((and (equal (ok (c/hex-decode (c/hex-encode m))) m) (equal (ok (c/base64-decode (c/base64-encode m))) m)
+            (equal (pem-back (ok (pem/pem-encode "TEST DATA" m))) (if (fx= n 0) "pem: empty Base64 payload" m)))
+       (cat (c/hex-encode m) (c/base64-encode m) (c/base64url-nopad-encode m)))
+      (t "error: does not decode"))))
+
+;; The contents of a single PEM block.
+(def- pem-back ((text str)) -> str
+  (match (pem/pem-decode-strict text "TEST DATA") ((res/Ok b) (pem/pemblock-bytes b)) ((res/Err e) e)))
+
+;; Digest of group k over every size from n to 300, then the sizes in `more`. A complaint ends it, with the size.
+(def- sizes ((k i64) (n i64) (more (list i64)) (acc str)) -> str
+  (if (and (fx> n 300) (null more)) (c/hex-encode acc)
+    (let* ((small (fx<= n 300)) (m (if small n (car more))) (out (at-size k m)))
+      (if (complaint out) (cat out " at size " (str m))
+        (sizes k (if small (fx+ n 1) n) (if small more (cdr more)) (c/sha256 (cat acc out)))))))
+
+;; Digest of n X25519 exchanges and Ed25519 signatures. Each step takes its keys from the step before.
+(def- curves ((n i64) (acc str)) -> str
+  (if (fx= n 0) (c/hex-encode acc)
+    (let* ((a (c/sha256 (cat "a" acc))) (b (c/sha256 (cat "b" acc)))
+           (pa (ok (c/x25519-base a))) (pb (ok (c/x25519-base b))) (s1 (ok (c/x25519 a pb))) (s2 (ok (c/x25519 b pa)))
+           (pub (ok (c/ed25519-public-key a))) (sig (ok (c/ed25519-sign a s1))))
+      (cond
+        ((complaint (joined (list pa pb s1 s2 pub sig) "")) (joined (list pa pb s1 s2 pub sig) ""))
+        ((not (equal s1 s2)) "error: shared secrets differ")
+        ((not (c/ed25519-verify pub s1 sig)) "error: signature is refused")
+        ((c/ed25519-verify pub s1 (flip sig 40)) "error: changed signature is accepted")
+        (t (curves (fx- n 1) (c/sha256 (cat acc s1 pub sig))))))))
+
+;; ---- Items ----
+
+;; Key, nonce, additional data, plaintext, and ciphertext in hex of a published vector: AES-GCM test cases 4 and 16 of
+;; the GCM specification, and RFC 8439 section 2.8.2.
+(def- aead-vector ((suite i64)) -> (tuple str str str str str)
+  (let ((key (hx "feffe9928665731c6d6a8f9467308308")) (nonce (hx "cafebabefacedbaddecaf888"))
+        (aad (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+        (pt (hx (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                     "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"))))
+    (cond
+      ((fx= suite 0)
+       (vec key nonce aad pt
+         (cat "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa05"
+              "1ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47")))
+      ((fx= suite 1)
+       (vec (cat key key) nonce aad pt
+         (cat "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838"
+              "c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")))
+      (t
+       (vec (hx "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f") (hx "070000004041424344454647")
+         (hx "50515253c0c1c2c3c4c5c6c7")
+         (cat "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, "
+              "sunscreen would be it.")
+         (cat "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d6"
+              "3dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b36"
+              "92ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc"
+              "3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"))))))
+
+;; Name, result, and published value of item k. The value is "" when Linux is the reference. nil after the last item.
+(def- item ((k i64)) -> (? (tuple str str str))
+  (cond
+    ((fx< k 8) (item-hash k))
+    ((fx< k 16) (item-cipher k))
+    ((fx< k 23)
+     (vec (nth (fx- k 16) (list "sizes sha2" "sizes blake3" "sizes hmac+hkdf" "sizes aes128-gcm" "sizes aes256-gcm"
+                                "sizes chacha20-poly1305" "sizes hex+base64+pem"))
+       (sizes (fx- k 16) 0 (list 1023 1024 1025 4096 16384 65537) "") ""))
+    ((fx= k 23) (vec "curves x25519+ed25519" (curves 24 "seed") ""))
+    (t nil)))
+
+;; Hashes, MACs, and key derivation: FIPS 180-4, the BLAKE3 vectors, RFC 4231, RFC 5869, and RFC 6070 with SHA-256.
+(def- item-hash ((k i64)) -> (tuple str str str)
+  (cond
+    ((fx= k 0) (vec "sha256 abc" (c/sha256-hex "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    ((fx= k 1) (vec "sha256 two blocks" (c/sha256-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+                 "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"))
+    ((fx= k 2) (vec "sha512 abc" (c/sha512-hex "abc")
+                 (cat "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                      "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")))
+    ((fx= k 3) (vec "blake3 empty" (c/hex-encode (b3/blake3 "")) "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"))
+    ((fx= k 4) (vec "hmac-sha256 rfc4231 2" (c/hmac-sha256-hex "Jefe" "what do ya want for nothing?")
+                 "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"))
+    ((fx= k 5) (vec "hkdf-sha256 rfc5869 1"
+                 (c/hex-encode (ok (c/hkdf-sha256 (hx "000102030405060708090a0b0c") (hx "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")
+                                     (hx "f0f1f2f3f4f5f6f7f8f9") 42)))
+                 "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"))
+    ((fx= k 6) (vec "pbkdf2-hmac-sha256 1" (c/hex-encode (ok (c/pbkdf2-hmac-sha256 "password" "salt" 1 32)))
+                 "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"))
+    (t (vec "pbkdf2-hmac-sha256 4096" (c/hex-encode (ok (c/pbkdf2-hmac-sha256 "password" "salt" 4096 32)))
+         "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"))))
+
+;; AEADs, RFC 7748, RFC 8032, the RFC 4648 codecs, and RFC 7468.
+(def- item-cipher ((k i64)) -> (tuple str str str)
+  (cond
+    ((fx< k 11)
+     (let ((v (aead-vector (fx- k 8))))
+       (vec (nth (fx- k 8) (list "aes128-gcm case 4" "aes256-gcm case 16" "chacha20-poly1305 rfc8439 2.8.2"))
+         (aead (fx- k 8) (at v 0) (at v 1) (at v 2) (at v 3)) (at v 4))))
+    ((fx= k 11) (vec "x25519 rfc7748 5.2"
+                  (c/hex-encode (ok (c/x25519 (hx "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+                                      (hx "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c"))))
+                  "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"))
+    ((fx= k 12) (vec "ed25519 rfc8032 2 key"
+                  (c/hex-encode (ok (c/ed25519-public-key (hx "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"))))
+                  "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
+    ((fx= k 13) (vec "ed25519 rfc8032 2 signature"
+                  (c/hex-encode (ok (c/ed25519-sign (hx "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb") "r")))
+                  (cat "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+                       "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00")))
+    ((fx= k 14) (vec "base64 rfc4648 10" (cat (c/base64-encode "foob") (c/base64-encode "fooba") (c/base64-encode "foobar"))
+                  "Zm9vYg==Zm9vYmE=Zm9vYmFy"))
+    (t (vec "pem rfc7468" (ok (pem/pem-encode "TEST DATA" "foobar")) "-----BEGIN TEST DATA-----\nZm9vYmFy\n-----END TEST DATA-----\n"))))
+
+;; True for 32 bytes in hex, which every item without a published value must be. A complaint is not.
+(def- digest-p ((s str)) -> bool
+  (match (c/hex-decode s) ((res/Ok v) (fx= (len v) 32)) ((res/Err _e) nil)))
+
+;; Print item k. 1 when it has its published value or is a digest without one, 0 when it is neither, 2 after the last item.
+(def show-item ((k i64)) -> i64 !io
+  (let ((r (item k)))
+    (if (null r) 2
+      (let ((good (if (equal (at r 2) "") (digest-p (at r 1)) (equal (at r 1) (at r 2)))))
+        (print (cat (if good "ok " "FAIL ") (at r 0) "=" (if (fx= k 15) (c/hex-encode (at r 1)) (at r 1))))
+        (if good 1 0)))))
+
+;; Print every item from k; the number of wrong ones.
+(def- show-items ((k i64) (bad i64)) -> i64 !io
+  (let ((r (show-item k)))
+    (if (fx= r 2) bad (show-items (fx+ k 1) (if (fx= r 1) bad (fx+ bad 1))))))
+
+;; ---- Random numbers ----
+
+;; k draws of n bytes. Up to 256 bytes come from the builtin itself and more from the library.
+(def- draws ((k i64) (n i64) (acc (list str))) -> (list str) !fs-ro
+  (if (fx= k 0) acc (draws (fx- k 1) n (cons (if (fx<= n 256) (sys-random-bytes n) (sec/csprng-bytes n)) acc))))
+
+;; OR of byte i over all draws.
+(def- or-at ((ds (list str)) (i i64) (acc i64)) -> i64
+  (if (null ds) acc (or-at (cdr ds) i (fxor acc (byte (car ds) i)))))
+
+;; AND of byte i over all draws.
+(def- and-at ((ds (list str)) (i i64) (acc i64)) -> i64
+  (if (null ds) acc (and-at (cdr ds) i (fxand acc (byte (car ds) i)))))
+
+;; True when no bit of any position keeps one value over all draws, which a short or misplaced write would cause.
+(def- all-bits-move ((ds (list str)) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (fx= (or-at ds i 0) 255) (fx= (and-at ds i 255) 0) (all-bits-move ds (fx+ i 1) n))))
+
+;; Different values among strings.
+(def- distinct ((xs (list str)) (seen (map str bool))) -> i64
+  (if (null xs) (map-len seen) (distinct (cdr xs) (put seen (car xs) t))))
+
+;; The strings cut into pieces of n bytes.
+(def- pieces ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> (fx+ i n) (len s)) acc (pieces s (fx+ i n) n (cons (sub s i (fx+ i n)) acc))))
+
+;; Set bits of s.
+(def- ones ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc (ones s (fx+ i 1) (fx+ acc (bits (byte s i) 0)))))
+(def- bits ((x i64) (acc i64)) -> i64 (if (fx= x 0) acc (bits (fxand x (fx- x 1)) (fx+ acc 1))))
+
+;; Lengths of a list of strings all equal n.
+(def- all-len ((ds (list str)) (n i64)) -> bool
+  (or (null ds) (and (fx= (len (car ds)) n) (all-len (cdr ds) n))))
+
+;; Print one check; 0 when it holds, else 1.
+(def say ((label str) (good bool)) -> i64 !io (print (cat (if good "ok " "FAIL ") label)) (if good 0 1))
+
+;; 64 draws of n bytes have the right length, move every bit, and, from 16 bytes on, never repeat.
+(def- check-size ((n i64)) -> i64 (!io !fs-ro)
+  (let ((ds (draws 64 n nil)))
+    (say (cat "random " (str n) " bytes") (and (all-len ds n) (all-bits-move ds 0 n) (or (fx< n 16) (fx= (distinct ds (make-map)) 64))))))
+
+;; True when f raises.
+(def- raises ((f (fn () str !fs-ro))) -> bool (!fs-ro !try) (eq (at (xa-try f) 0) 'err))
+
+;; Two random secret keys of each kind differ: buffers outside the heap, and slots, compared by what they encrypt.
+(def- check-secrets () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((a (sec/secret-random 32)) (b (sec/secret-random 32)) (s (secret-slot-random 32)) (u (secret-slot-random 32)) (z (pattern 12 1)))
+    (fx+ (say "random secret buffers differ" (and (not (sec/secret-ct-eq a b)) (fx= (sec/secret-len a) 32) (not (sec/secret-all-zero-p a))))
+      (fx+ (say "random secret slots differ" (not (equal (secret-slot-aead-seal 2 s z "" "text") (secret-slot-aead-seal 2 u z "" "text"))))
+        (say "a wiped buffer is zero" (sec/secret-all-zero-p (sec/secret-wipe! b)))))))
+
+;; Sum of xs.
+(def- total ((acc i64) (xs (list i64))) -> i64 (if (null xs) acc (total (fx+ acc (car xs)) (cdr xs))))
+
+;; Every check of the random source; the number of failures.
+(def- check-random () -> i64 (!io !fs-ro !ffi !try)
+  (let* ((big (sec/csprng-bytes 65536)) (n (ones big 0 0)))
+    (total 0
+      (list
+        (say "random 0 bytes" (and (equal (sys-random-bytes 0) "") (equal (sec/csprng-bytes 0) "")))
+        (check-size 1) (check-size 7) (check-size 16) (check-size 32) (check-size 64) (check-size 255) (check-size 256)
+        (check-size 1024) (check-size 65536)
+        ;; Fewer than 230 of 256 values in 4,096 single bytes has a chance far below 2^-100.
+        (say "single random bytes take every value" (fx> (distinct (draws 4096 1 nil) (make-map)) 230))
+        (say "64 KiB has no repeated 16-byte piece" (fx= (distinct (pieces big 0 16 nil) (make-map)) 4096))
+        ;; 262,144 of 524,288 bits are expected, with a standard deviation of 362.
+        (say "64 KiB has as many ones as zeros" (and (fx> n 258524) (fx< n 265764)))
+        (say "impossible sizes raise" (and (raises (lambda () (sys-random-bytes 257))) (raises (lambda () (sys-random-bytes -1)))
+                                           (raises (lambda () (sec/csprng-bytes -1))) (raises (lambda () (sec/csprng-bytes 67108865)))))
+        (check-secrets)))))
+
+;; Run one mode; the exit status.
+(def run-mode ((mode str)) -> i64 (!io !fs-ro !ffi !try)
+  (cond
+    ((equal mode "vectors") (let ((bad (show-items 0 0))) (print (cat "vectors: " (str bad) " failed")) (if (fx= bad 0) 0 1)))
+    ((equal mode "random")
+     (let ((bad (check-random)))
+       (print (cat "random: " (str bad) " failed"))
+       (print (cat "draw=" (c/hex-encode (sys-random-bytes 32))))
+       (if (fx= bad 0) 0 1)))
+    (t (error "win64_crypto_parity: expected -- vectors or random"))))
