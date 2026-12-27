@@ -1757,28 +1757,29 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Scans int32 offsets inside u8-vec u at byte offsets p..end (step 4): nondecreasing and <= lim; returns last or -1.
+  ;; The loop checks monotonicity only, because a nondecreasing run puts its maximum last, so one final check of that
+  ;; maximum against 2^31 and lim rejects exactly the runs that per-element checks would (prev arrives validated).
   (def- scan-u8-offs32 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) prev
+    (if (fx>= p end) (if (or (fx>= prev 2147483648) (fx> prev lim)) -1 prev)
       (let ((x (u8-vec-u32-at u p)))
-        (if (or (fx>= x 2147483648) (fx< x prev) (fx> x lim)) -1
-          (scan-u8-offs32 u (fx+ p 4) end x lim)))))
+        (if (fx< x prev) -1 (scan-u8-offs32 u (fx+ p 4) end x lim)))))
 
   ;; Scans int64 offsets inside u8-vec u at byte offsets p..end (step 8): < 2^60, nondecreasing, <= lim; returns last or -1.
+  ;; As in scan-u8-offs32 the lim check runs once on the final maximum, while the 2^60 high-word check must stay per element before the shift.
   (def- scan-u8-offs64 ((u u8-vec) (p i64) (end i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) prev
+    (if (fx>= p end) (if (fx> prev lim) -1 prev)
       (let ((hi (u8-vec-u32-at u (fx+ p 4))))
         (if (fx>= hi 268435456) -1
           (let ((x (fxor (fxshl hi 32) (u8-vec-u32-at u p))))
-            (if (or (fx< x prev) (fx> x lim)) -1
-              (scan-u8-offs64 u (fx+ p 8) end x lim)))))))
+            (if (fx< x prev) -1 (scan-u8-offs64 u (fx+ p 8) end x lim)))))))
 
-  ;; Scans int32/int64 offsets inside in-memory str s at p..end: nondecreasing and <= lim; returns last or -1.
+  ;; Scans int32/int64 offsets inside in-memory str s at p..end: nondecreasing and <= lim; returns last or -1. The range
+  ;; check runs once on the final maximum; an oversized int64 offset still arrives as -1 from m/u60-at, which is below
+  ;; any validated prev, so the monotonicity check catches it in place.
   (def- scan-str-offs ((s str) (p i64) (end i64) (w i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= p end) prev
-      (let ((x (if (fx= w 4)
-                 (let ((u (bytes-u32-at s p))) (if (fx>= u 2147483648) -1 u))
-                 (m/u60-at s p))))
-        (if (or (fx< x prev) (fx> x lim)) -1 (scan-str-offs s (fx+ p w) end w x lim)))))
+    (if (fx>= p end) (if (or (fx> prev lim) (and (fx= w 4) (fx>= prev 2147483648))) -1 prev)
+      (let ((x (if (fx= w 4) (bytes-u32-at s p) (m/u60-at s p))))
+        (if (fx< x prev) -1 (scan-str-offs s (fx+ p w) end w x lim)))))
 
   ;; Scans (n + 1) offsets of width w (4 or 8) in MmapBuf o in bounded <= 16 KiB arena-reclaimed chunks (0 GC growth).
   (def- scan-mbuf-offs-chunks ((h i64) (base i64) (rem i64) (w i64) (prev i64) (lim i64)) -> bool !fs-ro
