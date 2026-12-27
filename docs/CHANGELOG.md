@@ -18,6 +18,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
   The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
 
+- **A sealed AlienDB Mobile database opens again after a power cut in the middle of an open:** when the power failed while a
+  native app was creating a new log, a log with a damaged header could stay behind, and then every later open of a sealed
+  database failed, mostly with `database-corrupt`. Such a log holds no data yet, and the open now treats it as empty. An
+  affected database opens again after the update and shows every flushed row.
+  - Only a log that is no longer than its header (100 bytes) and whose header is cut short or fails its checksum counts as
+    empty. A longer log with a damaged header is still refused, and so is a whole header that belongs to another log or
+    database, or has another version, role or cipher suite.
 - **AlienDB Mobile sync after a power loss:** with `normal` durability (the Web default), a crash could lose a write that
   another device had already received, and the next write could then get the same version. Two different writes shared one
   version, and a merge could show a row that nobody had written. Every open now marks its writes with a random id of its

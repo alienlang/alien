@@ -1107,7 +1107,42 @@
          (fx= (err-code (sl/seal-log-header kr 2 11 (cat (zeros 23) "x"))) 0)
          (fx= (err-code (sl/seal-log-frame kr 2 (seq-bytes 1 25) 100 11 1 "p")) 4))))
 
-;; Run all 18 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Code of the check of an unlisted log named log-4.adml that holds raw, without and with a pending ring; -1 when they differ.
+(def- unlisted-raw-code ((kr sl/SealKeyRing) (pend sl/SealKeyRing) (raw str)) -> i64
+  (let ((c (err-code (sl/check-sealed-higher-unlisted-log kr 4 raw))))
+    (if (fx= c (err-code (sl/check-sealed-higher-unlisted-log-rekey kr pend 4 raw))) c -1)))
+
+;; True when header h of log 4 counts as empty after a cut at each byte from k to 99, with the rest missing, zero or garbage,
+;; and with byte k damaged. One byte more, and the damaged header is refused.
+(def- cuts-empty-p ((kr sl/SealKeyRing) (pend sl/SealKeyRing) (h str) (k i64)) -> bool
+  (or (fx> k 99)
+      (let ((p (sub h 0 k)) (code (lambda ((raw str)) -> i64 (unlisted-raw-code kr pend raw))))
+        (and (fx= (code p) 0) (fx= (code (cat p (zeros (fx- 100 k)))) 0) (fx= (code (cat p (seq-bytes 90 (fx- 100 k)))) 0)
+             (fx= (code (flip h k)) 0) (fx> (code (cat (flip h k) (zeros 1))) 0)
+             (cuts-empty-p kr pend h (fx+ k 1))))))
+
+;; True when each file of rows is refused with its code.
+(def- refused-p ((kr sl/SealKeyRing) (pend sl/SealKeyRing) (rows (list (pair str i64)))) -> bool
+  (or (null rows) (and (fx= (unlisted-raw-code kr pend (car (car rows))) (cdr (car rows))) (refused-p kr pend (cdr rows)))))
+
+;; Group 19: a log that no manifest names. A torn header (cut at any byte, or with a wrong CRC32C) is an empty log. A header of
+;; 100 bytes with a good CRC32C was written whole, and is refused when it is for another log, of another version, role or suite,
+;; or wrong in any other field, also where the file is too small for a frame.
+(def- g19-unlisted-torn () -> bool
+  (let* ((kr (mk-kat-ring))
+         (pend (match (sl/seal-keyring-new (skw/seal-backend-wasm) 1 (fx-db-id) (seq-bytes 200 32) 0 nil)
+                 ((res/Ok r) r) ((res/Err _) (error "g19"))))
+         (h (ok-out (sl/seal-log-header kr 4 11 (fx-log-salt))))
+         (with (lambda ((i i64) (b i64)) -> str (reseal-crc (set-byte h i b)))))
+    (and (fx= (len h) 100) (fx= (unlisted-raw-code kr pend h) 0) (cuts-empty-p kr pend h 0)
+         (refused-p kr pend
+           (list (cons (ok-out (sl/seal-log-header kr 3 11 (seq-bytes 7 24))) 14) (cons (ok-out (sl/seal-log-header kr 5 11 (seq-bytes 8 24))) 14)
+                 (cons (with 4 2) 11) (cons (with 4 0) 11) (cons (with 5 1) 12) (cons (with 5 3) 12) (cons (with 6 0) 1) (cons (with 6 2) 1)
+                 (cons (with 7 1) 15) (cons (with 0 0) 10) (cons (reseal-crc (zeros 100)) 10) (cons (with 8 0) 6) (cons (with 40 0) 14)
+                 (cons (with 40 5) 7) (cons (with 48 0) 14) (cons (with 48 12) 7) (cons (with 56 0) 7) (cons (with 80 (fxxor (byte h 80) 1)) 7)
+                 (cons (reseal-crc (cat (sub h 0 56) (zeros 24) (sub h 80 100))) 4))))))
+
+;; Run all 19 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -1124,7 +1159,8 @@
     ((not (g16-unlisted-search)) 16)
     ((not (g17-manifest-entries)) 17)
     ((not (g18-inner-and-lengths)) 18)
-    ;; Group 10 comes after 14 to 18: its 28 MiB log leaves a Wasm32 heap that later groups would not fit in.
+    ((not (g19-unlisted-torn)) 19)
+    ;; Group 10 comes after 14 to 19: its 28 MiB log leaves a Wasm32 heap that later groups would not fit in.
     ((not (g10-edge-log-salt-sync)) 10)
     ((not (g11-rekey-and-wasm6b)) 11)
     ((not (g12-key-handles)) 12)
