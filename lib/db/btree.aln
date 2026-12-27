@@ -78,20 +78,13 @@
   ;; Type tag for DbInt matching db.types/dbval-type-tag (DbNull=0, DbBool=1, DbInt=2, DbReal=3, DbText=4, DbBytes=5).
   (def- DB-INT-TAG () -> i64 2)
 
-  ;; Insert (val, pk) into tree tr persistently, ignoring exact duplicates.
+  ;; Insert (val, pk) into tree tr persistently, ignoring exact duplicates with zero-alloc unwind skip.
   (def ord-insert ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree
-    (let ((target (make-ordkey val pk))) (ord-insert-key tr target)))
+    (ord-insert-key tr (make-ordkey val pk)))
 
-  ;; Recursive AVL insertion helper preserving balance on unwind.
+  ;; Insert an existing key, sharing the mixed-value path with deletion.
   (def- ord-insert-key ((tr OrdTree) (target OrdKey)) -> OrdTree
-    (match tr
-      (OrdEmpty (OrdNode 1 1 target (OrdEmpty) (OrdEmpty)))
-      ((OrdNode _ _ k l r)
-       (let ((c (cmp-ordkey target k)))
-         (cond
-           ((fx< c 0) (rebalance k (ord-insert-key l target) r))
-           ((fx> c 0) (rebalance k l (ord-insert-key r target)))
-           (t tr))))))
+    (ord-edit tr (ordkey-val target) (ordkey-pk target) target))
 
   ;; Largest key on the right spine of tr, or nil for an empty tree.
   (def ord-max-key ((tr OrdTree)) -> (? OrdKey)
@@ -118,17 +111,17 @@
               (cons (OrdNode 2 3 second (ord-leaf (if desc third first)) (ord-leaf (if desc first third))) (cdr rest)))
             (cons (OrdNode 2 2 (if desc second first) (OrdEmpty) (ord-leaf (if desc first second))) rest))))))
 
-  ;; Build a height-balanced tree from the first n keys of ascending ks, paired with the unused tail of ks.
-  (def- build-asc ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))
+  ;; Build a height-balanced tree from the first n keys, consuming the near subtree first.
+  (def- build-keys ((ks (list OrdKey)) (n i64) (desc bool)) -> (pair OrdTree (list OrdKey))
     (cond
       ((or (fx<= n 0) (null ks)) (cons (OrdEmpty) ks))
-      ((fx<= n 3) (build-short ks n nil))
+      ((fx<= n 3) (build-short ks n desc))
       (t
-       (let* ((nl (fxshr (fx- n 1) 1)) (lp (build-asc ks nl)) (mid (cdr lp)))
-         (if (null mid)
-           lp
-           (let ((rp (build-asc (cdr mid) (fx- (fx- n 1) nl))))
-             (cons (mk-node (car mid) (car lp) (car rp)) (cdr rp))))))))
+       (let* ((nl (fxshr (fx- n 1) 1)) (nr (fx- (fx- n 1) nl))
+              (near (build-keys ks (if desc nr nl) desc)) (mid (cdr near)))
+         (if (null mid) near
+           (let* ((far (build-keys (cdr mid) (if desc nl nr) desc)) (a (car near)) (b (car far)))
+             (cons (mk-node (car mid) (if desc b a) (if desc a b)) (cdr far))))))))
 
   ;; Reuse the boxed column value when populating either kind of bulk-built tree.
   (def- row-key ((row dbt/DbRow) (col i64)) -> OrdKey
@@ -173,45 +166,15 @@
     (let* ((lim (i64-vec-len perm)) (n2 (if (fx> n lim) lim n)))
       (if (or (fx<= n2 0) (fx< col 0)) (OrdEmpty) (build-perm-rows-rec rows perm col 0 n2 (OrdEmpty)))))
 
-  ;; Build the same height-balanced tree from the first n keys of descending ks-rev with zero list reversal.
-  (def- build-rev ((ks (list OrdKey)) (n i64)) -> (pair OrdTree (list OrdKey))
-    (cond
-      ((or (fx<= n 0) (null ks)) (cons (OrdEmpty) ks))
-      ((fx<= n 3) (build-short ks n t))
-      (t
-       (let* ((nl (fxshr (fx- n 1) 1)) (rp (build-rev ks (fx- (fx- n 1) nl))) (mid (cdr rp)))
-         (if (null mid)
-           rp
-           (let ((lp (build-rev (cdr mid) nl))) (cons (mk-node (car mid) (car lp) (car rp)) (cdr lp))))))))
-
-  ;; Join l < k < r when l is taller than or equal to r, carrying invariant hr = (h-of r).
-  (def- join-right-h ((l OrdTree) (k OrdKey) (r OrdTree) (hr i64)) -> OrdTree
-    (match l
-      (OrdEmpty (mk-node k l r))
-      ((OrdNode hl _ lk ll lr)
-       (if (fx<= hl (fx+ hr 1))
-         (mk-node k l r)
-         (let* ((r2 (join-right-h lr k r hr)) (hll (h-of ll)) (hr2 (h-of r2)))
-           (if (fx<= hr2 (fx+ hll 1))
-             (OrdNode (fx+ 1 (if (fx> hll hr2) hll hr2)) (fx+ 1 (fx+ (sz-of ll) (sz-of r2))) lk ll r2)
-             (rebalance lk ll r2)))))))
-
-  ;; Mirror of join-right-h for a taller r, carrying invariant hl = (h-of l).
-  (def- join-left-h ((l OrdTree) (k OrdKey) (r OrdTree) (hl i64)) -> OrdTree
-    (match r
-      (OrdEmpty (mk-node k l r))
-      ((OrdNode hr _ rk rl rr)
-       (if (fx<= hr (fx+ hl 1))
-         (mk-node k l r)
-         (let* ((l2 (join-left-h l k rl hl)) (hl2 (h-of l2)) (hrr (h-of rr)))
-           (if (fx<= hl2 (fx+ hrr 1))
-             (OrdNode (fx+ 1 (if (fx> hl2 hrr) hl2 hrr)) (fx+ 1 (fx+ (sz-of l2) (sz-of rr))) rk l2 rr)
-             (rebalance rk l2 rr)))))))
-
-  ;; Join disjoint trees around a key by descending the taller spine.
+  ;; Join disjoint trees around k, descending the taller spine until their heights differ by at most one.
   (def- join-avl ((l OrdTree) (k OrdKey) (r OrdTree)) -> OrdTree
     (let ((hl (h-of l)) (hr (h-of r)))
-      (if (fx>= hl hr) (join-right-h l k r hr) (join-left-h l k r hl))))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l ((OrdNode _ _ lk ll lr) (rebalance lk ll (join-avl lr k r))) (_ (mk-node k l r))))
+        ((fx> hr (fx+ hl 1))
+         (match r ((OrdNode _ _ rk rl rr) (rebalance rk (join-avl l k rl) rr)) (_ (mk-node k l r))))
+        (t (mk-node k l r)))))
 
   ;; Insert every key of ks with the ordinary AVL insertion, ignoring exact duplicates.
   (def- insert-each ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
@@ -226,12 +189,7 @@
        (let* ((r2 (spine-append r k)) (hl (h-of l)) (h2 (h-of r2)))
          (if (fx<= h2 (fx+ hl 1))
            (OrdNode (fx+ 1 (if (fx> hl h2) hl h2)) (fx+ sz 1) tk l r2)
-           (match r2
-             ((OrdNode _ _ rk rl rr)
-              (let* ((hrl (h-of rl)) (hn (fx+ 1 (if (fx> hl hrl) hl hrl))) (hrr (h-of rr)))
-                (OrdNode (fx+ 1 (if (fx> hn hrr) hn hrr)) (fx+ sz 1) rk
-                  (OrdNode hn (fx+ 1 (fx+ (sz-of l) (sz-of rl))) tk l rl) rr)))
-             (OrdEmpty r2)))))))
+           (rotate-left tk l r2))))))
 
   ;; Append a run of keys in O(k + log N) with one balanced build and one AVL join when ks ascends strictly above
   ;; every key of tr (auto-increment PKs); any other run falls back to insert-each. Both give the same key set.
@@ -239,12 +197,12 @@
   (def ord-append-asc ((tr OrdTree) (ks (list OrdKey))) -> OrdTree
     (cond
       ((null ks) tr)
-      ((fx= (h-of tr) 0) (if (keys-asc-above-p ks nil) (car (build-asc ks (len ks))) (insert-each tr ks)))
+      ((fx= (h-of tr) 0) (if (keys-asc-above-p ks nil) (car (build-keys ks (len ks) nil)) (insert-each tr ks)))
       ((null (cdr ks))
        (let ((mx (ord-max-key tr)))
          (if (or (null mx) (fx> (cmp-ordkey (car ks) mx) 0)) (spine-append tr (car ks)) (ord-insert-key tr (car ks)))))
       ((keys-asc-above-p ks (ord-max-key tr))
-       (join-avl tr (car ks) (car (build-asc (cdr ks) (fx- (len ks) 1)))))
+       (join-avl tr (car ks) (car (build-keys (cdr ks) (fx- (len ks) 1) nil))))
       (t (insert-each tr ks))))
 
   ;; Append n pre-validated strictly descending keys ks-rev (all strictly > ord-max-key tr) in O(n + log N)
@@ -253,56 +211,55 @@
   (def ord-append-mono-rev ((tr OrdTree) (ks-rev (list OrdKey)) (n i64)) -> OrdTree
     (cond
       ((or (fx<= n 0) (null ks-rev)) tr)
-      ((fx= (h-of tr) 0) (car (build-rev ks-rev n)))
+      ((fx= (h-of tr) 0) (car (build-keys ks-rev n t)))
       ((fx= n 1) (spine-append tr (car ks-rev)))
       (t
-       (let* ((rp (build-rev ks-rev (fx- n 1))) (r (car rp)) (tail (cdr rp)))
+       (let* ((rp (build-keys ks-rev (fx- n 1) t)) (r (car rp)) (tail (cdr rp)))
          (if (null tail) tr (join-avl tr (car tail) r))))))
 
-  ;; Shared non-acyclic ret-sroa-opaque pair builder preventing 2x pair-SROA clones in AVL helpers.
-  (def- (bt-pair a b) ((x a) (y b) (tag str)) -> (pair a b)
-    (cond ((fx< (len tag) 0) (at (vec (cons x y)) 0)) ((fx< (len tag) -1) (bt-pair x y tag)) (t (cons x y))))
+  ;; Rebalance around a changed child; unchanged subtrees preserve root identity.
+  (def- replace-child ((tr OrdTree) (k OrdKey) (old OrdTree) (new OrdTree) (other OrdTree) (left? bool)) -> OrdTree
+    (if (eq old new) tr (rebalance k (if left? new other) (if left? other new))))
 
-  ;; Closed-world worker inserting into an integer-only tree without linking the mixed-DbVal comparator.
-  (def- ord-insert-i64-impl ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
+  ;; Insert into an integer-only tree without boxing value until a new leaf is needed.
+  (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree
     (match tr
-      (OrdEmpty (OrdNode 1 1 (make-ordkey (dbt/DbInt value) pk) (OrdEmpty) (OrdEmpty)))
+      (OrdEmpty (ord-leaf (make-ordkey (dbt/DbInt value) pk)))
       ((OrdNode _ _ k l r)
        (match (ordkey-val k)
          ((dbt/DbInt x)
           (let ((other (ordkey-pk k)))
-            (cond
-              ((or (fx< value x) (and (fx= value x) (fx< pk other))) (rebalance k (ord-insert-i64-impl l value pk) r))
-              ((or (fx> value x) (and (fx= value x) (fx> pk other))) (rebalance k l (ord-insert-i64-impl r value pk)))
-              (t tr))))
+            (if (and (fx= value x) (fx= pk other)) tr
+              (let* ((left? (or (fx< value x) (and (fx= value x) (fx< pk other))))
+                     (child (if left? l r)))
+                (replace-child tr k child (ord-insert-i64 child value pk) (if left? r l) left?)))))
          (_ (error "ord-insert-i64 requires an integer index"))))))
 
-  ;; Insert into an integer-only tree without linking the mixed-DbVal comparator.
-  (def ord-insert-i64 ((tr OrdTree) (value i64) (pk i64)) -> OrdTree (ord-insert-i64-impl tr value pk))
-
   ;; Extract the leftmost key and the remaining tree from a non-empty subtree.
-  (def- pop-min ((tr OrdTree)) -> (pair OrdKey OrdTree)
+  (def- pop-min ((tr OrdTree)) -> (values OrdKey OrdTree)
     (match tr
-      ((OrdNode _ _ k OrdEmpty r) (bt-pair k r ""))
-      ((OrdNode _ _ k l r) (let ((pr (pop-min l))) (bt-pair (car pr) (rebalance k (cdr pr) r) "")))
-      (OrdEmpty (bt-pair (make-ordkey (dbt/DbNull) 0) (OrdEmpty) ""))))
-
-  ;; Delete (val, pk) from tree tr persistently if present.
-  (def ord-delete ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree (ord-delete-key tr (make-ordkey val pk)))
-
-  ;; Recursive AVL deletion helper preserving balance on unwind.
-  (def- ord-delete-key ((tr OrdTree) (target OrdKey)) -> OrdTree
-    (match tr
-      (OrdEmpty (OrdEmpty))
+      ((OrdNode _ _ k OrdEmpty r) (values k r))
       ((OrdNode _ _ k l r)
-       (let ((c (cmp-ordkey target k)))
-         (cond
-           ((fx< c 0) (rebalance k (ord-delete-key l target) r))
-           ((fx> c 0) (rebalance k l (ord-delete-key r target)))
-           (t
-            (match l
-              (OrdEmpty r)
-              (_ (match r (OrdEmpty l) (_ (let ((pr (pop-min r))) (rebalance (car pr) l (cdr pr)))))))))))))
+       (bind (min-key rest) (pop-min l) (values min-key (rebalance k rest r))))
+      (OrdEmpty (error "db.btree: cannot extract minimum from empty tree"))))
+
+  ;; Remove an AVL node by replacing it with its successor when it has two children.
+  (def- remove-root ((l OrdTree) (r OrdTree)) -> OrdTree
+    (match l (OrdEmpty r)
+      (_ (match r (OrdEmpty l) (_ (bind (min-key rest) (pop-min r) (rebalance min-key l rest)))))))
+
+  ;; Walk the mixed-value AVL index. A target key requests insertion; nil requests deletion.
+  (def- ord-edit ((tr OrdTree) (val dbt/DbVal) (pk i64) (target (? OrdKey))) -> OrdTree
+    (match tr
+      (OrdEmpty (if (null target) tr (ord-leaf target)))
+      ((OrdNode _ _ k l r)
+       (let ((c (cmp-key-parts val pk k)))
+         (if (fx= c 0) (if (null target) (remove-root l r) tr)
+           (let* ((left? (fx< c 0)) (child (if left? l r)))
+             (replace-child tr k child (ord-edit child val pk target) (if left? r l) left?)))))))
+
+  ;; Delete (val, pk) persistently, preserving root identity on a miss.
+  (def ord-delete ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> OrdTree (ord-edit tr val pk nil))
 
   ;; Return t iff (val, pk) is stored in tree tr (zero OrdKey allocation on lookup).
   (def ord-contains ((tr OrdTree) (val dbt/DbVal) (pk i64)) -> bool (ord-contains-loop tr val pk))
@@ -315,64 +272,54 @@
        (let ((c (cmp-key-parts val pk k)))
          (cond ((fx< c 0) (ord-contains-loop l val pk)) ((fx> c 0) (ord-contains-loop r val pk)) (t t))))))
 
-  ;; Collect primary keys with lo <= val <= hi in ascending (val, pk) order, bounded by limit (< 0 = all).
-  (def- range-asc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (rem i64) (acc (list i64)))
-      -> (pair i64 (list i64))
-    (if (fx= rem 0)
-      (cons 0 acc)
-      (match tr
-        (OrdEmpty (cons rem acc))
-        ((OrdNode _ _ k l r)
-         (let* ((v (ordkey-val k)) (clo (dbt/dbval-compare v lo)) (chi (dbt/dbval-compare v hi))
-                (st1 (if (fx>= clo 0) (range-asc-loop l lo hi rem acc) (cons rem acc)))
-                (rem1 (car st1)) (acc1 (cdr st1)))
-           (if (fx= rem1 0)
-             st1
-             (let* ((in-rng (and (fx>= clo 0) (fx<= chi 0)))
-                    (rem2 (if in-rng (if (fx> rem1 0) (fx- rem1 1) rem1) rem1))
-                    (acc2 (if in-rng (cons (ordkey-pk k) acc1) acc1)))
-               (if (and (not (fx= rem2 0)) (fx<= chi 0)) (range-asc-loop r lo hi rem2 acc2) (cons rem2 acc2)))))))))
+  ;; Ascending range walk with an optional exclusive PK bound at lo.
+  (def- range-asc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (after-pk (? i64)) (rem i64) (acc (list i64)))
+      -> (values i64 (list i64))
+    (match tr
+      (OrdEmpty (values rem acc))
+      ((OrdNode _ _ k l r)
+       (let* ((v (ordkey-val k)) (pk (ordkey-pk k)) (c (dbt/dbval-compare v lo)))
+         (if (or (fx< c 0) (and (fx= c 0) (not (null after-pk)) (fx<= pk after-pk)))
+           (range-asc-loop r lo hi after-pk rem acc)
+           (bind (rem1 acc1) (range-asc-loop l lo hi after-pk rem acc)
+             (if (or (fx= rem1 0) (fx> (dbt/dbval-compare v hi) 0))
+               (values rem1 acc1)
+               (let ((rem2 (if (fx> rem1 0) (fx- rem1 1) rem1)) (acc2 (cons pk acc1)))
+                 (if (fx= rem2 0) (values 0 acc2) (range-asc-loop r lo hi after-pk rem2 acc2))))))))))
 
   ;; Return primary keys in [lo, hi] in ascending (val, pk) order (limit < 0 returns all).
   (def ord-range ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
-    (reverse (cdr (range-asc-loop tr lo hi limit nil))))
+    (if (or (fx= limit 0) (fx> (dbt/dbval-compare lo hi) 0)) nil
+      (bind (_ acc) (range-asc-loop tr lo hi nil limit nil) (reverse acc))))
 
-  ;; Ascending (val, pk) walk of [lo, hi] keeping only keys strictly after `after`, bounded by rem (< 0 = all).
-  (def- range-after-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (after OrdKey) (rem i64) (acc (list i64))) -> (pair i64 (list i64))
-    (match tr
-      (OrdEmpty (cons rem acc))
-      ((OrdNode _ _ k l r)
-       (let* ((chi (dbt/dbval-compare (ordkey-val k) hi)) (lft (and (fx> (cmp-ordkey k after) 0) (fx>= (dbt/dbval-compare (ordkey-val k) lo) 0)))
-              (s1 (if (and lft (not (fx= rem 0))) (range-after-loop l lo hi after rem acc) (cons rem acc)))
-              (take (and lft (fx<= chi 0) (not (fx= (car s1) 0))))
-              (rem2 (if (and take (fx> (car s1) 0)) (fx- (car s1) 1) (car s1))) (acc2 (if take (cons (ordkey-pk k) (cdr s1)) (cdr s1))))
-         (if (and (not (fx= rem2 0)) (fx<= chi 0)) (range-after-loop r lo hi after rem2 acc2) (cons rem2 acc2))))))
-
-  ;; Keyset page: primary keys in [lo, hi] strictly after (after-val, after-pk) in ascending (val, pk) order.
+  ;; Keyset page strictly after (av, apk); tighten the lower bound once before walking.
   (def ord-range-after ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (av dbt/DbVal) (apk i64) (limit i64)) -> (list i64)
-    (reverse (cdr (range-after-loop tr lo hi (make-ordkey av apk) limit nil))))
+    (cond
+      ((fx< (dbt/dbval-compare av lo) 0) (ord-range tr lo hi limit))
+      ((or (fx= limit 0) (fx> (dbt/dbval-compare av hi) 0)) nil)
+      (t (bind (_ acc) (range-asc-loop tr av hi apk limit nil) (reverse acc)))))
 
-  ;; Collect primary keys with lo <= val <= hi in descending val (ascending pk tie-break) order.
+  ;; Zero-pair pruned descending [lo, hi] walk (rem < 0 = all, lo <= hi).
   (def- range-desc-loop ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (rem i64) (acc (list i64)))
-      -> (pair i64 (list i64))
+      -> (values i64 (list i64))
     (if (fx= rem 0)
-      (cons 0 acc)
+      (values 0 acc)
       (match tr
-        (OrdEmpty (cons rem acc))
+        (OrdEmpty (values rem acc))
         ((OrdNode _ _ k l r)
-         (let* ((v (ordkey-val k)) (clo (dbt/dbval-compare v lo)) (chi (dbt/dbval-compare v hi))
-                (st1 (if (fx<= chi 0) (range-desc-loop r lo hi rem acc) (cons rem acc)))
-                (rem1 (car st1)) (acc1 (cdr st1)))
-           (if (fx= rem1 0)
-             st1
-             (let* ((in-rng (and (fx>= clo 0) (fx<= chi 0)))
-                    (rem2 (if in-rng (if (fx> rem1 0) (fx- rem1 1) rem1) rem1))
-                    (acc2 (if in-rng (cons (ordkey-pk k) acc1) acc1)))
-               (if (and (not (fx= rem2 0)) (fx>= clo 0)) (range-desc-loop l lo hi rem2 acc2) (cons rem2 acc2)))))))))
+         (let ((v (ordkey-val k)))
+           (if (fx> (dbt/dbval-compare v hi) 0)
+             (range-desc-loop l lo hi rem acc)
+             (bind (rem1 acc1) (range-desc-loop r lo hi rem acc)
+               (if (or (fx= rem1 0) (fx< (dbt/dbval-compare v lo) 0))
+                 (values rem1 acc1)
+                 (let ((rem2 (if (fx> rem1 0) (fx- rem1 1) rem1)) (acc2 (cons (ordkey-pk k) acc1)))
+                   (if (fx= rem2 0) (values 0 acc2) (range-desc-loop l lo hi rem2 acc2)))))))))))
 
   ;; Return primary keys in [lo, hi] in descending (val, pk) order (limit < 0 returns all).
   (def ord-range-desc ((tr OrdTree) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64)) -> (list i64)
-    (reverse (cdr (range-desc-loop tr lo hi limit nil))))
+    (if (or (fx= limit 0) (fx> (dbt/dbval-compare lo hi) 0)) nil
+      (bind (_ acc) (range-desc-loop tr lo hi limit nil) (reverse acc))))
 
   ;; Pruned single-compare walk collecting PKs matching DbInt q in ascending (val, pk) order.
   (def- ord-eq-i64-asc ((tr OrdTree) (q i64) (acc (list i64))) -> (list i64)
@@ -462,9 +409,6 @@
     (IntOrdEmpty) (IntOrdLeaf (sz i64) (kv i64-vec))
     (IntOrdNode (sz i64) (n i64) (sep i64-vec) (kids (vec IntOrdTree))))
 
-  ;; Internal insertion result signaling either direct replacement or a node split.
-  (data IOrdInsRes (IOInsOk (tr IntOrdTree)) (IOInsSplit (left IntOrdTree) (sk i64) (sp i64) (right IntOrdTree)))
-
   ;; Construct an empty unboxed integer ordered B+Tree.
   (def iord-empty () -> IntOrdTree (IntOrdEmpty))
 
@@ -473,8 +417,7 @@
     (match tr (IntOrdEmpty 0) ((IntOrdLeaf sz _) sz) ((IntOrdNode sz _ _ _) sz)))
 
   ;; Allocate a fresh 32-slot unique child vector initialized with e.
-  (def- make-kids-32 ((e IntOrdTree)) -> (!vec IntOrdTree)
-    (vec e e e e e e e e e e e e e e e e e e e e e e e e e e e e e e e e))
+  (def- make-kids-32 ((e IntOrdTree)) -> (!vec IntOrdTree) (vec-make 32 e))
 
   ;; Copy cnt i64 values from src[si..] into unique dst[di..] in-place via FBIP (4x unrolled).
   (def- kv-copy ((src i64-vec) (si i64) (dst !i64-vec) (di i64) (cnt i64)) -> !i64-vec
@@ -500,27 +443,24 @@
       (let (((d1 (!vec IntOrdTree)) (vec-set dst di (vec-ref src si))))
         (kids-copy src (fx+ si 1) d1 (fx+ di 1) (fx- cnt 1)))))
 
+  ;; Store one packed pair into a unique buffer at an even word offset.
+  (def- kv-write ((kv !i64-vec) (p i64) (k i64) (pk i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set kv p k) (fx+ p 1) pk))
+
   ;; Build a 1-entry packed i64-vec holding (k, pk).
-  (def- kv-single ((k i64) (pk i64)) -> i64-vec
-    (let* (((v0 !i64-vec) (i64-vec-make 2 0)) ((v1 !i64-vec) (i64-vec-set v0 0 k))
-           ((v2 !i64-vec) (i64-vec-set v1 1 pk)))
-      v2))
+  (def- kv-single ((k i64) (pk i64)) -> i64-vec (kv-write (i64-vec-make 2 0) 0 k pk))
 
-  ;; Append (k, pk) to the end of kv of sz pairs in one tight FBIP copy pass.
-  (def- kv-append ((kv i64-vec) (sz i64) (k i64) (pk i64)) -> i64-vec
-    (let* ((w (fxshl sz 1)) ((d0 !i64-vec) (i64-vec-make (fx+ w 2) 0)) ((d1 !i64-vec) (kv-copy kv 0 d0 0 w))
-           ((d2 !i64-vec) (i64-vec-set d1 w k)) ((d3 !i64-vec) (i64-vec-set d2 (fx+ w 1) pk)))
-      d3))
+  ;; Insert (k, pk) at idx while copying sz pairs starting at start.
+  (def- kv-insert-from ((kv i64-vec) (start i64) (sz i64) (idx i64) (k i64) (pk i64)) -> i64-vec
+    (let* ((base (fxshl start 1)) (p (fxshl idx 1))
+           ((dst !i64-vec) (kv-copy kv base (i64-vec-make (fxshl (fx+ sz 1) 1) 0) 0 p))
+           ((with-pair !i64-vec) (kv-write dst p k pk)))
+      (if (fx= idx sz) with-pair
+        (kv-copy kv (fx+ base p) with-pair (fx+ p 2) (fxshl (fx- sz idx) 1)))))
 
-  ;; Insert (k, pk) at pair index idx into kv of sz pairs, returning a new packed i64-vec.
+  ;; Insert (k, pk) at idx into kv of sz pairs.
   (def- kv-insert ((kv i64-vec) (sz i64) (idx i64) (k i64) (pk i64)) -> i64-vec
-    (if (fx= idx sz)
-      (kv-append kv sz k pk)
-      (let* ((p2 (fxshl idx 1)) ((d0 !i64-vec) (i64-vec-make (fxshl (fx+ sz 1) 1) 0))
-             ((d1 !i64-vec) (kv-copy kv 0 d0 0 p2)) ((d2 !i64-vec) (i64-vec-set d1 p2 k))
-             ((d3 !i64-vec) (i64-vec-set d2 (fx+ p2 1) pk))
-             ((d4 !i64-vec) (kv-copy kv p2 d3 (fx+ p2 2) (fxshl (fx- sz idx) 1))))
-        d4)))
+    (kv-insert-from kv 0 sz idx k pk))
 
   ;; Remove pair at index idx from kv of sz pairs, returning a new packed i64-vec.
   (def- kv-remove ((kv i64-vec) (sz i64) (idx i64)) -> i64-vec
@@ -540,19 +480,15 @@
            ((d1 !i64-vec) (kv-copy kv1 0 d0 0 w1)) ((d2 !i64-vec) (kv-copy kv2 0 d1 w1 w2)))
       d2))
 
-  ;; Concatenate lsep (n1 pairs), separator (sk, sp), and rsep (n2 pairs) into one packed i64-vec.
+  ;; Concatenate lsep, separator (sk, sp), and rsep.
   (def- kv-concat-sep ((lsep i64-vec) (n1 i64) (sk i64) (sp i64) (rsep i64-vec) (n2 i64)) -> i64-vec
-    (let* ((w1 (fxshl n1 1)) (w2 (fxshl n2 1)) ((d0 !i64-vec) (i64-vec-make (fx+ (fx+ w1 2) w2) 0))
-           ((d1 !i64-vec) (kv-copy lsep 0 d0 0 w1)) ((d2 !i64-vec) (i64-vec-set d1 w1 sk))
-           ((d3 !i64-vec) (i64-vec-set d2 (fx+ w1 1) sp)) ((d4 !i64-vec) (kv-copy rsep 0 d3 (fx+ w1 2) w2)))
-      d4))
+    (let* ((w1 (fxshl n1 1)) (w2 (fxshl n2 1)) (off (fx+ w1 2))
+           ((dst !i64-vec) (kv-copy lsep 0 (i64-vec-make (fx+ off w2) 0) 0 w1)))
+      (kv-copy rsep 0 (kv-write dst w1 sk sp) off w2)))
 
-  ;; Return a new packed i64-vec with pair at idx replaced by (k, pk).
+  ;; Copy kv and replace the pair at idx.
   (def- kv-set-pair ((kv i64-vec) (idx i64) (k i64) (pk i64)) -> i64-vec
-    (let* ((n2 (i64-vec-len kv)) (p2 (fxshl idx 1)) ((d0 !i64-vec) (i64-vec-make n2 0))
-           ((d1 !i64-vec) (kv-copy kv 0 d0 0 n2)) ((d2 !i64-vec) (i64-vec-set d1 p2 k))
-           ((d3 !i64-vec) (i64-vec-set d2 (fx+ p2 1) pk)))
-      d3))
+    (let ((n (i64-vec-len kv))) (kv-write (kv-copy kv 0 (i64-vec-make n 0) 0 n) (fxshl idx 1) k pk)))
 
   ;; Binary search kv[lo..hi-1] for the first pair index >= (k, pk).
   (def- leaf-lower-bound ((kv i64-vec) (k i64) (pk i64) (lo i64) (hi i64)) -> i64
@@ -584,11 +520,12 @@
            ((k2 (!vec IntOrdTree)) (vec-set k1 1 right)))
       (IntOrdNode (fx+ (iord-size left) (iord-size right)) 2 (kv-single sk sp) k2)))
 
-  ;; Split a full 32-entry leaf after inserting (k, pk) at idx into 16 + 17 entries.
-  (def- leaf-insert-split ((kv i64-vec) (sz i64) (idx i64) (k i64) (pk i64)) -> IOrdInsRes
-    (let* ((all-kv (kv-insert kv sz idx k pk)) (l-kv (kv-slice all-kv 0 16)) (r-kv (kv-slice all-kv 16 17))
-           (sk (i64-vec-ref all-kv 32)) (sp (i64-vec-ref all-kv 33)))
-      (IOInsSplit (IntOrdLeaf 16 l-kv) sk sp (IntOrdLeaf 17 r-kv))))
+  ;; Split a full 32-entry leaf after inserting (k, pk) at idx into 16 + 17 entries with zero temp buffer.
+  (def- leaf-insert-split ((kv i64-vec) (idx i64) (k i64) (pk i64)) -> (values IntOrdTree i64 i64 IntOrdTree)
+    (let* ((left? (fx< idx 16))
+           (l-kv (if left? (kv-insert-from kv 0 15 idx k pk) (kv-slice kv 0 16)))
+           (r-kv (if left? (kv-slice kv 15 17) (kv-insert-from kv 16 16 (fx- idx 16) k pk))))
+      (values (IntOrdLeaf 16 l-kv) (i64-vec-ref r-kv 0) (i64-vec-ref r-kv 1) (IntOrdLeaf 17 r-kv))))
 
   ;; Virtual index into the 33-child sequence obtained by replacing kids[idx] with (left, right).
   (def- kids-ins-at ((kids (vec IntOrdTree)) (idx i64) (left IntOrdTree) (right IntOrdTree) (pos i64))
@@ -599,33 +536,30 @@
       ((fx= pos (fx+ idx 1)) right)
       (t (vec-ref kids (fx- pos 1)))))
 
-  ;; Fill dst[0..cnt-1] from the virtual 33-child split sequence starting at base, returning (kids . sz).
+  ;; Fill dst[0..cnt-1] from the virtual 33-child split sequence starting at base, returning (values kids sz).
   (def- fill-split-kids ((kids (vec IntOrdTree)) (idx i64) (left IntOrdTree) (right IntOrdTree)
                          (base i64) (i i64) (cnt i64) (dst (!vec IntOrdTree)) (acc-sz i64))
-      -> (pair (vec IntOrdTree) i64)
+      -> (values (vec IntOrdTree) i64)
     (if (fx>= i cnt)
-      (cons dst acc-sz)
+      (values dst acc-sz)
       (let* ((ch (kids-ins-at kids idx left right (fx+ base i))) ((d1 (!vec IntOrdTree)) (vec-set dst i ch)))
         (fill-split-kids kids idx left right base (fx+ i 1) cnt d1 (fx+ acc-sz (iord-size ch))))))
 
   ;; Insert a split child (left, sk, sp, right) at idx in an internal node, splitting if n == 32.
   (def- node-insert-split ((sz i64) (n i64) (sep i64-vec) (kids (vec IntOrdTree))
                            (idx i64) (left IntOrdTree) (sk i64) (sp i64) (right IntOrdTree))
-      -> IOrdInsRes
+      -> (values IntOrdTree i64 i64 IntOrdTree)
     (let ((new-sep (kv-insert sep (fx- n 1) idx sk sp)))
       (if (fx< n 32)
         (let* (((d0 (!vec IntOrdTree)) (make-kids-32 (IntOrdEmpty)))
                ((d1 (!vec IntOrdTree)) (kids-copy kids 0 d0 0 idx)) ((d2 (!vec IntOrdTree)) (vec-set d1 idx left))
                ((d3 (!vec IntOrdTree)) (vec-set d2 (fx+ idx 1) right))
                ((d4 (!vec IntOrdTree)) (kids-copy kids (fx+ idx 1) d3 (fx+ idx 2) (fx- n (fx+ idx 1)))))
-          (IOInsOk (IntOrdNode (fx+ sz 1) (fx+ n 1) new-sep d4)))
-        (let* ((lpr (fill-split-kids kids idx left right 0 0 16 (make-kids-32 (IntOrdEmpty)) 0))
-               (rpr (fill-split-kids kids idx left right 16 0 17 (make-kids-32 (IntOrdEmpty)) 0))
-               (l-sep (kv-slice new-sep 0 15)) (r-sep (kv-slice new-sep 16 16)) (pk-k (i64-vec-ref new-sep 30))
-               (pk-p (i64-vec-ref new-sep 31)))
-          (IOInsSplit (IntOrdNode (cdr lpr) 16 l-sep (car lpr))
-                      pk-k pk-p
-                      (IntOrdNode (cdr rpr) 17 r-sep (car rpr)))))))
+          (values (IntOrdNode (fx+ sz 1) (fx+ n 1) new-sep d4) 0 0 (IntOrdEmpty)))
+        (bind (lk lsz) (fill-split-kids kids idx left right 0 0 16 (make-kids-32 (IntOrdEmpty)) 0)
+          (bind (rk rsz) (fill-split-kids kids idx left right 16 0 17 (make-kids-32 (IntOrdEmpty)) 0)
+            (values (IntOrdNode lsz 16 (kv-slice new-sep 0 15) lk) (i64-vec-ref new-sep 30)
+                    (i64-vec-ref new-sep 31) (IntOrdNode rsz 17 (kv-slice new-sep 16 16) rk)))))))
 
   ;; True when leaf metadata (sz, kv) satisfies the packed 1..32-pair B+Tree leaf invariant.
   (def- valid-leaf? ((sz i64) (kv i64-vec)) -> bool
@@ -635,57 +569,45 @@
   (def- valid-node? ((n i64) (sep i64-vec) (kids (vec IntOrdTree))) -> bool
     (and (fx>= n 2) (fx<= n 32) (fx<= n (vec-len kids)) (fx<= (fxshl (fx- n 1) 1) (i64-vec-len sep))))
 
-  ;; Recursive B+Tree insertion returning either an updated subtree or a split pair.
-  (def- iord-ins-rec ((tr IntOrdTree) (k i64) (pk i64)) -> IOrdInsRes
+  ;; Recursive B+Tree insertion returning (values left sk sp right) where right is IntOrdEmpty iff no split.
+  (def- iord-ins-rec ((tr IntOrdTree) (k i64) (pk i64)) -> (values IntOrdTree i64 i64 IntOrdTree)
     (match tr
-      (IntOrdEmpty (IOInsOk (IntOrdLeaf 1 (kv-single k pk))))
+      (IntOrdEmpty (values (IntOrdLeaf 1 (kv-single k pk)) 0 0 (IntOrdEmpty)))
       ((IntOrdLeaf sz kv)
         (if (not (valid-leaf? sz kv))
           (error "db.btree: invalid IntOrdLeaf node")
-          (let* ((last2 (fxshl (fx- sz 1) 1)) (lk (i64-vec-ref kv last2))
-                 (idx (if (or (fx> k lk) (and (fx= k lk) (fx> pk (i64-vec-ref kv (fx+ last2 1)))))
-                        sz
-                        (leaf-lower-bound kv k pk 0 sz))))
+          (let* ((last2 (fxshl (fx- sz 1) 1)) (lk (i64-vec-ref kv last2)) (lp (i64-vec-ref kv (fx+ last2 1))))
             (cond
-              ((and (fx< idx sz)
-                    (fx= (i64-vec-ref kv (fxshl idx 1)) k)
-                    (fx= (i64-vec-ref kv (fx+ (fxshl idx 1) 1)) pk))
-               (IOInsOk tr))
-              ((fx< sz 32) (IOInsOk (IntOrdLeaf (fx+ sz 1) (kv-insert kv sz idx k pk))))
-              (t (leaf-insert-split kv sz idx k pk))))))
+              ((and (fx= k lk) (fx= pk lp)) (values tr 0 0 (IntOrdEmpty)))
+              ((or (fx> k lk) (and (fx= k lk) (fx> pk lp)))
+               (if (fx< sz 32)
+                 (values (IntOrdLeaf (fx+ sz 1) (kv-insert kv sz sz k pk)) 0 0 (IntOrdEmpty))
+                 (leaf-insert-split kv sz k pk)))
+              (t
+               (let ((idx (leaf-lower-bound kv k pk 0 (fx- sz 1))))
+                 (cond
+                   ((and (fx< idx sz)
+                         (fx= (i64-vec-ref kv (fxshl idx 1)) k)
+                         (fx= (i64-vec-ref kv (fx+ (fxshl idx 1) 1)) pk))
+                    (values tr 0 0 (IntOrdEmpty)))
+                   ((fx< sz 32) (values (IntOrdLeaf (fx+ sz 1) (kv-insert kv sz idx k pk)) 0 0 (IntOrdEmpty)))
+                   (t (leaf-insert-split kv idx k pk)))))))))
       ((IntOrdNode sz n sep kids)
        (if (not (valid-node? n sep kids))
          (error "db.btree: invalid IntOrdNode node")
          (let* ((idx (sep-child-idx sep k pk 0 (fx- n 1))) (old-ch (vec-ref kids idx)))
-           (match (iord-ins-rec old-ch k pk)
-             ((IOInsOk new-ch)
-              (if (fx= (iord-size new-ch) (iord-size old-ch))
-                (IOInsOk tr)
-                (IOInsOk (IntOrdNode (fx+ sz 1) n sep (vec-set kids idx new-ch)))))
-             ((IOInsSplit l sk sp r) (node-insert-split sz n sep kids idx l sk sp r))))))))
+           (bind (l sk sp r) (iord-ins-rec old-ch k pk)
+             (match r
+               (IntOrdEmpty
+                (if (eq l old-ch)
+                  (values tr 0 0 (IntOrdEmpty))
+                  (values (IntOrdNode (fx+ sz 1) n sep (vec-set kids idx l)) 0 0 (IntOrdEmpty))))
+               (_ (node-insert-split sz n sep kids idx l sk sp r)))))))))
 
   ;; Insert unboxed (key, pk) into IntOrdTree persistently, with O(1) append fast path for single leaves.
   (def iord-insert ((tr IntOrdTree) (k i64) (pk i64)) -> IntOrdTree
-    (match tr
-      (IntOrdEmpty (IntOrdLeaf 1 (kv-single k pk)))
-      ((IntOrdLeaf sz kv)
-        (if (not (valid-leaf? sz kv))
-          (error "db.btree: invalid IntOrdLeaf node")
-          (let* ((last2 (fxshl (fx- sz 1) 1)) (lk (i64-vec-ref kv last2))
-                 (idx (if (or (fx> k lk) (and (fx= k lk) (fx> pk (i64-vec-ref kv (fx+ last2 1)))))
-                        sz
-                        (leaf-lower-bound kv k pk 0 sz))))
-            (cond
-              ((and (fx< idx sz)
-                    (fx= (i64-vec-ref kv (fxshl idx 1)) k)
-                    (fx= (i64-vec-ref kv (fx+ (fxshl idx 1) 1)) pk))
-               tr)
-              ((fx< sz 32) (IntOrdLeaf (fx+ sz 1) (kv-insert kv sz idx k pk)))
-              (t
-               (match (leaf-insert-split kv sz idx k pk)
-                 ((IOInsSplit l sk sp r) (make-root-node l sk sp r))
-                 ((IOInsOk t1) t1)))))))
-      (_ (match (iord-ins-rec tr k pk) ((IOInsOk t1) t1) ((IOInsSplit l sk sp r) (make-root-node l sk sp r))))))
+    (bind (l sk sp r) (iord-ins-rec tr k pk)
+      (match r (IntOrdEmpty l) (_ (make-root-node l sk sp r)))))
 
   ;; Return local entry or child count of a B+Tree node for underflow checks.
   (def- iord-node-cnt ((tr IntOrdTree)) -> i64
@@ -721,90 +643,71 @@
   ;; Rebalance an underfull leaf child at idx via borrow-left, borrow-right, or merge.
   (def- fix-leaf-underflow ((sz2 i64) (n i64) (sep i64-vec) (kids (vec IntOrdTree))
                             (idx i64) (csz i64) (ckv i64-vec)) -> IntOrdTree
-    (cond
-      ((and (fx> idx 0) (fx> (iord-node-cnt (vec-ref kids (fx- idx 1))) 16))
-       (match (vec-ref kids (fx- idx 1))
-         ((IntOrdLeaf lsz lkv)
-          (let* ((l2 (fxshl (fx- lsz 1) 1)) (lk (i64-vec-ref lkv l2)) (lp (i64-vec-ref lkv (fx+ l2 1)))
-                 (left2 (IntOrdLeaf (fx- lsz 1) (kv-slice lkv 0 (fx- lsz 1))))
-                 (ch2 (IntOrdLeaf (fx+ csz 1) (kv-insert ckv csz 0 lk lp))) (sep2 (kv-set-pair sep (fx- idx 1) lk lp))
-                 (kids2 (vec-set (vec-set kids (fx- idx 1) left2) idx ch2)))
-            (IntOrdNode sz2 n sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdLeaf csz ckv))))))
-      ((and (fx< (fx+ idx 1) n) (fx> (iord-node-cnt (vec-ref kids (fx+ idx 1))) 16))
-       (match (vec-ref kids (fx+ idx 1))
-         ((IntOrdLeaf rsz rkv)
-          (let* ((rk (i64-vec-ref rkv 0)) (rp (i64-vec-ref rkv 1))
-                 (ch2 (IntOrdLeaf (fx+ csz 1) (kv-insert ckv csz csz rk rp)))
-                 (right2 (IntOrdLeaf (fx- rsz 1) (kv-slice rkv 1 (fx- rsz 1))))
-                 (sep2 (kv-set-pair sep idx (i64-vec-ref rkv 2) (i64-vec-ref rkv 3)))
-                 (kids2 (vec-set (vec-set kids idx ch2) (fx+ idx 1) right2)))
-            (IntOrdNode sz2 n sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdLeaf csz ckv))))))
-      ((fx> idx 0)
-       (match (vec-ref kids (fx- idx 1))
-         ((IntOrdLeaf lsz lkv)
-          (let* ((merged (IntOrdLeaf (fx+ lsz csz) (kv-concat lkv lsz ckv csz)))
-                 (sep2 (kv-remove sep (fx- n 1) (fx- idx 1))) (kids2 (kids-merge-at kids n (fx- idx 1) merged)))
-            (IntOrdNode sz2 (fx- n 1) sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdLeaf csz ckv))))))
-      (t
-       (match (vec-ref kids 1)
-         ((IntOrdLeaf rsz rkv)
-          (let* ((merged (IntOrdLeaf (fx+ csz rsz) (kv-concat ckv csz rkv rsz))) (sep2 (kv-remove sep (fx- n 1) 0))
-                 (kids2 (kids-merge-at kids n 0 merged)))
-            (IntOrdNode sz2 (fx- n 1) sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdLeaf csz ckv))))))))
+    (let ((res
+           (cond
+             ((and (fx> idx 0) (fx> (iord-node-cnt (vec-ref kids (fx- idx 1))) 16))
+              (match (vec-ref kids (fx- idx 1))
+                ((IntOrdLeaf lsz lkv)
+                 (let* ((l2 (fxshl (fx- lsz 1) 1)) (lk (i64-vec-ref lkv l2)) (lp (i64-vec-ref lkv (fx+ l2 1))))
+                   (IntOrdNode sz2 n (kv-set-pair sep (fx- idx 1) lk lp)
+                     (vec-set (vec-set kids (fx- idx 1) (IntOrdLeaf (fx- lsz 1) (kv-slice lkv 0 (fx- lsz 1))))
+                              idx (IntOrdLeaf (fx+ csz 1) (kv-insert ckv csz 0 lk lp))))))
+                (_ (IntOrdEmpty))))
+             ((and (fx< (fx+ idx 1) n) (fx> (iord-node-cnt (vec-ref kids (fx+ idx 1))) 16))
+              (match (vec-ref kids (fx+ idx 1))
+                ((IntOrdLeaf rsz rkv)
+                 (IntOrdNode sz2 n (kv-set-pair sep idx (i64-vec-ref rkv 2) (i64-vec-ref rkv 3))
+                   (vec-set (vec-set kids idx (IntOrdLeaf (fx+ csz 1) (kv-insert ckv csz csz (i64-vec-ref rkv 0) (i64-vec-ref rkv 1))))
+                            (fx+ idx 1) (IntOrdLeaf (fx- rsz 1) (kv-slice rkv 1 (fx- rsz 1))))))
+                (_ (IntOrdEmpty))))
+             (t
+              (let ((li (if (fx> idx 0) (fx- idx 1) 0)))
+                (match (vec-ref kids (if (fx> idx 0) li 1))
+                  ((IntOrdLeaf ssz skv)
+                   (let ((merged (if (fx> idx 0) (IntOrdLeaf (fx+ ssz csz) (kv-concat skv ssz ckv csz))
+                                                 (IntOrdLeaf (fx+ csz ssz) (kv-concat ckv csz skv ssz)))))
+                     (IntOrdNode sz2 (fx- n 1) (kv-remove sep (fx- n 1) li) (kids-merge-at kids n li merged))))
+                  (_ (IntOrdEmpty))))))))
+      (match res (IntOrdEmpty (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdLeaf csz ckv)))) (_ res))))
 
   ;; Rebalance an underfull internal child at idx via borrow-left, borrow-right, or merge.
   (def- fix-node-underflow ((sz2 i64) (n i64) (sep i64-vec) (kids (vec IntOrdTree))
                             (idx i64) (csz i64) (cn i64) (csep i64-vec) (ckids (vec IntOrdTree))) -> IntOrdTree
-    (cond
-      ((and (fx> idx 0) (fx> (iord-node-cnt (vec-ref kids (fx- idx 1))) 16))
-       (match (vec-ref kids (fx- idx 1))
-         ((IntOrdNode lsz ln lsep lkids)
-          (let* ((p2 (fxshl (fx- idx 1) 1)) (psk (i64-vec-ref sep p2)) (psp (i64-vec-ref sep (fx+ p2 1)))
-                 (mv-kid (vec-ref lkids (fx- ln 1))) (mv-sz (iord-size mv-kid)) (ls2 (fxshl (fx- ln 2) 1))
-                 (lsk (i64-vec-ref lsep ls2)) (lsp (i64-vec-ref lsep (fx+ ls2 1)))
-                 (left2 (IntOrdNode (fx- lsz mv-sz) (fx- ln 1) (kv-slice lsep 0 (fx- ln 2))
-                                    (vec-set lkids (fx- ln 1) (IntOrdEmpty))))
-                 (ch2 (IntOrdNode (fx+ csz mv-sz) (fx+ cn 1) (kv-insert csep (fx- cn 1) 0 psk psp)
-                                  (kids-prepend mv-kid ckids cn)))
-                 (sep2 (kv-set-pair sep (fx- idx 1) lsk lsp))
-                 (kids2 (vec-set (vec-set kids (fx- idx 1) left2) idx ch2)))
-            (IntOrdNode sz2 n sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdNode csz cn csep ckids))))))
-      ((and (fx< (fx+ idx 1) n) (fx> (iord-node-cnt (vec-ref kids (fx+ idx 1))) 16))
-       (match (vec-ref kids (fx+ idx 1))
-         ((IntOrdNode rsz rn rsep rkids)
-          (let* ((p2 (fxshl idx 1)) (psk (i64-vec-ref sep p2)) (psp (i64-vec-ref sep (fx+ p2 1)))
-                 (mv-kid (vec-ref rkids 0)) (mv-sz (iord-size mv-kid)) (rsk (i64-vec-ref rsep 0))
-                 (rsp (i64-vec-ref rsep 1))
-                 (ch2 (IntOrdNode (fx+ csz mv-sz) (fx+ cn 1) (kv-insert csep (fx- cn 1) (fx- cn 1) psk psp)
-                                  (vec-set ckids cn mv-kid)))
-                 (right2 (IntOrdNode (fx- rsz mv-sz) (fx- rn 1) (kv-slice rsep 1 (fx- rn 2))
-                                     (kids-drop-first rkids rn)))
-                 (sep2 (kv-set-pair sep idx rsk rsp)) (kids2 (vec-set (vec-set kids idx ch2) (fx+ idx 1) right2)))
-            (IntOrdNode sz2 n sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdNode csz cn csep ckids))))))
-      ((fx> idx 0)
-       (match (vec-ref kids (fx- idx 1))
-         ((IntOrdNode lsz ln lsep lkids)
-          (let* ((p2 (fxshl (fx- idx 1) 1)) (psk (i64-vec-ref sep p2)) (psp (i64-vec-ref sep (fx+ p2 1)))
-                 (m-sep (kv-concat-sep lsep (fx- ln 1) psk psp csep (fx- cn 1)))
-                 (m-kids (kids-concat lkids ln ckids cn)) (merged (IntOrdNode (fx+ lsz csz) (fx+ ln cn) m-sep m-kids))
-                 (sep2 (kv-remove sep (fx- n 1) (fx- idx 1))) (kids2 (kids-merge-at kids n (fx- idx 1) merged)))
-            (IntOrdNode sz2 (fx- n 1) sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdNode csz cn csep ckids))))))
-      (t
-       (match (vec-ref kids 1)
-         ((IntOrdNode rsz rn rsep rkids)
-          (let* ((psk (i64-vec-ref sep 0)) (psp (i64-vec-ref sep 1))
-                 (m-sep (kv-concat-sep csep (fx- cn 1) psk psp rsep (fx- rn 1)))
-                 (m-kids (kids-concat ckids cn rkids rn)) (merged (IntOrdNode (fx+ csz rsz) (fx+ cn rn) m-sep m-kids))
-                 (sep2 (kv-remove sep (fx- n 1) 0)) (kids2 (kids-merge-at kids n 0 merged)))
-            (IntOrdNode sz2 (fx- n 1) sep2 kids2)))
-         (_ (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdNode csz cn csep ckids))))))))
+    (let ((res
+           (cond
+             ((and (fx> idx 0) (fx> (iord-node-cnt (vec-ref kids (fx- idx 1))) 16))
+              (match (vec-ref kids (fx- idx 1))
+                ((IntOrdNode lsz ln lsep lkids)
+                 (let* ((p2 (fxshl (fx- idx 1) 1)) (mv-kid (vec-ref lkids (fx- ln 1))) (mv-sz (iord-size mv-kid))
+                        (ls2 (fxshl (fx- ln 2) 1)))
+                   (IntOrdNode sz2 n (kv-set-pair sep (fx- idx 1) (i64-vec-ref lsep ls2) (i64-vec-ref lsep (fx+ ls2 1)))
+                     (vec-set (vec-set kids (fx- idx 1) (IntOrdNode (fx- lsz mv-sz) (fx- ln 1) (kv-slice lsep 0 (fx- ln 2))
+                                                                    (vec-set lkids (fx- ln 1) (IntOrdEmpty))))
+                              idx (IntOrdNode (fx+ csz mv-sz) (fx+ cn 1) (kv-insert csep (fx- cn 1) 0 (i64-vec-ref sep p2) (i64-vec-ref sep (fx+ p2 1)))
+                                              (kids-prepend mv-kid ckids cn))))))
+                (_ (IntOrdEmpty))))
+             ((and (fx< (fx+ idx 1) n) (fx> (iord-node-cnt (vec-ref kids (fx+ idx 1))) 16))
+              (match (vec-ref kids (fx+ idx 1))
+                ((IntOrdNode rsz rn rsep rkids)
+                 (let* ((p2 (fxshl idx 1)) (mv-kid (vec-ref rkids 0)) (mv-sz (iord-size mv-kid)))
+                   (IntOrdNode sz2 n (kv-set-pair sep idx (i64-vec-ref rsep 0) (i64-vec-ref rsep 1))
+                     (vec-set (vec-set kids idx (IntOrdNode (fx+ csz mv-sz) (fx+ cn 1)
+                                                            (kv-insert csep (fx- cn 1) (fx- cn 1) (i64-vec-ref sep p2) (i64-vec-ref sep (fx+ p2 1)))
+                                                            (vec-set ckids cn mv-kid)))
+                              (fx+ idx 1) (IntOrdNode (fx- rsz mv-sz) (fx- rn 1) (kv-slice rsep 1 (fx- rn 2)) (kids-drop-first rkids rn))))))
+                (_ (IntOrdEmpty))))
+             (t
+              (let* ((left? (fx> idx 0)) (li (if left? (fx- idx 1) 0)) (p2 (fxshl li 1))
+                     (psk (i64-vec-ref sep p2)) (psp (i64-vec-ref sep (fx+ p2 1))))
+                (match (vec-ref kids (if left? li 1))
+                  ((IntOrdNode ssz sn ssep skids)
+                   (let* ((m-sep (if left? (kv-concat-sep ssep (fx- sn 1) psk psp csep (fx- cn 1))
+                                           (kv-concat-sep csep (fx- cn 1) psk psp ssep (fx- sn 1))))
+                          (m-kids (if left? (kids-concat skids sn ckids cn) (kids-concat ckids cn skids sn))))
+                     (IntOrdNode sz2 (fx- n 1) (kv-remove sep (fx- n 1) li)
+                       (kids-merge-at kids n li (IntOrdNode (fx+ ssz csz) (fx+ sn cn) m-sep m-kids)))))
+                  (_ (IntOrdEmpty))))))))
+      (match res (IntOrdEmpty (IntOrdNode sz2 n sep (vec-set kids idx (IntOrdNode csz cn csep ckids)))) (_ res))))
 
   ;; Recursive B+Tree deletion returning an updated subtree (may underflow at root).
   (def- iord-del-rec ((tr IntOrdTree) (k i64) (pk i64)) -> IntOrdTree
@@ -813,10 +716,8 @@
       ((IntOrdLeaf sz kv)
        (if (not (valid-leaf? sz kv))
          (error "db.btree: invalid IntOrdLeaf node")
-         (let ((idx (leaf-lower-bound kv k pk 0 sz)))
-           (if (and (fx< idx sz)
-                    (fx= (i64-vec-ref kv (fxshl idx 1)) k)
-                    (fx= (i64-vec-ref kv (fx+ (fxshl idx 1) 1)) pk))
+         (let* ((idx (leaf-lower-bound kv k pk 0 sz)) (i2 (fxshl idx 1)))
+           (if (and (fx< idx sz) (fx= (i64-vec-ref kv i2) k) (fx= (i64-vec-ref kv (fx+ i2 1)) pk))
              (if (fx= sz 1) (IntOrdEmpty) (IntOrdLeaf (fx- sz 1) (kv-remove kv sz idx)))
              tr))))
       ((IntOrdNode sz n sep kids)
@@ -824,7 +725,7 @@
          (error "db.btree: invalid IntOrdNode node")
          (let* ((idx (sep-child-idx sep k pk 0 (fx- n 1))) (old-ch (vec-ref kids idx))
                 (new-ch (iord-del-rec old-ch k pk)))
-           (if (fx= (iord-size new-ch) (iord-size old-ch))
+           (if (eq new-ch old-ch)
              tr
              (let ((sz2 (fx- sz 1)))
                (if (fx>= (iord-node-cnt new-ch) 16)
@@ -902,37 +803,35 @@
       (let* ((mid (fxshr (fx+ lo hi) 1)) (mk (i64-vec-ref kv (fxshl mid 1))))
         (if (fx<= mk target) (kv-upper-bound-key kv target (fx+ mid 1) hi) (kv-upper-bound-key kv target lo mid)))))
 
-  ;; Scan leaf kv downward from i while rem > 0 and key >= lo, collecting PKs onto acc.
-  (def- leaf-range-desc ((kv i64-vec) (lo i64) (i i64) (rem i64) (acc (list i64)))
-      -> (pair i64 (list i64))
-    (if (or (fx<= rem 0) (fx< i 0))
-      (cons rem acc)
-      (let* ((i2 (fxshl i 1)) (k (i64-vec-ref kv i2)))
-        (if (fx< k lo)
-          (cons rem acc)
-          (leaf-range-desc kv lo (fx- i 1) (fx- rem 1) (cons (i64-vec-ref kv (fx+ i2 1)) acc))))))
+  ;; Scan leaf kv downward from word offset i2 while rem > 0 and key >= lo, collecting PKs onto acc.
+  (def- leaf-range-desc ((kv i64-vec) (lo i64) (i2 i64) (rem i64) (acc (list i64))) -> (values i64 (list i64))
+    (cond
+      ((or (fx<= rem 0) (fx< i2 0)) (values rem acc))
+      ((fx< (i64-vec-ref kv i2) lo) (values rem acc))
+      (t
+       (leaf-range-desc kv lo (fx- i2 2) (fx- rem 1) (cons (i64-vec-ref kv (fx+ i2 1)) acc)))))
 
   ;; Walk internal node children from j downward collecting [lo, hi] entries up to rem.
   (def- node-range-desc ((sep i64-vec) (kids (vec IntOrdTree)) (n i64) (j i64)
-                         (lo i64) (hi i64) (rem i64) (acc (list i64))) -> (pair i64 (list i64))
+                         (lo i64) (hi i64) (rem i64) (acc (list i64))) -> (values i64 (list i64))
     (cond
-      ((or (fx<= rem 0) (fx< j 0)) (cons rem acc))
-      ((and (fx< j (fx- n 1)) (fx< (i64-vec-ref sep (fxshl j 1)) lo)) (cons rem acc))
+      ((or (fx<= rem 0) (fx< j 0)) (values rem acc))
+      ((and (fx< j (fx- n 1)) (fx< (i64-vec-ref sep (fxshl j 1)) lo)) (values rem acc))
       (t
-       (let ((st (iord-range-desc-walk (vec-ref kids j) lo hi rem acc)))
-         (node-range-desc sep kids n (fx- j 1) lo hi (car st) (cdr st))))))
+       (bind (rem1 acc1) (iord-range-desc-walk (vec-ref kids j) lo hi rem acc)
+         (node-range-desc sep kids n (fx- j 1) lo hi rem1 acc1)))))
 
   ;; Walk descending [lo, hi] range on IntOrdTree using unboxed packed B+Tree binary search.
   (def- iord-range-desc-walk ((tr IntOrdTree) (lo i64) (hi i64) (rem i64) (acc (list i64)))
-      -> (pair i64 (list i64))
+      -> (values i64 (list i64))
     (if (fx<= rem 0)
-      (cons 0 acc)
+      (values 0 acc)
       (match tr
-        (IntOrdEmpty (cons rem acc))
+        (IntOrdEmpty (values rem acc))
         ((IntOrdLeaf sz kv)
          (if (not (valid-leaf? sz kv))
            (error "db.btree: invalid IntOrdLeaf node")
-           (let ((ub (kv-upper-bound-key kv hi 0 sz))) (leaf-range-desc kv lo (fx- ub 1) rem acc))))
+           (let ((ub (kv-upper-bound-key kv hi 0 sz))) (leaf-range-desc kv lo (fxshl (fx- ub 1) 1) rem acc))))
         ((IntOrdNode _ n sep kids)
          (if (not (valid-node? n sep kids))
            (error "db.btree: invalid IntOrdNode node")
@@ -941,4 +840,5 @@
 
   ;; Return up to limit PKs with lo <= key <= hi in descending (key, pk) order.
   (def iord-range-desc ((tr IntOrdTree) (lo i64) (hi i64) (limit i64)) -> (list i64)
-    (if (or (fx<= limit 0) (fx< hi lo)) nil (reverse (cdr (iord-range-desc-walk tr lo hi limit nil))))))
+    (if (or (fx<= limit 0) (fx< hi lo)) nil
+      (bind (_ acc) (iord-range-desc-walk tr lo hi limit nil) (reverse acc)))))
