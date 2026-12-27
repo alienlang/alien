@@ -40,27 +40,36 @@
 
 ;; ---- AEAD ----
 
-;; Encrypt with suite 0 (AES-128-GCM), 1 (AES-256-GCM), or 2 (ChaCha20-Poly1305).
+;; Encrypt with suite 0 (AES-128-GCM), 1 (AES-256-GCM), or 2 (ChaCha20-Poly1305). An AES key holds a secret
+;; slot, and the table of those is finite, so each key is wiped as soon as its one operation is done.
 (def- seal ((suite i64) (key str) (nonce str) (aad str) (pt str)) -> str
   (cond
-    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (ok (c/aes128-gcm-key-seal k nonce aad pt))) ((res/Err e) (cat "error: " e))))
-    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (ok (c/aes256-gcm-key-seal k nonce aad pt))) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (let ((r (ok (c/aes128-gcm-key-seal k nonce aad pt)))) (c/aes128-gcm-key-wipe! k) r)) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (let ((r (ok (c/aes256-gcm-key-seal k nonce aad pt)))) (c/aes256-gcm-key-wipe! k) r)) ((res/Err e) (cat "error: " e))))
     (t (ok (c/chacha20-poly1305-seal key nonce aad pt)))))
 
 ;; Decrypt with the same suites; "error: ..." when the tag is wrong.
 (def- open ((suite i64) (key str) (nonce str) (aad str) (ct str)) -> str
   (cond
-    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (ok (c/aes128-gcm-key-open k nonce aad ct))) ((res/Err e) (cat "error: " e))))
-    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (ok (c/aes256-gcm-key-open k nonce aad ct))) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 0) (match (c/aes128-gcm-key-new key) ((res/Ok k) (let ((r (ok (c/aes128-gcm-key-open k nonce aad ct)))) (c/aes128-gcm-key-wipe! k) r)) ((res/Err e) (cat "error: " e))))
+    ((fx= suite 1) (match (c/aes256-gcm-key-new key) ((res/Ok k) (let ((r (ok (c/aes256-gcm-key-open k nonce aad ct)))) (c/aes256-gcm-key-wipe! k) r)) ((res/Err e) (cat "error: " e))))
     (t (ok (c/chacha20-poly1305-open key nonce aad ct)))))
 
-;; Ciphertext in hex, or a complaint when it does not decrypt or a changed tag is accepted.
+;; Ciphertext in hex, or a complaint when it does not decrypt or a changed input is accepted. Every part that
+;; the tag covers gets flipped in turn, because a target that ignored the additional data, say, would still
+;; decrypt its own output and still refuse a bad tag.
 (def- aead ((suite i64) (key str) (nonce str) (aad str) (pt str)) -> str
   (let ((ct (seal suite key nonce aad pt)))
     (cond
       ((complaint ct) ct)
       ((not (equal (open suite key nonce aad ct) pt)) "error: does not decrypt")
       ((not (complaint (open suite key nonce aad (flip ct (fx- (len ct) 1))))) "error: accepts a bad tag")
+      ((and (fx> (len pt) 0) (not (complaint (open suite key nonce aad (flip ct 0))))) "error: accepts changed ciphertext")
+      ((and (fx> (len aad) 0) (not (complaint (open suite key nonce (flip aad 0) ct)))) "error: accepts changed additional data")
+      ((and (fx= (len aad) 0) (not (complaint (open suite key nonce "x" ct)))) "error: accepts additional data it never had")
+      ((not (complaint (open suite key (flip nonce 0) aad ct))) "error: accepts another nonce")
+      ((not (complaint (open suite (flip key 0) nonce aad ct))) "error: accepts another key")
+      ((not (complaint (open suite key nonce aad (sub ct 0 15)))) "error: accepts a short tag")
       (t (c/hex-encode ct)))))
 
 ;; ---- Digests over many sizes ----

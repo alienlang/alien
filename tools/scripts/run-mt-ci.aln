@@ -99,7 +99,8 @@
 
 ;; Ordered list of slowest known multi-target suites (longest first).
 (def- heavy-names () -> (list str)
-  (list "win64_search_peg_time_parity_test.aln"
+  (list "win64_crypto_tls_parity_test.aln"
+        "win64_search_peg_time_parity_test.aln"
         "win64_num_stats_sci_parity_test.aln"
         "win64_data_text_parity_test.aln"
         "leaf_cabi_test.aln"

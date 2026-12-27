@@ -1,0 +1,167 @@
+;;; tests/multi_target/fixtures/win64_crypto_tls_parity/sansio.aln -- a TLS 1.3 handshake with no socket
+;;; The live TLS program beside this one cannot compare wire bytes, because a real handshake draws its
+;;; own random numbers and each side picks its own keys. Here every seed and the clock are fixed, so the
+;;; ClientHello, the whole server flight, the client Finished, and each encrypted record have one right
+;;; answer, and the parity test makes Linux and Win64 agree on all of them. Long messages print as a
+;;; length and a digest, records in full.
+;;; Six sessions run, which is not every pairing of three cipher suites with three key exchanges:
+;;; AES-128-GCM and ChaCha20-Poly1305 each run with classic X25519 only and with X25519MLKEM768 only,
+;;; while AES-256-GCM runs with classic X25519 only and with both offered, hybrid first. The server
+;;; record that ends a session has a flipped tag byte, and separate handshakes carry a flipped flight
+;;; byte, a wrong pin, an expired certificate interval, and a name that the certificate does not cover.
+;;; No secret here is real: the seeds are labels hashed in this file, and the certificate belongs to
+;;; one of them.
+
+(import acr_tls_crypto :as tc)
+(import acr_tls_pqc :as pqc)
+(import acr_tls_sansio_core :as core)
+(import crypto :as c)
+(import result :as res)
+(import x509 :as x509)
+(import x509_ext :as xext)
+
+;; s with the lowest bit of byte i flipped.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; n bytes that depend on the seed, so records cross block boundaries at awkward places.
+(def- pattern ((n i64) (seed i64)) -> str (pattern-loop 0 n seed (strbuf-new n)))
+(def- pattern-loop ((i i64) (n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (pattern-loop (fx+ i 1) n (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)
+      (strbuf-push-byte! sb (fxand (fxshr x 16) 255)))))
+
+;; A long message as its length and digest, which still changes if any byte of it does.
+(def- seen ((s str)) -> str (cat (str (len s)) ":" (c/sha256-hex s)))
+
+;; Print one line and count it: 0 when good, else 1.
+(def- say ((label str) (good bool) (value str)) -> i64 !io
+  (progn (print (cat (if good "ok " "FAIL ") label "=" value)) (if good 0 1)))
+
+;; The fixed server identity: a self-signed Ed25519 certificate for peer.lan, and the pin of its key.
+(def- cert ((seed str)) -> (pair str str)
+  (let* ((pub (res/ok-val (c/ed25519-public-key seed)))
+         (spec (x509/make-certbuildspec 7 (list (cons "CN" "peer.lan")) (list (cons "CN" "peer.lan"))
+                 1700000000 1700000500 t nil 0 (fxor (xext/ku-digital-signature) (xext/ku-key-cert-sign))
+                 (list (xext/oid-eku-server-auth)) (list "peer.lan") nil nil nil nil nil nil nil))
+         (der (res/ok-val (x509/x509-build-self-signed spec (x509/PrivEd25519 seed pub)))))
+    (cons der (res/ok-val (core/sansio-x509-pubkey-pin (xext/PkEd25519 pub))))))
+
+;; The client configuration for one key exchange policy, pinned to the fixed certificate.
+(def- config ((kex i64) (pin str)) -> core/SansIoCfg
+  (core/make-sansiocfg 3 kex "peer.lan" "h2" nil (list pin) 100))
+
+;; One record sealed the way the server would seal it, from the traffic secret the flight builder
+;; returned. The type is the inner content type, and the header is the authenticated data.
+(def- peer-seal ((cipher i64) (secret str) (seq i64) (ict i64) (body str)) -> str
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher secret))) (iv (tc/tls-traffic-iv cipher secret))
+         (inner (cat body (bytes-byte ict)))
+         (aad (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (tc/bytes-u16-be (fx+ (len inner) 16))))
+         (ct (pqc/tls-slot-seal cipher ks (core/sansio-tls-nonce iv seq) aad inner)) (_w (secret-slot-wipe! ks)))
+    (cat aad ct)))
+
+;; One client record opened the way the server would open it, or nil when it does not authenticate.
+(def- peer-open ((cipher i64) (secret str) (seq i64) (rec str)) -> (? str)
+  (let* ((ks (pqc/tls-slot-from-key (tc/tls-traffic-key cipher secret))) (iv (tc/tls-traffic-iv cipher secret))
+         (inner (pqc/tls-slot-open cipher ks (core/sansio-tls-nonce iv seq) (sub rec 0 5) (sub rec 5 (len rec))))
+         (_w (secret-slot-wipe! ks)))
+    inner))
+
+;; The context and wire bytes of a step that must succeed.
+(def- must ((step core/SansIoStep) (what str)) -> (pair core/SansIoCoreCtx str)
+  (match step ((core/SansStepOk ctx out _ev) (cons ctx out)) (_ (error (cat "step failed: " what)))))
+
+;; The code of a step that must be refused, or a complaint naming what happened instead.
+(def- refused ((step core/SansIoStep)) -> str
+  (match step ((core/SansStepFatal _id code) code) ((core/SansStepDone _c _o _p) "done")
+    ((core/SansStepOk _c _o _e) "accepted") ((core/SansStepRetry _c code) (cat "retry " code))))
+
+;; The interval every live handshake is judged in, inside the life of the certificate.
+(def- feed ((ctx core/SansIoCoreCtx) (cfg core/SansIoCfg) (flight str)) -> core/SansIoStep
+  (core/sansio-on-hs-record ctx cfg flight 3 1700000100000 1700000200000 4096))
+
+;; One whole session. The client seals a request that the server secret must open, the server answers,
+;; the client updates its keys and seals again, the server updates its own and answers again, and a
+;; record with a flipped tag ends it. Every wire byte is printed, so sequence numbers, nonces, traffic
+;; secrets, and both key generations all have to match across targets.
+(def- session ((label str) (cipher i64) (kex i64) (cp (pair str str)) (ed str)) -> i64 !io
+  (let* ((cfg (config kex (cdr cp)))
+         (i0 (res/ok-val (core/sansio-init-ch cfg (c/sha256 (cat "client " label)) 4096)))
+         (fl (res/ok-val (core/sansio-build-server-flight (cdr i0) cipher "h2" (list (car cp)) ed
+                           (c/sha256 (cat "server " label)))))
+         (s-ap (car (cdr fl))) (c-ap (cdr (cdr fl))) (hl (tc/tls-cipher-hash-len cipher)))
+    (match (feed (car i0) cfg (car fl))
+      ((core/SansStepDone ctx0 fin peer)
+       (let* ((req (pattern 301 (fx+ cipher kex))) (a (must (core/sansio-seal-app ctx0 req 4096) "request"))
+              (resp (pattern 257 (fx+ cipher 9))) (srec (peer-seal cipher s-ap 0 23 resp))
+              (b (must (core/sansio-open-app (car a) srec 4096) "response"))
+              (ku (must (core/sansio-seal-key-update (car b) t 4096) "client key update"))
+              (c-ap2 (tc/hkdf-expand-label-h hl c-ap "traffic upd" "" hl))
+              (req2 (pattern 64 (fx+ kex 3))) (d (must (core/sansio-seal-app (car ku) req2 4096) "second request"))
+              (sku (peer-seal cipher s-ap 1 22 (cat (bytes-byte 24) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 0))))
+              (e (must (core/sansio-open-app (car d) sku 4096) "server key update"))
+              (s-ap2 (tc/hkdf-expand-label-h hl s-ap "traffic upd" "" hl))
+              (resp2 (pattern 129 (fx+ cipher 5))) (srec2 (peer-seal cipher s-ap2 0 23 resp2))
+              (f (must (core/sansio-open-app (car e) srec2 4096) "second response"))
+              (sealed (peer-seal cipher s-ap2 1 23 "never")) (bad (flip sealed (fx- (len sealed) 1)))
+              (code (refused (core/sansio-open-app (car f) bad 4096)))
+              (hybrid (core/sansiopeerinfo-kex-hybrid peer)))
+         (fx+ (say (cat label " handshake")
+                (and (equal (core/sansiopeerinfo-alpn peer) "h2") (fx= (core/sansiopeerinfo-cert-count peer) 1)
+                     (core/sansiopeerinfo-pin-ok peer) (core/sansiopeerinfo-san-ok peer)
+                     (eq hybrid (not (fx= kex 2))) (equal (core/sansiocorectx-hs-state ctx0) ""))
+                (cat (seen (cdr i0)) "/" (seen (car fl)) "/" (seen fin) "/" (str hybrid) "/"
+                     (str (core/sansiopeerinfo-aead-limit peer)) "/" (seen (core/sansiopeerinfo-leaf-pubkey peer))))
+           (fx+ (say (cat label " client records")
+                  (and (equal (peer-open cipher c-ap 0 (cdr a)) (cat req (bytes-byte 23)))
+                       (not (null (peer-open cipher c-ap 1 (cdr ku))))
+                       (equal (peer-open cipher c-ap2 0 (cdr d)) (cat req2 (bytes-byte 23)))
+                       ;; The same record under the old generation, or at the wrong sequence, must not open.
+                       (null (peer-open cipher c-ap 2 (cdr d))) (null (peer-open cipher c-ap 1 (cdr a))))
+                  (cat (c/hex-encode (cdr a)) "/" (c/hex-encode (cdr ku)) "/" (c/hex-encode (cdr d))))
+             (say (cat label " server records")
+               (and (equal (cdr b) resp) (equal (cdr f) resp2) (equal code "ERR_TLS_BAD_RECORD_MAC"))
+               (cat (c/hex-encode srec) "/" (c/hex-encode sku) "/" (c/hex-encode srec2) "/" code))))))
+      (step (say (cat label " handshake") nil (refused step))))))
+
+;; Handshakes that must not complete: a flipped byte in the encrypted flight and a pin for another key,
+;; then, in certificate-authority mode where the clock and the name count, an interval after the certificate
+;; ends and a name it does not cover. A valid authority-mode handshake goes first, so a refusal cannot come
+;; from that mode simply being broken. Each case is a fresh client, because a fatal step wipes its context.
+(def- refusals ((cp (pair str str)) (ed str)) -> i64 !io
+  (let* ((cipher (core/SANSIO-CS-AES256-GCM)) (cfg (config 2 (cdr cp)))
+         (ca (lambda ((name str)) -> core/SansIoCfg (core/make-sansiocfg 1 2 name "h2" (list (car cp)) nil 100)))
+         (mk (lambda ((tag str) (c2 core/SansIoCfg)) -> (pair core/SansIoCoreCtx str)
+               (let* ((i0 (res/ok-val (core/sansio-init-ch c2 (c/sha256 (cat "refused " tag)) 4096)))
+                      (fl (res/ok-val (core/sansio-build-server-flight (cdr i0) cipher "h2" (list (car cp)) ed
+                                        (c/sha256 (cat "refused server " tag))))))
+                 (cons (car i0) (car fl)))))
+         (good (mk "authority" (ca "peer.lan")))
+         (done (match (feed (car good) (ca "peer.lan") (cdr good))
+                 ((core/SansStepDone ctx fin peer)
+                  (progn (core/sansio-scrub-ctx! ctx)
+                    (cat (seen (cdr good)) "/" (seen fin) "/" (str (core/sansiopeerinfo-chain-ok peer)))))
+                 (step (refused step))))
+         (a (mk "tamper" cfg)) (b (mk "pin" (config 2 (c/sha256 "another key"))))
+         (d (mk "late" (ca "peer.lan"))) (e (mk "name" (ca "other.lan")))
+         (codes (list (refused (feed (car a) cfg (flip (cdr a) (fx- (len (cdr a)) 1))))
+                      (refused (feed (car b) (config 2 (c/sha256 "another key")) (cdr b)))
+                      (refused (core/sansio-on-hs-record (car d) (ca "peer.lan") (cdr d) 3 1700000900000 1700001000000 4096))
+                      (refused (feed (car e) (ca "other.lan") (cdr e))))))
+    (fx+ (say "authority handshake" (fx> (len done) 50) done)
+      (say "refused handshakes"
+        (equal codes (list "ERR_TLS_BAD_RECORD_MAC" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"))
+        (string-join codes "/")))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((ed (c/sha256 "sansio parity certificate")) (cp (cert ed))
+         (bad (fx+ (say "certificate" (fx> (len (car cp)) 200) (seen (car cp)))
+                (fx+ (session "aes128 classic" (core/SANSIO-CS-AES128-GCM) 2 cp ed)
+                  (fx+ (session "aes128 hybrid" (core/SANSIO-CS-AES128-GCM) 1 cp ed)
+                    (fx+ (session "aes256 classic" (core/SANSIO-CS-AES256-GCM) 2 cp ed)
+                      (fx+ (session "aes256 both" (core/SANSIO-CS-AES256-GCM) 0 cp ed)
+                        (fx+ (session "chacha classic" (core/SANSIO-CS-CHACHA20) 2 cp ed)
+                          (fx+ (session "chacha hybrid" (core/SANSIO-CS-CHACHA20) 1 cp ed) (refusals cp ed))))))))))
+    (print (cat "sansio: " (str bad) " failed"))
+    (print "complete")
+    (if (fx= bad 0) 0 1)))

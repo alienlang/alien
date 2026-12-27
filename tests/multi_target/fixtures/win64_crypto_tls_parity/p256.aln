@@ -1,0 +1,107 @@
+;;; tests/multi_target/fixtures/win64_crypto_tls_parity/p256.aln -- P-256 bytes that both targets must print
+;;; The curve suite that the parity test also runs reports only counts, so a wrong but self-consistent
+;;; point or signature could agree with itself on each target and still differ across them. This program
+;;; prints the bytes instead: RFC 6979 ECDSA, a published ECDH exchange, and chains in which each step
+;;; derives its keys from the step before. Tampered signatures, off-curve points, and bad scalars must be
+;;; refused with the same reasons. There are no secrets here; every key is published or hashed from a label.
+
+(import crypto :as c)
+(import crypto_p256 :as p)
+(import crypto_wl_ecc :as ecc)
+(import result :as res)
+
+;; The bytes of a hex constant.
+(def- hx ((s str)) -> str (res/ok-val (c/hex-decode s)))
+
+;; s with the lowest bit of byte i flipped.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; n copies of a byte.
+(def- rep ((b i64) (n i64)) -> str (rep-loop (strbuf-new n) b n))
+(def- rep-loop ((sb !strbuf) (b i64) (n i64)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; A scalar in range from a label: clearing most of the first byte keeps it under the group order,
+;; and setting one bit of it keeps it away from zero, whatever the hash gives.
+(def- scalar ((label str)) -> str
+  (let ((h (c/sha256 label))) (cat (bytes-byte (fxor (fxand (byte h 0) 63) 1)) (sub h 1 32))))
+
+;; Print one line and count it: 0 when good, else 1.
+(def- say ((label str) (good bool) (value str)) -> i64 !io
+  (progn (print (cat (if good "ok " "FAIL ") label "=" value)) (if good 0 1)))
+
+;; An error result as its reason, or a complaint when the call was accepted.
+(def- reason ((r (res/Result str str))) -> str
+  (match r ((res/Err e) e) ((res/Ok _v) "accepted")))
+
+;; RFC 6979 section A.2.5: the public key and both deterministic signatures, checked here against the
+;; published bytes so that both targets cannot pass by agreeing on a wrong answer.
+(def- rfc6979 () -> i64 !io
+  (let* ((d (hx "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"))
+         (pub (res/ok-val (p/p256-public-key d)))
+         (vk (res/ok-val (p/p256-verify-key pub)))
+         (s1 (res/ok-val (p/p256-sign d "sample"))) (s2 (res/ok-val (p/p256-sign d "test")))
+         (sig1 (cat (car s1) (cdr s1))) (sig2 (cat (car s2) (cdr s2)))
+         (want-pub (cat "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb6"
+                        "7903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"))
+         (want1 (cat "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716"
+                     "f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"))
+         (want2 (cat "f1abb023518351cd71d881567b1ea663ed3efcf6c5132b354f28d3b0b7d38367"
+                     "019f4113742a2b14bd25926b49c649155f267e60d3814b4c0cc84250e46f0083")))
+    (fx+ (say "rfc6979 public" (equal (c/hex-encode pub) want-pub) (c/hex-encode pub))
+      (fx+ (say "rfc6979 sample" (and (equal (c/hex-encode sig1) want1) (p/verify-p256 vk "sample" sig1)) (c/hex-encode sig1))
+        (fx+ (say "rfc6979 test" (and (equal (c/hex-encode sig2) want2) (p/verify-p256 vk "test" sig2)) (c/hex-encode sig2))
+          (say "rfc6979 refusals"
+            (and (not (p/verify-p256 vk "test" sig1)) (not (p/verify-p256 vk "sample" (flip sig1 0)))
+                 (not (p/verify-p256 vk "sample" (flip sig1 63))) (not (p/verify-p256 vk "samplf" sig1))
+                 (not (p/verify-p256 vk "sample" (sub sig1 0 63))))
+            "cross, tampered r, tampered s, tampered message, short"))))))
+
+;; One published ECDH exchange, both ways around. The two sides use different scalars, so agreement
+;; alone would be weak evidence; the shared secret is also checked against its published bytes.
+(def- published-ecdh () -> i64 !io
+  (let* ((a (hx "f790eac562b86cd3a7553a9ee8184f8274963380554412578335ef5a1ff97291"))
+         (b (hx "155a701df82d59af8cec28b6490e63d4818146d3bb7f5dea4a830877ccc13b08"))
+         (pa (res/ok-val (p/p256-public-key a)))
+         (pb (hx (cat "04924b40afb070553f2762be6b366fd0e272cb4ac10b4095bc48e23298fcc6c071"
+                      "138ba862b490b9c567676576275bae3c3529cc33d058374181fe2e36ca33112e")))
+         (s1 (res/ok-val (ecc/p256-ecdh a pb))) (s2 (res/ok-val (ecc/p256-ecdh b pa)))
+         (want "7eb05fb72d8a922c651f881922ecb75e6fb9cccf77e99ac4ca8d34c590f6c7eb"))
+    (fx+ (say "ecdh public" (ecc/p256-point-valid-p pa) (c/hex-encode pa))
+      (fx+ (say "ecdh shared" (and (equal (c/hex-encode s1) want) (equal s1 s2)) (c/hex-encode s1))
+        (fx+ (say "ecdh off curve" (equal (reason (ecc/p256-ecdh a (flip pb 64))) "crypto_wl_ecc: invalid P-256 point")
+               (reason (ecc/p256-ecdh a (flip pb 64))))
+          (fx+ (say "ecdh zero scalar" (equal (reason (ecc/p256-ecdh (rep 0 32) pb)) "crypto_wl_ecc: invalid P-256 scalar")
+                 (reason (ecc/p256-ecdh (rep 0 32) pb)))
+            (say "ecdh short point" (equal (reason (ecc/p256-ecdh a (sub pb 0 64))) "crypto_wl_ecc: invalid P-256 point")
+              (reason (ecc/p256-ecdh a (sub pb 0 64))))))))))
+
+;; Step k of a chain. Each step agrees a secret, derives the next signing key from it, signs a message
+;; that grows with k, and checks the low-S and DER forms as well as tampering. One line carries every
+;; byte that came out, so a difference anywhere in the chain changes the line and the steps after it.
+(def- chain-step ((k i64) (acc str)) -> (pair i64 str) !io
+  (let* ((a (scalar (cat "a" acc))) (b (scalar (cat "b" acc)))
+         (pa (res/ok-val (p/p256-public-key a))) (pb (res/ok-val (p/p256-public-key b)))
+         (s1 (res/ok-val (ecc/p256-ecdh a pb))) (s2 (res/ok-val (ecc/p256-ecdh b pa)))
+         (sk (res/ok-val (p/p256-sign-key (scalar (cat "sign" s1))))) (vk (p/p256-verify-key-of sk))
+         (msg (cat "step " (str k) " " (rep (fx+ 65 k) (fx* k 37))))
+         (sig (res/ok-val (p/sign-p256 sk msg))) (der (res/ok-val (p/sign-p256-der sk msg)))
+         (good (and (equal s1 s2) (fx= (len s1) 32) (p/verify-p256 vk msg sig) (p/verify-p256-der vk msg der)
+                    (not (p/verify-p256 vk (cat msg "!") sig)) (not (p/verify-p256 vk msg (flip sig 32)))
+                    (not (p/verify-p256-der vk msg (flip der (fx- (len der) 1))))
+                    (equal (p/p256-verify-key-bytes vk) (res/ok-val (p/p256-public-key (scalar (cat "sign" s1))))))))
+    (cons (say (cat "chain " (str k)) good
+            (cat (c/hex-encode pa) "/" (c/hex-encode s1) "/" (c/hex-encode sig) "/" (c/hex-encode der)))
+      (c/sha256 (cat acc s1 sig der)))))
+
+;; Steps k to 7, threading the digest of each step into the next.
+(def- chain ((k i64) (acc str) (bad i64)) -> i64 !io
+  (if (fx> k 7) bad
+    (let ((r (chain-step k acc))) (chain (fx+ k 1) (cdr r) (fx+ bad (car r))))))
+
+(def xa-cli-main () -> i64 !io
+  (let ((bad (fx+ (rfc6979) (fx+ (published-ecdh) (chain 0 "p256 parity" 0)))))
+    (print (cat "p256: " (str bad) " failed"))
+    (print "complete")
+    (if (fx= bad 0) 0 1)))
