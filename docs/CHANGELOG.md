@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- CPU PR1 operators: Conv1d now plans and runs as a one-row Conv2d, 1D padding as a one-row image, and all eight share
+  one argument parser. iSTFT buffer offsets and window tables moved to Typed Alien-S. Results are bit-identical.
 - Moved the elastic giant-TBE verbs of the ML runtime (`ETBE_*`, `ext/ml/rt_cuda_elastic_tbe.h`: 1,259 to 1,020 lines) to
   Typed Alien-S call frames: a leaf validates each request and queues its fills and launches, and one C executor submits
   them from a frame of the verb's own size. Snapshot and apply plans and the delta checkpoint format live in the same leaf

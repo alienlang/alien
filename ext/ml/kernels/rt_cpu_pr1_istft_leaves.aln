@@ -38,7 +38,19 @@
 
     ;; Extreme-mode band-masking output (24 bytes).
     (struct-layout Pr1IstftMaskOut
-      (fe i64) (lo_cut_bits u64) (s_in_bits u64))))
+      (fe i64) (lo_cut_bits u64) (s_in_bits u64))
+
+    ;; One parsed request (184 bytes), shared with pr1_as_sdpa_plan in rt_cpu_pr1_leaves.aln.
+    (struct-layout Pr1Req
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64) (v8 i64) (v9 i64) (v10 i64)
+      (dt0 i64) (dt1 i64) (dt2 i64) (dt3 i64) (n0 i64) (n1 i64) (n2 i64) (n3 i64)
+      (scale_bits i64) (flags i64) (unused i64) (nt i64))
+
+    ;; Extended-range pass (136 bytes): its geometry, the element offsets of energies, bands and exponents in
+    ;; scratch, the window length, and the Pr1IstftExtPlan it was laid out from.
+    (struct-layout Pr1IstftExt
+      (n i64) (hop i64) (n_frames i64) (n_bins i64) (eff_len i64) (trim i64) (center i64) (min_nz i64)
+      (at_energy i64) (at_bands i64) (at_ew i64) (total_bytes i64) (win_n i64) (plan0 i64) (plan1 i64) (plan2 i64) (plan3 i64))))
 
 ;; Overflow-safe arithmetic, worker split, and IEEE-754 binary64 bit helpers.
 (def xa-pr1-istft-util-src ()
@@ -67,20 +79,23 @@
             (k_ov i64 (field-get Pr1IstftPlan k_ov plan 0))
             (left_n i64 (field-get Pr1IstftPlan left_n plan 0))
             (right_n i64 (field-get Pr1IstftPlan right_n plan 0))
-            (ti i64 0) (tot_ola_d i64 0) (n_seam i64 0))
+            (ti i64 0) (tot_ola_d i64 0) (n_seam i64 0) (big i64 0))
+        ;; With n_fft and hop at most 2^16, 64 workers and fewer than 2^36 frames, every sum below is under 2^62.
+        (if (>= n_frames 68719476736) (set! big 1))
         (while (< ti nt_eff)
-          (let* ((f0 i64 (call-leaf ml_split_pt n_frames ti nt_eff))
-                 (f1 i64 (call-leaf ml_split_pt n_frames (+ ti 1) nt_eff))
+          ;; One worker takes every frame: skip four divisions on the path of small calls.
+          (let* ((f0 i64 (if (= nt_eff 1) 0 (call-leaf ml_split_pt n_frames ti nt_eff)))
+                 (f1 i64 (if (= nt_eff 1) n_frames (call-leaf ml_split_pt n_frames (+ ti 1) nt_eff)))
                  (base i64 (* f0 hop))
                  (end i64 (+ (* (- f1 1) hop) n_fft))
                  (off i64 (shl ti 3)))
-            (if (or (< end base) (= (call-leaf ml_add_ok (- end base) 16) 0)) (return -4))
+            (if (and (= big 1) (or (< end base) (= (call-leaf ml_add_ok (- end base) 16) 0))) (return -4))
             (let ((span_d i64 (+ (- end base) 16)))
               (put-u64! tabs off f0)
               (put-u64! tabs (+ 512 off) f1)
               (put-u64! tabs (+ 1024 off) base)
               (put-u64! tabs (+ 1536 off) end)
-              (if (= (call-leaf ml_add_ok tot_ola_d span_d) 0) (return -4))
+              (if (and (= big 1) (= (call-leaf ml_add_ok tot_ola_d span_d) 0)) (return -4))
               (set! tot_ola_d (+ tot_ola_d span_d)))
             (if (> nt_eff 1)
               (let* ((len_t i64 (- f1 f0))
@@ -93,11 +108,12 @@
         (let* ((M i64 (shr n_fft 1))
                (hdr0 i64 (+ (+ (* 6 n_fft) hop) 64))
                (fft_per_t i64 (+ (* 32 M) 16)))
-          (if (or (= (call-leaf ml_add_ok hdr0 left_n) 0)
-                  (= (call-leaf ml_add_ok (+ hdr0 left_n) right_n) 0)
-                  (= (call-leaf ml_mul_ok n_seam n_fft) 0)
-                  (= (call-leaf ml_add_ok (* n_seam n_fft) 16) 0)
-                  (= (call-leaf ml_mul_ok nt_eff fft_per_t) 0))
+          (if (and (= big 1)
+                   (or (= (call-leaf ml_add_ok hdr0 left_n) 0)
+                       (= (call-leaf ml_add_ok (+ hdr0 left_n) right_n) 0)
+                       (= (call-leaf ml_mul_ok n_seam n_fft) 0)
+                       (= (call-leaf ml_add_ok (* n_seam n_fft) 16) 0)
+                       (= (call-leaf ml_mul_ok nt_eff fft_per_t) 0)))
             (return -4))
           (let* ((hdr_d i64 (+ (+ hdr0 left_n) right_n))
                  (seam_d i64 (+ (* n_seam n_fft) 16))
@@ -105,18 +121,21 @@
                  (ss_b i64 0))
             (if (> nt_eff 1)
               (progn
-                (if (or (= (call-leaf ml_mul_ok n_frames 4) 0)
-                        (= (call-leaf ml_add_ok (shl n_frames 2) 64) 0))
+                (if (and (= big 1)
+                         (or (= (call-leaf ml_mul_ok n_frames 4) 0)
+                             (= (call-leaf ml_add_ok (shl n_frames 2) 64) 0)))
                   (return -4))
                 (set! ss_b (+ (shl n_frames 2) 64))))
-            (if (or (= (call-leaf ml_add_ok hdr_d fft_all) 0)
-                    (= (call-leaf ml_add_ok (+ hdr_d fft_all) tot_ola_d) 0)
-                    (= (call-leaf ml_add_ok (+ (+ hdr_d fft_all) tot_ola_d) seam_d) 0))
+            (if (and (= big 1)
+                     (or (= (call-leaf ml_add_ok hdr_d fft_all) 0)
+                         (= (call-leaf ml_add_ok (+ hdr_d fft_all) tot_ola_d) 0)
+                         (= (call-leaf ml_add_ok (+ (+ hdr_d fft_all) tot_ola_d) seam_d) 0)))
               (return -4))
             (let ((tot_d i64 (+ (+ (+ hdr_d fft_all) tot_ola_d) seam_d)))
-              (if (or (= (call-leaf ml_mul_ok tot_d 8) 0)
-                      (= (call-leaf ml_add_ok (shl tot_d 3) ss_b) 0)
-                      (= (call-leaf ml_add_ok (+ (shl tot_d 3) ss_b) 256) 0))
+              (if (and (= big 1)
+                       (or (= (call-leaf ml_mul_ok tot_d 8) 0)
+                           (= (call-leaf ml_add_ok (shl tot_d 3) ss_b) 0)
+                           (= (call-leaf ml_add_ok (+ (shl tot_d 3) ss_b) 256) 0)))
                 (return -4))
               (field-put! Pr1IstftPlan n_seam_frames plan 0 n_seam)
               (field-put! Pr1IstftPlan hdr_d plan 0 hdr_d)
@@ -143,11 +162,12 @@
                 (< win_sz 1) (> win_sz n_fft))
           (return -3))
         (let ((n_bins i64 (+ (shr n_fft 1) 1)))
-          (if (or (<= re_num 0) (!= re_num im_num) (!= (urem re_num n_bins) 0)) (return -3))
+          (if (or (<= re_num 0) (!= re_num im_num)) (return -3))
           (let ((n_frames i64 (udiv re_num n_bins)))
-            (if (= (call-leaf ml_mul_ok (- n_frames 1) hop) 0) (return -3))
+            (if (!= (* n_frames n_bins) re_num) (return -3))
+            (if (and (>= n_frames 68719476736) (= (call-leaf ml_mul_ok (- n_frames 1) hop) 0)) (return -3))
             (let ((span i64 (* (- n_frames 1) hop)))
-              (if (= (call-leaf ml_add_ok n_fft span) 0) (return -3))
+              (if (and (>= n_frames 68719476736) (= (call-leaf ml_add_ok n_fft span) 0)) (return -3))
               (let* ((raw_len i64 (+ n_fft span))
                      (trim i64 (if (!= center 0) (shr n_fft 1) 0)))
                 (if (< raw_len (shl trim 1)) (return -3))
@@ -693,3 +713,130 @@
             (put-f64! dst (shl i 3) m))
           (set! i (+ i 1)))
         (return 0)))))
+
+;; Whole-operation steps: plan with buffer offsets, then window tables.
+(def xa-pr1-istft-steps-src ()
+  '(
+    ;; Hardware DAZ makes subnormals count as zero; flags bit 1 says it is on.
+    (def- is_min_nz ((rq (slice u8))) -> i64
+      (return (if (= (bit-and (field-get Pr1Req flags rq 0) 2) 0) 1 0x0010000000000000)))
+
+    ;; Plan rq = (n_fft, hop, center, out_len) into plan, and into tabs the four tables of 64 worker spans
+    ;; followed by element offsets into 64-byte aligned scratch: 64 FFT buffers, 64 overlap-add spans, the
+    ;; seam frames and the seam slots. Returns what pr1_as_istft_plan returns.
+    (def pr1_as_istft_plan_all ((rq (slice u8)) (plan (slice u8 mut)) (tabs (slice u8 mut))) -> i64
+      (if (or (slice-null? rq) (slice-null? tabs) (< (len rq) (sizeof Pr1Req)) (< (len tabs) 3088)) (return -3))
+      ;; The planner takes one byte per dtype, so a wider value must not reach its neighbor.
+      (if (!= (bit-and (bit-or (field-get Pr1Req dt0 rq 0) (bit-or (field-get Pr1Req dt1 rq 0) (field-get Pr1Req dt2 rq 0))) -256) 0) (return -2))
+      (let ((rc i64 (call-leaf pr1_as_istft_plan rq (bit-or (field-get Pr1Req dt0 rq 0) (bit-or (shl (field-get Pr1Req dt1 rq 0) 8) (shl (field-get Pr1Req dt2 rq 0) 16)))
+                               (field-get Pr1Req n0 rq 0) (field-get Pr1Req n1 rq 0) (field-get Pr1Req n2 rq 0) (field-get Pr1Req nt rq 0) plan tabs)))
+        (if (!= rc 0) (return rc))
+        (let ((at0 i64 (+ (+ (* 6 (load-u64 rq 0)) (load-u64 rq 8)) (+ (field-get Pr1IstftPlan left_n plan 0) (field-get Pr1IstftPlan right_n plan 0))))
+              (nt i64 (field-get Pr1IstftPlan nt_eff plan 0)) (i i64 0))
+          (while (< i nt)
+            (let ((off i64 (shl i 3)))
+              (set! at0 (bit-and (+ at0 7) -8))
+              (put-u64! tabs (+ 2048 off) at0)
+              (set! at0 (bit-and (+ (+ at0 (field-get Pr1IstftPlan fft_per_t plan 0)) 7) -8))
+              (put-u64! tabs (+ 2560 off) at0)
+              (set! at0 (+ at0 (- (load-u64 tabs (+ 1536 off)) (load-u64 tabs (+ 1024 off))))))
+            (set! i (+ i 1)))
+          (set! at0 (bit-and (+ at0 7) -8))
+          (put-u64! tabs 3072 at0)
+          (put-u64! tabs 3080 (bit-and (+ (+ at0 (* (field-get Pr1IstftPlan n_seam_frames plan 0) (load-u64 rq 0))) 7) -8))
+          (return 0))))
+
+    ;; 1 if a, b and c elements of 2^sh bytes fit one after another in s, else 0. No sum can wrap.
+    (def- is_room ((s (slice u8)) (sh i64) (a i64) (b i64) (c i64)) -> i64
+      (let ((n i64 (sar (len s) sh)))
+        (if (or (slice-null? s) (< n 0) (u> a n) (u> b (- n a))) (return 0))
+        (return (if (u<= c (- (- n a) b)) 1 0))))
+
+    ;; Scan the window. peak gets its largest and smallest nonzero magnitudes. norm, room for the padded window
+    ;; and its scaled copy, is cleared if the window is shorter than the FFT. Returns 0, 1 if the window needs the
+    ;; extended path, -11 non-finite window, or -12 zero window.
+    (def pr1_as_istft_window ((win (slice u8)) (rq (slice u8)) (plan (slice u8)) (norm (slice u8 mut)) (peak (slice u8 mut))) -> i64
+      (if (or (slice-null? win) (slice-null? rq) (slice-null? plan) (slice-null? norm) (slice-null? peak) (< (len rq) (sizeof Pr1Req)) (< (len plan) 2224) (< (len peak) 16))
+        (return -1))
+      ;; The window must be exactly the wn samples the request was planned for.
+      (let ((n i64 (load-u64 rq 0)) (pad i64 (field-get Pr1IstftPlan wpad_l plan 0)) (wn i64 (field-get Pr1Req n2 rq 0)))
+        (if (or (< n 2) (> n 65536) (< wn 1) (> wn n) (u> pad (- n wn)) (!= (len win) (shl wn 3)) (!= (len norm) (shl n 4))) (return -1))
+        (let ((rc i64 (call-leaf pr1_as_istft_scan_win win wn (call-leaf is_min_nz rq) peak)))
+          (if (< rc 0) (return (- rc 10)))
+          (if (= rc 1) (return 1)))
+        (let ((wmax f64 (load-f64 peak 0)) (wmin f64 (load-f64 peak 8)))
+          (if (and (= (f64-lt wmin 1.7976931348623157e308) 1) (= (f64-le (f64/ wmax wmin) 1.0e100) 0)) (return 1)))
+        (if (< wn n) (call-leaf is_zero norm))
+        (return 0)))
+
+    ;; Window tables. unit is the padded window at peak 1, and wmax its former peak. energy gets its four tables,
+    ;; and inv the reciprocal energies of one period, the left edge and the right edge. slots, unless empty,
+    ;; gets the seam slot of each frame. Returns 0, -1 for a bad call, or the -2 and -3 of pr1_as_istft_inv.
+    (def pr1_as_istft_setup ((rq (slice u8)) (plan (slice u8)) (unit (slice u8)) (energy (slice u8 mut)) (inv (slice u8 mut)) (slots (slice u8 mut)) (wmax f64)) -> i64
+      (if (or (slice-null? rq) (slice-null? plan) (slice-null? unit) (slice-null? inv) (< (len slots) 0) (< (len rq) (sizeof Pr1Req)) (< (len plan) 2224)) (return -1))
+      (let* ((n i64 (load-u64 rq 0)) (hop i64 (load-u64 rq 8)) (center i64 (load-u64 rq 16)) (hb i64 (shl hop 3))
+             (nf i64 (field-get Pr1IstftPlan n_frames plan 0)) (left i64 (shl (field-get Pr1IstftPlan left_n plan 0) 3)) (right i64 (shl (field-get Pr1IstftPlan right_n plan 0) 3))
+             (lo i64 (field-get Pr1IstftPlan int_lo plan 0)) (hi i64 (field-get Pr1IstftPlan int_hi plan 0)) (rc i64 0))
+        (if (or (< n 2) (> n 65536) (< hop 1) (> hop n) (!= (len unit) (shl n 3)) (= (call-leaf is_room inv 3 hop (field-get Pr1IstftPlan left_n plan 0) (field-get Pr1IstftPlan right_n plan 0)) 0))
+          (return -1))
+        (slice-sub period inv 0 hb)
+        (slice-sub ledge inv hb left)
+        (slice-sub redge inv (+ hb left) right)
+        ;; Clear only what the fills below can leave unset.
+        (if (< (- hi lo) hop) (call-leaf is_zero period))
+        (if (!= (call-leaf pr1_as_istft_energy unit energy hop nf 0 1.7976931348623157e308) 0) (return -1))
+        (if (> hi lo)
+          (progn (set! rc (call-leaf pr1_as_istft_inv energy period n hop nf lo (if (< (- hi lo) hop) (- hi lo) hop) center 1 wmax))
+                 (if (!= rc 0) (return rc))))
+        (set! rc (call-leaf pr1_as_istft_inv energy ledge n hop nf (field-get Pr1IstftPlan trim plan 0) (shr left 3) center 0 wmax))
+        (if (!= rc 0) (return rc))
+        (set! rc (call-leaf pr1_as_istft_inv energy redge n hop nf hi (shr right 3) center 0 wmax))
+        (if (!= rc 0) (return rc))
+        (if (> (len slots) 0)
+          (progn
+            (slice-sub tabs plan 176 2048)
+            (if (< (call-leaf pr1_as_istft_fill_seam_slots plan tabs slots) 0) (return -1))))
+        (return 0)))))
+
+;; Buffer layout and window tables of the extended-range pass.
+(def xa-pr1-istft-ext-run-src ()
+  '(
+    ;; Lay out the extended-range pass for a window of win_sz samples. In elements of n = n_fft, scratch holds
+    ;; the padded window (0), peak tables (n), five sets of energy tables (5 n), two transform buffers (25 n,
+    ;; 26 n) and the masked spectrum (27 n), then the parts st gives offsets for. Returns 0, or -4 too large.
+    (def pr1_as_istft_ext_init ((rq (slice u8)) (plan (slice u8)) (st (slice u8 mut))) -> i64
+      (if (or (slice-null? rq) (slice-null? plan) (slice-null? st) (< (len rq) (sizeof Pr1Req)) (< (len plan) (sizeof Pr1IstftPlan)) (< (len st) (sizeof Pr1IstftExt)))
+        (return -4))
+      (let* ((n i64 (load-u64 rq 0)) (bins i64 (field-get Pr1IstftPlan n_bins plan 0)) (eff i64 (field-get Pr1IstftPlan eff_len plan 0)) (e i64 (+ (* 27 n) (* 2 bins))))
+        (slice-sub sizes st (offsetof Pr1IstftExt plan0) 32)
+        (if (!= (call-leaf pr1_as_istft_ext_plan n (field-get Pr1Req n2 rq 0) bins eff sizes) 0) (return -4))
+        (field-put! Pr1IstftExt total_bytes st 0 (field-get Pr1IstftExtPlan total_bytes sizes 0))
+        (field-put! Pr1IstftExt win_n st 0 (field-get Pr1Req n2 rq 0))
+        (field-put! Pr1IstftExt n st 0 n)
+        (field-put! Pr1IstftExt hop st 0 (load-u64 rq 8))
+        (field-put! Pr1IstftExt n_frames st 0 (field-get Pr1IstftPlan n_frames plan 0))
+        (field-put! Pr1IstftExt n_bins st 0 bins)
+        (field-put! Pr1IstftExt eff_len st 0 eff)
+        (field-put! Pr1IstftExt trim st 0 (field-get Pr1IstftPlan trim plan 0))
+        (field-put! Pr1IstftExt center st 0 (load-u64 rq 16))
+        (field-put! Pr1IstftExt min_nz st 0 (call-leaf is_min_nz rq))
+        (field-put! Pr1IstftExt at_energy st 0 e)
+        (field-put! Pr1IstftExt at_bands st 0 (+ e eff))
+        (field-put! Pr1IstftExt at_ew st 0 (bit-and (+ (+ e (* 65 eff)) 7) -8))
+        (return 0)))
+
+    ;; Fill the window tables at five scales and the sample energies. The caller clears the bands.
+    ;; Returns 0, or -3 when overlapping windows vanish.
+    (def pr1_as_istft_ext_begin ((st (slice u8)) (win (slice u8)) (wpad (slice u8 mut)) (tabs (slice u8 mut)) (energy (slice u8 mut)) (ew (slice u8 mut))) -> i64
+      (if (or (slice-null? st) (slice-null? tabs) (< (len st) (sizeof Pr1IstftExt))) (return -1))
+      (let* ((n i64 (field-get Pr1IstftExt n st 0)) (hop i64 (field-get Pr1IstftExt hop st 0)) (nf i64 (field-get Pr1IstftExt n_frames st 0)) (wn i64 (field-get Pr1IstftExt win_n st 0)) (tb i64 (* 32 n)) (b i64 0))
+        (if (or (< n 2) (> n 65536) (< wn 1) (> wn n) (!= (len win) (shl wn 3)) (< (len tabs) (* 6 tb))) (return -1))
+        (slice-sub peak tabs 0 tb)
+        (if (!= (call-leaf pr1_as_istft_ext_build_max_tabs win wn n hop nf wpad peak) 0) (return -1))
+        (while (< b 5)
+          (let ((bc i64 (- (* 480 b) 960)))
+            (slice-sub scale tabs (* (+ b 1) tb) tb)
+            (if (!= (call-leaf pr1_as_istft_energy wpad scale hop nf bc (if (<= (+ bc 280) 1023) (bits->f64 (call-leaf is_f64_pow2_bits (+ bc 280))) 1.7976931348623157e308)) 0)
+              (return -1)))
+          (set! b (+ b 1)))
+        (return (call-leaf pr1_as_istft_ext_energy tabs energy ew n hop nf (field-get Pr1IstftExt trim st 0) (field-get Pr1IstftExt center st 0)))))))

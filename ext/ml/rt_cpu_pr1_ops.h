@@ -6,30 +6,23 @@
 /* Fused multi-threaded AVX-512/scalar CPU PR #1 ops: thin C + SIMD shell;
  * validation/planning/NF/iSTFT leaves live in ext/ml/kernels/rt_cpu_pr1{_istft}_leaves.aln. */
 
-enum {
-    PR1_OK = 0,
-    PR1_ERR_PARSE = -1,
-    PR1_ERR_DTYPE = -2,
-    PR1_ERR_INVALID_ARG = -3,
-    PR1_ERR_OOM = -4,
-    PR1_CONV1D_DW = 0,
-    PR1_CONV1D_SPARSE = 1,
-    PR1_CONV1D_DENSE = 2,
-    PR1_CONV2D_SPARSE = 0,
-    PR1_CONV2D_GEMM_CO = 1,
-    PR1_CONV2D_TILED = 2
-};
+enum { PR1_OK = 0, PR1_ERR_DTYPE = -2, PR1_ERR_OOM = -4 };
+enum { PR1_CONV_SPARSE = 0, PR1_CONV_GEMM_CO = 1, PR1_CONV_TILED = 2, PR1_CONV_DW = 3 };
+/* Planner ops, in verb order. */
+enum { PR1_PAD1D, PR1_PAD2D, PR1_ROPE, PR1_SDPA, PR1_CONV1D, PR1_CONV2D, PR1_CONV_T2D, PR1_ISTFT };
 
 /* Pinned C-ABI layouts matching struct-layout definitions in rt_cpu_pr1{_istft}_leaves.aln. */
 typedef struct {
     int64_t r0, r1;
 } Pr1Range;
 typedef struct {
-    int64_t es, out_n, out_el, nt_use, in_bytes;
-} Pr1Pad1dPlan;
+    int64_t v[11], dt[4], n[4];
+    double scale;
+    int64_t flags, unused, nt; /* flags: 1 AVX-512, 2 DAZ */
+} Pr1Req;
 typedef struct {
     int64_t es, oh, ow, out_el, tot_rows, nt_use, in_bytes;
-} Pr1Pad2dPlan;
+} Pr1PadPlan;
 typedef struct {
     int64_t tot, x_el, nt_use, is_f64;
 } Pr1RopePlan;
@@ -43,11 +36,9 @@ typedef struct {
     int64_t kh_lo, kh_hi, kw_lo, kw_hi;
 } RtPr1Nf2d;
 typedef struct {
-    int64_t mode, lout, yel, nt_use, o_lo, o_hi, ntiles, need_col, col_stride, scratch_bytes, need_nf, tot_jobs;
-} Pr1Conv1dPlan;
-typedef struct {
     int64_t mode, hout, wout, sout, KK, yel, nt_use, ntile_s, co_tile, col_stride, total_scratch, need_nf, is_1x1;
-} Pr1Conv2dPlan;
+    int64_t o_lo, o_hi;
+} Pr1ConvPlan;
 typedef struct {
     int64_t b, co0, mc, s0, nc;
 } Pr1Conv2dJob;
@@ -58,64 +49,51 @@ typedef struct {
     int64_t n_bins, n_frames, raw_len, trim, eff_len, nt, nt_eff, nt2, k_ov, M;
     int64_t int_lo, int_hi, left_n, right_n, wpad_l, n_seam_frames;
     int64_t hdr_d, fft_per_t, tot_ola_d, seam_d, seam_slot_bytes, total_scratch;
+    int64_t f0_t[64], f1_t[64], base_t[64], end_t[64], fft_at[64], ola_at[64], seam_at, slot_at;
 } Pr1IstftPlan;
-typedef struct {
-    int64_t f0_t[64], f1_t[64], base_t[64], end_t[64];
-} Pr1IstftTabs;
-typedef struct {
-    uint64_t wmax_bits, wmin_pos_bits;
-} Pr1IstftWinScan;
 typedef struct {
     int64_t next_chg, ncov, cover0, is_int;
 } Pr1IstftSeg;
 typedef struct {
-    int64_t M, wpad_l, d_n, total_bytes;
-} Pr1IstftExtPlan;
+    int64_t n, hop, n_frames, n_bins, eff_len, trim, center, min_nz, at_energy, at_bands, at_ew, total_bytes, win_n;
+    int64_t plan[4];
+} Pr1IstftExt;
 typedef struct {
     uint64_t fmax_bits, fmin_nz_bits;
     int64_t multi_band;
 } Pr1IstftFrameScan;
 typedef struct {
     int64_t fe;
-    uint64_t lo_cut_bits, s_in_bits;
+    uint64_t lo_cut_bits;
+    double s_in;
 } Pr1IstftMaskOut;
 
 #define PR1_F(T, f, o) (offsetof(T, f) == (o))
 _Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_U32 == 3 && DT_I64 == 4 && DT_U64 == 5 && DT_BOOL == 6 &&
-                   DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9 && PR1_OK == 0 && PR1_ERR_PARSE == -1 &&
-                   PR1_ERR_DTYPE == -2 && PR1_ERR_INVALID_ARG == -3 && PR1_ERR_OOM == -4 && PR1_CONV1D_DW == 0 &&
-                   PR1_CONV1D_SPARSE == 1 && PR1_CONV1D_DENSE == 2 && PR1_CONV2D_SPARSE == 0 &&
-                   PR1_CONV2D_GEMM_CO == 1 && PR1_CONV2D_TILED == 2,
+                   DT_F16 == 7 && DT_BF16 == 8 && DT_U8 == 9 && PR1_ISTFT == 7,
                "W7C PR1 enum/dtype pin");
 _Static_assert(sizeof(Pr1Range) == 16 && PR1_F(Pr1Range, r0, 0) && PR1_F(Pr1Range, r1, 8) &&
-                   sizeof(Pr1Pad1dPlan) == 40 && PR1_F(Pr1Pad1dPlan, es, 0) && PR1_F(Pr1Pad1dPlan, out_n, 8) &&
-                   PR1_F(Pr1Pad1dPlan, out_el, 16) && PR1_F(Pr1Pad1dPlan, nt_use, 24) &&
-                   PR1_F(Pr1Pad1dPlan, in_bytes, 32) && sizeof(Pr1Pad2dPlan) == 56 && PR1_F(Pr1Pad2dPlan, es, 0) &&
-                   PR1_F(Pr1Pad2dPlan, oh, 8) && PR1_F(Pr1Pad2dPlan, ow, 16) && PR1_F(Pr1Pad2dPlan, out_el, 24) &&
-                   PR1_F(Pr1Pad2dPlan, tot_rows, 32) && PR1_F(Pr1Pad2dPlan, nt_use, 40) &&
-                   PR1_F(Pr1Pad2dPlan, in_bytes, 48),
-               "W7C Range/Pad ABI pin");
+                   sizeof(Pr1Req) == 184 && PR1_F(Pr1Req, v, 0) && PR1_F(Pr1Req, dt, 88) && PR1_F(Pr1Req, n, 120) &&
+                   PR1_F(Pr1Req, scale, 152) && PR1_F(Pr1Req, flags, 160) && PR1_F(Pr1Req, unused, 168) &&
+                   PR1_F(Pr1Req, nt, 176) && sizeof(Pr1PadPlan) == 56 && PR1_F(Pr1PadPlan, es, 0) &&
+                   PR1_F(Pr1PadPlan, oh, 8) && PR1_F(Pr1PadPlan, ow, 16) && PR1_F(Pr1PadPlan, out_el, 24) &&
+                   PR1_F(Pr1PadPlan, tot_rows, 32) && PR1_F(Pr1PadPlan, nt_use, 40) && PR1_F(Pr1PadPlan, in_bytes, 48),
+               "W7C Range/Req/Pad ABI pin");
 _Static_assert(sizeof(Pr1RopePlan) == 32 && PR1_F(Pr1RopePlan, tot, 0) && PR1_F(Pr1RopePlan, x_el, 8) &&
                    PR1_F(Pr1RopePlan, nt_use, 16) && PR1_F(Pr1RopePlan, is_f64, 24) && sizeof(Pr1SdpaPlan) == 48 &&
                    PR1_F(Pr1SdpaPlan, qel, 0) && PR1_F(Pr1SdpaPlan, tot_rows, 8) && PR1_F(Pr1SdpaPlan, nt_use, 16) &&
                    PR1_F(Pr1SdpaPlan, is_f64, 24) && PR1_F(Pr1SdpaPlan, spt, 32) &&
-                   PR1_F(Pr1SdpaPlan, total_scratch, 40) && sizeof(RtPr1Nf1d) == 16 && PR1_F(RtPr1Nf1d, lo, 0) &&
-                   PR1_F(RtPr1Nf1d, hi, 8) && sizeof(RtPr1Nf2d) == 32 && PR1_F(RtPr1Nf2d, kh_lo, 0) &&
-                   PR1_F(RtPr1Nf2d, kh_hi, 8) && PR1_F(RtPr1Nf2d, kw_lo, 16) && PR1_F(RtPr1Nf2d, kw_hi, 24),
+                   PR1_F(Pr1SdpaPlan, total_scratch, 40) && sizeof(RtPr1Nf2d) == 32 && PR1_F(RtPr1Nf2d, kh_lo, 0) &&
+                   PR1_F(RtPr1Nf2d, kh_hi, 8) && PR1_F(RtPr1Nf2d, kw_lo, 16) && PR1_F(RtPr1Nf2d, kw_hi, 24) &&
+                   sizeof(RtPr1Nf1d) == 16 && PR1_F(RtPr1Nf1d, lo, 0) && PR1_F(RtPr1Nf1d, hi, 8),
                "W7C Rope/SDPA/NF ABI pin");
-_Static_assert(sizeof(Pr1Conv1dPlan) == 96 && PR1_F(Pr1Conv1dPlan, mode, 0) && PR1_F(Pr1Conv1dPlan, lout, 8) &&
-                   PR1_F(Pr1Conv1dPlan, yel, 16) && PR1_F(Pr1Conv1dPlan, nt_use, 24) &&
-                   PR1_F(Pr1Conv1dPlan, o_lo, 32) && PR1_F(Pr1Conv1dPlan, o_hi, 40) &&
-                   PR1_F(Pr1Conv1dPlan, ntiles, 48) && PR1_F(Pr1Conv1dPlan, need_col, 56) &&
-                   PR1_F(Pr1Conv1dPlan, col_stride, 64) && PR1_F(Pr1Conv1dPlan, scratch_bytes, 72) &&
-                   PR1_F(Pr1Conv1dPlan, need_nf, 80) && PR1_F(Pr1Conv1dPlan, tot_jobs, 88) &&
-                   sizeof(Pr1Conv2dPlan) == 104 && PR1_F(Pr1Conv2dPlan, mode, 0) && PR1_F(Pr1Conv2dPlan, hout, 8) &&
-                   PR1_F(Pr1Conv2dPlan, wout, 16) && PR1_F(Pr1Conv2dPlan, sout, 24) && PR1_F(Pr1Conv2dPlan, KK, 32) &&
-                   PR1_F(Pr1Conv2dPlan, yel, 40) && PR1_F(Pr1Conv2dPlan, nt_use, 48) &&
-                   PR1_F(Pr1Conv2dPlan, ntile_s, 56) && PR1_F(Pr1Conv2dPlan, co_tile, 64) &&
-                   PR1_F(Pr1Conv2dPlan, col_stride, 72) && PR1_F(Pr1Conv2dPlan, total_scratch, 80) &&
-                   PR1_F(Pr1Conv2dPlan, need_nf, 88) && PR1_F(Pr1Conv2dPlan, is_1x1, 96),
-               "W7C Conv1d/Conv2d ABI pin");
+_Static_assert(sizeof(Pr1ConvPlan) == 120 && PR1_F(Pr1ConvPlan, mode, 0) && PR1_F(Pr1ConvPlan, hout, 8) &&
+                   PR1_F(Pr1ConvPlan, wout, 16) && PR1_F(Pr1ConvPlan, sout, 24) && PR1_F(Pr1ConvPlan, KK, 32) &&
+                   PR1_F(Pr1ConvPlan, yel, 40) && PR1_F(Pr1ConvPlan, nt_use, 48) && PR1_F(Pr1ConvPlan, ntile_s, 56) &&
+                   PR1_F(Pr1ConvPlan, co_tile, 64) && PR1_F(Pr1ConvPlan, col_stride, 72) &&
+                   PR1_F(Pr1ConvPlan, total_scratch, 80) && PR1_F(Pr1ConvPlan, need_nf, 88) &&
+                   PR1_F(Pr1ConvPlan, is_1x1, 96) && PR1_F(Pr1ConvPlan, o_lo, 104) && PR1_F(Pr1ConvPlan, o_hi, 112),
+               "W7C Conv ABI pin");
 _Static_assert(sizeof(Pr1Conv2dJob) == 40 && PR1_F(Pr1Conv2dJob, b, 0) && PR1_F(Pr1Conv2dJob, co0, 8) &&
                    PR1_F(Pr1Conv2dJob, mc, 16) && PR1_F(Pr1Conv2dJob, s0, 24) && PR1_F(Pr1Conv2dJob, nc, 32) &&
                    sizeof(Pr1ConvT2dPlan) == 112 && PR1_F(Pr1ConvT2dPlan, k2, 0) && PR1_F(Pr1ConvT2dPlan, kk, 8) &&
@@ -126,8 +104,9 @@ _Static_assert(sizeof(Pr1Conv2dJob) == 40 && PR1_F(Pr1Conv2dJob, b, 0) && PR1_F(
                    PR1_F(Pr1ConvT2dPlan, nt_wflip, 88) && PR1_F(Pr1ConvT2dPlan, wf_bytes, 96) &&
                    PR1_F(Pr1ConvT2dPlan, total_scratch, 104),
                "W7C Conv2dJob/ConvT2d ABI pin");
-_Static_assert(sizeof(Pr1IstftPlan) == 176 && PR1_F(Pr1IstftPlan, n_bins, 0) && PR1_F(Pr1IstftPlan, n_frames, 8) &&
-                   PR1_F(Pr1IstftPlan, raw_len, 16) && PR1_F(Pr1IstftPlan, trim, 24) &&
+_Static_assert(sizeof(Pr1IstftPlan) == 176 + 3088 && PR1_F(Pr1IstftPlan, n_bins, 0) &&
+                   PR1_F(Pr1IstftPlan, n_frames, 8) && PR1_F(Pr1IstftPlan, raw_len, 16) &&
+                   PR1_F(Pr1IstftPlan, trim, 24) &&
                    PR1_F(Pr1IstftPlan, eff_len, 32) && PR1_F(Pr1IstftPlan, nt, 40) && PR1_F(Pr1IstftPlan, nt_eff, 48) &&
                    PR1_F(Pr1IstftPlan, nt2, 56) && PR1_F(Pr1IstftPlan, k_ov, 64) && PR1_F(Pr1IstftPlan, M, 72) &&
                    PR1_F(Pr1IstftPlan, int_lo, 80) && PR1_F(Pr1IstftPlan, int_hi, 88) &&
@@ -136,85 +115,75 @@ _Static_assert(sizeof(Pr1IstftPlan) == 176 && PR1_F(Pr1IstftPlan, n_bins, 0) && 
                    PR1_F(Pr1IstftPlan, hdr_d, 128) && PR1_F(Pr1IstftPlan, fft_per_t, 136) &&
                    PR1_F(Pr1IstftPlan, tot_ola_d, 144) && PR1_F(Pr1IstftPlan, seam_d, 152) &&
                    PR1_F(Pr1IstftPlan, seam_slot_bytes, 160) && PR1_F(Pr1IstftPlan, total_scratch, 168) &&
-                   sizeof(Pr1IstftTabs) == 2048 && PR1_F(Pr1IstftTabs, f0_t, 0) && PR1_F(Pr1IstftTabs, f1_t, 512) &&
-                   PR1_F(Pr1IstftTabs, base_t, 1024) && PR1_F(Pr1IstftTabs, end_t, 1536),
-               "W7C iSTFT Plan/Tabs ABI pin");
-_Static_assert(sizeof(Pr1IstftWinScan) == 16 && PR1_F(Pr1IstftWinScan, wmax_bits, 0) &&
-                   PR1_F(Pr1IstftWinScan, wmin_pos_bits, 8) && sizeof(Pr1IstftSeg) == 32 &&
-                   PR1_F(Pr1IstftSeg, next_chg, 0) &&
-                   PR1_F(Pr1IstftSeg, ncov, 8) && PR1_F(Pr1IstftSeg, cover0, 16) && PR1_F(Pr1IstftSeg, is_int, 24) &&
-                   sizeof(Pr1IstftExtPlan) == 32 && PR1_F(Pr1IstftExtPlan, M, 0) && PR1_F(Pr1IstftExtPlan, wpad_l, 8) &&
-                   PR1_F(Pr1IstftExtPlan, d_n, 16) && PR1_F(Pr1IstftExtPlan, total_bytes, 24) &&
-                   sizeof(Pr1IstftFrameScan) == 24 &&
+                   PR1_F(Pr1IstftPlan, f0_t, 176) && PR1_F(Pr1IstftPlan, f1_t, 176 + 512) &&
+                   PR1_F(Pr1IstftPlan, base_t, 176 + 1024) && PR1_F(Pr1IstftPlan, end_t, 176 + 1536) &&
+                   PR1_F(Pr1IstftPlan, fft_at, 176 + 2048) && PR1_F(Pr1IstftPlan, ola_at, 176 + 2560) &&
+                   PR1_F(Pr1IstftPlan, seam_at, 176 + 3072) && PR1_F(Pr1IstftPlan, slot_at, 176 + 3080),
+               "W7C iSTFT Plan ABI pin");
+_Static_assert(sizeof(Pr1IstftSeg) == 32 && PR1_F(Pr1IstftSeg, next_chg, 0) && PR1_F(Pr1IstftSeg, ncov, 8) &&
+                   PR1_F(Pr1IstftSeg, cover0, 16) && PR1_F(Pr1IstftSeg, is_int, 24) && sizeof(Pr1IstftExt) == 136 &&
+                   PR1_F(Pr1IstftExt, n, 0) && PR1_F(Pr1IstftExt, hop, 8) && PR1_F(Pr1IstftExt, n_frames, 16) &&
+                   PR1_F(Pr1IstftExt, n_bins, 24) && PR1_F(Pr1IstftExt, eff_len, 32) && PR1_F(Pr1IstftExt, trim, 40) &&
+                   PR1_F(Pr1IstftExt, center, 48) && PR1_F(Pr1IstftExt, min_nz, 56) &&
+                   PR1_F(Pr1IstftExt, at_energy, 64) && PR1_F(Pr1IstftExt, at_bands, 72) &&
+                   PR1_F(Pr1IstftExt, at_ew, 80) && PR1_F(Pr1IstftExt, total_bytes, 88) &&
+                   PR1_F(Pr1IstftExt, win_n, 96) && PR1_F(Pr1IstftExt, plan, 104) && sizeof(Pr1IstftFrameScan) == 24 &&
                    PR1_F(Pr1IstftFrameScan, fmax_bits, 0) && PR1_F(Pr1IstftFrameScan, fmin_nz_bits, 8) &&
                    PR1_F(Pr1IstftFrameScan, multi_band, 16) && sizeof(Pr1IstftMaskOut) == 24 &&
                    PR1_F(Pr1IstftMaskOut, fe, 0) && PR1_F(Pr1IstftMaskOut, lo_cut_bits, 8) &&
-                   PR1_F(Pr1IstftMaskOut, s_in_bits, 16),
+                   PR1_F(Pr1IstftMaskOut, s_in, 16),
                "W7C iSTFT Aux ABI pin");
 #undef PR1_F
 
 #ifdef ALIEN_ML_HAVE_W7C_LEAVES
+#pragma GCC visibility push(hidden)
 extern int64_t pr1_as_worker_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_pad1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_pad2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_rope_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                 uint8_t *, int64_t);
-extern int64_t pr1_as_sdpa_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_conv1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                  int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_conv2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                  int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_conv_t2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_sdpa_plan(const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_sdpa_causal_nkeys(int64_t, int64_t, int64_t, int64_t);
 extern int64_t pr1_as_has_any_nf_f32(const uint8_t *, int64_t, int64_t);
 extern int64_t pr1_as_scan_nf_1d(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);
 extern int64_t pr1_as_scan_nf_2d(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
-extern int64_t pr1_as_conv1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                  int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_conv2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                  uint8_t *, int64_t);
 extern int64_t pr1_as_conv2d_co_bounds(int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_conv2d_job_coords(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
                                         uint8_t *, int64_t);
-extern int64_t pr1_as_conv_t2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                    int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *,
-                                 int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_fill_seam_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_scan_win(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_istft_plan_all(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_istft_window(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                   uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_istft_setup(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                  uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, double);
 extern int64_t pr1_as_istft_pass2_seg(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *,
                                       int64_t);
-extern int64_t pr1_as_istft_ext_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_ext_build_max_tabs(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *,
-                                               int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_istft_seam(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t,
+                                 int64_t, int64_t, int64_t);
+extern int64_t pr1_as_istft_ext_init(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t pr1_as_istft_ext_begin(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *,
+                                      int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_ext_scan_frame(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t,
                                            uint8_t *, int64_t);
 extern int64_t pr1_as_istft_ext_band_mask(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t,
                                           int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
-/* Overlap-add and NOLA kernels: (pointer, byte length) pairs, then scalars. */
-extern int64_t pr1_as_istft_seam(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t,
-                                 int64_t, int64_t, int64_t);
-extern int64_t pr1_as_istft_energy(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, double);
-extern int64_t pr1_as_istft_inv(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                int64_t, int64_t, int64_t, double);
-extern int64_t pr1_as_istft_ext_energy(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t,
-                                       int64_t, int64_t, int64_t, int64_t);
 extern int64_t pr1_as_istft_ext_add(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
                                     const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t,
                                     int64_t);
 extern int64_t pr1_as_istft_ext_sum(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+#pragma GCC visibility pop
 #else
 #error "ext/ml/rt_cpu_pr1_ops.h requires -DALIEN_ML_HAVE_W7C_LEAVES + rt_cpu_pr1_leaves.o + rt_cpu_pr1_istft_leaves.o"
 #endif
 
-static inline bool rt_pr1_parse_i64s(RtCfoCtx *c, int off, int n, int64_t *out, const char *msg) {
-    for (int i = 0; i < n; ++i)
-        if (!rt_parse_i64(c->toks[off + i], &out[i])) return rt_cfo_fail(c, "ERR_PARSE", msg);
-    return true;
-}
-
-static inline bool rt_pr1_plan_fail(RtCfoCtx *c, int64_t rc, const char *dt_msg, const char *inv_msg,
-                                    const char *oom_msg) {
-    if (rc == PR1_ERR_DTYPE) return rt_cfo_fail(c, "ERR_DTYPE", dt_msg);
-    if (rc == PR1_ERR_OOM) return rt_cfo_fail(c, "ERR_OOM", oom_msg);
-    return rt_cfo_fail(c, "ERR_INVALID_ARG", inv_msg);
-}
+/* Leaf slice argument pairs: address and byte length of n elements at p. PR1_CSPAN is for read-only slices. */
+#define PR1_SPAN(p, n) (uint8_t *)(p), (int64_t)(n) * (int64_t)sizeof(*(p))
+#define PR1_CSPAN(p, n) (const uint8_t *)(p), (int64_t)(n) * (int64_t)sizeof(*(p))
 
 static inline int rt_pr1_pool_nt_hint(RtPool *p) {
     return p->initialized ? p->nthreads : rt_pool_default_threads(p);
@@ -237,6 +206,14 @@ static inline void rt_pr1_must(int64_t rc) {
         abort();
     }
 }
+
+/* Keeps what an operator still uses out of the cache lines of its workers' arguments. With gcc, 8-thread calls of a few
+ * microseconds were up to 6 percent slower without it. Clang's were not, and there it would cost callers stack. */
+#if defined(__clang__)
+#define PR1_GAP(n)
+#else
+#define PR1_GAP(n) char gap[n];
+#endif
 
 static inline Pr1Range rt_pr1_range(int64_t tot, int tid, int nt) {
     Pr1Range rg = {0, 0};
@@ -263,6 +240,116 @@ static inline bool rt_pr1_has_avx512(void) {
 static inline RtSlot *rt_cfo_alloc_out(RtCfoCtx *c, RtDtype dt, int64_t n) {
     RtSlot *out = NULL;
     return rt_cfo_alloc(c, dt, n, false, &out) ? out : NULL;
+}
+
+static inline int rt_pr1_fp_daz_active(void) {
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int mxcsr = 0;
+    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
+    return (int)((mxcsr >> 6) & 1u);
+#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+    uint64_t fpcr = 0;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
+    return (int)((fpcr & 1ull) || (!(fpcr & 2ull) && (fpcr & (1ull << 24))));
+#else
+    return 0;
+#endif
+}
+
+/* Operand counts and messages of each op. Every operand comes before the integers on the wire. */
+static const struct {
+    int nref, nint;
+    const char *usage, *bad_int, *bad_dtype, *bad_shape, *oom;
+} rt_pr1_ops[] = {
+    [PR1_PAD1D] = {1, 5, "CPU_PAD_1D expects x outer n pad_l pad_r is_reflect", "bad CPU_PAD_1D args",
+                   "CPU_PAD_1D dtype", "invalid CPU_PAD_1D geometry", "CPU_PAD_1D OOM"},
+    [PR1_PAD2D] = {1, 6, "CPU_PAD_2D expects x outer h w pad_h pad_w is_reflect", "bad CPU_PAD_2D args",
+                   "CPU_PAD_2D dtype", "invalid CPU_PAD_2D geometry", "CPU_PAD_2D OOM"},
+    [PR1_ROPE] = {3, 4, "CPU_ROPE_INTERLEAVED expects x cos sin outer seq half_d cos_outer_stride",
+                  "bad CPU_ROPE_INTERLEAVED args", "CPU_ROPE_INTERLEAVED requires matching f32/f64 slots",
+                  "invalid CPU_ROPE_INTERLEAVED geometry", "CPU_ROPE_INTERLEAVED OOM"},
+    [PR1_SDPA] = {4, 8, "CPU_SDPA_BIAS_FWD expects q k v bias BH Sq Sk D causal scale b_bh_st b_sq_st b_sk_st",
+                  "bad CPU_SDPA_BIAS_FWD args", "CPU_SDPA_BIAS_FWD requires matching f32/f64 slots",
+                  "invalid CPU_SDPA_BIAS_FWD geometry", "CPU_SDPA_BIAS_FWD scratch OOM"},
+    [PR1_CONV1D] = {3, 8, "CPU_CONV1D_FWD expects x w bias_opt B Cin Lin Cout K stride pad groups",
+                    "bad CPU_CONV1D_FWD args", "CPU_CONV1D_FWD requires f32 slots", "invalid CPU_CONV1D_FWD geometry",
+                    "CPU_CONV1D_FWD scratch OOM"},
+    [PR1_CONV2D] = {3, 11, "CPU_CONV2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw sh sw ph pw",
+                    "bad CPU_CONV2D_FWD args", "CPU_CONV2D_FWD requires f32 slots", "invalid conv2d spatial dimensions",
+                    "CPU_CONV2D_FWD scratch OOM"},
+    [PR1_CONV_T2D] = {3, 9, "CPU_CONV_TRANSPOSE2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw ph pw",
+                      "bad CPU_CONV_TRANSPOSE2D_FWD args", "CPU_CONV_TRANSPOSE2D_FWD requires f32 slots",
+                      "CPU_CONV_TRANSPOSE2D_FWD shape mismatch", "CPU_CONV_TRANSPOSE2D_FWD scratch OOM"},
+    [PR1_ISTFT] = {3, 4, "CPU_ISTFT_F64 expects re im win n_fft hop center out_len", "bad CPU_ISTFT_F64 args",
+                   "CPU_ISTFT_F64 requires f64 slots", "invalid CPU_ISTFT_F64 parameters",
+                   "CPU_ISTFT_F64 scratch OOM"}};
+
+/* Fill rq for the planners of SDPA and iSTFT, which take a whole request. */
+static inline __attribute__((always_inline)) void rt_pr1_fill(RtCfoCtx *c, int op, RtSlot *const *s, const int64_t *v,
+                                                              double scale, Pr1Req *rq) {
+    memcpy(rq->v, v, (size_t)rt_pr1_ops[op].nint * sizeof(*v));
+    rq->scale = scale;
+    rq->flags = (rt_pr1_has_avx512() ? 1 : 0) | (rt_pr1_fp_daz_active() ? 2 : 0);
+    rq->nt = rt_pr1_pool_nt_hint(&c->st->pool);
+    for (int i = 0; i < rt_pr1_ops[op].nref; ++i) {
+        rq->dt[i] = (int64_t)s[i]->dtype;
+        rq->n[i] = s[i]->numel;
+    }
+}
+
+/* Plan any other op from its operands s and integers v, for at most the threads the pool has or would start. Called
+ * from the operator's own frame, with nothing between it and the planner: callers may have little stack left. */
+static inline __attribute__((always_inline)) int64_t rt_pr1_plan(RtCfoCtx *c, int op, RtSlot *const *s,
+                                                                 const int64_t *v, void *pl, int64_t sz) {
+    const uint8_t *g = (const uint8_t *)v;
+    const int64_t gl = rt_pr1_ops[op].nint * 8, nt = rt_pr1_pool_nt_hint(&c->st->pool);
+    const int64_t xd = (int64_t)s[0]->dtype, xn = s[0]->numel;
+    if (op == PR1_PAD1D) return pr1_as_pad1d_plan(g, gl, xd, xn, nt, pl, sz);
+    if (op == PR1_PAD2D) return pr1_as_pad2d_plan(g, gl, xd, xn, nt, pl, sz);
+    const int64_t wd = (int64_t)s[1]->dtype, wn = s[1]->numel;
+    const int64_t bd = s[2] ? (int64_t)s[2]->dtype : -1, bn = s[2] ? s[2]->numel : 0;
+    if (op == PR1_ROPE) return pr1_as_rope_plan(g, gl, xd, wd, bd, xn, wn, bn, nt, pl, sz);
+    if (op == PR1_CONV1D) return pr1_as_conv1d_plan(g, gl, xd, wd, bd, xn, wn, bn, nt, pl, sz);
+    if (op == PR1_CONV2D) return pr1_as_conv2d_plan(g, gl, xd, wd, bd, xn, wn, bn, 0, nt, pl, sz);
+    return pr1_as_conv_t2d_plan(g, gl, xd, wd, bd, xn, wn, bn, nt, pl, sz);
+}
+
+/* Parse n integers to v, the first from token at. */
+static inline __attribute__((always_inline)) bool rt_pr1_ints(RtCfoCtx *c, int at, int n, int64_t *v) {
+    for (int i = 0; i < n; ++i)
+        if (!rt_parse_i64(c->toks[at + i], &v[i])) return false;
+    return true;
+}
+
+/* Resolve the operands s of op and parse its integers to v. A convolution's third operand, the bias, is optional.
+ * Inlined because op is a constant in every caller, which folds the per-op tests and table reads out of small ops. */
+static inline __attribute__((always_inline)) bool rt_pr1_args(RtCfoCtx *c, int op, RtSlot **s, int64_t *v) {
+    const int nref = rt_pr1_ops[op].nref;
+    if (c->ntoks != 1 + nref + rt_pr1_ops[op].nint + (op == PR1_SDPA))
+        return rt_cfo_fail(c, "ERR_PARSE", rt_pr1_ops[op].usage);
+#pragma GCC unroll 4
+    for (int i = 0; i < nref; ++i) {
+        bool opt = i == 2 && op >= PR1_CONV1D && op <= PR1_CONV_T2D;
+        if (opt ? !rt_cfo_opt_ref(c, 1 + i, &s[i]) : !rt_cfo_ref(c, 1 + i, &s[i])) return false;
+    }
+    /* SDPA's scale sits between its first five integers and its last three. */
+    const int at = 1 + nref, n = op == PR1_SDPA ? 5 : rt_pr1_ops[op].nint;
+    return (rt_pr1_ints(c, at, n, v) && (op != PR1_SDPA || rt_pr1_ints(c, 11, 3, v + 5))) ||
+           rt_cfo_fail(c, "ERR_PARSE", rt_pr1_ops[op].bad_int);
+}
+
+/* True if rc is PR1_OK, else report it. */
+static inline __attribute__((always_inline)) bool rt_pr1_ok(RtCfoCtx *c, int op, int64_t rc) {
+    if (rc == PR1_OK) return true;
+    if (rc == PR1_ERR_DTYPE) return rt_cfo_fail(c, "ERR_DTYPE", rt_pr1_ops[op].bad_dtype);
+    if (rc == PR1_ERR_OOM) return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[op].oom);
+    return rt_cfo_fail(c, "ERR_INVALID_ARG", rt_pr1_ops[op].bad_shape);
+}
+
+/* Resolve, parse and plan op. */
+static inline __attribute__((always_inline)) bool rt_pr1_begin(RtCfoCtx *c, int op, RtSlot **s, int64_t *v, void *pl,
+                                                               size_t sz) {
+    return rt_pr1_args(c, op, s, v) && rt_pr1_ok(c, op, rt_pr1_plan(c, op, s, v, pl, (int64_t)sz));
 }
 
 /* All convolution planners cap a panel at 64 columns. The portable leaf owns the
@@ -402,13 +489,13 @@ static inline void rt_pr1_gemm_kc_step_f32(const float *A, int64_t lda, const fl
     (void)pr1_as_gemm(A, lda, B, ldb, C, ldc, bv, bv != NULL, mc, nc, kc, first);
 }
 
-/* ---- 1. CPU_PAD_1D ------------------------------------------------------- */
+/* ---- 1 & 2. CPU_PAD_1D and CPU_PAD_2D: a 1D row is an image one row high -- */
 typedef struct {
     const uint8_t *src;
     uint8_t *dst;
-    const int64_t *v;
-    Pr1Pad1dPlan pl;
-} RtPr1Pad1dArgs;
+    const int64_t *v; /* outer n pad_l pad_r is_reflect, or outer h w pad_h pad_w is_reflect */
+    Pr1PadPlan pl;
+} RtPr1PadArgs;
 
 static inline void rt_pr1_pad1d_row(const uint8_t *sr, uint8_t *dr, int64_t n, int64_t pad_l, int64_t pad_r, size_t es,
                                     bool reflect) {
@@ -437,41 +524,16 @@ static inline void rt_pr1_pad1d_row(const uint8_t *sr, uint8_t *dr, int64_t n, i
 }
 
 static void rt_pr1_pad1d_worker(void *arg, int tid, int nt) {
-    const RtPr1Pad1dArgs *a = (const RtPr1Pad1dArgs *)arg;
+    const RtPr1PadArgs *a = (const RtPr1PadArgs *)arg;
     Pr1Range rg = rt_pr1_range(a->v[0], tid, nt);
-    size_t es = (size_t)a->pl.es, in_rb = (size_t)a->v[1] * es, out_rb = (size_t)a->pl.out_n * es;
+    size_t es = (size_t)a->pl.es, in_rb = (size_t)a->v[1] * es, out_rb = (size_t)a->pl.ow * es;
     for (int64_t r = rg.r0; r < rg.r1; ++r)
         rt_pr1_pad1d_row(a->src ? a->src + (size_t)r * in_rb : NULL, a->dst + (size_t)r * out_rb, a->v[1], a->v[2],
                          a->v[3], es, a->v[4] != 0);
 }
 
-static bool rt_cfo_pad_1d(RtCfoCtx *c) {
-    if (c->ntoks != 7) return rt_cfo_fail(c, "ERR_PARSE", "CPU_PAD_1D expects x outer n pad_l pad_r is_reflect");
-    RtSlot *x = NULL;
-    int64_t v[5];
-    if (!rt_cfo_ref(c, 1, &x) || !rt_pr1_parse_i64s(c, 2, 5, v, "bad CPU_PAD_1D args")) return false;
-    Pr1Pad1dPlan pl = {0};
-    if (pr1_as_pad1d_plan((const uint8_t *)v, 40, (int64_t)x->dtype, x->numel, rt_pr1_pool_nt_hint(&c->st->pool),
-                          (uint8_t *)&pl, (int64_t)sizeof(pl)) != PR1_OK)
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "invalid CPU_PAD_1D geometry");
-    RtSlot *out = rt_cfo_alloc_out(c, x->dtype, pl.out_el);
-    if (!out) return false;
-    if (pl.out_el == 0) return true;
-    RtPr1Pad1dArgs a = {(const uint8_t *)x->host_ptr, (uint8_t *)out->host_ptr, v, pl};
-    rt_pr1_dispatch(&c->st->pool, (int)pl.nt_use, rt_pr1_pad1d_worker, &a);
-    return true;
-}
-
-/* ---- 2. CPU_PAD_2D ------------------------------------------------------- */
-typedef struct {
-    const uint8_t *src;
-    uint8_t *dst;
-    const int64_t *v;
-    Pr1Pad2dPlan pl;
-} RtPr1Pad2dArgs;
-
 static void rt_pr1_pad2d_worker(void *arg, int tid, int nt) {
-    const RtPr1Pad2dArgs *a = (const RtPr1Pad2dArgs *)arg;
+    const RtPr1PadArgs *a = (const RtPr1PadArgs *)arg;
     Pr1Range rg = rt_pr1_range(a->pl.tot_rows, tid, nt);
     int64_t h = a->v[1], w = a->v[2], ph = a->v[3], pw = a->v[4], oh = a->pl.oh;
     bool refl = a->v[5] != 0;
@@ -498,22 +560,22 @@ static void rt_pr1_pad2d_worker(void *arg, int tid, int nt) {
     }
 }
 
-static bool rt_cfo_pad_2d(RtCfoCtx *c) {
-    if (c->ntoks != 8) return rt_cfo_fail(c, "ERR_PARSE", "CPU_PAD_2D expects x outer h w pad_h pad_w is_reflect");
+static inline __attribute__((always_inline)) bool rt_pr1_pad(RtCfoCtx *c, int op) {
     RtSlot *x = NULL;
     int64_t v[6];
-    if (!rt_cfo_ref(c, 1, &x) || !rt_pr1_parse_i64s(c, 2, 6, v, "bad CPU_PAD_2D args")) return false;
-    Pr1Pad2dPlan pl = {0};
-    if (pr1_as_pad2d_plan((const uint8_t *)v, 48, (int64_t)x->dtype, x->numel, rt_pr1_pool_nt_hint(&c->st->pool),
-                          (uint8_t *)&pl, (int64_t)sizeof(pl)) != PR1_OK)
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "invalid CPU_PAD_2D geometry");
-    RtSlot *out = rt_cfo_alloc_out(c, x->dtype, pl.out_el);
-    if (!out) return false;
-    if (pl.out_el == 0) return true;
-    RtPr1Pad2dArgs a = {(const uint8_t *)x->host_ptr, (uint8_t *)out->host_ptr, v, pl};
-    rt_pr1_dispatch(&c->st->pool, (int)pl.nt_use, rt_pr1_pad2d_worker, &a);
+    RtPr1PadArgs a;
+    if (!rt_pr1_begin(c, op, &x, v, &a.pl, sizeof(a.pl))) return false;
+    RtSlot *out = rt_cfo_alloc_out(c, x->dtype, a.pl.out_el);
+    if (!out || a.pl.out_el == 0) return out != NULL;
+    a.src = (const uint8_t *)x->host_ptr;
+    a.dst = (uint8_t *)out->host_ptr;
+    a.v = v;
+    rt_pr1_dispatch(&c->st->pool, (int)a.pl.nt_use, op == PR1_PAD1D ? rt_pr1_pad1d_worker : rt_pr1_pad2d_worker, &a);
     return true;
 }
+
+static bool rt_cfo_pad_1d(RtCfoCtx *c) { return rt_pr1_pad(c, PR1_PAD1D); }
+static bool rt_cfo_pad_2d(RtCfoCtx *c) { return rt_pr1_pad(c, PR1_PAD2D); }
 
 /* ---- 3. CPU_ROPE_INTERLEAVED --------------------------------------------- */
 typedef struct {
@@ -599,25 +661,19 @@ static void rt_pr1_rope_worker(void *arg, int tid, int nt) {
 #undef RT_PR1_ROPE_ROWS
 
 static bool rt_cfo_rope_interleaved(RtCfoCtx *c) {
-    if (c->ntoks != 8)
-        return rt_cfo_fail(c, "ERR_PARSE", "CPU_ROPE_INTERLEAVED expects x cos sin outer seq half_d cos_outer_stride");
-    RtSlot *x = NULL, *cs = NULL, *sn = NULL;
-    int64_t v[4];
-    if (!rt_cfo_ref(c, 1, &x) || !rt_cfo_ref(c, 2, &cs) || !rt_cfo_ref(c, 3, &sn) ||
-        !rt_pr1_parse_i64s(c, 4, 4, v, "bad CPU_ROPE_INTERLEAVED args"))
-        return false;
-    Pr1RopePlan pl = {0};
-    int64_t rc =
-        pr1_as_rope_plan((const uint8_t *)v, 32, (int64_t)x->dtype, (int64_t)cs->dtype, (int64_t)sn->dtype, x->numel,
-                         cs->numel, sn->numel, rt_pr1_pool_nt_hint(&c->st->pool), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_ROPE_INTERLEAVED requires matching f32/f64 slots",
-                                "invalid CPU_ROPE_INTERLEAVED geometry", "CPU_ROPE_INTERLEAVED OOM");
-    RtSlot *out = rt_cfo_alloc_out(c, x->dtype, pl.x_el);
-    if (!out) return false;
-    if (pl.x_el == 0) return true;
-    RtPr1RopeArgs a = {x->host_ptr, cs->host_ptr, sn->host_ptr, out->host_ptr, v[0], v[1], v[2], v[3], pl.is_f64 != 0};
-    rt_pr1_dispatch(&c->st->pool, (int)pl.nt_use, rt_pr1_rope_worker, &a);
+    RtSlot *s[3] = {NULL};
+    struct {
+        Pr1RopePlan pl;
+        int64_t v[4];
+        PR1_GAP(64)
+        RtPr1RopeArgs a;
+    } f;
+    if (!rt_pr1_begin(c, PR1_ROPE, s, f.v, &f.pl, sizeof(f.pl))) return false;
+    RtSlot *out = rt_cfo_alloc_out(c, s[0]->dtype, f.pl.x_el);
+    if (!out || f.pl.x_el == 0) return out != NULL;
+    f.a = (RtPr1RopeArgs){s[0]->host_ptr, s[1]->host_ptr, s[2]->host_ptr, out->host_ptr,   f.v[0],
+                          f.v[1],         f.v[2],         f.v[3],         f.pl.is_f64 != 0};
+    rt_pr1_dispatch(&c->st->pool, (int)f.pl.nt_use, rt_pr1_rope_worker, &f.a);
     return true;
 }
 
@@ -768,62 +824,32 @@ static void rt_pr1_sdpa_bias_worker(void *arg, int tid, int nt) {
     }
 }
 
-static inline int rt_pr1_fp_daz_active(void) {
-#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
-    unsigned int mxcsr = 0;
-    __asm__ volatile("stmxcsr %0" : "=m"(mxcsr));
-    return (int)((mxcsr >> 6) & 1u);
-#elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
-    uint64_t fpcr = 0;
-    __asm__ volatile("mrs %0, fpcr" : "=r"(fpcr));
-    return (int)((fpcr & 1ull) || (!(fpcr & 2ull) && (fpcr & (1ull << 24))));
-#else
-    return 0;
-#endif
+/* Not inlined, so that the request is off the stack before a kernel or an error message needs much of it. */
+static __attribute__((noinline)) int64_t rt_pr1_plan_sdpa(RtCfoCtx *c, RtSlot *const *s, const int64_t *v, double scale,
+                                                          Pr1SdpaPlan *pl) {
+    Pr1Req rq;
+    rt_pr1_fill(c, PR1_SDPA, s, v, scale, &rq);
+    return pr1_as_sdpa_plan(PR1_CSPAN(&rq, 1), PR1_SPAN(pl, 1));
 }
 
 static bool rt_cfo_sdpa_bias_fwd(RtCfoCtx *c) {
-    if (c->ntoks != 14)
-        return rt_cfo_fail(c, "ERR_PARSE",
-                           "CPU_SDPA_BIAS_FWD expects q k v bias BH Sq Sk D causal scale b_bh_st b_sq_st b_sk_st");
-    RtSlot *qs = NULL, *ks = NULL, *vs = NULL, *bs = NULL;
-    int64_t v0[5], v1[3];
-    double sc = 0.0;
-    if (!rt_cfo_ref(c, 1, &qs) || !rt_cfo_ref(c, 2, &ks) || !rt_cfo_ref(c, 3, &vs) || !rt_cfo_ref(c, 4, &bs) ||
-        !rt_pr1_parse_i64s(c, 5, 5, v0, "bad CPU_SDPA_BIAS_FWD args") ||
-        !rt_pr1_parse_i64s(c, 11, 3, v1, "bad CPU_SDPA_BIAS_FWD args") || !rt_cfo_f64(c, 10, &sc))
+    RtSlot *s[4] = {NULL};
+    int64_t v[8];
+    double scale;
+    Pr1SdpaPlan pl;
+    if (!rt_pr1_args(c, PR1_SDPA, s, v) || !rt_cfo_f64(c, 10, &scale) ||
+        !rt_pr1_ok(c, PR1_SDPA, rt_pr1_plan_sdpa(c, s, v, scale, &pl)))
         return false;
-    uint64_t sc_bits = 0;
-    memcpy(&sc_bits, &sc, sizeof(sc_bits));
-    int64_t dts =
-        (int64_t)qs->dtype | ((int64_t)ks->dtype << 8) | ((int64_t)vs->dtype << 16) | ((int64_t)bs->dtype << 24);
-    int64_t avx = ((RT_PR1_CAN_AVX512 && rt_pr1_has_avx512()) ? 1 : 0) | ((int64_t)rt_pr1_fp_daz_active() << 1);
-    int64_t avx_nt = (avx << 32) | ((uint64_t)(uint32_t)rt_pr1_pool_nt_hint(&c->st->pool));
-    Pr1SdpaPlan pl = {0};
-    int64_t rc = pr1_as_sdpa_plan((const uint8_t *)v0, 40, (const uint8_t *)v1, 24, dts, qs->numel, ks->numel,
-                                  vs->numel, bs->numel, (int64_t)sc_bits, avx_nt, (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_SDPA_BIAS_FWD requires matching f32/f64 slots",
-                                "invalid CPU_SDPA_BIAS_FWD geometry", "CPU_SDPA_BIAS_FWD scratch OOM");
-    RtSlot *out = rt_cfo_alloc_out(c, qs->dtype, pl.qel);
+    RtSlot *out = rt_cfo_alloc_out(c, s[0]->dtype, pl.qel);
     if (!out) return false;
-    int nt = (int)pl.nt_use;
-    if (nt > 1) {
-        rt_pool_init(&c->st->pool);
-        if (c->st->pool.nthreads < nt) {
-            avx_nt = (avx << 32) | ((uint64_t)(uint32_t)c->st->pool.nthreads);
-            (void)pr1_as_sdpa_plan((const uint8_t *)v0, 40, (const uint8_t *)v1, 24, dts, qs->numel, ks->numel,
-                                   vs->numel, bs->numel, (int64_t)sc_bits, avx_nt, (uint8_t *)&pl, (int64_t)sizeof(pl));
-            nt = (int)pl.nt_use;
-        }
-    }
+    if (pl.nt_use > 1) rt_pool_init(&c->st->pool);
+    if (pl.nt_use > 1 && c->st->pool.nthreads < pl.nt_use) (void)rt_pr1_plan_sdpa(c, s, v, scale, &pl);
     void *scr = rt_qd_scratch(c->st, (size_t)pl.total_scratch);
-    if (!scr) return rt_cfo_fail(c, "ERR_OOM", "CPU_SDPA_BIAS_FWD scratch OOM");
-    RtPr1SdpaBiasArgs a = {qs->host_ptr, ks->host_ptr,   vs->host_ptr, bs->host_ptr, out->host_ptr, v0[0],
-                           v0[1],        v0[2],          v0[3],        v1[0],        v1[1],         v1[2],
-                           v0[4] != 0,   pl.is_f64 != 0, sc,           scr,          (size_t)pl.spt};
-    if (nt > 1) rt_pool_run(&c->st->pool, nt, rt_pr1_sdpa_bias_worker, &a);
-    else rt_pr1_sdpa_bias_worker(&a, 0, 1);
+    if (!scr) return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[PR1_SDPA].oom);
+    RtPr1SdpaBiasArgs a = {s[0]->host_ptr, s[1]->host_ptr, s[2]->host_ptr, s[3]->host_ptr, out->host_ptr, v[0],
+                           v[1],           v[2],           v[3],           v[5],           v[6],          v[7],
+                           v[4] != 0,      pl.is_f64 != 0, scale,          scr,            (size_t)pl.spt};
+    rt_pr1_dispatch(&c->st->pool, (int)pl.nt_use, rt_pr1_sdpa_bias_worker, &a);
     rt_qd_scratch_trim(c->st);
     return true;
 }
@@ -858,39 +884,21 @@ static bool rt_pr1_has_any_nf_f32(const float *w, int64_t n) {
     return pr1_as_has_any_nf_f32((const uint8_t *)w, n * 4, n) != 0;
 }
 
-static bool rt_pr1_scan_nf_1d(const float *w, int64_t Cout, int64_t inner_cin, int64_t K, RtPr1Nf1d **out_bounds) {
-    *out_bounds = NULL;
-    int64_t total = Cout * inner_cin * K;
-    if (__builtin_expect(!rt_pr1_has_any_nf_f32(w, total), 1)) return true;
-    if ((size_t)Cout > SIZE_MAX / sizeof(RtPr1Nf1d)) return false;
-    RtPr1Nf1d *b = (RtPr1Nf1d *)malloc((size_t)Cout * sizeof(RtPr1Nf1d));
-    if (!b) return false;
-    (void)pr1_as_scan_nf_1d((const uint8_t *)w, total * 4, (uint8_t *)b, Cout * (int64_t)sizeof(RtPr1Nf1d), Cout,
-                            inner_cin, K);
-    *out_bounds = b;
-    return true;
-}
-
-static bool rt_pr1_scan_nf_2d(const float *w, int64_t Cout, int64_t Cin, int64_t Kh, int64_t Kw,
-                              RtPr1Nf2d **out_bounds) {
-    *out_bounds = NULL;
+/* Bounds the non-finite taps of each output channel, or sets *out NULL when every weight is finite. Filters one row
+ * high get an RtPr1Nf1d per channel, others an RtPr1Nf2d. */
+static bool rt_pr1_scan_nf(const float *w, int64_t Cout, int64_t Cin, int64_t Kh, int64_t Kw, void **out) {
+    *out = NULL;
     int64_t total = Cout * Cin * Kh * Kw;
     if (__builtin_expect(!rt_pr1_has_any_nf_f32(w, total), 1)) return true;
-    if ((size_t)Cout > SIZE_MAX / sizeof(RtPr1Nf2d)) return false;
-    RtPr1Nf2d *b = (RtPr1Nf2d *)malloc((size_t)Cout * sizeof(RtPr1Nf2d));
+    const size_t rec = Kh == 1 ? sizeof(RtPr1Nf1d) : sizeof(RtPr1Nf2d);
+    if ((size_t)Cout > SIZE_MAX / rec) return false;
+    void *b = malloc((size_t)Cout * rec);
     if (!b) return false;
-    (void)pr1_as_scan_nf_2d((const uint8_t *)w, total * 4, (uint8_t *)b, Cout * (int64_t)sizeof(RtPr1Nf2d), Cout, Cin,
-                            Kh, Kw);
-    *out_bounds = b;
+    if (Kh == 1) (void)pr1_as_scan_nf_1d(PR1_CSPAN(w, total), PR1_SPAN((RtPr1Nf1d *)b, Cout), Cout, Cin, Kw);
+    else (void)pr1_as_scan_nf_2d(PR1_CSPAN(w, total), PR1_SPAN((RtPr1Nf2d *)b, Cout), Cout, Cin, Kh, Kw);
+    *out = b;
     return true;
 }
-
-typedef struct {
-    const float *x, *w, *bias;
-    float *y;
-    int64_t B, Cin, Lin, K, Lout, stride, pad, o_lo, o_hi;
-    const RtPr1Nf1d *nf_bounds;
-} RtPr1Conv1dArgs;
 
 #if RT_PR1_CAN_AVX512
 static RT_PR1_AVX512_FN int64_t rt_pr1_conv1d_dw_interior_avx512(const float *xr, const float *wr, float *yr, int64_t K,
@@ -965,36 +973,6 @@ static inline void rt_pr1_conv1d_dw_edge(const float *xr, const float *wr, float
     }
 }
 
-static void rt_pr1_conv1d_dw_worker(void *arg, int tid, int nt) {
-    const RtPr1Conv1dArgs *a = (const RtPr1Conv1dArgs *)arg;
-    Pr1Range rg = rt_pr1_range(a->B * a->Cin, tid, nt);
-    int64_t Lin = a->Lin, Lout = a->Lout, K = a->K, st = a->stride, pad = a->pad;
-    bool use_avx512 = rt_pr1_has_avx512();
-    for (int64_t bc = rg.r0; bc < rg.r1; ++bc) {
-        int64_t ch = bc % a->Cin;
-        const float *xr = a->x + bc * Lin, *wr = a->w + ch * K;
-        float *yr = a->y + bc * Lout;
-        float bv = a->bias ? a->bias[ch] : 0.0f;
-        int64_t nf_lo = a->nf_bounds ? a->nf_bounds[ch].lo : K;
-        int64_t nf_hi = a->nf_bounds ? a->nf_bounds[ch].hi : -1;
-        rt_pr1_conv1d_dw_edge(xr, wr, yr, Lin, K, st, pad, bv, nf_lo, nf_hi, 0, a->o_lo);
-        int64_t o = a->o_lo;
-#if RT_PR1_CAN_AVX512
-        if (st == 1 && use_avx512 && a->o_hi - a->o_lo >= 16)
-            o = rt_pr1_conv1d_dw_interior_avx512(xr, wr, yr, K, pad, bv, a->o_lo, a->o_hi);
-#else
-        (void)use_avx512;
-#endif
-        for (; o < a->o_hi; ++o) {
-            const float *xb = xr + (o * st - pad);
-            float acc = xb[0] * wr[0];
-            for (int64_t k = 1; k < K; ++k) acc += xb[k] * wr[k];
-            yr[o] = acc + bv;
-        }
-        rt_pr1_conv1d_dw_edge(xr, wr, yr, Lin, K, st, pad, bv, nf_lo, nf_hi, a->o_hi, Lout);
-    }
-}
-
 #if RT_PR1_CAN_AVX512
 /* Small inputs and large, partly padded filters: gather weights for 16 output
  * columns at a time. For each lane the input order is the original tap order.
@@ -1039,6 +1017,44 @@ typedef struct {
     const RtPr1Nf2d *nf2;
     bool one_d, by_co;
 } RtPr1ConvArgs;
+
+/* Depthwise rows are short, so their workers get only the fields they read, in two cache lines. */
+typedef struct {
+    const float *x, *w, *bias;
+    float *y;
+    int64_t B, Cin, Lin, K, Lout, stride, pad, o_lo, o_hi;
+    const RtPr1Nf1d *nf;
+} RtPr1DwArgs;
+
+static void rt_pr1_conv1d_dw_worker(void *arg, int tid, int nt) {
+    const RtPr1DwArgs *a = arg;
+    Pr1Range rg = rt_pr1_range(a->B * a->Cin, tid, nt);
+    int64_t Lin = a->Lin, Lout = a->Lout, K = a->K, st = a->stride, pad = a->pad;
+    bool use_avx512 = rt_pr1_has_avx512();
+    for (int64_t bc = rg.r0; bc < rg.r1; ++bc) {
+        int64_t ch = bc % a->Cin;
+        const float *xr = a->x + bc * Lin, *wr = a->w + ch * K;
+        float *yr = a->y + bc * Lout;
+        float bv = a->bias ? a->bias[ch] : 0.0f;
+        int64_t nf_lo = a->nf ? a->nf[ch].lo : K;
+        int64_t nf_hi = a->nf ? a->nf[ch].hi : -1;
+        rt_pr1_conv1d_dw_edge(xr, wr, yr, Lin, K, st, pad, bv, nf_lo, nf_hi, 0, a->o_lo);
+        int64_t o = a->o_lo;
+#if RT_PR1_CAN_AVX512
+        if (st == 1 && use_avx512 && a->o_hi - a->o_lo >= 16)
+            o = rt_pr1_conv1d_dw_interior_avx512(xr, wr, yr, K, pad, bv, a->o_lo, a->o_hi);
+#else
+        (void)use_avx512;
+#endif
+        for (; o < a->o_hi; ++o) {
+            const float *xb = xr + (o * st - pad);
+            float acc = xb[0] * wr[0];
+            for (int64_t k = 1; k < K; ++k) acc += xb[k] * wr[k];
+            yr[o] = acc + bv;
+        }
+        rt_pr1_conv1d_dw_edge(xr, wr, yr, Lin, K, st, pad, bv, nf_lo, nf_hi, a->o_hi, Lout);
+    }
+}
 
 extern __attribute__((visibility("hidden"))) int64_t pr1_as_sparse(
     const float *, const float *, float *, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, float);
@@ -1219,118 +1235,101 @@ static void rt_pr1_dense_worker(void *arg, int tid, int nt) {
     }
 }
 
-static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
-    if (c->ntoks != 12)
-        return rt_cfo_fail(c, "ERR_PARSE", "CPU_CONV1D_FWD expects x w bias_opt B Cin Lin Cout K stride pad groups");
-    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
-    int64_t v[8];
-    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs) ||
-        !rt_pr1_parse_i64s(c, 4, 8, v, "bad CPU_CONV1D_FWD args"))
+/* ---- 5 & 6. CPU_CONV1D_FWD and CPU_CONV2D_FWD ------------------------------ */
+/* What a convolution keeps on the stack while its workers run: the plan, and above it their arguments. */
+typedef struct {
+    Pr1ConvPlan pl;
+    union {
+        RtPr1DwArgs dw;
+        RtPr1ConvArgs all;
+    };
+} RtPr1ConvFrame;
+
+/* Plan the Conv2d of a ConvTranspose2d, for flipped weights in the first prefix bytes of scratch. The operands were
+ * checked before, which dtype -1 says. */
+static inline int64_t rt_pr1_plan_flipped(RtCfoCtx *c, const int64_t *v, int64_t prefix, Pr1ConvPlan *pl) {
+    return pr1_as_conv2d_plan((const uint8_t *)v, 88, -1, -1, -1, 0, 0, 0, prefix, rt_pr1_pool_nt_hint(&c->st->pool),
+                              PR1_SPAN(pl, 1));
+}
+
+/* Plan op from its integers v and run it on its operands s, all in f. wf is NULL, or the flipped weights of a
+ * ConvTranspose2d in the first prefix bytes of scratch. A Conv1d leaves v, which has room for it, as a Conv2d one row
+ * high. Inlined to keep one frame per operator. */
+static inline __attribute__((always_inline)) bool rt_pr1_run_conv(RtCfoCtx *c, int op, RtSlot *const *s, int64_t *v,
+                                                                  const float *wf, int64_t prefix, RtPr1ConvFrame *f) {
+    const bool one_d = op == PR1_CONV1D;
+    Pr1ConvPlan *pl = &f->pl;
+    if (!rt_pr1_ok(c, op, wf ? rt_pr1_plan_flipped(c, v, prefix, pl) : rt_pr1_plan(c, op, s, v, pl, sizeof(*pl))))
         return false;
-    int64_t bdt = bs ? (int64_t)bs->dtype : -1, bnum = bs ? bs->numel : 0;
-    Pr1Conv1dPlan pl = {0};
-    int64_t rc =
-        pr1_as_conv1d_plan((const uint8_t *)v, 64, (int64_t)xs->dtype, (int64_t)ws->dtype, bdt, xs->numel, ws->numel,
-                           bnum, rt_pr1_pool_nt_hint(&c->st->pool), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_CONV1D_FWD requires f32 slots", "invalid CPU_CONV1D_FWD geometry",
-                                "CPU_CONV1D_FWD scratch OOM");
-    RtSlot *out = rt_cfo_alloc_out(c, DT_F32, pl.yel);
+    RtSlot *out = rt_cfo_alloc_out(c, DT_F32, pl->yel);
     if (!out) return false;
-    int nt = (int)pl.nt_use;
-    if (nt > 1) {
-        rt_pool_init(&c->st->pool);
-        if (c->st->pool.nthreads < nt) {
-            (void)pr1_as_conv1d_plan((const uint8_t *)v, 64, (int64_t)xs->dtype, (int64_t)ws->dtype, bdt, xs->numel,
-                                     ws->numel, bnum, c->st->pool.nthreads, (uint8_t *)&pl, (int64_t)sizeof(pl));
-            nt = (int)pl.nt_use;
-        }
+    if (pl->nt_use > 1) rt_pool_init(&c->st->pool);
+    if (pl->nt_use > 1 && c->st->pool.nthreads < pl->nt_use)
+        (void)(wf ? rt_pr1_plan_flipped(c, v, prefix, pl) : rt_pr1_plan(c, op, s, v, pl, sizeof(*pl)));
+    const float *x = s[0]->host_ptr, *w = wf ? wf : s[1]->host_ptr, *bias = s[2] ? s[2]->host_ptr : NULL;
+    if (one_d) {
+        v[10] = v[6];
+        v[8] = v[5];
+        v[6] = v[4];
+        v[4] = v[3];
+        v[3] = v[2];
+        v[2] = v[5] = v[7] = 1;
+        v[9] = 0;
     }
-    RtPr1Nf1d *nf_bounds = NULL;
-    if (pl.need_nf &&
-        !rt_pr1_scan_nf_1d((const float *)ws->host_ptr, v[3], pl.mode == PR1_CONV1D_DW ? 1 : v[1], v[4], &nf_bounds))
-        return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV1D_FWD nf_bounds OOM");
-    float *col_buf = NULL;
-    if (pl.mode == PR1_CONV1D_DENSE && pl.need_col) {
-        void *raw_col = rt_qd_scratch(c->st, (size_t)pl.scratch_bytes);
-        if (!raw_col) {
-            free(nf_bounds);
-            return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV1D_FWD scratch OOM");
-        }
-        col_buf = (float *)(void *)(((uintptr_t)raw_col + 63u) & ~(uintptr_t)63u);
+    void *nf = NULL;
+    if (pl->need_nf && !rt_pr1_scan_nf(w, v[4], pl->mode == PR1_CONV_DW ? 1 : v[1], v[5], v[6], &nf)) {
+        if (!one_d) rt_qd_scratch_trim(c->st);
+        return rt_cfo_fail(c, "ERR_OOM", one_d ? "CPU_CONV1D_FWD nf_bounds OOM" : "CPU_CONV2D_FWD nf_bounds OOM");
     }
-    if (pl.mode == PR1_CONV1D_DW) {
-        RtPr1Conv1dArgs a = {xs->host_ptr, ws->host_ptr, bs ? bs->host_ptr : NULL, out->host_ptr,
-                             v[0], v[1], v[2], v[4], pl.lout, v[5], v[6], pl.o_lo, pl.o_hi, nf_bounds};
-        rt_pr1_dispatch(&c->st->pool, nt, rt_pr1_conv1d_dw_worker, &a);
+    float *col = NULL;
+    if (pl->total_scratch > 0) {
+        uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)pl->total_scratch);
+        if (!scr) {
+            free(nf);
+            return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[op].oom);
+        }
+        col = (float *)(void *)(((uintptr_t)(scr + prefix) + 63u) & ~(uintptr_t)63u);
+    }
+    if (pl->mode == PR1_CONV_DW) {
+        f->dw = (RtPr1DwArgs){x,        w,    bias,  out->host_ptr, v[0],     v[1], v[3], v[6],
+                              pl->wout, v[8], v[10], pl->o_lo,      pl->o_hi, nf};
+        rt_pr1_dispatch(&c->st->pool, (int)pl->nt_use, rt_pr1_conv1d_dw_worker, &f->dw);
     } else {
-        int64_t cv[] = {v[0], v[1], 1, v[2], v[3], 1, v[4], 1, v[5], 0, v[6]};
-        RtPr1ConvArgs a = {xs->host_ptr, ws->host_ptr, bs ? bs->host_ptr : NULL, out->host_ptr, col_buf,
-                           cv, 1, pl.lout, pl.col_stride, v[3], nf_bounds, NULL, true, false};
-        rt_pr1_dispatch(&c->st->pool, nt,
-                        pl.mode == PR1_CONV1D_SPARSE ? rt_pr1_sparse_worker : rt_pr1_dense_worker, &a);
+        f->all = (RtPr1ConvArgs){x, w, bias, out->host_ptr, col, v, pl->hout, pl->wout, pl->col_stride, pl->co_tile,
+                                 v[5] == 1 ? nf : NULL, v[5] == 1 ? NULL : nf, one_d, pl->mode == PR1_CONV_GEMM_CO};
+        rt_pr1_dispatch(&c->st->pool, (int)pl->nt_use,
+                        pl->mode == PR1_CONV_SPARSE ? rt_pr1_sparse_worker : rt_pr1_dense_worker, &f->all);
     }
-    free(nf_bounds);
+    free(nf);
+    if (!one_d) rt_qd_scratch_trim(c->st);
     return true;
 }
 
-/* ---- 6 & 7. CPU_CONV2D_FWD + CPU_CONV_TRANSPOSE2D_FWD -------------------- */
-static bool rt_pr1_run_conv2d_f32_ex(RtCfoCtx *c, const float *xp, const float *wp, const float *bp, const int64_t *v,
-                                     int64_t chk_dts, int64_t xnum, int64_t wnum, int64_t bnum,
-                                     size_t scratch_prefix_bytes) {
-    Pr1Conv2dPlan pl = {0};
-    int64_t rc = pr1_as_conv2d_plan((const uint8_t *)v, 88, chk_dts, xnum, wnum, bnum, (int64_t)scratch_prefix_bytes,
-                                    rt_pr1_pool_nt_hint(&c->st->pool), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_CONV2D_FWD requires f32 slots", "invalid conv2d spatial dimensions",
-                                "CPU_CONV2D_FWD scratch OOM");
-    RtSlot *out = rt_cfo_alloc_out(c, DT_F32, pl.yel);
-    if (!out) return false;
-    int nt = (int)pl.nt_use;
-    if (nt > 1) {
-        rt_pool_init(&c->st->pool);
-        if (c->st->pool.nthreads < nt) {
-            (void)pr1_as_conv2d_plan((const uint8_t *)v, 88, chk_dts, xnum, wnum, bnum, (int64_t)scratch_prefix_bytes,
-                                     c->st->pool.nthreads, (uint8_t *)&pl, (int64_t)sizeof(pl));
-            nt = (int)pl.nt_use;
-        }
-    }
-    RtPr1Nf2d *nf_bounds = NULL;
-    if (pl.mode == PR1_CONV2D_SPARSE && pl.need_nf && !rt_pr1_scan_nf_2d(wp, v[4], v[1], v[5], v[6], &nf_bounds)) {
-        rt_qd_scratch_trim(c->st);
-        return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV2D_FWD nf_bounds OOM");
-    }
-    float *col_buf = NULL;
-    if (pl.mode != PR1_CONV2D_SPARSE && pl.total_scratch > 0) {
-        uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)pl.total_scratch);
-        if (!scr) {
-            free(nf_bounds);
-            return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV2D_FWD scratch OOM");
-        }
-        col_buf = (float *)(void *)(((uintptr_t)(scr + scratch_prefix_bytes) + 63u) & ~(uintptr_t)63u);
-    }
-    RtPr1ConvArgs a = {xp, wp, bp, out->host_ptr, col_buf, v, pl.hout, pl.wout, pl.col_stride, pl.co_tile,
-                       NULL, nf_bounds, false, pl.mode == PR1_CONV2D_GEMM_CO};
-    rt_pr1_dispatch(&c->st->pool, nt, pl.mode == PR1_CONV2D_SPARSE ? rt_pr1_sparse_worker : rt_pr1_dense_worker, &a);
-    free(nf_bounds);
-    rt_qd_scratch_trim(c->st);
-    return true;
+static bool rt_cfo_conv1d_fwd(RtCfoCtx *c) {
+    RtSlot *s[3] = {NULL};
+    struct {
+        RtPr1ConvFrame f;
+        PR1_GAP(128)
+        int64_t v[11];
+    } a;
+    return rt_pr1_args(c, PR1_CONV1D, s, a.v) && rt_pr1_run_conv(c, PR1_CONV1D, s, a.v, NULL, 0, &a.f);
+}
+
+/* Not inlined, so that a request refused before it, or a ConvTranspose2d by scatter, needs no stack for this frame. */
+static __attribute__((noinline)) bool rt_pr1_conv2d(RtCfoCtx *c, RtSlot *const *s, int64_t *v, const float *wf,
+                                                    int64_t prefix) {
+    RtPr1ConvFrame f;
+    return rt_pr1_run_conv(c, PR1_CONV2D, s, v, wf, prefix, &f);
 }
 
 static bool rt_cfo_conv2d_fwd(RtCfoCtx *c) {
-    if (c->ntoks != 15)
-        return rt_cfo_fail(c, "ERR_PARSE", "CPU_CONV2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw sh sw ph pw");
-    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
+    RtSlot *s[3] = {NULL};
     int64_t v[11];
-    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs) ||
-        !rt_pr1_parse_i64s(c, 4, 11, v, "bad CPU_CONV2D_FWD args"))
-        return false;
-    int64_t chk_dts = (int64_t)xs->dtype | ((int64_t)ws->dtype << 8) | ((bs ? (int64_t)bs->dtype + 1 : 0) << 16);
-    return rt_pr1_run_conv2d_f32_ex(c, (const float *)xs->host_ptr, (const float *)ws->host_ptr,
-                                    bs ? (const float *)bs->host_ptr : NULL, v, chk_dts, xs->numel, ws->numel,
-                                    bs ? bs->numel : 0, 0u);
+    return rt_pr1_args(c, PR1_CONV2D, s, v) && rt_pr1_conv2d(c, s, v, NULL, 0);
 }
 
+/* ---- 7. CPU_CONV_TRANSPOSE2D_FWD ------------------------------------------ */
+/* Each worker gets a compact argument block: with a shared one the scatter loop ran several percent slower. */
 typedef struct {
     const float *wsrc;
     float *wf;
@@ -1397,57 +1396,46 @@ static void rt_pr1_conv_t2d_col2im_worker(void *arg, int tid, int nt) {
     }
 }
 
-static bool rt_pr1_run_conv_t2d_col2im(RtCfoCtx *c, const float *xp, const float *wp, const float *bp, const int64_t *v,
-                                       const Pr1ConvT2dPlan *pl, bool trim_scratch) {
+/* Flip the weights w into wf. True if a weight is not finite. A frame of its own, gone before the convolution runs. */
+static __attribute__((noinline)) bool rt_pr1_flip(RtCfoCtx *c, const float *w, float *wf, const int64_t *v,
+                                                  const Pr1ConvT2dPlan *pl) {
+    RtPr1WFlipArgs a = {w, wf, v[1], v[4], pl->k2, {0}};
+    rt_pr1_dispatch(&c->st->pool, (int)pl->nt_wflip, rt_pr1_wflip_worker, &a);
+    bool nf = false;
+    for (int t = 0; t < pl->nt_wflip; ++t) nf |= a.nonfinite[t] != 0;
+    return nf;
+}
+
+static __attribute__((noinline)) bool rt_pr1_scatter(RtCfoCtx *c, RtSlot *const *s, const int64_t *v,
+                                                     const Pr1ConvT2dPlan *pl) {
     RtSlot *out = rt_cfo_alloc_out(c, DT_F32, pl->yel);
-    if (!out) {
-        if (trim_scratch) rt_qd_scratch_trim(c->st);
-        return false;
-    }
+    if (!out) return false;
     RtPr1ConvT2dCol2imArgs a = {
-        xp, wp, bp, (float *)out->host_ptr, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], pl->hout, pl->wout};
+        s[0]->host_ptr, s[1]->host_ptr, s[2] ? s[2]->host_ptr : NULL, out->host_ptr, v[0], v[1], v[2], v[3], v[4],
+        v[5],           v[6],           v[7],                         v[8],          pl->hout, pl->wout};
     rt_pr1_dispatch(&c->st->pool, (int)pl->nt_col2im, rt_pr1_conv_t2d_col2im_worker, &a);
-    if (trim_scratch) rt_qd_scratch_trim(c->st);
     return true;
 }
 
 static bool rt_cfo_conv_transpose2d_fwd(RtCfoCtx *c) {
-    if (c->ntoks != 13)
-        return rt_cfo_fail(c, "ERR_PARSE",
-                           "CPU_CONV_TRANSPOSE2D_FWD expects x w bias_opt B Cin Hin Win Cout Kh Kw ph pw");
-    RtSlot *xs = NULL, *ws = NULL, *bs = NULL;
-    int64_t v[9];
-    if (!rt_cfo_ref(c, 1, &xs) || !rt_cfo_ref(c, 2, &ws) || !rt_cfo_opt_ref(c, 3, &bs) ||
-        !rt_pr1_parse_i64s(c, 4, 9, v, "bad CPU_CONV_TRANSPOSE2D_FWD args"))
-        return false;
-    Pr1ConvT2dPlan pl = {0};
-    int64_t rc = pr1_as_conv_t2d_plan((const uint8_t *)v, 72, (int64_t)xs->dtype, (int64_t)ws->dtype,
-                                      bs ? (int64_t)bs->dtype : -1, xs->numel, ws->numel, bs ? bs->numel : 0,
-                                      rt_pr1_pool_nt_hint(&c->st->pool), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_CONV_TRANSPOSE2D_FWD requires f32 slots",
-                                "CPU_CONV_TRANSPOSE2D_FWD shape mismatch", "CPU_CONV_TRANSPOSE2D_FWD scratch OOM");
-    const float *xp = (const float *)xs->host_ptr, *wp = (const float *)ws->host_ptr;
-    const float *bp = bs ? (const float *)bs->host_ptr : NULL;
-    if (pl.use_col2im) return rt_pr1_run_conv_t2d_col2im(c, xp, wp, bp, v, &pl, false);
-    uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)pl.total_scratch);
-    if (!scr) return rt_cfo_fail(c, "ERR_OOM", "CPU_CONV_TRANSPOSE2D_FWD scratch OOM");
-    float *wf = (float *)(void *)scr;
-    RtPr1WFlipArgs fa = {wp, wf, v[1], v[4], pl.k2, {0}};
-    int nt_f = (int)pl.nt_wflip;
-    if (nt_f > 1) {
-        rt_pool_init(&c->st->pool);
-        if (c->st->pool.nthreads < nt_f) nt_f = c->st->pool.nthreads;
+    RtSlot *s[3] = {NULL};
+    int64_t v[11]; /* of the ConvTranspose2d, then of the Conv2d it runs */
+    Pr1ConvT2dPlan pl;
+    if (!rt_pr1_begin(c, PR1_CONV_T2D, s, v, &pl, sizeof(pl))) return false;
+    if (pl.use_col2im) return rt_pr1_scatter(c, s, v, &pl);
+    float *wf = (float *)rt_qd_scratch(c->st, (size_t)pl.total_scratch);
+    if (!wf) return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[PR1_CONV_T2D].oom);
+    if (pl.nt_wflip > 1) rt_pool_init(&c->st->pool); /* here, not with the flip's frame on the stack */
+    /* Zero padding times a non-finite weight is NaN in the forward form only. */
+    if (rt_pr1_flip(c, s[1]->host_ptr, wf, v, &pl) && (pl.ph2 > 0 || pl.pw2 > 0)) {
+        bool ok = rt_pr1_scatter(c, s, v, &pl);
+        rt_qd_scratch_trim(c->st);
+        return ok;
     }
-    if (nt_f > 1) rt_pool_run(&c->st->pool, nt_f, rt_pr1_wflip_worker, &fa);
-    else rt_pr1_wflip_worker(&fa, 0, 1);
-    if (pl.ph2 > 0 || pl.pw2 > 0) {
-        int has_nf = 0;
-        for (int t = 0; t < nt_f; ++t) has_nf |= fa.nonfinite[t];
-        if (has_nf) return rt_pr1_run_conv_t2d_col2im(c, xp, wp, bp, v, &pl, true);
-    }
-    int64_t cv[11] = {v[0], v[1], v[2], v[3], v[4], v[5], v[6], 1, 1, pl.ph2, pl.pw2};
-    return rt_pr1_run_conv2d_f32_ex(c, xp, wf, bp, cv, -1, 0, 0, 0, (size_t)pl.wf_bytes);
+    v[7] = v[8] = 1;
+    v[9] = pl.ph2;
+    v[10] = pl.pw2;
+    return rt_pr1_conv2d(c, s, v, wf, pl.wf_bytes);
 }
 
 /* ---- 8. CPU_ISTFT_F64 (8-frame AVX-512 Radix-4/2 Stockham IRFFT + OLA) --- */
@@ -1492,13 +1480,12 @@ static bool rt_pr1_istft_ensure_tw(RtState *st, int64_t n_fft) {
 }
 
 typedef struct {
-    const double *re, *im, *win_scaled, *tw, *inv_per, *inv_left, *inv_right;
-    double *out, *ola_bufs[64], *fft_bufs[64], *seam_buf;
-    int32_t *seam_slot;
-    int bad_flags[64], extreme_flags[64], out_bad_flags[64];
+    const double *re, *im, *win_scaled, *tw, *inv;
+    double *out, *buf;
+    uint8_t bad_flags[64], extreme_flags[64], out_bad_flags[64];
     int64_t n_fft, hop;
+    const int32_t *seam_slot;
     Pr1IstftPlan pl;
-    Pr1IstftTabs tabs;
 } RtPr1IstftArgs;
 
 /* Radix-4 inputs and their first sums, before the twiddles. */
@@ -1961,12 +1948,11 @@ static void rt_pr1_istft_pass1_worker(void *arg, int tid, int nt) {
     (void)nt;
     RtPr1IstftArgs *a = (RtPr1IstftArgs *)arg;
     if (tid >= a->pl.nt_eff) return;
-    int64_t f0 = a->tabs.f0_t[tid], f1 = a->tabs.f1_t[tid];
-    int64_t base = a->tabs.base_t[tid], end = a->tabs.end_t[tid];
-    double *ola = a->ola_bufs[tid];
+    int64_t f0 = a->pl.f0_t[tid], f1 = a->pl.f1_t[tid], base = a->pl.base_t[tid], end = a->pl.end_t[tid];
+    double *ola = a->buf + a->pl.ola_at[tid], *seam = a->buf + a->pl.seam_at;
     memset(ola, 0, (size_t)(end - base) * sizeof(double));
     int64_t M = a->pl.M;
-    double *bufA = a->fft_bufs[tid], *bufB = bufA + 16 * M;
+    double *bufA = a->buf + a->pl.fft_at[tid], *bufB = bufA + 16 * M;
     int bad = 0, ext = 0;
     int64_t f = f0;
 #if RT_PR1_CAN_AVX512
@@ -1977,7 +1963,7 @@ static void rt_pr1_istft_pass1_worker(void *arg, int tid, int nt) {
             if (a->seam_slot) {
                 for (int u = 0; u < 8; ++u) {
                     int32_t sl = a->seam_slot[f + u];
-                    sp[u] = sl >= 0 ? (a->seam_buf + (size_t)sl * (size_t)a->n_fft) : NULL;
+                    sp[u] = sl >= 0 ? (seam + (size_t)sl * (size_t)a->n_fft) : NULL;
                     if (sl >= 0) any_s = true;
                 }
             }
@@ -1996,7 +1982,7 @@ static void rt_pr1_istft_pass1_worker(void *arg, int tid, int nt) {
 #endif
     for (; f < f1; ++f) {
         double *sd =
-            (a->seam_slot && a->seam_slot[f] >= 0) ? (a->seam_buf + (size_t)a->seam_slot[f] * (size_t)a->n_fft) : NULL;
+            (a->seam_slot && a->seam_slot[f] >= 0) ? (seam + (size_t)a->seam_slot[f] * (size_t)a->n_fft) : NULL;
         rt_pr1_istft_frame_scalar(a->re + f * a->pl.n_bins, a->im + f * a->pl.n_bins, a->win_scaled, a->tw, a->n_fft,
                                   bufA, bufB, ola + (f * a->hop - base), sd, &bad, &ext);
         if (__builtin_expect(bad != 0, 0)) {
@@ -2012,12 +1998,6 @@ static void rt_pr1_istft_pass1_worker(void *arg, int tid, int nt) {
     a->extreme_flags[tid] = ext;
 }
 
-static bool rt_pr1_istft_nola_fail(RtCfoCtx *c, int64_t rc) {
-    rt_qd_scratch_trim(c->st);
-    return rt_cfo_fail(c, "ERR_INVALID_ARG",
-                       rc == -2 ? "CPU_ISTFT_F64 window energy overflow" : "CPU_ISTFT_F64 NOLA violated");
-}
-
 static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
     RtPr1IstftArgs *a = (RtPr1IstftArgs *)arg;
     Pr1Range rg = rt_pr1_range(a->pl.eff_len, tid, nt);
@@ -2026,19 +2006,21 @@ static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
     int64_t pos = a->pl.trim + rg.r0, pos_end = a->pl.trim + rg.r1;
     while (pos < pos_end) {
         Pr1IstftSeg sg = {0};
-        (void)pr1_as_istft_pass2_seg((const uint8_t *)&a->tabs, (int64_t)sizeof(a->tabs), a->pl.nt_eff, pos, pos_end,
-                                     a->pl.int_lo, a->pl.int_hi, (uint8_t *)&sg, (int64_t)sizeof(sg));
+        /* The four worker tables from f0_t on, addressed from the whole plan because they span four members. */
+        (void)pr1_as_istft_pass2_seg((const uint8_t *)&a->pl + offsetof(Pr1IstftPlan, f0_t), 4 * sizeof(a->pl.f0_t),
+                                     a->pl.nt_eff, pos, pos_end, a->pl.int_lo, a->pl.int_hi,
+                                     PR1_SPAN(&sg, 1));
         int64_t seg = sg.next_chg - pos, r = sg.is_int ? pos % a->hop : 0;
         double *dst = a->out + (pos - a->pl.trim);
-        const double *src = dst, *inv = sg.is_int               ? a->inv_per
-                                        : pos < a->pl.int_lo ? a->inv_left + (pos - a->pl.trim)
-                                                             : a->inv_right + (pos - a->pl.int_hi);
+        const double *src = dst, *inv = a->inv; /* one period, the left edge, the right edge */
+        if (!sg.is_int) inv += a->hop + (pos < a->pl.int_lo ? pos - a->pl.trim : a->pl.left_n + pos - a->pl.int_hi);
         if (sg.ncov == 1)
-            src = a->ola_bufs[sg.cover0] + (pos - a->tabs.base_t[sg.cover0]);
+            src = a->buf + a->pl.ola_at[sg.cover0] + (pos - a->pl.base_t[sg.cover0]);
         else
-            rt_pr1_must(pr1_as_istft_seam((uint8_t *)dst, seg * 8, (const uint8_t *)a->seam_buf,
-                                          a->pl.n_seam_frames * a->n_fft * 8, (const uint8_t *)a->seam_slot,
-                                          a->pl.n_frames * 4, a->n_fft, a->hop, a->pl.n_frames, pos));
+            rt_pr1_must(pr1_as_istft_seam(PR1_SPAN(dst, seg),
+                                          PR1_SPAN(a->buf + a->pl.seam_at, a->pl.n_seam_frames * a->n_fft),
+                                          PR1_SPAN(a->seam_slot, a->pl.n_frames), a->n_fft, a->hop, a->pl.n_frames,
+                                          pos));
 #if RT_PR1_CAN_AVX512
         if (sg.ncov == 1 && sg.is_int && seg >= 8 && rt_pr1_has_avx512()) {
             rt_pr1_istft_norm_chunk_avx512(dst, src, inv, a->hop, pos, seg, &obad);
@@ -2058,209 +2040,146 @@ static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
     a->out_bad_flags[tid] = obad;
 }
 
-static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const double *im, const double *wsrc,
-                                      int64_t win_sz, int64_t n_frames, int64_t n_bins, int64_t n_fft, int64_t hop,
-                                      int64_t trim, int64_t eff_len, bool center, const double *tw) {
-    const int OLA_NB = 64;
-    Pr1IstftExtPlan ep = {0};
-    if (pr1_as_istft_ext_plan(n_fft, win_sz, n_bins, eff_len, (uint8_t *)&ep, (int64_t)sizeof(ep)) != PR1_OK)
+/* The first three come from pr1_as_istft_window and pr1_as_istft_setup. */
+enum {
+    PR1_ISTFT_BIG_ENERGY = -2,
+    PR1_ISTFT_BAD_WINDOW = -11,
+    PR1_ISTFT_ZERO_WINDOW = -12,
+    PR1_ISTFT_BAD_SPECTRUM = -21,
+    PR1_ISTFT_BAD_OUTPUT = -22
+};
+
+/* Drop oversized scratch and report rc; any other negative rc is a window that does not overlap. */
+static bool rt_pr1_istft_fail(RtCfoCtx *c, int64_t rc) {
+    rt_qd_scratch_trim(c->st);
+    return rt_cfo_fail(c, "ERR_INVALID_ARG",
+                       rc == PR1_ISTFT_BAD_WINDOW      ? "CPU_ISTFT_F64 non-finite window"
+                       : rc == PR1_ISTFT_ZERO_WINDOW   ? "CPU_ISTFT_F64 zero window energy"
+                       : rc == PR1_ISTFT_BIG_ENERGY    ? "CPU_ISTFT_F64 window energy overflow"
+                       : rc == PR1_ISTFT_BAD_SPECTRUM  ? "CPU_ISTFT_F64 non-finite spectrum"
+                       : rc == PR1_ISTFT_BAD_OUTPUT    ? "CPU_ISTFT_F64 output overflow"
+                                                       : "CPU_ISTFT_F64 NOLA violated");
+}
+
+/* Extended range: transform each frame, or each magnitude band of a frame whose spectrum is too wide for one transform,
+ * and add it to accumulators of 64 exponent bands per sample. pr1_as_istft_ext_init gives the scratch offsets. The loop
+ * is C because handing its state to a leaf at every transform made tiny transforms over 10 percent slower. */
+static bool rt_pr1_istft_extended(RtCfoCtx *c, const RtPr1IstftArgs *a, const Pr1Req *rq, const RtSlot *win) {
+    Pr1IstftExt x;
+    if (pr1_as_istft_ext_init(PR1_CSPAN(rq, 1), PR1_CSPAN(&a->pl, 1), PR1_SPAN(&x, 1)) != PR1_OK)
         return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 extreme scratch OOM");
-    int64_t M = ep.M;
-    uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)ep.total_bytes);
+    uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)x.total_bytes);
     if (!scr) return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 extreme scratch OOM");
-    double *p = (double *)(void *)(((uintptr_t)scr + 63u) & ~(uintptr_t)63u);
-    double *wpad = p, *mpref = p + n_fft, *btabs = p + 5 * n_fft;
-    double *bufA = btabs + 20 * n_fft, *bufB = bufA + 2 * M, *re_b = bufB + 2 * M, *im_b = re_b + n_bins;
-    double *eloc = im_b + n_bins, *ola_b = eloc + eff_len;
-    int32_t *ew_arr = (int32_t *)(void *)(((uintptr_t)(ola_b + (int64_t)OLA_NB * eff_len) + 63u) & ~(uintptr_t)63u);
-    memset(ola_b, 0, (size_t)((int64_t)OLA_NB * eff_len) * sizeof(double));
-    (void)pr1_as_istft_ext_build_max_tabs((const uint8_t *)wsrc, win_sz * 8, win_sz, n_fft, hop, n_frames,
-                                          (uint8_t *)wpad, n_fft * 8, (uint8_t *)mpref, 4 * n_fft * 8);
-    for (int b = 0; b < 5; ++b) {
-        int bc = -960 + 480 * b;
-        rt_pr1_must(pr1_as_istft_energy((const uint8_t *)wpad, n_fft * 8, (uint8_t *)(btabs + (int64_t)b * 4 * n_fft),
-                                        4 * n_fft * 8, hop, n_frames, bc,
-                                        bc + 280 <= 1023 ? ldexp(1.0, bc + 280) : DBL_MAX));
-    }
-    int64_t rc = pr1_as_istft_ext_energy((const uint8_t *)mpref, 24 * n_fft * 8, (uint8_t *)eloc, eff_len * 8,
-                                         (uint8_t *)ew_arr, eff_len * 4, n_fft, hop, n_frames, trim, center ? 1 : 0);
-    if (rc < 0) return rt_pr1_istft_nola_fail(c, rc);
-    int64_t min_nz_bits = rt_pr1_fp_daz_active() ? INT64_C(0x0010000000000000) : INT64_C(1);
-    for (int64_t f = 0; f < n_frames; ++f) {
-        const double *rf = re + f * n_bins, *imf = im + f * n_bins;
-        Pr1IstftFrameScan fs = {0};
-        int64_t fsc = pr1_as_istft_ext_scan_frame((const uint8_t *)rf, n_bins * 8, (const uint8_t *)imf, n_bins * 8,
-                                                  n_bins, min_nz_bits, (uint8_t *)&fs, (int64_t)sizeof(fs));
-        if (fsc < 0) {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 non-finite spectrum");
-        }
-        if (fsc == 0) continue;
-        uint64_t hi_cap_bits = UINT64_C(0x7FF0000000000000);
+    double *p = (double *)(void *)(((uintptr_t)scr + 63u) & ~(uintptr_t)63u), *bands = p + x.at_bands;
+    double *re_b = p + 27 * x.n, *im_b = re_b + x.n_bins, *energy = p + x.at_energy;
+    int32_t *ew = (int32_t *)(void *)(p + x.at_ew);
+    memset(bands, 0, (size_t)(64 * x.eff_len) * sizeof(double));
+    int64_t rc = pr1_as_istft_ext_begin(PR1_CSPAN(&x, 1), PR1_CSPAN((const double *)win->host_ptr, win->numel),
+                                        PR1_SPAN(p, x.n), PR1_SPAN(p + x.n, 24 * x.n), PR1_SPAN(energy, x.eff_len),
+                                        PR1_SPAN(ew, x.eff_len));
+    if (rc < 0) return rt_pr1_istft_fail(c, rc);
+    for (int64_t f = 0; f < x.n_frames; ++f) {
+        const double *rf = a->re + f * x.n_bins, *imf = a->im + f * x.n_bins;
+        Pr1IstftFrameScan fs;
+        rc = pr1_as_istft_ext_scan_frame(PR1_CSPAN(rf, x.n_bins), PR1_CSPAN(imf, x.n_bins), x.n_bins, x.min_nz,
+                                         PR1_SPAN(&fs, 1));
+        if (rc < 0) return rt_pr1_istft_fail(c, PR1_ISTFT_BAD_SPECTRUM);
+        if (rc == 0) continue;
+        uint64_t hi_cap = UINT64_C(0x7FF0000000000000);
         for (int band = 0; band < 7; ++band) {
-            Pr1IstftMaskOut mo = {0};
-            if (pr1_as_istft_ext_band_mask((const uint8_t *)rf, n_bins * 8, (const uint8_t *)imf, n_bins * 8, n_bins,
-                                           fs.multi_band, (int64_t)fs.fmax_bits, (int64_t)hi_cap_bits, min_nz_bits,
-                                           (uint8_t *)re_b, n_bins * 8, (uint8_t *)im_b, n_bins * 8, (uint8_t *)&mo,
-                                           (int64_t)sizeof(mo)) <= 0)
-                break;
-            double s_in = 0.0;
-            memcpy(&s_in, &mo.s_in_bits, sizeof(s_in));
+            Pr1IstftMaskOut mo;
+            rc = pr1_as_istft_ext_band_mask(PR1_CSPAN(rf, x.n_bins), PR1_CSPAN(imf, x.n_bins), x.n_bins, fs.multi_band,
+                                            (int64_t)fs.fmax_bits, (int64_t)hi_cap, x.min_nz, PR1_SPAN(re_b, x.n_bins),
+                                            PR1_SPAN(im_b, x.n_bins), PR1_SPAN(&mo, 1));
+            rt_pr1_must(rc < 0);
+            if (rc == 0) break;
             int bad = 0;
             double *ar = NULL, *ai = NULL;
-            rt_pr1_istft_irfft_core(fs.multi_band ? re_b : rf, fs.multi_band ? im_b : imf, s_in, tw, n_fft, bufA, bufB,
-                                    &ar, &ai, &bad, NULL);
-            if (bad) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 non-finite spectrum");
-            }
-            rt_pr1_must(pr1_as_istft_ext_add((const uint8_t *)ar, M * 8, (const uint8_t *)ai, M * 8,
-                                             (const uint8_t *)wpad, n_fft * 8, (const uint8_t *)eloc, eff_len * 8,
-                                             (const uint8_t *)ew_arr, eff_len * 4, (uint8_t *)ola_b,
-                                             (int64_t)OLA_NB * eff_len * 8, f * hop - trim, mo.fe));
-            if (!fs.multi_band || mo.lo_cut_bits <= (uint64_t)min_nz_bits) break;
-            hi_cap_bits = mo.lo_cut_bits;
+            rt_pr1_istft_irfft_core(fs.multi_band ? re_b : rf, fs.multi_band ? im_b : imf, mo.s_in, a->tw, x.n,
+                                    p + 25 * x.n, p + 26 * x.n, &ar, &ai, &bad, NULL);
+            if (bad) return rt_pr1_istft_fail(c, PR1_ISTFT_BAD_SPECTRUM);
+            rt_pr1_must(pr1_as_istft_ext_add(PR1_CSPAN(ar, x.n / 2), PR1_CSPAN(ai, x.n / 2), PR1_CSPAN(p, x.n),
+                                             PR1_CSPAN(energy, x.eff_len), PR1_CSPAN(ew, x.eff_len),
+                                             PR1_SPAN(bands, 64 * x.eff_len), f * x.hop - x.trim, mo.fe));
+            if (!fs.multi_band || mo.lo_cut_bits <= (uint64_t)x.min_nz) break;
+            hi_cap = mo.lo_cut_bits;
         }
     }
-    RtSlot *out = rt_cfo_alloc_out(c, DT_F64, eff_len);
-    if (!out) {
-        rt_qd_scratch_trim(c->st);
-        return false;
-    }
-    if (pr1_as_istft_ext_sum((const uint8_t *)ola_b, (int64_t)OLA_NB * eff_len * 8, (const uint8_t *)eloc, eff_len * 8,
-                             (uint8_t *)out->host_ptr, eff_len * 8) != 0) {
-        rt_qd_scratch_trim(c->st);
-        return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 output overflow");
-    }
+    RtSlot *out = rt_cfo_alloc_out(c, DT_F64, x.eff_len);
+    if (out && pr1_as_istft_ext_sum(PR1_CSPAN(bands, 64 * x.eff_len), PR1_CSPAN(energy, x.eff_len),
+                                    out->host_ptr, x.eff_len * 8) != 0)
+        return rt_pr1_istft_fail(c, PR1_ISTFT_BAD_OUTPUT);
     rt_qd_scratch_trim(c->st);
-    return true;
+    return out != NULL;
+}
+
+/* The planner fills the plan and its worker tables, which follow it, as two slices. */
+static inline int64_t rt_pr1_plan_istft(const Pr1Req *rq, Pr1IstftPlan *pl) {
+    const int64_t at = offsetof(Pr1IstftPlan, f0_t);
+    return pr1_as_istft_plan_all(PR1_CSPAN(rq, 1), (uint8_t *)pl, at, (uint8_t *)pl + at, (int64_t)sizeof(*pl) - at);
 }
 
 static bool rt_cfo_istft_f64(RtCfoCtx *c) {
-    if (c->ntoks != 8) return rt_cfo_fail(c, "ERR_PARSE", "CPU_ISTFT_F64 expects re im win n_fft hop center out_len");
-    RtSlot *res = NULL, *ims = NULL, *ws = NULL;
-    int64_t v[4];
-    if (!rt_cfo_ref(c, 1, &res) || !rt_cfo_ref(c, 2, &ims) || !rt_cfo_ref(c, 3, &ws) ||
-        !rt_pr1_parse_i64s(c, 4, 4, v, "bad CPU_ISTFT_F64 args"))
-        return false;
-    int64_t dts = (int64_t)res->dtype | ((int64_t)ims->dtype << 8) | ((int64_t)ws->dtype << 16);
-    int pnt = rt_pr1_pool_nt_hint(&c->st->pool);
+    RtSlot *s[3] = {NULL};
+    Pr1Req rq;
     RtPr1IstftArgs a;
-    memset(&a, 0, sizeof(a));
-    int64_t rc =
-        pr1_as_istft_plan((const uint8_t *)v, 32, dts, res->numel, ims->numel, ws->numel, pnt, (uint8_t *)&a.pl,
-                          (int64_t)sizeof(a.pl), (uint8_t *)&a.tabs, (int64_t)sizeof(a.tabs));
-    if (rc != PR1_OK)
-        return rt_pr1_plan_fail(c, rc, "CPU_ISTFT_F64 requires f64 slots", "invalid CPU_ISTFT_F64 parameters",
-                                "CPU_ISTFT_F64 scratch OOM");
-    int64_t n_fft = v[0], hop = v[1], center = v[2], win_sz = ws->numel;
+    int64_t v[4];
+    if (!rt_pr1_args(c, PR1_ISTFT, s, v)) return false;
+    rt_pr1_fill(c, PR1_ISTFT, s, v, 0.0, &rq);
+    if (!rt_pr1_ok(c, PR1_ISTFT, rt_pr1_plan_istft(&rq, &a.pl))) return false;
+    const int64_t n_fft = a.n_fft = rq.v[0], hop = a.hop = rq.v[1];
     if (!rt_pr1_istft_ensure_tw(c->st, n_fft)) return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 twiddle OOM");
     if (a.pl.nt_eff > 1 || a.pl.nt2 > 1) {
         rt_pool_init(&c->st->pool);
-        if (c->st->pool.nthreads < pnt &&
-            pr1_as_istft_plan((const uint8_t *)v, 32, dts, res->numel, ims->numel, ws->numel, c->st->pool.nthreads,
-                              (uint8_t *)&a.pl, (int64_t)sizeof(a.pl), (uint8_t *)&a.tabs,
-                              (int64_t)sizeof(a.tabs)) != PR1_OK)
-            return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 scratch OOM");
+        const bool fewer = c->st->pool.nthreads < rq.nt;
+        rq.nt = c->st->pool.nthreads;
+        if (fewer && rt_pr1_plan_istft(&rq, &a.pl) != PR1_OK)
+            return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[PR1_ISTFT].oom);
     }
+    for (int64_t t = 0; t < a.pl.nt_eff || t < a.pl.nt2; ++t)
+        a.bad_flags[t] = a.extreme_flags[t] = a.out_bad_flags[t] = 0;
     uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)a.pl.total_scratch);
-    if (!scr) return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 scratch OOM");
-    double *p = (double *)(void *)(((uintptr_t)scr + 63u) & ~(uintptr_t)63u);
-    double *win_norm = p, *win_sc = p + n_fft, *energy = p + 2 * n_fft, *inv_per = p + 6 * n_fft;
-    double *inv_left = inv_per + hop, *inv_right = inv_left + a.pl.left_n;
-    p = inv_right + a.pl.right_n;
-    const double *wsrc = (const double *)ws->host_ptr;
-    Pr1IstftWinScan wsc = {0};
-    int64_t wrc = pr1_as_istft_scan_win((const uint8_t *)wsrc, win_sz * 8, win_sz,
-                                        rt_pr1_fp_daz_active() ? INT64_C(0x0010000000000000) : INT64_C(1),
-                                        (uint8_t *)&wsc, (int64_t)sizeof(wsc));
-    if (wrc < 0) {
-        rt_qd_scratch_trim(c->st);
-        return rt_cfo_fail(c, "ERR_INVALID_ARG",
-                           wrc == -2 ? "CPU_ISTFT_F64 zero window energy" : "CPU_ISTFT_F64 non-finite window");
-    }
-    double wmax = 0.0, wmin_pos = DBL_MAX;
-    memcpy(&wmax, &wsc.wmax_bits, sizeof(wmax));
-    memcpy(&wmin_pos, &wsc.wmin_pos_bits, sizeof(wmin_pos));
-    if (wrc == 1 || (wmin_pos < DBL_MAX && !(wmax / wmin_pos <= 1.0e100))) {
-        return rt_pr1_istft_safe_extreme(c, (const double *)res->host_ptr, (const double *)ims->host_ptr, wsrc, win_sz,
-                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.trim, a.pl.eff_len,
-                                         center != 0, c->st->istft_tw_buf);
-    }
-    memset(win_norm, 0, (size_t)n_fft * sizeof(double));
-    double inv_m = 1.0 / (double)a.pl.M;
-    for (int64_t i = 0; i < win_sz; ++i) win_norm[a.pl.wpad_l + i] = wsrc[i] / wmax;
-    for (int64_t i = 0; i < n_fft; ++i) win_sc[i] = win_norm[i] * inv_m;
-    int64_t tab_bytes = 4 * n_fft * 8, n_int = a.pl.int_hi - a.pl.int_lo;
-    rt_pr1_must(pr1_as_istft_energy((const uint8_t *)win_norm, n_fft * 8, (uint8_t *)energy, tab_bytes, hop,
-                                    a.pl.n_frames, 0, DBL_MAX));
-    for (int64_t r = 0; r < hop; ++r) inv_per[r] = 0.0;
-    rc = 0;
-    if (n_int > 0)
-        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_per, hop * 8, n_fft, hop,
-                              a.pl.n_frames, a.pl.int_lo, n_int < hop ? n_int : hop, center, 1, wmax);
-    if (rc == 0)
-        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_left, a.pl.left_n * 8, n_fft, hop,
-                              a.pl.n_frames, a.pl.trim, a.pl.left_n, center, 0, wmax);
-    if (rc == 0)
-        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_right, a.pl.right_n * 8, n_fft, hop,
-                              a.pl.n_frames, a.pl.int_hi, a.pl.right_n, center, 0, wmax);
-    if (rc < 0) return rt_pr1_istft_nola_fail(c, rc);
-    a.re = (const double *)res->host_ptr;
-    a.im = (const double *)ims->host_ptr;
-    a.win_scaled = win_sc;
+    if (!scr) return rt_cfo_fail(c, "ERR_OOM", rt_pr1_ops[PR1_ISTFT].oom);
+    double *p = a.buf = (double *)(void *)(((uintptr_t)scr + 63u) & ~(uintptr_t)63u);
+    int32_t *slots = a.pl.nt_eff > 1 && a.pl.n_seam_frames > 0 ? (int32_t *)(void *)(p + a.pl.slot_at) : NULL;
+    a.re = (const double *)s[0]->host_ptr;
+    a.im = (const double *)s[1]->host_ptr;
     a.tw = c->st->istft_tw_buf;
-    a.inv_per = inv_per;
-    a.inv_left = inv_left;
-    a.inv_right = inv_right;
-    a.n_fft = n_fft;
-    a.hop = hop;
-    for (int t = 0; t < (int)a.pl.nt_eff; ++t) {
-        p = (double *)(void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
-        a.fft_bufs[t] = p;
-        p += a.pl.fft_per_t;
-        p = (double *)(void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
-        a.ola_bufs[t] = p;
-        p += (size_t)(a.tabs.end_t[t] - a.tabs.base_t[t]);
+    a.win_scaled = p + n_fft;
+    a.inv = p + 6 * n_fft;
+    a.seam_slot = slots;
+    const double *win = (const double *)s[2]->host_ptr;
+    double peak[2];
+    int64_t rc = pr1_as_istft_window(PR1_CSPAN(win, s[2]->numel), PR1_CSPAN(&rq, 1), PR1_CSPAN(&a.pl, 1),
+                                     PR1_SPAN(p, 2 * n_fft), PR1_SPAN(peak, 2));
+    if (rc == 0) {
+        /* C, because a leaf would divide one sample at a time: Typed Alien-S has no f64 vector divide. */
+        const double wmax = peak[0], inv_m = 1.0 / (double)a.pl.M;
+        for (int64_t i = 0; i < s[2]->numel; ++i) p[a.pl.wpad_l + i] = win[i] / wmax;
+        for (int64_t i = 0; i < n_fft; ++i) p[n_fft + i] = p[i] * inv_m;
+        rc = pr1_as_istft_setup(PR1_CSPAN(&rq, 1), PR1_CSPAN(&a.pl, 1), PR1_CSPAN(p, n_fft),
+                                PR1_SPAN(p + 2 * n_fft, 4 * n_fft),
+                                PR1_SPAN(p + 6 * n_fft, hop + a.pl.left_n + a.pl.right_n),
+                                PR1_SPAN(slots, slots ? a.pl.n_frames : 0), wmax);
     }
-    if (a.pl.nt_eff > 1 && a.pl.n_seam_frames > 0) {
-        p = (double *)(void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
-        a.seam_buf = p;
-        p += (size_t)a.pl.n_seam_frames * (size_t)n_fft;
-        a.seam_slot = (int32_t *)(void *)(((uintptr_t)p + 63u) & ~(uintptr_t)63u);
-        (void)pr1_as_istft_fill_seam_slots((const uint8_t *)&a.pl, (int64_t)sizeof(a.pl), (const uint8_t *)&a.tabs,
-                                           (int64_t)sizeof(a.tabs), (uint8_t *)a.seam_slot, a.pl.n_frames * 4);
-    }
-    if (a.pl.nt_eff > 1) rt_pool_run(&c->st->pool, (int)a.pl.nt_eff, rt_pr1_istft_pass1_worker, &a);
-    else rt_pr1_istft_pass1_worker(&a, 0, 1);
+    if (rc < 0) return rt_pr1_istft_fail(c, rc);
+    if (rc == 1) return rt_pr1_istft_extended(c, &a, &rq, s[2]);
+    rt_pr1_dispatch(&c->st->pool, (int)a.pl.nt_eff, rt_pr1_istft_pass1_worker, &a);
     bool any_extreme = false;
     for (int t = 0; t < (int)a.pl.nt_eff; ++t) {
-        if (a.bad_flags[t]) {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 non-finite spectrum");
-        }
+        if (a.bad_flags[t]) return rt_pr1_istft_fail(c, PR1_ISTFT_BAD_SPECTRUM);
         if (a.extreme_flags[t]) any_extreme = true;
     }
-    if (__builtin_expect(any_extreme, 0)) {
-        return rt_pr1_istft_safe_extreme(c, (const double *)res->host_ptr, (const double *)ims->host_ptr, wsrc, win_sz,
-                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.trim, a.pl.eff_len,
-                                         center != 0, c->st->istft_tw_buf);
-    }
+    if (__builtin_expect(any_extreme, 0)) return rt_pr1_istft_extended(c, &a, &rq, s[2]);
     RtSlot *out = rt_cfo_alloc_out(c, DT_F64, a.pl.eff_len);
     if (!out) {
         rt_qd_scratch_trim(c->st);
         return false;
     }
     a.out = (double *)out->host_ptr;
-    int nt2 = (int)a.pl.nt2;
-    if (nt2 > 1) rt_pool_run(&c->st->pool, nt2, rt_pr1_istft_pass2_worker, &a);
-    else rt_pr1_istft_pass2_worker(&a, 0, 1);
-    for (int t = 0; t < nt2; ++t) {
-        if (a.out_bad_flags[t]) {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 output overflow");
-        }
-    }
+    rt_pr1_dispatch(&c->st->pool, (int)a.pl.nt2, rt_pr1_istft_pass2_worker, &a);
+    for (int t = 0; t < (int)a.pl.nt2; ++t)
+        if (a.out_bad_flags[t]) return rt_pr1_istft_fail(c, PR1_ISTFT_BAD_OUTPUT);
     rt_qd_scratch_trim(c->st);
     return true;
 }

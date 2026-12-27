@@ -41,13 +41,6 @@
 ;; Overflow-safe arithmetic, IEEE-754 f32 bit screens, and balanced unit partitioning.
 (def xa-w7c-util-src ()
   '(
-    ;; Overflow-checked non-negative i64 multiply; writes product to out[0..8) and returns 1 on ok.
-    (def w7cf_mul_i64_nonneg ((a i64) (b i64) (out (slice u8 mut))) -> i64
-      (if (< (len out) 8) (return 0))
-      (if (= (call-leaf ml_mul_ok a b) 0) (return 0))
-      (put-u64! out 0 (* a b))
-      (return 1))
-
     ;; Splits [0, n) into unit-aligned balanced range [i0, i1) for worker tid of nt.
     ;; Writes i0 to out[0..8) and i1 to out[8..16); returns 1 iff i0 < i1.
     (def w7cf_partition_units ((n i64) (unit i64) (tid i64) (nt i64) (out (slice u8 mut))) -> i64
