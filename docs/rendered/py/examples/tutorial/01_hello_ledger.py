@@ -1,6 +1,7 @@
 # [Alien pure view (python) | 3 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
     if type(a) is int and type(b) is int: return a // b
     if type(a) is float and type(b) is float:
@@ -15,7 +16,7 @@ def format_cents(cents: int) -> str:
     dollars = al_div(cents, 100)
     rem = (cents % 100)
     pad = ("0" if (rem < 10) else "")
-    return ("$" + str(dollars) + "." + pad + str(rem))
+    return ("$" + al_str(dollars) + "." + pad + al_str(rem))
 
 # Pure helper computing the total of three expense amounts in cents.
 def total_three(a: int, b: int, c: int) -> int:

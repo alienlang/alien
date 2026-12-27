@@ -9,6 +9,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 
 # Reply messages sent back from the ledger actor to a caller.
 @dataclass(frozen=True)
@@ -86,6 +87,6 @@ def main() -> int:
     total = await_total()
     _5 = send(ledger, Stop(self()))
     _6 = await_stop()
-    print(("Actor ledger total: " + str(total)))
+    print(("Actor ledger total: " + al_str(total)))
     return 0
 

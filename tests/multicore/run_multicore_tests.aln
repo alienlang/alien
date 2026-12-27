@@ -38,10 +38,6 @@
 (def- extra ((name str)) -> i64
   (if (mc/acr-suite-p name) 5 0))
 
-;; Homebrew installs GNU timeout as gtimeout. Without either there is no watchdog.
-(def- find-timeout () -> (? str) (!fs-ro !exec)
-  (or (sh/which "timeout") (sh/which "gtimeout")))
-
 ;; Build each native image once. The actor and load suites use the M:N runtime, and the chaos
 ;; suite reuses the on-disk page audit in tests/db/storage.
 (def- builds ((p Plan) (xs (list (list str)))) -> (list Job)
@@ -376,10 +372,11 @@
   (let ((n (s/parse-pos-int (or (sh/getenv "ALIEN_MC_SEED") "1"))))
     (if (and (fixnump n) (fx<= n 4294967295)) n (error "multicore: invalid ALIEN_MC_SEED"))))
 
-;; Resolve the tools and the seed, then run inside a private temporary directory.
+;; Resolve the tools and the seed, then run inside a private temporary directory. Homebrew installs
+;; GNU timeout as gtimeout. Without either there is no watchdog, so refuse to run.
 (def- launch ((jobs i64) (stress bool) (scaling bool) (pool i64)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
-  (let ((tool (find-timeout)) (env (sh/which "env")) (seed (read-seed)))
+  (let ((tool (sh/find-timeout)) (env (sh/which "env")) (seed (read-seed)))
     (if (or (null tool) (null env))
       (error "multicore: need env and GNU timeout or gtimeout (install coreutils)")
       (sh/with-temp-dir "mc-parity"

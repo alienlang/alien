@@ -163,7 +163,8 @@ template <typename T> inline bool al_is_null(const T& x) {
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
 template <typename T> inline std::string al_str(const T& x) {
   using D = std::decay_t<T>;
-  if constexpr (std::is_same_v<D, std::string>) return x;
+  if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return "nil"; }
+  else if constexpr (std::is_same_v<D, std::string>) return x;
   else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>) return std::string(x);
   else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return x ? std::string(x) : std::string{};
   else if constexpr (std::is_same_v<D, std::string_view>) return std::string(x);

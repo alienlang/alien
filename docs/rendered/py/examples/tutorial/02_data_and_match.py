@@ -1,6 +1,8 @@
 # [Alien pure view (python) | 4 fns, 2 structs | 1 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
+# Alien semantics helpers used below
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 
 # Closed algebraic data type for expense categories (omitting a variant in match fails to compile).
 @dataclass(frozen=True)
@@ -72,6 +74,6 @@ def main() -> int:
     items = [e1, e2, e3, e4]
     reimb = sum_reimbursable(items, 0)
     print(("Categories: " + category_name(expense_cat(e1)) + ", " + category_name(expense_cat(e2)) + ", " + category_name(expense_cat(e3)) + ", " + category_name(expense_cat(e4))))
-    print(("Reimbursable cents: " + str(reimb)))
+    print(("Reimbursable cents: " + al_str(reimb)))
     return 0
 
