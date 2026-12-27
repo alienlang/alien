@@ -873,7 +873,7 @@ Baseline: PyTorch `2.8.0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + T
     - Cells won: **15/15**
     - Ties: `0`
     - Framework wins: `0`
-- **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
+- **Single-GPU A100-80GB LLM pre-training** ([`bench/ml/results_archive/results_a100_train.json`](../bench/ml/results_archive/results_a100_train.json), `1.053x-1.262x` faster across all 8 cells, `8/8` parity-verified wins, `24/24` fresh-process reps PASS vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
   - **Baseline versions & attention:** `gpt-f32` runs alternating against same-host PyTorch `2.8.0+cu128` (`EFFICIENT_ATTENTION` SDPA); 7 BF16 cells are retained from PyTorch `2.15.0+cu132` (FlashAttention-2).
   - **`gpt-f32` speedup (strict IEEE FP32, `3/3` alternating reps PASS):** **1.0526x** (`1.053x` rounded) faster vs same-host PyTorch `2.8.0+cu128` (`1.0331x` vs retained PyTorch `2.15` `127.64 ms`).
   - **`gpt-f32` latency & MFU:** **123.55 ms** (`85.1%` MFU) vs `130.05 ms` (`80.8%` MFU).
@@ -1455,12 +1455,12 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     - `Qwen3-8B` AWQ W4A16 (**6/6**: 5 clear wins + 1 arrival-capped parity vs vLLM): `W1` **180.8 tok/s** (`+9.0%`), `W2_c16` **1,366.3** (`+8.4%`), `W2_c64` **1,930.6** (`+11.5%`), `W2_c128` **2,073.3** (`+13.9%`), `W3` **2,772.3 tok/s** (`+22.4%` vs vLLM `2,264.5`), `W4` **1,406.6 tok/s** vs vLLM `1,411.0` (`-0.31%` arrival-capped parity).
   - **Hopper H100 `sm_90a` Inference Kernels (`43` core zero-spill Pure-Alien `.aln -> PTX 8.5` kernels in [`lib/ml/`](../lib/ml/) + [`ext/ml/hopper/`](../ext/ml/hopper/), `0/0/0/0` `compute-sanitizer`):**
     - Core matched kernel suites (wins, ties and losses):
-      - [Fused QKV and RoPE](../bench/ml/results_h100_fused_qkv_rope.json): 10 wins against both PyTorch and compiled CUDA Graphs.
-      - [Quantized KV decode](../bench/ml/results_h100_kv_quant_decode.json): nine wins each for INT8 and FP8. BF16 has five wins, two ties and two losses.
-      - [Fused FP8 quantization](../bench/ml/results_h100_fp8_quant_fused.json): eight wins against PyTorch CUDA Graphs, six wins and two losses against `torch.compile`.
-      - [Fused SwiGLU](../bench/ml/results_h100_fused_swiglu.json): eight wins against PyTorch CUDA Graphs, three wins, three ties and two losses against `torch.compile`.
-      - [Flash decode](../bench/ml/results_h100_m41_flash_decode.json): seven wins, three ties and one loss.
-      - [MoE dispatch](../bench/ml/results_h100_m40_moe_gate_dispatch.json): four wins. See also the [Hopper microkernel results](../bench/ml/results_hopper_soc_dual_arch_oss.json).
+      - [Fused QKV and RoPE](../bench/ml/results_archive/results_h100_fused_qkv_rope.json): 10 wins against both PyTorch and compiled CUDA Graphs.
+      - [Quantized KV decode](../bench/ml/results_archive/results_h100_kv_quant_decode.json): nine wins each for INT8 and FP8. BF16 has five wins, two ties and two losses.
+      - [Fused FP8 quantization](../bench/ml/results_archive/results_h100_fp8_quant_fused.json): eight wins against PyTorch CUDA Graphs, six wins and two losses against `torch.compile`.
+      - [Fused SwiGLU](../bench/ml/results_archive/results_h100_fused_swiglu.json): eight wins against PyTorch CUDA Graphs, three wins, three ties and two losses against `torch.compile`.
+      - [Flash decode](../bench/ml/results_archive/results_h100_m41_flash_decode.json): seven wins, three ties and one loss.
+      - [MoE dispatch](../bench/ml/results_archive/results_h100_m40_moe_gate_dispatch.json): four wins. See also the [Hopper microkernel results](../bench/ml/results_hopper_soc_dual_arch_oss.json).
       - The trailing kernels remain Active WIP.
     - These Hopper tests use synthetic fixed-KV or block-stack workloads. They do not measure live serving:
       - [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) (`benchmark_scope: "synthetic_fixed_kv_forward_pass"`): **7/7 WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`).

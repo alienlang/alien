@@ -439,7 +439,7 @@ Do not modify input files while a reader is open.
       PagedAttention & W4A16/W8A16 MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P
       IPC / Host-SHM DDIO + NCCL TP/FSDP, and DLPack CPU offload.
     - AVX-512F/BF16/VNNI CPU microkernels (`113/120` clear matched-precision and `27/32` weight-only Genoa scale CPU wins, `35/39` live RecSys CPU wins, `60/0/0` A100-80GB Llama-3 inference), plus full LLM serving and closed-loop online RLVR.
-    - Single-GPU A100-80GB LLM pre-training ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)): **1.053x-1.262x** faster across all 8 cells (**8/8** parity-verified wins vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
+    - Single-GPU A100-80GB LLM pre-training ([`bench/ml/results_archive/results_a100_train.json`](../bench/ml/results_archive/results_a100_train.json)): **1.053x-1.262x** faster across all 8 cells (**8/8** parity-verified wins vs PyTorch `torch.compile max-autotune-no-cudagraphs` + CUDA Graph + fused AdamW):
       - **`gpt-f32` (`EFFICIENT_ATTENTION` SDPA):** **1.053x** faster (`123.55 ms`, `85.1%` MFU vs same-host PyTorch `2.8.0+cu128` `130.05 ms`; `1.033x` vs retained PyTorch `2.15`, `3/3` exact FP32 reps PASS).
       - **7 retained BF16 cells (vs PyTorch `2.15.0+cu132`, FlashAttention-2):** **`1.089x-1.262x`** faster (`21/21` BF16 reps passing closed-loop, FP64-gold, matched-state step-5, and FP64 AdamW parity).
     - 4xB300 shared-weight CP=4 + DP=4 BF16 training passes strict loss (`<= 1%`) and grad-norm (`<= 5%`) parity.
