@@ -1268,13 +1268,40 @@
          (check-has "repeated same-alias completion includes first sym" c-g "\"label\":\"g/bar\"")
          (check-has "repeated same-alias completion includes second sym" c-g "\"label\":\"g/baz\""))))
 
+;; The compiler rejects unexported names (and every name of a module that exports nothing), so hover, definition
+;; and completion must not offer them to an importer, while the defining document still resolves its own names.
+(def- test-export-visibility () -> bool
+  (let* ((m-src "(module foo (export bar)\n  ;; Bar fn.\n  (def bar () -> i64 1)\n  ;; Baz fn.\n  (def baz () -> i64 (priv))\n  (def- priv () -> i64 3))\n")
+         (n-src "(module noexp\n  ;; Bar fn.\n  (def bar () -> i64 1))\n")
+         (u "file:///w/vis.aln")
+         (s "(import foo)\n(import noexp)\n(def r () -> i64 (+ (foo/bar) (foo/baz) (foo/priv) (baz) (noexp/bar)))\n")
+         (u2 "file:///w/vis2.aln")
+         (s2 "(import foo :as f :only (baz))\n(def r2 () -> i64 (f/baz))\n")
+         (uf "file:///lib/foo.aln")
+         (srv0 (lsp/out-srv (lsp/session-run (lsp/server-new) (cat (init "{}") (open-doc u s) (open-doc u2 s2) (open-doc uf m-src)))))
+         (srv (lsp/server-add-module (lsp/server-add-module srv0 "foo" "/lib/foo.aln" m-src) "noexp" "/lib/noexp.aln" n-src))
+         (comp (ask srv (req 9 "textDocument/completion" (tdp u 2 25))))
+         (comp-n (ask srv (req 10 "textDocument/completion" (tdp u 2 64))))
+         (comp-only (ask srv (req 11 "textDocument/completion" (tdp u2 1 20)))))
+    (and (check-has "exported name still resolves" (ask srv (req 2 "textDocument/hover" (tdp u 2 25))) "Bar fn.")
+         (check-has "unexported qualified hover is null" (ask srv (req 3 "textDocument/hover" (tdp u 2 35))) "\"result\":null")
+         (check-has "private qualified definition is null" (ask srv (req 4 "textDocument/definition" (tdp u 2 45))) "\"result\":null")
+         (check-has "unexported unqualified hover is null" (ask srv (req 5 "textDocument/hover" (tdp u 2 53))) "\"result\":null")
+         (check-has "module without exports exposes nothing" (ask srv (req 6 "textDocument/hover" (tdp u 2 62))) "\"result\":null")
+         (check-has "defining document resolves its private helper" (ask srv (req 7 "textDocument/hover" (tdp uf 4 24))) "(def- priv () -> i64)")
+         (check-has "completion includes the export" comp "\"label\":\"foo/bar\"")
+         (check "completion omits unexported and private names"
+           (and (not (th/contains? comp "foo/baz")) (not (th/contains? comp "foo/priv"))))
+         (check "completion omits names of a module without exports" (not (th/contains? comp-n "noexp/bar")))
+         (check "completion omits an unexported :only name" (not (th/contains? comp-only "f/baz"))))))
+
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
            (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms) (test-audit-opus-r169b-qual)
            (test-audit-framing-edge) (test-audit-r357-hardening) (test-wasm-stack-and-utf8-overflow)
            (test-o1-stack-and-wrap-guards) (test-linear-struct-and-ws-syms) (test-linear-rope-and-framer)
-           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only)
+           (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only) (test-export-visibility)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

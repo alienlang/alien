@@ -9,7 +9,7 @@
   (import json_scan :as scan)
   (import path :as path)
   (export digit-p min-i max-i clamp starts-with ends-with has-sub cat-rev collapse-top trim strip-cr clip collapse-ws
-          utf8-enc split-lf str-member hex4 scan-digits uint-val jq-loop body-cap header-cap tchars-p ctl-in-p
+          utf8-enc split-lf str-member strs-in hex4 scan-digits uint-val jq-loop body-cap header-cap tchars-p ctl-in-p
           parse-clen charset-ok-p glued-clen find-clen clen-at-p ctype-at-p hskip-clen hskip-line-hcl cr-trim-end
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
@@ -192,6 +192,10 @@
   ;; True when name is a member of xs.
   (def str-member ((name str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((equal (car xs) name) t) (t (str-member name (cdr xs)))))
+
+  ;; The strings of xs that also occur in ys, in xs order.
+  (def strs-in ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (strs-in (cdr xs) ys (if (str-member (car xs) ys) (cons (car xs) acc) acc))))
 
   ;; Parses k hexadecimal digits starting at s[i..i+k) into acc, returning -1 on any non-hex byte.
   (def- hex-n ((s str) (i i64) (k i64) (acc i64)) -> i64
