@@ -31,10 +31,12 @@
           xlsx-parse-i64-slice xlsx-parse-f64-slice xlsx-format-f64
           xlsx-sort-dedup-cells xlsx-sort-cells-by-col xlsx-sheet-lower-bound xlsx-col-lower-bound
           xlsx-sheet-find-cell xlsx-sheet-cell-rc
-          xlsx-ascii-lower xlsx-ascii-upper xlsx-ci-equal? xlsx-cell-val-equal?)
+          xlsx-ascii-lower xlsx-ascii-upper xlsx-ci-equal? xlsx-cell-val-equal?
+          xlsx-xstring-escape-cp xlsx-unescape-xstring)
 
   (import result :as r)
   (import common_util :as _cu)
+  (import internal_util :as _iu)
 
   ;; ---------------------------------------------------------------------------
   ;; Core data types and resource limits
@@ -854,6 +856,56 @@
   ;; True iff strings a and b are equal modulo ASCII case.
   (def xlsx-ci-equal? ((a str) (b str)) -> bool
     (and (fx= (len a) (len b)) (ci-eq-loop a b 0 (len a))))
+
+  ;; Code unit of an ST_Xstring escape head "_xHHHH" at s[i..], or -1 when s[i..] does not start with one.
+  (def- xstring-head-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ i 6) n) (fx= (byte s i) 95) (fx= (byte s (fx+ i 1)) 120)) (_iu/parse-hex4 s (fx+ i 2) n) -1))
+
+  ;; Code unit of a complete ST_Xstring escape "_xHHHH_" at s[i..], or -1 when no escape starts there.
+  (def- xstring-escape-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< (fx+ i 6) n) (fx= (byte s (fx+ i 6)) 95)) (xstring-head-at s i n) -1))
+
+  ;; Decode the escapes of s[i..n) in one left-to-right pass, copying the plain bytes from run in bulk. A surrogate
+  ;; pair becomes its scalar. An unpaired surrogate has no UTF-8 form, so all 7 bytes of its escape stay spelled out.
+  (def- unescape-xstring-loop ((s str) (i i64) (n i64) (run i64) (out !strbuf)) -> str
+    (let* ((k (string-find s "_x" i)) (cp (if (fx< k 0) -1 (xstring-escape-at s k n))))
+      (cond
+        ((fx< k 0) (strbuf-to-str (strbuf-push-slice! out s run n)))
+        ((fx< cp 0) (unescape-xstring-loop s (fx+ k 1) n run out))
+        ((or (fx< cp 55296) (fx> cp 57343))
+         (unescape-xstring-loop s (fx+ k 7) n (fx+ k 7) (_iu/push-utf8! (strbuf-push-slice! out s run k) cp)))
+        (t (let ((lo (if (fx< cp 56320) (xstring-escape-at s (fx+ k 7) n) -1)))
+             (if (or (fx< lo 56320) (fx> lo 57343))
+               (unescape-xstring-loop s (fx+ k 7) n run out)
+               (unescape-xstring-loop s (fx+ k 14) n (fx+ k 14)
+                 (_iu/push-utf8! (strbuf-push-slice! out s run k)
+                                 (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))))))))
+
+  ;; Decode an ECMA-376 ST_Xstring, so "_x0001_" becomes U+0001 and the escaped
+  ;; underscore in "_x005F_x0001_" restores the literal text "_x0001_". Text
+  ;; without "_x" comes back unchanged and uncopied.
+  (def xlsx-unescape-xstring ((s str)) -> str
+    (if (fx< (string-find s "_x" 0) 0) s (unescape-xstring-loop s 0 (len s) 0 (strbuf-new (len s)))))
+
+  ;; Code point at s[i] that XML 1.0 cannot carry even as a character reference (C0 control, U+FFFE, U+FFFF), or -1.
+  (def- xstring-illegal-at ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((fx< b 32) (if (or (fx= b 9) (fx= b 10) (fx= b 13)) -1 b))
+        ((and (fx= b 239) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 191) (fx= (fxor (byte s (fx+ i 2)) 1) 191))
+         (fx+ 65344 (byte s (fx+ i 2))))
+        (t -1))))
+
+  ;; Code point at s[i] that an ST_Xstring must spell _xHHHH_, or -1 when it is written as is. Besides the illegal
+  ;; characters this is the underscore of a literal _xHHHH that the output would close with an underscore, which is
+  ;; either the next byte itself or the first byte of the next character's own escape.
+  (def xlsx-xstring-escape-cp ((s str) (i i64) (n i64)) -> i64
+    (if (not (fx= (byte s i) 95))
+      (xstring-illegal-at s i n)
+      (let ((j (fx+ i 6)))
+        (if (and (fx< j n) (fx>= (xstring-head-at s i n) 0) (or (fx= (byte s j) 95) (fx>= (xstring-illegal-at s j n) 0)))
+          95
+          -1))))
 
   ;; Structural equality over XlsxCellVal (handling exact float comparison cleanly).
   (def xlsx-cell-val-equal? ((a XlsxCellVal) (b XlsxCellVal)) -> bool

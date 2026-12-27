@@ -286,7 +286,7 @@
                (if (not ok) (parse-numfmts (cdr nodes) acc)
                  (match (get-attr nd "formatCode")
                    ((r/None) (parse-numfmts (cdr nodes) acc))
-                   ((r/Some code) (parse-numfmts (cdr nodes) (put acc id code))))))))))))
+                   ((r/Some code) (parse-numfmts (cdr nodes) (put acc id (t/xlsx-unescape-xstring code)))))))))))))
 
   ;; Count immediate child elements whose local name matches target.
   (def- count-elem-local ((nodes (list xml/XmlNode)) (target str) (acc i64)) -> i64
@@ -398,7 +398,7 @@
                               ((r/None) ord)
                               ((r/Some sv) (bind (v ok) (t/xlsx-parse-i64-slice sv 0 (len sv)) (if ok v ord))))))
                    (parse-sheet-metas (cdr nodes) max-sheets (fx+ ord 1)
-                                      (cons (make-sheetmeta sname sid rid) acc))))))))))))
+                                      (cons (make-sheetmeta (t/xlsx-unescape-xstring sname) sid rid) acc))))))))))))
 
   ;; Parse xl/workbook.xml into (cons date1904 sheet-metas).
   (def- parse-workbook-xml ((raw str) (lim t/XlsxLimits)) -> (r/Result (pair bool (list SheetMeta)) str)
