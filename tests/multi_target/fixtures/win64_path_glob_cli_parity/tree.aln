@@ -1,0 +1,178 @@
+;;; A real directory tree for win64_path_glob_cli_parity_test.aln. The program builds the tree itself
+;;; below "tree" in its working directory, through lib/sh, then walks it and reads it with
+;;; lib/devtools/mod_path, lib/text/glob and lib/result_io. Every path it prints is relative, so the
+;;; drive and separator spelling of the host cannot enter the output. Links and the file builtins
+;;; themselves belong to win64_fs_parity_test.aln, and this program does not repeat them.
+
+(import sh :as sh)
+(import str :as s)
+(import text.glob :as g)
+(import result :as r)
+(import result_io :as rio)
+(import devtools.mod_path :as mp)
+(import pg_show :as w)
+
+;; Value of a call that must succeed.
+(def- (must a) ((x (r/Result a str))) -> a (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; A name with a two-byte and a four-byte character, built from bytes so this source stays ASCII.
+(def- wide-name () -> str
+  (bytes-concat (list "wide-" (bytes-byte 195) (bytes-byte 165) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) ".txt")))
+
+;; Every byte value once, so newline translation would change the size.
+(def- all-bytes ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (bytes-concat acc) (all-bytes (fx- i 1) (cons (bytes-byte i) acc))))
+
+;; Write each #(path content) row below tree, and collect what write-atomic answered.
+(def- write-rows ((rows (list any)) (acc (list any))) -> (list any) (!fs !try)
+  (if (null rows) (reverse acc)
+    (write-rows (cdr rows) (cons (sh/write-atomic (cat "tree/" (at (car rows) 0)) (at (car rows) 1) nil) acc))))
+
+;; Many flat files, so that a listing has to sort more names than one small buffer holds.
+(def- write-many ((i i64) (acc (list any))) -> (list any) (!fs !try)
+  (if (fx>= i 90) (reverse acc)
+    (write-many (fx+ i 1)
+      (cons (sh/write-atomic (cat "tree/work/many/f" (if (fx< i 10) "00" "0") (str i) ".aln") (s/repeat "x" (fx+ (fxmod i 5) 1)) nil) acc))))
+
+;; Create directories, then files. The topic marker ends in CRLF, as a Windows checkout would hold it.
+(def- build-tree () -> (list any) (!fs !try)
+  (let ((dirs (list (sh/mkdir-p "tree/lib/pkg/core_mods") (sh/mkdir-p "tree/lib/pkg/util_mods")
+                (sh/mkdir-p "tree/lib2/pkg") (sh/mkdir-p "tree/badlib/dir.aln")
+                (sh/mkdir-p "tree/work/-n") (sh/mkdir-p "tree/work/.hidden")
+                (sh/mkdir-p "tree/work/a/b/c/d") (sh/mkdir-p "tree/work/empty")
+                (sh/mkdir-p "tree/work/many") (sh/mkdir-p "tree/work/sp ace") (sh/mkdir-p "tree/work/src")
+                (sh/mkdir-p "tree/work/src"))))
+    (append dirs
+      (write-rows
+        (list (vec "lib/TOPIC-FOLDERS" "alien-topic-folders 1\r\n") (vec "lib/top.aln" "top\n")
+          (vec "lib/notes.txt" "notes\n") (vec "lib/.hidden" "h\n") (vec "lib/pkg/plain.aln" "plain\n")
+          (vec "lib/pkg/readme.md" "readme\n") (vec "lib/pkg/core_mods/engine.aln" "engine\n")
+          (vec "lib/pkg/core_mods/leaf.als" "leaf\n") (vec "lib/pkg/util_mods/helper.aln" "helper\n")
+          (vec "lib2/pkg/other.aln" "other\n") (vec "badlib/dup.aln" "d\n") (vec "badlib/dup.als" "d\n")
+          (vec "work/-n/x.txt" "x\n") (vec "work/.hidden/.config" "c\n") (vec "work/README" "read me\n")
+          (vec "work/a/b/c/d/deep.aln" "deep\n") (vec "work/bin.dat" (all-bytes 255 nil))
+          (vec "work/copy.txt" "same\n") (vec "work/crlf.txt" "a\r\nb\r\n") (vec "work/orig.txt" "same\n")
+          (vec "work/sp ace/x y.aln" "sp\n") (vec "work/src/main.aln" "main\n")
+          (vec "work/src/util.als" "util\n") (vec "work/src/build.o" "o\n") (vec (cat "work/" (wide-name)) "wide\n"))
+        nil)
+      (write-many 0 nil))))
+
+;; Sorted depth-first walk below dir, as ("d" path) and ("f" path size) rows in dir-relative spelling.
+(def- walk ((dir str) (pre str) (names (list str)) (acc (list any))) -> (list any) !fs-ro
+  (if (null names) acc
+    (let* ((name (car names)) (rel (if (equal pre "") name (cat pre "/" name))) (path (cat dir "/" name)))
+      (walk dir pre (cdr names)
+        (if (sh/dir-p path)
+          (walk path rel (s/sort-strings (sys-readdir path)) (cons (list "d" rel) acc))
+          (cons (list "f" rel (sh/file-size path)) acc))))))
+
+;; The many flat files as the walk must report them, built without reading the directory.
+(def- many-want ((i i64) (acc (list any))) -> (list any)
+  (if (fx>= i 90) (reverse acc)
+    (many-want (fx+ i 1) (cons (list "f" (cat "many/f" (if (fx< i 10) "00" "0") (str i) ".aln") (fx+ (fxmod i 5) 1)) acc))))
+
+;; Every row of the walk, in sorted depth-first order.
+(def- walk-want () -> (list any)
+  (append (list (list "d" "-n") (list "f" "-n/x.txt" 2) (list "d" ".hidden") (list "f" ".hidden/.config" 2)
+            (list "f" "README" 8) (list "d" "a") (list "d" "a/b") (list "d" "a/b/c") (list "d" "a/b/c/d")
+            (list "f" "a/b/c/d/deep.aln" 5) (list "f" "bin.dat" 256) (list "f" "copy.txt" 5)
+            (list "f" "crlf.txt" 6) (list "d" "empty") (list "d" "many"))
+    (many-want 0 nil)
+    (list (list "f" "orig.txt" 5) (list "d" "sp ace") (list "f" "sp ace/x y.aln" 3) (list "d" "src")
+      (list "f" "src/build.o" 2) (list "f" "src/main.aln" 5) (list "f" "src/util.als" 5)
+      (list "f" (wide-name) 5))))
+
+;; File paths of a walk, in walk order.
+(def- files-of ((rows (list any)) (acc (list str))) -> (list str)
+  (cond ((null rows) (reverse acc)) ((equal (car (car rows)) "f") (files-of (cdr rows) (cons (nth 1 (car rows)) acc)))
+    (t (files-of (cdr rows) acc))))
+
+;; Paths that match a compiled glob.
+(def- matching ((gl g/Glob) (paths (list str)) (acc (list str))) -> (list str)
+  (cond ((null paths) (reverse acc)) ((g/glob-matches? gl (car paths)) (matching gl (cdr paths) (cons (car paths) acc)))
+    (t (matching gl (cdr paths) acc))))
+
+;; A lookup as plain data.
+(def- looked ((x mp/Lookup)) -> any
+  (match x ((mp/Found p) (list "found" p)) ((mp/Absent p) (list "absent" p)) ((mp/Ambiguous why) (list "ambiguous" why))
+    ((mp/Refused why) (list "refused" why)) ((mp/IoError why) (list "io" why))))
+
+;; A Result as its tag and, on success, its value. Operating system error text is not part of parity.
+(def- tagged ((x (r/Result str str))) -> any (match x ((r/Ok v) (list "ok" v)) ((r/Err _) (list "err"))))
+
+;; How many answers are t.
+(def- count-true ((xs (list any)) (n i64)) -> i64
+  (if (null xs) n (count-true (cdr xs) (if (eq (car xs) t) (fx+ n 1) n))))
+
+;; Probes, reads, the walk, globs over the walk, and module lookup in the marked library.
+(def- tree-cases ((made (list any))) -> str (!fs !fs-ro !try)
+  (let* ((rows (reverse (walk "tree/work" "" (s/sort-strings (sys-readdir "tree/work")) nil))) (files (files-of rows nil))
+         (gi (must (g/gitignore-parse "*.o\n/many/\nbin.dat\n")))
+         (search (mp/open-search "" (list "tree/lib" "tree/lib2"))) (a (mp/find-module search "pkg.engine"))
+         (b (mp/find-module (car a) "pkg.other")) (c (mp/find-module (car b) "pkg.nope"))
+         (d (mp/find-module (car c) "top")) (bad (mp/open-search "" (list "tree/badlib")))
+         (e (mp/find-module bad "dup")) (f (mp/find-module bad "dir")))
+    (cat (w/check "tree built" (list (len made) (count-true made 0)) (list 127 127))
+      (w/check "write refusals"
+        (list (sh/write-atomic "tree/work/src" "x" nil) (sh/write-atomic "tree/work/none/x" "x" nil)
+          (sh/write-atomic "tree/work/x/" "x" nil) (sh/write-atomic "tree/work/x" "x" "wide")
+          (sh/write-atomic (cat "tree/work/x" (bytes-byte 0)) "x" nil) (sh/exists-p "tree/work/x") (sh/mkdir-p "tree/work/src/main.aln") (sh/mkdir-p "tree/work/src/main.aln/x"))
+        (list nil nil nil nil nil nil nil nil))
+      (w/check "sorted walk" rows (walk-want))
+      (w/check "listings"
+        (list (s/sort-strings (sys-readdir "tree/work/src")) (sys-readdir "tree/work/empty")
+          (s/sort-strings (sys-readdir "tree/work/a/b")) (len (sys-readdir "tree/work/many"))
+          (s/sort-strings (sys-readdir "tree/lib/pkg")))
+        (list (list "build.o" "main.aln" "util.als") nil (list "c") 90 (list "core_mods" "plain.aln" "readme.md" "util_mods")))
+      (w/check "probes"
+        (list (sh/file-p "tree/work/src/main.aln") (sh/dir-p "tree/work/src") (sh/dir-p "tree/work/src/main.aln")
+          (sh/exists-p "tree/work/none") (sh/symlink-p "tree/work/src/main.aln") (sh/file-size "tree/work/none")
+          (sh/file-size "tree/work/bin.dat") (sh/exec-p "tree/work/src")
+          (sh/dir-p "tree/work/src/../empty") (sh/file-p "tree/work/./src//main.aln")
+          (sh/file-p "tree/work/src/main.aln/..") (sh/exists-p "") (sh/dir-p (or (sh/cwd) "")))
+        (list t t nil nil nil nil 256 nil t t nil nil t))
+      (w/check "reads"
+        (list (sh/read-file-or "tree/work/crlf.txt" "fallback") (sh/read-file-or "tree/work/none" "fallback")
+          (sh/read-file-or "tree/work/src" "fallback") (len (sh/read-file-or "tree/work/bin.dat" ""))
+          (sh/files-equal-p "tree/work/orig.txt" "tree/work/copy.txt")
+          (sh/files-equal-p "tree/work/orig.txt" "tree/work/crlf.txt")
+          (sh/files-equal-p "tree/work/orig.txt" "tree/work/none")
+          (tagged (rio/try-read-file "tree/work/README")) (tagged (rio/try-read-file "tree/work/none")))
+        (list "a\r\nb\r\n" "fallback" "fallback" 256 t nil nil (list "ok" "read me\n") (list "err")))
+      (w/check "globs over the walk"
+        (list (matching (must (g/glob-compile "src/*.aln")) files nil)
+          (matching (must (g/glob-compile "a/**/*.aln")) files nil)
+          (len (matching (must (g/glob-compile "**/*.aln")) files nil))
+          (matching (must (g/glob-compile "*.txt")) files nil)
+          (matching (must (g/glob-compile "{sp ace,-n,.hidden}/*")) files nil))
+        (list (list "src/main.aln") (list "a/b/c/d/deep.aln") 93
+          (list "copy.txt" "crlf.txt" "orig.txt" (wide-name))
+          (list "-n/x.txt" ".hidden/.config" "sp ace/x y.aln")))
+      (w/check "ignore over the walk" (g/gitignore-filter gi files)
+        (list "-n/x.txt" ".hidden/.config" "README" "a/b/c/d/deep.aln" "copy.txt" "crlf.txt" "orig.txt"
+          "sp ace/x y.aln" "src/main.aln" "src/util.als" (wide-name)))
+      (w/check "library files" (mp/library-files "tree/lib")
+        (list "top.aln" "pkg/util_mods/helper.aln" "pkg/readme.md" "pkg/plain.aln" "pkg/core_mods/leaf.als"
+          "pkg/core_mods/engine.aln" "notes.txt" "TOPIC-FOLDERS"))
+      (w/check "package files" (mp/package-files "tree/lib/pkg")
+        (list "core_mods" "plain.aln" "readme.md" "util_mods" "util_mods/helper.aln" "core_mods/engine.aln"
+          "core_mods/leaf.als"))
+      (w/check "module lookup"
+        (list (mp/marked-p "tree/lib") (mp/marked-p "tree/lib2") (mp/module-file "tree/lib" "pkg.engine")
+          (mp/module-file "tree/lib" "pkg.helper") (mp/module-file "tree/lib" "pkg.nope")
+          (mp/locate-in "tree/lib" "pkg/engine.aln") (mp/locate-in "tree/lib" "pkg/missing.aln")
+          (looked (cdr a)) (looked (cdr b)) (looked (cdr c)) (looked (cdr d)))
+        (list t nil "tree/lib/pkg/core_mods/engine.aln" "tree/lib/pkg/util_mods/helper.aln" nil
+          "pkg/core_mods/engine.aln" "pkg/missing.aln" (list "found" "tree/lib/pkg/core_mods/engine.aln")
+          (list "found" "tree/lib2/pkg/other.aln") (list "absent" "") (list "found" "tree/lib/top.aln")))
+      (w/check "module refusals" (list (looked (cdr e)) (looked (cdr f)) (mp/stop-text (cdr e)))
+        (list (list "ambiguous" "Module error: two files hold the same module: tree/badlib/dup.aln and tree/badlib/dup.als")
+          (list "refused" "Security error: module path is not a regular file: tree/badlib/dir.aln")
+          "Module error: two files hold the same module: tree/badlib/dup.aln and tree/badlib/dup.als")))))
+
+;; Build a fresh tree and print every case. A tree that is already there would not be fresh.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((args (cli-args)))
+    (cond ((not (equal args (list "0"))) (error "expected one argument, 0"))
+      ((sh/exists-p "tree") (error "tree already exists"))
+      (t (w/finish "tree" (tree-cases (build-tree)))))))
