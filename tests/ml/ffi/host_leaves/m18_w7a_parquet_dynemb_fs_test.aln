@@ -4,11 +4,11 @@
 ;;; rt_parquet_wire_leaves.aln, rt_parquet_arrow_leaves.aln) covering ext/ml/rt_dyn_emb.h and
 ;;; ext/ml/rt_parquet_ops.h:
 ;;;   1. Cross-arch build + alien-ir-verify --strict-unpriv on host ELF64 + AArch64 ELF64 + AArch64 Mach-O64.
-;;;   2. Strict symbol hygiene (55 GLOBAL HIDDEN exports = 15 de_as_ + 15 pq_as_ + 3 pqw_ + 22 pqa_,
+;;;   2. Strict symbol hygiene (53 GLOBAL HIDDEN exports = 15 de_as_ + 11 pq_as_ + 5 pqw_ + 22 pqa_,
 ;;;      0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
 ;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_W7A_LEAVES #error guards on both C headers.
 ;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
-;;;      Memcheck 0 errors/0 leaks) exercising all 55 leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
+;;;      Memcheck 0 errors/0 leaks) exercising the leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
 ;;;      i32/i64/f32/f64/FLT_MAX/PP_PREP, pq_dispatch row>rows & list final offset) including a naive-model
 ;;;      differential of the DynEmb table engine, checked-in Parquet V1/V2/Dict/Snappy/CRC32/List fixtures,
 ;;;      checked-in Arrow File/Stream fixtures, PT_MAP bit-63 varint rejection, Arrow OPEN vs READ_BATCH
@@ -134,21 +134,23 @@
            (progn (print (cat "[PASS] Shared-library leak audit: fresh, W7A present, 0 leaked dynsyms in " so)) t)
            nil))))))
 
-;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (15+18+22 = 55 HIDDEN, 0 UND) + .so leak check.
+;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (15+14+24 = 53 HIDDEN, 0 UND) + .so leak check.
 (def- verify-symbol-hygiene! ((odir str) (od-a64 str)) -> bool (!io !fs-ro !exec)
   (let ((darwin (darwin-p)))
     (if (and (verify-one-obj-hygiene! (sh/path-join odir "rt_dyn_emb_leaves.o") "de_as_" 15 darwin)
-             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pq_as_" 15 darwin)
-             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pqw_" 3 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pq_as_" 9 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pq_as_" 2 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pqw_" 5 darwin)
              (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pqa_" 22 darwin)
              (if darwin
                t
                (and (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_dyn_emb_leaves.o") "de_as_" 15 nil)
-                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pq_as_" 15 nil)
-                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pqw_" 3 nil)
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pq_as_" 9 nil)
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pq_as_" 2 nil)
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pqw_" 5 nil)
                     (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pqa_" 22 nil)))
              (verify-so-zero-leaks! darwin))
-      (progn (print "[PASS] Symbol hygiene: 0 UND, 55 GLOBAL HIDDEN exports (15+18+22) across host & AArch64 ELF64") t)
+      (progn (print "[PASS] Symbol hygiene: 0 UND, 53 GLOBAL HIDDEN exports (15+14+24) across host & AArch64 ELF64") t)
       nil)))
 
 ;; Verifies both rt_dyn_emb.h and rt_parquet_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7A_LEAVES.
@@ -190,7 +192,6 @@
       "typedef struct { uint64_t lrf_bits, epsf_bits, wdf_bits; int64_t cap_act; uint64_t ht_cap, grad_elems; } DeBwdPlan;"
       "typedef struct { uint64_t pos, end, p_off, p_len, left, bit_pos, repeated, remaining; uint32_t width, flags; } PqRunState;"
       "typedef struct { uint64_t cur_pos, cur_end, max_lv, n_vals; uint32_t is_v2, bad_in; int64_t v2_bytes; } PqLevelsReq;"
-      "typedef struct { uint64_t n_vals, max_def, reject_null, out_present; } PqDefScanIO;"
       "typedef struct { uint64_t name_off, name_len, p0_off, p0_len, p1_off, p1_len, p2_off, p2_len; uint32_t type_id, list_w, depth, def, empty_lv, arrow_null; uint64_t bits; } PqColDesc;"
       "typedef struct { uint64_t row, rows, meta_off, meta_len; } PqGroupDesc;"
       "typedef struct { int64_t status; uint64_t ncols, ngroups, total_rows, groups_off; uint8_t scratch[952]; PqColDesc cols[64]; } PqFooterWork;"
@@ -228,23 +229,18 @@
       "extern int64_t pq_as_run_init(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_run_next(uint8_t *, int64_t, const uint8_t *, int64_t);"
       "extern int64_t pq_as_run_end(const uint8_t *, int64_t);"
-      "extern int64_t pq_as_run_scan_def(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_parse_footer_meta(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_parse_footer_groups(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_index_group_chunks(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
       "extern int64_t pq_as_parse_chunk(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_parse_page_hdr(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_grow_cap(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t pq_as_page_buf_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_plain_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
-      "extern int64_t pq_as_window_finish(const uint8_t *, int64_t);"
       "#define RO const void *, int64_t"
       "#define RW void *, int64_t"
       "extern int64_t pqw_page_extent(RO, int64_t, RW);"
       "extern int64_t pqw_page_body(RO, RO, RO, int64_t, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t pqw_decode_page(RW, RO, RO, RO, RO, RW, RW, RW);"
       "extern int64_t pqa_project_column(RO, RO, RW);"
-      "extern int64_t pqa_record_views(RO, RO, RO, RO, RW);"
       "extern int64_t pqa_batch_plan(RO, RO, RO, int64_t, int64_t, int64_t, RW);"
       "extern int64_t pqa_csr_plan(RO, RW, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t pqa_csr_bytes(RO, RO, int64_t, RO, RW);"
@@ -259,7 +255,6 @@
       "extern int64_t pqa_as_parse_hex_path(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_find_group(const uint8_t *, int64_t, int64_t, int64_t);"
       "extern int64_t pqa_as_match_verb(const uint8_t *, int64_t);"
-      "extern int64_t pqa_as_open_probe(int64_t, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_arrow_msg_hdr(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_arrow_block_check(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_format_schema(int64_t, const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
@@ -618,7 +613,7 @@
       "    assert(pq_as_snappy(bs, (int64_t)ns, out, (int64_t)nr) == 1 && memcmp(out, br, nr) == 0);"
       "    free(bs); free(br); free(out);"
       "  }"
-      "  /* 3. RLE & Snappy fail-closed direct C-ABI (negative lens, max_lv, n_vals=UINT64_MAX, p_off, scan_def, run_end) */"
+      "  /* 3. RLE & Snappy fail-closed direct C-ABI (negative lens, max_lv, n_vals=UINT64_MAX, p_off, run_end) */"
       "  uint8_t s_in[2] = {1, 0}; uint8_t s_out[4] = {0};"
       "  assert(pq_as_snappy(s_in, 2, s_out, -1) == 0 && pq_as_snappy(s_in, -1, s_out, 4) == 0);"
       "  PqRunState rst = {0}; PqLevelsReq lreq = {0, 8, UINT64_MAX, 1, 0, 0, 0}; uint8_t zsrc[16] = {0};"
@@ -629,17 +624,15 @@
       "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), zsrc, -1, (uint8_t *)&lreq, sizeof(lreq)) == 0);"
       "  memset(&rst, 0, sizeof(rst)); rst.end = 8; rst.remaining = 1; rst.left = 8; rst.width = 8; rst.flags = 1; rst.p_off = UINT64_MAX; rst.p_len = 8;"
       "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), zsrc, sizeof(zsrc)) == 0 && (rst.flags & 2u));"
-      "  /* Valid RLE run (3 x value 1): test negative src_len on FRESH valid state, then scan_def present=3, run_end=1, UINT64_MAX -> PQ_INVALID */"
+      "  /* Valid RLE run (3 x value 1): test negative src_len on FRESH valid state, then three values, run_end=1 and a rejected fourth value */"
       "  const uint8_t rle_ok[6] = {2, 0, 0, 0, 6, 1}; lreq = (PqLevelsReq){0, 6, 1, 3, 0, 0, 0};"
       "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&lreq, sizeof(lreq)) == 1 && !(rst.flags & 2u));"
       "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, -1) == 0);"
       "  lreq = (PqLevelsReq){0, 6, 1, 3, 0, 0, 0};"
       "  assert(pq_as_run_init((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&lreq, sizeof(lreq)) == 1);"
-      "  PqDefScanIO sio = {3, 1, 1, 0};"
-      "  assert(pq_as_run_scan_def((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&sio, sizeof(sio)) == 0 && sio.out_present == 3);"
+      "  for (int i = 0; i < 3; ++i) assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, 6) == 1 && !(rst.flags & 2u));"
       "  assert(pq_as_run_end((const uint8_t *)&rst, sizeof(rst)) == 1);"
-      "  PqDefScanIO bad_sio = {UINT64_MAX, 1, 1, 0};"
-      "  assert(pq_as_run_scan_def((uint8_t *)&rst, sizeof(rst), rle_ok, 6, (uint8_t *)&bad_sio, sizeof(bad_sio)) == 1);"
+      "  assert(pq_as_run_next((uint8_t *)&rst, sizeof(rst), rle_ok, 6) == 0 && (rst.flags & 2u));"
       "  /* 4. Thrift PT_MAP (valid kv=0x55 I32->I32) & PT_LIST (elem=5 I32) bit-63 varint counts MUST reject */"
       "  const uint8_t bad_map_pg[] = {0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x6B, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x55, 0x00};"
       "  const uint8_t bad_list_pg[] = {0x15, 0x02, 0x15, 0x00, 0x15, 0x00, 0x69, 0xF5, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x00};"
@@ -692,55 +685,55 @@
       "}")
     "\n"))
 
-;; Exercise the real page continuation ABI across both allocation yields and the compact batch/CSR endpoints.
+;; Exercise the page continuation ABI across allocation yields, copy batches and the CSR endpoints.
 (def- window-cabi () -> str
   (string-join
     (list
       "static void test_window(void) {"
-      "  uint64_t page[89] = {3, 7, 7, 1, 0, 0, 2, 1, 0, UINT64_C(4)<<32}, *q = page + 12;"
+      "  uint64_t page[185] = {3, 7, 7, 1, 0, 0, 2, 1, 0, UINT64_C(4)<<32}, *q = page + 12;"
       "  const uint8_t level[] = {2, 0}, str[] = {1,0,0,0,42};"
       "  uint64_t list[1] = {0}, offsets[2] = {0,1}; uint8_t data[1] = {42};"
       "  q[0] = 5; q[1] = q[5] = q[7] = q[8] = 1; q[14] = 8;"
       "  #define STEP(n,ls,cap) pqw_decode_page(page,n,level,2,str,5,NULL,0,NULL,0,NULL,0,offsets,8,ls,cap)"
-      "  assert(STEP(-1,NULL,0)==1 && STEP(711,NULL,0)==1 && STEP(712,NULL,8)==1);"
-      "  assert(STEP(712,NULL,0)==-2 && q[12]==0); q[15]=8;"
-      "  assert(STEP(712,list,8)==-1 && q[16]==4 && q[17]==1 && q[12]==1);"
+      "  assert(STEP(-1,NULL,0)==1 && STEP(1479,NULL,0)==1 && STEP(1480,NULL,8)==1);"
+      "  assert(STEP(1480,NULL,0)==-2 && q[12]==0); q[15]=8;"
+      "  assert(STEP(1480,list,8)==-1 && q[16]==4 && q[17]==1 && q[12]==1);"
       "  q[13]=1; q[14]=16;"
-      "  assert(pqw_decode_page(page,712,level,2,str,5,NULL,0,NULL,0,data,1,offsets,16,list,8)==0);"
+      "  assert(pqw_decode_page(page,1480,level,2,str,5,NULL,0,NULL,0,data,1,offsets,16,list,8)==0);"
       "  assert(q[10]==1 && q[12]==1 && q[19]==1 && q[15]==8);"
       "  memset(q,0,224); q[0]=1; q[2]=q[5]=1; page[5]=2; page[6]=0; page[4]=99;"
-      "  assert(STEP(712,NULL,0)==8); page[4]=0; q[18]=0;"
-      "  assert(STEP(712,NULL,0)==9); page[5]=3; q[18]=0; assert(STEP(712,NULL,0)==1);"
-      "  q[18]=1; q[19]=UINT64_C(1)<<63; q[27]=4; assert(STEP(712,NULL,0)==1);"
-      "  q[19]=0; q[27]=UINT64_MAX; assert(STEP(712,NULL,0)==1);"
-      "  /* Optional strings: no nulls use the required-column path (-4); a null stays per cell and reports 9. */"
+      "  assert(STEP(1480,NULL,0)==8); page[4]=0; q[18]=0;"
+      "  assert(STEP(1480,NULL,0)==9); page[5]=3; q[18]=0; assert(STEP(1480,NULL,0)==1);"
+      "  q[18]=1; q[19]=UINT64_C(1)<<63; q[27]=4; assert(STEP(1480,NULL,0)==1);"
+      "  q[19]=0; q[27]=UINT64_MAX; assert(STEP(1480,NULL,0)==1);"
+      "  /* Optional strings: without nulls they are read like a required column. A null reports 9. */"
       "  const uint8_t all[] = {2, 1}; memset(q,0,224); q[0]=5; q[2]=q[5]=q[7]=q[8]=1; page[5]=2;"
-      "  assert(pqw_decode_page(page,712,all,2,str,5,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-4 && q[20]==0 && q[10]==0);"
+      "  assert(pqw_decode_page(page,1480,all,2,str,5,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-1 && q[18]==3 && q[16]==4 && q[17]==1); q[10]=q[12]=0;"
       "  /* Packed levels are never scanned ahead: the first bad value fails with the definition cursor still at one id. */"
       "  const uint8_t deep[] = {5,255,255}; q[18]=0; q[5]=q[7]=q[8]=page[3]=page[7]=16; page[5]=3;"
-      "  assert(pqw_decode_page(page,712,deep,3,str,3,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1 && page[56]==15);"
+      "  assert(pqw_decode_page(page,1480,deep,3,str,3,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1 && page[56]==15);"
       "  q[5]=q[7]=q[8]=page[3]=page[7]=1; page[5]=2;"
-      "  q[18]=0; assert(STEP(712,NULL,0)==9);"
+      "  q[18]=0; assert(STEP(1480,NULL,0)==9);"
       "  /* A V1 level prefix longer than the value slice must fail before any cursor is handed out. */"
-      "  const uint8_t v1[] = {2,0,0,0,2,1}; q[18]=0; page[5]=3; page[9]=UINT64_C(2)<<32;"
-      "  assert(pqw_decode_page(page,712,v1,6,v1,2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1);"
-      "  q[18]=0; assert(pqw_decode_page(page,712,v1,6,v1,6,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-4 && q[20]==6);"
+      "  const uint8_t v1[] = {2,0,0,0,2,1,0,0,0,0}; q[18]=0; page[5]=3; page[9]=UINT64_C(2)<<32;"
+      "  assert(pqw_decode_page(page,1480,v1,6,v1,2,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==1);"
+      "  q[18]=0; assert(pqw_decode_page(page,1480,v1,6,v1,10,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0)==-1 && q[20]==10 && q[17]==0);"
       "  page[9]=UINT64_C(4)<<32;"
       "  #undef STEP"
-      "  /* Eight 97-byte list strings: seven deferred copies fill the batch, the eighth lands in the next call. */"
-      "  const uint8_t eight[] = {16, 0}; static uint8_t text[808], sink[776]; uint64_t ends[9] = {0}, starts[8];"
-      "  for (int i=0;i<8;++i) { text[i*101]=97; memset(text+i*101+4,i+1,97); }"
-      "  memset(q,0,224); q[0]=5; q[1]=1; q[5]=q[7]=q[8]=8; q[14]=8; page[3]=page[7]=8; page[5]=0; page[6]=2;"
-      "  #define BATCH() pqw_decode_page(page,712,eight,2,text,808,NULL,0,NULL,0,sink,776,ends,72,starts,64)"
-      "  #define FLUSH(src) for (uint64_t k=0;k<page[88];++k) memcpy(sink+page[67+3*k],(src)+page[68+3*k],page[69+3*k])"
-      "  assert(BATCH()==-5 && page[88]==7 && page[67]==0 && page[68]==4 && page[85]==582 && page[86]==610 && page[87]==97); FLUSH(text);"
-      "  assert(BATCH()==0 && page[88]==1 && page[67]==679 && page[68]==711 && q[13]==776 && ends[8]==776 && starts[7]==7); FLUSH(text);"
-      "  for (int i=0;i<776;++i) assert(sink[i]==i/97+1);"
+      "  /* Forty 1,025-byte list strings: 32 deferred copies fill the batch, the rest land in the next call. */"
+      "  const uint8_t forty[] = {80, 0}; static uint8_t text[41160], sink[41000]; uint64_t ends[41] = {0}, starts[40];"
+      "  for (int i=0;i<40;++i) { text[i*1029]=1; text[i*1029+1]=4; memset(text+i*1029+4,i+1,1025); }"
+      "  memset(q,0,224); q[0]=5; q[1]=1; q[5]=q[7]=q[8]=40; q[14]=8; page[3]=page[7]=40; page[5]=0; page[6]=2;"
+      "  #define BATCH() pqw_decode_page(page,1480,forty,2,text,41160,NULL,0,NULL,0,sink,41000,ends,328,starts,320)"
+      "  #define FLUSH(src) for (uint64_t k=0;k<page[88];++k) memcpy(sink+page[89+3*k],(src)+page[90+3*k],page[91+3*k])"
+      "  assert(BATCH()==-5 && page[88]==32 && page[89]==0 && page[90]==4 && page[182]==31*1025 && page[183]==31*1029+4 && page[184]==1025); FLUSH(text);"
+      "  assert(BATCH()==0 && page[88]==8 && page[89]==32*1025 && q[13]==41000 && ends[40]==41000 && starts[39]==39); FLUSH(text);"
+      "  for (int i=0;i<41000;++i) assert(sink[i]==i/1025+1);"
       "  #undef BATCH"
       "  /* Dictionary pages: 24 packed 3-bit ids span the in-place reader and its tail, and resume after one growth yield. */"
-      "  const uint8_t ids[] = {3,7,0x88,0xc6,0xfa,0x88,0xc6,0xfa,0x88,0xc6,0xfa}, runs[] = {1,16,1};"
+      "  const uint8_t ids[] = {3,7,0x88,0xc6,0xfa,0x88,0xc6,0xfa,0x88,0xc6,0xfa}, runs[] = {1,80,1};"
       "  uint32_t dict[8], out[24] = {0}; for (int i=0;i<8;++i) dict[i]=(uint32_t)i*10+7;"
-      "  #define GATHER(dn,cap) pqw_decode_page(page,712,NULL,0,ids,11,dict,dn,NULL,0,out,cap,NULL,0,NULL,0)"
+      "  #define GATHER(dn,cap) pqw_decode_page(page,1480,NULL,0,ids,11,dict,dn,NULL,0,out,cap,NULL,0,NULL,0)"
       "  memset(q,0,224); q[0]=q[4]=1; q[5]=q[7]=q[8]=24; page[3]=page[7]=24; page[4]=8; page[5]=page[6]=0;"
       "  assert(GATHER(32,40)==-1 && q[13]==40 && q[16]==8 && q[17]==4 && q[19]==11);"
       "  memcpy((uint8_t *)out+q[13],(uint8_t *)dict+q[16],q[17]); q[13]+=q[17];"
@@ -754,13 +747,13 @@
       "  q[10]=25; page[61]=8; assert(GATHER(32,96)==1);"
       "  #undef GATHER"
       "  /* Repeated string ids batch their copies too; a value past the dictionary bytes is rejected. */"
-      "  uint64_t word[3] = {0,1,98}; memset(sink,0,776);"
-      "  #define REPEAT(dn) pqw_decode_page(page,712,NULL,0,runs,3,text+3,dn,word,24,sink,776,ends,72,NULL,0)"
-      "  memset(q,0,224); q[0]=5; q[4]=1; q[5]=q[7]=q[8]=8; q[9]=4096; q[14]=8; page[3]=page[7]=8;"
-      "  assert(REPEAT(98)==-5 && page[88]==7 && page[68]==1 && page[69]==97); FLUSH(text+3);"
-      "  assert(REPEAT(98)==0 && page[88]==1 && q[13]==776 && ends[8]==776); FLUSH(text+3);"
-      "  for (int i=0;i<776;++i) assert(sink[i]==1);"
-      "  q[18]=q[10]=q[12]=q[13]=0; q[14]=8; assert(REPEAT(97)==1);"
+      "  uint64_t word[3] = {0,1,1026}; memset(sink,0,41000);"
+      "  #define REPEAT(dn) pqw_decode_page(page,1480,NULL,0,runs,3,text+3,dn,word,24,sink,41000,ends,328,NULL,0)"
+      "  memset(q,0,224); q[0]=5; q[4]=1; q[5]=q[7]=q[8]=40; q[9]=UINT64_MAX; q[14]=8; page[3]=page[7]=40;"
+      "  assert(REPEAT(1026)==-5 && page[88]==32 && page[90]==1 && page[91]==1025); FLUSH(text+3);"
+      "  assert(REPEAT(1026)==0 && page[88]==8 && q[13]==41000 && ends[40]==41000); FLUSH(text+3);"
+      "  for (int i=0;i<41000;++i) assert(sink[i]==1);"
+      "  q[18]=q[10]=q[12]=q[13]=0; q[14]=8; assert(REPEAT(1025)==1);"
       "  #undef REPEAT"
       "  #undef FLUSH"
       "  page[4]=0;"
@@ -815,9 +808,6 @@
       "    vw->req = (PqaViewsReq){mw.nodes_off, mw.nodes_len, mw.bufs_off, mw.bufs_len, sw->ncols, mw.rows, 0, 0};"
       "    for (uint64_t ci = 0; ci < sw->ncols; ++ci) vw->cols[ci] = (PqaColMini){sw->cols[ci].type_id, sw->cols[ci].list_w, sw->cols[ci].depth, sw->cols[ci].arrow_null, sw->cols[ci].bits};"
       "    assert(pqa_as_arrow_validate_views(mp + moff, (int64_t)mlen, f + boff + bml, (int64_t)bbl, (uint8_t *)vw, sizeof(*vw)) == 0);"
-      "    PqaViewsWork direct = {0};"
-      "    assert(pqa_record_views(mp + moff, mlen, f + boff + bml, bbl, sw->cols, sw->ncols * 96, &mw, sizeof(mw), &direct, sizeof(direct)) == 0);"
-      "    assert(!memcmp(vw->views, direct.views, sw->ncols * sizeof(*vw->views)));"
       "    /* M2 parse-timing regression: corrupt nodes vector in RecordBatch -> parse_msg still rec_status==0 (nodes_off==-1), validate_views rejects */"
       "    if (fi == 0 && mw.nodes_off >= 4) {"
       "      uint8_t *mut_m = (uint8_t *)malloc(mlen); assert(mut_m); memcpy(mut_m, mp + moff, mlen);"
@@ -877,24 +867,10 @@
       "  assert(pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 0) == 0 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 25) == 1 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 34) == 2);"
       "  assert(pqa_as_match_verb((const uint8_t *)\"PARQUET_READ_BATCH\", 18) == 4);"
       "  assert(pqa_as_match_verb((const uint8_t *)\"ARROW_OPEN\", 10) == 5);"
-      "  /* 4. BD8 new pq_as_* & pqa_as_* leaves: grow_cap (incl. exact-cap u<= boundary), page_buf_plan, plain_plan, window_finish, open_probe, msg_hdr, block_check, format_schema, err_code, parse_cmd + hostile totality */"
+      "  /* 4. BD8 new pq_as_* & pqa_as_* leaves: grow_cap (incl. exact-cap u<= boundary), msg_hdr, block_check, format_schema, err_code, parse_cmd + hostile totality */"
       "  assert(pq_as_grow_cap(10, 64, 64, 20, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 32, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 33, 1024) == 128);"
       "  assert(pq_as_grow_cap(0, 0, 0, 10, 1024) == 64);"
       "  assert(pq_as_grow_cap(64, 64, 64, 10, 80) == 80 && pq_as_grow_cap(0, 0, 268435456, 1, 268435456) == -1);"
-      "  int64_t bp[4]; assert(pq_as_page_buf_plan(110, 10, 100, 30, (uint8_t *)bp, 32) == 1 && bp[0] == 10);"
-      "  assert(pq_as_page_buf_plan(120, 40, 100, 30, (uint8_t *)bp, 32) == 0 && bp[0] == 20 && bp[1] == 10 && bp[2] == 130 && bp[3] == 30);"
-      "  uint64_t ppage[12] = {0}; ppage[3] = 4; int64_t pio[8] = {1, 0, 16, 2, 10, 3, 6, 0};"
-      "  assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 0 && pio[0] == 4 && pio[1] == 12 && pio[2] == 3 && pio[3] == 6);"
-      "  pio[0] = 1; pio[2] = 12; assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 1);"
-      "  ppage[3] = (UINT64_C(1) << 62); pio[0] = 1; pio[1] = 1; pio[2] = 0; assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 1);"
-      "  int64_t wf[13] = {100, 100, 10, 10, 10, 10, -1, 0, 0, 0, 2, 7, 5};"
-      "  assert(pq_as_window_finish((const uint8_t *)wf, sizeof(wf)) == 0);"
-      "  wf[12] = 4; assert(pq_as_window_finish((const uint8_t *)wf, sizeof(wf)) == 1);"
-      "  uint8_t par_h[4] = {'P','A','R','1'}, par_t[8] = {16,0,0,0,'P','A','R','1'}; int64_t opo[2];"
-      "  assert(pqa_as_open_probe(0, 100, par_h, 4, NULL, 0, (uint8_t *)opo, 16) == 1 && opo[0] == 92 && opo[1] == 8);"
-      "  assert(pqa_as_open_probe(0, 100, par_h, 4, par_t, 8, (uint8_t *)opo, 16) == 0 && opo[0] == 76 && opo[1] == 16);"
-      "  uint8_t strm_h[6] = {0xff,0xff,0xff,0xff,16,0};"
-      "  assert(pqa_as_open_probe(1, 100, strm_h, 6, NULL, 0, (uint8_t *)opo, 16) == 2);"
       "  uint8_t mpfx[8] = {0xff,0xff,0xff,0xff,32,0,0,0}; int64_t mho[3];"
       "  assert(pqa_as_arrow_msg_hdr(mpfx, 8, 16, 128, (uint8_t *)mho, 24) == 1 && mho[0] == 24 && mho[1] == 32 && mho[2] == 56);"
       "  uint8_t eos4[4] = {0,0,0,0}; assert(pqa_as_arrow_msg_hdr(eos4, 4, 100, 104, (uint8_t *)mho, 24) == 0);"
@@ -905,18 +881,8 @@
       "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 17, 64, NULL, 0) == -1);"
       "  /* M2-P1: Arrow block body_size mismatch MUST reject! */"
       "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 16, 65, NULL, 0) == -1);"
-      "  /* M2-P3: plain_plan window end strictly clipped (rows=2, n=4 -> rn=6 > end=5)! */"
-      "  { uint64_t cp[12] = {0}; cp[3] = 4; int64_t cio[8] = {1, 0, 16, 2, 10, 3, 5, 0};"
-      "    assert(pq_as_plain_plan((const uint8_t *)cp, 96, (uint8_t *)cio, 64) == 0);"
-      "    assert(cio[0] == 4 && cio[1] == 8 && cio[2] == 2 && cio[3] == 6); }"
       "  /* M2-P5: metadata-limit exact -12 (PQ_META_LIMIT) vs 64 MiB exact ok! */"
-      "  { uint8_t pt64[8] = {0,0,0,4,'P','A','R','1'}, pt65[8] = {1,0,0,4,'P','A','R','1'};"
-      "    uint8_t ah[6] = {'A','R','R','O','W','1'};"
-      "    uint8_t at65[10] = {1,0,0,4,'A','R','R','O','W','1'};"
-      "    uint8_t mh64[4] = {0,0,0,4}, mh65[4] = {1,0,0,4};"
-      "    assert(pqa_as_open_probe(0, 70000000, par_h, 4, pt64, 8, (uint8_t *)opo, 16) == 0);"
-      "    assert(pqa_as_open_probe(0, 70000000, par_h, 4, pt65, 8, (uint8_t *)opo, 16) == -12);"
-      "    assert(pqa_as_open_probe(1, 70000000, ah, 6, at65, 10, (uint8_t *)opo, 16) == -12);"
+      "  { uint8_t mh64[4] = {0,0,0,4}, mh65[4] = {1,0,0,4};"
       "    assert(pqa_as_arrow_msg_hdr(mh64, 4, 0, 70000000, (uint8_t *)mho, 24) == 1);"
       "    assert(pqa_as_arrow_msg_hdr(mh65, 4, 0, 70000000, (uint8_t *)mho, 24) == -12);"
       "    assert(pqa_as_err_code(12, 0, 1) == ((3 << 8) | 12));"
@@ -1011,6 +977,7 @@
       "static void send_ok(int fd, uint64_t r, const char *p) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%s\", p ? p : \"\"); }"
       "static void send_ok_u64(int fd, uint64_t r, uint64_t v) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%\" PRIu64, v); }"
       "#include \"ext/ml/rt_parquet_ops.h\""
+      "extern int64_t pqa_as_arrow_parse_footer(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "int main(void) {"
       "  /* 1. Opus L1: n==0 with NULL data pointer must return true with ZERO NULL+0 UBSan! */"
       "  PqView nv = {{NULL, 0}, {NULL, 0}, {NULL, 0}, 8, 0, 0, false};"
@@ -1043,48 +1010,31 @@
       "  st.is_cuda = true; assert(pq_dispatch(&st, 0, 2, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0);"
       "  st.is_cuda = false; assert(pq_dispatch(&st, 0, 3, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_STALE_HANDLE\") == 0);"
       "  /* 4. M2-P1/P2/P3/P5 live rt_parquet_ops.h checks under UBSan + Valgrind! */"
-      "  /* M2-P5: live pq_error on PQ_META_LIMIT (12) -> ERR_UNSUPPORTED + 64 MiB. */"
-      "  pq_error(0, 9, PQ_META_LIMIT, false, true);"
+      "  /* M2-P5: live pq_error on the metadata limit (12) -> ERR_UNSUPPORTED + 64 MiB. */"
+      "  pq_error(0, 9, (PqStatus)12, false, true);"
       "  assert(strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0 && strstr(g_last_msg, \"64 MiB\") != NULL);"
-      "  /* M2-P2: pq_page_bytes overlapping memmove shift (skip=1000, keep=3096). */"
+      "  /* M2-P2: PQ_FILL overlapping memmove shift (skip=1000, keep=3096). */"
       "  { char tpath[128]; snprintf(tpath, sizeof(tpath), \"/tmp/w7a_pb_%ld.bin\", (long)getpid());"
       "    uint8_t *ref = (uint8_t *)malloc(16384); assert(ref);"
       "    for (size_t i = 0; i < 16384; ++i) ref[i] = (uint8_t)((i * 37u + 13u) & 255u);"
       "    int fd = open(tpath, O_CREAT | O_TRUNC | O_RDWR, 0600); assert(fd >= 0);"
       "    assert(write(fd, ref, 16384) == 16384);"
       "    PqReader pr = {.fd = fd, .file_size = 16384, .cached = SIZE_MAX};"
-      "    PqSpan sp = {0};"
-      "    assert(pq_page_bytes(&pr, 0, 4096, &sp) == PQ_OK && memcmp(sp.p, ref, 4096) == 0);"
-      "    assert(pq_page_bytes(&pr, 1000, 4096, &sp) == PQ_OK && sp.n == 4096);"
-      "    assert(memcmp(sp.p, ref + 1000, 4096) == 0);"
-      "    assert(pq_page_bytes(&pr, 2000, 512, &sp) == PQ_OK && memcmp(sp.p, ref + 2000, 512) == 0);"
-      "    assert(pq_page_bytes(&pr, 9000, 2048, &sp) == PQ_OK && memcmp(sp.p, ref + 9000, 2048) == 0);"
+      "    PqWork w = {.buf = 1, .n = 4096};"
+      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 4096 && memcmp(pr.buf[1].p, ref, 4096) == 0);"
+      "    w.skip = 1000; w.keep = 3096; w.at = 4096; w.n = 1000;"
+      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 4096 && memcmp(pr.buf[1].p, ref + 1000, 4096) == 0);"
+      "    w.skip = w.keep = 0; w.at = 16000; w.n = 384;"
+      "    assert(pq_step(&pr, &w, PQ_FILL) == PQ_OK && pr.buf[1].n == 384 && memcmp(pr.buf[1].p, ref + 16000, 384) == 0);"
+      "    w.n = 385; assert(pq_step(&pr, &w, PQ_FILL) == PQ_INVALID);"
       "    pq_destroy(&pr); unlink(tpath); free(ref); }"
-      "  /* M2-P3: pq_decode_page window end clipping (numeric & prefetch bytes). */"
-      "  { PqReader pr = {.fd = -1, .cached = SIZE_MAX};"
-      "    PqColDesc c_i = {.type_id = PQ_I32}; PqPageWork pw = {.n = 10};"
-      "    int32_t vs[10]; for (int i = 0; i < 10; ++i) vs[i] = 100 + i;"
-      "    PqDecode dec = {0}; PqPosition pos = {0}; uint64_t end = 7, cnt = 0;"
-      "    PqSpan lv = {NULL, 0}, vl = {(const uint8_t *)vs, sizeof(vs)};"
-      "    assert(pq_decode_page(&pr, &c_i, &pw, lv, vl, &dec, &pos, 20, 2, 5, &end, &cnt) == PQ_OK);"
-      "    assert(cnt == 5 && dec.window.data.n == 20 && pos.rows == 10);"
-      "    pq_cache_free(&pr, &dec.window);"
-      "    PqColDesc c_b = {.type_id = PQ_BYTES}; PqPageWork pwb = {.n = 4};"
-      "    uint8_t bs[4 * 12]; for (int i = 0; i < 4; ++i) {"
-      "      uint32_t sl = 8; memcpy(bs + i * 12, &sl, 4); memset(bs + i * 12 + 4, 'a' + i, 8); }"
-      "    PqDecode db = {0}; db.window.prefetch = 8; PqPosition pb = {0};"
-      "    uint64_t bend = 4, bcnt = 0; assert(pq_offset(&pr, &db.window, &db.window.str, 0));"
-      "    assert(pq_decode_page(&pr, &c_b, &pwb, lv, (PqSpan){bs, sizeof(bs)}, &db, &pb,"
-      "                          10, 0, 1, &bend, &bcnt) == PQ_OK);"
-      "    assert(bend == 1 && bcnt == 1); pq_cache_free(&pr, &db.window); }"
       "  /* M2-P1 (C header): corrupt Arrow block bodyLength -> pq_open_ref returns PQ_INVALID! */"
       "  { RtPathRef ok_ref; snprintf(ok_ref.path, sizeof(ok_ref.path), \"tests/data/arrow/ints.arrow\");"
       "    PqReader ar = {.fd = -1, .cached = SIZE_MAX};"
       "    assert(pq_open_ref(&ar, true, &ok_ref) == PQ_OK);"
-      "    PqaSchemaWork sw = {0};"
-      "    assert(pqa_as_arrow_parse_footer(ar.meta.p, (int64_t)ar.meta.n,"
-      "           (uint8_t *)&sw, (int64_t)sizeof(sw)) == 0 && sw.blocks_len >= 24);"
-      "    size_t fsz = ar.file_size, bl_off = ar.data_end + (size_t)sw.blocks_off + 16u;"
+      "    static uint64_t sw[800]; /* PqaSchemaIO: blocks_off is word 2, blocks_len word 3 */"
+      "    assert(pqa_as_arrow_parse_footer(ar.buf[0].p, (int64_t)ar.buf[0].n, (uint8_t *)sw, sizeof(sw)) == 0 && sw[3] >= 24);"
+      "    size_t fsz = ar.file_size, bl_off = ar.data_end + (size_t)sw[2] + 16u;"
       "    uint8_t *cp = (uint8_t *)malloc(fsz); assert(cp);"
       "    assert(pread(ar.fd, cp, fsz, 0) == (ssize_t)fsz);"
       "    pq_destroy(&ar);"
@@ -1331,7 +1281,7 @@
                         (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_ORACLE_OK")))))
       nil
       (progn
-        (print "[PASS] Wave 7A C differential oracle (all 55 leaves, table engine vs naive model, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
+        (print "[PASS] Wave 7A C differential oracle (table engine vs naive model, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
         (let* ((hsrc (sh/path-join tmp "w7a_hdr_probe.c"))
                (hexe (sh/path-join tmp "w7a_hdr_probe"))
                (_hw (write-file hsrc (w7a-hdr-probe-src)))

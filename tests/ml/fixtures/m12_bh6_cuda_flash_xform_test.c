@@ -149,8 +149,7 @@ int64_t bh6_call(RtState *st, int32_t op, const int64_t *a) {
     case 7: { RtSlot z; memset(&z, 0, sizeof(z)); z.dtype = (RtDtype)a[0]; z.numel = a[1]; z.dev_ptr = (CUdeviceptr)a[2];
         return rt_nvfp4_overlap(&z, &z); }
     case 8: { RtPaBuf pb = {0}; if (rt_pa_gen_decode_mma_ptx(&pb, (int)a[0], a[1] != 0)) P_(pb.p); free(pb.p); return 0; }
-    case 9: { RtSlot x = {0}, y = {0}; x.dev_ptr = (CUdeviceptr)a[0]; x.nbytes = (size_t)a[1]; y.dev_ptr = (CUdeviceptr)a[2];
-        y.nbytes = (size_t)a[3]; return rt_st_slots_overlap(&x, a[4] ? &x : &y); }
+    case 9: return (int)st_as_slots_overlap(1, a[0], a[1], a[4] ? 1 : 2, a[2], a[3]); /* one slot or two */
     case 10: { int64_t nw = -1; bool r = rt_fa4_checked_nwork((int)a[0], (int)a[1], (int)a[2], (int)a[3], &nw); g[19] = nw; return r; }
     case 11: return rt_fa4_cg2_encode_half_tmap(bh6a_tmap, a[0] ? tm : NULL, (CUdeviceptr)a[1], (int)a[2], (int)a[3], (int)a[4],
                                                 (int)a[5], (uint32_t)a[6], (int)a[7]);
