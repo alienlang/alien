@@ -555,41 +555,69 @@
   (let ((m (strx/median-f64 xs)))
     (if (null m) 0.0 m)))
 
-;; Warms every PyTorch variant (torch.compile builds its graphs here, outside the timed rounds).
+;; Warms every PyTorch variant (torch.compile builds its graphs here, outside the timed rounds; fail-closed).
 (def- pt-warm! ((pt (pair i64 i64)) (variants (list str)) (iters i64)) -> bool (!io !net !try)
   (if (null variants)
     t
-    (let ((_r (xa-try (lambda () (pt-time! pt (car variants) iters)))))
+    (let ((_r (pt-time! pt (car variants) iters)))
       (pt-warm! pt (cdr variants) iters))))
 
 ;; Warms both sides, runs symmetric 250 ms boost-clock ramp on both, then interleaves timed rounds.
 (def- bench-pair! ((ctx g/FfiGpuCtx) (pid i64) (ins (list i64)) (outs (list i64))
                    (pt (pair i64 i64)) (variants (list str)) (iters i64) (reps i64))
-  -> (pair f64 (list f64)) (!io !net !try !ffi)
+  -> (pair (pair f64 (list f64)) (pair (list f64) (list (list f64)))) (!io !net !try !ffi)
   (let* ((_pw (pt-warm! pt variants 5))
          (_aw (alien-time! ctx pid ins outs 5))
          (_pr (pt-cmd! pt "RAMP 250"))
          (_ar (alien-ramp! ctx pid ins outs 250)))
-    (interleave! ctx pid ins outs pt variants iters reps nil nil)))
+    (interleave! ctx pid ins outs pt variants iters 0 reps nil nil)))
 
-;; Interleaves rounds of the Alien plan and the PyTorch variants; returns (alien-us . pytorch-us list).
+;; Counterbalanced alternating rounds of Alien and PyTorch variants (ALN->PT on even, PT->ALN on odd).
 (def- interleave! ((ctx g/FfiGpuCtx) (pid i64) (ins (list i64)) (outs (list i64))
-                   (pt (pair i64 i64)) (variants (list str)) (iters i64) (reps i64)
-                   (acc-a (list f64)) (acc-p (list (list f64))))
-  -> (pair f64 (list f64)) (!io !net !try !ffi)
-  (if (fx<= reps 0)
-    (cons (med acc-a) (map-meds acc-p))
-    (let* ((ra (alien-time! ctx pid ins outs iters))
-           (ps (pt-round! pt variants iters)))
-      (interleave! ctx pid ins outs pt variants iters (fx- reps 1)
-                   (cons ra acc-a) (zip-cons ps acc-p)))))
+                   (pt (pair i64 i64)) (variants (list str)) (iters i64) (idx i64) (reps i64)
+                   (acc-a (list f64)) (acc-p (list (list f64)))) -> (pair (pair f64 (list f64)) (pair (list f64) (list (list f64)))) (!io !net !try !ffi)
+  (cond
+    ((fx<= reps 0)
+     (cons (cons (med acc-a) (reverse acc-a))
+           (cons (map-meds acc-p) (map-revs acc-p))))
+    ((fx= (fxmod idx 2) 0)
+     (let* ((ra (alien-time! ctx pid ins outs iters))
+            (ps (pt-round! pt variants iters)))
+       (interleave! ctx pid ins outs pt variants iters (fx+ idx 1) (fx- reps 1)
+                    (cons ra acc-a) (zip-cons ps acc-p))))
+    (t
+     (let* ((ps (pt-round! pt variants iters))
+            (ra (alien-time! ctx pid ins outs iters)))
+       (interleave! ctx pid ins outs pt variants iters (fx+ idx 1) (fx- reps 1)
+                    (cons ra acc-a) (zip-cons ps acc-p))))))
 
-;; Times each PyTorch variant once (skipping failures as -1).
+;; Reverses each per-variant sample list so round order matches chronological execution.
+(def- map-revs ((acc (list (list f64)))) -> (list (list f64))
+  (if (null acc) nil (cons (reverse (car acc)) (map-revs (cdr acc)))))
+
+;; Formats a list of f64 values as a JSON array with 2 decimals.
+(def- json-f64-list ((xs (list f64)) (acc (list str))) -> str
+  (if (null xs) (cat "[" (string-join (reverse acc) ", ") "]")
+    (json-f64-list (cdr xs) (cons (json-f64-2 (car xs)) acc))))
+
+;; JSON members for per-round PyTorch timings per variant.
+(def- pt-rounds-json ((pss (list (list f64))) (names (list str))) -> str
+  (if (null pss)
+    ""
+    (cat "\"" (car names) "\": " (json-f64-list (car pss) nil)
+         (if (null (cdr pss)) "" ", ") (pt-rounds-json (cdr pss) (cdr names)))))
+
+;; Times each PyTorch variant once (fail-closed: any arm error aborts the run).
 (def- pt-round! ((pt (pair i64 i64)) (variants (list str)) (iters i64)) -> (list f64) (!io !net !try)
   (if (null variants)
     nil
-    (let ((r (xa-try (lambda () (pt-time! pt (car variants) iters)))))
-      (cons (if (eq (at r 0) 'ok) (at r 1) -1.0) (pt-round! pt (cdr variants) iters)))))
+    (cons (pt-time! pt (car variants) iters) (pt-round! pt (cdr variants) iters))))
+
+;; Verifies every timed PyTorch arm's output against PyTorch eager; returns max relative error.
+(def- pt-verify-arms! ((pt (pair i64 i64)) (prefix str) (modes (list str))) -> f64 (!io !net !try)
+  (let* ((resp (pt-cmd! pt (cat "VERIFY_ARMS " prefix " " (string-join modes " "))))
+         (v (f64 (strx/trim resp))))
+    (if (f64-finite? v) v (error (cat "VERIFY_ARMS bad response for " prefix ": " resp)))))
 
 ;; Element-wise cons of a sample row onto per-variant sample lists.
 (def- zip-cons ((xs (list f64)) (acc (list (list f64)))) -> (list (list f64))
@@ -610,16 +638,26 @@
 (def- json-f64-2 ((x f64)) -> str
   (if (f64-finite? x) (strx/fmt-f64-2 x) "null"))
 
-;; Prints one result row and returns it as a JSON object string.
-(def- report! ((name str) (alien f64) (pts (list f64)) (pt-names (list str)) (perr f64)) -> str (!io)
-  (let* ((best (best-pt pts -1.0))
+;; Prints one result row and returns it as a JSON object string (including per-round arrays).
+(def- report! ((name str) (alien-pair (pair f64 (list f64))) (pt-pair (pair (list f64) (list (list f64))))
+               (pt-names (list str)) (perr f64) (arm-err f64)) -> str (!io)
+  (let* ((alien (car alien-pair))
+         (alien-rds (cdr alien-pair))
+         (pts (car pt-pair))
+         (pt-rds (cdr pt-pair))
+         (best (best-pt pts -1.0))
          (sp (if (and (f64-finite? best) (f64-finite? alien) (f64> best 0.0) (f64> alien 0.0)) (f64/ best alien) 0.0))
          (cells (pt-cells pts pt-names)))
     (print (cat "  " (strx/pad-right name 34 " ") " alien " (strx/fmt-f64-1 alien) " us | " cells
-                " | best-pytorch/alien " (strx/fmt-f64-2 sp) "x"))
-    (cat "{\"name\": \"" name "\", \"alien_us\": " (json-f64-2 alien) ", \"pytorch_us\": {" (pt-json pts pt-names)
+                " | best-pytorch/alien " (strx/fmt-f64-2 sp) "x | arm_par " (str arm-err)))
+    (cat "{\"name\": \"" name "\", \"alien_us\": " (json-f64-2 alien)
+         ", \"alien_rounds_us\": " (json-f64-list alien-rds nil)
+         ", \"pytorch_us\": {" (pt-json pts pt-names)
+         "}, \"pytorch_rounds_us\": {" (pt-rounds-json pt-rds pt-names)
          "}, \"speedup_vs_best_pytorch\": " (json-f64-2 sp) ", \"parity_max_rel\": "
-         (if (f64-finite? perr) (str perr) "null") "}")))
+         (if (f64-finite? perr) (str perr) "null")
+         ", \"arm_parity_max_rel\": "
+         (if (f64-finite? arm-err) (str arm-err) "null") "}")))
 
 ;; Fastest positive finite PyTorch time.
 (def- best-pt ((pts (list f64)) (best f64)) -> f64
@@ -825,7 +863,7 @@
 
 ;; Runs the DLRM suite at batch b; returns JSON rows and frees all plans and device handles.
 (def- run-dlrm! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (rows i64) (iters i64)
-                 (reps i64) (kids (list i64)))
+                 (reps i64) (kids (list i64)) (san-only bool))
   -> (list str) (!io !fs !fs-ro !net !try !ffi)
   (let* ((nt 26) (d 64)
          (_g (pt-cmd! pt (cat "GEN_DLRM " dir " " (str b) " " (str nt) " " (str rows) " " (str d) " 7")))
@@ -848,7 +886,7 @@
          (pf (ffi-plan-create! ctx 3 (list (cdr f-ops)) (car f-ops)))
          (pq (ffi-plan-create! ctx 3 (list (cdr q-ops)) (car q-ops)))
          (ins (list hx hi hbo))
-         (cgf (g/ffi-plan-flag-cg-patch))
+         (cgf (if san-only 0 (g/ffi-plan-flag-cg-patch)))
          ;; parity: fp32 and INT8 forward
          (of (must-ok "run fwd" (g/ffi-gpu-plan-run-handles! ctx pf ins nil 1 cgf)))
          (_p1 (pt-cmd! pt (cat "DUMP dlrm_fwd_eager " (sh/path-join dir "pf.f32"))))
@@ -878,22 +916,29 @@
          (out-rows
            (if (fx<= reps 0)
              nil
-             (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
-                                 "compile_cudagraph"))
+             (let* ((names (list "eager" "compile_default" "compile_max_autotune"
+                                 "cudagraph" "compile_cudagraph" "compile_reduce_overhead"))
                     (rf (bench-pair! ctx pf ins of pt
-                                     (list "dlrm_fwd_eager" "dlrm_fwd_cudagraph" "dlrm_fwd_compile_default"
-                                           "dlrm_fwd_compile_max_autotune" "dlrm_fwd_compile_reduce_overhead"
-                                           "dlrm_fwd_compile_cudagraph")
+                                     (list "dlrm_fwd_eager" "dlrm_fwd_compile_default" "dlrm_fwd_compile_max_autotune"
+                                           "dlrm_fwd_cudagraph" "dlrm_fwd_compile_cudagraph"
+                                           "dlrm_fwd_compile_reduce_overhead")
                                      iters reps))
+                    (ae1 (pt-verify-arms! pt "dlrm_fwd_" names))
                     (rq (bench-pair! ctx pq ins oq pt
-                                     (list "dlrm_int8_eager" "dlrm_int8_cudagraph" "dlrm_int8_compile_default"
-                                           "dlrm_int8_compile_max_autotune" "dlrm_int8_compile_reduce_overhead"
-                                           "dlrm_int8_compile_cudagraph")
+                                     (list "dlrm_int8_eager" "dlrm_int8_compile_default"
+                                           "dlrm_int8_compile_max_autotune" "dlrm_int8_cudagraph"
+                                           "dlrm_int8_compile_cudagraph" "dlrm_int8_compile_reduce_overhead")
                                      iters reps))
-                    (rt-tr (bench-pair! ctx pt-train (append tbase (cdr ot)) ot pt (list "dlrm_train_eager") iters reps))
-                    (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1))
-                    (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2))
-                    (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager") e3))
+                    (ae2 (pt-verify-arms! pt "dlrm_int8_" names))
+                    (rt-tr (bench-pair! ctx pt-train (append tbase (cdr ot)) ot pt
+                                        (list "dlrm_train_eager" "dlrm_train_compile_default"
+                                              "dlrm_train_compile_max_autotune" "dlrm_train_cudagraph"
+                                              "dlrm_train_compile_cudagraph" "dlrm_train_compile_reduce_overhead")
+                                        iters reps))
+                    (ae3 (pt-verify-arms! pt "dlrm_train_" names))
+                    (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1 ae1))
+                    (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2 ae2))
+                    (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) names e3 ae3))
                     (ifwd (ffi-plan-info! ctx pf))
                     (iq (ffi-plan-info! ctx pq))
                     (itr (ffi-plan-info! ctx pt-train))
@@ -919,7 +964,7 @@
 
 ;; Runs the HSTU suite at (b, s); returns JSON rows.
 (def- run-hstu! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (s i64) (iters i64)
-                 (reps i64) (kids (list i64)))
+                 (reps i64) (kids (list i64)) (san-only bool))
   -> (list str) (!io !fs !fs-ro !net !try !ffi)
   (let* ((dm 128) (h 2) (d 64)
          (lv (strx/parse-int-strict (strx/trim (pt-cmd! pt (cat "GEN_HSTU " dir " " (str b) " " (str s) " "
@@ -938,7 +983,7 @@
          (fw (hstu-infer-fused-ops b s dm h d l (href-list ws) w4refs kids))
          (pf (ffi-plan-create! ctx 2 (list (cdr fw)) (car fw)))
          (ins (list hx ho))
-         (cgf (g/ffi-plan-flag-cg-patch))
+         (cgf (if san-only 0 (g/ffi-plan-flag-cg-patch)))
          (of (must-ok "run hstu fwd" (g/ffi-gpu-plan-run-handles! ctx pf ins nil 1 cgf)))
          (_p1 (pt-cmd! pt (cat "DUMP hstu_fwd_eager " (sh/path-join dir "hf.f32"))))
          (e1 (max-rel (dl-f32! ctx (car of)) (f32-of-bytes (read-file (sh/path-join dir "hf.f32")))))
@@ -957,20 +1002,22 @@
          (out-rows
            (if (fx<= reps 0)
              nil
-             (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
-                                 "compile_cudagraph"))
+             (let* ((names (list "eager" "compile_default" "compile_max_autotune"
+                                 "cudagraph" "compile_cudagraph" "compile_reduce_overhead"))
                     (rf (bench-pair! ctx pf ins of pt
-                                     (list "hstu_fwd_eager" "hstu_fwd_cudagraph" "hstu_fwd_compile_default"
-                                           "hstu_fwd_compile_max_autotune" "hstu_fwd_compile_reduce_overhead"
-                                           "hstu_fwd_compile_cudagraph")
+                                     (list "hstu_fwd_eager" "hstu_fwd_compile_default" "hstu_fwd_compile_max_autotune"
+                                           "hstu_fwd_cudagraph" "hstu_fwd_compile_cudagraph"
+                                           "hstu_fwd_compile_reduce_overhead")
                                      iters reps))
+                    (ae1 (pt-verify-arms! pt "hstu_fwd_" names))
                     (rtr (bench-pair! ctx ptr (append tbase (cdr ot)) ot pt
-                                      (list "hstu_train_eager" "hstu_train_cudagraph" "hstu_train_compile_default"
-                                            "hstu_train_compile_max_autotune" "hstu_train_compile_reduce_overhead"
-                                            "hstu_train_compile_cudagraph")
+                                      (list "hstu_train_eager" "hstu_train_compile_default"
+                                            "hstu_train_compile_max_autotune" "hstu_train_cudagraph"
+                                            "hstu_train_compile_cudagraph" "hstu_train_compile_reduce_overhead")
                                       iters reps))
-                    (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1))
-                    (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2))
+                    (ae2 (pt-verify-arms! pt "hstu_train_" names))
+                    (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1 ae1))
+                    (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2 ae2))
                     (ifwd (ffi-plan-info! ctx pf))
                     (itr (ffi-plan-info! ctx ptr))
                     (_v1 (verify-cgraph! (cat tag "_infer") ifwd))
@@ -997,7 +1044,8 @@
          (rows (flag-int argv "--rows" 20000))
          (out (flag-or argv "--out" ""))
          (parity-only (equal (flag-or argv "--parity-only" "0") "1"))
-         (reps (if parity-only 0 reps))
+         (san-only (equal (flag-or argv "--san-only" "0") "1"))
+         (reps (if (or parity-only san-only) 0 reps))
          (tmpdir (sh/mktemp-dir "bench-gpu-recsys-inproc"))
          (ctx (must-ok "open cuda ffi" (g/ffi-gpu-open "cuda" 0 0)))
          (pt (pt-start! py ref-pt (sh/path-join tmpdir "pt.sock")))
@@ -1007,10 +1055,10 @@
                             ", iters " (str iters) ", rows/table " (str rows)
                             ", cuda " (if (g/ffi-gpu-is-cuda ctx) "1" "0") ") ==="))
                 (let* ((kids (load-fused-kids! ctx))
-                       (d1 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm32") 32 rows iters reps kids))
-                       (d2 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm256") 256 rows iters reps kids))
-                       (h1 (run-hstu! ctx pt (sh/path-join tmpdir "hstu16") 16 32 iters reps kids))
-                       (h2 (run-hstu! ctx pt (sh/path-join tmpdir "hstu64") 64 128 iters reps kids))
+                       (d1 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm32") 32 rows iters reps kids san-only))
+                       (d2 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm256") 256 rows iters reps kids san-only))
+                       (h1 (run-hstu! ctx pt (sh/path-join tmpdir "hstu16") 16 32 iters reps kids san-only))
+                       (h2 (run-hstu! ctx pt (sh/path-join tmpdir "hstu64") 64 128 iters reps kids san-only))
                        (ah (g/ffi-gpu-active-handles ctx))
                        (info (must-ok "INFO" (g/ffi-gpu-cmd ctx "INFO")))
                        (_ck (if (and (fx= ah 0)

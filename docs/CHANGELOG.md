@@ -6,6 +6,29 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Dual-arch P1-B Batch-2E 43-Cell Core RecSys & 16-Bit SeqOps certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
+  Replaced provisional `bench/ml/results/results_h100_recsys.json` in place and published the dual-arch A100-80GB
+  companion `bench/ml/results/results_a100_recsys_pure_aln.json` (leaving historical `results_a100_recsys.json`
+  untouched for `ml-recsys-{1..4}` SVG charts) from one uniform committed harness revision and `-O2` binaries across
+  10 interleaved `PLAN_RUN` cells (`bench_gpu_recsys_inproc.aln`; all 10 cells incl. sparse-row DLRM train vs all 6
+  PyTorch arms incl. `compile_cudagraph`) and 33 fused RecSys/SeqOps cells (`bench_a100_recsys_inproc.aln`, Hopper
+  `sm_90a` WGMMA dispatch on H100 alongside cuBLASLt GEMMs; DCN-V2 f32 train parameter grads only; Sparse MoE
+  includes `torch._grouped_mm`) using `allow_tf32=False`, fresh empty per-run Inductor/Triton caches, 6
+  counterbalanced alternating interleaved rounds/shard, zero missing arms, zero-recompile assertion, independent
+  reducer recomputation of medians/CIs/verdicts from raw trials (paired-block 2000-resample bootstrap 95% CIs), full
+  106-tensor fused parity on all 6 rounds (`5e-2` tol on MMoE train + `dlrm_b4096_train_bf16`; unscaled FP16
+  subnormal `dlrm_b4096_train_f16` records `rel_l2=0.1817` on `d_emb` and cell `max_abs=8.875e-5`) + 100% timed
+  PyTorch arm vs eager parity, Gate S (`58/58` PASS on CUDA `12.8.93` & `13.0.88`), and Gate M (`bench_m45_san_inproc`
+  `4/4 0/0/0/0` on both GPUs; ungraphed 33-cell `memcheck`/`initcheck`/`synccheck` `0/0/0` on A100 with `racecheck`
+  480s timeout; H100 ungraphed 33-cell `memcheck` `0`, `initcheck` 180s timeout, `racecheck` not run, `synccheck`
+  aborted early in DLRM infer with 16,096 errors; kept log shows the last 2 of 100 printed errors, both in
+  `libcublasLt.so.12`, others not recorded): H100 `35/43 WIN (81.4%)`,
+  `7` ties, `1` Active WIP (`dcnv2_b4096_d512_l4_train_f32` `0.9903x`), `1.1855x` published / `1.1957x` all-arms
+  best-round (Interleaved `9/10` `1.2070x`, Fused `26/33` `1.1790x`, min unpaired WIN margin `0.9965x` on
+  `dlrm_b32_infer_int8`); A100-80GB `38/43 WIN (88.4%)`, `5` ties, `0` Active WIP, `1.2947x` published / `1.2998x`
+  all-arms best-round (Interleaved `10/10` `1.3737x`, Fused `28/33` `1.2717x`, within-capture min unpaired WIN
+  `1.0200x`, observed `1410 MHz` on all 4 fused shards; cross-capture 31-cell geomeans H100 `1.143x->1.146x`,
+  A100 `1.203x->1.215x`).
 - The compiler no longer crashes with `Expected integer` when a BigInt shift count or raw f32 constant reaches
   the x86-64 scaled-offset fold, the `-O2` equality bitmask fold, the Wasm32 leaf multiply fold, or the AArch64
   f32 quieting scan. Each scan now checks the fixnum range first and declines its optimization, or leaves the
