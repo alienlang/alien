@@ -7,8 +7,16 @@
 ;;;      has to be followed by an update.
 ;;;   3. An index names the static entries first and then the newest dynamic one (Section 2.3.3).
 ;;; The encoder then sends seeded headers to a second decoder. Both sides must agree on headers and table throughout.
+;;; Three lookup tables are also checked against slower independent answers: static names against the decoder's own table,
+;;; the Huffman codecs against a walk of the bit trie, and the header byte classes against the RFC 9110 rules.
 
 (import acr_h2_hpack :as hp)
+(import acr_h2_conn :as hc)
+(import acr_huff :as hf)
+(import http.huff_rfc :as rfc)
+(import acr_h3_qpack :as qp)
+(import http.huff_rfc :as rfc)
+(import result :as res)
 
 ;; Name and value.
 (type Hdr (pair str str))
@@ -119,6 +127,11 @@
            (dec1 (decode "encoded headers" dec (car r) hs)) (xs (hp/hpackctx-entries dec1)))
       (check "both sides hold the same table" (equal (hp/hpackctx-entries (cdr r)) xs))
       (same-table "after encoded headers" dec1 xs (hp/hpackctx-max-size (cdr r)))
+      (if (null xs) t
+        (let ((h (nth-hdr xs (pick s1 (len xs)))) (enc1 (cdr (hp/acr-h2-hpack-encode (cdr r) nil nil))))
+          (check "a header in the table is sent as an index" (fx>= (byte (car (hp/acr-h2-hpack-encode enc1 (list h) nil)) 0) 128))
+          (check "a name in the table is sent as an index"
+            (fx> (byte (car (hp/acr-h2-hpack-encode enc1 (list (cons (car h) "no such value")) nil)) 0) 64))))
       (exchange (cdr r) dec1 (next-seed (next-seed s1)) (fx- k 1)))))
 
 ;; Both parts for the seeds k .. 1, adding up the final table lengths.
@@ -128,8 +141,161 @@
       (exchange (hp/acr-h2-hpack-new 400) (hp/acr-h2-hpack-new 400) (fx* k 7919) 60)
       (seeds (fx- k 1) (fx+ acc (blocks (hp/acr-h2-hpack-new 400) nil 400 (fx* k 104729) 60))))))
 
+;; Static entry i, as the decoder reads it from an indexed field.
+(def- static-entry ((i i64)) -> Hdr
+  (match (hp/hpack-decode-block (hp/acr-h2-hpack-new 0) (pre-int 128 7 i))
+    ((hp/HpDecOk hs _) (car hs))
+    ((hp/HpDecErr e) (error (cat "t98_acr_hpack_table FAIL: static entry: " e)))))
+
+;; Lowest static index from i up that has this name.
+(def- first-name ((name str) (i i64)) -> i64
+  (if (equal (car (static-entry i)) name) i (first-name name (fx+ i 1))))
+
+;; First byte of h encoded without Huffman by a fresh encoder.
+(def- first-byte ((h Hdr)) -> i64
+  (byte (car (hp/acr-h2-hpack-encode (hp/acr-h2-hpack-new 0) (list h) nil)) 0))
+
+;; Entries i .. 61: the pair encodes to its own index, the name alone to the first entry of that name, and a name that
+;; differs in its middle, its length or its case to no entry.
+(def- static-lookups ((i i64)) -> bool
+  (if (fx> i 61) t
+    (let* ((e (static-entry i)) (nm (car e)) (m (fxshr (len nm) 1)))
+      (check "a static pair" (fx= (first-byte e) (fxor 128 i)))
+      (check "a static name" (fx= (first-byte (cons nm "no such value")) (fxor 64 (first-name nm 1))))
+      (check "a longer name" (fx= (first-byte (cons (cat nm "x") "")) 64))
+      (check "another middle" (fx= (first-byte (cons (cat (sub nm 0 m) "_" (sub nm m (len nm))) "")) 64))
+      (check "an upper-case name" (fx= (first-byte (cons (bytes-ascii-upcase nm) "")) 64))
+      (static-lookups (fx+ i 1)))))
+
+;; The bit-trie decoder: the published codes and trie passed back as a caller's own table, which is never trusted.
+(def- trie-table () -> hf/HuffTable
+  (let ((ht (hf/acr-huff-build-table)))
+    (hf/make-hufftable (hf/hufftable-codes ht) (hf/hufftable-lens ht) (hf/hufftable-left ht) (hf/hufftable-right ht)
+      (hf/hufftable-syms ht))))
+
+;; Decoded text or the reason for a refusal, with a leading mark that tells them apart.
+(def- shown ((r (res/Result str str))) -> str
+  (match r ((res/Ok v) (cat "+" v)) ((res/Err e) (cat "-" e))))
+
+;; Every decoder must give the trie's answer for wire under a limit of lim, also from the middle of a longer string.
+(def- same-decode ((trie hf/HuffTable) (lut hf/HuffTable) (wire str) (lim i64)) -> bool
+  (let* ((n (len wire)) (want (shown (hf/acr-huff-decode-range-with trie wire 0 n lim))) (in (cat "ab" wire "cdefghijk"))
+         (ones (cat wire (hf/acr-huff-encode (cat (bytes-byte 10) (bytes-byte 10))))))
+    (check "Huffman LUT decode" (equal (shown (hf/acr-huff-decode-range-with lut wire 0 n lim)) want))
+    (check "Huffman table-free decode" (equal (shown (rfc/huff-decode-range wire 0 n lim)) want))
+    (check "Huffman decode before one bits" (equal (shown (rfc/huff-decode-range ones 0 n lim)) want))
+    (check "Huffman RFC table decode before one bits"
+      (equal (shown (hf/acr-huff-decode-range-with (hf/acr-huff-rfc-table) ones 0 n lim)) want))
+    (check "Huffman slice decode" (equal (shown (rfc/huff-decode-range in 2 (fx+ 2 n) lim)) want))
+    (check "Huffman RFC table decode" (equal (shown (hf/acr-huff-decode-range-with (hf/acr-huff-rfc-table) in 2 (fx+ 2 n) lim)) want))))
+
+;; n seeded bytes below m.
+(def- some-bytes ((s i64) (n i64) (m i64) (sb !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str sb) (some-bytes (next-seed s) (fx- n 1) m (strbuf-push-byte! sb (pick s m)))))
+
+;; text through every encoder and decoder, exactly at, below and above its own length as the limit, and cut or damaged.
+(def- same-text ((trie hf/HuffTable) (lut hf/HuffTable) (text str) (s i64)) -> bool
+  (let* ((w (hf/acr-huff-encode text)) (n (len text)) (k (pick s (fx+ 1 (len w)))))
+    (check "Huffman encode" (and (equal w (hf/acr-huff-encode-with trie text)) (equal w (hf/acr-huff-encode-with lut text))))
+    (check "Huffman compact encode" (equal w (rfc/huff-encode text)))
+    (check "Huffman round trip" (equal (hf/acr-huff-decode w) text))
+    (same-decode trie lut w n)
+    (same-decode trie lut w (fx+ n 1))
+    (if (fx> n 0) (same-decode trie lut w (fx- n 1)) t)
+    (same-decode trie lut (sub w 0 k) n)
+    (same-decode trie lut (cat (sub w 0 k) (bytes-byte (pick (next-seed s) 256)) (sub w k (len w))) (fx+ n 2))))
+
+;; Up to 12 bytes of ones, which hold the EOS code from the fourth on, after k letters.
+(def- eos-runs ((trie hf/HuffTable) (lut hf/HuffTable) (k i64) (ones str)) -> bool
+  (cond
+    ((fx= k 9) t)
+    ((fx= (len ones) 13) (eos-runs trie lut (fx+ k 1) ""))
+    (t
+     (let ((w (cat (hf/acr-huff-encode (letters "a" k)) ones)))
+       (same-decode trie lut w 20)
+       (same-decode trie lut w k)
+       (eos-runs trie lut k (cat ones (bytes-byte 255)))))))
+
+;; All 1-byte texts, every 2-byte wire after nothing and after 0xff, and seeded texts and wires of up to 99 bytes.
+(def- huffman-tables ((trie hf/HuffTable) (lut hf/HuffTable) (i i64)) -> bool
+  (if (fx>= i 65536) t
+    (let ((w (cat (bytes-byte (fxshr i 8)) (bytes-byte (fxand i 255)))) (s (next-seed (fx* i 7919))))
+      (if (fx< i 256) (same-text trie lut (bytes-byte i) s) t)
+      (if (fx< i 600)
+        (progn (same-text trie lut (some-bytes s (pick s 100) (if (fx= (fxand i 1) 0) 256 123) (strbuf-new 100)) s)
+               (same-decode trie lut (some-bytes s (pick s 40) 256 (strbuf-new 40)) 60))
+        t)
+      (check "2-byte wire" (equal (shown (rfc/huff-decode-range w 0 2 9)) (shown (hf/acr-huff-decode-range-with trie w 0 2 9))))
+      (let ((v (cat (bytes-byte 255) w)))
+        (check "3-byte wire" (equal (shown (rfc/huff-decode-range v 0 3 9)) (shown (hf/acr-huff-decode-range-with trie v 0 3 9)))))
+      (huffman-tables trie lut (fx+ i 1)))))
+
+;; Outcome of a request with one extra field: the error text, or "" when it is well formed.
+(def- request-err ((method str) (path str) (name str) (value str)) -> str
+  (hc/h2parsedheaders-err
+    (hc/parse-header-block
+      (list (cons ":method" method) (cons ":scheme" "https") (cons ":path" path) (cons name value)) 0)))
+
+;; RFC 9110 Section 5.6.2 tchar, without the upper-case letters.
+(def- lower-tchar ((c i64)) -> bool
+  (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx>= (bytes-find-byte "!#$%&'*+-.^_`|~" 0 c) 0)))
+
+;; Byte c .. 255 in a field name, value and method, at every place around an 8-byte word.
+(def- byte-classes ((c i64) (at-i i64)) -> bool
+  (cond
+    ((fx= c 256) t)
+    ((fx= at-i 18) (byte-classes (fx+ c 1) 0))
+    (t
+     (let* ((b (bytes-byte c)) (x (cat (letters "a" at-i) b (letters "a" (fx- 17 at-i)))) (edge (or (fx= at-i 0) (fx= at-i 17)))
+            (upper (and (fx>= c 65) (fx<= c 90))) (ws (or (fx= c 32) (fx= c 9)))
+            (text (or ws (and (fx> c 32) (fx< c 127)) (fx> c 127))))
+       (check "a name byte"
+         (eq (equal (request-err "GET" "/" x "v") "") (lower-tchar c)))
+       (check "a value byte" (eq (equal (request-err "GET" "/" "x" x) "") (and text (not (and ws edge)))))
+       (check "a method byte" (eq (equal (request-err x "/" "x" "v") "") (or upper (lower-tchar c))))
+       (check "a path byte" (eq (equal (request-err "GET" (cat "/" x "a") "x" "v") "") (and text (not ws))))
+       (byte-classes c (fx+ at-i 1))))))
+
+;; Repeated fields join in wire order with their own separator, and the first malformed field decides the error.
+(def- field-rules () -> bool
+  (let* ((ps (list (cons ":status" "200") (cons "x-a" "1") (cons "cookie" "a=1") (cons "x-a" "2") (cons "set-cookie" "s=1")
+                   (cons "cookie" "b=2") (cons "content-length" "7") (cons "set-cookie" "t=2") (cons "x-a" "3") (cons "content-length" "7")))
+         (h (hc/h2parsedheaders-headers (hc/parse-header-block ps 1))))
+    (check "joined fields"
+      (equal h (map "x-a" "1, 2, 3" "cookie" "a=1; b=2" "set-cookie" "s=1\nt=2" "content-length" "7")))
+    (check "two hosts" (equal (request-err "GET" "/" "host" "a b") "duplicate or invalid host header"))
+    (check "two lengths"
+      (equal (hc/h2parsedheaders-err (hc/parse-header-block (append ps (list (cons "content-length" "8"))) 1)) "conflicting content-length"))
+    (check "a repeated pseudo-header" (equal (request-err "GET" "/" ":path" "/") "duplicate pseudo-header :path"))
+    (check "connection fields" (equal (request-err "GET" "/" "keep-alive" "1") "connection-specific header keep-alive"))
+    (check "te" (and (equal (request-err "GET" "/" "te" "trailers") "") (not (equal (request-err "GET" "/" "te" "gzip") ""))))))
+
+
+;; Regression checks for QPACK negative index clamping (M1) and short-string huff-budget-err-p (M2).
+(def- r2-edge-guards () -> bool
+  (let* ((ht (hf/acr-huff-build-table))
+         (st-z (qp/qpack-enc-insert-name-ref t 0 "val" nil ht))
+         (st-n1 (qp/qpack-enc-insert-name-ref t -1 "val" nil ht))
+         (st-n100 (qp/qpack-enc-insert-name-ref t -100 "val" nil ht))
+         (dy-z (qp/qpack-enc-insert-name-ref nil 0 "val" nil ht))
+         (dy-n1 (qp/qpack-enc-insert-name-ref nil -1 "val" nil ht)))
+    (check "qpack neg static -1 matches 0" (equal st-n1 st-z))
+    (check "qpack neg static -100 matches 0" (equal st-n100 st-z))
+    (check "qpack neg dyn -1 matches 0" (equal dy-n1 dy-z))
+    (check "qpack neg dyn clears static bit" (fx= (byte dy-n1 0) 128))
+    (check "huff-budget-err-p empty" (not (rfc/huff-budget-err-p "")))
+    (check "huff-budget-err-p len 1" (not (rfc/huff-budget-err-p "d")))
+    (check "huff-budget-err-p len 6" (not (rfc/huff-budget-err-p "123456")))
+    (check "huff-budget-err-p exact" (rfc/huff-budget-err-p (rfc/huff-budget-err)))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 !io
   (lowered-limit)
+  (static-lookups 1)
+  (eos-runs (trie-table) (hf/acr-huff-build-table) 0 "")
+  (huffman-tables (trie-table) (hf/acr-huff-build-table) 0)
+  (byte-classes 0 0)
+  (field-rules)
+  (r2-edge-guards)
   (print (cat "PASS t98_acr_hpack_table: seeds=200 entries=" (str (seeds 200 0))))
   0)

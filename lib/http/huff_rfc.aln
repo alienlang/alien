@@ -1,0 +1,140 @@
+;;; lib/http/huff_rfc.aln -- Compact table-free RFC 7541 Appendix B Huffman codec over constant tables
+;;; 100% pure (--caps none --strict-types). Nothing is built or held between calls. HPACK uses these small loops directly.
+;;; lib/acr_huff.aln adds the unrolled loops, a decode LUT for long input and caller-supplied tables.
+
+(module http.huff_rfc
+  (export
+    huff-encode huff-decode-range huff-budget-err huff-budget-err-p huff-encode-from huff-decode-from huff-finish-ok
+    huff-src huff-u64-fx huff-canon-syms huff-canon-sym)
+
+  (import result :as res)
+
+  ;; RFC 7541 Appendix B as printable text, 4 bytes per symbol 0..255: 64 + bits, 48 + (v & 63), 48 + (v >> 6), and '0'
+  ;; when v is the code itself (up to 12 bits) or '1' when it is the complement of the code within its length (13 up).
+  (defmacro huff-src () "M701WW01\\M01\\L01\\K01\\J01\\I01\\H01\\G01XE01^301\\F01\\E01^201\\D01\\C01\\B01\\A01\\@01\\?01\\>01\\=01^101\\<01\\;01\\:01\\901\\801\\701\\601\\501\\401FD00Jh?0Ji?0Ljo0M601FE00Hh30KjO0Jj?0Jk?0Hi30KkO0Hj30FF00FG00FH00E000E100E200FI00FJ00FK00FL00FM00FN00FO00GL10Hk30O301FP00Lko0Jl?0M501FQ00GM10GN10GO10GP10GQ10GR10GS10GT10GU10GV10GW10GX10GY10GZ10G[10G\\10G]10G^10G_10G`10Ga10Gb10Hl30Gc10Hm30M401S?01M301N301FR00O201E300FS00E400FT00E500FU00FV00FW00E600Gd10Ge10FX00FY00FZ00E700F[00Gf10F\\00E800E900F]00Gg10Gh10Gi10Gj10Gk10O101KlO0N201M201\\301TI01V]01TH01TG01V\\01V[01VZ01WV01VY01WU01WT01WS01WR01WQ01XD01WP01XC01XB01VX01WO01XA01WN01WM01WL01WK01US01VW01WJ01VV01WI01WH01X@01VU01UR01TF01VT01VS01WG01WF01UQ01WE01VR01VQ01X?01UP01VP01WD01WC01UO01UN01VO01UM01WB01VN01WA01W@01TE01VM01VL01VK01W?01VJ01VI01W>01ZO01ZN01TD01S>01VH01W=01VG01YC01ZM01ZL01ZK01[Q01[P01ZJ01X>01YB01S=01UL01ZI01[O01[N01ZH01[M01X=01UK01UJ01ZG01ZF01\\201[L01[K01[J01TC01X<01TB01UI01VF01UH01UG01W<01VE01VD01YA01Y@01X;01X:01ZE01W;01ZD01[I01ZC01ZB01[H01[G01[F01[E01[D01\\101[C01[B01[A01[@01[?01ZA01")
+
+  ;; Static 26-byte printable-ASCII table of RFC 7541 symbol counts per bit length 5..30 (byte syms only; EOS excluded), biased by +32.
+  (defmacro huff-len-counts ()
+    "*:@& %#\"&\"#   #(-:=,$/3= #")
+
+  ;; The 68 symbols of 5 to 7 bits by the next 7 input bits (below 124), as little-endian u16 (sym << 8) | (64 + bits).
+  (defmacro huff-c7-tbl ()
+    "E0E0E0E0E1E1E1E1E2E2E2E2EaEaEaEaEcEcEcEcEeEeEeEeEiEiEiEiEoEoEoEoEsEsEsEsEtEtEtEtF F F%F%F-F-F.F.F/F/F3F3F4F4F5F5F6F6F7F7F8F8F9F9F=F=FAFAF_F_FbFbFdFdFfFfFgFgFhFhFlFlFmFmFnFnFpFpFrFrFuFuG:GBGCGDGEGFGGGHGIGJGKGLGMGNGOGPGQGRGSGTGUGVGWGYGjGkGqGvGwGxGyGz")
+
+  ;; Expand to the 256 byte symbols in canonical order (by bit length, then value), computed at compile time. Indices 0..67
+  ;; are the symbols of at most 7 bits.
+  (defmacro huff-canon-syms ()
+    (let ((go (lambda (me bl i acc)
+                (cond ((< bl 5) acc)
+                      ((< i 0) (me me (- bl 1) 255 acc))
+                      ((= (- (byte (huff-src) (* i 4)) 64) bl) (me me bl (- i 1) (cons (bytes-byte i) acc)))
+                      (t (me me bl (- i 1) acc))))))
+      (bytes-concat (go go 30 255 nil))))
+
+  ;; Expand to the constant 512-byte encode table: a little-endian u16 at twice each byte symbol, computed at compile time. An entry is
+  ;; ((bits - 5) << 12) | code up to 12 bits, else 32768 | (bits << 8) | (all-ones code ^ code).
+  (defmacro huff-enc-lit ()
+    (let ((go (lambda (me i acc)
+                (if (< i 0) acc
+                  (let* ((bl (- (byte (huff-src) (* i 4)) 64))
+                         (v (+ (- (byte (huff-src) (+ (* i 4) 1)) 48) (* 64 (- (byte (huff-src) (+ (* i 4) 2)) 48))))
+                         (e (if (< bl 13) (+ (* (- bl 5) 4096) v) (+ 32768 (+ (* bl 256) v)))))
+                    (me me (- i 1) (cons (bytes-byte (fxand e 255)) (cons (bytes-byte (fxshr e 8)) acc))))))))
+      (bytes-concat (go go 255 nil))))
+
+  ;; Narrow a bounded non-negative u64 value masked by m into a fixnum i64 with zero BigInt boxing.
+  (defmacro huff-u64-fx (x m) `(let ((x# (u64->i64 (u64-and ,x ,m)))) (if (fixnump x#) x# 0)))
+
+  ;; Encode s from byte i on, one symbol per step, after nbits (at most 31) pending bits in the low end of acc. Ends with
+  ;; the RFC 7541 all-1s padding.
+  (def huff-encode-from ((sb !strbuf) (s str) (i i64) (acc i64) (nbits i64)) -> str
+    (cond
+      ((fx< i (len s))
+       (let* ((e (bytes-u16-at (huff-enc-lit) (fxshl (byte s i) 1))) (short (fx< e 32768))
+              (bl (if short (fx+ (fxshr e 12) 5) (fxand (fxshr e 8) 31))) (nb (fx+ nbits bl))
+              (c (if short (fxand e 4095) (fxxor (fx- (fxshl 1 bl) 1) (fxand e 255))))
+              (a (u64-or (u64-shl acc bl) c)) (a31 (huff-u64-fx a 2147483647)))
+         (if (fx< nb 32)
+           (huff-encode-from sb s (fx+ i 1) a31 nb)
+           (let ((rem (fx- nb 32)))
+             (huff-encode-from (strbuf-push-u32! sb (huff-u64-fx (u64-shr (u64-bswap (u64-shr a rem)) 32) 4294967295))
+               s (fx+ i 1) a31 rem)))))
+      ((fx>= nbits 8)
+       (let ((rem (fx- nbits 8)))
+         (huff-encode-from (strbuf-push-byte! sb (fxand (fxshr acc rem) 255)) s i acc rem)))
+      ((fx= nbits 0) (strbuf-to-str sb))
+      (t (let ((pad (fx- 8 nbits)))
+           (strbuf-to-str (strbuf-push-byte! sb (fxand (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)) 255)))))))
+
+  ;; Encode s using RFC 7541 Appendix B Huffman coding.
+  (def huff-encode ((s str)) -> str (huff-encode-from (strbuf-new (len s)) s 0 0 0))
+
+  ;; Zero-copy in-place strbuf freeze wrapper (isolates sb from fallback calls so xa-air-sbf-fn keeps rt_fbip_strbuf_to_str!).
+  (def huff-finish-ok ((sb !strbuf)) -> (res/Result str str) (res/Ok (strbuf-to-str sb)))
+
+  ;; Canonical lookup of one symbol of at least i + 5 bits from the next 30 bits c30, as (bits << 8) | sym, or -1 on EOS. fc is
+  ;; the first code of i + 5 bits and base its index in canonical order.
+  (def- huff-canon-long ((c30 i64) (i i64) (fc i64) (base i64)) -> i64
+    (if (fx>= i 26) -1
+      (let* ((cnt (fx- (byte (huff-len-counts) i) 32)) (ec (fx+ fc cnt)) (sh (fx- 25 i)))
+        (if (fx< c30 (fxshl ec sh))
+          (let* ((idx (fx+ base (fx- (fxshr c30 sh) fc)))
+                 (sym (byte (huff-canon-syms) idx)))
+            (fxor sym (fxshl (fx+ i 5) 8)))
+          (huff-canon-long c30 (fx+ i 1) (fxshl ec 1) (fx+ base cnt))))))
+
+  ;; Decode one symbol of at least 8 bits, starting the lookup at 8, 19 or 25 bits, so that no code takes over 11 steps.
+  (def huff-canon-sym ((c30 i64)) -> i64
+    (cond
+      ((fx< c30 1073709056) (huff-canon-long c30 3 248 68))
+      ((fx< c30 1073741184) (huff-canon-long c30 14 524272 95))
+      (t (huff-canon-long c30 20 33554412 186))))
+
+  ;; Error detail of a decode that stopped because its output would pass the caller's limit.
+  (defmacro huff-budget-err () "huff: decoded length exceeds budget")
+
+  ;; Return t when a decode error is the budget error. Its seventh byte is a d, and no other decode error has one there.
+  (def huff-budget-err-p ((e str)) -> bool (and (fx> (len e) 6) (fx= (byte e 6) 100)))
+
+  ;; Decode from bit pb of s, which has 8 bytes or more, one or two symbols per step. endrem packs the end offset below bit
+  ;; 29 and the output budget left above it. w holds the next 49 or more bits at the top of 56; those past the end can only
+  ;; complete a code that is then too long for remb.
+  (def huff-decode-from ((sb !strbuf) (s str) (pb i64) (endrem i64)) -> (res/Result str str)
+    (let* ((remb (fx- (fxshl (fxand endrem 536870911) 3) pb)) (pos (fxshr pb 3)) (last (fx- (len s) 8))
+           (base (if (fx< pos last) pos last))
+           (w (huff-u64-fx (u64-shr (u64-shl (u64-bswap (bytes-u64-at s base)) (fx- pb (fxshl base 3))) 8) 72057594037927935))
+           (c0 (fxshr w 49)))
+      (cond
+        ((and (fx<= remb 7) (or (fx= remb 0) (fx= (fxshr w (fx- 56 remb)) (fx- (fxshl 1 remb) 1)))) (huff-finish-ok sb))
+        ((fx>= c0 124)
+         (let* ((el (huff-canon-sym (fxshr w 26))) (bl (fxshr el 8)))
+           (cond
+             ((and (fx< el 0) (fx>= remb 30)) (res/Err "huff: unexpected EOS symbol"))
+             ((or (fx< el 0) (fx> bl remb)) (res/Err "huff: invalid RFC 7541 padding"))
+             ((fx< endrem 536870912) (res/Err (huff-budget-err)))
+             (t (huff-decode-from (strbuf-push-byte! sb (fxand el 255)) s (fx+ pb bl) (fx- endrem 536870912))))))
+        (t
+         (let* ((e0 (bytes-u16-at (huff-c7-tbl) (fxshl c0 1))) (l0 (fxand e0 15))
+                (c1 (fxand (fxshr w (fx- 49 l0)) 127)) (e1 (if (fx< c1 124) (bytes-u16-at (huff-c7-tbl) (fxshl c1 1)) 63))
+                (l1 (fx+ l0 (fxand e1 63))))
+           (cond
+             ((fx> l0 remb) (res/Err "huff: invalid RFC 7541 padding"))
+             ((fx< endrem 536870912) (res/Err (huff-budget-err)))
+             ((and (fx<= l1 remb) (fx< c1 124) (fx>= endrem 1073741824))
+              (huff-decode-from (strbuf-push-u16! sb (fxor (fxshr e0 8) (fxand e1 65280))) s (fx+ pb l1) (fx- endrem 1073741824)))
+             (t (huff-decode-from (strbuf-push-byte! sb (fxshr e0 8)) s (fx+ pb l0) (fx- endrem 536870912)))))))))
+
+  ;; Decode s[start..end), allowing at most limit decoded bytes (<= 64 MiB). Input past 268435455 bytes holds over 71
+  ;; million symbols of at most 30 bits, so it always exceeds that ceiling.
+  (def huff-decode-range ((s str) (start i64) (end i64) (limit i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< start 0) (fx< end start) (fx> end (len s))) (res/Err "huff: invalid slice bounds"))
+      ((fx< limit 0) (res/Err "huff: negative limit"))
+      ((fx> (fx- end start) 268435455) (res/Err (huff-budget-err)))
+      ((fx> end 268435455) (huff-decode-range (sub s start end) 0 (fx- end start) limit))
+      ;; The loop loads 8 bytes at a time and never accepts a symbol from the bytes past end.
+      ((fx< (len s) 8)
+       (huff-decode-range (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-new 16) s) "00000000")) start end limit))
+      (t
+       (let* ((n (fx- end start)) (est (fx+ n (fxshr n 1))) (lim (if (fx> limit 67108864) 67108864 limit)))
+         (huff-decode-from (strbuf-new (if (fx< est lim) est lim)) s (fxshl start 3) (fxor end (fxshl lim 29))))))))

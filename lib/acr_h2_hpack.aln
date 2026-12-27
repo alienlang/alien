@@ -23,6 +23,8 @@
     hpackctx-max-size HpIntRes HpackStrRes HpDecRes H2HuffTable HuffTrieAcc)
   (import http2_checked :as h2c)
   (import hpack_checked :as hpc)
+  (import http.huff_rfc :as huff)
+  (import result :as res)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Frame, HPACK and SETTINGS records
@@ -46,7 +48,8 @@
     (HpackStrErr (detail str)))
 
   ;; RFC 7541 HPACK dynamic table state stored as an O(1)-indexed sequence map [tail..head) (head - 1 is newest)
-  ;; with reverse name and (name, value) newest-seq maps for O(1) encoder lookups.
+  ;; with reverse name and (name, value) newest-seq maps for O(1) encoder lookups. The record is part of the extracted flow
+  ;; model, so its shape stays fixed: huff and static-names hold empty values, since both lookups use constant tables.
   (struct HpackCtx
     (table (map i64 (pair str str)))
     (tail i64)
@@ -79,9 +82,8 @@
     (min-hdr-tbl i64)
     (peak-init-win i64))
 
-  ;; Precomputed RFC 7541 Appendix B Huffman tables: codewords packed with their bit lengths, the
-  ;; lengths themselves, and the decode trie. The trie-sym vector also carries an 8-bit lookup for
-  ;; the short codes that carry nearly all header text in the 256 entries after its 520 nodes.
+  ;; Huffman tables in the extracted flow model: RFC 7541 Appendix B codes, code lengths and decode trie. Contexts hold
+  ;; an empty one, since the codec reads constant tables.
   (struct H2HuffTable
     (codes i64-vec)
     (lens (vec i64))
@@ -104,13 +106,7 @@
   (def acr-h2-preface () -> str
     "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 
-  ;; Encode an unsigned 16-bit integer as 2 big-endian bytes.
-  (def- u16-be ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand v 255)))))
-
-  ;; Reverse an unsigned 32-bit word for network-order reads and writes.
+  ;; Reverse an unsigned 32-bit word for network-order writes.
   (def- swap-u32 ((v i64)) -> i64
     (fxor (fxshl (fxand v 255) 24)
       (fxor (fxshl (fxand v 65280) 8)
@@ -122,8 +118,7 @@
 
   ;; Read an unsigned 16-bit big-endian integer from s at offset off.
   (def- read-u16-be ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8)
-          (byte s (fx+ off 1))))
+    (bytes-u16be-at s off))
 
   ;; Read an unsigned 24-bit big-endian integer from s at offset off.
   (def read-u24-be ((s str) (off i64)) -> i64
@@ -133,7 +128,7 @@
 
   ;; Read an unsigned 32-bit big-endian integer from s at offset off.
   (def read-u32-be ((s str) (off i64)) -> i64
-    (swap-u32 (bytes-u32-at s off)))
+    (bytes-u32be-at s off))
 
   ;; Read a 31-bit big-endian integer (masking the reserved MSB) from s at offset off.
   (def read-u31-be ((s str) (off i64)) -> i64
@@ -207,12 +202,22 @@
   ;; 3. RFC 9113 Binary Framing Layer & Protocol Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode one RFC 9113 frame with 9-byte header (24-bit len, 8-bit type, 8-bit flags, 31-bit stream ID).
+  ;; Start a frame buffer holding the 9-byte header (24-bit len, 8-bit type, 8-bit flags, 31-bit stream ID) of a
+  ;; plen-byte payload.
+  (def- frame-header ((ftype i64) (flags i64) (stream-id i64) (plen i64)) -> !strbuf
+    (strbuf-push-u32!
+      (strbuf-push-byte!
+        (strbuf-push-u32! (strbuf-new (fx+ plen 9)) (swap-u32 (fxor (fxshl (fxand plen 16777215) 8) (fxand ftype 255))))
+        (fxand flags 255))
+      (swap-u32 (fxand stream-id 2147483647))))
+
+  ;; Encode one RFC 9113 frame around payload.
   (def acr-h2-encode-frame ((ftype i64) (flags i64) (stream-id i64) (payload str)) -> str
-    (let ((plen (len payload))
-          (sid (fxand stream-id 2147483647)))
-      (cat (u32-be (fxor (fxshl (fxand plen 16777215) 8) (fxand ftype 255)))
-        (bytes-byte (fxand flags 255)) (u32-be sid) payload)))
+    (strbuf-to-str (strbuf-push-str! (frame-header ftype flags stream-id (len payload)) payload)))
+
+  ;; Encode one frame whose payload is a single 32-bit big-endian value.
+  (def- encode-frame-u32 ((ftype i64) (stream-id i64) (v i64)) -> str
+    (strbuf-to-str (strbuf-push-u32! (frame-header ftype 0 stream-id 4) (swap-u32 v))))
 
   ;; Validate padding length inside a PADDED DATA or HEADERS payload, returning t if valid.
   (def- validate-padded-payload ((ftype i64) (flags i64) (payload str)) -> bool
@@ -323,17 +328,19 @@
         ;; Unknown extension frame types are permitted by RFC 9113 Section 4.1.
         (t nil))))
 
-  ;; Encode a list of (id . value) settings pairs into a SETTINGS frame payload.
-  (def- encode-settings-loop ((pairs (list (pair i64 i64))) (acc (list str))) -> str
+  ;; Append (id . value) settings pairs as 6-byte SETTINGS entries.
+  (def- push-settings ((sb !strbuf) (pairs (list (pair i64 i64)))) -> str
     (if (null pairs)
-      (bytes-concat (reverse acc))
-      (let* ((p (car pairs))
-             (chunk (cat (u16-be (car p)) (u32-be (cdr p)))))
-        (encode-settings-loop (cdr pairs) (cons chunk acc)))))
+      (strbuf-to-str sb)
+      (let ((id (car (car pairs))))
+        (push-settings
+          (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr id 8) 255)) (fxand id 255))
+            (swap-u32 (cdr (car pairs))))
+          (cdr pairs)))))
 
   ;; Build a SETTINGS frame from a list of (setting-id . value) pairs.
   (def acr-h2-frame-settings ((pairs (list (pair i64 i64)))) -> str
-    (acr-h2-encode-frame 4 0 0 (encode-settings-loop pairs nil)))
+    (push-settings (frame-header 4 0 0 (fx* 6 (len pairs))) pairs))
 
   ;; Build an empty SETTINGS ACK frame.
   (def acr-h2-frame-settings-ack () -> str
@@ -357,11 +364,11 @@
 
   ;; Build a RST_STREAM frame for stream-id with a 32-bit error code.
   (def acr-h2-frame-rst-stream ((sid i64) (err-code i64)) -> str
-    (acr-h2-encode-frame 3 0 sid (u32-be err-code)))
+    (encode-frame-u32 3 sid err-code))
 
   ;; Build a WINDOW_UPDATE frame for stream-id (0 for connection) with a 31-bit increment.
   (def acr-h2-frame-window-update ((sid i64) (inc i64)) -> str
-    (acr-h2-encode-frame 8 0 sid (u32-be (fxand inc 2147483647))))
+    (encode-frame-u32 8 sid (fxand inc 2147483647)))
 
   ;; Strip optional PADDED bytes from a DATA frame payload, failing closed to "" on malformed bounds.
   (def strip-data-padding ((flags i64) (payload str)) -> str
@@ -438,21 +445,22 @@
   ;; 4. RFC 7541 HPACK Integer Representation (Section 5.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Encode continuation octets of a multi-byte HPACK integer after the prefix byte.
-  (def- hpack-int-cont-loop ((rem i64) (acc (list str))) -> str
+  ;; Append the continuation octets of a multi-byte HPACK integer.
+  (def- hpack-push-cont ((sb !strbuf) (rem i64)) -> !strbuf
     (if (fx< rem 128)
-      (bytes-concat (reverse (cons (bytes-byte rem) acc)))
-      (hpack-int-cont-loop (fxshr rem 7)
-        (cons (bytes-byte (fxor (fxand rem 127) 128)) acc))))
+      (strbuf-push-byte! sb rem)
+      (hpack-push-cont (strbuf-push-byte! sb (fxor (fxand rem 127) 128)) (fxshr rem 7))))
+
+  ;; Append non-negative v in RFC 7541 prefix coding under prefix-bits, where max-p is the all-ones prefix value.
+  (def- hpack-push-int ((sb !strbuf) (v i64) (prefix-bits i64) (max-p i64)) -> !strbuf
+    (if (fx< v max-p)
+      (strbuf-push-byte! sb (fxor prefix-bits v))
+      (hpack-push-cont (strbuf-push-byte! sb (fxor prefix-bits max-p)) (fx- v max-p))))
 
   ;; Encode non-negative integer val using RFC 7541 N-bit prefix coding ORed with prefix-bits.
   (def acr-h2-hpack-int-encode ((val i64) (prefix-bits i64) (n i64)) -> str
-    (let* ((v (if (fx< val 0) 0 val))
-           (nb (cond ((fx< n 1) 1) ((fx> n 8) 8) (t n)))
-           (max-p (fx- (fxshl 1 nb) 1)))
-      (if (fx< v max-p)
-        (bytes-byte (fxor prefix-bits v))
-        (hpack-int-cont-loop (fx- v max-p) (list (bytes-byte (fxor prefix-bits max-p)))))))
+    (let ((nb (cond ((fx< n 1) 1) ((fx> n 8) 8) (t n))))
+      (strbuf-to-str (hpack-push-int (strbuf-new 10) (if (fx< val 0) 0 val) prefix-bits (fx- (fxshl 1 nb) 1)))))
 
   ;; Decode continuation octets of a multi-byte HPACK integer with 31-bit overflow protection.
   (def- hpack-int-dec-loop ((s str) (pos i64) (end i64) (acc i64) (shift i64)) -> HpIntRes
@@ -487,212 +495,13 @@
   ;; 5. RFC 7541 Appendix B Canonical Huffman Codec
   ;; ---------------------------------------------------------------------------
 
-  ;; Return the RFC 7541 Appendix B Huffman code bit lengths (0..255 + EOS=256) as one byte per
-  ;; symbol, biased by +32 so the table stays printable ASCII. A vector literal of 257 integers
-  ;; costs a store per symbol in every binary, and this table is read only while a context is built.
-  (def- huff-bitlens-str () -> str
-    "-7<<<<<<<8><<><<<<<<<<><<<<<<<<<&**,-&(+**(+(&&&%%%&&&&&&&'(/&,*-&''''''''''''''''''''''('(-3-.&/%&%&%&&&%''&&&%&'&%%&'''''/+.-<4644666767777787886787777567677865466775766856775565767746667667::436769:::;;:8935:;;:;855::<;;;48456557669988:7:;::;;;;;<;;;;;:>")
-
-  ;; Bit length of symbol i in the biased table above.
-  (def- huff-bl ((lens str) (i i64)) -> i64
-    (fx- (byte lens i) 32))
-
-  ;; Count how many Huffman symbols have each bit length 1..30 in place.
-  (def- huff-count-lens ((lens str) (i i64) (counts !i64-vec)) -> i64-vec
-    (if (fx>= i 257)
-      counts
-      (let* ((bl (huff-bl lens i))
-             ((c1 !i64-vec) (i64-vec-set counts bl (fx+ (i64-vec-ref counts bl) 1))))
-        (huff-count-lens lens (fx+ i 1) c1))))
-
-  ;; Compute the starting canonical Huffman code for each bit length 1..30 in place.
-  (def- huff-next-codes ((counts &i64-vec) (bl i64) (code i64) (next-c !i64-vec)) -> !i64-vec
-    (if (fx> bl 30)
-      next-c
-      (let* ((nc (fxshl (fx+ code (i64-vec-ref counts (fx- bl 1))) 1))
-             ((next-c1 !i64-vec) (i64-vec-set next-c bl nc)))
-        (huff-next-codes counts (fx+ bl 1) nc next-c1))))
-
-  ;; Assign canonical Huffman codewords for symbols 0..256 in ascending symbol order, packing each
-  ;; codeword with its bit length in the low six bits so the encoder needs one load per input byte.
-  (def- huff-assign-codes ((lens str) (next-c !i64-vec) (i i64) (codes !i64-vec)) -> i64-vec
-    (if (fx>= i 257)
-      codes
-      (let* ((bl (huff-bl lens i))
-             (c (i64-vec-ref next-c bl))
-             ((codes1 !i64-vec) (i64-vec-set codes i (fxor (fxshl c 6) bl)))
-             ((next-c1 !i64-vec) (i64-vec-set next-c bl (fx+ c 1))))
-        (huff-assign-codes lens next-c1 (fx+ i 1) codes1))))
-
-  ;; Populate the 520-node Huffman decode trie in place across all 257 symbols (self-tail, zero COW).
-  (def- huff-trie-build ((codes i64-vec) (lens str)
-                         (left !i64-vec) (right !i64-vec) (syms !i64-vec)
-                         (i i64) (node i64) (code i64) (bit-idx i64) (alloc i64)) -> H2HuffTable
-    (cond
-      ((fx< bit-idx 0)
-       (let* (((syms1 !i64-vec) (i64-vec-set syms node i))
-              (ni (fx+ i 1)))
-         (if (fx>= ni 257)
-           (let ((syms2 (huff-build-lut left right syms1 255))) (make-h2hufftable codes (huff-lens-vec lens 256 (vec-make 257 0)) left right syms2))
-           (huff-trie-build codes lens left right syms1 ni 0 (fxshr (i64-vec-ref codes ni) 6) (fx- (huff-bl lens ni) 1) alloc))))
-      (t
-       (let* ((b (fxand (fxshr code bit-idx) 1))
-              (child (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node))))
-         (if (fx>= child 0)
-           (huff-trie-build codes lens left right syms i child code (fx- bit-idx 1) alloc)
-           (let ((nn alloc))
-             (if (fx= b 0)
-               (huff-trie-build codes lens (i64-vec-set left node nn) right syms i nn code (fx- bit-idx 1) (fx+ alloc 1))
-               (huff-trie-build codes lens left (i64-vec-set right node nn) syms i nn code (fx- bit-idx 1) (fx+ alloc 1)))))))))
-
-  ;; Construct the complete RFC 7541 Appendix B Huffman encode and decode tables with zero COW copies.
-  (def- build-huff-table () -> H2HuffTable
-    (let* ((lens (huff-bitlens-str))
-           (counts (huff-count-lens lens 0 (i64-vec-make 32 0)))
-           ((next-c !i64-vec) (huff-next-codes counts 1 0 (i64-vec-make 32 0)))
-           (codes (huff-assign-codes lens next-c 0 (i64-vec-make 257 0))))
-      (huff-trie-build codes lens (i64-vec-make 520 -1) (i64-vec-make 520 -1) (i64-vec-make 776 -1)
-        0 0 (fxshr (i64-vec-ref codes 0) 6) (fx- (huff-bl lens 0) 1) 1)))
-
-  ;; Walk the eight bits of prefix p from node, returning symbol | (bit length << 8) when a code of
-  ;; at most eight bits ends inside it, and -1 when the code is longer (EOS included) or absent.
-  (def- huff-lut-walk ((left &i64-vec) (right &i64-vec) (syms &i64-vec) (p i64) (node i64) (k i64)) -> i64
-    (let* ((b (fxand (fxshr p (fx- 7 k)) 1))
-           (next (fx+ (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node)) 0)))
-      (if (fx< next 0)
-        -1
-        (let ((symbol (fx+ (i64-vec-ref syms next) 0)))
-          (cond
-            ((fx>= symbol 0) (if (fx= symbol 256) -1 (fxor symbol (fxshl (fx+ k 1) 8))))
-            ((fx>= k 7) -1)
-            (t (huff-lut-walk left right syms p next (fx+ k 1))))))))
-
-  ;; Fill the 256-entry lookup for codes of at most eight bits into the tail of the symbol vector,
-  ;; which the trie build already defines.
-  (def- huff-build-lut ((left &i64-vec) (right &i64-vec) (syms !i64-vec) (p i64)) -> i64-vec
-    (if (fx< p 0)
-      syms
-      (let ((e (huff-lut-walk left right syms p 0 0)))
-        (huff-build-lut left right (i64-vec-set syms (fx+ 520 p) e) (fx- p 1)))))
-
-  ;; The bit lengths as the vector H2HuffTable carries, filled from the packed table.
-  (def- huff-lens-vec ((lens str) (i i64) (dst (!vec i64))) -> (vec i64)
-    (if (fx< i 0) dst (huff-lens-vec lens (fx- i 1) (vec-set dst i (huff-bl lens i)))))
-
-  ;; Drain the up-to-four trailing bytes (lowest byte first) and join output once.
-  (def- huff-finish ((word i64) (n i64) (out (list str))) -> str
-    (if (fx= n 0)
-      (bytes-concat (reverse out))
-      (huff-finish (fxshr word 8) (fx- n 1) (cons (bytes-byte word) out))))
-
-  ;; Encode full words without a temporary per input byte. Each codes entry packs the codeword
-  ;; and its length into one load, and a word is flushed only once 32 bits are ready: the buffer
-  ;; starts each byte below 32 bits, so only a code that would pass the 60-bit fixnum needs the
-  ;; two bytes at the front written out first.
-  (def- huff-encode-loop ((s str) (i i64) (n i64) (codes i64-vec)
-                          (acc i64) (nbits i64) (out (list str))) -> str
-    (if (fx>= i n)
-      (let* ((pad (fxand (fx- 0 nbits) 7))
-             (tail (fxor (fxshl acc pad) (fx- (fxshl 1 pad) 1)))
-             (bits (fx+ nbits pad)))
-        (if (fx= bits 0)
-          (huff-finish 0 0 out)
-          (huff-finish (swap-u32 (fxshl tail (fx- 32 bits))) (fxshr bits 3) out)))
-      (let* ((e (fx+ (i64-vec-ref codes (byte s i)) 0))
-             (bl (fxand e 63))
-             (nb1 (fx+ nbits bl)))
-        (if (fx> nb1 60)
-          (let* ((rem (fx- nbits 16))
-                 (w16 (fxand (fxshr acc rem) 65535)))
-            (huff-encode-loop s i n codes (fxand acc (fx- (fxshl 1 rem) 1)) rem
-              (cons (cat (bytes-byte (fxshr w16 8)) (bytes-byte (fxand w16 255))) out)))
-          (let ((acc1 (fxor (fxshl acc bl) (fxshr e 6))))
-            (if (fx>= nb1 32)
-              (let ((rem (fx- nb1 32)))
-                (huff-encode-loop s (fx+ i 1) n codes
-                  (if (fx= rem 0) 0 (fxand acc1 (fx- (fxshl 1 rem) 1))) rem
-                  (cons (u32-be (fxand (fxshr acc1 rem) 4294967295)) out)))
-              (huff-encode-loop s (fx+ i 1) n codes acc1 nb1 out)))))))
-
-  ;; Encode s using a prebuilt RFC 7541 Appendix B Huffman table.
-  (def- huff-encode-with-table ((ht H2HuffTable) (s str)) -> str
-    (huff-encode-loop s 0 (len s) (h2hufftable-codes ht) 0 0 nil))
-
   ;; Encode s using RFC 7541 Appendix B Huffman coding.
   (def acr-h2-huffman-encode ((s str)) -> str
-    (huff-encode-with-table (build-huff-table) s))
+    (huff/huff-encode s))
 
-  ;; Traverse the trie over the low k bits of acc for a code the 8-bit lookup could not finish.
-  ;; Returns (symbol << 7) | bits left, -1 for an absent code or EOS, and -2 when the bits run out
-  ;; inside a code, which the caller accepts only as the all-ones padding of at most seven bits.
-  (def- huff-decode-slow ((acc i64) (k i64) (node i64) (left i64-vec) (right i64-vec) (syms i64-vec)) -> i64
-    (if (fx= k 0)
-      -2
-      (let* ((b (fxand (fxshr acc (fx- k 1)) 1))
-             (next (fx+ (if (fx= b 0) (i64-vec-ref left node) (i64-vec-ref right node)) 0)))
-        (if (fx< next 0)
-          -1
-          (let ((symbol (fx+ (i64-vec-ref syms next) 0)))
-            (cond
-              ((fx= symbol 256) -1)
-              ((fx< symbol 0) (huff-decode-slow acc (fx- k 1) next left right syms))
-              (t (fxor (fxshl symbol 7) (fx- k 1)))))))))
-
-  ;; Decode from a bit buffer of up to 56 bits: the 8-bit lookup finishes a short code in one load,
-  ;; while huff-decode-slow keeps the exact trie semantics for longer codes, tails and padding.
-  ;; Refilling to at least 30 bits (or to the end of the input), four bytes at a time while they
-  ;; fit, guarantees that a slow code never needs a byte the buffer does not hold. The limit is
-  ;; checked before each symbol is accepted, even when the output word is not yet flushed.
-  (def- huff-decode-loop ((s str) (i i64) (n i64) (acc i64) (nbits i64)
-                          (left i64-vec) (right i64-vec) (syms i64-vec)
-                          (word i64) (out (list str)) (count i64) (limit i64)) -> HpackStrRes
-    (cond
-      ((and (fx<= nbits 24) (fx<= (fx+ i 4) n))
-       (huff-decode-loop s (fx+ i 4) n (fxor (fxshl acc 32) (swap-u32 (bytes-u32-at s i))) (fx+ nbits 32)
-         left right syms word out count limit))
-      ((and (fx< nbits 30) (fx< i n))
-       (huff-decode-loop s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)) (fx+ nbits 8)
-         left right syms word out count limit))
-      (t
-      (let* ((_g (i64-vec-ref syms 775))
-             (e (if (fx>= nbits 8)
-                  (fx+ (i64-vec-ref syms (fx+ 520 (fxand (fxshr acc (fx- nbits 8)) 255))) 0)
-                  -1))
-             (r (cond
-                  ((fx>= e 0) (fxor (fxshl (fxand e 255) 7) (fx- nbits (fxshr e 8))))
-                  ((fx= nbits 0) -3)
-                  (t (huff-decode-slow acc nbits 0 left right syms)))))
-        (cond
-          ((fx= r -3) (HpackStrOk (huff-finish word (fxand count 3) out) n))
-          ((fx= r -1) (HpackStrErr "invalid HPACK Huffman string"))
-          ((fx= r -2)
-           (if (and (fx<= nbits 7) (fx= acc (fx- (fxshl 1 nbits) 1)))
-             (HpackStrOk (huff-finish word (fxand count 3) out) n)
-             (HpackStrErr "invalid HPACK Huffman string")))
-          ((fx>= count limit) (HpackStrErr (hpack-list-err)))
-          (t
-           (let* ((nb1 (fxand r 127))
-                  (slot (fxand count 3))
-                  (word1 (fxor word (fxshl (fxshr r 7) (fxshl slot 3))))
-                  (acc1 (fxand acc (fx- (fxshl 1 nb1) 1))))
-             (if (fx= slot 3)
-               (huff-decode-loop s i n acc1 nb1 left right syms 0 (cons (bytes-u32 word1) out) (fx+ count 1) limit)
-               (huff-decode-loop s i n acc1 nb1 left right syms word1 out (fx+ count 1) limit)))))))))
-
-  ;; Decode directly from a checked input range, allowing at most limit decoded bytes.
-  (def- huff-decode-bounded ((ht H2HuffTable) (s str) (start i64) (end i64) (limit i64)) -> HpackStrRes
-    (huff-decode-loop s start end 0 0
-      (h2hufftable-trie-left ht) (h2hufftable-trie-right ht) (h2hufftable-trie-sym ht) 0 nil 0 limit))
-
-  ;; Decode a Huffman-encoded string using a prebuilt RFC 7541 Appendix B Huffman table.
-  (def- huff-decode-with-table ((ht H2HuffTable) (s str)) -> (? str)
-    (match (huff-decode-bounded ht s 0 (len s) (fx* (len s) 2))
-      ((HpackStrOk v np) v)
-      ((HpackStrErr detail) nil)))
-
-  ;; Decode an RFC 7541 Appendix B Huffman-encoded byte string, returning nil on invalid code or padding.
+  ;; Decode an RFC 7541 Appendix B Huffman-encoded byte string (<= 64 MiB decoded), or nil on invalid code or padding.
   (def acr-h2-huffman-decode ((s str)) -> (? str)
-    (huff-decode-with-table (build-huff-table) s))
+    (match (huff/huff-decode-range s 0 (len s) (fx* (len s) 2)) ((res/Ok v) v) ((res/Err _) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. RFC 7541 HPACK Static Table, Dynamic Table, Encoder & Decoder
@@ -717,11 +526,16 @@
       ("set-cookie" . "") ("strict-transport-security" . "") ("transfer-encoding" . "")
       ("user-agent" . "") ("vary" . "") ("via" . "") ("www-authenticate" . "")))
 
-  ;; Build the name-to-first-index lookup once when creating a context, from the wire table.
-  (def- hpack-index-names ((idx i64) (names (map str i64))) -> (map str i64)
-    (if (fx= idx 0)
-      names
-      (hpack-index-names (fx- idx 1) (put names (car (at (hpack-static-entries) idx)) idx))))
+  ;; First static index of name, or 0: a perfect hash of its first and last two bytes and length picks the one
+  ;; candidate (bytes hold index + 48), which is then compared in full.
+  (def- hpack-static-name ((name str)) -> i64
+    (let ((n (len name)))
+      (if (fx< n 2)
+        0
+        (let* ((k (fx+ (fx+ (fxshl (bytes-u16-at name 0) 4) (bytes-u16-at name (fx- n 2))) n))
+               (idx (fx- (byte "Q00Z0I@00C040aV0X0000W1M000?f000000Y00000h06K00[PFe0G000JO000EN000D008T0Sb^00000U00_000H000`Bl0R2000jL00g00i\\d00000]c000m0A000k0"
+                           (fxand (fxshr (fx* k 849663) 12) 127)) 48)))
+          (if (equal (car (at (hpack-static-entries) idx)) name) idx 0)))))
 
   ;; Compute the RFC 7541 Section 4.1 size of a dynamic table entry (name + value + 32).
   (def- hpack-entry-size ((name str) (val str)) -> i64
@@ -740,21 +554,22 @@
 
   ;; Construct a fresh HPACK context with the given initial and protocol max dynamic table size (clamped >= 0).
   (def acr-h2-hpack-new ((max-table-size i64)) -> HpackCtx
-    (let ((msz (if (fx< max-table-size 0) 0 max-table-size)))
-      (make-hpackctx (map) 0 0 0 msz msz (build-huff-table) -1 -1 (hpack-index-names 61 (map)) (map) (map) nil)))
+    (let ((msz (if (fx< max-table-size 0) 0 max-table-size))
+          (e (i64-vec-make 0 0)))
+      (make-hpackctx (map) 0 0 0 msz msz (make-h2hufftable e #() e e e) -1 -1 (map) (map) (map) nil)))
 
   ;; Drop an evicted entry's reverse-index binding from by-pair when seq is still the newest binding.
   (def- hpack-unindex-pair ((bp (map str (map str i64))) (name str) (val str) (seq i64)) -> (map str (map str i64))
-    (let ((vm (get bp name)))
-      (if (or (null vm) (not (fx= (get-or vm val -1) seq)))
-        bp
-        (let ((vm1 (del vm val)))
-          (if (fx= (len vm1) 0) (del bp name) (put bp name vm1))))))
+    (if-some (vm (get bp name))
+      (cond
+        ((not (fx= (get-or vm val -1) seq)) bp)
+        ((fx= (len vm) 1) (del bp name))
+        (t (put bp name (del vm val))))
+      bp))
 
   ;; Record seq as the newest (name, value) binding, hashing the name into the outer map only once.
   (def- hpack-pair-put ((bp (map str (map str i64))) (name str) (val str) (seq i64)) -> (map str (map str i64))
-    (let ((vm (get bp name)))
-      (put bp name (put (if (null vm) (map) vm) val seq))))
+    (put bp name (put (if-some (vm (get bp name)) vm (map)) val seq)))
 
   ;; Evict oldest entries in O(1) per evicted entry until dynamic table size fits within target-max;
   ;; emptying the table resets sequence indices and reverse maps to empty in O(1).
@@ -776,31 +591,30 @@
                  (bp1 (hpack-unindex-pair bp on ov tail)))
              (hpack-evict (del tbl tail) bn1 bp1 ntail head (fx- sz esz) target-max)))))))
 
-  ;; Evict the table of ctx to at most target bytes and rebuild the context around the new limits.
-  (def- hpack-resize ((ctx HpackCtx) (target i64) (proto i64) (pend i64) (shrink i64)) -> HpackCtx
+  ;; Rebuild ctx with new limits and pending updates, evicting the oldest entries until the table fits msz.
+  (def- hpack-resize ((ctx HpackCtx) (msz i64) (proto-max i64) (pending-upd i64) (pending-shrink-to i64)) -> HpackCtx
     (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
            (tail i64) (head i64) (sz i64))
           (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
-            (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) target)
-      (make-hpackctx tbl tail head sz target proto (hpackctx-huff ctx) pend shrink
+            (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) msz)
+      (make-hpackctx tbl tail head sz msz proto-max (hpackctx-huff ctx) pending-upd pending-shrink-to
         (hpackctx-static-names ctx) bn bp (hpackctx-indexed ctx))))
 
   ;; Update the HPACK context's active max dynamic table size (clamped >= 0), evicting entries as needed
   ;; and clearing pending-shrink-to once a wire size update satisfies the acknowledged shrink ceiling.
   (def acr-h2-hpack-set-max-size ((ctx HpackCtx) (new-max i64)) -> HpackCtx
-    (let* ((nm (if (fx< new-max 0) 0 new-max))
-           (ps (hpackctx-pending-shrink-to ctx))
-           (nps (if (and (fx>= ps 0) (fx<= nm ps)) -1 ps)))
-      (hpack-resize ctx nm (hpackctx-proto-max-size ctx) (hpackctx-pending-upd ctx) nps)))
+    (let ((nm (if (fx< new-max 0) 0 new-max))
+          (ps (hpackctx-pending-shrink-to ctx)))
+      (hpack-resize ctx nm (hpackctx-proto-max-size ctx) (hpackctx-pending-upd ctx)
+        (if (and (fx>= ps 0) (fx<= nm ps)) -1 ps))))
 
   ;; Apply a peer SETTINGS_HEADER_TABLE_SIZE to an encoder context (clamped >= 0); a shrink evicts entries and
   ;; queues the RFC 7541 Section 4.2 dynamic table size update for the next header block.
   (def acr-h2-hpack-set-proto-max ((ctx HpackCtx) (proto-max i64)) -> HpackCtx
     (let* ((pm (if (fx< proto-max 0) 0 proto-max))
            (old-max (hpackctx-max-size ctx))
-           (eff-max (fx-min old-max pm))
-           (pend (if (fx= eff-max old-max) (hpackctx-pending-upd ctx) eff-max)))
-      (hpack-resize ctx eff-max pm pend -1)))
+           (eff-max (fx-min old-max pm)))
+      (hpack-resize ctx eff-max pm (if (fx= eff-max old-max) (hpackctx-pending-upd ctx) eff-max) -1)))
 
   ;; Apply an acknowledged local SETTINGS_HEADER_TABLE_SIZE change to a decoder context (RFC 7541 Section 4.2).
   ;; Preserves active max-size and arms pending-shrink-to whenever proto-max falls below max-size so the next
@@ -826,34 +640,24 @@
              (vl (cdr e)))
         (hpack-reindex tbl (fx+ seq 1) head (put bn nm seq) (hpack-pair-put bp nm vl seq)))))
 
-  ;; Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1);
-  ;; maintains reverse maps when idx or already indexed so decoder-only contexts pay zero map cost while
-  ;; already-indexed contexts update incrementally without rebuilding.
-  (def- hpack-insert ((ctx HpackCtx) (name str) (val str) (idx bool)) -> HpackCtx
+  ;; Insert (name . val) at the front of the HPACK dynamic table per RFC 7541 Section 4.4 in amortized O(1); keeps the
+  ;; reverse maps of an indexed context in step, while a decoder-only context leaves them empty at no cost.
+  (def- hpack-insert ((ctx HpackCtx) (name str) (val str)) -> HpackCtx
     (let* ((esz (hpack-entry-size name val))
            (msz (hpackctx-max-size ctx))
-           (pmsz (hpackctx-proto-max-size ctx))
-           (ht (hpackctx-huff ctx))
-           (was-idx (hpackctx-indexed ctx))
-           (maint (or idx was-idx)))
-      (if (fx> esz msz)
-        (make-hpackctx (map) 0 0 0 msz pmsz ht (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx)
-          (hpackctx-static-names ctx) (map) (map) was-idx)
-        (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
-               (tail i64) (head i64) (sz i64))
-              (hpack-evict (hpackctx-table ctx)
-                (if was-idx (hpackctx-by-name ctx) (map))
-                (if was-idx (hpackctx-by-pair ctx) (map))
-                (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) (fx- msz esz))
-          (let* ((rebuilt (if (and idx (not was-idx))
-                            (hpack-reindex tbl tail head (map) (map))
-                            (cons bn bp)))
-                 (bn0 (car rebuilt))
-                 (bp0 (cdr rebuilt))
-                 (bn1 (if maint (put bn0 name head) (map)))
-                 (bp1 (if maint (hpack-pair-put bp0 name val head) (map))))
-            (make-hpackctx (put tbl head (cons name val)) tail (fx+ head 1) (fx+ sz esz) msz pmsz ht
-              (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx) bn1 bp1 maint))))))
+           (indexed (hpackctx-indexed ctx)))
+      ;; An entry larger than the table leaves it empty: nothing survives a target of 0 or less.
+      (bind ((tbl (map i64 (pair str str))) (bn (map str i64)) (bp (map str (map str i64)))
+             (tail i64) (head i64) (sz i64))
+            (hpack-evict (hpackctx-table ctx) (hpackctx-by-name ctx) (hpackctx-by-pair ctx)
+              (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx) (fx- msz esz))
+        (let ((fits (fx<= esz msz)))
+          (make-hpackctx (if fits (put tbl head (cons name val)) tbl) tail (if fits (fx+ head 1) head) (if fits (fx+ sz esz) sz)
+            msz (hpackctx-proto-max-size ctx) (hpackctx-huff ctx) (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx)
+            (hpackctx-static-names ctx)
+            (if (and indexed fits) (put bn name head) bn)
+            (if (and indexed fits) (hpack-pair-put bp name val head) bp)
+            indexed)))))
 
   ;; Look up 1-based HPACK index across static (1..61) and dynamic (62..) tables in O(1).
   (def- hpack-table-get ((ctx HpackCtx) (idx i64)) -> (? (pair str str))
@@ -882,21 +686,18 @@
   (def- hpack-ensure-indexed ((ctx HpackCtx)) -> HpackCtx
     (if (hpackctx-indexed ctx)
       ctx
-      (let* ((tail (hpackctx-tail ctx))
-             (head (hpackctx-head ctx))
-             (rebuilt (hpack-reindex (hpackctx-table ctx) tail head (map) (map))))
-        (make-hpackctx (hpackctx-table ctx) tail head (hpackctx-size ctx)
-          (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx) (hpackctx-huff ctx)
-          (hpackctx-pending-upd ctx) (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx)
-          (car rebuilt) (cdr rebuilt) t))))
+      (let ((maps (hpack-reindex (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx) (map) (map))))
+        (make-hpackctx (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx) (hpackctx-size ctx)
+          (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx) (hpackctx-huff ctx) (hpackctx-pending-upd ctx)
+          (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx) (car maps) (cdr maps) t))))
 
   ;; Look up (name, val) or name-only in dynamic reverse maps in O(1), preferring static name index first;
   ;; rebuilds reverse maps once in O(N) on first encoder-side dynamic lookup of a decoder-populated context.
   (def- hpack-find-dynamic ((ctx HpackCtx) (name str) (val str) (first i64)) -> (values i64 bool HpackCtx)
     (let* ((ctx1 (hpack-ensure-indexed ctx))
            (head1 (fx- (hpackctx-head ctx1) 1))
-           (vm (get (hpackctx-by-pair ctx1) name))
-           (pseq (if (null vm) -1 (get-or vm val -1))))
+           (bp (hpackctx-by-pair ctx1))
+           (pseq (if-some (vm (get bp name)) (get-or vm val -1) -1)))
       (cond
         ((fx>= pseq 0) (values (fx+ 62 (fx- head1 pseq)) t ctx1))
         ((fx> first 0) (values first nil ctx1))
@@ -906,51 +707,47 @@
 
   ;; Search static then dynamic table for (name . val) in O(1), returning (values index exact-match-p ctx).
   (def- hpack-find ((ctx HpackCtx) (name str) (val str)) -> (values i64 bool HpackCtx)
-    (let* ((first (get-or (hpackctx-static-names ctx) name 0))
+    (let* ((first (hpack-static-name name))
            (exact (if (fx= first 0) 0 (hpack-static-exact name val first))))
       (if (fx> exact 0)
         (values exact t ctx)
         (hpack-find-dynamic ctx name val first))))
 
-  ;; Add the HPACK literal's prefix and body to the reverse wire list without copying the body.
-  (def- hpack-encode-str ((ht H2HuffTable) (s str) (use-huffman bool) (acc (list str))) -> (list str)
-    (let ((hs (if use-huffman (huff-encode-with-table ht s) s)))
-      (if (fx< (len hs) (len s))
-        (cons hs (cons (acr-h2-hpack-int-encode (len hs) 128 7) acc))
-        (cons s (cons (acr-h2-hpack-int-encode (len s) 0 7) acc)))))
+  ;; Append the HPACK string literal for s, Huffman-coded only when that is requested and strictly shorter.
+  (def- hpack-push-str ((sb !strbuf) (s str) (use-huffman bool)) -> !strbuf
+    (let* ((hs (if use-huffman (huff/huff-encode s) s))
+           (short (fx< (len hs) (len s)))
+           (body (if short hs s)))
+      (strbuf-push-str! (hpack-push-int sb (len body) (if short 128 0) 127) body)))
 
-  ;; Encode header list sequentially, threading updated (and indexed) HpackCtx.
-  (def- hpack-encode-loop ((ctx HpackCtx) (hdrs (list (pair str str))) (use-huffman bool)
-                           (acc (list str))) -> (pair str HpackCtx)
+  ;; Finish a header block. In the loop below, which passes sb to other functions, strbuf-to-str would copy the bytes.
+  (def- hpack-encode-done ((sb !strbuf) (ctx HpackCtx)) -> (pair str HpackCtx)
+    (cons (strbuf-to-str sb) ctx))
+
+  ;; Encode header list sequentially into sb, threading updated (and indexed) HpackCtx.
+  (def- hpack-encode-loop ((sb !strbuf) (ctx HpackCtx) (hdrs (list (pair str str))) (use-huffman bool))
+      -> (pair str HpackCtx)
     (if (null hdrs)
-      (cons (bytes-concat (reverse acc)) ctx)
+      (hpack-encode-done sb ctx)
       (let* ((h (car hdrs))
              (name (car h))
-             (val (cdr h))
-             (ht (hpackctx-huff ctx)))
+             (val (cdr h)))
         (bind ((idx i64) (exact bool) (ctx0 HpackCtx)) (hpack-find ctx name val)
-          (cond
-            (exact
-             (let ((wire (acr-h2-hpack-int-encode idx 128 7)))
-               (hpack-encode-loop ctx0 (cdr hdrs) use-huffman (cons wire acc))))
-            (t
-             (let* ((head (if (fx> idx 0)
-                            (cons (acr-h2-hpack-int-encode idx 64 6) acc)
-                            (hpack-encode-str ht name use-huffman (cons (bytes-byte 64) acc))))
-                    (chunks (hpack-encode-str ht val use-huffman head)))
-               (hpack-encode-loop (hpack-insert ctx0 name val t) (cdr hdrs) use-huffman chunks))))))))
+          (if exact
+            (hpack-encode-loop (hpack-push-int sb idx 128 127) ctx0 (cdr hdrs) use-huffman)
+            (let* (((sb1 !strbuf) (hpack-push-int sb idx 64 63))
+                   ((sb2 !strbuf) (if (fx> idx 0) sb1 (hpack-push-str sb1 name use-huffman))))
+              (hpack-encode-loop (hpack-push-str sb2 val use-huffman) (hpack-insert ctx0 name val)
+                (cdr hdrs) use-huffman)))))))
 
   ;; Encode a list of (name . value) header pairs into an HPACK header block, returning (cons wire ctx).
   (def acr-h2-hpack-encode ((ctx HpackCtx) (headers (list (pair str str))) (use-huffman bool)) -> (pair str HpackCtx)
-    (let ((pend (hpackctx-pending-upd ctx)))
+    (let ((pend (hpackctx-pending-upd ctx)) ((sb !strbuf) (strbuf-new 256)))
       (if (fx< pend 0)
-        (hpack-encode-loop ctx headers use-huffman nil)
-        (let ((ctx1 (make-hpackctx (hpackctx-table ctx) (hpackctx-tail ctx) (hpackctx-head ctx)
-                      (hpackctx-size ctx) (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx)
-                      (hpackctx-huff ctx) -1 (hpackctx-pending-shrink-to ctx) (hpackctx-static-names ctx)
-                      (hpackctx-by-name ctx) (hpackctx-by-pair ctx) (hpackctx-indexed ctx))))
-          (hpack-encode-loop ctx1 headers use-huffman
-            (list (acr-h2-hpack-int-encode pend 32 5)))))))
+        (hpack-encode-loop sb ctx headers use-huffman)
+        (hpack-encode-loop (hpack-push-int sb pend 32 31)
+          (hpack-resize ctx (hpackctx-max-size ctx) (hpackctx-proto-max-size ctx) -1 (hpackctx-pending-shrink-to ctx))
+          headers use-huffman))))
 
   ;; Error detail for a decoded header list past acr-h2-max-header-list.
   (def- hpack-list-err () -> str
@@ -958,7 +755,7 @@
 
   ;; Decode an HPACK string literal (raw or Huffman-coded) starting at pos in block, failing closed
   ;; before slicing or decoding once its decoded length would exceed budget bytes.
-  (def- hpack-decode-str ((ht H2HuffTable) (block str) (pos i64) (budget i64)) -> HpackStrRes
+  (def- hpack-decode-str ((block str) (pos i64) (budget i64)) -> HpackStrRes
     (let ((blen (len block)))
       (cond
         ((fx>= pos blen) (HpackStrErr "truncated HPACK string"))
@@ -976,7 +773,12 @@
                    (HpackStrOk (sub block p1 (fx+ p1 slen)) (fx+ p1 slen))))
                 ;; Even the longest codes (30 bits) and maximum padding (7 bits) cannot fit this range.
                 ((fx> (fx* slen 8) (fx+ (fx* budget 30) 7)) (HpackStrErr (hpack-list-err)))
-                (t (huff-decode-bounded ht block p1 (fx+ p1 slen) budget))))))))))
+                (t
+                 (let ((end (fx+ p1 slen)))
+                   (match (huff/huff-decode-range block p1 end budget)
+                     ((res/Ok v) (HpackStrOk v end))
+                     ((res/Err e)
+                      (HpackStrErr (if (huff/huff-budget-err-p e) (hpack-list-err) "invalid HPACK Huffman string"))))))))))))))
 
   ;; Remaining decoded bytes available to the next field's name and value under the list bound.
   (def- hpack-field-budget ((used i64)) -> i64
@@ -986,23 +788,22 @@
   ;; Returns (values err-or-nil name val next-pos).
   (def- hpack-decode-literal-step ((ctx HpackCtx) (block str) (pos i64) (prefix-bits i64) (used i64))
     -> (values (? str) str str i64)
-    (let ((ht (hpackctx-huff ctx)))
-      (match (hpack-int-decode block pos prefix-bits)
-        ((HpIntErr detail) (values detail "" "" pos))
-        ((HpIntOk name-idx p1)
-         (if (fx> name-idx 0)
-           (let ((entry (hpack-table-get ctx name-idx)))
-             (if (null entry)
-               (values "HPACK literal name index out of bounds" "" "" p1)
-               (match (hpack-decode-str ht block p1 (fx- (hpack-field-budget used) (len (car entry))))
-                 ((HpackStrErr detail) (values detail "" "" p1))
-                 ((HpackStrOk val p2) (values nil (car entry) val p2)))))
-           (match (hpack-decode-str ht block p1 (hpack-field-budget used))
-             ((HpackStrErr detail) (values detail "" "" p1))
-             ((HpackStrOk name p2)
-              (match (hpack-decode-str ht block p2 (fx- (hpack-field-budget used) (len name)))
-                ((HpackStrErr detail) (values detail "" "" p2))
-                ((HpackStrOk val p3) (values nil name val p3))))))))))
+    (match (hpack-int-decode block pos prefix-bits)
+      ((HpIntErr detail) (values detail "" "" pos))
+      ((HpIntOk name-idx p1)
+       (if (fx> name-idx 0)
+         (let ((entry (hpack-table-get ctx name-idx)))
+           (if (null entry)
+             (values "HPACK literal name index out of bounds" "" "" p1)
+             (match (hpack-decode-str block p1 (fx- (hpack-field-budget used) (len (car entry))))
+               ((HpackStrErr detail) (values detail "" "" p1))
+               ((HpackStrOk val p2) (values nil (car entry) val p2)))))
+         (match (hpack-decode-str block p1 (hpack-field-budget used))
+           ((HpackStrErr detail) (values detail "" "" p1))
+           ((HpackStrOk name p2)
+            (match (hpack-decode-str block p2 (fx- (hpack-field-budget used) (len name)))
+              ((HpackStrErr detail) (values detail "" "" p2))
+              ((HpackStrOk val p3) (values nil name val p3)))))))))
 
   ;; Decoded header list bound (RFC 7541 Section 4.1 sizes: name + value + 32 per field). Indexed
   ;; references to one large dynamic entry would otherwise expand a 256 KiB block into gigabytes of
@@ -1071,7 +872,7 @@
                    (let ((used1 (fx+ used (hpack-entry-size name val))))
                      (if (fx> used1 (acr-h2-max-header-list))
                        (HpDecErr (hpack-list-err))
-                       (hpack-decode-loop (if do-index (hpack-insert ctx name val nil) ctx)
+                       (hpack-decode-loop (if do-index (hpack-insert ctx name val) ctx)
                          block p2 blen -1 (cons (cons name val) acc) used1)))))))))))
 
   ;; Decode an HPACK header block with the internal result type used by the decoder loop.

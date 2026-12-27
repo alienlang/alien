@@ -50,27 +50,23 @@
     (if (fx< v 128) (strbuf-push-byte! sb v)
       (qint-tail! (strbuf-push-byte! sb (fxor 128 (fxand v 127))) (fxshr v 7))))
 
-  ;; Append v with an n-bit prefix (clamped to 1..8, v >= 0) to sb; flags supplies the bits above the prefix.
-  (def- qint-push! ((sb !strbuf) (flags i64) (n i64) (v i64)) -> !strbuf
-    (let* ((nb (cond ((fx< n 1) 1) ((fx> n 8) 8) (t n)))
-           (val (if (fx< v 0) 0 v))
-           (maxp (fx- (fxshl 1 nb) 1))
-           (fmask (fxand flags (fxxor 255 maxp))))
-      (if (fx< val maxp) (strbuf-push-byte! sb (fxor fmask val))
-        (qint-tail! (strbuf-push-byte! sb (fxor fmask maxp)) (fx- val maxp)))))
+  ;; Append v >= 0 in prefix coding under flags to sb, where maxp is the all-ones prefix value and flags has those bits clear.
+  (def- qint-push! ((sb !strbuf) (flags i64) (maxp i64) (v i64)) -> !strbuf
+    (if (fx< v maxp) (strbuf-push-byte! sb (fxor flags v))
+      (qint-tail! (strbuf-push-byte! sb (fxor flags maxp)) (fx- v maxp))))
 
   ;; Encode a multi-byte prefix integer, out of line so the one-byte path stays a small frame.
-  (def- qint-long ((flags i64) (n i64) (v i64)) -> str
-    (strbuf-to-str (qint-push! (strbuf-new 8) flags n v)))
+  (def- qint-long ((flags i64) (maxp i64) (v i64)) -> str
+    (strbuf-to-str (qint-push! (strbuf-new 10) flags maxp v)))
 
   ;; Encode v with an n-bit prefix (clamped to 1..8, v >= 0); flags supplies the bits above the prefix.
   ;; One-byte results (nearly every acknowledgment and increment) skip the buffer entirely.
   (def qpack-encode-int ((flags i64) (n i64) (v i64)) -> str
     (let* ((nb (cond ((fx< n 1) 1) ((fx> n 8) 8) (t n)))
            (val (if (fx< v 0) 0 v))
-           (maxp (fx- (fxshl 1 nb) 1)))
-      (if (fx< val maxp) (bytes-byte (fxor (fxand flags (fxxor 255 maxp)) val))
-        (qint-long flags nb val))))
+           (maxp (fx- (fxshl 1 nb) 1))
+           (fl (fxand flags (fxxor 255 maxp))))
+      (if (fx< val maxp) (bytes-byte (fxor fl val)) (qint-long fl maxp val))))
 
   ;; Fold continuation bytes, rejecting shifts beyond 49 bits and values above qint-max.
   (def- qint-loop ((s str) (off i64) (acc i64) (shift i64)) -> (? (pair i64 i64))
@@ -95,41 +91,47 @@
     `(let* ((m# (fx- (fxshl 1 ,n) 1)) (v# (fxand ,b m#)))
        (if (fx< v# m#) (cons v# (fx+ ,off 1)) (qpack-decode-int ,s ,off ,n))))
 
+  ;; Append s to sb as a raw string literal whose length prefix is coded under flags and maxp.
+  (def- qraw-push! ((sb !strbuf) (flags i64) (maxp i64) (s str)) -> !strbuf
+    (strbuf-push-str! (qint-push! sb flags maxp (len s)) s))
+
   ;; Append a string literal with an n-bit length prefix under flags to sb, optionally using Huffman
   ;; coding when use-huff is set and the Huffman form is strictly shorter than raw bytes.
   (def- qstr-push! ((sb !strbuf) (flags i64) (n i64) (s str) (use-huff bool) (ht (? huff/HuffTable))) -> !strbuf
-    (let* ((hs (if (and use-huff (not (null ht)) (fx> (len s) 0)) (huff/acr-huff-encode-with ht s) s))
-           (use (fx< (len hs) (len s)))
-           (body (if use hs s)))
-      (strbuf-push-str! (qint-push! sb (if use (fxor flags (fxshl 1 n)) flags) n (len body)) body)))
+    (let ((hs (if (and use-huff (not (null ht)) (fx> (len s) 0)) (huff/acr-huff-encode-with ht s) s))
+          (maxp (fx- (fxshl 1 n) 1)))
+      (if (fx< (len hs) (len s))
+        (qraw-push! sb (fxor flags (fxshl 1 n)) maxp hs)
+        (qraw-push! sb flags maxp s))))
 
   ;; Encode a string literal with an n-bit length prefix under flags, optionally using Huffman coding
   ;; when use-huff is set and the Huffman form is strictly shorter than raw bytes.
   (def qpack-encode-str ((flags i64) (n i64) (s str) (use-huff bool) (ht (? huff/HuffTable))) -> str
-    (if (and use-huff (not (null ht)) (fx> (len s) 0))
-      (let ((hs (huff/acr-huff-encode-with ht s)))
-        (if (fx< (len hs) (len s))
-          (cat (qpack-encode-int (fxor flags (fxshl 1 n)) n (len hs)) hs)
-          (cat (qpack-encode-int flags n (len s)) s)))
-      (cat (qpack-encode-int flags n (len s)) s)))
+    (let ((hs (if (and use-huff (not (null ht)) (fx> (len s) 0)) (huff/acr-huff-encode-with ht s) s)))
+      (if (fx< (len hs) (len s))
+        (cat (qpack-encode-int (fxor flags (fxshl 1 n)) n (len hs)) hs)
+        (cat (qpack-encode-int flags n (len s)) s))))
 
   ;; Decode a string literal whose H bit is bit n of the first byte, enforcing max-out decoded bytes.
   ;; Rejects Huffman strings when allow-huff is nil, and rejects invalid RFC 7541 padding/EOS when t.
   (def qpack-decode-str ((s str) (off i64) (n i64) (allow-huff bool) (ht (? huff/HuffTable)) (max-out i64))
     -> (? (pair str i64))
     (if (or (fx< off 0) (fx>= off (len s)) (fx< n 1) (fx> n 7)) nil
-      (let* ((b (byte s off)) (hbit (not (fx= (fxand b (fxshl 1 n)) 0))))
-        (if (and hbit (not allow-huff)) nil
-          (let ((r (qint-dec s off n b)))
-            (if (or (null r) (fx< (car r) 0) (fx> (car r) (fx- (len s) (cdr r)))) nil
-              (let* ((start (cdr r))
-                     (end (fx+ start (car r))))
-                (if (not hbit)
-                  (if (fx> (car r) max-out) nil (cons (sub s start end) end))
-                  (let ((tbl (if (null ht) (huff/acr-huff-build-table) ht)))
-                    (match (huff/acr-huff-decode-range-with tbl s start end max-out)
-                      ((res/Ok v) (cons v end))
-                      ((res/Err _) nil)))))))))))
+      (let* ((b (byte s off))
+             (hbit (not (fx= (fxand b (fxshl 1 n)) 0)))
+             (maxp (fx- (fxshl 1 n) 1))
+             (v (fxand b maxp))
+             (r (if (fx< v maxp) nil (qint-loop s (fx+ off 1) maxp 0)))
+             (dlen (cond ((fx< v maxp) v) ((null r) -1) (t (car r))))
+             (start (if (null r) (fx+ off 1) (cdr r)))
+             (end (fx+ start dlen)))
+        (cond
+          ((or (fx< dlen 0) (fx> dlen (fx- (len s) start)) (and hbit (not allow-huff))) nil)
+          ((not hbit) (if (fx> dlen max-out) nil (cons (sub s start end) end)))
+          (t
+           (match (huff/acr-huff-decode-range-with (if (null ht) (huff/acr-huff-rfc-table) ht) s start end max-out)
+             ((res/Ok v) (cons v end))
+             ((res/Err _) nil)))))))
 
   ;; ==========================================================================
   ;; 2. Zero-Allocation RFC 9204 Appendix A Static Table (99 Entries)
@@ -138,190 +140,84 @@
   ;; Number of RFC 9204 static table entries.
   (def qpack-static-count () -> i64 99)
 
-  ;; Zero-allocation O(1) lookup of static table field name for indices 0..49.
-  (def- st-name-lo ((i i64)) -> str
-    (case i
-      (0 ":authority") (1 ":path") (2 "age") (3 "content-disposition") (4 "content-length")
-      (5 "cookie") (6 "date") (7 "etag") (8 "if-modified-since") (9 "if-none-match")
-      (10 "last-modified") (11 "link") (12 "location") (13 "referer") (14 "set-cookie")
-      (15 ":method") (16 ":method") (17 ":method") (18 ":method") (19 ":method")
-      (20 ":method") (21 ":method") (22 ":scheme") (23 ":scheme") (24 ":status")
-      (25 ":status") (26 ":status") (27 ":status") (28 ":status") (29 "accept")
-      (30 "accept") (31 "accept-encoding") (32 "accept-ranges") (33 "access-control-allow-headers")
-      (34 "access-control-allow-headers") (35 "access-control-allow-origin") (36 "cache-control")
-      (37 "cache-control") (38 "cache-control") (39 "cache-control") (40 "cache-control")
-      (41 "cache-control") (42 "content-encoding") (43 "content-encoding") (44 "content-type")
-      (45 "content-type") (46 "content-type") (47 "content-type") (48 "content-type")
-      (49 "content-type") (t "")))
-
-  ;; Zero-allocation O(1) lookup of static table field name for indices 50..98.
-  (def- st-name-hi ((i i64)) -> str
-    (case i
-      (50 "content-type") (51 "content-type") (52 "content-type") (53 "content-type") (54 "content-type")
-      (55 "range") (56 "strict-transport-security") (57 "strict-transport-security")
-      (58 "strict-transport-security") (59 "vary") (60 "vary") (61 "x-content-type-options")
-      (62 "x-xss-protection") (63 ":status") (64 ":status") (65 ":status") (66 ":status")
-      (67 ":status") (68 ":status") (69 ":status") (70 ":status") (71 ":status")
-      (72 "accept-language") (73 "access-control-allow-credentials") (74 "access-control-allow-credentials")
-      (75 "access-control-allow-headers") (76 "access-control-allow-methods")
-      (77 "access-control-allow-methods") (78 "access-control-allow-methods")
-      (79 "access-control-expose-headers") (80 "access-control-request-headers")
-      (81 "access-control-request-method") (82 "access-control-request-method") (83 "alt-svc")
-      (84 "authorization") (85 "content-security-policy") (86 "early-data") (87 "expect-ct")
-      (88 "forwarded") (89 "if-range") (90 "origin") (91 "purpose") (92 "server")
-      (93 "timing-allow-origin") (94 "upgrade-insecure-requests") (95 "user-agent")
-      (96 "x-forwarded-for") (97 "x-frame-options") (98 "x-frame-options") (t "")))
-
-  ;; Zero-allocation O(1) lookup of static table field value for indices 0..49.
-  (def- st-val-lo ((i i64)) -> str
-    (case i
-      (1 "/") (2 "0") (4 "0") (15 "CONNECT") (16 "DELETE") (17 "GET") (18 "HEAD")
-      (19 "OPTIONS") (20 "POST") (21 "PUT") (22 "http") (23 "https") (24 "103")
-      (25 "200") (26 "304") (27 "404") (28 "503") (29 "*/*") (30 "application/dns-message")
-      (31 "gzip, deflate, br") (32 "bytes") (33 "cache-control") (34 "content-type")
-      (35 "*") (36 "max-age=0") (37 "max-age=2592000") (38 "max-age=604800") (39 "no-cache")
-      (40 "no-store") (41 "public, max-age=31536000") (42 "br") (43 "gzip")
-      (44 "application/dns-message") (45 "application/javascript") (46 "application/json")
-      (47 "application/x-www-form-urlencoded") (48 "image/gif") (49 "image/jpeg") (t "")))
-
-  ;; Zero-allocation O(1) lookup of static table field value for indices 50..98.
-  (def- st-val-hi ((i i64)) -> str
-    (case i
-      (50 "image/png") (51 "text/css") (52 "text/html; charset=utf-8") (53 "text/plain")
-      (54 "text/plain;charset=utf-8") (55 "bytes=0-") (56 "max-age=31536000")
-      (57 "max-age=31536000; includesubdomains") (58 "max-age=31536000; includesubdomains; preload")
-      (59 "accept-encoding") (60 "origin") (61 "nosniff") (62 "1; mode=block") (63 "100")
-      (64 "204") (65 "206") (66 "302") (67 "400") (68 "403") (69 "421") (70 "425")
-      (71 "500") (73 "FALSE") (74 "TRUE") (75 "*") (76 "get") (77 "get, post, options")
-      (78 "options") (79 "content-length") (80 "content-type") (81 "get") (82 "post")
-      (83 "clear") (85 "script-src 'none'; object-src 'none'; base-uri 'none'") (86 "1")
-      (91 "prefetch") (93 "*") (94 "1") (97 "deny") (98 "sameorigin") (t "")))
-
-  ;; Static table field name for index i (0..98).
-  (def qpack-static-name ((i i64)) -> str (if (fx< i 50) (st-name-lo i) (st-name-hi i)))
-
-  ;; Static table field value for index i (0..98).
-  (def qpack-static-val ((i i64)) -> str (if (fx< i 50) (st-val-lo i) (st-val-hi i)))
+  ;; RFC 9204 Appendix A in index order, as constant data.
+  (def- static-entries () -> (vec (pair str str))
+    #((":authority" . "") (":path" . "/") ("age" . "0") ("content-disposition" . "") ("content-length" . "0")
+      ("cookie" . "") ("date" . "") ("etag" . "") ("if-modified-since" . "") ("if-none-match" . "")
+      ("last-modified" . "") ("link" . "") ("location" . "") ("referer" . "") ("set-cookie" . "")
+      (":method" . "CONNECT") (":method" . "DELETE") (":method" . "GET") (":method" . "HEAD")
+      (":method" . "OPTIONS") (":method" . "POST") (":method" . "PUT") (":scheme" . "http") (":scheme" . "https")
+      (":status" . "103") (":status" . "200") (":status" . "304") (":status" . "404") (":status" . "503")
+      ("accept" . "*/*") ("accept" . "application/dns-message") ("accept-encoding" . "gzip, deflate, br")
+      ("accept-ranges" . "bytes") ("access-control-allow-headers" . "cache-control")
+      ("access-control-allow-headers" . "content-type") ("access-control-allow-origin" . "*")
+      ("cache-control" . "max-age=0") ("cache-control" . "max-age=2592000") ("cache-control" . "max-age=604800")
+      ("cache-control" . "no-cache") ("cache-control" . "no-store") ("cache-control" . "public, max-age=31536000")
+      ("content-encoding" . "br") ("content-encoding" . "gzip") ("content-type" . "application/dns-message")
+      ("content-type" . "application/javascript") ("content-type" . "application/json")
+      ("content-type" . "application/x-www-form-urlencoded") ("content-type" . "image/gif")
+      ("content-type" . "image/jpeg") ("content-type" . "image/png") ("content-type" . "text/css")
+      ("content-type" . "text/html; charset=utf-8") ("content-type" . "text/plain")
+      ("content-type" . "text/plain;charset=utf-8") ("range" . "bytes=0-")
+      ("strict-transport-security" . "max-age=31536000")
+      ("strict-transport-security" . "max-age=31536000; includesubdomains")
+      ("strict-transport-security" . "max-age=31536000; includesubdomains; preload") ("vary" . "accept-encoding")
+      ("vary" . "origin") ("x-content-type-options" . "nosniff") ("x-xss-protection" . "1; mode=block")
+      (":status" . "100") (":status" . "204") (":status" . "206") (":status" . "302") (":status" . "400")
+      (":status" . "403") (":status" . "421") (":status" . "425") (":status" . "500") ("accept-language" . "")
+      ("access-control-allow-credentials" . "FALSE") ("access-control-allow-credentials" . "TRUE")
+      ("access-control-allow-headers" . "*") ("access-control-allow-methods" . "get")
+      ("access-control-allow-methods" . "get, post, options") ("access-control-allow-methods" . "options")
+      ("access-control-expose-headers" . "content-length") ("access-control-request-headers" . "content-type")
+      ("access-control-request-method" . "get") ("access-control-request-method" . "post") ("alt-svc" . "clear")
+      ("authorization" . "") ("content-security-policy" . "script-src 'none'; object-src 'none'; base-uri 'none'")
+      ("early-data" . "1") ("expect-ct" . "") ("forwarded" . "") ("if-range" . "") ("origin" . "")
+      ("purpose" . "prefetch") ("server" . "") ("timing-allow-origin" . "*") ("upgrade-insecure-requests" . "1")
+      ("user-agent" . "") ("x-forwarded-for" . "") ("x-frame-options" . "deny") ("x-frame-options" . "sameorigin")))
 
   ;; Static table entry i (0..98) as (name . value).
-  (def qpack-static-entry ((i i64)) -> (pair str str) (cons (qpack-static-name i) (qpack-static-val i)))
+  (def qpack-static-entry ((i i64)) -> (pair str str)
+    (if (and (fx>= i 0) (fx< i 99)) (at (static-entries) i) (cons "" "")))
 
-  ;; Match a single static index against optional value.
-  (def- st-match-one ((idx i64) (value str) (want-value bool)) -> i64
-    (if (or (not want-value) (equal (qpack-static-val idx) value)) idx -1))
+  ;; Static table field name for index i (0..98).
+  (def qpack-static-name ((i i64)) -> str (if (and (fx>= i 0) (fx< i 99)) (car (at (static-entries) i)) ""))
 
-  ;; Scan a small contiguous static-table range [lo..hi] for an exact value match (returns lo immediately when not want-value).
-  (def- st-match-span ((lo i64) (hi i64) (value str) (want-value bool)) -> i64
+  ;; Static table field value for index i (0..98).
+  (def qpack-static-val ((i i64)) -> str (if (and (fx>= i 0) (fx< i 99)) (cdr (at (static-entries) i)) ""))
+
+  ;; First static index of name, or -1: a perfect hash of its first and last two bytes and length picks the one
+  ;; candidate (bytes hold index + 35, less 10 past content-type), which is then compared in full.
+  (def- static-name-idx ((name str)) -> i64
+    (let ((n (len name)))
+      (if (fx< n 2) -1
+        (let* ((k (fx+ (fx+ (fxshl (bytes-u16-at name 0) 4) (bytes-u16-at name (fx- n 2))) n))
+               (c (fx- (byte "o9###V#'#;#p#####w#y#T#.2###q#O#0#)Q#%(M##ux##nW#######/#@##r##a#$#v#z#Psb#tm-#j###G##F##CeD########h####l+&##i##1*###B,########"
+                         (fxand (fxshr (fx* k 605013) 16) 127)) 35))
+               (idx (if (fx> c 44) (fx+ c 10) c)))
+          ;; Unused slots hold index 0 too, so only a name as long as :authority needs the compare there.
+          (if (and (or (fx> idx 0) (fx= n 10)) (equal (car (at (static-entries) idx)) name)) idx -1)))))
+
+  ;; First static index at or after i whose value matches, among the entries with the name of entry i, or -1. The digit at i
+  ;; is 1 when more of them follow: next to it, except that :status resumes at 63 and access-control-allow-headers at 75.
+  (def- static-exact-idx ((value str) (i i64)) -> i64
     (cond
-      ((not want-value) lo)
-      ((fx> lo hi) -1)
-      ((equal (qpack-static-val lo) value) lo)
-      (t (st-match-span (fx+ lo 1) hi value want-value))))
-
-  ;; O(1) dispatch for static pseudo-headers (`:` = 58).
-  (def- st-find-colon ((name str) (value str) (want-value bool)) -> i64
-    (cond
-      ((equal name ":status")
-       (if (not want-value) 24
-         (let ((r (st-match-span 24 28 value t)))
-           (if (fx>= r 0) r (st-match-span 63 71 value t)))))
-      ((equal name ":method") (st-match-span 15 21 value want-value))
-      ((equal name ":path") (st-match-one 1 value want-value))
-      ((equal name ":scheme") (st-match-span 22 23 value want-value))
-      ((equal name ":authority") (st-match-one 0 value want-value))
+      ((equal (cdr (at (static-entries) i)) value) i)
+      ((fx= (byte "000000000000000111111010111111000110111110101111111111001101000111111110010011000100000000000000010" i) 49)
+       (static-exact-idx value (cond ((fx= i 28) 63) ((fx= i 34) 75) (t (fx+ i 1)))))
       (t -1)))
 
-  ;; O(1) dispatch for static headers starting with 'a' (97).
-  (def- st-find-a ((name str) (value str) (want-value bool)) -> i64
+  ;; Static index of the exact pair, given the index ni of its name or -1. The first byte of a content-type value skips
+  ;; ahead to the image or text entries.
+  (def- static-pair-idx ((value str) (ni i64)) -> i64
     (cond
-      ((equal name "accept") (st-match-span 29 30 value want-value))
-      ((equal name "accept-encoding") (st-match-one 31 value want-value))
-      ((equal name "accept-ranges") (st-match-one 32 value want-value))
-      ((equal name "accept-language") (st-match-one 72 value want-value))
-      ((equal name "age") (st-match-one 2 value want-value))
-      ((equal name "alt-svc") (st-match-one 83 value want-value))
-      ((equal name "authorization") (st-match-one 84 value want-value))
-      ((equal name "access-control-allow-origin") (st-match-one 35 value want-value))
-      ((equal name "access-control-allow-headers")
-       (if (not want-value) 33
-         (let ((r (st-match-span 33 34 value t))) (if (fx>= r 0) r (st-match-one 75 value t)))))
-      ((equal name "access-control-allow-credentials") (st-match-span 73 74 value want-value))
-      ((equal name "access-control-allow-methods") (st-match-span 76 78 value want-value))
-      ((equal name "access-control-expose-headers") (st-match-one 79 value want-value))
-      ((equal name "access-control-request-headers") (st-match-one 80 value want-value))
-      ((equal name "access-control-request-method") (st-match-span 81 82 value want-value))
-      (t -1)))
-
-  ;; O(1) dispatch for static headers starting with 'c' (99).
-  (def- st-find-c ((name str) (value str) (want-value bool)) -> i64
-    (cond
-      ((equal name "content-type")
-       (cond
-         ((not want-value) 44)
-         ((fx= (len value) 0) -1)
-         (t
-          (case (byte value 0)
-            (97 (st-match-span 44 47 value t))
-            (105 (st-match-span 48 50 value t))
-            (116 (st-match-span 51 54 value t))
-            (t -1)))))
-      ((equal name "content-length") (st-match-one 4 value want-value))
-      ((equal name "cache-control") (st-match-span 36 41 value want-value))
-      ((equal name "content-encoding") (st-match-span 42 43 value want-value))
-      ((equal name "cookie") (st-match-one 5 value want-value))
-      ((equal name "content-disposition") (st-match-one 3 value want-value))
-      ((equal name "content-security-policy") (st-match-one 85 value want-value))
-      (t -1)))
+      ((fx< ni 0) -1)
+      ((and (fx= ni 44) (fx> (len value) 0)) (static-exact-idx value (case (byte value 0) (105 48) (116 51) (t 44))))
+      (t (static-exact-idx value ni))))
 
   ;; Find first static table entry matching name (and value when want-value) in O(1), or -1.
   (def qpack-static-find ((name str) (value str) (want-value bool)) -> i64
-    (if (fx= (len name) 0)
-      -1
-      (case (byte name 0)
-        (58 (st-find-colon name value want-value))
-        (97 (st-find-a name value want-value))
-        (99 (st-find-c name value want-value))
-        (100 (if (equal name "date") (st-match-one 6 value want-value) -1))
-        (101 (cond
-               ((equal name "etag") (st-match-one 7 value want-value))
-               ((equal name "early-data") (st-match-one 86 value want-value))
-               ((equal name "expect-ct") (st-match-one 87 value want-value))
-               (t -1)))
-        (102 (if (equal name "forwarded") (st-match-one 88 value want-value) -1))
-        (105 (cond
-               ((equal name "if-modified-since") (st-match-one 8 value want-value))
-               ((equal name "if-none-match") (st-match-one 9 value want-value))
-               ((equal name "if-range") (st-match-one 89 value want-value))
-               (t -1)))
-        (108 (cond
-               ((equal name "last-modified") (st-match-one 10 value want-value))
-               ((equal name "link") (st-match-one 11 value want-value))
-               ((equal name "location") (st-match-one 12 value want-value))
-               (t -1)))
-        (111 (if (equal name "origin") (st-match-one 90 value want-value) -1))
-        (112 (if (equal name "purpose") (st-match-one 91 value want-value) -1))
-        (114 (cond
-               ((equal name "referer") (st-match-one 13 value want-value))
-               ((equal name "range") (st-match-one 55 value want-value))
-               (t -1)))
-        (115 (cond
-               ((equal name "set-cookie") (st-match-one 14 value want-value))
-               ((equal name "strict-transport-security") (st-match-span 56 58 value want-value))
-               ((equal name "server") (st-match-one 92 value want-value))
-               (t -1)))
-        (116 (if (equal name "timing-allow-origin") (st-match-one 93 value want-value) -1))
-        (117 (cond
-               ((equal name "upgrade-insecure-requests") (st-match-one 94 value want-value))
-               ((equal name "user-agent") (st-match-one 95 value want-value))
-               (t -1)))
-        (118 (if (equal name "vary") (st-match-span 59 60 value want-value) -1))
-        (120 (cond
-               ((equal name "x-content-type-options") (st-match-one 61 value want-value))
-               ((equal name "x-xss-protection") (st-match-one 62 value want-value))
-               ((equal name "x-forwarded-for") (st-match-one 96 value want-value))
-               ((equal name "x-frame-options") (st-match-span 97 98 value want-value))
-               (t -1)))
-        (t -1))))
+    (let ((ni (static-name-idx name)))
+      (if want-value (static-pair-idx value ni) ni)))
 
   ;; ==========================================================================
   ;; 3. RFC 9204 Section 3.2 Dynamic Table Ring / FIFO & Section 4.5.1.1 RIC
@@ -482,13 +378,13 @@
     (fx+ 32 (fx+ (len name) (len value))))
 
   ;; Build an empty, unindexed table, clamping max-blocked to 0..1024. Shared by both constructors below.
-  (def- table-empty ((mc i64) (pmc i64) (cap i64) (max-blocked i64)) -> QpackTable
+  (def- table-empty ((mc i64) (pmc i64) (cap i64) (max-blocked i64) (ht huff/HuffTable)) -> QpackTable
     (let ((mb
             (cond
               ((fx< max-blocked 0) 0)
               ((fx> max-blocked 1024) 1024)
               (t max-blocked))))
-      (make-qpacktableraw mc pmc cap 0 0 0 0 mb (map) (map) 0 (huff/acr-huff-build-table) (map) (map) nil)))
+      (make-qpacktableraw mc pmc cap 0 0 0 0 mb (map) (map) 0 ht (map) (map) nil)))
 
   ;; Construct an empty QPACK dynamic table bounded by max-cap and max-blocked streams.
   (def qpack-table-new ((max-cap i64) (max-blocked i64)) -> QpackTable
@@ -497,7 +393,7 @@
               ((fx< max-cap 0) 0)
               ((fx> max-cap (hard-max-table-cap)) (hard-max-table-cap))
               (t max-cap))))
-      (table-empty mc mc 0 max-blocked)))
+      (table-empty mc mc 0 max-blocked (huff/acr-huff-build-table))))
 
   ;; Construct an encoder QPACK dynamic table storing peer's advertised SETTINGS_QPACK_MAX_TABLE_CAPACITY
   ;; separately from the active capacity eff-cap (RFC 9204 Section 3.2.3 & Section 4.5.1.1).
@@ -506,7 +402,7 @@
       (let* ((pmc (if (fx> peer-max-cap (qint-max)) (qint-max) peer-max-cap))
              (lim (if (fx< pmc (hard-max-table-cap)) pmc (hard-max-table-cap)))
              (ec (if (fx> eff-cap lim) lim eff-cap)))
-        (table-empty ec pmc ec max-blocked))))
+        (table-empty ec pmc ec max-blocked (huff/acr-huff-rfc-table)))))
 
   ;; True when a QpackTable's counters, caps, and entry map length are structurally consistent.
   (def- table-consistent-p ((t QpackTable)) -> bool
@@ -579,30 +475,21 @@
   (def qpack-table-insert ((tb QpackTable) (name str) (value str)) -> (? QpackTable)
     (qpack-table-insert-x tb name value t))
 
-  ;; qpack-table-insert maintaining reverse maps when idx or already indexed; fresh decoder-only tables
-  ;; stay unindexed at zero map cost, while already-indexed tables update incrementally in O(log d).
+  ;; qpack-table-insert that keeps the reverse maps of an indexed table in step (O(log d)) and builds them after eviction
+  ;; when idx asks for them, while a decoder-only table leaves them empty at no cost.
   (def- qpack-table-insert-x ((t QpackTable) (name str) (value str) (idx bool)) -> (? QpackTable)
-    (if (not (table-consistent-p t)) nil
-      (let* ((esz (qpack-entry-size name value))
-             (cap (qpacktable-cap t)))
-        (if (fx> esz cap) nil
-          (let* ((ic (qpacktable-insert-count t))
-                 (was-idx (qpacktableraw-indexed t))
-                 (maint (or idx was-idx)))
-            (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet))) (nsz i64) (ndr i64))
-                  (evict-loop (qpacktable-entries t)
-                    (if was-idx (qpacktableraw-by-name t) (map))
-                    (if was-idx (qpacktableraw-by-pair t) (map))
-                    (qpacktable-size t) (qpacktable-dropped-count t) ic (fx- cap esz))
-              (let* ((ent (make-qpackentry ic name value esz))
-                     (rebuilt (if (and idx (not was-idx) (fx< ndr ic))
-                                (qpack-reindex-range ents ndr ic (map) (map))
-                                (cons bn bp)))
-                     (bn0 (car rebuilt))
-                     (bp0 (cdr rebuilt))
-                     (bn1 (if maint (put bn0 name ic) (map)))
-                     (bp1 (if maint (qpack-index-pair bp0 name value ic) (map))))
-                (table-rebuild t cap (fx+ nsz esz) (fx+ ic 1) ndr (put ents ic ent) bn1 bp1 maint))))))))
+    (let ((esz (qpack-entry-size name value))
+          (cap (qpacktable-cap t))
+          (ic (qpacktable-insert-count t))
+          (was-idx (qpacktableraw-indexed t)))
+      (if (or (not (table-consistent-p t)) (fx> esz cap)) nil
+        (bind ((ents (map i64 QpackEntry)) (bn (map str i64)) (bp (map str (map str IdxSet))) (nsz i64) (ndr i64))
+              (evict-loop (qpacktable-entries t) (qpacktableraw-by-name t) (qpacktableraw-by-pair t)
+                (qpacktable-size t) (qpacktable-dropped-count t) ic (fx- cap esz))
+          (let* ((maint (or idx was-idx))
+                 (maps (if (and idx (not was-idx)) (qpack-reindex-range ents ndr ic bn bp) (cons bn bp))))
+            (table-rebuild t cap (fx+ nsz esz) (fx+ ic 1) ndr (put ents ic (make-qpackentry ic name value esz))
+              (if maint (put (car maps) name ic) bn) (if maint (qpack-index-pair (cdr maps) name value ic) bp) maint))))))
 
   ;; Look up a live dynamic table entry by absolute index, or nil if evicted or out of range.
   (def qpack-table-get-abs ((t QpackTable) (abs i64)) -> (? QpackEntry)
@@ -683,9 +570,10 @@
   ;; Encode Set Dynamic Table Capacity (001xxxxx, 5-bit prefix).
   (def qpack-enc-set-cap ((cap i64)) -> str (qpack-encode-int 32 5 cap))
 
-  ;; Encode Insert With Name Reference (1Txxxxxx, 6-bit prefix + value string literal).
+  ;; Encode Insert With Name Reference (1Txxxxxx, 6-bit prefix + value string literal); clamps negative idx to 0.
   (def qpack-enc-insert-name-ref ((static bool) (idx i64) (val str) (use-huff bool) (ht huff/HuffTable)) -> str
-    (strbuf-to-str (qstr-push! (qint-push! (strbuf-new (fx+ (len val) 16)) (if static 192 128) 6 idx) 0 7 val use-huff ht)))
+    (let ((ci (if (fx< idx 0) 0 idx)))
+      (strbuf-to-str (qstr-push! (qint-push! (strbuf-new (fx+ (len val) 16)) (if static 192 128) 63 ci) 0 7 val use-huff ht))))
 
   ;; Encode Insert With Literal Name (01Hxxxxx, 5-bit prefix name + 7-bit prefix value).
   (def qpack-enc-insert-literal ((name str) (val str) (use-huff bool) (ht huff/HuffTable)) -> str
@@ -965,17 +853,18 @@
   (def- fast-push! ((sb !strbuf) (code i64) (value str)) -> !strbuf
     (let (((sb1 !strbuf) (strbuf-push-byte! sb code)))
       (if (fx>= code 128) sb1
-        (qstr-push! (if (fx= code 95) (strbuf-push-byte! sb1 29) sb1) 0 7 value nil nil))))
+        (qraw-push! (if (fx= code 95) (strbuf-push-byte! sb1 29) sb1) 0 127 value))))
 
   ;; Append one field line to sb using only the static table and raw literals.
   (def- enc-field-static! ((sb !strbuf) (name str) (value str)) -> !strbuf
     (let ((code (fast-code name value)))
       (if (fx> code 0) (fast-push! sb code value)
-        (let ((exact (qpack-static-find name value t)))
-          (if (fx>= exact 0) (qint-push! sb 192 6 exact)
-            (let ((ni (qpack-static-find name "" nil)))
-              (if (fx>= ni 0) (qstr-push! (qint-push! sb 80 4 ni) 0 7 value nil nil)
-                (qstr-push! (qstr-push! sb 32 3 name nil nil) 0 7 value nil nil))))))))
+        (let* ((ni (static-name-idx name))
+               (exact (static-pair-idx value ni)))
+          (cond
+            ((fx>= exact 0) (qint-push! sb 192 63 exact))
+            ((fx>= ni 0) (qraw-push! (qint-push! sb 80 15 ni) 0 127 value))
+            (t (qraw-push! (qraw-push! sb 32 7 name) 0 127 value)))))))
 
   ;; Encode static-only field lines in order into sb.
   (def- enc-fields-static ((fs (list (pair str str))) (sb !strbuf)) -> !strbuf
@@ -994,7 +883,7 @@
           ((fx= (fxand b 192) 192)
            (let ((r (qint-dec s off 6 b)))
              (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
-               (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cdr r)))))
+               (cons (at (static-entries) (car r)) (cdr r)))))
           ((fx= (fxand b 208) 80)
            (let ((r (qint-dec s off 4 b)))
              (if (or (null r) (fx< (car r) 0) (fx>= (car r) 99)) nil
@@ -1017,6 +906,11 @@
     (cond
       ((fx>= off (len s)) (reverse acc))
       ((fx>= n (max-field-lines)) nil)
+      ((and (fx>= (byte s off) 192) (fx< (byte s off) 255))
+       (let* ((e (at (static-entries) (fx- (byte s off) 192)))
+              (sz (fx+ size (qpack-entry-size (car e) (cdr e)))))
+         (if (fx> sz (max-field-section-size)) nil
+           (dec-fields-static s (fx+ off 1) sz (fx+ n 1) (cons e acc)))))
       (t
        (let ((r (dec-field-static s off (fx- (fx- (max-field-section-size) size) 32))))
          (if (null r) nil
@@ -1083,7 +977,7 @@
   ;; Append a literal field line to sb with static name ref when available, else literal name.
   (def- enc-lit-field! ((sb !strbuf) (sni i64) (name str) (value str) (use-huff bool) (ht huff/HuffTable)) -> !strbuf
     (if (fx>= sni 0)
-      (qstr-push! (qint-push! sb 80 4 sni) 0 7 value use-huff ht)
+      (qstr-push! (qint-push! sb 80 15 sni) 0 7 value use-huff ht)
       (qstr-push! (qstr-push! sb 32 3 name use-huff ht) 0 7 value use-huff ht)))
 
   ;; Append the encoder-stream insert instruction for (name, value) to ib, preferring a static name
@@ -1091,9 +985,9 @@
   (def- enc-inst-push! ((ib !strbuf) (tbl QpackTable) (sni i64) (dni i64) (name str) (value str)
                         (use-huff bool) (ht huff/HuffTable)) -> !strbuf
     (cond
-      ((fx>= sni 0) (qstr-push! (qint-push! ib 192 6 sni) 0 7 value use-huff ht))
+      ((fx>= sni 0) (qstr-push! (qint-push! ib 192 63 sni) 0 7 value use-huff ht))
       ((fx>= dni 0)
-       (qstr-push! (qint-push! ib 128 6 (fx- (fx- (qpacktable-insert-count tbl) 1) dni)) 0 7 value use-huff ht))
+       (qstr-push! (qint-push! ib 128 63 (fx- (fx- (qpacktable-insert-count tbl) 1) dni)) 0 7 value use-huff ht))
       (t (qstr-push! (qstr-push! ib 64 5 name use-huff ht) 0 7 value use-huff ht))))
 
   ;; Continue enc-fields-dyn-loop on the remaining fields with updated table, buffers, and refs.
@@ -1133,22 +1027,22 @@
              (code (fast-code name value)))
         (if (fx> code 0)
           (enc-dyn-next tbl base-ev-lim ib (fast-push! lb code value) max-abs min-abs)
-          (let ((sexact (qpack-static-find name value t)))
+          (let* ((sni (static-name-idx name))
+                 (sexact (if (fx< sni 0) -1 (static-pair-idx value sni))))
             (if (fx>= sexact 0)
-              (enc-dyn-next tbl base-ev-lim ib (qint-push! lb 192 6 sexact) max-abs min-abs)
+              (enc-dyn-next tbl base-ev-lim ib (qint-push! lb 192 63 sexact) max-abs min-abs)
               (let* ((tbl1 (qpack-ensure-indexed tbl))
                      (max-ref (if can-block (fx- (qpacktable-insert-count tbl1) 1) (fx- (qpacktable-known-received tbl1) 1)))
                      (dexact (qpack-table-find-upto tbl1 max-ref name value)))
                 (if (fx>= dexact 0)
                   (enc-dyn-next tbl1 base-ev-lim ib
                     (if (fx< dexact base)
-                      (qint-push! lb 128 6 (fx- (fx- base 1) dexact))
-                      (qint-push! lb 16 4 (fx- dexact base)))
+                      (qint-push! lb 128 63 (fx- (fx- base 1) dexact))
+                      (qint-push! lb 16 15 (fx- dexact base)))
                     (if (fx> dexact max-abs) dexact max-abs)
                     (if (or (fx< min-abs 0) (fx< dexact min-abs)) dexact min-abs))
                   (let* ((esz (qpack-entry-size name value))
                          (cap (qpacktable-cap tbl1))
-                         (sni (qpack-static-find name "" nil))
                          (already (and (not can-block) (fx>= (qpack-table-find tbl1 name value t) 0)))
                          (try-ins (and (not already) (fx> cap 0) (fx<= esz cap)))
                          (need-evict (and try-ins (fx> (qpacktable-size tbl1) (fx- cap esz))))
@@ -1168,7 +1062,7 @@
                             (if (not can-block)
                               (enc-dyn-next t2 bel ib1 (enc-lit-field! lb sni name value use-huff ht) max-abs min-abs)
                               (let ((nabs (fx- (qpacktable-insert-count t2) 1)))
-                                (enc-dyn-next t2 bel ib1 (qint-push! lb 16 4 (fx- nabs base))
+                                (enc-dyn-next t2 bel ib1 (qint-push! lb 16 15 (fx- nabs base))
                                   (if (fx> nabs max-abs) nabs max-abs)
                                   (if (or (fx< min-abs 0) (fx< nabs min-abs)) nabs min-abs)))))))))))))))))
 
@@ -1202,7 +1096,7 @@
                ((null r) nil)
                (is-st
                 (if (or (fx< (car r) 0) (fx>= (car r) 99)) nil
-                  (cons (cons (qpack-static-name (car r)) (qpack-static-val (car r))) (cons (cdr r) -1))))
+                  (cons (at (static-entries) (car r)) (cons (cdr r) -1))))
                (t
                 (let* ((abs (fx- (fx- base 1) (car r)))
                        (e (dyn-checked tbl abs ric)))
@@ -1258,6 +1152,11 @@
          (make-qpackdecres 0 (reverse acc) ric 0)
          (qpack-decomp-err)))
       ((fx>= n (max-field-lines)) (qpack-decomp-err))
+      ((and (fx>= (byte s off) 192) (fx< (byte s off) 255))
+       (let* ((e (at (static-entries) (fx- (byte s off) 192)))
+              (sz (fx+ size (qpack-entry-size (car e) (cdr e)))))
+         (if (fx> sz (max-field-section-size)) (qpack-decomp-err)
+           (dec-fields-dyn-loop tbl base ric s (fx+ off 1) sz (fx+ n 1) max-ref (cons e acc)))))
       (t
        (let ((r (dec-field-dyn tbl base ric s off (fx- (fx- (max-field-section-size) size) 32))))
          (if (null r) (qpack-decomp-err)

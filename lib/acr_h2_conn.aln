@@ -216,22 +216,16 @@
   ;; 2. RFC 9113 Section 8.2 / 8.3 Header Field Validation
   ;; ---------------------------------------------------------------------------
 
-  ;; Return t when c is an RFC 9110 tchar byte valid in lowercase HTTP/2 field names.
+  ;; Return t when c is an RFC 9110 tchar byte other than an upper-case letter.
   (def- lower-tchar-p ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122))
-        (and (fx>= c 48) (fx<= c 57))
-        (fx= c 45) (fx= c 95) (fx= c 46) (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38)
-        (fx= c 39) (fx= c 42) (fx= c 43) (fx= c 94) (fx= c 96) (fx= c 124) (fx= c 126)))
-
-  ;; Return t when c is any RFC 9110 tchar byte (including uppercase ASCII letters for :method).
-  (def- token-byte-p ((c i64)) -> bool
-    (or (and (fx>= c 65) (fx<= c 90)) (lower-tchar-p c)))
+    (and (h1x/tchar? c) (or (fx< c 65) (fx> c 90))))
 
   ;; Check field-name bytes from i against strict lowercase RFC 9110 tchar (RFC 9113 Section 8.2.1).
   (def- hdr-name-ok-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((lower-tchar-p (byte s i)) (hdr-name-ok-loop s (fx+ i 1) n))
+      ((lower-tchar-p (byte s i))
+       (hdr-name-ok-loop s (fx+ i 1) n))
       (t nil)))
 
   ;; Return t when name is a valid lowercase field name, or a pseudo-header with a valid suffix.
@@ -253,7 +247,7 @@
 
   ;; Return t when s[i..n) consists solely of RFC 9110 token bytes.
   (def- token-ok-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t (and (token-byte-p (byte s i)) (token-ok-loop s (fx+ i 1) n))))
+    (if (fx>= i n) t (and (h1x/tchar? (byte s i)) (token-ok-loop s (fx+ i 1) n))))
 
   ;; Return t when s is a non-empty RFC 9110 token (for :method).
   (def- token-ok ((s str)) -> bool
@@ -277,12 +271,9 @@
              (or (and (fx>= c0 65) (fx<= c0 90)) (and (fx>= c0 97) (fx<= c0 122))))
            (scheme-tail-ok s 1 n))))
 
-  ;; Return t when s[i..n) contains no SP or HTAB bytes.
-  (def- no-ws-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx= c 32) (fx= c 9)) nil (no-ws-loop s (fx+ i 1) n)))))
+  ;; Return t when s contains no SP or HTAB bytes.
+  (def- no-ws-p ((s str)) -> bool
+    (and (fx< (bytes-find-byte s 0 32) 0) (fx< (bytes-find-byte s 0 9) 0)))
 
   ;; Return t when s is a valid RFC 9113 Section 8.3.1 :authority or Host value (non-empty host[:port]).
   (def- authority-ok ((s str)) -> bool
@@ -323,15 +314,20 @@
         t
         (and (not (_cu/ws-byte-p (byte v 0)))
              (not (_cu/ws-byte-p (byte v (fx- n 1))))
-             (hdr-value-ok-loop v 0 n)))))
+             (hdr-value-ok-loop v (h1x/skip-printable-ascii v 0 n) n)))))
 
-  ;; Return t for connection-specific fields that RFC 9113 Section 8.2.2 forbids in HTTP/2.
-  (def- conn-specific-hdr-p ((k str)) -> bool
-    (or (equal k "connection")
-        (equal k "transfer-encoding")
-        (equal k "keep-alive")
-        (equal k "proxy-connection")
-        (equal k "upgrade")))
+  ;; Classify a regular field name with one length test before any comparison: 1 for the connection-specific fields that
+  ;; RFC 9113 Section 8.2.2 forbids in HTTP/2, 2 te, 3 host, 4 content-length, and 0 for every other field.
+  (def- hdr-kind ((k str)) -> i64
+    (case (len k)
+      (2 (if (equal k "te") 2 0))
+      (4 (if (equal k "host") 3 0))
+      (7 (if (equal k "upgrade") 1 0))
+      (10 (if (or (equal k "connection") (equal k "keep-alive")) 1 0))
+      (14 (if (equal k "content-length") 4 0))
+      (16 (if (equal k "proxy-connection") 1 0))
+      (17 (if (equal k "transfer-encoding") 1 0))
+      (t 0)))
 
   ;; Parse a 3-digit :status value into 100..599, or -1 when malformed.
   (def- parse-status ((v str)) -> i64
@@ -348,95 +344,103 @@
       ((equal k "set-cookie") "\n")
       (t ", ")))
 
-  ;; Record one regular field value, newest first, so repeated fields are joined once (linear time).
-  (def- hdr-frag-add ((frags (map str (list str))) (k str) (v str)) -> (map str (list str))
-    (put frags k (cons v (if (has frags k) (get frags k) nil))))
+  ;; Record a repeated field's next value, newest first and starting from the value already in hdrs, so that all of its
+  ;; values are joined once at the end (linear time).
+  (def- hdr-dup-add ((dups (map str (list str))) (hdrs (map str str)) (k str) (v str)) -> (map str (list str))
+    (put dups k (cons v (if (has dups k) (get dups k) (list (get hdrs k))))))
 
-  ;; Join each field's collected values once with its separator into the regular header map.
-  (def- hdr-join-frags ((frags (map str (list str))) (keys (list str)) (hdrs (map str str))) -> (map str str)
+  ;; Replace each repeated field in the header map with its values joined by the field's separator.
+  (def- hdr-join-dups ((dups (map str (list str))) (keys (list str)) (hdrs (map str str))) -> (map str str)
     (if (null keys)
       hdrs
       (let ((k (car keys)))
-        (hdr-join-frags frags (cdr keys)
-          (put hdrs k (string-join (reverse (get frags k)) (hdr-join-sep k)))))))
+        (hdr-join-dups dups (cdr keys)
+          (put hdrs k (string-join (reverse (get dups k)) (hdr-join-sep k)))))))
 
   ;; Return ph marked malformed with detail.
   (def- ph-fail ((ph H2ParsedHeaders) (detail str)) -> H2ParsedHeaders
     (h2parsedheaders-with-err ph detail))
 
   ;; Record one request pseudo-header, validating its syntax and rejecting unknown names (mode 0 only).
-  (def- ph-set-req-pseudo ((ph H2ParsedHeaders) (k str) (v str)) -> H2ParsedHeaders
-    (cond
-      ((equal k ":method")
+  (def- ph-set-req-pseudo ((ph H2ParsedHeaders) (bit i64) (k str) (v str)) -> H2ParsedHeaders
+    (case bit
+      (1
        (if (token-ok v) (h2parsedheaders-with-method ph v) (ph-fail ph "invalid :method")))
-      ((equal k ":path")
-       (if (and (fx> (len v) 0) (no-ws-loop v 0 (len v)))
+      (2
+       (if (and (fx> (len v) 0) (no-ws-p v))
          (h2parsedheaders-with-path ph v)
          (ph-fail ph "invalid :path")))
-      ((equal k ":scheme")
+      (4
        (if (scheme-ok v) (h2parsedheaders-with-scheme ph v) (ph-fail ph "invalid :scheme")))
-      ((equal k ":authority")
+      (8
        (if (authority-ok v) (h2parsedheaders-with-authority ph v) (ph-fail ph "invalid :authority")))
       (t (ph-fail ph (cat "unknown request pseudo-header " k)))))
 
-  ;; Record one content-length field, rejecting malformed or conflicting duplicates.
-  (def- ph-add-clen ((ph H2ParsedHeaders) (v str)) -> H2ParsedHeaders
-    (let ((n (parse-dec v))
-          (old (h2parsedheaders-clen ph)))
-      (cond
-        ((fx< n 0) (ph-fail ph "invalid content-length"))
-        ((and (fx>= old 0) (not (fx= old n))) (ph-fail ph "conflicting content-length"))
-        ((fx>= old 0) ph)
-        (t (h2parsedheaders-with-headers (h2parsedheaders-with-clen ph n)
-             (put (h2parsedheaders-headers ph) "content-length" v))))))
-
-  ;; Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers).
-  (def- parse-hdr-loop ((pairs (list (pair str str))) (mode i64) (seen-reg bool)
-                        (seen (map str bool)) (ph H2ParsedHeaders) (frags (map str (list str)))) -> H2ParsedHeaders
+  ;; Bit of a pseudo-header name in the seen set, or 0 for an unknown one; bit 32 marks a regular field.
+  (def- pseudo-bit ((k str)) -> i64
     (cond
-      ((not (equal (h2parsedheaders-err ph) "")) ph)
-      ((null pairs)
-       (finish-parsed-headers
-         (h2parsedheaders-with-headers ph (hdr-join-frags frags (map-keys frags) (h2parsedheaders-headers ph)))
-         mode seen))
-      (t
-       (let* ((k (car (car pairs)))
-              (v (cdr (car pairs)))
-              (rest (cdr pairs)))
-         (cond
-           ((not (hdr-name-ok k)) (ph-fail ph "invalid header field name"))
-           ((not (hdr-value-ok v)) (ph-fail ph (cat "invalid header field value for " k)))
-           ((fx= (byte k 0) 58)
-            (cond
-              (seen-reg (ph-fail ph "pseudo-header after regular header"))
-              ((fx= mode 2) (ph-fail ph "pseudo-header in trailers"))
-              ((has seen k) (ph-fail ph (cat "duplicate pseudo-header " k)))
-              ((fx= mode 1)
-               (if (equal k ":status")
-                 (parse-hdr-loop rest mode nil (put seen k t) (h2parsedheaders-with-status ph (parse-status v)) frags)
-                 (ph-fail ph (cat "unknown response pseudo-header " k))))
-              (t (parse-hdr-loop rest mode nil (put seen k t) (ph-set-req-pseudo ph k v) frags))))
-           ((conn-specific-hdr-p k) (ph-fail ph (cat "connection-specific header " k)))
-           ((and (fx= mode 2) (_cu/gs-forbidden-trailer-p k)) (ph-fail ph (cat "forbidden trailer header " k)))
-           ((equal k "te")
-            (if (or (not (fx= mode 0)) (not (equal v "trailers")) (has frags "te"))
-              (ph-fail ph "TE other than single trailers in request")
-              (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))
-           ((and (fx= mode 0) (equal k "host"))
-            (if (or (has frags "host") (not (authority-ok v)))
-              (ph-fail ph "duplicate or invalid host header")
-              (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))
-           ((equal k "content-length") (parse-hdr-loop rest mode t seen (ph-add-clen ph v) frags))
-           (t (parse-hdr-loop rest mode t seen ph (hdr-frag-add frags k v))))))))
+      ((equal k ":method") 1) ((equal k ":path") 2) ((equal k ":scheme") 4) ((equal k ":authority") 8)
+      ((equal k ":status") 16) (t 0)))
+
+  ;; Record one pseudo-header field, or mark ph malformed. seen holds the bits of the fields before it.
+  (def- ph-add-pseudo ((ph H2ParsedHeaders) (mode i64) (seen i64) (bit i64) (k str) (v str)) -> H2ParsedHeaders
+    (cond
+      ((fx>= seen 32) (ph-fail ph "pseudo-header after regular header"))
+      ((fx= mode 2) (ph-fail ph "pseudo-header in trailers"))
+      ((not (fx= (fxand seen bit) 0)) (ph-fail ph (cat "duplicate pseudo-header " k)))
+      ((fx= mode 0) (ph-set-req-pseudo ph bit k v))
+      ((fx= bit 16) (h2parsedheaders-with-status ph (parse-status v)))
+      (t (ph-fail ph (cat "unknown response pseudo-header " k)))))
+
+  ;; Validate header pairs in order for mode 0 (request), 1 (response), or 2 (trailers). hdrs collects the regular
+  ;; fields, dups the values of repeated ones, and seen the pseudo-header bits plus 32 after the first regular field.
+  (def- parse-hdr-loop ((pairs (list (pair str str))) (mode i64) (seen i64) (ph H2ParsedHeaders)
+                        (hdrs (map str str)) (dups (map str (list str)))) -> H2ParsedHeaders
+    (if (null pairs)
+      (finish-parsed-headers
+        (h2parsedheaders-with-headers ph (if (fx= (len dups) 0) hdrs (hdr-join-dups dups (map-keys dups) hdrs)))
+        mode seen)
+      (let* ((k (car (car pairs)))
+             (v (cdr (car pairs))))
+        (cond
+          ((not (hdr-name-ok k)) (ph-fail ph "invalid header field name"))
+          ((not (hdr-value-ok v)) (ph-fail ph (cat "invalid header field value for " k)))
+          ((fx= (byte k 0) 58)
+           (let* ((bit (pseudo-bit k)) (ph1 (ph-add-pseudo ph mode seen bit k v)))
+             (if (equal (h2parsedheaders-err ph1) "")
+               (parse-hdr-loop (cdr pairs) mode (fxor seen bit) ph1 hdrs dups)
+               ph1)))
+          (t
+           (let ((kind (hdr-kind k))
+                 (seen1 (fxor seen 32)))
+             (cond
+               ((fx= kind 1) (ph-fail ph (cat "connection-specific header " k)))
+               ((and (fx= mode 2) (_cu/gs-forbidden-trailer-p k)) (ph-fail ph (cat "forbidden trailer header " k)))
+               ((and (fx= kind 2) (or (not (fx= mode 0)) (not (equal v "trailers")) (has hdrs k)))
+                (ph-fail ph "TE other than single trailers in request"))
+               ((and (fx= kind 3) (fx= mode 0) (or (has hdrs k) (not (authority-ok v))))
+                (ph-fail ph "duplicate or invalid host header"))
+               ((fx= kind 4)
+                (let ((n (parse-dec v))
+                      (old (h2parsedheaders-clen ph)))
+                  (cond
+                    ((fx< n 0) (ph-fail ph "invalid content-length"))
+                    ;; The length goes into the record at once, so a block rejected later still reports it.
+                    ((fx< old 0)
+                     (parse-hdr-loop (cdr pairs) mode seen1
+                       (h2parsedheaders-with-headers (h2parsedheaders-with-clen ph n) (map k v)) (put hdrs k v) dups))
+                    ((fx= old n) (parse-hdr-loop (cdr pairs) mode seen1 ph hdrs dups))
+                    (t (ph-fail ph "conflicting content-length")))))
+               ((has hdrs k) (parse-hdr-loop (cdr pairs) mode seen1 ph hdrs (hdr-dup-add dups hdrs k v)))
+               (t (parse-hdr-loop (cdr pairs) mode seen1 ph (put hdrs k v) dups)))))))))
 
   ;; Apply the required pseudo-header and host/:authority consistency rules once all fields are parsed.
-  (def- finish-parsed-headers ((ph H2ParsedHeaders) (mode i64) (seen (map str bool))) -> H2ParsedHeaders
+  (def- finish-parsed-headers ((ph H2ParsedHeaders) (mode i64) (seen i64)) -> H2ParsedHeaders
     (let* ((method (h2parsedheaders-method ph))
            (path (h2parsedheaders-path ph))
            (scheme (h2parsedheaders-scheme ph))
            (auth (h2parsedheaders-authority ph))
-           (hdrs (h2parsedheaders-headers ph))
-           (host-v (if (has hdrs "host") (get hdrs "host") "")))
+           (hdrs (h2parsedheaders-headers ph)))
       (cond
         ((fx= mode 1)
          (let ((st (h2parsedheaders-status ph)))
@@ -447,14 +451,14 @@
               (ph-fail ph "content-length forbidden on 1xx/204 response"))
              (t ph))))
         ((fx= mode 2) ph)
-        ((or (not (has seen ":method")) (fx= (len method) 0)) (ph-fail ph "missing :method"))
-        ((and (has seen ":authority") (has hdrs "host") (not (ascii-ci-eq auth host-v)))
+        ((fx= (len method) 0) (ph-fail ph "missing :method"))
+        ((and (not (fx= (fxand seen 8) 0)) (has hdrs "host") (not (ascii-ci-eq auth (get hdrs "host"))))
          (ph-fail ph "conflicting :authority and host"))
         ((equal method "CONNECT")
-         (if (or (has seen ":scheme") (has seen ":path") (not (has-port-p auth)))
+         (if (or (not (fx= (fxand seen 6) 0)) (not (has-port-p auth)))
            (ph-fail ph "malformed CONNECT request")
            ph))
-        ((or (not (has seen ":scheme")) (not (has seen ":path"))) (ph-fail ph "missing :scheme or :path"))
+        ((not (fx= (fxand seen 6) 6)) (ph-fail ph "missing :scheme or :path"))
         ((or (fx= (len path) 0) (fx= (len scheme) 0)) (ph-fail ph "empty :path or :scheme"))
         ((and (http-scheme-p scheme)
               (not (or (fx= (byte path 0) 47) (and (equal method "OPTIONS") (equal path "*")))))
@@ -463,7 +467,7 @@
 
   ;; Validate a decoded header block for mode 0 (request), 1 (response), or 2 (trailers).
   (def parse-header-block ((pairs (list (pair str str))) (mode i64)) -> H2ParsedHeaders
-    (parse-hdr-loop pairs mode nil (map) (make-h2parsedheaders "" "" "" "" "" -1 (map) -1) (map)))
+    (parse-hdr-loop pairs mode 0 (make-h2parsedheaders "" "" "" "" "" -1 (map) -1) (map) (map)))
 
   ;; Split s on LF bytes from i into a reversed list of pieces.
   (def- split-lf-loop ((s str) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
@@ -491,13 +495,13 @@
           (let* ((kl (string-downcase k))
                  (v (get m k)))
             (cond
-              ((or (not (hdr-name-ok kl)) (fx= (byte kl 0) 58) (conn-specific-hdr-p kl)
+              ((or (not (hdr-name-ok kl)) (fx= (byte kl 0) 58) (fx= (hdr-kind kl) 1)
                    (and (equal kl "te") (not (equal v "trailers"))))
                (map-to-header-pairs m (cdr keys) acc))
               ((equal kl "set-cookie")
                (map-to-header-pairs m (cdr keys) (push-hdr-values kl (reverse (split-lf-loop v 0 0 (len v) nil)) acc)))
               (t
-               (map-to-header-pairs m (cdr keys) (push-hdr-values kl (list v) acc)))))))))
+               (map-to-header-pairs m (cdr keys) (if (hdr-value-ok v) (cons (cons kl v) acc) acc)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Writer Send-Window Bookkeeping
