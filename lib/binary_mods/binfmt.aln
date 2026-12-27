@@ -204,30 +204,112 @@
                 ((r/Err e) (r/Err e))
                 ((r/Ok out) (r/Ok (r/Some out)))))))))))
 
+  ;; One decoded .debug_line relocation: field offset, field width in bytes, and the value to store.
+  (struct DebugRela
+    (off i64)
+    (width i64)
+    (val int))
+
   ;; Width in bytes of an absolute .debug_line relocation on mach, or 0 for a type we cannot apply.
   (def- debug-rela-width ((mach i64) (typ i64)) -> i64
     (cond
       ((fx= mach 62) (case typ ((1) 8) ((10 11) 4) (else 0)))
-      ((fx= mach 183) (case typ ((257) 8) ((258) 4) (else 0)))
+      ((fx= mach 183) (case typ ((257) 8) ((1 258) 4) (else 0)))
       ((or (fx= mach 243) (fx= mach 258)) (case typ ((1) 4) ((2) 8) (else 0)))
       ((fx= mach 21) (case typ ((1) 4) ((38) 8) (else 0)))
+      ((or (fx= mach 3) (fx= mach 20)) (if (fx= typ 1) 4 0))
+      ((or (fx= mach 8) (fx= mach 40)) (if (fx= typ 2) 4 0))
+      ((fx= mach 247) (case typ ((2) 8) ((3) 4) (else 0)))
       (t 0)))
 
-  ;; Find the SHT_RELA section whose sh_info names section idx, if the file has one.
-  (def- find-debug-rela ((shdrs (vec elf/ElfShdr)) (idx i64) (i i64)) -> (r/Option elf/ElfShdr)
-    (cond
-      ((fx>= i (len shdrs)) (r/None))
-      ((and (fx= (elf/elfshdr-type (at shdrs i)) 4) (fx= (elf/elfshdr-info (at shdrs i)) idx))
-       (r/Some (at shdrs i)))
-      (t (find-debug-rela shdrs idx (fx+ i 1)))))
+  ;; Read an 8-byte (wide) or 4-byte unsigned word at off.
+  (def- word-at ((s str) (off i64) (wide bool) (be bool)) -> int
+    (if wide (w/u64-at s off be) (w/u32-at s off be)))
 
-  ;; Collect the parsed relocations that came from the section named name.
-  (def- collect-debug-relas ((xs (vec elf/ElfRela)) (name str) (i i64) (acc (list elf/ElfRela)))
-    -> (list elf/ElfRela)
-    (if (fx>= i (len xs))
-      acc
-      (collect-debug-relas xs name (fx+ i 1)
-        (if (equal (elf/elfrela-section (at xs i)) name) (cons (at xs i) acc) acc))))
+  ;; Section size as a fixnum, or -1 when the header claims more than one can hold.
+  (def- shdr-fit-size ((sh elf/ElfShdr)) -> i64
+    (let ((sz (elf/elfshdr-size sh))) (if (fixnump sz) sz -1)))
+
+  ;; Decode entries i..cnt of relocation section rsh onto acc, valuing each symbol by its st_value in the
+  ;; symbol table section ssh. SHT_REL keeps its addend in the field itself, and there and in ELF32 a
+  ;; negative addend looks like a large unsigned one, so those sums wrap once. Type 0 is R_*_NONE.
+  (def- read-debug-relas ((s str) (dl str) (mach i64) (is64 bool) (be bool) (rsh elf/ElfShdr) (ssh elf/ElfShdr)
+                          (i i64) (cnt i64) (acc (list DebugRela))) -> (r/Result (list DebugRela) str)
+    (if (fx>= i cnt)
+      (r/Ok acc)
+      (let* ((rel (fx= (elf/elfshdr-type rsh) 9))
+             (o (fx+ (elf/elfshdr-offset rsh) (fx* i (elf/elfshdr-entsize rsh))))
+             (off (if is64 (w/u64-fit-at s o be) (w/u32-at s o be)))
+             (info (w/u32-at s (fx+ o (cond ((not is64) 4) (be 12) (t 8))) be))
+             (typ (if is64 info (fxand info 255)))
+             (si (if is64 (w/u32-at s (fx+ o (if be 8 12)) be) (fxshr info 8)))
+             (so (fx* si (if is64 24 16)))
+             (width (debug-rela-width mach typ)))
+        (cond
+          ((fx= typ 0) (read-debug-relas s dl mach is64 be rsh ssh (fx+ i 1) cnt acc))
+          ((fx= width 0) (r/Err "elf: unsupported .debug_line relocation type"))
+          ((or (fx< off 0) (not (w/fits? off width (len dl))) (fx>= so (shdr-fit-size ssh)))
+           (r/Err "elf: .debug_line relocation out of bounds"))
+          (t
+           (let* ((lim (if (fx= width 4) 4294967296 18446744073709551616))
+                  (sv (word-at s (fx+ (fx+ (elf/elfshdr-offset ssh) so) (if is64 8 4)) is64 be))
+                  (add (cond
+                         (rel (word-at dl off (fx= width 8) be))
+                         (is64 (w/i64-at s (fx+ o 16) be))
+                         (t (w/u32-at s (fx+ o 8) be))))
+                  (sum (+ sv add))
+                  (val (if (and (or rel (not is64)) (>= sum lim)) (- sum lim) sum)))
+             (if (or (< val 0) (>= val lim))
+               (r/Err "elf: .debug_line relocation value out of range")
+               (read-debug-relas s dl mach is64 be rsh ssh (fx+ i 1) cnt
+                 (cons (make-debugrela off width val) acc)))))))))
+
+  ;; Collect the relocations of every SHT_RELA (4) or SHT_REL (9) section whose sh_info is section idx, at
+  ;; most rem in total. Section names play no part because they need not be unique. bad records a section
+  ;; whose target is unknowable; it is an error unless other relocations for idx were found.
+  (def- collect-debug-relas ((s str) (dl str) (eh elf/ElfEhdr) (shdrs (vec elf/ElfShdr)) (idx i64) (rem i64)
+                             (i i64) (bad bool) (acc (list DebugRela))) -> (r/Result (list DebugRela) str)
+    (if (fx>= i (len shdrs))
+      (if (and bad (null acc)) (r/Err "elf: relocation section sh_info out of range") (r/Ok acc))
+      (let* ((sh (at shdrs i))
+             (typ (elf/elfshdr-type sh))
+             (info (elf/elfshdr-info sh))
+             (lnk (elf/elfshdr-link sh)))
+        (cond
+          ((or (not (or (fx= typ 4) (fx= typ 9))) (= (elf/elfshdr-size sh) 0))
+           (collect-debug-relas s dl eh shdrs idx rem (fx+ i 1) bad acc))
+          ((not (fx= info idx))
+           (collect-debug-relas s dl eh shdrs idx rem (fx+ i 1)
+             (or bad (fx<= info 0) (fx>= info (len shdrs))) acc))
+          (t
+           (let* ((is64 (fx= (elf/elfehdr-class eh) 2))
+                  (ent
+                    (cond
+                      ((fx= typ 4) (if is64 24 12))
+                      (is64 16)
+                      (t 8)))
+                  (sz (shdr-fit-size sh))
+                  (cnt (fx/ sz ent)))
+             (cond
+               ((or (not (fx= (elf/elfshdr-entsize sh) ent)) (not (fx= (fxmod sz ent) 0)))
+                (r/Err "elf: invalid .debug_line relocation section entsize or size"))
+               ((fx> cnt rem) (r/Err "elf: .debug_line relocation count exceeds limit"))
+               ((not (debug-symtab? shdrs lnk (if is64 24 16)))
+                (r/Err "elf: .debug_line relocation sh_link is not a valid symbol table"))
+               (t
+                (match (read-debug-relas s dl (elf/elfehdr-machine eh) is64 (fx= (elf/elfehdr-data eh) 2)
+                         sh (at shdrs lnk) 0 cnt acc)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok xs)
+                   (collect-debug-relas s dl eh shdrs idx (fx- rem cnt) (fx+ i 1) bad xs)))))))))))
+
+  ;; True when section lnk is an SHT_SYMTAB (2) or SHT_DYNSYM (11) made of whole ent-byte entries.
+  (def- debug-symtab? ((shdrs (vec elf/ElfShdr)) (lnk i64) (ent i64)) -> bool
+    (and (fx> lnk 0) (fx< lnk (len shdrs))
+         (let ((sh (at shdrs lnk)))
+           (and (or (fx= (elf/elfshdr-type sh) 2) (fx= (elf/elfshdr-type sh) 11))
+                (fx= (elf/elfshdr-entsize sh) ent)
+                (fx= (fxmod (shdr-fit-size sh) ent) 0)))))
 
   ;; Append encoded bytes s to sb, reversing the little-endian encoding for big-endian files.
   (def- push-rela-val ((sb !strbuf) (s str) (i i64) (be bool)) -> !strbuf
@@ -236,50 +318,39 @@
       ((fx< i 0) sb)
       (t (push-rela-val (strbuf-push-byte! sb (byte s i)) s (fx- i 1) be))))
 
-  ;; Apply offset-sorted absolute relocations to dl in one linear pass, valuing each symbol by its
-  ;; section-relative st_value. A bad type, symbol, span, or overlap is an error instead of wrong paths.
-  (def- apply-debug-relas ((dl str) (syms (vec elf/ElfSym)) (mach i64) (be bool)
-                           (xs (list elf/ElfRela)) (pos i64) (sb !strbuf)) -> (r/Result str str)
+  ;; Store offset-sorted relocations into dl in one linear pass. Overlapping fields are an error instead
+  ;; of wrong paths.
+  (def- apply-debug-relas ((dl str) (be bool) (xs (list DebugRela)) (pos i64) (sb !strbuf)) -> (r/Result str str)
     (if (null xs)
       (r/Ok (strbuf-to-str (strbuf-push-slice! sb dl pos (len dl))))
       (let* ((rl (car xs))
-             (off0 (elf/elfrela-offset rl))
-             (off (if (fixnump off0) (int off0) -1))
-             (width (debug-rela-width mach (elf/elfrela-type rl)))
-             (si (elf/elfrela-sym-index rl)))
-        (cond
-          ((fx= width 0) (r/Err "elf: unsupported .debug_line relocation type"))
-          ((or (fx< off pos) (not (w/fits? off width (len dl))) (fx< si 0) (fx>= si (len syms)))
-           (r/Err "elf: .debug_line relocation out of bounds"))
-          (t
-           (let ((val (+ (elf/elfsym-value (at syms si)) (elf/elfrela-addend rl))))
-             (if (or (< val 0) (>= val (if (fx= width 4) 4294967296 18446744073709551616)))
-               (r/Err "elf: .debug_line relocation value out of range")
-               (let ((enc (if (fx= width 4) (bytes-u32 val) (bytes-u64 val))))
-                 (apply-debug-relas dl syms mach be (cdr xs) (fx+ off width)
-                   (push-rela-val (strbuf-push-slice! sb dl pos off) enc (fx- width 1) be))))))))))
+             (off (debugrela-off rl))
+             (width (debugrela-width rl))
+             (val (debugrela-val rl))
+             (enc (if (fx= width 4) (bytes-u32 val) (bytes-u64 val))))
+        (if (fx< off pos)
+          (r/Err "elf: .debug_line relocation out of bounds")
+          (apply-debug-relas dl be (cdr xs) (fx+ off width)
+            (push-rela-val (strbuf-push-slice! sb dl pos off) enc (fx- width 1) be))))))
 
-  ;; Apply .rela.debug_line to an ET_REL object's (already decompressed) .debug_line bytes. Compilers
-  ;; leave DWARF 5 string offsets and set_address values at zero on disk and carry them in relocations,
-  ;; so linked images and objects without that section pass through unchanged.
-  (def- relocate-debug-line ((ef elf/ElfFile) (dl str)) -> (r/Result str str)
+  ;; Relocate an ET_REL object's (already decompressed) .debug_line bytes. Compilers leave DWARF 5 string
+  ;; offsets and set_address values at zero on disk and carry them in relocations, so linked images and
+  ;; objects without such a section pass through unchanged.
+  (def- relocate-debug-line ((s str) (ef elf/ElfFile) (dl str) (lim w/BinfmtLimits)) -> (r/Result str str)
     (let ((eh (elf/elffile-ehdr ef)))
-      (if (not (and (fx= (elf/elfehdr-type eh) 1) (fx= (elf/elfehdr-class eh) 2)))
-        (r/Ok dl)
-        (match (elf/elf-section-by-name ef ".debug_line")
-          ((r/None) (r/Ok dl))
-          ((r/Some sh)
-           (match (find-debug-rela (elf/elffile-shdrs ef) (elf/elfshdr-index sh) 0)
-             ((r/None) (r/Ok dl))
-             ((r/Some rsh)
-              (let ((xs (collect-debug-relas (elf/elffile-relas ef) (elf/elfshdr-name rsh) 0 nil)))
-                (if (null xs)
-                  (r/Ok dl)
-                  (apply-debug-relas dl (elf/elffile-symtab ef) (elf/elfehdr-machine eh)
-                    (fx= (elf/elfehdr-data eh) 2)
-                    (w/sort-list xs (lambda ((a elf/ElfRela) (b elf/ElfRela)) -> bool
-                                      (<= (elf/elfrela-offset a) (elf/elfrela-offset b))))
-                    0 (strbuf-new (len dl))))))))))))
+      (match (if (fx= (elf/elfehdr-type eh) 1) (elf/elf-section-by-name ef ".debug_line") (r/None))
+        ((r/None) (r/Ok dl))
+        ((r/Some sh)
+         (match (collect-debug-relas s dl eh (elf/elffile-shdrs ef) (elf/elfshdr-index sh)
+                  (w/binfmtlimits-max-relas lim) 0 nil nil)
+           ((r/Err e) (r/Err e))
+           ((r/Ok xs)
+            (if (null xs)
+              (r/Ok dl)
+              (apply-debug-relas dl (fx= (elf/elfehdr-data eh) 2)
+                (w/sort-list xs (lambda ((a DebugRela) (b DebugRela)) -> bool
+                                  (fx<= (debugrela-off a) (debugrela-off b))))
+                0 (strbuf-new (len dl))))))))))
 
   ;; Best-effort parse of ELF .debug_line (decompressing SHF_COMPRESSED and applying ET_REL relocations when needed); failures degrade to warnings.
   (def- parse-elf-lines-best ((s str) (ef elf/ElfFile) (lim w/BinfmtLimits) (warns (list str)))
@@ -291,7 +362,7 @@
          (match dl-opt
            ((r/None) (cons (r/None) warns))
            ((r/Some dl0)
-            (match (relocate-debug-line ef dl0)
+            (match (relocate-debug-line s ef dl0 lim)
               ((r/Err e) (cons (r/None) (append warns (list e))))
               ((r/Ok dl)
                (let* ((eh (elf/elffile-ehdr ef))
