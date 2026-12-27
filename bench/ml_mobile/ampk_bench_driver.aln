@@ -363,6 +363,9 @@
                      (fx= (c-reset m 0 err) 0))))))))))
 
 ;; Run timed decode steps 2..gen-1 into pre-allocated rec (zero GC alloc); returns decode count or -1.
+;; The foreign-call wrappers here cost about 370 instructions a pass (467 against 96 for the same loop
+;; in C, both over a quiet stub engine under Callgrind). A real decode step runs millions, so the
+;; wrapper doesn't change any published time and this loop isn't worth keeping in C.
 (def- decode-loop ((m int) (step i64) (gen i64) (prev-del i64) (fbuf int) (has-fx bool) (tmp int) (tokp int)
                    (err int) (rec int) (dec-n i64)) -> i64 (!ffi)
   (if (fx>= step gen)

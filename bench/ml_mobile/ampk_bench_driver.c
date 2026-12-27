@@ -45,20 +45,19 @@ void ampk_bench_snap_paging(int64_t *out_ru4, uint64_t *out_ap5);
 int32_t ampk_bench_pread4(const char *path, uint32_t offset, uint8_t *out);
 int32_t ampk_bench_is_physical_ios(void);
 
-_Static_assert(AMPK_OK == 0 && sizeof(ampk_err) == 16u && offsetof(ampk_err, message) == 8u, "ampk_err ABI pin");
-_Static_assert(sizeof(ampk_open_opts) == 64u && offsetof(ampk_open_opts, weights) == 0u &&
-               offsetof(ampk_open_opts, threads) == 8u && offsetof(ampk_open_opts, backend) == 12u &&
-               offsetof(ampk_open_opts, memory_ceiling) == 16u &&
-               offsetof(ampk_open_opts, disable_avail_check) == 32u &&
-               offsetof(ampk_open_opts, disable_thread_pinning) == 36u &&
-               offsetof(ampk_open_opts, force_tier) == 48u &&
-               offsetof(ampk_open_opts, metal_profile_policy) == 56u,
-               "ampk_open_opts ABI pin");
-_Static_assert(sizeof(ampk_sampling) == 48u && offsetof(ampk_sampling, temperature) == 0u &&
-               offsetof(ampk_sampling, top_k) == 8u && offsetof(ampk_sampling, top_p) == 16u &&
-               offsetof(ampk_sampling, min_p) == 24u && offsetof(ampk_sampling, repetition_penalty) == 32u &&
-               offsetof(ampk_sampling, seed) == 40u,
-               "ampk_sampling ABI pin");
+#define AT(T, field, off, width) \
+    _Static_assert(offsetof(T, field) == (off) && sizeof(((T *)0)->field) == (width), #T "." #field)
+_Static_assert(AMPK_OK == 0 && sizeof(ampk_err) == 16u && sizeof(ampk_open_opts) == 64u &&
+               sizeof(ampk_sampling) == 48u, "AMPK struct sizes");
+AT(ampk_err, code, 0, 4); AT(ampk_err, message, 8, 8);
+AT(ampk_open_opts, weights, 0, 4); AT(ampk_open_opts, threads, 8, 4);
+AT(ampk_open_opts, backend, 12, 4); AT(ampk_open_opts, memory_ceiling, 16, 8);
+AT(ampk_open_opts, disable_avail_check, 32, 4); AT(ampk_open_opts, disable_thread_pinning, 36, 4);
+AT(ampk_open_opts, force_tier, 48, 8); AT(ampk_open_opts, metal_profile_policy, 56, 4);
+AT(ampk_sampling, temperature, 0, 8); AT(ampk_sampling, top_k, 8, 4);
+AT(ampk_sampling, top_p, 16, 8); AT(ampk_sampling, min_p, 24, 8);
+AT(ampk_sampling, repetition_penalty, 32, 8); AT(ampk_sampling, seed, 40, 8);
+#undef AT
 _Static_assert(AMPK_WEIGHTS_COPY == 0 && AMPK_WEIGHTS_MAP == 1 &&
                AMPK_BACKEND_AUTO == 0 && AMPK_BACKEND_CPU == 1 && AMPK_BACKEND_METAL_PREFERRED == 2 &&
                AMPK_BACKEND_METAL_REQUIRED == 3 && AMPK_METAL_POLICY_ANY == 0 && AMPK_METAL_POLICY_STRICT_ONLY == 1 &&
