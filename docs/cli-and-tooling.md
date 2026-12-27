@@ -70,7 +70,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 
 - **`make all`:**
   - Builds `build/alien-compiler` (**Stage-2 == Stage-3 fixed point**: Stage 1 via C Stage-0 VM, Stage 2 via Stage 1, Stage 3 via Stage 2; Stage 2 and Stage 3 are byte-identical).
-  - Builds all 17 native tools (`build/alien*`) and incrementally re-renders changed curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into [`docs/rendered/`](rendered/README.md) (pass `NO_RENDER=1` to skip rendering).
+  - Builds all 18 native tools (`build/alien*`) and incrementally re-renders changed curated showcase examples (`examples/*.aln` and `examples/tutorial/*.aln`) into [`docs/rendered/`](rendered/README.md) (pass `NO_RENDER=1` to skip rendering).
 - **`make render-src` (`make render-examples`):** Incrementally re-renders the curated showcase examples
   (`examples/*.aln` and `examples/tutorial/*.aln`) into all 10 syntaxes (starting with `alien-h`) under
   [`docs/rendered/`](rendered/README.md) via
@@ -109,7 +109,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   facts, and every parallelism-dependent alias (single-threaded locks, interner, soft constant freeze,
   futures, pool chunk entries) is selected at link time from the live units' relocations, failing closed if
   the final live set needs a family the selection did not see.
-- **`make tools`:** Builds all 17 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`.
+- **`make tools`:** Builds all 18 self-hosted native tools: `alien`, `alien-link`, `alien-eval`, `alien-air-eval`, `alien-opt`, `alien-test`, `alien-lean`, `alien-verify`, `alien-render`, `alien-fuzz`, `alien-ir-verify`, `alien-tv`, `alien-fmt`, `alien-run`, `alien-runner`, `alien-mvc`, `alien-pkg`, `alien-surface`.
 - **`make assemble`:** Re-assembles `build/xa_compiler_all.aln` from the 273 modules in `COMPILER_MODULES` (`253` core + `20` ACR; `~14 ms`). Run after editing any compiler module.
 - **`make test`:** Builds `all`, then runs all 24 phases of `alien-test` (zero Python) plus `test-lib` ([`lib/`](../lib/)), tool self-tests (`alien-opt`, `alien-render`, `alien-ir-verify`, `alien-lean`, `alien-run`, `alien-runner`, `alien-fuzz`), and AIR/runtime/backend self-tests via `build/alien-runner`. Auto-generates `ALIEN_NODE_COOKIE` for TCP actor suites.
 - **`make test-quick`:** Runs the fast, offline-safe cross-pillar suite
@@ -2570,14 +2570,14 @@ Rendered Alien-H/Python/JS/TS/Rust/Go/Erlang/C++20/Swift/Kotlin (plus `compact`,
 - Function-level type/effect parameters `(def (name a b !e) ... !e)`, 3-arg `(fn (A ...) R eff)`, exact numeric types `int`/`num`, `trait` (`:super`, defaults) and concrete/parameterized `impl`, `(type ...)` aliases, inline modules, `par-let`/`future`/`pmap-vec`/`pfold`, `!caps`/`!dyn`/`!unique`, inline refinements, and contracts.
 
 - **Safe stdlib lookup helpers**:
-  - [`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L478), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L491), and [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L498) cover all 6 pure stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`; see [API Reference](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)).
+  - [`al_map_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L479), [`al_vec_get_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L492), and [`al_list_head_or`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L499) cover all 6 pure stdlib helpers (`map-get-or`, `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`; see [API Reference](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6)).
   - Match Alien's strict container/index type guards, preserve `nil` map values when a key is present, and support negative vector indices.
 
-- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L338) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1323))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
-- **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L511), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L520))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
-- **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L429))**: Preserves structural [`equal`](api-reference.md#predicates--equality) comparisons.
+- **Truthiness ([`al_truthy`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L339) / [`alTruthy`](../tools/render/xa_render_go_forms.aln#L1323))**: Only `nil` is falsy (`0`, `""`, and empty containers are truthy).
+- **Floored integer division ([`al_div`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L512), [`al_mod`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L521))**: `/` and `mod` match Alien's floored division semantics rather than host truncation.
+- **Structural equality ([`al_equal`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L430))**: Preserves structural [`equal`](api-reference.md#predicates--equality) comparisons.
 - **Negative indexing**: [`at`](api-reference.md#1-1-token-type-directed-polymorphic-operations) preserves negative-index access.
-- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L408))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
+- **61-bit fixnum wrap ([`al_wrap`](../tools/render/xa_render_py_js_ts_rust_expr.aln#L409))**: [`fx+`](api-reference.md#7-unchecked-61-bit-fixnum--bitwise-operations-16), `fx-`, `fx*`, and `fxshl` wrap at 61 bits.
 - **Closed unions, typed actors, typed `&rest`, multi-parameter traits, and structural records**:
   - **Unions & actors:** `(or T1 T2 ...)` renders as PEP 604 `T1 | T2` (Python), JSDoc alternatives, TS union, Rust `AlienVal<(T1, T2)>`, Erlang `-type`, or `any`/`AlVal` + `/* T1 | T2 */` comment (Go/C++20). `(pid M)` renders as `Pid[M]`/`Pid<M>`/`AlPid[M]`/`AlPid<M>` (erased to `pid()` in Erlang).
   - **Variadics, traits & records:** Typed `&rest (xs (list T))` uses native variadics (`*xs: T`, `...xs`,
@@ -2691,7 +2691,7 @@ build/alien-fmt --fold-discovered combined.aln > folded.aln
 
 ## 9. Standalone Toolchain Reference
 
-All 17 native tools are written in pure-by-default Alien, compile to zero-libc static ELF64 binaries, and live in `build/`.
+All 18 native tools are written in pure-by-default Alien, compile to zero-libc static ELF64 binaries, and live in `build/`.
 
 - **`alien`:**
   - **Source:** [`tools/xa_cli.aln`](../tools/xa_cli.aln)

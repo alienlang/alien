@@ -3206,7 +3206,7 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
-make all                                                               # Build self-hosted compiler + all 17 native tools
+make all                                                               # Build self-hosted compiler + all 18 native tools
 export PATH="$PWD/build:$PATH"                                         # Let the script launchers find alien-run
 make bench                                                             # Workloads 1-4 across 7 languages (writes bench/results.json + updates charts/docs)
 ./bench/acr/conc_bench/run_conc_bench.aln                              # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
