@@ -12,6 +12,7 @@
 (import touch.bc_emit :as bc)
 (import touch.aot_c11 :as aot)
 (import touch_aot_probe :as tp)
+(import sh :as sh)
 
 ;; n space-separated zero literals for fixed-size vector fixtures.
 (def- zeros ((n i64) (acc str)) -> str
@@ -120,24 +121,21 @@
     (if (= rc 0) (tp/run-labeled (cat label " run") (append wrap (list bin dir))) 1)))
 
 ;; Native -O2 run, trapping-UBSan run (clang) and a Valgrind run; missing tools print [SKIP].
-(def- run-all ((dir str)) -> i64 (!io !fs !exec)
+(def- run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((f0 (emit-all dir (fixtures) 0))
          (f1 (if (= f0 0) (build-run "r79 probe -O2" "cc" (list "-O2") nil dir (cat dir "/probe")) 1))
-         (f2 (cond ((not (= f0 0)) 1)
-                   ((tp/have? "clang")
-                    (build-run "r79 probe UBSan-trap" "clang"
+         (f2 (if (= f0 0)
+               (if-some (clang (sh/which "clang"))
+                    (build-run "r79 probe UBSan-trap" clang
                                (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") nil
-                               dir (cat dir "/probe-ubsan")))
-                   (t (progn (print "[SKIP] r79 probe UBSan-trap: clang not found") 0))))
-         (f3 (cond ((not (= f1 0)) 0)
-                   ((tp/have? "valgrind")
-                    (tp/run-labeled "r79 probe valgrind"
-                      (list "valgrind" "--error-exitcode=1" "--leak-check=full" "-q" (cat dir "/probe") dir)))
-                   (t (progn (print "[SKIP] r79 probe valgrind: valgrind not found") 0)))))
+                               dir (cat dir "/probe-ubsan"))
+                    (progn (print "[SKIP] r79 probe UBSan-trap: clang not found") 0))
+               1))
+         (f3 (if (= f1 0) (tp/run-valgrind "r79 probe valgrind" (cat dir "/probe") dir) 0)))
     (+ f0 (+ f1 (+ f2 f3)))))
 
 ;; CLI entrypoint. Usage: test_r79_aot_branch_work.aln SCRATCH_DIR (from the repository root).
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (if (not (= (len args) 1))
       (progn (print "usage: test_r79_aot_branch_work.aln SCRATCH_DIR") 2)

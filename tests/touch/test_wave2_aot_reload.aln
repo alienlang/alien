@@ -3,8 +3,8 @@
 ;;; Drives:
 ;;;   1. AOT C11 emission of counter/pulse/spacer + edge-case + inftail/fib
 ;;;      fixtures via touch.aot_c11 and AMBC v1 via touch.bc_emit.
-;;;   2. clang host + arm64-apple-ios17.0 + aarch64-linux-android29 compile
-;;;      of each generated AOT C11 module with -Wall -Wextra -Werror -O2.
+;;;   2. Host cc compile of each generated AOT C11 module, plus optional Clang
+;;;      cross-compiles of the counter for arm64-apple-ios17.0 and aarch64-linux-android29.
 ;;;   3. One aggregated C11 harness that verifies 3-way (VM == AOT) AMBP
 ;;;      byte-for-byte parity, metered release-AOT fuel/stack traps, and
 ;;;      mutual-HMAC hot-reload authentication (AM_OK + host_mac + replay +
@@ -17,6 +17,7 @@
 (import touch.dev_server :as ds)
 (import touch.proto_ids :as p)
 (import result :as res)
+(import sh :as sh)
 
 ;; Emit one line of diagnostic output.
 (def- diag ((label str) (ok bool)) -> i64 !io
@@ -281,19 +282,6 @@
                                                (append leaf-os (list "-o" bin))))))))
     (if (= rc0 0) (tp/shell argv) rc0)))
 
-;; Cross-compile one AOT C module only (no linking) to verify portable code.
-(def- cross-compile ((target str) (extra-flags (list str)) (c-path str) (o-path str))
-  -> i64 (!exec !io)
-  (let* ((clang-inc (tp/clang-resource-include))
-         (base (list "clang" (cat "--target=" target)
-                     "-nostdinc" "-ffreestanding"
-                     "-isystem" clang-inc
-                     "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                     "-DALIEN_TOUCH_RELEASE"
-                     "-Iext/touch/core"))
-         (argv (append base (append extra-flags (list "-c" c-path "-o" o-path)))))
-    (tp/shell argv)))
-
 ;; Run the compiled harness and assert it prints HARNESS_ALL_PASS on stdout.
 (def- run-harness ((bin str) (dir str)) -> i64 (!exec !io)
   (let* ((r (sys-exec (list bin dir) ""))
@@ -335,14 +323,6 @@
               (print out) 1))
       (t 0))))
 
-;; Check for valgrind binary and run harness under it if available.
-(def- run-under-valgrind ((bin str) (dir str)) -> i64 (!exec !io)
-  (let* ((probe (sys-exec (list "sh" "-c" "command -v valgrind >/dev/null") ""))
-         (rc (car probe)))
-    (if (not (= rc 0))
-      (progn (print "[SKIP] valgrind: not found") 0)
-      (tp/shell (list "valgrind" "--error-exitcode=1" "--leak-check=full" "-q" bin dir)))))
-
 ;; --- Orchestration ---
 
 ;; Full orchestration: emit every AMBC/AOT fixture, cross-compile a
@@ -350,7 +330,7 @@
 ;; packet, compile and run the DEV harness (with reload_v2) under valgrind,
 ;; then compile the RELEASE harness and audit it for excluded hot-reload
 ;; symbols. Returns the aggregated failure count (0 == all PASS).
-(def- run-all ((dir str)) -> i64 (!io !fs !exec)
+(def- run-all ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((fails 0)
          (_ (print "=== Wave 2 AOT test runner ==="))
          (rc-emit (emit-all-fixtures dir))
@@ -371,8 +351,7 @@
          (fails (+ fails (diag "compile-harness-dev" (= rc-dev 0))))
          (rc-run (if (= rc-dev 0) (run-harness dev-bin dir) 1))
          (fails (+ fails (diag "run-harness-dev" (= rc-run 0))))
-         (rc-vg (if (= rc-dev 0) (run-under-valgrind dev-bin dir) 0))
-         (fails (+ fails (diag "harness-under-valgrind" (= rc-vg 0))))
+         (fails (+ fails (if (= rc-dev 0) (tp/run-valgrind "harness-under-valgrind" dev-bin dir) 0)))
          ;; Build the RELEASE-mode harness and audit symbols.
          (rel-bin (cat dir "/harness_release"))
          (rc-rel (compile-harness "cc" dir rel-bin t))
@@ -381,7 +360,7 @@
          (fails (+ fails (diag "audit-release-symbols" (= rc-aud 0)))))
     fails))
 
-;; Compile each AOT C module standalone with host clang to catch warnings.
+;; Compile each AOT C module standalone with host cc to catch warnings.
 (def- check-each-aot-compiles ((dir str) (labels (list str)) (fails i64)) -> i64 (!io !exec !fs)
   (if (null labels)
     fails
@@ -395,19 +374,35 @@
            (fails1 (+ fails (diag (cat "host-compile-" label) (= rc 0)))))
       (check-each-aot-compiles dir (cdr labels) fails1))))
 
-;; Cross-compile a representative AOT C module for both mobile targets.
-(def- cross-compile-check ((dir str)) -> i64 (!exec !io)
-  (let* ((counter-c (cat dir "/app_counter.c"))
-         (ios-o (cat dir "/app_counter.ios.o"))
-         (and-o (cat dir "/app_counter.android.o"))
-         (ios-rc (cross-compile "arm64-apple-ios17.0" nil counter-c ios-o))
-         (and-rc (cross-compile "aarch64-linux-android29" (list "-fPIC") counter-c and-o))
-         (f1 (diag "cross-compile-ios-arm64" (= ios-rc 0)))
-         (f2 (diag "cross-compile-android-aarch64" (= and-rc 0))))
-    (+ f1 f2)))
+;; Probe target support with an empty translation unit. The freestanding build
+;; uses Clang's builtin headers and does not require a mobile SDK or linker.
+(def- cross-compile ((clang (? str)) (label str) (target str) (extra (list str)) (src str) (obj str))
+  -> i64 (!exec !io)
+  (if (null clang)
+    (progn (print (cat "[SKIP] " label ": clang not found")) 0)
+    (let* ((base (append (list clang (cat "--target=" target) "-ffreestanding" "-nostdlibinc"
+                               "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
+                               "-Iext/touch/core") extra))
+           (probe (sh/exec-cmd (append base (list "-x" "c" "-c" "-" "-o" "/dev/null")) ""))
+           (err (at probe 2)))
+      (cond
+        ((= (at probe 0) 0) (tp/run-labeled label (append base (list "-c" src "-o" obj))))
+        ((contains-substr? err "No available targets are compatible with triple")
+         (progn (print (cat "[SKIP] " label ": clang has no backend for " target)) 0))
+        (t (progn (print-err (cat (at probe 1) err))
+                  (diag (cat label " target probe") nil)))))))
+
+;; Check the generated counter on both mobile targets, including Android PIC.
+(def- cross-compile-check ((dir str)) -> i64 (!exec !io !fs-ro)
+  (let ((clang (sh/which "clang"))
+        (src (cat dir "/app_counter.c")))
+    (+ (cross-compile clang "cross-compile-ios-arm64" "arm64-apple-ios17.0" nil
+           src (cat dir "/app_counter.ios.o"))
+       (cross-compile clang "cross-compile-android-aarch64" "aarch64-linux-android29" (list "-fPIC")
+           src (cat dir "/app_counter.android.o")))))
 
 ;; CLI entrypoint. Usage: test_wave2_aot_reload.aln SCRATCH_DIR
-(def xa-cli-main () -> i64 (!io !fs !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let ((args (cdr (sys-argv))))
     (if (not (= (len args) 1))
       (progn (print "usage: test_wave2_aot_reload.aln SCRATCH_DIR") 2)
