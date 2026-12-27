@@ -2,8 +2,8 @@
 (module posix_fault_engine
   (import adm_test_ffi :as tf)
   (import posix_fault_fixture :as fx)
-  (export Engine shell-open shell-close set-readonly db-open db-reject db-close db-destroy
-          create-db checkpoint generation mapped-count flushed-count write-row count-rows
+  (export Engine engine-shell engine-buf engine-n shell-open shell-close set-readonly db-open db-reject db-close db-destroy
+          create-db create-db-in checkpoint generation mapped-count flushed-count write-row count-rows
           row-is row-absent make-seal free-seal set-min-generation)
 
   (extern-c c-shell-direct "adm_shell_create_direct" ((cfg c-ptr) (out c-ptr)) -> i32)
@@ -77,25 +77,29 @@
   ;; Destroy the edition through the engine so its file cleanup is also exercised.
   (def db-destroy ((e Engine) (name str)) -> i64 !ffi (c-db-destroy (engine-shell e) name))
 
-  ;; Encode the exact three-column FULL/POWER schema with the case's salt and budget.
-  (def- create-request ((tbl str) (budget i64) (salt str)) -> str !ffi
+  ;; Encode the exact three-column schema with the case's salt, budget and durability mode, for class POWER.
+  (def- create-request ((tbl str) (budget i64) (salt str) (mode i64)) -> str !ffi
     (let* (((b0 !strbuf) (tf/mv-list! (tf/mv-list! (tf/mv-list! (strbuf-new 512) 9) 1) 7))
            ((b1 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-str! (tf/mv-int! (tf/mv-str! (tf/mv-int! b0 1) tbl) 1) "id") 0) 0))
            ((cols0 !strbuf) (tf/mv-list! b1 3))
            ((cols1 !strbuf) (tf/mv-col-def! cols0 1 "id" 0 nil nil 0))
            ((cols2 !strbuf) (tf/mv-col-def! cols1 2 "title" 3 nil nil 0))
            ((cols3 !strbuf) (tf/mv-col-def! cols2 3 "rank" 0 nil nil 0))
-           ((b2 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! cols3 1) 2) 2))
+           ((b2 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! cols3 1) mode) 2))
            ((b3 !strbuf) (tf/mv-int! (tf/mv-int! (tf/mv-int! b2 budget) 0) 1)))
       (tf/finish-admq 1 (strbuf-to-str (tf/mv-int! (tf/mv-bytes! b3 salt) 1)))))
 
-  ;; Send the same create request to the sealed or unsealed native API.
+  ;; Create a FULL database.
   (def create-db ((e Engine) (name str) (tbl str) (budget i64) (salt str) (seal int)) -> bool (!io !ffi)
-    (let* ((req (create-request tbl budget salt)) (p (tf/xalloc-bytes req)))
+    (create-db-in e name tbl budget salt seal 2))
+
+  ;; Send the same create request to the sealed or unsealed native API, for durability mode 1 (NORMAL) or 2 (FULL).
+  (def create-db-in ((e Engine) (name str) (tbl str) (budget i64) (salt str) (seal int) (mode i64)) -> bool (!io !ffi)
+    (let* ((req (create-request tbl budget salt mode)) (p (tf/xalloc-bytes req)))
       (if (= p 0) nil
         (let ((rc (if (= seal 0)
-                    (c-db-create (engine-shell e) name 2 budget p (len req) (engine-buf e) 4194304 (engine-n e))
-                    (c-db-create-sealed (engine-shell e) name 2 budget seal p (len req) (engine-buf e) 4194304 (engine-n e)))))
+                    (c-db-create (engine-shell e) name mode budget p (len req) (engine-buf e) 4194304 (engine-n e))
+                    (c-db-create-sealed (engine-shell e) name mode budget seal p (len req) (engine-buf e) 4194304 (engine-n e)))))
           (tf/xfree p) (fx= rc 0)))))
 
   ;; Run checkpoint while retaining the native status for the assertion.

@@ -1,0 +1,439 @@
+#!/usr/bin/env alien-run
+;;; Worker crashes and power cuts of the Web host on simulated OPFS files, which keep the bytes of the last flush apart
+;;; from the bytes written since. A first session creates rows, flushes some, checkpoints and closes. The suite copies the
+;;; files before every write, flush and removal. From every copy, or every 2nd, 5th or 7th one in some configurations, a
+;;; second session goes on as after a killed Worker: it opens, writes and closes. At each copy of that session the power goes
+;;; off. Then the flushed bytes are left, and every choice of the other files whole or one of them in part. A third open must
+;;; succeed and show every row that was flushed, or that an open for writing had shown. The order is checked too: when a slot
+;;; is written, the other slot is flushed and every log and segment that was flushed before or is new. When the slot is
+;;; flushed, so is every file that it names. The writes that create a database are checked for their order only. An open for
+;;; writing whose flush fails must stop, or fall back to reading when it may. Not covered: the local profile, lost directory entries, and search or vector
+;;; structures. OPFS makes no promise about power cuts, so this shows the order of the host and not what a browser does.
+;;; Usage:
+;;;   [NODE_BIN=/path/to/bun] build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_power_suite.aln <wasm-dir>
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import web_sdk_plan :as w)
+(import web_sdk_common_plan :as common)
+
+;; Locate the Alien checkout root from a directory inside it.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/web/wasm_bridge.mjs")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Copies of the simulated files. copyDir(dir, power) keeps both byte arrays of every file after a killed Worker, and only
+;; the flushed one after a power cut. watch(opfs, snaps, told) adds a copy before every write, flush and removal, with what
+;; the app was told so far, and notes the first broken order in told.why.
+(def- files-part () -> (list any)
+  '(
+    (bind "copyDir"
+      (callback ("dir" "power")
+        ( (bind "to" (new (ref "MockDirNode") (field (ref "dir") "name")))
+          (each (items "k" "n") (field (ref "dir") "children")
+            ( (call (field (field (ref "to") "children") "set") (ref "k")
+                (choose (same (field (ref "n") "kind") "directory") (call (ref "copyDir") (ref "n") (ref "power"))
+                  (object (entry "kind" "file") (entry "name" (ref "k")) (entry "openHandle" (false))
+                    (entry "durable" (call (field (field (ref "n") "durable") "slice")))
+                    (entry "pending"
+                      (call (field (choose (ref "power") (field (ref "n") "durable") (field (ref "n") "pending")) "slice"))))))))
+          (return (ref "to")))))
+    (bind "opfsOf"
+      (callback ("root") ((bind "o" (call (ref "mkOpfs"))) (set (field (ref "o") "root") (ref "root")) (return (ref "o")))))
+    (bind "sameBytes"
+      (callback ("n")
+        ((return (same (call (field (field (ref "Buffer") "compare") "call") (null) (field (ref "n") "pending") (field (ref "n") "durable")) 0)))))
+    (bind "checkOrder"
+      (callback ("o" "full" "name" "names" "told")
+        ( (bind "dir" (call (field (ref "o") "getNode") (call (field (ref "full") "slice") 0 (neg (add (field (ref "name") "length") 1)))))
+          (bind "bytes" (call (field (ref "Buffer") "from") (field (call (field (field (ref "dir") "children") "get") (ref "name")) "pending")))
+          (each (items "k" "n") (field (ref "dir") "children")
+            ( (branch
+                (and
+                  (and (different (ref "k") (ref "name")) (not (call (ref "sameBytes") (ref "n"))))
+                  (or (or (and (ref "names") (call (field (ref "bytes") "includes") (ref "k"))) (call (field (ref "k") "startsWith") "manifest."))
+                    (and (call (field (pattern "^(log|seg|reg)-" "") "test") (ref "k"))
+                      (or (lt 0 (field (field (ref "n") "durable") "length")) (not (call (field (field (ref "o") "old") "has") (ref "k")))))))
+                ((set (field (ref "told") "why") (interpolate (ref "name") " goes ahead of " (ref "k"))))
+                ()))))))
+    ;; Note the first broken order while a database is created: genesis and the first log are flushed before a slot is
+    ;; written, and these and the slot before the record that completes the creation.
+    (bind "watchCreation"
+      (callback ("o" "told")
+        ( (set (field (ref "o") "guard")
+            (callback ("m" "full" "name")
+              ( (branch (and (same (ref "m") (field (ref "o") "failWrite")) (call (field (pattern "^(manifest\\.|\\.created$)" "") "test") (ref "name")))
+                  ( (bind "dir" (call (field (ref "o") "getNode") (call (field (ref "full") "slice") 0 (neg (add (field (ref "name") "length") 1)))))
+                    (each "k" (choose (same (ref "name") ".created") (array "genesis.adms" "log-1.adml" "manifest.0") (array "genesis.adms" "log-1.adml"))
+                      ( (bind "n" (call (field (field (ref "dir") "children") "get") (ref "k")))
+                        (branch (and (ref "n") (call (ref "sameBytes") (ref "n"))) ()
+                          ((set (field (ref "told") "why") (interpolate (ref "name") " goes ahead of " (ref "k"))))))))
+                  ())))))))
+    ;; Files that are not flushed, names of all files, and what a half finished write leaves of file n.
+    (bind "dirtyOf"
+      (callback ("dir" "acc")
+        ( (each (items "k" "n") (field (ref "dir") "children")
+            ( (branch (same (field (ref "n") "kind") "directory") ((call (ref "dirtyOf") (ref "n") (ref "acc")))
+                ((branch (call (ref "sameBytes") (ref "n")) () ((call (field (ref "acc") "push") (ref "n"))))))))
+          (return (ref "acc")))))
+    (bind "namesOf"
+      (callback ("dir" "acc")
+        ( (each (items "k" "n") (field (ref "dir") "children")
+            ((branch (same (field (ref "n") "kind") "directory") ((call (ref "namesOf") (ref "n") (ref "acc"))) ((call (field (ref "acc") "add") (ref "k"))))))
+          (return (ref "acc")))))
+    (bind "half"
+      (callback ("n")
+        ( (bind "p" (field (ref "n") "pending")) (bind "d" (field (ref "n") "durable")) (bind "out" (new (ref "Uint8Array") (field (ref "p") "length")))
+          (bind "from" (choose (lt (field (ref "d") "length") (field (ref "p") "length")) (field (ref "d") "length") 0))
+          (call (field (ref "out") "set") (call (field (ref "d") "subarray") 0 (field (ref "p") "length")))
+          (call (field (ref "out") "set")
+            (call (field (ref "p") "subarray") 0
+              (choose (call (field (field (ref "n") "name") "startsWith") "manifest.") 130 (add (ref "from") (ushr (sub (field (ref "p") "length") (ref "from")) 1)))))
+          (return (ref "out")))))
+    (bind "leftovers"
+      (callback ("root")
+        ( (bind "all" (field (call (ref "dirtyOf") (ref "root") (array)) "length")) (bind "k" (call (field (ref "Math") "min") (ref "all") 5)) (bind "out" (array))
+          (count ((bind "n" 0)) (lt (ref "n") (shl 1 (ref "k"))) (post-increment (ref "n"))
+            ( (bind "c" (call (ref "copyDir") (ref "root") (false))) (bind "ds" (call (ref "dirtyOf") (ref "c") (array)))
+              (count ((bind "j" 0)) (lt (ref "j") (ref "k")) (post-increment (ref "j"))
+                ((branch (band (ushr (ref "n") (ref "j")) 1) ((set (field (field (ref "ds") (ref "j")) "durable") (call (field (field (field (ref "ds") (ref "j")) "pending") "slice")))) ())))
+              (call (field (ref "out") "push") (ref "c"))))
+          (count ((bind "j" 0)) (lt (ref "j") (ref "all")) (post-increment (ref "j"))
+            ( (bind "c" (call (ref "copyDir") (ref "root") (false))) (bind "f" (field (call (ref "dirtyOf") (ref "c") (array)) (ref "j")))
+              (set (field (ref "f") "durable") (call (ref "half") (ref "f"))) (call (field (ref "out") "push") (ref "c"))))
+          (return (ref "out")))))
+    (bind "copyTold"
+      (callback ("t")
+        ( (return
+            (object (entry "why" "") (entry "gen" (field (ref "t") "gen"))
+              (entry "wrote" (new (ref "Set") (field (ref "t") "wrote"))) (entry "safe" (new (ref "Set") (field (ref "t") "safe"))))))))
+    (bind "watch"
+      (callback ("o" "snaps" "told")
+        ( (set (field (ref "o") "old") (call (ref "namesOf") (field (ref "o") "root") (new (ref "Set"))))
+          (set (field (ref "o") "guard")
+            (callback ("m" "full" "name")
+              ( (bind "write" (same (ref "m") (field (ref "o") "failWrite")))
+                (bind "flush" (same (ref "m") (field (ref "o") "failFlush")))
+                (branch (or (or (ref "write") (ref "flush")) (same (ref "m") (field (ref "o") "failRemove")))
+                  ( (call (field (ref "snaps") "push")
+                      (object (entry "at" (interpolate (choose (ref "flush") "flush " "") (ref "name"))) (entry "root" (call (ref "copyDir") (field (ref "o") "root") (false))) (entry "told" (call (ref "copyTold") (ref "told")))))
+                    (branch (and (or (ref "write") (ref "flush")) (call (field (ref "name") "startsWith") "manifest."))
+                      ((call (ref "checkOrder") (ref "o") (ref "full") (ref "name") (ref "flush") (ref "told"))) ()))
+                  ())))))))))
+
+;; One database: cfg names the profile module, durability and seal. title(i) is the text of row i.
+(def- sessions-part () -> (list any)
+  '(
+    ;; Every host has other random numbers, as a real one: a log salt must not repeat.
+    (bind "seeds" (object (entry "next" 77) (entry "cuts" 0)))
+    (bind "hostOn"
+      (callback ("o" "cfg")
+        ( (set (field (ref "seeds") "next") (add (field (ref "seeds") "next") 1))
+          (return (call (ref "mkHost") (ref "o") (field (ref "seeds") "next") (object (entry (field (ref "cfg") "profile") (field (ref "cfg") "mod")))
+                    (object (entry "reqBufBytes" 262144) (entry "respBufBytes" 262144)))))))
+    ;; With `optional` the open may fall back to reading.
+    (bind "openOn"
+      (async-callback ("h" "cfg" "gen" "optional")
+        ( (bind "seal" (choose (field (ref "cfg") "seal")
+                         (object (entry "seal" (object (spread (field (ref "cfg") "seal")) (entry "minGeneration" (ref "gen")))) (entry "sealWasmBytes" (ref "sealWasmBytes")))
+                         (object)))
+          (return (await (call (field (ref "h") "open") (object (entry "name" "Power") (entry "profile" (field (ref "cfg") "profile")) (entry "requireWritable" (not (ref "optional"))) (spread (ref "seal")))))))))
+    (bind "note" (callback ("i") ((return (object (entry "kind" "insert") (entry "tableId" (big "1"))
+      (entry "row" (object (entry "pk" (call (ref "BigInt") (ref "i")))
+        (entry "values" (array (call (ref "BigInt") (ref "i")) (interpolate "row-" (ref "i")) (call (ref "BigInt") (ref "i")))))))))))
+    (bind "rowOf" (async-callback ("h" "id" "i") ((return (await (call (field (ref "h") "get") (ref "id") (big "1") (call (ref "BigInt") (ref "i"))))))))
+    (bind "rowGood" (callback ("r" "i") ((return (call (ref "rowEq") (ref "r") (call (ref "BigInt") (ref "i")) (interpolate "row-" (ref "i")) (call (ref "BigInt") (ref "i")))))))
+    (bind "keep" (callback ("told") ((each "i" (field (ref "told") "wrote") ((call (field (field (ref "told") "safe") "add") (ref "i")))))))
+    (bind "session"
+      (async-callback ("o" "cfg" "told" "steps")
+        ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+          (bind "db" (await (call (ref "openOn") (ref "h") (ref "cfg") (field (ref "told") "gen"))))
+          (count ((bind "i" 1)) (lt (ref "i") 9) (post-increment (ref "i"))
+            ( (bind "r" (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))))
+              (branch (call (ref "rowGood") (ref "r") (ref "i"))
+                ((call (field (field (ref "told") "wrote") "add") (ref "i")) (call (field (field (ref "told") "safe") "add") (ref "i")))
+                ((branch (call (field (field (ref "told") "wrote") "has") (ref "i")) ((set (field (ref "told") "why") (interpolate "the crash lost row " (ref "i")))) ())))))
+          (set (field (ref "told") "gen") (field (ref "db") "manifestGeneration"))
+          (each "s" (ref "steps")
+            ( (branch (same (ref "s") "flush") ((await (call (field (ref "h") "flush") (field (ref "db") "dbId"))) (call (ref "keep") (ref "told")))
+                ( (branch (same (ref "s") "ckpt")
+                    ( (bind "c" (await (call (field (ref "h") "maintainCheckpoint") (field (ref "db") "dbId"))))
+                      (set (field (ref "told") "gen") (field (ref "c") "manifestGeneration")) (call (ref "keep") (ref "told")))
+                    ( (await (call (field (ref "h") "write") (field (ref "db") "dbId") (array (call (ref "note") (ref "s")))))
+                      (call (field (field (ref "told") "wrote") "add") (ref "s"))
+                      (branch (same (field (ref "cfg") "mode") "full") ((call (ref "keep") (ref "told"))) ())))))))
+          (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+          (call (ref "keep") (ref "told")))))
+    ;; Check everything that a power cut can leave of root; the first broken rule, or "".
+    (bind "afterPower"
+      (async-callback ("root" "cfg" "told")
+        ( (bind "why" "")
+          (each "c" (call (ref "leftovers") (ref "root"))
+            ( (branch (same (ref "why") "")
+                ((set (field (ref "seeds") "cuts") (add (field (ref "seeds") "cuts") 1)) (set (ref "why") (await (call (ref "afterOne") (ref "c") (ref "cfg") (ref "told"))))) ())))
+          (return (ref "why")))))
+    (bind "afterOne"
+      (async-callback ("root" "cfg" "told")
+        ( (bind "h" (call (ref "hostOn") (call (ref "opfsOf") (call (ref "copyDir") (ref "root") (true))) (ref "cfg")))
+          (bind "db" (null))
+          (attempt ((set (ref "db") (await (call (ref "openOn") (ref "h") (ref "cfg") (field (ref "told") "gen")))))
+            "e" ((return (interpolate "the database does not open: " (field (ref "e") "code")))) () "catch")
+          (bind "bad" "")
+          (count ((bind "i" 1)) (lt (ref "i") 9) (post-increment (ref "i"))
+            ( (bind "r" (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))))
+              (branch (same (ref "r") (null))
+                ((branch (call (field (field (ref "told") "safe") "has") (ref "i")) ((set (ref "bad") (interpolate "row " (ref "i") " is lost"))) ()))
+                ((branch (call (ref "rowGood") (ref "r") (ref "i")) () ((set (ref "bad") (interpolate "row " (ref "i") " is damaged"))))))))
+          (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+          (return (ref "bad")))))))
+
+;; Run one configuration. Every `stride`-th copy of the first session is a crash point. Returns the number of crashes, of
+;; power cuts, the most and fewest flushes of an old log or slot that an open made before it wrote a manifest, and `why`.
+(def- power-part () -> (list any)
+  '(
+    (bind "runPower"
+      (async-callback ("cfg" "stride")
+        ( (bind "o" (call (ref "mkOpfs")))
+          (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+          (call (ref "watchCreation") (ref "o") (ref "told"))
+          (await (call (ref "createOn") (ref "o") (ref "cfg")))
+          (bind "snaps" (array))
+          (call (ref "watch") (ref "o") (ref "snaps") (ref "told"))
+          (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2 "ckpt" 3 4 "flush" 5 "ckpt" 6)))
+          (bind "why" (field (ref "told") "why")) (bind "cuts" (field (ref "seeds") "cuts")) (bind "kills" 0) (bind "most" 0) (bind "least" 9)
+          (count ((bind "k" 0)) (and (lt (ref "k") (field (ref "snaps") "length")) (same (ref "why") "")) (set (ref "k") (add (ref "k") 1))
+            ( (bind "a" (field (ref "snaps") (ref "k")))
+              (set (ref "why") (await (call (ref "afterPower") (field (ref "a") "root") (ref "cfg") (field (ref "a") "told"))))
+              (branch (and (same (ref "why") "") (same (mod (ref "k") (ref "stride")) 0))
+                ( (set (ref "kills") (add (ref "kills") 1))
+                  (bind "o2" (call (ref "opfsOf") (field (ref "a") "root"))) (bind "snaps2" (array)) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+                  (call (ref "watch") (ref "o2") (ref "snaps2") (ref "told2"))
+                  (bind "inner" (field (ref "o2") "guard")) (bind "flushes" 0) (bind "opened" (false))
+                  (set (field (ref "o2") "guard")
+                    (callback ("m" "full" "name")
+                      ( (call (ref "inner") (ref "m") (ref "full") (ref "name"))
+                        (branch (not (ref "opened"))
+                          ( (branch (and (same (ref "m") (field (ref "o2") "failFlush")) (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "name")))
+                              ((set (ref "flushes") (add (ref "flushes") 1))) ())
+                            (branch (same (ref "m") (field (ref "o2") "failWrite")) ((branch (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "name")) ((set (ref "opened") (true))) ())) ()))
+                          ()))))
+                  (attempt ((await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (choose (band (ref "k") 1) (array 7 "flush" 8) (array "ckpt" 7)))))
+                    "e" ((set (ref "why") (interpolate "the second session fails: " (field (ref "e") "code") " " (field (ref "e") "message")))) () "catch")
+                  (branch (same (ref "why") "") ((set (ref "why") (field (ref "told2") "why"))) ())
+                  (set (ref "most") (call (field (ref "Math") "max") (ref "most") (ref "flushes")))
+                  (set (ref "least") (call (field (ref "Math") "min") (ref "least") (ref "flushes")))
+                  (each "b" (ref "snaps2")
+                    ( (branch (same (ref "why") "")
+                        ((set (ref "why") (await (call (ref "afterPower") (field (ref "b") "root") (ref "cfg") (field (ref "b") "told")))))
+                        ()))))
+                ())
+              (branch (same (ref "why") "") () ((set (ref "why") (interpolate "crash " (ref "k") ": " (ref "why")))))))
+          (return (object (entry "kills" (ref "kills")) (entry "cuts" (sub (field (ref "seeds") "cuts") (ref "cuts"))) (entry "most" (ref "most")) (entry "least" (ref "least")) (entry "why" (ref "why")))))))
+    (bind "key" (callback ("n") ((return (call (field (new (ref "Uint8Array") 32) "fill") (ref "n"))))))))
+
+;; An older build did not flush the logs that its open found. A session of it is killed at every operation, this build opens the
+;; files, and from its first write of a slot on the power goes off at every operation. Returns crashes, cuts and `why`.
+(def- update-part () -> (list any)
+  '(
+    (bind "createOn"
+      (async-callback ("o" "cfg")
+        ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+          (await (call (field (ref "h") "create")
+            (object (entry "name" "Power") (entry "tables" (ref "NOTES_SCHEMA")) (entry "profile" (field (ref "cfg") "profile")) (entry "durabilityMode" (field (ref "cfg") "mode"))
+              (spread (choose (field (ref "cfg") "seal") (object (entry "seal" (field (ref "cfg") "seal")) (entry "sealWasmBytes" (ref "sealWasmBytes"))) (object)))))))))
+    (bind "logsAsIn"
+      (callback ("dir" "from")
+        ( (each (items "k" "n") (field (ref "dir") "children")
+            ( (bind "f" (call (field (field (ref "from") "children") "get") (ref "k")))
+              (branch (ref "f")
+                ( (branch (same (field (ref "n") "kind") "directory") ((call (ref "logsAsIn") (ref "n") (ref "f")))
+                    ((branch (call (field (ref "k") "startsWith") "log-") ((set (field (ref "n") "durable") (call (field (field (ref "f") "durable") "slice")))) ()))))
+                ())))
+          (return (ref "dir")))))
+    (bind "runUpdate"
+      (async-callback ("cfg")
+        ( (bind "o" (call (ref "mkOpfs"))) (bind "s1" (array)) (bind "s2" (array)) (bind "why" "") (bind "kills" 0) (bind "cuts" (field (ref "seeds") "cuts"))
+          (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+          (await (call (ref "createOn") (ref "o") (ref "cfg")))
+          (call (ref "watch") (ref "o") (ref "s1") (ref "told"))
+          (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2)))
+          (bind "a" (call (field (ref "s1") "pop")))
+          (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "a") "root") (false)))) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+          (call (ref "watch") (ref "o2") (ref "s2") (ref "told2"))
+          (await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (array 7 "flush" 8)))
+          (each "b" (ref "s2")
+            ( (branch (same (ref "why") "")
+                ( (set (ref "kills") (add (ref "kills") 1))
+                  (bind "o3" (call (ref "opfsOf") (call (ref "logsAsIn") (field (ref "b") "root") (field (ref "a") "root")))) (bind "s3" (array))
+                  (bind "told3" (call (ref "copyTold") (field (ref "b") "told"))) (bind "from" (neg 1))
+                  (call (ref "watch") (ref "o3") (ref "s3") (ref "told3"))
+                  (bind "inner" (field (ref "o3") "guard"))
+                  (set (field (ref "o3") "guard")
+                    (callback ("m" "full" "name")
+                      ( (branch (and (lt (ref "from") 0) (and (same (ref "m") (field (ref "o3") "failWrite")) (call (field (ref "name") "startsWith") "manifest.")))
+                          ((set (ref "from") (field (ref "s3") "length"))) ())
+                        (call (ref "inner") (ref "m") (ref "full") (ref "name")))))
+                  (await (call (ref "session") (ref "o3") (ref "cfg") (ref "told3") (array 5)))
+                  (set (ref "why") (field (ref "told3") "why"))
+                  (each "c" (call (field (ref "s3") "slice") (ref "from"))
+                    ( (branch (same (ref "why") "")
+                        ((set (ref "why") (await (call (ref "afterPower") (field (ref "c") "root") (ref "cfg") (field (ref "c") "told")))))
+                        ()))))
+                ())))
+          (return (object (entry "kills" (ref "kills")) (entry "cuts" (sub (field (ref "seeds") "cuts") (ref "cuts"))) (entry "why" (ref "why")))))))))
+
+;; An open that cannot flush what it builds on changes no slot and no log: the slot that a killed open wrote, the log with the
+;; rows of a killed session, and that log and an older one after an older build. It fails with persist-failed when it must
+;; write, and is read-only with degraded durability when it need not. Later opens are read-only too, or fail with
+;; durability-unavailable. Every read-only one shows all written rows.
+(def- fail-part () -> (list any)
+  '(
+    (bind "slotsAndLogs"
+      (callback ("dir")
+        ( (bind "out" "")
+          (each (items "k" "n") (field (ref "dir") "children")
+            ( (branch (same (field (ref "n") "kind") "directory") ((set (ref "out") (add (ref "out") (call (ref "slotsAndLogs") (ref "n")))))
+                ( (branch (call (field (pattern "^(manifest\\.|log-)" "") "test") (ref "k"))
+                    ((set (ref "out") (interpolate (ref "out") (ref "k") ":" (call (field (call (field (ref "Buffer") "from") (field (ref "n") "pending")) "toString") "base64") ";"))) ())))))
+          (return (ref "out")))))
+    (bind "openResult"
+      (async-callback ("o" "cfg" "optional" "told")
+        ( (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg"))) (bind "db" (null))
+          (attempt ((set (ref "db") (await (call (ref "openOn") (ref "h") (ref "cfg") (big "0") (ref "optional")))))
+            "e" ((return (field (ref "e") "code"))) () "catch")
+          (bind "out" (choose (and (field (ref "db") "readOnly") (field (ref "db") "durabilityDegraded")) "read-only" "writable"))
+          (each "i" (field (ref "told") "wrote")
+            ( (branch (call (ref "rowGood") (await (call (ref "rowOf") (ref "h") (field (ref "db") "dbId") (ref "i"))) (ref "i")) ()
+                ((set (ref "out") (interpolate "no row " (ref "i")))))))
+          (await (call (field (ref "h") "close") (field (ref "db") "dbId")))
+          (return (ref "out")))))
+    (bind "stopsAs"
+      (async-callback ("root" "name" "cfg" "told" "optional")
+        ( (bind "o" (call (ref "opfsOf") (call (ref "copyDir") (ref "root") (false)))) (bind "was" (call (ref "slotsAndLogs") (field (ref "o") "root")))
+          (call (field (field (ref "o") "failFlush") "set") (ref "name") (call (ref "domErr") "IOError" "flush"))
+          (bind "first" (await (call (ref "openResult") (ref "o") (ref "cfg") (ref "optional") (ref "told"))))
+          (call (field (field (ref "o") "failFlush") "clear"))
+          (bind "reads" (await (call (ref "openResult") (ref "o") (ref "cfg") (true) (ref "told"))))
+          (bind "writes" (await (call (ref "openResult") (ref "o") (ref "cfg") (false) (ref "told"))))
+          (return
+            (and (and (same (ref "first") (choose (ref "optional") "read-only" "persist-failed")) (same (ref "reads") "read-only"))
+              (and (same (ref "writes") "durability-unavailable") (same (call (ref "slotsAndLogs") (field (ref "o") "root")) (ref "was"))))))))
+    (bind "openStops"
+      (async-callback ("root" "name" "cfg" "told")
+        ((return (and (await (call (ref "stopsAs") (ref "root") (ref "name") (ref "cfg") (ref "told") (false))) (await (call (ref "stopsAs") (ref "root") (ref "name") (ref "cfg") (ref "told") (true))))))))
+    (bind "runFails"
+      (async-callback ("cfg")
+        ( (bind "o" (call (ref "mkOpfs"))) (bind "s1" (array)) (bind "s2" (array)) (bind "bad" "")
+          (bind "told" (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))))
+          (await (call (ref "createOn") (ref "o") (ref "cfg")))
+          (call (ref "watch") (ref "o") (ref "s1") (ref "told"))
+          (await (call (ref "session") (ref "o") (ref "cfg") (ref "told") (array 1 "flush" 2)))
+          (bind "slots" (call (field (ref "s1") "filter") (callback ("s") ((return (call (field (field (ref "s") "at") "startsWith") "flush manifest."))))))
+          (bind "slot" (field (ref "slots") (sub (field (ref "slots") "length") 1)))
+          (bind "a" (field (ref "s1") (sub (field (ref "s1") "length") 1)))
+          (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "a") "root") (false)))) (bind "told2" (call (ref "copyTold") (field (ref "a") "told")))
+          (call (ref "watch") (ref "o2") (ref "s2") (ref "told2"))
+          (await (call (ref "session") (ref "o2") (ref "cfg") (ref "told2") (array 7)))
+          (bind "last" (field (ref "s2") (sub (field (ref "s2") "length") 1)))
+          (bind "b" (call (ref "logsAsIn") (field (ref "last") "root") (field (ref "a") "root")))
+          (branch (await (call (ref "openStops") (field (ref "slot") "root") (call (field (field (ref "slot") "at") "slice") 6) (ref "cfg") (field (ref "slot") "told"))) () ((set (ref "bad") "slot")))
+          (branch (await (call (ref "openStops") (field (ref "a") "root") "log-2.adml" (ref "cfg") (field (ref "a") "told"))) () ((set (ref "bad") "log")))
+          (branch (await (call (ref "openStops") (ref "b") "log-2.adml" (ref "cfg") (field (ref "last") "told"))) () ((set (ref "bad") "older log")))
+          (branch (await (call (ref "openStops") (ref "b") "log-3.adml" (ref "cfg") (field (ref "last") "told"))) () ((set (ref "bad") "newer log")))
+          (return (ref "bad")))))))
+
+;; A read-only open shows the row that a killed Worker left unflushed. It flushes nothing, and calls only the two rows
+;; flushed that its manifest calls durable.
+(def- read-only-part () -> (list any)
+  '(
+    (bind "runReadOnly"
+      (async-callback ("cfg")
+        ( (bind "o" (call (ref "mkOpfs")))
+          (await (call (ref "createOn") (ref "o") (ref "cfg")))
+          (await (call (ref "session") (ref "o") (ref "cfg") (object (entry "why" "") (entry "gen" (big "0")) (entry "wrote" (new (ref "Set"))) (entry "safe" (new (ref "Set")))) (array 1 2)))
+          (bind "h" (call (ref "hostOn") (ref "o") (ref "cfg")))
+          (bind "db" (await (call (ref "openOn") (ref "h") (ref "cfg") (big "0"))))
+          (await (call (field (ref "h") "write") (field (ref "db") "dbId") (array (call (ref "note") 3))))
+          (bind "s" (field (call (field (ref "h") "getDbInternalForTest") (field (ref "db") "dbId")) "session"))
+          (bind "o2" (call (ref "opfsOf") (call (ref "copyDir") (field (ref "o") "root") (false))))
+          (call (field (ref "o2") "putRawFile")
+            (interpolate (ref "OPFS_ROOT_DIR") "/" (field (ref "s") "encName") "/ed-" (field (ref "s") "edId") "/.write-failed")
+            (new (ref "Uint8Array") 1))
+          (bind "h2" (call (ref "hostOn") (ref "o2") (ref "cfg")))
+          (bind "ro" (await (call (field (ref "h2") "open") (object (entry "name" "Power") (entry "profile" "core")))))
+          (bind "r" (await (call (ref "rowOf") (ref "h2") (field (ref "ro") "dbId") 3)))
+          (bind "f" (await (call (field (ref "h2") "flush") (field (ref "ro") "dbId"))))
+          (return
+            (and (and (field (ref "ro") "readOnly") (call (ref "rowGood") (ref "r") 3))
+              (and (same (field (ref "f") "flushedLsn") (big "2")) (same (field (ref "o2") "flushCount") 0)))))))))
+(def- read-only-call () -> any
+  '(call (ref "runReadOnly") (object (entry "profile" "core") (entry "mod" (ref "coreWasmMod")) (entry "mode" "normal") (entry "seal" (null)))))
+;; True when the last result is true.
+(def- read-only-ok ((out (vec any))) -> bool !io
+  (or (eq (at out (fx- (len out) 1)) '__sjson_true)
+      (progn (print "  [FAIL] a read-only open flushes, or calls unflushed rows flushed") nil)))
+
+;; Name, profile module, durability, seal and stride of every configuration.
+(def- configs () -> (list (vec any))
+  (list (vec "core normal" "core" "coreWasmMod" "normal" nil 1) (vec "core full" "core" "coreWasmMod" "full" nil 2)
+        (vec "core sealed normal" "core" "coreWasmMod" "normal" t 1) (vec "search normal" "search" "searchWasmMod" "normal" nil 5)
+        (vec "full normal" "full" "fullWasmMod" "normal" nil 5) (vec "full sealed full" "full" "fullWasmMod" "full" t 7)))
+(def- config-object ((c (vec any))) -> any
+  `(object (entry "profile" ,(at c 1)) (entry "mod" (ref ,(at c 2))) (entry "mode" ,(at c 3))
+             (entry "seal" ,(if (at c 4) '(object (entry "dbId" (call (ref "key") 11)) (entry "dekAtRest" (call (ref "key") 22))) '(null)))))
+(def- calls ((cs (list (vec any)))) -> (list any)
+  (if (null cs) nil (cons `(call (ref "runPower") ,(config-object (car cs)) ,(at (car cs) 5)) (calls (cdr cs)))))
+;; The configurations with normal durability: only there does a log wait for its flush.
+(def- soft ((cs (list (vec any)))) -> (list (vec any))
+  (cond ((null cs) nil) ((equal (at (car cs) 3) "normal") (cons (car cs) (soft (cdr cs)))) (t (soft (cdr cs)))))
+(def- update-calls ((cs (list (vec any)))) -> (list any)
+  (if (null cs) nil (cons `(call (ref "runUpdate") ,(config-object (car cs))) (update-calls (cdr cs)))))
+;; A plain and a sealed configuration for the flushes that fail.
+(def- fail-configs () -> (list (vec any)) (list (car (configs)) (car (cdr (cdr (configs))))))
+(def- fail-calls ((cs (list (vec any)))) -> (list any)
+  (if (null cs) nil (cons `(call (ref "runFails") ,(config-object (car cs))) (fail-calls (cdr cs)))))
+;; True when every open stopped at its failing flush; the results start at i.
+(def- report-fails ((cs (list (vec any))) (out (vec any)) (i i64)) -> bool !io
+  (or (null cs)
+      (let* ((bad (at out i)) (ok (equal bad "")))
+        (print (cat (if ok "  [PASS] " "  [FAIL] ") (at (car cs) 0) ": an open stops at a flush that fails, or falls back to reading " (str bad)))
+        (let ((rest (report-fails (cdr cs) out (fx+ i 1)))) (and ok rest)))))
+;; Print the totals of the updates from result i on; true when none broke a rule.
+(def- report-updates ((cs (list (vec any))) (out (vec any)) (i i64)) -> bool !io
+  (if (null cs) t
+    (let* ((m (at out i)) (why (j/jget-str m "why" "no result")) (ok (and (equal why "") (fx> (get m "kills") 8) (fx> (get m "cuts") 40))))
+      (print (cat (if ok "  [PASS] " "  [FAIL] ") (at (car cs) 0) " after an older build: " (str (get m "kills")) " crashes, " (str (get m "cuts")) " power cuts " why))
+      (let ((rest (report-updates (cdr cs) out (fx+ i 1)))) (and ok rest)))))
+
+;; Print the totals of every configuration; true when none broke a rule and every open flushed exactly one old file.
+(def- report ((cs (list (vec any))) (out (vec any)) (i i64)) -> bool !io
+  (if (null cs) t
+    (let* ((m (at out i)) (why (j/jget-str m "why" "no result")) (one (and (fx= (get m "most") 1) (fx= (get m "least") 1))) (ok (and (equal why "") one)))
+      (print (cat (if ok "  [PASS] " "  [FAIL] ") (at (car cs) 0) ": " (str (get m "kills")) " crashes, " (str (get m "cuts")) " power cuts, "
+                  (str (get m "least")) " to " (str (get m "most")) " old files flushed per open " why))
+      (let ((rest (report (cdr cs) out (fx+ i 1)))) (and ok rest)))))
+
+;; Run every configuration in the host shim.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (args (cdr (sys-argv)))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (ev (sh/getenv "NODE_BIN"))
+         (js (if (or (null ev) (equal ev "")) (sh/which "node") ev)))
+    (if (or (null root) (null args) (null js))
+      (progn (print-err "Usage: web_sdk_power_suite.aln <wasm-dir>, with node") 1)
+      (let* ((plan (w/batch (w/concat-parts (list (common/common) (files-part) (sessions-part) (update-part) (fail-part) (power-part) (read-only-part)))
+                            (append (calls (configs)) (append (update-calls (soft (configs))) (append (fail-calls (fail-configs)) (list (read-only-call)))))))
+             (res (sh/exec-env (list (cons "DBM_WEB_SDK_TIMEOUT_MS" "240000")) (list js (sh/path-join root "tests/db_mobile/web_sdk_shim.mjs") (car args)) plan))
+             (dec (if (fx= (at res 0) 0) (j/decode (at res 1)) (cons 'err nil))))
+        (cond
+          ((not (and (eq (car dec) 'ok) (vecp (cdr dec))))
+           (progn (print-err (cat "[FAIL] web_sdk_power_suite.aln: " (at res 2))) 1))
+          ((and (report (configs) (cdr dec) 0) (report-updates (soft (configs)) (cdr dec) (len (configs)))
+                (report-fails (fail-configs) (cdr dec) (fx+ (len (configs)) (len (soft (configs))))) (read-only-ok (cdr dec)))
+           (progn (print "[PASS] web_sdk_power_suite.aln") 0))
+          (t 1))))))

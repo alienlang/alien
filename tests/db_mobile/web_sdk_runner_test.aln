@@ -2,7 +2,7 @@
 ;;; tests/db_mobile/web_sdk_runner_test.aln -- Live Node Wasm32 + OPFS SDK conformance test runner
 ;;; Compiles profile_core.wasm, profile_search.wasm, and profile_full.wasm into a temp directory using the
 ;;; shipped Web flags and runs `build/alien-run --lib-dir lib tests/db_mobile/web_sdk/web_sdk_suite.aln <wasm-dir>`,
-;;; then web_sdk_key_wipe_suite.aln the same way.
+;;; then web_sdk_key_wipe_suite.aln and web_sdk_power_suite.aln the same way.
 ;;; Prints [SKIP] and 0 when `node` is unavailable or DB_MOBILE_NO_WASM=1; prints 0 on pass, 1 on fail.
 
 (import sh :as sh)
@@ -38,10 +38,11 @@
       0
       (progn (print-err (cat "[FAIL] web_sdk_runner_test: " label " " suite " failed")) 1))))
 
-;; Run the SDK conformance suite, then the seal key wipe suite, stopping at the first failure.
+;; Run the SDK conformance suite, the seal key wipe suite and the power cut suite, stopping at the first failure.
 (def- run-web-sdk-suites ((root str) (rt str) (label str) (wd str)) -> i64 (!io !exec !try)
   (let ((rc (run-web-sdk-suite root rt label wd "web_sdk_suite.aln")))
-    (if (fx= rc 0) (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln") rc)))
+    (if (fx= rc 0) (let ((rc2 (run-web-sdk-suite root rt label wd "web_sdk_key_wipe_suite.aln")))
+                   (if (fx= rc2 0) (run-web-sdk-suite root rt label wd "web_sdk_power_suite.aln") rc2)) rc)))
 
 ;; Probe for a trusted system Bun binary (JavaScriptCore engine) via sys-which only.
 (def- find-bun () -> (? str) (!fs-ro !exec)

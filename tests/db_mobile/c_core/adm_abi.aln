@@ -50,8 +50,8 @@
        ("direct_caller_mode" (83245 nil nil) 1) ("seal_ops.segment_open" (83336 nil nil) 8) ("seal_ops.log_unseal" (83376 nil nil) 8)
        ("owner_tid" (83408 nil nil) 8) ("r1_load_ext" (83464 nil nil) 8) ("r1_ckpt_attach_ext" (83472 nil nil) 8)
        ("thread_running" (84441 nil nil) 1) ("trapped" (84443 nil nil) 1))
-      ("AdmDbHandle" (5992 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("seal_kr" (5024 nil nil) 8)
-       ("mapped_segs" (5872 nil nil) 8) ("mapped_seg_count" (5884 nil nil) 4))
+      ("AdmDbHandle" (6000 nil nil) ("shell" (0 nil nil) 8) ("store_h" (8 nil nil) 4736) ("seal_kr" (5032 nil nil) 8)
+       ("mapped_segs" (5880 nil nil) 8) ("mapped_seg_count" (5892 nil nil) 4))
       ("AdmMappedSegEntry" 224 ("name" 1 96) ("slot_tok" 216 8))))
 
   ;; The constants among them.

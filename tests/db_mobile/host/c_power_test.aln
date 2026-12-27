@@ -1,0 +1,94 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/host/c_power_test.aln -- Builds the real C core with every engine profile and the seal, and runs
+;;; c_power_suite.aln on it: process crashes and power cuts at every storage operation, unsealed and sealed. The file
+;;; system calls of the core are renamed to the exports of the suite, which keep a journal of them.
+;;; Needs Linux on x86-64 and a C compiler; prints [SKIP] without them.
+
+(import sh :as sh)
+(import str :as s)
+
+;; The calls that the suite performs and records for the core.
+(def- calls () -> (list str) (list "openat" "pwrite" "ftruncate" "fsync" "fdatasync" "unlinkat" "mkdirat"))
+;; Alien-S modules of the core.
+(def- leaves () -> (list str)
+  (list "lib/db_mobile/adm_core_leaf_s.aln" "lib/db_mobile/adm_store_leaf_s.aln" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "ext/db_mobile/core/adm_core_s.aln"))
+;; Engine profiles.
+(def- profiles () -> (list str) (list "local" "core" "search" "full"))
+
+;; Locate the Alien checkout root from a directory inside it.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_core.c")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run a command; a failure is printed with its label.
+(def- run-ok ((label str) (cmd (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd cmd "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] c_power_test " label ": " (at r 1) (at r 2))) nil))))
+;; Compile an Alien source to an object in wd with extra flags.
+(def- alien-obj ((root str) (wd str) (src str) (obj str) (flags (list str))) -> bool (!io !exec)
+  (run-ok (cat obj " compile")
+    (append (list (sh/path-join root "build/alien") "--target" "x86-64-linux")
+            (append flags (list "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd obj))))))
+(def- lib-flags ((root str) (more (list str))) -> (list str)
+  (append (list "--strict-types" "--strict-c-abi" "--lib" "--lib-dir" (sh/path-join root "lib")) more))
+(def- leaf-objs ((root str) (wd str) (xs (list str))) -> bool (!io !exec)
+  (or (null xs)
+      (and (alien-obj root wd (car xs) (cat (sh/basename (car xs)) ".o") (list "--alien-s" "--hidden" "-O2")) (leaf-objs root wd (cdr xs)))))
+;; Compile a C source, for the core itself with the renamed calls.
+(def- c-obj ((root str) (wd str) (cc str) (src str) (renames (list str))) -> bool (!io !exec)
+  (run-ok (cat src " compile")
+    (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" (sh/path-join root "ext/db_mobile/core"))
+                  "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL")
+            (append renames (list "-c" (sh/path-join root src) "-o" (sh/path-join wd (cat (sh/basename src) ".o")))))))
+(def- renames ((xs (list str))) -> (list str) (if (null xs) nil (cons (cat "-D" (car xs) "=pw_" (car xs)) (renames (cdr xs)))))
+
+;; Every object that the four programs share.
+(def- shared-objs ((root str) (wd str) (cc str)) -> bool (!io !exec)
+  (and (leaf-objs root wd (leaves))
+       (alien-obj root wd "ext/db_mobile/core/adm_codec_s.als" "codec.o" (list "--hidden" "-O2" "--allow-static-mut" "--allow-crc32"))
+       (alien-obj root wd "lib/db_mobile/profile_seal_native.aln" "seal.o" (lib-flags root (list "-O1" "--lib-prefix" "adm_seal_")))
+       (alien-obj root wd "tests/db_mobile/host/c_power_suite.aln" "suite.o"
+                  (list "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core")))
+       (c-obj root wd cc "ext/db_mobile/core/adm_store_posix.c" (renames (calls)))
+       (c-obj root wd cc "ext/db_mobile/core/adm_core.c" (renames (calls)))
+       (alien-obj root wd "tests/db_mobile/c_core/adm_test_state.als" "adm_test_state.o"
+                  (list "--alien-s" "--hidden" "-O2" "--allow-static-mut" "--allow-syscall" "--verify-ir"))))
+(def- in-dir ((wd str) (xs (list str))) -> (list str) (if (null xs) nil (cons (sh/path-join wd (car xs)) (in-dir wd (cdr xs)))))
+
+;; Build the program of every profile.
+(def- link-all ((root str) (wd str) (cc str) (ps (list str))) -> bool (!io !exec)
+  (or (null ps)
+      (let ((obj (cat "profile_" (car ps) ".o")))
+        (and (alien-obj root wd (cat "lib/db_mobile/profile_" (car ps) "_native.aln") obj (lib-flags root (list "-O1")))
+             (run-ok (cat (car ps) " link")
+               (append (cons cc (in-dir wd (list "adm_store_posix.c.o" "adm_core.c.o" "adm_test_state.o" "suite.o" obj "seal.o"
+                                                 "codec.o" "adm_core_leaf_s.aln.o" "adm_store_leaf_s.aln.o" "adm_store_posix_leaf_s.aln.o" "adm_core_s.aln.o")))
+                       (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat "c_power_" (car ps))))))
+             (link-all root wd cc (cdr ps))))))
+;; One unsealed and one sealed run of every profile, as jobs [id, program and arguments, environment, directory, seconds].
+(def- jobs ((wd str) (ps (list str))) -> (list any)
+  (if (null ps) nil
+    (let ((exe (sh/path-join wd (cat "c_power_" (car ps)))) (env (list (cons "TMPDIR" wd))))
+      (cons (vec (car ps) (list exe) env nil 240) (cons (vec (cat (car ps) " sealed") (list exe "sealed") env nil 240) (jobs wd (cdr ps)))))))
+;; Print the totals of every run; its last line must be the verdict.
+(def- report ((rs (list any))) -> bool !io
+  (if (null rs) t
+    (let* ((r (car rs)) (out (s/rstrip-nl (at r 2))) (ok (and (fx= (at r 1) 0) (s/ends-with out "[PASS] c_power_suite"))))
+      (print out)
+      (if ok nil (print-err (cat "[FAIL] c_power_test " (at r 0) ": " (at r 3))))
+      (let ((rest (report (cdr rs)))) (and ok rest)))))
+
+;; Build in a temporary directory and run all profiles.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH")) (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (host (s/trim (at (sh/exec-cmd (list "uname" "-s" "-m") "") 1))) (cc (or (sh/sys-which "clang") (sh/sys-which "cc"))))
+    (cond
+      ((null root) (print-err "[FAIL] c_power_test: run from an Alien checkout") 1)
+      ((not (equal host "Linux x86_64")) (print (cat "[SKIP] c_power_test: needs Linux on x86-64, not " host)) (print 0) 0)
+      ((null cc) (print "[SKIP] c_power_test: C compiler not found") (print 0) 0)
+      (t (let* ((wd (sh/mktemp-dir "dbm-power")) (ok (and (shared-objs root wd cc) (link-all root wd cc (profiles)) (report (sh/run-parallel 4 (jobs wd (profiles)))))))
+           (sh/rm-rf wd)
+           (print (if ok 0 1)) (if ok 0 1))))))

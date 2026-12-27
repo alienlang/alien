@@ -818,6 +818,8 @@
   ;; OP-OPEN-END body: [new-log-seq, new-log-salt, defer-bool-or-free-bytes?].
   ;; In PHASE-OPEN-LOADING, 3rd arg is optional defer-bool (enters PHASE-READY-DEFERRED when eligible, else fails closed).
   ;; In PHASE-READY-DEFERRED, optional 3rd arg is fresh live free-bytes (i64 >= 0) re-checked before emitting files.
+  ;; The new manifest calls every loaded frame durable. Before writing it, the host flushes every log that it keeps, and then
+  ;; the selected slot unless its active log goes beyond its durable frontier: an earlier process may not have done it.
   (def (handle-open-end r m) ((st (ss/CoreState r m)) (body pr/Mv)) -> (ss/StepOut (ss/CoreState r m))
     (let* ((ph (ss/corestate-phase st)) (eng0 (ss/corestate-eng st)) (m0 (ss/corestate-sel-manifest st))
            (ls (ss/r2extstate-log-stream (ss/corestate-r2 st))))
