@@ -157,6 +157,17 @@
     "         (ok-prog (match c-prog ((res/Err _) nil) ((res/Ok cfg)\n"
     "                    (and (equal (oenv/otelconfig-service-name cfg) \"prog-svc\")\n"
     "                         (equal (oenv/otelconfig-headers cfg) (list (cons \"x-auth\" \"token%41\")))))))\n"
+    "         ;; Invalid typed env values are ignored as unset; only \"true\" enables a boolean.\n"
+    "         (c-inv (oenv/otel-config-from-env-map (map \"OTEL_EXPORTER_OTLP_TIMEOUT\" \"abc\" \"OTEL_BSP_MAX_QUEUE_SIZE\" \"-3\"\n"
+    "                  \"OTEL_SDK_DISABLED\" \"1\" \"OTEL_EXPORTER_OTLP_PROTOCOL\" \"thrift\" \"OTEL_TRACES_SAMPLER\" \"nope\" \"OTEL_TRACES_SAMPLER_ARG\" \"9\")))\n"
+    "         (c-badarg (oenv/otel-config-from-env-map (map \"OTEL_TRACES_SAMPLER\" \"traceidratio\" \"OTEL_TRACES_SAMPLER_ARG\" \"1.5\")))\n"
+    "         (ok-inv (and (match c-inv ((res/Err _) nil) ((res/Ok cfg)\n"
+    "                        (and (equal (oenv/otelconfig-protocol cfg) \"http/protobuf\") (fx= (oenv/otelconfig-timeout-ms cfg) 10000)\n"
+    "                             (fx= (oenv/otelconfig-bsp-max-queue-size cfg) 2048) (not (oenv/otelconfig-sdk-disabled cfg))\n"
+    "                             (equal (oenv/otelconfig-sampler cfg) \"parentbased_always_on\") (equal (oenv/otelconfig-sampler-arg cfg) \"\"))))\n"
+    "                      (match c-badarg ((res/Err _) nil) ((res/Ok cfg)\n"
+    "                        (and (equal (oenv/otelconfig-sampler cfg) \"traceidratio\") (equal (oenv/otelconfig-sampler-arg cfg) \"\")\n"
+    "                             (equal (oenv/otel-config-sampler-cfg cfg) (res/Ok (cons 2 1000000))))))))\n"
     "         ;; Env smuggling (%0D%0A, %09 interior HTAB, literal leading/trailing HTAB) + programmatic HTAB rejected.\n"
     "         (ok-smug (and (err-is (oenv/otel-parse-env-headers \"x-a=bad%0D%0Ax-b:1\") \"invalid-otlp-header-value\")\n"
     "                       (err-is (oenv/otel-parse-env-headers \"x-a=bad%09tab\") \"invalid-otlp-header-value\")\n"
@@ -200,7 +211,7 @@
     "                      (err-is (ohttp/otel-http-parse-url \"http://[127.0.0.1]:4318\" \"/v1/traces\") \"invalid-ipv6-host\")\n"
     "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"https://127.0.0.1:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"https-requires-pinned-key\")\n"
     "                      (err-is (ohttp/otel-http-opts-from-config (oenv/make-otelconfig \"s\" \"http://collector.example.com:4318\" \"\" \"http/protobuf\" nil 1000 \"always_on\" \"\" 2048 512 5000 30000 nil nil 16777216 \"\") \"traces\") \"unsupported-otlp-http-host\"))))\n"
-    "    (and ok-env ok-ra ok-pctkey ok-unk ok-prog ok-smug ok-pb-wt ok-rat ok-url (test-pure-clamps-and-unix-codec))))\n"
+    "    (and ok-env ok-ra ok-pctkey ok-unk ok-prog ok-inv ok-smug ok-pb-wt ok-rat ok-url (test-pure-clamps-and-unix-codec))))\n"
     "(def main () -> i64 (if (test-headers-and-ratios) 0 1))\n"))
 
 ;; Run Test 1.
