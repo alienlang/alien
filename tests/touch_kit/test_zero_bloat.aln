@@ -7,6 +7,8 @@
 ;;;      AMBC + aot_wasm32 + aot_swift + aot_kotlin + aot_arm64 (exact before_sha256 == after_sha256, delta == 0 B)
 ;;;      plus pre-strip dependency scans with zero touch_kit entries.
 ;;;   3. 16 make tools binary hygiene & zero touch_kit imports across src/ and tools/.
+;;;      Baseline: origin/main by default. If that ref is stale, run with
+;;;      ALIEN_TOUCH_KIT_BASE_REF set to the intended main commit, not the candidate HEAD.
 ;;;   4. Web adapter caps (touch_kit_web.mjs + touch_kit.css <= 30 KiB raw / 10 KiB gz9;
 ;;;      opt-in touch_kit_scroll.mjs <= 12 KiB raw / 3.5 KiB gz9).
 ;;;   5. .aot.wasm ladder (theme-only <= 8 KiB / 4 KiB gz9; nav+forms+list <= 28 KiB / 12 KiB gz9).
@@ -498,7 +500,7 @@
     (let ((v (get-or m (car tools) "")))
       (and (fx= (len v) 64) (all-tools-in-map? (cdr tools) m)))))
 
-;; Load cached origin/main baseline tool manifest if header matches exact base-sha and compiler digest.
+;; Load a cached baseline tool manifest only for the exact base-sha and compiler digest.
 (def- load-cached-baseline ((cache-p str) (want-hdr str)) -> (? (map str str)) !fs-ro
   (if (not (sh/file-p cache-p))
     nil
@@ -509,7 +511,7 @@
         (let ((m (parse-manifest-lines (cdr lines) (map))))
           (if (all-tools-in-map? (all-16-tools) m) m nil))))))
 
-;; Hash all 16 baseline tools built from origin/main into both manifest text and lookup map.
+;; Hash all 16 baseline tools into both manifest text and lookup map.
 (def- hash-baseline-tools ((repo-dir str) (tmp-dir str) (tools (list str)) (sb !strbuf) (m (map str str)))
     -> (? (pair str (map str str))) (!fs-ro !exec)
   (if (null tools)
@@ -525,7 +527,7 @@
                ((s4 !strbuf) (strbuf-push-byte! s3 10)))
           (hash-baseline-tools repo-dir tmp-dir (cdr tools) s4 (put m tp dig)))))))
 
-;; Build baseline tools from origin/main with build/alien-compiler and cache stripped digests.
+;; Build tools from the pinned baseline with build/alien-compiler and cache stripped digests.
 (def- build-and-cache-baseline ((base-sha str) (cache-p str) (hdr str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "tk-base-tools"
     (lambda ((dir str)) -> (? (map str str))
@@ -543,7 +545,7 @@
              (r-mk (if (fx= (at r-tc 0) 0) (sh/exec-cmd (list "make" "-C" repo-d jobs "tools") "")
                      (vec 1 "" "touch failed"))))
         (if (not (fx= (at r-mk 0) 0))
-          (progn (print-err (cat "[FAIL] baseline origin/main `make tools` failed: " (at r-mk 2))) nil)
+          (progn (print-err (cat "[FAIL] baseline " base-sha " `make tools` failed: " (at r-mk 2))) nil)
           (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new 2048) hdr) 10))
                  (hr (hash-baseline-tools repo-d dir (all-16-tools) sb0 (map))))
             (if (null hr)
@@ -552,7 +554,7 @@
                 (sh/write-atomic cache-p (car hr) 420)
                 (cdr hr)))))))))
 
-;; Load or compute the real origin/main stripped SHA-256 baseline map for all 16 make tools binaries.
+;; Load or compute the pinned stripped SHA-256 baseline map for all 16 make tools binaries.
 (def- get-baseline-tool-map ((base-sha str) (comp-sha str)) -> (? (map str str)) (!io !fs !fs-ro !exec !try)
   (let* ((cache-p (cat "/tmp/tk_baseline_tools_" (sub base-sha 0 12) "_" (sub comp-sha 0 12) ".sha256"))
          (hdr (cat "# base=" base-sha " compiler=" comp-sha))
@@ -561,7 +563,7 @@
       cached
       (build-and-cache-baseline base-sha cache-p hdr))))
 
-;; Require executable tools with zero touch_kit bytes and stripped SHA-256 equal to origin/main.
+;; Require executable tools with zero touch_kit bytes and stripped SHA-256 equal to the baseline.
 (def- scan-tools-loop ((tools (list str)) (base-map (map str str)) (tmp-dir str)
                        (built i64) (matched i64) (fails i64)) -> (vec i64) (!io !fs-ro !exec)
   (if (null tools)
@@ -584,44 +586,38 @@
           (scan-tools-loop (cdr tools) base-map tmp-dir (fx+ built 1)
             (if dig-eq (fx+ matched 1) matched) (fx+ fails f)))))))
 
-;; Check all 16 tools against origin/main, the protected-path diff and imports in src/ and tools/.
-(def- test-tools-and-core-isolation () -> i64 (!io !fs !fs-ro !exec !try)
+;; Check all 16 tools and protected paths against the same pinned commit, and scan for Kit imports.
+(def- test-tools-and-core-isolation ((base-sha str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((core-ok (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run")
                        (sh/exec-p "build/alien-fmt") (sh/exec-p "build/alien-compiler")))
          (r-src (sh/exec-cmd (list "grep" "-rn" "touch_kit" "src") ""))
          (r-tls (sh/exec-cmd (list "grep" "-rnE" "\\(import[[:space:]]+touch_kit|touch_kit\\." "tools") ""))
-         (r-ref (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "origin/main") ""))
-         (base-sha (if (fx= (at r-ref 0) 0) (s/trim (at r-ref 1)) ""))
          (comp-sha (if (sh/file-p "build/alien-compiler") (sha256-file "build/alien-compiler") ""))
-         (f-diff
-           (if (fx= (len base-sha) 40)
-             (let ((r-gd (sh/exec-cmd (list "git" "diff" "origin/main" "--" "src/" "tools/" "lib/touch/"
-                                            "ext/touch/" "bench/perf_guard/budgets.json") "")))
-               (chk (and (fx= (at r-gd 0) 0) (fx= (len (s/trim (at r-gd 1))) 0))
-                    "protected paths must match origin/main (src, tools, Touch and budgets)"))
-             (chk nil "cannot resolve required baseline ref origin/main (fail-closed)")))
-         (base-map (if (and (fx= (len base-sha) 40) (fx= (len comp-sha) 64))
-                     (get-baseline-tool-map base-sha comp-sha)
-                     nil)))
+         (r-gd (sh/exec-cmd (list "git" "diff" "--quiet" "--no-ext-diff" "--no-textconv" base-sha "--"
+                                  "src/" "tools/" "lib/touch/" "ext/touch/" "bench/perf_guard/budgets.json") ""))
+         (f-diff (chk (fx= (at r-gd 0) 0)
+                   (cat "protected paths must match baseline (src, tools, Touch and budgets): " base-sha
+                        "; refresh origin/main or set ALIEN_TOUCH_KIT_BASE_REF to the intended base. " (at r-gd 2))))
+         (base-map (if (fx= (len comp-sha) 64) (get-baseline-tool-map base-sha comp-sha) nil))
+         (f-imports (fx+ (chk (fx= (at r-src 0) 1) (cat "src/ must have zero touch_kit references: " (at r-src 1) (at r-src 2)))
+                         (chk (fx= (at r-tls 0) 1) (cat "tools/ must have zero touch_kit imports: " (at r-tls 1) (at r-tls 2))))))
     (if (null base-map)
-      (fx+ f-diff (chk nil "failed to obtain origin/main stripped baseline digests for all 16 make tools"))
+      (+ f-imports f-diff (chk nil "failed to obtain stripped baseline digests for all 16 make tools"))
       (sh/with-temp-dir "tk-tool-strip"
         (lambda ((tmp-dir str)) -> i64
           (let* ((tr (scan-tools-loop (all-16-tools) base-map tmp-dir 0 0 0))
                  (built (at tr 0))
                  (matched (at tr 1))
                  (tfails (at tr 2))
-                 (_ (print (cat "Tools & core isolation: " (str matched) "/16 stripped make tools match origin/main ("
+                 (_ (print (cat "Tools & core isolation: " (str matched) "/16 stripped make tools match baseline ("
                                 (sub base-sha 0 12) "); built=" (str built) "/16; protected-path diff="
-                                (if (fx= f-diff 0) "0" "FAIL") "; src/tools imports=0"))))
-            (fx+ tfails
-                 (fx+ f-diff
-                      (fx+ (chk (and (fx= built 16) (fx= matched 16))
-                                (cat "expected 16/16 stripped make tools matching origin/main, got built="
-                                     (str built) " matched=" (str matched)))
-                           (fx+ (chk core-ok "core build/alien* binaries exist and are executable")
-                                (fx+ (chk (fx= (at r-src 0) 1) "src/ has zero touch_kit references")
-                                     (chk (fx= (at r-tls 0) 1) "tools/ has zero touch_kit imports"))))))))))))
+                                (if (fx= f-diff 0) "0" "FAIL") "; src/tools imports="
+                                (if (fx= f-imports 0) "0" "FAIL")))))
+            (+ tfails f-diff f-imports
+               (chk (and (fx= built 16) (fx= matched 16))
+                    (cat "expected 16/16 stripped make tools matching baseline, got built="
+                         (str built) " matched=" (str matched)))
+               (chk core-ok "core build/alien* binaries exist and are executable"))))))))
 
 ;; Measure gzip -9nc byte length of a single file on disk (separate HTTP response size).
 (def- gzip9-one-file ((path str)) -> i64 !exec
@@ -729,12 +725,20 @@
         (fx+ (check-wasm-tier dir "theme-only" (ladder-theme-app) f-theme 8192 4096)
              (check-wasm-tier dir "nav-forms-list" (ladder-nav-forms-list-app) f-nfl 28672 12288))))))
 
-;; Entrypoint executing LOC gate, before-vs-after isolation, tools audit, web cap, and .aot.wasm ladder.
+;; Resolve the baseline once before auditing. Never infer it from the candidate or its merge base.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (fx+ (test-loc-gate)
-                    (fx+ (test-before-after-isolation)
-                         (fx+ (test-tools-and-core-isolation)
-                              (fx+ (test-web-companion-cap) (test-wasm-ladder)))))))
-    (if (fx= fails 0)
-      (progn (print "[PASS] test_zero_bloat (LOC + before/after SHA-256 + tools + web cap + .aot.wasm ladder)") 0)
-      (progn (print-err (cat "[FAIL] test_zero_bloat: " (str fails) " failures")) 1))))
+  (let* ((base-ref (sh/getenv-or "ALIEN_TOUCH_KIT_BASE_REF" "refs/remotes/origin/main"))
+         (r (sh/exec-cmd (list "git" "rev-parse" "--verify" "--quiet" "--end-of-options" (cat base-ref "^{commit}")) ""))
+         (base-sha (s/trim (at r 1))))
+    (if (not (and (fx= (at r 0) 0) (fx= (len base-sha) 40)))
+      (chk nil (cat "cannot resolve baseline commit '" base-ref
+                    "'; refresh origin/main or set ALIEN_TOUCH_KIT_BASE_REF to the intended base (fail-closed)"))
+      (let* ((_ (print (cat "Zero-bloat baseline: " base-ref " = " base-sha)))
+             (fails (+ (test-loc-gate)
+                       (test-before-after-isolation)
+                       (test-tools-and-core-isolation base-sha)
+                       (test-web-companion-cap)
+                       (test-wasm-ladder))))
+        (if (fx= fails 0)
+          (progn (print "[PASS] test_zero_bloat (LOC + before/after SHA-256 + tools + web cap + .aot.wasm ladder)") 0)
+          (progn (print-err (cat "[FAIL] test_zero_bloat: " (str fails) " failures")) 1))))))

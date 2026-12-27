@@ -1079,7 +1079,8 @@
 
 ;; Compile and run a pure/host AlienTouch regression with explicit capability flags and exact final return value check.
 (def- alien-regress-checked ((dir str) (label str) (name str) (caps str) (want-ret str)) -> i64 (!io !fs-ro !exec)
-  (let* ((bin (cat dir "/" (sh/basename name)))
+  (let* ((_ (print (cat "\n=== " label " ===")))
+         (bin (cat dir "/" (sh/basename name)))
          (cr (sh/exec-cmd (list "build/alien" "--strict-types" "--caps" caps "--lib-dir" "lib"
                                 "--file" (cat "tests/touch/" name ".aln") "--bin" bin) "")))
     (if (not (= (at cr 0) 0))
@@ -1795,57 +1796,52 @@
         (cons seen acc)
         (collect-skips-lines (s/split-lines txt) seen acc)))))
 
-;; Bound each shard to 360s, or 1800s with ALIEN_TOUCH_SLOW_HOST=1 for contended builds of the mutant suites.
-(def- spawn-shard ((bin str) (k str) (root str) (log-path str)) -> i64 (!io !exec)
-  (let ((limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") "1800" "360")))
-    (proc-spawn (list "/bin/sh" "-c"
-                      (cat "exec > \"$4\" 2>&1 || exit 1; "
-                           "if command -v timeout >/dev/null 2>&1; then "
-                           "exec timeout -k 10 \"$5\" \"$1\" --shard \"$2\" \"$3\"; "
-                           "elif [ \"$5\" = 1800 ]; then "
-                           "command -v gtimeout >/dev/null 2>&1 || "
-                           "{ echo '[FAIL] ALIEN_TOUCH_SLOW_HOST requires timeout or gtimeout'; exit 1; }; "
-                           "exec gtimeout -k 10 \"$5\" \"$1\" --shard \"$2\" \"$3\"; "
-                           "else exec \"$1\" --shard \"$2\" \"$3\"; fi")
-                      "_" bin k root log-path limit))))
+;; Keep shard logs live on disk while sh/run-parallel bounds the entire process.
+(def- shard-job ((bin str) (root str) (k str) (limit i64))
+    -> (tuple str (list str) (? (list (pair str str))) (? str) i64)
+  (vec k (list "/bin/sh" "-c" "exec > \"$4\" 2>&1 || exit 1; exec \"$1\" --shard \"$2\" \"$3\""
+               "_" bin k root (cat root "/shard-" k ".log")) nil nil limit))
 
 ;; Parse bounded job count 1..4 from --jobs N or ALIEN_TOUCH_TEST_JOBS (default 4).
 (def- parse-jobs ((s str)) -> i64
   (cond ((equal s "1") 1) ((equal s "2") 2) ((equal s "3") 3) (t 4)))
 
-;; Run shards in batches of size jobs (1..4) and return failure count.
-(def- run-shards-batched ((bin str) (root str) (jobs i64) (l1 str) (l2 str) (l3 str) (l4 str)) -> i64 (!io !exec)
-  (cond
-    ((<= jobs 1)
-     (let* ((rc1 (proc-wait (spawn-shard bin "1" root l1)))
-            (rc2 (proc-wait (spawn-shard bin "2" root l2)))
-            (rc3 (proc-wait (spawn-shard bin "3" root l3)))
-            (rc4 (proc-wait (spawn-shard bin "4" root l4))))
-       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))
-    ((= jobs 2)
-     (let* ((h1 (spawn-shard bin "1" root l1))
-            (h2 (spawn-shard bin "2" root l2))
-            (rc1 (proc-wait h1))
-            (rc2 (proc-wait h2))
-            (h3 (spawn-shard bin "3" root l3))
-            (h4 (spawn-shard bin "4" root l4))
-            (rc3 (proc-wait h3))
-            (rc4 (proc-wait h4)))
-       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))
-    (t
-     (let* ((h1 (spawn-shard bin "1" root l1))
-            (h2 (spawn-shard bin "2" root l2))
-            (h3 (spawn-shard bin "3" root l3))
-            (h4 (if (>= jobs 4) (spawn-shard bin "4" root l4) -1))
-            (rc1 (proc-wait h1))
-            (rc2 (proc-wait h2))
-            (rc3 (proc-wait h3))
-            (rc4 (if (>= jobs 4) (proc-wait h4) (proc-wait (spawn-shard bin "4" root l4)))))
-       (+ (if (= rc1 0) 0 1) (+ (if (= rc2 0) 0 1) (+ (if (= rc3 0) 0 1) (if (= rc4 0) 0 1))))))))
+;; Find the latest heading written before entering a sub-suite, even if the child never produced output.
+(def- last-shard-heading ((lines (list str))) -> str
+  (if (null lines)
+    "(none logged)"
+    (let ((ln (car lines)))
+      (if (and (s/starts-with ln "=== ") (s/ends-with ln " ===") (> (len ln) 8))
+        (sub ln 4 (- (len ln) 4))
+        (last-shard-heading (cdr lines))))))
+
+(type shard-result (tuple str i64 str str i64))
+
+;; Drain ordered logs, preserve skip accounting and print each exact status, including timeout context.
+(def- report-shards ((results (list shard-result)) (root str) (limit i64)
+                     (failed i64) (seen (map str bool)) (skips (list str))) -> (pair i64 (list str)) (!io !fs-ro)
+  (if (null results)
+    (cons failed (reverse skips))
+    (let* ((r (car results))
+           (k (at r 0))
+           (rc (at r 1))
+           (path (cat root "/shard-" k ".log"))
+           (s1 (drain-shard-log path seen skips))
+           (status (cat "Touch shard " k " (rc=" (str rc) ", " (str (at r 4)) " ms)")))
+      (if (> (len (at r 2)) 0) (print (at r 2)) nil)
+      (if (> (len (at r 3)) 0) (print-err (at r 3)) nil)
+      (cond
+        ((= rc 0) (print (cat "[PASS] " status)))
+        ((or (= rc 124) (= rc 137))
+         (let ((heading (if (sh/file-p path) (last-shard-heading (reverse (s/split-lines (read-file path)))) "(none logged)")))
+           (print-err (cat "[FAIL] " status ": " (if (= rc 124) "timed out" "killed (possible timeout)")
+                           "; shard limit=" (str limit) "s; last started sub-suite: " heading "; log: " path))))
+        (t (print-err (cat "[FAIL] " status "; log: " path))))
+      (report-shards (cdr results) root limit (+ failed (if (= rc 0) 0 1)) (car s1) (cdr s1)))))
 
 ;; Runs shared fixture generation once, then executes all 4 disjoint test shards respecting jobs (1..4),
 ;; printing shard log paths upfront and counting distinct [SKIP] lines so skips are never hidden.
-(def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try)
+(def- run-counted ((root str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((t0 (sys-time-ns))
          (assets (cat root "/assets"))
          (_ (sh/mkdir-p root))
@@ -1853,18 +1849,14 @@
     (if (not (= f6 0))
       (progn (print-err "\n[FAIL] AlienTouch consolidated suite: fixture generation failed") 1)
       (let* ((bin (car (sys-argv)))
-             (l1 (cat root "/shard-1.log"))
-             (l2 (cat root "/shard-2.log"))
-             (l3 (cat root "/shard-3.log"))
-             (l4 (cat root "/shard-4.log"))
-             (_ (print (cat "[INFO] Running 4 Touch test shards (jobs=" (str jobs)
-                            "); live logs: " root "/shard-{1,2,3,4}.log")))
-             (failed-shards (run-shards-batched bin root jobs l1 l2 l3 l4))
-             (s1 (drain-shard-log l1 (map) nil))
-             (s2 (drain-shard-log l2 (car s1) (cdr s1)))
-             (s3 (drain-shard-log l3 (car s2) (cdr s2)))
-             (s4 (drain-shard-log l4 (car s3) (cdr s3)))
-             (skips (reverse (cdr s4)))
+             (limit (if (equal (sh/getenv "ALIEN_TOUCH_SLOW_HOST") "1") 1800 360))
+             (_ (print (cat "[INFO] Running 4 Touch test shards (jobs=" (str jobs) ", limit=" (str limit)
+                            "s each); live logs: " root "/shard-{1,2,3,4}.log")))
+             (specs (list (shard-job bin root "1" limit) (shard-job bin root "2" limit)
+                          (shard-job bin root "3" limit) (shard-job bin root "4" limit)))
+             (report (report-shards (sh/run-parallel jobs specs) root limit 0 (map) nil))
+             (failed-shards (car report))
+             (skips (cdr report))
              (t1 (sys-time-ns))
              (wall-s (if (> t1 t0) (/ (- t1 t0) 1000000000) 0)))
         (cond
@@ -1882,7 +1874,7 @@
            0))))))
 
 ;; Dispatch --shard k, --inner (sequential), or default run-counted (with optional --jobs 1..4).
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let ((args (cdr (sys-argv))))
     (cond
       ((and (= (len args) 3) (equal (car args) "--shard"))
