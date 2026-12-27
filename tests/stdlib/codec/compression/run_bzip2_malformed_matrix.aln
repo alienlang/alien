@@ -1,0 +1,136 @@
+#!/usr/bin/env alien-run
+;;; Builds the Bzip2 malformed-input matrix at -O1, -O2 and -Os, runs each
+;;; build with a normal nursery and a 64 KiB one, repeats it on compact
+;;; Wasm32 without tail calls, and feeds the suite's valid streams to the
+;;; reference bzip2 -dc. The suite itself compiles with --caps none, so this
+;;; script is where processes get started.
+;;;
+;;; A missing reference tool or Node prints [SKIP] and downgrades the verdict
+;;; to PASSED-WITH-SKIPS. Missing optional tools never read as a plain pass.
+;;;
+;;; Usage: run_bzip2_malformed_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Runs one bounded command and requires exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (at r 1)
+      (error (cat "bzip2 malformed matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; Decodes one exported stream with the reference tool and compares the
+;; digest of its content. A short batch, or a stream left over at the end,
+;; is a failure, because either one means streams went unchecked.
+(def- oracle ((bzip2 str) (data str) (pos i64) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((fx= pos (len data)) n)
+    ((fx> (fx+ pos 36) (len data)) (error "bzip2 malformed matrix oracle batch is truncated"))
+    (t (let* ((flen (bytes-u32-at data pos)) (fend (fx+ (fx+ pos 36) flen)))
+         (if (fx> fend (len data))
+           (error (cat "bzip2 malformed matrix oracle stream " (str n) " overruns the batch"))
+           (let ((r (sh/exec-timeout 60 nil (list bzip2 "-dc") (sub data (fx+ pos 36) fend))))
+             (if (and (fx= (at r 0) 0) (equal (sha256 (at r 1)) (sub data (fx+ pos 4) (fx+ pos 36))))
+               (oracle bzip2 data fend (fx+ n 1))
+               (error (cat "bzip2 malformed matrix oracle stream " (str n) ": bzip2 -dc rc="
+                           (str (at r 0)) " " (at r 2))))))))))
+
+;; Exports the batch from bin and requires all five streams to survive the
+;; reference decoder, so an empty export cannot pass by checking nothing.
+;; Feeds representative hostile streams to reference bzip2 -dc and requires a
+;; clean rejection (nonzero, not timeout 124, not signal >=128).
+(def- oracle-hostile ((bzip2 str) (data str) (pos i64) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((fx= pos (len data)) n)
+    ((fx> (fx+ pos 4) (len data)) (error "bzip2 hostile oracle batch is truncated"))
+    (t (let* ((flen (bytes-u32-at data pos)) (fend (fx+ (fx+ pos 4) flen)))
+         (if (fx> fend (len data))
+           (error (cat "bzip2 hostile oracle stream " (str n) " overruns the batch"))
+           (let* ((r (sh/exec-timeout 60 nil (list bzip2 "-dc") (sub data (fx+ pos 4) fend)))
+                  (rc (at r 0)))
+             (if (and (not (fx= rc 0)) (not (fx= rc 124)) (fx< rc 128))
+               (oracle-hostile bzip2 data fend (fx+ n 1))
+               (error (cat "bzip2 hostile oracle stream " (str n) ": unexpected bzip2 -dc rc=" (str rc))))))))))
+
+(def- decode-hex-out ((text str)) -> (? str)
+  (let ((hex (if (and (fx>= (len text) 2) (fx= (byte text 0) 34)) (sub text 1 (fx- (len text) 1)) "")))
+    (s/hex-to-bytes hex)))
+
+;; Exports valid and hostile batches from bin and checks both against reference bzip2 -dc.
+(def- reference ((bin str) (bzip2 str)) -> bool (!fs-ro !exec)
+  (let* ((vdata (decode-hex-out (s/trim (check (list bin "--call" "oracle-streams-hex") nil))))
+         (hdata (decode-hex-out (s/trim (check (list bin "--call" "oracle-hostile-hex") nil)))))
+    (if (and (not (null vdata)) (fx= (oracle bzip2 vdata 0 0) 5)
+             (not (null hdata)) (fx= (oracle-hostile bzip2 hdata 0 0) 5))
+      t
+      (error "bzip2 malformed matrix oracle did not check 5 valid + 5 hostile streams"))))
+
+;; Runs one native build's main with both nursery sizes.
+(def- profile ((bin str)) -> bool (!fs-ro !exec)
+  (let ((marker "\"BZIP2_MALFORMED_MATRIX_OK 106_NAMED_CASES ALL_TESTS_PASSED\""))
+    (and (fx> (len (check (list bin "--call" "main") marker)) 0)
+         (fx> (len (check (list bin "--gc-size" "65536" "--call" "main") marker)) 0))))
+
+;; Builds the suite for compact Wasm32 without tail calls and runs it under
+;; Node WASI. The pure suite returns its marker as a string, so the runner
+;; wraps a copy that prints it, and it requires that exact line back.
+(def- wasm ((alien str) (dir str) (node str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src "tests/stdlib/codec/compression/bzip2_malformed_matrix_test.aln")
+         (wsrc (sh/path-join dir "bzip2_malformed_wasi.aln"))
+         (wout (sh/path-join dir "bzip2_malformed.wasm"))
+         (_w (write-file wsrc (cat (s/replace-all (read-file src) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
+                  "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                  "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+                  "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+                  "WebAssembly.instantiate(fs.readFileSync(p),imps)"
+                  ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+                  "const lp=e.alien_last_error?e.alien_last_error():0;"
+                  "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                  "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                  "process.exitCode=rc;})"
+                  ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
+         (_b (check (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--strict-types" "--caps" "io" "--verify-ir" "--lib-dir" "lib"
+                          "--file" wsrc "--out-obj" wout)
+                    nil)))
+    (fx> (len (check (list node "--single-threaded" "-e" js wout)
+                     "BZIP2_MALFORMED_MATRIX_OK 106_NAMED_CASES ALL_TESTS_PASSED"))
+         0)))
+
+;; Compiles the three native profiles and checks them, using the -O2 build
+;; for the reference streams when the tools are present.
+(def- suite ((alien str) (dir str) (bzip2 (? str)) (node (? str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src "tests/stdlib/codec/compression/bzip2_malformed_matrix_test.aln")
+         (args (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin"))
+         (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2")) (bs (sh/path-join dir "os"))
+         (_b1 (check (append (list alien "-O1") args (list b1)) nil))
+         (_b2 (check (append (list alien "-O2") args (list b2)) nil))
+         (_bs (check (append (list alien "-Os") args (list bs)) nil)))
+    (and (profile b1) (profile b2) (profile bs)
+         (if (null node) t (wasm alien dir node))
+         (if (null bzip2) t (reference b2 bzip2)))))
+
+;; CLI entry point. The -O1, -O2 and -Os builds, both nursery sizes, the
+;; compact Wasm32 run and the reference decoder together decide the verdict.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (bzip2 (sh/which "bzip2")) (node (sh/which "node"))
+        (no-skip (equal (sh/getenv "ALIEN_NO_SKIP") "1")))
+    (cond ((not (fx= (len args) 2))
+           (progn (print "usage: run_bzip2_malformed_matrix.aln ALIEN SCRATCH") 2))
+          ((null (sh/which "timeout"))
+           (if no-skip (error "ALIEN_NO_SKIP=1: timeout not found")
+             (progn (tk/skip-suite! "bzip2 malformed matrix" "timeout not found") 0)))
+          ((and no-skip (null bzip2)) (error "ALIEN_NO_SKIP=1: bzip2 not found"))
+          ((and no-skip (null node)) (error "ALIEN_NO_SKIP=1: node not found"))
+          (t (let* ((_b (if (null bzip2) (print "[SKIP] bzip2 -dc malformed matrix oracle: bzip2 not found") nil))
+                    (_n (if (null node) (print "[SKIP] bzip2 malformed matrix wasm32: node not found") nil))
+                    (_d (sh/mkdir-p (car (cdr args))))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "bzip2-malformed"
+                          (lambda ((dir str)) (suite (car args) dir bzip2 node)))))
+               (if ok (progn (print (if (and bzip2 node) "PASSED" "PASSED-WITH-SKIPS"))
+                             (print "BZIP2_MALFORMED_MATRIX_RUNNER_OK") 0) 1))))))
