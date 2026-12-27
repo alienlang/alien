@@ -34,14 +34,6 @@
         (let ((d (lzc/dictionary-size (byte s q))))
           (if (fx< d 0) (res/None) (res/Some (make-block start (fx+ end 4) c u d delta)))))))
 
-  ;; A supported optional prefilter is Delta; BCJ and all unsupported chains fail closed.
-  (def- filters ((s str) (p i64) (end i64) (start i64) (c i64) (u i64) (flags i64)) -> (res/Option Block)
-    (cond ((fx= (fxand flags 3) 0) (last-filter s p end start c u 0))
-          ((fx= (fxand flags 3) 1)
-           (if (or (fx> (fx+ p 3) end) (not (fx= (byte s p) 3)) (not (fx= (byte s (fx+ p 1)) 1))) (res/None)
-             (last-filter s (fx+ p 3) end start c u (fx+ 1 (byte s (fx+ p 2))))))
-          (t (res/None))))
-
   ;; Parse and check the bounded header CRC before interpreting any property or length fields.
   (def- block-header ((s str) (p i64)) -> (res/Option Block)
     (let* ((n (fxshl (fx+ 1 (byte s p)) 2)) (end (fx+ p (fx- n 4))))
@@ -52,8 +44,13 @@
           (if (or (fx> (fxand flags 60) 0) (fx< c 0) (and have-c (fx= (w/vli-value c) 0))) (res/None)
             (let* ((r (if have-c (w/vli-next c) q)) (u (if have-u (w/vli s r end) 0)))
               (if (fx< u 0) (res/None)
-                (filters s (if have-u (w/vli-next u) r) end p
-                         (if have-c (w/vli-value c) -1) (if have-u (w/vli-value u) -1) flags))))))))
+                (let ((f (if have-u (w/vli-next u) r)) (c1 (if have-c (w/vli-value c) -1))
+                      (u1 (if have-u (w/vli-value u) -1)))
+                  (cond ((fx= (fxand flags 3) 0) (last-filter s f end p c1 u1 0))
+                        ;; The only supported prefilter is Delta; BCJ and other chains fail closed.
+                        ((and (fx= (fxand flags 3) 1) (fx<= (fx+ f 3) end) (fx= (byte s f) 3) (fx= (byte s (fx+ f 1)) 1))
+                         (last-filter s (fx+ f 3) end p c1 u1 (fx+ 1 (byte s (fx+ f 2)))))
+                        (t (res/None)))))))))))
 
   ;; Stream padding is a multiple of four zero bytes and only follows a verified footer.
   (def- padding ((s str) (p i64)) -> i64
@@ -143,12 +140,14 @@
                   ((res/Ok bd)
                    (let* ((data (blockdone-data bd)) (unpacked (len data))
                           ((ledger !strbuf) (w/append-vli (w/append-vli ledger (blockdone-unpadded bd)) unpacked))
-                          (nlen (fx+ olen unpacked)) (end (blockdone-end bd)) (tab (blockdone-table bd)))
-                     (cond ((fx= unpacked 0) (blocks s end lim check (fx+ n 1) ledger nlen first k dst tab))
-                           ((fx= k 0) (blocks s end lim check (fx+ n 1) ledger nlen data 1 dst tab))
-                           ((fx= k 1) (blocks s end lim check (fx+ n 1) ledger nlen "" 2
-                                              (strbuf-push-str! (strbuf-push-str! dst first) data) tab))
-                           (t (blocks s end lim check (fx+ n 1) ledger nlen "" k (strbuf-push-str! dst data) tab)))))))))))
+                          ;; k = 0/1/2+ tracks none, one zero-copy first block, or the builder; empty blocks keep state.
+                          ((dst !strbuf) (cond ((or (fx= unpacked 0) (fx= k 0)) dst)
+                                               ((fx= k 1) (strbuf-push-str! (strbuf-push-str! dst first) data))
+                                               (t (strbuf-push-str! dst data))))
+                          (first1 (cond ((fx= unpacked 0) first) ((fx= k 0) data) (t "")))
+                          (k1 (cond ((fx= unpacked 0) k) ((fx= k 0) 1) ((fx= k 1) 2) (t k))))
+                     (blocks s (blockdone-end bd) lim check (fx+ n 1) ledger (fx+ olen unpacked)
+                             first1 k1 dst (blockdone-table bd))))))))))
 
   ;; Verifies all blocks, indexes, footers and concatenated streams under the supplied limits.
   (def xz-decode-opts ((s str) (lim lim/CodecLimits)) -> (res/Result str str)
