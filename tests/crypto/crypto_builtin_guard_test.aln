@@ -53,6 +53,12 @@
     (assert-true "base64-decode-ct over the limit, bad last character" (fx= (opt-len (b64/base64-decode-ct (as 89478487 "."))) -1))
     (assert-true "base64-decode-ct over the limit, unused bits" (fx= (opt-len (b64/base64-decode-ct (as 89478486 "B="))) -1))
     (assert-true "base64-decode-ct over the limit, bad character in the body" (fx= (opt-len (b64/base64-decode-ct (as 89478479 ".AAAAAAAA"))) -1))
+    (assert-true "base64url-nopad-encode-ct at the limit" (fx= (len (b64/base64url-nopad-encode-ct (as 50331648 ""))) 67108864))
+    (assert-limit "base64url-nopad-encode-ct over the limit" (lambda () -> str (str (len (b64/base64url-nopad-encode-ct (as 50331649 ""))))))
+    (assert-true "base64url-nopad-decode-ct at the limit" (fx= (opt-len (b64/base64url-nopad-decode-ct (as 89478486 ""))) 67108864))
+    (assert-limit "base64url-nopad-decode-ct over the limit" (lambda () -> str (str (opt-len (b64/base64url-nopad-decode-ct (as 89478487 ""))))))
+    (assert-true "base64url-nopad-decode-ct over the limit, bad last character"
+      (fx= (opt-len (b64/base64url-nopad-decode-ct (as 89478487 "."))) -1))
     (assert-true "argon2 Base64 encoder at the limit" (fx= (ok-len (a2/b64-std-nopad-encode (as 50331648 ""))) 67108864))
     (assert-true "argon2 Base64 encoder over the limit"
       (equal (a2/b64-std-nopad-encode (as 50331649 "")) (res/Err "argon2: base64 output exceeds string limit")))
