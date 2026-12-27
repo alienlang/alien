@@ -107,26 +107,6 @@
 (def- cs ((p int) (cap i64)) -> str !ffi
   (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
 
-;; Byte size of a token list when packed as NUL-terminated strings.
-(def- toks-bytes ((ts (list str)) (acc i64)) -> i64
-  (if (null ts) acc (toks-bytes (cdr ts) (fx+ acc (fx+ (len (car ts)) 1)))))
-
-;; Fills the char*[] header and packed string area for toks-new.
-(def- toks-fill! ((arr int) (sp int) (i i64) (ts (list str))) -> any !ffi
-  (if (null ts)
-    nil
-    (let ((sv (car ts)))
-      (ffi-write-u64 arr (fx* i 8) sp)
-      (write-cstr! sp sv)
-      (toks-fill! arr (+ sp (len sv) 1) (fx+ i 1) (cdr ts)))))
-
-;; Builds a char*[] token array in one allocation (header followed by packed strings); free with c-free.
-(def- toks-new ((ts (list str))) -> int (!io !ffi)
-  (let* ((hdr (fx* 8 (length ts)))
-         (arr (alloc! 1 (fx+ (fx+ hdr (toks-bytes ts 0)) 1) "token array")))
-    (toks-fill! arr (+ arr hdr) 0 ts)
-    arr))
-
 ;; Reads a process-global C int counter.
 (def- gi ((nm str)) -> i64 (!io !ffi) (ffi-read-i32 (gaddr nm) 0))
 
@@ -169,7 +149,6 @@
           ((st c-ptr) (bufs c-ptr) (ent c-ptr) (a c-ptr) (b c-ptr) (cands c-ptr) (first i32) (cnt i32)) -> i32)
 (extern-c wb-xf-gemm-packed "c6a_xf_gemm_packed"
           ((st c-ptr) (args c-ptr) (m i64) (n i64) (k i64) (ta i32) (tb i32) (ieee i32) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
-(extern-c wb-plan-parse-alloc "c6a_plan_parse_alloc" ((st c-ptr) (toks c-ptr) (n i32) (op c-ptr) (eb c-ptr) (ecap u64)) -> i32)
 (extern-c wb-plan-create-buf "c6a_plan_create_buf"
           ((st c-ptr) (raw c-str) (len u64) (pid c-ptr) (failed c-ptr) (ec c-ptr) (eb c-ptr) (ecap u64)) -> i32)
 (extern-c wb-plan-lookup "c6a_plan_lookup" ((st c-ptr) (pid i32)) -> c-ptr)
@@ -1197,23 +1176,22 @@
 ;; Returns the slot behind the handle in cell.
 (def- zo-cell-slot ((st int) (cell int)) -> int (!io !ffi) (zo-slot st (wb-handle-slot (ffi-read-u64 cell 0))))
 
-;; Runs rt_plan_parse_alloc on the token list into a zeroed op; returns its bool result (1 accepted, 0 rejected).
-(def- zo-parse! ((st int) (ts (list str)) (op int) (eb int)) -> int (!io !ffi)
-  (c-memset op 0 (szof "RtPlanOp"))
-  (let* ((arr (toks-new ts))
-         (rc (wb-plan-parse-alloc st arr (length ts) op eb 256)))
-    (c-free arr)
-    rc))
+;; Compiles a plan whose first op is the ALLOC line and whose output is a plain ALLOC; returns 1 accepted, 0 rejected.
+(def- zo-parse! ((st int) (line str) (pid int) (ec int) (eb int)) -> int (!io !ffi)
+  (let ((body (cat "INPUTS 0\nOUTPUTS 1 1\nNOPS 2\n" line "\nALLOC f32 4")))
+    (ffi-write-u8 eb 0 0)
+    (wb-plan-create-buf st body (len body) pid (+ pid 4) ec eb 256)))
 
 ;; Parser and PLAN_CREATE validation: unknown flag, trailing token, byte-size overflow, and plan-output rejection.
 (def- zo-check-parser! ((st int) (eb int) (ec int)) -> bool (!io !ffi)
-  (let ((op (alloc! 1 (szof "RtPlanOp") "zero_once op"))
-        (pid (alloc! 2 4 "pid / failed_at"))
+  (let ((pid (alloc! 2 4 "pid / failed_at"))
         (body "INPUTS 0\nOUTPUTS 1 0\nNOPS 1\nALLOC f32 16 ZERO_ONCE"))
-    (check! (= (zo-parse! st (list "ALLOC" "f32" "16" "BOGUS") op eb) 0) "ALLOC ZERO_ONCE rejects unknown flag")
-    (check! (= (zo-parse! st (list "ALLOC" "f32" "16" "ZERO_ONCE" "EXTRA") op eb) 0)
+    (check! (and (= (zo-parse! st "ALLOC f32 16 BOGUS" pid ec eb) 0) (s/contains (cs eb 256) "bad plan ALLOC"))
+            "ALLOC ZERO_ONCE rejects unknown flag")
+    (check! (and (= (zo-parse! st "ALLOC f32 16 ZERO_ONCE EXTRA" pid ec eb) 0) (s/contains (cs eb 256) "bad plan ALLOC"))
             "ALLOC ZERO_ONCE rejects trailing token")
-    (check! (= (zo-parse! st (list "ALLOC" "f32" "4611686018427387904" "ZERO_ONCE") op eb) 0)
+    (check! (and (= (zo-parse! st "ALLOC f32 4611686018427387904 ZERO_ONCE" pid ec eb) 0)
+                 (s/contains (cs eb 256) "bad plan ALLOC"))
             "ALLOC ZERO_ONCE rejects byte-size overflow")
     (ffi-write-i32 pid 0 0)
     (ffi-write-i32 pid 4 -1)
@@ -1221,7 +1199,6 @@
                  (s/contains (cs eb 256) "cannot be a plan output") (= (ffi-read-i32 pid 0) 0))
             "PLAN_CREATE rejects ALLOC ZERO_ONCE as a plan output")
     (c-free pid)
-    (c-free op)
     t))
 
 ;; Compiles the valid ZERO_ONCE + UNINIT plan and returns its RtCompiledPlan*.

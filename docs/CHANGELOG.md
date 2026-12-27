@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **ML plan code:** Bind the kernels of both CUDA plan modules from one static table, build both AdamW descriptors with one leaf,
+  free a plan through one path after every `PLAN_CREATE` failure, and drop parsers and error code without callers (201 fewer C/H
+  lines). `tests/ml/ffi/cuda_leaves/m18_plan_traces_fs_test.aln` compares launches, parameters, uploads, errors and state of plan
+  verbs, `PLAN_CREATE` and `PLAN_RUN` with the previous C.
 - Moved the jagged attention, HSTU and LayerNorm CUDA verbs of the ML runtime to Typed Alien-S call frames
   (`ext/ml/rt_cuda_jagged_attn.h`): one planner leaf validates each request, one leaf queues its driver calls, and a
   single C executor submits them. The Tensor Core launchers share one kernel table (`ext/ml/rt_cuda_jagged_bmm_attn.h`),
