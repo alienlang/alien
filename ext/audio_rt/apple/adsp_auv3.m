@@ -1,7 +1,7 @@
 /* ext/audio_rt/apple/adsp_auv3.m -- Apple AUv3 (AUAudioUnit) Objective-C wrapper
  * (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.3, macOS 14+ / iOS 17+).
  * `internalRenderBlock` captures strictly ONE raw C pointer (`struct adsp_auv3_adapter *`)
- * and delegates to the pure C symbol-audited helper `adsp_auv3_render_ctx_c()`. */
+ * and delegates to the symbol-audited helper `adsp_auv3_render_ctx_c()`. */
 #ifdef __APPLE__
 
 #import <AudioToolbox/AudioToolbox.h>
@@ -113,7 +113,7 @@
   if (_adapterValid) { adsp_auv3_adapter_destroy(&_adapter); _adapterValid = 0; }
 }
 
-/* Pure C bridge invoked directly by AUInternalRenderBlock (zero ObjC messages, zero ARC). */
+/* C bridge invoked directly by AUInternalRenderBlock (zero ObjC messages, zero ARC). */
 static AUAudioUnitStatus adsp_auv3_block_trampoline(struct adsp_auv3_adapter *ad, const AudioTimeStamp *timestamp,
                                                     AUAudioFrameCount frameCount, AudioBufferList *outputData,
                                                     const AURenderEvent *realtimeEventListHead,

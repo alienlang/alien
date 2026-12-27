@@ -280,7 +280,9 @@ header can't then pull libc in first.
     linked with both `adsp_native_leaf_s.o` and the hidden Typed Alien-S
     [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) event-decode and unboxed `f64`
     clamp/MIDI-pitch/sample-rate leaves, compiled with `--allow-fp-simd`), Apple AUv3 adapter
-    (`ext/audio_rt/apple/adsp_auv3.{h,m}` + symbol-audited pure-C
+    (`ext/audio_rt/apple/adsp_auv3.{h,m}` + the Typed Alien-S render machine in
+    [`adsp_plugin_leaf_s.aln`](../ext/audio_rt/native/adsp_plugin_leaf_s.aln) behind the
+    symbol-audited C boundary in
     [`adsp_auv3_render_c.c`](../ext/audio_rt/apple/adsp_auv3_render_c.c), verified live on macOS 26.6 /
     Xcode 27.1 SDK with `-Werror` and zero ObjC/ARC/Swift/heap/lock symbols on the audio thread), and
     Windows WASAPI exclusive/shared shim (`ext/audio_rt/windows/adsp_wasapi.{h,c}`).

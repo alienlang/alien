@@ -1,6 +1,6 @@
 ;;; tests/audio_rt/plugin_shim_driver.aln -- Pure-Alien Phase 3 Track A3 verification harness:
 ;;; CLAP v1.2 loadable `.so` (W1/W3/W5), 64-slot params + fault-injected ring_push_n + hostile streams,
-;;; AUv3 pure-C render helper (mData==NULL, INT64_MIN/MAX clamping, locked & suffix_overflow paths),
+;;; AUv3 render helper (mData==NULL, INT64_MIN/MAX clamping, locked & suffix_overflow paths),
 ;;; and WASAPI mock COM vtable harness (shared, exclusive, discontinuity flags, validity gate gap).
 ;;; CLAP events, process blocks, audio buffers, descriptors, memory/hostile streams, AUv3 event chains, and
 ;;; WASAPI COM mocks (`ffi-callback` vtables) are built here in foreign memory, and the CLAP `.so` is driven directly
@@ -34,6 +34,7 @@
 (extern-c s-off "ps_off" ((k i32)) -> u64)
 (extern-c s-auv3-init "ps_auv3_init" ((ad c-ptr) (d c-ptr) (k i32)) -> i32)
 (extern-c c-auv3-set-off "adsp_auv3_set_param_offthread" ((ad c-ptr) (pid u32) (val f64)) -> i32)
+(extern-c c-auv3-get "adsp_auv3_get_param" ((ad c-ptr) (pid u32) (out c-ptr)) -> i32)
 (extern-c s-auv3-alloc "ps_auv3_alloc" ((ad c-ptr) (sr u32) (hm u32)) -> i32)
 (extern-c s-auv3-dealloc "ps_auv3_dealloc" ((ad c-ptr)) -> void)
 (extern-c s-auv3-destroy "ps_auv3_destroy" ((ad c-ptr)) -> void)
@@ -918,7 +919,7 @@
       (b-auv3-dealloc ad)
       (if (fx= (b-auv3-alloc ad 48000 512) 1) (auv3-realloc-loop ad (fx+ i 1)) nil))))
 
-;; Test C: AUv3 pure-C render helper (INT64_MIN/MAX clamp, mData==NULL, 301-ev chain, bad ch1, locked, suffix_overflow).
+;; Test C: AUv3 render helper (INT64_MIN/MAX clamp, mData==NULL, 301-ev chain, bad ch1, locked, suffix_overflow).
 (def- test-auv3-render () -> i64 (!io !ffi)
   (let* ((ad (b-auv3-new 1))
          (act-p (c-calloc 1 8)) (pend-p (c-calloc 1 8)) (info (c-calloc 3 4)))
@@ -1005,7 +1006,14 @@
 (def- au-quiet ((env int) (i i64) (n i64) (l int) (r int)) -> bool !ffi
   (or (fx= n 0) (and (au-part env 0 128 (ffi-null-ptr) 0 0 l r t) (au-quiet env i (fx- n 1) l r))))
 ;; Filter and resonance.
-(def- au-turn ((ad int) (g f64) (k f64)) -> bool !ffi (and (fx= (c-auv3-set-off ad 128 g) 1) (fx= (c-auv3-set-off ad 129 k) 1)))
+(def- au-turn ((ad int) (g f64) (k f64)) -> bool !ffi
+  (let* ((ok1 (and (fx= (c-auv3-set-off ad 128 g) 1) (fx= (c-auv3-set-off ad 129 k) 1)))
+         (out (c-calloc 1 8))
+         (ok2 (and (not (= out 0)) (fx= (c-auv3-get ad 128 out) 1) (f64= (ffi-read-f64 out 0) g)
+                   (fx= (c-auv3-get ad 129 out) 1) (f64= (ffi-read-f64 out 0) k)
+                   (fx= (c-auv3-get ad 999999 out) 0))))
+    (if (not (= out 0)) (c-free out))
+    (and ok1 ok2)))
 ;; A voice starts, and filter and resonance change n blocks later, or, when the queue refuses events for these n blocks, before them.
 (def- au-turned ((env int) (n i64) (refuse bool) (ev int) (l int) (r int)) -> bool !ffi
   (let* ((ad (ffi-read-ptr env 0)) (low (au-turn ad 0.25 0.8))

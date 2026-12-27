@@ -1,8 +1,10 @@
 /* ext/audio_rt/apple/adsp_auv3.h -- Apple AUv3 (AUAudioUnit) real-time audio plugin adapter
  * over any audited `audio_rt` kernel (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.3).
  *
- * Separates the pure C11 real-time render helper (`adsp_auv3_render_c.c`, symbol-audited for zero
- * `objc_msgSend`, zero ARC/Swift, zero heap/locks, zero `__atomic_*` libcalls) from the Objective-C
+ * Separates the real-time render helper (the Typed Alien-S render machine in
+ * `../native/adsp_plugin_leaf_s.aln` behind the thin C boundary in `adsp_auv3_render_c.c`,
+ * symbol-audited for zero `objc_msgSend`, zero ARC/Swift, zero heap/locks, zero `__atomic_*`
+ * libcalls) from the Objective-C
  * `AdspAUAudioUnit : AUAudioUnit` wrapper (`adsp_auv3.m`, macOS 14+ / iOS 17+).
  */
 #ifndef ALIEN_AUDIO_RT_ADSP_AUV3_H
@@ -130,7 +132,7 @@ struct adsp_auv3_adapter {
 /* Overflow-free timestamp clamping into `[0, chunk - 1]` for chunk starting at `base + off` (Phase 3 Design section 4.3). */
 uint32_t adsp_auv3_clamp_event_time(int64_t base_sample_time, uint32_t off, uint32_t chunk, int64_t ev_t);
 
-/* Pure C real-time AUv3 render helper for a caller that ALREADY holds `ctx->gate`
+/* Real-time AUv3 render helper for a caller that ALREADY holds `ctx->gate`
  * (eliminates TOCTOU ctx-swap UAF between `pullInputBlock` and render on Apple hosts)
  * with explicit `suffix_overflow` propagation for bounded Note-Off pre-filtering. */
 int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad,
@@ -142,7 +144,7 @@ int32_t adsp_auv3_render_ctx_c(struct adsp_auv3_adapter *ad,
                                const struct adsp_au_buffer_list *in_opt,
                                struct adsp_au_buffer_list *output_data);
 
-/* Pure C real-time AUv3 render helper (zero ObjC, zero ARC/Swift, zero heap, zero locks, zero __atomic_* libcalls).
+/* Real-time AUv3 render helper (zero ObjC, zero ARC/Swift, zero heap, zero locks, zero __atomic_* libcalls).
  * `in_opt` may be NULL for 0-input instruments; `output_data->buffers[c].data == NULL` assigns preallocated scratch. */
 int32_t adsp_auv3_render_c(struct adsp_auv3_adapter *ad,
                            int64_t base_sample_time,
