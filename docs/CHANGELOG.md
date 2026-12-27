@@ -561,6 +561,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Typed Alien-S now records why the two freestanding footprint entries and the AArch64 EL0 entry stay assembly. The
   compiler has no bare `_start`, interior-label, or stackless transfer form, and the closest leaves miss the audited
   bytes, stack, and symbols, so no check was weakened to force a conversion.
+- Malformed TBE requests name the verb and the argument count or field that is wrong again, instead of the generic
+  "bad TBE_* args" the leaf port in dd231e5ec3 left behind. `TBE_FWD` and `TBE_QUANT_FWD` still answer only `bad <verb> args`
+  for a bad field in a request with the right count, and for a wrong count inside `BATCH_INLINE`.
 - **ML plan code:** Bind the kernels of both CUDA plan modules from one static table, build both AdamW descriptors with one leaf,
   free a plan through one path after every `PLAN_CREATE` failure, and drop parsers and error code without callers (201 fewer C/H
   lines). `tests/ml/ffi/cuda_leaves/m18_plan_traces_fs_test.aln` compares launches, parameters, uploads, errors and state of plan

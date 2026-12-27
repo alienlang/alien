@@ -939,35 +939,134 @@
 ;; TBE_* RPC header parser.
 (def xa-w7r-tbe-src ()
   '(
-    ;; Parses TBE_BWD_ADAGRAD (1), TBE_BWD_ADAGRAD_SR (2), TBE_QUANT_PACK (3), TBE_MMAP_OPEN (4) into W7RpcReq (160 B).
-    ;; and the CUDA forms of TBE_BWD_ADAGRAD (5) and TBE_FWD (6), which a CUDA session (is_cuda) leaves to its own dispatcher.
-    ;; Returns kind (1..6) ok, 0 not matched, -2 parse error, -1 hostile. err is -3 for a bad pack format.
+    ;; Writes an ERR_PARSE reply into req (code at 0, message of up to ten words at 24, as w7r_err does
+    ;; for the control verbs) and returns -2. The request buffer is 160 bytes and a refused request has
+    ;; no other use for it, so the caller needs no error buffer of its own.
+    (def- w7r_tbe_err ((req (slice u8 mut)) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64)
+                        (w5 i64) (w6 i64) (w7 i64) (w8 i64) (w9 i64)) -> i64
+      (put-u64! req 0 0x535241505f525245)
+      (put-u64! req 8 0x45)
+      (put-u64! req 16 0)
+      (put-u64! req 24 w0)
+      (put-u64! req 32 w1)
+      (put-u64! req 40 w2)
+      (put-u64! req 48 w3)
+      (put-u64! req 56 w4)
+      (put-u64! req 64 w5)
+      (put-u64! req 72 w6)
+      (put-u64! req 80 w7)
+      (put-u64! req 88 w8)
+      (put-u64! req 96 w9)
+      (put-u64! req 104 0)
+      (return -2))
+
+    ;; The specific ERR_PARSE text of TBE refusal code, in the order the parser below numbers them.
+    (def- w7r_tbe_bad ((req (slice u8 mut)) (code i64)) -> i64
+      (if (= code 1) ;; TBE_BWD_ADAGRAD expects 15 args
+        (return (call-leaf w7r_tbe_err req 0x5f4457425f454254 0x2044415247414441 0x2073746365707865 0x73677261203531 0
+                           0 0 0 0 0)))
+      (if (= code 2) ;; bad TBE_BWD_ADAGRAD handle args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x646e616820444152 0x7367726120656c 0
+                           0 0 0 0 0)))
+      (if (= code 3) ;; bad TBE_BWD_ADAGRAD psw handle
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x2077737020444152 0x656c646e6168 0
+                           0 0 0 0 0)))
+      (if (= code 4) ;; bad TBE_BWD_ADAGRAD scalar args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x6c61637320444152 0x73677261207261 0
+                           0 0 0 0 0)))
+      (if (= code 5) ;; TBE_BWD_ADAGRAD_SR expects 18 args
+        (return (call-leaf w7r_tbe_err req 0x5f4457425f454254 0x5f44415247414441 0x6365707865205253 0x7261203831207374 0x7367
+                           0 0 0 0 0)))
+      (if (= code 6) ;; bad TBE_BWD_ADAGRAD_SR handle args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x682052535f444152 0x726120656c646e61 0x7367
+                           0 0 0 0 0)))
+      (if (= code 7) ;; bad TBE_BWD_ADAGRAD_SR psw handle
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x702052535f444152 0x6c646e6168207773 0x65
+                           0 0 0 0 0)))
+      (if (= code 8) ;; bad TBE_BWD_ADAGRAD_SR scalar args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x474144415f445742 0x732052535f444152 0x72612072616c6163 0x7367
+                           0 0 0 0 0)))
+      (if (= code 9) ;; TBE_QUANT_PACK expects 4 args
+        (return (call-leaf w7r_tbe_err req 0x4e4155515f454254 0x65204b4341505f54 0x3420737463657078 0x7367726120 0
+                           0 0 0 0 0)))
+      (if (= code 10) ;; bad TBE_QUANT_PACK args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x41505f544e415551 0x73677261204b43 0 0
+                           0 0 0 0 0)))
+      (if (= code 11) ;; TBE_MMAP_OPEN expects 3 or 4 args: <path> <dtype> <numel> [writable=0|1]
+        (return (call-leaf w7r_tbe_err req 0x50414d4d5f454254 0x7865204e45504f5f 0x2033207374636570 0x677261203420726f 0x687461703c203a73
+                           0x65707974643c203e 0x6c656d756e3c203e 0x61746972775b203e 0x5d317c303d656c62 0)))
+      (if (= code 12) ;; bad TBE_MMAP_OPEN dtype or numel
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x45504f5f50414d4d 0x206570797464204e 0x6c656d756e20726f 0
+                           0 0 0 0 0)))
+      (if (= code 13) ;; bad TBE_MMAP_OPEN writable flag
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x45504f5f50414d4d 0x626174697277204e 0x67616c6620656c 0
+                           0 0 0 0 0)))
+      (if (= code 14) ;; TBE_BWD_ADAGRAD expects 22 args
+        (return (call-leaf w7r_tbe_err req 0x5f4457425f454254 0x2044415247414441 0x2073746365707865 0x73677261203232 0
+                           0 0 0 0 0)))
+      (if (= code 15) ;; TBE_FWD expects 11 args
+        (return (call-leaf w7r_tbe_err req 0x204457465f454254 0x2073746365707865 0x73677261203131 0 0
+                           0 0 0 0 0)))
+      (if (= code 16) ;; TBE_FWD expects 9 args
+        (return (call-leaf w7r_tbe_err req 0x204457465f454254 0x2073746365707865 0x736772612039 0 0
+                           0 0 0 0 0)))
+      (if (= code 17) ;; TBE_QUANT_FWD expects 11 args
+        (return (call-leaf w7r_tbe_err req 0x4e4155515f454254 0x7865204457465f54 0x3131207374636570 0x7367726120 0
+                           0 0 0 0 0)))
+      (if (= code 18) ;; CUDA TBE_BWD_ADAGRAD requires CUDA backend
+        (return (call-leaf w7r_tbe_err req 0x4542542041445543 0x4144415f4457425f 0x7165722044415247 0x5543207365726975 0x656b636162204144
+                           0x646e 0 0 0 0)))
+      (if (= code 19) ;; CUDA TBE_FWD requires CUDA backend
+        (return (call-leaf w7r_tbe_err req 0x4542542041445543 0x716572204457465f 0x5543207365726975 0x656b636162204144 0x646e
+                           0 0 0 0 0)))
+      (if (= code 20) ;; bad TBE_* args
+        (return (call-leaf w7r_tbe_err req 0x5f45425420646162 0x73677261202a 0 0 0
+                           0 0 0 0 0)))
+      (return -2))
+
+    ;; Parses TBE_BWD_ADAGRAD (1), TBE_BWD_ADAGRAD_SR (2), TBE_QUANT_PACK (3), TBE_MMAP_OPEN (4) into W7RpcReq (160 B),
+    ;; the CUDA forms of TBE_BWD_ADAGRAD (5) and TBE_FWD (6), which a CUDA session (is_cuda) leaves to its own dispatcher,
+    ;; and the arity of the compute forms of TBE_FWD (7) and TBE_QUANT_FWD (8), whose correct forms stay with compute.
+    ;; Returns kind (1..6) ok, 0 not matched, -2 with the ERR_PARSE reply in req, -1 hostile. err is -3 for a bad pack format.
     (def w7rt_parse_tbe_rpc ((v (slice u8)) (flat (slice u8)) (meta (slice u8))
                              (ntoks i64) (is_cuda i64) (req (slice u8 mut))) -> i64
+      (if (or (!= (call-leaf w7r_bad_sl req) 0) (< (len req) 160)) (return -1))
       (if (or (!= (call-leaf w7r_bad_sl v) 0) (!= (call-leaf w7r_bad_sl flat) 0)
-              (!= (call-leaf w7r_bad_sl meta) 0) (!= (call-leaf w7r_bad_sl req) 0)
-              (< (len req) 160) (< ntoks 3) (> ntoks 64) (< (len meta) (shl ntoks 3)))
-        (return -1))
+              (!= (call-leaf w7r_bad_sl meta) 0)
+              (< ntoks 3) (> ntoks 256) (< (len meta) (shl ntoks 3)))
+        (progn (call-leaf w7r_tbe_bad req 20) (return -1)))
       (let ((vn i64 (len v)) (k i64 0))
         (if (or (< vn 7) (!= (load-u32 v 0) 1598374484)) (return 0))
         (if (and (= vn 15) (!= ntoks 25) (= (load-u64 v 0) 6864707674597311060) (= (load-u32 v 8) 1195459649) (= (load-u16 v 12) 16722) (= (at v 14) 68)) (set! k 1))
         (if (and (= vn 15) (= ntoks 25) (= (load-u64 v 0) 6864707674597311060) (= (load-u32 v 8) 1195459649) (= (load-u16 v 12) 16722) (= (at v 14) 68)) (set! k 5))
-        (if (and (= vn 7) (= ntoks 14) (= (load-u32 v 0) 1598374484) (= (load-u16 v 4) 22342) (= (at v 6) 68)) (set! k 6))
+        (if (and (= vn 7) (= (load-u32 v 0) 1598374484) (= (load-u16 v 4) 22342) (= (at v 6) 68))
+          (set! k (if (= ntoks 14) 6 (if (= ntoks 12) 0 7))))
+        (if (and (= vn 13) (!= ntoks 14) (= (load-u64 v 0) 5638882016423658068) (= (load-u32 v 8) 1464229716) (= (at v 12) 68)) (set! k 8))
         (if (and (= vn 18) (= (load-u64 v 0) 6864707674597311060) (= (load-u64 v 8) 6864683553658061889) (= (load-u16 v 16) 21075)) (set! k 2))
         (if (and (= vn 14) (= (load-u64 v 0) 5638882016423658068) (= (load-u32 v 8) 1095786324) (= (load-u16 v 12) 19267)) (set! k 3))
         (if (and (= vn 13) (= (load-u64 v 0) 5782988391226622548) (= (load-u32 v 8) 1162891103) (= (at v 12) 78)) (set! k 4))
-        (if (or (= k 0) (and (> k 4) (!= is_cuda 0))) (return 0))
+        (if (or (= k 0) (and (or (= k 5) (= k 6)) (!= is_cuda 0))) (return 0))
+        (if (>= k 7) (return (call-leaf w7r_tbe_bad req (+ 9 k))))
         (if (= k 5)
           (let ((i i64 15))
             (while (< i 23)
-              (if (= (call-leaf w7r_parse_i32 flat (call-leaf w7r_toff meta i) (call-leaf w7r_tlen meta i) req 104) 0) (return -2))
+              (if (= (call-leaf w7r_parse_i32 flat (call-leaf w7r_toff meta i) (call-leaf w7r_tlen meta i) req 104) 0)
+                (return (call-leaf w7r_tbe_bad req 14)))
               (set! i (+ i 1)))
+            (call-leaf w7r_tbe_bad req 18)
+            ;; The caller still parses the two f32 tokens; their refusal text follows the backend text at 72.
+            (put-u64! req 72 0x5f4457425f454254)
+            (put-u64! req 80 0x2044415247414441)
+            (put-u64! req 88 0x2073746365707865)
+            (put-u64! req 96 0x73677261203232)
             (return 5)))
         (if (= k 6)
           (let ((i i64 8))
             (while (< i 14)
-              (if (= (call-leaf w7r_parse_i32 flat (call-leaf w7r_toff meta i) (call-leaf w7r_tlen meta i) req 104) 0) (return -2))
+              (if (= (call-leaf w7r_parse_i32 flat (call-leaf w7r_toff meta i) (call-leaf w7r_tlen meta i) req 104) 0)
+                (return (call-leaf w7r_tbe_bad req 15)))
               (set! i (+ i 1)))
+            (call-leaf w7r_tbe_bad req 19)
             (return 6)))
         (field-put! W7RpcReq kind req 0 k)
         (field-put! W7RpcReq has_psw req 0 0)
@@ -978,45 +1077,45 @@
         (put-u64! req 144 0)
         (if (or (= k 1) (= k 2))
           (progn
-            (if (!= ntoks (if (= k 1) 18 21)) (return -2))
+            (if (!= ntoks (if (= k 1) 18 21)) (return (call-leaf w7r_tbe_bad req (if (= k 1) 1 5))))
             (let ((i i64 0))
               (while (< i 6)
                 (if (= (call-leaf w7r_parse_opt_h flat (call-leaf w7r_toff meta (+ 3 i))
                                   (call-leaf w7r_tlen meta (+ 3 i)) req (+ 48 (shl i 3))) 0)
-                  (return -2))
+                  (return (call-leaf w7r_tbe_bad req (if (= k 1) 2 6))))
                 (set! i (+ i 1))))
             (let ((o9 i64 (call-leaf w7r_toff meta 9)) (n9 i64 (call-leaf w7r_tlen meta 9)))
-              (if (= (call-leaf w7r_span_ok flat o9 n9) 0) (return -2))
+              (if (= (call-leaf w7r_span_ok flat o9 n9) 0) (return (call-leaf w7r_tbe_bad req (if (= k 1) 3 7))))
               (if (or (!= n9 4) (!= (load-u32 flat o9) 1701736302))
                 (progn
-                  (if (= (call-leaf w7r_parse_opt_h flat o9 n9 req 96) 0) (return -2))
+                  (if (= (call-leaf w7r_parse_opt_h flat o9 n9 req 96) 0) (return (call-leaf w7r_tbe_bad req (if (= k 1) 3 7))))
                   (field-put! W7RpcReq has_psw req 0 1))))
             (if (or (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 10) (call-leaf w7r_tlen meta 10) req 104) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 11) (call-leaf w7r_tlen meta 11) req 112) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 12) (call-leaf w7r_tlen meta 12) req 120) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 16) (call-leaf w7r_tlen meta 16) req 128) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 17) (call-leaf w7r_tlen meta 17) req 136) 0))
-              (return -2))
+              (return (call-leaf w7r_tbe_bad req (if (= k 1) 4 8))))
             (let ((md i64 (load-u64 req 128)) (ip i64 (load-u64 req 136)))
-              (if (or (and (!= md 0) (!= md 1)) (and (!= ip 0) (!= ip 1))) (return -2)))
+              (if (or (and (!= md 0) (!= md 1)) (and (!= ip 0) (!= ip 1))) (return (call-leaf w7r_tbe_bad req (if (= k 1) 4 8)))))
             (if (= k 2)
               (progn
                 (if (or (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 18) (call-leaf w7r_tlen meta 18) req 144) 0)
                         (= (call-leaf w7r_parse_u64 flat (call-leaf w7r_toff meta 19) (call-leaf w7r_tlen meta 19) req 32) 0)
                         (= (call-leaf w7r_parse_u64 flat (call-leaf w7r_toff meta 20) (call-leaf w7r_tlen meta 20) req 40) 0))
-                  (return -2))
+                  (return (call-leaf w7r_tbe_bad req (if (= k 1) 4 8))))
                 (let ((sm i64 (load-u64 req 144)))
-                  (if (and (!= sm 0) (!= sm 1)) (return -2)))))
+                  (if (and (!= sm 0) (!= sm 1)) (return (call-leaf w7r_tbe_bad req (if (= k 1) 4 8)))))))
             (return k)))
         (if (= k 3)
           (progn
-            (if (or (!= ntoks 7)
-                    (= (call-leaf w7r_parse_opt_h flat (call-leaf w7r_toff meta 3) (call-leaf w7r_tlen meta 3) req 48) 0)
+            (if (!= ntoks 7) (return (call-leaf w7r_tbe_bad req 9)))
+            (if (or (= (call-leaf w7r_parse_opt_h flat (call-leaf w7r_toff meta 3) (call-leaf w7r_tlen meta 3) req 48) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 4) (call-leaf w7r_tlen meta 4) req 104) 0)
                     (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 5) (call-leaf w7r_tlen meta 5) req 112) 0))
-              (return -2))
+              (return (call-leaf w7r_tbe_bad req 10)))
             (let ((o6 i64 (call-leaf w7r_toff meta 6)) (n6 i64 (call-leaf w7r_tlen meta 6)) (fp8 i64 0))
-              (if (= (call-leaf w7r_span_ok flat o6 n6) 0) (return -2))
+              (if (= (call-leaf w7r_span_ok flat o6 n6) 0) (return (call-leaf w7r_tbe_bad req 10)))
               (if (or (and (= n6 3) (= (load-u16 flat o6) 28774) (= (at flat (+ o6 2)) 56))
                       (and (= n6 4) (= (load-u32 flat o6) 862794853))
                       (and (= n6 6) (= (load-u32 flat o6) 862794853) (= (load-u16 flat (+ o6 4)) 28262)))
@@ -1024,28 +1123,28 @@
               (if (= fp8 1)
                 (put-u64! req 120 9)
                 (progn
-                  (if (= (call-leaf w7r_parse_i64 flat o6 n6 req 120) 0) (return -2))
+                  (if (= (call-leaf w7r_parse_i64 flat o6 n6 req 120) 0) (return (call-leaf w7r_tbe_bad req 10)))
                   (let ((b i64 (load-u64 req 120)))
                     (if (and (!= b 4) (!= b 8)) (field-put! W7RpcReq err req 0 -3))))))
             (return 3)))
         ;; k == 4: TBE_MMAP_OPEN
-        (if (and (!= ntoks 6) (!= ntoks 7)) (return -2))
+        (if (and (!= ntoks 6) (!= ntoks 7)) (return (call-leaf w7r_tbe_bad req 11)))
         (let ((dt i64 (call-leaf w7r_parse_dtype flat (call-leaf w7r_toff meta 4) (call-leaf w7r_tlen meta 4))))
           (if (or (< dt 0)
                   (= (call-leaf w7r_parse_i64 flat (call-leaf w7r_toff meta 5) (call-leaf w7r_tlen meta 5) req 104) 0))
-            (return -2))
+            (return (call-leaf w7r_tbe_bad req 12)))
           (field-put! W7RpcReq dtype req 0 dt)
           (put-u64! req 112 0)
           (if (= ntoks 7)
             (let ((o6 i64 (call-leaf w7r_toff meta 6)) (n6 i64 (call-leaf w7r_tlen meta 6)))
-              (if (= (call-leaf w7r_span_ok flat o6 n6) 0) (return -2))
+              (if (= (call-leaf w7r_span_ok flat o6 n6) 0) (return (call-leaf w7r_tbe_bad req 13)))
               (if (or (and (= n6 1) (= (at flat o6) 49))
                       (and (= n6 10) (= (load-u64 flat o6) 7308324466019889783) (= (load-u16 flat (+ o6 8)) 12605)))
                 (put-u64! req 112 1)
                 (if (or (and (= n6 1) (= (at flat o6) 48))
                         (and (= n6 10) (= (load-u64 flat o6) 7308324466019889783) (= (load-u16 flat (+ o6 8)) 12349)))
                   (put-u64! req 112 0)
-                  (return -2)))))
+                  (return (call-leaf w7r_tbe_bad req 13))))))
           (return 4))))))
 
 ;; Protocol verb dispatch classifier (maps all 48 non-compute daemon verbs to compact integer IDs 1..48).
@@ -1127,6 +1226,11 @@
           (if (and (= n 8) (= (load-u64 v 0) 3617312253899195731)) (return 42))
           (if (and (= n 15) (= (load-u64 v 0) 5638872116525024595) (= (load-u32 v 8) 1380402015) (= (load-u16 v 12) 20545) (= (at v 14) 72)) (return 43))
           (return 0)))
+      (if (= c0 84)
+        (progn
+          (if (and (= n 7) (= (load-u32 v 0) 1598374484) (= (load-u16 v 4) 22342) (= (at v 6) 68)) (return 47))
+          (if (and (= n 13) (= (load-u64 v 0) 5638882016423658068) (= (load-u32 v 8) 1464229716) (= (at v 12) 68)) (return 48))
+          (return 0)))
       (if (= c0 85)
         (progn
           (if (and (= n 6) (= (load-u32 v 0) 1330401365) (= (load-u16 v 4) 17473)) (return 44))
@@ -1137,7 +1241,8 @@
     (def- w7r_ctrl_verb ((id i64)) -> i64
       (return (bit-and (shr 68460193385976 id) 1)))
 
-    ;; Classifies daemon protocol verbs into compact IDs 1..46 (0 if compute / dist / tbe / ext / unknown, -1 hostile).
+    ;; Classifies daemon protocol verbs into compact IDs 1..48 (47/48 are TBE_FWD/TBE_QUANT_FWD, whose compute forms the caller
+    ;; keeps only at their own arity; 0 if other compute / dist / tbe / ext / unknown, -1 hostile).
     ;; Bit 8 of the result is set when the verb's arguments go through w7rt_ctrl_args.
     (def w7rt_verb_dispatch_id ((v (slice u8))) -> i64
       (if (!= (call-leaf w7r_bad_sl v) 0) (return -1))

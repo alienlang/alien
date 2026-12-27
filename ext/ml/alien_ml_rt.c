@@ -3575,6 +3575,7 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                                                       char **toks, const W7Toks *tk) {
 #define E_BUF errcode, errbuf, sizeof(errbuf)
 #define R_ERR(c, m) rt_ret_err(fd, req_id, (c), (m))
+#define T_ERR(c, f) (snprintf(errbuf, sizeof(errbuf), f, verb), R_ERR(c, errbuf))
     if (vid == 3) {
         handle_batch_run(st, fd, req_id, ca[0]);
         return true;
@@ -3654,17 +3655,15 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
     if (verb[0] == 'T') {
         int64_t rk = w7rt_parse_tbe_rpc((const uint8_t *)verb, (int64_t)strlen(verb), W7_TOKS(*tk), st->is_cuda ? 1 : 0,
                                         (uint8_t *)&rr, (int64_t)sizeof(rr));
-        if (rk == 0) return false;
-        if (rk < 0) return R_ERR("ERR_PARSE", "bad TBE_* args");
+        if (rk <= 0) return rk < 0 && R_ERR((char *)&rr, (char *)&rr + 24);
         char errcode[64] = {0}, errbuf[256] = {0};
         uint64_t out_h = 0, out2_h = 0;
         bool ok = false;
         if (rk == 5 || rk == 6) {
-            float lr = 0.0f, eps = 0.0f;
-            if (rk == 5 && (!rt_ext_parse_f32(toks[23], &lr) || !rt_ext_parse_f32(toks[24], &eps))) {
-                return R_ERR("ERR_PARSE", "TBE_BWD_ADAGRAD expects 22 args");
-            }
-            return R_ERR("ERR_INVALID_ARG", "CUDA TBE requires CUDA backend");
+            float lr, eps;
+            if (rk == 5 && (!rt_ext_parse_f32(toks[23], &lr) || !rt_ext_parse_f32(toks[24], &eps)))
+                return R_ERR((char *)&rr, (char *)&rr + 72);
+            return R_ERR("ERR_INVALID_ARG", (char *)&rr + 24);
         }
         if (rk == 4) {
             ok = rt_op_tbe_mmap_open(st, toks[3], (RtDtype)rr.dtype, rr.i[0], rr.i[1] != 0, &out_h, E_BUF);
@@ -3676,13 +3675,13 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
                              : rt_op_tbe_quant_pack(st, sw, rr.i[0], rr.i[1], (int)rr.i[2], &out_h, &out2_h, E_BUF);
         } else {
             RtSlot *spsw = NULL, *s[6];
-            if (rr.has_psw && !(spsw = rt_lookup_handle(st, rr.h[6]))) return R_ERR("ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD psw handle");
+            if (rr.has_psw && !(spsw = rt_lookup_handle(st, rr.h[6]))) return T_ERR("ERR_STALE_HANDLE", "stale %s psw handle");
             AlienArg lr_a, eps_a, wd_a;
             if (!rt_parse_scalar_val(DT_F64, toks[13], &lr_a) || !rt_parse_scalar_val(DT_F64, toks[14], &eps_a) ||
-                !rt_parse_scalar_val(DT_F64, toks[15], &wd_a)) return R_ERR("ERR_PARSE", "bad TBE_BWD_ADAGRAD scalar args");
+                !rt_parse_scalar_val(DT_F64, toks[15], &wd_a)) return T_ERR("ERR_PARSE", "bad %s scalar args");
             for (int i = 0; i < 6; ++i) {
                 s[i] = rt_lookup_handle(st, rr.h[i]);
-                if (i == 2 && (!s[0] || !s[1] || !s[2])) return R_ERR("ERR_STALE_HANDLE", "stale TBE_BWD_ADAGRAD handle");
+                if (i == 2 && (!s[0] || !s[1] || !s[2])) return T_ERR("ERR_STALE_HANDLE", "stale %s handle");
             }
             int64_t active_rows = 0;
             out_h = rr.h[0];
@@ -3703,6 +3702,7 @@ RT_NOINLINE static bool rt_handle_plan_dist_tbe_verbs(RtState *st, int fd, uint6
     }
     return false;
 #undef R_ERR
+#undef T_ERR
 #undef E_BUF
 }
 
@@ -3972,7 +3972,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     if (rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)) return true;
 
     /* Fast path for standalone compute verbs (GEMM, QGEMM, EW_*, PAGED_ATTN, etc.). */
-    if (is_compute_verb(verb, hdr.t2_len) && !(verb[0] == 'T' && V_IS("TBE_FWD") && ntoks == 14)) {
+    if (is_compute_verb(verb, hdr.t2_len) && !(vid >= 47 && ntoks != (vid == 47 ? 12 : 14))) {
         uint64_t out_h = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
         if (!exec_compute_op(st, toks + 2, meta + 2, ntoks - 2, false, NULL, 0, &out_h, E_BUF)) {
