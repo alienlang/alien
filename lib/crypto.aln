@@ -158,7 +158,9 @@
 
   ;; Encode an arbitrary byte string as lowercase ASCII hexadecimal.
   (def hex-encode ((data str)) -> str
-    (let ((n (len data))) (hex-encode-loop data 0 n (strbuf-new (fx* 2 n)))))
+    (let ((n (len data)))
+      (if (fx> n 33554432) (b64-limit-error)
+        (hex-encode-loop data 0 n (strbuf-new (fx* 2 n))))))
 
   ;; Decode four ASCII hex digits (either case, little-endian word x) to two bytes, or a negative number if any is
   ;; invalid, without a branch or table lookup on them (hex also carries keys). All four are range-checked at once: bit 7
