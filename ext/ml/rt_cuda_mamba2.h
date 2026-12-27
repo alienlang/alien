@@ -3,15 +3,14 @@
 
 /* -------------------------------------------------------------------------
  * Native Mamba-2 Structured State Space (SSD) & Hybrid Serving Kernels:
- * thin C11 CUDA driver wrappers. Pure-CPU validation, shape/overflow/aliasing/
- * alignment checks and split/grid planning live in
- * ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln (w4c_m2_plan_op).
+ * thin C11 CUDA driver wrappers. The verb table, validation, shape/overflow/aliasing/
+ * alignment checks, split/grid planning and the parameters of every launch live in
+ * ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln (w4c_m2_verb, w4c_m2_run).
  * Pure-Alien PTX overlay (rt_cuda_mamba2_ptx.h) is emitted at build time from
  * ext/ml/kernels/emit_mamba2.aln (13 entries, 0 .local, 0 spills, 0 B stack).
  * ------------------------------------------------------------------------- */
 
 #include "rt_common.h"
-#include <float.h>
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #ifndef ALIEN_ML_HAVE_W4C_LEAVES
@@ -20,23 +19,135 @@
 #include "rt_cuda_mamba2_ptx.h"
 #endif
 
+/* Contract of one verb, packed in the word that a *_verb leaf returns. opt is the mask of the tensors that may be 0. */
+typedef struct { uint8_t op, ns, ni, kind; uint16_t opt; uint8_t nargs, extra; } RtCuVerb;
+_Static_assert(sizeof(RtCuVerb) == 8 && offsetof(RtCuVerb, opt) == 4 && offsetof(RtCuVerb, nargs) == 6, "RtCuVerb must match the *_verb leaves");
 
-#ifdef ALIEN_ML_HAVE_W4C_LEAVES
-extern int64_t w4c_m2_plan_op(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len,
-                              uint8_t *out, int64_t out_len);
-#endif
+/* One launch that a *_run leaf queued. par[0] is the number of kernel parameters, and the bytes after it index the words
+ * that hold them: the tensors and integers of the verb in their order, then words that each family adds. */
+typedef struct { int32_t fn; uint32_t gx, gy, gz, bx, pad; uint8_t par[24]; } RtCuStep;
+_Static_assert(sizeof(RtCuStep) == 48 && offsetof(RtCuStep, bx) == 16 && offsetof(RtCuStep, par) == 24, "RtCuStep must match the *_run leaves");
 
-enum {
-    RT_M2_FN_CONV_PREFILL_Z0 = 0, RT_M2_FN_CONV_PREFILL_INIT, RT_M2_FN_CONV_STEP,
-    RT_M2_FN_SSD_PREFILL, RT_M2_FN_GROUP_RMSNORM, RT_M2_FN_SSD_STEP_DIRECT, RT_M2_FN_SSD_STEP_SPLIT,
-    RT_M2_FN_RELU2_BF16, RT_M2_FN_NOPE_KV_WRITE, RT_M2_FN_NOPE_PREFILL_QKV,
-    RT_M2_FN_BHSD_TO_BSD, RT_M2_FN_STEP_PREP, RT_M2_FN_BF16_GEMV_M1, RT_M2_NFN
-};
+/* An *_exec function parses the arguments of a verb and plans them, with the request and the tensor descriptors on its stack.
+ * Descriptors, and in the families with small verbs also the request, are arrays of run-time size in a block, so that they
+ * are gone before the driver runs. What stays are words that hold the kernel parameters: the tensors, the integers, then
+ * words that the family adds.
+ * A dispatcher sees the verbs of all families. Where a *_request function holds its body, the dispatcher only compares the
+ * prefix and calls it with its own arguments, so that a verb of another family needs no stack. */
+
+/* Returns 1 in a way that the compiler cannot fold, so that an array of this size leaves the stack with its block. */
+static inline int rt_cu_verb_one(RtCuVerb v) { return 1 + (v.extra >> 7); }
+
+/* Requirements on a tensor that rt_cu_verb_slot looks up. */
+enum { RT_CU_ON_DEV = 1, RT_CU_HAS_PTR = 2, RT_CU_HAS_NUMEL = 4 };
+
+/* Unpacks the word of a *_verb leaf. Functions that are not inlined take the word: compilers pass the parts of a struct one
+ * by one, on the stack. */
+static inline RtCuVerb rt_cu_verb(int64_t word) {
+    RtCuVerb v;
+    memcpy(&v, &word, sizeof(v));
+    return v;
+}
+
+/* Looks up tensor i of a verb and stores its handle in h. A 0 handle gives NULL where opt, the mask of the optional ones,
+ * allows it. */
+static inline bool rt_cu_verb_slot(RtState *st, const char *tok, uint32_t opt, int i, unsigned need, const RtSlot **out, uint64_t *h) {
+    if (!rt_parse_u64(tok, h)) return false;
+    *out = NULL;
+    if (*h == 0) return ((opt >> i) & 1u) != 0;
+    const RtSlot *s = rt_lookup_handle(st, *h);
+    *out = s;
+    return s && (!(need & RT_CU_ON_DEV) || s->is_cuda) && (!(need & RT_CU_HAS_PTR) || s->dev_ptr) && (!(need & RT_CU_HAS_NUMEL) || s->numel >= 0);
+}
+
+/* Looks up all tensors of a verb, in order, and stores the slots as words for rt_cu_verb_at. */
+static inline bool rt_cu_verb_slots(RtState *st, char **a, RtCuVerb v, unsigned need, uint64_t *w) {
+    for (int i = 0, n = v.ns; i < n; ++i) {
+        const RtSlot *s;
+        uint64_t h;
+        if (!rt_cu_verb_slot(st, a[i], v.opt, i, need, &s, &h)) return false;
+        w[i] = (uint64_t)(uintptr_t)s;
+    }
+    return true;
+}
+
+/* The slot that rt_cu_verb_slots stored. */
+static inline const RtSlot *rt_cu_verb_at(const uint64_t *w) { return (const RtSlot *)(uintptr_t)*w; }
+
+/* Parses n integers that fit in 32 bits. */
+static inline bool rt_cu_verb_ints(char **a, int n, uint64_t *w) {
+    for (int i = 0; i < n; ++i) {
+        int64_t k;
+        if (!rt_parse_i64(a[i], &k) || k != (int32_t)k) return false;
+        w[i] = (uint64_t)k;
+    }
+    return true;
+}
+
+/* The same, and copies them to the request of the planner. */
+static inline bool rt_cu_verb_req_ints(char **a, int n, int64_t *req, uint64_t *w) {
+    for (int i = 0; i < n; ++i) {
+        int64_t k;
+        if (!rt_parse_i64(a[i], &k) || k != (int32_t)k) return false;
+        req[i] = k; w[i] = (uint64_t)k;
+    }
+    return true;
+}
+
+/* Copies n parsed integers, mostly two or three, into a request. volatile keeps the loop from becoming a call or vector code. */
+static inline void rt_cu_verb_copy(int64_t *dst, const uint64_t *w, int n) {
+    for (int i = 0; i < n; ++i) *(volatile int64_t *)&dst[i] = (int64_t)w[i];
+}
+
+/* Turns a parameter word that holds the bits of a double into a float. */
+static inline void rt_cu_verb_narrow(uint64_t *w) {
+    double d;
+    memcpy(&d, w, sizeof(d));
+    const float v = (float)d;
+    memcpy(w, &v, sizeof(v));
+}
+
+/* Error text "<verb><tail>", without run-time formatting in the usual buffer. */
+static inline void rt_cu_verb_text(char *errbuf, size_t errsz, const char *verb, const char *tail) {
+    const size_t n = strlen(verb), m = strlen(tail) + 1;
+    if (errsz < n + m) { snprintf(errbuf, errsz, "%s%s", verb, tail); return; }
+    memcpy(errbuf, verb, n);
+    memcpy(errbuf + n, tail, m);
+}
+
+/* Keeps tensors alive with the CUDA Graph under capture, if any. */
+static bool rt_cuda_flash_capture_slots(RtState *st, const uint64_t *handles, int count, char *errcode, char *errbuf, size_t errsz);
+
+/* Submits a queued launch with the parameter words w. The array of pointers to them has room for cap, a multiple of 4. */
+static inline __attribute__((always_inline)) CUresult rt_cu_verb_submit(RtState *st, const CUfunction *fns, uint64_t *w, const RtCuStep *q, int cap) {
+    void *params[cap];
+    const uint8_t *p = q->par + 1;
+    int i = 0;
+    do { /* Every kernel has parameters. The bytes after the last one are 0. volatile prevents a vector form for long lists. */
+        params[i] = &w[p[i]]; params[i + 1] = &w[p[i + 1]]; params[i + 2] = &w[p[i + 2]]; *(void *volatile *)&params[i + 3] = &w[p[i + 3]];
+        i += 4;
+    } while (i < q->par[0]);
+    CUresult r = st->cu.cuLaunchKernel(fns[q->fn], q->gx, q->gy, q->gz, q->bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
+    if (r == CUDA_SUCCESS) st->cuda_launches++;
+    return r;
+}
+
+/* The same out of line, with no more stack than the kernel needs. */
+static RT_NOINLINE CUresult rt_cu_verb_launch(RtState *st, const CUfunction *fns, uint64_t *w, const RtCuStep *q) {
+    return rt_cu_verb_submit(st, fns, w, q, (q->par[0] + 3) & ~3);
+}
 
 #define RT_M2_ERR(code, ...) do { \
         if (errcode) snprintf(errcode, 64, "%s", code); \
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, __VA_ARGS__); \
     } while (0)
+
+#ifdef ALIEN_ML_HAVE_W4C_LEAVES
+extern int64_t w4c_m2_verb(const uint8_t *verb, int64_t verb_len);
+extern int64_t w4c_m2_run(const uint8_t *req, int64_t req_len, const uint8_t *slots, int64_t slots_len, uint8_t *plan, int64_t plan_len,
+                          uint8_t *q, int64_t q_len);
+
+enum { RT_M2_NFN = 13 };
 
 static bool rt_m2_supported(const RtState *st) {
     int arch = 0;
@@ -51,45 +162,19 @@ static bool rt_m2_ensure_module(RtState *st, char *errcode, char *errbuf, size_t
     RT_M2_ERR("ERR_NO_CUDA", "Mamba-2 built without generated PTX overlay");
     return false;
 #else
-    CUmodule mod = NULL;
-    CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_M2_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS) { RT_M2_ERR("ERR_CUDA", "cuModuleLoadDataEx(mamba2) failed: %d", r); return false; }
     static const char *const names[RT_M2_NFN] = {
         "m2_conv1d_silu_prefill_z0", "m2_conv1d_silu_prefill_init", "m2_conv1d_silu_step",
         "m2_ssd_scan_prefill", "m2_group_rmsnorm_gated", "m2_ssd_step_direct", "m2_ssd_step_split",
         "m2_relu2_bf16", "m2_nope_kv_write_bf16", "m2_nope_prefill_qkv_bf16",
         "m2_bhsd_to_bsd_bf16", "m2_step_prep", "m2_bf16_gemv_m1"
     };
-    CUfunction fn[RT_M2_NFN];
-    for (int i = 0; i < RT_M2_NFN; ++i) {
-        if (st->cu.cuModuleGetFunction(&fn[i], mod, names[i]) != CUDA_SUCCESS) {
-            st->cu.cuModuleUnload(mod);
-            RT_M2_ERR("ERR_CUDA", "cuModuleGetFunction(%s) failed", names[i]);
-            return false;
-        }
-    }
-    memcpy(st->cu.m2_fn, fn, sizeof(fn));
+    CUmodule mod = NULL;
+    const CUresult r = st->cu.cuModuleLoadDataEx(&mod, RT_M2_PTX, 0, NULL, NULL);
+    if (!rt_cu_module_fns(st, r, &mod, names, RT_M2_NFN, st->cu.m2_fn, "cuModuleLoadDataEx(mamba2) failed: %d",
+                          "cuModuleGetFunction(%s) failed", errcode, errbuf, errsz)) return false;
     st->cu.m2_mod = mod;
     return true;
 #endif
-}
-
-static bool rt_m2_slots(RtState *st, char **a, int n, uint32_t opt_mask, RtSlot **s) {
-    for (int i = 0; i < n; ++i) {
-        uint64_t h = 0;
-        s[i] = NULL;
-        if (!rt_parse_u64(a[i], &h)) return false;
-        if (h == 0) { if (!((opt_mask >> i) & 1u)) return false; continue; }
-        RtSlot *sl = rt_lookup_handle(st, h);
-        if (!sl || !sl->is_cuda || !sl->dev_ptr) return false;
-        s[i] = sl;
-    }
-    return true;
-}
-
-static bool rt_m2_raw_ints(char **a, int n, int64_t *dst) {
-    for (int i = 0; i < n; ++i) { int v = 0; if (!rt_parse_int(a[i], &v)) return false; dst[i] = (int64_t)v; }
-    return true;
 }
 
 static bool rt_m2_parse_f64(const char *s, double *out) {
@@ -102,224 +187,103 @@ static bool rt_m2_parse_f64(const char *s, double *out) {
     return true;
 }
 
-static int64_t rt_m2_plan(const W4cReq *req, RtSlot *const *s, int ns, int tag_i, const RtSlot *tag_ref,
-                          W4cPlan *pl, char *errcode, char *errbuf, size_t errsz, const char *msg) {
-    memset(pl, 0, sizeof(*pl));
-#ifdef ALIEN_ML_HAVE_W4C_LEAVES
-    W4cSlot ws[10];
-    for (int i = 0; i < ns; ++i) ws[i] = w4c_pack_slot(s[i], i == tag_i && s[i] && s[i] == tag_ref);
-    int64_t rc = w4c_m2_plan_op((const uint8_t *)req, (int64_t)sizeof(*req),
-                                (const uint8_t *)ws, (int64_t)((size_t)ns * sizeof(W4cSlot)),
-                                (uint8_t *)pl, (int64_t)sizeof(*pl));
-    if (rc < 0) RT_M2_ERR("ERR_INVALID_ARG", "%s", msg);
-    return rc;
-#else
-    (void)req; (void)s; (void)ns; (void)tag_i; (void)tag_ref; (void)msg;
-    RT_M2_ERR("ERR_NO_CUDA", "mamba2 requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_omni_mamba2_leaves.o");
-    return -1;
-#endif
-}
-
-static int rt_m2_launch(RtState *st, int fni, unsigned gx, unsigned gy, unsigned gz, unsigned bx,
-                        void **params, char *errcode, char *errbuf, size_t errsz) {
-    CUresult r = st->cu.cuLaunchKernel(st->cu.m2_fn[fni], gx, gy, gz, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) { RT_M2_ERR("ERR_CUDA", "cuLaunchKernel(mamba2 fn %d) failed: %d", fni, r); return -1; }
-    st->cuda_launches++;
-    return 1;
-}
-
-static int rt_m2_conv1d_prefill(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5]; W4cReq req = {.op = 0}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 5, 1u << 2, s) || !rt_m2_raw_ints(a + 5, 6, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_CONV1D_SILU_PREFILL: bad handles or integers"); return -1;
+/* Parses the arguments of a verb in their order: tensors, integers, then an epsilon, a u64 count or one more tensor. */
+static RT_NOINLINE bool rt_m2_args(RtState *st, int64_t word, char **a, uint64_t *w) {
+    const RtCuVerb v = rt_cu_verb(word);
+    const int x = v.ns + v.ni;
+    double eps;
+    if (!rt_cu_verb_slots(st, a, v, RT_CU_ON_DEV | RT_CU_HAS_PTR, w) || !rt_cu_verb_ints(a + v.ns, v.ni, w + v.ns)) return false;
+    if (v.kind == 2) return rt_parse_u64(a[x], &w[x]);
+    if (v.kind == 3) {
+        const RtSlot *s;
+        uint64_t h;
+        if (!rt_cu_verb_slot(st, a[x], 0u, 0, RT_CU_ON_DEV | RT_CU_HAS_PTR, &s, &h)) return false;
+        w[x] = (uint64_t)(uintptr_t)s;
     }
-    if (rt_m2_plan(&req, s, 5, -1, NULL, &pl, errcode, errbuf, errsz, "M2_CONV1D_SILU_PREFILL: invalid dims/shape/alignment/aliasing") < 0) return -1;
+    if (v.kind == 1) {
+        if (!rt_m2_parse_f64(a[x], &eps) || !(eps >= 0.0)) return false;
+        memcpy(&w[x], &eps, sizeof(eps));
+    }
+    return true;
+}
+
+/* Reports a request with bad arguments, or one that the planner refused. */
+static int rt_m2_refuse(int op, bool parsed, const char *verb, char *errcode, char *errbuf, size_t errsz) {
+    static const char *const k_args[11] = {
+        ": bad handles or integers", ": bad handles or integers", ": bad handles or integers", ": bad args", ": bad args",
+        " expects x out numel>=1", ": bad args", ": bad args", ": bad args", ": bad args", ": bad args"
+    };
+    static const char *const k_plan[11] = {
+        ": invalid dims/shape/alignment/aliasing", ": invalid dims/shape/alignment/aliasing", ": invalid dims/shape/alignment/aliasing",
+        ": invalid dims/shape/aliasing", ": invalid dims/shape/alignment/aliasing", ": invalid numel/shape/alignment/aliasing",
+        ": invalid dims/shape/aliasing", ": invalid dims/shape/aliasing", ": invalid dims or distinct bf16 slots",
+        ": invalid dims/i32 slots/aliasing", ": invalid dims/slots/alignment/aliasing"
+    };
+    if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+    if (errbuf && errsz > 0) rt_cu_verb_text(errbuf, errsz, verb, parsed ? k_plan[op] : k_args[op]);
+    return -1;
+}
+
+/* Plans and submits one kernel verb. */
+static RT_NOINLINE int rt_m2_exec(RtState *st, int64_t word, char **toks, char *errcode, char *errbuf, size_t errsz) {
+    const RtCuVerb v = rt_cu_verb(word);
+    const int ns = v.ns, ni = v.ni, x = ns + ni;
+    RtCuStep q;
+    uint64_t w[x + 1]; /* w[x]: epsilon, count, extra tensor or the value of w4c_m2_run. */
+    int64_t aux;
+    if (!rt_m2_args(st, word, toks + 3, w)) return rt_m2_refuse(v.op, false, toks[2], errcode, errbuf, errsz);
+    {
+        const int n = ns + (v.kind == 3);
+        const uint64_t first = w[0];
+        struct { W4cReq req; W4cPlan plan; } r[rt_cu_verb_one(v)];
+        W4cSlot slots[n];
+        /* The planner allows an output to be exactly the first tensor in the verbs that work in place. */
+        for (int i = 0; i < ns; ++i) {
+            slots[i] = w4c_pack_slot(rt_cu_verb_at(&w[i]), i > 0 && w[i] == first);
+            w[i] = slots[i].dev_ptr;
+        }
+        if (n > ns) {
+            slots[ns] = w4c_pack_slot(rt_cu_verb_at(&w[x]), false);
+            w[x] = slots[ns].dev_ptr;
+        }
+        r->req.op = v.op;
+        rt_cu_verb_copy(r->req.p, w + ns, ni);
+        if (ni == 0) r->req.p[0] = (int64_t)w[x]; /* the u64 count */
+        memset(&r->plan, 0, sizeof(r->plan));
+        aux = w4c_m2_run((const uint8_t *)&r->req, (int64_t)sizeof(r->req), (const uint8_t *)slots, (int64_t)sizeof(slots),
+                         (uint8_t *)&r->plan, (int64_t)sizeof(r->plan), (uint8_t *)&q, (int64_t)sizeof(q));
+    }
+    if (aux < 0) return rt_m2_refuse(v.op, true, toks[2], errcode, errbuf, errsz);
     if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2] ? s[2]->dev_ptr : 0, p3 = s[3]->dev_ptr, p4 = s[4]->dev_ptr;
-    uint32_t uB = (uint32_t)req.p[0], uS = (uint32_t)req.p[1], uC = (uint32_t)req.p[2], ups = (uint32_t)req.p[3], ux = (uint32_t)req.p[4];
-    void *params[] = {&p0, &p1, &p2, &p3, &p4, &uB, &uS, &uC, &ups, &ux};
-    if (pl.fn == 0)
-        return rt_m2_launch(st, RT_M2_FN_CONV_PREFILL_Z0, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, 256u, params, errcode, errbuf, errsz);
-    if ((pl.flags & 1u) && st->cu.cuMemsetD8Async(p3, 0, (size_t)pl.v[0], st->cu.stream) != CUDA_SUCCESS) {
+    if (v.op == 0 && aux && st->cu.cuMemsetD8Async((CUdeviceptr)w[3], 0, (size_t)aux, st->cu.stream) != CUDA_SUCCESS) {
         RT_M2_ERR("ERR_CUDA", "M2_CONV1D_SILU_PREFILL: memset conv_state failed"); return -1;
     }
-    return rt_m2_launch(st, RT_M2_FN_CONV_PREFILL_INIT, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
+    if (v.kind == 0) w[x] = (uint64_t)aux;
+    if (v.kind == 1) rt_cu_verb_narrow(&w[x]);
+    CUresult r = rt_cu_verb_launch(st, st->cu.m2_fn, w, &q);
+    if (r != CUDA_SUCCESS) { RT_M2_ERR("ERR_CUDA", "cuLaunchKernel(mamba2 fn %d) failed: %d", (int)q.fn, r); return -1; }
+    return 1;
 }
-
-static int rt_m2_conv1d_step(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5]; W4cReq req = {.op = 1}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 5, 1u << 2, s) || !rt_m2_raw_ints(a + 5, 4, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_CONV1D_SILU_STEP: bad handles or integers"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 5, -1, NULL, &pl, errcode, errbuf, errsz, "M2_CONV1D_SILU_STEP: invalid dims/shape/alignment/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2] ? s[2]->dev_ptr : 0, p3 = s[3]->dev_ptr, p4 = s[4]->dev_ptr;
-    uint32_t uB = (uint32_t)req.p[0], uC = (uint32_t)req.p[1], ups = (uint32_t)req.p[2], ux = (uint32_t)req.p[3];
-    void *params[] = {&p0, &p1, &p2, &p3, &p4, &uB, &uC, &ups, &ux};
-    return rt_m2_launch(st, RT_M2_FN_CONV_STEP, (unsigned)pl.gx, (unsigned)pl.gy, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_ssd_prefill(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7]; W4cReq req = {.op = 2}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 7, 0u, s) || !rt_m2_raw_ints(a + 7, 9, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_SSD_SCAN_PREFILL: bad handles or integers"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 7, -1, NULL, &pl, errcode, errbuf, errsz, "M2_SSD_SCAN_PREFILL: invalid dims/shape/alignment/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[7]; for (int i = 0; i < 7; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t u[9]; for (int i = 0; i < 9; ++i) u[i] = (uint32_t)req.p[i];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6],
-                      &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &u[7], &u[8]};
-    return rt_m2_launch(st, RT_M2_FN_SSD_PREFILL, (unsigned)pl.gx, (unsigned)pl.gy, (unsigned)pl.gz, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_group_rmsnorm(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[4]; W4cReq req = {.op = 3}; W4cPlan pl; double eps_d = 0.0;
-    if (!rt_m2_slots(st, a, 4, 0u, s) || !rt_m2_raw_ints(a + 4, 5, req.p) || !rt_m2_parse_f64(a[9], &eps_d) || !(eps_d >= 0.0)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_GROUP_RMSNORM_GATED: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 4, 3, s[0], &pl, errcode, errbuf, errsz, "M2_GROUP_RMSNORM_GATED: invalid dims/shape/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p0 = s[0]->dev_ptr, p1 = s[1]->dev_ptr, p2 = s[2]->dev_ptr, p3 = s[3]->dev_ptr;
-    uint32_t u[5]; for (int i = 0; i < 5; ++i) u[i] = (uint32_t)req.p[i];
-    float eps = (float)eps_d;
-    void *params[] = {&p0, &p1, &p2, &p3, &u[0], &u[1], &u[2], &u[3], &u[4], &eps};
-    return rt_m2_launch(st, RT_M2_FN_GROUP_RMSNORM, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_ssd_step(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[10]; W4cReq req = {.op = 4}; W4cPlan pl; double eps_d = 0.0;
-    if (!rt_m2_slots(st, a, 10, (1u << 8) | (1u << 9), s) || !rt_m2_raw_ints(a + 10, 8, req.p) ||
-        !rt_m2_parse_f64(a[18], &eps_d) || !(eps_d >= 0.0)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_SSD_STEP: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 10, -1, NULL, &pl, errcode, errbuf, errsz, "M2_SSD_STEP: invalid dims/shape/alignment/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[10]; for (int i = 0; i < 10; ++i) p[i] = s[i] ? s[i]->dev_ptr : 0;
-    uint32_t u[8]; for (int i = 0; i < 8; ++i) u[i] = (uint32_t)req.p[i];
-    float eps = (float)eps_d;
-    if (pl.flags & 1u) {
-        void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7], &p[8], &p[9],
-                          &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &u[7], &eps};
-        return rt_m2_launch(st, RT_M2_FN_SSD_STEP_SPLIT, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-    }
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &p[7],
-                      &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &u[6], &u[7], &eps};
-    return rt_m2_launch(st, RT_M2_FN_SSD_STEP_DIRECT, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_relu2_bf16(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[2]; uint64_t numel = 0; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 2, 0u, s) || !rt_parse_u64(a[2], &numel)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_RELU2_BF16 expects x out numel>=1"); return -1;
-    }
-    W4cReq req = {.op = 5, .p = {(int64_t)numel}};
-    if (rt_m2_plan(&req, s, 2, 1, s[0], &pl, errcode, errbuf, errsz, "M2_RELU2_BF16: invalid numel/shape/alignment/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = s[0]->dev_ptr, po = s[1]->dev_ptr;
-    void *params[] = {&px, &po, &numel};
-    return rt_m2_launch(st, RT_M2_FN_RELU2_BF16, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_nope_kv_write(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5]; W4cReq req = {.op = 6}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 5, 0u, s) || !rt_m2_raw_ints(a + 5, 5, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_NOPE_KV_WRITE_BF16: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 5, -1, NULL, &pl, errcode, errbuf, errsz, "M2_NOPE_KV_WRITE_BF16: invalid dims/shape/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[5]; for (int i = 0; i < 5; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t u[5], ums = (uint32_t)pl.v[0];
-    for (int i = 0; i < 5; ++i) u[i] = (uint32_t)req.p[i];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &u[0], &u[1], &u[2], &u[3], &u[4], &ums};
-    return rt_m2_launch(st, RT_M2_FN_NOPE_KV_WRITE, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_nope_prefill_qkv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[7]; W4cReq req = {.op = 7}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 7, 0u, s) || !rt_m2_raw_ints(a + 7, 6, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_NOPE_PREFILL_QKV_BF16: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 7, -1, NULL, &pl, errcode, errbuf, errsz, "M2_NOPE_PREFILL_QKV_BF16: invalid dims/shape/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[7]; for (int i = 0; i < 7; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t u[6], ums = (uint32_t)pl.v[0];
-    for (int i = 0; i < 6; ++i) u[i] = (uint32_t)req.p[i];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &p[5], &p[6], &u[0], &u[1], &u[2], &u[3], &u[4], &u[5], &ums};
-    return rt_m2_launch(st, RT_M2_FN_NOPE_PREFILL_QKV, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_bhsd_to_bsd(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[2]; W4cReq req = {.op = 8}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 2, 0u, s) || !rt_m2_raw_ints(a + 2, 4, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_BHSD_TO_BSD_BF16: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 2, -1, NULL, &pl, errcode, errbuf, errsz, "M2_BHSD_TO_BSD_BF16: invalid dims or distinct bf16 slots") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr ps = s[0]->dev_ptr, pd = s[1]->dev_ptr;
-    uint32_t u0 = (uint32_t)req.p[0], u1 = (uint32_t)req.p[1], u2 = (uint32_t)req.p[2], u3 = (uint32_t)req.p[3];
-    void *params[] = {&ps, &pd, &u0, &u1, &u2, &u3};
-    return rt_m2_launch(st, RT_M2_FN_BHSD_TO_BSD, (unsigned)pl.gx, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_step_prep(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[5]; W4cReq req = {.op = 9}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 4, 0u, s) || !rt_m2_raw_ints(a + 4, 2, req.p) || !rt_m2_slots(st, a + 6, 1, 0u, s + 4)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_STEP_PREP: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 5, -1, NULL, &pl, errcode, errbuf, errsz, "M2_STEP_PREP: invalid dims/i32 slots/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr p[5]; for (int i = 0; i < 5; ++i) p[i] = s[i]->dev_ptr;
-    uint32_t uB = (uint32_t)req.p[0], um = (uint32_t)req.p[1];
-    void *params[] = {&p[0], &p[1], &p[2], &p[3], &p[4], &uB, &um};
-    return rt_m2_launch(st, RT_M2_FN_STEP_PREP, 1u, 1u, 1u, 256u, params, errcode, errbuf, errsz);
-}
-
-static int rt_m2_bf16_gemv(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {
-    RtSlot *s[3]; W4cReq req = {.op = 10}; W4cPlan pl;
-    if (!rt_m2_slots(st, a, 3, 0u, s) || !rt_m2_raw_ints(a + 3, 2, req.p)) {
-        RT_M2_ERR("ERR_INVALID_ARG", "M2_BF16_GEMV: bad args"); return -1;
-    }
-    if (rt_m2_plan(&req, s, 3, -1, NULL, &pl, errcode, errbuf, errsz, "M2_BF16_GEMV: invalid dims/slots/alignment/aliasing") < 0) return -1;
-    if (!rt_m2_ensure_module(st, errcode, errbuf, errsz)) return -1;
-    CUdeviceptr px = s[0]->dev_ptr, pw = s[1]->dev_ptr, po = s[2]->dev_ptr;
-    uint32_t uN = (uint32_t)req.p[0], uK = (uint32_t)req.p[1], uf = (uint32_t)pl.flags;
-    void *params[] = {&px, &pw, &po, &uN, &uK, &uf};
-    return rt_m2_launch(st, RT_M2_FN_BF16_GEMV_M1, (unsigned)pl.gx, 1u, 1u, 128u, params, errcode, errbuf, errsz);
-}
+#endif /* ALIEN_ML_HAVE_W4C_LEAVES */
 
 static int rt_cuda_mamba2_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                        char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     (void)psz;
     if (strncmp(verb, "M2_", 3) != 0) return 0;
     payload[0] = '\0';
-    static const struct { const char *name; int nargs; } verbs[] = {
-        {"M2_PREPARE", 0}, {"M2_CONV1D_SILU_PREFILL", 11}, {"M2_CONV1D_SILU_STEP", 9}, {"M2_SSD_SCAN_PREFILL", 16},
-        {"M2_GROUP_RMSNORM_GATED", 10}, {"M2_SSD_STEP", 19}, {"M2_RELU2_BF16", 3}, {"M2_NOPE_KV_WRITE_BF16", 10},
-        {"M2_NOPE_PREFILL_QKV_BF16", 13}, {"M2_BHSD_TO_BSD_BF16", 6}, {"M2_STEP_PREP", 7}, {"M2_BF16_GEMV", 5},
-    };
-    int vi = -1;
-    for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i)
-        if (strcmp(verb, verbs[i].name) == 0) vi = i;
-    if (vi < 0) { RT_M2_ERR("ERR_PARSE", "unknown M2 verb"); return -1; }
-    if (ntoks != 3 + verbs[vi].nargs) { RT_M2_ERR("ERR_PARSE", "%s expects %d arguments", verb, verbs[vi].nargs); return -1; }
+#ifndef ALIEN_ML_HAVE_W4C_LEAVES
+    (void)st; (void)toks; (void)ntoks;
+    RT_M2_ERR("ERR_NO_CUDA", "mamba2 requires -DALIEN_ML_HAVE_W4C_LEAVES + rt_w4c_omni_mamba2_leaves.o");
+    return -1;
+#else
+    const int64_t word = w4c_m2_verb((const uint8_t *)verb, (int64_t)strlen(verb));
+    const RtCuVerb v = rt_cu_verb(word);
+    if (word < 0) { RT_M2_ERR("ERR_PARSE", "unknown M2 verb"); return -1; }
+    if (ntoks != 3 + v.nargs) { RT_M2_ERR("ERR_PARSE", "%s expects %d arguments", verb, (int)v.nargs); return -1; }
     if (!rt_m2_supported(st)) { RT_M2_ERR("ERR_UNSUPPORTED", "M2 kernels require a real NVIDIA CUDA device with sm_80 or newer"); return -1; }
-    char **a = toks + 3;
-    switch (vi) {
-        case 0: return rt_m2_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
-        case 1: return rt_m2_conv1d_prefill(st, a, errcode, errbuf, errsz);
-        case 2: return rt_m2_conv1d_step(st, a, errcode, errbuf, errsz);
-        case 3: return rt_m2_ssd_prefill(st, a, errcode, errbuf, errsz);
-        case 4: return rt_m2_group_rmsnorm(st, a, errcode, errbuf, errsz);
-        case 5: return rt_m2_ssd_step(st, a, errcode, errbuf, errsz);
-        case 6: return rt_m2_relu2_bf16(st, a, errcode, errbuf, errsz);
-        case 7: return rt_m2_nope_kv_write(st, a, errcode, errbuf, errsz);
-        case 8: return rt_m2_nope_prefill_qkv(st, a, errcode, errbuf, errsz);
-        case 9: return rt_m2_bhsd_to_bsd(st, a, errcode, errbuf, errsz);
-        case 10: return rt_m2_step_prep(st, a, errcode, errbuf, errsz);
-        case 11: return rt_m2_bf16_gemv(st, a, errcode, errbuf, errsz);
-        default: return -1;
-    }
+    if (v.nargs == 0) return rt_m2_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+    return rt_m2_exec(st, word, toks, errcode, errbuf, errsz);
+#endif
 }
 
 #endif /* ALIEN_ML_RT_CUDA_MAMBA2_H */

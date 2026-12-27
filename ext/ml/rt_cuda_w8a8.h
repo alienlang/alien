@@ -2,36 +2,22 @@
 #define ALIEN_ML_RT_CUDA_W8A8_H
 
 /* Native W8A8 SmoothQuant INT8 Tensor Core engine (sm_80+).
- * Pure-CPU validation, alignment/overlap/alias guards, split-K heuristics, and 6-way hybrid
- * Tensor Core / cuBLASLt GEMM planning live in freestanding Typed Alien-S leaves:
+ * The verb table, validation, alignment/overlap/alias guards, split-K heuristics, 6-way hybrid
+ * Tensor Core / cuBLASLt GEMM planning and kernel parameters live in freestanding Typed Alien-S leaves:
  * ext/ml/kernels/rt_w8a8_leaves.aln. */
-
-#include <stddef.h>
-#include "rt_common.h"
 
 #if defined(ALIEN_ML_HAVE_GENERATED_PTX) && !defined(ALIEN_ML_HAVE_W4B_LEAVES)
 #error "ext/ml/rt_cuda_w8a8.h requires -DALIEN_ML_HAVE_W4B_LEAVES + rt_w8a8_leaves.o on PTX builds"
 #endif
 
+#include <stddef.h>
+#include "rt_cuda_mamba2.h" /* RtCuVerb, RtCuStep, rt_cu_verb_* */
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_w8a8_ptx.h"
 #endif
 
-enum {
-    RT_W8A8_FN_QUANT_W_PC = 0,
-    RT_W8A8_FN_CALIB_ABSMAX,
-    RT_W8A8_FN_SMOOTH_FOLD,
-    RT_W8A8_FN_RMSNORM_QUANT,
-    RT_W8A8_FN_SILU_QUANT,
-    RT_W8A8_FN_QUANT_TOK,
-    RT_W8A8_FN_GEMV_M1,
-    RT_W8A8_FN_GEMM_SMALL_M,
-    RT_W8A8_FN_GEMM_64X128,
-    RT_W8A8_FN_GEMM_128X128,
-    RT_W8A8_FN_DEQUANT_I32,
-    RT_W8A8_FN_GEMM_REF,
-    RT_W8A8_FN_COUNT
-};
+enum { RT_W8A8_FN_COUNT = 12 };
 
 static const char *const RT_W8A8_FN_NAMES[RT_W8A8_FN_COUNT] = {
     "w8a8_quant_weight_pc", "w8a8_calib_absmax", "w8a8_smooth_fold_norm",
@@ -106,7 +92,12 @@ _Static_assert(sizeof(W4bW8Plan) == 64 && offsetof(W4bW8Plan, fn_id) == 4 && off
                offsetof(W4bW8Plan, sem_bytes) == 40 && offsetof(W4bW8Plan, mn) == 48 &&
                offsetof(W4bW8Plan, pad1) == 56, "W4bW8Plan layout pin");
 
-extern int64_t w4b_w8a8_plan_op(const uint8_t *req, int64_t rlen, uint8_t *out, int64_t olen);
+extern int64_t w4b_w8a8_verb(const uint8_t *verb, int64_t verb_len);
+extern int64_t w4b_w8a8_run(const uint8_t *req, int64_t req_len, uint8_t *q, int64_t q_len);
+
+/* The launch that w4b_w8a8_run queues for a verb, and its plan. */
+typedef struct { RtCuStep step; W4bW8Plan plan; } RtW8A8Queue;
+_Static_assert(sizeof(RtW8A8Queue) == 112 && offsetof(RtW8A8Queue, plan) == 48, "RtW8A8Queue must match w4b_w8a8_run");
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 
 static void rt_w8a8_lt_entry_destroy(struct RtCublasLt *lt, RtW8A8LtEntry *e) {
@@ -166,16 +157,9 @@ static RtW8A8State *rt_w8a8_ensure(RtState *st, char *errcode, char *errbuf, siz
 #else
     RtW8A8State *ws = (RtW8A8State *)calloc(1, sizeof(*ws));
     if (!ws) { RT_W8A8_ERR("ERR_OOM", "failed to allocate W8A8 runtime state"); return NULL; }
-    CUresult r = st->cu.cuModuleLoadDataEx(&ws->mod, RT_W8A8_PTX, 0, NULL, NULL);
-    if (r != CUDA_SUCCESS) { free(ws); RT_W8A8_ERR("ERR_CUDA", "W8A8 PTX module load failed: %d", r); return NULL; }
-    for (int i = 0; i < RT_W8A8_FN_COUNT; ++i) {
-        r = st->cu.cuModuleGetFunction(&ws->fn[i], ws->mod, RT_W8A8_FN_NAMES[i]);
-        if (r != CUDA_SUCCESS) {
-            st->cu.cuModuleUnload(ws->mod); free(ws);
-            RT_W8A8_ERR("ERR_CUDA", "W8A8 kernel resolve '%s' failed: %d", RT_W8A8_FN_NAMES[i], r);
-            return NULL;
-        }
-    }
+    const CUresult r = st->cu.cuModuleLoadDataEx(&ws->mod, RT_W8A8_PTX, 0, NULL, NULL);
+    if (!rt_cu_module_fns(st, r, &ws->mod, RT_W8A8_FN_NAMES, RT_W8A8_FN_COUNT, ws->fn, "W8A8 PTX module load failed: %d",
+                          "W8A8 kernel resolve '%s' failed: %d", errcode, errbuf, errsz)) { free(ws); return NULL; }
     st->cu.w8a8 = ws;
     st->cu.w8a8_teardown = rt_cuda_w8a8_teardown;
     return ws;
@@ -237,41 +221,22 @@ static void rt_cuda_w8a8_prepare_capture(RtState *st) {
 }
 
 #ifdef ALIEN_ML_HAVE_W4B_LEAVES
-static bool rt_w8a8_slot(RtState *st, const char *tok, bool optional, RtSlot **out, uint64_t *hout) {
-    uint64_t h = 0;
-    if (!rt_parse_u64(tok, &h)) return false;
-    if (hout) *hout = h;
-    if (h == 0) { if (!optional) return false; *out = NULL; return true; }
-    RtSlot *s = rt_lookup_handle(st, h);
-    if (!s || !s->is_cuda || !s->dev_ptr) return false;
-    *out = s;
-    return true;
-}
+/* Words of a verb: up to 6 tensors and 3 integers, then its float, two dtype flags, scratch, semaphores and splits. Until
+ * the capture has recorded them, the handles of the tensors are in the last 6 words. A verb with 6 tensors and 3 integers
+ * has no float. */
+enum { RT_W8A8_W_SCRATCH = 3, RT_W8A8_W_SEMS = 4, RT_W8A8_W_SPLITS = 5, RT_W8A8_W_HANDLES = 9, RT_W8A8_WORDS = 6 + 3 + 6 };
 
-static int rt_w8a8_launch(RtState *st, RtW8A8State *ws, int fn_id, unsigned gx, unsigned gy, unsigned bx,
-                          void **params, char *errcode, char *errbuf, size_t errsz) {
-    if (gx == 0u || gy == 0u || bx == 0u) {
-        RT_W8A8_ERR("ERR_INVALID_ARG", "W8A8 invalid launch grid/block");
-        return -1;
-    }
-    CUresult r = st->cu.cuLaunchKernel(ws->fn[fn_id], gx, gy, 1u, bx, 1u, 1u, 0u, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        RT_W8A8_ERR("ERR_CUDA", "W8A8 kernel '%s' launch failed: %d", RT_W8A8_FN_NAMES[fn_id], r);
-        return -1;
-    }
-    st->cuda_launches++;
-    return 1;
-}
-
-static int rt_w8a8_gemm_cublaslt(RtState *st, RtW8A8State *ws, const RtSlot *xq, const RtSlot *wq,
-                                 const RtSlot *xsc, const RtSlot *wsc, const RtSlot *res, const RtSlot *out,
-                                 int M, int N, int K, const W4bW8Plan *pl, char *errcode, char *errbuf, size_t errsz) {
+/* Multiplies with cuBLASLt into the stream's scratch, for the queued launch that dequantizes it. w holds the parameter words
+ * of W8A8_GEMM_S8_DEQUANT_BF16. */
+static RT_NOINLINE int rt_w8a8_gemm_cublaslt(RtState *st, RtW8A8State *ws, size_t need, uint64_t *w, char *errcode, char *errbuf, size_t errsz) {
+    const int M = (int)w[6], N = (int)w[7], K = (int)w[8];
     if (!st->cublaslt && !st->cu.is_capturing && !rt_cublaslt_init(st, errbuf, errsz)) { strcpy(errcode, "ERR_CUDA"); return -1; }
     struct RtCublasLt *lt = st->cublaslt;
     if (!lt) { RT_W8A8_ERR("ERR_CAPTURE", "cuBLASLt is cold; call W8A8_PREPARE before capture"); return -1; }
+    if (!lt->handle) { RT_W8A8_ERR("ERR_CUDA", "cuBLASLt is not available"); return -1; } /* An earlier load failed. */
     RtLtStreamWs *lt_sw = rt_lt_stream_ws(st, errcode, errbuf, errsz);
     if (!lt_sw) return -1;
-    RtW8A8StreamWs *sw = rt_w8a8_stream_ws(st, ws, (size_t)pl->ws_bytes, 0u, errcode, errbuf, errsz);
+    RtW8A8StreamWs *sw = rt_w8a8_stream_ws(st, ws, need, 0u, errcode, errbuf, errsz);
     if (!sw) return -1;
     RtW8A8LtEntry *hit = NULL, *oldest = &ws->lt_cache[0];
     for (int i = 0; i < RT_W8A8_LT_CACHE; ++i) {
@@ -311,149 +276,134 @@ static int rt_w8a8_gemm_cublaslt(RtState *st, RtW8A8State *ws, const RtSlot *xq,
     const int32_t alpha = 1, beta = 0;
     void *cptr = (void *)(uintptr_t)sw->i32_buf;
     cublasStatus_t cst = lt->matmul(lt->handle, hit->op, &alpha,
-                                    (const void *)(uintptr_t)wq->dev_ptr, hit->la,
-                                    (const void *)(uintptr_t)xq->dev_ptr, hit->lb,
+                                    (const void *)(uintptr_t)w[1], hit->la,
+                                    (const void *)(uintptr_t)w[0], hit->lb,
                                     &beta, cptr, hit->lc, cptr, hit->lc,
                                     &hit->algo, (void *)(uintptr_t)lt_sw->workspace, hit->ws_size, st->cu.stream);
     if (cst != CUBLAS_STATUS_SUCCESS) { RT_W8A8_ERR("ERR_CUDA", "cuBLASLt INT8 matmul failed: %d", cst); return -1; }
     st->cublas_calls++;
-    CUdeviceptr pacc = sw->i32_buf, pxsc = xsc->dev_ptr, pwsc = wsc->dev_ptr;
-    CUdeviceptr pres = res ? res->dev_ptr : 0, pout = out->dev_ptr;
-    uint32_t uM = (uint32_t)M, uN = (uint32_t)N, out_f32 = pl->aux0;
-    void *params[] = {&pacc, &pxsc, &pwsc, &pres, &pout, &uM, &uN, &out_f32};
-    return rt_w8a8_launch(st, ws, RT_W8A8_FN_DEQUANT_I32, pl->aux1, 1u, 256u, params, errcode, errbuf, errsz);
+    w[9 + RT_W8A8_W_SCRATCH] = (uint64_t)sw->i32_buf;
+    return 1;
+}
+
+/* Parses the arguments of a verb in their order: tensors, integers, then a float in the range named by kind or the optional
+ * mode. Fills the request of the planner and the words. Returns NULL, or what is wrong. */
+static inline const char *rt_w8a8_args(RtState *st, RtCuVerb v, char **a, int nargs, W4bW8Req *req, uint64_t *w) {
+    const int ns = v.ns, x = ns + v.ni;
+    for (int i = 0; i < ns; ++i) {
+        const RtSlot *s;
+        if (!rt_cu_verb_slot(st, a[i], v.opt, i, RT_CU_ON_DEV | RT_CU_HAS_PTR, &s, &w[i])) return ": invalid slot handle";
+        req->slots[i] = !s ? (W4bW8Slot){0}
+                           : (W4bW8Slot){1u, (uint32_t)s->dtype, (uint32_t)rt_dtype_size(s->dtype), 0u, s->numel,
+                                         (uint64_t)s->dev_ptr, (uint64_t)(uintptr_t)s};
+        w[RT_W8A8_W_HANDLES + i] = w[i];
+        w[i] = req->slots[i].dev_ptr;
+    }
+    int mode = 0; /* only the planner reads it */
+    if (!rt_cu_verb_req_ints(a + ns, v.ni, req->p, w + ns) || (nargs > v.nargs && !rt_parse_int(a[x], &mode))) return ": invalid integer arg";
+    req->p[3] = mode;
+    if (v.kind & 15u) {
+        char *end = NULL;
+        double d = strtod(a[x], &end);
+        if (!end || *end || !isfinite(d) || d < 0.0 || ((v.kind & 15u) == 1u && d > 1.0)) return ": invalid float arg";
+        const float f = (float)d;
+        memcpy(&w[x], &f, sizeof(f));
+    }
+    return NULL;
+}
+
+/* Reports a refused request. */
+static int rt_w8a8_refuse(const char *verb, const char *why, char *errcode, char *errbuf, size_t errsz) {
+    strcpy(errcode, "ERR_INVALID_ARG");
+    rt_cu_verb_text(errbuf, errsz, verb, why);
+    return -1;
+}
+
+/* Loads the module and the workspace of this stream for max_mn products. */
+static RT_NOINLINE int rt_w8a8_prepare(RtState *st, char **toks, int nargs, char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    uint64_t max_mn = RT_W8A8_DEFAULT_SCRATCH_ELEMS;
+    W4bW8Req req = {.sms = (uint32_t)rt_pa_query_sms(st)};
+    RtW8A8Queue q;
+    if (nargs == 1 && !rt_parse_u64(toks[3], &max_mn)) { RT_W8A8_ERR("ERR_PARSE", "W8A8_PREPARE expects optional [max_mn]"); return -1; }
+    req.p[0] = (int64_t)max_mn;
+    if (w4b_w8a8_run((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&q, (int64_t)sizeof(q)) != 0)
+        return rt_w8a8_refuse(toks[2], ": invalid args", errcode, errbuf, errsz);
+    RtW8A8State *ws = rt_w8a8_ensure(st, errcode, errbuf, errsz);
+    if (!ws || !rt_w8a8_stream_ws(st, ws, (size_t)q.plan.ws_bytes, (size_t)RT_W8A8_SEM_ELEMS * 4u, errcode, errbuf, errsz)) return -1;
+    const size_t n = psz < 6 ? psz : 6; /* as snprintf, which takes a quarter of a warm request */
+    if (n) { memcpy(payload, "ready", n); payload[n - 1] = '\0'; }
+    return 1;
+}
+
+/* Plans one verb, then submits the launch that the leaf queued. */
+static RT_NOINLINE int rt_w8a8_exec(RtState *st, int64_t word, char **toks, int nargs, char *errcode, char *errbuf, size_t errsz) {
+    const RtCuVerb v = rt_cu_verb(word);
+    static const char *const k_plan[5] = {
+        ": invalid args", ": dtype, size, or alignment mismatch", ": invalid output aliasing",
+        ": cuBLASLt mode requires K%4==0, N%4==0, 256B aligned slots", ": grid/size overflow"
+    };
+    const int x = v.ns + v.ni;
+    RtW8A8Queue q;
+    uint64_t w[RT_W8A8_WORDS];
+    const uint32_t sms = (uint32_t)rt_pa_query_sms(st);
+    const char *why;
+    {
+        W4bW8Req req[rt_cu_verb_one(v)];
+        req->op = v.op; req->sms = sms; req->flags = st->cu.cuMemsetD32Async ? 1u : 0u;
+        why = rt_w8a8_args(st, v, toks + 3, nargs, req, w);
+        if (!why) {
+            memset(&q.plan, 0, sizeof(q.plan));
+            const int64_t rc = w4b_w8a8_run((const uint8_t *)req, (int64_t)sizeof(req), (uint8_t *)&q, (int64_t)sizeof(q));
+            if (rc != 0) why = k_plan[rc < 0 && rc >= -5 ? -1 - rc : 0];
+        }
+    }
+    if (why) return rt_w8a8_refuse(toks[2], why, errcode, errbuf, errsz);
+    if ((v.kind & 16u) && !rt_cuda_flash_capture_slots(st, &w[RT_W8A8_W_HANDLES], v.ns, errcode, errbuf, errsz)) return -1;
+    RtW8A8State *ws = rt_w8a8_ensure(st, errcode, errbuf, errsz);
+    if (!ws) return -1;
+    w[x + 1] = q.plan.aux0; w[x + 2] = q.plan.aux1; w[x + RT_W8A8_W_SPLITS] = q.plan.gy;
+    w[x + RT_W8A8_W_SCRATCH] = w[x + RT_W8A8_W_SEMS] = 0;
+    if (q.plan.path == 2u && rt_w8a8_gemm_cublaslt(st, ws, (size_t)q.plan.ws_bytes, w, errcode, errbuf, errsz) < 0) return -1;
+    if (q.plan.path == 1u && q.plan.gy > 1u) {
+        RtW8A8StreamWs *sw = rt_w8a8_stream_ws(st, ws, (size_t)q.plan.ws_bytes, (size_t)q.plan.sem_bytes, errcode, errbuf, errsz);
+        if (!sw) return -1;
+        w[x + RT_W8A8_W_SCRATCH] = (uint64_t)sw->i32_buf; w[x + RT_W8A8_W_SEMS] = (uint64_t)sw->sem_buf;
+        CUresult mr = st->cu.cuMemsetD32Async(sw->sem_buf, 0u, (size_t)q.plan.gx, st->cu.stream);
+        if (mr != CUDA_SUCCESS) { RT_W8A8_ERR("ERR_CUDA", "W8A8 sem memset failed: %d", mr); return -1; }
+    }
+    CUresult r = rt_cu_verb_launch(st, ws->fn, w, &q.step);
+    if (r != CUDA_SUCCESS) { RT_W8A8_ERR("ERR_CUDA", "W8A8 kernel '%s' launch failed: %d", RT_W8A8_FN_NAMES[q.step.fn], r); return -1; }
+    return 1;
 }
 #endif /* ALIEN_ML_HAVE_W4B_LEAVES */
 
-static int rt_cuda_w8a8_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
-                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
-    if (strncmp(verb, "W8A8_", 5) != 0) return 0;
+/* Runs a W8A8_* request. */
+static RT_NOINLINE int rt_w8a8_request(RtState *st, const char *verb, char **toks, int ntoks,
+                                       char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
     payload[0] = '\0';
     if (!rt_w8a8_supported(st)) {
         RT_W8A8_ERR("ERR_UNSUPPORTED", "W8A8 kernels require a real NVIDIA CUDA device with sm_80 or newer");
         return -1;
     }
 #ifndef ALIEN_ML_HAVE_W4B_LEAVES
-    (void)toks; (void)ntoks; (void)psz;
+    (void)verb; (void)toks; (void)ntoks; (void)psz;
     RT_W8A8_ERR("ERR_NO_CUDA", "w8a8 requires -DALIEN_ML_HAVE_W4B_LEAVES");
     return -1;
 #else
-    char **a = toks + 3;
-    int nargs = ntoks - 3;
-    static const struct { const char *name; uint8_t op, lo, hi, nsl, opt, ni, fkind, pin; } tab[] = {
-        {"W8A8_PREPARE", 0, 0, 1, 0, 0, 0, 0, 0},
-        {"W8A8_QUANT_WEIGHT_PC", 1, 6, 6, 4, 2, 2, 0, 1},
-        {"W8A8_CALIB_ABSMAX", 2, 4, 4, 2, 0, 2, 0, 0},
-        {"W8A8_SMOOTH_FOLD_NORM", 3, 9, 9, 6, 49, 2, 1, 0},
-        {"W8A8_RMSNORM_QUANT_TOKEN", 4, 9, 9, 6, 14, 2, 2, 1},
-        {"W8A8_SILU_MUL_QUANT_TOKEN", 5, 6, 6, 4, 2, 2, 0, 1},
-        {"W8A8_QUANT_TOKEN", 6, 6, 6, 4, 2, 2, 0, 1},
-        {"W8A8_GEMM_S8_DEQUANT_BF16", 7, 9, 10, 6, 16, 3, 0, 1},
-    };
-    int ti = -1;
-    for (int i = 0; i < (int)(sizeof(tab) / sizeof(tab[0])); ++i)
-        if (strcmp(verb, tab[i].name) == 0) { ti = i; break; }
-    if (ti < 0) { RT_W8A8_ERR("ERR_PARSE", "unknown W8A8 verb"); return -1; }
-    if (nargs < tab[ti].lo || nargs > tab[ti].hi) {
-        RT_W8A8_ERR("ERR_PARSE", "%s expects %d args", verb, (int)tab[ti].lo);
-        return -1;
-    }
-    W4bW8Req req = {0};
-    W4bW8Plan pl = {0};
-    RtSlot *sl[6] = {0};
-    uint64_t hs[6] = {0};
-    CUdeviceptr dp[6] = {0};
-    req.op = tab[ti].op;
-    req.sms = (uint32_t)rt_pa_query_sms(st);
-    req.flags = st->cu.cuMemsetD32Async ? 1u : 0u;
-    if (tab[ti].op == 0) {
-        uint64_t max_mn = RT_W8A8_DEFAULT_SCRATCH_ELEMS;
-        if (nargs == 1 && !rt_parse_u64(a[0], &max_mn)) {
-            RT_W8A8_ERR("ERR_PARSE", "W8A8_PREPARE expects optional [max_mn]");
-            return -1;
-        }
-        req.p[0] = (int64_t)max_mn;
-    } else {
-        for (int i = 0; i < tab[ti].nsl; ++i) {
-            if (!rt_w8a8_slot(st, a[i], ((tab[ti].opt >> i) & 1u) != 0u, &sl[i], &hs[i])) {
-                RT_W8A8_ERR("ERR_INVALID_ARG", "%s: invalid slot handle", verb);
-                return -1;
-            }
-            if (sl[i]) {
-                dp[i] = sl[i]->dev_ptr;
-                req.slots[i] = (W4bW8Slot){ 1u, (uint32_t)sl[i]->dtype, (uint32_t)rt_dtype_size(sl[i]->dtype), 0u,
-                                            sl[i]->numel, (uint64_t)sl[i]->dev_ptr, (uint64_t)(uintptr_t)sl[i] };
-            }
-        }
-        int ni = tab[ti].ni + ((tab[ti].op == 7 && nargs == 10) ? 1 : 0);
-        for (int i = 0; i < ni; ++i) {
-            int iv = 0;
-            if (!rt_parse_int(a[tab[ti].nsl + i], &iv)) {
-                RT_W8A8_ERR("ERR_INVALID_ARG", "%s: invalid integer arg", verb);
-                return -1;
-            }
-            req.p[i] = (int64_t)iv;
-        }
-    }
-    float farg = 0.0f;
-    if (tab[ti].fkind != 0) {
-        char *end = NULL;
-        double dv = strtod(a[tab[ti].nsl + tab[ti].ni], &end);
-        bool bad = (!end || *end || !isfinite(dv) || dv < 0.0 || (tab[ti].fkind == 1 && dv > 1.0));
-        if (bad) { RT_W8A8_ERR("ERR_INVALID_ARG", "%s: invalid float arg", verb); return -1; }
-        farg = (float)dv;
-    }
-    int64_t rc = w4b_w8a8_plan_op((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&pl, (int64_t)sizeof(pl));
-    if (rc < 0) {
-        static const char *const em[6] = {
-            "ok", "invalid args", "dtype, size, or alignment mismatch",
-            "invalid output aliasing", "cuBLASLt mode requires K%4==0, N%4==0, 256B aligned slots", "grid/size overflow"
-        };
-        int64_t idx = -rc;
-        RT_W8A8_ERR("ERR_INVALID_ARG", "%s: %s", verb, (idx >= 1 && idx <= 5) ? em[idx] : "invalid args");
-        return -1;
-    }
-    if (tab[ti].pin && !rt_cuda_flash_capture_slots(st, hs, tab[ti].nsl, errcode, errbuf, errsz)) return -1;
-    RtW8A8State *ws = rt_w8a8_ensure(st, errcode, errbuf, errsz);
-    if (!ws) return -1;
-    if (tab[ti].op == 0) {
-        if (!rt_w8a8_stream_ws(st, ws, (size_t)pl.ws_bytes, (size_t)RT_W8A8_SEM_ELEMS * 4u, errcode, errbuf, errsz)) return -1;
-        snprintf(payload, psz, "ready");
-        return 1;
-    }
-    uint32_t u0 = (uint32_t)req.p[0], u1 = (uint32_t)req.p[1], u2 = (uint32_t)req.p[2], a0 = pl.aux0, a1 = pl.aux1;
-    switch (tab[ti].op) {
-        case 1: { void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &u0, &u1, &a0}; return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz); }
-        case 2: { void *p[] = {&dp[0], &dp[1], &u0, &u1}; return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz); }
-        case 3: { void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u0, &u1, &farg, &a0, &a1}; return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz); }
-        case 4: { void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u0, &u1, &farg, &a0}; return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz); }
-        case 5: case 6: { void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &u0, &u1}; return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz); }
-        default: {
-            if (pl.path == 2u)
-                return rt_w8a8_gemm_cublaslt(st, ws, sl[0], sl[1], sl[2], sl[3], sl[4], sl[5],
-                                             (int)req.p[0], (int)req.p[1], (int)req.p[2], &pl, errcode, errbuf, errsz);
-            if (pl.path == 1u) {
-                CUdeviceptr pws = 0, psem = 0;
-                uint32_t sp = pl.gy;
-                if (sp > 1u) {
-                    RtW8A8StreamWs *sw = rt_w8a8_stream_ws(st, ws, (size_t)pl.ws_bytes, (size_t)pl.sem_bytes, errcode, errbuf, errsz);
-                    if (!sw) return -1;
-                    pws = sw->i32_buf; psem = sw->sem_buf;
-                    CUresult mr = st->cu.cuMemsetD32Async(psem, 0u, (size_t)pl.gx, st->cu.stream);
-                    if (mr != CUDA_SUCCESS) { RT_W8A8_ERR("ERR_CUDA", "W8A8 sem memset failed: %d", mr); return -1; }
-                }
-                void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &pws, &psem, &u0, &u1, &u2, &a0, &sp};
-                return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, sp, pl.bx, p, errcode, errbuf, errsz);
-            }
-            if (pl.fn_id == RT_W8A8_FN_GEMV_M1) {
-                void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u1, &u2, &a0};
-                return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz);
-            }
-            void *p[] = {&dp[0], &dp[1], &dp[2], &dp[3], &dp[4], &dp[5], &u0, &u1, &u2, &a0};
-            return rt_w8a8_launch(st, ws, (int)pl.fn_id, pl.gx, pl.gy, pl.bx, p, errcode, errbuf, errsz);
-        }
-    }
+    const int nargs = ntoks - 3;
+    const int64_t word = w4b_w8a8_verb((const uint8_t *)verb, (int64_t)strlen(verb));
+    const RtCuVerb v = rt_cu_verb(word);
+    if (word < 0) { RT_W8A8_ERR("ERR_PARSE", "unknown W8A8 verb"); return -1; }
+    if (nargs < v.nargs || nargs > v.nargs + v.extra) { RT_W8A8_ERR("ERR_PARSE", "%s expects %d args", verb, (int)v.nargs); return -1; }
+    if (v.op == 0) return rt_w8a8_prepare(st, toks, nargs, payload, psz, errcode, errbuf, errsz);
+    return rt_w8a8_exec(st, word, toks, nargs, errcode, errbuf, errsz);
 #endif
+}
+
+static int rt_cuda_w8a8_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                     char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
+    if (verb[0] != 'W' || verb[1] != '8' || verb[2] != 'A' || verb[3] != '8' || verb[4] != '_') return 0;
+    return rt_w8a8_request(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
 }
 
 #endif /* ALIEN_ML_RT_CUDA_W8A8_H */

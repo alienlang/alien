@@ -328,6 +328,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   time, and Clang builds no longer spill registers in the 12-row bf16 block. A new trace test compares every driver call
   with the previous C and fails each load, lookup, launch, allocation, fill, synchronize and cuBLASLt setup call in turn.
   Module unload, device free and cuBLASLt destroy calls are recorded but not made to fail.
+- Moved the Mamba-2, MXFP4, quantization-suite, W8A8 and vision CUDA verbs of the ML runtime to Typed Alien-S
+  (`ext/ml/rt_cuda_{mamba2,mxfp4,quant_suite,w8a8,vision_vit}.h`: 2,143 to 1,743 lines): leaves hold the verb tables, validate
+  each request and queue its launches, and one C executor per family submits them. Launches, errors, `errno` and FP exception
+  flags match the previous C in `tests/ml/ffi/cuda_leaves/m18_quant_verb_frames_fs_test.aln` (156 cases, every reachable
+  kernel), host dispatch takes about 25% less time on average, and the stack that a launch needs falls by 60% at its peak.
+  `W8A8_GEMM_S8_DEQUANT_BF16` now fails with `ERR_CUDA` on every request when cuBLASLt cannot be loaded, instead of crashing
+  on the second one.
 - The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
   names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
   production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that

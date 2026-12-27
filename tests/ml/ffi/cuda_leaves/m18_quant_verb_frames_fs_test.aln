@@ -1,0 +1,667 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_quant_verb_frames_fs_test.aln
+;;; Differential test of the Mamba-2, MXFP4, quantization-suite, W8A8 and vision verb dispatchers
+;;; (ext/ml/rt_cuda_{mamba2,mxfp4,quant_suite,w8a8,vision_vit}.h) and the leaves that hold their verb tables and queue their
+;;; launches (w4c_m2_{verb,run}, w4a_mx_{verb,run,bind_tm}, qs_as_{verb,run,plan_c}, w4b_w8a8_{verb,run}, w4d_vitf_{verb,run}).
+;;;
+;;; Every case drives a real dispatcher over a recording CUDA driver: module loads, launches with grid, block and parameter
+;;; bytes (sized by the kernel's own PTX declaration), memsets, copies, allocations, cuBLAS and cuBLASLt calls, then the
+;;; reply, error code and text, counters, capture state and slot epochs. Each case runs 400 times with seeded token, tensor
+;;; and verb mutations, warm and cold modules, capture and one failing driver call, then once per argument and integer range
+;;; bound. The digests come from the C dispatchers that these leaves replaced. A mismatch prints the case number: rerun the
+;;; binary as `quant-verb-frames 400 <case>` in both trees and compare the traces.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Recording CUDA, cuBLAS and cuBLASLt driver.
+(def- driver-src () -> str
+  (string-join
+    (list
+      "/* Differential trace of the Mamba-2, MXFP4, quantization-suite, W8A8 and vision verb dispatchers on a recording CUDA driver. */"
+      "#pragma GCC diagnostic ignored \"-Wunused-function\" /* rt_cublas_init is replaced below */"
+      "#define main rt_daemon_main"
+      "#include \"rt_common.h\""
+      "#include \"rt_path_guard.h\""
+      "#include \"rt_cublas.h\""
+      "static bool h_cublas_init(RtState *st);"
+      "#define rt_cublas_init(st) h_cublas_init(st)"
+      "/* The planning leaves are called through probes, which test_frames uses to check them on the slices of real requests. */"
+      "#define w4c_m2_run h_m2_run"
+      "#define w4a_mx_run h_mx_run"
+      "#define qs_as_run h_qs_run"
+      "#define qs_as_plan_c h_qs_plan"
+      "#define w4b_w8a8_run h_w8_run"
+      "#define w4d_vitf_run h_vf_run"
+      "#include \"alien_ml_rt.c\""
+      "#undef w4c_m2_run"
+      "#undef w4a_mx_run"
+      "#undef qs_as_run"
+      "#undef qs_as_plan_c"
+      "#undef w4b_w8a8_run"
+      "#undef w4d_vitf_run"
+      "#undef rt_cublas_init"
+      "#undef main"
+      "#include <assert.h>"
+      "typedef struct { char name[64]; int n; unsigned size[24], diff[24]; bool used; } FkFn; /* bit j of diff[i]: parameters i and j had different values in an unmodified request */"
+      "static uint64_t g_h, g_fh; static int g_bad, g_quiet, g_print, g_calls, g_fail, g_nalloc, g_major, g_bits; static bool g_plain; /* the request is unmodified */"
+      "static FkFn *g_fns[160]; static int g_nfn; static const char *g_text;"
+      "static void lg(const char *f, ...) {"
+      "  if (g_quiet) return;"
+      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
+      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
+      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
+      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
+      "}"
+      "static uint64_t hb(const void *p, size_t n) { uint64_t h = UINT64_C(14695981039346656037); for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * UINT64_C(1099511628211); return h; }"
+      "/* Every driver call is numbered; g_fail makes one of them fail. */"
+      "static int step(void) { return ++g_calls == g_fail ? 700 : 0; }"
+      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) { (void)n; (void)o; (void)v; g_text = p; lg(\" load\"); *m = (CUmodule)(uintptr_t)0x77; return step(); }"
+      "static CUresult f_unload(CUmodule m) { lg(\" unload(%p)\", (void *)m); return 0; }"
+      "/* Parameter sizes come from the real kernel declarations in the module text. */"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
+      "  assert(m); for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { *f = (CUfunction)g_fns[i]; return step(); }"
+      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(g_text, key); assert(p && g_nfn < 160);"
+      "  const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e); snprintf(k->name, sizeof k->name, \"%s\", name);"
+      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) { assert(k->n < 24); k->size[k->n++] = strstr(q, \"64 \") == q + 9 ? 8u : 4u; }"
+      "  g_fns[g_nfn++] = k; *f = (CUfunction)k; return step();"
+      "}"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
+      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
+      "  for (int i = 0; i < k->n; ++i) {"
+      "    uint64_t v = 0, u; memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v);"
+      "    for (int j = 0; j < i; ++j) { u = 0; memcpy(&u, p[j], k->size[j]); if (u != v && g_plain) k->diff[i] |= 1u << j; }"
+      "  }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static CUresult f_set8(CUdeviceptr d, unsigned char v, size_t n, CUstream s) { lg(\" m8(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { lg(\" alloc(%zu)\", n); const int r = step(); if (!r) *p = UINT64_C(0x500000000000) + UINT64_C(0x10000000) * (unsigned)++g_nalloc; return r; }"
+      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return 0; }"
+      "/* Table bytes depend on the host libm, so their hash is traced only on request. */"
+      "static CUresult f_h2d(CUdeviceptr d, const void *s, size_t n) { lg(\" h2d(%\" PRIx64 \",%zu,%\" PRIx64 \")\", (uint64_t)d, n, n > 4 && !g_bits ? 0 : hb(s, n)); return step(); }"
+      "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n) { lg(\" d2h(%\" PRIx64 \",%zu)\", (uint64_t)s, n); memset(d, 0, n); return step(); }"
+      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
+      "static CUresult f_attr(int *v, int a, CUdevice d) { (void)d; *v = a == 16 ? 108 : g_major; return step(); }"
+      "static cublasStatus_t b_stream(cublasHandle_t h, CUstream s) { (void)h; lg(\" cbs(%p)\", (void *)s); return step(); }"
+      "static cublasStatus_t b_sgemm(cublasHandle_t h, cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, const float *al, const float *a, int la, const float *b, int l2, const float *be, float *c, int lc) {"
+      "  (void)h; lg(\" sgemm(%d,%d,%d,%d,%d,%g,%p,%d,%p,%d,%g,%p,%d)\", (int)oa, (int)ob, m, n, k, (double)*al, (const void *)a, la, (const void *)b, l2, (double)*be, (void *)c, lc); return step(); }"
+      "static cublasStatus_t b_ex(cublasHandle_t h, cublasOperation_t oa, cublasOperation_t ob, int m, int n, int k, const void *al, const void *a, cudaDataType_t ta, int la, const void *b, cudaDataType_t tb, int l2, const void *be, void *c, cudaDataType_t tc, int lc, cublasComputeType_t ct, cublasGemmAlgo_t g) {"
+      "  (void)h; lg(\" gemmex(%d,%d,%d,%d,%d,%g,%p,%d,%d,%p,%d,%d,%g,%p,%d,%d,%d,%d)\", (int)oa, (int)ob, m, n, k, (double)*(const float *)al, a, (int)ta, la, b, (int)tb, l2, (double)*(const float *)be, c, (int)tc, lc, (int)ct, (int)g); return step(); }"
+      "static bool h_cublas_init(RtState *st) {"
+      "  if (step()) return false;"
+      "  memset(&st->cublas, 0, sizeof st->cublas); st->cublas.loaded = true; st->cublas.handle = (cublasHandle_t)(uintptr_t)0x50;"
+      "  st->cublas.cublasSetStream_v2 = b_stream; st->cublas.cublasSgemm_v2 = b_sgemm; st->cublas.cublasGemmEx = b_ex; return true;"
+      "}"
+      "static cublasStatus_t l_op(RtLtOp *o, cublasComputeType_t c, cudaDataType_t d) { *o = (RtLtOp)(uintptr_t)0x41; lg(\" op(%d,%d)\", (int)c, (int)d); return step(); }"
+      "static cublasStatus_t l_opd(RtLtOp o) { (void)o; lg(\" opd\"); return 0; }"
+      "static cublasStatus_t l_set(RtLtOp o, RtLtOpAttr a, const void *p, size_t n) { (void)o; uint64_t v = 0; memcpy(&v, p, n > 8 ? 8 : n); lg(\" set(%d,%\" PRIx64 \")\", (int)a, v); return step(); }"
+      "static cublasStatus_t l_lay(RtLtLayout *l, cudaDataType_t t, uint64_t r, uint64_t c, int64_t ld) { *l = (RtLtLayout)(uintptr_t)0x42; lg(\" lay(%d,%\" PRIu64 \",%\" PRIu64 \",%\" PRId64 \")\", (int)t, r, c, ld); return step(); }"
+      "static cublasStatus_t l_layd(RtLtLayout l) { (void)l; lg(\" layd\"); return 0; }"
+      "static cublasStatus_t l_heur(RtLtHandle h, RtLtOp o, RtLtLayout a, RtLtLayout b, RtLtLayout c, RtLtLayout d, RtLtPreference p, int n, RtLtHeuristic *r, int *k) {"
+      "  (void)h; (void)o; (void)a; (void)b; (void)c; (void)d; (void)p; (void)n; memset(r, 0, 2 * sizeof *r); r[1].workspace_size = 64; *k = 2; lg(\" heur\"); return step(); }"
+      "static cublasStatus_t l_mm(RtLtHandle h, RtLtOp o, const void *al, const void *a, RtLtLayout ad, const void *b, RtLtLayout bd, const void *be, const void *c, RtLtLayout cd, void *d, RtLtLayout dd, const RtLtAlgo *g, void *ws, size_t wn, CUstream s) {"
+      "  (void)h; (void)o; (void)al; (void)ad; (void)bd; (void)be; (void)c; (void)cd; (void)dd; (void)g; lg(\" mm(%p,%p,%p,%p,%zu,%p)\", a, b, d, ws, wn, (void *)s); return step(); }")
+    "\n"))
+
+;; Fresh session per case.
+(def- runner-src-a () -> str
+  (string-join
+    (list
+      "static RtState *g_st; static struct RtCublasLt g_lt; static uint32_t g_rng; static int g_sweep; /* first case number of the boundary sweep */"
+      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
+      "/* Fresh session per case. */"
+      "static void fresh(void) {"
+      "  RtState *st = g_st; CudaApi *c = &st->cu;"
+      "  memset(&st->cu, 0, sizeof st->cu); memset(&g_lt, 0, sizeof g_lt); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]); memset(&st->cublas, 0, sizeof st->cublas);"
+      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = st->cublas_calls = st->cuda_allocs = 0; g_nalloc = 0; g_major = 8; strcpy(st->sm_arch, \"sm_80\");"
+      "  c->stream = (CUstream)(uintptr_t)0x30; c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch;"
+      "  c->cuMemsetD8Async = f_set8; c->cuMemsetD32Async = f_set32; c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free; c->cuMemcpyHtoD_v2 = f_h2d; c->cuMemcpyDtoH_v2 = f_d2h;"
+      "  c->cuStreamSynchronize = f_sync; c->cuDeviceGetAttribute = f_attr;"
+      "  st->cublaslt = &g_lt; g_lt.handle = (RtLtHandle)(uintptr_t)0x40; g_lt.pref = (RtLtPreference)(uintptr_t)0x44; g_lt.op_create = l_op; g_lt.op_destroy = l_opd; g_lt.op_set = l_set;"
+      "  g_lt.layout_create = l_lay; g_lt.layout_destroy = l_layd; g_lt.heuristic = l_heur; g_lt.matmul = l_mm;"
+      "}"
+      "static void stop(void) {"
+      "  rt_cuda_mxfp4_shutdown(g_st); if (g_st->cu.qs_teardown) g_st->cu.qs_teardown(g_st); if (g_st->cu.w8a8_teardown) g_st->cu.w8a8_teardown(g_st);"
+      "}")
+    "\n"))
+
+;; Case parser and mutations.
+(def- runner-src-b () -> str
+  (string-join
+    (list
+      "/* A case is one request, or a setup request and the traced one separated by ';'. $f8:4 is a new f32 tensor of 8 elements moved 4"
+      " * bytes on, @2 the second tensor of the case again. */"
+      "static char g_tok[2][32][40]; static char *g_toks[2][32]; static int g_nt[2], g_ns, g_seg;"
+      "static void build(const char *c) {"
+      "  char b[512]; snprintf(b, sizeof b, \"%s\", c); g_seg = g_ns = 0; g_nt[0] = g_nt[1] = 2; memset(g_tok, 0, sizeof g_tok);"
+      "  for (int k = 0; k < 2; ++k) { strcpy(g_tok[k][0], \"V1\"); strcpy(g_tok[k][1], \"1\"); for (int i = 0; i < 32; ++i) g_toks[k][i] = g_tok[k][i]; }"
+      "  for (char *sv = NULL, *t = strtok_r(b, \" \", &sv); t; t = strtok_r(NULL, \" \", &sv)) {"
+      "    if (*t == ';') { g_seg = 1; continue; }"
+      "    char *o = g_tok[g_seg][g_nt[g_seg]++];"
+      "    if (*t == '$') {"
+      "      RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
+      "      s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'h' ? DT_F16 : t[1] == 'i' ? DT_I32 : t[1] == 'w' ? DT_U32 : DT_U8;"
+      "      s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 58) / 32 * (unsigned)g_ns; if (strchr(t, ':')) s->dev_ptr += (unsigned)atoi(strchr(t, ':') + 1);"
+      "      snprintf(o, 40, \"%\" PRIu64, rt_make_handle(g_ns, 1));"
+      "    } else if (*t == '@') snprintf(o, 40, \"%\" PRIu64, rt_make_handle(atoi(t + 1), 1));"
+      "    else snprintf(o, 40, \"%s\", t);"
+      "  }"
+      "}"
+      "static const char *const k_edge[] = {\"0\", \"1\", \"-1\", \"2147483647\", \"2147483648\", \"-2147483649\", \"9223372036854775807\", \"9223372036854775808\", \"abc\", \"\", \"1e39\", \"1e300\", \"nan\", \"inf\", \"-inf\", \"-0.0\", \"1e-46\", \"1e-320\", \"1e-400\", \"1e999\","
+      "  \"2.36e38\", \"-1e-9\", \"0.5\", \"2\", \"3\", \"7\", \"8\", \"16\", \"31\", \"64\", \"65535\", \"65536\", \"1.5x\", \" 1\", \"+1\", \"16777217\", \"9\", \"0x10\", \"1024\", \"1+\", \"32\", \"128\", \"2.0000001\", \"1.00000001\", \"3.4028235677973366e38\"};"
+      "/* Both sides of the integer range bounds that the verbs accept. */"
+      "static const int64_t k_bound[] = {-1, 0, 1, 2, 4, 5, 8, 9, 12, 13, 16, 17, 31, 32, 33, 64, 65, 80, 128, 256, 257, 512, 514, 1024, 1025, 2048, 2049, 4096, 4097, 16384, 32768, 32769, 65535, 65536, 1048576, 1048577,"
+      "  4194240, 4194241, 4194304, 4194305, 16777216, 16777217, 1073741823, 1073741824, INT32_MAX, INT64_C(1) << 31, INT64_C(536870912), INT64_C(536870913), INT64_C(1) << 32, (INT64_C(1) << 32) + 1, INT64_C(1) << 34, (INT64_C(1) << 34) + 1};"
+      "enum { N_BOUND = sizeof k_bound / sizeof *k_bound };"
+      "static void mutate(void) {"
+      "  char (*tk)[40] = g_tok[g_seg]; int *nt = &g_nt[g_seg]; uint32_t k = rnd(12);"
+      "  if (k < 7 && *nt > 3) {"
+      "    char *t = tk[3 + rnd((uint32_t)*nt - 3)]; const uint32_t e = rnd(sizeof k_edge / sizeof *k_edge), i = rnd((uint32_t)g_ns + 1u), stale = rnd(8), off = rnd(6);"
+      "    if (k < 5 || !i) snprintf(t, 40, \"%s\", k_edge[e]);"
+      "    else snprintf(t, 40, \"%\" PRIu64 \"%s\", rt_make_handle((int)i, stale ? 1 : 2), off < 5 ? \"\" : \"+8\");"
+      "  } else if (k < 11 && g_ns) {"
+      "    RtSlot *s = &g_st->slots[1 + rnd((uint32_t)g_ns)];"
+      "    switch (rnd(10)) {"
+      "      case 0: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_U32, DT_U8, DT_F16}[rnd(6)]; break;"
+      "      case 1: s->numel += rnd(2) ? 1 : -1; break;"
+      "      case 2: s->numel /= 2; break;"
+      "      case 3: s->numel = (int64_t)((uint64_t)s->numel * 2u); s->nbytes *= 2; break;"
+      "      case 4: s->nbytes -= s->nbytes ? 1 : 0; break;"
+      "      case 5: s->dev_ptr += 1u << rnd(5); break;"
+      "      case 6: s->dev_ptr = rnd(3) ? g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr : 0; break;"
+      "      case 7: s->is_cuda = false; break;"
+      "      case 8: s->numel = -1; break;"
+      "      default: s->numel = (int64_t)((uint64_t)s->numel * 1024u); s->nbytes *= 1024; break;"
+      "    }"
+      "  } else if (rnd(3) == 0) { /* corrupt, truncate or extend the verb after its family prefix */"
+      "    char *v = tk[2]; size_t n = strlen(v), at = 3 + rnd((uint32_t)n - 3u + 1u);"
+      "    if (at >= n) { v[n] = \"XD_\"[rnd(3)]; v[n + 1] = '\\0'; } else v[at] = rnd(2) ? '\\0' : \"_XFBD32\"[rnd(7)];"
+      "  } else *nt += rnd(2) ? 1 : *nt > 3 ? -1 : 0;"
+      "}"
+      "static int dispatch(int k, char *pay, size_t pn, char *ec, char *eb, size_t en) {"
+      "  RtState *st = g_st; char **t = g_toks[k]; const char *v = t[2]; const int n = g_nt[k];"
+      "  int r = rt_cuda_mamba2_try_dispatch(st, v, t, n, pay, pn, ec, eb, en);"
+      "  if (!r) r = rt_cuda_w8a8_try_dispatch(st, v, t, n, pay, pn, ec, eb, en);"
+      "  if (!r) r = rt_cuda_mxfp4_try_dispatch(st, v, t, n, pay, pn, ec, eb, en);"
+      "  if (!r) r = rt_cuda_qs_try_dispatch(st, v, t, n, pay, pn, ec, eb, en);"
+      "  return r ? r : rt_cuda_vitf_try_dispatch(st, v, t, n, pay, pn, ec, eb, en);"
+      "}")
+    "\n"))
+
+;; Dispatch, trace and the case runner.
+(def- runner-src-c () -> str
+  (string-join
+    (list
+      "/* FP exception flags as the same bits on every host. */"
+      "static int fp_flags(void) {"
+      "  const int e = fetestexcept(FE_ALL_EXCEPT);"
+      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0);"
+      "}"
+      "static void traced(int k, size_t en) {"
+      "  char pay[256] = \"P\", ec[64] = \"\", eb[256] = \"KEEP\"; RtState *st = g_st;"
+      "  lg(\"%s\", g_tok[k][2]); for (int t = 3; t < g_nt[k]; ++t) lg(\" %s\", g_tok[k][t]);"
+      "  lg(\" ->\"); errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  const int r = dispatch(k, pay, sizeof pay, ec, eb, en), e = errno, fx = fp_flags();"
+      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(e * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", e, fx);"
+      "  lg(\" => %d %s|%s|%s n=%\" PRIu64 \" gemm=%\" PRIu64 \" al=%\" PRIu64 \" p%d F%d\", r, ec, eb, pay, (uint64_t)st->cuda_launches, (uint64_t)st->cublas_calls, (uint64_t)st->cuda_allocs, st->poisoned, st->cgraphs[1].failed_capture);"
+      "  for (int i = 1; i <= g_ns; ++i) lg(\" %d\", (int)st->slots[i].last_use_epoch);"
+      "  lg(\"\\n\");"
+      "}"
+      "/* Loads the module of a family, and all of its buffers, without a trace. */"
+      "static void warm_up(const char *c) {"
+      "  char p[64], ec[64], eb[256], v[16]; snprintf(v, sizeof v, \"%.*s_PREPARE\", (int)strcspn(c, \"_\"), c); g_quiet = 1;"
+      "  build(v); (void)dispatch(0, p, sizeof p, ec, eb, sizeof eb);"
+      "  if (rnd(2)) { build(c); for (int k = 0; k <= g_seg; ++k) (void)dispatch(k, p, sizeof p, ec, eb, sizeof eb); }"
+      "  g_quiet = 0; g_st->cuda_launches = g_st->cublas_calls = g_st->cuda_allocs = 0;"
+      "}"
+      "/* One case: optional warm module load, mutations, capture and one injected driver failure, then the unchanged request on"
+      " * the state that the first one left. The first run keeps the request as it is, on a cold session. */"
+      "static void run_case(const char *c, int i) {"
+      "  RtState *st = g_st; fresh(); const bool sweep = i >= g_sweep, warm = sweep || (i > 0 && rnd(8) != 0), cap = i > 1 && !sweep && rnd(4) == 0; g_calls = g_fail = 0;"
+      "  if (warm) warm_up(c);"
+      "  build(c); st->comp_epoch = 7; g_plain = i == 0; if (g_seg) traced(0, 256);"
+      "  if (sweep) snprintf(g_tok[g_seg][3 + (i - g_sweep) / N_BOUND], 40, \"%\" PRId64, k_bound[(i - g_sweep) % N_BOUND]);"
+      "  else if (i > 1) for (uint32_t m = rnd(3); m; --m) mutate();"
+      "  if (i > 1 && !sweep && rnd(24) == 0) { if (rnd(2)) st->cu.is_mock = true; else { g_major = 7; strcpy(st->sm_arch, \"sm_75\"); } }"
+      "  st->cu.is_capturing = cap; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; g_calls = 0; g_fail = i > 1 && !sweep && rnd(4) == 0 ? 1 + (int)rnd(rnd(2) ? 36 : 6) : 0;"
+      "  lg(\"[w%d c%d f%d] \", warm, cap, g_fail); traced(g_seg, rnd(9) ? 256 : 24); g_plain = false; g_fail = 0;"
+      "  RtCudaGraph *cg = &st->cgraphs[1]; for (size_t k = 0; k < cg->n_flash_handles; ++k) lg(\" h%\" PRIu64, cg->flash_handles[k]);"
+      "  free(cg->flash_handles); cg->flash_handles = NULL; cg->n_flash_handles = cg->flash_handle_capacity = cg->flash_sorted_n = 0; st->cu.is_capturing = false; st->cu.is_mock = false; g_major = 8; strcpy(st->sm_arch, \"sm_80\");"
+      "  if (!sweep) { build(c); traced(g_seg, 256); }"
+      "  stop(); lg(\"\\n\");"
+      "}")
+    "\n"))
+
+;; Probes of the planning leaves: unreadable pages, cut slices, unknown ops and the queued launches.
+(def- frames-src () -> str
+  (string-join
+    (list
+      "extern int64_t w4c_m2_run(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w4a_mx_run(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t), qs_as_run(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t qs_as_plan_c(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t), w4d_vitf_run(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w4b_w8a8_run(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "enum { L_M2, L_MX, L_QS, L_QC, L_W8, L_VF, L_N }; static bool g_probe; static int g_probed[L_N]; static uint8_t *g_map[4];"
+      "static int64_t leaf(int id, uint8_t *const *p, const int64_t *n) {"
+      "  switch (id) {"
+      "    case L_M2: return w4c_m2_run(p[0], n[0], p[1], n[1], p[2], n[2], p[3], n[3]);"
+      "    case L_MX: return w4a_mx_run(p[0], n[0], p[1], n[1], p[2], n[2]);"
+      "    case L_QS: return qs_as_run(p[0], n[0], p[1], n[1], p[2], n[2]);"
+      "    case L_QC: return qs_as_plan_c(p[0], n[0], p[1], n[1], p[2], n[2]);"
+      "    case L_W8: return w4b_w8a8_run(p[0], n[0], p[1], n[1]);"
+      "    default: return w4d_vitf_run(p[0], n[0], p[1], n[1], p[2], n[2]);"
+      "  }"
+      "}"
+      "/* Copies n bytes so that they end at an unreadable page. */"
+      "static uint8_t *at_guard(int k, const void *p, size_t n) { uint8_t *q = g_map[k] + 4096 - n; memcpy(q, p, n); return q; }"
+      "/* Runs a leaf on copies of its ns slices, the k-th one with m bytes, and with another op unless op is 0. */"
+      "static int64_t with(int id, int ns, uint8_t (*s)[1024], const int64_t *n, int k, int64_t m, int64_t op, uint8_t **g) {"
+      "  int64_t l[4];"
+      "  for (int i = 0; i < ns; ++i) { l[i] = i == k ? m : n[i]; g[i] = at_guard(i, s[i], l[i] < 0 ? 0 : (size_t)l[i]); }"
+      "  if (op) memcpy(g[0], &op, id == L_W8 ? 4 : 8);"
+      "  return leaf(id, g, l);"
+      "}"
+      "/* A leaf touches nothing past its slices, refuses a cut request or queue and an unknown op, and queues launches that name"
+      " * a kernel, a grid and existing words. The first slice is the request, the last one or two are written. */"
+      "static int64_t probe(int id, int ns, int first_out, uint8_t **p, int64_t *n) {"
+      "  static uint8_t s[4][1024]; uint8_t *g[4];"
+      "  if (!g_probe) return leaf(id, p, n);"
+      "  for (int i = 0; i < ns; ++i) { assert(n[i] <= 1024); if (i >= first_out) memset(p[i], 0, (size_t)n[i]); memcpy(s[i], p[i], (size_t)n[i]); }"
+      "  const int64_t a = with(id, ns, s, n, -1, 0, 0, g), r = leaf(id, p, n); assert(a == r);"
+      "  for (int i = first_out; i < ns; ++i) assert(!memcmp(g[i], p[i], (size_t)n[i]));"
+      "  if (r < 0) return r;"
+      "  ++g_probed[id];"
+      "  for (int i = 0; i < ns; ++i) {"
+      "    const bool spare = (i > 0 && i < first_out) || (id == L_MX && i == 2 && n[2] == 128 && r == 1); /* a missing last tensor, or a decode without a second launch */"
+      "    const int64_t cut = with(id, ns, s, n, i, n[i] - 1, 0, g); assert(cut < 0 || spare);"
+      "    assert(with(id, ns, s, n, i, -1, 0, g) < 0);"
+      "  }"
+      "  static const int64_t k_op[] = {-1, 17, 99, 127, INT64_MIN + 99, INT64_MAX};"
+      "  for (size_t i = 0; i < sizeof k_op / sizeof *k_op; ++i) assert(with(id, ns, s, n, -1, 0, k_op[i], g) < 0);"
+      "  if (id == L_QC) { assert(with(id, ns, s, n, -1, 0, 8, g) < 0); return r; }"
+      "  static const int k_fn[L_N] = {RT_M2_NFN, RT_MX_NFN, RT_QS_FN_COUNT, 0, RT_W8A8_FN_COUNT, RT_VITF_NFN};"
+      "  const int m = id == L_MX ? (int)r : id == L_QS ? (int)(r & 255) : 1; assert(m > 0 && m < 4);"
+      "  for (int i = 0; i < m && !(id == L_W8 && *(uint32_t *)p[0] == 0); ++i) {"
+      "    RtCuStep q; memcpy(&q, p[ns - 1] + i * (id == L_MX ? 64 : 48), sizeof q); const int np = q.par[0];"
+      "    assert(np > 0 && np < 20 && q.fn >= 0 && q.fn < k_fn[id] && q.gx && q.gy && q.gz && q.bx);"
+      "    for (int k = 1; k < 24; ++k) assert(k <= np ? q.par[k] < 20 : q.par[k] == 0);"
+      "  }"
+      "  return r;"
+      "}"
+      "#define P3(name, id) int64_t name(const uint8_t *a, int64_t an, const uint8_t *b, int64_t bn, uint8_t *c, int64_t cn) { \\"
+      "  return probe(id, 3, 2, (uint8_t *[]){(uint8_t *)(uintptr_t)a, (uint8_t *)(uintptr_t)b, c}, (int64_t[]){an, bn, cn}); }"
+      "P3(h_mx_run, L_MX) P3(h_qs_run, L_QS) P3(h_qs_plan, L_QC) P3(h_vf_run, L_VF)"
+      "int64_t h_m2_run(const uint8_t *a, int64_t an, const uint8_t *b, int64_t bn, uint8_t *c, int64_t cn, uint8_t *d, int64_t dn) {"
+      "  return probe(L_M2, 4, 2, (uint8_t *[]){(uint8_t *)(uintptr_t)a, (uint8_t *)(uintptr_t)b, c, d}, (int64_t[]){an, bn, cn, dn});"
+      "}"
+      "int64_t h_w8_run(const uint8_t *a, int64_t an, uint8_t *c, int64_t cn) { return probe(L_W8, 2, 1, (uint8_t *[]){(uint8_t *)(uintptr_t)a, c}, (int64_t[]){an, cn}); }"
+      "/* Sends every unmodified request once with the probes on. */"
+      "static void test_frames(void) {"
+      "  char pay[256], ec[64], eb[256]; g_quiet = g_probe = 1;"
+      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) {"
+      "    fresh(); g_calls = g_fail = 0; build(k_cases[c]);"
+      "    for (int k = 0; k <= g_seg; ++k) { ec[0] = '\\0'; (void)dispatch(k, pay, sizeof pay, ec, eb, sizeof eb); }"
+      "    stop();"
+      "  }"
+      "  g_quiet = g_probe = 0;"
+      "  const int want[L_N] = {20, 30, 20, 5, 12, 40}; for (int i = 0; i < L_N; ++i) if (g_probed[i] < want[i]) { fprintf(stderr, \"leaf %d: only %d requests\\n\", i, g_probed[i]); abort(); }"
+      "}"
+      "/* The tile_m link reads nothing past its words and queue, and needs a route with the same shape. */"
+      "static void test_bind(void) {"
+      "  static uint8_t cache[1224]; uint64_t w[15] = {0}, q[8] = {0}; w[8] = 77; w[10] = 4; w[11] = 3; w[12] = 2; w[13] = 16; q[7] = 4; /* aux1 */"
+      "  uint8_t *gw = at_guard(0, w, 8 * 14), *gq = at_guard(1, q, 64);"
+      "  assert(w4a_mx_bind_tm(cache, 1224, gw, 8 * 14 - 1, gq, 64, 6) == -1 && w4a_mx_bind_tm(cache, 1224, gw, 8 * 14, gq, 63, 6) == -1 && w4a_mx_bind_tm(cache, 1224, gw, 8 * 14, gq, 64, 6) == 0);"
+      "  memset(w, 0, sizeof w); w[8] = 77; w[11] = 4; w[12] = 3; w[13] = w[14] = 32; gw = at_guard(0, w, 8 * 15);"
+      "  assert(w4a_mx_bind_tm(cache, 1224, gw, 8 * 15, gq, 64, 7) == 0 && w4a_mx_bind_tm(cache, 1224, gw, 8 * 15 - 1, gq, 64, 7) == -1 && w4a_mx_bind_tm(cache, 1224, gw, 8 * 15, gq, 64, 8) == 0);"
+      "  w[12] = 5; gw = at_guard(0, w, 8 * 15); assert(w4a_mx_bind_tm(cache, 1224, gw, 8 * 15, gq, 64, 7) == -1);"
+      "}")
+    "\n"))
+
+;; Verb lookups, FP traps, a missing library or module, launched kernels and told-apart parameters.
+(def- checks-src () -> str
+  (string-join
+    (list
+      "/* A verb leaf knows a name only in its full length, and reads nothing past it. */"
+      "static void test_verbs(void) {"
+      "  int64_t (*const k_leaf[5])(const uint8_t *, int64_t) = {w4c_m2_verb, w4a_mx_verb, qs_as_verb, w4b_w8a8_verb, w4d_vitf_verb}; static const char *const k_fam[5] = {\"M2_\", \"MXFP4_\", \"QS_\", \"W8A8_\", \"VITF_\"};"
+      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) {"
+      "    const char *p = strstr(k_cases[c], \"; \"); p = p ? p + 2 : k_cases[c]; const size_t n = strcspn(p, \" \"); const bool known = !strstr(p, \"_NOPE 1\"); char b[64] = \"\";"
+      "    for (int f = 0; f < 5; ++f) {"
+      "      const bool mine = known && !strncmp(p, k_fam[f], strlen(k_fam[f]));"
+      "      for (size_t k = 0; k <= n; ++k) {"
+      "        const int64_t w = k_leaf[f](at_guard(2, p, k), (int64_t)k); bool prefix = false; /* a shorter verb of the family */"
+      "        for (size_t o = 0; o < sizeof k_cases / sizeof *k_cases; ++o) prefix |= mine && strcspn(k_cases[o], \" \") == k && !strncmp(k_cases[o], p, k) && !strstr(k_cases[o], \"_NOPE 1\");"
+      "        assert((w >= 0) == ((mine && k == n) || prefix));"
+      "      }"
+      "      memcpy(b, p, n); assert(k_leaf[f]((const uint8_t *)b, (int64_t)n + 1) < 0 && k_leaf[f]((const uint8_t *)b, -1) < 0);"
+      "      for (size_t k = 0; mine && k < n; ++k) { b[k] ^= 1; assert(k_leaf[f]((const uint8_t *)b, (int64_t)n) < 0); b[k] ^= 1; }"
+      "    }"
+      "  }"
+      "}"
+      "/* A refused request must not trap: no float is narrowed or divided before the checks in front of it. */"
+      "static void test_fp_traps(void) {"
+      "#ifdef __GLIBC__"
+      "  static const char *const k_rej[] = {\"MXFP4_ADD_RMSNORM $b64 0 $b16 $b64 4 0 1e39\", \"MXFP4_ADD_RMSNORM 999 0 $b16 $b64 4 16 1e-300\", \"MXFP4_MOE_COMBINE_RMSNORM $b64 $f128 $b16 $b64 4 2 0 1e39\","
+      "    \"MXFP4_MOE_GATE_UP_SWIGLU $b128 $u2048 $u128 $b128 $i8 $i8 $i8 $i8 $i8 $i1 $b128 8 4 16 32 1e39 1e-300\", \"M2_GROUP_RMSNORM_GATED $b256 $b320 $b64 $b256 4 64 0 80 8 1e39\","
+      "    \"M2_SSD_STEP $b96 $b80 $b4 $b4 $b4 $b64 $f512 $b64 0 0 1 4 16 0 2 80 0 64 1e-300\", \"QS_COL_SQRT 999 $f16 16 1e39\", \"QS_KL_DISTILL_BWD $b64 $f64 $i4 $b64 $f4 4 16 0.5 0\","
+      "    \"W8A8_SMOOTH_FOLD_NORM 999 $f16 $b64 $f16 0 0 4 16 1e-46\", \"VITF_L2NORM 999 $f32 $b32 4 8 1e39\"};"
+      "  char pay[256], ec[64], eb[256]; g_quiet = 1;"
+      "  for (size_t k = 0; k < sizeof k_rej / sizeof *k_rej; ++k) {"
+      "    fresh(); g_calls = g_fail = 0; char p[16]; snprintf(p, sizeof p, \"%.*s_PREPARE\", (int)strcspn(k_rej[k], \"_\"), k_rej[k]); build(p); assert(dispatch(0, pay, sizeof pay, ec, eb, sizeof eb) == 1);"
+      "    build(k_rej[k]); ec[0] = '\\0'; feclearexcept(FE_ALL_EXCEPT); (void)feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW);"
+      "    const int r = dispatch(0, pay, sizeof pay, ec, eb, sizeof eb); (void)fedisableexcept(FE_ALL_EXCEPT);"
+      "    if (r != -1 || g_st->cuda_launches) { fprintf(stderr, \"accepted %s\\n\", k_rej[k]); abort(); }"
+      "    stop();"
+      "  }"
+      "  g_quiet = 0;"
+      "#endif"
+      "}"
+      "/* When cuBLASLt cannot be loaded, every request for it fails with ERR_CUDA, not only the one that tried to load it. */"
+      "static void test_no_cublaslt(void) {"
+      "  char pay[256], ec[64], eb[256]; fresh(); g_quiet = 1; g_calls = g_fail = 0; g_st->cublaslt = NULL; assert(setenv(\"ALIEN_ML_CUBLASLT_LIB\", \"/nonexistent/libcublasLt.so\", 1) == 0);"
+      "  build(\"W8A8_GEMM_S8_DEQUANT_BF16 $u8192 $u32768 $f32 $f128 $b4096 $b4096 32 128 256 2\");"
+      "  for (int i = 0; i < 4; ++i) {"
+      "    g_st->cu.is_capturing = i == 3; ec[0] = eb[0] = '\\0'; const int r = dispatch(0, pay, sizeof pay, ec, eb, sizeof eb);"
+      "    if (r != -1 || strcmp(ec, \"ERR_CUDA\") || !strstr(eb, \"cuBLASLt\") || g_st->cuda_launches || g_st->cublas_calls) { fprintf(stderr, \"no cuBLASLt, call %d: %d %s|%s\\n\", i, r, ec, eb); abort(); }"
+      "  }"
+      "  g_st->cu.is_capturing = false; assert(unsetenv(\"ALIEN_ML_CUBLASLT_LIB\") == 0); rt_cublaslt_shutdown(g_st); stop(); g_quiet = 0;"
+      "  free(g_st->cgraphs[1].flash_handles); free(g_st->cgraphs[0].flash_handles); memset(&g_st->cgraphs[0], 0, sizeof g_st->cgraphs[0]);"
+      "}"
+      "/* A driver that reports success without a module: VITF_PREPARE refuses it like a failed load with code 0, before any kernel"
+      " * lookup, and a later load works. rt_cu_module_fns makes this check. */"
+      "static CUresult f_load_null(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) { (void)p; (void)n; (void)o; (void)v; *m = NULL; return CUDA_SUCCESS; }"
+      "static void test_null_module(void) {"
+      "  static const char *const k_v[5][2] = {{\"M2_PREPARE\", \"cuModuleLoadDataEx(mamba2) failed: 0\"}, {\"MXFP4_PREPARE\", \"MXFP4 cuModuleLoadData failed: 0\"}, {\"QS_PREPARE\", \"RT_QS_PTX load: 0\"},"
+      "    {\"W8A8_PREPARE\", \"W8A8 PTX module load failed: 0\"}, {\"VITF_PREPARE\", \"cuModuleLoadDataEx(vitf) failed: 0\"}};"
+      "  for (int i = 0; i < 5; ++i) {"
+      "    char pay[256], ec[64] = \"\", eb[256] = \"\"; fresh(); g_quiet = 1; g_calls = g_fail = 0; g_st->cu.cuModuleLoadDataEx = f_load_null; build(k_v[i][0]);"
+      "    const int r = dispatch(0, pay, sizeof pay, ec, eb, sizeof eb);"
+      "    if (r != -1 || strcmp(ec, \"ERR_CUDA\") || strcmp(eb, k_v[i][1])) { fprintf(stderr, \"%s, null module: %d %s %s\\n\", k_v[i][0], r, ec, eb); exit(3); }"
+      "    assert(!g_st->cu.m2_mod && !g_st->mxfp4_state && !g_st->cu.qs_state && !g_st->cu.w8a8 && !g_st->cu.vitf_mod);"
+      "    g_st->cu.cuModuleLoadDataEx = f_load; ec[0] = '\\0'; assert(dispatch(0, pay, sizeof pay, ec, eb, sizeof eb) == 1); stop(); g_quiet = 0;"
+      "  }"
+      "}"
+      "/* Every kernel of the loaded modules ran for some valid request, except the ones that no verb can reach. */"
+      "static void test_launched(void) {"
+      "  static const char *const k_other[] = {\"mxfp4_moe_gate_up_swiglu\", \"mxfp4_moe_gate_up_swiglu_tc\", \"mxfp4_moe_down\", \"mxfp4_moe_down_tc\"};"
+      "  for (int i = 0; i < g_nfn; ++i) {"
+      "    bool other = false; for (size_t k = 0; k < sizeof k_other / sizeof *k_other; ++k) other |= !strcmp(k_other[k], g_fns[i]->name);"
+      "    if (g_fns[i]->used == other) { fprintf(stderr, \"kernel %s: launched %d\\n\", g_fns[i]->name, g_fns[i]->used); g_bad = 1; }"
+      "  }"
+      "  /* If two parameters of one size always had the same value, the traces could not tell them apart. */"
+      "  for (int i = 0; i < g_nfn; ++i) for (int a = 0; a < g_fns[i]->n; ++a) for (int b = 0; b < a; ++b)"
+      "    if (g_fns[i]->used && g_fns[i]->size[a] == g_fns[i]->size[b] && !(g_fns[i]->diff[a] >> b & 1u)) {"
+      "      fprintf(stderr, \"kernel %s: parameters %d and %d are never different\\n\", g_fns[i]->name, b, a); g_bad = 1;"
+      "    }"
+      "  if (g_bad) exit(3);"
+      "}"
+      "static void checks(void) {"
+      "  for (int i = 0; i < 4; ++i) { g_map[i] = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(g_map[i] != MAP_FAILED && mprotect(g_map[i] + 4096, 4096, PROT_NONE) == 0); }"
+      "  test_launched(); test_verbs(); test_frames(); test_bind(); test_fp_traps(); test_no_cublaslt(); test_null_module();"
+      "  for (int i = 0; i < 4; ++i) munmap(g_map[i], 8192);"
+      "}")
+    "\n"))
+
+;; Harness main: traces every case, then runs the checks.
+(def- main-src () -> str
+  (string-join
+    (list
+      "int main(int argc, char **argv) {"
+      "  g_st = calloc(1, sizeof *g_st); assert(g_st); const int n = argc > 1 ? atoi(argv[1]) : 1, only = argc > 2 ? atoi(argv[2]) : -1; g_bits = argc > 3;"
+      "  g_print = only >= 0;"
+      "  for (int c = 0; c < (int)(sizeof k_cases / sizeof *k_cases); ++c) if (only < 0 || only == c) {"
+      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u;"
+      "    build(k_cases[c]); g_sweep = n;"
+      "    for (int i = 0, e = n + (n > 1 ? (g_nt[g_seg] - 3) * N_BOUND : 0); i < e; ++i) run_case(k_cases[c], i);"
+      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
+      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
+      "#else"
+      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "#endif"
+      "  }"
+      "  if (only < 0) checks();"
+      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
+      "  free(g_st); return 0;"
+      "}")
+    "\n"))
+
+;; Trace digest and base case. $f8:4 moves the tensor 4 bytes on, @2 is the second tensor of the case. $f, $b, $h, $i, $w and $u
+;; allocate an f32, bf16, f16, i32, u32 or u8 tensor of n elements. A request before ; sets up the traced one. A digest depends
+;; on the position of its case.
+(def- cases-a () -> (list (pair str str))
+  (list
+    (cons "c9ce342063b6f420 14d5bceae7b5b1a5" "M2_PREPARE")
+    (cons "029daa35984214c3 14c505501bd7bad5" "M2_CONV1D_SILU_PREFILL $b320 $b64 $b16 $b96 $b256 2 8 16 20 2 0")
+    (cons "502c81075c1b7d16 14c505501bd7bad5" "M2_CONV1D_SILU_PREFILL $b320 $b64 0 $b96 $b256 2 8 16 20 2 1")
+    (cons "c270a20944b23937 14c505501bd7bad5" "M2_CONV1D_SILU_PREFILL $b4194241 $b4 0 $b3 $b4194241 1 4194241 1 1 0 0")
+    (cons "795c1caafa30fbbc 147fba5a343f92b5" "M2_CONV1D_SILU_STEP $b40 $b64 $b16 $b96 $b32 2 16 20 2")
+    (cons "829e875141e3093e 823aaa2a2db5d2a5" "M2_SSD_SCAN_PREFILL $b384 $b32 $b4 $b4 $b4 $f512 $b256 1 4 4 16 8 2 8 1 0")
+    (cons "d917f9af72b8861e 92f6c37fd7311f85" "M2_GROUP_RMSNORM_GATED $b256 $b320 $b64 $b256 4 64 2 80 8 1e-5")
+    (cons "7d3038e125cc28e5 e0ac50b612306de9" "M2_GROUP_RMSNORM_GATED $b256 $b320 $b64 @1 4 64 2 80 8 0.0")
+    (cons "c4ef9186343b0c50 80fdeabae9790a61" "M2_SSD_STEP $b96 $b80 $b4 $b4 $b4 $b64 $f512 $b64 0 0 1 4 16 8 2 80 0 64 1e-5")
+    (cons "06d8a418ca95eedb d6774a5d5cbab491" "M2_SSD_STEP $b96 $b80 $b4 $b4 $b4 $b64 $f512 $b64 $f68 $i2 1 4 16 8 2 80 0 64 1e-5")
+    (cons "d05b07c050a300b0 68c42167ff5cd255" "M2_RELU2_BF16 $b64 $b64 64")
+    (cons "b089bc4bee43e413 68c42167ff5cd255" "M2_RELU2_BF16 $b64 @1 64")
+    (cons "c99f2f99d1f9c97d 68c42167ff5cd255" "M2_RELU2_BF16 $b17179869184 $b17179869184 17179869184")
+    (cons "412ce1d29ba0c2f5 81d85865f59cc045" "M2_NOPE_KV_WRITE_BF16 $b128 $i2 $b64 $b512 $b512 2 4 2 8 16")
+    (cons "d0ddc423be96266f 95fcd99ebc0056f5" "M2_NOPE_PREFILL_QKV_BF16 $b256 $i4 $b128 $b64 $b64 $b512 $b768 1 4 4 2 8 16")
+    (cons "a4c70699e194d4f0 ee886b1e6a533805" "M2_BHSD_TO_BSD_BF16 $b256 $b256 2 4 4 8")
+    (cons "9b6247f43e9c4cd6 076564c45f835e95" "M2_STEP_PREP $i4 $i16 $i4 $i4 4 4 $i1")
+    (cons "ff122e18ed37e944 e3d6659a603e9e75" "M2_BF16_GEMV $b64 $b512 $b8 8 64")
+    (cons "90307a0baa5f176e e3d6659a603e9e75" "M2_BF16_GEMV $b64 $b512 $f8 8 64")
+    (cons "d52eb49fbd9afa4e 449ac0bfea197a35" "M2_NOPE 1")
+    (cons "42bb35b382f3a312 14d5bceae7b5b1a5" "MXFP4_PREPARE")
+    (cons "2cbbe7df779f5c68 e3d6659a603e9e75" "MXFP4_DEQUANT_BF16 $u128 $u8 $b256 4 64")
+    (cons "c19b6d68c718a730 482b76c6a36dd5f9" "MXFP4_ROPE_YARN $f64 $f64 8 16 10000.0 1.0 32.0 1.0 4096")
+    (cons "1706ebfd3326ff7e 015ed5997ca3f839" "MXFP4_ROPE_YARN $f64 $f64 8 16 150000.0 32.0 32.0 1.0 4096")
+    (cons "4f83c7a7c9aa253b d12775e67a671885" "MXFP4_QKV_ROPE_KV $b128 $f64 $f64 0 $b64 $b128 $b128 1 2 1 8 4 2 8")
+    (cons "10eaf4b26d5d6e75 d12775e67a671885" "MXFP4_QKV_ROPE_KV $b64 $f64 $f64 $i1 $b32 $b128 $b128 1 1 1 8 4 2 8")
+    (cons "8c743788d94ebbc8 95fcd99ebc0056f5" "MXFP4_SINK_ATTN_PREFILL $b512 $b512 $b512 $b4 $b512 1 4 0 8 4 2 32 0")
+    (cons "0ac5638b063c2c95 95fcd99ebc0056f5" "MXFP4_SINK_ATTN_PREFILL $b4096 $b2048 $b2048 $b4 $b4096 1 16 0 16 4 2 64 8")
+    (cons "d4b1a030eaa9f01a 932df29ac4bde715" "MXFP4_SINK_ATTN_DECODE $b128 $b512 $b512 $b4 $i1 $b128 0 0 1 8 4 2 32 0 1")
+    (cons "732a7a8d07458edc 932df29ac4bde715" "MXFP4_SINK_ATTN_DECODE $b128 $b512 $b512 $b4 $i1 $b128 $f256 $f16 1 8 4 2 32 4 2")
+    (cons "d342f06c4f261507 d12775e67a671885" "MXFP4_MOE_ROUTE_GROUP $f8 $i8 $f8 $i8 $i8 $f8 $i8 $i8 $i8 $i1 1 8 2 4")
+    (cons "06725ce556ea926d c5f2566a460da6d5" "MXFP4_MOE_ROUTE_GROUP $b16 $i8 $f8 $i8 $i8 $f8 $i8 $i8 $i8 $i1 4 4 2 4 ; MXFP4_MOE_GATE_UP_SWIGLU $b128 $u2048 $u128 $b128 @4 @5 @7 @8 @9 @10 $b128 8 4 16 32 1.702 7.0")
+    (cons "8e2e40d1b3de7d83 af6ca845eb8594bd" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 16 ; MXFP4_MOE_GATE_UP_SWIGLU $b256 $u2048 $u128 $b128 @4 @5 @7 @8 @9 @10 $b256 16 4 16 32 -1.5 0.5")
+    (cons "0f2a94b52e7b144e 957a76b2fa835af9" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 32 ; MXFP4_MOE_GATE_UP_SWIGLU $b256 $u2048 $u128 $b128 @4 @5 @7 @8 @9 @10 $b256 16 4 16 32 1.702 7.0")
+    (cons "3ee8a26e537b4f34 17bc439771dc52ed" "MXFP4_MOE_GATE_UP_SWIGLU $b128 $u2048 $u128 $b128 $i8 $i8 $i8 $i8 $i8 $i1 $b128 8 4 16 32 1.702 7.0")
+    (cons "99099bca1520695e 6ec88bb57a3690c5" "MXFP4_MOE_ROUTE_GROUP $b16 $i8 $f8 $i8 $i8 $f8 $i8 $i8 $i8 $i1 4 4 2 4 ; MXFP4_MOE_DOWN $b256 $u1024 $u64 $b64 @5 @6 @7 @8 @9 @10 $f128 8 4 16 32")
+    (cons "e96975be90eb441d 6ec88bb57a3690c5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 16 ; MXFP4_MOE_DOWN $b512 $u1024 $u64 $b64 @5 @6 @7 @8 @9 @10 $f256 16 4 16 32")
+    (cons "fd49733e695bd55d 6ec88bb57a3690c5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 32 ; MXFP4_MOE_DOWN $b512 $u1024 $u64 $b64 @5 @6 @7 @8 @9 @10 $f256 16 4 16 32")
+    (cons "0d20a441d9fbcf5d 932df29ac4bde715" "MXFP4_MOE_DOWN $b256 $u1024 $u64 $b64 $i8 $f8 $i8 $i8 $i8 $i1 $f128 8 4 16 32")
+    (cons "38a4e157ff27289a e3d6659a603e9e75" "MXFP4_MOE_COMBINE_ADD $b64 $f128 4 2 16")
+    (cons "12c0bbfb8984ea28 a0ab6fb9851a0c4d" "MXFP4_MOE_COMBINE_RMSNORM $b64 $f128 $b16 $b64 4 2 16 1e-5")
+    (cons "4c7cd9f506ef0869 98633b19a4b52aa5" "MXFP4_ADD_RMSNORM $b64 $b64 $b16 $b64 4 16 1e-5")
+    (cons "d469ebc08e65cfb9 47605d3cff3ad78d" "MXFP4_ADD_RMSNORM $b64 0 $b16 $b64 4 16 0.0")
+    (cons "3fd2cfbee0f24f26 68c42167ff5cd255" "MXFP4_STEP_PREP $i4 $i4 4")
+    (cons "6c92739dbad802b0 076564c45f835e95" "MXFP4_BF16_GEMV_BIAS $b128 $b512 $b8 $b16 2 8 64")
+    (cons "306a2cd2837752f6 076564c45f835e95" "MXFP4_BF16_GEMV_BIAS $b128 $b512 0 $b16 2 8 64")
+    (cons "e2fcbe07a368375f e3d6659a603e9e75" "MXFP4_SLICE_LAST $b64 $b16 2 4 8")
+    (cons "42a2aad474829bad 449ac0bfea197a35" "MXFP4_NOPE 1")
+    (cons "56c3f0c9ba52accb 14d5bceae7b5b1a5" "QS_PREPARE")
+    (cons "5e2efaf4db316475 da86b8489fd181e5" "QS_ACCUM_L2_SQ $b128 $f16 8 16")
+    (cons "e582e50e61abcbcc f4d76e5dd69015fd" "QS_COL_SQRT $f16 $f16 16 0.5")
+    (cons "ab99cffd46e4db97 ca569c023b9a8c51" "QS_COL_SQRT $f16 @1 16 0")
+    (cons "1b6b79ca6ba21e20 ee886b1e6a533805" "QS_WANDA_24_PRUNE_COMPRESS $b64 $f32 $b32 $w16 2 32")
+    (cons "814accefc601a58a ee886b1e6a533805" "QS_WANDA_24_PRUNE_COMPRESS $h64 $f32 $h32 $w16 2 32")
+    (cons "f4709495a38b6eb1 ad47d190f2cd3509" "QS_SP24_APPLY_LORA $b32 $w16 $b128 $b8 $b32 2 32 4 -0.5")
+    (cons "28b77b19bf5b450d da86b8489fd181e5" "QS_SP24_MASK_GRAD $w16 $b64 2 32")
+    (cons "ca6b9670b5a10a68 da86b8489fd181e5" "QS_SP24_MASK_GRAD $w16 $f64 2 32")
+    (cons "5f48df8687600978 da86b8489fd181e5" "QS_HESSIAN_ACCUM $b128 $f256 8 16")
+    (cons "013aac48a3a20efb 07ac488c82a43af1" "QS_HESSIAN_CHOLESKY_INV $f16900 $f16900 130 0.01")
+    (cons "b8c3dc1e3500e786 1277bf242b075a61" "QS_HESSIAN_CHOLESKY_INV $f1048576 $f1048576 1024 0")
+    (cons "ebb17963a0ac9ece 147fba5a343f92b5" "QS_GPTQ_COL_UPDATE $f512 $f16384 $w64 $f4 $f512 4 128 0 3")
+    (cons "0a35e7d235b9726c c8afb6162b982225" "QS_GPTQ_QUANT_W4 $b1024 $f65536 $w128 $f8 4 256 128 3")
+    (cons "7085f85205882790 c8afb6162b982225" "QS_GPTQ_QUANT_W4 $b512 0 $w64 $f4 4 128 128 3")
+    (cons "b9250f977ddb0316 cac6dada89ccd55d" "QS_AWQ_SCALE_WEIGHT $b64 $f16 $b64 $f16 4 16 0.5")
+    (cons "ef4979db0af5ebed da86b8489fd181e5" "QS_AWQ_FOLD_NORM $b16 $f16 $b16 16")
+    (cons "1605190dcae0b6c5 e3d6659a603e9e75" "QS_QUANT_MXFP4 $b128 $u64 $u4 4 32")
+    (cons "3223274a74210986 ee886b1e6a533805" "QS_QUANT_NVFP4 $b64 $u32 $u4 $f1 4 16")
+    (cons "39c8e2d1ae9a49ee c8afb6162b982225" "QS_MXFP4_GEMV_BF16 $b32 $u128 $u8 $b8 $b8 1 8 32")
+    (cons "c92845a39c277757 c8afb6162b982225" "QS_MXFP4_GEMV_BF16 $b64 $u128 $u8 0 $b16 2 8 32")
+    (cons "4ad2598285bfa141 c8afb6162b982225" "QS_MXFP4_GEMV_BF16 $b1024 $u256 $u16 $b128 @4 16 8 64")
+    (cons "4dadb38e3f103c38 c8afb6162b982225" "QS_MXFP4_GEMV_BF16 $b2560 $u256 $u16 0 $b320 40 8 64")
+    (cons "4707920ce371ad1a ee886b1e6a533805" "QS_EVAL_LOGITS $b64 $f64 $i4 $f16 4 16")
+    (cons "3b0b049aa27bcc66 dbc588e1bed3520d" "QS_KL_DISTILL_BWD $b64 $f64 $i4 $b64 $f4 4 16 0.5 3")
+    (cons "5b7dc29a4a7bf317 449ac0bfea197a35" "QS_NOPE 1")
+    (cons "1a577d6bcee7bead 14d5bceae7b5b1a5" "W8A8_PREPARE")
+    (cons "9454bf8b91898dd2 449ac0bfea197a35" "W8A8_PREPARE 5000000")
+    (cons "a327fa16011b208a ee886b1e6a533805" "W8A8_QUANT_WEIGHT_PC $b64 $f16 $u64 $f4 4 16")
+    (cons "529153462d0c0a28 ee886b1e6a533805" "W8A8_QUANT_WEIGHT_PC $f64 0 $u64 $f4 4 16")
+    (cons "3c38a10cd5bfcc81 da86b8489fd181e5" "W8A8_CALIB_ABSMAX $b64 $f16 4 16")
+    (cons "e35b77cb35c788d7 d5df9bc5fb3ac335" "W8A8_SMOOTH_FOLD_NORM $b16 $f16 $b64 $f16 $f16 $f16 4 16 0.5")
+    (cons "8cd528b7a298854b 147fba5a343f92b5" "W8A8_SMOOTH_FOLD_NORM 0 $f16 $b64 $f16 0 0 4 16 1")
+    (cons "c0b3b4e7cc983b01 dee518960b5af17d" "W8A8_RMSNORM_QUANT_TOKEN $b64 $b64 $f16 $b64 $u64 $f4 4 16 1e-5")))
+
+;; More W8A8 and vision cases, then requests that give every parameter of a kernel its own value.
+(def- cases-b () -> (list (pair str str))
+  (list
+    (cons "15780cdfe7241297 a8365dd9fa4aacf1" "W8A8_RMSNORM_QUANT_TOKEN $b64 0 0 0 $u64 $f4 4 16 0")
+    (cons "1a9cf87ada910775 ee886b1e6a533805" "W8A8_SILU_MUL_QUANT_TOKEN $b128 $f16 $u64 $f4 4 16")
+    (cons "c2da7d4589a0afa0 ee886b1e6a533805" "W8A8_QUANT_TOKEN $b64 $f16 $u64 $f4 4 16")
+    (cons "796603f207ab7f58 147fba5a343f92b5" "W8A8_GEMM_S8_DEQUANT_BF16 $u16 $u128 $f1 $f8 0 $b8 1 8 16")
+    (cons "6a4406b3a85587a4 147fba5a343f92b5" "W8A8_GEMM_S8_DEQUANT_BF16 $u2048 $u32768 $f8 $f128 0 $b1024 8 128 256")
+    (cons "5076135f7ff1f30f 147fba5a343f92b5" "W8A8_GEMM_S8_DEQUANT_BF16 $u512 $u8192 $f8 $f128 $b1024 $f1024 8 128 64")
+    (cons "d34d81f67b306c4b 81d85865f59cc045" "W8A8_GEMM_S8_DEQUANT_BF16 $u8192 $u32768 $f32 $f128 0 $b4096 32 128 256 1")
+    (cons "f1bf3137064ed72c 81d85865f59cc045" "W8A8_GEMM_S8_DEQUANT_BF16 $u19200 $u8192 $f300 $f128 0 $b38400 300 128 64 1")
+    (cons "2c50d172ffcb1ab7 81d85865f59cc045" "W8A8_GEMM_S8_DEQUANT_BF16 $u8192 $u32768 $f32 $f128 $b4096 $b4096 32 128 256 2")
+    (cons "5f561e26efa2cdb2 147fba5a343f92b5" "W8A8_GEMM_S8_DEQUANT_BF16 $u10 $u15 $f2 $f3 0 $f6 2 3 5")
+    (cons "e52f1f620ce7f2fd 449ac0bfea197a35" "W8A8_NOPE 1")
+    (cons "dcde68d7339d8539 14d5bceae7b5b1a5" "VITF_PREPARE")
+    (cons "25ca3c48108b2b70 076564c45f835e95" "VITF_PATCHIFY $b48 $b64 1 4 4 2 16")
+    (cons "96b208df0e6752ed 076564c45f835e95" "VITF_PATCHIFY $h48 $h64 1 4 4 2 16")
+    (cons "3dd8a4434d374516 076564c45f835e95" "VITF_PATCHIFY $f48 $h64 1 4 4 2 16")
+    (cons "d251eaab69ff1e11 076564c45f835e95" "VITF_PATCHIFY $f48 $b64 1 4 4 2 16")
+    (cons "47580174504238a6 e3d6659a603e9e75" "VITF_PAD_ROWS $b16 $b32 4 4 8")
+    (cons "db7d6663972dd77e 076564c45f835e95" "VITF_BICUBIC_POS $f32 $f72 2 2 3 3 8")
+    (cons "cd238885821b17c9 7f502b4ed59c6c71" "VITF_EMBED_VIS $b32 $b8 $b16 $b56 $b8 $b8 $b8 $b8 $b56 $b56 1 4 2 8 1 1e-5 1e-6")
+    (cons "cd3e3d411568ccf0 5345e60c133a5d91" "VITF_EMBED_VIS $h32 $h8 0 $h32 0 0 0 0 $h40 0 1 4 0 8 0 1e-5 1e-6")
+    (cons "0f86bb4a7e0d4afc 846530cd2a2a0601" "VITF_EMBED_TXT $i8 $b80 $b32 $b8 $b8 $b64 $b64 $i2 2 4 10 8 1e-5")
+    (cons "3b2a517fa0ad8d37 2cc33d5000de246d" "VITF_EMBED_TXT $i8 $h80 $h32 0 0 $h64 0 0 2 4 10 8 1e-5")
+    (cons "5ddb261a2a2d0fc9 494d5a8361a11f8d" "VITF_FA2_QKV $b3072 $b1024 1 8 2 64 0 0.125")
+    (cons "d95455675a271f3c d5e3fa714c3c8d19" "VITF_FA2_QKV $h3072 $h1024 1 8 2 64 1 0.125")
+    (cons "77b2a38266e42fe9 08d7bcab163f628d" "VITF_FA2_QKV $b76800 $b25600 1 200 2 64 0 -0.125")
+    (cons "017d11631fea4e75 f5920253f0fcc905" "VITF_FA2_QKV $h76800 $h25600 1 200 2 64 0 0.125")
+    (cons "6bb65fa7a49be7f9 f6a4201d7dda4635" "VITF_FA2_QKV $b3840 $b1280 1 8 2 80 0 0.125")
+    (cons "630fb9d2c3a8613c 55ca8b26f40975fd" "VITF_FA2_QKV $h3840 $h1280 1 8 2 80 0 0.125")
+    (cons "405978eaf797f02f 949bf67fef7195f1" "VITF_RES_BIAS_LS_LN $b32 $b32 $b8 $b8 $b8 $b8 $b32 4 8 1e-5")
+    (cons "c8ba7231e1f3a1ee 56d785466413be05" "VITF_RES_BIAS_LS_LN $h32 $h32 0 0 0 0 0 4 8 1e-5")
+    (cons "719c5233e452101b 8c56c41d5cc0e991" "VITF_CLIP_POOL_LN $b64 $b64 $b8 $i2 $b8 $b8 $b16 2 4 8 1e-5")
+    (cons "135cba02a8cbb7c9 cd6f3fd42b77ed31" "VITF_CLIP_POOL_LN $h64 0 0 0 $h8 $h8 $h16 2 4 8 1e-5")
+    (cons "232b972f590d46f8 4d97aaa19d85d14d" "VITF_L2NORM $b32 $f32 $b32 4 8 1e-12")
+    (cons "c9c7c141b925eb0a 3d4374a353d0cadd" "VITF_L2NORM $h32 $f32 0 4 8 0")
+    (cons "700f81b9828e7593 ee886b1e6a533805" "VITF_BIAS_ACT $b32 $b8 $b32 4 8 2")
+    (cons "70171adb55409df1 ee886b1e6a533805" "VITF_BIAS_ACT $h32 0 @1 4 8 0")
+    (cons "0bb939ffb96f7f27 68c42167ff5cd255" "VITF_CAST $f32 $h32 32")
+    (cons "60e2b309572dcb00 68c42167ff5cd255" "VITF_CAST $f32 $b32 32")
+    (cons "be1f8d3af5f1a26b 68c42167ff5cd255" "VITF_CAST $h32 $f32 32")
+    (cons "198ccef6825bca31 68c42167ff5cd255" "VITF_CAST $b32 $f32 32")
+    (cons "efd15f049b845d41 68c42167ff5cd255" "VITF_CAST $f8589934600 $b8589934600 8589934593")
+    (cons "18fed2c76871a6dc 449ac0bfea197a35" "VITF_NOPE 1")
+    (cons "02a86cdf0366f6ae 95fcd99ebc0056f5" "MXFP4_SINK_ATTN_PREFILL $b4096 $b4096 $b4096 $b4 $b4096 1 16 3 32 4 2 64 8")
+    (cons "99aaeb26f234bb69 2f1405d4187df711" "QS_KL_DISTILL_BWD $b64 $f64 $i4 $f64 $f4 4 16 0.5 3")
+    (cons "ec64565af5420230 da86b8489fd181e5" "QS_ACCUM_L2_SQ $b1 $f1 1 1")
+    (cons "2ea47d3b738e3406 d12775e67a671885" "MXFP4_MOE_ROUTE_GROUP $b8 $i8 $f8 $i8 $i8 $f8 $i8 $i8 $i8 $i1 1 8 2 4")
+    (cons "d0bfea1ca9c9be53 7cc6c15321ed0e25" "VITF_EMBED_VIS $h32 $h8 $h16 $h56 $h8 $h8 $h8 $h8 $h56 $h56 1 4 2 8 1 1e-5 1e-6")
+    (cons "0aa0739bf06400c9 32b83e9758102b61" "VITF_EMBED_TXT $i8 $h80 $h32 $h8 $h8 $h64 $h64 $i2 2 4 10 8 1e-5")
+    (cons "7069f62b6dbfc56f 12f8f10c5930d831" "VITF_RES_BIAS_LS_LN $h32 $h32 $h8 $h8 $h8 $h8 $h32 4 8 1e-5")
+    (cons "647cb1c2e22573c1 ee886b1e6a533805" "VITF_BIAS_ACT $h32 $h8 $h32 4 8 2")
+    (cons "ce8a8d6045fb084a 14c505501bd7bad5" "M2_CONV1D_SILU_PREFILL $b320 $b64 $b16 $b96 $b256 2 8 16 20 3 0")
+    (cons "4980110f88aa24fa 147fba5a343f92b5" "M2_CONV1D_SILU_STEP $b40 $b64 $b16 $b96 $b32 2 16 20 3")
+    (cons "e52de0c5c19db5f9 823aaa2a2db5d2a5" "M2_SSD_SCAN_PREFILL $b960 $b90 $b4 $b4 $b4 $f1024 $b640 2 5 4 16 8 2 9 3 0")
+    (cons "f8247a6627a1ca27 81d85865f59cc045" "M2_NOPE_KV_WRITE_BF16 $b192 $i3 $b96 $b768 $b768 3 4 2 8 16")
+    (cons "9aa6ca0d7a0e300f 95fcd99ebc0056f5" "M2_NOPE_PREFILL_QKV_BF16 $b192 $i4 $b96 $b48 $b48 $b512 $b768 1 3 4 2 8 16")
+    (cons "a48eb9debec8efe8 ee886b1e6a533805" "M2_BHSD_TO_BSD_BF16 $b192 $b192 2 4 3 8")
+    (cons "d1715bb9f593a0fb 076564c45f835e95" "M2_STEP_PREP $i4 $i20 $i4 $i4 4 5 $i1")
+    (cons "2e0f21a0846652f5 d12775e67a671885" "MXFP4_QKV_ROPE_KV $b128 $f64 $f64 0 $b64 $b256 $b256 1 2 3 16 4 2 8")
+    (cons "b2c5ac873a26851a 95fcd99ebc0056f5" "MXFP4_SINK_ATTN_PREFILL $b640 $b512 $b512 $b4 $b640 1 5 1 8 4 2 32 6")
+    (cons "02f7022812423ead 31533a71142f86ad" "MXFP4_MOE_ROUTE_GROUP $b16 $i8 $f8 $i8 $i8 $f8 $i8 $i8 $i8 $i1 4 4 2 4 ; MXFP4_MOE_GATE_UP_SWIGLU $b160 $u2048 $u128 $b128 @4 @5 @7 @8 @9 @10 $b128 8 4 16 32 1.702 7.0")
+    (cons "7f2eb97105f83a0a 92397c32788201e5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 16 ; MXFP4_MOE_GATE_UP_SWIGLU $b256 $u3072 $u192 $b192 @4 @5 @7 @8 @9 @10 $b384 16 4 24 32 1.702 7.0")
+    (cons "d5c0d8276a39c080 7b722c3d408b6db5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 32 ; MXFP4_MOE_GATE_UP_SWIGLU $b256 $u3072 $u192 $b192 @4 @5 @7 @8 @9 @10 $b384 16 4 24 32 1.702 7.0")
+    (cons "0d5e00fcfe84d170 6ec88bb57a3690c5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 16 ; MXFP4_MOE_DOWN $b768 $u1536 $u96 $b96 @5 @6 @7 @8 @9 @10 $f384 16 4 24 32")
+    (cons "f896f8a366338b06 6ec88bb57a3690c5" "MXFP4_MOE_ROUTE_GROUP $b32 $i16 $f16 $i16 $i16 $f16 $i16 $i16 $i16 $i1 8 4 2 32 ; MXFP4_MOE_DOWN $b768 $u1536 $u96 $b96 @5 @6 @7 @8 @9 @10 $f384 16 4 24 32")
+    (cons "27460bb1c346f6ab c8afb6162b982225" "QS_MXFP4_GEMV_BF16 $b1024 $u256 $u16 $b128 $b128 16 8 64")
+    (cons "4a45fa2e57f45e47 076564c45f835e95" "VITF_PATCHIFY $b72 $b96 1 4 6 2 16")
+    (cons "57fecda1d8c63c31 076564c45f835e95" "VITF_PATCHIFY $h72 $h96 1 4 6 2 16")
+    (cons "77b0e688ab513d8a 076564c45f835e95" "VITF_PATCHIFY $f72 $h96 1 4 6 2 16")
+    (cons "5dec229f6365cd7f 076564c45f835e95" "VITF_PATCHIFY $f72 $b96 1 4 6 2 16")
+    (cons "1f995e8225d8a348 e3d6659a603e9e75" "VITF_PAD_ROWS $b20 $b40 5 4 8")
+    (cons "f957108d272b2308 076564c45f835e95" "VITF_BICUBIC_POS $f48 $f160 2 3 4 5 8")
+    (cons "6d95e14a7ddc5c9e 30b9ff0feec129f5" "VITF_EMBED_VIS $b64 $b8 $b16 $b56 $b8 $b8 $b8 $b8 $b112 $b112 2 4 2 8 1 1e-5 1e-6")
+    (cons "4e250d0a732f50e3 75eca417ef246311" "VITF_CLIP_POOL_LN $h64 $h64 $h8 $i2 $h8 $h8 $h16 2 4 8 1e-5")
+    (cons "5615b3f142849ad8 5e49ee24f38acbf1" "VITF_FA2_QKV $h6144 $h2048 2 8 2 64 1 0.125")))
+
+;; Quotes each case as one C array element.
+(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+
+;; Renders the case table as a C array.
+(def- case-array ((cs (list (pair str str)))) -> str
+  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
+
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
+;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+  (cond
+    ((null cs) (if (null got) bad (fx+ bad 1)))
+    ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
+    ((or (equal (car (car cs)) (s/trim (car got)))
+         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
+     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+
+;; Builds the harness with cc and flags, and returns the binary path.
+(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
+                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin))
+
+;; Runs a harness binary over every case and checks the digests.
+(def- check-digests! ((bin str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "400") "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
+    (print (cat "[OK] " label ": " (str (len cs)) " cases x 400 plus the bound sweep match the C reference traces"))))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+(def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (cs (append (cases-a) (cases-b)))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (src (sh/path-join pdir "quant-verb-frames.c"))
+         (_w (write-file src (cat (driver-src) "\n" (runner-src-a) "\n" (case-array cs) (runner-src-b) "\n" (runner-src-c) "\n"
+                                  (frames-src) "\n" (checks-src) "\n" (main-src) "\n")))
+         (bin (build! cc pdir "quant-verb-frames" src (list "-O2") (cdr ov)))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (check-digests! bin "host compiler" cs)
+    (if (stringp clang)
+      (check-digests! (build! clang pdir "quant-verb-frames-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
+                      "Clang trapping UBSan" cs)
+      (print "[SKIP] Clang trapping UBSan quant verb frames: clang not found"))
+    (if (stringp vg)
+      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "12") "")))
+        (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+        (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
+      (print "[SKIP] Valgrind quant verb frames: valgrind not found"))
+    t))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] quant verb frames: C compiler not found") (print "M18_QUANT_VERB_FRAMES_FS_SKIPPED") 0)
+      (let* ((dir (sh/mktemp-dir "m18_quant_verb_frames_"))
+             (_d (check! "mktemp-dir failed" (stringp dir)))
+             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
+        (sh/rm-rf (str dir))
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_QUANT_VERB_FRAMES_FS_OK") 0)
+          (progn (print-err (str (at r 1))) 1))))))

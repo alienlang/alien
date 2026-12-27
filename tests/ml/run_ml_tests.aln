@@ -2654,6 +2654,7 @@
              ("Wave 7B freestanding Typed Alien-S Hybrid-TBE + Flash-HSTU leaves (m18_w7b)" "ffi/host_leaves" "m18_w7b_hybrid_tbe_hstu_fs_test" ok)
              ("Wave 7C CPU PR #1 freestanding Typed Alien-S leaves (m18_w7c_cpu_pr1_fs_test)" "runtime_leaves" "m18_w7c_cpu_pr1_fs_test" ok)
              ("Wave 9B CUDA KV quant + xfer freestanding Typed Alien-S leaves (m18_w9b)" "ffi/cuda_leaves" "m18_w9b_cuda_kv_fs_test" ok)
+             ("Mamba-2/MXFP4/QS/W8A8/VITF verb frames against C reference traces (m18_quant_verb_frames)" "ffi/cuda_leaves" "m18_quant_verb_frames_fs_test" ok)
              ("Wave 9A CPU BF16 + FFI freestanding Typed Alien-S leaves (m18_w9a)" "ffi/host_leaves" "m18_w9a_cpu_bf16_fs_test" ok)
              ("CPU BF16 conversion, packing and HSTU freestanding leaves (m18_rt_cpu_bf16)" "ffi/host_leaves" "m18_rt_cpu_bf16_fs_test" ok)
              ("QUANT_MATMUL/Q3 BF16 dispatch traces and packed CPU GEMM (m18_gemm_qmm_dispatch)" "ffi/host_leaves" "m18_gemm_qmm_dispatch_fs_test" ok)

@@ -147,7 +147,7 @@
     ;; align must be a power of 2 in {1, 2, 4, 8, 16}.
     (def- w4a_mx_slot_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64) (al i64)) -> i64
       (let ((slen i64 (len slots)))
-        (if (or (< slen 48) (or (< idx 0) (u>= idx (call-leaf ml_dim_div slen 48)))) (return 0))
+        (if (or (u> idx 4095) (> (+ (* idx 48) 48) slen)) (return 0))
         (let* ((off i64 (* idx 48))
                (fl i64 (field-get MxSlot flags slots off)))
           (if (!= (bit-and fl 3) 3) (return 0))
@@ -161,20 +161,19 @@
     ;; Returns 1 iff slots[ia] and slots[ib] overlap (or fail-closed on negative/overflowing numel).
     (def- w4a_mx_slot_overlap ((slots (slice u8)) (ia i64) (ib i64)) -> i64
       (let ((slen i64 (len slots)))
-        (if (or (< slen 48) (or (< ia 0) (< ib 0))) (return 1))
-        (let ((ns i64 (call-leaf ml_dim_div slen 48)))
-          (if (or (u>= ia ns) (u>= ib ns)) (return 1))
-          (let ((oa i64 (* ia 48)) (ob i64 (* ib 48)))
-            (if (or (= (bit-and (field-get MxSlot flags slots oa) 1) 0)
-                    (= (bit-and (field-get MxSlot flags slots ob) 1) 0))
-              (return 0))
-            (if (= (field-get MxSlot slot_id slots oa) (field-get MxSlot slot_id slots ob)) (return 1))
-            (let ((na i64 (field-get MxSlot numel slots oa))
-                  (nb i64 (field-get MxSlot numel slots ob)))
-              (if (or (< na 0) (< nb 0)) (return 1))
-              (let ((esa i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots oa)))
-                    (esb i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots ob))))
-                (if (or (!= (umulh na esa) 0) (!= (umulh nb esb) 0)) (return 1))
+        (if (or (u> ia 4095) (u> ib 4095)) (return 1))
+        (let ((oa i64 (* ia 48)) (ob i64 (* ib 48)))
+          (if (or (> (+ oa 48) slen) (> (+ ob 48) slen)) (return 1))
+          (if (or (= (bit-and (field-get MxSlot flags slots oa) 1) 0)
+                  (= (bit-and (field-get MxSlot flags slots ob) 1) 0))
+            (return 0))
+          (if (= (field-get MxSlot slot_id slots oa) (field-get MxSlot slot_id slots ob)) (return 1))
+          (let ((na i64 (field-get MxSlot numel slots oa))
+                (nb i64 (field-get MxSlot numel slots ob)))
+            (if (or (< na 0) (< nb 0)) (return 1))
+            (let ((esa i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots oa)))
+                  (esb i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots ob))))
+              (if (or (!= (umulh na esa) 0) (!= (umulh nb esb) 0)) (return 1))
             (let* ((nba i64 (field-get MxSlot nbytes slots oa))
                    (aba i64 (field-get MxSlot alloc_bytes slots oa))
                    (nbb i64 (field-get MxSlot nbytes slots ob))
@@ -189,7 +188,7 @@
                      (bb i64 (field-get MxSlot dev_ptr slots ob))
                      (ae i64 (if (u<= ab (- -1 al)) (+ ab al) -1))
                      (be i64 (if (u<= bb (- -1 bl)) (+ bb bl) -1)))
-                (return (if (and (u< ab be) (u< bb ae)) 1 0))))))))))
+                (return (if (and (u< ab be) (u< bb ae)) 1 0)))))))))
 
     ;; Direct 2-slot overlap entry point for standalone rt_mx_overlap callers.
     (def w4a_mx_overlap_pair ((pair_slots (slice u8))) -> i64
@@ -554,7 +553,7 @@
               (return (call-leaf w4a_mx_ok out (bit-or (shl 1 16) 1) 1 1)))))))))
 
 ;; Op planners part 4: ops 9..14 and top-level unified dispatcher w4a_mx_plan_op.
-(def xa-mx-plan-d-src ()
+(def- xa-mx-plan-9-src ()
   '(
     ;; Plans ops 9..14 (combine, combine_rmsnorm, add_rmsnorm, step_prep, bf16_gemv, slice_last).
     (def- w4a_mx_plan_9_14 ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
@@ -680,3 +679,130 @@
                     (set! rc (call-leaf w4a_mx_plan_9_14 req slots out))))))))
         (if (!= rc 0) (return -1))
         (return 0)))))
+
+;; Verb table of the MXFP4_* family.
+(def- xa-mx-verb-src ()
+  '(
+    ;; Contract of a MXFP4_* verb, or -1 for an unknown one. From the low byte: planner op, tensors, integers, trailing
+    ;; floats, mask of the tensors that may be 0 (two bytes), argument count, zero. A name is compared by its length, its
+    ;; first and its last 8 bytes, and by the words between them.
+    (def w4a_mx_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 9) (> n 32)) (return -1))
+        (let ((a i64 (load-u64 v 0)) (z i64 (load-u64 v (- n 8))))
+          (cond
+            ;; MXFP4_PREPARE
+            ((and (= a 0x52505f345046584d) (= z 0x455241504552505f) (= n 13)) (return 0x0))
+            ;; MXFP4_DEQUANT_BF16 blocks scales out N K
+            ((and (= a 0x45445f345046584d) (= z 0x363146425f544e41) (= n 18) (= (load-u64 v 8) 0x46425f544e415551)) (return 0x5000000020301))
+            ;; MXFP4_ROPE_YARN cos sin max_pos head_dim theta factor beta_fast beta_slow orig_ctx
+            ((and (= a 0x4f525f345046584d) (= z 0x4e5241595f45504f) (= n 15)) (return 0x9000000020202))
+            ;; MXFP4_QKV_ROPE_KV qkv cos sin pos? q_out k_cache v_cache B T pos0 cap Hq Hkv D
+            ((and (= a 0x4b515f345046584d) (= z 0x564b5f45504f525f) (= n 17) (= (load-u64 v 8) 0x4b5f45504f525f56)) (return 0xe000800070703))
+            ;; MXFP4_SINK_ATTN_PREFILL q k_cache v_cache sinks out B T pos0 cap Hq Hkv D window
+            ((and (= a 0x49535f345046584d) (= z 0x4c4c49464552505f) (= n 23) (= (load-u64 v 8) 0x5f4e5454415f4b4e)) (return 0xd000000080504))
+            ;; MXFP4_SINK_ATTN_DECODE q k_cache v_cache sinks seq_lens out split_out? split_ml? B cap Hq Hkv D window nsplits
+            ((and (= a 0x49535f345046584d) (= z 0x45444f4345445f4e) (= n 22) (= (load-u64 v 8) 0x5f4e5454415f4b4e)) (return 0xf00c000070805))
+            ;; MXFP4_MOE_ROUTE_GROUP logits topk_e topk_w task_ids slot_ids weights task_e task_start task_cnt num_tasks M E K_top tile_m
+            ((and (= a 0x4f4d5f345046584d) (= z 0x50554f52475f4554) (= n 21) (= (load-u64 v 8) 0x5f4554554f525f45)) (return 0xe000000040a06))
+            ;; MXFP4_MOE_GATE_UP_SWIGLU x blocks scales bias task_ids slot_ids task_e task_start task_cnt num_tasks out max_tasks E I K alpha limit
+            ((and (= a 0x4f4d5f345046584d) (= z 0x554c474957535f50) (= n 24) (= (load-u64 v 8) 0x555f455441475f45)) (return 0x11000002040b07))
+            ;; MXFP4_MOE_DOWN act blocks scales bias slot_ids weights task_e task_start task_cnt num_tasks out max_tasks E N K
+            ((and (= a 0x4f4d5f345046584d) (= z 0x4e574f445f454f4d) (= n 14)) (return 0xf000000040b08))
+            ;; MXFP4_MOE_COMBINE_ADD h out_slots M K_top D
+            ((and (= a 0x4f4d5f345046584d) (= z 0x4444415f454e4942) (= n 21) (= (load-u64 v 8) 0x4e49424d4f435f45)) (return 0x5000000030209))
+            ;; MXFP4_MOE_COMBINE_RMSNORM h out_slots w out M K_top D eps
+            ((and (= a 0x4f4d5f345046584d) (= z 0x4d524f4e534d525f) (= n 25) (= (load-u64 v 8) 0x4e49424d4f435f45) (= (load-u64 v 16) 0x524f4e534d525f45)) (return 0x800000103040a))
+            ;; MXFP4_ADD_RMSNORM h delta? w out M D eps
+            ((and (= a 0x44415f345046584d) (= z 0x4d524f4e534d525f) (= n 17) (= (load-u64 v 8) 0x524f4e534d525f44)) (return 0x700020102040b))
+            ;; MXFP4_STEP_PREP positions seq_lens B
+            ((and (= a 0x54535f345046584d) (= z 0x504552505f504554) (= n 15)) (return 0x300000001020c))
+            ;; MXFP4_BF16_GEMV_BIAS x w bias? out M N K
+            ((and (= a 0x46425f345046584d) (= z 0x534149425f564d45) (= n 20) (= (load-u64 v 8) 0x5f564d45475f3631)) (return 0x700040003040d))
+            ;; MXFP4_SLICE_LAST src dst B S D
+            ((and (= a 0x4c535f345046584d) (= z 0x5453414c5f454349) (= n 16)) (return 0x500000003020e))
+            (else (return -1))))))))
+
+;; Launch queue of the MXFP4 ops and the tile_m link between the MoE verbs.
+(def- xa-mx-run-src ()
+  '(
+    ;; Plans the MXFP4 op in req into q (MxOut), then writes its launches over the plan, 64 bytes each: kernel and grid,
+    ;; block, then a byte list of the parameters. MxOut.aux0 and aux1 stay in place after the first one. The first byte is
+    ;; their number, the others index the parameter words of the caller in PTX order: the tensors, the integers, the floats,
+    ;; then MxOut.aux0. Returns the number of launches, or -1 with MxOut.err_id.
+    (def w4a_mx_run ((req (slice u8)) (slots (slice u8)) (q (slice u8 mut))) -> i64
+      (if (or (< (len req) 128) (< (len q) 64)) (return -1))
+      (let ((op i64 (field-get MxReq op_id req 0)) (rc i64 -1) (n i64 1) (fn i64 0) (lo i64 0) (mid i64 0) (hi i64 0))
+        (cond
+          ((= op 1) (set! rc (call-leaf w4a_mx_plan_1_2 req slots q))
+            (set! fn 0) (set! lo 0x502010004))
+          ((= op 3) (set! rc (call-leaf w4a_mx_plan_3 req slots q))
+            (set! fn 1) (set! lo 0x60504030201000f) (set! mid 0xd0c0b0a0e090807))
+          ((= op 4) (set! rc (call-leaf w4a_mx_plan_4 req slots q))
+            (set! fn (+ 2 (field-get MxOut fn_sel q 0))) (set! lo 0x60504030201000d) (set! mid 0xc0b0a090807)
+            (if (and (= rc 0) (= fn 3))
+              (progn (set! lo 0x60504030201000c) (set! mid 0xc0a090807)))) ;; the tensor-core kernel takes no head_dim
+          ((= op 5) (set! rc (call-leaf w4a_mx_plan_5 req slots q))
+            (set! fn 4) (set! lo 0x60504030201000f) (set! mid 0xe0d0c0b0a090807)
+            (if (and (= rc 0) (!= (field-get MxOut aux0 q 0) 0)) ;; split decode: reduce over Hq x B
+              (progn
+                (if (< (len q) 128) (return -1))
+                (set! n 2)
+                (put-u64! q 64 (bit-or 5 (shl (field-get MxReq p2 req 0) 32)))
+                (put-u64! q 72 (bit-or (field-get MxReq p0 req 0) (shl 1 32)))
+                (put-u64! q 80 32)
+                (put-u64! q 88 0xc0a080503070608)
+                (put-u64! q 96 0xe)
+                (put-u64! q 104 0))))
+          ((= op 6) (set! rc (call-leaf w4a_mx_plan_6 req slots q))
+            (set! fn (+ 6 (field-get MxOut fn_sel q 0))) (set! lo 0x60504030201000f) (set! mid 0xe0d0c0b0a090807))
+          ((= op 7) (set! rc (call-leaf w4a_mx_plan_7_8 req slots q))
+            (set! fn 10) (set! lo 0x605040302010012) (set! mid 0xb0e0d0c0a090807) (set! hi 0x100f11))
+          ((= op 8) (set! rc (call-leaf w4a_mx_plan_7_8 req slots q))
+            (set! fn 15) (set! lo 0x60504030201000f) (set! mid 0xb0e0d0c0a090807))
+          ((= op 9) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 19) (set! lo 0x40302010005))
+          ((= op 10) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 20) (set! lo 0x605040302010008) (set! mid 0x7))
+          ((= op 11) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 21) (set! lo 0x605040302010007))
+          ((= op 12) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 22) (set! lo 0x2010003))
+          ((= op 13) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 23) (set! lo 0x605040302010007))
+          ((= op 14) (set! rc (call-leaf w4a_mx_plan_9_14 req slots q))
+            (set! fn 18) (set! lo 0x40302010005))
+          (else (return -1)))
+        (if (!= rc 0) (return -1))
+        (let ((gx i64 (field-get MxOut gx q 0)) (gy i64 (field-get MxOut gy q 0)) (gz i64 (field-get MxOut gz q 0)) (bx i64 (field-get MxOut bx q 0)))
+          (put-u64! q 0 (bit-or fn (shl gx 32)))
+          (put-u64! q 8 (bit-or gy (shl gz 32)))
+          (put-u64! q 16 bx))
+        (put-u64! q 24 lo)
+        (put-u64! q 32 mid)
+        (put-u64! q 40 hi)
+        (return n)))
+
+    ;; Links the MoE verbs through the tile_m cache: a queued route launch records its tile_m under the task_cnt buffer, and
+    ;; a gate/up or down launch takes its kernel and grid from the matching route. w holds the parameter words, q the queue
+    ;; of w4a_mx_run. Returns 0, or -1 when there is no matching route.
+    (def w4a_mx_bind_tm ((cache (slice u8 mut)) (w (slice u8)) (q (slice u8 mut)) (op i64)) -> i64
+      (let ((ip i64 (if (= op 6) 80 88)))
+        (if (or (< (len w) (+ ip 32)) (< (len q) 64)) (return -1))
+        (let ((key i64 (load-u64 w 64)) (p0 i64 (load-u64 w ip)) (e i64 (load-u64 w (+ ip 8))) (p3 i64 (load-u64 w (+ ip 24))))
+          (if (= op 6)
+            (progn
+              (call-leaf w4a_mx_record_tm cache key p3 (bit-or (shl e 32) (bit-and (field-get MxOut aux1 q 0) 4294967295)))
+              (return 0)))
+          (let* ((tm i64 (call-leaf w4a_mx_lookup_tm cache key e p0))
+                 (g i64 (call-leaf w4a_mx_moe_grid op p0 e (load-u64 w (+ ip 16)) p3 tm)))
+            (if (< g 0) (return -1))
+            (let ((sel i64 (bit-and (shr g 48) 3)))
+              (put-u64! q 0 (bit-or (+ sel (if (= op 7) 10 15)) (shl (bit-and g 4294967295) 32)))
+              (put-u64! q 8 (bit-or (bit-and (shr g 32) 65535) (shl 1 32)))
+              (put-u64! q 16 (if (= sel 0) 128 256))
+              (return 0))))))))
+
+;; Op planners part 4 with the verb table and the launch queue. Composes the private groups above in source order.
+(def xa-mx-plan-d-src ()
+  (append (xa-mx-plan-9-src) (xa-mx-verb-src) (xa-mx-run-src)))

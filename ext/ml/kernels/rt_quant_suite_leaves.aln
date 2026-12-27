@@ -50,10 +50,6 @@
           (if (and (> align 1) (!= (bit-and ptr (- align 1)) 0)) (return 0))
           (return 1))))
 
-    ;; Public C-ABI slot-fits check for one QsSlot descriptor.
-    (def qs_as_slot_fits ((slot (slice u8)) (dt i64) (need i64) (align i64)) -> i64
-      (return (call-leaf qs_fits_at slot 0 dt need align)))
-
     ;; Returns 1 iff slots[ia] and slots[ib] overlap (matches rt_qs_overlap bit-for-bit).
     (def- qs_ov_at ((slots (slice u8)) (ia i64) (ib i64)) -> i64
       (let ((ba i64 (* ia 56)) (bb i64 (* ib 56)))
@@ -67,18 +63,6 @@
           (let ((a0 i64 (field-get QsSlot dev_ptr slots ba))
                 (b0 i64 (field-get QsSlot dev_ptr slots bb)))
             (return (if (u<= a0 b0) (if (u< (- b0 a0) alen) 1 0) (if (u< (- a0 b0) blen) 1 0)))))))
-
-    ;; Public C-ABI overlap check for two QsSlot descriptors.
-    (def qs_as_slot_overlap ((sa (slice u8)) (sb (slice u8))) -> i64
-      (if (or (< (len sa) 56) (< (len sb) 56)) (return 1))
-      (if (or (= (field-get QsSlot present sa 0) 0) (= (field-get QsSlot present sb 0) 0)) (return 0))
-      (if (= (field-get QsSlot slot_id sa 0) (field-get QsSlot slot_id sb 0)) (return 1))
-      (let* ((nba i64 (field-get QsSlot nbytes sa 0)) (aba i64 (field-get QsSlot alloc_bytes sa 0))
-             (nbb i64 (field-get QsSlot nbytes sb 0)) (abb i64 (field-get QsSlot alloc_bytes sb 0))
-             (alen i64 (if (u> nba aba) nba aba)) (blen i64 (if (u> nbb abb) nbb abb)))
-        (if (or (= alen 0) (= blen 0)) (return 0))
-        (let ((a0 i64 (field-get QsSlot dev_ptr sa 0)) (b0 i64 (field-get QsSlot dev_ptr sb 0)))
-          (return (if (u<= a0 b0) (if (u< (- b0 a0) alen) 1 0) (if (u< (- a0 b0) blen) 1 0))))))
 
     ;; Checks slots[out_idx] does not overlap slots[i] for i in [lo, hi), skipping skip_idx.
     (def- qs_no_ov_range ((slots (slice u8)) (out_idx i64) (lo i64) (hi i64) (skip_idx i64)) -> i64
@@ -227,7 +211,7 @@
               (field-put! QsPlan aux1 plan 0 (shr (+ d0 3) 2))
               (return (call-leaf qs_set_plan plan (bit-or (shl 14 16) 256) gxc 1)))))))))
 
-;; Ops group: AWQ, FP4, eval and distill planners, plus the dispatcher.
+;; Ops group: AWQ, FP4, eval and distill planners.
 (def- xa-qs-ops-suite-src ()
   '(
     ;; Op 10..14: AWQ_SCALE (10), AWQ_FOLD (11), QUANT_MXFP4 (12), QUANT_NVFP4 (13), MXFP4_GEMV (14).
@@ -339,28 +323,130 @@
             (field-put! QsPlan aux0 plan 0 (if (= dt0 0) 1 0))
             (field-put! QsPlan aux1 plan 0 (if (= dt1 0) 1 0))
             (field-put! QsPlan aux2 plan 0 (if (= dt3 0) 1 0))
-            (return (call-leaf qs_set_plan plan (bit-or (shl 29 16) 256) tt 1))))))
+            (return (call-leaf qs_set_plan plan (bit-or (shl 29 16) 256) tt 1))))))))
 
-    ;; Returns required QsSlot count for op (1..16), or -1 if op is unknown.
-    (def- qs_op_need_slots ((op i64)) -> i64
-      (if (or (= op 1) (= op 2) (= op 5) (= op 6) (= op 7)) (return 2))
-      (if (or (= op 11) (= op 12)) (return 3))
-      (if (or (= op 3) (= op 9) (= op 10) (= op 13) (= op 15)) (return 4))
-      (if (or (= op 4) (= op 8) (= op 14) (= op 16)) (return 5))
-      (return -1))
+;; Ops group: verb table of the QS_* family.
+(def- xa-qs-ops-verb-src ()
+  '(
+    ;; Contract of a QS_* verb, or -1 for an unknown one. From the low byte: planner op, tensors, integers, range of a float
+    ;; (1 finite, 2 >= 0, 3 in [0, 2], 4 in [0, 1] with an integer after it, 5 in [0, 10]), mask of the tensors that may be
+    ;; 0 (two bytes), argument count, 1 for a verb that runs from C. A name is compared by its length, its first and its
+    ;; last 8 bytes, and by the words between them.
+    (def qs_as_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 9) (> n 32)) (return -1))
+        (let ((a i64 (load-u64 v 0)) (z i64 (load-u64 v (- n 8))))
+          (cond
+            ;; QS_PREPARE
+            ((and (= a 0x41504552505f5351) (= z 0x455241504552505f) (= n 10)) (return 0x0))
+            ;; QS_ACCUM_L2_SQ x acc M K
+            ((and (= a 0x4d554343415f5351) (= z 0x51535f324c5f4d55) (= n 14)) (return 0x4000000020201))
+            ;; QS_COL_SQRT acc out K scale
+            ((and (= a 0x535f4c4f435f5351) (= z 0x545251535f4c4f43) (= n 11)) (return 0x4000002010202))
+            ;; QS_WANDA_24_PRUNE_COMPRESS w col_scale packed mask N K
+            ((and (= a 0x41444e41575f5351) (= z 0x53534552504d4f43) (= n 26) (= (load-u64 v 8) 0x4e5552505f34325f) (= (load-u64 v 16) 0x4552504d4f435f45)) (return 0x6000000020403))
+            ;; QS_SP24_APPLY_LORA packed mask A B out N K R scale
+            ((and (= a 0x5f343250535f5351) (= z 0x41524f4c5f594c50) (= n 18) (= (load-u64 v 8) 0x4f4c5f594c505041)) (return 0x9000001030504))
+            ;; QS_SP24_MASK_GRAD mask grad N K
+            ((and (= a 0x5f343250535f5351) (= z 0x444152475f4b5341) (= n 17) (= (load-u64 v 8) 0x4152475f4b53414d)) (return 0x4000000020205))
+            ;; QS_HESSIAN_ACCUM x H M K
+            ((and (= a 0x49535345485f5351) (= z 0x4d554343415f4e41) (= n 16)) (return 0x104000000020206))
+            ;; QS_HESSIAN_CHOLESKY_INV H U K damp
+            ((and (= a 0x49535345485f5351) (= z 0x564e495f594b5345) (= n 23) (= (load-u64 v 8) 0x454c4f48435f4e41)) (return 0x104000005010207))
+            ;; QS_GPTQ_COL_UPDATE W U codes scales err N K col grid
+            ((and (= a 0x5f515450475f5351) (= z 0x4554414450555f4c) (= n 18) (= (load-u64 v 8) 0x414450555f4c4f43)) (return 0x9000000040508))
+            ;; QS_GPTQ_QUANT_W4 w U? codes scales N K group grid
+            ((and (= a 0x5f515450475f5351) (= z 0x34575f544e415551) (= n 16)) (return 0x108000200040409))
+            ;; QS_AWQ_SCALE_WEIGHT w act w_out scale_out N K ratio
+            ((and (= a 0x535f5157415f5351) (= z 0x5448474945575f45) (= n 19) (= (load-u64 v 8) 0x4945575f454c4143)) (return 0x700000302040a))
+            ;; QS_AWQ_FOLD_NORM norm scale out K
+            ((and (= a 0x465f5157415f5351) (= z 0x4d524f4e5f444c4f) (= n 16)) (return 0x400000001030b))
+            ;; QS_QUANT_MXFP4 w blocks scales N K
+            ((and (= a 0x544e4155515f5351) (= z 0x345046584d5f544e) (= n 14)) (return 0x500000002030c))
+            ;; QS_QUANT_NVFP4 w blocks scales s2 N K
+            ((and (= a 0x544e4155515f5351) (= z 0x345046564e5f544e) (= n 14)) (return 0x600000002040d))
+            ;; QS_MXFP4_GEMV_BF16 x blocks scales res? out M N K
+            ((and (= a 0x345046584d5f5351) (= z 0x363146425f564d45) (= n 18) (= (load-u64 v 8) 0x46425f564d45475f)) (return 0x800080003050e))
+            ;; QS_EVAL_LOGITS logits ref targets out T V
+            ((and (= a 0x5f4c4156455f5351) (= z 0x535449474f4c5f4c) (= n 14)) (return 0x600000002040f))
+            ;; QS_KL_DISTILL_BWD student teacher targets d_student loss T V alpha n_valid
+            ((and (= a 0x49445f4c4b5f5351) (= z 0x4457425f4c4c4954) (= n 17) (= (load-u64 v 8) 0x57425f4c4c495453)) (return 0x9000004020510))
+            (else (return -1))))))))
 
-    ;; Top-level Quant-Suite planner entrypoint: validates slots/args and fills QsPlan; returns 0 ok or <0 error.
-    (def qs_as_plan_op ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len args) (sizeof QsArgs)) (< (len plan) (sizeof QsPlan)) (< (len slots) 0)) (return -1))
-      (let* ((op i64 (field-get QsArgs op args 0))
-             (ns i64 (call-leaf qs_op_need_slots op))
-             (rc i64 -1))
-        (if (or (< ns 1) (< (len slots) (* ns (sizeof QsSlot)))) (return -1))
-        (if (and (>= op 1) (<= op 5)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)))
-        (if (and (>= op 6) (<= op 9)) (set! rc (call-leaf qs_plan_hess_gptq args slots plan)))
-        (if (and (>= op 10) (<= op 14)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)))
-        (if (or (= op 15) (= op 16)) (set! rc (call-leaf qs_plan_eval_kl args slots plan)))
-        (return rc)))))
+;; Ops group: launch queue of the QS ops.
+(def- xa-qs-ops-run-src ()
+  '(
+    ;; Queues step k: kernel and grid (gx shifted by 32), block, and one word of parameters.
+    (def- qs_step ((q (slice u8 mut)) (k i64) (fn_gx i64) (bx i64) (lo i64)) -> i64
+      (slice-sub s q (* k 48) 48)
+      (put-u64! s 0 fn_gx)
+      (put-u64! s 8 (bit-or 1 (shl 1 32)))
+      (put-u64! s 16 bx)
+      (put-u64! s 24 lo)
+      (put-u64! s 32 0)
+      (put-u64! s 40 0)
+      (return 0))
+
+    ;; Queues the launches of ops 10 and 13 over the plan at q + 48. lo lists the parameters of the last one. Returns the
+    ;; result of qs_as_run.
+    (def- qs_queue_more ((q (slice u8 mut)) (op i64) (lo i64)) -> i64
+      (slice-sub plan q 48 96)
+      (let ((main i64 (bit-or (field-get QsPlan fn_idx plan 0) (shl (field-get QsPlan gx plan 0) 32))) (bx i64 (field-get QsPlan bx plan 0))
+            (scratch i64 (field-get QsPlan scratch_a plan 0)) (count i64 (field-get QsPlan aux0 plan 0)))
+        (if (= op 10)
+          (progn ;; per-column scales first
+            (call-leaf qs_step q 0 (bit-or 17 (shl 1 32)) 256 0x60503070105)
+            (call-leaf qs_step q 1 main bx lo)
+            (return (+ 2 (shl scratch 8)))))
+        ;; tensor maximum, then second-level scale
+        (call-leaf qs_step q 0 (bit-or 21 (shl 256 32)) 256 0x8070003)
+        (call-leaf qs_step q 1 (bit-or 22 (shl 1 32)) 1 0x30702)
+        (call-leaf qs_step q 2 main bx lo)
+        (return (+ 3 (shl count 8)))))
+
+    ;; Plans one of the ops 6, 7 and 9, which run from C. Returns 0, or a negative number for a refused request.
+    (def qs_as_plan_c ((args (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
+      (if (or (< (len args) (sizeof QsArgs)) (< (len plan) (sizeof QsPlan))) (return -1))
+      (let ((op i64 (field-get QsArgs op args 0)))
+        (if (and (!= op 6) (and (!= op 7) (!= op 9))) (return -1))
+        (if (< (len slots) (if (= op 9) 224 112)) (return -1))
+        (return (call-leaf qs_plan_hess_gptq args slots plan))))
+
+    ;; Plans the op in args into the QsPlan at q + 48, then queues its launches from q on, 48 bytes each: kernel and grid,
+    ;; block, then a byte list of the parameters. The first byte is their number, the others index the parameter words of
+    ;; the caller in PTX order: the tensors, the integers, then float, one word for 1/n_valid, scratch or tensor maximum,
+    ;; and the dtype flags or element count. A second and third launch replace the plan. Returns the number of launches,
+    ;; plus 256 times the scratch bytes (op 10) or element count (op 13), or a negative number for a refused request and for
+    ;; the ops of qs_as_plan_c.
+    (def qs_as_run ((args (slice u8)) (slots (slice u8)) (q (slice u8 mut))) -> i64
+      (if (or (< (len args) (sizeof QsArgs)) (< (len q) 144)) (return -1))
+      (slice-sub plan q 48 96)
+      (let ((op i64 (field-get QsArgs op args 0)) (rc i64 -1) (lo i64 0) (mid i64 0))
+        (cond
+          ((= op 1) (if (< (len slots) 112) (return -1)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)) (set! lo 0x302010004))
+          ((= op 2) (if (< (len slots) 112) (return -1)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)) (set! lo 0x302010004))
+          ((= op 3) (if (< (len slots) 224) (return -1)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)) (set! lo 0x5040302010006))
+          ((= op 4) (if (< (len slots) 280) (return -1)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)) (set! lo 0x605040302010009) (set! mid 0x807))
+          ((= op 5) (if (< (len slots) 112) (return -1)) (set! rc (call-leaf qs_plan_cal_sp24 args slots plan)) (set! lo 0x302010004))
+          ((= op 8) (if (< (len slots) 280) (return -1)) (set! rc (call-leaf qs_plan_hess_gptq args slots plan)) (set! lo 0x605040302010009) (set! mid 0x807))
+          ((= op 10) (if (< (len slots) 224) (return -1)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)) (set! lo 0x50402070005))
+          ((= op 11) (if (< (len slots) 168) (return -1)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)) (set! lo 0x302010004))
+          ((= op 12) (if (< (len slots) 168) (return -1)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)) (set! lo 0x40302010005))
+          ((= op 13) (if (< (len slots) 224) (return -1)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)) (set! lo 0x5040302010006))
+          ((= op 14) (if (< (len slots) 280) (return -1)) (set! rc (call-leaf qs_plan_awq_fp4 args slots plan)) (set! lo 0x605040302010008) (set! mid 0x7)
+            (if (= (field-get QsArgs d0 args 0) 1) (progn (set! lo 0x706040302010007) (set! mid 0)))) ;; the one-row kernel takes no M
+          ((= op 15) (if (< (len slots) 224) (return -1)) (set! rc (call-leaf qs_plan_eval_kl args slots plan)) (set! lo 0x805040302010008) (set! mid 0x9))
+          ((= op 16) (if (< (len slots) 280) (return -1)) (set! rc (call-leaf qs_plan_eval_kl args slots plan)) (set! lo 0x60504030201000c) (set! mid 0x8070b0a09))
+          (else (return -1)))
+        (if (!= rc 0) (return -1))
+        (if (or (= op 10) (= op 13)) (return (call-leaf qs_queue_more q op lo)))
+        (put-u64! q 0 (bit-or (field-get QsPlan fn_idx plan 0) (shl (field-get QsPlan gx plan 0) 32)))
+        (put-u64! q 8 (bit-or (field-get QsPlan gy plan 0) (shl 1 32)))
+        (put-u64! q 16 (field-get QsPlan bx plan 0))
+        (put-u64! q 24 lo)
+        (put-u64! q 32 mid)
+        (put-u64! q 40 0)
+        (return 1)))))
 
 ;; Ops group: quant slot, overlap, header, and argument packing helpers.
 (def- xa-qs-ops-qhelp-src ()
@@ -640,7 +726,7 @@
                 (call-leaf qs_q_write_hdr out 0 op 0 tiles 1 256 0)
                 (return (call-leaf qs_q_pack_args out slots 0 w4 m n k grp sym grps gsh dt0))))))))))
 
-;; AWQ, MXFP4/NVFP4 quant & GEMV, eval logits, KL distill bwd planners (ops 10..16) + dispatcher.
+;; AWQ, MXFP4/NVFP4 quant & GEMV, eval logits, KL distill bwd planners (ops 10..16), verb table and launch queue.
 ;; Composes the private quoted groups above in source order, so auto-discovery sees this group once.
 (def xa-qs-ops-b-src ()
-  (append (xa-qs-ops-suite-src) (xa-qs-ops-qhelp-src) (xa-qs-ops-qtc-src) (xa-qs-ops-qplan-src)))
+  (append (xa-qs-ops-suite-src) (xa-qs-ops-verb-src) (xa-qs-ops-run-src) (xa-qs-ops-qhelp-src) (xa-qs-ops-qtc-src) (xa-qs-ops-qplan-src)))

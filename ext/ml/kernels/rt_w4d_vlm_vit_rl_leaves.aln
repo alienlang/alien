@@ -9,7 +9,7 @@
 ;; @fs-prelude: dtype udiv urem mul mul3 overlap eq24 prefix audio
 
 ;; Returns the Typed Alien-S module forms for VLM, Vision ViT, and RL validation/planning leaves.
-(def xa-w4d-vlm-vit-rl-leaves-src ()
+(def- xa-w4d-vlm-vit-rl-base-src ()
   '(
     ;; Shared slot and request/plan layouts (pinned by _Static_assert in C headers).
     (struct-layout W4dVlmSlot
@@ -1524,3 +1524,75 @@
           ((= op 13) (return (call-leaf w4d_rl_step out 15 0xe06040230261c 0))))
         (return 0)))
   ))
+
+;; Vision verb table.
+(def- xa-w4d-vitf-verb-src ()
+  '(
+    ;; Contract of a VITF_* verb, or -1 for an unknown one. From the low byte: planner op, tensors, integers, trailing
+    ;; floats, mask of the tensors that may be 0 (two bytes), argument count, zero. A name is compared by its length, its
+    ;; first and its last 8 bytes, and by the words between them.
+    (def w4d_vitf_verb ((v (slice u8))) -> i64
+      (let ((n i64 (len v)))
+        (if (or (< n 9) (> n 32)) (return -1))
+        (let ((a i64 (load-u64 v 0)) (z i64 (load-u64 v (- n 8))))
+          (cond
+            ;; VITF_PREPARE
+            ((and (= a 0x4552505f46544956) (= z 0x455241504552505f) (= n 12)) (return 0x7f))
+            ;; VITF_PATCHIFY img out B H W patch k_pad
+            ((and (= a 0x5441505f46544956) (= z 0x5946494843544150) (= n 13)) (return 0x7000000050200))
+            ;; VITF_PAD_ROWS src dst rows k_in k_pad
+            ((and (= a 0x4441505f46544956) (= z 0x53574f525f444150) (= n 13)) (return 0x5000000030201))
+            ;; VITF_BICUBIC_POS src dst gh0 gw0 gh gw D
+            ((and (= a 0x4349425f46544956) (= z 0x534f505f43494255) (= n 16)) (return 0x7000000050202))
+            ;; VITF_EMBED_VIS patches cls reg? pos pre_w? pre_b? ln1_w? ln1_b? x_out h_out? B Np n_reg D pos_has_pfx eps_pre eps_ln1
+            ((and (= a 0x424d455f46544956) (= z 0x5349565f4445424d) (= n 14)) (return 0x1102f402050a03))
+            ;; VITF_EMBED_TXT ids tok_emb pos_emb ln1_w? ln1_b? x_out h_out? eos_out? B S V D eps
+            ((and (= a 0x424d455f46544956) (= z 0x5458545f4445424d) (= n 14)) (return 0xd00d801040804))
+            ;; VITF_FA2_QKV qkv out B S H D causal scale
+            ((and (= a 0x3241465f46544956) (= z 0x564b515f3241465f) (= n 12)) (return 0x8000001050205))
+            ;; VITF_RES_BIAS_LS_LN x y bias? ls? ln_w? ln_b? h_out? N D eps
+            ((and (= a 0x5345525f46544956) (= z 0x4e4c5f534c5f5341) (= n 19) (= (load-u64 v 8) 0x534c5f534149425f)) (return 0xa007c01020706))
+            ;; VITF_CLIP_POOL_LN x y? bias? eos_idx? ln_w ln_b out B S D eps
+            ((and (= a 0x494c435f46544956) (= z 0x4e4c5f4c4f4f505f) (= n 17) (= (load-u64 v 8) 0x4c5f4c4f4f505f50)) (return 0xb000e01030707))
+            ;; VITF_L2NORM in out_f32 out_bf16? B D eps
+            ((and (= a 0x4e324c5f46544956) (= z 0x4d524f4e324c5f46) (= n 11)) (return 0x6000401020308))
+            ;; VITF_BIAS_ACT x bias? out N D mode
+            ((and (= a 0x4149425f46544956) (= z 0x5443415f53414942) (= n 13)) (return 0x6000200030309))
+            ;; VITF_CAST src dst N
+            ((and (= a 0x5341435f46544956) (= z 0x545341435f465449) (= n 9)) (return 0x300000000020a))
+            (else (return -1))))))))
+
+;; Vision planning with the launch queue.
+(def- xa-w4d-vitf-run-src ()
+  '(
+    ;; Plans the vision op in req into q (W4dVitPlan), then writes its launch over the plan as one step: kernel and grid,
+    ;; block, then a byte list of the parameters. The first byte is their number, the others index the parameter words of
+    ;; the caller in PTX order: the tensors, the integers, then two words for floats. Returns 0 or -1.
+    (def w4d_vitf_run ((req (slice u8)) (slots (slice u8)) (q (slice u8 mut))) -> i64
+      (if (or (< (len req) (sizeof W4dVitReq)) (< (len q) 48)) (return -1))
+      (let ((op i64 (field-get W4dVitReq op req 0)) (rc i64 (call-leaf w4d_vitf_plan_op req slots q)) (lo i64 0) (mid i64 0) (hi i64 0))
+        (if (!= rc 0) (return -1))
+        (cond
+          ((= op 0) (set! lo 0x605040302010007))
+          ((= op 1) (set! lo 0x40302010005))
+          ((= op 2) (set! lo 0x605040302010007))
+          ((= op 3) (set! lo 0x605040302010011) (set! mid 0xe0d0c0b0a090807) (set! hi 0x100f))
+          ((= op 4) (set! lo 0x60504030201000d) (set! mid 0xc0b0a090807))
+          ((= op 5) (set! lo 0x706040302010007))
+          ((= op 6) (set! lo 0x60504030201000a) (set! mid 0x90807))
+          ((= op 7) (set! lo 0x60504030201000b) (set! mid 0xa090807))
+          ((= op 8) (set! lo 0x5040302010006))
+          ((= op 9) (set! lo 0x5040302010006))
+          (else (set! lo 0x2010003)))
+        (let ((gx i64 (field-get W4dVitPlan gx q 0)) (gy i64 (field-get W4dVitPlan gy q 0)) (bx i64 (field-get W4dVitPlan bx q 0)))
+          (put-u64! q 0 (bit-or (field-get W4dVitPlan fn_id q 0) (shl gx 32)))
+          (put-u64! q 8 (bit-or gy (shl 1 32)))
+          (put-u64! q 16 bx))
+        (put-u64! q 24 lo)
+        (put-u64! q 32 mid)
+        (put-u64! q 40 hi)
+        (return 0)))))
+
+;; Composes the private groups above in source order.
+(def xa-w4d-vlm-vit-rl-leaves-src ()
+  (append (xa-w4d-vlm-vit-rl-base-src) (xa-w4d-vitf-verb-src) (xa-w4d-vitf-run-src)))
