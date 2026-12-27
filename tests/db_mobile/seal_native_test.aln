@@ -6,6 +6,7 @@
 ;;;     plus native wiped-ring SealKeyWiped handling and 400-byte filename rejection (zero abort).
 ;;; (2) Live /proc/self/mem scan verifying 0 residual key bytes in the native SecretSlot slab after
 ;;;     immediate wipe (DEK_atrest, PRK_atrest, K_sync, K_log) and after seal-keyring-wipe! (role PRKs).
+;;; (2b) With a full SecretSlot table, every way to open a key ring raises and leaves no derived key and no input key.
 ;;; (3) Compilation and live execution of both profile_seal.aln (Wasm32) and profile_seal_native.aln (native .o),
 ;;;     asserting adm_seal_version==1, adm_seal_suite==1, adm_seal_self_test==0, and magic/manifest detectors.
 
@@ -16,6 +17,7 @@
 (import db_mobile.seal :as sl)
 (import db_mobile.seal_key_native :as skn)
 (import db_mobile.seal_key_wasm :as skw)
+(import db_mobile.seal_ffi :as sf)
 
 ;; Fail-closed assertion helper.
 (def- chk ((ok bool) (msg str)) -> bool
@@ -617,14 +619,191 @@
           (print "  [profile_seal_native.o] adm_seal_self_test=0 & C-ABI detectors passed")
           t)))))
 
+;; Take every free SecretSlot; returns their handles.
+(def- fill-slots ((acc (list i64))) -> (list i64) !try
+  (let ((r (xa-try (lambda () -> i64 (secret-slot-from-bytes "x")))))
+    (if (eq (at r 0) 'ok) (fill-slots (cons (int (at r 1)) acc)) acc)))
+
+;; Wipe the first n slots of hs; returns the others.
+(def- free-slots ((hs (list i64)) (n i64)) -> (list i64)
+  (if (or (null hs) (fx<= n 0)) hs (progn (secret-slot-wipe! (car hs)) (free-slots (cdr hs) (fx- n 1)))))
+
+;; Number of free SecretSlots.
+(def- free-slot-count () -> i64 !try
+  (let* ((hs (fill-slots nil)) (n (length hs))) (progn (free-slots hs n) n)))
+
+;; Open a ring with exactly k free slots, for each k from 0 to need, where inputs is the number of slots that the caller's
+;; own keys hold. Below need it must raise and give back all it took and the input keys as well. With need it must work,
+;; and keep `keeps` slots until the ring is wiped.
+(def- (chk-full-table a) ((who str) (need i64) (keeps i64) (inputs i64) (mk (fn () a)) (open (fn (a) (res/Result sl/SealKeyRing sl/SealErr)))
+                         (k i64)) -> bool (!io !try)
+  (if (fx> k need) t
+    (let* ((base (free-slot-count)) (x (mk)) (held (free-slots (fill-slots nil) k)) (r (xa-try (lambda () (open x))))
+           (left (free-slot-count)) (nm (cat who " with " (str k) " free slots")) (ok? (eq (at r 0) 'ok)))
+      (chk (eq ok? (fx= k need)) (cat nm (if ok? " must raise" " must work")))
+      (chk (fx= left (fx- (fx+ k inputs) (if ok? keeps 0))) (cat nm " leaves " (str left) " free"))
+      (if ok? (match (at r 1) ((res/Ok kr) (sl/sealkeyring-wiped (sl/seal-keyring-wipe! kr))) ((res/Err e) (error (sl/seal-err-msg e)))) nil)
+      (free-slots held 4096)
+      (chk (fx= (free-slot-count) base) (cat nm " loses a slot"))
+      (chk-full-table who need keeps inputs mk open (fx+ k 1)))))
+
+;; Every way to build a native ring when the SecretSlot table is full. A failed set-up must leave no derived key and none
+;; of the caller's input keys.
+(def- test-ring-full-table () -> bool (!io !try)
+  (let* ((be (skn/seal-backend-native)) (did (seq-bytes 16 32)) (ar (seq-bytes 50 32)) (sy (seq-bytes 90 32))
+         (none (lambda () -> i64 0))
+         (keys (lambda ((a? bool) (s? bool)) -> (fn () (pair (? sl/SealKey) (? sl/SealKey)))
+                 (lambda () -> (pair (? sl/SealKey) (? sl/SealKey)) (cons (if a? (native-key 50) nil) (if s? (native-key 90) nil)))))
+         (from-keys (lambda ((ks (pair (? sl/SealKey) (? sl/SealKey)))) (sl/seal-keyring-new-from-keys be 1 did (car ks) 42 (cdr ks))))
+         (checked (lambda ((ks (pair (? sl/SealKey) (? sl/SealKey))))
+                    (sl/seal-keyring-new-from-keys-prechecked be 1 did (car ks) 42 (cdr ks)))))
+    (chk-full-table "bytes, both keys" 6 4 0 none (lambda ((_ i64)) (sl/seal-keyring-new be 1 did ar 42 sy)) 0)
+    (chk-full-table "bytes, at-rest key" 4 3 0 none (lambda ((_ i64)) (sl/seal-keyring-new be 1 did ar 0 nil)) 0)
+    (chk-full-table "bytes, sync key" 2 1 0 none (lambda ((_ i64)) (sl/seal-keyring-new be 1 nil nil 42 sy)) 0)
+    (chk-full-table "handles, both keys" 4 4 2 (keys t t) from-keys 0)
+    (chk-full-table "handles, at-rest key" 3 3 1 (keys t nil) from-keys 0)
+    (chk-full-table "handles, sync key" 1 1 1 (keys nil t) from-keys 0)
+    (chk-full-table "prechecked handles, both keys" 4 4 2 (keys t t) checked 0)
+    (print "  [full SecretSlot table] a failed key ring leaves no derived key and no input key")
+    t))
+
+;; Copy raw into foreign memory at ptr.
+(def- write-raw ((ptr int) (raw str) (i i64)) -> int !ffi
+  (if (fx>= i (len raw)) ptr (progn (ffi-write-u8 ptr i (byte raw i)) (write-raw ptr raw (fx+ i 1)))))
+
+;; The same through the C interface, which imports both keys from foreign memory: with k free slots, k from 0 to 6.
+(def- test-ffi-full-table ((k i64)) -> bool (!io !try !ffi)
+  (let* ((did (write-raw (ffi-alloc-buf 32) (seq-bytes 16 32) 0)) (ar (write-raw (ffi-alloc-buf 32) (seq-bytes 50 32) 0))
+         (sy (write-raw (ffi-alloc-buf 32) (seq-bytes 90 32) 0)) (be (skn/seal-backend-native))
+         (base (free-slot-count)) (held (free-slots (fill-slots nil) k))
+         (r (xa-try (lambda () (sf/r1-seal-keyring-open be did 32 ar 32 42 sy 32)))) (left (free-slot-count))
+         (nm (cat "C interface with " (str k) " free slots")) (ok? (eq (at r 0) 'ok)))
+    (chk (eq ok? (fx= k 6)) (cat nm (if ok? " must raise" " must work")))
+    (chk (fx= left (if ok? 2 k)) (cat nm " leaves " (str left) " free"))
+    (if ok? (chk (fx= (sf/r1-seal-keyring-close (int (at r 1))) 0) (cat nm " closes")) nil)
+    (free-slots held 4096)
+    (chk (fx= (free-slot-count) base) (cat nm " loses a slot"))
+    (if (fx< k 6) (test-ffi-full-table (fx+ k 1)) t)))
+
+;; Take free SecretSlots until one has the place (index) that id had, wipe the others and keep it. It stands for a slot of
+;; somebody else: one byte long, where keys have 32. Its place must be free.
+(def- plant-stranger ((id i64) (others (list i64))) -> bool
+  (let ((h (secret-slot-from-bytes "s")))
+    (if (fx= (fxand h 4095) (fxand id 4095)) (null (free-slots others 4096)) (plant-stranger id (cons h others)))))
+
+;; The native backend with one step that fails: importing the key bad-raw, or deriving the key whose label starts with
+;; bad-label. Each slot that a wipe really gives back is at once taken by somebody else, so a second wipe through the old
+;; handle would hit that slot if handles could be mistaken.
+(def- failing-backend ((bad-raw str) (bad-label str)) -> sl/SealBackend
+  (let ((be (skn/seal-backend-native)) (n (len bad-label)))
+    (sl/make-sealbackend
+      (lambda ((raw str)) -> sl/SealKey (if (equal raw bad-raw) (error "injected import failure") ((sl/sealbackend-from-bytes be) raw)))
+      (lambda ((k sl/SealKey) (info str)) -> sl/SealKey
+        (if (and (fx> n 0) (fx>= (len info) n) (equal (sub info 0 n) bad-label)) (error "injected derivation failure")
+          ((sl/sealbackend-hkdf-expand-32 be) k info)))
+      (sl/sealbackend-aead-seal be) (sl/sealbackend-aead-open be) (sl/sealbackend-ct-eq be)
+      (lambda ((k sl/SealKey)) -> bool
+        (let ((live (secret-slot-live-p (sl/sealkey-id k))) (r ((sl/sealbackend-wipe! be) k)))
+          (if live (plant-stranger (sl/sealkey-id k) nil) r)))
+      (sl/sealbackend-live-p be) (sl/sealbackend-finally be))))
+
+;; Live SecretSlots of n bytes created between the marker slots lo and hi.
+(def- live-of-len ((gen i64) (hi-gen i64) (idx i64) (n i64) (acc i64)) -> i64
+  (cond ((fx>= gen hi-gen) acc)
+        ((fx>= idx 4096) (live-of-len (fx+ gen 1) hi-gen 0 n acc))
+        (t (let ((h (fxxor (fxshl gen 12) idx)))
+             (live-of-len gen hi-gen (fx+ idx 1) n (if (and (secret-slot-live-p h) (fx= (secret-slot-len h) n)) (fx+ acc 1) acc))))))
+
+;; Wipe every live SecretSlot created between the marker slots.
+(def- wipe-between! ((gen i64) (hi-gen i64) (idx i64)) -> bool
+  (cond ((fx>= gen hi-gen) t)
+        ((fx>= idx 4096) (wipe-between! (fx+ gen 1) hi-gen 0))
+        (t (progn (secret-slot-wipe! (fxxor (fxshl gen 12) idx)) (wipe-between! gen hi-gen (fx+ idx 1))))))
+
+;; Nearly fill the SecretSlot table (12 slots stay free) and set a marker slot: (handles . marker).
+(def- step-begin () -> (pair (list i64) i64) !try
+  (let ((held (free-slots (fill-slots nil) 12))) (cons held (secret-slot-from-bytes "marker"))))
+
+;; Judge r, the xa-try result of a set-up after step-begin that must fail at one step (or work: taken < 0). After a failure
+;; no key is live, and there are as many slots of others as the set-up had taken, so each was given back exactly once and
+;; none of the others was released. After a success the inputs and PRK_atrest are given back, `given` slots, and `keeps`
+;; role keys stay.
+(def- step-end ((who str) (taken i64) (given i64) (keeps i64) (b (pair (list i64) i64)) (r any)) -> bool (!io !try)
+  (let* ((lo (cdr b)) (hi (secret-slot-from-bytes "marker")) (g0 (fx+ (fxshr lo 12) 1)) (g1 (fxshr hi 12)) (ok? (eq (at r 0) 'ok))
+         (keys (live-of-len g0 g1 0 32 0)) (strangers (live-of-len g0 g1 0 1 0)))
+    (chk (eq ok? (fx< taken 0)) (cat who (if ok? ": must raise" ": must work")))
+    (if (not ok?) (chk (s/contains (str (at r 1)) "injected") (cat who ": raises for the injected reason")) nil)
+    (chk (fx= keys (if ok? keeps 0)) (cat who ": " (str keys) " keys left live"))
+    (chk (fx= strangers (if ok? given taken)) (cat who ": " (str strangers) " slots given back"))
+    (wipe-between! g0 g1 0)
+    (secret-slot-wipe! lo) (secret-slot-wipe! hi)
+    (null (free-slots (car b) 4096))))
+
+;; One failing step of a ring that open builds on the failing backend.
+(def- chk-ring-step ((who str) (raw str) (label str) (taken i64) (given i64) (keeps i64)
+                     (open (fn (sl/SealBackend) (res/Result sl/SealKeyRing sl/SealErr)))) -> bool (!io !try)
+  (let ((b (step-begin)))
+    (step-end (cat who (if (equal raw "") " at " " import") label) taken given keeps b
+      (xa-try (lambda () (open (failing-backend raw label)))))))
+
+;; One failing step of the C interface with both keys in foreign memory.
+(def- chk-ffi-step ((label str) (taken i64) (pd int) (pa int) (ps int)) -> bool (!io !try !ffi)
+  (let ((b (step-begin)))
+    (step-end (cat "C interface at " label) taken 3 4 b
+      (xa-try (lambda () (sf/r1-seal-keyring-open (failing-backend "" label) pd 32 pa 32 42 ps 32))))))
+
+;; Every step of the key set-up fails in turn, for each way to open a ring. The C interface must also leave the caller's
+;; own buffers alone and accept them again.
+(def- test-each-step-fails () -> bool (!io !try !ffi)
+  (let* ((did (seq-bytes 16 32)) (ar (seq-bytes 50 32)) (sy (seq-bytes 90 32)) (base (free-slot-count))
+         (pd (write-raw (ffi-alloc-buf 32) did 0)) (pa (write-raw (ffi-alloc-buf 32) ar 0)) (ps (write-raw (ffi-alloc-buf 32) sy 0))
+         (bytes (lambda ((a? bool) (s? bool)) -> (fn (sl/SealBackend) (res/Result sl/SealKeyRing sl/SealErr))
+                  (lambda ((be sl/SealBackend)) (sl/seal-keyring-new be 1 did (if a? ar nil) 42 (if s? sy nil)))))
+         (keys (lambda ((a? bool) (s? bool)) -> (fn (sl/SealBackend) (res/Result sl/SealKeyRing sl/SealErr))
+                 (lambda ((be sl/SealBackend))
+                   (let* ((a (if a? (native-key 50) nil)) (s (if s? (native-key 90) nil)))
+                     (sl/seal-keyring-new-from-keys-prechecked be 1 did a 42 s))))))
+    (chk-ring-step "bytes, both, first key" ar "" 0 0 0 (bytes t t))
+    (chk-ring-step "bytes, both, second key" sy "" 1 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "adme-v1-prk-atrest" 2 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "adme-v1-prk-manifest" 3 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "adme-v1-prk-segment" 4 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "adme-v1-prk-log" 5 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "adme-v1-prk-sync" 6 0 0 (bytes t t))
+    (chk-ring-step "bytes, both" "" "" -1 3 4 (bytes t t))
+    (chk-ring-step "handles, both" "" "adme-v1-prk-atrest" 2 0 0 (keys t t))
+    (chk-ring-step "handles, both" "" "adme-v1-prk-manifest" 3 0 0 (keys t t))
+    (chk-ring-step "handles, both" "" "adme-v1-prk-segment" 4 0 0 (keys t t))
+    (chk-ring-step "handles, both" "" "adme-v1-prk-log" 5 0 0 (keys t t))
+    (chk-ring-step "handles, both" "" "adme-v1-prk-sync" 6 0 0 (keys t t))
+    (chk-ring-step "handles, both" "" "" -1 3 4 (keys t t))
+    (chk-ring-step "handles, at-rest only" "" "adme-v1-prk-log" 4 0 0 (keys t nil))
+    (chk-ring-step "handles, at-rest only" "" "" -1 2 3 (keys t nil))
+    (chk-ring-step "handles, sync only" "" "adme-v1-prk-sync" 1 0 0 (keys nil t))
+    (chk-ring-step "handles, sync only" "" "" -1 1 1 (keys nil t))
+    (chk-ffi-step "adme-v1-prk-atrest" 2 pd pa ps)
+    (chk-ffi-step "adme-v1-prk-manifest" 3 pd pa ps)
+    (chk-ffi-step "adme-v1-prk-segment" 4 pd pa ps)
+    (chk-ffi-step "adme-v1-prk-log" 5 pd pa ps)
+    (chk-ffi-step "adme-v1-prk-sync" 6 pd pa ps)
+    (chk (and (equal (ffi-read-str pa 32) ar) (equal (ffi-read-str ps 32) sy)) "a failed open must not change the caller's buffers")
+    (let ((h (sf/r1-seal-keyring-open (skn/seal-backend-native) pd 32 pa 32 42 ps 32)))
+      (chk (and (fx> h 0) (fx= (sf/r1-seal-keyring-close h) 0)) "the caller's buffers open a ring after failures"))
+    (chk (fx= (free-slot-count) base) "failing steps lose a slot")
+    (print "  [failing steps] each slot is given back exactly once, no slot of others, input keys wiped every time")
+    t))
+
 ;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !ffi)
   (test-boxed-wipe-spares-slots)
   (test-native-wasm-parity)
   (test-native-crypto-regressions)
   (test-key-handles-fail-closed)
   (test-ring-inputs-wiped nil)
   (test-ring-inputs-wiped t)
+  (test-ring-full-table)
+  (test-ffi-full-table 0)
+  (test-each-step-fails)
   (test-secret-slot-slab-wipe)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
