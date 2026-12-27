@@ -176,14 +176,15 @@
         (if (fx> prog hi) hi prog))
       (geo-step-wide cur rn rd hi)))
 
-  ;; Bounded-factor fast geometric loop when hi < 2^30 and rn < 2^30 (zero 61-bit division, step-bounded). cur * rn + rd - 1 < 2^60 here, so ceil(cur * rn / rd) needs no post-division +1 on the loop-carried chain.
+  ;; With 0 < cur < size <= hi, 0 < rd < rn and hi and rn below 2^30,
+  ;; the rounded product fits in a fixnum. Clamp only when the next step reaches size.
   (def- geo-bucket-loop-fast ((cur i64) (size i64) (rn i64) (rd i64) (hi i64) (rem i64)) -> i64
-    (cond
-      ((fx>= cur size) (if (fx> cur hi) hi cur))
-      ((or (fx>= cur hi) (fx<= rem 0)) hi)
-      (t (let* ((nxt (fx/ (fx+ (fx* cur rn) (fx- rd 1)) rd))
-                (prog (if (fx<= nxt cur) (fx+ cur 1) nxt)))
-           (geo-bucket-loop-fast (if (fx> prog hi) hi prog) size rn rd hi (fx- rem 1))))))
+    (if (fx<= rem 0)
+      hi
+      (let ((nxt (fx/ (fx+ (fx* cur rn) (fx- rd 1)) rd)))
+        (if (fx>= nxt size)
+          (if (fx> nxt hi) hi nxt)
+          (geo-bucket-loop-fast nxt size rn rd hi (fx- rem 1))))))
 
   ;; Finds the smallest geometric bucket >= size, clamped to hi (step-bounded against near-1 ratio hangs).
   (def- geo-bucket-loop ((cur i64) (size i64) (rn i64) (rd i64) (hi i64) (safe-lim i64) (rem i64)) -> i64
