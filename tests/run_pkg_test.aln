@@ -1976,6 +1976,7 @@
 (def- run-bzip2xz ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let* ((pure (list "--strict-types" "--caps" "none")) (suite "tests/stdlib/codec/compression/bzip2_xz_test.aln")
          (regress "tests/stdlib/codec/compression/bzip2_xz_regress_test.aln")
+         (parity "tests/stdlib/codec/compression/lzma_decode_parity_test.aln")
          (edge "tests/stdlib/codec/compression/bzip2_xz_edge_test.aln")
          (wsrc (sh/path-join tmp-dir "bzip2_xz_wasi.aln"))
          (_w (write-file wsrc (cat (s/replace-all (read-file (sh/path-join repo-dir suite)) "(def main () -> str"
@@ -1983,6 +1984,10 @@
                                 "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
          (wrsrc (sh/path-join tmp-dir "bzip2_xz_regress_wasi.aln"))
          (_wr (write-file wrsrc (cat (s/replace-all (read-file (sh/path-join repo-dir regress)) "(def main () -> str"
+                                       "(def wasm-test-main () -> str")
+                                  "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (wpsrc (sh/path-join tmp-dir "lzma_decode_parity_wasi.aln"))
+         (_wp (write-file wpsrc (cat (s/replace-all (read-file (sh/path-join repo-dir parity)) "(def main () -> str"
                                        "(def wasm-test-main () -> str")
                                   "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n"))))
     (->> tally
@@ -1992,6 +1997,14 @@
       (run-modes repo-dir alien "bzip2/lzma/xz regressions & golden wire pins" regress pure "BZIP2_XZ_REGRESS_OK" (all-modes))
       (run-a64-cases repo-dir alien tmp-dir "bzip2_xz_regress" regress (list "main") "BZIP2_XZ_REGRESS_OK")
       (run-wasm32-compact-marker repo-dir alien tmp-dir "bzip2_xz_regress" wrsrc (list "--strict-types" "--caps" "io" "--verify-ir") "BZIP2_XZ_REGRESS_OK")
+      (run-modes repo-dir alien "lzma decode parity and corrupt-range boundaries" parity pure
+        "LZMA_DECODE_PARITY_OK ALL_TESTS_PASSED" (all-modes))
+      (run-marker-check repo-dir "lzma decode parity -Os"
+        (list alien "-Os" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" parity "--run" "main")
+        nil "LZMA_DECODE_PARITY_OK ALL_TESTS_PASSED")
+      (run-a64-cases repo-dir alien tmp-dir "lzma_decode_parity" parity (list "main") "LZMA_DECODE_PARITY_OK ALL_TESTS_PASSED")
+      (run-wasm32-compact-marker repo-dir alien tmp-dir "lzma_decode_parity" wpsrc
+        (list "--strict-types" "--caps" "io" "--verify-ir") "LZMA_DECODE_PARITY_OK ALL_TESTS_PASSED")
       (run-modes repo-dir alien "bzip2/lzma/xz 60k malformed or truncated inputs" edge pure
         "BZIP2_XZ_EDGE_OK 60000 mutations, zero raises" (list 'o2 'o2gc))
       (run-peak-live-cases repo-dir alien tmp-dir "lzma empty range model allocation" edge pure
