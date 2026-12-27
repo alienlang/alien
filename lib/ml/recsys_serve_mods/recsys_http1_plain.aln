@@ -163,7 +163,8 @@
       (let ((b (byte s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (let ((d (fx- b 48)))
-            (if (fx> acc (fx/ (fx- 1152921504606846975 d) 10))
+            ;; The maximum fixnum has quotient 115292150460684697 and remainder 5 in base 10.
+            (if (and (fx>= acc 115292150460684697) (or (fx> acc 115292150460684697) (fx> d 5)))
               nil
               (parse-uint-loop s (fx+ i 1) end (fx+ (fx* acc 10) d))))
           nil))))

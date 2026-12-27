@@ -240,8 +240,20 @@
     (check (cat name ": expected a gguf: error, got " (if (stringp o) o "a parsed file"))
            (and (stringp o) (strx/contains o "gguf:")))))
 
+;; Skips empty and nonempty strings, validates their lengths, and resumes at the next key.
+(def- string-array-cases! () -> bool !try
+  (let* ((prefix (cat (head 0 2) (bytes-u64 1) "a" (bytes-u32 9)
+                     (bytes-u32 8) (bytes-u64 2) (bytes-u64 0)))
+         (raw (cat prefix (bytes-u64 3) "abc" (bytes-u64 1) "k" (bytes-u32 4) (bytes-u32 42)))
+         (parsed (parse-outcome raw)))
+    (check "metadata after string array" (and (gg/gguffile-p parsed) (fx= (gg/gguf-kv-int parsed "k" 0) 42)))
+    (expect-gguf-error "truncated string array item length" (cat prefix (bytes-u32 3)))
+    (expect-gguf-error "truncated string array item payload" (cat prefix (bytes-u64 3) "ab"))
+    (expect-gguf-error "out-of-range string array item length" (cat prefix (u64-of 0 268435456)))))
+
 ;; The hand-built hostile headers.
 (def- hostile-cases! () -> bool (!io !try)
+  (string-array-cases!)
   (expect-gguf-error "E1 u8 array count 2^60-1"
                      (bytes-concat (list (head 0 1) (bytes-u64 1) "a" (bytes-u32 9)
                                  (bytes-u32 0) (u64-of 4294967295 268435455))))
