@@ -1565,27 +1565,29 @@
                       (ucap i64) (ed i64) (ei i64) (li i64) (lt i64)) -> !i32-vec
     (let ((en (i64-vec-len ets))
           (ln (i64-vec-len lts))
-          (spos (fx- (i32-vec-len st) 1)))
+          (spos (fx- (i32-vec-len st) 1))
+          (ei0 (fxand ei 4095))
+          (li0 (fxand li 4095)))
       (cond
-        ((fx>= ei en) (i32-vec-set st spos (fxor (fxshl li 16) ei)))
-        ((u64<= (i64-vec-ref ets ei) lt)
-         (let ((eu (i64-vec-ref euid ei)))
+        ((fx>= ei0 en) (i32-vec-set st spos (fxor (fxshl li0 16) ei0)))
+        ((u64<= (i64-vec-ref ets ei0) lt)
+         (let ((eu (i64-vec-ref euid ei0)))
            (if (u64< eu ucap)
              (let ((u0 (u64-and eu 1048575)))
-               (q6u-chunk-lp (i32-vec-set st (if (fixnump u0) u0 0) (fxand (fxor ed ei) 2147483647))
-                             ets euid lts luid ucap ed (fx+ ei 1) li lt))
+               (q6u-chunk-lp (i32-vec-set st (if (fixnump u0) u0 0) (fxand (fxor ed ei0) 2147483647))
+                             ets euid lts luid ucap ed (fx+ ei0 1) li0 lt))
              (i32-vec-set st spos -1))))
         (t
-         (let ((lu (i64-vec-ref luid li)))
+         (let ((lu (i64-vec-ref luid li0)))
            (if (u64< lu ucap)
              (let* ((lu0 (u64-and lu 1048575))
                     (idx (i32-vec-ref st (if (fixnump lu0) lu0 0)))
-                    ((s1 !i32-vec) (i32-vec-set st (fx+ (fxshr ed 31) li) idx))
-                    (li1 (fx+ li 1)))
+                    ((s1 !i32-vec) (i32-vec-set st (fx+ (fxshr ed 31) li0) idx))
+                    (li1 (fx+ li0 1)))
                (if (fx>= li1 ln)
-                 (i32-vec-set s1 spos (fxor (fxshl li1 16) ei))
+                 (i32-vec-set s1 spos (fxor (fxshl li1 16) ei0))
                  (let ((lt0 (u64-and (i64-vec-ref lts li1) 1152921504606846975)))
-                   (q6u-chunk-lp s1 ets euid lts luid ucap ed ei li1 (if (fixnump lt0) lt0 0)))))
+                   (q6u-chunk-lp s1 ets euid lts luid ucap ed ei0 li1 (if (fixnump lt0) lt0 0)))))
              (i32-vec-set st spos -1)))))))
 
   ;; Pre-checked wrapper for q6u-chunk-lp (handles li >= ln, seeds cached lt, avoids outer BCE!).
@@ -1622,16 +1624,16 @@
     (if (fx>= i n) (i32-vec-set offs n acc)
       (q6u-prefix-i32 cnts (fx+ i 1) n (fx+ acc (i32-vec-ref cnts i)) (i32-vec-set offs i acc))))
 
-  ;; Pure PTW-eligible scatter of matched labels grouped by event chunk c into bpack[pos] = (lidx << 11) | r.
-  (def- q6u-scatter-ev ((st &i32-vec) (ucap i64) (i i64) (n i64) (cur !i32-vec) (bpack !i32-vec)) -> !i32-vec
-    (if (fx>= i n) bpack
+  ;; Pure PTW-eligible scatter into exact-sized dst[0..mc) (only allocated when mc > 0; zero upfront arena doubling).
+  (def- q6u-scatter-out ((st i32-vec) (ucap i64) (i i64) (n i64) (cur !i32-vec) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst
       (let ((idx (i32-vec-ref st (fx+ ucap i))))
         (if (fx>= idx 0)
           (let* ((c (fxshr idx 11)) (pos (i32-vec-ref cur c))
-                 ((c1 !i32-vec) (i32-vec-set cur c (fx+ pos 1)))
-                 ((b1 !i32-vec) (i32-vec-set bpack pos (fxor (fxshl i 11) (fxand idx 2047)))))
-            (q6u-scatter-ev st ucap (fx+ i 1) n c1 b1))
-          (q6u-scatter-ev st ucap (fx+ i 1) n cur bpack)))))
+                 ((c1 !i32-vec) (i32-vec-set cur c (fxand (fx+ pos 1) 2147483647)))
+                 ((d1 !i32-vec) (i32-vec-set dst pos (fxand (fxor (fxshl i 11) (fxand idx 2047)) 2147483647))))
+            (q6u-scatter-out st ucap (fx+ i 1) n c1 d1))
+          (q6u-scatter-out st ucap (fx+ i 1) n cur dst)))))
 
   ;; Flatten all label chunk timestamps into one contiguous i64-vec (1 function -> -1.5 KB .text!).
   (def- q6u-flat-lts ((ltss (vec i64-vec)) (lnrs i32-vec) (ci i64) (nc i64) (off i64) (out !i64-vec)) -> !i64-vec
@@ -1682,7 +1684,7 @@
        (let ((ne (fx+ eci 1)))
          (q6u-check-tail-ev sc ne 0 (i32-vec-ref (q6streamcols-e-nrs sc) ne) (vec-ref (q6streamcols-e-uids sc) ne) ucap)))))
 
-  ;; Self-tail chunk driver for Q6 single-arena i32 event-pointer streaming ASOF + event-chunk-ordered PTW gather!
+  ;; Self-tail chunk driver for Q6 single-arena i32 event-pointer streaming ASOF + conditional in-place bpack + event-chunk-ordered PTW gather!
   (def- q6u-drv ((sc Q6StreamCols) (eci i64) (ei i64) (lci i64) (li i64) (lbase i64) (ucap i64)
                  (tot-l i64) (st !i32-vec)) -> (res/Result (pair f32-vec i64) s/DwErr)
     (cond
@@ -1699,7 +1701,7 @@
            (if (fx= mc 0)
              (res/Ok (ej-pair out0 0 (q6streamcols-lbl-name sc)))
              (let* (((cur !i32-vec) (q6u-prefix-i32 cnts 0 nec 0 (i32-vec-make (fx+ nec 1) 0)))
-                    (bpack (q6u-scatter-ev st ucap 0 tot-l cur (i32-vec-make mc 0)))
+                    (bpack (q6u-scatter-out st ucap 0 tot-l cur (i32-vec-make mc 0)))
                     (all-lts (q6u-flat-lts (q6streamcols-l-tss sc) (q6streamcols-l-nrs sc) 0 (q6streamcols-lnc sc) 0 (i64-vec-make tot-l 0)))
                     (out (q6u-gather-all sc offs bpack all-lts 0 nec out0)))
                (res/Ok (ej-pair out mc (q6streamcols-lbl-name sc))))))
@@ -1778,27 +1780,20 @@
                 (e-mn (vec-ref es 2)) (l-mn (vec-ref ls 2))
                 (fast-ok (and (vec-ref ls 0) (vec-ref es 1) (vec-ref ls 1)
                               (fx>= e-mn 0) (fx>= l-mn 0) (<= (vec-ref ls 3) 1152921504606846975)
-                              (fx< (pvec-len echs) 1048576) (fx<= tot-l 1048576))))
-           (let ((nlc (pvec-len lchs)) (nec (pvec-len echs))
-                 (ei0 (i64-vec-make 0 0)) (ef0 (s/dw-make-f64-vec 0 0.0)) (eq0 (i32-vec-make 0 0)))
-             (bind ((lok bool) (lu (vec i64-vec)) (lt (vec i64-vec)) (ln i32-vec))
-                   (if fast-ok
-                     (q6-extract-lb-cols lchs 0 nlc l-uid l-ts (vec-make nlc ei0) (vec-make nlc ei0) (i32-vec-make nlc 0))
-                     (values nil (vec) (vec) eq0))
-               (let ((sc (if lok
-                           (q6-extract-ev-cols echs 0 nec (vec e-ts e-uid e-amt e-prc e-qty)
-                                               (vec-make nec ei0) (vec-make nec ei0) (vec-make nec ef0)
-                                               (vec-make nec ef0) (vec-make nec eq0) (i32-vec-make nec 0)
-                                               (vec lu lt ln nlc user-cap e-mn lnm))
-                           nil)))
-                 (if (not (null sc))
-                   (q6u-drv sc 0 0 0 0 0 user-cap tot-l (i32-vec-make (fx+ user-cap (fx+ tot-l 1)) -1))
-                   (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap))))))))))
+                              (fx< (pvec-len echs) 1048576) (fx<= tot-l 1048576)))
+                (nlc (pvec-len lchs)) (nec (pvec-len echs))
+                (ei0 (i64-vec-make 0 0)) (ef0 (s/dw-make-f64-vec 0 0.0)) (eq0 (i32-vec-make 0 0)))
+           (bind ((lok bool) (lu (vec i64-vec)) (lt (vec i64-vec)) (ln i32-vec))
+                 (if fast-ok (q6-extract-lb-cols lchs 0 nlc l-uid l-ts (vec-make nlc ei0) (vec-make nlc ei0) (i32-vec-make nlc 0))
+                   (values nil (vec) (vec) eq0))
+             (let ((sc (if lok (q6-extract-ev-cols echs 0 nec (vec e-ts e-uid e-amt e-prc e-qty) (vec-make nec ei0) (vec-make nec ei0)
+                                                   (vec-make nec ef0) (vec-make nec ef0) (vec-make nec eq0) (i32-vec-make nec 0)
+                                                   (vec lu lt ln nlc user-cap e-mn lnm)) nil)))
+               (if (not (null sc))
+                 (q6u-drv sc 0 0 0 0 0 user-cap tot-l (i32-vec-make (fx+ user-cap (fx+ tot-l 1)) -1))
+                 (q6-exec-csr-fallback labels echs lchs l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)))))))))
 
-  ;; Execute Q6 PIT LEFT ASOF JOIN: uses O(N + M) single-pass streaming merge-ASOF when stripe zone maps
-  ;; and columns are non-null monotonic, seamlessly falling back to exact CSR binary search otherwise!
-  (def dw-exec-q6-asof-features ((labels c/DwTable) (events c/DwTable)
-                                 (l-uid i64) (l-ts i64)
-                                 (e-ts i64) (e-uid i64) (e-amt i64) (e-prc i64) (e-qty i64)
-                                 (user-cap i64)) -> (res/Result (pair f32-vec i64) s/DwErr)
+  ;; Execute Q6 PIT LEFT ASOF JOIN: uses O(N + M) single-pass streaming merge-ASOF when stripe zone maps and columns are non-null monotonic, else CSR fallback.
+  (def dw-exec-q6-asof-features ((labels c/DwTable) (events c/DwTable) (l-uid i64) (l-ts i64)
+                                 (e-ts i64) (e-uid i64) (e-amt i64) (e-prc i64) (e-qty i64) (user-cap i64)) -> (res/Result (pair f32-vec i64) s/DwErr)
     (q6-asof-impl labels events l-uid l-ts e-ts e-uid e-amt e-prc e-qty user-cap)))
