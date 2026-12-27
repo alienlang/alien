@@ -128,12 +128,30 @@
                             (let ((rd (tls/acr-tls-read c1 5000)))
                               (if (null rd)
                                 nil
-                                (let ((body (cdr rd)))
-                                  (tls/acr-tls-close (car rd))
-                                  (and (stringp body) (fx>= (string-find body "405" 0) 0))))))))))
+                                (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                  ;; The close must authenticate under the next record number: a close
+                                  ;; sealed with the state from before the error never reads as 'eof.
+                                  (and (stringp body) (fx>= (string-find body "405" 0) 0)
+                                       (not (null rd2)) (eq (cdr rd2) 'eof)))))))))
+              ;; A chunked request gets 411 over HTTPS too, and its handler never runs.
+              (conn3 (tls/acr-tls-connect-pinned "127.0.0.1" p pub 5000))
+              (ok-chunked (if (null conn3)
+                            nil
+                            (let ((c1 (tls/acr-tls-write conn3
+                                        "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")))
+                              (if (null c1)
+                                nil
+                                (let ((rd (tls/acr-tls-read c1 5000)))
+                                  (if (null rd)
+                                    nil
+                                    (let* ((body (cdr rd)) (rd2 (tls/acr-tls-read (car rd) 5000)))
+                                      (and (stringp body) (fx>= (string-find body "411" 0) 0)
+                                           (fx< (string-find body "tls-ok" 0) 0)
+                                           (not (null rd2)) (eq (cdr rd2) 'eof))))))))))
          (tsplit/tls-web-server-stop ts)
          (and (chk "tls-post-body-no-smuggle-and-wall-clock" ok-post)
-              (chk "tls-error-response-nonce-safe" ok-err)))))))
+              (chk "tls-error-response-nonce-safe" ok-err)
+              (chk "tls-chunked-411" ok-chunked)))))))
 
 ;; 4. Live ALNR v1 binary RPC server: PING/PONG, unary RPC (cache hit & miss), i61 boundaries, schema mismatch (17), wrong service_id (12), GOAWAY.
 (def- test-alnr-live () -> bool (!io !fs-ro !actors)

@@ -88,6 +88,13 @@
            (chk "jwt-reject-trailing-segment" (match (auth/jwt-verify-hs256 secret trailing-tok 1500 nil nil) ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-bad-sig" (match (auth/jwt-verify-hs256 secret bad-sig 1500 nil nil) ((res/Err _) t) (_ nil)))
            (chk "jwt-reject-now-zero" (match (auth/jwt-verify-hs256 secret tok 0 nil nil) ((res/Err _) t) (_ nil)))
+           ;; No nbf here, so only the clock check itself can refuse a time of zero or less.
+           (chk "jwt-reject-now-zero-without-nbf"
+             (match (auth/jwt-sign-hs256 secret "{\"exp\":2000}")
+               ((res/Ok z) (and (match (auth/jwt-verify-hs256 secret z 0 nil nil) ((res/Err _) t) (_ nil))
+                                (match (auth/jwt-verify-hs256 secret z -1 nil nil) ((res/Err _) t) (_ nil))
+                                (match (auth/jwt-verify-hs256 secret z 1 nil nil) ((res/Ok _) t) (_ nil))))
+               (_ nil)))
            (chk "jwt-reject-missing-exp"
              (match no-exp-signed
                ((res/Ok ne-tok)
@@ -550,6 +557,7 @@
                ((res/Err e) (equal e "auth-jwt: HS256 secret must be at least 32 bytes")) (_ nil))
              (match (auth/jwt-verify-hs256 over-sec jwt-over 1500 nil nil)
                ((res/Err e) (equal e "auth-jwt: HS256 secret exceeds 65536 bytes")) (_ nil))))
+      (chk "jwt-verify-empty-secret" (match (auth/jwt-verify-hs256 "" (mint-raw-jwt "" claims) 1500 nil nil) ((res/Err _) t) (_ nil)))
       (chk "w17-csrf-cfg-exact-errors-and-origin-cap"
         (and (match (auth/csrf-cfg-build zero32 "__Host-csrf" "x-csrf-token" "https://app.example")
                ((res/Err e) (equal e "csrf: secret must not be all zero")) (_ nil))

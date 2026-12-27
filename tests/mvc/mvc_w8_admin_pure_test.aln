@@ -313,7 +313,25 @@
          (and (fx= (len (ac/adminwriteplan-ops p)) 2) (match (car (ac/adminwriteplan-ops p)) ((ac/AdmDel tid pk) (and (fx= tid 40) (fx= pk 5))) (_ nil))
               (equal (ac/adminauditentry-summary (ac/adminwriteplan-audit p)) "delete") (equal (ac/adminauditentry-scope-kind (ac/adminwriteplan-audit p)) "global")
               (pin-p (car (ac/adminwriteplan-pins p)) 40 5 2 1 (dbt/DbInt 1)) (fx= (len (ac/adminwriteplan-pre p)) 2))))
-      (_ (chk "delete planned" nil)))))
+      (_ (chk "delete planned" nil)))
+    (match (plan (op 10) t1 (su) (ac/make-adminmutreq 'delete 5 row (list "\"40-5-2\"") (core/rawparams-empty) 1700000001))
+      ((ac/AdminWrite p)
+       (chk "delete assertion first, then delete, then audit"
+         (let ((ops (ac/adminwriteplan-ops p)))
+           (and (fx= (len ops) 3) (op-kind-p (car ops) 'assert) (op-kind-p (car (cdr ops)) 'del)
+                (op-kind-p (car (cdr (cdr ops))) 'audit)))))
+      (_ (chk "step-up delete planned" nil)))
+    (let ((reg (registry)))
+      (match (ac/admin-plan-write reg (tbl reg "doc") (op 10) t1 (su) (upd row 5 (list "\"40-5-2\"") (list (cons "title" "n")))
+               (lambda ((_r dbt/DbRow) (_p core/RawParams) (_c (list str))) -> ac/AdminEdit
+                 (ac/AdminEditRow (doc-row 5 99 "n" "FORGED" 2))))
+        ((ac/AdminWrite p)
+         (chk "a hostile edit callback changes only edit columns"
+           (match (car (cdr (ac/adminwriteplan-ops p)))
+             ((ac/AdmPut _ r _) (and (equal (at (dbt/dbrow-vals r) 1) (dbt/DbInt 1))
+                                     (equal (at (dbt/dbrow-vals r) (token-idx)) (dbt/DbText "S"))))
+             (_ nil))))
+        (_ (chk "hostile edit planned" nil))))))
 
 ;; True iff pin p is (tid pk ver idx val).
 (def- pin-p ((p ac/AdminPin) (tid i64) (pk i64) (ver i64) (idx i64) (v dbt/DbVal)) -> bool

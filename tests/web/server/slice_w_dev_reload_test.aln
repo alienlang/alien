@@ -263,7 +263,9 @@
          (r-evil-orig (raw-probe port (build-ws-req "/__alien_dev/ws" good-host "https://evil.example" "alien-dev-v1")))
          (r-no-orig (raw-probe port (build-ws-req "/__alien_dev/ws" good-host "" "alien-dev-v1")))
          (r-evil-host (raw-probe port (build-ws-req "/__alien_dev/ws" "evil.example" good-orig "alien-dev-v1")))
-         (r-bad-path (raw-probe port (build-ws-req "/other" good-host good-orig "alien-dev-v1"))))
+         (r-bad-path (raw-probe port (build-ws-req "/other" good-host good-orig "alien-dev-v1")))
+         (r-other-port (raw-probe port (build-ws-req "/__alien_dev/ws" good-host
+                          (cat "http://localhost:" (str (fx+ port 1))) "alien-dev-v1"))))
     (and
       (chk "dr-reject-neg-port" (match neg-port ((res/Err _) t) (_ nil)))
       (chk "dr-reject-missing-subproto" (fx>= (string-find r-no-sp "400" 0) 0))
@@ -271,11 +273,18 @@
       (chk "dr-reject-evil-origin" (fx>= (string-find r-evil-orig "403" 0) 0))
       (chk "dr-reject-missing-origin" (fx>= (string-find r-no-orig "403" 0) 0))
       (chk "dr-reject-evil-host" (fx>= (string-find r-evil-host "403" 0) 0))
-      (chk "dr-reject-bad-path" (fx>= (string-find r-bad-path "404" 0) 0)))))
+      (chk "dr-reject-bad-path" (fx>= (string-find r-bad-path "404" 0) 0))
+      (chk "dr-reject-loopback-origin-other-port" (fx>= (string-find r-other-port "403" 0) 0)))))
 
 ;; Repeat string s n times via a list accumulator.
 (def- repeat-str ((s str) (n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (repeat-str s (fx- n 1) (cons s acc))))
+
+;; Read frames until the close, skipping pongs that answer pings before the cap fires.
+(def- read-close-frame ((fd i64) (buf str)) -> (res/Result (pair ws/WsFrameData str) str) !io
+  (match (read-ws-frame fd buf (fx+ (net/acr-monotonic-ns) 2000000000))
+    ((res/Ok fr) (if (fx= (ws/wsframedata-opcode (car fr)) (ws/WS-OP-CLOSE)) (res/Ok fr) (read-close-frame fd (cdr fr))))
+    ((res/Err e) (res/Err e))))
 
 ;; Connect a client, drain hello + initial snapshot, send wire, and assert Close with want-code.
 (def- expect-client-close-code ((label str) (port i64) (wire str) (want-code i64)) -> bool !io
@@ -287,7 +296,7 @@
          (b2 (match (read-ws-frame fd b1 (fx+ (net/acr-monotonic-ns) 2000000000))
                ((res/Ok fr) (cdr fr)) ((res/Err e) (error (cat "FAIL: " label " snap: " e)))))
          (_w (tcp-write-all fd wire 0 (len wire) 2000))
-         (cf (read-ws-frame fd b2 (fx+ (net/acr-monotonic-ns) 2000000000))))
+         (cf (read-close-frame fd b2)))
     (net/acr-tcp-close fd)
     (match cf
       ((res/Err e) (chk (cat label ": " e) nil))
@@ -308,7 +317,12 @@
       (expect-client-close-code "dr-raw-cap-partial-1009" port
                                 (cat (repeat-str empty-pong 170 nil) (sub empty-pong 0 5)) 1009)
       (expect-client-close-code "dr-client-text-1008" port txt-frame 1008)
-      (expect-client-close-code "dr-client-bin-1008" port bin-frame 1008))))
+      (expect-client-close-code "dr-client-bin-1008" port bin-frame 1008)
+      (expect-client-close-code "dr-client-cont-1008" port (match (ws/ws-encode-masked-frame t (ws/WS-OP-CONT) "1234" "hi") ((res/Ok s) s) (_ "")) 1008)
+      ;; The cap is crossed by whole frames, so the data frame behind them is never read as data.
+      (expect-client-close-code "dr-raw-cap-before-data-1009" port (cat flood-wire txt-frame) 1009)
+      (expect-client-close-code "dr-raw-cap-pings-1009" port
+        (repeat-str (match (ws/ws-encode-masked-frame t (ws/WS-OP-PING) "1234" "") ((res/Ok s) s) (_ "")) 171 nil) 1009))))
 
 ;; Poll until hub client count reaches want, or fail after retries.
 (def- wait-client-count ((srv dr/DevReloadServer) (want i64) (tries i64)) -> bool (!io !actors)
@@ -456,6 +470,14 @@
     (and (chk "dr-reject-dup-host" (match (dr/dev-reload-upgrade-validate req-dup 8080) ((res/Err _) t) (_ nil)))
          (chk "dr-reject-auth-mismatch" (match (dr/dev-reload-upgrade-validate req-auth 8080) ((res/Err _) t) (_ nil)))
          (chk "dr-accept-matching-host-auth" (match (dr/dev-reload-upgrade-validate req-ok 8080) ((res/Ok _) t) (_ nil)))
+         (chk "dr-bad-port-allows-nothing"
+           (and (not (dr/dev-reload-host-allowed-p "localhost:0" 0))
+                (not (dr/dev-reload-host-allowed-p "localhost:65536" 65536))
+                (not (dr/dev-reload-origin-allowed-p "http://localhost:0" 0))
+                (not (dr/dev-reload-origin-allowed-p "http://localhost:65536" 65536))
+                (dr/dev-reload-host-allowed-p "localhost:1" 1)
+                (dr/dev-reload-host-allowed-p "[::1]:65535" 65535)
+                (dr/dev-reload-origin-allowed-p "http://127.0.0.1:65535" 65535)))
          (chk "dr-u32-le-neg-off" (fx= (dr/dev-reload-decode-u32-le "abcd" -1) 0))
          (chk "dr-u32-le-short-buf" (fx= (dr/dev-reload-decode-u32-le "ab" 0) 0))
          (chk "dr-u32-le-past-end" (fx= (dr/dev-reload-decode-u32-le "abcd" 1) 0)))))
