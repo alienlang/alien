@@ -33,8 +33,7 @@ lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbo
   reviewer families (`{Gemini: 1, Claude: 2, OpenAI: 4, Muse: 8}`, with strict literal lowercase `muse` only) and
   enforces tiered `3 / 2 / 1` cross-family review by taking the maximum tier across all touched paths:
   Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`) for [`src/`](../src/),
-  crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (with crypto/TLS/QUIC/Noise paths
-  machine-enforcing `{Gemini, Claude, Muse}` and hard-rejecting OpenAI even on mixed commits),
+  crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules,
   hooks/CI/`Makefile`/`GNUmakefile`, release/packaging/deployer scripts, Perf-Guard budgets/ledger/Debt-Bank
   and every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus crypto `*.lean` proofs),
   external PRs (`--require-3-llm`) and wave consolidations; Tier 2

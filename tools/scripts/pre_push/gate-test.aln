@@ -249,22 +249,24 @@
     (vec "--pr on Tier 1 docs/diagram.svg rejects trailing comma" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse, (0C/0H/0M)'" (to-pr "m0" nil) 1 "empty reviewer token")
     (vec "--pr on Tier 1 docs/diagram.svg rejects duplicate muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse, muse (0C/0H/0M)'" (to-pr "m0" nil) 1 "duplicate reviewer family")
     (vec "--pr on Tier 1 docs/diagram.svg accepts bare muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
-    ;; Machine-enforced no-OpenAI crypto panel rule (pure crypto + mixed-path retention):
+    ;; Tier 3 frontier diversity (including mixed docs and crypto):
     (vec "capability enforcement accepts Gemini+Claude+Muse" "new m0; mkdir -p src/comp/types; echo '(def g () -> i64 1)' > src/comp/types/xa_comp_caps.aln; ci c \"$three\"" (to-pr "m0" nil) 0 "0 violations")
-    (vec "capability enforcement rejects an OpenAI panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
-    (vec "capability enforcement rejects OpenAI beside the approved panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "capability enforcement accepts Gemini+Claude+OpenAI" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    (vec "capability enforcement accepts all four families" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
     (vec "a neighbour of capability enforcement keeps the ordinary Tier 3 panel" "new m0; mkdir -p src/comp/types; echo '(def g () -> i64 1)' > src/comp/types/xa_comp_types.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
     (vec "crypto path accepts Gemini+Claude+Muse" "new m0; mkdir -p lib/crypto; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci c \"$three\"" (to-pr "m0" nil) 0 "0 violations")
-    (vec "crypto path rejects OpenAI panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
-    (vec "crypto path rejects OpenAI even with 3 approved families" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
-    (vec "mixed docs + crypto path rejects OpenAI" "new m0; mkdir -p docs lib/crypto; echo ok > docs/x.md; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci m 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "crypto path accepts Gemini+Claude+OpenAI" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    (vec "crypto path accepts all four families" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    (vec "mixed docs + crypto path accepts Gemini+Claude+OpenAI" "new m0; mkdir -p docs lib/crypto; echo ok > docs/x.md; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci m 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
     (vec "mixed docs + crypto path accepts Gemini+Claude+Muse" "g reset -q --soft HEAD^; ci m \"$three\"" (to-pr "m0" nil) 0 "0 violations")
-    (vec "src runtime hmac primitive rejects OpenAI" "new m0; mkdir -p src/air/rt; echo '(def g () -> i64 1)' > src/air/rt/xa_air_rt_w1_data_hmac.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
-    (vec "bench/verify CamelCase TLS Lean proof rejects OpenAI" "new m0; mkdir -p bench/verify/os/net; echo 'theorem t : True := trivial' > bench/verify/os/net/OsNetTlsNativeSafety.lean; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "mixed docs + crypto still requires three frontier families" "g reset -q --soft HEAD^; ci m \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
+    (vec "src runtime hmac primitive accepts Gemini+Claude+OpenAI" "new m0; mkdir -p src/air/rt; echo '(def g () -> i64 1)' > src/air/rt/xa_air_rt_w1_data_hmac.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    (vec "bench/verify CamelCase TLS Lean proof requires Tier 3" "new m0; mkdir -p bench/verify/os/net; echo 'theorem t : True := trivial' > bench/verify/os/net/OsNetTlsNativeSafety.lean; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
     (vec "bench/verify manifest requires Tier 3" "new m0; mkdir -p bench/verify/browser; echo abc > bench/verify/browser/verify_sec_manifest.sha256; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
     (vec "bench/verify 100755 executable verifier requires Tier 3" "new m0; mkdir -p bench/verify; echo 'theorem t : True := trivial' > bench/verify/P.lean; chmod +x bench/verify/P.lean; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
     (vec "bench/history/perf_guard mode change stays Tier 3" "new m0; mkdir -p bench/history; echo '{}' > bench/history/perf_guard_results.json; chmod +x bench/history/perf_guard_results.json; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
-    (vec "lib/web/webhook_core.aln requires Tier 3 + no-OpenAI" "new m0; mkdir -p lib/web; echo '(def g () -> i64 1)' > lib/web/webhook_core.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "lib/web/webhook_core.aln accepts Gemini+Claude+OpenAI" "new m0; mkdir -p lib/web; echo '(def g () -> i64 1)' > lib/web/webhook_core.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    (vec "lib/web/webhook_core.aln rejects two reviewer families" "g reset -q --soft HEAD^; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
     (vec "lib/os/svc_mods/secure_boot.aln requires Tier 3" "new m0; mkdir -p lib/os/svc_mods; echo '(def g () -> i64 1)' > lib/os/svc_mods/secure_boot.aln; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
     ;; Raw trailer control-whitespace rejection BEFORE git interpret-trailers:
     (vec "folded LF Reviewed-By continuation rejected" "new m0; mkdir -p docs; echo ok > docs/f.md; ci f \"$(printf 'Reviewed-By: muse\\n  (0C/0H/0M)')\"" (to-pr "m0" nil) 1 "control whitespace")
@@ -290,6 +292,12 @@
          "new mv3; g checkout -q -b side-mv; echo '(def fa () -> i64 7)' > lib/text/a.aln; ci s1 \"$two\"; g mv lib/text/a.aln lib/text/c.aln; ci s2 \"$one\"; new mv3; mkdir -p docs; echo ok > docs/m.md; ci m1 \"$one\"; g merge -q --no-ff -m \"$(printf 'mg\\n\\n%s' \"$two\")\" side-mv; g branch -q -D side-mv" (to-pr "mv3" nil) 1 "Tier 2")
     (vec "legitimate Tier 2 same-area .aln rename downgrades to Tier 1"
          "new mv3; mkdir -p lib/text_mods; g mv lib/text/a.aln lib/text_mods/a.aln; ci m1 \"$one\"" (to-pr "mv3" nil) 0 "0 violations")
+    (vec "five exact executable test renames downgrade with Git rename detection enabled"
+         "new m0; g config diff.renames true; mkdir -p tests/multi_target/platforms tests/multi_target/win64_parity; for n in 1 2 3 4 5; do f=tests/multi_target/platforms/win64_parity_${n}.aln; printf '#!/usr/bin/env alien-run\\n(def main () -> i64 %s)\\n' \"$n\" > \"$f\"; chmod +x \"$f\"; done; ci s; g tag -f mv-win64; g mv tests/multi_target/platforms/*.aln tests/multi_target/win64_parity/; ci m \"$one\"" (to-pr "mv-win64" nil) 0 "0 violations")
+    (vec "editing one blob in the same batch keeps Tier 2"
+         "g reset -q --soft HEAD^; printf '#!/usr/bin/env alien-run\\n(def main () -> i64 9)\\n' > tests/multi_target/win64_parity/win64_parity_1.aln; ci m \"$one\"" (to-pr "mv-win64" nil) 1 "Tier 2")
+    (vec "byte-identical crypto rename keeps Tier 3"
+         "new m0; mkdir -p lib/crypto/codec; echo '(def f () -> i64 1)' > lib/crypto/aead.aln; ci s; g tag -f mv-crypto; g mv lib/crypto/aead.aln lib/crypto/codec/aead.aln; ci m \"$two\"" (to-pr "mv-crypto" nil) 1 "Tier 3")
     (vec "--pr with --require-ff is a usage error" "true" (to-pr "m0" (list "--require-ff")) 2 "conflicting flags: --pr")
     (vec "a pull request may not undo a split" "tr=\"Dir-Density-Revert: $(g rev-parse m1)\"; new m1; g revert --no-commit m1; ci r \"$tr\n$three\"" (to-pr "m1" (skip)) 1 "big has 60 files, limit 50")
     (vec "a pull request that merges to 51 fails" "new m0; g rm -q full/f1.txt; ci d; g tag -f m49; echo b > full/b; ci e; g tag -f mb; new m49; echo x > full/x; ci a" (to-pr "mb" (skip)) 1 "full has 51 files, limit 50")
