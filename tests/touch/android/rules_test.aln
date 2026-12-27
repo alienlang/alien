@@ -33,11 +33,11 @@
         (make-sdk "db_mobile" "ext/db_mobile/android/consumer-rules.pro" (list "ext/db_mobile/android")
                   (list "lib/db_mobile/adm_jni_leaf_s.aln"))
         (make-sdk "media_mobile" "ext/media_mobile/android/consumer-rules.pro" (list "ext/media_mobile/android")
-                  (list "lib/media_mods/media_core_leaf_s.aln"))))
+                  (list "lib/media_mods/media_core_leaf_s.aln"))
+        (make-sdk "game" "ext/game/android/consumer-rules.pro" (list "ext/game/android") nil)))
 
-;; Files with native methods that are apps or samples, not part of an SDK that brings rules.
-(def- apps () -> (list str)
-  (list "ext/game/android/java/org/alienlang/games/AlienGamesActivity.java" "examples/ml_mobile/android/Ampk.java"))
+;; Files with native methods that are samples, not part of an SDK that brings rules.
+(def- apps () -> (list str) (list "examples/ml_mobile/android/Ampk.java"))
 
 ;; The elements that pass f.
 (def- (only a) ((f (fn (a) bool)) (xs (list a))) -> (list a)
@@ -137,6 +137,7 @@
            none "'activeSheetDialogs'")
       (vec "a native method in a companion object" "media_mobile" "" ""
            (cons "x/K.kt" "package com.alien.x\nclass K { companion object { external fun go(): Int } }") "com.alien.x.K$Companion.go,")
+      (vec "a rule for another package" "game" "org.alienlang.games.**" "org.alienlang.game.**" none "AlienGameBridge.nativeBoot,")
       (vec "a rule for another package" "db_mobile" "com.alien.dbmobile.**" "com.alien.db.**" none
            "AlienDBNative.nativeDbOpen,")
       (vec "a native method in a new package" "touch" "" ""
@@ -458,9 +459,21 @@
               (fx+ (check (equal kf "") "TouchKit: names, listeners and fields that it reaches by reflection are as in the source" kf)
                    (check (not (equal kb "")) (cat "TouchKit: without our rules R8 breaks " kb) ""))))))
 
+;; R8 on the game host, whose Activity is the app.
+(def- run-game ((t0 Tools) (wd str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((k (nth 3 (sdks))) (sdk (java-jar t0 wd "game" "" (files-below (sdk-roots k) (list "-name" "*.java" ")" "-print"))))
+         (ruled (with-rules t0 wd sdk (list (sdk-rules k)))) (weak (conf wd "names.pro" (names-only)))
+         (own (conf wd "app.pro" "-keep class org.alienlang.games.AlienGamesActivity { <init>(); }\n"))
+         (_ (run-jobs (list (d8 t0 wd "source" (list sdk)) (r8 t0 wd "good" (list own weak) (list ruled))
+                            (r8 t0 wd "named" (list own weak) (list sdk)))))
+         (src (natives-in wd "source")))
+    (fx+ (fx+ (check-scan "game" src (list k))
+              (check-natives "game" src (natives-in wd "good") (list "AlienGameBridge;.nativeBoot(III)I" "nativeGlDrawAgdl(J[BII)V")))
+         (check-changed "game" src (natives-in wd "named") (list "nativeBoot" "nativeStepAndRender")))))
+
 ;; R8 on an app with the Kotlin SDKs, Kotlin and its coroutines, whose jars bring their own rules.
 (def- run-kotlin ((t0 Tools) (wd str) (lib str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ks (cdr (sdks))) (what "db_mobile and media_mobile") (sdk (sh/path-join wd "kotlin.jar"))
+  (let* ((ks (list (nth 1 (sdks)) (nth 2 (sdks)))) (what "db_mobile and media_mobile") (sdk (sh/path-join wd "kotlin.jar"))
          (std (list (cat lib "kotlin-stdlib.jar") (cat lib "kotlinx-coroutines-core-jvm.jar")
                     (cat lib "annotations-13.0.jar")))
          (files (files-below (append (sdk-roots (car ks)) (sdk-roots (nth 1 ks))) (list "-name" "*.kt" ")" "-print")))
@@ -584,7 +597,8 @@
     (if (fx= missed 0) (print (cat "[PASS] rules_test: the scan finds " (str (len (faults))) " planted faults")) nil)
     (fx+ (fx+ bad missed)
          (if (not (equal gap "")) (skip "R8 apps" gap)
-           (fx+ (sh/with-temp-dir "r8-java" (lambda ((wd str)) (run-java t0 wd)))
+           (fx+ (fx+ (sh/with-temp-dir "r8-java" (lambda ((wd str)) (run-java t0 wd)))
+                     (sh/with-temp-dir "r8-game" (lambda ((wd str)) (run-game t0 wd))))
                 (if (equal lib "") (skip "R8 Kotlin app" "kotlinc with kotlinx-coroutines-core-jvm.jar")
                   (sh/with-temp-dir "r8-kotlin" (lambda ((wd str)) (run-kotlin t0 wd lib)))))))))
 
