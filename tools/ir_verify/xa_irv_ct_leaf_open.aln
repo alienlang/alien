@@ -1,27 +1,54 @@
 ;;; ============================================================================
 ;;; Section 13c.3: what an x86-64 AEAD open leaf does on every path (alien-ir-verify --ct-leaf ... --open-paths)
 ;;; ============================================================================
-;;; The pin of a large leaf (`xcl-reviewed`) rests on review. A person reads the parts that decide; this check covers the claims
-;;; that a reader would have to follow through thousands of instructions. For one value of is_decrypt it walks every path from
-;;; the entry and follows where each general register comes from: the context, one of its fields, the output buffer, the frame.
+;;; An aid for the review of a large leaf, and a check that a build has not changed what the review found. It stands beside the pins
+;;; of `xcl-reviewed`, which tie the audit to the exact machine code that was read. It does not replace them, and it proves nothing
+;;; about the values that a leaf computes. It accepts only the instruction forms that the two leaves pinned with it have, listed in
+;;; `xol-forms`; any other form is an error, wherever it is in the leaf.
+;;; For one value of is_decrypt it walks every path from the entry and follows where each general register comes from: the context,
+;;; one of its fields, the output buffer, the frame.
 ;;; It fails unless
-;;;   1. there is one tag check, the branch on ((a ^ tag[0..8)) | (b ^ tag[8..16))) == 0 with a and b adjacent in the frame, and no
-;;;      path returns without it;
+;;;   1. there is one tag check, the branch on ((a ^ tag[0..8)) | (b ^ tag[8..16))) == 0, and no path returns without it. a and b
+;;;      are adjacent words of the frame, or two registers, and both have mark 4 (see below): by data flow each depends on data in
+;;;      full and not on the tag, save through a keyed AES round. This refuses a constant, a word of the context and a word of the
+;;;      tag, also after moves through memory and vector registers. It does not refuse every sum that comes out constant (below);
 ;;;   2. a path returns 1 only after a match and 0 only after a mismatch;
 ;;;   3. the leaf writes to nothing but its frame and the output;
 ;;;   4. when a path wrote output before the check, a mismatch zeroes [out, out + in_len) before it returns, and after a mismatch
 ;;;      nothing else is written there.
-;;; Not covered, and left to review and tests: that a and b are the right tag, that writes stay inside the output buffer, what the
-;;; vector code computes, and that every path ends: a loop that never returns is no error here. The leaf audit must pass first: its
-;;; bounds on the frame offsets of an access through a computed address are used here (`xol-ranges`). Such a store clears every
-;;; saved context pointer that it may touch, and one without bounds is an error.
+;;; Not covered, and left to review, the pins and tests:
+;;;   - that a and b are the right tag, and what the vector code computes. A mark follows dependence, not values, so sums that
+;;;     cancel over several registers are not seen: a value in full plus a piece that was made from it by a product or by xor;
+;;;   - overlapping buffers. An open in place (in == out) reads as data what the leaf itself wrote, and a tag or context that
+;;;     overlaps the output or the input is not noticed;
+;;;   - that a load or a store through a pointer of the context stays inside its buffer. An address counts by the pointer that it
+;;;     was built from: a data pointer to which the distance to the tag was added still counts as a data pointer, so a load of the
+;;;     tag that is forged in this way is outside rule 1;
+;;;   - that every path ends: a loop that never returns is no error here.
+;;; The leaf audit must pass first. Its bounds on the frame offsets of an access through a computed address are used here
+;;; (`xol-ranges`). Such a store clears every saved context pointer that it may touch, and one without bounds is an error.
 ;;;
 ;;; Origins (i64, 0 = not known): 1 context, 3 frame address, 5 flags of the tag check, 6 / 7 / 8 flags of a compare that came out
-;;; below / equal / above, 2000 + k field k of the context (k a multiple of 8 below 200), 4000 + k that pointer moved, 8000 + c the
-;;; constant c in 0..255, and with the frame offset d of `xol-frame-p` biased by 2^20: 10^7 + d a frame word, 2 * 10^7 + d and 3 * 10^7 + d that word xor the first / second half of
-;;; the tag. A state maps register keys, 80 (flags), 99 (stack pointer less its entry value) and 10^6 - offset (frame words holding the
-;;; context) to origins. No two kinds share a number, and a load from any other offset has origin 0. Phases: 0 before the check, 1 the same with output written, 2 after a match, 3 after a mismatch, 4 after a
-;;; mismatch with output still to be wiped.
+;;; below / equal / above, 2000 + k field k of the context (k a multiple of 8 below 200), 4000 + k that pointer moved, 4999 one of
+;;; several pointers of the context other than the tag, 8000 + c the constant c in 0..255, and with the frame offset d of
+;;; `xol-frame-p` biased by 2^20: 10^7 + d a frame word, 2 * 10^7 + d and 3 * 10^7 + d that word xor the first / second half of the
+;;; tag, 4 * 10^7 and 5 * 10^7 another value xor the first / second half. No two kinds share a number, and a load from any other
+;;; offset has origin 0.
+;;; Marks (`xol-mark`): what a value depends on by data flow. Data is what the pointers of the context other than the tag point to.
+;;; 4 on data in all of its 8 or more bytes, 3 on data in the low 32 bits of a general register, 2 on data in some way that is not
+;;; followed (a byte, what is left by a shift, a mask, a shuffle or a product, or a sum of two operands that are both data and may be
+;;; copies of each other), 1 on none (a constant, a word of the context), 0 perhaps on the tag, or not known. Only the few forms
+;;; listed in `xol-class` can give 3 or 4: moves, whole 16-byte lanes, and an addition or a forward AES round with one operand that
+;;; is data. The result of a sub of data has mark 0, since it could cancel data in a sum, and so has every 512-bit result.
+;;; All that is computed from the tag has mark 0, but for one way out: a forward AES round whose round key has mark 4 gives mark 4.
+;;; AES-256-GCM-SIV needs it, because it decrypts with the received tag as the first counter block, so the tag that it computes
+;;; over the plaintext does depend on the received one. No listed form leads back: the leaves have no inverse round. The two halves
+;;; of a ymm register have a mark each. A frame cell of 4 bytes has mark 4 when all of it is data, so two 32-bit words of data make
+;;; 8 bytes, also when they are equal; ChaCha20 needs that for its one-time key.
+;;; A state maps to origins the register keys, 80 (flags), 99 (stack pointer less its entry value) and 10^6 - offset (frame words
+;;; that hold the context), and to marks the keys of `xol-mark` (99: all that was written to the output) and `xol-cell`. Phases: 0
+;;; before the check, 1 the same with output written, 2 after a match, 3 after a mismatch, 4 after a mismatch with output still to
+;;; be wiped.
 
 ;; Context offsets that hold pointers: key, nonce, aad, in, out, tag, key cache.
 (def- xol-ptr-p ((k i64)) -> bool (or (fx= k 0) (fx= k 8) (fx= k 16) (fx= k 32) (fx= k 48) (fx= k 56) (fx= k 88)))
@@ -31,13 +58,172 @@
 
 ;; Origin of a pointer with origin v moved by some amount, 0 when it is not a pointer.
 (def- xol-moved ((v i64)) -> i64
-  (cond ((fx= v 3) 3) ((and (fx>= v 2000) (fx< v 2200) (xol-ptr-p (fx- v 2000))) (fx+ v 2000)) ((and (fx>= v 4000) (fx< v 4200)) v) (t 0)))
+  (cond ((fx= v 3) 3) ((and (fx>= v 2000) (fx< v 2200) (xol-ptr-p (fx- v 2000))) (fx+ v 2000)) ((or (and (fx>= v 4000) (fx< v 4200)) (fx= v 4999)) v) (t 0)))
 
 ;; True for the output pointer, moved or not.
 (def- xol-out-p ((v i64)) -> bool (or (fx= v 2048) (fx= v 4048)))
 
 ;; Origin of register key k in state st; the stack pointer is a frame address.
 (def- xol-reg (st (k i64)) -> i64 (if (fx= k 4) 3 (get-or st k 0)))
+
+;; Mark of register key k in state st (0..15 general registers, 16 + n and 48 + n vector halves, 80 flags).
+(def- xol-mark (st (k i64)) -> i64 (if (fx= k 4) 1 (get-or st (fx+ 2000 k) 0)))
+
+;; State key of the mark of the 4-byte frame cell that holds the byte at entry-relative offset o.
+(def- xol-cell ((o i64)) -> i64 (fx- 4000000 (fxshr o 2)))
+
+;; True for the state keys that hold marks.
+(def- xol-mark-key-p ((k i64)) -> bool (or (and (fx>= k 2000) (fx<= k 2099)) (fx> k 3000000)))
+
+;; Lowest mark of the cells of state st from offset o to e, and v.
+(def- xol-cells-mark (st (o i64) (e i64) (v i64)) -> i64 (if (fx>= o e) v (xol-cells-mark st (fx+ (fxand o -4) 4) e (xcl-min v (get-or st (xol-cell o) 0)))))
+
+;; Highest mark of a value of w bytes: 8 or more bytes, 4 bytes, fewer.
+(def- xol-cap ((w i64)) -> i64 (cond ((fx>= w 8) 4) ((fx= w 4) 3) (t 2)))
+
+;; Mark of the w bytes that a store writes from a value of mark v, the same for every store. Mark 3 has data in 4 bytes: a store of
+;; just these is data in full, one of any other width has zeros in it, mark 1. A byte has mark 2 at most by `xol-class`.
+(def- xol-stored ((v i64) (w i64)) -> i64 (if (fx= v 3) (if (fx= w 4) 4 1) v))
+
+;; State st after a store of mark v at offsets o to e. Cells that it covers get the new mark, the ones that it covers in part the
+;; lower one of both.
+(def- xol-cells-put (st (o i64) (e i64) (v i64)) (xol-cells-put1 st o e (xol-stored v (fx- e o))))
+
+;; `xol-cells-put` for the cells from o on, where v is the mark of every byte.
+(def- xol-cells-put1 (st (o i64) (e i64) (v i64))
+  (if (fx>= o e) st
+    (let ((nx (fx+ (fxand o -4) 4)) (k (xol-cell o)))
+      (xol-cells-put1 (put st k (if (and (fx= (fxand o 3) 0) (fx<= nx e)) v (xcl-min (xcl-min v 2) (get-or st k 0)))) nx e v))))
+
+;; State st after a store of mark v somewhere in o to e: every cell there keeps the lower mark.
+(def- xol-cells-weak (st (o i64) (e i64) (v i64))
+  (if (fx>= o e) st (xol-cells-weak (put st (xol-cell o) (xcl-min v (get-or st (xol-cell o) 0))) (fx+ (fxand o -4) 4) e v)))
+
+;; Frame offsets (lo . hi) at which an access through m may start: known for the stack pointer, else e, the bounds that the leaf
+;; audit found. Nil when there are none or the w bytes from there may leave the frame.
+(def- xol-span (st m e) -> (? (pair i64 i64))
+  (let ((r
+          (cond
+            ((and (fx= (at m 0) 4) (fx= (at m 1) -1))
+             (let ((o (fx+ (get-or st 99 0) (at m 2)))) (cons o o)))
+            ((fx= (xol-reg st (at m 0)) 3) e)
+            (t nil))))
+    (if (and (not (null r)) (xol-frame-p (car r) (at m 3)) (xol-frame-p (cdr r) (at m 3))) r nil)))
+
+;; Mark of what is loaded from memory operand m in state st, with e as in `xol-span`. Only an address with one known pointer and no
+;; part that may come from the tag counts, so a load through a pointer that was not followed gives 0.
+(def- xol-load-mark (st m e) -> i64
+  (let* ((bk (at m 0)) (ik (at m 1)) (dp (at m 2)) (w (at m 3)) (b (if (fx>= bk 0) (xol-reg st bk) 0)) (sp (if (fx>= bk 0) (xol-span st m e) nil))
+         (pb (if (fx>= bk 0) (xol-moved b) 0)) (px (if (and (fx>= ik 0) (fx= (at m 5) 1)) (xol-moved (xol-reg st ik)) 0)) (p (cond ((fx= px 0) pb) ((fx= pb 0) px) (t 0))))
+    (cond ((or (and (fx>= bk 0) (fx= (xol-mark st bk) 0)) (and (fx>= ik 0) (fx= (xol-mark st ik) 0))) 0)
+          ((and (fx= bk -2) (fx= ik -1)) 1)
+          ((not (null sp)) (xol-cells-mark st (car sp) (fx+ (cdr sp) w) (xol-cap w)))
+          ((and (fx= b 1) (fx= ik -1)) (if (and (fx>= dp 0) (fx>= w 1) (fx<= (fx+ dp w) 200)) 1 0))
+          ((or (fx= p 0) (fx= p 3) (fx= p 4056)) 0)
+          ((or (fx= p 4048) (fx= p 4999)) (xcl-min (xol-cap w) (xol-mark st 99)))
+          (t (xol-cap w)))))
+
+;; Every form of an instruction that rt_aead_aes256_gcm_siv_hw and rt_aead_chacha20_avx2 have in their two encodings, as `xol-form`
+;; writes it. --open-paths refuses a leaf with any other one, so a changed or a new leaf needs its new forms read and added here.
+(def- xol-forms () -> str
+  (cat " e0011.efr e1011.72r/1 e2011.70r e2011.73r/3 e2011.73r/7 e2011.efm e2011.efr e2011.fer e2012.5am e2012.dcr e2012.ddr"
+       " e2013.44r e2113.25r e2113.43r e2121.6fm e2121.7fm l0000.31r l0000.53- l0000.55- l0000.56- l0000.5b- l0000.5d-"
+       " l0000.5e- l0000.72- l0000.74- l0000.75- l0000.88m l0000.89m l0000.8bm l0000.a8- l0000.b8- l0000.b9- l0000.ba-"
+       " l0000.bb- l0000.be- l0000.c1r/1 l0000.c3- l0000.e9- l0000.eb- l0001.82- l0001.83- l0001.84- l0001.85- l0001.86-"
+       " l0011.6cr l0011.6fr l0011.70r l0011.73r/3 l0011.73r/7 l0011.dbr l0011.ebr l0011.efr l0011.fer l0012.dcr l0012.ddr"
+       " l0013.44r l0013.dfr l0020.aa- l0021.6fm l0021.7fm l0100.01r l0100.03m l0100.05- l0100.09r l0100.11r l0100.13m"
+       " l0100.21r l0100.29r l0100.2d- l0100.31r l0100.33m l0100.39r l0100.3d- l0100.81r/0 l0100.81r/5 l0100.81r/7 l0100.83m/5"
+       " l0100.83r/0 l0100.83r/2 l0100.83r/4 l0100.83r/5 l0100.83r/7 l0100.85r l0100.89m l0100.89r l0100.8bm l0100.b8-"
+       " l0100.c1r/4 l0100.c1r/5 l0100.c7r/0 l0100.f7r/4 l0101.45r l0101.afm l0101.afr l0101.b6m v0001.77- v1001.77- w0011.70r"
+       " w0011.d4r w0111.6er w0111.7er w0132.f6m w0132.f6r w1011.6cr w1011.6dr w1011.70r w1011.72r/2 w1011.72r/6 w1011.73r/2"
+       " w1011.73r/6 w1011.d4r w1011.dbr w1011.ebm w1011.ebr w1011.efm w1011.efr w1011.f4m w1011.fem w1011.fer w1012.00m"
+       " w1012.59m w1012.5am w1013.02m w1013.39r w1013.46r:20 w1013.46r:31 w1021.6fm w1021.7fm "))
+
+;; Form of the instruction with bytes h, whose memory operand is m or nil: l, v, w or e for a legacy, 2-byte VEX, 3-byte VEX or EVEX
+;; encoding, a digit each for the vector length, the W bit, the prefix (0 none, 1 66, 2 F3, 3 F2) and the opcode map, then the opcode,
+;; r or m for a register or a memory operand or - for neither, the /digit of a group, and the immediate of vperm2i128. No form, "",
+;; when the prefixes are not one of 66, F2 and F3 and then one REX at most, or when an address is not a base register with a
+;; displacement.
+(def- xol-form ((h str) m) -> str
+  (let* ((v (lambda ((j i64)) -> i64 (if (fx< (fx+ j 1) (len h)) (fx+ (fx* 16 (xav-hex-val (at h j))) (xav-hex-val (at h (fx+ j 1)))) 0))) (b (v 0)) (c (v 2)) (d (v 4))
+         (is (lambda ((e str) (l i64) (w i64) (pp i64) (mp i64) (j i64)) -> str
+               (let* ((o (v j)) (f (cat e (str l) (str w) (str pp) (str mp) "." (sub h j (fx+ j 2)))) (md (fxshr (v (fx+ j 2)) 6)) (g (fxand (fxshr (v (fx+ j 2)) 3) 7)))
+                 (cond ((or (and (fx= mp 0) (or (and (fx>= o 80) (fx< o 96)) (and (fx>= o 112) (fx< o 128)) (and (fx>= o 184) (fx< o 192)) (case o ((5 45 61 168 170 195 233 235) t) (else nil)))) (and (fx= mp 1) (or (fx= o 119) (and (fx>= o 128) (fx< o 144))))) (cat f "-"))
+                       ((and (not (null m)) (or (fx< (at m 0) 0) (fx>= (at m 1) 0))) "")
+                       (t (cat f (if (fx= md 3) "r" "m") (if (or (and (fx= mp 0) (case o ((129 131 193 199 247) t) (else nil))) (and (fx= mp 1) (or (fx= o 114) (fx= o 115)))) (cat "/" (str g)) "")
+                               (if (and (fx= mp 3) (fx= o 70)) (cat ":" (sub h (fx- (len h) 2) (len h))) "")))))))
+         (pp (cond ((fx= b 102) 1) ((fx= b 243) 2) ((fx= b 242) 3) (t 0))) (i (if (fx= pp 0) 0 2)) (x (v i)) (w (if (and (fx>= x 72) (fx< x 80)) 1 0)) (j (if (and (fx>= x 64) (fx< x 80)) (fx+ i 2) i)))
+    (cond ((fx= b 98) (is "e" (fxand (fxshr (v 6) 5) 3) (fxshr d 7) (fxand d 3) (fxand c 3) 8)) ((fx= b 197) (is "v" (fxand (fxshr c 2) 1) 0 (fxand c 3) 1 4))
+          ((fx= b 196) (is "w" (fxand (fxshr d 2) 1) (fxshr d 7) (fxand d 3) (fxand c 31) 6)) ((not (fx= (v j) 15)) (is "l" 0 w pp 0 j))
+          ((fx= (v (fx+ j 2)) 56) (is "l" 0 w pp 2 (fx+ j 4))) ((fx= (v (fx+ j 2)) 58) (is "l" 0 w pp 3 (fx+ j 4))) (t (is "l" 0 w pp 1 (fx+ j 2))))))
+
+;; True when form f is in the list fs, whose forms have a space on both sides.
+(def- xol-in-p ((f str) (fs str)) -> bool (and (fx> (len f) 0) (fx>= (string-find fs (cat " " f " ") 0) 0)))
+
+;; Forms of the instructions of the leaf audit's records ins: a map from index to form.
+(def- xol-form-map (ins (n i64) (code str) (p i64) (i i64) m) (if (fx>= i n) m (xol-form-map ins n code p (fx+ i 1) (put m i (xol-form (xcl-ins-hex ins n code p i) (at (get ins i) 4))))))
+
+;; Errors, before acc, for the instructions 0 to i of the records ins whose form in fm is not in the list fs.
+(def- xol-new-forms (ins fm (fs str) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (xol-new-forms ins fm fs (fx- i 1) (if (xol-in-p (get fm i) fs) acc (cons (cat "+0x" (xcl-hex (at (get ins i) 11)) ": instruction form that no pinned leaf has: " (get fm i)) acc)))))
+
+;; How instruction x of form f treats the marks of its operands: 1 it moves them, so the lowest one counts; 2 it adds them, 3 it is
+;; an AES round, 4 it moves a 16-byte lane into each half; 0 all others, which can give no more than mark 2; -1 a sub, which can
+;; negate its operand, so that a later sum with data could cancel; -2 an EVEX form of 512 bits or with registers above 15, whose
+;; upper lanes have no mark of their own, so its result has mark 0. The lists for 1 to 4 have only what the two leaves need.
+(def- xol-class (x (f str)) -> i64
+  (cond ((or (equal (sub f 0 2) "e2") (equal (sub f 0 2) "e0")) -2)
+        ((xol-in-p f " l0100.29r l0100.2d- l0100.81r/5 l0100.83r/5 l0100.83m/5 ") -1)
+        ((xol-in-p f " w1013.46r:20 w1013.46r:31 ") 4) ((xol-in-p f " l0012.dcr l0012.ddr ") 3)
+        ;; mov, 4 bytes only to and from memory; movdqa, movdqu, punpcklqdq, vmovdqu, vbroadcasti128.
+        ((xol-in-p f " l0100.89r l0100.89m l0100.8bm l0000.89m l0000.8bm l0011.6fr l0011.6cr l0021.6fm l0021.7fm w1021.6fm w1021.7fm w1012.5am ") (if (xol-dup-p (at x 3)) 0 1))
+        ;; add and adc of 8 bytes, vpaddd.
+        ((xol-in-p f " l0100.01r l0100.03m l0100.11r l0100.13m w1011.fer w1011.fem ") 2)
+        (t 0)))
+
+;; True when ks holds some key twice.
+(def- xol-dup-p ((ks (list i64))) -> bool (and (pairp ks) (or (xcl-int-in-p (car ks) (cdr ks)) (xol-dup-p (cdr ks)))))
+
+;; Mark of the result of instruction x of form f in state st, with e as in `xol-span`: of its low 16 bytes or its general
+;; register, or with hi-p of the rest of a ymm register, from the same part of its operands. Of the listed forms that do not have
+;; mark 0 only two move data between the halves: vperm2i128, and vextracti128, whose result counts both halves of its operand.
+(def- xol-result-mark (x st (f str) e (hi-p bool)) -> i64
+  (let* ((m (at x 4))
+         (ld (and (not (null m)) (fx= (fxand (at m 4) 1) 1)))
+         ;; The decoder gives a VEX broadcast the width of its result; it loads 8 or 16 bytes.
+         (m1 (cond ((and ld (equal f "w1012.59m")) (vec-set m 3 8)) ((and ld (equal f "w1012.5am")) (vec-set m 3 16)) (t m)))
+         (lm (if ld (xol-load-mark st m1 e) 0))
+         (keys (xav-list-fold (lambda ((acc (list i64)) (k i64)) -> (list i64) (if (or (fx= k 80) (not (or (equal f "w1013.39r") (eq hi-p (fx>= k 48))))) acc (cons k acc))) nil (at x 3)))
+         (ms (xav-list-fold (lambda ((acc (list i64)) (k i64)) -> (list i64) (cons (xol-mark st k) acc)) (if ld (list lm) nil) keys))
+         (lo (xav-list-fold (lambda ((a i64) (b i64)) -> i64 (xcl-min a b)) 4 ms))
+         (hi (xav-list-fold (lambda ((a i64) (b i64)) -> i64 (xcl-max a b)) 1 ms))
+         (c (xol-class x f)) (ss (at x 3)) (up (lambda ((k i64)) -> i64 (xol-mark st (fx+ k (if (equal f "w1013.46r:31") 32 0))))))
+    (cond ((fx= c -2) 0)
+          ;; vperm2i128: the low or the high lane of the first source, then the same one of the second source.
+          ((fx= c 4) (up (if hi-p (car ss) (nth 2 ss))))
+          ((and (fx= c 3) (fx= (xol-mark st (car ss)) 4)) (if (fx>= (xol-mark st (cadr ss)) 3) 2 4))
+          ((or (fx= lo 0) (and (xcl-int-in-p 80 ss) (fx= (xol-mark st 80) 0))) 0)
+          ((null ms) 1) ((fx= c -1) (if (fx= hi 1) 1 0)) ((fx= c 0) (xcl-min hi 2))
+          ;; Two operands that are both data could be one register or copies, whose sums can lose every bit after enough steps.
+          ((and (fx>= c 2) (fx>= lo 3)) 2)
+          ((fx>= c 2) hi) (t lo))))
+
+;; State st, which holds the origins after instruction x of form f, with the marks after it too; st0 is the state before it, and e
+;; the frame offsets that the leaf audit found for it.
+(def- xol-marks (x st0 st (f str) e)
+  (let* ((op (at x 1)) (m (at x 4)) (sp (get-or st0 99 0)) (wide (xav-list-fold (lambda ((a bool) (k i64)) -> bool (or a (and (fx>= k 48) (fx< k 80)))) nil (append (at x 2) (at x 3))))
+         (v (cond ((fx= op 9) (if (xol-frame-p sp 8) (xol-cells-mark st0 sp (fx+ sp 8) 4) 0)) ((fx= op 8) (xol-mark st0 (car (at x 3)))) (t (xol-result-mark x st0 f e nil)))) (vh (if wide (xol-result-mark x st0 f e t) v))
+         (all (lambda (s ks (lo i64) (hi i64)) (xav-list-fold (lambda (a (k i64)) (put a (fx+ 2000 k) (cond ((fx= k 80) (xcl-min lo 1)) ((fx>= k 48) hi) (t lo)))) s ks)))
+         (s1 (all (all st (if (null (at x 8)) nil (at x 8)) 1 1) (at x 2) v vh)) (w (if (null m) 0 (at m 3))))
+    (cond ((fx= op 8) (xol-cells-put s1 (fx- sp 8) sp v))
+          ((or (null m) (fx< (at m 4) 2)) s1)
+          ((xol-out-p (xol-reg st0 (at m 0))) (put s1 2099 (xcl-min (xol-stored (xcl-min v vh) w) (xol-mark st0 99))))
+          ((not (fx= (xol-reg st0 (at m 0)) 3)) s1)
+          (t (let ((r (xol-span st0 m e)))
+               (cond ((null r) (map-fold (lambda (a (k i64) _u) (if (fx> k 3000000) (put a k 0) a)) s1 s1))
+                     ((not (fx= (car r) (cdr r))) (xol-cells-weak s1 (car r) (fx+ (cdr r) w) (xol-stored (xcl-min v vh) w)))
+                     ((and wide (fx> w 16)) (xol-cells-put (xol-cells-put s1 (car r) (fx+ (car r) 16) v) (fx+ (car r) 16) (fx+ (car r) w) vh))
+                     (t (xol-cells-put s1 (car r) (fx+ (car r) w) v))))))))
 
 ;; Origin of the constant c.
 (def- xol-const ((c i64)) -> i64 (if (and (fx>= c 0) (fx< c 256)) (fx+ 8000 c) 0))
@@ -53,6 +239,7 @@
       (cond
         ((and (fx= op 1) (pairp ss) (null (cdr ss))) (xol-reg st (car ss)))
         ((fx= op 2) (xol-const (at x 9)))
+        ((and (equal (at x 6) "cmov") (vecp (at x 12))) (xol-common (xol-reg st (car ss)) (xol-reg st (cadr ss))))
         ((fx= op 11) (xol-moved old))
         ((and (fx= op 15) (pairp ss) (pairp (cdr ss)))
          (let ((a (xol-moved (xol-reg st (car ss)))) (b (xol-moved (xol-reg st (cadr ss))))) (cond ((fx= a 0) b) ((fx= b 0) a) (t 0))))
@@ -64,8 +251,8 @@
           ((and (fx= op 1) (fx= b 1)) (cond ((fx= dp 64) (xol-const mode)) ((and (fx>= dp 0) (fx< dp 200) (fx= (fxand dp 7) 0)) (fx+ 2000 dp)) (t 0)))
           ((and (fx= op 1) (fx= (at m 0) 4))
            (let ((o (fx+ (get-or st 99 0) dp))) (cond ((not (xol-frame-p o 8)) 0) ((fx= (get-or st (fx- 1000000 o) 0) 1) 1) (t (fx+ 11048576 o)))))
-          ((and (equal (at x 6) "xor") (fx= b 2056) (fx>= old 10000000) (fx< old 20000000))
-           (cond ((fx= dp 0) (fx+ old 10000000)) ((fx= dp 8) (fx+ old 20000000)) (t 0)))
+          ((and (equal (at x 6) "xor") (fx= b 2056) (fx= (xol-mark st d) 4))
+           (let ((k (cond ((fx= dp 0) 10000000) ((fx= dp 8) 20000000) (t 0)))) (cond ((fx= k 0) 0) ((and (fx>= old 10000000) (fx< old 20000000)) (fx+ old k)) (t (fx+ 30000000 k)))))
           (t 0))))))
 
 ;; Flags after instruction x in state st.
@@ -75,7 +262,7 @@
       ((and (vecp c) (fx= (at c 1) -1) (null (at x 4))) (xol-cmp (xol-reg st (at c 0)) (if (fx= (at c 2) -2) 0 (at c 2))))
       ((and (at x 7) (equal (at x 6) "or") (pairp ss) (pairp (cdr ss)))
        (let* ((a (xol-reg st (car ss))) (b (xol-reg st (cadr ss))) (lo (if (fx< a b) a b)) (hi (if (fx< a b) b a)))
-         (if (and (fx>= lo 20000000) (fx< lo 30000000) (fx= hi (fx+ lo 10000008))) 5 0)))
+         (if (or (and (fx>= lo 20000000) (fx< lo 30000000) (fx= hi (fx+ lo 10000008))) (and (fx= lo 40000000) (fx= hi 50000000))) 5 0)))
       (t 0))))
 
 ;; State st without keys ks.
@@ -97,11 +284,13 @@
       ((fx= cls 4) (r (fx= f 8)))
       (t -1))))
 
-;; What origins v and w have in common: a pointer and the same pointer moved give the moved one.
-(def- xol-common ((v i64) (w i64)) -> i64 (cond ((fx= v w) v) ((and (fx= (xol-moved v) (xol-moved w)) (not (fx= (xol-moved v) 0))) (xol-moved v)) (t 0)))
+;; What origins v and w have in common: a pointer and the same pointer moved give the moved one, and two pointers to data 4999.
+(def- xol-common ((v i64) (w i64)) -> i64
+  (let ((a (xol-moved v)) (b (xol-moved w)))
+    (cond ((fx= v w) v) ((or (fx< a 4000) (fx< b 4000)) (if (and (fx= a 3) (fx= b 3)) 3 0)) ((fx= a b) a) ((or (fx= a 4056) (fx= b 4056)) 0) (t 4999))))
 
-;; What states a and b have in common.
-(def- xol-meet (a b) (map-fold (lambda (m (k i64) (v i64)) (let ((u (xol-common v (get-or b k 0)))) (if (fx= u v) m (put m k u)))) a a))
+;; What states a and b have in common: of two marks the lower one.
+(def- xol-meet (a b) (map-fold (lambda (m (k i64) (v i64)) (let ((u (if (xol-mark-key-p k) (xcl-min v (get-or b k 0)) (xol-common v (get-or b k 0))))) (if (fx= u v) m (put m k u)))) a a))
 
 ;; True when states a and b hold the same origins, given that a is a meet of b.
 (def- xol-same-p (a b) -> bool (map-fold (lambda ((ok bool) (k i64) (v i64)) -> bool (and ok (fx= (get-or a k 0) v))) t b))
@@ -180,7 +369,7 @@
               (v (if (or (null ds) (fx= op 10)) 0 (xol-value x st0 mode))) (f (xol-flags x st0)) (fl-w (xcl-int-in-p 80 ds))
               (st2 (xol-drop (xol-drop st1 (if (null (at x 8)) nil (at x 8))) ds))
               (st3 (if (and (pairp ds) (fx< (car ds) 16) (not (fx= (car ds) 4))) (put st2 (car ds) v) st2))
-              (st4 (if fl-w (put st3 80 f) st3)))
+              (st4 (xol-marks x st0 (if fl-w (put st3 80 f) st3) (get (get c "forms") i) (get (get c "rng") i))))
          (cond
            ((and sp-w (fx= op 11)) (xol-push c1 (fx+ i 1) (at r 2) (put st4 99 (fx+ (get-or st0 99 0) (at x 9)))))
            (sp-w (xol-err c1 i "stack pointer set in a way that is not followed"))
@@ -216,18 +405,26 @@
 
 ;; Paths of the open leaf code[p, p + size) for one mode: (vec errors facts-line), errors nil when all rules hold.
 (def xcl-open-paths ((code str) (p i64) (size i64) (sym str) (mode i64))
-  (let* ((pol (vec 1 1)) (d (xcl-dec-loop code p (fx+ p size) p 0 "x86-64" 0 (map) (map) nil)) (n (at d 2))
-         (r (xcl-resolve-ex (at d 0) (at d 1) n 0 0 (put (map) 0 t) (at d 3) "x86-64" pol nil)))
-    (if (or (fx= n 0) (not (null (at r 2)))) (vec (list ": code that the leaf audit rejects") "")
-      (let* ((c0 (xcl-cx-new (list "ins" (at r 0) "n" n "code" code "p" p "rng" (xol-ranges (at (xcl-audit code p size 0 "x86-64" sym pol) 5)) "errs" nil "st" (map) "wl" nil "pre" (map) "post" (map) "wipe" (map)
-                                   "check" (map) "ok" (map) "bad" (map)) (map)))
-             (c (xol-fix (xol-push c0 0 0 (put (put (map) 7 1) 99 0)) mode 400000)) (num (lambda ((k str)) -> i64 (map-len (get c k))))
-             (more (cond ((not (null (get c "errs"))) nil) ((not (fx= (num "check") 1)) (list (cat ": " (str (num "check")) " tag checks, not one")))
-                         ((or (fx= (num "ok") 0) (fx= (num "bad") 0)) (list ": no return after a match, or none after a mismatch")) (t nil)))
-             (at-s (map-fold (lambda ((s str) (i i64) _v) -> str (cat "+0x" (xcl-hex (at (get (at r 0) i) 11)))) "" (get c "check"))))
-        (vec (xav-append-fast (reverse (get c "errs")) more)
-             (cat "is_decrypt=" (str mode) ": one tag check at " at-s ", output stores before it " (str (num "pre")) ", after a match " (str (num "post"))
-                  ", wiped on a mismatch " (if (fx> (num "wipe") 0) "yes" "no") ", program " (sub (xcl-hex-bytes (sha256 (xol-program (at r 0) n code p 0 nil)) 0 nil) 0 16)))))))
+  (let* ((pol (vec 1 1))
+         (d (xcl-dec-loop code p (fx+ p size) p 0 "x86-64" 0 (map) (map) nil))
+         (n (at d 2))
+         (r (xcl-resolve-ex (at d 0) (at d 1) n 0 0 (put (map) 0 t) (at d 3) "x86-64" pol nil))
+         (fm (xol-form-map (at r 0) n code p 0 (map)))
+         (new (xol-new-forms (at r 0) fm (xol-forms) (fx- n 1) nil)))
+    (cond
+      ((or (fx= n 0) (not (null (at r 2))))
+       (vec (list ": code that the leaf audit rejects") ""))
+      ((pairp new) (vec new ""))
+      (t
+       (let* ((c0 (xcl-cx-new (list "ins" (at r 0) "n" n "code" code "p" p "forms" fm "rng" (xol-ranges (at (xcl-audit code p size 0 "x86-64" sym pol) 5)) "errs" nil "st" (map) "wl" nil "pre" (map) "post" (map) "wipe" (map)
+                                    "check" (map) "ok" (map) "bad" (map)) (map)))
+              (c (xol-fix (xol-push c0 0 0 (put (put (put (put (map) 7 1) 2007 1) 2099 4) 99 0)) mode 400000)) (num (lambda ((k str)) -> i64 (map-len (get c k))))
+              (more (cond ((not (null (get c "errs"))) nil) ((not (fx= (num "check") 1)) (list (cat ": " (str (num "check")) " tag checks, not one")))
+                          ((or (fx= (num "ok") 0) (fx= (num "bad") 0)) (list ": no return after a match, or none after a mismatch")) (t nil)))
+              (at-s (map-fold (lambda ((s str) (i i64) _v) -> str (cat "+0x" (xcl-hex (at (get (at r 0) i) 11)))) "" (get c "check"))))
+         (vec (xav-append-fast (reverse (get c "errs")) more)
+              (cat "is_decrypt=" (str mode) ": one tag check at " at-s ", output stores before it " (str (num "pre")) ", after a match " (str (num "post"))
+                   ", wiped on a mismatch " (if (fx> (num "wipe") 0) "yes" "no") ", program " (sub (xcl-hex-bytes (sha256 (xol-program (at r 0) n code p 0 nil)) 0 nil) 0 16))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Self-test
@@ -236,29 +433,51 @@
 ;; A small open leaf that decrypts first unless is_decrypt = 2 passes in both modes, and the same code with near jumps is the
 ;; same program. Each edit breaks one rule and must fail with its message; removing the wipe is no fault when nothing was written.
 (def xcl-open-paths-selftest-ok-p () -> bool
-  (let* ((leaf (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f80274194883f90074130fb60688074883c6014883c7"
-              "014883e901ebe74883f90872034831c94989e24983c2104901ca418802f30f7f442410488b442430488b50384c8b4c241048"
-              "8b5c24184c330a48335a0841bb010000004909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c4405bc3"))
-         (near (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f8020f84200000004883f9000f84160000000fb60688"
-              "074883c6014883c7014883e901e9e0ffffff4883f90872034831c94989e24983c2104901ca418802f30f7f442410488b4424"
-              "30488b50384c8b4c2410488b5c24184c330a48335a0841bb010000004909d90f8410000000488b4828488b78304831c0f3aa"
-              "4d31db4c89d84883c4405bc3"))
+  (let* ((leaf (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f802741a4883f9007414480fb60688074883c6014883"
+              "c7014883e901ebe64883f90872034831c94989e24983c2104901ca418802f30f6f06f30f7f442410488b442430488b50384c"
+              "8b4c2410488b5c24184c330a48335a0841bb010000004909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c440"
+              "5bc3"))
+         (near (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f304983f8020f84210000004883f9000f8417000000480fb606"
+              "88074883c6014883c7014883e901e9dfffffff4883f90872034831c94989e24983c2104901ca418802f30f6f06f30f7f4424"
+              "10488b442430488b50384c8b4c2410488b5c24184c330a48335a0841bb010000004909d90f8410000000488b4828488b7830"
+              "4831c0f3aa4d31db4c89d84883c4405bc3"))
          ;; Here a loop that stores nothing clears the return value that was set to 1 before it: what holds after the loop is what
          ;; both ways into it have in common.
-         (joined (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f3041bb010000004983f802741c4883f90074160fb606669048"
-                "83c6014883c7014883e9014531dbebe44883f90872034831c94989e24983c2104901ca418802f30f7f442410488b44243048"
-                "8b50384c8b4c2410488b5c24184c330a48335a084909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c4405bc3"))
+         (joined (cat "534883ec4048897c24304c8b4740488b7720488b4f28488b7f3041bb010000004983f802741b4883f9007415480fb6064883"
+                "c6014883c7014883e9014531dbebe54883f90872034831c94989e24983c2104901ca418802f30f6f06f30f7f442410488b44"
+                "2430488b50384c8b4c2410488b5c24184c330a48335a084909d97410488b4828488b78304831c0f3aa4d31db4c89d84883c4"
+                "405bc3"))
          (run (lambda ((h str) (mode i64)) -> (vec any) (let ((c (xcl-unhex h 0 nil))) (xcl-open-paths c 0 (len c) "leaf" mode))))
+         (none "returns without a tag check")
          (edit (lambda ((a str) (b str)) -> str (let ((k (string-find leaf a 0))) (if (fx< k 0) "" (cat (sub leaf 0 k) b (sub leaf (fx+ k (len a)) (len leaf)))))))
+         ;; This one checks first, on two registers, and decrypts after a match. Its edits: the same tag half twice, a value loaded from
+         ;; the tag itself or cleared, the branch turned round, and 0 for a match. Its frame is 192 bytes, with the context at 48.
+         (first (cat "534881ecc000000048897c2430488b7720488b4f28488b5738488b7f304c8b0e488b5e0849f7e1488b442430488b50384901"
+               "c94c330a48335a084d31db4909d9740c4c89d84881c4c00000005bc3480fb60688074883c6014883c7014883e90175ec41bb"
+               "01000000ebd8"))
+         (bad1 (lambda ((a str) (b str) (w str)) -> bool
+                 (let ((k (string-find first a 0)))
+                   (and (fx>= k 0) (fx>= (string-find (str (at (run (cat (sub first 0 k) b (sub first (fx+ k (len a)) (len first))) 1) 0)) w 0) 0)))))
          (bad (lambda ((a str) (b str) (mode i64) (w str)) -> bool
                 (let ((e (edit a b))) (and (fx> (len e) 0) (fx>= (string-find (str (at (run e mode) 0)) w 0) 0)))))
          (facts (lambda ((mode i64) (n str) (w str)) -> bool
                   (let ((f (at (run leaf mode) 1))) (and (fx>= (string-find f (cat "output stores before it " n ", after a match 0, wiped on a mismatch " w) 0) 0)))))
+         ;; The leaf that checks first, with r9 or rbx set in another way right before they meet the tag.
+         (swap (lambda ((b str)) -> str (let ((k (string-find first "4901c9" 0))) (cat (sub first 0 k) b (sub first (fx+ k 6) (len first))))))
+         (other "instruction form that no pinned leaf has")
+         (refused (lambda ((hs (list str))) -> bool (xav-list-fold (lambda ((ok bool) (h str)) -> bool (and ok (fx>= (string-find (str (at (run (swap h) 1) 0)) other 0) 0))) t hs)))
+         (loses (lambda ((hs (list str))) -> bool (xav-list-fold (lambda ((ok bool) (h str)) -> bool (and ok (fx>= (string-find (str (at (run (swap h) 1) 0)) none 0) 0))) t hs)))
+         (keeps (lambda ((hs (list str))) -> bool (xav-list-fold (lambda ((ok bool) (h str)) -> bool (and ok (null (at (run (swap h) 1) 0)))) t hs)))
+         ;; The first leaf with bytes b after the store of the two frame words.
+         (over (lambda ((b str)) -> bool (bad "f30f7f442410" (cat "f30f7f442410" b) 1 none)))
          (prog (lambda ((h str)) -> str (let ((f (at (run h 1) 1))) (sub f (fx- (len f) 16) (len f))))))
     (and (null (at (run leaf 1) 0)) (null (at (run leaf 2) 0)) (null (at (run near 1) 0)) (facts 1 "1" "yes") (facts 2 "0" "yes")
          (fx>= (string-find (str (at (run joined 1) 0)) "a match does not return 1" 0) 0) (null (at (run joined 2) 0))
-         (equal (prog leaf) (prog near)) (not (equal (prog leaf) (prog (edit "f3aa" "6690")))) (null (at (run (edit "f3aa" "6690") 2) 0))
-           (bad "f3aa" "6690" 1 "a mismatch returns with output not wiped")
+         (null (at (run first 1) 0)) (null (at (run first 2) 0))
+         (fx>= (string-find (at (run first 1) 1) "output stores before it 0, after a match 1, wiped on a mismatch no" 0) 0)
+         (bad1 "48335a08" "48335a00" none) (bad1 "4901c9" "4c8b0a" none) (bad1 "4901c9" "4d31c9" none) (bad1 "740c" "750c" "output written after a tag mismatch") (bad1 "41bb01" "41bb00" "a match does not return 1")
+         (equal (prog leaf) (prog near)) (not (equal (prog leaf) (prog (edit "f3aa" "a810")))) (null (at (run (edit "f3aa" "a810") 2) 0))
+           (bad "f3aa" "a810" 1 "a mismatch returns with output not wiped")
            (bad "48335a08" "48335a00" 1 "returns without a tag check")
            (bad "48335a08" "48335a00" 2 "returns without a tag check")
            (bad "488b5038" "488b5030" 1 "returns without a tag check")
@@ -266,22 +485,22 @@
            (bad "4c330a" "4c8b0a" 1 "returns without a tag check")
            (bad "f30f7f442410" "f30f7f442428" 1 "returns without a tag check")
            (bad "41bb01" "41bb00" 2 "a match does not return 1")
-           (bad "4d31db" "0f1f00" 2 "a mismatch does not return 0")
+           (bad "4d31db" "4d89db" 2 "a mismatch does not return 0")
            (bad "7410488b" "7510488b" 2 "a match does not return 1")
            (bad "488b7830" "488b7820" 1 "not the wipe of the output")
            (bad "488b4828" "488b4818" 1 "not the wipe of the output")
-           (bad "4831c0f3" "0f1f00f3" 1 "not the wipe of the output")
-           (bad "4831c0" "880790" 2 "output written after a tag mismatch")
+           (bad "4831c0f3" "4d89fff3" 1 "not the wipe of the output")
+           (bad "4831c0" "408807" 2 "output written after a tag mismatch")
            (bad "488b7f30" "488b7f38" 1 "neither in the frame nor to the output")
-           (bad "ebe7" "c390" 1 "returns without a tag check")
+           (bad "ebe6" "c35b" 1 "returns without a tag check")
            (bad "4883c440" "4883c438" 2 "unbalanced stack at ret")
-           (bad "4831c0f3" "740090f3" 1 "second tag check")
+           (bad "4831c0f3" "7401c3f3" 1 "second tag check")
            (bad "7410488b" "7210488b" 1 "tag check with another condition than equal or not equal")
            (bad "f30f7f442410" "f30f7f442448" 1 "store above the frame, too far below it, or of unknown size")
            (bad "4d31db" "4889c4" 1 "stack pointer set in a way that is not followed")
-           (bad "4c330a" "44330a" 1 "returns without a tag check")
-           (bad "4883c601" "56909090" 1 "paths meet with different stack offsets")
-           (bad "4883c4405bc3" "4883c45050c3" 2 "push above the frame")
+           (bad "4c330a" "44330a" 1 other)
+           (bad "4883c601" "5653565e" 1 "paths meet with different stack offsets")
+           (bad "4883c4405bc3" "4883c45053c3" 2 "push above the frame")
            ;; Loads at offsets that no field and no frame word has: [context + 6001], [context + 6000], [context - 1997] and
            ;; [context + 2048], then the frame offset that would number the constant 1, and two that would number a and b xor the tag.
            (bad "41bb01000000" "4c8b9871170000" 2 "a match does not return 1") (bad "7410488b4828488b78304831c0" "7414488b4828488b7830488b8070170000" 1 "not the wipe of the output")
@@ -292,6 +511,69 @@
            ;; that is only known to lie within eight bytes of it; then a store whose offset has no bound.
            (bad "4983c2104901ca418802" "4983c23049893a" 1 "returns without a tag check") (bad "4983c2104901ca418802" "4983c2294901ca418802" 1 "returns without a tag check")
            (bad "4883f90872034831c9" "" 1 "store into the frame at an offset that the leaf audit does not bound")
+           ;; Ways to set r9 or rbx, right before they meet the tag, to a value that is not data in full, in listed forms: `loses` wants
+           ;; each to fail at the check. A constant above 255, 1 counted from 0; a word of the context, what a shift and a mask leave.
+           (loses '("41ba000200004d89d1" "4d31c94983c101" "4901c9488b5828" "4901c948c1eb20" "4901c94883e301"))
+           ;; A byte; 32 bits; a byte and the zero upper half of a 32-bit value, stored twice as 4 bytes.
+           (loses '("4901c9480fb61e" "4901c98b1e" "4901c9480fb61e895c2410895c2414488b5c24104801cb"
+                    "4901c98b1e48895c24108b5c2414895c2410895c2414488b5c24104801cb"))
+           ;; The tag: its second half as it is and with 0 added; its first half through a vector register, a computed frame address, the
+           ;; output, an AES round with a constant key and as the key of one.
+           (loses '("4901c9488b5a08" "4901c9488b5a084883c300" "f30f6f02f30f7f4424104c8b4c24104901c9"
+                    "4989e04983c0104c8b0a4d89084d8b08" "4c8b40304c8b0a4d89084d8b08"
+                    "f30f6f02660fefc9660f38dcc1f30f7f4424104c8b4c24104901c9"
+                    "f30f6f06f30f6f0a660f38dcc1f30f7f4424104c8b4c24104901c9"))
+           ;; Vector instructions that lose or repeat data: psrldq 15, pshufd 0, pand; punpcklqdq and vpaddd of a register with itself.
+           ;; Then the upper half of a ymm register that was cleared, loaded with 16 bytes and added to, and the upper half of a 512-bit
+           ;; store after a 256-bit load.
+           (loses '("f30f6f06660f73d80ff30f7f4424104c8b4c24104901c9" "f30f6f06660f70c000f30f7f4424104c8b4c24104901c9"
+                    "f30f6f06f30f6f0e660fdbc1f30f7f4424104c8b4c24104901c9" "f30f6f06660f6cc0f30f7f4424104c8b4c24104901c9"
+                    "c4e17e6f06c4e17dfec0c4e17e7f4424104c8b4c24104901c9"
+                    "c4e17defc0c4e175efc9f30f6f06c4e17dfec1c4e17e7f4424104c8b4c24204901c9"
+                    "c4e17e6f0662f1fe487f4424014c8b4c24684901c9"))
+           ;; The upper half of a ymm register taken out by vextracti128 and added to data: the tag, under a lower half of data, and
+           ;; the other way round.
+           (loses '("c4e27d5a02f30f6f06c4e37d39c101f30f6f16c4e175fecaf30f7f4c24104c8b4c24104901c9"
+                    "c4e27d5a06f30f6f02c4e37d39c101f30f6f16c4e175fecaf30f7f4c24104c8b4c24104901c9"))
+           ;; By way of the output: a 32-bit value stored as 8 bytes, its zero upper half read back and stored twice.
+           (loses '("4901c98b1e4c8b4030498918418b5804895c2410895c2414488b5c24104801cb"))
+           ;; Two operands that are both data and may be copies: add, vpaddd, and an AES round whose key is its own input. Data plus its own
+           ;; negation, made by sub.
+           (loses '("4c89cb4901d9" "f30f6f06660f6fc8c4e17dfec1f30f7f4424104c8b4c24104901c9"
+                    "f30f6f06660f6fc8660f38dcc1f30f7f4424104c8b4c24104901c9" "4d31c94929d94901d9"))
+           ;; Forms that are not listed, each refused as such. An 8-bit add and a 16-bit add with REX.W or none, a mov to itself of 32 bits,
+           ;; or, sbb, neg, not, xor with a constant, inc, lea, andn, an address with an index.
+           (refused '("4901c948021e" "4901c966031e" "4901c94589c9" "4901c94883cbff" "4901c94819db" "4989d949f7d94901d9"
+                      "4989d949f7d14901d9" "4989d94983f1ff4901d9" "4901c948ffc3" "4901c9488d1c0b" "4901c9c4e2f0f2d9"
+                      "4901c9488b1c0e"))
+           ;; Two REX prefixes, and one before the prefix F3.
+           (refused '("4d4589c1" "4cf30f6f06f30f7f4424104c8b4c24104901c9"))
+           ;; Every way back out of an AES round: aesdec, aesdeclast, aesimc and VEX forms, also with a forward round next to them.
+           (refused '("f30f6f02f30f6f0e660f38dec1660f38dcc1f30f7f4424104c8b4c24104901c9"
+                      "f30f6f02f30f6f0e660f38ddc1660f38dfc1f30f7f4424104c8b4c24104901c9"
+                      "f30f6f02f30f6f0e660f38dcc1660f38dbc0f30f7f4424104c8b4c24104901c9"
+                      "f30f6f02f30f6f0ec4e279dec1f30f7f4424104c8b4c24104901c9"
+                      "f30f6f02f30f6f0ec4e279dfc1f30f7f4424104c8b4c24104901c9"))
+           ;; vperm2i128 with VEX.L 0, and with an immediate that zeroes a half; vpbroadcastd, vpmovsxbd, palignr, psrlq, pcmpeqd, psubd.
+           (refused '("c4e37946c120f30f7f4424104c8b4c24104901c9" "c4e17e6f06c4e37d46c088f30f7f4424104c8b4c24104901c9"
+                      "c4e2795806f30f7f4424104c8b4c24104901c9" "c4e2792106f30f7f4424104c8b4c24104901c9"
+                      "f30f6f06660f3a0fc10ff30f7f4424104c8b4c24104901c9" "f30f6f06660f73d03ff30f7f4424104c8b4c24104901c9"
+                      "f30f6f06660f76c0f30f7f4424104c8b4c24104901c9" "f30f6f06660ffac0f30f7f4424104c8b4c24104901c9"))
+           ;; The same for the frame words of the first leaf: cleared, and copied from the tag; and loaded, but then overwritten in part:
+           ;; one byte, also unaligned; all eight one by one with the same; one at an offset known to lie within eight bytes, a 32-bit
+           ;; value stored there as 8 bytes, after which every word is loaded and stored again; zeros.
+           (bad "f30f6f06" "660fefc0" 1 none) (bad "f30f6f06" "488b442430488b5038f30f6f02" 1 none)
+           (over "480fb60688442410") (over "480fb60688442417") (over "418802") (over "31c089442414")
+           (over "480fb6068844241088442411884424128844241388442414884424158844241688442417")
+           (over "8b1e49891a8b442410894424108b442414894424148b442418894424188b44241c8944241c")
+           ;; Data by the same routes is no fault: a vector register and the frame, a computed frame address, two 32-bit words, vpaddd with
+           ;; a constant, punpcklqdq, a lane of a ymm register, the tag through an AES round whose key is data, and vextracti128 from a register of
+           ;; data.
+           (keeps '("f30f6f06f30f7f4424104c8b4c24104901c9" "4989e04983c0104c8b0e4d89084d8b08"
+                    "8b06894424108b4604894424144c8b4c24104901c9" "c4e17e6f06c4e175efc9c4e17dfec1f30f7f4424104c8b4c24104901c9"
+                    "f30f6f06f30f6f0e660f6cc1f30f7f4424104c8b4c24104901c9" "c4e17e6f06c4e37d46c131f30f7f4424104c8b4c24104901c9"
+                    "f30f6f02f30f6f0e660f38dcc1f30f7f4424104c8b4c24104901c9"
+                    "c4e17e6f06c4e37d39c101f30f6f16c4e175fecaf30f7f4c24104c8b4c24104901c9"))
            ;; The summary errors name the leaf like the others do.
            (equal (at (run "c3c4" 1) 0) '(": code that the leaf audit rejects")) (equal (at (run "ebfe" 1) 0) '(": 0 tag checks, not one")))))
 
