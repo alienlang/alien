@@ -213,7 +213,7 @@
   (let* ((render (sh/abs-path "build/alien-render"))
          (gpp (cr-find-cxx "g++"))
          (clangpp (cr-find-cxx "clang++"))
-         (repo-files (list "lib/result.aln" "examples/linear_vecn_par_demo.aln" "lib/acr_net.aln"
+         (repo-files (list "lib/result.aln" "examples/linear_vecn_par_demo.aln" "lib/acr_mods/acr_net.aln"
                            "tests/regress/opus_r5-r15/runtime/opus_r6_datasys_gc_pairs.aln" "examples/hello_pure.aln"
                            "examples/multicore_actors.aln" "examples/tcp_actors.aln" "bench/mini_alien.aln")))
     (if (not (sh/exec-p render))

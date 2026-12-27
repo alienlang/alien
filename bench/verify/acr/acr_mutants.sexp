@@ -71,15 +71,15 @@ theorem voterInj {a b : List Int64} (h : voterVal a = voterVal b) : a = b :=
   ("raft-18-half-quorum" "lib/acr_raft_wire.aln" "(fx> votes (fx/ total 2))" "(fx>= votes (fx/ total 2))"
     ("majority_iff" "h 1 2 (fx _ (by decide))")
     ("quorums_intersect" "!have k := h [1, 2] (fun v => v == 1) (fun v => !(v == 1)) (by decide) (by unfold quorum; decide) (by unfold quorum; decide)\n  exact k.elim (fun v hv => by have a := hv.2.1; have b := hv.2.2; simp only [a] at b; exact absurd b (by decide))"))
-  ("raft-19-duplicate-voter" "lib/acr_raft_store.aln" "((fx= (car vs) id) (rev-i64-onto pre vs))" "((fx= (car vs) id) (rev-i64-onto pre (cons id vs)))"
+  ("raft-19-duplicate-voter" "lib/acr_mods/acr_raft_store.aln" "((fx= (car vs) id) (rev-i64-onto pre vs))" "((fx= (car vs) id) (rev-i64-onto pre (cons id vs)))"
     ("voters_add_exact" "!have k : voterVal [1, 1] = voterVal [1] := h [1] 1 9 fixOne (fx 1 (by decide)) (by decide)\n  exact absurd (voterInj k) (by decide)")
     ("voters_add_members" "!have k := (h [1] [1, 1] 1 9 fixOne (fx 1 (by decide)) (by decide) (by decide) rfl).1\n  exact absurd k (by decide)"))
-  ("raft-20-keep-removed" "lib/acr_raft_store.aln" "(rev-i64-onto pre (cdr vs))" "(rev-i64-onto pre vs)"
+  ("raft-20-keep-removed" "lib/acr_mods/acr_raft_store.aln" "(rev-i64-onto pre (cdr vs))" "(rev-i64-onto pre vs)"
     ("voters_rem_exact" "!have k : voterVal [1] = voterVal [] := h [1] 1 9 fixOne (fx 1 (by decide)) (by decide)\n  exact absurd (voterInj k) (by decide)")
     ("voters_rem_members" "!have k := ((h [1] [1] 1 9 fixOne (fx 1 (by decide)) (by decide) (by decide) rfl).2 1).1 (List.Mem.head _)\n  exact k.1 rfl"))
-  ("raft-21-add-drops-voters" "lib/acr_raft_store.aln" "(t (voters-add-go (cdr vs) id (cons (car vs) pre)))" "(t (voters-add-go (cdr vs) id pre))"
+  ("raft-21-add-drops-voters" "lib/acr_mods/acr_raft_store.aln" "(t (voters-add-go (cdr vs) id (cons (car vs) pre)))" "(t (voters-add-go (cdr vs) id pre))"
     ("add_voter_quorums_intersect" "!have k := h [1, 2, 3] [4] 4 12 (fun v => !(v == 4)) (fun v => v == 4) fixThree (fx 4 (by decide)) (by decide) (by decide) rfl (by unfold quorum; decide) (by unfold quorum; decide)\n  exact k.elim (fun v hv => by have a := hv.2.2; have b := hv.2.1; simp only [a] at b; exact absurd b (by decide))"))
-  ("raft-22-remove-drops-voters" "lib/acr_raft_store.aln" "(t (voters-rem-go (cdr vs) id (cons (car vs) pre)))" "(t (voters-rem-go (cdr vs) id pre))"
+  ("raft-22-remove-drops-voters" "lib/acr_mods/acr_raft_store.aln" "(t (voters-rem-go (cdr vs) id (cons (car vs) pre)))" "(t (voters-rem-go (cdr vs) id pre))"
     ("remove_voter_quorums_intersect" "!have k := h [1, 2, 3] [3] 2 12 (fun v => !(v == 3)) (fun v => v == 3) fixThree (fx 2 (by decide)) (by decide) (by decide) rfl (by unfold quorum; decide) (by unfold quorum; decide)\n  exact k.elim (fun v hv => by have a := hv.2.2; have b := hv.2.1; simp only [a] at b; exact absurd b (by decide))"))
   ("raft-23-skip-committed-conflict" "lib/acr_raft_wire.aln" "((or (fx= i snap) (fx<= i commit)) 0)" "((or (fx= i snap) (fx<= i commit)) 1)"
     ("merge_verdict_exact" "(h 2 5 2 5 1 0 3 3 4 (fx _ (by decide)) (by decide)).1"))
@@ -87,7 +87,7 @@ theorem voterInj {a b : List Int64} (h : voterVal a = voterVal b) : a = b :=
     ("merge_verdict_exact" "(h 2 5 2 5 1 0 3 1 4 (fx _ (by decide)) (by decide)).1"))
   ("raft-25-skip-append" "lib/acr_raft_wire.aln" "((and (fx> i snap) (fx= i (fx+ last 1))) 3)" "((and (fx> i snap) (fx= i (fx+ last 1))) 1)"
     ("merge_verdict_exact" "(h 4 5 4 5 1 0 3 1 0 (fx _ (by decide)) (by decide)).1"))
-  ("raft-26-miss-voter" "lib/acr_raft_store.aln" "((fx= (car vs) id) t)" "((fx> (car vs) id) t)"
+  ("raft-26-miss-voter" "lib/acr_mods/acr_raft_store.aln" "((fx= (car vs) id) t)" "((fx> (car vs) id) t)"
     ("voters_has_iff" "!have k := (h [1] 1 9 fixOne (fx 1 (by decide)) (by decide)).2 (List.Mem.head _)\n  exact absurd k (by decide)"))
   ("raft-30-grant-refused-vote" "lib/acr_raft_wire.aln" "my-last-term my-last-index)) 2)\n      (t 1)))" "my-last-term my-last-index)) 2)\n      (t 3)))"
     ("vote_verdict_exact" "(h 5 0 0 0 1 5 0 0 true).2.2.2.2"))
