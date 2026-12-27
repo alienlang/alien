@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_air_m4b_gen_templates.aln -- Regenerate or check the air-m4b x86-64 runtime template shards
-;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_air_m4b_gen_templates.aln [--check] [--live-out PATH]
+;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_air_m4b_gen_templates.aln [--check] [--live-out PATH] [--self-test]
 ;;; Builds the current compiler source with every generated shard table stubbed out (so the live backend compiles
 ;;; every runtime routine), appends tests/air_m4b_gen_templates.aln, and asks the result for fresh generated regions,
 ;;; one per portable runtime source module. Each region lives between exactly one BEGIN and one END marker line of
@@ -46,7 +46,8 @@
 (def cli-specs ()
   (list
     (list "check" 'flag nil nil "Fail if any committed shard is stale; write nothing")
-    (list "live-out" 'str nil nil "Also keep the live-path compiler built for generation at this path")))
+    (list "live-out" 'str nil nil "Also keep the live-path compiler built for generation at this path")
+    (list "self-test" 'flag nil nil "Run unit checks for host selection and Darwin fail-closed guards")))
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
@@ -100,25 +101,52 @@
     ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-apple-darwin")
     (t nil)))
 
+;; Format command stdout and stderr cleanly into one diagnostic string.
+(def cmd-output (r)
+  (s/rstrip-nl (cat (at r 1) (at r 2))))
+
 ;; Detect the host target used to compile and execute the live template generator.
 (def detect-host-target () (!exec)
-  (let* ((us (sh/exec-cmd (list "uname" "-s") ""))
-         (um (sh/exec-cmd (list "uname" "-m") ""))
-         (os (if (fx= (at us 0) 0) (s/trim (at us 1)) ""))
-         (arch (if (fx= (at um 0) 0) (s/trim (at um 1)) ""))
-         (tgt (host-gen-target os arch)))
-    (if (null tgt) (cons nil (cat "unsupported host for template generator: " os " " arch)) (cons t tgt))))
+  (let ((us (sh/exec-cmd (list "uname" "-s") ""))
+        (um (sh/exec-cmd (list "uname" "-m") "")))
+    (cond
+      ((not (fx= (at us 0) 0)) (cons nil (cat "uname -s failed: " (cmd-output us))))
+      ((not (fx= (at um 0) 0)) (cons nil (cat "uname -m failed: " (cmd-output um))))
+      (t (let* ((os (s/trim (at us 1)))
+                (arch (s/trim (at um 1)))
+                (tgt (host-gen-target os arch)))
+           (if (null tgt) (cons nil (cat "unsupported host for template generator: " os " " arch)) (cons t tgt)))))))
+
+;; Return t when --live-out is supported on the given host generator target.
+(def live-out-allowed-p (host live-out)
+  (or (null live-out) (not (equal host "aarch64-apple-darwin"))))
+
+;; Reject empty or multi-token compiler values before lookup so sh/exec-cmd never splits or mis-resolves them.
+(def resolve-cc-value (raw) (!fs-ro !exec)
+  (cond
+    ((fx= (len raw) 0) (cons nil "DARWIN_CC/CC is empty"))
+    ((or (not (fx= (string-find raw " " 0) -1)) (not (fx= (string-find raw "\t" 0) -1)))
+     (cons nil (cat "multi-token DARWIN_CC/CC unsupported: " raw)))
+    ((not (fx= (string-find raw "/" 0) -1))
+     (if (sh/exec-p raw) (cons t raw) (cons nil (cat "compiler not executable: " raw))))
+    (t (let ((w (sh/which raw)))
+         (if (stringp w) (cons t w) (cons nil (cat "compiler not found in PATH: " raw)))))))
+
+;; Resolve the Darwin C linker driver, preferring DARWIN_CC over CC (matching Makefile).
+(def resolve-darwin-cc () (!fs-ro !exec)
+  (resolve-cc-value (env-nonempty "DARWIN_CC" (env-nonempty "CC" "cc"))))
 
 ;; Minimal Mach-O CLI entrypoint for the Darwin live generator; supports only xa-air-m4b-gen-templates-to.
 (def darwin-live-main-src ()
   (cat
-    "(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)\n"
+    "(def xa-cli-main () -> i64 (!io !fs !try)\n"
     "  (let ((av (cdr (sys-argv))))\n"
     "    (cond\n"
     "      ((and (fx= (len av) 4)\n"
     "            (equal (nth 0 av) \"--call\")\n"
     "            (equal (nth 1 av) \"xa-air-m4b-gen-templates-to\")\n"
-    "            (equal (nth 2 av) \"--args\"))\n"
+    "            (equal (nth 2 av) \"--args\")\n"
+    "            (fx> (len (nth 3 av)) 0))\n"
     "       (let ((xs (parse-lisp (nth 3 av))))\n"
     "         (if (and (pairp xs) (null (cdr xs)) (pairp (car xs))\n"
     "                  (stringp (car (car xs))) (null (cdr (car xs))))\n"
@@ -126,34 +154,35 @@
     "           (progn (print-err \"ERROR: invalid --args for xa-air-m4b-gen-templates-to\") 2))))\n"
     "      (t (progn (print-err \"ERROR: Darwin live generator supports only xa-air-m4b-gen-templates-to\") 2)))))\n"))
 
-;; Compile and link the live template generator natively on Darwin arm64 Mach-O.
-(def build-live-darwin (comp src tmp out) (!fs !exec)
-  (let* ((main-src (sh/path-join tmp "live_main.aln"))
-         (manifest (sh/path-join tmp "live.manifest"))
-         (obj (sh/path-join tmp "live.o"))
-         (minos (env-nonempty "MACOS_MINOS" "14.0"))
-         (cc (env-nonempty "CC" "cc"))
-         (_w1 (write-file main-src (darwin-live-main-src)))
-         (_w2 (write-file manifest (cat src "\n" main-src "\n")))
-         (c (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--"
-                               "--target" "aarch64-apple-darwin" "--minos" minos
-                               "--aln-manifest" manifest "--out-obj" obj) "")))
-    (if (not (fx= (at c 0) 0))
-      c
-      (sh/exec-cmd (list cc "-arch" "arm64" (cat "-mmacosx-version-min=" minos)
-                         obj "-o" out "-lpthread" "-lm") ""))))
+;; Compile and link the live template generator natively on Darwin arm64 Mach-O from one combined source file.
+(def build-live-darwin (comp src tmp out) (!fs !fs-ro !exec)
+  (let ((cc-r (resolve-darwin-cc)))
+    (if (not (car cc-r))
+      (vec 2 "" (cdr cc-r))
+      (let* ((obj (sh/path-join tmp "live.o"))
+             (minos (env-nonempty "MACOS_MINOS" "14.0"))
+             (c (sh/exec-cmd (list comp "--call" "xa-compile-air-obj-cli" "--"
+                                   "--target" "aarch64-apple-darwin" "--minos" minos
+                                   "--file" src "--out-obj" obj) "")))
+        (if (not (fx= (at c 0) 0))
+          (vec (at c 0) "" (cat "compile: " (cmd-output c)))
+          (let ((l (sh/exec-cmd (list (cdr cc-r) "-arch" "arm64" (cat "-mmacosx-version-min=" minos)
+                                      obj "-o" out "-lpthread" "-lm") "")))
+            (if (fx= (at l 0) 0) l (vec (at l 0) "" (cat "link: " (cmd-output l))))))))))
 
-;; Build the live compiler at out for the current host from the stubbed source plus the generator.
-(def build-live (comp stubbed tmp out) (!fs !exec)
+;; Build the live compiler at out for host from the stubbed source plus the generator.
+(def build-live (comp host stubbed tmp out) (!fs !fs-ro !exec)
   (let ((src (sh/path-join tmp "live.aln"))
-        (host (detect-host-target)))
-    (if (not (car host))
-      (vec 2 "" (cdr host))
-      (progn
-        (write-file src (bytes-concat (list stubbed "\n" (read-file (gen-source)))))
-        (if (equal (cdr host) "aarch64-apple-darwin")
-          (build-live-darwin comp src tmp out)
-          (tk/compile-aln comp (cdr host) nil src out))))))
+        (darwin-p (equal host "aarch64-apple-darwin")))
+    (progn
+      (write-file src
+        (if darwin-p
+          (bytes-concat (list stubbed "\n" (read-file (gen-source)) "\n" (darwin-live-main-src)))
+          (bytes-concat (list stubbed "\n" (read-file (gen-source))))))
+      (if darwin-p
+        (build-live-darwin comp src tmp out)
+        (let ((r (tk/compile-aln comp host nil src out)))
+          (if (fx= (at r 0) 0) r (vec (at r 0) "" (cat "compile: " (cmd-output r)))))))))
 
 ;; Read one generated shard region and check that it holds nothing outside its markers.
 ;; Returns (t . region) or (nil . message).
@@ -267,10 +296,36 @@
                      (str bytes) " B total); run make assemble"))
          0)))))
 
+;; Run unit checks for host-gen-target, Darwin --live-out gating, and compiler-token validation.
+(def self-test () (!io !fs-ro !exec)
+  (let ((host-ok (and (equal (host-gen-target "Linux" "x86_64") "x86-64")
+                      (equal (host-gen-target "Linux" "aarch64") "aarch64")
+                      (equal (host-gen-target "Linux" "arm64") "aarch64")
+                      (equal (host-gen-target "Darwin" "arm64") "aarch64-apple-darwin")
+                      (equal (host-gen-target "Darwin" "aarch64") "aarch64-apple-darwin")
+                      (null (host-gen-target "Darwin" "x86_64"))
+                      (null (host-gen-target "Linux" "riscv64"))
+                      (null (host-gen-target "" ""))))
+        (live-ok (and (live-out-allowed-p "x86-64" "/tmp/live")
+                      (live-out-allowed-p "aarch64" "/tmp/live")
+                      (live-out-allowed-p "aarch64-apple-darwin" nil)
+                      (not (live-out-allowed-p "aarch64-apple-darwin" "/tmp/live"))))
+        (cc-ok (and (not (car (resolve-cc-value "")))
+                    (not (car (resolve-cc-value "clang -arch arm64")))
+                    (not (car (resolve-cc-value "/nonexistent/alien-cc-probe")))
+                    (car (resolve-cc-value "sh")))))
+    (if (and host-ok live-ok cc-ok)
+      (progn (print "[PASS] run_air_m4b_gen_templates self-test (16 cases)") 0)
+      (progn (print "FAIL: run_air_m4b_gen_templates self-test") 1))))
+
 ;; Validate inputs, generate the regions in a private temp dir, then check or rewrite the shard modules.
 (def run (comp check-p live-out) (!io !fs-ro !fs !exec !try)
-  (let ((asm (tk/check-assembled ".")))
+  (let ((asm (tk/check-assembled "."))
+        (host (detect-host-target)))
     (cond
+      ((not (car host)) (progn (print (cat "FAIL: " (cdr host))) 1))
+      ((not (live-out-allowed-p (cdr host) live-out))
+       (progn (print "FAIL: --live-out is unsupported on Darwin arm64 (generator supports only xa-air-m4b-gen-templates-to)") 1))
       ((not (sh/exec-p comp)) (progn (print (cat "FAIL: missing compiler " comp " (run make compiler)")) 1))
       ((not (car asm)) (progn (print (cat "FAIL: " (cdr asm) " (run make assemble)")) 1))
       ((not (and (sh/file-p (tmpl-module)) (sh/file-p (gen-source))))
@@ -286,8 +341,10 @@
               (if (null tmp)
                 (progn (print "FAIL: could not create a temporary directory") 1)
                 (let* ((live (sh/path-join tmp "m4b-live-compiler"))
-                       (built (build-live comp (cdr stubbed) tmp live))
-                       (gen (if (fx= (at built 0) 0) (generate live tmp) (cons nil (cat "live compiler build failed: " (at built 2)))))
+                       (built (build-live comp (cdr host) (cdr stubbed) tmp live))
+                       (gen (if (fx= (at built 0) 0)
+                              (generate live tmp)
+                              (cons nil (cat "live compiler build failed: " (cmd-output built)))))
                        (kept (or (null live-out) (not (car gen)) (sh/cp-file live live-out)))
                        (rc (cond
                              ((not (car gen)) (progn (print (cat "FAIL: " (cdr gen))) 1))
@@ -316,4 +373,5 @@
            (progn
              (print-err "ERROR: unexpected positional arguments")
              2))
+          ((get opts "self-test") (self-test))
           (t (run (env-nonempty "COMPILER" "build/alien-compiler") (get opts "check") (get opts "live-out"))))))))
