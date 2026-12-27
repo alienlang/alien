@@ -10,6 +10,7 @@
 ;;;     HelloRetryRequest and client authentication.
 ;;;   - lib/acr_tls.aln (client and server, over loopback sockets): also PSK resumption, where Certificate and
 ;;;     CertificateVerify are refused. Each case is repeated with only the message's first byte.
+;;;   - lib/acr_grpc_tls.aln (the split reader and writer of HTTP/2 over TLS): every message and record after the handshake.
 ;;;   - lib/acr_quic_tx.aln (dispatch of lib/acr_quic.aln, client and server): all types in all packet number spaces.
 ;;;   - lib/acr_quic_sansio_core.aln (client).
 ;;; Also: messages that straddle a key change, application data before completion, post-handshake messages sent early, and the
@@ -29,6 +30,8 @@
 (import result :as r)
 (import sh :as sh)
 (import crypto :as c)
+(import acr_grpc_tls :as gt)
+(import acr_h2 :as h2)
 (import acr_net :as net)
 (import acr_tls :as tls)
 (import acr_tls_crypto :as tc)
@@ -781,12 +784,40 @@
   (let ((ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
     (cond ((not refused) "not refused") ((fx< ms 200) "no wait") ((fx< ms 800) "on time") (t (cat "took " (str ms) " ms")))))
 
+;; Read once through the split transport of lib/acr_grpc_tls.aln and close it. act 5: under a 300 ms timeout with a full
+;; send buffer. 6: without a timeout, while the writer is blocked in a write of its own that has none either. 7: the same
+;; under a 10 s timeout. 8: nothing in the way, so that the reader must not wait for the time an alert may take.
+(def- split-read ((conn tls/TLSConnection) (act i64)) -> str (!io !actors !try)
+  (let ((fd (match conn ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd))))
+    (if (fx= act 5) (fill-out fd 65536) nil)
+    (let* (((me (pid h2/H2TransportReply)) (self)) (tr (car (need (gt/tls-split conn) "split"))) (_w (gt/tr-watch tr)))
+      (match tr
+        ((h2/H2ActorTransport reader writer)
+         (progn
+           (if (not (or (fx= act 6) (fx= act 7))) nil
+             (progn (send writer (h2/H2TrWrite me (tc/zero-bytes 33554432) -1))
+                    (recv-match ((list 'pause) nil) ((:after 300) nil))))
+           (let ((t0 (net/acr-monotonic-ns)))
+             (send reader (h2/H2TrRead me 100 (cond ((fx= act 5) 300) ((fx= act 6) -1) (t 10000))))
+             (let* ((d (recv-match ((h2/H2TrReadRes _ got) got) ((:after 20000) "no answer")))
+                    (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+               (gt/tr-close tr)
+               (cond
+                 ((fx= act 5) (timed-refusal (null d) t0))
+                 ((fx= act 8) (if (and (null d) (fx< ms 800)) "on time" (cat "took " (str ms) " ms")))
+                 ((fx> act 5) (if (and (null d) (fx> ms 800) (fx< ms 5000)) "on time" (cat "took " (str ms) " ms")))
+                 ((null d) "read failed")
+                 ((equal d "") "eof")
+                 (t (cat "read " d)))))))
+        (_ "no actors")))))
+
 ;; Classify the reads of a connected endpoint and close it. act 0: one read. 1: one read by the reader half of a duplex
 ;; split. 2: two reads and then a write, since close_notify ends only the read side. 3: one read under a 300 ms
-;; timeout with a full send buffer.
-(def- first-read ((conn (? tls/TLSConnection)) (act i64)) -> Report !io
+;; timeout with a full send buffer. 4 to 8: one read through split-read.
+(def- first-read ((conn (? tls/TLSConnection)) (act i64)) -> Report (!io !actors !try)
   (cond
     ((null conn) (make-report "refused" ""))
+    ((fx>= act 4) (make-report (split-read conn act) ""))
     ((fx= act 1)
      (let ((halves (tls/acr-tls-handoff-duplex conn)))
        (if (null halves) (make-report "no split" "")
@@ -878,21 +909,20 @@
            (t (cat "no orderly close after alert " (str (byte pt 1))))))))))
 
 ;; True when fate f is a proper refusal of the given kind. 'order must carry the unexpected_message alert (10). 'content may
-;; be a bare close or any alert but that one. 'clear, a record without the protection due, may be a bare close or that one.
+;; be a bare close or any alert but that one.
 ;; 'silent allows no alert: after a peer's alert, for a record that does not authenticate, and from a duplex reader.
 (def- refusal-ok ((f str) (kind sym)) -> bool
   (cond
     ((eq kind 'order) (equal f "alert 10"))
     ((equal f "closed") t)
     ((eq kind 'content) (and (fx= (string-find f "alert " 0) 0) (not (equal f "alert 10"))))
-    ((eq kind 'clear) (equal f "alert 10"))
     (t nil)))
 
 ;; Root certificate as PEM.
 (def- root-pem ((k Pki)) -> str (must (x509/x509-cert-to-pem (pki-root k)) "pem"))
 
 ;; Start the endpoint under test in its own actor: a CA-verifying X25519 client with a certificate, or a server.
-(def- ep-spawn ((e Ep) (parent (pid Report))) -> bool (!io !fs-ro !actors)
+(def- ep-spawn ((e Ep) (parent (pid Report))) -> bool (!io !fs-ro !actors !try)
   (let* ((k (ep-pki e)) (kind (ep-kind e)) (lfd (ep-lfd e)) (port (ep-port e)) (act (ep-act e))
          (base (map 'groups "x25519" 'cipher-pref "aes128gcm" 'timeout-ms "20000")))
     (if (ep-srv e)
@@ -958,7 +988,7 @@
       (t (progn (raw-send fd (plain 22 ch)) (open-flight fd ch ""))))))
 
 ;; Start the endpoint under test and bring it to its first stage.
-(def- ep-open ((e Ep)) -> Raw (!io !fs-ro !actors)
+(def- ep-open ((e Ep)) -> Raw (!io !fs-ro !actors !try)
   (progn (ep-spawn e (self)) (if (ep-srv e) (open-server e) (open-client e))))
 
 ;; Our handshake traffic secret, "" before there is one.
@@ -999,7 +1029,7 @@
   (let ((sec (our-secret e r1))) (if (equal sec "") (plain 22 m) (seal sec (raw-seq r1) 22 m))))
 
 ;; At stage s, one message of type typ, whole or only its first byte.
-(def- tcp-case ((e Ep) (s Stage) (typ i64) (whole bool)) -> i64 (!io !fs-ro !actors)
+(def- tcp-case ((e Ep) (s Stage) (typ i64) (whole bool)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s))) (sec (our-secret e r1))
          (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (if (equal sec "") (sha256 "x") sec) typ)))
     ;; An empty client Certificate comes at the right place; a server may refuse it because it requires one.
@@ -1008,7 +1038,7 @@
 
 ;; At one stage, every type that is not allowed: a whole valid message, then on a new connection only its first byte,
 ;; which an order check refuses without waiting for content that it could judge instead.
-(def- tcp-sweep ((e Ep) (s Stage) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors)
+(def- tcp-sweep ((e Ep) (s Stage) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors !try)
   (cond
     ((null ts) n)
     ((or (member (car ts) (stage-allowed s)) (and (fx= (car ts) (hrr-type)) (member 2 (stage-allowed s))))
@@ -1017,8 +1047,9 @@
 
 ;; Records, not messages, that no stage of a handshake allows, by the refusal due. After RFC 8446 Section 5, a
 ;; ChangeCipherSpec with another value or under protection is 'order, and so are content of another type, an empty handshake
-;; or alert record and content that is all padding (Sections 5.1 and 5.4). A record that does not authenticate is 'silent,
-;; whether or not it holds the right message m.
+;; or alert record and content that is all padding (Sections 5.1 and 5.4). So is a record whose header is already wrong: an
+;; unknown type, a ChangeCipherSpec that is not one byte long, or the right message m without protection. An alert without
+;; protection, and a record that does not authenticate, whatever it holds, or is too short to, are 'silent.
 (def- odd-records ((sec str) (seq i64) (m str)) -> (list (pair str (pair sym str)))
   (list (cons "ChangeCipherSpec of value 2" (cons 'order (plain 20 (bytes-byte 2))))
         (cons "protected ChangeCipherSpec" (cons 'order (seal sec seq 20 (bytes-byte 1))))
@@ -1026,6 +1057,14 @@
         (cons "empty handshake record" (cons 'order (seal sec seq 22 "")))
         (cons "empty alert record" (cons 'order (seal sec seq 21 "")))
         (cons "all-padding record" (cons 'order (seal sec seq 0 (tc/zero-bytes 7))))
+        (cons "record of type 99" (cons 'order (plain 99 "x")))
+        (cons "empty ChangeCipherSpec" (cons 'order (plain 20 "")))
+        (cons "two-byte ChangeCipherSpec" (cons 'order (plain 20 (tc/bytes-u16-be 257))))
+        (cons "right message in the clear" (cons 'order (plain 22 m)))
+        (cons "alert in the clear" (cons 'silent (plain 21 (our-alert nil))))
+        (cons "right message under version 3.1"
+              (cons 'silent (let ((r (seal sec seq 22 m))) (cat (sub r 0 2) (bytes-byte 1) (sub r 3 (len r))))))
+        (cons "application data record of 16 bytes" (cons 'silent (plain 23 (tc/zero-bytes 16))))
         (cons "right message with a bad tag" (cons 'silent (corrupt (seal sec seq 22 m))))
         (cons "wrong message with a bad tag" (cons 'silent (corrupt (seal sec seq 22 (retype m 99)))))
         (cons "all-padding record with a bad tag" (cons 'silent (corrupt (seal sec seq 0 (tc/zero-bytes 7)))))))
@@ -1036,7 +1075,7 @@
 
 ;; Every odd record at stage s, from the i-th on, and last a second ChangeCipherSpec in a row: one before each message is
 ;; dropped (tcp-ccs), more are not.
-(def- tcp-odd ((e Ep) (s Stage) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
+(def- tcp-odd ((e Ep) (s Stage) (i i64) (n i64)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s)))
          (all (append (odd-records (our-secret e r1) (raw-seq r1) (next-msg e r1 s))
                       (list (cons "two ChangeCipherSpecs in a row" (cons 'order (cat (our-ccs) (our-ccs)))))))
@@ -1046,7 +1085,7 @@
 
 ;; Every stage of one kind of connection: each wrong message, each odd record, and an application data record under the
 ;; handshake keys whose content is the message that would be right.
-(def- tcp-stages ((e Ep) (ss (list Stage)) (n i64)) -> i64 (!io !fs-ro !actors)
+(def- tcp-stages ((e Ep) (ss (list Stage)) (n i64)) -> i64 (!io !fs-ro !actors !try)
   (if (null ss) n
     (let* ((s (car ss)) (r0 (ep-open e)) (r1 (raw-script e r0 (stage-prefix s)))
            (data (refuse r1 (seal (our-secret e r1) (raw-seq r1) 23 (next-msg e r1 s)) (hs-rx e (raw-tr r0) r1) 'order
@@ -1062,7 +1101,7 @@
     (make-live r1 (get ak (if (ep-srv e) 'c-ap 's-ap)) (get ak (if (ep-srv e) 's-ap 'c-ap)))))
 
 ;; Finish the handshake with messages ts.
-(def- ep-ready ((e Ep) (ts (list i64))) -> Live (!io !fs-ro !actors)
+(def- ep-ready ((e Ep) (ts (list i64))) -> Live (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts))) (live-of e r1 (if (ep-srv e) (raw-tr r0) (raw-tr r1)))))
 
 ;; Read what a finished endpoint sends unasked, its Finished or a ticket; the record after it is protected as returned.
@@ -1074,7 +1113,7 @@
       (t (make-rx (live-theirs v) 0)))))
 
 ;; A finished endpoint must refuse buf as kind says, its read giving no data.
-(def- read-refused ((e Ep) (v Live) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+(def- read-refused ((e Ep) (v Live) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let ((rx (ep-settle e v)) (fd (raw-fd (live-raw v))))
     (raw-send fd buf)
     (let ((f (fate fd rx)))
@@ -1083,11 +1122,11 @@
       (let ((got (report-what (await what)))) (ran (equal got "read failed") (cat what ": " got))))))
 
 ;; After the handshake, message m is refused.
-(def- tcp-after ((e Ep) (flight (list i64)) (m str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-after ((e Ep) (flight (list i64)) (m str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let ((v (ep-ready e flight))) (read-refused e v (seal (live-ours v) 0 22 m) kind what)))
 
 ;; Every type but the allowed ones, with its own body and with a valid KeyUpdate body.
-(def- tcp-ready ((e Ep) (flight (list i64)) (allowed (list i64)) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ready ((e Ep) (flight (list i64)) (allowed (list i64)) (ts (list i64)) (n i64)) -> i64 (!io !fs-ro !actors !try)
   (cond
     ((null ts) n)
     ((member (car ts) allowed) (tcp-ready e flight allowed (cdr ts) n))
@@ -1100,7 +1139,7 @@
 
 ;; Every odd record after the handshake, from the i-th on, and last a ChangeCipherSpec of the right value, which RFC 8446
 ;; Section 5 allows only before the peer's Finished.
-(def- tcp-ready-odd ((e Ep) (flight (list i64)) (i i64) (n i64)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ready-odd ((e Ep) (flight (list i64)) (i i64) (n i64)) -> i64 (!io !fs-ro !actors !try)
   (let* ((v (ep-ready e flight))
          (all (append (odd-records (live-ours v) 0 (hs-frame 24 (bytes-byte 0)))
                       (list (cons "ChangeCipherSpec" (cons 'order (plain 20 (bytes-byte 1)))))))
@@ -1114,21 +1153,21 @@
 
 ;; A fatal alert from us during the handshake after messages ts, alone or (typ > 0) between two fragments of the message of
 ;; type typ, ends the connection and is never answered.
-(def- tcp-alert ((e Ep) (ts (list i64)) (typ i64) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-alert ((e Ep) (ts (list i64)) (typ i64) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)) (sec (our-secret e r1)) (q (raw-seq r1)) (cut (fx> typ 0))
          (part (if cut (seal sec q 22 (sub (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) sec typ) 0 9)) "")))
     (refuse r1 (if (equal sec "") (plain 21 (our-alert nil)) (cat part (seal sec (if cut (fx+ q 1) q) 21 (our-alert nil))))
       (hs-rx e (raw-tr r0) r1) 'silent what)))
 
 ;; The same after the handshake, for a fatal alert, or a close_notify inside a message.
-(def- tcp-late-alert ((e Ep) (flight (list i64)) (typ i64) (close bool) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-late-alert ((e Ep) (flight (list i64)) (typ i64) (close bool) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((v (ep-ready e flight)) (sec (live-ours v)) (cut (fx> typ 0))
          (part (if cut (seal sec 0 22 (sub (msg-of (ep-pki e) (ep-srv e) "" "" typ) 0 3)) "")))
     (read-refused e v (cat part (seal sec (if cut 1 0) 21 (our-alert close))) 'silent what)))
 
 ;; Application data between two fragments of a message (RFC 8446 Section 5.1), cut inside the header and in the body: the
 ;; message of type typ, right after ts or, with done, after the handshake.
-(def- tcp-interleave ((e Ep) (ts (list i64)) (typ i64) (done bool) (cut i64) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-interleave ((e Ep) (ts (list i64)) (typ i64) (done bool) (cut i64) (what str)) -> i64 (!io !fs-ro !actors !try)
   (if done
     (let* ((v (ep-ready e ts)) (sec (live-ours v)) (m (msg-of (ep-pki e) (ep-srv e) "" "" typ)))
       (read-refused e v (cat (seal sec 0 22 (sub m 0 cut)) (seal sec 1 23 "hello")) 'order what))
@@ -1140,7 +1179,7 @@
 ;; An endpoint whose send buffer is full refuses a message of an unknown type within its own 300 ms timeout: a client in
 ;; its first read, or (srv) a server in its handshake. A busy machine may delay one attempt, so any of tries may show it;
 ;; an alert write that ignores the timeout takes a second every time.
-(def- tcp-full ((e Ep) (srv bool) (tries i64) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-full ((e Ep) (srv bool) (act i64) (tries i64) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((me (self)) (k (ep-pki e)) (lfd (ep-lfd e))
          (cfg (need (tls/acr-tls-server-cfg-opts (car (pki-chain k)) (pki-seed k) (map)) "server profile"))
          (fd (if srv (need (net/acr-tcp-connect-opt "127.0.0.1" (ep-port e) 10000) "connection") -1)))
@@ -1150,17 +1189,17 @@
                       (t0 (net/acr-monotonic-ns)) (conn (tls/acr-tls-accept-fd-opts sfd cfg 300)))
                  (send me (make-report (timed-refusal (null conn) t0) "")))) nil)
       nil)
-    (let* ((v (if srv nil (ep-ready (ep-doing e 3) (list 8 11 15 20)))) (m (hs-frame 99 ""))
+    (let* ((v (if srv nil (ep-ready (ep-doing e act) (list 8 11 15 20)))) (m (hs-frame 99 ""))
            (pfd (if (null v) fd (raw-fd (live-raw v)))))
       (raw-send pfd (if (null v) (plain 22 m) (seal (live-ours v) 0 22 m)))
       (let ((got (report-what (await what))))
         (net/acr-tcp-close pfd)
         (if (or (equal got "on time") (fx<= tries 1)) (ran (equal got "on time") (cat what ": " got))
-          (tcp-full e srv (fx- tries 1) what))))))
+          (tcp-full e srv act (fx- tries 1) what))))))
 
 ;; An endpoint that reads twice and then writes: it must report the reads as want and its write must arrive. After
 ;; close_notify it says so again and ignores the misplaced message that follows, without an alert; after data it reads on.
-(def- tcp-twice ((e Ep) (flight (list i64)) (eof bool) (want str) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-twice ((e Ep) (flight (list i64)) (eof bool) (want str) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((v (ep-ready (ep-doing e 2) flight)) (rx (ep-settle e v)) (fd (raw-fd (live-raw v))) (sec (live-ours v)))
     (raw-send fd (if eof (cat (seal sec 0 21 (our-alert t)) (seal sec 1 22 (hs-frame 99 "")))
                    (cat (seal sec 0 23 "one") (seal sec 1 23 "two"))))
@@ -1171,12 +1210,12 @@
 
 ;; A ChangeCipherSpec of the right value between two fragments of the message of type typ that is right after ts, cut inside
 ;; the header or in the body: it may come only between messages.
-(def- tcp-ccs-inside ((e Ep) (ts (list i64)) (typ i64) (cut i64) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ccs-inside ((e Ep) (ts (list i64)) (typ i64) (cut i64) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)) (m (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) typ)))
     (refuse r1 (cat (raw-hs e r1 (sub m 0 cut)) (our-ccs)) (hs-rx e (raw-tr r0) r1) 'order what)))
 
 ;; The same when Certificate starts in the record that completes EncryptedExtensions, cut after three bytes.
-(def- tcp-ccs-after-start ((e Ep) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ccs-after-start ((e Ep) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r1 (ep-open e)) (k (ep-pki e)) (ee (msg-of k nil "" "" 8)) (cert (msg-of k nil "" "" 11)))
     (refuse r1 (cat (raw-hs e r1 (cat ee (sub cert 0 3))) (our-ccs)) (hs-rx e (raw-tr r1) r1) 'order what)))
 
@@ -1192,7 +1231,7 @@
 
 ;; A ChangeCipherSpec before each of our messages after the first ClientHello is dropped, and the handshake completes: RFC
 ;; 8446 Section 5 lets a peer send it at any time up to its Finished.
-(def- tcp-ccs ((e Ep) (ts (list i64)) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ccs ((e Ep) (ts (list i64)) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open (if (ep-srv e) e (ep-as e 0)))) (fd (raw-fd r0)) (sh (msg-of (ep-pki e) nil "" "" 2)))
     (if (ep-srv e) nil (raw-try fd (cat (our-ccs) (plain 22 sh))))
     (let* ((r1 (if (ep-srv e) r0 (raw-keys fd (cat (raw-tr r0) sh) (cli-share (raw-tr r0)) "")))
@@ -1212,7 +1251,7 @@
 
 ;; Control: finish a handshake with ts, send any ticket (server role), a KeyUpdate and "hello" under the new key, and
 ;; require the endpoint to read it. Returns the resumption master secret and the endpoint's report.
-(def- tcp-good ((e Ep) (ts (list i64)) (want (list i64)) (what str)) -> (tuple str Report str) (!io !fs-ro !actors)
+(def- tcp-good ((e Ep) (ts (list i64)) (want (list i64)) (what str)) -> (tuple str Report str) (!io !fs-ro !actors !try)
   (let* ((v (ep-ready e ts)) (r1 (live-raw v)) (sec (live-ours v)) (fd (raw-fd r1)) (k (ep-pki e)) (srv (ep-srv e))
          (theirs (if srv nil (raw-flight fd (get (raw-hk r1) 'c-hs) 0 (len want) nil)))
          (tr (cat (raw-tr r1) (bytes-concat theirs)))
@@ -1228,21 +1267,46 @@
       (vec rms got nst))))
 
 ;; One plaintext record the endpoint must refuse at its first stage.
-(def- tcp-first ((e Ep) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-first ((e Ep) (buf str) (kind sym) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let ((r0 (ep-open e))) (refuse r0 buf (hs-rx e (raw-tr r0) r0) kind what)))
 
+;; A server that gets bytes which are not TLS gives up while the client is still connected and silent, long before its 20 s
+;; timeout. It sends one alert and closes the socket. The end is not checked (whole nil) for input that it leaves partly
+;; unread, since closing then resets the connection.
+(def- tcp-not-tls ((e Ep) (buf str) (whole bool) (what str)) -> i64 (!io !fs-ro !actors !try)
+  (let* ((fd (raw-fd (ep-open e))) (t0 (net/acr-monotonic-ns)) (_w (raw-try fd buf)) (got (report-what (await what)))
+         (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) (f (if whole (fate fd (make-rx "" 0)) "alert 10")))
+    (net/acr-tcp-close fd)
+    (ran (and (equal got "refused") (fx< ms 5000) (equal f "alert 10")) (cat what ": " got " after " (str ms) " ms, " f))))
+
 ;; Finished with tail in the same record, after messages ts.
-(def- tcp-tail ((e Ep) (ts (list i64)) (tail str) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-tail ((e Ep) (ts (list i64)) (tail str) (what str)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (r1 (raw-script e r0 ts)))
     (refuse r1 (raw-hs e r1 (cat (msg-of (ep-pki e) (ep-srv e) (raw-tr r1) (our-secret e r1) 20) tail))
       (hs-rx e (raw-tr r0) r1) 'order what)))
 
 ;; After the handshake, a record with KeyUpdate and the start of message m, which would span the key change.
-(def- tcp-ku-split ((e Ep) (flight (list i64)) (m str) (what str)) -> i64 (!io !fs-ro !actors)
+(def- tcp-ku-split ((e Ep) (flight (list i64)) (m str) (what str)) -> i64 (!io !fs-ro !actors !try)
   (tcp-after e flight (cat (hs-frame 24 (bytes-byte 0)) (sub m 0 3)) 'order what))
 
+;; The split transport e (act 4) after the handshake: controls, every type but the allowed ones, every odd record, and
+;; what may not come inside or behind the message of type typ.
+(def- tcp-split ((e Ep) (flight (list i64)) (allowed (list i64)) (typ i64) (who str)) -> i64 (!io !fs-ro !actors !try)
+  (let ((m (msg-of (ep-pki e) (ep-srv e) "" "" typ)) (w (cat who ", split reader: ")))
+    (tcp-good e flight (if (ep-srv e) nil (list 20)) (cat w "KeyUpdate, then data"))
+    (total (list
+      (tcp-ready e flight allowed (known-types) 0)
+      (tcp-ready-odd e flight 0 0)
+      (tcp-late-alert e flight 0 nil (cat w "alert"))
+      (tcp-late-alert e flight typ nil (cat w "alert inside a message"))
+      (tcp-late-alert e flight typ t (cat w "close_notify inside a message"))
+      (tcp-interleave e flight typ t 3 (cat w "application data inside a message"))
+      (tcp-ku-split e flight m (cat w "message started before a KeyUpdate key change"))
+      (tcp-after e flight (hs-frame 24 "") 'content (cat w "KeyUpdate without a body"))
+      (tcp-after e flight (hs-frame 24 (bytes-byte 2)) 'content (cat w "KeyUpdate of value 2"))))))
+
 ;; Control for the retry stage: a second ClientHello with the share the server asked for completes the handshake.
-(def- tcp-retry ((e Ep)) -> i64 (!io !fs-ro !actors)
+(def- tcp-retry ((e Ep)) -> i64 (!io !fs-ro !actors !try)
   (let* ((r0 (ep-open e)) (fd (raw-fd r0)) (ch (msg-of (ep-pki e) t "" "" 1)) (_s (raw-send fd (plain 22 ch)))
          (r1 (open-flight fd (cat (raw-tr r0) ch) "")) (sec (our-secret e r1))
          (ak (tc/tls13-derive-app-secrets (get (raw-hk r1) 'hs-secret) (tc/tls-th 4865 (raw-tr r1)) 4865)))
@@ -1258,7 +1322,7 @@
         (make-stage "resuming, after EncryptedExtensions" (list 8) (list 20))))
 
 ;; The socket client: full, client-authenticated and resumed handshakes as controls, then every stage of each.
-(def- run-tcp-client ((k Pki)) -> i64 (!io !fs-ro !actors)
+(def- run-tcp-client ((k Pki)) -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (e0 (make-ep k 1 (car lp) (cdr lp) nil "" "" 0))
          (full (tcp-good e0 (list 8 11 15 20) (list 20) "client: full handshake"))
          (_a (tcp-good e0 (list 8 13 11 15 20) (list 11 15 20) "client: client authentication"))
@@ -1273,7 +1337,10 @@
             (tcp-first e1 (plain 23 "early data early data") 'order "client: application data before ServerHello")
             (tcp-first e1 (plain 23 sh) 'order "client: ServerHello in an application data record")
             (tcp-first e1 (plain 20 (bytes-byte 2)) 'order "client: ChangeCipherSpec of value 2 before ServerHello")
-            (tcp-first e (plain 22 ee) 'clear "client: EncryptedExtensions in the clear")
+            (tcp-first e (plain 22 ee) 'order "client: EncryptedExtensions in the clear")
+            (tcp-first e1 (plain 99 "x") 'order "client: record of type 99 before ServerHello")
+            (tcp-first e1 (plain 20 "") 'order "client: empty ChangeCipherSpec before ServerHello")
+            (tcp-first e1 (plain 20 (tc/bytes-u16-be 257)) 'order "client: two-byte ChangeCipherSpec before ServerHello")
             (tcp-alert e1 nil 0 "client: alert before ServerHello")
             (tcp-alert e (list 8 11) 0 "client: alert after Certificate")
             (tcp-alert e (list 8) 11 "client: alert inside Certificate")
@@ -1293,7 +1360,12 @@
             (tcp-tail e (list 8 11 15) (sub nst 0 1) "client: ticket started before the key change")
             (tcp-tail e (list 8 11 15) nst "client: ticket in the Finished record")
             (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "client: wrong type at a duplex reader")
-            (tcp-full e nil 3 "client: refusal with a full send buffer")
+            (tcp-full e nil 3 3 "client: refusal with a full send buffer")
+            (tcp-full e nil 5 3 "client: refusal by a split reader with a full send buffer")
+            (tcp-full e nil 6 3 "client: refusal by a split reader while its writer is blocked")
+            (tcp-full e nil 7 3 "client: refusal by a split reader with a timeout while its writer is blocked")
+            (tcp-full e nil 8 3 "client: refusal by a split reader with nothing in the way")
+            (tcp-after (ep-doing e 4) done (hs-frame 4 "x") 'content "client, split reader: ticket of one byte")
             (tcp-twice e done t "eof, then eof, wrote" "client: read after close_notify")
             (tcp-twice e done nil "read one, then read two, wrote" "client: read after data")
             (tcp-ccs e done "client: ChangeCipherSpec before each message")
@@ -1302,12 +1374,13 @@
             (tcp-stages e (cli-stages) 0)
             (tcp-stages e2 (psk-stages) 0)
             (tcp-ready e done (list 4 24) (known-types) 0)
-            (tcp-ready-odd e done 0 0)))))
+            (tcp-ready-odd e done 0 0)
+            (tcp-split (ep-doing e 4) done (list 4 24) 4 "client")))))
     (net/acr-tcp-close (car lp))
     n))
 
 ;; The socket server: controls for each kind of connection, then every stage of each.
-(def- run-tcp-server ((k Pki)) -> i64 (!io !fs-ro !actors)
+(def- run-tcp-server ((k Pki)) -> i64 (!io !fs-ro !actors !try)
   (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (e0 (make-ep k 12 (car lp) (cdr lp) nil "" "" 0))
          (full (tcp-good e0 (list 20) nil "server: full handshake"))
          (tk (psk/tls-psk-parse-nst (at full 2) (at full 0) 4865 "" "" (clock)))
@@ -1327,7 +1400,16 @@
             (tcp-first first (plain 23 ch) 'order "server: ClientHello in an application data record")
             (tcp-first first (plain 20 (bytes-byte 1)) 'order "server: ChangeCipherSpec before ClientHello")
             (tcp-first retry (plain 20 (bytes-byte 2)) 'order "server: ChangeCipherSpec of value 2 after HelloRetryRequest")
-            (tcp-first e (plain 22 ch) 'clear "server: ClientHello in the clear after ServerHello")
+            (tcp-first e (plain 22 ch) 'order "server: ClientHello in the clear after ServerHello")
+            (tcp-first first (plain 99 "x") 'order "server: record of type 99 before ClientHello")
+            (tcp-not-tls first "GET / HTTP/1.1\r\nHost: x\r\n\r\n" t "server: HTTP request")
+            (tcp-not-tls first "SSH-2.0-client\r\n" t "server: SSH banner")
+            (tcp-not-tls first (cat (bytes-byte 128) (bytes-byte 46) (bytes-byte 1) (tc/zero-bytes 45)) t "server: SSL 2 hello")
+            (tcp-not-tls first (tc/zero-bytes 5) t "server: five zero bytes")
+            (tcp-not-tls first (cat (plain 99 "x") (plain 99 "x") (plain 22 "x")) t "server: three bad records at once")
+            (tcp-not-tls first (tc/zero-bytes 1048576) nil "server: a megabyte of zeros")
+            (tcp-first first (plain 20 "") 'order "server: empty ChangeCipherSpec before ClientHello")
+            (tcp-first retry (plain 20 (tc/bytes-u16-be 257)) 'order "server: two-byte ChangeCipherSpec after HelloRetryRequest")
             (tcp-case auth (make-stage "awaiting a required client Certificate" nil nil) none t)
             (tcp-alert first nil 0 "server: alert before ClientHello")
             (tcp-alert auth (list 11) 0 "server: alert after the client Certificate")
@@ -1344,7 +1426,7 @@
             (tcp-tail e nil (sub ku 0 1) "server: KeyUpdate started before the key change")
             (tcp-tail e nil ku "server: KeyUpdate in the Finished record")
             (tcp-after (ep-doing e 1) done (hs-frame 99 "") 'silent "server: wrong type at a duplex reader")
-            (tcp-full e t 3 "server: refusal with a full send buffer")
+            (tcp-full e t 0 3 "server: refusal with a full send buffer")
             (tcp-twice e done t "eof, then eof, wrote" "server: read after close_notify")
             (tcp-twice e done nil "read one, then read two, wrote" "server: read after data")
             (tcp-ccs auth (list 11 15 20) "server: ChangeCipherSpec before each message")
@@ -1357,7 +1439,8 @@
                                    (make-stage "awaiting Finished after client authentication" (list 11 15) (list 20))) 0)
             (tcp-stages opt (list (make-stage "awaiting Finished after an empty Certificate" (list none) (list 20))) 0)
             (tcp-ready e done (list 24) (known-types) 0)
-            (tcp-ready-odd e done 0 0)))))
+            (tcp-ready-odd e done 0 0)
+            (tcp-split (ep-doing e 4) done (list 24) 24 "server")))))
     (net/acr-tcp-close (car lp))
     n))
 
@@ -1405,7 +1488,7 @@
 
 ;; The socket client and a first HelloRetryRequest that only carries a cookie: it works when a second ClientHello
 ;; follows.
-(def- tcp-limits ((k Pki)) -> bool (!io !fs-ro !actors)
+(def- tcp-limits ((k Pki)) -> bool (!io !fs-ro !actors !try)
   (let* ((lp (need (net/acr-tcp-listen-opt 0) "listener")) (r0 (ep-open (make-ep k 0 (car lp) (cdr lp) nil "" "" 0)))
          (_s (raw-send (raw-fd r0) (plain 22 (mk-hrr)))) (rec (need (raw-frame (raw-fd r0)) "answer to HelloRetryRequest")))
     (net/acr-tcp-close (raw-fd r0))
@@ -1430,14 +1513,14 @@
       "alert write timeout")))
 
 ;; Socket part. Needs the --acr runtime.
-(def- run-sockets () -> i64 (!io !fs-ro !actors)
+(def- run-sockets () -> i64 (!io !fs-ro !actors !try)
   (let* ((k (mk-pki)) (n (run-tcp-client k)) (m (run-tcp-server k)) (_l (tcp-limits k)) (_w (alert-wait-ok)))
     (print (cat "ORDER_SOCKETS_OK client " (str n) " cases, server " (str m) " cases"))
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
 (def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5152 cases, QUIC 8238 cases")
-(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 639 cases, server 518 cases")
+(def- sockets-marker () -> str "ORDER_SOCKETS_OK client 784 cases, server 645 cases")
 
 ;; Run one built binary's part and require its marker.
 (def- run-part ((label str) (argv (list str)) (marker str)) -> bool (!io !exec)

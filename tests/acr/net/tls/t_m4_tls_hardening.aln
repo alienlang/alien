@@ -541,6 +541,38 @@
       (check "ku-wfail rotated SecretSlots were allocated" (fx> (fx- g1 g0) 4))
       (check "ku-wfail rotated writer SecretSlots are all wiped" (not (any-slot-live-in-range (fx+ g0 1) g1))))))
 
+;; After the client's KeyUpdate, answer in the clear with a record of an unknown type; report how the client's side ends.
+(def- refuse-server ((lfd i64) (cert (pair str str)) (parent (pid (list str)))) -> bool (!io !fs-ro !actors)
+  (let* ((conn (need "refuse accept" (tls/acr-tls-accept-opts lfd (car cert) (cdr cert) (map 'alpn "h2" 'timeout-ms "15000"))))
+         (got (need "refuse read" (read-until conn "k1" "")))
+         (fd (match conn ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd))))
+    (net/acr-tcp-write-opt fd (cat (bytes-byte 99) (bytes-byte 3) (bytes-byte 3) (bytes-byte 0) (bytes-byte 1) "x") 5000)
+    (let ((rec (net/acr-tcp-read-opt fd 4096 5000)) (end (net/acr-tcp-read-opt fd 4096 5000)))
+      (tls/acr-tls-close (car got))
+      (send parent (list (if (and (not (null rec)) (fx= (len rec) 24) (equal end "")) "ok" "fail") "refuse-done")))))
+
+;; A split reader that refuses a record has the writer send one alert record, close the socket and wipe its keys.
+(def- test-split-refuse-wipe ((cert (pair str str)) (pin str)) -> bool (!io !fs-ro !actors !try)
+  (let* ((g0 (slot-gen-mark))
+         (lr (need "refuse listen" (net/acr-tcp-listen-opt 0)))
+         (parent (self))
+         (_s (spawn (lambda () (refuse-server (car lr) cert parent)) nil))
+         (c0 (need "refuse connect" (tls/acr-tls-connect-opts "127.0.0.1" (cdr lr) "localhost" (map 'pin pin 'alpn "h2"))))
+         (sp (need "refuse split" (gt/tls-split c0)))
+         (tr (car sp)))
+    (gt/tr-watch tr)
+    (check "refuse writer accepts KeyUpdate" (gt/grpc-send (cdr sp) (gt/GrpcTlsKeyUpdate nil)))
+    (check "refuse write under the new key" (gt/tr-write-all tr "k1" 5000))
+    (check "split reader fails on a record of unknown type" (null (gt/tr-read tr 100)))
+    (check "refuse server saw one alert record, then the end" (equal (expect-srv "refuse") "refuse-done"))
+    (recv-match ((list 'down _ _) t) ((:after 5000) nil))
+    (let ((g1 (slot-gen-mark)))
+      (check "refuse rotated SecretSlots were allocated" (fx> (fx- g1 g0) 4))
+      (check "refuse wiped every SecretSlot before the transport is closed" (not (any-slot-live-in-range (fx+ g0 1) g1))))
+    (check "write after a refusal fails" (not (gt/tr-write-all tr "late" 500)))
+    (check "close after a refusal is confirmed" (gt/tr-close tr))
+    (net/acr-tcp-close (car lr))))
+
 ;; Produce n zero bytes.
 (def- zeros-of ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (zeros-of (fx- n 1) (strbuf-push-byte! sb 0))))
@@ -678,6 +710,7 @@
       (test-split-after-close cert pin)
       (test-split-keyupdate-close-wipe cert pin)
       (test-split-keyupdate-write-fail-wipe cert pin)
+      (test-split-refuse-wipe cert pin)
       (test-duplex-update cert pin)
       (print "[Fail-closed trust]")
       (test-trust cert)

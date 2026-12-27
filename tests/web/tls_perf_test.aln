@@ -72,13 +72,16 @@
 (def- open-tls ((port i64) (pin str) (alpn str)) -> tls/TLSConnection (!io !fs-ro)
   (need "TLS client handshake" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn alpn))))
 
-;; A failed handshake must close its socket before the deadline without stopping the listener.
+;; A failed handshake must close its socket before the deadline without stopping the listener. Bytes that start no TLS
+;; record are answered with one fatal unexpected_message alert (RFC 8446 Section 5) before that.
 (def- garbage-clienthello ((port i64)) -> bool !io
   (let ((fd (need "garbage TLS socket" (net/acr-tcp-connect-opt "127.0.0.1" port 5000))))
     (check "garbage ClientHello sent" (equal (net/acr-tcp-write-opt fd "bogus" 5000) 5))
-    (let ((got (net/acr-tcp-read-opt fd 1 2000)))
+    (let* ((alert (net/acr-tcp-read-opt fd 64 2000)) (end (net/acr-tcp-read-opt fd 1 2000)))
       (net/acr-tcp-close fd)
-      (check "garbage ClientHello closed before handshake deadline" (equal got "")))))
+      (check "garbage ClientHello answered with unexpected_message"
+        (equal (crypto/hex-encode (if (null alert) "" alert)) "1503030002020a"))
+      (check "garbage ClientHello closed before handshake deadline" (equal end "")))))
 
 ;; Send all streams before awaiting any response on this one TLS connection.
 (def- launch ((client h2/H2Client) (n i64) (handles (list h2/H2StreamHandle))) -> (list h2/H2StreamHandle) !actors

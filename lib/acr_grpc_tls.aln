@@ -15,6 +15,7 @@
   (import acr_net :as net)
   (import acr_h2 :as h2)
   (import acr_tls :as tls)
+  (import acr_tls_msg :as tm)
   (import acr_tls_pqc :as tpq)
   (import acr_grpc_codec :as gc)
   (import acr_supervisor :as sup)
@@ -155,22 +156,16 @@
   (def- tls-fill ((fd i64) (raw str) (n i64) (until i64)) -> (? str) !io
     (if (fx>= (len raw) n) raw (tls-fill-loop fd (len raw) n until (list raw))))
 
-  ;; Remove authenticated padding and reject invalid inner types or oversized content.
-  (def- tls-inner ((s str) (i i64)) -> (? (pair i64 str))
-    (if (fx< i 0) nil
-      (let ((typ (byte s i)))
-        (cond
-          ((fx= typ 0) (tls-inner s (fx- i 1)))
-          ((and (fx<= i 16384) (or (fx= typ 23) (and (fx> i 0) (or (fx= typ 21) (fx= typ 22)))))
-           (cons typ (sub s 0 i)))
-          (t nil)))))
-
   ;; Authenticate exactly one encrypted application-epoch record from buffered input raw (read ahead as
-  ;; needed), returning its (type . content) and the unconsumed input, or nil.
+  ;; needed), returning its (type . content) and the unconsumed input, or nil. Decrypted content is acted on only after
+  ;; authentication; an illegal cleartext header may be answered at once. Type 0 stands for a record that RFC 8446
+  ;; Section 5 answers with unexpected_message: a header of another type than application data, except an alert, and
+  ;; authenticated content that tm/tls-strip-inner refuses.
   (def tls-record-read ((fd i64) (d GrpcTlsDir) (raw str) (until i64)) -> (? (pair (pair i64 str) str)) !io
     (let ((buf (if (and (tls-dir-ready d) (not (tls-dir-count-ge d (tls/acr-tls-record-limit (tls-dir-klen d) t))))
                  (tls-fill fd raw 5 until) nil)))
-      (if (or (null buf) (not (fx= (byte buf 0) 23)) (not (fx= (gc/rd-u16 buf 1) 771))) nil
+      (if (or (null buf) (not (fx= (byte buf 0) 23)) (not (fx= (gc/rd-u16 buf 1) 771)))
+        (if (or (null buf) (fx= (byte buf 0) 21) (fx= (byte buf 0) 23)) nil (cons (cons 0 "") ""))
         (let* ((n (gc/rd-u16 buf 3))
                (all (if (and (fx>= n 17) (fx<= n 16640)) (tls-fill fd buf (fx+ 5 n) until) nil)))
           (if (null all) nil
@@ -180,7 +175,7 @@
                    (inner (if (fx> (grpctlsdir-key-slot d) 0)
                             (tpq/tls-slot-open (grpctlsdir-cipher d) (grpctlsdir-key-slot d) nonce header wire)
                             (tpq/tls-record-open (grpctlsdir-key d) nonce header wire)))
-                   (rec (if (null inner) nil (tls-inner inner (fx- (len inner) 1)))))
+                   (rec (if (null inner) nil (tm/tls-strip-inner inner (fx- (len inner) 1)))))
               (if (null rec) nil (cons rec (sub all (fx+ 5 n) (len all))))))))))
 
   ;; Walk length-prefixed NewSessionTicket extensions, rejecting truncation, overshoot, and duplicate types (RFC 8446 4.2).
@@ -264,10 +259,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Control messages accepted by a TLS transport writer actor besides the H2TransportCmd protocol: an explicit
-  ;; KeyUpdate, or the reader's report that the peer requested one.
+  ;; KeyUpdate, or from the reader that the peer requested one, or that the peer broke the protocol: send the
+  ;; unexpected_message alert before the deadline until, close the socket, and reply.
   (data GrpcTlsCtl
     (GrpcTlsKeyUpdate (request-peer bool))
-    (GrpcTlsPeerUpdated))
+    (GrpcTlsPeerUpdated)
+    (GrpcTlsRefuse (reply-to (pid h2/H2TransportReply)) (until i64)))
 
   ;; Give each authenticated requested KeyUpdate priority over the next application record.
   (def- tls-write-owed ((fd i64) (d GrpcTlsDir) (until i64)) -> (? GrpcTlsDir) (!io !actors)
@@ -320,6 +317,11 @@
          (tls-writer-update fd d closed request owner))
         ((GrpcTlsPeerUpdated)
          (tls-writer-update fd d closed nil owner))
+        ((GrpcTlsRefuse reply until)
+         (let ((done (if (null d) closed
+                       (progn (tls-record-write fd d 21 (gc/u16-be 522) until) (tls-dir-wipe! d) (net/acr-tcp-close fd)))))
+           (grpc-send reply (h2/H2TrCloseRes me done))
+           (tls-writer-loop fd nil done owner)))
         ((h2/H2TrRead reply _ _)
          (grpc-send reply (h2/H2TrReadRes me nil))
          (tls-writer-loop fd d closed owner))
@@ -338,8 +340,21 @@
         (if (null next) (tls-dir-wipe! d) nil)
         (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil) owner))))
 
+  ;; Fail a read on a misplaced message or record with the fatal unexpected_message alert (RFC 8446 Sections 4 and 5).
+  ;; Only the writer may use our sending key, so it sends the alert, within what is left of the read's deadline and at
+  ;; most one second. A writer that is still blocked then loses its socket to the reader's own close.
+  (def- (tls-refuse a) ((writer (pid GrpcTlsCtl)) (until i64)) -> (? a) (!io !actors !try)
+    (let* (((me (pid h2/H2TransportReply)) (self)) (left (tls-left until))
+           (ms (if (or (fx< left 0) (fx> left 1000)) 1000 left)))
+      (if (grpc-send writer (GrpcTlsRefuse me (tls-until ms)))
+        (recv-match ((h2/H2TrCloseRes _ _) nil) ((:after ms) nil))
+        nil)
+      nil))
+
   ;; Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
   ;; queues exactly one write notification for each update_requested, never for an unrequested update.
+  ;; A message that may not come here gives need -1: another type, or anything after a KeyUpdate in its record, since
+  ;; that would span the key change. A malformed one gives nil.
   (def- tls-post-read ((d GrpcTlsDir) (body str) (off i64) (p GrpcTlsPost) (client bool) (writer (pid GrpcTlsCtl)))
       -> (? (pair GrpcTlsDir GrpcTlsPost)) (!actors !try)
     (if (fx= off (len body)) (cons d p)
@@ -355,17 +370,22 @@
            (let* ((hdr (bytes-concat (reverse parts)))
                   (typ (byte hdr 0))
                   (size (fx+ 4 (fxand (gc/rd-u32 hdr 0) 16777215))))
-             (if (or (and client (fx= typ 4) (fx>= size 17) (fx<= size 131850)) (and (fx= typ 24) (fx= size 5)))
-               (tls-post-read d body end (make-grpctlspost (list hdr) 4 size) client writer) nil)))
+             (cond
+               ((or (and client (fx= typ 4) (fx>= size 17) (fx<= size 131850)) (and (fx= typ 24) (fx= size 5)))
+                (tls-post-read d body end (make-grpctlspost (list hdr) 4 size) client writer))
+               ((or (fx= typ 24) (and client (fx= typ 4))) nil)
+               (t (cons d (make-grpctlspost nil 0 -1))))))
           (t
            (let ((msg (bytes-concat (reverse parts)))
                  (empty (make-grpctlspost nil 0 4)))
              (if (fx= (byte msg 0) 4)
                (if (tls-ticket-ok msg) (tls-post-read d body end empty client writer) nil)
                (let ((request (byte msg 4)))
-                 (if (and (fx= end (len body)) (fx<= request 1)
-                          (or (fx= request 0) (grpc-send writer (GrpcTlsPeerUpdated))))
-                   (cons (tls-dir-rotate d) empty) nil)))))))))
+                 (cond
+                   ((not (fx= end (len body))) (cons d (make-grpctlspost nil 0 -1)))
+                   ((and (fx<= request 1) (or (fx= request 0) (grpc-send writer (GrpcTlsPeerUpdated))))
+                    (cons (tls-dir-rotate d) empty))
+                   (t nil))))))))))
 
   ;; Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
   ;; Returns the next read epoch, the application data and the input read ahead past it.
@@ -380,14 +400,13 @@
           (cond
             ((fx= typ 22)
              (let ((up (tls-post-read next body 0 p client writer)))
-               (if (null up) nil
+               (if (or (null up) (fx< (grpctlspost-need (cdr up)) 0)) (if (null up) nil (tls-refuse writer until))
                  (let ((r2 (tls-read-data fd (car up) rest client writer until (cdr up) (fx- budget 1))))
                    (if (null r2) (progn (tls-dir-wipe! (car up)) nil) r2)))))
-            ((not (fx= (grpctlspost-have p) 0)) nil)
-            ((and (fx= typ 23) (fx> (len body) 0)) (vec next body rest))
-            ((fx= typ 23) (tls-read-data fd next rest client writer until p (fx- budget 1)))
-            ((equal body (gc/u16-be 256)) (vec next "" rest))
-            (t nil))))))
+            ((fx= typ 21) (if (and (fx= (grpctlspost-have p) 0) (equal body (gc/u16-be 256))) (vec next "" rest) nil))
+            ((not (and (fx= typ 23) (fx= (grpctlspost-have p) 0))) (tls-refuse writer until))
+            ((fx> (len body) 0) (vec next body rest))
+            (t (tls-read-data fd next rest client writer until p (fx- budget 1))))))))
 
   ;; Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor. buf holds
   ;; decrypted bytes not yet delivered, raw the ciphertext read ahead.
