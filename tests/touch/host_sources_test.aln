@@ -1,0 +1,507 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/host_sources_test.aln -- Compiles every Swift, Kotlin and Java host file under ext and examples.
+;;; No other gate compiles all of them, so one that calls a missing function could land. `sources` lists each file with
+;;; its module, and the test fails for a file that is not listed, a listed one that is gone, or an unknown module.
+;;;
+;;; - Each module compiles on its own, so it can't use the internals of another SDK. `modules` drives the compilers: a
+;;;   module that is added there needs no code of its own.
+;;; - Java and Kotlin see the java.* of Java 8, as app builds do, and the android.* of android-35/android.jar in
+;;;   $ANDROID_HOME, or of host_source_stubs.aln without it. A call that needs a newer Android than the app's minimum is
+;;;   not noticed. Compose and AndroidX are always stubs; the Compose compiler plugin checks where composables are called.
+;;; - Swift compiles on Linux against module maps for the C headers, so branches for Darwin are only parsed. The module
+;;;   swift-apple needs UIKit or SwiftUI: on Linux its files are only parsed, and named in [SKIP] lines. With `--apple`,
+;;;   on macOS, the test type-checks just that module with the iOS Simulator SDK.
+;;; - Needs timeout or gtimeout, javac, kotlinc with its lib folder, and swiftc. A missing tool is a [SKIP]. It is a
+;;;   failure, and so is a missing android.jar or Compose plugin, when ALIEN_REQUIRE_HOST_COMPILERS is 1 or true, as in CI.
+
+(import host_source_stubs :as st)
+(import sh :as sh)
+(import str :as s)
+
+;; One host file and its module.
+(type Source (pair str str))
+
+;; A module: its name, the extension of its files, what it compiles against, and its own compiler flags. A dependency is
+;; an earlier module, a stub module or a C module map of this test: each is a folder of the scratch directory.
+(struct HostModule (name str) (ext str) (deps (list str)) (flags (list str)))
+
+;; Every module, after the modules that it needs. A Swift module has the name that its files are imported by.
+(def- modules () -> (list HostModule)
+  (list (make-HostModule "java-touch" ".java" nil nil) (make-HostModule "java-sdk" ".java" (list "java-touch") nil)
+        (make-HostModule "java-sdk-tests" ".java" (list "java-touch" "java-sdk") nil)
+        (make-HostModule "java-kit" ".java" (list "java-touch" "java-sdk") nil)
+        (make-HostModule "java-alienpic" ".java" (list "java-touch" "java-sdk") nil)
+        (make-HostModule "java-game" ".java" nil nil) (make-HostModule "java-ampk" ".java" nil nil)
+        (make-HostModule "kotlin-db" ".kt" (list "coroutines.jar") nil) (make-HostModule "kotlin-media" ".kt" nil nil)
+        (make-HostModule "kotlin-compose" ".kt" (list "java-touch" "compose-runtime" "compose-ui") (list "compose"))
+        (make-HostModule "AlienDBMobile" ".swift" (list "AlienDBMobileCore") (list "-swift-version" "6"))
+        (make-HostModule "AlienMedia" ".swift" (list "AlienMediaCore") (list "-enable-testing"))
+        (make-HostModule "AlienMediaTests" ".swift" (list "AlienMediaCore" "AlienMedia") nil)
+        (make-HostModule "AlienGameHost" ".swift" (list "CAlienGameABI") nil) (make-HostModule "AmpkExample" ".swift" (list "Ampk") nil)
+        (make-HostModule "swift-package" ".swift" nil nil) (make-HostModule "swift-apple" ".swift" nil nil)))
+
+;; The names, each in dir, as sources of the module.
+(def- in-module ((name str) (dir str) (files (list str))) -> (list Source)
+  (if (null files) nil (cons (cons (cat dir "/" (car files)) name) (in-module name dir (cdr files)))))
+
+;; The parts in one list.
+(def- concat ((parts (list (list Source)))) -> (list Source)
+  (if (null parts) nil (append (car parts) (concat (cdr parts)))))
+
+;; Every host file with its module.
+(def- sources () -> (list Source)
+  (concat
+    (list
+      (in-module "java-touch" "ext/touch/android/src/main/java/com/alien/touch"
+        (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java" "AlienImageLruCache.java"
+              "AlienImageUriValidator.java" "AlienInsetsTracker.java" "AlienJniBridge.java" "AlienNativeRegistries.java"
+              "AlienNavTransition.java" "AlienReconcilerSupport.java" "AlienTouchHost.java" "AlienViewBackend.java"
+              "AlienViewReconciler.java" "AmProtocol.java" "HeadlessAndroidBackend.java"))
+      (in-module "java-sdk" "ext/touch/android/sdk/java/com/alien/touch/sdk"
+        (list "AlienCounterActivity.java" "AlienDevPushClient.java" "AlienLayoutViewGroup.java" "AlienPulseFeedActivity.java"
+              "AndroidViewBackend.java" "AndroidViewChromeStyle.java" "AndroidViewModalPresenter.java" "AndroidViewTypes.java"
+              "AndroidWave3ImageLoader.java" "TextMeasureCache.java"))
+      (in-module "java-sdk-tests" "ext/touch/android/sdk/tests/java/com/alien/touch/sdk" (list "BackendReuseTest.java"))
+      (in-module "java-kit" "ext/touch_kit/android" (list "TouchKitAndroidAdapter.java"))
+      (in-module "java-alienpic" "examples/alienpic/android/src/com/alien/touch/alienpic" (list "AlienPicActivity.java"))
+      (in-module "java-game" "ext/game/android/java/org/alienlang/games" (list "AlienGamesActivity.java"))
+      (in-module "java-ampk" "examples/ml_mobile/android" (list "Ampk.java"))
+      (in-module "kotlin-db" "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile" (list "AlienDB.kt"))
+      (in-module "kotlin-media" "ext/media_mobile/android/kotlin" (list "AlienMedia.kt"))
+      (in-module "kotlin-compose" "ext/touch/android/compose" (list "AlienComposeBridge.kt"))
+      (in-module "AlienDBMobile" "ext/db_mobile/ios/Sources/AlienDBMobile"
+        (list "AlienDB.swift" "AlienDBBridge.swift" "AlienDBCodec.swift" "AlienDBError.swift" "AlienDBExecutor.swift"))
+      (in-module "AlienMedia" "ext/media_mobile/ios/Sources/AlienMedia" (list "AlienMedia.swift"))
+      (in-module "AlienMediaTests" "ext/media_mobile/ios/Tests/AlienMediaTests" (list "AlienMediaTests.swift"))
+      (in-module "AlienGameHost" "ext/game/ios/Sources/AlienGameHost" (list "AlienGameMetalHost.swift"))
+      (in-module "AmpkExample" "examples/ml_mobile/swift" (list "AmpkExample.swift"))
+      (in-module "swift-package" "ext" (list "db_mobile/Package.swift" "game/ios/Package.swift" "media_mobile/Package.swift" "touch/Package.swift"))
+      (in-module "swift-apple" "ext/touch/ios/swiftui" (list "AMSwiftUIBridge.swift"))
+      (in-module "swift-apple" "examples/alienpic/ios/AlienPicApp" (list "AlienPicNativeViews.swift"))
+      (in-module "swift-apple" "ext/game/ios/DemoApp" (list "AlienGamesMetalApp.swift")))))
+
+;; Print a labelled failure and return 1, or 0 when ok holds.
+(def- need ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] host_sources_test: " what)) 1)))
+
+;; Run a command with more environment for at most 5 minutes. Every command of this test runs through here, and the
+;; entry point has checked that the host has a timer.
+(def- run-with ((env (list (pair str str))) (argv (list str))) -> (vec any) (!fs-ro !exec) (sh/exec-timeout 300 env argv ""))
+
+;; run-with, in the environment of this process.
+(def- run-limited ((argv (list str))) -> (vec any) (!fs-ro !exec) (run-with nil argv))
+
+;; Run a command; print one [PASS] line, or the output of a failure.
+(def- step ((what str) (argv (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((r (run-limited argv)) (ok (fx= (at r 0) 0)))
+    (if ok (print (cat "[PASS] host_sources_test: " what)) nil)
+    (need ok (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
+
+;; True where a missing tool has to fail.
+(def- required-p () -> bool !exec
+  (let ((v (or (sh/getenv "ALIEN_REQUIRE_HOST_COMPILERS") ""))) (or (equal v "1") (equal v "true"))))
+
+;; A missing tool skips what needs it, or fails where it is required.
+(def- absent ((tool str) (what str)) -> i64 (!io !exec)
+  (if (required-p) (need nil (cat tool " not found, but ALIEN_REQUIRE_HOST_COMPILERS is set"))
+    (progn (print (cat "[SKIP] host_sources_test: " what ": " tool " not found")) 0)))
+
+;; The sum of xs.
+(def- sum ((xs (list i64))) -> i64 (if (null xs) 0 (fx+ (car xs) (sum (cdr xs)))))
+
+;; The module called name, or an error for a mistyped one.
+(def- module-of ((name str) (ms (list HostModule))) -> HostModule
+  (cond ((null ms) (error (cat "host_sources_test: unknown module " name)))
+        ((equal (HostModule-name (car ms)) name) (car ms))
+        (t (module-of name (cdr ms)))))
+
+;; The paths of xs that belong to the module.
+(def- paths ((xs (list Source)) (name str)) -> (list str)
+  (cond ((null xs) nil)
+        ((equal (cdr (car xs)) name) (cons (car (car xs)) (paths (cdr xs) name)))
+        (t (paths (cdr xs) name))))
+
+;; The files of one module. An unknown or empty one is an error, so that a typo can't leave files uncompiled.
+(def- files-of ((name str)) -> (list str)
+  (let ((_m (module-of name (modules))) (fs (paths (sources) name)))
+    (if (null fs) (error (cat "host_sources_test: module " name " has no files")) fs)))
+
+;; ---------------------------------------------------------------------------
+;; The list
+;; ---------------------------------------------------------------------------
+
+;; Output of SwiftPM in the source tree. A tracked file is never skipped, wherever it is.
+(def- generated () -> (list str)
+  (list "ext/db_mobile/.build/" "ext/media_mobile/.build/" "ext/touch/.build/" "ext/game/ios/.build/"))
+
+;; True when p starts with one of the prefixes.
+(def- under-any ((p str) (prefixes (list str))) -> bool
+  (and (not (null prefixes)) (or (s/starts-with p (car prefixes)) (under-any p (cdr prefixes)))))
+
+;; True for the name of a Swift, Kotlin or Java file. No module takes a .kts file yet, so the first one needs a new module.
+(def- host-file-p ((p str)) -> bool
+  (or (s/ends-with p ".swift") (s/ends-with p ".kt") (s/ends-with p ".kts") (s/ends-with p ".java")))
+
+;; Add each host file among the paths to the set, unless it is under one of the skipped folders.
+(def- add-files ((items (list str)) (skip (list str)) (seen (map str bool))) -> (map str bool)
+  (cond ((null items) seen)
+        ((and (host-file-p (car items)) (not (under-any (car items) skip))) (add-files (cdr items) skip (put seen (car items) t)))
+        (t (add-files (cdr items) skip seen))))
+
+;; Standard output of a command split at NUL, or an error.
+(def- list-command ((argv (list str))) -> (list str) (!fs-ro !exec)
+  (let ((r (run-limited argv)))
+    (if (fx= (at r 0) 0) (s/split-char (at r 1) 0) (error (cat "host_sources_test: " (car argv) " failed: " (at r 2))))))
+
+;; Every host file under ext and examples: the tracked ones, and those on disk outside the generated folders.
+(def- on-disk () -> (map str bool) (!fs-ro !exec)
+  (add-files (list-command (list "git" "ls-files" "-z" "--" "ext" "examples")) nil
+    (add-files (list-command (list "find" "ext" "examples" "(" "-type" "f" "-o" "-type" "l" ")" "-print0")) (generated) (map))))
+
+;; Count the symbolic links to folders among the paths. `find` does not enter them, so files there would go unseen.
+;; SwiftPM makes such links in its generated folders, so they pass there, even one that git tracks.
+(def- linked-folders ((links (list str)) (acc i64)) -> i64 (!io !fs-ro)
+  (if (null links) acc
+    (linked-folders (cdr links)
+      (fx+ acc (need (or (equal (car links) "") (under-any (car links) (generated)) (not (sh/dir-p (car links)))) (cat (car links) ": a link to a folder is not searched for host files"))))))
+
+;; Count listed files that are missing, listed twice, or in a module that does not fit; print each.
+(def- check-listed ((xs (list Source)) (disk (map str bool)) (seen (map str bool)) (acc i64)) -> i64 !io
+  (if (null xs) acc
+    (let* ((p (car (car xs))) (ext (HostModule-ext (module-of (cdr (car xs)) (modules))))
+           (bad (cond ((has seen p) "is listed twice") ((not (has disk p)) "is listed, but it does not exist")
+                      ((not (s/ends-with p ext)) (cat "does not fit the module " (cdr (car xs)))) (t ""))))
+      (check-listed (cdr xs) disk (put seen p t) (fx+ acc (need (equal bad "") (cat p " " bad)))))))
+
+;; Count the files on disk that are not listed; print each.
+(def- check-unlisted ((files (list str)) (listed (map str bool)) (acc i64)) -> i64 !io
+  (if (null files) acc
+    (check-unlisted (cdr files) listed
+      (fx+ acc (need (has listed (car files))
+                 (cat (car files) ": a host file that no test compiles. List it in `sources` of tests/touch/host_sources_test.aln"))))))
+
+;; The paths of all sources as a set.
+(def- listed-set ((xs (list Source)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (listed-set (cdr xs) (put acc (car (car xs)) t))))
+
+;; Look every module up once, so that one without files fails, and so does one that no compiler takes.
+(def- check-modules ((ms (list HostModule))) -> i64
+  (cond ((null ms) 0)
+        ((not (member (HostModule-ext (car ms)) (list ".java" ".kt" ".swift"))) (error (cat "host_sources_test: no compiler for " (HostModule-name (car ms)))))
+        (t (files-of (HostModule-name (car ms))) (check-modules (cdr ms)))))
+
+;; The list matches the tree in both directions, and each file fits its module.
+(def- check-list () -> i64 (!io !fs-ro !exec)
+  (let ((disk (on-disk)))
+    (check-modules (modules))
+    (fx+ (linked-folders (list-command (list "find" "ext" "examples" "-type" "l" "-print0")) 0)
+         (fx+ (check-listed (sources) disk (map) 0) (check-unlisted (s/sort-strings (map-keys disk)) (listed-set (sources) (map)) 0)))))
+
+;; ---------------------------------------------------------------------------
+;; Java and Kotlin
+;; ---------------------------------------------------------------------------
+
+;; Write each text to its file in dir, under the head line that its path gives; return the paths.
+(def- write-texts ((dir str) (head (fn (str) str)) (files (list (pair str str))) (acc (list str))) -> (list str) (!fs !exec)
+  (if (null files) acc
+    (let ((p (sh/path-join dir (car (car files)))))
+      (sh/mkdir-p (sh/dirname p))
+      (write-file p (cat (head (car (car files))) (cdr (car files))))
+      (write-texts dir head (cdr files) (cons p acc)))))
+
+;; The package line of a Java file at this path.
+(def- package-line ((path str)) -> str (cat "package " (s/replace-all (sh/dirname path) "/" ".") ";\n"))
+
+;; Add members to generated classes, before the closing brace of each file.
+(def- add-members ((dir str) (files (list (pair str str)))) -> i64 (!fs !fs-ro)
+  (if (null files) 0
+    (let* ((p (sh/path-join dir (car (car files)))) (txt (read-file p)))
+      (write-file p (cat (sub txt 0 (s/last-index-of txt "}")) (cdr (car files)) "\n}\n"))
+      (add-members dir (cdr files)))))
+
+;; Replace a text in generated classes. One that the leaf suite no longer writes is an error.
+(def- patch ((dir str) (patches (list (list str)))) -> i64 (!fs !fs-ro)
+  (if (null patches) 0
+    (let* ((x (car patches)) (p (sh/path-join dir (nth 0 x))) (txt (read-file p)))
+      (if (s/contains txt (nth 1 x)) (write-file p (s/replace-all txt (nth 1 x) (nth 2 x)))
+        (error (cat "host_sources_test: java-patches: no `" (nth 1 x) "` in " (nth 0 x))))
+      (patch dir (cdr patches)))))
+
+;; javac for the java.* of Java 8. Classes go to out.
+(def- javac-command ((javac str) (cp str) (out str) (files (list str))) -> (list str)
+  (append (list javac "--release" "8" "-Xlint:-options" "-nowarn" "-encoding" "UTF-8" "-cp" cp "-d" out) files))
+
+;; Compile the stub classes to wd/android. Returns the number of failures.
+(def- stub-android ((wd str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join wd "stubs")) (_s (sh/mkdir-p src))
+         (r (run-limited (list "build/alien-run" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln" "--stubs" src))))
+    (if (not (fx= (at r 0) 0)) (need nil (cat "Android stubs:\n" (at r 1) (at r 2)))
+      (progn
+        (write-texts src package-line (st/java-classes) nil)
+        (patch src (st/java-patches))
+        (add-members src (st/java-members))
+        (step "Android stubs (no android.jar)"
+          (javac-command javac wd (sh/path-join wd "android") (s/split-lines (s/trim (at (run-limited (list "find" src "-name" "*.java")) 1)))))))))
+
+;; Absolute path of android-35/android.jar of the Android SDK, or nil.
+(def- android-jar () -> (? str) (!fs-ro !exec)
+  (let* ((home (or (sh/getenv "ANDROID_HOME") "")) (root (if (equal home "") (or (sh/getenv "ANDROID_SDK_ROOT") "") home)))
+    (if (equal root "") nil
+      (let ((jar (sh/realpath (cat root "/platforms/android-35/android.jar")))) (if (and (not (null jar)) (sh/file-p jar)) jar nil)))))
+
+;; Put the classes of Android into wd/android: from android.jar without its java.*, which is newer than the minimum
+;; Android of the apps, or else from the stubs.
+(def- android-classes ((wd str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((jar (android-jar)) (out (sh/path-join wd "android")) (_o (sh/mkdir-p out)))
+    (cond ((not (null jar))
+           (let ((r (run-limited (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\" xf \"$3\" android javax/microedition" "_" out (sh/path-join (sh/dirname javac) "jar") jar))))
+             (print (cat "[INFO] host_sources_test: Android classes of " jar))
+             (need (and (fx= (at r 0) 0) (sh/file-p (cat out "/android/view/View.class"))) (cat "jar xf " jar ":\n" (at r 1) (at r 2)))))
+          ((required-p) (need nil "android-35/android.jar not found in $ANDROID_HOME, but ALIEN_REQUIRE_HOST_COMPILERS is set"))
+          (t (stub-android wd javac)))))
+
+;; Folders of the dependencies in wd, each after sep.
+(def- dep-paths ((wd str) (sep str) (deps (list str)) (acc str)) -> str
+  (if (null deps) acc (dep-paths wd sep (cdr deps) (cat acc sep wd "/" (car deps)))))
+
+;; Compile one Java module to wd/<name>.
+(def- java-module ((wd str) (javac str) (m HostModule)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((n (HostModule-name m)) (out (sh/path-join wd n)) (_o (sh/mkdir-p out)))
+    (step n (append (javac-command javac (dep-paths wd ":" (HostModule-deps m) (cat wd "/android")) out nil)
+                    (append (HostModule-flags m) (files-of n))))))
+
+;; The lib folder of kotlinc, or "". With JAVACMD=echo its launcher prints its java command, whose -cp names the jars.
+(def- kotlin-lib ((kotlinc str)) -> str (!fs-ro !exec)
+  (let* ((out (at (run-with (list (cons "JAVACMD" "echo")) (list kotlinc "-version")) 1))
+         (i (s/index-of out " -cp ")) (j (s/index-of out "kotlin-preloader.jar")))
+    (if (and (fx>= i 0) (fx> j i)) (sub out (fx+ i 5) j) "")))
+
+;; Compile Kotlin files to wd/name as one module for Java 8, against Android and the dependencies.
+(def- kotlin-files ((kotlinc str) (wd str) (name str) (deps (list str)) (flags (list str)) (files (list str))) -> i64 (!io !fs-ro !exec)
+  (step name (append (list kotlinc "-Xjdk-release=8" "-jvm-target" "1.8" "-nowarn" "-cp" (dep-paths wd ":" deps (cat wd "/android"))
+                           "-d" (sh/path-join wd name)) (append flags files))))
+
+;; The flag that loads the Compose compiler plugin, or nil when this kotlinc has none.
+(def- compose-flags ((lib str)) -> (list str) !fs-ro
+  (let ((plugin (cat lib "compose-compiler-plugin.jar"))) (if (sh/file-p plugin) (list (cat "-Xplugin=" plugin)) nil)))
+
+;; The flags with "compose", which stands for the Compose compiler plugin, replaced by the flag that loads it.
+(def- kotlin-flags ((lib str) (flags (list str))) -> (list str) !fs-ro
+  (cond ((null flags) nil)
+        ((equal (car flags) "compose") (append (compose-flags lib) (kotlin-flags lib (cdr flags))))
+        (t (cons (car flags) (kotlin-flags lib (cdr flags))))))
+
+;; Compile one Kotlin module.
+(def- kotlin-module ((wd str) (kotlinc str) (lib str) (m HostModule)) -> i64 (!io !fs-ro !exec)
+  (let ((n (HostModule-name m)))
+    (kotlin-files kotlinc wd n (HostModule-deps m) (kotlin-flags lib (HostModule-flags m)) (files-of n))))
+
+;; Compile the Compose stubs, and put the coroutines jar where the modules look for it.
+(def- kotlin-deps ((wd str) (kotlinc str) (lib str) (jar str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((head (lambda ((_p str)) -> str "")) (src (cat wd "/compose-src"))
+         (rt (write-texts src head (st/compose-runtime) nil)) (ui (write-texts src head (st/compose-ui) nil)))
+    (sum (list (if (null (compose-flags lib)) (absent "compose-compiler-plugin.jar of kotlinc" "calls of composables") 0)
+               (step "coroutines.jar" (list "cp" jar (cat wd "/coroutines.jar")))
+               (kotlin-files kotlinc wd "compose-runtime" nil nil rt)
+               (kotlin-files kotlinc wd "compose-ui" (list "compose-runtime") (compose-flags lib) ui)))))
+
+;; ---------------------------------------------------------------------------
+;; Swift
+;; ---------------------------------------------------------------------------
+
+;; The executor of AlienDBMobile is written for the pthread_create of Darwin. On Linux this one has its types.
+(def- pthread-shim () -> str
+  "#if canImport(Glibc)
+import Glibc
+func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: UnsafePointer<pthread_attr_t>?,
+    _ main: @escaping @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?,
+    _ context: UnsafeMutableRawPointer) -> Int32 { 0 }
+#endif
+")
+
+;; One header line of a module map for each file in dir.
+(def- header-lines ((dir str) (files (list str))) -> str
+  (if (null files) "" (cat "  header \"" dir "/" (car files) "\"\n" (header-lines dir (cdr files)))))
+
+;; Write a module map for the C headers in dir, as folder wd/name.
+(def- write-map ((wd str) (name str) (dir str) (headers (list str))) -> i64 (!fs !exec)
+  (let ((d (sh/path-join wd name)))
+    (sh/mkdir-p d)
+    (write-file (sh/path-join d "module.modulemap") (cat "module " name " {\n" (header-lines dir headers) "  export *\n}\n"))
+    0))
+
+;; The C modules that Swift files import. Ampk ships its own module map.
+(def- swift-deps ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (progn (write-map wd "AlienDBMobileCore" (cat root "/ext/db_mobile/core") (list "adm_types.h" "adm_store.h" "adm_core.h"))
+         (write-map wd "AlienMediaCore" (cat root "/ext/media_mobile/core") (list "amm_core.h"))
+         (write-map wd "CAlienGameABI" (cat root "/ext/game/native") (list "alien_game_abi.h"))
+         (step "module map of Ampk" (list "ln" "-s" (cat root "/ext/ml_mobile") (cat wd "/Ampk")))))
+
+;; The folder of the PackageDescription module, from the target information of the compiler.
+(def- manifest-api ((swiftc str)) -> str (!fs-ro !exec)
+  (let* ((out (at (run-limited (list swiftc "-print-target-info")) 1)) (key "\"runtimeResourcePath\": \"") (i (s/index-of out key))
+         (rest (if (fx< i 0) "\"" (sub out (fx+ i (len key)) (len out)))))
+    (cat (sub rest 0 (s/index-of rest "\"")) "/pm/ManifestAPI")))
+
+;; -I for each dependency.
+(def- import-flags ((wd str) (deps (list str))) -> (list str)
+  (if (null deps) nil (cons "-I" (cons (sh/path-join wd (car deps)) (import-flags wd (cdr deps))))))
+
+;; Compile Swift files to an object and a module file in wd/name. Only AlienDBMobile gets the shim, so that no other module
+;; can call it. The shim is a no-op where Darwin has the function.
+(def- swift-files ((wd str) (swiftc str) (m HostModule)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((n (HostModule-name m)) (out (sh/path-join wd n)) (_o (sh/mkdir-p out)) (shim (sh/path-join out "pthread_shim.swift"))
+         (extra (if (equal n "AlienDBMobile") (progn (write-file shim (pthread-shim)) (list shim)) nil)))
+    (step n (append (list swiftc "-parse-as-library" "-wmo" "-module-name" n "-emit-object" "-o" (cat out "/" n ".o")
+                          "-emit-module" "-emit-module-path" (cat out "/" n ".swiftmodule"))
+                    (append (HostModule-flags m) (append (import-flags wd (HostModule-deps m)) (append extra (files-of n))))))))
+
+;; Type-check each package manifest on its own.
+(def- run-manifests ((swiftc str) (api str) (files (list str)) (acc i64)) -> i64 (!io !fs-ro !exec)
+  (if (null files) acc
+    (run-manifests swiftc api (cdr files)
+      (fx+ acc (step (car files) (list swiftc "-typecheck" "-package-description-version" "5.9" "-I" api (car files)))))))
+
+;; The only files that may be left to --apple. A file that needs neither UIKit nor SwiftUI belongs in a compiled module.
+(def- apple-files () -> (list str)
+  (list "ext/touch/ios/swiftui/AMSwiftUIBridge.swift" "examples/alienpic/ios/AlienPicApp/AlienPicNativeViews.swift"
+        "ext/game/ios/DemoApp/AlienGamesMetalApp.swift"))
+
+;; A whole module name may be followed by a comment or a statement separator.
+(def- imports-module ((name str) (module str)) -> bool
+  (and (s/starts-with name module)
+       (let ((rest (s/trim-left (sub name (len module) (len name)))))
+         (or (equal rest "") (s/starts-with rest "//") (s/starts-with rest "/*") (s/starts-with rest ";")))))
+
+;; Scan the import header. Stop as soon as a line falls outside the header convention.
+(def- apple-imports ((lines (list str))) -> bool
+  (if (null lines) nil
+    (let* ((line (s/trim-left (car lines))) (words (s/split-ws line)))
+      (cond ((or (null words) (s/starts-with line "//") (equal (car words) "#if")) (apple-imports (cdr lines)))
+            ((and (equal (car words) "import") (not (null (cdr words))))
+             (let ((name (s/trim-left (sub line 6 (len line)))))
+               (or (imports-module name "UIKit") (imports-module name "SwiftUI") (apple-imports (cdr lines)))))
+            (t nil)))))
+
+;; Require an Apple framework import in the header before any declarations.
+(def- needs-apple ((x str)) -> bool
+  (apple-imports (s/split-lines x)))
+
+;; Cover the accepted import headers and the lines that stop the scan.
+(def- check-needs-apple () -> i64 !io
+  (need (and (needs-apple "import UIKit") (needs-apple "import SwiftUI")
+             (needs-apple "\n// App\n  #if canImport(SwiftUI) && canImport(UIKit)\n\timport Foundation\n\timport\tUIKit;\n")
+             (needs-apple "#if canImport(SwiftUI) && canImport(UIKit)\nimport SwiftUI// UI\n")
+             (needs-apple "import UIKit /* UI */\n")
+             (not (or (needs-apple "import UIKitFoo\nimport SwiftUI2\n") (needs-apple "// import SwiftUI\n")
+                      (needs-apple "private let marker = \"/*\"\nimport UIKit\n")
+                      (needs-apple "private let url = \"https://\" /*\nimport UIKit\n*/\n")
+                      (needs-apple "/* import UIKit */") (needs-apple "/* /* */ import UIKit */")
+                      (needs-apple "/*\nimport UIKit\n*/\n") (needs-apple ""))))
+        "expected UIKit or SwiftUI only in the Swift import header"))
+
+;; Count the files that do not import UIKit or SwiftUI.
+(def- check-imports ((files (list str)) (acc i64)) -> i64 (!io !fs-ro)
+  (if (null files) acc
+    (check-imports (cdr files)
+      (fx+ acc (need (needs-apple (read-file (car files)))
+                 (cat (car files) " imports neither UIKit nor SwiftUI: give it a module that is compiled"))))))
+
+;; The module swift-apple has exactly these files, and each still needs an Apple SDK.
+(def- check-apple () -> i64 (!io !fs-ro)
+  (fx+ (need (equal (files-of "swift-apple") (apple-files)) "swift-apple differs from `apple-files`: only a file that needs UIKit or SwiftUI may go there")
+       (check-imports (files-of "swift-apple") (check-needs-apple))))
+
+;; Parse each file that needs an Apple SDK, and name it as skipped.
+(def- run-apple-parse ((swiftc str) (files (list str)) (acc i64)) -> i64 (!io !fs-ro !exec)
+  (if (null files) acc
+    (let ((f (car files)))
+      (print (cat "[SKIP] host_sources_test: " f " needs UIKit or SwiftUI: only parsed here, type-checked with --apple on macOS"))
+      (run-apple-parse swiftc (cdr files)
+        (fx+ acc (step (cat f " parses") (list swiftc "-frontend" "-parse" f)))))))
+
+;; One Swift module. Only the manifests and the Apple files need another way than swift-files.
+(def- swift-module ((wd str) (swiftc str) (m HostModule)) -> i64 (!io !fs !fs-ro !exec)
+  (cond ((equal (HostModule-name m) "swift-package") (run-manifests swiftc (manifest-api swiftc) (files-of "swift-package") 0))
+        ((equal (HostModule-name m) "swift-apple") (run-apple-parse swiftc (files-of "swift-apple") (check-apple)))
+        (t (swift-files wd swiftc m))))
+
+;; Type-check the files of swift-apple with the iOS Simulator SDK, as their two apps build them. Needs xcrun.
+(def- run-apple () -> i64 (!io !fs-ro !exec)
+  (let* ((files (files-of "swift-apple"))
+         (tc (list "/usr/bin/xcrun" "--sdk" "iphonesimulator" "swiftc" "-typecheck" "-swift-version" "5" "-target" "arm64-apple-ios17.0-simulator"))
+         (touch (list "-parse-as-library" "-import-objc-header" "examples/alienpic/ios/AlienPicApp/AlienPic-Bridging-Header.h"
+                      "-Xcc" "-Iext/touch/core" "-Xcc" "-Iext/touch/ios")))
+    (cond ((fx> (check-apple) 0) 1)
+          ((not (sh/exec-p "/usr/bin/xcrun")) (need nil "--apple needs xcrun"))
+          (t (fx+ (step "AlienPic: SwiftUI bridge and native views" (append tc (append touch (list (nth 0 files) (nth 1 files)))))
+                  (step "AlienGamesMetalApp" (append tc (list (nth 2 files)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Tools
+;; ---------------------------------------------------------------------------
+
+;; The digits at i, as a number, or -1.
+(def- number-at ((txt str) (i i64) (acc i64)) -> i64
+  (let ((c (if (and (fx>= i 0) (fx< i (len txt))) (byte txt i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57)) (number-at txt (fx+ i 1) (fx+ (fx* (if (fx< acc 0) 0 acc) 10) (fx- c 48))) acc)))
+
+;; Print the version that follows key in the output of the tool, and fail when it is older than major.minor.
+(def- check-version ((what str) (argv (list str)) (key str) (major i64) (minor i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r (run-limited argv)) (out (cat (at r 1) (at r 2))) (i (s/index-of out key)) (from (fx+ i (len key)))
+         (a (if (fx< i 0) -1 (number-at out from -1))) (dot (fx+ from (len (str a)))) (b (if (fx< a 0) -1 (number-at out (fx+ dot 1) 0))))
+    (print (cat "[INFO] host_sources_test: " what " " (str a) "." (str b)))
+    (need (and (fx= (at r 0) 0) (or (fx> a major) (and (fx= a major) (fx>= b minor))))
+      (cat what " is older than " (str major) "." (str minor) ", or prints no version (rc=" (str (at r 0)) "):\n" out))))
+
+;; $JAVA_HOME/bin/javac first, so a pinned JDK stays pinned, then PATH.
+(def- find-javac () -> (? str) (!fs-ro !exec)
+  (let* ((jh (or (sh/getenv "JAVA_HOME") "")) (cand (cat jh "/bin/javac")))
+    (if (and (not (equal jh "")) (sh/exec-p cand)) cand (sh/which "javac"))))
+
+;; Compile the modules with this extension by f, in the order of the registry. Returns how many had no failure.
+(def- each-module ((ms (list HostModule)) (ext str) (f (fn (HostModule) i64 (!io !fs !fs-ro !exec))) (acc i64)) -> i64
+  (!io !fs !fs-ro !exec)
+  (cond ((null ms) acc)
+        ((equal (HostModule-ext (car ms)) ext) (each-module (cdr ms) ext f (if (fx= (funcall f (car ms)) 0) (fx+ acc 1) acc)))
+        (t (each-module (cdr ms) ext f acc))))
+
+;; Without the tool, the number of modules with this extension that are skipped: none where the tool is required.
+(def- skipped ((tool str) (what str) (ext str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (fx> (absent tool what) 0) 0 (each-module (modules) ext (lambda ((_m HostModule)) 0) 0)))
+
+;; Java, then Kotlin against its classes. The coroutines jar is that of kotlinc or $KOTLINX_COROUTINES_JAR, which must
+;; exist when it is set. Returns the number of modules that are done, less one for each other failure.
+(def- java-kotlin ((wd str) (javac str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((old (check-version "javac" (list javac "-version") "javac " 17 0)) (android (android-classes wd javac))
+         (java (if (fx> android 0) 0 (each-module (modules) ".java" (lambda ((m HostModule)) (java-module wd javac m)) 0)))
+         (kotlinc (sh/which "kotlinc")) (lib (if (null kotlinc) "" (kotlin-lib kotlinc)))
+         (named (or (sh/getenv "KOTLINX_COROUTINES_JAR") "")) (jar (if (equal named "") (cat lib "kotlinx-coroutines-core-jvm.jar") named)))
+    (fx- (fx+ java
+               (cond ((and (not (equal named "")) (not (sh/file-p named))) (fx- 0 (need nil (cat "KOTLINX_COROUTINES_JAR: no file " named))))
+                     ((or (null kotlinc) (not (sh/file-p jar))) (skipped "kotlinc with kotlinx-coroutines-core-jvm.jar" "Kotlin files" ".kt"))
+                     ((fx> android 0) 0)
+                     (t (let ((bad (fx+ (check-version "kotlinc" (list kotlinc "-version") "kotlinc-jvm " 2 0) (kotlin-deps wd kotlinc lib jar))))
+                          (fx- (each-module (modules) ".kt" (lambda ((m HostModule)) (kotlin-module wd kotlinc lib m)) 0) bad)))))
+         (fx+ old android))))
+
+;; Every Swift module. Returns as java-kotlin does.
+(def- all-swift ((root str) (wd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((bad (fx+ (swift-deps root wd) (check-version "swiftc" (list swiftc "--version") "Swift version " 6 0))))
+    (fx- (each-module (modules) ".swift" (lambda ((m HostModule)) (swift-module wd swiftc m)) 0) bad)))
+
+;; Check the list, then compile what the tools at hand can compile. Every module must be compiled or skipped for want of
+;; its tool, so a compiler that is never called is a failure. Returns the number of failures.
+(def- run ((wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((listed (check-list)) (javac (find-javac)) (swiftc (sh/which "swiftc"))
+         (jvm (if (null javac) (fx+ (skipped "javac" "Java files" ".java") (skipped "javac" "Kotlin files" ".kt")) (java-kotlin wd javac)))
+         (done (fx+ jvm (if (null swiftc) (skipped "swiftc" "Swift files" ".swift") (all-swift (or (sh/cwd) ".") wd swiftc)))))
+    (fx+ listed (need (fx= done (len (modules))) "not every module was compiled, or something they need failed"))))
+
+;; Entry point, from the root of the checkout. Exits with 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (or (null args) (equal args (list "--apple")))) (progn (print-err "usage: host_sources_test.aln [--apple]") 2))
+          ((null (sh/find-timeout)) (if (fx= (if (null args) (absent "timeout or gtimeout" "all files") (need nil "--apple needs timeout or gtimeout")) 0) 0 1))
+          ((fx= (if (null args) (sh/with-temp-dir "host-sources" (lambda ((wd str)) (run wd))) (run-apple)) 0) 0)
+          (t 1))))

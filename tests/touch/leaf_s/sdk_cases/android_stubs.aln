@@ -493,7 +493,8 @@
           "    public static final int MATCH_PARENT = -1, WRAP_CONTENT = -2;"
           "    public int width, height; public LayoutParams(int w, int h) { width = w; height = h; }" "  }"
           "  public static class MarginLayoutParams extends LayoutParams {"
-          "    public int leftMargin, topMargin; public MarginLayoutParams(int w, int h) { super(w, h); }" "  }"
+          "    public int leftMargin, topMargin; public MarginLayoutParams(int w, int h) { super(w, h); }"
+          "    public void setMargins(int l, int t, int r, int b) { leftMargin = l; topMargin = t; }" "  }"
           "  private final List<View> kids = new ArrayList<View>(); private boolean clipC = true, clipP = true;"
           "  public int childCountCalls = 0; public Runnable onRemove;"
           (:wctor "ViewGroup")

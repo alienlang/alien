@@ -567,6 +567,8 @@
       "tests/touch/unit/test_r79_vnode_admission.aln"
       "tests/touch/aot/test_r79_aot_str_pool.aln"
       "tests/touch/aot/test_kotlin_turn_runner.aln"
+      "tests/touch/host_source_stubs.aln"
+      "tests/touch/host_sources_test.aln"
       "tests/touch/unit/test_wave3_amev_validation.aln"
       "tests/touch/aot/test_aot_arm64_minimal.aln"
       "tests/touch/aot/test_r80_arm64_m4_fuzz.aln"
@@ -1706,7 +1708,7 @@
       ((and (= rc 77) (s/contains out "[SKIP] Kotlin AlienTurnRunner probe:")) 0)
       (t (progn (print-err (cat "[FAIL] " label " (rc=" (str rc) ", " (str ms) " ms)")) 1)))))
 
-;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration, web bundler & Kotlin turn runner.
+;; Shard 1 (disjoint scratch root/s1): Phase 0, Wave 1C, CLI integration, web bundler, Kotlin turn runner & host sources.
 (def- run-shard-1 ((root str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((phase0-dir (cat root "/phase0"))
          (_ (sh/mkdir-p phase0-dir))
@@ -1718,8 +1720,10 @@
                 (list "build/alien-run" "--no-cache" "tests/touch/test_touch_cli.aln" (cat root "/cli"))))
          (f41 (run "Pure ES module IIFE core bundler (touch.web_bundle)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/unit/test_web_bundle.aln")))
-         (f43 (kotlin-turn-runner-suite root)))
-    (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 f43)))))))
+         (f43 (kotlin-turn-runner-suite root))
+         (f44 (run "Every Swift, Kotlin and Java host file of the mobile SDKs and examples compiles"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/host_sources_test.aln"))))
+    (+ f2 (+ f3 (+ f3m (+ f12 (+ f41 (+ f43 f44))))))))
 
 ;; Shard 2 (disjoint scratch root/s2): Wave 1 smoke, size budgets, iOS, Android, Wave 3, Desktop host & Studio v12.
 (def- run-shard-2 ((root str) (assets str)) -> i64 (!io !fs !fs-ro !exec !try)
