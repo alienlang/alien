@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Capstone kernel self-tests now index per-domain capability tables in a verified Typed Alien-S leaf.
+  The leaf checks that the complete table fits, and the kernel traps an invalid index before a caller can use it.
 - AlienTouch codecs share their packet headers, header admission, and State decode setup, and the Typed Alien-S
   byte scan now finds the native effect body too. Patch reservation stayed in C, where a 64-bit end sum keeps a
   corrupt writer length from wrapping the capacity check. `am_codec.c` loses 7 lines and 38 bytes. Against base
