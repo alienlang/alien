@@ -323,7 +323,7 @@ not read ALNNMB1 or Parquet files directly.
 
 ## Using AlienDW with Universal AlienMVC & Verified Privacy (Level 3)
 
-Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analytics directly onto their AlienDB store via [`lib/mvc/warehouse.aln`](../lib/mvc/warehouse.aln) and [`lib/mvc/dw_proj.aln`](../lib/mvc/dw_proj.aln):
+Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analytics directly onto their AlienDB store via [`lib/mvc/shell_mods/warehouse.aln`](../lib/mvc/shell_mods/warehouse.aln) and [`lib/mvc/shell_mods/dw_proj.aln`](../lib/mvc/shell_mods/dw_proj.aln):
 
 - **Physical PII stripping before storage**: `mvc-dw-derive-schema` and `mvc-dw-project-snap` build a privacy-projected shadow `DbSnap` that physically omits `VIS-OWNER` and non-`PURP-ANALYTICS` fields before calling `dw.db_cdc_actor/dw-htap-durable-start`, and verify `.mvc_dw_projection.sha256` on startup.
 - **Pre-filtered owner-scoped AQL**: `mvc-dw-query-owner-aql` materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` before AQL binding and structurally rejects joins; admin rollups (`mvc-dw-query-admin-aql`) enforce trusted role checks and the live erasure/consent deny fence.

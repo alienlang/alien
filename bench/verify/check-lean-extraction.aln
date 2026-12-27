@@ -442,7 +442,7 @@
       (list "bench/verify/mvc/MvcGuardProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite mvc-guard --update")
     (script-entry "mvc-sync" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "mvc-sync" "--check")
       (list "bench/verify/mvc/SyncCursorProofs.lean")
-      (list "lib/mvc/sync.aln" "bench/verify/mvc/sync_cursor_mutants.sexp"
+      (list "lib/mvc/sync_mods/sync.aln" "bench/verify/mvc/sync_cursor_mutants.sexp"
             "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
       (list "bench/verify/mvc/SyncCursorProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite mvc-sync --update")
     (script-entry "dw-zone" "bench/verify/bound/check-bound-extraction.aln" (list "--suite" "dw-zone" "--check")

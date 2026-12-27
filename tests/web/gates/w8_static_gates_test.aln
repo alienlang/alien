@@ -57,14 +57,14 @@
 (def- monitor-allowlist () -> (list str)
   (list "lib/web/cache_mods/cache.aln" "lib/web/cache_mods/cache_attach.aln" "lib/web/data.aln" "lib/web/dev_host.aln" "lib/web/dev_reload.aln"
         "lib/web/h3_server.aln" "lib/web/live_acr.aln" "lib/web/proxy.aln" "lib/web/ratelimit.aln" "lib/web/rpc_net.aln"
-        "lib/web/server.aln" "lib/web/tls_split.aln" "lib/web/webhook.aln" "lib/mvc/app.aln" "lib/mvc/job.aln" "lib/mvc/model.aln"
+        "lib/web/server.aln" "lib/web/tls_split.aln" "lib/web/webhook.aln" "lib/mvc/app.aln" "lib/mvc/shell_mods/job.aln" "lib/mvc/model.aln"
         "lib/mvc/ratelimit.aln" "lib/mvc/storage_active.aln" "lib/mvc/stream.aln" "lib/mvc/telemetry.aln"))
 
 ;; The Wave 8 library modules (§3.1).
 (def- wave8-modules () -> (list str)
   (list "lib/mvc/live_core.aln" "lib/mvc/live_diff.aln" "lib/mvc/live.aln" "lib/mvc/live_registry.aln" "lib/mvc/stream_live.aln"
         "lib/mvc/auth_cbor.aln" "lib/mvc/auth_core.aln" "lib/mvc/auth_mfa_core.aln" "lib/mvc/auth_flows.aln" "lib/mvc/auth_oidc.aln"
-        "lib/mvc/auth_session.aln" "lib/mvc/admin_core.aln" "lib/mvc/admin.aln" "lib/web/client_core.aln" "lib/web/client.aln"
+        "lib/mvc/auth_session.aln" "lib/mvc/shell_mods/admin_core.aln" "lib/mvc/shell_mods/admin.aln" "lib/web/client_core.aln" "lib/web/client.aln"
         "lib/web/compress_stream.aln" "lib/web/compress_stream_io.aln" "lib/compressors_mods/brotli.aln" "lib/compressors_mods/brotli_huff.aln" "lib/compressors_mods/brotli_dict.aln"
         "lib/compressors_mods/brotli_xform.aln" "lib/compressors_mods/inflate_stream.aln"))
 

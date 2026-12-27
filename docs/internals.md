@@ -1448,10 +1448,10 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   [`web.client`](../lib/web/client.aln) (`--acr`) layers one gate actor and a fixed `K`-worker pool (zero
   `monitor` calls, liveness via `__acr_rt_pid_alive`) over `acr_http_pool/http-pool-request-pinned-ex`.
 - **The AlienMVC admin console is split into a pure core and an ACR shell**:
-  [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, `--target wasm32`) validates
+  [`mvc.admin_core`](../lib/mvc/shell_mods/admin_core.aln) (`--caps none --strict-types`, `--target wasm32`) validates
   the `defadmin` registry, projects rows to allowlisted non-secret cells, filters submitted fields, and
   plans each write as pure data (`AdminPin`, `AdminOp`) in the fixed 403, 404, 405, 428, 400, 412, no-op
-  order, with the step-up `OpAssertNotExpired` checks first in `ops`. [`mvc.admin`](../lib/mvc/admin.aln)
+  order, with the step-up `OpAssertNotExpired` checks first in `ops`. [`mvc.admin`](../lib/mvc/shell_mods/admin.aln)
   (`--acr`) holds the `defadmin` macro, which expands into a single-dependency `defcontroller`, maps plans
   one-to-one onto `RowPrecondition` and `RepoWriteOp`, and runs them with `repo-write-batch-pinned`.
   The planner passes no closures across modules: page reads and projections are the `ReadKind` data type,

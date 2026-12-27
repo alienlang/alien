@@ -114,14 +114,14 @@ AlienMVC enforces a strict compile-time split between a **100% pure core** (`--c
 - **Pure Core**
   - **Modules (schema & web)**: [`changeset.aln`](../lib/mvc/changeset.aln), [`schema.aln`](../lib/mvc/schema.aln), [`types.aln`](../lib/mvc/types.aln), [`params.aln`](../lib/mvc/params.aln), [`view.aln`](../lib/mvc/view.aln)
   - **Modules (forms, auth & tests)**: [`form.aln`](../lib/mvc/form.aln), [`session.aln`](../lib/mvc/session.aln), [`router.aln`](../lib/mvc/router.aln), [`controller.aln`](../lib/mvc/controller.aln), [`test_pure.aln`](../lib/mvc/test_pure.aln)
-  - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/admin_core.aln) (also `--target wasm32`)
+  - **Modules (admin console core)**: [`admin_core.aln`](../lib/mvc/shell_mods/admin_core.aln) (also `--target wasm32`)
   - **Modules (AlienLive)**: [`live_core.aln`](../lib/mvc/live_core.aln), [`live_diff.aln`](../lib/mvc/live_diff.aln) (also `--target wasm32`)
   - **Modules (SaaS auth core)**: [`auth_cbor.aln`](../lib/mvc/auth_cbor.aln), [`auth_core.aln`](../lib/mvc/auth_core.aln), [`auth_mfa_core.aln`](../lib/mvc/auth_mfa_core.aln), [`auth_oidc.aln`](../lib/mvc/auth_oidc.aln) (also `--target wasm32`)
   - **Effects / Caps**: `!pure` (`--caps none`)
   - **Responsibility**: `defschema`, validation, bounded request decoding, `defview`/`deflayout`, CSRF forms, HKDF/AEAD/CSRF codecs, `defroutes` + `BearerScopeTable`, `defcontroller` + `mvc-dispatch-pure`, socket-free test client
 - **Impure ACR & Storage Shell**
-  - **Modules (storage, streams & live)**: [`migrate.aln`](../lib/mvc/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln)
-  - **Modules (jobs, app, admin & auth)**: [`job.aln`](../lib/mvc/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
+  - **Modules (storage, streams & live)**: [`migrate.aln`](../lib/mvc/shell_mods/migrate.aln), [`model.aln`](../lib/mvc/model.aln), [`stream.aln`](../lib/mvc/stream.aln), [`stream_live.aln`](../lib/mvc/stream_live.aln), [`live_registry.aln`](../lib/mvc/live_registry.aln), [`live.aln`](../lib/mvc/live.aln)
+  - **Modules (jobs, app, admin & auth)**: [`job.aln`](../lib/mvc/shell_mods/job.aln), [`app.aln`](../lib/mvc/app.aln), [`admin.aln`](../lib/mvc/shell_mods/admin.aln), [`auth_session.aln`](../lib/mvc/auth_session.aln), [`auth_flows.aln`](../lib/mvc/auth_flows.aln), [`test_acr.aln`](../lib/mvc/test_acr.aln)
   - **Effects / Caps**: `!io !actors !fs !fs-ro !try`
   - **Responsibility**: `DiskDb` + `defmigration`, `defmodel` + data-only delta-replicated `MvcRepo`, typed `StreamBroker` + SSE + `/mvc/stream.js`, expiry-fenced durable jobs & cron, `mvc-serve` + HTTP/1.1 keep-alive + graceful drain, loopback test fixtures
 
@@ -539,7 +539,7 @@ build/alien --acr --strict-types -O2 --lib-dir lib --file examples/mvc/alienmvc_
 
 ## 8. Durable Background & Cron Jobs (`mvc.job`)
 
-[`mvc.job`](../lib/mvc/job.aln) provides durable at-least-once background queues and Vixie cron schedules backed by `_mvc_jobs`, `_mvc_job_dlq`, and `_mvc_cron_state`:
+[`mvc.job`](../lib/mvc/shell_mods/job.aln) provides durable at-least-once background queues and Vixie cron schedules backed by `_mvc_jobs`, `_mvc_job_dlq`, and `_mvc_cron_state`:
 
 - **Transactional outbox**: domain transactions enqueue `JobInsert` records atomically inside the same `MvcRepo` write batch (`OpInsertOutboxJob`), with writer-enforced `idempotency-key` uniqueness and `64 KiB` payload cap.
 - **`O(log N)` per-queue claiming & expiry-checked `lease-epoch` fencing**: `_mvc_jobs` maintains ordered composite per-queue indexes (`_mvc_jobs_q_due`, `_mvc_jobs_q_exp`).
@@ -650,7 +650,7 @@ Those definitions then compile directly to target-native view and runtime backen
 
 ### 9.2 Authenticated Multi-Platform Live Sync (`mvc.sync` & `mvc.sync_broker`)
 
-- **[`lib/mvc/sync.aln`](../lib/mvc/sync.aln)** (`--caps none --strict-types`, `wasm32-web` ready):
+- **[`lib/mvc/sync_mods/sync.aln`](../lib/mvc/sync_mods/sync.aln)** (`--caps none --strict-types`, `wasm32-web` ready):
   - Defines authoritative replay-idempotent `SyncDelta` (`'put | 'delete | 'set-state`; never `'toggle`) and strict `mvc-delta-v1` SSE framing (watermark namespace `"v1/sync/<channel>"` disjoint from HTML `mvc-op`, depth `<= 16` pre-scan + `json/parse-unique` + zero raw/escaped `\u0000`).
   - Provides a 3-state generation-qualified `SyncCursor` (`SyncLive | SyncNeedsResync(target-gen, min-seq) | SyncRevoked`) and a principal-bound, target-budgeted `SyncOutbox` (Desktop/Touch `256` entries / `256 KiB`; AlienOS `16` entries / `8 KiB`) persisting `expected-ver` with universal `client-session-gen` callback fencing.
 - **[`lib/mvc/sync_broker.aln`](../lib/mvc/sync_broker.aln)** (`--acr --strict-types`):
@@ -670,7 +670,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 ### 9.4 Native Desktop (`mvc.desktop` & `touch.desktop_host`)
 
-- **Pure-Alien Offline-First Desktop Host ([`lib/mvc/desktop.aln`](../lib/mvc/desktop.aln) + [`lib/mvc/display.aln`](../lib/mvc/display.aln))**:
+- **Pure-Alien Offline-First Desktop Host ([`lib/mvc/shell_mods/desktop.aln`](../lib/mvc/shell_mods/desktop.aln) + [`lib/mvc/shell_mods/display.aln`](../lib/mvc/shell_mods/display.aln))**:
   - Runs over **one authoritative `DiskDb` root** (`disk-db-open-mode` 4-arg + empty-dir-only `disk-db-create` + atomic `disk-db-exec-txn-checked` with reserved sync metadata table `65500`).
   - Lays out `defui-view` trees via `AM_PROFILE_UI_V1`, validates via `browser.paint/compositor-validate-display-list` (`HIT-ACTION` bounds-checked everywhere), caches full-frame RGBA/PNG pixels via built-in SHA-256 `mvc-display-frame-fingerprint` (unconditionally refreshing hit bindings), and closes cleanly with checkpoint + fence + FD checks.
 - **Pure-Alien `AMBP v1` Desktop Host ([`lib/touch/desktop_host.aln`](../lib/touch/desktop_host.aln))**:
@@ -707,7 +707,7 @@ Universal AlienMVC scales progressively without adding dependencies or boilerpla
 - **Level 2 (`privacy.{policy,erasure}`, [`mvc.privacy`](../lib/mvc/privacy.aln))**:
   - Declare one `PrivacyPolicy` per table (`VIS-OWNER`, `VIS-PUBLIC`, `PURP-CORE`..`PURP-AI-ASSIST`) to get authoritative owner-derived row projection, parse-filter-reserialize `SyncDelta` guards, and O(N) paginated restart-resumable AlienDB erasure journals (`65510..65511`).
   - Produces **free per-app Lean 4 certificates** proved directly over the `alien-lean`-extracted runtime checker ([Verified Privacy Guide](privacy.md)).
-- **Level 3 ([`mvc.dw_proj`](../lib/mvc/dw_proj.aln), [`mvc.warehouse`](../lib/mvc/warehouse.aln))**:
+- **Level 3 ([`mvc.dw_proj`](../lib/mvc/shell_mods/dw_proj.aln), [`mvc.warehouse`](../lib/mvc/shell_mods/warehouse.aln))**:
   - Derive a validated `DwProjectionSpec` that physically strips `VIS-OWNER` columns (`private_notes`, `email`) before passing a shadow `DbSnap` to [`dw.db_cdc_actor`](../lib/dw/db_cdc_actor.aln).
   - Runs pre-filtered owner-scoped **AlienQL (AQL)** analytics (`mvc-dw-query-owner-aql`) with optional parameterized SQL export rendering ([`dw.sql_render`](../lib/dw/sql_render.aln)).
 - **Level 4 ([`mvc.ml`](../lib/mvc/ml.aln), 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW ([`dw.ml_bridge`](../lib/dw/ml_bridge.aln)), rank feeds with SIMD ANN + [`ml.recsys_serve`](../lib/ml/recsys_serve_mods/recsys_serve.aln), and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams ([`ml.infer_openai`](../lib/ml/serve_mods/infer_openai.aln)).
@@ -837,7 +837,7 @@ AlienMVC provides passkeys, TOTP MFA with recovery codes, and OIDC social login 
 
 `defadmin` turns `defschema` tables into an operator-only console (design: [Admin Console §5.9](designs/web/alien-web-wave8-design.md#59-part-d2-auto-generated-defmodel-admin-console)).
 
-The pure core [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning, and keyset cursors. The `--acr` shell [`mvc.admin`](../lib/mvc/admin.aln) owns the macro, generated controller, and repository calls.
+The pure core [`mvc.admin_core`](../lib/mvc/shell_mods/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning, and keyset cursors. The `--acr` shell [`mvc.admin`](../lib/mvc/shell_mods/admin.aln) owns the macro, generated controller, and repository calls.
 
 ```lisp
 ;; From tests/mvc/mvc_w8_admin_acr_test.aln (AppDeps carries the services and the step-up marker table id).
