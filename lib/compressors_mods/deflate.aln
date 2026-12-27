@@ -18,7 +18,7 @@
           deflate-compress deflate-compress-level deflate-compress-batch deflate-compress-batch-at-epoch
           zlib-decompress zlib-decompress-limit zlib-decompress-range zlib-decompress-at-limit zlib-decompress-at-ctx
           zlib-compress zlib-compress-level zlib-compress-filtered-level
-          gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
+          gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level gz-trailer
           GzipOpts make-gzipopts gzipopts-name gzipopts-comment gzipopts-extra gzipopts-mtime gzipopts-hcrc
           gzip-compress-opts gzip-decompress-single zlib-decompress-budget
           DeflateErr DeflateOutputLimit DeflateWorkBudget DeflateCorrupt DeflateTrailing
@@ -1654,21 +1654,32 @@
   ;; Compresses data to an RFC 1950 zlib stream at the default level 6.
   (def zlib-compress ((data str)) -> str (zlib-compress-level data 6))
 
+  ;; Builds fixed gzip header bytes at macro expansion time.
+  (defmacro frame-bytes (&rest bs)
+    (let ((pack (lambda (self xs acc) (if (null xs) acc (self self (cdr xs) (cat acc (bytes-byte (car xs))))))))
+      (pack pack bs "")))
+
   ;; Optional RFC 1952 gzip header metadata (name, comment, extra field, mtime, and header CRC-16 toggle).
   (struct GzipOpts (name str) (comment str) (extra str) (mtime i64) (hcrc bool))
 
-  ;; Encodes an RFC 1952 gzip member header for level lv and options o.
+  ;; Encodes an RFC 1952 gzip member header. Its first word packs magic, method and flags.
   (def- gz-head ((lv i64) (o GzipOpts)) -> str
     (let* ((nm (gzipopts-name o)) (cm (gzipopts-comment o)) (ex (gzipopts-extra o))
            (flg (fxor (fxor (if (gzipopts-hcrc o) 2 0) (if (fx> (len ex) 0) 4 0)) (fxor (if (fx> (len nm) 0) 8 0) (if (fx> (len cm) 0) 16 0))))
-           (h (bytes-concat (list (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (bytes-byte flg) (le32-str (gzipopts-mtime o))
-                                  (bytes-byte (cond ((fx= lv 9) 2) ((fx= lv 1) 4) (t 0))) (bytes-byte 255)
+           (h (bytes-concat (list (bytes-u32 (fxor 559903 (fxshl flg 24))) (le32-str (gzipopts-mtime o))
+                                  (cond ((fx= lv 9) (frame-bytes 2 255)) ((fx= lv 1) (frame-bytes 4 255)) (t (frame-bytes 0 255)))
                                   (if (fx> (len ex) 0) (cat (le16-str (len ex)) ex) "")
                                   (if (fx> (len nm) 0) (cat nm (bytes-byte 0)) "") (if (fx> (len cm) 0) (cat cm (bytes-byte 0)) "")))))
       (if (gzipopts-hcrc o) (cat h (le16-str (crc32 h))) h)))
 
-  ;; Compresses data wrapped in an RFC 1952 gzip header and CRC-32/ISIZE trailer.
-  (def- gz-wrap ((data str) (lv i64) (opts GzipOpts)) -> str (enc/deflate-compress-framed data lv (gz-head lv opts) (cat (le32-str (crc32 data)) (le32-str (len data)))))
+  ;; Builds the 8-byte gzip trailer (CRC-32 then ISIZE, little-endian) for crc in [0, 2^32) and byte length n.
+  ;; One packed word is faster, but at n >= 2^28 it would reach the 61-bit fixnum sign bit, so split it there.
+  (def gz-trailer ((crc i64) (n i64)) -> str
+    (if (fx< n 268435456) (bytes-u64 (fxor crc (fxshl n 32))) (cat (bytes-u32 crc) (bytes-u32 n))))
+
+  ;; Wraps the stream with its header and CRC-32/ISIZE trailer.
+  (def- gz-wrap ((data str) (lv i64) (head str)) -> str
+    (enc/deflate-compress-framed data lv head (gz-trailer (crc32 data) (len data))))
 
   ;; Returns exact encoded byte length of the RFC 1952 gzip header for opts without allocating it.
   (def- gz-head-len ((o GzipOpts)) -> i64
@@ -1682,10 +1693,14 @@
           ((fx> (len (gzipopts-extra opts)) 65535) (res/Err "gzip: extra field longer than 65535 bytes"))
           ((or (fx< (gzipopts-mtime opts) 0) (fx> (gzipopts-mtime opts) 4294967295)) (res/Err "gzip: mtime out of range"))
           ((fx> (gz-head-len opts) 67108854) (res/Err "gzip: header exceeds 64 MiB string limit"))
-          (t (res/Ok (gz-wrap data (enc/norm-level level) opts)))))
+          (t (res/Ok (let ((lv (enc/norm-level level))) (gz-wrap data lv (gz-head lv opts)))))))
 
   ;; Compresses data to an RFC 1952 gzip stream at compression level 0..9 with default header options.
-  (def gzip-compress-level ((data str) (level i64)) -> str (gz-wrap data (enc/norm-level level) (make-gzipopts "" "" "" 0 nil)))
+  (def gzip-compress-level ((data str) (level i64)) -> str
+    (let ((lv (enc/norm-level level)))
+      (gz-wrap data lv (cond ((fx= lv 9) (frame-bytes 31 139 8 0 0 0 0 0 2 255))
+                             ((fx= lv 1) (frame-bytes 31 139 8 0 0 0 0 0 4 255))
+                             (t (frame-bytes 31 139 8 0 0 0 0 0 0 255))))))
 
   ;; Compresses data to an RFC 1952 gzip stream at the default level 6.
   (def gzip-compress ((data str)) -> str (gzip-compress-level data 6))

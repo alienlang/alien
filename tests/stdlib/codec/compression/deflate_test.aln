@@ -815,6 +815,37 @@
         ("gzip bit flips (FHCRC): only padding bits pass"
          (let ((k (flips-accepted full 0 t d 0))) (and (fx>= k 0) (fx<= k 7))))))))
 
+;; True when gz-trailer encodes ISIZE n as the little-endian hex isize after CRC-32 values 0xFFFFFFFF, 0x80000000 and 0.
+(def- gz-trailer-is? ((n i64) (isize str)) -> bool
+  (and (equal (z/gz-trailer 4294967295 n) (unhex (cat "ffffffff" isize)))
+       (equal (z/gz-trailer 2147483648 n) (unhex (cat "00000080" isize)))
+       (equal (z/gz-trailer 0 n) (unhex (cat "00000000" isize)))))
+
+;; True when level lv writes the exact 10-byte header with XFL byte xfl and the exact 8-byte trailer of "123456789",
+;; through both the default and the explicit-options entry points, plus the MTIME bytes when options set them.
+(def- gz-frame-is? ((lv i64) (xfl str)) -> bool
+  (let* ((d "123456789") (g (z/gzip-compress-level d lv)) (n (len g))
+         (timed (z/gzip-compress-opts d lv (z/make-gzipopts "" "" "" 4294967295 nil))))
+    (and (equal (sub g 0 10) (unhex (cat "1f8b080000000000" xfl "ff")))
+         (equal (sub g (fx- n 8) n) (unhex "2639f4cb09000000"))
+         (gz-ok g d)
+         (ok-is (z/gzip-compress-opts d lv (z/make-gzipopts "" "" "" 0 nil)) g)
+         (ok-is timed (cat (unhex (cat "1f8b0800ffffffff" xfl "ff")) (sub g 10 n))))))
+
+;; Exact gzip header and trailer bytes, including the ISIZE range where the packed trailer word would overflow.
+(def- t-gz-frame ((tl Tally)) -> Tally
+  (checks tl
+    ("gzip trailer bytes at ISIZE 0" (gz-trailer-is? 0 "00000000"))
+    ("gzip trailer bytes at ISIZE 2^28 - 1" (gz-trailer-is? 268435455 "ffffff0f"))
+    ("gzip trailer bytes at ISIZE 2^28" (gz-trailer-is? 268435456 "00000010"))
+    ("gzip trailer bytes at ISIZE 2^29 - 24" (gz-trailer-is? 536870888 "e8ffff1f"))
+    ("gzip frame bytes at level 0" (gz-frame-is? 0 "00"))
+    ("gzip frame bytes at level 1" (gz-frame-is? 1 "04"))
+    ("gzip frame bytes at level 6" (gz-frame-is? 6 "00"))
+    ("gzip frame bytes at level 9" (gz-frame-is? 9 "02"))
+    ("gzip empty input ends in an all-zero trailer"
+     (let ((g (z/gzip-compress ""))) (equal (sub g (fx- (len g) 8) (len g)) (rep (bytes-byte 0) 8))))))
+
 ;; Raw vectors for the fast decoder's output margin, distance check, literal batching and cross-lane copy.
 ;; The dynamic streams end with empty fixed blocks so input lookahead does not force the critical symbol slow.
 (def- t-fast-guards ((tl Tally)) -> Tally
@@ -4710,7 +4741,7 @@
 (def main () -> str
   (let ((tl (run-suites (make-tally nil 0)
               t-checksums t-roundtrips t-encoder-shape t-ratios t-python-vectors t-overlap t-fast-guards
-              t-raw-errors t-zlib t-gzip t-limits t-w4a t-w9b t-w4b-a t-zfilt-zrun t-sparse-fast t-zlib-range
+              t-raw-errors t-zlib t-gzip t-gz-frame t-limits t-w4a t-w9b t-w4b-a t-zfilt-zrun t-sparse-fast t-zlib-range
               t-o1-stack t-o1-stack-enc-sparse t-batch-and-range-regress t-chunk-and-overlap-regress
               t-gzip-header-cap t-cinfo-window t-into-reuse
               t-round2-audit t-round3-audit t-round5-audit t-round6-audit t-round7-audit t-round8-audit
