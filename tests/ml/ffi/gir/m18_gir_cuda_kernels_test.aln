@@ -1,9 +1,9 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_gir_cuda_kernels_test.aln -- Pure-Alien GIR parity, C-ABI, ISA, and O2
-;;; verification suite for ext/ml/kernels/emit_cuda_kernels*.aln (29 kernels).
+;;; verification suite for ext/ml/kernels/emit_core_mods/emit_cuda_kernels*.aln (29 kernels).
 ;;;
 ;;; Verifies:
-;;;   1. Pure --caps none compilation of ext/ml/kernels/emit_cuda_kernels.aln.
+;;;   1. Pure --caps none compilation of ext/ml/kernels/emit_core_mods/emit_cuda_kernels.aln.
 ;;;   2. Deterministic 0-byte diff emission of rt_cuda_kernels_ptx.h (RT_CUDA_HALF_PTX + RT_CUDA_VEC_PTX).
 ;;;   3. Full module and per-entry verification via ptx_emit_cabi_verify, ml.ptx_verify_isa,
 ;;;      and ml.ptx_verify_o2 (verify-lowered-ptx-structure, verify-lowered-ptx-isa, verify-lowered-ptx-cabi).
@@ -294,9 +294,9 @@
   (let* ((alien (find-alien))
          (ar (find-alien-run))
          (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
-                                     "--file" "ext/ml/kernels/emit_cuda_kernels.aln" "--check-only") ""))
-         (ck-src (read-file "ext/ml/kernels/emit_cuda_kernels.aln"))
-         (hk-src (read-file "ext/ml/kernels/emit_cuda_kernels_half.aln")))
+                                     "--file" "ext/ml/kernels/emit_core_mods/emit_cuda_kernels.aln" "--check-only") ""))
+         (ck-src (read-file "ext/ml/kernels/emit_core_mods/emit_cuda_kernels.aln"))
+         (hk-src (read-file "ext/ml/kernels/emit_core_mods/emit_cuda_kernels_half.aln")))
     (check! (cat "emit_cuda_kernels.aln --caps none check-only: " (at cap-res 2)) (fx= (at cap-res 0) 0))
     (check! "emit_cuda_kernels.aln <= 1000 LOC" (fx<= (length (s/split-lines ck-src)) 1000))
     (check! "emit_cuda_kernels_half.aln <= 1000 LOC" (fx<= (length (s/split-lines hk-src)) 1000))
