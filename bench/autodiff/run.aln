@@ -66,6 +66,47 @@
         (if (and (fixnump ns) (fx> ns 0)) ns (error (cat "invalid timing: " out))))
       (error (cat (arm-name arm) " expected checksum " want ": " out)))))
 
+;; Reads an exact counter from the --gc-stats line, failing closed on a missing value.
+(def- gc-counter ((fields (list str)) (key str)) -> i64
+  (cond
+    ((null fields) (error (cat "Missing GC counter " key)))
+    ((s/starts-with (car fields) key)
+     (let ((n (string-to-number (sub (car fields) (len key) (len (car fields))))))
+       (if (and (fixnump n) (fx>= n 0)) n (error (cat "Invalid GC counter " (car fields))))))
+    (t (gc-counter (cdr fields) key))))
+
+;; Returns allocated bytes for a successful zero-collection run.
+(def- gc-bytes ((repo str) (argv (list str))) -> i64 !exec
+  (let* ((r (sh/exec-in-dir repo nil argv ""))
+         (fields (s/split-ws (at r 2))))
+    (if (and (fx= (at r 0) 0) (fx= (gc-counter fields "GC_COLLECTIONS=") 0))
+      (gc-counter fields "ALLOC_BYTES=")
+      (error (cat "Expected zero collections: " (at r 1) (at r 2))))))
+
+;; Checks allocation growth with equal-width arguments to keep CLI setup allocation fixed.
+(def- check-sin-alloc ((repo str) (cmd (list str)) (mode i64) (label str)) -> bool (!io !exec)
+  (let* ((few (gc-bytes repo (append cmd (list "--args" (cat "(1000000 " (str mode) ")")))))
+         (many (gc-bytes repo (append cmd (list "--args" (cat "(5000000 " (str mode) ")"))))))
+    (if (fx= few many)
+      (progn (print (cat "[PASS] " label " 5M calls: 0 GC / " (str many) " B")) t)
+      (error (cat label " allocated " (str few) " B for 1M calls and " (str many) " B for 5M calls")))))
+
+;; Checks the small and large sine paths plus the real benchmark's Hessian allocation.
+(def- verify-allocations ((repo str) (tmp str) (prefix (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((alien (executable "ALIEN_BIN" (sh/path-join repo "build/alien")))
+         (probe (sh/path-join tmp "sin-probe"))
+         (_built (checked repo (list alien "-O2" "--lib-dir" "lib" "--strict-types" "--caps" "none"
+                                 "--file" "bench/autodiff/sin_probe.aln" "--bin" probe)))
+         (cmd (append prefix (list probe "--gc-stats" "--call" "main")))
+         (hess (gc-bytes repo (append prefix (list (sh/path-join tmp "native") "--gc-stats" "--call" "main" "--" "hessian")))))
+    (if (fx> hess 184544) (error (cat "Hessian allocation exceeded 184544 B: " (str hess)))
+      (progn
+        (print (cat "[PASS] Hessian: 0 GC / " (str hess) " B"))
+        (and (check-sin-alloc repo cmd 0 "Small-angle sine")
+             (check-sin-alloc repo cmd 1 "Cody-Waite sine")
+             (check-sin-alloc repo cmd 2 "Payne-Hanek sine")
+             (check-sin-alloc repo cmd 3 "Zero-tangent sine"))))))
+
 ;; Runs one round in the current arm order and keeps a per-language sample history.
 (def- round-loop ((repo str) (prefix (list str)) (arms (list Arm)) (work str) (want str)
                   (out (map str (list i64)))) -> (map str (list i64)) !exec
@@ -209,6 +250,7 @@
          (let* ((tv (collect-versions repo))
                 (arms (build-arms repo tmp))
                 (prefix (list limit "120" pin "-c" cpu "/usr/bin/env" "OPENBLAS_NUM_THREADS=1" "OMP_NUM_THREADS=1" "GOMAXPROCS=1"))
+                (_alloc (verify-allocations repo tmp prefix))
                 (san? (verify-c-sanitizers repo tmp prefix))
                 (up-b (uptime-capture repo "start")))
            (print (cat "CPU " cpu ", five interleaved samples per workload; median milliseconds"))

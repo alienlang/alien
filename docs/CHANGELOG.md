@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Hyper-dual sine keeps its four lanes unboxed and shares one large-angle reduction
+  across the sine and cosine kernels. The autodiff benchmark checks allocation on
+  both sine ranges and the Hessian workload.
 - Raft skips full chunks of a known term in conflict searches, resolves each chunk once in replication slices,
   and builds the ordered Ready list directly when a follower catches up on commits.
 
