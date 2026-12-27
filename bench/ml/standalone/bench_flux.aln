@@ -1,6 +1,6 @@
-;;; bench/ml/bench_flux.aln -- FLUX.1-schnell 12B text-to-image benchmark: Alien-ML vs PyTorch (Wave 5)
+;;; bench/ml/standalone/bench_flux.aln -- FLUX.1-schnell 12B text-to-image benchmark: Alien-ML vs PyTorch (Wave 5)
 ;;;
-;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_flux.aln --run main -- --ckpt-dir DIR --cond C1[,C2,...]
+;;;   build/alien -O2 --lib-dir lib --file bench/ml/standalone/bench_flux.aln --run main -- --ckpt-dir DIR --cond C1[,C2,...]
 ;;;       [--sizes 512,1024] [--modes bf16,w4] [--iters 5] [--ref-dir DIR] [--out-dir DIR] [--pt]
 ;;; For every weight mode (bf16 exact, w4 = group-128 INT4 weights with BF16 activations) and size: loads the
 ;;; checkpoint, captures the whole image (prep + 4 steps + VAE decode) as one CUDA Graph plus prep+denoise, one

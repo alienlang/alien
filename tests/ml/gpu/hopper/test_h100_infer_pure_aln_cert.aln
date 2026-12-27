@@ -16,6 +16,7 @@
 (import sh :as sh)
 (import sjson :as sj)
 (import crypto :as cr)
+(import h100_cert_sources :as src)
 
 ;; Raises fail-closed certification error when ok is false.
 (def- req! ((ok bool) (msg str)) -> bool (!try)
@@ -54,7 +55,7 @@
     (t nil)))
 (def- valid-hex? ((t0 str) (n i64)) -> bool (and (fx= (len t0) n) (hex-go t0 0 n)))
 
-;; Canonical source files hashed into source_tree_sha256 (must match collector).
+;; Canonical source keys hashed into source_tree_sha256 (must match collector).
 (def- source-files () -> (list str)
   (list "bench/ml/infer/cuda_h100_infer_core_ptx.aln"
         "bench/ml/infer/cuda_h100_infer_f32_ptx.aln"
@@ -64,10 +65,17 @@
         "bench/ml/infer/bench_h100_infer_collect_pure_aln.aln"
         "bench/ml/bench_a100_pt_infer.py"))
 
-;; Computes live source_tree_sha256 in memory.
-(def- live-src-sha-go! ((fs (list str)) (acc str)) -> str (!fs-ro !try)
+;; Bytes of the source at exactly the path key. The infer collector reads these fixed paths and its own hash is
+;; recorded, so a source that moved to another folder fails here. A second copy or a link fails in the lookup.
+(def- source-bytes! ((root str) (key str)) -> str (!fs-ro !try)
+  (let ((path (src/live-path! root key)))
+    (req! (equal path (cat root "/" key)) (cat "source is not at its recorded path: " key))
+    (read-file path)))
+
+;; Computes source_tree_sha256 in memory from the live files under root.
+(def- live-src-sha-go! ((root str) (fs (list str)) (acc str)) -> str (!fs-ro !try)
   (if (null fs) (cr/sha256-hex acc)
-    (live-src-sha-go! (cdr fs) (cat acc (car fs) ":" (cr/sha256-hex (read-file (car fs))) "\n"))))
+    (live-src-sha-go! root (cdr fs) (cat acc (car fs) ":" (cr/sha256-hex (source-bytes! root (car fs))) "\n"))))
 
 ;; Checks --caps none on all 4 PTX modules and verifies zero raw PTX string literals in source.
 (def- check-ptx-sources! ((fs (list str))) -> bool (!io !fs-ro !exec !try)
@@ -78,12 +86,23 @@
            (_n2 (req! (fx< (string-find txt ".version 8." 0) 0) (cat "raw PTX version literal in " f)))
            (_n3 (req! (fx< (string-find txt ".version 7." 0) 0) (cat "raw PTX v7 literal in " f)))
            (_n4 (req! (fx< (string-find txt ".target sm_" 0) 0) (cat "raw PTX target literal in " f)))
-           (r (sh/exec-cmd (list "build/alien" "--check-only" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--file" f) nil)))
+           (r (sh/exec-cmd (list "build/alien" "--check-only" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--lib-dir" "bench/ml/h100" "--file" f) nil)))
       (req! (fx= (at r 0) 0) (cat "--caps none check failed for " f ": " (at r 2)))
       (check-ptx-sources! (cdr fs)))))
 
-;; Emits live dual-arch PTX via subprocess with --lib-dir bench/ml, checks headers/38-entries/reqntid/sm_86-reject, returns 6 SHA-256 hashes.
+;; Requires each H100 driver that imports a bench/ml/h100 module to compile with the documented folders.
+(def- check-programs! ((fs (list str))) -> bool (!exec !try)
+  (if (null fs) t
+    (let ((r (sh/exec-cmd (list "build/alien" "--check-only" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--lib-dir" "bench/ml/h100" "--file" (car fs)) nil)))
+      (req! (fx= (at r 0) 0) (cat "compile check failed for " (car fs) ": " (at r 1) (at r 2)))
+      (check-programs! (cdr fs)))))
+
+;; Emits live dual-arch PTX via subprocess with --lib-dir bench/ml and bench/ml/h100, checks headers/38-entries/reqntid/sm_86-reject, returns 6 SHA-256 hashes.
 (def- part1-live-ptx! () -> (map str str) (!io !fs !fs-ro !exec !try)
+  (check-programs! (list "bench/ml/infer/bench_h100_infer_pure_aln.aln"
+                         "bench/ml/infer/bench_h100_infer_collect_pure_aln.aln"
+                         "bench/ml/multimodal/bench_h100_vit_pure_aln.aln"
+                         "bench/ml/multimodal/bench_h100_multimodal_oss_pure_aln.aln"))
   (check-ptx-sources! (list "bench/ml/infer/cuda_h100_infer_core_ptx.aln"
                             "bench/ml/infer/cuda_h100_infer_f32_ptx.aln"
                             "bench/ml/infer/cuda_h100_infer_w8_ptx.aln"
@@ -106,7 +125,7 @@
                     "    (chk-sc in8 sc8) (chk-sc in9 sc9)\n"
                     "    (print (cat (sj/encode (put (put (put (put (put (put (map) \"wa80\" (cr/sha256-hex wa8)) \"wb80\" (cr/sha256-hex wb8)) \"in80\" (cr/sha256-hex in8)) \"wa90\" (cr/sha256-hex wa9)) \"wb90\" (cr/sha256-hex wb9)) \"in90\" (cr/sha256-hex in9))) \"\\n\")) 0))\n(main)\n"))
          (_w (write-file tmp code))
-         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/ml" tmp) nil))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/ml" "--lib-dir" "bench/ml/h100" tmp) nil))
          (_u (sys-unlink tmp))
          (_rm (sh/rm-rf td)))
     (req! (fx= (at r 0) 0) (cat "Part 1 PTX emission failed: " (at r 1) (at r 2)))
@@ -361,6 +380,41 @@
   (let ((r (validate-result-doc doc is-h100 wa wb inf src name)))
     (req! (eq (car r) 'err) (cat "TAMPER_NOT_REJECTED: " name))))
 
+;; Report of the certified H100 doc against the source tree under root, empty when the doc still holds.
+(def- source-report! ((root str) (dh (map str any)) (wa str) (wb str) (inf str)) -> str (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (live-src-sha-go! root (source-files) "")))))
+    (if (not (eq (at r 0) 'ok)) (str (at r 1))
+      (let ((v (validate-result-doc dh t wa wb inf (at r 1) "H100")))
+        (if (eq (car v) 'err) (str (cdr v)) "")))))
+
+;; Requires the expected report in each tamper state of key (see h100_cert_sources).
+(def- source-tampers-go! ((root str) (key str) (text str) (sts (list (list str))) (dh (map str any))
+                          (wa str) (wb str) (inf str)) -> bool (!fs !fs-ro !exec !try)
+  (if (null sts) t
+    (progn
+      (src/enter-state! (car sts) text)
+      (src/check-report! (car sts) key "" "H100: source_tree_sha256 mismatch" (source-report! root dh wa wb inf))
+      (src/leave-state! (car sts) text)
+      (source-tampers-go! root key text (cdr sts) dh wa wb inf))))
+
+;; Requires the source at key to be refused after it moves to bench/ml/h100, a folder that other certs allow.
+(def- moved-source-tamper! ((root str) (key str) (text str) (dh (map str any)) (wa str) (wb str) (inf str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((st (list "outside" (cat root "/bench/ml/h100/" (sh/basename key)) (cat root "/" key))))
+    (src/enter-state! st text)
+    (let ((rep (source-report! root dh wa wb inf)))
+      (req! (s/contains rep (cat "source is not at its recorded path: " key)) (cat "MOVED_SOURCE_NOT_REJECTED: " rep)))
+    (src/leave-state! st text)))
+
+;; Tampers with the PyTorch rival, the one infer source that sits directly in bench/ml.
+(def- part3-source-tampers! ((dh (map str any)) (wa str) (wb str) (inf str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((root (sh/mktemp-dir "inf60_cert_src")) (key "bench/ml/bench_a100_pt_infer.py"))
+    (src/copy-sources! root (source-files))
+    (let ((text (source-bytes! root key)))
+      (moved-source-tamper! root key text dh wa wb inf)
+      (source-tampers-go! root key text (src/tamper-states root key) dh wa wb inf))
+    (sh/rm-rf root)
+    t))
+
 ;; Runs all 25 adversarial negative tamper tests against certified H100 doc.
 (def- part3-tampers! ((dh (map str any)) (wa str) (wb str) (inf str) (src str)) -> bool (!exec !try)
   (let* ((h2h0 (get dh "head_to_head")) (m1b (get h2h0 "llama3_1b"))
@@ -466,7 +520,7 @@
          (drv-bin (map-get-or o "--driver-bin" "build/bench_h100_infer"))
          (rt-bin (map-get-or o "--rt" "ext/ml/build/alien-ml-rt"))
          (shas (part1-live-ptx!))
-         (src-sha (live-src-sha-go! (source-files) ""))
+         (src-sha (live-src-sha-go! "." (source-files) ""))
          (_m1 (print "CERT_PART1_DUAL_ARCH_PTX_PASS kernels=38 (sm_80 + sm_90a, --caps none, sm_86 rejected)\n"))
          (da (ok! a100-p (sj/decode (read-file a100-p))))
          (dh (ok! h100-p (sj/decode (read-file h100-p))))
@@ -496,6 +550,8 @@
                            "A100 and H100 parity_result_sha256 digests must be distinct"))
          (_m2 (print "CERT_PART2_A100_AND_H100_60CELL_PASS (120/120 cells, exact rival arrays, 4 dtypes, 7/7 GPU-bound parity, 8 sanitizer + 4 ptxas/cubin proofs)\n"))
          (_p3 (part3-tampers! dh (get shas "wa90") (get shas "wb90") (get shas "in90") src-sha))
+         (_p3s (part3-source-tampers! dh (get shas "wa90") (get shas "wb90") (get shas "in90")))
+         (_m3s (print "CERT_PART3_SOURCE_TAMPERS_PASS (changed, deleted, moved, linked and second-copy sources rejected fail-closed)\n"))
          (_m3 (print "CERT_PART3_ADVERSARIAL_TAMPERS_PASS (25/25 rejected fail-closed)\n")))
     (if run-live
       (let* ((ro (sh/exec-cmd (list drv-bin "--call" "main" "--" "--mode" "op-check" "--rt" rt-bin) nil))

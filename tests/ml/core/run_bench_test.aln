@@ -164,7 +164,8 @@
                      "--out-json" fake-results)))
     (if (not (and (sh/mkdir-p fake-ml)
                   (sh/mkdir-p fake-scripts)
-                  (sh/write-atomic (sh/path-join fake-ml "bench_ml.aln") "marker" 384)
+                  (sh/mkdir-p (sh/path-join fake-ml "standalone"))
+                  (sh/write-atomic (sh/path-join fake-ml "standalone/bench_ml.aln") "marker" 384)
                   (sh/cp-file (sh/path-join repo "bench/ml/run_bench.aln") fake-runner)
                   (sh/chmod 493 fake-runner)
                   (fx= (at (sh/exec-cmd (list "/bin/ln" "-s" (sh/path-join repo "lib")
@@ -207,7 +208,7 @@
       9 "update-bench-docs.aln failed (rc=9)")
     t))
 
-;; Compiles bench/ml/bench_infer.aln to temp scratch and verifies strict argument rejection (exit 2) before any run.
+;; Compiles bench/ml/standalone/bench_infer.aln to temp scratch and verifies strict argument rejection (exit 2) before any run.
 (def- test-bench-infer-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let ((alien-bin (resolve-alien-bin repo))
         (infer-bin (sh/path-join dir "bench_infer_cli_bin")))
@@ -216,7 +217,7 @@
       nil)
     (let ((bres (sh/exec-in-dir repo nil
                   (list alien-bin "-O1" "--lib-dir" "lib"
-                        "--file" "bench/ml/bench_infer.aln" "--bin" infer-bin) "")))
+                        "--file" "bench/ml/standalone/bench_infer.aln" "--bin" infer-bin) "")))
       (if (not (fx= (at bres 0) 0))
         (error (cat "benchmark CLI: failed to build bench_infer.aln: " (at bres 1) (at bres 2)))
         nil))
@@ -363,7 +364,7 @@
       "PASS parity row exceeds tolerance")
     t))
 
-;; Compiles bench/ml/merge_a100_recsys.aln and pins positive/negative Sol M1/M2/L3 and Opus L1-L3 assertions.
+;; Compiles bench/ml/standalone/merge_a100_recsys.aln and pins positive/negative Sol M1/M2/L3 and Opus L1-L3 assertions.
 (def- test-merge-a100-recsys-cli ((repo str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((alien-bin (resolve-alien-bin repo))
          (mbin (sh/path-join dir "merge_a100_recsys_bin"))
@@ -384,7 +385,7 @@
     (if (null alien-bin) (error "benchmark CLI: could not locate alien binary to build merge_a100_recsys.aln") nil)
     (let ((bres (sh/exec-in-dir repo nil
                   (list alien-bin "-O1" "--lib-dir" "lib"
-                        "--file" "bench/ml/merge_a100_recsys.aln" "--bin" mbin) "")))
+                        "--file" "bench/ml/standalone/merge_a100_recsys.aln" "--bin" mbin) "")))
       (if (not (fx= (at bres 0) 0))
         (error (cat "benchmark CLI: failed to build merge_a100_recsys.aln: " (at bres 1) (at bres 2)))
         nil))
@@ -419,6 +420,7 @@
       0 "MERGED ")
     (let ((txt1 (sh/read-file-or out-p "")))
       (if (and (s/contains txt1 "\"tf32_enabled\": true")
+               (s/contains txt1 "\"merge\": \"build/alien-run --lib-dir lib bench/ml/standalone/merge_a100_recsys.aln")
                (s/contains txt1 "\"torch.compile(reduce-overhead)\": 70.00")
                (s/contains txt1 "for the 2 fused/sequence cells and 2 passes for the 1 interleaved PLAN_RUN cells")
                (s/contains txt1 "best-of-2 PyTorch modes: cudagraph, eager;")
@@ -459,8 +461,8 @@
          (env (list (cons "TMPDIR" dir) (cons "TEST_REPO" repo) (cons "TEST_JSON" json)
                     (cons "TEST_STAGE" stage) (cons "PYTHON3" "./local-python"))))
     ;; Make cwd look like another source root. The invoked script must choose its own checkout.
-    (if (not (and (sh/mkdir-p (sh/path-join dir "bench/ml"))
-                  (sh/write-atomic (sh/path-join dir "bench/ml/bench_ml.aln") "decoy" 384)
+    (if (not (and (sh/mkdir-p (sh/path-join dir "bench/ml/standalone"))
+                  (sh/write-atomic (sh/path-join dir "bench/ml/standalone/bench_ml.aln") "decoy" 384)
                   (install-fixtures dir) (sh/write-atomic json (fixture-json) 384)
                   (sh/write-atomic output old 384)))
       (error "benchmark CLI: could not install fixtures")

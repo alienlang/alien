@@ -529,7 +529,7 @@ The application suite times different jobs from the multicore suite. Its eight-w
 Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
 
 - **Memory metric note**: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
-- **Docs & runners**: [Alien-ML User Guide](ml.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln).
+- **Docs & runners**: [Alien-ML User Guide](ml.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/standalone/bench_infer.aln`](../bench/ml/standalone/bench_infer.aln).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-1-light.svg"><img src="assets/bench/ml/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
@@ -1204,7 +1204,7 @@ Dual-scope A100 RecSys benchmark (TF32 disabled for strict IEEE `FP32`, in-proce
 Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43` cells, **43/43 live GPU parity PASS**):
 - **Headline:** up to **13.37x** faster (**39 Alien wins, 4 timing ties, 0 PyTorch wins**).
   - **23/23** fused model wins, **10/10** interleaved `PLAN_RUN` wins, and **6/10** sequence-op wins.
-- **Artifacts:** [`bench/ml/results/results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json), merged via [`merge_a100_recsys.aln`](../bench/ml/merge_a100_recsys.aln), charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
+- **Artifacts:** [`bench/ml/results/results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json), merged via [`merge_a100_recsys.aln`](../bench/ml/standalone/merge_a100_recsys.aln), charts via [`gen-recsys-svgs.aln`](../tools/scripts/gen-recsys-svgs.aln).
 - **Attribution (isolated same-host 3-pass hermetic A/B vs base):**
   - `ALLOC ZERO_ONCE` plan scratch (zero per-replay memset inside CUDA Graphs) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band under different protocols: `K=32` best-of-10 plan vs single-op median).
   - Direct sequence kernels and fused model ops are unchanged from base (`seq_ln_fwd_f16` `1.028x` fluctuates across the `3.0%` tie boundary between captures).

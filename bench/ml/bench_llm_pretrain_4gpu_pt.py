@@ -2,7 +2,7 @@
 """
 4-GPU data-parallel LLM pretraining benchmark -- PyTorch 2.17 companion to the Alien-ML engine.
 
-Model definitions come from llm_pretrain_ref_pt.py (same dir). Production-style AMP training:
+Model definitions come from standalone/llm_pretrain_ref_pt.py. Production-style AMP training:
 f32 master params, torch.autocast(bf16) fwd+loss, f32 grads, fused AdamW(0.9,0.95,eps 1e-8,
 wd 0.1), clip_grad_norm_(1.0, foreach), per-block torch.compile regions (+ embedding, + head),
 attention = SDPA (flash), optional per-block activation checkpointing (--ckpt).
@@ -53,9 +53,9 @@ import torch.multiprocessing as mp
 import torch.nn as nn
 from torch.utils.checkpoint import checkpoint
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_REF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "standalone")
+if _REF_DIR not in sys.path:
+    sys.path.insert(0, _REF_DIR)
 import llm_pretrain_ref_pt as ref  # noqa: E402
 
 WORLD = 4

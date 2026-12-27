@@ -7,7 +7,7 @@
 ;;; in-daemon greedy loop PLAN_DECODE_GREEDY) and for
 ;;; llama.cpp's llama-bench, alternating the two engines rep by rep on the same CPU list (the most idle CPUs
 ;;; sampled from /proc/stat, or --cpus). It then compares greedy decoding of --prompt in both engines
-;;; (bench/ml/llamacpp_greedy.c built against --llama-cpp): the free-running id sequences, and teacher-forced
+;;; (bench/ml/standalone/llamacpp_greedy.c built against --llama-cpp): the free-running id sequences, and teacher-forced
 ;;; top-1 agreement where Alien predicts every step from llama.cpp's own prefix and any disagreement must be a
 ;;; near-tie (llama.cpp's top-2 logit gap and Alien's margin both below 0.1). Both engines quantize every
 ;;; activation row to Q8_0, so a rounding-level difference (llama.cpp's f16 KV cache and fused multiply-adds,
@@ -664,7 +664,7 @@
   (let* ((cc (resolve-cc!))
          (out (sh/path-join dir "llamacpp_greedy"))
          (libdir (sh/path-join llama "build/bin"))
-         (r (sh/exec-cmd (list cc "-O2" "-Wno-deprecated-declarations" "bench/ml/llamacpp_greedy.c"
+         (r (sh/exec-cmd (list cc "-O2" "-Wno-deprecated-declarations" "bench/ml/standalone/llamacpp_greedy.c"
                                (cat "-I" (sh/path-join llama "include")) (cat "-I" (sh/path-join llama "ggml/include"))
                                (cat "-L" libdir) "-lllama" (cat "-Wl,-rpath," libdir) "-o" out) "")))
     (cond

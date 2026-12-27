@@ -1,0 +1,182 @@
+;;; tests/ml/gpu/hopper/h100_cert_sources.aln -- Live source lookup and tamper checks for the H100 cert suites.
+;;;
+;;; Result files and collectors name sources by logical key, bench/ml/<name>. The file itself can sit in bench/ml
+;;; or in one of its fixed subfolders. Each lookup scans bench/ml and every direct subfolder of it, so a
+;;; second copy in any of them stops the cert. Deeper folders are not scanned. A missing file, a link on the path, or a
+;;; file outside the fixed subfolders stops it too.
+;;; This lookup is separate from the one in the collectors, so each checks the other.
+
+(module h100_cert_sources
+  (import str :as s)
+  (import sh :as sh)
+  (export live-path! live-bytes! copy-sources! movable-keys check-refusals!
+          tamper-states enter-state! leave-state! check-report!)
+
+  ;; Folders under bench/ml that can hold a bench/ml/<name> source.
+  (def- folders () -> (list str)
+    '("" "msl" "h100" "a100" "standalone" "multi_gpu" "recsys_p1b" "results_archive"))
+
+  ;; Path of name in one bench/ml folder below root.
+  (def- folder-path ((root str) (dir str) (name str)) -> str
+    (cat root "/bench/ml/" dir (if (equal dir "") "" "/") name))
+
+  ;; Name part of a bench/ml/<name> key, or nil for a key that already names its folder.
+  (def- key-name ((key str)) -> (? str)
+    (if (not (s/starts-with key "bench/ml/")) nil
+      (let ((name (sub key 9 (len key))))
+        (if (or (equal name "") (s/contains name "/")) nil name))))
+
+  ;; True when no path segment is empty, "." or "..".
+  (def- plain-segments? ((segs (list str))) -> bool
+    (cond ((null segs) t)
+          ((or (equal (car segs) "") (equal (car segs) ".") (equal (car segs) "..")) nil)
+          (t (plain-segments? (cdr segs)))))
+
+  ;; Raises unless key is a plain relative path. Empty segments cover "", a leading "/", "//" and a trailing "/".
+  (def- check-key! ((key str)) -> bool !try
+    (if (and (plain-segments? (s/split-str key "/")) (not (s/contains key "\\"))) t
+      (error (cat "invalid source key: '" key "'"))))
+
+  ;; File type bits of path itself, or nil when nothing is there.
+  (def- file-type ((path str)) -> (? i64) !fs-ro
+    (let ((st (sys-lstat path))) (if (null st) nil (fxand (nth 2 st) 61440))))
+
+  ;; Walks segs below cur and returns the full path. Every folder must be real and the last entry a regular file.
+  (def- walk-file! ((cur str) (segs (list str)) (key str)) -> str (!fs-ro !try)
+    (let* ((p (cat cur "/" (car segs))) (ft (file-type p)))
+      (cond
+        ((null ft) (error (cat "missing source file: " key)))
+        ((fx= ft 40960) (error (cat "symlink not permitted: " p)))
+        ((null (cdr segs)) (if (fx= ft 32768) p (error (cat "source is not a regular file: " key))))
+        ((not (fx= ft 16384)) (error (cat "not a folder: " p)))
+        (t (walk-file! p (cdr segs) key)))))
+
+  ;; Real folders among the entries of ml. A link among them raises, since it could hide a second copy.
+  (def- real-folders! ((ml str) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null names) acc
+      (let* ((p (cat ml "/" (car names))) (ft (file-type p)))
+        (cond
+          ((null ft) (error (cat "folder entry changed during scan: " p)))
+          ((fx= ft 40960) (error (cat "symlink not permitted: " p)))
+          (t (real-folders! ml (cdr names) (if (fx= ft 16384) (cons (car names) acc) acc)))))))
+
+  ;; "" for bench/ml itself, then every direct subfolder of it. An unreadable bench/ml raises.
+  (def- all-folders! ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((ml (cat root "/bench/ml")) (names (sys-readdir-result ml)))
+      (if (numberp names) (error (cat "cannot list " ml ": " (str names)))
+        (cons "" (real-folders! ml names nil)))))
+
+  ;; Folders in dirs that have an entry for name, of any file type.
+  (def- matches! ((root str) (name str) (dirs (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null dirs) (reverse acc)
+      (matches! root name (cdr dirs)
+                (if (null (file-type (folder-path root (car dirs) name))) acc (cons (car dirs) acc)))))
+
+  ;; Path of the one regular file behind key. A bad key, no match, several matches or a link raise.
+  (def live-path! ((root str) (key str)) -> str (!fs-ro !try)
+    (check-key! key)
+    (let ((name (key-name key)))
+      (if (null name) (walk-file! root (s/split-str key "/") key)
+        (let ((hits (matches! root name (all-folders! root) nil)))
+          (cond
+            ((null hits) (error (cat "missing source file: " key)))
+            ((not (null (cdr hits)))
+             (error (cat "ambiguous source file: " key " is in folders '" (string-join hits "', '") "'")))
+            ((not (member (car hits) (folders))) (error (cat "source file outside the allowed folders: " key)))
+            (t (walk-file! root (cdr (s/split-str (folder-path "" (car hits) name) "/")) key)))))))
+
+  ;; Bytes on disk behind key.
+  (def live-bytes! ((root str) (key str)) -> str (!fs-ro !try)
+    (read-file (live-path! root key)))
+
+  ;; Writes text to path and creates its folder.
+  (def- put-file! ((path str) (text str)) -> bool (!fs !try)
+    (sh/mkdir-p (sh/dirname path))
+    (write-file path text)
+    t)
+
+  ;; Makes path a link to target.
+  (def- put-link! ((target str) (path str)) -> bool (!exec !try)
+    (if (fx= (at (sh/exec-cmd (list "ln" "-s" target path) nil) 0) 0) t (error (cat "cannot link " path))))
+
+  ;; Copies each key from the checkout to the same folder below root.
+  (def copy-sources! ((root str) (keys (list str))) -> bool (!fs !fs-ro !try)
+    (if (null keys) t
+      (let ((from (live-path! "." (car keys))))
+        (put-file! (cat root "/" (sub from 2 (len from))) (read-file from))
+        (copy-sources! root (cdr keys)))))
+
+  ;; Text with the low bit of its middle byte flipped, so the length stays the same. Empty text gains a byte.
+  (def- flip-byte ((text str)) -> str
+    (if (equal text "") "x"
+      (let ((i (fx/ (len text) 2)))
+        (cat (sub text 0 i) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxxor (byte text i) 1))) (sub text (fx+ i 1) (len text))))))
+
+  ;; Requires each key to be refused before any file is read.
+  (def- check-bad-keys! ((keys (list str))) -> bool (!fs-ro !try)
+    (if (null keys) t
+      (let ((r (xa-try (lambda () (live-path! "." (car keys))))))
+        (if (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) "invalid source key")) (check-bad-keys! (cdr keys))
+          (error (cat "SOURCE_KEY_FAIL: accepted '" (car keys) "'"))))))
+
+  ;; Requires bad keys to be refused and a changed copy of an empty or one-byte file to differ from it.
+  (def check-refusals! () -> bool (!fs-ro !try)
+    (check-bad-keys! (list "" "/" "/bench/ml/run_bench.aln" "bench/ml/" "bench//ml/run_bench.aln" "bench/ml//run_bench.aln"
+                           "bench/ml/./run_bench.aln" "./bench/ml/run_bench.aln" "bench/ml/h100/../run_bench.aln"
+                           "bench/ml/.." "../bench/ml/run_bench.aln" "bench\\ml\\run_bench.aln" "bench/ml/h100\\run_bench.aln"))
+    (if (and (equal (flip-byte "") "x") (equal (flip-byte "a") "`")) t (error "SOURCE_TAMPER_FAIL: flip-byte")))
+
+  ;; Second-copy states for every folder in dirs except the one that holds live.
+  (def- copy-states ((root str) (live str) (dirs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null dirs) (reverse acc)
+      (let ((copy (folder-path root (car dirs) (sh/basename live))))
+        (copy-states root live (cdr dirs) (if (equal copy live) acc (cons (list "ambiguous" copy live) acc))))))
+
+  ;; Tamper states for key in the scratch tree root, as (kind path live) lists. The tree is intact first and last.
+  ;; Between them the live file has one changed byte, is deleted, moves to a folder that is not allowed, or becomes a
+  ;; link, then bench/ml gains a linked folder, then the file gains an identical copy in each other fixed folder and
+  ;; in two folders outside the fixed list.
+  (def tamper-states ((root str) (key str)) -> (list (list str)) (!fs-ro !try)
+    (let ((live (live-path! root key)))
+      (append (list (list "intact" live live) (list "changed" live live) (list "missing" live live)
+                    (list "outside" (folder-path root "infer" (sh/basename live)) live)
+                    (list "linked file" live live) (list "linked folder" (cat root "/bench/ml/linked") live))
+              (copy-states root live (append (folders) '("infer" "unlisted")) nil)
+              (list (list "intact" live live)))))
+
+  ;; Puts the tree in state st. text is the original content of the live file.
+  (def enter-state! ((st (list str)) (text str)) -> bool (!fs !exec !try)
+    (let ((kind (nth 0 st)) (path (nth 1 st)) (live (nth 2 st)))
+      (cond
+        ((equal kind "changed") (put-file! path (flip-byte text)))
+        ((equal kind "missing") (sys-unlink path) t)
+        ((equal kind "outside") (sys-unlink live) (put-file! path text))
+        ((equal kind "linked file")
+         (put-file! (cat live ".real") text) (sys-unlink live) (put-link! (cat (sh/basename live) ".real") live))
+        ((equal kind "linked folder") (put-link! "." path))
+        (t (put-file! path text)))))
+
+  ;; Puts the tree back after state st.
+  (def leave-state! ((st (list str)) (text str)) -> bool (!fs !try)
+    (let ((live (nth 2 st)))
+      (if (equal (nth 0 st) "linked file") (sys-unlink (cat live ".real")) nil)
+      (if (not (equal (nth 0 st) "missing")) (sys-unlink (nth 1 st)) nil)
+      (put-file! live text)))
+
+  ;; Requires the report for state st. intact and changed are the texts expected for those states, and an empty
+  ;; intact text means that an intact tree must give an empty report.
+  (def check-report! ((st (list str)) (key str) (intact str) (changed str) (report str)) -> bool !try
+    (let* ((kind (nth 0 st))
+           (want (cond ((equal kind "intact") intact)
+                       ((equal kind "changed") changed)
+                       ((equal kind "outside") (cat "source file outside the allowed folders: " key))
+                       ((s/starts-with kind "linked") "symlink not permitted: ")
+                       (t (cat kind " source file: " key)))))
+      (if (if (equal want "") (equal report "") (s/contains report want)) t
+        (error (cat "SOURCE_TAMPER_FAIL: " kind " " (nth 1 st) ": expected '" want "', got: " report)))))
+
+  ;; Keys that name no folder, so their files can move between the bench/ml folders.
+  (def movable-keys ((keys (list str)) (acc (list str))) -> (list str)
+    (cond ((null keys) (reverse acc))
+          ((null (key-name (car keys))) (movable-keys (cdr keys) acc))
+          (t (movable-keys (cdr keys) (cons (car keys) acc))))))

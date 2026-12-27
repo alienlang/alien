@@ -4,7 +4,7 @@
 - **Implemented surface**: `PATH="$PWD/build:$PATH" ./tests/ml/run_ml_tests.aln m9` (repo root) runs the landed RecSys, paging/proofs, quantization, sampling/speculative decoding, Round 4 and Round 5 regressions, serving, and closed-loop RLVR suites plus the `train_dlrm.aln` and `rlvr_loop_demo.aln` examples.
   - The paging/proof suite checks 35 theorems (18 in `verify_paged_kv.aln`, 17 in `verify_infer.aln`) natively and with real Lean 4.
   - The standalone `verify` JSON certificate covers **10 pure formal ML modules** (`209` extracted Lean 4 `0 sorry` theorems: the five M8 modules, `verify_paged_kv.aln`, `verify_infer.aln`, `verify_mem_plan.aln`, `verify_checkpoint.aln`, `verify_tbe_hstu.aln`), plus `391` hand-modeled theorems in `bench/verify/ml/*.lean` (**600 total, `0 sorry`**).
-  - **80 built-in PTX modules / 372 0-spill kernels** verified by `tools/scripts/ptx/audit-all-ptx-sass.aln`. `bench/ml/bench_infer.aln` is the measured benchmark.
+  - **80 built-in PTX modules / 372 0-spill kernels** verified by `tools/scripts/ptx/audit-all-ptx-sass.aln`. `bench/ml/standalone/bench_infer.aln` is the measured benchmark.
 - **Target Repo**: `alienlang/alien` (strictly scoped to `lib/ml/`, `ext/ml/`, `tests/ml/`, `examples/ml/`, `bench/ml/`, `docs/`)
 - **Prerequisites (Already Landed on `origin/main`)**:
   - `M0-M7` + Perf R1 (`8054a4b`..`fbf19d8`: numeric/shape substrate, Alien-S-GPU / PTX 7.x / SIMT race sim, C11/CUDA/cuBLAS/NCCL runtime `ext/ml/alien_ml_rt.c` with AVX-512F microkernels up to 233 GF/s, inline RPC, `DT_U8`; reverse-mode AD, fusion, `hf_gpt2.aln`, `hf_llama.aln`, `bpe.aln`, `lora.aln`, `pytree_uniq.aln`, `defkernel.aln`, `triton.aln` `deftile` tile GPU DSL).
@@ -289,7 +289,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
   - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/serve_mods/kv_pager.aln`, `lib/ml/gpu_mods/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/gpu_mods/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
   - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/serve_mods/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
 - **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/serve_mods/infer_engine.aln`, `lib/ml/serve_mods/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/serving/m9_serve_e2e_test.aln`.
-- **Wave 3 (after M9-D merges to `origin/main`)**: **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
+- **Wave 3 (after M9-D merges to `origin/main`)**: **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/standalone/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
 
 ## 5. Verification Gates & Measurable Acceptance Criteria
 
@@ -308,7 +308,7 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
    - Live `serve_llm.aln` (`--acr`, ephemeral port `0`) serves concurrent `/v1/chat/completions` (streaming SSE + non-streaming), `/v1/completions`, `/v1/models`, `/health`, multi-tenant LoRA isolation (distinct adapter outputs, zero cross-tenant Radix sharing), live weight/adapter hot-swap mid-stream (zero tearing, zero UAF), preemption + recompute (exact non-duplicated output), mid-stream disconnect cancellation (zero KV block leak), and hostile HTTP `400`/`429` handling.
    - All SSE streams parse via `http.sse/parse-openai-stream` and byte-match non-streaming text.
    - `rlvr_loop_demo.aln` shows deterministic reward gain `>= +0.20`, `fork_shared_tokens > 0`, `weight_sync_bytes == 0`, the `std==0` group skip test, and `active_handles == 0` after teardown.
-6. **Measured inference benchmarks (`bench/ml/bench_infer.aln`)**: median + p95 TTFT (ms), TPOT (ms/tok), throughput (tok/s), and peak runtime memory across FP32 vs `q8_0` vs `q8_vnni` vs `q4_g32` vs PagedAttention+Radix vs speculative decoding on an AMD EPYC Genoa AVX-512F host, correctness-gated, verifying linear-weight footprint `q4_g32 < 0.35 * fp32` and `q8_0 < 0.40 * fp32`.
+6. **Measured inference benchmarks (`bench/ml/standalone/bench_infer.aln`)**: median + p95 TTFT (ms), TPOT (ms/tok), throughput (tok/s), and peak runtime memory across FP32 vs `q8_0` vs `q8_vnni` vs `q4_g32` vs PagedAttention+Radix vs speculative decoding on an AMD EPYC Genoa AVX-512F host, correctness-gated, verifying linear-weight footprint `q4_g32 < 0.35 * fp32` and `q8_0 < 0.40 * fp32`.
 
 ## Appendix A: Frozen Cross-Workstream Interface Contracts
 

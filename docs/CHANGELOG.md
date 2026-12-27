@@ -30,6 +30,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 - The CLAP adapter uses Typed Alien-S for event scheduling, note-off drain, and batch transitions.
 
+- Moved 33 benchmark files from `bench/ml/` into its `h100/`, `a100/` and `standalone/` folders. Seven
+  standalone files changed only the paths in their usage text and commands, and the rest did not change a byte. The H100 certs and collectors now find each source by its recorded name, scan `bench/ml/` and
+  every direct subfolder, hash the file on disk, and fail when it is missing, misplaced, linked or has a second copy. New tests
+  put a source in each of these states to prove it.
 - Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.
   The Wasm engines grew 1.5% to 1.8% gzipped, and a small full turn took about 3% longer.
 
