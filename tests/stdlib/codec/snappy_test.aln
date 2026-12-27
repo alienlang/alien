@@ -155,6 +155,41 @@
          (r/err-p (s/decompress bomb))
          (fx= (len (s/decompress-to-u8 bomb 0 (len bomb) 67108864)) 0))))
 
+;; Builds k 28-byte units of 24 random bytes and their first 4 again: each saves one byte, so many of them fill the encoder
+;; buffer.
+(def- tight-units ((k i64) (x i64) (out !strbuf)) -> str
+  (if (fx= k 0) (strbuf-to-str out)
+    (let ((u (noise 24 x (strbuf-new 24))))
+      (tight-units (fx- k 1) (fx+ x 7919) (strbuf-push-str! (strbuf-push-str! out u) (sub u 0 4))))))
+
+;; Builds k blocks of 12 random bytes and a 10-byte pattern repeated over 76..87 bytes. The fast scan and the outer scan
+;; encode such long near matches differently, so the output shows where the fast scan stopped.
+(def- long-matches ((k i64) (x i64) (out !strbuf)) -> str
+  (if (fx= k 0) (strbuf-to-str out)
+    (let ((u (noise 22 x (strbuf-new 22))))
+      (long-matches (fx- k 1) (fx+ x 7919)
+        (strbuf-push-str! (strbuf-push-str! out (sub u 0 12)) (sub (rep (sub u 12 22) 9 "") 0 (fx+ 76 (mod k 12))))))))
+
+;; Compares the sequential framed encoding of x with the parallel ones on 1, 2 and 4 threads, and decodes it.
+(def- framed-same? ((x str)) -> bool
+  (match (s/compress-framed x)
+    ((r/Ok f)
+     (let ((par? (lambda ((threads i64)) -> bool (match (s/compress-framed-par x threads) ((r/Ok g) (equal f g)) (_ nil)))))
+       (and (funcall par? 1) (funcall par? 2) (funcall par? 4)
+            (match (s/decompress-framed f) ((r/Ok y) (equal y x)) (_ nil)))))
+    (_ nil)))
+
+;; Verifies that a chunk encodes the same after any other chunk. In a b a b, a grows the encoder buffer; the output of b ends
+;; near the limit of a fresh one. A partial last chunk has a lower limit than the full chunk before it.
+(def- chunks-independent? ((k i64)) -> bool
+  (or (fx= k 0)
+      (let* ((x (fx+ 12345 (fx* k 1000003))) (zeros (rep-buf (bs (list 0)) 65536 (strbuf-new 65536)))
+             (a (sub (tight-units 2341 x (strbuf-new 65548)) 0 65536))
+             (b0 (cat (tight-units (fx+ 1300 k) (fx+ x 1) (strbuf-new 36680)) (long-matches 60 (fx+ x 2) (strbuf-new 5940)) zeros))
+             (b (sub b0 0 65536)))
+        (and (framed-same? (cat a b a b)) (framed-same? (cat zeros (sub b0 0 (fx+ 48000 (fx* 1000 k)))))
+             (chunks-independent? (fx- k 1))))))
+
 ;; Runs every check; fixture files are read with the fs-ro capability only.
 (def main () -> str !fs-ro
   (cond
@@ -168,4 +203,5 @@
     ((not (u8-and-overlap-ok?)) "FAIL: decompress-to-u8 and d=4..7/k=17..32 overlap paths")
     ((not (high-ratio-prealloc-bomb-ok?)) "FAIL: high-ratio pre-alloc bomb guard")
     ((not (rejects?)) "FAIL: malformed block rejection")
+    ((not (chunks-independent? 6)) "FAIL: framed chunk bytes depend on earlier chunks or threads")
     (t "ALL_TESTS_PASSED")))

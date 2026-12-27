@@ -1,18 +1,22 @@
 ;;; Snappy Framing Format v1.1 (64 KiB chunks, masked CRC-32C) sequential and pmap-vec parallel codec.
 (module compress.snappy_framed
-  (export compress-framed-impl compress-framed-par-impl decompress-framed-impl decompress-framed-par-impl)
+  (export mask-crc crc-ok? compress-framed-par-impl open-in decompress-framed-par-impl)
   (import result :as r)
   (import data.columnar_wire :as w)
 
-  ;; Raw block encoder, raw block range decoder (source, start, end, cap), and one wave's results in stream order.
-  (type RawEnc (fn (str) (r/Result str str)))
-  (type RawDec (fn (str i64 i64 i64) (r/Result str str)))
+  ;; Chunk range encoder (source, start, end, output offset), frame range decoder (source, start, end, most
+  ;; output bytes), and one wave's results in stream order.
+  (type Enc (fn (str i64 i64 i64) (r/Result str str)))
+  (type Dec (fn (str i64 i64 i64) (r/Result str str)))
   (type Parts (vec (r/Result str str)))
 
-  ;; Computes the CRC-32C of s[p..p+n) masked as (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF.
-  (def- masked-crc ((s str) (p i64) (n i64)) -> i64
-    (let ((u (fxand (crc32c-str 0 s p n) 4294967295)))
+  ;; Masks a CRC-32C as (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF.
+  (def mask-crc ((crc i64)) -> i64
+    (let ((u (fxand crc 4294967295)))
       (fxand (fx+ (fxor (fxshr u 15) (fxshl (fxand u 32767) 17)) 2726488792) 4294967295)))
+
+  ;; True when crc is the CRC-32C stored, masked, in the frame at pos.
+  (def crc-ok? ((s str) (pos i64) (crc i64)) -> bool (fx= (mask-crc crc) (bytes-u32-at s (fx+ pos 4))))
 
   ;; Freezes a newest-first (lo . hi) range list, whose order a wave's parts keep. Two or three ranges gain empty (0 . 0)
   ;; no-ops up to the four items pmap-vec needs before it forks.
@@ -33,29 +37,8 @@
         ((r/Err _) dst)
         ((r/Ok bs) (push-parts parts (fx- n 1) (strbuf-push-str! dst bs))))))
 
-  ;; Encodes 64 KiB chunks [ci..hi) of s into out within max-out bytes (identical for sequential and parallel).
-  (def- encode-chunks ((s str) (ci i64) (hi i64) (raw-comp RawEnc) (max-out i64) (out !strbuf)) -> (r/Result str str)
-    (if (fx>= ci hi) (r/Ok (strbuf-to-str out))
-      (let* ((p (fxshl ci 16)) (left (fx- (len s) p)) (n (if (fx< left 65536) left 65536))
-             (crc (masked-crc s p n)) (raw (sub s p (fx+ p n))))
-        (match (funcall raw-comp raw)
-          ((r/Err e) (r/Err e))
-          ((r/Ok comp)
-           ;; Chunks that save less than an eighth are stored (type 1); the length field covers the CRC.
-           (let* ((lz? (fx<= (len comp) (fx- n (fxshr n 3)))) (data (if lz? comp raw)) (k (len data)))
-             (if (fx> (fx+ 8 k) (fx- max-out (strbuf-len out))) (r/Err (w/string-limit-error))
-               (let (((o !strbuf) (strbuf-push-u32! (strbuf-push-u32! out (fxor (if lz? 0 1) (fxshl (fx+ k 4) 8))) crc)))
-                 (encode-chunks s (fx+ ci 1) hi raw-comp max-out (strbuf-push-str! o data))))))))))
-
-  ;; Opens an output sized for n input bytes with the 10-byte stream identifier chunk (FF 06 00 00 "sNaPpY").
-  (def- open-out ((n i64)) -> !strbuf
-    (let ((room (fx+ 10 (fx+ n (fxshr n 4)))))
-      (strbuf-push-str! (strbuf-push-u32! (strbuf-new (if (fx> room (w/string-limit)) (w/string-limit) room)) 1791) "sNaPpY")))
-
-  ;; Sequential Snappy Framing Format v1.1 encoder (64 KiB chunks, masked CRC-32C).
-  (def compress-framed-impl ((s str) (raw-comp RawEnc)) -> (r/Result str str)
-    (if (fx> (len s) (w/string-limit)) (r/Err (w/string-limit-error))
-      (encode-chunks s 0 (fxshr (fx+ (len s) 65535) 16) raw-comp (w/string-limit) (open-out (len s)))))
+  ;; Freezes a finished builder in place. The wave loops hand dst to push-parts, so a freeze written there would copy.
+  (def- seal ((dst !strbuf)) -> (r/Result str str) (r/Ok (strbuf-to-str dst)))
 
   ;; Prepends ranges i..k of q items, the first r taking one more, to a newest-first list, padding 2..3 items to 4 for pmap-vec.
   (def- split-ranges ((lo i64) (q i64) (r i64) (i i64) (k i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
@@ -66,26 +49,32 @@
       ((fx= (fxshr k 1) 1) (split-ranges lo q r (fx+ i 1) (fx+ k 1) (cons (cons 0 0) acc)))
       (t (apply vec acc))))
 
-  ;; Encodes chunks [base..count) in waves of at most 256 chunks (16 MiB); a last lone chunk goes straight into dst.
-  (def- encode-waves ((s str) (base i64) (count i64) (nc i64) (raw-comp RawEnc) (dst !strbuf)) -> (r/Result str str)
-    (let* ((lim (w/string-limit)) (rem (fx- count base)) (take (if (fx< rem 256) rem 256)) (room (fx- lim (strbuf-len dst))))
-      (if (fx<= take 1) (encode-chunks s base count raw-comp lim dst)
+  ;; Encodes 64 KiB chunks [base..count) in waves of at most 256 chunks (16 MiB).
+  (def- encode-waves ((s str) (base i64) (count i64) (nc i64) (enc Enc) (dst !strbuf)) -> (r/Result str str)
+    (let* ((rem (fx- count base)) (take (if (fx< rem 256) rem 256)) (room (fx- (w/string-limit) (strbuf-len dst))) (n (len s)))
+      (if (fx= take 0) (seal dst)
         (let* ((k (if (fx< nc take) nc take)) (q (fx/ take k))
                (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (r/Result str str)
-                                  (encode-chunks s (car rg) (cdr rg) raw-comp room (strbuf-new (fxshl (fx- (cdr rg) (car rg)) 15))))
+                                  (let* ((lo (fxshl (car rg) 16)) (hi (fxshl (cdr rg) 16)))
+                                    (funcall enc s lo (if (fx< hi n) hi n) 0)))
                                 (split-ranges base q (fx- take (fx* k q)) 0 k nil)))
                (size (wave-size parts (vec-len parts) 0)))
           (cond ((fx< size 0) (vec-ref parts (fx- -1 size)))
                 ((fx> size room) (r/Err (w/string-limit-error)))
-                (t (encode-waves s (fx+ base take) count nc raw-comp (push-parts parts (vec-len parts) dst))))))))
+                (t (encode-waves s (fx+ base take) count nc enc (push-parts parts (vec-len parts) dst))))))))
 
-  ;; Parallel Snappy Framing Format v1.1 encoder producing bit-for-bit identical bytes to compress-framed-impl.
-  (def compress-framed-par-impl ((s str) (threads i64) (raw-comp RawEnc)) -> (r/Result str str)
+  ;; Parallel Snappy Framing Format v1.1 encoder producing bit-for-bit identical bytes to the sequential one.
+  (def compress-framed-par-impl ((s str) (threads i64) (enc Enc)) -> (r/Result str str)
     (let ((n (len s)))
       (cond
         ((or (fx< threads 1) (fx> threads 256)) (r/Err "snappy: threads out of allowed range"))
-        ((or (fx= threads 1) (fx<= n 65536) (fx> n (w/string-limit))) (compress-framed-impl s raw-comp))
-        (t (encode-waves s 0 (fxshr (fx+ n 65535) 16) (if (fx> threads 16) 16 threads) raw-comp (open-out n))))))
+        ((fx> n (w/string-limit)) (r/Err (w/string-limit-error)))
+        ((or (fx= threads 1) (fx<= n 65536)) (funcall enc s 0 n 10))
+        (t
+         ;; Room for typical output after the 10-byte stream identifier chunk (FF 06 00 00 "sNaPpY").
+         (let* ((lim (w/string-limit)) (e (fx+ 10 (fx+ n (fxshr n 4)))))
+           (encode-waves s 0 (fxshr (fx+ n 65535) 16) (if (fx> threads 16) 16 threads) enc
+             (strbuf-push-str! (strbuf-new (if (fx> e lim) lim e)) (cat (bytes-u32 1791) "sNaPpY"))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Snappy Framing Format v1.1 decoder
@@ -123,10 +112,10 @@
                                 (or bad? (and (fx= size 0) (not (fx= (bytes-u32-at s body) 2726488792))))))))))))))
 
   ;; Checks the cap and leading stream identifier, then prevalidates the frames after it.
-  (def- open-in ((s str) (cap i64)) -> (values str i64)
+  (def open-in ((s str) (pos i64) (cap i64)) -> (values str i64)
     (cond ((fx< cap 0) (values "snappy: output limit exceeded" -1))
-          ((or (fx< (len s) 10) (not (fx= (bytes-u32-at s 0) 1791))) (values "snappy: invalid stream identifier" -1))
-          (t (prevalidate s 0 (len s) cap 0 nil))))
+          ((or (fx< (fx- (len s) pos) 10) (not (fx= (bytes-u32-at s pos) 1791))) (values "snappy: invalid stream identifier" -1))
+          (t (prevalidate s pos (len s) cap 0 nil))))
 
   ;; Declared decoded size of the valid frame at pos, zero for a skippable one.
   (def- frame-size ((s str) (pos i64)) -> i64
@@ -134,20 +123,6 @@
       (cond ((fx= type 1) (fx- (fxshr h 8) 4))
             ((fx= type 0) (bind ((_p i64) (size i64)) (w/read-u32-var s (fx+ pos 8) (fx+ (fx+ pos 4) (fxshr h 8))) size))
             (t 0))))
-
-  ;; Decodes and CRC-checks the valid frames s[pos..end) into dst, returning a lone last chunk without a copy. Frames without
-  ;; output are skipped, except an empty chunk with a bad CRC.
-  (def- decode-frames ((s str) (pos i64) (end i64) (raw-dec RawDec) (dst !strbuf)) -> (r/Result str str)
-    (if (fx>= pos end) (r/Ok (strbuf-to-str dst))
-      (let* ((h (bytes-u32-at s pos)) (type (fxand h 255)) (p (fx+ pos 8)) (next (fx+ (fx+ pos 4) (fxshr h 8))))
-        (if (and (fx= (frame-size s pos) 0) (or (fx> type 1) (fx= (bytes-u32-at s (fx+ pos 4)) 2726488792)))
-          (decode-frames s next end raw-dec dst)
-          (match (if (fx= type 0) (funcall raw-dec s p next 65536) (r/Ok (sub s p next)))
-            ((r/Err e) (r/Err e))
-            ((r/Ok data)
-             (cond ((not (fx= (masked-crc data 0 (len data)) (bytes-u32-at s (fx+ pos 4)))) (r/Err "snappy: frame crc mismatch"))
-                   ((and (fx= (strbuf-len dst) 0) (fx>= next end)) (r/Ok data))
-                   (t (decode-frames s next end raw-dec (strbuf-push-str! dst data))))))))))
 
   ;; Cuts the frames from pos into at most k newest-first (lo . hi) ranges that each reach quota decoded bytes.
   (def- cut-ranges ((s str) (lo i64) (pos i64) (quota i64) (got i64) (k i64) (acc (list (pair i64 i64))))
@@ -158,27 +133,22 @@
           (cut-ranges s next next quota 0 (fx- k 1) (cons (cons lo next) acc))))))
 
   ;; Decodes the rem bytes left from pos in waves of nc ranges (about 16 MiB); the last 64 KiB run inline.
-  (def- decode-waves ((s str) (pos i64) (rem i64) (nc i64) (raw-dec RawDec) (dst !strbuf)) -> (r/Result str str)
-    (if (fx< rem 65536) (decode-frames s pos (len s) raw-dec dst)
+  (def- decode-waves ((s str) (pos i64) (rem i64) (nc i64) (dec Dec) (dst !strbuf)) -> (r/Result str str)
+    (if (fx>= pos (len s)) (seal dst)
       (let* ((share (fx/ (fx+ rem (fx- nc 1)) nc)) (most (fx/ 16777216 nc)) (quota (if (fx< share most) share most))
-             (ranges (cut-ranges s pos pos quota 0 nc nil))
+             (ranges (if (fx< rem 65536) (cons (cons pos (len s)) nil) (cut-ranges s pos pos quota 0 nc nil)))
              (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (r/Result str str)
-                                (decode-frames s (car rg) (cdr rg) raw-dec (strbuf-new (fx+ quota 65536))))
+                                (funcall dec s (car rg) (cdr rg) (fx+ quota 65536)))
                               (wave-ranges ranges)))
              (size (wave-size parts (vec-len parts) 0)))
         (if (fx< size 0) (vec-ref parts (fx- -1 size))
-          (decode-waves s (cdr (car ranges)) (fx- rem size) nc raw-dec (push-parts parts (vec-len parts) dst))))))
-
-  ;; Sequential Snappy Framing Format v1.1 decoder with zero-allocation pre-validation.
-  (def decompress-framed-impl ((s str) (cap i64) (raw-dec RawDec)) -> (r/Result str str)
-    (bind ((err str) (tot i64)) (open-in s cap)
-      (cond ((fx< tot 0) (r/Err err)) ((fx= tot 0) (r/Ok "")) (t (decode-frames s 10 (len s) raw-dec (strbuf-new tot))))))
+          (decode-waves s (cdr (car ranges)) (fx- rem size) nc dec (push-parts parts (vec-len parts) dst))))))
 
   ;; Parallel Snappy Framing Format v1.1 decoder with the sequential decoder's bomb protection and first-error order.
-  (def decompress-framed-par-impl ((s str) (cap i64) (threads i64) (raw-dec RawDec)) -> (r/Result str str)
+  (def decompress-framed-par-impl ((s str) (cap i64) (threads i64) (dec Dec)) -> (r/Result str str)
     (if (or (fx< threads 1) (fx> threads 256)) (r/Err "snappy: threads out of allowed range")
-      (bind ((err str) (tot i64)) (open-in s cap)
+      (bind ((err str) (tot i64)) (open-in s 0 cap)
         (cond ((fx< tot 0) (r/Err err))
               ((fx= tot 0) (r/Ok ""))
-              ((fx= threads 1) (decode-frames s 10 (len s) raw-dec (strbuf-new tot)))
-              (t (decode-waves s 10 tot (if (fx> threads 16) 16 threads) raw-dec (strbuf-new tot))))))))
+              ((or (fx= threads 1) (fx< tot 65536)) (funcall dec s 10 (len s) tot))
+              (t (decode-waves s 10 tot (if (fx> threads 16) 16 threads) dec (strbuf-new tot))))))))
