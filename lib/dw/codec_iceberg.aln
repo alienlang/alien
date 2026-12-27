@@ -25,6 +25,7 @@
     dw-lakehouse-plan-gc)
 
   (import result :as res)
+  (import macros :only (let-result))
   (import common_util :as _cu)
   (import dw.schema :as s)
 
@@ -58,110 +59,209 @@
     (current-snap-id i64)
     (snapshots (pvec DwIcebergSnapshot)))
 
-  ;; Escape a string safely for RFC 8259 JSON string literals (uses \u00XX for control bytes < 32).
-  (def- json-esc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (cons "\"" (reverse (cons "\"" acc))))
+  ;; The byte c in all eight lanes of a word.
+  (defmacro lanes (c) `(u64* (u64 72340172838076673) (u64 ,c)))
+
+  ;; Mark (bit 7) the lanes of word w that hold '"', '\' or a control byte < 32. A borrow can add marks above a marked
+  ;; lane and in lanes >= 128, so the lowest mark among lanes < 128 is exact.
+  (defmacro jstop-marks (w)
+    `(u64-or (u64- ,w (lanes 32))
+             (u64-or (u64- (u64-xor ,w (lanes 34)) (lanes 1)) (u64- (u64-xor ,w (lanes 92)) (lanes 1)))))
+
+  ;; Marks of word w (see `jstop-marks`) in lanes < 128 only: the lowest one is exact, and none means no stop byte.
+  (defmacro jstops (w) `(u64-and (u64-and (jstop-marks ,w) (u64-not ,w)) (lanes 128)))
+
+  ;; `scan-jstr-plain` past its first word: by words, then single bytes near end.
+  (def- scan-jstr-rest ((s str) (i i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ i 8) end)
+       (let* ((w (bytes-u64-at s i)) (m (jstops w)))
+         (if (u64= m 0) (scan-jstr-rest s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz m) 3)))))
+      ((fx>= i end) end)
+      (t
+       (let ((b (byte s i)))
+         (if (or (fx= b 34) (fx= b 92) (fx< b 32)) i (scan-jstr-rest s (fx+ i 1) end))))))
+
+  ;; Index of the first '"', '\' or raw control byte < 32 in s[i..end), or end (no allocation). The first word is
+  ;; tested before entering the loop because most keys and values are short.
+  (def- scan-jstr-plain ((s str) (i i64) (end i64)) -> i64
+    (if (fx> (fx+ i 8) end)
+      (scan-jstr-rest s i end)
+      (let* ((w (bytes-u64-at s i)) (m (jstops w)))
+        (if (u64= m 0) (scan-jstr-rest s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz m) 3))))))
+
+  ;; Largest string the runtime can return. A builder may outgrow it, so the encoders check against it themselves.
+  (defmacro max-str-len () 67108864)
+
+  ;; New builder for a document of about n bytes, never above the string cap.
+  (defmacro json-buf (n) `(let ((jb--n ,n)) (strbuf-new (if (fx> jb--n (max-str-len)) (max-str-len) jb--n))))
+
+  ;; Append tail and materialize an encoded document. Above the string cap, the join raises the runtime's own error.
+  (def- finish-json ((sb !strbuf) (tail str)) -> str
+    (let ((s (strbuf-to-str (strbuf-push-str! sb tail)))) (if (fx> (len s) (max-str-len)) (cat s s) s)))
+
+  ;; Append key, which ends in ':', and the integer x.
+  (defmacro push-num (sb key x) `(strbuf-push-i64! (strbuf-push-str! ,sb ,key) ,x))
+
+  ;; Append s[i..n) with JSON escapes (\u00XX for other control bytes < 32). Stops once the builder is far above the
+  ;; string cap, which `finish-json` then reports.
+  (def- push-jesc ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (or (fx>= i n) (fx> (strbuf-len sb) (* 2 (max-str-len))))
+      sb
       (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) (json-esc-loop s (fx+ i 1) n (cons "\\\"" acc)))
-          ((fx= b 92) (json-esc-loop s (fx+ i 1) n (cons "\\\\" acc)))
-          ((fx= b 10) (json-esc-loop s (fx+ i 1) n (cons "\\n" acc)))
-          ((fx= b 13) (json-esc-loop s (fx+ i 1) n (cons "\\r" acc)))
-          ((fx= b 9) (json-esc-loop s (fx+ i 1) n (cons "\\t" acc)))
-          ((fx< b 32)
-           (json-esc-loop s (fx+ i 1) n (cons (cat "\\u00" (_cu/hex-digit (fxshr b 4)) (_cu/hex-digit (fxand b 15))) acc)))
-          (t (json-esc-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
+        (if (or (fx= b 34) (fx= b 92) (fx< b 32))
+          (push-jesc
+            (strbuf-push-str! sb
+              (case b
+                (34 "\\\"")
+                (92 "\\\\")
+                (10 "\\n")
+                (13 "\\r")
+                (9 "\\t")
+                (else (cat (if (fx< b 16) "\\u000" "\\u001") (_cu/hex-digit (fxand b 15))))))
+            s (fx+ i 1) n)
+          (let ((j (scan-jstr-rest s (fx+ i 1) n))) (push-jesc (strbuf-push-slice! sb s i j) s j n))))))
 
-  ;; Quote and escape a string into JSON literal form.
-  (def- json-str ((s str)) -> str (json-esc-loop s 0 (len s) nil))
+  ;; Is s[i..n) free of bytes that need an escape? Tests whole words, the last one overlapping; 4 <= n - i.
+  (def- jstr-plain-p ((s str) (i i64) (n i64)) -> bool
+    (let ((w (if (fx< n 8)
+               (u64-or (u64 (bytes-u32-at s i)) (u64-shl (u64 (bytes-u32-at s (fx- n 4))) 32))
+               (bytes-u64-at s i))))
+      (cond
+        ((not (u64= (jstops w) 0)) nil)
+        ((fx>= (fx+ i 8) n) t)
+        (t (jstr-plain-p s (if (fx> (fx+ i 16) n) (fx- n 8) (fx+ i 8)) n)))))
 
-  ;; Check all bytes of path are printable ASCII (32..126) without quote or backslash.
-  (def- path-chars-ok-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((b (byte s i)))
-        (if (or (fx< b 32) (fx> b 126) (fx= b 34) (fx= b 92))
-          nil
-          (path-chars-ok-p s (fx+ i 1) n)))))
+  ;; Append s as the body of a JSON string literal.
+  (defmacro push-jbody (sb s)
+    `(let* ((pj--s ,s) (pj--n (len pj--s)))
+       (if (and (fx>= pj--n 4) (jstr-plain-p pj--s 0 pj--n)) (strbuf-push-str! ,sb pj--s) (push-jesc ,sb pj--s 0 pj--n))))
 
-  ;; Check whether any `/`-separated path segment equals `".."` (allows legitimate names like `a..b`).
-  (def- has-dotdot-seg-p ((s str) (pos i64) (n i64)) -> bool
+  ;; Is b printable ASCII (32..126) other than quote and backslash?
+  (defmacro path-byte-ok (b) `(let ((pb--b ,b)) (not (or (fx< pb--b 32) (fx> pb--b 126) (fx= pb--b 34) (fx= pb--b 92)))))
+
+  ;; Check the path bytes s[i..n) one at a time (see `path-byte-ok`).
+  (def- path-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (path-byte-ok (byte s i)) (path-bytes-p s (fx+ i 1) n))))
+
+  ;; Is s[pos..end) the path segment `".."`?
+  (defmacro dotdot-p (s pos end) `(and (fx= (fx- ,end ,pos) 2) (fx= (byte ,s ,pos) 46) (fx= (byte ,s (fx+ ,pos 1)) 46)))
+
+  ;; Check the `/`-separated segments of s[pos..n): none is `".."` (names like `a..b` are fine) and, when rel, none but
+  ;; the last is empty.
+  (def- path-segs-p ((s str) (pos i64) (n i64) (rel bool)) -> bool
     (if (fx>= pos n)
-      nil
-      (let* ((sl (bytes-find-byte s pos 47))
-             (end (if (fx< sl 0) n sl))
-             (seg-len (fx- end pos)))
+      t
+      (let ((sl (bytes-find-byte s pos 47)))
         (cond
-          ((and (fx= seg-len 2) (fx= (byte s pos) 46) (fx= (byte s (fx+ pos 1)) 46))
-           t)
-          ((fx< sl 0) nil)
-          (t (has-dotdot-seg-p s (fx+ sl 1) n))))))
+          ((fx< sl 0) (not (dotdot-p s pos n)))
+          ((if (fx= sl pos) rel (dotdot-p s pos sl)) nil)
+          (t (path-segs-p s (fx+ sl 1) n rel))))))
 
-  ;; Validate an Iceberg table root location (may be absolute, rejects `..` segments and bad chars).
+  ;; Check the path s from s[i], i <= n - 8, a word at a time; its earlier bytes are checked, and pair tells whether they
+  ;; hold two neighbours that are both '.' or '/'. Only such a pair can be `//` or `..`, so the segments are checked at
+  ;; the end, and only if there was one. Steps of 7 keep every pair inside one word.
+  (def- path-words-p ((s str) (i i64) (n i64) (pair bool) (rel bool)) -> bool
+    (let* ((w (bytes-u64-at s i)) (last (fx>= (fx+ i 8) n)) (bad (u64-or (jstop-marks w) (u64-or w (u64+ w (lanes 1)))))
+           (sep (u64- (u64-and (u64-xor w (lanes 46)) (lanes 126)) (lanes 1))) (two (u64-and sep (u64-shl sep 8)))
+           (j (if (fx> (fx+ i 15) n) (fx- n 8) (fx+ i 7))))
+      (cond
+        ((not (u64= (u64-and (u64-or bad two) (lanes 128)) 0))
+         (and (u64= (u64-and bad (lanes 128)) 0)
+              (if last (path-segs-p s 0 n rel) (path-words-p s j n t rel))))
+        ((not last) (path-words-p s j n pair rel))
+        (t (or (not pair) (path-segs-p s 0 n rel))))))
+
+  ;; Validate an Iceberg table root location (may be absolute, rejects `..` segments and bad chars). A word test costs
+  ;; more than a few bytes, so paths below 18 bytes and the first byte of longer ones are tested singly.
   (def dw-iceberg-valid-location-p ((p str)) -> bool
     (let ((n (len p)))
-      (and (fx> n 0) (fx<= n 1024) (path-chars-ok-p p 0 n) (not (has-dotdot-seg-p p 0 n)))))
+      (and (fx> n 0)
+           (if (fx< n 18)
+             (and (path-bytes-p p 0 n) (path-segs-p p 0 n nil))
+             (and (fx<= n 1024) (path-byte-ok (byte p 0)) (path-words-p p 0 n nil nil))))))
 
-  ;; Validate a relative Iceberg manifest/data path (rejects leading `/`, `//`, `..` segments, bad chars).
+  ;; Validate a relative Iceberg manifest/data path (rejects leading `/`, `//`, `..` segments, bad chars). One search
+  ;; for `//` comes first because it rejects such a path faster than any scan of its bytes.
   (def dw-iceberg-valid-rel-path-p ((p str)) -> bool
     (let ((n (len p)))
-      (and (fx> n 0) (fx<= n 1024)
-           (not (fx= (byte p 0) 47))
-           (fx< (string-find p "//" 0) 0)
-           (path-chars-ok-p p 0 n)
-           (not (has-dotdot-seg-p p 0 n)))))
+      (and (fx> n 0) (not (fx= (byte p 0) 47))
+           (if (fx< n 18)
+             (and (fx< (string-find p "//" 0) 0) (path-bytes-p p 0 n) (path-segs-p p 0 n nil))
+             (and (fx<= n 1024) (fx< (string-find p "//" 0) 0) (path-byte-ok (byte p 0)) (path-words-p p 0 n nil nil))))))
+
+  ;; `dw-iceberg-valid-rel-path-p` for the encoders and decoders: same result, without the search, which costs an accepted
+  ;; path time and links a search routine into programs that need no other.
+  (def- path-rel-p ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 0) (fx<= n 1024) (not (fx= (byte p 0) 47))
+           (if (fx< n 18) (and (path-bytes-p p 0 n) (path-segs-p p 0 n t)) (path-words-p p 0 n nil t)))))
+
+  ;; Check p as a relative path when rel, else as a location. rel is a literal t or nil.
+  (defmacro path-ok-p (p rel) (if rel `(path-rel-p ,p) `(dw-iceberg-valid-location-p ,p)))
+
+  ;; Normative Apache Iceberg v2 primitive type name of a DwType, or nil when there is none.
+  (def- type-str ((ty s/DwType)) -> (? str)
+    (match ty
+      ((s/DwI64) "long")
+      ((s/DwI32) "int")
+      ((s/DwF64) "double")
+      ((s/DwF32) "float")
+      ((s/DwBool) "boolean")
+      ((s/DwStrView) "string")
+      ((s/DwStrDict) "string")
+      ((s/DwBytes) "binary")
+      ((s/DwDate32) "date")
+      ((s/DwTsUs) "timestamp")
+      ((s/DwDec64 sc) (cat (cat "decimal(18," (str sc)) ")"))
+      (_ nil)))
 
   ;; Map a DwType to its normative Apache Iceberg v2 primitive type name.
   (def dw-iceberg-type-name ((ty s/DwType)) -> (res/Result str s/DwErr)
-    (match ty
-      ((s/DwI64) (res/Ok "long"))
-      ((s/DwI32) (res/Ok "int"))
-      ((s/DwF64) (res/Ok "double"))
-      ((s/DwF32) (res/Ok "float"))
-      ((s/DwBool) (res/Ok "boolean"))
-      ((s/DwStrView) (res/Ok "string"))
-      ((s/DwStrDict) (res/Ok "string"))
-      ((s/DwBytes) (res/Ok "binary"))
-      ((s/DwDate32) (res/Ok "date"))
-      ((s/DwTsUs) (res/Ok "timestamp"))
-      ((s/DwDec64 sc) (res/Ok (cat "decimal(18," (str sc) ")")))
-      (_ (res/Err (s/DwErrUnsupported "dw-iceberg-type-name: unsupported DwType")))))
+    (let ((tn (type-str ty)))
+      (if (null tn) (res/Err (s/DwErrUnsupported "dw-iceberg-type-name: unsupported DwType")) (res/Ok tn))))
 
-  ;; Parse ASCII non-negative decimal integer in s[i..end) capped at max-v (-1 on invalid/overflow).
-  (def- parse-uint-cap ((s str) (i i64) (end i64) (acc i64) (max-v i64)) -> i64
+  ;; Value of the decimal digits s[i..end), or -1 on another byte or above 2^60-1.
+  (def- parse-uint ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9) (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+          -1
+          (parse-uint s (fx+ i 1) end (fx+ (fx* acc 10) d))))))
+
+  ;; DwType of an Iceberg v2 primitive type name without parameters, or nil.
+  (def- plain-type ((tn str)) -> (? s/DwType)
     (cond
-      ((fx>= i end) acc)
-      (t
-       (let ((b (byte s i)))
-         (if (or (fx< b 48) (fx> b 57))
-           -1
-           (let ((d (fx- b 48)) (lim-q (fx/ max-v 10)))
-             (if (or (fx> acc lim-q) (and (fx= acc lim-q) (fx> d (fxmod max-v 10))))
-               -1
-               (parse-uint-cap s (fx+ i 1) end (fx+ (fx* acc 10) d) max-v))))))))
+      ((equal tn "long") (s/DwI64))
+      ((equal tn "int") (s/DwI32))
+      ((equal tn "double") (s/DwF64))
+      ((equal tn "float") (s/DwF32))
+      ((equal tn "boolean") (s/DwBool))
+      ((equal tn "string") (s/DwStrView))
+      ((equal tn "binary") (s/DwBytes))
+      ((equal tn "date") (s/DwDate32))
+      ((or (equal tn "timestamp") (equal tn "timestamptz")) (s/DwTsUs))
+      (t nil)))
 
   ;; Parse a normative Iceberg v2 primitive type name back into DwType (strict decimal(P,S) P in 1..18, S in 0..P!).
   (def dw-iceberg-parse-type ((tn str)) -> (res/Result s/DwType s/DwErr)
+    (match (plain-type tn)
+      (nil (parse-decimal tn))
+      (ty (res/Ok ty))))
+
+  ;; Parse the Iceberg type name decimal(P,S), rejecting every other name.
+  (def- parse-decimal ((tn str)) -> (res/Result s/DwType s/DwErr)
     (cond
-      ((equal tn "long") (res/Ok (s/DwI64)))
-      ((equal tn "int") (res/Ok (s/DwI32)))
-      ((equal tn "double") (res/Ok (s/DwF64)))
-      ((equal tn "float") (res/Ok (s/DwF32)))
-      ((equal tn "boolean") (res/Ok (s/DwBool)))
-      ((equal tn "string") (res/Ok (s/DwStrView)))
-      ((equal tn "binary") (res/Ok (s/DwBytes)))
-      ((equal tn "date") (res/Ok (s/DwDate32)))
-      ((or (equal tn "timestamp") (equal tn "timestamptz")) (res/Ok (s/DwTsUs)))
       ((and (fx>= (len tn) 11) (equal (sub tn 0 8) "decimal(") (fx= (byte tn (fx- (len tn) 1)) 41))
        (let ((com (bytes-find-byte tn 8 44))
              (end (fx- (len tn) 1)))
          (if (or (fx<= com 8) (fx>= (fx+ com 1) end))
            (res/Err (s/DwErrCorrupt (cat "malformed Iceberg decimal type: " tn)))
-           (let ((prec (parse-uint-cap tn 8 com 0 38))
-                 (sc (parse-uint-cap tn (fx+ com 1) end 0 38)))
+           (let ((prec (parse-uint tn 8 com 0))
+                 (sc (parse-uint tn (fx+ com 1) end 0)))
              (cond
-               ((or (fx< prec 1) (fx< sc 0) (fx> sc prec))
+               ((or (fx< prec 1) (fx> prec 38) (fx< sc 0) (fx> sc prec))
                 (res/Err (s/DwErrCorrupt (cat "invalid Iceberg decimal(P,S): " tn))))
                ((fx> prec 18)
                 (res/Err (s/DwErrUnsupported (cat "Iceberg decimal precision > 18 unsupported by DwDec64: " tn))))
@@ -170,598 +270,630 @@
                (t (res/Ok (s/DwDec64 sc))))))))
       (t (res/Err (s/DwErrUnsupported (cat "unsupported Iceberg type: " tn))))))
 
-  ;; Encode Iceberg v2 schema fields array.
-  (def- encode-fields-loop ((cols (pvec s/DwColDef)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n)
-      (res/Ok (bytes-concat (cons "[" (append (reverse acc) (list "]")))))
-      (let ((cd (pvec-ref cols i)))
-        (match (dw-iceberg-type-name (s/dwcoldef-type cd))
-          ((res/Err e) (res/Err e))
-          ((res/Ok tn)
-           (let* ((sep (if (fx> i 0) "," ""))
-                  (req (if (s/dwcoldef-nullable cd) "false" "true"))
-                  (fld (cat sep "{\"id\":" (str (fx+ i 1))
-                            ",\"name\":" (json-str (s/dwcoldef-name cd))
-                            ",\"required\":" req
-                            ",\"type\":" (json-str tn) "}")))
-             (encode-fields-loop cols (fx+ i 1) n (cons fld acc))))))))
+  ;; Raise the runtime's error for a string above its cap.
+  (defmacro cap-error () `(error "String length limit exceeded (limit 67108864 bytes)\n"))
 
-  ;; Encode Iceberg v2 snapshots JSON array.
-  (def- encode-snaps-loop ((snaps (pvec DwIcebergSnapshot)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
+  ;; Append Iceberg v2 schema field objects i..n. An unsupported column type empties the builder. Once the array is above
+  ;; the string cap, over is set and the rest is only checked, in a fresh builder, before the error is raised.
+  (def- push-fields ((sb !strbuf) (cols (pvec s/DwColDef)) (i i64) (n i64) (over bool)) -> !strbuf
     (if (fx>= i n)
-      (res/Ok (bytes-concat (cons "[" (append (reverse acc) (list "]")))))
-      (let ((sn (pvec-ref snaps i)))
-        (if (not (dw-iceberg-valid-rel-path-p (dwicebergsnapshot-manifest-list sn)))
-          (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-metadata: invalid snapshot manifest-list path"))
-          (let* ((sep (if (fx> i 0) "," ""))
-                 (par (if (fx>= (dwicebergsnapshot-parent-id sn) 0)
-                        (cat ",\"parent-snapshot-id\":" (str (dwicebergsnapshot-parent-id sn)))
-                        ""))
-                 (rec (cat sep "{\"sequence-number\":" (str (dwicebergsnapshot-seq sn))
-                           ",\"snapshot-id\":" (str (dwicebergsnapshot-id sn))
-                           par
-                           ",\"timestamp-ms\":" (str (dwicebergsnapshot-ts-ms sn))
-                           ",\"summary\":{\"operation\":\"append\"}"
-                           ",\"manifest-list\":" (json-str (dwicebergsnapshot-manifest-list sn))
-                           ",\"schema-id\":0}")))
-            (encode-snaps-loop snaps (fx+ i 1) n (cons rec acc)))))))
+      (if over (cap-error) sb)
+      (let* ((cd (pvec-ref cols i)) (tn (type-str (s/dwcoldef-type cd))) (r0 (strbuf-len sb)))
+        (if (null tn)
+          (strbuf-new 0)
+          (let* (((sb1 !strbuf) (strbuf-push-str! (push-num sb (if (fx> i 0) ",{\"id\":" "{\"id\":") (fx+ i 1)) ",\"name\":\""))
+                 ((sb2 !strbuf) (strbuf-push-str! (push-jbody sb1 (s/dwcoldef-name cd))
+                                  (if (s/dwcoldef-nullable cd) "\",\"required\":false,\"type\":\"" "\",\"required\":true,\"type\":\"")))
+                 ((sb3 !strbuf) (strbuf-push-str! (strbuf-push-str! sb2 tn) "\"}"))
+                 (r (strbuf-len sb3)))
+            (cond
+              ((fx<= r (max-str-len)) (push-fields sb3 cols (fx+ i 1) n over))
+              ((fx> (fx- r r0) (max-str-len)) (cap-error))
+              (t (push-fields (strbuf-new 0) cols (fx+ i 1) n t))))))))
+
+  ;; Append Iceberg v2 snapshot objects i..n (all with a valid path), leaving the last one open (see `push-files`).
+  (def- push-snaps ((sb !strbuf) (snaps (pvec DwIcebergSnapshot)) (i i64) (n i64)) -> !strbuf
+    (if (or (fx>= i n) (fx> (strbuf-len sb) (max-str-len)))
+      sb
+      (let* ((sn (pvec-ref snaps i)) (par (dwicebergsnapshot-parent-id sn))
+             ((sb1 !strbuf) (push-num sb (if (fx> i 0) "\",\"schema-id\":0},{\"sequence-number\":" "{\"sequence-number\":") (dwicebergsnapshot-seq sn)))
+             ((sb2 !strbuf) (push-num sb1 ",\"snapshot-id\":" (dwicebergsnapshot-id sn)))
+             ((sb3 !strbuf) (if (fx>= par 0) (push-num sb2 ",\"parent-snapshot-id\":" par) sb2))
+             ((sb4 !strbuf) (push-num sb3 ",\"timestamp-ms\":" (dwicebergsnapshot-ts-ms sn)))
+             ((sb5 !strbuf) (strbuf-push-str! sb4 ",\"summary\":{\"operation\":\"append\"},\"manifest-list\":\"")))
+        (push-snaps (strbuf-push-str! sb5 (dwicebergsnapshot-manifest-list sn)) snaps (fx+ i 1) n))))
+
+  ;; Encode the metadata document around its encoded fields array flds, or return nil for an invalid manifest-list path.
+  ;; Checks snapshots i..n first, adding their size to the estimate sz, so that a rejected input never allocates the
+  ;; document or escapes the uuid.
+  (def- meta-json ((meta DwIcebergMeta) (flds str) (snaps (pvec DwIcebergSnapshot)) (i i64) (n i64) (sz i64)) -> (? str)
+    (if (fx< i n)
+      (let ((ml (dwicebergsnapshot-manifest-list (pvec-ref snaps i))))
+        (if (path-ok-p ml t) (meta-json meta flds snaps (fx+ i 1) n (fx+ sz (fx+ 224 (len ml)))) nil))
+      (let* ((uu (dwicebergmeta-uuid meta)) (loc (dwicebergmeta-location meta))
+             ((sb1 !strbuf) (push-jbody (strbuf-push-str! (json-buf (fx+ sz (fx+ (len uu) (fx+ (len loc) (len flds)))))
+                                          "{\"format-version\":2,\"table-uuid\":\"") uu))
+             ((sb2 !strbuf) (strbuf-push-str! (strbuf-push-str! sb1 "\",\"location\":\"") loc))
+             ((sb3 !strbuf) (push-num sb2 "\",\"last-sequence-number\":" (dwicebergmeta-last-seq meta)))
+             ((sb4 !strbuf) (push-num sb3 ",\"last-updated-ms\":" (dwicebergmeta-last-updated-ms meta)))
+             ((sb5 !strbuf) (push-num sb4 ",\"last-column-id\":" (pvec-len (s/dwschema-cols (dwicebergmeta-schema meta)))))
+             ((sb6 !strbuf) (strbuf-push-str! (strbuf-push-str! sb5 ",\"current-schema-id\":0,\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":") flds))
+             ((sb7 !strbuf) (push-num sb6
+                              "}],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"last-partition-id\":999,\"default-sort-order-id\":0,\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"current-snapshot-id\":"
+                              (dwicebergmeta-current-snap-id meta))))
+        (finish-json (push-snaps (strbuf-push-str! sb7 ",\"snapshots\":[") snaps 0 n) (if (fx> n 0) "\",\"schema-id\":0}]}" "]}")))))
 
   ;; Serialize a DwIcebergMeta into Apache Iceberg v2 `metadata/v<N>.metadata.json`.
   (def dw-iceberg-encode-metadata ((meta DwIcebergMeta)) -> (res/Result str s/DwErr)
-    (let* ((sc (dwicebergmeta-schema meta))
-           (cols (s/dwschema-cols sc))
-           (nc (pvec-len cols)))
+    (let* ((cols (s/dwschema-cols (dwicebergmeta-schema meta))) (nc (pvec-len cols)))
       (cond
-        ((not (dw-iceberg-valid-location-p (dwicebergmeta-location meta)))
+        ((not (path-ok-p (dwicebergmeta-location meta) nil))
          (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-metadata: invalid location")))
         ((fx<= nc 0)
          (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-metadata: empty schema")))
         (t
-         (match (encode-fields-loop cols 0 nc nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok flds-json)
-            (match (encode-snaps-loop (dwicebergmeta-snapshots meta) 0
-                                      (pvec-len (dwicebergmeta-snapshots meta)) nil)
-              ((res/Err e) (res/Err e))
-              ((res/Ok snaps-json)
-               (res/Ok (cat "{\"format-version\":2"
-                            ",\"table-uuid\":" (json-str (dwicebergmeta-uuid meta))
-                            ",\"location\":" (json-str (dwicebergmeta-location meta))
-                            ",\"last-sequence-number\":" (str (dwicebergmeta-last-seq meta))
-                            ",\"last-updated-ms\":" (str (dwicebergmeta-last-updated-ms meta))
-                            ",\"last-column-id\":" (str nc)
-                            ",\"current-schema-id\":0"
-                            ",\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":" flds-json "}]"
-                            ",\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}]"
-                            ",\"last-partition-id\":999,\"default-sort-order-id\":0"
-                            ",\"sort-orders\":[{\"order-id\":0,\"fields\":[]}]"
-                            ",\"current-snapshot-id\":" (str (dwicebergmeta-current-snap-id meta))
-                            ",\"snapshots\":" snaps-json "}"))))))))))
+         (let (((fb !strbuf) (push-fields (strbuf-push-str! (strbuf-new (if (fx> nc 1024) 98304 (fx+ 32 (fx* nc 96)))) "[") cols 0 nc nil)))
+           (if (fx= (strbuf-len fb) 0)
+             (res/Err (s/DwErrUnsupported "dw-iceberg-type-name: unsupported DwType"))
+             (let* ((snaps (dwicebergmeta-snapshots meta)) (j (meta-json meta (finish-json fb "]") snaps 0 (pvec-len snaps) 700)))
+               (if (null j)
+                 (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-metadata: invalid snapshot manifest-list path"))
+                 (res/Ok j)))))))))
 
-  ;; Encode an Iceberg snapshot data-file list as a JSON manifest document.
-  (def- encode-files-loop ((fs (pvec DwIcebergDataFile)) (i i64) (n i64) (acc (list str))) -> (res/Result str s/DwErr)
-    (if (fx>= i n)
-      (res/Ok (bytes-concat (cons "{\"files\":[" (append (reverse acc) (list "]}")))))
-      (let ((df (pvec-ref fs i)))
-        (if (not (dw-iceberg-valid-rel-path-p (dwicebergdatafile-path df)))
-          (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-manifest-json: invalid relative data file path"))
-          (let* ((sep (if (fx> i 0) "," ""))
-                 (rec (cat sep "{\"path\":" (json-str (dwicebergdatafile-path df))
-                           ",\"rows\":" (str (dwicebergdatafile-rows df))
-                           ",\"bytes\":" (str (dwicebergdatafile-bytes df))
-                           ",\"format\":" (json-str (dwicebergdatafile-format df)) "}")))
-            (encode-files-loop fs (fx+ i 1) n (cons rec acc)))))))
+  ;; Append manifest data-file objects i..n (all with a valid path), leaving the last one open: its `"}` is written with
+  ;; the start of the next one.
+  (def- push-files ((sb !strbuf) (fs (pvec DwIcebergDataFile)) (i i64) (n i64)) -> !strbuf
+    (if (or (fx>= i n) (fx> (strbuf-len sb) (max-str-len)))
+      sb
+      (let* ((df (pvec-ref fs i))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (if (fx> i 0) "\"},{\"path\":\"" "{\"path\":\"")) (dwicebergdatafile-path df)))
+             ((sb2 !strbuf) (push-num (push-num sb1 "\",\"rows\":" (dwicebergdatafile-rows df)) ",\"bytes\":" (dwicebergdatafile-bytes df))))
+        (push-files (push-jbody (strbuf-push-str! sb2 ",\"format\":\"") (dwicebergdatafile-format df)) fs (fx+ i 1) n))))
+
+  ;; Encode the manifest document, or return nil for an invalid path. Checks files i..n first, adding their size to the
+  ;; estimate sz, so that a rejected input never allocates the document. A format so long that its record may pass the
+  ;; string cap is encoded in the check, alone, so that it raises before any later path is looked at.
+  (def- files-json ((fs (pvec DwIcebergDataFile)) (i i64) (n i64) (sz i64)) -> (? str)
+    (if (fx< i n)
+      (let* ((df (pvec-ref fs i)) (path (dwicebergdatafile-path df)) (k (len (dwicebergdatafile-format df))))
+        (if (path-ok-p path t)
+          (files-json fs (fx+ i 1) n
+            (fx+ (fx+ sz (fx+ (len path) 80))
+                 (if (fx> k 11000000) (len (finish-json (push-files (json-buf k) fs i (fx+ i 1)) (if (fx= i 0) "\"}" ""))) k)))
+          nil))
+      (finish-json (push-files (strbuf-push-str! (json-buf sz) "{\"files\":[") fs 0 n) (if (fx> n 0) "\"}]}" "]}"))))
 
   ;; Serialize snapshot data-file list into JSON manifest bytes.
   (def dw-iceberg-encode-manifest-json ((files (pvec DwIcebergDataFile))) -> (res/Result str s/DwErr)
-    (encode-files-loop files 0 (pvec-len files) nil))
+    (let ((j (files-json files 0 (pvec-len files) 16)))
+      (if (null j) (res/Err (s/DwErrInvalidArg "dw-iceberg-encode-manifest-json: invalid relative data file path")) (res/Ok j))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. String-Aware, Depth-Aware Bounded RFC 8259 JSON Scanner & Decoder
+  ;; 2. String-Aware, Depth-Aware Bounded RFC 8259 JSON Validator & Decoder
   ;; ---------------------------------------------------------------------------
+  ;; Decoding is two linear passes. The first strictly validates the whole document and indexes the root keys, so a
+  ;; syntax error always wins over a missing or mistyped field. The second walks each record once and may therefore
+  ;; trust the syntax. Scanners return the next index, or a negative code that `jerr-msg` explains.
 
-  ;; Skip ASCII JSON whitespace inside `[pos..end)`.
-  (def- skip-ws ((s str) (pos i64) (end i64)) -> i64
-    (if (fx>= pos end)
-      pos
-      (let ((b (byte s pos)))
-        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws s (fx+ pos 1) end) pos))))
+  ;; Message for a negative scanner code (codes at or below -32 carry the start of a repeated object key). cap is the
+  ;; message for a document that is too large.
+  (def- jerr-msg ((s str) (code i64) (cap str)) -> str
+    (if (fx<= code -32)
+      (cat "duplicate JSON object key: " (jstr-of s (fx- -33 code)))
+      (case (fx- 0 code)
+        (1 "unterminated JSON string")
+        (2 "unescaped control character in JSON string")
+        (3 "truncated JSON escape")
+        (4 "invalid \\uXXXX JSON escape")
+        (5 "non-ASCII \\uXXXX escape unsupported")
+        (6 "unsupported JSON escape")
+        (7 "invalid JSON number")
+        (8 "invalid JSON fraction")
+        (9 "invalid JSON exponent")
+        (10 "unterminated JSON array")
+        (11 "expected ',' or ']' in JSON array")
+        (12 "unterminated JSON object")
+        (13 "expected JSON object key string")
+        (14 "expected ':' after JSON object key")
+        (15 "expected ',' or '}' in JSON object")
+        (16 "JSON nesting depth exceeds 32")
+        (17 "unexpected EOF expecting JSON value")
+        (19 "trailing bytes after root JSON object")
+        (20 "expected '{' for root JSON object")
+        (21 cap)
+        (else "invalid JSON value"))))
 
-  ;; Scan forward in s[i..end) to the first quote '"', backslash '\', or raw control byte < 32 (zero allocations).
-  (def- scan-jstr-plain ((s str) (i i64) (end i64)) -> i64
+  ;; Result of decoding a document that `val-jroot` rejected with code (see `jerr-msg`).
+  (def- (jerr a) ((s str) (code i64) (cap str)) -> (res/Result a s/DwErr)
+    (let ((m (jerr-msg s code cap))) (res/Err (if (fx= code -5) (s/DwErrUnsupported m) (s/DwErrCorrupt m)))))
+
+  ;; Skip a whitespace run from s[p] by words, then single bytes near end. Bit 7 of a lane of m is set iff its byte is
+  ;; none of blank, tab, line feed and carriage return.
+  (def- skip-ws-bulk ((s str) (p i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ p 8) end)
+       (let* ((w (bytes-u64-at s p)) (c7f (lanes 127)) (lo (u64-and w c7f))
+              (m (u64-and (u64-or w (u64-and (u64-and (u64+ (u64-xor lo (lanes 32)) c7f) (u64+ (u64-xor lo (lanes 10)) c7f))
+                                             (u64-and (u64+ (u64-xor lo (lanes 13)) c7f) (u64+ (u64-xor lo (lanes 9)) c7f))))
+                          (lanes 128))))
+         (if (u64= m 0) (skip-ws-bulk s (fx+ p 8) end) (fx+ p (fxshr (i64-ctz m) 3)))))
+      ((fx>= p end) p)
+      (t
+       (let ((b (byte s p)))
+         (if (or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) (skip-ws-bulk s (fx+ p 1) end) p)))))
+
+  ;; Skip a whitespace run from s[p], first trying the usual line break: at most one line feed, then up to eight blanks.
+  (def- skip-ws-line ((s str) (p i64) (end i64)) -> i64
+    (if (fx>= (fx+ p 9) end)
+      (skip-ws-bulk s p end)
+      (let* ((p1 (if (fx= (byte s p) 10) (fx+ p 1) p)) (x (u64-xor (bytes-u64-at s p1) (lanes 32)))
+             (q (fx+ p1 (if (u64= x 0) 8 (fxshr (i64-ctz x) 3)))))
+        (if (fx> (byte s q) 32) q (skip-ws-bulk s q end)))))
+
+  ;; Skip whitespace from s[p], taking the single blank of `"key" : value` without a scan.
+  (def- skip-ws-run ((s str) (p i64) (end i64)) -> i64
+    (let ((q (fx+ p 1)))
+      (if (and (fx< q end) (fx= (byte s p) 32) (fx> (byte s q) 32)) q (skip-ws-line s p end))))
+
+  ;; First index at or after p in s[p..end) that is not JSON whitespace (one test on compact documents).
+  (def- skip-ws ((s str) (p i64) (end i64)) -> i64
+    (if (and (fx< p end) (fx> (byte s p) 32)) p (skip-ws-run s p end)))
+
+  ;; `skip-ws` from s[p] when the byte c, already there in a compact document, is expected next.
+  (defmacro skip-to (s p end c) `(if (and (fx< ,p ,end) (fx= (byte ,s ,p) ,c)) ,p (skip-ws ,s ,p ,end)))
+
+  ;; Decode the JSON escape whose backslash is s[i], returning (next-index << 8 | byte) or an error code.
+  (def- jesc ((s str) (i i64) (end i64)) -> i64
+    (let ((e (if (fx< (fx+ i 1) end) (byte s (fx+ i 1)) 0)))
+      (if (and (fx= e 117) (fx<= (fx+ i 6) end))
+        (let* ((w (bytes-u32-at s (fx+ i 2))) (h2 (_cu/hex-val (fxand (fxshr w 16) 255))) (h3 (_cu/hex-val (fxshr w 24))))
+          (cond
+            ((and (fx= (fxand w 65535) 12336) (fx>= h2 0) (fx<= h2 7) (fx>= h3 0))
+             (fx+ (fxshl (fx+ i 6) 8) (fx+ (fxshl h2 4) h3)))
+            ((or (fx< h2 0) (fx< h3 0) (fx< (_cu/hex-val (fxand w 255)) 0) (fx< (_cu/hex-val (fxand (fxshr w 8) 255)) 0)) -4)
+            (t -5)))
+        (let ((c (case e (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (116 9) (else -6))))
+          (cond
+            ((fx>= (fx+ i 1) end) -3)
+            ((fx< c 0) c)
+            (t (fx+ (fxshl (fx+ i 2) 8) c)))))))
+
+  ;; `val-jstr` from its first escape on. Bytes before s[near] are tested singly: escapes tend to cluster, and a word
+  ;; test costs more than a few bytes. The set 21234753 holds the two-byte escapes from '\' to 't' (offsets 0, 6, 10,
+  ;; 18, 22, 24).
+  (def- val-jstr-esc ((s str) (i i64) (near i64) (end i64)) -> i64
     (if (fx>= i end)
-      end
+      -1
       (let ((b (byte s i)))
-        (if (or (fx= b 34) (fx= b 92) (fx< b 32)) i (scan-jstr-plain s (fx+ i 1) end)))))
-
-  ;; Decode one JSON escape starting at backslash index i within [i..end), returning (byte-code . next-i) or Err.
-  (def- decode-jstr-esc ((s str) (i i64) (end i64)) -> (res/Result (pair i64 i64) s/DwErr)
-    (if (fx>= (fx+ i 1) end)
-      (res/Err (s/DwErrCorrupt "truncated JSON escape"))
-      (let ((e (byte s (fx+ i 1))))
         (cond
-          ((fx= e 34) (res/Ok (cons 34 (fx+ i 2))))
-          ((fx= e 92) (res/Ok (cons 92 (fx+ i 2))))
-          ((fx= e 47) (res/Ok (cons 47 (fx+ i 2))))
-          ((fx= e 98) (res/Ok (cons 8 (fx+ i 2))))
-          ((fx= e 102) (res/Ok (cons 12 (fx+ i 2))))
-          ((fx= e 110) (res/Ok (cons 10 (fx+ i 2))))
-          ((fx= e 114) (res/Ok (cons 13 (fx+ i 2))))
-          ((fx= e 116) (res/Ok (cons 9 (fx+ i 2))))
-          ((and (fx= e 117) (fx<= (fx+ i 6) end))
-           (let ((h0 (_cu/hex-val (byte s (fx+ i 2)))) (h1 (_cu/hex-val (byte s (fx+ i 3))))
-                 (h2 (_cu/hex-val (byte s (fx+ i 4)))) (h3 (_cu/hex-val (byte s (fx+ i 5)))))
-             (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0))
-               (res/Err (s/DwErrCorrupt "invalid \\uXXXX JSON escape"))
-               (let ((cp (fx+ (fxshl h0 12) (fx+ (fxshl h1 8) (fx+ (fxshl h2 4) h3)))))
-                 (if (fx< cp 128)
-                   (res/Ok (cons cp (fx+ i 6)))
-                   (res/Err (s/DwErrUnsupported "non-ASCII \\uXXXX escape unsupported")))))))
-          (t (res/Err (s/DwErrCorrupt "unsupported JSON escape")))))))
+          ((fx= b 34) (fx+ i 1))
+          ((fx= b 92)
+           (let ((c (if (fx< (fx+ i 1) end) (fx- (byte s (fx+ i 1)) 92) 25)))
+             (if (or (fx= c -58) (and (fx>= c 0) (fx<= c 24) (fx= (fxand (fxshr 21234753 c) 1) 1)))
+               (val-jstr-esc s (fx+ i 2) (fx+ i 14) end)
+               (let ((e (jesc s i end)))
+                 (if (fx< e 0) e (val-jstr-esc s (fxshr e 8) (fx+ i 18) end))))))
+          ((fx< b 32) -2)
+          ((fx< i near) (val-jstr-esc s (fx+ i 1) near end))
+          (t (val-jstr-esc s (scan-jstr-plain s (fx+ i 1) end) 0 end))))))
 
-  ;; Append bulk unescaped spans and decoded escapes into affine !strbuf until closing '"'.
-  (def- parse-jstr-esc-loop ((s str) (i i64) (end i64) (sb !strbuf)) -> (res/Result (pair str i64) s/DwErr)
+  ;; Validate a JSON string body from s[i] (after the opening quote), returning the index after its closing quote.
+  (def- val-jstr ((s str) (i i64) (end i64)) -> i64
     (let ((j (scan-jstr-plain s i end)))
-      (cond
-        ((fx>= j end) (res/Err (s/DwErrCorrupt "unterminated JSON string")))
-        ((fx= (byte s j) 34)
-         (let (((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
-           (res/Ok (cons (strbuf-to-str sb1) (fx+ j 1)))))
-        ((fx< (byte s j) 32) (res/Err (s/DwErrCorrupt "unescaped control character in JSON string")))
-        (t
-         (match (decode-jstr-esc s j end)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (let* (((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb))
-                   ((sb2 !strbuf) (strbuf-push-byte! sb1 (car pr))))
-              (parse-jstr-esc-loop s (cdr pr) end sb2))))))))
+      (if (and (fx< j end) (fx= (byte s j) 34)) (fx+ j 1) (val-jstr-esc s j 0 end))))
 
-  ;; Parse JSON string starting AFTER opening `"` within `[i..end)`, zero-copy on unescaped spans and O(1) strbuf on escapes.
-  (def- parse-jstr-body ((s str) (i i64) (end i64) (_acc (list str))) -> (res/Result (pair str i64) s/DwErr)
-    (let ((j (scan-jstr-plain s i end)))
-      (cond
-        ((fx>= j end) (res/Err (s/DwErrCorrupt "unterminated JSON string")))
-        ((fx= (byte s j) 34) (res/Ok (cons (sub s i j) (fx+ j 1))))
-        ((fx< (byte s j) 32) (res/Err (s/DwErrCorrupt "unescaped control character in JSON string")))
-        (t
-         (match (decode-jstr-esc s j end)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr)
-            (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx- j i) 32)))
-                   ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb0 s i j) sb0))
-                   ((sb2 !strbuf) (strbuf-push-byte! sb1 (car pr))))
-              (parse-jstr-esc-loop s (cdr pr) end sb2))))))))
+  ;; Unescape a validated string body from s[i] into sb.
+  (def- jstr-unesc ((s str) (i i64) (sb !strbuf)) -> str
+    (let* ((n (len s))
+           (j (scan-jstr-plain s i n))
+           ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+      (if (fx= (byte s j) 34)
+        (strbuf-to-str sb1)
+        (let ((e (jesc s j n)))
+          (jstr-unesc s (fxshr e 8) (strbuf-push-byte! sb1 (fxand e 255)))))))
 
-  ;; Validate and skip a JSON string body in O(1) heap (zero string or list allocations).
-  (def- skip-jstr-loop ((s str) (i i64) (end i64)) -> (res/Result i64 s/DwErr)
-    (let ((j (scan-jstr-plain s i end)))
-      (cond
-        ((fx>= j end) (res/Err (s/DwErrCorrupt "unterminated JSON string")))
-        ((fx= (byte s j) 34) (res/Ok (fx+ j 1)))
-        ((fx< (byte s j) 32) (res/Err (s/DwErrCorrupt "unescaped control character in JSON string")))
-        (t
-         (match (decode-jstr-esc s j end)
-           ((res/Err e) (res/Err e))
-           ((res/Ok pr) (skip-jstr-loop s (cdr pr) end)))))))
-
-  ;; Skip a JSON string literal starting AT opening `"` within `[pos..end)` in O(1) heap.
-  (def- skip-jstr ((s str) (pos i64) (end i64)) -> (res/Result i64 s/DwErr)
-    (skip-jstr-loop s (fx+ pos 1) end))
-
-  ;; Advance past a run of ASCII digits in s[p..end).
+  ;; Advance past a run of ASCII digits in s[p..end), eight bytes at a time.
   (def- scan-jdigits ((s str) (p i64) (end i64)) -> i64
-    (if (and (fx< p end) (_cu/digit? (byte s p))) (scan-jdigits s (fx+ p 1) end) p))
+    (cond
+      ((fx<= (fx+ p 8) end)
+       (let* ((x (u64-xor (bytes-u64-at s p) (lanes 48))) (m (u64-and (u64-or x (u64+ (u64-and x (lanes 127)) (lanes 118))) (lanes 128))))
+         (if (u64= m 0) (scan-jdigits s (fx+ p 8) end) (fx+ p (fxshr (i64-ctz m) 3)))))
+      ((and (fx< p end) (_cu/digit? (byte s p))) (scan-jdigits s (fx+ p 1) end))
+      (t p)))
 
   ;; Strictly validate an RFC 8259 JSON number starting at p within [p..end), returning its end index.
-  (def- val-jnum ((s str) (p i64) (end i64)) -> (res/Result i64 s/DwErr)
-    (let* ((p0 (if (and (fx< p end) (fx= (byte s p) 45)) (fx+ p 1) p)))
-      (if (or (fx>= p0 end) (not (_cu/digit? (byte s p0))))
-        (res/Err (s/DwErrCorrupt "invalid JSON number"))
-        (let* ((p1 (if (fx= (byte s p0) 48) (fx+ p0 1) (scan-jdigits s p0 end)))
-               (has-dot (and (fx< p1 end) (fx= (byte s p1) 46)))
-               (p2 (if has-dot (scan-jdigits s (fx+ p1 1) end) p1)))
-          (if (and has-dot (fx= p2 (fx+ p1 1)))
-            (res/Err (s/DwErrCorrupt "invalid JSON fraction"))
-            (let* ((has-exp (and (fx< p2 end) (or (fx= (byte s p2) 101) (fx= (byte s p2) 69))))
-                   (e0
-                     (cond
-                       ((and has-exp (fx< (fx+ p2 1) end)
-                             (or (fx= (byte s (fx+ p2 1)) 43) (fx= (byte s (fx+ p2 1)) 45)))
-                        (fx+ p2 2))
-                       (has-exp (fx+ p2 1))
-                       (t p2)))
-                   (p3 (if has-exp (scan-jdigits s e0 end) p2)))
-              (if (and has-exp (fx= p3 e0))
-                (res/Err (s/DwErrCorrupt "invalid JSON exponent"))
-                (res/Ok p3))))))))
+  (def- val-jnum ((s str) (p i64) (end i64)) -> i64
+    (let* ((p0 (if (fx= (byte s p) 45) (fx+ p 1) p))
+           (p1 (scan-jdigits s p0 (if (and (fx< p0 end) (fx= (byte s p0) 48)) (fx+ p0 1) end)))
+           (has-dot (and (fx< p1 end) (fx= (byte s p1) 46)))
+           (p2 (if has-dot (scan-jdigits s (fx+ p1 1) end) p1)))
+      (cond
+        ((fx= p1 p0) -7)
+        ((and has-dot (fx= p2 (fx+ p1 1))) -8)
+        ((and (fx< p2 end) (fx= (fxor (byte s p2) 32) 101))
+         (let* ((e0 (fx+ p2 1))
+                (e1 (if (and (fx< e0 end) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
+                (p3 (scan-jdigits s e1 end)))
+           (if (fx= p3 e1) -9 p3)))
+        (t p2))))
 
   ;; Validate a JSON array body after '[' up to matching ']', bounded by nesting depth <= 32.
-  (def- val-jarr-loop ((s str) (pos i64) (end i64) (depth i64) (first bool)) -> (res/Result i64 s/DwErr)
+  (def- val-jarr ((s str) (pos i64) (end i64) (depth i64) (first bool)) -> i64
     (let ((p (skip-ws s pos end)))
       (cond
-        ((fx>= p end) (res/Err (s/DwErrCorrupt "unterminated JSON array")))
-        ((and first (fx= (byte s p) 93)) (res/Ok (fx+ p 1)))
+        ((fx>= p end) -10)
+        ((and first (fx= (byte s p) 93)) (fx+ p 1))
         (t
-         (match (val-jval s p end depth)
-           ((res/Err e) (res/Err e))
-           ((res/Ok v1)
-            (let ((p2 (skip-ws s v1 end)))
-              (cond
-                ((and (fx< p2 end) (fx= (byte s p2) 44)) (val-jarr-loop s (fx+ p2 1) end depth nil))
-                ((and (fx< p2 end) (fx= (byte s p2) 93)) (res/Ok (fx+ p2 1)))
-                (t (res/Err (s/DwErrCorrupt "expected ',' or ']' in JSON array")))))))))))
+         (let ((v1 (val-jval s p end depth)))
+           (if (fx< v1 0)
+             v1
+             (let* ((p2 (skip-ws s v1 end)) (b (if (fx< p2 end) (byte s p2) 0)))
+               (cond
+                 ((fx= b 44) (val-jarr s (fx+ p2 1) end depth nil))
+                 ((fx= b 93) (fx+ p2 1))
+                 (t -11)))))))))
 
-  ;; Validate a JSON object body after '{' up to matching '}', rejecting duplicate keys and syntax errors.
-  (def- val-jobj-loop ((s str) (pos i64) (end i64) (depth i64) (first bool) (seen (map str bool)))
-                      -> (res/Result i64 s/DwErr)
+  ;; Is the key tagged tag (length << 38 | last byte << 30 | first byte << 22 | start) already in seen? key is its name
+  ;; once a tag in seen has matched up to the start, else nil.
+  (def- seen-key-p ((s str) (seen (list i64)) (tag i64) (key (? str))) -> bool
+    (cond
+      ((null seen) nil)
+      ((fx= (fxshr (car seen) 22) (fxshr tag 22))
+       (let ((k (or key (tag-key s tag))))
+         (or (string-eq-at s (fxand (car seen) 4194303) k) (seen-key-p s (cdr seen) tag k))))
+      (t (seen-key-p s (cdr seen) tag key))))
+
+  ;; Name of a tagged key (see `seen-key-p`).
+  (def- tag-key ((s str) (tag i64)) -> str
+    (let ((k0 (fxand tag 4194303))) (sub s k0 (fx+ k0 (fxshr tag 38)))))
+
+  ;; Index the keys tagged in seen by name.
+  (def- seen-map ((s str) (seen (list i64)) (m (!map str i64))) -> (!map str i64)
+    (if (null seen) m (seen-map s (cdr seen) (put m (tag-key s (car seen)) 0))))
+
+  ;; Index of the member value whose key ends at s[k1] in a validated document of n bytes.
+  (defmacro member-pos (s k1 n) `(skip-ws ,s (fx+ (skip-ws ,s ,k1 ,n) 1) ,n))
+
+  ;; Validate the ':' and value of the object member whose key ends at s[k1], returning the index of the ',' or '}' after
+  ;; them.
+  (def- val-member ((s str) (k1 i64) (end i64) (depth i64)) -> i64
+    (let ((p1 (skip-to s k1 end 58)))
+      (if (or (fx>= p1 end) (not (fx= (byte s p1) 58)))
+        -14
+        (let ((v1 (val-jval s (fx+ p1 1) end depth)))
+          (if (fx< v1 0)
+            v1
+            (let ((p2 (skip-to s v1 end 44)))
+              (if (and (fx< p2 end) (or (fx= (byte s p2) 44) (fx= (byte s p2) 125))) p2 -15)))))))
+
+  ;; Validate object members from s[pos], rejecting repeated keys. Up to 16 plain keys are compared in place through
+  ;; seen; a larger object, or one with an escaped key, continues in `val-jobj-map`. The low 5 bits of st count the
+  ;; keys and the rest is a Bloom filter of their tags, so most keys skip the comparison.
+  (def- val-jobj ((s str) (pos i64) (end i64) (depth i64) (st i64) (seen (list i64))) -> i64
     (let ((p (skip-ws s pos end)))
       (cond
-        ((fx>= p end) (res/Err (s/DwErrCorrupt "unterminated JSON object")))
-        ((and first (fx= (byte s p) 125)) (res/Ok (fx+ p 1)))
-        ((not (fx= (byte s p) 34)) (res/Err (s/DwErrCorrupt "expected JSON object key string")))
+        ((fx>= p end) -12)
+        ((not (fx= (byte s p) 34)) (if (and (fx= st 0) (fx= (byte s p) 125)) (fx+ p 1) -13))
         (t
-         (match (parse-jstr-body s (fx+ p 1) end nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok kpr)
-            (let* ((k (car kpr))
-                   (p1 (skip-ws s (cdr kpr) end)))
-              (cond
-                ((has seen k) (res/Err (s/DwErrCorrupt (cat "duplicate JSON object key: " k))))
-                ((or (fx>= p1 end) (not (fx= (byte s p1) 58)))
-                 (res/Err (s/DwErrCorrupt "expected ':' after JSON object key")))
-                (t
-                 (match (val-jval s (fx+ p1 1) end depth)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok v1)
-                    (let ((p2 (skip-ws s v1 end))
-                          (seen1 (put seen k t)))
-                      (cond
-                        ((and (fx< p2 end) (fx= (byte s p2) 44))
-                         (val-jobj-loop s (fx+ p2 1) end depth nil seen1))
-                        ((and (fx< p2 end) (fx= (byte s p2) 125))
-                         (res/Ok (fx+ p2 1)))
-                        (t (res/Err (s/DwErrCorrupt "expected ',' or '}' in JSON object"))))))))))))))))
+         (let* ((k0 (fx+ p 1)) (j (scan-jstr-plain s k0 end)))
+           (if (or (fx>= (fxand st 31) 16) (fx>= j end) (not (fx= (byte s j) 34)))
+             (bind (r _) (val-jobj-map s p end depth nil (seen-map s seen (make-map))) r)
+             (let* ((lst (byte s (fx- j 1))) (fst (byte s k0))
+                    (tag (fx+ (fx+ (fxshl (fx- j k0) 38) (fxshl lst 30)) (fx+ (fxshl fst 22) k0)))
+                    (bit (fxshl 32 (fxand (fx+ (fx+ (fxshl (fx- j k0) 3) lst) (fx* fst 5)) 31))))
+               (if (and (not (fx= (fxand st bit) 0)) (seen-key-p s seen tag nil))
+                 (fx- -32 k0)
+                 (let ((p2 (val-member s (fx+ j 1) end depth)))
+                   (cond
+                     ((fx< p2 0) p2)
+                     ((fx= (byte s p2) 44) (val-jobj s (fx+ p2 1) end depth (fx+ (fxor st bit) 1) (cons tag seen)))
+                     (t (fx+ p2 1))))))))))))
+
+  ;; Validate object members from s[pos] like `val-jobj`, also returning the index of the value of each key.
+  (def- val-jobj-map ((s str) (pos i64) (end i64) (depth i64) (first bool) (m (!map str i64))) -> (values i64 (map str i64))
+    (let ((p (skip-ws s pos end)))
+      (cond
+        ((fx>= p end) (values -12 m))
+        ((not (fx= (byte s p) 34)) (values (if (and first (fx= (byte s p) 125)) (fx+ p 1) -13) m))
+        (t
+         (let* ((k0 (fx+ p 1)) (k1 (val-jstr s k0 end)))
+           (if (fx< k1 0)
+             (values k1 m)
+             (let* ((k (jstr-of s p)) (p2 (if (has m k) (fx- -32 k0) (val-member s k1 end depth))))
+               (cond
+                 ((fx< p2 0) (values p2 m))
+                 (t
+                  (let (((m1 (!map str i64)) (put m k (member-pos s k1 end))))
+                    (if (fx= (byte s p2) 44) (val-jobj-map s (fx+ p2 1) end depth nil m1) (values (fx+ p2 1) m1))))))))))))
 
   ;; Strictly validate any single RFC 8259 JSON value at pos within [pos..end), enforcing depth <= 32 and unique keys.
-  (def- val-jval ((s str) (pos i64) (end i64) (depth i64)) -> (res/Result i64 s/DwErr)
+  (def- val-jval ((s str) (pos i64) (end i64) (depth i64)) -> i64
     (let ((p (skip-ws s pos end)))
       (cond
-        ((fx> depth 32) (res/Err (s/DwErrCorrupt "JSON nesting depth exceeds 32")))
-        ((fx>= p end) (res/Err (s/DwErrCorrupt "unexpected EOF expecting JSON value")))
+        ((fx> depth 32) -16)
+        ((fx>= p end) -17)
         (t
          (let ((b (byte s p)))
            (cond
-             ((fx= b 34) (skip-jstr s p end))
-             ((fx= b 123) (val-jobj-loop s (fx+ p 1) end (fx+ depth 1) t (make-map)))
-             ((fx= b 91) (val-jarr-loop s (fx+ p 1) end (fx+ depth 1) t))
-             ((and (fx<= (fx+ p 4) end) (string-eq-at s p "true")) (res/Ok (fx+ p 4)))
-             ((and (fx<= (fx+ p 5) end) (string-eq-at s p "false")) (res/Ok (fx+ p 5)))
-             ((and (fx<= (fx+ p 4) end) (string-eq-at s p "null")) (res/Ok (fx+ p 4)))
+             ((fx= b 34) (val-jstr s (fx+ p 1) end))
              ((or (fx= b 45) (_cu/digit? b)) (val-jnum s p end))
-             (t (res/Err (s/DwErrCorrupt "invalid JSON value")))))))))
+             ((fx= b 123) (val-jobj s (fx+ p 1) end (fx+ depth 1) 0 nil))
+             ((fx= b 91) (val-jarr s (fx+ p 1) end (fx+ depth 1) t))
+             ((and (fx<= (fx+ p 4) end) (or (string-eq-at s p "true") (string-eq-at s p "null"))) (fx+ p 4))
+             ((and (fx<= (fx+ p 5) end) (string-eq-at s p "false")) (fx+ p 5))
+             (t -18)))))))
 
-  ;; Strictly validate a root JSON object consuming all non-whitespace bytes of s[0..end).
-  (def- val-jroot-obj ((s str) (end i64)) -> (res/Result bool s/DwErr)
-    (let ((p (skip-ws s 0 end)))
-      (if (or (fx>= p end) (not (fx= (byte s p) 123)))
-        (res/Err (s/DwErrCorrupt "expected '{' for root JSON object"))
-        (match (val-jobj-loop s (fx+ p 1) end 1 t (make-map))
-          ((res/Err e) (res/Err e))
-          ((res/Ok e1)
-           (if (fx= (skip-ws s e1 end) end)
-             (res/Ok t)
-             (res/Err (s/DwErrCorrupt "trailing bytes after root JSON object"))))))))
+  ;; Strictly validate a root JSON object of at most 4 MiB consuming all non-whitespace bytes of s. Returns its end or an
+  ;; error code, and the index of each root value.
+  (def- val-jroot ((s str)) -> (values i64 (map str i64))
+    (let* ((n (len s)) (big (fx> n 4194304)) (p (if big n (skip-ws s 0 n))))
+      (if (or (fx>= p n) (not (fx= (byte s p) 123)))
+        (values (if big -21 -20) (make-map))
+        (bind (e m) (val-jobj-map s (fx+ p 1) n 1 t (make-map))
+          (values (if (or (fx< e 0) (fx= (skip-ws s e n) n)) e -19) m)))))
 
-  ;; Skip any single RFC 8259 JSON value starting at `pos` within `[pos..end)`, returning next index.
-  (def- skip-jval ((s str) (pos i64) (end i64)) -> (res/Result i64 s/DwErr)
-    (val-jval s pos end 0))
+  ;; End index of the string body at s[i] in a validated document.
+  (def- jstr-end ((s str) (i i64)) -> i64
+    (let ((j (scan-jstr-plain s i (len s))))
+      (if (fx= (byte s j) 34) (fx+ j 1) (jstr-end s (fx+ j 2)))))
 
-  ;; Walk direct top-level key-value pairs of the JSON object bounded by `[obj-start..obj-end)` and return
-  ;; `(val-start . val-end)` for the exact direct key `target-key` (never fooled by nested objects or strings!).
-  (def- obj-find-loop ((s str) (pos i64) (obj-end i64) (target str)) -> (res/Result (? (pair i64 i64)) s/DwErr)
-    (let ((p (skip-ws s pos obj-end)))
+  ;; End index of the array or object that is open d levels deep at s[p] in a validated document.
+  (def- jnest-end ((s str) (p i64) (d i64)) -> i64
+    (let ((b (byte s p)))
       (cond
-        ((fx>= p obj-end) (res/Ok nil))
-        ((fx= (byte s p) 125) (res/Ok nil))
-        ((not (fx= (byte s p) 34)) (res/Err (s/DwErrCorrupt "expected JSON object key string")))
+        ((fx= b 34) (jnest-end s (jstr-end s (fx+ p 1)) d))
+        ((fx< b 91) (jnest-end s (fx+ p 1) d))
+        ((or (fx= b 123) (fx= b 91)) (jnest-end s (fx+ p 1) (fx+ d 1)))
+        ((not (or (fx= b 125) (fx= b 93))) (jnest-end s (fx+ p 1) d))
+        ((fx= d 1) (fx+ p 1))
+        (t (jnest-end s (fx+ p 1) (fx- d 1))))))
+
+  ;; End index of the number or literal at s[p] in a validated document (it always has a following byte).
+  (def- jatom-end ((s str) (p i64)) -> i64
+    (let ((b (byte s p)))
+      (if (or (fx<= b 32) (fx= b 44) (fx= b 125) (fx= b 93)) p (jatom-end s (fx+ p 1)))))
+
+  ;; Span of the value at s[p] in a validated document: start | end << 23 | kind << 46, where kind is 1 for an integer
+  ;; token, 2 for a string with escapes, 3 for one without and 0 for anything else.
+  (def- val-span ((s str) (p i64)) -> i64
+    (let* ((n (len s)) (b (byte s p)))
+      (cond
+        ((fx= b 34)
+         (let ((j (scan-jstr-plain s (fx+ p 1) n)))
+           (fx+ p (fxshl (if (fx= (byte s j) 34) (fx+ j 25165825) (fx+ (jstr-end s j) 16777216)) 23))))
+        ((or (fx= b 123) (fx= b 91)) (fx+ p (fxshl (jnest-end s (fx+ p 1) 1) 23)))
         (t
-         (match (parse-jstr-body s (fx+ p 1) obj-end nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok kpr)
-            (let* ((k (car kpr))
-                   (p1 (skip-ws s (cdr kpr) obj-end)))
-              (if (or (fx>= p1 obj-end) (not (fx= (byte s p1) 58)))
-                (res/Err (s/DwErrCorrupt "expected ':' after JSON object key"))
-                (let ((v0 (skip-ws s (fx+ p1 1) obj-end)))
-                  (match (skip-jval s v0 obj-end)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok v1)
-                     (if (equal k target)
-                       (res/Ok (cons v0 v1))
-                       (let ((p2 (skip-ws s v1 obj-end)))
-                         (cond
-                           ((and (fx< p2 obj-end) (fx= (byte s p2) 44))
-                            (obj-find-loop s (fx+ p2 1) obj-end target))
-                           ((and (fx< p2 obj-end) (fx= (byte s p2) 125))
-                            (res/Ok nil))
-                           (t (res/Err (s/DwErrCorrupt "expected ',' or '}' in JSON object")))))))))))))))))
+         (let* ((q (scan-jdigits s (fx+ p 1) n)) (e (jatom-end s q)))
+           (fx+ p (fxshl (if (fx= e q) (fx+ e 8388608) e) 23)))))))
 
-  ;; Locate exact value span `(v0 . v1)` of direct key `key` inside JSON object `[obj-s..obj-e)`.
-  (def- obj-get-opt ((s str) (obj-s i64) (obj-e i64) (key str)) -> (res/Result (? (pair i64 i64)) s/DwErr)
-    (let ((p (skip-ws s obj-s obj-e)))
-      (if (or (fx>= p obj-e) (not (fx= (byte s p) 123)))
-        (res/Err (s/DwErrCorrupt "expected '{' for JSON object"))
-        (obj-find-loop s (fx+ p 1) obj-e key))))
+  ;; Span of the root scalar named key (-1 when absent), found without scanning a long value: an integer
+  ;; token of at most 20 bytes gets its `val-span`, a string only its start and kind 2, and any other value
+  ;; only its start.
+  (def- root-span ((s str) (root (map str i64)) (key str)) -> i64
+    (let* ((n (len s)) (p (map-get-or root key -1)) (b (if (fx< p 0) 0 (byte s p))))
+      (cond
+        ((fx= b 34) (fx+ p (fxshl 2 46)))
+        ((or (fx= b 45) (_cu/digit? b))
+         (let* ((e (scan-jdigits s (fx+ p 1) (_cu/imin (fx+ p 20) n))) (c (byte s e)))
+           (if (or (fx<= c 32) (fx= c 44) (fx= c 125)) (fx+ p (fxshl (fx+ e 8388608) 23)) p)))
+        (t p))))
 
-  ;; Extract required string value for direct key `key` inside JSON object `[obj-s..obj-e)`.
-  (def- obj-req-str ((s str) (obj-s i64) (obj-e i64) (key str)) -> (res/Result str s/DwErr)
-    (match (obj-get-opt s obj-s obj-e key)
-      ((res/Err e) (res/Err e))
-      ((res/Ok span)
-       (if (null span)
-         (res/Err (s/DwErrCorrupt (cat "missing JSON string key: " key)))
-         (let ((v0 (car span)) (v1 (cdr span)))
-           (if (or (fx>= v0 v1) (not (fx= (byte s v0) 34)))
-             (res/Err (s/DwErrCorrupt (cat "expected JSON string for key: " key)))
-             (match (parse-jstr-body s (fx+ v0 1) v1 nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok pr) (res/Ok (car pr))))))))))
+  ;; Start and end index of a value span.
+  (defmacro span-pos (x) `(fxand ,x 8388607))
+  (defmacro span-end (x) `(fxand (fxshr ,x 23) 8388607))
 
-  ;; Strictly parse an exact JSON integer token `s[v0..v1)` (rejects floats `2.9`, `2e5`, leading `02`).
-  (def- parse-strict-jint ((s str) (v0 i64) (v1 i64)) -> (res/Result i64 s/DwErr)
-    (if (fx>= v0 v1)
-      (res/Err (s/DwErrCorrupt "empty JSON integer"))
-      (let* ((neg (fx= (byte s v0) 45))
-             (d0 (if neg (fx+ v0 1) v0))
-             (dlen (fx- v1 d0)))
+  ;; Index in keys[0..i] of the n-byte name at src[off..], or -1.
+  (def- key-idx ((src str) (off i64) (n i64) (keys (vec str)) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((and (fx= (string-length (vec-ref keys i)) n) (string-eq-at src off (vec-ref keys i))) i)
+      (t (key-idx src off n keys (fx- i 1)))))
+
+  ;; Walk the members of a validated object from s[pos] and return its end, then the value spans of the direct members
+  ;; named keys[0..5) (-1 for an absent one; callers pass -1 for a..e). Nested objects and strings never match. Members
+  ;; usually come in key order, so h names the key to try first.
+  (def- walk-obj ((s str) (pos i64) (keys (vec str)) (h i64) (a i64) (b i64) (c i64) (d i64) (e i64))
+                 -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((n (len s)) (nk (vec-len keys)) (p (skip-ws s pos n)) (k0 (fx+ p 1)))
+      (if (not (fx= (byte s p) 34))
+        (values k0 a b c d e)
+        (let* ((hj (if (and (fx< h nk) (string-eq-at s k0 (vec-ref keys h))) (fx+ k0 (string-length (vec-ref keys h))) p))
+               (hit (and (fx> hj p) (fx= (byte s hj) 34)))
+               (j (if hit hj (scan-jstr-plain s k0 n)))
+               (plain (fx= (byte s j) 34))
+               (k (cond
+                    (hit h)
+                    (plain (key-idx s k0 (fx- j k0) keys (fx- nk 1)))
+                    (t (let ((ks (jstr-of s p))) (key-idx ks 0 (len ks) keys (fx- nk 1))))))
+               (v (val-span s (member-pos s (if plain (fx+ j 1) (jstr-end s j)) n)))
+               (p2 (skip-ws s (span-end v) n))
+               (a1 (if (fx= k 0) v a)) (b1 (if (fx= k 1) v b)) (c1 (if (fx= k 2) v c)) (d1 (if (fx= k 3) v d)) (e1 (if (fx= k 4) v e)))
+          (if (fx= (byte s p2) 44)
+            (walk-obj s (fx+ p2 1) keys (if (fx>= k 0) (fx+ k 1) h) a1 b1 c1 d1 e1)
+            (values (fx+ p2 1) a1 b1 c1 d1 e1))))))
+
+  ;; Walk the next element of a validated array from s[pos], which follows '[' or an element. Returns `walk-obj` of it,
+  ;; or 0 at the end of the array and -1 for an element that is not an object, with every span -1.
+  (def- walk-rec ((s str) (pos i64) (keys (vec str))) -> (values i64 i64 i64 i64 i64 i64)
+    (let* ((p (skip-ws s pos (len s))) (b (byte s p)))
+      (cond
+        ((fx= b 44) (walk-rec s (fx+ p 1) keys))
+        ((fx= b 123) (walk-obj s (fx+ p 1) keys 0 -1 -1 -1 -1 -1))
+        (t (values (if (fx= b 93) 0 -1) -1 -1 -1 -1 -1)))))
+
+  ;; Smallest fixnum: never a decoded integer, whose magnitude is at most 2^60-1.
+  (defmacro bad-int () -1152921504606846976)
+
+  ;; Decimal value of the last nd (1..18) digits before s[e], eight at a time. Requires e >= 8 at every step, which any
+  ;; object member satisfies.
+  (def- digits-val ((s str) (e i64) (nd i64)) -> i64
+    (let* ((w (u64-xor (bytes-u64-at s (fx- e 8)) 3472328296227680304))
+           (d (if (fx< nd 8) (u64-shl (u64-shr w (fxshl (fx- 8 nd) 3)) (fxshl (fx- 8 nd) 3)) w))
+           (d2 (u64-and (u64-shr (u64* d 2561) 8) 71777214294589695))
+           (d4 (u64-and (u64-shr (u64* d2 6553601) 16) 281470681808895))
+           (r (u64->i64 (u64-shr (u64* d4 42949672960001) 32)))
+           (lo (if (fixnump r) r 0)))
+      (if (fx<= nd 8) lo (fx+ (fx* (digits-val s (fx- e 8) (fx- nd 8)) 100000000) lo))))
+
+  ;; Integer value of span x of a validated document, or `bad-int` for an absent key, a float, another type or a
+  ;; magnitude above 2^60-1.
+  (def- jint-of ((s str) (x i64)) -> i64
+    (if (not (fx= (fxshr x 46) 1))
+      (bad-int)
+      (let* ((p (span-pos x)) (neg (fx= (byte s p) 45)) (d0 (if neg (fx+ p 1) p)) (e (span-end x)) (nd (fx- e d0))
+             (u (if (fx> nd 18) (parse-uint s d0 e 0) (digits-val s e nd))))
+        (cond ((fx< u 0) (bad-int)) (neg (fx- 0 u)) (t u)))))
+
+  ;; Is x the span of a string? (x < 0 for an absent key)
+  (defmacro jstr-p (x) `(fx>= (fxshr ,x 46) 2))
+
+  ;; Value of the string at span x, or at index x, of a validated document (one copy when it holds no escape).
+  (def- jstr-of ((s str) (x i64)) -> str
+    (let ((i (fx+ (span-pos x) 1)))
+      (if (fx= (fxshr x 46) 3)
+        (sub s i (fx- (span-end x) 1))
+        (let ((j (scan-jstr-plain s i (len s))))
+          (if (fx= (byte s j) 34) (sub s i j) (jstr-unesc s i (strbuf-new (fx+ (fx- j i) 32))))))))
+
+  ;; Error text for the member key with value span x, or nil when it is usable. kd is its type: 1 integer, 2 string,
+  ;; 3 boolean, 4 optional integer.
+  (def- member-msg ((s str) (key str) (kd i64) (x i64)) -> (? str)
+    (let* ((p (span-pos x)) (b (if (fx< x 0) 0 (byte s p))))
+      (cond
+        ((fx= b 0)
+         (if (fx= kd 4) nil
+           (cat (case kd (2 "missing JSON string key: ") (3 "missing JSON bool key: ") (else "missing JSON int key: ")) key)))
+        ((fx= kd 2) (if (fx= b 34) nil (cat "expected JSON string for key: " key)))
+        ((fx= kd 3) (if (or (fx= b 116) (fx= b 102)) nil (cat "expected JSON bool for key: " key)))
+        ((not (fx= (jint-of s x) (bad-int))) nil)
+        ((fx= (byte s (if (fx= b 45) (fx+ p 1) p)) 48) "leading zero in JSON integer")
+        (t "invalid or out-of-range JSON integer"))))
+
+  ;; Error text for a rejected array element: not an object when k < 0, else that of its first unusable member in key
+  ;; order, or err when there is none. The members are keys[k..] with value spans a..e, and the octal digits of kinds,
+  ;; last digit first, are their types (see `member-msg`).
+  (def- rec-err ((s str) (keys (vec str)) (kinds i64) (k i64) (a i64) (b i64) (c i64) (d i64) (e i64) (err str)) -> str
+    (let ((m (cond
+               ((fx< k 0) "expected '{' for JSON object")
+               ((fx= kinds 0) err)
+               (t (member-msg s (vec-ref keys k) (fxand kinds 7) a)))))
+      (or m (rec-err s keys (fxshr kinds 3) (fx+ k 1) b c d e -1 err))))
+
+  ;; Index after the '[' of the array at span or index x, or 0 when there is none.
+  (def- arr-body ((s str) (x i64)) -> i64 (if (and (fx>= x 0) (fx= (byte s (span-pos x)) 91)) (fx+ (span-pos x) 1) 0))
+
+  ;; Error for `arr-body` at x: missing when the key is absent.
+  (def- arr-err ((x i64) (missing str)) -> s/DwErr (s/DwErrCorrupt (if (fx< x 0) missing "expected '[' for JSON array")))
+
+  ;; Decode the Iceberg schema field objects of the array body at s[pos].
+  (def- decode-fields ((s str) (pos i64) (keys (vec str)) (acc (pvec s/DwColDef))) -> (res/Result (pvec s/DwColDef) s/DwErr)
+    (bind (end a b c _d _e) (walk-rec s pos keys)
+      (let ((rb (if (fx< b 0) 0 (byte s (span-pos b)))))
         (cond
-          ((fx<= dlen 0) (res/Err (s/DwErrCorrupt "malformed JSON integer")))
-          ((and (fx> dlen 1) (fx= (byte s d0) 48)) (res/Err (s/DwErrCorrupt "leading zero in JSON integer")))
+          ((fx= end 0) (res/Ok acc))
+          ((not (and (jstr-p a) (jstr-p c) (or (fx= rb 116) (fx= rb 102))))
+           (res/Err (s/DwErrCorrupt (rec-err s keys 154 (if (fx< end 0) -1 0) a b c -1 -1 ""))))
           (t
-           (let ((u (parse-uint-cap s d0 v1 0 1152921504606846975)))
-             (if (fx< u 0)
-               (res/Err (s/DwErrCorrupt "invalid or out-of-range JSON integer"))
-               (res/Ok (if neg (fx- 0 u) u)))))))))
-
-  ;; Extract required integer value for direct key `key` inside JSON object `[obj-s..obj-e)`.
-  (def- obj-req-int ((s str) (obj-s i64) (obj-e i64) (key str)) -> (res/Result i64 s/DwErr)
-    (match (obj-get-opt s obj-s obj-e key)
-      ((res/Err e) (res/Err e))
-      ((res/Ok span)
-       (if (null span)
-         (res/Err (s/DwErrCorrupt (cat "missing JSON int key: " key)))
-         (parse-strict-jint s (car span) (cdr span))))))
-
-  ;; Extract optional integer value for direct key `key` (returns `dflt` if key absent).
-  (def- obj-opt-int ((s str) (obj-s i64) (obj-e i64) (key str) (dflt i64)) -> (res/Result i64 s/DwErr)
-    (match (obj-get-opt s obj-s obj-e key)
-      ((res/Err e) (res/Err e))
-      ((res/Ok span)
-       (if (null span) (res/Ok dflt) (parse-strict-jint s (car span) (cdr span))))))
-
-  ;; Extract required boolean value for direct key `key` inside JSON object `[obj-s..obj-e)`.
-  (def- obj-req-bool ((s str) (obj-s i64) (obj-e i64) (key str)) -> (res/Result bool s/DwErr)
-    (match (obj-get-opt s obj-s obj-e key)
-      ((res/Err e) (res/Err e))
-      ((res/Ok span)
-       (if (null span)
-         (res/Err (s/DwErrCorrupt (cat "missing JSON bool key: " key)))
-         (let ((tok (sub s (car span) (cdr span))))
-           (cond ((equal tok "true") (res/Ok t))
-                 ((equal tok "false") (res/Ok nil))
-                 (t (res/Err (s/DwErrCorrupt (cat "expected JSON bool for key: " key))))))))))
-
-  ;; Collect element spans `(v0 . v1)` of a JSON array `[arr-s..arr-e)` cleanly respecting nesting & strings!
-  (def- arr-elems-loop ((s str) (pos i64) (arr-e i64) (acc (pvec (pair i64 i64))))
-                       -> (res/Result (pvec (pair i64 i64)) s/DwErr)
-    (let ((p (skip-ws s pos arr-e)))
-      (cond
-        ((fx>= p arr-e) (res/Err (s/DwErrCorrupt "unterminated JSON array")))
-        ((fx= (byte s p) 93) (res/Ok acc))
-        (t
-         (match (skip-jval s p arr-e)
-           ((res/Err e) (res/Err e))
-           ((res/Ok v1)
-            (let ((p2 (skip-ws s v1 arr-e)))
-              (cond
-                ((and (fx< p2 arr-e) (fx= (byte s p2) 44))
-                 (arr-elems-loop s (fx+ p2 1) arr-e (pvec-push acc (cons p v1))))
-                ((and (fx< p2 arr-e) (fx= (byte s p2) 93))
-                 (res/Ok (pvec-push acc (cons p v1))))
-                (t (res/Err (s/DwErrCorrupt "expected ',' or ']' in JSON array")))))))))))
-
-  ;; Parse a JSON array span `[arr-s..arr-e)` into its direct element spans.
-  (def- arr-elems ((s str) (arr-s i64) (arr-e i64)) -> (res/Result (pvec (pair i64 i64)) s/DwErr)
-    (let ((p (skip-ws s arr-s arr-e)))
-      (if (or (fx>= p arr-e) (not (fx= (byte s p) 91)))
-        (res/Err (s/DwErrCorrupt "expected '[' for JSON array"))
-        (arr-elems-loop s (fx+ p 1) arr-e (pvec-empty)))))
-
-  ;; Decode Iceberg schema fields from exact bounded field object spans.
-  (def- decode-fields-spans ((s str) (spans (pvec (pair i64 i64))) (i i64) (n i64) (acc (pvec s/DwColDef)))
-                            -> (res/Result (pvec s/DwColDef) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok acc)
-      (let* ((sp (pvec-ref spans i)) (os (car sp)) (oe (cdr sp)))
-        (match (obj-req-str s os oe "name")
-          ((res/Err e) (res/Err e))
-          ((res/Ok nm)
-           (match (obj-req-bool s os oe "required")
+           (match (dw-iceberg-parse-type (jstr-of s c))
              ((res/Err e) (res/Err e))
-             ((res/Ok req)
-              (match (obj-req-str s os oe "type")
-                ((res/Err e) (res/Err e))
-                ((res/Ok tn)
-                 (match (dw-iceberg-parse-type tn)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok dty)
-                    (decode-fields-spans s spans (fx+ i 1) n
-                      (pvec-push acc (s/make-dwcoldef nm dty (not req)))))))))))))))
+             ((res/Ok dty) (decode-fields s end keys (pvec-push acc (s/make-dwcoldef (jstr-of s a) dty (fx= rb 102)))))))))))
 
-  ;; Decode Iceberg snapshot records from exact bounded snapshot object spans (preserving parent-snapshot-id!).
-  (def- decode-snaps-spans ((s str) (spans (pvec (pair i64 i64))) (i i64) (n i64) (acc (pvec DwIcebergSnapshot)))
-                           -> (res/Result (pvec DwIcebergSnapshot) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok acc)
-      (let* ((sp (pvec-ref spans i)) (os (car sp)) (oe (cdr sp)))
-        (match (obj-req-int s os oe "sequence-number")
-          ((res/Err e) (res/Err e))
-          ((res/Ok sq)
-           (match (obj-req-int s os oe "snapshot-id")
-             ((res/Err e) (res/Err e))
-             ((res/Ok sid)
-              (match (obj-opt-int s os oe "parent-snapshot-id" -1)
-                ((res/Err e) (res/Err e))
-                ((res/Ok pid)
-                 (match (obj-req-int s os oe "timestamp-ms")
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ts)
-                    (match (obj-req-str s os oe "manifest-list")
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok ml)
-                       (cond
-                         ((or (fx< sq 0) (fx< sid 0) (fx< pid -1) (fx< ts 0))
-                          (res/Err (s/DwErrCorrupt "negative snapshot metadata field in Iceberg metadata")))
-                         ((not (dw-iceberg-valid-rel-path-p ml))
-                          (res/Err (s/DwErrCorrupt "invalid relative manifest-list path in Iceberg snapshot")))
-                         (t
-                          (decode-snaps-spans s spans (fx+ i 1) n
-                            (pvec-push acc (make-dwicebergsnapshot sid pid sq ts ml (pvec-empty)))))))))))))))))))
+  ;; Decode the columns of the schema object with `"schema-id"` want in the array body at s[pos].
+  (def- decode-schema ((s str) (pos i64) (want i64)) -> (res/Result (pvec s/DwColDef) s/DwErr)
+    (let ((keys (vec "schema-id" "fields")))
+      (bind (end a b _c _d _e) (walk-rec s pos keys)
+        (let ((id (jint-of s a)) (fb (arr-body s b)))
+          (cond
+            ((fx= end 0) (res/Err (s/DwErrCorrupt (cat "Iceberg current-schema-id not found in schemas: " (str want)))))
+            ((fx= id (bad-int)) (res/Err (s/DwErrCorrupt (rec-err s keys 1 (if (fx< end 0) -1 0) a -1 -1 -1 -1 ""))))
+            ((not (fx= id want)) (decode-schema s end want))
+            ((fx= fb 0) (res/Err (arr-err b "missing fields array in Iceberg schema")))
+            (t (decode-fields s fb (vec "name" "required" "type") (pvec-empty))))))))
 
-  ;; Find the schema object span in `sc-objs` whose `"schema-id"` equals `want-id`.
-  (def- find-schema-span ((s str) (sc-objs (pvec (pair i64 i64))) (i i64) (n i64) (want-id i64))
-                         -> (res/Result (pair i64 i64) s/DwErr)
-    (if (fx>= i n)
-      (res/Err (s/DwErrCorrupt (cat "Iceberg current-schema-id not found in schemas: " (str want-id))))
-      (let* ((sp (pvec-ref sc-objs i)) (os (car sp)) (oe (cdr sp)))
-        (match (obj-req-int s os oe "schema-id")
-          ((res/Err e) (res/Err e))
-          ((res/Ok sid)
-           (if (fx= sid want-id)
-             (res/Ok sp)
-             (find-schema-span s sc-objs (fx+ i 1) n want-id)))))))
+  ;; Decode the Iceberg snapshot objects of the array body at s[pos] (preserving parent-snapshot-id!).
+  (def- decode-snaps ((s str) (pos i64) (keys (vec str)) (acc (pvec DwIcebergSnapshot)))
+                     -> (res/Result (pvec DwIcebergSnapshot) s/DwErr)
+    (bind (end a b c d e) (walk-rec s pos keys)
+      (if (fx= end 0)
+        (res/Ok acc)
+        (let* ((sq (jint-of s a)) (sid (jint-of s b)) (pid (if (fx< c 0) -1 (jint-of s c))) (ts (jint-of s d))
+               (ok (and (jstr-p e) (fx>= sq 0) (fx>= sid 0) (fx>= pid -1) (fx>= ts 0)))
+               (ml (if ok (jstr-of s e) "")))
+          (if (path-ok-p ml t)
+            (decode-snaps s end keys (pvec-push acc (make-dwicebergsnapshot sid pid sq ts ml (pvec-empty))))
+            (res/Err (s/DwErrCorrupt
+                       (rec-err s keys 8969 (if (fx< end 0) -1 0) a b c d e
+                         (if ok "invalid relative manifest-list path in Iceberg snapshot"
+                           "negative snapshot metadata field in Iceberg metadata")))))))))
+
+  ;; Error text for the root scalars of a metadata document with value spans a..g, in the order below, or nil.
+  (def- root-msg ((s str) (a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64)) -> (? str)
+    (or (member-msg s "format-version" 1 a)
+        (if (fx= (jint-of s a) 2) nil "only Apache Iceberg format-version 2 is supported")
+        (member-msg s "table-uuid" 2 b)
+        (member-msg s "location" 2 c)
+        (if (path-ok-p (jstr-of s c) nil) nil "invalid Iceberg table location")
+        (member-msg s "last-sequence-number" 1 d)
+        (member-msg s "last-updated-ms" 1 e)
+        (member-msg s "current-snapshot-id" 1 f)
+        (if (or (fx< (jint-of s d) 0) (fx< (jint-of s e) 0) (fx< (jint-of s f) -1))
+          "invalid negative Iceberg metadata sequence/timestamp/snapshot-id"
+          nil)
+        (member-msg s "current-schema-id" 1 g)))
 
   ;; Strictly parse an Apache Iceberg v2 `metadata.json` document using depth-, syntax-, and duplicate-key-checked JSON bounds.
   (def dw-iceberg-decode-metadata ((raw str) (tname str)) -> (res/Result DwIcebergMeta s/DwErr)
-    (let ((n (len raw)))
-      (if (fx> n 4194304)
-        (res/Err (s/DwErrCorrupt "Iceberg metadata JSON exceeds 4 MiB cap"))
-        (match (val-jroot-obj raw n)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _)
-           (match (obj-req-int raw 0 n "format-version")
-             ((res/Err e) (res/Err e))
-             ((res/Ok fv)
-              (if (not (fx= fv 2))
-                (res/Err (s/DwErrUnsupported "only Apache Iceberg format-version 2 is supported"))
-                (match (obj-req-str raw 0 n "table-uuid")
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok uu)
-                   (match (obj-req-str raw 0 n "location")
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok loc)
-                      (if (not (dw-iceberg-valid-location-p loc))
-                        (res/Err (s/DwErrCorrupt "invalid Iceberg table location"))
-                        (match (obj-req-int raw 0 n "last-sequence-number")
-                          ((res/Err e) (res/Err e))
-                          ((res/Ok lseq)
-                           (match (obj-req-int raw 0 n "last-updated-ms")
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok lupd)
-                              (match (obj-req-int raw 0 n "current-snapshot-id")
-                                ((res/Err e) (res/Err e))
-                                ((res/Ok csid)
-                                 (if (or (fx< lseq 0) (fx< lupd 0) (fx< csid -1))
-                                   (res/Err (s/DwErrCorrupt "invalid negative Iceberg metadata sequence/timestamp/snapshot-id"))
-                                   (match (obj-req-int raw 0 n "current-schema-id")
-                                     ((res/Err e) (res/Err e))
-                                     ((res/Ok cur-sc-id)
-                                      (match (obj-get-opt raw 0 n "schemas")
-                                        ((res/Err e) (res/Err e))
-                                        ((res/Ok sc-arr)
-                                         (if (null sc-arr)
-                                           (res/Err (s/DwErrCorrupt "missing schemas array in Iceberg metadata"))
-                                           (match (arr-elems raw (car sc-arr) (cdr sc-arr))
-                                             ((res/Err e) (res/Err e))
-                                             ((res/Ok sc-objs)
-                                              (if (fx= (pvec-len sc-objs) 0)
-                                                (res/Err (s/DwErrCorrupt "empty schemas array in Iceberg metadata"))
-                                                (match (find-schema-span raw sc-objs 0 (pvec-len sc-objs) cur-sc-id)
-                                                  ((res/Err e) (res/Err e))
-                                                  ((res/Ok s0)
-                                                   (match (obj-get-opt raw (car s0) (cdr s0) "fields")
-                                                     ((res/Err e) (res/Err e))
-                                                     ((res/Ok fl-arr)
-                                                      (if (null fl-arr)
-                                                        (res/Err (s/DwErrCorrupt "missing fields array in Iceberg schema"))
-                                                        (match (arr-elems raw (car fl-arr) (cdr fl-arr))
-                                                          ((res/Err e) (res/Err e))
-                                                          ((res/Ok fl-objs)
-                                                           (match (decode-fields-spans raw fl-objs 0 (pvec-len fl-objs) (pvec-empty))
-                                                             ((res/Err e) (res/Err e))
-                                                             ((res/Ok cols)
-                                                              (match (s/dw-make-schema tname cols (pvec-empty))
-                                                                ((res/Err e) (res/Err e))
-                                                                ((res/Ok sc)
-                                                                 (match (obj-get-opt raw 0 n "snapshots")
-                                                                   ((res/Err e) (res/Err e))
-                                                                   ((res/Ok sn-arr)
-                                                                    (match (if (null sn-arr)
-                                                                             (res/Ok (pvec-empty))
-                                                                             (match (arr-elems raw (car sn-arr) (cdr sn-arr))
-                                                                               ((res/Err e) (res/Err e))
-                                                                               ((res/Ok sn-objs)
-                                                                                (decode-snaps-spans raw sn-objs 0 (pvec-len sn-objs) (pvec-empty)))))
-                                                                      ((res/Err e) (res/Err e))
-                                                                      ((res/Ok snaps)
-                                                                       (res/Ok (make-dwicebergmeta uu loc lseq lupd sc csid snaps)))))))))))))))))))))))))))))))))))))))))))))
+    (bind (code root) (val-jroot raw)
+      (if (fx< code 0)
+        (jerr raw code "Iceberg metadata JSON exceeds 4 MiB cap")
+        (let* ((a (root-span raw root "format-version")) (b (root-span raw root "table-uuid")) (c (root-span raw root "location"))
+               (d (root-span raw root "last-sequence-number")) (e (root-span raw root "last-updated-ms"))
+               (f (root-span raw root "current-snapshot-id")) (g (root-span raw root "current-schema-id"))
+               (m (root-msg raw a b c d e f g)) (fv (jint-of raw a))
+               (sp (map-get-or root "schemas" -1)) (sb (arr-body raw sp)) (np (map-get-or root "snapshots" -1)) (nb (arr-body raw np)))
+          (let-result (res/Ok res/Err)
+            ((cols (cond
+                     ((not (null m)) (res/Err (if (or (fx= fv 2) (fx= fv (bad-int))) (s/DwErrCorrupt m) (s/DwErrUnsupported m))))
+                     ((fx= sb 0) (res/Err (arr-err sp "missing schemas array in Iceberg metadata")))
+                     ((fx= (byte raw (skip-ws raw sb (len raw))) 93) (res/Err (s/DwErrCorrupt "empty schemas array in Iceberg metadata")))
+                     (t (decode-schema raw sb (jint-of raw g)))))
+             (sc (s/dw-make-schema tname cols (pvec-empty)))
+             (snaps (cond
+                      ((fx< np 0) (res/Ok (pvec-empty)))
+                      ((fx= nb 0) (res/Err (arr-err np "")))
+                      (t (decode-snaps raw nb
+                           (vec "sequence-number" "snapshot-id" "parent-snapshot-id" "timestamp-ms" "manifest-list") (pvec-empty))))))
+            (res/Ok (make-dwicebergmeta (jstr-of raw b) (jstr-of raw c) (jint-of raw d) (jint-of raw e) sc (jint-of raw f) snaps)))))))
 
-  ;; Decode Iceberg data-file records from exact bounded object spans.
-  (def- decode-files-spans ((s str) (spans (pvec (pair i64 i64))) (i i64) (n i64) (acc (pvec DwIcebergDataFile)))
-                           -> (res/Result (pvec DwIcebergDataFile) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok acc)
-      (let* ((sp (pvec-ref spans i)) (os (car sp)) (oe (cdr sp)))
-        (match (obj-req-str s os oe "path")
-          ((res/Err e) (res/Err e))
-          ((res/Ok fp)
-           (match (obj-req-int s os oe "rows")
-             ((res/Err e) (res/Err e))
-             ((res/Ok nr)
-              (match (obj-req-int s os oe "bytes")
-                ((res/Err e) (res/Err e))
-                ((res/Ok nb)
-                 (match (obj-req-str s os oe "format")
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok fmt)
-                    (if (or (not (dw-iceberg-valid-rel-path-p fp)) (fx< nr 0) (fx< nb 0))
-                      (res/Err (s/DwErrCorrupt "invalid data file entry in Iceberg manifest"))
-                      (decode-files-spans s spans (fx+ i 1) n
-                        (pvec-push acc (make-dwicebergdatafile fp nr nb fmt)))))))))))))))
+  ;; Decode the data-file objects of the array body at s[pos]. All members are checked before a string is copied.
+  (def- decode-files ((s str) (pos i64) (keys (vec str)) (acc (pvec DwIcebergDataFile)))
+                     -> (res/Result (pvec DwIcebergDataFile) s/DwErr)
+    (bind (end a b c d _e) (walk-rec s pos keys)
+      (if (fx= end 0)
+        (res/Ok acc)
+        (let* ((nr (jint-of s b)) (nb (jint-of s c))
+               (path (if (and (jstr-p a) (jstr-p d) (fx>= nr 0) (fx>= nb 0)) (jstr-of s a) "")))
+          (if (path-ok-p path t)
+            (decode-files s end keys (pvec-push acc (make-dwicebergdatafile path nr nb (jstr-of s d))))
+            (res/Err (s/DwErrCorrupt
+                       (rec-err s keys 1098 (if (fx< end 0) -1 0) a b c d -1 "invalid data file entry in Iceberg manifest"))))))))
 
   ;; Strictly decode Iceberg JSON manifest bytes into validated `(pvec DwIcebergDataFile)`.
   (def dw-iceberg-decode-manifest-json ((raw str)) -> (res/Result (pvec DwIcebergDataFile) s/DwErr)
-    (let ((n (len raw)))
-      (if (fx> n 4194304)
-        (res/Err (s/DwErrCorrupt "Iceberg manifest JSON exceeds 4 MiB cap"))
-        (match (val-jroot-obj raw n)
-          ((res/Err e) (res/Err e))
-          ((res/Ok _)
-           (match (obj-get-opt raw 0 n "files")
-             ((res/Err e) (res/Err e))
-             ((res/Ok fa)
-              (if (null fa)
-                (res/Err (s/DwErrCorrupt "missing files array in Iceberg manifest"))
-                (match (arr-elems raw (car fa) (cdr fa))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok spans) (decode-files-spans raw spans 0 (pvec-len spans) (pvec-empty))))))))))))
+    (bind (code root) (val-jroot raw)
+      (if (fx< code 0)
+        (jerr raw code "Iceberg manifest JSON exceeds 4 MiB cap")
+        (let* ((p (map-get-or root "files" -1)) (fb (arr-body raw p)))
+          (if (fx= fb 0)
+            (res/Err (arr-err p "missing files array in Iceberg manifest"))
+            (decode-files raw fb (vec "path" "rows" "bytes" "format") (pvec-empty)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Safe S3 Lakehouse Orphan Object GC Planner
   ;; ---------------------------------------------------------------------------
 
-  ;; Build presence map of all object keys referenced by live retained snapshots.
-  (def- collect-live-keys ((live (pvec str)) (i i64) (n i64) (m (map str bool))) -> (map str bool)
+  ;; Add every live key l[i..n) to the presence map m.
+  (def- collect-live-keys ((live (pvec str)) (i i64) (n i64) (m (!map str bool))) -> (!map str bool)
     (if (fx>= i n) m (collect-live-keys live (fx+ i 1) n (put m (pvec-ref live i) t))))
 
   ;; Return true iff key is a protected metadata path (never eligible for stripe orphan deletion!).
@@ -773,12 +905,12 @@
         (_cu/starts-with-p k "snapshots/")))
 
   ;; Collect deduplicated unreferenced keys matching `scope-prefix` and outside protected metadata paths.
-  (def- filter-dead-keys ((all (pvec str)) (seen (map str bool)) (scope-pfx str) (i i64) (n i64)
+  (def- filter-dead-keys ((all (pvec str)) (seen (!map str bool)) (scope-pfx str) (i i64) (n i64)
                           (acc (pvec str))) -> (pvec str)
     (if (fx>= i n)
       acc
       (let ((k (pvec-ref all i)))
-        (if (or (has seen k) (not (_cu/starts-with-p k scope-pfx)) (protected-meta-key-p k))
+        (if (or (not (_cu/starts-with-p k scope-pfx)) (has seen k) (protected-meta-key-p k))
           (filter-dead-keys all seen scope-pfx (fx+ i 1) n acc)
           (filter-dead-keys all (put seen k t) scope-pfx (fx+ i 1) n (pvec-push acc k))))))
 
@@ -789,11 +921,10 @@
                             -> (res/Result (pvec str) s/DwErr)
     (let ((plen (len scope-prefix)))
       (cond
-        ((or (fx<= plen 1) (fx> plen 1024) (not (fx= (byte scope-prefix (fx- plen 1)) 47))
-             (not (path-chars-ok-p scope-prefix 0 plen)) (has-dotdot-seg-p scope-prefix 0 plen))
+        ((or (fx<= plen 1) (not (fx= (byte scope-prefix (fx- plen 1)) 47)) (not (path-ok-p scope-prefix nil)))
          (res/Err (s/DwErrInvalidArg "dw-lakehouse-plan-gc: scope-prefix must be valid, non-traversal, and end with '/'")))
         ((fx= (pvec-len live-keys) 0)
          (res/Err (s/DwErrInvalidArg "dw-lakehouse-plan-gc: refusing GC with empty live-keys set")))
         (t
-         (let ((lm (collect-live-keys live-keys 0 (pvec-len live-keys) (make-map))))
-           (res/Ok (filter-dead-keys all-keys lm scope-prefix 0 (pvec-len all-keys) (pvec-empty)))))))))
+         (res/Ok (filter-dead-keys all-keys (collect-live-keys live-keys 0 (pvec-len live-keys) (make-map)) scope-prefix
+                   0 (pvec-len all-keys) (pvec-empty))))))))

@@ -1267,12 +1267,508 @@
                   (_ nil))))
     ok-q6))
 
+;; Iceberg codec results as text: decoded fields in order, or the error type and its exact message.
+(def- ice-err ((e s/DwErr)) -> str
+  (match e
+    ((s/DwErrCorrupt m) (cat "corrupt: " m))
+    ((s/DwErrUnsupported m) (cat "unsupported: " m))
+    ((s/DwErrInvalidArg m) (cat "invalid: " m))
+    (_ (cat "other: " (s/dw-err-msg e)))))
+
+(def- ice-files-str ((fs (pvec ice/DwIcebergDataFile)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (pvec-len fs))
+    (bytes-concat (reverse acc))
+    (let ((f (pvec-ref fs i)))
+      (ice-files-str fs (fx+ i 1)
+        (cons (cat "[" (ice/dwicebergdatafile-path f) "|" (str (ice/dwicebergdatafile-rows f)) "|"
+                   (str (ice/dwicebergdatafile-bytes f)) "|" (ice/dwicebergdatafile-format f) "]") acc)))))
+
+(def- ice-snaps-str ((v (pvec ice/DwIcebergSnapshot)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (pvec-len v))
+    (bytes-concat (reverse acc))
+    (let ((x (pvec-ref v i)))
+      (ice-snaps-str v (fx+ i 1)
+        (cons (cat "[" (str (ice/dwicebergsnapshot-seq x)) "|" (str (ice/dwicebergsnapshot-id x)) "|"
+                   (str (ice/dwicebergsnapshot-parent-id x)) "|" (str (ice/dwicebergsnapshot-ts-ms x)) "|"
+                   (ice/dwicebergsnapshot-manifest-list x) "]") acc)))))
+
+(def- ice-cols-str ((v (pvec s/DwColDef)) (i i64) (acc (list str))) -> str
+  (if (fx>= i (pvec-len v))
+    (bytes-concat (reverse acc))
+    (let ((x (pvec-ref v i)))
+      (ice-cols-str v (fx+ i 1)
+        (cons (cat "(" (s/dwcoldef-name x) " " (s/dw-type-name (s/dwcoldef-type x)) (if (s/dwcoldef-nullable x) "?)" ")")) acc)))))
+
+(def- ice-mf ((raw str)) -> str
+  (match (ice/dw-iceberg-decode-manifest-json raw) ((res/Ok fs) (ice-files-str fs 0 nil)) ((res/Err e) (ice-err e))))
+
+(def- ice-md ((raw str)) -> str
+  (match (ice/dw-iceberg-decode-metadata raw "t")
+    ((res/Ok m)
+     (cat (ice/dwicebergmeta-uuid m) "|" (ice/dwicebergmeta-location m) "|" (str (ice/dwicebergmeta-last-seq m)) "|"
+          (str (ice/dwicebergmeta-last-updated-ms m)) "|" (str (ice/dwicebergmeta-current-snap-id m)) " "
+          (ice-cols-str (s/dwschema-cols (ice/dwicebergmeta-schema m)) 0 nil) " "
+          (ice-snaps-str (ice/dwicebergmeta-snapshots m) 0 nil)))
+    ((res/Err e) (ice-err e))))
+
+;; Assert that decoding every (document . expected text) pair with f gives exactly that text.
+(def- ice-table ((label str) (f (fn (str) str)) (cases (list (pair str str)))) -> bool
+  (if (null cases)
+    t
+    (let ((got (funcall f (car (car cases)))))
+      (if (equal got (cdr (car cases)))
+        (ice-table label f (cdr cases))
+        (error (cat label ": " (car (car cases)) "\n got " got "\nwant " (cdr (car cases))))))))
+
+;; A manifest with one record whose members are the given text.
+(def- mf1 ((members str)) -> str (cat "{\"files\":[{" members "}]}"))
+
+;; A one-file manifest with the given format string body, already in JSON form.
+(def- mf-fmt ((body str)) -> str (mf1 (cat "\"path\":\"a/b\",\"rows\":1,\"bytes\":2,\"format\":\"" body "\"")))
+
+;; Encoded documents are pinned byte for byte: escapes, every column type, absent parents, extreme integers.
+(def- iceberg-golden-bytes () -> bool
+  (let* ((nm (cat "q\"\\\n\r\t" (bytes-byte 1) (bytes-byte 31) (bytes-byte 127) (bytes-byte 195) (bytes-byte 169) "z"))
+         (nm-j (cat "\"q\\\"\\\\\\n\\r\\t\\u0001\\u001f" (bytes-byte 127) (bytes-byte 195) (bytes-byte 169) "z\""))
+         (df (lambda ((path str) (r i64) (b i64) (f str)) -> ice/DwIcebergDataFile (ice/make-dwicebergdatafile path r b f)))
+         (enc (lambda ((fs (list ice/DwIcebergDataFile))) -> str
+                (match (ice/dw-iceberg-encode-manifest-json (s/dw-pvec-from-list fs)) ((res/Ok x) x) ((res/Err e) (ice-err e)))))
+         (bad-f "invalid: dw-iceberg-encode-manifest-json: invalid relative data file path")
+         (ok-f (funcall df "data/p-0.parquet" 0 1152921504606846975 "PARQUET"))
+         (cols (s/dw-pvec-from-list
+                 (list (s/make-dwcoldef nm (s/DwI64) nil) (s/make-dwcoldef "b" (s/DwI32) t) (s/make-dwcoldef "c" (s/DwF64) nil)
+                       (s/make-dwcoldef "d" (s/DwF32) t) (s/make-dwcoldef "e" (s/DwBool) nil) (s/make-dwcoldef "f" (s/DwStrView) t)
+                       (s/make-dwcoldef "g" (s/DwStrDict) nil) (s/make-dwcoldef "h" (s/DwBytes) nil)
+                       (s/make-dwcoldef "i" (s/DwDate32) nil) (s/make-dwcoldef "j" (s/DwTsUs) nil) (s/make-dwcoldef "k" (s/DwDec64 9) nil))))
+         (sn (lambda ((id i64) (par i64) (ml str)) -> ice/DwIcebergSnapshot (ice/make-dwicebergsnapshot id par 7 1796545000000 ml (pvec-empty))))
+         (md (lambda ((loc str) (cs (pvec s/DwColDef)) (sns (list ice/DwIcebergSnapshot))) -> str
+               (match (ice/dw-iceberg-encode-metadata
+                        (ice/make-dwicebergmeta nm loc -5 0 (th/ok-or-err (s/dw-make-schema "t" cs (pvec-empty))) -1 (s/dw-pvec-from-list sns)))
+                 ((res/Ok x) x) ((res/Err e) (ice-err e)))))
+         (fld (lambda ((i i64) (n str) (req str) (ty str)) -> str (cat ",{\"id\":" (str i) ",\"name\":\"" n "\",\"required\":" req ",\"type\":\"" ty "\"}")))
+         (want-md (cat "{\"format-version\":2,\"table-uuid\":" nm-j ",\"location\":\"s3://b/t\",\"last-sequence-number\":-5,\"last-updated-ms\":0,"
+                       "\"last-column-id\":11,\"current-schema-id\":0,\"schemas\":[{\"type\":\"struct\",\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":"
+                       nm-j ",\"required\":true,\"type\":\"long\"}" (funcall fld 2 "b" "false" "int") (funcall fld 3 "c" "true" "double")
+                       (funcall fld 4 "d" "false" "float") (funcall fld 5 "e" "true" "boolean") (funcall fld 6 "f" "false" "string")
+                       (funcall fld 7 "g" "true" "string") (funcall fld 8 "h" "true" "binary") (funcall fld 9 "i" "true" "date")
+                       (funcall fld 10 "j" "true" "timestamp") (funcall fld 11 "k" "true" "decimal(18,9)")
+                       "]}],\"default-spec-id\":0,\"partition-specs\":[{\"spec-id\":0,\"fields\":[]}],\"last-partition-id\":999,\"default-sort-order-id\":0,"
+                       "\"sort-orders\":[{\"order-id\":0,\"fields\":[]}],\"current-snapshot-id\":-1,\"snapshots\":["
+                       "{\"sequence-number\":7,\"snapshot-id\":10,\"timestamp-ms\":1796545000000,\"summary\":{\"operation\":\"append\"},\"manifest-list\":\"m/1\",\"schema-id\":0},"
+                       "{\"sequence-number\":7,\"snapshot-id\":11,\"parent-snapshot-id\":0,\"timestamp-ms\":1796545000000,\"summary\":{\"operation\":\"append\"},\"manifest-list\":\"m/2\",\"schema-id\":0}]}"))
+         (fx-cols (pvec-push cols (s/make-dwcoldef "v" (s/DwFixedF32 4) nil)))
+         (good (list (funcall sn 10 -1 "m/1") (funcall sn 11 0 "m/2"))))
+    (and (th/ensure (equal (funcall enc nil) "{\"files\":[]}") "empty manifest bytes")
+         (th/ensure (equal (funcall enc (list ok-f (funcall df "x" -1 -1152921504606846976 nm)))
+                           (cat "{\"files\":[{\"path\":\"data/p-0.parquet\",\"rows\":0,\"bytes\":1152921504606846975,\"format\":\"PARQUET\"},"
+                                "{\"path\":\"x\",\"rows\":-1,\"bytes\":-1152921504606846976,\"format\":" nm-j "}]}")) "manifest bytes")
+         (th/ensure (equal (funcall enc (list ok-f ok-f (funcall df "a//b" 1 1 "P"))) bad-f) "bad last path")
+         (th/ensure (equal (funcall enc (list (funcall df "" 1 1 "P") ok-f)) bad-f) "bad first path")
+         (th/ensure (equal (funcall md "s3://b/t" cols good) want-md) (cat "metadata bytes\n got " (funcall md "s3://b/t" cols good) "\nwant " want-md))
+         (th/ensure (equal (funcall md "s3://b/../t" fx-cols good) "invalid: dw-iceberg-encode-metadata: invalid location") "location first")
+         (th/ensure (equal (funcall md "s3://b/t" fx-cols (list (funcall sn 1 -1 "/m"))) "unsupported: dw-iceberg-type-name: unsupported DwType") "type before snapshots")
+         (th/ensure (equal (funcall md "s3://b/t" cols (list (funcall sn 1 -1 "m") (funcall sn 1 -1 "/m")))
+                           "invalid: dw-iceberg-encode-metadata: invalid snapshot manifest-list path") "snapshot path"))))
+
+;; Reference path rule, one byte at a time: prev is the previous byte (47 before the first), dots the length of the
+;; current segment while it holds only dots, else -1.
+(def- path-ref-p ((p str) (i i64) (dots i64) (rel bool)) -> bool
+  (let ((n (len p)))
+    (if (fx>= i n)
+      (not (fx= dots 2))
+      (let ((b (byte p i)))
+        (cond
+          ((or (fx< b 32) (fx> b 126) (fx= b 34) (fx= b 92)) nil)
+          ((fx= b 47) (and (not (fx= dots 2)) (not (and rel (or (fx= i 0) (fx= (byte p (fx- i 1)) 47)))) (path-ref-p p (fx+ i 1) 0 rel)))
+          (t (path-ref-p p (fx+ i 1) (if (and (fx= b 46) (fx>= dots 0)) (fx+ dots 1) -1) rel)))))))
+
+;; Both path validators and the encoder, which has its own entry to the relative check, agree with the reference on p.
+(def- path-agrees ((p str)) -> bool
+  (let* ((n (len p)) (sized (and (fx> n 0) (fx<= n 1024))) (rel (and sized (path-ref-p p 0 0 t))) (loc (and sized (path-ref-p p 0 0 nil))))
+    (if (and (eq (ice/dw-iceberg-valid-rel-path-p p) rel) (eq (ice/dw-iceberg-valid-location-p p) loc)
+             (eq (res/ok-p (ice/dw-iceberg-encode-manifest-json (s/dw-pvec-from-list (list (ice/make-dwicebergdatafile p 1 1 "P"))))) rel))
+      t
+      (error (cat "iceberg path rule differs on " p)))))
+
+;; Check the path "aa..", token, "bb.." for every length n <= hi, position i and token.
+(def- path-sweep ((n i64) (i i64) (hi i64) (all (list str)) (ts (list str))) -> bool
+  (cond
+    ((fx> n hi) t)
+    ((fx> i n) (path-sweep (fx+ n 1) 0 hi all all))
+    ((null ts) (path-sweep n (fx+ i 1) hi all all))
+    (t (and (path-agrees (cat (th/repeat-str "a" i) (car ts) (th/repeat-str "b" (fx- n i)))) (path-sweep n i hi all (cdr ts))))))
+
+;; Check base with each token inserted at every position from i.
+(def- path-insert ((base str) (i i64) (all (list str)) (ts (list str))) -> bool
+  (cond
+    ((fx> i (len base)) t)
+    ((null ts) (path-insert base (fx+ i 1) all all))
+    (t (and (path-agrees (cat (sub base 0 i) (car ts) (sub base i (len base)))) (path-insert base i all (cdr ts))))))
+
+;; Check every byte value from b at each spot (position . length) of an otherwise plain path.
+(def- path-byte-sweep ((b i64) (all (list (pair i64 i64))) (ss (list (pair i64 i64)))) -> bool
+  (cond
+    ((fx> b 255) t)
+    ((null ss) (path-byte-sweep (fx+ b 1) all all))
+    (t
+     (let ((i (car (car ss))) (n (cdr (car ss))))
+       (and (path-agrees (cat (th/repeat-str "a" i) (bytes-byte b) (th/repeat-str "b" (fx- (fx- n i) 1)))) (path-byte-sweep b all (cdr ss)))))))
+
+;; Check paths of exactly n bytes: head, then enough of the repeated unit, then tail.
+(def- path-shapes ((n i64) (shapes (list (list str)))) -> bool
+  (if (null shapes)
+    t
+    (let* ((s (car shapes)) (head (at s 0)) (unit (at s 1)) (tail (at s 2)) (k (fx- n (fx+ (len head) (len tail)))))
+      (and (path-agrees (cat head (sub (th/repeat-str unit (fx+ k 1)) 0 k) tail)) (path-shapes n (cdr shapes))))))
+
+;; Path validation: every byte value, every separator pattern at every position around the 18-byte and 8-byte steps,
+;; real locations and file paths, and long paths up to the 1024-byte limit.
+(def- iceberg-path-rules () -> bool
+  (let* ((toks (list "" "/" "." "~" " " "//" ".." "/.." "../" "/../" "/./" "/..x" "x../" "..." "./.." "a..b" "/.a" "a./" "\"" "\\" (bytes-byte 31)
+                     (bytes-byte 127) (bytes-byte 128) (bytes-byte 174) (bytes-byte 175) (bytes-byte 255) (bytes-byte 0)))
+         (spots (list (cons 0 1) (cons 0 2) (cons 1 2) (cons 1 3) (cons 6 7) (cons 0 8) (cons 4 8) (cons 7 8) (cons 0 17) (cons 16 17) (cons 0 18) (cons 7 18)
+                      (cons 9 18) (cons 10 18) (cons 17 18) (cons 0 50) (cons 25 50) (cons 49 50) (cons 0 1024) (cons 511 1024) (cons 1023 1024)))
+         (shapes (list (list "" "a" "") (list "s3://" "a" "") (list "s3://bucket/" "seg/part/" "z") (list "s3://bucket/a..b/c" "d" "") (list "/" "a" "") (list "" "a" "/")
+                       (list "" "dir/part/" "z") (list "../" "a" "") (list "" "a" "/..") (list "" "seg/" "/..") (list "" "a" "/../b") (list "a//" "b" "") (list "" "a" "//")
+                       (list "" "dir/part/" "//b") (list "" "." "") (list "" "a..b/" "z") (list "" "..x/" "z") (list "" "x../" "z") (list "" "./" "z") (list "" "a" "\"")
+                       (list "\\" "a" "") (list "s3://b/../" "a" "") (list "s3://b/" "a/" ".."))))
+    (and (path-sweep 0 0 34 toks toks) (path-byte-sweep 0 spots spots)
+         (path-insert "s3://bucket/warehouse/db.x/t-1/metadata" 0 toks toks) (path-insert "data/dt=2026-12-27/part-0.parquet" 0 toks toks)
+         (path-shapes 50 shapes) (path-shapes 210 shapes) (path-shapes 1013 shapes) (path-shapes 1023 shapes) (path-shapes 1024 shapes)
+         (path-shapes 1025 shapes) (path-shapes 1032 shapes) (path-agrees "") (path-agrees (th/repeat-str "a" 70000)))))
+
+;; Reference JSON escape of one byte.
+(def- esc-ref ((b i64)) -> str
+  (cond
+    ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") ((fx= b 13) "\\r") ((fx= b 9) "\\t")
+    ((fx< b 32) (cat "\\u00" (if (fx< b 16) "0" "1") (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))))
+    (t (bytes-byte b))))
+
+;; Every byte value at every offset of short strings: the encoder writes the reference escape, the decoder restores
+;; the bytes, and the raw byte is accepted exactly when JSON allows it.
+(def- str-sweep ((b i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx> b 255) t)
+    ((fx> i n) (str-sweep (fx+ b 1) 0 n))
+    (t
+     (let* ((pre (th/repeat-str "a" i)) (post (th/repeat-str "b" (fx- n i)))
+            (v (cat pre (bytes-byte b) post))
+            (doc (mf-fmt (cat pre (esc-ref b) post)))
+            (enc (match (ice/dw-iceberg-encode-manifest-json (s/dw-pvec-from-list (list (ice/make-dwicebergdatafile "a/b" 1 2 v))))
+                   ((res/Ok x) x) ((res/Err e) (ice-err e))))
+            (raw-want (cond
+                        ((fx< b 32) "corrupt: unescaped control character in JSON string")
+                        ((fx= b 34) "corrupt: expected ',' or '}' in JSON object")
+                        ((fx= b 92) (cond ((fx< i n) (cat "[a/b|1|2|" pre (bytes-byte 8) (sub post 1 (len post)) "]"))
+                                          (t "corrupt: unterminated JSON string")))
+                        (t (cat "[a/b|1|2|" v "]")))))
+       (cond
+         ((not (equal enc doc)) (error (cat "iceberg escape of byte " (str b) " at " (str i))))
+         ((not (equal (ice-mf doc) (cat "[a/b|1|2|" v "]"))) (error (cat "iceberg unescape of byte " (str b) " at " (str i))))
+         ((not (equal (ice-mf (mf-fmt v)) raw-want))
+          (error (cat "iceberg raw byte " (str b) " at " (str i) ": " (ice-mf (mf-fmt v)))))
+         (t (str-sweep b (fx+ i 1) n)))))))
+
+;; Runs of n blanks with byte b at position i, before a ':' and at the end of the document: JSON whitespace is skipped,
+;; any other byte is reported there.
+(def- ws-sweep ((bs (list i64)) (i i64) (n i64) (all (list i64))) -> bool
+  (cond
+    ((fx> n 18) t)
+    ((fx> i n) (ws-sweep all 0 (fx+ n 1) all))
+    ((null bs) (ws-sweep all (fx+ i 1) n all))
+    (t
+     (let* ((b (car bs)) (ws (or (fx= b 32) (and (fx>= b 9) (fx<= b 13) (not (fx= b 11)) (not (fx= b 12)))))
+            (run (cat (th/repeat-str " " i) (bytes-byte b) (th/repeat-str " " (fx- n i)))))
+       (and (th/ensure (equal (ice-mf (mf1 (cat "\"path\"" run ":\"a\",\"rows\":1,\"bytes\":2,\"format\":\"P\"")))
+                              (if ws "[a|1|2|P]" "corrupt: expected ':' after JSON object key")) (cat "iceberg blank run, byte " (str b) " at " (str i)))
+            (th/ensure (equal (ice-mf (cat "{\"files\":[]}" run)) (if ws "" "corrupt: trailing bytes after root JSON object"))
+                       (cat "iceberg trailing run, byte " (str b) " at " (str i)))
+            (ws-sweep (cdr bs) i n all))))))
+
+;; Every strict prefix of a valid document is a corruption error, never a raise or a success.
+(def- prefix-sweep ((f (fn (str) str)) (doc str) (i i64)) -> bool
+  (or (fx>= i (len doc))
+      (and (th/ensure (fx= (string-find (funcall f (sub doc 0 i)) "corrupt: " 0) 0) (cat "iceberg prefix of length " (str i)))
+           (prefix-sweep f doc (fx+ i 1)))))
+
+;; Whitespace runs around the 8-byte word size, and documents cut at every byte.
+(def- iceberg-blanks-and-prefixes () -> bool
+  (let ((bs (list 32 10 13 9 11 12 0 8 31 160)))
+    (and (ws-sweep bs 0 0 bs)
+         (prefix-sweep ice-mf (mf1 "\"path\":\"a\\/b\",\"rows\":12,\"bytes\":-0,\"format\":\"P\",\"x\":[true,{\"y\":1.5e3}]") 0)
+         (prefix-sweep ice-md (cat "{\"format-version\":2,\"table-uuid\":\"u\",\"location\":\"/t\",\"last-sequence-number\":1,\"last-updated-ms\":123456789012,"
+                                   "\"current-snapshot-id\":1,\"current-schema-id\":0,\"schemas\":[{\"schema-id\":0,\"fields\":[{\"name\":\"a\",\"required\":true,"
+                                   "\"type\":\"long\"}]}],\"snapshots\":[]}") 0))))
+
+;; Strings around the 8-byte word size, escape-dense runs and long plain runs between escapes.
+(def- iceberg-string-sweep () -> bool
+  (let* ((mix (lambda ((k i64)) -> bool
+                (let ((v (cat (th/repeat-str (cat "\n" (th/repeat-str "x" k)) 5) "\"")) (j (cat (th/repeat-str (cat "\\u000a" (th/repeat-str "x" k)) 5) "\\\"")))
+                  (th/ensure (equal (ice-mf (mf-fmt j)) (cat "[a/b|1|2|" v "]")) (cat "iceberg escape spacing " (str k))))))
+         (go (lambda ((k i64)) -> bool (and (funcall mix k) (funcall mix (fx+ k 9)) (funcall mix (fx+ k 17))))))
+    (and (str-sweep 0 0 0) (str-sweep 0 0 2) (str-sweep 0 0 3) (str-sweep 0 0 6) (str-sweep 0 0 7) (str-sweep 0 0 15) (str-sweep 0 0 17)
+         (funcall go 0) (funcall go 1) (funcall go 2) (funcall go 3) (funcall go 4) (funcall go 5) (funcall go 6) (funcall go 7) (funcall go 8))))
+
+;; Integers of every digit count around the 2^60-1 limit, and every token that is not a plain integer.
+(def- int-sweep ((nd i64) (hi i64)) -> bool
+  (if (fx> nd hi)
+    t
+    (let* ((nines (th/repeat-str "9" nd)) (seq (sub "1234567890123456789012345" 0 nd))
+           (go (lambda ((tok str)) -> bool
+                 (th/ensure (equal (ice-mf (mf1 (cat "\"path\":\"p\",\"rows\":" tok ",\"bytes\": " tok " ,\"format\":\"F\"")))
+                                   (if (fx> nd 18) "corrupt: invalid or out-of-range JSON integer" (cat "[p|" tok "|" tok "|F]")))
+                   (cat "iceberg integer " tok)))))
+      (and (funcall go nines) (funcall go seq) (int-sweep (fx+ nd 1) hi)))))
+
+;; Every byte after a digit either continues the number, separates values or is reported at that point.
+(def- digit-stop-sweep ((b i64)) -> bool
+  (if (fx> b 255)
+    t
+    (let ((want (cond
+                  ((or (fx= b 44) (fx= b 46) (fx= b 69) (fx= b 101) (and (fx>= b 48) (fx<= b 57))) "corrupt: expected '{' for JSON object")
+                  ((fx= b 93) "corrupt: expected ',' or '}' in JSON object")
+                  (t "corrupt: expected ',' or ']' in JSON array"))))
+      (and (th/ensure (equal (ice-mf (cat "{\"files\":[7" (bytes-byte b) "23456789]}")) want) (cat "iceberg byte after digit " (str b)))
+           (digit-stop-sweep (fx+ b 1))))))
+
+(def- iceberg-integers () -> bool
+  (let* ((bad "corrupt: invalid or out-of-range JSON integer") (lz "corrupt: leading zero in JSON integer")
+         (inv "corrupt: invalid data file entry in Iceberg manifest")
+         (case1 (lambda ((tok str) (want str)) -> (pair str str) (cons (mf1 (cat "\"path\":\"p\",\"rows\":" tok ",\"bytes\":0,\"format\":\"F\"")) want))))
+    (and (int-sweep 1 25) (digit-stop-sweep 0)
+         (ice-table "iceberg integer tokens" ice-mf
+           (list (funcall case1 "1152921504606846975" "[p|1152921504606846975|0|F]") (funcall case1 "1152921504606846976" bad)
+                 (funcall case1 "1152921504606846969" "[p|1152921504606846969|0|F]") (funcall case1 "1152921504606846980" bad)
+                 (funcall case1 "1000000000000000000" "[p|1000000000000000000|0|F]") (funcall case1 "2000000000000000000" bad)
+                 (funcall case1 "-0" "[p|0|0|F]") (funcall case1 "-1" inv) (funcall case1 "-1152921504606846975" inv)
+                 (funcall case1 "-1152921504606846976" bad) (funcall case1 "0.5" lz) (funcall case1 "-0.5" lz) (funcall case1 "0e1" lz)
+                 (funcall case1 "1.0" bad) (funcall case1 "2e5" bad) (funcall case1 "2E+5" bad) (funcall case1 "\"1\"" bad) (funcall case1 "true" bad)
+                 (funcall case1 "null" bad) (funcall case1 "[1]" bad) (funcall case1 "{\"rows\":1}" bad) (funcall case1 "\"\"" bad)
+                 (funcall case1 "01" "corrupt: expected ',' or '}' in JSON object") (funcall case1 "+1" "corrupt: invalid JSON value")
+                 (funcall case1 "1." "corrupt: invalid JSON fraction") (funcall case1 "1e" "corrupt: invalid JSON exponent")
+                 (funcall case1 "1e+" "corrupt: invalid JSON exponent") (funcall case1 "-" "corrupt: invalid JSON number")
+                 (funcall case1 "--1" "corrupt: invalid JSON number") (funcall case1 "" "corrupt: invalid JSON value")
+                 (funcall case1 "tru" "corrupt: invalid JSON value"))))))
+
+;; Members "k<i>...z" for i in [i..n), where member dup reuses the name of member src (written with an escape if esc).
+(def- dup-members ((i i64) (n i64) (src i64) (dup i64) (w str) (esc bool) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((k (fx+ 10 (if (fx= i dup) src i))))
+      (dup-members (fx+ i 1) n src dup w esc
+        (cons (cat (if (fx> i 0) "," "") "\"" (if (and esc (fx= i dup)) "\\u006b" "k") (str k) w "z\":[{\"a\":" (str i) "}]") acc)))))
+
+;; A repeated key is reported by name for every pair of positions in objects of 2..n keys, and only then.
+(def- dup-sweep ((n i64) (src i64) (dup i64) (w str)) -> bool
+  (cond
+    ((fx> n 19) t)
+    ((fx>= dup n) (and (th/ensure (equal (ice-mf (cat "{\"files\":[],\"o\":{" (dup-members 0 n -1 -1 w nil nil) "}}")) "") "distinct keys")
+                       (dup-sweep (fx+ n (if (fx< n 4) 1 5)) 0 1 w)))
+    ((fx>= src dup) (dup-sweep n 0 (fx+ dup 1) w))
+    (t
+     (let ((want (cat "corrupt: duplicate JSON object key: k" (str (fx+ 10 src)) w "z")))
+       (and (th/ensure (equal (ice-mf (cat "{\"files\":[],\"o\":{" (dup-members 0 n src dup w nil nil) "}}")) want) (cat want " (plain)"))
+            (th/ensure (equal (ice-mf (cat "{\"files\":[],\"o\":{" (dup-members 0 n src dup w t nil) "}}")) want) (cat want " (escaped)"))
+            (th/ensure (equal (ice-mf (cat "{" (dup-members 0 n src dup w nil nil) "}")) want) (cat want " (root)"))
+            (dup-sweep n (fx+ src 1) dup w))))))
+
+;; Repeated keys with short, word-sized and long names that share length, first and last byte.
+(def- iceberg-duplicate-keys () -> bool
+  (and (dup-sweep 2 0 1 "") (dup-sweep 2 0 1 "abcde") (dup-sweep 2 0 1 "abcdefghijklmnopqrstu")
+       (ice-table "iceberg keys" ice-mf
+         (list (cons "{\"files\":[],\"\":1,\"\\\"\":2}" "")
+               (cons "{\"files\":[],\"\":1,\"\":2}" "corrupt: duplicate JSON object key: ")
+               (cons "{\"files\":[],\"o\":{\"\":1,\"a\":0,\"\":2}}" "corrupt: duplicate JSON object key: ")
+               ;; A prefix of an earlier name is distinct, also when both fall in the same filter slot.
+               (cons "{\"files\":[],\"o\":{\"ame\":1,\"am\":2,\"a\":3}}" "")
+               (cons "{\"files\":[],\"fil\\u0065s\":[]}" "corrupt: duplicate JSON object key: files")
+               (cons "{\"files\":[],\"o\":{\"a\\tb\":1,\"a\\u0009b\"" "corrupt: duplicate JSON object key: a\tb")
+               ;; The repeated key is reported before the missing colon after it.
+               (cons "{\"files\":[],\"o\":{\"a\":1,\"a\" 2}}" "corrupt: duplicate JSON object key: a")
+               (cons "{\"files\":[],\"o\":{\"a\":1,\"b\" 2}}" "corrupt: expected ':' after JSON object key")))))
+
+;; Manifests: member order, unknown members, whitespace, look-alike names, record errors and their precedence.
+(def- iceberg-manifest-table () -> bool
+  (let* ((r "\"path\":\"a/b\",\"rows\":1,\"bytes\":2,\"format\":\"P\"") (inv "corrupt: invalid data file entry in Iceberg manifest")
+         (doc (lambda ((body str)) -> str (cat "{\"files\":" body "}")))
+         (two (lambda ((m str)) -> str (cat "{\"files\":[{" r "},{" m "}]}"))))
+    (ice-table "iceberg manifest" ice-mf
+      (list (cons (funcall doc "[]") "") (cons " \r\n{ \"files\"\t:\n[ ] } \t" "")
+            (cons (mf1 "\"format\":\"P\",\"bytes\":2,\"rows\":1,\"path\":\"a/b\"") "[a/b|1|2|P]")
+            (cons (mf1 (cat "\"Path\":0,\"pathx\":\"no\",\"pat\":\"no\",\"o\":{\"path\":\"no\",\"x\":[\"path\",{\"rows\":9}]},\"s\":\"\\\"path\\\":\\\"no\\\"]}\"," r)) "[a/b|1|2|P]")
+            (cons (mf1 "\"p\\u0061th\":\"a\\/b\",\"\\u0072ows\":1,\"bytes\\\"\":7,\"bytes\":2,\"format\":\"\"") "[a/b|1|2|]")
+            (cons (cat "{\"a\":[1.5,-2e+3,true,null,{}],\n  \"files\" : [\n\t\t{\r\n" (th/repeat-str " " 40) "\"path\" :  \"a/b\" ,\"rows\": 1\t, \"bytes\"\n:2,\"format\":\"P\"\t\t\t\t\t}\n ,{" r "}\n],\"z\":[[]]}") "[a/b|1|2|P][a/b|1|2|P]")
+            ;; Names that extend a wanted key never replace its value, wherever they stand.
+            (cons (mf1 "\"bytes\":2,\"rows\":1,\"bytesx\":7,\"path\":\"a/b\",\"format\":\"P\",\"path2\":\"no\",\"o\":{\"x\":\"]}\",\"y\":[\"[{\"]},\"row\":9") "[a/b|1|2|P]")
+            (cons (mf1 "\"pathx\":\"a\"") "corrupt: missing JSON string key: path")
+            (cons (funcall two "") "corrupt: missing JSON string key: path")
+            (cons (funcall two "\"path\":1,\"rows\":\"x\"") "corrupt: expected JSON string for key: path")
+            (cons (funcall two "\"path\":\"../x\",\"bytes\":\"x\"") "corrupt: missing JSON int key: rows")
+            (cons (funcall two "\"path\":\"../x\",\"rows\":-1,\"bytes\":\"x\"") "corrupt: invalid or out-of-range JSON integer")
+            (cons (funcall two "\"path\":\"../x\",\"rows\":-1") "corrupt: missing JSON int key: bytes")
+            (cons (funcall two "\"path\":\"../x\",\"rows\":-1,\"bytes\":1") "corrupt: missing JSON string key: format")
+            (cons (funcall two "\"path\":\"../x\",\"rows\":-1,\"bytes\":1,\"format\":null") "corrupt: expected JSON string for key: format")
+            (cons (funcall two "\"path\":\"../x\",\"rows\":1,\"bytes\":1,\"format\":\"P\"") inv)
+            (cons (funcall two "\"path\":\"\",\"rows\":1,\"bytes\":1,\"format\":\"P\"") inv)
+            (cons (funcall two "\"path\":\"x\",\"rows\":1,\"bytes\":-1,\"format\":\"P\"") inv)
+            (cons (funcall doc "[1]") "corrupt: expected '{' for JSON object") (cons (funcall doc "[[]]") "corrupt: expected '{' for JSON object")
+            (cons (funcall doc "[{},1]") "corrupt: missing JSON string key: path")
+            (cons (funcall doc "{}") "corrupt: expected '[' for JSON array") (cons (funcall doc "null") "corrupt: expected '[' for JSON array")
+            (cons "{}" "corrupt: missing files array in Iceberg manifest") (cons "{\"o\":{\"files\":[]}}" "corrupt: missing files array in Iceberg manifest")
+            ;; A syntax error anywhere wins over an earlier bad record.
+            (cons (cat (funcall doc "[{}]") " x") "corrupt: trailing bytes after root JSON object")
+            (cons "{\"files\":[{}],\"x\":tru}" "corrupt: invalid JSON value") (cons "{\"files\":[{}],}" "corrupt: expected JSON object key string")
+            (cons "" "corrupt: expected '{' for root JSON object") (cons " []" "corrupt: expected '{' for root JSON object")
+            (cons "{" "corrupt: unterminated JSON object") (cons "{\"files\"" "corrupt: expected ':' after JSON object key")
+            (cons "{\"files\":" "corrupt: unexpected EOF expecting JSON value") (cons "{\"files\":[" "corrupt: unterminated JSON array")
+            (cons "{\"files\":[1" "corrupt: expected ',' or ']' in JSON array") (cons "{\"files\":[1,]}" "corrupt: invalid JSON value")
+            (cons "{\"files\":[1 2]}" "corrupt: expected ',' or ']' in JSON array") (cons "{\"files\":[]" "corrupt: expected ',' or '}' in JSON object")
+            (cons "{\"files\":[],\"x" "corrupt: unterminated JSON string") (cons "{\"files\":[{\"a\":1" "corrupt: expected ',' or '}' in JSON object")
+            (cons "{\"files\":[{\"a\":1,}]}" "corrupt: expected JSON object key string")
+            (cons "{\"files\":[{1:1}]}" "corrupt: expected JSON object key string") (cons "{\"files\":[{,}]}" "corrupt: expected JSON object key string")
+            (cons (mf-fmt "\\") "corrupt: unterminated JSON string") (cons "{\"files\":[\"\\" "corrupt: truncated JSON escape")
+            (cons (mf-fmt "\\x") "corrupt: unsupported JSON escape") (cons "{\"files\":[\"\\u00" "corrupt: unsupported JSON escape")
+            (cons (mf-fmt "\\u00g1") "corrupt: invalid \\uXXXX JSON escape") (cons (mf-fmt "\\u00e9") "unsupported: non-ASCII \\uXXXX escape unsupported")
+            (cons (mf-fmt "\\u0080") "unsupported: non-ASCII \\uXXXX escape unsupported") (cons (mf-fmt "\\u0141") "unsupported: non-ASCII \\uXXXX escape unsupported")
+            (cons "{\"files\":[\"\\u004" "corrupt: unsupported JSON escape") (cons "{\"files\":[\"\\u0041" "corrupt: unterminated JSON string")
+            (cons (mf-fmt "\\u1041") "unsupported: non-ASCII \\uXXXX escape unsupported") (cons (mf-fmt "\\uz0e9") "corrupt: invalid \\uXXXX JSON escape")
+            (cons (mf-fmt "\\u007F\\u0000") (cat "[a/b|1|2|" (bytes-byte 127) (bytes-byte 0) "]"))
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "[" 32) (th/repeat-str "]" 32) "}") "")
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "[" 33) (th/repeat-str "]" 33) "}") "corrupt: JSON nesting depth exceeds 32")
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "[" 31) "0" (th/repeat-str "]" 31) "}") "")
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "[" 32) "0" (th/repeat-str "]" 32) "}") "corrupt: JSON nesting depth exceeds 32")
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "{\"a\":" 31) "0" (th/repeat-str "}" 31) "}") "")
+            (cons (cat "{\"files\":[],\"d\":" (th/repeat-str "{\"a\":" 32) "0" (th/repeat-str "}" 32) "}") "corrupt: JSON nesting depth exceeds 32")
+            (cons (th/repeat-str " " 4194305) "corrupt: Iceberg manifest JSON exceeds 4 MiB cap")
+            (cons (cat "{\"files\":[]" (th/repeat-str " " 4194292) "}") "")))))
+
+;; Metadata: accepted documents, then each root, schema and snapshot error in the order the decoder checks them.
+(def- iceberg-metadata-table () -> bool
+  (let* ((root (lambda ((fv str) (uu str) (loc str) (nums str) (rest str)) -> str
+                 (cat "{\"format-version\":" fv ",\"table-uuid\":" uu ",\"location\":" loc "," nums rest "}")))
+         (nums "\"last-sequence-number\":3,\"last-updated-ms\":4,\"current-snapshot-id\":-1,\"current-schema-id\":0")
+         (sch ",\"schemas\":[{\"schema-id\":0,\"fields\":[{\"id\":1,\"name\":\"a\",\"required\":true,\"type\":\"long\"}]}]")
+         (hd (lambda ((n str)) -> str (funcall root "2" "\"u\"" "\"s3://b\"" n sch)))
+         (sc (lambda ((x str)) -> str (funcall root "2" "\"u\"" "\"s3://b\"" nums (cat ",\"schemas\":" x))))
+         (fd (lambda ((x str)) -> str (funcall sc (cat "[{\"schema-id\":9,\"fields\":7},{\"fields\":" x ",\"schema-id\":0},{\"schema-id\":\"x\"}]"))))
+         (sn (lambda ((x str)) -> str (funcall root "2" "\"u\"" "\"s3://b\"" nums (cat sch ",\"snapshots\":" x))))
+         (s1 "\"sequence-number\":1,\"snapshot-id\":2,\"timestamp-ms\":3,\"manifest-list\":\"m\"")
+         (neg "corrupt: negative snapshot metadata field in Iceberg metadata") (bad "corrupt: invalid or out-of-range JSON integer"))
+    (ice-table "iceberg metadata" ice-md
+      (list (cons (funcall hd nums) "u|s3://b|3|4|-1 (a i64) ") (cons (funcall sn "[]") "u|s3://b|3|4|-1 (a i64) ")
+            (cons (funcall sn (cat "[ {" s1 "} , {\"summary\":{\"snapshot-id\":\"no\"},\"parent-snapshot-id\":2," s1 ",\"schema-id\":0} ]")) "u|s3://b|3|4|-1 (a i64) [1|2|-1|3|m][1|2|2|3|m]")
+            (cons (funcall fd "[{\"type\":\"decimal(9,2)\",\"name\":\"x\\ny\",\"required\":false},{\"name\":\"z\",\"required\":true,\"type\":\"timestamptz\"}]") "u|s3://b|3|4|-1 (x\ny dec64(2)?)(z ts_us) ")
+            (cons "{}" "corrupt: missing JSON int key: format-version") (cons (funcall root "\"2\"" "1" "1" nums "") bad)
+            (cons (funcall root "1" "1" "1" nums "") "unsupported: only Apache Iceberg format-version 2 is supported")
+            (cons (funcall root "3" "\"u\"" "\"s3://b\"" nums sch) "unsupported: only Apache Iceberg format-version 2 is supported")
+            (cons (funcall root "2" "1" "1" nums "") "corrupt: expected JSON string for key: table-uuid")
+            (cons (funcall root "2" "\"u\"" "null" nums "") "corrupt: expected JSON string for key: location")
+            (cons (funcall root "2" "\"u\"" "\"a/../b\"" "\"x\":1" "") "corrupt: invalid Iceberg table location")
+            (cons (funcall hd "\"x\":1") "corrupt: missing JSON int key: last-sequence-number")
+            (cons (funcall hd "\"last-sequence-number\":-3") "corrupt: missing JSON int key: last-updated-ms")
+            (cons (funcall hd "\"last-sequence-number\":-3,\"last-updated-ms\":1.5") bad)
+            (cons (funcall hd "\"last-sequence-number\":-3,\"last-updated-ms\":1") "corrupt: missing JSON int key: current-snapshot-id")
+            (cons (funcall hd "\"last-sequence-number\":-3,\"last-updated-ms\":1,\"current-snapshot-id\":1")
+                  "corrupt: invalid negative Iceberg metadata sequence/timestamp/snapshot-id")
+            (cons (funcall hd "\"last-sequence-number\":3,\"last-updated-ms\":1,\"current-snapshot-id\":1") "corrupt: missing JSON int key: current-schema-id")
+            (cons (funcall root "2" "\"u\"" "\"s3://b\"" nums "") "corrupt: missing schemas array in Iceberg metadata")
+            (cons (funcall sc "{}") "corrupt: expected '[' for JSON array") (cons (funcall sc "[]") "corrupt: empty schemas array in Iceberg metadata")
+            (cons (funcall sc "[0]") "corrupt: expected '{' for JSON object") (cons (funcall sc "[{}]") "corrupt: missing JSON int key: schema-id")
+            (cons (funcall sc "[{\"schema-id\":1}]") "corrupt: Iceberg current-schema-id not found in schemas: 0")
+            (cons (funcall sc "[{\"schema-id\":0}]") "corrupt: missing fields array in Iceberg schema")
+            (cons (funcall fd "0") "corrupt: expected '[' for JSON array") (cons (funcall fd "[[]]") "corrupt: expected '{' for JSON object")
+            (cons (funcall fd "[]") (cat "invalid: " "column count must be in 1..1024"))
+            (cons (funcall fd "[{\"required\":1,\"type\":2}]") "corrupt: missing JSON string key: name")
+            (cons (funcall fd "[{\"name\":\"a\",\"type\":2}]") "corrupt: missing JSON bool key: required")
+            (cons (funcall fd "[{\"name\":\"a\",\"required\":\"true\",\"type\":2}]") "corrupt: expected JSON bool for key: required")
+            (cons (funcall fd "[{\"name\":\"a\",\"required\":null,\"type\":2}]") "corrupt: expected JSON bool for key: required")
+            (cons (funcall fd "[{\"name\":\"a\",\"required\":true,\"type\":{\"type\":\"list\"}}]") "corrupt: expected JSON string for key: type")
+            (cons (funcall fd "[{\"name\":\"a\",\"required\":1,\"type\":\"long\"}]") "corrupt: expected JSON bool for key: required")
+            (cons (funcall fd "[{\"name\":\"a\",\"required\":true,\"type\":\"uuid\"}]") "unsupported: unsupported Iceberg type: uuid")
+            (cons (funcall sn "7") "corrupt: expected '[' for JSON array") (cons (funcall sn "[null]") "corrupt: expected '{' for JSON object")
+            (cons (funcall sn "[{\"snapshot-id\":\"x\"}]") "corrupt: missing JSON int key: sequence-number")
+            (cons (funcall sn (cat "[{\"parent-snapshot-id\":null," s1 "}]")) bad) (cons (funcall sn (cat "[{\"parent-snapshot-id\":-2," s1 "}]")) neg)
+            (cons (funcall sn (cat "[{\"parent-snapshot-id\":0.0," s1 "}]")) "corrupt: leading zero in JSON integer")
+            (cons (funcall sn "[{\"sequence-number\":-1,\"snapshot-id\":2,\"timestamp-ms\":3}]") "corrupt: missing JSON string key: manifest-list")
+            (cons (funcall sn "[{\"sequence-number\":-1,\"snapshot-id\":2,\"timestamp-ms\":3,\"manifest-list\":\"/m\"}]") neg)
+            (cons (funcall sn "[{\"sequence-number\":1,\"snapshot-id\":2,\"timestamp-ms\":3,\"manifest-list\":\"/m\"}]")
+                  "corrupt: invalid relative manifest-list path in Iceberg snapshot")
+            (cons (cat (funcall root "1" "1" "1" nums "") "}") "corrupt: trailing bytes after root JSON object")
+            (cons (th/repeat-str " " 4194305) "corrupt: Iceberg metadata JSON exceeds 4 MiB cap")))))
+
+;; Root scalars: integers of every length around the longest valid one (20 bytes with its sign) before each byte that can
+;; follow them, tokens that only start like one, and strings with and without escapes.
+(def- iceberg-root-scalars () -> bool
+  (let* ((bad "corrupt: invalid or out-of-range JSON integer") (lz "corrupt: leading zero in JSON integer")
+         (neg "corrupt: invalid negative Iceberg metadata sequence/timestamp/snapshot-id")
+         (doc (lambda ((uu str) (tok str) (end str)) -> str
+                (cat "{\"format-version\":2,\"table-uuid\":" uu ",\"location\":\"/t\",\"last-sequence-number\":1,\"current-snapshot-id\":-1,\"current-schema-id\":0,"
+                     "\"schemas\":[{\"schema-id\":0,\"fields\":[{\"name\":\"a\",\"required\":true,\"type\":\"long\"}]}],\"last-updated-ms\":" tok end)))
+         (ok (lambda ((uu str) (n str)) -> str (cat uu "|/t|1|" n "|-1 (a i64) ")))
+         (row (lambda ((tok str) (want str)) -> bool
+                (ice-table "iceberg root integer" ice-md
+                  (list (cons (funcall doc "\"u\"" tok "}") want) (cons (funcall doc "\"u\"" tok ",\"z\":1}") want) (cons (funcall doc "\"u\"" tok " }") want)
+                        (cons (funcall doc "\"u\"" tok "\n}") want) (cons (funcall doc "\"u\"" tok "\r}") want) (cons (funcall doc "\"u\"" tok "\t}") want)))))
+         (digits (lambda ((k i64)) -> bool
+                   (let ((n (th/repeat-str "7" k)))
+                     (and (funcall row n (if (fx> k 18) bad (funcall ok "u" n))) (funcall row (cat "-" n) (if (fx> k 18) bad neg)))))))
+    (and (funcall digits 1) (funcall digits 7) (funcall digits 8) (funcall digits 17) (funcall digits 18) (funcall digits 19) (funcall digits 20)
+         (funcall digits 21) (funcall digits 22) (funcall digits 28) (funcall digits 5000)
+         (funcall row "0" (funcall ok "u" "0")) (funcall row "-0" (funcall ok "u" "0")) (funcall row "1152921504606846975" (funcall ok "u" "1152921504606846975"))
+         (funcall row "1152921504606846976" bad) (funcall row "-1152921504606846975" neg) (funcall row "-1152921504606846976" bad)
+         (funcall row "1e5" bad) (funcall row "-1.5" bad) (funcall row "0.5" lz) (funcall row "0e1" lz) (funcall row "-0.5" lz)
+         (funcall row (cat "1e" (th/repeat-str "9" 5000)) bad) (funcall row "\"7\"" bad) (funcall row "true" bad) (funcall row "null" bad)
+         (funcall row "[]" bad) (funcall row "[7]" bad) (funcall row "[7,8]" bad) (funcall row "[7 ]" bad) (funcall row "{\"a\":7}" bad)
+         (ice-table "iceberg root string" ice-md
+           (list (cons (funcall doc "\"\"" "5" "}") (funcall ok "" "5")) (cons (funcall doc "\"a\\n\\u0041b\"" "5" "}") (funcall ok "a\nAb" "5"))
+                 (cons (funcall doc (cat "\"" (th/repeat-str "x" 5000) "\\\"\"") "5" "}") (funcall ok (cat (th/repeat-str "x" 5000) "\"") "5"))
+                 (cons (funcall doc (cat "1e" (th/repeat-str "9" 5000)) "5" "}") "corrupt: expected JSON string for key: table-uuid"))))))
+
+;; Many files and snapshots round-trip in order through both documents (growth past the first builder capacity).
+(def- iceberg-bulk-roundtrip () -> bool
+  (let* ((pad (th/repeat-str "dir/" 60))
+         (mk-f (lambda ((i i64)) -> ice/DwIcebergDataFile (ice/make-dwicebergdatafile (cat pad (str i)) i (fx* i 1000003) (if (fx= (fxand i 7) 0) "a\"b" "PARQUET"))))
+         (mk-s (lambda ((i i64)) -> ice/DwIcebergSnapshot
+                 (ice/make-dwicebergsnapshot (fx* i 7919) (fx- i 1) i (fx+ i 1796545000000) (cat pad "m" (str i)) (pvec-empty))))
+         (fs (bulk-files mk-f 0 3000 (pvec-empty))) (sns (bulk-snaps mk-s 0 3000 (pvec-empty)))
+         (sc (mk-1col-schema "t" "c" (s/DwI64) t))
+         (mj (th/ok-or-err (ice/dw-iceberg-encode-manifest-json fs)))
+         (md (th/ok-or-err (ice/dw-iceberg-encode-metadata (ice/make-dwicebergmeta "u" "/t" 1 2 sc 3 sns)))))
+    (and (th/ensure (equal (ice-mf mj) (ice-files-str fs 0 nil)) "bulk manifest round trip")
+         (th/ensure (equal (ice-md md) (cat "u|/t|1|2|3 (c i64?) " (ice-snaps-str sns 0 nil))) "bulk metadata round trip"))))
+
+(def- bulk-files ((f (fn (i64) ice/DwIcebergDataFile)) (i i64) (n i64) (acc (pvec ice/DwIcebergDataFile))) -> (pvec ice/DwIcebergDataFile)
+  (if (fx>= i n) acc (bulk-files f (fx+ i 1) n (pvec-push acc (funcall f i)))))
+
+(def- bulk-snaps ((f (fn (i64) ice/DwIcebergSnapshot)) (i i64) (n i64) (acc (pvec ice/DwIcebergSnapshot))) -> (pvec ice/DwIcebergSnapshot)
+  (if (fx>= i n) acc (bulk-snaps f (fx+ i 1) n (pvec-push acc (funcall f i)))))
+
+;; The orphan planner keeps input order, drops repeats and live keys, and never offers metadata or other prefixes.
+(def- iceberg-gc-plan () -> bool
+  (let* ((all (s/dw-pvec-from-list (list "t/b" "t/a" "t/b" "t/live" "tt/x" "t/metadata/v1" "t/x/snapshots/1" "t/version-hint.text" "metadata/x" "t/metadatax" "t/" "t/a")))
+         (plan (lambda ((live (list str)) (pfx str)) -> str
+                 (match (ice/dw-lakehouse-plan-gc all (s/dw-pvec-from-list live) pfx)
+                   ((res/Ok d) (bytes-concat (join-keys (s/dw-pvec-to-list d) nil))) ((res/Err e) (ice-err e))))))
+    (and (th/ensure (equal (funcall plan (list "t/live" "zz" "t/live") "t/") "t/b,t/a,t/metadatax,t/,") "gc plan")
+         (th/ensure (equal (funcall plan (list "zz") "tt/") "tt/x,") "gc scope")
+         (th/ensure (equal (funcall plan nil "t/") "invalid: dw-lakehouse-plan-gc: refusing GC with empty live-keys set") "gc empty live set")
+         (th/ensure (equal (funcall plan (list "zz") "t/../") "invalid: dw-lakehouse-plan-gc: scope-prefix must be valid, non-traversal, and end with '/'") "gc prefix"))))
+
+(def- join-keys ((ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc) (join-keys (cdr ks) (cons "," (cons (car ks) acc)))))
+
+;; Exact-result pins for the Iceberg codec: bytes written, values read, and every error with its text and precedence.
+(def- iceberg-codec-pins () -> bool
+  (and (iceberg-golden-bytes) (iceberg-path-rules) (iceberg-string-sweep) (iceberg-blanks-and-prefixes) (iceberg-integers)
+       (iceberg-duplicate-keys) (iceberg-manifest-table) (iceberg-metadata-table) (iceberg-root-scalars)
+       (iceberg-bulk-roundtrip) (iceberg-gc-plan)))
+
 (def main () -> str
   (if (and (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)
            (r1103-dw-codec-and-schema-regress) (csv-dec64-bytes-roundtrip-ok)
-           (dec64-canon-key-parity-ok) (dec64-canon-matrix-ok) (iceberg-bf-escapes-ok)
+           (dec64-canon-key-parity-ok) (dec64-canon-matrix-ok) (iceberg-bf-escapes-ok) (iceberg-codec-pins)
            (mixed-numeric-hash-join-parity) (exact-int-join-keys)
            (asof-fallback-and-scale-pins) (mixed-right-scale-and-negzero-pins)
            (join-mutant-pins) (asof-4op-tie-pins) (multi-col-mixed-and-q6-i64-pins)

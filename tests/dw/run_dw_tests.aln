@@ -1317,8 +1317,84 @@
 ;; ---------------------------------------------------------------------------
 ;; Suite 17: Wave 5D Pure Apache Iceberg v2 Metadata Codec & Safe S3 GC Planner
 ;; ---------------------------------------------------------------------------
+;; n copies of the byte b.
+(def- byte-run ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; n copies of x in front of acc, and n copies of x after acc.
+(def- list-of ((x str) (n i64) (acc (list str))) -> (list str) (if (fx<= n 0) acc (list-of x (fx- n 1) (cons x acc))))
+(def- (pv-of a) ((x a) (n i64) (acc (pvec a))) -> (pvec a) (if (fx<= n 0) acc (pv-of x (fx- n 1) (pvec-push acc x))))
+
+;; Encode table metadata with the given uuid, columns and nsnaps snapshots of one manifest-list path.
+(def- ice-enc-meta ((uuid str) (cols (pvec s/DwColDef)) (nsnaps i64) (path str)) -> (result/Result str s/DwErr)
+  (ice/dw-iceberg-encode-metadata
+    (ice/make-dwicebergmeta uuid "s3://b/t" 1 1 (s/make-dwschema "t" cols (pvec-empty) 0) 1
+      (pv-of (ice/make-dwicebergsnapshot 1 -1 1 1 path (pvec-empty)) nsnaps (pvec-empty)))))
+
+;; Error text of decoding with f the document that has a 3.9 MB string between pre and post, whose escapes outgrow the
+;; first buffer when it is copied.
+(def- ice-long-err ((f (fn (str) (? s/DwErr))) (pre str) (post str)) -> str
+  (match (funcall f (cat pre (byte-run 3899800 97) (bytes-concat (list-of "\\n" 100 nil)) post))
+    ((s/DwErrCorrupt m) m)
+    (_ "other")))
+
+;; Run by `ice-capped-ok` under a 10 MB heap: a record rejected for one member must not first copy a long string in
+;; another.
+(def ice-heap-decode () -> str
+  (let* ((mf (lambda ((raw str)) -> (? s/DwErr) (match (ice/dw-iceberg-decode-manifest-json raw) ((result/Err e) e) (_ nil))))
+         (md (lambda ((raw str)) -> (? s/DwErr) (match (ice/dw-iceberg-decode-metadata raw "t") ((result/Err e) e) (_ nil))))
+         (head (cat "{\"format-version\":2,\"table-uuid\":\"u\",\"location\":\"/t\",\"last-sequence-number\":1,\"last-updated-ms\":1,"
+                    "\"current-snapshot-id\":1,\"current-schema-id\":0,\"schemas\":[{\"schema-id\":0,\"fields\":[{\"name\":\"a\",\"required\":"))
+         (snap "\"sequence-number\":null,\"snapshot-id\":1,\"timestamp-ms\":1,\"manifest-list\":\""))
+    (if (and (equal (ice-long-err mf "{\"files\":[{\"path\":0,\"rows\":10,\"bytes\":10,\"format\":\"" "\"}]}") "expected JSON string for key: path")
+             (equal (ice-long-err mf "{\"files\":[{\"path\":\"a\",\"rows\":1.5,\"bytes\":10,\"format\":\"" "\"}]}") "invalid or out-of-range JSON integer")
+             (equal (ice-long-err md (cat head "1,\"type\":\"") "\"}]}]}") "expected JSON bool for key: required")
+             (equal (ice-long-err md (cat head "true,\"type\":\"long\"}]}],\"snapshots\":[{" snap) "\"}]}") "invalid or out-of-range JSON integer"))
+      "HEAP_OK"
+      "BAD")))
+
+;; Run by `ice-capped-ok` under a 48 MB heap: an encoder must reject a column type, snapshot or path before it escapes
+;; a 12 MB uuid or allocates a document for all 300,000 records.
+(def ice-heap-encode () -> str
+  (let* ((uuid (byte-run 12000000 1)) (vecf (pv (s/make-dwcoldef "v" (s/DwFixedF32 4) nil))) (i64c (pv (s/make-dwcoldef "v" (s/DwI64) nil)))
+         (files (pv-of (ice/make-dwicebergdatafile "/abs.parquet" 1 1 "PARQUET") 300000 (pvec-empty))))
+    (if (and (match (ice-enc-meta uuid vecf 0 "m") ((result/Err (s/DwErrUnsupported _)) t) (_ nil))
+             (match (ice-enc-meta uuid i64c 1 "/m") ((result/Err (s/DwErrInvalidArg _)) t) (_ nil))
+             (match (ice-enc-meta "u" vecf 300000 "m") ((result/Err (s/DwErrUnsupported _)) t) (_ nil))
+             (match (ice/dw-iceberg-encode-manifest-json files) ((result/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+      "HEAP_OK"
+      "BAD")))
+
+;; Run fn-name of this binary in a fresh process with a 64 KiB nursery and a hard heap cap, expecting HEAP_OK.
+(def- ice-capped-ok ((fn-name str) (cap str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list "/usr/bin/env" (cat "ALIEN_MAX_HEAP=" cap) (car (sys-argv)) "--gc-size" "65536" "--call" fn-name) ""))
+         (ok (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "HEAP_OK" 0) 0))))
+    (if ok nil (print fn-name " under " cap ": " r))
+    ok))
+
+;; Does f raise the runtime's string cap error?
+(def- raises-cap ((f (fn () (result/Result str s/DwErr)))) -> bool !try
+  (match (result/from-try (xa-try f))
+    ((result/Err m) (fx= (string-find (str m) "String length limit exceeded (limit 67108864 bytes)" 0) 0))
+    ((result/Ok _) nil)))
+
+;; The encoders raise once a record passes the 64 MiB string cap, but report a later invalid path or column type first
+;; when only the records together do. Escaping makes `big` 36 MB and `huge` 72 MB long.
+(def- ice-caps-ok () -> bool !try
+  (let* ((big (byte-run 6000000 1)) (huge (byte-run 12000000 1))
+         (df (lambda ((path str) (fmt str)) -> ice/DwIcebergDataFile (ice/make-dwicebergdatafile path 1 1 fmt)))
+         (b (funcall df "a" big)) (ok (funcall df "a" "P")) (abs (funcall df "/abs" "P")) (h (funcall df "a" huge))
+         (col (lambda ((nm str)) -> s/DwColDef (s/make-dwcoldef nm (s/DwI64) nil))) (vecf (s/make-dwcoldef "v" (s/DwFixedF32 4) nil))
+         (cb (funcall col big)))
+    (and (raises-cap (lambda () (ice/dw-iceberg-encode-manifest-json (pv b b ok))))
+         (match (ice/dw-iceberg-encode-manifest-json (pv b b abs)) ((result/Err (s/DwErrInvalidArg _)) t) (_ nil))
+         (raises-cap (lambda () (ice/dw-iceberg-encode-manifest-json (pv ok h abs))))
+         (raises-cap (lambda () (ice-enc-meta "u" (pv cb cb) 1 "/m")))
+         (match (ice-enc-meta "u" (pv cb cb vecf) 1 "/m") ((result/Err (s/DwErrUnsupported _)) t) (_ nil))
+         (raises-cap (lambda () (ice-enc-meta "u" (pv (funcall col huge) vecf) 1 "m")))
+         (raises-cap (lambda () (ice-enc-meta huge (pv (funcall col "c")) 1 "m"))))))
+
 ;; Iceberg metadata and manifest round trips, parser rejections, and a GC planner that never deletes live files.
-(def- test-w5d-iceberg-v2-gc () -> i64 !io
+(def- test-w5d-iceberg-v2-gc () -> i64 (!io !exec !try)
   (let* (;; Include column named "a]b" to prove string-aware JSON scanner never truncates on ']'!
          (sc (dw-schema "ice_t" ("a]b" i64) ("amt" (? f64)) ("tag" str) ("price" (dec 2))))
          (df (ice/make-dwicebergdatafile "data/part-0.parquet" 100 4096 "PARQUET"))
@@ -1350,7 +1426,8 @@
                                                              "tbl/metadata/v1.metadata.json")
                                                          (pv "tbl/s2") "tbl/")))
                   (and (fx= (pvec-len dead) 1) (equal (pvec-ref dead 0) "tbl/s1")))))
-    (check "w5d-iceberg-v2-gc" (and rt-ok mf-ok v1-rej dec38-rej trav-rej gc-empty-rej gc-ok))))
+    (check "w5d-iceberg-v2-gc" (and rt-ok mf-ok v1-rej dec38-rej trav-rej gc-empty-rej gc-ok (ice-caps-ok)
+                                    (ice-capped-ok "ice-heap-decode" "10000000") (ice-capped-ok "ice-heap-encode" "48000000")))))
 
 ;; Deterministic LCG helper for adversarial binary wire parser fuzzing.
 (def- fuzz-next ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
