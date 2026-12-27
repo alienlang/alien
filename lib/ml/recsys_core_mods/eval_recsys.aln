@@ -77,6 +77,20 @@
            (pos (if (f64> zc 0.0) zc 0.0)))
       (f64- (f64+ pos (mp/log (f64+ 1.0 (mp/exp (f64* -1.0 az))))) (f64* y zc))))
 
+  ;; Binds sigmoid p and BCE loss l for zc, clamping and reducing zc only once per row.
+  ;; p must come from mp/sigmoid itself: its double-double denominator keeps an exp residual
+  ;; that the rounded exp(-|zc|) in the loss has already discarded, so rebuilding p from that
+  ;; exp lands 1 ULP off on roughly a tenth of rows even after a division refinement. Keeping
+  ;; the exact call is what lets the fused ECE bins and the Platt trajectory match bit for bit.
+  (defmacro with-sig-loss (zc y p l &rest body)
+    `(let* ((__ev_zc ,zc)
+            (__ev_az (if (f64< __ev_zc 0.0) (f64- 0.0 __ev_zc) __ev_zc))
+            (,p (mp/sigmoid __ev_zc))
+            (,l (f64- (f64+ (if (f64> __ev_zc 0.0) __ev_zc 0.0)
+                            (mp/log (f64+ 1.0 (mp/exp (f64* -1.0 __ev_az)))))
+                      (f64* ,y __ev_zc))))
+       ,@body))
+
   ;; Clamps a finite logit into [-50.0, 50.0], preserving NaN/sNaN bits unchanged.
   (def clamp-logit ((z f64)) -> f64 (clamp-logit-u z))
 
@@ -160,19 +174,20 @@
                         (i i64) (n i64) (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
     (if (fx>= i n) (vec wsum wysum wpsum wloss)
       (let* ((w (check-weight "eval-recsys" (f64-vec-ref weights i)))
-             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i))
-             (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
-        (bce-stats-loop logits labels weights (fx+ i 1) n
-          (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
+             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i)))
+        (with-sig-loss (clamp-logit-u z) y p l
+          (bce-stats-loop logits labels weights (fx+ i 1) n
+            (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)))))))
 
   ;; Accumulates rescaled weighted BCE/NE totals across rows [i, n) using signed scale factor sc.
   (def- bce-stats-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
                                  (i i64) (n i64) (wsum f64) (wysum f64) (wpsum f64) (wloss f64)) -> vec
     (if (fx>= i n) (vec wsum wysum wpsum wloss)
       (let* ((w (scale-w (f64-vec-ref weights i) sc)) (z (f64-vec-ref logits i))
-             (y (f64-vec-ref labels i)) (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
-        (bce-stats-loop-rescaled logits labels weights sc (fx+ i 1) n
-          (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l))))))
+             (y (f64-vec-ref labels i)))
+        (with-sig-loss (clamp-logit-u z) y p l
+          (bce-stats-loop-rescaled logits labels weights sc (fx+ i 1) n
+            (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)))))))
 
   ;; Rescales raw BCE stats vector st0 on overflow or subnormal underflow.
   (def- bce-stats-finish ((logits f64-vec) (labels f64-vec) (weights f64-vec) (st0 vec) (n i64)) -> vec
@@ -437,18 +452,99 @@
         (let ((mx (max-weight-loop "weighted-roc-auc" weights 0 n 0.0))) (if (f64= mx mx) (num/f64-nan) mx))
         (auc-finalize scores labels weights (if (fx= st 1) nil (argsort-f64 scores n)) n))))
 
-  ;; Full binary evaluation summary over logits.
+  ;; Fused unscaled BCE stats and ECE bins in one pass, skipping NaN rows for bins only.
+  ;; Hands the still-unique bins to eval-fused-finish, which returns #(stats ece raw-wsum).
+  (def- eval-bce-ece-loop ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                           (bw !f64-vec) (bp !f64-vec) (by !f64-vec) (i i64) (n i64) (nb i64) (nbf f64)
+                           (wsum f64) (wysum f64) (wpsum f64) (wloss f64) (has-nan bool)) -> vec
+    (if (fx>= i n) (eval-fused-finish logits labels weights bw bp by n nb wsum wysum wpsum wloss has-nan)
+      (let* ((w (check-weight "eval-recsys" (f64-vec-ref weights i)))
+             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i)))
+        (with-sig-loss (clamp-logit-u z) y p l
+          (if (or (num/f64-nan-p p) (num/f64-nan-p y))
+            (eval-bce-ece-loop logits labels weights bw bp by (fx+ i 1) n nb nbf
+              (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)) t)
+            (let* ((b0 (f64->int (f64* p nbf))) (b (cond ((fx< b0 0) 0) ((fx>= b0 nb) (fx- nb 1)) (t b0))))
+              (eval-bce-ece-loop logits labels weights
+                (f64-vec-set bw b (f64+ (f64-vec-ref bw b) w))
+                (f64-vec-set bp b (f64+ (f64-vec-ref bp b) (f64* w p)))
+                (f64-vec-set by b (f64+ (f64-vec-ref by b) (f64* w y)))
+                (fx+ i 1) n nb nbf (f64+ wsum w) (f64+ wysum (f64* w y))
+                (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)) has-nan)))))))
+
+  ;; Rescaled twin of eval-bce-ece-loop using signed scale factor sc for stats and bins alike.
+  (def- eval-bce-ece-loop-rescaled ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
+                                    (bw !f64-vec) (bp !f64-vec) (by !f64-vec) (i i64) (n i64) (nb i64) (nbf f64)
+                                    (wsum f64) (wysum f64) (wpsum f64) (wloss f64) (has-nan bool)) -> vec
+    (if (fx>= i n) (vec wsum wysum wpsum wloss bw bp by has-nan)
+      (let* ((w (scale-w (f64-vec-ref weights i) sc)) (z (f64-vec-ref logits i))
+             (y (f64-vec-ref labels i)))
+        (with-sig-loss (clamp-logit-u z) y p l
+          (if (or (num/f64-nan-p p) (num/f64-nan-p y))
+            (eval-bce-ece-loop-rescaled logits labels weights sc bw bp by (fx+ i 1) n nb nbf
+              (f64+ wsum w) (f64+ wysum (f64* w y)) (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)) t)
+            (let* ((b0 (f64->int (f64* p nbf))) (b (cond ((fx< b0 0) 0) ((fx>= b0 nb) (fx- nb 1)) (t b0))))
+              (eval-bce-ece-loop-rescaled logits labels weights sc
+                (f64-vec-set bw b (f64+ (f64-vec-ref bw b) w))
+                (f64-vec-set bp b (f64+ (f64-vec-ref bp b) (f64* w p)))
+                (f64-vec-set by b (f64+ (f64-vec-ref by b) (f64* w y)))
+                (fx+ i 1) n nb nbf (f64+ wsum w) (f64+ wysum (f64* w y))
+                (f64+ wpsum (f64* w p)) (f64+ wloss (f64* w l)) has-nan)))))))
+
+  ;; Zeroes ECE bins in place, then rescales into them instead of doubling live bin storage.
+  (def- eval-clear-and-rescale ((logits f64-vec) (labels f64-vec) (weights f64-vec) (sc f64)
+                                (bw !f64-vec) (bp !f64-vec) (by !f64-vec) (b i64) (nb i64) (n i64)) -> vec
+    (if (fx>= b nb) (eval-bce-ece-loop-rescaled logits labels weights sc bw bp by 0 n nb (f64 nb)
+                      0.0 0.0 0.0 0.0 nil)
+      (eval-clear-and-rescale logits labels weights sc (f64-vec-set bw b 0.0)
+        (f64-vec-set bp b 0.0) (f64-vec-set by b 0.0) (fx+ b 1) nb n)))
+
+  ;; ECE from fused state, matching weighted-ece-from-logits on NaN rows and zero weight sum.
+  (def- eval-ece-from-fused ((st vec) (nb i64)) -> f64
+    (if (or (at st 7) (num/f64-le (at st 0) 0.0)) (num/f64-nan)
+      (f64/ (ece-sum-loop (at st 4) (at st 5) (at st 6) 0 nb 0.0) (at st 0))))
+
+  ;; Returns #(stats ece raw-wsum), keeping each old pass's own rescaling choice: a bad weight sum
+  ;; rescales both together, while an overflowed loss alone, or NaN rows, rescale stats only.
+  (def- eval-fused-finish ((logits f64-vec) (labels f64-vec) (weights f64-vec)
+                           (bw !f64-vec) (bp !f64-vec) (by !f64-vec) (n i64) (nb i64)
+                           (wsum f64) (wysum f64) (wpsum f64) (wloss f64) (has-nan bool)) -> vec
+    (let ((ws-bad (not (and (f64= (f64- wsum wsum) 0.0)
+                            (or (not (f64> wsum 0.0)) (not (f64< wsum 1e-200)))))))
+      (if (not (or ws-bad (num/f64-inf-p wloss)))
+        (let ((st0 (vec wsum wysum wpsum wloss bw bp by has-nan)))
+          (vec st0 (eval-ece-from-fused st0 nb) wsum))
+        (let ((mx (max-weight-loop "eval-recsys" weights 0 n 0.0)))
+          (cond
+            ((num/f64-le mx 0.0)
+             (let ((st0 (vec wsum wysum wpsum wloss bw bp by has-nan)))
+               (vec st0 (eval-ece-from-fused st0 nb) wsum)))
+            ((and ws-bad (not has-nan))
+             (let ((st1 (eval-clear-and-rescale logits labels weights (w-scale-param mx) bw bp by 0 nb n)))
+               (vec st1 (eval-ece-from-fused st1 nb) wsum)))
+            (t (let ((st0 (vec wsum wysum wpsum wloss bw bp by has-nan)))
+                 (vec (bce-stats-loop-rescaled logits labels weights (w-scale-param mx) 0 n 0.0 0.0 0.0 0.0)
+                      (eval-ece-from-fused st0 nb) wsum))))))))
+
+  ;; Full binary evaluation summary over logits, with ECE bins fused into the BCE pass.
   (def eval-binary-logits ((logits f64-vec) (labels f64-vec) (weights f64-vec) (n-bins i64)) -> EvalSummary
     (let* ((n (check-len3 "eval-binary-logits" logits labels weights))
-           (st0 (bce-stats-loop logits labels weights 0 n 0.0 0.0 0.0 0.0))
-           (st (bce-stats-finish logits labels weights st0 n))
-           (wsum (at st 0)) (wysum (at st 1)) (wpsum (at st 2)) (wloss (at st 3))
-           (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum))) (h0 (binary-entropy pw))
-           (wbce (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wloss wsum)))
-           (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0)) (num/f64-nan) (f64/ wbce h0)))
-           (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum))))
-      (make-evalsummary n (at st0 0) pw h0 wbce ne (weighted-roc-auc logits labels weights) cal
-        (weighted-ece-from-logits logits labels weights n-bins))))
+           (nb (if (fx< n-bins 1) 1 n-bins))
+           ;; Large bin requests validate weights before allocating, so a tight heap cap
+           ;; can't turn a bad-weight error into an OOM. Common bin counts skip the scan.
+           (_checked (if (fx> nb 4096) (max-weight-loop "eval-recsys" weights 0 n 0.0) 0.0)))
+      (if (fx> nb 33554432)
+        ;; Weight errors still come first, as they did back when ECE validated nb last.
+        (error "weighted-ece-from-logits: n-bins exceeds 33554432 packed-vector limit")
+        (let* ((fin (eval-bce-ece-loop logits labels weights (f64-vec-make nb 0.0) (f64-vec-make nb 0.0)
+                                       (f64-vec-make nb 0.0) 0 n nb (f64 nb) 0.0 0.0 0.0 0.0 nil))
+               (st (at fin 0))
+               (wsum (at st 0)) (wysum (at st 1)) (wpsum (at st 2)) (wloss (at st 3))
+               (pw (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wysum wsum))) (h0 (binary-entropy pw))
+               (wbce (if (num/f64-le wsum 0.0) (num/f64-nan) (f64/ wloss wsum)))
+               (ne (if (or (num/f64-le wsum 0.0) (num/f64-nan-p h0) (num/f64-le h0 0.0)) (num/f64-nan) (f64/ wbce h0)))
+               (cal (if (or (num/f64-nan-p wysum) (num/f64-le wysum 0.0)) (num/f64-nan) (f64/ wpsum wysum))))
+          (make-evalsummary n (at fin 2) pw h0 wbce ne (weighted-roc-auc logits labels weights) cal (at fin 1))))))
 
   ;; Stratified slice-level NE diagnostics
 
@@ -460,15 +556,15 @@
       (let ((g (i64-vec-ref gids i)))
         (if (or (fx< g 0) (fx>= g ng)) (error "slice-ne-by-group: group id out of range [0, n-groups)")
           (let* ((w (check-weight "slice-ne-by-group" (f64-vec-ref weights i)))
-                 (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i))
-                 (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
-            (slice-acc-loop logits labels weights gids
-              (i64-vec-set cnt g (fx+ (i64-vec-ref cnt g) 1))
-              (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w))
-              (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
-              (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p)))
-              (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
-              (fx+ i 1) n ng))))))
+                 (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i)))
+            (with-sig-loss (clamp-logit-u z) y p l
+              (slice-acc-loop logits labels weights gids
+                (i64-vec-set cnt g (fx+ (i64-vec-ref cnt g) 1))
+                (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w))
+                (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
+                (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p)))
+                (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
+                (fx+ i 1) n ng)))))))
 
   ;; Computes per-group maximum weight over validated weights for overflow/subnormal-safe slicing.
   (def- slice-group-max-loop ((weights f64-vec) (gids i64-vec) (gmx !f64-vec) (i i64) (n i64)) -> f64-vec
@@ -483,12 +579,13 @@
     (if (fx>= i n) (vec ws wy wp wl)
       (let* ((g (i64-vec-ref gids i)) (mg (f64-vec-ref gmx g))
              (w (if (num/f64-le mg 0.0) 0.0 (f64/ (f64-vec-ref weights i) mg)))
-             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i))
-             (p (sigmoid-clamped-u z)) (l (bce-logit-term-u z y)))
-        (slice-acc-loop-div logits labels weights gmx gids
-          (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w)) (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
-          (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p))) (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
-          (fx+ i 1) n))))
+             (z (f64-vec-ref logits i)) (y (f64-vec-ref labels i)))
+        (with-sig-loss (clamp-logit-u z) y p l
+          (slice-acc-loop-div logits labels weights gmx gids
+            (f64-vec-set ws g (f64+ (f64-vec-ref ws g) w)) (f64-vec-set wy g (f64+ (f64-vec-ref wy g) (f64* w y)))
+            (f64-vec-set wp g (f64+ (f64-vec-ref wp g) (f64* w p)))
+            (f64-vec-set wl g (f64+ (f64-vec-ref wl g) (f64* w l)))
+            (fx+ i 1) n)))))
 
   ;; Returns t iff any group has a positive weight sum below 1e-200 (subnormal underflow risk).
   (def- any-tiny-pos-loop ((xs f64-vec) (i i64) (n i64)) -> bool
@@ -553,10 +650,14 @@
                              (loss f64) (ga f64) (gb f64) (haa f64) (hab f64) (hbb f64)) -> vec
     (if (fx>= i n) (vec loss ga gb haa hab hbb)
       (let* ((w (f64-vec-ref nw i)) (z (clamp-logit-u (f64-vec-ref logits i))) (y (f64-vec-ref labels i))
-             (u (f64+ (f64* a z) b)) (p (mp/sigmoid u)) (diff (f64- p y)) (v (f64* w (f64* p (f64- 1.0 p)))))
-        (platt-obj-grad-hess logits labels nw a b (fx+ i 1) n
-          (f64+ loss (f64* w (platt-bce-smooth u y))) (f64+ ga (f64* w (f64* diff z))) (f64+ gb (f64* w diff))
-          (f64+ haa (f64* v (f64* z z))) (f64+ hab (f64* v z)) (f64+ hbb v)))))
+             (u (f64+ (f64* a z) b)))
+        ;; u stays unclamped here (bounded by the box to [-1010, 1010]), so exp(-|u|)
+        ;; underflows cleanly to 0 at the ends, exactly as platt-bce-smooth did.
+        (with-sig-loss u y p l
+          (let* ((diff (f64- p y)) (v (f64* w (f64* p (f64- 1.0 p)))))
+            (platt-obj-grad-hess logits labels nw a b (fx+ i 1) n
+              (f64+ loss (f64* w l)) (f64+ ga (f64* w (f64* diff z))) (f64+ gb (f64* w diff))
+              (f64+ haa (f64* v (f64* z z))) (f64+ hab (f64* v z)) (f64+ hbb v)))))))
 
   ;; Evaluates normalized weighted Platt objective for backtracking line search.
   ;; @opt-hot
