@@ -53,7 +53,8 @@
 ;;;         (32-bit input cursor), and lz4_checked
 ;;;         LZ4 Frame v1.6.4 + xxHash32 + compressed block bounds anti-CVE conformance (-O1/-O2/GC64K, -O2
 ;;;         --fail-on-opt-fallback, AArch64, Wasm32 compact).
-;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
+;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode, the Bzip2 malformed-input boundary matrix
+;;;         with exact diagnostics plus a live bzip2 -dc oracle,
 ;;;         the tiny-stream 64 MiB dictionary-claim gate (ALLOC_BYTES <= 16 MiB, was 2.1 GB: history grows with output),
 ;;;         live bidirectional references against bzip2, xz and Python (also under AArch64 QEMU), bzip2_checked
 ;;;         Bzip2 stream/first-block anti-CVE conformance, and xz_checked XZ v1.0.4 anti-CVE checked codec
@@ -1994,6 +1995,10 @@
         (list "main") "XZ_MALFORMED_MATRIX_OK")
       (run-pure-wasm32-compact repo-dir alien tmp-dir "xz_malformed"
         "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln")
+      (run-line-check repo-dir "bzip2 malformed-input boundary matrix"
+        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" (sh/path-join repo-dir "lib")
+              "tests/stdlib/codec/compression/run_bzip2_malformed_matrix.aln" alien tmp-dir)
+        nil "BZIP2_MALFORMED_MATRIX_RUNNER_OK")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2" "lib/compress/bzip2.aln")
       (run-opt-fallback-dual repo-dir alien "compress.bzip2_decode" "lib/compress/bzip2_decode.aln")
       (run-opt-fallback-dual repo-dir alien "compress.xz_wire" "lib/compress/xz_wire.aln")

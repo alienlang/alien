@@ -256,6 +256,7 @@
       "tests/stdlib/codec/compression/run_zstd_comp_lazy_oracle.aln" "tests/stdlib/codec/compression/run_zstd_comp_opt_oracle.aln"
       "tests/stdlib/codec/compression/snappy_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_snappy_malformed_matrix.aln"
       "tests/stdlib/codec/compression/xz_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_xz_malformed_matrix.aln"
+      "tests/stdlib/codec/compression/bzip2_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_bzip2_malformed_matrix.aln"
       "tests/stdlib/codec/compression/compression_mutations_test.aln"
       "tests/crypto_test.aln" "tests/stdlib/net/crypto_mem_test.aln" "tests/stdlib/net/crypto_proto_test.aln"
       "tests/stdlib/net/crypto_proto_hostile_test.aln" "tests/webauth_test.aln" "tests/stdlib/codec/wasm_test.aln"

@@ -1,0 +1,534 @@
+;;; Bzip2 malformed-input boundary matrix, built one header field at a time.
+;;;
+;;; The neighbouring suites already cover broad round trips and tens of
+;;; thousands of random mutations. They do not show which validation caught a
+;;; hostile stream, though, and a decoder can reject a bad selector for an
+;;; unrelated CRC reason while still carrying a broken selector check. This
+;;; suite therefore writes MSB-first bit fields directly. Each crafted stream
+;;; is valid until the one field under test, so the exact diagnostic names the
+;;; check that fired. It also pins the boundaries the format itself cannot
+;;; express, such as a negative 24-bit origPtr or an alphabet above 256 bytes,
+;;; by exercising the largest values the wire can actually hold.
+;;;
+;;; The neighbouring run_bzip2_malformed_matrix.aln builds this file at -O1,
+;;; -O2 and -Os, repeats it with a 64 KiB nursery and on compact Wasm32, and
+;;; feeds the valid streams exported below to the reference bzip2 -dc.
+;;;
+;;; Runs with --strict-types --caps none.
+(import compress.bzip2 :as bz)
+(import compress.codec_limits :as lim)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; The 48-bit block marker, 0x314159265359 in the file format description.
+(def- block-magic () -> i64 54156738319193)
+;; The 48-bit end-of-stream marker, 0x177245385090.
+(def- eos-magic () -> i64 25779555029136)
+;; The Bzip2 CRC32 of "A", cross-checked against the reference encoder.
+(def- crc-a () -> i64 2175806859)
+;; The Bzip2 CRC32 of "B".
+(def- crc-b () -> i64 2364738386)
+;; The Bzip2 CRC32 of a single zero byte.
+(def- crc-zero () -> i64 2985771083)
+
+;; Appends bits v[i] down to v[0] as ASCII, which keeps the builder readable.
+(def- bits-go ((v i64) (i i64) (out !strbuf)) -> str
+  (if (fx< i 0) (strbuf-to-str out)
+    (bits-go v (fx- i 1) (strbuf-push-byte! out (if (fx= (fxand (fxshr v i) 1) 0) 48 49)))))
+
+;; Writes v as a w-bit MSB-first field in ASCII bit form.
+(def- bits ((v i64) (w i64)) -> str (bits-go v (fx- w 1) (strbuf-new w)))
+
+;; Repeats a bit pattern n times in one buffer.
+(def- rep-go ((s str) (n i64) (out !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str out) (rep-go s (fx- n 1) (strbuf-push-str! out s))))
+
+;; Repeats a bit pattern n times.
+(def- rep ((s str) (n i64)) -> str (rep-go s n (strbuf-new (fx* n (len s)))))
+
+;; Reads the eight ASCII bits at i as one byte.
+(def- packed-byte ((s str) (i i64) (j i64) (acc i64)) -> i64
+  (if (fx= j 8) acc
+    (packed-byte s i (fx+ j 1) (fxor (fxshl acc 1) (fx- (byte s (fx+ i j)) 48)))))
+
+;; Packs ASCII bits into bytes, starting at a byte boundary.
+(def- pack-go ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (pack-go s (fx+ i 8) (strbuf-push-byte! out (packed-byte s i 0 0)))))
+
+;; Zero-pads ASCII bits to a byte boundary, as the format requires, and packs them.
+(def- pack ((s str)) -> str
+  (let ((padded (cat s (rep "0" (fxand (fx- 0 (len s)) 7)))))
+    (pack-go padded 0 (strbuf-new (fxshr (len padded) 3)))))
+
+;; Packs ASCII bits with ones in the padding instead, which a strict decoder rejects.
+(def- pack-ones ((s str)) -> str
+  (let ((padded (cat s (rep "1" (fxand (fx- 0 (len s)) 7)))))
+    (pack-go padded 0 (strbuf-new (fxshr (len padded) 3)))))
+
+;; Converts one lowercase hex nibble.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Materializes a short hex fixture in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Reads the even-length hexadecimal constants used for reference streams.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Replaces one byte without disturbing the surrounding framing.
+(def- put-byte ((s str) (p i64) (v i64)) -> str
+  (cat (sub s 0 p) (bytes-byte v) (sub s (fx+ p 1) (len s))))
+
+;; Flips the MSB-first bit at absolute bit offset p.
+(def- flip-bit ((s str) (p i64)) -> str
+  (let ((j (fxshr p 3))) (put-byte s j (fxxor (byte s j) (fxshr 128 (fxand p 7))))))
+
+;; Returns Ok content, or stops the suite with the decoder diagnostic.
+(def- ok ((label str) (r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cat label ": " e)))))
+
+;; Requires an exact diagnostic. A rejection for the wrong reason usually
+;; means the parser had already lost its place before the check under test.
+(def- reject ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok s) (error (cat label ": unexpected success (" (str (len s)) " bytes)")))
+    ((res/Err e) (if (equal e want) t (error (cat label ": got " e ", want " want))))))
+
+;; Requires decoded bytes to match the oracle exactly, length included.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> bool
+  (let ((got (ok label r)))
+    (if (equal got want) t
+      (error (cat label ": " (str (len got)) " bytes, want " (str (len want)))))))
+
+;; Rotates the prior stream CRC left by one and folds in a block CRC.
+(def- combine ((prior i64) (block i64)) -> i64
+  (fxxor (fxand (fxor (fxshl prior 1) (fxshr prior 31)) 4294967295) block))
+
+;; The two-level alphabet bitmap holding only "A": group 4, then bit 1 in it.
+(def- alpha-a () -> str (cat (bits 2048 16) (bits 16384 16)))
+;; The alphabet bitmap holding "A" and "B", whose symbol 2 is a real MTF literal.
+(def- alpha-ab () -> str (cat (bits 2048 16) (bits 24576 16)))
+;; Every group and every byte present. The wire cannot name a 257th byte, so
+;; this is the true upper boundary rather than an invented overflow value.
+(def- alpha-all () -> str (cat (bits 65535 16) (rep (bits 65535 16) 16)))
+
+;; Builds g Huffman tables that give all a symbols the same initial length,
+;; expressed as a zero delta per symbol.
+(def- tables ((g i64) (a i64) (init i64)) -> str (rep (cat (bits init 5) (rep "0" a)) g))
+
+;; Builds one block from its fields, so a case can spoil exactly one of them.
+(def- blk ((crc i64) (rand i64) (orig i64) (alpha str) (g i64) (nsel i64) (sel str)
+           (tab str) (pay str)) -> str
+  (cat (bits (block-magic) 48) (bits crc 32) (bits rand 1) (bits orig 24) alpha
+       (bits g 3) (bits nsel 15) sel tab pay))
+
+;; The default block decodes to "A" when pay holds RUNA then EOB ("00" "10"
+;; under two tables of three 2-bit codes). Its alphabet has no MTF literal,
+;; because runs cover the only byte present.
+(def- blk-a ((pay str)) -> str (blk (crc-a) 0 0 (alpha-a) 2 1 "0" (tables 2 3 2) pay))
+
+;; The same shape over "A" and "B", where codes are RUNA 00, RUNB 01,
+;; literal 10 and EOB 11. A single literal yields "B", the MTF entry at 1.
+(def- blk-ab ((pay str)) -> str (blk (crc-b) 0 0 (alpha-ab) 2 1 "0" (tables 2 4 2) pay))
+
+;; Same minimal blocks with 16 selectors so the nsel>=16 payload-fast / payload-burst
+;; decoder hot path (not just payload-small) is exercised on malformed inputs.
+(def- blk-a16 ((pay str)) -> str (blk (crc-a) 0 0 (alpha-a) 2 16 (rep "0" 16) (tables 2 3 2) pay))
+(def- blk-ab16 ((pay str)) -> str (blk (crc-b) 0 0 (alpha-ab) 2 16 (rep "0" 16) (tables 2 4 2) pay))
+
+;; Wraps block bits in a member with the given size digit and stream CRC.
+(def- member ((digit str) (blocks str) (scrc i64)) -> str
+  (cat "BZh" digit (pack (cat blocks (bits (eos-magic) 48) (bits scrc 32)))))
+
+;; Wraps block bits in a level-9 member carrying the CRC of what they should make.
+(def- stream ((blocks str) (scrc i64)) -> str (member "9" blocks scrc))
+
+;; The smallest useful valid stream: one crafted block holding "A".
+(def- wire-a () -> str (stream (blk-a "0010") (crc-a)))
+;; The corresponding literal stream holding "B", which is not byte aligned.
+(def- wire-b () -> str (stream (blk-ab "1011") (crc-b)))
+;; Two crafted blocks in one member, joined by the rotated stream CRC.
+(def- wire-two-blocks () -> str
+  (stream (cat (blk-a "0010") (blk-ab "1011")) (combine (crc-a) (crc-b))))
+
+;; A full 256-byte alphabet with 9-bit codes. RUNA is code 0, while EOB is
+;; symbol 257, so the payload still produces the single zero byte at MTF 0.
+(def- wire-all-alpha () -> str
+  (stream (blk (crc-zero) 0 0 (alpha-all) 2 1 "0" (tables 2 258 9)
+               (cat (bits 0 9) (bits 257 9)))
+          (crc-zero)))
+
+;; Builds a stream from raw ASCII bits after a level-9 header.
+(def- raw ((s str)) -> str (cat "BZh9" (pack s)))
+
+;; Empty members at every block size, plus bad magic, bad size digits and
+;; headers that stop before any marker can be read.
+(def- headers () -> bool
+  (let ((empty (lambda ((d str)) (member d "" 0))))
+    (and (expect "BZh1 empty" (bz/bzip2-decode (empty "1")) "")
+         (expect "BZh2 empty" (bz/bzip2-decode (empty "2")) "")
+         (expect "BZh3 empty" (bz/bzip2-decode (empty "3")) "")
+         (expect "BZh4 empty" (bz/bzip2-decode (empty "4")) "")
+         (expect "BZh5 empty" (bz/bzip2-decode (empty "5")) "")
+         (expect "BZh6 empty" (bz/bzip2-decode (empty "6")) "")
+         (expect "BZh7 empty" (bz/bzip2-decode (empty "7")) "")
+         (expect "BZh8 empty" (bz/bzip2-decode (empty "8")) "")
+         (expect "BZh9 empty" (bz/bzip2-decode (empty "9")) "")
+         (reject "empty input" (bz/bzip2-decode "") "bzip2: truncated stream header")
+         (reject "one byte" (bz/bzip2-decode "B") "bzip2: truncated stream header")
+         (reject "no size digit" (bz/bzip2-decode "BZh") "bzip2: truncated stream header")
+         (reject "bad first magic byte" (bz/bzip2-decode (put-byte (empty "9") 0 67))
+                 "bzip2: invalid stream header")
+         (reject "bad second magic byte" (bz/bzip2-decode (put-byte (empty "9") 1 89))
+                 "bzip2: invalid stream header")
+         (reject "bad third magic byte" (bz/bzip2-decode (put-byte (empty "9") 2 120))
+                 "bzip2: invalid stream header")
+         (reject "size digit zero" (bz/bzip2-decode (empty "0")) "bzip2: invalid block-size digit")
+         (reject "size digit colon" (bz/bzip2-decode (empty ":")) "bzip2: invalid block-size digit")
+         (reject "size digit space" (bz/bzip2-decode (empty " ")) "bzip2: invalid block-size digit")
+         (reject "size digit high byte"
+                 (bz/bzip2-decode (put-byte (empty "9") 3 255)) "bzip2: invalid block-size digit")
+         (reject "header only" (bz/bzip2-decode "BZh9") "bzip2: truncated block marker or CRC")
+         (reject "half a marker" (bz/bzip2-decode (sub (empty "9") 0 7))
+                 "bzip2: truncated block marker or CRC")
+         (reject "marker without CRC" (bz/bzip2-decode (sub (empty "9") 0 10))
+                 "bzip2: truncated block marker or CRC")
+         (reject "empty stream CRC" (bz/bzip2-decode (member "9" "" 1))
+                 "bzip2: stream CRC mismatch"))))
+
+;; Marker bit flips in both positions. A flipped end-of-stream marker is not
+;; a block marker either, so it must not fall through to block parsing.
+(def- markers () -> bool
+  (let* ((a (wire-a)) (bad-block (fxxor (block-magic) 1)) (bad-eos (fxxor (eos-magic) 1))
+         (in-block (cat "BZh9" (pack (cat (bits bad-block 48) (bits (crc-a) 32)))))
+         (high (cat "BZh9" (pack (cat (bits (fxxor (block-magic) 140737488355328) 48)
+                                      (bits 0 32)))))
+         (in-eos (cat "BZh9" (pack (cat (blk-a "0010") (bits bad-eos 48) (bits (crc-a) 32)))))
+         (eos-then-block (cat (member "9" "" 0) a)))
+    (and (reject "block magic low bit" (bz/bzip2-decode in-block) "bzip2: invalid block magic")
+         (reject "block magic high bit" (bz/bzip2-decode high) "bzip2: invalid block magic")
+         (reject "zero marker" (bz/bzip2-decode (raw (bits 0 80))) "bzip2: invalid block magic")
+         (reject "all-ones marker" (bz/bzip2-decode (raw (rep "1" 80))) "bzip2: invalid block magic")
+         (reject "eos magic low bit" (bz/bzip2-decode in-eos) "bzip2: invalid block magic")
+         (reject "block magic where eos belongs"
+                 (bz/bzip2-decode (raw (cat (blk-a "0010") (bits (block-magic) 48))))
+                 "bzip2: truncated block marker or CRC")
+         (expect "empty member before a real one" (bz/bzip2-decode eos-then-block) "A")
+         (expect "trailing empty member" (bz/bzip2-decode (cat a (member "9" "" 0))) "A"))))
+
+;; Block header fields: the randomised bit, origPtr against both the declared
+;; block budget and the decoded row count, and the alphabet bitmap.
+(def- block-headers () -> bool
+  (let ((a (wire-a)))
+    (and (expect "randomised block"
+                 (bz/bzip2-decode (stream (blk (crc-a) 1 0 (alpha-a) 2 1 "0" (tables 2 3 2) "0010")
+                                          (crc-a)))
+                 "A")
+         (reject "randomised block with bad CRC"
+                 (bz/bzip2-decode (stream (blk 0 1 0 (alpha-a) 2 1 "0" (tables 2 3 2) "0010") 0))
+                 "bzip2: block CRC mismatch")
+         (reject "origPtr at 24-bit maximum"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 16777215 (alpha-a) 2 1 "0" (tables 2 3 2) "0010")
+                                          (crc-a)))
+                 "bzip2: invalid block header")
+         (reject "origPtr at BZh1 block size"
+                 (bz/bzip2-decode (member "1" (blk (crc-a) 0 100000 (alpha-a) 2 1 "0" (tables 2 3 2) "0010")
+                                          (crc-a)))
+                 "bzip2: invalid block header")
+         (reject "origPtr just under BZh1 block size but past the rows"
+                 (bz/bzip2-decode (member "1" (blk (crc-a) 0 99999 (alpha-a) 2 1 "0" (tables 2 3 2) "0010")
+                                          (crc-a)))
+                 "bzip2: invalid BWT primary row")
+         (reject "origPtr equal to row count"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 1 (alpha-a) 2 1 "0" (tables 2 3 2) "0010") (crc-a)))
+                 "bzip2: invalid BWT primary row")
+         (reject "origPtr far past row count"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 1000 (alpha-a) 2 1 "0" (tables 2 3 2) "0010") (crc-a)))
+                 "bzip2: invalid BWT primary row")
+         (reject "truncated header fields" (bz/bzip2-decode (sub a 0 19))
+                 "bzip2: invalid block header")
+         (reject "empty alphabet"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (bits 0 16) 2 1 "0" (tables 2 2 2) "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "group present but no bytes in it"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (cat (bits 2048 16) (bits 0 16)) 2 1 "0"
+                                               (tables 2 2 2) "0010")
+                                          (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "truncated alphabet bitmap" (bz/bzip2-decode (sub a 0 20))
+                 "bzip2: truncated alphabet")
+         (expect "full 256-byte alphabet" (bz/bzip2-decode (wire-all-alpha)) (bytes-byte 0)))))
+
+;; Group and selector counts, including the counts that would make the
+;; decoder allocate or scan far beyond what the input can possibly hold.
+(def- selectors () -> bool
+  (let ((tab (tables 2 3 2))
+        (bomb (stream (blk (crc-a) 0 0 (alpha-a) 2 18002 (rep "0" 18002) (tables 2 3 2) "0010")
+                      (crc-a))))
+    (and (reject "zero groups" (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 0 1 "0" "" "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "one group" (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 1 1 "0" (tables 1 3 2) "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "seven groups" (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 7 1 "0" tab "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (expect "six groups"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 6 1 "0" (tables 6 3 2) "0010") (crc-a)))
+                 "A")
+         (reject "zero selectors" (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 0 "" tab "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "18003 selectors"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 18003 (rep "0" 18003) tab "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "32767 selectors"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 32767 "0" tab "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "selector count beyond the remaining bits"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 1000 "0" tab "0010") (crc-a)))
+                 "bzip2: invalid alphabet or selector count")
+         (reject "selector rank past the group list"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 1 "110" tab "0010") (crc-a)))
+                 "bzip2: invalid selector")
+         (reject "selector rank far past the group list"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 1 "11111110" tab "0010") (crc-a)))
+                 "bzip2: invalid selector")
+         (reject "18002 selectors on a truncated payload fail before EOB"
+                 (bz/bzip2-decode (cat "BZh1"
+                                       (pack (blk (crc-a) 0 0 (alpha-ab) 2 18002 (rep "0" 18002)
+                                                       (tables 2 4 2) (rep "10" 51)))))
+                 "bzip2: invalid Huffman symbol")
+         (expect "18002 selectors with an immediate EOB" (bz/bzip2-decode bomb) "A"))))
+
+;; Huffman table shape: initial lengths at both ends, deltas that leave
+;; 1..20, an over-subscribed code, and a payload that walks into the hole
+;; an incomplete code leaves behind.
+(def- huffman () -> bool
+  (let ((one (lambda ((tab str)) (stream (blk (crc-a) 0 0 (alpha-a) 2 1 "0" tab "0010") (crc-a)))))
+    (and (reject "initial length zero" (bz/bzip2-decode (one (tables 2 3 0)))
+                 "bzip2: invalid Huffman table")
+         (reject "initial length 21" (bz/bzip2-decode (one (tables 2 3 21)))
+                 "bzip2: invalid Huffman table")
+         (reject "initial length 31" (bz/bzip2-decode (one (tables 2 3 31)))
+                 "bzip2: invalid Huffman table")
+         (reject "delta above 20"
+                 (bz/bzip2-decode (one (rep (cat (bits 20 5) "10" "00") 2)))
+                 "bzip2: invalid Huffman table")
+         (reject "delta below one"
+                 (bz/bzip2-decode (one (rep (cat (bits 1 5) "11" "00") 2)))
+                 "bzip2: invalid Huffman table")
+         (reject "second table is the bad one"
+                 (bz/bzip2-decode (one (cat (tables 1 3 2) (tables 1 3 31))))
+                 "bzip2: invalid Huffman table")
+         (reject "over-subscribed code"
+                 (bz/bzip2-decode (stream (blk (crc-b) 0 0 (alpha-ab) 2 1 "0" (tables 2 4 1) "1011") (crc-b)))
+                 "bzip2: invalid Huffman table")
+         (reject "over-subscribed by one short code"
+                 (bz/bzip2-decode (stream (blk (crc-b) 0 0 (alpha-ab) 2 1 "0"
+                                               (rep (cat (bits 2 5) "11010000") 2) "1011")
+                                          (crc-b)))
+                 "bzip2: invalid Huffman table")
+         (reject "payload in the hole of an incomplete code"
+                 (bz/bzip2-decode (stream (blk-a (rep "11" 30)) (crc-a)))
+                 "bzip2: invalid Huffman symbol")
+         (reject "truncated Huffman table" (bz/bzip2-decode (sub (wire-a) 0 25))
+                 "bzip2: invalid Huffman table")
+         (expect "20-bit codes still decode"
+                 (bz/bzip2-decode (stream (blk (crc-a) 0 0 (alpha-a) 2 1 "0" (tables 2 3 20)
+                                               (cat (bits 0 20) (bits 2 20)))
+                                          (crc-a)))
+                 "A"))))
+
+;; Payload limits: runs that outgrow the block, a selector that runs out
+;; before EOB, and output caps applied to one block and across members.
+(def- payloads () -> bool
+  (let* ((big (ok "encode expansion" (bz/bzip2-encode (b/repeat-byte 65 100000))))
+         (cap (lambda ((n i64)) (lim/make-codeclimits n 67108864 67108864))))
+    (and (reject "RUNB overflow" (bz/bzip2-decode (stream (blk-a (rep "01" 30)) (crc-a)))
+                 "bzip2: BWT block exceeds limit")
+         (reject "RUNA overflow" (bz/bzip2-decode (stream (blk-a (rep "00" 40)) (crc-a)))
+                 "bzip2: BWT block exceeds limit")
+         (reject "run past a small output cap"
+                 (bz/bzip2-decode-opts (stream (blk-a (cat (rep "01" 8) "10")) (crc-a)) (cap 16))
+                 "bzip2: BWT block exceeds limit")
+         (reject "selector exhausted before EOB"
+                 (bz/bzip2-decode (stream (blk-ab (rep "10" 50)) (crc-b)))
+                 "bzip2: missing EOB")
+         (reject "EOB one symbol too late"
+                 (bz/bzip2-decode (stream (blk-ab (cat (rep "10" 50) "11")) (crc-b)))
+                 "bzip2: missing EOB")
+         (reject "nsel=16 payload-fast RUNB overflow"
+                 (bz/bzip2-decode (stream (blk-a16 (cat (rep "01" 20) "10")) (crc-a)))
+                 "bzip2: BWT block exceeds limit")
+         (reject "nsel=16 payload-fast RUNA overflow"
+                 (bz/bzip2-decode (stream (blk-a16 (cat (rep "00" 21) "10")) (crc-a)))
+                 "bzip2: BWT block exceeds limit")
+         (reject "nsel=16 payload-fast selector exhausted before EOB"
+                 (bz/bzip2-decode (stream (blk-ab16 (rep "10" 800)) (crc-b)))
+                 "bzip2: missing EOB")
+         (reject "nsel=16 payload-fast Huffman hole"
+                 (bz/bzip2-decode (stream (blk-a16 (rep "11" 30)) (crc-a)))
+                 "bzip2: invalid Huffman symbol")
+         (reject "truncated RLE count (non-randomized)"
+                 (bz/bzip2-decode (stream (blk-a "010010") (crc-a)))
+                 "bzip2: truncated RLE count")
+         (reject "truncated RLE count (randomized)"
+                 (bz/bzip2-decode (stream (blk (crc-a) 1 0 (alpha-a) 2 1 "0" (tables 2 3 2) "010010") (crc-a)))
+                 "bzip2: truncated RLE count")
+         (reject "expansion past the output cap" (bz/bzip2-decode-opts big (cap 1000))
+                 "bzip2: BWT block exceeds limit")
+         (expect "expansion at the exact output cap"
+                 (bz/bzip2-decode-opts big (cap 100000)) (b/repeat-byte 65 100000))
+         (reject "one byte under the output cap" (bz/bzip2-decode-opts big (cap 99999))
+                 "bzip2: output exceeds limit")
+         ;; With no output room left, the second member's block budget is
+         ;; zero, so even its zero origPtr is already out of range.
+         (reject "cap is cumulative across members"
+                 (bz/bzip2-decode-opts (cat (wire-a) (wire-a)) (cap 1))
+                 "bzip2: invalid block header")
+         (expect "zero cap still accepts an empty member"
+                 (bz/bzip2-decode-opts (member "9" "" 0) (cap 0)) "")
+         (reject "negative limit"
+                 (bz/bzip2-decode-opts (wire-a) (lim/make-codeclimits -1 0 0))
+                 "bzip2: invalid codec limits")
+         (reject "limit above the string ceiling"
+                 (bz/bzip2-decode-opts (wire-a) (lim/make-codeclimits 67108865 0 0))
+                 "bzip2: invalid codec limits"))))
+
+;; Both CRCs, stream padding and whatever follows a complete member. The
+;; two-block case matters most here, since a stream CRC built without the
+;; rotation would still accept every single-block stream in this file.
+(def- checksums () -> bool
+  (let* ((a (wire-a)) (two (wire-two-blocks))
+         (unrotated (stream (cat (blk-a "0010") (blk-ab "1011")) (fxxor (crc-a) (crc-b))))
+         (second-bad (stream (cat (blk-a "0010")
+                                  (blk 0 0 0 (alpha-ab) 2 1 "0" (tables 2 4 2) "1011"))
+                             (combine (crc-a) (crc-b))))
+         (padded (cat "BZh9" (pack-ones (cat (blk-ab "1011") (bits (eos-magic) 48) (bits (crc-b) 32))))))
+    (and (reject "block CRC" (bz/bzip2-decode (stream (blk 0 0 0 (alpha-a) 2 1 "0" (tables 2 3 2) "0010") 0))
+                 "bzip2: block CRC mismatch")
+         (reject "block CRC low bit"
+                 (bz/bzip2-decode (stream (blk (fxxor (crc-a) 1) 0 0 (alpha-a) 2 1 "0" (tables 2 3 2) "0010")
+                                          (crc-a)))
+                 "bzip2: block CRC mismatch")
+         (reject "second block CRC" (bz/bzip2-decode second-bad) "bzip2: block CRC mismatch")
+         (reject "stream CRC" (bz/bzip2-decode (stream (blk-a "0010") 0)) "bzip2: stream CRC mismatch")
+         (reject "stream CRC without the rotation" (bz/bzip2-decode unrotated)
+                 "bzip2: stream CRC mismatch")
+         (expect "two blocks with the rotated CRC" (bz/bzip2-decode two) "AB")
+         (reject "nonzero stream padding" (bz/bzip2-decode padded) "bzip2: invalid stream padding")
+         (reject "one trailing byte" (bz/bzip2-decode (cat a "x")) "bzip2: invalid stream header")
+         (reject "trailing garbage member" (bz/bzip2-decode (cat a "BZhxzzzz"))
+                 "bzip2: invalid block-size digit")
+         (reject "trailing text" (bz/bzip2-decode (cat a "hello world"))
+                 "bzip2: invalid stream header")
+         (reject "trailing zero byte"
+                 (bz/bzip2-decode (cat a (bytes-byte 0))) "bzip2: invalid stream header")
+         (reject "second member truncated" (bz/bzip2-decode (cat a (sub a 0 12)))
+                 "bzip2: truncated block marker or CRC"))))
+
+;; Every proper prefix of a single member must fail, at byte granularity.
+(def- prefixes ((s str) (n i64)) -> bool
+  (or (fx= n (len s))
+      (and (res/err-p (bz/bzip2-decode (sub s 0 n))) (prefixes s (fx+ n 1)))))
+
+;; Concatenation has exactly one interior boundary. Prefixes ending there
+;; decode the first member, and every other proper prefix fails.
+(def- member-prefixes ((s str) (cut i64) (n i64)) -> bool
+  (or (fx= n (len s))
+      (and (if (fx= n cut) (equal (bz/bzip2-decode (sub s 0 n)) (res/Ok "A"))
+             (res/err-p (bz/bzip2-decode (sub s 0 n))))
+           (member-prefixes s cut (fx+ n 1)))))
+
+;; Flipping any single bit may produce another valid stream, but it can
+;; never raise or return more than the caller's cap.
+(def- bit-flips ((s str) (p i64)) -> bool
+  (if (fx= p (fxshl (len s) 3)) t
+    (and (match (bz/bzip2-decode-opts (flip-bit s p) (lim/make-codeclimits 1024 67108864 67108864))
+           ((res/Err _) t) ((res/Ok data) (fx<= (len data) 1024)))
+         (bit-flips s (fx+ p 1)))))
+
+;; Truncation and single-bit sweeps over crafted, reference and joined streams.
+(def- sweeps () -> bool
+  (let ((golden (hex (cat "425a6839314159265359b3541b8200000659800010400010003766d450200022234d1934c08534c8c4c4c4a7238803"
+                          "51685ba73da010cd5ca6afe2ee48a70a12166a837040"))))
+    (and (prefixes (wire-a) 0) (prefixes (wire-b) 0) (prefixes (wire-two-blocks) 0)
+         (prefixes (wire-all-alpha) 0) (prefixes golden 0)
+         (member-prefixes (cat (wire-a) (wire-b)) (len (wire-a)) 0)
+         (bit-flips (wire-a) 0) (bit-flips (wire-b) 0) (bit-flips golden 0))))
+
+;; Reference streams, encoder round trips at every level, a real multi-block
+;; level-1 stream and concatenated members.
+(def- valid () -> bool
+  (let* ((hello (hex (cat "425a6839314159265359b3541b8200000659800010400010003766d450200022234d1934c08534c8c4c4c4a7238803"
+                          "51685ba73da010cd5ca6afe2ee48a70a12166a837040")))
+         (runs (hex "425a68393141592653594126ba950000018401a00000800008200020aa6d4198ba83c5dc914e14241049aea540"))
+         (text (b/repeat-pattern "the quick brown fox jumps over the lazy dog 0123456789. " 5000))
+         (large (b/repeat-pattern "abcdefghij0123456789ABCDEFGHIJklmnopqrstuvwxyz!@#$%^&*()_+-=[]{};:,.<>?/" 180000))
+         (multi (ok "encode multi-block"
+                    (bz/bzip2-encode-opts large 1 (lim/default-limits)))))
+    (and (expect "reference text" (bz/bzip2-decode hello) "hello bzip2 malformed matrix\n")
+         (expect "reference runs" (bz/bzip2-decode runs) (b/repeat-byte 65 1000))
+         (expect "reference empty" (bz/bzip2-decode (hex "425a683917724538509000000000")) "")
+         (expect "level 1" (bz/bzip2-decode (ok "e1" (bz/bzip2-encode-opts text 1 (lim/default-limits)))) text)
+         (expect "level 5" (bz/bzip2-decode (ok "e5" (bz/bzip2-encode-opts text 5 (lim/default-limits)))) text)
+         (expect "level 9" (bz/bzip2-decode (ok "e9" (bz/bzip2-encode-opts text 9 (lim/default-limits)))) text)
+         (expect "multi-block level 1" (bz/bzip2-decode multi) large)
+         (expect "concatenated members" (bz/bzip2-decode (cat (wire-a) hello (wire-b)))
+                 "Ahello bzip2 malformed matrix\nB")
+         (reject "level 0 encode" (bz/bzip2-encode-opts text 0 (lim/default-limits))
+                 "bzip2: invalid block level")
+         (reject "level 10 encode" (bz/bzip2-encode-opts text 10 (lim/default-limits))
+                 "bzip2: invalid block level"))))
+
+;; Appends one oracle record (wire length, content digest, wire) to a batch.
+(def- oracle-one ((wire str) (plain str) (out !strbuf)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out (bytes-u32 (len wire))) (sha256 plain)) wire))
+
+;; Converts bytes to lowercase hex so the runner can read the batch from stdout.
+(def- to-hex ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (let ((digits "0123456789abcdef") (v (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! out (byte digits (fxshr v 4)))
+                           (byte digits (fxand v 15)))))))
+
+;; Exports the valid crafted, two-block, full-alphabet, concatenated and
+;; encoded streams for the reference bzip2 -dc in the runner.
+(def oracle-streams-hex () -> str
+  (let* ((large (b/repeat-pattern "abcdefghij0123456789ABCDEFGHIJklmnopqrstuvwxyz!@#$%^&*()_+-=[]{};:,.<>?/" 180000))
+         (multi (ok "encode oracle multi" (bz/bzip2-encode-opts large 1 (lim/default-limits))))
+         ((a !strbuf) (oracle-one (wire-a) "A" (strbuf-new 262144)))
+         ((c !strbuf) (oracle-one (wire-two-blocks) "AB" a))
+         ((d !strbuf) (oracle-one (wire-all-alpha) (bytes-byte 0) c))
+         ((e !strbuf) (oracle-one (cat (member "1" "" 0) (wire-a) (wire-b)) "AB" d))
+         (batch (strbuf-to-str (oracle-one multi large e))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Entry point: headers, markers, block fields, selectors, Huffman tables,
+;; payload caps, CRCs, truncation sweeps and the valid streams they guard.
+
+;; Appends one hostile stream (length + bytes) for reference bzip2 -dc rejection parity.
+(def- hostile-one ((wire str) (acc !strbuf)) -> !strbuf
+  (strbuf-push-str! (strbuf-push-u32! acc (len wire)) wire))
+
+;; Exports representative hostile streams (over-subscribed Huffman, nsel=16 run overflow,
+;; nsel=16 missing EOB, Huffman hole, truncated RLE count) so the runner confirms bzip2 -dc
+;; rejects every one of them with a clean non-zero exit code.
+(def oracle-hostile-hex () -> str
+  (let* (((a !strbuf) (hostile-one
+                        (stream (blk (crc-b) 0 0 (alpha-ab) 2 1 "0"
+                                     (rep (cat (bits 2 5) "11010000") 2) "1011")
+                                (crc-b))
+                        (strbuf-new 4096)))
+         ((b !strbuf) (hostile-one (stream (blk-a16 (cat (rep "01" 20) "10")) (crc-a)) a))
+         ((c !strbuf) (hostile-one (stream (blk-ab16 (rep "10" 800)) (crc-b)) b))
+         ((d !strbuf) (hostile-one (stream (blk-a16 (rep "11" 30)) (crc-a)) c))
+         (batch (strbuf-to-str (hostile-one (stream (blk-a "010010") (crc-a)) d))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+(def main () -> str
+  (if (and (headers) (markers) (block-headers) (selectors) (huffman) (payloads)
+           (checksums) (sweeps) (valid))
+    "BZIP2_MALFORMED_MATRIX_OK 106_NAMED_CASES ALL_TESTS_PASSED" "FAIL bzip2_malformed_matrix"))
