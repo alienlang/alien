@@ -56,6 +56,7 @@
            (hop (fxshr n 1))
            (hop-k (_cu/ilog2-i64 hop 0))
            (pfx (cat "stft" (str n)))
+           (scale (fc/kf32x4 (f64/ 1.0 (f64 n))))
            (regs (append (nfft/fft-const-regions pfx n)
                          (list (ir/make-region "win" (ir/EF32) n 16 (ir/KConst) "")
                                (ir/make-region "frame_in" (ir/EF32) n 16 (ir/KState) "stft")
@@ -77,38 +78,34 @@
                               (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))))))
            (synth-ola
              (list
-               ;; Synthesis window * IFFT output + overlap-add with saved tail `ola`.
+               ;; Scale the real IFFT output, apply the synthesis window and save the overlap tail.
                (ir/SFor "i" (fxshr hop 2)
                  (let ((ix (ir/IMulc 4 (ir/IVar "i")))
                        (hx (ir/IAdd (ir/IConst hop) (ir/IMulc 4 (ir/IVar "i")))))
                    (list
-                     (ir/SLet "y0" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "re" ix) (ir/XLoad v4 "win" ix)))
-                     (ir/SLet "y1" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "re" hx) (ir/XLoad v4 "win" hx)))
+                     (ir/SLet "z0" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "sp_re" ix) scale))
+                     (ir/SLet "z1" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "sp_re" hx) scale))
+                     (ir/SLet "y0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "z0") (ir/XLoad v4 "win" ix)))
+                     (ir/SLet "y1" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "z1") (ir/XLoad v4 "win" hx)))
                      (ir/SStore v4 "out_buf" ix (fc/safe-t v4 (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ola" ix) (ir/XVar "y0"))))
                      (ir/SStore v4 "ola" ix (fc/safe-t v4 (ir/XVar "y1"))))))
                (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
            (regs2 (append regs (list (ir/make-region "sp_re" (ir/EF32) n 16 (ir/KScratch) "stft")
                                      (ir/make-region "sp_im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
-           (blk-body2
+           (blk-body
              (append shift-load
                (append (nfft/emit-fft-perm-load-win n (cat pfx "_perm") "frame_in" "win" "re" "im")
                  (append (nfft/emit-fft-stages n nil fused "re" "im" (cat pfx "_tw"))
-                   (append
-                     (list
-                       (ir/SFor "i" (fxshr n 2)
-                         (let ((ix (ir/IMulc 4 (ir/IVar "i"))))
-                           (list (ir/SStore v4 "sp_re" ix (ir/XLoad v4 "re" ix))
-                                 (ir/SStore v4 "sp_im" ix (ir/XLoad v4 "im" ix))))))
-                     (append (nfft/emit-fft-perm-load-bufs n (cat pfx "_perm") "sp_re" "sp_im" "re" "im")
-                       (append (nfft/emit-fft-stages n t fused "re" "im" (cat pfx "_tw"))
-                         (append (nfft/emit-fft-scale n "re" "im") synth-ola))))))))
+                   ;; Gather directly into the inverse workspace, avoiding a spectrum copy.
+                   (append (nfft/emit-fft-perm-load-bufs n (cat pfx "_perm") "re" "im" "sp_re" "sp_im")
+                     (append (nfft/emit-fft-stages n t fused "sp_re" "sp_im" (cat pfx "_tw")) synth-ola))))))
            (fr-body (list
                       (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
                       (ir/SOut 0 (ir/XLoad f32 "out_buf" (ir/IMask hop-k (ir/IVar "ri"))))
                       (ir/SStore i32 "rd_idx" (ir/IConst 0)
                                  (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
                                            (ir/XInt i32 (fx- hop 1))))))
-           (st-blk (ir/make-step "stft" (ir/SKBlock hop) 1 0 blk-body2))
+           (st-blk (ir/make-step "stft" (ir/SKBlock hop) 1 0 blk-body))
            (st-fr (ir/make-step "stft" (ir/SKFrame) 0 1 fr-body))
            (kern (ir/make-kernel (cat "adsp_stft_" (str n)) hop 1 1 (list 48000) 6 8 4 fused 16777216
                                  regs2 (list st-blk st-fr))))
