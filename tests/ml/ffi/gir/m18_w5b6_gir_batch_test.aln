@@ -516,7 +516,7 @@
     (print "[PASS] Gate 1: all 9 converted emitters have 0 B raw PTX literals and <= 1,500 LOC")
     (sh/with-temp-dir "m18_w5b6_gir"
       (lambda ((dir str))
-        (let* ((r1 (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "sm90a") nil))
+        (let* ((r1 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "sm90a") nil))
                (r2 (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/hopper/emit_h100_b2_ptx.aln" "--emit-ptx" dir) nil)))
           (check! (cat "emit_ml_ptx --only sm90a: " (at r1 2)) (fx= (at r1 0) 0))
           (check! (cat "emit_h100_b2_ptx --emit-ptx: " (at r2 2)) (fx= (at r2 0) 0))

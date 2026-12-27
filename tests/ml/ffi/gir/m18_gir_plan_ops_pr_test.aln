@@ -60,7 +60,7 @@
          (code (strip-comments src))
          (loc (line-count src))
          (r (sh/exec-timeout 90 nil
-              (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" f "--check-only") ""))
+              (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--file" f "--check-only") ""))
          (cap-bad (contains-any code
                     (list "!io" "!fs" "!net" "!exec" "!ffi" "!try" "!actors" "!jit" "!dyn" "!trace" "extern-c")))
          (ptx-bad (contains-any code
@@ -77,7 +77,7 @@
   (let* ((f0 (audit-gir-file "ext/ml/kernels/emit_plan_ops_pr.aln"))
          (f1 (audit-gir-file "ext/ml/kernels/emit_plan_ops_pr_tbe.aln"))
          (r-po (sh/exec-timeout 90 nil
-                 (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib"
+                 (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                        "--file" "ext/ml/kernels/emit_plan_ops.aln" "--check-only") ""))
          (f2 (check (fx= (at r-po 0) 0) (cat "emit_plan_ops --caps none failed: " (at r-po 2))))
          (man (read-file "tools/scripts/ptx_retirement_manifest.sexp"))
@@ -197,7 +197,7 @@
 ;; Unquotes a Lisp string literal returned on stdout by alien --run, ignoring leading Built lines.
 (def- run-emit-str ((file str) (fn-name str)) -> str (!io !fs-ro !exec)
   (let* ((r (sh/exec-timeout 120 nil
-              (list "build/alien" "-O1" "--lib-dir" "lib" "--file" file "--run" fn-name) ""))
+              (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--file" file "--run" fn-name) ""))
          (rc (at r 0))
          (out (at r 1)))
     (if (not (fx= rc 0))

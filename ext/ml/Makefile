@@ -26,7 +26,7 @@ test-bmm-ex: cpu-leaves
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] BMM_EX mock CUDA requires Linux\n'; exit 0; fi; \
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] BMM_EX: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib --lib-dir kernels kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
@@ -65,7 +65,7 @@ test-pinned-async-lt: cpu-leaves
 	if [ "$$(uname -s)" != Linux ]; then printf '[SKIP] pinned-async-lt mock CUDA requires Linux\n'; exit 0; fi; \
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] pinned-async-lt: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib --lib-dir kernels kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcublas_fs; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
@@ -94,7 +94,7 @@ test-sm90a-wgmma: cpu-leaves
 	if [ ! -x "$(ALIEN)" ] || [ ! -x "$(ALIEN_RUN)" ]; then printf '[SKIP] sm90a-wgmma: %s/%s not found (build alien first)\n' '$(ALIEN)' '$(ALIEN_RUN)'; exit 0; fi; \
 	d=$$(cd -P -- "$$(mktemp -d)" && pwd -P); trap 'rm -rf -- "$$d"' EXIT; \
 	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib hopper/emit_hopper_soc_ptx.aln --emit-c "$$d/rt_cuda_hopper_soc_ptx.c"; \
-	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/emit_ml_ptx.aln --out-dir "$$d"; \
+	TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib --lib-dir kernels kernels/emit_ml_ptx.aln --out-dir "$$d"; \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --with-hsoc; \
 	w2f=$$(TMPDIR="$$d" "$(ALIEN_RUN)" --lib-dir ../../lib kernels/build_fs_leaf_obj.aln --batch-w2 w2 --repo-root ../.. --out-dir "$$d" --alien "$(ALIEN)" --verifier "$(ALIEN_IR_VERIFY)"); \
 	"$(ALIEN_RUN)" --lib-dir ../../lib build_rt_lib_leaves.aln --repo ../.. --alien "$(ALIEN)" --out-dir "$$d" --leaf mock_libcuda_fs; \

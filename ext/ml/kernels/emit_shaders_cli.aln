@@ -3,7 +3,7 @@
 ;;; Writes the same bytes as emit_ml_ptx.aln for the two shader selectors without importing any CUDA PTX emitter,
 ;;; so the Vulkan suites, the Makefile shader header rules and the macOS Metal CI step compile 7 modules.
 ;;; Usage:
-;;;   alien-run --lib-dir lib ext/ml/kernels/emit_shaders_cli.aln --out-dir DIR [--only vulkan-spirv|metal-msl|shaders]
+;;;   alien-run --lib-dir lib --lib-dir ext/ml/kernels ext/ml/kernels/emit_shaders_cli.aln --out-dir DIR [--only vulkan-spirv|metal-msl|shaders]
 
 (import emit_vulkan_spirv :as vkspv)
 (import emit_metal_msl :as msl)

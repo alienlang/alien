@@ -110,7 +110,7 @@
                      (and (s/contains hdr "rt_cuda_gemm_sym_ptx.h")
                           (not (s/contains hdr "static const char rt_sym_gemm_ptx[]")))))
          (r (sh/exec-env (list (cons "TMPDIR" dir))
-                         (list "./build/alien-run" "--lib-dir" "lib"
+                         (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" dir "--only" "sym") ""))
          (_ok (check (cat "emit_ml_ptx.aln --only sym: " (at r 2)) (fx= 0 (at r 0))))
          (gen (read-file (sh/path-join dir "rt_cuda_gemm_sym_ptx.h")))

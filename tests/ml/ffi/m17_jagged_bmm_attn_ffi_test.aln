@@ -71,7 +71,7 @@
              (ok-ptx (if has-ptx
                        t
                        (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
-                                             (list arun "--lib-dir" lib-dir emit-aln "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
+                                             (list arun "--lib-dir" lib-dir "--lib-dir" (sh/path-join root "ext/ml/kernels") emit-aln "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
                          (if (fx= (at r 0) 0)
                            t
                            (progn (print-err (cat "[FAIL] emit jagged-bmm-attn PTX: " (at r 2))) nil)))))

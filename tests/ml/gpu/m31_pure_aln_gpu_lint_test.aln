@@ -1442,6 +1442,29 @@
              (write-file (cat td "/" (car deps)) (read-file (mp/locate "." (car deps))))
              (stage-lib-inputs! td (cdr deps)))))
 
+;; Daemon cache key of fixture checkout td after writing txt to its file rel.
+(def- key-after ((td str) (rel str) (txt str)) -> str (!fs !fs-ro !exec !try)
+  (sh/write-atomic (cat td "/" rel) txt 420)
+  (rb/compute-rt-src-hash td (cat td "/ext/ml") nil t nil nil))
+
+;; Verifies kernel sources in topic folders are part of the daemon cache key, and that a folder without a marker is an error.
+(def- check-kernel-topic-keys! ((td str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((k "ext/ml/kernels") (_d (sh/mkdir-p (cat td "/" k "/emit_t_mods")))
+         (h0 (key-after td (cat k "/TOPIC-FOLDERS") "alien-topic-folders 1\n"))
+         (h1 (key-after td (cat k "/emit_t_mods/emit_a.aln") ";; v1\n"))
+         (h2 (key-after td (cat k "/emit_t_mods/emit_a.aln") ";; v2\n"))
+         (h3 (key-after td (cat k "/emit_t_mods/leaf_b.als") ";; v1\n"))
+         (h4 (key-after td (cat k "/emit_t_mods/leaf_b.als") ";; v2\n"))
+         (h5 (key-after td (cat k "/emit_t_mods/notes.txt") "not a source\n"))
+         (_u (sys-unlink (cat td "/" k "/TOPIC-FOLDERS")))
+         (bare (res/from-try (xa-try (lambda () (rb/compute-rt-src-hash td (cat td "/ext/ml") nil t nil nil)))))
+         (_r (sh/rm-rf (cat td "/" k "/emit_t_mods"))))
+    (check! "daemon cache key covers .aln and .als kernels in topic folders"
+            (not (or (equal h0 h1) (equal h1 h2) (equal h2 h3) (equal h3 h4))))
+    (check! "daemon cache key ignores other files in topic folders" (equal h4 h5))
+    (check! "a kernel topic folder without a marker is an error"
+            (match bare ((res/Err e) (s/contains (str e) "without a TOPIC-FOLDERS marker")) (_ nil)))))
+
 ;; Verifies a change to the SM100 emitter invalidates the daemon's generated PTX cache, and a missing input is an error.
 (def- test-ptx-cache-invalidation! () -> bool (!fs !fs-ro !exec !try)
   (let* ((td (sh/mktemp-dir "alien_rb_hash_"))
@@ -1453,6 +1476,7 @@
          (h1 (rb/compute-rt-src-hash td ml nil t nil nil))
          (_w3 (sh/write-atomic emitter ";; v2\n" 420))
          (h2 (rb/compute-rt-src-hash td ml nil t nil nil))
+         (_k (check-kernel-topic-keys! td))
          (_u (sys-unlink (cat ld "/ml/num.aln")))
          (gone (res/from-try (xa-try (lambda () (rb/compute-rt-src-hash td ml nil t nil nil)))))
          (_rm (sh/rm-rf td)))

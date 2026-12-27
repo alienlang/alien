@@ -352,7 +352,7 @@
 ;; The generated MXFP4 overlay, emitted fresh. The PTX left rt_cuda_mxfp4.h in 69038b4dbe.
 (def- mxfp4-overlay! () -> str (!io !fs !fs-ro !exec !try)
   (let* ((dir (sh/mktemp-dir "m11-mxfp4"))
-         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                "--out-dir" dir "--only" "mxfp4") ""))
          (_ok (check! (cat "emit mxfp4 overlay: " (at r 2)) (fx= (at r 0) 0)))
          (hdr (read-file (sh/path-join dir "rt_cuda_mxfp4_ptx.h"))))

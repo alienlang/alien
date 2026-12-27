@@ -837,7 +837,7 @@
          (ok-ptx (and ok-leaves
                       (or (fx> (len env-ptx) 0)
                           (ch/run-step! "emit Pure-Alien PTX overlay headers"
-                                        (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                        (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                               "--out-dir" tmp "--only" "ptx")))))
          (ok-mock-fs (and ok-ptx
                           (ch/run-step! "build mock_libcuda_fs.o"

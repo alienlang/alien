@@ -142,7 +142,7 @@
                                                          (sh/path-join ptx-dir "rt_cuda_hopper_soc_ptx.c")) "")))
                               (if (fx= (at r1 0) 0) t (progn (print-err (cat "[FAIL] emit Hopper SoC PTX: " (at r1 2))) nil)))
                             (let ((r2 (sh/exec-env (list (cons "TMPDIR" tmp))
-                                                   (list arun "--lib-dir" lib-dir emit-ml "--out-dir" ptx-dir "--only" "sm90a") "")))
+                                                   (list arun "--lib-dir" lib-dir "--lib-dir" (sh/path-join root "ext/ml/kernels") emit-ml "--out-dir" ptx-dir "--only" "sm90a") "")))
                               (if (fx= (at r2 0) 0) t (progn (print-err (cat "[FAIL] emit sm90a PTX: " (at r2 2))) nil))))))
              (shim-c (sh/path-join tmp "hsoc_abi.c"))
              (shim-o (sh/path-join tmp "hsoc_abi.o"))

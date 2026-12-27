@@ -5,6 +5,7 @@
 ;;; ABI table against rt_vulkan_ops.h, strict gcc/clang/UBSan/ASan/Valgrind/AArch64/NDK builds, spirv-val,
 ;;; live GPU.
 
+(import devtools.mod_path :as mp)
 (import fs_safe :as fs_safe)
 (import sh :as sh)
 (import str :as s)
@@ -22,6 +23,10 @@
   (if (fx< (string-find haystack needle 0) 0)
     t
     (error (cat "Forbidden marker in " label ": " needle))))
+
+;; File of kernel module name, wherever its topic folder is. Raises when there is none.
+(def- kernel-file ((name str)) -> str !fs-ro
+  (or (mp/module-file "ext/ml/kernels" name) (error (cat "no kernel module " name))))
 
 ;; Statically audits the loader, ABI subset, SPIR-V emitter, C boundary and Pure-Alien driver for the
 ;; zero-dependency contract.
@@ -46,9 +51,9 @@
       (list "0x07230203u" "0x00010000u" "SpvOpCapability" "SpvExecModelGLCompute" "SpvExecModeLocalSize"
         "SpvSCStorageBuffer" "SpvSCPushConstant" "rt_spv_verify_layout"
         "rt_spv_verify_flow" "rt_spv_verify_interface" "section order violation (spec 2.4)"))
-    (expect-contains! "emit_vulkan_spirv_core.aln" (read-file "ext/ml/kernels/emit_vulkan_spirv_core.aln")
+    (expect-contains! "emit_vulkan_spirv_core.aln" (read-file (kernel-file "emit_vulkan_spirv_core"))
       "SPV_KHR_storage_buffer_storage_class")
-    (expect-contains! "emit_vulkan_spirv.aln" (read-file "ext/ml/kernels/emit_vulkan_spirv.aln")
+    (expect-contains! "emit_vulkan_spirv.aln" (read-file (kernel-file "emit_vulkan_spirv"))
       "(c/spv-cf-bits (cdr rif) 528482304)")
     (expect-all! "m13_vulkan_driver.c" shim
       (list "offsetof(RtVulkanInfo, live_bytes) == 424" "_Static_assert(offsetof(RtVulkanCopy3D, src_off) == 16"
@@ -92,7 +97,7 @@
          (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
                    ((not (null (sh/which "alien-ir-verify"))) (str (sh/which "alien-ir-verify")))
                    (t "alien-ir-verify"))))
-    (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_shaders_cli.aln"
+    (checked! timer "120" (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_shaders_cli.aln"
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))
     (checked! timer "120" (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                 "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln"

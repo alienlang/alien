@@ -91,7 +91,7 @@
 
 ;; Emits one --only target into tmpdir via build/alien-run and returns the generated header text.
 (def- emit-and-read! ((tmpdir str) (only str) (fname str)) -> str (!io !fs-ro !exec !try)
-  (let* ((res (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
+  (let* ((res (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels"
                                  "ext/ml/kernels/emit_ml_ptx.aln"
                                  "--out-dir" tmpdir "--only" only) ""))
          (rc (at res 0)))

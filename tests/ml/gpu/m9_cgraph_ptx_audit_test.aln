@@ -890,7 +890,7 @@
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (pdir (sh/realpath tmpdir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
+                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (assert-true (cat "emit PTX overlays: " (at ov 2)) (fx= (at ov 0) 0)))
          (c-path (sh/path-join pdir "dump_ptx.c"))
          (bin (sh/path-join pdir "dump_ptx"))

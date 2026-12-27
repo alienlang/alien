@@ -273,7 +273,7 @@
                          (lambda ()
                            (let* ((lib-dir (sh/path-join repo-root "lib"))
                                   (res (sh/exec-env (list (cons "TMPDIR" td))
-                                                    (list (str ar) "--lib-dir" lib-dir emit-script
+                                                    (list (str ar) "--lib-dir" lib-dir "--lib-dir" (sh/dirname emit-script) emit-script
                                                           "--out-dir" td) "")))
                              (if (not (fx= (at res 0) 0))
                                (error (cat "emit_ml_ptx.aln failed: " (at res 2)))

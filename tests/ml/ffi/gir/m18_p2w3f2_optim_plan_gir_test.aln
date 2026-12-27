@@ -108,7 +108,7 @@
          (loc (line-count src))
          (mfn (max-fn-loc src))
          (r (sh/exec-timeout 90 nil
-              (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" f "--check-only") ""))
+              (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--file" f "--check-only") ""))
          (cap-bad (contains-any code
                     (list "!io" "!fs" "!net" "!exec" "!ffi" "!try" "!actors" "!jit" "!dyn" "!trace" "extern-c")))
          (ptx-bad (contains-any code
@@ -809,13 +809,13 @@
          (_ (sh/mkdir-p d1))
          (_ (sh/mkdir-p d2))
          (r1 (sh/exec-timeout 180 nil
-               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                      "--out-dir" d1 "--only" "cuda-optim") ""))
          (r2 (sh/exec-timeout 180 nil
-               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                      "--out-dir" d2 "--only" "cuda-optim") ""))
          (r3 (sh/exec-timeout 180 nil
-               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                      "--out-dir" d1 "--only" "plan-ops") ""))
          (f-em (fx+ (check (fx= (at r1 0) 0) (cat "emit cuda-optim #1 failed: " (at r1 2)))
                     (fx+ (check (fx= (at r2 0) 0) (cat "emit cuda-optim #2 failed: " (at r2 2)))

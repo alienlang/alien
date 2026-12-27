@@ -164,7 +164,7 @@
              (ok-ptx (if has-ptx
                        t
                        (let ((r (sh/exec-env (list (cons "TMPDIR" tmp))
-                                             (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                             (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                    "--out-dir" ptx-dir "--only" "jagged-bmm-attn") "")))
                          (if (fx= (at r 0) 0)
                            t

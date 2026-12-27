@@ -337,10 +337,10 @@
 ;; Runs Gate 1 and returns the 4 single-entry PTX modules (launch order).
 (def- gate-emit! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec !net !try)
   (let* ((_c (run-ok! "emit_plan_ops_multi --caps none"
-                      (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" "ext/ml/kernels/emit_plan_ops_multi.aln")))
+                      (list "build/alien" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only" "--file" "ext/ml/kernels/emit_plan_ops_multi.aln")))
          (_p (run-ok! "check-pure-aln-gpu --check" (list (alien-run) "--lib-dir" "lib" "tools/scripts/check-pure-aln-gpu.aln" "--check")))
          (pd (sh/realpath tmp))
-         (r (sh/exec-env (list (cons "TMPDIR" pd)) (list (alien-run) "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pd "--only" "plan-ops") ""))
+         (r (sh/exec-env (list (cons "TMPDIR" pd)) (list (alien-run) "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pd "--only" "plan-ops") ""))
          (_r (check! (cat "emit_ml_ptx --only plan-ops: " (at r 2)) (fx= (at r 0) 0)))
          (ptx (extract-plan-ops-ptx (read-file (sh/path-join pd "rt_cuda_plan_ops_ptx.h"))))
          (_n (check! "17 RT_CUDA_PLAN_OPS_PTX entries" (fx= (count-sub ptx ".visible .entry ") 17)))

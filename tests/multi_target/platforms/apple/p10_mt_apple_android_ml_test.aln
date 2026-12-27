@@ -68,6 +68,10 @@
                                              "#include <shaderc" "#include <glslang" "-lvulkan\n"))))
       (if (fx> (len hit) 0) (cat (car fs) ": " hit) (p10-forbidden-hit (cdr fs))))))
 
+;; File of module name in ext/ml/kernels, else in lib/, wherever its topic folder is. Raises when there is none.
+(def- p10-module-file ((name str)) -> str !fs-ro
+  (or (mp/module-file "ext/ml/kernels" name) (mp/module-file "lib" name) (error (cat "no module " name))))
+
 ;; Static audit of the kernel registry, host API, job dispatch and daemon wiring of the three new kernels.
 (def- p10-audit-sources ((st any)) -> any (!io !fs-ro !try)
   (let* ((spv (read-file "ext/ml/rt_vulkan_spirv.h"))
@@ -80,7 +84,7 @@
          (bad (p10-forbidden-hit (p10-vk-files)))
          (s0 (p10-check st "Vulkan sources: zero Vulkan SDK / NDK / shaderc / glslang headers, no -lvulkan"
                (fx= (len bad) 0) bad))
-         (spv-aln (read-file "ext/ml/kernels/emit_vulkan_spirv.aln"))
+         (spv-aln (read-file (p10-module-file "emit_vulkan_spirv")))
          (need-spv (list "#define RT_SPV_KERNEL_COUNT 15" "\"alien_vk_embed_f32\"" "\"alien_vk_q4_g32_gemv\""
                          "\"alien_vk_sdpa_f32\""))
          (need-spv-aln (list "body-embed" "body-q4" "body-sdpa"))
@@ -152,15 +156,13 @@
           (t acc))))))
 
 ;; First module outside p10-shader-modules reachable from todo, or "" when there is none. Resolves
-;; beside the CLI before lib/, as alien-run does; an unreadable source raises.
+;; in the kernel library root before lib/, as alien-run does for the CLI; a missing or unreadable source raises.
 (def- p10-foreign-import ((todo (list str)) (seen (list str))) -> str (!fs-ro !try)
   (cond
     ((null todo) "")
     ((member (car todo) seen) (p10-foreign-import (cdr todo) seen))
     ((not (member (car todo) (p10-shader-modules))) (car todo))
-    (t (let* ((k (cat "ext/ml/kernels/" (car todo) ".aln"))
-              (p (if (sh/file-p k) k (mp/locate "." (cat "lib/" (car todo) ".aln")))))
-         (p10-foreign-import (p10-imports (parse-lisp (read-file p)) (cdr todo)) (cons (car todo) seen))))))
+    (t (p10-foreign-import (p10-imports (parse-lisp (read-file (p10-module-file (car todo)))) (cdr todo)) (cons (car todo) seen)))))
 
 ;; First overlay selector in sels for which ml.runtime_build does not pick emitter script want, or "" when none.
 ;; In the empty root tmp the emission stops at the missing script and names it.
@@ -195,7 +197,7 @@
              (ar (cond ((sh/file-p "build/alien-run") "build/alien-run")
                        ((fx> (len (which-or-empty "alien-run")) 0) (which-or-empty "alien-run"))
                        (t "alien-run")))
-             (gr (p10-run (list ar "--lib-dir" "lib" (p10-shader-cli)
+             (gr (p10-run (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" (p10-shader-cli)
                                 "--out-dir" gen-dir "--only" "vulkan-spirv"))))
         (if (fx= (nth 0 gr) 0) "" (cat (nth 1 gr) (nth 2 gr)))))))
 

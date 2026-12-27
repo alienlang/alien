@@ -329,7 +329,7 @@
     (let* ((f (car files))
            (raw (sh/read-file-or f ""))
            (src (strip-aln-comments-loop raw 0 (len raw) nil nil (strbuf-new (len raw))))
-           (r (sh/exec-cmd (list alien "--lib-dir" "lib" "--caps" "none" "--check-only" "--file" f) "")))
+           (r (sh/exec-cmd (list alien "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--caps" "none" "--check-only" "--file" f) "")))
       (check! (cat "--caps none check-only failed on " f ": " (at r 2)) (fx= (at r 0) 0))
       (check! (cat "raw .visible .entry found in " f) (not (has? src ".visible .entry")))
       (check! (cat "raw .func found in " f) (not (has? src ".func ")))
@@ -665,9 +665,9 @@
 ;; Runs all 4 Wave 5B-1 verification gates inside isolated temporary directory td.
 (def- run-all-gates ((alien str) (arun str) (td str)) -> bool (!io !fs !fs-ro !exec !try)
   (test-purity-and-zero-raw-ptx alien)
-  (let* ((r-fp8 (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+  (let* ((r-fp8 (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                    "--out-dir" td "--only" "fp8") ""))
-         (r-lora (sh/exec-cmd (list arun "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+         (r-lora (sh/exec-cmd (list arun "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" td "--only" "lora") "")))
     (check! (cat "emit_ml_ptx --only fp8 failed: " (at r-fp8 2)) (fx= (at r-fp8 0) 0))
     (check! (cat "emit_ml_ptx --only lora failed: " (at r-lora 2)) (fx= (at r-lora 0) 0))

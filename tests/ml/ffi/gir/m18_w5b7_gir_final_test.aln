@@ -766,13 +766,13 @@
       (lambda ((tmp str))
         (let* ((d1 (sh/path-join tmp "d1"))
                (d2 (sh/path-join tmp "d2"))
-               (r1a (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (r1a (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                        "--out-dir" d1 "--only" "dist-oneshot") nil))
-               (r1b (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (r1b (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                        "--out-dir" d2 "--only" "dist-oneshot") nil))
-               (r2a (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (r2a (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                        "--out-dir" d1 "--only" "sm90a") nil))
-               (r2b (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+               (r2b (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                        "--out-dir" d2 "--only" "sm90a") nil))
                (r3a (sh/exec-cmd (list alien-run "--lib-dir" "lib" "ext/ml/hopper/emit_hopper_soc_ptx.aln"
                                        "--emit-ptx" d1) nil))

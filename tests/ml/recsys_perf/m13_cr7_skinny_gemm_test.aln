@@ -139,7 +139,7 @@
 ;; Emits rt_cuda_skinny_gemm_ptx.h into out-dir via Pure-Alien GIR emitter and returns its text.
 (def- emit-skinny-overlay! ((out-dir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((ar (find-alien-run))
-         (res (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+         (res (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                  "--out-dir" out-dir "--only" "skinny-gemm") "")))
     (check (cat "emit_ml_ptx skinny-gemm exit 0: " (at res 1) (at res 2)) (fx= (at res 0) 0))
     (sh/read-file-or (cat out-dir "/rt_cuda_skinny_gemm_ptx.h") "")))

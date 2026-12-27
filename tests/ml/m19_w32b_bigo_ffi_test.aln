@@ -653,7 +653,7 @@
                               (if (fx> (len env-ptx) 0)
                                 t
                                 (ch/run-step! "emit Pure-Alien PTX overlay headers"
-                                              (list alien-run "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                              (list alien-run "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                                     "--out-dir" tmp "--only" "ptx")))))
                  (mock-so (sh/path-join tmp "mock_libcuda.so"))
                  (sh-flag (if (equal (ch/host-target) "aarch64-apple-darwin") "-dynamiclib" "-shared"))
