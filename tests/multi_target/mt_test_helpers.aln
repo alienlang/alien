@@ -256,15 +256,15 @@
                     (t (sh/which path)))))
         (or exe (first-exe (cdr paths))))))
 
-  ;; Paths of the mingw import libraries lib<name>.a, or nil when gcc is "" or does not know one of them (gcc then echoes
-  ;; the bare file name).
-  (def mingw-import-libs ((gcc str) (names (list str)) (acc (list str))) -> (list str) !exec
+  ;; Paths of the mingw import libraries lib<name>.a, or nil when gcc is "", fails, or does not print an existing file for
+  ;; one of them (gcc echoes the bare file name of a library that it does not know).
+  (def mingw-import-libs ((gcc str) (names (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
     (cond
       ((equal gcc "") nil)
       ((null names) (reverse acc))
       (t
-       (let ((p (s/trim (at (sh/exec-cmd (list gcc (cat "-print-file-name=lib" (car names) ".a")) "") 1))))
-         (if (s/contains p "/") (mingw-import-libs gcc (cdr names) (cons p acc)) nil)))))
+       (let* ((r (sh/exec-cmd (list gcc (cat "-print-file-name=lib" (car names) ".a")) "")) (p (s/trim (at r 1))))
+         (if (and (fx= (at r 0) 0) (s/contains p "/") (sh/file-p p)) (mingw-import-libs gcc (cdr names) (cons p acc)) nil)))))
 
   ;; Run exe under Wine ($WINEPREFIX, else a prefix below scratch) for at most 120 s; (rc out err) without carriage returns.
   (def wine-run ((wine str) (scratch str) (exe str)) -> (list any) !exec
