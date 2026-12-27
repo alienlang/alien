@@ -1,0 +1,294 @@
+;;; Cookies, routes, conditional requests, content codings, signatures and rate limits for
+;;; win64_http_wire_codec_parity_test.aln. Times are arguments, so that no clock is read.
+
+(import http.http1 :as http)
+(import browser.net_cache :as jar)
+(import browser.sec_url :as url)
+(import uri :as uri)
+(import uri_checked :as checked)
+(import webauth :as wa)
+(import web.cache_core :as cache)
+(import web.html_escape :as esc)
+(import web.http_cond :as hc)
+(import web.ratelimit_core :as rate)
+(import web.router :as rt)
+(import web.types :as wt)
+(import web.webhook_core :as hook)
+(import result :as res)
+(import wire_show :as w)
+
+;; ---- Cookies ----
+
+;; Address of a request.
+(def- address ((s str)) -> url/SafeUrl (w/must (url/sec-url-parse s (url/url-dev-policy))))
+
+;; Offer each Set-Cookie field to a jar at second 10, and show the Cookie field that the jar then sends, or its error.
+(def- offers ((j jar/CookieJar) (u url/SafeUrl) (fields (list str))) -> str
+  (if (null fields)
+    ""
+    (match (jar/cookie-jar-set-header-at j (url/safeurl-origin u) u (car fields) 10000)
+      ((res/Err e) (cat (w/line (cat "set " (w/show (car fields))) (res/Err e)) (offers j u (cdr fields))))
+      ((res/Ok next)
+       (cat (w/line (cat "set " (w/show (car fields))) (jar/cookie-jar-build-header-at next (url/safeurl-origin u) u 10000))
+            (offers next u (cdr fields)))))))
+
+;; Attributes in any case and order, expiry, prefixes that demand attributes, and fields that a jar must refuse.
+(def- set-cookies () -> (list str)
+  (list "SID=31d4d96e407aad42; Path=/; Secure; HttpOnly" "lang=en-US; path=/; MAX-AGE=5" "a = b c ;sameSite=Lax"
+        "deep=1; Path=/docs/" "SID=; Max-Age=0" "x=1; Max-Age=-1" "y=1; Domain=evil.test" "z=1; Domain=WWW.example.com"
+        "__Host-id=1; Secure; Path=/" "__Host-id=2; Secure; Path=/docs" "__Secure-id=1" "=nameless" "novalue" "eq=a=b=="
+        "b\r\nSet-Cookie: c=1" "tab=\ta" "e=1; Expires=Wed, 09 Jun 2027 10:18:14 GMT" "q=\"1\""))
+
+;; The Cookie examples of RFC 6265 Section 3.1, and a jar with expiry, another path and a page of another site.
+(def- cookies () -> str
+  (let* ((u (address "https://www.example.com/docs/a")) (o (url/safeurl-origin u))
+         (j (w/must (jar/cookie-jar-set-header-at (jar/cookie-jar-new) o u "lang=en-US; Path=/docs; Max-Age=5" 10000)))
+         (sent (lambda ((at str) (now i64)) -> str (jar/cookie-jar-build-header-at j o (address at) now)))
+         (refused (lambda ((field str)) -> bool (res/err-p (jar/cookie-jar-set-header-at (jar/cookie-jar-new) o u field 10000))))
+         (plain (address "http://a.test/")))
+    (cat (w/check "cookies" (http/http-parse-cookies "SID=31d4d96e407aad42; lang=en-US")
+           (res/Ok (list (cons "SID" "31d4d96e407aad42") (cons "lang" "en-US"))))
+         (w/edits "cookies" "a=1; b=\"c\"; d=" (lambda ((s str)) -> str (w/show (http/http-parse-cookies s))))
+         (offers (jar/cookie-jar-new) u (set-cookies))
+         (w/check "cookie sent" (list (funcall sent "https://www.example.com/docs/b" 14999)
+                                      (funcall sent "https://www.example.com/docs/b" 15000)
+                                      (funcall sent "https://www.example.com/docsx" 11000)
+                                      (funcall sent "https://www.example.com/docs" 11000)
+                                      (jar/cookie-jar-build-header-at j (url/safeurl-origin (address "https://b.test/")) u 11000))
+           (list "lang=en-US" "" "" "lang=en-US" ""))
+         (w/check "cookies refused" (list (funcall refused "y=1; Domain=evil.test")
+                                          (funcall refused "__Host-id=2; Secure; Path=/docs")
+                                          (funcall refused "__Secure-id=1") (funcall refused "a=1\r\nSet-Cookie: b=1"))
+           (list t t t t))
+         (w/check "Secure cookie refused on HTTP"
+           (res/err-p (jar/cookie-jar-set-header-at (jar/cookie-jar-new) (url/safeurl-origin plain) plain "s=1; Secure" 0)) t)
+         (w/edits "set cookie" "id=1; Path=/docs; Secure; Max-Age=9"
+           (lambda ((s str)) -> str
+             (match (jar/cookie-jar-set-header-at (jar/cookie-jar-new) o u s 10000)
+               ((res/Ok next) (w/show (jar/cookie-jar-build-header-at next o u 10000)))
+               ((res/Err e) (cat "Err " e))))))))
+
+;; ---- Routes and fields ----
+
+;; Routes that overlap: fixed text wins over a typed name, and that wins over the rest of a path.
+(def- router () -> rt/Router
+  (match (rt/router-build (list (rt/make-routespec "GET" "/item/new" 1) (rt/make-routespec "GET" "/item/:id<i64>" 2)
+                                (rt/make-routespec "GET" "/item/*rest" 3) (rt/make-routespec "POST" "/item/:name/tag/:tag" 4)
+                                (rt/make-routespec "DELETE" "/item/:id<i64>" 5)))
+         ((res/Ok r) r) ((res/Err e) (error (wt/web-err-msg e)))))
+
+;; Outcome of a request.
+(def- route ((r rt/Router) (method str) (path str)) -> (list any)
+  (match (rt/router-match-with-head r method path)
+    ((rt/RouteHit m) (list (rt/routematch-id m) (rt/routematch-params m)))
+    ((rt/RouteNotFound) (list 404))
+    ((rt/RouteMethodNotAllowed allow) (list 405 allow))))
+
+;; Routes, and tables that a router must refuse.
+(def- routes () -> str
+  (let ((r (router))
+        (refused (lambda ((a str) (b str)) -> str
+                   (match (rt/router-build (list (rt/make-routespec "GET" a 1) (rt/make-routespec "GET" b 2)))
+                     ((res/Ok _) "accepted")
+                     ((res/Err e) (wt/web-err-msg e))))))
+    (cat (w/check "routes" (list (route r "GET" "/item/new") (route r "HEAD" "/item/42") (route r "GET" "/item/a/b")
+                                 (route r "POST" "/item/x/tag/y") (route r "GET" "/other"))
+           (list (list 1 #()) (list 2 (vec (cons "id" "42"))) (list 3 (vec (cons "rest" "a/b")))
+                 (list 4 (vec (cons "name" "x") (cons "tag" "y"))) (list 404)))
+         (w/line "wrong methods" (list (route r "PUT" "/item/42") (route r "TRACE" "/item/new") (route r "DELETE" "/item/x")))
+         (w/line "large numbers" (list (route r "GET" "/item/1152921504606846975") (route r "GET" "/item/9223372036854775808")))
+         (w/edits "route" "/item/42/tag/%20" (lambda ((s str)) -> str (cat (w/show (route r "GET" s)) (w/show (route r "POST" s)))))
+         (w/line "refused tables" (list (funcall refused "/a" "/a") (funcall refused "/:x" "/:y") (funcall refused "/*a/b" "/c")
+                                        (funcall refused "/:id<f64>" "/c") (funcall refused "a" "/c"))))))
+
+;; For each byte from b on, whether it may be in a field name, in a field value, and in the name and value of a field that
+;; the standard parser reads: one digit of a bit for each.
+(def- byte-classes ((b i64)) -> str
+  (if (fx> b 255)
+    ""
+    (let ((s (cat "a" (bytes-byte b) "b")) (bit (lambda ((ok bool) (v i64)) -> i64 (if ok v 0))))
+      (cat (str (fx+ (fx+ (funcall bit (wt/valid-header-name-p s) 1) (funcall bit (wt/valid-header-val-p s) 2))
+                     (fx+ (funcall bit (http/http-token? s) 4) (funcall bit (http/http-field-value? s) 8))))
+           (if (fx= (fxand b 15) 15) "\n " " ") (byte-classes (fx+ b 1))))))
+
+;; Status lines, address checks and escaped text. The text has every special character at a different distance from its start.
+(def- fields () -> str
+  (let ((text "<a href=\"x\">0123456789 & 0123456789'0123456789012345678901234567890123456789<b>&amp;</b>"))
+    (cat (w/note "byte classes" (byte-classes 0))
+         (w/line "reasons" (list (wt/http-status-reason 200) (wt/http-status-reason 418) (wt/http-status-reason 421)
+                                 (wt/http-status-reason 599)))
+         (w/check "escape" (list (esc/html-escape-text "<a&b>") (esc/html-escape-attr "\"'"))
+           (list "&lt;a&amp;b&gt;" "&quot;&#x27;"))
+         (w/cuts "escape" text (lambda ((s str)) -> str (w/show (list (esc/html-escape-text s) (esc/html-escape-attr s)))))
+         (w/line "links" (list (esc/html-safe-url "https://a.test/?q=<&>") (esc/html-safe-url "JaVaScRiPt:alert(1)")
+                               (esc/html-safe-url "java\nscript:x") (esc/html-safe-url "//evil.test") (esc/html-safe-url "/a?b#c")
+                               (esc/html-safe-url "\\\\server\\share")))
+         (w/edits "authority" "[2001:db8::1]:8080" (lambda ((s str)) -> str (w/show (hc/valid-http-authority-p s 64)))))))
+
+;; ---- Conditional requests and codings ----
+
+;; Tag of a field value.
+(def- tag ((s str)) -> hc/EtagTag (or (hc/etag-parse s) (error (cat "no tag: " s))))
+
+;; Weak and strong comparison of RFC 9110 Section 8.8.3.2, If-None-Match, ranges, and the coding that a client prefers.
+(def- conditional () -> str
+  (let ((same (lambda ((a str) (b str)) -> (list bool)
+                (list (hc/etag-strong-eq (tag a) (tag b)) (hc/etag-weak-eq (tag a) (tag b)))))
+        (coding (lambda ((s str)) -> str
+                  (hc/coding-token (hc/ae-negotiate (hc/ae-parse (list s)) (list (hc/CodingBr) (hc/CodingZstd) (hc/CodingGzip))))))
+        (eval (lambda ((method str) (match str) (none str)) -> any
+                (hc/cond-eval method (hc/if-list-parse (if (equal match "") nil (list match)))
+                              (hc/if-list-parse (if (equal none "") nil (list none))) (hc/CondPresent (tag "\"v1\""))))))
+    (cat (w/check "tags" (list (funcall same "W/\"1\"" "W/\"1\"") (funcall same "W/\"1\"" "W/\"2\"")
+                               (funcall same "W/\"1\"" "\"1\"") (funcall same "\"1\"" "\"1\""))
+           (list (list nil t) (list nil nil) (list nil t) (list t t)))
+         (w/check "conditions" (list (funcall eval "GET" "" "W/\"v1\"") (funcall eval "PUT" "" "*")
+                                     (funcall eval "PUT" "\"v0\", \"v1\"" "") (funcall eval "PUT" "W/\"v1\"" "")
+                                     (funcall eval "GET" "" "\"v0\""))
+           (list (hc/CondNotModified) (hc/CondPreconditionFailed) (hc/CondProceed) (hc/CondPreconditionFailed) (hc/CondProceed)))
+         (w/check "ranges" (list (hc/range-select "bytes=0-499" 10000) (hc/range-select "bytes=-500" 10000)
+                                 (hc/range-select "bytes=9500-" 10000) (hc/range-select "bytes=10000-" 10000))
+           (list (hc/RangeOk 0 499) (hc/RangeOk 9500 9999) (hc/RangeOk 9500 9999) (hc/RangeNotSatisfiable)))
+         (w/check "content range" (list (hc/content-range-value 0 499 1234) (hc/content-range-unsatisfied 1234))
+           (list "bytes 0-499/1234" "bytes */1234"))
+         ;; The library falls back to identity for *;q=0.
+         (w/check "codings" (list (funcall coding "gzip;q=0.5, br;q=0.4") (funcall coding "*;q=0") (funcall coding "gzip;q=0, *")
+                                  (funcall coding ""))
+           (list "gzip" "identity" "br" "identity"))
+         (w/edits "tag list" "\"a\", W/\"b\"" (lambda ((s str)) -> str (w/show (hc/if-list-parse (list s)))))
+         (w/edits "range" "bytes=1-20" (lambda ((s str)) -> str (w/show (hc/range-select s 10))))
+         (w/edits "coding" "gzip;q=0.8, br" (lambda ((s str)) -> str (funcall coding s)))
+         (w/line "vary" (hc/vary-merge (list (cons "Vary" "Accept-Encoding, origin")) (list "Origin" "X-Trace")))
+         (w/line "cache control" (hc/cache-control-build (list (hc/CcPublic) (hc/CcMaxAge 60) (hc/CcStaleIfError 5))))
+         (w/line "cache control conflict" (hc/cache-control-build (list (hc/CcPublic) (hc/CcPrivate)))))))
+
+;; ---- Addresses ----
+
+;; One address in four parsers.
+(def- target ((s str)) -> str
+  (let ((b (w/bytes s)))
+    (w/show (list (uri/uri-normalize s) (wa/url-parse s) (url/sec-url-parse s (url/url-dev-policy))
+                  (checked/uri-validate-checked b 0 (len s) 0 3 256)))))
+
+;; Addresses that leave their directory or their host, and percent codes. The results of resolve are those of RFC 3986 Section 5.4.
+(def- targets () -> str
+  (cat (w/check "resolve" (list (uri/uri-resolve "http://a/b/c/d;p?q" "../../../g")
+                                (uri/uri-resolve "http://a/b/c/d;p?q" "g;x=1/../y") (wa/url-resolve "http://a/b/c/d;p?q" "../g"))
+         (list (res/Ok "http://a/g") (res/Ok "http://a/b/c/y") (res/Ok "http://a/b/g")))
+       (w/check "percent" (list (wa/pct-encode (w/unhex "61200ac3a9")) (wa/pct-decode "a%20%0a%C3%A9"))
+         (list (res/Ok "a%20%0A%C3%A9") (res/Ok (w/unhex "61200ac3a9"))))
+       (w/check "query" (list (wa/query-parse "a=1&b=%26&a=") (wa/query-format (list (cons "a" "x&y") (cons "b" ""))))
+         (list (res/Ok (list (cons "a" "1") (cons "b" "&") (cons "a" ""))) (res/Ok "a=x%26y&b=")))
+       (w/note "address" (target "HTTPS://EX%41MPLE.test:443/a/%2e%2E/b?x=%2f#f"))
+       (w/note "address with a user" (target "http://a@b@c/"))
+       (w/note "address with a backslash" (target "http://a\\b/c"))
+       (w/note "address in octal" (target "http://0177.0.0.1/"))
+       (w/note "address with a drive" (target "file:///C:/dir/a.txt"))
+       (w/edits "address" "http://[::1]:80/a%20b?c=d" target)))
+
+;; ---- Stored responses ----
+
+;; Show each step of a cache with its hits, misses and evictions: request i stores or reads one of seven keys.
+(def- steps ((c cache/CacheCore) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (w/line "cache counts" (cache/cache-stats c))
+    (let* ((k (cache/make-cachekey "t" "a" (cat "k" (str (fxmod (fx* i 5) 7))))) (now (fx* i 1000000)))
+      (if (fx= (fxmod i 3) 0)
+        (let ((r (cache/cache-put c k (cat "v" (str i)) 20 now)))
+          (cat (w/line (cat "cache put " (str i)) (car r)) (steps (cdr r) (fx+ i 1) n)))
+        (let ((r (cache/cache-get c k now))) (cat (w/line (cat "cache get " (str i)) (car r)) (steps (cdr r) (fx+ i 1) n)))))))
+
+;; Cache keys on the wire, damaged ones, and a cache of four entries that live for 20 ms.
+(def- stored () -> str
+  (let* ((k (cache/make-cachekey "t:1" "" (w/unhex "0d0a00"))) (wire (cache/cache-key-encode k)))
+    (cat (w/line "cache key" wire)
+         (w/check "cache key read" (cache/cache-key-decode wire) k)
+         (w/edits "cache key" wire (lambda ((s str)) -> str (w/show (cache/cache-key-decode s))))
+         (steps (cache/cache-new (w/must (cache/cache-cfg-validate (cache/make-cachecfg 4 65536 1024 64 10 4 60000 2592000000 64))))
+                0 80))))
+
+;; ---- Signatures ----
+
+(def- secret () -> str "0123456789abcdef0123456789abcdef")
+
+;; Webhook signatures, their times, delays between tries for a draw in the middle of the range (2^59 of 2^60), and addresses that a webhook must not reach.
+(def- signatures () -> str
+  (let* ((half 576460752303423488) (keys (hook/make-webhookkeyset (secret) nil 0)) (cfg (hook/webhook-default-verify-cfg))
+         (sig (w/must (hook/webhook-sign keys "evt_1" 1000 "{}" nil)))
+         (verify (lambda ((now i64) (s str)) -> str (w/show (hook/webhook-verify-signature keys cfg now "evt_1" s "{}" nil))))
+         (policy (hook/webhook-default-ssrf-policy)) (reach (lambda ((s str)) -> str (w/show (hook/webhook-validate-url policy s))))
+         (inside (lambda ((s str)) -> bool (res/err-p (hook/webhook-validate-resolved-ips policy (list s))))))
+    (cat (w/line "webhook" sig)
+         (w/check "webhook in time" (funcall verify 1300 sig) "Ok 1000")
+         (w/note "webhook late" (funcall verify 1301 sig))
+         (w/note "webhook early" (funcall verify 900 sig))
+         (w/edits "webhook" sig (lambda ((s str)) -> str (funcall verify 1000 s)))
+         (w/check "webhook delays" (list (hook/webhook-backoff-ms 0 100 10000 half nil)
+                                         (hook/webhook-backoff-ms 5 100 10000 half nil)
+                                         (hook/webhook-backoff-ms 60 100 10000 half nil)
+                                         (hook/webhook-backoff-ms 0 100 10000 half 3) (hook/webhook-retry-after-secs "120")
+                                         (hook/webhook-retry-after-secs "-1"))
+           (list 50 1600 5000 3000 120 nil))
+         (w/note "webhook target" (funcall reach "https://a.test/x?y=1"))
+         (w/note "webhook http" (funcall reach "http://a.test/"))
+         (w/note "webhook user" (funcall reach "https://u@a.test/"))
+         (w/note "webhook number" (funcall reach "https://[::ffff:7f00:1]/"))
+         (w/check "webhook addresses" (list (funcall inside "127.0.0.1") (funcall inside "10.1.2.3")
+                                            (funcall inside "169.254.169.254") (funcall inside "::ffff:127.0.0.1")
+                                            (funcall inside "fe80::1") (funcall inside "93.184.215.14"))
+           (list t t t t t nil)))))
+
+;; ---- Rate limits ----
+
+(def- policies () -> rate/RatePolicySet
+  (w/must (rate/rate-policies-validate (list (rate/make-ratepolicy "api" 10 1000 3 1 20))
+                                       (rate/make-ratetablecfg 50 2 4 4 (secret)))))
+
+;; User of request i: one of eleven, and user 0 more often than the others. Even and odd users have different tenants.
+(def- user ((i i64)) -> i64 (if (fx= (fxand i 1) 0) 0 (fxmod (fx* i 5) 11)))
+;; Key of request i.
+(def- request-key ((i i64)) -> rate/RateKey
+  (match (rate/rate-key-make (rate/KeyPrincipal) (cat "t" (str (fxand (user i) 1))) (cat "r:u" (str (user i))) "api")
+    ((res/Ok k) k)
+    ((res/Err e) (error (w/show e)))))
+
+;; Requests i to n - 1, one each 10 ms.
+(def- requests ((t rate/RateTable) (i i64) (n i64)) -> str
+  (if (fx>= i n)
+    (w/line "limit table" (list (rate/rate-table-size t) (rate/rate-table-stats t) (rate/rate-table-hw-now t)))
+    (let ((r (rate/rate-table-check t (request-key i) (fx* i 10000000))))
+      (cat (w/line (cat "limit " (str i)) (car r)) (requests (cdr r) (fx+ i 1) n)))))
+
+;; Key of a client at an address, by network.
+(def- client-key ((addr str)) -> str
+  (let ((plan (w/must (rate/rate-key-cfg-validate (rate/make-ratekeycfg (rate/KeyNetworkFirst) 24 64))))
+        (pid (match (rate/rate-policy-id (policies) "api") ((res/Ok p) p) ((res/Err e) (error (w/show e))))))
+    (match (rate/rate-key-derive plan (rate/make-ratesubject "t" "" nil addr "" nil) pid)
+      ((res/Ok k) (rate/rate-key-encode k))
+      ((res/Err e) (cat "Err " (w/show e))))))
+
+;; Ten requests in a second, three at once: 100 ms each. The three pass, the fourth waits, and one more passes after 100 ms.
+(def- limits () -> str
+  (let* ((p (or (rate/rate-policy-params (policies)
+                                         (match (rate/rate-policy-id (policies) "api")
+                                           ((res/Ok p) p)
+                                           ((res/Err e) (error (w/show e)))))
+                (error "no policy")))
+         (ms 1000000)
+         (decide (lambda ((tat i64) (now i64) (cost i64)) -> rate/GcraOutcome (rate/gcra-decide p (fx* tat ms) (fx* now ms) cost)))
+         (want (lambda ((ok bool) (tat i64) (left i64) (wait i64)) -> rate/GcraOutcome
+                 (rate/GcraDecided (rate/make-gcradecision ok (fx* tat ms) 3 left 1 wait)))))
+    (cat (w/check "limit" (list (funcall decide 0 0 1) (funcall decide 100 0 1) (funcall decide 200 0 1) (funcall decide 300 0 1)
+                                (funcall decide 300 100 1))
+           (list (funcall want t 100 2 0) (funcall want t 200 1 0) (funcall want t 300 0 0) (funcall want nil 300 0 1)
+                 (funcall want t 400 0 0)))
+         (w/line "limit refuses" (list (funcall decide 0 0 4) (funcall decide 0 0 0) (funcall decide 0 -1 1)
+                                       (funcall decide 500 0 1)))
+         (w/line "limit reply" (rate/rate-limit-429 (rate/make-gcradecision nil 0 3 0 1 1)))
+         (requests (rate/rate-table-new (policies)) 0 60)
+         (w/line "client keys" (list (client-key "192.0.2.77:5000") (client-key "192.0.2.78") (client-key "[2001:db8:0:1::5]:80")
+                                     (client-key "2001:db8:0:1:ffff::") (client-key "::ffff:192.0.2.1") (client-key "bad")))
+         (w/line "hash" (rate/rate-hmac-u56 (secret) "x")))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (cookies) (routes) (fields) (conditional) (targets) (stored) (signatures) (limits))))

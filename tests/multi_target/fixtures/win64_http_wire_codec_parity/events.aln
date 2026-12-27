@@ -1,0 +1,82 @@
+;;; Server-sent events for win64_http_wire_codec_parity_test.aln: one encoder's output and three parsers, whole, cut,
+;;; damaged and in two parts. The examples are those of the WHATWG standard.
+
+(import http.sse :as sse)
+(import web.sse :as out)
+(import browser.net_cache :as nc)
+(import browser.limits :as lim)
+(import result :as res)
+(import wire_show :as w)
+
+;; An event of the parsers in http.sse.
+(def- event ((kind str) (data str) (id str)) -> (map str str) (map "event" kind "data" data "id" id))
+
+;; Events of a whole stream in http.sse and in the browser, whose records are shown as they are.
+(def- whole ((s str)) -> str (w/show (list (sse/parse-events s) (nc/sse-parse-events s (lim/browser-default-limits)))))
+
+;; Events of a stream in two parts of any bytes, after each part. The parser keeps a line or a character that is cut.
+(def- two-parts ((a str) (b str)) -> str
+  (let* ((r1 (sse/sse-feed-chunk (sse/sse-chunk-state-init) a)) (r2 (sse/sse-feed-chunk (car r1) b)))
+    (w/show (list (cdr r1) (cdr r2) (sse/sse-state-retry (car r2))))))
+
+;; Every event of a stream that comes in one byte at a time.
+(def- by-byte ((st any) (s str) (i i64) (events (list any))) -> (list any)
+  (if (fx>= i (len s)) (reverse events)
+    (let ((r (sse/sse-feed-chunk st (sub s i (fx+ i 1))))) (by-byte (car r) s (fx+ i 1) (append (reverse (cdr r)) events)))))
+
+;; Streams of the standard, and their events: joined data lines, comments and empty ids, empty data, and one or no blank.
+(def- examples () -> str
+  (cat (w/check "joined lines" (sse/parse-events "data: YHOO\ndata: +2\ndata: 10\n\n") (list (event "message" "YHOO\n+2\n10" "")))
+       (w/check "comments and ids" (sse/parse-events ": test stream\n\ndata: first event\nid: 1\n\ndata:second event\nid\n\ndata:  third event\n\n")
+         (list (event "message" "first event" "1") (event "message" "second event" "") (event "message" " third event" "")))
+       (w/check "empty data" (sse/parse-events "data\n\ndata\ndata\n\ndata:")
+         (list (event "message" "" "") (event "message" "\n" "")))
+       (w/check "blank after the colon" (sse/parse-events "data:test\n\ndata: test\n\n")
+         (list (event "message" "test" "") (event "message" "test" "")))
+       (w/check "named events" (sse/parse-events "event: add\ndata: 73857293\n\nevent: remove\ndata: 2153\n\n")
+         (list (event "add" "73857293" "") (event "remove" "2153" "")))))
+
+;; A stream with a byte order mark, all three line ends, a comment, an unknown field, and characters of two to four bytes.
+(def- mixed () -> str
+  (cat (w/unhex "efbbbf")
+       "retry: 250\r\n: hi\r\nevent: a\rdata: x\ndata: "
+       (w/unhex "c3a9e282acf09f9880")
+       "\r\n\r\nid: 7\ndata:y\r\rfoo: 1\ndata: z\n\n"))
+
+;; Events that the encoder writes, and the ones that would let a caller add fields. Each must be read back as it was.
+(def- encoded () -> str
+  (let ((wire (cat (w/must (out/sse-event-bytes "add" "a\r\nb\nc\rd" "7"))
+                   (w/must (out/sse-comment-bytes "ping"))
+                   (w/must (out/sse-retry-bytes 1500))
+                   (w/must (out/sse-event-bytes "" "" "")))))
+    (cat (w/check "encode" wire "event: add\nid: 7\ndata: a\ndata: b\ndata: c\ndata: d\n\n: ping\n\nretry: 1500\n\ndata: \n\n")
+         (w/check "read back" (sse/parse-events wire) (list (event "add" "a\nb\nc\nd" "7") (event "message" "" "7")))
+         (w/line "encode CR in a name" (out/sse-event-bytes "a\rb" "x" ""))
+         (w/line "encode LF in an id" (out/sse-event-bytes "a" "x" "1\n2"))
+         (w/line "encode NUL in an id" (out/sse-event-bytes "a" "x" (bytes-byte 0)))
+         (w/line "encode bad UTF-8" (out/sse-event-bytes "a" (w/unhex "c3") ""))
+         (w/line "encode LF in a comment" (out/sse-comment-bytes "a\ndata: b"))
+         (w/line "encode a negative time" (out/sse-retry-bytes -1))
+         (w/line "head" (out/sse-resp-head-bytes))
+         (w/line "head fields" (out/sse-resp-headers)))))
+
+;; A chat stream whose tool call comes in parts.
+(def- chat () -> str
+  (cat "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\\u00e9\"}}]}\r\n\r\n"
+       "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\"\"}}]}}]}\n\n"
+       "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"!\",\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":1}\"}}]},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((known (list (map "event" "a" "data" (cat "x\n" (w/unhex "c3a9e282acf09f9880")) "id" "") (event "message" "y" "7")
+                     (event "message" "z" "7"))))
+    (w/finish (cat (examples)
+                   (encoded)
+                   (w/check "mixed" (sse/parse-events (mixed)) known)
+                   (w/check "mixed by byte" (by-byte (sse/sse-chunk-state-init) (mixed) 0 nil) known)
+                   (w/note "mixed whole" (whole (mixed)))
+                   (w/cuts "mixed" (mixed) whole)
+                   (w/edits "mixed" (mixed) whole)
+                   (w/splits "mixed" (mixed) two-parts)
+                   (w/line "chat" (sse/parse-openai-stream (chat)))
+                   (w/cuts "chat" (chat) (lambda ((s str)) -> str (w/show (sse/parse-openai-stream s))))
+                   (w/edits "chat" (chat) (lambda ((s str)) -> str (w/show (sse/parse-openai-stream s))))))))

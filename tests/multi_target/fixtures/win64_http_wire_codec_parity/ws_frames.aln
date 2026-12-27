@@ -1,0 +1,181 @@
+;;; WebSocket handshakes, frames, masks and message streams for win64_http_wire_codec_parity_test.aln.
+;;; The vectors are those of RFC 6455. Three frame readers process the same bytes.
+
+(import websocket :as ws)
+(import ws_checked :as checked)
+(import acr_ws_wire :as acr)
+(import web.ws :as web)
+(import web.types :as wt)
+(import result :as res)
+(import wire_show :as w)
+
+;; Mask key of the examples in RFC 6455 Section 5.7.
+(def- key () -> str (w/unhex "37fa213d"))
+
+;; One frame in the standard reader and in the web server, which both take the frame of a client or a server, and in the
+;; checked reader.
+(def- frame ((masked bool) (s str)) -> str
+  (let ((b (w/bytes s)))
+    (w/show (list (ws/ws-frame-decode s 0 (if masked (ws/ws-limits-default) (ws/ws-limits-client)))
+                  (if masked (web/ws-decode-frame s t 65536) (web/ws-decode-server-frame s 65536))
+                  (checked/ws-validate-frame b 0 (u8-vec-len b) masked (not masked) 0 65536)))))
+(def- client-frame ((s str)) -> str (frame t s))
+(def- server-frame ((s str)) -> str (frame nil s))
+
+;; The same frame from the encoders, masked if key is not empty. All must write the bytes in want.
+(def- encoded ((name str) (fin bool) (op i64) (payload str) (key str) (want str)) -> str
+  (let ((masked (not (equal key ""))))
+    (cat (w/check name (list (ws/ws-frame-encode fin 0 op payload key)
+                         (if masked (w/must (web/ws-encode-masked-frame fin op key payload)) (web/ws-encode-frame fin op payload))
+                         (acr/encode-ws-frame op fin masked key payload))
+           (list want want want))
+         (w/note (cat name " read") (frame masked want)))))
+
+;; Examples of RFC 6455 Section 5.7.
+(def- examples () -> str
+  (cat (encoded "text" t 1 "Hello" "" (w/unhex "810548656c6c6f"))
+       (encoded "masked text" t 1 "Hello" (key) (w/unhex "818537fa213d7f9f4d5158"))
+       (encoded "first fragment" nil 1 "Hel" "" (w/unhex "010348656c")) (encoded "last fragment" t 0 "lo" "" (w/unhex "80026c6f"))
+       (encoded "ping" t 9 "Hello" "" (w/unhex "890548656c6c6f"))
+       (encoded "masked pong" t 10 "Hello" (key) (w/unhex "8a8537fa213d7f9f4d5158"))))
+
+;; Bytes 0, 7, 14, ... modulo 251, so that no word of the payload repeats soon.
+(def- payload! ((b !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) b (payload! (strbuf-push-byte! b (fxmod (fx* i 7) 251)) (fx+ i 1) n)))
+(def- payload ((n i64)) -> str (strbuf-to-str (payload! (strbuf-new n) 0 n)))
+
+;; A payload of n bytes behind the known head of its frame, masked and read back. Masking twice must give the payload again.
+;; The number is the mask key as a little-endian word.
+(def- length-case ((n i64) (head str)) -> str
+  (let* ((name (cat "length " (str n))) (p (payload n)) (wire (ws/ws-frame-encode t 0 2 p (key))) (k (len (w/unhex head)))
+         (hidden (sub wire (fx+ k 4) (len wire))) (parts (acr/ws-xor-mask-chunks p 0 n 1025636919)))
+    (cat (w/check (cat name " head") (w/hex (sub wire 0 (fx+ k 4))) (cat head "37fa213d"))
+         (w/line (cat name " body") (w/hex (sha256 hidden)))
+         (w/check (cat name " codecs") (list (equal (w/must (web/ws-encode-masked-frame t 2 (key) p)) wire)
+                                             (equal (acr/encode-ws-frame 2 t t (key) p) wire) (equal (string-join parts "") hidden))
+           (list t t t))
+         (w/check (cat name " unmask") (list (equal (ws/ws-mask hidden (key)) p) (equal (acr/ws-unmask wire (fx+ k 4) n k) p)
+                                             (equal (w/text (checked/ws-mask-bytes (w/bytes hidden) 55 250 33 61)) p))
+           (list t t t))
+         (w/note (cat name " read") (w/digest (client-frame wire))))))
+
+;; Close codes at the edges of the ranges in RFC 6455 Section 7.4, in three validators which must agree.
+(def- close-codes ((codes (list i64))) -> str
+  (if (null codes)
+    ""
+    (let* ((c (car codes)) (ok (ws/ws-close-code-valid c)))
+      (cat (w/check (cat "close code " (str c)) (list (checked/ws-close-code-valid? c) (acr/ws-valid-close-code-p c)) (list ok ok))
+           (w/line (cat "close code " (str c) " text") (list ok (ws/ws-close-payload c "bye")
+                                                             (web/ws-encode-close-payload c "bye")))
+           (close-codes (cdr codes))))))
+
+;; Texts that are UTF-8 or not, in three validators: a surrogate, an overlong form, a value above U+10FFFF, and cut text.
+(def- utf8 ((texts (list (pair str bool)))) -> str
+  (if (null texts)
+    ""
+    (let ((s (w/unhex (car (car texts)))) (want (cdr (car texts))))
+      (cat (w/check (cat "UTF-8 " (car (car texts))) (list (ws/ws-utf8-valid s) (acr/ws-valid-utf8-p s)
+                                                           (checked/ws-utf8-valid? (w/bytes s) 0 (len s)))
+             (list want want want))
+           (utf8 (cdr texts))))))
+
+;; Handshake request of RFC 6455 Section 1.3, and its answer.
+(def- nonce () -> str "dGhlIHNhbXBsZSBub25jZQ==")
+(def- upgrade () -> str
+  (cat "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " (nonce)
+       "\r\nOrigin: http://example.com\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+(def- answer () -> str
+  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+
+;; The web server's answer to a request with the given version, origin and connection field.
+(def- web-upgrade ((method str) (version str) (origin str) (connection str)) -> str
+  (let ((req (wt/make-webreq (wt/ProtoH1) method "/chat" "" "server.example.com"
+                             (list (cons "upgrade" "WebSocket") (cons "connection" connection) (cons "sec-websocket-key" (nonce))
+                                   (cons "sec-websocket-version" version) (cons "origin" origin))
+                             #() (wt/ReqEmpty) "" "" 0 "")))
+    (match (web/ws-upgrade-validate req (list "http://example.com"))
+      ((res/Ok accept) (web/ws-upgrade-response-bytes accept))
+      ((res/Err e) (web/ws-upgrade-error-response-bytes e)))))
+
+;; Handshakes that must pass, damaged ones, and ones that the web server refuses.
+(def- handshakes () -> str
+  (cat (w/check "accept" (list (ws/ws-accept-key (nonce)) (web/ws-accept-key (nonce)) (acr/acr-ws-accept-key (nonce)))
+         (list "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+       (w/check "client answer" (ws/ws-verify-handshake (answer) (nonce)) (res/Ok (len (answer))))
+       (w/check "web answer" (web-upgrade "GET" "13" "http://example.com" "keep-alive, Upgrade") (answer))
+       (w/line "request" (ws/ws-handshake-request "a.test" "/x?y" (nonce) (list (cons "X" "1"))))
+       (w/line "injected path" (ws/ws-handshake-request "a.test" "/x\r\nX: 1" (nonce) nil))
+       (w/edits "server handshake" (upgrade) (lambda ((s str)) -> str (w/show (ws/ws-accept-handshake s))))
+       (w/edits "client handshake" (answer) (lambda ((s str)) -> str (w/show (ws/ws-verify-handshake s (nonce)))))
+       (w/line "web version 8" (web-upgrade "GET" "8" "http://example.com" "Upgrade"))
+       (w/line "web other origin" (web-upgrade "GET" "13" "http://evil.test" "Upgrade"))
+       (w/line "web POST" (web-upgrade "POST" "13" "http://example.com" "Upgrade"))
+       (w/line "web no upgrade" (web-upgrade "GET" "13" "http://example.com" "close"))))
+
+;; Feed a server two parts of a stream, and show the events, the replies and the state after each.
+(def- two-parts ((a str) (b str)) -> str
+  (bind ((c1 ws/WsConn) (e1 (list ws/WsEvent)) (o1 str)) (ws/ws-conn-feed (ws/ws-conn-new t (ws/ws-limits-default) "") a)
+    (bind ((c2 ws/WsConn) (e2 (list ws/WsEvent)) (o2 str)) (ws/ws-conn-feed c1 b)
+      (w/show (list e1 o1 (ws/ws-conn-buffered c1) e2 o2 (ws/ws-conn-state c2) (ws/ws-conn-buffered c2))))))
+
+;; Text in two fragments with a ping between them, a binary message and a close, all masked. The text splits a character.
+(def- stream () -> str
+  (cat (ws/ws-frame-encode nil 0 1 (w/unhex "e282") (key)) (ws/ws-frame-encode t 0 9 "p" (key))
+       (ws/ws-frame-encode t 0 0 (w/unhex "ac") (key)) (ws/ws-frame-encode t 0 2 (w/unhex "000d0a1aff") (key))
+       (ws/ws-frame-encode t 0 8 (cat (w/unhex "03e8") "bye") (key))))
+
+;; A client that sends fragments, with mask keys derived from a fixed seed.
+(def- client () -> str
+  (let* ((c (ws/ws-conn-new nil (ws/ws-limits-client) "0123456789abcdef"))
+         (sent (w/must (ws/ws-send-fragments c 1 (list "ab" "" "cd"))))
+         (closed (w/must (ws/ws-send-close (car sent) 1001 "going"))))
+    (cat (w/line "client fragments" (w/hex (cdr sent)))
+         (w/line "client close" (w/hex (cdr closed)))
+         (w/line "client after close" (res/err-p (ws/ws-send-text (car closed) "late")))
+         (w/note "server reads the client" (two-parts (cdr sent) (cdr closed))))))
+
+;; A stream that a server must fail: it answers with the given close frame, 1002 for a broken frame or 1007 for text that
+;; is not UTF-8, and closes.
+(def- failed ((name str) (reply str) (s str)) -> str
+  (bind ((c ws/WsConn) (_ (list ws/WsEvent)) (out str)) (ws/ws-conn-feed (ws/ws-conn-new t (ws/ws-limits-default) "") s)
+    (cat (w/check name (list (ws/ws-conn-state c) (w/hex out)) (list 2 reply)) (w/note (cat name " events") (two-parts s "")))))
+
+;; Broken streams.
+(def- failures () -> str
+  (let ((masked (lambda ((fin bool) (op i64) (p str)) -> str (ws/ws-frame-encode fin 0 op p (key)))))
+    (cat (failed "continuation without a start" "880203ea" (funcall masked t 0 "x"))
+         (failed "text inside a message" "880203ea" (cat (funcall masked nil 1 "x") (funcall masked t 1 "y")))
+         (failed "fragmented ping" "880203ea" (funcall masked nil 9 "x"))
+         (failed "text not UTF-8" "880203ef" (funcall masked t 1 (w/unhex "ff")))
+         (failed "message ends inside a character" "880203ef" (cat (funcall masked nil 1 (w/unhex "e2")) (funcall masked t 0 "")))
+         (failed "no mask" "880203ea" (w/unhex "810548656c6c6f"))
+         (failed "reserved bit" "880203ea" (w/unhex "c18037fa213d"))
+         (failed "reserved opcode" "880203ea" (w/unhex "838037fa213d"))
+         (failed "long form of a short length" "880203ea" (w/unhex "82fe000537fa213d0000000000"))
+         (failed "length above 63 bits" "880203ea" (w/unhex "82ff800000000000000037fa213d"))
+         (failed "close of one byte" "880203ea" (funcall masked t 8 "x"))
+         (failed "close code 1005 received" "880203ea" (funcall masked t 8 (w/unhex "03ed"))))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((close (ws/ws-frame-encode t 0 8 (cat (w/unhex "03e8") "bye") (key))))
+    (w/finish (cat (examples)
+                   (length-case 0 "8280")
+                   (length-case 1 "8281")
+                   (length-case 125 "82fd")
+                   (length-case 126 "82fe007e")
+                   (length-case 1000 "82fe03e8")
+                   (length-case 65535 "82feffff")
+                   (length-case 65536 "82ff0000000000010000")
+                   (close-codes (list 0 999 1000 1003 1004 1005 1006 1007 1011 1014 1015 1016 2999 3000 4999 5000 65535))
+                   (utf8 (list (cons "" t) (cons "c3a9" t) (cons "f09f9880" t) (cons "eda080" nil) (cons "c080" nil)
+                               (cons "f4908080" nil) (cons "e282" nil) (cons "80" nil)))
+                   (handshakes)
+                   (w/cuts "frame" (w/unhex "818537fa213d7f9f4d5158") client-frame)
+                   (w/edits "frame" (w/unhex "818537fa213d7f9f4d5158") client-frame)
+                   (w/cuts "close" close client-frame)
+                   (w/edits "close" close client-frame)
+                   (w/edits "server frame" (w/unhex "8203000d0a") server-frame)
+                   (w/splits "stream" (stream) two-parts)
+                   (w/edits "stream" (stream) (lambda ((s str)) -> str (two-parts s "")))
+                   (client)
+                   (failures)))))

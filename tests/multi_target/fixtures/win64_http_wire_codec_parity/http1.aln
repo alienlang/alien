@@ -1,0 +1,184 @@
+;;; HTTP/1.1 requests, responses, chunked bodies and structured fields for win64_http_wire_codec_parity_test.aln.
+;;; Four independent parsers read the same wire text, whole, cut, damaged and in two parts.
+
+(import http.http1 :as http)
+(import http1_checked :as checked)
+(import web.h1 :as h1)
+(import web.types :as wt)
+(import acr_http_parse :as acr)
+(import result :as res)
+(import wire_show :as w)
+
+;; A request with a body in chunks and a trailer field.
+(def- chunked-request () -> str
+  (cat "POST /echo?q=a%20b HTTP/1.1\r\nHost: example.test:8080\r\nX-Two: \t one \t\r\nx-two: two\r\nTransfer-Encoding: chunked\r\n\r\n"
+       "4\r\nWiki\r\n5;name=\"v;1\"\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-Sum: 14\r\n\r\n"))
+
+;; A request with a body of a given length that itself holds line ends, and the start of the next request.
+(def- length-request () -> str
+  "PUT /a/b HTTP/1.1\r\nHost: [2001:db8::1]\r\nContent-Length: 6\r\nConnection: close\r\n\r\n\r\n\r\nab")
+
+;; A response with a body and two cookies.
+(def- response () -> str
+  "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2\r\nContent-Length: 5\r\n\r\nhello")
+
+;; Requests the library refuses, including ambiguous framing, broken syntax and stricter library policy.
+(def- bad-requests () -> (list (pair str str))
+  (list (cons "length and chunks" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        (cons "two lengths" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\nabcd")
+        (cons "length list" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3, 4\r\n\r\nabcd")
+        (cons "signed length" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: +3\r\n\r\nabc")
+        (cons "huge length" "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999999999999999999\r\n\r\nabc")
+        (cons "chunked twice" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n0\r\n\r\n")
+        (cons "chunked not last" "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n0\r\n\r\n")
+        (cons "blank before colon" "GET / HTTP/1.1\r\nHost : a\r\n\r\n")
+        (cons "folded field" "GET / HTTP/1.1\r\nHost: a\r\nX: 1\r\n 2\r\n\r\n") (cons "no host" "GET / HTTP/1.1\r\nX: 1\r\n\r\n")
+        (cons "two hosts" "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n")
+        (cons "host with a path" "GET / HTTP/1.1\r\nHost: a/b\r\n\r\n") (cons "line feeds only" "GET / HTTP/1.1\nHost: a\n\n")
+        (cons "two blanks" "GET  / HTTP/1.1\r\nHost: a\r\n\r\n") (cons "no target" "GET HTTP/1.1\r\nHost: a\r\n\r\n")
+        (cons "small version" "GET / http/1.1\r\nHost: a\r\n\r\n") (cons "version 2" "GET / HTTP/2.0\r\nHost: a\r\n\r\n")
+        (cons "method with a colon" "G:T / HTTP/1.1\r\nHost: a\r\n\r\n")
+        (cons "NUL in a field" (cat "GET / HTTP/1.1\r\nHost: a\r\nX: a" (bytes-byte 0) "b\r\n\r\n"))
+        ;; RFC 9112 Section 2.2 says a server SHOULD ignore at least one leading empty line.
+        (cons "leading empty line (library policy)" "\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")))
+
+;; Slots of a checked parser's report.
+(def- slots ((m &i64-vec)) -> (list i64)
+  (list (checked/http1-meta-rc m) (checked/http1-meta-hdr-count m) (checked/http1-meta-body-mode m)
+        (checked/http1-meta-content-length m) (checked/http1-meta-status-or-mlen m) (checked/http1-meta-target-start m)
+        (checked/http1-meta-target-end m) (checked/http1-meta-body-start m)))
+
+;; Request head, response head and chunked body in the checked parser.
+(def- checked-request ((text str)) -> str
+  (let ((b (w/bytes text)))
+    (str (slots (checked/http1-validate-request-into b 0 (u8-vec-len b) 0 1024 16 1024 65536 (checked/http1-meta-new))))))
+(def- checked-response ((text str)) -> str
+  (let ((b (w/bytes text)))
+    (str (slots (checked/http1-validate-response-into b 0 (u8-vec-len b) 0 16 1024 65536 (checked/http1-meta-new))))))
+(def- checked-chunks ((text str)) -> str
+  (let ((b (w/bytes text)))
+    (str (slots (checked/http1-validate-chunked-into b 0 (u8-vec-len b) 0 1024 65536 8 (checked/http1-meta-new))))))
+
+;; Offset behind the first empty line, or -1.
+(def- head-end ((text str)) -> i64 (string-find text "\r\n\r\n" 0))
+
+;; Request head in the web server and field lines in the actor server, both given a head that ends with an empty line.
+(def- web-request ((text str)) -> str
+  (let ((end (head-end text))) (if (fx< end 0) "no empty line" (w/show (h1/web-parse-h1-request text end)))))
+(def- acr-fields ((text str)) -> str
+  (let ((end (head-end text)) (line (string-find text "\r\n" 0)))
+    (if (fx<= end line) "no fields" (w/show (acr/http-parse-headers text (fx+ line 2) (fx+ end 2))))))
+(def- acr-status ((text str)) -> str
+  (let ((end (string-find text "\r\n" 0))) (w/show (acr/parse-status-line (if (fx< end 0) text (sub text 0 end))))))
+
+;; The same request, response and body in the standard library parser.
+(def- std-request ((text str)) -> str (w/show (http/http-parse-request text)))
+(def- std-response ((text str)) -> str (w/show (http/http-parse-response text)))
+(def- std-chunks ((text str)) -> str (w/show (http/http-decode-chunked text)))
+
+;; Outcome of the last part of a body for a decoder that has already given done.
+(def- last-part ((dec http/HttpChunkDecoder) (text str) (done str)) -> str
+  (match (http/http-chunk-decoder-feed dec text)
+    ((res/Err e) (cat done " then " (w/show (res/Err e))))
+    ((res/Ok step)
+     (match step
+       ((http/ChunkMore _ data n) (cat done " then more " (w/show (list data n))))
+       ((http/ChunkDone data trailers n total chunks) (cat done " then done " (w/show (list data trailers n total chunks))))))))
+
+;; Decode a body that arrives in two parts. The decoder does not keep bytes that it did not consume, so they come again.
+(def- two-parts ((a str) (b str)) -> str
+  (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new) a)
+    ((res/Err e) (w/show (res/Err e)))
+    ((res/Ok step)
+     (match step
+       ((http/ChunkMore dec data n) (last-part dec (cat (sub a n (len a)) b) (w/show (list data n))))
+       ((http/ChunkDone data trailers n total chunks) (cat "done " (w/show (list data trailers n total chunks))))))))
+
+;; Compare all readers on the refusal cases. Require the three whole-head parsers to refuse each case.
+(def- refused ((cases (list (pair str str)))) -> str
+  (if (null cases)
+    ""
+    (let* ((name (car (car cases))) (text (cdr (car cases))) (std (std-request text)) (strict (checked-request text))
+           (web (web-request text)))
+      (if (or (not (string-eq-at std 0 "Err ")) (not (string-eq-at strict 0 "(-")) (string-eq-at web 0 "Ok "))
+        (error (cat "accepted " name ": " std " " strict " " web))
+        (cat "refuse " name " = " std "\n checked " strict "\n web " web "\n fields " (acr-fields text) "\n"
+             (refused (cdr cases)))))))
+
+;; Parsers and formatters against answers known from RFC 9112.
+(def- known () -> str
+  (let ((body "Wikipedia in\r\n\r\nchunks.")
+        (fields (list (cons "Host" "example.test:8080") (cons "X-Two" "one") (cons "x-two" "two")
+                      (cons "Transfer-Encoding" "chunked"))))
+    (cat (w/check "chunked request" (http/http-parse-request (chunked-request))
+           (res/Ok (http/Complete (http/make-httprequest "POST" "/echo?q=a%20b" "HTTP/1.1" fields body (list (cons "X-Sum" "14"))
+                                                         (len (chunked-request)) t))))
+         (w/check "length request" (http/http-parse-request (cat (length-request) "GET / HTTP/1.1\r\n"))
+           (res/Ok (http/Complete (http/make-httprequest "PUT" "/a/b" "HTTP/1.1"
+                                                         (list (cons "Host" "[2001:db8::1]") (cons "Content-Length" "6")
+                                                               (cons "Connection" "close"))
+                                                         "\r\n\r\nab" nil (len (length-request)) nil))))
+         (w/check "response" (http/http-parse-response (response))
+           (res/Ok (http/Complete (http/make-httpresponse "HTTP/1.1" 200 "OK"
+                                                          (list (cons "Set-Cookie" "a=1; Path=/") (cons "Set-Cookie" "b=2")
+                                                                (cons "Content-Length" "5"))
+                                                          "hello" nil (len (response)) t))))
+         (w/check "encode chunks" (http/http-encode-chunked-trailers "hello world" 4 (list (cons "X-Sum" "11")))
+           (res/Ok "4\r\nhell\r\n4\r\no wo\r\n3\r\nrld\r\n0\r\nX-Sum: 11\r\n\r\n"))
+         (w/check "checked chunks" (checked-chunks "4\r\nWiki\r\n0\r\n\r\n") "(14 0 2 4 1 0 0 0)")
+         (w/check "hex" (list (acr/int-to-hex 0) (acr/int-to-hex 255) (acr/int-to-hex 65536)) (list "0" "ff" "10000")))))
+
+;; Fields of a response in the actor server, which takes one value or a list of them for each name.
+(def- text-type () -> acr/HttpRespHeaders (map "content-type" "text/plain"))
+
+;; Formatters, with fields that would let a caller smuggle lines.
+(def- formatted () -> str
+  (let ((resp (wt/resp-with-header (wt/resp-text 200 "a\r\nb") "x-id" "7")))
+    (cat (w/line "format request" (http/http-format-request "POST" "/x" "HTTP/1.1" (list (cons "Host" "a")) "\r\n"))
+         (w/line "format injected value" (http/http-format-request "GET" "/x" "HTTP/1.1" (list (cons "Host" "a\r\nX: 1")) ""))
+         (w/line "format injected target" (http/http-format-request "GET" "/x HTTP/1.1\r\nX: 1" "HTTP/1.1" (list (cons "Host" "a"))
+                                                                    ""))
+         (w/line "format response" (http/http-format-response "HTTP/1.1" 404 "Not Found" (list (cons "a" "b"))
+                                                              (w/unhex "00ff1a0d0a")))
+         (w/line "format bad status" (http/http-format-response "HTTP/1.1" 99 "" nil ""))
+         (w/line "web response" (h1/web-serialize-h1-response resp nil t))
+         (w/line "web response for HEAD" (h1/web-serialize-h1-response resp t nil))
+         (w/line "web injected value" (h1/web-serialize-h1-response (wt/resp-add-header resp "x-bad" "a\r\nb: c") nil t))
+         (w/line "acr response" (acr/format-http-response-parts 200 (put (text-type) "set-cookie" (list "a=1" "b=2")) "hi" t nil))
+         (w/line "acr response without a body" (acr/format-http-response-parts 304 (map "etag" "\"x\"") "hi" nil nil)))))
+
+;; Field values with a grammar of their own.
+(def- structured () -> str
+  (cat (w/check "media type" (http/http-parse-media-type "Text/HTML; Charset=\"utf-8\"; q=1")
+         (res/Ok (http/make-httpmediatype "text" "html" (list (cons "charset" "utf-8") (cons "q" "1")))))
+       (w/check "byte ranges" (http/http-parse-byte-range "bytes=0-499, 500-, -20")
+         (res/Ok (list (http/ByteRangeSpan 0 499) (http/ByteRangeFrom 500) (http/ByteRangeSuffix 20))))
+       (w/check "range of a short body" (http/http-resolve-byte-range (http/ByteRangeSuffix 20) 8) (res/Some (cons 0 7)))
+       (w/edits "media" "a/b; c=\"d\\\"e\"; f=g" (lambda ((s str)) -> str (w/show (http/http-parse-media-type s))))
+       (w/edits "range" "bytes=1-2,-3" (lambda ((s str)) -> str (w/show (http/http-parse-byte-range s))))
+       (w/edits "cache" "no-cache=\"a, b\", max-age=60, s-maxage=5"
+         (lambda ((s str)) -> str (w/show (http/http-parse-cache-control s))))))
+
+;; Cut, damaged and divided messages in every parser.
+(def- broken () -> str
+  (let ((chunks "4\r\nWiki\r\n5;a=b\r\npedia\r\n0\r\nX: 1\r\n\r\n"))
+    (cat (w/cuts "request" (chunked-request) std-request)
+         (w/edits "request" (chunked-request) std-request)
+         (w/cuts "checked request" (length-request) checked-request)
+         (w/edits "checked request" (length-request) checked-request)
+         (w/edits "web request" (length-request) web-request)
+         (w/edits "acr fields" (response) acr-fields)
+         (w/cuts "response" (response) std-response)
+         (w/edits "response" (response) std-response)
+         (w/edits "checked response" (response) checked-response)
+         (w/edits "status line" "HTTP/1.1 404 Not Found" acr-status)
+         (w/cuts "chunks" chunks std-chunks)
+         (w/edits "chunks" chunks std-chunks)
+         (w/edits "checked chunks" chunks checked-chunks)
+         (w/splits "chunks" chunks two-parts))))
+
+;; Write one response as it is, because Windows would change its line ends and end-of-file byte in a text stream.
+(def xa-cli-main () -> i64 (!io !exec)
+  (progn
+    (write-stdout (cat (response) (w/unhex "001a0d0a0aff") "\n"))
+    (w/finish (cat (known) (formatted) (structured) (refused (bad-requests)) (broken)))))

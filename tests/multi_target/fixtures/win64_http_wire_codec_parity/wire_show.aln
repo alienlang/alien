@@ -1,0 +1,129 @@
+;;; Text form of codec results and damaged copies of wire text, for win64_http_wire_codec_parity_test.aln.
+
+(module wire_show
+  (export must hex unhex bytes text show line note check digest cuts edits splits finish)
+  (import result :as res)
+  (import str :as s)
+
+  ;; Value of a call that must succeed.
+  (def (must a e) ((r (res/Result a e))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "unexpected error: " (show e))))))
+
+  ;; Lowercase hex of bytes.
+  (def hex ((raw str)) -> str (s/bytes-to-hex raw))
+
+  ;; Bytes of a hex vector.
+  (def unhex ((digits str)) -> str (or (s/hex-to-bytes digits) (error (cat "bad hex vector " digits))))
+
+  ;; Store the bytes of x from i on into out.
+  (def- store! ((out !u8-vec) (x str) (i i64)) -> !u8-vec
+    (if (fx>= i (len x)) out (store! (u8-vec-set out i (byte x i)) x (fx+ i 1))))
+
+  ;; Text as a vector of its bytes.
+  (def bytes ((x str)) -> u8-vec (store! (u8-vec-make (len x) 0) x 0))
+
+  ;; Append bytes i and later of v.
+  (def- load! ((b !strbuf) (v u8-vec) (i i64)) -> !strbuf
+    (if (fx>= i (u8-vec-len v)) b (load! (strbuf-push-byte! b (u8-vec-ref v i)) v (fx+ i 1))))
+
+  ;; Text of a vector of bytes.
+  (def text ((v u8-vec)) -> str (strbuf-to-str (load! (strbuf-new (u8-vec-len v)) v 0)))
+
+  ;; Append bytes i to n of x: printable ASCII as it is, a backslash and two hex digits for every other byte.
+  (def- put-bytes! ((b !strbuf) (x str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (let ((c (byte x i)))
+        (put-bytes! (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (strbuf-push-byte! b c)
+                      (strbuf-push-str! (strbuf-push-str! b "\\") (hex (bytes-byte c))))
+          x (fx+ i 1) n))))
+
+  ;; Append every element of a vector or record between its delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append the entries of a map in the order of its keys.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x. A string carries its length in bytes, so that a lost or added byte shows even at its end.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0 (len x)))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (u8-vecp x)) (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; One line of ASCII for any value. Ok and Err are named; other variants show the number of their constructor.
+  (def show ((x any)) -> str
+    (match x
+      ((res/Ok v) (cat "Ok " (show v)))
+      ((res/Err e) (cat "Err " (show e)))
+      (_ (strbuf-to-str (put! (strbuf-new 256) x)))))
+
+  ;; Text of at most 120 bytes, or its start with the length and the hash of all of it.
+  (def digest ((shown str)) -> str
+    (if (fx<= (len shown) 120) shown (cat (sub shown 0 60) " ... " (str (len shown)) " " (sub (hex (sha256 shown)) 0 16))))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; One named case whose result is already text of show.
+  (def note ((name str) (shown str)) -> str (cat name " = " shown "\n"))
+
+  ;; A case whose answer is known from its specification. A wrong answer stops the program.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got) (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Append the results of positions from to upto - 1, which all are text.
+  (def- put-run! ((b !strbuf) (name str) (from i64) (upto i64) (shown str)) -> !strbuf
+    (strbuf-push-str! b (cat name " " (str from) (if (fx= upto (fx+ from 1)) "" (cat ".." (str (fx- upto 1)))) " = " shown "\n")))
+
+  ;; Append the results of f for positions i to n - 1, one line for each run of equal ones. The run so far began at from.
+  (def- put-runs! ((b !strbuf) (name str) (f (fn (i64) str)) (i i64) (n i64) (from i64) (last str)) -> !strbuf
+    (if (fx>= i n) (put-run! b name from n last)
+      (let ((now (digest (funcall f i))))
+        (if (equal now last) (put-runs! b name f (fx+ i 1) n from last)
+          (put-runs! (put-run! b name from i last) name f (fx+ i 1) n i now)))))
+
+  ;; Results of f for positions 0 to n - 1.
+  (def- runs ((name str) (n i64) (f (fn (i64) str))) -> str
+    (if (fx<= n 0) "" (strbuf-to-str (put-runs! (strbuf-new 4096) name f 1 n 0 (digest (funcall f 0))))))
+
+  ;; Results of f for text cut after 0, 1, ... bytes, and for all of it.
+  (def cuts ((name str) (wire str) (f (fn (str) str))) -> str
+    (runs (cat name " cut") (fx+ (len wire) 1) (lambda ((i i64)) -> str (funcall f (sub wire 0 i)))))
+
+  ;; Text with bytes i to i + drop - 1 replaced by new.
+  (def- splice ((wire str) (i i64) (drop i64) (new str)) -> str (cat (sub wire 0 i) new (sub wire (fx+ i drop) (len wire))))
+
+  ;; Results of f with each byte of text in turn replaced by each byte of bytes.
+  (def- replaced ((name str) (wire str) (f (fn (str) str)) (news str) (k i64)) -> str
+    (if (fx>= k (len news)) ""
+      (let ((new (sub news k (fx+ k 1))))
+        (cat (runs (cat name " set " (hex new)) (len wire) (lambda ((i i64)) -> str (funcall f (splice wire i 1 new))))
+             (replaced name wire f news (fx+ k 1))))))
+
+  ;; Results of f for every copy of text in which one byte is lost, doubled, or replaced by NUL, LF, CR, blank, colon or 0xff.
+  (def edits ((name str) (wire str) (f (fn (str) str))) -> str
+    (cat (runs (cat name " lost") (len wire) (lambda ((i i64)) -> str (funcall f (splice wire i 1 ""))))
+         (runs (cat name " doubled") (len wire) (lambda ((i i64)) -> str (funcall f (splice wire i 0 (sub wire i (fx+ i 1))))))
+         (replaced name wire f (unhex "000a0d203aff") 0)))
+
+  ;; Results of f for text in two parts, cut at every place.
+  (def splits ((name str) (wire str) (f (fn (str str) str))) -> str
+    (runs (cat name " split") (fx+ (len wire) 1) (lambda ((i i64)) -> str (funcall f (sub wire 0 i) (sub wire i (len wire))))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
