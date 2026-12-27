@@ -297,16 +297,19 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         committedImageRefCounts.put(key, Integer.valueOf(cur != null ? cur.intValue() + 1 : 1));
     }
 
-    private int decImageRef(AlienImageLruCache.Key key) {
-        if (key == null) return 0;
+    private boolean releaseImageRef(AlienImageLruCache.Key key, boolean pinned) {
+        if (key == null) return false;
+        if (pinned) imageCache.unpin(key);
         Integer cur = committedImageRefCounts.get(key);
-        if (cur == null || cur.intValue() <= 1) {
-            committedImageRefCounts.remove(key);
-            return 0;
+        if (cur != null && cur.intValue() > 1) {
+            committedImageRefCounts.put(key, Integer.valueOf(cur.intValue() - 1));
+            return pinned;
         }
-        int next = cur.intValue() - 1;
-        committedImageRefCounts.put(key, Integer.valueOf(next));
-        return next;
+        committedImageRefCounts.remove(key);
+        // The headless job has no worker to wait for. Release it without publishing.
+        imageCache.releaseInFlight(key, false, null);
+        imageCache.removeWaiting(key);
+        return true;
     }
 
     private boolean hasCommittedImageRef(AlienImageLruCache.Key key) {
@@ -370,17 +373,15 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         if (n == null || n.kind != AmProtocol.VIEW_IMAGE) return;
         AlienImageLruCache.Key oldKey = n.committedImageKey;
         n.committedImageKey = null;
-        if (oldKey != null) {
-            if (n.imagePinned) { imageCache.unpin(oldKey); n.imagePinned = false; }
-            if (decImageRef(oldKey) == 0) {
-                imageCache.cancelInFlight(oldKey);
-                imageCache.releaseInFlight(oldKey, false, null);
-                imageCache.removeWaiting(oldKey);
-            }
-        }
+        releaseImageRef(oldKey, n.imagePinned);
+        if (oldKey != null) n.imagePinned = false;
+        discardImageCandidate(n);
+    }
+
+    private static void discardImageCandidate(HeadlessNode n) {
         n.pendingImageKey = null;
         n.imageDirty = false;
-        n.displayedImageSource = "";
+        n.displayedImageSource = (n.committedImageKey != null && n.imagePinned) ? n.committedImageKey.canonicalSource : "";
     }
 
     private void stageNodeImageCandidate(HeadlessNode n) {
@@ -393,9 +394,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
         AlienImageLruCache.Key nextKey = (src != null && longSide > 0) ? new AlienImageLruCache.Key(src, longSide, imagePolicyGen) : null;
         boolean matchesCommitted = (nextKey == null) ? (n.committedImageKey == null) : nextKey.equals(n.committedImageKey);
         if (matchesCommitted) {
-            n.pendingImageKey = null;
-            n.imageDirty = false;
-            n.displayedImageSource = (n.committedImageKey != null && n.imagePinned) ? n.committedImageKey.canonicalSource : "";
+            discardImageCandidate(n);
         } else {
             n.displayedImageSource = "";
             n.pendingImageKey = nextKey;
@@ -406,11 +405,7 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
     @Override
     public void onCandidateAborted() {
         for (HeadlessNode n : nodes.values()) {
-            if (n.imageDirty) {
-                n.pendingImageKey = null;
-                n.imageDirty = false;
-                n.displayedImageSource = (n.committedImageKey != null && n.imagePinned) ? n.committedImageKey.canonicalSource : "";
-            }
+            if (n.imageDirty) discardImageCandidate(n);
         }
         pendingFocusRootId = 0L;
         if (onCandidateAbortedHook != null) { Runnable h = onCandidateAbortedHook; onCandidateAbortedHook = null; h.run(); }
@@ -423,15 +418,18 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
             pendingFocusRootId = 0L;
         }
         if (profile != AmProtocol.PROFILE_WAVE3_V1) return;
-        ArrayList<HeadlessNode> dirtyNodes = new ArrayList<HeadlessNode>();
+        ArrayList<HeadlessNode> misses = new ArrayList<HeadlessNode>();
         ArrayList<AlienImageLruCache.Key> oldKeys = new ArrayList<AlienImageLruCache.Key>();
-        ArrayList<Boolean> oldPinned = new ArrayList<Boolean>(), hitCache = new ArrayList<Boolean>();
+        ArrayList<Boolean> oldPinned = new ArrayList<Boolean>();
         /* Phase 1: commit new keys, increment refcounts, and pin cache hits before releasing old keys. */
         for (HeadlessNode n : nodes.values()) {
             if (n.kind != AmProtocol.VIEW_IMAGE || !n.imageDirty) continue;
             n.imageDirty = false;
             AlienImageLruCache.Key oldKey = n.committedImageKey, newKey = n.pendingImageKey;
-            boolean wasPinned = n.imagePinned, hit = false;
+            if (oldKey != null) {
+                oldKeys.add(oldKey);
+                oldPinned.add(n.imagePinned);
+            }
             n.pendingImageKey = null; n.committedImageKey = newKey; n.imagePinned = false;
             incImageRef(newKey);
             if (newKey == null || !isImageSourceAllowed(newKey.canonicalSource)) {
@@ -441,32 +439,20 @@ public final class HeadlessAndroidBackend implements AlienViewBackend {
                 if (imageCache.getCached(newKey) != null) {
                     n.imagePinned = imageCache.pin(newKey);
                     n.displayedImageSource = newKey.canonicalSource;
-                    hit = true;
+                } else {
+                    misses.add(n);
                 }
             }
-            dirtyNodes.add(n); oldKeys.add(oldKey);
-            oldPinned.add(Boolean.valueOf(wasPinned)); hitCache.add(Boolean.valueOf(hit));
         }
         /* Phase 2: release old keys via O(1) refcounts and drain waiting queue on freed capacity. */
         boolean releasedAny = false;
-        for (int i = 0; i < dirtyNodes.size(); i++) {
-            AlienImageLruCache.Key oldKey = oldKeys.get(i);
-            if (oldKey == null) continue;
-            if (oldPinned.get(i).booleanValue()) { imageCache.unpin(oldKey); releasedAny = true; }
-            if (decImageRef(oldKey) == 0) {
-                imageCache.cancelInFlight(oldKey);
-                imageCache.releaseInFlight(oldKey, false, null);
-                imageCache.removeWaiting(oldKey);
-                releasedAny = true;
-            }
+        for (int i = 0; i < oldKeys.size(); i++) {
+            releasedAny |= releaseImageRef(oldKeys.get(i), oldPinned.get(i));
         }
         if (releasedAny) drainHeadlessWaitingQueue();
         /* Phase 3: admit or enqueue cache misses in oldest-request-generation FIFO order. */
-        for (int i = 0; i < dirtyNodes.size(); i++) {
-            if (hitCache.get(i).booleanValue()) continue;
-            HeadlessNode n = dirtyNodes.get(i);
+        for (HeadlessNode n : misses) {
             AlienImageLruCache.Key newKey = n.committedImageKey;
-            if (newKey == null || !isImageSourceAllowed(newKey.canonicalSource)) continue;
             if (imageCache.isInFlight(newKey)) { imageCache.uncancelInFlight(newKey, n.imageRequestGen); continue; }
             long estBytes = AlienImageLruCache.rgba8Bytes(newKey.targetLongSide, newKey.targetLongSide);
             if (estBytes <= 0L || estBytes > AlienImageLruCache.MAX_DECODED_PIXEL_BUDGET_BYTES) continue;
