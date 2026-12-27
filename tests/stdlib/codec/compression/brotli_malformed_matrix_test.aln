@@ -27,6 +27,15 @@
 ;;; error by itself in Brotli: the decoder reads it as a static dictionary
 ;;; reference, so the hostile cases make that reference invalid instead.
 ;;;
+;;; The fast command loop hands over to slower code near the end of the
+;;; input and near the output cap, and both handovers have been wrong
+;;; before. The stream-end rows put a block's last command across the
+;;; final eight input bytes, for every tail from 0 to 16 bytes, while the
+;;; dense stream sits on, just above, and just below its exact cap.
+;;; cap-probe and tree-probe export two of these for the runner, which
+;;; bounds what they allocate, because falling off the fast loop or
+;;; reserving space for trees that never arrive shows up there first.
+;;;
 ;;; oracle-streams-hex exports the same registry the tests consume, with
 ;;; each valid stream's output length and SHA-256, so a runner can feed
 ;;; every stream to the reference brotli -dc without a second copy of
@@ -34,6 +43,7 @@
 ;;; Runs with --strict-types --caps none.
 (import result :as res)
 (import brotli :as br)
+(import brotli_huff :as bh)
 
 ;; One registry row: kind 0 expects exact output, kind 1 an exact
 ;; BrotliCorrupt reason, and kind 2 BrotliTrailing.
@@ -396,6 +406,157 @@
                          (fxand p 255) 6)))
     (bw-finish (bw-dist-extra (bw-cmd-extra w1 1 65535) p))))
 
+;; Finish a stream with k plain bytes and the empty last block, or with the
+;; empty last block alone when k is 0.
+(def- finish-tail ((w Bw) (k i64)) -> str
+  (bw-finish (if (fx= k 0) (bw-puts w (list (cons 1 1) (cons 1 1))) (bw-tail-plain w (rep-str "z" k)))))
+
+;; Sixty-four distinct bytes of history for the overlapping copies.
+(def- hist64 () -> str "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+/")
+
+;; s with n more bytes copied from dist back, overlap included. Such a copy
+;; just repeats the last dist bytes, so it needs no byte-by-byte loop.
+(def- lz-extend ((s str) (dist i64) (n i64)) -> str
+  (let* ((per (sub s (fx- (len s) dist) (len s))) (q (fx/ n dist)))
+    (cat s (rep-str per q) (sub per 0 (fx- n (fx* q dist))))))
+
+;; Write a four-symbol distance code whose third symbol takes three bits.
+;; Wide distances matter below: with eight bits or more between the last
+;; input check and the end of the command, some tail length always leaves the
+;; command straddling the final eight input bytes, whatever the alignment.
+(def- bw-deep-dist ((w Bw) (dsym i64)) -> Bw (bw-simple w (list 0 1 dsym 63) 6 1))
+
+;; Header for a non-last block with two command block types, the first of
+;; them one command long. The type and count codes hold one symbol each, so
+;; a switch to the second type costs just the count's two extra bits.
+(def- bw-two-cmd-types ((w Bw) (mlen i64)) -> Bw
+  (let* ((w1 (bw-varu8 (bw-varu8 (bw-meta w nil mlen nil) 1) 2))
+         (w2 (bw-varu8 (bw-put (bw-simple1 (bw-simple1 w1 1 2) 0 5) 0 2) 1)))
+    (bw-varu8 (bw-varu8 (bw-puts w2 (list (cons 0 2) (cons 0 4) (cons 0 2))) 1) 1)))
+
+;; A block that ends on a long overlapping copy, one literal and then 2118
+;; bytes at distance 64. With two set, that command also uses up the first
+;; of two command block types, and the decoder must see that the block is
+;; complete before it looks for a switch that isn't there. With more also
+;; set, the switch is real, and the command after it, two literals and four
+;; bytes at the previous distance, only exists in the second type's code.
+(def- end-overlap ((two bool) (more bool) (k i64)) -> str
+  (let* ((p (dist-pack 64)) (mlen (if more 2125 2119))
+         (w0 (bw-raw (bw-align (bw-meta (bw-start) nil 64 t)) (hist64)))
+         (w1 (bw-simple1 (if two (bw-two-cmd-types w0 mlen) (bw-varu8 (bw-comp w0 nil mlen 0 1) 1)) 65 8))
+         (w2 (bw-simple1 w1 (cmd-sym 1 2118) 10))
+         (w3 (bw-deep-dist (if two (bw-simple1 w2 (cmd-sym 2 4) 10) w2) (fxand p 255)))
+         (w4 (bw-dist-extra (bw-put (bw-cmd-extra w3 1 2118) 3 3) p)))
+    (finish-tail (if more (bw-puts w4 (list (cons 0 2) (cons 0 1))) w4) k)))
+
+;; What end-overlap decodes to in front of its tail.
+(def- end-overlap-want ((more bool)) -> str
+  (let ((s (lz-extend (cat (hist64) "A") 64 2118)))
+    (if more (lz-extend (cat s "AA") 64 4) s)))
+
+;; A block that ends on a transformed dictionary word, "domain" through
+;; transform 73, whose distance takes 16 extra bits.
+(def- end-dict ((k i64)) -> str
+  (let* ((p (dist-pack (fx+ 2 (fxor (fxshl 73 11) 1))))
+         (w1 (bw-varu8 (bw-comp (bw-start) nil 20 0 1) 1))
+         (w2 (bw-deep-dist (bw-simple1 (bw-simple1 w1 67 8) (cmd-sym 1 6) 10) (fxand p 255))))
+    (finish-tail (bw-dist-extra (bw-put w2 3 3) p) k)))
+
+;; Rows for the four shapes above at every tail from k to 16 bytes, where
+;; the tail decides which side of the final eight input bytes the last
+;; command starts and ends on.
+(def- end-cases ((k i64) (acc (list MCase))) -> (list MCase)
+  (if (fx> k 16) acc
+    (let ((tail (rep-str "z" k)) (n (str k)) (done (end-overlap-want nil)))
+      (end-cases (fx+ k 1)
+        (cons (make-mcase (cat "end-overlap-" n) (end-overlap nil nil k) (cat done tail) 0)
+          (cons (make-mcase (cat "end-dict-" n) (end-dict k) (cat "C the domain of the " tail) 0)
+            (cons (make-mcase (cat "end-switch-done-" n) (end-overlap t nil k) (cat done tail) 0)
+              (cons (make-mcase (cat "end-switch-more-" n) (end-overlap t t k) (cat (end-overlap-want t) tail) 0)
+                acc))))))))
+
+;; Write commands i to n-1, each one literal, alternating between two
+;; one-bit codes, and 2112 bytes at distance 64.
+(def- bw-grow-cmds ((w Bw) (i i64) (n i64)) -> Bw
+  (if (fx>= i n) w
+    (bw-grow-cmds (bw-dist-extra (bw-put (bw-cmd-extra w 1 2112) (fxand i 1) 1) (dist-pack 64)) (fx+ i 1) n)))
+
+;; A block of 61 such commands. Its 128,893 bytes come from so little input
+;; that the decoder starts with a 64 KiB buffer, and of that the fast loop
+;; may use 65,504 bytes, which is 31 whole commands and the next literal. The
+;; copy behind that literal has to survive the move to a larger buffer.
+(def- grow-stream () -> str
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 64 t)) (hist64)))
+         (w1 (bw-puts w0 (list (cons 0 1) (cons 1 2) (cons 128892 20) (cons 0 1))))
+         (w2 (bw-puts (bw-varu8 (bw-varu8 (bw-varu8 w1 1) 1) 1) (list (cons 0 2) (cons 0 4) (cons 0 2))))
+         (w3 (bw-simple (bw-varu8 (bw-varu8 w2 1) 1) (list 65 66) 8 0))
+         (w4 (bw-simple1 (bw-simple1 w3 (cmd-sym 1 2112) 10) (fxand (dist-pack 64) 255) 6)))
+    (finish-tail (bw-grow-cmds w4 0 61) 32)))
+
+;; What commands i to n-1 of the growing block append to s.
+(def- grow-want ((s str) (i i64) (n i64)) -> str
+  (if (fx>= i n) s
+    (grow-want (lz-extend (cat s (if (fx= (fxand i 1) 0) "A" "B")) 64 2112) (fx+ i 1) n)))
+
+;; The value of one lowercase hex digit.
+(def- hex-nib ((b i64)) -> i64 (if (fx>= b 97) (fx- b 87) (fx- b 48)))
+
+;; Append the bytes that the hex digits from i on spell out.
+(def- unhex-loop ((h str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len h)) (strbuf-to-str sb)
+    (unhex-loop h (fx+ i 2)
+      (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte h i)) 4) (hex-nib (byte h (fx+ i 1))))))))
+
+;; Raw bytes of a lowercase hex literal.
+(def- hx ((h str)) -> str (unhex-loop h 0 (strbuf-new (fxshr (len h) 1))))
+
+;; Streams the reference encoder wrote with a flush before the last few
+;; bytes. The first two end their compressed block on a run, and the other
+;; two on a static dictionary word, all inside the final eight input bytes.
+(def- flushed-cases () -> (list MCase)
+  (list
+    (make-mcase "flushed-run-97"
+      (hx (cat "0b2f000080aaaaaaeaff74a7cb5100e47690935c04400044f8262003703016"
+               "44629218e04e9b4b988eeac458c58877c2000800086f6b03"))
+      (cat "{\"log\":\"start\"}" (rep-str "=" 80) "ok") 0)
+    (make-mcase "flushed-run-39"
+      (hx "0b120000a046f006e0602c88c42431c09d36561b61000800080a6b03") (cat "x" (rep-str "#" 36) "\nk") 0)
+    (make-mcase "flushed-dict-word"
+      (hx "5160004026509323fd9d606651f25b696b055231cae12e82712e2f0d1000086f787803")
+      "{\"log\":\"play\"} governmentoxx" 0)
+    (make-mcase "flushed-dict-utf8"
+      (hx "830800f8a5a1617b691721f2143a2a410c976d810108000882d003")
+      (hx "e4b8ade59bbd20d0bdd0b0d0b4d0bad0bed182d0") 0)))
+
+;; Write n commands, each one literal, alternating between two one-bit
+;; codes, and a four-byte copy at distance 5 with two extra bits of zero.
+(def- bw-dense ((w Bw) (i i64) (n i64)) -> Bw
+  (if (fx>= i n) w (bw-dense (bw-put w (fxand i 1) 3) (fx+ i 1) n)))
+
+;; One block of 13,000 short commands behind eight plain bytes. Every group
+;; of five output bytes is a new literal and the four bytes "4567", which
+;; the copy carries forward from the group before it.
+(def- dense-stream () -> str
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 8 t)) "01234567"))
+         (w1 (bw-simple (bw-varu8 (bw-comp w0 nil 65000 0 1) 1) (list 65 66) 8 0))
+         (w2 (bw-simple1 (bw-simple1 w1 (cmd-sym 1 4) 10) (fxand (dist-pack 5) 255) 6)))
+    (finish-tail (bw-dense w2 0 13000) 16)))
+
+;; What the dense stream decodes to.
+(def- dense-want () -> str (cat "01234567" (rep-str "A4567B4567" 6500) (rep-str "z" 16)))
+
+;; Write n one-symbol literal codes, twelve bits apiece.
+(def- bw-one-sym-trees ((w Bw) (n i64)) -> Bw
+  (if (fx<= n 0) w (bw-one-sym-trees (bw-simple1 w 65 8) (fx- n 1))))
+
+;; Write k two-byte blocks that each declare 254 literal trees and define
+;; every one of them with a single symbol, the cheapest tree on the wire.
+(def- bw-tree-flood ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) w
+    (let* ((w1 (bw-simple1 (bw-put (bw-comp w nil 2 0 254) 0 1) 0 8))
+           (w2 (bw-one-sym-trees (bw-varu8 (bw-put w1 0 1) 1) 254)))
+      (bw-tree-flood (bw-simple1 (bw-simple1 w2 (cmd-sym 2 2) 10) 0 6) (fx- k 1)))))
+
 ;; An empty stream at a chosen window, written as WBITS fields plus the
 ;; empty last block.
 (def- empty-wbits ((fields (list (pair i64 i64)))) -> str
@@ -467,6 +628,38 @@
       "0123456789ABCDEF0123" 0)
     (make-mcase "multi-meta-block" (multi-stream) "ABCDABCD" 0)
     (make-mcase "bomb-64k" (bomb-stream) (rep-str "A" 65536) 0)))
+
+;; Write n literal trees whose code-length code has one symbol, so each tree
+;; takes 40 bits on the wire but costs over 500 units of decoder work.
+(def- bw-costly-trees ((w Bw) (n i64)) -> Bw
+  (if (fx<= n 0) w
+    (bw-costly-trees (bw-cl w (list 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)) (fx- n 1))))
+
+;; Write n two-byte copies at distance 4. At five units of work for two
+;; bytes, no other command costs the decoder as much per output byte.
+(def- bw-dear-copies ((w Bw) (n i64)) -> Bw
+  (if (fx<= n 0) w (bw-dear-copies (bw-puts w (list (cons 0 1) (cons 1 1))) (fx- n 1))))
+
+;; A block of 135 costly trees leaves little of the work budget. The block
+;; after it spends that on m dear copies, puts 1 at the head of the distance
+;; ring, and then asks for three less than that. Whichever comes first, the
+;; end of the budget or that bad distance, has to be what gets reported.
+;; Copies behind the bad distance keep the stream length the same for all m.
+(def- work-edge-stream ((m i64)) -> str
+  (let* ((w1 (bw-simple1 (bw-put (bw-comp (bw-start) nil 4 0 135) 0 1) 0 8))
+         (w2 (bw-costly-trees (bw-varu8 (bw-put w1 0 1) 1) 135))
+         (w3 (bw-put (bw-simple1 (bw-simple1 w2 (cmd-sym 4 2) 10) 0 6) 0 8))
+         (w4 (bw-simple1 (bw-simple1 (bw-varu8 (bw-comp w3 nil 200 0 1) 1) 65 8) (cmd-sym 0 2) 10))
+         (w5 (bw-puts (bw-dear-copies (bw-simple w4 (list 17 8 16) 6 0) m) (list (cons 3 2) (cons 0 1) (cons 1 2)))))
+    (finish-tail (bw-dear-copies w5 (fx- 60 m)) 32)))
+
+;; Every valid row: the wire-format shapes, the flushed encoder streams, the
+;; stream-end sweep, and the block that outgrows its first buffer.
+(def- all-valid-cases () -> (list MCase)
+  (append (valid-cases)
+    (append (flushed-cases)
+      (end-cases 0 (list (make-mcase "grow-mid-command" (grow-stream)
+                                     (cat (grow-want (hist64) 0 61) (rep-str "z" 32)) 0))))))
 
 ;; A stream cut short inside a plain payload, and its metadata twin.
 (def- trunc-payload ((metadata bool)) -> str
@@ -651,6 +844,73 @@
               (equal (br/brotli-decompress-limits d (bomb-stream) 0 16777216)
                      (br/BrotliOutputLimit))))))
 
+;; The dense stream has to decode at its exact cap and any larger one, and
+;; stop with BrotliOutputLimit at any smaller one. Deltas of 31 to 33 sit on
+;; either side of the slack the fast loop keeps behind the caller's cap, and
+;; past the 16-byte tail, a delta of -17 leaves the dense block itself one
+;; byte larger than the cap.
+(def- check-dense-caps ((d br/BrotliDict) (s str) (want str) (deltas (list i64))) -> bool
+  (if (null deltas) t
+    (let ((k (car deltas)))
+      (and (chk (cat "dense stream at cap " (str k))
+                (equal (br/brotli-decompress-limits d s (fx+ (len want) k) 16777216)
+                       (if (fx< k 0) (br/BrotliOutputLimit) (br/BrotliOk want))))
+           (check-dense-caps d s want (cdr deltas))))))
+
+;; Each dear copy costs five units of work and each output byte the cap
+;; allows adds four, so every copy in front of the bad distance moves the
+;; first cap that reaches it by 5/4 of a byte. The fast loop doesn't count
+;; work per command, so it would report the bad distance too early if its
+;; driver let it run even slightly past the budget.
+(def- check-work-edge ((d br/BrotliDict) (m i64)) -> bool
+  (if (fx> m 60) t
+    (let ((s (work-edge-stream m)) (cap (fxshr (fx+ (fx* 5 m) 1044) 2)))
+      (and (chk (cat "work budget ends before bad distance " (str m))
+                (equal (br/brotli-decompress-limits d s (fx- cap 1) 16777216) (br/BrotliWorkBudget)))
+           (chk (cat "work budget reaches bad distance " (str m))
+                (equal (br/brotli-decompress-limits d s cap 16777216) (br/BrotliCorrupt "non-positive-distance")))
+           (check-work-edge d (fx+ m 1))))))
+
+;; More trees than auxiliary entries can never fit, so the tree reader says
+;; so before it reads anything, while a count that might fit goes on to find
+;; the empty input.
+(def- check-tree-headroom ((headroom i64) (want bh/HuffErr)) -> bool
+  (chk (cat "254 trees with " (str headroom) " auxiliary entries left")
+       (match (bh/br-read-prefix-trees-flat-rb (bh/br-bits-new "" 1048576 headroom) 254 256 8)
+         ((res/Err e) (equal e want)) (_ nil))))
+
+;; Root widths outside 8 to 10 don't fit the packed descriptors, so the tree
+;; reader has to refuse them before it reads any input.
+(def- check-root-widths ((st bh/BrBits) (widths (list i64))) -> bool
+  (if (null widths) t
+    (and (chk (cat "root width " (str (car widths)) " refused")
+              (match (bh/br-read-prefix-trees-flat-rb st 254 256 (car widths))
+                ((res/Err e) (equal e (bh/HuffCorrupt "bad-root-bits"))) (_ nil)))
+         (check-root-widths st (cdr widths)))))
+
+;; 254 one-symbol trees need 254 table entries and 254 descriptors at every
+;; legal root width. A context-map index that names no tree packs to
+;; descriptor 0 instead of whatever is stored past the last descriptor.
+(def- check-tree-reader ((widths (list i64))) -> bool
+  (let ((st (bh/br-bits-new (bw-finish (bw-one-sym-trees (bw-new) 254)) 1048576 1048576)))
+    (if (null widths)
+      (and (check-root-widths st (list 7 11 0 -1 1024))
+           (chk "no trees outranks a bad root width"
+                (match (bh/br-read-prefix-trees-flat-rb st 0 256 7)
+                  ((res/Err e) (equal e (bh/HuffCorrupt "bad-tree-count"))) (_ nil))))
+      (match (bh/br-read-prefix-trees-flat-rb st 254 256 (car widths))
+        ((res/Err _) (error "FAIL: one-symbol trees rejected"))
+        ((res/Ok p)
+         (let* ((flat (car (car p))) (info (cdr (car p)))
+                (cmap (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 0) 1 253) 2 254) 3 -1))
+                (packed (bh/br-pack-cmap cmap info t)))
+           (and (chk "one table entry per one-symbol tree" (fx= (i32-vec-len flat) 254))
+                (chk "one descriptor per tree" (fx= (i32-vec-len info) 254))
+                (chk "last tree descriptor" (fx= (i32-vec-ref packed 1) (fxshl 253 10)))
+                (chk "context-map index past the last tree" (fx= (i32-vec-ref packed 2) 0))
+                (chk "negative context-map index" (fx= (i32-vec-ref packed 3) 0))
+                (check-tree-reader (cdr widths)))))))))
+
 ;; Append the lowercase hex form of s starting at i.
 (def- hex-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
   (if (fx>= i (len s)) sb
@@ -677,7 +937,28 @@
 ;; decode there to the hashed output, and kinds 1 and 2 have to come back
 ;; as corrupt input.
 (def oracle-streams-hex () -> str
-  (oracle-loop (append (valid-cases) (hostile-cases)) (strbuf-new 8192)))
+  (oracle-loop (append (all-valid-cases) (hostile-cases)) (strbuf-new 65536)))
+
+;; Load the dictionary or stop.
+(def- dict () -> br/BrotliDict
+  (match (br/brotli-dict-load) ((res/Ok d) d) ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))))
+
+;; Decode the dense stream at its exact cap plus delta. Returns the output
+;; length, or -1 for BrotliOutputLimit.
+(def cap-probe ((delta i64)) -> i64
+  (match (br/brotli-decompress-limits (dict) (dense-stream) (fx+ (len (dense-want)) delta) 16777216)
+    ((br/BrotliOk v) (len v)) ((br/BrotliOutputLimit) -1) (_ (error "FAIL: cap-probe"))))
+
+;; Decode w until rounds runs out, adding up the output lengths.
+(def- tree-rounds ((d br/BrotliDict) (w str) (rounds i64) (acc i64)) -> i64
+  (if (fx<= rounds 0) acc
+    (match (dec d w)
+      ((br/BrotliOk v) (tree-rounds d w (fx- rounds 1) (fx+ acc (len v)))) (_ (error "FAIL: tree-probe")))))
+
+;; Decode a 40-block flood of one-symbol trees rounds times, so a caller can
+;; subtract one round from two and see what a single decode allocates.
+(def tree-probe ((rounds i64)) -> i64
+  (tree-rounds (dict) (finish-tail (bw-tree-flood (bw-start) 40) 16) rounds 0))
 
 ;; Run the whole matrix: registry outcomes, caps and trailing bytes for
 ;; every valid stream, truncation sweeps, and policy limits.
@@ -685,9 +966,9 @@
   (match (br/brotli-dict-load)
     ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
     ((res/Ok d)
-     (let ((valid (valid-cases)) (hostile (hostile-cases)))
+     (let ((valid (all-valid-cases)) (hostile (hostile-cases)))
        (if (and (chk "valid case count" (fx= (check-cases d valid 0) (len valid)))
-                (chk "valid registry is not empty" (fx>= (len valid) 40))
+                (chk "valid registry is complete" (fx= (len valid) 118))
                 (chk "hostile case count" (fx= (check-cases d hostile 0) (len hostile)))
                 (chk "hostile registry is not empty" (fx>= (len hostile) 30))
                 (check-caps d valid)
@@ -696,6 +977,14 @@
                 (check-prefixes d "complex" (complex-stream) 0)
                 (check-prefixes d "multi" (multi-stream) 0)
                 (check-prefixes d "dictionary" (dict-stream 44 0 8 8) 0)
+                (check-prefixes d "flushed" (mcase-wire (car (flushed-cases))) 0)
+                (check-dense-caps d (dense-stream) (dense-want)
+                                  (list 65536 33 32 31 1 0 -1 -16 -17 -31 -32 -33 -5000 -65023 -65024))
+                (check-work-edge d 0)
+                (check-tree-headroom 253 (bh/HuffAux))
+                (check-tree-headroom 254 (bh/HuffCorrupt "eof"))
+                (check-tree-reader (list 8 9 10))
+                (chk "tree flood output" (fx= (tree-probe 1) 96))
                 (check-policy d))
          "BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED"
          (error "FAIL: brotli_malformed_matrix_test"))))))
