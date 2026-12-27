@@ -12,6 +12,7 @@
 (import media_simd_helpers :as simd)
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-abort "abort" () -> void)
 (extern-c c-dlopen "dlopen" ((path c-ptr) (flags i32)) -> c-ptr)
@@ -1278,15 +1279,34 @@
       2
       (progn (print-err "FAIL neg-oob: expected DriverCtx ASan/canary/slot-bounds guards to catch OOB") 0))))
 
-;; Entry point: `sdk_c [--neg-oob-check|s2|s3|s4|s4_td|s5|s6|s7]` (s2..s7 only in AMM_TESTING builds).
+;; Planted fault (--neg-uninit-check): passes 64 uninitialised bytes to the SDK, which must branch on them. The clean
+;; shutdown leaves that as the only error for Memcheck to report; the process exits 0 whatever those bytes hold.
+(def- neg-uninit-check () -> i64 (!io !ffi)
+  (let* ((in (c-malloc 64)) (ori (zalloc 1)))
+    (amm-exif in 64 ori)
+    (chk (= (amm-shutdown) (e-ok)) "shutdown")
+    (free-all (list in ori))
+    0))
+
+;; Planted fault (--neg-leak-check): drops the only pointer to a 40-byte block. The process itself exits 0.
+(def- neg-leak-check () -> i64 !ffi
+  (progn (c-malloc 40) 0))
+
+;; Runs planted-fault mode name and returns its exit status, or -1 when name is not one.
+(def- run-neg-check ((name str)) -> i64 (!io !ffi)
+  (cond ((equal name "--neg-oob-check") (neg-oob-check))
+        ((equal name "--neg-uninit-check") (neg-uninit-check))
+        ((equal name "--neg-leak-check") (neg-leak-check))
+        (t -1)))
+
+;; Entry point: `sdk_c [--neg-oob-check|--neg-uninit-check|--neg-leak-check|s2|s3|s4|s4_td|s5|s6|s7]` (s2..s7 only in AMM_TESTING builds).
 (def main () -> i64 (!io !ffi)
   (init-driver-ctx)
   (let* ((args (sys-argv))
-         (name (if (fx>= (len args) 2) (at args 1) "")))
-    (if (equal name "--neg-oob-check")
-      (let ((rc (neg-oob-check)))
-        (fini-driver-ctx)
-        rc)
+         (name (if (fx>= (len args) 2) (at args 1) ""))
+         (neg (run-neg-check name)))
+    (if (fx>= neg 0)
+      (progn (fini-driver-ctx) neg)
       (let* ((build (b-set-hooks -2)) (prof (fxand build 15)) (testing (fx> (fxand build 16) 0))
              (png (tiny-png)) (vp8 (tiny-vp8)) (pfx (cat "AMM_SDK_C_TEST_OK (profile=" (str prof))))
         (test-abi-layout)

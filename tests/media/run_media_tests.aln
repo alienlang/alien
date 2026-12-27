@@ -16,6 +16,7 @@
 
 (import codec_parity_driver :as dispatch)
 (import golden_set :as gs)
+(import memcheck.support :as mcs)
 (import png_rows_checks :as prc)
 (import sh :as sh)
 (import test_tree :as tt)
@@ -1671,14 +1672,6 @@
     fails
     (sdk-c-configs wdir drv leaf state (cdr cfgs) env (+ fails (sdk-c-config wdir drv leaf state (car cfgs) env)))))
 
-;; True when cc builds and runs a trivial C program with the given sanitizer flags (no masking of real build errors).
-(def- sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs !exec)
-  (let* ((src (sh/path-join wdir (cat "san_probe_" tag ".c")))
-         (bin (sh/path-join wdir (cat "san_probe_" tag)))
-         (_ (write-file src "int main(void) { return 0; }\n"))
-         (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
-    (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0))))
-
 ;; The clang used for clang and sanitizer builds: $ALIEN_CLANG_BIN when set, else clang on PATH ("" when absent).
 (def- sdk-c-clang () -> str (!fs-ro !exec)
   (let ((v (sh/getenv "ALIEN_CLANG_BIN")))
@@ -1690,8 +1683,8 @@
          (tsan (list "-DAMM_TESTING" "-g" "-fsanitize=thread"))
          (state (sh/path-join wdir "sdk_c_state.o"))
          (state-tsan (sh/path-join wdir "sdk_c_state_tsan.o"))
-         (a-ok (sdk-c-san-ok cc wdir "asan" (cdr asan)))
-         (t-ok (sdk-c-san-ok cc wdir "tsan" (cdr tsan)))
+         (a-ok (mcs/sdk-c-san-ok cc wdir "asan" (cdr asan)))
+         (t-ok (mcs/sdk-c-san-ok cc wdir "tsan" (cdr tsan)))
          (fa (if a-ok
                (sdk-c-configs wdir drv leaf state (list (list "asan_p0" cc "0" asan all-m) (list "asan_p1" cc "1" asan all-m))
                               (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")) 0)
@@ -1702,16 +1695,19 @@
                (progn (print (cat "[SKIP] sdk_c TSan: sanitizer runtime unavailable for " cc)) 0))))
     (list (+ fa ft) (+ (if a-ok 0 1) (if t-ok 0 1)))))
 
-;; Valgrind memcheck (errors and definite/indirect/possible leaks fail) over every mode of both gcc AMM_TESTING binaries.
-(def- sdk-c-valgrind ((wdir str) (all-m (list str))) -> (list i64) (!io !fs-ro !exec)
+;; Valgrind memcheck (errors and definite/indirect/possible leaks fail) over every mode of both gcc AMM_TESTING binaries,
+;; then over two planted faults that it must still report.
+(def- sdk-c-valgrind ((wdir str) (all-m (list str))) -> (list i64) (!io !fs !fs-ro !exec)
   (let ((vg (sh/which "valgrind")))
     (if (null vg)
       (progn (print "[SKIP] sdk_c valgrind: valgrind not found") (list 0 1))
       (let ((pre (list vg "-q" "--fair-sched=yes" "--error-exitcode=42" "--leak-check=full"
-                       "--errors-for-leak-kinds=definite,indirect,possible"))
-            (env (list (cons "DEBUGINFOD_URLS" ""))))
+                       "--errors-for-leak-kinds=definite,indirect,possible" (mcs/ld-preload-supp! wdir)))
+            (env (list (cons "DEBUGINFOD_URLS" "")))
+            (p1 (sh/path-join wdir "sdk_c_p1")))
         (list (+ (sdk-c-run-modes pre env (sh/path-join wdir "sdk_c_p0") "valgrind_p0" all-m 0)
-                 (sdk-c-run-modes pre env (sh/path-join wdir "sdk_c_p1") "valgrind_p1" all-m 0))
+                 (sdk-c-run-modes pre env p1 "valgrind_p1" all-m 0)
+                 (mcs/planted-faults (append (list (timeout-path) "300") pre) env p1 "valgrind_p1"))
               0)))))
 
 ;; Build the standalone and packaged leaf variants, and the C header amm_core.c includes, with the mobile builds' checks.
