@@ -336,7 +336,7 @@
            (_fm (free-all! sess more))
            (bad (cg/cg-copy-into! sess h (assert-ok "alloc f64" (cg/cg-alloc! sess "f64" 4)))))
       (assert-err-substr "mismatched COPY_INTO aborts the capture" bad
-                         "COPY_INTO requires matching CUDA slots (CUDA Graph capture aborted)")
+                         "COPY_INTO requires matching writable CUDA slots (CUDA Graph capture aborted)")
       (assert-err-substr "END after the aborted capture" (cg/cg-end! sess) "no active CUDA Graph capture")
       (assert-ok "session healthy after the aborted capture" (rt/rt-ping sess)))
     ;; Shutdown with an open capture still holding deferred frees.
