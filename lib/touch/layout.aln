@@ -113,12 +113,13 @@
       ((fx< (len tag) -1) (mk-laynode vnode frame children lw si tag))
       (t (make-layoutnode vnode frame children lw si))))
 
-  ;; True iff rectangle (x, y, w, h) leaves the q4 coordinate bounds [AM_Q4_COORD_MIN, AM_Q4_COORD_MAX] or has negative size.
+  ;; Test both sizes together and bias signed positions into the unsigned q4 range before masking.
   (def- rect-overflow-p ((x i64) (y i64) (w i64) (h i64)) -> bool
-    (or (fx< w 0) (fx< h 0)
-        (fx< x (p/AM-Q4-COORD-MIN)) (fx> x (p/AM-Q4-COORD-MAX))
-        (fx< y (p/AM-Q4-COORD-MIN)) (fx> y (p/AM-Q4-COORD-MAX))
-        (fx> w (p/AM-Q4-COORD-MAX)) (fx> h (p/AM-Q4-COORD-MAX))))
+    (let* ((bias (fx- 0 (p/AM-Q4-COORD-MIN)))
+           (size-mask (fxxor -1 (p/AM-Q4-COORD-MAX)))
+           (pos-mask (fxshl size-mask 1)))
+      (or (not (fx= (fxand (fxor w h) size-mask) 0))
+          (not (fx= (fxand (fxor (fx+ x bias) (fx+ y bias)) pos-mask) 0)))))
 
   ;; Return the minimum of two integers.
   (def- min2 ((a i64) (b i64)) -> i64
