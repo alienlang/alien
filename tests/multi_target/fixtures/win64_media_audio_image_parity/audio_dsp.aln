@@ -1,0 +1,188 @@
+;;; FFT, filters, resampling, synthesis and meters for win64_media_audio_image_parity_test.aln.
+
+(import mp_show :as w)
+(import num.dsp :as dsp)
+(import num.fft :as fft)
+(import result :as res)
+
+;; Complex vector with both lanes whole. Floats carry IEEE bits in the output.
+(def- complex-line ((name str) (r (res/Result fft/ComplexVec str))) -> str
+  (let ((v (w/must r))) (w/line name (list (fft/complex-vec-len v) (fft/complexvec-re v) (fft/complexvec-im v)))))
+
+;; Frames matrix whole.
+(def- frames-line ((name str) (r (res/Result dsp/DspFrames str))) -> str
+  (let ((f (w/must r))) (w/line name (list (dsp/dsp-frames-rows f) (dsp/dsp-frames-cols f) (dsp/dsp-frames-data f)))))
+
+;; Parallel 2-D transform of a rows by cols matrix, which must equal the serial one bit for bit, with digests of both lanes.
+(def- fft2-par-case ((name str) (rows i64) (cols i64)) -> str
+  (let* ((m (w/must (fft/complex-matrix-new rows cols (w/signal (fx* rows cols) 7170) (w/signal (fx* rows cols) 8180))))
+         (par (w/must (fft/fft2-par m))) (ser (w/must (fft/fft2 m))))
+    (cat (w/check (cat name " equals serial")
+           (and (equal (fft/complexmatrix-re par) (fft/complexmatrix-re ser)) (equal (fft/complexmatrix-im par) (fft/complexmatrix-im ser))) t)
+      (w/line (cat name " digest")
+        (list (w/digest (w/show (fft/complexmatrix-re par))) (w/digest (w/show (fft/complexmatrix-im par))))))))
+
+;; Transforms at power-of-two and Bluestein lengths, plans, 2-D, windows and STFT.
+;; These keep many floats live across calls, which is where the Windows ABI hurts.
+(def- fft-cases () -> str
+  (let* ((x (w/signal 1024 11111)) (odd (w/signal 1000 22222)) (small (w/signal 64 33333))
+         (impulse (f64-vec-set (f64-vec-make 16 0.0) 0 1.0))
+         (plan (w/must (fft/fft-plan-create 1000)))
+         ;; A real transform of even length runs on a complex plan of half that length.
+         (half (w/must (fft/fft-plan-create 500)))
+         (spec (w/must (fft/rfft x)))
+         (win (w/must (fft/window-hann-periodic 256)))
+         (st (w/must (fft/stft (w/signal 2048 44444) 256 64 win))))
+    (cat (complex-line "fft 1024" (fft/fft-real x))
+      (complex-line "fft 1000 bluestein" (fft/fft-real odd))
+      (complex-line "fft complex" (fft/fft (w/must (fft/complex-vec-new small (w/signal 64 9999)))) )
+      (complex-line "rfft" (res/Ok spec))
+      (w/line "irfft" (w/ok (fft/irfft spec 1024)))
+      (complex-line "ifft" (fft/ifft (w/must (fft/fft-real small))))
+      (w/line "plan" (list (fft/fftplan-n plan) (fft/fftplan-kind plan) (fft/fft-max-len)))
+      (complex-line "fft with plan" (fft/fft-with-plan (w/must (fft/complex-vec-from-real odd)) plan))
+      (complex-line "rfft with plan" (fft/rfft-with-plan odd half))
+      (w/check "rfft with plan equals rfft" (equal (w/must (fft/rfft-with-plan odd half)) (w/must (fft/rfft odd))) t)
+      ;; An impulse transforms to a flat spectrum, exactly.
+      (let ((v (w/must (fft/fft-real impulse))))
+        (w/check "impulse spectrum" (list (fft/complexvec-re v) (fft/complexvec-im v)) (list (f64-vec-make 16 1.0) (f64-vec-make 16 0.0))))
+      (let ((m (w/must (fft/fft2 (w/must (fft/complex-matrix-new 13 17 (w/signal 221 5150) (w/signal 221 6160)))))))
+        (w/line "fft2" (list (fft/complexmatrix-rows m) (fft/complexmatrix-cols m) (fft/complexmatrix-re m) (fft/complexmatrix-im m))))
+      ;; The three parallel paths: strips from 64 by 64 on, tiles of 64 columns from 128 by 128 on, and at least 16,384
+      ;; points when a side is no power of two. Fewer than four tiles run on one thread, so the tiles get 256 by 256.
+      (fft2-par-case "fft2 parallel strips" 64 64)
+      (fft2-par-case "fft2 parallel tiles" 256 256)
+      (fft2-par-case "fft2 parallel bluestein" 130 131)
+      (w/line "convolve" (w/ok (fft/convolve small (w/signal 17 1212))))
+      (w/line "convolve circular" (w/ok (fft/convolve-circular small (w/signal 64 1212))))
+      (w/line "correlate" (w/ok (fft/correlate small (w/signal 17 1212))))
+      (w/line "windows" (list (w/ok (fft/window-hann 33)) (w/ok (fft/window-hann-periodic 32)) (w/ok (fft/window-hamming 33))
+                           (w/ok (fft/window-blackman 33)) (w/ok (fft/window-kaiser 33 8.6)) (w/ok (dsp/dsp-window 'hann 33 0.0))
+                           (w/ok (dsp/dsp-window 'kaiser 33 5.0))))
+      (w/line "stft" (list (fft/stftresult-frames st) (fft/stftresult-bins st) (fft/stftresult-re st) (fft/stftresult-im st)))
+      (w/line "stft magnitude" (w/ok (fft/stft-magnitude st)))
+      (w/line "istft" (w/ok (fft/istft st 256 64 win)))
+      (w/expect-err "fft empty" (fft/fft-real (f64-vec-make 0 0.0)))
+      (w/expect-err "fft plan empty" (fft/fft-plan-create 0))
+      (w/expect-err "rfft with a whole plan" (fft/rfft-with-plan odd plan))
+      (w/expect-err "window empty" (fft/window-hann 0))
+      (w/expect-err "irfft empty" (fft/irfft spec 0))
+      (w/expect-err "convolve empty" (fft/convolve small (f64-vec-make 0 0.0)))
+      (w/expect-err "convolve circular unequal" (fft/convolve-circular small (w/signal 17 1212))))))
+
+;; Biquads of every kind, cascades, FIR design and filtering, and convolution modes.
+(def- filter-cases () -> str
+  (let* ((x (w/signal 2048 60606))
+         (biquad (lambda ((kind sym) (f0 f64) (q f64) (g f64)) -> str
+                   (let ((c (w/must (dsp/dsp-biquad-coeffs kind 48000.0 f0 q g))))
+                     (cat (w/line (cat "biquad " (str kind) " coeffs") c)
+                       (w/line (cat "biquad " (str kind)) (w/ok (dsp/dsp-biquad-filter c x)))))))
+         (butter (w/must (dsp/dsp-butter-sos 8 4000.0 48000.0 'lowpass)))
+         (high (w/must (dsp/dsp-butter-sos 5 300.0 48000.0 'highpass)))
+         (fir (w/must (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t))))
+    (cat (biquad 'lowpass 1000.0 0.7071 0.0)
+      (biquad 'highpass 250.0 1.3 0.0)
+      (biquad 'bandpass 3000.0 4.0 0.0)
+      (biquad 'notch 60.0 30.0 0.0)
+      (biquad 'allpass 5000.0 0.5 0.0)
+      (biquad 'peaking 1200.0 1.4 5.0)
+      (biquad 'lowshelf 200.0 0.7071 -9.0)
+      (biquad 'highshelf 8000.0 0.7071 4.5)
+      (w/line "butter coeffs" (list (dsp/dsp-sos-sections butter) (dsp/dsp-sos-coefs butter) (dsp/dsp-sos-zi butter)
+                                 (dsp/dsp-sos-stable-p butter) (dsp/dsp-sos-gain-at butter 100.0 48000.0)
+                                 (dsp/dsp-sos-gain-at butter 4000.0 48000.0) (dsp/dsp-sos-gain-at butter 20000.0 48000.0)))
+      (w/line "butter lowpass" (w/ok (dsp/dsp-sos-filter butter x)))
+      (w/line "butter highpass" (w/ok (dsp/dsp-sos-filter high x)))
+      (w/line "filtfilt" (w/ok (dsp/dsp-sos-filtfilt butter x)))
+      (let ((s (w/must (dsp/dsp-k-weighting 48000.0))))
+        (w/line "k weighting" (list (dsp/dsp-sos-coefs s) (w/ok (dsp/dsp-sos-filter s x)))))
+      (w/line "firwin lowpass" fir)
+      (w/line "firwin highpass" (w/ok (dsp/dsp-firwin 101 (list 6000.0) 48000.0 'kaiser 8.0 nil)))
+      (w/line "firwin bandpass" (w/ok (dsp/dsp-firwin 128 (list 3000.0 9000.0) 48000.0 'blackman 0.0 nil)))
+      (w/line "firwin kaiser" (w/ok (dsp/dsp-firwin-kaiser 97 (list 5000.0) 48000.0 800.0 t)))
+      (w/line "kaiserord" (list (w/ok (dsp/dsp-kaiserord 60.0 1000.0 48000.0)) (dsp/dsp-bessel-i0 0.0)
+                             (dsp/dsp-bessel-i0 5.5) (dsp/dsp-bessel-i0 40.0)))
+      (w/check "bessel at zero" (dsp/dsp-bessel-i0 0.0) 1.0)
+      (w/line "fir filtered" (w/ok (dsp/dsp-fir-filter fir x)))
+      (w/line "convolve direct" (w/ok (dsp/dsp-convolve-direct (w/signal 300 1) (w/signal 41 2))))
+      (w/line "convolve fft" (w/ok (dsp/dsp-fft-convolve x fir)))
+      (w/line "convolve same" (w/ok (dsp/dsp-fft-convolve-mode x fir 'same)))
+      (w/line "convolve valid" (w/ok (dsp/dsp-fft-convolve-mode x fir 'valid)))
+      ;; Parallel convolution gets enough work to split, and it must agree bit for bit.
+      (let ((big (w/signal 65536 70707)))
+        (cat (w/check "convolve par equals serial"
+               (equal (w/must (dsp/dsp-fft-convolve-par big fir 8)) (w/must (dsp/dsp-fft-convolve big fir))) t)
+          (w/line "convolve big digest" (w/digest (w/show (w/must (dsp/dsp-fft-convolve big fir)))))))
+      (w/expect-err "biquad unknown kind" (dsp/dsp-biquad-coeffs 'wah 48000.0 1000.0 1.0 0.0))
+      (w/expect-err "biquad zero frequency" (dsp/dsp-biquad-coeffs 'lowpass 48000.0 0.0 1.0 0.0))
+      (w/expect-err "butter order zero" (dsp/dsp-butter-sos 0 100.0 48000.0 'lowpass))
+      (w/expect-err "firwin even highpass" (dsp/dsp-firwin 64 (list 6000.0) 48000.0 'hamming 0.0 nil))
+      (w/expect-err "filtfilt too short" (dsp/dsp-sos-filtfilt butter (f64-vec-make 10 1.0)))
+      (w/expect-err "sos cut" (dsp/dsp-sos-new (f64-vec-make 7 1.0))))))
+
+;; Fill samples i to n with whole numbers from -2046 to 2046, divided by 2048.
+(def- exact-go ((v !f64-vec) (i i64) (n i64) (step i64)) -> f64-vec
+  (if (fx>= i n) v
+    (exact-go (f64-vec-set v i (f64/ (f64 (fx- (fxmod (fx* i step) 4093) 2046)) 2048.0)) (fx+ i 1) n step)))
+
+;; Meters that sum products. The order of the sums and their rounding depend on AVX2 and FMA. Every sum of these samples is
+;; exact, so the bits are the same on every processor. The expected values are worked out in decimal and then rounded once.
+(def- sum-meter-cases () -> str
+  (let ((x (exact-go (f64-vec-make 4096 0.0) 0 4096 1201)) (ref (exact-go (f64-vec-make 4096 0.0) 0 4096 1213)))
+    (cat (w/check "rms" (w/must (dsp/dsp-rms x)) 0.5769696964896647)
+      (w/check "rms dbfs" (w/must (dsp/dsp-rms-dbfs x)) -4.776939923815201)
+      (w/check "snr db" (w/must (dsp/dsp-snr-db x ref)) -3.0852442599098984))))
+
+;; Polyphase resampling, spectrograms, pitch, oscillators, envelope, dynamics and meters.
+(def- synth-cases () -> str
+  (let* ((x (w/signal 4096 80808))
+         (tone (w/must (dsp/dsp-osc-sine 333.3 48000.0 4096 0.25)))
+         (power (w/must (dsp/dsp-stft-power x 512 128))))
+    (cat (w/line "resample 160/147" (w/ok (dsp/dsp-resample-poly x 160 147)))
+      (w/line "resample down" (w/ok (dsp/dsp-resample-poly x 1 3)))
+      (w/line "resample scipy" (w/ok (dsp/dsp-resample-poly-scipy (w/signal 1000 3) 3 2)))
+      (w/line "resample kaiser" (w/ok (dsp/dsp-resample-poly-kaiser (w/signal 1000 4) 3 2 10 5.0)))
+      (let ((big (w/signal 32768 90909)))
+        (cat (w/check "resample par equals serial"
+               (equal (w/must (dsp/dsp-resample-poly-par big 160 147 8)) (w/must (dsp/dsp-resample-poly big 160 147))) t)
+          (w/line "resample big digest" (w/digest (w/show (w/must (dsp/dsp-resample-poly big 160 147)))))))
+      (frames-line "stft power" (res/Ok power))
+      (frames-line "power to db" (dsp/dsp-power-to-db power 1.0 1.0e-10 80.0))
+      (frames-line "mel filterbank" (dsp/dsp-mel-filterbank 48000.0 512 24 0.0 24000.0 nil nil))
+      (frames-line "mel spectrogram" (dsp/dsp-mel-spectrogram x 48000.0 512 128 24 0.0 24000.0 nil))
+      (frames-line "mfcc" (dsp/dsp-mfcc x 48000.0 13 512 128 24))
+      (w/line "mel scales" (list (dsp/dsp-hz-to-mel 1000.0 t) (dsp/dsp-hz-to-mel 1000.0 nil)
+                              (dsp/dsp-mel-to-hz 1000.0 t) (dsp/dsp-mel-to-hz 1000.0 nil) (dsp/dsp-hz-to-mel 0.0 t)))
+      ;; A frame holds two periods of the lowest pitch: 1,600 samples for 60 Hz.
+      (w/line "yin pitch" (list (w/ok (dsp/dsp-yin-pitch tone 48000.0 60.0 2000.0 0.1))
+                              (w/ok (dsp/dsp-yin-pitch x 48000.0 60.0 2000.0 0.1))
+                              (w/ok (dsp/dsp-yin-track tone 48000.0 2048 512 60.0 2000.0 0.1))))
+      (w/line "sine" tone)
+      (w/line "sine high" (w/ok (dsp/dsp-osc-sine 19000.0 48000.0 512 -1.5)))
+      (w/line "blep saw" (w/ok (dsp/dsp-osc-blep-saw 440.0 48000.0 2048)))
+      (w/line "blep square" (w/ok (dsp/dsp-osc-blep-square 220.0 48000.0 2048 0.3)))
+      (w/line "adsr" (w/ok (dsp/dsp-adsr 0.01 0.02 0.5 0.03 48000.0 2400 4800)))
+      (w/line "compress peak" (w/ok (dsp/dsp-compress x 48000.0 -20.0 8.0 0.0 1.0 50.0 0.0 'peak)))
+      (w/line "compress rms" (w/ok (dsp/dsp-compress x 48000.0 -12.0 3.0 6.0 3.0 60.0 1.5 'rms)))
+      (w/line "limit" (w/ok (dsp/dsp-limit x 48000.0 -6.0 50.0 2.0)))
+      ;; Loudness needs at least 400 ms, so it gets 600 ms.
+      (w/line "meters" (list (w/ok (dsp/dsp-peak x)) (w/ok (dsp/dsp-peak-dbfs x))
+                          (w/ok (dsp/dsp-thd tone 48000.0 333.3 5)) (w/ok (dsp/dsp-lufs (w/signal 28800 80808) 48000.0))
+                          (dsp/dsp-db-to-amp -6.020599913279624) (dsp/dsp-amp-to-db 0.5) (dsp/dsp-amp-to-db 0.0)))
+      (sum-meter-cases)
+      (let ((data (w/must (dsp/dsp-wav-encode x 48000 16))))
+        (cat (w/bytes-line "dsp wav 16" data) (w/line "dsp wav decoded" (w/ok (dsp/dsp-wav-decode-mono data)))))
+      (let ((data (w/must (dsp/dsp-wav-encode tone 44100 24))))
+        (cat (w/bytes-line "dsp wav 24" data) (w/line "dsp wav 24 decoded" (w/ok (dsp/dsp-wav-decode-mono data)))))
+      (w/expect-err "resample by zero" (dsp/dsp-resample-poly x 0 3))
+      (w/expect-err "sine above nyquist" (dsp/dsp-osc-sine 30000.0 48000.0 10 0.0))
+      (w/expect-err "adsr negative time" (dsp/dsp-adsr -1.0 0.02 0.5 0.03 48000.0 10 20))
+      (w/expect-err "yin frame too short" (dsp/dsp-yin-track tone 48000.0 1024 512 60.0 2000.0 0.1))
+      (w/expect-err "rms empty" (dsp/dsp-rms (f64-vec-make 0 0.0)))
+      (w/expect-err "lufs too short" (dsp/dsp-lufs x 48000.0))
+      (w/expect-err "dsp wav junk" (dsp/dsp-wav-decode-mono "junk"))
+      (w/expect-err "mfcc too many" (dsp/dsp-mfcc x 48000.0 99 512 128 24)))))
+
+;; Every transform, filter and synthesis case, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (fft-cases) (filter-cases) (synth-cases))))

@@ -1,0 +1,155 @@
+;;; PNG and WebP encode and decode cases for win64_media_audio_image_parity_test.aln.
+
+(import image :as img)
+(import image_codec :as c)
+(import mp_image :as m)
+(import mp_show :as w)
+(import png :as png)
+(import result :as res)
+(import webp :as webp)
+(import webp_anim_enc :as anim)
+(import webp_lossless :as wll)
+(import webp_vp8_decode :as vd)
+(import webp_vp8_enc :as vp8)
+
+;; Encoded PNG must decode back to the exact pixels it came from.
+(def- png-roundtrip? ((im img/Image) (data str)) -> bool
+  (match (png/png-decode data)
+    ((res/Ok d) (m/same-image? (png/pngdecoded-image d) im))
+    ((res/Err _) nil)))
+
+;; One PNG setting: the file whole, and an exact round trip that has to hold.
+(def- png-case ((name str) (im img/Image) (level i64) (filter sym)) -> str
+  (let ((data (w/must (png/png-encode-opts im level filter))))
+    (cat (w/bytes-line name data)
+      (w/check (cat name " round trip") (png-roundtrip? im data) t)
+      (w/check (cat name " signature") (w/hex (sub data 0 8)) "89504e470d0a1a0a"))))
+
+;; PNG settings over one image.
+(def- png-settings ((label str) (im img/Image) (settings (list (pair i64 sym)))) -> str
+  (if (null settings) ""
+    (cat (png-case (cat label " level " (str (car (car settings))) " " (str (cdr (car settings)))) im (car (car settings)) (cdr (car settings)))
+      (png-settings label im (cdr settings)))))
+
+;; Bytes from a to b of a buffer.
+(def- slice-go ((dst !u8-vec) (src u8-vec) (a i64) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) dst (slice-go (u8-vec-set dst i (u8-vec-ref src (fx+ a i))) src a (fx+ i 1) n)))
+
+;; The fixed RGB image in row chunks of five, with a short last chunk.
+(def- chunked () -> img/Image
+  (let* ((all (w/pixels 37 23 3 1234567)) (row 111)
+         (part (lambda ((a i64) (rows i64)) -> u8-vec (slice-go (u8-vec-make (fx* rows row) 0) all (fx* a row) 0 (fx* rows row)))))
+    (w/must (img/image-make-chunked 37 23 3 8 'rgb (vec (part 0 5) (part 5 5) (part 10 5) (part 15 5) (part 20 3)) 5))))
+
+;; Frames of a WebP animation with timing, rectangles and pixels.
+(def- anim-frames ((fs (list webp/WebpFrame))) -> any
+  (if (null fs) nil
+    (let ((f (car fs)))
+      (cons (list (webp/webpframe-duration-ms f) (webp/webpframe-x f) (webp/webpframe-y f) (webp/webpframe-width f)
+              (webp/webpframe-height f) (webp/webpframe-dispose f) (webp/webpframe-blend f) (m/describe (webp/webpframe-image f)))
+        (anim-frames (cdr fs))))))
+
+;; PNG at every filter, several levels, colour types and depths, plus damaged files.
+(def- png-cases () -> str
+  (let* ((rgba (m/rgba)) (rgb (m/rgb)) (gray (m/gray)) (flat (m/flat))
+         (deep (w/must (img/image-to-16bit rgb)))
+         (one (w/must (img/image-make 1 1 4 8 (u8-vec-from-list (list 9 250 3 128)))))
+         (wide (w/must (img/image-make 191 3 3 8 (w/pixels 191 3 3 99))))
+         (tall (w/must (img/image-make 3 191 3 8 (w/pixels 3 191 3 100))))
+         (base (w/must (png/png-encode rgba)))
+         (decoded (w/must (png/png-decode base))))
+    (cat (png-settings "png rgba" rgba
+           (list (cons 0 'none) (cons 0 'adaptive) (cons 1 'sub) (cons 1 'up) (cons 6 'avg) (cons 6 'paeth) (cons 6 'adaptive) (cons 9 'adaptive) (cons 9 'none)))
+      (png-settings "png rgb" rgb (list (cons 0 'adaptive) (cons 6 'adaptive) (cons 9 'paeth)))
+      (png-settings "png gray" gray (list (cons 0 'none) (cons 6 'adaptive) (cons 9 'adaptive)))
+      (png-settings "png flat" flat (list (cons 6 'adaptive) (cons 9 'adaptive)))
+      (png-settings "png 16bit" deep (list (cons 0 'adaptive) (cons 6 'adaptive)))
+      (png-case "png chunked" (chunked) 6 'adaptive)
+      (w/check "chunked equals packed" (m/same-image? (chunked) rgb) t)
+      (png-case "png one pixel" one 6 'adaptive)
+      (png-case "png wide" wide 6 'adaptive)
+      (png-case "png tall" tall 6 'adaptive)
+      ;; The parallel encoder splits rows from 32,768 bytes of pixels on, and must write the serial file.
+      (let* ((big (w/must (img/image-make 97 131 4 8 (w/pixels 97 131 4 4242))))
+             (par (w/must (png/png-encode-par big 4))))
+        (cat (w/bytes-line "png parallel" par) (w/check "png parallel equals serial" (equal par (w/must (png/png-encode big))) t)
+          (w/check "png parallel round trip" (png-roundtrip? big par) t)))
+      (w/line "png decoded" (list (png/pngdecoded-gamma decoded) (png/pngdecoded-gamma-f64 decoded) (png/pngdecoded-srgb-intent decoded)
+                                (png/pngdecoded-interlaced decoded) (png/pngdecoded-color-type decoded) (png/pngdecoded-bit-depth decoded)
+                                (m/describe (png/pngdecoded-image decoded))))
+      (w/expect-err "png empty" (png/png-decode ""))
+      (w/expect-err "png junk" (png/png-decode "not a png at all"))
+      (w/expect-err "png cut in the header" (png/png-decode (sub base 0 20)))
+      (w/expect-err "png cut by a byte" (png/png-decode (sub base 0 (fx- (len base) 1))))
+      (w/expect-err "png bad signature" (png/png-decode (w/tamper base 0)))
+      (w/expect-err "png bad header crc" (png/png-decode (w/tamper base 30)))
+      (w/expect-err "png bad pixel data" (png/png-decode (w/tamper base (fx/ (len base) 2))))
+      (w/expect-err "png bad end chunk" (png/png-decode (w/tamper base (fx- (len base) 6))))
+      (w/expect-err "png unknown filter" (png/png-encode-opts rgb 6 'sideways)))))
+
+;; Lossless WebP must come back as straight RGBA with the same pixels.
+(def- webp-roundtrip? ((im img/Image) (data str)) -> bool
+  (match (webp/webp-decode data)
+    ((res/Ok out) (m/same-image? out (w/must (img/image-to-rgba im))))
+    ((res/Err _) nil)))
+
+;; One lossless WebP preset, whole, with its probe and exact round trip.
+(def- webp-case ((name str) (im img/Image) (preset i64) (palette bool) (exact bool)) -> str
+  (let ((data (w/must (wll/webp-lossless-encode-with-opts im (wll/webp-encode-opts preset palette exact 0 0) (c/codec-default-limits)))))
+    (cat (w/bytes-line name data)
+      (w/check (cat name " round trip") (webp-roundtrip? im data) t)
+      (w/check (cat name " riff") (list (sub data 0 4) (sub data 8 12)) (list "RIFF" "WEBP"))
+      (let ((p (w/must (webp/webp-probe data (c/codec-default-limits)))))
+        (w/line (cat name " probe") (list (webp/webpprobe-width p) (webp/webpprobe-height p) (webp/webpprobe-has-alpha p)
+                                       (webp/webpprobe-has-anim p) (webp/webpprobe-format p)))))))
+
+;; Lossless presets and palettes, lossy VP8 at several qualities, YUV decode and damaged files.
+(def- webp-cases () -> str
+  (let* ((rgba (m/rgba)) (rgb (m/rgb)) (flat (m/flat)) (base (w/must (wll/webp-lossless-encode rgba))))
+    (cat (webp-case "webp lossless preset 0" rgba 0 t t)
+      (webp-case "webp lossless preset 0 no palette" rgba 0 nil t)
+      (webp-case "webp lossless preset 2" rgba 2 t t)
+      (webp-case "webp lossless preset 4" rgba 4 t t)
+      (webp-case "webp lossless preset 6" rgba 6 t t)
+      ;; Inexact mode may rewrite RGB under zero alpha, so its pixels are printed.
+      (let ((data (w/must (wll/webp-lossless-encode-with-opts rgba (wll/webp-encode-opts 3 t nil 0 0) (c/codec-default-limits)))))
+        (cat (w/bytes-line "webp lossless inexact" data) (m/decoded-line "webp lossless inexact pixels" (webp/webp-decode data))))
+      (webp-case "webp lossless flat palette" flat 2 t t)
+      (webp-case "webp lossless flat no palette" flat 2 nil t)
+      (webp-case "webp lossless rgb" rgb 3 t t)
+      (m/decoded-line "webp decoded" (webp/webp-decode base))
+      (m/decoded-line "webp lossless decoded" (wll/webp-lossless-decode base))
+      ;; Lossy files get printed whole and decoded whole, because a DCT or loop
+      ;; filter that rounds differently on Windows would slip past any tolerance.
+      (let ((lossy (lambda ((q i64)) -> str
+                     (let ((data (w/must (vp8/webp-encode-vp8 rgb q))))
+                       (cat (w/bytes-line (cat "webp lossy q" (str q)) data)
+                         (m/decoded-line (cat "webp lossy q" (str q) " pixels") (webp/webp-decode data)))))))
+        (cat (lossy 10) (lossy 55) (lossy 90) (lossy 100)))
+      (let ((data (w/must (vp8/webp-encode-vp8 flat 75))))
+        (cat (w/bytes-line "webp lossy flat" data) (m/decoded-line "webp lossy flat pixels" (webp/webp-decode data))
+          (let ((yuv (w/must (webp/webp-decode-yuv data (c/codec-default-limits)))))
+            (w/line "webp lossy yuv" (list (vd/vp8yuv-width yuv) (vd/vp8yuv-height yuv) (vd/vp8yuv-y-stride yuv)
+                                        (vd/vp8yuv-uv-stride yuv) (vd/vp8yuv-y yuv) (vd/vp8yuv-u yuv) (vd/vp8yuv-v yuv))))))
+      (let* ((second (w/must (img/image-make 37 23 3 8 (w/pixels 37 23 3 1357))))
+             (data (w/must (anim/webp-encode-anim
+                             (list (anim/anim-frame-spec rgba 0 0 40 nil nil nil 75)
+                               (anim/anim-frame-spec second 0 0 60 t t t 80)
+                               (anim/anim-frame-spec rgba 0 0 100 nil nil nil 75))
+                             (anim/animencopts-with-loop-count (anim/webp-anim-enc-default-opts 37 23) 3)))))
+        (cat (w/bytes-line "webp animation" data)
+          (let ((a (w/must (webp/webp-decode-anim data (webp/webp-anim-default-limits)))))
+            (w/line "webp animation frames" (list (webp/webpanimation-loop-count a) (webp/webpanimation-bg-color a)
+                                              (webp/webpanimation-width a) (webp/webpanimation-height a)
+                                              (anim-frames (webp/webpanimation-frames a)))))))
+      (w/expect-err "webp empty" (webp/webp-decode ""))
+      (w/expect-err "webp header alone" (webp/webp-decode "RIFFxxxxWEBP"))
+      (w/expect-err "webp cut" (webp/webp-decode (sub base 0 (fx- (len base) 3))))
+      (w/expect-err "webp bad signature" (webp/webp-decode (w/tamper base 1)))
+      (w/expect-err "webp bad code lengths" (webp/webp-decode (w/tamper base 40)))
+      (w/expect-err "webp probe junk" (webp/webp-probe "junk" (c/codec-default-limits)))
+      (w/expect-err "webp quality 101" (vp8/webp-encode-vp8 rgb 101)))))
+
+;; Every PNG and WebP case, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (png-cases) (webp-cases))))

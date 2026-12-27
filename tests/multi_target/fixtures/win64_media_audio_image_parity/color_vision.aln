@@ -1,0 +1,144 @@
+;;; Colour, resize and vision cases for win64_media_audio_image_parity_test.aln.
+
+(import image :as img)
+(import mp_image :as m)
+(import mp_show :as w)
+(import result :as res)
+(import vision.vision :as vis)
+
+;; Image conversions, crops, orientations and resizes, every byte printed.
+(def- image-cases () -> str
+  (let* ((rgb (m/rgb)) (rgba (m/rgba)) (gray (m/gray))
+         (orient (lambda ((o i64)) -> str
+                   (w/line (cat "orientation " (str o)) (m/describe (img/image-apply-orientation rgb o))))))
+    (cat (m/decoded-line "rgb to gray" (img/image-to-gray rgb))
+      (m/decoded-line "rgba to gray" (img/image-to-gray rgba))
+      (m/decoded-line "gray to rgb" (img/image-to-rgb gray))
+      (m/decoded-line "gray to rgba" (img/image-to-rgba gray))
+      (m/decoded-line "rgba to rgb" (img/image-to-rgb rgba))
+      (m/decoded-line "rgb 16bit" (img/image-to-16bit rgb))
+      (m/decoded-line "16bit back to 8" (img/image-to-8bit (w/must (img/image-to-16bit rgb))))
+      (w/check "depth round trip" (m/same-image? (w/must (img/image-to-8bit (w/must (img/image-to-16bit rgb)))) rgb) t)
+      (m/decoded-line "crop" (img/image-crop rgba 5 3 17 11))
+      (m/decoded-line "crop edge" (img/image-crop rgba 36 22 1 1))
+      (m/decoded-line "bilinear down" (img/image-resize-bilinear rgba 13 7))
+      (m/decoded-line "bilinear up" (img/image-resize-bilinear rgb 73 51))
+      (m/decoded-line "bilinear one" (img/image-resize-bilinear rgb 1 1))
+      (m/decoded-line "area down" (img/image-resize-area rgba 9 5))
+      (m/decoded-line "area uneven" (img/image-resize-area rgb 36 22))
+      (m/decoded-line "area up" (img/image-resize-area gray 64 40))
+      (orient 1) (orient 2) (orient 3) (orient 4) (orient 5) (orient 6) (orient 7) (orient 8) (orient 9)
+      (w/check "orientation 1 is identity" (m/same-image? (img/image-apply-orientation rgb 1) rgb) t)
+      (w/check "orientation 3 twice" (m/same-image? (img/image-apply-orientation (img/image-apply-orientation rgb 3) 3) rgb) t)
+      ;; Normalised floats carry IEEE bits in the output, so SIMD rounding cannot hide.
+      (w/line "f32 hwc" (w/ok (img/image-to-f32-hwc rgb (list 0.485 0.456 0.406) (list 0.229 0.224 0.225))))
+      (w/line "f32 chw" (w/ok (img/image-to-f32-chw rgb (list 0.0 0.5 1.0) (list 1.0 0.25 2.0))))
+      (w/line "f32 gray" (w/ok (img/image-to-f32 gray 'hwc (list 0.5) (list 0.5))))
+      (w/expect-err "image without width" (img/image-make 0 4 3 8 (u8-vec-make 0 0)))
+      (w/expect-err "image bytes missing" (img/image-make 4 4 3 8 (u8-vec-make 5 0)))
+      (w/expect-err "crop before the edge" (img/image-crop rgb -1 0 4 4))
+      (w/expect-err "crop past the edge" (img/image-crop rgb 30 0 40 4))
+      (w/expect-err "resize to no width" (img/image-resize-bilinear rgb 0 5))
+      (w/expect-err "f32 unknown layout" (img/image-to-f32 rgb 'nchw (list 0.0) (list 1.0)))
+      (w/expect-err "f32 zero deviation" (img/image-to-f32 rgb 'hwc (list 0.0 0.0 0.0) (list 0.0 1.0 1.0))))))
+
+;; One gray image whole.
+(def- gray-line ((name str) (r (res/Result vis/GrayImg str))) -> str
+  (let ((g (w/must r))) (w/line name (list (vis/grayimg-w g) (vis/grayimg-h g) (vis/grayimg-data g)))))
+
+;; One RGBA image whole.
+(def- rgba-line ((name str) (r (res/Result vis/RgbaImg str))) -> str
+  (let ((g (w/must r))) (w/line name (list (vis/rgbaimg-w g) (vis/rgbaimg-h g) (vis/rgbaimg-data g)))))
+
+;; A parallel result, which must equal the serial one byte for byte, with its size and digest.
+(def- par-case ((name str) (par (res/Result vis/GrayImg str)) (ser (res/Result vis/GrayImg str))) -> str
+  (let ((p (w/must par)))
+    (cat (w/check (cat name " par equals serial") (vis/vision-gray-equal? p (w/must ser)) t)
+      (w/line (cat name " par digest") (list (vis/grayimg-w p) (vis/grayimg-h p) (w/digest (w/show (vis/grayimg-data p))))))))
+
+;; Parallel filters. They split an image into strips from 32 rows and 32,768 pixels on, and the resizer from 16,384 pixels
+;; of its result on, so a smaller scene would only compare the serial code with itself.
+(def- par-cases () -> str
+  (let ((scene (w/must (vis/vision-gray-new 256 256 (w/pixels 256 256 1 424243)))))
+    (cat (par-case "blur" (vis/vision-gaussian-blur-par scene 1.7 (vis/border-clamp)) (vis/vision-gaussian-blur scene 1.7 (vis/border-clamp)))
+      (par-case "median" (vis/vision-median-par scene 1) (vis/vision-median scene 1))
+      (par-case "median wide" (vis/vision-median-par scene 2) (vis/vision-median scene 2))
+      (par-case "canny" (vis/vision-canny-par scene 1.4 40.0 120.0) (vis/vision-canny scene 1.4 40.0 120.0))
+      (par-case "resize" (vis/vision-resize-par scene 181 197 (vis/interp-lanczos3)) (vis/vision-resize scene 181 197 (vis/interp-lanczos3))))))
+
+;; Gray value of one RGBA pixel under BT.709.
+(def- luma ((r i64) (g i64) (b i64) (a i64)) -> i64
+  (at (vis/grayimg-data (w/must (vis/vision-rgb-to-gray (w/must (vis/vision-rgba-new 1 1 (u8-vec-from-list (list r g b a))))))) 0))
+
+;; Blurs, edges, morphology, warps, resampling and colour spaces over one small scene, every value printed.
+(def- vision-cases () -> str
+  (let* ((scene (w/must (vis/vision-gray-new 83 61 (w/pixels 83 61 1 31337))))
+         (colour (w/must (vis/vision-rgba-new 41 29 (w/pixels 41 29 4 2718))))
+         (hsv (w/must (vis/vision-rgb-to-hsv colour)))
+         (lab (w/must (vis/vision-rgb-to-lab colour)))
+         (edges (w/must (vis/vision-sobel scene)))
+         (templ (w/must (vis/vision-gray-new 9 7 (w/pixels 9 7 1 555)))))
+    (cat (w/line "gaussian kernels" (list (vis/vision-gaussian-kernel 0.6) (vis/vision-gaussian-kernel 1.7) (vis/vision-gaussian-kernel 4.0)))
+      (gray-line "blur clamp" (vis/vision-gaussian-blur scene 1.7 (vis/border-clamp)))
+      (gray-line "blur reflect" (vis/vision-gaussian-blur scene 1.7 (vis/border-reflect)))
+      (gray-line "blur zero" (vis/vision-gaussian-blur scene 2.6 (vis/border-zero)))
+      (w/line "blur f64" (w/ok (vis/vision-gaussian-blur-f64 templ 1.3 (vis/border-reflect))))
+      (gray-line "box blur" (vis/vision-box-blur scene 3 (vis/border-clamp)))
+      (gray-line "bilateral" (vis/vision-bilateral scene 2 1.5 28.0))
+      (gray-line "median" (vis/vision-median scene 1))
+      (gray-line "median wide" (vis/vision-median scene 2))
+      (rgba-line "blur rgba" (vis/vision-gaussian-blur-rgba colour 1.2 (vis/border-clamp)))
+      (w/line "sobel" (list (vis/sobelresult-w edges) (vis/sobelresult-h edges) (vis/sobelresult-gx edges)
+                         (vis/sobelresult-gy edges) (vis/sobelresult-mag edges) (vis/sobelresult-angle edges)))
+      (let ((s (w/must (vis/vision-scharr templ))))
+        (w/line "scharr" (list (vis/sobelresult-gx s) (vis/sobelresult-mag s) (vis/sobelresult-angle s))))
+      (gray-line "sobel magnitude" (vis/vision-sobel-mag-u8 edges))
+      (gray-line "canny" (vis/vision-canny scene 1.4 40.0 120.0))
+      (gray-line "resize nearest" (vis/vision-resize scene 37 53 (vis/interp-nearest)))
+      (gray-line "resize bilinear" (vis/vision-resize scene 37 53 (vis/interp-bilinear)))
+      (gray-line "resize bicubic" (vis/vision-resize scene 37 53 (vis/interp-bicubic)))
+      (gray-line "resize mitchell" (vis/vision-resize scene 37 53 (vis/interp-mitchell)))
+      (gray-line "resize lanczos3" (vis/vision-resize scene 37 53 (vis/interp-lanczos3)))
+      (gray-line "resize lanczos3 up" (vis/vision-resize templ 31 23 (vis/interp-lanczos3)))
+      (rgba-line "resize rgba bicubic" (vis/vision-resize-rgba colour 19 41 (vis/interp-bicubic)))
+      (gray-line "warp affine" (vis/vision-warp-affine scene
+                                  (f64-vec-from-list (list 0.866 -0.5 17.0 0.5 0.866 -6.0)) 83 61 (vis/border-zero)))
+      (gray-line "warp perspective" (vis/vision-warp-perspective scene
+                                       (f64-vec-from-list (list 1.05 0.08 2.0 -0.04 0.96 1.5 0.0005 0.0002 1.0)) 83 61 (vis/border-clamp)))
+      (w/check "affine identity"
+        (vis/vision-gray-equal? (w/must (vis/vision-warp-affine scene (f64-vec-from-list (list 1.0 0.0 0.0 0.0 1.0 0.0)) 83 61 (vis/border-zero))) scene) t)
+      (gray-line "bt709 gray" (vis/vision-rgb-to-gray colour))
+      ;; Worked out by hand from 0.2126 R + 0.7152 G + 0.0722 B: 54.2, 182.4, 18.4, 255, 0 and 143.0. Alpha has no part in it.
+      (w/check "bt709 known grays"
+        (list (luma 255 0 0 255) (luma 0 255 0 255) (luma 0 0 255 255) (luma 255 255 255 0) (luma 0 0 0 255) (luma 100 150 200 7))
+        (list 54 182 18 255 0 143))
+      (w/line "hsv" hsv)
+      (rgba-line "hsv back" (vis/vision-hsv-to-rgb 41 29 hsv))
+      (w/line "lab" lab)
+      (rgba-line "lab back" (vis/vision-lab-to-rgb 41 29 lab))
+      (w/line "histogram" (w/ok (vis/vision-histogram scene)))
+      (gray-line "histogram equalised" (vis/vision-hist-eq scene))
+      (w/line "otsu" (w/ok (vis/vision-otsu-threshold scene)))
+      (gray-line "threshold" (vis/vision-threshold scene 127))
+      (gray-line "erode" (vis/vision-erode scene 1))
+      (gray-line "dilate" (vis/vision-dilate scene 2))
+      (gray-line "open" (vis/vision-open scene 1))
+      (gray-line "close" (vis/vision-close scene 1))
+      (let ((r (w/must (vis/vision-connected-components (w/must (vis/vision-threshold scene 180)) 8))))
+        (w/line "components" (list (vis/ccresult-count r) (vis/ccresult-labels r) (vis/ccresult-areas r)
+                                (vis/ccresult-bboxes r) (vis/ccresult-cx r) (vis/ccresult-cy r))))
+      (w/line "harris corners" (w/ok (vis/vision-harris-corners scene 1.5 0.04 1.0e-5)))
+      (w/line "harris response" (w/ok (vis/vision-harris-response templ 1.2 0.04)))
+      (let ((r (w/must (vis/vision-match-template scene templ))))
+        (w/line "template match" (list (vis/templatematchresult-w r) (vis/templatematchresult-h r)
+                                    (vis/templatematchresult-best-x r) (vis/templatematchresult-best-y r)
+                                    (vis/templatematchresult-best-score r) (vis/templatematchresult-scores r))))
+      (w/expect-err "gray bytes missing" (vis/vision-gray-new 4 4 (u8-vec-make 3 0)))
+      (w/expect-err "blur negative sigma" (vis/vision-gaussian-blur scene -1.0 (vis/border-clamp)))
+      (w/expect-err "vision resize to no width" (vis/vision-resize scene 0 9 (vis/interp-bilinear)))
+      (w/expect-err "canny thresholds swapped" (vis/vision-canny scene 1.0 200.0 10.0))
+      (w/expect-err "template larger than image" (vis/vision-match-template templ scene)))))
+
+;; Every colour and vision case, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (image-cases) (vision-cases) (par-cases))))

@@ -1,0 +1,41 @@
+;;; Fixed images and a whole-image text form, for win64_media_audio_image_parity_test.aln.
+
+(module mp_image
+  (export rgb rgba gray flat describe decoded-line same-image?)
+  (import image :as img)
+  (import mp_show :as w)
+  (import result :as res)
+
+  ;; Odd-sized RGB image, so no row, block or MCU boundary lands where a codec would like it.
+  (def rgb () -> img/Image (w/must (img/image-make 37 23 3 8 (w/pixels 37 23 3 1234567))))
+
+  ;; The same shape with alpha that touches both rails.
+  (def rgba () -> img/Image (w/must (img/image-make 37 23 4 8 (w/pixels 37 23 4 7654321))))
+
+  ;; Gray image whose size is prime in both directions.
+  (def gray () -> img/Image (w/must (img/image-make 31 17 1 8 (w/pixels 31 17 1 24680))))
+
+  ;; Few colours and long runs, which is what palettes, RLE and color caches are for.
+  (def- flat-go ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((px (fx/ i 3)) (c (fxmod i 3)) (x (fxmod px 29)) (y (fx/ px 29))
+             (k (fxmod (fx+ (fx/ x 5) (fx* 3 (fx/ y 4))) 7)))
+        (flat-go (u8-vec-set v i (nth (fx+ (fx* k 3) c) (list 0 0 0 255 255 255 200 30 30 30 200 30 30 30 200 240 200 40 12 90 160))) (fx+ i 1) n))))
+
+  ;; Seven-colour image with rectangular runs and a ragged right edge.
+  (def flat () -> img/Image (w/must (img/image-make 29 19 3 8 (flat-go (u8-vec-make (fx* 29 (fx* 19 3)) 0) 0 (fx* 29 (fx* 19 3))))))
+
+  ;; Every byte of an image in order, read through the accessor that also covers chunked storage.
+  (def- all-bytes ((im img/Image) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (all-bytes im (fx+ i 1) n (cons (img/image-byte-at im i) acc))))
+
+  ;; Shape, colour space and every decoded byte. Nothing is sampled or hashed away.
+  (def describe ((im img/Image)) -> any
+    (list (img/image-width im) (img/image-height im) (img/image-channels im) (img/image-depth im)
+      (img/image-colorspace im) (img/image-total-bytes im) (all-bytes im 0 (img/image-total-bytes im) nil)))
+
+  ;; One named image that a codec must give.
+  (def decoded-line ((name str) (r (res/Result img/Image str))) -> str (w/line name (describe (w/must r))))
+
+  ;; True when two images agree on shape and on every byte.
+  (def same-image? ((a img/Image) (b img/Image)) -> bool (equal (describe a) (describe b))))
