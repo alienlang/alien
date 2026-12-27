@@ -401,6 +401,20 @@
     (chk (and (eq (at pr 0) 'ok) (equal (at pr 1) (s/replace-all al0 "/// own doc" "//; own doc")))
          (cat "module closing comments keep their lines, got " (str (at pr 1))) fails)))
 
+;; A comment before a literal that starts a longer expression, or before an effect shared with a loop, is emitted once.
+(def- test-literal-operand-comments ((fails i64)) -> i64 (!io !try)
+  (let* ((tr (sp/transpile-al
+               (cat "pub fn f(i: i64) -> any {\n  // squares table\n  #[0, 1, 4, 9][i];\n  // raw call\n  sexp(\"(g 1)\") + 2;\n"
+                    "  // piped\n  #[1, 2] |> len;\n  // method\n  sexp(\"h\").k(3)\n}\n"
+                    "fn g(n: i64) -> i64\n  // logs\n  !io {\n  loop go(i: i64 = n) -> i64 { if i === 0 { 0 } else { go(i - 1) } }\n}\n"
+                    "fn h(n: i64) -> i64 { loop go(i: i64 = n) -> i64 /* own */ !io { if i === 0 { 0 } else { go(i - 1) } } }\n")
+               "lit.alh" "lit.aln"))
+         (out (if (eq (at tr 0) 'ok) (at (at tr 1) 0) (at tr 1)))
+         (once (lambda ((c str)) -> bool
+                 (let ((p (string-find out c 0))) (and (fx>= p 0) (fx< (string-find out c (fx+ p 1)) 0))))))
+    (chk (and (once "squares table") (once "raw call") (once "piped") (once "method") (once "logs") (once "own"))
+         (cat "comments before literal operands and effects are not repeated, got " out) fails)))
+
 ;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((f1 (test-corpus-sweep 0))
@@ -413,7 +427,7 @@
                    (test-r5-hoist-pragma-and-nodup td fd)))))
          (f3 (test-trivia-and-pragmas f2))
          (f4 (test-gen-prop 0 60 1337 f3))
-         (f5 (test-module-closing-comments (test-container-union-print (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4))))))
+         (f5 (test-literal-operand-comments (test-module-closing-comments (test-container-union-print (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4)))))))
     (if (fx= f5 0)
       (progn (print "[PASS] test_corpus_roundtrip") 0)
       (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f5) " failure(s)")) 1))))
