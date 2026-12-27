@@ -293,6 +293,23 @@
       ((or v1 v2 v3 v4 (not v5)) "datetime-valid-frac-span? failed bounds or wraparound guard")
       (t ""))))
 
+;; Checks exact scaling and canonical formatting at each fraction width.
+(def- fraction-width-cases ((width i64) (expected i64) (increment i64)) -> str
+  (if (fx> width 9)
+    ""
+    (let* ((digits (sub "123456789" 0 width))
+           (s (cat "x" digits (bytes-byte 255)))
+           (end (fx+ width 1))
+           (bad (cat (sub s 0 width) (bytes-byte 58) (bytes-byte 255)))
+           (ts (cat "1969-12-31T23:59:59." digits "Z")))
+      (if (and (fx= (dt/datetime-read-nanos-span s 1 end) expected)
+               (dt/datetime-valid-frac-span? s 1 end)
+               (fx= (dt/datetime-read-nanos-span bad 1 end) -1)
+               (not (dt/datetime-valid-frac-span? bad 1 end))
+               (stamp-case ts ts -1 0 expected))
+        (fraction-width-cases (fx+ width 1) (fx+ expected (fx* (fx+ width 1) increment)) (fx/ increment 10))
+        (cat "fraction width " (str width))))))
+
 ;; Verifies inline macro paths across leap days, century rollovers, negative/out-of-range years, offsets, and bad month/day/time inputs.
 (def- macro-boundary-cases () -> str
   (let ((dyn-off 19800))
@@ -377,6 +394,6 @@
 ;; Returns the runner's success marker or the first nonempty diagnostic.
 (def main () -> str
   (let ((msg (cat (calendar-cases) (calendar-cycle -719528) (codec-cases) (overflow-cases) (cron-cases)
-                  (span-append-cases) (packed-api-cases) (span-wrap-cases) (macro-boundary-cases)
+                  (span-append-cases) (packed-api-cases) (span-wrap-cases) (fraction-width-cases 1 100000000 10000000) (macro-boundary-cases)
                   (forged-cron-cases))))
     (if (equal msg "") "ALL_TESTS_PASSED" (cat "FAIL: " msg))))

@@ -36,12 +36,17 @@
 
   ;; Simple (one-to-one) mapping of scalar cp under op 0 lower, 1 upper, 2 title or 3/4 fold.
   (def simple-map ((cp i64) (op i64)) -> i64
-    (let ((r (cd/case-rec cp)))
-      (fx+ cp (case op
-                (0 (cd/case-lower-delta r))
-                (1 (cd/case-upper-delta r))
-                (2 (cd/case-title-delta r))
-                (else (cd/case-fold-delta r))))))
+    (if (and (fx>= cp 0) (fx< cp 128))
+      (cond
+        ((or (fx= op 1) (fx= op 2)) (ascii-up-byte cp))
+        ((ascii-is-upper? cp) (fx+ cp 32))
+        (t cp))
+      (let ((r (cd/case-rec cp)))
+        (fx+ cp (case op
+                  (0 (cd/case-lower-delta r))
+                  (1 (cd/case-upper-delta r))
+                  (2 (cd/case-title-delta r))
+                  (else (cd/case-fold-delta r)))))))
 
   ;; Full-mapping kind of op in the special table (0 lower, 1 upper, 2 title, 3 fold).
   (def- kind-of ((op i64)) -> i64
@@ -1042,7 +1047,7 @@
     (let ((n (len s)))
       (cond
         (tk (cloop s n op t 0 0 (strbuf-new 0)))
-        ((fx>= (bytes-find-non-ascii s 0) n)
+        ((fx>= (u/ascii-start s n) n)
          (res/Ok (if (fx= op 1) (bytes-ascii-upcase s) (bytes-ascii-downcase s))))
         ((fx= op 1) (up-loop s n 0 0 0 (strbuf-new 0)))
         ((fx= op 3) (cf-loop s n 3 0 0 0 (strbuf-new 0)))
