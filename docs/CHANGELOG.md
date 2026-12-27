@@ -6,6 +6,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster pure-Alien Zstd sequence decompression (`lib/compressors_mods/zstd_seq.aln`):** On x86-64 (11-round pinned
+  interleaved medians on EPYC 9D25), pure-Alien Zstd decompression gains +14.0% on `zstd-19-binary`, +7.2% on
+  `int64_col_l3_nocheck`, +3.7% on 9,000-row literal-heavy SQL (`zstd -1`), and +3.3% on `huff_heavy_l1_nocheck`, while
+  preserving single-block raw/RLE stateless latency and allocation parity (`1.00x`). `seq-u8-fast` adds a fused
+  straight-line `a == 8, v == 1, l > 0, l + m <= 8` single-`u64` fast path and a portable `0 <= l <= 8`
+  `emit-dist8-u64` emitter (keeping `l == 0, dist == 8, m <= 24` inline), `direct-exec-seqs-core` verifies active FSE
+  state ranges `[0 .. 1 << ll-lg)` and `[768 .. 768 + (1 << ml-lg))` extra-bit-free once per block before routing
+  `2 * count < ll <= 5 * count`, `count >= 7168` blocks into `seq-u8-fast`, and `seq-u8-lit` adds a 256-byte inline
+  literal copy (`4x vmovdqu64`) while decoding all `meb >= 0` and `m <= 32` match copies inline. Measured standalone
+  `zstd/decompress` and `zstd/decompress-limits` `-Os` sizes strictly shrink below base across all three targets:
+  x86-64 `.text` -480 B / -416 B (bin -8 B), AArch64 `.text` -64 B (bin -40 B), and compact stripped Wasm32 -61 B; warm workspace
+  allocation stays 0 B/iter at `-O1`/`-O2` (and exact base parity at `-Os`), and Lean extraction (`zstd` and
+  `zstd-checked`) remains byte-identical.
 - The Oboe comparator now validates callbacks and zeroes output with the same Typed Alien-S leaves as the AAudio
   core, so its C++ copy of that logic is gone. Its constructor resolves those shared-library calls on the control
   thread, because a lazily linked application would otherwise leave that work to the first real-time callback. The
