@@ -1,0 +1,526 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_etbe_frames_fs_test.aln
+;;; Differential test of the ETBE verb dispatcher (ext/ml/rt_cuda_elastic_tbe.h) and its leaves (rt_w7_etbe_leaves.aln).
+;;;
+;;; Every case drives the real dispatcher over a recording driver: module loads, launches with grid, block and parameter
+;;; bytes (sized by the kernel's own PTX declaration), fills, copies, events, streams, NCCL calls, the snapshot writer and
+;;; its file, then the reply, errno, FP exception flags, counters, poison, scratch buffers and teardown. The clock is fixed.
+;;; A case runs as written, also in a graph capture, then once per numbered driver call and once per allocation with that one
+;;; failing (unloading and freeing always succeed, because the runtime ignores their results),
+;;; 400 times with seeded token, tensor, verb and file faults, and once per argument and integer range bound. The digests
+;;; come from the C dispatcher that these leaves replaced. A mismatch prints the case number, and `etbe-frames <dir> 400
+;;; <case>` prints its trace. The checks at the end need the new leaves: to trace another version of the header, compile
+;;; this C with -DETBE_TRACE_ONLY in its tree.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Recording CUDA and NCCL driver with injected failures.
+(def- driver-src () -> str
+  (string-join
+    (list
+      "/* Differential trace of the ETBE verb dispatcher on a recording CUDA and NCCL driver. */"
+      "#ifndef _GNU_SOURCE"
+      "#define _GNU_SOURCE"
+      "#endif"
+      "#include <errno.h>"
+      "#include <malloc.h>"
+      "#include <pthread.h>"
+      "#include <signal.h>"
+      "#include <stdbool.h>"
+      "#include <stdlib.h>"
+      "#include <sys/resource.h>"
+      "#include <time.h>"
+      "#include <unistd.h>"
+      "/* Every thread reads whole seconds that advance by one, so that times are the same in every run and exact. */"
+      "static _Thread_local long g_sec;"
+      "static int fk_clock(clockid_t c, struct timespec *t) { (void)c; t->tv_sec = ++g_sec; t->tv_nsec = 0; return 0; }"
+      "#define clock_gettime(c, t) fk_clock(c, t)"
+      "/* Allocations of the request thread are numbered. g_oom makes one of them fail. */"
+      "static pthread_t g_main; static int g_oom, g_allocs;"
+      "static bool on_main(void) { return pthread_equal(pthread_self(), g_main); }"
+      "static bool fk_oom(void) { return on_main() && ++g_allocs == g_oom; }"
+      "static void *fk_malloc(size_t n) { return fk_oom() ? NULL : malloc(n); }"
+      "static void *fk_calloc(size_t k, size_t n) { return fk_oom() ? NULL : calloc(k, n); }"
+      "static void *fk_realloc(void *p, size_t n) { return fk_oom() ? NULL : realloc(p, n); }"
+      "#define malloc(n) fk_malloc(n)"
+      "#define calloc(k, n) fk_calloc(k, n)"
+      "#define realloc(p, n) fk_realloc(p, n)"
+      "/* Failures of the snapshot writer: 1 its event, 2 the write, 3 fsync, 4 close. */"
+      "static int g_wfail;"
+      "static int fk_fsync(int fd) { if (g_wfail == 3) { errno = ENOSPC; return -1; } return fsync(fd); }"
+      "static int fk_close(int fd) { int r = close(fd); if (g_wfail == 4) { errno = EIO; return -1; } return r; }"
+      "#define fsync(fd) fk_fsync(fd)"
+      "#define close(fd) fk_close(fd)"
+      "#define main rt_daemon_main"
+      "#include \"alien_ml_rt.c\""
+      "#undef main"
+      "#undef fsync"
+      "#undef close"
+      "#undef malloc"
+      "#undef calloc"
+      "#undef realloc"
+      "#include <assert.h>"
+      "#include <fenv.h>"
+      "#include <stdarg.h>"
+      "typedef struct { char name[64]; int n; unsigned size[24]; bool used; } FkFn;"
+      "static uint64_t g_h, g_fh; static int g_bad, g_quiet, g_print, g_calls, g_fail, g_nalloc;"
+      "static FkFn *g_fns[64]; static int g_nfn; static bool g_plain; /* the request is unmodified */"
+      "static void lg(const char *f, ...) {"
+      "  if (g_quiet || !on_main()) return;"
+      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
+      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
+      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
+      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
+      "}"
+      "static uint64_t hb(const void *p, size_t n) { uint64_t h = UINT64_C(14695981039346656037); for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t *)p)[i]) * UINT64_C(1099511628211); return h; }"
+      "/* Driver calls of the request thread are numbered, except the ones that free something. g_fail makes one of them fail. g_null makes one lookup succeed"
+      " * without a module or kernel. */"
+      "static int g_null;"
+      "static CUresult step(void) { return ++g_calls == g_fail ? 700 : CUDA_SUCCESS; }"
+      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) { (void)n; (void)o; (void)v; lg(\" load(%d)\", p == (const void *)RT_ETBE_PTX); const CUresult r = step(); *m = (CUmodule)(uintptr_t)(g_calls == g_null ? 0 : 0x77); return r; }"
+      "static CUresult f_unload(CUmodule m) { lg(\" unload(%p)\", (void *)m); return 0; }"
+      "/* Parameter sizes come from the kernel declarations in the PTX. */"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
+      "  (void)m; for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { const CUresult r = step(); *f = (CUfunction)(g_calls == g_null ? NULL : g_fns[i]); lg(\" fn%d\", i); return r; }"
+      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(RT_ETBE_PTX, key); assert(p && g_nfn < 64);"
+      "  const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e); snprintf(k->name, sizeof k->name, \"%s\", name);"
+      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) {"
+      "    unsigned al = 0, by = 0; assert(k->n < 24);"
+      "    k->size[k->n++] = sscanf(q, \".param .align %u .b8 %*[^[][%u]\", &al, &by) == 2 ? by : strstr(q, \"64 \") == q + 9 ? 8u : 4u;"
+      "  }"
+      "  g_fns[g_nfn++] = k; *f = (CUfunction)k; lg(\" fn%d\", g_nfn - 1); return step();"
+      "}"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
+      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
+      "  for (int i = 0; i < k->n; ++i) { uint64_t v = 0; if (k->size[i] > 8) v = hb(p[i], k->size[i]); else memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_alloc(CUdeviceptr *p, size_t n) { *p = UINT64_C(0x500000000000) + UINT64_C(0x10000000) * (unsigned)++g_nalloc; lg(\" alloc(%zu)\", n); return step(); }"
+      "static CUresult f_free(CUdeviceptr p) { lg(\" free(%\" PRIx64 \")\", (uint64_t)p); return 0; }"
+      "static CUresult f_h2d(CUdeviceptr d, const void *s, size_t n) { lg(\" h2d(%\" PRIx64 \",%zu,%\" PRIx64 \")\", (uint64_t)d, n, hb(s, n > 65536 ? 65536 : n)); return step(); }"
+      "static CUresult f_d2h(void *d, CUdeviceptr s, size_t n, CUstream q) {"
+      "  lg(\" d2h(%\" PRIx64 \",%zu,%p)\", (uint64_t)s, n, (void *)q);"
+      "  size_t m = n > 4194304 ? 4194304 : n; for (size_t i = 0; i < m; ++i) ((uint8_t *)d)[i] = (uint8_t)(i * 7u + (size_t)(s >> 8) + n);"
+      "  if (n == 4) { uint32_t c = 3; memcpy(d, &c, 4); }"
+      "  return step(); }"
+      "static CUresult f_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { lg(\" d2d(%\" PRIx64 \",%\" PRIx64 \",%zu,%p)\", (uint64_t)d, (uint64_t)s, n, (void *)q); return step(); }"
+      "static CUresult f_sync(CUstream s) { lg(\" sync(%p)\", (void *)s); return step(); }"
+      "static CUresult f_query(CUstream s) { lg(\" query(%p)\", (void *)s); return step(); }"
+      "static int g_nev;"
+      "static CUresult f_ev(CUevent *e, unsigned fl) { lg(\" ev(%u)\", fl); *e = (CUevent)(uintptr_t)(0x90 + ++g_nev); return step(); }"
+      "static CUresult f_rec(CUevent e, CUstream s) { lg(\" rec(%p,%p)\", (void *)e, (void *)s); return step(); }"
+      "static CUresult f_evs(CUevent e) { (void)e; if (on_main()) return step(); return g_wfail == 1 ? 701 : 0; }"
+      "static CUresult f_evd(CUevent e) { lg(\" evdel(%p)\", (void *)e); return 0; }"
+      "static CUresult f_wait(CUstream s, CUevent e, unsigned fl) { lg(\" wait(%p,%p,%u)\", (void *)s, (void *)e, fl); return step(); }"
+      "static int g_nst;"
+      "static CUresult f_smk(CUstream *s, unsigned fl) { lg(\" stream(%u)\", fl); *s = (CUstream)(uintptr_t)(0x31 + ++g_nst); return step(); }"
+      "static CUresult f_sdel(CUstream s) { lg(\" sdel(%p)\", (void *)s); return 0; }"
+      "static CUresult f_ctx(CUcontext c) { (void)c; return 0; }"
+      "/* Found by dlsym. */"
+      "CUresult cuMemHostAlloc(void **p, size_t n, unsigned fl); CUresult cuMemFreeHost(void *p);"
+      "CUresult cuMemHostAlloc(void **p, size_t n, unsigned fl) { lg(\" hal(%zu,%u)\", n, fl); CUresult r = step(); *p = r ? NULL : malloc(n); return r; }"
+      "CUresult cuMemFreeHost(void *p) { lg(\" hfree\"); free(p); return 0; }"
+      "static ncclResult_t n_gs(void) { lg(\" gs\"); return step() ? (ncclResult_t)3 : ncclSuccess; }"
+      "static ncclResult_t n_ge(void) { lg(\" ge\"); return step() ? (ncclResult_t)3 : ncclSuccess; }"
+      "static ncclResult_t n_send(const void *b, size_t n, ncclDataType_t d, int p, ncclComm_t c, CUstream s) { lg(\" send(%p,%zu,%d,%d,%p,%p)\", b, n, (int)d, p, (void *)c, (void *)s); return step() ? (ncclResult_t)3 : ncclSuccess; }"
+      "static ncclResult_t n_recv(void *b, size_t n, ncclDataType_t d, int p, ncclComm_t c, CUstream s) { lg(\" recv(%p,%zu,%d,%d,%p,%p)\", b, n, (int)d, p, (void *)c, (void *)s); return step() ? (ncclResult_t)3 : ncclSuccess; }"
+      "static ncclResult_t n_abort(ncclComm_t c) { lg(\" abort(%p)\", (void *)c); return ncclSuccess; }"
+      "static ncclResult_t n_aerr(ncclComm_t c, ncclResult_t *r) { (void)c; *r = ncclSuccess; return ncclSuccess; }")
+    "\n"))
+
+;; Request builder, mutations and trace of one case.
+(def- runner-src () -> str
+  (string-join
+    (list
+      "/* Fresh session per case. */"
+      "static RtState *g_st; static uint32_t g_rng; static int g_sweep; static char g_path[160];"
+      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
+      "static void fresh(void) {"
+      "  RtState *st = g_st; CudaApi *c = &st->cu; if (st->streams_state) { free(st->streams_state); st->streams_state = NULL; }"
+      "  memset(&st->cu, 0, sizeof st->cu); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]); st->has_user_streams = false; st->dir_fd = -1;"
+      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = st->cuda_syncs = 0; g_nalloc = g_nev = g_nst = 0; strcpy(st->sm_arch, \"sm_80\");"
+      "  c->stream = (CUstream)(uintptr_t)0x30; c->ctx = (CUcontext)(uintptr_t)0x20; c->dl_handle = dlopen(NULL, RTLD_NOW); c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload;"
+      "  c->cuModuleGetFunction = f_getfn; c->cuLaunchKernel = f_launch; c->cuMemsetD32Async = f_set32; c->cuCtxSetCurrent = f_ctx;"
+      "  c->cuMemAlloc_v2 = f_alloc; c->cuMemFree_v2 = f_free; c->cuMemcpyHtoD_v2 = f_h2d; c->cuMemcpyDtoHAsync_v2 = f_d2h; c->cuMemcpyDtoDAsync_v2 = f_d2d; c->cuStreamSynchronize = f_sync;"
+      "  c->cuEventCreate = f_ev; c->cuEventRecord = f_rec; c->cuEventSynchronize = f_evs; c->cuEventDestroy_v2 = f_evd; c->cuStreamWaitEvent = f_wait; c->cuStreamCreate = f_smk; c->cuStreamDestroy_v2 = f_sdel;"
+      "  g_nccl.loaded = true; g_nccl.dl_handle = NULL; RtNcclP2pApi *n = &g_nccl_p2p; n->tried = n->cu_tried = true; n->ncclGroupStart = n_gs; n->ncclGroupEnd = n_ge; n->ncclSend = n_send; n->ncclRecv = n_recv; n->ncclCommAbort = n_abort; n->ncclCommGetAsyncError = n_aerr; n->cuStreamQuery = f_query;"
+      "  RtDistGroup *pg = &g_dist_groups[0]; memset(pg, 0, sizeof *pg); pg->active = pg->is_nccl = true; pg->owner = g_rt_reg_owner; pg->world_size = 4; pg->rank = 1; pg->send_fd = pg->recv_fd = -1; pg->nccl_comm = (ncclComm_t)(uintptr_t)0x61;"
+      "}"
+      "/* Request sequences. $f640:4 allocates 640 f32 elements 4 bytes on, and #3 names that tensor again. @ is the snapshot file."
+      " * *9 repeats the tokens after it 9 times. */"
+      "static char g_tok[400][160] __attribute__((aligned(4096))); static char *g_toks[400]; static int g_nt, g_ns; /* the file name must not reach the trace */"
+      "static const char *g_next;"
+      "static bool next_req(void) {"
+      "  while (*g_next == ' ' || *g_next == ';') ++g_next;"
+      "  if (!*g_next) return false;"
+      "  char b[8192]; size_t n = strcspn(g_next, \";\"); assert(n < sizeof b); memcpy(b, g_next, n); b[n] = 0; g_next += n; g_nt = 2; strcpy(g_tok[0], \"V1\"); strcpy(g_tok[1], \"1\");"
+      "  int rep = 0, from = 0;"
+      "  for (char *sv = NULL, *t = strtok_r(b, \" \", &sv); t; t = strtok_r(NULL, \" \", &sv)) {"
+      "    assert(g_nt < 390); if (*t == '*') { rep = atoi(t + 1); from = g_nt; continue; }"
+      "    if (*t == '$') {"
+      "      RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
+      "      s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'i' ? DT_I32 : t[1] == 'l' ? DT_I64 : DT_U8;"
+      "      s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 58) / 16 * (unsigned)g_ns; if (strchr(t, ':')) s->dev_ptr += (unsigned)atoi(strchr(t, ':') + 1);"
+      "      snprintf(g_tok[g_nt++], sizeof *g_tok, \"%\" PRIu64, rt_make_handle(g_ns, 1));"
+      "    } else if (*t == '#') snprintf(g_tok[g_nt++], sizeof *g_tok, \"%\" PRIu64, rt_make_handle(atoi(t + 1), 1));"
+      "    else if (*t == '@') snprintf(g_tok[g_nt++], sizeof *g_tok, \"%s\", g_path);"
+      "    else snprintf(g_tok[g_nt++], sizeof *g_tok, \"%s\", t);"
+      "  }"
+      "  for (int k = 1, n1 = g_nt - from; k < rep; ++k) for (int j = 0; j < n1; ++j) { assert(g_nt < 390); strcpy(g_tok[g_nt++], g_tok[from + j]); }"
+      "  for (int i = 0; i < 400; ++i) g_toks[i] = g_tok[i];"
+      "  return true;"
+      "}"
+      "static const char *const k_edge[] = {\"0\", \"1\", \"-1\", \"2147483647\", \"2147483648\", \"-2147483649\", \"9223372036854775807\", \"9223372036854775808\", \"18446744073709551615\", \"18446744073709551616\", \"abc\", \"\", \"1e39\", \"1e300\", \"nan\", \"inf\", \"-inf\", \"-0.0\", \"1e-46\","
+      "  \"2.36e38\", \"-1e-9\", \"0.5\", \"2\", \"3\", \"7\", \"8\", \"16\", \"17\", \"64\", \"65535\", \"65536\", \"1.5x\", \" 1\", \"+1\", \"9\", \"0x10\", \"1024\", \"1,1\", \"2,2,0,0\", \"1,2,3,4\", \"0,0,0,0\", \"1,,2,3\", \"4294967296,0,0,0\", \"4,0,0,0,\", \"1e-400\", \"00000000000000000000000000000000000000001\"};"
+      "/* Both sides of every integer range the verbs accept. */"
+      "static const int64_t k_bound[] = {-1, 0, 1, 2, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 65535, 65536, 1000000, INT32_MAX, INT64_C(1) << 31, INT64_C(1) << 32, INT64_MAX};"
+      "enum { N_BOUND = sizeof k_bound / sizeof *k_bound };"
+      "static bool is_path(int t) { return !strcmp(g_tok[t], g_path) || g_tok[t][0] == '/'; }"
+      "static void mutate(void) {"
+      "  uint32_t k = rnd(12);"
+      "  if (k < 7 && g_nt > 3) {"
+      "    int at = 3 + (int)rnd((uint32_t)g_nt - 3); const uint32_t e = rnd(sizeof k_edge / sizeof *k_edge), i = rnd((uint32_t)g_ns + 1u), stale = rnd(8); if (is_path(at)) return;"
+      "    if (k < 5 || !i) snprintf(g_tok[at], sizeof *g_tok, \"%s\", k_edge[e]); else snprintf(g_tok[at], sizeof *g_tok, \"%\" PRIu64, rt_make_handle((int)i, stale ? 1 : 2));"
+      "  } else if (k < 11 && g_ns) {"
+      "    RtSlot *s = &g_st->slots[1 + rnd((uint32_t)g_ns)];"
+      "    switch (rnd(9)) {"
+      "      case 0: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8}[rnd(5)]; break;"
+      "      case 1: s->numel += rnd(2) ? 1 : -1; break;"
+      "      case 2: s->numel /= 2; break;"
+      "      case 3: s->numel = (int64_t)((uint64_t)s->numel * 2u); s->nbytes *= 2; break;"
+      "      case 4: s->nbytes -= s->nbytes ? 1 : 0; break;"
+      "      case 5: s->dev_ptr += 1u << rnd(5); break;"
+      "      case 6: s->dev_ptr = rnd(3) ? g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr : 0; break;"
+      "      case 7: s->is_cuda = false; break;"
+      "      default: s->numel = (int64_t)((uint64_t)s->numel * 1024u); s->nbytes *= 1024; break;"
+      "    }"
+      "  } else if (rnd(3) == 0) { char *v = g_tok[2]; size_t n = strlen(v), at = 4 + rnd((uint32_t)n - 4u + 1u); if (at >= n) { v[n] = \"XD_\"[rnd(3)]; v[n + 1] = '\\0'; } else v[at] = rnd(2) ? '\\0' : \"_XFBD32\"[rnd(7)]; }"
+      "  else g_nt += rnd(2) ? 1 : g_nt > 3 ? -1 : 0;"
+      "}"
+      "/* FP exception flags as the same bits on every host. */"
+      "static int fp_flags(void) {"
+      "  const int e = fetestexcept(FE_ALL_EXCEPT);"
+      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0);"
+      "}"
+      "static void state_log(const RtState *st) {"
+      "  const RtEtbeState *E = st->etbe_state;"
+      "  lg(\" n=%\" PRIu64 \" y=%\" PRIu64 \" p%d F%d\", (uint64_t)st->cuda_launches, (uint64_t)st->cuda_syncs, st->poisoned, st->cgraphs[1].failed_capture);"
+      "  if (E) lg(\" E%d%d%d%d s=%\" PRIx64 \",%zu g=%\" PRIx64 \",%zu ns%d\", E->loaded, E->dckpt_init, E->mu_init, E->thread_started, (uint64_t)E->scratch_ptr, E->scratch_cap, (uint64_t)E->gather_ptr, E->gather_cap, E->next_slot);"
+      "  if (E) for (int i = 0; i < 2; ++i) lg(\" %zu,%d,%d\", E->dslots[i].pinned_cap, E->dslots[i].pinned_is_cu, E->dslots[i].ev_pending);"
+      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d\", (int)st->slots[k].last_use_epoch);"
+      "  RtDistGroup *pg = &g_dist_groups[0]; lg(\" pg%d%d\", pg->aborted, pg->nccl_comm != NULL);"
+      "  RtCudaStreamsState *ss = st->streams_state; if (ss) lg(\" q%\" PRIu64 \",%\" PRIu64, ss->comm_seq, ss->lanes[0].seq);"
+      "}"
+      "/* Runs one request and records its reply. */"
+      "static int request(void) {"
+      "  RtState *st = g_st; char pay[512] = \"P\", ec[64] = \"\", eb[256] = \"KEEP\";"
+      "  lg(\"%s\", g_tok[2]); for (int t = 3; t < g_nt; ++t) lg(\" %s\", !strcmp(g_tok[t], g_path) ? \"@\" : g_tok[t]);"
+      "  lg(\" ->\"); g_sec = 0; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  int r = rt_cuda_etbe_try_dispatch(st, g_tok[2], g_toks, g_nt, pay, sizeof pay, ec, eb, sizeof eb); const int en = errno, fx = fp_flags();"
+      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(en * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", en, fx);"
+      "  lg(\" => %d %s|%s|%s\", r, ec, eb, pay); state_log(st); lg(\"\\n\"); return r;"
+      "}"
+      "/* One case: a warm or cold module, then its requests in order. One of them is mutated. i < 1 keeps the case as it is, with"
+      " * driver call fail or allocation oom failing, and in a warm capture if capt is set. */"
+      "static void run_case(const char *c, int i, int fail, int oom, bool capt) {"
+      "  RtState *st = g_st; fresh(); g_next = c; g_ns = 0; g_calls = 0; g_fail = 0; g_wfail = i > 0 && i < g_sweep && rnd(3) == 0 ? 1 + (int)rnd(4) : 0; struct rlimit rl; getrlimit(RLIMIT_FSIZE, &rl); const rlim_t cur = rl.rlim_cur;"
+      "  int nreq = 0, pick; for (const char *q = c; *q; ++q) nreq += *q == ';'; ++nreq; pick = i >= g_sweep ? nreq - 1 : (int)rnd((uint32_t)nreq);"
+      "  bool warm = capt || (i > 0 && rnd(8) != 0), cap = capt || (i > 0 && i < g_sweep && warm && rnd(4) == 0);"
+      "  if (warm) { char e2[64], b2[256]; g_quiet = 1; (void)rt_etbe_ensure_mod(st, e2, b2, sizeof b2); g_quiet = 0; st->poisoned = false; st->cuda_launches = 0; }"
+      "  if (g_wfail == 2) { rl.rlim_cur = 100; setrlimit(RLIMIT_FSIZE, &rl); } if (i > 0 && i < g_sweep && rnd(12) == 0) st->is_cuda = false;"
+      "  st->comp_epoch = 7; g_calls = 0; g_fail = fail; if (i > 0 && i < g_sweep && rnd(4) == 0) g_fail = 1 + (int)rnd(20);"
+      "  g_allocs = 0; g_oom = oom ? oom : i > 0 && i < g_sweep && rnd(6) == 0 ? 1 + (int)rnd(4) : 0;"
+      "  lg(\"[%d w%d c%d f%d o%d n%d]\\n\", i < g_sweep ? 0 : 1, warm, cap, g_fail, g_oom, g_null); g_plain = i == 0 && !fail && !oom && !capt && !g_null;"
+      "  for (int k = 0; next_req(); ++k) {"
+      "    if (i >= g_sweep && k == pick) { int t = 3 + (i - g_sweep) / N_BOUND; if (t >= g_nt) break; if (!is_path(t)) snprintf(g_tok[t], sizeof *g_tok, \"%\" PRId64, k_bound[(i - g_sweep) % N_BOUND]); }"
+      "    if (i > 0 && i < g_sweep && k == pick) for (uint32_t m = 1 + rnd(2); m; --m) mutate();"
+      "    if (cap && k == pick) { st->cu.is_capturing = true; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = true; }"
+      "    request();"
+      "    st->cu.is_capturing = false; RtCudaGraph *cg = &st->cgraphs[1]; for (size_t h = 0; h < cg->n_flash_handles; ++h) lg(\" h%\" PRIu64, cg->flash_handles[h]);"
+      "    free(cg->flash_handles); cg->flash_handles = NULL; cg->n_flash_handles = 0;"
+      "  }"
+      "  g_plain = false; const int calls = g_calls, allocs = g_allocs; g_fail = g_oom = 0; g_nt = 3; strcpy(g_tok[2], \"ETBE_DELTA_CKPT_WAIT\"); g_toks[2] = g_tok[2]; request();"
+      "  rl.rlim_cur = cur; setrlimit(RLIMIT_FSIZE, &rl);"
+      "  int fd = open(g_path, O_RDONLY); if (fd >= 0) { static uint8_t fb[1 << 20]; ssize_t n = read(fd, fb, sizeof fb); lg(\"file %zd %\" PRIx64 \"\\n\", n, hb(fb, n > 0 ? (size_t)n : 0)); close(fd); unlink(g_path); }"
+      "  if (i % 7 == 3) st->cu.is_capturing = true;"
+      "  if (i % 7 == 5) st->poisoned = true;"
+      "  RtEtbeState *E = st->etbe_state; void *keep[2] = {0}; const bool leak = E && (st->poisoned || st->cu.is_capturing); /* then CUDA-pinned buffers are left to the driver */ if (leak) for (int s = 0; s < 2; ++s) keep[s] = E->dslots[s].pinned_is_cu ? E->dslots[s].pinned_buf : NULL;"
+      "  rt_etbe_shutdown(st); lg(\"\\n\"); for (int s = 0; s < 2; ++s) free(keep[s]);"
+      "  st->cu.is_capturing = false; assert(!st->etbe_state); g_calls = calls; g_allocs = allocs;"
+      "}")
+    "\n"))
+
+;; Checks on buffers that end at an unreadable page, and with FP traps on.
+(def- checks-src () -> str
+  (string-join
+    (list
+      "#ifndef ETBE_TRACE_ONLY"
+      "/* Copies n bytes so that they end at an unreadable page. */"
+      "static uint8_t *g_map[4]; static size_t g_pg, g_room; /* page size, and whole pages for at least 8192 bytes */"
+      "static uint8_t *at_guard(int i, const void *p, size_t n) { uint8_t *q = g_map[i] + g_room - n; assert(n <= g_room); if (n) memcpy(q, p, n); return q; }"
+      "static union { RtEtbeFrame h; uint8_t b[1152]; uint64_t w[144]; } g_fr;"
+      "/* Reads the arguments and operands of a launch request into the call frame, as rt_etbe_h_op does. */"
+      "static bool fill_frame(int vid) {"
+      "  const RtEtbeOp *op = &k_etbe_ops[vid]; RtEtbeFrame *fr = &g_fr.h; memset(&g_fr, 0, sizeof g_fr);"
+      "  if (!rt_etbe_parse_wire_args(vid, g_toks, g_nt, op->max_n, fr->u, fr->iv)) return false;"
+      "  for (int i = 0; i < op->nf; ++i) if (!rt_etbe_parse_f64(g_toks[op->ftok + i], &fr->x[i].d)) return false;"
+      "  for (int i = 0; vid >= 14 && i < 3; ++i) if (w7_etbe_parse_csv((EtbeRo)g_toks[10 + i], (int64_t)strlen(g_toks[10 + i]), fr->iv[4], i < 2, g_fr.b + 216 + 64 * i, i < 2 ? 64 : 128) < 0) return false;"
+      "  rt_etbe_lookup(g_st, fr->u, op->ns, fr->slot); return true;"
+      "}"
+      "/* No leaf reads or writes past its verb, tokens or frame, and a frame that is one byte short is refused. */"
+      "static void test_frames(void) {"
+      "  unsigned seen = 0; const uint64_t *iv = g_fr.w + 11;"
+      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) {"
+      "    fresh(); g_next = k_cases[c]; g_ns = 0;"
+      "    while (next_req()) {"
+      "      const size_t vn = strlen(g_tok[2]); const int vid = (int)w7_etbe_verb_id((EtbeRo)g_tok[2], (int64_t)vn);"
+      "      for (size_t n = 0; n <= vn; ++n) assert(w7_etbe_verb_id(at_guard(0, g_tok[2], n), (int64_t)n) == w7_etbe_verb_id((EtbeRo)g_tok[2], (int64_t)n));"
+      "      if (vid < 1 || !k_etbe_ops[vid].args || !fill_frame(vid)) continue;"
+      "      const size_t fz = k_etbe_ops[vid].size; uint8_t *g = at_guard(0, &g_fr, fz), *h = at_guard(1, &g_fr, fz - 1);"
+      "      const int64_t rc = w7_etbe_run(vid, g_fr.b, (int64_t)fz); if (rc == 0) seen |= 1u << vid;"
+      "      assert(w7_etbe_run(vid, g, (int64_t)fz) == rc && !memcmp(g, &g_fr, fz) && w7_etbe_run(vid, h, (int64_t)fz - 1) == -1);"
+      "      for (int i = 0; vid >= 14 && i < 3; ++i) { const size_t n = strlen(g_tok[10 + i]); const int64_t W = (int64_t)iv[4]; assert(w7_etbe_parse_csv(at_guard(0, g_tok[10 + i], n), (int64_t)n, W, 0, at_guard(1, g_fr.b, (size_t)W * 8), W * 8) == W); }"
+      "    }"
+      "  }"
+      "  assert(seen == 0xc1dcu);"
+      "  char num[9]; uint32_t sp[2] = {0, 0}; uint64_t u[9] = {0}; int64_t iw[7] = {0}; /* a token that ends at the page */"
+      "  for (uint32_t n = 1; n < 9; ++n) { memset(num, '7', sizeof num); sp[1] = n; assert(w7_etbe_parse_wire(1, 4, at_guard(0, num, n), n, at_guard(1, sp, 8), 8, at_guard(2, u, 72), 72, at_guard(3, iw, 56), 56) == 0); }"
+      "}"
+      "/* A snapshot, its file and its apply on buffers and frames that end at the page. */"
+      "static void test_file(void) {"
+      "  const RtEtbeDense dn = {3, 0x8000, 16}; uint8_t raw[4096]; uint64_t cp[15] = {0}, hdr[10] = {0}, sz[1] = {0}, sg[18]; enum { SF = RT_ETBE_SNAP_FRAME, AF = RT_ETBE_APPLY_FRAME };"
+      "  for (int i = 0; i < 4096; ++i) raw[i] = (uint8_t)(i * 29 + 3);"
+      "  for (uint32_t nd = 0; nd < 6; ++nd) {"
+      "    RtEtbeFrame *f = &g_fr.h; memset(&g_fr, 0, sizeof g_fr); f->iv[1] = 1; f->iv[2] = 4; f->iv[3] = 64; f->iv[4] = 1; f->slot[0] = (RtEtbeSlotDesc){3 | DT_BF16 << 8, 1024, 1}; f->slot[1] = (RtEtbeSlotDesc){3 | DT_F32 << 8, 16, 2};"
+      "    f->slot[2] = (RtEtbeSlotDesc){3 | DT_I32 << 8, 4, 3}; f->slot[3] = (RtEtbeSlotDesc){3 | DT_I32 << 8, 1, 4}; EtbeRo d = at_guard(3, &dn, 24); uint8_t *g = at_guard(1, &g_fr, SF); const uint64_t *w = (const uint64_t *)(void *)g + RT_ETBE_SNAP_W;"
+      "    assert(w7_etbe_plan_snap(g, SF, d, 24) == 0 && w[4] == 576 && w7_etbe_snap_xfer(g, SF, 4096, d, 24, at_guard(0, cp, 120), 120) == 5);"
+      "    uint8_t *h = at_guard(0, hdr, 80), *p = at_guard(2, raw, 576); assert(w7_etbe_snap_begin(g, SF, d, 24, h, 80, (EtbeRw)sz, 8) == 0); memcpy(p, &nd, 4); uint8_t *s = at_guard(1, sz, 8);"
+      "    const int64_t ns = w7_etbe_plan_write(h, 80, s, 8, p, 576, 4, DIST_OUT(sg)); assert(ns == (nd ? 6 : 3));"
+      "    uint8_t *const base[3] = {h, s, p}; uint8_t body[1024]; size_t n = 0; for (int64_t i = 1; i < ns; ++i) { memcpy(body + n, base[sg[3 * i]] + sg[3 * i + 1], (size_t)sg[3 * i + 2]); n += (size_t)sg[3 * i + 2]; }"
+      "    memset(&g_fr, 0, sizeof g_fr); f->u[3] = 16; f->iv[0] = 64; f->iv[1] = 1; f->iv[2] = 1; f->slot[0] = (RtEtbeSlotDesc){3 | DT_BF16 << 8, 1024, 1}; f->slot[1] = (RtEtbeSlotDesc){3 | DT_F32 << 8, 16, 2}; g = at_guard(2, &g_fr, AF); w = (const uint64_t *)(void *)g + RT_ETBE_APPLY_W;"
+      "    assert(w7_etbe_apply_check(g, AF, d, 24) == 0 && w7_etbe_apply_hdr(g, AF, h, 80, 80 + (int64_t)n) == 1 && w[0] == (nd > 4 ? 4 : nd));"
+      "    uint8_t *b = at_guard(1, body, n); assert(w7_etbe_apply_body(g, AF, h, 80, b, (int64_t)n, d, 24) == 0); b[n - 1] ^= 1; assert(w7_etbe_apply_body(g, AF, h, 80, b, (int64_t)n, d, 24) == -1);"
+      "    assert(w7_etbe_apply_xfer(g, AF, 4096, d, 24, at_guard(0, cp, 96), 96) == (nd ? 3 | 1 << 16 : 1 << 16));"
+      "  }"
+      "}"
+      "/* A rejected request must not trap: no float is compared, narrowed or divided before the checks in front of it. */"
+      "static void test_fp_traps(void) {"
+      "#ifdef __GLIBC__"
+      "  static const char *const k_rej[] = {\"ETBE_INIT_TABLES $f16 0 300 16 9 1e39\", \"ETBE_INIT_TABLES 999 0 300 16 9 1e-46\", \"ETBE_SCALE_INPLACE 999 1e39\", \"ETBE_SCALE_INPLACE $f8 nan\","
+      "    \"ETBE_BWD_UPDATE $b19200 $f300 $l16 $i16 $i16 $f16 $f1024 $i16 $i16 2 2 64 4 1 1 1 1e-46 1e-300 1e39\", \"ETBE_BWD_UPDATE $b19200 $f300 $l16 $i16 $i16 $f16 $b1024 $i16 $i16 2 2 64 4 1 1 1 1e39 -1e39 0\","
+      "    \"ETBE_LN_RES_FWD $f1024 0 $f64 $f64 0 $f1023 $f16 $f16 16 64 1e-46\", \"ETBE_LN_RES_FWD $f1024 0 $f64 $f64 0 $f1024 $f16 $f16 16 64 -1e39\","
+      "    \"ETBE_SHARD_PACK_VAR $f40 $f39 2 5 4 0 2 2,2 0,2 0,20 1e39\", \"ETBE_SHARD_PACK_VAR $f40 $i40 2 5 4 0 2 2,2 0,2 0,20 1e-46\", \"ETBE_SHARD_PACK_VAR $f40 $f40 2 5 4 0 2 2,2 0,2 0 1e39\"};"
+      "  char pay[512], ec[64], eb[256]; g_quiet = 1;"
+      "  for (size_t k = 0; k < sizeof k_rej / sizeof *k_rej; ++k) {"
+      "    fresh(); g_calls = g_fail = 0; g_ns = 0; assert(rt_etbe_ensure_mod(g_st, ec, eb, sizeof eb)); g_next = k_rej[k]; assert(next_req());"
+      "    feclearexcept(FE_ALL_EXCEPT); (void)feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW | FE_UNDERFLOW);"
+      "    const int r = rt_cuda_etbe_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, sizeof pay, ec, eb, sizeof eb); (void)fedisableexcept(FE_ALL_EXCEPT);"
+      "    if (r != -1) { fprintf(stderr, \"accepted %s\\n\", k_rej[k]); abort(); }"
+      "    rt_etbe_shutdown(g_st);"
+      "  }"
+      "  g_quiet = 0;"
+      "#endif"
+      "}"
+      "static void run_checks(void) {"
+      "  const long pg = sysconf(_SC_PAGESIZE); assert(pg > 0); g_pg = (size_t)pg; g_room = (8192 + g_pg - 1) / g_pg * g_pg;"
+      "  for (int i = 0; i < 4; ++i) {"
+      "    g_map[i] = mmap(NULL, g_room + g_pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);"
+      "    assert(g_map[i] != MAP_FAILED && mprotect(g_map[i] + g_room, g_pg, PROT_NONE) == 0);"
+      "  }"
+      "  test_frames(); test_file(); test_fp_traps(); for (int i = 0; i < 4; ++i) munmap(g_map[i], g_room + g_pg);"
+      "}"
+      "#endif")
+    "\n"))
+
+;; Traces every case, then runs the checks.
+(def- main-src () -> str
+  (string-join
+    (list
+      "int main(int argc, char **argv) {"
+      "  g_main = pthread_self(); signal(SIGXFSZ, SIG_IGN); g_st = calloc(1, sizeof *g_st); assert(g_st); const char *dir = argc > 1 ? argv[1] : \"/tmp\"; const int n = argc > 2 ? atoi(argv[2]) : 1, only = argc > 3 ? atoi(argv[3]) : -1;"
+      "  assert(snprintf(g_path, sizeof g_path, \"%s/etbe_frames_%ld.bin\", dir, (long)getpid()) < (int)sizeof g_path); g_print = only >= 0;"
+      "  for (int c = 0; c < (int)(sizeof k_cases / sizeof *k_cases); ++c) if (only < 0 || only == c) {"
+      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u; g_sweep = n;"
+      "    run_case(k_cases[c], 0, 0, 0, false); const int calls = g_calls, allocs = g_allocs;"
+      "    if (n > 1) for (int f = 1; f <= calls; ++f) run_case(k_cases[c], 0, f, 0, false);"
+      "    if (n > 1) for (int f = 1; f <= calls && f <= 1 + ETBE_NFN; ++f) { g_null = f; run_case(k_cases[c], 0, 0, 0, false); }"
+      "    g_null = 0; if (n > 1) for (int o = 1; o <= allocs; ++o) run_case(k_cases[c], 0, 0, o, false);"
+      "    run_case(k_cases[c], 0, 0, 0, true); const int capts = g_allocs;"
+      "    if (n > 1) for (int o = 1; o <= capts; ++o) run_case(k_cases[c], 0, 0, o, true);"
+      "    for (int i = 1; i < n; ++i) run_case(k_cases[c], i, 0, 0, false);"
+      "    if (n > 1) { const char *q = strrchr(k_cases[c], ';'); q = q ? q + 1 : k_cases[c]; while (*q == ' ') ++q; int nt = 0; for (; *q; ++q) nt += *q == ' '; if (nt > 26) nt = 26;"
+      "      for (int i = n; i < n + nt * N_BOUND; ++i) run_case(k_cases[c], i, 0, 0, false); }"
+      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
+      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
+      "#else"
+      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "#endif"
+      "  }"
+      "#ifndef ETBE_TRACE_ONLY"
+      "  if (only < 0) run_checks();"
+      "#endif"
+      "  if (only < 0) for (int i = 0; i < g_nfn; ++i) if (!g_fns[i]->used) { fprintf(stderr, \"kernel %s never launched\\n\", g_fns[i]->name); g_bad = 1; }"
+      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
+      "  free(g_st->streams_state); free(g_st); return g_bad;"
+      "}")
+    "\n"))
+
+;; Trace digest, digest of errno and the FP exception flags, and the requests of a case, split by semicolons. $f8 is an f32
+;; tensor of 8 elements ($b bf16, $i i32, $l i64), #1 names the first tensor again, *9 repeats
+;; the rest 9 times, and @ is the snapshot file.
+(def- cases () -> (list (pair str str))
+  (list
+    (cons "87ff0ddf01ff954d 65c94c6f58ac0a95" "ETBE_PREPARE")
+    (cons "d98c9e027d1f773b 26855cfa1a425f95" "ETBE_PREPARE 1048576")
+    (cons "a8b4c261cf62d977 ad7d8727b113d385" "ETBE_PREPARE 1000; ETBE_PREPARE 5000")
+    (cons "c4398783c4c307f0 4628c14c4de7ced5" "ETBE_INIT_TABLES $b16384 1000 256 64 7 0.05")
+    (cons "c2415fdabd134441 f0603f61e61b56e9" "ETBE_INIT_TABLES $f4800 0 300 16 9 0.1")
+    (cons "2cf624d59e4373ee fbf364899c83f19d" "ETBE_INIT_TABLES $f4800 0 0 16 9 0.1")
+    (cons "19cc2f8f115ca1e5 0c13b292391e8f11" "ETBE_INIT_TABLES $f68719476736 5 4294967296 16 18446744073709551615 1e-46")
+    (cons "6f0a98e7b54b9489 5f6a7ce1bb1ca285" "ETBE_FWD $b19200 $l16 $i16 $i16 0 $b1024 2 2 64 4 1 1")
+    (cons "b68263301e22dc80 5f6a7ce1bb1ca285" "ETBE_FWD $b19200 $l16 $i16 $i16 $f16 $b1024 2 2 64 4 1 0")
+    (cons "cd7dd016fa2adc53 5f6a7ce1bb1ca285" "ETBE_FWD $f4800 $l2 $i7 $i17 $f7 $f1024 8 2 16 3 0 0")
+    (cons "eadca392575932e1 5f6a7ce1bb1ca285" "ETBE_FWD $f4096 $l2 $i7 $i17 $f7 $f4096 8 2 128 3 1 1")
+    (cons "49ef169f3c12b5f2 5f6a7ce1bb1ca285" "ETBE_FWD $b4096 $l2 $i7 $i17 $f7 $b4096 8 2 32 3 1 1")
+    (cons "916969d7043d3818 5f6a7ce1bb1ca285" "ETBE_FWD $b25600 $l2 $i7 $i17 $f7 $b8192 8 2 256 3 1 1")
+    (cons "f63bc2e1e216465d 0070f98d74219855" "ETBE_BWD_UPDATE $b19200 $f300 $l16 $i16 $i16 $f16 $b1024 $i16 $i16 2 2 64 4 1 1 1 0.05 0.001 0.01")
+    (cons "0e949543b7170021 8e94248aa3ae6a19" "ETBE_BWD_UPDATE $f1600 $f100 $l16 $i16 $i17 0 $f1024 0 0 8 2 16 4 0 0 0 0.05 0 -0.01")
+    (cons "117b220ee12d87a8 e0721d7e6b758bad" "ETBE_BWD_UPDATE $f1048576 $f65536 $l16 $i5000 $i17 0 $f1024 $i5000 0 8 2 16 4 0 0 0 0.05 0 0")
+    (cons "a52b739214673fe0 43862d9bb71d568d" "ETBE_BWD_UPDATE $f268435456 $f16777216 $l16 $i5000 $i17 $f5000 $f1024 0 $i1 8 2 16 4 0 0 1 1e-46 1e-300 1e39")
+    (cons "0fc442a851683b05 47b97b2919937205" "ETBE_BWD_UPDATE $b19200 $f300 $l16 $i0 $i16 $f16 $b1024 $i16 $i16 2 2 64 4 1 1 1 0.05 0.001 0.01")
+    (cons "661ecc13911d8174 99e7223eed2f261d" "ETBE_BWD_UPDATE $b19200 $f300 $l16 $i0 $i16 0 $b1024 0 0 2 2 64 4 1 1 1 0.05 0.001 0.01")
+    (cons "62086029846c935c 5a8a26b325e296ff" "ETBE_PREPARE 256; ETBE_BWD_UPDATE $b19200 $f300 $l16 $i16 $i16 $f16 $b1024 $i16 $i16 2 2 64 4 1 1 1 0.05 0.001 0.01")
+    (cons "54bf5310762e4902 c5fe3341364adc4d" "ETBE_SHARD_UNPACK_VAR $f40 $f40 2 5 4 0 2 2,2 0,2 0,20")
+    (cons "7d1d98efe7c87343 9f061f595d643da5" "ETBE_SHARD_PACK_VAR $f40 $f40 2 5 4 0 2 2,2 0,2 0,20 0.5")
+    (cons "d080ef7e44e13d32 d94b94df0d0bc2d5" "ETBE_SHARD_PACK_VAR $b64 $b64 2 8 4 0 2 1,3 0,1 0,16 2.0")
+    (cons "014608fd6708421b c5fe3341364adc4d" "ETBE_SHARD_UNPACK_VAR $b64 $b64 2 8 4 0 2 1,3 0,1 0,16")
+    (cons "128119aabbf9108b 0ad1b072ebb046f1" "ETBE_SHARD_PACK_VAR $b40 $b40 2 5 4 0 1 4 0 0 1e-46")
+    (cons "8ecbab17d0feeba6 f2c124db8ad3fa3d" "ETBE_SHARD_PACK_VAR $f40 $f40 2 5 4 0 2 0,0 0,2 0,20 1e39")
+    (cons "13a2d15af85a243e 876d20f0640cec25" "ETBE_SCALE_INPLACE $f1000 1.5")
+    (cons "8a3d7c5870c236f7 68ee1d3aea781319" "ETBE_SCALE_INPLACE $b1001 -0.0")
+    (cons "abb5388cc1fd81e8 66200eaeb921e3cd" "ETBE_SCALE_INPLACE $f0 1e-46")
+    (cons "e1d7b6d5e6761246 cdfcb7297a520dd9" "ETBE_SCALE_INPLACE $f1 0")
+    (cons "a9039030181c5c73 443848d28998c69d" "ETBE_LN_RES_FWD $b1024 $b1024 $f64 $f64 $b1024 $b1024 $f16 $f16 16 64 1e-5")
+    (cons "2ca643e211ed503f 9c7f5809b950e521" "ETBE_LN_RES_FWD $f1024 0 $f64 $f64 0 $f1024 $f16 $f16 16 64 1e-46")
+    (cons "8e5958232ad12305 6ab05ef9aa8b9b25" "ETBE_LN_RES_BWD $b1024 $b1024 $f64 $f16 $f16 $b1024 $f64 $f64 16 64")
+    (cons "b185b935e50819a0 ec59232bcbef8f55" "ETBE_LN_RES_BWD $f1024 $f1024 $f64 $f16 $f16 $f1024 0 0 16 64")
+    (cons "3a10f2e172bb8dbc 4be8edb83420539d" "ETBE_LN_RES_BWD $f1024 $f1024 $f64 $f16 $f16 $f1024 $f64 0 16 64")
+    (cons "ccfd25d9cb671465 8718378797c5cf4d" "ETBE_ALLTOALLV 0 $f100 $f100 0 0 4 10,5,0,7 0,10,15,15 8,5,9,0 0,8,13,22")
+    (cons "bc1c91028ccf3f35 395c55f7922e940d" "ETBE_ALLTOALLV 0 $b100 $b100 0 0 4 0,5,0,0 0,10,15,15 0,5,0,0 0,8,13,22")
+    (cons "d60941eb4821f31c 5ff65547467f0dbd" "ETBE_ALLTOALLV 0 $b100 $b100 0 0 4 0,0,0,0 0,0,0,0 0,0,0,0 0,0,0,0")
+    (cons "b95c6986e5568d3f 7564c3b3d8f4b67d" "ETBE_ALLTOALLV 0 $f100 $f100 0 0 4 0,1,0,1 0,1,0,9223372036854775807 0,1,0,0 0,0,0,0")
+    (cons "a4a1fdd6784a7b0e 7564c3b3d8f4b67d" "ETBE_ALLTOALLV 0 $f100 $f100 0 5 4 10,5,0,7 0,10,15,15 8,5,9,0 0,8,13,22")
+    (cons "ed43099a99cf43c8 3a3a1369b327617d" "ETBE_TABLE_MIGRATE_P2P 0 3 0 1 $f100 5 20 1 2 $b64 0 64 2 3 77 0 5")
+    (cons "6afe8d208daaef92 9df51d532d3a79d5" "ETBE_TABLE_MIGRATE_P2P 0 2 1 0 $f100 0 0 3 1 $l64 1 63")
+    (cons "609252833727cf68 96e87eef4e3c5c95" "ETBE_TABLE_MIGRATE_P2P 0 2 1 0 999 0 0 x 1 $l64 1 63")
+    (cons "3efd061991551498 4445761a1412bd57" "ETBE_DELTA_CKPT_INIT 100000; ETBE_DELTA_CKPT_INIT 5000000")
+    (cons "38b66e7b2cde8bbe 6cc4d4c851887765" "ETBE_DELTA_CKPT_INIT 4194304; ETBE_DELTA_CKPT_SNAP @ 7 0 1 1000 $b19200 $f300 $i16 $i1 5 64 2 $f4 $b7; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 1000 16 3 64 1 2 #5 #6")
+    (cons "8049900c2bbb21ac a9ab6914275a3afd" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 2 16 0; ETBE_DELTA_CKPT_SNAP @ 8 1 2 0 #1 #2 #3 #4 5 16 0; ETBE_DELTA_CKPT_SNAP @ 9 1 2 0 #1 #2 #3 #4 5 16 0; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 300 0 16 0 0")
+    (cons "88c8b1e86c1a188d 008cc9e7a02736e5" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 0 16 1 $l9; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 300 0 16 1 1 #5")
+    (cons "11577ddd24b477ff a136d64aebf50b05" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 0 16 0; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 300 0 16 1 0")
+    (cons "d38e96e5917f7ad6 1e2fcef47cf6bc55" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 4 16 1 $f4; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 0 0 16 1 1 #5")
+    (cons "90b88cd1a89ad8a6 870fe6bef070ed85" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 4 16 1 $f4; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 300 0 16 1 1 $f5")
+    (cons "10197cbf55fcdb9f 866ebadcfdc6aaf5" "ETBE_DELTA_CKPT_SNAP @ 7 1 2 0 $f4800 $f300 $i16 $i1 4 16 1 $f4; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 0 300 0 32 1 1 #5")
+    (cons "4e2cd04d77025297 50a56a7b949a5375" "ETBE_DELTA_CKPT_APPLY @ $f4800 $f300 0 300 0 16 1 0")
+    (cons "81e12d0891320e2a c9acfdd754197a55" "ETBE_DELTA_CKPT_APPLY /etc/nope $f4800 $f300 0 300 0 16 1 0")
+    (cons "de43d662135a0768 883cfd4e2b5f75f5" "ETBE_DELTA_CKPT_SNAP /etc/nope 7 1 2 0 $f4800 $f300 $i16 $i1 4 16 0")
+    (cons "507bf213e37eaf01 883cfd4e2b5f75f5" "ETBE_DELTA_CKPT_SNAP /tmp/../x 7 1 2 0 $f4800 $f300 $i16 $i1 4 16 0")
+    (cons "9b36d3fd8b89518d 96e87eef4e3c5c95" "ETBE_DELTA_CKPT_SNAP @ 7 0 1 1000 $b68719476736 $f1073741824 $i1073741824 $i1 16777216 64 0")
+    (cons "bd9492a5245688b6 d04c1a809be8c26d" "ETBE_DELTA_CKPT_WAIT")
+    (cons "5956d774e0bc884c adc3725dd707748d" "ETBE_FWD $b25600 $l3 $i77 $i16 $f77 $b1280 5 3 64 4 1 0 1")
+    (cons "6ea747e355ad541d 2c1148f6311bed0d" "ETBE_BWD_UPDATE $b25600 $f401 $l3 $i77 $i16 $f78 $b1280 $i79 $i2 5 3 64 4 1 0 1 0.05 0.001 0.01")
+    (cons "59c06ab62ea97f19 601318c25681e21d" "ETBE_BWD_UPDATE $f12832 $f402 $l3 $i76 $i16 $f77 $f640 $i78 $i2 5 3 32 4 1 1 0 0.25 0.5 0.125")
+    (cons "e3cf762c0dac7983 9a72a889ed060915" "ETBE_LN_RES_FWD $b1536 $b1537 $f65 $f66 $b1538 $b1539 $f25 $f26 24 64 1e-5")
+    (cons "99f49279015fd1e0 6ab05ef9aa8b9b25" "ETBE_LN_RES_BWD $f1536 $f1537 $f65 $f25 $f26 $f1538 $f66 $f67 24 64")
+    (cons "22bd6f258383eed6 4be8edb83420539d" "ETBE_LN_RES_BWD $b1536 $b1537 $f65 $f25 $f26 $b1538 0 $f67 24 64")
+    (cons "5402d06d18f00f8d 1226b4ff690091d1" "ETBE_SHARD_PACK_VAR $f105 $f91 3 5 7 1 2 2,4 0,2 0,30 0.5")
+    (cons "f0d1de148075c9bf c5fe3341364adc4d" "ETBE_SHARD_UNPACK_VAR $f91 $f105 3 5 7 1 2 2,4 0,2 0,30")
+    (cons "f7b4434fa301376f 59922350ce0a26c1" "ETBE_SHARD_PACK_VAR $b504 $b433 3 24 7 1 2 2,4 0,2 0,144 0.5")
+    (cons "4c66f984a63dcd19 c5fe3341364adc4d" "ETBE_SHARD_UNPACK_VAR $b433 $b504 3 24 7 1 2 2,4 0,2 0,144")
+    (cons "68e35ed527af5dd7 eb952138ebdab8dd" "ETBE_SHARD_UNPACK_VAR $b65 $b66 2 8 4 0 2 1,3 0,1 0,17")
+    (cons "36a5866c899392ea 3246b7ce0bd7e415" "ETBE_SHARD_PACK_VAR $b66 $b65 2 8 4 0 2 1,3 0,1 0,17 2.0")
+    (cons "adaa5ff9c71ebfe8 ac89a06a792502f5" "ETBE_SHARD_PACK_VAR $b42 $b43 2 5 4 0 2 1,3 0,1 0,11 2.0")
+    (cons "bdb3a4d8eaca2150 b2027c925b7345bd" "ETBE_SHARD_PACK_VAR $f40 $f40 2 5 4 0 2 1,2,1 0,1 0,10 2.0")
+    (cons "2a7b90ff4cda94d9 560cc5fac7cee17d" "ETBE_SHARD_PACK_VAR $f40 #1 2 5 4 0 2 1,3 0,1 0,10 2.0")
+    (cons "ceffdf8fcbd4430c 8718378797c5cf4d" "ETBE_ALLTOALLV 0 $f37 $f35 0 0 4 10,5,0,7 0,10,15,15 8,5,9,0 0,8,13,22")
+    (cons "dfe65695ff2547c9 21477fac8ce7dff5" "ETBE_TABLE_MIGRATE_P2P 0 64 0 1 $f100 5 20 *63 1 2 #1 3 64")
+    (cons "0c85423bfc89d8b3 adc3725dd707748d" "ETBE_TABLE_MIGRATE_P2P 0 65 0 1 $f100 5 20 *64 1 2 #1 3 64")
+    (cons "4c88579c22d1f59e d2d882869e9c22a5" "ETBE_DELTA_CKPT_SNAP @ 7 2 3 1000 $b19200 $f301 $i17 $i2 5 64 2 $f4 $b7; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 1000 16 3 64 1 2 #5 #6")
+    (cons "a869ca2f0d3b754d c5a1cb77a4139cd5" "ETBE_DELTA_CKPT_SNAP @ 7 2 3 1000 $f4816 $f302 $i6 $i2 5 16 3 $l3 $b7 $i5; ETBE_DELTA_CKPT_WAIT; ETBE_DELTA_CKPT_APPLY @ #1 #2 999 17 4 16 0 3 #5 #6 #7")
+    (cons "f3455889d48d535d ea39157d66ff16a5" "ETBE_NOPE 1")))
+
+;; Quotes each case as one C array element.
+(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+
+;; Renders the case table as a C array.
+(def- case-array ((cs (list (pair str str)))) -> str
+  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
+
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
+;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+  (cond
+    ((null cs) (if (null got) bad (fx+ bad 1)))
+    ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
+    ((or (equal (car (car cs)) (s/trim (car got)))
+         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
+     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+
+;; Builds the harness with cc and flags, and returns the binary path.
+(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
+                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin))
+
+;; Runs a harness binary over every case and checks the digests.
+(def- check-digests! ((bin str) (dir str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list bin dir "400") "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
+    (print (cat "[OK] " label ": " (str (len cs)) " cases with driver, allocation, token, tensor and file faults match the C reference traces"))))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+(def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (cs (cases))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (src (sh/path-join pdir "etbe-frames.c"))
+         (_w (write-file src (cat (driver-src) "\n" (case-array cs) (runner-src) "\n" (checks-src) "\n" (main-src) "\n")))
+         (bin (build! cc pdir "etbe-frames" src (list "-O2") (cdr ov)))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (check-digests! bin pdir "host compiler" cs)
+    (if (stringp clang)
+      (check-digests! (build! clang pdir "etbe-frames-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
+                      pdir "Clang trapping UBSan" cs)
+      (print "[SKIP] Clang trapping UBSan ETBE frames: clang not found"))
+    (if (stringp vg)
+      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin pdir "8") "")))
+        (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+        (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
+      (print "[SKIP] Valgrind ETBE frames: valgrind not found"))
+    t))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] ETBE frames: C compiler not found") (print "M18_ETBE_FRAMES_FS_SKIPPED") 0)
+      (let* ((dir (sh/mktemp-dir "m18_etbe_frames_"))
+             (_d (check! "mktemp-dir failed" (stringp dir)))
+             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
+        (sh/rm-rf (str dir))
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_ETBE_FRAMES_FS_OK") 0)
+          (progn (print-err (str (at r 1))) 1))))))

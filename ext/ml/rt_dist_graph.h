@@ -18,7 +18,6 @@ static inline bool rt_dg_drain_active(void);
 #define RT_DIST_OP_GRAPH_RUN 20
 #define RT_DIST_OP_GRAPH_CAPTURE 21
 #define RT_DIST_OP_GRAPH_COMMIT 22 /* C4: post-replay commit of a multi-group graph (rt_dist_graph_run) */
-#define RT_DGRAPH_MAX_COLLS (1u << 20)
 #define RT_DGRAPH_MAX_REPEAT 4096
 #define RT_DG_MAX_MARK_STRIDE 65536u
 #define RT_CU_EVENT_RECORD_EXTERNAL 1u
@@ -379,7 +378,6 @@ static bool rt_dg_push_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent
 static bool rt_dg_new_marks(RtState *st, RtDistGraph *dg, CUevent *pre, CUevent *post) {
     return rt_dg_push_marks(st, dg, pre, post);
 }
-static inline bool rt_dg_null_marks(RtDistGraph *dg) { return rt_dg_push_marks(NULL, dg, NULL, NULL); }
 
 static uint32_t rt_dg_mark_stride(int pg_id) {
     int64_t sg = (pg_id >= 0 && pg_id < RT_MAX_DIST_GROUPS)

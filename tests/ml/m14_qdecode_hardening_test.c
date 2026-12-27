@@ -101,9 +101,6 @@ int qh_conf(const char *p, const char *k, char *v, size_t n) {
 }
 int qh_sha(const char *p, char *hex) { return rt_sha256_file(p, hex); }
 int qh_cached(const char *p, const char *q) { return rt_verify_cached_so(p, q); }
-int qh_shm_create(const char *name, int mode) {
-    return shm_open(name, O_RDWR | O_CREAT | O_EXCL, mode);
-}
 int qh_os(const char *name, int world, int bytes, int rank) {
     RtOsChan oc = {.W=world, .shm_bytes=bytes}; RtOsRec recs[2] = {0};
     snprintf(recs[0].shm_name, sizeof(recs[0].shm_name), "%s", name);
@@ -123,7 +120,7 @@ int qh_dcn(int n, int cap, int add, int64_t *info) {
 }
 int qh_marks(unsigned n, unsigned cap, int64_t *info) {
     RtDistGraph dg = {.n_marks=n, .cap_marks=cap};
-    int rc = rt_dg_null_marks(&dg);
+    int rc = rt_dg_push_marks(NULL, &dg, NULL, NULL);
     info[0] = dg.cap_marks; info[1] = dg.marks != NULL; info[2] = dg.coll_pg != NULL;
     info[3] = dg.n_marks; free(dg.marks); free(dg.coll_pg); return rc;
 }
@@ -165,8 +162,8 @@ int qh_kind(const char *p) {
     if (lstat(p, &sb)) return -1;
     return S_ISLNK(sb.st_mode) ? 1 : S_ISREG(sb.st_mode) ? 2 : 0;
 }
-int qh_delta(int fd, const char *leaf, int d, int elem, uint8_t *buf, size_t cap) {
-    RtEtbeDeltaSlot s = {.pref.dirfd=fd, .D=d, .elem_bytes=elem, .pinned_buf=buf, .pinned_cap=cap};
+int qh_delta(int fd, const char *leaf, uint64_t d, uint8_t *buf, size_t cap) {
+    RtEtbeDeltaSlot s = {.pref.dirfd=fd, .hdr[4]=d << 32, .pinned_buf=buf, .pinned_cap=cap}; /* f32 rows of d */
     snprintf(s.pref.leaf, sizeof(s.pref.leaf), "%s", leaf);
     return rt_etbe_write_slot(&s, msg, 128);
 }

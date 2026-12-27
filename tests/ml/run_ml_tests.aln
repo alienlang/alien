@@ -2609,6 +2609,7 @@
              ("Wave 7-CPU-Fused freestanding Typed Alien-S leaves (m18_w7_cpu_fused_fs_test)" "runtime_leaves" "m18_w7_cpu_fused_fs_test" ok)
              ("Wave 7-PostPTX-CUDA freestanding Typed Alien-S leaves (m18_w7_postptx_cuda_fs_test)" "runtime_leaves" "m18_w7_postptx_cuda_fs_test" ok)
              ("CUDA plan verb and plan execution traces (m18_plan_traces)" "ffi/cuda_leaves" "m18_plan_traces_fs_test" ok)
+             ("ETBE verb call frames against C reference traces (m18_etbe_frames)" "ffi/cuda_leaves" "m18_etbe_frames_fs_test" ok)
              ("Wave 7-RT freestanding Typed Alien-S daemon leaves (m18_w7_rt_daemon_fs_test)" "runtime_leaves" "m18_w7_rt_daemon_fs_test" ok)
              ("Wave 7-TBE-ANN freestanding Typed Alien-S leaves (m18_w7_tbe_ann_fs_test)" "runtime_leaves" "m18_w7_tbe_ann_fs_test" ok)
              ("Wave 9C CUDA RecSys/HSTU/TBE/Top-K fast leaves (m18_w9c)" "ffi/cuda_leaves" "m18_w9c_cuda_recsys_fast_fs_test" ok)

@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the elastic giant-TBE verbs of the ML runtime (`ETBE_*`, `ext/ml/rt_cuda_elastic_tbe.h`: 1,259 to 1,020 lines) to
+  Typed Alien-S call frames: a leaf validates each request and queues its fills and launches, and one C executor submits
+  them from a frame of the verb's own size. Snapshot and apply plans and the delta checkpoint format live in the same leaf
+  module. Launches, replies, `errno`, FP exception flags, files and teardown match the previous C in
+  `tests/ml/ffi/cuda_leaves/m18_etbe_frames_fs_test.aln` (78 cases, all 25 kernels, each allocation and each
+  driver call that can fail in it failing once), host dispatch takes about 17% fewer instructions, and no request needs more stack.
 - **Shorter CUDA kernel, XFORM and FlashAttention headers:** `ext/ml/rt_cuda_{kernels,xform_ops}.h` and
   `rt_cuda_flash_{attn,b128}.h` share their launch code and one kernel table, and FlashAttention looks up its kernels
   through a new shared helper (385 fewer lines). A trace test compares start-up and 345 requests with the C code before the change. The
