@@ -348,7 +348,9 @@
                       (list
                         (vec "q" (b/r "q"))
                         (vec "l" (b/jn))
-                        (vec "addEventListener" (b/jlambda (list "_t" "f") nil (b/jset (b/r "o") "l" (b/r "f")))))))
+                        (vec "addEventListener" (b/jlambda (list "_t" "f") nil (b/jset (b/r "o") "l" (b/r "f"))))
+                        (vec "removeEventListener"
+                          (b/jlambda (list "_t" "f") nil (b/jset (b/r "o") "off" (b/jeq (b/r "f") (b/rp (list "o" "l")))))))))
                   (b/s-ignore (b/jinvoke (b/r "mqs") "push" (b/jlist (list (b/r "o"))))))
                 (b/r "o"))))))
       (b/s-let "doc"
@@ -375,6 +377,7 @@
       (b/s-ignore (b/jinvoke (b/rp (list "mqs" 0)) "l" (b/jvec)))
       (b/s-ignore (b/jinvoke (b/r "fl") "loadingdone" (b/jvec)))
       (b/s-ignore (b/jinvoke (b/r "stop") (b/jundef) (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/rp (list "mqs" 1)) "l" (b/jvec)))
       (b/s-ignore (b/jinvoke (b/r "fl") "loadingdone" (b/jvec)))))
 
   ;; Build command meas 2 for the browser boundary.
@@ -409,6 +412,8 @@
                   (vec "frMax" (b/rp (list "fr" "maxWQ4")))
                   (vec "has10" (b/jinvoke (b/rp (list "m" "pinned")) "has" (b/jlist (list 10))))
                   (vec "why" (b/r "why"))
+                  (vec "mqOff" (b/rp (list "mqs" 1 "off")))
+                  (vec "mqN" (b/rp (list "mqs" "length")))
                   (vec "mq1" (b/rp (list "mqs" 1 "q")))))))))))
 
   ;; Build command waves extra for the browser boundary.

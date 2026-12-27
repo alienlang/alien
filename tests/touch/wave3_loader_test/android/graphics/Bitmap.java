@@ -12,5 +12,5 @@ public class Bitmap {
     public void recycle() { recycled = true; }
     public int getWidth() { return width; }
     public int getHeight() { return height; }
-    public static Bitmap createScaledBitmap(Bitmap src, int dstW, int dstH, boolean filter) { return new Bitmap(dstW, dstH); }
+    public static Bitmap createScaledBitmap(Bitmap src, int dstW, int dstH, boolean filter) { BitmapFactory.hook.accept("scale"); return new Bitmap(dstW, dstH); }
 }

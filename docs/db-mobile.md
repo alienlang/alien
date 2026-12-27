@@ -435,6 +435,26 @@ suspend fun readStats(context: Context) {
 }
 ```
 
+**The teardown always runs to its end.** `shutdown()` and `close()` share one teardown, and a caller returns only
+after it has ended. A new `AlienDB` in the same process can then open the same database at once.
+
+- The one exception is a callback on the database thread, such as a collector on `Dispatchers.Unconfined`, that calls
+  `close()` while the teardown is running: it can't wait for its own thread, so it returns at once. Such a callback
+  that calls `close()` at any other time runs the teardown itself.
+- A cancelled coroutine can call `closeDatabase()` and `shutdown()`, for example in a `finally` block. It waits like
+  any other caller and gets the same outcome: a normal return, or the `AlienDBException` of the close. It gets no
+  `CancellationException` from them. An interrupted thread in `close()` also waits, and stays interrupted.
+- Only the call that started the teardown throws its error. Later and concurrent calls return normally.
+- An `open` that is cancelled while it runs throws `CancellationException` after it has closed its handle again.
+
+**A slow collector keeps the newest events.** `observeDurabilityLoss()` holds the newest 16 losses that its collector
+has not taken yet and drops older ones. `observeLiveHints()` holds the newest hint.
+
+**Errors of the engine keep their number.** `AlienDBException.engineStatus` holds the status with which the engine
+refused a request, and 0 for any other error. When `AlienDBStatus` has no name for it, `status` is `UNKNOWN_STATUS`.
+That value is new, so an exhaustive `when` over `AlienDBStatus` needs a branch for it. `CORRUPT` always means damaged
+data.
+
 Storage lives strictly inside `<Context.dataDir>/no_backup/AlienDB-Mobile-v1/` without invoking `getNoBackupFilesDir()` on the main thread.
 
 On both platforms an app may open an `AlienDB` again after `shutdown()`, any number of times, and use several at once. For

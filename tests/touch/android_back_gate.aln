@@ -1,0 +1,112 @@
+;;; tests/touch/android_back_gate.aln -- System Back on the production Android host and the real engine, for each profile
+;;; and before and after Android 13. The host runs on a JVM against the Android stubs of the SDK leaf suite. Part of
+;;; run_touch_tests.aln, which builds the JNI library and the bytecode of fixtures/back_stack.aln.
+
+(module android_back_gate
+  (import touch_native_support :as ns)
+  (import sh :as sh)
+  (export run-back)
+
+  ;; The driver: an activity that presents a page, an alert and a sheet, and Back as Android delivers it.
+  (def- driver () -> str
+    "package com.alien.touch.sdk;
+
+import android.app.Dialog;
+import android.os.Build;
+import android.view.KeyEvent;
+import android.window.OnBackInvokedDispatcher;
+import com.alien.touch.AlienJniBridge;
+import com.alien.touch.AlienTouchHost;
+import com.alien.touch.AmProtocol;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+
+/** Back on the real engine: it closes a sheet, then an alert, then a page, and then leaves the app. */
+public final class BackStackTest {
+    private static final class App extends AndroidViewTypes.HostActivity {
+        private final int profile;
+        private final byte[] code;
+        private int finished;
+        App(int profile, byte[] code) { this.profile = profile; this.code = code; }
+        @Override String label() { return \"Back\"; }
+        @Override int slabTier() { return AlienJniBridge.SLAB_TIER_COMPACT; }
+        @Override void readInsets(android.view.WindowInsets insets) {}
+        @Override public void finish() { finished++; }
+        @Override void onHostCreated() {
+            if (profile != AmProtocol.PROFILE_LEGACY_V1) {
+                host.close();
+                host = new AlienTouchHost(0, backend, slabTier(), profile);
+            }
+            int load = host.loadBytecode(code);
+            /* Only the Wave 3 profile requires the insets with its first viewport. */
+            int rc = profile != AmProtocol.PROFILE_WAVE3_V1 ? host.sendViewport(48, 390 * 16, 844 * 16, 0, 0)
+                : host.sendViewportAndInsets(48, 390 * 16, 844 * 16, 0, 0, 0, 0, 0);
+            check(load == AmProtocol.AM_OK && rc == AmProtocol.AM_OK, \"profile \" + profile + \" starts: \" + load + \", \" + rc);
+        }
+
+        /** What Android does on Back: it asks the topmost window, by callback from Android 13 on, before that by key. */
+        void back() {
+            Dialog top = null;
+            for (Dialog d : Dialog.all) if (d.shown) top = d;
+            OnBackInvokedDispatcher callbacks = top != null ? top.back : back;
+            if (Build.VERSION.SDK_INT >= 33) callbacks.callbacks.get(callbacks.callbacks.size() - 1).onBackInvoked();
+            else if (top == null) onBackPressed();
+            else top.keys.onKey(null, KeyEvent.KEYCODE_BACK, new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_BACK));
+        }
+    }
+
+    private static void check(boolean ok, String what) { if (!ok) throw new AssertionError(what); }
+
+    public static void main(String[] args) throws Exception {
+        byte[] code = Files.readAllBytes(Paths.get(args[0]));
+        for (int sdk : new int[]{32, 34}) {
+            for (int profile = 0; profile <= AmProtocol.PROFILE_MAX; profile++) {
+                String at = \"profile \" + profile + \", SDK \" + sdk + \": \";
+                Build.VERSION.SDK_INT = sdk;
+                App app = new App(profile, code);
+                app.onCreate(null);
+                for (int depth = 1; depth <= 3; depth++) {
+                    int rc = app.host.sendTap(2L, 1L, app.host.getReconciler().getCommittedViewEpoch());
+                    check(rc == AmProtocol.AM_OK && app.backend.getCurrentModalDepth() == depth, at + \"open \" + depth + \": \" + rc);
+                }
+                /* A recovery rebuilds the views and raises the view epoch. Back has to name the new one. */
+                check(app.host.emitRecoveryReset() == AmProtocol.AM_OK && app.backend.getCurrentModalDepth() == 3
+                    && app.host.getReconciler().getCommittedViewEpoch() > 1L, at + \"recovery\");
+                String[] what = {\"leaves the app\", \"goes one page up\", \"closes the alert\", \"closes the sheet\"};
+                for (int depth = 3; depth >= 0; depth--) {
+                    check(app.finished == 0, at + \"the app ended before Back \" + what[depth]);
+                    app.back();
+                    int now = app.backend.getCurrentModalDepth();
+                    check(now == Math.max(0, depth - 1) && app.finished == (depth == 0 ? 1 : 0), at + \"Back \" + what[depth]
+                        + \": depth \" + depth + \" -> \" + now + \", finished \" + app.finished);
+                }
+                app.onDestroy();
+                check(app.back.callbacks.isEmpty(), at + \"a Back callback outlives the activity\");
+            }
+        }
+        System.out.println(\"BACK_STACK_OK\");
+    }
+}
+")
+
+  ;; Compile the driver with the sources of the host in dir. Returns 0 on success.
+  (def- compile ((dir str) (javac str)) -> i64 (!io !fs !exec)
+    (let* ((stubs (cat dir "/stubs")) (cls (cat dir "/classes")) (src (cat dir "/BackStackTest.java"))
+           (_c (sh/mkdir-p cls)) (_s (sh/mkdir-p stubs)) (_w (write-file src (driver)))
+           (rc (ns/run "Android stubs for Back"
+                 (list "build/alien-run" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln" "--stubs" stubs))))
+      (if (not (= rc 0)) rc
+        (ns/run "Android Back driver compile"
+          (list javac "-nowarn" "-sourcepath" (cat stubs ":ext/touch/android/src/main/java:ext/touch/android/sdk/java") "-d" cls src)))))
+
+  ;; Run the driver on each library folder. Returns the number of failures.
+  (def- run-all ((dir str) (java str) (ambc str) (sos (list str)) (acc i64)) -> i64 (!io !exec)
+    (if (null sos) acc
+      (run-all dir java ambc (cdr sos)
+        (+ acc (ns/run (cat "System Back closes a sheet, an alert and a page, then the app: " (car sos))
+                 (list java "-Xcheck:jni" (cat "-Djava.library.path=" (car sos)) "-cp" (cat dir "/classes")
+                       "com.alien.touch.sdk.BackStackTest" ambc))))))
+
+  ;; Compile once in dir and run against each JNI library folder of sos.
+  (def run-back ((dir str) (javac str) (java str) (ambc str) (sos (list str))) -> i64 (!io !fs !exec)
+    (if (= (compile dir javac) 0) (run-all dir java ambc sos 0) 1)))

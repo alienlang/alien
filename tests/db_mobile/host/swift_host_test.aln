@@ -1,93 +1,186 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/host/swift_host_test.aln -- Compiles the AlienDBMobile Swift sources in Swift 6 mode, and shuts down
-;;; or releases some of several open databases. Swift functions with C names stand in for the C core, so the check needs no engine.
-;;; Needs swiftc; prints [SKIP] without it.
+;;; tests/db_mobile/host/swift_host_test.aln -- Compiles the AlienDBMobile Swift sources in Swift 6 mode and runs the
+;;; host code of the AlienDB actor: opens, requests in Data slices, observers, and failed and concurrent shutdowns.
+;;; Swift functions with C names stand in for the C core. They refuse stale handles and calls on a wrong thread, so
+;;; the checks need no engine. Needs swiftc 6.3 or newer; prints [SKIP] without it.
 
 (import sh :as sh)
 (import str :as s)
 
-;; The Swift sources of the package, relative to its source folder.
+;; The Swift sources of the package, relative to the checkout.
 (def- sources () -> (list str)
   (list "AlienDB.swift" "AlienDBBridge.swift" "AlienDBCodec.swift" "AlienDBError.swift" "AlienDBExecutor.swift"))
 
-;; C functions that the stand-in core implements by hand in core-swift.
-(def- special () -> (list str) (list "adm_shell_create" "adm_shell_destroy" "adm_db_open" "adm_db_close"))
-
-;; End of the C identifier that starts at i.
-(def- ident-end ((txt str) (i i64)) -> i64
-  (let ((c (if (fx< i (len txt)) (byte txt i) 0)))
-    (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95)) (ident-end txt (fx+ i 1)) i)))
-
-;; Every distinct adm_* function that txt calls, added to acc.
-(def- core-calls ((txt str) (i i64) (acc (list str))) -> (list str)
-  (let ((hit (string-find txt "adm_" i)))
-    (if (fx< hit 0) acc
-      (let* ((end (ident-end txt hit)) (name (sub txt hit end)))
-        (core-calls txt end
-          (if (and (fx< end (len txt)) (fx= (byte txt end) 40) (not (member name acc))) (cons name acc) acc))))))
-
-;; A stand-in for each remaining core function: it ignores its arguments and returns ADM_OK.
-(def- plain-stubs ((names (list str)) (i i64) (acc (list str))) -> str
-  (cond ((null names) (s/join-nonempty acc "\n"))
-        ((member (car names) (special)) (plain-stubs (cdr names) i acc))
-        (t (plain-stubs (cdr names) (fx+ i 1)
-             (cons (cat "@_cdecl(\"" (car names) "\") public func ok" (str i) "() -> Int32 { 0 }") acc)))))
-
-;; The core functions with behavior. A destroy is refused with ADM_ERR_LOCKED while the shell has an open database.
-;; Otherwise it frees the shell, but reports ADM_ERR_IO while another shell is alive, as the real core does. Freed
-;; memory is kept, so that a call with a stale handle is counted and not undefined.
+;; The stand-in core. `@c @implementation` makes the compiler compare each signature with the header of the real core.
 (def- core-swift () -> str
   "import Foundation
-public typealias Pointer = UnsafeMutableRawPointer
-public typealias Handle = UnsafeMutablePointer<Pointer?>
+
+public typealias Text = UnsafePointer<CChar>
+public typealias Bytes = UnsafePointer<UInt8>
+public typealias Buffer = UnsafeMutablePointer<UInt8>
 public typealias Out = UnsafeMutablePointer<Int32>
-/* The open databases of each live shell. */
-nonisolated(unsafe) var live: [Pointer: Set<Pointer>] = [:]
-nonisolated(unsafe) var stale: Int32 = 0
-let lock = NSLock()
-func refuse() -> Int32 { stale += 1; return -1 }
-@_cdecl(\"test_live_shells\") public func testLive() -> Int32 { lock.withLock { Int32(live.count) } }
-@_cdecl(\"test_stale_calls\") public func testStale() -> Int32 { lock.withLock { stale } }
-@_cdecl(\"adm_shell_create\") public func shellCreate(_ c: UnsafeRawPointer, _ out: Handle) -> Int32 {
-  let shell = malloc(16)!
-  out.pointee = shell
-  lock.withLock { live[shell] = [] }
-  return 0
-}
-@_cdecl(\"adm_shell_destroy\") public func shellDestroy(_ s: Pointer) -> Int32 {
-  lock.withLock {
-    guard let open = live[s] else { return refuse() }
-    if !open.isEmpty { return -5 }
-    live[s] = nil
-    return live.isEmpty ? 0 : -16
+public typealias OutLen = UnsafeMutablePointer<Int>
+public typealias OutHandle = UnsafeMutablePointer<OpaquePointer?>
+
+/// The core. Handles are addresses that are never used again. A call with a handle that is closed, of the other kind,
+/// or on another thread than the one that made the shell is recorded in `faults` and refused. A database name is
+/// locked while it is open.
+final class Core: @unchecked Sendable {
+  struct Db { let shell: OpaquePointer, name: String; var loss: AdmDurabilityLostFn?, context: UnsafeMutableRawPointer? }
+  let lock = NSRecursiveLock()
+  var shells: [OpaquePointer: pthread_t] = [:]
+  var dbs: [OpaquePointer: Db] = [:]
+  var log: [String] = [], faults: [String] = [], options = \"\"
+  var closeStatus: Int32 = 0, destroyStatus: Int32 = 0
+  var losses: [UInt64] = []
+
+  func handle() -> OpaquePointer { OpaquePointer(UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 16)) }
+
+  /// Run body for a live shell, or for a live database of a live shell, on its own thread.
+  func on(_ handle: OpaquePointer?, db isDb: Bool, anyThread: Bool = false, _ name: String = #function,
+          _ body: () -> Int32) -> Int32 {
+    lock.lock(); defer { lock.unlock() }
+    log.append(String(name.prefix { $0 != \"(\" }))
+    let shell = isDb ? handle.flatMap { dbs[$0]?.shell } : handle
+    guard let shell = shell, let owner = shells[shell] else { faults.append(\"\\(name) with a stale handle\"); return -99 }
+    guard anyThread || pthread_equal(owner, pthread_self()) != 0 else { faults.append(\"\\(name) on another thread\"); return -98 }
+    return body()
   }
 }
-@_cdecl(\"adm_db_open\") public func dbOpen(_ s: Pointer, _ n: UnsafePointer<CChar>, _ w: Int32,
-    _ out: Handle, _ writable: Out, _ degraded: Out) -> Int32 {
-  lock.withLock {
-    guard live[s] != nil else { return refuse() }
-    let db = malloc(16)!
-    live[s]!.insert(db)
-    out.pointee = db; writable.pointee = 1; degraded.pointee = 0
+let core = Core()
+
+@_silgen_name(\"test_faults\") public func testFaults() -> [String] { core.lock.withLock { core.faults } }
+@_silgen_name(\"test_live\") public func testLive() -> [Int] { core.lock.withLock { [core.shells.count, core.dbs.count] } }
+@_silgen_name(\"test_count\") public func testCount(_ name: String) -> Int { core.lock.withLock { core.log.filter { $0 == name }.count } }
+@_silgen_name(\"test_options\") public func testOptions() -> String { core.lock.withLock { core.options } }
+@_silgen_name(\"test_fail\") public func testFail(close: Int32, destroy: Int32) {
+  core.lock.withLock { core.closeStatus = close; core.destroyStatus = destroy }
+}
+@_silgen_name(\"test_losses\") public func testLosses(_ lsns: [UInt64]) { core.lock.withLock { core.losses = lsns } }
+
+@c @implementation public func adm_shell_create(_ c: UnsafePointer<AdmConfig>!, _ out: OutHandle!) -> Int32 {
+  core.lock.withLock { let shell = core.handle(); core.shells[shell] = pthread_self(); out.pointee = shell; return 0 }
+}
+/* A destroy frees the shell even when it reports an error, except for LOCKED while a database is open. */
+@c @implementation public func adm_shell_destroy(_ s: OpaquePointer!) -> Int32 {
+  core.on(s, db: false) {
+    if core.dbs.values.contains(where: { $0.shell == s }) { return ADM_ERR_LOCKED.rawValue }
+    core.shells[s] = nil
+    return core.destroyStatus
+  }
+}
+
+/// Opens of \"a\" are writable, those of \"ro\" are degraded, and \"gone\" does not exist.
+func opened(_ s: OpaquePointer?, _ n: Text, _ options: String, _ out: OutHandle, _ writable: Out, _ degraded: Out,
+            _ name: String = #function) -> Int32 {
+  core.on(s, db: false, name) {
+    let db = String(cString: n)
+    core.options = \"\\(db) \\(options)\"
+    if db == \"gone\" { return ADM_ERR_NOT_FOUND.rawValue }
+    if core.dbs.values.contains(where: { $0.name == db }) { return ADM_ERR_LOCKED.rawValue }
+    let handle = core.handle()
+    core.dbs[handle] = Core.Db(shell: s!, name: db)
+    out.pointee = handle; writable.pointee = db == \"a\" ? 1 : 0; degraded.pointee = db == \"ro\" ? 1 : 0
     return 0
   }
 }
-@_cdecl(\"adm_db_close\") public func dbClose(_ h: Pointer) -> Int32 {
-  lock.withLock {
-    guard let shell = live.first(where: { $0.value.contains(h) })?.key else { return refuse() }
-    live[shell]!.remove(h)
+func hex(_ p: Bytes?, _ n: Int) -> String {
+  p.map { UnsafeBufferPointer(start: $0, count: n).map { String($0, radix: 16) }.joined(separator: \",\") } ?? \"nil\"
+}
+@c @implementation public func adm_db_open(_ s: OpaquePointer!, _ n: Text!, _ w: Int32, _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 {
+  opened(s, n, \"\\(w)\", out, a, b)
+}
+@c @implementation public func adm_db_open_with_opts2(_ s: OpaquePointer!, _ n: Text!, _ o: UnsafePointer<AdmOpenOptsV2>!,
+    _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 {
+  let o = o.pointee
+  guard o.struct_size == MemoryLayout<AdmOpenOptsV2>.size, o.abi_version == ADM_OPEN_OPTS_V2_VERSION else { return ADM_ERR_BAD_ARG.rawValue }
+  return opened(s, n, \"\\(o.require_writable) \\(o.mmap_override) \\(o.open_verify) \\(o.seg_format_override) \"
+    + hex(o.open_defs_mv, o.open_defs_mv_len), out, a, b)
+}
+@c @implementation public func adm_db_open_sealed(_ s: OpaquePointer!, _ n: Text!, _ w: Int32, _ k: UnsafePointer<AdmSealKeyConfig>!,
+    _ out: OutHandle!, _ a: Out!, _ b: Out!) -> Int32 {
+  let k = k.pointee
+  return opened(s, n, \"\\(w) \" + hex(k.db_id, k.db_id_len) + \" \" + hex(k.dek_atrest, k.dek_atrest_len) + \" \\(k.group_id) \"
+    + hex(k.dek_sync, k.dek_sync_len) + \" \\(k.min_generation)\", out, a, b)
+}
+@c @implementation public func adm_db_close(_ h: OpaquePointer!) -> Int32 {
+  core.on(h, db: true) {
+    let db = core.dbs[h]!
+    if core.closeStatus != 0 { db.loss?(db.context, 7, 9) }
+    core.dbs[h] = nil
+    return core.closeStatus
+  }
+}
+@c @implementation public func adm_db_set_durability_lost_cb(_ h: OpaquePointer!, _ f: AdmDurabilityLostFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
+  core.on(h, db: true) { core.dbs[h]!.loss = f; core.dbs[h]!.context = c; return 0 }
+}
+/* Reports the queued losses, each up to the next LSN. */
+@c @implementation public func adm_db_flush(_ h: OpaquePointer!, _ out: UnsafeMutablePointer<UInt64>!) -> Int32 {
+  core.on(h, db: true) {
+    let db = core.dbs[h]!
+    for lsn in core.losses { db.loss?(db.context, lsn, lsn + 1) }
+    core.losses = []
     return 0
   }
 }
+@c @implementation public func adm_db_manifest_generation(_ h: OpaquePointer!, _ out: UnsafeMutablePointer<UInt64>!) -> Int32 {
+  core.on(h, db: true) { out.pointee = 42; return 0 }
+}
+/* Accepts only a request that starts with its ADMQ magic, so a wrongly sliced one is caught too. */
+@c @implementation public func adm_db_exec_raw(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 {
+  core.on(h, db: true) { len.pointee = 0; return n >= 20 && q[0] == 0x41 && q[3] == 0x51 ? 0 : ADM_ERR_BAD_ARG.rawValue }
+}
+@c @implementation public func adm_bridge_emit_hint(_ s: Text!, _ t: Text!, _ g: UInt64, _ f: AdmLiveHintFn!, _ c: UnsafeMutableRawPointer!) -> Int32 {
+  f(c, s, t, g); return 0
+}
+@c @implementation public func adm_bridge_validate_store_id(_ s: Text!) -> Int32 { 0 }
+@c @implementation public func adm_shell_random_bytes(_ p: UnsafeMutableRawPointer!, _ n: Int) -> Int32 { ADM_ERR_IO.rawValue }
 ")
 
-;; The check. It shares the module of the SDK sources, for the internal test initializer. The pthread_create here has
-;; the types of Darwin, which the executor is written for, so the shipped file compiles on Linux too.
-(def- driver-swift () -> str
+;; The stand-ins that no check looks at.
+(def- core-rest-swift () -> str
+  "
+/* The rest of the functions that the SDK links: they only check their handle. */
+@c @implementation public func adm_shell_set_mmap_enabled(_ s: OpaquePointer!, _ on: Bool) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_shell_mmap_enabled(_ s: OpaquePointer!) -> Bool { core.on(s, db: false) { 1 } == 1 }
+@c @implementation public func adm_shell_detect_class(_ s: OpaquePointer!, _ out: Out!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_shell_free_space(_ s: OpaquePointer!, _ out: UnsafeMutablePointer<UInt64>!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_db_profile_level(_ s: OpaquePointer!) -> Int32 { core.on(s, db: false) { 3 } }
+@c @implementation public func adm_db_destroy(_ s: OpaquePointer!, _ n: Text!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_db_create(_ s: OpaquePointer!, _ n: Text!, _ mode: Int32, _ heap: UInt64, _ q: Bytes!, _ qn: Int,
+    _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_db_create_sealed(_ s: OpaquePointer!, _ n: Text!, _ mode: Int32, _ heap: UInt64,
+    _ k: UnsafePointer<AdmSealKeyConfig>!, _ q: Bytes!, _ qn: Int, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(s, db: false) { 0 } }
+@c @implementation public func adm_db_request_ckpt_cancel(_ h: OpaquePointer!) { _ = core.on(h, db: true, anyThread: true) { 0 } }
+@c @implementation public func adm_db_set_seg_format(_ h: OpaquePointer!, _ format: Int32) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_mapped_segment_count(_ h: OpaquePointer!) -> UInt32 { UInt32(bitPattern: core.on(h, db: true) { 0 }) }
+@c @implementation public func adm_db_maintain_checkpoint(_ h: OpaquePointer!, _ r: Buffer!, _ cap: Int, _ len: OutLen!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_write_raw(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ flush: Int32, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_sync_seal(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_sync_open(_ h: OpaquePointer!, _ dir: Int32, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_sync_step_durable(_ h: OpaquePointer!, _ q: Bytes!, _ n: Int, _ r: Buffer!, _ cap: Int,
+    _ len: OutLen!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_sync_pass_sealed(_ h: OpaquePointer!, _ peer: Text!, _ pass: Int64, _ trips: Int64, _ r: Buffer!,
+    _ cap: Int, _ len: OutLen!, _ kind: Out!, _ skew: Out!) -> Int32 { core.on(h, db: true) { 0 } }
+@c @implementation public func adm_db_sync_step_sealed(_ h: OpaquePointer!, _ role: Int32, _ peer: Text!, _ q: Bytes!, _ n: Int, _ ms: Int64,
+    _ rows: Int64, _ r: Buffer!, _ cap: Int, _ len: OutLen!, _ kind: Out!, _ skew: Out!) -> Int32 { core.on(h, db: true) { 0 } }
+")
+
+;; Driver, part 1: helpers, requests and opens. It shares the module of the SDK sources, for the internal initializer.
+(def- driver-calls () -> str
   "import Foundation
-@_silgen_name(\"test_live_shells\") func liveShells() -> Int32
-@_silgen_name(\"test_stale_calls\") func staleCalls() -> Int32
+@_silgen_name(\"test_faults\") func coreFaults() -> [String]
+@_silgen_name(\"test_live\") func coreLive() -> [Int]
+@_silgen_name(\"test_count\") func coreCount(_ name: String) -> Int
+@_silgen_name(\"test_options\") func coreOptions() -> String
+@_silgen_name(\"test_fail\") func coreFail(close: Int32, destroy: Int32)
+@_silgen_name(\"test_losses\") func coreLosses(_ lsns: [UInt64])
+
 #if !canImport(Darwin)
+/// The executor is written for the pthread_create of Darwin. This one has its types, so the shipped file compiles here.
 func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: UnsafePointer<pthread_attr_t>?,
     _ main: @escaping @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?,
     _ context: UnsafeMutableRawPointer) -> Int32 {
@@ -101,33 +194,183 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
 
 func need(_ ok: Bool, _ what: String) { if !ok { print(\"[FAIL] \\(what)\"); fflush(nil); _exit(1) } }
 
-func newDb() async throws -> AlienDB {
+/// The error that the call throws, or nil.
+func failure(isolation: isolated (any Actor)? = #isolation, _ call: () async throws -> Void) async -> AlienDBError? {
+  do { try await call(); return nil } catch { return error as? AlienDBError }
+}
+
+func newDb(_ name: String? = \"a\") async throws -> AlienDB {
   let dir = URL(fileURLWithPath: \"/nonexistent\")
   let db = try AlienDB(rootDirectory: dir, containerDirectory: dir)
-  _ = try await db.open(name: \"a\")
+  if let name = name { _ = try await db.open(name: name) }
   return db
 }
 
-@main struct Driver {
-  /// Each shell is destroyed once, after its database, even when that reports an error.
-  static func main() async throws {
-    let other = try await newDb()
-    var db: AlienDB? = try await newDb(), released: AlienDB? = try await newDb()
-    need(liveShells() == 3, \"databases share a shell\")
-    withExtendedLifetime(released) {}
-    released = nil
-    need(liveShells() == 2, \"releasing an open database leaves its shell alive\")
-    do {
-      try await db!.shutdown()
-      need(false, \"shutdown hides the error of the core\")
-    } catch { need(error as? AlienDBError == .io, \"shutdown throws \\(error)\") }
-    need(liveShells() == 1, \"shutdown leaves its shell alive\")
-    try await db!.shutdown()
-    try await db!.close()
+/// A flag set by a task, polled for up to 5 seconds.
+final class Flag: @unchecked Sendable {
+  private let lock = NSLock()
+  private var on = false
+  func set() { lock.withLock { on = true } }
+  func wait() async -> Bool {
+    for _ in 0..<500 { if lock.withLock({ on }) { return true }; try? await Task.sleep(nanoseconds: 10_000_000) }
+    return false
+  }
+}
+
+/// A request may sit anywhere in a larger buffer: it is checked and sent like a separate copy.
+func slices() async throws {
+  let db = try await newDb()
+  for lead in [0, 1, 4, 12, 13, 40] {
+    let head = Data(repeating: 16, count: lead)
+    for op in [7, 16, 18, 48, 51, 52, 64, 69, 70] as [UInt32] {
+      for action in [1, 2, 3] as [Int64] {
+        let whole = head + (try AlienDBCodec.encodeRequest(opCode: op, body: .list([.int(action)])))
+        let refused = op == 16 || (48...51).contains(op) || (64...69).contains(op) || (op == 70 && action < 3)
+        let before = coreCount(\"adm_db_exec_raw\")
+        let error = await failure { _ = try await db.execRaw(whole.dropFirst(lead)) }
+        need(error == (refused ? .badArg : nil), \"op \\(op) action \\(action) at offset \\(lead): \\(String(describing: error))\")
+        need(coreCount(\"adm_db_exec_raw\") - before == (refused ? 0 : 1), \"op \\(op) at offset \\(lead) reached the core\")
+      }
+    }
+    let short = await failure { _ = try await db.execRaw((head + Data([1, 2, 3])).dropFirst(lead)) }
+    need(short == .badArg, \"a short request at offset \\(lead): \\(String(describing: short))\")
+  }
+}
+
+/// Every kind of open passes its options on, reports what the core said and keeps the handle.
+func opens() async throws {
+  func bytes(_ first: UInt8) -> Data { Data((0..<32).map { first + $0 }) }
+  func hex(_ data: Data) -> String { data.map { String($0, radix: 16) }.joined(separator: \",\") }
+  let key = SealConfig(dbId: bytes(1), dekAtRest: bytes(50), groupId: 77, dekSync: bytes(100), minGeneration: 88)
+  let plain = SealConfig(dbId: bytes(1), dekAtRest: bytes(50))
+  let defs = [AlienDBSearchDef(tableId: 5, defVersion: 3, fields: [AlienDBSearchField(colIndex: 2, weight: 1.5)],
+                               hasRank: true, rankCol: 4, rankDesc: true)]
+  let options = AlienDBOpenOptions(requireWritable: false, mmapOverride: .forceOff, searchDefs: defs, openVerify: .full, segFormat: .v2)
+  let keys = hex(bytes(1)) + \" \" + hex(bytes(50))
+  let kinds: [(String, @Sendable (AlienDB, String) async throws -> AlienDBOpenResult)] = [
+    (\"0\", { try await $0.open(name: $1, requireWritable: false) }), (\"1\", { try await $0.open(name: $1) }),
+    (\"0 2 1 2 \" + hex(try AlienDBSearchDef.encodeOpenDefs(defs)), { try await $0.open(name: $1, options: options) }),
+    (\"1 0 0 0 nil\", { try await $0.open(name: $1, options: AlienDBOpenOptions()) }),
+    (\"0 \\(keys) 77 \\(hex(bytes(100))) 88\", { try await $0.openSealed(name: $1, seal: key, requireWritable: false) }),
+    (\"1 \\(keys) 0 nil 0\", { try await $0.openSealed(name: $1, seal: plain) }),
+  ]
+  for (i, (native, open)) in kinds.enumerated() {
+    let db = try await newDb(nil)
+    let gone = await failure { _ = try await open(db, \"gone\") }
+    need(gone == .notFound, \"open \\(i) of nothing: \\(String(describing: gone))\")
+    need(coreOptions() == \"gone \" + native, \"open \\(i) passes \\(coreOptions()) and not \\(native)\")
+    let degraded = try await open(db, \"ro\")
+    need(degraded == AlienDBOpenResult(writable: false, durabilityDegraded: true, manifestGeneration: 42), \"open \\(i): \\(degraded)\")
+    let second = await failure { _ = try await open(db, \"a\") }
+    need(second == .locked, \"open \\(i) of a second database: \\(String(describing: second))\")
+    try await db.close()
+    let writable = try await open(db, \"a\")
+    need(writable == AlienDBOpenResult(writable: true, durabilityDegraded: false, manifestGeneration: 42), \"open \\(i): \\(writable)\")
+    try await db.shutdown()
+  }
+}
+")
+
+;; Driver, part 2: observers, bursts, failed and concurrent teardowns, and main.
+(def- driver-ends () -> str
+  "
+/// Live-hint observers that the database still holds.
+func observerCount(_ db: AlienDB) -> Int? {
+  let held = Mirror(reflecting: db).descendant(\"liveObservers\", \"entries\")
+  return held.map { Mirror(reflecting: $0).children.count }
+}
+
+/// Releasing a database without closing it ends the loops that observe it.
+func releasedObservers() async throws {
+  var db: AlienDB? = try await newDb()
+  let hints = await db!.observeLiveHints(queryTag: \"q\"), others = await db!.observeLiveHints(queryTag: \"other\")
+  let losses = await db!.durabilityLossEvents()
+  let hintsEnded = Flag(), lossesEnded = Flag(), cancelledEnded = Flag(), seen = Flag()
+  Task { for await hint in hints { need(hint.generation == 7 && hint.queryTag == \"q\", \"hint \\(hint)\"); seen.set() }; hintsEnded.set() }
+  Task { for await _ in losses {}; lossesEnded.set() }
+  let cancelled = Task { for await _ in others { need(false, \"a hint for another tag\") }; cancelledEnded.set() }
+  try await db!.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: 7)
+  let sawHint = await seen.wait()
+  need(sawHint, \"the observer never saw its hint\")
+  cancelled.cancel()
+  let cancelEnded = await cancelledEnded.wait()
+  need(cancelEnded, \"a cancelled observer goes on\")
+  need(observerCount(db!) == 1, \"a cancelled observer stays: \\(String(describing: observerCount(db!)))\")
+  db = nil
+  let lossEnd = await lossesEnded.wait(), hintEnd = await hintsEnded.wait()
+  need(lossEnd, \"durabilityLossEvents outlives its database\")
+  need(hintEnd, \"observeLiveHints outlives its database\")
+}
+
+/// An observer that is busy during a burst gets the newest 16 losses, with the one of the close, and the newest hint.
+func bursts() async throws {
+  let db = try await newDb()
+  let losses = await db.durabilityLossEvents(), hints = await db.observeLiveHints(queryTag: \"q\")
+  coreLosses(Array(1...100))
+  _ = try await db.flush()
+  for generation in 1...100 as ClosedRange<UInt64> { try await db.notifyLiveHint(storeId: \"a\", queryTag: \"q\", generation: generation) }
+  coreFail(close: -15, destroy: 0)
+  let error = await failure { try await db.close() }
+  need(error == .durabilityLost(fromLsn: 1, toLsn: 101), \"the close hides its loss: \\(String(describing: error))\")
+  coreFail(close: 0, destroy: 0)
+  var kept: [UInt64] = [], seen: [UInt64] = []
+  for await loss in losses { need(loss.toLsn == loss.fromLsn + (loss.fromLsn == 7 ? 2 : 1), \"loss \\(loss)\"); kept.append(loss.fromLsn) }
+  for await hint in hints { seen.append(hint.generation) }
+  need(kept == Array(86...100) + [7], \"losses that survive a burst: \\(kept)\")
+  need(seen == [100], \"hints that survive a burst: \\(seen)\")
+  try await db.shutdown()
+}
+
+/// The core frees a shell even when its destroy reports an error, so it must never see that shell again.
+func failedShutdown() async throws {
+  coreFail(close: 0, destroy: -16)
+  var db: AlienDB? = try await newDb()
+  let error = await failure { try await db!.shutdown() }
+  need(error == .io, \"shutdown hides the error of the core: \\(String(describing: error))\")
+  let again = await failure { try await db!.shutdown(); try await db!.close() }
+  need(again == nil, \"a second shutdown or close: \\(String(describing: again))\")
+  coreFail(close: 0, destroy: 0)
+  db = nil
+}
+
+/// Opens, closes, teardowns and the release at once. No handle survives, and none is used after its end.
+func races() async throws {
+  for round in 0..<300 {
+    var db: AlienDB? = try await newDb(nil)
+    await withTaskGroup(of: Void.self) { [db = db!] group in
+      for i in 0..<8 {
+        group.addTask {
+          let error = await failure {
+            switch i {
+            case 0, 1: _ = try await db.open(name: \"r\")
+            case 2: try await db.close()
+            case 3, 4:
+              try await db.shutdown()
+              need(coreLive() == [0, 0], \"round \\(round): a shutdown returned before the teardown ended: \\(coreLive())\")
+            case 5: db.requestCheckpointCancel()
+            case 6: _ = try await db.flush()
+            default: try await db.setSegFormat(.v1)
+            }
+          }
+          need([nil, .poisoned, .locked, .notOpen].contains(error), \"round \\(round), call \\(i): \\(String(describing: error))\")
+        }
+        if round % 3 == 0 && i == round % 8 { group.cancelAll() }
+      }
+    }
     db = nil
-    need(staleCalls() == 0, \"a freed shell or database was used again\")
-    try await other.shutdown()
-    need(liveShells() == 0 && staleCalls() == 0, \"the second database leaves its shell alive\")
+  }
+}
+
+@main struct Driver {
+  static func main() async throws {
+    let checks: [(String, () async throws -> Void)] = [(\"opens\", opens), (\"slices\", slices), (\"released observers\", releasedObservers),
+      (\"bursts\", bursts), (\"failed shutdown\", failedShutdown), (\"races\", races)]
+    for (name, check) in checks {
+      try await check()
+      for _ in 0..<500 where coreLive() != [0, 0] { try await Task.sleep(nanoseconds: 10_000_000) }
+      need(coreLive() == [0, 0], \"\\(name): shells and databases left: \\(coreLive())\")
+      need(coreFaults().isEmpty, \"\\(name): \\(coreFaults())\")
+    }
     print(\"SWIFT_HOST_OK\")
   }
 }
@@ -135,13 +378,9 @@ func newDb() async throws -> AlienDB {
 
 ;; Run a command with a time limit; on failure print its output and return 1.
 (def- step ((what str) (argv (list str)) (want str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 240 nil argv "")))
+  (let ((r (sh/exec-timeout 140 nil argv "")))
     (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) 0
       (progn (print-err (cat "[FAIL] swift_host_test: " what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1))))
-
-;; Join the contents of files.
-(def- read-all ((paths (list str)) (acc str)) -> str !fs-ro
-  (if (null paths) acc (read-all (cdr paths) (cat acc (read-file (car paths))))))
 
 ;; The files names in dir.
 (def- in-dir ((dir str) (names (list str))) -> (list str)
@@ -151,18 +390,28 @@ func newDb() async throws -> AlienDB {
 (def- run ((root str) (wd str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((p (lambda ((n str)) -> str (sh/path-join wd n)))
          (core (sh/path-join root "ext/db_mobile/core"))
-         (srcs (in-dir (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile") (sources)))
+         (dir (sh/path-join root "ext/db_mobile/ios/Sources/AlienDBMobile"))
+         (srcs (in-dir dir (sources)))
+         (hdr (lambda ((n str)) -> str (cat "header \"" core "/" n "\"\n")))
          (_m (write-file (p "module.modulemap")
-               (cat "module AlienDBMobileCore {\n  header \"" core "/adm_types.h\"\n  header \"" core "/adm_store.h\"\n"
-                    "  header \"" core "/adm_core.h\"\n  export *\n}\n")))
-         (_c (write-file (p "core.swift") (cat (core-swift) (plain-stubs (core-calls (read-all srcs "") 0 nil) 0 nil) "\n")))
-         (_d (write-file (p "driver.swift") (driver-swift))))
+               (cat "module AlienDBMobileCore {\n" (hdr "adm_types.h") (hdr "adm_store.h") (hdr "adm_core.h") "export *\n}\n")))
+         (_h (write-file (p "core.h") (cat "#include \"" core "/adm_core.h\"\n")))
+         (_c (write-file (p "core.swift") (cat (core-swift) (core-rest-swift))))
+         (_d (write-file (p "driver.swift") (cat (driver-calls) (driver-ends)))))
     (cond ((fx> (step "swiftc core" (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "StandInCore"
-                                          "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
+                                          "-import-objc-header" (p "core.h") "-emit-object" (p "core.swift") "-o" (p "core.o")) "") 0) 1)
           ((fx> (step "swiftc AlienDBMobile"
                   (append (list swiftc "-parse-as-library" "-swift-version" "6" "-module-name" "AlienDBMobile" "-I" wd)
                           (append srcs (list (p "driver.swift") (p "core.o") "-o" (p "driver")))) "") 0) 1)
           (t (step "driver" (list (p "driver")) "SWIFT_HOST_OK")))))
+
+;; True for Swift 6.3 and newer, the first with `@c @implementation`. The version follows "Swift version ".
+(def- new-swift-p ((swiftc str)) -> bool (!fs-ro !exec)
+  (let* ((out (at (sh/exec-timeout 60 nil (list swiftc "--version") "") 1)) (i (s/index-of out "Swift version "))
+         (parts (if (fx< i 0) nil (s/split-char (sub out (fx+ i 14) (len out)) 46)))
+         (major (if (null parts) nil (s/parse-uint (car parts))))
+         (minor (if (null (cdr parts)) nil (s/parse-uint (car (s/split-ws (cadr parts)))))))
+    (and (not (null major)) (not (null minor)) (or (fx> major 6) (and (fx= major 6) (fx>= minor 3))))))
 
 ;; The checkout that holds this script, from any working directory.
 (def- checkout () -> str (!fs-ro !exec)
@@ -172,8 +421,9 @@ func newDb() async throws -> AlienDB {
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((swiftc (sh/which "swiftc")) (root (sh/realpath (checkout))))
     (cond ((null root) (progn (print-err "[FAIL] swift_host_test: no checkout above this script") (print 1) 1))
-          ((null swiftc) (progn (print "[SKIP] swift_host_test: swiftc not found") (print 0) 0))
+          ((or (null swiftc) (not (new-swift-p swiftc)))
+           (progn (print "[SKIP] swift_host_test: swiftc 6.3 or newer not found") (print 0) 0))
           (t (let ((bad (sh/with-temp-dir "dbm-swift-host" (lambda ((wd str)) (run root wd swiftc)))))
-               (if (fx= bad 0) (print "[PASS] swift_host_test: shells and databases end once, in order") 0)
+               (if (fx= bad 0) (print "[PASS] swift_host_test: opens, request slices, observers, failed and concurrent shutdowns") 0)
                (print bad)
                bad)))))

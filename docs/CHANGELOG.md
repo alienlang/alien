@@ -150,6 +150,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     128 bytes and 1.89x with a dictionary.
   - A program that uses the runner shrinks at `-Os`: `.text` falls by 512 B on x86-64 and 992 B on AArch64, and Wasm32
     code by 1,166 B. Standalone `zstd/decompress` and `decompress-limits` are unchanged.
+- **An audit of the mobile and web host code fixed twelve more defects.** On Android, a database now closes when its
+  coroutine is cancelled, and callers of `shutdown()` and `close()` wait for the one teardown, so a new `AlienDB` can
+  open it at once. Only a callback on the database thread that calls `close()` during the teardown returns before its
+  end. A slow collector gets the newest live hint and the newest 16 durability losses; older losses are dropped. An
+  engine error without a name reads as the new `AlienDBStatus.UNKNOWN_STATUS`, with its number in
+  `AlienDBException.engineStatus`, and no longer as `CORRUPT`: an exhaustive `when` needs a branch for it. On iOS,
+  `execRaw` accepts slices of a larger `Data`, and a released database ends its live-hint streams. AlienTouch on Android
+  answers the system Back gesture in sheets, and Back now closes sheets, alerts and pages under every profile, also
+  after a recovery. It survives running out of memory while decoding or scaling an image, and passes low memory warnings
+  on. The web host no longer stays reachable after `destroy()`.
 - **AlienDB Mobile reopens a migrated, synced database with its newest schema:** when a nullable column was added in a later
   log than the table's sync data, an open kept the older sync schema, so writes to the table were refused and sync with an
   upgraded device failed. The open path now replays migrations and sync data in log order, whatever order the files are

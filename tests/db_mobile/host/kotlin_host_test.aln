@@ -1,5 +1,8 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/host/kotlin_host_test.aln -- Compiles the shipped ext/db_mobile/android/.../AlienDB.kt with -Werror.
+;;; tests/db_mobile/host/kotlin_host_test.aln -- Compiles ext/db_mobile/android/.../AlienDB.kt and runs its coroutine
+;;; code on a JVM: cancelled and concurrent opens, closes and shutdowns, slow collectors, and every engine status.
+;;; The first build is the shipped file with -Werror. The second replaces each JNI declaration with a call to the
+;;; driver's Fake, which refuses stale handles, so the checks need no native library and can hold a call halfway.
 ;;; Needs kotlinc (whose lib folder has the coroutines jar) and java; prints [SKIP] without them.
 
 (import sh :as sh)
@@ -12,19 +15,532 @@
 ;; The SDK source, relative to the checkout.
 (def- sdk-file () -> str "ext/db_mobile/android/src/main/kotlin/com/alien/dbmobile/AlienDB.kt")
 
+;; Name of the JNI function that a declaration line starts, or the current one.
+(def- decl-name ((line str) (cur str)) -> str
+  (let ((at-fun (s/index-of line "external fun ")))
+    (if (fx< at-fun 0) cur
+      (let ((rest (sub line (fx+ at-fun 13) (len line)))) (sub rest 0 (s/index-of rest "("))))))
+
+;; The names in a list of parameters, such as `h: Long, out: IntArray`, added to acc.
+(def- param-names ((params (list str)) (acc (list str))) -> (list str)
+  (if (null params) acc
+    (let ((p (s/trim (car params))))
+      (param-names (cdr params) (if (fx> (s/index-of p ": ") 0) (append acc (list (sub p 0 (s/index-of p ": ")))) acc)))))
+
+;; Add the parameters that a declaration line declares to those so far. A new declaration starts without any.
+(def- decl-args ((line str) (args (list str))) -> (list str)
+  (let* ((head (s/contains line "external fun ")) (rest (if head (sub line (fx+ (s/index-of line "(") 1) (len line)) line))
+         (end (s/index-of rest ")")))
+    (param-names (s/split-str (if (fx>= end 0) (sub rest 0 end) rest) ",") (if head nil args))))
+
+;; The call that a declaration becomes: its name and the name of its first parameter as text, then every argument.
+(def- fake-call ((name str) (args (list str))) -> str
+  (cat "Fake.call(\"" name "\", \"" (if (null args) "" (car args)) "\"" (if (null args) "" ", ") (s/join-nonempty args ", ") ")"))
+
+;; Give each JNI declaration a body that asks Fake for the result. Declarations end in `)` or `): Type`.
+(def- fake-lines ((lines (list str)) (in bool) (name str) (args (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines)) (in2 (or (s/starts-with ln "internal object AlienDBNative") (and in (not (equal ln "}")))))
+           (nm (decl-name ln name)) (as (if in2 (decl-args ln args) nil))
+           (decl (s/replace-all ln "external fun " "fun ")) (colon (s/index-of ln "): ")))
+      (fake-lines (cdr lines) in2 nm as
+        (cons (cond ((not in2) ln)
+                    ((s/contains ln "System.loadLibrary") "")
+                    ((fx>= colon 0) (cat decl " = " (fake-call nm as) " as " (sub ln (fx+ colon 3) (len ln))))
+                    ((and (s/ends-with ln ")") (not (equal nm ""))) (cat decl " { " (fake-call nm as) " }"))
+                    (t decl))
+              acc)))))
+
 ;; The one Android class that the SDK file uses.
 (def- context-stub () -> str "package android.content\nopen class Context(val dataDir: java.io.File)\n")
 
+;; Driver, part 1: the native side, shared helpers, and the cancellation checks.
+(def- driver-core () -> str
+  "package com.alien.dbmobile
+
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+
+/**
+ * The JNI layer. Handles are unique numbers. A call with a handle that is closed, of the other kind, or on another
+ * thread than the one that made its shell is recorded in `faults` and fails. As in the real layer, a checkpoint can be
+ * cancelled from any thread, and also when its database has just been closed. A name is LOCKED while it is open.
+ * Opens of \"a\" are writable, those of \"ro\" are degraded, and \"gone\" does not exist.
+ */
+object Fake {
+  val log = ArrayList<String>()
+  val faults = ArrayList<String>()
+  val shells = HashMap<Long, Thread>()
+  val dbs = HashMap<Long, Pair<Long, String>>()
+  val closed = HashSet<Long>()
+  var opened: List<Any?> = listOf()
+  var next = 1000L
+  /** An open, a close or a cancel waits in the middle of its call while its gate is shut. */
+  @Volatile var openGate = CountDownLatch(0)
+  @Volatile var closeGate = CountDownLatch(0)
+  @Volatile var cancelGate = CountDownLatch(0)
+  @Volatile var entered = CountDownLatch(1)
+  @Volatile var reply = ByteArray(0)
+  @Volatile var closeStatus = 0
+  @Volatile var destroyStatus = 0
+  @Volatile var execStatus = 0
+  @Volatile var losses = 0L
+
+  @Synchronized fun reset() {
+    need(faults.isEmpty() && shells.isEmpty() && dbs.isEmpty(), \"before a new check: $faults, shells $shells, databases $dbs\")
+    log.clear()
+    openGate = CountDownLatch(0); closeGate = CountDownLatch(0); cancelGate = CountDownLatch(0)
+    entered = CountDownLatch(1); closeStatus = 0; destroyStatus = 0; execStatus = 0; losses = 0L
+  }
+  @Synchronized fun count(name: String) = log.count { it == name }
+  @Synchronized fun idle() = shells.isEmpty() && dbs.isEmpty()
+
+  @Synchronized private fun enter(name: String, kind: String, args: Array<out Any?>) {
+    log.add(name)
+    if (kind != \"shellHandle\" && kind != \"dbHandle\") return
+    if (name == \"nativeRequestCheckpointCancel\" && (args[0] in dbs || args[0] in closed)) return
+    val owner = shells[if (kind == \"shellHandle\") args[0] else dbs[args[0]]?.first]
+    if (owner === Thread.currentThread()) return
+    faults.add(\"$name(${args[0]}) ${if (owner != null) \"on another thread\" else \"with a stale $kind\"}\")
+    throw AssertionError(faults.last())
+  }
+
+  @Synchronized private fun open(args: Array<out Any?>): Long {
+    opened = args.drop(1).dropLast(1).map { if (it is ByteArray) it.toList() else it }
+    val name = args[1] as String
+    val status = if (name == \"gone\") -3 else if (dbs.values.any { it.second == name }) AlienDBStatus.LOCKED.code else 0
+    intArrayOf(status, if (name == \"a\") 1 else 0, if (name == \"ro\") 1 else 0).copyInto(args.last() as IntArray)
+    if (status != 0) return 0L
+    dbs[++next] = args[0] as Long to name
+    return next
+  }
+
+  /** `kind` is the name of the first parameter in the declaration. */
+  fun call(name: String, kind: String, vararg args: Any?): Any? {
+    enter(name, kind, args)
+    when (name) {
+      \"nativeDbOpen\", \"nativeOpenWithOpts2\", \"nativeDbOpenSealed\" -> { entered.countDown(); openGate.await(); return open(args) }
+      \"nativeDbCloseWithLoss\" -> { entered.countDown(); closeGate.await() }
+      \"nativeRequestCheckpointCancel\" -> if (cancelGate.count != 0L) { entered.countDown(); cancelGate.await() }
+    }
+    return synchronized(this) {
+      when (name) {
+        \"nativeShellCreate\" -> (++next).also { shells[it] = Thread.currentThread() }
+        \"nativeShellDestroy\" ->
+          if (dbs.values.any { it.first == args[0] }) AlienDBStatus.LOCKED.code
+          else { shells.remove(args[0]); destroyStatus }
+        \"nativeDbCloseWithLoss\" -> {
+          dbs.remove(args[0])
+          closed.add(args[0] as Long)
+          if (closeStatus != 0) longArrayOf(1L, 7L, 9L).copyInto(args[1] as LongArray)
+          closeStatus
+        }
+        \"nativePollDurabilityLoss\" ->
+          if (losses == 0L) 0 else { longArrayOf(losses, losses + 1L).copyInto(args[1] as LongArray); 1 }
+        \"nativeDbManifestGeneration\" -> { (args[1] as LongArray)[0] = 42L; 0 }
+        \"nativeDbExecRaw\" -> { (args[2] as IntArray)[0] = execStatus; reply }
+        \"nativeRandomBytes\" -> null
+        else -> 0
+      }
+    }
+  }
+}
+
+fun need(ok: Boolean, what: String) { if (!ok) throw AssertionError(what) }
+fun newDb() = AlienDB.create(android.content.Context(java.io.File(\"/nonexistent\")))
+suspend fun fails(block: suspend () -> Unit): AlienDBException? =
+  try { block(); null } catch (e: AlienDBException) { e }
+
+/** A private field of the SDK class. */
+fun field(db: AlienDB, name: String): Any? =
+  AlienDB::class.java.getDeclaredField(name).let { it.isAccessible = true; it.get(db) }
+fun subscribers(db: AlienDB, name: String) = (field(db, name) as Map<*, *>).size
+
+/** Run `cleanup` in the finally block of a coroutine that is already cancelled. It has to return to be counted. */
+suspend fun inCancelledScope(cleanup: suspend () -> Unit) = withTimeout(20_000) {
+  val started = CompletableDeferred<Unit>()
+  var returned = false
+  val job = launch(Dispatchers.Default) {
+    try { started.complete(Unit); awaitCancellation() } finally { cleanup(); returned = true }
+  }
+  started.await()
+  job.cancelAndJoin()
+  need(returned, \"a cancelled caller gets a CancellationException\")
+}
+
+suspend fun cancelledCallers() {
+  val db = newDb()
+  db.open(\"a\")
+  inCancelledScope { db.closeDatabase() }
+  need(Fake.count(\"nativeDbCloseWithLoss\") == 1, \"a cancelled closeDatabase leaves the database open\")
+  need(fails { db.open(\"a\") } == null, \"open after a cancelled closeDatabase\")
+  Fake.closeStatus = AlienDBStatus.DURABILITY_LOST.code
+  inCancelledScope {
+    val e = fails { db.shutdown() }
+    need(e?.status == AlienDBStatus.DURABILITY_LOST && \"7..9\" in e.message!!, \"a cancelled shutdown hides its error: $e\")
+  }
+  need(Fake.count(\"nativeDbCloseWithLoss\") == 2, \"a cancelled shutdown leaves the database open\")
+  need(Fake.idle(), \"a cancelled shutdown leaves the shell alive\")
+  need(fails { db.shutdown(); db.close() } == null, \"a later caller gets the error again\")
+  need(fails { db.stats() }?.status == AlienDBStatus.POISONED, \"a call after shutdown\")
+}
+")
+
+;; Driver, part 2: the check of the native side.
+(def- driver-stand-in () -> str
+  "
+/** The stand-in itself refuses a second thread, whatever its name, and handles that are stale or were never given. */
+fun standIn() {
+  fun <T> on(name: String, body: () -> T): T {
+    var result: Result<T>? = null
+    thread(name = name) { result = runCatching(body) }.join()
+    return result!!.getOrThrow()
+  }
+  val out = IntArray(3)
+  val start = CountDownLatch(1)
+  var shell = 0L
+  var db = 0L
+  var gone = false
+  val owner = thread(name = \"AlienDB-Mobile\") {
+    shell = Fake.call(\"nativeShellCreate\", \"\") as Long
+    db = Fake.call(\"nativeDbOpen\", \"shellHandle\", shell, \"a\", true, out) as Long
+    start.await()
+    Fake.call(\"nativeDbCloseWithLoss\", \"dbHandle\", db, LongArray(3))
+    Fake.call(\"nativeShellDestroy\", \"shellHandle\", shell)
+    gone = runCatching { Fake.call(\"nativeDbFlush\", \"dbHandle\", db, LongArray(1)) }.isFailure
+  }
+  while (db == 0L) Thread.sleep(1)
+  val calls = listOf({ Fake.call(\"nativeDbFlush\", \"dbHandle\", db, LongArray(1)) }, { Fake.call(\"nativeProfileLevel\", \"shellHandle\", shell) })
+  for (call in calls) need(runCatching { on(\"AlienDB-Mobile\", call) }.isFailure, \"a second thread of the same name is accepted\")
+  on(\"main\") { Fake.call(\"nativeRequestCheckpointCancel\", \"dbHandle\", db) }
+  start.countDown()
+  owner.join()
+  need(gone, \"a closed database is accepted\")
+  Fake.call(\"nativeRequestCheckpointCancel\", \"dbHandle\", db)
+  need(runCatching { Fake.call(\"nativeRequestCheckpointCancel\", \"dbHandle\", 1L) }.isFailure, \"a handle that was never given is accepted\")
+  need(Fake.faults.size == 4, \"faults: ${Fake.faults}\")
+  Fake.faults.clear()
+}
+")
+
+;; Driver, part 3: opens and joined teardowns.
+(def- driver-teardown () -> str
+  "
+/** Cancel an open while it runs. Its caller never gets the result, so the handle has to go away again. */
+suspend fun opens(label: String, native: List<Any?>, open: suspend (AlienDB, String) -> AlienDBOpenResult) = withTimeout(20_000) {
+  Fake.openGate = CountDownLatch(1)
+  val db = newDb()
+  val job = launch(Dispatchers.Default) { open(db, \"a\") }
+  withContext(Dispatchers.IO) { Fake.entered.await() }
+  job.cancel()
+  Fake.openGate.countDown()
+  job.join()
+  need(Fake.count(\"nativeDbCloseWithLoss\") == 1, \"$label: a cancelled open keeps its handle\")
+  val again = fails { need(open(db, \"a\") == AlienDBOpenResult(true, false, 42L), \"$label: result\") }
+  need(again == null, \"$label: open after a cancelled open: ${again?.message}\")
+  need(Fake.opened == listOf(\"a\") + native, \"$label: options reach the core as ${Fake.opened}\")
+  need(Fake.count(\"nativeDbCloseWithLoss\") == 1, \"$label: an open that nobody cancelled was closed\")
+  need(fails { db.setSegFormat(SegFormat.V2) } == null, \"$label: setSegFormat on an open database\")
+  db.closeDatabase()
+  need(fails { db.setSegFormat(SegFormat.V2) }?.status == AlienDBStatus.NOT_OPEN, \"$label: setSegFormat when closed\")
+  need(fails { open(db, \"gone\") }?.status == AlienDBStatus.NOT_FOUND, \"$label: a failed open\")
+  need(open(db, \"ro\") == AlienDBOpenResult(false, true, 42L), \"$label: result of a degraded open\")
+  need(fails { open(db, \"a\") }?.status == AlienDBStatus.LOCKED, \"$label: a second open\")
+  db.shutdown()
+}
+
+suspend fun allOpens() {
+  val key = { first: Int -> ByteArray(32) { (first + it).toByte() } }
+  val defs = listOf(SearchDef(5L, 3L, listOf(SearchField(2L, 1.5)), true, 4L, true))
+  val options = OpenOptions(false, MmapOverride.FORCE_OFF, defs, OpenVerify.FULL, SegFormat.V2)
+  opens(\"open\", listOf(false)) { db, name -> db.open(name, false) }
+  Fake.reset()
+  opens(\"open with options\", listOf(false, 2, 1, 2, SearchDef.encodeOpenDefs(defs).toList())) { db, name -> db.open(name, options) }
+  Fake.reset()
+  opens(\"openSealed\", listOf(false, key(1).toList(), key(50).toList(), 77L, key(100).toList(), 88L)) { db, name ->
+    db.openSealed(name, SealConfig(key(1), key(50), 77L, key(100), 88L), false)
+  }
+  Fake.reset()
+  opens(\"open by default\", listOf(true)) { db, name -> db.open(name) }
+  Fake.reset()
+  opens(\"open with default options\", listOf(true, 0, 0, 0, null)) { db, name -> db.open(name, OpenOptions()) }
+}
+
+/** Every caller of shutdown and close waits for the one teardown, so that the database can be opened again at once. */
+suspend fun joinedTeardown(first: suspend (AlienDB) -> Unit) = withTimeout(20_000) {
+  Fake.closeGate = CountDownLatch(1)
+  Fake.destroyStatus = -16
+  val db = newDb()
+  db.open(\"a\")
+  val firstError = CompletableDeferred<AlienDBException?>()
+  launch(Dispatchers.Default) { firstError.complete(fails { first(db) }) }
+  withContext(Dispatchers.IO) { Fake.entered.await() }
+  val started = CountDownLatch(4)
+  val early = AtomicInteger()
+  val caller: suspend (suspend () -> Unit) -> Unit = { call ->
+    started.countDown()
+    val e = fails { call() }
+    need(e == null, \"a second caller gets the error too: $e\")
+    if (!Fake.idle()) early.incrementAndGet()
+  }
+  val callers = listOf(
+    launch(Dispatchers.Default) { caller { db.shutdown() } },
+    launch(Dispatchers.IO) { caller { db.close() } },
+    launch(Dispatchers.Default) { inCancelledScope { caller { db.shutdown() } } },
+    launch(Dispatchers.IO) {
+      thread {
+        Thread.currentThread().interrupt()
+        started.countDown()
+        early.addAndGet(if (runCatching { db.close() }.isFailure) 1000 else if (Fake.idle()) 0 else 1)
+        if (!Thread.interrupted()) early.addAndGet(100)
+      }.join()
+    })
+  withContext(Dispatchers.IO) { started.await() }
+  for (i in 1..30) if (callers.none { it.isCompleted } && early.get() == 0) delay(10)
+  need(callers.none { it.isCompleted } && early.get() == 0, \"a second caller returns before the teardown ends\")
+  need(!firstError.isCompleted, \"the first caller returns before the teardown ends\")
+  Fake.closeGate.countDown()
+  callers.forEach { it.join() }
+  need(early.get() == 0, \"callers that returned early, plus 100 for a lost interrupt or 1000 for an error: ${early.get()}\")
+  val error = firstError.await()
+  need(error?.status == AlienDBStatus.IO, \"the first caller misses the error: $error\")
+  need(field(db, \"shellHandle\") == 0L, \"a failed destroy leaves the shell handle\")
+  need(Fake.count(\"nativeShellDestroy\") == 1 && Fake.count(\"nativeDbCloseWithLoss\") == 1, \"more than one teardown\")
+  Fake.destroyStatus = 0
+  val reopened = newDb()
+  need(fails { reopened.open(\"a\") } == null, \"an immediate reopen fails\")
+  reopened.shutdown()
+}
+")
+
+;; Driver, part 4: calls on the database thread and races.
+(def- driver-races () -> str
+  "
+/** Observers that run on the database thread may close the database from there, before or inside the teardown. */
+suspend fun closeOnDatabaseThread() = withTimeout(20_000) {
+  val hinted = newDb()
+  hinted.open(\"a\")
+  val collector = launch(Dispatchers.Unconfined) { hinted.observeLiveHints(\"q\").collect { hinted.close() } }
+  hinted.emitLiveHint(\"a\", \"q\", 1L)
+  collector.join()
+  need(Fake.idle(), \"a close on the database thread\")
+
+  val queued = newDb()
+  queued.open(\"a\")
+  val other = CompletableDeferred<Job>()
+  val behind = launch(Dispatchers.Unconfined) {
+    queued.observeLiveHints(\"q\").collect {
+      other.complete(launch(Dispatchers.Default) { queued.shutdown() })
+      while ((field(queued, \"lifecycleState\") as AtomicInteger).get() == 0) Thread.sleep(1)
+      queued.close()
+      need(Fake.idle(), \"a close on the database thread returns before the queued teardown\")
+    }
+  }
+  queued.emitLiveHint(\"a\", \"q\", 1L)
+  behind.join()
+  other.await().join()
+
+  Fake.closeStatus = AlienDBStatus.DURABILITY_LOST.code
+  val lossy = newDb()
+  lossy.open(\"a\")
+  val inside = launch(Dispatchers.Unconfined) { lossy.observeDurabilityLoss().collect { lossy.close(); lossy.shutdown() } }
+  need(fails { lossy.close() }?.status == AlienDBStatus.DURABILITY_LOST, \"a close inside the teardown takes its error\")
+  inside.join()
+}
+
+/** A callback ends the whole teardown while its first caller is still about to start it. That caller gets its error. */
+suspend fun closeBeforeTeardownStarts() = withTimeout(20_000) {
+  Fake.closeStatus = AlienDBStatus.DURABILITY_LOST.code
+  val db = newDb()
+  db.open(\"a\")
+  val first = CompletableDeferred<Throwable?>()
+  val callback = launch(Dispatchers.Unconfined) {
+    db.observeLiveHints(\"q\").collect {
+      Fake.entered = CountDownLatch(1)
+      Fake.cancelGate = CountDownLatch(1)
+      launch(Dispatchers.Default) { first.complete(runCatching { db.shutdown() }.exceptionOrNull()) }
+      Fake.entered.await()
+      db.close()
+      need(Fake.idle() && !first.isCompleted, \"the callback runs the teardown, and before its first caller goes on\")
+      Fake.cancelGate.countDown()
+    }
+  }
+  db.emitLiveHint(\"a\", \"q\", 1L)
+  callback.join()
+  val error = first.await()
+  need((error as? AlienDBException)?.status == AlienDBStatus.DURABILITY_LOST, \"the first caller gets $error\")
+  need(Fake.count(\"nativeDbCloseWithLoss\") == 1 && Fake.count(\"nativeShellDestroy\") == 1, \"more than one teardown\")
+}
+
+/** Callers get an error, and never wait forever, when nothing can run the teardown. */
+suspend fun deadExecutor() = withTimeout(20_000) {
+  val db = newDb()
+  (field(db, \"dbExecutor\") as ExecutorService).shutdown()
+  need(runCatching { db.shutdown() }.exceptionOrNull() is RejectedExecutionException, \"the first caller without a thread\")
+  db.close()
+}
+
+/** Opens, closes, cancellations and teardowns at once. No handle survives, and none is used after its end. */
+suspend fun races() = withTimeout(60_000) {
+  for (round in 1..400) {
+    val db = newDb()
+    val go = CountDownLatch(1)
+    val jobs = (0..7).map { i ->
+      launch(Dispatchers.IO) {
+        go.await()
+        if ((round + i) % 3 == 0) delay(0)
+        try {
+          when (i) {
+            0, 1 -> db.open(\"r$round\")
+            2 -> db.closeDatabase()
+            3 -> db.shutdown()
+            4 -> db.close()
+            5 -> db.requestCheckpointCancel()
+            6 -> db.flush()
+            else -> db.setSegFormat(SegFormat.V1)
+          }
+        } catch (e: AlienDBException) {
+          need(e.status in setOf(AlienDBStatus.POISONED, AlienDBStatus.LOCKED, AlienDBStatus.NOT_OPEN, AlienDBStatus.BAD_ARG), \"round $round, call $i: $e\")
+        }
+        if (i == 3 || i == 4) need(Fake.idle(), \"round $round: call $i returned before the teardown ended\")
+      }
+    }
+    go.countDown()
+    jobs[round % 3].cancel()
+    jobs.forEach { it.join() }
+    need(Fake.idle() && Fake.faults.isEmpty(), \"round $round: ${Fake.faults}, ${Fake.shells}, ${Fake.dbs}\")
+  }
+}
+")
+
+;; Driver, part 5: observers, engine statuses, constructors, and main.
+(def- driver-observe () -> str
+  "
+/** A busy collector still gets the newest hint and the newest 16 losses, and both flows end with the database. */
+suspend fun slowCollectors() = withTimeout(20_000) {
+  val db = newDb()
+  need(db.observeLiveHints(\"q\").toList().isEmpty() && db.observeDurabilityLoss().toList().isEmpty(), \"no open database\")
+  need(subscribers(db, \"liveSubscribers\") == 0, \"an observer without a database stays\")
+  db.open(\"a\")
+  val busy = CompletableDeferred<Unit>()
+  val lossBusy = CompletableDeferred<Unit>()
+  val resume = CompletableDeferred<Unit>()
+  val newest = CompletableDeferred<Unit>()
+  val seen = ArrayList<Long>()
+  val lost = ArrayList<AlienDBDurabilityLossEvent>()
+  val hints = launch(Dispatchers.Default) {
+    db.observeLiveHints(\"q\").collect {
+      seen.add(it.generation)
+      if (seen.size == 1) { busy.complete(Unit); resume.await() }
+      if (it.generation == 500L) newest.complete(Unit)
+    }
+  }
+  val losses = launch(Dispatchers.Default) {
+    db.observeDurabilityLoss().collect { lost.add(it); if (lost.size == 1) { lossBusy.complete(Unit); resume.await() } }
+  }
+  val cancelled = launch(Dispatchers.Default) { db.observeLiveHints(\"other\").collect { } }
+  while (subscribers(db, \"liveSubscribers\") != 2 || subscribers(db, \"durabilitySubscribers\") != 1) delay(1)
+  db.emitLiveHint(\"a\", \"q\", 1L)
+  Fake.losses = 1L
+  db.flush()
+  busy.await()
+  lossBusy.await()
+  for (g in 2L..500L) db.emitLiveHint(\"a\", \"q\", g)
+  for (n in 2L..100L) { Fake.losses = n; if (n < 100L) db.flush() else need(runCatching { db.get(1L, 1L) }.isFailure, \"an empty answer\") }
+  resume.complete(Unit)
+  need(runCatching { withTimeout(5_000) { newest.await() } }.isSuccess, \"a slow collector never saw the newest hint: $seen\")
+  need(seen == seen.sorted(), \"hints out of order: $seen\")
+  cancelled.cancelAndJoin()
+  need(subscribers(db, \"liveSubscribers\") == 1, \"a cancelled collector stays registered\")
+  db.closeDatabase()
+  hints.join()
+  losses.join()
+  val kept = (listOf(1L) + (85L..100L)).map { AlienDBDurabilityLossEvent(it, it + 1L) }
+  need(lost == kept, \"losses that survive a burst: ${lost.map { it.fromLsn }}\")
+  need(subscribers(db, \"liveSubscribers\") + subscribers(db, \"durabilitySubscribers\") == 0, \"observers left after close\")
+  db.shutdown()
+}
+
+/** An ADMR answer with this engine status and the text \"why\". */
+fun answer(status: Int): ByteArray {
+  val m = AdmqValue.encodeRequest(status, AdmqValue.StringVal(\"why\"))
+  m[3] = 'R'.code.toByte()
+  val crc = AdmqValue.crc32c(m, 0, m.size - 4)
+  for (i in 0..3) m[m.size - 4 + i] = (crc ushr (8 * i)).toByte()
+  return m
+}
+
+/** An app may react to CORRUPT by deleting its data, so only the engine's own corruption status may say so. */
+suspend fun engineStatuses() {
+  val named = mapOf(1 to \"CAPACITY_EXCEEDED\", 110 to \"QUOTA_FULL\", 901 to \"BAD_ARG\", 902 to \"NOT_OPEN\",
+    903 to \"ALREADY_OPEN\", 904 to \"UNSUPPORTED_PLATFORM\", 905 to \"DURABILITY_UNAVAILABLE\",
+    906 to \"DURABILITY_DEGRADED\", 907 to \"CAPACITY_EXCEEDED\", 908 to \"INDEX_UNAVAILABLE\", 909 to \"POISONED\",
+    911 to \"EXISTS\", 912 to \"NOT_FOUND\", 913 to \"BUSY\", 914 to \"CORRUPT\")
+  val db = newDb()
+  db.open(\"a\")
+  for (st in 1..999) {
+    Fake.reply = answer(st)
+    val e = fails { db.get(1L, 1L) }
+    need(e?.status?.name == (named[st] ?: \"UNKNOWN_STATUS\"), \"engine status $st reads as ${e?.status}\")
+    need(e?.engineStatus == st, \"engine status $st is lost: ${e?.engineStatus}\")
+    need(e?.message == if (st in named) \"why\" else \"why (engine status $st)\", \"message of $st: ${e?.message}\")
+  }
+  Fake.execStatus = AlienDBStatus.DURABILITY_LOST.code
+  Fake.losses = 7L
+  need(fails { db.get(1L, 1L) }?.message == \"AlienDB durability lost for LSN range 7..8\", \"the loss of a request\")
+  db.shutdown()
+}
+
+/** Apps that were compiled against an older SDK call these two constructors, the second one for a default message. */
+fun oldConstructors() {
+  val c = AlienDBException::class.java
+  val e = c.getConstructor(AlienDBStatus::class.java, String::class.java).newInstance(AlienDBStatus.IO, \"text\")
+  need(e.message == \"text\" && e.engineStatus == 0, \"the constructor with a message\")
+  val short = c.constructors.single { it.parameterCount == 4 && it.parameterTypes[3].simpleName == \"DefaultConstructorMarker\" }
+  val d = short.newInstance(AlienDBStatus.IO, null, 2, null) as AlienDBException
+  need(d.message == \"AlienDB error: IO (-16)\" && d.engineStatus == 0, \"the constructor with a default message: ${d.message}\")
+}
+
+fun main() = runBlocking {
+  val checks = listOf<suspend () -> Unit>({ standIn() }, ::cancelledCallers, ::allOpens, { joinedTeardown { it.shutdown() } },
+    { joinedTeardown { it.close() } }, ::closeOnDatabaseThread, ::closeBeforeTeardownStarts, ::deadExecutor, ::races, ::slowCollectors, ::engineStatuses)
+  for (check in checks) { check(); Fake.reset() }
+  oldConstructors()
+  println(\"KOTLIN_HOST_OK\")
+}
+")
+
 ;; Run a command with a time limit; on failure print its output and return 1.
 (def- step ((what str) (argv (list str)) (want str)) -> i64 (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 240 nil argv "")))
+  (let ((r (sh/exec-timeout 140 nil argv "")))
     (need (and (fx= (at r 0) 0) (s/contains (at r 1) want)) (cat what " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
 
-;; Compile the shipped file in wd.
-(def- run ((root str) (wd str) (kotlinc str) (jar str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((ctx (sh/path-join wd "Context.kt")) (_c (write-file ctx (context-stub))))
-    (step "kotlinc -Werror AlienDB.kt"
-          (list kotlinc "-Werror" "-cp" jar "-d" (sh/path-join wd "sdk.jar") ctx (sh/path-join root (sdk-file))) "")))
+;; Build and run both programs in wd.
+(def- run ((root str) (wd str) (kotlinc str) (java str) (jar str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join root (sdk-file))) (p (lambda ((n str)) -> str (sh/path-join wd n)))
+         (_c (write-file (p "Context.kt") (context-stub)))
+         (_f (write-file (p "AlienDB.kt") (s/join-nonempty (fake-lines (s/split-lines (read-file src)) nil "" nil nil) "\n")))
+         (_d (write-file (p "Driver.kt") (cat (driver-core) (driver-stand-in) (driver-teardown) (driver-races) (driver-observe))))
+         (bad (step "kotlinc -Werror AlienDB.kt" (list kotlinc "-Werror" "-cp" jar "-d" (p "sdk.jar") (p "Context.kt") src) "")))
+    (cond ((fx> bad 0) bad)
+          ((fx> (step "kotlinc driver" (list kotlinc "-nowarn" "-include-runtime" "-cp" jar "-d" (p "t.jar") (p "Context.kt")
+                                             (p "AlienDB.kt") (p "Driver.kt")) "") 0) 1)
+          (t (step "driver" (list java "-cp" (cat (p "t.jar") ":" jar) "com.alien.dbmobile.DriverKt") "KOTLIN_HOST_OK")))))
 
 ;; The coroutines jar: $KOTLINX_COROUTINES_JAR, else the one beside the compiler. With JAVACMD=echo the kotlinc
 ;; launcher prints its java command, whose -cp names the jars of its lib folder. "" when neither is a file.
@@ -54,7 +570,7 @@
     (cond ((null kotlinc) (skip "kotlinc"))
           ((null java) (skip "java"))
           ((equal jar "") (skip "kotlinx-coroutines-core-jvm.jar"))
-          (t (let ((bad (sh/with-temp-dir "dbm-kotlin-host" (lambda ((wd str)) (run (checkout) wd kotlinc jar)))))
-               (if (fx= bad 0) (print "[PASS] kotlin_host_test: AlienDB.kt compiles") 0)
+          (t (let ((bad (sh/with-temp-dir "dbm-kotlin-host" (lambda ((wd str)) (run (checkout) wd kotlinc java jar)))))
+               (if (fx= bad 0) (print "[PASS] kotlin_host_test: AlienDB.kt compiles; opens, cancellation, observers, statuses") 0)
                (print bad)
                bad)))))

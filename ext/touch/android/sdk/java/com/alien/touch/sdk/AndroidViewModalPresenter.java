@@ -8,6 +8,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -15,6 +16,8 @@ import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.ScrollView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import com.alien.touch.AlienNavTransition;
 import com.alien.touch.AlienViewBackend;
@@ -37,7 +40,10 @@ final class AndroidViewModalPresenter {
     private final FrameLayout transitionOverlayLayer;
     private final AndroidViewBackend host;
 
+    /** Shown sheets. TouchKitAndroidAdapter reads this List by reflection. */
     private final List<Dialog> activeSheetDialogs = new ArrayList<>();
+    /** The OnBackInvokedCallback of each shown sheet; empty below Android 13. */
+    private final List<Object> sheetBackCallbacks = new ArrayList<>();
     private PresentationEntry[] activePresentations = EMPTY_PRESENTATIONS;
     private AlienNavTransition.TransitionPlan pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
     private Bitmap pendingTransitionBitmap;
@@ -93,10 +99,8 @@ final class AndroidViewModalPresenter {
 
     private void dispatchDismiss(long rootNodeId, int depth) {
         AlienViewBackend.DismissModalListener l = host.dismissModalListener();
-        if (l == null) return;
-        NodeRecord rec = host.node(rootNodeId);
-        l.onDismissModal(rootNodeId, rec != null ? rec.binds[TextMeasureCache.B_DISMISS] : 0L, depth,
-            rec != null ? rec.binds[TextMeasureCache.B_DISMISS + 1] : 1L);
+        /* No node binds it: the epoch is that of the screen. */
+        if (l != null) l.onDismissModal(rootNodeId, 0L, depth, host.liveViewEpoch());
     }
 
     boolean handleBackPressed() {
@@ -111,10 +115,13 @@ final class AndroidViewModalPresenter {
         int count = modalLayer.getChildCount();
         for (int i = 0; i < count; i++) {
             View child = modalLayer.getChildAt(i);
-            if (child instanceof ViewGroup) {
-                ((ViewGroup) child).removeAllViews();
-            }
+            if (child instanceof ViewGroup) ((ViewGroup) child).removeAllViews();
         }
+        for (int i = 0; Build.VERSION.SDK_INT >= 33 && i < sheetBackCallbacks.size(); i++) {
+            activeSheetDialogs.get(i).getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(
+                (OnBackInvokedCallback) sheetBackCallbacks.get(i));
+        }
+        sheetBackCallbacks.clear();
         for (Dialog dlg : activeSheetDialogs) {
             AndroidViewBackend.hideIme(dlg.getCurrentFocus());
             try { dlg.dismiss(); } catch (RuntimeException ignored) {}
@@ -186,19 +193,15 @@ final class AndroidViewModalPresenter {
                         pendingTransitionBitmap = snap;
                         pendingTransitionPlan = effective;
                     } catch (RuntimeException | OutOfMemoryError ignored) {
-                        pendingTransitionBitmap = null;
-                        pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
+                        /* No snapshot, no animation. */
                     }
                 }
             }
         }
         presentStackEntries(entries);
         updateCoveredLayerAccessibility(entries);
-        if (entries != null && entries.length > 0) {
-            pendingFocusRootId = entries[entries.length - 1].rootNodeId;
-        } else {
-            pendingFocusRootId = host.getActiveRootId();
-        }
+        pendingFocusRootId = (entries != null && entries.length > 0)
+            ? entries[entries.length - 1].rootNodeId : host.getActiveRootId();
     }
 
     private void updateCoveredLayerAccessibility(PresentationEntry[] entries) {
@@ -229,13 +232,14 @@ final class AndroidViewModalPresenter {
         modalLayer.setVisibility(View.VISIBLE);
         for (int i = 0; i < entries.length; i++) {
             final PresentationEntry entry = entries[i];
-            final int resultingDepth = i;
+            final int depth = i;
+            final Runnable dismiss = () -> dispatchDismiss(entry.rootNodeId, depth);
             FrameLayout scrim = new FrameLayout(context);
             scrim.setBackgroundColor(entry.presKind == AmProtocol.PRES_NAV
                 ? Color.WHITE : 0x66000000);
             scrim.setClickable(true);
             scrim.setOnClickListener(v -> {
-                if (entry.presKind != AmProtocol.PRES_NAV) dispatchDismiss(entry.rootNodeId, resultingDepth);
+                if (entry.presKind != AmProtocol.PRES_NAV) dismiss.run();
             });
             NodeRecord screenRec = host.node(entry.rootNodeId);
             if (entry.presKind == AmProtocol.PRES_SHEET && screenRec != null) {
@@ -247,7 +251,7 @@ final class AndroidViewModalPresenter {
                 final Dialog dlg = new Dialog(context, android.R.style.Theme_Translucent_NoTitleBar);
                 FrameLayout sheetScrim = new FrameLayout(context);
                 sheetScrim.setBackgroundColor(0x66000000);
-                sheetScrim.setOnClickListener(v -> dispatchDismiss(entry.rootNodeId, resultingDepth));
+                sheetScrim.setOnClickListener(v -> dismiss.run());
                 ScrollView sheetScroll = new ScrollView(context);
                 sheetScroll.setBackgroundColor(Color.WHITE);
                 sheetScroll.addView(screenRoot);
@@ -262,12 +266,21 @@ final class AndroidViewModalPresenter {
                 dlg.setCancelable(false);
                 dlg.setOnKeyListener((di, keyCode, event) -> {
                     if (keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                        dispatchDismiss(entry.rootNodeId, resultingDepth);
+                        dismiss.run();
                         return true;
                     }
                     return false;
                 });
                 dlg.show();
+                activeSheetDialogs.add(dlg);
+                /* With enableOnBackInvokedCallback the window gets this and no KEYCODE_BACK.
+                 * After show(): a failed show leaves nothing behind. */
+                if (Build.VERSION.SDK_INT >= 33) {
+                    OnBackInvokedCallback back = dismiss::run;
+                    dlg.getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT, back);
+                    sheetBackCallbacks.add(back);
+                }
                 if (!suppressNextTransition && i == entries.length - 1 && entries.length > prevDepth
                         && ValueAnimator.areAnimatorsEnabled()) {
                     sheetScroll.setTranslationY(sg[2] * 0.5f);
@@ -275,7 +288,6 @@ final class AndroidViewModalPresenter {
                     sheetScrim.animate().alpha(1f).setDuration(220L).start();
                     sheetScroll.animate().translationY(0f).setDuration(280L).start();
                 }
-                activeSheetDialogs.add(dlg);
                 continue;
             }
             if (screenRec != null) {

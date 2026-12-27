@@ -1133,7 +1133,7 @@
     (pkg "android.view.animation"
       ("public class DecelerateInterpolator" "  public DecelerateInterpolator(float f) {}"))
     (pkg "android.os"
-      ("public final class Build" "  public static final class VERSION { public static final int SDK_INT = 34; }")
+      ("public final class Build" "  public static final class VERSION { public static int SDK_INT = 34; }")
       ("public class Bundle"
         (:imp "java.util.*")
         "  private final Map<String, String> m = new HashMap<String, String>();"
@@ -1226,18 +1226,27 @@
               "android.os.Bundle" "android.view.View" "android.view.Window"
               "android.window.OnBackInvokedDispatcher")
         "  public static final int RESULT_OK = -1, RESULT_CANCELED = 0; private Intent intent;"
+        "  public final OnBackInvokedDispatcher back = new OnBackInvokedDispatcher();"
         (:gs ("Intent" "Intent" "intent"))
         (:get ("Window" "getWindow" "null") ("boolean" "isDestroyed" "false") ("boolean" "isFinishing" "false")
-              ("OnBackInvokedDispatcher" "getOnBackInvokedDispatcher" "new OnBackInvokedDispatcher()"))
+              ("OnBackInvokedDispatcher" "getOnBackInvokedDispatcher" "back"))
         (:pnoop "onCreate(Bundle b)" "onNewIntent(Intent i)" "onStop()" "onDestroy()")
-        (:noop "onBackPressed()" "onConfigurationChanged(Configuration c)" "setContentView(View v)" "finish()"))
+        "  public void onBackPressed() { finish(); }"
+        (:noop "onTrimMemory(int level)" "onConfigurationChanged(Configuration c)" "setContentView(View v)" "finish()"))
       ("public class Dialog"
-        (:imp "android.content.*" "android.view.View")
+        (:imp "android.content.*" "android.view.View" "android.window.OnBackInvokedDispatcher")
+        "  public static final java.util.ArrayList<Dialog> all = new java.util.ArrayList<>(); public static boolean failShow;"
+        "  public final OnBackInvokedDispatcher back = new OnBackInvokedDispatcher();"
+        "  public DialogInterface.OnKeyListener keys; public boolean shown;"
         "  public Dialog(Context c, int t) {} private View root;"
-        "  public void setContentView(View v) { root = v; }"
+        "  public void setContentView(View v) { root = v; all.add(this); }"
         (:get ("View" "getCurrentFocus" "root.findFocus()"))
-        (:noop "setCancelable(boolean b)" "setOnKeyListener(DialogInterface.OnKeyListener l)" "show()")
-        "  public void dismiss() { root.detach(); }")
+        (:noop "setCancelable(boolean b)")
+        "  public OnBackInvokedDispatcher getOnBackInvokedDispatcher() {"
+        "    if (android.os.Build.VERSION.SDK_INT < 33) throw new NoSuchMethodError(); return back; }"
+        "  public void setOnKeyListener(DialogInterface.OnKeyListener l) { keys = l; }"
+        "  public void show() { if (failShow) throw new IllegalStateException(\"no window\"); shown = true; }"
+        "  public void dismiss() { shown = false; root.detach(); }")
       ("public class Instrumentation"
         (:imp "android.content.Context" "android.os.Bundle")
         "  private final Context ctx = new Context(); public int finishCode; public Bundle finishResult;"
@@ -1250,8 +1259,9 @@
       ("public interface OnBackInvokedCallback" "  void onBackInvoked();")
       ("public class OnBackInvokedDispatcher"
         (:int "PRIORITY_DEFAULT = 0")
-        (:noop "registerOnBackInvokedCallback(int p, OnBackInvokedCallback c)"
-               "unregisterOnBackInvokedCallback(OnBackInvokedCallback c)")))))
+        "  public final java.util.ArrayList<OnBackInvokedCallback> callbacks = new java.util.ArrayList<>();"
+        "  public void registerOnBackInvokedCallback(int p, OnBackInvokedCallback c) { callbacks.add(c); }"
+        "  public void unregisterOnBackInvokedCallback(OnBackInvokedCallback c) { callbacks.remove(c); }"))))
 
 ;; Write Android framework stubs for android.graphics, android.graphics.drawable, and android.text.
 (def- emit-stubs-gfx-text ((dir str)) -> i64 (!fs !exec)
@@ -2487,7 +2497,9 @@
                   0))))
     (if (fx< res 0) 1 0)))
 
-;; CLI entry point invoked by alien-run.
+;; CLI entry point invoked by alien-run. With `--stubs DIR` it only writes the Android stubs, for other host tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((root (find-root-up (sh/cwd))))
-    (sh/with-temp-dir "alien-sdk-leaf-s" (lambda ((wd str)) -> i64 (run-all root wd)))))
+  (let ((args (cdr (sys-argv))) (root (find-root-up (sh/cwd))))
+    (if (and (fx= (len args) 2) (equal (car args) "--stubs"))
+      (emit-all-android-stubs (cadr args))
+      (sh/with-temp-dir "alien-sdk-leaf-s" (lambda ((wd str)) -> i64 (run-all root wd))))))

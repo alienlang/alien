@@ -7,39 +7,29 @@ import java.util.concurrent.CountDownLatch;
 
 /** Minimal compile/test stub for off-SDK JVM tests of AndroidWave3ImageLoader. */
 public class Resources {
-    public static final ConcurrentHashMap<String, Integer> ids = new ConcurrentHashMap<String, Integer>();
-    public static final ConcurrentHashMap<Integer, String> names = new ConcurrentHashMap<Integer, String>();
-    public static final ConcurrentHashMap<String, CountDownLatch> gates = new ConcurrentHashMap<String, CountDownLatch>();
-    public static final ConcurrentHashMap<String, CountDownLatch> entered = new ConcurrentHashMap<String, CountDownLatch>();
-    public static final ConcurrentHashMap<String, Integer> opens = new ConcurrentHashMap<String, Integer>();
+    public static final ConcurrentHashMap<String, Integer> ids = new ConcurrentHashMap<>();
+    public static final ConcurrentHashMap<Integer, String> names = new ConcurrentHashMap<>();
+    public static final ConcurrentHashMap<String, CountDownLatch> gates = new ConcurrentHashMap<>();
+    public static final ConcurrentHashMap<String, CountDownLatch> entered = new ConcurrentHashMap<>();
+    public static final ConcurrentHashMap<String, Integer> opens = new ConcurrentHashMap<>();
 
     public static void reset() { ids.clear(); names.clear(); gates.clear(); entered.clear(); opens.clear(); }
 
     public int getIdentifier(String name, String type, String pkg) {
-        Integer ex = ids.get(name);
-        if (ex != null) return ex.intValue();
         synchronized (ids) {
-            ex = ids.get(name);
-            if (ex != null) return ex.intValue();
-            int next = ids.size() + 1;
-            ids.put(name, Integer.valueOf(next));
-            names.put(Integer.valueOf(next), name);
-            return next;
+            Integer id = ids.get(name);
+            if (id == null) { id = ids.size() + 1; ids.put(name, id); names.put(id, name); }
+            return id;
         }
     }
 
     public InputStream openRawResource(int id) {
-        String name = names.get(Integer.valueOf(id));
-        if (name != null) {
-            opens.merge(name, Integer.valueOf(1), Integer::sum);
-            CountDownLatch ent = entered.get(name), gate = gates.get(name);
-            if (ent != null) ent.countDown();
-            if (gate != null) {
-                try { gate.await(); }
-                catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new RuntimeException(e); }
-            }
-        }
-        byte[] jpeg = new byte[16]; jpeg[0] = (byte) 0xFF; jpeg[1] = (byte) 0xD8; jpeg[2] = (byte) 0xFF;
-        return new ByteArrayInputStream(jpeg);
+        String name = names.get(id);
+        opens.merge(name, 1, Integer::sum);
+        CountDownLatch ent = entered.get(name), gate = gates.get(name);
+        if (ent != null) ent.countDown();
+        try { if (gate != null) gate.await(); }
+        catch (InterruptedException e) { Thread.currentThread().interrupt(); throw new RuntimeException(e); }
+        return new ByteArrayInputStream(new byte[]{-1, (byte) 0xD8, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
     }
 }

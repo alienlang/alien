@@ -198,6 +198,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
     SwipeListener swipeListener() { return swipeListener; }
     RefreshListener refreshListener() { return refreshListener; }
     DismissModalListener dismissModalListener() { return dismissModalListener; }
+    long liveViewEpoch() { return liveViewEpoch; }
 
     private void checkUiThread() {
         if (Thread.currentThread() != uiThread) {

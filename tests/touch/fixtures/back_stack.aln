@@ -1,0 +1,31 @@
+;;; tests/touch/fixtures/back_stack.aln -- A tap opens a page, then an alert over it, then a sheet over both. Back
+;;; (EvNavPop) leaves as many of them as its depth says. Runs under every profile.
+
+(struct State (depth i64))
+
+;; Start with nothing presented.
+(def init () -> State (make-State 0))
+
+;; Open the next presentation, or keep those that a Back leaves.
+(def update ((s State) (ev Event))
+  (match ev
+    ((EvTap _ _ _ _ _ _ _ _) (cons (make-State (+ (State-depth s) 1)) nil))
+    ((EvNavPop _ _ _ depth _ _ _ _) (cons (make-State depth) nil))
+    (_ (cons s nil))))
+
+;; The text of one screen.
+(def screen (id label) (v-vstack id (default-style) (vec (v-text (+ id 1) (default-style) label))))
+
+;; Page 1, alert 2 over it and sheet 3 over both. The second argument of make-present is the kind.
+(def page () (make-present 1 1 "Page" (screen 10 "page")))
+(def alert () (make-present 2 3 "Alert" (screen 20 "alert")))
+(def sheet () (make-present 3 2 "Sheet" (screen 30 "sheet")))
+
+;; The root with its button, and the first `depth` presentations.
+(def view ((s State))
+  (let ((root (v-vstack 1 (default-style) (vec (v-button 2 (default-style) "Open" 1)))))
+    (case (State-depth s)
+      (0 root)
+      (1 (view-tree root (page)))
+      (2 (view-tree root (page) (alert)))
+      (t (view-tree root (page) (alert) (sheet))))))

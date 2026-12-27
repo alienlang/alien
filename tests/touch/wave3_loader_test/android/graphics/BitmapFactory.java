@@ -9,10 +9,13 @@ public class BitmapFactory {
     }
 
     public static volatile int srcSide = 64;
+    public static volatile Bitmap last;
+    public static volatile java.util.function.Consumer<String> hook = stage -> {}; /* may throw */
 
     public static Bitmap decodeByteArray(byte[] data, int offset, int length, Options opts) {
-        if (opts != null && opts.inJustDecodeBounds) { opts.outWidth = srcSide; opts.outHeight = srcSide; return null; }
-        int sample = (opts != null && opts.inSampleSize > 0) ? opts.inSampleSize : 1;
-        return new Bitmap(Math.max(1, srcSide / sample), Math.max(1, srcSide / sample));
+        if (opts.inJustDecodeBounds) { opts.outWidth = srcSide; opts.outHeight = srcSide; return null; }
+        hook.accept("decode");
+        int side = Math.max(1, srcSide / Math.max(1, opts.inSampleSize));
+        return last = new Bitmap(side, side);
     }
 }

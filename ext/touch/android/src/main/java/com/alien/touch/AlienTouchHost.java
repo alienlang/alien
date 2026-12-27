@@ -598,9 +598,11 @@ public final class AlienTouchHost implements AutoCloseable {
         return status;
     }
 
+    /** Only the legacy profile accepts a node or a handler in this record. */
     public int sendDismissModal(long nodeId, long handlerId, int resultingDepth, long originViewEpoch) {
-        return sendEvent(AmProtocol.EV_DISMISS_MODAL, nodeId, handlerId, originViewEpoch, resultingDepth, 0L, 0L, 0L,
-            0L, null);
+        boolean legacy = reconciler.getProfile() == AmProtocol.PROFILE_LEGACY_V1;
+        return sendEvent(AmProtocol.EV_DISMISS_MODAL, legacy ? nodeId : 0L, legacy ? handlerId : 0L,
+            originViewEpoch, resultingDepth, 0L, 0L, 0L, 0L, null);
     }
 
     public byte[] readEffectsRaw()                  { checkOwnerAndOpen(); return AlienJniBridge.nativeReadEffects(handle); }
