@@ -10,7 +10,7 @@
   (import adm_test_ffi :as tf)
   (import adm_abi :only (abi-const abi-get abi-set! abi-size))
   (export cell-new cell-free cell-alive cell-lock cell-unlock cell-get cell-put! cell-add! cell-await cell-swap-when! cell-wait-change
-          cell-wait-5s threads-start threads-stop serve job-start job-finish service-start watch!)
+          cell-notify cell-wait-5s threads-start threads-stop serve job-start job-finish service-start watch!)
 
   (extern-c c-mu-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
   (extern-c c-mu-free "pthread_mutex_destroy" ((m c-ptr)) -> i32)
@@ -47,8 +47,11 @@
   ;; Takes the mutex, for a step that spans several words.
   (def cell-lock ((c int)) -> i64 !ffi (c-lock c))
 
+  ;; Wakes the waiters after changing a word while holding the mutex.
+  (def cell-notify ((c int)) -> i64 !ffi (c-cv-all (ffi-ptr-add c 64)))
+
   ;; Releases the mutex and wakes every waiter, whose word may have changed.
-  (def cell-unlock ((c int)) -> i64 !ffi (c-cv-all (ffi-ptr-add c 64)) (c-unlock c))
+  (def cell-unlock ((c int)) -> i64 !ffi (cell-notify c) (c-unlock c))
 
   ;; Word i of cell c.
   (def cell-get ((c int) (i i64)) -> int !ffi (c-lock c) (let ((v (ffi-read-u64 c (at-word i)))) (c-unlock c) v))

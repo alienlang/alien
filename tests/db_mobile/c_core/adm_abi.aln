@@ -28,6 +28,8 @@
       ("AdmSlotHeader" 24 ("generation" 0 8) ("dur_mode" 8 1) ("dur_class" 9 1) ("heap_budget" 16 8))
       ("AdmEdClass" 944 ("state" 0 4) ("has_destroying" 21 1) ("evidence_of_use" 856 1))
       ("AdmConfig" 32 ("root_dir" 0 8) ("container_dir" 8 8) ("process_budget_bytes" 16 8) ("max_open_slots" 24 4) ("reserved" 28 4))
+      ("AdmEngineOps" 48 ("lib_init" 0 8) ("thread_detach" 8 8) ("lib_shutdown" 16 8) ("last_error" 24 8) ("profile_level" 32 8)
+       ("serve_loop" 40 8))
       ("AdmSealKeyConfig" 64 ("db_id" 0 8) ("db_id_len" 8 8) ("dek_atrest" 16 8) ("dek_atrest_len" 24 8) ("group_id" 32 8)
        ("dek_sync" 40 8) ("dek_sync_len" 48 8) ("min_generation" 56 8))
       ("AdmOpenOpts" 24 ("require_writable" 0 4) ("mmap_override" 4 4) ("open_defs_mv" 8 8) ("open_defs_mv_len" 16 8))
