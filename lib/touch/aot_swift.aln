@@ -57,13 +57,14 @@
       (cons st1 nm)))
   ;; Intern string literal s in module string pool via O(1) map lookup.
   (def- intern-str ((st SwSt) (s str)) -> (pair SwSt i64)
-    (let* ((sp (swst-strs st)) (imap (swstrpool-index sp)))
-      (if (has imap s) (cons st (get imap s))
+    (let* ((sp (swst-strs st)) (imap (swstrpool-index sp)) (existing (map-get imap s)))
+      (if (null existing)
         (let* ((idx (swstrpool-count sp))
-               (sp1 (make-swstrpool (cons s (swstrpool-items sp)) (put imap s idx) (fx+ idx 1)))
+               (sp1 (make-swstrpool (cons s (swstrpool-items sp)) (map-put imap s idx) (fx+ idx 1)))
                (st1 (make-swst (swst-lines st) (swst-indent st) (swst-next-tmp st)
                                sp1 (swst-cur-params st) (swst-rt st))))
-          (cons st1 idx)))))
+          (cons st1 idx))
+        (cons st existing))))
   ;; Look up lexical variable name in env association list.
   (def- env-get ((env (list (pair str str))) (nm str)) -> (? str)
     (cond ((null env) nil) ((equal (car (car env)) nm) (cdr (car env))) (t (env-get (cdr env) nm))))
@@ -431,10 +432,10 @@
         -> (map i64 str)
     (if (null tds) acc
       (let* ((td (car tds)) (pr (nc/alloc-unique-name-m (nc/to-pascal-ident (fe/mirtypedef-name td)) used)))
-        (alloc-swift-tnames (cdr tds) (cdr pr) (put acc (fe/mirtypedef-type-idx td) (car pr))))))
+        (alloc-swift-tnames (cdr tds) (cdr pr) (map-put acc (fe/mirtypedef-type-idx td) (car pr))))))
   ;; Look up allocated Swift model type name by MIR type-idx in O(1).
   (def- lookup-swift-tname ((tnames (map i64 str)) (idx i64)) -> str
-    (let ((v (get tnames idx))) (if (null v) (cat "Type_" (str idx)) v)))
+    (let ((v (map-get tnames idx))) (if (null v) (cat "Type_" (str idx)) v)))
   ;; Emit Swift type name for a MirType inside <AppName>Models.
   (def- swift-model-ty ((ty fe/MirType) (app-name str) (tnames (map i64 str))) -> str
     (match ty ((fe/MTNil) "Swift.Void") ((fe/MTBool) "Swift.Bool") ((fe/MTI59) "Swift.Int64")
@@ -484,7 +485,7 @@
                (if (fe/mirtypedef-is-adt td)
                  (let ((cs (emit-swift-cases (fe/mirtypedef-ctors td) app-name tnames sw-kw nil)))
                    (cat "  public indirect enum " tnm ": @unchecked Swift.Sendable {\n" (join-strs cs "\n") "\n  }"))
-                 (let* ((is-cyc (has cyclic tidx)) (kw (if is-cyc "public final class " "public struct "))
+                 (let* ((is-cyc (map-has cyclic tidx)) (kw (if is-cyc "public final class " "public struct "))
                         (fps (alloc-swift-fields (fe/mirtypedef-fields td) app-name tnames sw-kw nil))
                         (flns (emit-swift-field-decls fps nil)) (ipms (emit-swift-init-params fps nil))
                         (iasg (emit-swift-init-assigns fps nil))
