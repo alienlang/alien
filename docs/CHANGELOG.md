@@ -271,6 +271,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   bounds-checked RPC per 64 rows. In the scheduler simulation calibrated to 4x A100 runs, C=32 ITL p99 falls from
   107.7 to at most 68 ms (70B) and from 109.9 to at most 68 ms (235B); live GPU confirmation is pending.
 - **Windows CI and installer readiness:** Multi-target CI now has a native Windows x64 job. It links stock COFF programs with `link.exe` and `lld-link`, runs them, calls an Alien library from C and tests `install.ps1` under Windows PowerShell 5.1 and PowerShell 7. The installer, still disabled, now survives stale lock files, briefly locked files, .NET Framework before 4.7.2 and failed cleanup or `PATH` updates. The [promotion checklist](designs/compiler/release-distribution.md#windows-promotion-checklist) lists what remains before Windows packages ship.
+- **Win64 ACR sockets:** Servers keep accepting after an idle stretch: a zero-byte read of an open listener now returns
+  `""` as on Linux instead of nil. `acr-tcp-listen-reuseport` and its IPv6 form exist on Windows and bind exclusively, so
+  a second listener on the port returns nil. A listener whose events fail for good now ends its accept loop, and an
+  HTTP or HTTPS server whose acceptors ended early stops at once instead of after 3 s. New live tests cover stale and
+  wrong-kind handles, expired waiters, shared receivers, packet limits, DNS replies and leaked slots.
 - Extended the benchmark chart refresh to the AlienFS, AlienHAL, AlienBoot, AlienKey Vault, and Desktop light/dark pairs, the adaptive Web and OS charts, and legacy single-mode cards. Aligned the ML Mobile renderer and documented the shared palette without changing benchmark data.
 - **Paired Zstandard literals in the workspace runner:** **1.116x** over the previous workspace and
   **1.057x** over C `libzstd` on `zstd-1-binary`, at **`0 B/iter`** of warm allocation. The runner now

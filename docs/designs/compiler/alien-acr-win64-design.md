@@ -711,7 +711,11 @@ verify no growth in sockets, callbacks or table slots.
   address-in-use and access-denied conflicts as bind failures. Windows may
   refuse listener restart while an accepted connection remains active. In
   wave 5 test rebind before and after that connection closes; never silently
-  weaken exclusivity. Clear `IPV6_V6ONLY` for IPv6 TCP listeners, outgoing
+  weaken exclusivity. Windows has no safe `SO_REUSEPORT`: the reuseport
+  listeners bind exclusively too, so a group gets one listener and every
+  further one fails with nil. A zero-byte stream read reports whether any
+  handle is open, which accept loops use on idle listeners.
+  Clear `IPV6_V6ONLY` for IPv6 TCP listeners, outgoing
   connects and UDP binds. Test a mapped IPv4 destination. Wildcard `::`
   accepts IPv4-mapped peers; retain the documented mapped address formatting.
   Fail setup if required options fail.
@@ -815,6 +819,19 @@ not a second scheduler. Require negative controls to fail. Any later proof must
    selected writer, reader and acceptor with a sibling queued and no new edge.
    Inject stale tokens after reuse and delayed borrows at close. Detect any
    stale delivery, timer starvation, leaked registration or hang.
+   - Wine 11.22 has two defects that can hang the 140-client case. The usual one
+     loses a new socket while older ones are torn down: `TpSetWait` closes a
+     duplicated handle that its wait thread may still use, a socket call reuses
+     the value for its own wait, and the wait thread consumes it. That call or the
+     next one then fails with error 6 or 10038 and its client never connects. More
+     rarely, a failed nonblocking `accept` does not re-enable `FD_ACCEPT`, and the
+     listener goes deaf. Plain C programs show both. Neither is worked around
+     here: Winsock documents the opposite for `accept`. Treat a lost connect or
+     accept there as inconclusive, not as a pass.
+   - Wine 11.22 also reports a short nonblocking `send` as complete and queues the
+     rest inside the process, so a process that closes the socket and exits can
+     lose up to one write. The half-close case ends with a one-byte write, which
+     cannot be short and is accepted only once that queue is empty.
    - Test candidate public gates together: aliases, runtime spellings, actual
      argv, notes, constant programs, direct success and rejects. Rebuild the
      Windows hosts and extend the relocated package check in `release.yml`.

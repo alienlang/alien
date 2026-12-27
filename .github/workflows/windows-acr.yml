@@ -132,13 +132,13 @@ jobs:
           $lines = @(Get-Content -LiteralPath live.log)
           $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
           "### $env:OPT, $env:LINKER", '', '```text', $notes, '```' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # Require all 51 live cases to pass with 0 failures (allowing 50 only when the runner itself
+          # Require all 54 live cases to pass with 0 failures (allowing 53 only when the runner itself
           # lacks active CET shadow stacks and prints the exact fiber-abi/strict-cet skip notice).
           $cetSkipped = ($lines -contains '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine')
-          $ok51 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 51 passed, 0 failed').Count -gt 0
-          $ok50 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 50 passed, 0 failed').Count -gt 0)
-          if ($code -ne 0 -or (-not $ok51 -and -not $ok50)) {
-            throw "Live suite failed with status $code (expected 51 passed, 0 failed, or 50 with strict-cet hardware skip)"
+          $ok54 = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 54 passed, 0 failed').Count -gt 0
+          $ok53 = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 53 passed, 0 failed').Count -gt 0)
+          if ($code -ne 0 -or (-not $ok54 -and -not $ok53)) {
+            throw "Live suite failed with status $code (expected 54 passed, 0 failed, or 53 with strict-cet hardware skip)"
           }
       - name: Keep child output after a failure
         if: failure()

@@ -404,9 +404,9 @@
          (if end (wal-closesocket s) (wal-sleep 1))
          (await-peer proc deadline ls (if end -2 s) ready buf (at got 0) (at got 2)))))))
 
-;; Bytes that the half-close case must deliver after the FIN: a marker and 256 equal blocks.
+;; Bytes that the half-close case must deliver after the FIN: a marker, 256 equal blocks and a final point.
 (def- peer-bytes () -> str
-  (cat "after-fin:" (repeat-to (repeat-to "backpressure-0123456789-abcdefghijklm" 65536) 16777216)))
+  (cat "after-fin:" (repeat-to (repeat-to "backpressure-0123456789-abcdefghijklm" 65536) 16777216) "."))
 
 ;; Largest working set so far of a running child in KiB, or 0 when Windows does not say.
 (def- child-peak ((proc i64)) -> i64 !ffi
@@ -706,7 +706,8 @@
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
          (one-dirty (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0))) (nil-ok "PASS win64_dirty_cancel: mode=nil\n")
          (files-ok "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok\n")
-         (net-ok "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200\n"))
+         (net-ok "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200\n")
+         (edges-ok "PASS win64_winsock_reactor: mode=edges shared=1600 accept-kills=100 queries=200\n"))
     (list
       (plain "fiber-abi/w1" abi '("run") (sched 1 1 64 0) 60000 abi-ok)
       (plain "fiber-abi/w1-seed" abi '("run") (sched 1 1 64 20817) 60000 abi-ok)
@@ -759,8 +760,13 @@
       (plain "winsock/loopback-w1" net '("loopback") (sched 1 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w2" net '("loopback") (sched 2 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w8-budget1" net '("loopback") (sched 8 1 64 0) 90000 net-ok)
+      (plain "winsock/edges-w1" net '("edges") (sched 1 0 0 0) 90000 edges-ok)
+      (plain "winsock/edges-w8-budget1" net '("edges") (sched 8 1 64 0) 90000 edges-ok)
+      ;; Without the injected errors this mode must fail, or it would prove nothing about them.
+      (make-LiveCase "winsock/faults-normal-build" net '("faults") (sched 1 0 0 0) 90000 1 ""
+        "LispError: win64_winsock_reactor FAIL: packet after two resets: 4 bytes from 127.0.0.1\n*" 'plain 0)
       (make-LiveCase "winsock/half-close" net '("half-close" "@port") (sched 2 0 0 0) 60000 0
-        "PASS win64_winsock_reactor: mode=half-close sent=16777226\n" "" 'peer 0))))
+        "PASS win64_winsock_reactor: mode=half-close sent=16777227\n" "" 'peer 0))))
 
 ;; Wave 3: portable suites that build for Windows unchanged. Timings are numbers, everything else is exact.
 (def- shared-cases () -> (list LiveCase)
