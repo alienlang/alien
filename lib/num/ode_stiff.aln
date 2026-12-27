@@ -15,6 +15,7 @@
   (import result :as res)
   (import num.ode_core :as oc)
   (import num.linalg :as la)
+  (import num.linalg_core :as lc)
 
   ;; Largest system size for the dense Jacobian (n * n within the dense matrix element cap).
   (def stiff-max-dim () -> i64 4096)
@@ -592,23 +593,31 @@
       ((f64= (f64-vec-ref ud (fx* i step)) 0.0) nil)
       (t (pivots-ok-p ud (fx+ i 1) n step))))
 
+  ;; Fresh M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t).
+  (def- damped-matrix ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> !f64-vec
+    (add-diag (f64-vec-scale jm (if sub-p (f64* -0.5 h) -1.0)) (if sub-p 1.0 (f64/ 1.0 (f64* h 0.5))) 0 n (fx+ n 1)))
+
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t) for tiny systems (n <= 4) without num.linalg.
   (def- factor-small ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
-    (let (((mv !f64-vec) (if sub-p
-                           (add-diag (f64-vec-scale jm (f64* -0.5 h)) 1.0 0 n (fx+ n 1))
-                           (add-diag (f64-vec-scale jm -1.0) (f64/ 1.0 (f64* h 0.5)) 0 n (fx+ n 1)))))
+    (let (((mv !f64-vec) (damped-matrix jm h n sub-p)))
       (if (vec-fin? mv (fx* n n)) (small-lu mv (iota (i64-vec-make n 0) 0 n) 0 n) (res/None))))
 
   ;; Factors M = I / (h/2) - J (sub-p nil) or scaled M_s = I - (h/2) * J (sub-p t, for subnormal |h| < 1e-300).
   (def- factor ((jm f64-vec) (h f64) (n i64) (sub-p bool)) -> (res/Option Lu)
     (if (fx<= n 4)
       (factor-small jm h n sub-p)
-      (let (((mv !f64-vec) (if sub-p
-                             (add-diag (f64-vec-scale jm (f64* -0.5 h)) 1.0 0 n (fx+ n 1))
-                             (add-diag (f64-vec-scale jm -1.0) (f64/ 1.0 (f64* h 0.5)) 0 n (fx+ n 1)))))
-        (if (not (vec-fin? mv (fx* n n)))
-          (res/None)
-          (match (la/mat-new n n mv)
+      (let (((mv !f64-vec) (damped-matrix jm h n sub-p)))
+        (cond
+          ((not (vec-fin? mv (fx* n n))) (res/None))
+          ;; The kernel la/lu runs for n <= 16, keeping L and U packed in the one buffer it factors in place.
+          ((fx<= n 16)
+           (match (lc/lu-small-factor mv (iota (i64-vec-make n 0) 0 n) 1 0 n)
+             ((res/Err _e) (res/None))
+             ((res/Ok tup)
+              (let ((d (at tup 0)))
+                (if (and (pivots-ok-p d 0 n (fx+ n 1)) (vec-fin? d (fx* n n))) (res/Some (vec d d (at tup 1))) (res/None))))))
+          (t
+           (match (la/mat-new n n mv)
             ((res/Err _e) (res/None))
             ((res/Ok mat)
              (match (la/lu mat)
@@ -618,32 +627,36 @@
                       (ud (la/matrix-data (la/lufactor-u lu))))
                   (if (and (pivots-ok-p ud 0 n (fx+ n 1)) (vec-fin? ld (fx* n n)) (vec-fin? ud (fx* n n)))
                     (res/Some (vec ld ud (la/lufactor-piv lu)))
-                    (res/None)))))))))))
+                    (res/None))))))))))))
 
-  ;; Inner forward-substitution row dot acc - sum_{j < i} L[row + j] * z[j] (ascending j for #505 BCE).
-  (def- lu-fwd-row ((ld f64-vec) (z &f64-vec) (row i64) (j i64) (i i64) (acc f64)) -> f64
-    (if (fx>= j i) acc
-      (lu-fwd-row ld z row (fx+ j 1) i (f64- acc (f64* (f64-vec-ref ld (fx+ row j)) (f64-vec-ref z j))))))
+  ;; acc - sum_{j in [j, end)} a[row + j] * x[j] in ascending j.
+  (def- lu-row-sub ((a f64-vec) (x &f64-vec) (row i64) (j i64) (end i64) (acc f64)) -> f64
+    (if (fx>= j end) acc
+      (lu-row-sub a x row (fx+ j 1) end (f64- acc (f64* (f64-vec-ref a (fx+ row j)) (f64-vec-ref x j))))))
 
-  ;; Forward substitution with unit lower factor L on permuted b into fresh z.
-  (def- lu-fwd ((ld f64-vec) (piv i64-vec) (b f64-vec) (z !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) z
-      (let* ((bi (f64-vec-ref b (i64-vec-ref piv i)))
-             (zi (lu-fwd-row ld z (fx* i n) 0 i bi)))
-        (lu-fwd ld piv b (f64-vec-set z i zi) (fx+ i 1) n))))
+  ;; Forward substitution with unit lower factor L on permuted b into fresh z: lane i is b[piv[i]] - sum_{j < i} L[i, j] *
+  ;; z[j], with acc the partial sum and row = i * n. Short rows are summed inside this loop, so they pay no calls; rows
+  ;; with more than 4 lanes left go to the unrolled row loop.
+  (def- lu-fwd ((ld f64-vec) (piv i64-vec) (b f64-vec) (z !f64-vec) (i i64) (row i64) (j i64) (n i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx< (fx+ j 4) i) (let ((acc1 (lu-row-sub ld z row j i acc))) (lu-fwd ld piv b z i row i n acc1)))
+      ((fx< j i)
+       (let ((acc1 (f64- acc (f64* (f64-vec-ref ld (fx+ row j)) (f64-vec-ref z j)))))
+         (lu-fwd ld piv b z i row (fx+ j 1) n acc1)))
+      (t (let ((i1 (fx+ i 1)) ((z1 !f64-vec) (f64-vec-set z i acc)))
+           (if (fx>= i1 n) z1 (lu-fwd ld piv b z1 i1 (fx+ row n) 0 n (f64-vec-ref b (i64-vec-ref piv i1))))))))
 
-  ;; Inner back-substitution row dot acc - sum_{j = i+1..n-1} U[row + j] * x[j] (ascending j for #505 BCE).
-  (def- lu-bwd-row ((ud f64-vec) (x &f64-vec) (row i64) (j i64) (n i64) (acc f64)) -> f64
-    (if (fx>= j n) acc
-      (lu-bwd-row ud x row (fx+ j 1) n (f64- acc (f64* (f64-vec-ref ud (fx+ row j)) (f64-vec-ref x j))))))
-
-  ;; Back substitution with upper factor U in place over z (ascending k = 0..n-1 with i = top - k).
-  (def- lu-bwd ((ud f64-vec) (x !f64-vec) (k i64) (top i64) (n i64)) -> f64-vec
-    (if (fx>= k n) x
-      (let* ((i (fx- top k)) (row (fx* i n))
-             (acc (lu-bwd-row ud x row (fx+ i 1) n (f64-vec-ref x i)))
-             (xi (f64/ acc (f64-vec-ref ud (fx+ row i)))))
-        (lu-bwd ud (f64-vec-set x i xi) (fx+ k 1) top n))))
+  ;; Back substitution with upper factor U in place over x: lane i is (x[i] - sum_{j > i} U[i, j] * x[j]) / U[i, i], with
+  ;; the same short and long row split.
+  (def- lu-bwd ((ud f64-vec) (x !f64-vec) (i i64) (row i64) (j i64) (n i64) (acc f64)) -> f64-vec
+    (cond
+      ((fx< (fx+ j 4) n) (let ((acc1 (lu-row-sub ud x row j n acc))) (lu-bwd ud x i row n n acc1)))
+      ((fx< j n)
+       (let ((acc1 (f64- acc (f64* (f64-vec-ref ud (fx+ row j)) (f64-vec-ref x j)))))
+         (lu-bwd ud x i row (fx+ j 1) n acc1)))
+      (t (let (((x1 !f64-vec) (f64-vec-set x i (f64/ acc (f64-vec-ref ud (fx+ row i))))))
+           (if (fx<= i 0) x1
+             (let* ((i1 (fx- i 1)) (xi (f64-vec-ref x1 i1))) (lu-bwd ud x1 i1 (fx- row n) i n xi)))))))
 
   ;; Zero-division 0.9 * err^(-1/3) on [2^-9, 8.0] (max 2.14 ULP) via degree-7 Estrin Chebyshev + 1 Halley step,
   ;; delegating outliers to (f64/ 0.9 (ros-cbrt err)). Shared by generic ros-gen-step and define-rosenbrock-jac-2d.
@@ -769,7 +782,10 @@
   (def- lu-apply-ni ((lu Lu) (b f64-vec) (n i64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
       (lu-apply-ni lu b n tag)
-      (lu-bwd (at lu 1) (lu-fwd (at lu 0) (at lu 2) b (f64-vec-make n 0.0) 0 n) 0 (fx- n 1) n)))
+      (let* ((piv (at lu 2)) (l (fx- n 1))
+             ((z !f64-vec) (lu-fwd (at lu 0) piv b (f64-vec-make n 0.0) 0 0 0 n (f64-vec-ref b (i64-vec-ref piv 0))))
+             (zl (f64-vec-ref z l)))
+        (lu-bwd (at lu 1) z l (fx* l n) n n zl))))
 
   ;; Fused error-norm sum of squares on k4 against y and yn with zero scale-vector allocation.
   (def- err-sq-vec ((e f64-vec) (y f64-vec) (yn f64-vec) (rtol f64) (atol f64) (i i64) (n i64) (acc f64)) -> f64

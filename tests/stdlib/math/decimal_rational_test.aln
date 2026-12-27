@@ -631,7 +631,61 @@
                   (equal (qshow (q/rat-from-dec (q/rat-limits-default) (dx "1E-20000"))) "ERR"))
              "boundary digit limit, reduced result"))))
 
+;; Unwraps a matrix Result (a failed operation gives the 1x1 zero matrix, which no expected value equals).
+(def- mx ((x (r/Result qm/RatMat str))) -> qm/RatMat
+  (match x ((r/Ok v) v)
+    ((r/Err _e) (match (qm/rat-mat-from-rows (qm/mat-limits-default) (list (list (q/rat-zero)))) ((r/Ok z) z) ((r/Err e) (error e))))))
+
+;; A rational matrix from rows of literals split on '|'.
+(def- mrows ((rows (list str)) (acc (list (list q/Rat)))) -> qm/RatMat
+  (if (null rows) (mx (qm/rat-mat-from-rows (qm/mat-limits-default) (reverse acc)))
+    (mrows (cdr rows) (cons (mrow (split-bar (car rows) 0 0 nil) nil) acc))))
+(def- mrow ((xs (list str)) (acc (list q/Rat))) -> (list q/Rat)
+  (if (null xs) (reverse acc) (mrow (cdr xs) (cons (qx (car xs)) acc))))
+
+;; m * 2^e exactly equals the rational read from its f64, and converting back gives the same bits.
+(def- f64-exact? ((x f64) (want q/Rat)) -> bool
+  (match (q/rat-from-f64 x) ((r/Ok v) (and (q/rat-eq v want) (= (rat-f64-bits v) (f64->bits x)))) ((r/Err _e) nil)))
+
+;; Integer-scaled elimination (inverse, solve, RREF, rank) on fractional, signed, permuted and rank-deficient matrices, and
+;; the exact f64 conversions around the 2^53 fast path and the subnormal range.
+(def- rat-elim-and-f64-checks ((fails (list str))) -> (list str)
+  (let* ((ml (qm/mat-limits-default))
+         (a (mrows (list "0|-1/2|3|5/7" "-2/3|4|-1/9|0" "1/5|0|0|-7/11" "8|-3/4|1/13|2") nil))
+         (inv (mx (qm/rat-mat-inv ml a)))
+         (id4 (mx (qm/rat-mat-identity ml 4)))
+         ;; Row 3 = row 1 - 2 * row 2, column 1 is zero, and the first pivot needs a swap.
+         (d (mrows (list "0|0|1/2|-3|4" "0|-2/3|0|1/4|-1" "0|4/3|1/2|-7/2|6") nil))
+         (rr (qm/rat-mat-rref ml d))
+         (rhs (mrow (split-bar "1|-1/2|0|3/8" 0 0 nil) nil)))
+    (->> fails
+      (check (and (qm/rat-mat-eq (mx (qm/rat-mat-mul ml a inv)) id4) (qm/rat-mat-eq (mx (qm/rat-mat-mul ml inv a)) id4))
+             "elimination inverse is two-sided")
+      (check (match (qm/rat-mat-solve ml a rhs)
+               ((r/Ok x) (match (qm/rat-mat-vec a x) ((r/Ok b) (qm/rat-vec-eq b rhs)) ((r/Err _e) nil)))
+               ((r/Err _e) nil)) "elimination solve satisfies a x = b")
+      (check (match rr
+               ((r/Ok p) (and (equal (cdr p) (list 1 2))
+                              (qm/rat-mat-eq (car p) (mrows (list "0|1|0|-3/8|3/2" "0|0|1|-6|8" "0|0|0|0|0") nil))))
+               ((r/Err _e) nil)) "elimination rref of a rank-deficient matrix")
+      (check (and (match (qm/rat-mat-rank ml d) ((r/Ok k) (fx= k 2)) ((r/Err _e) nil))
+                  (match (qm/rat-mat-rank ml a) ((r/Ok k) (fx= k 4)) ((r/Err _e) nil))
+                  (match (qm/rat-mat-inv ml (mrows (list "1/2|1/3" "-3/2|-1") nil)) ((r/Ok _v) nil) ((r/Err e) (equal e "rational: singular matrix"))))
+             "elimination rank and singular inverse")
+      (check (and (f64-exact? 0.1 (qx "3602879701896397/36028797018963968")) (f64-exact? -0.75 (qx "-3/4"))
+                  (f64-exact? 6755399441055744.0 (qx "6755399441055744")) (f64-exact? (f64* -3.0 1.0715086071862673e301) (q/rat-from-int (* -3 (pow2-fast 1000)))))
+             "f64 exact values")
+      (check (and (= (rat-f64-bits (match (q/rat-from-f64 (bits->f64 1)) ((r/Ok v) v) ((r/Err _e) (q/rat-zero)))) 1)
+                  (= (rat-f64-bits (match (q/rat-from-f64 (bits->f64 4503599627370495)) ((r/Ok v) v) ((r/Err _e) (q/rat-zero)))) 4503599627370495)
+                  (= (rat-f64-bits (match (q/rat-from-f64 (bits->f64 9218868437227405311)) ((r/Ok v) v) ((r/Err _e) (q/rat-zero)))) 9218868437227405311))
+             "f64 subnormal and largest round trips")
+      ;; 2^53 + 1 is the first integer an f64 cannot hold: the quotient path takes over there and ties to even.
+      (check (and (= (rat-f64-bits (qx "9007199254740992")) (f64->bits 9007199254740992.0)) (= (rat-f64-bits (qx "9007199254740993")) (f64->bits 9007199254740992.0))
+                  (= (rat-f64-bits (qx "-9007199254740995")) (f64->bits -9007199254740996.0)) (= (rat-f64-bits (qx "1/9007199254740993")) (f64->bits 1.1102230246251564e-16))
+                  (= (rat-f64-bits (qx "1/3")) (f64->bits 0.3333333333333333)))
+             "f64 conversion around 2^53"))))
+
 ;; Runs every deterministic + hostile check; returns DECIMAL_RATIONAL_OK or failure list.
 (def main () -> str
-  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks))))
+  (let ((fails (->> nil (kat-loop (dec-kat)) (dec-props 19 0 30) (dec-limits-and-hostile) (dec-narrow-checks) (dec-exponent-checks) (retained-regress-checks) (rat-checks) (rat-boundary-checks) (rat-elim-and-f64-checks))))
     (if (null fails) "DECIMAL_RATIONAL_OK ALL_TESTS_PASSED" (cat "DECIMAL_RATIONAL_FAIL: " (car fails)))))

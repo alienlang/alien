@@ -249,15 +249,18 @@
   (def rat-digits ((n int)) -> i64 (dc/ndigits (iabs n)))
 
   ;; The exact decimal digit count of |n| without rendering it: 330 digits are peeled per division, so the cost
-  ;; is O(len(n)^2 / 330) word operations instead of the quadratic decimal conversion.
-  (def idigits ((n int)) -> i64 (idigits-loop (iabs n) 0))
+  ;; is O(len(n)^2 / 330) word operations instead of the quadratic decimal conversion. Fixnums take one table probe.
+  (def idigits ((n int)) -> i64
+    (let ((x (iabs n))) (if (fixnump x) (dc/ndigits x) (idigits-loop x 0))))
 
   ;; Peels 10^330 until n fits the table search.
   (def- idigits-loop ((n int) (acc i64)) -> i64
     (if (< n (dc/pow10 330)) (fx+ acc (dc/ndigits n)) (idigits-loop (/ n (dc/pow10 330)) (fx+ acc 330))))
 
-  ;; True when |n| has more than mx digits; stops peeling once mx is passed, so the cost is bounded by mx.
-  (def idigits-over ((n int) (mx i64)) -> bool (digits-over-loop (iabs n) mx))
+  ;; True when |n| has more than mx digits; stops peeling once mx is passed, so the cost is bounded by mx. A fixnum has at
+  ;; most 19 digits, so any larger limit is met without counting them.
+  (def idigits-over ((n int) (mx i64)) -> bool
+    (if (and (fixnump n) (fx>= mx 19)) nil (digits-over-loop (iabs n) mx)))
 
   ;; Peels 10^330 while the budget lasts.
   (def- digits-over-loop ((n int) (mx i64)) -> bool
@@ -491,9 +494,9 @@
   ;; IEEE-754 conversion
   ;; ---------------------------------------------------------------------------
 
-  ;; 2^k by squaring.
+  ;; 2^k by squaring (one shift while it fits a fixnum).
   (def- pow2 ((k i64)) -> int
-    (if (fx= k 0) 1 (let* ((h (pow2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
+    (if (fx<= k 59) (fxshl 1 k) (let* ((h (pow2 (fxshr k 1))) (sq (* h h))) (if (fx= (fxand k 1) 1) (* sq 2) sq))))
 
   ;; The bit length of n >= 0 (tail-recursive, O(1) stack on Wasm32 and native).
   (def- nbits ((n int)) -> i64
@@ -505,22 +508,23 @@
       (let ((x (ix n))) (if (fx= x 0) acc (fx+ acc (fx- 64 (i64-clz x)))))
       (nbits-loop (/ n 1152921504606846976) (fx+ acc 60))))
 
-  ;; Splits a positive finite f64 into (m . e) with x = m * 2^e and m an integer below 2^53.
-  (def- f64-split ((x f64) (e i64)) -> (pair int i64)
-    (cond
-      ((not (f64< x 9007199254740992.0)) (f64-split (f64* x 0.5) (fx+ e 1)))
-      (t (let ((q (ix (f64->int x))))
-           (if (f64= x (f64 q)) (cons q e) (f64-split (f64* x 2.0) (fx- e 1)))))))
+  ;; Narrows a masked u64 below 2^60 to i64 without boxing.
+  (defmacro u64->fx (v) `(let ((x# ,v)) (if (fixnump x#) x# 0)))
 
-  ;; The exact value of a finite f64 (Python Fraction(float)); Err for infinities and NaN.
+  ;; The exact value of a finite f64 (Python Fraction(float)); Err for infinities and NaN. The significand is reduced to
+  ;; an odd integer first, so num and den are coprime without a gcd.
   (def rat-from-f64 ((x f64)) -> (r/Result Rat str)
     (cond
       ((not (f64= x x)) (r/Err "rational: ValueError: cannot convert NaN to a Rat"))
       ((not (f64= (f64- x x) 0.0)) (r/Err "rational: OverflowError: cannot convert Infinity to a Rat"))
       ((f64= x 0.0) (r/Ok (make-rat 0 1)))
-      (t (let* ((neg (f64< x 0.0)) (me (f64-split (if neg (f64- 0.0 x) x) 0)) (m (car me)) (e (cdr me))
-                (sm (if neg (- 0 m) m)))
-           (r/Ok (if (fx>= e 0) (make-rat (* sm (pow2 e)) 1) (canon sm (pow2 (fx- 0 e)))))))))
+      (t (let* ((bits (f64->bits x))
+                (be (u64->fx (u64-and (u64-shr bits (u64 52)) (u64 2047))))
+                (mant (u64->fx (u64-and bits (u64 4503599627370495))))
+                (m0 (if (fx= be 0) mant (fx+ mant 4503599627370496)))
+                (tz (i64-ctz m0)) (m (fxshr m0 tz)) (sm (if (f64< x 0.0) (fx- 0 m) m))
+                (e (fx+ (if (fx= be 0) -1074 (fx- be 1075)) tz)))
+           (r/Ok (if (fx>= e 0) (make-rat (* sm (pow2 e)) 1) (make-rat sm (pow2 (fx- 0 e)))))))))
 
   ;; x * 2^k for an f64 holding an integer below 2^54, applied in steps that stay exact.
   (def- ldexp ((x f64) (k i64)) -> f64
@@ -554,14 +558,16 @@
 
   ;; The correctly rounded f64 nearest a (Python float(Fraction)); Err when it overflows. Values certainly beyond
   ;; the f64 range (by digit counts, before any power of two is built) overflow or flush to a signed zero, and a
-  ;; negative value that underflows keeps its sign (-0.0), as in Python.
+  ;; negative value that underflows keeps its sign (-0.0), as in Python. When both parts are exact f64 integers one
+  ;; IEEE division is already the correctly rounded quotient.
   (def rat-to-f64 ((a Rat)) -> (r/Result f64 str)
-    (let* ((n (rat-num a)) (an (iabs n)) (neg (< n 0)))
-      (if (= n 0) (r/Ok 0.0)
-        (let ((dd (fx- (idigits an) (idigits (rat-den a)))))
+    (let* ((n (rat-num a)) (d (rat-den a)) (an (iabs n)) (neg (< n 0)))
+      (if (and (fixnump n) (fixnump d) (fx<= n 9007199254740992) (fx>= n -9007199254740992) (fx<= d 9007199254740992))
+        (r/Ok (f64/ (f64 n) (f64 d)))
+        (let ((dd (fx- (idigits an) (idigits d))))
           (cond ((fx> dd 310) (r/Err "rational: OverflowError: too large for an f64"))
                 ((fx< dd -326) (r/Ok (if neg (f64* -1.0 0.0) 0.0)))
-                (t (match (quot-f64 an (rat-den a)) ((r/Ok v) (r/Ok (if neg (f64* -1.0 v) v))) ((r/Err e) (r/Err e)))))))))
+                (t (match (quot-f64 an d) ((r/Ok v) (r/Ok (if neg (f64* -1.0 v) v))) ((r/Err e) (r/Err e)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Decimal interop

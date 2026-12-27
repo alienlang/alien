@@ -181,6 +181,45 @@
          (res/none-p (lin/cholesky-step m2 v2 i2 nan))
          (res/none-p (lin/cholesky-step (f64-vec-make 0 0.0) (f64-vec-make 0 0.0) (i32-vec-make 0 0) 0.0)))))
 
+;; Plain left-to-right strided dot from 0.0: the summation order every blocked kernel must reproduce bit for bit.
+(def- ref-dot ((a f64-vec) (b f64-vec) (ia i64) (ib i64) (sa i64) (sb i64) (k i64) (acc f64)) -> f64
+  (if (fx<= k 0) acc
+    (ref-dot a b (fx+ ia sa) (fx+ ib sb) sa sb (fx- k 1) (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib))))))
+
+;; Deterministic lanes spanning about 1e-6 .. 1e6 with signs, so a reordered sum changes low bits.
+(def- fill-mix ((v !f64-vec) (i i64) (n i64) (s i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+           (m (f64- (f64/ (f64 (fxshr s1 4)) 67108864.0) 1.0))
+           (x (case (fxand (fxshr s1 9) 3) (0 (f64* m 1.0e6)) (1 (f64* m 1.0e-6)) (else m))))
+      (fill-mix (f64-vec-set v i x) (fx+ i 1) n s1))))
+
+;; Every J^T*J entry (both triangles) and J^T*r lane against the plain column dot.
+(def- normal-lanes-ok? ((j f64-vec) (r f64-vec) (g f64-vec) (h f64-vec) (n i64) (m i64) (a i64) (b i64)) -> bool
+  (cond
+    ((fx>= a n) t)
+    ((fx>= b n)
+     (and (u64= (f64->bits (f64-vec-ref g a)) (f64->bits (ref-dot j r a 0 n 1 m 0.0))) (normal-lanes-ok? j r g h n m (fx+ a 1) 0)))
+    (t (and (u64= (f64->bits (f64-vec-ref h (fx+ (fx* a n) b))) (f64->bits (ref-dot j j a b n n m 0.0)))
+            (normal-lanes-ok? j r g h n m a (fx+ b 1))))))
+
+;; -g^T*p - 0.5*||J*p||^2 with rows added in order.
+(def- ref-image ((j f64-vec) (p f64-vec) (i i64) (n i64) (m i64) (acc f64)) -> f64
+  (if (fx>= i m) acc (let ((v (ref-dot j p (fx* i n) 0 1 1 n 0.0))) (ref-image j p (fx+ i 1) n m (f64+ acc (f64* v v))))))
+
+;; Blocked normal-equation kernels over every width up to 13 (n = 4 has its own pairwise kernels) and up to 40 rows.
+(def- nlsq-block-parity? ((n i64) (m i64)) -> bool
+  (cond
+    ((fx> n 13) t)
+    ((fx= n 4) (nlsq-block-parity? 5 0))
+    ((fx> m 40) (nlsq-block-parity? (fx+ n 1) 0))
+    (t (let* ((j (fill-mix (f64-vec-make (fx* n m) 0.0) 0 (fx* n m) (fx+ (fx* 977 n) m))) (r (fill-mix (f64-vec-make m 0.0) 0 m (fx+ 5 n)))
+              (p (fill-mix (f64-vec-make n 0.0) 0 n (fx+ 91 m))) (g (lin/normal-gradient j r n m)) (h (lin/normal-hessian j n m)))
+         (and (normal-lanes-ok? j r g h n m 0 0)
+              (u64= (f64->bits (lin/predicted-decrease j p g m n))
+                    (f64->bits (f64- (f64- 0.0 (ref-dot p g 0 0 1 1 n 0.0)) (f64* 0.5 (ref-image j p 0 n m 0.0)))))
+              (nlsq-block-parity? n (if (fx< m 12) (fx+ m 1) (fx+ m 7))))))))
+
 ;; Absolute difference helper for differential AD checks.
 (def- abs-d ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
 
@@ -698,7 +737,7 @@
 
 ;; The runner times this entire call and a library raise or hang fails the suite.
 (def main () -> str
-  (if (and (boundary-check) (control-check) (nlsq-deep-stack-check) (nlsq-linear-guard-check)
+  (if (and (boundary-check) (control-check) (nlsq-deep-stack-check) (nlsq-linear-guard-check) (nlsq-block-parity? 1 0)
            (hyper-u-trig-exp-edge-check) (ad-hessian-u-parity-check)
            (fuzz 54000 12345 (ad/ad-limits) (lm/nlsq-options)))
     "autodiff: 54000 randomized edge checks, 0 raises ALL_TESTS_PASSED"
