@@ -547,7 +547,10 @@
          "int64_t (*const g_p26)(int64_t, int64_t, int64_t, int64_t, uint64_t *) = adm_sp_s_reg_stat;\n"
          "int64_t (*const g_p27)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record;\n"
          "int64_t (*const g_p28)(uint32_t *, const uint8_t *, const uint8_t *, int64_t) = adm_sp_s_fault;\n"
-         "int64_t (*const g_p29)(uint8_t *, int64_t, int64_t) = adm_sp_s_handle_state;\n"))
+         "int64_t (*const g_p29)(uint8_t *, int64_t, int64_t) = adm_sp_s_handle_state;\n"
+         "int64_t (*const g_p30)(int64_t, int64_t, int64_t, int64_t, uint64_t *, uint8_t *, int64_t) = adm_sp_s_read_bound;\n"
+         "int64_t (*const g_p31)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t) = adm_sp_s_man_stat;\n"
+         "int64_t (*const g_p32)(int64_t, int64_t, int64_t, int64_t) = adm_sp_s_record_decoder;\n"))
 
   ;; Check (1): the uncommented adm_sp_s_* lines of adm_leaf_s.h equal the emitted ones and redeclare under strict C11.
   (def check-header-parity ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
@@ -564,8 +567,8 @@
            (rc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)
                                   "-fsyntax-only" tu) "")))
       (cond
-        ((not (fx= (len protos) 30))
-         (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 30 adm_sp_s_* prototypes, got "
+        ((not (fx= (len protos) 33))
+         (progn (print-err (cat "[FAIL] posix_leaf_s header: expected 33 adm_sp_s_* prototypes, got "
                                 (str (len protos))))
                 1))
         ((not same)
@@ -575,7 +578,7 @@
                 1))
         ((not (fx= (at rc 0) 0)) (progn (print-err (cat "[FAIL] posix_leaf_s header C11 redeclaration: " (at rc 2))) 1))
         (t (progn (print (cat "[PASS] posix_leaf_s --emit-header verbatim in adm_leaf_s.h (4 commented-out forms "
-                              "rejected); strict C11 redeclaration of all 30"))
+                              "rejected); strict C11 redeclaration of all 33"))
                   0)))))
 
   ;; Build srcs (driver .c + objects) under ASan/UBSan and then plain -O1 -g under Valgrind; tag names the binaries.

@@ -1,7 +1,4 @@
-/* AlienDB Mobile POSIX S1-S10 storage adapter (storage design sections 3-6, 11).
- * See docs/designs/db/alien-db-mobile-storage-design.md.
- * Keep platform flags, syscalls and locks here. The freestanding store leaves validate observations, order the
- * edition protocols and file operations, and own the cache slots, manifest pins and quarantine decisions. */
+/* AlienDB Mobile POSIX storage adapter. See docs/designs/db/alien-db-mobile-storage-design.md. */
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -407,26 +404,24 @@ static AdmStatus inproc_lock_op(AdmStore *store, const char *enc_name, int64_t m
 
 typedef enum ReadState { READ_ABSENT = 0, READ_OK = 1, READ_UNREADABLE = 2 } ReadState;
 
-/* Only a nonempty short probe wins without stat. Markers (size NULL) also probe one byte past a full read. */
+enum { READ_SHORT_PROBE = -1, READ_EXACT = 1 };
+_Static_assert(sizeof(size_t) == sizeof(uint64_t), "bounded-read output ABI");
+
 static AdmStatus read_bounded(int fd, uint8_t *buf, size_t cap, uint64_t max, uint64_t *size, size_t *got) {
     int err = 0;
     size_t n = 0, more = 0;
     int rc = cap >= 64 && max >= cap ? pread_all(fd, buf, cap, 0, &n, &err) : 0;
     if (rc < 0) return errno_status(18, err);
-    if (rc && n && size) *size = n;
-    if (!rc || !n) {
-        struct stat st;
-        uint8_t extra;
-        if (fstat(fd, &st)) return ADM_ERR_IO;
-        rc = (int)adm_sp_s_read_stat(!size, S_ISREG(st.st_mode), st.st_size, max, cap);
-        if (size && rc != ADM_ERR_CORRUPT) *size = st.st_size;
-        if (rc < 0) return (AdmStatus)rc;
-        if (size) return *size && pread_all(fd, buf, *size, 0, got, NULL) < 0 ? ADM_ERR_IO : ADM_OK;
-        if (rc == 1) n = cap + 1;
-        else if ((rc = pread_all(fd, buf, cap, 0, &n, NULL)) == 0)
-            rc = pread_all(fd, &extra, 1, cap, &more, NULL);
-        if (rc < 0) return ADM_ERR_IO;
-    }
+    if (rc && n) return adm_sp_s_read_bound(READ_SHORT_PROBE, n, 0, 0, size, (uint8_t *)got, sizeof(*got));
+    struct stat st;
+    if (fstat(fd, &st)) return ADM_ERR_IO;
+    int plan = adm_sp_s_read_bound(S_ISREG(st.st_mode), st.st_size, max, cap, size, (uint8_t *)got, sizeof(*got));
+    if (plan <= 0) return (AdmStatus)plan;
+    if (plan == READ_EXACT) return pread_all(fd, buf, *size, 0, got, NULL) < 0 ? ADM_ERR_IO : ADM_OK;
+    uint8_t extra;
+    rc = pread_all(fd, buf, cap, 0, &n, NULL);
+    if (rc == 0) rc = pread_all(fd, &extra, 1, cap, &more, NULL);
+    if (rc < 0) return ADM_ERR_IO;
     if (got) *got = n + more;
     return ADM_OK;
 }
@@ -579,23 +574,20 @@ static int ed_scan_visit(const uint8_t *nm, size_t n, void *ctx) {
 typedef struct EdManPref { /* fd, m: index k = manifest.<k>; m and the plan bits: see adm_sp_s_man_plan */
     int fd[2], idx_sfd;
     int64_t m[2][5], plan;
-    struct stat st; /* scratch of open_manifest_pref_fd */
 } EdManPref;
+_Static_assert(sizeof(((EdManPref *)0)->m[0]) == 40, "manifest plan row ABI");
 
-/* Open manifest.<k> into p for open classification (O_RDWR when writable open requested, falling back to O_RDONLY). */
 static void open_manifest_pref_fd(int ed_fd, int k, bool want_rw, EdManPref *p) {
     const char *name = k ? "manifest.1" : "manifest.0";
     int fd = want_rw ? open_nf(ed_fd, name, O_RDWR | O_NONBLOCK) : -1;
     p->m[k][0] = (fd >= 0) ? 5 : 1;
     if (fd < 0 && (!want_rw || errno == EACCES || errno == EROFS)) fd = open_ro_nf(ed_fd, name);
-    if (fd < 0) p->m[k][0] = (errno == ENOENT) ? 2 : 0;
     p->fd[k] = fd;
-    if (fd < 0 || fstat(fd, &p->st) != 0) return;
-    p->m[k][0] |= S_ISREG(p->st.st_mode) ? 24 : 8;
-    p->m[k][1] = (int64_t)p->st.st_size;
-    p->m[k][2] = (int64_t)p->st.st_nlink;
-    p->m[k][3] = (int64_t)p->st.st_mtim.tv_sec;
-    p->m[k][4] = (int64_t)p->st.st_mtim.tv_nsec;
+    struct stat st;
+    if (fd < 0) p->m[k][0] = (errno == ENOENT) ? 2 : 0;
+    else if (fstat(fd, &st) == 0)
+        adm_sp_s_man_stat((uint8_t *)p->m[k], sizeof(p->m[k]), S_ISREG(st.st_mode),
+                          st.st_size, st.st_nlink, st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
 }
 
 /* Prefetch the manifests seen by the scan (scan bits sm 5, 6) and the lazy-v2 segment into p and h. */
@@ -632,16 +624,17 @@ static void ed_prefetch_manifest_and_seg(int ed_fd, uint32_t sm, bool want_rw_ma
     if (sfd >= 0 && sfd != p->idx_sfd) close(sfd);
 }
 
-/* Read the guessed winner whole and the other header, fetching its tail only if the guess was wrong. */
+/* Read the guessed winner whole and the other header, fetching its tail only if the guess was wrong.
+ * Return the speculative record kind (5 or 6), or -1 to retry on the slow path. */
 static int fast_slot(const EdManPref *p, uint8_t *pay) {
     int win = (p->plan & 2) != 0, oth = p->fd[1 - win];
     uint8_t hdr[32];
     if (pread_all(p->fd[win], pay, ADM_ADMN_SLOT_BYTES, 0, NULL, NULL) ||
         (oth >= 0 && pread_all(oth, hdr, 32, 0, NULL, NULL))) return -1;
     int64_t dec = adm_s_admn_fast_pair_decide(pay, 32, hdr, oth >= 0 ? 32 : 0, oth >= 0);
-    if (dec <= 0) return dec < 0 ? -1 : win;
+    if (dec <= 0) return dec < 0 ? -1 : 5 + win;
     memcpy(pay, hdr, 32);
-    return pread_all(oth, pay + 32, ADM_ADMN_SLOT_BYTES - 32, 32, NULL, NULL) ? -1 : 1 - win;
+    return pread_all(oth, pay + 32, ADM_ADMN_SLOT_BYTES - 32, 32, NULL, NULL) ? -1 : 6 - win;
 }
 
 /* The first five names follow the record leaf's kind order. A speculative read never taints the slow retry. */
@@ -652,19 +645,18 @@ static bool inspect_record(AdmStore *s, int fd, const char *enc, AdmEdClass *ed,
     uint8_t *b = slot ? slot + ADM_SLOT_FRAME_HEAD : buf;
     size_t n = slot ? ADM_ADMN_SLOT_BYTES : sizeof(buf);
     ReadState rs = k >= 3 && !slot ? READ_UNREADABLE : p ? READ_OK : read_file_bounded(s, fd, ed_files[k], b, n, &n);
-    if (p && slot) k = 3 + fast_slot(p, b);
-    if (p && k < 3) rs = READ_ABSENT; /* No winner: discard the speculative buffer and retry both. */
+    if (p) k = slot ? fast_slot(p, b) : -1;
+    int dec = adm_sp_s_record_decoder(k, rs, n, slot != NULL);
     AdmStatus rc = ADM_ERR_CORRUPT;
-    if (rs == READ_OK && (slot ? n == ADM_ADMN_SLOT_BYTES : n <= sizeof(buf))) {
-        if (!k) rc = adm_admd_decode(b, n, ed->ed_id, enc, &ed->destroy_rec);
-        else if (k == 1) rc = adm_admk_decode(b, n, ed->ed_id, enc, &ed->created_rec);
-        else if (k == 2) rc = adm_admt_decode(b, n, ed->ed_id, enc, &ed->stable_rec);
-        else rc = adm_admn_slot_header(b, n, k == 3 ? &ed->slot0_hdr : &ed->slot1_hdr);
-    }
-    int plan = adm_sp_s_record((uint8_t *)ed, sizeof(*ed), p ? k + 2 : k, rs, n, rc == ADM_OK);
+    if (dec == 0) rc = adm_admd_decode(b, n, ed->ed_id, enc, &ed->destroy_rec);
+    else if (dec == 1) rc = adm_admk_decode(b, n, ed->ed_id, enc, &ed->created_rec);
+    else if (dec == 2) rc = adm_admt_decode(b, n, ed->ed_id, enc, &ed->stable_rec);
+    else if (dec >= 3) rc = adm_admn_slot_header(b, n, dec == 3 ? &ed->slot0_hdr : &ed->slot1_hdr);
+    int plan = adm_sp_s_record((uint8_t *)ed, sizeof(*ed), k, rs, n, rc == ADM_OK);
     if (slot && h && plan) {
-        *(k == 3 ? &h->cached_m0 : &h->cached_m1) = slot;
-        *(k == 3 ? &h->cached_m0_len : &h->cached_m1_len) = n;
+        bool first = k == 3 || k == 5;
+        *(first ? &h->cached_m0 : &h->cached_m1) = slot;
+        *(first ? &h->cached_m0_len : &h->cached_m1_len) = n;
     } else adm_store_release_slot_buf(s, slot);
     return plan == 1;
 }
@@ -702,10 +694,7 @@ static void ed_identity(int fd, AdmEdClass *ed) {
     ed->ed_ino = ed->ed_stat_valid ? (uint64_t)st.st_ino : 0;
 }
 
-/* Classify ed_dir into out. With h (open path), one getdents64 scan puts the open products (engine listing, lazy-v2
- * premmap, pinned manifest fds, cached manifest slots) into the product-free h (handle_drop_products releases them) and
- * the entries seen into *saw: bit 0 .destroying, 1 .created, 2 .stable, 3 .write-failed, 4 vec_staging, 5 manifest.0,
- * 6 manifest.1, 7 log-1.adml (every bit when there was no scan: probe on disk). */
+/* With h, one scan fills its empty open caches and the entries-seen mask (see adm_sp_s_scan). */
 static AdmStatus classify_edition_internal(AdmStore *store, int name_fd, const char *enc_name, const char *ed_dir,
                                            AdmEdClass *out, int *out_ed_fd, bool hint_lazy_v2, bool want_rw_man,
                                            AdmStoreHandle *h, uint32_t *saw) {

@@ -137,6 +137,9 @@ int64_t adm_sp_s_read_stat(int64_t marker, int64_t reg, int64_t sz, int64_t max,
 int64_t adm_sp_s_vec_stat(int64_t op, int64_t kind, int64_t sz, int64_t arg);
 int64_t adm_sp_s_reg_stat(int64_t site, int64_t kind, int64_t links, int64_t sz, uint64_t *out);
 int64_t adm_sp_s_record(uint8_t *ed_base, int64_t ed_len, int64_t k, int64_t rs, int64_t n, int64_t ok);
+int64_t adm_sp_s_read_bound(int64_t reg, int64_t sz, int64_t max, int64_t cap, uint64_t *size, uint8_t *got_base, int64_t got_len);
+int64_t adm_sp_s_man_stat(uint8_t *row_base, int64_t row_len, int64_t reg, int64_t sz, int64_t links, int64_t secs, int64_t nsecs);
+int64_t adm_sp_s_record_decoder(int64_t k, int64_t rs, int64_t n, int64_t slot);
 int64_t adm_s_root_dir_plan(const uint8_t *root_base, int64_t root_len, const uint8_t *cont_base, int64_t cont_len, int64_t *out);
 int64_t adm_s_core_policy(int64_t mode, const int64_t *vals, int64_t *out);
 int64_t adm_s_boot_id_op(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t mode, int64_t flag);

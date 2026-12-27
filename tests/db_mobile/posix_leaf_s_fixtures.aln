@@ -1318,7 +1318,7 @@
           (vec "a bare vec leaf opens /" "(pv[0] == 0) ? \".\" : \"/\"" "\"/\"" "461")
           (vec "a nested vec parent opens the whole path" "strndup(path, (size_t)pv[1])" "strdup(path)" "462")
           (vec "a missing ledger starts at 0" "off, h->active_log_seq, w[5], 1)" "off, h->active_log_seq, 0, 1)" "323")
-          (vec "a CORRUPT read reports the file size" "if (size && rc != ADM_ERR_CORRUPT) *size = st.st_size;"
-               "if (size) *size = st.st_size;" "481")
+          (vec "a CORRUPT read reports the file size" "if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)"
+               "if (plan == ADM_ERR_CORRUPT && size) *size = st.st_size;\n    if (plan <= 0) return (AdmStatus)plan;\n    if (plan == READ_EXACT)" "481")
           (vec "a trap under adm_crc32c goes unnoticed" "adm_crc32c(lhdr, 96u)"
                "adm_crc32c((q_crc_trap = 1, lhdr), 96u)" "484"))))

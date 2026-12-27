@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- AlienDB Mobile now uses verified Typed Alien-S to admit bounded reads, publish their sizes, and route
+  manifest and edition records to their codecs. The POSIX adapter still issues the reads and owns the
+  descriptors. Differential tests compare 10,304 cases with the prior C decisions and catch 21 planted
+  faults across the leaves and adapter.
+
 - The mobile media C boundary moves allocation records, lifecycle effects and diagnostics into Typed Alien-S.
   The C wrapper shrinks from 321 to 308 lines, with 13,654 parity cases and 26 detected mutants.
 
