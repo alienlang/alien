@@ -11,7 +11,8 @@
 ;;;   3. Exact direct (import ...) verification for every lib/os/net_*.aln module (Section 2.3).
 ;;;   4. Negative forbidden-import fixtures (os.net_l2l3, os.net_mock, os.net_flow_exec in T2 host)
 ;;;      and --caps none purity rejection fixtures (!exec sys-exec, !net node-connect).
-;;;   5. CRYPTO_HITS = 0 audit (git diff/status + no crypto primitive definitions in lib/os/net_*)
+;;;   5. CRYPTO_HITS = 0 audit (no commit since origin/main, nor the working tree, edits both lib/os/net* and
+;;;      crypto-owned files + no crypto primitive definitions in lib/os/net*_mods/)
 ;;;      and live examples/alien_os/net/net_t2_host.aln typecheck + ACR build/run.
 ;;;   6. os.net_client application boundary check (recursive closure = {os.net_abi, os.net_client, result}).
 ;;; Usage: tests/os/net/run_os_net_modularity_test.aln [--update-fixtures]
@@ -670,24 +671,147 @@
         (reverse (if (fx< i (len s0)) (cons (sub s0 i (len s0)) acc) acc))
         (split-nul-loop s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
 
-;; Extract file paths from `git status --porcelain -z` entries, keeping both endpoints of renames.
+;; True iff `git status --porcelain` entry e is a rename or copy in either the index or the worktree column.
+(def- git-rename-entry-p ((e str)) -> bool
+  (let ((x (byte e 0)) (y (byte e 1)))
+    (or (fx= x 82) (fx= x 67) (fx= y 82) (fx= y 67))))
+
+;; Extract file paths from `git status --porcelain -z` entries, keeping both endpoints of renames and copies.
 (def- git-status-paths ((fs (list str)) (acc (list str))) -> (list str)
   (cond
     ((null fs) (reverse acc))
     ((fx< (len (car fs)) 4) (git-status-paths (cdr fs) acc))
-    ((and (or (s/starts-with (car fs) "R") (s/starts-with (car fs) "C")) (not (null (cdr fs))))
+    ((and (git-rename-entry-p (car fs)) (not (null (cdr fs))))
      (git-status-paths (cdr (cdr fs)) (cons (car (cdr fs)) (cons (sub (car fs) 3 (len (car fs))) acc))))
     (t (git-status-paths (cdr fs) (cons (sub (car fs) 3 (len (car fs))) acc)))))
 
-;; Collect all paths changed since merge-base with origin/main (committed + working tree).
-(def- git-changed-paths ((git str) (root str)) -> (vec any) !exec
-  (let ((base (sh/exec-cmd (list git "-C" root "merge-base" "origin/main" "HEAD") "")))
-    (if (not (fx= (at base 0) 0))
-      (vec nil nil)
-      (let ((d1 (sh/exec-cmd (list git "-C" root "diff" "--name-only" "--no-renames" "-z" (s/trim (at base 1)) "HEAD") ""))
-            (d2 (sh/exec-cmd (list git "-C" root "status" "--porcelain" "-z" "--no-renames" "--untracked-files=all") "")))
-        (vec (and (fx= (at d1 0) 0) (fx= (at d2 0) 0))
-             (append (split-nul-loop (at d1 1) 0 nil) (git-status-paths (split-nul-loop (at d2 1) 0 nil) nil)))))))
+;; True iff tok is a `--name-status` status: one or more of A, D, M, T, U (one letter per parent for a merge).
+(def- name-status-p ((tok str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len tok)) (fx> i 0))
+    ((fx< (bytes-find-byte "ADMTU" 0 (byte tok i)) 0) nil)
+    (t (name-status-p tok (fx+ i 1)))))
+
+;; Group `git diff-tree --stdin --always --name-status -z` tokens into one (sha . paths) unit per commit of shas.
+;; Returns (ok units). A path always follows its status, so a file named like a commit id is never read as a header.
+(def- commit-units ((toks (list str)) (shas (list str)) (sha str) (paths (list str))
+                    (acc (list (pair str (list str))))) -> (tuple bool (list (pair str (list str))))
+  (let ((done (if (equal sha "") acc (cons (cons sha paths) acc))))
+    (cond
+      ((null toks) (vec (null shas) (reverse done)))
+      ((and (not (null shas)) (equal (car toks) (car shas))) (commit-units (cdr toks) (cdr shas) (car toks) nil done))
+      ((or (equal sha "") (null (cdr toks)) (not (name-status-p (car toks) 0))) (vec nil nil))
+      (t (commit-units (cdr (cdr toks)) shas sha (cons (car (cdr toks)) paths) acc)))))
+
+;; Run git on the repository at root with stdin text in: (exit-code stdout stderr).
+(def- git-run ((git str) (root str) (args (list str)) (in str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list git "-C" root) args) in))
+
+;; Find the merge-base of HEAD and the full ref refs/remotes/origin/main, which a local branch cannot shadow.
+;; Returns ("ok" sha), ("none" "") if the ref or a common ancestor is absent, or ("error" "") for a bad ref or HEAD.
+(def- git-audit-base ((git str) (root str)) -> (tuple str str) !exec
+  (let ((om (git-run git root (list "rev-parse" "--verify" "--quiet" "refs/remotes/origin/main^{commit}") "")))
+    (if (fx= (at om 0) 0)
+      (let ((mb (git-run git root (list "merge-base" (s/trim (at om 1)) "HEAD") "")))
+        (cond
+          ((fx= (at mb 0) 0) (vec "ok" (s/trim (at mb 1))))
+          ((fx= (at mb 0) 1) (vec "none" ""))
+          (t (vec "error" ""))))
+      ;; rev-parse also exits 1 for a corrupt ref; for-each-ref is silent only when the ref is really absent.
+      (let ((ls (git-run git root (list "for-each-ref" "--format=%(refname)" "refs/remotes/origin/main") ""))
+            (hd (git-run git root (list "rev-parse" "--verify" "--quiet" "HEAD^{commit}") "")))
+        (if (and (fx= (at ls 0) 0) (equal (cat (at ls 1) (at ls 2)) "") (fx= (at hd 0) 0))
+          (vec "none" "")
+          (vec "error" ""))))))
+
+;; List one unit per commit in base..HEAD: (ok units). For a merge, -c lists only paths that differ from every
+;; parent, so a merge is flagged when those paths mix lib/os/net* and crypto-owned files.
+(def- git-commit-units ((git str) (root str) (base str)) -> (tuple bool (list (pair str (list str)))) !exec
+  (let* ((revs (git-run git root (list "rev-list" (cat base "..HEAD")) ""))
+         (d (git-run git root (list "diff-tree" "--stdin" "--always" "--root" "-r" "-c" "--name-status" "--no-renames" "-z")
+                     (at revs 1))))
+    (if (and (fx= (at revs 0) 0) (fx= (at d 0) 0))
+      (commit-units (split-nul-loop (at d 1) 0 nil) (s/split-lines (at revs 1)) "" nil nil)
+      (vec nil nil))))
+
+;; Change units to audit: one per commit since the merge-base, then the uncommitted working tree.
+;; Status: "ok", "tree" (no merge-base, working tree only), "skip" (not a git repository) or "error".
+(def- git-change-units ((git str) (root str)) -> (tuple str (list (pair str (list str)))) !exec
+  (if (not (fx= (at (git-run git root (list "rev-parse" "--git-dir") "") 0) 0))
+    (vec "skip" nil)
+    (let* ((base (git-audit-base git root))
+           (cs (if (equal (at base 0) "ok") (git-commit-units git root (at base 1)) (vec (equal (at base 0) "none") nil)))
+           ;; --no-renames lists both ends of a rename as separate entries, and a copy as its destination.
+           ;; git-rename-entry-p stays as a safeguard in case git still prints a rename or copy entry.
+           (st (git-run git root (list "status" "--porcelain" "-z" "--no-renames" "--untracked-files=all") "")))
+      (if (and (at cs 0) (fx= (at st 0) 0))
+        (vec (if (equal (at base 0) "ok") "ok" "tree")
+             (append (at cs 1) (list (cons "working tree" (git-status-paths (split-nul-loop (at st 1) 0 nil) nil)))))
+        (vec "error" nil)))))
+
+;; True iff any path in ps is an AlienNet source: lib/os/net*, which today is the lib/os/net*_mods/ directories.
+(def- touches-os-net-p ((ps (list str))) -> bool
+  (cond
+    ((null ps) nil)
+    ((s/starts-with (car ps) "lib/os/net") t)
+    (t (touches-os-net-p (cdr ps)))))
+
+;; Keep units that edit AlienNet and crypto-owned files together, reduced to their crypto-owned paths.
+(def- mixed-crypto-units ((us (list (pair str (list str)))) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (if (null us)
+    (reverse acc)
+    (let ((hits (if (touches-os-net-p (cdr (car us))) (filter-crypto-hits (cdr (car us)) nil) nil)))
+      (mixed-crypto-units (cdr us) (if (null hits) acc (cons (cons (car (car us)) hits) acc))))))
+
+;; Print each mixed unit and return the distinct crypto-owned paths across all of them.
+(def- report-crypto-hits ((us (list (pair str (list str)))) (acc (list str))) -> (list str) !io
+  (if (null us)
+    acc
+    (progn
+      (print-err (cat "[CRYPTO_HITS] " (car (car us)) " edits lib/os/net* and: " (s/join-nonempty (cdr (car us)) " ")))
+      (report-crypto-hits (cdr us) (union-str acc (cdr (car us)))))))
+
+;; Audit commits and the working tree for mixed AlienNet and crypto-owned edits.
+(def- check-crypto-hits ((root str)) -> (list (pair str bool)) (!io !fs-ro !exec)
+  (let* ((g0 (sh/which "git"))
+         (r (if (null g0) (vec "skip" nil) (git-change-units g0 root))))
+    (cond
+      ((equal (at r 0) "skip")
+       (progn (print "[SKIP] CRYPTO_HITS git audit: git or a git repository not found") nil))
+      ((equal (at r 0) "error") (list (ck "CRYPTO_HITS = 0: git error while listing the changed paths" nil)))
+      (t (let ((hits (report-crypto-hits (mixed-crypto-units (at r 1) nil) nil)))
+           (if (equal (at r 0) "tree")
+             (print "[SKIP] CRYPTO_HITS commit audit: origin/main or a merge-base not found, working tree only")
+             nil)
+           (print (cat "CRYPTO_HITS=" (str (length hits))))
+           (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))))))))
+
+;; Pure self-test of the CRYPTO_HITS unit parser and per-unit scoping.
+(def- check-crypto-units () -> (list (pair str bool))
+  (let* ((net "lib/os/net_mods/net_core.aln")
+         (lean "bench/verify/crypto/Foo.lean")
+         (split (list (cons "c1" (list lean)) (cons "c2" (list net)) (cons "working tree" (list "lib/crypto.aln"))))
+         (mixed (list (cons "c1" (list net lean)) (cons "c2" (list "lib/crypto.aln" "lib/os/net_x.aln")))))
+    (list
+      (ck "crypto units: separate crypto and AlienNet units do not mix" (null (mixed-crypto-units split nil)))
+      (ck "crypto units: a unit editing both reports its crypto paths"
+          (equal (mixed-crypto-units mixed nil) (list (cons "c1" (list lean)) (cons "c2" (list "lib/crypto.aln")))))
+      (ck "crypto units: diff-tree tokens group by commit, keeping empty commits and spaces"
+          (equal (commit-units (list "c1" "M" "a b" "c2" "c3" "MM" net) (list "c1" "c2" "c3") "" nil nil)
+                 (vec t (list (cons "c1" (list "a b")) (cons "c2" nil) (cons "c3" (list net))))))
+      (ck "crypto units: a path equal to the next commit id stays a path of its own commit"
+          (equal (commit-units (list "c1" "M" lean "A" "c2" "M" net "c2") (list "c1" "c2") "" nil nil)
+                 (vec t (list (cons "c1" (list net "c2" lean)) (cons "c2" nil)))))
+      (ck "crypto units: a missing commit or an entry before any header is an error"
+          (not (or (at (commit-units (list "c1" "M" net) (list "c1" "c2") "" nil nil) 0)
+                   (at (commit-units (list "M" net "c1") (list "c1") "" nil nil) 0))))
+      (ck "crypto units: a missing path and an empty or unknown status are errors"
+          (not (or (at (commit-units (list "c1" "M") (list "c1") "" nil nil) 0)
+                   (at (commit-units (list "c1" "" net) (list "c1") "" nil nil) 0)
+                   (at (commit-units (list "c1" "Mx" net) (list "c1") "" nil nil) 0))))
+      (ck "crypto units: status entries keep both rename and copy endpoints in either column"
+          (equal (git-status-paths (list "R  n 1" "o 1" " R n2" "o2" "C  n3" "o3" " C n4" "o4" "MM m" "?? u v") nil)
+                 (list "n 1" "o 1" "n2" "o2" "n3" "o3" "n4" "o4" "m" "u v"))))))
 
 ;; True iff function name looks like a locally implemented cryptographic primitive.
 (def- crypto-prim-name-p ((nm str)) -> bool
@@ -721,14 +845,7 @@
 
 ;; Run Check 5: CRYPTO_HITS = 0 audit and live examples/alien_os/net/net_t2_host.aln check + ACR run.
 (def- run-check5-crypto-and-t2 ((root str) (alien-bin str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let* ((g0 (sh/which "git"))
-         (git-res (if (null g0) (vec nil nil) (git-changed-paths g0 root)))
-         (git-c
-          (if (not (at git-res 0))
-            (progn (print "[SKIP] CRYPTO_HITS git audit: git or origin/main not found") nil)
-            (let ((hits (filter-crypto-hits (at git-res 1) nil)))
-              (print (cat "CRYPTO_HITS=" (str (length hits))))
-              (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))))))
+  (let* ((git-c (append (check-crypto-units) (check-crypto-hits root)))
          (stems (collect-os-net-stems (mp/package-files (sh/path-join root "lib/os")) nil))
          (prim-hits (scan-os-net-no-crypto-defs root stems nil))
          (t2-file (sh/path-join root "examples/alien_os/net/net_t2_host.aln"))
