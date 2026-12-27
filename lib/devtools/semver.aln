@@ -642,16 +642,14 @@
       (if (and (fx>= ka 0) (fx>= kb 0))
         (let ((ta (fxshr ka 1)) (tb (fxshr kb 1)))
           (cond ((fx< ta tb) -1) ((fx> ta tb) 1) (t 0)))
-        (let ((ma (semver-major a)) (mb (semver-major b)))
-          (cond
-            ((fx< ma mb) -1)
-            ((fx> ma mb) 1)
-            (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
-                 (cond
-                   ((fx< mia mib) -1)
-                   ((fx> mia mib) 1)
-                   (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
-                        (cond ((fx< pa pb) -1) ((fx> pa pb) 1) (t 0))))))))))))
+        (cmp-tuple-slow a b))))
+
+  ;; Compares the first unequal component when at least one version has an unpacked tuple.
+  (def- cmp-tuple-slow ((a SemVer) (b SemVer)) -> i64
+    (let* ((ma (fx- (semver-major a) (semver-major b)))
+           (mi (if (fx= ma 0) (fx- (semver-minor a) (semver-minor b)) ma))
+           (d (if (fx= mi 0) (fx- (semver-patch a) (semver-patch b)) mi)))
+      (cond ((fx< d 0) -1) ((fx> d 0) 1) (t 0))))
 
   ;; Scans one validated pre-release identifier in s[i..n) until '.', '+', or EOF; returns (values end all-digits?).
   (def- scan-pre-span ((s str) (i i64) (n i64) (all-d bool)) -> (values i64 bool)
@@ -724,23 +722,14 @@
 
   ;; Slow-path SemVer precedence comparison for components >= 524288.
   (def- semver-cmp-slow ((a SemVer) (b SemVer)) -> i64
-    (let ((ma (semver-major a)) (mb (semver-major b)))
-      (cond
-        ((fx< ma mb) -1)
-        ((fx> ma mb) 1)
-        (t (let ((mia (semver-minor a)) (mib (semver-minor b)))
-             (cond
-               ((fx< mia mib) -1)
-               ((fx> mia mib) 1)
-               (t (let ((pa (semver-patch a)) (pb (semver-patch b)))
-                    (cond
-                      ((fx< pa pb) -1)
-                      ((fx> pa pb) 1)
-                      (t (let ((ha (has-pre? a)) (hb (has-pre? b)))
-                           (cond
-                             ((not ha) (if hb 1 0))
-                             ((not hb) -1)
-                             (t (cmp-pre-fallback a b (semver-pre-key a) (semver-pre-key b)))))))))))))))
+    (let ((c (cmp-tuple-slow a b)))
+      (if (not (fx= c 0))
+        c
+        (let ((pa (semver-pre-key a)) (pb (semver-pre-key b)))
+          (cond
+            ((fx= pa -1) (if (fx= pb -1) 0 1))
+            ((fx= pb -1) -1)
+            (t (cmp-pre-fallback a b pa pb)))))))
 
   ;; SemVer 2.0.0 precedence as -1, 0 or 1; 1-branch sign test + 60-bit pre-key + zero-alloc raw-tail comparison.
   (def semver-cmp ((a SemVer) (b SemVer)) -> i64
@@ -915,13 +904,15 @@
 
   ;; Raises a lower bound past pre-releases of a tuple no comparator admits.
   (def- norm-lo ((b Bound) (ms (list SemVer))) -> Bound
-    (let ((x (bound-v b)))
-      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Incl (release-of x)) b)))
+    (if (pre-bound? b)
+      (let ((x (bound-v b))) (if (mentioned? ms x) b (Incl (release-of x))))
+      b))
 
   ;; Lowers an upper bound below pre-releases of a tuple no comparator admits.
   (def- norm-hi ((b Bound) (ms (list SemVer))) -> Bound
-    (let ((x (bound-v b)))
-      (if (and (not (unb? b)) (has-pre? x) (not (mentioned? ms x))) (Excl (with-zero-pre x)) b)))
+    (if (pre-bound? b)
+      (let ((x (bound-v b))) (if (mentioned? ms x) b (Excl (with-zero-pre x))))
+      b))
 
   ;; Smallest release at or above a lower bound, nil past the top.
   (def- min-release ((lo Bound)) -> (? SemVer)
@@ -933,7 +924,7 @@
   ;; Exact emptiness check: the least admitted release, or the least admitted pre-release of a bound's tuple.
   (def- set-sat? ((s ReqSet)) -> bool
     (let ((r (min-release (reqset-lo s))))
-      (or (and (not (null r)) (set-match? s r))
+      (or (and (not (null r)) (hi-ok (reqset-hi s) r))
           (admits-pre? s (reqset-lo s))
           (admits-pre? s (reqset-hi s)))))
 
@@ -1236,25 +1227,29 @@
     (let ((g (first-release-above (reqset-hi a))) (r (min-release (reqset-lo b))))
       (or (null g) (null r) (fx<= (semver-cmp r g) 0))))
 
-  ;; Union of two touching release-only sets, kept free of pre-release tags.
+  ;; Union of two touching release-only sets whose bounds are already normalized.
   (def- merge-rel ((a ReqSet) (b ReqSet)) -> ReqSet
-    (make-reqset (norm-lo (reqset-lo a) nil)
-                 (norm-hi (if (fx>= (cmp-hi (reqset-hi a) (reqset-hi b)) 0) (reqset-hi a) (reqset-hi b)) nil)))
+    (let ((ah (reqset-hi a)) (bh (reqset-hi b)))
+      (if (fx>= (cmp-hi ah bh) 0) a (make-reqset (reqset-lo a) bh))))
 
-  ;; Merges each run of touching release-only sets in lower-bound order.
-  (def- merge-run ((xs (list ReqSet)) (acc (list ReqSet))) -> (list ReqSet)
-    (cond
-      ((null xs) (reverse acc))
-      ((and (pairp acc) (touching? (car acc) (car xs))) (merge-run (cdr xs) (cons (merge-rel (car acc) (car xs)) (cdr acc))))
-      (t (merge-run (cdr xs) (cons (car xs) acc)))))
+  ;; Canonicalizes the bounds of a release-only interval, reusing an untagged set.
+  (def- norm-rel ((s ReqSet)) -> ReqSet
+    (let ((lo (reqset-lo s)) (hi (reqset-hi s)))
+      (if (or (pre-bound? lo) (pre-bound? hi))
+        (make-reqset (norm-lo lo nil) (norm-hi hi nil))
+        s)))
 
-  ;; Release-only sets with pre-release tags removed (want-rel t), or the other sets unchanged (nil).
-  (def- split-rel ((xs (list ReqSet)) (want-rel bool) (acc (list ReqSet))) -> (list ReqSet)
-    (cond
-      ((null xs) (reverse acc))
-      ((not (eq (release-only? (car xs)) want-rel)) (split-rel (cdr xs) want-rel acc))
-      (want-rel (split-rel (cdr xs) want-rel (cons (make-reqset (norm-lo (reqset-lo (car xs)) nil) (norm-hi (reqset-hi (car xs)) nil)) acc)))
-      (t (split-rel (cdr xs) want-rel (cons (car xs) acc)))))
+  ;; Merges touching release-only intervals as they are classified, preserving order within both groups.
+  (def- split-rel ((xs (list ReqSet)) (rel (list ReqSet)) (pre (list ReqSet))) -> (list ReqSet)
+    (if (null xs)
+      (append (reverse rel) (reverse pre))
+      (let ((s (car xs)))
+        (if (release-only? s)
+          (let ((q (norm-rel s)))
+            (if (and (pairp rel) (touching? (car rel) q))
+              (split-rel (cdr xs) (cons (merge-rel (car rel) q) (cdr rel)) pre)
+              (split-rel (cdr xs) (cons q rel) pre)))
+          (split-rel (cdr xs) rel (cons s pre))))))
 
   ;; True when a bound of s carries a pre-release on x's tuple.
   (def- pre-tuple-in? ((s ReqSet) (x SemVer)) -> bool
@@ -1281,9 +1276,7 @@
 
   ;; Canonical union: sorted, touching release-only sets merged, covered sets dropped; idempotent.
   (def- norm-sets ((xs (list ReqSet))) -> (list ReqSet)
-    (let* ((sorted (sort-sets xs (length xs)))
-           (rel (merge-run (split-rel sorted t nil) nil))
-           (comb (append rel (split-rel sorted nil nil)))
+    (let* ((comb (split-rel (sort-sets xs (length xs)) nil nil))
            (all (sort-sets comb (length comb))))
       (drop-covered all 0 all nil)))
 

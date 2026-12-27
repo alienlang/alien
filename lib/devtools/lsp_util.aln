@@ -12,7 +12,7 @@
           utf8-enc split-lf str-member hex4 scan-digits uint-val jq-loop body-cap header-cap tchars-p ctl-in-p
           parse-clen charset-ok-p glued-clen find-clen clen-at-p ctype-at-p hskip-clen hskip-line-hcl cr-trim-end
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
-          mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
+          mod-name-loop dot-split delim-end delim-info unescape unescape-at comment-end docblock first-line json-line between dir-of
           safe-caps safe-abs-dir-p splice-bounded completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
           cand-add cands-locals enc-name json-max-depth rev-onto span-pos-step span-poss qual-name-p fn-kind-p
           EditRope er-from-str er-to-str er-pos-to-offset er-splice
@@ -85,13 +85,19 @@
   (def- hex2 ((pre str) (b i64)) -> str
     (cat pre (_cu/hex-char (fxshr b 4)) (_cu/hex-char (fxand b 15))))
 
-  ;; Carry-free 8B u64 SWAR scan returning the end of the ASCII (< 0x80) run in s[i..lim) (caller ensures lim <= len s).
-  (def- ascii-run-end ((s str) (i i64) (lim i64)) -> i64
+  ;; End of the ASCII run in s[i..end). Bound the SIMD scan to at most twice the requested span.
+  (def- ascii-run-end ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx>= i 0) (fx> (fx- end i) 64) (fx<= (fx- (len s) end) (fx- end i)))
+      (min-i end (bytes-find-non-ascii s i))
+      (ascii-run-short s i end)))
+
+  ;; Carry-free 8-byte scan bounded to s[i..end), with a scalar tail.
+  (def- ascii-run-short ((s str) (i i64) (end i64)) -> i64
     (cond
-      ((and (fx>= i 0) (fx<= i lim) (fx<= 8 (fx- lim i)))
+      ((and (fx>= i 0) (fx<= 8 (fx- end i)))
        (let ((hi (u64-and (bytes-u64-at s i) 9259542123273814144)))
-         (if (u64= hi 0) (ascii-run-end s (fx+ i 8) lim) (fx+ i (fxshr (i64-ctz hi) 3)))))
-      ((and (fx< i lim) (fx< (byte s i) 128)) (ascii-run-end s (fx+ i 1) lim))
+         (if (u64= hi 0) (ascii-run-short s (fx+ i 8) end) (fx+ i (fxshr (i64-ctz hi) 3)))))
+      ((and (fx< i end) (fx< (byte s i) 128)) (ascii-run-short s (fx+ i 1) end))
       (t i)))
 
   ;; RFC 3629 UTF-8 validator over s[i..n) accelerated by shared 8B ASCII SWAR ascii-run-end.
@@ -618,18 +624,27 @@
         (reverse (cons (sub s seg n) acc))
         (dot-split s (fx+ k 1) n (fx+ k 1) (cons (sub s seg k) acc)))))
 
-  ;; Monotonic 128B-windowed SIMD scan to index past delimiter term from i, or -1 if unterminated (mode-2 O(n)).
+  ;; Offset past the delimiter, or -1 if the quoted token is unterminated.
   (def delim-end ((s str) (i i64) (n i64) (term i64)) -> i64
-    (let ((lim (min-i n (len s))))
-      (if (or (fx>= i lim) (fx< term 0) (fx> term 255))
-        -1
-        (let* ((hi (if (fx< (fx- lim i) 128) lim (fx+ i 128)))
-               (qt (bytes-find-byte-in s i hi term))
-               (bs (bytes-find-byte-in s i (if (fx< qt 0) hi qt) 92)))
-          (cond
-            ((fx>= bs 0) (delim-end s (fx+ bs 2) lim term))
-            ((fx>= qt 0) (fx+ qt 1))
-            (t (delim-end s hi lim term)))))))
+    (bind (end _esc) (delim-info s i n term) end))
+
+  ;; Finds the delimiter and the first escape in one scan so the reader can reuse both offsets.
+  (def delim-info ((s str) (i i64) (n i64) (term i64)) -> (values i64 i64)
+    (if (or (fx< term 0) (fx> term 255))
+      (values -1 -1)
+      (delim-scan s i (min-i n (len s)) term -1)))
+
+  ;; Scans monotonic 128-byte windows to keep sandbox work linear even for dense escape sequences.
+  (def- delim-scan ((s str) (i i64) (end i64) (term i64) (first-esc i64)) -> (values i64 i64)
+    (if (fx>= i end)
+      (values -1 first-esc)
+      (let* ((hi (min-i end (fx+ i 128)))
+             (qt (bytes-find-byte-in s i hi term))
+             (bs (bytes-find-byte-in s i (if (fx< qt 0) hi qt) 92)))
+        (cond
+          ((fx>= bs 0) (delim-scan s (fx+ bs 2) end term (if (fx< first-esc 0) bs first-esc)))
+          ((fx>= qt 0) (values (fx+ qt 1) first-esc))
+          (t (delim-scan s hi end term first-esc))))))
 
   ;; Bounded-chunk (<= 4 KiB) backslash-to-backslash unescaper keeping mode-2 fuel & alloc strictly O(n).
   (def- unesc-sb ((s str) (i i64) (seg i64) (out !strbuf) (chunks (list str))) -> str
@@ -646,9 +661,12 @@
 
   ;; Decodes reader escapes (\n \t \r, otherwise the escaped byte itself) of a string or |symbol| body.
   (def unescape ((raw str)) -> str
-    (let* ((n (len raw))
-           (k (find-byte-win raw 0 n 92)))
-      (if (fx< k 0) raw (unesc-sb raw k 0 (strbuf-new (min-i n 4096)) nil))))
+    (unescape-at raw (find-byte-win raw 0 (len raw) 92)))
+
+  ;; Decodes a token body given the byte offset of its first backslash.
+  ;; Pass any negative offset when raw contains no backslash to return raw directly.
+  (def unescape-at ((raw str) (k i64)) -> str
+    (if (fx< k 0) raw (unesc-sb raw k 0 (strbuf-new (min-i (len raw) 4096)) nil)))
 
   ;; Index of the LF ending a comment that starts before i (or n).
   (def comment-end ((s str) (i i64) (n i64)) -> i64
@@ -821,7 +839,7 @@
       (if (fx= n 0)
         em
         (let* ((brks (er-eol-walk s 0 n -1 0))
-               (asc (fx>= (bytes-find-non-ascii s 0) n))
+               (asc (fx= (ascii-run-end s 0 n) n))
                (u16 (if asc n (units s 0 n 16 0)))
                (u32 (if asc n (units s 0 n 32 0)))
                (m (fxor (if (fx= (byte s 0) 10) 6 4) (if (fx= (byte s (fx- n 1)) 13) 1 0))))
