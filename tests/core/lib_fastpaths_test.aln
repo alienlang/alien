@@ -200,12 +200,17 @@
 (def- as-odd-step ((n i64)) -> bool
   (m/as-> (fx- n 1) x (as-even-p x)))
 
+;; Quotient and remainder as two values, returned by the last form of an as-> chain.
+(def- as-div-mod ((a i64) (b i64)) -> (values i64 i64)
+  (m/as-> a x (fx+ x 1) (values (fx/ x b) (mod x b))))
+
 ;; Checks macro short circuiting, shadowing, tail calls and the nil/absent distinction in Option.
 (def check-stdlib ()
   (expect "as-> with no form returns the initial value" 5 (m/as-> 5 x))
   (expect "as-> rebinds in any argument slot" '((7 7) 5) (m/as-> 3 x (fx- 10 x) (list x x) (list x 5)))
   (expect "as-> last form may ignore the name" 'done (m/as-> 3 x (fx+ x 1) 'done))
   (expect "as-> last form is a tail call" nil (as-even-p 1000001))
+  (expect "as-> last form passes on all its values" '(6 2) (bind ((q i64) (r i64)) (as-div-mod 43 7) (list q r)))
   (expect "bodyless zero bindings returns true" t (m/and-let* ()))
   (expect "bodyless final result" 'value (m/and-let* ((x t) (x 'value))))
   (expect "bodyless final nil" nil (m/and-let* ((x t) (x nil))))

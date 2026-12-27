@@ -330,7 +330,7 @@
       (error "some->: steps must be a proper list")
       (expand-some-thread x forms `s# 0)))
 
-  ;; Threads expr through forms by re-binding name in a let*, keeping the last form in tail position.
+  ;; Threads expr through forms by re-binding name in a let*, keeping the last form in tail position, so all its values pass through.
   (defmacro as-> (expr name &rest forms)
     (if (null (valid-binder-p name))
       (error (cat "as->: invalid binding variable " (format-sexp name)))
