@@ -1622,31 +1622,15 @@
     (case act ((identity) (f64* x 1.0)) ((relu) (relu x)) ((sigmoid) (sigmoid-k x)) ((tanh) (tanh-k x)) ((silu) (silu-k x)) ((gelu) (gelu-exact-k x)) ((gelu-tanh) (gelu-tanh-k x))))
   ;; Applies the selected activation to one value; gelu is the exact erf form.
   (def activation-apply ((act Activation) (x f64)) -> f64 (let ((y (act-k act x))) y))
-  ;; Tail-recursive 8-wide AVX-512 ReLU and O(1)-stack gelu-tanh over flat f64-vec (0 ULP exact).
-  (def- relu-f64v ((xs f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n)
-      dst
-      (let ((x (f64-vec-ref xs i)))
-        (relu-f64v xs
-          (f64-vec-set dst
-            i
-            (cond
-              ((f64> x 0.0) x)
-              ((f64= x x) 0.0)
-              (t (f64+ x x))))
-          (fx+ i 1)
-          n))))
-  (def- gelu-tanh-f64v ((xs f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx>= i n) dst (gelu-tanh-f64v xs (f64-vec-set dst i (gelu-tanh-k (f64-vec-ref xs i))) (fx+ i 1) n)))
-  ;; Maps the selected activation over every lane via 8-wide AVX-512 kernels into a new vector of length L (O(1) stack, 0 ULP exact!).
-  (def (activation-apply-n L) ((act Activation) (xs (f64-vec L))) -> (f64-vec L)
-    (let ((n (len xs)))
-      (if (eq act 'identity) (f64-vec-scale xs 1.0)
-        (f64-vec-mul (f64-vec-make (len xs) 1.0)
-          (case act
-            ((relu) (relu-f64v xs (f64-vec-make n 0.0) 0 n))
-            ((sigmoid) (unary-f64v-into 3 xs n (f64-vec-make n 0.0)))
-            ((tanh) (unary-f64v-into 2 xs n (f64-vec-make n 0.0)))
-            ((silu) (silu-f64v-into xs n (f64-vec-make n 0.0)))
-            ((gelu) (unary-f64v-into 4 xs n (f64-vec-make n 0.0)))
-            ((gelu-tanh) (gelu-tanh-f64v xs (f64-vec-make n 0.0) 0 n))))))))
+  ;; Applies act-k to lanes i..n-1; not length-generic, since a per-call (f64-vec N) return guard breaks the tail call.
+  (def- act-v ((act Activation) (xs f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst (act-v act xs (f64-vec-set dst i (act-k act (f64-vec-ref xs i))) (fx+ i 1) n)))
+  ;; Maps the selected activation over every lane into a new vector of the input's length N (O(1) stack); the exact
+  ;; product with 1.0 restores the static length. Identity scales by 1.0 instead, which matches act-k bit for bit
+  ;; with one allocation rather than three. The rest stays scalar: dispatching to the vector kernels would link all
+  ;; of them into every caller, so bulk callers use silu-f64v-into or unary-f64v-into directly.
+  (def (activation-apply-n N) ((act Activation) (xs (f64-vec N))) -> (f64-vec N)
+    (if (eq act 'identity)
+      (f64-vec-scale xs 1.0)
+      (let ((n (len xs)))
+        (f64-vec-mul (f64-vec-make (len xs) 1.0) (act-v act xs (f64-vec-make n 0.0) 0 n))))))

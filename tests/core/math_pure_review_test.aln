@@ -236,9 +236,54 @@
          (and (u64= (f64->bits c) (f64->bits (mp/cos 1.2)))
               (u64= (f64->bits u64-xor) (f64->bits (mp/sin 1.2)))))))
 
+;; True when lanes i..n-1 of ys hold exactly the bits of activation-apply on the matching xs lanes.
+(def- act-lanes ((act mp/Activation) (xs f64-vec) (ys f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((equal (f64->bits (f64-vec-ref ys i)) (f64->bits (mp/activation-apply act (f64-vec-ref xs i))))
+         (act-lanes act xs ys (fx+ i 1) n))
+        (t (error (cat (str act) " activation-apply-n lane " (str i) " differs from activation-apply")))))
+
+;; Fills lanes i..n-1 with a sweep of [-32, 32) in steps of 1/64.
+(def- act-fill ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (act-fill (f64-vec-set v i (f64- (f64* 0.015625 (f64 (fxand (fx* i 37) 4095))) 32.0)) (fx+ i 1) n)))
+
+;; Checks one activation over a swept vector of the length of zs (all zeros) against activation-apply, lane by lane.
+(def- (act-map N) ((act mp/Activation) (zs (f64-vec N))) -> bool
+  (let* ((n (len zs)) (xs (f64-vec-add zs (act-fill (f64-vec-make n 0.0) 0 n))))
+    (act-lanes act xs (mp/activation-apply-n act xs) 0 n)))
+
+;; True when lanes i..n-1 all hold -1.0.
+(def- act-identity-lanes ((ys f64-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t)
+        ((f64= (f64-vec-ref ys i) -1.0) (act-identity-lanes ys (fx+ i 1) n))
+        (t (error (cat "identity activation-apply-n lane " (str i) " is not -1.0")))))
+
+;; Identity matches activation-apply on signed zero, infinities, subnormals and quiet and signaling NaNs of both
+;; signs, and on an empty vector. Its one-allocation fast path also takes a million lanes, which the three-vector
+;; scalar path could not do under a tight heap cap.
+(def- act-identity () -> bool
+  (let ((xs (f64-vec-from-list (list -0.0 0.0 (bits->f64 9218868437227405312) (bits->f64 18442240474082181120)
+                                     (bits->f64 1) (bits->f64 4503599627370495) (bits->f64 9223372036854775809)
+                                     (bits->f64 9227875636482146303) (bits->f64 9221120237041090561)
+                                     (bits->f64 18444492273895866369) (bits->f64 9218868437227405313)
+                                     (bits->f64 18442240474082181121)))))
+    (and (fx= (len (mp/activation-apply-n 'identity (f64-vec-make 0 0.0))) 0)
+         (act-lanes 'identity xs (mp/activation-apply-n 'identity xs) 0 (len xs))
+         (act-identity-lanes (mp/activation-apply-n 'identity (f64-vec-make 1000000 -1.0)) 0 1000000))))
+
+;; Every activation-apply-n arm matches activation-apply bit for bit; a million lanes must not overflow the stack.
+(def- act-map-all () -> bool
+  (and (act-identity)
+       (let ((zs (f64-vec-make 4099 0.0)) (big (f64-vec-make 1000000 0.0)))
+         (and (act-map 'identity zs) (act-map 'relu zs) (act-map 'sigmoid zs) (act-map 'tanh zs) (act-map 'silu zs)
+              (act-map 'gelu zs) (act-map 'gelu-tanh zs) (act-map 'relu (f64-vec-make 0 0.0))
+              (act-map 'silu (f64-vec-make 1 0.0)) (act-map 'relu big) (act-map 'silu big)))))
+
 ;; Runs every group and returns the marker.
 (def main () -> str
   (if (and (gelu-tanh-cliff) (gelu-tanh-tails) (silu-tail) (pow-near-one) (gelu-exact-bound) (snan-all)
-           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths) (exp-128-guard-seam) (sincos-macros-all))
+           (exp-wide-range) (trig-paths) (odd-and-root) (pow-paths) (exp-128-guard-seam) (sincos-macros-all)
+           (act-map-all))
     "MATH_PURE_REVIEW_OK ALL_TESTS_PASSED"
     "FAIL math_pure review"))
