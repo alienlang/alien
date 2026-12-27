@@ -319,6 +319,8 @@
   ;; Sample a matrix entry from successive SHAKE128 blocks (three bytes per candidate). The matrix comes from rho, which is
   ;; part of the public key, so branches on its candidates reveal nothing. A candidate is rejected once in about 1,000
   ;; times, so four are taken at once when all of them fit and are accepted, and one by one otherwise.
+  ;; The length test before taking four matters only for an entry that needs more than the 280 candidates in the buffer: at
+  ;; least 24 rejections in 276, about once in 10^38 entries. No seed for a test is known; made-up buffers confirmed it.
   (def- matrix-poly ((a !i64-vec) (o i64) (cnt i64) (x sha3/Xof) (buf str) (pos i64)) -> !i64-vec
     (cond
       ((fx= cnt 256) a)
