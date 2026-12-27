@@ -93,11 +93,10 @@ Without the withdrawn comparisons, Alien is **faster than OpenSSL 3.5.9 on 13 of
     1200 B with cached AES-128-ECB HP **2,876 MB/s** (**1.12x**), QUIC 1-RTT 16 KiB **8,288 MB/s**
     (**1.11x**), and `Noise_XX_25519_AESGCM_SHA256` 10 MiB **7,315 MB/s** (**1.05x**). The four handshake ratios compare different amounts of work, because OpenSSL runs its full server and Alien a minimal one; a client-only measurement follows. In the TLS record rows OpenSSL copied each record twice in its transport and Alien not at all, which favors Alien; the corrected runner copies once on both sides.
   - `Argon2id, Noise XX ChaChaPoly & age` ([`bench/crypto_proto/run.aln`](../bench/crypto_proto/run.aln),
-    **6/6 = 100% `#1`** vs C/Go/Node/Python on 4 distinct quiet cores `163,19,161,165`, 11 interleaved
-    rounds, 6/6 SHA-256 digests matched): Argon2id 64 MiB **37.7 ms** `p=1` (**1.52x** C `57.2 ms`) / **14.5
-    ms** `p=4` (**1.39x** C `20.1 ms`), Noise XX **473.0 ms** 1k HS (**1.10x** C `518.3 ms`) / **6.9 ms** 10
-    MiB enc+dec (**10.70x** C `73.3 ms`), `age` 10 MiB **5.2 ms** enc (**7.49x** C `39.1 ms`) / **5.0 ms**
-    dec (**7.94x** C `39.8 ms`)
+    faster than our own portable C on **3/3** compared workloads, on 4 distinct quiet cores `163,19,161,165`, 11 interleaved
+    rounds, 6/6 SHA-256 digests matched): Argon2id 64 MiB **37.7 ms** `p=1` (**1.52x** our own portable C `57.2 ms`) / **14.5
+    ms** `p=4` (**1.39x** our own portable C `20.1 ms`), Noise XX **473.0 ms** 1k HS (**1.10x** our own portable C `518.3 ms`) / **6.9 ms** 10
+    MiB enc+dec, `age` 10 MiB **5.2 ms** enc / **5.0 ms** dec. The comparisons with C for the 10 MiB Noise and `age` rows were withdrawn because the C side was our own portable code without hand-written vector instructions, not a library; a corrected measurement follows.
 - **Separate pinned head-to-head measurements (outside `bench/crypto/results.json` and `bench/crypto/tls_results.json`, SHA-256 bit-exact with OpenSSL 3.5.9):**
   - `AES-256-GCM-SIV` (16 KiB, RFC 8452): Alien `-O2` (16-block ZMM VAES + VPCLMULQDQ Montgomery POLYVAL) **7,743 MB/s** vs OpenSSL 3.5.9 342 MB/s (**22.6x faster**)
   - `SLH-DSA-SHA2-128f` (FIPS 205, pure `--caps none` + SHA-256 midstate): Keygen **2,674 ops/s** vs OpenSSL 1,416 (**1.89x**), Sign **100.6 ops/s** vs OpenSSL 60.3 (**1.67x**), Verify **1,793 ops/s** vs OpenSSL 968 (**1.85x**)
@@ -446,7 +445,7 @@ Each entry reflects the live state of the repository, distinguishing constant-ti
     59-bit `safegcd` inversion in `rt_p256_mont_sq_hw(n=0)` verified against Fermat `a^(p-2) mod p` KATs and
     `--ct-leaf` audited), constant-time `bytes-hmac-sha384-{init,mac}` and
     `bytes-aes128-ccm-star-{seal,open}` builtins (`64/64` `crypto_wl` + `60/60` `crypto_wl_ecc` dual-ISA
-    `--ct-check-all` PASS, **8/8 #1** vs OpenSSL 3.5.9 in
+    `--ct-check-all` PASS, faster on **6/6** vs OpenSSL 3.5.9 and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions in
     [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json));
     Co-Z Straus vartime verify on public inputs; Lean 4 `P256ExtractedProof` (70 thms covering pure-Alien
     `lib/crypto_p256.aln` including SafeGCD `divsteps_26_invariants`).

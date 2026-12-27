@@ -2477,16 +2477,16 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       reproduced via [`run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln), **8/8
       single-call SHA-256 byte-exact output digest parity** across all 5 ABBA rounds, **64/64**
       [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + **60/60**
-      [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) dual-ISA `--ct-check-all` PASS, **8/8 (100%) #1**
-      vs maximally pre-bound OpenSSL 3.5.9):
+      [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) dual-ISA `--ct-check-all` PASS, faster on **6/6**
+      vs maximally pre-bound OpenSSL 3.5.9 and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions):
       - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**).
       - `AES-128-CCM*` (128 B seal+open, fused single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask): **0.58 us** vs OpenSSL `0.69 us` (**1.19x faster**).
       - `AES-256-KW` (32 B wrap+unwrap): **2.93 us** vs OpenSSL `9.08 us` (**3.10x faster**).
       - `HMAC-SHA-384` (64 B, pre-bound 128-byte midstate + fused inner/outer AVX-512VL): **0.43 us** vs OpenSSL `0.51 us` (**1.19x faster**).
       - `P-256 ECDH` (5-bit odd-signed affine + `T_lo` BMI2/ADX + native x86-64 half-delta `safegcd`): **56.26 us** vs OpenSSL `57.21 us` (**1.02x faster**).
       - `P-384 ECDH`: **262.32 us** vs OpenSSL `418.93 us` (**1.60x faster**).
-      - `SAE-H2E G19 PT`: **42.32 us** vs OpenSSL `81.31 us` (**1.92x faster**).
-      - `SAE-H2E G20 PT`: **148.89 us** vs OpenSSL `203.84 us` (**1.37x faster**).
+      - `SAE-H2E G19 PT`: **42.32 us** vs our own code on OpenSSL's big-number functions `81.31 us` (**1.92x faster**).
+      - `SAE-H2E G20 PT`: **148.89 us** vs our own code on OpenSSL's big-number functions `203.84 us` (**1.37x faster**).
   - **Formal proofs:** **215** public (`389` total) Init-only Lean 4.36.0 microkernel proofs ([Formal guide](os-formal.md)), plus **49** public (`80` total) `unified_x64` extracted proofs and **100** public (`120` total) Capstone bridge proofs.
   - **Reports:**
     - IPC & KVM: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`results.json`](../bench/alien_os/kvm/results.json)).
@@ -2651,7 +2651,7 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
     AES-256-GCM **6,082 MB/s** (**1.40x**), 16 KiB ChaCha20-Poly1305 **1,892 MB/s** (**1.34x**), QUIC 1-RTT
     1200 B **2,876 MB/s** (**1.12x**), QUIC 1-RTT 16 KiB **8,288 MB/s** (**1.11x**), and
     `Noise_XX_25519_AESGCM_SHA256` 10 MiB **7,315 MB/s** (**1.05x**). The four handshake ratios compare different amounts of work, because OpenSSL runs its full server and Alien a minimal one; a client-only measurement follows. In the TLS record rows OpenSSL copied each record twice in its transport and Alien not at all, which favors Alien; the corrected runner copies once on both sides.
-  - Argon2id, Noise XX ChaChaPoly & `age` ([`bench/crypto_proto/run.aln`](../bench/crypto_proto/run.aln), **6/6 `#1`** vs C/Go/Node/Python on 4 distinct quiet cores `163,19,161,165`, 11 interleaved rounds, 6/6 SHA-256 digests matched): Argon2id 64 MiB **37.7 ms** `p=1` (**1.52x** C) / **14.5 ms** `p=4` (**1.39x** C), Noise XX **473.0 ms** 1k HS (**1.10x** C) / **6.9 ms** 10 MiB enc+dec (**10.70x** C), `age` 10 MiB **5.2 ms** enc (**7.49x** C) / **5.0 ms** dec (**7.94x** C)
+  - Argon2id, Noise XX ChaChaPoly & `age` ([`bench/crypto_proto/run.aln`](../bench/crypto_proto/run.aln), faster than our own portable C on **3/3** compared workloads, on 4 distinct quiet cores `163,19,161,165`, 11 interleaved rounds, 6/6 SHA-256 digests matched): Argon2id 64 MiB **37.7 ms** `p=1` (**1.52x** our own portable C) / **14.5 ms** `p=4` (**1.39x** our own portable C), Noise XX **473.0 ms** 1k HS (**1.10x** our own portable C) / **6.9 ms** 10 MiB enc+dec, `age` 10 MiB **5.2 ms** enc / **5.0 ms** dec. The comparisons with C for the 10 MiB Noise and `age` rows were withdrawn because the C side was our own portable code without hand-written vector instructions, not a library; a corrected measurement follows.
 - **Separate pinned head-to-head measurements (outside `bench/crypto/results.json` and `bench/crypto/tls_results.json`, SHA-256 bit-exact with OpenSSL 3.5.9):**
   - AES-256-GCM-SIV (16 KiB, RFC 8452, ZMM VAES + VPCLMULQDQ): **7,743 MB/s** (**22.6x** faster than OpenSSL 3.5.9's 342 MB/s)
   - SLH-DSA-SHA2-128f (FIPS 205, SHA-256 midstate): **2,674 ops/s** keygen (**1.89x** OpenSSL), **100.6 ops/s** sign (**1.67x** OpenSSL), **1,793 ops/s** verify (**1.85x** OpenSSL)

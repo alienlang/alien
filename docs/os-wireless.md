@@ -66,16 +66,16 @@ cold-boot Wasm fetch).*
     ([`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json),
     reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln),
     8/8 single-call SHA-256 byte-exact output digest parity across all 5 interleaved ABBA rounds + per-batch
-    timed weighted-accumulator verification vs maximally pre-bound/hoisted OpenSSL 3.5.9):** **8/8 (100%)
-    #1** vs OpenSSL 3.5.9 (`gcc -O3 -march=native -lcrypto`):
+    timed weighted-accumulator verification vs maximally pre-bound/hoisted OpenSSL 3.5.9):** faster on **6/6**
+    vs OpenSSL 3.5.9 (`gcc -O3 -march=native -lcrypto`) and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions:
     - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**)
     - `AES-128-CCM*` (128 B seal+open, single-expand interleaved AES-NI CBC-MAC+CTR32BE + branchless CT output mask): **0.58 us** vs OpenSSL `0.69 us` (**1.19x faster**)
     - `AES-256-KW` (32 B wrap+unwrap): **2.93 us** vs OpenSSL `9.08 us` (**3.10x faster**)
     - `HMAC-SHA-384` (64 B, pre-bound 128-byte midstate + fused inner/outer AVX-512VL leaf): **0.43 us** vs OpenSSL `0.51 us` (**1.19x faster**)
     - `P-256 ECDH` (5-bit odd-signed affine window + `T_lo` BMI2/ADX leaves + native x86-64 half-delta `safegcd` inversion): **56.26 us** vs OpenSSL `57.21 us` (**1.02x faster**)
     - `P-384 ECDH`: **262.32 us** vs OpenSSL `418.93 us` (**1.60x faster**)
-    - `SAE-H2E G19 PT`: **42.32 us** vs OpenSSL `81.31 us` (**1.92x faster**)
-    - `SAE-H2E G20 PT`: **148.89 us** vs OpenSSL `203.84 us` (**1.37x faster**)
+    - `SAE-H2E G19 PT`: **42.32 us** vs our own code on OpenSSL's big-number functions `81.31 us` (**1.92x faster**)
+    - `SAE-H2E G20 PT`: **148.89 us** vs our own code on OpenSSL's big-number functions `203.84 us` (**1.37x faster**)
   - **Reference baselines:** Wire-compatible C11 `-O3`
     ([`aliennet_wireless_c_ref.c`](../bench/alien_os/rivals/aliennet_wireless_c_ref.c),
     [`aliennet_wireless_v4_c_ref.c`](../bench/alien_os/rivals/aliennet_wireless_v4_c_ref.c)) and Rust
