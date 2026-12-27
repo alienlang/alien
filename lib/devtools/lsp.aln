@@ -79,10 +79,9 @@
   ;; Indexer accumulator: definitions (reversed), flat name table, imports and exports (reversed), module name.
   (struct Ix (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str))
 
-  ;; Index of one source: definition tree, flat name table (with derived struct and data names), imports, exports, declared
-  ;; module, tokens, forms, reader error, reader/try-parse-lisp disagreement ("" when they agree), form count.
+  ;; Source index with flat tables of all definitions and exported definitions, and export names in source order.
   (struct Index (defs (list Def)) (names (map str Def)) (imps (list Imp)) (exports (list str)) (mod str)
-    (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64))
+    (toks (vec Tok)) (forms (list Sx)) (err str) (err-at i64) (agree str) (nforms i64) (exported (map str Def)))
 
   ;; Builtin or keyword documentation: name, signature, capability, description and kind (builtin or keyword).
   (struct BDoc (name str) (sig str) (cap str) (desc str) (kind str))
@@ -900,10 +899,12 @@
     (let* ((rd (read-source s))
            (tp (tpl-count s))
            (ix (index-seq s ls (rd-forms rd) 0 "" (make-ix nil (map) nil nil "")))
-           (err (if (fx< (car tp) 0) (cdr tp) (rd-err rd))))
-      (make-index (reverse (ix-defs ix)) (ix-names ix) (reverse (ix-imps ix)) (reverse (ix-exports ix)) (ix-mod ix)
+           (err (if (fx< (car tp) 0) (cdr tp) (rd-err rd)))
+           (exports (reverse (ix-exports ix))))
+      (make-index (reverse (ix-defs ix)) (ix-names ix) (reverse (ix-imps ix)) exports (ix-mod ix)
                   (rd-toks rd) (rd-forms rd) err (if (fx> (len err) 0) (max-i (rd-err-at rd) 0) -1)
-                  (agreement rd tp) (length (rd-forms rd)))))
+                  (agreement rd tp) (length (rd-forms rd))
+                  (names-put-all (map) (names-defs (ix-names ix) exports nil)))))
 
   ;; Indexes Alien source text.
   (def index-source ((s str)) -> Index
@@ -911,7 +912,7 @@
 
   ;; Definition named name in an index.
   (def index-lookup ((idx Index) (name str)) -> (r/Option Def)
-    (if (has (index-names idx) name) (r/Some (get-or (index-names idx) name (make-def "" "" 0 0 0 0 0 "" "" "" "" nil))) (r/None)))
+    (r/map-get-opt (index-names idx) name))
 
   ;; ---------------------------------------------------------------------------
   ;; Builtin and keyword documentation
@@ -1126,11 +1127,9 @@
   (def- module-def ((srv Server) (m str) (name str)) -> Res
     (match (find-module srv m)
       ((r/Some lm)
-       (if (str-member name (index-exports (lmod-idx lm)))
-         (match (index-lookup (lmod-idx lm) name)
-           ((r/Some d) (RDef d m (lmod-uri lm) (lmod-text lm) (lmod-ls lm)))
-           (_ (RNone)))
-         (RNone)))
+       (match (r/map-get-opt (index-exported (lmod-idx lm)) name)
+         ((r/Some d) (RDef d m (lmod-uri lm) (lmod-text lm) (lmod-ls lm)))
+         (_ (RNone))))
       (_ (RNone))))
 
   ;; Resolves name through the unqualified imports (respecting :only lists).
@@ -1671,7 +1670,7 @@
   ;; Exported definitions of a module (none when it exports nothing), restricted to only.
   (def- module-exports ((lm Lmod) (only (list str))) -> (list Def)
     (let ((idx (lmod-idx lm)))
-      (names-defs (index-names idx) (if (null only) (index-exports idx) (strs-in only (index-exports idx) nil)) nil)))
+      (names-defs (index-exported idx) (if (null only) (index-exports idx) only) nil)))
 
   ;; Candidates from every import of the document (both unqualified and mod/sym for unaliased imports).
   (def- cands-imports ((srv Server) (imps (list Imp)) (pfx str) (acc (pair (map str bool) (list Cand)))) -> (pair (map str bool) (list Cand))
