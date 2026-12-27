@@ -3,13 +3,14 @@
 ;;; lib/crypto_mlkem_ntt.aln works on secret polynomials in key generation, encryption (also the re-encryption inside
 ;;; decapsulation) and decryption. Each probe here runs one of these loops, with the public parameters the library uses, on
 ;;; polynomials made from a secret string: compression of the ciphertext, ByteEncode of the ciphertext and of the secret
-;;; key, ByteDecode of the message and of the secret key, and the scalar and built-in products with 2 to 4 secret vectors.
+;;; key, ByteDecode of the message and of the secret key, the scalar and built-in products with 2 to 4 secret vectors, the
+;;; noise sampler for eta 2 and 3, and the additions of the message and of the noise.
 ;;; Controls with one leak each must fail.
 ;;; The probes are a program of their own. The checker joins all callers of a function, and next to whole-encryption
 ;;; callers, whose lengths it cannot prove public, it would report these loops too.
-;;; Not covered, because the static check cannot follow them yet: the noise sampler, `add-at`, `tomont-add-freeze-at`,
-;;; ML-KEM-1024 decryption (its bit-by-bit ByteDecode) and whole encryption. ct_trace_test.aln compares execution traces of
-;;; whole decapsulation for all three sizes and of ML-KEM-768 encapsulation instead.
+;;; Not covered, because the static check cannot follow them yet: ML-KEM-1024 decryption (its bit-by-bit ByteDecode) and
+;;; whole encryption, with the seeds and the 4-way SHAKE256 in front of the noise sampler. ct_trace_test.aln compares
+;;; execution traces of whole decapsulation for all three sizes and of ML-KEM-768 encapsulation instead.
 ;;; Imported by ct_taint_test.aln. Uses builtins only, so it passes --strict-types.
 
 (module ct_kem_specs
@@ -30,6 +31,10 @@
   (def- product ((k str)) -> Probe
     (make-probe (cat "bm" k) (cat "(i64-vec-ref (basemul-acc-at (i64-vec-make 256 0) 0 (kpolys s) 0 256 (kpolys s) 0 " k ") 3)")))
 
+  ;; Coefficient 3 of the second polynomial of two, sampled with parameter eta from secret bytes.
+  (def- noise ((eta str)) -> Probe
+    (make-probe (cat "cbd" eta) (cat "(i64-vec-ref (sample-cbd-at (i64-vec-make 512 0) 256 s " eta ") 259)")))
+
   ;; All probes. The bit counts are du and dv of the three parameter sets, 12 for keys and 1 for the message.
   (def- probes () -> (list Probe)
     (list (compress "4") (compress "5") (compress "10") (compress "11")
@@ -37,7 +42,9 @@
           (encode "1") (encode "4") (encode "5") (encode "10") (encode "11") (encode "12")
           (make-probe "msg" "(i64-vec-ref (decompress-at (byte-decode s 0 256 1 (i64-vec-make 256 0) 0) 0 256 1) 3)")
           (make-probe "dec12" "(i64-vec-ref (byte-decode s 0 256 12 (i64-vec-make 256 0) 0) 3)")
-          (product "2") (product "3") (product "4")))
+          (product "2") (product "3") (product "4") (noise "2") (noise "3")
+          (make-probe "add" "(i64-vec-ref (add-at (kpoly s) 0 (kpoly s) 0 256) 3)")
+          (make-probe "taf" "(i64-vec-ref (tomont-add-freeze-at (kpoly s) 0 (kpoly s) 0 256) 3)")))
 
   ;; Concatenate f over ps, separated by sep.
   (def- over ((f (fn (Probe) str)) (sep str) (ps (list Probe))) -> str
