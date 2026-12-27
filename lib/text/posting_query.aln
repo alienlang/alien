@@ -149,7 +149,8 @@
       ((SAll) (values t nil 0))
       ((SEmpty) (values nil acc cnt))
       ((SOr r c) (values nil (if (null acc) r (RLCat r acc)) (fx+ cnt c)))
-      (_ (values nil (if (null acc) (RLOne x) (RLCat (RLOne x) acc)) (fx+ cnt 1)))))
+      (_ (let ((one (RLOne x)))
+           (values nil (if (null acc) one (RLCat one acc)) (fx+ cnt 1))))))
 
   ;; Splice a child into SAnd positive/negated ropes, normalizing (pos AND ~neg) -> (pos ANDNOT neg).
   (def- splice-and-one ((x SNode) (pacc (? QListRope)) (pcnt i64) (nacc (? QListRope)) (ncnt i64))
@@ -169,8 +170,10 @@
              ((SEmpty) (values t nil 0 nil 0))
              ((SAll) (values nil pacc pcnt na1 nc1))
              ((SAnd r c) (values nil (if (null pacc) r (RLCat r pacc)) (fx+ pcnt c) na1 nc1))
-             (_ (values nil (if (null pacc) (RLOne pos) (RLCat (RLOne pos) pacc)) (fx+ pcnt 1) na1 nc1))))))
-      (_ (values nil (if (null pacc) (RLOne x) (RLCat (RLOne x) pacc)) (fx+ pcnt 1) nacc ncnt))))
+             (_ (let ((one (RLOne pos)))
+                  (values nil (if (null pacc) one (RLCat one pacc)) (fx+ pcnt 1) na1 nc1)))))))
+      (_ (let ((one (RLOne x)))
+           (values nil (if (null pacc) one (RLCat one pacc)) (fx+ pcnt 1) nacc ncnt)))))
 
   ;; Pop k simplified children from vals and fold into flattened SAnd / SAndNot / De Morgan SNot in O(k).
   (def- pop-and-loop ((k i64) (vals (list SNode)) (ann bool)
@@ -208,11 +211,12 @@
                 ((SEmpty) (pop-or-loop (fx- k 1) rest nil acc1 cnt1 all-neg nacc ncnt))
                 ((SNot inn)
                  (if all-neg
-                   (let ((na1 (match inn
-                                ((SAnd r _) (if (null nacc) r (RLCat r nacc)))
-                                (_ (if (null nacc) (RLOne inn) (RLCat (RLOne inn) nacc)))))
-                         (nc1 (match inn ((SAnd _ c) (fx+ ncnt c)) (_ (fx+ ncnt 1)))))
-                     (pop-or-loop (fx- k 1) rest nil acc1 cnt1 t na1 nc1))
+                   (match inn
+                     ((SAnd r c)
+                      (pop-or-loop (fx- k 1) rest nil acc1 cnt1 t (if (null nacc) r (RLCat r nacc)) (fx+ ncnt c)))
+                     (_ (let ((one (RLOne inn)))
+                          (pop-or-loop (fx- k 1) rest nil acc1 cnt1 t
+                            (if (null nacc) one (RLCat one nacc)) (fx+ ncnt 1)))))
                    (pop-or-loop (fx- k 1) rest nil acc1 cnt1 nil nil 0)))
                 (_ (pop-or-loop (fx- k 1) rest nil acc1 cnt1 nil nil 0)))))))))
 

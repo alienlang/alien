@@ -25,21 +25,6 @@
           sld-query sld-query-limits sld-query-all sld-query-all-limits
           sld-query-goals-limits)
 
-  ;; Hard ceilings keeping memory and recursion strictly bounded.
-  (def- hard-max-depth () -> i64 4096)
-
-  ;; Hard ceiling on unification and SLD search steps.
-  (def- hard-max-steps () -> i64 10000000)
-
-  ;; Hard ceiling on solutions collected by sld-query-all.
-  (def- hard-max-solutions () -> i64 100000)
-
-  ;; Hard ceiling on variable bindings or renamed variables.
-  (def- hard-max-vars () -> i64 1000000)
-
-  ;; Hard ceiling on materialized term nodes in apply-subst / term-parse.
-  (def- hard-max-term-nodes () -> i64 2000000)
-
   ;; Resource limits checked before allocations and recursive expansions.
   (struct UnifyLimits
     (max-depth int)
@@ -103,11 +88,11 @@
           (if (or (fx< nmd 0) (fx< nms 0) (fx< nmsol 0) (fx< nmv 0) (fx< nmn 0))
             (r/Err "unify: limits must be non-negative")
             (r/Ok (make-unifylimits
-                    (clamp-hi nmd (hard-max-depth))
-                    (clamp-hi nms (hard-max-steps))
-                    (clamp-hi nmsol (hard-max-solutions))
-                    (clamp-hi nmv (hard-max-vars))
-                    (clamp-hi nmn (hard-max-term-nodes)))))))))
+                    (clamp-hi nmd 4096)
+                    (clamp-hi nms 10000000)
+                    (clamp-hi nmsol 100000)
+                    (clamp-hi nmv 1000000)
+                    (clamp-hi nmn 2000000))))))))
 
   ;; Fills a flat vector in reverse from a reversed list without calling reverse or variadic apply.
   (def- fill-vec-rev ((xs (list Term)) (i i64) (out (!vec Term))) -> (vec Term)
@@ -552,16 +537,11 @@
                      (ULimit e2)
                    (match l1
                      ((TVar vl)
-                      (match r1
-                        ((TVar vr)
-                         (if (= vl vr)
-                           (unify-worklist rest s st2 md mv)
-                           (match (unify-bind-check vl r1 s st2 md mv)
-                             ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
-                             (other other))))
-                        (_ (match (unify-bind-check vl r1 s st2 md mv)
-                             ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
-                             (other other)))))
+                      (if (match r1 ((TVar vr) (= vl vr)) (_ nil))
+                        (unify-worklist rest s st2 md mv)
+                        (match (unify-bind-check vl r1 s st2 md mv)
+                          ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
+                          (other other))))
                      (_
                       (match r1
                         ((TVar vr)
@@ -593,18 +573,19 @@
                                    s st2 md mv))))
                            (_ (UFail "unify: term mismatch" st2)))))))))))))))))
 
+  ;; Solves a prepared equation worklist using validated limits.
+  (def- unify-equations ((wl (list EqItem)) (s Subst) (vlim UnifyLimits)) -> (r/Result Subst str)
+    (match (unify-worklist wl s (lim-i64 (unifylimits-max-steps vlim))
+             (lim-i64 (unifylimits-max-depth vlim)) (lim-i64 (unifylimits-max-vars vlim)))
+      ((UOk sf _) (r/Ok sf))
+      ((UFail msg _) (r/Err msg))
+      ((ULimit msg) (r/Err msg))))
+
   ;; Unifies two terms under initial substitution s and explicit UnifyLimits.
   (def unify-limits ((t1 Term) (t2 Term) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok vlim)
-       (match (unify-worklist (list (make-eqitem t1 t2 0)) s
-                (lim-i64 (unifylimits-max-steps vlim))
-                (lim-i64 (unifylimits-max-depth vlim))
-                (lim-i64 (unifylimits-max-vars vlim)))
-         ((UOk sf _) (r/Ok sf))
-         ((UFail msg _) (r/Err msg))
-         ((ULimit msg) (r/Err msg))))))
+      ((r/Ok vlim) (unify-equations (list (make-eqitem t1 t2 0)) s vlim))))
 
   ;; Unifies two terms under initial substitution s with default-unify-limits.
   (def unify ((t1 Term) (t2 Term) (s Subst)) -> (r/Result Subst str)
@@ -620,14 +601,7 @@
   (def unify-all-limits ((eqs (list (pair Term Term))) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok vlim)
-       (match (unify-worklist (pairs-to-eqs eqs nil) s
-                (lim-i64 (unifylimits-max-steps vlim))
-                (lim-i64 (unifylimits-max-depth vlim))
-                (lim-i64 (unifylimits-max-vars vlim)))
-         ((UOk sf _) (r/Ok sf))
-         ((UFail msg _) (r/Err msg))
-         ((ULimit msg) (r/Err msg))))))
+      ((r/Ok vlim) (unify-equations (pairs-to-eqs eqs nil) s vlim))))
 
   ;; Simultaneously unifies a list of term equations under default-unify-limits.
   (def unify-all ((eqs (list (pair Term Term))) (s Subst)) -> (r/Result Subst str)
@@ -762,12 +736,6 @@
              (r/Ok (cons -1152921504606846976 (fx+ i 1)))))
           (t (tp-scan-int src (fx+ i 1) n neg (fx+ (fx* acc 10) d)))))))
 
-  ;; Updates cursor pos in one struct allocation.
-  (def- tp-pos ((st TParseSt) (p i64)) -> TParseSt
-    (make-tparsest (tparsest-src st) (tparsest-len st) p (tparsest-vmap st)
-      (tparsest-next-var st) (tparsest-nodes st) (tparsest-max-depth st)
-      (tparsest-max-vars st) (tparsest-max-nodes st)))
-
   ;; Updates cursor pos and node count in one struct allocation.
   (def- tp-pos-nodes ((st TParseSt) (p i64) (nodes i64)) -> TParseSt
     (make-tparsest (tparsest-src st) (tparsest-len st) p (tparsest-vmap st)
@@ -840,9 +808,9 @@
               (let ((nacc (cons val acc)) (ncnt (fx+ cnt 1)))
                 (cond
                   ((and (fx< p1 n) (fx= (byte s p1) 44))
-                   (tp-loop (tp-pos st (fx+ p1 1)) 0 adep val (cons (TPFArgs fn adep nacc ncnt) rest)))
+                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 0 adep val (cons (TPFArgs fn adep nacc ncnt) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 41))
-                   (tp-loop (tp-pos st (fx+ p1 1)) 1 (fx- adep 1) (TApp fn (list-rev-to-vec nacc ncnt)) rest))
+                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 1 (fx- adep 1) (TApp fn (list-rev-to-vec nacc ncnt)) rest))
                   (t (r/Err "unify: expected ',' or ')' in term")))))
              ((TPFList ldep acc)
               (let ((nacc (cons val acc))
@@ -856,16 +824,12 @@
                      (r/Err "unify: max-term-nodes exceeded")
                      (tp-loop (tp-pos-nodes st (fx+ p1 1) (fx+ nodes 1)) 1 (fx- ldep 1) (t-list-rev nacc (t-nil)) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 124))
-                   (tp-loop (tp-pos st (fx+ p1 1)) 0 ldep val (cons (TPFListTail nacc) rest)))
+                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 0 ldep val (cons (TPFListTail nacc) rest)))
                   (t (r/Err "unify: expected ',', '|', or ']' in list")))))
              ((TPFListTail acc)
               (if (and (fx< p1 n) (fx= (byte s p1) 93))
-                (tp-loop (tp-pos st (fx+ p1 1)) 1 depth (t-list-rev acc val) rest)
+                (tp-loop (tparsest-with-pos st (fx+ p1 1)) 1 depth (t-list-rev acc val) rest)
                 (r/Err "unify: expected ']' after list tail")))))))))
-
-  ;; Parses one Term iteratively under max-depth and node budget with O(1) call stack.
-  (def- tp-parse-term ((st TParseSt) (depth i64)) -> (r/Result (pair Term TParseSt) str)
-    (tp-loop st 0 depth (t-nil) nil))
 
   ;; Parses a single Term from text under explicit UnifyLimits.
   (def term-parse-limits ((src str) (lim UnifyLimits)) -> (r/Result Term str)
@@ -878,7 +842,7 @@
                       (lim-i64 (unifylimits-max-depth vlim))
                       (lim-i64 (unifylimits-max-vars vlim))
                       (lim-i64 (unifylimits-max-term-nodes vlim)))))
-           (match (tp-parse-term st0 0)
+           (match (tp-loop st0 0 0 (t-nil) nil)
              ((r/Err e) (r/Err e))
              ((r/Ok pr)
               (let ((p (tp-skip src (tparsest-pos (cdr pr)) (len src))))
@@ -1118,28 +1082,31 @@
                         (sld-loop prog nil ngoals (car cpr) s2 nv2 vc2 (fx+ depth 1)
                           stk2 sols nsols (cdr cpr) depth-hit qvars bud))))))))))))))
 
+  ;; Resolves goals after limit validation, using the caller's solution quota.
+  (def- sld-query-goals-checked ((prog SldProgram) (goals (list Term)) (vlim UnifyLimits) (msol i64))
+    -> (r/Result (list Subst) str)
+    (cond
+      ((fx= msol 0) (r/Ok nil))
+      ((null goals) (r/Ok (list (subst-empty))))
+      (t
+       (let ((md (lim-i64 (unifylimits-max-depth vlim)))
+             (ms (lim-i64 (unifylimits-max-steps vlim)))
+             (mv (lim-i64 (unifylimits-max-vars vlim)))
+             (mn (lim-i64 (unifylimits-max-term-nodes vlim))))
+         (match (collect-vars-work goals (map) mn mv)
+           ((r/Err e) (r/Err e))
+           ((r/Ok qvars)
+            (match (clauses-for-goal prog (car goals) (subst-empty) ms)
+              ((r/Err e) (r/Err e))
+              ((r/Ok cpr)
+               (sld-loop prog nil goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
+                 (cdr cpr) nil qvars (make-sldbudgets md msol mv mn))))))))))
+
   ;; Solves a conjunction of goal terms under prog and explicit UnifyLimits, returning up to max-solutions Substs.
   (def sld-query-goals-limits ((prog SldProgram) (goals (list Term)) (lim UnifyLimits)) -> (r/Result (list Subst) str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok vlim)
-       (let ((md (lim-i64 (unifylimits-max-depth vlim)))
-             (ms (lim-i64 (unifylimits-max-steps vlim)))
-             (msol (lim-i64 (unifylimits-max-solutions vlim)))
-             (mv (lim-i64 (unifylimits-max-vars vlim)))
-             (mn (lim-i64 (unifylimits-max-term-nodes vlim))))
-         (cond
-           ((fx= msol 0) (r/Ok nil))
-           ((null goals) (r/Ok (list (subst-empty))))
-           (t
-            (match (collect-vars-work goals (map) mn mv)
-              ((r/Err e) (r/Err e))
-              ((r/Ok qvars)
-               (match (clauses-for-goal prog (car goals) (subst-empty) ms)
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok cpr)
-                  (sld-loop prog nil goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
-                    (cdr cpr) nil qvars (make-sldbudgets md msol mv mn))))))))))))
+      ((r/Ok vlim) (sld-query-goals-checked prog goals vlim (lim-i64 (unifylimits-max-solutions vlim))))))
 
   ;; Finds all solutions (up to max-solutions) for a single goal term under explicit UnifyLimits.
   (def sld-query-all-limits ((prog SldProgram) (goal Term) (lim UnifyLimits)) -> (r/Result (list Subst) str)
@@ -1156,7 +1123,7 @@
       ((r/Ok vlim)
        (if (fx= (lim-i64 (unifylimits-max-solutions vlim)) 0)
          (r/Ok (r/None))
-         (match (sld-query-goals-limits prog (list goal) (unifylimits-with-max-solutions vlim 1))
+         (match (sld-query-goals-checked prog (list goal) vlim 1)
            ((r/Err e) (r/Err e))
            ((r/Ok sols) (r/Ok (if (null sols) (r/None) (r/Some (car sols))))))))))
 
