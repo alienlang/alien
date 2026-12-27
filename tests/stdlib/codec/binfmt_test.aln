@@ -1256,6 +1256,69 @@
              ((r/Some pr) (equal (pe/peaddrentry-name (car pr)) "static_data")) (_ nil))
            "pe static data without an auxiliary record stays in the index"))))
 
+;; Builds an ELF64 ET_REL object whose DWARF 5 .debug_line fields are all zero on disk, as gcc leaves
+;; them; .rela.debug_line carries the string offsets and the set_address value (types t32/t64).
+(def- build-elf-obj-dwarf5 ((mach i64) (t32 i64) (t64 i64)) -> str
+  (let* ((shstrtab (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0)
+                        ".strtab" (bytes-byte 0) ".debug_line" (bytes-byte 0)
+                        ".debug_line_str" (bytes-byte 0) ".rela.debug_line" (bytes-byte 0)
+                        ".shstrtab" (bytes-byte 0)))
+         ;; shstrtab: 1=.text, 7=.symtab, 15=.strtab, 23=.debug_line, 35=.debug_line_str,
+         ;; 51=.rela.debug_line, 68=.shstrtab. Line strings: 5=/work/proj, 16=main.c.
+         (strtab (cat (bytes-byte 0) "run_fn" (bytes-byte 0)))
+         (lstr (cat "junk" (bytes-byte 0) "/work/proj" (bytes-byte 0) "main.c" (bytes-byte 0)))
+         (text (rep-byte 144 32))
+         (syms (cat (mk-sym64 0 0 0 0 0 0) (mk-sym64 0 3 0 1 0 0)
+                    (mk-sym64 0 3 0 5 0 0) (mk-sym64 1 18 0 1 16 8)))
+         (dl0 (car (build-dwarf5-line)))
+         ;; .debug_line relocations land at 34 (directory strp), 44 (file strp), 56 (set_address).
+         (dl1 (bytes-patch-u32 (bytes-patch-u32 dl0 34 0) 44 0))
+         (dl (cat (sub dl1 0 56) (le64 0) (sub dl1 64 (len dl1))))
+         (rela (cat (le64 34) (le32 t32) (le32 2) (le64 5)
+                    (le64 44) (le32 t32) (le32 2) (le64 16)
+                    (le64 56) (le32 t64) (le32 1) (le64 16)))
+         (o-text 64)
+         (o-sym (fx+ o-text (len text)))
+         (o-str (fx+ o-sym (len syms)))
+         (o-dl (fx+ o-str (len strtab)))
+         (o-lstr (fx+ o-dl (len dl)))
+         (o-rela (fx+ o-lstr (len lstr)))
+         (o-shstr (fx+ o-rela (len rela)))
+         (o-shdrs (fx+ o-shstr (len shstrtab)))
+         (shdrs (cat (mk-shdr64 0 0 0 0 0 0 0 0 0 0)
+                     (mk-shdr64 1 1 6 0 o-text (len text) 0 0 16 0)
+                     (mk-shdr64 7 2 0 0 o-sym (len syms) 3 3 8 24)
+                     (mk-shdr64 15 3 0 0 o-str (len strtab) 0 0 1 0)
+                     (mk-shdr64 23 1 0 0 o-dl (len dl) 0 0 1 0)
+                     (mk-shdr64 35 3 48 0 o-lstr (len lstr) 0 0 1 1)
+                     (mk-shdr64 51 4 64 0 o-rela (len rela) 2 4 8 24)
+                     (mk-shdr64 68 3 0 0 o-shstr (len shstrtab) 0 0 1 0)))
+         (ehdr (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+                    (le16 1) (le16 mach) (le32 1) (le64 0) (le64 0) (le64 o-shdrs)
+                    (le32 0) (le16 64) (le16 0) (le16 0) (le16 64) (le16 8) (le16 7))))
+    (bytes-concat (list ehdr text syms strtab dl lstr rela shstrtab shdrs))))
+
+;; Verifies ET_REL DWARF 5 resolution after .rela.debug_line. GNU readelf shows the motivating gcc
+;; object as "0000000000000022 ... R_X86_64_32 ... .debug_line_str + 24" and similar entries, then
+;; prints the real directory and file tables; ignoring them reads every string at offset 0.
+(def- test-elf-obj-dwarf5 ((fails (list str))) -> (list str)
+  (let ((ok? (lambda ((s str)) -> bool
+               (match (bf/binfmt-inspect s)
+                 ((r/Ok doc)
+                  (let ((res (bf/binfmt-resolve-addr doc 20)))
+                    (and (null (bf/binfmt-warnings doc))
+                         (match (bf/binfmtresolution-file res)
+                           ((r/Some f) (equal f "/work/proj/main.c")) (_ nil))
+                         (fx= (bf/binfmtresolution-line res) 42)
+                         (fx= (bf/binfmtresolution-column res) 7)
+                         (match (bf/binfmtresolution-symbol res)
+                           ((r/Some f) (equal f "run_fn")) (_ nil))
+                         (r/none-p (bf/binfmtresolution-file (bf/binfmt-resolve-addr doc 0))))))
+                 (_ nil)))))
+    (->> fails
+      (chk (ok? (build-elf-obj-dwarf5 62 10 1)) "elf ET_REL x86-64 DWARF5 relocations applied")
+      (chk (ok? (build-elf-obj-dwarf5 183 258 257)) "elf ET_REL AArch64 DWARF5 relocations applied"))))
+
 ;; Entry point running all pure unit tests.
 (def main () -> str
   (let* ((f0 nil)
@@ -1270,7 +1333,8 @@
          (f9 (test-dwarf5-v5-forms f8))
          (f10 (test-pe-aliased-exports f9))
          (f11 (test-elf-tls-lookup f10))
-         (f12 (test-pe-section-symbol-lookup f11)))
-    (if (null f12)
+         (f12 (test-pe-section-symbol-lookup f11))
+         (f13 (test-elf-obj-dwarf5 f12)))
+    (if (null f13)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f12) "; ")))))
+      (cat "FAIL: " (string-join (reverse f13) "; ")))))
